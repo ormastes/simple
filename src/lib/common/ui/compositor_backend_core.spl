@@ -1,0 +1,53 @@
+# Backend-neutral compositor backend traits.
+#
+# Moved here from os.compositor.display_backend_core so common.ui (for example
+# window_scene_draw_ir) can name these traits without a common.ui -> os import.
+# That edge made every std consumer of common.ui pull os.compositor and, through
+# its package aggregators, the whole SimpleOS tree into native closures.
+# os.compositor.display_backend_core re-exports both names unchanged.
+
+trait CompositorGlassCapable:
+    me blend_rect(x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8)
+    me blur_region(x: i32, y: i32, w: i32, h: i32, radius: u32)
+    me gradient_v(x: i32, y: i32, w: i32, h: i32, color_top: u32, color_bottom: u32)
+    fn read_pixel(x: i32, y: i32) -> u32
+
+# CPU pixel-buffer capability: what os.compositor.glass_dispatch and
+# text_render need to draw into a backend's mirror. A backend opts in through
+# `CompositorBackend.as_pixel_buffer()`. Implement it on a small adapter class
+# that holds the backend, not on the backend class itself: the seed JIT keeps
+# one vtable per class, so a class's second dispatched trait goes through its
+# first trait's vtable (doc/08_tracking/bug/seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.md).
+trait CompositorPixelBuffer:
+    fn get_pixel_buffer() -> [u32]
+    fn set_pixel_buffer_override(pixels: [u32])
+
+trait CompositorBackend:
+    fn width() -> i32
+    fn height() -> i32
+    me clear(color: u32)
+    me fill_rect(x: i32, y: i32, w: i32, h: i32, color: u32)
+    me draw_text(x: i32, y: i32, text_str: text, fg: u32, bg: u32)
+    me draw_char_8x16(x: i32, y: i32, ch: u8, fg: u32, bg: u32)
+    me put_pixel(x: i32, y: i32, color: u32)
+    me blit_pixels(x: i32, y: i32, w: i32, h: i32, pixels: [u32])
+    me present()
+    me present_rect(x: i32, y: i32, w: i32, h: i32)
+    fn as_glass_capable() -> CompositorGlassCapable?
+    # None unless the backend keeps a CPU pixel mirror (see CompositorPixelBuffer).
+    fn as_pixel_buffer() -> CompositorPixelBuffer?:
+        None
+    # Explicit damage-reporting contract (see
+    # `doc/03_plan/os/simpleos/screens/ws_d3_damage_present_investigation.md`
+    # §9): pixel mutators (glass_dispatch.spl, text_render.spl) read the
+    # backend's mirror through `as_pixel_buffer().get_pixel_buffer()`, edit it
+    # and hand it back with `set_pixel_buffer_override()`. The backend cannot
+    # infer what changed from that write-back, so each mutator reports the
+    # region it just touched instead. Backends with no damage consumer implement
+    # this as a no-op (the default below); only `Engine2dCompositorBackend`
+    # records it today.
+    me report_damage(x: i32, y: i32, w: i32, h: i32):
+        pass_dn
+
+
+export CompositorGlassCapable, CompositorPixelBuffer, CompositorBackend

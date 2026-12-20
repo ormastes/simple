@@ -1,0 +1,399 @@
+"""Code-level module relation facts extracted from Simple source and serialized to SDN."""
+
+use std.common.traceability.model.{TraceTextOrder, trace_text_order}
+
+pub enum CodeRelationKind:
+    Import
+    Call
+    Implement
+    Inherit
+    Export
+    Use
+
+pub fn code_relation_kind_name(kind: CodeRelationKind) -> text:
+    match kind:
+        case CodeRelationKind.Import: "import"
+        case CodeRelationKind.Call: "call"
+        case CodeRelationKind.Implement: "implement"
+        case CodeRelationKind.Inherit: "inherit"
+        case CodeRelationKind.Export: "export"
+        case CodeRelationKind.Use: "use"
+
+pub fn code_relation_kind_parse(name: text) -> Result<CodeRelationKind, text>:
+    match name:
+        case "import": Ok(CodeRelationKind.Import)
+        case "call": Ok(CodeRelationKind.Call)
+        case "implement": Ok(CodeRelationKind.Implement)
+        case "inherit": Ok(CodeRelationKind.Inherit)
+        case "export": Ok(CodeRelationKind.Export)
+        case "use": Ok(CodeRelationKind.Use)
+        case _: Err("CODE-RELATION-INVALID: unknown relation kind '{name}'")
+
+# @allow(primitive_api): line is a 1-based source line coordinate
+pub struct CodeRelationFactV1:
+    source_module: text
+    target_module: text
+    relation_kind: CodeRelationKind
+    symbol: text
+    line: i64
+
+struct _ModuleSymbol:
+    mod_name: text
+    sym_name: text
+
+fn _strip_inline_comment(raw: text) -> text:
+    val n = raw.byte_len()
+    var in_quote = 0
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i).to_i64()
+        if in_quote != 0:
+            if b == 92 and i + 1 < n:
+                i = i + 2
+                continue
+            if b == in_quote:
+                in_quote = 0
+        else:
+            if b == 34 or b == 39:
+                in_quote = b
+            elif b == 35:
+                return raw.substring(0, i)
+        i = i + 1
+    raw
+
+fn _find_sub(haystack: text, needle: text) -> i64:
+    haystack.index_of(needle) ?? -1
+
+fn _strip_alias(item: text) -> text:
+    val trimmed = item.trim()
+    val idx = _find_sub(trimmed, " as ")
+    if idx >= 0:
+        return trimmed.substring(0, idx).trim()
+    trimmed
+
+fn _strip_generics(item: text) -> text:
+    val trimmed = item.trim()
+    val idx = _find_sub(trimmed, "<")
+    if idx >= 0:
+        return trimmed.substring(0, idx).trim()
+    trimmed
+
+fn _skip_leading_generics(s: text) -> text:
+    val trimmed = s.trim()
+    if not trimmed.starts_with("<"):
+        return trimmed
+    val n = trimmed.byte_len()
+    var depth = 0
+    var i = 0
+    while i < n:
+        val b = trimmed.byte_at(i).to_i64()
+        if b == 60:
+            depth = depth + 1
+        elif b == 62:
+            depth = depth - 1
+            if depth == 0:
+                return trimmed.substring(i + 1, n).trim()
+        i = i + 1
+    trimmed
+
+fn _split_module_symbol(ref_text: text, default_module: text) -> _ModuleSymbol:
+    val clean = _strip_generics(ref_text)
+    val parts = clean.split(".")
+    if parts.len() <= 1:
+        return _ModuleSymbol(mod_name: default_module, sym_name: clean)
+    var mod_parts: [text] = []
+    var i = 0
+    while i < parts.len() - 1:
+        mod_parts.push(parts[i])
+        i = i + 1
+    _ModuleSymbol(mod_name: mod_parts.join("."), sym_name: parts[parts.len() - 1])
+
+fn _extract_use_or_import(module_name: text, body: text, kind: CodeRelationKind, line: i64) -> [CodeRelationFactV1]:
+    var out: [CodeRelationFactV1] = []
+    var spec = body.trim()
+    if spec.starts_with("lazy "):
+        spec = spec.substring(5, spec.byte_len()).trim()
+    if spec == "":
+        return out
+    val open_idx = _find_sub(spec, ".{{")
+    if open_idx >= 0:
+        val target_mod = spec.substring(0, open_idx).trim()
+        val rest = spec.substring(open_idx + 2, spec.byte_len())
+        val close_raw = _find_sub(rest, "}}")
+        val close_idx = if close_raw >= 0: close_raw else: rest.byte_len()
+        val inner = rest.substring(0, close_idx)
+        for part in inner.split(","):
+            val sym = _strip_alias(part)
+            if sym != "" and target_mod != "":
+                out.push(CodeRelationFactV1(
+                    source_module: module_name,
+                    target_module: target_mod,
+                    relation_kind: kind,
+                    symbol: sym,
+                    line: line
+                ))
+        return out
+    if spec.ends_with(".*"):
+        val target_mod = spec.substring(0, spec.byte_len() - 2).trim()
+        if target_mod != "":
+            out.push(CodeRelationFactV1(
+                source_module: module_name,
+                target_module: target_mod,
+                relation_kind: kind,
+                symbol: "*",
+                line: line
+            ))
+        return out
+    val target_mod = _strip_alias(spec)
+    if target_mod != "":
+        out.push(CodeRelationFactV1(
+            source_module: module_name,
+            target_module: target_mod,
+            relation_kind: kind,
+            symbol: "",
+            line: line
+        ))
+    out
+
+fn _extract_export(module_name: text, body: text, line: i64) -> [CodeRelationFactV1]:
+    val spec = body.trim()
+    if spec == "":
+        return []
+    if spec.contains(".{{") or spec.ends_with(".*"):
+        return _extract_use_or_import(module_name, spec, CodeRelationKind.Export, line)
+    var out: [CodeRelationFactV1] = []
+    for part in spec.split(","):
+        val sym = _strip_alias(part)
+        if sym != "":
+            out.push(CodeRelationFactV1(
+                source_module: module_name,
+                target_module: module_name,
+                relation_kind: CodeRelationKind.Export,
+                symbol: sym,
+                line: line
+            ))
+    out
+
+fn _extract_impl(module_name: text, trimmed: text, line: i64) -> [CodeRelationFactV1]:
+    var rest = trimmed.substring(4, trimmed.byte_len())
+    rest = _skip_leading_generics(rest)
+    val colon_idx = _find_sub(rest, ":")
+    val header = if colon_idx >= 0: rest.substring(0, colon_idx) else: rest
+    val for_idx = _find_sub(header, " for ")
+    if for_idx >= 0:
+        val trait_raw = header.substring(0, for_idx).trim()
+        if trait_raw == "":
+            return []
+        val ms = _split_module_symbol(trait_raw, module_name)
+        return [CodeRelationFactV1(
+            source_module: module_name,
+            target_module: ms.mod_name,
+            relation_kind: CodeRelationKind.Implement,
+            symbol: ms.sym_name,
+            line: line
+        )]
+    []
+
+fn _extract_inherit(module_name: text, trimmed: text, line: i64) -> [CodeRelationFactV1]:
+    var decl = trimmed
+    if decl.starts_with("pub "):
+        decl = decl.substring(4, decl.byte_len()).trim()
+    val has_type_kw = decl.starts_with("class ") or decl.starts_with("trait ") or decl.starts_with("struct ")
+    if not has_type_kw:
+        return []
+    val colon_idx = _find_sub(decl, ":")
+    val header = if colon_idx >= 0: decl.substring(0, colon_idx) else: decl
+    var out: [CodeRelationFactV1] = []
+    val ext_idx = _find_sub(header, " extends ")
+    if ext_idx >= 0:
+        val base_list = header.substring(ext_idx + 9, header.byte_len()).trim()
+        for part in base_list.split(","):
+            val clean = _strip_generics(part)
+            if clean != "":
+                val ms = _split_module_symbol(clean, module_name)
+                out.push(CodeRelationFactV1(
+                    source_module: module_name,
+                    target_module: ms.mod_name,
+                    relation_kind: CodeRelationKind.Inherit,
+                    symbol: ms.sym_name,
+                    line: line
+                ))
+        return out
+    val open_idx = _find_sub(header, "(")
+    if open_idx >= 0:
+        val after = header.substring(open_idx + 1, header.byte_len())
+        val close_idx = _find_sub(after, ")")
+        if close_idx >= 0:
+            val inner = after.substring(0, close_idx).trim()
+            if inner != "" and not inner.contains(":"):
+                for part in inner.split(","):
+                    val clean = _strip_generics(part)
+                    if clean != "":
+                        val ms = _split_module_symbol(clean, module_name)
+                        out.push(CodeRelationFactV1(
+                            source_module: module_name,
+                            target_module: ms.mod_name,
+                            relation_kind: CodeRelationKind.Inherit,
+                            symbol: ms.sym_name,
+                            line: line
+                        ))
+    out
+
+fn _parse_statement(module_name: text, stmt: text, line: i64) -> [CodeRelationFactV1]:
+    val trimmed = stmt.trim()
+    if trimmed == "":
+        return []
+    if trimmed.starts_with("use "):
+        return _extract_use_or_import(module_name, trimmed.substring(4, trimmed.byte_len()), CodeRelationKind.Use, line)
+    if trimmed.starts_with("import "):
+        return _extract_use_or_import(module_name, trimmed.substring(7, trimmed.byte_len()), CodeRelationKind.Import, line)
+    if trimmed.starts_with("export "):
+        return _extract_export(module_name, trimmed.substring(7, trimmed.byte_len()), line)
+    if trimmed.starts_with("impl ") or trimmed.starts_with("impl<"):
+        return _extract_impl(module_name, trimmed, line)
+    _extract_inherit(module_name, trimmed, line)
+
+pub fn code_relation_facts_from_source(module_name: text, source: text) -> [CodeRelationFactV1]:
+    val normalized_src = source.replace("\r\n", "\n")
+    val lines = normalized_src.split("\n")
+    var out: [CodeRelationFactV1] = []
+    var doc_fence = ""
+    var pending_stmt = ""
+    var pending_line = 0
+    var line_num = 1
+    for raw in lines:
+        val trimmed_raw = raw.trim()
+        if doc_fence != "":
+            if trimmed_raw.contains(doc_fence):
+                doc_fence = ""
+            line_num = line_num + 1
+            continue
+        if trimmed_raw.starts_with("\"\"\""):
+            val rest = trimmed_raw.substring(3, trimmed_raw.byte_len())
+            if not rest.contains("\"\"\""):
+                doc_fence = "\"\"\""
+            line_num = line_num + 1
+            continue
+        if trimmed_raw.starts_with("'''"):
+            val rest = trimmed_raw.substring(3, trimmed_raw.byte_len())
+            if not rest.contains("'''"):
+                doc_fence = "'''"
+            line_num = line_num + 1
+            continue
+
+        val clean = _strip_inline_comment(raw).trim()
+        if clean == "":
+            line_num = line_num + 1
+            continue
+
+        if pending_stmt != "":
+            pending_stmt = pending_stmt + " " + clean
+            if clean.contains("}}"):
+                for fact in _parse_statement(module_name, pending_stmt, pending_line):
+                    out.push(fact)
+                pending_stmt = ""
+                pending_line = 0
+            line_num = line_num + 1
+            continue
+
+        val starts_import_block = clean.starts_with("use ") or clean.starts_with("import ") or clean.starts_with("export ")
+        if starts_import_block and clean.contains("{{") and not clean.contains("}}"):
+            pending_stmt = clean
+            pending_line = line_num
+            line_num = line_num + 1
+            continue
+
+        for fact in _parse_statement(module_name, clean, line_num):
+            out.push(fact)
+        line_num = line_num + 1
+
+    if pending_stmt != "":
+        for fact in _parse_statement(module_name, pending_stmt, pending_line):
+            out.push(fact)
+    out
+
+fn _fact_dedup_key(fact: CodeRelationFactV1) -> text:
+    val kind_s = code_relation_kind_name(fact.relation_kind)
+    "{fact.source_module}\t{fact.target_module}\t{kind_s}\t{fact.symbol}"
+
+fn _fact_before(left: CodeRelationFactV1, right: CodeRelationFactV1) -> bool:
+    if left.source_module != right.source_module:
+        return trace_text_order(left.source_module, right.source_module) == TraceTextOrder.Before
+    if left.target_module != right.target_module:
+        return trace_text_order(left.target_module, right.target_module) == TraceTextOrder.Before
+    val lk = code_relation_kind_name(left.relation_kind)
+    val rk = code_relation_kind_name(right.relation_kind)
+    if lk != rk:
+        return trace_text_order(lk, rk) == TraceTextOrder.Before
+    if left.symbol != right.symbol:
+        return trace_text_order(left.symbol, right.symbol) == TraceTextOrder.Before
+    left.line < right.line
+
+fn _sort_facts(facts: [CodeRelationFactV1]) -> [CodeRelationFactV1]:
+    val total = facts.len()
+    if total < 2:
+        return facts
+    val middle = total / 2
+    var left_in: [CodeRelationFactV1] = []
+    var right_in: [CodeRelationFactV1] = []
+    var idx = 0
+    while idx < middle:
+        left_in.push(facts[idx])
+        idx = idx + 1
+    while idx < total:
+        right_in.push(facts[idx])
+        idx = idx + 1
+    val left = _sort_facts(left_in)
+    val right = _sort_facts(right_in)
+    var out: [CodeRelationFactV1] = []
+    var i = 0
+    var j = 0
+    while i < left.len() and j < right.len():
+        if _fact_before(right[j], left[i]):
+            out.push(right[j])
+            j = j + 1
+        else:
+            out.push(left[i])
+            i = i + 1
+    while i < left.len():
+        out.push(left[i])
+        i = i + 1
+    while j < right.len():
+        out.push(right[j])
+        j = j + 1
+    out
+
+pub fn code_relation_facts_normalize(facts: [CodeRelationFactV1]) -> [CodeRelationFactV1]:
+    var best_by_key: Dict<text, CodeRelationFactV1> = {}
+    var keys: [text] = []
+    for fact in facts:
+        val key = _fact_dedup_key(fact)
+        if not best_by_key.contains_key(key):
+            best_by_key[key] = fact
+            keys.push(key)
+        else:
+            val prev = best_by_key[key]
+            if fact.line < prev.line:
+                best_by_key[key] = fact
+    var unique: [CodeRelationFactV1] = []
+    for key in keys:
+        unique.push(best_by_key[key])
+    _sort_facts(unique)
+
+fn _sdn_esc(v: text) -> text:
+    v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+
+pub fn code_relation_facts_to_sdn(facts: [CodeRelationFactV1]) -> text:
+    val sorted = code_relation_facts_normalize(facts)
+    var out = "code_relation_facts:\n"
+    out = out + "  schema: \"simple.code-relation-facts/v1\"\n"
+    out = out + "  count: {sorted.len()}\n"
+    out = out + "facts |source_module, target_module, relation_kind, symbol, line|\n"
+    for f in sorted:
+        val kind_s = code_relation_kind_name(f.relation_kind)
+        out = out + "  \"{_sdn_esc(f.source_module)}\", \"{_sdn_esc(f.target_module)}\", \"{_sdn_esc(kind_s)}\", \"{_sdn_esc(f.symbol)}\", {f.line}\n"
+    out
+
+export CodeRelationKind, code_relation_kind_name, code_relation_kind_parse
+export CodeRelationFactV1
+export code_relation_facts_from_source, code_relation_facts_normalize, code_relation_facts_to_sdn

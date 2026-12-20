@@ -1,0 +1,111 @@
+"""
+## Purpose and audience
+
+Unit specification for deterministic contiguous chunk batching, chunk timeout
+scaling, and multi-file child-stats parsing in `app.io.cli_lint_commands`.
+Audience: CLI lint and parallel fan-out maintainers.
+"""
+# @cover src/app/io/cli_lint_commands.spl 80%
+# @req REQ-LINT-SCAN-001
+
+use std.spec.*
+use std.spec.step
+use app.io.cli_lint_commands.{
+    cli_lint_partition_chunks_v1,
+    cli_lint_chunk_timeout_s_v1,
+    cli_lint_parse_child_stats_v1
+}
+
+describe "cli lint chunk fan-out helpers":
+    it "partitions empty, single, and worker-bounded inputs in contiguous order":
+        # @req REQ-LINT-SCAN-001
+        step("Return no chunks for an empty file list")
+        val empty_chunks = cli_lint_partition_chunks_v1([], 4)
+        expect(empty_chunks.len()).to_equal(0)
+
+        step("Return a single chunk when only one file is given")
+        val single_chunks = cli_lint_partition_chunks_v1(["a.spl"], 4)
+        expect(single_chunks.len()).to_equal(1)
+        expect(single_chunks[0].len()).to_equal(1)
+        expect(single_chunks[0][0]).to_equal("a.spl")
+
+        step("Clamp non-positive worker counts to one contiguous chunk")
+        val one_worker_chunks = cli_lint_partition_chunks_v1(["a.spl", "b.spl", "c.spl"], 0)
+        expect(one_worker_chunks.len()).to_equal(1)
+        expect(one_worker_chunks[0].len()).to_equal(3)
+        expect(one_worker_chunks[0][0]).to_equal("a.spl")
+        expect(one_worker_chunks[0][2]).to_equal("c.spl")
+
+        step("Cap chunk count at files.len() when workers exceed files")
+        val capped_chunks = cli_lint_partition_chunks_v1(["a.spl", "b.spl"], 5)
+        expect(capped_chunks.len()).to_equal(2)
+        expect(capped_chunks[0].len()).to_equal(1)
+        expect(capped_chunks[0][0]).to_equal("a.spl")
+        expect(capped_chunks[1].len()).to_equal(1)
+        expect(capped_chunks[1][0]).to_equal("b.spl")
+
+    it "balances even and uneven file lists into contiguous chunks preserving input order":
+        # @req REQ-LINT-SCAN-001
+        step("Split four files across two workers evenly")
+        val even_chunks = cli_lint_partition_chunks_v1(["f0", "f1", "f2", "f3"], 2)
+        expect(even_chunks.len()).to_equal(2)
+        expect(even_chunks[0].len()).to_equal(2)
+        expect(even_chunks[1].len()).to_equal(2)
+        expect(even_chunks[0][0]).to_equal("f0")
+        expect(even_chunks[0][1]).to_equal("f1")
+        expect(even_chunks[1][0]).to_equal("f2")
+        expect(even_chunks[1][1]).to_equal("f3")
+
+        step("Assign remainder files to the leading chunks while keeping contiguous order")
+        val uneven_chunks = cli_lint_partition_chunks_v1(["f0", "f1", "f2", "f3", "f4", "f5", "f6"], 3)
+        expect(uneven_chunks.len()).to_equal(3)
+        expect(uneven_chunks[0].len()).to_equal(3)
+        expect(uneven_chunks[1].len()).to_equal(2)
+        expect(uneven_chunks[2].len()).to_equal(2)
+        expect(uneven_chunks[0][0]).to_equal("f0")
+        expect(uneven_chunks[0][2]).to_equal("f2")
+        expect(uneven_chunks[1][0]).to_equal("f3")
+        expect(uneven_chunks[1][1]).to_equal("f4")
+        expect(uneven_chunks[2][0]).to_equal("f5")
+        expect(uneven_chunks[2][1]).to_equal("f6")
+
+    it "scales child timeout by chunk length with floor and safe cap":
+        # @req REQ-LINT-SCAN-001
+        step("Scale positive per-file timeout by chunk length")
+        expect(cli_lint_chunk_timeout_s_v1(30, 3)).to_equal(90)
+
+        step("Floor chunk timeout at per-file base when chunk length is non-positive")
+        expect(cli_lint_chunk_timeout_s_v1(30, 0)).to_equal(30)
+
+        step("Fallback to LINT_CHILD_TIMEOUT_S when per-file timeout is non-positive")
+        expect(cli_lint_chunk_timeout_s_v1(0, 2)).to_equal(1800)
+
+        step("Cap very large scaled timeouts safely")
+        val capped = cli_lint_chunk_timeout_s_v1(900, 10)
+        expect(capped >= 900).to_equal(true)
+        expect(capped <= 3600).to_equal(true)
+
+    it "parses multi-file child stats lines and classifies missing-stats chunk failures":
+        # @req REQ-LINT-SCAN-001
+        step("Parse a multi-file @@LINT-CHILD-STATS payload")
+        val multi = cli_lint_parse_child_stats_v1("diag1\n@@LINT-CHILD-STATS 3 1 2 4 1 2 1 5 0 0 0\n", 1)
+        expect(multi.has_stats).to_equal(true)
+        expect(multi.cleaned_stdout).to_equal("diag1")
+        expect(multi.diagnostic_files).to_equal(3u32)
+        expect(multi.error_files).to_equal(1u32)
+        expect(multi.warning_files).to_equal(2u32)
+        expect(multi.completed_files).to_equal(4u32)
+        expect(multi.not_linted_files).to_equal(1)
+        expect(multi.failed_files).to_equal(2)
+        expect(multi.child_exit).to_equal(1)
+        expect(multi.exempt_mask_lo).to_equal(5)
+        expect(multi.timed_out).to_equal(false)
+
+        step("Classify missing-stats exit 124 as timeout and non-124 as crash")
+        val timed_out = cli_lint_parse_child_stats_v1("", 124)
+        expect(timed_out.has_stats).to_equal(false)
+        expect(timed_out.timed_out).to_equal(true)
+        val crashed = cli_lint_parse_child_stats_v1("", 139)
+        expect(crashed.has_stats).to_equal(false)
+        expect(crashed.timed_out).to_equal(false)
+        expect(crashed.crashed).to_equal(true)

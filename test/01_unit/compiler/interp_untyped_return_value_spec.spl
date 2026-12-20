@@ -1,0 +1,95 @@
+"""
+## Purpose and audience
+
+Purpose: a function with no declared return type hands its value back on the
+interpreter exactly as on the compiled lanes.
+Audience: engineers changing the seed interpreter's call paths.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/interp_untyped_return_value_spec.spl`.
+2. Every scenario must pass; a failure means an untyped-return value is lost.
+
+## Compatibility and limitations
+
+Shells out to `simple run` under `SIMPLE_EXECUTION_MODE=interpret` and `jit`.
+Set SIMPLE_BIN to target a specific binary; default `bin/simple`.
+"""
+
+"""
+# Untyped-return functions keep their value on the interpreter
+
+Bug `interp_fast_fn_untyped_return_nil_2026-12-09`: the seed interpreter's
+scalar fast path (`interpreter_call/core/fast_fn.rs`) classified an undeclared
+return type as unit, so every fast-path-eligible body (i64/bool scalars,
+untyped params) returned nil: `fn untr(a: i64, b): a + b` printed nil for
+`untr(3, 4)` while every compiled lane printed 7, and `ts[ident(2)]` failed
+with "cannot index array with type `nil`". f64, text, struct and Optional
+bodies were never fast-path eligible and were always right.
+
+The spec shells out because `bin/simple test` runs specs in one engine; each
+engine is named explicitly and compared with pinned ground truth.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io.{process_run, env_get}
+
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn run_engine(mode: text) -> text:
+    val command = "SIMPLE_EXECUTION_MODE=" + mode + " " + simple_binary() + " run test/fixtures/interp_untyped_return/untyped_return_shapes.spl"
+    val (stdout, stderr, _code) = process_run("/bin/sh", ["-c", command])
+    stdout + stderr
+
+fn interp_output() -> text:
+    run_engine("interpret")
+
+fn jit_output() -> text:
+    run_engine("jit")
+
+fn expect_scalar_rows(out: text):
+    expect(out).to_contain("i64_untyped_param=7")
+    expect(out).to_contain("lit_int=5")
+    expect(out).to_contain("local_int=7")
+    expect(out).to_contain("ret_int=42")
+    expect(out).to_contain("bool_true=true bool_false=false")
+    expect(out).to_contain("if_tail=6")
+    expect(out).to_contain("typed_caller=42")
+    expect(out).to_contain("index=e2")
+
+fn expect_boxed_rows(out: text):
+    expect(out).to_contain("f64=2.5 f64_scaled=3.0")
+    expect(out).to_contain("text=hi")
+    expect(out).to_contain("struct=1,2")
+    expect(out).to_contain("opt_some=4 opt_none=-1")
+    expect(out).to_contain("procs_done")
+
+describe "untyped-return function values":
+    # @manual scenario evidence
+
+    it "returns i64 and bool results on the interpreter":
+        # @req REQ-SSPEC-UNIT
+        step("returns i64 and bool results on the interpreter")
+        val out = interp_output()
+        expect_not(out.contains("=nil"))
+        expect_scalar_rows(out)
+
+    it "keeps f64, text, struct and Optional results and unit procedures on the interpreter":
+        # @req REQ-SSPEC-UNIT
+        step("keeps f64, text, struct and Optional results and unit procedures on the interpreter")
+        expect_boxed_rows(interp_output())
+
+    it "agrees with the JIT lane":
+        # @req REQ-SSPEC-UNIT
+        step("agrees with the JIT lane")
+        val out = jit_output()
+        expect_scalar_rows(out)
+        expect_boxed_rows(out)

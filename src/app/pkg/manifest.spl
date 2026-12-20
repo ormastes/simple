@@ -1,0 +1,291 @@
+#![allow(REQC004)]
+# Package Manager - Manifest (package.sdn) Parser
+#
+# Parses the package manifest from SDN format.
+# Fields: name, version, description, author, license, dependencies.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.parser.{parse_config}
+use std.common.sdn.value.{SdnValue}
+use app.pkg.version.{SemVer, VersionConstraint}
+use std.io_runtime.{file_exists, file_read}
+
+# A single dependency entry
+pub struct Dependency:
+    name: text
+    version_constraint: text        # Raw constraint string (e.g., "^1.0.0", "*")
+    git_url: text                   # Git URL (empty if not a git dep)
+    git_branch: text                # Git branch (default "main")
+    git_tag: text                   # Git tag (empty if not specified)
+    git_rev: text                   # Git commit rev (empty if not specified)
+    path: text                      # Local path dependency (empty if not path dep)
+
+impl Dependency:
+    # reason: Public Dependency predicate reports whether dependency uses Git source
+    @allow(primitive_api)
+    fn is_git() -> bool:
+        self.git_url != ""
+
+    # reason: Public Dependency predicate reports whether dependency uses local path
+    @allow(primitive_api)
+    fn is_path() -> bool:
+        self.path != ""
+
+    # reason: Public Dependency predicate reports whether dependency uses registry
+    @allow(primitive_api)
+    fn is_registry() -> bool:
+        not self.is_git() and not self.is_path()
+
+    fn cache_key() -> text:
+        """Key for local cache directory naming."""
+        if self.is_git():
+            val reference = if self.git_tag != "":
+                "tag:" + self.git_tag
+            elif self.git_rev != "":
+                "commit:" + self.git_rev
+            else:
+                "branch:" + self.git_branch
+            sha256_text("simple-package-git-cache-v2:" + "{self.git_url.byte_len()}:" + self.git_url + reference)
+        elif self.is_path():
+            "path-{self.name}"
+        else:
+            "{self.name}-{self.version_constraint}"
+
+    fn legacy_git_cache_key() -> text:
+        """Find an existing verified locked checkout using the original layout."""
+        var key = self.git_url
+        key = key.replace("https://", "")
+        key = key.replace("http://", "")
+        key = key.replace("git@", "")
+        key = key.replace(":", "-")
+        key = key.replace("/", "-")
+        key = key.replace(".git", "")
+        "{key}-{self.git_rev}"
+
+    fn to_text() -> text:
+        if self.is_git():
+            var s = "{self.name} (git: {self.git_url}"
+            if self.git_tag != "":
+                s = "{s}, tag: {self.git_tag}"
+            elif self.git_rev != "":
+                s = "{s}, rev: {self.git_rev}"
+            elif self.git_branch != "main":
+                s = "{s}, branch: {self.git_branch}"
+            "{s})"
+        elif self.is_path():
+            "{self.name} (path: {self.path})"
+        else:
+            "{self.name} ({self.version_constraint})"
+
+
+# Package manifest (parsed from package.sdn)
+pub struct PackageManifest:
+    name: text
+    version: text
+    description: text
+    author: text
+    license: text
+    main_entry: text
+    dependencies: [Dependency]
+    dev_dependencies: [Dependency]
+
+impl PackageManifest:
+    static fn empty() -> PackageManifest:
+        PackageManifest(
+            name: "",
+            version: "0.1.0",
+            description: "",
+            author: "",
+            license: "",
+            main_entry: "src/main.spl",
+            dependencies: [],
+            dev_dependencies: []
+        )
+
+    fn find_dep(dep_name: text) -> Dependency?:
+        """Find a dependency by name in regular deps."""
+        for dep in self.dependencies:
+            if dep.name == dep_name:
+                return Some(dep)
+        nil
+
+    fn find_dev_dep(dep_name: text) -> Dependency?:
+        """Find a dependency by name in dev deps."""
+        for dep in self.dev_dependencies:
+            if dep.name == dep_name:
+                return Some(dep)
+        nil
+
+    # reason: Public manifest query checks if dependency name exists in deps or dev_dependencies
+    @allow(primitive_api)
+    fn has_dep(dep_name: text) -> bool:
+        self.find_dep(dep_name).is_some() or self.find_dev_dep(dep_name).is_some()
+
+
+# Parse dependency dict entry from SDN value
+fn parse_dep_entry(name: text, value: SdnValue) -> Dependency:
+    var version_constraint = "*"
+    var git_url = ""
+    var git_branch = "main"
+    var git_tag = ""
+    var git_rev = ""
+    var path = ""
+
+    match value:
+        case SdnValue.String(s):
+            # Simple version constraint: "http: ^1.0"
+            version_constraint = s
+        case SdnValue.Dict(d):
+            # Complex dependency: {git: "...", branch: "main"}
+            val ver = d.get("version")
+            if val Some(item) = ver:
+                match item:
+                    case SdnValue.String(s): version_constraint = s
+                    case _: pass
+
+            val git = d.get("git")
+            if val Some(item) = git:
+                match item:
+                    case SdnValue.String(s): git_url = s
+                    case _: pass
+
+            val branch = d.get("branch")
+            if val Some(item) = branch:
+                match item:
+                    case SdnValue.String(s): git_branch = s
+                    case _: pass
+
+            val tag = d.get("tag")
+            if val Some(item) = tag:
+                match item:
+                    case SdnValue.String(s): git_tag = s
+                    case _: pass
+
+            val rev = d.get("rev")
+            if val Some(item) = rev:
+                match item:
+                    case SdnValue.String(s): git_rev = s
+                    case _: pass
+
+            val p = d.get("path")
+            if val Some(item) = p:
+                match item:
+                    case SdnValue.String(s): path = s
+                    case _: pass
+        case _:
+            pass
+
+    Dependency(
+        name: name,
+        version_constraint: version_constraint,
+        git_url: git_url,
+        git_branch: git_branch,
+        git_tag: git_tag,
+        git_rev: git_rev,
+        path: path
+    )
+
+
+# Parse a dependencies section (dict of name -> constraint/config)
+fn parse_deps_dict(value: SdnValue?) -> [Dependency]:
+    var deps: [Dependency] = []
+    val section = match value:
+        Some(item): item
+        _: return deps
+    match section:
+        case SdnValue.Dict(d):
+            for (name, v) in d:
+                deps.push(parse_dep_entry(name, v))
+        case _:
+            pass
+    deps
+
+
+# Parse package.sdn from source text
+fn _package_manifest_text(record: SdnValue, field: text) -> text?:
+    match record.get(field):
+        case Some(SdnValue.String(value)): Some(value)
+        case _: None
+
+fn _package_manifest_metadata(root: SdnValue, package: SdnValue, field: text, default: text) -> Result<text, text>:
+    val flat = _package_manifest_text(root, field)
+    match _package_manifest_text(package, field):
+        case Some(nested):
+            if (flat ?? nested) != nested:
+                return Err("Conflicting package.sdn values for '{field}'")
+            Ok(nested)
+        case _: Ok(flat ?? default)
+
+fn parse_manifest(source: text, install_inputs: bool = false) -> Result<PackageManifest, text>:
+    match parse_config(source):
+        case Err(e): Err("Failed to parse package.sdn: {e}")
+        case Ok(root): _bind_package_manifest(root, install_inputs)
+
+# Parse package.sdn using strict install dependency validation.
+pub fn parse_install_manifest(source: text) -> Result<PackageManifest, text>:
+    parse_manifest(source, true)
+
+fn _bind_package_manifest(root: SdnValue, install_inputs: bool = false) -> Result<PackageManifest, text>:
+    val package: SdnValue = root.get("package") ?? SdnValue.Null
+    val raw_name = _package_manifest_metadata(root, package, "name", "")?
+    val name = if raw_name != "": raw_name else: _package_manifest_metadata(root, package, "id", "")?
+    val version = _package_manifest_metadata(root, package, "version", "0.1.0")?
+    val description = _package_manifest_metadata(root, package, "description", "")?
+    val author = _package_manifest_metadata(root, package, "author", "")?
+    val license = _package_manifest_metadata(root, package, "license", "")?
+    val main_entry = _package_manifest_metadata(root, package, "main", "src/main.spl")?
+    val deps = if install_inputs: _install_manifest_dependencies(root, "dependencies")? else: parse_deps_dict(root.get("dependencies"))
+    val dev_deps = if install_inputs: _install_manifest_dependencies(root, "dev_dependencies")? else: parse_deps_dict(root.get("dev_dependencies"))
+    Ok(PackageManifest(name: name, version: version, description: description, author: author, license: license,
+        main_entry: main_entry, dependencies: deps, dev_dependencies: dev_deps))
+
+
+fn _install_manifest_dependencies(root: SdnValue, field: text) -> Result<[Dependency], text>:
+    val top = root.get(field)
+    val nested = match root.get("project"):
+        case Some(project): project.get(field)
+        case None: None
+    if top.? and nested.?:
+        return Err("Declare '{field}' once, at the manifest root or in 'project'")
+    val configured = match top:
+        case Some(value): Some(value)
+        case None: nested
+    match configured:
+        case None: Ok([])
+        case Some(SdnValue.Null): Ok([])
+        case Some(SdnValue.Dict(items)): Ok(parse_deps_dict(Some(SdnValue.Dict(items))))
+        case Some(SdnValue.Array(items)):
+            if items.len() == 0:
+                return Ok([])
+            Err("Package install requires a '{field}' mapping. Resolve interface declarations with 'simple lock'.")
+        case _: Err("Package install requires a '{field}' mapping")
+
+# Parse package.sdn from file path
+pub fn parse_manifest_file(path: text) -> Result<PackageManifest, text>:
+    if not file_exists(path):
+        return Err("Manifest file not found: {path}")
+    val source = file_read(path)
+    if source == "" or source == nil:
+        return Err("Manifest file is empty: {path}")
+    parse_manifest(source)
+
+
+# Generate package.sdn content for a new project
+fn generate_manifest(name: text, version: text, description: text, author: text, license: text) -> text:
+    var lines: [text] = []
+    lines.push("package:")
+    lines.push("    name: {name}")
+    lines.push("    version: {version}")
+    if description != "":
+        lines.push("    description: \"{description}\"")
+    if author != "":
+        lines.push("    author: \"{author}\"")
+    if license != "":
+        lines.push("    license: {license}")
+    lines.push("    main: src/main.spl")
+    lines.push("")
+    lines.push("dependencies:")
+    lines.push("")
+    lines.push("dev_dependencies:")
+    lines.push("")
+    lines.join("\n")

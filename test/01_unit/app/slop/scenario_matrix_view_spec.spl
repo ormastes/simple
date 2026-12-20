@@ -1,0 +1,129 @@
+# Purpose: verify Slop feature x layer matrix across GUI, TUI, and SPipe (S2 & Example C).
+# @req REQ-TRC-MATRIX-UI-001
+use std.spec
+use std.spec.step
+use std.common.traceability.model.*
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.case_events.{
+    TraceAttemptObservationBundleV1, TraceCaptureCompletenessV1, TraceTransitionEventV1
+}
+use app.traceability.query_scenario_matrix_v1.{
+    ModuleArchitectureMembershipV1, query_scenario_matrix_v1
+}
+use app.slop.session.{SlopSession}
+use app.slop.matrix.{
+    SlopPropertySummaryV1, slop_render_matrix_table_v1, slop_render_matrix_tui_v1
+}
+use app.llm_caret.finish_review_v1.{CaretSlopSelectionV1}
+use common.ui.widget.{WidgetNode}
+
+fn _example_c_graph() -> TraceGraph:
+    val subj = SnapshotSubject(
+        repository_id: "repo", snapshot_id: "snap-ex-c", kind: "committed",
+        revision_id: "r1", tree_id: "tree-ex-c", object_format: "sha1"
+    )
+    TraceGraph(
+        subject: subj, input_manifest_id: "inputs-ex-c",
+        nodes: [
+            TraceNode(id: "publication", kind: TraceNodeKind.Feature, title: "Evidence publication"),
+            TraceNode(id: "review", kind: TraceNodeKind.Feature, title: "Task review"),
+            TraceNode(id: "result_store", kind: TraceNodeKind.SourceFile, title: "Result Store"),
+            TraceNode(id: "caret_inspector", kind: TraceNodeKind.SourceFile, title: "Caret Inspector")
+        ],
+        test_definitions: [], claims: [],
+        edges: [
+            TraceEdge(id: "e1", from_id: "publication", relation: TraceRelation.Contains, to_id: "result_store"),
+            TraceEdge(id: "e2", from_id: "review", relation: TraceRelation.Contains, to_id: "result_store")
+        ],
+        edge_origins: [], origins: [],
+        locators: [
+            TraceLocator(entity_id: "result_store", path: "src/result_store.spl", locator_kind: TraceLocatorKind.Line, locator: "1", blob_id: "b1")
+        ],
+        diagnostics: [], generation_id: "gen-ex-c", complete: TraceCompletenessV1.Complete
+    )
+
+describe "Scenario architecture inspector (S2 & Example C)":
+    it "keeps shared modules, declared edges, and observed hits distinguishable across GUI, TUI, and SPipe":
+        step("build two attempts where only result_store executed and caret_inspector is declared_only")
+        val memberships = [
+            ModuleArchitectureMembershipV1(module_id: "result_store", title: "Result Store", feature_id: "publication", layer_id: "traceability", source_locator: "src/result_store.spl:12"),
+            ModuleArchitectureMembershipV1(module_id: "result_store", title: "Result Store", feature_id: "review", layer_id: "traceability", source_locator: "src/result_store.spl:12"),
+            ModuleArchitectureMembershipV1(module_id: "caret_inspector", title: "Caret Inspector", feature_id: "review", layer_id: "presentation", source_locator: "src/caret.spl:4")
+        ]
+        val graph = _example_c_graph()
+        val tr = [TraceTransitionEventV1(
+            step: 1, worker_id: "w1", sequence: 1, causal_parent: 0,
+            action: "Finish(1)", module_id: "result_store", source_locator: "src/result_store.spl:12",
+            before_state: "shown=None", after_state: "shown=r1", state_delta: "shown:=r1"
+        )]
+        val att1 = TraceAttemptObservationBundleV1(
+            run_id: "run-1", attempt_id: "attempt-1", attempt_number: 1,
+            case_name: "late_result", parameter_digest: "p1", revision_id: "r1",
+            backend: "native", target: "linux", test_outcome: "passed",
+            capture_completeness: TraceCaptureCompletenessV1.Complete,
+            dropped_events: 0, outliving_tasks: 0,
+            module_hits: ["result_store"], transitions: tr
+        )
+        val att2 = TraceAttemptObservationBundleV1(
+            run_id: "run-1", attempt_id: "attempt-2", attempt_number: 2,
+            case_name: "late_result", parameter_digest: "p1", revision_id: "r1",
+            backend: "native", target: "linux", test_outcome: "passed",
+            capture_completeness: TraceCaptureCompletenessV1.Complete,
+            dropped_events: 0, outliving_tasks: 0,
+            module_hits: ["result_store"], transitions: tr
+        )
+        val proj1 = query_scenario_matrix_v1(graph, att1, memberships, ["result_store"], [], [], "model_proven")
+        val proj2 = query_scenario_matrix_v1(graph, att2, memberships, ["result_store"], [], [], "model_proven")
+        val props = [
+            SlopPropertySummaryV1(
+                property_id: "Publication.Fresh",
+                formal_status: "model_proven",
+                attempt_id: "attempt-2",
+                receipt_summary: "Lean finish_preserves_fresh + TLC guarded",
+                counterexample_summary: "",
+                assumptions_summary: "bounded 2 workers"
+            )
+        ]
+
+        var session = SlopSession.new(graph, "ex_c")
+        session.attach_matrix([proj1, proj2], props)
+        expect(session.select_attempt("attempt-2").is_ok()).to_equal(true)
+        expect(session.cell("publication", "traceability").executed_ids()).to_equal(["result_store"])
+        expect(session.cell("review", "traceability").executed_ids()).to_equal(["result_store"])
+        expect(session.unique_executed_ids()).to_equal(["result_store"])
+        expect(session.cell("review", "presentation").status_name()).to_equal("declared_only")
+
+        val opened = session.open_property("Publication.Fresh")
+        expect(opened.is_some()).to_equal(true)
+        expect(session.selected_receipt_attempt()).to_equal("attempt-2")
+
+        step("verify GUI widget, wide/narrow TUI, and SPipe table agree on attempt, revision, and module ID")
+        expect(WidgetNode(id: "ex_c.matrix.header").get_prop("content")).to_contain("attempt=attempt-2")
+        val spipe_table = slop_render_matrix_table_v1(proj2)
+        val tui_wide = slop_render_matrix_tui_v1(proj2, 120, 1, props)
+        val tui_narrow = slop_render_matrix_tui_v1(proj2, 60, 1, props)
+        expect(spipe_table).to_contain("attempt-2")
+        expect(spipe_table).to_contain("result_store")
+        expect(tui_wide).to_contain("attempt-2")
+        expect(tui_narrow).to_contain("Feature: publication")
+        expect(tui_narrow).to_contain("result_store")
+
+        step("verify late stale-revision update is rejected as superseded and Caret deep-link matches")
+        val stale = TraceAttemptObservationBundleV1(
+            run_id: "run-1", attempt_id: "attempt-2", attempt_number: 2,
+            case_name: "late_result", parameter_digest: "p1", revision_id: "r0",
+            backend: "native", target: "linux", test_outcome: "passed",
+            capture_completeness: TraceCaptureCompletenessV1.Complete,
+            dropped_events: 0, outliving_tasks: 0,
+            module_hits: ["result_store"], transitions: []
+        )
+        val stale_proj = query_scenario_matrix_v1(graph, stale, memberships)
+        val rejected = session.accept_late_matrix_update(stale_proj)
+        expect(rejected.is_err()).to_equal(true)
+        expect(session.matrix_state.last_rejection).to_contain("superseded")
+
+        val link = CaretSlopSelectionV1(
+            snapshot_id: "snap-ex-c", revision_id: "r1",
+            scenario_id: "late_result", attempt_id: "attempt-2", finding_id: "IMPC001"
+        )
+        expect(link.deep_link()).to_contain("attempt=attempt-2")

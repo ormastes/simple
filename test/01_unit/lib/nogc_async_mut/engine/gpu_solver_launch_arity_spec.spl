@@ -1,0 +1,44 @@
+# Unit tests for CUDA physics solver rt_cuda_launch_kernel arity & dispatch status (TODO #966)
+
+use std.spec.*
+use std.io_runtime.{read_file_text}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_2d}
+use std.nogc_async_mut.engine.physics.graph.graph_coloring.{ColorAssignment}
+use std.nogc_async_mut.engine.physics.backend_gpu.gpu_solver.{GpuSolver}
+
+fn _has_decl(path: text, expected: text) -> bool:
+    if val src = read_file_text(path):
+        for line in src.split("\n"):
+            if line.split("  #")[0].trim() == expected:
+                return true
+    false
+
+describe "GPU physics solver rt_cuda_launch_kernel ABI contract (#966)":
+    it "declares canonical 9-arg module/func_name/dims/args_ptr extern matching cuda/sffi.spl":
+        val solver_path = "src/lib/nogc_async_mut/engine/physics/backend_gpu/gpu_solver.spl"
+        val sffi_path = "src/lib/nogc_sync_mut/cuda/sffi.spl"
+        val canon = "extern fn rt_cuda_launch_kernel(module: i64, func_name: text, grid_x: i64, grid_y: i64, grid_z: i64, block_x: i64, block_y: i64, block_z: i64, args_ptr: i64) -> i64"
+        expect(_has_decl(solver_path, canon)).to_equal(true)
+        expect(_has_decl(sffi_path, canon)).to_equal(true)
+        expect(_has_decl(solver_path, "extern fn rt_cuda_launch_kernel(func: i64, gx: i64, gy: i64, gz: i64, blk_x: i64, blk_y: i64, blk_z: i64, shared_mem: i64, args: [i64]) -> i64")).to_equal(false)
+
+    it "checks launch status cleanly on invalid/absent CUDA module and empty batches":
+        var solver = GpuSolver.create_cuda(default_physics_config_2d())
+        val empty_colors = ColorAssignment.empty()
+        expect(solver.dispatch_velocity_solve(empty_colors)).to_equal(true)
+        expect(solver.dispatch_position_solve(empty_colors)).to_equal(true)
+
+        val one_batch = ColorAssignment(
+            colors: [0],
+            num_colors: 1,
+            batch_starts: [0],
+            batch_counts: [1],
+            sorted_indices: [0]
+        )
+        expect(solver.dispatch_velocity_solve(one_batch)).to_equal(false)
+        expect(solver.dispatch_position_solve(one_batch)).to_equal(false)
+
+        val rc = unsafe(capabilities: [ffi, raw_ptr]):
+            solver._launch_kernel_i64_args(0, "solve_velocity_batch", 1, 1, 1, 128, 1, 1, [1, 2])
+        expect(rc < 0).to_equal(true)
+        solver.destroy()

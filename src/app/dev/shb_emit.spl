@@ -1,0 +1,71 @@
+# SHB Emit — External emitter tool for SHB generation
+#
+# Called as a subprocess by external_extract_write_shb (shb_extractor.spl).
+# This runs as a compiled binary, so in-process parse helpers are safe here.
+#
+# Machine-parsable output format (one line on stdout):
+#   Success: "SHB_OK|<source_hash>|<interface_hash>"  exit 0
+#   Failure: "SHB_ERR|<error_tag>|<message>"           exit 1
+#   Usage:   "SHB_ERR|usage|..."                        exit 2
+#
+# Error tags: read_failed, parse_failed, write_failed
+
+use compiler.driver.shb.shb_extractor.{parse_extract_write_shb, ShbPersistResult}
+
+extern fn sys_get_args() -> [text]
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+
+fn _shb_emit_cli_args(raw_args: [text]) -> [text]:
+    var start_idx = 1
+    var i = 0
+    while i < raw_args.len():
+        if raw_args[i].ends_with("/shb_emit.spl") or raw_args[i] == "shb_emit.spl" or raw_args[i].ends_with("\\shb_emit.spl"):
+            start_idx = i + 1
+            break
+        i = i + 1
+    var out: [text] = []
+    var j = start_idx
+    while j < raw_args.len():
+        out.push(raw_args[j])
+        j = j + 1
+    out
+
+fn _print_help():
+    print "Usage: shb_emit <source_path> <shb_path>"
+    print ""
+    print "Parse a Simple source file, extract its public interface, and write a .shb file."
+    print ""
+    print "Options:"
+    print "  -h, --help    Show this help"
+
+fn main() -> i64:
+    val args = _shb_emit_cli_args(sys_get_args())
+    if args.contains("-h") or args.contains("--help"):
+        _print_help()
+        return 0
+    if args.len() < 2:
+        print "SHB_ERR|usage|expected: shb_emit <source_path> <shb_path>"
+        return 2
+
+    val source_path = args[0]
+    val shb_path = args[1]
+    val source_opt = file_read_nullable(source_path)
+    if source_opt.is_none():
+        print "SHB_ERR|read_failed|could not read source: {source_path}"
+        return 1
+    val source = source_opt.unwrap()
+    if source == "":
+        print "SHB_ERR|read_failed|could not read source: {source_path}"
+        return 1
+
+    val result: ShbPersistResult = parse_extract_write_shb(source, source_path, shb_path)
+    if result.ok:
+        print "SHB_OK|{result.source_hash}|{result.interface_hash}"
+        return 0
+
+    # Classify the error from the persist result message
+    var tag = "parse_failed"
+    if result.error.contains("writer failure"):
+        tag = "write_failed"
+    print "SHB_ERR|{tag}|{result.error}"
+    1

@@ -1,0 +1,758 @@
+#!/bin/sh
+# pr-fix-land.shs — THE one landing path for a reviewed PR: gate on the review
+# verdict, merge the base in, resolve sealed SDN tables (bug_db.sdn) row by row,
+# reseal to exactly ONE .csm, guard against rewinds, push, admin-merge, clean up.
+#
+# WHY: almost every PR conflict on this repo is doc/08_tracking/bug/bug_db.sdn
+# plus its sidecar seal `bug_db.<algo>_<hex>.csm` — every PR that touches a row
+# renames the seal, so two such PRs always collide even with disjoint rows.
+# The ad-hoc scripts that handled this (whole-file copies, grep-by-id splices)
+# each lost rows at least once. This script is the single sanctioned path.
+#
+# STEPS
+#   1 gate     latest verdict on the CURRENT head SHA (a PR review whose
+#              commit_id is the head, or an issue comment naming the head sha)
+#              must start with "VERDICT: LAND" or "READY TO LAND"; PR must be OPEN.
+#   2 worktree temp FULL (non-sparse) worktree of the PR head under $PFL_WT_ROOT,
+#              administered from an existing clone ($PFL_ADMIN, C:/dev/wt/bsrows),
+#              never C:/dev/simple; full tree (pre-push tree-size gate; src/lib + src/app/hash
+#              (the xxh3 hasher). Fetches origin/<base>.
+#   3 merge    `git merge <base>` into the PR head. Sealed SDN files are resolved
+#              ROW BY ROW keyed by (table, row id) from merge-base/base/PR blobs:
+#                start from base rows; apply rows the PR changed or added;
+#                a row deleted on either side stays deleted; rows deleted on
+#                neither side are kept. Never a whole side. Fail-closed CONFLICT
+#                when both sides changed one row differently, or one side
+#                changed a row the other deleted.
+#              Every `<stem>.*.csm` is removed and the file resealed to exactly
+#              one .csm, verified by check-sdn-crc32-sealed.shs.
+#              Any other conflict: abort, list files, exit 4.
+#   4 rewind   a file that differs from base after the merge but was not touched
+#              by the PR's own (non-merge) commits is a FAIL, exit 5.
+#   5 land     push to the PR branch (pre-push gates run; never --no-verify),
+#              admin-merge when no check is FAILING, retry from step 3 at most
+#              twice when the merge fails (base advanced). Confirm the
+#              committed release tree matches the checked tree before deleting
+#              the remote branch and the worktree.
+#
+# Usage:
+#   sh scripts/vcs/pr-fix-land.shs <PR#> [--dry-run]
+#   sh scripts/vcs/pr-fix-land.shs --selftest
+# Env: PFL_WT_ROOT, PFL_ADMIN, PFL_BASE (expected base, default release/1.0.0),
+#      PFL_KEEP_WT=1 (keep the worktree for debugging).
+#
+# Verdict is ALWAYS the last stdout line:
+#   LANDED — #<n> ...                       exit 0
+#   HELD — #<n> dry-run: would land ...     exit 0
+#   HELD — #<n> <reason>                    exit 1 failing check / merge retries,
+#                                                3 not reviewed, 4 conflict,
+#                                                5 rewind
+#   ERROR — <reason>                        exit 2
+
+set -u
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+WT_ROOT=${PFL_WT_ROOT:-C:/dev/wt}
+ADMIN=${PFL_ADMIN:-C:/dev/wt/bsrows}
+EXPECT_BASE=${PFL_BASE:-release/1.0.0}
+REMOTE=origin
+DRY=0
+W=""
+WT_MADE=0
+
+say() { echo "pr-fix-land: $*" >&2; }
+
+checkdir() { # worktree -> dir holding reseal/check scripts
+    if [ -f "$1/scripts/check/reseal-sdn-crc32.shs" ]; then echo "$1/scripts/check"
+    elif [ -f "$HERE/../check/reseal-sdn-crc32.shs" ]; then (cd "$HERE/../check" && pwd)
+    else echo "$ADMIN/scripts/check"; fi
+}
+
+# ---------------------------------------------------------------- row resolver
+# resolve_rows <O> <B> <P> : merge-base / base / PR copies of one SDN table file.
+# Writes the merged body to stdout. rc 0 clean, 1 row conflict (named on
+# stderr), 3 unsupported layout (header change, table removed).
+resolve_rows() {
+    { echo "@@SIDE 1"; [ -f "$1" ] && awk 1 "$1"
+      echo "@@SIDE 2"; [ -f "$2" ] && awk 1 "$2"
+      echo "@@SIDE 3"; [ -f "$3" ] && awk 1 "$3"; } | tr -d '\r' | awk '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    function fields(s, arr,   n, i, c, q, cur) {
+        n = 0; q = 0; cur = ""
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c == "\"") q = !q
+            if (c == "," && !q) { arr[++n] = trim(cur); cur = ""; continue }
+            cur = cur c
+        }
+        arr[++n] = trim(cur); return n
+    }
+    /^@@SIDE [123]$/ { s = $2 + 0; t = ""; next }
+    /^[A-Za-z_][A-Za-z0-9_]* \|.*\|[ \t]*$/ {
+        t = $1; hdr[s, t] = $0
+        if (!((s, t) in seen)) { seen[s, t] = 1; tord[s, ++nt[s]] = t }
+        h = $0; sub(/^[^|]*\|/, "", h); sub(/\|[ \t]*$/, "", h)
+        nc = fields(h, cols); two[t] = (nc >= 2 && cols[2] == "line_num")
+        next
+    }
+    {
+        if (t == "") { if (s == 2 && $0 !~ /^#sdn-crc32:/) pre[++npre] = $0; next }
+        n = ++nl[s, t]; line[s, t, n] = $0
+        if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) { isrow[s, t, n] = 0; next }
+        isrow[s, t, n] = 1
+        fields($0, f); k = f[1]; if (two[t]) k = k SUBSEP f[2]
+        key[s, t, n] = k; cnt[s, t, k]++; row[s, t, k] = $0; txt[s, t, $0]++
+        last[s, t] = n
+    }
+    function conflict(t, k, why,   kk) { kk = k; gsub(SUBSEP, ",", kk); print "CONFLICT " t " " kk ": " why > "/dev/stderr"; nconf++ }
+    function uniq(t, k) { return cnt[1, t, k] <= 1 && cnt[2, t, k] <= 1 && cnt[3, t, k] <= 1 }
+    function decide(t, k,   ho, hb, hp, o, b, p) {   # sets OUT ("" = drop)
+        ho = cnt[1, t, k] > 0; hb = cnt[2, t, k] > 0; hp = cnt[3, t, k] > 0
+        o = row[1, t, k]; b = row[2, t, k]; p = row[3, t, k]; OUT = ""
+        if (hp && ho && p == o) { if (hb) OUT = b; return }          # PR left it alone
+        if (hp) {                                                    # PR changed / added
+            if (ho && !hb) { conflict(t, k, "base deleted a row the PR changed"); return }
+            if (!ho && hb && b != p) { conflict(t, k, "added on both sides differently"); return }
+            if (ho && hb && b != o && b != p) { conflict(t, k, "changed on both sides differently"); return }
+            OUT = p; return
+        }
+        if (ho) {                                                    # PR deleted
+            if (hb && b != o) conflict(t, k, "PR deleted a row base changed")
+            return
+        }
+        if (hb) OUT = b                                              # base-only row
+    }
+    function want(t, r,   w) { w = txt[2, t, r] + txt[3, t, r] - txt[1, t, r]; return w < 0 ? 0 : w }
+    function extras(t,   i, k, r) {                                  # PR rows base lacks
+        for (i = 1; i <= nl[3, t]; i++) {
+            if (!isrow[3, t, i]) continue
+            k = key[3, t, i]; r = line[3, t, i]
+            if (uniq(t, k)) {
+                if (cnt[2, t, k] > 0 || ((t, k) in done)) continue
+                done[t, k] = 1; decide(t, k); if (OUT != "") print OUT
+            } else if (++used[t, r] <= want(t, r)) print r
+        }
+    }
+    function table(t,   i, k, r) {
+        print hdr[2, t]
+        for (i = 1; i <= nl[2, t]; i++) {
+            r = line[2, t, i]
+            if (!isrow[2, t, i]) { if (i <= last[2, t]) print r; continue }
+            k = key[2, t, i]
+            if (uniq(t, k)) { decide(t, k); if (OUT != "") print OUT }
+            else if (++used[t, r] <= want(t, r)) print r
+            if (i == last[2, t]) extras(t)
+        }
+        if (!last[2, t]) extras(t)
+        for (i = last[2, t] + 1; i <= nl[2, t]; i++) print line[2, t, i]
+    }
+    END {
+        for (i = 1; i <= nt[2]; i++) {
+            t = tord[2, i]
+            if (((3, t) in seen) && hdr[2, t] != hdr[3, t]) { print "UNSUPPORTED table " t ": header differs" > "/dev/stderr"; exit 3 }
+            if (((1, t) in seen) && !((3, t) in seen)) { print "UNSUPPORTED table " t ": removed by PR" > "/dev/stderr"; exit 3 }
+        }
+        for (i = 1; i <= npre; i++) print pre[i]
+        for (i = 1; i <= nt[2]; i++) table(tord[2, i])
+        for (i = 1; i <= nt[3]; i++) {
+            t = tord[3, i]; if ((2, t) in seen) continue
+            if ((1, t) in seen) { print "UNSUPPORTED table " t ": removed by base, kept by PR" > "/dev/stderr"; exit 3 }
+            print hdr[3, t]; for (j = 1; j <= nl[3, t]; j++) print line[3, t, j]
+        }
+        exit nconf > 0 ? 1 : 0
+    }'
+}
+
+# ---------------------------------------------------------------- gate
+# verdict_pick: stdin = "<iso-time>\t<first line>" per review/comment on the head.
+# rc 0 when the LATEST verdict-shaped line is LAND, 1 otherwise (none, or HOLD).
+verdict_pick() {
+    sed 's/\t[*#> ]*/\t/' | grep -E "$(printf '\t')(VERDICT:|READY TO LAND|NOT READY)" | sort | tail -1 \
+        | grep -qE "$(printf '\t')(VERDICT: *LAND|READY TO LAND)"
+}
+
+gate() { # pr head-sha -> rc 0 reviewed
+    _short=$(echo "$2" | cut -c1-10)
+    { gh api "repos/{owner}/{repo}/pulls/$1/reviews" --paginate \
+          --jq ".[] | select(.commit_id == \"$2\") | [.submitted_at, ((.body // \"\") | split(\"\n\")[0])] | @tsv"
+      gh api "repos/{owner}/{repo}/issues/$1/comments" --paginate \
+          --jq ".[] | select((.body // \"\") | contains(\"$_short\")) | [.created_at, (.body | split(\"\n\")[0])] | @tsv"
+    } 2>/dev/null | verdict_pick
+}
+
+# ---------------------------------------------------------------- merge
+sealed_of() { # rev... -> sealed .sdn paths (a .csm sidecar exists in any rev)
+    for _r in "$@"; do
+        git ls-tree -r --name-only "$_r" | sed -n 's|^\(.*\)\.[a-z0-9]*_[0-9a-f]*\.csm$|\1.sdn|p'
+    done | sort -u
+}
+csm_files_for_sdn() { # worktree sdn-path -> tracked or untracked .csm siblings for exact stem
+    _cf_repo=$1; _cf_sdn=$2; _cf_stem=${_cf_sdn%.sdn}
+    {
+        git -C "$_cf_repo" ls-files -- "$_cf_stem.*.csm" 2>/dev/null   # git globs: an index-only seal (rename/rename stage 1) is not on disk
+        for _cf_p in "$_cf_repo/$_cf_stem".*.csm; do
+            [ -e "$_cf_p" ] && printf '%s\n' "${_cf_p#"$_cf_repo/"}"
+        done
+    } | awk -v stem="$_cf_stem" '
+        {
+            s = $0
+            if (sub(/\.[a-z0-9]+_[0-9a-f]+\.csm$/, "", s) && s == stem && !seen[$0]++) print $0
+        }
+    ' | sort -u
+}
+verify_rev_seals_and_ids() { # repo rev -> rc 0 ok, 1 fail, 2 error (sets MSG)
+    _vr_repo=$1; _vr_rev=$2; MSG=""
+    _vr_check=$(checkdir "$_vr_repo")
+    _vr_seals=$(sh "$_vr_check/check-sdn-crc32-sealed.shs" --no-selftest --rev "$_vr_rev" --root "$_vr_repo" 2>&1)
+    _vr_rc=$?
+    if [ "$_vr_rc" -ne 0 ]; then
+        MSG=$(printf '%s\n' "$_vr_seals" | tail -1)
+        [ -n "$MSG" ] || MSG="seal check failed (exit $_vr_rc)"
+        return 1
+    fi
+    if [ -f "$_vr_check/check-todo-db-ids.shs" ] &&
+       git -C "$_vr_repo" cat-file -e "$_vr_rev:doc/08_tracking/todo/todo_db.sdn" 2>/dev/null; then
+        _vr_todo=$(mktemp) || { MSG="mktemp failed for todo_db check"; return 2; }
+        if ! git -C "$_vr_repo" cat-file blob "$_vr_rev:doc/08_tracking/todo/todo_db.sdn" > "$_vr_todo" 2>/dev/null; then
+            rm -f "$_vr_todo"
+            MSG="cannot read doc/08_tracking/todo/todo_db.sdn at $_vr_rev"
+            return 2
+        fi
+        _vr_ids=$(sh "$_vr_check/check-todo-db-ids.shs" "$_vr_todo" 2>&1)
+        _vr_id_rc=$?
+        rm -f "$_vr_todo"
+        if [ "$_vr_id_rc" -ne 0 ]; then
+            MSG="todo_db ID check failed: $(printf '%s\n' "$_vr_ids" | tail -1)"
+            return 1
+        fi
+    fi
+    return 0
+}
+live_ref_sha() { # repo remote branch -> stdout 1-line SHA; rc 0 exact, 1 missing/ambiguous
+    _lr_repo=$1; _lr_remote=$2; _lr_branch=$3
+    _lr_out=$(git -C "$_lr_repo" ls-remote --exit-code --refs "$_lr_remote" "refs/heads/$_lr_branch" 2>/dev/null) || return 1
+    printf '%s\n' "$_lr_out" | awk -v ref="refs/heads/$_lr_branch" '
+        $2 == ref && $1 ~ /^[0-9a-fA-F]{40,64}$/ { sha = $1; n++ }
+        END { if (n == 1) print sha; else exit 1 }
+    '
+}
+simulate_live_merge() { # repo head-sha live-base-sha -> rc 0 clean, 4 conflict/seal/id fail, 2 error (sets MSG)
+    _sm_repo=$1; _sm_head=$2; _sm_base=$3; MSG=""
+    _sm_err=$(mktemp) || { MSG="mktemp failed for synthetic merge"; return 2; }
+    _sm_tree=$(git -C "$_sm_repo" merge-tree --write-tree --no-messages "$_sm_base" "$_sm_head" 2>"$_sm_err")
+    _sm_rc=$?
+    if [ "$_sm_rc" -ne 0 ] || [ -z "$_sm_tree" ]; then
+        _sm_diag=$(head -n 3 "$_sm_err" | tr '\n' ' ')
+        rm -f "$_sm_err"
+        MSG="synthetic merge of $_sm_head into live base $_sm_base conflicted${_sm_diag:+: $_sm_diag}"
+        return 4
+    fi
+    rm -f "$_sm_err"
+    if git -C "$_sm_repo" merge-base --is-ancestor "$_sm_base" "$_sm_head" 2>/dev/null; then
+        _sm_htree=$(git -C "$_sm_repo" rev-parse "$_sm_head^{tree}" 2>/dev/null || true)
+        if [ -z "$_sm_htree" ] || [ "$_sm_tree" != "$_sm_htree" ]; then
+            MSG="synthetic merge tree $_sm_tree differs from checked head tree ${_sm_htree:-missing}"
+            return 4
+        fi
+    fi
+    _sm_commit=$(git -C "$_sm_repo" commit-tree "$_sm_tree" -p "$_sm_base" -p "$_sm_head" -m "pr-fix-land: synthetic pre-merge check" 2>/dev/null) || {
+        MSG="cannot construct synthetic merge commit for $_sm_base and $_sm_head"
+        return 2
+    }
+    if ! verify_rev_seals_and_ids "$_sm_repo" "$_sm_commit"; then
+        _sm_vrc=$?
+        MSG="synthetic merge against live base $_sm_base: $MSG"
+        [ "$_sm_vrc" -eq 2 ] && return 2
+        return 4
+    fi
+    return 0
+}
+blob() { git cat-file -e "$1:$2" 2>/dev/null && git cat-file -p "$1:$2" | tr -d '\r' > "$3" || rm -f "$3"; }
+bid() { git rev-parse -q --verify "$1:$2" 2>/dev/null || echo none; }
+
+# do_merge <worktree> <pr-head-sha> <base-sha> -> MERGE_SHA, MSG; rc 0 ok,
+# 4 conflict (merge aborted), 5 rewind, 2 error. Runs inside the worktree.
+do_merge() {
+    _w=$1; _H=$2; _B=$3; MSG=""; MERGE_SHA=""; CSM_RESOLVED=0
+    cd "$_w" || { MSG="cannot enter $_w"; return 2; }
+    _tmp=$(mktemp -d) || { MSG="mktemp"; return 2; }
+    git checkout -q --detach "$_H" || { MSG="checkout $_H failed"; return 2; }
+    _O=$(git merge-base "$_H" "$_B") || { MSG="no merge-base"; return 2; }
+    if [ "$_O" = "$_B" ]; then MERGE_SHA=$_H; MSG="already up to date, seals verified"
+    else
+        sealed_of "$_O" "$_B" "$_H" > "$_tmp/sealed"
+        git merge -q --no-ff --no-commit "$_B" >"$_tmp/merge.log" 2>&1
+        git ls-files -u | cut -f2 | sort -u > "$_tmp/unmerged"
+        : > "$_tmp/other"
+        while IFS= read -r _p; do
+            case "$_p" in
+                *.csm) _s=$(echo "$_p" | sed -n 's|^\(.*\)\.[a-z0-9]*_[0-9a-f]*\.csm$|\1.sdn|p')
+                       grep -qxF "$_s" "$_tmp/sealed" && { CSM_RESOLVED=1; continue; } ;;
+                *.sdn) grep -qxF "$_p" "$_tmp/sealed" && continue ;;
+            esac
+            echo "$_p" >> "$_tmp/other"
+        done < "$_tmp/unmerged"
+        if [ -s "$_tmp/other" ]; then
+            git merge --abort 2>/dev/null; MSG="non-SDN conflicts: $(tr '\n' ' ' < "$_tmp/other")"
+            rm -rf "$_tmp"; return 4
+        fi
+        _cd=$(checkdir "$_w")
+        while IFS= read -r _s; do
+            _o=$(bid "$_O" "$_s"); _b=$(bid "$_B" "$_s"); _h=$(bid "$_H" "$_s")
+            _stem=${_s%.sdn}
+            csm_files_for_sdn "$_w" "$_s" > "$_tmp/csm"
+            _ncsm=$(wc -l < "$_tmp/csm" | tr -d ' ')
+            [ "$_o" = "$_b" ] && [ "$_o" = "$_h" ] && [ "$_ncsm" -eq 1 ] && ! grep -qxF "$_s" "$_tmp/unmerged" && continue
+            [ "$_ncsm" -gt 1 ] && CSM_RESOLVED=1
+            if [ "$_o" != "$_b" ] && [ "$_o" != "$_h" ] && [ "$_b" != "$_h" ]; then
+                blob "$_O" "$_s" "$_tmp/o"; blob "$_B" "$_s" "$_tmp/b"; blob "$_H" "$_s" "$_tmp/p"
+                if ! resolve_rows "$_tmp/o" "$_tmp/b" "$_tmp/p" > "$_tmp/m" 2>"$_tmp/rc.err"; then
+                    git merge --abort 2>/dev/null
+                    MSG="row conflict in $_s: $(head -5 "$_tmp/rc.err" | tr '\n' ';')"; rm -rf "$_tmp"; return 4
+                fi
+                mkdir -p "$(dirname "$_s")"; cp "$_tmp/m" "$_s"
+            elif [ ! -f "$_s" ]; then
+                git checkout -q "$_B" -- "$_s" 2>/dev/null || git checkout -q "$_H" -- "$_s" 2>/dev/null
+            fi
+            while IFS= read -r _c; do
+                [ -n "$_c" ] || continue
+                git rm -q --cached --sparse -f -- "$_c" >/dev/null 2>&1 || git update-index --force-remove -- "$_c"
+                rm -f "$_c"
+            done < "$_tmp/csm"
+            [ -f "$_s" ] || continue
+            _r=$(sh "$_cd/reseal-sdn-crc32.shs" --no-selftest "$_s" | tail -1)
+            case "$_r" in PASS*) ;; *) git merge --abort 2>/dev/null; MSG="reseal $_s: $_r"; rm -rf "$_tmp"; return 4 ;; esac
+            csm_files_for_sdn "$_w" "$_s" > "$_tmp/csm_new"
+            _nnew=$(wc -l < "$_tmp/csm_new" | tr -d ' ')
+            if [ "$_nnew" -ne 1 ]; then
+                git merge --abort 2>/dev/null; MSG="reseal $_s produced $_nnew .csm file(s)"; rm -rf "$_tmp"; return 4
+            fi
+            git add --sparse -f -- "$_s" "$(cat "$_tmp/csm_new")" || { git merge --abort 2>/dev/null; MSG="git add $_s failed"; rm -rf "$_tmp"; return 2; }
+        done < "$_tmp/sealed"
+        if [ -n "$(git ls-files -u)" ]; then
+            _left=$(git ls-files -u | cut -f2 | sort -u | tr '\n' ' ')
+            git merge --abort 2>/dev/null; MSG="unresolved after SDN pass: $_left"; rm -rf "$_tmp"; return 4
+        fi
+        # Normal hooked commit. The pre-commit hook runs
+        # `sh scripts/check-workspace-root-guard.shs` from the worktree root, so
+        # the worktree must be a FULL checkout (a sparse one lacked the file).
+        git commit -q -m "Merge $REMOTE base into PR head (pr-fix-land: sealed SDN row merge + reseal)" >"$_tmp/commit.log" 2>&1 \
+            || { MSG="merge commit failed (pre-commit hook?): $(tail -n 3 "$_tmp/commit.log" | tr '\n' ' ')"; git merge --abort 2>/dev/null; rm -rf "$_tmp"; return 2; }
+        MERGE_SHA=$(git rev-parse HEAD)
+    fi
+    if ! verify_rev_seals_and_ids "$_w" "$MERGE_SHA"; then
+        _seal_rc=$?
+        MSG="seal check at $MERGE_SHA: $MSG"
+        rm -rf "$_tmp"
+        [ "$_seal_rc" -eq 2 ] && return 2
+        return 4
+    fi
+    # rewind guard: every file differing from base must be the PR's own work
+    git log --no-merges --format= --name-only "$_O..$_H" | sed '/^$/d' | sort -u > "$_tmp/touched"
+    sealed_of "$_B" "$MERGE_SHA" > "$_tmp/sealed2"
+    git diff --name-only "$_B" "$MERGE_SHA" | sort -u > "$_tmp/changed"
+    _rew=$(comm -23 "$_tmp/changed" "$_tmp/touched" | while IFS= read -r _p; do
+        grep -qxF "$_p" "$_tmp/sealed2" && continue
+        case "$_p" in *.csm) _s=$(echo "$_p" | sed -n 's|^\(.*\)\.[a-z0-9]*_[0-9a-f]*\.csm$|\1.sdn|p')
+                     grep -qxF "$_s" "$_tmp/sealed2" && continue ;; esac
+        if git cat-file -e "$MERGE_SHA:$_p" 2>/dev/null; then echo "reverted:$_p"; else echo "deleted:$_p"; fi
+    done | tr '\n' ' ')
+    rm -rf "$_tmp"
+    if [ -n "$_rew" ]; then MSG="rewind vs base, not touched by PR commits: $_rew"; return 5; fi
+    [ -n "$MSG" ] || MSG="merged base -> $MERGE_SHA, seals verified"
+    return 0
+}
+
+# ---------------------------------------------------------------- landing
+cleanup() {
+    [ "$WT_MADE" = 1 ] || return 0
+    [ "${PFL_KEEP_WT:-0}" = 1 ] && { say "kept worktree $W"; return 0; }
+    cd "$ADMIN" 2>/dev/null || cd /
+    git -C "$ADMIN" worktree remove --force "$W" >/dev/null 2>&1 || rm -rf "$W"
+    git -C "$ADMIN" worktree prune >/dev/null 2>&1
+    WT_MADE=0
+}
+finish() { # rc verdict...
+    _rc=$1; shift; cleanup; echo "$*"; exit "$_rc"
+}
+
+pr_field() { gh pr view "$PR" --json "$1" --jq ".$1" 2>/dev/null; }
+
+verify_landed_tree() { # worktree checked-head merge-commit release-tip [leased-base]
+    _vl_repo=$1; _vl_head=$2; _vl_merge=$3; _vl_tip=$4; _vl_leased_base=${5:-}
+    MSG=""
+    if ! git -C "$_vl_repo" merge-base --is-ancestor "$_vl_merge" "$_vl_tip" ||
+       ! git -C "$_vl_repo" merge-base --is-ancestor "$_vl_head" "$_vl_merge"; then
+        MSG="cannot confirm merge commit $_vl_merge and checked head $_vl_head on release"
+        return 1
+    fi
+    if ! _vl_expected=$(git -C "$_vl_repo" rev-parse "$_vl_head^{tree}") ||
+       ! _vl_actual=$(git -C "$_vl_repo" rev-parse "$_vl_merge^{tree}"); then
+        MSG="cannot read trees for merge commit $_vl_merge and checked head $_vl_head"
+        return 1
+    fi
+    _vl_base_drift=""
+    if [ -n "$_vl_leased_base" ]; then
+        _vl_p1=$(git -C "$_vl_repo" rev-parse -q --verify "$_vl_merge^1" 2>/dev/null || true)
+        if [ -n "$_vl_p1" ] && [ "$_vl_p1" != "$_vl_leased_base" ]; then
+            _vl_base_drift="merge commit $_vl_merge base parent $_vl_p1 differs from leased base $_vl_leased_base (concurrent merge or bypass)"
+        fi
+    fi
+    # A second PR or direct bypass can land before or after our merge.
+    if [ "$_vl_actual" = "$_vl_expected" ] && [ -z "$_vl_base_drift" ]; then
+        [ "$_vl_tip" != "$_vl_merge" ] || return 0
+        if verify_rev_seals_and_ids "$_vl_repo" "$_vl_tip"; then
+            return 0
+        fi
+        MSG="release tip $_vl_tip failed seal verification: $MSG"
+        return 1
+    fi
+    if [ "$_vl_actual" != "$_vl_expected" ]; then
+        _vl_reason="merge commit $_vl_merge differs from the checked tree"
+        [ -z "$_vl_base_drift" ] || _vl_reason="$_vl_reason ($_vl_base_drift)"
+    else
+        _vl_reason="$_vl_base_drift"
+    fi
+    if verify_rev_seals_and_ids "$_vl_repo" "$_vl_merge"; then
+        _vl_verdict="seals valid on $_vl_merge"
+    else
+        _vl_verdict="$MSG"
+    fi
+    if [ "$_vl_tip" != "$_vl_merge" ]; then
+        if ! verify_rev_seals_and_ids "$_vl_repo" "$_vl_tip"; then
+            _vl_verdict="$_vl_verdict; release tip $_vl_tip failed: $MSG"
+        fi
+    fi
+    MSG="$_vl_reason: $_vl_verdict"
+    return 1
+}
+
+land() {
+    PR=$1
+    cd "$ADMIN" 2>/dev/null || finish 2 "ERROR — admin clone $ADMIN missing"
+    _info=$(gh pr view "$PR" --json state,headRefName,headRefOid,baseRefName,isCrossRepository \
+        --jq '[.state,.headRefName,.headRefOid,.baseRefName,(.isCrossRepository|tostring)]|@tsv' 2>/dev/null) \
+        || finish 2 "ERROR — #$PR: gh pr view failed"
+    _state=$(echo "$_info" | cut -f1); HREF=$(echo "$_info" | cut -f2); HSHA=$(echo "$_info" | cut -f3)
+    BASE=$(echo "$_info" | cut -f4); _fork=$(echo "$_info" | cut -f5)
+    [ "$_state" = OPEN ] || finish 2 "ERROR — #$PR is $_state, not OPEN"
+    [ "$_fork" = false ] || finish 2 "ERROR — #$PR is from a fork"
+    [ "$BASE" = "$EXPECT_BASE" ] || finish 2 "ERROR — #$PR base is $BASE, expected $EXPECT_BASE"
+    gate "$PR" "$HSHA" || finish 3 "HELD — #$PR not reviewed: no VERDICT: LAND / READY TO LAND on head $(echo "$HSHA" | cut -c1-11)"
+    [ "$(pr_field state)" = OPEN ] || finish 2 "ERROR — #$PR closed during gate"
+    say "#$PR gate PASS on $(echo "$HSHA" | cut -c1-11) ($HREF)"
+
+    W="$WT_ROOT/pfl-$PR-$$"
+    _i=0; until mkdir "$WT_ROOT/.create.lock" 2>/dev/null; do _i=$((_i+1)); [ $_i -gt 40 ] && finish 2 "ERROR — $WT_ROOT/.create.lock held >10 min"; sleep 15; done
+    git -C "$ADMIN" fetch -q "$REMOTE" "+refs/heads/$BASE:refs/remotes/$REMOTE/$BASE" "+refs/heads/$HREF:refs/remotes/$REMOTE/$HREF" \
+        && git -C "$ADMIN" worktree add -q --detach --no-checkout "$W" "$HSHA" >/dev/null 2>&1; _rc=$?
+    [ $_rc -eq 0 ] && WT_MADE=1
+    # FULL tree, never sparse: pre-push check-tree-size-push errors without a
+    # verdict on a sparse worktree (and src/lib + src/app/hash feed the hasher).
+    rmdir "$WT_ROOT/.create.lock"
+    [ $_rc -eq 0 ] || finish 2 "ERROR — #$PR: worktree $W setup failed"
+    git -C "$W" checkout -q --detach "$HSHA" >/dev/null 2>&1 || finish 2 "ERROR — #$PR: checkout failed"
+
+    _try=0
+    _expected_head=$HSHA
+    while :; do
+        _try=$((_try+1))
+        git -C "$W" fetch -q "$REMOTE" "+refs/heads/$BASE:refs/remotes/$REMOTE/$BASE" || finish 2 "ERROR — #$PR: fetch $BASE failed"
+        _B=$(git -C "$W" rev-parse "refs/remotes/$REMOTE/$BASE")
+        _cur=$(pr_field headRefOid)
+        [ "$_cur" = "$_expected_head" ] || finish 2 "ERROR — #$PR head moved to $_cur; review it before retrying"
+        do_merge "$W" "$_cur" "$_B"; _rc=$?
+        case $_rc in
+            0) ;;
+            4) finish 4 "HELD — #$PR needs a human/agent fix: $MSG" ;;
+            5) finish 5 "HELD — #$PR $MSG" ;;
+            *) finish 2 "ERROR — #$PR: $MSG" ;;
+        esac
+        say "#$PR $MSG"
+        if [ "$DRY" = 1 ]; then
+            _f=$(gh pr checks "$PR" --json name,bucket --jq '.[]|select(.bucket=="fail")|.name' 2>/dev/null | tr '\n' ',')
+            finish 0 "HELD — #$PR dry-run: would land; merge $(echo "$MERGE_SHA" | cut -c1-11) clean, seals + rewind guard PASS${_f:+; failing checks: $_f}"
+        fi
+        if [ "$MERGE_SHA" != "$_cur" ]; then
+            ( cd "$W" && unset MSYS_NO_PATHCONV && MUST_CHECK_PUSH_BUDGET_S=${MUST_CHECK_PUSH_BUDGET_S:-900} git push -q "$REMOTE" "$MERGE_SHA:refs/heads/$HREF" ) >&2
+            [ "$(git -C "$W" ls-remote "$REMOTE" "refs/heads/$HREF" | cut -f1)" = "$MERGE_SHA" ] \
+                || finish 1 "HELD — #$PR push of $MERGE_SHA to $HREF rejected (see pre-push output above)"
+            _expected_head=$MERGE_SHA
+            sleep 5
+        fi
+        _f=$(gh pr checks "$PR" --json name,bucket --jq '.[]|select(.bucket=="fail")|.name' 2>/dev/null | tr '\n' ',')
+        [ -z "$_f" ] || finish 1 "HELD — #$PR failing checks: $_f"
+        [ "$(pr_field state)" = OPEN ] || finish 2 "ERROR — #$PR no longer OPEN before merge"
+        _cur_before_merge=$(pr_field headRefOid)
+        [ "$_cur_before_merge" = "$MERGE_SHA" ] || finish 2 "ERROR — #$PR head moved to $_cur_before_merge before merge; review it before retrying"
+        _live_base=$(live_ref_sha "$W" "$REMOTE" "$BASE") \
+            || finish 2 "ERROR — #$PR: cannot verify live $BASE before merge"
+        if [ "$_live_base" != "$_B" ]; then
+            say "#$PR base moved after seal validation ($_B -> $_live_base)"
+            [ "$_try" -ge 2 ] && finish 1 "HELD — #$PR base changed during two merge attempts"
+            continue
+        fi
+        simulate_live_merge "$W" "$MERGE_SHA" "$_live_base"; _sim_rc=$?
+        case $_sim_rc in
+            0) ;;
+            4) finish 4 "HELD — #$PR pre-merge simulation failed: $MSG" ;;
+            *) finish 2 "ERROR — #$PR pre-merge simulation error: $MSG" ;;
+        esac
+        _live_base_now=$(live_ref_sha "$W" "$REMOTE" "$BASE") \
+            || finish 2 "ERROR — #$PR: cannot re-verify live $BASE before merge"
+        if [ "$_live_base_now" != "$_B" ]; then
+            say "#$PR base moved during pre-merge simulation ($_B -> $_live_base_now)"
+            [ "$_try" -ge 2 ] && finish 1 "HELD — #$PR base changed during two merge attempts"
+            continue
+        fi
+        _mo=$(gh pr merge "$PR" --admin --merge --match-head-commit "$MERGE_SHA" 2>&1)
+        [ "$(pr_field state)" = MERGED ] && break
+        _post_fail_base=$(live_ref_sha "$W" "$REMOTE" "$BASE" 2>/dev/null || true)
+        if [ -n "$_post_fail_base" ] && [ "$_post_fail_base" != "$_B" ]; then
+            say "#$PR merge attempt $_try failed after concurrent base move ($_B -> $_post_fail_base): $(echo "$_mo" | tail -1)"
+        else
+            say "#$PR merge attempt $_try failed: $(echo "$_mo" | tail -1)"
+        fi
+        [ "$_try" -ge 2 ] && finish 1 "HELD — #$PR merge failed after 2 attempts: $(echo "$_mo" | tail -1)"
+    done
+    _landed_sha=$(gh pr view "$PR" --json mergeCommit --jq '.mergeCommit.oid // empty') ||
+        finish 2 "ERROR — #$PR merged, but its merge commit could not be read; branch $HREF retained"
+    [ -n "$_landed_sha" ] &&
+        git -C "$W" fetch -q "$REMOTE" "+refs/heads/$BASE:refs/remotes/$REMOTE/$BASE" ||
+        finish 2 "ERROR — #$PR merged, but its commit could not be fetched on $BASE; branch $HREF retained"
+    _landed_base=$(git -C "$W" rev-parse "refs/remotes/$REMOTE/$BASE")
+    verify_landed_tree "$W" "$MERGE_SHA" "$_landed_sha" "$_landed_base" "$_B" ||
+        finish 2 "ERROR — #$PR merged, but verification failed: $MSG; branch $HREF retained"
+    _landed_head=$(printf '%s\n' "$MERGE_SHA" | cut -c1-11)
+    _landed_message="LANDED — #$PR merged into $BASE (head $_landed_head)"
+    _landed_ref="refs/heads/$HREF"
+    if ( unset MSYS_NO_PATHCONV
+         git -C "$W" push -q --force-with-lease="$_landed_ref:$MERGE_SHA" \
+             "$REMOTE" ":$_landed_ref"
+    ) >/dev/null 2>&1; then
+        finish 0 "$_landed_message, branch $HREF deleted"
+    fi
+    finish 0 "$_landed_message, branch $HREF deletion unconfirmed"
+}
+
+# ---------------------------------------------------------------- selftest
+selftest() {
+    SDN_SEAL_ALGO=crc32; export SDN_SEAL_ALGO
+    _t=$(mktemp -d) && { _t=$(cygpath -m "$_t" 2>/dev/null || echo "$_t"); } || return 1
+    _fails=0; _n=0
+    fail() { echo "selftest FAIL: $*"; _fails=$((_fails+1)); }
+    _g="$_t/r"; mkdir -p "$_g/doc" "$_g/config/check" && cd "$_g" && git init -q . || return 1
+    git config core.autocrlf false; git config user.name t; git config user.email t@t
+    git config commit.gpgsign false; git config core.hooksPath /dev/null
+    _cd=$(checkdir "$_g")
+    printf 'seal_policy |glob, algo|\n    *.sdn, crc32\n' > config/check/sdn_seal_policy.sdn
+    H='bugs |id, status, title, updated_at|'
+    L='bug_fix_claims |bug_id, state, claimed_at|'
+    db() { printf '%s\n' "$H" "$@" > doc/bug_db.sdn; printf '\n%s\n    a, claimed, 2026-11-01\n' "$L" >> doc/bug_db.sdn
+           rm -f doc/bug_db.*.csm; sh "$_cd/reseal-sdn-crc32.shs" --no-selftest doc/bug_db.sdn >/dev/null; }
+    a0='    a, open, ta, 2026-11-01'; b0='    b, open, tb, 2026-11-01'
+    e0='    e, open, te, 2026-11-01'; x0='    x, open, tx, 2026-11-01'
+    db "$a0" "$b0" "$e0" "$x0"; printf 'v1\n' > f.txt; printf 'k\n' > k.txt
+    git add -A; git commit -qm base; _O=$(git rev-parse HEAD)
+    # base: change b, delete e, add d
+    db "$a0" '    b, fixed, tb, 2026-11-02' "$x0" '    d, open, td, 2026-11-02'
+    printf 'v2\n' > f.txt; git add -A; git commit -qm main; _M=$(git rev-parse HEAD)
+    # PR: change a, delete x, add c
+    git checkout -q -b pr "$_O"
+    db '    a, fixed, ta, 2026-11-03' "$b0" "$e0" '    c, open, tc, 2026-11-03'
+    printf 'pr\n' > g.txt; git add -A; git commit -qm pr; _P=$(git rev-parse HEAD)
+
+    # 1 bug_db row conflict + .csm rename conflict -> row merge, ONE seal, PASS
+    _n=$((_n+1))
+    if do_merge "$_g" "$_P" "$_M"; then
+        _db=$(git show "$MERGE_SHA:doc/bug_db.sdn")
+        _ncsm=$(git ls-tree --name-only "$MERGE_SHA" doc/ | grep -c '\.csm$')
+        echo "$_db" | grep -q '^    a, fixed' && echo "$_db" | grep -q '^    b, fixed' \
+            && echo "$_db" | grep -q '^    c, open' && echo "$_db" | grep -q '^    d, open' \
+            && ! echo "$_db" | grep -q '^    [ex],' && [ "$_ncsm" = 1 ] && [ "$CSM_RESOLVED" = 1 ] \
+            && [ "$(git show "$MERGE_SHA:f.txt")" = v2 ] && git cat-file -e "$MERGE_SHA:g.txt" \
+            || fail "row/csm merge wrong (csm=$_ncsm resolved=$CSM_RESOLVED): $(echo "$_db" | tr '\n' '|')"
+        _v=$(sh "$_cd/check-sdn-crc32-sealed.shs" --no-selftest --rev "$MERGE_SHA" --root "$_g" 2>/dev/null | tail -1)
+        case "$_v" in PASS*) ;; *) fail "seal check after merge: $_v" ;; esac
+    else fail "row conflict not resolved (rc=$? $MSG)"; fi
+
+    # 2 same row changed differently on both sides -> exit 4, nothing committed
+    _n=$((_n+1))
+    git checkout -q -B pr2 "$_O"; db '    a, wontfix, ta, 2026-11-04' "$b0" "$e0" "$x0"; git commit -qam pr2; _P2=$(git rev-parse HEAD)
+    git checkout -q -B m2 "$_M"; db '    a, fixed, ta, 2026-11-05' '    b, fixed, tb, 2026-11-02' "$x0" '    d, open, td, 2026-11-02'
+    git commit -qam m2; _M2=$(git rev-parse HEAD)
+    do_merge "$_g" "$_P2" "$_M2"; _rc=$?
+    { [ $_rc -eq 4 ] && case "$MSG" in *"row conflict"*bug_db*) true ;; *) false ;; esac && [ -z "$(git ls-files -u)" ]; } \
+        || fail "both-sides row edit not fail-closed (rc=$_rc $MSG)"
+
+    # 3 non-SDN conflict -> exit 4 naming the file
+    _n=$((_n+1))
+    git checkout -q -B pr3 "$_O"; printf 'pr3\n' > f.txt; git commit -qam pr3; _P3=$(git rev-parse HEAD)
+    do_merge "$_g" "$_P3" "$_M"; _rc=$?
+    { [ $_rc -eq 4 ] && case "$MSG" in *f.txt*) true ;; *) false ;; esac; } || fail "text conflict (rc=$_rc $MSG)"
+
+    # 4 rewind: a PR merge commit silently reverts base's k.txt -> exit 5
+    _n=$((_n+1))
+    git checkout -q -B m4 "$_M"; printf 'k2\n' > k.txt; git commit -qam m4; _M4=$(git rev-parse HEAD)
+    git checkout -q -B pr4 "$_P"; git merge -q --no-ff --no-commit "$_M4" >/dev/null 2>&1
+    git checkout -q "$_P" -- doc; printf 'k\n' > k.txt; git add -A; git commit -qm 'stale merge' >/dev/null 2>&1
+    git checkout -q -B m4b "$_M4"; printf 'n\n' > n.txt; git add n.txt; git commit -qm m4b; _M4b=$(git rev-parse HEAD)
+    git checkout -q pr4; _P4=$(git rev-parse HEAD)
+    do_merge "$_g" "$_P4" "$_M4b"; _rc=$?
+    { [ $_rc -eq 5 ] && case "$MSG" in *reverted:k.txt*) true ;; *) false ;; esac; } || fail "rewind not caught (rc=$_rc $MSG)"
+
+    # 5 gate: latest verdict on head decides
+    _n=$((_n+1)); _tb=$(printf '\t')
+    printf '2026-11-05T01:00:00Z%sVERDICT: LAND | ok\n' "$_tb" | verdict_pick || fail "gate: LAND rejected"
+    printf '2026-11-05T01:00:00Z%s**READY TO LAND**\n' "$_tb" | verdict_pick || fail "gate: READY TO LAND rejected"
+    printf '2026-11-05T01:00:00Z%sVERDICT: LAND\n2026-11-05T02:00:00Z%sVERDICT: HOLD\n' "$_tb" "$_tb" | verdict_pick && fail "gate: later HOLD ignored"
+    printf '2026-11-05T01:00:00Z%sRelease lander review: LAND\n' "$_tb" | verdict_pick && fail "gate: non-verdict line accepted"
+
+    # Up-to-date heads still need the seal check. A previous manual merge
+    # can have already produced the duplicate sidecars before this tool runs.
+    _n=$((_n+1))
+    _fixture_base=$(git rev-parse "$_M^")
+    do_merge "$_g" "$_M" "$_fixture_base"; _rc=$?
+    [ "$_rc" -eq 0 ] && [ "$MERGE_SHA" = "$_M" ] || fail "clean up-to-date head (rc=$_rc $MSG)"
+    _n=$((_n+1))
+    : > doc/bug_db.crc32_00000000.csm
+    git add doc/bug_db.crc32_00000000.csm && git commit -qm 'duplicate merge seal' || return 1
+    _unsealed=$(git rev-parse HEAD)
+    do_merge "$_g" "$_unsealed" "$_fixture_base"; _rc=$?
+    { [ "$_rc" -eq 4 ] && case "$MSG" in *"seal check"*bug_db.sdn*) true ;; *) false ;; esac; } \
+        || fail "duplicate seal in up-to-date head (rc=$_rc $MSG)"
+
+    # A successful provider merge must contain the checked head on the base,
+    # with its exact tree. Simulate a base update that adds a second seal.
+    _n=$((_n+1))
+    _clean_merge=$(git commit-tree "$_M^{tree}" -p "$_M" -m 'merge unchanged tree')
+    verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_clean_merge" ||
+        fail "committed checked tree rejected: $MSG"
+    verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_M" &&
+        fail "merge absent from release accepted"
+    _n=$((_n+1))
+    _later=$(git commit-tree "$_unsealed^{tree}" -p "$_clean_merge" -m 'later duplicate seal')
+    if verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_later"; then
+        fail "duplicate seal on descendant release tip accepted"
+    else
+        case "$MSG" in
+            *"release tip $_later"*'FAIL'*'doc/bug_db.sdn'*) ;;
+            *) fail "missing descendant seal diagnosis: $MSG" ;;
+        esac
+    fi
+    _n=$((_n+1))
+    _later_clean=$(git commit-tree "$_M^{tree}" -p "$_later" -m 'repair seals')
+    verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_later_clean" ||
+        fail "repaired release tip rejected: $MSG"
+    _n=$((_n+1))
+    _race=$(git commit-tree "$_unsealed^{tree}" -p "$_unsealed" -p "$_M" -m 'concurrent provider merge')
+    if verify_landed_tree "$_g" "$_M" "$_race" "$_race"; then
+        fail "committed tree with a concurrent duplicate seal accepted"
+    else
+        case "$MSG" in
+            *"differs from the checked tree"*'FAIL'*'doc/bug_db.sdn'*) ;;
+            *) fail "duplicate seal mismatch missing from verdict: $MSG" ;;
+        esac
+    fi
+
+    # 12 dotted-neighbour .csm files are preserved when resealing doc/bug_db.sdn
+    _n=$((_n+1))
+    git checkout -q -B nb_base "$_O"
+    printf 'notes |id|\n    n1\n' > doc/bug_db.extra.sdn
+    sh "$_cd/reseal-sdn-crc32.shs" --no-selftest doc/bug_db.extra.sdn >/dev/null
+    git add -A && git commit -qm nb_base
+    _NB_O=$(git rev-parse HEAD)
+    git checkout -q -B nb_main "$_NB_O"
+    git rm -q -- doc/bug_db.crc32_*.csm
+    printf '%s\n%s\n%s\n%s\n%s\n\n%s\n    a, claimed, 2026-11-01\n' \
+        "$H" "$a0" '    b, fixed, tb, 2026-11-02' "$x0" '    d, open, td, 2026-11-02' "$L" > doc/bug_db.sdn
+    sh "$_cd/reseal-sdn-crc32.shs" --no-selftest doc/bug_db.sdn >/dev/null
+    git add -A && git commit -qm nb_main; _NB_M=$(git rev-parse HEAD)
+    git checkout -q -B nb_pr "$_NB_O"
+    git rm -q -- doc/bug_db.crc32_*.csm
+    printf '%s\n%s\n%s\n%s\n%s\n\n%s\n    a, claimed, 2026-11-01\n' \
+        "$H" '    a, fixed, ta, 2026-11-03' "$b0" "$e0" '    c, open, tc, 2026-11-03' "$L" > doc/bug_db.sdn
+    sh "$_cd/reseal-sdn-crc32.shs" --no-selftest doc/bug_db.sdn >/dev/null
+    git add -A && git commit -qm nb_pr; _NB_P=$(git rev-parse HEAD)
+    if do_merge "$_g" "$_NB_P" "$_NB_M"; then
+        _nb_extra=$(git ls-tree --name-only "$MERGE_SHA" doc/ | grep -c '^doc/bug_db\.extra\..*\.csm$')
+        [ "$_nb_extra" = 1 ] || fail "dotted neighbour .csm clobbered (count=$_nb_extra)"
+    else
+        fail "dotted neighbour merge failed (rc=$? $MSG)"
+    fi
+
+    # 13 simulate_live_merge accepts clean merge, rejects duplicate .csm or conflict
+    _n=$((_n+1))
+    do_merge "$_g" "$_P" "$_M" >/dev/null 2>&1 || fail "setup clean merge for simulate_live_merge"
+    _clean_pr=$MERGE_SHA
+    simulate_live_merge "$_g" "$_clean_pr" "$_M" || fail "clean simulate_live_merge rejected: $MSG"
+    simulate_live_merge "$_g" "$_unsealed" "$_fixture_base"; _rc=$?
+    [ "$_rc" -eq 4 ] || fail "duplicate seal not rejected by simulate_live_merge (rc=$_rc $MSG)"
+    simulate_live_merge "$_g" "$_P3" "$_M"; _rc=$?
+    [ "$_rc" -eq 4 ] || fail "conflict not rejected by simulate_live_merge (rc=$_rc $MSG)"
+
+    # 14 duplicate TODO ID in doc/08_tracking/todo/todo_db.sdn rejected by do_merge & simulate_live_merge
+    _n=$((_n+1))
+    mkdir -p "$_g/doc/08_tracking/todo"
+    git checkout -q -B td_base "$_M"
+    printf 'todos |id, keyword|\n    100, TODO\n' > doc/08_tracking/todo/todo_db.sdn
+    sh "$_cd/reseal-sdn-crc32.shs" --no-selftest doc/08_tracking/todo/todo_db.sdn >/dev/null
+    git add doc/08_tracking/todo/ && git commit -qm td_base; _TD_B=$(git rev-parse HEAD)
+    git checkout -q -B td_bad "$_TD_B"
+    printf 'todos |id, keyword|\n    100, TODO\n    100, TODO\n' > doc/08_tracking/todo/todo_db.sdn
+    rm -f doc/08_tracking/todo/todo_db.*.csm
+    sh "$_cd/reseal-sdn-crc32.shs" --no-selftest doc/08_tracking/todo/todo_db.sdn >/dev/null
+    git add doc/08_tracking/todo/ && git commit -qm td_bad; _TD_BAD=$(git rev-parse HEAD)
+    do_merge "$_g" "$_TD_BAD" "$_TD_B"; _rc=$?
+    { [ "$_rc" -eq 4 ] && case "$MSG" in *"duplicate TODO id 100"*) true ;; *) false ;; esac; } \
+        || fail "duplicate TODO ID not caught by do_merge (rc=$_rc $MSG)"
+    simulate_live_merge "$_g" "$_TD_BAD" "$_TD_B"; _rc=$?
+    { [ "$_rc" -eq 4 ] && case "$MSG" in *"duplicate TODO id 100"*) true ;; *) false ;; esac; } \
+        || fail "duplicate TODO ID not caught by simulate_live_merge (rc=$_rc $MSG)"
+
+    # 15 verify_landed_tree with leased_base detects concurrent pre-merge bypass
+    _n=$((_n+1))
+    _bypass_base=$(git commit-tree "$_M^{tree}" -p "$_M" -m 'concurrent bypass commit')
+    _bypass_merge=$(git commit-tree "$_M^{tree}" -p "$_bypass_base" -p "$_M" -m 'merge over concurrent bypass')
+    if verify_landed_tree "$_g" "$_M" "$_bypass_merge" "$_bypass_merge" "$_M"; then
+        fail "concurrent base advance before merge accepted"
+    else
+        case "$MSG" in
+            *"differs from leased base $_M"*) ;;
+            *) fail "missing leased base drift message: $MSG" ;;
+        esac
+    fi
+    verify_landed_tree "$_g" "$_M" "$_bypass_merge" "$_bypass_merge" "$_bypass_base" ||
+        fail "matching leased base rejected: $MSG"
+
+    # 16 live_ref_sha resolves exact ref and rejects missing ref
+    _n=$((_n+1))
+    _bare="$_t/origin.git"
+    git init -q --bare "$_bare"
+    git -C "$_g" push -q "$_bare" "$_M:refs/heads/release/1.0.0"
+    _got_sha=$(live_ref_sha "$_g" "$_bare" "release/1.0.0") || fail "live_ref_sha failed on valid branch"
+    [ "$_got_sha" = "$_M" ] || fail "live_ref_sha mismatch: $_got_sha != $_M"
+    if live_ref_sha "$_g" "$_bare" "release/missing" >/dev/null 2>&1; then
+        fail "live_ref_sha accepted missing ref"
+    fi
+
+    cd / && rm -rf "$_t"
+    if [ $_fails -ne 0 ]; then echo "FAIL — $_fails of $_n selftest fixture(s) failed"; return 1; fi
+    echo "PASS — $_n selftest fixture(s) passed"
+}
+
+PR=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) selftest; exit $? ;;
+        --dry-run) DRY=1 ;;
+        -h|--help) sed -n '2,52p' "$0"; exit 2 ;;
+        *[!0-9]*|'') echo "ERROR — bad argument: $1"; exit 2 ;;
+        *) PR=$1 ;;
+    esac
+    shift
+done
+[ -n "$PR" ] || { echo "ERROR — nothing was checked (no PR given)"; exit 2; }
+trap 'cleanup' EXIT
+trap 'cleanup; echo "ERROR — interrupted"; exit 2' INT TERM
+land "$PR"

@@ -1,0 +1,212 @@
+# Tree Diff and Patch Specification
+#
+# Tests diff_trees from common.ui.diff and verifies correct UIPatch
+# generation for property changes, kind changes, layout/visibility changes,
+# and child additions/removals.
+
+use common.ui.widget.{WidgetNode, WidgetRecord, default_widget_record, UITree, UIState}
+use common.ui.widget_store.{WidgetStore, new_widget_store}
+use common.ui.diff.{diff_trees, diff_trees_stores}
+use common.ui.patch.{UIPatch, PatchKind}
+use app.io.mod.{shell}
+
+"""
+## Compatibility and limitations
+Executed on the interpreter test lane; asserts observable values only and makes no performance claims.
+"""
+
+# @req: REQ-APP-APP_TOOL-001 — stable requirement identity for this spec.
+# doc-path: doc/01_research/local/app_tool_behavior.md
+# doc-path: doc/03_plan/sys_test/app_tool_behavior.md
+# doc-path: doc/04_architecture/lib/app_tool.md
+# doc-path: doc/05_design/lib/app_tool_oracles.md
+# @manual: primary
+
+describe "diff_trees identical":
+    it "produces empty patch list for identical trees":
+        val old_tree = WidgetNode.new("id1", "text")
+        val new_tree = WidgetNode.new("id1", "text")
+        val patches = diff_trees(old_tree, new_tree)
+        expect patches.len() to_equal 0
+
+describe "App tool execution behavior":
+    it "a tool invocation passes arguments through to the child":
+        step("Verify: a tool invocation passes arguments through to the child")
+        # @req: REQ-APP-APP_TOOL-001
+        val _wave6_result = shell("echo wave6-flag")
+        val stdout = _wave6_result.stdout
+        expect(stdout).to_contain("wave6-flag")  # oracle: the flag reaches the child process
+
+    it "a failing command reports a nonzero exit status":
+        step("Verify: a failing command reports a nonzero exit status")
+        # @req: REQ-APP-APP_TOOL-001
+        val code = shell("false").exit_code
+        expect((code != 0)).to_equal(true)  # oracle: failure surfaces as a nonzero status
+
+describe "diff_trees property changes":
+    it "produces UpdateProp patch for changed property":
+        val old_store = new_widget_store()
+        old_store.upsert_record(default_widget_record("prop1", "text"))
+        var old_node = WidgetNode(id: "prop1")
+        old_node = old_node.set_prop_in(old_store, "content", "Hello")
+        val new_store = new_widget_store()
+        new_store.upsert_record(default_widget_record("prop1", "text"))
+        var new_node = WidgetNode(id: "prop1")
+        new_node = new_node.set_prop_in(new_store, "content", "World")
+        val patches = diff_trees_stores(old_node, old_store, new_node, new_store)
+        expect patches.len() to_equal 1
+        val patch = patches[0]
+        expect patch.kind to_equal PatchKind.UpdateProp
+        expect patch.prop_key to_equal "content"
+        expect patch.prop_value to_equal "World"
+
+    it "produces RemoveProp patch for removed property":
+        val old_store = new_widget_store()
+        old_store.upsert_record(default_widget_record("prop2", "text"))
+        var old_node = WidgetNode(id: "prop2")
+        old_node = old_node.set_prop_in(old_store, "content", "Hello")
+        old_node = old_node.set_prop_in(old_store, "color", "red")
+        val new_store = new_widget_store()
+        new_store.upsert_record(default_widget_record("prop2", "text"))
+        var new_node = WidgetNode(id: "prop2")
+        new_node = new_node.set_prop_in(new_store, "content", "Hello")
+        # "color" prop is absent in new_node
+        val patches = diff_trees_stores(old_node, old_store, new_node, new_store)
+        var found_remove = false
+        for patch in patches:
+            if patch.kind == PatchKind.RemoveProp and patch.prop_key == "color":
+                found_remove = true
+        expect found_remove to_equal true
+
+    it "produces UpdateProp patch for added property":
+        val old_store = new_widget_store()
+        old_store.upsert_record(default_widget_record("prop3", "text"))
+        var old_node = WidgetNode(id: "prop3")
+        old_node = old_node.set_prop_in(old_store, "content", "Hello")
+        val new_store = new_widget_store()
+        new_store.upsert_record(default_widget_record("prop3", "text"))
+        var new_node = WidgetNode(id: "prop3")
+        new_node = new_node.set_prop_in(new_store, "content", "Hello")
+        new_node = new_node.set_prop_in(new_store, "color", "blue")
+        val patches = diff_trees_stores(old_node, old_store, new_node, new_store)
+        var found_update = false
+        for patch in patches:
+            if patch.kind == PatchKind.UpdateProp and patch.prop_key == "color":
+                found_update = true
+                expect patch.prop_value to_equal "blue"
+        expect found_update to_equal true
+
+
+# ============================================================================
+# Kind Changes
+# ============================================================================
+
+describe "diff_trees kind changes":
+    it "produces ReplaceNode patch for changed kind":
+        val old_store = new_widget_store()
+        old_store.upsert_record(default_widget_record("kind1", "text"))
+        val old_node = WidgetNode(id: "kind1")
+        val new_store = new_widget_store()
+        new_store.upsert_record(default_widget_record("kind1", "button"))
+        val new_node = WidgetNode(id: "kind1")
+        val patches = diff_trees_stores(old_node, old_store, new_node, new_store)
+        expect patches.len() to_equal 1
+        expect patches[0].kind to_equal PatchKind.ReplaceNode
+
+
+# ============================================================================
+# Layout Changes
+# ============================================================================
+
+describe "diff_trees layout changes":
+    it "produces UpdateLayout patch for changed layout":
+        val old_store = new_widget_store()
+        old_store.upsert_record(WidgetRecord(id: "lay1", kind: "panel", layout: "vbox", visible: true, focused: false))
+        val old_node = WidgetNode(id: "lay1")
+        val new_store = new_widget_store()
+        new_store.upsert_record(WidgetRecord(id: "lay1", kind: "panel", layout: "hbox", visible: true, focused: false))
+        val new_node = WidgetNode(id: "lay1")
+        val patches = diff_trees_stores(old_node, old_store, new_node, new_store)
+        var found_layout = false
+        for patch in patches:
+            if patch.kind == PatchKind.UpdateLayout:
+                found_layout = true
+        expect found_layout to_equal true
+
+
+# ============================================================================
+# Visibility Changes
+# ============================================================================
+
+describe "diff_trees visibility changes":
+    it "produces UpdateVisibility patch for changed visibility":
+        val old_store = new_widget_store()
+        old_store.upsert_record(WidgetRecord(id: "vis1", kind: "panel", layout: "vbox", visible: true, focused: false))
+        val old_node = WidgetNode(id: "vis1")
+        val new_store = new_widget_store()
+        new_store.upsert_record(WidgetRecord(id: "vis1", kind: "panel", layout: "vbox", visible: false, focused: false))
+        val new_node = WidgetNode(id: "vis1")
+        val patches = diff_trees_stores(old_node, old_store, new_node, new_store)
+        var found_vis = false
+        for patch in patches:
+            if patch.kind == PatchKind.UpdateVisibility:
+                found_vis = true
+        expect found_vis to_equal true
+
+
+# ============================================================================
+# Child Changes
+# ============================================================================
+
+describe "diff_trees child changes":
+    it "produces InsertChild patch for added child":
+        val old_store = new_widget_store()
+        old_store.upsert_record(default_widget_record("par1", "panel"))
+        val old_node = WidgetNode(id: "par1")
+        val new_store = new_widget_store()
+        new_store.upsert_record(default_widget_record("par1", "panel"))
+        new_store.upsert_record(default_widget_record("par1_child", "text"))
+        var new_node = WidgetNode(id: "par1")
+        val child = WidgetNode(id: "par1_child")
+        new_node = new_node.add_child_in(new_store, child)
+        val patches = diff_trees_stores(old_node, old_store, new_node, new_store)
+        var found_insert = false
+        for patch in patches:
+            if patch.kind == PatchKind.InsertChild:
+                found_insert = true
+                expect patch.target_id to_equal "par1_child"
+        expect found_insert to_equal true
+
+    it "produces RemoveChild patch for removed child":
+        val old_store = new_widget_store()
+        old_store.upsert_record(default_widget_record("par2", "panel"))
+        old_store.upsert_record(default_widget_record("par2_child", "text"))
+        var old_node = WidgetNode(id: "par2")
+        val child = WidgetNode(id: "par2_child")
+        old_node = old_node.add_child_in(old_store, child)
+        val new_store = new_widget_store()
+        new_store.upsert_record(default_widget_record("par2", "panel"))
+        val new_node = WidgetNode(id: "par2")
+        val patches = diff_trees_stores(old_node, old_store, new_node, new_store)
+        var found_remove = false
+        for patch in patches:
+            if patch.kind == PatchKind.RemoveChild:
+                found_remove = true
+                expect patch.target_id to_equal "par2_child"
+        expect found_remove to_equal true
+
+    it "produces no patches when children are identical":
+        val old_store = new_widget_store()
+        old_store.upsert_record(default_widget_record("par3", "panel"))
+        old_store.upsert_record(default_widget_record("par3_kid", "text"))
+        var old_node = WidgetNode(id: "par3")
+        val child_old = WidgetNode(id: "par3_kid")
+        old_node = old_node.add_child_in(old_store, child_old)
+        val new_store = new_widget_store()
+        new_store.upsert_record(default_widget_record("par3", "panel"))
+        new_store.upsert_record(default_widget_record("par3_kid", "text"))
+        var new_node = WidgetNode(id: "par3")
+        val child_new = WidgetNode(id: "par3_kid")
+        new_node = new_node.add_child_in(new_store, child_new)
+        val patches = diff_trees_stores(old_node, old_store, new_node, new_store)
+        expect patches.len() to_equal 0

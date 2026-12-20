@@ -1,0 +1,155 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# # Sandbox Configuration & Policy Specification
+#
+# **Feature IDs:** #3130
+# **Category:** Tooling
+# **Status:** Active
+#
+# Exercises std.common.contracts.container.sandbox_capability_v1,
+# filesystem_policy_v1, endpoint_policy_v1, and
+# std.common.container_policy.sandbox_policy_decode_v1 (identifier checks,
+# sorted ops, and bounded size fail-closed rejection).
+
+use std.spec.*
+use std.spec.step
+use std.common.contracts.container.sandbox_capability_v1.{
+    SCMAC_SCHEMA_001,
+    SANDBOX_EVIDENCE_STRICT_OWNED_ATTEMPT_V1, SANDBOX_EVIDENCE_FINITE_PARENT_OWNED_V1,
+    SANDBOX_BACKEND_MACOS_SEATBELT_V1,
+    SandboxFileGuaranteeV1, SandboxNetworkGuaranteeV1,
+    SandboxProcessGuaranteeV1, SandboxCleanupGuaranteeV1,
+    SandboxSupportV1,
+    scmac_codes_v1, sandbox_file_rank_v1, sandbox_network_rank_v1,
+    sandbox_process_rank_v1, sandbox_cleanup_rank_v1,
+    sandbox_evidence_profile_names_v1, sandbox_evidence_profile_v1,
+    sandbox_support_qualified_v1, sandbox_observed_unqualified_v1
+}
+use std.common.contracts.container.filesystem_policy_v1.{
+    FilesystemOpV1, FilesystemScopeV1,
+    filesystem_op_text_v1, filesystem_op_rank_v1, filesystem_op_parse_v1,
+    filesystem_ops_contain_v1, filesystem_scope_recursive_v1
+}
+use std.common.contracts.container.endpoint_policy_v1.{
+    EndpointPermissionV1, endpoint_permission_allows_v1,
+    logical_cidr_parse_v1, logical_cidr_text_v1, logical_cidr_size_v1
+}
+use std.common.container_policy.sandbox_policy_decode_v1.{
+    SANDBOX_POLICY_MAX_BYTES_V1, SANDBOX_POLICY_MAX_GRANTS_V1,
+    policy_ident_ok_v1, policy_child_path_v1, policy_envelope_v1,
+    policy_parse_bounded_v1
+}
+
+describe "sandbox capability contracts":
+    # @manual scenario evidence
+    it "orders file, network, process, and cleanup guarantee ranks monotonically":
+        # @req REQ-SSPEC-UNIT
+        step("Verify guarantee enum rank ordering and qualification predicate")
+        expect(sandbox_file_rank_v1(SandboxFileGuaranteeV1.NoFileGuarantee)).to_equal(0)
+        expect(sandbox_file_rank_v1(SandboxFileGuaranteeV1.PathAccessPolicy)).to_equal(1)
+        expect(sandbox_network_rank_v1(SandboxNetworkGuaranteeV1.NoNetworkGuarantee)).to_equal(0)
+        expect(sandbox_network_rank_v1(SandboxNetworkGuaranteeV1.DirectDenied)).to_equal(1)
+        expect(sandbox_network_rank_v1(SandboxNetworkGuaranteeV1.DirectDeniedBrokered)).to_equal(2)
+        expect(sandbox_process_rank_v1(SandboxProcessGuaranteeV1.LeaderOnly)).to_equal(0)
+        expect(sandbox_process_rank_v1(SandboxProcessGuaranteeV1.StrictDescendantContainment)).to_equal(2)
+        expect(sandbox_cleanup_rank_v1(SandboxCleanupGuaranteeV1.NoCleanupGuarantee)).to_equal(0)
+        expect(sandbox_cleanup_rank_v1(SandboxCleanupGuaranteeV1.QualifiedTreeAbsence)).to_equal(2)
+        expect(sandbox_support_qualified_v1(SandboxSupportV1.Unsupported)).to_equal(false)
+        expect(sandbox_support_qualified_v1(SandboxSupportV1.Qualified)).to_equal(true)
+
+    it "resolves named evidence profiles and rejects unknown profile names":
+        # @req REQ-SSPEC-UNIT
+        step("Check strict/finite profiles and fail-closed unknown profile error")
+        val names = sandbox_evidence_profile_names_v1()
+        expect(names.len()).to_equal(2)
+        var strict_ok = false
+        match sandbox_evidence_profile_v1(SANDBOX_EVIDENCE_STRICT_OWNED_ATTEMPT_V1):
+            case Ok(prof):
+                strict_ok = sandbox_network_rank_v1(prof.network) == 2 and sandbox_cleanup_rank_v1(prof.cleanup) == 2
+            case Err(_):
+                pass
+        expect(strict_ok).to_equal(true)
+
+        var bad_err = ""
+        match sandbox_evidence_profile_v1("nonexistent-profile"):
+            case Ok(_): pass
+            case Err(e): bad_err = e
+        expect(bad_err).to_equal("sandbox-evidence-profile-unknown")
+
+        val codes = scmac_codes_v1()
+        expect(codes.len()).to_be_greater_than(10)
+        expect(codes[0]).to_equal(SCMAC_SCHEMA_001)
+
+    it "constructs fail-closed unqualified host capability observations":
+        # @req REQ-SSPEC-UNIT
+        step("Verify sandbox_observed_unqualified_v1 defaults to weakest guarantees")
+        val obs = sandbox_observed_unqualified_v1(SANDBOX_BACKEND_MACOS_SEATBELT_V1, "sandbox-exec", "linux", "x86_64", "non-macos-host")
+        expect(obs.backend).to_equal(SANDBOX_BACKEND_MACOS_SEATBELT_V1)
+        expect(obs.host_os).to_equal("linux")
+        expect(sandbox_file_rank_v1(obs.guarantees.file)).to_equal(0)
+        expect(sandbox_support_qualified_v1(obs.direct_ip)).to_equal(false)
+        expect(obs.network_profiles.len()).to_equal(0)
+
+describe "sandbox filesystem and endpoint policy contracts":
+    it "validates logical policy identifiers, ops sorting, and bounded size checks":
+        # @req REQ-SSPEC-UNIT
+        step("Verify policy_ident_ok_v1, filesystem_ops_sorted_v1, and max-bytes fail-closed decode")
+        expect(policy_ident_ok_v1("worker-profile_1.v1")).to_equal(true)
+        expect(policy_ident_ok_v1(".")).to_equal(false)
+        expect(policy_ident_ok_v1("..")).to_equal(false)
+        expect(policy_ident_ok_v1("")).to_equal(false)
+        expect(policy_ident_ok_v1("bad/path")).to_equal(false)
+        expect(policy_child_path_v1("", "schema")).to_equal("schema")
+        expect(policy_child_path_v1("execution", "os")).to_equal("execution.os")
+        expect(policy_envelope_v1("")).to_equal("document")
+
+        expect(filesystem_op_text_v1(FilesystemOpV1.ReadData)).to_equal("read-data")
+        expect(filesystem_op_text_v1(FilesystemOpV1.Write)).to_equal("write")
+        expect(filesystem_op_rank_v1(FilesystemOpV1.Ipc)).to_equal(4)
+        expect(filesystem_ops_contain_v1([FilesystemOpV1.ReadData, FilesystemOpV1.Write], FilesystemOpV1.Write)).to_equal(true)
+        expect(filesystem_ops_contain_v1([FilesystemOpV1.ReadData, FilesystemOpV1.Write], FilesystemOpV1.Execute)).to_equal(false)
+        expect(filesystem_scope_recursive_v1(FilesystemScopeV1.ExactObject)).to_equal(false)
+        expect(filesystem_scope_recursive_v1(FilesystemScopeV1.Recursive)).to_equal(true)
+
+        expect(SANDBOX_POLICY_MAX_BYTES_V1).to_equal(65536)
+        expect(SANDBOX_POLICY_MAX_GRANTS_V1).to_equal(128)
+        val b64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val b128 = b64 + b64
+        val b256 = b128 + b128
+        val b512 = b256 + b256
+        val b1k = b512 + b512
+        val b2k = b1k + b1k
+        val b4k = b2k + b2k
+        val b8k = b4k + b4k
+        val b16k = b8k + b8k
+        val b32k = b16k + b16k
+        val huge = b32k + b32k + "x"
+        var size_err_kind = ""
+        match policy_parse_bounded_v1(huge, SANDBOX_POLICY_MAX_BYTES_V1):
+            case Ok(_): pass
+            case Err(rej): size_err_kind = rej.kind
+        expect(size_err_kind).to_equal("size")
+
+    it "parses canonical logical CIDRs and enforces host-bits-zero invariant":
+        # @req REQ-SSPEC-UNIT
+        step("Verify logical_cidr_parse_v1 accepts 10.42.0.0/16 and rejects unaligned or invalid prefixes")
+        expect(endpoint_permission_allows_v1(EndpointPermissionV1.Deny)).to_equal(false)
+        expect(endpoint_permission_allows_v1(EndpointPermissionV1.Allow)).to_equal(true)
+
+        var cidr_text = ""
+        var cidr_size = 0
+        match logical_cidr_parse_v1("10.42.0.0/16"):
+            case Ok(c):
+                cidr_text = logical_cidr_text_v1(c)
+                cidr_size = logical_cidr_size_v1(c)
+            case Err(_): pass
+        expect(cidr_text).to_equal("10.42.0.0/16")
+        expect(cidr_size).to_equal(65536)
+
+        var bad_cidr = ""
+        match logical_cidr_parse_v1("10.42.0.1/16"):
+            case Ok(_): pass
+            case Err(e): bad_cidr = e
+        expect(bad_cidr != "").to_equal(true)

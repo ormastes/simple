@@ -1,0 +1,65 @@
+# @req REQ-GENERIC-BOUND-TRANSPORT
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext, TypeInferError}
+
+fn checked_item_call(member: text, item: text, result: text, alias: bool = false) -> HmInferContext:
+    val body = if alias: "val indirect = keep\n    indirect(a, b)" else: "keep(a, b)"
+    val source = "trait Items:\n    type Item\nimpl Items for i64:\n    type Item = i64\nfn keep<I, T>(a: I, b: T) -> T where I: Items<" + member + "=T>:\n    b\nfn entry(a: i64, b: " + item + ") -> " + result + ":\n    " + body + "\n"
+    val parsed = parse_and_build_module_scoped(source, "calls.spl", false)
+    expect(parser_has_errors()).to_equal(false)
+    var lowering = HirLowering.with_filename("calls.spl")
+    val module = lowering.lower_module(parsed)
+    for problem in lowering.errors:
+        print problem.message
+    expect(lowering.errors.len()).to_equal(0)
+    var context = HmInferContext.with_builtins()
+    context.infer_module(module)
+    expect(context.pending_bound_calls.len()).to_equal(0)
+    context
+
+describe "Associated type equality at direct calls":
+    it "accepts a matching type inferred from the later argument":
+        val context = checked_item_call("Item", "i64", "i64")
+        expect(context.errors.len()).to_equal(0)
+
+    it "rejects a different item even though the receiver implements the trait":
+        val context = checked_item_call("Item", "bool", "bool")
+        expect(context.errors.len()).to_equal(1)
+        match context.errors[0]:
+            case TypeInferError.TraitNotImplemented(_, name, _): expect(name).to_equal("Items")
+            case _: fail("expected the failed associated equality")
+
+    it "rejects a member absent from the trait declaration":
+        val context = checked_item_call("Missing", "i64", "i64")
+        expect(context.errors.len()).to_be_greater_than(0)
+        match context.errors[0]:
+            case TypeInferError.Other(message, _): expect(message).to_contain("Missing")
+            case _: fail("expected an unknown associated type")
+
+    it "rejects erasing the equality even when the alias arguments match":
+        val context = checked_item_call("Item", "i64", "i64", true)
+        expect(context.errors.len()).to_be_greater_than(0)
+        match context.errors[0]:
+            case TypeInferError.Other(message, _): expect(message).to_contain("require a direct call")
+            case _: fail("expected rejection of the alias itself")
+
+    it "rejects the standalone iterator fixture with a concrete Counter and mismatched item":
+        val path = "test/01_unit/compiler/traits/fixtures/iterator_assoc_item_mismatch.spl"
+        val parsed = parse_and_build_module_scoped(file_read(path), path, false)
+        expect(parser_has_errors()).to_equal(false)
+        var lowering = HirLowering.with_filename(path)
+        val module = lowering.lower_module(parsed)
+        expect(lowering.errors.len()).to_equal(0)
+        var context = HmInferContext.with_builtins()
+        context.infer_module(module)
+        expect(context.pending_bound_calls.len()).to_equal(0)
+        expect(context.errors.len()).to_equal(1)
+        match context.errors[0]:
+            case TypeInferError.TraitNotImplemented(_, name, _): expect(name).to_equal("Iterator")
+            case error: fail(error.message())

@@ -1,0 +1,3294 @@
+#!/bin/sh
+# Run an admitted phase compiler's compiler/tool matrix without sharing mutable
+# HOME, TMP, cache, or output state with the next canonical bootstrap phase.
+# BOOTSTRAP_VERIFY_DIAGNOSTIC=1 permits explicit zero work/spec/native deadlines
+# and up to80 backend build threads. Worker pools and identity checks remain.
+# A successful diagnostic matrix records DIAGNOSTIC_PASS, never admission PASS.
+
+set -u
+native_sanity_helper=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/run-reviewed-native-sanity.shs
+
+. "$(dirname -- "$0")/bootstrap-windows-cl-mode.shs"
+. "$(dirname -- "$0")/bootstrap-phase-toolchain.shs"
+. "$(dirname -- "$0")/bootstrap-cache-policy.shs"
+. "$(dirname -- "$0")/bootstrap-module-collection.shs"
+. "$(dirname -- "$0")/bootstrap-verification-campaign.shs"
+. "$(dirname -- "$0")/bootstrap-scv-prime.shs"
+. "$(dirname -- "$0")/phase-c-backend-commands.shs"
+. "$(dirname -- "$0")/bootstrap-verification-resource-policy.shs"
+. "$(dirname -- "$0")/lib/stage3-hir-parallelism.shs"
+. "$(dirname -- "$0")/lib/native-build-route.shs"
+bootstrap_windows_preserve_cl_mode
+
+die() {
+  echo "bootstrap-phase-verification: $*" >&2
+  exit 2
+}
+
+case "${SIMPLE_TOOL_CACHE_KEEP:-2}" in
+  [1-9]|[1-9][0-9]*) ;;
+  *) die "SIMPLE_TOOL_CACHE_KEEP must be a positive integer" ;;
+esac
+
+manifest_value() {
+  key=$1
+  file=$2
+  sed -n "s/^${key}=//p" "$file" | head -n 1
+}
+
+manifest_key_count() {
+  key=$1
+  file=$2
+  awk -F= -v wanted="$key" '$1 == wanted { count++ } END { print count + 0 }' "$file"
+}
+
+# Fail closed, not just fall back: a missing/broken tool or a malformed
+# digest must never be mistaken for a valid one. Two independent callers each
+# getting an empty/garbage string from a silently-broken hash helper would
+# compare equal and produce a false PASS, so this checks the underlying
+# tool's own exit status directly (never through an awk pipe, whose exit
+# status is the LAST command's, not the hasher's) and validates the result
+# is exactly 64 lowercase hex characters before ever printing it. Mirrors
+# the existing candidate_frontend_hash_file pattern in
+# scripts/check/cert/redeploy_gate/candidate_frontend_admission.shs. Return
+# codes: 1 = bad input (missing file), 126 = no usable tool or a tool that
+# ran but produced something that is not a real sha256 digest.
+hash_file() (
+  [ -f "$1" ] || return 1
+  if command -v sha256sum >/dev/null 2>&1; then
+    hf_out=$(sha256sum < "$1") || return 126
+    hf_digest=${hf_out%% *}
+  elif command -v shasum >/dev/null 2>&1; then
+    hf_out=$(shasum -a 256 < "$1") || return 126
+    hf_digest=${hf_out%% *}
+  elif command -v sha256 >/dev/null 2>&1; then
+    hf_digest=$(sha256 -q "$1") || return 126
+  elif command -v openssl >/dev/null 2>&1; then
+    hf_out=$(openssl dgst -sha256 "$1") || return 126
+    hf_digest=${hf_out##* }
+  else
+    return 126
+  fi
+  [ "${#hf_digest}" -eq 64 ] || return 126
+  case "$hf_digest" in *[!0-9a-f]*) return 126 ;; esac
+  printf '%s\n' "$hf_digest"
+)
+
+hash_stream() (
+  if command -v sha256sum >/dev/null 2>&1; then
+    hs_out=$(sha256sum) || return 126
+    hs_digest=${hs_out%% *}
+  elif command -v shasum >/dev/null 2>&1; then
+    hs_out=$(shasum -a 256) || return 126
+    hs_digest=${hs_out%% *}
+  elif command -v sha256 >/dev/null 2>&1; then
+    hs_digest=$(sha256 -q) || return 126
+  elif command -v openssl >/dev/null 2>&1; then
+    hs_out=$(openssl dgst -sha256) || return 126
+    hs_digest=${hs_out##* }
+  else
+    return 126
+  fi
+  [ "${#hs_digest}" -eq 64 ] || return 126
+  case "$hs_digest" in *[!0-9a-f]*) return 126 ;; esac
+  printf '%s\n' "$hs_digest"
+)
+
+validate_hosted_runtime_authority() {
+  authority=$1
+  [ -n "$authority" ] && [ -d "$authority" ] || return 1
+  capsule_receipt="$authority/phase2-runtime-capsule.env"
+  admission=$(dirname "$compiler")/admission.env
+  if [ -e "$admission" ] || [ -L "$admission" ]; then
+    sh "$source_root/scripts/check/check-stage2-publication-commit.shs" "$admission" >&2 || return 1
+  fi
+  receipt="$authority/hosted-runtime.env"
+  [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+  [ "$(manifest_value schema "$receipt")" = simple-bootstrap-hosted-runtime-authority-v1 ] || return 1
+  [ "$(manifest_value status "$receipt")" = frozen ] || return 1
+  relative=$(manifest_value relative_path "$receipt")
+  expected=$(manifest_value sha256 "$receipt")
+  if [ -f "$capsule_receipt" ] && [ ! -L "$capsule_receipt" ]; then
+    "$source_root/scripts/bootstrap/phase2-runtime-capsule.shs" verify "$authority" >/dev/null || return 1
+    capsule_schema=$(manifest_value schema "$capsule_receipt")
+    case "$capsule_schema" in
+      simple-phase2-runtime-capsule-v1)
+        [ "$(manifest_key_count artifact_layout "$capsule_receipt")" = 0 ] || return 1
+        capsule_layout=posix ;;
+      simple-phase2-runtime-capsule-v2)
+        [ "$(manifest_key_count artifact_layout "$capsule_receipt")" = 1 ] || return 1
+        capsule_layout=$(manifest_value artifact_layout "$capsule_receipt") ;;
+      *) return 1 ;;
+    esac
+    [ "$(manifest_value status "$capsule_receipt")" = frozen ] || return 1
+    [ "$(manifest_value compiler_sha256 "$capsule_receipt")" = "$expected_sha" ] || return 1
+    case "$capsule_layout" in
+      windows-msvc)
+        capsule_compiler="$authority/simple.exe"
+        native_all="$authority/simple_native_all.lib"
+        authority_stamp="$authority/simple.exe.inputs.sha256" ;;
+      windows-gnu)
+        capsule_compiler="$authority/simple.exe"
+        native_all="$authority/libsimple_native_all.a"
+        authority_stamp="$authority/simple.exe.inputs.sha256" ;;
+      posix)
+        capsule_compiler="$authority/simple"
+        native_all="$authority/libsimple_native_all.a"
+        authority_stamp="$authority/simple.inputs.sha256" ;;
+      *) return 1 ;;
+    esac
+    [ -f "$capsule_compiler" ] && [ ! -L "$capsule_compiler" ] || return 1
+    [ "$(hash_file "$capsule_compiler")" = "$expected_sha" ] || return 1
+    [ -f "$native_all" ] && [ ! -L "$native_all" ] || return 1
+    [ "$(hash_file "$native_all")" = "$(manifest_value native_all_sha256 "$capsule_receipt")" ] || return 1
+    [ -f "$authority_stamp" ] && [ ! -L "$authority_stamp" ] || return 1
+    [ "$(hash_file "$authority_stamp")" = "$(manifest_value seed_authority_stamp_sha256 "$capsule_receipt")" ] || return 1
+    [ "$(hash_file "$authority/hosted-runtime.env")" = "$(manifest_value hosted_authority_receipt_sha256 "$capsule_receipt")" ] || return 1
+    runtime_cache_identity=$(manifest_value capsule_identity_sha256 "$capsule_receipt")
+  else
+    [ -f "$admission" ] && [ ! -L "$admission" ] || return 1
+  # Stage-2 admission v1 does not bind a hosted runtime.  Do not search mutable
+  # Cargo targets or accept an arbitrary --runtime-path: remain explicitly
+  # UNSUPPORTED until the producer publishes the v2 frozen-capsule fields.
+  [ "$(manifest_value schema "$admission")" = simple-bootstrap-stage2-admission-v2 ] || return 1
+  [ "$(manifest_value status "$admission")" = admitted ] || return 1
+  [ "$(manifest_value candidate_path "$admission")" = "$compiler" ] || return 1
+  [ "$(manifest_value candidate_sha256 "$admission")" = "$expected_sha" ] || return 1
+  [ "$(manifest_value runtime_authority_path "$admission")" = "$authority" ] || return 1
+  [ "$(manifest_value hosted_runtime_relative_path "$admission")" = "$relative" ] || return 1
+  [ "$(manifest_value hosted_runtime_sha256 "$admission")" = "$expected" ] || return 1
+  fi
+  case "$relative" in deps/*) ;; *) return 1 ;; esac
+  hosted_leaf=${relative#deps/}
+  case "$hosted_leaf" in libspl_hosted_runtime*.rlib) ;; *) return 1 ;; esac
+  case "$hosted_leaf" in *[!A-Za-z0-9_.-]*) return 1 ;; esac
+  hosted="$authority/$relative"
+  [ ! -L "$authority" ] && [ ! -L "$authority/deps" ] || return 1
+  [ -f "$hosted" ] && [ ! -L "$hosted" ] || return 1
+  [ "$(hash_file "$hosted")" = "$expected" ] || return 1
+  [ "$(find "$authority" -maxdepth 2 -type f -name 'libspl_hosted_runtime*.rlib' | wc -l | tr -d ' ')" = 1 ] || return 1
+  if [ ! -f "$capsule_receipt" ]; then
+  [ "$(stat -c '%a' "$authority" 2>/dev/null || stat -f '%Lp' "$authority")" = 500 ] || return 1
+  [ "$(stat -c '%a' "$authority/deps" 2>/dev/null || stat -f '%Lp' "$authority/deps")" = 500 ] || return 1
+  [ "$(stat -c '%a' "$hosted" 2>/dev/null || stat -f '%Lp' "$hosted")" = 400 ] || return 1
+  [ "$(stat -c '%a' "$receipt" 2>/dev/null || stat -f '%Lp' "$receipt")" = 400 ] || return 1
+  fi
+  hosted_runtime_sha=$expected
+  if [ -z "${runtime_cache_identity:-}" ]; then
+    runtime_cache_identity=$hosted_runtime_sha
+  fi
+  return 0
+}
+
+phase=""
+verification_backend=""
+stage3_provenance=""
+stage3_self_result=""
+manual_self_receipt=""
+manual_tool_qualifications=""
+manual_tool_phase=qualified
+stage3_self_sanity=""
+stage3_original_runtime=""
+compiler=""
+expected_sha=""
+strategy=normal
+repository_test_execution=interpreter
+repository_test_order=lexical
+repository_test_execution=interpreter
+profile=full
+hash_policy=canonical
+work_root=""
+cache_root=""
+runtime_path=${SIMPLE_RUNTIME_PATH:-}
+runtime_path_explicit=0
+source_root=$(pwd -P)
+timeout_seconds=${BOOTSTRAP_VERIFY_TIMEOUT_SECONDS:-1800}
+campaign_timeout_seconds=${BOOTSTRAP_VERIFY_CAMPAIGN_TIMEOUT_SECONDS:-7200}
+failed_tool_module_limit=${BOOTSTRAP_VERIFY_FAILED_TOOL_MODULE_LIMIT:-8}
+spec_timeout_seconds=${BOOTSTRAP_VERIFY_SPEC_TIMEOUT_SECONDS:-120}
+native_internal_timeout=${BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT:-600}
+build_threads=${BOOTSTRAP_VERIFY_BUILD_THREADS:-4}
+# Declare the phase's worker count to the process-tree RSS watchdog for every
+# wrapped command, including rows whose argv carries no --threads/--jobs (the
+# interpreter test runner). Without this, non-build rows fall back to the
+# static 8 GiB ceiling, which a full phase-verification matrix on this branch
+# measurably exceeds (~8.4 GiB peak on a 64 GiB Windows host, 2026-10-15) --
+# see doc/08_tracking/bug/tree_rss_floor_kills_stage2_compiler_tests_on_large_hosts_2026-10-15.md.
+# run-process-group-timeout.shs consumes this only when argv detection finds
+# no worker count, so native-build rows keep their own --threads declaration.
+SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS=$build_threads
+export SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS
+tool_build_concurrency=${BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY:-2}
+case "$tool_build_concurrency" in
+  1|2) ;;
+  *) die "BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY must be 1 or 2" ;;
+esac
+module_workers=${BOOTSTRAP_VERIFY_MODULE_WORKERS:-2}
+test_workers=${BOOTSTRAP_VERIFY_TEST_WORKERS:-1}
+verification_diagnostic=${BOOTSTRAP_VERIFY_DIAGNOSTIC:-0}
+
+for arg in "$@"; do
+  case "$arg" in
+    --phase=*) phase=${arg#*=} ;;
+    --backend=*) verification_backend=${arg#*=} ;;
+    --stage3-provenance=*) stage3_provenance=${arg#*=} ;;
+    --stage3-retained-manual-receipt=*) manual_self_receipt=${arg#*=} ;;
+    --manual-tool-qualifications=*) manual_tool_qualifications=${arg#*=} ;;
+    --manual-tool-phase=*) manual_tool_phase=${arg#*=} ;;
+    --stage3-self-rebuild-result=*) stage3_self_result=${arg#*=} ;;
+    --stage3-self-sanity=*) stage3_self_sanity=${arg#*=} ;;
+    --stage3-original-runtime=*) stage3_original_runtime=${arg#*=} ;;
+    --compiler=*) compiler=${arg#*=} ;;
+    --compiler-sha256=*) expected_sha=${arg#*=} ;;
+    --strategy=*) strategy=${arg#*=} ;;
+    --test-execution=*) repository_test_execution=${arg#*=} ;;
+    --test-order=*) repository_test_order=${arg#*=} ;;
+    --test-execution=*) repository_test_execution=${arg#*=} ;;
+    --fail-fast|--keep-going) ;; # Resolved together below, in argument order.
+    # --profile=slim is an explicit opt-in, phase=stage2 only (see
+    # stage2_slim_profile below). EVERY behavioral effect of slim mode --
+    # skipped MCP/LSP builds and checks, skipped compile-mode test
+    # duplicates, and the shared CLI/test-runner build cache -- is gated on
+    # stage2_slim_profile, so default "full" is genuinely byte-identical:
+    # every existing caller (run-linux-phase2-tests.shs,
+    # run-freebsd-phase2-tests.shs, run-macos-phase23-evidence.shs, and this
+    # script's own stage1/stage3/stage4 paths) is unaffected unless it opts
+    # in. Any new stage2_slim_profile-conditioned code must keep this true.
+    --profile=*) profile=${arg#*=} ;;
+    --hash-policy=*) hash_policy=${arg#*=} ;;
+    --work-root=*) work_root=${arg#*=} ;;
+    --cache-root=*) cache_root=${arg#*=} ;;
+    --runtime-path=*) runtime_path=${arg#*=}; runtime_path_explicit=1 ;;
+    --source-root=*) source_root=${arg#*=} ;;
+    --timeout-seconds=*) timeout_seconds=${arg#*=} ;;
+    --campaign-timeout-seconds=*) campaign_timeout_seconds=${arg#*=} ;;
+    *) die "unknown option: $arg" ;;
+  esac
+done
+
+bootstrap_compile_failure_policy "$@"
+
+case "$repository_test_execution" in
+  interpreter) ;;
+  native) [ "$phase" = stage3 ] || die "--test-execution=native is stage3-only" ;;
+  *) die "--test-execution requires interpreter or native" ;;
+esac
+case "$repository_test_order" in
+  lexical|simple-first) ;;
+  *) die "--test-order requires lexical or simple-first" ;;
+esac
+
+case "$repository_test_execution" in
+  interpreter) ;;
+  native) [ "$phase" = stage3 ] || die "--test-execution=native is stage3-only" ;;
+  *) die "--test-execution requires interpreter or native" ;;
+esac
+
+case "$phase" in stage1|stage2|stage3|stage4) ;; *) die "invalid phase" ;; esac
+[ -z "$stage3_provenance" ] || [ "$phase" = stage3 ] || die "--stage3-provenance is stage3-only"
+case "$manual_tool_phase" in objects|qualified) ;; *) die "--manual-tool-phase requires objects or qualified" ;; esac
+[ "$manual_tool_phase" = qualified ] || [ -n "$manual_self_receipt" ] || die "manual objects phase requires explicit manual receipt"
+if [ -n "$manual_self_receipt" ]; then
+  [ "$phase" = stage4 ] && [ -n "$stage3_original_runtime" ] && [ -n "$manual_tool_qualifications" ] || die "manual retained lane requires Stage4, original runtime and qualification directory"
+  [ -z "$stage3_self_result$stage3_self_sanity$stage3_provenance" ] || die "manual retained lane is mutually exclusive with legacy provenance"
+  if [ "$manual_tool_phase" = qualified ]; then
+    for manual_role in compiler_cli_build test_runner_build mcp_build lsp_build; do
+      [ -f "$manual_tool_qualifications/$manual_role.env" ] && [ ! -L "$manual_tool_qualifications/$manual_role.env" ] || die "manual retained lane requires reviewed tool objects; use --manual-tool-phase=objects first"
+    done
+  fi
+fi
+if [ -n "$stage3_self_result$stage3_self_sanity" ] || { [ -z "$manual_self_receipt" ] && [ -n "$stage3_original_runtime" ]; }; then
+  [ "$phase" = stage4 ] && [ -n "$stage3_self_result" ] && [ -n "$stage3_self_sanity" ] && [ -n "$stage3_original_runtime" ] || die "retained self evidence requires Stage4 and all three explicit inputs"
+fi
+if [ "$phase" = stage3 ]; then
+  [ -n "$stage3_provenance" ] || die "Stage3 requires admitted provenance"
+  [ "$hash_policy" = canonical ] || die "Stage3 requires canonical provenance"
+fi
+if [ "$phase" = stage2 ]; then
+  [ -n "$verification_backend" ] || die "Stage2 verification requires explicit --backend=llvm|cranelift"
+fi
+[ -n "$verification_backend" ] || verification_backend=llvm
+bootstrap_phase_c_backend_valid "$verification_backend" || die "verification backend must be llvm or cranelift"
+case "$strategy" in normal|full) ;; *) die "verification requires normal or full" ;; esac
+case "$profile" in full|slim) ;; *) die "--profile requires full or slim" ;; esac
+[ "$profile" != slim ] || [ "$phase" = stage2 ] || die "--profile=slim is stage2-only"
+[ "$profile" != slim ] || [ "$strategy" != full ] || die "--profile=slim and --strategy=full are mutually exclusive"
+case "$hash_policy" in canonical|temporary) ;; *) die "invalid hash policy" ;; esac
+bootstrap_verification_resource_policy "$phase" "$verification_diagnostic" \
+  "$timeout_seconds" "$spec_timeout_seconds" "$native_internal_timeout" \
+  "$build_threads" "$module_workers" "$test_workers" ||
+  die "invalid verification resource policy (zero deadlines require BOOTSTRAP_VERIFY_DIAGNOSTIC=1; worker pools remain bounded)"
+bootstrap_verification_campaign_policy "$campaign_timeout_seconds" "$failed_tool_module_limit" ||
+  die "campaign deadline must be positive and failed-tool module limit nonnegative"
+failed_tool_module_limit=$(bootstrap_verification_module_limit "$strategy" "$profile" \
+  "$SIMPLE_COMPILE_FAIL_FAST" "$failed_tool_module_limit") ||
+  die "invalid module inventory selection policy"
+test_mode_flag=--sequential
+test_worker_flag=
+if [ "$test_workers" -gt 1 ]; then
+  test_mode_flag=--parallel
+  test_worker_flag="--max-workers=$test_workers"
+fi
+[ -n "$compiler" ] && [ -x "$compiler" ] || die "compiler is not executable: $compiler"
+[ -n "$expected_sha" ] || die "compiler SHA-256 is required"
+[ -n "$work_root" ] || die "work root is required"
+[ -d "$source_root" ] || die "source root is not a directory"
+
+# Stage-2 slim profile (perf/memory audit of PR #1458, 2026-09-24): the
+# owner's actual ask for the stage-2 gate is "as soon as phase 2 can make
+# compiler test binary and it works and run some tests" -- not four full-CLI
+# builds, three source `check` runs, and six test suites run in both modes.
+# Opt in explicitly with `--profile=slim` (stage2-only, rejected together
+# with --strategy=full above): skip the MCP/LSP builds, their source checks,
+# their behavior integration tests, and the *_compile duplicate of each
+# remaining test task. A task skipped this way emits NO row at all:
+# `record_unsupported_task` would count as UNSUPPORTED and flip `overall` to
+# FAIL below (see the `failures=$(grep -cE
+# 'result=(FAIL|CRASH|TIMEOUT|BLOCKED|UNSUPPORTED|SKIPPED)' ...)` accounting near the
+# end of this script), so silent omission -- not an unsupported row -- is the
+# only correct way to skip a task here. Default `--profile=full` keeps every
+# existing caller (run-linux-phase2-tests.shs, run-freebsd-phase2-tests.shs,
+# run-macos-phase23-evidence.shs, and this script's own stage1/stage3/stage4
+# paths) byte-identical in behavior; only bootstrap-from-scratch.sh's own
+# stage-2 step passes --profile=slim, and only for the normal strategy.
+stage2_slim_profile=0
+if [ "$phase" = stage2 ] && [ "$profile" = slim ]; then
+  stage2_slim_profile=1
+fi
+
+mkdir -p "$work_root" || die "cannot create work root"
+work_root=$(cd "$work_root" && pwd -P)
+source_root=$(cd "$source_root" && pwd -P)
+if [ -z "$cache_root" ]; then
+  cache_root="$work_root/cache"
+fi
+mkdir -p "$cache_root" || die "cannot create cache root"
+cache_root=$(cd "$cache_root" && pwd -P)
+home="$work_root/home"
+tmp="$work_root/tmp"
+cache="$cache_root"
+outputs="$work_root/outputs"
+logs="$work_root/logs"
+summary="$work_root/summary.env"
+mkdir -p "$home" "$tmp" "$cache" "$outputs" "$logs" || die "cannot isolate verification state"
+if [ -z "${BOOTSTRAP_VERIFY_CAMPAIGN_TOKEN:-}" ]; then
+  campaign_status=0
+  bootstrap_verification_campaign_run "$campaign_timeout_seconds" "$work_root" "$0" "$(dirname -- "$0")" "$@" || campaign_status=$?
+  exit "$campaign_status"
+fi
+bootstrap_verification_campaign_child "$work_root" || die "invalid campaign deadline owner"
+
+server_outputs="$outputs"
+mcp_server="$outputs/simple_mcp_server"
+lsp_server="$outputs/simple_lsp_mcp_server"
+mcp_build_ready=0
+lsp_build_ready=0
+stage4_tooling_receipt=""
+stage4_tooling_receipt_sha=""
+
+# Copy only an already-admitted compiler. The before/copy/after hashes make a
+# concurrent publish or accidental mutation a terminal admission failure.
+if [ "$phase" = stage1 ]; then
+  [ "$hash_policy" = canonical ] || die "Phase1 requires canonical current-generation authority"
+  phase1_tool_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+  . "$phase1_tool_root/scripts/bootstrap/bootstrap-phase1-authority.shs"
+  bootstrap_phase1_authority_init "$phase1_tool_root" "$source_root" \
+    "$compiler" "$expected_sha" "$work_root" || die "Phase1 compiler is not the current admitted artifact"
+fi
+source_before=$(hash_file "$compiler") || die "cannot hash compiler"
+# A previous run seals the snapshot read-only; replace it instead of failing on cp.
+if [ -e "$work_root/compiler.snapshot" ]; then
+  chmod u+w "$work_root/compiler.snapshot" 2>/dev/null || :
+  rm -f "$work_root/compiler.snapshot" || die "cannot remove stale compiler snapshot"
+fi
+cp "$compiler" "$work_root/compiler.snapshot" || die "cannot snapshot compiler"
+chmod +x "$work_root/compiler.snapshot"
+source_after=$(hash_file "$compiler") || die "cannot re-hash compiler"
+snapshot_sha=$(hash_file "$work_root/compiler.snapshot") || die "cannot hash compiler snapshot"
+hash_status=PASS
+if [ "$source_before" != "$source_after" ] || [ "$snapshot_sha" != "$expected_sha" ]; then
+  if [ "$hash_policy" = canonical ]; then
+    die "canonical compiler hash mismatch"
+  fi
+  hash_status=WARN
+fi
+compiler_snapshot="$work_root/compiler.snapshot"
+if [ "$phase" = stage3 ]; then
+  [ -f "$stage3_provenance" ] && [ ! -L "$stage3_provenance" ] || die "invalid Stage3 provenance file"
+  stage3_provenance=$(cd "$(dirname "$stage3_provenance")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$stage3_provenance")") || die "cannot resolve Stage3 provenance"
+  compiler=$(cd "$(dirname "$compiler")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$compiler")") || die "cannot resolve Stage3 compiler"
+  BOOTSTRAP_STAGE3_FACADE_PATH="$source_root/scripts/check/lib/bootstrap-stage3-provenance.shs"
+  . "$BOOTSTRAP_STAGE3_FACADE_PATH" || die "cannot load Stage3 provenance authority"
+  stage3_manifest_sha=$(hash_file "$stage3_provenance") || die "cannot hash Stage3 provenance"
+  TMPDIR="$tmp" bootstrap_stage3_verify_manifest "$stage3_provenance" "$stage3_provenance" \
+    "$source_root" "$compiler" "$compiler" "$stage3_provenance.authority-map.env" || die "Stage3 provenance is not current"
+  [ "$(hash_file "$stage3_provenance")" = "$stage3_manifest_sha" ] || die "Stage3 provenance changed during verification"
+  [ "$(manifest_value stage3_sha256 "$stage3_provenance")" = "$snapshot_sha" ] &&
+    [ "$(manifest_value output_sha256 "$stage3_provenance")" = "$snapshot_sha" ] || die "Stage3 producer differs from compiler snapshot"
+  stage3_source_sha=$(manifest_value source_fingerprint "$stage3_provenance")
+  stage3_runtime_snapshot=$(manifest_value runtime_admitted_snapshot_path "$stage3_provenance")
+  stage3_runtime_sha=$(manifest_value runtime_admitted_snapshot_sha256 "$stage3_provenance")
+  stage3_backend=$(manifest_value backend "$stage3_provenance")
+  stage3_platform=$(manifest_value platform "$stage3_provenance")
+  bound_runtime=$(manifest_value runtime_path "$stage3_provenance")
+  [ "$(hash_file "$stage3_provenance")" = "$stage3_manifest_sha" ] || die "Stage3 provenance changed during field extraction"
+  [ -d "$bound_runtime" ] || die "Stage3 runtime is not a directory"
+  bound_runtime=$(cd "$bound_runtime" && pwd -P) || die "cannot resolve Stage3 runtime"
+  if [ "$runtime_path_explicit" = 1 ]; then
+    [ -d "$runtime_path" ] && [ "$(cd "$runtime_path" && pwd -P)" = "$bound_runtime" ] || die "Stage3 runtime differs from provenance"
+  fi
+  runtime_path=$bound_runtime
+  runtime_cache_identity=$(printf '%s\n' stage3 "$snapshot_sha" "$stage3_manifest_sha" "$stage3_runtime_sha" "$stage3_source_sha" | hash_stream) || die "cannot bind Stage3 runtime identity"
+fi
+if [ "$phase" = stage1 ]; then
+  bootstrap_phase1_register_tool "$compiler_snapshot" "$snapshot_sha" || die "cannot bind Phase1 compiler snapshot"
+fi
+
+if [ -n "$stage3_self_result" ]; then
+  phase4_controller_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P) || die "controller root"
+  phase4_controller=$phase4_controller_root/scripts/bootstrap/bootstrap-phase-verification.shs
+  BOOTSTRAP_STAGE3_FACADE_PATH=$source_root/scripts/check/lib/bootstrap-stage3-provenance.shs
+  STAGE4_PROVENANCE_HELPER_PATH=$phase4_controller_root/scripts/check/lib/stage4-candidate-provenance.shs
+  export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+  . "$BOOTSTRAP_STAGE3_FACADE_PATH" || die "source provenance helpers"
+  . "$STAGE4_PROVENANCE_HELPER_PATH" || die "retained candidate helpers"
+  stage4_verify_retained_self_result "$stage3_self_result" "$compiler" "$source_root" "$stage3_original_runtime" "$stage3_self_sanity" || die "selected self-P3 lacks current build and sanity evidence"
+  python3 "$phase4_controller_root/scripts/check/lib/stage4-retained-self-evidence.py" verify-capsule-copy \
+    "$runtime_path/phase2-runtime-capsule.env" "$compiler" "$source_root" "$stage3_original_runtime" || die "copied runtime differs from retained authority"
+  stage3_self_result_sha=$(hash_file "$stage3_self_result")
+  stage3_self_sanity_sha=$(hash_file "$stage3_self_sanity")
+  phase4_controller_sha=$(hash_file "$phase4_controller")
+  phase4_candidate_helper_sha=$(hash_file "$STAGE4_PROVENANCE_HELPER_PATH")
+fi
+if [ -n "$manual_self_receipt" ]; then
+  phase4_controller_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P) || die "controller root"
+  phase4_controller=$phase4_controller_root/scripts/bootstrap/bootstrap-phase-verification.shs
+  manual_validator=$phase4_controller_root/scripts/check/lib/stage4-retained-manual.py
+  BOOTSTRAP_STAGE3_FACADE_PATH=$source_root/scripts/check/lib/bootstrap-stage3-provenance.shs
+  STAGE4_PROVENANCE_HELPER_PATH=$phase4_controller_root/scripts/check/lib/stage4-candidate-provenance.shs
+  export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+  . "$BOOTSTRAP_STAGE3_FACADE_PATH" || die "source provenance helpers"
+  . "$STAGE4_PROVENANCE_HELPER_PATH" || die "candidate helpers"
+  manual_self_sha=$(hash_file "$manual_self_receipt") || die "manual chain hash"
+  manual_controller_bundle=$work_root/manual-controller-inputs.manifest
+  if [ ! -e "$manual_controller_bundle" ]; then
+    (umask 077; set -C; for mb_path in "$phase4_controller" "$manual_validator" \
+      "$phase4_controller_root/scripts/bootstrap/run-retained-manual-command.shs" \
+      "$phase4_controller_root/scripts/check/lib/stage4-retained-self-evidence.py" \
+      "$STAGE4_PROVENANCE_HELPER_PATH"; do
+      printf '%s|%s\n' "$(hash_file "$mb_path")" "$mb_path" || exit 1
+    done >"$manual_controller_bundle") || die "manual controller bundle"
+  fi
+  manual_controller_bundle_sha=$(hash_file "$manual_controller_bundle") || die "manual controller bundle hash"
+  validate_manual_controller() {
+    [ "$(hash_file "$manual_self_receipt")" = "$manual_self_sha" ] || return 1
+    [ "$(hash_file "$manual_controller_bundle")" = "$manual_controller_bundle_sha" ] || return 1
+    mb_count=0
+    while IFS='|' read -r mb_expected mb_path mb_extra; do
+      mb_count=$((mb_count + 1))
+      [ -n "$mb_expected" ] && [ -n "$mb_path" ] && [ -z "$mb_extra" ] || return 1
+      [ "$(hash_file "$mb_path")" = "$mb_expected" ] || return 1
+    done <"$manual_controller_bundle"
+    [ "$mb_count" = 5 ] || return 1
+    for mb_path in "$phase4_controller" "$manual_validator" \
+      "$phase4_controller_root/scripts/bootstrap/run-retained-manual-command.shs" \
+      "$phase4_controller_root/scripts/check/lib/stage4-retained-self-evidence.py" "$STAGE4_PROVENANCE_HELPER_PATH"; do
+      awk -F'|' -v want="$mb_path" '$2==want {n++} END {exit n!=1}' "$manual_controller_bundle" || return 1
+    done
+  }
+  validate_manual_controller || die "manual controller bundle changed"
+  python3 "$manual_validator" verify-chain "$manual_self_receipt" "$compiler" "$source_root" "$stage3_original_runtime" || die "manual self chain is not qualified"
+  python3 "$phase4_controller_root/scripts/check/lib/stage4-retained-self-evidence.py" verify-capsule-copy "$runtime_path/phase2-runtime-capsule.env" "$compiler" "$source_root" "$stage3_original_runtime" || die "manual retained runtime copy changed"
+fi
+retained_stage4_active() { [ -n "$stage3_self_result$manual_self_receipt" ]; }
+if [ "$phase" = stage2 ]; then
+  bound_runtime=$(sh "$source_root/scripts/bootstrap/phase2-runtime-binding.shs" resolve \
+    "$compiler" "$source_root" "$work_root") || die "Phase2 runtime binding is invalid"
+  if [ "$runtime_path_explicit" = 1 ]; then
+    [ -d "$runtime_path" ] && [ "$(cd "$runtime_path" && pwd -P)" = "$bound_runtime" ] ||
+      die "Phase2 runtime path differs from the admitted capsule"
+  fi
+  runtime_path=$bound_runtime
+  # Phase2 keeps its own admission; only reuse the canonical snapshot helpers.
+  # Those helpers locate the repo through SIMPLE_PROJECT_ROOT or the Stage3
+  # facade path (bootstrap_stage3_native_windows_metadata); Phase2 loads no
+  # facade, so under set -u the first Windows metadata launch died with
+  # "BOOTSTRAP_STAGE3_FACADE_PATH: unbound variable" -> "cannot bind target C
+  # source/profile/tool inputs". Name the path without loading the facade.
+  BOOTSTRAP_STAGE3_FACADE_PATH=${BOOTSTRAP_STAGE3_FACADE_PATH:-$source_root/scripts/check/lib/bootstrap-stage3-provenance.shs}
+  . "$source_root/scripts/check/lib/bootstrap-stage3/authority.shs"
+  . "$source_root/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
+fi
+if [ -z "$runtime_path" ]; then
+  compiler_dir=$(dirname "$compiler")
+  if [ -f "$compiler_dir/phase2-runtime-capsule.env" ]; then
+    candidate_runtime=$compiler_dir
+  else
+    candidate_runtime=$(dirname "$compiler_dir")/stage2-runtime-authority
+  fi
+  if [ -d "$candidate_runtime" ]; then
+    runtime_path=$candidate_runtime
+  fi
+fi
+if [ -n "$runtime_path" ]; then
+  [ -d "$runtime_path" ] || die "runtime path is not a directory: $runtime_path"
+  runtime_path=$(cd "$runtime_path" && pwd -P)
+fi
+
+if [ "$phase" = stage2 ]; then
+  [ -n "$runtime_path" ] && [ -f "$runtime_path/phase2-runtime-capsule.env" ] ||
+    die "Phase2 verification requires a SHA-qualified runtime capsule"
+fi
+
+# INTERIM (owner-approved 2026-09-26): Stage-2 spec rows delegate `run` to the
+# frozen authority seed. The stage-2 CLI cannot execute std.spec specs
+# in-process yet, and its native spec path (`compile <spec> -o x.smf`) does not
+# complete. The rows therefore produce SEED verdicts, and every such run is
+# labelled test_execution=delegated-seed with the seed path and sha256.
+# Scope:
+#   - only the compiler_bootstrap / interpreter / loader interpreter suites
+#     and the per-spec inventory rows;
+#   - every other row keeps SIMPLE_NO_BOOTSTRAP_DELEGATE=1.
+# BOOTSTRAP_STAGE2_TEST_DELEGATE=0 restores in-process execution for those
+# rows. A missing seed, a missing LLVM-C.dll or a seed that does not start is
+# fatal: never a silent fall-through to the in-process interpreter.
+stage2_test_delegate=0
+stage2_test_seed=""
+stage2_test_seed_sha=""
+stage2_test_llvm_bin=""
+if [ "$phase" = stage2 ]; then
+  case "${BOOTSTRAP_STAGE2_TEST_DELEGATE:-1}" in
+    1) stage2_test_delegate=1 ;;
+    0) ;;
+    *) die "BOOTSTRAP_STAGE2_TEST_DELEGATE must be 0 or 1" ;;
+  esac
+fi
+if [ "$stage2_test_delegate" -eq 1 ]; then
+  # The capsule's own simple(.exe) is the stage-2 CANDIDATE, not the seed.
+  # The seed is the frozen authority the capsule was built from
+  # (source_authority_path), admitted by the seed stamp the capsule
+  # hash-binds (seed_authority_stamp_sha256): its seed_sha256 must match.
+  stage2_capsule_receipt="$runtime_path/phase2-runtime-capsule.env"
+  stage2_authority=$(manifest_value source_authority_path "$stage2_capsule_receipt")
+  [ -n "$stage2_authority" ] && [ -d "$stage2_authority" ] ||
+    die "stage-2 test delegation: capsule names no frozen seed authority: $stage2_capsule_receipt"
+  if [ -f "$runtime_path/simple.exe.inputs.sha256" ]; then
+    stage2_test_seed="$stage2_authority/simple.exe"
+    stage2_seed_stamp="$runtime_path/simple.exe.inputs.sha256"
+  else
+    stage2_test_seed="$stage2_authority/simple"
+    stage2_seed_stamp="$runtime_path/simple.inputs.sha256"
+  fi
+  [ -f "$stage2_test_seed" ] && [ -x "$stage2_test_seed" ] && [ -f "$stage2_seed_stamp" ] ||
+    die "stage-2 test delegation: frozen authority seed missing: $stage2_test_seed"
+  [ "$(hash_file "$stage2_seed_stamp")" = "$(manifest_value seed_authority_stamp_sha256 "$stage2_capsule_receipt")" ] ||
+    die "stage-2 test delegation: seed stamp is not the one the capsule admitted: $stage2_seed_stamp"
+  stage2_test_seed_sha=$(hash_file "$stage2_test_seed") ||
+    die "stage-2 test delegation: cannot hash seed $stage2_test_seed"
+  [ "$stage2_test_seed_sha" = "$(manifest_value seed_sha256 "$stage2_seed_stamp")" ] ||
+    die "stage-2 test delegation: seed sha256 differs from the admitted stamp: $stage2_test_seed"
+  case "$stage2_test_seed" in
+    *.exe)
+      # The seed imports LLVM-C.dll; without it on PATH every delegated run
+      # exits 127 (STATUS_DLL_NOT_FOUND) before printing anything.
+      for stage2_llvm_candidate in \
+          "$(dirname "${SIMPLE_LLVM_PATH:-/nonexistent/x}")" \
+          "${LLVM_SYS_231_PREFIX:-/nonexistent}/bin" \
+          "$(dirname "$(command -v clang-cl 2>/dev/null || echo /nonexistent/x)")"; do
+        if [ -f "$stage2_llvm_candidate/LLVM-C.dll" ]; then
+          stage2_test_llvm_bin=$stage2_llvm_candidate
+          break
+        fi
+      done
+      [ -n "$stage2_test_llvm_bin" ] ||
+        die "stage-2 test delegation: LLVM-C.dll not found (set SIMPLE_LLVM_PATH or LLVM_SYS_231_PREFIX)"
+      ;;
+  esac
+  if [ -n "$stage2_test_llvm_bin" ]; then
+    stage2_seed_probe_path="$stage2_test_llvm_bin:$PATH"
+  else
+    stage2_seed_probe_path=$PATH
+  fi
+  PATH=$stage2_seed_probe_path "$stage2_test_seed" --version >/dev/null 2>&1 ||
+    die "stage-2 test delegation: seed does not start: $stage2_test_seed"
+  # The runner's MC/DC route compiles the wrapped spec with the stage-2 CLI and
+  # then `run`s that SMF; the seed only interprets .spl, so a delegated row can
+  # never execute it. Delegated rows therefore run MC/DC off, which the runner
+  # admits only under a recorded waiver. The waiver atoms come from the caller
+  # (the owner's approval record) and are never defaulted here.
+  for stage2_waiver_var in SIMPLE_MCDC_OFF_WAIVER_REASON SIMPLE_MCDC_OFF_WAIVER_REVIEWER \
+      SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID SIMPLE_MCDC_OFF_WAIVER_VERSION; do
+    eval "stage2_waiver_value=\${$stage2_waiver_var:-}"
+    case "$stage2_waiver_value" in
+      ''|*'|'*) die "stage-2 test delegation: delegated rows run MC/DC off and need $stage2_waiver_var (non-empty, no '|'); or set BOOTSTRAP_STAGE2_TEST_DELEGATE=0" ;;
+    esac
+  done
+  printf 'bootstrap-phase-verification: stage-2 spec rows use test_execution=delegated-seed seed=%s sha256=%s (BOOTSTRAP_STAGE2_TEST_DELEGATE=0 disables)\n' \
+    "$stage2_test_seed" "$stage2_test_seed_sha"
+fi
+
+# Environment for one test row: sets row_no_delegate and, when the row is a
+# delegated stage-2 spec row, exports the seed driver and LLVM PATH. Call only
+# inside the row's subshell.
+stage2_row_delegation_env() {
+  row_no_delegate=1
+  [ "$stage2_test_delegate" -eq 1 ] || return 0
+  case "$1" in
+    compiler_bootstrap_tests|interpreter_interpreter_tests|loader_interpreter_tests|inventory-row) ;;
+    *) return 0 ;;
+  esac
+  row_no_delegate=0
+  SIMPLE_BOOTSTRAP_DRIVER=$stage2_test_seed
+  SIMPLE_MCDC_MODE=off
+  export SIMPLE_BOOTSTRAP_DRIVER SIMPLE_MCDC_MODE SIMPLE_MCDC_OFF_WAIVER_REASON \
+    SIMPLE_MCDC_OFF_WAIVER_REVIEWER SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID SIMPLE_MCDC_OFF_WAIVER_VERSION
+  if [ -n "$stage2_test_llvm_bin" ]; then
+    PATH="$stage2_test_llvm_bin:$PATH"
+    export PATH
+  fi
+}
+
+if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+  . "$source_root/scripts/bootstrap/lib/stage2-slim-cgroup.shs"
+  [ "$phase" = stage2 ] &&
+    stage2_slim_single_shape "$strategy" "$profile" "$(bootstrap_phase_c_target_platform)" "$build_threads" "$test_workers" "$tool_build_concurrency" "$stage2_test_delegate" &&
+    [ "$(stage2_slim_kernel_scope)" = "$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE" ] ||
+    die "Stage 2 slim kernel qualification requires its original single-worker Linux cgroup and workload"
+fi
+
+# Only the delegated Stage2 slim command surface can use the focused entry.
+# An in-process or full verification still requires the complete CLI.
+bootstrap_phase_select_compiler_cli() {
+  compiler_cli_entry=src/app/cli/_CliMain/main_and_help.spl
+  compiler_cli_cache_name=full-cli
+  if [ "$phase" = stage2 ] && [ "$stage2_slim_profile" -eq 1 ] && [ "$stage2_test_delegate" -eq 1 ]; then
+    compiler_cli_entry=src/app/cli/bootstrap_verify_main.spl
+    compiler_cli_cache_name=verification-cli
+  fi
+}
+bootstrap_phase_select_compiler_cli
+
+: >"$summary" || die "cannot initialize verification summary"
+{
+  echo "schema=bootstrap-phase-verification-v1"
+  echo "phase=$phase"
+  echo "compiler_cli_entry=$compiler_cli_entry"
+  echo "verification_backend=$verification_backend"
+  echo "strategy=$strategy"
+  echo "repository_test_execution=$repository_test_execution"
+  echo "repository_test_order=$repository_test_order"
+  echo "repository_test_execution=$repository_test_execution"
+  echo "hash_policy=$hash_policy"
+  echo "diagnostic_execution=$verification_diagnostic"
+  echo "task_timeout_seconds=$timeout_seconds"
+  echo "campaign_timeout_seconds=$campaign_timeout_seconds"
+  echo "campaign_deadline_epoch=$BOOTSTRAP_VERIFY_CAMPAIGN_DEADLINE"
+  echo "failed_tool_module_limit=$failed_tool_module_limit"
+  echo "spec_timeout_seconds=$spec_timeout_seconds"
+  echo "build_threads=$build_threads"
+  echo "module_workers=$module_workers"
+  echo "test_workers=$test_workers"
+  if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+    echo 'kernel_memory_profile=stage2-linux-slim-serial-6g-v1'
+    echo 'kernel_memory_max_bytes=6442450944'
+    echo 'kernel_swap_max_bytes=0'
+    echo "kernel_verifier_profile=$profile"
+    echo "kernel_tool_build_concurrency=$tool_build_concurrency"
+    echo "kernel_std_unit_activation=${SIMPLE_LIB_UNITS_ACTIVATE:-unset}"
+    echo "kernel_scope_path=$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE"
+    echo "kernel_scope_id=$BOOTSTRAP_STAGE2_SLIM_KERNEL_ID"
+  fi
+  echo "expected_compiler_sha256=$expected_sha"
+  echo "actual_compiler_sha256=$snapshot_sha"
+  echo "compiler_hash_status=$hash_status"
+  echo "runtime_path=${runtime_path:--}"
+  if [ "$phase" = stage3 ]; then
+    echo "stage3_provenance_sha256=$stage3_manifest_sha"
+    echo "stage3_source_fingerprint=$stage3_source_sha"
+    echo "stage3_runtime_snapshot_sha256=$stage3_runtime_sha"
+  fi
+  echo "native_internal_timeout_seconds=$native_internal_timeout"
+  # Worker-fit attribution of the budgets above (tree-rss-policy.shs
+  # bootstrap_tree_rss_scaled_timeout); "default" when no plan published them.
+  echo "timeout_source=${BOOTSTRAP_VERIFY_TIMEOUT_SOURCE:-default}"
+  echo "timeout_scale=${BOOTSTRAP_VERIFY_TIMEOUT_SCALE:-1}"
+  echo "timing_scope=post-admission-excludes-git-lfs-checkout"
+  if [ "$stage2_test_delegate" -eq 1 ]; then
+    echo "test_execution=delegated-seed"
+    echo "test_execution_seed=$stage2_test_seed"
+    echo "test_execution_seed_sha256=$stage2_test_seed_sha"
+    echo "test_execution_mcdc=off-waived"
+    echo "test_execution_mcdc_waiver_review_id=$SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID"
+    echo "test_execution_mcdc_waiver_reviewer=$SIMPLE_MCDC_OFF_WAIVER_REVIEWER"
+  elif [ "$phase" = stage2 ]; then
+    echo "test_execution=in-process"
+  fi
+  if [ "$phase" = stage1 ]; then
+    echo "phase1_generation=$p1a_generation"
+    echo "phase1_admission_path=$p1a_marker"
+    echo "phase1_admission_sha256=$p1a_marker_sha"
+    echo "phase1_admitted_compiler_path=$p1a_seed"
+  fi
+} >>"$summary" || die "cannot initialize verification summary headers"
+
+rss_time=""
+rss_time_style=none
+rss_sample_interval_ms=not-applicable
+rss_sampling_overhead_scope=unavailable
+rss_probe="$tmp/phase-verification-rss-probe"
+if [ -x /usr/bin/time ] &&
+   /usr/bin/time -f '%M' -o "$rss_probe" true >/dev/null 2>&1 &&
+   grep -Eq '^[1-9][0-9]*$' "$rss_probe"; then
+  rss_time=/usr/bin/time
+  rss_time_style=gnu
+elif [ -x /usr/bin/time ] &&
+     LC_ALL=C /usr/bin/time -l -o "$rss_probe" true >/dev/null 2>&1 &&
+     grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]]+maximum resident set size[[:space:]]*$' "$rss_probe"; then
+  rss_time=/usr/bin/time
+  case "$(uname -s)" in
+    Darwin) rss_time_style=darwin ;;
+    FreeBSD) rss_time_style=bsd-kib ;;
+  esac
+fi
+rm -f "$rss_probe"
+case "$rss_time_style" in
+  gnu) rss_measurement=gnu-time-rusage-kib ;;
+  darwin) rss_measurement=darwin-time-rusage-bytes-normalized-kib ;;
+  bsd-kib) rss_measurement=bsd-time-rusage-kib ;;
+  *)
+    rss_measurement=unavailable
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*)
+        if [ -r /proc/self/stat ]; then
+          rss_measurement=proc-group-rss-kib
+        fi
+        ;;
+    esac
+    ;;
+esac
+case "$rss_measurement" in
+  gnu-time-rusage-kib|darwin-time-rusage-bytes-normalized-kib|bsd-time-rusage-kib)
+    rss_sampling_overhead_scope=kernel-rusage ;;
+  proc-group-rss-kib)
+    rss_sample_interval_ms=50
+    rss_sampling_overhead_scope=external-ps-awk-excluded-from-rss-included-in-wall-time ;;
+esac
+echo "max_rss_measurement=$rss_measurement" >>"$summary"
+echo "max_rss_sample_interval_ms=$rss_sample_interval_ms" >>"$summary"
+echo "max_rss_sampling_overhead_scope=$rss_sampling_overhead_scope" >>"$summary"
+
+proc_tree_rss_kib() {
+  [ -r "$source_root/scripts/bootstrap/windows-process-group-rss.awk" ] || return 1
+  ps -l | awk -v root="$1" -v proc_root="${2:-/proc}" \
+    -f "$source_root/scripts/bootstrap/windows-process-group-rss.awk" 2>/dev/null
+}
+
+run_measured_timeout() {
+  metric_file=$1
+  measured_timeout=$2
+  measured_grace=$3
+  shift 3
+  set -- "$source_root/scripts/bootstrap/run-process-group-timeout.shs" \
+    "$measured_timeout" "$measured_grace" "$@"
+  # Phase C tool rows launch from an exact constructed environment. The wrapper
+  # goes around the timeout owner (so the owner, its watchdog and the compiler
+  # all see it), never as an argv prefix on the compiler: every owner keys on
+  # argv[0]=compiler argv[1]=native-build. See phase-c-backend-commands.shs.
+  if [ "${measured_exact_env:-}" = phase-c-tool-row ]; then
+    set -- sh "$source_root/scripts/bootstrap/phase-c-tool-row-exec.shs" "$@"
+  fi
+  case "$rss_time_style" in
+    gnu)
+      "$rss_time" -f '%M' -o "$metric_file" "$@" ;;
+    darwin|bsd-kib)
+      LC_ALL=C "$rss_time" -l -o "$metric_file" "$@" ;;
+    *)
+      if [ "$rss_measurement" = proc-group-rss-kib ]; then
+        # Preserve the caller stream before the asynchronous shell substitutes
+        # /dev/null for stdin in its child.
+        exec 4<&0
+        "$@" <&4 &
+        measured_pid=$!
+        exec 4<&-
+        peak_rss_kib=0
+        while kill -0 "$measured_pid" 2>/dev/null; do
+          measured_state=$(awk '{ line = $0; sub(/^.*\) /, "", line); split(line, field, " "); print field[1] }' \
+            "/proc/$measured_pid/stat" 2>/dev/null || printf 'gone\n')
+          [ "$measured_state" != Z ] && [ "$measured_state" != gone ] || break
+          sample_rss_kib=$(proc_tree_rss_kib "$measured_pid" || printf '0\n')
+          case "$sample_rss_kib" in
+            [1-9][0-9]*)
+              [ "$sample_rss_kib" -le "$peak_rss_kib" ] || peak_rss_kib=$sample_rss_kib
+              ;;
+          esac
+          sleep 0.05
+        done
+        if wait "$measured_pid"; then measured_status=0; else measured_status=$?; fi
+        if [ "$peak_rss_kib" -gt 0 ]; then
+          printf '%s\n' "$peak_rss_kib" >"$metric_file"
+        else
+          printf 'unavailable\n' >"$metric_file"
+        fi
+        return "$measured_status"
+      else
+        printf 'unavailable\n' >"$metric_file"
+        "$@"
+      fi
+      ;;
+  esac
+}
+
+read_max_rss_kib() {
+  metric_file=$1
+  [ -f "$metric_file" ] || {
+    printf 'unavailable\n'
+    return 0
+  }
+  case "$rss_time_style" in
+    darwin)
+      metric=$(awk '/^[[:space:]]*[0-9]+[[:space:]]+maximum resident set size[[:space:]]*$/ {
+        printf "%.0f\n", int(($1 + 1023) / 1024)
+      }' "$metric_file" | tail -n 1) ;;
+    bsd-kib)
+      metric=$(awk '/^[[:space:]]*[0-9]+[[:space:]]+maximum resident set size[[:space:]]*$/ {
+        print $1
+      }' "$metric_file" | tail -n 1) ;;
+    *) metric=$(tail -n 1 "$metric_file" 2>/dev/null || :) ;;
+  esac
+  case "$metric" in
+    [1-9][0-9]*) printf '%s\n' "$metric" ;;
+    *) printf 'unavailable\n' ;;
+  esac
+}
+
+run_with_timeout() {
+  run_measured_timeout "$active_rss_file" "$timeout_seconds" 15 "$@"
+}
+
+validate_test_runner_json_log() {
+  validated_log=$1
+  validated_status=0
+  validated_counts=$(perl "$source_root/scripts/bootstrap/validate-test-runner-json.pl" \
+    "$validated_log") || validated_status=$?
+  validated_passed=0
+  validated_failed=0
+  validated_skipped=0
+  if [ -n "$validated_counts" ]; then
+    validated_tab=$(printf '\t')
+    validated_old_ifs=$IFS
+    IFS=$validated_tab
+    set -- $validated_counts
+    IFS=$validated_old_ifs
+    if [ "$#" -eq 3 ]; then
+      validated_passed=$1
+      validated_failed=$2
+      validated_skipped=$3
+    else
+      validated_status=91
+    fi
+  elif [ "$validated_status" -eq 0 ]; then
+    validated_status=91
+  fi
+  validated_executed=$((validated_passed + validated_failed))
+  [ "$validated_status" -eq 0 ]
+}
+
+# The native suite wrapper validates its own text transcript and retained
+# objects before publishing this receipt. Only consume positive counts from
+# that fresh receipt; native runner output never has a terminal JSON verdict.
+native_aot_assertion_count() {
+  native_receipt=$1
+  [ -f "$native_receipt" ] && [ ! -L "$native_receipt" ] || return 91
+  awk '
+    /^schema=/ { schemas++; if ($0 != "schema=simple-native-aot-suite-evidence-v1") invalid=1 }
+    /^file_count=/ { files++; sub(/^file_count=/, ""); if ($0 !~ /^[1-9][0-9]*$/) invalid=1; file_count=$0 }
+    /^assertions_passed=/ { counts++; sub(/^assertions_passed=/, ""); if ($0 !~ /^[1-9][0-9]*$/) invalid=1; passed=$0 }
+    END { if (invalid || schemas != 1 || files != 1 || counts != 1 || passed+0 < file_count+0) exit 91; print passed }
+  ' "$native_receipt"
+}
+
+run_task() {
+  task=$1
+  shift
+  expected_executable=""
+  task_command_owner_receipt=""
+  task_stage4_tooling_receipt=""
+  require_test_json=0
+  task_native_aot_evidence=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --verification-expect-executable=*)
+        expected_executable=${1#*=}
+        shift
+        ;;
+      --verification-command-owner-receipt=*)
+        task_command_owner_receipt=${1#*=}
+        shift
+        ;;
+      --verification-stage4-tooling-receipt=*)
+        task_stage4_tooling_receipt=${1#*=}
+        shift
+        ;;
+      --verification-native-aot-evidence=*)
+        task_native_aot_evidence=${1#*=}
+        shift
+        ;;
+      --verification-require-test-json)
+        require_test_json=1
+        shift
+        ;;
+      *) break ;;
+    esac
+  done
+  if [ -n "$manual_self_receipt" ]; then validate_manual_controller || die "manual controller changed before task"; fi
+  # Captured before any later `set --` (test-json counts) so the route
+  # report below still knows this was a compiler native-build row.
+  route_argv0=${1:-}
+  route_argv1=${2:-}
+  if [ -n "$manual_self_receipt" ] && [ "${1:-}" = "$compiler_snapshot" ] && [ "${2:-}" = native-build ]; then
+    case "$task" in
+      compiler_cli_build|test_runner_build|mcp_build|lsp_build)
+        shift
+        manual_prepare_arg=
+        [ "$manual_tool_phase" != objects ] || manual_prepare_arg=--prepare-only
+        set -- python3 "$manual_validator" build-tool --chain "$manual_self_receipt" --selected "$compiler" \
+          --source "$source_root" --original-runtime "$stage3_original_runtime" --runtime "$runtime_path" \
+          --producer "$compiler_snapshot" --role "$task" --work "$work_root/manual-tools/$task" \
+          --qualification "$manual_tool_qualifications/$task.env" --output "$expected_executable" $manual_prepare_arg -- "$@"
+        ;;
+      *) ;; # Other canonical gates are not replaced by manual readiness.
+    esac
+  fi
+  # Inspect the actual compiler entry argument; never choose a probe by output name.
+  sanity_entry=$task
+  sanity_entry_count=0
+  sanity_entry_next=0
+  for sanity_arg in "$@"; do
+    if [ "$sanity_entry_next" = 1 ]; then
+      sanity_entry=$sanity_arg
+      sanity_entry_count=$((sanity_entry_count + 1))
+      sanity_entry_next=0
+    else
+      case "$sanity_arg" in
+        --entry) sanity_entry_next=1 ;;
+        --entry=*) sanity_entry=${sanity_arg#*=}; sanity_entry_count=$((sanity_entry_count + 1)) ;;
+      esac
+    fi
+  done
+  if [ "$sanity_entry_count" -gt 1 ] || [ "$sanity_entry_next" = 1 ]; then
+    sanity_entry=ambiguous-entry
+  fi
+  # Unknown products may remain compile-only, but a reviewed entry (or the
+  # required LSP build row) cannot become ready without its reviewed probe.
+  sanity_review_required=0
+  case "$sanity_entry" in
+    lsp_build|src/app/simple_lsp_mcp/main.spl|src/app/lsp/main.spl|src/app/sfm_samples/vcs/main.spl|src/app/buildrunner/main.spl)
+      sanity_review_required=1 ;;
+  esac
+  [ "$task" != lsp_build ] || sanity_review_required=1
+  log="$logs/$task.log"
+  if retained_stage4_active; then
+    printf '%s\n' "$@" >"$logs/$task.argv" || die "cannot retain Stage4 argv"
+  fi
+  active_rss_file="$logs/$task.max-rss-kib"
+  rm -f "$active_rss_file"
+  started=$(date +%s)
+  status=0
+  command_owner_before=not-applicable
+  command_owner_after=not-applicable
+  stage4_tooling_before=not-applicable
+  stage4_tooling_after=not-applicable
+  stage4_snapshot_before=not-applicable
+  stage4_snapshot_after=not-applicable
+  test_executed=not-applicable
+  executed=not-applicable
+  test_passed=not-applicable
+  test_failed=not-applicable
+  test_skipped=not-applicable
+  if [ "$require_test_json" -eq 1 ] || [ -n "$task_native_aot_evidence" ]; then
+    executed=0
+    test_passed=0
+    test_failed=0
+    test_skipped=0
+  fi
+  if [ -n "$task_command_owner_receipt" ]; then
+    if ! validate_command_owner_receipt "$task_command_owner_receipt"; then
+      printf 'bootstrap-phase-verification: command-owner receipt is not current before invocation: %s\n' \
+        "$task_command_owner_receipt" >"$log"
+      status=90
+      command_owner_before=mismatch
+    else
+      command_owner_before=PASS
+    fi
+  fi
+  if [ "$status" -eq 0 ] && [ -n "$task_stage4_tooling_receipt" ]; then
+    if ! validate_stage4_tooling_receipt "$task_stage4_tooling_receipt"; then
+      printf 'bootstrap-phase-verification: Stage4 tooling receipt is not current before invocation: %s\n' \
+        "$task_stage4_tooling_receipt" >"$log"
+      status=90
+      stage4_tooling_before=mismatch
+    else
+      stage4_tooling_before=PASS
+    fi
+  fi
+  if [ "$status" -eq 0 ] && [ "$phase" = stage4 ] && [ "${1:-}" = "$compiler_snapshot" ]; then
+    if validate_stage4_compiler_snapshot; then
+      stage4_snapshot_before=PASS
+    else
+      printf 'bootstrap-phase-verification: Stage4 compiler snapshot changed before producer invocation\n' >"$log"
+      status=90
+      stage4_snapshot_before=mismatch
+    fi
+  fi
+  if [ "$status" -eq 0 ] && [ -n "$expected_executable" ] && ! { mkdir -p -- "$(dirname -- "$expected_executable")" 2>/dev/null && rm -f -- "$expected_executable"; }; then
+    printf 'bootstrap-phase-verification: cannot remove prior expected artifact: %s\n' \
+      "$expected_executable" >"$log"
+    status=88
+  elif [ "$status" -eq 0 ]; then
+    (
+      cd "$source_root" || exit 125
+      # SIMPLE_NO_BOOTSTRAP_DELEGATE=1: a full-CLI `run` must execute in the
+      # phase binary itself, never hand the spec to a cwd bin/simple seed --
+      # otherwise a spec verdict proves the deployed seed, not this phase.
+      # Exception: the interim stage-2 seed delegation (stage2_row_delegation_env).
+      stage2_row_delegation_env "$task"
+      HOME="$home" TMPDIR="$tmp" SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NO_BOOTSTRAP_DELEGATE=$row_no_delegate
+      SIMPLE_NATIVE_BUILD_CACHE_DIR="$cache/$task"
+      export HOME TMPDIR SIMPLE_NO_STUB_FALLBACK SIMPLE_NO_BOOTSTRAP_DELEGATE SIMPLE_NATIVE_BUILD_CACHE_DIR
+      if retained_stage4_active; then
+        SIMPLE_PROCESS_TREE_RSS_RECEIPT=$logs/$task.rss.env
+        export SIMPLE_PROCESS_TREE_RSS_RECEIPT
+      fi
+      # Bootstrap-only dispatch controls belong only to the Stage 1 native
+      # producer below.  Do not let an operator's ambient shell silently
+      # redirect version checks or later phase verification.
+      # SCV cold init is a one-time prime (bootstrap_scv_prime below), never
+      # an ambient setting: inherited, it re-lists the whole tree per child.
+      unset SIMPLE_BOOTSTRAP SIMPLE_NATIVE_BUILD_RUST SIMPLE_BINARY SIMPLE_SCV_INVENTORY_COLD_INIT
+      if retained_stage4_active; then
+        unset SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_TEST_RUNNER_RUST
+        printf '%s\n' 'SIMPLE_BOOTSTRAP=absent' 'SIMPLE_NATIVE_BUILD_RUST=absent' \
+          'SIMPLE_BOOTSTRAP_STAGE3=absent' 'SIMPLE_BOOTSTRAP_STAGE4=absent' \
+          'SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=absent' 'SIMPLE_TEST_RUNNER_RUST=absent' >"$logs/$task.selectors.env" || exit 1
+      fi
+      bootstrap_phase_clear_test_child_authority
+      if [ -n "$task_command_owner_receipt" ]; then
+        bootstrap_phase_export_test_child_authority "$task_command_owner_receipt" "$logs/$task.children" || exit 90
+      fi
+      if [ "$phase" = stage1 ]; then
+        bootstrap_phase1_validate_invocation "${1:-}" "$task" "$log.phase1-before.env" || exit 89
+      fi
+      if { [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; } && \
+         [ "${1:-}" = "$compiler_snapshot" ] && \
+         [ "${2:-}" = native-build ]; then
+        case "$task" in compiler_cli_build|test_runner_build|mcp_build|lsp_build|module_compile_*) ;; *) exit 89 ;; esac
+        # Keep the actual compiler at argv[0] so the existing pinned-toolchain
+        # boundary still recognizes and validates this native-build invocation.
+        SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap SIMPLE_RUNTIME_PATH="$runtime_path"
+        SIMPLE_NATIVE_BUILD_THREADS="$pure_tool_threads" SIMPLE_NATIVE_BUILD_CACHE_DIR="$pure_tool_cache"
+        SIMPLE_RT_OBJ_CACHE_DIR="$pure_tool_cache/runtime-objects"
+        # The admitted Stage2 producer cache is sealed read-only. Its inherited
+        # frontend/HIR paths cannot store entries for this verifier build.
+        SIMPLE_FRONTEND_CACHE_DIR="$pure_tool_cache/frontend"
+        SIMPLE_HIR_CACHE_DIR="$pure_tool_cache/hir"
+        # An opt-in snapshot must belong to this exact tool attempt. The
+        # runtime opens it O_EXCL; a new directory preserves retry evidence.
+        if [ -n "${SIMPLE_MEM_SNAPSHOT_FILE:-}" ]; then
+          snapshot_dir=$(mktemp -d "$logs/$task.mem-snapshot.XXXXXX") || {
+            printf 'verification-row-error: cannot create a memory snapshot directory under %s\n' "$logs" >&2
+            exit 88
+          }
+          SIMPLE_MEM_SNAPSHOT_FILE="$snapshot_dir/trace.tsv"
+          export SIMPLE_MEM_SNAPSHOT_FILE
+          printf 'verification_memory_snapshot=%s\n' "$SIMPLE_MEM_SNAPSHOT_FILE"
+        fi
+        SIMPLE_NATIVE_BUILD_TARGET="$target_c_platform" SIMPLE_BINARY="$compiler_snapshot"
+        SIMPLE_PROJECT_ROOT="$source_root" SIMPLE_ABI_POLICY=v1
+        # Bind the admitted Stage2 receipt so the compiler's producer identity
+        # is the stable admitted one (native_build_admitted_abi_identity)
+        # instead of per-process:half-claimed-admission. Without it every unit
+        # child gets a fresh pid-keyed identity, the native object cache can
+        # never hit across units or reruns, and the full-CLI row needs ~18 h
+        # against its 14400 s timeout (lane v6, 2026-11-25: 911/4159 modules
+        # in 4 h). The stage3 lanes already pass this receipt
+        # (stage3-native-build-worker.sh, resume-stage3-from-admitted.sh).
+        SIMPLE_ABI_ADMISSION_RECEIPT=
+        if [ -f "$(dirname "$compiler")/admission.env" ] && [ ! -L "$(dirname "$compiler")/admission.env" ]; then
+          SIMPLE_ABI_ADMISSION_RECEIPT="$(dirname "$compiler")/admission.env"
+        fi
+        SIMPLE_RUNTIME_RISCV64_VECTOR=0
+        # Per-task watchdog scoping: artifact builds run in the campaign's
+        # inherited session alongside co-resident sibling tool builds; without
+        # this, each build's watchdog counts the siblings' trees into its cap
+        # (the cycle-27 ratchet: mcp_build killed at cap+476 KiB with a 2.07
+        # GiB own tree). scope-group measures/kills only the leader's group.
+        SIMPLE_PROCESS_TREE_RSS_SCOPE_GROUP=1
+        unset SIMPLE_BOOTSTRAP_STAGE3_REQUESTED_ROUTE SIMPLE_NATIVE_BUILD_WORKER
+        # Full-tool rows carry the Stage 3 marker on every route (file -> obj
+        # and phased alike); see bootstrap_phase_c_tool_row_stage3_marker.
+        SIMPLE_BOOTSTRAP_STAGE3=$(bootstrap_phase_c_tool_row_stage3_marker "$task") SIMPLE_BOOTSTRAP_STAGE4=0
+        printf 'verification_native_route=SIMPLE_BOOTSTRAP_STAGE3=%s SIMPLE_MIR_SHARDING=%s SIMPLE_MIR_SHARD_COUNT=%s\n' \
+          "$SIMPLE_BOOTSTRAP_STAGE3" "${SIMPLE_MIR_SHARDING:-0}" "${SIMPLE_MIR_SHARD_COUNT:-default}"
+        if [ "$phase" = stage2 ]; then
+          [ "$(hash_file "$phase_c_managed_tools")" = "$phase_c_managed_tools_sha" ] || {
+            printf 'verification-row-error: managed native tool authority %s no longer hashes to %s\n' \
+              "$phase_c_managed_tools" "$phase_c_managed_tools_sha" >&2
+            exit 88
+          }
+          [ "$(hash_file "$phase_c_runtime_snapshot")" = "$phase_c_runtime_snapshot_sha" ] || {
+            printf 'verification-row-error: managed runtime snapshot %s no longer hashes to %s\n' \
+              "$phase_c_runtime_snapshot" "$phase_c_runtime_snapshot_sha" >&2
+            exit 88
+          }
+          SIMPLE_MANAGED_NATIVE_TOOLS=1
+          SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH=$phase_c_managed_tools
+          SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256=$phase_c_managed_tools_sha
+          SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH=$phase_c_runtime_authority
+          SIMPLE_MANAGED_RUNTIME_SNAPSHOT_PATH=$phase_c_runtime_snapshot
+          SIMPLE_MANAGED_RUNTIME_SNAPSHOT_SHA256=$phase_c_runtime_snapshot_sha
+          SIMPLE_RUNTIME_PATH=$phase_c_runtime_authority
+          export SIMPLE_MANAGED_NATIVE_TOOLS SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH \
+            SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256 SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH \
+            SIMPLE_MANAGED_RUNTIME_SNAPSHOT_PATH SIMPLE_MANAGED_RUNTIME_SNAPSHOT_SHA256
+        fi
+        export SIMPLE_NATIVE_RUNTIME_BUNDLE SIMPLE_RUNTIME_PATH SIMPLE_NATIVE_BUILD_THREADS \
+           SIMPLE_NATIVE_BUILD_CACHE_DIR SIMPLE_FRONTEND_CACHE_DIR SIMPLE_HIR_CACHE_DIR \
+           SIMPLE_NATIVE_BUILD_TARGET SIMPLE_BINARY \
+           SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_RT_OBJ_CACHE_DIR \
+           SIMPLE_PROJECT_ROOT SIMPLE_ABI_POLICY SIMPLE_ABI_ADMISSION_RECEIPT SIMPLE_RUNTIME_RISCV64_VECTOR \
+           SIMPLE_PROCESS_TREE_RSS_SCOPE_GROUP
+        # Row budget for the compiler's serial-HIR fail-fast verdict
+        # (lib/native-build-route.shs): the same seconds the timeout owner
+        # below enforces, so the compiler refuses a serial fallback the
+        # deadline could never admit instead of burning it.
+        bootstrap_native_build_route_export_budget "$timeout_seconds" || :
+         bootstrap_phase_c_apply_frontend_policy || exit 88
+        # Exact row environment (bootstrap-fable-17, 2026-11-12): the HIR
+        # worker profile refused the inherited caller shell. Selected here,
+        # applied by run_measured_timeout around the timeout owner, after
+        # bootstrap_phase_run_command has exported its toolchain pins.
+        # module_compile_* rows keep the inherited launch (unchanged
+        # behaviour): their object-mode key SIMPLE_NATIVE_BUILD_EMIT_OBJECT is
+        # neither a tool-row key nor admitted by the HIR profile, so an exact
+        # launch would not make their pool admissible either.
+        case "$task" in
+          compiler_cli_build|test_runner_build|mcp_build|lsp_build) measured_exact_env=phase-c-tool-row ;;
+        esac
+        bootstrap_phase_run_command run_with_timeout "$@"
+      elif [ "$phase" = stage1 ] && [ "${1:-}" = "$compiler_snapshot" ] && \
+         [ "${2:-}" = native-build ]; then
+        # A Phase-1 seed normally dispatches native-build to the deployed
+        # pure-Simple CLI.  That ambient CLI can predate the admitted seed and
+        # current source (observed as `auto:` being rejected in a valid named
+        # argument).  Phase verification must exercise the exact snapshotted
+        # seed's bootstrap-only Rust builder and must never consult bin/simple.
+        SIMPLE_BOOTSTRAP=1 SIMPLE_NATIVE_BUILD_RUST=1
+        SIMPLE_BINARY="$compiler_snapshot"
+        export SIMPLE_BOOTSTRAP SIMPLE_NATIVE_BUILD_RUST SIMPLE_BINARY
+        bootstrap_phase_run_command run_with_timeout "$@"
+      else
+        bootstrap_phase_run_command run_with_timeout "$@"
+      fi
+    ) >"$log" 2>&1 || status=$?
+    # W21 (2026-11-22): a row watchdog's cap kill names itself in the row log
+    # (rss-guard: ...); relay it so the phase log says why exit 88 happened.
+    if [ "$status" -eq 88 ]; then
+      row_kill=$(grep -E '^rss-guard: (rss|phys-footprint)-cap-exceeded cap_kib=' "$log" 2>/dev/null | tail -n 1) || row_kill=
+      [ -z "$row_kill" ] ||
+        printf 'bootstrap-phase-verification: task %s killed by the process-tree RSS cap (not a timeout): %s; log: %s\n' \
+          "$task" "${row_kill#rss-guard: }" "$log" >&2
+    fi
+    if [ "$phase" = stage1 ] && [ "$status" -eq 0 ]; then
+      bootstrap_phase1_validate_invocation "${1:-}" "$task" "$log.phase1-after.env" >>"$log" 2>&1 || status=89
+    fi
+  fi
+  if [ -n "$task_native_aot_evidence" ]; then
+    test_executed=0
+    if [ "$status" -eq 0 ]; then
+      native_assertions=$(native_aot_assertion_count "$task_native_aot_evidence") || status=$?
+      if [ "$status" -eq 0 ]; then
+        test_executed=$native_assertions
+        test_passed=$native_assertions
+      else
+        printf 'bootstrap-phase-verification: native AOT verdict receipt missing or invalid: %s\n' \
+          "$task_native_aot_evidence" >>"$log"
+      fi
+    fi
+  fi
+  if [ "$status" -eq 0 ] && [ "$require_test_json" -eq 1 ]; then
+    test_json_status=0
+    test_counts=$(perl "$source_root/scripts/bootstrap/validate-test-runner-json.pl" \
+      "$log" 2>>"$log") || test_json_status=$?
+    if [ -n "$test_counts" ]; then
+      test_tab=$(printf '\t')
+      test_old_ifs=$IFS
+      IFS=$test_tab
+      set -- $test_counts
+      IFS=$test_old_ifs
+      [ "$#" -eq 3 ] || test_json_status=91
+    fi
+    if [ "$#" -eq 3 ] && [ -n "$test_counts" ]; then
+      test_passed=$1
+      test_failed=$2
+      test_skipped=$3
+      executed=$((test_passed + test_failed))
+    fi
+    status=$test_json_status
+  fi
+  if [ -n "$task_command_owner_receipt" ] && [ "$command_owner_before" = PASS ]; then
+    if validate_command_owner_receipt "$task_command_owner_receipt"; then
+      command_owner_after=PASS
+    else
+      printf 'bootstrap-phase-verification: command-owner receipt changed during invocation: %s\n' \
+        "$task_command_owner_receipt" >>"$log"
+      status=90
+      command_owner_after=mismatch
+    fi
+  fi
+  if [ -n "$task_stage4_tooling_receipt" ] && [ "$stage4_tooling_before" = PASS ]; then
+    if validate_stage4_tooling_receipt "$task_stage4_tooling_receipt"; then
+      stage4_tooling_after=PASS
+    else
+      printf 'bootstrap-phase-verification: Stage4 tooling receipt changed during invocation: %s\n' \
+        "$task_stage4_tooling_receipt" >>"$log"
+      status=90
+      stage4_tooling_after=mismatch
+    fi
+  fi
+  if [ "$stage4_snapshot_before" = PASS ]; then
+    if validate_stage4_compiler_snapshot; then
+      stage4_snapshot_after=PASS
+    else
+      printf 'bootstrap-phase-verification: Stage4 compiler snapshot changed during producer invocation\n' >>"$log"
+      status=90
+      stage4_snapshot_after=mismatch
+    fi
+  fi
+  case "$task" in
+    compiler_bootstrap_tests|compiler_bootstrap_compile_tests)
+      test_executed=0
+      test_passed=0
+      test_failed=0
+      test_skipped=0
+      if [ "$status" -eq 0 ]; then
+        validate_test_runner_json_log "$log" 2>>"$log" || status=$validated_status
+        test_executed=$validated_executed
+        test_passed=$validated_passed
+        test_failed=$validated_failed
+        test_skipped=$validated_skipped
+        if [ "$test_skipped" -gt 0 ] && [ "$status" -eq 0 ]; then
+          printf 'bootstrap-phase-verification: aggregate bootstrap row reported skipped examples; per-file category proof is unavailable\n' >>"$log"
+          status=94
+        fi
+      fi
+      ;;
+  esac
+  # The two bootstrap tasks above compute a stricter test_executed (via
+  # validate_test_runner_json_log, enforcing the zero-skip aggregate-row
+  # policy) above; every other --verification-require-test-json task (e.g.
+  # loader_interpreter_tests/loader_compile_tests) only ever populates the
+  # generic $executed from the require_test_json block earlier in this
+  # function. Fall back to that so the terminal summary line below always
+  # carries a real executed count, not the not-applicable default.
+  if [ "$test_executed" = not-applicable ] && [ "$require_test_json" -eq 1 ]; then
+    test_executed=$executed
+  fi
+  # Tool help is an executable ABI sanity probe, not merely an exit-code
+  # check. Native runtimes deliberately fail closed on invalid handles but may
+  # return control to the program so diagnostics remain inspectable. Do not
+  # admit that rc=0 as a healthy built artifact.
+  case "$task" in
+    *_help)
+      if grep -Eq '\[simple-runtime\]\[error\].*(invalid array handle|compiler/FFI ABI mismatch)|probable compiler/FFI ABI mismatch' "$log"; then
+        status=86
+      fi
+      ;;
+  esac
+  if [ "$status" -eq 0 ]; then
+    bootstrap_stage3_require_parallel_hir "$phase" "$task" "$log" || status=$?
+  fi
+  # Serial-HIR route attribution (lib/native-build-route.shs): route_* facts
+  # go to a sidecar (the summary's `task=...|result=...` rows are grepped
+  # loosely by their consumers), and the one diagnostic is relayed to the
+  # phase log W21-style when the row refused fast or timed out on hir_workers=0.
+  if [ "$route_argv0" = "$compiler_snapshot" ] && [ "$route_argv1" = native-build ]; then
+    bootstrap_native_build_route_report "$log" "$status" >"$logs/$task.route.env" || :
+    route_diag=$(grep '^route_diagnostic=' "$logs/$task.route.env" 2>/dev/null | head -n 1) || route_diag=
+    [ -z "$route_diag" ] ||
+      printf 'bootstrap-phase-verification: task %s native-build route: %s; route facts: %s\n' \
+        "$task" "${route_diag#route_diagnostic=}" "$logs/$task.route.env" >&2
+  fi
+  artifact_status=not-applicable
+  artifact_sha256=-
+  if [ -n "$expected_executable" ]; then
+    if [ "$status" -ne 0 ]; then
+      artifact_status=producer-failed
+    elif [ ! -e "$expected_executable" ]; then
+      printf 'bootstrap-phase-verification: command exited 0 but expected executable is missing: %s\n' \
+        "$expected_executable" >>"$log"
+      status=87
+      artifact_status=missing
+    elif [ -L "$expected_executable" ] || [ ! -f "$expected_executable" ] || \
+         [ ! -x "$expected_executable" ]; then
+      printf 'bootstrap-phase-verification: expected artifact is not a regular executable: %s\n' \
+        "$expected_executable" >>"$log"
+      status=87
+      artifact_status=invalid
+    else
+      artifact_status=present
+      artifact_sha256=$(hash_file "$expected_executable") || {
+        status=89
+        artifact_status=hash-failed
+        artifact_sha256=-
+      }
+    fi
+  fi
+  # A linked LSP binary is not ready until its reviewed CLI behavior passes.
+  # Keep ordinary probe failures inside this row so the matrix continues.
+  sanity_status=not-reviewed
+  behavior_qualified=0
+  if [ "$status" -eq 0 ] && [ "$artifact_status" = present ]; then
+    sanity_root=$(mktemp -d "$logs/$task.sanity.XXXXXX") || sanity_root=
+    sanity_code=125
+    if [ -n "$sanity_root" ]; then
+      sanity_code=0
+      (
+      cd "$source_root" || exit 125
+      TMPDIR="$tmp" sh "$native_sanity_helper" \
+        "$source_root" "$sanity_root/probe" "$sanity_entry" "$expected_executable"
+      ) >>"$log" 2>&1 || sanity_code=$?
+    fi
+    if [ "$sanity_code" = 0 ]; then
+      sanity_status=PASS
+      behavior_qualified=1
+    elif [ "$sanity_code" = 2 ] && [ "$sanity_review_required" = 0 ]; then
+      sanity_status=UNQUALIFIED
+      printf 'native sanity unqualified: entry=%s; no reviewed source contract\n' "$sanity_entry" >>"$log"
+    else
+      sanity_status=FAIL
+      artifact_status=present-sanity-failed
+      status=86
+      if [ "$sanity_code" = 2 ]; then
+        printf 'native sanity failed: entry=%s; required reviewed contract unavailable or invalid\n' "$sanity_entry" >>"$log"
+      fi
+    fi
+  fi
+  ended=$(date +%s)
+  max_rss_kib=$(read_max_rss_kib "$active_rss_file")
+  if [ "$phase" = stage1 ] && [ "$status" -eq 0 ] && [ "$artifact_status" = present ]; then
+    bootstrap_phase1_register_tool "$expected_executable" "$artifact_sha256" || status=89
+  fi
+  result=PASS
+  case "$status" in
+    0) result=PASS ;;
+    124) result=TIMEOUT ;;
+    134|136|139) result=CRASH ;;
+    *) result=FAIL ;;
+  esac
+  if [ -n "$expected_executable" ]; then
+    printf 'task=%s|result=%s|status=%s|elapsed_seconds=%s|max_rss_kib=%s|log=%s|artifact=%s|artifact_status=%s|artifact_sha256=%s|sanity_status=%s|behavior_qualified=%s|stage4_snapshot_before=%s|stage4_snapshot_after=%s|executed=%s|passed=%s|failed=%s|skipped=%s\n' \
+      "$task" "$result" "$status" "$((ended - started))" "$max_rss_kib" "$log" \
+      "$expected_executable" "$artifact_status" "$artifact_sha256" "$sanity_status" "$behavior_qualified" \
+      "$stage4_snapshot_before" "$stage4_snapshot_after" "$executed" "$test_passed" \
+      "$test_failed" "$test_skipped" >>"$summary" ||
+      die "cannot append verification summary"
+  else
+    printf 'task=%s|result=%s|status=%s|elapsed_seconds=%s|max_rss_kib=%s|log=%s|command_owner_before=%s|command_owner_after=%s|stage4_tooling_before=%s|stage4_tooling_after=%s|stage4_snapshot_before=%s|stage4_snapshot_after=%s|executed=%s|passed=%s|failed=%s|skipped=%s\n' \
+      "$task" "$result" "$status" "$((ended - started))" "$max_rss_kib" "$log" \
+      "$command_owner_before" "$command_owner_after" "$stage4_tooling_before" "$stage4_tooling_after" \
+      "$stage4_snapshot_before" "$stage4_snapshot_after" \
+      "$test_executed" "$test_passed" "$test_failed" "$test_skipped" >>"$summary" ||
+      die "cannot append verification summary"
+  fi
+  if [ -n "$stage3_self_result" ]; then
+    {
+      echo schema=simple-phase-verification-command-v1
+      echo "task=$task"
+      echo "status=$status"
+      echo "source_root=$source_root"
+      echo "log_path=$log"
+      echo "log_sha256=$(hash_file "$log")"
+      echo "selector_environment_path=$logs/$task.selectors.env"
+      echo "selector_environment_sha256=$(hash_file "$logs/$task.selectors.env")"
+      echo "argv_path=$logs/$task.argv"
+      echo "argv_sha256=$(hash_file "$logs/$task.argv")"
+      echo "artifact_path=$expected_executable"
+      echo "artifact_sha256=$artifact_sha256"
+      echo "max_rss_kib=$max_rss_kib"
+      echo "rss_receipt_path=$logs/$task.rss.env"
+      echo "rss_receipt_sha256=$(hash_file "$logs/$task.rss.env")"
+    } >"$logs/$task.command.env" || die "cannot retain Stage4 command evidence"
+  fi
+  [ "$status" -eq 0 ]
+}
+
+# The full CLI and test runner are distinct native products.  A receipt binds
+# every source check/test invocation to the exact pair constructed by this
+# verification run.  It is created once with noclobber and then made read-only;
+# validating both hashes before and after a command rejects a concurrent swap.
+bootstrap_phase_validate_cli_profile_receipt() {
+  cli_profile_receipt=$1
+  [ "$(manifest_value compiler_cli_entry "$cli_profile_receipt")" = "$compiler_cli_entry" ] || return 1
+  [ "$(manifest_value compiler_cli_profile "$cli_profile_receipt")" = "$compiler_cli_cache_name" ] || return 1
+}
+
+write_command_owner_receipt() {
+  receipt=$1
+  cli=$2
+  cli_sha=$3
+  runner=$4
+  runner_sha=$5
+  mcp=$6
+  mcp_sha=$7
+  if [ -z "$mcp" ] || [ -z "$mcp_sha" ]; then
+    mcp=-
+    mcp_sha=-
+  fi
+  if [ -e "$receipt" ]; then
+    [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+    [ "$(manifest_value schema "$receipt")" = simple-bootstrap-command-owners-v3 ] || return 1
+    [ "$(manifest_value status "$receipt")" = frozen ] || return 1
+    [ "$(manifest_value phase "$receipt")" = "$phase" ] || return 1
+    bootstrap_phase_c_validate_backend_receipt "$verification_backend" "$receipt" || return 1
+    [ "$(manifest_value compiler_snapshot_sha256 "$receipt")" = "$snapshot_sha" ] || return 1
+    [ "$(manifest_value runtime_identity_sha256 "$receipt")" = "$runtime_cache_identity" ] || return 1
+    validate_target_c_receipt "$receipt" || return 1
+    bootstrap_phase_validate_cli_profile_receipt "$receipt" || return 1
+    [ "$(manifest_value compiler_cli_path "$receipt")" = "$cli" ] || return 1
+    [ "$(manifest_value compiler_cli_sha256 "$receipt")" = "$cli_sha" ] || return 1
+    [ "$(manifest_value test_runner_path "$receipt")" = "$runner" ] || return 1
+    [ "$(manifest_value test_runner_sha256 "$receipt")" = "$runner_sha" ] || return 1
+    [ "$(manifest_value mcp_server_path "$receipt")" = "$mcp" ] || return 1
+    [ "$(manifest_value mcp_server_sha256 "$receipt")" = "$mcp_sha" ] || return 1
+    return 0
+  fi
+  (
+    umask 077
+    set -C
+    {
+      echo 'schema=simple-bootstrap-command-owners-v3'
+      echo 'status=frozen'
+      echo "phase=$phase"
+      echo "verification_backend=$verification_backend"
+      echo "compiler_snapshot_sha256=$snapshot_sha"
+      echo "runtime_identity_sha256=$runtime_cache_identity"
+      write_target_c_receipt_fields || exit 1
+      echo "compiler_cli_entry=$compiler_cli_entry"
+      echo "compiler_cli_profile=$compiler_cli_cache_name"
+      echo "compiler_cli_path=$cli"
+      echo "compiler_cli_sha256=$cli_sha"
+      echo "test_runner_path=$runner"
+      echo "test_runner_sha256=$runner_sha"
+      echo "mcp_server_path=$mcp"
+      echo "mcp_server_sha256=$mcp_sha"
+    } >"$receipt"
+  ) || return 1
+  chmod 400 "$receipt" || return 1
+  [ ! -L "$receipt" ] && [ "$(hash_file "$receipt")" ]
+}
+
+# Inner system specs must consume the same receipt already admitted by this
+# controller, not an ambient Rust/source child. Fields are exported as data;
+# the shared Simple helper independently decodes/hash-checks them and launches
+# the native pinned image with typed argv and byte stdin.
+bootstrap_phase_export_test_child_authority() {
+  test_child_owner=$1
+  test_child_evidence=$2
+  validate_command_owner_receipt "$test_child_owner" || return 1
+  mkdir -p "$test_child_evidence" || return 1
+  SIMPLE_TEST_COMMAND_OWNER_RECEIPT=$test_child_owner
+  SIMPLE_TEST_COMMAND_OWNER_RECEIPT_SHA256=$command_owner_receipt_sha
+  SIMPLE_TEST_CHILD_EVIDENCE_DIR=$test_child_evidence
+  SIMPLE_TEST_OWNER_PHASE=$(manifest_value phase "$test_child_owner") || return 1
+  SIMPLE_TEST_OWNER_BACKEND=$(manifest_value verification_backend "$test_child_owner") || return 1
+  SIMPLE_TEST_OWNER_COMPILER_SHA256=$(manifest_value compiler_snapshot_sha256 "$test_child_owner") || return 1
+  SIMPLE_TEST_OWNER_RUNTIME_SHA256=$(manifest_value runtime_identity_sha256 "$test_child_owner") || return 1
+  SIMPLE_TEST_OWNER_SOURCE_SHA256=$(manifest_value target_source_snapshot_sha256 "$test_child_owner") || return 1
+  SIMPLE_TEST_OWNER_TOOL_INPUT_SHA256=$(manifest_value tool_input_identity_sha256 "$test_child_owner") || return 1
+  SIMPLE_BINARY=$(manifest_value compiler_cli_path "$test_child_owner") || return 1
+  SIMPLE_BIN=$SIMPLE_BINARY
+  SIMPLE_TEST_OWNED_RUNNER_PATH=$(manifest_value test_runner_path "$test_child_owner") || return 1
+  SIMPLE_MCP_TEST_BINARY=$(manifest_value mcp_server_path "$test_child_owner") || return 1
+  export SIMPLE_TEST_COMMAND_OWNER_RECEIPT SIMPLE_TEST_COMMAND_OWNER_RECEIPT_SHA256 SIMPLE_TEST_CHILD_EVIDENCE_DIR \
+    SIMPLE_TEST_OWNER_PHASE SIMPLE_TEST_OWNER_BACKEND SIMPLE_TEST_OWNER_COMPILER_SHA256 \
+    SIMPLE_TEST_OWNER_RUNTIME_SHA256 SIMPLE_TEST_OWNER_SOURCE_SHA256 SIMPLE_TEST_OWNER_TOOL_INPUT_SHA256 \
+    SIMPLE_BINARY SIMPLE_BIN SIMPLE_TEST_OWNED_RUNNER_PATH SIMPLE_MCP_TEST_BINARY
+}
+
+bootstrap_phase_clear_test_child_authority() {
+  unset SIMPLE_TEST_COMMAND_OWNER_RECEIPT SIMPLE_TEST_COMMAND_OWNER_RECEIPT_SHA256 SIMPLE_TEST_CHILD_EVIDENCE_DIR
+  unset SIMPLE_TEST_OWNER_PHASE SIMPLE_TEST_OWNER_BACKEND SIMPLE_TEST_OWNER_COMPILER_SHA256
+  unset SIMPLE_TEST_OWNER_RUNTIME_SHA256 SIMPLE_TEST_OWNER_SOURCE_SHA256 SIMPLE_TEST_OWNER_TOOL_INPUT_SHA256
+  unset SIMPLE_TEST_OWNED_RUNNER_PATH
+}
+
+validate_command_owner_receipt() {
+  vcor_receipt=$1
+  [ -n "${command_owner_receipt_sha:-}" ] || return 1
+  [ -f "$vcor_receipt" ] && [ ! -L "$vcor_receipt" ] || return 1
+  [ "$(hash_file "$vcor_receipt")" = "$command_owner_receipt_sha" ] || return 1
+  [ "$(manifest_value schema "$vcor_receipt")" = simple-bootstrap-command-owners-v3 ] || return 1
+  [ "$(manifest_value status "$vcor_receipt")" = frozen ] || return 1
+  [ "$(manifest_value phase "$vcor_receipt")" = "$phase" ] || return 1
+  bootstrap_phase_c_validate_backend_receipt "$verification_backend" "$vcor_receipt" || return 1
+  [ "$(manifest_value compiler_snapshot_sha256 "$vcor_receipt")" = "$snapshot_sha" ] || return 1
+  [ "$(manifest_value runtime_identity_sha256 "$vcor_receipt")" = "$runtime_cache_identity" ] || return 1
+  validate_target_c_receipt "$vcor_receipt" || return 1
+  bootstrap_phase_validate_cli_profile_receipt "$vcor_receipt" || return 1
+  vcor_cli=$(manifest_value compiler_cli_path "$vcor_receipt")
+  vcor_cli_sha=$(manifest_value compiler_cli_sha256 "$vcor_receipt")
+  vcor_runner=$(manifest_value test_runner_path "$vcor_receipt")
+  vcor_runner_sha=$(manifest_value test_runner_sha256 "$vcor_receipt")
+  vcor_mcp=$(manifest_value mcp_server_path "$vcor_receipt")
+  vcor_mcp_sha=$(manifest_value mcp_server_sha256 "$vcor_receipt")
+  [ "$vcor_cli" = "$compiler_cli" ] && [ "$vcor_cli_sha" = "$compiler_cli_sha" ] || return 1
+  [ "$vcor_runner" = "$test_runner" ] && [ "$vcor_runner_sha" = "$test_runner_sha" ] || return 1
+  [ -f "$vcor_cli" ] && [ ! -L "$vcor_cli" ] && [ -x "$vcor_cli" ] || return 1
+  [ -f "$vcor_runner" ] && [ ! -L "$vcor_runner" ] && [ -x "$vcor_runner" ] || return 1
+  [ "$(hash_file "$vcor_cli")" = "$vcor_cli_sha" ] || return 1
+  [ "$(hash_file "$vcor_runner")" = "$vcor_runner_sha" ] || return 1
+  if [ "$vcor_mcp" = - ]; then
+    [ "$vcor_mcp_sha" = - ] || return 1
+  else
+    [ "$vcor_mcp" = "$mcp_server" ] && [ "$vcor_mcp_sha" = "$mcp_server_sha" ] || return 1
+    [ -f "$vcor_mcp" ] && [ ! -L "$vcor_mcp" ] && [ -x "$vcor_mcp" ] || return 1
+    [ "$(hash_file "$vcor_mcp")" = "$vcor_mcp_sha" ] || return 1
+  fi
+}
+
+# Stage 4 must prove that every producer invocation and final tooling receipt
+# still refer to the immutable compiler snapshot taken at this verification
+# boundary. A cached expected hash alone would not detect a concurrent rewrite.
+validate_stage4_compiler_snapshot() {
+  [ "$phase" = stage4 ] || return 1
+  [ -f "$compiler_snapshot" ] && [ ! -L "$compiler_snapshot" ] && [ -x "$compiler_snapshot" ] || return 1
+  [ "$(hash_file "$compiler_snapshot")" = "$snapshot_sha" ] || return 1
+  [ "$snapshot_sha" = "$expected_sha" ] || return 1
+}
+
+# Stage 4 is the first phase that can support a release claim.  Its tool
+# evidence therefore binds the Phase-4 CLI/runner pair, runtime authority, and
+# both service binaries in one immutable receipt.  A matching Stage-3 receipt
+# or tool path cannot satisfy this phase-specific record.
+write_stage4_tooling_receipt() {
+  receipt=$1
+  mcp=$2
+  mcp_sha=$3
+  lsp=$4
+  lsp_sha=$5
+  if [ -e "$receipt" ]; then
+    [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+    [ "$(manifest_value schema "$receipt")" = simple-bootstrap-stage4-tooling-owners-v1 ] || return 1
+    [ "$(manifest_value status "$receipt")" = frozen ] || return 1
+    [ "$(manifest_value phase "$receipt")" = stage4 ] || return 1
+    [ "$(manifest_value compiler_snapshot_path "$receipt")" = "$compiler_snapshot" ] || return 1
+    [ "$(manifest_value compiler_snapshot_sha256 "$receipt")" = "$snapshot_sha" ] || return 1
+    [ "$(manifest_value command_owner_receipt_path "$receipt")" = "$command_owner_receipt" ] || return 1
+    [ "$(manifest_value command_owner_receipt_sha256 "$receipt")" = "$command_owner_receipt_sha" ] || return 1
+    [ "$(manifest_value hosted_runtime_path "$receipt")" = "$runtime_path" ] || return 1
+    [ "$(manifest_value hosted_runtime_sha256 "$receipt")" = "$hosted_runtime_sha" ] || return 1
+    [ "$(manifest_value mcp_server_path "$receipt")" = "$mcp" ] || return 1
+    [ "$(manifest_value mcp_server_sha256 "$receipt")" = "$mcp_sha" ] || return 1
+    [ "$(manifest_value lsp_server_path "$receipt")" = "$lsp" ] || return 1
+    [ "$(manifest_value lsp_server_sha256 "$receipt")" = "$lsp_sha" ] || return 1
+    return 0
+  fi
+  (
+    umask 077
+    set -C
+    {
+      echo 'schema=simple-bootstrap-stage4-tooling-owners-v1'
+      echo 'status=frozen'
+      echo 'phase=stage4'
+      echo "compiler_snapshot_path=$compiler_snapshot"
+      echo "compiler_snapshot_sha256=$snapshot_sha"
+      echo "command_owner_receipt_path=$command_owner_receipt"
+      echo "command_owner_receipt_sha256=$command_owner_receipt_sha"
+      echo "hosted_runtime_path=$runtime_path"
+      echo "hosted_runtime_sha256=$hosted_runtime_sha"
+      echo "mcp_server_path=$mcp"
+      echo "mcp_server_sha256=$mcp_sha"
+      echo "lsp_server_path=$lsp"
+      echo "lsp_server_sha256=$lsp_sha"
+    } >"$receipt"
+  ) || return 1
+  chmod 400 "$receipt" || return 1
+  [ ! -L "$receipt" ] && [ "$(hash_file "$receipt")" ]
+}
+
+validate_stage4_tooling_receipt() {
+  vstr_receipt=$1
+  [ "$phase" = stage4 ] || return 1
+  [ -n "${stage4_tooling_receipt_sha:-}" ] || return 1
+  [ -f "$vstr_receipt" ] && [ ! -L "$vstr_receipt" ] || return 1
+  [ "$(hash_file "$vstr_receipt")" = "$stage4_tooling_receipt_sha" ] || return 1
+  [ "$(manifest_value schema "$vstr_receipt")" = simple-bootstrap-stage4-tooling-owners-v1 ] || return 1
+  [ "$(manifest_value status "$vstr_receipt")" = frozen ] || return 1
+  [ "$(manifest_value phase "$vstr_receipt")" = stage4 ] || return 1
+  validate_stage4_compiler_snapshot || return 1
+  [ "$(manifest_value compiler_snapshot_path "$vstr_receipt")" = "$compiler_snapshot" ] || return 1
+  [ "$(manifest_value compiler_snapshot_sha256 "$vstr_receipt")" = "$snapshot_sha" ] || return 1
+  [ "$(manifest_value command_owner_receipt_path "$vstr_receipt")" = "$command_owner_receipt" ] || return 1
+  [ "$(manifest_value command_owner_receipt_sha256 "$vstr_receipt")" = "$command_owner_receipt_sha" ] || return 1
+  validate_command_owner_receipt "$command_owner_receipt" || return 1
+  if [ -n "$manual_self_receipt" ]; then
+    validate_manual_controller || return 1
+    for manual_role in compiler_cli_build test_runner_build mcp_build lsp_build; do
+      python3 "$manual_validator" verify-product "$work_root/manual-tools/$manual_role/product.env" || return 1
+    done
+  fi
+  [ "$(manifest_value hosted_runtime_path "$vstr_receipt")" = "$runtime_path" ] || return 1
+  validate_hosted_runtime_authority "$runtime_path" || return 1
+  # Revalidation refreshes hosted_runtime_sha from the current frozen authority.
+  # Compare the tooling receipt only afterward so replacing the authority and
+  # its admission record cannot retain a stale, previously matching hash.
+  [ "$(manifest_value hosted_runtime_sha256 "$vstr_receipt")" = "$hosted_runtime_sha" ] || return 1
+  for vstr_server_key in mcp_server lsp_server; do
+    vstr_server=$(manifest_value "${vstr_server_key}_path" "$vstr_receipt")
+    vstr_server_sha=$(manifest_value "${vstr_server_key}_sha256" "$vstr_receipt")
+    [ -f "$vstr_server" ] && [ ! -L "$vstr_server" ] && [ -x "$vstr_server" ] || return 1
+    [ "$(hash_file "$vstr_server")" = "$vstr_server_sha" ] || return 1
+  done
+}
+
+publish_retained_stage4_candidate() (
+  if [ -n "$manual_self_receipt" ]; then
+    validate_manual_controller || exit 1
+    validate_stage4_tooling_receipt "$stage4_tooling_receipt" || exit 1
+    python3 "$manual_validator" publish-candidate --chain "$manual_self_receipt" --selected "$compiler" \
+      --source "$source_root" --original-runtime "$stage3_original_runtime" --runtime "$runtime_path" \
+      --work "$work_root/manual-tools" --artifact "$compiler_cli" --command-owner "$command_owner_receipt" \
+      --tooling-owner "$stage4_tooling_receipt" --smoke "$logs/stage4_essential_tools.command.env" \
+      --smoke-log "$logs/stage4_essential_tools.log" --controller "$phase4_controller" --controller-bundle "$manual_controller_bundle" || exit 1
+    validate_manual_controller || exit 1
+    echo "stage4_candidate_provenance=$compiler_cli.provenance.env" >>"$summary"
+    echo "stage4_candidate_provenance_sha256=$(hash_file "$compiler_cli.provenance.env")" >>"$summary"
+    exit 0
+  fi
+  [ "$(hash_file "$stage3_self_result")" = "$stage3_self_result_sha" ] &&
+    [ "$(hash_file "$stage3_self_sanity")" = "$stage3_self_sanity_sha" ] &&
+    [ "$(hash_file "$phase4_controller")" = "$phase4_controller_sha" ] &&
+    [ "$(hash_file "$STAGE4_PROVENANCE_HELPER_PATH")" = "$phase4_candidate_helper_sha" ] || exit 1
+  validate_stage4_tooling_receipt "$stage4_tooling_receipt" || exit 1
+  stage4_verify_retained_self_result "$stage3_self_result" "$compiler" "$source_root" "$stage3_original_runtime" "$stage3_self_sanity" || exit 1
+  request=$tool_outputs/retained-stage4-candidate.request.env
+  (umask 077; set -C; {
+    echo schema=simple-stage4-retained-self-provenance-v1
+    echo status=pass
+    echo artifact_kind=pure-simple-full-cli
+    echo "output_path=$compiler_cli"
+    echo "output_sha256=$compiler_cli_sha"
+    echo "source_root=$source_root"
+    echo "source_head=$(git -C "$source_root" rev-parse HEAD)"
+    echo "source_tree=$(git -C "$source_root" rev-parse 'HEAD^{tree}')"
+    echo "source_snapshot_sha256=$(manifest_value source_snapshot_sha256 "$stage3_self_result")"
+    echo "parent_compiler_path=$compiler"
+    echo "parent_compiler_sha256=$expected_sha"
+    echo "original_runtime_path=$stage3_original_runtime"
+    echo "runtime_path=$runtime_path"
+    echo "runtime_snapshot_sha256=$(manifest_value runtime_snapshot_sha256 "$stage3_self_result")"
+    for pair in "self_result|$stage3_self_result" "selected_sanity|$stage3_self_sanity" \
+      "command_owner|$command_owner_receipt" "tooling_owner|$stage4_tooling_receipt" \
+      "runtime_capsule_receipt|$runtime_path/phase2-runtime-capsule.env" \
+      "controller|$phase4_controller" "helper|$STAGE4_PROVENANCE_HELPER_PATH" \
+      "evidence_validator|$phase4_controller_root/scripts/check/lib/stage4-retained-self-evidence.py" \
+      "essential_tools_owner|$stage4_essential_owner" "build_receipt|$logs/compiler_cli_build.command.env" \
+      "smoke_receipt|$logs/stage4_essential_tools.command.env"; do
+      key=${pair%%|*}; value=${pair#*|}
+      echo "${key}_path=$value"
+      echo "${key}_sha256=$(hash_file "$value")"
+    done
+    echo "essential_tools_log_path=$logs/stage4_essential_tools.log"
+    echo "essential_tools_log_sha256=$(hash_file "$logs/stage4_essential_tools.log")"
+    echo completed_gate=stage4-essential-tools-smoke
+    echo whole_suite_status=NOT_CLAIMED
+  } >"$request") || exit 1
+  stage4_write_retained_candidate_provenance "$request" "$compiler_cli.provenance.env" "$source_root" || exit 1
+  echo "stage4_candidate_provenance=$compiler_cli.provenance.env" >>"$summary"
+  echo "stage4_candidate_provenance_sha256=$(hash_file "$compiler_cli.provenance.env")" >>"$summary"
+)
+
+matrix_failed=0
+matrix_unsupported=0
+
+# This checks the admitted C owner, never an inherited Phase2 Rust capsule.
+validate_stage3_tool_binding() (
+  [ "$(hash_file "$stage3_provenance")" = "$stage3_manifest_sha" ] &&
+    [ "$(hash_file "$compiler_snapshot")" = "$expected_sha" ] || exit 1
+  # Revalidate live source, tool and runtime inputs, not just their archived
+  # snapshot files. Each producer's private TMPDIR owns the verifier scratch.
+  TMPDIR="$tmp" bootstrap_stage3_verify_manifest "$stage3_provenance" "$stage3_provenance" \
+    "$source_root" "$compiler" "$compiler" "$stage3_provenance.authority-map.env" || exit 1
+  [ "$(hash_file "$stage3_provenance")" = "$stage3_manifest_sha" ] &&
+    [ "$(hash_file "$compiler_snapshot")" = "$expected_sha" ]
+)
+
+# The generic source inventory covers the Simple selector, not src/runtime.
+# Stage3's full manifest additionally binds C/headers through its seed inputs
+# fingerprint. These target fields also identify tool caches and cover Phase2.
+snapshot_target_c_inputs() (
+  tci_record=$1
+  tci_cc_request=$(bootstrap_phase_c_compiler_path) || exit 1
+  # Package-manager clang is a symlink (Homebrew: clang -> clang-23), which the
+  # canonical-path helper refuses. Bind the physical file; its bytes are pinned
+  # by target_c_tool_sha256 below (same approach as the Stage 3 comparator).
+  tci_cc=$(bootstrap_stage3_resolve_symlinks "$tci_cc_request") || tci_cc=$tci_cc_request
+  tci_cc=$(bootstrap_stage3_canonical_native_command "$tci_cc") || exit 1
+  [ -f "$tci_cc" ] && [ -x "$tci_cc" ] || exit 1
+  if [ -n "${SIMPLE_CC:-}" ]; then
+    tci_override=$(command -v "$SIMPLE_CC") || exit 1
+    tci_override=$(bootstrap_stage3_resolve_symlinks "$tci_override") ||
+      tci_override=$(command -v "$SIMPLE_CC") || exit 1
+    tci_override=$(bootstrap_stage3_canonical_native_command "$tci_override") || exit 1
+    [ "$tci_override" = "$tci_cc" ] || exit 1
+  fi
+  bootstrap_stage3_directory_snapshot "$tci_record.runtime" "$source_root/src/runtime" || exit 1
+  "$tci_cc_request" --version >"$tci_record.version" 2>&1 || exit 1
+  case "$target_c_platform" in
+    *-pc-windows-msvc) grep -Eq '^clang version 23\.1\.1([[:space:]]|$)' "$tci_record.version" || exit 1 ;;
+    *) grep -qi 'clang version' "$tci_record.version" || exit 1 ;;
+  esac
+  # This is the C runtime/toolchain profile, not the selected native codegen
+  # backend. The latter is bound separately in tool_input_identity and the
+  # command-owner receipt, so a Cranelift tool never inherits an LLVM cache.
+  tci_profile_sha=$(printf '%s\n' core-c-bootstrap v1 llvm "$target_c_platform" \
+    opt=3 riscv-vector=0 stage4-legacy=0 "$target_c_source_sha" | hash_stream) || exit 1
+  tci_runtime_sha=$(hash_file "$tci_record.runtime") || exit 1
+  tci_sdk_header="$source_root/tools/counterpart/sdk/c/simple_counterpart_abi.h"
+  [ -f "$tci_sdk_header" ] && [ ! -L "$tci_sdk_header" ] || exit 1
+  tci_sdk_sha=$(hash_file "$tci_sdk_header") || exit 1
+  tci_tool_sha=$(hash_file "$tci_cc") || exit 1
+  tci_version_sha=$(hash_file "$tci_record.version") || exit 1
+  # A prior campaign ends with this file chmod 400 (immutable evidence); the
+  # work root is shared across campaigns, so replace rather than truncate.
+  rm -f -- "$tci_record" || exit 1
+  {
+    echo 'target_runtime_profile=core-c-bootstrap'
+    echo 'target_runtime_abi_policy=v1'
+    echo 'target_runtime_backend=llvm'
+    echo "target_runtime_platform=$target_c_platform"
+    echo "target_source_snapshot_sha256=$target_c_source_sha"
+    echo "target_runtime_source_path=$source_root/src/runtime"
+    echo "target_runtime_snapshot_sha256=$tci_runtime_sha"
+    echo "target_counterpart_sdk_header_path=$tci_sdk_header"
+    echo "target_counterpart_sdk_header_sha256=$tci_sdk_sha"
+    echo "target_c_tool_path=$tci_cc"
+    echo "target_c_tool_sha256=$tci_tool_sha"
+    echo "target_c_tool_version_sha256=$tci_version_sha"
+    echo "target_runtime_profile_sha256=$tci_profile_sha"
+  } >"$tci_record" || exit 1
+)
+
+prepare_phase_c_tool_binding() {
+  case "${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}" in
+    core-c-bootstrap|core_c_bootstrap|core-c|core_c) ;;
+    *) return 1 ;;
+  esac
+  [ "${SIMPLE_ABI_POLICY:-v1}" = v1 ] || return 1
+  [ "${SIMPLE_RUNTIME_RISCV64_VECTOR:-0}" = 0 ] || return 1
+  if [ -n "${SIMPLE_PROJECT_ROOT:-}" ]; then
+    [ "$(CDPATH= cd -- "$SIMPLE_PROJECT_ROOT" && pwd -P)" = "$source_root" ] || return 1
+  fi
+  if [ "$phase" = stage3 ]; then
+    # Provenance binds the producer backend independently of the selected
+    # verification backend. Both supported producers use the same separately
+    # bound C runtime profile; its LLVM toolchain does not require LLVM codegen.
+    bootstrap_phase_c_backend_valid "$stage3_backend" || return 1
+    target_c_platform=$stage3_platform
+    target_c_source_sha=$stage3_source_sha
+  else
+    target_c_platform=$(bootstrap_phase_c_target_platform) || return 1
+    target_c_source_sha=$(manifest_value source_snapshot_sha256 "$(dirname "$compiler")/admission.env")
+  fi
+  # The Windows executor pins clang-cl/MSVC, or llvm-mingw clang/ld.lld for the
+  # explicit GNU lane, even under Git Bash's GNU MSYSTEM.
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
+    case "$(bootstrap_phase_windows_abi)" in
+      msvc)
+        [ "$target_c_platform" = x86_64-pc-windows-msvc ] || return 1
+        [ "${SIMPLE_LINKER_FLAVOR:-msvc}:${CL:-/TC}" = msvc:/TC ] || return 1 ;;
+      gnu)
+        [ "$target_c_platform" = x86_64-pc-windows-gnu ] || return 1
+        case "${SIMPLE_LINKER_FLAVOR:-gnu}" in gnu|mingw) ;; *) return 1 ;; esac ;;
+      *) return 1 ;;
+    esac ;;
+  esac
+  [ "${#target_c_source_sha}" -eq 64 ] || return 1
+  target_c_binding="$work_root/target-c-inputs.env"
+  # A prior run seals this file (chmod 400 below) as hash-bound evidence.
+  # It is rebound and re-sealed within THIS run, so a stale sealed copy must
+  # be unsealed first -- otherwise every run after the first in a worktree
+  # dies with "Permission denied" writing the binding (observed on all lanes
+  # r4-r8 of the phase-3 worktree, 2026-10-12). Integrity is preserved: the
+  # fresh content is re-hashed into target_c_identity and re-sealed below.
+  if [ -f "$target_c_binding" ] && [ ! -L "$target_c_binding" ]; then
+    chmod u+w "$target_c_binding" 2>/dev/null || true
+  fi
+  snapshot_target_c_inputs "$target_c_binding" || return 1
+  target_c_identity=$(hash_file "$target_c_binding") || return 1
+  chmod 400 "$target_c_binding" || return 1
+  phase_c_runtime_identity=$runtime_cache_identity
+  if [ "$phase" = stage2 ]; then
+    phase_c_admission=$(dirname "$compiler")/admission.env
+    [ -f "$phase_c_admission" ] && [ ! -L "$phase_c_admission" ] || return 1
+    phase_c_runtime_authority=$(manifest_value runtime_authority_path "$phase_c_admission") || return 1
+    phase_c_runtime_snapshot=$(manifest_value runtime_snapshot_path "$phase_c_admission") || return 1
+    phase_c_runtime_snapshot_sha=$(manifest_value runtime_snapshot_sha256 "$phase_c_admission") || return 1
+    phase_c_legacy_tools=$(manifest_value tool_authority_path "$phase_c_admission") || return 1
+    phase_c_legacy_tools_sha=$(manifest_value tool_authority_sha256 "$phase_c_admission") || return 1
+    [ -d "$phase_c_runtime_authority" ] && [ ! -L "$phase_c_runtime_authority" ] || return 1
+    [ -f "$phase_c_runtime_snapshot" ] && [ ! -L "$phase_c_runtime_snapshot" ] || return 1
+    [ "$(hash_file "$phase_c_runtime_snapshot")" = "$phase_c_runtime_snapshot_sha" ] || return 1
+    [ -f "$phase_c_legacy_tools" ] && [ ! -L "$phase_c_legacy_tools" ] || return 1
+    [ "$(hash_file "$phase_c_legacy_tools")" = "$phase_c_legacy_tools_sha" ] || return 1
+    phase_c_managed_path=$(manifest_value PATH "$phase_c_legacy_tools") || return 1
+    [ -n "$phase_c_managed_path" ] || return 1
+    phase_c_managed_tools="$work_root/target-managed-tools.env"
+    if [ -f "$phase_c_managed_tools" ] && [ ! -L "$phase_c_managed_tools" ]; then
+      chmod u+w "$phase_c_managed_tools" 2>/dev/null || true
+    fi
+    SIMPLE_MANAGED_NATIVE_TOOLS=1 bootstrap_stage3_tool_authority_snapshot \
+      "$phase_c_managed_tools" "$phase_c_managed_path" "$source_root" || return 1
+    phase_c_managed_tools_sha=$(hash_file "$phase_c_managed_tools") || return 1
+    chmod 400 "$phase_c_managed_tools" || return 1
+    phase_c_runtime_identity=$(printf '%s\n' "$runtime_cache_identity" \
+      "$phase_c_runtime_snapshot_sha" "$phase_c_managed_tools_sha" | hash_stream) || return 1
+  fi
+  tool_input_identity=$(bootstrap_phase_c_tool_input_identity "$verification_backend" \
+    "$phase_c_runtime_identity" "$target_c_identity" "$target_c_source_sha") || return 1
+  write_target_c_receipt_fields >>"$summary"
+}
+
+write_target_c_receipt_fields() {
+  case "$phase" in stage2|stage3)
+    cat "$target_c_binding" || return 1
+    echo "target_runtime_identity_sha256=$target_c_identity"
+    echo "tool_input_identity_sha256=$tool_input_identity"
+    if [ "$phase" = stage2 ]; then
+      echo "managed_native_tool_authority_path=$phase_c_managed_tools"
+      echo "managed_native_tool_authority_sha256=$phase_c_managed_tools_sha"
+      echo "managed_runtime_authority_path=$phase_c_runtime_authority"
+      echo "managed_runtime_snapshot_path=$phase_c_runtime_snapshot"
+      echo "managed_runtime_snapshot_sha256=$phase_c_runtime_snapshot_sha"
+    fi
+    ;;
+  esac
+}
+
+validate_target_c_receipt() {
+  case "$phase" in stage2|stage3)
+    [ "$(hash_file "$target_c_binding")" = "$target_c_identity" ] || return 1
+    [ "$(manifest_key_count target_runtime_identity_sha256 "$1")" = 1 ] || return 1
+    [ "$(manifest_key_count tool_input_identity_sha256 "$1")" = 1 ] || return 1
+    [ "$(manifest_value target_runtime_identity_sha256 "$1")" = "$target_c_identity" ] || return 1
+    [ "$(manifest_value tool_input_identity_sha256 "$1")" = "$tool_input_identity" ] || return 1
+    while IFS='=' read -r tcr_key tcr_value; do
+      [ "$(manifest_key_count "$tcr_key" "$1")" = 1 ] &&
+        [ "$(manifest_value "$tcr_key" "$1")" = "$tcr_value" ] || return 1
+    done <"$target_c_binding"
+    ;;
+  esac
+}
+
+validate_phase_c_tool_binding() (
+  [ "$(hash_file "$compiler_snapshot")" = "$expected_sha" ] || exit 1
+  if [ "$phase" = stage3 ]; then
+    validate_stage3_tool_binding || exit 1
+  else
+    pcb_runtime=$(sh "$source_root/scripts/bootstrap/phase2-runtime-binding.shs" resolve \
+      "$compiler" "$source_root" "$tmp/phase2-tool-binding") || exit 1
+    [ "$pcb_runtime" = "$runtime_path" ] || exit 1
+    [ "$(hash_file "$phase_c_managed_tools")" = "$phase_c_managed_tools_sha" ] || exit 1
+    [ "$(hash_file "$phase_c_runtime_snapshot")" = "$phase_c_runtime_snapshot_sha" ] || exit 1
+  fi
+  snapshot_target_c_inputs "$tmp/target-c-current.env" || exit 1
+  [ "$(hash_file "$tmp/target-c-current.env")" = "$target_c_identity" ] &&
+    [ "$(hash_file "$target_c_binding")" = "$target_c_identity" ]
+)
+
+run_phase_c_tool_build() {
+  pure_tool_task=$1 pure_tool_entry=$2 pure_tool_output=$3 pure_tool_cache=$4 pure_tool_threads=$5
+  if matrix_should_skip; then
+    matrix_task_passed=0
+    record_skipped_task "$pure_tool_task"
+    return 0
+  fi
+  if ! validate_phase_c_tool_binding; then
+    printf 'task=%s|result=FAIL|status=authority-mismatch|elapsed_seconds=0|log=-\n' "$pure_tool_task" >>"$summary"
+    matrix_failed=1 matrix_task_passed=0
+    return
+  fi
+  bootstrap_phase_c_run_tool_build "$verification_backend" "$pure_tool_task" \
+    "$compiler_snapshot" "$pure_tool_entry" "$pure_tool_output" "$pure_tool_cache" "$pure_tool_threads"
+  if [ "${bootstrap_phase_c_policy_refused:-0}" = 1 ]; then
+    # The tree RSS policy refused the row's published cap: the row never ran.
+    printf 'task=%s|result=FAIL|status=rss-policy-refused|elapsed_seconds=0|log=-\n' "$pure_tool_task" >>"$summary"
+    matrix_failed=1 matrix_task_passed=0
+  fi
+  if ! validate_phase_c_tool_binding; then
+    printf 'task=%s_authority|result=FAIL|status=authority-mismatch|elapsed_seconds=0|log=-\n' "$pure_tool_task" >>"$summary"
+    matrix_failed=1 matrix_task_passed=0
+  fi
+}
+
+# Match inventory workers: each child owns HOME/TMP/cache and result files;
+# only the parent publishes rows and marks the command owner ready.
+run_phase_c_tool_worker() (
+  worker=$1
+  home="$work_root/$phase-tool-workers/$worker/home"
+  tmp="$work_root/$phase-tool-workers/$worker/tmp"
+  summary="$work_root/$phase-tool-workers/$worker/summary.env"
+  mkdir -p "$home" "$tmp" || exit 1
+  : >"$summary" || exit 1
+  shift
+  run_phase_c_tool_build "$@"
+  printf '%s\n' "$matrix_task_passed" >"$work_root/$phase-tool-workers/$worker/result" || exit 1
+)
+
+# A missing full CLI must not hide compiler/module errors. Objects are a
+# separate diagnostic surface and never satisfy executable/admission rows.
+validate_module_compile_prerequisites() (
+  tmp=${TMPDIR:-$tmp}
+  [ "${MODULE_COMPILE_PREREQUISITE_BLOCKED:-0}" != 1 ] || { cat "$work_root/module-prerequisite.log"; exit 1; }
+  [ "${tool_authority_ready:-0}" = 1 ] || { echo 'compiler runtime authority unavailable'; exit 1; }
+  [ -x "$compiler_snapshot" ] && [ ! -L "$compiler_snapshot" ] || { echo 'compiler snapshot missing or invalid'; exit 1; }
+  [ "$(hash_file "$compiler_snapshot")" = "$expected_sha" ] || { echo 'compiler snapshot digest mismatch'; exit 1; }
+  # Strict Stage4 only permits executable outputs. Do not weaken its profile.
+  [ "${SIMPLE_BOOTSTRAP_STAGE4:-0}" != 1 ] || { echo 'strict Stage4 profile does not support diagnostic object output'; exit 1; }
+  if [ "${MODULE_COMPILE_VALIDATE_FULL:-0}" != 1 ]; then
+    case "$phase" in
+      stage2|stage3) [ "$(hash_file "$target_c_binding")" = "$target_c_identity" ] ;;
+      stage4) validate_stage4_compiler_snapshot ;;
+      *) exit 1 ;;
+    esac
+    exit $?
+  fi
+  case "$phase" in
+    stage2|stage3) validate_phase_c_tool_binding ;;
+    stage4) validate_stage4_compiler_snapshot && validate_hosted_runtime_authority "$runtime_path" ;;
+    *) exit 1 ;;
+  esac
+)
+
+run_module_compile_command() (
+  module_entry=$1 pure_tool_cache=$2 module_output=$3 pure_tool_threads=$4
+  module_log=$5
+  home=$HOME tmp=$TMPDIR logs=$(dirname "$module_log")
+  summary="$logs/producer.env"
+  cache="$pure_tool_cache"
+  SIMPLE_NATIVE_BUILD_EMIT_OBJECT=1
+  SIMPLE_RT_OBJ_CACHE_DIR="$pure_tool_cache/runtime-objects"
+  export SIMPLE_NATIVE_BUILD_EMIT_OBJECT SIMPLE_RT_OBJ_CACHE_DIR
+  # Keep run_task's timeout, exact producer and toolchain authority checks.
+  # Phase2/3 also require the explicit output switch: the coordinator replaces
+  # the inherited object-mode environment with its parsed CLI selection.
+  if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
+    module_status=0
+    bootstrap_phase_c_run_module_build "$verification_backend" "$compiler_snapshot" \
+      "$module_entry" "$module_output" "$logs" "$pure_tool_threads" || module_status=$?
+    cat "$logs/module_compile_object.log"
+    exit "$module_status"
+  else
+    set -- "$compiler_snapshot" native-build --emit-object \
+      --timeout "$native_internal_timeout" --runtime-bundle "$tool_runtime_bundle" --runtime-path "$runtime_path" \
+      --source src/compositions/kernel_llvm_cranelift --source src/compiler --source src/app --source src/lib \
+      --entry-closure --entry "$module_entry" --threads "$pure_tool_threads" \
+      --cache-dir "$pure_tool_cache" --output "$module_output"
+  fi
+  printf '%s\n' "SIMPLE_NATIVE_BUILD_EMIT_OBJECT=1" "$@" >"$logs/command.argv"
+  module_status=0
+  run_task module_compile_object "$@" || module_status=$?
+  cat "$logs/module_compile_object.log"
+  exit "$module_status"
+)
+
+run_failed_binary_module_inventory() (
+  [ "$phase" != stage1 ] || return 0
+  module_prior_failure=1
+  if [ "${compiler_cli_ready:-0}" = 1 ] && [ "${test_runner_ready:-0}" = 1 ] && \
+     { [ "$stage2_slim_profile" = 1 ] || { [ "${mcp_build_ready:-0}" = 1 ] && [ "${lsp_build_ready:-0}" = 1 ]; }; }; then
+    module_prior_failure=0
+    # Slim explicitly limits its successful proof to CLI/runner behavior.
+    [ "$stage2_slim_profile" != 1 ] || return 0
+  fi
+  [ "${matrix_failed:-0}" = 0 ] || module_prior_failure=1
+  module_manifest="$work_root/module-compile-inventory.txt"
+  # This conservative source-root superset also works when closure discovery
+  # failed before producing a graph. It does not claim exact entry membership.
+  (cd "$source_root" && find src/compositions/kernel_llvm_cranelift src/compiler src/app src/lib \
+      -type f -name '*.spl' -print) >"$module_manifest.unsorted" || return 1
+  LC_ALL=C sort -u "$module_manifest.unsorted" >"$module_manifest" || return 1
+  # Resume only an exact admitted source/runtime/tool/producer/target lineage.
+  # Source admission snapshots cover transitive imports and compiler sources.
+  case "$phase:${target_c_platform:-}" in
+    stage2:*-linux-*|stage3:*-linux-*)
+      MODULE_PROGRESS_HELPER="$source_root/scripts/bootstrap/bootstrap-module-progress.py"
+      [ -f "$MODULE_PROGRESS_HELPER" ] && command -v python3 >/dev/null 2>&1 || return 1
+      MODULE_COMPILE_VALIDATE_FULL=1 validate_module_compile_prerequisites || return 1
+      MODULE_PROGRESS_CONTEXT=$(printf '%s\n' module-progress-v1 "$phase" \
+        "$(hash_file "$module_manifest")" "$target_c_source_sha" "$snapshot_sha" \
+        "$runtime_cache_identity" "$tool_input_identity" "$target_c_platform" \
+        "$(hash_file "$MODULE_PROGRESS_HELPER")" | hash_stream) || return 1
+      MODULE_PROGRESS_STATE="$cache_root/module-progress/$MODULE_PROGRESS_CONTEXT"
+      MODULE_PROGRESS_TARGET="$target_c_platform"
+      mkdir -p "$MODULE_PROGRESS_STATE" || return 1
+      # POSIX flock on inherited FD9: the kernel releases it after the campaign and
+      # all workers exit. No PID guessing or stale lock deletion. env-i only resets
+      # environment, not this inherited descriptor; competing writers refuse.
+      [ ! -L "$MODULE_PROGRESS_STATE/writer.lock" ] || return 1
+      exec 9>"$MODULE_PROGRESS_STATE/writer.lock" || return 1
+      python3 "$MODULE_PROGRESS_HELPER" lock 9 || return 1
+      export MODULE_PROGRESS_HELPER MODULE_PROGRESS_STATE MODULE_PROGRESS_CONTEXT MODULE_PROGRESS_TARGET
+      ;;
+    stage4:*)
+      # The admitted Stage 4 snapshot supports bounded diagnostics without
+      # publishing Stage 2/3 Linux resumable seals.
+      unset MODULE_PROGRESS_HELPER MODULE_PROGRESS_STATE MODULE_PROGRESS_CONTEXT MODULE_PROGRESS_TARGET
+      printf 'module_compile_resume=non-resumable\n' >>"$summary"
+      ;;
+    *)
+      printf 'task=module_compile_progress|result=BLOCKED|status=resumable-target-unsupported|log=-\n' >>"$summary"
+      return 1
+      ;;
+  esac
+  module_selected="$work_root/module-compile-selected.txt"
+  module_selection_status=0
+  bootstrap_verification_select_modules "$module_manifest" "$module_selected" \
+    "${compiler_cli_ready:-0}" "${test_runner_ready:-0}" "$failed_tool_module_limit" "$summary" || module_selection_status=$?
+  # Only explicit status3 denotes validated retained failures. Any crash or
+  # refusal is an infrastructure error; never use an old selected manifest.
+  case "$module_selection_status" in 0) ;; 3) matrix_failed=1 ;; *) return 1 ;; esac
+  if [ ! -s "$module_selected" ]; then
+    [ "$module_selection_status" = 0 ] && [ "$matrix_failed" = 0 ]
+    return $?
+  fi
+
+  module_effective_workers=$module_workers
+  [ "$module_effective_workers" -le "$build_threads" ] || module_effective_workers=$build_threads
+  module_threads=$((build_threads / module_effective_workers))
+  module_cache="$cache_root/module-diagnostics/$phase/$snapshot_sha/${tool_input_identity:-unavailable}"
+  printf 'module_compile_scope=source-roots-superset\nmodule_compile_mode=diagnostic-relocatable-object\nmodule_compile_inventory=%s\nmodule_compile_workers=%s\nmodule_compile_threads=%s\n' \
+    "$module_manifest" "$module_effective_workers" "$module_threads" >>"$summary"
+  MODULE_COMPILE_PRIOR_FAILURE=$module_prior_failure
+  export MODULE_COMPILE_PRIOR_FAILURE
+  # Full source/runtime authority is validated at inventory boundaries; each
+  # invocation still uses run_task's pinned toolchain boundary and immutable
+  # producer/binding checks. Diagnostic rows remain provisional until the end.
+  MODULE_COMPILE_PREREQUISITE_BLOCKED=0
+  if ! MODULE_COMPILE_VALIDATE_FULL=1 validate_module_compile_prerequisites >"$work_root/module-prerequisite.log" 2>&1; then
+    MODULE_COMPILE_PREREQUISITE_BLOCKED=1
+  fi
+  if ! run_module_compile_inventory "$module_selected" "$work_root/module-diagnostics" "$module_cache" \
+      "$module_effective_workers" "$module_threads" run_module_compile_command \
+      validate_module_compile_prerequisites "$summary"; then
+    matrix_failed=1
+  fi
+  if [ "$MODULE_COMPILE_PREREQUISITE_BLOCKED" = 0 ] && \
+     ! MODULE_COMPILE_VALIDATE_FULL=1 validate_module_compile_prerequisites >>"$work_root/module-prerequisite.log" 2>&1; then
+    printf 'task=module_compile_authority|result=FAIL|status=source-runtime-authority-changed|log=%s\n' \
+      "$work_root/module-prerequisite.log" >>"$summary"
+    matrix_failed=1
+  fi
+  unset MODULE_COMPILE_PRIOR_FAILURE
+  unset MODULE_COMPILE_PREREQUISITE_BLOCKED
+  # Re-read every seal after the full boundary; pending scope and retained
+  # failures remain nonzero even if this particular batch compiled cleanly.
+  if [ -n "${MODULE_PROGRESS_STATE:-}" ]; then
+    module_final_selected="$module_selected.remaining"
+    python3 "$MODULE_PROGRESS_HELPER" select "$module_manifest" "$module_final_selected" "$MODULE_PROGRESS_STATE" "$MODULE_PROGRESS_CONTEXT" "$MODULE_PROGRESS_TARGET" 0 "$summary" || return 1
+    [ ! -s "$module_final_selected" ] || return 1
+  fi
+  [ "$matrix_failed" = 0 ]
+)
+
+matrix_should_skip() {
+  [ "${SIMPLE_COMPILE_FAIL_FAST:-0}" = 1 ] && [ "$matrix_failed" -ne 0 ]
+}
+
+record_skipped_task() {
+  printf 'task=%s|result=SKIPPED|status=fail-fast|elapsed_seconds=0|log=-\n' \
+    "$1" >>"$summary" || die "cannot append verification summary"
+}
+
+run_matrix_task() {
+  task=$1
+  shift
+  matrix_task_passed=0
+  if matrix_should_skip; then
+    record_skipped_task "$task"
+    return 0
+  fi
+  if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+    if stage2_slim_measure_task "$task" "$summary" run_task "$task" "$@"; then
+      matrix_task_passed=1
+    else
+      matrix_failed=1
+    fi
+    return 0
+  fi
+  if ! run_task "$task" "$@"; then
+    matrix_failed=1
+  else
+    matrix_task_passed=1
+  fi
+  return 0
+}
+
+record_unsupported_task() {
+  task=$1
+  reason=$2
+  matrix_unsupported=$((matrix_unsupported + 1))
+  matrix_failed=1
+  printf 'task=%s|result=UNSUPPORTED|status=%s|elapsed_seconds=0|log=-\n' \
+    "$task" "$reason" >>"$summary" || die "cannot append verification summary"
+}
+
+# Each inventory row owns its process, timeout, evidence and (when parallel)
+# HOME/TMP/native cache. The parent waits for a bounded batch, then publishes
+# rows in manifest order; a slow or failed row cannot suppress later evidence.
+run_inventory_row() {
+  row_task=$1
+  row_index=$2
+  row_relative=$3
+  row_runner=$4
+  row_owner=$5
+  row_mcp_server=$6
+  row_dir="$logs/${row_task}.rows"
+  row_output="$row_dir/$row_index.json.log"
+  row_diag="$row_dir/$row_index.diag.log"
+  row_rss_file="$row_dir/$row_index.max-rss-kib"
+  row_record="$row_dir/$row_index.result"
+  : >"$row_output"
+  : >"$row_diag"
+  row_status=0
+  row_executed=0
+  row_passed=0
+  row_failed=0
+  row_skipped=0
+  row_home=$home
+  row_tmp=$tmp
+  row_cache="$cache/$row_task"
+  if [ "$test_workers" -gt 1 ]; then
+    row_home="$row_dir/$row_index.home"
+    row_tmp="$row_dir/$row_index.tmp"
+    row_cache="$cache/$row_task/$row_index"
+    mkdir -p "$row_home" "$row_tmp" "$row_cache" || row_status=96
+  fi
+  if [ "$row_status" -eq 0 ] && ! validate_command_owner_receipt "$row_owner"; then
+    printf 'command-owner receipt mismatch before %s\n' "$row_relative" >>"$row_diag"
+    row_status=90
+  fi
+  if [ "$row_status" -eq 0 ]; then
+    (
+      cd "$source_root" || exit 125
+      # Match run_task dispatch isolation before binding this row's CLI owner.
+      # SCV cold init is a one-time prime (bootstrap_scv_prime below), never
+      # an ambient setting: inherited, it re-lists the whole tree per child.
+      unset SIMPLE_BOOTSTRAP SIMPLE_NATIVE_BUILD_RUST SIMPLE_BINARY SIMPLE_SCV_INVENTORY_COLD_INIT
+      if retained_stage4_active; then
+        unset SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_TEST_RUNNER_RUST
+        printf '%s\n' 'SIMPLE_BOOTSTRAP=absent' 'SIMPLE_NATIVE_BUILD_RUST=absent' \
+          'SIMPLE_BOOTSTRAP_STAGE3=absent' 'SIMPLE_BOOTSTRAP_STAGE4=absent' \
+          'SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=absent' 'SIMPLE_TEST_RUNNER_RUST=absent' >"$logs/$task.selectors.env" || exit 1
+      fi
+      stage2_row_delegation_env inventory-row
+      bootstrap_phase_clear_test_child_authority
+      bootstrap_phase_export_test_child_authority "$row_owner" "$row_dir/$row_index.children" || exit 90
+      if [ -n "$row_mcp_server" ]; then
+        HOME="$row_home" TMPDIR="$row_tmp" SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NO_BOOTSTRAP_DELEGATE=$row_no_delegate \
+          SIMPLE_NATIVE_BUILD_CACHE_DIR="$row_cache" \
+          SIMPLE_BINARY="$compiler_cli" SIMPLE_BIN="$compiler_cli" \
+          SIMPLE_MCP_TEST_BINARY="$row_mcp_server" \
+          run_measured_timeout "$row_rss_file" "$spec_timeout_seconds" 15 \
+            "$row_runner" "$row_relative" \
+            --mode=interpreter --unstable --assert-ran --no-cache --no-db \
+            --no-session-daemon "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"} --json
+      else
+        HOME="$row_home" TMPDIR="$row_tmp" SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NO_BOOTSTRAP_DELEGATE=$row_no_delegate \
+          SIMPLE_NATIVE_BUILD_CACHE_DIR="$row_cache" \
+          SIMPLE_BINARY="$compiler_cli" SIMPLE_BIN="$compiler_cli" \
+          run_measured_timeout "$row_rss_file" "$spec_timeout_seconds" 15 \
+            "$row_runner" "$row_relative" \
+            --mode=interpreter --unstable --assert-ran --no-cache --no-db \
+            --no-session-daemon "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"} --json
+      fi
+    ) >"$row_output" 2>&1 || row_status=$?
+    if ! validate_command_owner_receipt "$row_owner"; then
+      printf 'command-owner receipt changed during %s\n' "$row_relative" >>"$row_diag"
+      row_status=90
+    fi
+  fi
+  if [ "$row_status" -eq 0 ]; then
+    row_json_status=0
+    row_counts=$(perl "$source_root/scripts/bootstrap/validate-test-runner-json.pl" \
+      "$row_output" 2>>"$row_diag") || row_json_status=$?
+    if [ -n "$row_counts" ]; then
+      row_tab=$(printf '\t')
+      row_old_ifs=$IFS
+      IFS=$row_tab
+      set -- $row_counts
+      IFS=$row_old_ifs
+      [ "$#" -eq 3 ] || row_json_status=91
+    fi
+    if [ "$#" -eq 3 ] && [ -n "$row_counts" ]; then
+      row_passed=$1
+      row_failed=$2
+      row_skipped=$3
+      row_executed=$((row_passed + row_failed))
+    fi
+    row_status=$row_json_status
+  fi
+  row_max_rss_kib=$(read_max_rss_kib "$row_rss_file")
+  row_result=FAIL
+  case "$row_status" in
+    0) row_result=PASS ;;
+    124) row_result=TIMEOUT ;;
+    134|136|139) row_result=CRASH ;;
+  esac
+  printf '%s %s %s %s %s %s %s\n' \
+    "$row_result" "$row_status" "$row_executed" "$row_passed" \
+    "$row_failed" "$row_skipped" "$row_max_rss_kib" >"$row_record.tmp" &&
+    mv "$row_record.tmp" "$row_record"
+}
+
+run_inventory_rows() {
+  task=$1
+  row_runner=$2
+  row_owner=$3
+  row_mcp_server=$4
+  manifest=$5
+  log="$logs/$task.log"
+  inventory="$logs/${task}.inventory.tsv"
+  row_dir="$logs/${task}.rows"
+  : >"$log"
+  mkdir -p "$row_dir"
+  printf 'spec\tresult\tstatus\texecuted\tpassed\tfailed\tskipped\tevidence\tmax_rss_kib\n' >"$inventory"
+  started=$(date +%s)
+  spec_count=0
+  active_count=0
+  active_jobs=
+  row_stop=0
+  matrix_should_skip && row_stop=1
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    spec_count=$((spec_count + 1))
+    relative=${spec#"$source_root/"}
+    # A retried lineage may already have row files. A killed worker must never
+    # inherit a prior PASS receipt or an old RSS/evidence file.
+    rm -f "$row_dir/$spec_count.result" "$row_dir/$spec_count.result.tmp" \
+      "$row_dir/$spec_count.json.log" "$row_dir/$spec_count.diag.log" \
+      "$row_dir/$spec_count.max-rss-kib" "$row_dir/$spec_count.wait-failed" ||
+      die "cannot reset inventory row before launch: $task/$spec_count"
+    if [ "$row_stop" -eq 1 ]; then
+      printf '%s\n' 'SKIPPED 95 0 0 0 1 unavailable' >"$row_dir/$spec_count.result"
+      continue
+    fi
+    run_inventory_row "$task" "$spec_count" "$relative" \
+      "$row_runner" "$row_owner" "$row_mcp_server" &
+    active_jobs="$active_jobs $spec_count:$!"
+    active_count=$((active_count + 1))
+    if [ "$active_count" -eq "$test_workers" ]; then
+      for row_job in $active_jobs; do
+        row_job_index=${row_job%%:*}
+        row_pid=${row_job#*:}
+        if wait "$row_pid"; then :; else
+          printf '%s\n' "$?" >"$row_dir/$row_job_index.wait-failed" ||
+            die "cannot record failed inventory worker: $task/$row_job_index"
+        fi
+      done
+      if [ "${SIMPLE_COMPILE_FAIL_FAST:-0}" = 1 ]; then
+        for row_job in $active_jobs; do
+          row_job_index=${row_job%%:*}
+          if [ -f "$row_dir/$row_job_index.wait-failed" ] ||
+             ! grep -q '^PASS 0 ' "$row_dir/$row_job_index.result" 2>/dev/null; then
+            row_stop=1
+          fi
+        done
+      fi
+      active_jobs=
+      active_count=0
+    fi
+  done <"$manifest"
+  for row_job in $active_jobs; do
+    row_job_index=${row_job%%:*}
+    row_pid=${row_job#*:}
+    if wait "$row_pid"; then :; else
+      printf '%s\n' "$?" >"$row_dir/$row_job_index.wait-failed" ||
+        die "cannot record failed inventory worker: $task/$row_job_index"
+    fi
+  done
+
+  failed=0
+  passed_count=0
+  timeout_count=0
+  crash_count=0
+  max_rss_kib=0
+  row_index=0
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    row_index=$((row_index + 1))
+    relative=${spec#"$source_root/"}
+    row_output="$row_dir/$row_index.json.log"
+    row_diag="$row_dir/$row_index.diag.log"
+    row_record="$row_dir/$row_index.result"
+    row_result=FAIL
+    row_status=96
+    row_executed=0
+    row_passed=0
+    row_failed=0
+    row_skipped=0
+    row_max_rss_kib=unavailable
+    if [ -f "$row_dir/$row_index.wait-failed" ]; then
+      printf 'inventory row worker exited %s before terminal receipt\n' \
+        "$(head -n 1 "$row_dir/$row_index.wait-failed")" >>"$row_diag"
+    elif [ -f "$row_record" ]; then
+      read -r row_result row_status row_executed row_passed row_failed \
+        row_skipped row_max_rss_kib <"$row_record" || row_status=96
+    fi
+    printf 'BEGIN %s\n' "$relative" >>"$log"
+    if [ -f "$row_diag" ]; then cat "$row_diag" >>"$log"; fi
+    if [ -f "$row_output" ]; then cat "$row_output" >>"$log"; fi
+    case "$row_result" in
+      PASS) passed_count=$((passed_count + 1)) ;;
+      TIMEOUT) timeout_count=$((timeout_count + 1)) ;;
+      CRASH) crash_count=$((crash_count + 1)) ;;
+    esac
+    case "$row_max_rss_kib" in
+      [1-9]|[1-9][0-9]*)
+        [ "$row_max_rss_kib" -le "$max_rss_kib" ] || max_rss_kib=$row_max_rss_kib ;;
+    esac
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$relative" "$row_result" "$row_status" "$row_executed" "$row_passed" \
+      "$row_failed" "$row_skipped" "$row_output" "$row_max_rss_kib" >>"$inventory"
+    printf 'END %s result=%s status=%s\n' "$relative" "$row_result" "$row_status" >>"$log"
+    [ "$row_status" -eq 0 ] || failed=1
+  done <"$manifest"
+  if [ "$spec_count" -eq 0 ]; then
+    printf '%s inventory is empty; no passing result can be admitted\n' "$task" >>"$log"
+    failed=1
+  fi
+  ended=$(date +%s)
+  result=PASS
+  [ "$failed" -eq 0 ] || result=FAIL
+  [ "$max_rss_kib" -gt 0 ] || max_rss_kib=unavailable
+  printf 'task=%s|result=%s|status=%s|elapsed_seconds=%s|max_rss_kib=%s|log=%s|inventory=%s|spec_count=%s|passed_count=%s|timeout_count=%s|crash_count=%s|command_owner_receipt=%s\n' \
+    "$task" "$result" "$failed" "$((ended - started))" "$max_rss_kib" "$log" "$inventory" \
+    "$spec_count" "$passed_count" "$timeout_count" "$crash_count" \
+    "$row_owner" >>"$summary"
+  [ "$failed" -eq 0 ]
+}
+
+# A compiler unit tree is much larger than one matrix-row timeout. Materialize
+# its complete, stable list first and contain every spec independently so one
+# timeout cannot discard the remaining inventory or suppress terminal receipts.
+run_compiler_unit_tests() {
+  test_runner=$1
+  command_owner_receipt=$2
+  task=compiler_unit_tests
+  log="$logs/$task.log"
+  inventory="$logs/${task}.inventory.tsv"
+  manifest="$tmp/${task}.manifest"
+  unsorted_manifest="$tmp/${task}.unsorted"
+  if ! find "$source_root/test/01_unit/compiler" -type f -name '*_spec.spl' -print >"$unsorted_manifest"; then
+    printf 'task=%s|result=FAIL|status=discovery-error|elapsed_seconds=0|log=%s|inventory=%s|spec_count=0\n' \
+      "$task" "$log" "$inventory" >>"$summary"
+    return 1
+  fi
+  if ! LC_ALL=C sort "$unsorted_manifest" >"$manifest"; then
+    printf 'task=%s|result=FAIL|status=sort-error|elapsed_seconds=0|log=%s|inventory=%s|spec_count=0\n' \
+      "$task" "$log" "$inventory" >>"$summary"
+    return 1
+  fi
+  run_inventory_rows "$task" "$test_runner" "$command_owner_receipt" "" "$manifest"
+}
+
+# Phase 3 full verification must cover the repository inventory, not only the
+# compiler subtree.  Each spec is terminalized independently so a crash or
+# timeout cannot hide later rows, and --assert-ran rejects zero-example greens.
+order_repository_test_manifest() {
+  # Input is already lexically sorted. Partition its complete inventory;
+  # classification changes scheduling only, never selection or row authority.
+  case "$3" in
+    lexical) cat "$1" ;;
+    simple-first)
+      LC_ALL=C awk -v root="$2/" '
+        function is_core(name) {
+          return name ~ /^(compiler|language|runtime|lib|stdlib)$/
+        }
+        {
+          relative = substr($0, length(root) + 1)
+          split(relative, part, "/")
+          if (part[1] == "test" && (is_core(part[2]) ||
+              (part[2] ~ /^[0-9][0-9]_/ && is_core(part[3])))) {
+            print
+          } else {
+            remaining[++count] = $0
+          }
+        }
+        END { for (i = 1; i <= count; i++) print remaining[i] }
+      ' "$1"
+      ;;
+    *) return 2 ;;
+  esac
+}
+
+run_repository_test_row() {
+  case "$repository_test_execution" in
+    interpreter)
+      run_measured_timeout "$row_rss_file" "$spec_timeout_seconds" 15 \
+        "$test_runner" "$relative" \
+        --mode=interpreter --unstable --assert-ran --no-cache --no-db \
+        --no-session-daemon --sequential --json
+      ;;
+    native)
+      # Each row retains its invocation receipts, sample binary, and runner log.
+      # The existing suite helper verifies actual AOT execution for this exact
+      # backend/compiler/runtime tuple; JSON or exit zero alone is insufficient.
+      native_row_dir=$(mktemp -d "$row_dir/$spec_count.native.XXXXXX") || return 2
+      run_measured_timeout "$row_rss_file" "$spec_timeout_seconds" 15 \
+        sh "$source_root/scripts/bootstrap/run-native-aot-suite.shs" \
+        "$source_root" "$verification_backend" "$compiler_cli" "$compiler_cli_sha" \
+        "$test_runner" "$relative" "$native_row_dir" "$build_threads" \
+        "$runtime_path" "$runtime_cache_identity"
+      ;;
+    *) return 2 ;;
+  esac
+}
+
+run_repository_full_tests() {
+  test_runner=$1
+  full_owner_receipt=$2
+  full_mcp_server=$3
+  task=repository_full_tests
+  log="$logs/$task.log"
+  inventory="$logs/${task}.inventory.tsv"
+  results="$logs/${task}.results.tsv"
+  manifest="$tmp/${task}.manifest"
+  unsorted_manifest="$tmp/${task}.unsorted"
+  if ! find "$source_root/test" -type f \
+      \( -name '*_spec.spl' -o -name '*_test.spl' \) -print >"$unsorted_manifest"; then
+    printf 'task=%s|result=FAIL|status=discovery-error|elapsed_seconds=0|log=%s|inventory=%s|spec_count=0\n' \
+      "$task" "$log" "$inventory" >>"$summary"
+    return 1
+  fi
+  if ! LC_ALL=C sort "$unsorted_manifest" >"$manifest"; then
+    printf 'task=%s|result=FAIL|status=sort-error|elapsed_seconds=0|log=%s|inventory=%s|spec_count=0\n' \
+      "$task" "$log" "$inventory" >>"$summary"
+    return 1
+  fi
+  if [ "$repository_test_order" != lexical ]; then
+    ordered_manifest="$tmp/${task}.ordered"
+    if ! order_repository_test_manifest "$manifest" "$source_root" \
+        "$repository_test_order" >"$ordered_manifest" ||
+       ! mv "$ordered_manifest" "$manifest"; then
+      printf 'task=%s|result=FAIL|status=order-error|elapsed_seconds=0|log=%s|inventory=%s|spec_count=0\n' \
+        "$task" "$log" "$inventory" >>"$summary"
+      return 1
+    fi
+  fi
+  # NOTE: repository_full_tests intentionally does NOT route through the
+  # shared run_inventory_rows/run_inventory_row helper used above for
+  # compiler_unit_tests: this matrix's rows parse the full-repo runner's
+  # nested "spec":{...} JSON schema (grep/sed below), not the flat schema
+  # validate-test-runner-json.pl expects, and that distinction predates this
+  # merge (base already had it) — keeping it here avoids silently changing
+  # how repository-wide pass/fail counts are parsed.
+  category_count=$(awk '{ path=$0; sub(/^.*\/test\//, "", path); split(path, part, "/"); \
+      if (part[1] != "") seen[part[1]]=1 } \
+      END { for (key in seen) count++; print count+0 }' "$manifest")
+  : >"$log"
+  row_dir="$logs/${task}.rows"
+  mkdir -p "$row_dir"
+  printf 'spec\tresult\tstatus\texecuted\tpassed\tfailed\tskipped\tevidence\tmax_rss_kib\n' >"$inventory"
+  printf 'runner\tpath\tresult\texecuted\tskipped\n' >"$results"
+  started=$(date +%s)
+  failed=0
+  spec_count=0
+  passed_count=0
+  skipped_spec_count=0
+  timeout_count=0
+  crash_count=0
+  max_rss_kib=0
+  while IFS= read -r spec; do
+    [ -n "$spec" ] || continue
+    spec_count=$((spec_count + 1))
+    relative=${spec#"$source_root/"}
+    row_output="$row_dir/$spec_count.json.log"
+    row_rss_file="$row_dir/$spec_count.max-rss-kib"
+    if [ "${SIMPLE_COMPILE_FAIL_FAST:-0}" = 1 ] &&
+       { [ "$failed" -ne 0 ] || matrix_should_skip; }; then
+      printf '%s\tSKIPPED\t95\t0\t0\t0\t1\t-\tunavailable\n' "$relative" >>"$inventory"
+      printf 'simple-spec\t%s\tSKIPPED\t0\t1\n' "$relative" >>"$results"
+      failed=1
+      continue
+    fi
+    printf 'BEGIN %s\n' "$relative" >>"$log"
+    status=0
+    executed=0
+    row_passed=0
+    row_failed=0
+    row_skipped=0
+    row_disposition=execute
+    if ! validate_command_owner_receipt "$full_owner_receipt"; then
+      printf 'command-owner receipt mismatch before %s\n' "$relative" >>"$log"
+      status=90
+    else
+      (
+        cd "$source_root" || exit 125
+        # Keep ambient bootstrap routing out of direct repository-test rows;
+        # SIMPLE_BINARY below is the exact receipt-bound CLI for this matrix.
+        unset SIMPLE_BOOTSTRAP SIMPLE_NATIVE_BUILD_RUST SIMPLE_BINARY SIMPLE_SCV_INVENTORY_COLD_INIT
+      if retained_stage4_active; then
+        unset SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_TEST_RUNNER_RUST
+        printf '%s\n' 'SIMPLE_BOOTSTRAP=absent' 'SIMPLE_NATIVE_BUILD_RUST=absent' \
+          'SIMPLE_BOOTSTRAP_STAGE3=absent' 'SIMPLE_BOOTSTRAP_STAGE4=absent' \
+          'SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=absent' 'SIMPLE_TEST_RUNNER_RUST=absent' >"$logs/$task.selectors.env" || exit 1
+      fi
+        stage2_row_delegation_env inventory-row
+        bootstrap_phase_clear_test_child_authority
+        bootstrap_phase_export_test_child_authority "$full_owner_receipt" "$row_dir/$spec_count.children" || exit 90
+        HOME="$home" TMPDIR="$tmp" SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NO_BOOTSTRAP_DELEGATE=$row_no_delegate \
+          SIMPLE_NATIVE_BUILD_CACHE_DIR="$cache/$task" \
+          SIMPLE_BINARY="$compiler_cli" \
+          SIMPLE_BIN="$compiler_cli" \
+          SIMPLE_MCP_TEST_BINARY="$full_mcp_server" \
+          run_repository_test_row
+      ) >"$row_output" 2>&1 || status=$?
+      cat "$row_output" >>"$log"
+      if ! validate_command_owner_receipt "$full_owner_receipt"; then
+        printf 'command-owner receipt changed during %s\n' "$relative" >>"$log"
+        status=90
+      fi
+    fi
+    if [ "$status" -eq 0 ]; then
+      validate_test_runner_json_log "$row_output" 2>>"$log" || :
+      row_passed=$validated_passed
+      row_failed=$validated_failed
+      row_skipped=$validated_skipped
+      executed=$validated_executed
+      status=$validated_status
+      if [ "$row_skipped" -gt 0 ] && { [ "$status" -eq 0 ] || [ "$status" -eq 92 ]; }; then
+        skip_policy_status=0
+        skip_policy=$(sh "$source_root/scripts/bootstrap/phase3-test-skip-policy.shs" \
+          classify "$spec" "$row_skipped" "$executed" 2>>"$log") || skip_policy_status=$?
+        case "$skip_policy" in
+          'skip|requires-'*) [ "$skip_policy_status" -ne 0 ] ||
+            printf 'SKIP %s: %s feature disabled for this build\n' "$relative" \
+              "${skip_policy#skip|requires-}" >>"$log" ;;
+        esac
+        if [ "$skip_policy_status" -eq 0 ] && { [ "$skip_policy" = 'skip|in-development' ] ||
+          case "$skip_policy" in 'skip|requires-'*) true ;; *) false ;; esac; }; then
+          status=0
+          row_disposition=skip
+        else
+          status=94
+        fi
+      fi
+    fi
+    row_max_rss_kib=$(read_max_rss_kib "$row_rss_file")
+    case "$row_max_rss_kib" in
+      [1-9][0-9]*)
+        [ "$row_max_rss_kib" -le "$max_rss_kib" ] || max_rss_kib=$row_max_rss_kib ;;
+    esac
+    result=FAIL
+    case "$status" in
+      0)
+        if [ "$row_disposition" = skip ]; then
+          result=SKIP
+          skipped_spec_count=$((skipped_spec_count + 1))
+        else
+          result=PASS
+          passed_count=$((passed_count + 1))
+        fi
+        ;;
+      124) result=TIMEOUT; timeout_count=$((timeout_count + 1)) ;;
+      134|136|139) result=CRASH; crash_count=$((crash_count + 1)) ;;
+    esac
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$relative" "$result" "$status" "$executed" "$row_passed" "$row_failed" \
+      "$row_skipped" "$row_output" "$row_max_rss_kib" >>"$inventory"
+    result_receipt=FAIL
+    [ "$result" = PASS ] && result_receipt=PASS
+    [ "$result" = SKIP ] && result_receipt=SKIP
+    printf 'simple-spec\t%s\t%s\t%s\t%s\n' "$relative" "$result_receipt" \
+      "$executed" "$row_skipped" >>"$results"
+    printf 'END %s result=%s status=%s\n' "$relative" "$result" "$status" >>"$log"
+    [ "$status" -eq 0 ] || failed=1
+  done <"$manifest"
+  if [ "$spec_count" -eq 0 ]; then
+    printf 'repository test inventory is empty; no passing result can be admitted\n' >>"$log"
+    failed=1
+  fi
+  ended=$(date +%s)
+  result=PASS
+  [ "$failed" -eq 0 ] || result=FAIL
+  [ "$max_rss_kib" -gt 0 ] || max_rss_kib=unavailable
+  printf 'task=%s|result=%s|status=%s|elapsed_seconds=%s|max_rss_kib=%s|log=%s|inventory=%s|results=%s|spec_count=%s|passed_count=%s|skipped_spec_count=%s|category_count=%s|timeout_count=%s|crash_count=%s|command_owner_receipt=%s\n' \
+    "$task" "$result" "$failed" "$((ended - started))" "$max_rss_kib" "$log" "$inventory" \
+    "$results" "$spec_count" "$passed_count" "$skipped_spec_count" "$category_count" "$timeout_count" "$crash_count" \
+    "$full_owner_receipt" >>"$summary"
+  [ "$failed" -eq 0 ]
+}
+
+run_phase3_expanded_tests() {
+  expanded_runner=$1
+  expanded_owner_receipt=$2
+  expanded_mcp_server=$3
+  expanded_repository_results=$4
+  task=phase3_expanded_tests
+  if matrix_should_skip; then
+    record_skipped_task "$task"
+    return 1
+  fi
+  log="$logs/$task.log"
+  inventory="$logs/$task.inventory.tsv"
+  results="$logs/$task.results.tsv"
+  counts="$logs/$task.surface-counts.tsv"
+  nested_receipt="$logs/$task.nested-receipt.tsv"
+  started=$(date +%s)
+  status=0
+  sh "$source_root/scripts/bootstrap/phase3-test-inventory.shs" discover \
+    "$source_root" "$nested_receipt" >"$inventory" 2>"$log" || status=$?
+  if [ "$status" -eq 0 ]; then
+    bootstrap_phase_export_test_child_authority "$expanded_owner_receipt" "$logs/$task.children" || status=90
+  fi
+  if [ "$status" -eq 0 ]; then
+    PHASE3_COMMAND_OWNER_RECEIPT="$expanded_owner_receipt" \
+    PHASE3_COMMAND_OWNER_RECEIPT_SHA256="$command_owner_receipt_sha" \
+    PHASE3_TEST_RUNNER="$expanded_runner" PHASE3_COMPILER_CLI="$compiler_cli" \
+    PHASE3_MCP_SERVER="$expanded_mcp_server" PHASE3_TIMEOUT_SECONDS="$spec_timeout_seconds" \
+    PHASE3_HOME="$home" PHASE3_TMPDIR="$tmp" PHASE3_CACHE_DIR="$cache/$task" \
+      sh "$source_root/scripts/bootstrap/phase3-expanded-test-runner.shs" \
+        "$source_root" "$inventory" "$expanded_repository_results" "$results" \
+        "$counts" "$logs/$task.rows" "$nested_receipt" >>"$log" 2>&1 || status=$?
+  fi
+  ended=$(date +%s)
+  result=PASS
+  [ "$status" -eq 0 ] || result=FAIL
+  printf 'task=%s|result=%s|status=%s|elapsed_seconds=%s|log=%s|inventory=%s|results=%s|surface_counts=%s|nested_receipt=%s|command_owner_receipt=%s\n' \
+    "$task" "$result" "$status" "$((ended - started))" "$log" "$inventory" \
+    "$results" "$counts" "$nested_receipt" "$expanded_owner_receipt" >>"$summary"
+  [ "$status" -eq 0 ]
+}
+
+# Supplemental proof: the six interpreter/SMF rows do not establish that a
+# native executable was built and run with the selected backend. These three
+# full-profile suites use the reviewed runner's explicit native AOT route.
+run_native_aot_suite() {
+  native_task=$1 native_suite=$2
+  mkdir -p "$work_root/native-aot" || die "cannot isolate native AOT suite"
+  native_dir=$(mktemp -d "$work_root/native-aot/$native_task.XXXXXX") ||
+    die "cannot create fresh native AOT suite directory"
+  native_status=0
+  run_matrix_task "$native_task" --verification-command-owner-receipt="$command_owner_receipt" \
+    --verification-native-aot-evidence="$native_dir/evidence.tsv" \
+    sh "$source_root/scripts/bootstrap/run-native-aot-suite.shs" \
+      "$source_root" "$verification_backend" "$compiler_cli" "$compiler_cli_sha" \
+      "$test_runner" "$native_suite" "$native_dir" "$build_threads" "$runtime_path" \
+      "$runtime_cache_identity" || native_status=$?
+  if [ "$native_status" -eq 0 ] && [ "$matrix_task_passed" = 1 ]; then
+    [ -f "$native_dir/evidence.tsv" ] && [ ! -L "$native_dir/evidence.tsv" ] ||
+      die "native AOT suite returned no evidence: $native_task"
+    native_evidence_sha=$(hash_file "$native_dir/evidence.tsv") ||
+      die "cannot hash native AOT evidence: $native_task"
+    printf 'native_aot_task=%s|backend=%s|producer_sha256=%s|evidence=%s|evidence_sha256=%s\n' \
+      "$native_task" "$verification_backend" "$compiler_cli_sha" \
+      "$native_dir/evidence.tsv" "$native_evidence_sha" >>"$summary"
+  fi
+  [ "$native_status" -eq 0 ]
+}
+
+# Both strategies collect independent tasks by default; explicit fail-fast
+# terminalizes unlaunched work as SKIPPED and preserves the failure status.
+# Call-site prerequisite checks block tasks whose required artifacts are absent;
+# an unrelated earlier failure must not suppress useful diagnostic evidence.
+if [ -n "$manual_self_receipt" ] && [ "$manual_tool_phase" = objects ]; then
+  printf 'manual_tool_phase=objects\ntool_link_route=retained-manual-system\n' >>"$summary"
+else
+  run_matrix_task compiler_version "$compiler_snapshot" --version
+fi
+hosted_runtime_ready=0
+if [ "$phase" = stage1 ]; then
+  # Stage 1 is the Rust bootstrap seed. It accepts `check`/`test`, but its own
+  # authority banner forbids use as the normal tool; applying its older
+  # semantic surface to the current pure-Simple tree produced identical
+  # source-looking failures for every unrelated directory. Record the missing
+  # capability explicitly instead of claiming either coverage or regressions.
+  record_unsupported_task compiler_check bootstrap-seed-not-qualified-for-source-check
+  record_unsupported_task compiler_bootstrap_tests bootstrap-seed-not-qualified-for-source-test
+  record_unsupported_task mcp_check bootstrap-seed-not-qualified-for-source-check
+  record_unsupported_task lsp_check bootstrap-seed-not-qualified-for-source-check
+  if [ "$strategy" = full ]; then
+    record_unsupported_task library_check bootstrap-seed-not-qualified-for-source-check
+    record_unsupported_task compiler_unit_tests bootstrap-seed-not-qualified-for-source-test
+  fi
+else
+  # bootstrap_main is a compiler capsule, not the full command-line tool. Build
+  # SHA-bound full-CLI and test-runner artifacts first, then route source checks
+  # and tests through the artifact that actually owns each command surface.
+  # This prevents an unsupported `check`/`test` dispatch from being expanded
+  # into thousands of false source failures.
+   # The producer keeps its own phase admission. Phase2/3 tools link the live,
+   # separately bound C owner through the pure-Simple positional route.
+  tool_runtime_bundle=host-gpu
+  hosted_runtime_sha=""
+  compiler_cli=""
+  test_runner=""
+  command_owner_receipt=""
+  command_owner_receipt_sha=""
+  compiler_cli_ready=0
+  test_runner_ready=0
+  tool_authority_ready=0
+  if [ "$phase" = stage3 ]; then
+    validate_stage3_tool_binding && tool_authority_ready=1
+  elif validate_hosted_runtime_authority "$runtime_path"; then
+    tool_authority_ready=1
+  fi
+  if [ "$tool_authority_ready" -ne 1 ]; then
+    record_unsupported_task compiler_cli_build host-gpu-hosted-runtime-authority-unavailable
+    record_unsupported_task test_runner_build host-gpu-hosted-runtime-authority-unavailable
+   else
+    [ "$phase" = stage3 ] || echo "hosted_runtime_sha256=$hosted_runtime_sha" >>"$summary"
+     hosted_runtime_ready=1
+     tool_input_identity=$runtime_cache_identity
+     if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
+       prepare_phase_c_tool_binding || die "cannot bind target C source/profile/tool inputs"
+     elif [ -n "${SIMPLE_LIB_UNITS_ACTIVATE:-}${SIMPLE_COMPILER_APP_UNITS_ACTIVATE:-}" ]; then
+       # Stage 4 has no target-C binding. Only activated runs extend its
+       # historical hosted-runtime identity for cache and output selection.
+       tool_input_identity=$(bootstrap_phase_tool_hash_inputs "$runtime_cache_identity") ||
+         die "cannot bind Stage 4 tool unit activation"
+     fi
+     # Only this canonical verifier may activate a transported diagnostic
+     # request. The outer bootstrap, parent Hello and planner see no mode pin.
+     bootstrap_phase_c_activate_single_unit_request ||
+       die "cannot activate source-bound single-unit diagnostic request"
+     tool_cache="$cache_root/compiler-tools/$phase/$snapshot_sha/$tool_input_identity"
+     # Bounded: SIMPLE_TOOL_CACHE_KEEP (default 2) source snapshots per phase,
+     # the current one included (~730 MB each on Windows).
+     bootstrap_prune_lru_dirs "$cache_root/compiler-tools/$phase" "$snapshot_sha"        "${SIMPLE_TOOL_CACHE_KEEP:-2}" "compiler-tools cache" || die "invalid SIMPLE_TOOL_CACHE_KEEP"
+    # 16-hex prefixes, not the full 64-hex pair: the full path to the built
+    # simple_cli.exe was 288 chars on the Windows lane, past MAX_PATH, and
+    # CreateProcess cannot launch an image there (ERROR_FILE_NOT_FOUND even
+    # with LongPathsEnabled), so every spec child the runner spawned failed
+    # "process spawn failed" (bootstrap36, 2026-09-25). Identity is still the
+    # full hashes recorded in the command-owner receipt.
+     tool_outputs="$outputs/compiler-tools/$phase/$(printf %.16s "$snapshot_sha")/$(printf %.16s "$tool_input_identity")"
+     bootstrap_prune_lru_dirs "$outputs/compiler-tools/$phase" "$(printf %.16s "$snapshot_sha")"        "${SIMPLE_TOOL_CACHE_KEEP:-2}" "compiler-tools outputs" || die "invalid SIMPLE_TOOL_CACHE_KEEP"
+    # Isolate each tool binary in its own short sibling directory (`cli`, `tr`)
+    # so `--mode dynload` `$ORIGIN/lib/libsimple-*.so` staging for
+    # simple_test_runner cannot overwrite (or race with) simple_cli's dynlibs.
+    compiler_cli="$tool_outputs/cli/simple_cli"
+    test_runner="$tool_outputs/tr/simple_test_runner"
+    # Concurrent producers own separate object/cache and temporary state,
+    # including the slim Phase2 profile.
+    tool_cache_cli="$tool_cache/full-cli"
+    if [ "$compiler_cli_cache_name" != full-cli ]; then
+      tool_cache_cli="$tool_cache/$compiler_cli_cache_name"
+    fi
+    tool_cache_runner="$tool_cache/test-runner"
+    mkdir -p "$tool_cache_cli" "$tool_cache_runner"
+    mkdir -p "$tool_outputs/cli" "$tool_outputs/tr"
+    rm -f "$compiler_cli" "$test_runner"
+     if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
+       if [ "$tool_build_concurrency" -eq 2 ] && [ "$build_threads" -gt 1 ] && [ "${SIMPLE_COMPILE_FAIL_FAST:-0}" != 1 ]; then
+         phase_worker_threads=$((build_threads / 2))
+         phase_workers="$work_root/$phase-tool-workers"
+         mkdir -p "$phase_workers/cli" "$phase_workers/runner" || die "cannot isolate phase C builders"
+         rm -f "$phase_workers/cli/result" "$phase_workers/runner/result"
+         run_phase_c_tool_worker cli compiler_cli_build "$compiler_cli_entry" \
+           "$compiler_cli" "$tool_cache_cli" "$phase_worker_threads" &
+         phase_cli_pid=$!
+         run_phase_c_tool_worker runner test_runner_build src/app/test_runner_new/main.spl \
+           "$test_runner" "$tool_cache_runner" "$phase_worker_threads" &
+         phase_runner_pid=$!
+         phase_cli_wait=0 phase_runner_wait=0
+         wait "$phase_cli_pid" || phase_cli_wait=$?
+         wait "$phase_runner_pid" || phase_runner_wait=$?
+         for phase_worker in cli runner; do
+           [ -f "$phase_workers/$phase_worker/summary.env" ] && cat "$phase_workers/$phase_worker/summary.env" >>"$summary"
+         done
+         [ "$phase_cli_wait" -ne 0 ] || compiler_cli_ready=$(cat "$phase_workers/cli/result" 2>/dev/null || printf 0)
+         [ "$phase_runner_wait" -ne 0 ] || test_runner_ready=$(cat "$phase_workers/runner/result" 2>/dev/null || printf 0)
+         if [ "$compiler_cli_ready" != 1 ] || [ "$test_runner_ready" != 1 ]; then
+           matrix_failed=1
+           printf 'task=%s_tool_workers|result=FAIL|status=worker-failed|elapsed_seconds=0|log=-\n' "$phase" >>"$summary"
+         fi
+       else
+         phase_serial_threads=1
+         if [ "$tool_build_concurrency" -eq 1 ]; then
+           phase_serial_threads=$build_threads
+         fi
+         run_phase_c_tool_build compiler_cli_build "$compiler_cli_entry" "$compiler_cli" "$tool_cache_cli" "$phase_serial_threads"
+        compiler_cli_ready=$matrix_task_passed
+         run_phase_c_tool_build test_runner_build src/app/test_runner_new/main.spl "$test_runner" "$tool_cache_runner" "$phase_serial_threads"
+        test_runner_ready=$matrix_task_passed
+      fi
+    else
+    # The retained Stage4 producer uses the dynamic native-build route. Its
+    # explicit root list must select the full command owner before src/app;
+    # preserve the independent K1 backend overlay and all existing base roots.
+    run_matrix_task compiler_cli_build --verification-expect-executable="$compiler_cli" \
+      "$compiler_snapshot" native-build \
+      --timeout "$native_internal_timeout" --runtime-bundle "$tool_runtime_bundle" --runtime-path "$runtime_path" \
+      --source src/compositions/tools_full --source src/compositions/kernel_llvm_cranelift \
+      --source src/compiler --source src/app --source src/lib --source src/os --source src/plugins --entry-closure \
+      --entry src/app/cli/_CliMain/main_and_help.spl --threads "$build_threads" \
+      --cache-dir "$tool_cache_cli" --output "$compiler_cli"
+    compiler_cli_ready=$matrix_task_passed
+    run_matrix_task test_runner_build --verification-expect-executable="$test_runner" \
+      "$compiler_snapshot" native-build \
+      --timeout "$native_internal_timeout" --runtime-bundle "$tool_runtime_bundle" --runtime-path "$runtime_path" \
+      --source src/compositions/kernel_llvm_cranelift \
+      --source src/compiler --source src/app --source src/lib --source src/os --source src/plugins --entry-closure \
+      --entry src/app/test_runner_new/main.spl --threads "$build_threads" \
+      --cache-dir "$tool_cache_runner" --output "$test_runner"
+    test_runner_ready=$matrix_task_passed
+    fi
+  fi
+
+  # FullCLI must execute a linked optional command before any command-owner
+  # receipt is issued. The slim Stage2 verification profile does not promise
+  # this surface. A successful native build alone is not FullCLI evidence.
+  if [ "$compiler_cli_ready" -eq 1 ] && [ "$compiler_cli_cache_name" = full-cli ] && [ -x "$compiler_cli" ]; then
+    full_cli_before_sha=$(hash_file "$compiler_cli")
+    run_matrix_task full_cli_dispatch_probe sh "$source_root/scripts/bootstrap/phase-c-fullcli-dispatch-probe.shs" "$compiler_cli"
+    if [ "$matrix_task_passed" != 1 ] || [ -z "$full_cli_before_sha" ] ||
+       [ "$(hash_file "$compiler_cli")" != "$full_cli_before_sha" ]; then
+      compiler_cli_ready=0
+      matrix_failed=1
+    fi
+  fi
+
+  if [ "$compiler_cli_ready" -eq 1 ] && [ -x "$compiler_cli" ]; then
+    compiler_cli_sha=$(hash_file "$compiler_cli")
+  else
+    compiler_cli_sha=""
+  fi
+  if [ "$test_runner_ready" -eq 1 ] && [ -x "$test_runner" ]; then
+    test_runner_sha=$(hash_file "$test_runner")
+  else
+    test_runner_sha=""
+  fi
+
+  # Build the receipt-owned service binaries before any full inventory row can
+  # reach an MCP spec. The command-owner receipt below binds this MCP path and
+  # hash, so no phase can substitute an ambient bin/simple_mcp_server wrapper.
+  mcp_server=""
+  mcp_server_sha=""
+  if [ "$stage2_slim_profile" -eq 1 ]; then
+    : # slim stage-2 profile: MCP/LSP server builds are out of scope for the
+      # "compiler test binary works" proof; skip entirely (no task row --
+      # see the stage2_slim_profile note above for why no row is emitted).
+  elif [ "$hosted_runtime_ready" -eq 1 ]; then
+    tool_build_cache="$cache/tool_builds/$phase/$snapshot_sha/$tool_input_identity"
+    # Short path for the same MAX_PATH reason as tool_outputs above.
+    server_outputs="$outputs/tool-builds/$phase/$(printf %.16s "$snapshot_sha")/$(printf %.16s "$tool_input_identity")"
+    mcp_server="$server_outputs/simple_mcp_server"
+    lsp_server="$server_outputs/simple_lsp_mcp_server"
+    # Each activated dynload executable owns its adjacent library inventory.
+    case "$phase:${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
+      stage2:1|stage3:1|stage4:1)
+        mcp_server="$server_outputs/mcp/simple_mcp_server"
+        lsp_server="$server_outputs/lsp/simple_lsp_mcp_server"
+        ;;
+    esac
+    mkdir -p "${mcp_server%/*}" "${lsp_server%/*}"
+    rm -f "$mcp_server" "$lsp_server"
+    if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
+      run_phase_c_tool_build mcp_build src/app/mcp/main.spl "$mcp_server" "$tool_build_cache/mcp" "$build_threads"
+      mcp_build_ready=$matrix_task_passed
+      run_phase_c_tool_build lsp_build src/app/simple_lsp_mcp/main.spl "$lsp_server" "$tool_build_cache/lsp" "$build_threads"
+      lsp_build_ready=$matrix_task_passed
+    else
+    service_mcp_cache=$(bootstrap_phase_service_cache "$cache/tool_builds" "$phase" "$snapshot_sha" "$tool_input_identity" mcp) || die "cannot isolate MCP cache"
+    service_lsp_cache=$(bootstrap_phase_service_cache "$cache/tool_builds" "$phase" "$snapshot_sha" "$tool_input_identity" lsp) || die "cannot isolate LSP cache"
+    run_matrix_task mcp_build --verification-expect-executable="$mcp_server" \
+      "$compiler_snapshot" native-build \
+      --timeout "$native_internal_timeout" --runtime-bundle "$tool_runtime_bundle" --runtime-path "$runtime_path" \
+      --source src/compiler --source src/app --source src/lib --entry-closure \
+      --entry src/app/mcp/main.spl --threads "$build_threads" --cache-dir "$service_mcp_cache" \
+      --output "$mcp_server"
+    mcp_build_ready=$matrix_task_passed
+    run_matrix_task lsp_build --verification-expect-executable="$lsp_server" \
+      "$compiler_snapshot" native-build \
+      --timeout "$native_internal_timeout" --runtime-bundle "$tool_runtime_bundle" --runtime-path "$runtime_path" \
+      --source src/compiler --source src/app --source src/lib --entry-closure \
+      --entry src/app/simple_lsp_mcp/main.spl --threads "$build_threads" --cache-dir "$service_lsp_cache" \
+      --output "$lsp_server"
+    lsp_build_ready=$matrix_task_passed
+    fi
+    if [ "$mcp_build_ready" -eq 1 ] && [ -x "$mcp_server" ]; then
+      mcp_server_sha=$(hash_file "$mcp_server")
+    fi
+  else
+    record_unsupported_task mcp_build host-gpu-hosted-runtime-authority-unavailable
+    record_unsupported_task lsp_build host-gpu-hosted-runtime-authority-unavailable
+  fi
+
+  if [ -n "$manual_self_receipt" ] && [ "$manual_tool_phase" = objects ]; then
+    validate_manual_controller || die "manual controller changed during object preparation"
+    preparation_receipts=$work_root/manual-tools/preparation-controller
+    mkdir "$preparation_receipts" || die "preparation receipt directory must be fresh"
+    cp "$summary" "$preparation_receipts/summary.env" || die "retain preparation summary"
+    printf 'role\tbuild_raw_status\tobject_observation\tobject_path\n' >"$preparation_receipts/roles.tsv"
+    for manual_role in compiler_cli_build test_runner_build mcp_build lsp_build; do
+      manual_object=$work_root/manual-tools/$manual_role/aggregate.o
+      manual_build=$work_root/manual-tools/$manual_role/object-build.env
+      manual_raw=NOT_RUN
+      [ ! -f "$manual_build" ] || manual_raw=$(manifest_value raw_status "$manual_build")
+      manual_observation=missing
+      if [ -f "$manual_object" ] && [ ! -L "$manual_object" ]; then manual_observation=present-not-qualified; fi
+      printf '%s\t%s\t%s\t%s\n' "$manual_role" "$manual_raw" "$manual_observation" "$manual_object" >>"$preparation_receipts/roles.tsv"
+      for manual_suffix in log argv command.env selectors.env rss.env; do
+        manual_receipt_file=$logs/$manual_role.$manual_suffix
+        [ ! -f "$manual_receipt_file" ] || cp "$manual_receipt_file" "$preparation_receipts/$manual_role.$manual_suffix" || die "retain preparation command receipt"
+      done
+    done
+    printf 'schema=simple-stage4-manual-object-preparation-v1\nstatus=PREPARATION_ONLY\nexit_status=86\ncandidate_publication=NOT_ATTEMPTED\n' >"$preparation_receipts/result.env"
+    echo "Manual object preparation stopped; inspect per-role receipts; no P4 readiness or tests claimed: $preparation_receipts" >&2
+    exit 86
+  fi
+
+  if ! run_failed_binary_module_inventory; then
+    printf 'task=module_compile_campaign|result=INCOMPLETE|status=failed-or-unfinished-inventory|log=%s\n' "$work_root/module-compile-inventory.txt" >>"$summary"
+    matrix_failed=1
+  fi
+
+  if [ -n "$compiler_cli_sha" ] && [ -n "$test_runner_sha" ]; then
+    if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
+      validate_phase_c_tool_binding || die "target C inputs changed before owner publication"
+    fi
+    command_owner_lineage_sha=$(printf '%s\n' "$compiler_cli_entry" "$compiler_cli_cache_name" \
+      "$compiler_cli_sha" "$test_runner_sha" "$mcp_server_sha" |
+      hash_stream)
+    command_owner_receipt="$tool_outputs/command-owners.$command_owner_lineage_sha.env"
+    write_command_owner_receipt "$command_owner_receipt" "$compiler_cli" "$compiler_cli_sha" \
+      "$test_runner" "$test_runner_sha" "$mcp_server" "$mcp_server_sha" || die "cannot freeze command-owner receipt"
+    command_owner_receipt_sha=$(hash_file "$command_owner_receipt")
+    echo "compiler_cli_sha256=$compiler_cli_sha" >>"$summary"
+    echo "test_runner_sha256=$test_runner_sha" >>"$summary"
+    echo "command_owner_receipt=$command_owner_receipt" >>"$summary"
+    echo "command_owner_receipt_sha256=$command_owner_receipt_sha" >>"$summary"
+  fi
+
+  if [ "$phase" = stage4 ]; then
+    if [ "${compiler_cli_ready:-0}" -eq 1 ] && [ "${test_runner_ready:-0}" -eq 1 ] && \
+       [ "${mcp_build_ready:-0}" -eq 1 ] && [ "${lsp_build_ready:-0}" -eq 1 ] && \
+       [ -x "$compiler_cli" ] && [ -x "$test_runner" ] && \
+       [ -x "$mcp_server" ] && [ -x "$lsp_server" ] && \
+       [ -n "$command_owner_receipt" ]; then
+      validate_stage4_compiler_snapshot || die "Stage4 compiler snapshot changed before tooling receipt"
+      stage4_mcp_sha=$(hash_file "$mcp_server")
+      stage4_lsp_sha=$(hash_file "$lsp_server")
+      # Derive one compact filename identity from every mutable artifact bound
+      # by the frozen receipt. This avoids NAME_MAX overflow without aliasing a
+      # rebuilt MCP/LSP/runtime lineage onto an incompatible existing receipt.
+      stage4_tooling_lineage_sha=$(printf '%s\n' "$snapshot_sha" "$command_owner_receipt_sha" \
+        "$runtime_path" "$hosted_runtime_sha" "$stage4_mcp_sha" "$stage4_lsp_sha" |
+        hash_stream)
+      stage4_tooling_receipt="$server_outputs/stage4-tooling-owners.$stage4_tooling_lineage_sha.env"
+      write_stage4_tooling_receipt "$stage4_tooling_receipt" \
+        "$mcp_server" "$stage4_mcp_sha" \
+        "$lsp_server" "$stage4_lsp_sha" ||
+        die "cannot freeze Stage4 tooling receipt"
+      stage4_tooling_receipt_sha=$(hash_file "$stage4_tooling_receipt")
+      echo "stage4_tooling_receipt=$stage4_tooling_receipt" >>"$summary"
+      echo "stage4_tooling_receipt_sha256=$stage4_tooling_receipt_sha" >>"$summary"
+      if retained_stage4_active; then
+        stage4_essential_owner=$source_root/scripts/check/check-bootstrap-essential-tools-smoke.shs
+        run_matrix_task stage4_essential_tools --verification-stage4-tooling-receipt="$stage4_tooling_receipt" \
+          env "SIMPLE_BINARY=$compiler_cli" sh "$stage4_essential_owner"
+        if [ "$matrix_task_passed" = 1 ]; then
+          publish_retained_stage4_candidate || die "retained Stage4 candidate evidence failed"
+        fi
+      fi
+    else
+      record_unsupported_task stage4_tooling_owners stage4-cli-runner-mcp-lsp-artifact-not-built
+    fi
+  fi
+
+  # Every full-CLI row below (check, and each spec child the test runner
+  # spawns) passes SCV admission, which needs build/scv in the source root.
+  # Prime it once with the just-built CLI; skipped when a valid journal
+  # already exists. Lane-independent. See bootstrap-scv-prime.shs.
+  if [ "$compiler_cli_ready" -eq 1 ] && [ -x "$compiler_cli" ]; then
+    scv_prime_line=$(bootstrap_scv_prime "$source_root" "$compiler_cli" "$home" "$tmp" \
+      "$logs/scv_inventory_prime.log") ||
+      die "SCV inventory prime failed; see $logs/scv_inventory_prime.log"
+    echo "$scv_prime_line"
+    echo "scv_inventory_prime=$scv_prime_line" >>"$summary"
+  fi
+
+  if [ "$stage2_slim_profile" -eq 1 ]; then
+    : # slim stage-2 profile: source `check` runs belong to the full matrix
+      # (--strategy=full); skip entirely (no task row).
+  elif [ "$compiler_cli_ready" -eq 1 ] && [ -x "$compiler_cli" ] && \
+     [ -n "$command_owner_receipt" ]; then
+    run_matrix_task compiler_check --verification-command-owner-receipt="$command_owner_receipt" \
+      env SIMPLE_BINARY="$compiler_cli" "$compiler_cli" check src/compiler
+    run_matrix_task mcp_check --verification-command-owner-receipt="$command_owner_receipt" \
+      env SIMPLE_BINARY="$compiler_cli" "$compiler_cli" check src/app/mcp
+    run_matrix_task lsp_check --verification-command-owner-receipt="$command_owner_receipt" \
+      env SIMPLE_BINARY="$compiler_cli" "$compiler_cli" check src/app/simple_lsp_mcp
+    if [ "$strategy" = full ]; then
+      run_matrix_task library_check --verification-command-owner-receipt="$command_owner_receipt" \
+        env SIMPLE_BINARY="$compiler_cli" "$compiler_cli" check src/lib
+    fi
+  else
+    record_unsupported_task compiler_check full-cli-artifact-not-built
+    record_unsupported_task mcp_check full-cli-artifact-not-built
+    record_unsupported_task lsp_check full-cli-artifact-not-built
+    if [ "$strategy" = full ]; then
+      record_unsupported_task library_check full-cli-artifact-not-built
+    fi
+  fi
+
+  if [ "$compiler_cli_ready" -eq 1 ] && [ "$test_runner_ready" -eq 1 ] && \
+     [ -x "$compiler_cli" ] && [ -x "$test_runner" ] && \
+     [ -n "$command_owner_receipt" ]; then
+    loader_oracle=test/01_unit/compiler/loader/module_loader_relocation_spec.spl
+    case "$(uname -s)" in
+      Darwin) loader_oracle=test/01_unit/compiler/loader/module_load_intent_spec.spl ;;
+    esac
+    run_matrix_task compiler_bootstrap_tests --verification-command-owner-receipt="$command_owner_receipt" \
+      --verification-require-test-json \
+      env SIMPLE_BINARY="$compiler_cli" SIMPLE_BIN="$compiler_cli" "$test_runner" \
+      test/01_unit/compiler/bootstrap --mode=interpreter --unstable \
+      --assert-ran --no-cache --no-db --no-session-daemon \
+      "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"} --json
+    if [ "$stage2_slim_profile" -ne 1 ]; then
+      run_matrix_task compiler_bootstrap_compile_tests --verification-command-owner-receipt="$command_owner_receipt" \
+        --verification-require-test-json \
+        env SIMPLE_BINARY="$compiler_cli" SIMPLE_BIN="$compiler_cli" "$test_runner" \
+        test/01_unit/compiler/bootstrap --mode=compile --unstable \
+        --assert-ran --no-cache --no-db --no-session-daemon \
+        "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"} --json
+    fi
+    # Keep the interpreter subsystem as an explicit inventory in both modes.
+    # The full compiler walk below remains independently terminalized per file.
+    run_matrix_task interpreter_interpreter_tests --verification-command-owner-receipt="$command_owner_receipt" \
+      --verification-require-test-json \
+      env SIMPLE_BINARY="$compiler_cli" SIMPLE_BIN="$compiler_cli" "$test_runner" \
+      test/01_unit/compiler/interpreter --mode=interpreter --unstable \
+      --assert-ran --no-cache --no-db --no-session-daemon \
+      "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"} --json
+    if [ "$stage2_slim_profile" -ne 1 ]; then
+      run_matrix_task interpreter_compile_tests --verification-command-owner-receipt="$command_owner_receipt" \
+        --verification-require-test-json \
+        env SIMPLE_BINARY="$compiler_cli" SIMPLE_BIN="$compiler_cli" "$test_runner" \
+        test/01_unit/compiler/interpreter --mode=compile --unstable \
+        --assert-ran --no-cache --no-db --no-session-daemon \
+        "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"} --json
+    fi
+    # The full compiler inventory below covers loader sources in interpreter
+    # mode. Keep one explicit loader behavior oracle in both execution modes so
+    # a phase cannot claim compiler/loader coverage from the bootstrap subset
+    # or from source discovery alone.
+    run_matrix_task loader_interpreter_tests --verification-command-owner-receipt="$command_owner_receipt" \
+      --verification-require-test-json \
+      env SIMPLE_BINARY="$compiler_cli" SIMPLE_BIN="$compiler_cli" "$test_runner" \
+      "$loader_oracle" --mode=interpreter --unstable \
+      --assert-ran --no-cache --no-db --no-session-daemon \
+      "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"} --json
+    if [ "$stage2_slim_profile" -ne 1 ]; then
+      run_matrix_task loader_compile_tests --verification-command-owner-receipt="$command_owner_receipt" \
+        --verification-require-test-json \
+        env SIMPLE_BINARY="$compiler_cli" SIMPLE_BIN="$compiler_cli" "$test_runner" \
+        "$loader_oracle" --mode=compile --unstable \
+        --assert-ran --no-cache --no-db --no-session-daemon \
+        "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"} --json
+      run_native_aot_suite compiler_bootstrap_native_aot_tests test/01_unit/compiler/bootstrap
+      run_native_aot_suite interpreter_native_aot_tests test/01_unit/compiler/interpreter
+      run_native_aot_suite loader_native_aot_tests "$loader_oracle"
+    fi
+    if [ "$strategy" = full ] && ! run_compiler_unit_tests "$test_runner" "$command_owner_receipt"; then
+      matrix_failed=1
+    fi
+    if { [ "$phase" = stage3 ] || [ "$phase" = stage4 ]; } && [ "$strategy" = full ] && \
+       ! run_repository_full_tests "$test_runner" "$command_owner_receipt" "$mcp_server"; then
+      matrix_failed=1
+    fi
+    if { [ "$phase" = stage3 ] || [ "$phase" = stage4 ]; } && [ "$strategy" = full ]; then
+      if [ -f "$logs/repository_full_tests.results.tsv" ]; then
+        if ! run_phase3_expanded_tests "$test_runner" "$command_owner_receipt" "$mcp_server" \
+            "$logs/repository_full_tests.results.tsv"; then
+          matrix_failed=1
+        fi
+      else
+        record_unsupported_task phase3_expanded_tests repository-full-result-receipt-unavailable
+      fi
+    fi
+  else
+    if [ "$compiler_cli_ready" -ne 1 ]; then
+      test_owner_reason=full-cli-artifact-not-built
+    elif [ "$test_runner_ready" -ne 1 ]; then
+      test_owner_reason=test-runner-artifact-not-built
+    else
+      test_owner_reason=command-owner-receipt-not-built
+    fi
+    record_unsupported_task compiler_bootstrap_tests "$test_owner_reason"
+    if [ "$stage2_slim_profile" -ne 1 ]; then
+      record_unsupported_task compiler_bootstrap_compile_tests "$test_owner_reason"
+    fi
+    record_unsupported_task interpreter_interpreter_tests "$test_owner_reason"
+    if [ "$stage2_slim_profile" -ne 1 ]; then
+      record_unsupported_task interpreter_compile_tests "$test_owner_reason"
+    fi
+    record_unsupported_task loader_interpreter_tests "$test_owner_reason"
+    if [ "$stage2_slim_profile" -ne 1 ]; then
+      record_unsupported_task loader_compile_tests "$test_owner_reason"
+      record_unsupported_task compiler_bootstrap_native_aot_tests "$test_owner_reason"
+      record_unsupported_task interpreter_native_aot_tests "$test_owner_reason"
+      record_unsupported_task loader_native_aot_tests "$test_owner_reason"
+    fi
+    if [ "$strategy" = full ]; then
+      record_unsupported_task compiler_unit_tests "$test_owner_reason"
+      if [ "$phase" = stage3 ] || [ "$phase" = stage4 ]; then
+        record_unsupported_task repository_full_tests "$test_owner_reason"
+        record_unsupported_task phase3_expanded_tests "$test_owner_reason"
+      fi
+    fi
+  fi
+fi
+
+if [ "$phase" = stage1 ]; then
+  # The admitted seed stamp binds source/tool/target inputs in addition to the
+  # executable hash. Never reuse the other entry's mutable native-build cache.
+  service_mcp_cache=$(bootstrap_phase_service_cache "$cache/tool_builds" "$phase" "$snapshot_sha" "$p1a_stamp_sha" mcp) || die "cannot isolate Phase1 MCP cache"
+  service_lsp_cache=$(bootstrap_phase_service_cache "$cache/tool_builds" "$phase" "$snapshot_sha" "$p1a_stamp_sha" lsp) || die "cannot isolate Phase1 LSP cache"
+  run_matrix_task mcp_build --verification-expect-executable="$outputs/simple_mcp_server" \
+    "$compiler_snapshot" native-build \
+    --source src/compiler --source src/app --source src/lib --entry-closure \
+    --entry src/app/mcp/main.spl --threads 1 --cache-dir "$service_mcp_cache" \
+    --output "$outputs/simple_mcp_server"
+  mcp_build_ready=$matrix_task_passed
+  run_matrix_task lsp_build --verification-expect-executable="$outputs/simple_lsp_mcp_server" \
+    "$compiler_snapshot" native-build \
+    --source src/compiler --source src/app --source src/lib --entry-closure \
+    --entry src/app/simple_lsp_mcp/main.spl --threads 1 --cache-dir "$service_lsp_cache" \
+    --output "$outputs/simple_lsp_mcp_server"
+  lsp_build_ready=$matrix_task_passed
+else
+  # Non-Stage1 service builds are scheduled before the source/test matrix so
+  # an MCP spec never observes an ambient wrapper.
+  :
+fi
+
+if [ "$stage2_slim_profile" -eq 1 ]; then
+  : # slim stage-2 profile: the MCP behavior integration test needs the
+    # skipped MCP build; skip entirely (no task row).
+elif [ "$phase" != stage1 ] && [ "${compiler_cli_ready:-0}" -eq 1 ] && \
+   [ "${test_runner_ready:-0}" -eq 1 ] && [ "${mcp_build_ready:-0}" -eq 1 ] && \
+   [ -x "$compiler_cli" ] && [ -x "$test_runner" ] && [ -x "$mcp_server" ] && \
+   [ -n "${command_owner_receipt:-}" ]; then
+  if [ "$phase" = stage4 ]; then
+    if [ -n "$stage4_tooling_receipt" ]; then
+      run_matrix_task mcp_behavior --verification-command-owner-receipt="$command_owner_receipt" \
+        --verification-stage4-tooling-receipt="$stage4_tooling_receipt" \
+        env SIMPLE_LIB=src SIMPLE_BINARY="$compiler_cli" \
+        SIMPLE_MCP_TEST_BINARY="$mcp_server" "$test_runner" \
+        test/02_integration/app/mcp_stdio_integration_spec.spl --mode=interpreter --unstable \
+        --assert-ran --no-cache --no-db --no-session-daemon \
+        "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"}
+      run_matrix_task mcp_behavior_compile --verification-command-owner-receipt="$command_owner_receipt" \
+        --verification-stage4-tooling-receipt="$stage4_tooling_receipt" \
+        env SIMPLE_LIB=src SIMPLE_BINARY="$compiler_cli" \
+        SIMPLE_MCP_TEST_BINARY="$mcp_server" "$test_runner" \
+        test/02_integration/app/mcp_stdio_integration_spec.spl --mode=compile --unstable \
+        --assert-ran --no-cache --no-db --no-session-daemon \
+        "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"}
+    else
+      record_unsupported_task mcp_behavior stage4-tooling-owners-not-built
+      record_unsupported_task mcp_behavior_compile stage4-tooling-owners-not-built
+    fi
+  else
+    run_matrix_task mcp_behavior --verification-command-owner-receipt="$command_owner_receipt" \
+      env SIMPLE_LIB=src SIMPLE_BINARY="$compiler_cli" \
+      SIMPLE_MCP_TEST_BINARY="$mcp_server" "$test_runner" \
+      test/02_integration/app/mcp_stdio_integration_spec.spl --mode=interpreter --unstable \
+      --assert-ran --no-cache --no-db --no-session-daemon \
+      "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"}
+    run_matrix_task mcp_behavior_compile --verification-command-owner-receipt="$command_owner_receipt" \
+      env SIMPLE_LIB=src SIMPLE_BINARY="$compiler_cli" \
+      SIMPLE_MCP_TEST_BINARY="$mcp_server" "$test_runner" \
+      test/02_integration/app/mcp_stdio_integration_spec.spl --mode=compile --unstable \
+      --assert-ran --no-cache --no-db --no-session-daemon \
+      "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"}
+  fi
+else
+  if [ "${compiler_cli_ready:-0}" -ne 1 ]; then
+    behavior_owner_reason=full-cli-artifact-not-built
+  elif [ "${test_runner_ready:-0}" -ne 1 ]; then
+    behavior_owner_reason=test-runner-artifact-not-built
+  elif [ "${mcp_build_ready:-0}" -ne 1 ]; then
+    behavior_owner_reason=mcp-server-artifact-not-built
+  else
+    behavior_owner_reason=command-owner-receipt-not-built
+  fi
+  record_unsupported_task mcp_behavior "$behavior_owner_reason"
+  record_unsupported_task mcp_behavior_compile "$behavior_owner_reason"
+fi
+
+if [ "$stage2_slim_profile" -ne 1 ]; then
+  for tool in simple_mcp_server simple_lsp_mcp_server; do
+    tool_ready=0
+    case "$tool" in
+      simple_mcp_server) tool_path=$mcp_server tool_ready=${mcp_build_ready:-0} ;;
+      simple_lsp_mcp_server) tool_path=$lsp_server tool_ready=${lsp_build_ready:-0} ;;
+    esac
+    if [ "$tool_ready" -eq 1 ] && [ -x "$tool_path" ]; then
+      if [ "$phase" = stage4 ]; then
+        if [ -n "$stage4_tooling_receipt" ]; then
+          run_matrix_task "${tool}_help" \
+            --verification-stage4-tooling-receipt="$stage4_tooling_receipt" "$tool_path" --help
+        else
+          record_unsupported_task "${tool}_help" stage4-tooling-owners-not-built
+        fi
+      else
+        run_matrix_task "${tool}_help" "$tool_path" --help
+      fi
+    else
+      printf 'task=%s_help|result=BLOCKED|status=not-built|elapsed_seconds=0|log=-\n' \
+        "$tool" >>"$summary" || die "cannot append verification summary"
+    fi
+  done
+fi
+
+# Self-check the slim stage-2 profile's own guarantee instead of resting it
+# solely on a caller's awk gate (bootstrap-from-scratch.sh's stage2-tests
+# summary validator makes the same check today, but a verifier that can only
+# be trusted correctly by ONE caller is not actually trustworthy). These are
+# the five rows the slim profile exists to produce: proof that a compiler
+# test binary was built (compiler_cli_build, test_runner_build) AND used
+# (compiler_bootstrap_tests, interpreter_interpreter_tests,
+# loader_interpreter_tests). A summary missing any of them, or carrying one
+# that is not exactly PASS, checked nothing and must not report PASS.
+if [ "$stage2_slim_profile" -eq 1 ]; then
+  for stage2_slim_required_task in compiler_cli_build test_runner_build \
+      compiler_bootstrap_tests interpreter_interpreter_tests loader_interpreter_tests; do
+    if ! grep -q "^task=${stage2_slim_required_task}|result=PASS|" "$summary"; then
+      printf 'bootstrap-phase-verification: slim stage-2 profile is missing a required PASS row for %s\n' \
+        "$stage2_slim_required_task" >&2
+      matrix_failed=1
+    fi
+  done
+fi
+
+summary_read_status=0
+failures=$(grep -cE 'result=(FAIL|CRASH|TIMEOUT|BLOCKED|UNSUPPORTED|SKIPPED)' "$summary") || summary_read_status=$?
+[ "$summary_read_status" -le 1 ] || die "cannot read verification summary"
+echo "terminal_failures=$failures" >>"$summary" || die "cannot append verification summary"
+echo "unsupported_tasks=$matrix_unsupported" >>"$summary" || die "cannot append verification summary"
+# A rewritten/truncated evidence file cannot erase failures already observed
+# by this process. Keep unsupported state separate from execution failures,
+# so independent supported tasks still produce their normal evidence.
+if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+  stage2_slim_verify_kernel_rows "$summary" "$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE" "$BOOTSTRAP_STAGE2_SLIM_KERNEL_ID" || matrix_failed=1
+fi
+if [ "$failures" -eq 0 ] && [ "$matrix_failed" -eq 0 ] && [ "$matrix_unsupported" -eq 0 ]; then
+  echo "overall=$verification_success_result" >>"$summary" || die "cannot append verification summary"
+  exit 0
+fi
+echo "overall=FAIL" >>"$summary" || die "cannot append verification summary"
+exit 1

@@ -1,0 +1,284 @@
+"""Pure curated GitHub issue projection adapter & reconciliation planner (plan §10).
+
+Strictly disabled by default (`GitHubPublishModeV1.Disabled`). Never auto-publishes
+raw runtime incidents, blocks unverified Closed transitions lacking a regression
+test ID, holds uncertain in-flight outbox entries to avoid duplicate issues,
+and masks all summary/frame/evidence text through secret_mask_v1 before
+constructing any issue draft. Zero host I/O, HTTP, or FFI.
+"""
+
+use std.common.redaction.secret_mask_v1.{RedactRawText, secret_mask_v1}
+use std.common.incident.model_v1.{
+    FingerprintV1, IncidentComponentV1, IncidentSeverity,
+    incident_severity_to_text
+}
+use std.common.incident.outbox_v1.{OutboxStatusV1}
+
+pub enum GitHubPublishModeV1:
+    Disabled
+    DryRun
+    AuthorizedPrivate
+    AuthorizedHumanApproved
+
+pub struct GitHubRepoSlugV1:
+    value: text
+
+pub struct GitHubIssueNumberV1:
+    value: i64
+
+pub enum GitHubTargetStateV1:
+    Open
+    Investigating
+    Confirmed
+    Fixed
+    VerifiedClosed
+    Wontfix
+
+pub enum GitHubOutboxUncertaintyV1:
+    Clear
+    Uncertain
+
+pub struct GitHubPolicyV1:
+    mode: GitHubPublishModeV1
+    repo: GitHubRepoSlugV1
+    label_prefix: text
+
+pub struct GitHubIssueRefV1:
+    repo: GitHubRepoSlugV1
+    issue_number: GitHubIssueNumberV1
+    url: text
+
+pub struct GitHubPublicationInputV1:
+    bug_id: text
+    fingerprint: FingerprintV1
+    title: text
+    summary: text
+    component: IncidentComponentV1
+    severity: IncidentSeverity
+    target_state: GitHubTargetStateV1
+    regression_test_id: text
+    normalized_frames: [text]
+    evidence_lines: [text]
+    existing_issue: GitHubIssueRefV1?
+    outbox_uncertainty: GitHubOutboxUncertaintyV1
+    outbox_status: OutboxStatusV1?
+    reconcile_note: text
+
+pub struct GitHubIssueDraftV1:
+    repo: GitHubRepoSlugV1
+    title: text
+    body: text
+    labels: [text]
+    target_state: GitHubTargetStateV1
+    idempotency_key: text
+
+pub enum GitHubReconcileActionV1:
+    BlockedPolicy(reason: text)
+    DryRunPreview(draft: GitHubIssueDraftV1)
+    CreateNew(draft: GitHubIssueDraftV1, idempotency_key: text)
+    LinkExisting(issue: GitHubIssueRefV1, note: text)
+    UpdateTransition(issue: GitHubIssueRefV1, draft: GitHubIssueDraftV1)
+    HoldUncertain(reason: text)
+
+const _MAX_DRAFT_LIST_ITEMS: i64 = 16
+
+pub fn github_target_state_to_text(state: GitHubTargetStateV1) -> text:
+    match state:
+        case GitHubTargetStateV1.Open: "open"
+        case GitHubTargetStateV1.Investigating: "investigating"
+        case GitHubTargetStateV1.Confirmed: "confirmed"
+        case GitHubTargetStateV1.Fixed: "fixed"
+        case GitHubTargetStateV1.VerifiedClosed: "closed"
+        case GitHubTargetStateV1.Wontfix: "wontfix"
+
+pub fn github_target_state_parse(raw: text) -> GitHubTargetStateV1?:
+    val low = raw.trim().lower()
+    if low == "open":
+        return Some(GitHubTargetStateV1.Open)
+    if low == "investigating" or low == "fixing":
+        return Some(GitHubTargetStateV1.Investigating)
+    if low == "confirmed":
+        return Some(GitHubTargetStateV1.Confirmed)
+    if low == "fixed":
+        return Some(GitHubTargetStateV1.Fixed)
+    if low == "closed" or low == "verified_closed" or low == "verified-fixed":
+        return Some(GitHubTargetStateV1.VerifiedClosed)
+    if low == "wontfix":
+        return Some(GitHubTargetStateV1.Wontfix)
+    None
+
+pub fn github_default_policy_v1(repo: text) -> GitHubPolicyV1:
+    GitHubPolicyV1(
+        mode: GitHubPublishModeV1.Disabled,
+        repo: GitHubRepoSlugV1(value: repo),
+        label_prefix: "simple-incident"
+    )
+
+pub fn github_idempotency_key_v1(repo: GitHubRepoSlugV1, bug_id: text) -> text:
+    "gh:" + repo.value + ":" + bug_id
+
+fn _is_valid_repo_slug(slug: text) -> bool:
+    if slug == "" or slug.byte_len() > 200:
+        return false
+    if slug.contains("..") or slug.contains("\0") or slug.contains(" ") or slug.contains("\t") or slug.contains("\n") or slug.contains("\r"):
+        return false
+    val parts = slug.split("/")
+    if parts.len() != 2:
+        return false
+    val owner = parts[0]
+    val name = parts[1]
+    if owner == "" or name == "":
+        return false
+    val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+    for seg in [owner, name]:
+        if seg == "." or seg == "..":
+            return false
+        for ch in seg.chars():
+            if not allowed.contains(ch):
+                return false
+    true
+
+fn _is_safe_id_token(value: text) -> bool:
+    val trimmed = value.trim()
+    if trimmed == "" or trimmed != value or trimmed.byte_len() > 256:
+        return false
+    val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:/-"
+    for ch in trimmed.chars():
+        if not allowed.contains(ch):
+            return false
+    true
+
+fn _mask(text_val: text) -> text:
+    secret_mask_v1(RedactRawText(body: text_val)).body
+
+fn _build_draft(policy: GitHubPolicyV1, input: GitHubPublicationInputV1, idempotency_key: text) -> GitHubIssueDraftV1:
+    val safe_bug_id = _mask(input.bug_id)
+    val safe_fp = _mask(input.fingerprint.value)
+    val safe_comp = _mask(input.component.value)
+    val clean_title = _mask(input.title.trim())
+    val title_final = if clean_title != "": clean_title else: "[{incident_severity_to_text(input.severity)}] {safe_bug_id}: {safe_comp}"
+    val clean_summary = _mask(input.summary.trim())
+    val state_label = github_target_state_to_text(input.target_state)
+    val sev_label = incident_severity_to_text(input.severity)
+    val raw_prefix = _mask(policy.label_prefix.trim())
+    val prefix = if raw_prefix != "": raw_prefix else: "simple-incident"
+
+    var lines: [text] = [
+        "<!-- simple-bug-id:{safe_bug_id} -->",
+        "<!-- simple-fp:{safe_fp} -->",
+        "<!-- simple-idempotency-key:{_mask(idempotency_key)} -->",
+        "",
+        "## Curated Incident Summary",
+        "- Bug ID: `{safe_bug_id}`",
+        "- Fingerprint: `{safe_fp}`",
+        "- Component: `{safe_comp}`",
+        "- Severity: `{sev_label}`",
+        "- State: `{state_label}`"
+    ]
+    if input.regression_test_id.trim() != "":
+        lines.push("- Regression Test: `{_mask(input.regression_test_id.trim())}`")
+    if clean_summary != "":
+        lines.push("")
+        lines.push(clean_summary)
+
+    if input.normalized_frames.len() > 0:
+        lines.push("")
+        lines.push("### Normalized Frames")
+        var idx = 0
+        for frame in input.normalized_frames:
+            if idx >= _MAX_DRAFT_LIST_ITEMS:
+                break
+            val masked_frame = _mask(frame.trim())
+            if masked_frame != "":
+                lines.push("- `{masked_frame}`")
+                idx = idx + 1
+
+    if input.evidence_lines.len() > 0:
+        lines.push("")
+        lines.push("### Curated Evidence")
+        var idx = 0
+        for ev in input.evidence_lines:
+            if idx >= _MAX_DRAFT_LIST_ITEMS:
+                break
+            val masked_ev = _mask(ev.trim())
+            if masked_ev != "":
+                lines.push("- {masked_ev}")
+                idx = idx + 1
+
+    val labels: [text] = [
+        prefix,
+        "severity:{sev_label}",
+        "state:{state_label}"
+    ]
+    GitHubIssueDraftV1(
+        repo: policy.repo,
+        title: title_final,
+        body: lines.join("\n") + "\n",
+        labels: labels,
+        target_state: input.target_state,
+        idempotency_key: idempotency_key
+    )
+
+pub fn github_plan_publication_v1(
+    policy: GitHubPolicyV1,
+    input: GitHubPublicationInputV1
+) -> GitHubReconcileActionV1:
+    """Plan a curated GitHub issue create/link/transition action without host I/O."""
+    if policy.mode == GitHubPublishModeV1.Disabled:
+        return GitHubReconcileActionV1.BlockedPolicy(reason: "github publication is disabled by default policy")
+    if not _is_valid_repo_slug(policy.repo.value):
+        return GitHubReconcileActionV1.BlockedPolicy(reason: "invalid github repo slug '{policy.repo.value}'")
+    if not _is_safe_id_token(input.bug_id):
+        return GitHubReconcileActionV1.BlockedPolicy(reason: "missing or invalid bug_id for github publication")
+    if not _is_safe_id_token(input.fingerprint.value):
+        return GitHubReconcileActionV1.BlockedPolicy(reason: "missing or invalid fingerprint for github publication")
+
+    val uncertain_status = match input.outbox_status:
+        case Some(st): st == OutboxStatusV1.InFlightUncertain
+        case None: false
+    if input.outbox_uncertainty == GitHubOutboxUncertaintyV1.Uncertain or uncertain_status:
+        return GitHubReconcileActionV1.HoldUncertain(
+            reason: "outbox entry is in_flight_uncertain; reconcile existing issue before retrying"
+        )
+
+    val acked_without_issue = match input.outbox_status:
+        case Some(st): st == OutboxStatusV1.Acked and not input.existing_issue.?
+        case None: false
+    if acked_without_issue:
+        return GitHubReconcileActionV1.HoldUncertain(
+            reason: "outbox entry is acked without an existing_issue ref; reconcile existing issue before creating"
+        )
+
+    if val Some(issue) = input.existing_issue:
+        if issue.issue_number.value <= 0 or issue.repo.value != policy.repo.value:
+            return GitHubReconcileActionV1.BlockedPolicy(
+                reason: "existing issue ref does not match policy repo '{policy.repo.value}' or has non-positive issue number"
+            )
+
+    if input.target_state == GitHubTargetStateV1.VerifiedClosed and input.regression_test_id.trim() == "":
+        return GitHubReconcileActionV1.BlockedPolicy(
+            reason: "verified-fixed/Closed github transition requires non-empty regression_test_id"
+        )
+
+    val idempotency_key = github_idempotency_key_v1(policy.repo, input.bug_id)
+    val draft = _build_draft(policy, input, idempotency_key)
+
+    if policy.mode == GitHubPublishModeV1.DryRun:
+        return GitHubReconcileActionV1.DryRunPreview(draft: draft)
+
+    match input.existing_issue:
+        case Some(issue):
+            if input.target_state == GitHubTargetStateV1.Open:
+                val clean_note = _mask(input.reconcile_note.trim())
+                val note = if clean_note != "": clean_note else: "Linked occurrence to {_mask(input.bug_id)} ({_mask(input.fingerprint.value)})"
+                return GitHubReconcileActionV1.LinkExisting(issue: issue, note: note)
+            GitHubReconcileActionV1.UpdateTransition(issue: issue, draft: draft)
+        case None:
+            GitHubReconcileActionV1.CreateNew(draft: draft, idempotency_key: idempotency_key)
+
+export GitHubPublishModeV1, GitHubRepoSlugV1, GitHubIssueNumberV1
+export GitHubTargetStateV1, GitHubOutboxUncertaintyV1
+export GitHubPolicyV1, GitHubIssueRefV1, GitHubPublicationInputV1
+export GitHubIssueDraftV1, GitHubReconcileActionV1
+export github_target_state_to_text, github_target_state_parse
+export github_default_policy_v1, github_idempotency_key_v1, github_plan_publication_v1

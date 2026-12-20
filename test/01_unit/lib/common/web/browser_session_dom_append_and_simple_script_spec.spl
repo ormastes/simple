@@ -1,0 +1,57 @@
+"""
+## Purpose and audience
+Regression specs for BrowserSession same-document DOM append/remove and
+SimpleScript/JS interoperability (#695, #696, #714).
+"""
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom.{be_dom_find_by_id}
+use std.js.types.js_types.{JsValue}
+
+fn _js_str(v: JsValue) -> text:
+    match v:
+        JsValue.String(s): s
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Null: "null"
+        JsValue.Undefined: "undefined"
+        _: "[other]"
+
+describe "BrowserSession same-document DOM append and SimpleScript retention":
+    it "appends and removes a child under body and preserves SimpleScript across JS and SS mutations":
+        var session = BrowserSession.new()
+
+        # #714: JS appendChild / remove directly under document.body across turns
+        session.open_html("https://fx.test/tooltip.html", r"<span id='tip'>hover me</span>").unwrap()
+        val r_setup = session.eval_script(r"var tip = document.getElementById('tip'); tip.addEventListener('mouseenter', function () { var d = document.createElement('div'); d.id = 'tt'; d.textContent = 'Tooltip'; document.body.appendChild(d); }); tip.addEventListener('mouseleave', function () { var d = document.getElementById('tt'); if (d) { d.remove(); } }); 'set'")
+        expect(r_setup.is_ok()).to_equal(true)
+        val r_show = session.eval_script(r"tip.dispatchEvent(new MouseEvent('mouseenter')); document.getElementById('tt').textContent")
+        expect(_js_str(r_show.unwrap())).to_equal("Tooltip")
+        expect(be_dom_find_by_id(session.current_dom, "tt").is_some()).to_equal(true)
+        val r_hide = session.eval_script(r"var shown = document.getElementById('tt').textContent; tip.dispatchEvent(new MouseEvent('mouseleave')); [shown, document.getElementById('tt') === null].join(',')")
+        expect(_js_str(r_hide.unwrap())).to_equal("Tooltip,true")
+        expect(be_dom_find_by_id(session.current_dom, "tt").is_none()).to_equal(true)
+
+        # #695: SimpleScript listener survives structural DOM mutation across multiple clicks
+        val html695 = "<html><body><button id='btn'>Add</button><div id='list'></div><script type='text/simple'>\nvar count = 0\nval btn = document.getElementById(\"btn\")\nval list = document.getElementById(\"list\")\nbtn.addEventListener(\"click\", fn(ev):\n    count = count + 1\n    val item = document.createElement(\"span\")\n    item.id = \"item-\" + str(count)\n    item.textContent = \"item\" + str(count)\n    list.appendChild(item)\n)\n</script></body></html>"
+        session.open_html("https://fx.test/ss695.html", html695).unwrap()
+        val b1 = be_dom_find_by_id(session.current_dom, "btn").unwrap()
+        session.dispatch_dom_event_route(DomNodeRoute(generation: session.document_generation(), node_id: b1.node_id), "click", true, true).unwrap()
+        expect(be_dom_find_by_id(session.current_dom, "item-1").is_some()).to_equal(true)
+        val b2 = be_dom_find_by_id(session.current_dom, "btn").unwrap()
+        session.dispatch_dom_event_route(DomNodeRoute(generation: session.document_generation(), node_id: b2.node_id), "click", true, true).unwrap()
+        expect(be_dom_find_by_id(session.current_dom, "item-2").is_some()).to_equal(true)
+
+        # #696: JS eval_script appendChild followed by SimpleScript appendChild on click retains both nodes
+        val html696 = "<html><body><button id='btn'>Add</button><div id='list'></div><script type='text/simple'>\nval btn = document.getElementById(\"btn\")\nval list = document.getElementById(\"list\")\nbtn.addEventListener(\"click\", fn(ev):\n    val item = document.createElement(\"span\")\n    item.id = \"ss-node\"\n    item.textContent = \"from-ss\"\n    list.appendChild(item)\n)\n</script></body></html>"
+        session.open_html("https://fx.test/ss696.html", html696).unwrap()
+        val js_res = session.eval_script("var jsEl = document.createElement('p'); jsEl.id = 'js-node'; jsEl.textContent = 'from-js'; document.body.appendChild(jsEl); 'ok'")
+        expect(js_res.is_ok()).to_equal(true)
+        expect(be_dom_find_by_id(session.current_dom, "js-node").is_some()).to_equal(true)
+        val b3 = be_dom_find_by_id(session.current_dom, "btn").unwrap()
+        session.dispatch_dom_event_route(DomNodeRoute(generation: session.document_generation(), node_id: b3.node_id), "click", true, true).unwrap()
+        expect(be_dom_find_by_id(session.current_dom, "js-node").is_some()).to_equal(true)
+        expect(be_dom_find_by_id(session.current_dom, "ss-node").is_some()).to_equal(true)

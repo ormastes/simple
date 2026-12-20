@@ -1,0 +1,32 @@
+# Reproducer and prevention: typed v2 conflict objects were silently lost
+# because `scv init` never creates objects/conflicts_v2 and atomic_write does
+# not create parent directories.
+use std.spec.{describe, it, expect}
+use app.io.mod (file_exists, file_read, file_write, dir_create)
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use compiler.driver.scv.core.{scv_object_path}
+use compiler.driver.scv.conflict_v2.{scv_conflict_v2_payload, scv_conflict_v2_write}
+
+describe "scv conflict v2 store":
+    it "persists into a repository that has no conflicts_v2 directory":
+        val base = get_temp_dir().replace("\\", "/")
+        val root = "{base}/scv-cfv2-store-{current_time_ms()}"
+        expect(dir_create("{root}/.scv/objects", true)).to_equal(true)
+        val payload = scv_conflict_v2_payload("a.txt", "content_overlap", "", "b", "l", "r", "line", "diag")
+        val id = scv_conflict_v2_write(root, payload)
+        val path = scv_object_path(root, "conflicts_v2", id)
+        expect(file_exists(path)).to_equal(true)
+        expect(file_read(path)).to_equal(payload)
+        val _ = dir_remove_all(root)
+
+    it "reports no id when the object cannot be stored":
+        val base = get_temp_dir().replace("\\", "/")
+        val root = "{base}/scv-cfv2-blocked-{current_time_ms()}"
+        expect(dir_create("{root}/.scv", true)).to_equal(true)
+        # A regular file where the objects directory belongs blocks the write.
+        expect(file_write("{root}/.scv/objects", "x")).to_equal(true)
+        val payload = scv_conflict_v2_payload("a.txt", "content_overlap", "", "b", "l", "r", "line", "diag")
+        expect(scv_conflict_v2_write(root, payload)).to_equal("")
+        val _ = dir_remove_all(root)

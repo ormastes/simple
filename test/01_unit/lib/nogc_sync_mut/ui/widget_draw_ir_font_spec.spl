@@ -1,0 +1,87 @@
+# @cover src/lib/common/ui/widget_draw_ir.spl 60%
+# @cover src/lib/nogc_sync_mut/ui/widget_draw_ir_font.spl 90%
+# Unit spec for core-pure DrawIR fallback vs DI/host-resolved font metrics.
+
+use std.spec.*
+use common.ui.builder.{column, label}
+use common.ui.draw_ir.{
+    DRAW_IR_COMMAND_TEXT,
+    DrawIrCommand,
+    DrawIrComposition,
+    draw_ir_empty_glyph_run_payload
+}
+use common.ui.widget_draw_ir.{
+    WidgetTextMetrics,
+    widget_tree_to_draw_ir_cpu,
+    widget_tree_to_draw_ir_cpu_with_metrics
+}
+use nogc_sync_mut.ui.widget_draw_ir_font.{
+    widget_resolve_font_metrics,
+    widget_tree_to_draw_ir_cpu_font
+}
+
+fn _first_text_command(comp: DrawIrComposition) -> DrawIrCommand?:
+    for batch in comp.batches:
+        for cmd in batch.commands:
+            if cmd.kind == DRAW_IR_COMMAND_TEXT:
+                return Some(cmd)
+    nil
+
+fn _style_val(cmd: DrawIrCommand, key: text) -> text:
+    for prop in cmd.computed_style:
+        if prop.key == key:
+            return prop.value
+    ""
+
+fn _custom_metrics(_family: text, content: text, font_size: i32, _language: text) -> WidgetTextMetrics:
+    var advances: [i32] = []
+    var i = 0
+    while i < content.len():
+        advances.push(9)
+        i = i + 1
+    WidgetTextMetrics(
+        valid: content != "",
+        family: "custom-di-mono",
+        identity: "custom-di-id",
+        advances: advances,
+        width: (content.len() as i32) * 9,
+        line_height: font_size,
+        shaping_required: false,
+        glyph_run: draw_ir_empty_glyph_run_payload()
+    )
+
+describe "widget_draw_ir core purity and font DI":
+
+    it "uses pure bitmap-5x7 fallback in core widget_tree_to_draw_ir_cpu":
+        val root = column("c-root", [label("c-lbl", "Hello")])
+        val comp = widget_tree_to_draw_ir_cpu(root, 160, 48)
+        match _first_text_command(comp):
+            case None:
+                expect(false).to_equal(true)
+            case Some(cmd):
+                expect(_style_val(cmd, "font-identity")).to_equal("bitmap-5x7")
+                expect(cmd.advance_widths.len()).to_equal(5)
+                expect(cmd.glyph_run.valid).to_equal(true)
+
+    it "propagates injected resolver metrics through widget_tree_to_draw_ir_cpu_with_metrics":
+        val root = column("di-root", [label("di-lbl", "ABC")])
+        val comp = widget_tree_to_draw_ir_cpu_with_metrics(root, 160, 48, _custom_metrics)
+        match _first_text_command(comp):
+            case None:
+                expect(false).to_equal(true)
+            case Some(cmd):
+                expect(_style_val(cmd, "font-identity")).to_equal("custom-di-id")
+                expect(_style_val(cmd, "font-family")).to_equal("custom-di-mono")
+                expect(cmd.width).to_equal(27)
+                expect(cmd.glyph_run.valid).to_equal(true)
+
+    it "resolves real sha256 font identity through host widget_tree_to_draw_ir_cpu_font":
+        val root = column("h-root", [label("h-lbl", "Hello")])
+        val comp = widget_tree_to_draw_ir_cpu_font(root, 160, 48)
+        match _first_text_command(comp):
+            case None:
+                expect(false).to_equal(true)
+            case Some(cmd):
+                expect(_style_val(cmd, "font-identity")).to_start_with("sha256=")
+                expect(cmd.advance_widths.len()).to_equal(5)
+                expect(cmd.glyph_run.valid).to_equal(true)

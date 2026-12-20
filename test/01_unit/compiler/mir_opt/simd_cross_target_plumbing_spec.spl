@@ -1,0 +1,157 @@
+# @req REQ-W7-SIMD-PLUMBING
+# @tag: unit, compiler, mir, mir_opt
+"""
+Zero-overhead @simd tag plumbing from HIR -> MIR -> portable MIR codec -> cross-target auto-vectorize resolution.
+"""
+
+use std.spec.*
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_instruction_graph.{MirFunction}
+use compiler.mir.portable_mir_function_codec_v1.{portable_mir_function_encode_v1, portable_mir_function_decode_v1}
+use compiler.types.simd_capabilities.{SimdFeatureSet, _simd_features_none}
+use compiler.mir_opt.auto_vectorize_target.{auto_vectorize_level_for_target, AUTO_VECTORIZE_BASELINE_LEVEL}
+use std.common.sdn.value.{SdnValue}
+
+fn lower_to_mir(src: text) -> MirModule:
+    val filename = "simd_cross_target_plumbing_spec_fixture.spl"
+    val ast = parse_full_frontend(src, filename, "simd_cross_target_plumbing_spec_fixture", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.lower_module(hir)
+
+fn find_mir_fn(mir: MirModule, name: text) -> Option<MirFunction>:
+    for function in mir.functions.values():
+        if function.name == name or function.name.ends_with("." + name):
+            return Some(function)
+    None
+
+fn rvv_features() -> SimdFeatureSet:
+    SimdFeatureSet(.._simd_features_none(), has_v: true, vlen: 128)
+
+fn sve_features() -> SimdFeatureSet:
+    SimdFeatureSet(.._simd_features_none(), has_neon: true, has_sve: true, sve_vector_length: 256)
+
+fn apple_m_features() -> SimdFeatureSet:
+    SimdFeatureSet(.._simd_features_none(), has_neon: true, has_sve: true, is_apple_m: true)
+
+fn avx512_features() -> SimdFeatureSet:
+    SimdFeatureSet(
+        .._simd_features_none(),
+        has_sse42: true,
+        has_avx: true,
+        has_avx2: true,
+        has_avx512f: true,
+        has_avx512bw: true,
+        has_avx512vl: true,
+        has_osxsave: true,
+        xcr0_xmm_ymm: true,
+        xcr0_opmask_zmm: true
+    )
+
+fn avx2_features() -> SimdFeatureSet:
+    SimdFeatureSet(.._simd_features_none(), has_sse42: true, has_avx: true, has_avx2: true, has_osxsave: true, xcr0_xmm_ymm: true)
+
+fn sse42_features() -> SimdFeatureSet:
+    SimdFeatureSet(.._simd_features_none(), has_sse2: true, has_sse42: true)
+
+describe "HIR -> MIR @simd tag plumbing and codec round-trip":
+    it "plumbs @simd, @simd(enable), @simd(disable), and @simd(enable, prefer_scalable) onto MirFunction":
+        step("Lower functions with all @simd variants and a plain control function")
+        val src = "@simd\nfn bare_simd(n: i64) -> i64:\n    n\n@simd(enable)\nfn enable_simd(n: i64) -> i64:\n    n\n@simd(disable)\nfn disable_simd(n: i64) -> i64:\n    n\n@simd(enable, prefer_scalable)\nfn scalable_simd(n: i64) -> i64:\n    n\nfn plain_fn(n: i64) -> i64:\n    n\n"
+        val mir = lower_to_mir(src)
+
+        val f_bare = find_mir_fn(mir, "bare_simd").unwrap()
+        expect(f_bare.simd_enable).to_equal(true)
+        expect(f_bare.simd_prefer_scalable).to_equal(false)
+        expect(f_bare.simd_disabled).to_equal(false)
+
+        val f_enable = find_mir_fn(mir, "enable_simd").unwrap()
+        expect(f_enable.simd_enable).to_equal(true)
+        expect(f_enable.simd_prefer_scalable).to_equal(false)
+        expect(f_enable.simd_disabled).to_equal(false)
+
+        val f_disable = find_mir_fn(mir, "disable_simd").unwrap()
+        expect(f_disable.simd_enable).to_equal(false)
+        expect(f_disable.simd_prefer_scalable).to_equal(false)
+        expect(f_disable.simd_disabled).to_equal(true)
+
+        val f_scalable = find_mir_fn(mir, "scalable_simd").unwrap()
+        expect(f_scalable.simd_enable).to_equal(true)
+        expect(f_scalable.simd_prefer_scalable).to_equal(true)
+        expect(f_scalable.simd_disabled).to_equal(false)
+
+        val f_plain = find_mir_fn(mir, "plain_fn").unwrap()
+        expect(f_plain.simd_enable).to_equal(false)
+        expect(f_plain.simd_prefer_scalable).to_equal(false)
+        expect(f_plain.simd_disabled).to_equal(false)
+
+    it "preserves simd_enable, simd_prefer_scalable, and simd_disabled across MirFunction.with_blocks and portable MIR codec":
+        step("Round-trip MirFunction through with_blocks and portable_mir_function_encode/decode_v1")
+        val src = "@simd(enable, prefer_scalable)\nfn scalable_fn(x: i64) -> i64:\n    x\n@simd(disable)\nfn disabled_fn(x: i64) -> i64:\n    x\n"
+        val mir = lower_to_mir(src)
+        val f_sc = find_mir_fn(mir, "scalable_fn").unwrap()
+        val f_sc_blocks = MirFunction.with_blocks(f_sc, f_sc.blocks)
+        expect(f_sc_blocks.simd_enable).to_equal(true)
+        expect(f_sc_blocks.simd_prefer_scalable).to_equal(true)
+        expect(f_sc_blocks.simd_disabled).to_equal(false)
+
+        val encoded = portable_mir_function_encode_v1(f_sc_blocks).unwrap()
+        val decoded = portable_mir_function_decode_v1(encoded).unwrap()
+        expect(decoded.simd_enable).to_equal(true)
+        expect(decoded.simd_prefer_scalable).to_equal(true)
+        expect(decoded.simd_disabled).to_equal(false)
+
+        step("Verify backward compatibility with legacy 39-field portable MIR records")
+        val encoded_fields = match encoded:
+            case SdnValue.Array(items): items
+            case _: []
+        expect(encoded_fields.len()).to_equal(41)
+        var legacy_fields: [SdnValue] = []
+        var idx = 0
+        while idx < 39:
+            legacy_fields.push(encoded_fields[idx])
+            idx = idx + 1
+        val legacy_decoded = portable_mir_function_decode_v1(SdnValue.Array(legacy_fields)).unwrap()
+        expect(legacy_decoded.simd_enable).to_equal(false)
+        expect(legacy_decoded.simd_prefer_scalable).to_equal(false)
+
+        val f_dis = find_mir_fn(mir, "disabled_fn").unwrap()
+        val dec_dis = portable_mir_function_decode_v1(portable_mir_function_encode_v1(f_dis).unwrap()).unwrap()
+        expect(dec_dis.simd_disabled).to_equal(true)
+        expect(dec_dis.simd_enable).to_equal(false)
+
+describe "cross-target auto_vectorize_level_for_target pure O(1) resolution":
+    it "resolves riscv64-linux-gnu and riscv64-rvv-linux":
+        step("RISC-V RVV resolves when host admits V or triple explicitly requests rvv")
+        expect(auto_vectorize_level_for_target("riscv64-linux-gnu", rvv_features(), true)).to_equal("riscv64-rvv")
+        expect(auto_vectorize_level_for_target("riscv64-linux-gnu", _simd_features_none(), true)).to_equal("riscv64-base")
+        expect(auto_vectorize_level_for_target("riscv64-linux-gnu", rvv_features(), false)).to_equal("riscv64-base")
+        expect(auto_vectorize_level_for_target("riscv64-rvv-linux", _simd_features_none(), false)).to_equal("riscv64-rvv")
+
+    it "resolves x86_64 across Linux, Windows MSVC, Windows GNU, and FreeBSD":
+        step("Host x86_64 triples resolve v1/v2/v3/v4 from capability receipt")
+        expect(auto_vectorize_level_for_target("x86_64-unknown-linux-gnu", avx512_features(), true)).to_equal("x86_64-v4")
+        expect(auto_vectorize_level_for_target("x86_64-pc-windows-msvc", avx512_features(), true)).to_equal("x86_64-v4")
+        expect(auto_vectorize_level_for_target("x86_64-w64-windows-gnu", avx2_features(), true)).to_equal("x86_64-v3")
+        expect(auto_vectorize_level_for_target("x86_64-unknown-freebsd", sse42_features(), true)).to_equal("x86_64-v2")
+        expect(auto_vectorize_level_for_target("x86_64-unknown-linux-gnu", _simd_features_none(), true)).to_equal("x86_64-v1")
+
+        step("Cross-target x86_64 triples never widen to v4 from a host receipt")
+        expect(auto_vectorize_level_for_target("x86_64-unknown-linux-gnu", avx512_features(), false)).to_equal(AUTO_VECTORIZE_BASELINE_LEVEL)
+        expect(auto_vectorize_level_for_target("x86_64-pc-windows-msvc", avx512_features(), false)).to_equal(AUTO_VECTORIZE_BASELINE_LEVEL)
+        expect(auto_vectorize_level_for_target("x86_64-w64-windows-gnu", avx512_features(), false)).to_equal(AUTO_VECTORIZE_BASELINE_LEVEL)
+
+    it "resolves aarch64-unknown-linux-gnu to neon or sve while enforcing Apple M guard":
+        step("AArch64 resolves SVE only when admitted and not Apple M")
+        expect(auto_vectorize_level_for_target("aarch64-unknown-linux-gnu", sve_features(), true)).to_equal("aarch64-sve")
+        expect(auto_vectorize_level_for_target("aarch64-unknown-linux-gnu", _simd_features_none(), true)).to_equal("aarch64-neon")
+        expect(auto_vectorize_level_for_target("aarch64-unknown-linux-gnu", sve_features(), false)).to_equal("aarch64-neon")
+        expect(auto_vectorize_level_for_target("aarch64-unknown-linux-gnu", apple_m_features(), true)).to_equal("aarch64-neon")
+        expect(auto_vectorize_level_for_target("aarch64-apple-darwin", sve_features(), true)).to_equal("aarch64-neon")

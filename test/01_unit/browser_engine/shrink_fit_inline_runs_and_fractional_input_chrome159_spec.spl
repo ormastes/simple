@@ -1,0 +1,149 @@
+"""
+## Purpose and audience
+Purpose: pin two width rules against Chrome 159.
+(1) A shrink-to-fit (absolute, `width:auto`) block whose one line is several
+inline text runs (`Under gypsy <span>strike</span>`) is as wide as the exact
+sum of its runs and the spaces between them, and keeps that line. Simple
+summed each run's whole-px rounding plus a flat half-cell space (2 px at
+15px for the face's 4.167), so the box was 122 px for Chrome's 124.21875 and
+`strike` wrapped; with a fractional `left` the whole-px pen was 1 px over.
+(2) `<input style="width:100.5px">` paints to round(left + its exact
+108.5 px border box), 109 px at a whole-px left, and a right-aligned value
+ends at the exact content edge of a fractional-width input.
+Audience: browser-engine layout maintainers.
+
+Chrome oracle (Chrome 159 headless, Playwright chromium-1255, `--disable-gpu
+--hide-scrollbars --force-device-scale-factor=1`, window 300 wide, Arial =
+Liberation Sans). Each row of `SF_CHROME` / `SF_INPUT_CHROME` is one band:
+[first, last non-white column, first, last non-white row in the band,
+first, last dark column (every channel < 90)], read from the Chrome
+screenshot. Band 0 of `SF_CHROME` ends at column 134 through one LCD fringe
+pixel of the last `e` (row 9, 247/255/255); the box fill itself is 10..133,
+124 px, the rounding of 10 + 124.21875.
+"""
+
+"""
+Traceability: doc/00_llm_process/feature_expert/rendering_parity/skill.md
+("Shrink-to-fit line of several inline runs", 2026-12-05).
+"""
+# @tag: unit, browser_engine, layout, shrink_to_fit, input, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_with_resolved_engine2d_backend}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{simple_web_layout_render_html_pixels_engine2d_at_device_scale}
+
+val SF_W: i32 = 300
+val SF_BAND: i32 = 40
+val SF_INPUT_BAND: i32 = 33
+
+fn sf_block(top: i32, rest: text) -> text:
+    "<div class=\"a\" style=\"top:{top}px;{rest}</div>"
+
+fn sf_page() -> text:
+    val under = "Under gypsy <span>strike</span>"
+    "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{margin:0;background:#fff} .a{position:absolute;left:10px;background:#cfc}</style></head><body>" + sf_block(0, "font:15px Arial\">" + under) + sf_block(40, "font:14.666666px Arial\">" + under) + sf_block(80, "font:14.5px Arial\">" + under) + sf_block(120, "font:14.25px Arial\">" + under) + sf_block(160, "font:16px Arial\">" + under) + sf_block(200, "font:15px Arial\">Under <span>strike</span>") + sf_block(240, "font:15px Arial\"><a>Edit</a> <a>Del</a>") + sf_block(280, "font:13px Arial;padding:0 3px;border:1px solid #060\"><span>Tab</span> AV <em>Wave</em>") + sf_block(320, "font:15px Arial;left:30.4px\">Yo <span>frac</span>") + "</body></html>"
+
+fn sf_input_page() -> text:
+    "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{margin:0;background:#fff} input{display:block;margin:0 0 12px 10px}</style></head><body><input style=\"width:100.5px\" value=\"Value\"><input style=\"width:100px\" value=\"Value\"><input style=\"width:100.25px\" value=\"Value\"><input style=\"width:100.75px\" value=\"Value\"><input style=\"width:100.5px;margin-left:10.5px\" value=\"Value\"><input style=\"width:60.5px;text-align:right\" value=\"Value\"></body></html>"
+
+val SF_CHROME: [[i32]] = [
+    [10, 134, 0, 16, 12, 132],
+    [10, 131, 0, 15, 11, 129],
+    [10, 130, 0, 15, 11, 128],
+    [10, 127, 0, 15, 11, 126],
+    [10, 142, 0, 17, 12, 140],
+    [10, 90, 0, 16, 12, 89],
+    [10, 62, 0, 16, 12, 57],
+    [10, 94, 0, 16, 15, 89],
+    [30, 76, 0, 16, 32, 74]
+]
+
+# Band 4 (`margin-left:10.5px`) is not asserted: a control at a fractional
+# left edge is a separate, open gap.
+val SF_INPUT_CHROME: [[i32]] = [
+    [10, 118, 0, 20, 15, 45],
+    [10, 117, 0, 20, 15, 45],
+    [10, 117, 0, 20, 15, 45],
+    [10, 118, 0, 20, 15, 45],
+    [11, 118, 0, 20, 15, 46],
+    [10, 78, 0, 20, 42, 72]
+]
+
+# The same page at `--force-device-scale-factor=4`, 132-row bands (the inputs
+# pitch 33.25 px, so each band starts one device row later).
+val SF_INPUT_CHROME_4X: [[i32]] = [
+    [40, 473, 0, 84, 57, 185],
+    [40, 471, 1, 85, 57, 185],
+    [40, 472, 2, 86, 57, 185],
+    [40, 474, 3, 87, 57, 185],
+    [42, 475, 4, 88, 59, 187],
+    [40, 313, 5, 89, 166, 294]
+]
+
+fn sf_band_box(px: [u32], band: i32, band_h: i32, w: i32) -> [i32]:
+    var x0 = w
+    var x1 = -1
+    var ya = band_h
+    var yb = -1
+    var d0 = w
+    var d1 = -1
+    var y = 0
+    while y < band_h:
+        var x = 0
+        while x < w:
+            val q = px[(band * band_h + y) * w + x]
+            if (q & 0xFFFFFFu32) != 0xFFFFFFu32:
+                if x < x0:
+                    x0 = x
+                if x > x1:
+                    x1 = x
+                if y < ya:
+                    ya = y
+                if y > yb:
+                    yb = y
+                if ((q >> 16) & 255u32) < 90u32 and ((q >> 8) & 255u32) < 90u32 and (q & 255u32) < 90u32:
+                    if x < d0:
+                        d0 = x
+                    if x > d1:
+                        d1 = x
+            x = x + 1
+        y = y + 1
+    [x0, x1, ya, yb, d0, d1]
+
+fn sf_mismatches(px: [u32], want: [[i32]], band_h: i32, first_band: i32, last_band: i32, height: i32, w: i32) -> i32:
+    if px.len() != w * height:
+        return 99
+    var bad = 0
+    var band = first_band
+    while band <= last_band:
+        val got = sf_band_box(px, band, band_h, w)
+        var k = 0
+        while k < 6:
+            if got[k] != want[band][k]:
+                print "band {band} value {k}: {got[k]}, Chrome {want[band][k]}"
+                bad = bad + 1
+            k = k + 1
+        band = band + 1
+    bad
+
+describe "a shrink-to-fit line of inline runs and a fractional-width input size like Chrome 159":
+    it "AC-1: `Under gypsy <span>strike</span>` stays one line at 15, 14.666666, 14.5, 14.25 and 16 px (cpu_simd)":
+        step("the box is the exact line width; one 16 / 17 / 18 px line")
+        expect(sf_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(sf_page(), SF_W, 360, "cpu_simd"), SF_CHROME, SF_BAND, 0, 4, 360, SF_W)).to_equal(0)
+
+    it "AC-2: other run mixes, padding + border, and a fractional left (cpu_simd)":
+        step("two runs, two links around a space node, three runs in a padded box, left:30.4px")
+        expect(sf_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(sf_page(), SF_W, 360, "cpu_simd"), SF_CHROME, SF_BAND, 5, 8, 360, SF_W)).to_equal(0)
+
+    it "AC-3: a fractional-width input paints to its rounded exact right edge (cpu_simd)":
+        step("width 100.5 / 100 / 100.25 / 100.75 px at left 10: 109 / 108 / 108 / 109 px")
+        expect(sf_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(sf_input_page(), SF_W, 198, "cpu_simd"), SF_INPUT_CHROME, SF_INPUT_BAND, 0, 3, 198, SF_W)).to_equal(0)
+
+    it "AC-4: a right-aligned value ends at the exact content edge of a 60.5 px input (cpu_simd)":
+        step("box 10..78, value ink 42..72")
+        expect(sf_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(sf_input_page(), SF_W, 198, "cpu_simd"), SF_INPUT_CHROME, SF_INPUT_BAND, 5, 5, 198, SF_W)).to_equal(0)
+
+    it "AC-5: the same inputs at device scale 4 (cpu_simd)":
+        step("width 100.5 / 100 / 100.25 / 100.75 px: device columns 40..473 / 471 / 472 / 474; 60.5 px right-aligned 40..313, value ink 166..294")
+        val px4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(sf_input_page(), SF_W, 198, 4, "cpu_simd")
+        expect(sf_mismatches(px4, SF_INPUT_CHROME_4X, SF_INPUT_BAND * 4, 0, 3, 792, SF_W * 4) + sf_mismatches(px4, SF_INPUT_CHROME_4X, SF_INPUT_BAND * 4, 5, 5, 792, SF_W * 4)).to_equal(0)

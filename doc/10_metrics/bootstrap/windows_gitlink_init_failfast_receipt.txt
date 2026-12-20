@@ -1,0 +1,43 @@
+# Windows gitlink init fail-fast receipt — todo 928
+# Real runs of scripts/bootstrap/bootstrap-pin-archive.shs on this Windows host
+# proving the .spipe/spipe gitlink init in a pinned worktree is bounded and
+# surfaces git's own error instead of hanging (pre-fix class: unbounded hang,
+# measured 5m38s for a first-time clone on a good day, hours on a loaded host).
+# Every number below is from the cited runs; nothing fabricated.
+date: 2026-12-07
+host: Windows x86_64, Git Bash (MSYS), 32 cores (loadavg ~18 for runs 1-2, lighter for runs 3-4)
+script: scripts/bootstrap/bootstrap-pin-archive.shs @ head 99f08f508b45189e5d3ece12e96c8b00eebd7941 (release/1.0.0)
+script_sha256: 9a49cb89867e67f6ac82965b4678e48577c6c806fb53238ef6e6faa02ebdcb87
+timeout_primitive: line 162: GIT_TERMINAL_PROMPT=0 timeout "${SIMPLE_PIN_GITLINK_TIMEOUT:-900}" git -C "$pa_dir" submodule update --init -- .spipe/spipe   (default bound 900s, override SIMPLE_PIN_GITLINK_TIMEOUT)
+
+[run 1 — script selftest, includes the unreachable-gitlink fixture]
+command: bash scripts/bootstrap/bootstrap-pin-archive.shs --selftest
+exit_code: 0
+wall_seconds: 426
+output: PASS — 11 selftest assertion(s) checked, pinned snapshot is a git checkout isolated from live edits
+note: 11 = 8 base assertions + 3 gitlink-fixture assertions (fixture runs only when `timeout` exists, which it does here): pinning a repo whose .spipe/spipe gitlink URL is unreachable must exit 2, surface git's error, and leave no half-built pinned worktree
+
+[run 2 — standalone bounded failure case, git's own error path]
+fixture: mktemp repo, core.symlinks=false (Windows worktree pin path), .spipe/spipe gitlink -> <tmp>/no-such-repo (unreachable)
+command: SIMPLE_PIN_GITLINK_TIMEOUT=180 bash scripts/bootstrap/bootstrap-pin-archive.shs <fixture> HEAD <out>
+exit_code: 2
+wall_seconds: 89 (169 and 517 in two earlier identical runs under heavier host load — wall varies with load, the bound holds in all of them)
+git's own error, surfaced on stderr before the script's verdict:
+  fatal: repository '/tmp/gitlink-failfast.RO0Pqg/no-such-repo' does not exist
+  fatal: clone of '/tmp/gitlink-failfast.RO0Pqg/no-such-repo' into submodule path '.../out2/pinned-57e30e9d6fab/.spipe/spipe' failed
+  Failed to clone '.spipe/spipe' a second time, aborting
+  ERROR — cannot initialize .spipe/spipe gitlink in pinned worktree (rc=1; 124 = timed out; log .../pinned-57e30e9d6fab.gitlink.log)
+half_built_worktree_dir_left: 0 (removed by the script; the .gitlink.log it names is retained as evidence)
+case_verdict: PASS
+
+[run 3 — timeout backstop path: the bound itself fires]
+fixture: same shape as run 2
+command: SIMPLE_PIN_GITLINK_TIMEOUT=1 bash scripts/bootstrap/bootstrap-pin-archive.shs <fixture> HEAD <out>
+exit_code: 2
+wall_seconds: 19
+stderr: ERROR — cannot initialize .spipe/spipe gitlink in pinned worktree (rc=124; 124 = timed out; log .../pinned-7ee3a99ccd96.gitlink.log)
+half_built_worktree_dir_left: 0
+backstop_verdict: PASS
+note: rc=124 proves the `timeout` bound is what stops the gitlink init when git does not fail on its own — an unbounded hang is impossible
+
+verdict: PASS

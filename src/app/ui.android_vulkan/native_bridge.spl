@@ -1,0 +1,467 @@
+#![allow(primitive_api)] # NativeActivity/GameActivity bridge exposes window handles, touch coordinates, keycodes, and frame timestamps
+# Pure-Simple Android NativeActivity / GameActivity Callback Bridge
+#
+# Provides:
+#   1. AndroidNativeEvent: unified event union covering NativeActivity /
+#      GameActivity lifecycle callbacks, ANativeWindow* surface events,
+#      WindowInsets updates, multi-touch MotionEvents, AKEYCODE_* key events,
+#      Soft-keyboard IME composition events, and Choreographer frame ticks.
+#   2. AndroidNativeBridge: stateful callback dispatcher tracking
+#      AndroidActivityModel, AndroidTouchRecognizer, insets, metrics, and
+#      a deterministic FIFO event queue.
+#   3. Deterministic scripted Linux host harness (android_script_parse,
+#      android_default_demo_script, AndroidScriptedHostHarness) for automated
+#      headless CI verification without an Android device.
+
+use common.ui.widget.{UIEvent}
+use common.ui.key_code.{
+    CANON_0,
+    CANON_9,
+    CANON_A,
+    CANON_UNKNOWN,
+    CANON_Z,
+    canon_key_name
+}
+use common.ui.android.types.{
+    AndroidDisplayMetrics,
+    AndroidImeEvent,
+    AndroidLifecycleEvent,
+    AndroidMotionAction,
+    AndroidSurfaceRotation,
+    AndroidTouchPoint,
+    AndroidWindowInsets,
+    android_display_metrics_default,
+    android_touch_point_new,
+    android_window_insets_zero
+}
+use common.ui.android.lifecycle.{
+    AndroidActivityModel,
+    android_lifecycle_new
+}
+use common.ui.android.input.{
+    AndroidGestureKind,
+    AndroidTouchRecognizer,
+    android_ime_to_ui_events,
+    android_keycode_to_canon,
+    android_touch_recognizer_new
+}
+
+# ============================================================================
+# Native Event Union & Dispatch Receipt
+# ============================================================================
+
+pub enum AndroidNativeEvent:
+    Lifecycle(event: AndroidLifecycleEvent)
+    Insets(insets: AndroidWindowInsets)
+    Touch(action: AndroidMotionAction, points: [AndroidTouchPoint], timestamp_ms: i64)
+    Key(akeycode: i64, down: bool)
+    Ime(event: AndroidImeEvent)
+    ChoreographerTick(frame_time_ns: i64)
+
+pub struct AndroidBridgeDispatchResult:
+    ui_events: [UIEvent]
+    gestures: [AndroidGestureKind]
+    can_render: bool
+    should_release_caches: bool
+
+fn _canon_to_key_text(canon: i64) -> text:
+    if canon == CANON_UNKNOWN:
+        return ""
+    val named = canon_key_name(canon)
+    if named != "":
+        return named
+    val digits = "0123456789"
+    if canon >= CANON_0 and canon <= CANON_9:
+        val idx = canon - CANON_0
+        return digits[idx:idx + 1]
+    val letters = "abcdefghijklmnopqrstuvwxyz"
+    if canon >= CANON_A and canon <= CANON_Z:
+        val idx = canon - CANON_A
+        return letters[idx:idx + 1]
+    ""
+
+fn _android_parse_i64(s: text, default_val: i64 = 0) -> i64:
+    val trimmed = s.trim()
+    if trimmed == "":
+        return default_val
+    trimmed.to_i64()
+
+fn _rotation_from_degrees(deg: i64) -> AndroidSurfaceRotation:
+    if deg == 90:
+        return AndroidSurfaceRotation.Rot90
+    if deg == 180:
+        return AndroidSurfaceRotation.Rot180
+    if deg == 270:
+        return AndroidSurfaceRotation.Rot270
+    AndroidSurfaceRotation.Rot0
+
+# ============================================================================
+# AndroidNativeBridge — NativeActivity / GameActivity Callback Dispatcher
+# ============================================================================
+
+pub class AndroidNativeBridge:
+    lifecycle: AndroidActivityModel
+    recognizer: AndroidTouchRecognizer
+    pending_events: [AndroidNativeEvent]
+    last_insets: AndroidWindowInsets
+    last_metrics: AndroidDisplayMetrics
+    last_gestures: [AndroidGestureKind]
+    last_frame_time_ns: i64
+    tick_count: i64
+    dispatched_count: i64
+
+    static fn new() -> AndroidNativeBridge:
+        """Create a fresh AndroidNativeBridge ready to receive NativeActivity callbacks."""
+        AndroidNativeBridge(
+            lifecycle: android_lifecycle_new(),
+            recognizer: android_touch_recognizer_new(),
+            pending_events: [],
+            last_insets: android_window_insets_zero(),
+            last_metrics: android_display_metrics_default(),
+            last_gestures: [],
+            last_frame_time_ns: 0,
+            tick_count: 0,
+            dispatched_count: 0
+        )
+
+    me enqueue(ev: AndroidNativeEvent):
+        """Append an AndroidNativeEvent to the bridge FIFO queue."""
+        self.pending_events.push(ev)
+
+    fn pending_count() -> i64:
+        self.pending_events.len().to_i64()
+
+    fn has_pending() -> bool:
+        self.pending_events.len() > 0
+
+    me drain_events() -> [AndroidNativeEvent]:
+        """Take all queued AndroidNativeEvent items in FIFO order."""
+        val out = self.pending_events
+        self.pending_events = []
+        out
+
+    # --- NativeActivity / GameActivity Lifecycle Callbacks ---
+
+    me on_create():
+        self.enqueue(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnCreate))
+
+    me on_start():
+        self.enqueue(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnStart))
+
+    me on_resume():
+        self.enqueue(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnResume))
+
+    me on_pause():
+        self.enqueue(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnPause))
+
+    me on_stop():
+        self.enqueue(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnStop))
+
+    me on_destroy():
+        self.enqueue(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnDestroy))
+
+    me on_native_window_created(window_handle: i64, width: i64, height: i64):
+        """NativeActivity onNativeWindowCreated(ANativeWindow*, width, height)."""
+        self.enqueue(AndroidNativeEvent.Lifecycle(
+            event: AndroidLifecycleEvent.OnSurfaceCreated(window: window_handle, width: width, height: height)
+        ))
+
+    me on_native_window_resized(width: i64, height: i64, rotation: AndroidSurfaceRotation):
+        """NativeActivity onNativeWindowResized / surfaceChanged."""
+        self.enqueue(AndroidNativeEvent.Lifecycle(
+            event: AndroidLifecycleEvent.OnSurfaceChanged(width: width, height: height, rotation: rotation)
+        ))
+
+    me on_native_window_destroyed():
+        """NativeActivity onNativeWindowDestroyed(ANativeWindow*)."""
+        self.enqueue(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnSurfaceDestroyed))
+
+    me on_trim_memory(level: i64):
+        """ComponentCallbacks2 onTrimMemory(level)."""
+        self.enqueue(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnTrimMemory(level: level)))
+
+    me on_back_pressed():
+        """Activity / predictive-back callback."""
+        self.enqueue(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnBackPressed))
+
+    me on_configuration_changed(width_px: i64, height_px: i64, density_dpi: i64, refresh_hz: i64):
+        """NativeActivity onConfigurationChanged(AConfiguration*)."""
+        val metrics = AndroidDisplayMetrics(
+            width_px: width_px,
+            height_px: height_px,
+            density_dpi: density_dpi,
+            refresh_hz: refresh_hz
+        )
+        self.enqueue(AndroidNativeEvent.Lifecycle(
+            event: AndroidLifecycleEvent.OnConfigurationChanged(metrics: metrics)
+        ))
+
+    me on_window_insets_changed(top: i64, bottom: i64, left: i64, right: i64, ime_bottom: i64, cutout_top: i64):
+        """GameActivity / WindowInsetsCompat safe-area + IME bounds update."""
+        val insets = AndroidWindowInsets(
+            top: top,
+            bottom: bottom,
+            left: left,
+            right: right,
+            ime_bottom: ime_bottom,
+            cutout_top: cutout_top
+        )
+        self.enqueue(AndroidNativeEvent.Insets(insets: insets))
+
+    # --- Input, IME & Choreographer Callbacks ---
+
+    me on_touch(action: AndroidMotionAction, points: [AndroidTouchPoint], timestamp_ms: i64):
+        """NDK AInputEvent AMOTION_EVENT_* callback."""
+        self.enqueue(AndroidNativeEvent.Touch(action: action, points: points, timestamp_ms: timestamp_ms))
+
+    me on_key(akeycode: i64, down: bool):
+        """NDK AInputEvent AKEY_EVENT_* callback."""
+        self.enqueue(AndroidNativeEvent.Key(akeycode: akeycode, down: down))
+
+    me on_ime(event: AndroidImeEvent):
+        """GameTextInput / InputConnection IME callback."""
+        self.enqueue(AndroidNativeEvent.Ime(event: event))
+
+    me on_choreographer_tick(frame_time_ns: i64):
+        """AChoreographer vsync frame tick."""
+        self.enqueue(AndroidNativeEvent.ChoreographerTick(frame_time_ns: frame_time_ns))
+
+    # --- Event Translation & Model Update ---
+
+    me dispatch_event(ev: AndroidNativeEvent) -> AndroidBridgeDispatchResult:
+        """Apply an AndroidNativeEvent to the bridge model and translate to UIEvents."""
+        var ui_events: [UIEvent] = []
+        var gestures: [AndroidGestureKind] = []
+        self.dispatched_count = self.dispatched_count + 1
+
+        match ev:
+            case AndroidNativeEvent.Lifecycle(lc_ev):
+                self.lifecycle.apply_event(lc_ev)
+                match lc_ev:
+                    case AndroidLifecycleEvent.OnConfigurationChanged(metrics):
+                        self.last_metrics = metrics
+                        ui_events.push(UIEvent.Resize(width: metrics.width_px.to_i32(), height: metrics.height_px.to_i32()))
+                    case AndroidLifecycleEvent.OnSurfaceChanged(w, h, _):
+                        ui_events.push(UIEvent.Resize(width: w.to_i32(), height: h.to_i32()))
+                    case AndroidLifecycleEvent.OnBackPressed:
+                        ui_events.push(UIEvent.KeyPress(key: "escape"))
+                    case AndroidLifecycleEvent.OnDestroy:
+                        ui_events.push(UIEvent.Quit)
+                    case _:
+                        pass_do_nothing
+            case AndroidNativeEvent.Insets(insets):
+                self.last_insets = insets
+            case AndroidNativeEvent.Touch(action, points, timestamp_ms):
+                val res = self.recognizer.handle_motion(action, points, timestamp_ms)
+                ui_events = res.events
+                gestures = res.gestures
+                if gestures.len() > 0:
+                    self.last_gestures = gestures
+                for g in gestures:
+                    match g:
+                        case AndroidGestureKind.BackGesture:
+                            self.lifecycle.apply_event(AndroidLifecycleEvent.OnBackPressed)
+                            ui_events.push(UIEvent.KeyPress(key: "escape"))
+                        case _:
+                            pass_do_nothing
+            case AndroidNativeEvent.Key(akeycode, down):
+                if down:
+                    val canon = android_keycode_to_canon(akeycode)
+                    val key_text = _canon_to_key_text(canon)
+                    if key_text != "":
+                        ui_events.push(UIEvent.KeyPress(key: key_text))
+            case AndroidNativeEvent.Ime(ime_ev):
+                ui_events = android_ime_to_ui_events(ime_ev)
+            case AndroidNativeEvent.ChoreographerTick(frame_time_ns):
+                self.last_frame_time_ns = frame_time_ns
+                self.tick_count = self.tick_count + 1
+
+        AndroidBridgeDispatchResult(
+            ui_events: ui_events,
+            gestures: gestures,
+            can_render: self.lifecycle.can_render(),
+            should_release_caches: self.lifecycle.should_release_caches()
+        )
+
+# ============================================================================
+# Deterministic Scripted Linux Host Harness
+# ============================================================================
+
+fn _parse_touch_action(kind: text) -> AndroidMotionAction:
+    val k = kind.trim().lower()
+    if k == "down":
+        return AndroidMotionAction.Down
+    if k == "up":
+        return AndroidMotionAction.Up
+    if k == "move":
+        return AndroidMotionAction.Move
+    if k == "cancel":
+        return AndroidMotionAction.Cancel
+    if k == "pointer_down":
+        return AndroidMotionAction.PointerDown
+    if k == "pointer_up":
+        return AndroidMotionAction.PointerUp
+    AndroidMotionAction.Move
+
+pub fn android_script_parse(script: text) -> [AndroidNativeEvent]:
+    """Parse a semicolon-delimited deterministic script into AndroidNativeEvent steps."""
+    var out: [AndroidNativeEvent] = []
+    for raw_step in script.split(";"):
+        val step = raw_step.trim()
+        if step == "":
+            continue
+        val parts = step.split(":")
+        val op = parts[0].trim().lower()
+        if op == "create":
+            out.push(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnCreate))
+        elif op == "start":
+            out.push(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnStart))
+        elif op == "resume":
+            out.push(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnResume))
+        elif op == "pause":
+            out.push(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnPause))
+        elif op == "stop":
+            out.push(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnStop))
+        elif op == "destroy":
+            out.push(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnDestroy))
+        elif op == "back":
+            out.push(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnBackPressed))
+        elif op == "trim" and parts.len() >= 2:
+            val lvl = _android_parse_i64(parts[1], 0)
+            out.push(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnTrimMemory(level: lvl)))
+        elif op == "surface" and parts.len() >= 2:
+            val sub = parts[1].trim().lower()
+            if sub == "create" and parts.len() >= 5:
+                val h = _android_parse_i64(parts[2], 1)
+                val w = _android_parse_i64(parts[3], 360)
+                val ht = _android_parse_i64(parts[4], 640)
+                out.push(AndroidNativeEvent.Lifecycle(
+                    event: AndroidLifecycleEvent.OnSurfaceCreated(window: h, width: w, height: ht)
+                ))
+            elif sub == "change" and parts.len() >= 5:
+                val w = _android_parse_i64(parts[2], 360)
+                val ht = _android_parse_i64(parts[3], 640)
+                val rot = _rotation_from_degrees(_android_parse_i64(parts[4], 0))
+                out.push(AndroidNativeEvent.Lifecycle(
+                    event: AndroidLifecycleEvent.OnSurfaceChanged(width: w, height: ht, rotation: rot)
+                ))
+            elif sub == "destroy":
+                out.push(AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnSurfaceDestroyed))
+        elif op == "insets" and parts.len() >= 7:
+            val insets = AndroidWindowInsets(
+                top: _android_parse_i64(parts[1], 0),
+                bottom: _android_parse_i64(parts[2], 0),
+                left: _android_parse_i64(parts[3], 0),
+                right: _android_parse_i64(parts[4], 0),
+                ime_bottom: _android_parse_i64(parts[5], 0),
+                cutout_top: _android_parse_i64(parts[6], 0)
+            )
+            out.push(AndroidNativeEvent.Insets(insets: insets))
+        elif op == "config" and parts.len() >= 5:
+            val metrics = AndroidDisplayMetrics(
+                width_px: _android_parse_i64(parts[1], 360),
+                height_px: _android_parse_i64(parts[2], 640),
+                density_dpi: _android_parse_i64(parts[3], 160),
+                refresh_hz: _android_parse_i64(parts[4], 60)
+            )
+            out.push(AndroidNativeEvent.Lifecycle(
+                event: AndroidLifecycleEvent.OnConfigurationChanged(metrics: metrics)
+            ))
+        elif op == "touch" and parts.len() >= 6:
+            val act = _parse_touch_action(parts[1])
+            val pid = _android_parse_i64(parts[2], 0)
+            val tx = _android_parse_i64(parts[3], 0)
+            val ty = _android_parse_i64(parts[4], 0)
+            val ts = _android_parse_i64(parts[5], 0)
+            out.push(AndroidNativeEvent.Touch(
+                action: act,
+                points: [android_touch_point_new(pid, tx, ty, 500)],
+                timestamp_ms: ts
+            ))
+        elif op == "key" and parts.len() >= 3:
+            val kc = _android_parse_i64(parts[1], 0)
+            val down = parts[2].trim().lower() != "up"
+            out.push(AndroidNativeEvent.Key(akeycode: kc, down: down))
+        elif op == "ime" and parts.len() >= 2:
+            val sub = parts[1].trim().lower()
+            if sub == "show":
+                out.push(AndroidNativeEvent.Ime(event: AndroidImeEvent.Show))
+            elif sub == "hide":
+                out.push(AndroidNativeEvent.Ime(event: AndroidImeEvent.Hide))
+            elif sub == "preedit" and parts.len() >= 3:
+                out.push(AndroidNativeEvent.Ime(event: AndroidImeEvent.Preedit(text_val: parts[2])))
+            elif sub == "commit" and parts.len() >= 3:
+                out.push(AndroidNativeEvent.Ime(event: AndroidImeEvent.Commit(text_val: parts[2])))
+            elif sub == "delete" and parts.len() >= 4:
+                out.push(AndroidNativeEvent.Ime(event: AndroidImeEvent.DeleteSurrounding(
+                    before: _android_parse_i64(parts[2], 0),
+                    after: _android_parse_i64(parts[3], 0)
+                )))
+            elif sub == "action" and parts.len() >= 3:
+                out.push(AndroidNativeEvent.Ime(event: AndroidImeEvent.EditorAction(
+                    action_code: _android_parse_i64(parts[2], 6)
+                )))
+        elif op == "tick" and parts.len() >= 2:
+            out.push(AndroidNativeEvent.ChoreographerTick(frame_time_ns: _android_parse_i64(parts[1], 16666666)))
+    out
+
+pub fn android_default_demo_script(width: i64, height: i64) -> [AndroidNativeEvent]:
+    """Build a deterministic end-to-end demo script exercising lifecycle, insets, touch, IME, and rotation."""
+    val w = if width > 0: width else: 360
+    val h = if height > 0: height else: 640
+    [
+        AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnCreate),
+        AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnStart),
+        AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnResume),
+        AndroidNativeEvent.Lifecycle(
+            event: AndroidLifecycleEvent.OnSurfaceCreated(window: 1001, width: w, height: h)
+        ),
+        AndroidNativeEvent.Lifecycle(
+            event: AndroidLifecycleEvent.OnConfigurationChanged(
+                metrics: AndroidDisplayMetrics(width_px: w, height_px: h, density_dpi: 160, refresh_hz: 60)
+            )
+        ),
+        AndroidNativeEvent.Insets(
+            insets: AndroidWindowInsets(top: 24, bottom: 32, left: 0, right: 0, ime_bottom: 0, cutout_top: 24)
+        ),
+        AndroidNativeEvent.ChoreographerTick(frame_time_ns: 16666666),
+        AndroidNativeEvent.Touch(
+            action: AndroidMotionAction.Down,
+            points: [android_touch_point_new(0, w / 2, h / 2, 500)],
+            timestamp_ms: 100
+        ),
+        AndroidNativeEvent.Touch(
+            action: AndroidMotionAction.Up,
+            points: [android_touch_point_new(0, w / 2, h / 2, 0)],
+            timestamp_ms: 150
+        ),
+        AndroidNativeEvent.Ime(event: AndroidImeEvent.Show),
+        AndroidNativeEvent.Ime(event: AndroidImeEvent.Preedit(text_val: "sim")),
+        AndroidNativeEvent.Ime(event: AndroidImeEvent.Commit(text_val: "simple")),
+        AndroidNativeEvent.Ime(event: AndroidImeEvent.Hide),
+        AndroidNativeEvent.ChoreographerTick(frame_time_ns: 33333333),
+        AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnPause),
+        AndroidNativeEvent.ChoreographerTick(frame_time_ns: 50000000),
+        AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnStop),
+        AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnSurfaceDestroyed),
+        AndroidNativeEvent.Lifecycle(event: AndroidLifecycleEvent.OnDestroy)
+    ]
+
+pub class AndroidScriptedHostHarness:
+    bridge: AndroidNativeBridge
+
+    static fn new() -> AndroidScriptedHostHarness:
+        AndroidScriptedHostHarness(bridge: AndroidNativeBridge.new())
+
+    me feed_script(script: text) -> i64:
+        val events = android_script_parse(script)
+        for ev in events:
+            self.bridge.enqueue(ev)
+        events.len().to_i64()
+
+    me feed_events(events: [AndroidNativeEvent]):
+        for ev in events:
+            self.bridge.enqueue(ev)
+
+export AndroidNativeEvent, AndroidBridgeDispatchResult, AndroidNativeBridge
+export AndroidScriptedHostHarness, android_script_parse, android_default_demo_script

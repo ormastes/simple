@@ -1,0 +1,54 @@
+# std.bcrypt verify compares the recomputed hash with a constant-time,
+# length-checked byte compare (std.common.crypto.constant_time).
+#
+# Guards doc/08_tracking/bug/db/std_bcrypt_verify_non_constant_time_compare_2026-12-15.sdn.
+# Timing cannot be measured by a unit spec; these cases pin only the
+# equality semantics the compare must keep: exact match, a differing LAST
+# byte, and a length mismatch. bcrypt_verify rejects a wrong-length hash field
+# before any derivation, so the length cases on the compare itself are
+# asserted directly on constant_time_compare (zero derivations). Oracle: published jBCrypt cost-4 vector
+# (same as std_bcrypt_kat_vectors_spec.spl). Two derivations total.
+
+"""
+## Purpose and audience
+Purpose: pin bcrypt_verify equality semantics after the constant-time compare.
+Audience: crypto engineers who maintain src/lib/common/bcrypt.
+"""
+
+# @req: REQ-LIB-CREDENTIAL-KDF-UTF8-001
+
+use std.spec.*
+use std.bcrypt.verify.{bcrypt_verify}
+use std.bcrypt.utilities.{compare_hashes}
+use std.common.crypto.constant_time.{constant_time_compare}
+
+describe "std.bcrypt verify compare":
+
+    it "accepts the exact published hash":
+        step("Verify: equal hashes match")
+        val stored = "$2a$04$ZjIzMjE0/RWPtJ3BDSWKWeux5LZcYpIu9JVIFCSDNv2Sps1f/qZHW"  # oracle: published jBCrypt cost=4 vector
+        expect(bcrypt_verify("password", stored)).to_equal(true)
+
+    it "rejects a hash differing only in the last character":
+        step("Verify: a last-byte difference is not equal")
+        val stored = "$2a$04$ZjIzMjE0/RWPtJ3BDSWKWeux5LZcYpIu9JVIFCSDNv2Sps1f/qZHX"
+        expect(bcrypt_verify("password", stored)).to_equal(false)
+
+    it "rejects truncated and over-long hashes":
+        step("Verify: length mismatch is not equal")
+        expect(bcrypt_verify("password", "$2a$04$ZjIzMjE0/RWPtJ3BDSWKWeux5LZcYpIu9JVIFCSDNv2Sps1f/qZH")).to_equal(false)
+        expect(bcrypt_verify("password", "$2a$04$ZjIzMjE0/RWPtJ3BDSWKWeux5LZcYpIu9JVIFCSDNv2Sps1f/qZHWW")).to_equal(false)
+
+    it "the compare bcrypt_verify uses keeps exact equality semantics":
+        step("Verify: constant_time_compare on full-length bcrypt strings")
+        val h = "$2a$04$ZjIzMjE0/RWPtJ3BDSWKWeux5LZcYpIu9JVIFCSDNv2Sps1f/qZHW"
+        expect(constant_time_compare(h, h)).to_equal(true)
+        expect(constant_time_compare(h, "$2a$04$ZjIzMjE0/RWPtJ3BDSWKWeux5LZcYpIu9JVIFCSDNv2Sps1f/qZHX")).to_equal(false)
+        expect(constant_time_compare(h, "$2a$04$ZjIzMjE0/RWPtJ3BDSWKWeux5LZcYpIu9JVIFCSDNv2Sps1f/qZH")).to_equal(false)
+        expect(constant_time_compare(h, h + "W")).to_equal(false)
+        expect(constant_time_compare(h, "")).to_equal(false)
+        expect(compare_hashes(h, h)).to_equal(true)
+        expect(compare_hashes(h, "$2a$04$ZjIzMjE0/RWPtJ3BDSWKWeux5LZcYpIu9JVIFCSDNv2Sps1f/qZHX")).to_equal(false)
+        expect(compare_hashes(h, "$2a$04$ZjIzMjE0/RWPtJ3BDSWKWeux5LZcYpIu9JVIFCSDNv2Sps1f/qZH")).to_equal(false)
+        expect(compare_hashes(h, h + "W")).to_equal(false)
+        expect(compare_hashes(h, "")).to_equal(false)

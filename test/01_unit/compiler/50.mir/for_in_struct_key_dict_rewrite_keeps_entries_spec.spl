@@ -1,0 +1,113 @@
+# @bug seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12
+"""
+## Purpose and audience
+Reproducer for `seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12`
+(fixes #16317, #16357, #16388, #16428). For compiler maintainers.
+
+A `for key in d.keys()` loop over a dict keyed by a value struct must hand the
+body the dict's own key. The Rust seed once made a per-iteration shallow copy
+of the key. Compiled struct keys hash by address, so `d[key]` read nil (Stage 2
+SIGSEGV in `mir_unproven_call_origin_sites_v1`) and `d[key] = ...` stored a
+second key (SIGSEGV in every MIR file worker, `hir_module_interface_only_v1`).
+
+## Operator workflow
+bin/simple test test/01_unit/compiler/50.mir/for_in_struct_key_dict_rewrite_keeps_entries_spec.spl
+
+The program under test is run as its own process by the compiler binary that
+runs this spec. Set `SIMPLE_EVIDENCE_COMPILER_BIN` to test another binary.
+
+## Compatibility and limitations
+The fault is in the seed's compiled lane only. The spec runner's interpreter
+does not reach it, so each scenario runs a program file through the compiler
+binary. The evidence is a run with a seed binary that carries the fix; when
+another binary runs this spec, set `SIMPLE_EVIDENCE_COMPILER_BIN` to that
+seed. The binary must run a `.spl` file given as its only argument and exit
+with `main`'s result. The self-hosted compiler is not verified here.
+
+## Verification guidance and troubleshooting
+RED is `expected -1 to equal 42`: the program died on SIGSEGV (139 in a
+shell). A binary that could not be started also reports -1.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+use std.env.variables.{env_get}
+
+val RUN_TIMEOUT_MS: i64 = 120000
+val RUN_MAX_OUT: i64 = 1048576
+val FIXTURE_DIR = get_temp_dir().replace("\\", "/") + "/simple_for_in_struct_key_dict_fixture"
+
+val PRELUDE = "struct FnKey:\n"
+    + "    id: i64\n"
+    + "\n"
+    + "struct FnEntry:\n"
+    + "    blocks: [i64]\n"
+    + "    name: text\n"
+    + "\n"
+    + "fn two_functions() -> Dict<FnKey, FnEntry>:\n"
+    + "    var functions: Dict<FnKey, FnEntry> = \{\}\n"
+    + "    functions[FnKey(id: 1)] = FnEntry(blocks: [1, 2, 3], name: \"alpha\")\n"
+    + "    functions[FnKey(id: 2)] = FnEntry(blocks: [4, 5], name: \"be\")\n"
+    + "    functions\n"
+    + "\n"
+    + "fn block_total(functions: Dict<FnKey, FnEntry>) -> i64:\n"
+    + "    var total = 0\n"
+    + "    for key in functions.keys():\n"
+    + "        val function: FnEntry = functions[key]\n"
+    + "        total = total + function.blocks.len() + function.name.len()\n"
+    + "    total\n"
+    + "\n"
+
+# SEGV 1 shape: `val function = module.functions[key]`, then a field read.
+val LOOKUP_MAIN = "fn main() -> i64:\n"
+    + "    val functions = two_functions()\n"
+    + "    block_total(functions) + block_total(functions) + 18\n"
+
+# SEGV 2 shape: `functions[key] = ...` inside the loop over the same dict.
+val STORE_MAIN = "fn mark_all(functions: Dict<FnKey, FnEntry>) -> Dict<FnKey, FnEntry>:\n"
+    + "    var out = functions\n"
+    + "    for key in out.keys():\n"
+    + "        val current: FnEntry = out[key]\n"
+    + "        out[key] = FnEntry(blocks: current.blocks, name: current.name + \"!\")\n"
+    + "    out\n"
+    + "\n"
+    + "fn main() -> i64:\n"
+    + "    val marked = mark_all(two_functions())\n"
+    + "    block_total(marked) + marked.keys().len() * 14\n"
+
+fn compiler_bin() -> text:
+    val chosen = env_get("SIMPLE_EVIDENCE_COMPILER_BIN") ?? ""
+    if chosen.len() > 0:
+        return chosen
+    self_exe_path() ?? ""
+
+fn run_program(name: text, source: text) -> i64:
+    val path = FIXTURE_DIR + "/" + name + ".spl"
+    if not dir_create_all(FIXTURE_DIR):
+        return -1001
+    if not file_create_exclusive(path, source):
+        return -1002
+    val (_out, _err, code) = process_run_bounded(compiler_bin(), [path], RUN_TIMEOUT_MS, RUN_MAX_OUT)
+    code
+
+# @manual_section: primary
+describe "for-in over struct dict keys in a compiled program":
+    it "finds every entry when the body looks the key up in the same dict":
+        step("Resolve the compiler binary that runs the program")
+        expect(compiler_bin().len() > 0).to_equal(true)
+        val _removed = dir_remove_all(FIXTURE_DIR)
+        step("Run a program that sums `functions[key]` fields inside the key loop, twice")
+        val code = run_program("lookup", PRELUDE + LOOKUP_MAIN)
+        step("Check the exit code: 12 per pass, plus 18")
+        expect(code).to_equal(42)  # oracle: the step above states this value
+
+    it "keeps one entry per key when the body stores back under the loop key":
+        step("Run a program that rewrites every entry with `out[key] = ...` inside the key loop")
+        val code = run_program("store", PRELUDE + STORE_MAIN)
+        step("Check the exit code: 14 from the rewritten entries, plus 14 for each of the 2 keys")
+        expect(code).to_equal(42)  # oracle: the step above states this value
+        val _cleaned = dir_remove_all(FIXTURE_DIR)

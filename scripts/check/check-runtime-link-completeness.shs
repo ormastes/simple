@@ -1,0 +1,492 @@
+#!/bin/sh
+# Runtime link-completeness checker (pure shell; no Python).
+#
+# Fails, listing each symbol, when a runtime ABI symbol (rt_* / spl_*) is
+# required but no runtime C object defines it. Born from bug
+# stage2_runtime_missing_rt_heap_aux_live_bytes_2026-11-02: host.spl declared
+# `extern fn rt_heap_aux_live_bytes` with NO C definition anywhere, and the
+# phase-3 stage3 link had to be closed with a tagged 0-returning shim.
+#
+# Required set (pick one; both may be combined):
+#   --decl-root DIR   every `extern fn rt_*|spl_*` declared in DIR/**/*.spl
+#                     (repeatable). Default: the stage2/stage3 compiler surface
+#                     src/compiler, src/lib/nogc_sync_mut/sffi/host.spl,
+#                     src/lib/nogc_sync_mut/sffi/host_heap.spl,
+#                     src/app/cli/native_build_worker.spl.
+#   --objects DIR     every UNDEFINED rt_*|spl_* referenced by the compiled
+#                     Simple objects in DIR (the exact stage3 closure; repeatable).
+# Defined set: the core-C runtime list from
+#   src/compiler/70.backend/backend/runtime_compiler.spl
+#   (runtime_core_c_sources_v1 + runtime_core_c_platform_sources_v1), compiled
+#   with the same core-C defines by clang (llvm-mingw UCRT on Windows) and read
+#   with llvm-nm. --runtime-lib FILE uses a prebuilt archive instead.
+# Other options:
+#   --allow FILE      SDN list (`- rt_sym` lines) of symbols accepted as unreferenced
+#                     by the real link. Default: scripts/check/runtime_link_completeness_allow.sdn
+#   --jobs N          parallel C compiles (default 8).
+#   --resolve-only    print the resolved llvm-nm and exit (exit 2 + message if none).
+#   --keep DIR        object/work directory (default: mktemp under build/).
+#   --windows-file-fixtures  run native Windows file fixtures with the compiled objects.
+#   --windows-process-fixtures  run native Windows process fixtures with the compiled objects.
+#   --windows-http-fixture  run the native Windows WinHTTP loopback fixture.
+#   --piped-observer-fixtures   run the C and Rust observer with the compiled objects.
+# Closure-strict check (on by default; --no-closure-strict disables):
+#   --closure-root F  a module linked into EVERY native closure (repeatable).
+#                     Default: src/lib/nogc_sync_mut/sffi/host.spl,
+#                     src/lib/nogc_sync_mut/sffi/host_heap.spl and
+#                     src/app/cli/native_build_worker.spl.
+#   Every extern declared there must be defined on THIS host platform by the
+#   core-C list, by the C sources the Rust runtime's build.rs compiles, or by
+#   a `pub extern "C" fn` in src/compiler_rust/runtime/src whose `#[cfg]`
+#   admits this platform. The allowlist does NOT apply: "unreferenced by the
+#   real link" only holds on ELF/Mach-O, where --gc-sections drops the dead
+#   wrapper first. COFF (lld-link / ld.lld -m i386pep) resolves before
+#   /OPT:REF, so 75 allowlisted host.spl wrappers failed the Windows Stage 2
+#   link on 2026-11-12 (bug stage2_none_default_not_call_site_constant). Run
+#   natively on each OS (CI: runtime-link-completeness-platforms.yml) to see
+#   the platform variance; a guarded C file (`#if __linux__`) or a
+#   `#[cfg(unix)]` Rust export is invisible on the host it excludes.
+# Exit: 0 = complete, 1 = missing symbols (listed as `MISSING <sym>` /
+#       `MISSING-CLOSURE <sym>` / `MISSING-INTERNAL <sym>`), 2 = usage / toolchain / compile failure.
+set -u
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=${ROOT_DIR:-$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)}
+
+DECL_ROOTS=""
+OBJECT_DIRS=""
+RUNTIME_LIB=""
+ALLOW_FILE="scripts/check/runtime_link_completeness_allow.sdn"
+JOBS=8
+WORK_DIR=""
+RESOLVE_ONLY=0
+CLOSURE_STRICT=1
+CLOSURE_ROOTS=""
+WINDOWS_FILE_FIXTURES=0
+WINDOWS_PROCESS_FIXTURES=0
+WINDOWS_HTTP_FIXTURE=0
+PIPED_OBSERVER_FIXTURES=0
+
+die() {
+    _die_msg=$(printf '%s' "$1" | tr '\r\n' '  ')
+    printf 'runtime-link-completeness: %s\n' "$_die_msg" >&2
+    printf 'ERROR — nothing was checked (%s)\n' "$_die_msg"
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) [ $# -ge 2 ] || die "missing value for --root"; ROOT_DIR=$2; shift 2 ;;
+        --root=*) ROOT_DIR=${1#--root=}; [ -n "$ROOT_DIR" ] || die "empty value for --root"; shift ;;
+        --decl-root) [ $# -ge 2 ] || die "missing value for --decl-root"; DECL_ROOTS="$DECL_ROOTS
+$2"; shift 2 ;;
+        --objects) [ $# -ge 2 ] || die "missing value for --objects"; OBJECT_DIRS="$OBJECT_DIRS
+$2"; shift 2 ;;
+        --runtime-lib) [ $# -ge 2 ] || die "missing value for --runtime-lib"; RUNTIME_LIB=$2; shift 2 ;;
+        --allow) [ $# -ge 2 ] || die "missing value for --allow"; ALLOW_FILE=$2; shift 2 ;;
+        --no-allow) ALLOW_FILE=""; shift ;;
+        --resolve-only) RESOLVE_ONLY=1; shift ;;
+        --jobs) [ $# -ge 2 ] || die "missing value for --jobs"; JOBS=$2; shift 2 ;;
+        --keep) [ $# -ge 2 ] || die "missing value for --keep"; WORK_DIR=$2; shift 2 ;;
+        --closure-root) [ $# -ge 2 ] || die "missing value for --closure-root"; CLOSURE_ROOTS="$CLOSURE_ROOTS
+$2"; shift 2 ;;
+        --no-closure-strict) CLOSURE_STRICT=0; shift ;;
+        --windows-file-fixtures) WINDOWS_FILE_FIXTURES=1; shift ;;
+        --windows-process-fixtures) WINDOWS_PROCESS_FIXTURES=1; shift ;;
+        --windows-http-fixture) WINDOWS_HTTP_FIXTURE=1; shift ;;
+        --piped-observer-fixtures) PIPED_OBSERVER_FIXTURES=1; shift ;;
+        -h|--help) sed -n "2,50p" "$0"; exit 0 ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+
+cd "$ROOT_DIR" || die "cannot enter root directory: $ROOT_DIR"
+[ -r "$ROOT_DIR/scripts/lib/host.shs" ] || die "missing host library: $ROOT_DIR/scripts/lib/host.shs"
+# shellcheck source=/dev/null
+. "$ROOT_DIR/scripts/lib/host.shs" || die "cannot load host library"
+
+if [ -z "$DECL_ROOTS" ] && [ -z "$OBJECT_DIRS" ]; then
+    DECL_ROOTS="src/compiler
+src/lib/nogc_sync_mut/sffi/host.spl
+src/lib/nogc_sync_mut/sffi/host_heap.spl
+src/app/cli/native_build_worker.spl"
+fi
+if [ -z "$CLOSURE_ROOTS" ]; then
+    CLOSURE_ROOTS="src/lib/nogc_sync_mut/sffi/host.spl
+src/lib/nogc_sync_mut/sffi/host_heap.spl
+src/app/cli/native_build_worker.spl"
+fi
+
+# --- toolchain: clang + llvm-nm only (Windows: llvm-mingw UCRT) -------------
+CC=${CC:-}
+NM=${NM:-}
+HOST_OS=linux; HOST_FAM=unix
+_rlc_os=$(host_os 2>/dev/null || printf unknown)
+_rlc_exe=$(host_exe_suffix 2>/dev/null || printf '')
+case "$_rlc_os" in
+    windows)
+        IS_WINDOWS=1; HOST_OS=windows; HOST_FAM=windows
+        for d in "$HOME"/.simple/toolchains/llvm-mingw-*-ucrt-x86_64/bin; do
+            [ -x "$d/clang$_rlc_exe" ] || continue
+            [ -n "$CC" ] || CC="$d/clang$_rlc_exe"
+            [ -n "$NM" ] || NM="$d/llvm-nm$_rlc_exe"
+        done ;;
+    macos) IS_WINDOWS=0; HOST_OS=macos ;;
+    *) IS_WINDOWS=0 ;;
+esac
+if [ "$WINDOWS_FILE_FIXTURES" = 1 ] || [ "$WINDOWS_PROCESS_FIXTURES" = 1 ] ||
+   [ "$WINDOWS_HTTP_FIXTURE" = 1 ]; then
+    [ "$IS_WINDOWS" = 1 ] && [ -z "$RUNTIME_LIB" ] ||
+        die "Windows fixtures require a native Windows build of the core-C objects"
+fi
+[ -n "$CC" ] || CC=clang
+[ -r "$ROOT_DIR/scripts/lib/resolve-llvm-nm.shs" ] || die "missing llvm-nm resolver: $ROOT_DIR/scripts/lib/resolve-llvm-nm.shs"
+. "$ROOT_DIR/scripts/lib/resolve-llvm-nm.shs" || die "cannot load llvm-nm resolver"
+NM=$(resolve_llvm_nm) || die "llvm-nm not found (tried: NM env, llvm-nm, llvm-nm-NN, host-config llvm_root, llvm-mingw); install llvm (e.g. apt-get install llvm) or set NM=<path>"
+if [ "$RESOLVE_ONLY" = 1 ]; then
+    echo "llvm-nm: $NM"
+    echo "PASS — 1 llvm-nm tool resolved ($NM)"
+    exit 0
+fi
+if [ "$PIPED_OBSERVER_FIXTURES" = 1 ]; then
+    [ -z "$RUNTIME_LIB" ] || die "piped observer fixtures require configured runtime objects"
+    c_target=$("$CC" -dumpmachine) || die "could not resolve the observer C target"
+    case "$HOST_OS:$c_target" in
+        linux:x86_64-*-linux-gnu) observer_target=x86_64-unknown-linux-gnu ;;
+        windows:x86_64-*-windows-gnu|windows:x86_64-*-mingw32) observer_target=x86_64-pc-windows-gnu ;;
+        *) die "unsupported native piped observer target: $HOST_OS:$c_target" ;;
+    esac
+fi
+case "$("$CC" --version 2>&1 | head -1)" in
+    *clang*) ;;
+    *) die "C compiler must be clang (got: $CC)" ;;
+esac
+
+if [ -z "$WORK_DIR" ]; then
+    mkdir -p build || die "cannot create build directory"
+    WORK_DIR=$(mktemp -d "build/runtime-link-completeness.XXXXXX" 2>/dev/null) || die "mktemp failed"
+    trap 'rm -rf "$WORK_DIR"' EXIT
+fi
+mkdir -p "$WORK_DIR/obj" || die "cannot create $WORK_DIR/obj"
+
+# --- required symbols --------------------------------------------------------
+# Options are newline-delimited. Never split a root on spaces or expand globs.
+scan_declarations() {
+    printf '%s\n' "$1" >"$WORK_DIR/roots"
+    : >"$2"
+    while IFS= read -r root; do
+        [ -n "$root" ] || continue
+        [ -e "$root" ] || die "decl root not found: $root"
+        rc=0
+        grep -rhoE '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+(rt|spl)_[A-Za-z0-9_]+' \
+            --include='*.spl' -- "$root" >"$WORK_DIR/declarations" || rc=$?
+        [ "$rc" -le 1 ] || die "cannot scan declarations: $root"
+        sed -E 's/.*fn[[:space:]]+//' "$WORK_DIR/declarations" >>"$2"
+    done <"$WORK_DIR/roots"
+    [ -s "$2" ] || die "nothing was checked: no runtime declarations in $1"
+}
+
+: >"$WORK_DIR/required.txt"
+if [ -n "$DECL_ROOTS" ]; then
+    scan_declarations "$DECL_ROOTS" "$WORK_DIR/required.txt"
+fi
+if [ -n "$OBJECT_DIRS" ]; then
+    printf '%s\n' "$OBJECT_DIRS" >"$WORK_DIR/dirs"
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        [ -d "$dir" ] || die "object dir not found: $dir"
+        find "$dir" -type f \( -name '*.o' -o -name '*.obj' \) -print >"$WORK_DIR/objects" ||
+            die "cannot enumerate objects: $dir"
+        [ -s "$WORK_DIR/objects" ] || die "nothing was checked: no objects in $dir"
+        while IFS= read -r obj; do
+            "$NM" -u "$obj" >"$WORK_DIR/undefined" || die "cannot inspect object: $obj"
+            awk '{name=$NF; sub(/^_/, "", name); if (name ~ /^(rt|spl)_/) print name}' \
+                "$WORK_DIR/undefined" >>"$WORK_DIR/required.txt"
+        done <"$WORK_DIR/objects"
+    done <"$WORK_DIR/dirs"
+fi
+[ -s "$WORK_DIR/required.txt" ] || die "nothing was checked: no required runtime symbols"
+LC_ALL=C sort -u "$WORK_DIR/required.txt" -o "$WORK_DIR/required.txt"
+
+# --- defined symbols ---------------------------------------------------------
+RC=src/compiler/70.backend/backend/runtime_compiler.spl
+if [ -n "$RUNTIME_LIB" ]; then
+    [ -f "$RUNTIME_LIB" ] || die "runtime lib not found: $RUNTIME_LIB"
+    "$NM" --defined-only -g "$RUNTIME_LIB" >"$WORK_DIR/library.nm" || die "cannot inspect runtime lib: $RUNTIME_LIB"
+    awk 'NF>=3 {name=$NF; sub(/^_/, "", name); print name}' "$WORK_DIR/library.nm" >"$WORK_DIR/defined.txt"
+else
+    [ -r "$RC" ] || die "runtime compiler owner not found: $RC"
+    SOURCES=$(awk '/^pub fn runtime_core_c_sources_v1/{f=1} f&&/^    \["runtime_native"/{print; exit}' "$RC" |
+        grep -oE '"[^"]+"' | tr -d '"') || true
+    [ -n "$SOURCES" ] || die "could not read runtime_core_c_sources_v1 from $RC"
+    if [ "$IS_WINDOWS" = 1 ]; then
+        PLATFORM=$(awk '/^pub fn runtime_core_c_platform_sources_v1/{f=1} f&&/return \[/{print; exit}' "$RC" |
+            grep -oE '"[^"]+"' | tr -d '"')
+        SOURCES="$SOURCES
+$PLATFORM"
+    elif [ "$HOST_OS" = linux ]; then
+        PLATFORM=$(awk '/^pub fn runtime_core_c_platform_sources_v1/{f=1} f&&/target_os == "linux"/{getline; print; exit}' "$RC" |
+            grep -oE '"[^"]+"' | tr -d '"')
+        [ -n "$PLATFORM" ] || die "could not read the Linux runtime_core_c_platform_sources_v1 list from $RC"
+        SOURCES="$SOURCES
+$PLATFORM
+hosted_cocoa
+hosted_win32"
+    fi
+    FLAGS="-c -O1 -std=gnu11 -ffunction-sections -fdata-sections -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1 -DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1 -DSIMPLE_CORE_C_STANDALONE=1 -Isrc/runtime -Isrc/runtime/platform"
+    [ "$IS_WINDOWS" = 1 ] || FLAGS="$FLAGS -fPIC"
+    _rlc_poll() { sleep 0.05 2>/dev/null || sleep 1; }
+    _rlc_throttle() {
+        while :; do
+            _next=""; _n=0
+            for _p in $_pids; do
+                if kill -0 "$_p" 2>/dev/null; then
+                    _next="$_next $_p"
+                    _n=$((_n + 1))
+                fi
+            done
+            _pids=$_next
+            [ "$_n" -lt "$JOBS" ] && break
+            _rlc_poll
+        done
+    }
+    # Bare wait does not convey each background worker's exit status.
+    : >"$WORK_DIR/inspect.failed"
+    inspect_object() {
+        "$NM" --defined-only -g "$1" >"$1.nm" &&
+            awk 'NF>=3{print $NF}' "$1.nm" >"$1.def"
+    }
+    : >"$WORK_DIR/compile.failed"
+    _pids=""
+    for name in $SOURCES; do
+        src="src/runtime/$name.c"
+        [ -f "$src" ] || die "listed runtime source missing: $src"
+        obj="$WORK_DIR/obj/$(printf '%s' "$name" | tr '/' '_').o"
+        _rlc_throttle
+        (
+            if "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
+                inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
+                if [ "$HOST_OS" = linux ]; then
+                    case "$(basename "$obj" .o)" in
+                        hosted_cocoa|hosted_win32) : >"$obj.undef" ;;
+                        # ELF undefined weak functions and objects may remain without an owner.
+                        *) "$NM" -u "$obj" >"$obj.nm" &&
+                           awk 'NF >= 2 && $(NF - 1) ~ /^[wv]$/ { next } { print $NF }' "$obj.nm" >"$obj.undef" ||
+                           echo "$obj" >>"$WORK_DIR/inspect.failed" ;;
+                    esac
+                fi
+            else
+                printf '%s\n' "$name" >>"$WORK_DIR/compile.failed"
+            fi
+        ) &
+        _pids="$_pids $!"
+    done
+    wait
+    [ ! -s "$WORK_DIR/inspect.failed" ] || die "object inspection failed"
+    if [ -s "$WORK_DIR/compile.failed" ]; then
+        while IFS= read -r name; do
+            printf 'COMPILE-FAILED %s\n' "$name" >&2
+            sed -n '1,5p' "$WORK_DIR/obj/$(printf '%s' "$name" | tr '/' '_').o.log" >&2
+        done <"$WORK_DIR/compile.failed"
+        die "runtime compile failed"
+    fi
+    if [ "$PIPED_OBSERVER_FIXTURES" = 1 ]; then
+        sh scripts/check/check-piped-observer-fixtures.shs "$WORK_DIR" "$CC" "$NM" "$observer_target" "$FLAGS" ||
+            die "native piped observer fixtures failed"
+    fi
+    if [ "$WINDOWS_FILE_FIXTURES" = 1 ]; then
+        _rlc_abs_work=$(host_readlink_f "$WORK_DIR") || die "could not resolve the Windows fixture temp path"
+        fixture_tmp=$(host_path_native "$_rlc_abs_work" w) || die "could not resolve the Windows fixture temp path"
+        "$CC" -std=gnu11 -Isrc/runtime src/runtime/test/rt_file_hash_long_path_windows_selfcheck.c \
+            "$WORK_DIR"/obj/*.o -Wl,--gc-sections -lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp \
+            -o "$WORK_DIR/file-hash.exe" || die "Windows file hash fixture failed to link"
+        TMP="$fixture_tmp" TEMP="$fixture_tmp" "$WORK_DIR/file-hash.exe" ||
+            die "Windows file hash fixture failed"
+        "$CC" -std=c11 -Wall -Wextra -Werror src/runtime/test/rt_win_share_delete_replace_selfcheck.c \
+            -o "$WORK_DIR/file-replace.exe" || die "Windows file replace fixture failed to compile"
+        TMP="$fixture_tmp" TEMP="$fixture_tmp" "$WORK_DIR/file-replace.exe" ||
+            die "Windows file replace fixture failed"
+        "$CC" -std=gnu11 -Isrc/runtime src/runtime/test/rt_file_atomic_write_failure_selfcheck.c \
+            "$WORK_DIR"/obj/*.o -Wl,--gc-sections -lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp \
+            -o "$WORK_DIR/atomic-write-failure.exe" || die "Windows atomic write failure fixture failed to link"
+        atomic_fixture=$(mktemp -d "$WORK_DIR/atomic-write-failure.XXXXXX") ||
+            die "Windows atomic write fixture scratch creation failed"
+        atomic_fixture_native=$(host_path_native "$(host_readlink_f "$atomic_fixture")" w) ||
+            die "Windows atomic write fixture scratch path failed"
+        mkdir "$atomic_fixture/trace" "$atomic_fixture/quiet" ||
+            die "Windows atomic write fixture scratch creation failed"
+        SIMPLE_FILE_ATOMIC_WRITE_TRACE=1 "$WORK_DIR/atomic-write-failure.exe" "$atomic_fixture_native/trace" \
+            >"$atomic_fixture/trace.stdout" 2>"$atomic_fixture/trace.stderr" ||
+            die "Windows atomic write failure fixture failed"
+        grep -q '^\[atomic-write\] stage=rename domain=win32 code=[1-9][0-9]*' "$atomic_fixture/trace.stderr" &&
+            grep -Eq '^\[atomic-write\] stage=(parent-create domain=provider code=0|temp-open domain=crt code=[1-9][0-9]*)' "$atomic_fixture/trace.stderr" &&
+            [ "$(grep -c '^\[atomic-write\]' "$atomic_fixture/trace.stderr")" = 2 ] ||
+            die "Windows atomic write failure trace missing or duplicated"
+        SIMPLE_FILE_ATOMIC_WRITE_TRACE=0 "$WORK_DIR/atomic-write-failure.exe" "$atomic_fixture_native/quiet" \
+            >"$atomic_fixture/quiet.stdout" 2>"$atomic_fixture/quiet.stderr" ||
+            die "Windows quiet atomic write failure fixture failed"
+        if grep -q '^\[atomic-write\]' "$atomic_fixture/quiet.stderr"; then
+            die "Windows atomic write emitted trace without opt-in"
+        fi
+    fi
+    if [ "$WINDOWS_PROCESS_FIXTURES" = 1 ]; then
+        "$CC" -std=gnu11 -Isrc/runtime src/runtime/test/rt_process_async_stdio_windows_selfcheck.c \
+            "$WORK_DIR"/obj/*.o -Wl,--gc-sections -lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp \
+            -o "$WORK_DIR/windows-async-stdio.exe" || die "Windows async stdio fixture failed to link"
+        "$WORK_DIR/windows-async-stdio.exe" || die "Windows async stdio fixture failed"
+    fi
+    if [ "$WINDOWS_HTTP_FIXTURE" = 1 ]; then
+        # The production async owner must retain request buffers/parents until
+        # HANDLE_CLOSING on successful and cancelled real WinHTTP operations.
+        "$CC" -std=c11 -Wall -Wextra -Werror src/runtime/test/rt_win_http_async_lifetime_selfcheck.c \
+            -lwinhttp -lws2_32 -o "$WORK_DIR/windows-winhttp-async-lifetime.exe" ||
+            die "Windows WinHTTP asynchronous lifetime fixture failed to compile"
+        "$WORK_DIR/windows-winhttp-async-lifetime.exe" ||
+            die "Windows WinHTTP asynchronous lifetime fixture failed"
+        # The fixture includes runtime_native.c to reach its private WinHTTP helper.
+        "$CC" $FLAGS src/runtime/test/rt_http_winhttp_loopback_selfcheck.c \
+            -o "$WORK_DIR/windows-winhttp-loopback.o" || die "Windows WinHTTP fixture failed to compile"
+        set --
+        for obj in "$WORK_DIR"/obj/*.o; do
+            [ "$obj" = "$WORK_DIR/obj/runtime_native.o" ] || set -- "$@" "$obj"
+        done
+        "$CC" "$WORK_DIR/windows-winhttp-loopback.o" "$@" -Wl,--gc-sections \
+            -lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp -o "$WORK_DIR/windows-winhttp-loopback.exe" ||
+            die "Windows WinHTTP fixture failed to link"
+        "$WORK_DIR/windows-winhttp-loopback.exe" || die "Windows WinHTTP fixture failed"
+    fi
+    cat "$WORK_DIR"/obj/*.o.def 2>/dev/null | sed -E 's/^_//' >"$WORK_DIR/defined.txt"
+fi
+LC_ALL=C sort -u "$WORK_DIR/defined.txt" -o "$WORK_DIR/defined.txt"
+
+# --- bundle-internal: the Linux core-C objects resolve their own rt_*/spl_* ---
+# A listed object that references a runtime symbol only an UNLISTED source
+# defines links today only while --gc-sections drops the referencing function;
+# the go-to-end trial link (--no-gc-sections) and any new caller expose it.
+# Measured 2026-11-15: async_linux_epoll.c's rt_epoll_wait called
+# spl_array_new_i64, defined only by the excluded runtime.c. Linux only: the
+# other hosts' bundles have not been measured.
+IMISS=-1
+if [ -z "$RUNTIME_LIB" ] && [ "$HOST_OS" = linux ]; then
+    : >"$WORK_DIR/bundle_undef.txt"; : >"$WORK_DIR/bundle_def.txt"
+    for obj in "$WORK_DIR"/obj/*.o; do
+        case "$(basename "$obj" .o)" in hosted_cocoa|hosted_win32) continue ;; esac
+        cat "$obj.undef" >>"$WORK_DIR/bundle_undef.txt"
+        cat "$obj.def" >>"$WORK_DIR/bundle_def.txt"
+    done
+    grep -E '^(rt|spl)_' "$WORK_DIR/bundle_undef.txt" | LC_ALL=C sort -u >"$WORK_DIR/bundle_undef_rt.txt" || true
+    LC_ALL=C sort -u "$WORK_DIR/bundle_def.txt" -o "$WORK_DIR/bundle_def.txt"
+    LC_ALL=C comm -23 "$WORK_DIR/bundle_undef_rt.txt" "$WORK_DIR/bundle_def.txt" >"$WORK_DIR/missing_internal.txt"
+    IMISS=$(wc -l <"$WORK_DIR/missing_internal.txt" | tr -d ' ')
+fi
+
+# --- closure-strict: what THIS platform's real link can define ----------------
+if [ "$CLOSURE_STRICT" = 1 ]; then
+    scan_declarations "$CLOSURE_ROOTS" "$WORK_DIR/closure_required.txt"
+    LC_ALL=C sort -u "$WORK_DIR/closure_required.txt" -o "$WORK_DIR/closure_required.txt"
+    if [ -n "$RUNTIME_LIB" ]; then
+        cp "$WORK_DIR/defined.txt" "$WORK_DIR/defined_native.txt"
+    else
+        # Core-C objects of this platform only: the Linux superset above adds
+        # hosted_cocoa/hosted_win32 so Linux CI can judge their declarations,
+        # but those objects are not in a Linux link.
+        for obj in "$WORK_DIR"/obj/*.o; do
+            case "$HOST_OS:$(basename "$obj" .o)" in
+                linux:hosted_cocoa|linux:hosted_win32|macos:hosted_win32|windows:hosted_cocoa) continue ;;
+            esac
+            cat "$obj.def"
+        done | sed -E 's/^_//' >"$WORK_DIR/defined_native.txt"
+        # C sources the Rust runtime lane (src/compiler_rust/runtime/build.rs)
+        # compiles into libsimple_native_all; each is platform-guarded inside
+        # (#if __linux__ ...), so compiling it natively yields exactly this
+        # host's exports. One that does not compile here defines nothing here.
+        BUILD_RS=src/compiler_rust/runtime/build.rs
+        # Fail closed on a sparse checkout: an absent Rust tree would read as
+        # "defines nothing" and flag every Rust-backed extern.
+        for need in "$BUILD_RS" src/compiler_rust/runtime/src src/compiler_rust/native_all/src; do
+            [ -e "$need" ] || die "closure-strict needs $need (sparse checkout? add it, or pass --no-closure-strict)"
+        done
+        mkdir -p "$WORK_DIR/rlobj"
+        _pids=""
+        for name in $(sed -n '/^fn compile_c_runtime_sources/,/^}/p' "$BUILD_RS" | grep -oE '"[A-Za-z0-9_/]+\.c"' | tr -d '"' | sort -u); do
+            src="src/runtime/$name"
+            [ -f "$src" ] || continue
+            obj="$WORK_DIR/rlobj/$(printf '%s' "$name" | tr '/' '_').o"
+            _rlc_throttle
+            # shellcheck disable=SC2086
+            (
+                if "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
+                    inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
+                else
+                    printf 'NOTE: rust-lane C source %s does not compile on %s; counted as defining nothing here\n' "$name" "$HOST_OS" >&2
+                fi
+            ) &
+            _pids="$_pids $!"
+        done
+        wait
+        [ ! -s "$WORK_DIR/inspect.failed" ] || die "Rust lane object inspection failed"
+        cat "$WORK_DIR"/rlobj/*.o.def 2>/dev/null | sed -E 's/^_//' >>"$WORK_DIR/defined_native.txt"
+        # Rust exports, honouring the nearest preceding #[cfg(...)] platform
+        # attribute: windows/unix families, target_os = "...", and not(...).
+        find src/compiler_rust/runtime/src src/compiler_rust/native_all/src -name '*.rs' -print >"$WORK_DIR/rust-files" ||
+            die "cannot enumerate Rust exports"
+        [ -s "$WORK_DIR/rust-files" ] || die "nothing was checked: no Rust export sources"
+        while IFS= read -r rs; do
+                awk -v os="$HOST_OS" -v fam="$HOST_FAM" '
+                    function admits(c,   inner, neg, hit) {
+                        if (c == "") return 1
+                        neg = (c ~ /not\(/)
+                        hit = 0
+                        if (c ~ /[(,[:space:]]windows[),[:space:]]/ && fam == "windows") hit = 1
+                        if (c ~ /[(,[:space:]]unix[),[:space:]]/ && fam == "unix") hit = 1
+                        if (c ~ ("target_os = \"" os "\"")) hit = 1
+                        if (c !~ /[(,[:space:]](windows|unix)[),[:space:]]|target_os/) return 1
+                        return neg ? !hit : hit
+                    }
+                    /^[[:space:]]*#\[cfg\(/ { cfg = $0; next }
+                    /^[[:space:]]*#\[/ { next }
+                    /pub( unsafe)? extern "C" fn (rt|spl)_[A-Za-z0-9_]+/ {
+                        if (admits(cfg)) { n = $0; sub(/.*fn /, "", n); sub(/[^A-Za-z0-9_].*/, "", n); print n }
+                        cfg = ""; next
+                    }
+                    { cfg = "" }' "$rs"
+        done <"$WORK_DIR/rust-files" >>"$WORK_DIR/defined_native.txt"
+    fi
+    LC_ALL=C sort -u "$WORK_DIR/defined_native.txt" -o "$WORK_DIR/defined_native.txt"
+    LC_ALL=C comm -23 "$WORK_DIR/closure_required.txt" "$WORK_DIR/defined_native.txt" >"$WORK_DIR/missing_closure.txt"
+fi
+
+if [ -n "$ALLOW_FILE" ]; then
+    [ -f "$ALLOW_FILE" ] || die "allow file not found: $ALLOW_FILE"
+    sed -e 's/#.*//' -e 's/^[[:space:]]*-[[:space:]]*//' -e 's/[[:space:]]//g' "$ALLOW_FILE" | grep -E '^(rt|spl)_[A-Za-z0-9_]+$' |
+        LC_ALL=C sort -u >>"$WORK_DIR/defined.txt"
+    LC_ALL=C sort -u "$WORK_DIR/defined.txt" -o "$WORK_DIR/defined.txt"
+fi
+
+LC_ALL=C comm -23 "$WORK_DIR/required.txt" "$WORK_DIR/defined.txt" >"$WORK_DIR/missing.txt"
+REQ=$(wc -l <"$WORK_DIR/required.txt" | tr -d ' ')
+DEF=$(wc -l <"$WORK_DIR/defined.txt" | tr -d ' ')
+MISS=$(wc -l <"$WORK_DIR/missing.txt" | tr -d ' ')
+[ "${REQ:-0}" -gt 0 ] && [ "${DEF:-0}" -gt 0 ] ||
+    die "nothing was checked (required=${REQ:-0} defined=${DEF:-0})"
+printf 'runtime-link-completeness: required=%s defined=%s missing=%s work=%s\n' "$REQ" "$DEF" "$MISS" "$WORK_DIR"
+CMISS=0
+if [ "$CLOSURE_STRICT" = 1 ]; then
+    CREQ=$(wc -l <"$WORK_DIR/closure_required.txt" | tr -d ' ')
+    CDEF=$(wc -l <"$WORK_DIR/defined_native.txt" | tr -d ' ')
+    CMISS=$(wc -l <"$WORK_DIR/missing_closure.txt" | tr -d ' ')
+    printf 'runtime-link-completeness: closure-strict host=%s required=%s defined=%s missing=%s\n' "$HOST_OS" "$CREQ" "$CDEF" "$CMISS"
+    sed 's/^/MISSING-CLOSURE /' "$WORK_DIR/missing_closure.txt"
+fi
+if [ "$IMISS" -ge 0 ]; then
+    printf 'runtime-link-completeness: bundle-internal host=%s unresolved=%s\n' "$HOST_OS" "$IMISS"
+    sed 's/^/MISSING-INTERNAL /' "$WORK_DIR/missing_internal.txt"
+fi
+if [ "$MISS" -gt 0 ] || [ "$CMISS" -gt 0 ] || [ "$IMISS" -gt 0 ]; then
+    sed 's/^/MISSING /' "$WORK_DIR/missing.txt"
+    printf 'FAIL — %s required runtime symbol(s) checked: missing=%s closure_missing=%s internal_missing=%s\n' \
+        "$REQ" "$MISS" "$CMISS" "$IMISS"
+    exit 1
+fi
+printf 'PASS — %s distinct required runtime symbol(s) checked (%s defined, 0 missing)\n' "$REQ" "$DEF"
+exit 0

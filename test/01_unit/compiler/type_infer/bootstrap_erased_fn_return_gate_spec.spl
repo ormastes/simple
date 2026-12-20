@@ -1,0 +1,65 @@
+"""
+## Purpose and audience
+
+Guard for bug `bootstrap_erased_fn_return_trips_fn_value_gate_2026-12-16`.
+Under `SIMPLE_BOOTSTRAP=1` HIR lowering erases a declared `-> fn()` return to
+the builtin i64 return ABI, stamped with the function's own span. HM then
+checks a returned function value against that erased slot, and the mandatory
+E-TYPE-FN-VALUE gate failed every Linux Phase 2 build on
+`src/lib/nogc_sync_mut/io/signal_handlers.spl:287`. Audience: whoever changes
+the bootstrap return erasure or the fn-value gate.
+
+## Verification guidance and troubleshooting
+
+The adverse scenario keeps a WRITTEN `-> i64` returning a function value an
+error: only the erased slot (span == function span) is exempt.
+"""
+# @manual_section: typecheck-gates
+use std.spec
+use std.io_runtime.{env_get, env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.context.*
+use compiler.types.type_infer.core.*
+use compiler.types.type_infer.generalization.*
+use compiler.types.type_infer.inference.*
+use compiler.types.type_infer.inference_control.*
+use compiler.types.type_infer.inference_expr.*
+use compiler.types.type_infer.inference_expr_calls.*
+use compiler.types.type_infer.inference_expr_ops.*
+use compiler.types.type_infer.inference_effects.*
+use compiler.types.type_infer.traits.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+
+fn befr_fn_value_errors(src: text) -> i64:
+    val saved = env_get("SIMPLE_BOOTSTRAP") ?? ""
+    env_set("SIMPLE_BOOTSTRAP", "1")
+    val module = parse_full_frontend(src, "befr.spl", "befr.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("befr.spl")
+    val hir = hl.lower_module(module)
+    env_set("SIMPLE_BOOTSTRAP", saved)
+    var n = 0
+    for e in collect_module_fn_value_receipt_v1("befr", hir).errors:
+        if e.contains("E-TYPE-FN-VALUE"):
+            n = n + 1
+    n
+
+describe "bootstrap-erased fn return vs the E-TYPE-FN-VALUE gate":
+    it "returning a function value from a declared fn() return is not an error":
+        # @req REQ-TYPECHECK-FNVALUE-ERASED-001
+        step("Lower a module whose factory returns a named function under SIMPLE_BOOTSTRAP")
+        val src = "fn helper():\n    ()\n\nfn make() -> fn():\n    helper\n"
+        # @capture(statistics): E-TYPE-FN-VALUE error count for the erased return
+        step("Count the gate errors")
+        expect(befr_fn_value_errors(src)).to_equal(0)  # oracle: erased slot is ABI, not data
+
+    it "rejects a function value returned from a written i64 return":
+        # @req REQ-TYPECHECK-FNVALUE-ERASED-002
+        step("Lower a module whose written i64 return yields a function value")
+        val src = "fn helper():\n    ()\n\nfn bad() -> i64:\n    helper\n"
+        # @capture(statistics): E-TYPE-FN-VALUE error count for the written return
+        step("Count the gate errors")
+        expect(befr_fn_value_errors(src)).to_equal(1)  # oracle: the gate's original incident class

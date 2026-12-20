@@ -1,0 +1,453 @@
+# Cold package-index semantic facts from one typed HIR module and a frozen SCV
+# inventory. The caller must provide the HIR emitted by lowering the supplied
+# source content; this pure boundary verifies inventory and path identity but
+# cannot reconstruct that lowering. No source-root discovery or persistence
+# occurs in this owner.
+
+use compiler.hir.hir_types.{HirModule}
+# Cycle-83: the codec-hosted twin. abi_interface's own hir_abi_interface_parts_v1
+# draw faults in the shard-stage2 binary (dict-walk codegen defect); the codec
+# unit's walk pool is proven clean. Output is byte-identical.
+use compiler.hir.hir_codec.{hir_codec_abi_interface_encoded_v1}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+use compiler.driver.scv.compile_source_inventory_core.{
+    CompileSourceInventoryV1, CompileSourceInventoryEntryV1,
+    CompileSourceInventoryReadV1, CompileSourceInventoryBindingV1,
+    compile_source_inventory_binding_reason_v1, compile_source_inventory_digest_v1,
+    compile_source_inventory_entry_valid_v1,
+    compile_source_inventory_path_valid_v1,
+    compile_source_inventory_find_v1
+}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_read_admitted_digest_v1}
+use compiler.driver.scv.compile_snapshot.{scv_compile_snapshot_open_v1}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use compiler.driver.cache.cold_hir_source_inventory_admission_v1.{
+    cold_hir_source_inventory_admit_v1,
+    cold_hir_source_inventory_admit_reader_owned_v1,
+    cold_hir_source_inventory_row_v1}
+
+struct ColdHirSemanticSeedV1:
+    module_identity: text
+    source_identity: text
+    source_digest: text
+    inventory_digest: text
+    abi_digest: text
+    direct_imports: [text]
+
+# Retain canonical typed ABI bytes with the compact graph seed while HIR is
+# live. The cold archive publisher consumes these bytes after source eviction.
+struct ColdHirTypedReceiptV1:
+    seed: ColdHirSemanticSeedV1
+    abi_payload: text
+    # One module-level symbol whose semantic identity is the complete typed
+    # public HIR ABI. The cold archive publisher may retain this compact row
+    # after HIR is evicted; it must still bind a real compiled action later.
+    interface_content: text = ""
+
+struct ColdHirSemanticInputV1:
+    module: HirModule
+    source_identity: text
+    source_content: text
+
+fn cold_hir_source_mismatch_evidence_v1(
+    source_root: text, source_paths: [text], source_module_names: [text],
+    hir_modules: Dict<text, HirModule>
+) -> text:
+    val root = source_root.replace("\\", "/")
+    var produced: Dict<text, bool> = {}
+    var index = 0
+    while index < source_paths.len():
+        val source = source_paths[index].replace("\\", "/")
+        # Receipt capture validates each physical source once. A later alias
+        # need not have its own retained HIR map entry.
+        if source.starts_with(root + "/") and produced.has(source):
+            index = index + 1
+            continue
+        val name = if index < source_module_names.len(): source_module_names[index] else: ""
+        var actual = ""
+        var module_name_empty = false
+        if name != "" and hir_modules.has(name):
+            val module = hir_modules[name]
+            actual = module.path.replace("\\", "/")
+            module_name_empty = module.name == ""
+        if not source.starts_with(root + "/") or actual != source or module_name_empty:
+            val shown_root = if root.len() > 256: root[:256] else: root
+            val shown_source = if source.len() > 256: source[:256] else: source
+            val shown_name = if name.len() > 256: name[:256] else: name
+            val shown_actual = if actual.len() > 256: actual[:256] else: actual
+            return "cold HIR path evidence: index={index} root='{shown_root}' source='{shown_source}' module='{shown_name}' hir='{shown_actual}'"
+        produced[source] = true
+        index = index + 1
+    "cold HIR path evidence: no mismatched lowered source located"
+
+fn _cold_hir_source_path_error_v1(
+    module: HirModule, source_root: text, source_identity: text
+) -> text:
+    if not compile_source_inventory_path_valid_v1(source_identity):
+        return "cold-hir-source-identity-invalid"
+    val normalized_root = source_root.replace("\\", "/")
+    if normalized_root == "" or normalized_root.ends_with("/"):
+        return "cold-hir-source-root-invalid"
+    if module.name == "" or
+            module.path.replace("\\", "/") !=
+                "{normalized_root}/{source_identity}":
+        return "cold-hir-module-source-mismatch"
+    ""
+
+# The ABI encode builds every canonical part text of the module's public
+# interface; only the finished payload is kept by the receipt. Unscoped, that
+# working set was immortal (no GC): measured +471 MB over 204 modules (2.3
+# MB/module) across phase3:hir:cold_receipts, which also runs in every MIR
+# shard worker. Same begin/pause/promote/end discipline as
+# hir_module_encode_retained_v1 (driver_hir_cache.spl). When a scope is
+# already live, fall back to the unscoped encode instead of borrowing it.
+# bug=native_build_per_worker_baseline_rss_2026_10_24
+fn _cold_hir_abi_interface_encoded_scoped_v1(module: HirModule) -> Result<text, text>:
+    if not transient_scope_begin():
+        return hir_codec_abi_interface_encoded_v1(module)
+    val abi = hir_codec_abi_interface_encoded_v1(module)
+    val paused = transient_scope_pause()
+    val promoted = paused and transient_promote(abi)
+    val ended = transient_scope_end()
+    if not paused or not promoted or not ended:
+        return Err("cold-hir-abi-scratch-ownership-failed")
+    abi
+
+fn _cold_hir_receipt_from_entry_v1(
+    module: HirModule, module_identity: text,
+    source_identity: text,
+    source_digest: text,
+    source_byte_count: i64,
+    inventory_digest: text,
+    source: CompileSourceInventoryEntryV1
+) -> Result<ColdHirTypedReceiptV1, text>:
+    if source.source_identity != source_identity or
+            not compile_source_inventory_entry_valid_v1(source) or
+            source.content_digest != source_digest or
+            source.byte_count != source_byte_count:
+        return Err("cold-hir-source-content-mismatch")
+    val abi = _cold_hir_abi_interface_encoded_scoped_v1(module)
+    if abi.is_err():
+        return Err("cold-hir-abi-unresolved:{abi.unwrap_err()}:module={module_identity}:source={source_identity}")
+    var imports: [text] = []
+    for imported in module.imports:
+        val module_path = imported.module_path
+        if module_path == "" or module_path.contains("\n") or
+                module_path.contains("\r") or module_path.contains("|"):
+            return Err("cold-hir-import-invalid")
+        imports.push(module_path)
+    val sorted_imports = canonical_identity_sort_texts(imports)
+    var unique_imports: [text] = []
+    for module_path in sorted_imports:
+        if unique_imports.len() == 0 or
+                unique_imports[unique_imports.len() - 1] != module_path:
+            unique_imports.push(module_path)
+    val payload = abi.unwrap()
+    val seed = ColdHirSemanticSeedV1(
+        module_identity, source_identity, source.content_digest,
+        inventory_digest, sha256_text(payload), unique_imports)
+    if module_identity == "" or module_identity.contains("|") or
+            module_identity.contains("\n") or module_identity.contains("\r"):
+        return Err("cold-hir-module-identity-invalid")
+    val interface_content =
+        "symbol|{module_identity}|module|{seed.abi_digest}|{seed.abi_digest}"
+    Ok(ColdHirTypedReceiptV1(seed, payload, interface_content))
+
+fn cold_hir_typed_receipt_from_admitted_entry_v1(
+    module: HirModule, source_root: text, source_identity: text,
+    source_content: text, admitted_inventory_digest: text,
+    source: CompileSourceInventoryEntryV1
+) -> Result<ColdHirTypedReceiptV1, text>:
+    val path_error = _cold_hir_source_path_error_v1(
+        module, source_root, source_identity)
+    if path_error != "":
+        return Err(path_error)
+    if admitted_inventory_digest.len() != 64:
+        return Err("cold-hir-inventory-mismatch")
+    _cold_hir_receipt_from_entry_v1(module, module.name, source_identity,
+        sha256_text(source_content), source_content.len(),
+        admitted_inventory_digest, source)
+
+# Phase-1 source owners retain SHA-256 and byte count after low-memory source
+# eviction. HIR can be paired with that receipt without reopening the snapshot.
+fn cold_hir_typed_receipt_from_admitted_digest_v1(
+    module: HirModule, module_identity: text,
+    source_root: text, source_identity: text,
+    source_digest: text, source_byte_count: i64,
+    admitted_inventory_digest: text, source: CompileSourceInventoryEntryV1
+) -> Result<ColdHirTypedReceiptV1, text>:
+    if module_identity == "" or module_identity.contains("|") or
+            module_identity.contains("\n") or module_identity.contains("\r"):
+        return Err("cold-hir-module-identity-invalid")
+    val path_error = _cold_hir_source_path_error_v1(
+        module, source_root, source_identity)
+    if path_error != "": return Err(path_error)
+    if admitted_inventory_digest.len() != 64:
+        return Err("cold-hir-inventory-mismatch")
+    _cold_hir_receipt_from_entry_v1(module, module_identity, source_identity, source_digest,
+        source_byte_count, admitted_inventory_digest, source)
+
+fn cold_hir_semantic_seed_from_admitted_entry_v1(
+    module: HirModule, source_root: text, source_identity: text,
+    source_content: text, admitted_inventory_digest: text,
+    source: CompileSourceInventoryEntryV1
+) -> Result<ColdHirSemanticSeedV1, text>:
+    # Legacy seed callers project the same once-encoded typed receipt.
+    match cold_hir_typed_receipt_from_admitted_entry_v1(
+            module, source_root, source_identity, source_content,
+            admitted_inventory_digest, source):
+        case Err(reason): Err(reason)
+        case Ok(receipt): Ok(receipt.seed)
+
+fn cold_hir_semantic_seed_v1(
+    module: HirModule,
+    source_root: text,
+    source_identity: text,
+    source_content: text,
+    inventory: CompileSourceInventoryV1,
+    expected_inventory_digest: text
+) -> Result<ColdHirSemanticSeedV1, text>:
+    val path_error = _cold_hir_source_path_error_v1(
+        module, source_root, source_identity)
+    if path_error != "": return Err(path_error)
+    val inventory_digest = compile_source_inventory_digest_v1(inventory)
+    if inventory_digest == "" or inventory_digest != expected_inventory_digest:
+        return Err("cold-hir-inventory-mismatch")
+    val source_index = compile_source_inventory_find_v1(
+        inventory.entries, source_identity)
+    if source_index < 0:
+        return Err("cold-hir-source-absent")
+    cold_hir_semantic_seed_from_admitted_entry_v1(
+        module, source_root, source_identity, source_content,
+        inventory_digest, inventory.entries[source_index])
+
+fn cold_hir_semantic_seeds_v1(
+    inputs: [ColdHirSemanticInputV1],
+    source_root: text,
+    inventory: CompileSourceInventoryV1,
+    expected_inventory_digest: text
+) -> Result<[ColdHirSemanticSeedV1], text>:
+    val inventory_digest = compile_source_inventory_digest_v1(inventory)
+    if inventory_digest == "" or inventory_digest != expected_inventory_digest:
+        return Err("cold-hir-inventory-mismatch")
+    var source_indices: Dict<text, i64> = {}
+    var index = 0
+    while index < inventory.entries.len():
+        source_indices[inventory.entries[index].source_identity] = index
+        index = index + 1
+    var seeds: [ColdHirSemanticSeedV1] = []
+    var produced: Dict<text, bool> = {}
+    for input in inputs:
+        val path_error = _cold_hir_source_path_error_v1(
+            input.module, source_root, input.source_identity)
+        if path_error != "": return Err(path_error)
+        if not source_indices.has(input.source_identity):
+            return Err("cold-hir-source-absent")
+        if produced.has(input.source_identity):
+            return Err("cold-hir-source-duplicate")
+        match cold_hir_semantic_seed_from_admitted_entry_v1(
+                input.module, source_root, input.source_identity,
+                input.source_content, inventory_digest,
+                inventory.entries[source_indices[input.source_identity]]):
+            case Err(reason): return Err(reason)
+            case Ok(seed):
+                seeds.push(seed)
+                produced[input.source_identity] = true
+    for source in inventory.entries:
+        if source.source_identity.ends_with(".spl") and
+                not produced.has(source.source_identity):
+            return Err("cold-hir-source-missing:{source.source_identity}")
+    Ok(seeds)
+
+# Freeze only the sources actually lowered for this entry closure. The SCV
+# inventory may contain the whole checkout, so requiring every inventory row
+# here would turn an entry build into a full-tree compile. Physical aliases
+# share one receipt, while each supplied source still proves its frozen bytes.
+fn cold_hir_inventory_generation_binding_reason_v1(
+    expected_generation: i64, actual_generation: i64
+) -> text:
+    if expected_generation < 0 or actual_generation != expected_generation:
+        return "cold-hir-inventory-generation-mismatch"
+    "ok"
+
+# Receipt capture scope for one process. The whole-closure owner binds every
+# admitted closure row ("closure"). A per-file unit child
+# (SIMPLE_FILE_WORKER_UNIT=1) or a MIR-unit-scoped worker whose HIR loads were
+# restricted to its target closure (SIMPLE_MIR_SHARD_ONLY_PATHS) holds HIR only
+# for that selected closure, so it binds exactly the rows it holds
+# ("held-subset"): those receipts are what let compile_to_native record the
+# capsule identity of each object the worker publishes in its MIR-shard ledger,
+# which the link process replays against its own whole-closure receipts.
+# Full inventory needs one receipt per inventory source, which a subset can
+# never satisfy, so both unit children and restricted-load workers fail closed.
+fn cold_hir_receipt_capture_scope_v1(
+    full_inventory_cold: bool, file_worker_unit: bool,
+    hir_loads_restricted: bool = false
+) -> text:
+    if file_worker_unit:
+        if full_inventory_cold:
+            return "cold-hir-full-inventory-file-worker-unit"
+        return "held-subset"
+    if hir_loads_restricted:
+        if full_inventory_cold:
+            return "cold-hir-full-inventory-restricted-hir-loads"
+        return "held-subset"
+    "closure"
+
+# held_only (unit-child "held-subset" capture): every closure row is still
+# admitted against the frozen inventory (bytes, digest, snapshot row); only a
+# row whose module this process holds no HIR for is left without a receipt,
+# and an alias row of an unheld physical source may still produce it. A unit
+# that holds no closure row at all has nothing to publish and fails closed.
+fn _cold_hir_typed_receipts_from_lowered_sources_v1(
+    source_root: text, expected_source_inventory_digest: text,
+    admitted_inventory: CompileSourceInventoryReadV1,
+    snapshot_inventory: text, expected_snapshot_inventory_digest: text,
+    source_paths: [text], source_digests: [text],
+    source_byte_counts: [i64],
+    source_module_names: [text], hir_modules: Dict<text, HirModule>,
+    reader_owned: bool, held_only: bool
+) -> Result<[ColdHirTypedReceiptV1], text>:
+    # The structured CURRENT generation and the selected snapshot rows have
+    # different canonical encodings. Admit both, then bind every snapshot row
+    # to the typed source inventory before using its digest in package receipts.
+    val admission = if reader_owned:
+        cold_hir_source_inventory_admit_reader_owned_v1(source_root,
+            expected_source_inventory_digest, admitted_inventory, snapshot_inventory,
+            expected_snapshot_inventory_digest, source_paths.len(), source_digests.len(),
+            source_byte_counts.len(), source_module_names.len())?
+    else:
+        cold_hir_source_inventory_admit_v1(source_root,
+            expected_source_inventory_digest, admitted_inventory, snapshot_inventory,
+            expected_snapshot_inventory_digest, source_paths.len(), source_digests.len(),
+            source_byte_counts.len(), source_module_names.len())?
+    var receipts: [ColdHirTypedReceiptV1] = []
+    var receipt_errors: [text] = []
+    var produced: Dict<text, bool> = {}
+    var source_index = 0
+    while source_index < source_paths.len():
+        val source_digest = source_digests[source_index]
+        val source_byte_count = source_byte_counts[source_index]
+        val row = cold_hir_source_inventory_row_v1(admission, source_index,
+            source_paths[source_index], source_digest, source_byte_count,
+            source_module_names[source_index])?
+        val identity = row.source_identity
+        val entry = row.inventory_entry
+        if not produced.has(identity):
+            val module_name = source_module_names[source_index]
+            if not hir_modules.has(module_name):
+                if not held_only:
+                    return Err("cold-hir-lowered-module-missing:{module_name}")
+                source_index = source_index + 1
+                continue
+            match cold_hir_typed_receipt_from_admitted_digest_v1(
+                    hir_modules[module_name], module_name, admission.normalized_root, identity,
+                    source_digest, source_byte_count, expected_snapshot_inventory_digest, entry):
+                case Err(reason):
+                    if not reason.starts_with("cold-hir-abi-unresolved:"):
+                        return Err(reason)
+                    receipt_errors.push(reason)
+                case Ok(receipt):
+                    receipts.push(receipt)
+            # Each admitted source is visited once, including failed sources.
+            # Collect independent ABI failures without publishing partial receipts.
+            produced[identity] = true
+        source_index = source_index + 1
+    if receipt_errors.len() > 0:
+        return Err(receipt_errors.join("\n"))
+    if held_only and receipts.len() == 0:
+        return Err("cold-hir-file-worker-unit-receipts-empty")
+    Ok(receipts)
+
+fn cold_hir_typed_receipts_from_lowered_sources_v1(
+    source_root: text, expected_source_inventory_digest: text,
+    admitted_inventory: CompileSourceInventoryReadV1,
+    snapshot_inventory: text, expected_snapshot_inventory_digest: text,
+    source_paths: [text], source_digests: [text],
+    source_byte_counts: [i64], source_module_names: [text],
+    hir_modules: Dict<text, HirModule>
+) -> Result<[ColdHirTypedReceiptV1], text>:
+    _cold_hir_typed_receipts_from_lowered_sources_v1(source_root,
+        expected_source_inventory_digest, admitted_inventory,
+        snapshot_inventory, expected_snapshot_inventory_digest,
+        source_paths, source_digests, source_byte_counts,
+        source_module_names, hir_modules, false, false)
+
+fn cold_hir_typed_receipts_from_held_sources_v1(
+    source_root: text, expected_source_inventory_digest: text,
+    admitted_inventory: CompileSourceInventoryReadV1,
+    snapshot_inventory: text, expected_snapshot_inventory_digest: text,
+    source_paths: [text], source_digests: [text],
+    source_byte_counts: [i64], source_module_names: [text],
+    hir_modules: Dict<text, HirModule>
+) -> Result<[ColdHirTypedReceiptV1], text>:
+    _cold_hir_typed_receipts_from_lowered_sources_v1(source_root,
+        expected_source_inventory_digest, admitted_inventory,
+        snapshot_inventory, expected_snapshot_inventory_digest,
+        source_paths, source_digests, source_byte_counts,
+        source_module_names, hir_modules, false, true)
+
+# Keep the verified generation in its reader ownership domain. A session-owned
+# decode may not enter the process memo. Reuse it here for generation binding
+# and receipt construction without extending its lifetime.
+# reason: held_only selects the source membership scope already admitted by the driver
+@allow(primitive_api)
+pub(up) fn cold_hir_typed_receipts_from_reader_owned_snapshot_v1(
+    checkout_root: text, source_root: text, inventory_cache_root: text,
+    binding: CompileSourceInventoryBindingV1, inventory_generation_text: text,
+    revision_id: text, commit_id: text, tree_id: text, held_only: bool,
+    source_paths: [text], source_digests: [text],
+    source_byte_counts: [i64], source_module_names: [text],
+    hir_modules: Dict<text, HirModule>
+) -> Result<[ColdHirTypedReceiptV1], text>:
+    # Another build may publish a new CURRENT while this worker lowers HIR.
+    val admitted = compile_source_inventory_read_admitted_digest_v1(
+        inventory_cache_root, binding.source_inventory_digest)
+    if not admitted.valid:
+        return Err("cold HIR inventory admission failed: {admitted.reason}")
+    val binding_reason = compile_source_inventory_binding_reason_v1(binding, admitted.digest)
+    if binding_reason != "ok":
+        return Err("cold HIR inventory admission failed: {binding_reason}")
+
+    val snapshot = scv_compile_snapshot_open_v1(
+        checkout_root, source_root, revision_id, commit_id, tree_id, binding.snapshot_manifest_digest)
+    if not snapshot.valid:
+        return Err("cold HIR snapshot admission failed: {snapshot.reason}")
+    # The snapshot digest covers selected rows. Verify them independently of
+    # the wider inventory digest before constructing typed receipts.
+    val snapshot_inventory = match file_read_regular_no_follow_bounded(
+            "{source_root}/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024):
+        case Ok(content): content
+        case Err(reason): return Err("cold HIR snapshot inventory read failed: {reason}")
+    match admitted.inventory:
+        case Some(inventory):
+            # Compare canonical text as the authority publisher writes it.
+            # Native Stage 2 can retain the input handle through to_i64().
+            if inventory.generation < 0 or inventory_generation_text != "{inventory.generation}":
+                val bounded_generation_text = if inventory_generation_text.len() > 32:
+                    inventory_generation_text[:32]
+                else:
+                    inventory_generation_text
+                return Err("cold HIR inventory generation mismatch: raw='{bounded_generation_text}' raw_len={inventory_generation_text.len()} admitted={inventory.generation} admitted_digest={admitted.digest}")
+        case _:
+            return Err("cold HIR inventory payload missing")
+
+    match _cold_hir_typed_receipts_from_lowered_sources_v1(source_root,
+            binding.source_inventory_digest, admitted, snapshot_inventory,
+            binding.snapshot_manifest_digest, source_paths, source_digests,
+            source_byte_counts, source_module_names, hir_modules, true, held_only):
+        case Ok(receipts): Ok(receipts)
+        case Err(reason): Err("cold HIR receipt capture failed: {reason}")
+
+export ColdHirSemanticSeedV1, ColdHirSemanticInputV1
+export ColdHirTypedReceiptV1, cold_hir_typed_receipt_from_admitted_entry_v1
+export cold_hir_typed_receipt_from_admitted_digest_v1
+export cold_hir_semantic_seed_v1, cold_hir_semantic_seeds_v1
+export cold_hir_semantic_seed_from_admitted_entry_v1
+export cold_hir_typed_receipts_from_lowered_sources_v1
+export cold_hir_typed_receipts_from_held_sources_v1
+export cold_hir_receipt_capture_scope_v1
+export cold_hir_inventory_generation_binding_reason_v1
+export cold_hir_source_mismatch_evidence_v1

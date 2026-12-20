@@ -1,0 +1,89 @@
+"""
+# SDN facade enum origin
+
+The compatibility package may be indexed as lib.sdn.__init__ while its
+physical enum lives in lib.common.sdn.value. Callable signatures from the
+facade must bind that enum, not an unrelated same-named sibling.
+"""
+# @req REQ-COMPILER-HIR-001
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+describe "SDN compatibility facade physical enum origin":
+    it "lowers a consumer of both typed facade callables with the canonical enum":
+        val logger = Logger(level: 0)
+        val value_src = "pub enum SdnValue:\n    Null\n    Bool(bool)\n    Int(i64)\n    Float(f64)\n    String(text)\n    Array([SdnValue])\n    Dict(Dict<text, SdnValue>)\n    Table(headers: [text], rows: [[SdnValue]])"
+        val parser_src = "use lib.common.sdn.value.\{SdnValue\}\npub fn parse(input: text) -> Result<SdnValue, text>:\n    Ok(SdnValue.Null)"
+        val io_src = "pub fn file_read(path: text) -> text:\n    path"
+        val facade_src = file_read("src/lib/sdn/__init__.spl")
+        val other_src = "pub enum SdnValue:\n    Unrelated"
+        val consumer_src = "use lib.sdn.__init__.\{parse_file, render_value, SdnValue\}\nfn read(path: text) -> Result<SdnValue, text>:\n    parse_file(path)\nfn render(value: SdnValue) -> text:\n    render_value(value, 0)"
+        val callable_src = "use lib.sdn.__init__.\{parse_file, render_value\}\nfn read(path: text) -> text:\n    val parsed = parse_file(path)\n    \"done\""
+        val sources = [
+            SourceFile(path: "src/lib/common/sdn/value.spl", content: value_src, module_name: "lib.common.sdn.value"),
+            SourceFile(path: "src/lib/common/sdn/parser.spl", content: parser_src, module_name: "lib.common.sdn.parser"),
+            SourceFile(path: "src/lib/io_runtime.spl", content: io_src, module_name: "lib.io_runtime"),
+            SourceFile(path: "src/lib/sdn/__init__.spl", content: facade_src, module_name: "lib.sdn.__init__"),
+            SourceFile(path: "src/lib/sdn/unrelated.spl", content: other_src, module_name: "lib.sdn.unrelated"),
+            SourceFile(path: "src/app/sdn_origin_probe.spl", content: consumer_src, module_name: "app.sdn_origin_probe"),
+            SourceFile(path: "src/app/sdn_callable_probe.spl", content: callable_src, module_name: "app.sdn_callable_probe")
+        ]
+        var modules: Dict<text, Module> = {}
+        for source in sources:
+            modules[source.module_name] = parse_full_frontend(source.content, source.path, source.module_name, logger)
+        val result = module_surfaces_from_modules(modules, sources)
+        expect(result.is_ok()).to_equal(true)
+        if result.is_ok():
+            val surfaces = result.unwrap()
+            var lowering = hirlowering_for_module("src/app/sdn_origin_probe.spl", surfaces)
+            val hir = lowering.lower_module(modules["app.sdn_origin_probe"])
+            expect(lowering.errors.len()).to_equal(0)
+            val enum_id = hir.symbols.lookup_or_invalid("SdnValue")
+            expect(enum_id.is_valid()).to_equal(true)
+            if enum_id.is_valid():
+                expect(hir.symbols.symbol_defining_module_scalar_raw(enum_id.id)).to_equal("lib.common.sdn.value")
+
+            var facade_lowering = hirlowering_for_module("src/lib/sdn/__init__.spl", surfaces)
+            val facade_hir = facade_lowering.lower_module(modules["lib.sdn.__init__"])
+            expect(facade_lowering.errors.len()).to_equal(0)
+
+            var callable_lowering = hirlowering_for_module("src/app/sdn_callable_probe.spl", surfaces)
+            val callable_hir = callable_lowering.lower_module(modules["app.sdn_callable_probe"])
+            expect(callable_lowering.errors.len()).to_equal(0)
+            val read_id = callable_hir.symbols.lookup_or_invalid("parse_file")
+            val render_id = callable_hir.symbols.lookup_or_invalid("render_value")
+            expect(read_id.is_valid()).to_equal(true)
+            expect(render_id.is_valid()).to_equal(true)
+            if read_id.is_valid() and render_id.is_valid():
+                val read_type = callable_hir.symbols.get_symbol_type_raw(read_id.id)
+                val render_type = callable_hir.symbols.get_symbol_type_raw(render_id.id)
+                expect(read_type.is_some()).to_equal(true)
+                expect(render_type.is_some()).to_equal(true)
+                if read_type.is_some() and render_type.is_some():
+                    match read_type.unwrap().kind:
+                        case HirTypeKind.Function(_, returned, _):
+                            match returned.kind:
+                                case HirTypeKind.Result(ok, _):
+                                    match ok.kind:
+                                        case HirTypeKind.Named(symbol, _):
+                                            expect(callable_hir.symbols.symbol_defining_module_scalar_raw(symbol.id)).to_equal("lib.common.sdn.value")
+                                        case _: panic("parse_file lost its named SDN result")
+                                case _: panic("parse_file lost its Result return")
+                        case _: panic("parse_file lost its callable signature")
+                    match render_type.unwrap().kind:
+                        case HirTypeKind.Function(params, _, _):
+                            expect(params.len()).to_equal(2)
+                            if params.len() == 2:
+                                match params[0].kind:
+                                    case HirTypeKind.Named(symbol, _):
+                                        expect(callable_hir.symbols.symbol_defining_module_scalar_raw(symbol.id)).to_equal("lib.common.sdn.value")
+                                    case _: panic("render_value lost its named SDN parameter")
+                        case _: panic("render_value lost its callable signature")

@@ -1,0 +1,550 @@
+#![allow(primitive_api)] # Side-table writers expose Result<bool, text> and bool mutation status aligned with sibling database modules.
+"""Side-table storage, validation, candidate projection, and locked byte-preserving writers for Tracking DB v2."""
+
+use nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow, split_sdn_row, strip_quotes}
+use nogc_sync_mut.database.checker.{DbIssue, check_required_fields, check_empty_required}
+use nogc_sync_mut.database.atomic.{FileLock}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
+use std.io_runtime.{read_file_text_result}
+use std.nogc_sync_mut.database.csm_seal.{
+    csm_verify, csm_strip_legacy_header, csm_seal_add, csm_seal_prune,
+    csm_writer_algo, csm_policy_listed, CSM_OK, CSM_CORRUPT,
+    CSM_MERGED_UNSEALED, CSM_MISSING, CSM_LEGACY
+}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingApplicability, TrackingScopeConfidence,
+    TrackingSelectorDim, TrackingScopeSelector, TrackingComponentFamily,
+    TrackingComponent, TrackingWorkKind, TrackingEstimateMetric,
+    TrackingEstimateState, TrackingEstimateConfidence, TrackingUnknownReason,
+    TrackingEffortEstimate, TrackingClassification,
+    tracking_kind_to_text,
+    tracking_applicability_to_text, tracking_applicability_parse,
+    tracking_confidence_to_text, tracking_confidence_parse,
+    tracking_component_to_text, tracking_component_parse,
+    tracking_component_candidate_for_path, tracking_legacy_area_to_component,
+    tracking_work_kind_to_text, tracking_work_kind_parse,
+    tracking_classification_columns, tracking_platform_parse, tracking_arch_parse
+}
+use nogc_sync_mut.database.tracking_v2_tables.{
+    v2_id_col, v2_table_name, validate_v2_aux_tables
+}
+
+pub val BUG_CLASSIFICATION_TABLE: text = "bug_classification"
+pub val TODO_CLASSIFICATION_TABLE: text = "todo_classification"
+pub val FEATURE_CLASSIFICATION_TABLE: text = "feature_classification"
+pub val TASK_CLASSIFICATION_TABLE: text = "task_classification"
+
+pub fn classification_table_name(kind: TrackingKind) -> text:
+    v2_table_name(kind, "classification")
+
+pub fn classification_id_column(kind: TrackingKind) -> text:
+    v2_id_col(kind)
+
+fn _tcls_field_safe(value: text) -> bool:
+    not value.contains("\n") and not value.contains("\r") and not value.contains("\0")
+
+pub fn classification_to_row(id_col: text, c: TrackingClassification) -> SdnRow:
+    val row = SdnRow.empty()
+    row.set(id_col, c.item_id)
+    row.set("applicability", tracking_applicability_to_text(c.applicability))
+    row.set("component_id", tracking_component_to_text(c.component))
+    row.set("work_kind", tracking_work_kind_to_text(c.work_kind))
+    row.set("confidence", tracking_confidence_to_text(c.confidence))
+    row.set("root_owner_ref", c.root_owner_ref)
+    row.set("review_ref", c.review_ref)
+    row.set("assessed_at", c.assessed_at)
+    row.set("assessed_by", c.assessed_by)
+    row
+
+pub fn classification_from_row(id_col: text, row: SdnRow) -> Result<TrackingClassification, text>:
+    val item_id = (row.get(id_col) ?? "").trim()
+    if item_id == "":
+        return Err("missing {id_col}")
+    val app_raw = row.get("applicability") ?? ""
+    val app = match tracking_applicability_parse(app_raw):
+        Some(v): v
+        None: return Err("invalid applicability '{app_raw}'")
+    val comp_raw = row.get("component_id") ?? ""
+    val comp = match tracking_component_parse(comp_raw):
+        Some(v): v
+        None: return Err("invalid component_id '{comp_raw}'")
+    val wk_raw = row.get("work_kind") ?? ""
+    val wk = match tracking_work_kind_parse(wk_raw):
+        Some(v): v
+        None: return Err("invalid work_kind '{wk_raw}'")
+    val conf_raw = row.get("confidence") ?? ""
+    val conf = match tracking_confidence_parse(conf_raw):
+        Some(v): v
+        None: return Err("invalid confidence '{conf_raw}'")
+    Ok(TrackingClassification(
+        item_id: item_id,
+        applicability: app,
+        component: comp,
+        work_kind: wk,
+        confidence: conf,
+        root_owner_ref: row.get("root_owner_ref") ?? "",
+        review_ref: row.get("review_ref") ?? "",
+        assessed_at: row.get("assessed_at") ?? "",
+        assessed_by: row.get("assessed_by") ?? ""
+    ))
+
+pub fn effective_classification_in_db(db: SdnDatabase, table_name: text, id_col: text, item_id: text) -> TrackingClassification?:
+    val table = match db.get_table(table_name):
+        Some(t): t
+        None: return None
+    var best: TrackingClassification? = None
+    var best_date = ""
+    for row in table.valid_rows():
+        val rid = (row.get(id_col) ?? "").trim()
+        if rid != item_id:
+            continue
+        match classification_from_row(id_col, row):
+            Ok(parsed):
+                if not best.? or parsed.assessed_at >= best_date:
+                    best = Some(parsed)
+                    best_date = parsed.assessed_at
+            Err(_):
+                pass
+    best
+
+pub fn upsert_classification_in_sdn(mut db: SdnDatabase, table_name: text, id_col: text, c: TrackingClassification) -> bool:
+    if c.item_id.trim() == "":
+        return false
+    if not _tcls_field_safe(c.item_id) or not _tcls_field_safe(c.root_owner_ref) or not _tcls_field_safe(c.review_ref) or not _tcls_field_safe(c.assessed_at) or not _tcls_field_safe(c.assessed_by):
+        return false
+    val cols = tracking_classification_columns(id_col)
+    var table = match db.get_table_mut(table_name):
+        Some(existing): existing
+        None: SdnTable.new(table_name, cols)
+    if table.columns != cols:
+        return false
+    var kept: [SdnRow] = []
+    for row in table.rows:
+        val rid = (row.get(id_col) ?? "").trim()
+        if rid != c.item_id:
+            kept.push(row)
+    kept.push(classification_to_row(id_col, c))
+    table.rows = kept
+    table.rebuild_index()
+    db.set_table(table_name, table)
+    true
+
+pub fn validate_classification_table(db: SdnDatabase, kind: TrackingKind, primary_ids: Dict<text, bool>, db_name: text) -> [DbIssue]:
+    var issues: [DbIssue] = []
+    val table_name = classification_table_name(kind)
+    val id_col = classification_id_column(kind)
+    val table_opt = db.get_table(table_name)
+    if val Some(table) = table_opt:
+        val cols = tracking_classification_columns(id_col)
+        for issue in check_required_fields(table, cols, db_name):
+            issues.push(issue)
+        if table.columns != cols:
+            issues.push(DbIssue(
+                db_name: db_name,
+                severity: "error",
+                issue_type: "schema_mismatch",
+                message: "Table '{table_name}' columns do not match v2 classification schema",
+                auto_fixable: false
+            ))
+        else:
+            for issue in check_empty_required(table, id_col, db_name):
+                issues.push(issue)
+            var row_idx = 0
+            for row in table.valid_rows():
+                val rid = (row.get(id_col) ?? "").trim()
+                if rid != "" and not primary_ids.contains_key(rid):
+                    issues.push(DbIssue(
+                        db_name: db_name,
+                        severity: "error",
+                        issue_type: "orphan_ref",
+                        message: "Table '{table_name}': '{id_col}' references unknown id '{rid}'",
+                        auto_fixable: false
+                    ))
+                match classification_from_row(id_col, row):
+                    Ok(_): pass
+                    Err(reason):
+                        val label = if rid != "": rid else: "row_{row_idx}"
+                        issues.push(DbIssue(
+                            db_name: db_name,
+                            severity: "error",
+                            issue_type: "invalid_enum",
+                            message: "Table '{table_name}' row '{label}': {reason}",
+                            auto_fixable: false
+                        ))
+                row_idx = row_idx + 1
+    for issue in validate_v2_aux_tables(db, kind, primary_ids, db_name):
+        issues.push(issue)
+    issues
+
+fn _tcls_latest_row(db: SdnDatabase, table_name: text, id_col: text, item_id: text) -> SdnRow?:
+    val table = match db.get_table(table_name):
+        Some(t): t
+        None: return None
+    var best: SdnRow? = None
+    for row in table.valid_rows():
+        if (row.get(id_col) ?? "").trim() == item_id:
+            best = Some(row)
+    best
+
+# §12 candidate projection for bugs: NEVER assumes unclassified or shared-looking
+# paths are reviewed `common`. Preserves platform-only selectors cleanly.
+pub fn project_bug_v2_candidate(db: SdnDatabase, bug_id: text, status: text, file_path: text, title: text) -> (TrackingClassification, [TrackingScopeSelector]):
+    if val Some(explicit) = effective_classification_in_db(db, BUG_CLASSIFICATION_TABLE, "bug_id", bug_id):
+        return (explicit, [])
+    var app = TrackingApplicability.Unknown
+    var conf = TrackingScopeConfidence.Unreviewed
+    var comp = tracking_component_candidate_for_path(file_path)
+    var selectors: [TrackingScopeSelector] = []
+    var root_ref = file_path
+
+    if val Some(srow) = _tcls_latest_row(db, "bug_scope", "bug_id", bug_id):
+        val scope = (srow.get("scope") ?? "").trim().lower()
+        val root_layer = (srow.get("root_layer") ?? "").trim()
+        if root_layer != "":
+            root_ref = root_layer
+            val path_comp = tracking_component_candidate_for_path(root_layer)
+            if path_comp.family != TrackingComponentFamily.Unknown:
+                comp = path_comp
+            else:
+                val area_comp = tracking_legacy_area_to_component(root_layer)
+                if area_comp.family != TrackingComponentFamily.Unknown:
+                    comp = area_comp
+        if scope.starts_with("platform-only:"):
+            val target = scope.substring(14).trim()
+            if val Some(p) = tracking_platform_parse(target):
+                app = TrackingApplicability.PlatformSpecific
+                conf = TrackingScopeConfidence.Candidate
+                selectors.push(TrackingScopeSelector(item_id: bug_id, group_id: "primary", dimension: TrackingSelectorDim.TargetOs, value: _tcls_plat_str(p)))
+            elif val Some(a) = tracking_arch_parse(target):
+                app = TrackingApplicability.PlatformSpecific
+                conf = TrackingScopeConfidence.Candidate
+                selectors.push(TrackingScopeSelector(item_id: bug_id, group_id: "primary", dimension: TrackingSelectorDim.TargetArch, value: _tcls_arch_str(a)))
+        elif scope == "common":
+            app = TrackingApplicability.Common
+            conf = TrackingScopeConfidence.Candidate
+        elif scope == "shared-layer" or scope == "compiler" or scope == "lib":
+            app = TrackingApplicability.Unknown
+            conf = TrackingScopeConfidence.Candidate
+            if comp.family == TrackingComponentFamily.Unknown:
+                comp = tracking_legacy_area_to_component(scope)
+
+    val st_low = status.trim().lower()
+    val wk = if st_low == "fix-implemented-verification-pending" or st_low == "verification_pending" or st_low == "wait-verify":
+        TrackingWorkKind.Verification
+    elif title.lower().contains("perf") or title.lower().contains("rss") or title.lower().contains("timeout"):
+        TrackingWorkKind.Performance
+    else:
+        TrackingWorkKind.Implementation
+
+    if comp.family != TrackingComponentFamily.Unknown and conf == TrackingScopeConfidence.Unreviewed:
+        conf = TrackingScopeConfidence.Candidate
+
+    val cls = TrackingClassification(
+        item_id: bug_id,
+        applicability: app,
+        component: comp,
+        work_kind: wk,
+        confidence: conf,
+        root_owner_ref: root_ref,
+        review_ref: "",
+        assessed_at: "",
+        assessed_by: "migration_candidate_v2"
+    )
+    (cls, selectors)
+
+fn _tcls_plat_str(p: TrackingPlatform) -> text:
+    match p:
+        TrackingPlatform.Linux: "linux"
+        TrackingPlatform.Windows: "windows"
+        TrackingPlatform.Macos: "macos"
+        TrackingPlatform.Freebsd: "freebsd"
+        TrackingPlatform.Simpleos: "simpleos"
+        TrackingPlatform.Baremetal: "baremetal"
+        TrackingPlatform.Web: "web"
+        TrackingPlatform.Unknown: "unknown"
+
+fn _tcls_arch_str(a: TrackingArch) -> text:
+    match a:
+        TrackingArch.X86_64: "x86_64"
+        TrackingArch.Aarch64: "aarch64"
+        TrackingArch.Riscv64: "riscv64"
+        TrackingArch.Arm32: "arm32"
+        TrackingArch.X86_32: "x86_32"
+        TrackingArch.Riscv32: "riscv32"
+        TrackingArch.Wasm32: "wasm32"
+        TrackingArch.Wasm64: "wasm64"
+        TrackingArch.Unknown: "unknown"
+
+pub fn project_todo_v2_candidate(db: SdnDatabase, todo_id: text, keyword: text, area: text, file_path: text, desc: text, status: text) -> TrackingClassification:
+    if val Some(explicit) = effective_classification_in_db(db, TODO_CLASSIFICATION_TABLE, "todo_id", todo_id):
+        return explicit
+    var comp = tracking_legacy_area_to_component(area)
+    if comp.family == TrackingComponentFamily.Unknown:
+        comp = tracking_component_candidate_for_path(file_path)
+    val dlow = desc.lower()
+    val path_low = file_path.replace("\\", "/").trim().lower()
+    val wk = if dlow.contains("verify") or dlow.contains("acceptance") or path_low.starts_with("test/"):
+        TrackingWorkKind.Verification
+    elif path_low.starts_with("doc/") and not path_low.starts_with("doc/08_tracking/"):
+        TrackingWorkKind.Documentation
+    elif dlow.contains("refactor"):
+        TrackingWorkKind.Refactor
+    elif dlow.contains("perf") or dlow.contains("rss"):
+        TrackingWorkKind.Performance
+    elif keyword.trim().upper() == "FIXME":
+        TrackingWorkKind.Implementation
+    elif comp.family == TrackingComponentFamily.Unknown:
+        TrackingWorkKind.Triage
+    else:
+        TrackingWorkKind.Implementation
+    val conf = if comp.family == TrackingComponentFamily.Unknown:
+        TrackingScopeConfidence.Unreviewed
+    else:
+        TrackingScopeConfidence.Candidate
+    TrackingClassification(
+        item_id: todo_id,
+        applicability: TrackingApplicability.Unknown,
+        component: comp,
+        work_kind: wk,
+        confidence: conf,
+        root_owner_ref: file_path,
+        review_ref: "",
+        assessed_at: "",
+        assessed_by: "migration_candidate_v2"
+    )
+
+pub fn project_feature_v2_candidate(db: SdnDatabase, feature_id: text, group: text, component: text, title: text, source_file: text, impl_path: text) -> TrackingClassification:
+    if val Some(explicit) = effective_classification_in_db(db, FEATURE_CLASSIFICATION_TABLE, "feature_id", feature_id):
+        return explicit
+    var comp = tracking_legacy_area_to_component(component)
+    if comp.family == TrackingComponentFamily.Unknown:
+        comp = tracking_legacy_area_to_component(group)
+    if comp.family == TrackingComponentFamily.Unknown:
+        comp = tracking_component_candidate_for_path(impl_path)
+    if comp.family == TrackingComponentFamily.Unknown:
+        comp = tracking_component_candidate_for_path(source_file)
+    val tlow = title.lower()
+    val wk = if tlow.contains("perf") or tlow.contains("bench"):
+        TrackingWorkKind.Performance
+    elif tlow.contains("spec") or tlow.contains("verify"):
+        TrackingWorkKind.Verification
+    elif tlow.contains("design"):
+        TrackingWorkKind.Design
+    else:
+        TrackingWorkKind.Implementation
+    val conf = if comp.family == TrackingComponentFamily.Unknown:
+        TrackingScopeConfidence.Unreviewed
+    else:
+        TrackingScopeConfidence.Candidate
+    TrackingClassification(
+        item_id: feature_id,
+        applicability: TrackingApplicability.Unknown,
+        component: comp,
+        work_kind: wk,
+        confidence: conf,
+        root_owner_ref: if impl_path != "": impl_path else: source_file,
+        review_ref: "",
+        assessed_at: "",
+        assessed_by: "migration_candidate_v2"
+    )
+
+pub fn project_task_v2_candidate(db: SdnDatabase, task_id: text, category: text, name: text) -> TrackingClassification:
+    if val Some(explicit) = effective_classification_in_db(db, TASK_CLASSIFICATION_TABLE, "task_id", task_id):
+        return explicit
+    val comp = tracking_legacy_area_to_component(category)
+    val conf = if comp.family == TrackingComponentFamily.Unknown:
+        TrackingScopeConfidence.Unreviewed
+    else:
+        TrackingScopeConfidence.Candidate
+    TrackingClassification(
+        item_id: task_id,
+        applicability: TrackingApplicability.Unknown,
+        component: comp,
+        work_kind: if name.lower().contains("refactor"): TrackingWorkKind.Refactor else: TrackingWorkKind.Implementation,
+        confidence: conf,
+        root_owner_ref: category,
+        review_ref: "",
+        assessed_at: "",
+        assessed_by: "migration_candidate_v2"
+    )
+
+pub fn default_unknown_effort_candidate(item_id: text, assessed_at: text) -> TrackingEffortEstimate:
+    TrackingEffortEstimate(
+        item_id: item_id,
+        estimate_id: "est_init_active",
+        phase: "remaining",
+        metric: TrackingEstimateMetric.Active,
+        state: TrackingEstimateState.Unknown,
+        low_min: None,
+        likely_min: None,
+        high_min: None,
+        confidence: TrackingEstimateConfidence.Unknown,
+        unknown_reason: TrackingUnknownReason.Untriaged,
+        basis_ref: "",
+        assessed_at: assessed_at,
+        assessed_by: "migration_candidate_v2"
+    )
+
+fn _tcls_format_table_lines(table: SdnTable) -> [text]:
+    val encoded = table.to_sdn()
+    val lines = encoded.split("\n")
+    var rows: [text] = []
+    var i = 1
+    while i < lines.len():
+        if lines[i].trim() != "":
+            rows.push(lines[i])
+        i = i + 1
+    rows
+
+fn _tcls_row_id_from_line(trimmed: text) -> text:
+    val parts = split_sdn_row(trimmed)
+    if parts.len() == 0:
+        return ""
+    strip_quotes(parts[0].trim()).trim()
+
+fn _tcls_db_has_primary_id(db: SdnDatabase, table_names: [text], item_id: text) -> bool:
+    for tname in table_names:
+        if val Some(t) = db.get_table(tname):
+            for row in t.rows:
+                if (row.get("id") ?? "").trim() == item_id:
+                    return true
+    false
+
+# Atomically splice/replace one or more side tables inside a non-sharded SDN DB
+# (`todo_db.sdn`, `feature_db.sdn`, `task_db.sdn`) while preserving all primary
+# and sibling side-table bytes and refreshing `.csm` seals when present.
+pub fn batch_write_side_tables_preserving_bytes(
+    path: text,
+    primary_table_names: [text],
+    tables_to_write: [SdnTable],
+    replace_ids: [text],
+    append_only: bool
+) -> Result<bool, text>:
+    if not file_exists(path):
+        return Err("database file not found: {path}")
+    var lock: FileLock = FileLock.for_file(path)
+    if not lock.try_acquire(5000):
+        return Err("could not acquire file lock for {path}")
+    val res = _tcls_batch_write_locked(path, primary_table_names, tables_to_write, replace_ids, append_only)
+    lock.release()
+    res
+
+fn _tcls_batch_write_locked(
+    path: text,
+    primary_table_names: [text],
+    tables_to_write: [SdnTable],
+    replace_ids: [text],
+    append_only: bool
+) -> Result<bool, text>:
+    if file_exists(path + ".wal"):
+        val wal = match read_file_text_result(path + ".wal"):
+            case Ok(value): value
+            case Err(_): return Err("cannot read WAL for {path}")
+        if wal.trim() != "":
+            return Err("pending WAL exists for {path}")
+
+    val original = match read_file_text_result(path):
+        case Ok(value): value
+        case Err(_): return Err("cannot read {path}")
+    val verdict = csm_verify(path, original)
+    if verdict.state == CSM_CORRUPT:
+        return Err("corrupt seal for {path}: {verdict.detail}")
+    if verdict.state == CSM_MISSING and csm_policy_listed(path):
+        return Err("missing required seal for {path}")
+    val has_seal = verdict.state == CSM_OK or verdict.state == CSM_MERGED_UNSEALED or verdict.state == CSM_LEGACY
+    var body = if verdict.state == CSM_LEGACY: csm_strip_legacy_header(original) else: original
+
+    val loaded_db = match SdnDatabase.load(path):
+        Some(d): d
+        None: return Err("cannot parse database {path}")
+    for rid in replace_ids:
+        if not _tcls_db_has_primary_id(loaded_db, primary_table_names, rid):
+            return Err("unknown item id '{rid}' in {path}")
+
+    val use_crlf = body.contains("\r\n")
+    var lf_body = body.replace("\r\n", "\n")
+
+    for t in tables_to_write:
+        if t.rows.len() == 0:
+            continue
+        val expected_header = "{t.name} |" + t.columns.join(", ") + "|"
+        val new_row_lines = _tcls_format_table_lines(t)
+        val lines = lf_body.split("\n")
+        var out_lines: [text] = []
+        var in_target = false
+        var found_header = false
+        var flushed = false
+
+        for raw in lines:
+            val trimmed = raw.trim()
+            if raw.starts_with(t.name + " |"):
+                if found_header or trimmed != expected_header:
+                    return Err("malformed or duplicate {t.name} header in {path}")
+                found_header = true
+                in_target = true
+                out_lines.push(raw)
+                continue
+            if in_target:
+                if trimmed == "" or (not raw.starts_with(" ") and not raw.starts_with("\t") and trimmed.contains(" |")):
+                    if not flushed:
+                        for nl in new_row_lines:
+                            out_lines.push(nl)
+                        flushed = true
+                    in_target = false
+                    out_lines.push(raw)
+                    continue
+                if not append_only and not trimmed.starts_with("#"):
+                    val rid = _tcls_row_id_from_line(trimmed)
+                    if replace_ids.contains(rid):
+                        continue
+            out_lines.push(raw)
+
+        if in_target and not flushed:
+            for nl in new_row_lines:
+                out_lines.push(nl)
+            flushed = true
+
+        lf_body = out_lines.join("\n")
+        if not found_header:
+            val sep = if lf_body.ends_with("\n"): "\n" else: "\n\n"
+            lf_body = lf_body + sep + expected_header + "\n" + new_row_lines.join("\n") + "\n"
+
+    val updated = if use_crlf: lf_body.replace("\n", "\r\n") else: lf_body
+    if has_seal:
+        val seal = csm_seal_add(path, updated, csm_writer_algo(path))
+        if seal == "":
+            return Err("failed to write .csm seal for {path}")
+        val published = file_atomic_write(path, updated)
+        if not published:
+            return Err("failed atomic write for {path}")
+        csm_seal_prune(path, seal)
+        return Ok(true)
+    if not file_atomic_write(path, updated):
+        return Err("failed atomic write for {path}")
+    Ok(true)
+
+pub fn upsert_side_classification_preserving_bytes(
+    path: text,
+    table_name: text,
+    id_col: text,
+    primary_table_names: [text],
+    c: TrackingClassification
+) -> Result<bool, text>:
+    if c.item_id.trim() == "":
+        return Err("classification item_id cannot be empty")
+    if not _tcls_field_safe(c.item_id) or not _tcls_field_safe(c.root_owner_ref) or not _tcls_field_safe(c.review_ref) or not _tcls_field_safe(c.assessed_at) or not _tcls_field_safe(c.assessed_by):
+        return Err("classification fields must be single-line safe")
+    var t = SdnTable.new(table_name, tracking_classification_columns(id_col))
+    t.add_row(classification_to_row(id_col, c))
+    batch_write_side_tables_preserving_bytes(path, primary_table_names, [t], [c.item_id], false)
+
+export BUG_CLASSIFICATION_TABLE, TODO_CLASSIFICATION_TABLE
+export FEATURE_CLASSIFICATION_TABLE, TASK_CLASSIFICATION_TABLE
+export classification_table_name, classification_id_column
+export classification_to_row, classification_from_row
+export effective_classification_in_db, upsert_classification_in_sdn
+export validate_classification_table
+export project_bug_v2_candidate, project_todo_v2_candidate
+export project_feature_v2_candidate, project_task_v2_candidate
+export default_unknown_effort_candidate
+export batch_write_side_tables_preserving_bytes, upsert_side_classification_preserving_bytes

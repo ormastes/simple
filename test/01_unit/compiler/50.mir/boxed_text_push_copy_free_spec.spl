@@ -1,0 +1,135 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/text_extern_abi.spl
+"""
+# The boxed text copy made for `rt_string_builder_push` is freed after the call (seed #14486 twin)
+
+`rt_string_builder_push(sb, piece)` takes its text argument as a boxed runtime string, so the
+call lowering copies the piece with `rt_string_new(ptr, len)` (`box_text_abi_args`). The runtime
+copies the bytes into the builder's own buffer and keeps no reference to that copy; nothing freed
+it, so every push of a piece of two or more bytes leaked one string (todo 878). The lowering now
+emits `rt_string_free(copy)` right after the push. Other boxed-text callees
+(`rt_text_to_bytes`, the socket address owners) keep their copy: nothing shows they do not keep
+or return it.
+
+These examples lower source with the pure-Simple MirLowering and inspect the MIR; the native
+effect needs a compiler rebuilt from this tree.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+val PUSH_SOURCE = """
+extern fn rt_string_builder_push(handle: i64, part: text) -> i64
+extern fn rt_text_to_bytes(s: text) -> [u8]
+
+fn push_piece(sb: i64, piece: text) -> i64:
+    rt_string_builder_push(sb, piece)
+
+fn push_twice(sb: i64, a: text, b: text) -> i64:
+    rt_string_builder_push(sb, a)
+    rt_string_builder_push(sb, b)
+
+fn to_bytes(s: text) -> i64:
+    val bytes = rt_text_to_bytes(s)
+    bytes.len()
+"""
+
+fn op_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn push_mir() -> MirModule:
+    val module = parse_full_frontend(PUSH_SOURCE, "boxed_text_push.spl", "boxed_text_push.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("boxed_text_push.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.lower_module(hir)
+
+var _PUSH_MIR: MirModule? = None
+
+fn cached_mir() -> MirModule:
+    if not _PUSH_MIR.?:
+        _PUSH_MIR = Some(push_mir())
+    _PUSH_MIR.unwrap()
+
+fn function_named(mir: MirModule, name: text) -> MirFunction?:
+    for function in mir.functions.values():
+        val dot = function.name.rfind(".")
+        val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
+        if short == name:
+            return Some(function)
+    None
+
+fn copy_frees(name: text, callee: text) -> [i64]:
+    """[`rt_string_new` copies passed to `callee`, those freed by an `rt_string_free` AFTER that
+    call in the same block, frees that come before it]; [-1, -1, -1] when the function is missing."""
+    val found = function_named(cached_mir(), name)
+    if not found.?:
+        return [-1, -1, -1]
+    val function = found.unwrap()
+    var copies = 0
+    var freed_after = 0
+    var freed_before = 0
+    for block in function.blocks:
+        var made: Dict<i64, bool> = {}
+        var passed: Dict<i64, bool> = {}
+        var before: Dict<i64, bool> = {}
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(dest, func, args):
+                    val called = callee_name(func)
+                    if called == "rt_string_new":
+                        if val d = dest:
+                            made[d.id] = true
+                    elif called == callee:
+                        for arg in args:
+                            val id = op_local(arg)
+                            if made.contains(id):
+                                passed[id] = true
+                                copies = copies + 1
+                    elif called == "rt_string_free" and args.len() == 1:
+                        val id = op_local(args[0])
+                        if passed.contains(id):
+                            freed_after = freed_after + 1
+                        elif made.contains(id):
+                            before[id] = true
+                            freed_before = freed_before + 1
+                case _: ()
+    [copies, freed_after, freed_before]
+
+describe "boxed text copy release after rt_string_builder_push (#14486 twin)":
+    it "frees the copy right after a push":
+        val r = copy_frees("push_piece", "rt_string_builder_push")
+        expect(r[0]).to_equal(1)
+        expect(r[1]).to_equal(1)
+        expect(r[2]).to_equal(0)
+
+    it "frees each copy of two pushes":
+        val r = copy_frees("push_twice", "rt_string_builder_push")
+        expect(r[0]).to_equal(2)
+        expect(r[1]).to_equal(2)
+        expect(r[2]).to_equal(0)
+
+    it "negative: keeps the copy of another boxed-text callee":
+        val r = copy_frees("to_bytes", "rt_text_to_bytes")
+        expect(r[0]).to_equal(1)
+        expect(r[1]).to_equal(0)
+        expect(r[2]).to_equal(0)

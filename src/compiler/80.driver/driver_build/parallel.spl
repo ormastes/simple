@@ -1,0 +1,1122 @@
+# Parallel Build Orchestration
+#
+# Dependency-aware parallel compilation using work queues.
+# Respects module dependency order while maximizing parallelism.
+# Uses process-based parallelism (rt_process_spawn_async) to avoid
+# thread-safety issues with global compiler state.
+
+use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
+use std.io_runtime.{time_now_monotonic_ms}
+use std.nogc_sync_mut.io.process_ops.{process_wait, process_kill_tree, process_is_running}
+use std.nogc_async_mut.io.file_meta.{file_exists}
+use compiler.driver.driver_build.build_outcome.{
+    BuildOutcomeKind, BuildUnitOutcome, BuildOutcomeSet,
+    build_outcome_kind_label, build_outcome_capture_worker_stderr_v1,
+    build_outcome_unit_attribution_v1}
+
+@unsafe(reason: "native CPU-count ABI", capabilities: [ffi])
+extern fn spl_thread_cpu_count() -> i64
+extern fn rt_process_spawn_async_value(cmd: text, args: [text]) -> i64
+extern fn rt_process_wait(pid: i64, timeout_ms: i64) -> i64
+extern fn rt_process_is_running(pid: i64) -> bool
+extern fn rt_process_kill(pid: i64) -> bool
+@unsafe(reason: "raw scheduler sleep provider; duration is caller-bounded", capabilities: [ffi])
+extern fn rt_thread_sleep(millis: i64)
+extern fn rt_time_now_monotonic_ms() -> i64
+extern fn rt_process_last_child_peak_rss_kib() -> i64
+
+# ============================================================================
+# Unstable ("separate process") mode
+# ============================================================================
+#
+# In unstable mode every unit is compiled in its OWN CHILD PROCESS, so a
+# SIGSEGV / SIGKILL(OOM) / SIGTERM in one unit costs that unit and nothing else:
+# the parent survives and the build reaches the END of the source list. See R1-R3
+# of doc/02_requirements/compiler/supervised_builder.md.
+#
+# The name is deliberate: the mode exists because the *compiler* is unstable on
+# some inputs, not because the mode is.
+
+# Env override for the unstable flag. `path_default` is what the calling front
+# end wants when the human has said nothing: ON for bootstrap, OFF for ordinary
+# interactive runs. SIMPLE_UNSTABLE_BUILD=1/0 forces either way.
+fn parallel_unstable_enabled(path_default: bool) -> bool:
+    val raw = sosix_env_get_nullable("SIMPLE_UNSTABLE_BUILD") ?? ""
+    if raw == "1" or raw == "true" or raw == "on" or raw == "yes":
+        return true
+    if raw == "0" or raw == "false" or raw == "off" or raw == "no":
+        return false
+    path_default
+
+# Wrap a command so that a death BY SIGNAL survives as a 128+N exit status.
+#
+# This is not cosmetic, and the obvious wrapper does NOT work. Measured on this
+# host with `rt_process_spawn_async` + `rt_process_wait`:
+#
+#   argv                                      status
+#   ["-c", "kill -SEGV $$"]                     -1     signal DESTROYED
+#   ["-c", "kill -SEGV $$\nexit $?"]            -1     signal DESTROYED
+#   ["-c", "/bin/sh -c \"$0\"\nexit $?", cmd]  139     signal PRESERVED
+#
+# `rt_process_wait` is implemented over Rust's `ExitStatus::code()`, which is
+# `None` for a signal-killed child and is folded to `-1` by `.unwrap_or(-1)`
+# (env_process.rs:990). The signal number — and with it the whole CRASHED /
+# TERMINATED distinction — is destroyed before it ever reaches Simple. Appending
+# `exit $?` does not help on its own: if the command dies, the shell RUNNING it
+# is the process that dies, and a dead shell never reaches its next statement.
+#
+# The fix is to interpose a supervising shell that is NOT the thing that dies.
+# The unit runs in a GRANDCHILD (`/bin/sh -c "$0"`), so the middle shell survives
+# it, `wait(2)`s it, and re-reports 128+N as its own ordinary exit code — read
+# straight from the kernel, not through a pipe, exactly as R2 demands. The
+# command travels as a separate argv element (`$0`) rather than being spliced
+# into the script text, so no quoting in a source path can break the wrapper.
+#
+# Verified end to end: SEGV->139, TERM->143, KILL->137, `exit 3`->3, `true`->0.
+#
+# Returns the argv tail for `/bin/sh`; use `parallel_supervised_cmd()` for argv[0].
+fn parallel_supervised_argv(inner_cmd: text) -> [text]:
+    ["-c", "/bin/sh -c \"$0\"\nexit $?", inner_cmd]
+
+fn parallel_supervised_cmd() -> text:
+    "/bin/sh"
+
+# ============================================================================
+# Configuration
+# ============================================================================
+
+# Per-unit wall budget predicate shared by build_parallel's wait: a child
+# started at `started_ms` has expired at `now_ms` once a POSITIVE budget has
+# elapsed; 0 (or less) keeps the documented "0 disables the budget" meaning.
+pub fn parallel_unit_budget_expired_v1(started_ms: i64, now_ms: i64, budget_ms: i64) -> bool:
+    budget_ms > 0 and now_ms - started_ms >= budget_ms
+
+# Exit code build_parallel's wait returns for a child it killed at the budget.
+pub const PARALLEL_UNIT_TIMEOUT_CODE_V1: i64 = -2
+
+struct ParallelBuildConfig:
+    num_threads: i64            # 0 = use all available CPUs
+    parallel_threshold: i64     # Min modules to enable parallelism
+    deterministic: bool         # Sort inputs for reproducible builds
+    verbose: bool
+    # Compile each unit in its OWN CHILD PROCESS so a unit's death does not take
+    # the parent down. Default OFF for ordinary interactive runs, ON for the
+    # bootstrap path (see `bootstrap()` below); SIMPLE_UNSTABLE_BUILD=1/0 forces.
+    unstable: bool
+    # Per-unit wall budget in unstable mode. A unit that exceeds it is killed and
+    # recorded TIMEOUT — which is UNVERIFIED, never a failure — and the build
+    # continues. 0 disables the budget.
+    unit_timeout_ms: i64
+
+impl ParallelBuildConfig:
+    static fn default() -> ParallelBuildConfig:
+        # Ordinary / interactive default: unstable OFF unless the human forces it.
+        ParallelBuildConfig(num_threads: 0, parallel_threshold: 4,
+                            deterministic: true, verbose: false,
+                            unstable: parallel_unstable_enabled(false),
+                            unit_timeout_ms: 0)
+
+    static fn single_threaded() -> ParallelBuildConfig:
+        ParallelBuildConfig(num_threads: 1, parallel_threshold: 999,
+                            deterministic: true, verbose: false,
+                            unstable: parallel_unstable_enabled(false),
+                            unit_timeout_ms: 0)
+
+    # The BOOTSTRAP front end. Unstable defaults ON here and only here: this is
+    # where a single SIGSEGV or an earlyoom SIGTERM has repeatedly discarded a
+    # 26-minute run (R8 — one implementation, two front ends).
+    static fn bootstrap() -> ParallelBuildConfig:
+        ParallelBuildConfig(num_threads: 0, parallel_threshold: 4,
+                            deterministic: true, verbose: false,
+                            unstable: parallel_unstable_enabled(true),
+                            unit_timeout_ms: 600000)
+
+    # Explicit opt-in for an ad-hoc run that wants isolation without bootstrap's
+    # other settings.
+    static fn unstable_mode(unit_timeout_ms: i64) -> ParallelBuildConfig:
+        ParallelBuildConfig(num_threads: 0, parallel_threshold: 4,
+                            deterministic: true, verbose: false,
+                            unstable: parallel_unstable_enabled(true),
+                            unit_timeout_ms: unit_timeout_ms)
+
+    @unsafe(reason: "calls native CPU-count ABI", capabilities: [ffi])
+    fn effective_threads() -> i64:
+        """Resolve num_threads: 0 means auto-detect from CPU count."""
+        if self.num_threads > 0:
+            return self.num_threads
+        val cpus = spl_thread_cpu_count()
+        if cpus < 1:
+            return 4
+        cpus
+
+# ============================================================================
+# Build Units and Dependency Graph
+# ============================================================================
+
+struct BuildUnit:
+    """A unit of compilation (usually one source file)."""
+    id: i64
+    path: text
+    dependencies: [i64]     # IDs of units this depends on
+    dependents: [i64]       # IDs of units that depend on this
+    status: BuildUnitStatus
+    output: text?           # Output artifact path
+
+enum BuildUnitStatus:
+    Pending
+    Ready           # All deps satisfied
+    InProgress
+    Completed
+    Failed(text)
+
+class BuildGraph:
+    """Dependency graph for build units."""
+    units: {i64: BuildUnit}
+    next_id: i64
+    ready_queue: [i64]
+
+impl BuildGraph:
+    static fn empty() -> BuildGraph:
+        BuildGraph(units: {}, next_id: 0, ready_queue: [])
+
+    me add_unit(path: text, dependencies: [i64]) -> i64:
+        """Add a build unit, return its ID."""
+        val id = self.next_id
+        self.next_id = self.next_id + 1
+        val build_unit = BuildUnit(id: id, path: path, dependencies: dependencies,
+                             dependents: [], status: BuildUnitStatus.Pending,
+                             output: None)
+        self.units[id] = build_unit
+
+        # Update dependents
+        for dep_id in dependencies:
+            if self.units.has(dep_id):
+                var dep = self.units[dep_id]
+                self.units[dep_id] = BuildUnit(
+                    id: dep.id, path: dep.path,
+                    dependencies: dep.dependencies,
+                    dependents: dep.dependents.push(id),
+                    status: dep.status, output: dep.output)
+
+        # Zero-dependency units are immediately ready
+        if dependencies.len() == 0:
+            self.ready_queue = self.ready_queue.push(id)
+
+        id
+
+    me ready_units() -> [BuildUnit]:
+        """Drain the ready queue and return units ready to build."""
+        var ready: [BuildUnit] = []
+        for id in self.ready_queue:
+            if self.units.has(id):
+                val build_unit = self.units[id]
+                match build_unit.status:
+                    case Pending:
+                        ready = ready.push(build_unit)
+                    case _: ()
+        self.ready_queue = []
+        ready
+
+    me mark_ready(id: i64):
+        if self.units.has(id):
+            val u = self.units[id]
+            self.units[id] = BuildUnit(id: u.id, path: u.path,
+                dependencies: u.dependencies, dependents: u.dependents,
+                status: BuildUnitStatus.Ready, output: u.output)
+
+    me mark_in_progress(id: i64):
+        if self.units.has(id):
+            val u = self.units[id]
+            self.units[id] = BuildUnit(id: u.id, path: u.path,
+                dependencies: u.dependencies, dependents: u.dependents,
+                status: BuildUnitStatus.InProgress, output: u.output)
+
+    me mark_completed(id: i64, output: text?):
+        if self.units.has(id):
+            val u = self.units[id]
+            self.units[id] = BuildUnit(id: u.id, path: u.path,
+                dependencies: u.dependencies, dependents: u.dependents,
+                status: BuildUnitStatus.Completed, output: output)
+
+            # Check reverse-dependencies: enqueue newly ready units
+            for dep_id in u.dependents:
+                if not self.units.has(dep_id):
+                    continue
+                val dep_unit = self.units[dep_id]
+                match dep_unit.status:
+                    case Pending:
+                        var all_done = true
+                        for req_id in dep_unit.dependencies:
+                            if self.units.has(req_id):
+                                match self.units[req_id].status:
+                                    case Completed: ()
+                                    case _: all_done = false
+                            # Missing dep treated as satisfied
+                        if all_done and not self.ready_queue.contains(dep_id):
+                            self.ready_queue = self.ready_queue.push(dep_id)
+                    case _: ()
+
+    me mark_failed(id: i64, error: text):
+        if self.units.has(id):
+            val u = self.units[id]
+            self.units[id] = BuildUnit(id: u.id, path: u.path,
+                dependencies: u.dependencies, dependents: u.dependents,
+                status: BuildUnitStatus.Failed(error), output: u.output)
+
+    fn is_complete() -> bool:
+        """All units completed or failed."""
+        # BUG-001 fix: Use keys()-based iteration (for (k,v) in dict is broken in compiled mode)
+        for id in self.units.keys():
+            val build_unit = self.units[id]
+            match build_unit.status:
+                case Completed | Failed(_): ()
+                case _: return false
+        true
+
+    fn has_failures() -> bool:
+        # BUG-001 fix: Use keys()-based iteration (for (k,v) in dict is broken in compiled mode)
+        for id in self.units.keys():
+            val build_unit = self.units[id]
+            match build_unit.status:
+                case Failed(_): return true
+                case _: ()
+        false
+
+    fn topological_order() -> [i64]:
+        """Get units in dependency order (for deterministic builds)."""
+        var order: [i64] = []
+        var visited: {i64: bool} = {}
+
+        # BUG-001 fix: Use keys()-based iteration (for (k,v) in dict is broken in compiled mode)
+        # Iterative DFS to avoid nested function (native backend limitation)
+        for id in self.units.keys():
+            if visited.has(id):
+                continue
+            var stack: [(i64, bool)] = [(id, false)]
+            # `stack.len() > 0`, NOT `stack.?`. House style prefers `.?`, and this
+            # loop used it until 2026-09-13 — but `.?` on an EMPTY array evaluates
+            # TRUE under the seed's native codegen (aarch64-apple-darwin,
+            # --backend llvm), so this loop never terminated. It popped nil off the
+            # empty stack, `unwrap()` did not fail, `visited[nil] = true` did not
+            # make `visited.has(nil)` true, and the body settled into a 2-cycle that
+            # appended a nil to `order` forever — the Stage-2 Stage-3-route timeout
+            # (status 124) on both the macOS and Linux bootstrap lanes. `.len()` is
+            # correct in the same build at every iteration, so it is what guards
+            # here. This deviation is licensed by, and must be removed when the
+            # compiler defect is fixed:
+            # doc/08_tracking/bug/native_codegen_dotq_true_on_empty_array_2026-09-13.md
+            while stack.len() > 0:
+                # NOTE: `val entry = if val popped = stack.pop(): popped else: break`
+                # mis-evaluates to nil in the seed interpreter — an if-expression
+                # whose else arm diverges (break) returns nil even when the value
+                # arm is taken (only when the condition is an `if val` binding).
+                # The loop guard above already ensures the stack is non-empty, so
+                # unwrap directly.
+                val (node, expanded) = stack.pop().unwrap()
+                if expanded:
+                    order = order.push(node)
+                    continue
+                if visited.has(node):
+                    continue
+                visited[node] = true
+                stack = stack.push((node, true))
+                if self.units.has(node):
+                    for dep in self.units[node].dependencies:
+                        if not visited.has(dep):
+                            stack = stack.push((dep, false))
+
+        order
+
+# ============================================================================
+# Build Statistics
+# ============================================================================
+
+struct BuildStats:
+    total_units: i64
+    completed: i64
+    failed: i64
+    skipped: i64
+    parallel_batches: i64
+
+impl BuildStats:
+    static fn empty() -> BuildStats:
+        BuildStats(total_units: 0, completed: 0, failed: 0,
+                   skipped: 0, parallel_batches: 0)
+
+# ============================================================================
+# Build Result
+# ============================================================================
+
+struct BuildResult:
+    success: bool
+    stats: BuildStats
+    errors: [(text, text)]      # (file, error_message)
+    outputs: [text]             # Generated artifact paths
+
+# ============================================================================
+# Parallel Builder
+# ============================================================================
+
+class ParallelBuilder:
+    """Orchestrates parallel compilation respecting dependencies."""
+    config: ParallelBuildConfig
+    graph: BuildGraph
+    stats: BuildStats
+    # Owner-thread completion hook. Compile callbacks never receive shared
+    # cache authority; the orchestrator invokes this after each successful unit.
+    # stage2 workaround: Option<fn> unwrap + _N placeholder closure miscompile (sweep 2026-11-04)
+    owner_collect_fn: fn(text, text) -> text
+    has_owner_collect: bool
+    # Process-spawn dispatcher for build()'s "parallel" branch. nil (the
+    # default) preserves today's exact in-process, one-at-a-time behaviour --
+    # every existing caller of build(compile_fn) that never calls
+    # set_spawn_dispatch is unaffected. When set, build()'s non-deterministic
+    # /above-threshold branch routes through build_parallel(spawn_fn,
+    # collect_fn) instead of the serial `while chunk_idx < chunk_end:
+    # compile_fn(...)` loop, so units genuinely run in concurrent OS
+    # processes. See doc/08_tracking/bug/native_build_step5_serial_threads_ignored_2026-09-04.md.
+    # stage2 workaround: Option<fn> unwrap + _N placeholder closure miscompile (sweep 2026-11-04)
+    spawn_dispatch_fn: fn(text) -> i64
+    has_spawn_dispatch: bool
+    spawn_collect_fn: fn(i64, text) -> Result<text, text>
+
+# stage2 workaround: Option<fn> unwrap + _N placeholder closure miscompile (sweep 2026-11-04)
+fn _parallel_owner_collect_none(path: text, output: text) -> text:
+    ""
+
+fn _parallel_spawn_dispatch_none(path: text) -> i64:
+    -1
+
+fn _parallel_spawn_collect_none(exit_code: i64, path: text) -> Result<text, text>:
+    Ok("")
+
+impl ParallelBuilder:
+    static fn create(config: ParallelBuildConfig) -> ParallelBuilder:
+        ParallelBuilder(config: config, graph: BuildGraph.empty(),
+                        stats: BuildStats.empty(), owner_collect_fn: _parallel_owner_collect_none, has_owner_collect: false,
+                        spawn_dispatch_fn: _parallel_spawn_dispatch_none, has_spawn_dispatch: false,
+                        spawn_collect_fn: _parallel_spawn_collect_none)
+
+    me set_owner_collect(collect_fn: fn(text, text) -> text):
+        # stage2 workaround: Option<fn> unwrap + _N placeholder closure miscompile (sweep 2026-11-04)
+        self.owner_collect_fn = collect_fn
+        self.has_owner_collect = true
+
+    # Configure real process-based dispatch for the "parallel" branch of
+    # build(). spawn_fn/collect_fn have exactly build_parallel()'s own
+    # contract (see its docstring below): spawn_fn(path) -> pid,
+    # collect_fn(exit_code, path) -> Result<text, text>. Deterministic and
+    # below-threshold builds are NOT affected -- they keep the sequential
+    # path unconditionally, per build()'s own gating.
+    me set_spawn_dispatch(spawn_fn: fn(text) -> i64, collect_fn: fn(i64, text) -> Result<text, text>):
+        # stage2 workaround: Option<fn> unwrap + _N placeholder closure miscompile (sweep 2026-11-04)
+        self.spawn_dispatch_fn = spawn_fn
+        self.has_spawn_dispatch = true
+        self.spawn_collect_fn = collect_fn
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in wait_for_finished_process", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn wait_for_finished_process(live_pid: [i64], live_start: [i64], budget_ms: i64) -> (i64, i64):
+        """Wait for any in-flight process to finish using bounded polling.
+
+        Returns: (pid, exit_code), or (-1, -1) if no process is in flight, or
+        (pid, PARALLEL_UNIT_TIMEOUT_CODE_V1) for a child that outlived
+        `budget_ms` (index-aligned `live_start`; 0 = no budget) and was killed
+        here. Until 2026-11-13 this loop was `while true` with no deadline:
+        ParallelBuildConfig.unit_timeout_ms was honoured by build_supervised
+        only, so one hung child parked the whole process-parallel build.
+
+        `live_pid` is a plain `[i64]` ARRAY, not a pid-keyed Dict. This is not
+        a style choice: measured 2026-09-14 running this function for the
+        first time ever (it had zero callers -- see `build_parallel`'s own
+        comment), a `{i64: i64}` dict's `.keys()` yields type-ERASED
+        elements, and handing one straight to `rt_process_is_running`/
+        `rt_process_wait` fails at runtime with "pid must be an integer" — a
+        local `val pid: i64 = ...` does not re-narrow it. `build_supervised`
+        (below) was already written around exactly this with parallel typed
+        arrays; this function now matches that precedent instead of carrying
+        a second, broken pattern next to the working one.
+        """
+        if live_pid.len() == 0:
+            return (-1, -1)
+
+        var poll_iteration = 0
+        while true:
+            for pid in live_pid:
+                # Wait directly without pre-probing rt_process_is_running: on
+                # hosted C runtime waitpid(WNOHANG) reaps and discards status.
+                var exit_code = rt_process_wait(pid, 1)
+                if exit_code > 2147483647:
+                    exit_code = exit_code - 4294967296
+                if exit_code != -2:
+                    return (pid, exit_code)
+            var at = 0
+            while at < live_pid.len() and at < live_start.len():
+                if parallel_unit_budget_expired_v1(live_start[at], time_now_monotonic_ms(), budget_ms):
+                    val pid = live_pid[at]
+                    # Kill the whole tree (a compile unit may have shelled out),
+                    # then CHECK the reap: sign-restore the re-wait (an i32
+                    # crosses the wrapper zero-extended) and probe liveness.
+                    val killed = process_kill_tree(pid)
+                    var reaped = process_wait(pid, 5000)
+                    if reaped > 2147483647:
+                        reaped = reaped - 4294967296
+                    val stopped = reaped != -2 and not process_is_running(pid)
+                    if not stopped:
+                        eprint "[PARALLEL] pid={pid} killed at unit_timeout_ms={budget_ms} but NOT confirmed stopped (kill={killed} rewait={reaped}); its outputs are untrusted"
+                    return (pid, PARALLEL_UNIT_TIMEOUT_CODE_V1)
+                at = at + 1
+
+            var sleep_ms = 2
+            if poll_iteration >= 60:
+                sleep_ms = 25
+            elif poll_iteration >= 20:
+                sleep_ms = 10
+            elif poll_iteration >= 6:
+                sleep_ms = 5
+
+            unsafe(capabilities: [ffi]):
+                rt_thread_sleep(sleep_ms)
+            poll_iteration = poll_iteration + 1
+
+    fn _wait_for_finished_processes(live_pid: [i64], live_start: [i64], unit_timeout_ms: i64) -> [(i64, i64)]:
+        """Wait until at least one tracked process finishes or times out, reaping all ready in the round."""
+        if live_pid.len() == 0:
+            return []
+
+        var poll_iteration = 0
+        val budget_ms = if unit_timeout_ms > 0: unit_timeout_ms else: self.config.unit_timeout_ms
+        while true:
+            var finished: [(i64, i64)] = []
+            var timed_out_pids: [i64] = []
+            var at = 0
+            while at < live_pid.len():
+                val pid = live_pid[at]
+                var exit_code = rt_process_wait(pid, 1)
+                if exit_code > 2147483647:
+                    exit_code = exit_code - 4294967296
+                if exit_code != -2:
+                    finished = finished.push((pid, exit_code))
+                elif at < live_start.len() and parallel_unit_budget_expired_v1(live_start[at], time_now_monotonic_ms(), budget_ms):
+                    timed_out_pids = timed_out_pids.push(pid)
+                at = at + 1
+
+            if timed_out_pids.len() > 0:
+                var kills: [bool] = []
+                for pid in timed_out_pids:
+                    kills = kills.push(process_kill_tree(pid))
+                var k = 0
+                while k < timed_out_pids.len():
+                    val pid = timed_out_pids[k]
+                    var reaped = process_wait(pid, 5000)
+                    if reaped > 2147483647:
+                        reaped = reaped - 4294967296
+                    val stopped = reaped != -2 and not process_is_running(pid)
+                    if not stopped:
+                        eprint "[PARALLEL] pid={pid} killed at unit_timeout_ms={budget_ms} but NOT confirmed stopped (kill={kills[k]} rewait={reaped}); its outputs are untrusted"
+                    finished = finished.push((pid, PARALLEL_UNIT_TIMEOUT_CODE_V1))
+                    k = k + 1
+
+            if finished.len() > 0:
+                return finished
+
+            var sleep_ms = 2
+            if poll_iteration >= 60:
+                sleep_ms = 25
+            elif poll_iteration >= 20:
+                sleep_ms = 10
+            elif poll_iteration >= 6:
+                sleep_ms = 5
+
+            unsafe(capabilities: [ffi]):
+                rt_thread_sleep(sleep_ms)
+            poll_iteration = poll_iteration + 1
+
+    me add_unit(path: text, dependencies: [i64]) -> i64:
+        self.graph.add_unit(path, dependencies)
+
+    # Shared result accounting and diagnostic capture between `--threads 1`
+    # in-process compilation and batch compilation so both paths emit
+    # identical module attribution and capture failure details in `diagnostics/`.
+    me _record_compile_outcome(build_unit: BuildUnit, result: Result<text, text>,
+                               errors: [(text, text)], outputs: [text]) -> ([(text, text)], [text]):
+        var next_errors = errors
+        var next_outputs = outputs
+        match result:
+            case Ok(output):
+                var collect_error: text = ""
+                # stage2 workaround: Option<fn> unwrap + _N placeholder closure miscompile (sweep 2026-11-04)
+                if self.has_owner_collect:
+                    # Bind the closure-valued field to a local before
+                    # calling it. Invoking the field directly on the
+                    # receiver is resolved as a METHOD call on
+                    # ParallelBuilder and fails the multi-module native
+                    # build on both backends with "method
+                    # `owner_collect_fn` not found on class
+                    # `ParallelBuilder`". See
+                    # doc/08_tracking/bug/native_build_closure_field_call_resolved_as_method_2026-08-17.md
+                    val owner_collect = self.owner_collect_fn
+                    collect_error = owner_collect(build_unit.path, output)
+                if collect_error != "":
+                    val diag_path = build_outcome_capture_worker_stderr_v1(
+                        build_unit.path, build_unit.id, 1, false, collect_error, "")
+                    eprint(build_outcome_unit_attribution_v1(
+                        build_unit.id, build_unit.path, 1, false, diag_path, collect_error))
+                    self.graph.mark_failed(build_unit.id, collect_error)
+                    next_errors = next_errors.push((build_unit.path, collect_error))
+                    self.stats = BuildStats(total_units: self.stats.total_units,
+                        completed: self.stats.completed,
+                        failed: self.stats.failed + 1,
+                        skipped: self.stats.skipped,
+                        parallel_batches: self.stats.parallel_batches)
+                else:
+                    self.graph.mark_completed(build_unit.id, Some(output))
+                    next_outputs = next_outputs.push(output)
+                    self.stats = BuildStats(total_units: self.stats.total_units,
+                        completed: self.stats.completed + 1,
+                        failed: self.stats.failed,
+                        skipped: self.stats.skipped,
+                        parallel_batches: self.stats.parallel_batches)
+            case Err(msg):
+                val diag_path = build_outcome_capture_worker_stderr_v1(
+                    build_unit.path, build_unit.id, 1, false, msg, "")
+                eprint(build_outcome_unit_attribution_v1(
+                    build_unit.id, build_unit.path, 1, false, diag_path, msg))
+                self.graph.mark_failed(build_unit.id, msg)
+                next_errors = next_errors.push((build_unit.path, msg))
+                self.stats = BuildStats(total_units: self.stats.total_units,
+                    completed: self.stats.completed,
+                    failed: self.stats.failed + 1,
+                    skipped: self.stats.skipped,
+                    parallel_batches: self.stats.parallel_batches)
+        (next_errors, next_outputs)
+
+    me build(compile_fn: fn(text) -> Result<text, text>) -> BuildResult:
+        """Execute the build using the provided compile function.
+
+        In deterministic mode, processes units in topological order.
+        Otherwise, processes ready units in parallel batches.
+        """
+        # `graph.units` is a Dict; Dict.len() returns -1 natively. Units are only
+        # ever added (never removed), so `next_id` is the exact unit count.
+        val total = self.graph.next_id
+        # `build()` compiles IN-PROCESS: `compile_fn` closes over the caller's
+        # in-memory frozen MIR capsules, which a child process cannot receive.
+        # So this path cannot honour unstable mode however the config was set.
+        # Say so instead of running a non-isolated build under a name that
+        # promises isolation -- a silent downgrade here is the same defect class
+        # as a crashed spec reported as a pass. `build_supervised()` is the real
+        # implementation; wiring it needs a one-module compile CLI so `spawn_fn`
+        # has something to launch. See doc/03_plan/infra/unstable_mode_build_side.md.
+        if self.config.unstable:
+            print "[build] unstable mode REQUESTED but NOT ACTIVE on this path: "
+                + "build() is in-process (MIR capsules cannot cross a process "
+                + "boundary). A unit that segfaults or is OOM-killed still takes "
+                + "the whole build down. No per-unit isolation is in effect."
+        self.stats = BuildStats(total_units: total, completed: 0, failed: 0,
+                                skipped: 0, parallel_batches: 0)
+        var errors: [(text, text)] = []
+        var outputs: [text] = []
+
+        if self.config.deterministic or total < self.config.parallel_threshold:
+            # Sequential build in topological order
+            val order = self.graph.topological_order()
+            for id in order:
+                if not self.graph.units.has(id):
+                    continue
+                val build_unit = self.graph.units[id]
+
+                # Skip if any dependency failed
+                var dep_failed = false
+                for dep_id in build_unit.dependencies:
+                    if self.graph.units.has(dep_id):
+                        match self.graph.units[dep_id].status:
+                            case Failed(_): dep_failed = true
+                            case _: ()
+                if dep_failed:
+                    self.graph.mark_failed(id, "Dependency failed")
+                    self.stats = BuildStats(total_units: self.stats.total_units,
+                        completed: self.stats.completed,
+                        failed: self.stats.failed + 1,
+                        skipped: self.stats.skipped,
+                        parallel_batches: self.stats.parallel_batches)
+                    continue
+
+                self.graph.mark_in_progress(id)
+                val result = compile_fn(build_unit.path)
+                val (next_errors, next_outputs) = self._record_compile_outcome(build_unit, result, errors, outputs)
+                errors = next_errors
+                outputs = next_outputs
+        else:
+            # Real dispatch: when the caller has configured a process spawn
+            # dispatcher (set_spawn_dispatch), route straight through
+            # build_parallel() -- the genuine rt_process_spawn_async
+            # implementation -- instead of the serial chunk loop below. This
+            # is opt-in and additive: a caller that never calls
+            # set_spawn_dispatch (compile_fn closing over in-process MIR
+            # capsules, which cannot cross a process boundary -- see the
+            # comment in build() above) falls through to the exact same
+            # serial loop as before.
+            # stage2 workaround: Option<fn> unwrap + _N placeholder closure miscompile (sweep 2026-11-04)
+            if self.has_spawn_dispatch:
+                return self.build_parallel(self.spawn_dispatch_fn, self.spawn_collect_fn)
+
+            # "Batch-concurrent" here means the ready set is CHUNKED by
+            # max_workers -- it does NOT mean the chunk runs concurrently. The
+            # inner `while chunk_idx < chunk_end` below calls `compile_fn` one
+            # unit at a time, in this process, with no spawn and no thread, so
+            # the total work is identical to the sequential branch above and
+            # `--threads N` only moves a chunk boundary. Same honest-downgrade
+            # notice as the unstable-mode print above: a silent downgrade under
+            # a name that promises parallelism is the defect class this file
+            # already refuses to repeat. The real implementations are
+            # `build_parallel()` and `build_supervised()`; both have ZERO
+            # OTHER callers because `compile_fn` closes over in-memory frozen
+            # MIR capsules that cannot cross a process boundary (see the
+            # comment in `build()` above and
+            # doc/03_plan/infra/unstable_mode_build_side.md) -- set_spawn_dispatch
+            # above is the escape hatch for a caller that has a real spawn_fn.
+            val max_workers = self.config.effective_threads()
+            if self.config.verbose:
+                print "[PARALLEL] batch mode, chunk size {max_workers} -- "
+                    + "units still compile SEQUENTIALLY in this process "
+                    + "(build() is in-process; --threads sets chunk size only)"
+
+            while not self.graph.is_complete():
+                val ready = self.graph.ready_units()
+                if ready.len() == 0:
+                    break
+
+                self.stats = BuildStats(total_units: self.stats.total_units,
+                    completed: self.stats.completed, failed: self.stats.failed,
+                    skipped: self.stats.skipped,
+                    parallel_batches: self.stats.parallel_batches + 1)
+
+                # Process batch in chunks of max_workers
+                var batch_idx: i64 = 0
+                while batch_idx < ready.len():
+                    var chunk_end = batch_idx + max_workers
+                    if chunk_end > ready.len():
+                        chunk_end = ready.len()
+
+                    # Mark chunk units in-progress
+                    var chunk_idx = batch_idx
+                    while chunk_idx < chunk_end:
+                        self.graph.mark_in_progress(ready[chunk_idx].id)
+                        chunk_idx = chunk_idx + 1
+
+                    # Execute chunk: compile each build unit
+                    chunk_idx = batch_idx
+                    while chunk_idx < chunk_end:
+                        val build_unit = ready[chunk_idx]
+                        val result = compile_fn(build_unit.path)
+                        val (next_errors, next_outputs) = self._record_compile_outcome(build_unit, result, errors, outputs)
+                        errors = next_errors
+                        outputs = next_outputs
+                        chunk_idx = chunk_idx + 1
+
+                    batch_idx = chunk_end
+
+        BuildResult(success: not self.graph.has_failures(),
+                    stats: self.stats, errors: errors, outputs: outputs)
+
+    me build_parallel(spawn_fn: fn(text) -> i64, collect_fn: fn(i64, text) -> Result<text, text>) -> BuildResult:
+        """Execute the build using process-based parallelism.
+
+        spawn_fn(path: text) -> i64:
+            Launches a subprocess to compile the given module path.
+            Returns a process ID (pid), or -1 on spawn failure.
+
+        collect_fn(exit_code: i64, path: text) -> Result<text, text>:
+            Called after the subprocess finishes. Receives exit code and
+            module path. Returns Ok(output_path) or Err(error_message).
+            The process is already reaped; read output files here.
+
+        Units are spawned up to max_workers concurrently. When a process
+        finishes, newly ready units are spawned immediately, keeping
+        the worker pool saturated.
+        """
+        # `graph.units` is a Dict; Dict.len() returns -1 natively. Units are only
+        # ever added (never removed), so `next_id` is the exact unit count.
+        val total = self.graph.next_id
+        val max_workers = self.config.effective_threads()
+        self.stats = BuildStats(total_units: total, completed: 0, failed: 0,
+                                skipped: 0, parallel_batches: 0)
+        var errors: [(text, text)] = []
+        var outputs: [text] = []
+
+        if self.config.verbose:
+            print "[PARALLEL] process-parallel mode, {max_workers} workers, {total} units"
+
+        # In-flight bookkeeping as PARALLEL TYPED ARRAYS, not pid-keyed Dicts
+        # -- see wait_for_finished_process's comment for why: a `{i64: i64}`
+        # dict's `.keys()` yields type-erased elements that fail
+        # `rt_process_is_running`/`rt_process_wait` at runtime with "pid must
+        # be an integer". `[i64]` keeps the element type all the way to the
+        # extern call, same as `build_supervised` below. `live_pid.len()`
+        # (never `Dict.len()`, which returns -1 natively) is the exact
+        # in-flight count.
+        var live_pid: [i64] = []
+        var live_unit: [i64] = []
+        var live_path: [text] = []
+        var live_start: [i64] = []
+        val budget = self.config.unit_timeout_ms
+
+        while not self.graph.is_complete():
+            # Fill worker slots with ready units
+            val ready = self.graph.ready_units()
+            var ready_idx = 0
+            while live_pid.len() < max_workers and ready_idx < ready.len():
+                val build_unit = ready[ready_idx]
+                ready_idx = ready_idx + 1
+
+                # Check dependency failures
+                var dep_failed = false
+                for dep_id in build_unit.dependencies:
+                    if self.graph.units.has(dep_id):
+                        match self.graph.units[dep_id].status:
+                            case Failed(_): dep_failed = true
+                            case _: ()
+                if dep_failed:
+                    self.graph.mark_failed(build_unit.id, "Dependency failed")
+                    self.stats = BuildStats(total_units: self.stats.total_units,
+                        completed: self.stats.completed,
+                        failed: self.stats.failed + 1,
+                        skipped: self.stats.skipped,
+                        parallel_batches: self.stats.parallel_batches)
+                    continue
+
+                self.graph.mark_in_progress(build_unit.id)
+                val pid = spawn_fn(build_unit.path)
+                if pid < 0:
+                    self.graph.mark_failed(build_unit.id, "Failed to spawn compilation process")
+                    errors = errors.push((build_unit.path, "Failed to spawn compilation process"))
+                    self.stats = BuildStats(total_units: self.stats.total_units,
+                        completed: self.stats.completed,
+                        failed: self.stats.failed + 1,
+                        skipped: self.stats.skipped,
+                        parallel_batches: self.stats.parallel_batches)
+                    continue
+
+                live_pid = live_pid.push(pid)
+                live_unit = live_unit.push(build_unit.id)
+                live_path = live_path.push(build_unit.path)
+                live_start = live_start.push(time_now_monotonic_ms())
+                if self.config.verbose:
+                    print "[PARALLEL] spawned pid={pid} for {build_unit.path}"
+
+            # `ready_units()` DRAINS `graph.ready_queue` unconditionally, but
+            # the loop above only spawns up to `max_workers` of what it
+            # returned -- whenever one call to `ready_units()` yields more
+            # than `max_workers` units (a layer wider than the worker pool),
+            # the leftover units are still `Pending`, are no longer in
+            # `ready_queue` (already cleared), and no future
+            # `mark_completed` will ever re-add them (they were not waiting
+            # on any dependency). Left alone this silently drops them from
+            # the build forever -- never spawned, never errored, never
+            # counted, never even NOT_RUN -- exactly the "unit vanishes from
+            # the report" defect class R3 forbids elsewhere in this file.
+            # Push them straight back onto the queue so the next pass, once
+            # a worker slot frees up, picks them up.
+            while ready_idx < ready.len():
+                self.graph.ready_queue = self.graph.ready_queue.push(ready[ready_idx].id)
+                ready_idx = ready_idx + 1
+
+            # If nothing in-flight and nothing ready, we're stuck
+            if live_pid.len() == 0:
+                break
+
+            # Reap all finished or expired processes in one sweep before refilling slots.
+            val finished_batch = self._wait_for_finished_processes(live_pid, live_start, budget)
+            if finished_batch.len() == 0:
+                break
+
+            var batch_ids: [i64] = []
+            var batch_paths: [text] = []
+            var batch_pids: [i64] = []
+            var batch_codes: [i64] = []
+
+            var next_pid: [i64] = []
+            var next_unit: [i64] = []
+            var next_path: [text] = []
+            var next_start: [i64] = []
+            var scan_idx = 0
+            while scan_idx < live_pid.len():
+                val cand_pid = live_pid[scan_idx]
+                var matched_code: i64 = -1
+                var matched = false
+                for item in finished_batch:
+                    if item.0 == cand_pid:
+                        matched = true
+                        matched_code = item.1
+                        break
+                if matched:
+                    batch_pids = batch_pids.push(cand_pid)
+                    batch_ids = batch_ids.push(live_unit[scan_idx])
+                    batch_paths = batch_paths.push(live_path[scan_idx])
+                    batch_codes = batch_codes.push(matched_code)
+                else:
+                    next_pid = next_pid.push(cand_pid)
+                    next_unit = next_unit.push(live_unit[scan_idx])
+                    next_path = next_path.push(live_path[scan_idx])
+                    next_start = next_start.push(live_start[scan_idx])
+                scan_idx = scan_idx + 1
+            live_pid = next_pid
+            live_unit = next_unit
+            live_path = next_path
+            live_start = next_start
+
+            var batch_idx = 0
+            while batch_idx < batch_pids.len():
+                val finished_pid = batch_pids[batch_idx]
+                val finished_exit_code = batch_codes[batch_idx]
+                val unit_id = batch_ids[batch_idx]
+                val unit_path = batch_paths[batch_idx]
+
+                # A killed-at-budget child never reaches collect_fn (that callback
+                # interprets EXIT codes); the unit is recorded as a timeout error
+                # explicitly, never silently absent (R3).
+                var result: Result<text, text> = Err("unit timeout: exceeded unit_timeout_ms={budget}; killed")
+                if finished_exit_code == PARALLEL_UNIT_TIMEOUT_CODE_V1:
+                    eprint "[PARALLEL] unit {unit_path} pid={finished_pid} exceeded unit_timeout_ms={budget}; killed"
+                else:
+                    result = collect_fn(finished_exit_code, unit_path)
+                match result:
+                    case Ok(output):
+                        self.graph.mark_completed(unit_id, Some(output))
+                        outputs = outputs.push(output)
+                        self.stats = BuildStats(total_units: self.stats.total_units,
+                            completed: self.stats.completed + 1,
+                            failed: self.stats.failed,
+                            skipped: self.stats.skipped,
+                            parallel_batches: self.stats.parallel_batches)
+                        if self.config.verbose:
+                            print "[PARALLEL] completed {unit_path}"
+                    case Err(msg):
+                        self.graph.mark_failed(unit_id, msg)
+                        errors = errors.push((unit_path, msg))
+                        self.stats = BuildStats(total_units: self.stats.total_units,
+                            completed: self.stats.completed,
+                            failed: self.stats.failed + 1,
+                            skipped: self.stats.skipped,
+                            parallel_batches: self.stats.parallel_batches)
+                        if self.config.verbose:
+                            print "[PARALLEL] failed {unit_path}: {msg}"
+                batch_idx = batch_idx + 1
+
+            self.stats = BuildStats(total_units: self.stats.total_units,
+                completed: self.stats.completed, failed: self.stats.failed,
+                skipped: self.stats.skipped,
+                parallel_batches: self.stats.parallel_batches + 1)
+
+        # Drain remaining in-flight processes on early exit
+        for pid in live_pid:
+            rt_process_kill(pid)
+        var drain_idx = 0
+        while drain_idx < live_pid.len():
+            val pid = live_pid[drain_idx]
+            val unit_id = live_unit[drain_idx]
+            val unit_path = live_path[drain_idx]
+            val _reaped = rt_process_wait(pid, 1000)
+            self.graph.mark_failed(unit_id, "Build cancelled")
+            errors = errors.push((unit_path, "Build cancelled"))
+            drain_idx = drain_idx + 1
+
+        BuildResult(success: not self.graph.has_failures(),
+                    stats: self.stats, errors: errors, outputs: outputs)
+
+    # ========================================================================
+    # Unstable mode: one child process per unit, supervised
+    # ========================================================================
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in build_supervised", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    me build_supervised(spawn_fn: fn(text) -> i64, artifact_fn: fn(text) -> text) -> BuildOutcomeSet:
+        """Compile every unit in its OWN CHILD PROCESS and classify each fate.
+
+        spawn_fn(path: text) -> i64
+            Launches a child compiling `path`. Returns its pid, or < 0 on spawn
+            failure. Wrap the child with `parallel_supervised_argv()` so a death
+            by signal survives as a 128+N status — see that function's comment.
+
+        artifact_fn(path: text) -> text
+            The artifact the unit is declared to produce, or "" when the caller
+            has none to check. A unit is OK only when its child exited 0 AND this
+            file EXISTS. Nothing here ever creates it: fabricating an artifact for
+            a dead unit is forbidden (R4).
+
+        Contract, all of which the accompanying spec pins:
+
+        * A child's death — SIGSEGV, SIGABRT, SIGKILL/OOM, SIGTERM — is observed,
+          not suffered. The parent survives it and the loop keeps going, so the
+          build REACHES THE END of the source list no matter how many units die.
+        * The wait status is read DIRECTLY into a local (`val status = ...`),
+          never through a pipe. `cmd | tail` yields tail's status, and that exact
+          mistake has manufactured false greens in this repo repeatedly.
+        * Classification is delegated wholesale to `BuildUnitOutcome.from_status`
+          so this file cannot invent a second, drifting mapping of 128+N.
+        * TERMINATED (143, earlyoom is actively SIGTERMing `simple` on this host)
+          and TIMEOUT are UNVERIFIED — reported, never counted as failures.
+        * A unit the build never reached is recorded NOT_RUN explicitly. Silent
+          absence is forbidden (R3).
+        """
+        val outcomes = BuildOutcomeSet.empty()
+        val max_workers = self.config.effective_threads()
+        val budget = self.config.unit_timeout_ms
+        val order = self.graph.topological_order()
+
+        # Per-unit bookkeeping for the in-flight children, held as PARALLEL TYPED
+        # ARRAYS rather than pid-keyed dicts. This is not a style choice: dict
+        # `keys()` yields type-ERASED elements, and handing one to an extern fails
+        # at runtime with "rt_process_wait: pid must be an integer" — a local
+        # `val pid: i64 = ...` does not re-narrow it. Arrays of `i64` keep the
+        # element type all the way to the extern call. They also make the
+        # in-flight count exact without a hand-maintained counter, sidestepping
+        # the `Dict.len() == -1` fork-storm hazard documented in `build_parallel`.
+        var live_pid: [i64] = []
+        var live_unit: [i64] = []
+        var live_path: [text] = []
+        var live_start: [i64] = []
+        var attempted: [i64] = []
+        var next_idx = 0
+        var idle_rounds = 0
+
+        if self.config.verbose:
+            print "[SUPERVISED] unstable mode, {max_workers} workers, budget_ms={budget}"
+
+        while true:
+            # --- Fill worker slots (bounded concurrency, R7) ------------------
+            while live_pid.len() < max_workers and next_idx < order.len():
+                val id = order[next_idx]
+                next_idx = next_idx + 1
+                if not self.graph.units.has(id):
+                    continue
+                val unit_path = self.graph.units[id].path
+                attempted = attempted.push(id)
+                val pid = spawn_fn(unit_path)
+                if pid < 0:
+                    # Never spawned, so no status exists to classify. Status -1
+                    # is not a 128+N encoding, so this lands in ERROR.
+                    outcomes.record(BuildUnitOutcome.from_status(
+                        id, unit_path, -1, false, 0, 0,
+                        "failed to spawn child process"))
+                    continue
+                live_pid = live_pid.push(pid)
+                live_unit = live_unit.push(id)
+                live_path = live_path.push(unit_path)
+                live_start = live_start.push(time_now_monotonic_ms())
+                if self.config.verbose:
+                    print "[SUPERVISED] spawned pid={pid} for {unit_path}"
+
+            if live_pid.len() == 0:
+                if next_idx >= order.len():
+                    break
+                # Every spawn in the last pass failed; `next_idx` advanced, so
+                # this cannot spin.
+                continue
+
+            # --- Reap whatever has finished ----------------------------------
+            # One pass over the in-flight set. Finished units are recorded and
+            # dropped; the survivors are carried into rebuilt arrays, so nothing
+            # is mutated while it is being scanned.
+            var kept_pid: [i64] = []
+            var kept_unit: [i64] = []
+            var kept_path: [text] = []
+            var kept_start: [i64] = []
+            var reaped = 0
+
+            var live_idx = 0
+            while live_idx < live_pid.len():
+                val pid = live_pid[live_idx]
+                val unit_id = live_unit[live_idx]
+                val unit_path = live_path[live_idx]
+                val started = live_start[live_idx]
+                live_idx = live_idx + 1
+
+                # The wait status is read DIRECTLY into this variable. There is
+                # no pipeline anywhere on this path, by design.
+                var status = rt_process_wait(pid, 1)
+                var timed_out = false
+                if status == -2:
+                    # Still running. Enforce the per-unit budget ourselves.
+                    var expired = false
+                    if budget > 0 and (rt_time_now_monotonic_ms() - started) > budget:
+                        expired = true
+                    if not expired:
+                        kept_pid = kept_pid.push(pid)
+                        kept_unit = kept_unit.push(unit_id)
+                        kept_path = kept_path.push(unit_path)
+                        kept_start = kept_start.push(started)
+                        continue
+                    rt_process_kill(pid)
+                    # 137 = 128+SIGKILL, which is what enforced the budget;
+                    # `timed_out` is what decides the category.
+                    status = 137
+                    timed_out = true
+
+                reaped = reaped + 1
+                val wall_ms = rt_time_now_monotonic_ms() - started
+                # R5: the runtime records the reaped child's own peak RSS (wait4
+                # ru_maxrss / PeakWorkingSetSize) inside the rt_process_wait that
+                # returned `status`; read it before any other wait. A budget kill
+                # reaps inside rt_process_kill, which measures nothing: 0.
+                val measured_kib = if timed_out: -1 else: rt_process_last_child_peak_rss_kib()
+                val peak_kb = if measured_kib > 0: measured_kib else: 0
+
+                if status == 0 and not timed_out:
+                    # OK requires exit 0 AND the declared artifact on disk. A
+                    # clean exit that produced nothing is an ERROR, never an OK,
+                    # and nothing below creates the missing file (R4).
+                    val declared = artifact_fn(unit_path)
+                    if declared != "" and not file_exists(declared):
+                        outcomes.record(BuildUnitOutcome.from_status(
+                            unit_id, unit_path, 1, false, wall_ms, peak_kb,
+                            "exit 0 but declared artifact is missing: {declared}"))
+                        self.graph.mark_failed(unit_id, "declared artifact missing")
+                    else:
+                        outcomes.record(BuildUnitOutcome.ok(unit_id, unit_path, wall_ms, peak_kb))
+                        self.graph.mark_completed(unit_id, Some(declared))
+                else:
+                    val diag_path = build_outcome_capture_worker_stderr_v1(
+                        unit_path, unit_id, status, timed_out, "", "")
+                    val record = BuildUnitOutcome.from_status(
+                        unit_id, unit_path, status, timed_out, wall_ms, peak_kb, "")
+                    outcomes.record(record)
+                    # The graph tracks "did not produce an artifact"; the OUTCOME
+                    # set is what preserves the failed / unverified distinction.
+                    self.graph.mark_failed(unit_id, build_outcome_kind_label(record.kind))
+                    eprint(build_outcome_unit_attribution_v1(
+                        unit_id, unit_path, status, timed_out, diag_path, record.attribution_line()))
+                    if self.config.verbose:
+                        print record.attribution_line()
+
+            # Survivors carry over; everything reaped above has been recorded.
+            live_pid = kept_pid
+            live_unit = kept_unit
+            live_path = kept_path
+            live_start = kept_start
+            if reaped == 0:
+                var sleep_ms = 2
+                if idle_rounds >= 60:
+                    sleep_ms = 25
+                elif idle_rounds >= 20:
+                    sleep_ms = 10
+                elif idle_rounds >= 6:
+                    sleep_ms = 5
+                unsafe(capabilities: [ffi]):
+                    rt_thread_sleep(sleep_ms)
+                idle_rounds = idle_rounds + 1
+            else:
+                idle_rounds = 0
+
+        # --- Anything never attempted is NOT_RUN, stated explicitly (R3) ------
+        for id in order:
+            var was_attempted = false
+            for done_id in attempted:
+                if done_id == id:
+                    was_attempted = true
+            if was_attempted:
+                continue
+            if not self.graph.units.has(id):
+                continue
+            outcomes.record(BuildUnitOutcome.not_run(id, self.graph.units[id].path))
+
+        outcomes

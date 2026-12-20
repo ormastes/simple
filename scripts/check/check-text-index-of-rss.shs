@@ -1,0 +1,63 @@
+#!/bin/sh
+# Linux native RSS control for text_method_arg_copied_through_extern_abi_per_call_2026-10-25.
+set -eu
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/text-index-of.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+entry=test/fixtures/repro/compiler/text_index_of_rss.spl
+export LC_ALL=C
+awk 'BEGIN { for (i=0;i<20000;i++) printf "%056d%d%s",0,i,(i==19999 ? "" : "\n") }' >"$work/lines.txt"
+test "$(wc -c <"$work/lines.txt")" -eq 1228889
+printf '%s\n' 'text-index-of lines=20000 bytes=1228889' >"$work/expected"
+
+verify_run() {
+    cmp -s "$work/expected" "$work/out" &&
+        awk 'NR!=1 || !/^[0-9]+$/ || $1<=0 || $1*1024>=50000000 {bad=1}
+             END {exit (bad || NR!=1)}' "$work/peak"
+}
+
+if [ "${1:-}" = --selftest ]; then
+    awk 'length($0)!=56+length(NR-1) || substr($0,57)!=(NR-1) {bad=1}
+         END {exit (bad || NR!=20000)}' "$work/lines.txt"
+    cp "$work/expected" "$work/out"
+    echo 48828 >"$work/peak"
+    verify_run
+    for invalid in 48829 0 unknown ''; do
+        echo "$invalid" >"$work/peak"
+        if verify_run; then exit 1; fi
+    done
+    printf '1\n2\n' >"$work/peak"
+    if verify_run; then exit 1; fi
+    echo 4580 >"$work/peak"
+    echo 'text-index-of lines=19999 bytes=1228889' >"$work/out"
+    if verify_run; then exit 1; fi
+    echo 'PASS text index_of input and measurement controls'
+    exit 0
+fi
+
+compiler=${1:-bin/simple}
+test -x "$compiler" || { echo "Missing self-hosted compiler $compiler" >&2; exit 1; }
+git rev-parse HEAD
+. ./scripts/lib/host.shs
+rss_hash_files() {
+    for rss_file do
+        rss_digest=$(host_sha256_file "$rss_file") || return 1
+        printf '%s  %s\n' "$rss_digest" "$rss_file"
+    done
+}
+set -- "$compiler" "$entry" "$work/lines.txt"
+rss_hash_files "$@" >"$work/before"
+cat "$work/before"
+timeout 900 "$compiler" native-build --backend llvm --threads 1 --source src/lib --source test/fixtures/repro/compiler \
+    --entry-closure --entry "$entry" --cache-dir "$work/cache" --output "$work/probe"
+rss_hash_files "$work/probe"
+# Bound the old per-call-copy failure before it can consume tens of GiB.
+(cd "$work" && ulimit -v 524288 && timeout 60 /usr/bin/time -f '%M' -o peak ./probe >out)
+rss_hash_files "$@" >"$work/after"
+cmp "$work/before" "$work/after"
+printf '%s: OK\n' "$@"
+cat "$work/out"
+printf 'peak_kib=%s limit_bytes=50000000\n' "$(cat "$work/peak")"
+verify_run
+echo 'PASS native text index_of RSS'

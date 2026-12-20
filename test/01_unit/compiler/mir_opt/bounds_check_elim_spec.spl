@@ -1,0 +1,625 @@
+# @cover src/compiler/60.mir_opt/mir_opt/bounds_check_elim.spl 80%
+"""
+# BoundsCheckElimination Specification
+
+**Feature IDs:** #web-server-optimizer-complete
+**Category:** Compiler / MIR Optimization
+**Difficulty:** 3/5
+**Status:** Draft
+
+## Overview
+
+Validates the BoundsCheckElimination pass which removes redundant
+`bounds_check` intrinsic calls using same-block deduplication and
+loop-bounds proofs.
+
+## Behavior
+
+- Duplicate bounds check on same index+length in same block is eliminated
+- Bounds check on a different index is preserved
+- Bounds check inside a loop with a proven-safe loop bound is eliminated
+- Pass statistics count every eliminated check
+"""
+
+use std.spec
+use std.spec.step
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.{MirBuilder}
+use compiler.mir.mir_instructions.{MirBlock, MirFunction}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{
+    BlockId, MirBinOp, MirBorrowKind, MirCallOrigin, MirOperand, MirOperandKind,
+    MirPlace, MirTerminator, mir_operand_copy, mir_operand_const_int
+}
+use compiler.mir.mir_types.{
+    LocalId, LocalKind, MirConstValue, MirLocal, MirSignature, MirType, MirTypeKind
+}
+use compiler.mir_opt.bounds_check_elim.{
+    BoundsCheckElimination, create_bounds_check_elim_pass, bounds_check_elim_run_on_function
+}
+
+
+# ============================================================================
+# Stub helpers — minimal MIR-like structures for self-contained testing
+# ============================================================================
+
+fn make_bounds_check_key(index_name: text, len_name: text) -> text:
+    index_name + "|" + len_name
+
+fn simulate_block_dedup(checks: List<text>) -> List<text>:
+    # Simulates the seen-checks dedup logic: first occurrence kept, rest dropped.
+    var seen: List<text> = []
+    var result: List<text> = []
+    var i = 0
+    while i < checks.len():
+        val key = checks[i]
+        var already_seen = false
+        var j = 0
+        while j < seen.len():
+            if seen[j] == key:
+                already_seen = true
+            j = j + 1
+        if not already_seen:
+            result = result + [key]
+            seen = seen + [key]
+        i = i + 1
+    result
+
+fn is_bounds_check_intrinsic(name: text) -> bool:
+    name == "bounds_check" or
+    name == "array_bounds_check" or
+    name == "rt_bounds_check" or
+    name == "__simple_bounds_check"
+
+fn simulate_loop_bounds_proof(loop_bound: i64, array_len: i64) -> bool:
+    # A loop iterating 0..loop_bound is safe if loop_bound <= array_len
+    loop_bound <= array_len
+
+fn simulate_pass_stats(checks_before: i64, checks_after: i64) -> i64:
+    checks_before - checks_after
+
+
+# ============================================================================
+# BoundsCheckElimination — redundant check deduplication
+# ============================================================================
+
+describe "BoundsCheckElimination":
+
+    describe "same-block deduplication":
+
+        it "elides redundant bounds check dominated by earlier check on same index":
+            # Two checks with identical index=%idx len=%len in the same block.
+            val key = make_bounds_check_key("%idx", "%len")
+            val checks_in_block = [key, key]
+            val kept = simulate_block_dedup(checks_in_block)
+            # Only the first check should survive.
+            expect(kept.len()).to_equal(1)
+            expect(kept[0]).to_equal(key)
+
+        it "preserves bounds check when index differs":
+            val key_a = make_bounds_check_key("%idx0", "%len")
+            val key_b = make_bounds_check_key("%idx1", "%len")
+            val checks_in_block = [key_a, key_b]
+            val kept = simulate_block_dedup(checks_in_block)
+            # Both have distinct keys — both must be preserved.
+            expect(kept.len()).to_equal(2)
+
+    describe "loop-bounds proof":
+
+        it "elides bounds check inside loop when loop bound proven safe":
+            # Loop runs 0..8, array length is 16 — provably safe.
+            val loop_bound = 8
+            val array_len = 16
+            val safe = simulate_loop_bounds_proof(loop_bound, array_len)
+            expect(safe).to_equal(true)
+
+        it "does not elide bounds check when loop bound exceeds array length":
+            # Loop runs 0..20, array length is 16 — NOT proven safe.
+            val loop_bound = 20
+            val array_len = 16
+            val safe = simulate_loop_bounds_proof(loop_bound, array_len)
+            expect(safe).to_equal(false)
+
+    describe "intrinsic name recognition":
+
+        it "recognises all four bounds_check intrinsic name variants":
+            val names = ["bounds_check", "array_bounds_check", "rt_bounds_check", "__simple_bounds_check"]
+            var i = 0
+            while i < names.len():
+                val recognised = is_bounds_check_intrinsic(names[i])
+                expect(recognised).to_equal(true)
+                i = i + 1
+
+        it "does not recognise unrelated intrinsic names":
+            val recognised = is_bounds_check_intrinsic("memcpy")
+            expect(recognised).to_equal(false)
+
+    describe "pass statistics":
+
+        it "counts eliminated checks in pass statistics":
+            # Block had 4 checks; after dedup 2 remain → 2 eliminated.
+            val key_a = make_bounds_check_key("%idx", "%len")
+            val key_b = make_bounds_check_key("%idx2", "%len")
+            val checks = [key_a, key_a, key_b, key_b]
+            val kept = simulate_block_dedup(checks)
+            val eliminated = simulate_pass_stats(checks.len(), kept.len())
+            expect(eliminated).to_equal(2)
+            expect(eliminated).to_be_greater_than(0)
+
+
+# ============================================================================
+# Real MIR helpers for BoundsCheckElimination pass verification
+# ============================================================================
+
+fn bce_rt_callee(name: text, params: [MirType], ret: MirType, origin: MirCallOrigin) -> MirOperand:
+    val sig = MirSignature(params: params, return_type: ret, is_variadic: false, params_known: true)
+    MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(name), MirType(kind: MirTypeKind.FuncPtr(sig))),
+        call_origin: origin
+    )
+
+fn bce_count_checks_in_block(block: MirBlock) -> i64:
+    var count = 0
+    for inst in block.instructions:
+        match inst.kind:
+            case MirInstKind.Intrinsic(_, name, _):
+                if (name == "bounds_check" or name == "array_bounds_check" or
+                    name == "rt_bounds_check" or name == "__simple_bounds_check"):
+                    count = count + 1
+            case MirInstKind.Call(_, callee, _):
+                match callee.kind:
+                    case MirOperandKind.Const(MirConstValue.Str(name), _):
+                        if (name == "bounds_check" or name == "array_bounds_check" or
+                            name == "rt_bounds_check" or name == "__simple_bounds_check"):
+                            count = count + 1
+                    case _: pass_do_nothing
+            case _: pass_do_nothing
+    count
+
+fn bce_count_checks_in_func(func: MirFunction) -> i64:
+    var total = 0
+    for block in func.blocks:
+        total = total + bce_count_checks_in_block(block)
+    total
+
+fn bce_build_dense_loop(mode: text) -> MirFunction:
+    # Builds a dense [f64] / [i64] counted loop:
+    #   entry: i = start; n = rt_array_len(arr); Goto(header)
+    #   header: cond = i < n (or i <= n); If(cond, body, exit)
+    #   body: len2 = rt_array_len(target_arr); bounds_check(check_idx, len2);
+    #         elem = rt_f64_array_get(arr, i); [optional mutation / post-inc check];
+    #         i = i + step; Goto(header)
+    #   exit: Ret(sum)
+    val i64_ty = MirType.i64()
+    val f64_ty = MirType(kind: MirTypeKind.F64)
+    val arr_ty = MirType(kind: MirTypeKind.Array(f64_ty, 0))
+    val sig = MirSignature(params: [arr_ty, arr_ty], return_type: f64_ty, is_variadic: false, params_known: true)
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 501), "bce_dense_loop_" + mode, sig, Span.empty())
+    var arr = LocalId(id: -1)
+    var other_arr = LocalId(id: -1)
+    for local in b.locals:
+        match local.kind:
+            case LocalKind.Arg(0): arr = local.id
+            case LocalKind.Arg(1): other_arr = local.id
+            case _: pass_do_nothing
+
+    val start_val = if mode == "negative-start": -1 else: 0
+    val idx = b.emit_const_int(start_val)
+    val sum = b.emit_const_float(0.0)
+    val len_fn = bce_rt_callee("rt_array_len", [arr_ty], i64_ty, MirCallOrigin.Runtime)
+    val n = b.emit_call_value(len_fn, [mir_operand_copy(arr)], i64_ty)
+
+    val header = b.new_block(Some("header"))
+    val body = b.new_block(Some("body"))
+    val exit = b.new_block(Some("exit"))
+    b.terminate_goto(header)
+
+    b.switch_to_block(header)
+    val cmp_op = if mode == "le-guard": MirBinOp.Le else: MirBinOp.Lt
+    val cond = b.emit_binop(cmp_op, mir_operand_copy(idx), mir_operand_copy(n), MirType.bool())
+    b.terminate_if(mir_operand_copy(cond), body, exit)
+
+    b.switch_to_block(body)
+    if mode == "mutates-push":
+        val push_fn = bce_rt_callee("rt_array_push", [arr_ty, i64_ty], MirType(kind: MirTypeKind.I8), MirCallOrigin.Runtime)
+        b.emit_call_value(push_fn, [mir_operand_copy(arr), mir_operand_const_int(1)], MirType(kind: MirTypeKind.I8))
+    if mode == "foreign-callback":
+        val cb_fn = bce_rt_callee("user_mutate", [arr_ty], i64_ty, MirCallOrigin.Foreign)
+        b.emit_call_value(cb_fn, [mir_operand_copy(arr)], i64_ty)
+
+    val check_arr = if mode == "different-array": other_arr else: arr
+    val len2 = b.emit_call_value(len_fn, [mir_operand_copy(check_arr)], i64_ty)
+    var check_idx_op = mir_operand_copy(idx)
+    if mode == "idx-plus-one":
+        val idx_plus = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_const_int(1), i64_ty)
+        check_idx_op = mir_operand_copy(idx_plus)
+
+    val no_dest: LocalId? = None
+    if mode != "check-after-inc":
+        b.emit(MirInst(
+            kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [check_idx_op, mir_operand_copy(len2)]),
+            span: None
+        ))
+
+    val get_fn = bce_rt_callee("rt_f64_array_get", [arr_ty, i64_ty], f64_ty, MirCallOrigin.Runtime)
+    val elem = b.emit_call_value(get_fn, [mir_operand_copy(arr), mir_operand_copy(idx)], f64_ty)
+    val next_sum = b.emit_binop(MirBinOp.Add, mir_operand_copy(sum), mir_operand_copy(elem), f64_ty)
+    b.emit_copy(sum, next_sum)
+
+    if mode == "in-place-set":
+        val set_fn = bce_rt_callee("rt_f64_array_set", [arr_ty, i64_ty, f64_ty], MirType(kind: MirTypeKind.I8), MirCallOrigin.Runtime)
+        b.emit_call_value(set_fn, [mir_operand_copy(arr), mir_operand_copy(idx), mir_operand_copy(next_sum)], MirType(kind: MirTypeKind.I8))
+
+    val step_val = if mode == "step-two": 2 else: 1
+    val next_idx = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_const_int(step_val), i64_ty)
+    b.emit_copy(idx, next_idx)
+
+    if mode == "check-after-inc":
+        b.emit(MirInst(
+            kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(idx), mir_operand_copy(len2)]),
+            span: None
+        ))
+
+    b.terminate_goto(header)
+
+    b.switch_to_block(exit)
+    b.terminate_return(Some(mir_operand_copy(sum)))
+    b.end_function()
+
+fn bce_remaining_after_single_instruction(kind: MirInstKind) -> i64:
+    val block = MirBlock(id: BlockId(id: 0), label: Some("entry"),
+        instructions: [MirInst(kind: kind, span: None)], terminator: MirTerminator.Ret(None))
+    var pass_obj = create_bounds_check_elim_pass()
+    pass_obj.eliminate_in_block(block).instructions.len()
+
+describe "BoundsCheckElimination real MIR pass":
+    it "removes only a discarded two-operand intrinsic or runtime bounds check":
+        step("Use constant in-range operands so eligibility alone decides retention")
+        val ty = MirType.i64()
+        val args = [mir_operand_const_int(1), mir_operand_const_int(4)]
+        val runtime_fn = bce_rt_callee("bounds_check", [ty, ty], ty, MirCallOrigin.Runtime)
+        val discarded: LocalId? = None
+        val result = Some(LocalId(id: 0))
+        expect(bce_remaining_after_single_instruction(MirInstKind.Intrinsic(discarded, "bounds_check", args))).to_equal(0)
+        expect(bce_remaining_after_single_instruction(MirInstKind.Call(discarded, runtime_fn, args))).to_equal(0)
+        for origin in [MirCallOrigin.Source, MirCallOrigin.Foreign, MirCallOrigin.Unknown]:
+            val other_fn = bce_rt_callee("bounds_check", [ty, ty], ty, origin)
+            expect(bce_remaining_after_single_instruction(MirInstKind.Call(discarded, other_fn, args))).to_equal(1)
+        expect(bce_remaining_after_single_instruction(MirInstKind.Intrinsic(result, "bounds_check", args))).to_equal(1)
+        expect(bce_remaining_after_single_instruction(MirInstKind.Call(result, runtime_fn, args))).to_equal(1)
+        val short_args = [mir_operand_const_int(1)]
+        val extra_args = [mir_operand_const_int(1), mir_operand_const_int(4), mir_operand_const_int(9)]
+        for wrong_arity in [short_args, extra_args]:
+            expect(bce_remaining_after_single_instruction(MirInstKind.Intrinsic(discarded, "bounds_check", wrong_arity))).to_equal(1)
+            expect(bce_remaining_after_single_instruction(MirInstKind.Call(discarded, runtime_fn, wrong_arity))).to_equal(1)
+
+    it "eliminates proven in-bounds check in dense [f64] while i < rt_array_len(arr) loop":
+        val func = bce_build_dense_loop("safe-read")
+        expect(bce_count_checks_in_func(func)).to_equal(1)
+        var pass_obj = create_bounds_check_elim_pass()
+        val optimized = pass_obj.run_on_function(func)
+        expect(bce_count_checks_in_func(optimized)).to_equal(0)
+        expect(pass_obj.removed_checks).to_equal(1)
+        expect(pass_obj.loop_proofs.len()).to_equal(1)
+
+    it "eliminates proven in-bounds check when loop writes elements via rt_f64_array_set":
+        val func = bce_build_dense_loop("in-place-set")
+        expect(bce_count_checks_in_func(func)).to_equal(1)
+        var pass_obj = create_bounds_check_elim_pass()
+        val optimized = pass_obj.run_on_function(func)
+        expect(bce_count_checks_in_func(optimized)).to_equal(0)
+        expect(pass_obj.removed_checks).to_equal(1)
+
+    it "retains bounds check when loop mutates array length, calls foreign fn, or fails range proof":
+        val unsafe_modes = [
+            "mutates-push",
+            "foreign-callback",
+            "negative-start",
+            "le-guard",
+            "step-two",
+            "different-array",
+            "idx-plus-one",
+            "check-after-inc"
+        ]
+        for mode in unsafe_modes:
+            val func = bce_build_dense_loop(mode)
+            var pass_obj = create_bounds_check_elim_pass()
+            val optimized = pass_obj.run_on_function(func)
+            expect(bce_count_checks_in_func(optimized)).to_equal(1)
+            expect(pass_obj.removed_checks).to_equal(0)
+
+    it "version-tracks same-block dedup and invalidates on index increment or push":
+        val i64_ty = MirType.i64()
+        val arr_ty = MirType(kind: MirTypeKind.Array(i64_ty, 0))
+        val len_fn = bce_rt_callee("rt_array_len", [arr_ty], i64_ty, MirCallOrigin.Runtime)
+        val push_fn = bce_rt_callee("rt_array_push", [arr_ty, i64_ty], MirType(kind: MirTypeKind.I8), MirCallOrigin.Runtime)
+        val no_dest: LocalId? = None
+        val block = MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: [
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), len_fn, [mir_operand_copy(LocalId(id: 0))]), span: None),
+                MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(LocalId(id: 1)), mir_operand_copy(LocalId(id: 2))]), span: None),
+                # Redundant exact duplicate -> must be eliminated
+                MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(LocalId(id: 1)), mir_operand_copy(LocalId(id: 2))]), span: None),
+                # Mutate index -> subsequent check MUST be retained
+                MirInst(kind: MirInstKind.BinOp(LocalId(id: 1), MirBinOp.Add, mir_operand_copy(LocalId(id: 1)), mir_operand_const_int(1)), span: None),
+                MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(LocalId(id: 1)), mir_operand_copy(LocalId(id: 2))]), span: None),
+                # Mutate array length via push -> subsequent check against new len MUST be retained
+                MirInst(kind: MirInstKind.Call(None, push_fn, [mir_operand_copy(LocalId(id: 0)), mir_operand_const_int(7)]), span: None),
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 3)), len_fn, [mir_operand_copy(LocalId(id: 0))]), span: None),
+                MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(LocalId(id: 1)), mir_operand_copy(LocalId(id: 3))]), span: None)
+            ],
+            terminator: MirTerminator.Ret(None)
+        )
+        var pass_obj = create_bounds_check_elim_pass()
+        val optimized = pass_obj.eliminate_in_block(block)
+        expect(bce_count_checks_in_block(optimized)).to_equal(3)
+        expect(pass_obj.removed_checks).to_equal(1)
+
+    it "elides constant in-bounds checks and retains constant out-of-bounds checks":
+        val no_dest: LocalId? = None
+        val block = MirBlock(
+            id: BlockId(id: 0),
+            label: Some("const_checks"),
+            instructions: [
+                # 0 <= 3 < 8 -> proven safe, eliminate
+                MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_const_int(3), mir_operand_const_int(8)]), span: None),
+                # -1 < 0 -> out-of-bounds, MUST retain
+                MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_const_int(-1), mir_operand_const_int(8)]), span: None),
+                # 8 >= 8 -> out-of-bounds, MUST retain
+                MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_const_int(8), mir_operand_const_int(8)]), span: None),
+                # 12 > 8 -> out-of-bounds, MUST retain
+                MirInst(kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_const_int(12), mir_operand_const_int(8)]), span: None)
+            ],
+            terminator: MirTerminator.Ret(None)
+        )
+        var pass_obj = create_bounds_check_elim_pass()
+        val optimized = pass_obj.eliminate_in_block(block)
+        expect(bce_count_checks_in_block(optimized)).to_equal(3)
+        expect(pass_obj.removed_checks).to_equal(1)
+
+    it "bounds_check_elim_run_on_function runs the pass via functional wrapper":
+        val func = bce_build_dense_loop("safe-read")
+        val pass_obj = create_bounds_check_elim_pass()
+        val optimized = bounds_check_elim_run_on_function(pass_obj, func)
+        expect(bce_count_checks_in_func(optimized)).to_equal(0)
+
+
+fn bce_count_runtime_calls_in_func(func: MirFunction, target: text) -> i64:
+    var total = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    if callee.call_origin == MirCallOrigin.Runtime:
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                if name == target:
+                                    total = total + 1
+                            case _: pass_do_nothing
+                case _: pass_do_nothing
+    total
+
+fn bce_build_checked_byte_func(mode: text) -> MirFunction:
+    val i64_ty = MirType.i64()
+    val i8_ty = MirType(kind: MirTypeKind.I8)
+    val u8_ty = MirType(kind: MirTypeKind.U8)
+    val u8_arr_ty = MirType(kind: MirTypeKind.Array(u8_ty, 0))
+    val sig = MirSignature(
+        params: [u8_arr_ty, i64_ty, i64_ty, u8_arr_ty],
+        return_type: i64_ty,
+        is_variadic: false,
+        params_known: true
+    )
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 502), "bce_checked_byte_" + mode, sig, Span.empty())
+    var b_arr = LocalId(id: -1)
+    var idx = LocalId(id: -1)
+    var val_arg = LocalId(id: -1)
+    var other_arr = LocalId(id: -1)
+    for local in b.locals:
+        match local.kind:
+            case LocalKind.Arg(0): b_arr = local.id
+            case LocalKind.Arg(1): idx = local.id
+            case LocalKind.Arg(2): val_arg = local.id
+            case LocalKind.Arg(3): other_arr = local.id
+            case _: pass_do_nothing
+
+    val len_sym = if mode == "non-canonical-len": "rt_string_len" else: "rt_array_len"
+    val len_fn = bce_rt_callee(len_sym, [u8_arr_ty], i64_ty, MirCallOrigin.Runtime)
+    val u8_get = bce_rt_callee("rt_bytes_u8_at", [u8_arr_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+    val u8_set = bce_rt_callee("rt_bytes_u8_set", [u8_arr_ty, i64_ty, i64_ty], i8_ty, MirCallOrigin.Runtime)
+    val no_dest: LocalId? = None
+
+    if mode == "address-taken":
+        val ref_slot = b.new_local(Some("arr_ref"), MirType.ptr(u8_arr_ty, false), LocalKind.Temp)
+        b.emit(MirInst(
+            kind: MirInstKind.Ref(ref_slot, MirBorrowKind.Shared, MirPlace.local_place(b_arr)),
+            span: None
+        ))
+
+    if mode == "cross-block":
+        val body = b.new_block(Some("body"))
+        val len_l = b.emit_call_value(len_fn, [mir_operand_copy(b_arr)], i64_ty)
+        b.emit(MirInst(
+            kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(idx), mir_operand_copy(len_l)]),
+            span: None
+        ))
+        b.terminate_goto(body)
+        b.switch_to_block(body)
+        val bv = b.emit_call_value(u8_get, [mir_operand_copy(b_arr), mir_operand_copy(idx)], i64_ty)
+        b.terminate_return(Some(mir_operand_copy(bv)))
+        return b.end_function()
+
+    if mode != "standalone-unguarded":
+        val len_l = b.emit_call_value(len_fn, [mir_operand_copy(b_arr)], i64_ty)
+        b.emit(MirInst(
+            kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(idx), mir_operand_copy(len_l)]),
+            span: None
+        ))
+
+    if mode == "intervening-push":
+        val push_fn = bce_rt_callee("rt_typed_bytes_u8_push", [u8_arr_ty, i64_ty], i8_ty, MirCallOrigin.Runtime)
+        b.emit_call_value(push_fn, [mir_operand_copy(b_arr), mir_operand_copy(val_arg)], i8_ty)
+    elif mode == "intervening-alias-call":
+        val alias_slot = b.new_local(Some("alias_arr"), u8_arr_ty, LocalKind.Temp)
+        b.emit_copy(alias_slot, b_arr)
+        val cb_fn = bce_rt_callee("external_mutate_alias", [u8_arr_ty], i64_ty, MirCallOrigin.Foreign)
+        b.emit_call_value(cb_fn, [mir_operand_copy(alias_slot)], i64_ty)
+    elif mode == "intervening-rebind":
+        b.emit_copy(b_arr, other_arr)
+    elif mode == "index-mutated":
+        val next_i = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_const_int(1), i64_ty)
+        b.emit_copy(idx, next_i)
+
+    if mode == "checked-set":
+        b.emit_call_value(u8_set, [mir_operand_copy(b_arr), mir_operand_copy(idx), mir_operand_copy(val_arg)], i8_ty)
+        b.terminate_return(Some(mir_operand_copy(val_arg)))
+        return b.end_function()
+
+    val bv = b.emit_call_value(u8_get, [mir_operand_copy(b_arr), mir_operand_copy(idx)], i64_ty)
+    if mode == "checked-read-and-set":
+        b.emit_call_value(u8_set, [mir_operand_copy(b_arr), mir_operand_copy(idx), mir_operand_copy(val_arg)], i8_ty)
+    b.terminate_return(Some(mir_operand_copy(bv)))
+    b.end_function()
+
+fn bce_build_checked_byte_loop(same_arr_header: bool, address_taken_arr: bool) -> MirFunction:
+    val i64_ty = MirType.i64()
+    val i8_ty = MirType(kind: MirTypeKind.I8)
+    val u8_arr_ty = MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+    val sig = MirSignature(
+        params: [u8_arr_ty, i64_ty],
+        return_type: i64_ty,
+        is_variadic: false,
+        params_known: true
+    )
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 503), "bce_checked_byte_loop", sig, Span.empty())
+    var b_arr = LocalId(id: -1)
+    var limit = LocalId(id: -1)
+    for local in b.locals:
+        match local.kind:
+            case LocalKind.Arg(0): b_arr = local.id
+            case LocalKind.Arg(1): limit = local.id
+            case _: pass_do_nothing
+
+    if address_taken_arr:
+        val ref_slot = b.new_local(Some("arr_ref"), MirType.ptr(u8_arr_ty, false), LocalKind.Temp)
+        b.emit(MirInst(
+            kind: MirInstKind.Ref(ref_slot, MirBorrowKind.Shared, MirPlace.local_place(b_arr)),
+            span: None
+        ))
+
+    val idx = b.emit_const_int(0)
+    val sum = b.emit_const_int(0)
+    val len_fn = bce_rt_callee("rt_array_len", [u8_arr_ty], i64_ty, MirCallOrigin.Runtime)
+    val header = b.new_block(Some("header"))
+    val body = b.new_block(Some("body"))
+    val exit = b.new_block(Some("exit"))
+    b.terminate_goto(header)
+
+    b.switch_to_block(header)
+    val bound_local = if same_arr_header:
+        b.emit_call_value(len_fn, [mir_operand_copy(b_arr)], i64_ty)
+    else:
+        limit
+    val cond = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx), mir_operand_copy(bound_local), MirType.bool())
+    b.terminate_if(mir_operand_copy(cond), body, exit)
+
+    b.switch_to_block(body)
+    val len_in_body = b.emit_call_value(len_fn, [mir_operand_copy(b_arr)], i64_ty)
+    val no_dest: LocalId? = None
+    b.emit(MirInst(
+        kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(idx), mir_operand_copy(len_in_body)]),
+        span: None
+    ))
+    val u8_get = bce_rt_callee("rt_bytes_u8_at", [u8_arr_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+    val bv = b.emit_call_value(u8_get, [mir_operand_copy(b_arr), mir_operand_copy(idx)], i64_ty)
+    val u8_set = bce_rt_callee("rt_bytes_u8_set", [u8_arr_ty, i64_ty, i64_ty], i8_ty, MirCallOrigin.Runtime)
+    b.emit_call_value(u8_set, [mir_operand_copy(b_arr), mir_operand_copy(idx), mir_operand_copy(bv)], i8_ty)
+    val next_sum = b.emit_binop(MirBinOp.Add, mir_operand_copy(sum), mir_operand_copy(bv), i64_ty)
+    b.emit_copy(sum, next_sum)
+    val next_idx = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_const_int(1), i64_ty)
+    b.emit_copy(idx, next_idx)
+    b.terminate_goto(header)
+
+    b.switch_to_block(exit)
+    b.terminate_return(Some(mir_operand_copy(sum)))
+    b.end_function()
+
+describe "BoundsCheckElimination TODO 759 checked-byte contract":
+    it "rewrites dominated rt_bytes_u8_at after canonical rt_array_len and bounds_check to rt_typed_bytes_u8_unchecked":
+        step("Verify same-block, cross-block, and canonical counted-loop checked byte reads rewrite to unchecked")
+        for ok_mode in ["dominated", "cross-block"]:
+            val fn_ok = bce_build_checked_byte_func(ok_mode)
+            var pass_ok = create_bounds_check_elim_pass()
+            val opt_ok = pass_ok.run_on_function(fn_ok)
+            expect(bce_count_runtime_calls_in_func(opt_ok, "rt_typed_bytes_u8_unchecked")).to_equal(1)
+            expect(bce_count_runtime_calls_in_func(opt_ok, "rt_bytes_u8_at")).to_equal(0)
+
+        val loop_fn = bce_build_checked_byte_loop(true, false)
+        var pass_loop = create_bounds_check_elim_pass()
+        val opt_loop = pass_loop.run_on_function(loop_fn)
+        expect(bce_count_checks_in_func(opt_loop)).to_equal(0)
+        expect(bce_count_runtime_calls_in_func(opt_loop, "rt_typed_bytes_u8_unchecked")).to_equal(1)
+        expect(bce_count_runtime_calls_in_func(opt_loop, "rt_bytes_u8_at")).to_equal(0)
+        expect(bce_count_runtime_calls_in_func(opt_loop, "rt_bytes_u8_set")).to_equal(1)
+
+    it "keeps unguarded standalone rt_bytes_u8_at guarded":
+        step("Verify standalone rt_bytes_u8_at without dominating bounds_check retains lenient OOB behavior")
+        val fn_standalone = bce_build_checked_byte_func("standalone-unguarded")
+        var pass_obj = create_bounds_check_elim_pass()
+        val opt = pass_obj.run_on_function(fn_standalone)
+        expect(bce_count_runtime_calls_in_func(opt, "rt_typed_bytes_u8_unchecked")).to_equal(0)
+        expect(bce_count_runtime_calls_in_func(opt, "rt_bytes_u8_at")).to_equal(1)
+
+    it "invalidates canonical proof on intervening alias, mutation, rebind, or non-canonical len":
+        step("Verify mem_version and local-version invalidation keep rt_bytes_u8_at guarded")
+        for bad_mode in ["intervening-push", "intervening-alias-call", "intervening-rebind", "index-mutated", "non-canonical-len"]:
+            val fn_bad = bce_build_checked_byte_func(bad_mode)
+            var pass_bad = create_bounds_check_elim_pass()
+            val opt_bad = pass_bad.run_on_function(fn_bad)
+            expect(bce_count_runtime_calls_in_func(opt_bad, "rt_typed_bytes_u8_unchecked")).to_equal(0)
+            expect(bce_count_runtime_calls_in_func(opt_bad, "rt_bytes_u8_at")).to_equal(1)
+
+    it "never strips bounds guard for rt_bytes_u8_set and preserves fallback loop order":
+        step("Verify rt_bytes_u8_set retains bounds_check before write to preserve exit-1 before exit-70")
+        val fn_set = bce_build_checked_byte_func("checked-set")
+        var pass_set = create_bounds_check_elim_pass()
+        val opt_set = pass_set.run_on_function(fn_set)
+        expect(bce_count_checks_in_func(opt_set)).to_equal(1)
+        expect(bce_count_runtime_calls_in_func(opt_set, "rt_bytes_u8_set")).to_equal(1)
+        expect(bce_count_runtime_calls_in_func(opt_set, "rt_typed_bytes_u8_unchecked")).to_equal(0)
+
+        val fn_both = bce_build_checked_byte_func("checked-read-and-set")
+        var pass_both = create_bounds_check_elim_pass()
+        val opt_both = pass_both.run_on_function(fn_both)
+        expect(bce_count_checks_in_func(opt_both)).to_equal(1)
+        expect(bce_count_runtime_calls_in_func(opt_both, "rt_typed_bytes_u8_unchecked")).to_equal(1)
+        expect(bce_count_runtime_calls_in_func(opt_both, "rt_bytes_u8_at")).to_equal(0)
+        expect(bce_count_runtime_calls_in_func(opt_both, "rt_bytes_u8_set")).to_equal(1)
+
+        val loop_ver = bce_build_checked_byte_loop(false, false)
+        var pass_ver = create_bounds_check_elim_pass()
+        val opt_ver = pass_ver.run_on_function(loop_ver)
+        expect(bce_count_checks_in_func(opt_ver)).to_equal(1)
+        expect(bce_count_runtime_calls_in_func(opt_ver, "rt_bytes_u8_set")).to_equal(2)
+
+    it "prevents unchecked byte rewrite when array is address-taken":
+        step("Verify Ref on array local suppresses rt_typed_bytes_u8_unchecked in both block and loop paths")
+        val fn_ref = bce_build_checked_byte_func("address-taken")
+        var pass_ref = create_bounds_check_elim_pass()
+        val opt_ref = pass_ref.run_on_function(fn_ref)
+        expect(bce_count_runtime_calls_in_func(opt_ref, "rt_typed_bytes_u8_unchecked")).to_equal(0)
+        expect(bce_count_runtime_calls_in_func(opt_ref, "rt_bytes_u8_at")).to_equal(1)
+
+        val loop_ref = bce_build_checked_byte_loop(true, true)
+        var pass_loop_ref = create_bounds_check_elim_pass()
+        val opt_loop_ref = pass_loop_ref.run_on_function(loop_ref)
+        expect(bce_count_runtime_calls_in_func(opt_loop_ref, "rt_typed_bytes_u8_unchecked")).to_equal(0)
+        expect(bce_count_runtime_calls_in_func(opt_loop_ref, "rt_bytes_u8_at")).to_equal(1)
+        expect(bce_count_runtime_calls_in_func(opt_loop_ref, "rt_bytes_u8_set")).to_equal(1)

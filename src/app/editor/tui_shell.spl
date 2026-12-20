@@ -1,0 +1,317 @@
+# Editor TUI Shell
+#
+# Terminal UI shell for the editor. Uses EditorController for shared logic.
+# Layout: [tab bar] [file tree | editor] [status bar] [command line]
+
+use std.tui.terminal.*
+use std.tui.style.*
+use std.editor.buffer.buffer.*
+use std.editor.core.session.*
+use std.editor.core.document.*
+use std.editor.core.path_text.*
+use std.editor.common.types.*
+use std.editor.common.config.*
+use std.editor.view.layout.*
+use std.editor.view.split_tree.*
+use std.editor.view.dock_zone.*
+use std.editor.view.markdown_state.*
+use std.editor.view.lsp_popup.*
+use std.editor.services.diagnostics.*
+use std.editor.services.md_doc_stats.{md_stats_to_status_bar}
+use std.editor.extensions.builtin.md_edit_assist.*
+use std.editor.view.diagnostics_panel.*
+use std.editor.view.lsp_result_panel.*
+use std.editor.view.wiki_panel.*
+use app.editor.editor_controller.*
+use app.editor.editor_controller_types.*
+use app.editor.tui_shell_panels.*
+use app.editor.ide_a2ui_shell_render.{ide_a2ui_resolve_view_id}
+use app.editor.profile_plan.{profile_apply, profile_sync_context, shell_view_ids}
+use app.editor.tui_line_render.{
+    tui_render_line_with_semantic_tokens,
+    tui_render_line_with_semantic_tokens_at,
+    tui_render_line_with_semantic_tokens_theme,
+    tui_render_line_with_semantic_tokens_at_theme,
+    tui_render_editor_line_at_theme,
+    tui_render_markdown_table_focus_line,
+    tui_render_line_with_selection,
+    _tui_semantic_token_style
+}
+export tui_render_line_with_semantic_tokens, tui_render_line_with_semantic_tokens_at, tui_render_line_with_semantic_tokens_theme, tui_render_line_with_semantic_tokens_at_theme, tui_render_editor_line_at_theme, tui_render_markdown_table_focus_line, tui_render_line_with_selection, _tui_semantic_token_style
+
+
+# `stdin_read_char` is public runtime API (runtime.h:368) but carries no `rt_`/`spl_`
+# prefix, so the Stage 4 live-request filter (linker.rs stage4_live_runtime_requests)
+# drops it and the capsule localizes it away -- undefined at the final link. Read one
+# byte through the prefixed entry point instead; see
+# doc/08_tracking/bug/stage4_request_filter_drops_unprefixed_runtime_api_2026-10-20.md.
+extern fn rt_stdin_read_chars_text(count: i64) -> text
+
+fn editor_tui_apply_profile(ctrl: EditorController, profile: text):
+    profile_apply(ctrl, profile)
+
+fn editor_tui_view_ids(ctrl: EditorController) -> [text]:
+    shell_view_ids(ctrl)
+
+fn editor_tui_run(session: EditSession):
+    editor_tui_run_profile(session, "editor")
+
+pub fn editor_tui_run_profile(session: EditSession, profile: text):
+    terminal_enter_alt_screen()
+    terminal_enter_raw_mode()
+    terminal_hide_cursor()
+
+    var ctrl = EditorController.new(session)
+    editor_tui_apply_profile(ctrl, profile)
+
+    while ctrl.is_running():
+        profile_sync_context(ctrl, profile)
+        val size = terminal_get_size()
+        val zones = ctrl_compute_zones(ctrl, size.cols, size.rows)
+        val buffer = ctrl.active_buffer()
+        if buffer != nil:
+            buffer.viewport.width = zones.editor_w
+            buffer.viewport.height = zones.editor_h
+            buffer.ensure_cursor_visible()
+
+        ctrl._refresh_lsp_results()
+        ctrl._poll_file_watcher()
+        ctrl._poll_inlay_hint_refresh_after(100)
+        ctrl._poll_debug_dap_client()
+        ctrl._poll_build()
+        _tui_render_frame(ctrl, zones, size)
+        terminal_flush()
+
+        val key = rt_stdin_read_chars_text(1)
+        val rects = editor_layout_compute_rects(ctrl.session.layout, zones.editor_x, zones.editor_y, zones.editor_w, zones.editor_h)
+        val action = ctrl.handle_key(key, rects)
+
+    ctrl._shutdown_build()
+    terminal_show_cursor()
+    terminal_exit_raw_mode()
+    terminal_exit_alt_screen()
+
+
+fn _tui_render_frame(ctrl: EditorController, zones: LayoutZones, size: TerminalSize):
+    terminal_clear_screen()
+    val line_num_width = 4
+    val cursor_buffer = ctrl.active_buffer()
+    val multi_pane = ctrl.session.layout.tree.leaf_count() > 1
+
+    _tui_render_tab_bar(ctrl.session, size.cols)
+
+    if ctrl.settings_view.is_some():
+        _tui_render_settings(ctrl, zones)
+        _tui_render_status_bar(ctrl, zones, size.cols)
+        _tui_render_command_line(ctrl, zones)
+        terminal_show_cursor()
+        return
+
+    if ctrl.file_tree_visible:
+        val ft_focused = ctrl.focus_panel == "file_tree"
+        _tui_render_file_tree(ctrl.file_tree, zones.sidebar_y, zones.sidebar_h, zones.sidebar_w, ft_focused)
+
+    if multi_pane:
+        val rects = editor_layout_compute_rects(ctrl.session.layout, zones.editor_x, zones.editor_y, zones.editor_w, zones.editor_h)
+        var ri = 0
+        while ri < rects.len():
+            val rect = rects[ri]
+            val gidx = _layout_find_group_index_local(ctrl.session.layout.groups, rect.group_id)
+            if gidx >= 0:
+                val grp = ctrl.session.layout.groups[gidx]
+                val is_active = rect.group_id == ctrl.session.layout.active_group_id
+                _tui_render_pane_tabs(grp, rect, is_active)
+                val pane_buf = _group_active_buffer(ctrl.session, gidx)
+                val pane_path = _group_active_path(ctrl.session, gidx)
+                val pane_diags = ctrl.diagnostic_store.diagnostics_for(pane_path)
+                val content_y = rect.y + 1
+                val content_h = rect.h - 1
+                _tui_render_pane_content(pane_buf, rect.x, content_y, rect.w, content_h, line_num_width, pane_path, pane_diags, ctrl.config.theme)
+            ri = ri + 1
+        _tui_render_split_borders(ctrl.session.layout.tree, rects, ctrl.session.layout.active_group_id, zones.editor_x, zones.editor_y, zones.editor_w, zones.editor_h)
+    else:
+        val active_doc = ctrl.session.active_document()
+        var buffer: EditorBuffer = nil
+        var active_path = ""
+        var active_diags: [EditorDiagnostic] = []
+        if active_doc != nil and cursor_buffer != nil:
+            buffer = cursor_buffer
+            active_path = active_doc.path()
+            active_diags = ctrl.diagnostic_store.diagnostics_for(active_path)
+        _tui_render_single_pane(buffer, zones.editor_x, zones.editor_y, zones.editor_w, zones.editor_h, line_num_width, active_path, active_diags, ctrl.config.theme)
+
+    if ctrl.session.dock_layout.right_visible:
+        val rz = ctrl_right_zone(ctrl, zones)
+        if ctrl.session.dock_layout.active_right == "wiki-panel":
+            _tui_render_wiki_panel(ctrl.wiki_panel, rz.x, zones.editor_y, rz.w, zones.editor_h)
+        elif ctrl.session.dock_layout.active_right == "lsp-panel":
+            _tui_render_lsp_result_panel(ctrl.lsp_result_panel, rz.x, zones.editor_y, rz.w, zones.editor_h)
+        elif ctrl.session.dock_layout.active_right == "problems":
+            _tui_render_diagnostics_panel(ctrl.diagnostics_panel, rz.x, zones.editor_y, rz.w, zones.editor_h)
+        elif ctrl.a2ui_host.has_surface(ide_a2ui_resolve_view_id(ctrl.session.dock_layout.active_right)) or ctrl.session.dock_layout.active_right.starts_with("a2ui:"):
+            _tui_render_a2ui_panel(ctrl.a2ui_host, ide_a2ui_resolve_view_id(ctrl.session.dock_layout.active_right), rz.x, zones.editor_y, rz.w, zones.editor_h)
+
+    if ctrl.palette_state.is_some():
+        val palette_state: PaletteState = ctrl.palette_state
+        val palette_visible: bool = palette_state.visible
+        if palette_visible:
+            _tui_render_palette(palette_state, zones, size.cols)
+    _tui_render_lsp_popups(ctrl, zones)
+    _tui_render_status_bar(ctrl, zones, size.cols)
+    _tui_render_command_line(ctrl, zones)
+    _tui_render_cursor(ctrl, cursor_buffer, zones, line_num_width)
+
+
+fn _tui_render_single_pane(buffer: EditorBuffer, x: i64, y: i64, w: i64, h: i64, line_num_width: i64, path: text, diagnostics: [EditorDiagnostic], theme: text):
+    var row = 0
+    while row < h:
+        val screen_row = y + row
+        terminal_move_cursor(screen_row, x)
+        if buffer != nil:
+            val file_row: i64 = buffer.visible_line_at(row)
+            if file_row >= 0 and file_row < buffer.line_count():
+                val num_str: text = str(file_row + 1)
+                var padding = ""
+                var p = 0
+                while p < line_num_width - num_str.len():
+                    padding = padding + " "
+                    p = p + 1
+                val gutter = diagnostics_gutter_icon(diagnostics, path, file_row)
+                terminal_write(padding + num_str + gutter + " ")
+                val line: text = buffer.line_with_fold_marker(file_row)
+                val visible_start: i64 = buffer.viewport.left_col
+                val visible_end: i64 = visible_start + w - line_num_width - 2
+                if visible_start < line.len():
+                    val end_idx: i64 = if visible_end < line.len() then visible_end else: line.len()
+                    val visible_line: text = line.slice(visible_start, end_idx)
+                    terminal_write(tui_render_editor_line_at_theme(buffer, file_row, visible_line, visible_start, theme, path))
+            else:
+                terminal_write("~")
+        else:
+            if row == h / 2:
+                terminal_write("  No file open. Press :e <path> to open a file.")
+            else:
+                terminal_write("~")
+        row = row + 1
+
+
+fn _tui_render_status_bar(ctrl: EditorController, zones: LayoutZones, width: i64):
+    terminal_move_cursor(zones.status_y, 0)
+    val buffer = ctrl.active_buffer()
+    val mode_str = editor_mode_name(ctrl.session.mode)
+    var path_str = "[No Name]"
+    var dirty_str = ""
+    var pos_str = "0,0"
+    if buffer != nil:
+        val bp = buffer.path
+        path_str = if bp != "" then bp else: "[No Name]"
+        dirty_str = if buffer.dirty then " [+]" else: ""
+        val cr = buffer.cursor_row + 1
+        val cc = buffer.cursor_col + 1
+        pos_str = "{cr},{cc}"
+    val doc_count: i64 = ctrl.session.document_count()
+    val view_ids = editor_tui_view_ids(ctrl)
+    val views_str = if view_ids.len() > 0 then " | views: " + view_ids.join(" ") else: ""
+    val left_status = " {mode_str} | {path_str}{dirty_str} | {doc_count} files{views_str}"
+    var right_status = "{pos_str} "
+    val doc_sb = ctrl.session.active_document()
+    if doc_sb != nil and doc_sb.language_id == "markdown":
+        val stats_text = md_stats_to_status_bar(doc_sb.cached_md_stats)
+        right_status = stats_text + " | " + right_status
+    if doc_sb != nil and doc_sb.custom_editor_id != "":
+        right_status = "custom-editor:" + doc_sb.custom_editor_id + " | " + right_status
+    var fill = ""
+    var f = 0
+    val fill_len = width - left_status.len() - right_status.len()
+    while f < fill_len:
+        fill = fill + " "
+        f = f + 1
+    if fill_len < 0:
+        terminal_write("\x1b[7m" + left_status + " " + right_status + "\x1b[0m")
+    else:
+        terminal_write("\x1b[7m" + left_status + fill + right_status + "\x1b[0m")
+
+
+fn tui_render_lsp_hover_popup_lines(popup: LspHoverPopup, width: i64) -> [text]:
+    if not popup.visible:
+        return []
+    val content: text = popup.content
+    val detail: text = popup.detail
+    _tui_popup_lines("Hover", content, detail, width)
+
+fn tui_render_lsp_signature_popup_lines(popup: LspSignaturePopup, width: i64) -> [text]:
+    if not popup.visible:
+        return []
+    _tui_signature_popup_lines(popup, width)
+
+fn _tui_signature_popup_lines(popup: LspSignaturePopup, width: i64) -> [text]:
+    var w = width
+    if w < 16:
+        w = 16
+    if w > 72:
+        w = 72
+    val inner = w - 4
+    var lines: [text] = []
+    val label: text = popup.label
+    val detail: text = popup.detail
+    val active_parameter: text = popup.active_parameter
+    val clean_label: text = _tui_fit_text(_tui_popup_clean(label), inner + 1)
+    val highlighted: text = _tui_highlight_signature_parameter(clean_label, active_parameter)
+    lines.push("\x1b[48;5;236m\x1b[38;5;250m " + _tui_fit_text("Signature", inner + 1) + "\x1b[0m")
+    lines.push("\x1b[48;5;236m\x1b[38;5;255m " + highlighted + "\x1b[0m")
+    if detail != "":
+        lines.push("\x1b[48;5;236m\x1b[38;5;244m " + _tui_fit_text(_tui_popup_clean(detail), inner + 1) + "\x1b[0m")
+    lines
+
+fn _tui_highlight_signature_parameter(label: text, active_parameter: text) -> text:
+    if active_parameter == "":
+        return label
+    label + " \x1b[1;38;5;81m" + active_parameter + "\x1b[38;5;255m"
+
+fn _tui_popup_lines(title: text, primary: text, detail: text, width: i64) -> [text]:
+    var w = width
+    if w < 16:
+        w = 16
+    if w > 72:
+        w = 72
+    val inner = w - 4
+    var lines: [text] = []
+    lines.push("\x1b[48;5;236m\x1b[38;5;250m " + _tui_fit_text(title, inner + 1) + "\x1b[0m")
+    lines.push("\x1b[48;5;236m\x1b[38;5;255m " + _tui_fit_text(_tui_popup_clean(primary), inner + 1) + "\x1b[0m")
+    if detail != "":
+        lines.push("\x1b[48;5;236m\x1b[38;5;244m " + _tui_fit_text(_tui_popup_clean(detail), inner + 1) + "\x1b[0m")
+    lines
+
+fn _tui_popup_clean(value: text) -> text:
+    value
+
+fn _tui_fit_text(value: text, width: i64) -> text:
+    value
+
+fn _tui_render_lsp_popups(ctrl: EditorController, zones: LayoutZones):
+    var lines: [text] = []
+    if ctrl.lsp_signature_popup.visible:
+        lines = tui_render_lsp_signature_popup_lines(ctrl.lsp_signature_popup, zones.editor_w)
+    elif ctrl.lsp_hover_popup.visible:
+        lines = tui_render_lsp_hover_popup_lines(ctrl.lsp_hover_popup, zones.editor_w)
+    if lines.len() == 0:
+        return
+    val buffer = ctrl.active_buffer()
+    var row = zones.editor_y
+    var col = zones.editor_x + 2
+    if buffer != nil:
+        row = ctrl.lsp_hover_popup.line - buffer.viewport.top_row + zones.editor_y + 1
+        if ctrl.lsp_signature_popup.visible:
+            row = ctrl.lsp_signature_popup.line - buffer.viewport.top_row + zones.editor_y + 1
+        col = zones.editor_x + 2
+    if row < zones.editor_y:
+        row = zones.editor_y
+    if row + lines.len() >= zones.status_y:
+        row = zones.status_y - lines.len() - 1
+    if row < zones.editor_y:
+        row = zones.editor_y
+    var i = 0
+    while i < lines.len():
+        terminal_move_cursor(row + i, col)
+        terminal_write(lines[i])
+        i = i + 1

@@ -1,0 +1,573 @@
+"""Measured host and independently signed CUDA Tile through one app ready scope."""
+
+use app.cli.environment_processing_activation_v1.{AppSignedCudaTileActivationV1}
+use app.cli.environment_processing_ready_deployer_v1.{AppProcessingReadyDeployerV1}
+use app.io.mod.{file_create_exclusive}
+use compiler.common.structural_contracts.environment_variant_catalog_policy_bridge_v1.*
+use compiler.common.structural_contracts.environment_variant_policy_v1.*
+use compiler.common.structural_contracts.processing_static_build_report_v1.{
+    PROCESSING_CUDA_SIGNED_TILE_STATIC_PROVIDER_ID_V1, processing_cpu_descriptor_report_v1,
+    processing_static_descriptor_report_v1
+}
+use compiler.driver.environment_composite_publication_owner_v1.*
+use compiler.driver.host_environment_cuda_snapshot_v1.*
+use compiler.driver.host_environment_snapshot_v1.*
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTicket, processing_bindings_match, processing_tickets_match
+}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileGemmIr}
+use std.common.processing.tile_aot_admission_v1.*
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_init}
+use std.gc_async_mut.gpu.tile.{gemm_ready, matrix_f16_bits}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.activation_owner_v1.{ProcessingActivationOwnerV1}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.live_service_policy_v1.{processing_compiled_signed_live_service_v1}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+use std.gc_async_mut.processing.tile_aot_binding_v1.{ProcessingTileAotDeploymentV1}
+use std.nogc_sync_mut.composition.abi_digest.{simple_abi_digest_parse_hex_v1}
+use std.nogc_sync_mut.composition.environment_variants.artifact_admission_v1.*
+use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.{BindingRuntimeV1}
+use std.nogc_sync_mut.composition.environment_variants.catalog_identity_v1.{environment_variant_descriptor_identity_v1}
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.*
+use std.nogc_sync_mut.composition.environment_variants.dependency_resolver_v1.{environment_dependency_resolve_v1}
+use std.nogc_sync_mut.composition.environment_variants.publication_admission_v1.*
+use std.nogc_sync_mut.composition.environment_variants.receipt_v1.*
+use std.nogc_sync_mut.composition.environment_variants.signed_native_publication_v1.{
+    environment_signed_native_binding_evidence_v1, environment_validate_signed_native_publication_v1
+}
+use std.nogc_sync_mut.composition.provider_generation.{ProviderGenerationManagerV1}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.kernel_image_digest_v1.{kernel_image_digest_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.nogc_sync_mut.sffi.admission.{
+    SFFI_ADMISSION_MAX_TEXT, SffiAdmissionTrustRootV1, SffiExpectedNativeImageV1, SffiSignedNativeDeploymentV1,
+    validate_signature_verified_native_image_v1, verify_sffi_evidence_v2
+}
+use test.helpers.processing_cpu_catalog_fixture.{unsigned_processing_catalog_fixture}
+use test.helpers.processing_root_publication_fixture.{publication, evidence, d, fixture_artifact_receipt_identity}
+
+val _HOST_TARGET = "aarch64-linux-gnu"
+val _PROBE_BYTES: u64 = 65536u64
+val _REPLACEMENT_PROBE_BYTES: u64 = 131072u64
+
+fn manifest(path: text) -> text:
+    file_read_regular_no_follow_bounded(path, SFFI_ADMISSION_MAX_TEXT).unwrap()
+
+fn signature(path: text) -> [u8]:
+    file_read_regular_no_follow_bounded_bytes(path, 64).unwrap()
+
+fn child_image(prefix: text, tilelang: bool, exact: bool) -> SffiSignedNativeDeploymentV1:
+    val path = file_read_regular_no_follow_bounded("image.path", 4096).unwrap().trim()
+    val source = prefix + ".tsv"
+    val provider: text = if exact:
+        "test.tile-aot.cute"
+    elif tilelang:
+        "test.tile-aot.tilelang"
+    else:
+        "test.tile-aot.cutlass"
+    val target: text = if exact: "linux-aarch64-cuda-sm121a" else: "linux-aarch64-cuda-sm121"
+    SffiSignedNativeDeploymentV1(path: path, evidence: manifest(source), signature: signature(prefix + ".sig"),
+        expected: SffiExpectedNativeImageV1(provider_identity: provider,
+            target_identity: target, artifact_sha256: file_hash_sha256(path).unwrap(),
+            abi_registry_sha256: file_hash_sha256("abi.tsv").unwrap(),
+            signed_evidence_sha256: file_hash_sha256(source).unwrap(),
+            verification_report_sha256: file_hash_sha256("report.sdn").unwrap()))
+
+fn cuda_descriptor(image: text, abi: text) -> VariantDescriptorV1:
+    val base = publication(ENV_FACET_PROCESSING_V1, environment_processing_root_contract_identity_v1(), 2u64, 2u64)
+    var root = base.root_descriptor
+    root.placement = ENV_PLACEMENT_STATIC_V1
+    root.semantic_identity = environment_processing_cuda_signed_tile_semantic_identity_v1()
+    root.artifact_digest = environment_variant_policy_digest256_v1(image).unwrap()
+    root.abi_digest = environment_variant_policy_digest256_v1(abi).unwrap()
+    root.artifact_location = EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)
+    root.dependencies = EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)
+    root.target_architecture = ENV_ARCH_AARCH64_V1
+    root.required_cpu_features = EnvironmentFeatureSetV1(architecture: ENV_ARCH_AARCH64_V1,
+        words: EnvironmentArenaRangeV1(offset: 0u32, count: 0u32))
+    root.required_vector_state_mode = ENV_VECTOR_NONE_V1
+    root.required_vector_length_bits = 0u32
+    root.required_device_api = ENV_GPU_API_CUDA_V1
+    root.minimum_device_api_version = 13000u32
+    root.minimum_device_buffer_bytes = _PROBE_BYTES
+    root.minimum_workgroup_invocations = 256u32
+    root.minimum_queue_family_count = 1u32
+    root
+
+fn replacement_descriptor(image: text, abi: text) -> VariantDescriptorV1:
+    var root = cuda_descriptor(image, abi)
+    root.minimum_device_buffer_bytes = _REPLACEMENT_PROBE_BYTES
+    root
+
+fn native_child_digest(sha256: text) -> EnvironmentDigest256V1:
+    val decoded = simple_abi_digest_parse_hex_v1(sha256)
+    assert(decoded.ok)
+    val value = decoded.value
+    EnvironmentDigest256V1(w0: value.w0, w1: value.w1, w2: value.w2, w3: value.w3)
+
+fn child_descriptor(image: SffiSignedNativeDeploymentV1) -> VariantDescriptorV1:
+    var child = cuda_descriptor(image.expected.artifact_sha256, image.expected.abi_registry_sha256)
+    child.artifact_digest = native_child_digest(image.expected.artifact_sha256)
+    child.abi_digest = native_child_digest(image.expected.abi_registry_sha256)
+    child.provider_identity = d(71u64)
+    child.variant_identity = d(72u64)
+    child.assurance_receipt_digest = fixture_artifact_receipt_identity(72u64)
+    child.contract_identity = environment_processing_cuda_tile_image_contract_identity_v1()
+    child.semantic_identity = child.contract_identity
+    child.placement = ENV_PLACEMENT_NATIVE_DYNLIB_V1
+    child.artifact_location = EnvironmentArenaRangeV1(offset: 1u32, count: 1u32)
+    # The host descriptor owns edge zero. The child follows that range in the
+    # same canonical catalog even though it declares no outgoing edges.
+    child.dependencies = EnvironmentArenaRangeV1(offset: 1u32, count: 0u32)
+    child
+
+fn child_requirement(child: VariantDescriptorV1) -> VariantDependencyV1:
+    VariantDependencyV1(provider_identity: child.provider_identity, contract_identity: child.contract_identity,
+        minimum_contract_major: 1u16, minimum_contract_minor: 0u16, artifact_digest: child.artifact_digest)
+
+fn host_snapshot(root: VariantDescriptorV1) -> CompilerHostEnvironmentSnapshotV1:
+    val authority = CompilerHostPlatformAuthorityV1(
+        execution_architecture: root.target_architecture, os_id: root.required_os_id,
+        abi_id: root.required_abi_id, object_format_id: root.required_object_format_id,
+        endian_id: root.required_endian_id, pointer_width_bits: root.required_pointer_width_bits,
+        snapshot_identity: d(101u64), snapshot_generation: 1u64, execution_domain_identity: d(102u64),
+        loader_permission_bits: root.required_loader_permission_bits, allowed_effect_bits: root.required_effect_bits,
+        numerical_contract_id: root.numerical_contract_id, resource_layout_digest: root.resource_layout_digest)
+    compiler_host_environment_snapshot_baseline_v1(authority).unwrap()
+
+fn select_cuda(host: CompilerHostEnvironmentSnapshotV1, root: VariantDescriptorV1,
+        device_id: i64, generation: u64) -> CompilerHostSelectedCudaSnapshotV1:
+    val measured = unsafe(capabilities: [ffi, raw_ptr]):
+        compiler_host_environment_snapshot_selected_cuda_v1(host, generation, device_id, root)
+    val selected = match measured:
+        case Ok(value): value
+        case Err(CompilerHostSelectedCudaErrorV1.PendingCleanup(probe)):
+            val drained = unsafe(capabilities: [ffi, raw_ptr]):
+                probe.drain()
+            if not drained: panic("selected CUDA allocation cleanup retained")
+            panic("selected CUDA allocation was unconfirmed")
+        case Err(CompilerHostSelectedCudaErrorV1.Rejected(reason)): panic(reason)
+    assert(selected.tested_buffer_bytes == root.minimum_device_buffer_bytes)
+    assert(selected.certificate.selected.identity == device_id and selected.certificate.selected.compute_capability == 121u32)
+    selected
+
+fn cuda_policy() -> EnvironmentVariantPolicyInputsV1:
+    val empty = environment_variant_policy_layer_empty_v1()
+    var project = environment_variant_policy_layer_empty_v1()
+    project.processing_require = "cuda-signed-tile"
+    EnvironmentVariantPolicyInputsV1(cli: empty, env: empty, project: project, user: empty,
+        admin: environment_variant_admin_restrictions_empty_v1())
+
+fn fixture_ceiling(host: CompilerHostEnvironmentSnapshotV1) -> EnvironmentVariantCatalogPolicyAuthorityV1:
+    val features = host.snapshot.policy_allowed_features
+    EnvironmentVariantCatalogPolicyAuthorityV1(parser_provider_identity: d(0u64), scalar_variant_identity: d(0u64),
+        execution_architecture: features.architecture, native_feature_ceiling: features,
+        x86_v1_feature_ceiling: features, x86_v2_feature_ceiling: features, x86_v3_feature_ceiling: features,
+        x86_v4_feature_ceiling: features, max_startup_budget_us: 10u64, max_placement: ENV_PLACEMENT_STATIC_V1)
+
+struct AdmittedFixtureChild:
+    deployment: ProcessingTileAotDeploymentV1
+    artifact: PublicationArtifactEvidenceV1
+
+fn ordered_evidence_digest() -> text:
+    val report = manifest("report.sdn")
+    if not report.starts_with("schema: \"simple.processing.tile-aot-ordered-report.v1\"\n"):
+        return ""
+    for line in report.split("\n"):
+        val parts = line.split("\"")
+        if parts.len() == 3 and parts[0] == "evidence_sha256: " and parts[2] == "":
+            return parts[1]
+    panic("ordered Tile fixture report lacks evidence digest")
+    ""
+
+fn signed_child(image: SffiSignedNativeDeploymentV1, child: VariantDescriptorV1,
+        selected: CompilerHostSelectedCudaSnapshotV1, trust: [SffiAdmissionTrustRootV1],
+        generation: u64, ordered_evidence: text) -> AdmittedFixtureChild:
+    val verified = verify_sffi_evidence_v2(image.evidence, image.signature, trust).unwrap()
+    _ = validate_signature_verified_native_image_v1(verified, image.expected).unwrap()
+    var standalone = child
+    standalone.dependencies = EnvironmentArenaRangeV1(offset: 0u32, count: 0u32)
+    val closure = environment_dependency_resolve_v1(standalone, [standalone], []).unwrap().closure_identity
+    val identity = EnvironmentVariantReceiptIdentityV1(provider_identity: child.provider_identity,
+        variant_identity: child.variant_identity, artifact_digest: child.artifact_digest,
+        environment_identity: selected.snapshot.snapshot_identity,
+        environment_generation: selected.snapshot.snapshot_generation, provider_generation: generation)
+    var artifact = evidence(71u64, 72u64, child.artifact_digest, identity.provider_generation)
+    var receipt_proof = artifact.trust_receipt
+    receipt_proof.verification_evidence_digest = environment_signed_native_binding_evidence_v1(
+        identity.provider_identity, identity.variant_identity, identity.artifact_digest, closure,
+        image.expected.signed_evidence_sha256).unwrap()
+    artifact.trust_receipt = receipt_proof
+    val reason = artifact_admission_reason_v1(child, artifact.observed_artifact_digest,
+        artifact.required_trust_policy_digest, artifact.required_verifier_identity,
+        artifact.minimum_verifier_generation, artifact.trust_receipt)
+    if reason != ENV_ARTIFACT_ADMISSION_OK_V1:
+        panic("fixture child artifact admission failed: {reason}")
+    var receipt = environment_variant_receipt_create_v1(identity).unwrap()
+    receipt = environment_variant_receipt_metadata_validate_v1(receipt, identity, d(30u64)).unwrap()
+    receipt = environment_variant_receipt_self_check_v1(receipt, identity, d(31u64)).unwrap()
+    val one = EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)
+    val plan = BindingPlanV1(descriptor_size: 224u32, schema_version: ENV_VARIANT_SCHEMA_V1,
+        plan_digest: closure, environment_identity: identity.environment_identity,
+        environment_generation: identity.environment_generation, catalog_digest: d(21u64), catalog_generation: 1u64,
+        policy_digest: d(22u64), dependency_lock_digest: closure, publication_generation: generation,
+        facet_bindings: one, selected_variant_identities: one,
+        rejections: EnvironmentArenaRangeV1(offset: 0u32, count: 0u32))
+    val admitted = EnvironmentPublicationAdmissionV1(schema_version: ENV_PUBLICATION_ADMISSION_SCHEMA_V1,
+        plan: plan, root_provider_identity: child.provider_identity, root_variant_identity: child.variant_identity,
+        dependency_closure_digest: closure, admitted_artifacts: [artifact])
+    val child_admission = environment_validate_signed_native_publication_v1(receipt, identity, admitted, image.expected)
+    if child_admission.is_err():
+        panic("fixture signed child publication failed: " + child_admission.unwrap_err())
+    # The TileLang entry covers 32 consecutive output lanes per block and
+    # traverses K one element at a time.
+    val tilelang = image.expected.provider_identity == "test.tile-aot.tilelang"
+    val exact = image.expected.provider_identity == "test.tile-aot.cute"
+    val schedule = tile_fixture_schedule(tilelang, exact)
+    val max_rows: i64 = if exact: 5 else: 32768
+    val max_cols: i64 = if exact: 3 else: 32768
+    val max_depth: i64 = if exact: 1 else: 32768
+    assert(not exact or ordered_evidence != "")
+    val numerics: ProcessingTileAotNumericsV1 = if ordered_evidence == "":
+        ProcessingTileAotNumericsV1.IntegralF32AnyOrder
+    else:
+        ProcessingTileAotNumericsV1.OrderedF32Rne
+    val capability = ProcessingTileAotCapabilityV1(schema_version: 1u32,
+        producer_identity: image.expected.provider_identity, target_identity: image.expected.target_identity,
+        operation: ProcessingTileAotOperationV1.F16F16F32GemmWithRelu, layout: ProcessingTileAotLayoutV1.CompactRowMajor,
+        numerics: numerics, zero: ProcessingTileAotZeroV1.CanonicalPositive,
+        tile_rows: schedule.rows, tile_cols: schedule.cols, inner_step: schedule.depth,
+        max_rows: max_rows, max_cols: max_cols, max_depth: max_depth, exact_extents: exact)
+    val deployment = ProcessingTileAotDeploymentV1(receipt: receipt, identity: identity,
+        publication: admitted, image: image, capability: capability, capability_evidence_sha256: ordered_evidence)
+    AdmittedFixtureChild(deployment: deployment, artifact: artifact)
+
+struct TileFixtureSchedule:
+    rows: i64
+    cols: i64
+    depth: i64
+
+fn tile_fixture_schedule(tilelang: bool, exact: bool) -> TileFixtureSchedule:
+    if exact:
+        return TileFixtureSchedule(rows: 1, cols: 128, depth: 1)
+    if tilelang:
+        return TileFixtureSchedule(rows: 1, cols: 32, depth: 1)
+    TileFixtureSchedule(rows: 64, cols: 64, depth: 32)
+
+fn common_tile_request(relu: bool, schedule: TileFixtureSchedule) -> ProcessingTileGemmIr:
+    # Shared mathematical input across all four signed images. Only the
+    # required physical schedule comes from the selected fixture profile.
+    val left = matrix_f16_bits([0x3c00u16, 0xc000u16, 0x4200u16, 0x4000u16, 0xbc00u16], rows: 5, cols: 1)
+    val right = matrix_f16_bits([0x4000u16, 0xbc00u16, 0x4400u16], rows: 1, cols: 3)
+    ProcessingTileGemmIr(left: left, right: right, relu: relu, tile_rows: schedule.rows,
+        tile_cols: schedule.cols, inner_step: schedule.depth)
+
+fn assert_common_tile_controls(ready: ProcessingReadyOperationsV1, tilelang: bool, exact: bool):
+    val schedule = tile_fixture_schedule(tilelang, exact)
+    var wrong_schedule = common_tile_request(false, schedule)
+    wrong_schedule.tile_rows = wrong_schedule.tile_rows + 1
+    val rejected_schedule = ready.prepare(ProcessingCpuOperation.TileGemm(wrong_schedule))
+    assert(rejected_schedule.unwrap_err() == "tile-aot-schedule-unsupported")
+    print("live common Tile rejected wrong schedule before ticket")
+    if not tilelang and not exact:
+        var fractional = common_tile_request(false, schedule)
+        fractional.left = matrix_f16_bits([0x3800u16, 0xc000u16, 0x4200u16, 0x4000u16, 0xbc00u16], rows: 5, cols: 1)
+        val rejected_fractional = ready.prepare(ProcessingCpuOperation.TileGemm(fractional))
+        assert(rejected_fractional.unwrap_err() == "tile-aot-input-is-not-finite-integral-f16")
+        print("live common CUTLASS rejected fractional input before ticket")
+
+fn exact_tile_request(relu: bool) -> ProcessingTileGemmIr:
+    # A fractional product, a binary16 subnormal and -0 exercise ordered FP32.
+    val left = matrix_f16_bits([0x3800u16, 0xc000u16, 0x3c00u16, 0x0001u16, 0x8000u16], rows: 5, cols: 1)
+    val right = matrix_f16_bits([0x4000u16, 0xb800u16, 0x3c00u16], rows: 1, cols: 3)
+    ProcessingTileGemmIr(left: left, right: right, relu: relu, tile_rows: 1, tile_cols: 128, inner_step: 1)
+
+fn tile(ready: ProcessingReadyOperationsV1, relu: bool, tilelang: bool, exact: bool,
+        fractional: bool = false, same_workload: bool = false) -> ProcessingTicket:
+    if same_workload:
+        val request = common_tile_request(relu, tile_fixture_schedule(tilelang, exact))
+        val plan = ready.prepare(ProcessingCpuOperation.TileGemm(request)).unwrap()
+        return ready.submit(plan).unwrap()
+    if exact:
+        val plan = ready.prepare(ProcessingCpuOperation.TileGemm(exact_tile_request(relu))).unwrap()
+        return ready.submit(plan).unwrap()
+    val first: u16 = if fractional: 0x3800u16 else: 0x3c00u16
+    val left = matrix_f16_bits([first, 0x4200u16, 0xc000u16], rows: 3, cols: 1)
+    val right = matrix_f16_bits([0x4000u16], rows: 1, cols: 1)
+    if tilelang:
+        return gemm_ready(ready, left, right, relu: relu, tile_rows: 1, tile_cols: 32, inner_step: 1).unwrap()
+    gemm_ready(ready, left, right, relu: relu).unwrap()
+
+fn check_tile(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, sequence: u32,
+        device: i64, relu: bool, exact: bool, fractional: bool = false, same_workload: bool = false):
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE)
+    assert(ticket.binding.session.slot == 11u32 and ticket.binding.session.generation == 1u32)
+    assert(ticket.operation.slot == 3u32 and ticket.operation.generation == sequence)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt):
+            assert(processing_tickets_match(receipt.ticket, ticket) and receipt.completion.status == 0i32)
+        case _: panic("live Tile did not reach terminal completion")
+    val done = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(done.completion.ticket, ticket))
+    val bytes: u64 = if exact or same_workload: 60u64 else: 12u64
+    assert(done.completion.completion.transferred == bytes)
+    if device > 0:
+        assert(done.origin == ProcessingBackendOrigin.Cuda and done.device_readback_bytes.unwrap() == bytes)
+        match done.device:
+            case ProcessingDeviceEvidence.Cuda(actual): assert(actual == device)
+            case _: panic("live Tile did not use the selected CUDA device")
+    else:
+        assert(done.origin == ProcessingBackendOrigin.Host and done.device_readback_bytes.is_none())
+        match done.device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: panic("live CPU Tile reported a device")
+    match done.output:
+        case ProcessingCpuOutput.TileGemm(product):
+            assert(product.valid)
+            if same_workload:
+                assert(product.rows == 5 and product.cols == 3 and product.values.len() == 15)
+                # Expected FP32 words for the 15 independent integer products.
+                val plain: [u32] = [
+                    0x40000000u32, 0xbf800000u32, 0x40800000u32,
+                    0xc0800000u32, 0x40000000u32, 0xc1000000u32,
+                    0x40c00000u32, 0xc0400000u32, 0x41400000u32,
+                    0x40800000u32, 0xc0000000u32, 0x41000000u32,
+                    0xc0000000u32, 0x3f800000u32, 0xc0800000u32]
+                for i in 0..plain.len():
+                    val expected: u32 = if relu and (plain[i] & 0x80000000u32) != 0u32: 0u32 else: plain[i]
+                    assert(f32_to_bits(product.values[i]) == expected)
+            elif exact:
+                assert(product.rows == 5 and product.cols == 3 and product.values.len() == 15)
+                # Independent ascending-K reference for the fixed binary16 operands.
+                val plain: [u32] = [
+                    0x3f800000u32, 0xbe800000u32, 0x3f000000u32,
+                    0xc0800000u32, 0x3f800000u32, 0xc0000000u32,
+                    0x40000000u32, 0xbf000000u32, 0x3f800000u32,
+                    0x34000000u32, 0xb3000000u32, 0x33800000u32,
+                    0u32, 0u32, 0u32]
+                for i in 0..plain.len():
+                    val expected: u32 = if relu and (plain[i] & 0x80000000u32) != 0u32: 0u32 else: plain[i]
+                    assert(f32_to_bits(product.values[i]) == expected)
+            else:
+                assert(product.rows == 3 and product.cols == 1 and product.values.len() == 3)
+                val first_bits: u32 = if fractional: 0x3f800000u32 else: 0x40000000u32
+                val last_bits: u32 = if relu: 0u32 else: 0xc0800000u32
+                assert(f32_to_bits(product.values[0]) == first_bits and f32_to_bits(product.values[1]) == 0x40c00000u32)
+                assert(f32_to_bits(product.values[2]) == last_bits)
+        case _: panic("live Tile returned an unexpected output")
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+
+fn main() -> i64:
+    val args = get_args()
+    val replace_cuda = args.contains("replace-cuda")
+    val tilelang = args.contains("tilelang")
+    val exact = args.contains("cute")
+    val same_workload = args.contains("same-workload")
+    if tilelang and exact: return 2
+    val final_generation = if replace_cuda: 4u64 else: 3u64
+    # The missing-export control issues and retires provider generation 2.
+    # Keep publication revisions comparable while advancing provider generations.
+    val retired_control_count = if exact: 1u64 else: 0u64
+    val cuda_provider_generation = 2u64 + retired_control_count
+    val final_provider_generation = final_generation + retired_control_count
+    val publications = EnvironmentCompositePublicationOwnerV1.create()
+    val image = kernel_image_digest_v1().unwrap().sha256
+    val abi = file_hash_sha256("abi.registry").unwrap()
+    val cuda_image = child_image("complete", tilelang, exact)
+    val root = cuda_descriptor(image, abi)
+    val child = child_descriptor(cuda_image)
+    val dependencies = [child_requirement(child)]
+    val first = unsigned_processing_catalog_fixture(publications, 1u64, 1u64, "cpu-reference",
+        true, 0u32, image, 65u8, abi).unwrap()
+    val final_cpu = unsigned_processing_catalog_fixture(publications, final_generation, final_provider_generation, "cpu-reference",
+        true, 0u32, image, 67u8, abi).unwrap()
+    val cuda_identity = environment_variant_descriptor_identity_v1(root, [65u8], [], dependencies)
+    if args.contains("describe"):
+        val initial = environment_processing_cpu_publication_project_v1(publications, first).unwrap()
+        val final = environment_processing_cpu_publication_project_v1(publications, final_cpu).unwrap()
+        assert(file_create_exclusive("first.report", processing_cpu_descriptor_report_v1(initial.root_descriptor_digest, _HOST_TARGET, image, abi)))
+        assert(file_create_exclusive("final.report", processing_cpu_descriptor_report_v1(final.root_descriptor_digest, _HOST_TARGET, image, abi)))
+        assert(file_create_exclusive("cuda.report", processing_static_descriptor_report_v1(
+            PROCESSING_CUDA_SIGNED_TILE_STATIC_PROVIDER_ID_V1, cuda_identity, _HOST_TARGET, image, abi)))
+        if replace_cuda:
+            val successor = replacement_descriptor(image, abi)
+            val successor_identity = environment_variant_descriptor_identity_v1(successor, [65u8], [], dependencies)
+            assert(successor_identity != cuda_identity)
+            assert(file_create_exclusive("cuda-replacement.report", processing_static_descriptor_report_v1(
+                PROCESSING_CUDA_SIGNED_TILE_STATIC_PROVIDER_ID_V1, successor_identity, _HOST_TARGET, image, abi)))
+        return 0
+    if not args.contains("execute"): return 2
+
+    assert(processing_compiled_signed_live_service_v1(ProcessingBackendProfile.CpuReference))
+    assert(processing_compiled_signed_live_service_v1(ProcessingBackendProfile.CudaStrict))
+    val host_roots = [SffiAdmissionTrustRootV1.create("external-live-tile-host-fixture",
+        file_read_regular_no_follow_bounded_bytes("host-deployer.pub", 32).unwrap()).unwrap()]
+    val child_roots = [SffiAdmissionTrustRootV1.create("tile-relu-fixture",
+        file_read_regular_no_follow_bounded_bytes("deployer.pub", 32).unwrap()).unwrap()]
+    val runtime = BindingRuntimeV1.create()
+    val manager = ProviderGenerationManagerV1.create()
+    val owner = ProcessingActivationOwnerV1.create(SosixCapabilityRef(slot: 11u32, generation: 1u32), 3u32, runtime, manager)
+    val deployer = AppProcessingReadyDeployerV1.start(owner, publications).unwrap()
+    assert(deployer.prepare(first, 41u64, _HOST_TARGET, host_roots, "first.tsv", "first.sig").unwrap())
+    val initial = unsafe(capabilities: [ffi]):
+        deployer.activate()
+    val ready = initial.unwrap()
+    assert(runtime.active_publication_generation == 1u64)
+    val initial_ticket = tile(ready, false, tilelang, exact, same_workload: same_workload)
+    check_tile(ready, initial_ticket, 1u32, 0, false, exact, same_workload: same_workload)
+    print("live signed cutover CPU ready")
+
+    assert(cuda_init() == CUDA_SUCCESS)
+    val device_id = cuda_device_identity(0)
+    assert(device_id > 0)
+    val host = host_snapshot(root)
+    val selected = select_cuda(host, root, device_id, 2u64)
+    val ordered_evidence = if tilelang or exact: ordered_evidence_digest() else: ""
+    val complete = signed_child(cuda_image, child, selected, child_roots, 1u64, ordered_evidence)
+    val omitted_image = child_image("missing", tilelang, exact)
+    assert(omitted_image.expected.artifact_sha256 == cuda_image.expected.artifact_sha256)
+    val omitted = signed_child(omitted_image, child, selected, child_roots, 1u64, ordered_evidence)
+    val closure = environment_dependency_resolve_v1(root, [root, child], dependencies).unwrap()
+    val bindings = publication(ENV_FACET_PROCESSING_V1, root.contract_identity, cuda_provider_generation, cuda_provider_generation).facet_bindings
+    val proofs = [evidence(1u64, 2u64, root.artifact_digest, cuda_provider_generation), complete.artifact]
+    if exact:
+        # Admit the omitted image's own evidence so the bind reaches the
+        # required-symbol check rather than failing on a foreign closure.
+        val omitted_bindings = publication(ENV_FACET_PROCESSING_V1, root.contract_identity, 2u64, 2u64).facet_bindings
+        val omitted_proofs = [evidence(1u64, 2u64, root.artifact_digest, 2u64), omitted.artifact]
+        val omitted_token = environment_processing_cuda_signed_tile_publication_admit_v1(publications,
+            cuda_policy(), fixture_ceiling(host), selected, [65u8, 66u8], root, [root, child], dependencies,
+            closure, omitted_proofs, 2u64, 2u64, omitted_bindings, _HOST_TARGET, manifest("cuda.tsv"), signature("cuda.sig"), host_roots).unwrap()
+        assert(deployer.prepare_signed_cuda_tile(omitted_token, 45u64).unwrap())
+        val absent_export = unsafe(capabilities: [ffi, raw_ptr]):
+            deployer.activate_with_signed_cuda_tile(AppSignedCudaTileActivationV1(
+                deployment: omitted.deployment, trust_roots: child_roots, host: host, device: selected))
+        assert(absent_export.unwrap_err() == "E-SFFI-003: required signed symbol absent: rt_tile_aot_gemm_relu_submit_v1")
+        assert(runtime.active_publication_generation == 1u64 and runtime.staged.is_none())
+        assert(deployer.cancel_pending())
+        print("live exact Tile rejected signed missing ReLU export")
+    val wrong_host = environment_processing_cuda_signed_tile_publication_admit_v1(publications, cuda_policy(),
+        fixture_ceiling(host), selected, [65u8, 66u8], root, [root, child], dependencies, closure, proofs,
+        2u64, 2u64, bindings, _HOST_TARGET, manifest("first.tsv"), signature("first.sig"), host_roots)
+    assert(wrong_host.unwrap_err() == "E-SFFI-005: signed image provider or target differs from deployment")
+    val candidate = environment_processing_cuda_signed_tile_publication_admit_v1(publications, cuda_policy(),
+        fixture_ceiling(host), selected, [65u8, 66u8], root, [root, child], dependencies, closure, proofs,
+        2u64, 2u64, bindings, _HOST_TARGET, manifest("cuda.tsv"), signature("cuda.sig"), host_roots)
+    if candidate.is_err(): panic("live signed CUDA catalog failed: " + candidate.unwrap_err())
+    val token = candidate.unwrap()
+    val catalog = environment_processing_cuda_signed_tile_publication_project_v1(publications, token).unwrap()
+    assert(catalog.root_descriptor_digest == cuda_identity)
+    val prepared = deployer.prepare_signed_cuda_tile(token, 42u64)
+    if prepared.is_err(): panic("live signed CUDA preparation failed: " + prepared.unwrap_err())
+    assert(prepared.unwrap())
+    val missing = unsafe(capabilities: [ffi]):
+        deployer.activate()
+    assert(missing.unwrap_err() == "processing-deployer-signed-cuda-selection-required")
+    val detached = unsafe(capabilities: [ffi, raw_ptr]):
+        deployer.activate_with_signed_cuda_tile(AppSignedCudaTileActivationV1(
+            deployment: omitted.deployment, trust_roots: child_roots, host: host, device: selected))
+    assert(detached.unwrap_err() == "processing-cuda-signed-tile-dependency-mismatch")
+    assert(runtime.active_publication_generation == 1u64 and runtime.staged.is_none())
+    val cpu_keep = tile(ready, true, tilelang, exact, same_workload: same_workload)
+    assert(processing_bindings_match(initial_ticket.binding, cpu_keep.binding))
+
+    val active = unsafe(capabilities: [ffi, raw_ptr]):
+        deployer.activate_with_signed_cuda_tile(AppSignedCudaTileActivationV1(
+            deployment: complete.deployment, trust_roots: child_roots, host: host, device: selected))
+    if active.is_err(): panic("live signed CUDA activation failed: " + active.unwrap_err())
+    assert(runtime.active_publication_generation == 2u64)
+    assert(not deployer.drain_departing())
+    if exact:
+        var wrong_shape = exact_tile_request(false)
+        wrong_shape.left = matrix_f16_bits([0x3800u16, 0xc000u16, 0x3c00u16, 0x0001u16], rows: 4, cols: 1)
+        val rejected = ready.prepare(ProcessingCpuOperation.TileGemm(wrong_shape))
+        assert(rejected.unwrap_err() == "tile-aot-exact-extent-required")
+        print("live exact Tile rejected wrong shape before ticket")
+    if same_workload:
+        assert_common_tile_controls(ready, tilelang, exact)
+    val fractional = ordered_evidence != ""
+    val bare = tile(ready, false, tilelang, exact, fractional: fractional, same_workload: same_workload)
+    assert(not processing_bindings_match(bare.binding, cpu_keep.binding))
+    check_tile(ready, bare, 1u32, device_id, false, exact, fractional: fractional, same_workload: same_workload)
+    check_tile(ready, cpu_keep, 2u32, 0, true, exact, same_workload: same_workload)
+    assert(deployer.drain_departing())
+    val cuda_keep = tile(ready, true, tilelang, exact, same_workload: same_workload)
+    assert(processing_bindings_match(bare.binding, cuda_keep.binding))
+    print("live signed cutover CUDA plain done and ReLU held")
+
+    var departing_cuda = cuda_keep
+    if replace_cuda:
+        val successor = replacement_descriptor(image, abi)
+        val successor_identity = environment_variant_descriptor_identity_v1(successor, [65u8], [], dependencies)
+        assert(successor_identity != cuda_identity)
+        val successor_host = host_snapshot(successor)
+        # Probe the replacement while the first signed CUDA owner and its
+        # unconsumed ReLU receipt still hold the incumbent context.
+        val successor_device = select_cuda(successor_host, successor, device_id, 3u64)
+        assert(successor_device.tested_buffer_bytes > selected.tested_buffer_bytes)
+        assert(successor_device.snapshot.snapshot_identity != selected.snapshot.snapshot_identity)
+        val successor_child = signed_child(cuda_image, child, successor_device, child_roots, 2u64, ordered_evidence)
+        val successor_closure = environment_dependency_resolve_v1(successor, [successor, child], dependencies).unwrap()
+        val successor_provider_generation = cuda_provider_generation + 1u64
+        val successor_bindings = publication(ENV_FACET_PROCESSING_V1, successor.contract_identity, successor_provider_generation, successor_provider_generation).facet_bindings
+        val successor_proofs = [evidence(1u64, 2u64, successor.artifact_digest, successor_provider_generation), successor_child.artifact]
+        val offered = environment_processing_cuda_signed_tile_publication_admit_v1(publications,
+            cuda_policy(), fixture_ceiling(successor_host), successor_device, [65u8, 66u8], successor,
+            [successor, child], dependencies, successor_closure, successor_proofs,
+            3u64, 3u64, successor_bindings, _HOST_TARGET, manifest("cuda-replacement.tsv"),
+            signature("cuda-replacement.sig"), host_roots)
+        if offered.is_err(): panic("replacement CUDA catalog failed: " + offered.unwrap_err())
+        val successor_token = offered.unwrap()
+        val successor_catalog = environment_processing_cuda_signed_tile_publication_project_v1(publications, successor_token).unwrap()
+        assert(successor_catalog.root_descriptor_digest == successor_identity)
+        assert(deployer.prepare_signed_cuda_tile(successor_token, 44u64).unwrap())
+        val wrong_device = unsafe(capabilities: [ffi, raw_ptr]):
+            deployer.activate_with_signed_cuda_tile(AppSignedCudaTileActivationV1(
+                deployment: successor_child.deployment, trust_roots: child_roots, host: successor_host, device: selected))
+        assert(wrong_device.unwrap_err() == "processing-cuda-signed-tile-device-certificate-changed")
+        assert(runtime.active_publication_generation == 2u64 and runtime.staged.is_none())
+        match ready.observe(cuda_keep).unwrap():
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(receipt.ticket, cuda_keep) and receipt.completion.status == 0i32)
+            case _: panic("refusal lost the incumbent signed CUDA ticket")
+
+        val replacement = unsafe(capabilities: [ffi, raw_ptr]):
+            deployer.activate_with_signed_cuda_tile(AppSignedCudaTileActivationV1(
+                deployment: successor_child.deployment, trust_roots: child_roots, host: successor_host, device: successor_device))
+        if replacement.is_err(): panic("replacement signed CUDA activation failed: " + replacement.unwrap_err())
+        assert(runtime.active_publication_generation == 3u64)
+        assert(not deployer.drain_departing())
+        val replacement_plain = tile(ready, false, tilelang, exact, same_workload: same_workload)
+        assert(not processing_bindings_match(replacement_plain.binding, cuda_keep.binding))
+        check_tile(ready, replacement_plain, 1u32, device_id, false, exact, same_workload: same_workload)
+        check_tile(ready, cuda_keep, 2u32, device_id, true, exact, same_workload: same_workload)
+        assert(deployer.drain_departing())
+        departing_cuda = tile(ready, true, tilelang, exact, same_workload: same_workload)
+        assert(processing_bindings_match(replacement_plain.binding, departing_cuda.binding))
+        print("live signed cutover replaced CUDA and retired the incumbent ticket")
+
+    assert(deployer.prepare(final_cpu, 43u64, _HOST_TARGET, host_roots, "final.tsv", "final.sig").unwrap())
+    val returned = unsafe(capabilities: [ffi]):
+        deployer.activate()
+    assert(returned.is_ok() and runtime.active_publication_generation == final_generation)
+    assert(not deployer.drain_departing())
+    val current = tile(ready, true, tilelang, exact, same_workload: same_workload)
+    assert(not processing_bindings_match(current.binding, departing_cuda.binding))
+    assert(not processing_bindings_match(current.binding, cpu_keep.binding))
+    check_tile(ready, current, 1u32, 0, true, exact, same_workload: same_workload)
+    check_tile(ready, departing_cuda, 2u32, device_id, true, exact, same_workload: same_workload)
+    assert(deployer.drain_departing() and deployer.shutdown())
+    if same_workload:
+        print("PASS same authored compact 5x3x1 plain and ReLU with signed CUDA readback and retired tickets")
+    if replace_cuda:
+        print("PASS measured app CPU to signed CUDA Tile replacement to CPU with retained tickets")
+    else:
+        print("PASS measured app CPU to signed CUDA Tile to CPU cutover with retained tickets")
+    0

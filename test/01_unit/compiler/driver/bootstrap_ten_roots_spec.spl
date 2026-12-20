@@ -1,0 +1,106 @@
+"""Unit coverage for ten-root fixed bootstrap transport (including core-host-slim seven roots)."""
+
+use std.spec.*
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_compile_result.{CompileResult, compile_result_errors}
+use compiler.driver.bootstrap_api_fixed.{
+    aot_native_project_with_backend_fixed,
+    aot_native_project_with_backend_fixed_v2,
+    bootstrap_native_driver_with_backend_fixed_v1
+}
+use compiler.driver.driver_phase_gates.{bootstrap_last_fixed_input}
+use compiler.driver.cache.native_noop_admission.{native_noop_normalized_invocation_v1}
+
+describe "focused ten-root fixed bootstrap transport":
+    it "defaults bootstrap_input_7..10 and selects the final entry up to count eleven":
+        var options = driver_core_compile_options_default()
+        expect(options.bootstrap_input_7).to_equal("")
+        expect(options.bootstrap_input_8).to_equal("")
+        expect(options.bootstrap_input_9).to_equal("")
+        expect(options.bootstrap_input_10).to_equal("")
+
+        options.bootstrap_input_count = 8
+        options.bootstrap_input_6 = "src/lib"
+        options.bootstrap_input_7 = "src/app/cli/main.spl"
+        expect(bootstrap_last_fixed_input(options)).to_equal("src/app/cli/main.spl")
+        val inv8 = native_noop_normalized_invocation_v1(options, "out")
+        options.bootstrap_input_7 = "src/app/os/main.spl"
+        expect(inv8 == native_noop_normalized_invocation_v1(options, "out")).to_equal(false)
+
+        options.bootstrap_input_count = 11
+        options.bootstrap_input_9 = "tenth-root"
+        options.bootstrap_input_10 = "entry-11.spl"
+        expect(bootstrap_last_fixed_input(options)).to_equal("entry-11.spl")
+        val inv11 = native_noop_normalized_invocation_v1(options, "out")
+        options.bootstrap_input_10 = "entry-11-changed.spl"
+        expect(inv11 == native_noop_normalized_invocation_v1(options, "out")).to_equal(false)
+
+    it "preserves existing seven-input noop invocation identity when extended slots are empty":
+        var a = driver_core_compile_options_default()
+        a.bootstrap_input_count = 7
+        a.bootstrap_input_5 = "sixth-root"
+        a.bootstrap_input_6 = "entry.spl"
+        val id_a = native_noop_normalized_invocation_v1(a, "out")
+        expect(id_a).to_equal(native_noop_normalized_invocation_v1(a, "out"))
+
+    it "builds a CompilerDriver for the seven-root core-host-slim composition":
+        val built = bootstrap_native_driver_with_backend_fixed_v1(
+            "src/compositions/kernel_llvm_cranelift",
+            "src/compositions/cuda_disabled",
+            "src/compositions/core_host_slim",
+            "src/compositions/backends_host_only",
+            "src/compiler",
+            "src/app",
+            7,
+            "src/app/cli/main.spl",
+            "build/core-host-slim-unit-proof",
+            "llvm", false, false, 0, false,
+            "", "", false, false, -1,
+            "src/lib"
+        )
+        match built:
+            case Ok(driver):
+                expect(driver.ctx.options.bootstrap_input_count).to_equal(8)
+                expect(driver.ctx.options.bootstrap_input_0).to_equal("src/compositions/kernel_llvm_cranelift")
+                expect(driver.ctx.options.bootstrap_input_2).to_equal("src/compositions/core_host_slim")
+                expect(driver.ctx.options.bootstrap_input_6).to_equal("src/lib")
+                expect(driver.ctx.options.bootstrap_input_7).to_equal("src/app/cli/main.spl")
+                expect(driver.ctx.options.input_files.len()).to_equal(8)
+                expect(driver.ctx.options.input_files[6]).to_equal("src/lib")
+                expect(driver.ctx.options.input_files[7]).to_equal("src/app/cli/main.spl")
+            case Err(reason):
+                fail("seven-root core-host-slim driver construction failed: " + reason)
+
+    it "builds a CompilerDriver for ten source roots and rejects eleven or negative counts":
+        val built10 = bootstrap_native_driver_with_backend_fixed_v1(
+            "r0", "r1", "r2", "r3", "r4", "r5",
+            10,
+            "entry.spl",
+            "build/ten-root-unit-proof",
+            "llvm", false, false, 0, false,
+            "", "", false, false, -1,
+            "r6", "r7", "r8", "r9"
+        )
+        match built10:
+            case Ok(driver):
+                expect(driver.ctx.options.bootstrap_input_count).to_equal(11)
+                expect(driver.ctx.options.bootstrap_input_9).to_equal("r9")
+                expect(driver.ctx.options.bootstrap_input_10).to_equal("entry.spl")
+                expect(driver.ctx.options.input_files.len()).to_equal(11)
+            case Err(reason):
+                fail("ten-root driver construction failed: " + reason)
+
+        for count in [-1, 11]:
+            val res = aot_native_project_with_backend_fixed_v2(
+                "", "", "", "", "", "", count, "", "", "llvm", false, false, 0, false)
+            match res:
+                case CompileResult.RuntimeError(message):
+                    expect(message).to_contain("zero to ten source roots")
+                case _:
+                    fail("invalid v2 count must be RuntimeError")
+
+        for count in [-1, 6]:
+            val legacy = aot_native_project_with_backend_fixed(
+                "", "", "", "", "", count, "", "", "llvm", false, false, 0, false)
+            expect(compile_result_errors(legacy)).to_equal([
+                "fixed native project API accepts zero to five source roots"])

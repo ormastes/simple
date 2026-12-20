@@ -1,0 +1,369 @@
+# Todo Database - Read/validate wrapper and preserving append for todo_db.sdn
+#
+# The todo_scan app currently writes directly via file_write(),
+# bypassing the shared database library. This module provides
+# read-only access and validation for check-dbs/fix-dbs commands.
+#
+# The scanner write-path migration remains out of scope. The narrow append API
+# below serializes new blocked records without regenerating legacy payloads.
+#
+# Usage:
+#   use std.database.todo.{TodoDatabase, load_todo_database}
+#   val db = load_todo_database("doc/08_tracking/todo/todo_db.sdn")
+
+use nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
+use nogc_sync_mut.database.checker.{DbIssue, check_duplicate_ids, check_valid_column,
+    check_required_fields, check_empty_required, check_file_refs, check_enum_values,
+    check_orphan_refs}
+use std.common.database.tracking_taxonomy.{TrackingKind, TrackingClassification}
+use nogc_sync_mut.database.tracking_classification.{
+    TODO_CLASSIFICATION_TABLE, effective_classification_in_db,
+    validate_classification_table, project_todo_v2_candidate
+}
+
+# Direct extern declarations for bootstrap runtime compatibility
+extern fn rt_file_exists(path: text) -> bool
+fn file_exists(path: text) -> bool:
+    rt_file_exists(path)
+
+# ============================================================================
+# Structs
+# ============================================================================
+
+struct TodoEntry:
+    id: text
+    keyword: text       # TODO, FIXME, HACK, etc.
+    file: text
+    line: i64
+    message: text
+    status: text        # "open", "in_progress", "working", "closed", "blocked"
+    valid: bool
+
+pub struct TodoWorkClaim:
+    todo_id: text
+    state: text         # "working", "waiting_verify", "released", "done"
+    session_id: text
+    claimed_at: text
+    heartbeat_at: text
+    prev_status: text
+    note: text
+
+pub fn todo_work_claim_columns() -> [text]:
+    ["todo_id", "state", "session_id", "claimed_at", "heartbeat_at", "prev_status", "note"]
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+fn load_todo_database(path: text) -> TodoDatabase?:
+    val db = SdnDatabase.load(path)?
+    Some(TodoDatabase(db: db))
+
+# ============================================================================
+# TodoDatabase
+# ============================================================================
+
+class TodoDatabase:
+    db: SdnDatabase
+
+    # Get all valid todo entries
+    fn all_todos() -> [TodoEntry]:
+        val table_opt = self.db.get_table("todos")
+        val table = match table_opt:
+            Some(value):
+                value
+            nil:
+                return []
+        var result: [TodoEntry] = []
+
+        for row in table.valid_rows():
+            val id = row.get("id") ?? ""
+            val keyword = row.get("keyword") ?? ""
+            val file = row.get("file") ?? ""
+            val line = row.get_i64("line") ?? 0
+            val message = row.get("message") ?? ""
+            val status = row.get("status") ?? "open"
+            val valid_opt = row.get("valid")
+            val valid = match valid_opt:
+                Some(value):
+                    value == "true"
+                nil:
+                    true
+
+            result.push(TodoEntry(
+                id: id,
+                keyword: keyword,
+                file: file,
+                line: line,
+                message: message,
+                status: status,
+                valid: valid
+            ))
+
+        result
+
+    # Current effective work claim for a TODO id (same holder rule as todo-claim.shs):
+    # earliest `working` row strictly after the newest non-`working` row; else
+    # the newest row when its state is `working` or `waiting_verify`.
+    fn active_claim(id: text) -> TodoWorkClaim?:
+        val table = match self.db.get_table("todo_work_claims"):
+            case Some(t): t
+            case None: return None
+        var rows: [TodoWorkClaim] = []
+        for row in table.rows:
+            val tid = row.get("todo_id") ?? ""
+            if tid != id:
+                continue
+            rows.push(TodoWorkClaim(
+                todo_id: tid,
+                state: row.get("state") ?? "",
+                session_id: row.get("session_id") ?? "",
+                claimed_at: row.get("claimed_at") ?? "",
+                heartbeat_at: row.get("heartbeat_at") ?? "",
+                prev_status: row.get("prev_status") ?? "",
+                note: row.get("note") ?? ""
+            ))
+        if rows.len() == 0:
+            return None
+        var cut = ""
+        for item in rows:
+            if item.state != "working" and item.claimed_at > cut:
+                cut = item.claimed_at
+        var holder = -1
+        var i = 0
+        while i < rows.len():
+            val item = rows[i]
+            if item.state == "working" and item.claimed_at > cut:
+                if holder < 0 or item.claimed_at < rows[holder].claimed_at:
+                    holder = i
+            i = i + 1
+        if holder >= 0:
+            return Some(rows[holder])
+        var newest = -1
+        var j = 0
+        while j < rows.len():
+            if newest < 0 or rows[j].claimed_at >= rows[newest].claimed_at:
+                newest = j
+            j = j + 1
+        if newest >= 0:
+            val st = rows[newest].state
+            if st == "working" or st == "waiting_verify":
+                return Some(rows[newest])
+        None
+
+    # Session id currently working on (or awaiting verification for) this TODO, or "".
+    fn working_by(id: text) -> text:
+        match self.active_claim(id):
+            case Some(claim):
+                if claim.state == "working" or claim.state == "waiting_verify":
+                    return claim.session_id
+                ""
+            case None:
+                ""
+
+    # All active `working` claims across the database in deterministic first-seen order.
+    fn active_claims() -> [TodoWorkClaim]:
+        val table = match self.db.get_table("todo_work_claims"):
+            case Some(t): t
+            case None: return []
+        var seen: [text] = []
+        var out: [TodoWorkClaim] = []
+        for row in table.rows:
+            val tid = row.get("todo_id") ?? ""
+            if tid == "" or seen.contains(tid):
+                continue
+            seen.push(tid)
+            match self.active_claim(tid):
+                case Some(claim):
+                    if claim.state == "working":
+                        out.push(claim)
+                case None:
+                    pass
+        out
+
+    fn classification(id: text) -> TrackingClassification?:
+        effective_classification_in_db(self.db, TODO_CLASSIFICATION_TABLE, "todo_id", id)
+
+    fn effective_classification(id: text) -> TrackingClassification?:
+        val table = match self.db.get_table("todos"):
+            case Some(t): t
+            case None: return None
+        for row in table.valid_rows():
+            val rid = (row.get("id") ?? "").trim()
+            if rid == id:
+                val kw = row.get("keyword") ?? "TODO"
+                val area = row.get("area") ?? ""
+                val f = row.get("file") ?? ""
+                val desc = row.get("description") ?? row.get("message") ?? ""
+                val st = row.get("status") ?? "open"
+                return Some(project_todo_v2_candidate(self.db, id, kw, area, f, desc, st))
+        None
+
+    # Validate the todo database
+    fn validate() -> [DbIssue]:
+        var issues: [DbIssue] = []
+        val db_name = "todo"
+
+        val table_opt = self.db.get_table("todos")
+        val table = match table_opt:
+            Some(value):
+                value
+            nil:
+                issues.push(DbIssue(
+                    db_name: db_name,
+                    severity: "error",
+                    issue_type: "missing_table",
+                    message: "Expected 'todos' table not found in todo database",
+                    auto_fixable: false
+                ))
+                return issues
+
+        # Check required columns
+        val required = ["id", "keyword", "file", "line", "status", "valid"]
+        val col_issues = check_required_fields(table, required, db_name)
+        for issue in col_issues:
+            issues.push(issue)
+
+        # Check for duplicate IDs
+        val dup_issues = check_duplicate_ids(table, "id", db_name)
+        for issue in dup_issues:
+            issues.push(issue)
+
+        # Check valid column values
+        val valid_issues = check_valid_column(table, db_name)
+        for issue in valid_issues:
+            issues.push(issue)
+
+        # Check required fields are not empty
+        val empty_kw = check_empty_required(table, "keyword", db_name)
+        for issue in empty_kw:
+            issues.push(issue)
+
+        val empty_file = check_empty_required(table, "file", db_name)
+        for issue in empty_file:
+            issues.push(issue)
+
+        # Check status values
+        val valid_statuses = ["open", "in_progress", "working", "closed", "blocked"]
+        val status_issues = check_enum_values(table, "status", valid_statuses, db_name)
+        for issue in status_issues:
+            issues.push(issue)
+
+        # Check work claims side table when present
+        match self.db.get_table("todo_work_claims"):
+            case Some(claims_table):
+                val claim_col_issues = check_required_fields(claims_table, todo_work_claim_columns(), db_name)
+                for issue in claim_col_issues:
+                    issues.push(issue)
+                val empty_tid = check_empty_required(claims_table, "todo_id", db_name)
+                for issue in empty_tid:
+                    issues.push(issue)
+                val empty_sid = check_empty_required(claims_table, "session_id", db_name)
+                for issue in empty_sid:
+                    issues.push(issue)
+                val claim_states = ["working", "waiting_verify", "released", "done"]
+                val claim_state_issues = check_enum_values(claims_table, "state", claim_states, db_name)
+                for issue in claim_state_issues:
+                    issues.push(issue)
+                val orphan_claims = check_orphan_refs(claims_table, "todo_id", table, "id", db_name)
+                for issue in orphan_claims:
+                    issues.push(issue)
+            case None:
+                pass
+
+        # Check referenced files exist
+        val file_issues = check_file_refs(table, "file", db_name)
+        for issue in file_issues:
+            issues.push(issue)
+
+        var primary_ids: Dict<text, bool> = {}
+        for row in table.valid_rows():
+            val rid = (row.get("id") ?? "").trim()
+            if rid != "":
+                primary_ids[rid] = true
+        for issue in validate_classification_table(self.db, TrackingKind.Todo, primary_ids, db_name):
+            issues.push(issue)
+
+        # Warn about direct file_write bypass
+        issues.push(DbIssue(
+            db_name: db_name,
+            severity: "info",
+            issue_type: "bypass_warning",
+            message: "TodoDB uses direct file_write() — not managed by shared database library",
+            auto_fixable: false
+        ))
+
+        issues
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+use nogc_sync_mut.database.atomic.{FileLock}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.io_runtime.{read_file_text_result}
+use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_strip_legacy_header, csm_seal_add, csm_seal_prune, csm_writer_algo, CSM_CORRUPT}
+
+# Serialize only the new row; never parse and regenerate existing TODO payloads.
+fn append_todo_preserving_legacy(path: text, row: SdnRow) -> bool:
+    var lock: FileLock = FileLock.for_file(path)
+    if not lock.try_acquire(5000): return false
+    val published = _todo_append_locked(path, row)
+    lock.release()
+    published
+
+fn _todo_append_locked(path: text, row: SdnRow) -> bool:
+    # A pending WAL is authoritative. Do not bypass or discard its records.
+    if file_exists(path + ".wal"):
+        val wal: text = match read_file_text_result(path + ".wal"):
+            case Ok(value): value
+            case Err(_): return false
+        if wal.trim() != "": return false
+    val original: text = match read_file_text_result(path):
+        case Ok(value): value
+        case Err(_): return false
+    if original.len() > 33554432: return false
+    var body: text = original
+    val seal_state = csm_verify(path, original).state
+    if seal_state == CSM_CORRUPT: return false
+    if seal_state == CSM_LEGACY: body = csm_strip_legacy_header(original)
+    val columns: [text] = ["id", "keyword", "area", "priority", "description", "file", "line", "issue", "blocked", "status", "valid"]
+    val id: text = row.get("id") ?? ""
+    if id == "": return false
+    for character in id.chars():
+        if not "0123456789".contains(character): return false
+    for column in columns:
+        val field = row.get(column)
+        if field == nil: return false
+        val value: text = field ?? ""
+        if value != value.trim() or value.contains("\n") or value.contains("\r") or value.contains("\0") or value.contains("\""): return false
+    val valid: text = row.get("valid") ?? ""
+    val status: text = row.get("status") ?? ""
+    if valid != "true" or status != "blocked": return false
+    for raw in body.split("\n"):
+        val line: text = raw.trim()
+        if line.starts_with(id + ",") or line.starts_with("\"" + id + "\","): return false
+    var pending: SdnTable = SdnTable.new("todos", columns)
+    if not pending.add_row(row): return false
+    val encoded: text = pending.to_sdn()
+    val separator = encoded.index_of("\n")
+    if separator < 0: return false
+    val header = encoded.substring(0, separator)
+    var rows = encoded.substring(separator + 1)
+    val anchored = "\n" + body
+    val crlf = "\n" + header + "\r\n"
+    val lf = "\n" + header + "\n"
+    val crlf_count = anchored.split(crlf).len() - 1
+    val lf_count = anchored.split(lf).len() - 1
+    if crlf_count + lf_count != 1: return false
+    var updated: text = ""
+    if crlf_count == 1:
+        rows = rows.replace("\n", "\r\n")
+        updated = anchored.replace(crlf, crlf + rows).substring(1)
+    else:
+        updated = anchored.replace(lf, lf + rows).substring(1)
+    val seal = csm_seal_add(path, updated, csm_writer_algo(path))
+    if seal == "": return false
+    val published = file_atomic_write(path, updated)
+    if published: csm_seal_prune(path, seal)
+    published

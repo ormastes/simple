@@ -1,0 +1,78 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl 25%
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl 15%
+"""
+## Purpose and audience
+Tests read-only projection aliases (`val y = live`) and rejection of mutable `me`
+method calls across `Immutable<T>`, `RevisionImmutable<T>`, and `FrozenImmutable<T>`.
+Plan: doc/03_plan/compiler/data/immutable_views_async_init_revisions_2026-11-13.md
+(IMM-01..04, REV-01..02). Category: Language Semantics.
+"""
+use std.spec.*
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringError}
+use compiler.hir.hir_lowering.items.*
+
+fn count_imm_code(errors: [LoweringError], code: text) -> i64:
+    var n = 0
+    for e in errors:
+        if e.message.starts_with(code):
+            n = n + 1
+    n
+
+describe "W2c Immutable<T> alias propagation and me-method rejection (IMM-01..04)":
+    it "propagates read-only view provenance through val aliases":
+        val src = "class AstNode:\n" +
+            "    value: i64\n" +
+            "\n" +
+            "fn poke_alias(live: Immutable<AstNode>):\n" +
+            "    val y = live\n" +
+            "    y.value = 12\n"
+        val parsed = parse_full_frontend(src, "testdata/imm_alias_write.spl", "imm_alias_write", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/imm_alias_write.spl")
+        val _hir = hir_lowering.lower_module(parsed)
+        expect(count_imm_code(hir_lowering.errors, "E_IMMUTABLE_WRITE")).to_equal(1)
+
+    it "rejects calling a mutable me method on Immutable<T> and allows fn methods":
+        val src = "class Counter:\n" +
+            "    value: i64\n" +
+            "    me bump():\n" +
+            "        self.value = self.value + 1\n" +
+            "    fn read() -> i64:\n" +
+            "        self.value\n" +
+            "\n" +
+            "fn bad(v: Immutable<Counter>) -> i64:\n" +
+            "    v.bump()\n" +
+            "    v.read()\n"
+        val parsed = parse_full_frontend(src, "testdata/imm_me_call.spl", "imm_me_call", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/imm_me_call.spl")
+        val _hir = hir_lowering.lower_module(parsed)
+        expect(count_imm_code(hir_lowering.errors, "E_IMMUTABLE_WRITE")).to_equal(1)
+
+    it "rejects me method calls through RevisionImmutable<T> and FrozenImmutable<T> and val aliases":
+        val src = "class Counter:\n" +
+            "    value: i64\n" +
+            "    me bump():\n" +
+            "        self.value = self.value + 1\n" +
+            "\n" +
+            "fn bad_rev(r: RevisionImmutable<Counter>, f: FrozenImmutable<Counter>):\n" +
+            "    val alias_r = r\n" +
+            "    alias_r.bump()\n" +
+            "    f.bump()\n"
+        val parsed = parse_full_frontend(src, "testdata/imm_rev_frozen_me.spl", "imm_rev_frozen_me", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/imm_rev_frozen_me.spl")
+        val _hir = hir_lowering.lower_module(parsed)
+        expect(count_imm_code(hir_lowering.errors, "E_IMMUTABLE_WRITE")).to_equal(2)
+
+    it "allows me method calls on ordinary mutable class instances":
+        val src = "class Counter:\n" +
+            "    value: i64\n" +
+            "    me bump():\n" +
+            "        self.value = self.value + 1\n" +
+            "\n" +
+            "fn ok(c: Counter):\n" +
+            "    c.bump()\n"
+        val parsed = parse_full_frontend(src, "testdata/imm_ordinary_me.spl", "imm_ordinary_me", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/imm_ordinary_me.spl")
+        val _hir = hir_lowering.lower_module(parsed)
+        expect(count_imm_code(hir_lowering.errors, "E_IMMUTABLE_WRITE")).to_equal(0)

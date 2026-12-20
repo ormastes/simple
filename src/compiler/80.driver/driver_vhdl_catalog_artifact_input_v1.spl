@@ -1,0 +1,198 @@
+# Host-owned VHDL artifact input and publication.
+use compiler.common.assurance.policy_schema.{AssuranceStrictness}
+use compiler.common.driver_core_types.{CompileResult, SourceFile, compileoptions_effective_mir_opt_level}
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.backend_plugin.loader.{load_backend}
+use compiler.driver.driver_backend_plugin_selection.{driver_portable_mir_backend_request_v1}
+use compiler.driver.driver_build.incremental.{native_build_compiler_identity, native_build_compiler_executable_hash}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_vhdl_artifacts.{VhdlArtifactSource, VhdlArtifactLocation,
+    VhdlArtifactGeneratedItem, VhdlArtifactCatalogFactsV1, VhdlArtifactInput,
+    VhdlArtifactStrictGenerationV1,
+    vhdl_artifact_target_for_entity, vhdl_validate_production_artifact_input,
+    vhdl_remove_production_artifacts, vhdl_render_production_artifacts, vhdl_write_production_artifacts}
+use compiler.driver.driver_vhdl_catalog_artifact_codec_v1.{vhdl_catalog_artifact_decode_v1}
+use compiler.driver.driver_vhdl_lane.{driver_vhdl_entry_module}
+use compiler.mir.hwir.types.{CoreConfig}
+use compiler.mir.mir_aop_injection.{aop_advices_requested, aop_weave_count}
+use compiler.mir.vhdl_catalog_declarations_v1.{vhdl_catalog_project_declarations_v1}
+use compiler.mir.vhdl_catalog_request_v1.{VhdlCatalogRequestV1}
+use std.common.crypto.sha256.{sha256_text}
+
+pub fn vhdl_artifact_stable_source_path_v1(path: text) -> text:
+    val normalized = path.replace("\\", "/")
+    val src_at = normalized.find("/src/")
+    if src_at >= 0:
+        return normalized.substring(src_at + 1)
+    val examples_at = normalized.find("/examples/")
+    if examples_at >= 0:
+        return normalized.substring(examples_at + 1)
+    if normalized.starts_with("./"):
+        return normalized.substring(2)
+    normalized
+
+fn vhdl_artifact_source_for_module(sources: [SourceFile], module_name: text) -> SourceFile?:
+    var selected_index = -1
+    var source_index = 0
+    while source_index < sources.len():
+        val source = sources[source_index]
+        if source.module_name == module_name:
+            if selected_index < 0 or source.path < sources[selected_index].path:
+                selected_index = source_index
+        source_index = source_index + 1
+    if selected_index >= 0:
+        Some(sources[selected_index])
+    else:
+        None
+
+fn vhdl_artifact_location(span: Span, sources: [SourceFile],
+                          module_name: text) -> VhdlArtifactLocation:
+    val unavailable = VhdlArtifactLocation(available: false, module_name: "",
+        file: "", start: 0, end: 0, line: 0, col: 0)
+    val source = vhdl_artifact_source_for_module(sources, module_name)
+    if not source.?:
+        return unavailable
+    if span.line <= 0 or span.col <= 0:
+        return unavailable
+    val source_file = if span.file != "": span.file else: source.unwrap().path
+    val file = vhdl_artifact_stable_source_path_v1(source_file)
+    if file == "":
+        return unavailable
+    VhdlArtifactLocation(available: true, module_name: module_name, file: file,
+        start: span.start, end: span.end, line: span.line, col: span.col)
+
+fn vhdl_artifact_catalog_sources(reachable_modules: [text],
+                                 sources: [SourceFile]) -> Result<[VhdlArtifactSource], text>:
+    var result: [VhdlArtifactSource] = []
+    for module_name in reachable_modules:
+        val source = vhdl_artifact_source_for_module(sources, module_name)
+        if not source.?:
+            return Err("VHDL artifact provenance cannot find reachable source module `{module_name}`")
+        val value = source.unwrap()
+        val digest = sha256_text(value.content)
+        if digest.len() != 64:
+            return Err("VHDL artifact provenance could not hash `{value.path}`")
+        result = result.push(VhdlArtifactSource(module_name: module_name,
+            path: vhdl_artifact_stable_source_path_v1(value.path),
+            content_hash: digest))
+    Ok(result)
+
+# The weave counts are scalar compiler activity counters already used by the
+# provenance manifest.
+@allow(primitive_api)
+pub fn vhdl_artifact_input_from_facts_v1(facts: VhdlArtifactCatalogFactsV1,
+        sources: [SourceFile], output: text, fallback_profile: text,
+        aop_advices_requested: i64, aop_weave_count: i64) -> Result<VhdlArtifactInput, text>:
+    if facts.root_modules.len() == 0:
+        return Err("VHDL artifact provenance requires a selected root")
+    val artifact_sources = vhdl_artifact_catalog_sources(facts.reachable_modules, sources)?
+    var items: [VhdlArtifactGeneratedItem] = []
+    for item in facts.generated_items:
+        val location = vhdl_artifact_location(item.span, sources, item.source_module)
+        items.push(VhdlArtifactGeneratedItem(kind: item.kind, name: item.name, location: location))
+    val target = vhdl_artifact_target_for_entity(facts.entry_entity, fallback_profile)
+    val compiler_hash = native_build_compiler_executable_hash()
+    val input = VhdlArtifactInput(output_path: output,
+        entry_module: facts.root_modules[0], entry_entity: facts.entry_entity,
+        root_modules: facts.root_modules,
+        sources: artifact_sources,
+        compiler_identity: native_build_compiler_identity(),
+        compiler_hash: compiler_hash, target: target.name, xlen: target.xlen,
+        profile: target.profile, catalog_name: facts.catalog_name,
+        module_count: facts.module_count,
+        entity_count: facts.entity_count, type_count: facts.type_count,
+        helper_count: facts.helper_count, generation_route: "legacy-vhdl",
+        hwir_module_node_id: "", hwir_config_profile: "", hwir_graph_sha256: "",
+        riscv_isa_profile: "", riscv_compressed_decode_profile: "",
+        riscv_capability_scope: "", riscv_admitted_instruction_ids: [], riscv_capability_sha256: "",
+        riscv_target_evidence_complete: false,
+        hwir_aspect_lock_sha256: "", hwir_aspects: [],
+        generated_items: items,
+        ports: facts.ports, aop_advices_requested: aop_advices_requested,
+        aop_weave_count: aop_weave_count,
+        # Supply the absent policy explicitly for bootstrap struct lowering.
+        assurance_policy: None)
+    match vhdl_validate_production_artifact_input(input):
+        case Ok(_): Ok(input)
+        case Err(err): Err(err)
+
+pub fn vhdl_artifact_apply_strict_generation_v1(input: VhdlArtifactInput,
+        strict: VhdlArtifactStrictGenerationV1) -> Result<VhdlArtifactInput, text>:
+    var decorated = input
+    decorated.generation_route = "hwir-strict"
+    decorated.hwir_module_node_id = strict.module_node_id
+    decorated.hwir_config_profile = strict.config_profile
+    decorated.hwir_graph_sha256 = strict.graph_sha256
+    decorated.target = "riscv" + strict.xlen.to_text()
+    decorated.xlen = strict.xlen
+    decorated.profile = strict.config_profile
+    vhdl_validate_production_artifact_input(decorated)?
+    Ok(decorated)
+
+pub fn vhdl_publish_catalog_artifacts_v1(input: VhdlArtifactInput, vhdl: text) -> Result<(), text>:
+    val output = input.output_path
+    if not vhdl_remove_production_artifacts(output):
+        return Err("Failed to remove stale VHDL artifacts for " + output)
+    val rendered = vhdl_render_production_artifacts(input, vhdl)
+    match vhdl_write_production_artifacts(output, vhdl, rendered):
+        case Ok(_): Ok(())
+        case Err(reason): Err(reason)
+
+pub fn driver_vhdl_compile_catalog_provider_v1(ctx: CompileContext, output: text) -> CompileResult:
+    val entry = match driver_vhdl_entry_module(ctx):
+        case Ok(value): value
+        case Err(reason): return CompileResult.CodegenError(reason)
+    var expected_config: CoreConfig? = None
+    if ctx.options.riscv_gen2_target != "":
+        if not ctx.assurance_policy.strictness.at_least(AssuranceStrictness.Critical):
+            return CompileResult.CodegenError("HWIR-E-CRITICAL-POLICY: strict RISC-V Gen2 VHDL requires SIMPLE_SAFETY_PROFILE=critical")
+        val config = match CoreConfig.from_critical_target(ctx.options.riscv_gen2_target):
+            case Ok(value): value
+            case Err(reason): return CompileResult.CodegenError(reason)
+        expected_config = Some(config)
+    val request = VhdlCatalogRequestV1(design_name: "simple_vhdl_design", root_modules: [entry],
+        modules: ctx.mir_modules,
+        declarations: vhdl_catalog_project_declarations_v1(ctx.mir_modules, ctx.hir_modules),
+        hardware_metadata: ctx.vhdl_hardware_metadata_rows, fallback_profile: ctx.options.profile,
+        strict_target: ctx.options.riscv_gen2_target, strictness: ctx.assurance_policy.strictness)
+    val admission = driver_portable_mir_backend_request_v1("vhdl", ctx.native_target,
+        compileoptions_effective_mir_opt_level(ctx.options), ctx.options.backend_plugin_path)
+    var session = match load_backend(admission):
+        case Ok(value): value
+        case Err(error): return CompileResult.CodegenError(error.code() + ": " + error.diagnostic())
+    val compiled = session.compile_vhdl_catalog(request)
+    if not session.close():
+        return CompileResult.CodegenError("BACKEND_PLUGIN_TEARDOWN_FAILED: backend session close failed")
+    val result = match compiled:
+        case Ok(value): value
+        case Err(error): return CompileResult.CodegenError(error.message)
+    val facts = match vhdl_catalog_artifact_decode_v1(result.header_output):
+        case Ok(value): value
+        case Err(reason): return CompileResult.CodegenError("VHDL artifact provenance error: " + reason)
+    if facts.root_modules != request.root_modules or facts.catalog_name != request.design_name:
+        return CompileResult.CodegenError("VHDL provider artifact identity differs from the request")
+    for module_name in facts.reachable_modules:
+        if not request.modules.contains_key(module_name):
+            return CompileResult.CodegenError("VHDL provider named an unrequested source module: " + module_name)
+    val requested = aop_advices_requested()
+    val woven = aop_weave_count()
+    if requested > 0 and woven == 0:
+        return CompileResult.CodegenError("VHDL generation refused to emit RTL with unapplied AOP advice")
+    var input = match vhdl_artifact_input_from_facts_v1(facts, ctx.sources, output, ctx.options.profile,
+            requested, woven):
+        case Ok(value): value
+        case Err(reason): return CompileResult.CodegenError("VHDL artifact provenance error: " + reason)
+    if val config = expected_config:
+        if val strict = facts.strict_generation:
+            if strict.xlen != config.xlen or strict.config_profile != config.profile:
+                return CompileResult.CodegenError("VHDL provider strict artifact configuration differs from the request")
+            input = match vhdl_artifact_apply_strict_generation_v1(input, strict):
+                case Ok(value): value
+                case Err(reason): return CompileResult.CodegenError("VHDL strict-HWIR provenance error: " + reason)
+        else:
+            return CompileResult.CodegenError("VHDL provider omitted the strict artifact provenance")
+    elif facts.strict_generation.?:
+        return CompileResult.CodegenError("VHDL provider returned unrequested strict artifact provenance")
+    match vhdl_publish_catalog_artifacts_v1(input, result.text_output):
+        case Ok(_): CompileResult.Success(output)
+        case Err(reason): CompileResult.CodegenError(reason)

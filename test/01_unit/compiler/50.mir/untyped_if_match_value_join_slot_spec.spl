@@ -1,0 +1,163 @@
+# @req native_const_type_void_untyped_if_match_value_join_2026-12-03
+"""
+# An untyped `val r = if .. else: match ..` value join is never a void slot
+
+Bug native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1). The
+self-hosted P3a LLVM lowering failed `compiler.driver.driver_source_parse_selected`
+with E-BACKEND-LLVM-CONST-TYPE "integer constant cannot define void": the
+untyped binding `val result = if c: self.m(..) else: match f(..): case Ok(x):
+Ok(x) case Err(_): Err("..")` got a void join slot and the default `Const 0`
+was stored into it. Each case lowers the method and checks that no Const/Copy
+defines a Unit/Never-typed MIR local, that the join slot carries a concrete
+non-Unit type, and that the helper predicates handle unsettled expected types
+and arm-type merges without void poisoning.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_lowering_stmts.{mir_join_slot_is_unit, mir_join_slot_is_payloadless, mir_expected_join_type_v1, mir_merge_arm_types}
+use compiler.mir._MirLowering.module_lowering.*
+
+val data_source = "pub struct Parsed:\n    path: text\n    count: i64\n\npub fn advisory(path: text) -> Result<Parsed, text>:\n    if path == \"missing\":\n        return Err(\"refused\")\n    Ok(Parsed(path: path, count: 2))\n"
+
+var last_void_word_defs = 0
+var last_fn_found = false
+var last_result_locals = 0
+var last_value_ret_count = 0
+
+fn lower_errors(body: text, fn_name: text) -> text:
+    val consumer_source = "use lib.data.*\n\n" + body
+    val log = Logger(level: 0)
+    val data_ast = parse_full_frontend(data_source, "lib/data.spl", "lib.data", log)
+    val consumer_ast = parse_full_frontend(consumer_source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.data"] = data_ast
+    modules["app.main"] = consumer_ast
+    val sources = [
+        SourceFile(path: "lib/data.spl", content: data_source, module_name: "lib.data"),
+        SourceFile(path: "app/main.spl", content: consumer_source, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var data_lowering = hirlowering_for_module(data_ast.name, surfaces)
+    var consumer_lowering = hirlowering_for_module(consumer_ast.name, surfaces)
+    val data_hir = data_lowering.lower_module(data_ast)
+    val consumer_hir = consumer_lowering.lower_module(consumer_ast)
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["data_hir"] = data_hir
+    prescan_mods["consumer_hir"] = consumer_hir
+    mir_lowering.prescan_module_struct_names(prescan_mods, "data_hir")
+    mir_lowering.prescan_module_struct_names(prescan_mods, "consumer_hir")
+    val _mir = mir_lowering.lower_module(consumer_hir, [data_hir, consumer_hir])
+    last_void_word_defs = 0
+    last_fn_found = false
+    last_result_locals = 0
+    last_value_ret_count = 0
+    for function in _mir.functions.values():
+        if function.name == fn_name or function.name.ends_with("." + fn_name):
+            last_fn_found = true
+            var payloadless_ids: Dict<i64, bool> = {}
+            for local in function.locals:
+                match local.type_.kind:
+                    case MirTypeKind.Unit | MirTypeKind.Never:
+                        payloadless_ids[local.id.id] = true
+                    case MirTypeKind.Result(_, _):
+                        last_result_locals = last_result_locals + 1
+                    case _: pass
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Const(dest, _, _):
+                            if payloadless_ids.contains(dest.id): last_void_word_defs = last_void_word_defs + 1
+                        case MirInstKind.Copy(dest, _):
+                            if payloadless_ids.contains(dest.id): last_void_word_defs = last_void_word_defs + 1
+                        case _: pass
+                match block.terminator:
+                    case MirTerminator.Ret(Some(_)):
+                        last_value_ret_count = last_value_ret_count + 1
+                    case _: pass
+    var out = ""
+    for e in consumer_lowering.errors:
+        out = out + "hir: " + e.message + "\n"
+    for e in mir_lowering.errors:
+        out = out + "mir: " + e.message + "\n"
+    out
+
+fn void_word_defs(body: text, fn_name: text) -> i64:
+    val errors = lower_errors(body, fn_name)
+    if errors != "":
+        print("lower errors: " + errors)
+        return -1
+    last_void_word_defs
+
+val method_shape = "struct Driver:\n    selected: i64?\n\nimpl Driver:\n    me selected_parse(path: text) -> Result<Parsed, text>:\n        Ok(Parsed(path: path, count: 1))\n\n    me parse(path: text, cleanup: [text]) -> Result<Parsed, text>:\n        val result = if self.selected.is_some():\n            self.selected_parse(path)\n        else:\n            match advisory(path):\n                case Ok(module): Ok(module)\n                case Err(_): Err(\"provider unavailable for {{path}}\")\n        if cleanup.len() == 0:\n            cleanup.push(path)\n        result\n"
+
+val free_fn_shape = "fn selected_parse(path: text) -> Result<Parsed, text>:\n    Ok(Parsed(path: path, count: 1))\n\nfn parse(flag: bool, path: text) -> Result<Parsed, text>:\n    val result = if flag:\n        selected_parse(path)\n    else:\n        match advisory(path):\n            case Ok(module): Ok(module)\n            case Err(_): Err(\"provider unavailable for {{path}}\")\n    result\n"
+
+val reversed_arm_shape = "fn selected_parse(path: text) -> Result<Parsed, text>:\n    Ok(Parsed(path: path, count: 1))\n\nfn parse(flag: bool, path: text) -> Result<Parsed, text>:\n    val result = if flag:\n        match advisory(path):\n            case Ok(module): Ok(module)\n            case Err(_): Err(\"provider unavailable for {{path}}\")\n    else:\n        selected_parse(path)\n    result\n"
+
+val if_chain_match_shape = "fn selected_parse(path: text) -> Result<Parsed, text>:\n    Ok(Parsed(path: path, count: 1))\n\nfn parse(mode: i64, path: text) -> Result<Parsed, text>:\n    val result = if mode == 1:\n        selected_parse(path)\n    elif mode == 2:\n        Ok(Parsed(path: path, count: 3))\n    else:\n        match advisory(path):\n            case Ok(module): Ok(module)\n            case Err(_): Err(\"provider unavailable for {{path}}\")\n    result\n"
+
+describe "untyped if/match value join: never a void slot":
+    it "method join of a call arm and a ctor-rebuilding match arm (driver_source_parse_selected shape)":
+        expect(void_word_defs(method_shape, "parse")).to_equal(0)
+        expect(last_fn_found).to_equal(true)
+        expect(last_result_locals).to_be_greater_than(0)
+        expect(last_value_ret_count).to_be_greater_than(0)
+
+    it "free fn join of a call arm and a ctor-rebuilding match arm":
+        expect(void_word_defs(free_fn_shape, "parse")).to_equal(0)
+        expect(last_fn_found).to_equal(true)
+        expect(last_result_locals).to_be_greater_than(0)
+        expect(last_value_ret_count).to_be_greater_than(0)
+
+    it "reversed arm order (match arm first, call arm second) keeps non-void Result join":
+        expect(void_word_defs(reversed_arm_shape, "parse")).to_equal(0)
+        expect(last_fn_found).to_equal(true)
+        expect(last_result_locals).to_be_greater_than(0)
+        expect(last_value_ret_count).to_be_greater_than(0)
+
+    it "if/elif/else chain with trailing match arm keeps non-void Result join":
+        expect(void_word_defs(if_chain_match_shape, "parse")).to_equal(0)
+        expect(last_fn_found).to_equal(true)
+        expect(last_result_locals).to_be_greater_than(0)
+        expect(last_value_ret_count).to_be_greater_than(0)
+
+    it "join helper predicates reject Unit/Never, normalize Infer/Error, and prefer concrete Result":
+        val res_ty = MirType.result(MirType.i64(), MirType(kind: MirTypeKind.Opaque("str")))
+        val enum_opaque = MirType(kind: MirTypeKind.Opaque("enum"))
+        expect(mir_join_slot_is_unit(MirType.unit())).to_equal(true)
+        expect(mir_join_slot_is_unit(res_ty)).to_equal(false)
+        expect(mir_join_slot_is_payloadless(MirType.unit())).to_equal(true)
+        expect(mir_join_slot_is_payloadless(MirType(kind: MirTypeKind.Never))).to_equal(true)
+        expect(mir_join_slot_is_payloadless(res_ty)).to_equal(false)
+        val merged_from_i64 = mir_merge_arm_types(MirType.i64(), res_ty)
+        val merged_from_enum = mir_merge_arm_types(enum_opaque, res_ty)
+        val merged_from_unit = mir_merge_arm_types(MirType.unit(), res_ty)
+        expect(mir_join_slot_is_payloadless(merged_from_i64)).to_equal(false)
+        expect(mir_join_slot_is_payloadless(merged_from_enum)).to_equal(false)
+        expect(mir_join_slot_is_payloadless(merged_from_unit)).to_equal(false)
+        val is_res_i64 = match merged_from_i64.kind:
+            case MirTypeKind.Result(_, _): true
+            case _: false
+        val is_res_enum = match merged_from_enum.kind:
+            case MirTypeKind.Result(_, _): true
+            case _: false
+        expect(is_res_i64).to_equal(true)
+        expect(is_res_enum).to_equal(true)
+        val infer_opt: HirType? = Some(HirType(kind: HirTypeKind.Infer(0, 0), span: Span.empty()))
+        val err_opt: HirType? = Some(HirType(kind: HirTypeKind.Error, span: Span.empty()))
+        expect(mir_expected_join_type_v1(infer_opt).?).to_equal(false)
+        expect(mir_expected_join_type_v1(err_opt).?).to_equal(false)

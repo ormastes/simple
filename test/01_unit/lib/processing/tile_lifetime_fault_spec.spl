@@ -1,0 +1,177 @@
+"""Lifetime fault tests: lost acceptance, cancel before retirement, unload with live ticket (TL2-I)."""
+
+use common.kernel_plugin.ids.{KpfDigest256, KpfId128}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_CANCELED, SOSIX_OPERATION_FREE, SOSIX_OPERATION_PENDING,
+    sosix_operation_begin, sosix_operation_cancel, sosix_operation_complete,
+    sosix_operation_release, sosix_operation_slot_new
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingObservation, ProcessingTakeDisposition,
+    ProcessingTicket, processing_observe_owned_slot
+}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.prepared_backend.{
+    PreparedProcessingExecutor, ProcessingBackendOutcome, ProcessingBackendUnknown
+}
+use std.gc_async_mut.processing.sosix_backend.{ProcessingSosixExecutor}
+use std.nogc_sync_mut.kernel_plugin.generation.{KpfGenerationTable}
+use std.nogc_sync_mut.kernel_plugin.status.{KpfSyncStatus}
+use std.spec.*
+
+fn sample_binding(slot: u32, provider_generation: u64) -> ProcessingBinding:
+    ProcessingBinding(
+        session: SosixCapabilityRef(slot: slot, generation: 1u32),
+        provider_generation: provider_generation
+    )
+
+fn sample_gemm_op() -> ProcessingCpuOperation:
+    val one = ProcessingTileF16View(values: [0x3c00u16], rows: 1, cols: 1, offset: 0, row_stride: 1)
+    ProcessingCpuOperation.TileGemm(ProcessingTileGemmIr(
+        left: one, right: one, tile_rows: 1, tile_cols: 1, inner_step: 1, relu: false
+    ))
+
+describe "Tile lifetime fault handling":
+    it "retains lost-acceptance tickets as Unknown and blocks slot reuse or consumption":
+        # @req PX-04 PX-05
+        val binding = sample_binding(6u32, 11u64)
+        val begun = sosix_operation_begin(2u32, sosix_operation_slot_new(), 0u64)
+        expect(begun.accepted).to_equal(true)
+        val ticket = ProcessingTicket(
+            binding: binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE
+        )
+
+        # Lost acceptance: acceptance_known == false keeps slot PENDING and yields Unknown.
+        match processing_observe_owned_slot(ticket, binding, 2u32, begun.slot, false).unwrap():
+            case ProcessingObservation.Unknown:
+                expect(begun.slot.state).to_equal(SOSIX_OPERATION_PENDING)
+            case _: fail("Lost acceptance must observe as Unknown")
+
+        expect(sosix_operation_release(begun.slot, begun.operation).accepted).to_equal(false)
+        expect(sosix_operation_release(begun.slot, begun.operation).reason).to_equal("operation-not-terminal")
+        expect(sosix_operation_begin(2u32, begun.slot, 0u64).reason).to_equal("slot-not-free")
+
+        # SOSIX owner retaining an Unknown outcome refuses consumption and new work.
+        val session = SosixCapabilityRef(slot: 21u32, generation: 1u32)
+        var owner = ProcessingSosixExecutor.open(session, ProcessingBackendProfile.CpuReference, 2u32).unwrap()
+        val owner_begun = sosix_operation_begin(2u32, owner.slot, 0u64)
+        val owner_ticket = ProcessingTicket(
+            binding: owner.backend.binding, operation: owner_begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE
+        )
+        owner.slot = owner_begun.slot
+        owner.retained = Some(ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+            slot: owner_begun.slot, ticket: owner_ticket, reason: "lost-acceptance"
+        )))
+
+        match owner.observe(owner_ticket).unwrap():
+            case ProcessingObservation.Unknown: pass
+            case _: fail("Retained Unknown outcome must observe as Unknown")
+        match owner.take_result_with_disposition(owner_ticket):
+            case ProcessingTakeDisposition.Retained(reason):
+                expect(reason).to_equal("processing-sosix-result-unavailable")
+            case _: fail("Unknown ticket must remain Retained, never Consumed")
+        expect(owner.prepare(sample_gemm_op()).unwrap_err()).to_equal("processing-sosix-result-outstanding")
+
+        # Synchronous ConfiguredSosix owner rejects explicit Vulkan unknown-quiescence path.
+        var configured = ConfiguredSosixProcessingExecutor.open(
+            SosixCapabilityRef(slot: 22u32, generation: 1u32),
+            ProcessingBackendProfile.CpuReference,
+            2u32
+        ).unwrap()
+        expect(configured.quiesce_unknown_ticket_v1(owner_ticket).unwrap_err()).to_equal(
+            "processing-unknown-quiescence-unsupported"
+        )
+        expect(configured.shutdown()).to_equal(true)
+
+    it "enforces cancel before retirement and advances slot generation on release":
+        # @req PX-04 PX-05
+        val binding = sample_binding(7u32, 12u64)
+        val begun = sosix_operation_begin(4u32, sosix_operation_slot_new(), 100u64)
+        val ticket = ProcessingTicket(
+            binding: binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE
+        )
+
+        # Cannot retire/release while pending.
+        val early_release = sosix_operation_release(begun.slot, begun.operation)
+        expect(early_release.accepted).to_equal(false)
+        expect(early_release.reason).to_equal("operation-not-terminal")
+
+        # Cancel transitions to CANCELED and blocks late completion.
+        val canceled = sosix_operation_cancel(begun.slot, begun.operation)
+        expect(canceled.accepted).to_equal(true)
+        expect(canceled.slot.state).to_equal(SOSIX_OPERATION_CANCELED)
+        expect(canceled.slot.cancellation_requested).to_equal(true)
+        expect(canceled.slot.status).to_equal(-125i32)
+
+        val late_complete = sosix_operation_complete(canceled.slot, begun.operation, 0i32, 4u64, 4u64)
+        expect(late_complete.accepted).to_equal(false)
+        expect(late_complete.reason).to_equal("operation-not-pending")
+
+        match processing_observe_owned_slot(ticket, binding, 4u32, canceled.slot, true).unwrap():
+            case ProcessingObservation.Terminal(receipt):
+                expect(receipt.completion.terminal_state).to_equal(SOSIX_OPERATION_CANCELED)
+            case _: fail("Canceled slot must observe as terminal")
+
+        # Release after cancel advances generation and invalidates the old ticket.
+        val released = sosix_operation_release(canceled.slot, begun.operation)
+        expect(released.accepted).to_equal(true)
+        expect(released.slot.state).to_equal(SOSIX_OPERATION_FREE)
+        expect(released.slot.generation).to_equal(2u32)
+        expect(processing_observe_owned_slot(ticket, binding, 4u32, released.slot, true).unwrap_err()).to_equal(
+            "processing-ticket-mismatch"
+        )
+
+    it "refuses unload while a generation pin or unknown-completion session is live":
+        # @req PX-04 PX-05
+        # 1) Generation table refuses collect/unload while a live pin/ticket holds the generation.
+        var table = KpfGenerationTable.create(4u32, 4u32)
+        val provider = KpfId128(hi: 1u64, lo: 2u64)
+        val digest = KpfDigest256(w0: 1u64, w1: 2u64, w2: 3u64, w3: 4u64)
+        val pub_res = table.publish(provider, digest, 1u64)
+        expect(pub_res.status == KpfSyncStatus.Ok).to_equal(true)
+
+        val pinned = table.pin(pub_res.current)
+        expect(pinned.status == KpfSyncStatus.Ok).to_equal(true)
+        expect(table.retire_active(pub_res.current) == KpfSyncStatus.Ok).to_equal(true)
+        expect(table.collect(pub_res.current) == KpfSyncStatus.GenerationStillPinned).to_equal(true)
+
+        expect(table.release_pin(pinned.handle) == KpfSyncStatus.Ok).to_equal(true)
+        expect(table.collect(pub_res.current) == KpfSyncStatus.Ok).to_equal(true)
+
+        # 2) PreparedProcessingExecutor refuses shutdown/unload when tile or scan session is completion_unknown.
+        val binding = sample_binding(8u32, 15u64)
+        var tile_exec = PreparedProcessingExecutor.create(binding, ProcessingBackendProfile.CudaStrict)
+        tile_exec.tile.session.quarantine_completion_unknown()
+        expect(tile_exec.tile.prepare_gemm(ProcessingTileGemmIr(
+            left: ProcessingTileF16View(values: [0x3c00u16], rows: 1, cols: 1, offset: 0, row_stride: 1),
+            right: ProcessingTileF16View(values: [0x3c00u16], rows: 1, cols: 1, offset: 0, row_stride: 1),
+            tile_rows: 1, tile_cols: 1, inner_step: 1, relu: false
+        ))).to_equal("cuda-tile-completion-unknown")
+        expect(tile_exec.shutdown()).to_equal(false)
+
+        var scan_exec = PreparedProcessingExecutor.create(binding, ProcessingBackendProfile.CudaStrict)
+        scan_exec.scan.session.quarantine_completion_unknown()
+        expect(scan_exec.shutdown()).to_equal(false)
+
+        # 3) ProcessingSosixExecutor closes new admission while refusing shutdown and retaining Unknown observation.
+        val session = SosixCapabilityRef(slot: 23u32, generation: 1u32)
+        var sosix = ProcessingSosixExecutor.open(session, ProcessingBackendProfile.CudaStrict, 3u32).unwrap()
+        val sosix_begun = sosix_operation_begin(3u32, sosix.slot, 0u64)
+        val sosix_ticket = ProcessingTicket(
+            binding: sosix.backend.binding, operation: sosix_begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE
+        )
+        sosix.slot = sosix_begun.slot
+        sosix.retained = Some(ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+            slot: sosix_begun.slot, ticket: sosix_ticket, reason: "cuda-tile-launch-completion-unknown"
+        )))
+        sosix.backend.tile.session.quarantine_completion_unknown()
+        expect(sosix.shutdown()).to_equal(false)
+        expect(sosix.prepare(sample_gemm_op()).unwrap_err()).to_equal("processing-sosix-executor-closed")
+        match sosix.observe(sosix_ticket).unwrap():
+            case ProcessingObservation.Unknown: pass
+            case _: fail("Live unknown ticket must remain observable after refused unload")

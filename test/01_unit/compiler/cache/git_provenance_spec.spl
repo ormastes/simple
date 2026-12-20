@@ -1,0 +1,85 @@
+use std.spec
+use compiler.driver.cache.promotion.git_provenance.{
+    GitProvenanceFacts, git_provenance_admits, git_fetch_is_fresh, git_fetch_evidence_digest
+}
+
+fn collected(strategy: text) -> GitProvenanceFacts:
+    GitProvenanceFacts(
+        repository_url: "https://example.org/project", repository_id: "repo",
+        remote_authenticated: true, trusted_ref: "refs/remotes/origin/main",
+        origin_main_tip_before_fetch: "old", origin_main_tip: "tip",
+        fetch_performed: true, fetch_epoch_seconds: 1000, now_epoch_seconds: 1300,
+        build_commit: "built", build_tree: "tree", worktree_clean: true,
+        clean_tree_digest: "digest", is_ancestor_of_main_tip: true,
+        merge_strategy: strategy, rebased_commit: "",
+        builder_id: "builder", builder_is_trusted: true,
+        workflow_digest: "workflow", workflow_is_approved: true
+    )
+
+describe "Git evidence for cache promotion":
+    it "admits unchanged history and requires the exact rebuilt rebase commit":
+        for strategy in ["fast_forward", "normal_merge"]:
+            expect(git_provenance_admits(collected(strategy)).admitted).to_equal(true)
+        var facts = collected("rebase")
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+        facts.rebased_commit = "other"
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+        facts.rebased_commit = facts.build_commit
+        expect(git_provenance_admits(facts).admitted).to_equal(true)
+
+    it "refuses rewritten, removed and unknown histories":
+        for strategy in ["squash", "cherry_pick", "force_pushed_away", "unknown"]:
+            val result = git_provenance_admits(collected(strategy))
+            expect(result.admitted).to_equal(false)
+            expect(result.reason.len()).to_be_greater_than(0)
+
+    it "accepts the five minute boundary and rejects stale, missing or future fetches":
+        var facts = collected("normal_merge")
+        expect(git_fetch_is_fresh(facts)).to_equal(true)
+        facts.now_epoch_seconds = 1301
+        expect(git_fetch_is_fresh(facts)).to_equal(false)
+        facts.now_epoch_seconds = 999
+        expect(git_fetch_is_fresh(facts)).to_equal(false)
+        facts.now_epoch_seconds = 1000
+        facts.fetch_performed = false
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+
+    it "requires positive timestamps and recorded identities even with positive flags":
+        var facts = collected("normal_merge")
+        facts.now_epoch_seconds = 0
+        facts.fetch_epoch_seconds = 0
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+        facts = collected("normal_merge")
+        facts.builder_id = ""
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+        facts = collected("normal_merge")
+        facts.workflow_digest = ""
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+        facts = collected("normal_merge")
+        facts.clean_tree_digest = ""
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+
+    it "requires clean, authenticated, reachable sources":
+        var facts = collected("fast_forward")
+        facts.worktree_clean = false
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+        facts = collected("fast_forward")
+        facts.remote_authenticated = false
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+        facts = collected("fast_forward")
+        facts.is_ancestor_of_main_tip = false
+        expect(git_provenance_admits(facts).admitted).to_equal(false)
+
+describe "Fetch evidence":
+    it "preserves the v2 receipt digest while binding the fetched tip":
+        var facts = collected("normal_merge")
+        val digest = git_fetch_evidence_digest(facts)
+        expect(digest).to_equal("165ce69373fa08ef479e663f531707e4067c56969255a2b5be6772cfef02bb9f")
+        facts.origin_main_tip = "next"
+        expect(git_fetch_evidence_digest(facts) == digest).to_equal(false)
+
+    it "requires the canonical remote main snapshot":
+        var facts = collected("normal_merge")
+        for ref_name in ["refs/heads/main", "refs/remotes/origin/topic", "refs/remotes/fork/main"]:
+            facts.trusted_ref = ref_name
+            expect(git_provenance_admits(facts).admitted).to_equal(false)

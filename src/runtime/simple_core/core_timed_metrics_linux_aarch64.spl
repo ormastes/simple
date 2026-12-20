@@ -1,0 +1,195 @@
+# Caller-local metrics for the Linux AArch64 process controller. Workers
+# return raw wait4 receipts. Only the original caller publishes a sample.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "prepare a process-owned key before using caller metrics", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_tls_create_process_owned_v1(bytes: i64, destructor: fn(*mut u8)) -> i64
+@unsafe(reason: "borrow one existing caller-local diagnostics cell", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_tls_peek_v1(descriptor: i64) -> i64
+@unsafe(reason: "reserve metrics on the caller before starting work", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_tls_acquire_v1(descriptor: i64) -> i64
+@unsafe(reason: "detach the current owner's diagnostics cell for explicit drain", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_tls_take_v1(descriptor: i64) -> i64
+@unsafe(reason: "release a cell exclusively owned by the caller or its native destructor", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "validate the process origin during startup and native destruction", capabilities: [ffi])
+extern fn getpid() -> i32
+@unsafe(reason: "stop inherited process-owned destruction without entering libc allocation", capabilities: [ffi])
+extern fn _exit(code: i32)
+@unsafe(reason: "read an initialized caller-local metric word", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "write a metric word owned by the calling thread", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+
+val TIMED_METRICS_WAIT_LATEST = 0
+val TIMED_METRICS_CAPTURE_RSS = 8
+val TIMED_METRICS_CAPTURE_CPU = 16
+val TIMED_METRICS_WAIT_RSS = 24
+val TIMED_METRICS_WAIT_CPU = 32
+val TIMED_METRICS_CAPTURE_ENTERED = 40
+val TIMED_METRICS_CAPTURE_OWNER = 48
+val TIMED_METRICS_BYTES = 56
+
+var timed_metrics_prepared: i64 = 0
+var timed_metrics_active: i64 = 0
+var timed_metrics_origin: i32 = 0
+
+fn timed_metrics_destroy(cell: *mut u8):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if getpid() != timed_metrics_origin:
+            _exit(125)
+            return
+        free(cell)
+
+# The hosted startup coordinator may prepare before other fallible steps.
+# Keep the key available for a retry without admitting callers prematurely.
+@representation_boundary(kind: "ffi", reason: "bind the metrics key and destructor to initial process startup", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_prepare_v1() -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val origin = getpid()
+        if origin <= 0: return false
+        if timed_metrics_prepared != 0:
+            return origin == timed_metrics_origin
+        val descriptor = core_runtime_tls_create_process_owned_v1(TIMED_METRICS_BYTES, timed_metrics_destroy)
+        if descriptor <= 0: return false
+        timed_metrics_origin = origin
+        timed_metrics_prepared = descriptor
+    true
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_publish_v1() -> bool:
+    if timed_metrics_prepared == 0: return false
+    unsafe(capabilities: [ffi]):
+        if getpid() != timed_metrics_origin: return false
+    timed_metrics_active = timed_metrics_prepared
+    true
+
+@always_inline
+fn timed_metrics_peek() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): core_runtime_tls_peek_v1(timed_metrics_active)
+
+@always_inline
+fn timed_metrics_acquire() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): core_runtime_tls_acquire_v1(timed_metrics_active)
+
+@always_inline
+fn timed_metrics_get(cell: i64, offset: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_load_i64(cell, offset)
+
+@always_inline
+fn timed_metrics_set(cell: i64, offset: i64, value: i64):
+    unsafe(capabilities: [ffi, raw_ptr]): spl_store_i64(cell, offset, value)
+
+@representation_boundary(kind: "ffi", reason: "detach caller metrics before invoking the process-owned native destructor", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_drain_v1() -> bool:
+    if timed_metrics_peek() == 0: return true
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val cell = core_runtime_tls_take_v1(timed_metrics_active)
+        if cell <= 0: return false
+        timed_metrics_destroy(cell as *mut u8)
+    true
+
+# Reserve before an ordinary wait consumes the child's exit status.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_reserve_current_v1() -> bool:
+    timed_metrics_acquire() > 0
+
+# The C capture path clears ordinary-wait preference on entry. An early
+# rejection can still expose the previous capture sample. A nested capture
+# cannot replace an already active owner.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_capture_enter_v1() -> bool:
+    val cell = timed_metrics_acquire()
+    if cell <= 0: return false
+    timed_metrics_set(cell, TIMED_METRICS_WAIT_LATEST, 0)
+    if timed_metrics_get(cell, TIMED_METRICS_CAPTURE_OWNER) != 0: return false
+    timed_metrics_set(cell, TIMED_METRICS_CAPTURE_ENTERED, 1)
+    true
+
+# Only an admitted child wait resets capture metrics. Its process-local
+# controller's identity stays unique until any deferred cleanup finishes.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_capture_wait_begin_v1(owner: i64) -> bool:
+    val cell = timed_metrics_peek()
+    if cell <= 0 or owner <= 0 or timed_metrics_get(cell, TIMED_METRICS_CAPTURE_ENTERED) == 0:
+        return false
+    timed_metrics_set(cell, TIMED_METRICS_CAPTURE_ENTERED, 0)
+    timed_metrics_set(cell, TIMED_METRICS_CAPTURE_OWNER, owner)
+    timed_metrics_set(cell, TIMED_METRICS_CAPTURE_RSS, 0)
+    timed_metrics_set(cell, TIMED_METRICS_CAPTURE_CPU, 0)
+    true
+
+fn timed_metrics_combined_ms(user_sec: i64, user_usec: i64, system_sec: i64, system_usec: i64) -> i64:
+    if user_sec < 0 or system_sec < 0 or user_usec < 0 or user_usec >= 1000000 or
+            system_usec < 0 or system_usec >= 1000000:
+        return -1
+    val fractional = (user_usec + system_usec) / 1000
+    val seconds_cap = (9223372036854775807 - fractional) / 1000
+    if user_sec > seconds_cap or system_sec > seconds_cap - user_sec:
+        return -1
+    (user_sec + system_sec) * 1000 + fractional
+
+# Consume the current synchronous edge on a valid or unavailable receipt.
+# A malformed receipt can be rejected and retired explicitly as unavailable.
+# An old cleanup owner cannot publish.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_capture_wait_finish_v1(owner: i64, usage_valid: bool, rss_kib: i64, user_sec: i64, user_usec: i64, system_sec: i64, system_usec: i64) -> bool:
+    val cell = timed_metrics_peek()
+    if cell <= 0 or owner <= 0 or timed_metrics_get(cell, TIMED_METRICS_CAPTURE_OWNER) != owner:
+        return false
+    val cpu = if usage_valid: timed_metrics_combined_ms(user_sec, user_usec, system_sec, system_usec) else: 0
+    if cpu < 0: return false
+    timed_metrics_set(cell, TIMED_METRICS_CAPTURE_OWNER, 0)
+    if not usage_valid: return true
+    timed_metrics_set(cell, TIMED_METRICS_CAPTURE_RSS, rss_kib)
+    timed_metrics_set(cell, TIMED_METRICS_CAPTURE_CPU, cpu)
+    true
+
+# Call only after a successful ordinary wait4 for this caller. A failed or
+# pending ordinary wait leaves the previous selected sample alone.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_ordinary_wait_publish_v1(rss_kib: i64, user_sec: i64, user_usec: i64, system_sec: i64, system_usec: i64) -> bool:
+    val cell = timed_metrics_peek()
+    if cell <= 0: return false
+    val cpu = timed_metrics_combined_ms(user_sec, user_usec, system_sec, system_usec)
+    if cpu < 0: return false
+    timed_metrics_set(cell, TIMED_METRICS_WAIT_RSS, rss_kib)
+    timed_metrics_set(cell, TIMED_METRICS_WAIT_CPU, cpu)
+    timed_metrics_set(cell, TIMED_METRICS_WAIT_LATEST, 1)
+    true
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_last_rss_kib_v1() -> i64:
+    val cell = timed_metrics_peek()
+    if cell <= 0: return -1
+    val rss_offset = if timed_metrics_get(cell, TIMED_METRICS_WAIT_LATEST) != 0:
+        TIMED_METRICS_WAIT_RSS
+    else:
+        TIMED_METRICS_CAPTURE_RSS
+    val rss = timed_metrics_get(cell, rss_offset)
+    if rss > 0: return rss
+    return -1
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_metrics_last_cpu_ms_v1() -> i64:
+    val cell = timed_metrics_peek()
+    if cell <= 0: return -1
+    if timed_metrics_get(cell, TIMED_METRICS_WAIT_LATEST) != 0:
+        return timed_metrics_get(cell, TIMED_METRICS_WAIT_CPU)
+    if timed_metrics_get(cell, TIMED_METRICS_CAPTURE_RSS) <= 0: return -1
+    timed_metrics_get(cell, TIMED_METRICS_CAPTURE_CPU)
+@end
+@end

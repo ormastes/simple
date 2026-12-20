@@ -1,0 +1,161 @@
+# JSON text field scanning — find a key's value in JSON text without parsing.
+#
+# Byte-level scans over JSON text: locate `"key"`, skip whitespace, find the
+# end of a string or of a nested object/array, and return the raw or unquoted
+# value. Lenient by design: the first occurrence of `"key"` anywhere in the
+# text wins, and no tree is built. Moved out of mcp_sdk/core/json.spl (which
+# keeps local delegates under its old names) so non-MCP callers such as
+# ui_test can use it without importing the MCP SDK.
+
+use std.common.string_core.{string_bytes}
+
+# Manual substring search. `text.index_of(needle)` returns -1 even when the
+# needle is present (`contains` returns true) once this module is compiled
+# inside the full MCP server module graph — the method-on-var-receiver folds.
+# A literal scan with slice comparison stays correct (same pattern app_find
+# relies on in mcp_sdk/server/app.spl), so all callers go through this.
+# @allow(primitive_api) returns a byte offset into haystack, -1 when absent
+pub fn json_scan_find(haystack: text, needle: text) -> i64:
+    if not haystack.contains(needle):
+        return -1
+    # O(n) byte scan returning a byte offset so callers can slice with
+    # substring() without mid-codepoint truncation on non-ASCII inputs.
+    val hb = string_bytes(haystack)
+    val nb = string_bytes(needle)
+    val nlen = nb.len()
+    val hlen = hb.len()
+    if nlen == 0:
+        return 0
+    val first = nb[0].to_i64()
+    var i = 0
+    while i <= hlen - nlen:
+        if hb[i].to_i64() == first:
+            var j = 1
+            var matched = true
+            while j < nlen:
+                if hb[i + j].to_i64() != nb[j].to_i64():
+                    matched = false
+                    break
+                j = j + 1
+            if matched:
+                return i
+        i = i + 1
+    -1
+
+# @allow(primitive_api) start and the result are byte offsets into s
+pub fn json_scan_skip_ws(s: text, start: i64) -> i64:
+    val n = s.byte_len()
+    var i = start
+    while i < n:
+        val b = s.byte_at(i)
+        if b != 32 and b != 9 and b != 13 and b != 10:
+            return i
+        i = i + 1
+    return i
+
+# @allow(primitive_api) start_quote and the result are byte offsets into s, -1 when unterminated
+pub fn json_scan_string_end(s: text, start_quote: i64) -> i64:
+    # O(n) byte scan returning the byte offset of the closing quote.
+    val b = string_bytes(s)
+    var i = start_quote + 1
+    var escaped = false
+    while i < b.len():
+        val v = b[i].to_i64()
+        if escaped:
+            escaped = false
+        elif v == 92:
+            escaped = true
+        elif v == 34:
+            return i
+        i = i + 1
+    return -1
+
+# @allow(primitive_api) start_index and the result are byte offsets into s, -1 when unbalanced
+pub fn json_scan_nested_end(s: text, start_index: i64) -> i64:
+    # O(n) byte scan returning the byte offset of the matching closing brace/bracket.
+    val b = string_bytes(s)
+    var i = start_index
+    var depth = 0
+    var in_string = false
+    var escaped = false
+    while i < b.len():
+        val v = b[i].to_i64()
+        if in_string:
+            if escaped:
+                escaped = false
+            elif v == 92:
+                escaped = true
+            elif v == 34:
+                in_string = false
+        else:
+            if v == 34:
+                in_string = true
+            elif v == 123 or v == 91:
+                depth = depth + 1
+            elif v == 125 or v == 93:
+                depth = depth - 1
+                if depth == 0:
+                    return i
+        i = i + 1
+    return -1
+
+pub fn json_scan_unescape(s: text) -> text:
+    var out = s
+    out = out.replace("\\\\", "__MCP_SDK_JSON_BS__")
+    out = out.replace("\\\"", "\"")
+    out = out.replace("\\n", "\n")
+    out = out.replace("\\r", "\r")
+    out = out.replace("\\t", "\t")
+    out = out.replace("__MCP_SDK_JSON_BS__", "\\")
+    out
+
+# Extract raw JSON value for a given key (handles whitespace around colon, nested objects, escape sequences).
+# Returns the text "null" when the key is absent or its value is malformed.
+pub fn json_scan_field_raw(json: text, key: text) -> text:
+    val search = "\"" + key + "\""
+    val idx = json_scan_find(json, search)
+    if idx < 0:
+        return "null"
+    val jlen = json.byte_len()
+    var start = idx + search.byte_len()
+    start = json_scan_skip_ws(json, start)
+    if start >= jlen or json.byte_at(start) != 58:
+        return "null"
+    start = json_scan_skip_ws(json, start + 1)
+    if start >= jlen:
+        return "null"
+    var rest = json.substring(start)
+    rest = rest.trim()
+    if rest == "":
+        return "null"
+    if rest.starts_with("\""):
+        val end_idx = json_scan_string_end(rest, 0)
+        if end_idx < 0:
+            return "null"
+        return rest.substring(0, end_idx + 1)
+    val first_byte = rest.byte_at(0)
+    if first_byte == 123 or first_byte == 91:
+        val end_idx = json_scan_nested_end(rest, 0)
+        if end_idx < 0:
+            return "null"
+        return rest.substring(0, end_idx + 1)
+    val rlen = rest.byte_len()
+    var end_pos = 0
+    while end_pos < rlen:
+        val b = rest.byte_at(end_pos)
+        if b == 44 or b == 125 or b == 93 or b == 32 or b == 10 or b == 13 or b == 9:
+            break
+        end_pos = end_pos + 1
+    val raw = rest.substring(0, end_pos)
+    if raw == "":
+        return "null"
+    raw
+
+# Extract and unquote a string field value; "" when the key is absent.
+pub fn json_scan_field(json: text, key: text) -> text:
+    val raw = json_scan_field_raw(json=json, key=key)
+    if raw == "null":
+        return ""
+    if raw.byte_len() >= 2 and raw.starts_with("\"") and raw.ends_with("\""):
+        return json_scan_unescape(raw.substring(1, raw.byte_len() - 1))
+    return raw

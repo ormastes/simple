@@ -1,0 +1,136 @@
+# @req REQ-TRC-012 REQ-TRC-013
+# Isolated DB boundary fixture. The checkout and observations are controlled
+# inputs here. trace_git_revision_spec exercises actual Git verification.
+use std.common.traceability.sspec_preparation.{TraceWorkerExitCodeV1, build_trace_sspec_preparation, encode_trace_sspec_preparation, verify_trace_sspec_preparation}
+use std.spec.{describe, it, expect, fail}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, PreparedTraceWorkerSession, plan_trace_worker_single_owner}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource}
+use app.test_runner_new.trace_git_checkout.{TraceGitCheckout}
+use app.test_runner_new.trace_parent_commit.{TraceParentAdmission, record_verified_parent_result, finish_trace_parent_frame}
+use app.test_runner_new.trace_worker_output.{frozen_worker_result}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBinaryDigest, TestDefinitionDigest}
+use std.common.traceability.run_plan.{TraceCaseEventFile}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+use app.test_runner_new.sdn_failure_frame.{test_sdn_failure_frame, TestSdnFrame}
+use app.test_runner.nogc_sync_mut.test_runner_output_core.{test_run_result_sdn}
+
+fn prepare_parent_fixture(base: text) -> (TraceParentAdmission, PreparedTraceWorkerSession):
+    val content = "use std.spec.*\ndescribe \"math\":\n    it \"adds\":\n        expect(2 + 2).to_equal(5)\n"
+    val digest = sha256_u8_hex(content.to_bytes())
+    val path = "test/example_spec.spl"
+    val source = TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + digest)
+    val head = "a".repeat(40)
+    val tree = "b".repeat(40)
+    val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+        lane_id: "lane", shard_id: "one", source: source, executable: "/bin/simple",
+        args: ["--mode=interpreter", "--timeout=90", "--no-cache", "--sequential", "--no-session-daemon",
+            "--no-session-share", "--no-limits", path], directory: "/work",
+        environment: [("SIMPLE_TRACE_GIT_HEAD", head), ("SIMPLE_TRACE_GIT_TREE", tree), ("SIMPLE_TRACE_CASE_EVENTS", "1")])
+    val planned = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+    var owner = RunnerTestDb.load_at(base).unwrap()
+    val initial = owner.prepare_trace_sspec_request(planned.metadata).unwrap()
+    val receipt = build_trace_sspec_preparation(planned.metadata, initial).unwrap()
+    val response = encode_trace_sspec_preparation(receipt).unwrap()
+    val plan = verify_trace_sspec_preparation(planned.metadata, response, TraceWorkerExitCodeV1(value: 0)).unwrap()
+    val checkout = TraceGitCheckout(root: "/work", commit_id: head, tree_id: tree)
+    val launch = planned.inputs.launch.unwrap()
+    val admission = TraceParentAdmission(checkout: checkout, launch: launch, source: source)
+    val prepared = PreparedTraceWorkerSession(inventory_digest: planned.metadata.inventory_digest,
+        plan: plan, capture: planned.capture, source: source)
+    (admission, prepared)
+
+fn failing_case_events(prepared: PreparedTraceWorkerSession) -> [TraceCaseEvent]:
+    val plan = prepared.plan
+    val digest = sha256_u8_hex(prepared.source.content.to_bytes())
+    val facts = Some(TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: plan.binary_id.substring(14))),
+        definition_digest: Some(TestDefinitionDigest(value: digest))))
+    val events = [TraceCaseEvent(case_name: "math > adds", phase: "started", outcome: "not_finished", facts: facts),
+        TraceCaseEvent(case_name: "math > adds", phase: "finished", outcome: "failed", facts: facts)]
+    events
+
+describe "verified trace completion in an isolated TestDB":
+    it "refuses a changed Git pin or inventory and commits the reconciled failure with the original revision":
+        val root = secure_temp_dir(".", "verified-history").unwrap()
+        val base = root + "/test_db"
+        val (admission, prepared) = prepare_parent_fixture(base)
+        val source = prepared.source
+        val plan = prepared.plan
+        val path = source.path
+        val head = admission.checkout.commit_id
+        val tree = admission.checkout.tree_id
+        val launch = admission.launch
+        val changed = TraceParentAdmission(checkout: TraceGitCheckout(root: "/work", commit_id: "d".repeat(40), tree_id: tree),
+            launch: launch, source: source)
+        val other = PreparedTraceWorkerSession(inventory_digest: "c".repeat(64),
+            plan: plan, capture: prepared.capture, source: source)
+        val events = failing_case_events(prepared)
+        val result = frozen_worker_result(plan, TraceCaseEventFile(test_path: path, events: events)).unwrap()
+        expect(record_verified_parent_result(changed, prepared, result, 10, 20, base).is_err()).to_equal(true)
+        expect(record_verified_parent_result(admission, other, result, 10, 20, base).is_err()).to_equal(true)
+        val pending = RunnerTestDb.resume_trace_owner(plan.run_id, true, base).unwrap()
+        expect(pending.run_source_revision(plan.run_id).is_none()).to_equal(true)
+        val frame = TestSdnFrame(document: test_run_result_sdn(result).unwrap(), exit_code: 1)
+        val saved = finish_trace_parent_frame(admission, prepared, frame, 10, 20, base)
+        if saved.is_err():
+            dir_remove_all(root)
+            fail(saved.unwrap_err())
+            return
+        val db = RunnerTestDb.load_at(base).unwrap()
+        val replay = record_verified_parent_result(admission, prepared, result, 10, 20, base)
+        dir_remove_all(root)
+        expect(db.run_source_revision(plan.run_id).unwrap().value).to_equal(head)
+        expect(db.db.validate_trace_run_active(plan.run_id).is_err()).to_equal(true)
+        expect(db.db.get_trace_case_events(plan.run_id, path).unwrap()).to_equal(events)
+        expect(db.all_test_info()[0].status).to_equal("failed")
+        expect(replay.is_err()).to_equal(true)
+
+    it "terminates an interrupted worker without attaching a revision or case evidence":
+        val root = secure_temp_dir(".", "interrupted-history").unwrap()
+        val base = root + "/test_db"
+        val (admission, prepared) = prepare_parent_fixture(base)
+        val id = prepared.plan.run_id
+        val frame = test_sdn_failure_frame("worker launch failed", -1)
+        val wrong = PreparedTraceWorkerSession(inventory_digest: "c".repeat(64),
+            plan: prepared.plan, capture: prepared.capture, source: prepared.source)
+        val rejected = finish_trace_parent_frame(admission, wrong, frame, 10, 20, base)
+        expect(rejected.unwrap_err()).to_contain("interruption not saved")
+        val failure = finish_trace_parent_frame(admission, prepared, frame, 10, 20, base)
+        val db = RunnerTestDb.load_at(base).unwrap()
+        val active = RunnerTestDb.resume_trace_owner(id, true, base)
+        dir_remove_all(root)
+        val message = failure.unwrap_err()
+        expect(message).to_contain(id)
+        expect(message).to_contain("worker launch failed")
+        expect(message).to_contain("marked crashed")
+        expect(active.is_err()).to_equal(true)
+        expect(db.db.list_runs("running").len()).to_equal(0)
+        expect(db.db.list_runs("crashed").len()).to_equal(1)
+        expect(db.run_source_revision(id).is_none()).to_equal(true)
+        expect(db.db.get_trace_case_events_by_path(id).unwrap().len()).to_equal(0)
+
+    it "discards staged events after a contradictory summary and refuses replay after interruption":
+        val root = secure_temp_dir(".", "partial-history").unwrap()
+        val base = root + "/test_db"
+        val (admission, prepared) = prepare_parent_fixture(base)
+        val id = prepared.plan.run_id
+        val event_file = TraceCaseEventFile(test_path: prepared.source.path, events: failing_case_events(prepared))
+        var invalid = frozen_worker_result(prepared.plan, event_file).unwrap()
+        invalid.total_failed = 0
+        val refused = record_verified_parent_result(admission, prepared, invalid, 10, 20, base)
+        expect(refused.unwrap_err()).to_contain("trace summary totals contradict")
+        val malformed = TestSdnFrame(document: "invalid", exit_code: 0)
+        val failure = finish_trace_parent_frame(admission, prepared, malformed, 10, 20, base)
+        val original = frozen_worker_result(prepared.plan, event_file).unwrap()
+        val replay = record_verified_parent_result(admission, prepared, original, 10, 20, base)
+        val db = RunnerTestDb.load_at(base).unwrap()
+        dir_remove_all(root)
+        expect(failure.unwrap_err()).to_contain("marked crashed")
+        expect(replay.is_err()).to_equal(true)
+        expect(db.db.list_runs("crashed")[0].run_id).to_equal(id)
+        expect(db.db.get_trace_case_events_by_path(id).unwrap().len()).to_equal(0)
+        expect(db.run_source_revision(id).is_none()).to_equal(true)
+        expect(db.all_test_info().len()).to_equal(0)

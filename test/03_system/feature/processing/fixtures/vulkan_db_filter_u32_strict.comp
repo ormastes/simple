@@ -1,0 +1,121 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) buffer ScanWords { uint words[]; };
+layout(push_constant) uniform ScanBounds {
+    uint count;
+    uint minimum;
+    uint maximum;
+    uint phase;
+} bounds;
+
+const uint DIRECT = 0u;
+const uint COUNT_GROUPS = 1u;
+const uint SCAN_GROUPS = 2u;
+const uint SCATTER = 3u;
+const uint LANES = 128u;
+
+shared uint prefix[128];
+shared uint written;
+
+// All lanes participate. Each round snapshots the previous rank before
+// any lane updates shared storage.
+void local_prefix(uint lane, uint value) {
+    prefix[lane] = value;
+    barrier();
+    for (uint step = 1u; step < LANES; step <<= 1u) {
+        uint prior = lane >= step ? prefix[lane - step] : 0u;
+        barrier();
+        prefix[lane] += prior;
+        barrier();
+    }
+}
+
+uint selected_row(uint row) {
+    if (row >= bounds.count) {
+        return 0u;
+    }
+    uint value = words[row];
+    return uint(value >= bounds.minimum && value <= bounds.maximum);
+}
+
+void begin_ordered_scan(uint lane) {
+    if (lane == 0u) {
+        written = 0u;
+    }
+    barrier();
+}
+
+void finish_chunk(uint lane) {
+    barrier();
+    if (lane == 0u) {
+        written += prefix[LANES - 1u];
+    }
+    barrier();
+}
+
+void direct_scan(uint lane) {
+    begin_ordered_scan(lane);
+    for (uint chunk = 0u; chunk < bounds.count; chunk += LANES) {
+        uint row = chunk + lane;
+        uint selected = selected_row(row);
+        local_prefix(lane, selected);
+        if (selected != 0u) {
+            words[bounds.count + written + prefix[lane]] = row;
+        }
+        finish_chunk(lane);
+    }
+    if (lane == 0u) {
+        words[bounds.count] = written;
+    }
+}
+
+void scan_groups(uint lane, uint groups, uint counts, uint offsets, uint output_base) {
+    begin_ordered_scan(lane);
+    for (uint chunk = 0u; chunk < groups; chunk += LANES) {
+        uint group_index = chunk + lane;
+        uint matches = group_index < groups ? words[counts + group_index] : 0u;
+        local_prefix(lane, matches);
+        if (group_index < groups) {
+            words[offsets + group_index] = written + prefix[lane] - matches;
+        }
+        finish_chunk(lane);
+    }
+    if (lane == 0u) {
+        words[output_base] = written;
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (bounds.phase == DIRECT) {
+        direct_scan(lane);
+        return;
+    }
+
+    // The hierarchical path packs input, counts, exclusive offsets, then
+    // the output header and row IDs. Every address is in U32 words.
+    uint groups = (bounds.count + LANES - 1u) / LANES;
+    uint counts = bounds.count;
+    uint offsets = counts + groups;
+    uint output_base = offsets + groups;
+    if (bounds.phase == SCAN_GROUPS) {
+        scan_groups(lane, groups, counts, offsets, output_base);
+        return;
+    }
+
+    uint group_index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (group_index >= groups) {
+        return;
+    }
+    uint row = group_index * LANES + lane;
+    uint selected = selected_row(row);
+    local_prefix(lane, selected);
+    if (bounds.phase == COUNT_GROUPS && lane == LANES - 1u) {
+        words[counts + group_index] = prefix[lane];
+    }
+    if (bounds.phase == SCATTER && selected != 0u) {
+        // The inclusive local rank follows the group’s exclusive offset.
+        words[output_base + words[offsets + group_index] + prefix[lane]] = row;
+    }
+}

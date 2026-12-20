@@ -1,0 +1,545 @@
+# HTTP URL Handling
+#
+# Provides URL encoding/decoding and query string handling.
+
+use std.common.binary_inspect.{percent_hex_encode_byte, percent_hex_decode_pair}
+use std.string_core.{char_from_code}
+
+# ============================================================================
+# Query String Handling
+# ============================================================================
+
+# Parse query string into list of (name, value) tuples
+# Example: "name=Alice&age=30" -> [("name", "Alice"), ("age", "30")]
+fn parse_query_string(query: text) -> [(text, text)]:
+    if query.byte_len() == 0:
+        return []
+
+    val pairs = query.split("&")
+    var params: [(text, text)] = []
+
+    var i = 0
+    while i < pairs.len():
+        val pair = pairs[i]
+        val param = parse_query_param(pair)
+        params.push(param)
+        i = i + 1
+
+    return params
+
+# Parse single query parameter
+# Example: "name=Alice" -> ("name", "Alice")
+fn parse_query_param(pair: text) -> (text, text):
+    val eq_pos = pair.index_of("=")
+
+    if eq_pos < 0:
+        return (pair, "")
+
+    val name = pair.substring(0, eq_pos)
+    val value_encoded = pair.substring(eq_pos + 1, pair.byte_len())
+    val value = url_decode(value_encoded)
+
+    return (name, value)
+
+# Build query string from list of (name, value) tuples
+fn build_query_string(params: [(text, text)]) -> text:
+    if params.len() == 0:
+        return ""
+
+    var parts: [text] = []
+    var i = 0
+    while i < params.len():
+        val (name, value) = params[i]
+
+        val encoded_value = url_encode(value)
+
+        val part = name + "=" + encoded_value
+
+        parts.push(part)
+        i = i + 1
+
+    return parts.join("&")
+
+# Encode query parameter value
+fn encode_query_param(value: text) -> text:
+    return url_encode(value)
+
+# Get query parameter value by name
+fn get_query_param(params: [(text, text)], name: text) -> text?:
+    var i = 0
+    while i < params.len():
+        val param: (text, text) = params[i]
+        val param_name: text = param[0]
+        val param_value: text = param[1]
+
+        if param_name == name:
+            return param_value
+
+        i = i + 1
+
+    return None
+
+# ============================================================================
+# URL Encoding/Decoding
+# ============================================================================
+
+# URL encode text (percent encoding)
+#
+# RFC 3986 §2.5: textual data is first encoded as UTF-8 octets, then every
+# octet outside the unreserved set is percent-encoded. So the scan is over
+# BYTES, not codepoints -- `text.length()` is a byte count while `text[i]` is
+# codepoint-indexed, and mixing them mangles any non-ASCII input.
+fn url_encode(text: text) -> text:
+    var parts: [text] = []
+    val raw = text.bytes()
+    val n = raw.len()
+    var i = 0
+
+    while i < n:
+        val b = (raw[i] as i64) & 0xff
+
+        if is_unreserved_byte(b):
+            parts.push(char_from_code(b))
+        else:
+            parts.push("%" + url_to_hex(b))
+
+        i = i + 1
+
+    return parts.join("")
+
+# Whether a raw octet is in RFC 3986 §2.3 unreserved: A-Z a-z 0-9 - _ . ~
+fn is_unreserved_byte(b: i64) -> bool:
+    if b >= 65 and b <= 90:
+        return true
+    if b >= 97 and b <= 122:
+        return true
+    if b >= 48 and b <= 57:
+        return true
+    if b == 45 or b == 95 or b == 46 or b == 126:
+        return true
+    false
+
+# Percent encode a single character (all of its UTF-8 octets, RFC 3986 §2.5)
+fn percent_encode_char(ch: text) -> text:
+    val raw = ch.bytes()
+    var parts: [text] = []
+    var i = 0
+    while i < raw.len():
+        parts.push("%" + url_to_hex((raw[i] as i64) & 0xff))
+        i = i + 1
+    return parts.join("")
+
+# Convert integer to hex string (2 digits)
+# goal-7 dedup: delegates to std.common.binary_inspect (canonical owner)
+fn url_to_hex(n: i64) -> text:
+    return percent_hex_encode_byte(n)
+
+# URL decode text (percent decoding)
+#
+# Each `%XX` escape yields one OCTET, not one character: a non-ASCII character
+# arrives as several escapes (`é` is `%C3%A9`). Octets are accumulated first
+# and UTF-8-decoded once at the end.
+fn url_decode(encoded: text) -> text:
+    val raw = encoded.bytes()
+    val n = raw.len()
+    var out: [i64] = []
+    var i = 0
+
+    while i < n:
+        val b = (raw[i] as i64) & 0xff
+
+        if b == 37:  # '%'
+            # Decode percent-encoded octet
+            if i + 2 < n:
+                val b1 = (raw[i + 1] as i64) & 0xff
+                val b2 = (raw[i + 2] as i64) & 0xff
+                val hex1 = char_from_code(b1)
+                val hex2 = char_from_code(b2)
+                if is_hex_digit(hex1) and is_hex_digit(hex2):
+                    out.push(from_hex(hex1: hex1, hex2: hex2))
+                else:
+                    out.push(b)
+                    out.push(b1)
+                    out.push(b2)
+                val next_i = i + 3
+                i = next_i
+            else:
+                out.push(b)
+                i = i + 1
+        else:
+            if b == 43:  # '+'
+                out.push(32)
+            else:
+                out.push(b)
+            i = i + 1
+
+    return utf8_bytes_to_text(out)
+
+# Check whether a character is a hex digit.
+fn is_hex_digit(ch: text) -> bool:
+    if ch >= "0" and ch <= "9":
+        return true
+    if ch >= "A" and ch <= "F":
+        return true
+    if ch >= "a" and ch <= "f":
+        return true
+    false
+
+# Convert two hex digits to integer
+# goal-7 dedup: delegates to std.common.binary_inspect (canonical owner)
+fn from_hex(hex1: text, hex2: text) -> i64:
+    return percent_hex_decode_pair(hex1, hex2)
+
+# Decode a UTF-8 octet sequence into text.
+# Ill-formed octets become U+FFFD REPLACEMENT CHARACTER (one per bad octet),
+# matching the WHATWG "UTF-8 decode without BOM" behaviour.
+fn utf8_bytes_to_text(bytes: [i64]) -> text:
+    var out_parts: [text] = []
+    val n = bytes.len()
+    var i = 0
+
+    while i < n:
+        val b0 = bytes[i]
+        var size = 0
+        var acc = 0
+
+        if b0 < 0x80:
+            size = 1
+            acc = b0
+        if b0 >= 0xc2 and b0 <= 0xdf:
+            size = 2
+            acc = b0 & 0x1f
+        if b0 >= 0xe0 and b0 <= 0xef:
+            size = 3
+            acc = b0 & 0x0f
+        if b0 >= 0xf0 and b0 <= 0xf4:
+            size = 4
+            acc = b0 & 0x07
+
+        var cp = -1
+        if size == 1:
+            cp = acc
+        if size > 1 and i + size <= n:
+            var ok = true
+            var k = 1
+            while k < size:
+                val bk = bytes[i + k]
+                if bk < 0x80 or bk > 0xbf:
+                    ok = false
+                    k = size
+                else:
+                    acc = (acc << 6) | (bk & 0x3f)
+                    k = k + 1
+            if ok:
+                # Reject overlongs, surrogates and out-of-range scalars.
+                var valid = true
+                if size == 3 and acc < 0x800:
+                    valid = false
+                if size == 4 and acc < 0x10000:
+                    valid = false
+                if acc >= 0xd800 and acc <= 0xdfff:
+                    valid = false
+                if acc > 0x10ffff:
+                    valid = false
+                if valid:
+                    cp = acc
+
+        if cp >= 0:
+            out_parts.push(char_from_code(cp))
+            val next_i = i + size
+            i = next_i
+        else:
+            out_parts.push(char_from_code(0xfffd))
+            i = i + 1
+
+    return out_parts.join("")
+
+# URL encode component (encodes more characters than url_encode)
+fn url_encode_component(text: text) -> text:
+    # For now, same as url_encode
+    return url_encode(text)
+
+# ============================================================================
+# Absolute URL Parsing
+# ============================================================================
+# Moved from std.nogc_sync_mut.http_client.types (lib-split stage 1 r2): URL
+# parsing belongs with URL handling (unit net), so net/http can parse a URL
+# without importing the http client. http_client/types re-exports these names.
+
+@allow(primitive_api) # reason: moved verbatim from http_client/types (lib-split stage 1 r2); port is a TCP port number, opaque a parse flag
+pub class UrlParts:
+    """A successfully parsed absolute URL.
+
+    `scheme` and `host` are lowercase-normalized. `port` is the *effective*
+    port: the explicit port when one was given, otherwise the scheme's default
+    port, or `0` when the scheme has no default port (`file:` and every
+    non-special scheme). `opaque` is true for schemes parsed without an
+    authority (`data:`, `about:`, `javascript:`, `mailto:`); for those, `host`
+    is always `""` and `path` holds the opaque remainder verbatim.
+    """
+    scheme: text
+    host: text
+    port: i64
+    path: text
+    query: text
+    fragment: text
+    opaque: bool
+
+@allow(primitive_api) # reason: moved verbatim from http_client/types (lib-split stage 1 r2); a TCP port number, 0 = no default
+pub fn url_default_port(scheme: text) -> i64:
+    """Default port for a special scheme, or 0 when it has none."""
+    if scheme == "http": return 80
+    if scheme == "ws": return 80
+    if scheme == "https": return 443
+    if scheme == "wss": return 443
+    if scheme == "ftp": return 21
+    0
+
+@allow(primitive_api) # reason: moved verbatim from http_client/types (lib-split stage 1 r2); scheme names are WHATWG URL text
+pub fn url_is_special(scheme: text) -> bool:
+    """WHATWG "special scheme" set -- the schemes that require an authority."""
+    (scheme == "http" or scheme == "https" or scheme == "ws"
+        or scheme == "wss" or scheme == "ftp" or scheme == "file")
+
+fn _url_is_alpha(c: text) -> bool:
+    (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+
+fn _url_is_digit(c: text) -> bool:
+    c >= "0" and c <= "9"
+
+fn _url_trim(raw: text) -> text:
+    var start = 0
+    var stop = raw.byte_len()
+    while start < stop:
+        val c = raw.substring(start, start + 1)
+        if c == " " or c == "\t" or c == "\n" or c == "\r":
+            start = start + 1
+        else:
+            break
+    while stop > start:
+        val c = raw.substring(stop - 1, stop)
+        if c == " " or c == "\t" or c == "\n" or c == "\r":
+            stop = stop - 1
+        else:
+            break
+    raw.substring(start, stop)
+
+fn _url_strip_tabs(raw: text) -> text:
+    """Remove tab/newline/CR anywhere in the input, per the WHATWG URL parser."""
+    var out = raw
+    if out.index_of("\t") >= 0:
+        out = out.split("\t").join("")
+    if out.index_of("\n") >= 0:
+        out = out.split("\n").join("")
+    if out.index_of("\r") >= 0:
+        out = out.split("\r").join("")
+    out
+
+fn _url_parse_port(s: text) -> i64:
+    """Parse a port. Returns -1 when `s` is not a valid 1..65535 port.
+
+    Port 0 is rejected deliberately: it is never connectable and would be
+    indistinguishable from the "no port" sentinel used by `UrlParts.port`.
+    """
+    if s.byte_len() == 0: return -1
+    if s.byte_len() > 5: return -1
+    var acc = 0
+    var i = 0
+    while i < s.byte_len():
+        val c = s.substring(i, i + 1)
+        val d = "0123456789".index_of(c)
+        if d < 0:
+            return -1
+        acc = acc * 10 + d
+        i = i + 1
+    if acc < 1 or acc > 65535:
+        return -1
+    acc
+
+fn _url_valid_host(host: text) -> bool:
+    """Reject the WHATWG forbidden-host code points."""
+    if host.byte_len() == 0:
+        return false
+    var i = 0
+    while i < host.byte_len():
+        val c = host.substring(i, i + 1)
+        if (c == " " or c == "\t" or c == "\n" or c == "\r" or c == "#"
+                or c == "/" or c == ":" or c == "?" or c == "@" or c == "["
+                or c == "]" or c == "^" or c == "<" or c == ">" or c == "|"
+                or c == "%" or c == "\\"):
+            return false
+        i = i + 1
+    true
+
+fn _url_valid_ipv4(text: text) -> bool:
+    val parts = text.split(".")
+    if parts.len() != 4:
+        return false
+    for part in parts:
+        if part.len() == 0 or part.len() > 3:
+            return false
+        var value = 0
+        for ch in part:
+            val digit = "0123456789".index_of(ch)
+            if digit < 0:
+                return false
+            value = value * 10 + digit
+        if value > 255:
+            return false
+    true
+
+fn _url_valid_ipv6(inner: text) -> bool:
+    if inner.len() == 0 or not inner.contains(":"):
+        return false
+    val compression = inner.index_of("::")
+    if compression >= 0 and compression != inner.last_index_of("::"):
+        return false
+    val before = if compression >= 0: inner.slice(0, compression) else: inner
+    val after = if compression >= 0: inner.slice(compression + 2, inner.byte_len()) else: ""
+    if before.ends_with(":") or after.starts_with(":"):
+        return false
+    var groups: [text] = []
+    if before != "":
+        for group in before.split(":"):
+            groups.push(group)
+    if after != "":
+        for group in after.split(":"):
+            groups.push(group)
+    var units = 0
+    var index = 0
+    while index < groups.len():
+        val group = groups[index]
+        if group.contains("."):
+            if index != groups.len() - 1 or not _url_valid_ipv4(group):
+                return false
+            units = units + 2
+        else:
+            if group.len() == 0 or group.len() > 4:
+                return false
+            for ch in group:
+                if not (_url_is_digit(ch) or
+                    (ch >= "a" and ch <= "f") or
+                    (ch >= "A" and ch <= "F")):
+                    return false
+            units = units + 1
+        index = index + 1
+    if compression >= 0:
+        return units < 8
+    units == 8
+
+pub fn parse_url(url: text) -> Option<UrlParts>:
+    """Parse an absolute URL, fail-closed.
+
+    Returns `None` for anything that is not an absolute URL. This parser never
+    guesses a scheme and never invents a host: a missing or malformed scheme, a
+    malformed authority, or a bad port all yield `None` rather than a
+    plausible-looking default. Callers making security decisions (origin
+    comparison, CORS, cookies) must treat `None` as "untrusted / opaque".
+    """
+    val trimmed = _url_strip_tabs(_url_trim(url))
+    if trimmed.byte_len() == 0:
+        return None
+
+    # --- scheme ---------------------------------------------------------
+    if not _url_is_alpha(trimmed.substring(0, 1)):
+        return None
+    var si = 0
+    while si < trimmed.byte_len():
+        val c = trimmed.substring(si, si + 1)
+        if c == ":":
+            break
+        if not (_url_is_alpha(c) or _url_is_digit(c) or c == "+" or c == "-" or c == "."):
+            return None
+        si = si + 1
+    if si >= trimmed.byte_len():
+        return None
+    val scheme = trimmed.substring(0, si).to_lower()
+    var rest = trimmed.substring(si + 1, trimmed.byte_len())
+    val special = url_is_special(scheme)
+
+    # --- fragment then query (both split before the authority) ----------
+    var fragment = ""
+    val frag_at = rest.index_of("#")
+    if frag_at >= 0:
+        fragment = rest.substring(frag_at + 1, rest.byte_len())
+        rest = rest.substring(0, frag_at)
+    var query = ""
+    val q_at = rest.index_of("?")
+    if q_at >= 0:
+        query = rest.substring(q_at + 1, rest.byte_len())
+        rest = rest.substring(0, q_at)
+
+    # --- opaque path (data:, about:, javascript:, mailto:) --------------
+    if not rest.starts_with("//"):
+        if special:
+            # A special scheme without "//" is malformed (e.g. "http:example.com").
+            return None
+        return Some(UrlParts(
+            scheme: scheme, host: "", port: 0, path: rest,
+            query: query, fragment: fragment, opaque: true))
+
+    val after = rest.substring(2, rest.byte_len())
+
+    # --- authority ------------------------------------------------------
+    var authority = after
+    var path = ""
+    val slash_at = after.index_of("/")
+    if slash_at >= 0:
+        authority = after.substring(0, slash_at)
+        path = after.substring(slash_at, after.byte_len())
+
+    # Everything up to the LAST "@" is userinfo, not the host. Splitting on the
+    # first "@" is the classic "http://evil.com@good.com" host-spoof.
+    val at_pos = authority.last_index_of("@")
+    if at_pos >= 0:
+        authority = authority.substring(at_pos + 1, authority.byte_len())
+
+    var host = ""
+    var port = 0
+    if authority.starts_with("["):
+        val close = authority.index_of("]")
+        if close < 0:
+            return None
+        val inner = authority.substring(1, close)
+        if not _url_valid_ipv6(inner):
+            return None
+        host = "[" + inner.to_lower() + "]"
+        val tail = authority.substring(close + 1, authority.byte_len())
+        if tail.byte_len() > 0:
+            if not tail.starts_with(":"):
+                return None
+            val ptxt = tail.substring(1, tail.byte_len())
+            if ptxt.byte_len() > 0:
+                val p = _url_parse_port(ptxt)
+                if p < 0:
+                    return None
+                port = p
+    else:
+        val colon = authority.index_of(":")
+        if colon >= 0:
+            host = authority.substring(0, colon).to_lower()
+            val ptxt = authority.substring(colon + 1, authority.byte_len())
+            if ptxt.byte_len() > 0:
+                val p = _url_parse_port(ptxt)
+                if p < 0:
+                    return None
+                port = p
+        else:
+            host = authority.to_lower()
+        if host.byte_len() == 0:
+            # "file://" legitimately has an empty host; nothing else may.
+            if scheme != "file":
+                return None
+        else:
+            if not _url_valid_host(host):
+                return None
+
+    if scheme == "file" and port != 0:
+        return None
+    if port == 0:
+        port = url_default_port(scheme)
+    if path.byte_len() == 0 and special:
+        path = "/"
+    Some(UrlParts(
+        scheme: scheme, host: host, port: port, path: path,
+        query: query, fragment: fragment, opaque: false))

@@ -1,0 +1,230 @@
+"""
+# Project & Time Vertical — projects, tasks, and billable time over the enterprise store
+
+Every write runs the FROZEN guarded sequence (foundation.spl):
+
+    session -> rbac -> domain validation -> idempotency -> effects in one UoW
+
+Storage model is insert-only + derive: task statuses and time entries are
+appended, never updated in place. Tenant isolation: the SESSION tenant is
+authority; payload tenant ids are never trusted.
+"""
+
+use std.nogc_sync_mut.enterprise_store.store.{
+    EnterpriseStore, store_migrate, store_rows, store_insert_row,
+    uow_begin, uow_commit
+}
+use std.nogc_sync_mut.enterprise_store.records.{
+    idempotency_seen, idempotency_result, idempotency_record,
+    outbox_append, audit_append
+}
+use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, Money,
+    CommandEnvelope, CommandResult,
+    accepted, denied, session_valid
+}
+
+# =============================================================================
+# Schema
+# =============================================================================
+
+fn proj_setup(store: EnterpriseStore) -> bool:
+    var ok = store_migrate(store, "proj_001_projects",
+        "CREATE TABLE IF NOT EXISTS proj_projects (id INTEGER PRIMARY KEY, tenant_id TEXT, project_id TEXT, name TEXT, budget_cents TEXT, currency TEXT, status TEXT)")
+    ok = ok and store_migrate(store, "proj_002_tasks",
+        "CREATE TABLE IF NOT EXISTS proj_tasks (id INTEGER PRIMARY KEY, tenant_id TEXT, task_id TEXT, project_id TEXT, title TEXT, est_hours TEXT)")
+    ok = ok and store_migrate(store, "proj_003_task_stages",
+        "CREATE TABLE IF NOT EXISTS proj_task_stages (id INTEGER PRIMARY KEY, tenant_id TEXT, task_id TEXT, status TEXT, detail TEXT)")
+    ok = ok and store_migrate(store, "proj_004_time_entries",
+        "CREATE TABLE IF NOT EXISTS proj_time_entries (id INTEGER PRIMARY KEY, tenant_id TEXT, entry_id TEXT, project_id TEXT, task_id TEXT, hours TEXT, rate_cents TEXT)")
+    ok
+
+# =============================================================================
+# RBAC — local 'project' role policy (does not mutate frozen foundation)
+# =============================================================================
+
+fn proj_role_allows(role: text, action: text) -> bool:
+    if role == "admin":
+        return true
+    if role == "project":
+        return (action == "proj.create" or action == "proj.task.add" or
+                action == "proj.task.transition" or action == "proj.time.log")
+    false
+
+fn task_transition_allowed(cur: text, nxt: text) -> bool:
+    (cur == "todo" and nxt == "in_progress") or (cur == "in_progress" and nxt == "done")
+
+# =============================================================================
+# Derived reads
+# =============================================================================
+
+fn proj_status(store: EnterpriseStore, tenant_id: text, project_id: text) -> text:
+    var status = ""
+    val rows = store_rows(store, "proj_projects", "id, tenant_id, project_id, name, budget_cents, currency, status")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "project_id") == project_id:
+            status = sqlite_row_get(row, "status")
+    status
+
+fn proj_task_status(store: EnterpriseStore, tenant_id: text, task_id: text) -> text:
+    var status = ""
+    val rows = store_rows(store, "proj_task_stages", "id, tenant_id, task_id, status, detail")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "task_id") == task_id:
+            status = sqlite_row_get(row, "status")
+    status
+
+fn proj_logged_hours(store: EnterpriseStore, tenant_id: text, project_id: text) -> i64:
+    var total: i64 = 0
+    val rows = store_rows(store, "proj_time_entries", "id, tenant_id, entry_id, project_id, task_id, hours, rate_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "project_id") == project_id:
+            total = total + int(sqlite_row_get(row, "hours"))
+    total
+
+fn proj_cost_cents(store: EnterpriseStore, tenant_id: text, project_id: text) -> i64:
+    var total: i64 = 0
+    val rows = store_rows(store, "proj_time_entries", "id, tenant_id, entry_id, project_id, task_id, hours, rate_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "project_id") == project_id:
+            val h = int(sqlite_row_get(row, "hours"))
+            val r = int(sqlite_row_get(row, "rate_cents"))
+            total = total + h * r
+    total
+
+struct ProjectSummary:
+    project_id: text
+    status: text
+    budget_cents: i64
+    cost_cents: i64
+    remaining_cents: i64
+    logged_hours: i64
+    over_budget: bool
+    currency: text
+
+fn proj_summary(store: EnterpriseStore, tenant_id: text, project_id: text) -> ProjectSummary:
+    var status = ""
+    var budget_cents: i64 = 0
+    var currency = ""
+    val rows = store_rows(store, "proj_projects", "id, tenant_id, project_id, name, budget_cents, currency, status")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "project_id") == project_id:
+            status = sqlite_row_get(row, "status")
+            budget_cents = int(sqlite_row_get(row, "budget_cents"))
+            currency = sqlite_row_get(row, "currency")
+    val cost = proj_cost_cents(store, tenant_id, project_id)
+    val hours = proj_logged_hours(store, tenant_id, project_id)
+    ProjectSummary(
+        project_id: project_id,
+        status: status,
+        budget_cents: budget_cents,
+        cost_cents: cost,
+        remaining_cents: budget_cents - cost,
+        logged_hours: hours,
+        over_budget: cost > budget_cents,
+        currency: currency
+    )
+
+# =============================================================================
+# Guarded commands
+# =============================================================================
+
+fn proj_create(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, project_id: text, name: text, budget: Money) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", project_id)
+    if not proj_role_allows(who.role, "proj.create"):
+        return denied("forbidden", project_id)
+    if project_id == "" or name == "" or budget.amount_cents < 0 or budget.currency == "":
+        return denied("invalid-record", project_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if not replayed and proj_status(store, tenant.tenant_id, project_id) != "":
+        return denied("invalid-record", project_id)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO proj_projects (tenant_id, project_id, name, budget_cents, currency, status) VALUES (?, ?, ?, ?, ?, ?)",
+        [tenant.tenant_id, project_id, name, "{budget.amount_cents}", budget.currency, "active"])
+    outbox_append(store, tenant.tenant_id, "proj.created", project_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "proj.create", project_id)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, project_id)
+    uow_commit(store)
+    accepted(project_id)
+
+fn proj_task_add(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, task_id: text, project_id: text, title: text, est_hours: i64) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", task_id)
+    if not proj_role_allows(who.role, "proj.task.add"):
+        return denied("forbidden", task_id)
+    if task_id == "" or project_id == "" or title == "" or est_hours < 0:
+        return denied("invalid-record", task_id)
+    if proj_status(store, tenant.tenant_id, project_id) == "":
+        return denied("not-found", project_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if not replayed and proj_task_status(store, tenant.tenant_id, task_id) != "":
+        return denied("invalid-record", task_id)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO proj_tasks (tenant_id, task_id, project_id, title, est_hours) VALUES (?, ?, ?, ?, ?)",
+        [tenant.tenant_id, task_id, project_id, title, "{est_hours}"])
+    store_insert_row(store,
+        "INSERT INTO proj_task_stages (tenant_id, task_id, status, detail) VALUES (?, ?, ?, ?)",
+        [tenant.tenant_id, task_id, "todo", title])
+    outbox_append(store, tenant.tenant_id, "proj.task.added", task_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "proj.task.add", task_id)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, task_id)
+    uow_commit(store)
+    accepted(task_id)
+
+fn proj_task_transition(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, task_id: text, target: text) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", task_id)
+    if not proj_role_allows(who.role, "proj.task.transition"):
+        return denied("forbidden", task_id)
+    val cur = proj_task_status(store, tenant.tenant_id, task_id)
+    if cur == "":
+        return denied("not-found", task_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if not replayed and not task_transition_allowed(cur, target):
+        return denied("invalid-transition", task_id)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO proj_task_stages (tenant_id, task_id, status, detail) VALUES (?, ?, ?, ?)",
+        [tenant.tenant_id, task_id, target, ""])
+    outbox_append(store, tenant.tenant_id, "proj.task." + target, task_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "proj.task.transition", task_id + ":" + target)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, task_id)
+    uow_commit(store)
+    accepted(task_id)
+
+fn proj_log_time(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, entry_id: text, project_id: text, task_id: text, hours: i64, rate_cents_per_hour: i64) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", entry_id)
+    if not proj_role_allows(who.role, "proj.time.log"):
+        return denied("forbidden", entry_id)
+    if entry_id == "" or project_id == "" or task_id == "" or hours <= 0 or rate_cents_per_hour < 0:
+        return denied("invalid-record", entry_id)
+    if proj_status(store, tenant.tenant_id, project_id) == "" or proj_task_status(store, tenant.tenant_id, task_id) == "":
+        return denied("not-found", task_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO proj_time_entries (tenant_id, entry_id, project_id, task_id, hours, rate_cents) VALUES (?, ?, ?, ?, ?, ?)",
+        [tenant.tenant_id, entry_id, project_id, task_id, "{hours}", "{rate_cents_per_hour}"])
+    outbox_append(store, tenant.tenant_id, "proj.time.logged", entry_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "proj.time.log", entry_id + ":{hours}")
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, entry_id)
+    uow_commit(store)
+    accepted(entry_id)
+
+export ProjectSummary
+export proj_setup, proj_role_allows
+export proj_create, proj_task_add, proj_task_transition, proj_log_time
+export proj_status, proj_task_status, proj_logged_hours, proj_cost_cents, proj_summary

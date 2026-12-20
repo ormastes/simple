@@ -1,0 +1,67 @@
+#!/bin/sh
+# Small real C objects. Wrappers inject partial output before a tool failure.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/runtime-inventory.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+contract=scripts/check/check-rt-c-contract-compile.shs
+duplicates=scripts/check/check-runtime-no-duplicate-rt-symbols.shs
+mkdir -p "$work/bin" "$work/src/runtime" "$work/src/lib" "$work/src/compiler/50.mir"
+export REAL_CC=$(command -v "${CC:-clang}") REAL_FIND=$(command -v find)
+export REAL_NM=$(command -v llvm-nm || command -v nm)
+cat > "$work/bin/cc" <<'EOF'
+#!/bin/sh
+exec "$REAL_CC" "$@"
+EOF
+cat > "$work/bin/find" <<'EOF'
+#!/bin/sh
+[ "${BAD_TOOL:-}" != empty ] || exit 0
+"$REAL_FIND" "$@" || exit 2
+[ "${BAD_TOOL:-}" != find ] || exit 9
+EOF
+cat > "$work/bin/llvm-nm" <<'EOF'
+#!/bin/sh
+if [ "${BAD_TOOL:-}" = nm ] && [ "${2##*/}" = b.o ]; then exit 9; fi
+exec "$REAL_NM" "$@"
+EOF
+chmod +x "$work/bin/"*
+export PATH="$work/bin:$PATH" CC="$work/bin/cc"
+count=0
+check() {
+    expected=$1; marker=$2; shift 2
+    rc=0
+    sh "$@" >"$work/log" 2>&1 || rc=$?
+    if [ "$rc" != "$expected" ] || ! grep -Fq "$marker" "$work/log"; then
+        tail -8 "$work/log" >&2
+        echo "Expected $expected ($marker), got $rc for $*" >&2
+        exit 1
+    fi
+    count=$((count + 1))
+}
+cp src/compiler/50.mir/text_extern_abi.spl "$work/src/compiler/50.mir/"
+: > "$work/src/runtime/runtime.c"
+printf 'extern fn rt_probe(n: i64) -> i64\n' > "$work/src/lib/a.spl"
+printf '#include <stdint.h>\nint64_t rt_probe(int64_t n) { return n; }\n' > "$work/src/runtime/a.c"
+printf 'long rt_second(void) { return 2; }\n' > "$work/src/runtime/b.c"
+BAD_TOOL=empty check 2 "nothing was checked" "$contract" --root "$work" --tu src/runtime/a.c
+BAD_TOOL=find check 2 "nothing was checked" "$contract" --root "$work" --tu src/runtime/a.c
+check 0 "rows=1 compile=PASS:1" "$contract" --root "$work" --tu src/runtime/a.c
+objects() {
+    check "$1" "$2" "$duplicates" --no-selftest --root "$work" --sources "$3"
+}
+BAD_TOOL=nm objects 2 "nothing was checked" "a b"
+objects 0 "2 symbol(s) checked across 2 object(s)" "a b"
+cp "$work/src/runtime/a.c" "$work/src/runtime/b.c"
+objects 1 "rt_probe(a.c,b.c)" "a b"
+printf 'long unrelated(void) { return 0; }\n' > "$work/src/runtime/b.c"
+printf '#include "missing_inventory_fixture_header.h"\n' > "$work/src/runtime/sdk.c"
+BAD_TOOL=find objects 2 "nothing was checked" "a b sdk"
+objects 2 "nothing was checked" "b runtime"
+mkdir -p "$work/src/compiler/70.backend/backend"
+registry=$work/src/compiler/70.backend/backend/runtime_compiler.spl
+printf 'pub fn runtime_core_c_sources_v1() -> [text]:\n    ["a", "b"]\n' > "$registry"
+check 0 "1 symbol(s) checked across 2 object(s)" "$duplicates" --no-selftest --root "$work"
+printf 'pub fn runtime_core_c_sources_v1() -> [text]:\n    ["a", "b",\n' > "$registry"
+check 2 "nothing was checked" "$duplicates" --no-selftest --root "$work"
+echo "PASS — $count runtime inventory cases checked"

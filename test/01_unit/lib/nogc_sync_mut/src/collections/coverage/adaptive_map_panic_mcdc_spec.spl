@@ -1,0 +1,91 @@
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_map.spl 95%
+"""
+## Purpose and audience
+AdaptiveMap stops with a named panic instead of continuing in a state it cannot
+explain: an unknown algorithm name, a hash request the profile forbids, an embedded
+workload that does not belong to the container, an ordered pin over keys with no native
+order, and an inconsistent fallback iteration order. This spec drives each panic through
+the expect-panic matcher and checks its message. Readers are collection authors who
+add or reword an invariant check.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_map_panic_mcdc_spec.spl
+## Compatibility and limitations
+Needs a runner whose interpreter lane has the panic catch boundary; natively compiled
+specs have none and would exit on the first panic.
+## Verification guidance and troubleshooting
+A RED case names the fragment it expected and the panic it got; an example that
+completes normally means the invariant check was removed or its condition changed.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Adaptive map invariants
+
+use std.spec.*
+use std.spec.{expect_panic_with}
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.src.collections.ordered_map.OrderedMapEntry
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetAttribute, AdaptiveSetProfile}
+
+fn small() -> AdaptiveSetProfile:
+    AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: true)
+
+fn no_hash() -> AdaptiveSetProfile:
+    AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: false)
+
+describe "Adaptive map invariant panics":
+    it "refuses an unknown algorithm name":
+        # @req REQ-PSC-001
+        step("Attribute a map with a name that is not auto, linear, hash or ordered")
+        val map: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(small())
+        step("Verify the panic names the algorithm")
+        # @capture(exec): panic message
+        val message = expect_panic_with(fn(): AdaptiveMap.attributed(map, "btree"), "unknown collection algorithm")
+        expect(message).to_contain("btree")
+
+    it "refuses a hash request when the profile forbids hashing":
+        # @req REQ-PSC-001
+        step("Pin hash on a no-hash map, and move a hash-pinned map to a no-hash profile")
+        var denied: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(no_hash())
+        var pinned: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(small())
+        pinned.set_attribute(AdaptiveSetAttribute.Hash)
+        step("Verify both panics")
+        # @capture(exec): panic messages
+        expect(expect_panic_with(fn(): denied.set_attribute(AdaptiveSetAttribute.Hash), "hash collection algorithm is unavailable")).to_contain("hash collection algorithm is unavailable")
+        expect(expect_panic_with(fn(): pinned.set_profile(no_hash()), "hash collection algorithm is unavailable")).to_contain("hash collection algorithm is unavailable")
+
+    it "refuses an embedded workload that does not match the container":
+        # @req REQ-PSC-004
+        step("Embed a single-sample workload whose hits do not equal lookups minus misses")
+        val map: AdaptiveMap<i64, i64> = AdaptiveMap.with_site_and_target(small(), "ast://am#1", "t")
+        step("Verify the panic")
+        # @capture(exec): panic message
+        expect(expect_panic_with(fn(): AdaptiveMap.attributed_with_prior_at_site(map, "auto", "ast://am#1", "t", 1, 1, 10, 5, 0, -1, -1),
+            "does not match container site and target")).to_contain("does not match")
+
+    it "refuses an inconsistent fallback iteration order":
+        # @req REQ-PSC-002
+        step("Give a map a fallback order longer than its size, then replace a key the order does not hold")
+        var long_order: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(small())
+        long_order.fallback_order_entries = [OrderedMapEntry(key: 1, value: 1)]
+        var stale: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(small())
+        stale.put(1, 1)
+        stale.fallback_order_entries = [OrderedMapEntry(key: 99, value: 0)]
+        step("Verify keys, entries and the replacement each panic")
+        # @capture(exec): panic messages
+        expect(expect_panic_with(fn(): long_order.keys(), "fallback iteration order is inconsistent")).to_contain("fallback iteration order is inconsistent")
+        expect(expect_panic_with(fn(): long_order.entries(), "fallback iteration order is inconsistent")).to_contain("fallback iteration order is inconsistent")
+        expect(expect_panic_with(fn(): stale.put(1, 5), "fallback iteration order is inconsistent")).to_contain("fallback iteration order is inconsistent")
+
+    it "refuses ordered storage for keys with no native order when ordered is pinned":
+        # @req REQ-PSC-002
+        step("Pin ordered over a map holding arrays, and put an array into an ordered pin")
+        var holding: AdaptiveMap<[i64], i64> = AdaptiveMap.with_profile(small())
+        holding.put([1], 1)
+        var ordered: AdaptiveMap<[i64], i64> = AdaptiveMap.with_profile(small())
+        ordered.set_attribute(AdaptiveSetAttribute.Ordered)
+        step("Verify both panics")
+        # @capture(exec): panic messages
+        expect(expect_panic_with(fn(): holding.set_attribute(AdaptiveSetAttribute.Ordered), "no supported native order")).to_contain("no supported native order")
+        expect(expect_panic_with(fn(): ordered.put([2], 2), "no supported native order")).to_contain("no supported native order")
+        expect(expect_panic_with(fn(): ordered.get([2]), "no supported native order")).to_contain("no supported native order")

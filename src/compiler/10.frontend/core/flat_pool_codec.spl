@@ -1,0 +1,1044 @@
+# Flat AST pool codec — shared encode/decode primitives.
+#
+# The core parser's AST is held in ~154 module-level flat POOLS (arrays of
+# i64/text and arrays-of-arrays of those) spread across four files:
+#   core/_Ast/decl_nodes.spl, core/_AstExpr/nodes.spl,
+#   core/ast_stmt.spl, core/types.spl
+# Every cross-reference between nodes is an integer INDEX into a sibling pool,
+# and the pools are reset per file, so one module's pools are a complete,
+# self-contained description of its parse. That is what makes a per-module
+# front-end cache possible at all: a cache hit restores the pools verbatim and
+# then runs the existing bridge (flat_ast_to_module) to rebuild the identical
+# ParserModule. See doc/08_tracking/bug/native_build_frontend_not_incremental_2026-08-21.md
+#
+# Measured 2026-08-21: parse_module_body + the desugar passes are 96-99% of
+# per-file front-end cost and the bridge is only 1-4%, so skipping the former
+# and keeping the latter is worth ~25x on parse.
+#
+# This file holds ONLY the format primitives. The per-file dump/restore
+# functions must live beside their pools (a pool var is module-private; even
+# reset_all_pools only resets types.spl's own 49). Completeness is enforced
+# mechanically by scripts/check/check-flat-ast-codec-complete.shs, which
+# derives the pool list from the four source files and fails when one is not
+# both encoded and decoded — an omitted pool is a SILENT MISCOMPILE, not a
+# loud failure, so it must never rely on review.
+#
+# FORMAT (version 4), line-oriented and self-delimiting:
+# Version 4 combines named-type argument and function annotation pools and
+# preserves the List import flag; older snapshots must be reparsed.
+# Version 2 includes declaration assembly placement and rejects malformed
+# frontend-cache frames. Old FPC files remain preserved but are cache misses.
+#   every scalar occupies one line; a list emits its length, then its elements.
+#   text is escaped (\\ -> \\\\, \n -> \\n) so a value can never split a line.
+# Escaping rather than byte-length prefixes is deliberate: Simple's len() is not
+# guaranteed to agree with byte offsets for non-ASCII, and source files do carry
+# UTF-8 in literals and comments, so an offset-based frame would corrupt them.
+
+use std.common.encoding.utf8.{text_byte_len}
+use std.io_runtime.{env_get_opt}
+
+# The item7 development branch also used v4 for named type arguments; those
+# unadmitted snapshots are incompatible with release's v4 described below.
+# v3 (2026-10-09): the type pools gained `function_param_tags` /
+# `function_ret_tags` (interned `fn(..) -> R` annotation shapes). A v2 blob
+# restored into a v3 reader would leave TYPE_FUNCTION_BASE tags in the AST
+# with an empty registry, so the version bump invalidates every older cache.
+# v6 (2026-10-11): the type pools gained the imported generic instance
+# registry (`named_generic_instance_{args,bases,ids}`) and the parser state
+# gained `par_imported_type_names`; an older blob would leave its instance
+# tags with an empty registry. v4 is release's (explicit call type-argument
+# pools). v5 is skipped on purpose: development builds of this lane wrote the
+# registry layout under BOTH the v4 and the v5 label before this change, so
+# neither label may be trusted for it -- purge dev caches from that lineage
+# (build/**/shared_parse*, .simple/cache) rather than rely on the label.
+# v7 combines imported generic instances with adaptive named arguments/layout
+# owners and the List import parser flag. Neither branch's older layout matches.
+# v9 (2026-10-24): the decl family gained the macro fact pools (macro_def_*,
+# macro_use_*) appended after its sorted block; an older reader would misalign
+# every later family on a new blob, so the label must change.
+# v10 (2026-10-24): macro_def_params entries carry `=const` for CTFE params;
+# a v9 blob would restore params without it (different macro effects).
+# v12: per-field visibility pool (decl_field_visibility) added after decl_field_bits.
+# v11 (release_phase3 merge): combines v10 with release_phase3's lock-level
+# metadata pools (its own "v9-lock-level" label). Neither older layout matches.
+# v13: the type family gained the canonical unit-declaration pools
+# (unit_decl_alias_ofs/names/roles/short_symbols/underlying_type_tags) in their
+# sorted slot between union_type_members and weak_inner_tags; an older reader
+# would misalign every later family on a new blob, so the label must change.
+# v14: UNSAFE_ANNOTATIONS entries are keyed "decl_idx|caps|reason" (was
+# "decl_name|reason|caps"); a v13 blob would restore name-keyed entries that
+# the decl-index lookup silently misses, so the label must change.
+# v16: per-field fixed array size pool (decl_field_array_sizes) added after
+# decl_field_visibility; an older reader would misalign every later decl pool.
+# Combined schema: named-aspect payload plus declaration-intent observations.
+# Neither predecessor header describes this layout; old caches must reparse.
+# Rows now bind original raw declaration IDs and their source snapshot identity.
+# v19 adds parser-owned domain/child roles in the declaration pool family.
+# v20: ParserState.par_warnings_file_start scalar added after par_warnings in the
+# parser-state block; a v19 blob would read its next pool count into that slot.
+pub val FLAT_POOL_CODEC_VERSION: text = "spl-flatpool-v20-parser-warnings-file-start-v1"
+
+# Generated HIR records currently top out well below this representation
+# reservation. Container entries and text are charged separately by next_len
+# and next, so this is the fixed record/enum shell allowance only.
+val FLAT_POOL_BOUNDED_NODE_BYTES: i64 = 4096
+
+# --- escaping ---------------------------------------------------------------
+
+pub fn flat_pool_escape(value: text) -> text:
+    if not value.contains("\\") and not value.contains("\n"):
+        return value
+    value.replace("\\", "\\\\").replace("\n", "\\n")
+
+# Decode is on the cache-hit path and also accepts untrusted canonical HIR
+# fields. Keep the no-backslash zero-allocation return, then decode in one
+# append-only pass. Unknown and trailing escapes retain the legacy result;
+# canonical readers reject them by re-escaping in decode_text.
+pub fn flat_pool_unescape(value: text) -> text:
+    if not value.contains("\\"):
+        return value
+    var parts: [text] = []
+    var escaped = false
+    for character in value:
+        if escaped:
+            if character == "n":
+                parts.push("\n")
+            elif character == "\\":
+                parts.push("\\")
+            else:
+                parts.push("\\")
+                parts.push(character)
+            escaped = false
+        elif character == "\\":
+            escaped = true
+        else:
+            parts.push(character)
+    if escaped:
+        parts.push("\\")
+    parts.join("")
+
+# --- cursor over a line-split blob ------------------------------------------
+#
+# Decode reads through a pre-split line array with a caller-held cursor, so a
+# malformed or truncated blob runs off the end and is detected by the caller's
+# bounds check instead of silently yielding short pools.
+
+pub class FlatPoolReader:
+    var lines: [text]
+    var pos: i64
+    var ok: bool
+    # `new` remains the trusted/legacy cursor. `new_bounded` enables the
+    # additive strict parser and its conservative pre-allocation ledger.
+    var bounded: bool
+    var canonical: bool
+    var failure_kind: text
+    var failure_detail: text
+    var max_allocation_bytes: i64
+    var max_nodes: i64
+    var max_depth: i64
+    var max_work_units: i64
+    var live_reserved_bytes: i64
+    var entered_nodes: i64
+    var current_depth: i64
+    var maximum_depth: i64
+    var charged_work_units: i64
+    var audit_events: i64
+    # Token mode (packed .spab restore, flat_pool_packed_v1.spl): the same
+    # cursor API over typed tokens decoded straight from the packed sections --
+    # integers are never formatted or re-parsed. kinds: 0 integer, 1 text
+    # (texts are carried ESCAPED, so every existing decoder's unescape stays
+    # correct; escape/unescape return their input unchanged for plain text).
+    var tok_mode: bool = false
+    var tok_kinds: [i64] = []
+    var tok_ints: [i64] = []
+    var tok_texts: [text] = []
+    var tok_int_pos: i64 = 0
+    var tok_text_pos: i64 = 0
+
+    pub static fn new(blob: text) -> FlatPoolReader:
+        FlatPoolReader(lines: blob.split("\n"), pos: 0, ok: true,
+            bounded: false, canonical: false, failure_kind: "", failure_detail: "",
+            max_allocation_bytes: 0, max_nodes: 0, max_depth: 0,
+            max_work_units: 0, live_reserved_bytes: 0, entered_nodes: 0,
+            current_depth: 0, maximum_depth: 0, charged_work_units: 0,
+            audit_events: 0)
+
+    # Frontend cache bytes are produced by our canonical integer encoders.
+    # Reject malformed frames without changing the legacy trusted cursor.
+    pub static fn new_canonical(blob: text) -> FlatPoolReader:
+        # workaround: phase2_subsystem_helper_mir_failures_2026-10-05
+        # Current native producer loses the class receiver for the sibling
+        # factory call. Direct construction preserves the same cursor owner.
+        var reader: FlatPoolReader = FlatPoolReader(lines: blob.split("\n"), pos: 0, ok: true,
+            bounded: false, canonical: true, failure_kind: "", failure_detail: "",
+            max_allocation_bytes: 0, max_nodes: 0, max_depth: 0,
+            max_work_units: 0, live_reserved_bytes: 0, entered_nodes: 0,
+            current_depth: 0, maximum_depth: 0, charged_work_units: 0,
+            audit_events: 0)
+        if not blob.ends_with("\n"):
+            reader.reject_malformed("missing_final_newline")
+        reader
+
+    # Token-mode cursor (see the tok_* fields). Canonical: no trailing data.
+    pub static fn from_tokens(kinds: [i64], ints: [i64], texts: [text]) -> FlatPoolReader:
+        var reader: FlatPoolReader = FlatPoolReader(lines: [], pos: 0, ok: true,
+            bounded: false, canonical: true, failure_kind: "", failure_detail: "",
+            max_allocation_bytes: 0, max_nodes: 0, max_depth: 0,
+            max_work_units: 0, live_reserved_bytes: 0, entered_nodes: 0,
+            current_depth: 0, maximum_depth: 0, charged_work_units: 0,
+            audit_events: 0)
+        reader.tok_mode = true
+        reader.tok_kinds = kinds
+        reader.tok_ints = ints
+        reader.tok_texts = texts
+        reader
+
+    me finish_canonical_frame() -> bool:
+        if not self.ok:
+            return false
+        if self.tok_mode:
+            if self.pos == self.tok_kinds.len():
+                return true
+            self.reject_malformed("trailing_data")
+            return false
+        # split implementations may retain the final newline's empty field.
+        if self.pos == self.lines.len():
+            return true
+        if self.pos == self.lines.len() - 1 and self.lines[self.pos] == "":
+            return true
+        self.reject_malformed("trailing_data")
+        false
+
+    # The explicit limits are primitives so this common codec stays below HIR
+    # and can be used by generated decoders without a reverse import.
+    pub static fn new_bounded(blob: text, max_input_bytes: i64,
+                              max_allocation_bytes: i64, max_nodes: i64,
+                              max_depth: i64,
+                              max_work_units: i64) -> FlatPoolReader:
+        var reader = FlatPoolReader(lines: [], pos: 0, ok: true,
+            bounded: true, canonical: true, failure_kind: "", failure_detail: "",
+            max_allocation_bytes: max_allocation_bytes, max_nodes: max_nodes,
+            max_depth: max_depth, max_work_units: max_work_units,
+            live_reserved_bytes: 0, entered_nodes: 0, current_depth: 0,
+            maximum_depth: 0, charged_work_units: 0, audit_events: 0)
+        # Simple requires parentheses around a boolean continued across lines.
+        if (max_input_bytes < 0 or max_allocation_bytes < 0 or max_nodes < 0 or
+                max_depth < 0 or max_work_units < 0):
+            reader.reject_bounds("invalid_limits")
+            return reader
+        val input_bytes = text_byte_len(blob)
+        if input_bytes > max_input_bytes:
+            reader.reject_bounds("input_bytes")
+            return reader
+        if input_bytes > max_allocation_bytes:
+            reader.reject_bounds("allocation_bytes")
+            return reader
+        # Charge the newline scan and the split pass before either begins, then
+        # reserve the retained input plus split-line representation before
+        # `split` can allocate anything.
+        if input_bytes > max_work_units / 2:
+            reader.reject_bounds("work_units")
+            return reader
+        if not reader.charge_work(input_bytes * 2):
+            return reader
+        var line_count: i64 = 1
+        for character in blob:
+            if character == "\n":
+                line_count = line_count + 1
+        if line_count > (max_allocation_bytes - input_bytes) / 64:
+            reader.reject_bounds("line_index_allocation")
+            return reader
+        if not reader.reserve(input_bytes + line_count * 64):
+            return reader
+        reader.lines = blob.split("\n")
+        reader
+
+    pub me reject_malformed(detail: text):
+        if self.ok:
+            self.failure_kind = "malformed"
+            self.failure_detail = detail
+        self.ok = false
+
+    pub me reject_bounds(detail: text):
+        if self.ok:
+            self.failure_kind = "bounds"
+            self.failure_detail = detail
+        self.ok = false
+
+    pub me charge_work(amount: i64) -> bool:
+        if not self.ok:
+            return false
+        if not self.bounded:
+            return true
+        self.audit_events = self.audit_events + 1
+        if amount < 0 or self.charged_work_units > self.max_work_units - amount:
+            self.reject_bounds("work_units")
+            return false
+        self.charged_work_units = self.charged_work_units + amount
+        true
+
+    pub me reserve(amount: i64) -> bool:
+        if not self.ok:
+            return false
+        if not self.bounded:
+            return true
+        self.audit_events = self.audit_events + 1
+        if amount < 0 or self.live_reserved_bytes > self.max_allocation_bytes - amount:
+            self.reject_bounds("allocation_bytes")
+            return false
+        self.live_reserved_bytes = self.live_reserved_bytes + amount
+        true
+
+    pub me enter_node() -> bool:
+        if not self.bounded:
+            return self.ok
+        if not self.charge_work(1):
+            return false
+        self.audit_events = self.audit_events + 1
+        if self.entered_nodes >= self.max_nodes:
+            self.reject_bounds("nodes")
+            return false
+        if self.current_depth >= self.max_depth:
+            self.reject_bounds("depth")
+            return false
+        if not self.reserve(FLAT_POOL_BOUNDED_NODE_BYTES):
+            return false
+        self.entered_nodes = self.entered_nodes + 1
+        self.current_depth = self.current_depth + 1
+        if self.current_depth > self.maximum_depth:
+            self.maximum_depth = self.current_depth
+        true
+
+    pub me leave_node():
+        if self.bounded and self.current_depth > 0:
+            self.current_depth = self.current_depth - 1
+
+    me next() -> text:
+        if not self.ok:
+            return ""
+        if self.tok_mode:
+            if self.pos >= self.tok_kinds.len():
+                self.reject_malformed("truncated")
+                return ""
+            val kind = self.tok_kinds[self.pos]
+            self.pos = self.pos + 1
+            if kind == 1:
+                val t = self.tok_texts[self.tok_text_pos]
+                self.tok_text_pos = self.tok_text_pos + 1
+                return t
+            val v = self.tok_ints[self.tok_int_pos]
+            self.tok_int_pos = self.tok_int_pos + 1
+            return "{v}"
+        if self.bounded and not self.charge_work(1):
+            return ""
+        if self.pos >= self.lines.len():
+            self.reject_malformed("truncated")
+            return ""
+        val line = self.lines[self.pos]
+        self.pos = self.pos + 1
+        line
+
+    me decode_nullable_i64(raw: text) -> i64?:
+        if raw == "N":
+            return None
+        if self.bounded:
+            val byte_count = text_byte_len(raw)
+            if byte_count > 20:
+                self.reject_bounds("integer")
+                return None
+            if not self.charge_work(byte_count):
+                return None
+        val value = flat_pool_parse_i64(raw)
+        if not self.bounded or raw == "{value}":
+            return value
+        self.reject_malformed("integer")
+        None
+
+    me decode_nullable_bool(raw: text) -> bool?:
+        if raw == "N":
+            return None
+        if not self.bounded:
+            return raw == "1"
+        if not self.charge_work(text_byte_len(raw)):
+            return None
+        if raw == "0":
+            return false
+        if raw == "1":
+            return true
+        self.reject_malformed("boolean")
+        None
+
+    # Decode one HIR text scalar. Legacy readers retain permissive historical
+    # unescaping. Canonical readers accept only the two producer escape forms,
+    # charge both validation and decode scans, and reserve the append arena plus
+    # joined output before either can be materialized.
+    # nil is the wire nil `\N` (a lowered module's `text` field can be nil) or
+    # a rejected read; `self.ok` tells the two apart.
+    me decode_text(raw: text) -> text?:
+        if raw == "\\N":
+            return None
+        if not self.bounded:
+            return flat_pool_unescape(raw)
+        val byte_count = text_byte_len(raw)
+        # Validation is one pass. The append-only decoder performs one
+        # no-backslash probe and one decode pass, for three linear scans total.
+        if byte_count > (self.max_work_units - self.charged_work_units) / 3:
+            self.reject_bounds("work_units")
+            return None
+        if not self.charge_work(byte_count * 3):
+            return None
+        var escaped = false
+        var has_escape = false
+        for character in raw:
+            if escaped:
+                if character != "n" and character != "\\":
+                    self.reject_malformed("text_escape")
+                    return None
+                escaped = false
+            elif character == "\\":
+                escaped = true
+                has_escape = true
+        if escaped:
+            self.reject_malformed("text_escape")
+            return None
+        if not has_escape:
+            return raw
+        # At most one fragment per input byte plus the final decoded bytes.
+        # Check multiplication before reserving the representation envelope.
+        if byte_count > (self.max_allocation_bytes - 64) / 34:
+            self.reject_bounds("text_decode_allocation")
+            return None
+        if not self.reserve(byte_count * 34 + 64):
+            return None
+        flat_pool_unescape(raw)
+
+    # A record field declared `text` cannot carry the wire nil: reject it as
+    # malformed. Like `next()`, a rejected read yields "" with `self.ok` false,
+    # so callers check `ok` once after the record.
+    me decode_required_text(raw: text) -> text:
+        if val decoded = self.decode_text(raw):
+            return decoded
+        if self.ok:
+            self.reject_malformed("nil_in_required_text")
+        ""
+
+    # Preflight the temporary UTF-8 images used by canonical adjacent text-key
+    # comparison. The ordering helper performs the allocation only after this
+    # conservative ledger charge succeeds.
+    me account_text_key_compare(left: text, right: text) -> bool:
+        if not self.bounded:
+            return self.ok
+        if left == nil or right == nil:
+            return self.charge_work(1)
+        val left_bytes = text_byte_len(left)
+        val right_bytes = text_byte_len(right)
+        if left_bytes > self.max_allocation_bytes - right_bytes:
+            self.reject_bounds("text_key_compare_allocation")
+            return false
+        val total_bytes = left_bytes + right_bytes
+        if total_bytes > (self.max_allocation_bytes - 128) / 4:
+            self.reject_bounds("text_key_compare_allocation")
+            return false
+        if total_bytes > (self.max_work_units - self.charged_work_units - 1) / 3:
+            self.reject_bounds("work_units")
+            return false
+        self.reserve(total_bytes * 4 + 128) and
+            self.charge_work(total_bytes * 3 + 1)
+
+    me next_i64() -> i64:
+        if self.tok_mode:
+            if not self.ok:
+                return 0
+            if self.pos >= self.tok_kinds.len() or self.tok_kinds[self.pos] != 0:
+                self.reject_malformed("integer")
+                return 0
+            self.pos = self.pos + 1
+            val v = self.tok_ints[self.tok_int_pos]
+            self.tok_int_pos = self.tok_int_pos + 1
+            return v
+        val raw = self.next()
+        if not self.ok:
+            return 0
+        if self.bounded:
+            val byte_count = text_byte_len(raw)
+            if byte_count > 20:
+                self.reject_bounds("integer")
+                return 0
+            if not self.charge_work(byte_count):
+                return 0
+        val value = flat_pool_parse_i64(raw)
+        if (self.bounded or self.canonical) and raw != "{value}":
+            self.reject_malformed("integer")
+            return 0
+        value
+
+    # A length header that is negative, or larger than what is left in the
+    # blob, means the entry is corrupt. Catching it HERE (rather than looping
+    # on it) is what keeps a truncated cache file a miss instead of a hang.
+    me next_len() -> i64:
+        if not self.bounded:
+            val n = self.next_i64()
+            if not self.ok:
+                return 0
+            val remaining = if self.tok_mode: self.tok_kinds.len() - self.pos else: self.lines.len() - self.pos
+            if (n < 0) or (n > remaining):
+                self.ok = false
+                return 0
+            return n
+        val raw = self.next()
+        if not self.ok:
+            return 0
+        if text_byte_len(raw) > 20:
+            self.reject_bounds("container_count")
+            return 0
+        if not self.charge_work(text_byte_len(raw)):
+            return 0
+        val n = flat_pool_parse_i64(raw)
+        if raw != "{n}":
+            self.reject_malformed("container_count")
+            return 0
+        if n < 0:
+            self.reject_malformed("negative_container_count")
+            return 0
+        if n > self.max_nodes:
+            self.reject_bounds("container_count")
+            return 0
+        if n > self.lines.len() - self.pos:
+            self.reject_malformed("truncated_container")
+            return 0
+        if not self.charge_work(n):
+            return 0
+        if n > (self.max_allocation_bytes - 16) / 32:
+            self.reject_bounds("container_allocation")
+            return 0
+        if not self.reserve(n * 32 + 16):
+            return 0
+        n
+
+pub fn flat_pool_parse_i64(raw: text) -> i64:
+    # text.to_i64() parses the whole numeric string, sign included. An earlier
+    # hand-rolled digit loop here used `ch.to_i64() - 48` on a one-char slice,
+    # which is wrong precisely BECAUSE to_i64() parses rather than returning a
+    # character code: "5".to_i64() is 5, not 53, so every value decoded to a
+    # negative near -48. The round-trip spec caught it on the first run.
+    if raw == "":
+        return 0
+    raw.to_i64()
+
+# --- encoders ---------------------------------------------------------------
+
+# One runtime builder owns the output buffer even for nested pools. The old
+# parts-array encoders registered one temporary string per element and called
+# rt_string_join at every nesting level. A Stage-2 cache miss reached the
+# legal RSS cap while serializing a small module's type pools. Appending into
+# one buffer keeps encoder working memory proportional to the final blob.
+@unsafe(reason: "bounded flat-pool cache serialization through the runtime string builder", capabilities: [ffi])
+extern fn rt_string_builder_new() -> i64
+@unsafe(reason: "bounded flat-pool cache serialization through the runtime string builder", capabilities: [ffi])
+extern fn rt_string_builder_push(handle: i64, value: text) -> i64
+@unsafe(reason: "bounded flat-pool cache serialization through the runtime string builder", capabilities: [ffi])
+extern fn rt_string_builder_finish(handle: i64) -> text
+@unsafe(reason: "inspect rejected append input without dereferencing an unvalidated string", capabilities: [ffi])
+extern fn rt_string_len(value: text) -> i64
+
+# Capture-time sanitize mode (armed only around the parse-cache capture dump):
+# a text handle that dangles across a transient scope must refuse the cache
+# store (blob discarded -> treated as a miss), never abort the compiler.
+# Non-capture encodes (roundtrip selfcheck, artifact pools) stay loud.
+var _flat_pool_sanitize_capture: bool = false
+var _flat_pool_capture_poisoned: bool = false
+
+# Packed-blob type trace (flat_pool_packed_v1.spl). While armed, every public
+# pool encoder records its shape tag in emission order, so the packed encoder
+# can type each line of the canonical blob without re-deriving the pool list.
+var _flat_pool_type_trace: [i64] = []
+var _flat_pool_type_trace_armed: bool = false
+var _flat_pool_type_trace_family: i64 = 0
+var _flat_pool_type_trace_clear_next: bool = false
+
+pub fn flat_pool_type_trace_arm_v1() -> ():
+    _flat_pool_type_trace = []
+    _flat_pool_type_trace_family = 0
+    _flat_pool_type_trace_clear_next = false
+    _flat_pool_type_trace_armed = true
+
+pub fn flat_pool_type_trace_take_v1() -> [i64]:
+    val trace = _flat_pool_type_trace
+    _flat_pool_type_trace = []
+    _flat_pool_type_trace_armed = false
+    trace
+
+# Pool family of the pools encoded next (1 decl, 2 expr, 3 stmt, 4 type,
+# 5 parser state, 6 extend, 7 pending); recorded as family * 16 + shape tag.
+pub fn flat_pool_type_trace_family_v1(family: i64) -> ():
+    _flat_pool_type_trace_family = family
+
+# The NEXT encoded pool is process-local state (packed_binary_ast_v1.md §1
+# CLEAR): it stays in the line blob but never enters the packed blob.
+pub fn flat_pool_type_trace_clear_next_v1() -> ():
+    _flat_pool_type_trace_clear_next = true
+
+fn _flat_pool_trace(tag: i64) -> ():
+    # The CLEAR flag is consumed by the very next pool even when unarmed: an
+    # unarmed dump (e.g. the packed-restore line render) otherwise leaks the
+    # last flag into the next armed dump, marking its first pool CLEAR and
+    # shifting every section id after a cache hit.
+    val clear = if _flat_pool_type_trace_clear_next: 1024 else: 0
+    _flat_pool_type_trace_clear_next = false
+    if _flat_pool_type_trace_armed:
+        _flat_pool_type_trace.push(clear + _flat_pool_type_trace_family * 16 + tag)
+
+pub fn flat_pool_capture_sanitize_arm_v1() -> ():
+    _flat_pool_sanitize_capture = true
+    _flat_pool_capture_poisoned = false
+
+pub fn flat_pool_capture_sanitize_disarm_v1() -> ():
+    _flat_pool_sanitize_capture = false
+
+pub fn flat_pool_capture_poisoned_v1() -> bool:
+    _flat_pool_capture_poisoned
+
+# Text-handle validation without serialization. A parse-cache HIT used to run
+# a full capture encode (every i64 formatted and appended into a discarded
+# buffer, ~13% of warm parse samples) only to learn whether any TEXT handle
+# dangles. Only text appends can poison a capture, so validation mode checks
+# each text handle and skips every non-text encoder. Same poisoned flag and
+# same refusal semantics as the sanitize capture.
+var _flat_pool_validate_only: bool = false
+
+pub fn flat_pool_validate_texts_arm_v1() -> ():
+    _flat_pool_validate_only = true
+    _flat_pool_sanitize_capture = true
+    _flat_pool_capture_poisoned = false
+
+pub fn flat_pool_validate_texts_disarm_v1() -> ():
+    _flat_pool_validate_only = false
+    _flat_pool_sanitize_capture = false
+
+var _flat_pool_pooldbg_memo: i64 = -1
+fn flat_pool_pooldbg() -> bool:
+    if _flat_pool_pooldbg_memo < 0:
+        _flat_pool_pooldbg_memo = if (env_get_opt("SIMPLE_POOLDBG") ?? "") == "1": 1 else: 0
+    _flat_pool_pooldbg_memo == 1
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in flat_pool_validate_text", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn flat_pool_validate_text(value: text, item: i64) -> ():
+    val length =
+        unsafe(capabilities: [ffi]):
+            rt_string_len(value)
+    if length < 0 and not _flat_pool_capture_poisoned:
+        _flat_pool_capture_poisoned = true
+        print("[flat-pool] capture refused: invalid text handle site=text.value item={item} input_length={length}; cache store skipped")
+
+# Bug stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22: a pool text
+# whose owner scope ended is a dangling handle (rt_string_len == -1). The
+# encoder used to hand it to flat_pool_escape BEFORE the append check, so the
+# escape read the freed bytes first. Every text element is now checked by
+# handle (O(1), no byte read) before any read of its contents.
+var _flat_pool_invalid_texts_skipped: i64 = 0
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in flat_pool_text_handle_valid_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn flat_pool_text_handle_valid_v1(value: text) -> bool:
+    val length =
+        unsafe(capabilities: [ffi]):
+            rt_string_len(value)
+    length >= 0
+
+pub fn flat_pool_invalid_texts_skipped_v1() -> i64:
+    _flat_pool_invalid_texts_skipped
+
+# Sanitize/validate mode: poison the capture and skip the element (caller
+# reparses). Strict mode: the same fatal diagnostic the append check emits,
+# raised before the dangling bytes are read.
+fn flat_pool_reject_invalid_text(item: i64):
+    _flat_pool_invalid_texts_skipped = _flat_pool_invalid_texts_skipped + 1
+    if _flat_pool_sanitize_capture:
+        if not _flat_pool_capture_poisoned:
+            _flat_pool_capture_poisoned = true
+            print("[flat-pool] capture refused: invalid text handle site=text.value item={item} input_length=-1; cache store skipped")
+        return
+    panic("flat pool encoder string builder append failed site=text.value item={item} input_length=-1 result=0")
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in flat_pool_builder_push", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn flat_pool_builder_push(handle: i64, value: text, site: i64, item: i64) -> ():
+    val appended =
+        unsafe(capabilities: [ffi]):
+            rt_string_builder_push(handle, value)
+    if appended != 1:
+        # Inspect only on failure: no extra string validation/allocation on
+        # successful appends, and never stringify the possibly invalid value.
+        # A valid original input does NOT prove a bad handle: foreign lowering
+        # may have transformed it before the provider rejected the append.
+        val input_length =
+            unsafe(capabilities: [ffi]):
+                rt_string_len(value)
+        val site_name = match site:
+            0 => "i64.count"
+            1 => "i64.value"
+            2 => "text.count"
+            3 => "text.value"
+            4 => "text.separator"
+            5 => "text_list.count"
+            6 => "bool.count"
+            7 => "bool.value"
+            8 => "i64_list.count"
+            _ => "text_list_list.count"
+        if _flat_pool_sanitize_capture:
+            if not _flat_pool_capture_poisoned:
+                _flat_pool_capture_poisoned = true
+                print("[flat-pool] capture refused: invalid text handle site={site_name} item={item} input_length={input_length}; cache store skipped")
+            return
+        panic("flat pool encoder string builder append failed site={site_name} item={item} input_length={input_length} result={appended}")
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in flat_pool_builder_new", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn flat_pool_builder_new() -> i64:
+    val handle =
+        unsafe(capabilities: [ffi]):
+            rt_string_builder_new()
+    if handle == 0:
+        panic("flat pool encoder string builder allocation failed")
+    handle
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in flat_pool_builder_finish", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn flat_pool_builder_finish(handle: i64) -> text:
+    val result =
+        unsafe(capabilities: [ffi]):
+            rt_string_builder_finish(handle)
+    if result == nil:
+        panic("flat pool encoder string builder finish failed")
+    result
+
+fn flat_pool_enc_i64_into(handle: i64, pool: [i64]) -> ():
+    if _flat_pool_validate_only:
+        return
+    flat_pool_builder_push(handle, "{pool.len()}\n", 0, -1)
+    var item = 0
+    for v in pool:
+        flat_pool_builder_push(handle, "{v}\n", 1, item)
+        item = item + 1
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in flat_pool_enc_text_into", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn flat_pool_enc_text_into(handle: i64, pool: [text]) -> ():
+    if _flat_pool_validate_only:
+        var vitem = 0
+        for v in pool:
+            flat_pool_validate_text(v, vitem)
+            vitem = vitem + 1
+        return
+    flat_pool_builder_push(handle, "{pool.len()}\n", 2, -1)
+    if flat_pool_pooldbg() and pool.len() > 1:
+        val item1_len = unsafe(capabilities: [ffi]):
+            rt_string_len(pool[1])
+        if item1_len >= 0:
+            print("[pooldbg] enc_pool_head n={pool.len()} item1='{pool[1]}'")
+    var item = 0
+    for v in pool:
+        if flat_pool_pooldbg():
+            val probe_len = unsafe(capabilities: [ffi]):
+                rt_string_len(v)
+            print("[pooldbg] enc_text item={item} len={probe_len}")
+            if probe_len >= 0 and probe_len < 48:
+                print("[pooldbg]   val='{v}'")
+        if not flat_pool_text_handle_valid_v1(v):
+            flat_pool_reject_invalid_text(item)
+            item = item + 1
+            continue
+        flat_pool_builder_push(handle, flat_pool_escape(v), 3, item)
+        flat_pool_builder_push(handle, "\n", 4, item)
+        item = item + 1
+
+fn flat_pool_enc_text_list_into(handle: i64, pool: [[text]]) -> ():
+    flat_pool_builder_push(handle, "{pool.len()}\n", 5, -1)
+    for inner in pool:
+        flat_pool_enc_text_into(handle, inner)
+
+pub fn flat_pool_enc_i64(pool: [i64]) -> text:
+    if _flat_pool_validate_only:
+        return ""
+    _flat_pool_trace(1)
+    val handle = flat_pool_builder_new()
+    flat_pool_enc_i64_into(handle, pool)
+    flat_pool_builder_finish(handle)
+
+pub fn flat_pool_enc_bool(pool: [bool]) -> text:
+    if _flat_pool_validate_only:
+        return ""
+    _flat_pool_trace(2)
+    val handle = flat_pool_builder_new()
+    flat_pool_builder_push(handle, "{pool.len()}\n", 6, -1)
+    var item = 0
+    for v in pool:
+        flat_pool_builder_push(handle, if v: "1\n" else: "0\n", 7, item)
+        item = item + 1
+    flat_pool_builder_finish(handle)
+
+pub fn flat_pool_enc_text(pool: [text]) -> text:
+    _flat_pool_trace(3)
+    val handle = flat_pool_builder_new()
+    flat_pool_enc_text_into(handle, pool)
+    flat_pool_builder_finish(handle)
+
+pub fn flat_pool_enc_i64_list(pool: [[i64]]) -> text:
+    if _flat_pool_validate_only:
+        return ""
+    _flat_pool_trace(4)
+    val handle = flat_pool_builder_new()
+    flat_pool_builder_push(handle, "{pool.len()}\n", 8, -1)
+    for inner in pool:
+        flat_pool_enc_i64_into(handle, inner)
+    flat_pool_builder_finish(handle)
+
+pub fn flat_pool_enc_text_list(pool: [[text]]) -> text:
+    _flat_pool_trace(5)
+    val handle = flat_pool_builder_new()
+    flat_pool_enc_text_list_into(handle, pool)
+    flat_pool_builder_finish(handle)
+
+pub fn flat_pool_enc_text_list_list(pool: [[[text]]]) -> text:
+    _flat_pool_trace(6)
+    val handle = flat_pool_builder_new()
+    flat_pool_builder_push(handle, "{pool.len()}\n", 9, -1)
+    for inner in pool:
+        flat_pool_enc_text_list_into(handle, inner)
+    flat_pool_builder_finish(handle)
+
+# --- decoders ---------------------------------------------------------------
+
+pub fn flat_pool_dec_i64(r: FlatPoolReader) -> [i64]:
+    val n = r.next_len()
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = r.next_i64()
+        if not r.ok:
+            break
+        out = out.push(value)
+        i = i + 1
+    out
+
+pub fn flat_pool_dec_bool(r: FlatPoolReader) -> [bool]:
+    val n = r.next_len()
+    var out: [bool] = []
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = r.next_i64() == 1
+        if not r.ok:
+            break
+        out = out.push(value)
+        i = i + 1
+    out
+
+pub fn flat_pool_dec_text(r: FlatPoolReader) -> [text]:
+    val n = r.next_len()
+    var out: [text] = []
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = flat_pool_unescape(r.next())
+        if not r.ok:
+            break
+        out = out.push(value)
+        i = i + 1
+    out
+
+pub fn flat_pool_dec_i64_list(r: FlatPoolReader) -> [[i64]]:
+    val n = r.next_len()
+    var out: [[i64]] = []
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = flat_pool_dec_i64(r)
+        if not r.ok:
+            break
+        out = out.push(value)
+        i = i + 1
+    out
+
+pub fn flat_pool_dec_text_list(r: FlatPoolReader) -> [[text]]:
+    val n = r.next_len()
+    var out: [[text]] = []
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = flat_pool_dec_text(r)
+        if not r.ok:
+            break
+        out = out.push(value)
+        i = i + 1
+    out
+
+pub fn flat_pool_dec_text_list_list(r: FlatPoolReader) -> [[[text]]]:
+    val n = r.next_len()
+    var out: [[[text]]] = []
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = flat_pool_dec_text_list(r)
+        if not r.ok:
+            break
+        out = out.push(value)
+        i = i + 1
+    out
+
+# --- in-place decoders -------------------------------------------------------
+#
+# A pool that a reset clears IN PLACE (ast_reset's `decl_tag.clear()`, ...) has
+# one process-lifetime owner. ast_reset allocates it outside any transient
+# parser scope and every later parse reuses it. A restore that REPLACES such an
+# owner (`decl_tag = flat_pool_dec_i64(r)`) installs an array born inside the
+# driver's per-file transient scope. driver_end_transient_parse_scope frees
+# that array, and the following ast_reset() then runs `.clear()` on freed
+# memory. The runtime then rejects the dangling handle (`rejected invalid
+# array handle before dereference`: the pointer was erased from the immortal
+# registry by rt_core_reclaim_transient_immortal), every `.clear()`/`.push` on
+# it is silently dropped, and once malloc reuses the block the global aliases
+# an unrelated object. The next module's parse writes through it and HIR/MIR
+# later read garbage: 0xC0000005 in HIR of compiler.backend.backend_types
+# (warm stage-4 specs), in the MIR struct/fn pre-scan of
+# lib.nogc_sync_mut.io_runtime (single-file AOT compile), and the in-process
+# interpreter path. The cache-MISS dump had the same defect on `arm_body` and
+# `decl_body_stmts`, so a COLD run with capture armed corrupted the next module
+# too; a run with the cache disabled was clean because a real parse only
+# pushes into the owner and never replaces it.
+#
+# Mutate the parameter directly: native array value assignment (var out = dest)
+# calls rt_array_copy and creates a transient replacement owner. Returning that
+# copy would publish a dangling global after scope teardown.
+# These decoders clear `dest` and refill it, and return `dest`, so the owner
+# identity survives the restore. The caller still assigns the result back
+# (`decl_tag = flat_pool_dec_i64_into(decl_tag, r)`). That keeps the restore
+# correct where arrays are values and a nil owner gets a fresh array.
+# scripts/check/check-flat-ast-codec-complete.shs requires the `_into` form
+# for every pool that some reset clears in place.
+#
+# INVARIANT (nested pools): the INNER arrays that `_i64_list_into` /
+# `_text_list_into` push are still born inside the transient scope and are
+# reclaimed at its end. That is correct only because (a) the bridge copies the
+# ParserModule out of the flat pools while the scope is still open, and (b) the
+# next thing that touches the outer owner after scope end is the reset's
+# `.clear()`, which drops the dead inner handles without dereferencing them.
+# Reordering driver_end_transient_parse_scope, or reading a pool between scope
+# end and the next reset, breaks (b).
+
+pub fn flat_pool_dec_i64_into(dest: [i64], r: FlatPoolReader) -> [i64]:
+    if dest == nil:
+        return flat_pool_dec_i64(r)
+    val n = r.next_len()
+    dest.clear()
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = r.next_i64()
+        if not r.ok:
+            break
+        dest.push(value)
+        i = i + 1
+    dest
+
+pub fn flat_pool_dec_bool_into(dest: [bool], r: FlatPoolReader) -> [bool]:
+    if dest == nil:
+        return flat_pool_dec_bool(r)
+    val n = r.next_len()
+    dest.clear()
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = r.next_i64() == 1
+        if not r.ok:
+            break
+        dest.push(value)
+        i = i + 1
+    dest
+
+pub fn flat_pool_dec_text_into(dest: [text], r: FlatPoolReader) -> [text]:
+    if dest == nil:
+        return flat_pool_dec_text(r)
+    val n = r.next_len()
+    dest.clear()
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = flat_pool_unescape(r.next())
+        if not r.ok:
+            break
+        dest.push(value)
+        i = i + 1
+    dest
+
+pub fn flat_pool_dec_i64_list_into(dest: [[i64]], r: FlatPoolReader) -> [[i64]]:
+    if dest == nil:
+        return flat_pool_dec_i64_list(r)
+    val n = r.next_len()
+    dest.clear()
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = flat_pool_dec_i64(r)
+        if not r.ok:
+            break
+        dest.push(value)
+        i = i + 1
+    dest
+
+pub fn flat_pool_dec_text_list_into(dest: [[text]], r: FlatPoolReader) -> [[text]]:
+    if dest == nil:
+        return flat_pool_dec_text_list(r)
+    val n = r.next_len()
+    dest.clear()
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = flat_pool_dec_text(r)
+        if not r.ok:
+            break
+        dest.push(value)
+        i = i + 1
+    dest
+
+pub fn flat_pool_dec_text_list_list_into(dest: [[[text]]], r: FlatPoolReader) -> [[[text]]]:
+    if dest == nil:
+        return flat_pool_dec_text_list_list(r)
+    val n = r.next_len()
+    dest.clear()
+    var i: i64 = 0
+    while i < n and r.ok:
+        val value = flat_pool_dec_text_list(r)
+        if not r.ok:
+            break
+        dest.push(value)
+        i = i + 1
+    dest
+
+# --- scalar encoders/decoders ------------------------------------------------
+#
+# Not every piece of per-parse state is a pool. `PENDING_UNSAFE` is a plain
+# i64, `PENDING_UNSAFE_REASON` a plain text, `par_had_error` a plain bool.
+# They ride the same line-oriented blob as one line each. They get named
+# helpers rather than an inline "{x}\n" so the completeness guard's
+# enc_/dec_ pattern recognises them uniformly.
+
+pub fn flat_pool_enc_scalar_i64(value: i64) -> text:
+    _flat_pool_trace(7)
+    "{value}\n"
+
+pub fn flat_pool_enc_scalar_bool(value: bool) -> text:
+    _flat_pool_trace(8)
+    if value: "1\n" else: "0\n"
+
+pub fn flat_pool_enc_scalar_text(value: text) -> text:
+    _flat_pool_trace(9)
+    flat_pool_escape(value) + "\n"
+
+pub fn flat_pool_dec_scalar_i64(r: FlatPoolReader) -> i64:
+    r.next_i64()
+
+pub fn flat_pool_dec_scalar_bool(r: FlatPoolReader) -> bool:
+    r.next_i64() == 1
+
+pub fn flat_pool_dec_scalar_text(r: FlatPoolReader) -> text:
+    flat_pool_unescape(r.next())
+
+export FLAT_POOL_CODEC_VERSION
+export flat_pool_type_trace_arm_v1, flat_pool_type_trace_take_v1, flat_pool_type_trace_family_v1
+export flat_pool_type_trace_clear_next_v1
+export flat_pool_escape, flat_pool_unescape, flat_pool_parse_i64
+export FlatPoolReader
+export flat_pool_enc_i64, flat_pool_enc_bool, flat_pool_enc_text
+export flat_pool_enc_i64_list, flat_pool_enc_text_list, flat_pool_enc_text_list_list
+export flat_pool_dec_i64, flat_pool_dec_bool, flat_pool_dec_text
+export flat_pool_dec_i64_list, flat_pool_dec_text_list, flat_pool_dec_text_list_list
+export flat_pool_dec_i64_into, flat_pool_dec_bool_into, flat_pool_dec_text_into
+export flat_pool_dec_i64_list_into, flat_pool_dec_text_list_into, flat_pool_dec_text_list_list_into
+export flat_pool_enc_scalar_i64, flat_pool_enc_scalar_bool, flat_pool_enc_scalar_text
+export flat_pool_dec_scalar_i64, flat_pool_dec_scalar_bool, flat_pool_dec_scalar_text

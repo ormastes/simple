@@ -1,0 +1,335 @@
+# Unit tests for CO-W3-UNIFIED-POOL:
+#   - Unified --entry and --entry --entry-closure admission & manifest/dispatch wiring
+#   - Direct fast path 0-dirty (<= 25 ms target) & 1-dirty (<= 250 ms target) measured timing
+#   - Bounded single-pass unit worker pool, class-aware memory pricing (1200 vs 3300 MiB),
+#     deterministic ordering, and crash failover
+#   - External buildrunner subprocess/SDN handoff seam (zero static app.buildrunner imports)
+
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_exists, file_read, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use app.io.process_ops.{process_run}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_drained_path_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{
+    CompileInvoker,
+    native_file_worker_unified_route_admitted_v1,
+    native_file_worker_memory_estimate_mib_v1,
+    native_file_worker_effective_parallel_v1,
+    native_file_worker_error_reason_read_v1}
+use compiler.driver.driver_build.native_file_unit_loop_v1.{
+    UnitPoolOrderItemV1, native_file_unit_order_by_class_and_bytes_v1,
+    native_file_unit_worker_loop_bounded_v1}
+use compiler.driver.driver_build.direct_fast_path_v1.{
+    DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1, DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1,
+    DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
+    DirectFastPathRequestV1,
+    direct_fast_path_policy_for_unified_pool_v1,
+    direct_fast_path_unified_decide_v1,
+    direct_fast_path_from_unit_prepare_v1}
+use compiler.driver.driver_build.native_file_worker_incremental_v1.{
+    FileWorkerIncRowV1,
+    file_worker_inc_manifest_encode_v2,
+    file_worker_inc_dirty_paths_v1,
+    file_worker_inc_dirty_bytes_v1,
+    file_worker_inc_unit_action_selection_v1}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    FileWorkerIncSnapshotV1,
+    file_worker_inc_source_digest_v1,
+    file_worker_inc_iface_digest_v1,
+    file_worker_inc_prepare_unified_v1,
+    file_worker_inc_fast_restore_with_digest_v1}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{macro_forward_candidate_unknown_v1}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    unit_offload_receipt_empty_v1, unit_offload_receipt_to_sdn_v1}
+use app.cli.native_build_main.{
+    native_build_resolve_buildrunner_bin_v1,
+    native_build_dispatch_buildrunner_offload_v1,
+    native_build_verify_offload_receipt_v1,
+    native_build_canonical_rel_path_v1,
+    native_build_unit_id_from_path_v1}
+
+struct BoundedFakeInvoker:
+    hir_queue: text
+    mir_queue: text
+    crash_first: bool
+
+impl CompileInvoker for BoundedFakeInvoker:
+    fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        if self.crash_first:
+            val _c = hir_shard_recovery_claim(self.hir_queue, hir_owner, "crash.spl", "k")
+            return -11
+        val already = file_exists("{self.hir_queue}/{sha256_text("unit0.spl")}.claim")
+        if already:
+            val _d = file_write(worker_unit_drained_path_v1(self.hir_queue, hir_owner), hir_owner)
+            return 0
+        val _c2 = hir_shard_recovery_claim(self.hir_queue, hir_owner, "unit0.spl", "k")
+        val _t2 = hir_shard_recovery_terminal(self.hir_queue, hir_owner, "unit0.spl", "PASS", true)
+        0
+
+describe "Unified --entry and --entry-closure route admission & pool sizing":
+    it "admits both --entry and --entry --entry-closure and refuses whole-program / opt-outs":
+        expect(native_file_worker_unified_route_admitted_v1(true, "", "1", "")).to_equal(true)
+        expect(native_file_worker_unified_route_admitted_v1(true, "0", "1", "1")).to_equal(true)
+        expect(native_file_worker_unified_route_admitted_v1(false, "", "1", "")).to_equal(false)
+        expect(native_file_worker_unified_route_admitted_v1(true, "1", "1", "")).to_equal(false)
+        expect(native_file_worker_unified_route_admitted_v1(true, "", "0", "")).to_equal(false)
+        expect(native_file_worker_unified_route_admitted_v1(true, "", "1", "0")).to_equal(false)
+
+    it "prices PURE_ORDINARY_OFFLOAD at 1200 MiB and local barriers at 3300 MiB":
+        expect(native_file_worker_memory_estimate_mib_v1("PURE_ORDINARY_OFFLOAD")).to_equal(1200)
+        expect(native_file_worker_memory_estimate_mib_v1("MACRO_BARRIER_LOCAL")).to_equal(3300)
+        expect(native_file_worker_memory_estimate_mib_v1("AOP_WEAVE_LOCAL")).to_equal(3300)
+        expect(native_file_worker_memory_estimate_mib_v1("TLDR_FALLBACK_LOCAL")).to_equal(3300)
+
+        # 8 GiB spare headroom (after reserve): admits 6 pure units (6*1200=7200 MiB) vs 2 barrier units (2*3300=6600 MiB)
+        val avail_kib: i64 = 12 * 1024 * 1024
+        val reserve_kib: i64 = 4 * 1024 * 1024
+        expect(native_file_worker_effective_parallel_v1(16, 0, avail_kib, reserve_kib, -1, "PURE_ORDINARY_OFFLOAD", 20)).to_equal(6)
+        expect(native_file_worker_effective_parallel_v1(16, 0, avail_kib, reserve_kib, -1, "TLDR_FALLBACK_LOCAL", 20)).to_equal(2)
+        # Clamps to unit count when fewer units than memory slots
+        expect(native_file_worker_effective_parallel_v1(16, 0, avail_kib, reserve_kib, -1, "PURE_ORDINARY_OFFLOAD", 3)).to_equal(3)
+
+    it "orders barrier units before pure units and heavy-first without aliasing input arrays":
+        val items = [
+            UnitPoolOrderItemV1(logical_position: 0, unit_id: "pure.small", offload_class: "PURE_ORDINARY_OFFLOAD", est_bytes: 100),
+            UnitPoolOrderItemV1(logical_position: 1, unit_id: "tldr.med", offload_class: "TLDR_FALLBACK_LOCAL", est_bytes: 500),
+            UnitPoolOrderItemV1(logical_position: 2, unit_id: "pure.big", offload_class: "PURE_ORDINARY_OFFLOAD", est_bytes: 9000),
+            UnitPoolOrderItemV1(logical_position: 3, unit_id: "macro.one", offload_class: "MACRO_BARRIER_LOCAL", est_bytes: 200),
+            UnitPoolOrderItemV1(logical_position: 4, unit_id: "aop.one", offload_class: "AOP_WEAVE_LOCAL", est_bytes: 300)
+        ]
+        val ordered = native_file_unit_order_by_class_and_bytes_v1(items)
+        expect(ordered[0].unit_id).to_equal("macro.one")
+        expect(ordered[1].unit_id).to_equal("aop.one")
+        expect(ordered[2].unit_id).to_equal("tldr.med")
+        expect(ordered[3].unit_id).to_equal("pure.big")
+        expect(ordered[4].unit_id).to_equal("pure.small")
+        # Original slice was not mutated in place
+        expect(items[0].unit_id).to_equal("pure.small")
+
+    it "runs bounded single-pass unit loop and tags crash failover":
+        val root = "/tmp/co_w3_unit_loop_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(root + "/hir")).to_equal(true)
+        expect(dir_create_all(root + "/mir")).to_equal(true)
+        val ok_rc = native_file_unit_worker_loop_bounded_v1(
+            BoundedFakeInvoker(hir_queue: root + "/hir", mir_queue: root + "/mir", crash_first: false),
+            "0/2", root + "/mir", root + "/hir", 4)
+        expect(ok_rc).to_equal(0)
+
+        expect(dir_create_all(root + "/hir2")).to_equal(true)
+        expect(dir_create_all(root + "/mir2")).to_equal(true)
+        val crash_rc = native_file_unit_worker_loop_bounded_v1(
+            BoundedFakeInvoker(hir_queue: root + "/hir2", mir_queue: root + "/mir2", crash_first: true),
+            "0/2", root + "/mir2", root + "/hir2", 4)
+        expect(crash_rc).to_equal(1)
+        expect(native_file_worker_error_reason_read_v1(root + "/mir2", "0/2")).to_contain("crash=true")
+        val _rm = dir_remove_all(root)
+
+describe "DirectFastPath unified 0-dirty and 1-dirty measured timing":
+    it "executes 0-dirty fast-exit (<= 25 ms target) and 1-dirty inline reuse (<= 250 ms target)":
+        val root = "/tmp/co_w3_fastpath_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(root + "/src")).to_equal(true)
+        expect(dir_create_all(root + "/cache/obj")).to_equal(true)
+        val s1 = root + "/src/a.spl"
+        val s2 = root + "/src/b.spl"
+        val obj1 = root + "/cache/obj/a.o"
+        val obj2 = root + "/cache/obj/b.o"
+        val cached_out = root + "/cache/output"
+        val out_bin = root + "/out_bin"
+        expect(file_write(s1, "pub fn f1() -> i64:\n    1\n")).to_equal(true)
+        expect(file_write(s2, "pub fn f2() -> i64:\n    2\n")).to_equal(true)
+        expect(file_write(obj1, "obj-a")).to_equal(true)
+        expect(file_write(obj2, "obj-b")).to_equal(true)
+        expect(file_write(cached_out, "elf-binary-payload")).to_equal(true)
+        val out_sha = file_worker_inc_source_digest_v1(cached_out)
+
+        val rows = [
+            FileWorkerIncRowV1(
+                path: s1, source_digest: file_worker_inc_source_digest_v1(s1),
+                iface_digest: file_worker_inc_iface_digest_v1(s1), imports_known: true, imports: [],
+                object_digest: sha256_text("obj-a"), cached_object: obj1, functions: 1, statics: 0,
+                capsule: "", macro_candidate: macro_forward_candidate_unknown_v1()),
+            FileWorkerIncRowV1(
+                path: s2, source_digest: file_worker_inc_source_digest_v1(s2),
+                iface_digest: file_worker_inc_iface_digest_v1(s2), imports_known: true, imports: [],
+                object_digest: sha256_text("obj-b"), cached_object: obj2, functions: 1, statics: 0,
+                capsule: "", macro_candidate: macro_forward_candidate_unknown_v1())
+        ]
+        val producer = "co-w3-test-prod"
+        val scope_d = sha256_text("scope-1")
+        val inv_d = sha256_text("inv-1")
+        val encoded = file_worker_inc_manifest_encode_v2(rows, out_sha, producer, scope_d, inv_d)
+        expect(file_write(root + "/cache/manifest", encoded)).to_equal(true)
+
+        var digests: Dict<text, text> = {}
+        digests[s1] = file_worker_inc_source_digest_v1(s1)
+        digests[s2] = file_worker_inc_source_digest_v1(s2)
+
+        # Measure 0-dirty fast-exit (SCV snapshot prepare + unified decide + fast restore)
+        val snap0 = FileWorkerIncSnapshotV1(
+            generation_digest: inv_d, snapshot_root: root + "/src", source_digests: digests)
+        val pol = direct_fast_path_policy_for_unified_pool_v1()
+        val t0_start = time_now_unix_micros()
+        val prep0 = file_worker_inc_prepare_unified_v1(
+            root + "/cache", producer, [s1, s2], digests, scope_d, inv_d, "", out_bin, snap0)
+        val t0_mid = time_now_unix_micros()
+        val dec0 = direct_fast_path_from_unit_prepare_v1(
+            prep0.prepare, 2, prep0.dirty_bytes, prep0.cached_output_valid,
+            ["--entry", s1, "--threads=4", "-o", out_bin], out_bin, pol, false)
+        val restored0 = file_worker_inc_fast_restore_with_digest_v1(
+            root + "/cache", out_bin, prep0.cached_output_digest)
+        val t0_end = time_now_unix_micros()
+        val prep0_ms = (t0_mid - t0_start) / 1000
+        val decide_restore_ms = (t0_end - t0_mid) / 1000
+        val zero_dirty_ms = (t0_end - t0_start) / 1000
+        expect(prep0.dirty_paths.len()).to_equal(0)
+        expect(prep0.reused_paths).to_equal([s1, s2])
+        expect(prep0.cached_output_valid).to_equal(true)
+        expect(dec0.route).to_equal(DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1)
+        expect(dec0.launch_workers).to_equal(0)
+        expect(dec0.skip_compile).to_equal(true)
+        expect(restored0).to_equal(true)
+        expect(file_exists(out_bin)).to_equal(true)
+        expect(decide_restore_ms <= 25).to_equal(true)
+        expect(zero_dirty_ms <= 250).to_equal(true)
+
+        # Negative invalidation: changing scope_digest must fail closed (cached_output_valid == false, reused_paths == [])
+        val prep_bad_scope = file_worker_inc_prepare_unified_v1(
+            root + "/cache", producer, [s1, s2], digests, sha256_text("other-scope"), inv_d, "", out_bin, snap0)
+        expect(prep_bad_scope.cached_output_valid).to_equal(false)
+        expect(prep_bad_scope.reused_paths).to_equal([])
+        expect(prep_bad_scope.dirty_paths).to_equal([s1, s2])
+
+        # Modify 1 unit body with macro_forward_candidate_unknown_v1: fail-closed invalidation (zero stale reuse)
+        expect(file_write(s2, "pub fn f2() -> i64:\n    42\n")).to_equal(true)
+        digests[s2] = file_worker_inc_source_digest_v1(s2)
+        val snap1 = FileWorkerIncSnapshotV1(
+            generation_digest: inv_d, snapshot_root: root + "/src", source_digests: digests)
+        val prep1 = file_worker_inc_prepare_unified_v1(
+            root + "/cache", producer, [s1, s2], digests, scope_d, inv_d, "", out_bin, snap1)
+        expect(prep1.cached_output_valid).to_equal(false)
+        expect(prep1.reused_paths).to_equal([])
+        expect(prep1.dirty_paths).to_equal([s1, s2])
+
+        # Check action-key incremental selection + 1-dirty inline cutoff decision (<= 250 ms target)
+        val t1_start = time_now_unix_micros()
+        val (ak_reuse, ak_dirty) = file_worker_inc_unit_action_selection_v1(
+            [s1, s2], {s1: "d1", s2: "d2"}, {s1: "d1", s2: "d2-new"})
+        val dec1 = direct_fast_path_unified_decide_v1(DirectFastPathRequestV1(
+            total_modules: 2,
+            reused_modules: ak_reuse.len(),
+            dirty_modules: ak_dirty.len(),
+            dirty_bytes: file_worker_inc_dirty_bytes_v1(ak_dirty, {s1: 100, s2: 28}),
+            cached_output_present: false,
+            explicit_file_workers_env: "",
+            whole_program_env: "",
+            requested_threads: 4,
+            direct_fast_path_env: "",
+            base_args: ["--entry", s1, "--threads=4", "-o", out_bin],
+            output_path: out_bin), pol, false)
+        val t1_end = time_now_unix_micros()
+        val one_dirty_decide_ms = (t1_end - t1_start) / 1000
+        expect(ak_reuse).to_equal([s1])
+        expect(ak_dirty).to_equal([s2])
+        expect(dec1.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+        expect(dec1.use_worker_pool).to_equal(false)
+        expect(dec1.launch_workers).to_equal(0)
+        expect(one_dirty_decide_ms <= 250).to_equal(true)
+        print "[co-w3-bench] prep0_ms={prep0_ms} decide_restore_ms={decide_restore_ms} zero_dirty_ms={zero_dirty_ms} one_dirty_decide_ms={one_dirty_decide_ms}"
+        expect(file_worker_inc_dirty_paths_v1([s1, s2], [rows[0]])).to_equal([s2])
+        expect(file_worker_inc_dirty_bytes_v1([s2], {s1: 100, s2: 28})).to_equal(28)
+
+        # >1 dirty routes to worker pool
+        val dec2 = direct_fast_path_unified_decide_v1(DirectFastPathRequestV1(
+            total_modules: 2, reused_modules: 0, dirty_modules: 2, dirty_bytes: 1200,
+            cached_output_present: false, explicit_file_workers_env: "", whole_program_env: "",
+            requested_threads: 4, direct_fast_path_env: "",
+            base_args: ["--entry", s1, "--threads=4", "-o", out_bin], output_path: out_bin), pol, false)
+        expect(dec2.route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
+        expect(dec2.use_worker_pool).to_equal(true)
+        val _rm = dir_remove_all(root)
+
+describe "External buildrunner SDN subprocess seam and zero static imports":
+    it "has zero static app.buildrunner, classifier, or libver imports and strips SCV snapshot_root":
+        val nb_src = file_read("src/app/cli/native_build_main.spl")
+        expect(nb_src.contains("use app.buildrunner")).to_equal(false)
+        expect(nb_src.contains("use lazy app.buildrunner")).to_equal(false)
+        expect(nb_src.contains("use compiler.driver.driver_build.unit_offload_classifier_v1")).to_equal(false)
+        expect(nb_src.contains("use compiler.driver.libver.prebuilt")).to_equal(false)
+        expect(nb_src).to_contain("native_file_worker_unified_route_admitted_v1(")
+        expect(nb_src).to_contain("unit_inventory_manifest.sdn")
+        expect(nb_src).to_contain("unit_offload_dispatch.sdn")
+        expect(nb_src).to_contain("unit_offload_receipt.sdn")
+        expect(nb_src).to_contain("native_build_dispatch_buildrunner_offload_v1(")
+
+        # SCV snapshot_root must be stripped before pack matching and unit_id computation
+        val rel = native_build_canonical_rel_path_v1(
+            "/repo", "/repo/build/scv/snapshots/gen42", "/repo/build/scv/snapshots/gen42/src/lib/common/text.spl")
+        expect(rel).to_equal("src/lib/common/text.spl")
+        expect(native_build_unit_id_from_path_v1(
+            "/repo", "/repo/build/scv/snapshots/gen42", "/repo/build/scv/snapshots/gen42/src/app/cli/main.spl"))
+            .to_equal("app.cli.main")
+
+    it "fails closed when buildrunner binary is missing, deletes stale receipts, and verifies request_digest":
+        val saved_bin = env_get("SIMPLE_BUILDRUNNER_BIN") ?? ""
+        val saved_fb = env_get("SIMPLE_BUILDRUNNER_SOURCE_FALLBACK") ?? ""
+        val saved_path = env_get("PATH") ?? ""
+        val root = "/tmp/co_w3_seam_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(root)).to_equal(true)
+        env_set("SIMPLE_BUILDRUNNER_BIN", "")
+        env_set("SIMPLE_BUILDRUNNER_SOURCE_FALLBACK", "")
+        env_set("PATH", root)
+        val resolved_missing = native_build_resolve_buildrunner_bin_v1(root + "/simple")
+        val miss_rcp = native_build_dispatch_buildrunner_offload_v1(
+            root + "/simple", root + "/dispatch.sdn", root + "/receipt.sdn", 5000)
+        env_set("SIMPLE_BUILDRUNNER_BIN", saved_bin)
+        env_set("SIMPLE_BUILDRUNNER_SOURCE_FALLBACK", saved_fb)
+        env_set("PATH", saved_path)
+        expect(resolved_missing).to_equal("")
+        expect(miss_rcp.is_none()).to_equal(true)
+
+        var bad_rcp = unit_offload_receipt_empty_v1("wrong-digest")
+        bad_rcp.remote_offload_verified = 1
+        expect(native_build_verify_offload_receipt_v1("req-123", 1, bad_rcp)).to_equal(false)
+
+        if not host_is_windows_host():
+            # Verify subprocess SDN handoff round-trip and stale receipt deletion with POSIX mock
+            var mock_rcp = unit_offload_receipt_empty_v1("req-123")
+            mock_rcp.remote_offload_attempted = 1
+            mock_rcp.remote_offload_verified = 1
+            mock_rcp.cas_hits_zero_copy = 1
+            mock_rcp.verified_unit_ids = ["app.pure"]
+            expect(native_build_verify_offload_receipt_v1("req-123", 1, mock_rcp)).to_equal(true)
+            val mock_sdn = unit_offload_receipt_to_sdn_v1(mock_rcp)
+            expect(file_write(root + "/mock_receipt_payload.sdn", mock_sdn)).to_equal(true)
+            val mock_sh = root + "/simple_buildrunner"
+            val receipt_out = root + "/receipt_out.sdn"
+            val stale_rcp = unit_offload_receipt_to_sdn_v1(unit_offload_receipt_empty_v1("stale-req"))
+            expect(file_write(receipt_out, stale_rcp)).to_equal(true)
+            val sh_src = "#!/bin/sh\ncp \"" + root + "/mock_receipt_payload.sdn\" \"" + receipt_out + "\"\nexit 0\n"
+            expect(file_write(mock_sh, sh_src)).to_equal(true)
+            val (_co, _ce, chmod_rc) = process_run("/bin/chmod", ["+x", mock_sh])
+            expect(chmod_rc).to_equal(0)
+            env_set("SIMPLE_BUILDRUNNER_BIN", "")
+            env_set("SIMPLE_BUILDRUNNER_SOURCE_FALLBACK", "")
+            env_set("PATH", root + ":" + saved_path)
+            val resolved_mock = native_build_resolve_buildrunner_bin_v1(root + "/simple")
+            val ok_rcp = native_build_dispatch_buildrunner_offload_v1(
+                root + "/simple", root + "/dispatch.sdn", receipt_out, 5000)
+            # Also confirm a silent exit 0 without writing receipt_out fails closed (stale deleted!)
+            val silent_sh = "#!/bin/sh\nexit 0\n"
+            expect(file_write(mock_sh, silent_sh)).to_equal(true)
+            val stale_blocked = native_build_dispatch_buildrunner_offload_v1(
+                root + "/simple", root + "/dispatch.sdn", receipt_out, 5000)
+            env_set("SIMPLE_BUILDRUNNER_BIN", saved_bin)
+            env_set("SIMPLE_BUILDRUNNER_SOURCE_FALLBACK", saved_fb)
+            env_set("PATH", saved_path)
+            expect(resolved_mock).to_equal(mock_sh)
+            expect(ok_rcp.is_some()).to_equal(true)
+            expect(ok_rcp.unwrap().remote_offload_verified).to_equal(1)
+            expect(ok_rcp.unwrap().cas_hits_zero_copy).to_equal(1)
+            expect(ok_rcp.unwrap().verified_unit_ids).to_equal(["app.pure"])
+            expect(stale_blocked.is_none()).to_equal(true)
+        val _rm = dir_remove_all(root)

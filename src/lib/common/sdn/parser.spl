@@ -1,0 +1,1294 @@
+# SDN Parser — parse Simple Data Notation source text into SdnValue.
+#
+# Provides: parse, parse_with_spans, parse_with_issues, parse_untrusted.
+
+use std.common.sdn.structural_scalar_value_v1.{
+    sdn_unescape_scalar_v1, sdn_integer_from_span_v1, sdn_decode_quoted_scalar_v1}
+use std.common.sdn.value.{SdnValue, SdnSpan}
+use std.common.text_bytes.{text_to_bytes}
+
+# A non-fatal problem found while parsing (e.g. a duplicate dict key).
+# `kind` is a stable machine-readable tag; `path` is the dotted path of the
+# affected node ("a.b.0"); line/col are 1-based source coordinates.
+pub struct SdnIssue:
+    kind: text
+    path: text
+    message: text
+    line: i64
+    col: i64
+
+# Internal: one recorded source location for a dotted path.
+struct SdnSpanEntry:
+    path: text
+    line: i64
+    col: i64
+
+# Internal: a top-level-comma-split part plus its offset within the inner text.
+struct SdnPartOffset:
+    part: text
+    offset: i64
+
+# Parse SDN source text. Returns Ok(SdnValue) or Err(error message).
+pub fn parse(source: text) -> Result<SdnValue, text>:
+    # @workaround bug=mir_text_bytes_unresolved_inferred_trim_receiver_2026-10-23 reason=ROOT-FIXED+STAGE2-GATED: MIR bytes_receiver_has_declaration fix landed; explicit text annotation keeps `.bytes()` resolvable on inferred trim receiver until rebuilt Stage 2 verifies test_runner_build natively (did NOT cause 00.common `project.name is missing`, see stage2_test_runner_libunit_project_name_missing_2026-11-27)
+    val trimmed: text = _sdn_strip_leading_comment_lines(source).trim()
+    if trimmed == "" or trimmed == "null":
+        return Ok(SdnValue.Null)
+    if trimmed == "true":
+        return Ok(SdnValue.Bool(true))
+    if trimmed == "false":
+        return Ok(SdnValue.Bool(false))
+    # Quoted string (escape sequences \\ \" \n \t \r are decoded)
+    if trimmed.starts_with("\""):
+        match sdn_decode_quoted_scalar_v1(trimmed):
+            case Ok(inner): return Ok(SdnValue.String(inner))
+            case Err(reason): return Err(reason)
+    # Validate delimiters before the inline readers remove their outer pair.
+    # Otherwise a missing nested closer can make the reader discard a scalar's
+    # final byte and silently turn e.g. 10000 into 1000.
+    if trimmed.starts_with("[") or trimmed.starts_with("{{"):
+        match _sdn_collection_depth(trimmed, complete: true):
+            case Err(reason): return Err(reason)
+            case Ok(depth):
+                if depth != 0:
+                    return Err("unterminated collection")
+    # Inline array: [a, b, c]
+    if trimmed.starts_with("["):
+        return Ok(_sdn_parse_inline_array(trimmed))
+    # Inline dict: {key: value, ...}
+    if trimmed.starts_with("{{"):
+        return Ok(_sdn_parse_inline_dict(trimmed))
+    # Table: first line `|h1, h2|`, following lines are comma-separated rows.
+    # Falls through to bare-string handling when the header is malformed.
+    if trimmed.starts_with("|"):
+        val nl = _sdn_index_of(trimmed, "\n")
+        var first_line = trimmed
+        if nl >= 0:
+            first_line = trimmed.slice(0, nl)
+        val fl = first_line.trim()
+        if fl.byte_len() >= 2 and fl.slice(fl.byte_len() - 1, fl.byte_len()) == "|":
+            return _sdn_parse_table(trimmed)
+    # Block mapping: one or more "key: value" / "key = value" lines. Route on a
+    # top-level separator so collection entries like `items = [1, 2, 3]` (which
+    # contain no top-level `:`) are still parsed as a mapping, not a bare string.
+    if _sdn_top_sep(trimmed) >= 0 or _sdn_has_named_table(trimmed):
+        return _sdn_parse_mapping(trimmed)
+    # Integer
+    if _looks_like_int(trimmed):
+        var bytes: [u8] = []
+        val length = trimmed.byte_len()
+        var index = 0
+        while index < length:
+            bytes.push(trimmed.byte_at(index) as u8)
+            index = index + 1
+        match sdn_integer_from_span_v1(bytes, 0, bytes.len()):
+            case Ok(value): return Ok(SdnValue.Int(value))
+            case Err(reason): return Err(reason)
+    # Float
+    if _looks_like_float(trimmed):
+        return Ok(SdnValue.Float(trimmed.to_float()))
+    # Bare string / identifier
+    Ok(SdnValue.String(trimmed))
+
+fn _sdn_strip_utf8_bom(source: text) -> text:
+    if source.byte_len() >= 3 and source.byte_at(0) == 0xEF and source.byte_at(1) == 0xBB and source.byte_at(2) == 0xBF:
+        return source.slice(3, source.byte_len())
+    source
+
+# Leading full-line `#` comments (and blank lines) carry no value. Only the
+# block-mapping route skipped them; a document whose first line was a comment
+# and whose body was an inline dict/array/table/scalar fell through to the
+# shape heuristics with `#` as its first byte and parsed as one bare String.
+fn _sdn_strip_leading_comment_lines(source: text) -> text:
+    val clean = _sdn_strip_utf8_bom(source)
+    val n = clean.byte_len()
+    var pos = 0
+    while pos < n:
+        var first = pos
+        while first < n:
+            val b = clean.byte_at(first)
+            if b != 32 and b != 9 and b != 13 and b != 11 and b != 12:
+                break
+            first = first + 1
+        if first == n:
+            break
+        # Only comment lines need their body scanned. Most calls here parse a
+        # single scalar inside a sequence; keep those calls constant-time.
+        val b = clean.byte_at(first)
+        if b != 35 and b != 10:
+            if pos == 0:
+                return clean
+            return clean.slice(pos, n)
+        var line_end = first
+        while line_end < n and clean.byte_at(line_end) != 10:
+            line_end = line_end + 1
+        pos = line_end + 1
+    ""
+
+fn _looks_like_float(s: text) -> bool:
+    if s.len() == 0:
+        return false
+    var i = 0
+    if s.substring(0, 1) == "-":
+        i = 1
+    if i >= s.byte_len():
+        return false
+    val digits = "0123456789"
+    var dots = 0
+    var seen_digit = false
+    while i < s.byte_len():
+        val ch = s.substring(i, i + 1)
+        if ch == ".":
+            dots = dots + 1
+        else:
+            if digits.contains(ch):
+                seen_digit = true
+            else:
+                return false
+        i = i + 1
+    seen_digit and dots == 1
+
+fn _looks_like_int(s: text) -> bool:
+    if s.len() == 0:
+        return false
+    var i = 0
+    if s.substring(0, 1) == "-":
+        i = 1
+    if i >= s.byte_len():
+        return false
+    val digits = "0123456789"
+    while i < s.byte_len():
+        if not digits.contains(s.substring(i, i + 1)):
+            return false
+        i = i + 1
+    true
+
+# Parse SDN source text with source-location spans.
+# Returns Ok((SdnValue, Dict<text, SdnSpan>)) or Err(error message).
+# The span map keys are dotted paths ("extension.id", "contributes.commands.0")
+# and the SdnSpan carries the 1-based line/column where that key (or array
+# element) starts. Block mappings and indexed block-sequence entries retain
+# original rows and columns, including nested single-line inline collections.
+# Multiline inline collection interiors remain best-effort.
+fn parse_with_spans(source: text) -> Result<(SdnValue, Dict<text, SdnSpan>), text>:
+    val result = parse(source)
+    match result:
+        case Ok(v):
+            var spans: Dict<text, SdnSpan> = {}
+            for e in _sdn_collect_span_entries(source):
+                spans[e.path] = SdnSpan.at(e.line, e.col)
+            Ok((v, spans))
+        case Err(e):
+            Err(e)
+
+# Parse SDN source text, additionally reporting non-fatal issues.
+# Currently reported: duplicate dict keys ("duplicate_key"), which the default
+# `parse` silently resolves last-wins. The parsed value is identical to what
+# `parse` returns — issue collection never changes parse behavior.
+pub fn parse_with_issues(source: text) -> Result<(SdnValue, [SdnIssue]), text>:
+    match parse(source):
+        case Ok(v):
+            Ok((v, _sdn_collect_issues(source)))
+        case Err(e):
+            Err(e)
+
+# Parse SDN source text, returning BOTH the source-location span map
+# (see `parse_with_spans`) and the non-fatal issue list (see
+# `parse_with_issues`) in a single pass. Consumers that need to locate
+# diagnostics (e.g. duplicate-key issues) against real source lines/columns
+# without parsing twice should use this instead of calling both separately.
+pub fn parse_with_spans_and_issues(source: text) -> Result<(SdnValue, Dict<text, SdnSpan>, [SdnIssue]), text>:
+    match parse(source):
+        case Ok(v):
+            var spans: Dict<text, SdnSpan> = {}
+            for e in _sdn_collect_span_entries(source):
+                spans[e.path] = SdnSpan.at(e.line, e.col)
+            Ok((v, spans, _sdn_collect_issues(source)))
+        case Err(e):
+            Err(e)
+
+# ---- block-mapping helpers ----
+
+fn _sdn_index_of(s: text, ch: text) -> i64:
+    var i = 0
+    while i < s.byte_len():
+        if s.substring(i, i + 1) == ch:
+            return i
+        i = i + 1
+    -1
+
+fn _sdn_strip_inline_comment(s: text) -> text:
+    if not s.contains("#"):
+        return s
+    val n = s.byte_len()
+    var in_str = false
+    var escaped = false
+    var i = 0
+    while i < n:
+        val c = s.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif c == 92:
+                escaped = true
+            elif c == 34:
+                in_str = false
+        else:
+            if c == 34:
+                in_str = true
+            elif c == 35:
+                return s.slice(0, i)
+        i = i + 1
+    s
+
+fn _sdn_split_lines(s: text) -> [text]:
+    # Split with the runtime's text primitive. A byte_at loop repeatedly
+    # materializes the source text in the self-hosted interpreter.
+    val lines = s.split("\n")
+    if not s.contains("\r"):
+        return lines
+    var out: [text] = []
+    for line in lines:
+        if line.ends_with("\r"):
+            out.push(line.slice(0, line.byte_len() - 1))
+        else:
+            out.push(line)
+    out
+
+fn _sdn_parse_mapping(source: text) -> Result<SdnValue, text>:
+    val lines = _sdn_split_lines(source)
+    if _sdn_next_is_seq(lines, 0, 0):
+        match _sdn_parse_seq(lines, 0, 0):
+            case Ok(sq):
+                return Ok(SdnValue.Array(sq.0))
+            case Err(e): return Err(e)
+    match _sdn_parse_block(lines, 0, 0):
+        case Ok(result): Ok(result.0)
+        case Err(e): Err(e)
+
+# Count leading-space indentation of a line.
+fn _sdn_indent(line: text) -> i64:
+    val n = line.byte_len()
+    var i = 0
+    while i < n and line.byte_at(i) == 32:
+        i = i + 1
+    i
+
+# Decode a mapping key token. JSON-form documents ({"k": "v"}) reach the block
+# mapper with the key quotes still attached; decode quoted keys so .get("k")
+# works instead of .get("\"k\""). Unterminated or undecodable quotes keep the
+# raw token rather than failing the whole document.
+fn _sdn_decode_key(raw_key: text) -> text:
+    if raw_key.byte_len() >= 2 and raw_key.starts_with("\"") and raw_key.ends_with("\""):
+        match sdn_decode_quoted_scalar_v1(raw_key):
+            case Ok(k): k
+            case Err(_reason): raw_key
+    else:
+        raw_key
+
+# Parse a block of `key: value` / `key = value` lines whose indentation is
+# >= `indent` into a Dict. A key with an empty value followed by more-indented
+# lines nests those lines as its value (indent-based hierarchy). Returns the
+# Dict and the index of the first line NOT consumed by this block.
+fn _sdn_parse_block(lines: [text], start: i64, indent: i64) -> Result<(SdnValue, i64), text>:
+    var m: Dict<text, SdnValue> = {}
+    var i = start
+    var running = true
+    while running and i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+        else:
+            val ind = _sdn_indent(line)
+            if ind < indent:
+                running = false
+            else:
+                val t = line.trim()
+                val ci = _sdn_top_sep(t)
+                if t.starts_with("#"):
+                    # A `#` line is a comment. Without this it fell through to
+                    # the `key: value` branch below, so a commented line that
+                    # happened to carry a colon became a real dict key —
+                    # silent corruption rather than a parse error.
+                    i = i + 1
+                elif ci < 0:
+                    # Named table: `name |h1, h2|` with rows indented deeper
+                    # than the header line. The anonymous top-level `|h1, h2|`
+                    # form was already supported; the NAMED form is what every
+                    # table SDN in this repo actually uses
+                    # (config/check/must_check_gates.sdn,
+                    # config/api/api_registry.sdn), and without it such a file
+                    # parses to a bare string with the table silently dropped.
+                    val tbl = _sdn_block_table(lines, i, ind, t)
+                    if tbl.2 == "":
+                        i = i + 1
+                    else:
+                        m[tbl.2] = tbl.0
+                        i = tbl.1
+                else:
+                    val key = _sdn_decode_key(t.slice(0, ci).trim())
+                    val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
+                    if valstr == "":
+                        # Nested block. A deeper-indented run of `- ` lines is a
+                        # block SEQUENCE, not a mapping whose keys start with a
+                        # dash (which silently collapsed to last-wins before).
+                        if _sdn_next_is_seq(lines, i + 1, ind + 1):
+                            match _sdn_parse_seq(lines, i + 1, ind + 1):
+                                case Ok(sq):
+                                    m[key] = SdnValue.Array(sq.0)
+                                    i = sq.1
+                                case Err(e):
+                                    return Err(e)
+                        else:
+                            match _sdn_parse_block(lines, i + 1, ind + 1):
+                                case Ok(child):
+                                    val child_value: SdnValue = child.0
+                                    val child_next: i64 = child.1
+                                    m[key] = child_value
+                                    i = child_next
+                                case Err(e):
+                                    return Err(e)
+                    else:
+                        match _sdn_value_span_lines(lines, i, valstr, key):
+                            case Err(e):
+                                return Err(e)
+                            case Ok(sp):
+                                val value_source = sp.0
+                                i = sp.1
+                                match parse(value_source):
+                                    case Ok(v):
+                                        m[key] = v
+                                    case Err(e):
+                                        return Err(e)
+                                i = i + 1
+    Ok((SdnValue.Dict(m), i))
+
+# True when the first non-blank line at or beyond `start` is indented >= `indent`
+# and begins a block-sequence item (`- ...`).
+fn _sdn_next_is_seq(lines: [text], start: i64, indent: i64) -> bool:
+    var i = start
+    while i < lines.len():
+        val t = lines[i].trim()
+        if t == "":
+            i = i + 1
+        else:
+            if _sdn_indent(lines[i]) < indent:
+                return false
+            return t.starts_with("- ") or t == "-"
+    false
+
+fn _sdn_spaces(n: i64) -> text:
+    var s = ""
+    var i = 0
+    while i < n:
+        s = s + " "
+        i = i + 1
+    s
+
+# Parse a run of block-sequence items (`- ...`) at indentation >= `indent` into
+# a list of SdnValue. An item whose remainder holds a top-level `key: value`
+# pair becomes a mapping built from the rewritten dash line plus every line
+# indented deeper than the dash. Returns the items and the index of the first
+# line NOT consumed.
+fn _sdn_parse_seq(lines: [text], start: i64, indent: i64) -> Result<([SdnValue], i64), text>:
+    var items: [SdnValue] = []
+    var i = start
+    # A run of equally indented, unescaped quoted scalars needs no
+    # mapping scratch or child scan. Leave the final row to the general
+    # parser since it may own deeper lines. Preserve i on any fallback.
+    if start < lines.len():
+        val depth = _sdn_indent(lines[start])
+        if depth >= indent:
+            val marker = lines[start].slice(0, depth) + "- \""
+            while i + 1 < lines.len() and lines[i + 1].starts_with(marker):
+                val row = lines[i]
+                if not row.starts_with(marker) or not row.ends_with("\"") or row.contains("\\"):
+                    break
+                val parts = row.split("\"")
+                if parts.len() != 3 or parts[2] != "":
+                    break
+                items.push(SdnValue.String(parts[1]))
+                i += 1
+    var running = true
+    while running and i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+        else:
+            val ind = _sdn_indent(line)
+            val t = line.trim()
+            if ind < indent or not (t.starts_with("- ") or t == "-"):
+                running = false
+            else:
+                var rest = ""
+                if t.byte_len() > 1:
+                    rest = _sdn_strip_inline_comment(t.slice(2, t.byte_len())).trim()
+                # Build the reindented item body only for mappings. Scalar
+                # lists (such as source_paths) do not consume that scratch.
+                val mapping = _sdn_top_sep(rest) >= 0
+                var body: [text] = []
+                if mapping:
+                    body.push(_sdn_spaces(ind + 2) + rest)
+                var j = i + 1
+                var inner = true
+                while inner and j < lines.len():
+                    val child_line = lines[j]
+                    if child_line.trim() == "" or _sdn_indent(child_line) > ind:
+                        if mapping:
+                            body.push(child_line)
+                        j = j + 1
+                    else:
+                        inner = false
+                if mapping:
+                    match _sdn_parse_block(body, 0, ind + 2):
+                        case Ok(child):
+                            items.push(child.0)
+                        case Err(e):
+                            return Err(e)
+                elif rest.starts_with("\""):
+                    match sdn_decode_quoted_scalar_v1(rest):
+                        case Ok(value):
+                            items.push(SdnValue.String(value))
+                        case Err(e):
+                            return Err(e)
+                else:
+                    match parse(rest):
+                        case Ok(v):
+                            items.push(v)
+                        case Err(e):
+                            return Err(e)
+                i = j
+    Ok((items, i))
+
+# Return the number of unclosed collection delimiters, rejecting mismatched
+# closers. Delimiters inside quoted strings, including after escaped quotes,
+# are data rather than structure.
+struct _SdnScanState:
+    stack: [i64]
+    in_str: bool
+    escaped: bool
+    root_end: i64
+
+fn _sdn_scan_collection_segment(s: text, state: _SdnScanState, base_offset: i64, complete: bool) -> Result<_SdnScanState, text>:
+    val n = s.byte_len()
+    var stack: [i64] = state.stack
+    var in_str = state.in_str
+    var escaped = state.escaped
+    var root_end = state.root_end
+    var i = 0
+    while i < n:
+        val c = s.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            else:
+                if c == 92:       # \
+                    escaped = true
+                else:
+                    if c == 34:   # "
+                        in_str = false
+        else:
+            if c == 34:
+                in_str = true
+            else:
+                if c == 123 or c == 91:       # { or [
+                    stack.push(c)
+                else:
+                    if c == 125 or c == 93:   # } or ]
+                        if stack.len() == 0:
+                            return Err("unexpected collection closer")
+                        val opener = stack[stack.len() - 1]
+                        if (c == 125 and opener != 123) or (c == 93 and opener != 91):
+                            return Err("mismatched collection closer")
+                        stack.pop()
+                        if complete and stack.len() == 0 and root_end < 0:
+                            root_end = base_offset + i
+        i = i + 1
+    Ok(_SdnScanState(stack: stack, in_str: in_str, escaped: escaped, root_end: root_end))
+
+fn _sdn_collection_depth(s: text, complete: bool = false) -> Result<i64, text>:
+    val init = _SdnScanState(stack: [], in_str: false, escaped: false, root_end: -1)
+    match _sdn_scan_collection_segment(s, init, 0, complete):
+        case Err(e):
+            return Err(e)
+        case Ok(st):
+            val depth = st.stack.len()
+            val expected_end = s.byte_len() - 1
+            if complete and depth == 0 and st.root_end != expected_end:
+                return Err("text after collection")
+            Ok(depth)
+
+# Index of the first top-level `=` or `:` separator, skipping any that sit
+# inside an inline {}/[] collection or a "" string. Returns -1 if none.
+# ponytail: byte-scan assumes ASCII structural chars (SDN keys/seps are ASCII).
+fn _sdn_top_sep(s: text) -> i64:
+    if not s.contains(":") and not s.contains("="):
+        return -1
+    val length = s.byte_len()
+    var depth = 0
+    var in_str = false
+    var escaped = false
+    var i = 0
+    while i < length:
+        val c = s.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            else:
+                if c == 92:
+                    escaped = true
+                else:
+                    if c == 34:
+                        in_str = false
+        else:
+            if c == 34:
+                in_str = true
+            elif c == 35:
+                while i < length and s.byte_at(i) != 10:
+                    i = i + 1
+                continue
+            else:
+                if c == 123 or c == 91:        # { or [
+                    depth = depth + 1
+                else:
+                    if c == 125 or c == 93:    # } or ]
+                        depth = depth - 1
+                    else:
+                        if depth == 0 and (c == 61 or c == 58):  # = or :
+                            # `scheme://` starts a bare URI scalar, so neither
+                            # this colon nor a later `:port` is a separator.
+                            if c == 58 and i + 2 < length and s.byte_at(i + 1) == 47 and s.byte_at(i + 2) == 47:
+                                return -1
+                            return i
+        i = i + 1
+    -1
+
+# Split on top-level commas or newlines, ignoring separators inside nested
+# {}/[] or "". The newline form supports SDN arrays whose entries are written
+# one per line without commas.
+# Returns trimmed, non-empty parts.
+# ponytail: ASCII structural chars only.
+fn _sdn_split_top_commas(s: text) -> [text]:
+    var out: [text] = []
+    val b = text_to_bytes(s)
+    var depth = 0
+    var in_str = false
+    var escaped = false
+    var start = 0
+    var i = 0
+    while i < b.len():
+        val c = b[i].to_i64()
+        if in_str:
+            if escaped:
+                escaped = false
+            else:
+                if c == 92:
+                    escaped = true
+                else:
+                    if c == 34:
+                        in_str = false
+        else:
+            if c == 34:
+                in_str = true
+            else:
+                if c == 123 or c == 91:
+                    depth = depth + 1
+                else:
+                    if c == 125 or c == 93:
+                        depth = depth - 1
+                    else:
+                        if depth == 0 and (c == 44 or c == 10):  # , or newline
+                            val part = s.slice(start, i).trim()
+                            if part != "":
+                                out.push(part)
+                            start = i + 1
+        i = i + 1
+    val last = s.slice(start, s.byte_len()).trim()
+    if last != "":
+        out.push(last)
+    out
+
+# Parse an inline array `[a, b, c]` into SdnValue.Array, recursing on elements.
+fn _sdn_parse_inline_array(s: text) -> SdnValue:
+    val inner = s.slice(1, s.byte_len() - 1).trim()
+    var items: [SdnValue] = []
+    if inner != "":
+        for part in _sdn_split_top_commas(inner):
+            match parse(part):
+                case Ok(v):
+                    items.push(v)
+                case Err(_):
+                    items.push(SdnValue.String(part))
+    SdnValue.Array(items)
+
+# Parse an inline dict `{key: value, ...}` into SdnValue.Dict, recursing on values.
+fn _sdn_parse_inline_dict(s: text) -> SdnValue:
+    val inner = s.slice(1, s.byte_len() - 1).trim()
+    var m: Dict<text, SdnValue> = {}
+    if inner != "":
+        for pair in _sdn_split_top_commas(inner):
+            val ci = _sdn_top_sep(pair)
+            if ci >= 0:
+                val key = _sdn_decode_key(pair.slice(0, ci).trim())
+                val valstr = pair.slice(ci + 1, pair.byte_len()).trim()
+                match parse(valstr):
+                    case Ok(v):
+                        m[key] = v
+                    case Err(_):
+                        m[key] = SdnValue.String(valstr)
+    SdnValue.Dict(m)
+
+# ---- string unescaping ----
+
+# Decode the escape sequences the canonical encoder emits: \\ \" \n \t \r.
+# Unknown escapes are preserved verbatim (backslash kept).
+fn _sdn_unescape(s: text) -> text:
+    if not s.contains("\\"):
+        return s
+    # Accumulate parts and join ONCE; the old `out = out + ch` per character
+    # was O(n^2) on every escaped string (each concat re-copied the prefix).
+    var parts: [text] = []
+    var i = 0
+    while i < s.byte_len():
+        val ch = s.substring(i, i + 1)
+        if ch == "\\" and i + 1 < s.byte_len():
+            val nx = s.substring(i + 1, i + 2)
+            if nx == "n":
+                parts.push("\n")
+            else:
+                if nx == "t":
+                    parts.push("\t")
+                else:
+                    if nx == "r":
+                        parts.push("\r")
+                    else:
+                        if nx == "\"" or nx == "\\":
+                            parts.push(nx)
+                        else:
+                            parts.push(ch + nx)
+            i = i + 2
+        else:
+            parts.push(ch)
+            i = i + 1
+    parts.join("")
+
+# ---- table parsing ----
+
+# True when the document contains at least one `name |h1, h2|` header line.
+# A document made only of named tables carries no top-level `:` or `=`, so
+# without this it never reached the block parser and came back as one bare
+# string. Deliberately conservative: the name must be a single non-empty
+# token with no whitespace, so prose that merely contains a `|` is not
+# mistaken for a table.
+fn _sdn_has_named_table(source: text) -> bool:
+    for line in _sdn_split_lines(source):
+        val t = line.trim()
+        if t.len() >= 3 and not t.starts_with("#") and not t.starts_with("|"):
+            if t.slice(t.byte_len() - 1, t.byte_len()) == "|":
+                val bar = _sdn_index_of(t, "|")
+                if bar > 0:
+                    val name = t.slice(0, bar).trim()
+                    if name != "" and not name.contains(" "):
+                        return true
+    false
+
+# Recognise a NAMED table inside a block mapping: a line `name |h1, h2|`
+# whose rows are the following lines indented deeper than the header, ending
+# at the first blank line or the first line not indented deeper.
+#
+# Returns `(table, next_index, name)`. A `name` of "" means the line is not a
+# named-table header and the caller should fall through — the recogniser is
+# deliberately conservative, so a line that merely contains a `|` is left
+# alone.
+fn _sdn_block_table(lines: [text], start: i64, indent: i64, header: text) -> (SdnValue, i64, text):
+    val none_result = (SdnValue.Null, start, "")
+    val bar = _sdn_index_of(header, "|")
+    if bar <= 0:
+        return none_result
+    if header.slice(header.byte_len() - 1, header.byte_len()) != "|":
+        return none_result
+    val name = header.slice(0, bar).trim()
+    if name == "":
+        return none_result
+    val table_header = header.slice(bar, header.byte_len())
+    var j = start + 1
+    var running = true
+    while running and j < lines.len():
+        if lines[j].trim() == "":
+            running = false
+        else:
+            if _sdn_indent(lines[j]) > indent:
+                j = j + 1
+            else:
+                running = false
+    match _sdn_parse_table_lines(table_header, lines, start + 1, j):
+        case Ok(v): (v, j, name)
+        case Err(_): none_result
+
+# Parse a table: header line `|h1, h2|` plus rows[row_start..row_end], each
+# non-empty line a comma-separated row of scalar values.
+fn _sdn_parse_table_lines(header_line: text, lines: [text], row_start: i64, row_end: i64) -> Result<SdnValue, text>:
+    val first = header_line.trim()
+    if first.byte_len() < 2:
+        return Err("malformed table header")
+    val header_inner = first.slice(1, first.byte_len() - 1)
+    var headers: [text] = []
+    for part in _sdn_split_top_commas(header_inner):
+        headers.push(part)
+    var rows: [[SdnValue]] = []
+    var i = row_start
+    while i < row_end:
+        val t = lines[i].trim()
+        if t != "":
+            var row: [SdnValue] = []
+            for cell in _sdn_split_top_commas(t):
+                match parse(cell):
+                    case Ok(v):
+                        row.push(v)
+                    case Err(_):
+                        row.push(SdnValue.String(cell))
+            rows.push(row)
+        i = i + 1
+    Ok(SdnValue.Table(headers, rows))
+
+fn _sdn_parse_table(source: text) -> Result<SdnValue, text>:
+    val lines = _sdn_split_lines(source)
+    _sdn_parse_table_lines(lines[0], lines, 1, lines.len())
+
+# ---- span / issue walkers ----
+
+fn _sdn_join_path(prefix: text, key: text) -> text:
+    if prefix == "": key else: prefix + "." + key
+
+fn _sdn_list_has(xs: [text], k: text) -> bool:
+    for x in xs:
+        if x == k:
+            return true
+    false
+
+# Collect a multi-line inline collection value starting at lines[start].
+# Returns (full value source, index of the last consumed line).
+fn _sdn_value_span_lines(lines: [text], start: i64, first: text, key: text) -> Result<(text, i64), text>:
+    var i = start
+    if not (first.starts_with("[") or first.starts_with("{{")):
+        return Ok((first, i))
+    val init = _SdnScanState(stack: [], in_str: false, escaped: false, root_end: -1)
+    var state = init
+    match _sdn_scan_collection_segment(first, init, 0, false):
+        case Err(e):
+            return Err(e)
+        case Ok(st):
+            state = st
+    if state.stack.len() == 0:
+        return Ok((first, i))
+    var parts: [text] = [first]
+    while state.stack.len() > 0:
+        i = i + 1
+        if i >= lines.len():
+            return Err("unterminated collection for key '" + key + "'")
+        val line = lines[i].trim()
+        parts.push(line)
+        # Newline separator consumes any trailing backslash escape before the next line.
+        val next_init = _SdnScanState(
+            stack: state.stack,
+            in_str: state.in_str,
+            escaped: false,
+            root_end: state.root_end
+        )
+        match _sdn_scan_collection_segment(line, next_init, 0, false):
+            case Err(e):
+                return Err(e)
+            case Ok(st):
+                state = st
+    Ok((parts.join("\n"), i))
+
+# 1-based column at which the value part of a `key: value` line begins.
+fn _sdn_value_col(line: text, ind: i64, ci: i64) -> i64:
+    var j = ind + ci + 1
+    while j < line.byte_len() and line.substring(j, j + 1) == " ":
+        j = j + 1
+    j + 1
+
+# Like _sdn_split_top_commas but also reports each trimmed part's offset
+# within `s` (offset of the part's first non-space character).
+fn _sdn_split_top_commas_offsets(s: text) -> [SdnPartOffset]:
+    var out: [SdnPartOffset] = []
+    val b = text_to_bytes(s)
+    var depth = 0
+    var in_str = false
+    var escaped = false
+    var start = 0
+    var i = 0
+    while i < b.len():
+        val c = b[i].to_i64()
+        if in_str:
+            if escaped:
+                escaped = false
+            else:
+                if c == 92:
+                    escaped = true
+                else:
+                    if c == 34:
+                        in_str = false
+        else:
+            if c == 34:
+                in_str = true
+            else:
+                if c == 123 or c == 91:
+                    depth = depth + 1
+                else:
+                    if c == 125 or c == 93:
+                        depth = depth - 1
+                    else:
+                        if depth == 0 and (c == 44 or c == 10):  # , or newline
+                            val raw = s.slice(start, i)
+                            val part = raw.trim()
+                            if part != "":
+                                out.push(SdnPartOffset(part: part, offset: start + _sdn_indent(raw)))
+                            start = i + 1
+        i = i + 1
+    val raw_last = s.slice(start, s.byte_len())
+    val last = raw_last.trim()
+    if last != "":
+        out.push(SdnPartOffset(part: last, offset: start + _sdn_indent(raw_last)))
+    out
+
+# SdnSpan entries for a SINGLE-LINE inline collection `s` ("[...]" or "{...}").
+# `colbase` is the 1-based column of the opening bracket.
+fn _sdn_inline_spans(s: text, prefix: text, line: i64, colbase: i64) -> [SdnSpanEntry]:
+    var out: [SdnSpanEntry] = []
+    if s.byte_len() < 2:
+        return out
+    val is_dict = s.starts_with("{{")
+    val inner = s.slice(1, s.byte_len() - 1)
+    var idx = 0
+    for p in _sdn_split_top_commas_offsets(inner):
+        val pcol = colbase + 1 + p.offset
+        if is_dict:
+            val ci = _sdn_top_sep(p.part)
+            if ci >= 0:
+                val key = _sdn_decode_key(p.part.slice(0, ci).trim())
+                val path = _sdn_join_path(prefix, key)
+                out.push(SdnSpanEntry(path: path, line: line, col: pcol))
+                val vs = p.part.slice(ci + 1, p.part.byte_len()).trim()
+                if vs.starts_with("[") or vs.starts_with("{{"):
+                    var j = ci + 1
+                    while j < p.part.byte_len() and p.part.substring(j, j + 1) == " ":
+                        j = j + 1
+                    for e in _sdn_inline_spans(vs, path, line, pcol + j):
+                        out.push(e)
+        else:
+            val path = _sdn_join_path(prefix, idx.to_text())
+            out.push(SdnSpanEntry(path: path, line: line, col: pcol))
+            if p.part.starts_with("[") or p.part.starts_with("{{"):
+                for e in _sdn_inline_spans(p.part, path, line, pcol):
+                    out.push(e)
+        idx = idx + 1
+    out
+
+# Mirror _sdn_parse_seq's item boundary without reparsing values. Each item
+# owns its own mapping scope; copied body lines retain their original row and
+# first-key column even when more than one space follows the dash.
+fn _sdn_span_seq(lines: [text], start: i64, indent: i64, prefix: text, line_base: i64) -> ([SdnSpanEntry], i64):
+    var out: [SdnSpanEntry] = []
+    var i = start
+    var index = 0
+    var running = true
+    while running and i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+        else:
+            val ind = _sdn_indent(line)
+            val trimmed = line.trim()
+            if ind < indent or not (trimmed.starts_with("- ") or trimmed == "-"):
+                running = false
+            else:
+                var content_start = ind + 1
+                while content_start < line.byte_len() and line.substring(content_start, content_start + 1) == " ":
+                    content_start = content_start + 1
+                val rest = _sdn_strip_inline_comment(line.slice(content_start, line.byte_len())).trim()
+                val path = _sdn_join_path(prefix, index.to_text())
+                var body: [text] = [_sdn_spaces(ind + 2) + rest]
+                var j = i + 1
+                var inner = true
+                while inner and j < lines.len():
+                    if lines[j].trim() == "":
+                        body.push(lines[j])
+                        j = j + 1
+                    elif _sdn_indent(lines[j]) > ind:
+                        body.push(lines[j])
+                        j = j + 1
+                    else:
+                        inner = false
+                out.push(SdnSpanEntry(path: path, line: line_base + i + 1, col: content_start + 1))
+                if _sdn_top_sep(rest) >= 0:
+                    val child = _sdn_span_block(body, 0, ind + 2, path, line_base + i)
+                    for entry in child.0:
+                        # Parse using the same normalized dash head as the
+                        # value parser; restore only first-line coordinates.
+                        if entry.line == line_base + i + 1:
+                            out.push(SdnSpanEntry(path: entry.path, line: entry.line, col: entry.col + content_start - (ind + 2)))
+                        else:
+                            out.push(entry)
+                elif rest.starts_with("[") or rest.starts_with("{{"):
+                    for entry in _sdn_inline_spans(rest, path, line_base + i + 1, content_start + 1):
+                        out.push(entry)
+                index = index + 1
+                i = j
+    (out, i)
+
+# Only root mapping admission and empty-valued mapping children select a
+# sequence. An item body itself must stay a mapping, like _sdn_parse_seq.
+fn _sdn_span_nested(lines: [text], start: i64, indent: i64, prefix: text, line_base: i64) -> ([SdnSpanEntry], i64):
+    if _sdn_next_is_seq(lines, start, indent):
+        return _sdn_span_seq(lines, start, indent, prefix, line_base)
+    _sdn_span_block(lines, start, indent, prefix, line_base)
+
+# Walk a mapping using the same boundaries as _sdn_parse_block.
+fn _sdn_span_block(lines: [text], start: i64, indent: i64, prefix: text, line_base: i64 = 0) -> ([SdnSpanEntry], i64):
+    var out: [SdnSpanEntry] = []
+    var i = start
+    var running = true
+    while running and i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+        else:
+            val ind = _sdn_indent(line)
+            if ind < indent:
+                running = false
+            else:
+                val t = line.trim()
+                val ci = _sdn_top_sep(t)
+                if t.starts_with("#") or ci < 0:
+                    i = i + 1
+                else:
+                    val key = _sdn_decode_key(t.slice(0, ci).trim())
+                    val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
+                    val path = _sdn_join_path(prefix, key)
+                    out.push(SdnSpanEntry(path: path, line: line_base + i + 1, col: ind + 1))
+                    if valstr == "":
+                        val child = _sdn_span_nested(lines, i + 1, ind + 1, path, line_base)
+                        for e in child.0:
+                            out.push(e)
+                        i = child.1
+                    else:
+                        match _sdn_value_span_lines(lines, i, valstr, key):
+                            case Err(_):
+                                i = i + 1
+                            case Ok(consumed):
+                                if consumed.1 == i and (valstr.starts_with("[") or valstr.starts_with("{{")):
+                                    for e in _sdn_inline_spans(valstr, path, line_base + i + 1, _sdn_value_col(line, ind, ci)):
+                                        out.push(e)
+                                i = consumed.1 + 1
+    (out, i)
+
+fn _sdn_collect_span_entries(source: text) -> [SdnSpanEntry]:
+    val trimmed = source.trim()
+    if trimmed == "":
+        return []
+    if trimmed.starts_with("\"") or trimmed.starts_with("|"):
+        return []
+    if trimmed.starts_with("[") or trimmed.starts_with("{{"):
+        if not trimmed.contains("\n"):
+            return _sdn_inline_spans(trimmed, "", 1, _sdn_indent(source) + 1)
+        return []
+    if _sdn_top_sep(trimmed) >= 0:
+        val r = _sdn_span_nested(_sdn_split_lines(source), 0, 0, "", 0)
+        return r.0
+    []
+
+# Duplicate-key issues within a SINGLE-LINE inline collection.
+fn _sdn_inline_dup_issues(s: text, prefix: text, line: i64, colbase: i64) -> [SdnIssue]:
+    var out: [SdnIssue] = []
+    if s.byte_len() < 2:
+        return out
+    val is_dict = s.starts_with("{{")
+    val inner = s.slice(1, s.byte_len() - 1)
+    var seen: [text] = []
+    var idx = 0
+    for p in _sdn_split_top_commas_offsets(inner):
+        val pcol = colbase + 1 + p.offset
+        if is_dict:
+            val ci = _sdn_top_sep(p.part)
+            if ci >= 0:
+                val key = _sdn_decode_key(p.part.slice(0, ci).trim())
+                val path = _sdn_join_path(prefix, key)
+                if _sdn_list_has(seen, key):
+                    out.push(SdnIssue(kind: "duplicate_key", path: path, message: "duplicate key '" + key + "'", line: line, col: pcol))
+                else:
+                    seen.push(key)
+                val vs = p.part.slice(ci + 1, p.part.byte_len()).trim()
+                if vs.starts_with("[") or vs.starts_with("{{"):
+                    var j = ci + 1
+                    while j < p.part.byte_len() and p.part.substring(j, j + 1) == " ":
+                        j = j + 1
+                    for e in _sdn_inline_dup_issues(vs, path, line, pcol + j):
+                        out.push(e)
+        else:
+            if p.part.starts_with("[") or p.part.starts_with("{{"):
+                for e in _sdn_inline_dup_issues(p.part, _sdn_join_path(prefix, idx.to_text()), line, pcol):
+                    out.push(e)
+        idx = idx + 1
+    out
+
+# Mirror _sdn_parse_seq's item boundary without reparsing values. Each item
+# owns its own mapping scope; copied body lines retain their original row and
+# first-key column even when more than one space follows the dash.
+fn _sdn_issue_seq(lines: [text], start: i64, indent: i64, prefix: text, line_base: i64) -> ([SdnIssue], i64):
+    var out: [SdnIssue] = []
+    var i = start
+    var index = 0
+    var running = true
+    while running and i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+        else:
+            val ind = _sdn_indent(line)
+            val trimmed = line.trim()
+            if ind < indent or not (trimmed.starts_with("- ") or trimmed == "-"):
+                running = false
+            else:
+                var content_start = ind + 1
+                while content_start < line.byte_len() and line.substring(content_start, content_start + 1) == " ":
+                    content_start = content_start + 1
+                val rest = _sdn_strip_inline_comment(line.slice(content_start, line.byte_len())).trim()
+                val path = _sdn_join_path(prefix, index.to_text())
+                var body: [text] = [_sdn_spaces(ind + 2) + rest]
+                var j = i + 1
+                var inner = true
+                while inner and j < lines.len():
+                    if lines[j].trim() == "":
+                        body.push(lines[j])
+                        j = j + 1
+                    elif _sdn_indent(lines[j]) > ind:
+                        body.push(lines[j])
+                        j = j + 1
+                    else:
+                        inner = false
+                if _sdn_top_sep(rest) >= 0:
+                    val child = _sdn_issue_block(body, 0, ind + 2, path, line_base + i)
+                    for entry in child.0:
+                        # Parse using the same normalized dash head as the
+                        # value parser; restore only first-line coordinates.
+                        if entry.line == line_base + i + 1:
+                            out.push(SdnIssue(kind: entry.kind, path: entry.path, message: entry.message, line: entry.line, col: entry.col + content_start - (ind + 2)))
+                        else:
+                            out.push(entry)
+                elif rest.starts_with("[") or rest.starts_with("{{"):
+                    for entry in _sdn_inline_dup_issues(rest, path, line_base + i + 1, content_start + 1):
+                        out.push(entry)
+                index = index + 1
+                i = j
+    (out, i)
+
+# Only root mapping admission and empty-valued mapping children select a
+# sequence. An item body itself must stay a mapping, like _sdn_parse_seq.
+fn _sdn_issue_nested(lines: [text], start: i64, indent: i64, prefix: text, line_base: i64) -> ([SdnIssue], i64):
+    if _sdn_next_is_seq(lines, start, indent):
+        return _sdn_issue_seq(lines, start, indent, prefix, line_base)
+    _sdn_issue_block(lines, start, indent, prefix, line_base)
+
+# Walk one mapping duplicate-key scope; sequence dispatch stays explicit.
+fn _sdn_issue_block(lines: [text], start: i64, indent: i64, prefix: text, line_base: i64 = 0) -> ([SdnIssue], i64):
+    var out: [SdnIssue] = []
+    var seen: [text] = []
+    var i = start
+    var running = true
+    while running and i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+        else:
+            val ind = _sdn_indent(line)
+            if ind < indent:
+                running = false
+            else:
+                val t = line.trim()
+                val ci = _sdn_top_sep(t)
+                if t.starts_with("#") or ci < 0:
+                    i = i + 1
+                else:
+                    val key = _sdn_decode_key(t.slice(0, ci).trim())
+                    val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
+                    val path = _sdn_join_path(prefix, key)
+                    if _sdn_list_has(seen, key):
+                        out.push(SdnIssue(kind: "duplicate_key", path: path, message: "duplicate key '" + key + "'", line: line_base + i + 1, col: ind + 1))
+                    else:
+                        seen.push(key)
+                    if valstr == "":
+                        val child = _sdn_issue_nested(lines, i + 1, ind + 1, path, line_base)
+                        for e in child.0:
+                            out.push(e)
+                        i = child.1
+                    else:
+                        match _sdn_value_span_lines(lines, i, valstr, key):
+                            case Err(_):
+                                i = i + 1
+                            case Ok(consumed):
+                                if consumed.1 == i and (valstr.starts_with("[") or valstr.starts_with("{{")):
+                                    for e in _sdn_inline_dup_issues(valstr, path, line_base + i + 1, _sdn_value_col(line, ind, ci)):
+                                        out.push(e)
+                                i = consumed.1 + 1
+    (out, i)
+
+fn _sdn_collect_issues(source: text) -> [SdnIssue]:
+    val trimmed = source.trim()
+    if trimmed == "":
+        return []
+    if trimmed.starts_with("\"") or trimmed.starts_with("|"):
+        return []
+    if trimmed.starts_with("[") or trimmed.starts_with("{{"):
+        if not trimmed.contains("\n"):
+            return _sdn_inline_dup_issues(trimmed, "", 1, _sdn_indent(source) + 1)
+        return []
+    if _sdn_top_sep(trimmed) >= 0:
+        val r = _sdn_issue_nested(_sdn_split_lines(source), 0, 0, "", 0)
+        return r.0
+    []
+
+# ---- structural limits ----
+
+# One string-aware pass over the raw text returning
+# (max bracket-nesting depth, max separator-estimated entries of any single
+# bracketed collection). Entry counts are estimated as separators + 1
+# (commas and newlines inside a collection), which slightly overcounts
+# blank-line-heavy documents — acceptable for the untrusted entry point,
+# where rejecting BEFORE the expensive parse is the goal. The exact
+# post-parse check (_sdn_check_limits) remains the authority.
+fn _sdn_scan_depth_entries(s: text) -> (i64, i64):
+    val b = text_to_bytes(s)
+    var stack: [i64] = []
+    var max_depth = 0
+    var max_entries = 0
+    var in_str = false
+    var escaped = false
+    var i = 0
+    while i < b.len():
+        val c = b[i].to_i64()
+        if in_str:
+            if escaped:
+                escaped = false
+            else:
+                if c == 92:
+                    escaped = true
+                else:
+                    if c == 34:
+                        in_str = false
+        else:
+            if c == 34:
+                in_str = true
+            else:
+                if c == 123 or c == 91:
+                    stack.push(0)
+                    if stack.len() > max_depth:
+                        max_depth = stack.len()
+                else:
+                    if c == 125 or c == 93:
+                        if stack.len() > 0:
+                            val seps = stack[stack.len() - 1]
+                            if seps + 1 > max_entries:
+                                max_entries = seps + 1
+                            stack.pop()
+                    else:
+                        if (c == 44 or c == 10) and stack.len() > 0:
+                            stack[stack.len() - 1] = stack[stack.len() - 1] + 1
+        i = i + 1
+    # Unclosed collections still count toward the entry estimate.
+    while stack.len() > 0:
+        val seps = stack[stack.len() - 1]
+        if seps + 1 > max_entries:
+            max_entries = seps + 1
+        stack.pop()
+    (max_depth, max_entries)
+
+# Maximum leading-space indentation of any line (bounds block-nesting depth).
+fn _sdn_max_indent_of(s: text) -> i64:
+    var max_ind = 0
+    for line in _sdn_split_lines(s):
+        if line.trim() != "":
+            val ind = _sdn_indent(line)
+            if ind > max_ind:
+                max_ind = ind
+    max_ind
+
+# Enforce structural limits on a parsed value: max nesting depth 64, max
+# entries per collection 65536.
+fn _sdn_check_limits(v: SdnValue, depth: i64) -> Result<bool, text>:
+    match v:
+        case SdnValue.Array(items):
+            if depth > 64:
+                return Err("nesting depth exceeds limit of 64")
+            if items.len() > 65536:
+                return Err("collection entry count exceeds limit of 65536")
+            for item in items:
+                match _sdn_check_limits(item, depth + 1):
+                    case Err(e):
+                        return Err(e)
+                    case Ok(_):
+                        true
+        case SdnValue.Dict(d):
+            if depth > 64:
+                return Err("nesting depth exceeds limit of 64")
+            # Native codegen: Dict.len() lies — count keys instead.
+            val ks = d.keys()
+            if ks.len() > 65536:
+                return Err("collection entry count exceeds limit of 65536")
+            for k in ks:
+                match _sdn_check_limits(d[k], depth + 1):
+                    case Err(e):
+                        return Err(e)
+                    case Ok(_):
+                        true
+        case SdnValue.Table(headers, rows):
+            if depth > 64:
+                return Err("nesting depth exceeds limit of 64")
+            if headers.len() > 65536 or rows.len() > 65536:
+                return Err("collection entry count exceeds limit of 65536")
+            for row in rows:
+                if row.len() > 65536:
+                    return Err("collection entry count exceeds limit of 65536")
+                for cell in row:
+                    match _sdn_check_limits(cell, depth + 1):
+                        case Err(e):
+                            return Err(e)
+                        case Ok(_):
+                            true
+        case _:
+            true
+    Ok(true)
+
+# ---- hardened entry points ----
+
+# Parse untrusted input with structural limits: 1 MiB total size, max nesting
+# depth 64, max 65536 entries per collection. Violations are errors.
+pub fn parse_untrusted(source: text) -> Result<SdnValue, text>:
+    if source.len() > 1048576:
+        return Err("input exceeds size limit")
+    # Pre-parse guards reject structural bombs before the parser runs.
+    val scan = _sdn_scan_depth_entries(source)
+    if scan.0 > 64:
+        return Err("nesting depth exceeds limit of 64")
+    if scan.1 > 65536:
+        return Err("collection entry count exceeds limit of 65536")
+    if _sdn_max_indent_of(source) > 1024:
+        return Err("nesting depth exceeds limit of 64")
+    match parse(source):
+        case Ok(v):
+            match _sdn_check_limits(v, 1):
+                case Ok(_):
+                    Ok(v)
+                case Err(e):
+                    Err(e)
+        case Err(e):
+            Err(e)
+
+# Parse configuration-style input (same grammar as `parse`).
+fn parse_config(source: text) -> Result<SdnValue, text>:
+    parse(source)
+
+# Parse input, surfacing errors as Err rather than raising.
+fn parse_safe(source: text) -> Result<SdnValue, text>:
+    parse(source)

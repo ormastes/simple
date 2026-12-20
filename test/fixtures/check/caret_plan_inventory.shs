@@ -1,0 +1,63 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../.."
+trace=$PWD/scripts/check/check-llm-caret-claude-cli-trace.shs
+plan=$PWD/scripts/check/check-llm-caret-full-parity-plan.shs
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+src=src/app/llm_caret
+upstream=tmp/claude/claude-code-main/src
+prefix=doc/03_plan/trace/llm_caret_claude_cli_full_parity
+mkdir -p "$src" "$upstream" doc/09_report doc/03_plan/trace bin
+export REAL_FIND=$(command -v find)
+cat >bin/find <<'FIND'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit 7
+exit 9
+FIND
+chmod +x bin/find
+cat >doc/09_report/llm_caret_claude_cli_traceability.md <<'REPORT'
+## MDSOC+ Caret Boundary
+## Function Trace
+## Simple Symbol Trace
+## Claude Source Trace
+## Claude Key Symbol Trace
+src/entrypoints/cli.tsx src/QueryEngine.ts
+`function:main` `class:QueryEngine` `type:QueryEngineConfig` `type:Tool`
+`function:findToolByName` `function:buildTool` `type:State`
+| `src/app/llm_caret/a file.spl` |
+REPORT
+echo 'fn main(): pass' >"$src/a file.spl"
+printf '%s\tfn:main\n' "$src/a file.spl" >doc/09_report/llm_caret_claude_cli_symbols.tsv
+echo 'function main() {}' >"$upstream/main.ts"
+printf 'header\nmain.ts\t1\tts\tcli\tmain.spl\t1\tcli\tport\tmain_spec.spl\tproof\n' >"${prefix}_file_matrix.tsv"
+printf 'header\nmain.ts\t1\tfn\tmain\tcli\tmain.spl\tmain\tport\tproof\n' >"${prefix}_symbol_matrix.tsv"
+printf 'header\ncli\tmain\t1\t1\tcli\tP1\tproof\n' >"${prefix}_feature_matrix.tsv"
+cases=0
+check() {
+    rc=0
+    sh "$1" >log 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -F "$3" log >/dev/null; then
+        cat log >&2
+        echo "FAIL $1 expected $2 $3 got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+for gate in "$trace" "$plan"; do
+    PATH="$tmp/bin:$PATH" check "$gate" 2 'nothing was checked'
+    check "$gate" 0 'files=1 checked'
+done
+mv "$upstream/main.ts" "$upstream/unlisted.ts"
+check "$plan" 1 'STATUS: FAIL'
+mv "$upstream/unlisted.ts" "$upstream/main.ts"
+echo header >"${prefix}_symbol_matrix.tsv"
+check "$plan" 2 'nothing was checked'
+echo '# empty' >"$src/a file.spl"
+check "$trace" 2 'nothing was checked'
+: >"$src/a file.spl"
+check "$trace" 2 'nothing was checked'
+rm "$src/a file.spl"
+check "$trace" 2 'nothing was checked'
+echo "PASS — $cases Caret inventory cases checked"

@@ -1,0 +1,110 @@
+# Purpose and audience: executable specification of the `simple lint --mcp-perf`
+# driver for maintainers of the lint CLI and of MCP servers.
+# @cover src/app/io/cli_mcp_perf_lint.spl
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/app/mcp/mcp_performance_regression_enforcement.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+"""
+`lint --mcp-perf` Driver Specification
+
+`simple lint --mcp-perf` and `simple build lint --mcp-perf` both call this
+driver; it used to print "unavailable" (or look for a Python script that is
+not in the tree). It now:
+
+1. resolves the scan set: each target directory contributes its `.spl`
+   files, a target file is read as given (so a wrapper script can be named
+   explicitly), a missing target contributes nothing, and no targets at all
+   means `mcp_perf_default_targets()`;
+2. reads every file and runs MCP001-MCP004 over the MCP-scoped ones;
+3. prints one line per warning and a summary line, and returns exit code 1
+   when any warning was found, 0 otherwise;
+   `cli_run_mcp_perf_lint_warnings` returns the warning count instead, which
+   `simple lint` adds to its receipt so the summary and the exit code agree.
+
+The scenarios build a throwaway tree under `build/tmp/` whose MCP part sits
+under an `mcp/` directory, the same way real MCP code is recognised.
+
+Run: `bin/simple test test/01_unit/app/io/cli_mcp_perf_lint_spec.spl`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid}
+use app.io.cli_mcp_perf_lint.{cli_mcp_perf_collect_files, cli_mcp_perf_scan, cli_run_mcp_perf_lint, cli_run_mcp_perf_lint_warnings}
+
+fn fixture_root() -> text:
+    "build/tmp/cli_mcp_perf_spec_{getpid()}"
+
+fn make_fixture() -> text:
+    val root = fixture_root()
+    dir_remove_all(root)
+    dir_create_all(root + "/mcp")
+    dir_create_all(root + "/other")
+    file_write(root + "/mcp/clean.spl", "fn handle_ok():\n    val x = 1\n")
+    file_write(root + "/mcp/dirty.spl", "fn handle_q():\n    val r = rt_process_run(cmd)\n")
+    file_write(root + "/other/tool.spl", "fn handle_q():\n    val r = rt_process_run(cmd)\n")
+    file_write(root + "/demo_mcp_server", "ENTRY=src/app/mcp/main.spl\n")
+    root
+
+describe "lint --mcp-perf driver":
+    # @manual scenario evidence
+    """
+    Resolving what to scan.
+    """
+    it "expands a directory to its .spl files and keeps a named file as given":
+        # @req REQ-SSPEC-LIB
+        val root = make_fixture()
+        step("a directory target")
+        val from_dir = cli_mcp_perf_collect_files([root + "/mcp"])
+        expect(from_dir.len()).to_equal(2)
+        step("a wrapper script named directly, plus a target that does not exist")
+        val named = cli_mcp_perf_collect_files([root + "/demo_mcp_server", root + "/missing.spl"])
+        expect(named).to_equal([root + "/demo_mcp_server"])
+        dir_remove_all(root)
+
+    it "falls back to the default MCP scan set when given no targets":
+        # @req REQ-SSPEC-LIB
+        step("the repository's own MCP sources are found from the default set")
+        val files = cli_mcp_perf_collect_files([])
+        expect(files.len() > 0).to_equal(true)
+
+    # @manual scenario evidence
+    """
+    Scanning and the exit code.
+    """
+    it "reports only MCP-scoped findings but counts every file read":
+        # @req REQ-SSPEC-LIB
+        val root = make_fixture()
+        val report = cli_mcp_perf_scan([root])
+        # oracle: three .spl files are read; the two under mcp/ are in scope; only dirty.spl fires
+        expect(report.scanned.len()).to_equal(3)
+        expect(report.in_scope.len()).to_equal(2)
+        expect(report.warnings.len()).to_equal(1)
+        expect(report.warnings[0].code).to_equal("MCP003")
+        dir_remove_all(root)
+
+    it "flags a named production wrapper that runs source":
+        # @req REQ-SSPEC-LIB
+        val root = make_fixture()
+        val report = cli_mcp_perf_scan([root + "/demo_mcp_server"])
+        expect(report.warnings.len()).to_equal(1)
+        expect(report.warnings[0].code).to_equal("MCP001")
+        dir_remove_all(root)
+
+    it "exits 1 when a warning is found and 0 when the scan is clean":
+        # @req REQ-SSPEC-LIB
+        val root = make_fixture()
+        expect(cli_run_mcp_perf_lint([root + "/mcp/dirty.spl"])).to_equal(1)
+        expect(cli_run_mcp_perf_lint([root + "/mcp/clean.spl"])).to_equal(0)
+        step("a scan that finds no files at all is clean, not an error")
+        expect(cli_run_mcp_perf_lint([root + "/missing"])).to_equal(0)
+        dir_remove_all(root)
+
+    it "returns the warning count that `simple lint` folds into its run receipt":
+        # @req REQ-SSPEC-LIB
+        val root = make_fixture()
+        step("one MCP003 warning in dirty.spl, none in clean.spl")
+        expect(cli_run_mcp_perf_lint_warnings([root + "/mcp/dirty.spl"])).to_equal(1u32)
+        expect(cli_run_mcp_perf_lint_warnings([root + "/mcp"])).to_equal(1u32)
+        expect(cli_run_mcp_perf_lint_warnings([root + "/mcp/clean.spl"])).to_equal(0u32)
+        dir_remove_all(root)

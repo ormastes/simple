@@ -1,0 +1,3413 @@
+# Internal ELF linker driver — lane A7 slices 1 and 2.
+#
+# elf_link: ET_REL objects (+ ar archives, + shared objects) -> ELF image bytes
+# in one of four modes (reloc_scan ELF_LINK_*):
+#   STATIC_EXEC  ET_EXEC at 0x400000, no .dynamic                  (slice 1)
+#   STATIC_PIE   ET_DYN at 0, PT_DYNAMIC, no PT_INTERP; code must need no
+#                dynamic relocation (there is no self-relocating startup)
+#   DYNAMIC_EXEC ET_EXEC + PT_INTERP + DT_NEEDED, PLT/GOT against shared libs
+#   DYNAMIC_PIE  ET_DYN  + PT_INTERP + DT_NEEDED + R_*_RELATIVE
+# elf_static_link(objects, archives, entry, target) keeps the slice-1 API.
+#
+# Phases (design §5, mold order): parse (elf_parser, elf/shared_object) ->
+# archive closure fixpoint (elf/archive_closure) -> resolve (sym_resolver:
+# strong duplicate = error; shared-library exports bind what objects leave
+# undefined) -> undefined check -> place input sections into named output
+# sections -> scan relocations (elf/reloc_scan: GOT/PLT/dynamic relocs) ->
+# size synthetic sections (elf/synthetic_sections) -> layout
+# (elf/elf_exec_writer) -> relocate (reloc_engine encoders; any reject = error)
+# -> build synthetic contents -> write.
+#
+# Limits (reported as errors, never silently degraded):
+#   - targets: x86_64 and aarch64; dynamic execution certification remains a
+#     platform-receipt concern rather than an image-construction restriction
+#   - TLS sections/PT_TLS and x86_64 32/64-bit local-exec plus initial-exec are emitted; canonical
+#     x86_64 global-dynamic sequences relax to initial-exec and local-dynamic
+#     sequences relax to local-exec; x86_64 TLSDESC relaxes to initial-exec;
+#     raw imported 64-bit module/offset TLS words emit loader relocations;
+#     noncanonical instruction-field models remain unsupported
+#   - no text relocs; relocation-graph section GC includes FDE-level unwind pruning
+#   - exact string and fixed-size SHF_MERGE entities coalesce with relocation remapping
+#   - x86_64 SIZE32/SIZE64 use the resolved definition extent across objects/DSOs
+#   - no COMDAT dedup; GNU versioned imports and default-version binding are emitted
+#   - relocation scan and apply run per object range on lockless workers
+#     (elf/elf_par.spl); parsing is still serial; no StageReceipts yet
+
+use compiler.backend.linker.elf_parser.{
+    ElfObject, ElfSymbol, elf_parse_object, elf_symbol_binding, elf_symbol_type,
+    elf_reloc_sym, elf_reloc_type, elf_section_addralign, elf_section_name, elf_section_link,
+    SHN_UNDEF, STB_LOCAL, STB_GLOBAL, STB_WEAK, STT_SECTION, SHT_NOBITS, SHT_NOTE, elf_group_signature
+}
+use compiler.backend.linker.elf_inspect.{ET_REL, EM_X86_64, EM_386, EM_AARCH64, SHT_PROGBITS}
+use compiler.backend.linker.sym_resolver.{SymResolution, SymEntry, SymBinding, sym_resolve_objects, sym_resolve_objects_with_policy}
+use compiler.backend.linker.reloc_engine.{
+    RelocArch, reloc_patch_width, reloc_patch_range_valid,
+    R_X86_64_GOT32, R_X86_64_GOT64, R_X86_64_GOTPLT64, R_X86_64_GOTOFF64,
+    R_X86_64_PLTOFF64, R_X86_64_SIZE64,
+    R_AARCH64_MOVW_GOTOFF_G0, R_AARCH64_MOVW_GOTOFF_G3,
+    R_AARCH64_GOTREL64, R_AARCH64_GOTREL32,
+    R_AARCH64_GOTPCREL32,
+    R_AARCH64_TLSIE_MOVW_GOTTPREL_G1, R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC,
+    R_AARCH64_LD64_GOTOFF_LO15, R_AARCH64_LD64_GOTPAGE_LO15}
+use compiler.backend.linker.link_recipe_cache.{LinkRecipeCacheStoreV1}
+use compiler.backend.linker.elf.archive_closure.{elf_archive_closure_retained_wrapped, elf_archive_closure_with_cache}
+use compiler.backend.linker.elf.symbol_wrap.{elf_wrap_object}
+use compiler.backend.linker.elf.shared_object.{ElfSharedLib, elf_parse_shared_named}
+use compiler.backend.linker.elf.eh_frame_hdr.{elf_eh_frame_fde_count, elf_build_eh_frame_hdr}
+use compiler.backend.linker.elf.section_gc.{
+    elf_section_gc, elf_section_gc_cached, elf_section_keep_all, elf_gc_undefined
+}
+
+var _g_elf_static_link_cache_v1: LinkRecipeCacheStoreV1 = LinkRecipeCacheStoreV1.new()
+use compiler.backend.linker.elf.eh_frame_gc.{elf_gc_eh_frames}
+use compiler.backend.linker.elf.tls_relax.{elf_relax_tls, elf_tls_tpoff, elf_tls_tpoff_variant1}
+use compiler.backend.linker.elf.link_trace.{elf_link_trace}
+use compiler.backend.linker.elf.elf_par.{elf_par_acquire, elf_par_release, elf_par_jobs, elf_par_run}
+use compiler.backend.linker.elf.byte_buffers.{elf_u8_zeros, elf_u8_filled, elf_u8_from_i64, elf_i64_from_u8, elf_u8_read_le}
+use compiler.backend.linker.elf.riscv_link_support.{elf_riscv_flags_xlen, elf_riscv_hi_index}
+use compiler.backend.linker.elf.riscv_align.{elf_riscv_align_objects}
+use compiler.backend.linker.elf.arm_float_abi.{SHT_ARM_ATTRIBUTES,
+    elf_arm_first_attributes, elf_arm_float_flags, elf_arm_float_flags_checked}
+use compiler.backend.linker.elf.riscv_attributes.{elf_riscv_attributes}
+use compiler.backend.linker.elf.elf_nonalloc_section.{elf_append_nonalloc_section_bytes, elf_append_nonalloc_section_bytes_with}
+use compiler.backend.linker.elf.elf_comment_section.{elf_collect_comment_sections, elf_merge_comment_strings, SHF_MERGE_STRINGS}
+use compiler.backend.linker.elf.elf_operation_bindings.{
+    ElfSealedOperationsV1, ElfComposedImageV1, elf_builtin_operations_v1
+}
+use compiler.backend.linker.riscv_static_reloc.{riscv_static_delta, riscv_uleb_width, riscv_uleb_patch}
+use compiler.backend.linker.riscv_reloc.{riscv_pcrel_lo_value, riscv_pcrel_lo_as_absolute}
+use compiler.backend.linker.elf.merge_strings.{
+    ElfMergePlan, elf_merge_flags, elf_merge_section, elf_merge_sections, elf_merge_offset, elf_unmerge_relocated
+}
+use compiler.backend.linker.elf.reloc_scan.{
+    ElfScanRef, ElfScan, elf_reloc_scan, elf_scan_add_exports, elf_reloc_class,
+    elf_mode_pie, elf_mode_dynamic, elf_target_is_a64, elf_got_key,
+    ELF_LINK_STATIC_EXEC, ELF_LINK_STATIC_PIE, ELF_LINK_DYNAMIC_EXEC, ELF_LINK_DYNAMIC_PIE,
+    SYMREF_DEFINED, SYMREF_IMPORT, SYMREF_WEAK_ZERO, SYMREF_ABS,
+    RC_NONE, RC_ABS64, RC_ABS_NARROW, RC_PCREL, RC_BRANCH, RC_GOT, RC_GOT_RELAX, RC_TLS_LE, RC_TLS_IE, RC_TLS_LD, RC_TLS_MOD, RC_SIZE, RC_PLTOFF, RC_TLS_GD, RC_TLS_LDM
+}
+use compiler.backend.linker.veneer.{veneer_table_new, ARM_VENEER_SLOT, arm_veneer_kind, arm_veneer_bytes, arm_veneer_entry, arm_veneer_offset, arm_veneer_key,
+    ARM_VENEER_TO_ARM_PIC, arm_veneer_bytes_at, arm_veneer_pic_fits}
+use compiler.backend.linker.elf.iplt.{ELF_IPLT_ENTRY, elf_iplt_rela, elf_iplt_rel_size, elf_iplt_rel_section, elf_iplt_thumb_branch, elf_iplt_entry_addr, elf_build_iplt, elf_build_igot, elf_build_irel}
+use compiler.backend.linker.elf.synthetic_sections.{
+    ElfDynStr, elf_dyn_relative, elf_dyn_glob_dat, elf_dyn_jump_slot, elf_dyn_abs64, elf_dyn_copy, elf_dyn_tpoff64,
+    elf_rela_entry, elf_sym_entry, elf_build_dynstr, elf_build_dynsym, elf_hash_size, elf_build_hash,
+    elf_dynsym_name, elf_dynsym_version, elf_build_versym, elf_build_verneed,
+    elf_gnu_hash_sort, elf_gnu_hash_size, elf_build_gnu_hash,
+    elf_plt_size, elf_plt0_size, elf_plt_entry_size, elf_gotplt_size, elf_build_plt_a64, elf_build_gotplt,
+    elf_build_plt_x64, elf_build_gotplt_x64,
+    elf_build_dynamic, elf_build_interp, elf_build_gnu_build_id,
+    elf_dyn_rel_entry, elf_build_dynsym_class, elf_gnu_hash_size_class, elf_build_gnu_hash_class,
+    elf_build_dynamic_class, elf_gotplt_size_class, elf_build_plt_i386, elf_build_gotplt_i386,
+    elf_arm_plt_fits, elf_build_plt_arm, elf_build_gotplt_arm,
+    elf_gotplt_reserved, elf_build_plt_riscv, elf_build_gotplt_riscv,
+    DT_NEEDED, DT_PLTRELSZ, DT_PLTGOT, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA, DT_RELASZ,
+    DT_RELAENT, DT_STRSZ, DT_SYMENT, DT_INIT, DT_FINI, DT_PLTREL, DT_DEBUG, DT_JMPREL,
+    DT_INIT_ARRAY, DT_FINI_ARRAY, DT_INIT_ARRAYSZ, DT_FINI_ARRAYSZ, DT_RUNPATH,
+    DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, DT_GNU_HASH, DT_RELACOUNT, DT_FLAGS,
+    DT_FLAGS_1, DT_BIND_NOW, DT_VERSYM, DT_VERNEED, DT_VERNEEDNUM,
+    DF_BIND_NOW, DF_1_NOW, DF_1_PIE,
+    SHT_RELA_S, SHT_HASH_S, SHT_GNU_HASH_S, SHT_GNU_VERNEED_S, SHT_GNU_VERSYM_S,
+    SHT_DYNAMIC_S, SHT_DYNSYM_S, SHF_INFO_LINK_S,
+    GOTPLT_RESERVED
+}
+use compiler.backend.linker.elf.elf_exec_writer.{
+    ElfOutSec, ElfExecPlan, elf_out_sec, elf_exec_find, elf_exec_plan_class, elf_exec_plan_class_x, elf_write_image32_bytes,
+    ELF_SEG_R, ELF_SEG_RX, ELF_SEG_RW,
+    SHF_WRITE, SHF_ALLOC, SHF_EXECINSTR, SHT_PROGBITS_E, SHT_STRTAB_E, SHT_NOTE_E, SHT_NOBITS_E
+}
+use compiler.backend.linker.elf_writer.{align_up, write_zeros, write_bytes, write_u32_le, write_u64_le}
+use compiler.backend.linker.elf.image_identity.{elf_build_id_digest}
+use std.common.crypto.sha256.{sha256_u8_fast_hex}
+use std.common.text_bytes.{text_to_bytes}
+
+val ELF_STATIC_BASE: i64 = 0x400000
+val SHN_ABS: i64 = 0xfff1
+val SHN_COMMON: i64 = 0xfff2
+val SHN_LORESERVE: i64 = 0xff00
+val SHF_TLS: i64 = 0x400
+val SHT_INIT_ARRAY: i64 = 14
+val SHT_FINI_ARRAY: i64 = 15
+val SHT_PREINIT_ARRAY: i64 = 16
+val SHT_X86_64_UNWIND: i64 = 0x70000001
+val SHT_ARM_EXIDX: i64 = 0x70000001    # same value, EM_ARM only
+val ET_EXEC_T: i64 = 2
+val ET_DYN_T: i64 = 3
+val SHT_SYMTAB_L: i64 = 2
+
+# ============================================================================
+# Types
+# ============================================================================
+
+struct ElfLinkRequest:
+    objects: [[u8]]       # ET_REL bytes, in command-line order
+    archives: [[u8]]      # ar archives (fixpoint closure)
+    shared: [[u8]]        # ET_DYN shared objects (dynamic modes only)
+    entry: text
+    target: RelocArch
+    mode: i64             # ELF_LINK_*
+    interp: text          # PT_INTERP path (dynamic modes only)
+    shared_names: [text] = [] # command-line identities for DSOs lacking SONAME
+    optional_system_math: text = "" # lazy generated hosted libm path, not a user -l input
+    runpath: text = ""    # DT_RUNPATH payload (dynamic modes only)
+    bind_now: bool = false # -z now: eager dynamic binding
+    hash_style: text = "both" # gnu, sysv, or both
+    as_needed: bool = false # emit DT_NEEDED only for provider DSOs
+    gc_sections: bool = true # false retains every allocatable input section
+    allow_multiple_definitions: bool = false # --allow-multiple-definition / -z muldefs
+    jobs: i64 = 0          # link workers: 0 = auto (SIMPLE_LINK_JOBS or CPUs), 1 = serial
+    wraps: [text] = []     # GNU --wrap view shared by archive closure and relocation
+
+struct ElfStaticInputs:
+    """Every selected input object with per-section placement."""
+    objects: [ElfObject]
+    sec_out: [[i64]]      # [obj][sec] -> index into outs, -1 = not placed
+    sec_off: [[i64]]      # [obj][sec] -> offset inside that output section
+    outs: [ElfOutSec]     # input-backed output sections, first-appearance order
+    merge: ElfMergePlan
+
+struct ElfLinkCtx:
+    inputs: ElfStaticInputs
+    res: SymResolution
+    libs: [ElfSharedLib]
+    needed_libs: [ElfSharedLib]
+    target: RelocArch
+    mode: i64
+    common_offsets: {text: i64}
+    common_out: i64
+    copy_offsets: {text: i64}
+    copy_out: i64
+    runpath: text
+    bind_now: bool
+    hash_style: text
+    lib_export_owner: {text: i64} = {}
+
+struct ElfCommonPlacement:
+    inputs: ElfStaticInputs
+    offsets: {text: i64}
+    out_idx: i64
+
+struct ElfCopyPlacement:
+    inputs: ElfStaticInputs
+    offsets: {text: i64}
+    out_idx: i64
+
+# ============================================================================
+# Target
+# ============================================================================
+
+fn elf_static_machine(target: RelocArch) -> Result<i64, text>:
+    match target:
+        case X86_64:
+            Ok(EM_X86_64)
+        case AArch64:
+            Ok(EM_AARCH64)
+        case Riscv64:
+            Ok(243)
+        case I386:
+            Ok(3)
+        case Arm32:
+            Ok(40)
+        case Riscv32:
+            Ok(243)
+
+fn elf_target_is_riscv(target: RelocArch) -> bool:
+    """RV32 and RV64 share the static RISC-V relocation path; XLEN only picks the ELF class."""
+    target == RelocArch.Riscv64 or target == RelocArch.Riscv32
+
+fn elf_got_word(w32: bool, value: i64) -> [i64]:
+    """One GOT slot: 4 bytes for ELFCLASS32 targets, 8 otherwise."""
+    if w32: write_u32_le([], value) else: write_u64_le([], value)
+
+fn elf_static_page(target: RelocArch) -> i64:
+    # ld.lld's default max-page-size: 64 KiB on aarch64 (64K-page kernels), 4 KiB on x86_64.
+    match target:
+        case AArch64:
+            0x10000
+        case _:
+            0x1000
+
+# ============================================================================
+# Input classification and placement
+# ============================================================================
+
+fn elf_out_name(name: text, sh_type: i64, sh_flags: i64) -> Result<text, text>:
+    """Output section an allocatable input section goes to (ld.lld's default rules)."""
+    if sh_flags & SHF_TLS != 0:
+        if sh_type == SHT_NOBITS:
+            return Ok(".tbss")
+        if sh_type == SHT_PROGBITS:
+            return Ok(".tdata")
+        return Err("section {name}: unsupported TLS section type {sh_type}")
+    if sh_type == SHT_NOTE:
+        return Ok(name)
+    if sh_type == SHT_INIT_ARRAY:
+        return Ok(".init_array")
+    if sh_type == SHT_FINI_ARRAY:
+        return Ok(".fini_array")
+    if sh_type == SHT_PREINIT_ARRAY:
+        return Ok(".preinit_array")
+    if sh_type == SHT_X86_64_UNWIND:
+        return Ok(".eh_frame")
+    if sh_type != SHT_PROGBITS and sh_type != SHT_NOBITS:
+        return Err("section {name}: unsupported allocatable section type {sh_type}")
+    if sh_flags & SHF_EXECINSTR != 0:
+        if name == ".init" or name == ".fini":
+            return Ok(name)
+        return Ok(".text")
+    if sh_flags & SHF_WRITE != 0:
+        # ld.lld keeps small data (.sdata/.sbss, emitted for RISC-V) as their own
+        # output sections; __global_pointer$ is .sdata + 0x800.
+        if name == ".sbss" or name.starts_with(".sbss."):
+            return Ok(if sh_type == SHT_NOBITS: ".sbss" else: ".sdata")
+        if name == ".sdata" or name.starts_with(".sdata."):
+            return Ok(".sdata")
+        if sh_type == SHT_NOBITS:
+            return Ok(".bss")
+        if name.starts_with(".data.rel.ro"):
+            return Ok(".data.rel.ro")
+        return Ok(".data")
+    if name == ".eh_frame":
+        return Ok(".eh_frame")
+    Ok(".rodata")
+
+fn elf_seg_of(sh_flags: i64) -> i64:
+    if sh_flags & SHF_EXECINSTR != 0:
+        return ELF_SEG_RX
+    if sh_flags & SHF_WRITE != 0:
+        return ELF_SEG_RW
+    ELF_SEG_R
+
+fn elf_find_out(outs: [ElfOutSec], name: text) -> i64:
+    var i: i64 = 0
+    while i < outs.len():
+        if outs[i].name == name:
+            return i
+        i = i + 1
+    -1
+
+fn elf_discard_duplicate_groups(objects: [ElfObject], live: [[bool]]) -> [[bool]]:
+    """ld.lld COMDAT rule: the first object (link order) to provide a group
+    signature owns it; the same group's members in later objects are dropped
+    (e.g. FreeBSD crt1.o/crti.o both carry .note.tag in .freebsd.noteG)."""
+    var out = live
+    var owner: {text: i64} = {}
+    var oi: i64 = 0
+    while oi < objects.len():
+        var row = out[oi]
+        var changed = false
+        var si: i64 = 1
+        while si < objects[oi].sections.len():
+            if objects[oi].sections[si].sh_flags & 0x200 != 0:
+                val sig = elf_group_signature(objects[oi], si)
+                if sig != "":
+                    if not owner.has(sig):
+                        owner[sig] = oi
+                    else if owner[sig] != oi and row[si]:
+                        row[si] = false
+                        changed = true
+            si = si + 1
+        if changed: out[oi] = row
+        oi = oi + 1
+    out
+
+fn elf_static_place(objects: [ElfObject], live: [[bool]]) -> Result<ElfStaticInputs, text>:
+    """Assign every allocatable input section to a named output section + offset."""
+    var outs: [ElfOutSec] = []
+    var out_by_name: {text: i64} = {}
+    val merge = elf_merge_sections(objects, live)?
+    if merge.has_sections:
+        var merge_flags = SHF_ALLOC
+        var merge_entsize: i64 = 0
+        if merge.metadata_compatible:
+            merge_flags = merge_flags | 0x10
+            merge_entsize = merge.entsize
+            if merge.strings:
+                merge_flags = merge_flags | 0x20
+        outs.push(elf_sec_with(elf_out_sec(".rodata", SHT_PROGBITS_E,
+            merge_flags, merge.align, merge.data.len(), ELF_SEG_R), merge_entsize, "", 0))
+        out_by_name[".rodata"] = outs.len() - 1
+    var sec_out: [[i64]] = []
+    var sec_off: [[i64]] = []
+    var oi: i64 = 0
+    while oi < objects.len():
+        val obj = objects[oi]
+        var idxs: [i64] = []
+        var offs: [i64] = []
+        var si: i64 = 0
+        while si < obj.sections.len():
+            val sec = obj.sections[si]
+            if sec.sh_flags & SHF_ALLOC == 0 or not live[oi][si]:
+                idxs.push(-1)
+                offs.push(0)
+            else:
+                # SHT_ARM_EXIDX shares 0x70000001 with SHT_X86_64_UNWIND: branch on EM_ARM.
+                val arm_exidx = obj.header.e_machine == 40 and sec.sh_type == SHT_ARM_EXIDX
+                val oname = if arm_exidx: Ok(".ARM.exidx") else: elf_out_name(elf_section_name(obj, si), sec.sh_type, sec.sh_flags)
+                if oname.is_err():
+                    return Err("object {oi}: {oname.unwrap_err()}")
+                val name = oname.unwrap()
+                if elf_merge_section(obj, si):
+                    if name != ".rodata":
+                        return Err("object {oi}: merge-string section {elf_section_name(obj, si)} maps to unsupported output {name}")
+                    val merge_out = if out_by_name.has(".rodata"): out_by_name[".rodata"] else: -1
+                    idxs.push(merge_out)
+                    offs.push(0)
+                    si = si + 1
+                    continue
+                var al = elf_section_addralign(obj, si)
+                if al < 1:
+                    al = 1
+                var k = if out_by_name.has(name): out_by_name[name] else: -1
+                if k < 0 and arm_exidx:
+                    # lld: SHF_ALLOC | SHF_LINK_ORDER, sh_link = .text; contents and
+                    # final size come from elf_arm_exidx_layout.
+                    outs.push(elf_sec_with(elf_out_sec(".ARM.exidx", SHT_ARM_EXIDX, 0x82,
+                        4, 0, ELF_SEG_R), 0, ".text", 0))
+                    k = outs.len() - 1
+                    out_by_name[".ARM.exidx"] = k
+                if k < 0:
+                    var st = sec.sh_type
+                    if st == SHT_X86_64_UNWIND:
+                        st = SHT_PROGBITS_E
+                    outs.push(elf_out_sec(name, st, sec.sh_flags & (SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_TLS),
+                        1, 0, elf_seg_of(sec.sh_flags)))
+                    k = outs.len() - 1
+                    out_by_name[name] = k
+                val o = outs[k]
+                val at = align_up(o.size, al)
+                var nal = o.align
+                if al > nal:
+                    nal = al
+                var flags = o.sh_flags
+                var entsize = o.entsize
+                if flags & 0x10 != 0 or flags & 0x20 != 0:
+                    flags = flags & (SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_TLS)
+                    entsize = 0
+                outs[k] = elf_sec_with(elf_out_sec(o.name, o.sh_type, flags, nal,
+                    at + sec.sh_size, o.seg), entsize, o.link, o.info)
+                idxs.push(k)
+                offs.push(at)
+            si = si + 1
+        sec_out.push(idxs)
+        sec_off.push(offs)
+        oi = oi + 1
+    Ok(ElfStaticInputs(objects: objects, sec_out: sec_out, sec_off: sec_off,
+        outs: outs, merge: merge))
+
+struct ElfArmExidx:
+    inputs: ElfStaticInputs
+    synth: [i64]          # flat (text oi, text si, table offset) per synthesized CANTUNWIND
+    end_oi: i64           # last executable input section: the sentinel covers its end
+    end_si: i64
+
+fn elf_arm_exidx_word(obj: ElfObject, si: i64, at: i64) -> i64:
+    elf_u8_read_le(obj.raw, obj.sections[si].sh_addr + at, 4)
+
+fn elf_arm_exidx_find(inputs: ElfStaticInputs, oi: i64, text_si: i64) -> i64:
+    """Placed .ARM.exidx input of (oi, text_si), or -1."""
+    val obj = inputs.objects[oi]
+    var si: i64 = 1
+    while si < obj.sections.len():
+        if obj.sections[si].sh_type == SHT_ARM_EXIDX and inputs.sec_out[oi][si] >= 0 and
+                elf_section_link(obj, si) == text_si:
+            return si
+        si = si + 1
+    -1
+
+fn elf_arm_exidx_dup(inputs: ElfStaticInputs, prev_oi: i64, prev_ex: i64, oi: i64, ex: i64) -> bool:
+    """lld isDuplicateArmExidxSec: cur repeats prev's last unwind word (inline or
+    CANTUNWIND, never an .ARM.extab reference). ex/prev_ex = -1 is synthesized CANTUNWIND."""
+    var prev: i64 = 1
+    if prev_ex >= 0:
+        val ps = inputs.objects[prev_oi].sections[prev_ex]
+        prev = elf_arm_exidx_word(inputs.objects[prev_oi], prev_ex, ps.sh_size - 4)
+    if prev & 0x80000000 == 0 and prev != 1:
+        return false
+    if ex < 0:
+        return prev == 1
+    val sz = inputs.objects[oi].sections[ex].sh_size
+    var at: i64 = 4
+    while at < sz:
+        val cur = elf_arm_exidx_word(inputs.objects[oi], ex, at)
+        if (cur & 0x80000000 == 0 and cur != 1) or cur != prev:
+            return false
+        at = at + 8
+    true
+
+fn elf_arm_exidx_layout(inputs: ElfStaticInputs) -> ElfArmExidx:
+    """lld ARMExidxSyntheticSection::finalizeContents: one table entry run per
+    executable input section in output order (its exidx input, or a synthesized
+    CANTUNWIND), adjacent duplicates merged, plus an end-of-text sentinel."""
+    val ek = elf_find_out(inputs.outs, ".ARM.exidx")
+    if ek < 0:
+        return ElfArmExidx(inputs: inputs, synth: [], end_oi: -1, end_si: -1)
+    # Precompute output section ranks once and index placed .ARM.exidx inputs
+    # by (oi, linked text_si) so lookup is O(1) instead of scanning obj.sections.
+    var out_ranks: [i64] = []
+    var rk: i64 = 0
+    while rk < inputs.outs.len():
+        out_ranks.push(elf_out_rank(inputs.outs[rk]))
+        rk = rk + 1
+    var exidx_by_text: {i64: i64} = {}
+    var keys: [i64] = []
+    var xo: [i64] = []
+    var xs: [i64] = []
+    var oi: i64 = 0
+    while oi < inputs.objects.len():
+        val obj = inputs.objects[oi]
+        var si: i64 = 1
+        while si < obj.sections.len():
+            val k = inputs.sec_out[oi][si]
+            if k >= 0:
+                if obj.sections[si].sh_type == SHT_ARM_EXIDX:
+                    val link_si = elf_section_link(obj, si)
+                    val ex_key = oi * 0x100000000 + link_si
+                    if not exidx_by_text.has(ex_key):
+                        exidx_by_text[ex_key] = si
+                if inputs.outs[k].sh_flags & SHF_EXECINSTR != 0 and
+                        obj.sections[si].sh_size > 0:
+                    keys.push(out_ranks[k] * 0x100000000 + inputs.sec_off[oi][si])
+                    xo.push(oi)
+                    xs.push(si)
+            si = si + 1
+        oi = oi + 1
+    # Stable O(S log S) bottom-up merge sort by (output rank, offset).
+    val xn = keys.len()
+    if xn > 1:
+        var cur_k = keys
+        var cur_o = xo
+        var cur_s = xs
+        var width: i64 = 1
+        while width < xn:
+            var next_k: [i64] = []
+            var next_o: [i64] = []
+            var next_s: [i64] = []
+            var lo: i64 = 0
+            while lo < xn:
+                var mid = lo + width
+                if mid > xn:
+                    mid = xn
+                var hi = lo + width + width
+                if hi > xn:
+                    hi = xn
+                var mi = lo
+                var mj = mid
+                while mi < mid and mj < hi:
+                    if cur_k[mj] < cur_k[mi]:
+                        next_k.push(cur_k[mj])
+                        next_o.push(cur_o[mj])
+                        next_s.push(cur_s[mj])
+                        mj = mj + 1
+                    else:
+                        next_k.push(cur_k[mi])
+                        next_o.push(cur_o[mi])
+                        next_s.push(cur_s[mi])
+                        mi = mi + 1
+                while mi < mid:
+                    next_k.push(cur_k[mi])
+                    next_o.push(cur_o[mi])
+                    next_s.push(cur_s[mi])
+                    mi = mi + 1
+                while mj < hi:
+                    next_k.push(cur_k[mj])
+                    next_o.push(cur_o[mj])
+                    next_s.push(cur_s[mj])
+                    mj = mj + 1
+                lo = hi
+            cur_k = next_k
+            cur_o = next_o
+            cur_s = next_s
+            width = width + width
+        keys = cur_k
+        xo = cur_o
+        xs = cur_s
+    var sec_out = inputs.sec_out
+    var sec_off = inputs.sec_off
+    var synth: [i64] = []
+    var off: i64 = 0
+    var prev_oi: i64 = -1
+    var prev_ex: i64 = -1
+    var i: i64 = 0
+    while i < xo.len():
+        val ex_key = xo[i] * 0x100000000 + xs[i]
+        val ex = if exidx_by_text.has(ex_key): exidx_by_text[ex_key] else: -1
+        if i > 0 and elf_arm_exidx_dup(inputs, prev_oi, prev_ex, xo[i], ex):
+            if ex >= 0:
+                var row = sec_out[xo[i]]
+                row[ex] = -1
+                sec_out[xo[i]] = row
+        else:
+            if ex >= 0:
+                var row = sec_off[xo[i]]
+                row[ex] = off
+                sec_off[xo[i]] = row
+                off = off + inputs.objects[xo[i]].sections[ex].sh_size
+            else:
+                synth.push(xo[i])
+                synth.push(xs[i])
+                synth.push(off)
+                off = off + 8
+            prev_oi = xo[i]
+            prev_ex = ex
+        i = i + 1
+    var outs = inputs.outs
+    val o = outs[ek]
+    outs[ek] = elf_sec_with(elf_out_sec(o.name, o.sh_type, o.sh_flags, o.align, off + 8, o.seg), 0, o.link, o.info)
+    val end_oi = if xo.len() > 0: xo[xo.len() - 1] else: -1
+    val end_si = if xs.len() > 0: xs[xs.len() - 1] else: -1
+    ElfArmExidx(inputs: ElfStaticInputs(objects: inputs.objects, sec_out: sec_out, sec_off: sec_off,
+        outs: outs, merge: inputs.merge), synth: synth, end_oi: end_oi, end_si: end_si)
+
+fn elf_arm_prel31(word: i64, s: i64, p: i64) -> i64:
+    (word & 0x80000000) | ((s - p) & 0x7fffffff)
+
+fn elf_place_common(inputs: ElfStaticInputs, res: SymResolution,
+        common_live: {text: bool}) -> ElfCommonPlacement:
+    """Append coalesced SHN_COMMON storage to .bss in input-symbol order."""
+    var outs = inputs.outs
+    var k = elf_find_out(outs, ".bss")
+    var offsets: {text: i64} = {}
+    for obj in inputs.objects:
+        for sym in obj.symbols:
+            if sym.name == "" or sym.st_shndx != SHN_COMMON or offsets.has(sym.name) or
+                    not res.defined.has(sym.name) or not common_live.has(sym.name):
+                continue
+            val e = res.defined[sym.name]
+            if e.section_idx != SHN_COMMON:
+                continue
+            if k < 0:
+                outs.push(elf_out_sec(".bss", SHT_NOBITS_E, SHF_ALLOC | SHF_WRITE, 1, 0, ELF_SEG_RW))
+                k = outs.len() - 1
+            var al = e.offset
+            if al < 1:
+                al = 1
+            val at = align_up(outs[k].size, al)
+            offsets[sym.name] = at
+            var nal = outs[k].align
+            if al > nal:
+                nal = al
+            outs[k] = elf_out_sec(".bss", SHT_NOBITS_E, SHF_ALLOC | SHF_WRITE,
+                nal, at + e.size, ELF_SEG_RW)
+    ElfCommonPlacement(
+        inputs: ElfStaticInputs(objects: inputs.objects, sec_out: inputs.sec_out,
+            sec_off: inputs.sec_off, outs: outs, merge: inputs.merge),
+        offsets: offsets,
+        out_idx: k
+    )
+
+fn elf_place_copies(inputs: ElfStaticInputs, sc: ElfScan) -> ElfCopyPlacement:
+    """Append imported object copies to writable NOBITS storage in scan order."""
+    var outs = inputs.outs
+    var k = elf_find_out(outs, ".bss")
+    var offsets: {text: i64} = {}
+    var i: i64 = 0
+    while i < sc.copy_names.len():
+        if k < 0:
+            outs.push(elf_out_sec(".bss", SHT_NOBITS_E, SHF_ALLOC | SHF_WRITE, 1, 0, ELF_SEG_RW))
+            k = outs.len() - 1
+        var al = sc.copy_align[i]
+        if al < 1:
+            al = 1
+        val at = align_up(outs[k].size, al)
+        offsets[sc.copy_names[i]] = at
+        var nal = outs[k].align
+        if al > nal:
+            nal = al
+        outs[k] = elf_out_sec(".bss", SHT_NOBITS_E, SHF_ALLOC | SHF_WRITE,
+            nal, at + sc.copy_size[i], ELF_SEG_RW)
+        i = i + 1
+    ElfCopyPlacement(
+        inputs: ElfStaticInputs(objects: inputs.objects, sec_out: inputs.sec_out,
+            sec_off: inputs.sec_off, outs: outs, merge: inputs.merge),
+        offsets: offsets,
+        out_idx: k
+    )
+
+fn elf_static_contents(inputs: ElfStaticInputs) -> [[u8]]:
+    """Concatenate input section bytes per input-backed output section.
+
+    Workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md.
+    Each output buffer is a local extended in place with native slices. One
+    pass records the placed (object, section) pairs; each output then walks
+    that flat list. Taking a buffer out of a nested array and putting it
+    back copied it per append in native builds."""
+    var place_obj: [i64] = []
+    var place_sec: [i64] = []
+    # Flat singly-linked lists per output section index so each output walks
+    # only its own input sections in O(outs + total_secs).
+    var head_for_out: [i64] = []
+    var tail_for_out: [i64] = []
+    var ki: i64 = 0
+    while ki < inputs.outs.len():
+        head_for_out.push(-1)
+        tail_for_out.push(-1)
+        ki = ki + 1
+    var next_place: [i64] = []
+    var oi: i64 = 0
+    while oi < inputs.objects.len():
+        val obj = inputs.objects[oi]
+        var si: i64 = 0
+        while si < obj.sections.len():
+            val target = inputs.sec_out[oi][si]
+            if target >= 0 and inputs.outs[target].sh_type != SHT_NOBITS_E and
+                    not elf_merge_section(obj, si):
+                val pi = place_obj.len()
+                place_obj.push(oi)
+                place_sec.push(si)
+                next_place.push(-1)
+                if head_for_out[target] < 0:
+                    head_for_out[target] = pi
+                else:
+                    next_place[tail_for_out[target]] = pi
+                tail_for_out[target] = pi
+            si = si + 1
+        oi = oi + 1
+    # Each buffer is allocated once at its final size and filled with
+    # native `write_span` copies straight from the input file bytes: no
+    # per-placement slice temporaries and no geometric regrowth.
+    val m = if inputs.objects.len() > 0: inputs.objects[0].header.e_machine else: 0
+    val x86 = m == EM_X86_64 or m == EM_386
+    var out: [[u8]] = []
+    var k: i64 = 0
+    while k < inputs.outs.len():
+        var buf: [u8] = []
+        if inputs.outs[k].sh_type != SHT_NOBITS_E:
+            # ld.lld fills gaps in x86 executable sections with int3 (as elf_boot_link).
+            val trap = x86 and inputs.outs[k].sh_flags & SHF_EXECINSTR != 0
+            buf = if trap: elf_u8_filled(inputs.outs[k].size, 0xccu8) else: elf_u8_zeros(inputs.outs[k].size)
+            if inputs.outs[k].name == ".rodata" and inputs.merge.data.len() > 0:
+                buf.write_span(inputs.merge.data, 0, 0, inputs.merge.data.len())
+            var pi = head_for_out[k]
+            while pi >= 0:
+                val obj = inputs.objects[place_obj[pi]]
+                val sec = obj.sections[place_sec[pi]]
+                # sections[si].sh_addr is the FILE offset (elf_parser convention)
+                if sec.sh_size > 0:
+                    buf.write_span(obj.raw, inputs.sec_off[place_obj[pi]][place_sec[pi]],
+                        sec.sh_addr, sec.sh_size)
+                pi = next_place[pi]
+        out.push(buf)
+        k = k + 1
+    out
+
+# ============================================================================
+# Output section order
+# ============================================================================
+
+fn elf_out_rank(s: ElfOutSec) -> i64:
+    val n = s.name
+    if s.seg == ELF_SEG_R:
+        if n == ".interp":
+            return 0
+        if s.sh_type == 7:
+            return 1
+        if n == ".dynsym":
+            return 2
+        if n == ".gnu.version":
+            return 3
+        if n == ".gnu.version_r":
+            return 4
+        if n == ".gnu.hash":
+            return 5
+        if n == ".hash":
+            return 5
+        if n == ".dynstr":
+            return 6
+        if n == ".rela.dyn" or n == ".rel.dyn":
+            return 7
+        if n == ".rela.plt" or n == ".rel.plt":
+            return 8
+        if n == ".eh_frame_hdr" or n == ".ARM.exidx":
+            return 9   # lld: note, exidx, rodata
+        if n == ".rodata":
+            return 10
+        if n == ".eh_frame":
+            return 11
+        return 12
+    if s.seg == ELF_SEG_RX:
+        if n == ".text":
+            return 20
+        if n == ".init":
+            return 21
+        if n == ".fini":
+            return 22
+        if n == ".plt":
+            return 23
+        return 24
+    if s.sh_type == SHT_NOBITS_E:
+        if n == ".tbss":
+            return 39
+        if n == ".sbss":
+            return 40
+        return 41
+    if n == ".preinit_array":
+        return 30
+    if n == ".init_array":
+        return 31
+    if n == ".fini_array":
+        return 32
+    if n == ".data.rel.ro":
+        return 33
+    if n == ".dynamic":
+        return 34
+    if n == ".got":
+        return 35
+    if n == ".data":
+        return 36
+    if n == ".got.plt":
+        return 37
+    # .tdata (any SHF_TLS PROGBITS) must sit directly before .tbss so PT_TLS
+    # is one contiguous block; every other RW section sorts before it.
+    if n == ".tdata" or (s.sh_flags & 0x400) != 0:
+        return 38
+    37
+
+fn elf_sort_outs(secs: [ElfOutSec]) -> [ElfOutSec]:
+    """Stable O(S log S) merge sort by elf_out_rank (ranks precomputed once)."""
+    val n = secs.len()
+    if n <= 1:
+        return secs
+    var ranks: [i64] = []
+    var ri = 0
+    while ri < n:
+        ranks.push(elf_out_rank(secs[ri]))
+        ri = ri + 1
+    var cur_secs = secs
+    var cur_ranks = ranks
+    var width: i64 = 1
+    while width < n:
+        var next_secs: [ElfOutSec] = []
+        var next_ranks: [i64] = []
+        var lo: i64 = 0
+        while lo < n:
+            var mid = lo + width
+            if mid > n:
+                mid = n
+            var hi = lo + width + width
+            if hi > n:
+                hi = n
+            var i = lo
+            var j = mid
+            while i < mid and j < hi:
+                if cur_ranks[j] < cur_ranks[i]:
+                    next_secs.push(cur_secs[j])
+                    next_ranks.push(cur_ranks[j])
+                    j = j + 1
+                else:
+                    next_secs.push(cur_secs[i])
+                    next_ranks.push(cur_ranks[i])
+                    i = i + 1
+            while i < mid:
+                next_secs.push(cur_secs[i])
+                next_ranks.push(cur_ranks[i])
+                i = i + 1
+            while j < hi:
+                next_secs.push(cur_secs[j])
+                next_ranks.push(cur_ranks[j])
+                j = j + 1
+            lo = hi
+        cur_secs = next_secs
+        cur_ranks = next_ranks
+        width = width + width
+    cur_secs
+
+# ============================================================================
+# Symbols
+# ============================================================================
+
+fn elf_is_synth(name: text) -> bool:
+    name == "_DYNAMIC" or name == "_GLOBAL_OFFSET_TABLE_" or
+        name == "__ehdr_start" or name == "__executable_start" or
+        name == "__init_array_start" or name == "__init_array_end" or
+        name == "__fini_array_start" or name == "__fini_array_end" or
+        name == "__preinit_array_start" or name == "__preinit_array_end" or
+        name == "__rela_iplt_start" or name == "__rela_iplt_end" or
+        name == "__rel_iplt_start" or name == "__rel_iplt_end" or
+        name == "__global_pointer$" or name == "__bss_start" or
+        name == "__exidx_start" or name == "__exidx_end"
+
+fn elf_got_base_sec(target: RelocArch) -> text:
+    """Section _GLOBAL_OFFSET_TABLE_ marks: .got on ARM (lld gotBaseSymInGotPlt=false), else .got.plt."""
+    if target == RelocArch.Arm32: ".got" else: ".got.plt"
+
+fn elf_synth_addr(plan: ElfExecPlan, base: i64, name: text, target: RelocArch) -> Result<i64, text>:
+    if name == "__bss_start":
+        # ld.lld: start of the .bss output section (after .sbss), STV_DEFAULT
+        val bs = elf_exec_find(plan, ".bss")
+        return Ok(if bs < 0: 0 else: plan.vaddrs[bs])
+    if name == "__ehdr_start" or name == "__executable_start":
+        return Ok(base)
+    if name == "_DYNAMIC":
+        val d = elf_exec_find(plan, ".dynamic")
+        if d < 0:
+            return Err("undefined symbol: _DYNAMIC (output has no .dynamic)")
+        return Ok(plan.vaddrs[d])
+    if name == "__global_pointer$":
+        # ld.lld: .sdata + 0x800 when present, else the ELF header + 0x800
+        val sd = elf_exec_find(plan, ".sdata")
+        return Ok((if sd < 0: base else: plan.vaddrs[sd]) + 0x800)
+    if name == "_GLOBAL_OFFSET_TABLE_":
+        val gsec = elf_got_base_sec(target)
+        val g = elf_exec_find(plan, gsec)
+        if g < 0:
+            return Err("undefined symbol: _GLOBAL_OFFSET_TABLE_ (output has no {gsec})")
+        return Ok(plan.vaddrs[g])
+    var sec = ".init_array"
+    if name.contains("_iplt_"):
+        sec = if name.starts_with("__rela_"): ".rela.iplt" else: ".rel.iplt"
+    else if name.starts_with("__exidx_"):
+        sec = ".ARM.exidx"
+    else if name.starts_with("__fini_array"):
+        sec = ".fini_array"
+    else if name.starts_with("__preinit_array"):
+        sec = ".preinit_array"
+    val k = elf_exec_find(plan, sec)
+    if k < 0:
+        return Ok(0)
+    if name.ends_with("_end"):
+        return Ok(plan.vaddrs[k] + plan.secs[k].size)
+    Ok(plan.vaddrs[k])
+
+fn elf_lib_export(libs: [ElfSharedLib], name: text) -> i64:
+    """STT_* type of the first shared library exporting name, or -1."""
+    for l in libs:
+        if l.exports.has(name):
+            return l.exports[name]
+    -1
+
+fn elf_lib_export_soname(libs: [ElfSharedLib], name: text) -> text:
+    for l in libs:
+        if l.exports.has(name):
+            return l.soname
+    ""
+
+fn elf_libs_have_soname(libs: [ElfSharedLib], soname: text) -> bool:
+    for lib in libs:
+        if lib.soname == soname: return true
+    false
+
+fn elf_build_lib_export_owner(libs: [ElfSharedLib]) -> {text: i64}:
+    var owner: {text: i64} = {}
+    var li: i64 = 0
+    while li < libs.len():
+        for name in libs[li].exports.keys():
+            if not owner.has(name):
+                owner[name] = li
+        li = li + 1
+    owner
+
+fn _elf_needed_libs_with_owner(libs: [ElfSharedLib], export_owner: {text: i64},
+        imports: [text], weak: [bool], retained: [text]) -> [ElfSharedLib]:
+    """Preserve command order while retaining each actually selected provider once."""
+    var names_set: {text: bool} = {}
+    var i: i64 = 0
+    while i < imports.len():
+        if not weak[i]:
+            val sym = imports[i]
+            if export_owner.has(sym):
+                val soname = libs[export_owner[sym]].soname
+                if soname != "":
+                    names_set[soname] = true
+        i = i + 1
+    for symbol in retained:
+        if export_owner.has(symbol):
+            val soname = libs[export_owner[symbol]].soname
+            if soname != "":
+                names_set[soname] = true
+    var out: [ElfSharedLib] = []
+    var emitted: {text: bool} = {}
+    for lib in libs:
+        if names_set.has(lib.soname) and not emitted.has(lib.soname):
+            out.push(lib)
+            emitted[lib.soname] = true
+    out
+
+fn elf_needed_libs(libs: [ElfSharedLib], imports: [text], weak: [bool],
+        retained: [text]) -> [ElfSharedLib]:
+    """Preserve command order while retaining each actually selected provider once."""
+    _elf_needed_libs_with_owner(libs, elf_build_lib_export_owner(libs), imports, weak, retained)
+
+fn elf_lib_export_version(libs: [ElfSharedLib], name: text) -> text:
+    for l in libs:
+        if l.export_versions.has(name):
+            return l.export_versions[name]
+    ""
+
+fn elf_lib_export_size(libs: [ElfSharedLib], name: text) -> i64:
+    for l in libs:
+        if l.export_sizes.has(name):
+            return l.export_sizes[name]
+    0
+
+fn elf_lib_export_align(libs: [ElfSharedLib], name: text) -> i64:
+    """Infer a conservative natural alignment from DSO value and extent."""
+    for l in libs:
+        if l.export_values.has(name):
+            val v = l.export_values[name]
+            val size = l.export_sizes[name]
+            var al: i64 = 1
+            while al < 16 and al * 2 <= size and v % (al * 2) == 0:
+                al = al * 2
+            return al
+    1
+
+# workaround: doc/08_tracking/bug/native_result_call_cost_2026-11-16.md
+# Infallible: a Result return costs ~5 us + a leak per call natively; an error comes back
+# as kind SYMREF_ERR with the message in key.
+val SYMREF_ERR: i64 = -1
+
+fn elf_symref_err(oi: i64, message: text) -> ElfScanRef:
+    elf_ref(oi, 0, SYMREF_ERR, "", message, 0, 0, 1, false)
+
+fn elf_symref(ctx: ElfLinkCtx, oi: i64, sym_idx: i64) -> ElfScanRef:
+    """Resolve relocation symbol (oi, sym_idx) to its SYMREF_* kind (placement fields zero)."""
+    if sym_idx == 0:
+        return elf_ref(oi, 0, SYMREF_ABS, "", "", 0, 0, 1, false)
+    # workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md
+    # Chained reads only: binding or passing objects[oi] copies the whole object per relocation.
+    if sym_idx >= ctx.inputs.objects[oi].symbols.len():
+        return elf_symref_err(oi, "object {oi}: relocation symbol index {sym_idx} out of range")
+    val sym = ctx.inputs.objects[oi].symbols[sym_idx]
+    val bind = elf_symbol_binding(sym)
+    if bind != STB_LOCAL and sym.name != "":
+        val weak = bind == STB_WEAK
+        if ctx.res.defined.has(sym.name):
+            val definition = ctx.res.defined[sym.name]
+            if definition.section_idx == SHN_ABS:
+                return elf_ref(oi, sym_idx, SYMREF_ABS, sym.name, "global:" + sym.name, definition.stype, definition.size, 1, weak)
+            return elf_ref(oi, sym_idx, SYMREF_DEFINED, sym.name, "global:" + sym.name, definition.stype, definition.size, 1, weak)
+        if weak and sym.name == "_DYNAMIC" and ctx.mode == ELF_LINK_STATIC_EXEC:
+            # ld.lld: no .dynamic in a static ET_EXEC, so a weak _DYNAMIC stays 0 (musl crt1)
+            return elf_ref(oi, sym_idx, SYMREF_WEAK_ZERO, sym.name, "global:" + sym.name, 0, 0, 1, weak)
+        if elf_is_synth(sym.name):
+            return elf_ref(oi, sym_idx, SYMREF_DEFINED, sym.name, "global:" + sym.name, 0, sym.st_size, 1, weak)
+        if ctx.lib_export_owner.has(sym.name):
+            val lib = ctx.libs[ctx.lib_export_owner[sym.name]]
+            val t = lib.exports[sym.name]
+            val sz = if lib.export_sizes.has(sym.name): lib.export_sizes[sym.name] else: 0
+            var al: i64 = 1
+            if lib.export_values.has(sym.name):
+                val v = lib.export_values[sym.name]
+                while al < 16 and al * 2 <= sz and v % (al * 2) == 0:
+                    al = al * 2
+            return elf_ref(oi, sym_idx, SYMREF_IMPORT, sym.name, "global:" + sym.name, t, sz, al, weak)
+        val t = if ctx.lib_export_owner.len() > 0: -1 else: elf_lib_export(ctx.libs, sym.name)
+        if t >= 0:
+            return elf_ref(oi, sym_idx, SYMREF_IMPORT, sym.name, "global:" + sym.name, t,
+                elf_lib_export_size(ctx.libs, sym.name), elf_lib_export_align(ctx.libs, sym.name), weak)
+        if weak:
+            return elf_ref(oi, sym_idx, SYMREF_WEAK_ZERO, sym.name, "global:" + sym.name, 0, 0, 1, weak)
+        return elf_symref_err(oi, "undefined symbol: {sym.name}")
+    if sym.st_shndx == SHN_ABS or sym.st_shndx == SHN_UNDEF:
+        return elf_ref(oi, sym_idx, SYMREF_ABS, sym.name, "local:{oi}#{sym_idx}", elf_symbol_type(sym), sym.st_size, 1, false)
+    if sym.st_shndx == SHN_COMMON:
+        return elf_symref_err(oi, "local symbol {sym.name}: SHN_COMMON is invalid")
+    if sym.st_shndx >= SHN_LORESERVE:
+        return elf_symref_err(oi, "symbol {sym.name}: reserved section index {sym.st_shndx} unsupported")
+    elf_ref(oi, sym_idx, SYMREF_DEFINED, sym.name, "local:{oi}#{sym_idx}", elf_symbol_type(sym), sym.st_size, 1, false)
+
+fn elf_riscv_validate_tls_definition(ctx: ElfLinkCtx, reference: ElfScanRef) -> Result<bool, text>:
+    if reference.kind == SYMREF_WEAK_ZERO:
+        return Ok(true)   # undefined weak TLS: tprel 0 (ld.lld), checked at apply
+    if reference.kind != SYMREF_DEFINED or reference.stype != 6:
+        return Err("RISC-V TLS relocation requires a defined TLS symbol: {reference.name}")
+    val symbol = ctx.inputs.objects[reference.oi].symbols[reference.sym_idx]
+    var oi = reference.oi
+    var section = symbol.st_shndx
+    var offset = symbol.st_value
+    if elf_symbol_binding(symbol) != STB_LOCAL and ctx.res.defined.has(symbol.name):
+        val selected = ctx.res.defined[symbol.name]
+        oi = selected.obj_idx
+        section = selected.section_idx
+        offset = selected.offset
+    if oi < 0 or oi >= ctx.inputs.objects.len(): return Err("RISC-V TLS definition object is invalid")
+    val object = ctx.inputs.objects[oi]
+    if section < 0 or section >= object.sections.len(): return Err("RISC-V TLS definition section is invalid")
+    val input = object.sections[section]
+    if (input.sh_flags & SHF_TLS) == 0:
+        return Err("RISC-V TLS definition requires SHF_TLS: {reference.name}")
+    if offset < 0 or offset > input.sh_size or reference.size < 0 or reference.size > input.sh_size - offset:
+        return Err("RISC-V TLS definition exceeds its input section: {reference.name}")
+    Ok(true)
+
+# reason: positional ElfScanRef seed (placement fields are filled by the caller)
+fn elf_ref(oi: i64, sym_idx: i64, kind: i64, name: text, key: text, stype: i64,
+        size: i64, alignment: i64, weak: bool) -> ElfScanRef:
+    ElfScanRef(oi: oi, sym_idx: sym_idx, out_sec: -1, out_off: 0, writable: false, rtype: 0,
+        rclass: RC_NONE, kind: kind, key: key, name: name, stype: stype, size: size,
+        alignment: alignment, weak: weak, addend: 0, relax: false)
+
+struct ElfLayout:
+    plan: ElfExecPlan
+    in_to_plan: [i64]     # input-backed output index -> plan index
+    base: i64
+
+fn elf_placed_offset(inputs: ElfStaticInputs, oi: i64, si: i64,
+        input_offset: i64) -> Result<i64, text>:
+    if elf_merge_flags(inputs.objects[oi].sections[si].sh_flags):
+        return elf_merge_offset(inputs.merge, oi, si, input_offset)
+    Ok(inputs.sec_off[oi][si] + input_offset)
+
+fn elf_in_vaddr(ctx: ElfLinkCtx, lay: ElfLayout, oi: i64, si: i64,
+        input_offset: i64) -> Result<i64, text>:
+    """Output vaddr of an input-section byte after merge remapping."""
+    if si < 0 or si >= ctx.inputs.sec_out[oi].len():
+        return Err("input section index {si} is outside object {oi}")
+    val k = ctx.inputs.sec_out[oi][si]
+    if k < 0:
+        return Err("input section {si} in object {oi} was not placed")
+    Ok(lay.plan.vaddrs[lay.in_to_plan[k]] + elf_placed_offset(ctx.inputs, oi, si, input_offset)?)
+
+fn elf_entry_addr(ctx: ElfLinkCtx, lay: ElfLayout, e: SymEntry) -> Result<i64, text>:
+    if e.section_idx == SHN_ABS:
+        return Ok(e.offset)
+    if e.section_idx == SHN_COMMON:
+        if not ctx.common_offsets.has(e.name):
+            return Err("common symbol {e.name} has no .bss allocation")
+        return Ok(lay.plan.vaddrs[lay.in_to_plan[ctx.common_out]] + ctx.common_offsets[e.name])
+    elf_in_vaddr(ctx, lay, e.obj_idx, e.section_idx, e.offset)
+
+fn elf_ref_addr(ctx: ElfLinkCtx, lay: ElfLayout, r: ElfScanRef) -> Result<i64, text>:
+    """Link-time value S of a DEFINED / ABS / WEAK_ZERO reference (imports: 0)."""
+    if r.kind == SYMREF_IMPORT and ctx.copy_offsets.has(r.name):
+        return Ok(lay.plan.vaddrs[lay.in_to_plan[ctx.copy_out]] + ctx.copy_offsets[r.name])
+    if r.kind == SYMREF_IMPORT or r.kind == SYMREF_WEAK_ZERO or r.sym_idx == 0:
+        return Ok(0)
+    val sym = ctx.inputs.objects[r.oi].symbols[r.sym_idx]
+    if elf_symbol_binding(sym) != STB_LOCAL and sym.name != "":
+        if ctx.res.defined.has(sym.name):
+            return elf_entry_addr(ctx, lay, ctx.res.defined[sym.name])
+        return elf_synth_addr(lay.plan, lay.base, sym.name, ctx.target)
+    if sym.st_shndx == SHN_ABS:
+        return Ok(sym.st_value)
+    if sym.st_shndx == SHN_UNDEF:
+        return Ok(0)
+    elf_in_vaddr(ctx, lay, r.oi, sym.st_shndx, sym.st_value)
+
+struct ElfRefValue:
+    address: i64
+    addend: i64
+
+fn elf_ref_value(ctx: ElfLinkCtx, lay: ElfLayout, r: ElfScanRef) -> Result<ElfRefValue, text>:
+    """Resolve S/A, folding A into S when it selects a pooled string fragment."""
+    val address = elf_ref_addr(ctx, lay, r)?
+    if r.kind != SYMREF_DEFINED or r.sym_idx == 0:
+        return Ok(ElfRefValue(address: address, addend: r.addend))
+    val sym = ctx.inputs.objects[r.oi].symbols[r.sym_idx]
+    var oi = r.oi
+    var si = sym.st_shndx
+    var offset = sym.st_value
+    if elf_symbol_binding(sym) != STB_LOCAL and sym.name != "" and ctx.res.defined.has(sym.name):
+        val e = ctx.res.defined[sym.name]
+        oi = e.obj_idx
+        si = e.section_idx
+        offset = e.offset
+    if si >= 0 and si < ctx.inputs.objects[oi].sections.len() and
+            elf_merge_flags(ctx.inputs.objects[oi].sections[si].sh_flags):
+        if elf_symbol_type(sym) == STT_SECTION:
+            var bias: i64 = 0
+            if ctx.target == RelocArch.X86_64 and (r.rtype == 2 or r.rtype == 4):
+                bias = -4
+            return Ok(ElfRefValue(
+                address: elf_in_vaddr(ctx, lay, oi, si, offset + r.addend - bias)?,
+                addend: bias))
+        return Ok(ElfRefValue(address: address, addend: r.addend))
+    Ok(ElfRefValue(address: address, addend: r.addend))
+
+# workaround: doc/08_tracking/bug/native_result_call_cost_2026-11-16.md
+# Result-free per-relocation fast path. ELF_ADDR_SLOW sends the caller to the
+# Result-returning resolver above, which owns every rare case and error text.
+val ELF_ADDR_SLOW: i64 = -9223372036854775807
+
+fn elf_in_vaddr_fast(ctx: ElfLinkCtx, lay: ElfLayout, oi: i64, si: i64, input_offset: i64) -> i64:
+    if si < 0 or si >= ctx.inputs.sec_out[oi].len(): return ELF_ADDR_SLOW
+    val k = ctx.inputs.sec_out[oi][si]
+    if k < 0 or elf_merge_flags(ctx.inputs.objects[oi].sections[si].sh_flags): return ELF_ADDR_SLOW
+    lay.plan.vaddrs[lay.in_to_plan[k]] + ctx.inputs.sec_off[oi][si] + input_offset
+
+fn elf_entry_addr_fast(ctx: ElfLinkCtx, lay: ElfLayout, e: SymEntry) -> i64:
+    """elf_entry_addr for ABS or a placed non-merge section, else ELF_ADDR_SLOW."""
+    if e.section_idx == SHN_ABS: return e.offset
+    if e.section_idx == SHN_COMMON: return ELF_ADDR_SLOW
+    elf_in_vaddr_fast(ctx, lay, e.obj_idx, e.section_idx, e.offset)
+
+fn elf_ref_value_fast(ctx: ElfLinkCtx, lay: ElfLayout, r: ElfScanRef) -> i64:
+    """S of a DEFINED reference into a placed non-merge section (A is r.addend), else ELF_ADDR_SLOW."""
+    if r.kind != SYMREF_DEFINED or r.sym_idx == 0: return ELF_ADDR_SLOW
+    val sym = ctx.inputs.objects[r.oi].symbols[r.sym_idx]
+    if elf_symbol_binding(sym) != STB_LOCAL and sym.name != "":
+        if not ctx.res.defined.has(sym.name): return ELF_ADDR_SLOW
+        val e = ctx.res.defined[sym.name]
+        if e.section_idx == SHN_ABS or e.section_idx == SHN_COMMON: return ELF_ADDR_SLOW
+        return elf_in_vaddr_fast(ctx, lay, e.obj_idx, e.section_idx, e.offset)
+    if sym.st_shndx == SHN_ABS or sym.st_shndx == SHN_UNDEF: return ELF_ADDR_SLOW
+    elf_in_vaddr_fast(ctx, lay, r.oi, sym.st_shndx, sym.st_value)
+
+var _elf_prep_refs: [ElfScanRef] = []
+var _elf_prep_lay: [ElfLayout] = []
+
+fn elf_ref_values_fast(ctx: ElfLinkCtx, lay: ElfLayout, refs: [ElfScanRef], requested_jobs: i64) -> [i64]:
+    """elf_ref_value_fast for every ref, in ref order (pure; serial or per-range
+    parallel through elf_par with the same snapshot contract as the ref scan)."""
+    val n = refs.len()
+    val workers = elf_par_jobs(requested_jobs, n)
+    if workers > 1 and elf_par_acquire():
+        _elf_scan_ctx = [ctx]
+        _elf_prep_lay = [lay]
+        _elf_prep_refs = refs
+        val messages = elf_par_run(n, workers, elf_prep_worker)
+        _elf_scan_ctx = []
+        _elf_prep_lay = []
+        _elf_prep_refs = []
+        elf_par_release()
+        if messages.is_ok():
+            var out: [i64] = []
+            for m in messages.unwrap(): out.extend(m)
+            if out.len() == n: return out
+        elf_link_trace("prep: parallel workers unavailable; serial prep")
+    var out: [i64] = []
+    for r in refs: out.push(elf_ref_value_fast(ctx, lay, r))
+    out
+
+# @allow(primitive_api) isolated-thread worker ABI: thread_spawn_with_args carries only scalar index ranges and a flat [i64] result
+pub fn elf_prep_worker(lo: i64, hi: i64) -> [i64]:
+    val ctx = _elf_scan_ctx[0]
+    val lay = _elf_prep_lay[0]
+    var out: [i64] = []
+    var j = lo
+    while j < hi:
+        out.push(elf_ref_value_fast(ctx, lay, _elf_prep_refs[j]))
+        j = j + 1
+    out
+
+# ============================================================================
+# Checks
+# ============================================================================
+
+fn elf_static_join(items: [text]) -> text:
+    var s = ""
+    var i: i64 = 0
+    while i < items.len():
+        if i > 0:
+            s = s + "; "
+        s = s + items[i]
+        i = i + 1
+    s
+
+# ============================================================================
+# Relocation refs
+# ============================================================================
+
+fn elf_collect_refs(ctx: ElfLinkCtx, contents: [[u8]], requested_jobs: i64) -> Result<[ElfScanRef], text>:
+    """Resolve every relocation that lands in an allocatable section, per
+    object (serial, or per-object-range parallel); refs stay in object order."""
+    val n = ctx.inputs.objects.len()
+    var total: i64 = 0
+    for o in ctx.inputs.objects: total = total + o.relocations.len()
+    val workers = elf_par_jobs(requested_jobs, total)
+    if workers > 1 and n > 1 and elf_par_acquire():
+        _elf_scan_ctx = [ctx]
+        _elf_scan_contents = contents
+        val w = if workers > n: n else: workers
+        val messages = elf_par_run(n, w, elf_scan_worker)
+        _elf_scan_ctx = []
+        _elf_scan_contents = []
+        elf_par_release()
+        if messages.is_ok():
+            var refs: [ElfScanRef] = []
+            for m in messages.unwrap():
+                var t: i64 = 0
+                while t < m.len():
+                    if m[t] < 0:
+                        # Re-run that object serially for its exact error text.
+                        return Err(elf_collect_obj_refs(ctx, contents, m[t + 1]).unwrap_err())
+                    refs.push(elf_scan_ref_decode(ctx, m, t))
+                    t = t + ELF_REF_W
+            return Ok(refs)
+        elf_link_trace("scan: parallel workers unavailable; serial scan")
+    var refs: [ElfScanRef] = []
+    var oi: i64 = 0
+    while oi < n:
+        refs.extend(elf_collect_obj_refs(ctx, contents, oi)?)
+        oi = oi + 1
+    Ok(refs)
+
+# One encoded ElfScanRef: [oi, sym_idx, out_sec, out_off, writable, rtype,
+# rclass, kind, stype, size, alignment, weak, addend, relax, key_kind]
+# (key_kind 0 = none, 1 = global, 2 = local); an error is [-1, oi, 0...].
+val ELF_REF_W: i64 = 15
+
+var _elf_scan_ctx: [ElfLinkCtx] = []
+var _elf_scan_contents: [[u8]] = []
+
+# @allow(primitive_api) isolated-thread worker ABI: thread_spawn_with_args carries only scalar index ranges and a flat [i64] result
+pub fn elf_scan_worker(lo: i64, hi: i64) -> [i64]:
+    val ctx = _elf_scan_ctx[0]
+    val contents = _elf_scan_contents
+    var out: [i64] = []
+    var oi = lo
+    while oi < hi:
+        val got = elf_collect_obj_refs(ctx, contents, oi)
+        if got.is_err():
+            out.push(-1)
+            out.push(oi)
+            var z: i64 = 2
+            while z < ELF_REF_W:
+                out.push(0)
+                z = z + 1
+            return out
+        for r in got.unwrap():
+            var key_kind: i64 = 0
+            if r.key.starts_with("global:"): key_kind = 1
+            else if r.key.starts_with("local:"): key_kind = 2
+            out.push(r.oi)
+            out.push(r.sym_idx)
+            out.push(r.out_sec)
+            out.push(r.out_off)
+            out.push(if r.writable: 1 else: 0)
+            out.push(r.rtype)
+            out.push(r.rclass)
+            out.push(r.kind)
+            out.push(r.stype)
+            out.push(r.size)
+            out.push(r.alignment)
+            out.push(if r.weak: 1 else: 0)
+            out.push(r.addend)
+            out.push(if r.relax: 1 else: 0)
+            out.push(key_kind)
+        oi = oi + 1
+    out
+
+fn elf_scan_ref_decode(ctx: ElfLinkCtx, m: [i64], t: i64) -> ElfScanRef:
+    val oi = m[t]
+    val sym_idx = m[t + 1]
+    var name = ""
+    if sym_idx > 0: name = ctx.inputs.objects[oi].symbols[sym_idx].name
+    var key = ""
+    if m[t + 14] == 1: key = "global:" + name
+    else if m[t + 14] == 2: key = "local:{oi}#{sym_idx}"
+    ElfScanRef(oi: oi, sym_idx: sym_idx, out_sec: m[t + 2], out_off: m[t + 3],
+        writable: m[t + 4] != 0, rtype: m[t + 5], rclass: m[t + 6], kind: m[t + 7],
+        key: key, name: name, stype: m[t + 8], size: m[t + 9], alignment: m[t + 10],
+        weak: m[t + 11] != 0, addend: m[t + 12], relax: m[t + 13] != 0)
+
+fn elf_collect_obj_refs(ctx: ElfLinkCtx, contents: [[u8]], oi: i64) -> Result<[ElfScanRef], text>:
+    """Resolved relocations of one object (pure: reads ctx/contents only)."""
+    val inputs = ctx.inputs
+    var refs: [ElfScanRef] = []
+    if oi >= 0 and oi < inputs.objects.len():
+        val obj = inputs.objects[oi]
+        for r in obj.relocations:
+            val tsec = r.target_section_idx
+            if tsec < 0 or tsec >= inputs.sec_out[oi].len():
+                return Err("object {oi}: relocation targets section index {tsec} out of range (malformed sh_info)")
+            val k = inputs.sec_out[oi][tsec]
+            if k < 0:
+                # relocation against a non-allocatable section (e.g. debug info): not emitted
+                continue
+            val o = inputs.outs[k]
+            val rtype = elf_reloc_type(r)
+            if rtype == 0:
+                continue  # R_*_NONE: a GC edge only (ARM exidx -> personality); no field
+            if elf_target_is_riscv(ctx.target) and rtype == 20 and r.r_addend != 0:
+                return Err("object {oi}: RISC-V GOT_HI20 addend must be zero")
+            if elf_target_is_riscv(ctx.target) and rtype == 21 and r.r_addend != 0:
+                return Err("object {oi}: RISC-V TLS_GOT_HI20 addend must be zero")
+            if elf_target_is_riscv(ctx.target) and (rtype == 24 or rtype == 25):
+                if r.r_addend != 0: return Err("object {oi}: RISC-V PCREL_LO12 addend must be zero")
+                val symbol = elf_reloc_sym(r)
+                if symbol < 0 or symbol >= obj.symbols.len():
+                    return Err("object {oi}: RISC-V PCREL_LO12 invalid label symbol")
+                if obj.symbols[symbol].st_shndx != tsec:
+                    return Err("object {oi}: RISC-V PCREL_LO12 label must belong to the same input section")
+            if o.sh_type == SHT_NOBITS_E:
+                return Err("object {oi}: relocation type {rtype} targets a NOBITS section")
+            if elf_merge_flags(obj.sections[tsec].sh_flags):
+                return Err("object {oi}: relocation type {rtype} targets merge-section contents")
+            val patch_width = reloc_patch_width(ctx.target, rtype)
+            if not reloc_patch_range_valid(obj.sections[tsec].sh_size, r.r_offset, patch_width):
+                return Err("object {oi}: relocation type {rtype} patch [{r.r_offset}, {r.r_offset + patch_width}) exceeds target section size {obj.sections[tsec].sh_size}")
+            val seed = elf_symref(ctx, oi, elf_reloc_sym(r))
+            if seed.kind == SYMREF_ERR: return Err(seed.key)
+            if elf_target_is_riscv(ctx.target) and (rtype == 21 or (rtype >= 29 and rtype <= 32)):
+                elf_riscv_validate_tls_definition(ctx, seed)?
+            # target is never a merge section (rejected above), so elf_placed_offset reduces to this
+            val place = inputs.sec_off[oi][tsec] + r.r_offset
+            val rclass = elf_reloc_class(ctx.target, rtype)
+            # only a symbol DEFINED in this link may relax: undefined-weak and SHN_ABS keep
+            # their constant GOT slot (a relaxed lea would yield load base in a PIE)
+            # workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md
+            # GOTPCRELX mov (0x8b) -> lea check inlined: passing contents[k] copied the section per relocation.
+            val relax = rclass == RC_GOT_RELAX and seed.kind == SYMREF_DEFINED and r.r_offset >= 2 and place >= 2 and contents[k][place - 2] == 0x8b
+            refs.push(ElfScanRef(oi: oi, sym_idx: seed.sym_idx, out_sec: k, out_off: place,
+                writable: o.sh_flags & SHF_WRITE != 0, rtype: rtype, rclass: rclass, kind: seed.kind,
+                key: seed.key, name: seed.name, stype: seed.stype, size: seed.size,
+                alignment: seed.alignment, weak: seed.weak,
+                addend: r.r_addend, relax: relax))
+    Ok(refs)
+
+# ============================================================================
+# Synthetic section list
+# ============================================================================
+
+fn elf_has_def(ctx: ElfLinkCtx, name: text) -> bool:
+    ctx.res.defined.has(name)
+
+fn elf_dso_definer_sym(ctx: ElfLinkCtx, name: text) -> i64:
+    """Index of the definer object's defined non-local symbol `name`, or -1."""
+    if not ctx.res.defined.has(name): return -1
+    val oi = ctx.res.defined[name].obj_idx
+    if oi < 0 or oi >= ctx.inputs.objects.len(): return -1
+    val syms = ctx.inputs.objects[oi].symbols
+    var si: i64 = syms.len() - 1
+    while si > 0:
+        if syms[si].name == name and syms[si].st_shndx != SHN_UNDEF and
+                elf_symbol_binding(syms[si]) != STB_LOCAL:
+            return si
+        si = si - 1
+    -1
+
+fn elf_dso_export_names(ctx: ElfLinkCtx, libs: [ElfSharedLib]) -> [text]:
+    """Executable definitions some shared object references (FreeBSD libc's
+    `environ`/`__progname`, weak `_Jv_RegisterClasses`): ld.lld puts these in
+    .dynsym so the DSO binds to them. Hidden/internal definitions stay local."""
+    var seen: {text: bool} = {}
+    var out: [text] = []
+    for l in libs:
+        for n in l.needs:
+            if not seen.has(n):
+                seen[n] = true
+                val si = elf_dso_definer_sym(ctx, n)
+                if si >= 0 and not elf_sym_hidden(ctx.inputs.objects[ctx.res.defined[n].obj_idx].symbols[si]):
+                    out.push(n)
+    out
+
+fn elf_lib_needs(libs: [ElfSharedLib]) -> [text]:
+    """Every symbol any shared object references; GC keeps their definitions.
+    (Undefined names are not GC roots of anything, so extras are harmless.)"""
+    var out: [text] = []
+    for l in libs:
+        out = out + l.needs
+    out
+
+struct ElfDynAddrs:
+    """Addresses the .dynamic tag list refers to (all 0 while only sizing)."""
+    dynsym: i64
+    dynstr: i64
+    hash: i64
+    gnu_hash: i64
+    versym: i64
+    verneed: i64
+    rela_dyn: i64
+    rela_plt: i64
+    gotplt: i64
+    init: i64
+    fini: i64
+    init_array: i64
+    fini_array: i64
+    preinit_array: i64
+
+# reason: positional .dynamic inputs (context, scan, sizes, addresses)
+fn elf_dynamic_tags(ctx: ElfLinkCtx, sc: ElfScan, dynstr: ElfDynStr, n_rela: [i64], a: ElfDynAddrs, arrays: [i64], nverneed: i64) -> [[i64]]:
+    """n_rela = [.rela.dyn entries, of which RELATIVE];
+    arrays = [init_array size, fini_array size, preinit_array size] (-1 = absent)."""
+    val n_rela_dyn = n_rela[0]
+    # ELF32 (i386/armv7) uses REL tags and Elf32 record sizes.
+    val w32 = ctx.target == RelocArch.I386 or ctx.target == RelocArch.Arm32
+    val relsz: i64 = if w32: 8 else: 24
+    var t: [[i64]] = []
+    val dynamic = elf_mode_dynamic(ctx.mode)
+    if dynamic:
+        for l in ctx.needed_libs:
+            t.push([DT_NEEDED, dynstr.offsets[l.soname]])
+        if ctx.runpath != "":
+            t.push([DT_RUNPATH, dynstr.offsets[ctx.runpath]])
+        t.push([DT_DEBUG, 0])
+        if elf_has_def(ctx, "_init"):
+            t.push([DT_INIT, a.init])
+        if elf_has_def(ctx, "_fini"):
+            t.push([DT_FINI, a.fini])
+    if arrays[2] >= 0:
+        t.push([DT_PREINIT_ARRAY, a.preinit_array])
+        t.push([DT_PREINIT_ARRAYSZ, arrays[2]])
+    if arrays[0] >= 0:
+        t.push([DT_INIT_ARRAY, a.init_array])
+        t.push([DT_INIT_ARRAYSZ, arrays[0]])
+    if arrays[1] >= 0:
+        t.push([DT_FINI_ARRAY, a.fini_array])
+        t.push([DT_FINI_ARRAYSZ, arrays[1]])
+    if dynamic:
+        if ctx.hash_style == "gnu" or ctx.hash_style == "both":
+            t.push([DT_GNU_HASH, a.gnu_hash])
+        if ctx.hash_style == "sysv" or ctx.hash_style == "both":
+            t.push([DT_HASH, a.hash])
+        t.push([DT_STRTAB, a.dynstr])
+        t.push([DT_SYMTAB, a.dynsym])
+        t.push([DT_STRSZ, dynstr.data.len()])
+        t.push([DT_SYMENT, if w32: 16 else: 24])
+        if nverneed > 0:
+            t.push([DT_VERSYM, a.versym])
+            t.push([DT_VERNEED, a.verneed])
+            t.push([DT_VERNEEDNUM, nverneed])
+    if n_rela_dyn > 0:
+        t.push([if w32: 17 else: DT_RELA, a.rela_dyn])          # DT_REL = 17
+        t.push([if w32: 18 else: DT_RELASZ, n_rela_dyn * relsz])  # DT_RELSZ = 18
+        t.push([if w32: 19 else: DT_RELAENT, relsz])             # DT_RELENT = 19
+        if n_rela[1] > 0:
+            t.push([if w32: 0x6ffffffa else: DT_RELACOUNT, n_rela[1]])  # DT_RELCOUNT
+    if sc.plt_names.len() > 0:
+        t.push([DT_JMPREL, a.rela_plt])
+        t.push([DT_PLTRELSZ, sc.plt_names.len() * relsz])
+        t.push([DT_PLTGOT, a.gotplt])
+        t.push([DT_PLTREL, if w32: 17 else: DT_RELA])
+    if dynamic and ctx.bind_now:
+        t.push([DT_BIND_NOW, 0])
+        t.push([DT_FLAGS, DF_BIND_NOW])
+    var flags1: i64 = 0
+    if elf_mode_pie(ctx.mode): flags1 = flags1 | DF_1_PIE
+    if dynamic and ctx.bind_now: flags1 = flags1 | DF_1_NOW
+    if flags1 != 0: t.push([DT_FLAGS_1, flags1])
+    t
+
+fn elf_plan_addr(plan: ElfExecPlan, name: text) -> i64:
+    val k = elf_exec_find(plan, name)
+    if k < 0:
+        return 0
+    plan.vaddrs[k]
+
+fn elf_tls_end(plan: ElfExecPlan) -> i64:
+    var result: i64 = -1
+    var i: i64 = 0
+    while i < plan.secs.len():
+        if plan.secs[i].sh_flags & SHF_TLS != 0:
+            result = plan.vaddrs[i] + plan.secs[i].size
+        i = i + 1
+    result
+
+fn elf_tls_start(plan: ElfExecPlan) -> i64:
+    var result: i64 = -1
+    var i: i64 = 0
+    while i < plan.secs.len():
+        if plan.secs[i].sh_flags & SHF_TLS != 0 and
+                (result < 0 or plan.vaddrs[i] < result):
+            result = plan.vaddrs[i]
+        i = i + 1
+    result
+
+fn elf_tls_align(plan: ElfExecPlan) -> i64:
+    var result: i64 = 1
+    var i: i64 = 0
+    while i < plan.secs.len():
+        if plan.secs[i].sh_flags & SHF_TLS != 0 and plan.secs[i].align > result:
+            result = plan.secs[i].align
+        i = i + 1
+    result
+
+fn elf_tls_tprel(plan: ElfExecPlan, target: RelocArch, address: i64) -> Result<i64, text>:
+    val start = elf_tls_start(plan)
+    val end = elf_tls_end(plan)
+    if start < 0 or end < 0:
+        return Err("TLS relocation has no PT_TLS image")
+    if elf_target_is_riscv(target):
+        # TP precedes the TLS block's alignment residue, not necessarily its
+        # first byte. STT_TLS values remain block-relative in the symbol table.
+        val offset = elf_symtab_address(plan, 6, address)?
+        return riscv_static_delta(offset, start % elf_tls_align(plan), 0)
+    # Same p_memsz/p_align the writer publishes in PT_TLS.
+    if target == RelocArch.Arm32:
+        return Ok(elf_tls_tpoff_variant1(address, start, 8, elf_tls_align(plan)))
+    Ok(elf_tls_tpoff(elf_target_is_a64(target), address, start, end - start,
+        elf_tls_align(plan)))
+
+fn elf_symtab_address(plan: ElfExecPlan, info: i64, address: i64) -> Result<i64, text>:
+    if (info & 15) != 6:
+        return Ok(address)
+    val start = elf_tls_start(plan)
+    val end = elf_tls_end(plan)
+    if start < 0 or address < start or address > end:
+        return Err("defined STT_TLS symbol is outside the PT_TLS image")
+    # ELF STT_TLS values are offsets in the TLS block on every target.
+    Ok(address - start)
+
+fn elf_tls_dtprel(plan: ElfExecPlan, address: i64) -> Result<i64, text>:
+    val start = elf_tls_start(plan)
+    if start < 0:
+        return Err("TLS local-dynamic relocation has no PT_TLS image")
+    Ok(address - start)
+
+fn elf_array_size(ins: [ElfOutSec], name: text) -> i64:
+    val k = elf_find_out(ins, name)
+    if k < 0:
+        return -1
+    ins[k].size
+
+fn elf_sec_with(s: ElfOutSec, entsize: i64, link: text, info: i64) -> ElfOutSec:
+    ElfOutSec(name: s.name, sh_type: s.sh_type, sh_flags: s.sh_flags, align: s.align, size: s.size,
+        entsize: entsize, link: link, info: info, seg: s.seg)
+
+# ============================================================================
+# .symtab / .strtab
+# ============================================================================
+
+struct ElfSymtabOut:
+    symtab: [i64]
+    strtab: [i64]
+    first_global: i64
+
+# workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md
+class ElfSymRows:
+    """Parallel Elf64_Sym columns, in output order, appended in place (a
+    struct rebuilt per row copied every column once per symbol)."""
+    var names: [text]
+    var info: [i64]
+    var other: [i64]
+    var shndx: [i64]
+    var value: [i64]
+    var size: [i64]
+
+    # reason: positional Elf64_Sym columns
+    me add(name: text, info: i64, other: i64, shndx: i64, value: i64, size: i64):
+        self.names.push(name)
+        self.info.push(info)
+        self.other.push(other)
+        self.shndx.push(shndx)
+        self.value.push(value)
+        self.size.push(size)
+
+fn elf_out_shndx(ctx: ElfLinkCtx, lay: ElfLayout, oi: i64, si: i64) -> i64:
+    """Output section header index holding input section (oi, si), or -1."""
+    if si < 0 or si >= ctx.inputs.sec_out[oi].len():
+        return -1
+    val k = ctx.inputs.sec_out[oi][si]
+    if k < 0:
+        return -1
+    lay.in_to_plan[k] + 1
+
+fn elf_sym_hidden(sym: ElfSymbol) -> bool:
+    val v = sym.st_other & 3
+    v == 1 or v == 2   # STV_INTERNAL / STV_HIDDEN: ld.lld demotes these to STB_LOCAL
+
+fn elf_is_definer(ctx: ElfLinkCtx, oi: i64, sym: ElfSymbol) -> bool:
+    sym.st_shndx != SHN_UNDEF and ctx.res.defined.has(sym.name) and ctx.res.defined[sym.name].obj_idx == oi
+
+fn elf_synth_shndx(plan: ElfExecPlan, name: text, target: RelocArch) -> i64:
+    """Header index of the section a linker-defined symbol points into, or -1."""
+    if name == "__bss_start":
+        val bs = elf_exec_find(plan, ".bss")
+        return if bs < 0: -1 else: bs + 1
+    if name == "__ehdr_start" or name == "__executable_start":
+        return 1
+    if name == "__global_pointer$":
+        val sd = elf_exec_find(plan, ".sdata")
+        return if sd < 0: 1 else: sd + 1
+    var sec = ".init_array"
+    if name.contains("_iplt_"):
+        sec = if name.starts_with("__rela_"): ".rela.iplt" else: ".rel.iplt"
+    if name == "_DYNAMIC":
+        sec = ".dynamic"
+    else if name.starts_with("__exidx_"):
+        sec = ".ARM.exidx"
+    else if name == "_GLOBAL_OFFSET_TABLE_":
+        sec = elf_got_base_sec(target)
+    else if name.starts_with("__fini_array"):
+        sec = ".fini_array"
+    else if name.starts_with("__preinit_array"):
+        sec = ".preinit_array"
+    val k = elf_exec_find(plan, sec)
+    if k < 0:
+        return -1
+    k + 1
+
+fn elf_build_symtab(ctx: ElfLinkCtx, lay: ElfLayout, w32: bool, ifunc_at: {text: i64}, gc_sections: bool = false, live_undef: {text: bool} = {}) -> Result<ElfSymtabOut, text>:
+    """ld.lld's .symtab shape: null, then per input file its locals (STT_SECTION
+    dropped; symbols in non-allocated sections dropped — they have no output
+    section here) followed by the hidden globals it defines (demoted to LOCAL),
+    then referenced linker-defined symbols (LOCAL, hidden), then every other
+    global in first-reference order (imports and unresolved weak refs as UND)."""
+    val objs = ctx.inputs.objects
+    var rows = ElfSymRows(names: [""], info: [0], other: [0], shndx: [0], value: [0], size: [0])
+    var order: [text] = []
+    var seen: {text: bool} = {}
+    var all_weak: {text: bool} = {}
+    var ref_type: {text: i64} = {}
+    var demoted: {text: bool} = {}
+    # name -> index of the definer's last non-local defined symbol of that
+    # name (what the per-global scan of the definer's symbols used to find).
+    var def_sym_at: {text: i64} = {}
+    var oi: i64 = 0
+    while oi < objs.len():
+        val obj = objs[oi]
+        var si: i64 = 1
+        while si < obj.symbols.len():
+            val sym = obj.symbols[si]
+            val bind = elf_symbol_binding(sym)
+            val typ = elf_symbol_type(sym)
+            if bind != STB_LOCAL and sym.name != "" and sym.st_shndx != SHN_UNDEF and
+                    ctx.res.defined.has(sym.name) and ctx.res.defined[sym.name].obj_idx == oi:
+                def_sym_at[sym.name] = si
+            if bind == STB_LOCAL:
+                if typ != STT_SECTION and sym.name != "":
+                    if sym.st_shndx == SHN_ABS:
+                        rows.add(sym.name, typ, sym.st_other, SHN_ABS, sym.st_value, sym.st_size)
+                    else if sym.st_shndx == SHN_COMMON:
+                        return Err("local symbol {sym.name}: SHN_COMMON is invalid")
+                    else if sym.st_shndx != SHN_UNDEF and sym.st_shndx < SHN_LORESERVE:
+                        val sh = elf_out_shndx(ctx, lay, oi, sym.st_shndx)
+                        if sh > 0:
+                            var va = elf_in_vaddr_fast(ctx, lay, oi, sym.st_shndx, sym.st_value)
+                            if va == ELF_ADDR_SLOW: va = elf_in_vaddr(ctx, lay, oi, sym.st_shndx, sym.st_value)?
+                            if (typ & 15) == 6: va = elf_symtab_address(lay.plan, typ, va)?
+                            rows.add(sym.name, typ, sym.st_other, sh, va, sym.st_size)
+            else if sym.name != "":
+                if not seen.has(sym.name):
+                    seen[sym.name] = true
+                    order.push(sym.name)
+                    all_weak[sym.name] = true
+                    ref_type[sym.name] = typ
+                if bind != STB_WEAK:
+                    all_weak[sym.name] = false
+                if elf_sym_hidden(sym) and elf_is_definer(ctx, oi, sym):
+                    var sh: i64 = -1
+                    if sym.st_shndx == SHN_COMMON:
+                        sh = lay.in_to_plan[ctx.common_out] + 1
+                    else:
+                        sh = elf_out_shndx(ctx, lay, oi, sym.st_shndx)
+                    if sh > 0 or sym.st_shndx == SHN_ABS:
+                        demoted[sym.name] = true
+                        val v = elf_entry_addr(ctx, lay, ctx.res.defined[sym.name])?
+                        var shn = sh
+                        if sym.st_shndx == SHN_ABS:
+                            shn = SHN_ABS
+                        var sz = sym.st_size
+                        if sym.st_shndx == SHN_COMMON:
+                            sz = ctx.res.defined[sym.name].size
+                        rows.add(sym.name, typ, sym.st_other, shn,
+                            elf_symtab_address(lay.plan, typ, v)?, sz)
+            si = si + 1
+        oi = oi + 1
+    for n in order:
+        if elf_is_synth(n) and n != "__bss_start" and not ctx.res.defined.has(n) and (not gc_sections or live_undef.has(n)):
+            val sh = elf_synth_shndx(lay.plan, n, ctx.target)
+            if sh > 0:
+                rows.add(n, 0, 2, sh, elf_synth_addr(lay.plan, lay.base, n, ctx.target)?, 0)
+                demoted[n] = true
+    # ld.lld defines _DYNAMIC (hidden) whenever there is a .dynamic, referenced or not
+    val dyn = elf_exec_find(lay.plan, ".dynamic")
+    if dyn >= 0 and not demoted.has("_DYNAMIC") and not ctx.res.defined.has("_DYNAMIC"):
+        rows.add("_DYNAMIC", 0, 2, dyn + 1, lay.plan.vaddrs[dyn], 0)
+    val first_global = rows.names.len()
+    for n in order:
+        if n == "__bss_start" and not ctx.res.defined.has(n):
+            if gc_sections and not live_undef.has(n):
+                continue
+            # ld.lld defines __bss_start GLOBAL DEFAULT, not hidden like the other synthetics
+            val bsh = elf_synth_shndx(lay.plan, n, ctx.target)
+            if bsh > 0:
+                rows.add(n, STB_GLOBAL << 4, 0, bsh, elf_synth_addr(lay.plan, lay.base, n, ctx.target)?, 0)
+            continue
+        if demoted.has(n) or elf_is_synth(n):
+            continue
+        if ctx.copy_offsets.has(n):
+            val sh = lay.in_to_plan[ctx.copy_out] + 1
+            val v = lay.plan.vaddrs[lay.in_to_plan[ctx.copy_out]] + ctx.copy_offsets[n]
+            val copy_sz = if ctx.lib_export_owner.has(n):
+                val owner_lib = ctx.libs[ctx.lib_export_owner[n]]
+                if owner_lib.export_sizes.has(n): owner_lib.export_sizes[n] else: elf_lib_export_size(ctx.libs, n)
+            else:
+                elf_lib_export_size(ctx.libs, n)
+            rows.add(n, (STB_GLOBAL << 4) | ref_type[n], 0, sh, v, copy_sz)
+        else if ctx.res.defined.has(n):
+            val e = ctx.res.defined[n]
+            var def_sym = objs[e.obj_idx].symbols[0]
+            if def_sym_at.has(n): def_sym = objs[e.obj_idx].symbols[def_sym_at[n]]
+            var sh = SHN_ABS
+            if e.section_idx == SHN_COMMON:
+                sh = lay.in_to_plan[ctx.common_out] + 1
+            else if e.section_idx != SHN_ABS:
+                sh = elf_out_shndx(ctx, lay, e.obj_idx, e.section_idx)
+            if sh > 0:
+                val info = (elf_symbol_binding(def_sym) << 4) | elf_symbol_type(def_sym)
+                var sz = def_sym.st_size
+                if e.section_idx == SHN_COMMON:
+                    sz = e.size
+                # workaround: doc/08_tracking/bug/native_result_call_cost_2026-11-16.md
+                var v = elf_entry_addr_fast(ctx, lay, e)
+                if v == ELF_ADDR_SLOW: v = elf_entry_addr(ctx, lay, e)?
+                if (info & 15) == 6: v = elf_symtab_address(lay.plan, info, v)?
+                rows.add(n, info, def_sym.st_other, sh, v, sz)
+        else:
+            if gc_sections and not live_undef.has(n):
+                continue
+            var sym_bind = STB_GLOBAL
+            if all_weak[n]:
+                sym_bind = STB_WEAK
+            var typ = if ctx.lib_export_owner.has(n):
+                ctx.libs[ctx.lib_export_owner[n]].exports[n]
+            else if ctx.lib_export_owner.len() > 0:
+                -1
+            else:
+                elf_lib_export(ctx.libs, n)
+            if typ == 10:
+                typ = 2  # STT_GNU_IFUNC is referenced as a plain STT_FUNC
+            if typ < 0:
+                typ = ref_type[n]
+            rows.add(n, (sym_bind << 4) | typ, 0, SHN_UNDEF, 0, 0)
+    val strtab = elf_build_dynstr(rows.names)
+    var b: [i64] = []
+    val iplt_sh = elf_exec_find(lay.plan, ".iplt") + 1
+    var i: i64 = 0
+    while i < rows.names.len():
+        var name_off: i64 = 0
+        if rows.names[i] != "":
+            name_off = strtab.offsets[rows.names[i]]
+        var info = rows.info[i]
+        var shndx = rows.shndx[i]
+        var value = rows.value[i]
+        if (info & 15) == 10 and (info >> 4) != STB_LOCAL and ifunc_at.has(rows.names[i]):
+            # address-taken static IFUNC: the symbol is its IPLT entry (ld.lld).
+            # ponytail: globals only (names unique after resolution); a local
+            # or hidden (demoted) IFUNC row keeps the resolver value. Upgrade: key rows by (oi, si).
+            info = (info & 0xf0) | 2
+            shndx = iplt_sh
+            value = ifunc_at[rows.names[i]]
+        if w32:
+            b.extend(elf_sym32_entry(name_off, info, rows.other[i], shndx, value, rows.size[i]))
+        else:
+            b.extend(elf_sym_entry(name_off, info, rows.other[i], shndx, value, rows.size[i]))
+        i = i + 1
+    Ok(ElfSymtabOut(symtab: b, strtab: strtab.data, first_global: first_global))
+
+fn elf_append_symtab(image: [u8], st: ElfSymtabOut) -> Result<[u8], text>:
+    """Append non-allocated .symtab + .strtab to a written image.
+
+    Interim until elf_exec_writer has a non-allocated section kind (lane B1
+    owns the writer): elf_exec_plan loads every section it is given, so the
+    tables are added after serialization instead. Every existing section
+    header is kept byte-for-byte (their sh_name offsets stay valid: the new
+    .shstrtab is the old one plus two names); the old .shstrtab bytes, which
+    are the last file data, are replaced by .symtab, .strtab, .shstrtab and
+    the header table grows by two entries (e_shstrndx is unchanged).
+    Bytes move by slice and in-place extend only."""
+    val shoff = elf_u8_read_le(image, 0x28, 8)
+    val shnum = elf_u8_read_le(image, 0x3c, 2)
+    val shstrndx = elf_u8_read_le(image, 0x3e, 2)
+    val ssh = shoff + shstrndx * 64
+    val old_off = elf_u8_read_le(image, ssh + 24, 8)
+    val old_size = elf_u8_read_le(image, ssh + 32, 8)
+    var i: i64 = 1
+    while i < shnum:
+        val h = shoff + i * 64
+        if i != shstrndx and elf_u8_read_le(image, h + 4, 4) != SHT_NOBITS_E and elf_u8_read_le(image, h + 24, 8) + elf_u8_read_le(image, h + 32, 8) > old_off:
+            return Err("internal: section header {i} has file data after .shstrtab; cannot append .symtab")
+        i = i + 1
+    # One allocation at the final size; pieces are placed with native
+    # `write_span` (no prefix slice of the whole image, no regrowth).
+    val sym_off = align_up(old_off, 8)
+    val str_off = sym_off + st.symtab.len()
+    val shstr_off = str_off + st.strtab.len()
+    val new_shoff = align_up(shstr_off + old_size + 16, 8)
+    var b: [u8] = elf_u8_zeros(new_shoff + (shnum + 2) * 64)
+    b.write_span(image, 0, 0, old_off)
+    val symtab_bytes = elf_u8_from_i64(st.symtab)
+    if symtab_bytes.len() > 0: b.write_span(symtab_bytes, sym_off, 0, symtab_bytes.len())
+    val strtab_bytes = elf_u8_from_i64(st.strtab)
+    if strtab_bytes.len() > 0: b.write_span(strtab_bytes, str_off, 0, strtab_bytes.len())
+    if old_size > 0: b.write_span(image, shstr_off, old_off, old_size)
+    var names: [u8] = text_to_bytes(".symtab")
+    names.push(0u8)
+    names.extend(text_to_bytes(".strtab"))
+    names.push(0u8)
+    b.write_span(names, shstr_off + old_size, 0, 16)
+    b.write_span(image, new_shoff, shoff, shnum * 64)
+    # workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md (inline header patches)
+    val nssh = new_shoff + shstrndx * 64
+    var pb: i64 = 0
+    while pb < 8:
+        b[nssh + 24 + pb] = ((shstr_off >> (pb * 8)) & 0xff) as u8
+        b[nssh + 32 + pb] = (((old_size + 16) >> (pb * 8)) & 0xff) as u8
+        pb = pb + 1
+    var headers: [i64] = []
+    # .symtab: sh_link = .strtab (index shnum + 1), sh_info = first global
+    headers = write_u32_le(headers, old_size)
+    headers = write_u32_le(headers, SHT_SYMTAB_L)
+    headers = write_u64_le(headers, 0)
+    headers = write_u64_le(headers, 0)
+    headers = write_u64_le(headers, sym_off)
+    headers = write_u64_le(headers, st.symtab.len())
+    headers = write_u32_le(headers, shnum + 1)
+    headers = write_u32_le(headers, st.first_global)
+    headers = write_u64_le(headers, 8)
+    headers = write_u64_le(headers, 24)
+    # .strtab
+    headers = write_u32_le(headers, old_size + 8)
+    headers = write_u32_le(headers, SHT_STRTAB_E)
+    headers = write_u64_le(headers, 0)
+    headers = write_u64_le(headers, 0)
+    headers = write_u64_le(headers, str_off)
+    headers = write_u64_le(headers, st.strtab.len())
+    headers = write_u32_le(headers, 0)
+    headers = write_u32_le(headers, 0)
+    headers = write_u64_le(headers, 1)
+    headers = write_u64_le(headers, 0)
+    val header_bytes = elf_u8_from_i64(headers)
+    b.write_span(header_bytes, new_shoff + shnum * 64, 0, header_bytes.len())
+    pb = 0
+    while pb < 8:
+        b[0x28 + pb] = ((new_shoff >> (pb * 8)) & 0xff) as u8
+        pb = pb + 1
+    b[0x3c] = ((shnum + 2) & 0xff) as u8
+    b[0x3d] = (((shnum + 2) >> 8) & 0xff) as u8
+    Ok(b)
+
+fn elf_sym32_entry(name_off: i64, info: i64, other: i64, shndx: i64, value: i64, size: i64) -> [i64]:
+    """One Elf32_Sym (16 bytes): name, value, size, info, other, shndx."""
+    var b = write_u32_le([], name_off)
+    b = write_u32_le(b, value)
+    b = write_u32_le(b, size)
+    b.push(info)
+    b.push(other)
+    b.push(shndx & 0xff)
+    b.push((shndx >> 8) & 0xff)
+    b
+
+fn elf_put_u32(b: [u8], at: i64, v: i64) -> [u8]:
+    var out = b
+    var pb: i64 = 0
+    while pb < 4:
+        out[at + pb] = ((v >> (pb * 8)) & 0xff) as u8
+        pb = pb + 1
+    out
+
+fn elf_append_symtab32(image: [u8], st: ElfSymtabOut) -> Result<[u8], text>:
+    """ELFCLASS32 twin of elf_append_symtab: same placement (the old
+    .shstrtab, the last file data, is replaced by .symtab, .strtab and the
+    grown .shstrtab), with 40-byte Elf32_Shdr and 16-byte Elf32_Sym."""
+    val shoff = elf_u8_read_le(image, 0x20, 4)
+    val shnum = elf_u8_read_le(image, 0x30, 2)
+    val shstrndx = elf_u8_read_le(image, 0x32, 2)
+    val ssh = shoff + shstrndx * 40
+    val old_off = elf_u8_read_le(image, ssh + 16, 4)
+    val old_size = elf_u8_read_le(image, ssh + 20, 4)
+    var i: i64 = 1
+    while i < shnum:
+        val h = shoff + i * 40
+        if i != shstrndx and elf_u8_read_le(image, h + 4, 4) != SHT_NOBITS_E and elf_u8_read_le(image, h + 16, 4) + elf_u8_read_le(image, h + 20, 4) > old_off:
+            return Err("internal: section header {i} has file data after .shstrtab; cannot append .symtab")
+        i = i + 1
+    val sym_off = align_up(old_off, 4)
+    val str_off = sym_off + st.symtab.len()
+    val shstr_off = str_off + st.strtab.len()
+    val new_shoff = align_up(shstr_off + old_size + 16, 4)
+    var b: [u8] = elf_u8_zeros(new_shoff + (shnum + 2) * 40)
+    b.write_span(image, 0, 0, old_off)
+    val symtab_bytes = elf_u8_from_i64(st.symtab)
+    if symtab_bytes.len() > 0: b.write_span(symtab_bytes, sym_off, 0, symtab_bytes.len())
+    val strtab_bytes = elf_u8_from_i64(st.strtab)
+    if strtab_bytes.len() > 0: b.write_span(strtab_bytes, str_off, 0, strtab_bytes.len())
+    if old_size > 0: b.write_span(image, shstr_off, old_off, old_size)
+    var names: [u8] = text_to_bytes(".symtab")
+    names.push(0u8)
+    names.extend(text_to_bytes(".strtab"))
+    names.push(0u8)
+    b.write_span(names, shstr_off + old_size, 0, 16)
+    b.write_span(image, new_shoff, shoff, shnum * 40)
+    val nssh = new_shoff + shstrndx * 40
+    b = elf_put_u32(b, nssh + 16, shstr_off)
+    b = elf_put_u32(b, nssh + 20, old_size + 16)
+    var headers: [i64] = []
+    # .symtab: sh_link = .strtab (index shnum + 1), sh_info = first global
+    headers = write_u32_le(headers, old_size)
+    headers = write_u32_le(headers, SHT_SYMTAB_L)
+    headers = write_u32_le(headers, 0)
+    headers = write_u32_le(headers, 0)
+    headers = write_u32_le(headers, sym_off)
+    headers = write_u32_le(headers, st.symtab.len())
+    headers = write_u32_le(headers, shnum + 1)
+    headers = write_u32_le(headers, st.first_global)
+    headers = write_u32_le(headers, 4)
+    headers = write_u32_le(headers, 16)
+    # .strtab
+    headers = write_u32_le(headers, old_size + 8)
+    headers = write_u32_le(headers, SHT_STRTAB_E)
+    headers = write_u32_le(headers, 0)
+    headers = write_u32_le(headers, 0)
+    headers = write_u32_le(headers, str_off)
+    headers = write_u32_le(headers, st.strtab.len())
+    headers = write_u32_le(headers, 0)
+    headers = write_u32_le(headers, 0)
+    headers = write_u32_le(headers, 1)
+    headers = write_u32_le(headers, 0)
+    val header_bytes = elf_u8_from_i64(headers)
+    b.write_span(header_bytes, new_shoff + shnum * 40, 0, header_bytes.len())
+    b = elf_put_u32(b, 0x20, new_shoff)
+    b[0x30] = ((shnum + 2) & 0xff) as u8
+    b[0x31] = (((shnum + 2) >> 8) & 0xff) as u8
+    Ok(b)
+
+# ============================================================================
+# Relocation apply (serial or lockless per-range parallel)
+# ============================================================================
+
+# One deferred relocation: [out_sec, out_off, rtype, S, A, P, ref index].
+val ELF_JOB_W: i64 = 7
+
+# Immutable snapshot read by apply workers (see elf/elf_par.spl contract).
+# Written only by the gate owner before spawn and cleared after join.
+var _elf_apply_contents: [[u8]] = []
+var _elf_apply_jobs: [i64] = []
+var _elf_apply_target: RelocArch = RelocArch.X86_64   # W45: scalar; [RelocArch] ICEs Phase 2 MIR (array element has no unique provider layout)
+var _elf_apply_ops: [ElfSealedOperationsV1] = []
+
+fn elf_job_window(contents: [[u8]], jobs: [i64], ji: i64) -> [i64]:
+    val k = jobs[ji * ELF_JOB_W]
+    val off = jobs[ji * ELF_JOB_W + 1]
+    val n = contents[k].len()
+    var fs = off - 4
+    if fs < 0: fs = 0
+    if fs > n: fs = n
+    var fe = off + 12
+    if fe > n: fe = n
+    if fe < fs: fe = fs
+    [fs, fe]
+
+# @allow(primitive_api) isolated-thread worker ABI: thread_spawn_with_args carries only scalar index ranges and a flat [i64] result
+pub fn elf_apply_worker(lo: i64, hi: i64) -> [i64]:
+    """Relocate jobs [lo, hi) against the snapshot; returns (sec, index, byte)
+    triples for every changed byte, or the triple (-1, job, 0) on a reject."""
+    val contents = _elf_apply_contents
+    val jobs = _elf_apply_jobs
+    val target = _elf_apply_target
+    val ops = _elf_apply_ops[0]
+    var out: [i64] = []
+    var scratch16: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var ji = lo
+    while ji < hi:
+        val k = jobs[ji * ELF_JOB_W]
+        val off = jobs[ji * ELF_JOB_W + 1]
+        val n = contents[k].len()
+        var fs = off - 4
+        if fs < 0: fs = 0
+        if fs > n: fs = n
+        var fe = off + 12
+        if fe > n: fe = n
+        if fe < fs: fe = fs
+        val wlen = fe - fs
+        var window: [i64] = if wlen == 16: scratch16 else: []
+        if wlen == 16:
+            var wi0: i64 = 0
+            while wi0 < 16:
+                window[wi0] = contents[k][fs + wi0] as i64
+                wi0 = wi0 + 1
+        else:
+            var wb = fs
+            while wb < fe:
+                window.push(contents[k][wb] as i64)
+                wb = wb + 1
+        # workaround: doc/08_tracking/bug/native_result_call_cost_2026-11-16.md
+        var patched = ops.relocate_fast(target, window, off - fs,
+            jobs[ji * ELF_JOB_W + 2], jobs[ji * ELF_JOB_W + 3], jobs[ji * ELF_JOB_W + 4],
+            jobs[ji * ELF_JOB_W + 5])
+        if patched.len() == 0:
+            val applied = ops.relocate(target, window, off - fs,
+                jobs[ji * ELF_JOB_W + 2], jobs[ji * ELF_JOB_W + 3], jobs[ji * ELF_JOB_W + 4],
+                jobs[ji * ELF_JOB_W + 5])
+            if applied.is_err():
+                return [-1, ji, 0]
+            patched = applied.unwrap()
+        var f_w = reloc_patch_width(target, jobs[ji * ELF_JOB_W + 2])
+        if f_w < 1: f_w = 1
+        var wi: i64 = 0
+        while wi < patched.len():
+            if patched[wi] != window[wi]:
+                # A byte outside the field may belong to a neighbour's field;
+                # only the serial order is then defined (owner reruns serially).
+                if fs + wi < off or fs + wi >= off + f_w:
+                    return [-2, ji, 0]
+                out.push(k)
+                out.push(fs + wi)
+                out.push(patched[wi])
+            wi = wi + 1
+        ji = ji + 1
+    out
+
+fn elf_jobs_disjoint(jobs: [i64], target: RelocArch) -> bool:
+    """True when no two relocation fields share a byte (then apply order is
+    irrelevant and a parallel apply equals the serial one)."""
+    var owner: {i64: bool} = {}
+    val n = jobs.len() / ELF_JOB_W
+    var ji: i64 = 0
+    while ji < n:
+        var w = reloc_patch_width(target, jobs[ji * ELF_JOB_W + 2])
+        if w < 1: w = 1
+        var b: i64 = 0
+        while b < w:
+            val key = (jobs[ji * ELF_JOB_W] << 40) + jobs[ji * ELF_JOB_W + 1] + b
+            if owner.has(key): return false
+            owner[key] = true
+            b = b + 1
+        ji = ji + 1
+    true
+
+struct ElfApplyOut:
+    contents: [[u8]]
+    failed: i64           # -1, or the lowest rejected job index
+
+fn elf_apply_jobs(input: [[u8]], jobs: [i64], target: RelocArch,
+        operations: ElfSealedOperationsV1, requested_jobs: i64) -> ElfApplyOut:
+    """Patch every deferred relocation. On a reject the bytes are partial;
+    the caller reports the error and discards the image."""
+    var contents = input
+    val n = jobs.len() / ELF_JOB_W
+    val workers = elf_par_jobs(requested_jobs, n)
+    if workers > 1 and elf_jobs_disjoint(jobs, target) and elf_par_acquire():
+        _elf_apply_contents = contents
+        _elf_apply_jobs = jobs
+        _elf_apply_target = target
+        _elf_apply_ops = [operations]
+        val messages = elf_par_run(n, workers, elf_apply_worker)
+        _elf_apply_contents = []
+        _elf_apply_jobs = []
+        _elf_apply_target = RelocArch.X86_64
+        _elf_apply_ops = []
+        elf_par_release()
+        if messages.is_ok():
+            # Any reject or out-of-field write: discard the parallel result and
+            # rerun serially, so bytes and the reported error match jobs=1.
+            var clean = true
+            for m in messages.unwrap():
+                if m.len() >= 3 and m[0] < 0: clean = false
+            if clean:
+                for m in messages.unwrap():
+                    var t: i64 = 0
+                    while t + 2 < m.len():
+                        contents[m[t]][m[t + 1]] = m[t + 2] as u8
+                        t = t + 3
+                return ElfApplyOut(contents: contents, failed: -1)
+            elf_link_trace("apply: parallel reject or out-of-field write; serial apply")
+        else:
+            elf_link_trace("apply: parallel workers unavailable; serial apply")
+    val use_builtin_u8 = operations.builtin_relocate
+    var scratch16: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var ji: i64 = 0
+    while ji < n:
+        val base = ji * ELF_JOB_W
+        val k = jobs[base]
+        val off = jobs[base + 1]
+        val rtype = jobs[base + 2]
+        val s = jobs[base + 3]
+        val a = jobs[base + 4]
+        val p = jobs[base + 5]
+        val sec_len = contents[k].len()
+        var fast_done = false
+        if use_builtin_u8 and off >= 0:
+            if target == RelocArch.AArch64:
+                if rtype == 0:
+                    fast_done = true
+                elif rtype == 257 and off + 8 <= sec_len:
+                    val v = s + a
+                    contents[k][off] = (v & 0xff) as u8
+                    contents[k][off + 1] = ((v >> 8) & 0xff) as u8
+                    contents[k][off + 2] = ((v >> 16) & 0xff) as u8
+                    contents[k][off + 3] = ((v >> 24) & 0xff) as u8
+                    contents[k][off + 4] = ((v >> 32) & 0xff) as u8
+                    contents[k][off + 5] = ((v >> 40) & 0xff) as u8
+                    contents[k][off + 6] = ((v >> 48) & 0xff) as u8
+                    contents[k][off + 7] = ((v >> 56) & 0xff) as u8
+                    fast_done = true
+                elif rtype == 258 and off + 4 <= sec_len:
+                    val v = s + a
+                    if v >= -2147483648 and v < 4294967296:
+                        contents[k][off] = (v & 0xff) as u8
+                        contents[k][off + 1] = ((v >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((v >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((v >> 24) & 0xff) as u8
+                        fast_done = true
+                elif rtype == 261 and off + 4 <= sec_len:
+                    val v = s + a - p
+                    if v >= -2147483648 and v < 2147483648:
+                        contents[k][off] = (v & 0xff) as u8
+                        contents[k][off + 1] = ((v >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((v >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((v >> 24) & 0xff) as u8
+                        fast_done = true
+                elif (rtype == 282 or rtype == 283) and off + 4 <= sec_len:
+                    val v = s + a - p
+                    if (v & 0x3) == 0 and v >= -134217728 and v < 134217728:
+                        val insn = (contents[k][off] as i64) | ((contents[k][off + 1] as i64) << 8) | ((contents[k][off + 2] as i64) << 16) | ((contents[k][off + 3] as i64) << 24)
+                        val pw = (insn & 0xfc000000) | ((v >> 2) & 0x3ffffff)
+                        contents[k][off] = (pw & 0xff) as u8
+                        contents[k][off + 1] = ((pw >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((pw >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((pw >> 24) & 0xff) as u8
+                        fast_done = true
+                elif rtype == 280 and off + 4 <= sec_len:
+                    val v = s + a - p
+                    if (v & 0x3) == 0 and v >= -1048576 and v < 1048576:
+                        val insn = (contents[k][off] as i64) | ((contents[k][off + 1] as i64) << 8) | ((contents[k][off + 2] as i64) << 16) | ((contents[k][off + 3] as i64) << 24)
+                        val pw = (insn & 0xff00001f) | (((v >> 2) & 0x7ffff) << 5)
+                        contents[k][off] = (pw & 0xff) as u8
+                        contents[k][off + 1] = ((pw >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((pw >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((pw >> 24) & 0xff) as u8
+                        fast_done = true
+                elif (rtype == 275 or rtype == 311) and off + 4 <= sec_len:
+                    val sa = s + a
+                    val target_page = sa - (sa & 0xfff)
+                    val place_page = p - (p & 0xfff)
+                    val delta = (target_page - place_page) >> 12
+                    if delta >= -1048576 and delta <= 1048575:
+                        val insn = (contents[k][off] as i64) | ((contents[k][off + 1] as i64) << 8) | ((contents[k][off + 2] as i64) << 16) | ((contents[k][off + 3] as i64) << 24)
+                        val pw = (insn & 0x9f00001f) | ((delta & 0x3) << 29) | (((delta >> 2) & 0x7ffff) << 5)
+                        contents[k][off] = (pw & 0xff) as u8
+                        contents[k][off + 1] = ((pw >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((pw >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((pw >> 24) & 0xff) as u8
+                        fast_done = true
+                elif rtype == 277 and off + 4 <= sec_len:
+                    val lo12 = (s + a) & 0xfff
+                    val insn = (contents[k][off] as i64) | ((contents[k][off + 1] as i64) << 8) | ((contents[k][off + 2] as i64) << 16) | ((contents[k][off + 3] as i64) << 24)
+                    val pw = (insn & 0xffc003ff) | ((lo12 & 0xfff) << 10)
+                    contents[k][off] = (pw & 0xff) as u8
+                    contents[k][off + 1] = ((pw >> 8) & 0xff) as u8
+                    contents[k][off + 2] = ((pw >> 16) & 0xff) as u8
+                    contents[k][off + 3] = ((pw >> 24) & 0xff) as u8
+                    fast_done = true
+                elif (rtype == 286 or rtype == 312) and off + 4 <= sec_len:
+                    val sa = s + a
+                    if (sa & 0x7) == 0:
+                        val insn = (contents[k][off] as i64) | ((contents[k][off + 1] as i64) << 8) | ((contents[k][off + 2] as i64) << 16) | ((contents[k][off + 3] as i64) << 24)
+                        val pw = (insn & 0xffc003ff) | ((((sa & 0xfff) >> 3) & 0xfff) << 10)
+                        contents[k][off] = (pw & 0xff) as u8
+                        contents[k][off + 1] = ((pw >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((pw >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((pw >> 24) & 0xff) as u8
+                        fast_done = true
+                elif rtype == 285 and off + 4 <= sec_len:
+                    val sa = s + a
+                    if (sa & 0x3) == 0:
+                        val insn = (contents[k][off] as i64) | ((contents[k][off + 1] as i64) << 8) | ((contents[k][off + 2] as i64) << 16) | ((contents[k][off + 3] as i64) << 24)
+                        val pw = (insn & 0xffc003ff) | ((((sa & 0xfff) >> 2) & 0xfff) << 10)
+                        contents[k][off] = (pw & 0xff) as u8
+                        contents[k][off + 1] = ((pw >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((pw >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((pw >> 24) & 0xff) as u8
+                        fast_done = true
+                elif rtype == 284 and off + 4 <= sec_len:
+                    val sa = s + a
+                    if (sa & 0x1) == 0:
+                        val insn = (contents[k][off] as i64) | ((contents[k][off + 1] as i64) << 8) | ((contents[k][off + 2] as i64) << 16) | ((contents[k][off + 3] as i64) << 24)
+                        val pw = (insn & 0xffc003ff) | ((((sa & 0xfff) >> 1) & 0xfff) << 10)
+                        contents[k][off] = (pw & 0xff) as u8
+                        contents[k][off + 1] = ((pw >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((pw >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((pw >> 24) & 0xff) as u8
+                        fast_done = true
+                elif rtype == 278 and off + 4 <= sec_len:
+                    val sa = s + a
+                    val insn = (contents[k][off] as i64) | ((contents[k][off + 1] as i64) << 8) | ((contents[k][off + 2] as i64) << 16) | ((contents[k][off + 3] as i64) << 24)
+                    val pw = (insn & 0xffc003ff) | ((sa & 0xfff) << 10)
+                    contents[k][off] = (pw & 0xff) as u8
+                    contents[k][off + 1] = ((pw >> 8) & 0xff) as u8
+                    contents[k][off + 2] = ((pw >> 16) & 0xff) as u8
+                    contents[k][off + 3] = ((pw >> 24) & 0xff) as u8
+                    fast_done = true
+            elif target == RelocArch.X86_64:
+                if rtype == 0:
+                    fast_done = true
+                elif rtype == 1 and off + 8 <= sec_len:
+                    val v = s + a
+                    contents[k][off] = (v & 0xff) as u8
+                    contents[k][off + 1] = ((v >> 8) & 0xff) as u8
+                    contents[k][off + 2] = ((v >> 16) & 0xff) as u8
+                    contents[k][off + 3] = ((v >> 24) & 0xff) as u8
+                    contents[k][off + 4] = ((v >> 32) & 0xff) as u8
+                    contents[k][off + 5] = ((v >> 40) & 0xff) as u8
+                    contents[k][off + 6] = ((v >> 48) & 0xff) as u8
+                    contents[k][off + 7] = ((v >> 56) & 0xff) as u8
+                    fast_done = true
+                elif (rtype == 2 or rtype == 4 or rtype == 9 or rtype == 41 or rtype == 42) and off + 4 <= sec_len:
+                    val v = s + a - p
+                    if v >= -2147483648 and v < 2147483648:
+                        contents[k][off] = (v & 0xff) as u8
+                        contents[k][off + 1] = ((v >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((v >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((v >> 24) & 0xff) as u8
+                        fast_done = true
+                elif rtype == 10 and off + 4 <= sec_len:
+                    val v = s + a
+                    if v >= 0 and v <= 4294967295:
+                        contents[k][off] = (v & 0xff) as u8
+                        contents[k][off + 1] = ((v >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((v >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((v >> 24) & 0xff) as u8
+                        fast_done = true
+                elif rtype == 11 and off + 4 <= sec_len:
+                    val v = s + a
+                    if v >= -2147483648 and v < 2147483648:
+                        contents[k][off] = (v & 0xff) as u8
+                        contents[k][off + 1] = ((v >> 8) & 0xff) as u8
+                        contents[k][off + 2] = ((v >> 16) & 0xff) as u8
+                        contents[k][off + 3] = ((v >> 24) & 0xff) as u8
+                        fast_done = true
+        if not fast_done:
+            var fs = off - 4
+            if fs < 0: fs = 0
+            if fs > sec_len: fs = sec_len
+            var fe = off + 12
+            if fe > sec_len: fe = sec_len
+            if fe < fs: fe = fs
+            val wlen = fe - fs
+            var window: [i64] = if wlen == 16: scratch16 else: []
+            if wlen == 16:
+                var wi0: i64 = 0
+                while wi0 < 16:
+                    window[wi0] = contents[k][fs + wi0] as i64
+                    wi0 = wi0 + 1
+            else:
+                var wb = fs
+                while wb < fe:
+                    window.push(contents[k][wb] as i64)
+                    wb = wb + 1
+            # workaround: doc/08_tracking/bug/native_result_call_cost_2026-11-16.md
+            var patched = operations.relocate_fast(target, window, off - fs, rtype, s, a, p)
+            if patched.len() == 0:
+                val applied = operations.relocate(target, window, off - fs, rtype, s, a, p)
+                if applied.is_err():
+                    return ElfApplyOut(contents: contents, failed: ji)
+                patched = applied.unwrap()
+            var wi: i64 = 0
+            while wi < patched.len():
+                if patched[wi] != window[wi]: contents[k][fs + wi] = patched[wi] as u8
+                wi = wi + 1
+        ji = ji + 1
+    ElfApplyOut(contents: contents, failed: -1)
+
+# ============================================================================
+# Entry points
+# ============================================================================
+
+fn elf_ref_def_type(ctx: ElfLinkCtx, r: ElfScanRef) -> i64:
+    """STT_* of the reference's winning definition, or -1 when not defined here."""
+    if r.kind != SYMREF_DEFINED or r.sym_idx == 0: return -1
+    val sym = ctx.inputs.objects[r.oi].symbols[r.sym_idx]
+    if elf_symbol_binding(sym) != STB_LOCAL and ctx.res.defined.has(sym.name):
+        return ctx.res.defined[sym.name].stype
+    elf_symbol_type(sym)
+
+fn elf_ref_is_ifunc(ctx: ElfLinkCtx, r: ElfScanRef) -> bool:
+    """The reference's winning definition is STT_GNU_IFUNC (10)."""
+    elf_ref_def_type(ctx, r) == 10
+
+fn elf_arm_veneer_kind(ctx: ElfLinkCtx, r: ElfScanRef) -> i64:
+    """Veneer kind for an ARM branch to a defined STT_FUNC in the other state.
+    The type and Thumb bit come from the winning definition, not the reference."""
+    # a Thumb B.W / B<c>.W to an import lands on the ARM-state PLT entry
+    if r.kind == SYMREF_IMPORT and (r.rtype == 30 or r.rtype == 51): return ARM_VENEER_TO_ARM_PIC
+    if r.kind != SYMREF_DEFINED or r.sym_idx == 0: return 0
+    val sym = ctx.inputs.objects[r.oi].symbols[r.sym_idx]
+    var v = sym.st_value
+    var t = elf_symbol_type(sym)
+    if elf_symbol_binding(sym) != STB_LOCAL and ctx.res.defined.has(sym.name):
+        val e = ctx.res.defined[sym.name]
+        v = e.offset
+        t = e.stype
+    if t != 2: return 0
+    arm_veneer_kind(r.rtype, (v & 1) != 0)
+
+fn elf_static_link(objects: [[u8]], archives: [[u8]], entry: text, target: RelocArch) -> Result<[i64], text>:
+    """Link ET_REL objects (+ archives) into a static ET_EXEC; Err on any link error."""
+    elf_link(ElfLinkRequest(objects: objects, archives: archives, shared: [], entry: entry,
+        target: target, mode: ELF_LINK_STATIC_EXEC, interp: ""))
+
+fn elf_link(req: ElfLinkRequest) -> Result<[i64], text>:
+    """Link per req.mode; Err on any link error (never a partial image)."""
+    elf_link_mode(req, false, [])
+
+fn elf_link_stripped(req: ElfLinkRequest) -> Result<[i64], text>:
+    """Link per req.mode without non-allocated .symtab/.strtab sections."""
+    elf_link_mode(req, true, [])
+
+fn elf_link_configured(req: ElfLinkRequest, strip_output: bool,
+        retained_symbols: [text]) -> Result<[i64], text>:
+    """Link with wrapper-owned strip and archive-root policies."""
+    elf_link_mode(req, strip_output, retained_symbols)
+
+fn elf_link_structural(req: ElfLinkRequest) -> Result<[i64], text>:
+    """Compatibility alias retained for structural parity tooling."""
+    elf_link_mode(req, false, [])
+
+fn elf_request_packed(req: ElfLinkRequest) -> ElfLinkRequest:
+    """Copy the request byte lists for the packed engine. The packed engine
+    appends section bytes with native `extend`, which needs `[u8]` inputs;
+    `ElfLinkRequest` already carries `[u8]` lists."""
+    var objects: [[u8]] = []
+    for object in req.objects: objects.push(object)
+    var archives: [[u8]] = []
+    for archive in req.archives: archives.push(archive)
+    var shared: [[u8]] = []
+    for lib in req.shared: shared.push(lib)
+    ElfLinkRequest(objects: objects, archives: archives, shared: shared, entry: req.entry,
+        target: req.target, mode: req.mode, interp: req.interp, shared_names: req.shared_names,
+        optional_system_math: req.optional_system_math,
+        runpath: req.runpath, bind_now: req.bind_now, hash_style: req.hash_style,
+        as_needed: req.as_needed, gc_sections: req.gc_sections, jobs: req.jobs)
+
+fn elf_link_mode(req: ElfLinkRequest, strip_output: bool,
+        retained_symbols: [text]) -> Result<[i64], text>:
+    val operations = elf_builtin_operations_v1()?
+    val result = elf_link_with_operations(elf_request_packed(req), strip_output, retained_symbols, operations)?
+    Ok(elf_i64_from_u8(result.image))
+
+var _ELF_SHARED_LIB_CACHE: Dict<text, ElfSharedLib> = {}
+
+fn _elf_parse_shared_cached(raw: [u8], fallback: text) -> Result<ElfSharedLib, text>:
+    if raw.len() > 0:
+        val key = "{raw.len()}|{fallback}|{sha256_u8_fast_hex(raw)}"
+        if _ELF_SHARED_LIB_CACHE.contains_key(key):
+            return Ok(_ELF_SHARED_LIB_CACHE[key])
+        val parsed = elf_parse_shared_named(raw, fallback)?
+        _ELF_SHARED_LIB_CACHE[key] = parsed
+        return Ok(parsed)
+    elf_parse_shared_named(raw, fallback)
+
+fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
+        retained_symbols: [text], operations: ElfSealedOperationsV1) -> Result<ElfComposedImageV1, text>:
+    elf_link_trace("link start")
+    val target = req.target
+    val machine = elf_static_machine(target)?
+    val mode = req.mode
+    # ELFCLASS32 targets (i386, armv7, rv32): static ET_EXEC only. Their PLT/GOT
+    # dynamic relocations, PIE self-relocation and .symtab emission are not
+    # implemented, so every other mode fails closed here.
+    val w32 = target == RelocArch.I386 or target == RelocArch.Arm32 or target == RelocArch.Riscv32
+    val got_ws: i64 = if w32: 4 else: 8
+    # i386 and armv7 additionally admit dynamic ET_EXEC/PIE (REL dynamic
+    # relocations, lazy PLT). rv32 dynamic output is not implemented.
+    val w32_dynamic = (target == RelocArch.I386 or target == RelocArch.Arm32) and
+        (mode == ELF_LINK_DYNAMIC_EXEC or mode == ELF_LINK_DYNAMIC_PIE)
+    if w32 and mode != ELF_LINK_STATIC_EXEC and not w32_dynamic:
+        return Err("unsupported ELF32 output mode: only static ET_EXEC (plus i386/armv7 dynamic ET_EXEC/PIE) is admitted for i386/armv7/rv32")
+    if target == RelocArch.Riscv64 and mode == ELF_LINK_STATIC_PIE:
+        return Err("unsupported RISC-V output mode: static PIE is not implemented (static ET_EXEC, dynamic ET_EXEC and PIE are)")
+    val dynamic = elf_mode_dynamic(mode)
+    val pie = elf_mode_pie(mode)
+    if not dynamic and req.shared.len() > 0:
+        return Err("shared objects given to a static link")
+    if not dynamic and req.runpath != "":
+        return Err("RUNPATH given to a static link")
+    if not dynamic and req.bind_now:
+        return Err("bind-now policy given to a static link")
+    if not dynamic and req.hash_style != "both":
+        return Err("dynamic hash policy given to a static link")
+    if not dynamic and req.optional_system_math != "":
+        return Err("optional system math library given to a static link")
+    if not dynamic and req.as_needed:
+        return Err("as-needed policy given to a static link")
+    if req.runpath.contains("\0"):
+        return Err("RUNPATH contains NUL")
+    if req.hash_style != "gnu" and req.hash_style != "sysv" and req.hash_style != "both":
+        return Err("ELF hash style must be gnu, sysv, or both")
+    if dynamic and req.interp == "":
+        return Err("dynamic link needs an interpreter path (PT_INTERP)")
+    if dynamic and req.interp.contains("\0"):
+        return Err("dynamic interpreter path contains NUL (PT_INTERP)")
+
+    var roots: [ElfObject] = []
+    var i: i64 = 0
+    while i < req.objects.len():
+        val parsed = elf_parse_object(req.objects[i])
+        if parsed.is_err():
+            return Err("object {i}: {parsed.unwrap_err()}")
+        val obj = parsed.unwrap()
+        if obj.header.e_type != ET_REL:
+            return Err("object {i}: not a relocatable object (e_type {obj.header.e_type})")
+        if obj.header.e_machine != machine:
+            return Err("object {i}: e_machine {obj.header.e_machine} does not match target {machine}")
+        roots.push(obj)
+        i = i + 1
+
+    elf_link_trace("parsed objects")
+    var libs: [ElfSharedLib] = []
+    var lib_bytes: [[u8]] = []
+    if req.shared_names.len() != 0 and req.shared_names.len() != req.shared.len():
+        return Err("shared object names must be empty or match the shared-object count")
+    i = 0
+    while i < req.shared.len():
+        val fallback = if req.shared_names.len() == 0: "" else: req.shared_names[i]
+        val lib = _elf_parse_shared_cached(req.shared[i], fallback)
+        if lib.is_err():
+            return Err("shared object {i}: {lib.unwrap_err()}")
+        val l = lib.unwrap()
+        if l.machine != machine:
+            return Err("shared object {l.soname}: e_machine {l.machine} does not match target {machine}")
+        var duplicate = false
+        var li: i64 = 0
+        while li < libs.len():
+            if libs[li].soname == l.soname:
+                if lib_bytes[li] != req.shared[i]:
+                    return Err("conflicting shared objects advertise SONAME {l.soname}")
+                duplicate = true
+            li = li + 1
+        if not duplicate:
+            libs.push(l)
+            lib_bytes.push(req.shared[i])
+        i = i + 1
+
+    var export_owner = elf_build_lib_export_owner(libs)
+    elf_link_trace("shared parsed")
+    val (closure, _ar_hits, _ar_misses) = elf_archive_closure_with_cache(
+        roots, req.archives, retained_symbols, req.wraps, _g_elf_static_link_cache_v1)?
+    var all: [ElfObject] = []
+    for root in roots: all.push(elf_wrap_object(root, req.wraps))
+    for m in closure.members:
+        if m.obj.header.e_type != ET_REL:
+            return Err("archive member {m.name}: not a relocatable object (e_type {m.obj.header.e_type})")
+        if m.obj.header.e_machine != machine:
+            return Err("archive member {m.name}: e_machine {m.obj.header.e_machine} does not match target {machine}")
+        all.push(m.obj)
+
+    elf_link_trace("archive closure")
+    var riscv_flags: i64 = 0
+    var riscv_attributes: [i64] = []
+    val arm_attributes: [i64] = if target == RelocArch.Arm32: elf_arm_first_attributes(all) else: []
+    val arm_float_flags = if target == RelocArch.Arm32: elf_arm_float_flags_checked(all)? else: 0
+    if elf_target_is_riscv(target):
+        val xlen: i64 = if target == RelocArch.Riscv32: 32 else: 64
+        riscv_flags = elf_riscv_flags_xlen(all, xlen)?
+        riscv_attributes = elf_riscv_attributes(all)?
+        # Normalization handles both ELF widths and preserves archive/wrap
+        # symbol projections while rewriting offsets and sizes together.
+        all = elf_riscv_align_objects(all)?
+    all = elf_relax_tls(all, target)?
+    var unmerged: [ElfObject] = []
+    for o in all: unmerged.push(elf_unmerge_relocated(o))
+    all = unmerged
+
+    elf_link_trace("tls relaxed")
+    val res = sym_resolve_objects_with_policy(all, req.allow_multiple_definitions)
+    if res.errors.len() > 0:
+        return Err(elf_static_join(res.errors))
+    elf_link_trace("symbols resolved")
+    var gc = if req.gc_sections:
+        val (cached_gc, _gc_hit) = elf_section_gc_cached(
+            all, res, req.entry, retained_symbols + elf_lib_needs(libs), [], _g_elf_static_link_cache_v1)
+        cached_gc
+    else:
+        elf_section_keep_all(all, res)
+    elf_link_trace("section gc")
+    var live = elf_discard_duplicate_groups(all, gc.live)
+    var collected = elf_gc_eh_frames(all, live, res)
+    var undef: [text] = []
+    for name in elf_gc_undefined(collected, live, res):
+        if not elf_is_synth(name) and not export_owner.has(name):
+            undef.push(name)
+
+    # Generated libm is not an explicit DSO input. Do not even open its file
+    # unless a retained symbol or a live strong reference needs a provider.
+    # Keep the explicit DSO order (including constructor-only libraries).
+    if req.optional_system_math != "":
+        var missing = undef
+        for name in retained_symbols:
+            if name != "" and not res.defined.has(name) and not export_owner.has(name):
+                missing.push(name)
+        if missing.len() > 0:
+            val raw = operations.read_bytes(req.optional_system_math)?
+            val candidate = _elf_parse_shared_cached(raw, req.optional_system_math)?
+            var needed = false
+            for name in missing:
+                if candidate.exports.has(name): needed = true
+            if needed:
+                if candidate.machine != machine:
+                    return Err("optional system math library: e_machine {candidate.machine} does not match target {machine}")
+                if elf_libs_have_soname(libs, candidate.soname):
+                    return Err("conflicting shared objects advertise SONAME {candidate.soname}")
+                libs.push(candidate)
+                export_owner = elf_build_lib_export_owner(libs)
+                # A selected DSO may root executable symbols through its own
+                # imports. Recompute the live closure only on this rare path.
+                if req.gc_sections:
+                    val (re_gc, _re_gc_hit) = elf_section_gc_cached(
+                        all, res, req.entry, retained_symbols + elf_lib_needs(libs), [], _g_elf_static_link_cache_v1)
+                    gc = re_gc
+                    live = elf_discard_duplicate_groups(all, gc.live)
+                    collected = elf_gc_eh_frames(all, live, res)
+                undef = []
+                for name in elf_gc_undefined(collected, live, res):
+                    if not elf_is_synth(name) and not export_owner.has(name):
+                        undef.push(name)
+    for name in retained_symbols:
+        if name != "" and not res.defined.has(name) and not export_owner.has(name):
+            return Err("retained symbol not found: {name}")
+    if undef.len() > 0:
+        return Err("undefined symbol: " + elf_static_join(undef))
+    if not res.defined.has(req.entry):
+        return Err("entry symbol not defined: {req.entry}")
+
+    elf_link_trace("eh gc + undef check")
+    val exidx = elf_arm_exidx_layout(elf_static_place(collected, live)?)
+    val common = elf_place_common(exidx.inputs, res, gc.common_live)
+    val ctx0 = ElfLinkCtx(inputs: common.inputs, res: res, libs: libs, needed_libs: libs,
+        target: target, mode: mode,
+        common_offsets: common.offsets, common_out: common.out_idx, copy_offsets: {}, copy_out: -1,
+        runpath: req.runpath, bind_now: req.bind_now, hash_style: req.hash_style,
+        lib_export_owner: export_owner)
+    elf_link_trace("placed")
+    val initial_contents = elf_static_contents(common.inputs)
+    elf_link_trace("initial contents")
+    val refs = elf_collect_refs(ctx0, initial_contents, req.jobs)?
+    elf_link_trace("refs collected")
+    val sc0 = elf_reloc_scan(refs, target, mode)?
+    val dso_exports = elf_dso_export_names(ctx0, libs)
+    var dso_weak: [bool] = []
+    var dso_type: [i64] = []
+    for n in dso_exports:
+        dso_weak.push(res.defined[n].binding == SymBinding.Weak)
+        dso_type.push(res.defined[n].stype)
+    val sc = elf_scan_add_exports(sc0, dso_exports, dso_weak, dso_type)
+    elf_link_trace("reloc scan")
+    val dynamic_libs = if req.as_needed:
+        _elf_needed_libs_with_owner(libs, export_owner, sc0.imports, sc0.import_weak, retained_symbols)  # exports are not imports
+    else:
+        libs
+    var need_got_base = false
+    for r in refs:
+        if r.name == "_GLOBAL_OFFSET_TABLE_" or
+                (target == RelocArch.X86_64 and
+                (r.rtype == R_X86_64_GOTOFF64 or r.rtype == R_X86_64_PLTOFF64 or
+                r.rtype == R_X86_64_GOT32 or r.rtype == R_X86_64_GOT64 or r.rtype == R_X86_64_GOTPLT64)) or
+                (elf_target_is_a64(target) and
+                (r.rtype == R_AARCH64_GOTREL64 or r.rtype == R_AARCH64_GOTREL32)) or
+                (target == RelocArch.I386 and
+                (r.rtype == 3 or r.rtype == 9 or r.rtype == 10 or r.rtype == 43)) or
+                (target == RelocArch.Arm32 and (r.rtype == 24 or r.rtype == 25 or r.rtype == 26)) or
+                (target == RelocArch.I386 and r.rtype == 16):
+            need_got_base = true
+    val copies = elf_place_copies(common.inputs, sc)
+    val inputs = copies.inputs
+    val ctx = ElfLinkCtx(inputs: inputs, res: res, libs: libs, needed_libs: dynamic_libs,
+        target: target, mode: mode,
+        common_offsets: common.offsets, common_out: common.out_idx,
+        copy_offsets: copies.offsets, copy_out: copies.out_idx,
+        runpath: req.runpath, bind_now: req.bind_now, hash_style: req.hash_style,
+        lib_export_owner: export_owner)
+    elf_link_trace("copies placed")
+    # Reuse the pre-copy contents instead of rebuilding every section's bytes:
+    # elf_place_copies only grows/appends NOBITS .bss, whose content is empty.
+    # Rebuilding allocated a second full copy of all section bytes, which the
+    # native runtime never frees.
+    var contents = initial_contents
+    while contents.len() < inputs.outs.len():
+        contents.push([])
+    val eh_out = elf_find_out(inputs.outs, ".eh_frame")
+    var eh_fdes: i64 = 0
+    if eh_out >= 0:
+        eh_fdes = elf_eh_frame_fde_count(contents[eh_out])?
+
+    # Static IFUNC: one IPLT entry + IGOT slot per referenced STT_GNU_IFUNC
+    # definition; references are redirected to the entry after layout.
+    var ifunc_idx: {text: i64} = {}
+    var ifunc_ref: [i64] = []
+    var iplt_slot: {i64: i64} = {}
+    if not pie and not dynamic:
+        var ij: i64 = 0
+        while ij < refs.len():
+            if refs[ij].rclass != RC_NONE and elf_ref_is_ifunc(ctx, refs[ij]):
+                val ik = refs[ij].key
+                if not ifunc_idx.has(ik):
+                    ifunc_idx[ik] = ifunc_ref.len()
+                    ifunc_ref.push(ij)
+                iplt_slot[ij] = ifunc_idx[ik]
+            ij = ij + 1
+    # ARM interworking veneers: B/B.W cannot switch state, so a branch whose
+    # target is in the other state goes through a slot of `.veneer`.
+    var veneers = veneer_table_new()
+    var ven_slot: {i64: i64} = {}
+    if target == RelocArch.Arm32:
+        var vj: i64 = 0
+        while vj < refs.len():
+            val vk = elf_arm_veneer_kind(ctx, refs[vj])
+            if vk != 0: ven_slot[vj] = veneers.add(arm_veneer_key(refs[vj].key, refs[vj].rtype, refs[vj].addend), vk)
+            vj = vj + 1
+    var ven_dest: [i64] = []
+    while ven_dest.len() < veneers.count(): ven_dest.push(0)
+    # --- synthetic section sizes (content comes after layout) ---
+    val a64 = elf_target_is_a64(target)
+    val nplt = sc.plt_names.len()
+    var n_got_rel: i64 = 0      # GOT slots needing RELATIVE (PIE, defined)
+    var n_got_glob: i64 = 0     # GOT slots needing GLOB_DAT (imports)
+    var n_tls_ie_import: i64 = 0 # GOT slots needing TPOFF64 (imported TLS)
+    for j in sc.got_ref:
+        if refs[j].kind == SYMREF_IMPORT and (refs[j].rclass == RC_TLS_IE or refs[j].rclass == RC_TLS_GD):
+            n_tls_ie_import = n_tls_ie_import + 1
+        else if refs[j].kind == SYMREF_IMPORT and not sc.copy_idx.has(refs[j].name):
+            n_got_glob = n_got_glob + 1
+        else if pie and refs[j].kind == SYMREF_DEFINED and refs[j].rclass != RC_TLS_IE and
+                refs[j].rclass != RC_TLS_GD and refs[j].rclass != RC_TLS_LDM:
+            # (local GD/LDM pairs are link-time constants in an executable)
+            n_got_rel = n_got_rel + 1
+    val n_rela_dyn = sc.relative.len() + n_got_rel + n_got_glob +
+        n_tls_ie_import + sc.sym_abs.len() + sc.tls_dynamic.len() +
+        sc.copy_names.len()
+    val n_rela: [i64] = [n_rela_dyn, sc.relative.len() + n_got_rel]
+    var need_libs: [text] = []
+    var need_versions: [text] = []
+    var import_versions: [i64] = []
+    var dso_export_set: {text: bool} = {}
+    for n in sc.exports:
+        dso_export_set[n] = true
+    var dynamic_sonames: {text: bool} = {}
+    if req.as_needed:
+        for dlib in dynamic_libs:
+            dynamic_sonames[dlib.soname] = true
+    for name in sc.imports:
+        if dso_export_set.has(name):
+            import_versions.push(1)   # VER_NDX_GLOBAL definition
+            continue
+        var version = elf_dynsym_version(name)
+        var provider = ""
+        if export_owner.has(name):
+            val owner_lib = libs[export_owner[name]]
+            provider = owner_lib.soname
+            if version == "" and owner_lib.export_versions.has(name):
+                version = owner_lib.export_versions[name]
+        if req.as_needed and not dynamic_sonames.has(provider):
+            version = ""
+        if version == "":
+            import_versions.push(1)
+        else:
+            val library = provider
+            if library == "":
+                return Err("versioned import has no providing shared object: {name}")
+            var requirement: i64 = -1
+            var vi: i64 = 0
+            while vi < need_versions.len():
+                if need_libs[vi] == library and need_versions[vi] == version:
+                    requirement = vi
+                vi = vi + 1
+            if requirement < 0:
+                requirement = need_versions.len()
+                need_libs.push(library)
+                need_versions.push(version)
+            import_versions.push(requirement + 2)
+    var strnames: [text] = []
+    for l in dynamic_libs:
+        strnames.push(l.soname)
+    for n in sc.imports:
+        strnames.push(elf_dynsym_name(n))
+    for version in need_versions:
+        strnames.push(version)
+    if req.runpath != "": strnames.push(req.runpath)
+    val dynstr0 = elf_build_dynstr(strnames)
+    val arrays: [i64] = [elf_array_size(inputs.outs, ".init_array"), elf_array_size(inputs.outs, ".fini_array"),
+        elf_array_size(inputs.outs, ".preinit_array")]
+    val zero = ElfDynAddrs(dynsym: 0, dynstr: 0, hash: 0, gnu_hash: 0, versym: 0, verneed: 0,
+        rela_dyn: 0, rela_plt: 0, gotplt: 0,
+        init: 0, fini: 0, init_array: 0, fini_array: 0, preinit_array: 0)
+    val ntags = elf_dynamic_tags(ctx, sc, dynstr0, n_rela, zero, arrays, need_versions.len()).len() + 1
+
+    elf_link_trace("dynamic metadata")
+    var secs: [ElfOutSec] = []
+    for o in inputs.outs:
+        secs.push(o)
+    # ELF32 record sizes: Elf32_Sym 16, Elf32_Rel 8, Elf32_Dyn 8.
+    val symsz: i64 = if w32: 16 else: 24
+    val relsz: i64 = if w32: 8 else: 24
+    val dynsz: i64 = if w32: 8 else: 16
+    val rel_dyn_name = if w32: ".rel.dyn" else: ".rela.dyn"
+    val rel_plt_name = if w32: ".rel.plt" else: ".rela.plt"
+    val sht_rel: i64 = if w32: 9 else: SHT_RELA_S
+    if dynamic:
+        secs.push(elf_out_sec(".interp", SHT_PROGBITS_E, SHF_ALLOC, 1, req.interp.len() + 1, ELF_SEG_R))
+        secs.push(elf_sec_with(elf_out_sec(".dynsym", SHT_DYNSYM_S, SHF_ALLOC, got_ws, (sc.imports.len() + 1) * symsz, ELF_SEG_R), symsz, ".dynstr", 1))
+        if need_versions.len() > 0:
+            secs.push(elf_sec_with(elf_out_sec(".gnu.version", SHT_GNU_VERSYM_S, SHF_ALLOC, 2,
+                (sc.imports.len() + 1) * 2, ELF_SEG_R), 2, ".dynsym", 0))
+            secs.push(elf_sec_with(elf_out_sec(".gnu.version_r", SHT_GNU_VERNEED_S, SHF_ALLOC, 4,
+                need_versions.len() * 32, ELF_SEG_R), 0, ".dynstr", need_versions.len()))
+        if req.hash_style == "gnu" or req.hash_style == "both":
+            secs.push(elf_sec_with(elf_out_sec(".gnu.hash", SHT_GNU_HASH_S, SHF_ALLOC, got_ws,
+                elf_gnu_hash_size_class(sc.copy_names.len() + sc.exports.len(), w32), ELF_SEG_R), 0, ".dynsym", 0))
+        if req.hash_style == "sysv" or req.hash_style == "both":
+            secs.push(elf_sec_with(elf_out_sec(".hash", SHT_HASH_S, SHF_ALLOC, 4,
+                elf_hash_size(sc.imports.len() + 1), ELF_SEG_R), 4, ".dynsym", 0))
+        secs.push(elf_out_sec(".dynstr", SHT_STRTAB_E, SHF_ALLOC, 1, dynstr0.data.len(), ELF_SEG_R))
+    secs.push(elf_out_sec(".note.gnu.build-id", SHT_NOTE_E, SHF_ALLOC, 4, 36, ELF_SEG_R))
+    if eh_fdes > 0:
+        secs.push(elf_out_sec(".eh_frame_hdr", SHT_PROGBITS_E, SHF_ALLOC, 4, 12 + eh_fdes * 8, ELF_SEG_R))
+    if n_rela_dyn > 0:
+        var link = ""
+        if dynamic:
+            link = ".dynsym"
+        secs.push(elf_sec_with(elf_out_sec(rel_dyn_name, sht_rel, SHF_ALLOC, got_ws, n_rela_dyn * relsz, ELF_SEG_R), relsz, link, 0))
+    if nplt > 0:
+        secs.push(elf_sec_with(elf_out_sec(rel_plt_name, sht_rel, SHF_ALLOC | SHF_INFO_LINK_S, got_ws, nplt * relsz, ELF_SEG_R), relsz, ".dynsym", 0))
+        secs.push(elf_out_sec(".plt", SHT_PROGBITS_E, SHF_ALLOC | SHF_EXECINSTR, 16, elf_plt_size(target, nplt), ELF_SEG_RX))
+    if nplt > 0 or need_got_base:
+        secs.push(elf_out_sec(".got.plt", SHT_PROGBITS_E, SHF_ALLOC | SHF_WRITE, got_ws, (if nplt == 0: 0 else: (elf_gotplt_reserved(target) + nplt) * got_ws), ELF_SEG_RW))
+    if ifunc_ref.len() > 0:
+        val nif = ifunc_ref.len()
+        val rel_type = if elf_iplt_rela(target): SHT_RELA_S else: 9
+        secs.push(elf_sec_with(elf_out_sec(elf_iplt_rel_section(target), rel_type, SHF_ALLOC, got_ws,
+            nif * elf_iplt_rel_size(target), ELF_SEG_R), elf_iplt_rel_size(target), "", 0))
+        secs.push(elf_out_sec(".iplt", SHT_PROGBITS_E, SHF_ALLOC | SHF_EXECINSTR, 16,
+            nif * ELF_IPLT_ENTRY, ELF_SEG_RX))
+        secs.push(elf_out_sec(".igot.plt", SHT_PROGBITS_E, SHF_ALLOC | SHF_WRITE, got_ws,
+            nif * got_ws, ELF_SEG_RW))
+    if veneers.count() > 0:
+        secs.push(elf_out_sec(".veneer", SHT_PROGBITS_E, SHF_ALLOC | SHF_EXECINSTR, 4,
+            veneers.count() * ARM_VENEER_SLOT, ELF_SEG_RX))
+    if sc.got_keys.len() > 0 or (need_got_base and target == RelocArch.Arm32):
+        secs.push(elf_out_sec(".got", SHT_PROGBITS_E, SHF_ALLOC | SHF_WRITE, got_ws, sc.got_keys.len() * got_ws, ELF_SEG_RW))
+    if pie or dynamic:
+        var dlink = ""
+        if dynamic:
+            dlink = ".dynstr"
+        secs.push(elf_sec_with(elf_out_sec(".dynamic", SHT_DYNAMIC_S, SHF_ALLOC | SHF_WRITE, got_ws, ntags * dynsz, ELF_SEG_RW), dynsz, dlink, 0))
+    secs = elf_sort_outs(secs)
+    # .rel[a].plt's sh_info names .got.plt (section header index = position + 1)
+    var si: i64 = 0
+    while si < secs.len():
+        if secs[si].name == rel_plt_name:
+            secs[si] = elf_sec_with(secs[si], relsz, ".dynsym", elf_find_out(secs, ".got.plt") + 1)
+        si = si + 1
+
+    # --- layout ---
+    elf_link_trace("synthetic sizes")
+    var base = ELF_STATIC_BASE
+    var e_type = ET_EXEC_T
+    if pie:
+        base = 0
+        e_type = ET_DYN_T
+    # ELF32 images use the class-aware planner and writer directly: the sealed
+    # layout/write_image operations validate the ELF64 header contract.
+    # ld.lld emits PT_RISCV_ATTRIBUTES over .riscv.attributes: reserve its phdr slot now,
+    # patch it after the section is appended. ELF32 uses the class-aware planner; ELF64
+    # goes through the sealed operations.layout_reserving (checked by _elf_plan_shape).
+    # A custom layout provider without the reserving companion gets no slot.
+    val attr_phdrs: i64 = if riscv_attributes.len() > 0 and (w32 or operations.has_reserving_layout()): 1 else: 0
+    val plan = if w32:
+        elf_exec_plan_class_x(secs, base, elf_static_page(target), w32, attr_phdrs)?
+    else:
+        operations.layout_reserving(secs, base, elf_static_page(target), attr_phdrs)?
+    # A selected layout may move the image. Synthetic header symbols must
+    # follow its validated header LOAD rather than the requested default base.
+    for segment in plan.segments:
+        if segment.p_type == 1 and segment.p_offset == 0: base = segment.p_vaddr
+    var in_to_plan: [i64] = []
+    for o in inputs.outs:
+        in_to_plan.push(elf_exec_find(plan, o.name))
+    val lay = ElfLayout(plan: plan, in_to_plan: in_to_plan, base: base)
+
+    elf_link_trace("layout")
+    val got_v = elf_plan_addr(plan, ".got")
+    val plt_v = elf_plan_addr(plan, ".plt")
+    val gotplt_v = elf_plan_addr(plan, ".got.plt")
+    val veneer_v = elf_plan_addr(plan, ".veneer")
+    val iplt_v = elf_plan_addr(plan, ".iplt")
+    val igot_v = elf_plan_addr(plan, ".igot.plt")
+
+    # --- relocate input sections ---
+    var riscv_highs: {text: i64} = {}
+    var riscv_uleb_widths: {i64: i64} = {}
+    if elf_target_is_riscv(target):
+        var bases: [i64] = []
+        for index in in_to_plan:
+            bases.push(plan.vaddrs[index])
+        riscv_highs = elf_riscv_hi_index(refs, bases)?
+        # Snapshot original encoded extents before applying any relocation.
+        # Admission already checked each extent against its input section.
+        var ri: i64 = 0
+        while ri < refs.len():
+            val reference = refs[ri]
+            if reference.rtype == 60:
+                val section_len = contents[reference.out_sec].len()
+                if reference.out_off < 0 or reference.out_off >= section_len:
+                    return Err("RISC-V ULEB128 field is outside its input section")
+                val uleb_end = if reference.out_off + 10 < section_len: reference.out_off + 10 else: section_len
+                var field: [i64] = []
+                var fb = reference.out_off
+                while fb < uleb_end:
+                    field.push(contents[reference.out_sec][fb] as i64)
+                    fb = fb + 1
+                riscv_uleb_widths[ri] = riscv_uleb_width(field, 0, field.len())?
+            ri = ri + 1
+    # RISC-V pairs (ADD/SUB, SET/SUB ULEB128) read and rewrite the same field
+    # in order, so RISC-V keeps the in-loop apply; every other target defers.
+    val defer_apply = not elf_target_is_riscv(target)
+    val fast_s = elf_ref_values_fast(ctx, lay, refs, req.jobs)
+    var tls_dyn_set: {i64: bool} = {}
+    for jt in sc.tls_dynamic:
+        tls_dyn_set[jt] = true
+    var apply_jobs: [i64] = []
+    var j: i64 = 0
+    while j < refs.len():
+        val r = refs[j]
+        if r.rclass == RC_NONE:
+            j = j + 1
+            continue
+        val k = r.out_sec
+        if tls_dyn_set.has(j):
+            if r.out_off < 0 or r.out_off + 8 > contents[k].len():
+                return Err("dynamic TLS relocation field is outside its output section")
+            var tls_byte: i64 = 0
+            while tls_byte < 8:
+                contents[k][r.out_off + tls_byte] = 0u8
+                tls_byte = tls_byte + 1
+            j = j + 1
+            continue
+        var p = plan.vaddrs[in_to_plan[k]] + r.out_off
+        var rtype = r.rtype
+        var s = fast_s[j]
+        var a = r.addend
+        if s == ELF_ADDR_SLOW:
+            val ref_value = elf_ref_value(ctx, lay, r)?
+            s = ref_value.address
+            a = ref_value.addend
+        if iplt_slot.has(j):
+            # static IFUNC: every reference goes through the IPLT entry
+            s = elf_iplt_entry_addr(target, iplt_v, iplt_slot[j],
+                target == RelocArch.Arm32 and elf_iplt_thumb_branch(r.rtype))
+        if ven_slot.has(j):
+            # ARM interworking: branch to the veneer slot, which jumps to S
+            val vs = ven_slot[j]
+            ven_dest[vs] = s + arm_veneer_offset(r.rtype, a)
+            s = arm_veneer_entry(veneer_v + vs * ARM_VENEER_SLOT, veneers.kinds[vs])
+        else if target == RelocArch.Arm32 and r.rtype == 10 and not iplt_slot.has(j):
+            # ld.lld interworks THM_CALL only for STT_FUNC targets: any other
+            # defined target keeps the object's BL/BLX (patched like THM_JUMP24)
+            val dt = elf_ref_def_type(ctx, r)
+            if dt >= 0 and dt != 2 and dt != 10:
+                rtype = 30
+        if elf_target_is_riscv(target) and r.rtype == 60:
+            if j + 1 >= refs.len(): return Err("RISC-V ULEB128 requires adjacent SET/SUB relocations")
+            val sub = refs[j + 1]
+            if sub.rtype != 61 or sub.oi != r.oi or sub.out_sec != r.out_sec or sub.out_off != r.out_off:
+                return Err("RISC-V ULEB128 requires adjacent SET/SUB relocations at the same output offset")
+            val sub_value = elf_ref_value(ctx, lay, sub)?
+            val assigned = riscv_static_delta(s, a, 0)?
+            val subtracted = riscv_static_delta(sub_value.address, sub_value.addend, 0)?
+            val difference = riscv_static_delta(assigned, 0, subtracted)?
+            val uleb_width = riscv_uleb_widths[j]
+            if r.out_off < 0 or uleb_width > contents[k].len() - r.out_off:
+                return Err("RISC-V ULEB128 patch exceeds its allocated field")
+            var uleb_field: [i64] = []
+            var ufb = r.out_off
+            while ufb < r.out_off + uleb_width:
+                uleb_field.push(contents[k][ufb] as i64)
+                ufb = ufb + 1
+            val uleb = riscv_uleb_patch(uleb_field, 0, uleb_width, difference)?
+            var ub: i64 = 0
+            while ub < uleb_width:
+                contents[k][r.out_off + ub] = uleb[ub]
+                ub = ub + 1
+            j = j + 2
+            continue
+        if a64 and (r.rtype == R_AARCH64_GOTREL64 or r.rtype == R_AARCH64_GOTREL32):
+            p = gotplt_v
+        if r.rclass == RC_TLS_LD:
+            if r.kind != SYMREF_DEFINED:
+                return Err("local-dynamic DTPREL relocation requires a local TLS definition: {r.name}")
+            s = elf_tls_dtprel(plan, s + a)?
+            a = 0
+            if target == RelocArch.Arm32: rtype = 2  # R_ARM_TLS_LDO32 writes the word
+        else if r.rclass == RC_TLS_MOD:
+            if r.kind != SYMREF_DEFINED:
+                return Err("TLS module relocation requires a local TLS definition: {r.name}")
+            s = 1 # Main executable/static link unit is module 1 in the Linux TLS ABI.
+            a = 0
+        else if r.rclass == RC_TLS_LE:
+            if elf_target_is_riscv(target) and r.kind == SYMREF_WEAK_ZERO:
+                s = a   # ld.lld: an undefined weak TLS symbol has tprel 0
+            else if elf_target_is_riscv(target):
+                if r.stype != 6 or r.kind != SYMREF_DEFINED:
+                    return Err("RISC-V local-exec relocation requires a defined TLS symbol: {r.name}")
+                val tls_offset = elf_tls_tprel(plan, target, s)?
+                s = riscv_static_delta(tls_offset, a, 0)?
+            else:
+                s = elf_tls_tprel(plan, target, s + a)?
+            a = 0
+            if elf_target_is_riscv(target):
+                if r.rtype == 29: rtype = 26
+                else if r.rtype == 30: rtype = 27
+                else if r.rtype == 31: rtype = 28
+            else if a64:
+                rtype = r.rtype
+            else if target == RelocArch.I386:
+                rtype = 1   # R_386_32 writes the (negative) variant-II TPOFF word
+            else if target == RelocArch.Arm32:
+                rtype = 2   # R_ARM_ABS32 writes the variant-I TPOFF word
+            else if r.rtype != 18:
+                rtype = 11  # R_X86_64_32S encodes the signed TPOFF32 result
+        else if r.rclass == RC_SIZE:
+            s = r.size
+            if r.rtype == R_X86_64_SIZE64:
+                rtype = 1   # R_X86_64_64 applies Z + A
+            else:
+                rtype = 10  # R_X86_64_32 applies Z + A with width checking
+        else if r.rclass == RC_TLS_GD or r.rclass == RC_TLS_LDM:
+            s = got_v + sc.got_idx[elf_got_key(r)] * got_ws
+            rtype = 3  # R_ARM_TLS_GD32/LDM32 = GOT pair + A - P (R_ARM_REL32 shape)
+        else if r.rclass == RC_TLS_IE:
+            s = got_v + sc.got_idx[elf_got_key(r)] * got_ws
+            if elf_target_is_riscv(target):
+                a = 0
+                rtype = 23 # TLS_GOT_HI20 addresses the slot using AUIPC.
+            else if target == RelocArch.Arm32:
+                rtype = 3  # R_ARM_TLS_IE32 = GOT(S) + A - P (R_ARM_REL32 shape)
+            else if a64:
+                a = 0
+                if r.rtype == R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 or
+                        r.rtype == R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC:
+                    p = got_v
+            else:
+                rtype = 2  # R_X86_64_PC32 applies GOTTPOFF's GOT + A - P formula
+        else if (r.rclass == RC_GOT or r.rclass == RC_GOT_RELAX) and not r.relax:
+            s = got_v + sc.got_idx[elf_got_key(r)] * got_ws
+            if target == RelocArch.X86_64 and (r.rtype == R_X86_64_GOT32 or
+                    r.rtype == R_X86_64_GOT64 or
+                    r.rtype == R_X86_64_GOTPLT64): s = s - gotplt_v
+            if a64:
+                if r.rtype != R_AARCH64_GOTPCREL32:
+                    a = 0
+                if (r.rtype >= R_AARCH64_MOVW_GOTOFF_G0 and
+                        r.rtype <= R_AARCH64_MOVW_GOTOFF_G3) or
+                        r.rtype == R_AARCH64_LD64_GOTOFF_LO15:
+                    p = got_v
+                elif r.rtype == R_AARCH64_LD64_GOTPAGE_LO15:
+                    p = got_v - (got_v & 0xfff)
+        else if r.relax:
+            contents[k][r.out_off - 2] = 0x8du8
+            rtype = 2  # R_X86_64_PC32: lea foo(%rip)
+        else if r.kind == SYMREF_IMPORT and sc.plt_idx.has(r.name) and
+                (r.rclass == RC_BRANCH or r.rclass == RC_PLTOFF or
+                    (not pie and (r.stype == 2 or r.stype == 10))):
+            s = plt_v + elf_plt0_size(target) + sc.plt_idx[r.name] * elf_plt_entry_size(target)
+            if ven_slot.has(j):
+                # Thumb B.W to the ARM-state PLT entry: go through the PIC veneer
+                if arm_veneer_offset(r.rtype, a) != 0:
+                    return Err("Thumb branch to imported {r.name} plus offset {a} is unsupported")
+                val pvs = ven_slot[j]
+                ven_dest[pvs] = s
+                s = arm_veneer_entry(veneer_v + pvs * ARM_VENEER_SLOT, veneers.kinds[pvs])
+        else if r.rclass == RC_BRANCH and r.kind == SYMREF_WEAK_ZERO and a64:
+            # ld.lld: a branch to an undefined weak symbol targets the next instruction
+            s = p + 4 - a
+        if target == RelocArch.X86_64 and (r.rtype == R_X86_64_GOTOFF64 or
+                r.rtype == R_X86_64_PLTOFF64): p = gotplt_v
+        if target == RelocArch.I386:
+            # lld I386: GOTPC = GOT + A - P; GOTOFF = S + A - GOT;
+            # GOT32[X] = G + A - GOT (S already holds the slot address G), except
+            # that a ModRM with no base register (mod=00, rm=101) addresses G
+            # absolutely: lld evaluates G + A there (I386::getRelExpr).
+            if r.rtype == 10: s = gotplt_v
+            if r.rtype == 9: p = gotplt_v
+            if r.rtype == 16: p = gotplt_v  # TLS_GOTIE: slot (G) + A - GOT, applied as PC32
+            if r.rtype == 3 or r.rtype == 43:
+                val no_base = r.out_off >= 1 and ((contents[k][r.out_off - 1] as i64) & 0xc7) == 0x05
+                p = if no_base: 0 else: gotplt_v
+        if target == RelocArch.Arm32:
+            # lld ARM: BASE_PREL = GOT_ORG + A - P (R_GOTONLY_PC, GOT_ORG = .got);
+            # GOT_BREL = G + A - GOT_ORG (S already holds the slot address G).
+            if r.rtype == 25:
+                s = got_v
+                rtype = 3   # R_ARM_REL32
+            if r.rtype == 26 or r.rtype == 24:
+                p = got_v   # GOTOFF32 = S + A - GOT_ORG
+                rtype = 3
+            if r.rtype == 96:
+                rtype = 3   # GOT_PREL = G + A - P
+        if elf_target_is_riscv(target) and (r.rtype == 24 or r.rtype == 25):
+            val key = "{r.oi}#{s}"
+            if not riscv_highs.has(key):
+                return Err("object {r.oi}: RISC-V PCREL_LO12 '{r.name}' has no matching HI20")
+            val high = refs[riscv_highs[key]]
+            val high_place = plan.vaddrs[in_to_plan[high.out_sec]] + high.out_off
+            val high_value = elf_ref_value(ctx, lay, high)?
+            var high_target = high_value.address
+            if high.rtype == 20 or high.rtype == 21:
+                high_target = got_v + sc.got_idx[elf_got_key(high)] * got_ws
+            s = riscv_pcrel_lo_value(high_target, high_value.addend, high_place)?
+            a = 0
+            p = 0
+            rtype = riscv_pcrel_lo_as_absolute(r.rtype)
+        if defer_apply:
+            # Fields are patched after the scan by elf_apply_jobs (serial or
+            # per-range parallel); nothing in this loop reads a field byte.
+            apply_jobs.push(k)
+            apply_jobs.push(r.out_off)
+            apply_jobs.push(rtype)
+            apply_jobs.push(s)
+            apply_jobs.push(a)
+            apply_jobs.push(p)
+            apply_jobs.push(j)
+            j = j + 1
+            continue
+        # Relocate a small widened window around the field and write back only
+        # the changed bytes in place. Passing the whole section through the
+        # operation copied it once per relocation.
+        val section_len = contents[k].len()
+        var field_start = r.out_off - 4
+        if field_start < 0: field_start = 0
+        if field_start > section_len: field_start = section_len
+        var field_end = r.out_off + 12
+        if field_end > section_len: field_end = section_len
+        if field_end < field_start: field_end = field_start
+        # workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md
+        # Read the window by direct element access: passing contents[k] to a
+        # helper copies the whole section per relocation in native builds.
+        var window: [i64] = []
+        var wb = field_start
+        while wb < field_end:
+            window.push(contents[k][wb] as i64)
+            wb = wb + 1
+        # workaround: doc/08_tracking/bug/native_result_call_cost_2026-11-16.md
+        var patched = operations.relocate_fast(target, window, r.out_off - field_start, rtype, s, a, p)
+        if patched.len() == 0:
+            val applied = operations.relocate(target, window, r.out_off - field_start, rtype, s, a, p)
+            if applied.is_err():
+                return Err("object {r.oi}: relocation type {r.rtype} against '{r.name}' at {p}: {applied.unwrap_err()}")
+            patched = applied.unwrap()
+        var wi: i64 = 0
+        while wi < patched.len():
+            if patched[wi] != window[wi]: contents[k][field_start + wi] = patched[wi]
+            wi = wi + 1
+        j = j + 1
+    if defer_apply:
+        val applied_out = elf_apply_jobs(contents, apply_jobs, target, operations, req.jobs)
+        contents = applied_out.contents
+        val failed = applied_out.failed
+        if failed >= 0:
+            val r = refs[apply_jobs[failed * ELF_JOB_W + 6]]
+            val fk = apply_jobs[failed * ELF_JOB_W]
+            val foff = apply_jobs[failed * ELF_JOB_W + 1]
+            var fs = foff - 4
+            if fs < 0: fs = 0
+            var fe = foff + 12
+            if fe > contents[fk].len(): fe = contents[fk].len()
+            var win: [i64] = []
+            var wb = fs
+            while wb < fe:
+                win.push(contents[fk][wb] as i64)
+                wb = wb + 1
+            val p = apply_jobs[failed * ELF_JOB_W + 5]
+            val again = operations.relocate(target, win, foff - fs, apply_jobs[failed * ELF_JOB_W + 2],
+                apply_jobs[failed * ELF_JOB_W + 3], apply_jobs[failed * ELF_JOB_W + 4], p)
+            var why = "relocation rejected"
+            if again.is_err(): why = again.unwrap_err()
+            return Err("object {r.oi}: relocation type {r.rtype} against '{r.name}' at {p}: {why}")
+
+    elf_link_trace("relocated")
+    # --- .ARM.exidx: synthesized CANTUNWIND entries + end-of-text sentinel ---
+    val exidx_k = elf_find_out(inputs.outs, ".ARM.exidx")
+    if exidx_k >= 0 and exidx.end_oi >= 0:
+        val xv = plan.vaddrs[in_to_plan[exidx_k]]
+        var rows = exidx.synth
+        rows.push(exidx.end_oi)
+        rows.push(exidx.end_si)
+        rows.push(inputs.outs[exidx_k].size - 8)
+        var xr: i64 = 0
+        while xr < rows.len():
+            var s = elf_in_vaddr(ctx, lay, rows[xr], rows[xr + 1], 0)?
+            if xr + 3 == rows.len():
+                s = s + inputs.objects[rows[xr]].sections[rows[xr + 1]].sh_size
+            val at = rows[xr + 2]
+            val w0 = elf_arm_prel31(0, s, xv + at)
+            var b: i64 = 0
+            while b < 4:
+                contents[exidx_k][at + b] = ((w0 >> (b * 8)) & 0xff) as u8
+                contents[exidx_k][at + 4 + b] = (if b == 0: 1 else: 0) as u8
+                b = b + 1
+            xr = xr + 3
+    elif exidx_k >= 0:
+        return Err(".ARM.exidx without executable input sections")
+    # --- synthetic contents ---
+    # IFUNC resolver addresses (the definition itself, not the IPLT redirect)
+    var ifunc_resolvers: [i64] = []
+    for ir in ifunc_ref:
+        ifunc_resolvers.push(elf_ref_addr(ctx, lay, refs[ir])?)
+    var got: [i64] = []
+    var rela_rel: [i64] = []
+    var rela_sym: [i64] = []
+    var gi: i64 = 0
+    while gi < sc.got_keys.len():
+        val r = refs[sc.got_ref[gi]]
+        val slot = got_v + gi * got_ws
+        if r.rclass == RC_TLS_GD or r.rclass == RC_TLS_LDM:
+            # ld.lld (executable): the module index is 1 and the offset is
+            # static unless the symbol is imported (DTPMOD32/DTPOFF32).
+            val second = sc.got_keys[gi].ends_with("#2")
+            if r.kind == SYMREF_IMPORT:
+                got.extend(elf_got_word(w32, 0))
+                rela_sym.extend(elf_dyn_rel_entry(w32, slot, sc.import_idx[r.name], if second: 18 else: 17, 0))
+            else if not second:
+                got.extend(elf_got_word(w32, 1))
+            else if r.rclass == RC_TLS_LDM:
+                got.extend(elf_got_word(w32, 0))
+            else:
+                got.extend(elf_got_word(w32, elf_tls_dtprel(plan, elf_ref_addr(ctx, lay, r)?)?))
+        else if r.rclass == RC_TLS_IE and r.kind == SYMREF_IMPORT:
+            got.extend(elf_got_word(w32, 0))
+            rela_sym.extend(elf_dyn_rel_entry(w32, slot, sc.import_idx[r.name], elf_dyn_tpoff64(target), 0))
+        else if r.rclass == RC_TLS_IE and r.kind == SYMREF_WEAK_ZERO and not dynamic:
+            got.extend(elf_got_word(w32, 0))   # undefined weak TLS: tprel 0 (ld.lld)
+        else if r.rclass == RC_TLS_IE:
+            # slot = tprel(S); A belongs to the GOT(S) + A - P access (ld.lld)
+            got.extend(elf_got_word(w32, elf_tls_tprel(plan, target, elf_ref_addr(ctx, lay, r)?)?))
+        else if r.kind == SYMREF_IMPORT and sc.copy_idx.has(r.name):
+            got.extend(elf_got_word(w32, elf_ref_addr(ctx, lay, r)?))
+        else if r.kind == SYMREF_IMPORT:
+            got.extend(elf_got_word(w32, 0))
+            rela_sym.extend(elf_dyn_rel_entry(w32, slot, sc.import_idx[r.name], elf_dyn_glob_dat(target), 0))
+        else:
+            val v = if iplt_slot.has(sc.got_ref[gi]): elf_iplt_entry_addr(target, iplt_v, iplt_slot[sc.got_ref[gi]], false) else: elf_ref_addr(ctx, lay, r)?
+            got.extend(elf_got_word(w32, v))
+            if pie and r.kind == SYMREF_DEFINED:
+                rela_rel.extend(elf_dyn_rel_entry(w32, slot, 0, elf_dyn_relative(target), v))
+        gi = gi + 1
+    for jr in sc.relative:
+        val r = refs[jr]
+        val v = elf_ref_addr(ctx, lay, r)?
+        rela_rel.extend(elf_dyn_rel_entry(w32, plan.vaddrs[in_to_plan[r.out_sec]] + r.out_off, 0, elf_dyn_relative(target), v + r.addend))
+    for js in sc.sym_abs:
+        val r = refs[js]
+        rela_sym.extend(elf_dyn_rel_entry(w32, plan.vaddrs[in_to_plan[r.out_sec]] + r.out_off, sc.import_idx[r.name], elf_dyn_abs64(target), r.addend))
+    for jt in sc.tls_dynamic:
+        val r = refs[jt]
+        rela_sym.extend(elf_rela_entry(
+            plan.vaddrs[in_to_plan[r.out_sec]] + r.out_off,
+            sc.import_idx[r.name], r.rtype, r.addend))
+    for name in sc.copy_names:
+        val addr = plan.vaddrs[in_to_plan[ctx.copy_out]] + ctx.copy_offsets[name]
+        rela_sym.extend(elf_dyn_rel_entry(w32, addr, sc.import_idx[name], elf_dyn_copy(target), 0))
+    # workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md (tables extend in place)
+    var rela_dyn = rela_rel
+    rela_dyn.extend(rela_sym)
+    var rela_plt: [i64] = []
+    var pi: i64 = 0
+    while pi < nplt:
+        rela_plt.extend(elf_dyn_rel_entry(w32, gotplt_v + (elf_gotplt_reserved(target) + pi) * got_ws, sc.import_idx[sc.plt_names[pi]], elf_dyn_jump_slot(target), 0))
+        pi = pi + 1
+
+    var init_v: i64 = 0
+    var fini_v: i64 = 0
+    if elf_has_def(ctx, "_init"):
+        init_v = elf_entry_addr(ctx, lay, res.defined["_init"])?
+    if elf_has_def(ctx, "_fini"):
+        fini_v = elf_entry_addr(ctx, lay, res.defined["_fini"])?
+    val addrs = ElfDynAddrs(dynsym: elf_plan_addr(plan, ".dynsym"), dynstr: elf_plan_addr(plan, ".dynstr"),
+        hash: elf_plan_addr(plan, ".hash"), gnu_hash: elf_plan_addr(plan, ".gnu.hash"),
+        versym: elf_plan_addr(plan, ".gnu.version"), verneed: elf_plan_addr(plan, ".gnu.version_r"),
+        rela_dyn: elf_plan_addr(plan, rel_dyn_name), rela_plt: elf_plan_addr(plan, rel_plt_name), gotplt: gotplt_v,
+        init: init_v, fini: fini_v, init_array: elf_plan_addr(plan, ".init_array"), fini_array: elf_plan_addr(plan, ".fini_array"),
+        preinit_array: elf_plan_addr(plan, ".preinit_array"))
+
+    var dyn_shndx: [i64] = []
+    var dyn_values: [i64] = []
+    var dyn_sizes: [i64] = []
+    for name in sc.imports:
+        if sc.copy_idx.has(name):
+            dyn_shndx.push(in_to_plan[ctx.copy_out] + 1)
+            dyn_values.push(plan.vaddrs[in_to_plan[ctx.copy_out]] + ctx.copy_offsets[name])
+            dyn_sizes.push(sc.copy_size[sc.copy_idx[name]])
+        else if dso_export_set.has(name):
+            val de = ctx.res.defined[name]
+            val dsym = ctx.inputs.objects[de.obj_idx].symbols[elf_dso_definer_sym(ctx, name)]
+            var dsh: i64 = SHN_ABS
+            if dsym.st_shndx == SHN_COMMON:
+                dsh = lay.in_to_plan[ctx.common_out] + 1
+            else if dsym.st_shndx != SHN_ABS:
+                dsh = elf_out_shndx(ctx, lay, de.obj_idx, dsym.st_shndx)
+            if dsh <= 0:
+                return Err("shared-object-referenced symbol {name} is defined in a discarded section")
+            dyn_shndx.push(dsh)
+            dyn_values.push(elf_entry_addr(ctx, lay, de)?)
+            dyn_sizes.push(de.size)
+        else:
+            dyn_shndx.push(0)
+            dyn_values.push(0)
+            dyn_sizes.push(0)
+
+    elf_link_trace("synthetic contents")
+    var in_by_name: {text: i64} = {}
+    var ini: i64 = 0
+    while ini < inputs.outs.len():
+        if not in_by_name.has(inputs.outs[ini].name):
+            in_by_name[inputs.outs[ini].name] = ini
+        ini = ini + 1
+    var out: [[u8]] = []
+    var pk: i64 = 0
+    while pk < plan.secs.len():
+        val n = plan.secs[pk].name
+        val ik = if in_by_name.has(n): in_by_name[n] else: -1
+        if ik >= 0:
+            out.push(contents[ik])
+        else if n == ".interp":
+            out.push(elf_u8_from_i64(elf_build_interp(req.interp)))
+        else if n == ".dynsym":
+            out.push(elf_u8_from_i64(elf_build_dynsym_class(sc.imports, sc.import_weak, sc.import_type, dynstr0,
+                dyn_shndx, dyn_values, dyn_sizes, w32)))
+        else if n == ".gnu.version":
+            out.push(elf_u8_from_i64(elf_build_versym(import_versions)))
+        else if n == ".gnu.version_r":
+            out.push(elf_u8_from_i64(elf_build_verneed(need_libs, need_versions, dynstr0)))
+        else if n == ".gnu.hash":
+            val copy_hash_names = elf_gnu_hash_sort(sc.copy_names + sc.exports)
+            out.push(elf_u8_from_i64(elf_build_gnu_hash_class(copy_hash_names,
+                sc.imports.len() - copy_hash_names.len() + 1, w32)))
+        else if n == ".hash":
+            out.push(elf_u8_from_i64(elf_build_hash(sc.imports)))
+        else if n == ".dynstr":
+            out.push(elf_u8_from_i64(dynstr0.data))
+        else if n == ".note.gnu.build-id":
+            out.push(elf_u8_from_i64(elf_build_gnu_build_id([])))
+        else if n == ".eh_frame_hdr":
+            out.push(elf_u8_from_i64(elf_build_eh_frame_hdr(contents[eh_out], elf_plan_addr(plan, ".eh_frame"),
+                elf_plan_addr(plan, ".eh_frame_hdr"))?))
+        else if n == rel_dyn_name:
+            out.push(elf_u8_from_i64(rela_dyn))
+        else if n == rel_plt_name:
+            out.push(elf_u8_from_i64(rela_plt))
+        else if n == ".plt":
+            if target == RelocArch.I386:
+                out.push(elf_u8_from_i64(elf_build_plt_i386(plt_v, gotplt_v, nplt, pie)))
+            else if target == RelocArch.Arm32:
+                if not elf_arm_plt_fits(plt_v, gotplt_v, nplt):
+                    return Err("unsupported: ARM PLT to .got.plt distance needs ld.lld's long PLT form")
+                out.push(elf_u8_from_i64(elf_build_plt_arm(plt_v, gotplt_v, nplt)))
+            else if elf_target_is_riscv(target):
+                out.push(elf_u8_from_i64(elf_build_plt_riscv(plt_v, gotplt_v, nplt, not w32)))
+            else if a64:
+                out.push(elf_u8_from_i64(elf_build_plt_a64(plt_v, gotplt_v, nplt)))
+            else:
+                out.push(elf_u8_from_i64(elf_build_plt_x64(plt_v, gotplt_v, nplt)))
+        else if n == ".got.plt":
+            if target == RelocArch.I386:
+                out.push(elf_u8_from_i64(elf_build_gotplt_i386(nplt, plt_v, elf_plan_addr(plan, ".dynamic"))))
+            else if target == RelocArch.Arm32:
+                out.push(elf_u8_from_i64(elf_build_gotplt_arm(nplt, plt_v)))
+            else if elf_target_is_riscv(target):
+                out.push(elf_u8_from_i64(elf_build_gotplt_riscv(nplt, plt_v, not w32)))
+            else if a64:
+                out.push(elf_u8_from_i64(elf_build_gotplt(nplt, plt_v)))
+            else:
+                out.push(elf_u8_from_i64(elf_build_gotplt_x64(nplt, plt_v, elf_plan_addr(plan, ".dynamic"))))
+        else if n == ".got":
+            out.push(elf_u8_from_i64(got))
+        else if n == ".iplt":
+            out.push(elf_u8_from_i64(elf_build_iplt(target, iplt_v, igot_v, ifunc_ref.len())))
+        else if n == ".igot.plt":
+            out.push(elf_u8_from_i64(elf_build_igot(w32, ifunc_resolvers)))
+        else if n == elf_iplt_rel_section(target) and ifunc_ref.len() > 0:
+            out.push(elf_u8_from_i64(elf_build_irel(target, igot_v, ifunc_resolvers)))
+        else if n == ".veneer":
+            var vb: [i64] = []
+            var vi2: i64 = 0
+            while vi2 < veneers.count():
+                val vslot = veneer_v + vi2 * ARM_VENEER_SLOT
+                if veneers.kinds[vi2] == ARM_VENEER_TO_ARM_PIC and not arm_veneer_pic_fits(ven_dest[vi2], vslot):
+                    return Err("ARM veneer at {vslot} cannot reach PLT entry {ven_dest[vi2]} with B")
+                vb.extend(arm_veneer_bytes_at(veneers.kinds[vi2], ven_dest[vi2], vslot))
+                vi2 = vi2 + 1
+            out.push(elf_u8_from_i64(vb))
+        else if n == ".dynamic":
+            out.push(elf_u8_from_i64(elf_build_dynamic_class(elf_dynamic_tags(ctx, sc, dynstr0, n_rela, addrs, arrays, need_versions.len()), w32)))
+        else:
+            return Err("internal: no content for output section {n}")
+        pk = pk + 1
+
+    elf_link_trace("output sections")
+    val entry_addr = elf_entry_addr(ctx, lay, res.defined[req.entry])?
+    var image: [u8] = []
+    if w32:
+        # EM_ARM loaders check e_flags (EABI version, float ABI): carry the
+        # first input's EABI flags plus the float-ABI bit ld.lld derives from
+        # .ARM.attributes. RV32 carries the merged RVC/float-ABI flags.
+        # i386 defines no e_flags.
+        var e_flags: i64 = riscv_flags
+        if target == RelocArch.Arm32:
+            e_flags = (elf_u8_read_le(roots[0].raw, 36, 4) & 0xfffff9ff) | arm_float_flags
+        image = elf_write_image32_bytes(e_type, machine, e_flags, entry_addr, plan, out)
+    else:
+        image = operations.write_image(e_type, machine, entry_addr, plan, out)?
+    val note_index = elf_exec_find(plan, ".note.gnu.build-id")
+    if note_index < 0: return Err("ELF writer build-id section is missing")
+    val note_start = plan.offsets[note_index]
+    if note_start < 0 or note_start > image.len() or 36 > image.len() - note_start:
+        return Err("ELF writer build-id patch range is truncated")
+    if target == RelocArch.Riscv64:
+        # Header identity participates in the existing final build-id hash.
+        image[48] = (riscv_flags & 0xff) as u8
+    elf_link_trace("image written")
+    if not strip_output:
+        var ifunc_at: {text: i64} = {}
+        var live_undef: {text: bool} = {}
+        for rn in retained_symbols:
+            if rn != "": live_undef[rn] = true
+        for ar in refs:
+            if ar.name != "": live_undef[ar.name] = true
+            val ak = ar.key
+            if ifunc_idx.has(ak) and ak.starts_with("global:") and (ar.rclass == RC_ABS64 or ar.rclass == RC_ABS_NARROW or ar.rclass == RC_PCREL):
+                ifunc_at[ar.name] = elf_iplt_entry_addr(target, iplt_v, ifunc_idx[ak], false)
+        val symtab = elf_build_symtab(ctx, lay, w32, ifunc_at, req.gc_sections, live_undef)?
+        image = if w32: elf_append_symtab32(image, symtab)? else: elf_append_symtab(image, symtab)?
+    if riscv_attributes.len() > 0:
+        val attr_off = image.len()
+        image = elf_append_nonalloc_section_bytes(image,
+            ".riscv.attributes", 0x70000003, riscv_attributes)?
+        if attr_phdrs > 0:
+            image = elf_patch_attr_phdr(image, w32, attr_off, riscv_attributes.len())
+    if arm_attributes.len() > 0:
+        image = elf_append_nonalloc_section_bytes(image, ".ARM.attributes", SHT_ARM_ATTRIBUTES, arm_attributes)?
+    # ld.lld keeps .comment (merged input strings + linker identity) even under -s.
+    image = elf_append_nonalloc_section_bytes_with(image, ".comment", 1, SHF_MERGE_STRINGS, 1,
+        elf_merge_comment_strings(elf_collect_comment_sections(all)))?
+    elf_link_trace("symtab appended")
+    val digest = elf_build_id_digest(image)
+    val note_off = note_start + 16
+    if note_off > image.len() or 20 > image.len() - note_off:
+        return Err("ELF writer final build-id patch range is truncated")
+    var di: i64 = 0
+    while di < 20:
+        image[note_off + di] = digest[di]
+        di = di + 1
+    elf_link_trace("build-id")
+    Ok(ElfComposedImageV1(image: image, composition: operations.composition_receipt()))
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+export ElfStaticInputs, ElfLinkRequest
+export elf_static_link, elf_link, elf_link_stripped, elf_link_configured, elf_link_structural
+export elf_link_with_operations, ElfComposedImageV1
+export ELF_STATIC_BASE, elf_arm_float_flags, elf_sort_outs, elf_got_base_sec
+export ELF_LINK_STATIC_EXEC, ELF_LINK_STATIC_PIE, ELF_LINK_DYNAMIC_EXEC, ELF_LINK_DYNAMIC_PIE
+
+fn elf_patch_attr_phdr(image: [u8], w32: bool, off: i64, size: i64) -> [u8]:
+    """Fill the reserved PT_RISCV_ATTRIBUTES slot (the last phdr) with the appended
+    section's file range."""
+    var out = image
+    val phoff = if w32: elf_rd(image, 28, 4) else: elf_rd(image, 32, 8)
+    val phentsize = elf_rd(image, if w32: 42 else: 54, 2)
+    val phnum = elf_rd(image, if w32: 44 else: 56, 2)
+    val e = phoff + (phnum - 1) * phentsize
+    val fields: [i64] = if w32: [4, 16, 20] else: [8, 32, 40]
+    val word: i64 = if w32: 4 else: 8
+    val vals: [i64] = [off, size, size]
+    var fi: i64 = 0
+    while fi < 3:
+        var k: i64 = 0
+        while k < word:
+            out[e + fields[fi] + k] = ((vals[fi] >> (k * 8)) & 255) as u8
+            k = k + 1
+        fi = fi + 1
+    out
+
+fn elf_rd(b: [u8], at: i64, n: i64) -> i64:
+    var v: i64 = 0
+    var k: i64 = n - 1
+    while k >= 0:
+        v = (v << 8) | (b[at + k] as i64)
+        k = k - 1
+    v

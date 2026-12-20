@@ -1,0 +1,43 @@
+use std.spec.{describe, it, expect}
+use test.helpers.strict_backend_mode_probe.{strict_probe_payload, diagnostic_probe_payload}
+
+describe "Strict backend probe output":
+    it "normalizes Windows newlines after a single matching marker":
+        val (out, rc) = strict_probe_payload("backend=jit\r\nf32 1.5\r\n", "", 0, "jit")
+        expect(rc).to_equal(0)
+        expect(out).to_equal("f32 1.5")
+
+    it "rejects fallback, duplicate markers and stderr-only evidence":
+        for output in ["backend=interpreter\nvalue", "backend=jit\nbackend=jit\nvalue", "value"]:
+            val (_, rc) = strict_probe_payload(output, "backend=jit\n", 0, "jit")
+            expect(rc).to_equal(1)
+
+    it "preserves a compiler error even when the runtime marker matches":
+        val (out, rc) = strict_probe_payload("backend=jit\n", "compile error", 17, "jit")
+        expect(rc).to_equal(17)
+        expect(out).to_contain("compile error")
+
+describe "Backend diagnostic route evidence":
+    it "accepts an interpreter rejection with a complete receipt":
+        val receipt = "simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false\r\n"
+        val (msg, rc) = diagnostic_probe_payload("", receipt + "type mismatch", 1, "interpreter")
+        expect(rc).to_equal(1)
+        expect(msg).to_contain("type mismatch")
+
+    it "accepts a strict JIT rejection before main":
+        val (msg, rc) = diagnostic_probe_payload("", "E-EXECUTION-JIT-REQUIRED: duplicate method", 1, "jit")
+        expect(rc).to_equal(1)
+        expect(msg).to_contain("duplicate method")
+
+    it "rejects missing, conflicting or fallback evidence":
+        val jit = "E-EXECUTION-JIT-REQUIRED: type mismatch\n"
+        val fallback = "simple_execution_mode_v1 requested=jit actual=interpreter fallback=true"
+        val (msg, missing) = diagnostic_probe_payload(jit, "type mismatch", 1, "jit")
+        expect(msg).to_equal("")
+        expect(missing).to_equal(0)
+        val (_, conflict) = diagnostic_probe_payload("", jit + fallback, 1, "jit")
+        expect(conflict).to_equal(0)
+        val (_, wrong) = diagnostic_probe_payload("", jit, 1, "interpreter")
+        expect(wrong).to_equal(0)
+        val (_, success) = diagnostic_probe_payload("", jit, 0, "jit")
+        expect(success).to_equal(0)

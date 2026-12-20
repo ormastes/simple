@@ -1,0 +1,163 @@
+"""Bug closure admits only completed, reconciled planned TestDB runs."""
+
+use std.spec.{describe, it, expect, fail}
+use app.bug.closure_testdb.{bug_closure_load_testdb_runs_from_path_v1}
+use app.bug.closure_gate.{BugRunOutcomeV1}
+use app.test_runner_new.test_query_cli.{TestDbFilePath}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.database.test_extended.database.{TestDatabaseExtended}
+use std.database.test_extended.types.{TestRunCount}
+use std.database.test_extended.source_revision.{TestSourceRevision}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.common.traceability.run_plan.{TraceRunPlan, TracePlannedCase}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBackendName, TestBinaryDigest, TestDefinitionDigest}
+use std.common.traceability.test_query.{TestRunId}
+use std.common.traceability.run_request.{TraceRunRequest, materialize_trace_run_plan}
+use std.common.traceability.envelope_types_v1.{TraceByteOffsetV1, TraceLineNumberV1, TraceColumnNumberV1}
+use std.common.traceability.sspec_inventory.{TraceSspecCase, TraceSspecPlannedDefinition, TraceSspecPlannedRequest,
+    trace_sspec_definition_id, trace_sspec_planned_case_id, trace_sspec_inventory_digest}
+
+val WORKER = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val SOURCE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn source_metadata(path: text, binary: text) -> TraceSspecPlannedRequest:
+    val source = "sha256:" + SOURCE
+    val version = "simple.sspec.literal-ast/v1"
+    var cases: [TracePlannedCase] = []
+    var definitions: [TraceSspecPlannedDefinition] = []
+    for leaf in ["first", "second"]:
+        val item = TraceSspecCase(test_path: path, case_name: "suite > " + leaf, leaf_name: leaf,
+            kind: "normal", suite_path: ["suite"], context_path: [], start_byte: TraceByteOffsetV1(value: 3 + definitions.len() * 7),
+            end_byte: TraceByteOffsetV1(value: 8 + definitions.len() * 7),
+            line: TraceLineNumberV1(value: 3 + definitions.len()), column: TraceColumnNumberV1(value: 5))
+        val definition = trace_sspec_definition_id(source, version, item)
+        val id = trace_sspec_planned_case_id("subject", "config", "expect", binary, "lane", definition)
+        cases.push(TracePlannedCase(case_id: id, test_path: path, case_name: item.case_name, test_definition_id: definition, lane_id: "lane"))
+        definitions.push(TraceSspecPlannedDefinition(case_id: id, test_definition_id: definition,
+            source_sha256: source, extractor_version: version, definition: item))
+    val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: binary, cases: cases)
+    TraceSspecPlannedRequest(request: request, definitions: definitions,
+        inventory_digest: trace_sspec_inventory_digest(request, definitions).unwrap(), evidence_validity: "unverified")
+
+fn check_planned_run(scenario: text, complete: bool, include_second: bool, start_first: bool, expected_note: text, pinned: bool = false, metadata_bound: bool = false, source: text = "", failed: bool = false, planned: bool = true, inline_source: text = "", files: i64 = 1):
+    val verdict = if failed: "failed" else: "passed"
+    val scratch = "target/bug-closure-planned-" + scenario
+    dir_remove_all(scratch)
+    dir_create_all(scratch)
+    val file = scratch + "/test_db.sdn"
+    var owner = RunnerTestDb(db: TestDatabaseExtended.create(file), current_run_id: "")
+    val id = owner.start_run(Some(TestSourceRevision(value: "0123456789abcdef0123456789abcdef01234567")))
+    val path = "test/planned_bug_spec.spl"
+    val binary = if pinned: "worker-sha256:" + WORKER else: "runner"
+    var plan = TraceRunPlan(run_id: id, subject_id: "subject", configuration_id: "config",
+        expectation_id: "expect", binary_id: binary, cases: [
+            TracePlannedCase(case_id: "first", test_path: path, case_name: "first", test_definition_id: "def-first", lane_id: "lane", source_sha256: inline_source),
+            TracePlannedCase(case_id: "second", test_path: path, case_name: "second", test_definition_id: "def-second", lane_id: "lane", source_sha256: inline_source)])
+    if metadata_bound:
+        val metadata = source_metadata(path, binary)
+        plan = materialize_trace_run_plan(metadata.request, id).unwrap()
+        expect(owner.db.record_trace_run_plan(plan).is_ok()).to_equal(true)
+        expect(owner.db.record_trace_sspec_metadata(id, metadata).is_ok()).to_equal(true)
+    elif planned:
+        expect(owner.db.record_trace_run_plan(plan).is_ok()).to_equal(true)
+    var worker_facts = TraceCaseFacts(backend: Some(TestBackendName(value: "interpreter")))
+    if pinned: worker_facts.binary_digest = Some(TestBinaryDigest(value: WORKER))
+    if source != "": worker_facts.definition_digest = Some(TestDefinitionDigest(value: source))
+    val facts = Some(worker_facts)
+    val first_name = plan.cases[0].case_name
+    val second_name = plan.cases[1].case_name
+    var events: [TraceCaseEvent] = []
+    if start_first:
+        events.push(TraceCaseEvent(case_name: first_name, phase: "started", outcome: "not_finished", facts: facts))
+    events.push(TraceCaseEvent(case_name: first_name, phase: "finished", outcome: verdict, facts: facts))
+    if include_second:
+        events.push(TraceCaseEvent(case_name: second_name, phase: "started", outcome: "not_finished", facts: facts))
+        events.push(TraceCaseEvent(case_name: second_name, phase: "finished", outcome: verdict, facts: facts))
+    expect(owner.db.record_trace_case_events(id, path, events).is_ok()).to_equal(true)
+    if complete:
+        owner.complete_run(id, TestRunCount(value: files), TestRunCount(value: if failed: 0 else: 2),
+            TestRunCount(value: if failed: 2 else: 0), TestRunCount(value: 0))
+    expect(owner.save().is_ok()).to_equal(true)
+
+    val result = bug_closure_load_testdb_runs_from_path_v1(TestDbFilePath(value: file), None, Some(TestRunId(value: id)))
+    dir_remove_all(scratch)
+    match result:
+        case Ok(loaded):
+            if expected_note == "":
+                expect(loaded.notes.len()).to_equal(0)
+                expect(loaded.runs.len()).to_equal(3)
+                for row in loaded.runs:
+                    expect(row.outcome).to_equal(if failed: BugRunOutcomeV1.Failed else: BugRunOutcomeV1.Passed)
+                    expect(row.backend.value).to_equal("interpreter")
+            else:
+                if loaded.runs.len() != 0:
+                    fail("invalid planned observations were admitted as closure evidence: " + scenario)
+                expect(loaded.notes.join("\n")).to_contain(expected_note)
+        case Err(reason):
+            fail(reason.detail)
+
+describe "planned TestDB evidence at bug closure":
+    it "rejects an active run even if all planned cases have finished":
+        check_planned_run("active", false, true, true, "has not completed")
+
+    it "rejects a completed run with an unobserved planned case":
+        check_planned_run("missing", true, false, true, "does not satisfy the plan")
+
+    it "rejects a completed run with a terminal event that has no start":
+        check_planned_run("orphan", true, true, false, "finished without a start")
+
+describe "verified closure evidence requires a prepared worker":
+    it "rejects complete-looking observations on a running planless run":
+        check_planned_run("planless-active", false, true, true, "no frozen plan", planned: false)
+
+    it "rejects a completed planless run even with passing events":
+        check_planned_run("planless-completed", true, true, true, "no frozen plan", planned: false)
+
+    it "rejects a complete generic plan without a pinned worker":
+        check_planned_run("generic", true, true, true, "no pinned worker")
+
+    it "rejects source hashes on a pinned plan without a prepared inventory":
+        check_planned_run("inline-only", true, true, true, "no prepared source digest", pinned: true,
+            source: SOURCE, inline_source: SOURCE)
+
+describe "planned source evidence at bug closure":
+    it "rejects a pinned worker without prepared source evidence":
+        check_planned_run("pinned-without-source", true, true, true, "no prepared source digest", true)
+
+    it "uses validated SSpec metadata as the prepared source evidence":
+        check_planned_run("metadata-source", true, true, true, "", true, true, SOURCE)
+
+    it "rejects an observation that differs from the SSpec source evidence":
+        check_planned_run("metadata-source-changed", true, true, true, "worker source digest differs", true, true, WORKER)
+
+    it "refuses missing observed source facts even with prepared SSpec metadata":
+        check_planned_run("metadata-no-observation", true, true, true, "requires a worker source digest", true, true)
+
+    it "retains the failure verdict of a complete reproducer":
+        check_planned_run("metadata-reproducer", true, true, true, "", true, true, SOURCE, true)
+
+describe "terminal counts at bug closure":
+    it "refuses a completed run that reports cases as files":
+        check_planned_run("incorrect-files", true, true, true, "inconsistent terminal counts",
+            pinned: true, metadata_bound: true, source: SOURCE, files: 2)
+
+    it "accepts two passed cases on a single file with matching terminal counts":
+        check_planned_run("one-file", true, true, true, "", pinned: true, metadata_bound: true, source: SOURCE)
+
+describe "whole-table plan validation":
+    it "rejects an unrelated duplicate plan when loading prepared metadata":
+        var owner = RunnerTestDb(db: TestDatabaseExtended.create("target/closure-plan-lookup.sdn"), current_run_id: "")
+        val id = owner.start_run(None)
+        val metadata = source_metadata("test/one_spec.spl", "worker-sha256:" + WORKER)
+        val frozen = materialize_trace_run_plan(metadata.request, id).unwrap()
+        expect(owner.db.record_trace_run_plan(frozen).is_ok()).to_equal(true)
+        expect(owner.db.record_trace_sspec_metadata(id, metadata).is_ok()).to_equal(true)
+        val other = owner.start_run(None)
+        val second = materialize_trace_run_plan(metadata.request, other).unwrap()
+        expect(owner.db.record_trace_run_plan(second).is_ok()).to_equal(true)
+        expect(owner.db.get_trace_sspec_metadata(id).unwrap().?).to_equal(true)
+        var table = owner.db.db.get_table("trace_run_plans").unwrap()
+        val duplicate = table.rows[1]
+        table.add_row(duplicate)
+        owner.db.db.set_table("trace_run_plans", table)
+        expect(owner.db.get_trace_sspec_metadata(id).unwrap_err()).to_contain("duplicate stored trace run plan")

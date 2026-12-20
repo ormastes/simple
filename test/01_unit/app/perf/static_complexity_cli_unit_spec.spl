@@ -1,0 +1,157 @@
+"""
+## Purpose and audience
+Unit specification of the argument handling and exit codes of
+`simple perf compare --baseline <file> --current <file> [--format sdn|json|text]`
+(`src/app/perf/static_complexity_cli.spl`), for CI owners who gate merges on its
+exit status: 0 for a clean comparison, 1 for a source regression, 2 for any
+usage or input error. Every refusal must say which argument or file was wrong.
+
+## Operator workflow
+Run `<seed> test test/01_unit/app/perf/static_complexity_cli_unit_spec.spl`.
+Scenarios write small snapshot files under `build/` and remove them afterwards.
+
+## Compatibility and limitations
+Complements `perf_static_compare_cli_spec.spl`, which covers the route into
+`run_perf_cli` and the successful formats; this file pins the argument grammar
+and each refusal. Snapshot parsing itself is specified in
+`complexity_baseline_diff_unit_spec.spl`.
+
+## Verification guidance and troubleshooting
+A usage scenario failing means an argument form (`--flag value` or
+`--flag=value`) was misread. An input scenario failing means a missing or
+malformed snapshot no longer produces exit code 2 with the path in the message.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: static-complexity-cli
+
+use std.spec.*
+use app.io.file_ops.{file_write, file_remove, file_exists}
+use app.perf.static_complexity_cli.{
+    is_static_complexity_compare_args, execute_static_complexity_compare,
+    run_static_complexity_compare_cli
+}
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    PerfResourceDimension, BoundRelation, BoundRegime, AnalysisResultStatus, BoundOrigin
+}
+use compiler.semantics.perf.complexity_baseline_diff_v1.{
+    PerfBaselineEntryV1, PerfBaselineSnapshotV1, serialize_baseline_sdn_v1
+}
+
+fn sc_entry(sem_rev: text, degree: i64) -> PerfBaselineEntryV1:
+    PerfBaselineEntryV1(
+        function_id: "pkg.f", resource: PerfResourceDimension.Work,
+        function_semantic_revision: sem_rev, callee_summary_hashes: ["h"],
+        bound_expression: "O(n)", max_degree: degree, log_power: 0,
+        relation: BoundRelation.UpperBound, regime: BoundRegime.WorstCase,
+        status: AnalysisResultStatus.Complete, origin: BoundOrigin.Inferred,
+        unresolved_terms: [], is_hot_path: false)
+
+fn sc_snapshot(entry: PerfBaselineEntryV1) -> text:
+    serialize_baseline_sdn_v1(PerfBaselineSnapshotV1(
+        schema_version: 1, source_revision: "rev", analyzer_version: "an",
+        model_version: "model", numeric_policy: "checked", target_config: "x86",
+        analysis_profile: "perf", entries: [entry]))
+
+fn sc_cleanup(paths: [text]):
+    for path in paths:
+        if file_exists(path):
+            file_remove(path)
+
+describe "static compare argument detection":
+    it "recognises static compare arguments and leaves database compare alone":
+        # @req REQ-012
+        # @capture(statistics): detection verdict per argument shape
+        step("Offer each flag in separate and joined form, with and without database flags")
+        expect(is_static_complexity_compare_args(["--current", "c.sdn"])).to_equal(true)
+        expect(is_static_complexity_compare_args(["--current=c.sdn"])).to_equal(true)
+        expect(is_static_complexity_compare_args(["--baseline", "b.sdn"])).to_equal(true)
+        expect(is_static_complexity_compare_args(["--baseline=b.sdn"])).to_equal(true)
+        expect(is_static_complexity_compare_args(["--baseline", "b", "--run", "r"])).to_equal(false)  # oracle: --run selects the database comparison
+        expect(is_static_complexity_compare_args(["--baseline", "b", "--run=r"])).to_equal(false)
+        expect(is_static_complexity_compare_args(["--baseline", "b", "--db", "x.db"])).to_equal(false)  # oracle: --db selects the database comparison
+        expect(is_static_complexity_compare_args(["--baseline", "b", "--db=x.db"])).to_equal(false)
+        expect(is_static_complexity_compare_args(["--baseline", "b", "--current", "c", "--run", "r"])).to_equal(true)  # oracle: --current always wins
+        expect(is_static_complexity_compare_args(["subject", "cohort"])).to_equal(false)
+        expect(is_static_complexity_compare_args([])).to_equal(false)
+
+describe "static compare argument parsing":
+    it "refuses a flag that is missing its value, an unknown flag and missing paths":
+        # @req REQ-012
+        # @capture(statistics): exit code and message per malformed command line
+        step("End the command line right after each value-taking flag")
+        val no_baseline = execute_static_complexity_compare(["--baseline"])
+        expect(no_baseline.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(no_baseline.1).to_contain("--baseline requires a file path")
+        val no_current = execute_static_complexity_compare(["--current"])
+        expect(no_current.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(no_current.1).to_contain("--current requires a file path")
+        val no_format = execute_static_complexity_compare(["--format"])
+        expect(no_format.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(no_format.1).to_contain("--format requires one of sdn|json|text")
+        expect(no_format.1).to_contain("Usage: simple perf compare")  # oracle: every usage error repeats the usage line
+        step("Pass an unknown flag, no paths, one path, and an unsupported format")
+        val unknown = execute_static_complexity_compare(["--bogus"])
+        expect(unknown.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(unknown.1).to_contain("unrecognized static compare option '--bogus'")
+        val none = execute_static_complexity_compare([])
+        expect(none.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(none.1).to_contain("both --baseline and --current file paths are required")
+        expect(execute_static_complexity_compare(["--baseline=b.sdn"]).0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(execute_static_complexity_compare(["--current=c.sdn"]).0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        val bad_format = execute_static_complexity_compare(["--baseline", "b", "--current", "c", "--format", "xml"])
+        expect(bad_format.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(bad_format.1).to_contain("unsupported --format 'xml'")
+
+    it "refuses snapshot files that are missing or malformed and names the path":
+        # @req REQ-012
+        # @capture(statistics): exit code and message per bad input file
+        step("Compare with a missing baseline, a missing current, and a malformed file on each side")
+        val good = "build/static_cli_unit_good.sdn"
+        val bad = "build/static_cli_unit_bad.sdn"
+        sc_cleanup([good, bad])
+        expect(file_write(good, sc_snapshot(sc_entry("sem-1", 1)))).to_equal(true)
+        expect(file_write(bad, "not a snapshot: [")).to_equal(true)
+        val missing_base = execute_static_complexity_compare(["--baseline", "build/static_cli_unit_absent.sdn", "--current", good])
+        expect(missing_base.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(missing_base.1).to_contain("baseline snapshot file not found: build/static_cli_unit_absent.sdn")
+        val missing_current = execute_static_complexity_compare(["--baseline", good, "--current", "build/static_cli_unit_absent.sdn"])
+        expect(missing_current.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(missing_current.1).to_contain("current snapshot file not found")
+        val bad_base = execute_static_complexity_compare(["--baseline", bad, "--current", good])
+        expect(bad_base.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(bad_base.1).to_contain("invalid baseline snapshot (build/static_cli_unit_bad.sdn)")
+        val bad_current = execute_static_complexity_compare(["--baseline", good, "--current", bad])
+        expect(bad_current.0).to_equal(2)  # oracle: exit code 2 is the usage or input error code
+        expect(bad_current.1).to_contain("invalid current snapshot (build/static_cli_unit_bad.sdn)")
+        sc_cleanup([good, bad])
+
+describe "static compare results":
+    it "accepts joined flag forms and trims values, choosing the format and exit code":
+        # @req REQ-012
+        # @capture(statistics): exit code and format marker per command line
+        step("Compare an unchanged pair and a regressed pair using --flag=value forms")
+        val base = "build/static_cli_unit_base.sdn"
+        val same = "build/static_cli_unit_same.sdn"
+        val worse = "build/static_cli_unit_worse.sdn"
+        sc_cleanup([base, same, worse])
+        expect(file_write(base, sc_snapshot(sc_entry("sem-1", 1)))).to_equal(true)
+        expect(file_write(same, sc_snapshot(sc_entry("sem-1", 1)))).to_equal(true)
+        expect(file_write(worse, sc_snapshot(sc_entry("sem-2", 2)))).to_equal(true)
+        val clean = execute_static_complexity_compare(["--baseline=" + base, "--current=" + same, "--format=text"])
+        expect(clean.0).to_equal(0)  # oracle: nothing regressed
+        expect(clean.1).to_contain("Complexity Baseline Comparison")
+        val regressed = execute_static_complexity_compare(["--baseline=" + base, "--current", " " + worse + " ", "--format=json"])
+        expect(regressed.0).to_equal(1)  # oracle: one source regression is exit code 1
+        expect(regressed.1).to_contain("PERF-COST-002")
+        step("Default to SDN when no format is given")
+        val default_format = execute_static_complexity_compare(["--baseline", base, "--current", same])
+        expect(default_format.0).to_equal(0)  # oracle: exit code 0 means no regression
+        expect(default_format.1).to_contain("schema_version: 1")
+        step("Run the printing entry point and read its exit code")
+        expect(run_static_complexity_compare_cli(["--baseline", base, "--current", worse])).to_equal(1)  # oracle: exit code 1 means a source regression
+        expect(run_static_complexity_compare_cli(["--baseline", base, "--current", same])).to_equal(0)  # oracle: exit code 0 means no regression
+        sc_cleanup([base, same, worse])

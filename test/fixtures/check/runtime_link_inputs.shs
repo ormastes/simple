@@ -1,0 +1,57 @@
+#!/bin/sh
+# Exercise discovery with a real object and isolated inputs. No runtime build.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/empty" "$tmp/objects" "$tmp/source tree"
+printf 'void rt_fixture(void) {}\n' | "${CC:-cc}" -x c -c -o "$tmp/lib.o" -
+printf 'extern void rt_fixture(void); void f(void) { rt_fixture(); }\n' |
+    "${CC:-cc}" -x c -c -o "$tmp/objects/ref.o" -
+echo 'extern fn rt_fixture()' > "$tmp/decl.spl"
+cp "$tmp/decl.spl" "$tmp/source tree/in.spl"
+echo 'extern fn rt_missing()' > "$tmp/missing.spl"
+failed=0
+check() {
+    label=$1 expected=$2
+    shift 2
+    status=0
+    sh scripts/check/check-runtime-link-completeness.shs --keep "$tmp/work-$label" --no-allow --runtime-lib "$tmp/lib.o" "$@" >"$tmp/result" 2>&1 || status=$?
+    if [ "$status" != "$expected" ]; then
+        echo "FAIL $label expected $expected got $status"
+        tail -3 "$tmp/result"
+        failed=1
+    fi
+}
+check empty 2 --decl-root "$tmp/empty" --no-closure-strict
+check closure 2 --decl-root "$tmp/decl.spl" --closure-root "$tmp/empty"
+check objects 2 --objects "$tmp/empty" --no-closure-strict
+check spaces 0 --decl-root "$tmp/source tree" --closure-root "$tmp/source tree"
+echo broken > "$tmp/objects/broken.obj"
+check partial 2 --objects "$tmp/objects" --no-closure-strict
+check damaged 2 --decl-root "$tmp/decl.spl" --runtime-lib "$tmp/objects/broken.obj" --no-closure-strict
+rm "$tmp/objects/broken.obj"
+check link 0 --objects "$tmp/objects" --no-closure-strict
+check missing 1 --decl-root "$tmp/missing.spl" --no-closure-strict
+check strict 1 --decl-root "$tmp/decl.spl" --closure-root "$tmp/missing.spl"
+[ "$failed" = 0 ] || exit 1
+echo "PASS: 9 runtime link input cases"
+
+# A compiler process can exit successfully yet leave an unreadable object.
+cat >"$tmp/bad-cc" <<'BADCC'
+#!/bin/sh
+if [ "$1" = --version ]; then echo "clang version fixture"; exit 0; fi
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = -o ]; then echo broken >"$2"; exit 0; fi
+    shift
+done
+exit 1
+BADCC
+chmod +x "$tmp/bad-cc"
+status=0
+CC="$tmp/bad-cc" sh scripts/check/check-runtime-link-completeness.shs --keep "$tmp/bad" \
+    --no-closure-strict --decl-root "$tmp/decl.spl" --no-allow >"$tmp/log" 2>&1 || status=$?
+[ "$status" = 2 ] && grep -q 'object inspection failed' "$tmp/log" || {
+    tail -4 "$tmp/log"; exit 1
+}
+echo "PASS: rejected unreadable compiled objects"

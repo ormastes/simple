@@ -1,0 +1,292 @@
+"""DirectX 11 shared GPU session, HLSL compute slot registry, and keyed image parking pool."""
+
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    dx_sffi_init,
+    dx_sffi_is_available,
+    dx_sffi_adapter_count,
+    dx_sffi_create_device,
+    dx_sffi_device_identity,
+    dx_sffi_destroy_device,
+    dx_sffi_last_error,
+    dx_sffi_free_buffer,
+    dx_sffi_compile_cs,
+    dx_sffi_destroy_cs,
+    dx_sffi_register_kernel_slot
+}
+use std.gc_async_mut.gpu.engine2d.backend_directx_hlsl.{
+    DX_SLOT_FONT_PACKED,
+    DX_HLSL_RASTER_SLOT_COUNT,
+    dx_hlsl_entry_for_slot,
+    dx_hlsl_source_for_slot
+}
+use std.common.gpu.font_atlas_composite.{font_atlas_composite_directx_hlsl_source}
+use std.gc_async_mut.env.platform.{is_windows}
+
+val DX_SESSION_TOTAL_SLOTS: i64 = DX_HLSL_RASTER_SLOT_COUNT + 3
+val DX_PARKED_IMAGE_SOURCE_BYTE_CAP: i64 = 4194304
+
+class DirectXParkedImageSource:
+    key: i64
+    buf_handle: i64
+    width: i32
+    height: i32
+    byte_len: i64
+    pixel_count: i64
+    checksum: i64
+
+class DirectXSession:
+    device_handle: i64
+    device_identity: i64
+    is_initialized: bool
+    ref_count: i32
+    generation: i64
+    shared_serial: i64
+    init_error: text
+    kernel_slots: [i64]
+    slot_attempted: [bool]
+    font_atlas_status: text
+
+    static fn create() -> DirectXSession:
+        var slots: [i64] = []
+        var attempted: [bool] = []
+        var i: i64 = 0
+        while i < DX_SESSION_TOTAL_SLOTS:
+            slots.push(0)
+            attempted.push(false)
+            i = i + 1
+        DirectXSession(
+            device_handle: 0,
+            device_identity: 0,
+            is_initialized: false,
+            ref_count: 0,
+            generation: 0,
+            shared_serial: 0,
+            init_error: "",
+            kernel_slots: slots,
+            slot_attempted: attempted,
+            font_atlas_status: "not-installed"
+        )
+
+    me init() -> bool:
+        if self.is_initialized and self.device_handle > 0 and self.device_identity > 0:
+            return true
+        if not is_windows():
+            self.init_error = "directx-requires-windows"
+            return false
+        if not dx_sffi_init():
+            val err = dx_sffi_last_error()
+            self.init_error = if err != "": err else: "dx-sffi-init-failed"
+            return false
+        if not dx_sffi_is_available() or dx_sffi_adapter_count() <= 0:
+            val err = dx_sffi_last_error()
+            self.init_error = if err != "": err else: "directx-hardware-adapter-unavailable"
+            return false
+        val dev = dx_sffi_create_device(0)
+        if dev <= 0:
+            val err = dx_sffi_last_error()
+            self.init_error = if err != "": err else: "dx-create-device-failed"
+            return false
+        val ident = dx_sffi_device_identity(dev)
+        if ident <= 0:
+            val err = dx_sffi_last_error()
+            dx_sffi_destroy_device(dev)
+            self.init_error = if err != "": err else: "dx-device-identity-unavailable"
+            return false
+        self.device_handle = dev
+        self.device_identity = ident
+        self.is_initialized = true
+        self.generation = self.generation + 1
+        self.init_error = ""
+        self.font_atlas_status = "lazy"
+        var slots: [i64] = []
+        var attempted: [bool] = []
+        var i: i64 = 0
+        while i < DX_SESSION_TOTAL_SLOTS:
+            slots.push(0)
+            attempted.push(false)
+            i = i + 1
+        self.kernel_slots = slots
+        self.slot_attempted = attempted
+        true
+
+    me ensure_slot(slot: i64) -> i64:
+        if not self.is_valid():
+            return 0
+        if slot < 0 or slot >= DX_SESSION_TOTAL_SLOTS:
+            return 0
+        if self.kernel_slots[slot] > 0:
+            return self.kernel_slots[slot]
+        if self.slot_attempted[slot]:
+            return 0
+        self.slot_attempted[slot] = true
+        var src = ""
+        var entry = ""
+        if slot == DX_SLOT_FONT_PACKED:
+            src = font_atlas_composite_directx_hlsl_source()
+            entry = "cs_font_atlas_composite_packed"
+        else:
+            src = dx_hlsl_source_for_slot(slot)
+            entry = dx_hlsl_entry_for_slot(slot)
+        if src == "" or entry == "":
+            self.init_error = "dx-missing-hlsl-slot-" + slot.to_text()
+            return 0
+        val cs = dx_sffi_compile_cs(self.device_handle, src, entry)
+        if cs <= 0:
+            val err = dx_sffi_last_error()
+            self.init_error = if err != "": err else: "dx-compile-cs-failed-slot-" + slot.to_text()
+            if slot == DX_SLOT_FONT_PACKED:
+                self.font_atlas_status = "compile-failed"
+            return 0
+        if not dx_sffi_register_kernel_slot(self.device_handle, slot, cs):
+            val err = dx_sffi_last_error()
+            self.init_error = if err != "": err else: "dx-register-slot-failed-" + slot.to_text()
+            dx_sffi_destroy_cs(cs)
+            if slot == DX_SLOT_FONT_PACKED:
+                self.font_atlas_status = "register-failed"
+            return 0
+        self.kernel_slots[slot] = cs
+        if slot == DX_SLOT_FONT_PACKED:
+            self.font_atlas_status = "installed"
+        cs
+
+    me compile_all_slots() -> bool:
+        if not self.is_valid():
+            return false
+        var all_ok = true
+        var slot: i64 = 0
+        while slot < DX_SESSION_TOTAL_SLOTS:
+            if self.ensure_slot(slot) <= 0:
+                all_ok = false
+            slot = slot + 1
+        all_ok
+
+    fn slot_cs(slot: i64) -> i64:
+        if slot < 0 or slot >= self.kernel_slots.len().to_i64():
+            return 0
+        self.kernel_slots[slot]
+
+    me retain() -> DirectXSession:
+        self.ref_count = self.ref_count + 1
+        self
+
+    me release():
+        if self.ref_count > 1:
+            self.ref_count = self.ref_count - 1
+            return
+        self.force_shutdown()
+
+    me force_shutdown():
+        var i: i64 = 0
+        while i < self.kernel_slots.len().to_i64():
+            val cs = self.kernel_slots[i]
+            if cs > 0:
+                dx_sffi_destroy_cs(cs)
+            self.kernel_slots[i] = 0
+            i = i + 1
+        if self.device_handle > 0:
+            dx_sffi_destroy_device(self.device_handle)
+        self.device_handle = 0
+        self.device_identity = 0
+        self.is_initialized = false
+        self.ref_count = 0
+        self.shared_serial = 0
+        self.font_atlas_status = "not-installed"
+
+    fn is_valid() -> bool:
+        self.is_initialized and self.device_handle > 0 and self.device_identity > 0
+
+var _SHARED_DIRECTX_SESSION: DirectXSession? = None
+var _DX_PARKED_IMAGE_SOURCES: [DirectXParkedImageSource] = []
+var _DX_PARKED_IMAGE_SOURCE_BYTES: i64 = 0
+var _DX_SHARED_SESSION_SERIAL: i64 = 0
+var _DX_IMAGE_SOURCE_UPLOAD_TOTAL: i64 = 0
+
+fn _directx_shared_session_is(shared_serial: i64, dev: i64) -> bool:
+    if shared_serial <= 0 or dev <= 0 or not _SHARED_DIRECTX_SESSION.?:
+        return false
+    val shared = _SHARED_DIRECTX_SESSION.unwrap()
+    shared.is_valid() and shared.shared_serial == shared_serial and shared.device_handle == dev
+
+fn _directx_parked_image_sources_free():
+    for parked in _DX_PARKED_IMAGE_SOURCES:
+        if parked.buf_handle > 0:
+            dx_sffi_free_buffer(parked.buf_handle)
+    _DX_PARKED_IMAGE_SOURCES = []
+    _DX_PARKED_IMAGE_SOURCE_BYTES = 0
+
+pub fn directx_image_source_upload_note():
+    _DX_IMAGE_SOURCE_UPLOAD_TOTAL = _DX_IMAGE_SOURCE_UPLOAD_TOTAL + 1
+
+# reason: Counter for one-shot keyed image uploads matches Vulkan session counter contract.
+@allow(primitive_api)
+pub fn directx_image_source_upload_total() -> i64:
+    _DX_IMAGE_SOURCE_UPLOAD_TOTAL
+
+# reason: Opaque session serial, D3D11 device handle, and cache limit cross the session parking boundary.
+@allow(primitive_api)
+pub fn directx_shared_session_park_image_source(
+    shared_serial: i64,
+    dev: i64,
+    entry: DirectXParkedImageSource,
+    limit: i64
+) -> bool:
+    if (entry.buf_handle <= 0 or entry.byte_len <= 0 or entry.key == 0 or
+        not _directx_shared_session_is(shared_serial, dev)):
+        return false
+    if (_DX_PARKED_IMAGE_SOURCES.len().to_i64() >= limit or
+        _DX_PARKED_IMAGE_SOURCE_BYTES + entry.byte_len > DX_PARKED_IMAGE_SOURCE_BYTE_CAP):
+        return false
+    _DX_PARKED_IMAGE_SOURCES.push(entry)
+    _DX_PARKED_IMAGE_SOURCE_BYTES = _DX_PARKED_IMAGE_SOURCE_BYTES + entry.byte_len
+    true
+
+# reason: Opaque session serial and D3D11 device handle identify the owning shared session.
+@allow(primitive_api)
+pub fn directx_shared_session_adopt_image_sources(
+    shared_serial: i64,
+    dev: i64
+) -> [DirectXParkedImageSource]:
+    if _DX_PARKED_IMAGE_SOURCES.len() == 0 or not _directx_shared_session_is(shared_serial, dev):
+        return []
+    val adopted = _DX_PARKED_IMAGE_SOURCES
+    _DX_PARKED_IMAGE_SOURCES = []
+    _DX_PARKED_IMAGE_SOURCE_BYTES = 0
+    adopted
+
+pub fn directx_shared_session_acquire() -> DirectXSession:
+    if _SHARED_DIRECTX_SESSION.?:
+        var existing = _SHARED_DIRECTX_SESSION.unwrap()
+        if existing.is_valid():
+            existing.retain()
+            return existing
+        existing.shared_serial = 0
+    _directx_parked_image_sources_free()
+    var s = DirectXSession.create()
+    if s.init():
+        s.retain() # Singleton ownership ref
+        s.retain() # Caller ownership ref
+        _DX_SHARED_SESSION_SERIAL = _DX_SHARED_SESSION_SERIAL + 1
+        s.shared_serial = _DX_SHARED_SESSION_SERIAL
+        _SHARED_DIRECTX_SESSION = Some(s)
+    s
+
+pub fn directx_shared_session_release():
+    if not _SHARED_DIRECTX_SESSION.?:
+        return
+    var existing = _SHARED_DIRECTX_SESSION.unwrap()
+    if existing.ref_count > 1:
+        existing.release()
+
+pub fn directx_shared_session_reset():
+    _directx_parked_image_sources_free()
+    if _SHARED_DIRECTX_SESSION.?:
+        var existing = _SHARED_DIRECTX_SESSION.unwrap()
+        _SHARED_DIRECTX_SESSION = None
+        existing.shared_serial = 0
+        existing.force_shutdown()
+
+export DirectXSession, DirectXParkedImageSource
+export DX_SESSION_TOTAL_SLOTS, DX_PARKED_IMAGE_SOURCE_BYTE_CAP
+export directx_shared_session_acquire, directx_shared_session_release, directx_shared_session_reset
+export directx_shared_session_park_image_source, directx_shared_session_adopt_image_sources
+export directx_image_source_upload_note, directx_image_source_upload_total

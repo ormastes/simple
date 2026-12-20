@@ -1,0 +1,290 @@
+"""
+# Generic RR source projection and multi-target fanout (B1-03)
+
+Unit verification for:
+- Source-level generic parameter and bound extraction (`: Trait`, `where T: Trait1 + Trait2`)
+- Comment and whitespace invariance vs semantic sensitivity of `body_digest`
+- Full `generic_tldr_extract_from_source_v1` projection into V2 `GenericTemplateEntryV1`
+- Multi-target `hir_variant_object_keys_for_targets_v1` fanout, sorting, deduplication, and isolation
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:cache
+# @tag:generics
+
+use std.spec.*
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.guard_id_v1.{active_guard_root_empty_v1}
+use compiler.common.cache_contract.physical_tld_v1.{three_payload_contract_digest_valid_v1}
+use compiler.common.cache_contract.generic_tldr_view_v1.*
+use compiler.frontend.cache_artifact.generic_tldr_projector.*
+use compiler.common.mir_target_context.{MirTargetContext}
+use compiler.driver.driver_build.hir_variant_object_key_v1.*
+
+fn guard_digest() -> text:
+    active_guard_root_empty_v1("qualified-test-profile").root_digest
+
+fn linux_target() -> MirTargetContext:
+    MirTargetContext(arch: "x86_64", os: "linux", abi: "gnu", backend: "llvm", version: 1)
+
+fn windows_target() -> MirTargetContext:
+    MirTargetContext(arch: "x86_64", os: "windows", abi: "msvc", backend: "llvm", version: 1)
+
+fn armv7_target() -> MirTargetContext:
+    MirTargetContext(arch: "arm", os: "none", abi: "eabi", backend: "llvm", subarch: "armv7", version: 1)
+
+fn cfg_decl(name: text, cfg: [text], group: i64, arm: i64, body: text) -> HirCfgDeclV1:
+    HirCfgDeclV1(name: name, kind: "fn", cfg: cfg, cfg_group: group, cfg_arm: arm,
+        content_digest: sha256_text(body))
+
+describe "generic TLDR source bound extraction":
+    it "parses inline : Trait and where T: Trait1 + Trait2 bounds deterministically":
+        step("Extract bounds from header with both inline and where constraints")
+        val header = "pub struct Pair<T: Display, U> where U: Eq + Hash:"
+        val bounds = generic_tldr_extract_bounds_from_signature_v1(header, ["T", "U"])
+        expect(bounds.len()).to_equal(3)
+        expect(bounds[0].param_index).to_equal(0)
+        expect(bounds[0].bound_key).to_equal("trait:Display")
+        expect(bounds[1].param_index).to_equal(1)
+        expect(bounds[1].bound_key).to_equal("trait:Eq")
+        expect(bounds[2].param_index).to_equal(1)
+        expect(bounds[2].bound_key).to_equal("trait:Hash")
+
+    it "normalizes order, duplicates, spacing, and ignores const/value colons":
+        step("Compare equivalent bound spellings and verify fn value params are ignored")
+        val a = generic_tldr_extract_bounds_from_signature_v1(
+            "pub fn f<U: Hash + Eq, T: Display>(x: T, y: Array<U>) -> Result<U, text> where U: Eq:",
+            ["T", "U"])
+        val b = generic_tldr_extract_bounds_from_signature_v1(
+            "fn f<T: Display, U>(x: T) -> Result<U, text> where U: Eq + Hash:",
+            ["T", "U"])
+        expect(a.len()).to_equal(3)
+        expect(b.len()).to_equal(3)
+        expect(a[0].param_index).to_equal(b[0].param_index)
+        expect(a[0].bound_key).to_equal(b[0].bound_key)
+        expect(a[1].bound_key).to_equal(b[1].bound_key)
+        expect(a[2].bound_key).to_equal(b[2].bound_key)
+
+        val with_const = generic_tldr_extract_bounds_from_signature_v1(
+            "struct Buf<T: Copy, const N: i64>:", ["T", "N"])
+        expect(with_const.len()).to_equal(1)
+        expect(with_const[0].param_index).to_equal(0)
+        expect(with_const[0].bound_key).to_equal("trait:Copy")
+
+describe "generic TLDR source body digest":
+    it "is invariant to comments and whitespace while sensitive to real body edits":
+        step("Hash two bodies differing only in comments, indentation, blank lines, and spacing")
+        val clean_body = [
+            "    val sum = a + b",
+            "    return sum"
+        ]
+        val noisy_body = [
+            "    # leading comment",
+            "",
+            "        val   sum=a   +   b   # inline comment",
+            "\t\treturn\tsum",
+            "   # trailing"
+        ]
+        val d_clean = generic_tldr_body_digest_from_source_v1(clean_body)
+        val d_noisy = generic_tldr_body_digest_from_source_v1(noisy_body)
+        expect(three_payload_contract_digest_valid_v1(d_clean)).to_equal(true)
+        expect(d_noisy).to_equal(d_clean)
+
+        step("Verify real semantic changes alter body_digest")
+        val edited_op = ["    val sum = a - b", "    return sum"]
+        val edited_lit = ["    val sum = a + 1", "    return sum"]
+        expect(generic_tldr_body_digest_from_source_v1(edited_op) == d_clean).to_equal(false)
+        expect(generic_tldr_body_digest_from_source_v1(edited_lit) == d_clean).to_equal(false)
+
+    it "treats empty or comment-only bodies as empty and preserves # inside strings":
+        step("Verify empty and comment-only bodies produce empty digest")
+        expect(generic_tldr_body_digest_from_source_v1([])).to_equal("")
+        expect(generic_tldr_body_digest_from_source_v1(["  # comment", "\t "])).to_equal("")
+
+        step("Verify # inside string literals is not stripped as a comment")
+        val s1 = generic_tldr_body_digest_from_source_v1(["    \"alpha # one\""])
+        val s2 = generic_tldr_body_digest_from_source_v1(["    \"alpha # two\""])
+        expect(three_payload_contract_digest_valid_v1(s1)).to_equal(true)
+        expect(s1 == s2).to_equal(false)
+
+describe "generic_tldr_extract_from_source_v1":
+    it "projects struct source into a valid V2 GenericTemplateEntryV1 and encodes section":
+        step("Project Pair<T: Display, U> where U: Eq + Hash with fields and body")
+        val fields = [
+            GenericFieldInputV1(name: "first", type_text: "T"),
+            GenericFieldInputV1(name: "second", type_text: "[U]?")
+        ]
+        val body = ["    val tag = \"pair\"", "    tag"]
+        val res = generic_tldr_extract_from_source_v1(
+            "pkg_a",
+            "pub struct Pair<T: Display, U> where U: Eq + Hash:",
+            fields,
+            body,
+            "vis:pub",
+            guard_digest(),
+            sha256_text("pair-source-v1")
+        )
+        expect(res.is_ok()).to_equal(true)
+        val entry = res.unwrap()
+        expect(generic_template_entry_valid_v2(entry)).to_equal(true)
+        expect(entry.symbol_id).to_equal("pkg_a.Pair")
+        expect(entry.declaration_kind).to_equal("struct")
+        expect(entry.params.len()).to_equal(2)
+        expect(entry.bounds.len()).to_equal(3)
+        expect(entry.fields.len()).to_equal(2)
+        expect(entry.fields[0].type_key).to_equal("v12:pkg_a.Pair#0")
+        expect(entry.fields[1].generic).to_equal(true)
+        expect(three_payload_contract_digest_valid_v1(entry.body_digest)).to_equal(true)
+        expect(generic_template_id_v2(entry).starts_with("sha256:")).to_equal(true)
+
+        val sec = build_generic_template_section_v2([entry]).unwrap()
+        val wire = generic_template_section_encode_v2(sec).unwrap()
+        val decoded = generic_template_section_decode_v2(wire)
+        expect(decoded.ok).to_equal(true)
+        expect(decoded.section.entries[0].bounds.len()).to_equal(3)
+
+    it "is alpha-invariant and keeps signature, bound, and body facets separate":
+        step("Compare renamed binders and single-facet edits")
+        val fields_ab = [GenericFieldInputV1(name: "first", type_text: "T"), GenericFieldInputV1(name: "second", type_text: "U")]
+        val fields_xy = [GenericFieldInputV1(name: "first", type_text: "A"), GenericFieldInputV1(name: "second", type_text: "B")]
+        val base = generic_tldr_extract_from_source_v1(
+            "pkg_a", "pub struct Pair<T: Display, U> where U: Eq:", fields_ab,
+            ["    val n = 1"], "vis:pub", guard_digest(), sha256_text("src-1")
+        ).unwrap()
+        val renamed = generic_tldr_extract_from_source_v1(
+            "pkg_a", "pub struct Pair<A: Display, B> where B: Eq:", fields_xy,
+            ["    # comment", "    val n = 1"], "vis:pub", guard_digest(), sha256_text("src-1")
+        ).unwrap()
+        expect(generic_template_id_v2(base)).to_equal(generic_template_id_v2(renamed))
+
+        val body_edited = generic_tldr_extract_from_source_v1(
+            "pkg_a", "pub struct Pair<T: Display, U> where U: Eq:", fields_ab,
+            ["    val n = 2"], "vis:pub", guard_digest(), sha256_text("src-2")
+        ).unwrap()
+        val body_diff = generic_template_changed_facets_v2(Some(base), Some(body_edited)).unwrap()
+        expect(body_diff.len()).to_equal(1)
+        expect(body_diff[0].facet).to_equal(GENERIC_FACET_BODY_V1)
+
+        val bound_edited = generic_tldr_extract_from_source_v1(
+            "pkg_a", "pub struct Pair<T: Display, U> where U: Ord:", fields_ab,
+            ["    val n = 1"], "vis:pub", guard_digest(), sha256_text("src-3")
+        ).unwrap()
+        val bound_diff = generic_template_changed_facets_v2(Some(base), Some(bound_edited)).unwrap()
+        expect(bound_diff.len()).to_equal(1)
+        expect(bound_diff[0].facet).to_equal(GENERIC_FACET_BOUND_V1)
+
+        val sig_edited = generic_tldr_extract_from_source_v1(
+            "pkg_a", "pub struct Pair<T: Display, U> where U: Eq:",
+            [GenericFieldInputV1(name: "first", type_text: "T"), GenericFieldInputV1(name: "second", type_text: "i64")],
+            ["    val n = 1"], "vis:pub", guard_digest(), sha256_text("src-4")
+        ).unwrap()
+        val sig_diff = generic_template_changed_facets_v2(Some(base), Some(sig_edited)).unwrap()
+        expect(sig_diff.len()).to_equal(1)
+        expect(sig_diff[0].facet).to_equal(GENERIC_FACET_SIGNATURE_V1)
+
+    it "projects generic functions and fails closed on invalid inputs":
+        step("Project a generic fn and verify bad inputs are rejected")
+        val fn_res = generic_tldr_extract_from_source_v1(
+            "pkg_a", "pub fn id<T: Clone>(x: T) -> T:", [], ["    x"],
+            "vis:pub", guard_digest(), sha256_text("fn-src")
+        )
+        expect(fn_res.is_ok()).to_equal(true)
+        expect(fn_res.unwrap().declaration_kind).to_equal("function")
+
+        val bad_fn_fields = generic_tldr_extract_from_source_v1(
+            "pkg_a", "pub fn id<T>(x: T) -> T:", [GenericFieldInputV1(name: "f", type_text: "T")],
+            ["    x"], "vis:pub", guard_digest(), sha256_text("fn-src")
+        )
+        expect(bad_fn_fields.is_err()).to_equal(true)
+
+        val bad_header = generic_tldr_extract_from_source_v1(
+            "pkg_a", "not_a_decl Foo<T>:", [], [], "vis:pub", guard_digest(), sha256_text("x")
+        )
+        expect(bad_header.is_err()).to_equal(true)
+
+        val bad_digest = generic_tldr_extract_from_source_v1(
+            "pkg_a", "pub struct Box<T>:", [GenericFieldInputV1(name: "v", type_text: "T")],
+            [], "vis:pub", guard_digest(), "not-64-hex"
+        )
+        expect(bad_digest.is_err()).to_equal(true)
+
+    it "handles Unicode declaration names and UTF-8 body tokens cleanly":
+        step("Project a Unicode-named struct with Unicode body literal")
+        val u_res = generic_tldr_extract_from_source_v1(
+            "包", "pub struct 箱<T: Display> where T: Eq:",
+            [GenericFieldInputV1(name: "item", type_text: "T")],
+            ["    val label = \"箱#1\" # comment"],
+            "vis:pub", guard_digest(), sha256_text("u-src")
+        )
+        expect(u_res.is_ok()).to_equal(true)
+        val u_entry = u_res.unwrap()
+        expect(generic_template_entry_valid_v2(u_entry)).to_equal(true)
+        expect(u_entry.symbol_id).to_equal("包.箱")
+        expect(u_entry.bounds.len()).to_equal(2)
+        val d_other = generic_tldr_body_digest_from_source_v1(["    val label = \"箱#2\""])
+        expect(d_other == u_entry.body_digest).to_equal(false)
+
+describe "multi-target hir_variant_object_keys_for_targets_v1":
+    it "emits sorted per-target object keys and deduped partitions in one deterministic pass":
+        step("Run fanout in two target orders with a duplicate target")
+        val decls = [
+            cfg_decl("shared", [], 0, 0, "shared-v1"),
+            cfg_decl("win_only", ["windows"], 0, 0, "win-v1"),
+            cfg_decl("linux_only", ["linux"], 0, 0, "linux-v1"),
+            cfg_decl("arm_only", ["armv7"], 0, 0, "arm-v1")
+        ]
+        val f1 = hir_variant_object_keys_for_targets_v1(
+            "pkg.mod", decls, [windows_target(), linux_target(), armv7_target(), windows_target()],
+            [], "simple-self-hosted/1.0.0", "part_mod"
+        ).unwrap()
+        val f2 = hir_variant_object_keys_for_targets_v1(
+            "pkg.mod", decls, [armv7_target(), windows_target(), linux_target()],
+            [], "simple-self-hosted/1.0.0", "part_mod"
+        ).unwrap()
+
+        expect(f1.entries.len()).to_equal(3)
+        expect(f1.partitions.len()).to_equal(3)
+        expect(f1.entries[0].target_id).to_equal("arm.armv7-none-eabi-llvm/debug/baseline")
+        expect(f1.entries[1].target_id).to_equal("x86_64-linux-gnu-llvm/debug/baseline")
+        expect(f1.entries[2].target_id).to_equal("x86_64-windows-msvc-llvm/debug/baseline")
+        expect(f1.partitions).to_equal([
+            "part_mod@arm.armv7-none-eabi-llvm/debug/baseline",
+            "part_mod@x86_64-linux-gnu-llvm/debug/baseline",
+            "part_mod@x86_64-windows-msvc-llvm/debug/baseline"
+        ])
+        expect(f1.entries[0].object_key).to_equal(f2.entries[0].object_key)
+        expect(f1.entries[1].object_key).to_equal(f2.entries[1].object_key)
+        expect(f1.entries[2].object_key).to_equal(f2.entries[2].object_key)
+        expect(f1.entries[0].object_key == f1.entries[1].object_key).to_equal(false)
+        expect(f1.entries[1].object_key == f1.entries[2].object_key).to_equal(false)
+
+    it "isolates windows-only edits from linux and armv7 object keys and fails closed on errors":
+        step("Edit only the windows @cfg decl and re-run multi-target fanout")
+        val before_decls = [
+            cfg_decl("shared", [], 0, 0, "shared-v1"),
+            cfg_decl("win_only", ["windows"], 0, 0, "win-v1"),
+            cfg_decl("linux_only", ["linux"], 0, 0, "linux-v1")
+        ]
+        val after_decls = [
+            cfg_decl("shared", [], 0, 0, "shared-v1"),
+            cfg_decl("win_only", ["windows"], 0, 0, "win-v2"),
+            cfg_decl("linux_only", ["linux"], 0, 0, "linux-v1")
+        ]
+        val targets = [armv7_target(), linux_target(), windows_target()]
+        val before = hir_variant_object_keys_for_targets_v1(
+            "pkg.mod", before_decls, targets, [], "tc-1", "p"
+        ).unwrap()
+        val after = hir_variant_object_keys_for_targets_v1(
+            "pkg.mod", after_decls, targets, [], "tc-1", "p"
+        ).unwrap()
+
+        expect(after.entries[0].object_key).to_equal(before.entries[0].object_key)
+        expect(after.entries[1].object_key).to_equal(before.entries[1].object_key)
+        expect(after.entries[2].object_key == before.entries[2].object_key).to_equal(false)
+
+        step("Verify fail-closed on empty inputs or malformed cfg")
+        expect(hir_variant_object_keys_for_targets_v1("", before_decls, targets, [], "tc-1", "p").is_err()).to_equal(true)
+        val bad_cfg = [cfg_decl("broken", ["os ="], 0, 0, "bad")]
+        expect(hir_variant_object_keys_for_targets_v1("pkg.mod", bad_cfg, targets, [], "tc-1", "p").is_err()).to_equal(true)

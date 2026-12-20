@@ -1,0 +1,160 @@
+use compiler.blocks.unicode_classification_v17.{block_text_is_alphanumeric_v17}
+use compiler.blocks.definition.{Completion, HoverInfo, SignatureHelp, BlockType, block_default_lex_v1, block_default_skip_policy_v1, block_default_highlight_v1, block_default_completions_v1, block_default_hover_v1, block_default_signature_help_v1, block_default_validate_v1, block_default_eval_const_v1, block_default_result_type_v1, block_default_outline_kind_v1, block_default_examples_v1}
+# Builtin Shell Block Definition (SHS: sh{})
+#
+# Core raw-mode block type for shell command execution (sh{...}).
+# MarkdownBlockDef lives in builtin_blocks_markdown.spl so SHS does not pull
+# Markdown into the slim core closure.
+
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.blocks.value.{BlockValue, ShellCommand, ShellCommands}
+use compiler.frontend.block_types.{LexerMode, SyntaxFeatures, PreLexInfo, BlockSkipPolicy, BlockOutlineInfo, BlockToken, BlockTokenKind, TextSpan}
+use compiler.blocks.context.{BlockContext, BlockError}
+use compiler.blocks.definition.{ConstValue}
+# Explicit named imports: these are used in declaration position (method
+# return/param types and constructor calls) but were reachable only
+# through `BlockDefinition`'s own module surface, which the cross-module
+# dependency-materialization walk does not follow. The miss surfaced as
+# `[hir-callable-dep-origin-unresolved] owner=compiler.blocks.builtin_blocks_shell`
+# and then as hard `unresolved type:`/`unresolved name:` errors against
+# importing modules (Stage 3 log, 2026-08-24).
+use compiler.blocks.definition.{BlockExample, HighlightToken, HighlightKind}
+
+# ============================================================================
+# Shell Block (sh{})
+# ============================================================================
+
+struct ShellBlockDef:
+    r"""Shell command block: execute shell commands.
+
+    Features:
+    - Raw text capture (no tokenization)
+    - Supports pipes, redirects, variables
+    - Returns command output as text
+
+    Example:
+        val files = sh\{ ls -la }
+        val result = sh\{ cat file.txt | grep pattern }
+    """
+
+pub fn shell_block_def_new() -> ShellBlockDef:
+    ShellBlockDef()
+
+fn shell_command_is_dangerous(cmd: ShellCommand) -> bool:
+    cmd.program == "rm" and "-rf" in cmd.args
+
+impl ShellBlockDef:
+    static fn new() -> ShellBlockDef:
+        ShellBlockDef()
+
+impl BlockDefinition for ShellBlockDef:
+    fn kind() -> text:
+        "sh"
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        val trimmed = payload.trim()
+        if trimmed.is_empty():
+            return Err(BlockError.parse("Empty shell command"))
+
+        # Capture raw shell command payload without pulling optional helpers
+        val commands = ShellCommands(raw: trimmed, commands: [])
+        Ok(BlockValue.Shell(commands))
+
+    fn lexer_mode() -> LexerMode:
+        LexerMode.Raw
+
+    fn syntax_features() -> SyntaxFeatures:
+        SyntaxFeatures.default()
+
+    fn description() -> text:
+        "Shell command execution"
+
+    fn examples() -> [BlockExample]:
+        [
+            BlockExample(
+                code: "sh{{ ls -la }}",
+                description: "List files",
+                output: None
+            ),
+            BlockExample(
+                code: "sh{{ cat file.txt | grep pattern | wc -l }}",
+                description: "Pipeline with pipes",
+                output: None
+            ),
+            BlockExample(
+                code: "sh{{ echo \"hello\" > output.txt }}",
+                description: "Redirect to file",
+                output: None
+            )
+        ]
+
+    fn validate(value: BlockValue, ctx: BlockContext) -> [BlockError]:
+        # Check for dangerous commands
+        match value:
+            case Shell(commands):
+                var errors: [BlockError] = []
+                var idx = 0
+                while idx < commands.commands.len():
+                    if shell_command_is_dangerous(commands.commands[idx]):
+                        errors = errors.push(
+                            BlockError.validation("Potentially dangerous: rm -rf")
+                                .with_suggestion("Consider using 'rm -i' for interactive deletion")
+                        )
+                    idx = idx + 1
+                errors
+            case _:
+                []
+
+    fn highlight(payload: text) -> [HighlightToken]:
+        var tokens: [HighlightToken] = []
+        var i = 0
+        var in_string = false
+        var string_char = '"'
+
+        while i < payload.len():
+            val c = payload[i]
+
+            # String handling
+            if c == '"' or c == '\'':
+                if not in_string:
+                    in_string = true
+                    string_char = c
+                    val start = i
+                    i = i + 1
+                    while i < payload.len() and payload[i] != string_char:
+                        i = i + 1
+                    tokens = tokens.push(HighlightToken(
+                        start: start,
+                        end: i + 1,
+                        kind: HighlightKind.String
+                    ))
+                    in_string = false
+                i = i + 1
+                continue
+
+            # Operators
+            if c == '|' or c == '>' or c == '<' or c == '&':
+                tokens = tokens.push(HighlightToken(
+                    start: i,
+                    end: i + 1,
+                    kind: HighlightKind.Operator
+                ))
+                i = i + 1
+                continue
+
+            # Variable
+            if c == '$':
+                val start = i
+                i = i + 1
+                while i < payload.len() and (block_text_is_alphanumeric_v17(payload[i]) or payload[i] == '_'):
+                    i = i + 1
+                tokens = tokens.push(HighlightToken(
+                    start: start,
+                    end: i,
+                    kind: HighlightKind.Variable
+                ))
+                continue
+
+            i = i + 1
+
+        tokens

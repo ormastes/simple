@@ -1,0 +1,295 @@
+# Pure line-oriented document buffer & optimistic patch engine.
+# Zero host I/O: operates strictly over in-memory text and snapshot tokens.
+
+use std.common.sdn.query.{sdn_compute_snapshot_token}
+
+pub struct DocumentBufferV1:
+    path: text
+    version: text
+    encoding: text
+    content: text
+
+pub struct ExcerptResultV1:
+    status: text
+    path: text
+    version: text
+    encoding: text
+    start_line: i64
+    end_line: i64
+    total_lines: i64
+    text_body: text
+    diagnostic: text
+
+pub struct PatchApplyResultV1:
+    status: text
+    path: text
+    old_version: text
+    new_version: text
+    refreshed_start_line: i64
+    refreshed_end_line: i64
+    updated_content: text
+    diff_preview: text
+    diagnostic: text
+
+struct _SplitBufferLines:
+    lines: [text]
+    eol: text
+    had_trailing_nl: bool
+
+fn _normalize_encoding(encoding: text) -> text:
+    val clean = encoding.trim().to_lower()
+    if clean == "":
+        return "utf-8"
+    clean
+
+fn _is_supported_encoding(encoding: text) -> bool:
+    encoding == "utf-8" or encoding == "utf-16"
+
+fn _detect_eol(content: text) -> text:
+    val n = content.byte_len()
+    var i = 0
+    while i < n:
+        if content.byte_at(i) == 10:
+            if i > 0 and content.byte_at(i - 1) == 13:
+                return "\r\n"
+            return "\n"
+        i = i + 1
+    "\n"
+
+# Split content by LF/CRLF without losing UTF-8 multi-byte sequences.
+# A single trailing newline marks `had_trailing_nl` so line counts stay exact.
+fn _split_buffer_lines(content: text) -> _SplitBufferLines:
+    val n = content.byte_len()
+    if n == 0:
+        return _SplitBufferLines(lines: [], eol: "\n", had_trailing_nl: false)
+    val eol = _detect_eol(content)
+    var eff_end = n
+    var had_trailing_nl = false
+    if content.byte_at(n - 1) == 10:
+        had_trailing_nl = true
+        eff_end = if n >= 2 and content.byte_at(n - 2) == 13: n - 2 else: n - 1
+    var lines: [text] = []
+    var start = 0
+    var i = 0
+    while i < eff_end:
+        if content.byte_at(i) == 10:
+            val line_end = if i > start and content.byte_at(i - 1) == 13: i - 1 else: i
+            lines.push(content.slice(start, line_end))
+            start = i + 1
+        i = i + 1
+    val last_end = if eff_end > start and content.byte_at(eff_end - 1) == 13: eff_end - 1 else: eff_end
+    lines.push(content.slice(start, last_end))
+    _SplitBufferLines(lines: lines, eol: eol, had_trailing_nl: had_trailing_nl)
+
+fn _clamp_bounds(start_line: i64, end_line: i64, total_lines: i64) -> (i64, i64):
+    if total_lines <= 0:
+        return (0, 0)
+    val s = if start_line < 1: 1 else: (if start_line > total_lines: total_lines else: start_line)
+    val e = if end_line < s: s else: (if end_line > total_lines: total_lines else: end_line)
+    (s, e)
+
+fn _join_slice(lines: [text], start_idx: i64, end_idx_excl: i64, sep: text) -> text:
+    var parts: [text] = []
+    var i = start_idx
+    while i < end_idx_excl:
+        parts.push(lines[i])
+        i = i + 1
+    parts.join(sep)
+
+fn _build_diff_preview(old_lines: [text], start_line: i64, end_line: i64, repl_lines: [text], ref_start: i64) -> text:
+    val old_cnt = end_line - start_line + 1
+    val new_cnt = repl_lines.len()
+    var out: [text] = []
+    out.push("@@ -" + start_line.to_text() + "," + old_cnt.to_text() + " +" + ref_start.to_text() + "," + new_cnt.to_text() + " @@")
+    var i = start_line - 1
+    while i < end_line:
+        out.push("-" + old_lines[i])
+        i = i + 1
+    for rl in repl_lines:
+        out.push("+" + rl)
+    out.join("\n")
+
+fn _json_esc(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _json_str(s: text) -> text:
+    "\"" + _json_esc(s) + "\""
+
+pub fn buffer_new(path: text, content: text, encoding: text) -> DocumentBufferV1:
+    val eff_enc = _normalize_encoding(encoding)
+    val ver = sdn_compute_snapshot_token(content)
+    DocumentBufferV1(
+        path: path,
+        version: ver,
+        encoding: eff_enc,
+        content: content
+    )
+
+pub fn buffer_excerpt(buf: DocumentBufferV1, expected_version: text, start_line: i64, end_line: i64) -> ExcerptResultV1:
+    val split = _split_buffer_lines(buf.content)
+    val total = split.lines.len()
+    if not _is_supported_encoding(buf.encoding):
+        val bounds = _clamp_bounds(start_line, end_line, total)
+        return ExcerptResultV1(
+            status: "unsupported_encoding",
+            path: buf.path,
+            version: buf.version,
+            encoding: buf.encoding,
+            start_line: bounds.0,
+            end_line: bounds.1,
+            total_lines: total,
+            text_body: "",
+            diagnostic: "unsupported encoding: " + buf.encoding
+        )
+    if expected_version != "" and expected_version != buf.version:
+        val bounds = _clamp_bounds(start_line, end_line, total)
+        return ExcerptResultV1(
+            status: "stale_version",
+            path: buf.path,
+            version: buf.version,
+            encoding: buf.encoding,
+            start_line: bounds.0,
+            end_line: bounds.1,
+            total_lines: total,
+            text_body: "",
+            diagnostic: "stale version: expected " + expected_version + ", current " + buf.version
+        )
+    if total == 0 or start_line < 1 or end_line < start_line or end_line > total:
+        val bounds = _clamp_bounds(start_line, end_line, total)
+        return ExcerptResultV1(
+            status: "invalid_range",
+            path: buf.path,
+            version: buf.version,
+            encoding: buf.encoding,
+            start_line: bounds.0,
+            end_line: bounds.1,
+            total_lines: total,
+            text_body: "",
+            diagnostic: "invalid line range " + start_line.to_text() + ".." + end_line.to_text() + " for total_lines=" + total.to_text()
+        )
+    val body = _join_slice(split.lines, start_line - 1, end_line, "\n")
+    ExcerptResultV1(
+        status: "ok",
+        path: buf.path,
+        version: buf.version,
+        encoding: buf.encoding,
+        start_line: start_line,
+        end_line: end_line,
+        total_lines: total,
+        text_body: body,
+        diagnostic: ""
+    )
+
+fn _patch_core(buf: DocumentBufferV1, expected_version: text, start_line: i64, end_line: i64, replacement: text, ok_status: text) -> PatchApplyResultV1:
+    val split = _split_buffer_lines(buf.content)
+    val total = split.lines.len()
+    val bounds = _clamp_bounds(start_line, end_line, total)
+    if not _is_supported_encoding(buf.encoding):
+        return PatchApplyResultV1(
+            status: "unsupported_encoding",
+            path: buf.path,
+            old_version: buf.version,
+            new_version: buf.version,
+            refreshed_start_line: bounds.0,
+            refreshed_end_line: bounds.1,
+            updated_content: buf.content,
+            diff_preview: "",
+            diagnostic: "unsupported encoding: " + buf.encoding
+        )
+    if expected_version != "" and expected_version != buf.version:
+        return PatchApplyResultV1(
+            status: "stale_version",
+            path: buf.path,
+            old_version: buf.version,
+            new_version: buf.version,
+            refreshed_start_line: bounds.0,
+            refreshed_end_line: bounds.1,
+            updated_content: buf.content,
+            diff_preview: "",
+            diagnostic: "stale version: expected " + expected_version + ", current " + buf.version
+        )
+    if total == 0 or start_line < 1 or end_line < start_line or end_line > total:
+        return PatchApplyResultV1(
+            status: "invalid_range",
+            path: buf.path,
+            old_version: buf.version,
+            new_version: buf.version,
+            refreshed_start_line: bounds.0,
+            refreshed_end_line: bounds.1,
+            updated_content: buf.content,
+            diff_preview: "",
+            diagnostic: "invalid line range " + start_line.to_text() + ".." + end_line.to_text() + " for total_lines=" + total.to_text()
+        )
+    val repl_split = _split_buffer_lines(replacement)
+    val repl_lines = repl_split.lines
+    var new_lines: [text] = []
+    var i = 0
+    while i < start_line - 1:
+        new_lines.push(split.lines[i])
+        i = i + 1
+    for rl in repl_lines:
+        new_lines.push(rl)
+    i = end_line
+    while i < total:
+        new_lines.push(split.lines[i])
+        i = i + 1
+    var updated = ""
+    if new_lines.len() > 0:
+        updated = new_lines.join(split.eol)
+        if split.had_trailing_nl:
+            updated = updated + split.eol
+    val new_ver = sdn_compute_snapshot_token(updated)
+    var ref_start = start_line
+    var ref_end = start_line
+    if repl_lines.len() > 0:
+        ref_end = start_line + repl_lines.len() - 1
+    elif new_lines.len() == 0:
+        ref_start = 0
+        ref_end = 0
+    elif start_line > new_lines.len():
+        ref_start = new_lines.len()
+        ref_end = new_lines.len()
+    val diff = _build_diff_preview(split.lines, start_line, end_line, repl_lines, ref_start)
+    PatchApplyResultV1(
+        status: ok_status,
+        path: buf.path,
+        old_version: buf.version,
+        new_version: new_ver,
+        refreshed_start_line: ref_start,
+        refreshed_end_line: ref_end,
+        updated_content: updated,
+        diff_preview: diff,
+        diagnostic: ""
+    )
+
+pub fn buffer_preview_patch(buf: DocumentBufferV1, expected_version: text, start_line: i64, end_line: i64, replacement: text) -> PatchApplyResultV1:
+    _patch_core(buf, expected_version, start_line, end_line, replacement, "preview")
+
+pub fn buffer_apply_patch(buf: DocumentBufferV1, expected_version: text, start_line: i64, end_line: i64, replacement: text) -> PatchApplyResultV1:
+    _patch_core(buf, expected_version, start_line, end_line, replacement, "applied")
+
+pub fn buffer_excerpt_to_json(r: ExcerptResultV1) -> text:
+    "{" +
+        "\"status\":" + _json_str(r.status) + "," +
+        "\"path\":" + _json_str(r.path) + "," +
+        "\"version\":" + _json_str(r.version) + "," +
+        "\"encoding\":" + _json_str(r.encoding) + "," +
+        "\"start_line\":" + r.start_line.to_text() + "," +
+        "\"end_line\":" + r.end_line.to_text() + "," +
+        "\"total_lines\":" + r.total_lines.to_text() + "," +
+        "\"text_body\":" + _json_str(r.text_body) + "," +
+        "\"diagnostic\":" + _json_str(r.diagnostic) +
+    "}"
+
+pub fn buffer_patch_to_json(r: PatchApplyResultV1) -> text:
+    "{" +
+        "\"status\":" + _json_str(r.status) + "," +
+        "\"path\":" + _json_str(r.path) + "," +
+        "\"old_version\":" + _json_str(r.old_version) + "," +
+        "\"new_version\":" + _json_str(r.new_version) + "," +
+        "\"refreshed_start_line\":" + r.refreshed_start_line.to_text() + "," +
+        "\"refreshed_end_line\":" + r.refreshed_end_line.to_text() + "," +
+        "\"updated_content\":" + _json_str(r.updated_content) + "," +
+        "\"diff_preview\":" + _json_str(r.diff_preview) + "," +
+        "\"diagnostic\":" + _json_str(r.diagnostic) +
+    "}"

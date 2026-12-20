@@ -1,0 +1,253 @@
+# Fast-path GC — cheap sweeps that run without a full mark-and-sweep.
+#
+# Schema: cache_protocol.sdn `gc.transitions` (expire_branch, gc_move_to_trash,
+# gc_delete_trash, quarantine), `gc.limits` (tmp_hours, quarantine_days,
+# high_watermark/low_watermark), `gc.crash_safety.gc_delete_order`
+# (rename_to_trash, grace_period, delete).
+#
+# Invariant honored here: nothing under trash/ or quarantine/ is ever served
+# (cas_get/action_get never read those paths), so moving an entry there is
+# safe to do speculatively — a false-positive move only costs a recompute,
+# never a dangling hit.
+
+@unsafe(reason: "raw cache GC directory-remove status ABI", capabilities: [ffi])
+extern fn rt_dir_remove_all(path: text) -> bool
+# Inline raw owners keep each status/nullable/array contract lexical. They
+# preserve the existing O(n²) candidate-selection algorithm and emit one direct
+# ABI call each; no collection, retry, lock, lookup, or dispatch is added.
+@always_inline
+fn gc_file_exists_raw(path: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        file_exists(path)
+@always_inline
+fn gc_file_delete_raw(path: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        file_delete(path)
+@always_inline
+fn gc_file_size_raw(path: text) -> i64:
+    file_size_signed(path)
+@always_inline
+fn gc_file_modified_time_raw(path: text) -> i64:
+    file_modified_time(path)
+@always_inline
+fn gc_file_move_raw(old_path: text, new_path: text) -> bool:
+    file_move_cross_device(old_path, new_path)
+@always_inline
+fn gc_dir_create_all_raw(path: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        dir_create_all(path)
+@always_inline
+fn gc_dir_exists_raw(path: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        dir_exists(path)
+@always_inline
+fn gc_dir_list_raw(path: text) -> [text]:
+    unsafe(capabilities: [ffi]):
+        dir_list_or_empty(path)
+@always_inline
+fn gc_dir_walk_raw(root: text) -> [text]:
+    dir_walk(root)
+@always_inline
+fn gc_dir_remove_all_raw(path: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_dir_remove_all(path)
+@always_inline
+fn gc_time_now_unix_micros_raw() -> i64:
+    unsafe(capabilities: [ffi]):
+        time_now_unix_micros()
+@always_inline
+fn gc_process_id_raw() -> i64:
+    unsafe(capabilities: [ffi]):
+        getpid()
+
+use compiler.driver.cache.metadata.cache_limits.{CacheLimits, cache_limits_low_watermark_bytes}
+use std.io_runtime.{dir_create_all, dir_exists, dir_list_or_empty, dir_walk, file_delete, file_exists, getpid, time_now_unix_micros}
+use std.io_runtime.{file_move_cross_device, file_read_nullable, file_size_signed}
+use std.nogc_async_mut.io.file_meta.{file_modified_time}
+use std.array.{array_sort_by}
+use compiler.driver.cache.lease.lease.{lease_list_active, CacheLease}
+use compiler.driver.cache.cas_store.{cas_action_path, cas_blob_path}
+use compiler.driver.cache.gc.reader_pin_gc_guard.{reader_pin_gc_authoritative_delete_available}
+
+var _gc_trash_seq: i64 = 0
+
+fn now_secs() -> i64:
+    gc_time_now_unix_micros_raw() / 1000000
+
+fn trash_dir(root: text) -> text:
+    "{root}/trash"
+
+fn _sanitize_trash_name(path: text) -> text:
+    var clean = path.replace("\\", "_")
+    clean = clean.replace("/", "_")
+    clean = clean.replace(":", "_")
+    clean
+
+fn move_to_trash(root: text, path: text) -> bool:
+    gc_dir_create_all_raw(trash_dir(root))
+    _gc_trash_seq = _gc_trash_seq + 1
+    val stamp = "{gc_process_id_raw()}-{gc_time_now_unix_micros_raw()}-{_gc_trash_seq}"
+    val name = _sanitize_trash_name(path)
+    gc_file_move_raw(path, "{trash_dir(root)}/{name}-{stamp}")
+
+# Sum bytes of every regular file under root (excluding nothing — caller
+# passes a specific subtree). Uses rt_dir_walk which enumerates recursively.
+fn dir_total_bytes(root: text) -> i64:
+    if not gc_file_exists_raw(root):
+        return 0
+    var total: i64 = 0
+    for path in gc_dir_walk_raw(root):
+        if not gc_dir_exists_raw(path):
+            val size = gc_file_size_raw(path)
+            if size >= 0:
+                total = total + size
+    total
+
+fn cache_total_bytes(root: text) -> i64:
+    dir_total_bytes("{root}/cas") + dir_total_bytes("{root}/actions")
+
+struct GcCandidate:
+    path: text
+    modified_time: i64
+    size: i64
+
+# Expire tmp/ entries older than tmp_hours. Temp files are private write
+# staging (see cas_store.spl write protocol) — never served, safe to delete
+# outright rather than trash (crash_safety.gc_delete_order applies to
+# published objects, not staging).
+fn gc_expire_tmp(root: text, tmp_hours: i64) -> i64:
+    val dir = "{root}/tmp"
+    if not gc_file_exists_raw(dir):
+        return 0
+    val cutoff = now_secs() - (tmp_hours * 3600)
+    var count = 0
+    for name in gc_dir_list_raw(dir):
+        if name == "" or name == "." or name == "..":
+            continue
+        val path = "{dir}/{name}"
+        if not gc_dir_exists_raw(path):
+            val mtime = gc_file_modified_time_raw(path)
+            if mtime > 0 and mtime < cutoff:
+                if gc_file_delete_raw(path):
+                    count = count + 1
+    count
+
+# Expire quarantine/ entries older than quarantine_days. Quarantined bytes
+# already failed digest verification (cas_quarantine); never served, safe to
+# delete outright after the grace window.
+fn gc_expire_quarantine(root: text, quarantine_days: i64) -> i64:
+    val dir = "{root}/quarantine"
+    if not gc_file_exists_raw(dir):
+        return 0
+    val cutoff = now_secs() - (quarantine_days * 86400)
+    var count = 0
+    for name in gc_dir_list_raw(dir):
+        if name == "" or name == "." or name == "..":
+            continue
+        val path = "{dir}/{name}"
+        if not gc_dir_exists_raw(path):
+            val mtime = gc_file_modified_time_raw(path)
+            if mtime > 0 and mtime < cutoff:
+                if gc_file_delete_raw(path):
+                    count = count + 1
+    count
+
+# Delete everything already sitting in trash/ (the grace period has already
+# elapsed by the time this runs — gc_delete_order: rename_to_trash ->
+# grace_period -> delete).
+fn gc_delete_trash(root: text) -> i64:
+    val dir = trash_dir(root)
+    if not gc_file_exists_raw(dir):
+        return 0
+    var count: i64 = 0
+    for name in gc_dir_list_raw(dir):
+        if name != "" and name != "." and name != "..":
+            count = count + 1
+    if not gc_dir_remove_all_raw(dir):
+        if gc_dir_exists_raw(dir):
+            return 0
+    count
+
+# Fast-path sweep: expire tmp + quarantine, delete existing trash, then evict
+# unpinned action mappings oldest-first (by mtime) until at or below the low
+# watermark. `referenced_artifacts` (from active leases) are never evicted —
+# lease_safe. Returns bytes freed (best-effort estimate).
+fn _gc_norm_path(path: text) -> text:
+    path.replace("\\", "/")
+
+fn _gc_build_protected_paths(root: text, active_leases: [CacheLease]) -> Dict<text, bool>:
+    var protected_paths: Dict<text, bool> = {}
+    for lease in active_leases:
+        for d in lease.referenced_artifacts:
+            protected_paths[_gc_norm_path(cas_action_path(root, d))] = true
+        for d in lease.referenced_manifests:
+            protected_paths[_gc_norm_path(cas_action_path(root, d))] = true
+    val pins_path = "{root}/pins"
+    if gc_file_exists_raw(pins_path):
+        val maybe_pins = file_read_nullable(pins_path)
+        if maybe_pins.is_some():
+            for pin_line in maybe_pins.unwrap().split("\n"):
+                val pin_digest = pin_line.trim()
+                if pin_digest != "":
+                    protected_paths[_gc_norm_path(cas_action_path(root, pin_digest))] = true
+                    protected_paths[_gc_norm_path(cas_blob_path(root, pin_digest))] = true
+    protected_paths
+
+fn _gc_is_path_protected(protected_paths: Dict<text, bool>, path: text) -> bool:
+    protected_paths.contains_key(_gc_norm_path(path))
+
+fn gc_fast_sweep(root: text, limits: CacheLimits) -> i64:
+    # The legacy local lease/pin view cannot close cross-process roots or bind
+    # deletion to a generation. The current guard is explicitly unavailable,
+    # so no tmp, quarantine, trash, or action mutation is permitted here.
+    if not reader_pin_gc_authoritative_delete_available(): return 0
+    gc_expire_tmp(root, limits.tmp_hours)
+    gc_expire_quarantine(root, limits.quarantine_days)
+    gc_delete_trash(root)
+
+    val low_bytes = cache_limits_low_watermark_bytes(limits)
+    var total = cache_total_bytes(root)
+    if total <= low_bytes:
+        return 0
+
+    val active_leases = lease_list_active(root)
+    val protected_paths = _gc_build_protected_paths(root, active_leases)
+
+    val actions_dir = "{root}/actions"
+    if not gc_file_exists_raw(actions_dir):
+        return 0
+
+    var candidates: [GcCandidate] = []
+    for path in gc_dir_walk_raw(actions_dir):
+        if not gc_dir_exists_raw(path):
+            if not _gc_is_path_protected(protected_paths, path):
+                val size = gc_file_size_raw(path)
+                val raw_mtime = gc_file_modified_time_raw(path)
+                val safe_mtime = if raw_mtime <= 0: 9999999999999 else: raw_mtime
+                candidates = candidates.push(GcCandidate(
+                    path: path,
+                    modified_time: safe_mtime,
+                    size: if size < 0: 0 else: size,
+                ))
+
+    # Snapshot metadata once and sort once. The former selection loop rescanned
+    # and rebuilt the shrinking array, making an eviction sweep O(n²) with
+    # repeated allocations and mtime syscalls.
+    val ordered = array_sort_by(candidates, \a, b:
+        if a.modified_time < b.modified_time: -1
+        elif a.modified_time > b.modified_time: 1
+        elif a.path < b.path: -1
+        elif a.path > b.path: 1
+        else: 0
+    )
+    var freed: i64 = 0
+    var candidate_index = 0
+    while total > low_bytes and candidate_index < ordered.len():
+        val victim = ordered[candidate_index]
+        if move_to_trash(root, victim.path):
+            total = total - victim.size
+            freed = freed + victim.size
+        candidate_index = candidate_index + 1
+
+    gc_delete_trash(root)
+    freed

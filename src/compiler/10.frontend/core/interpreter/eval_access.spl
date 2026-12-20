@@ -1,0 +1,152 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Core Interpreter — special field reads and the `?` operator
+#
+# The access/literal/assignment/lambda evaluators live in
+# _EvalOps/access_literal_assign_eval.spl (re-exported by eval_ops.spl). This
+# module used to carry drifted second definitions of nine of them; those were
+# never dispatched and were removed (bug
+# interpreter_eval_access_calls_drifted_duplicate_definitions_2026-08-11).
+#
+# All evaluation returns a value_id (i64). Errors indicated by -1 (VAL_NONE).
+
+use compiler.core.interpreter._EvalOps.call_method_eval.{bdd_nil_matcher_receiver, eval_bdd_nil_matcher}
+use compiler.core.ast.{expr_get}
+use compiler.core.ast_expr.{EXPR_IDENT, expr_owner_int}
+use compiler.core.interpreter.eval_state.{eval_post_call_trap_active, eval_return_value, eval_returning}
+use compiler.core.interpreter.eval.{eval_caller_file, eval_expr}
+use compiler.core.interpreter.eval_ops.{eval_enum_variant_access}
+use compiler.core.interpreter.eval_tables.{enum_table_lookup_in, func_module_namespace_lookup, func_resolve_module_member_for_caller, func_table_lookup}
+use compiler.core.interpreter.module_loader_core.{try_force_any_deferred_for}
+use compiler.core.interpreter.value.{val_get_struct_name, val_is_nil, val_is_struct, val_make_function, val_struct_get_field_idx}
+
+# ===== Field Access =====
+
+fn _eval_access_has_variant(variants: text, target: text) -> bool:
+    val vlen: i64 = variants.byte_len()
+    val tlen: i64 = target.byte_len()
+    if tlen == 0 or vlen < tlen:
+        return false
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= vlen:
+        if i == vlen or (variants.byte_at(i) as i64) == 44:
+            if i - start == tlen:
+                var matched = true
+                var j: i64 = 0
+                while j < tlen:
+                    if variants.byte_at(start + j) != target.byte_at(j):
+                        matched = false
+                        break
+                    j = j + 1
+                if matched:
+                    return true
+            start = i + 1
+        i = i + 1
+    false
+
+# Resolve field forms that take precedence over ordinary storage, without
+# evaluating a storage receiver. -2 means the caller must read that receiver.
+# Value places use this same dispatch before classifying a field as writable.
+fn eval_resolve_special_field_read(eid: i64) -> i64:
+    val e_node = expr_get(eid)
+    val base_eid = e_node.left
+    val field_name = e_node.s_val
+
+    # Bare BDD nil matchers are assertions, not fields of the expect handle.
+    # Restrict the interception to the matcher-chain syntax; ordinary user
+    # objects with identically named fields continue through field lookup.
+    if field_name == "to_be_nil" or field_name == "to_not_be_nil":
+        if bdd_nil_matcher_receiver(base_eid) >= 0:
+            return eval_bdd_nil_matcher(base_eid, field_name)
+
+    # Check for enum variant access: EnumType.Variant (no-arg) or Type.method.
+    # Fast-skip when base_eid already resolved to a local variable slot
+    # (`expr_owner_int >= 0`).
+    val base_node2 = expr_get(base_eid)
+    val base_tag = base_node2.tag
+    if base_tag == EXPR_IDENT and expr_owner_int(base_eid) < 0:
+        val type_name = base_node2.s_val
+        if type_name == "self":
+            return -2
+        val caller_file = eval_caller_file()
+        val namespace_owner = func_module_namespace_lookup(
+            caller_file, type_name)
+        if namespace_owner != "":
+            val member_decl = func_resolve_module_member_for_caller(
+                caller_file, type_name, field_name)
+            if member_decl >= 0:
+                return val_make_function(field_name, member_decl)
+            # Preserve enum, static method, and value lookup for this member.
+        # Enum and static type names are PascalCase; lowercase identifiers
+        # cannot match enum/static type tables (module namespaces checked above).
+        val first_byte: i64 = if type_name.byte_len() > 0: type_name.byte_at(0) as i64 else: 0
+        val is_lower_ascii = first_byte >= 97 and first_byte <= 122
+        if not is_lower_ascii:
+            val enum_variants = enum_table_lookup_in(caller_file, type_name)
+            if enum_variants != "":
+                # Only treat as variant if field_name is a known variant
+                if _eval_access_has_variant(enum_variants, field_name):
+                    return eval_enum_variant_access(type_name, field_name)
+            # Check for static method reference: Type.method
+            val static_fn = type_name + "__" + field_name
+            val static_decl = func_table_lookup(static_fn)
+            if static_decl >= 0:
+                return val_make_function(static_fn, static_decl)
+
+        # Try deferred (lazy) modules for Type.field or Enum.Variant
+        val forced_fa = try_force_any_deferred_for(type_name, caller_file)
+        if forced_fa == 1:
+            val lazy_namespace_owner = func_module_namespace_lookup(
+                caller_file, type_name)
+            if lazy_namespace_owner != "":
+                val lazy_member_decl = func_resolve_module_member_for_caller(
+                    caller_file, type_name, field_name)
+                if lazy_member_decl >= 0:
+                    return val_make_function(field_name, lazy_member_decl)
+                # Preserve non-function lookup after forcing the namespace.
+            if not is_lower_ascii:
+                # Retry enum variant access
+                val enum_variants3 = enum_table_lookup_in(caller_file, type_name)
+                if enum_variants3 != "":
+                    if _eval_access_has_variant(enum_variants3, field_name):
+                        return eval_enum_variant_access(type_name, field_name)
+                # Retry static method reference
+                val static_fn2 = type_name + "__" + field_name
+                val static_decl2 = func_table_lookup(static_fn2)
+                if static_decl2 >= 0:
+                    return val_make_function(static_fn2, static_decl2)
+
+    -2
+
+
+# EXPR_TRY: the `?` operator. Unwraps Ok/Some payload; on Err/None/nil it
+# early-returns the whole error value from the enclosing function via the
+# eval_returning / eval_return_value control-flow signal (same mechanism as
+# `return`). This is distinct from `.?` (EXPR_EXISTS_CHECK), which yields a
+# present-or-nil value and never propagates.
+fn eval_try(eid: i64) -> i64:
+    val e_node = expr_get(eid)
+    val left = eval_expr(e_node.left)
+    if eval_post_call_trap_active(): return -1
+    # Plain nil → propagate nil out of the enclosing function.
+    if val_is_nil(left):
+        eval_returning = true
+        eval_return_value = left
+        return left
+    # Result/Option enum values are structs constructed as
+    # [__tag, __payload] (see eval_enum_variant_call): field index 0 is
+    # "__tag", field index 1 is "__payload". Mirroring the (now-fixed)
+    # `.unwrap()` path (eval_methods.spl) keeps `?` consistent with
+    # unwrap/match rather than reading the tag by mistake.
+    if val_is_struct(left):
+        val sname = val_get_struct_name(left)
+        if sname == "Result::Ok" or sname == "Option::Some":
+            # Present → unwrap payload (value flows on).
+            return val_struct_get_field_idx(left, 1)
+        if sname == "Result::Err" or sname == "Option::None":
+            # Absent → early-return the error/none value from the caller.
+            eval_returning = true
+            eval_return_value = left
+            return left
+    # Non-nil, non-enum → treat as present, pass through unchanged.
+    left

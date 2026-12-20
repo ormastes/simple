@@ -1,0 +1,109 @@
+#!/bin/sh
+set -eu
+
+# Source-only, zero-runtime-cost ABI gate for the original pointer-write family
+# and its paired pointer reads. Writes are exact void functions; reads return
+# their exact width. False result types change native calling semantics, while
+# missing unsafe metadata hides the raw-pointer proof obligation.
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+temp_dir=$(mktemp -d)
+trap 'rm -rf "$temp_dir"' EXIT HUP INT TERM
+
+declarations="$temp_dir/declarations"
+violations="$temp_dir/violations"
+unsafe_violations="$temp_dir/unsafe-violations"
+
+# The src extern scan misses the pure provider and the standalone probe.
+# Check both sides before running the wider declaration audit.
+check_i32_store_signature() {
+    awk -v prefix="$2" -v suffix="$3" '
+        /^[[:space:]]*(pub|extern) fn rt_ptr_write_i32[[:space:]]*\(/ {
+            gsub(/[[:space:]]+/, "")
+            if ($0 ~ ("^" prefix "fnrt_ptr_write_i32[(][^:(),]+:i64,[^:(),]+:i64,[^:(),]+:i32[)]" suffix "$")) matches++
+            count++
+        }
+        END {
+            if (count != 1 || matches != 1) {
+                print FILENAME ": expected one void rt_ptr_write_i32 with i32 payload" > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$root/$1"
+}
+check_i32_store_signature src/runtime/simple_core/core_memory.spl pub :
+check_i32_store_signature test/01_unit/runtime/probe_simple_core_i32_store.spl extern ""
+
+git -C "$root" grep -n -E \
+    '^[[:space:]]*extern fn (rt_ptr_(read|write)_(u8|i16|i32|i64)|rt_ptr_write_bytes_raw)\b' \
+    -- 'src/**/*.spl' > "$declarations" || true
+
+awk '
+function compact(value) {
+    gsub(/[[:space:]]+/, "", value)
+    return value
+}
+{
+    source = $0
+    line = $0
+    sub(/^[^:]+:[0-9]+:/, "", line)
+    line = compact(line)
+
+    valid = 0
+    if (line == "externfnrt_ptr_write_u8(addr:i64,offset:i64,value:i64)") valid = 1
+    if (line == "externfnrt_ptr_write_i32(addr:i64,offset:i64,value:i32)") valid = 1
+    if (line == "externfnrt_ptr_write_i64(addr:i64,offset:i64,value:i64)") valid = 1
+
+    # Parameter names are documentation rather than ABI, so accept the exact
+    # types even when a module calls the first parameter `ptr`.
+    if (line ~ /^externfnrt_ptr_write_u8\([^:(),]+:i64,[^:(),]+:i64,[^:(),]+:i64\)$/) valid = 1
+    if (line ~ /^externfnrt_ptr_write_i16\([^:(),]+:i64,[^:(),]+:i64,[^:(),]+:i32\)$/) valid = 1
+    if (line ~ /^externfnrt_ptr_write_i32\([^:(),]+:i64,[^:(),]+:i64,[^:(),]+:i32\)$/) valid = 1
+    if (line ~ /^externfnrt_ptr_write_i64\([^:(),]+:i64,[^:(),]+:i64,[^:(),]+:i64\)$/) valid = 1
+    if (line ~ /^externfnrt_ptr_read_u8\([^:(),]+:i64,[^:(),]+:i64\)->i64$/) valid = 1
+    if (line ~ /^externfnrt_ptr_read_i32\([^:(),]+:i64,[^:(),]+:i64\)->i32$/) valid = 1
+    if (line ~ /^externfnrt_ptr_read_i64\([^:(),]+:i64,[^:(),]+:i64\)->i64$/) valid = 1
+    if (line ~ /^externfnrt_ptr_write_bytes_raw\([^:(),]+:i64,[^:(),]+:i64,[^:(),]+:i64,[^:(),]+:i64\)->i64$/) valid = 1
+
+    if (!valid) print source
+}
+' "$declarations" > "$violations"
+
+find "$root/src" -type f -name '*.spl' \
+    ! -path '*/compiler_rust/vendor/*' \
+    ! -path '*/runtime/vendor/*' \
+    -exec awk '
+        function pointer_capabilities(annotation,    items) {
+            if (annotation !~ /^[[:space:]]*@unsafe\(/) return 0
+            # Ignore tokens in quoted reasons and trailing comments.
+            gsub(/"([^"\\]|\\.)*"/, "", annotation)
+            sub(/#.*/, "", annotation)
+            gsub(/[[:space:]]/, "", annotation)
+            if (!match(annotation, /[(,]capabilities:\[[^]]*\]/)) return 0
+            items = substr(annotation, RSTART, RLENGTH)
+            sub(/^[^[]*\[/, ",", items)
+            sub(/\]$/, ",", items)
+            return index(items, ",ffi,") && index(items, ",raw_ptr,")
+        }
+        FNR == 1 { previous = "" }
+        /^[[:space:]]*extern fn (rt_ptr_(read|write)_(u8|i16|i32|i64)|rt_ptr_write_bytes_raw)[[:space:]]*\(/ {
+            if (!pointer_capabilities(previous)) {
+                printf "%s:%d:%s\n", FILENAME, FNR, $0
+            }
+        }
+        { previous = $0 }
+    ' {} + > "$unsafe_violations"
+
+count=$(wc -l < "$declarations" | tr -d ' ')
+if [ -s "$violations" ]; then
+    echo "SFFI pointer-memory declarations disagree with the canonical ABI:" >&2
+    cat "$violations" >&2
+    exit 1
+fi
+if [ -s "$unsafe_violations" ]; then
+    echo "SFFI pointer-memory declarations lack explicit ffi/raw_ptr unsafe metadata:" >&2
+    cat "$unsafe_violations" >&2
+    exit 1
+fi
+
+echo "SFFI exact pointer-memory ABI: PASS ($count declarations)"

@@ -1,0 +1,48 @@
+# Bug: int_builtin_text_single_char_returns_char_code_jit_2026_11_07
+#
+# JIT lowered the call form int(text)/i32(text)/i8(text) to the same Cast as
+# `x as T`, whose text rule is the single-character code point, so
+# int("6") was 54. Fixed in seed HIR lowering by 173e92fe8e3 (Rust repro:
+# src/compiler_rust/compiler/tests/conversion_call_text_parse_jit.rs).
+# The sspec runner forces the interpreter, so each case runs a fixture
+# through the compiler binary in strict JIT mode (`SIMPLE_BINARY` or `bin/simple`).
+use std.spec
+use std.io_runtime.{env_get}
+use test.helpers.strict_backend_mode_probe.{run_strict_backend_probe, strict_probe_payload}
+
+fn run_jit(name: text, source: text) -> (text, i64):
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    val bin = if configured == "": "bin/simple" else: configured
+    run_strict_backend_probe(bin, name, source, "jit")
+
+describe "Strict integer conversion engine control":
+    it "requires a matching marker in addition to successful child completion":
+        val (out, ok) = strict_probe_payload("backend=jit\n7\n", "", 0, "jit")
+        assert_equal(ok, 0)
+        assert_equal(out, "7")
+        val (_, wrong_mode) = strict_probe_payload("backend=interpreter\n7\n", "", 0, "jit")
+        assert_equal(wrong_mode, 1)
+        val (_, failed) = strict_probe_payload("backend=jit\n7\n", "trap", 2, "jit")
+        assert_equal(failed, 2)
+
+describe "int(text) call form parses text under the seed JIT":
+    it "parses a single-character digit, not its code point":
+        val (out, rc) = run_jit("single_char", """fn main():
+    print("{int("6")} {int("0")} {int("9")}")
+""")
+        assert_equal(rc, 0)
+        assert_equal(out, "6 0 9")
+
+    it "parses sized conversion calls of single-character text":
+        val (out, rc) = run_jit("sized", """fn main():
+    print("{i32("4")} {i8("3")}")
+""")
+        assert_equal(rc, 0)
+        assert_equal(out, "4 3")
+
+    it "handles sibling shapes: negative, multi-digit, empty, lone sign":
+        val (out, rc) = run_jit("siblings", """fn main():
+    print("{int("-5")} {int("42")} {int("")} {int("-")}")
+""")
+        assert_equal(rc, 0)
+        assert_equal(out, "-5 42 0 0")

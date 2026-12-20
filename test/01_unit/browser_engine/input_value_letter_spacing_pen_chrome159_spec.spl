@@ -1,0 +1,92 @@
+"""
+## Purpose and audience
+Purpose: Pin a letter- or word-spaced text `<input>` value against Chrome 159.
+- The value's glyph raster takes the exact CSS spacing for its pen phase,
+  as a `#text` run does (`letter-spacing-milli` / `word-spacing-milli`):
+  without them every glyph after the first sat on the rounded whole-px pen
+  (`Alpha` at `letter-spacing:2px`, 13.333px Arial: 157 px off at 1x).
+- A centred or right-aligned value aligns its SPACED width (Blink adds the
+  spacing to every glyph advance, the last one too): `Alpha` at 2px spacing
+  is 44.09 px wide, not 34.09; base painted the centred value 5 CSS px right
+  at k = 4 and the right value 10 px right, cut by the clip.
+Audience: web renderer Draw IR text pen (control values).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, k = 1 and 4). Probes are device pixels where
+base 9279068b525 differed from Chrome by more than 50 (1x) / 90 (4x) on a
+channel; the expected (r,g,b) is Chrome's. Tolerance 8 per channel (the
+catalog's mismatch threshold).
+
+| AC | page | base px |
+|----|------|---------|
+| 1 | six spaced values at 1x | 1133 |
+| 2 | the same at 4x | 11442 |
+| 3 | six spaced `#text` lines at 4x | 1514 |
+"""
+
+"""
+Traceability: REQ-WEB-INPUT-VALUE-SPACING-001 — a spaced text input value pens and aligns as Chrome 159 does.
+"""
+# @tag: unit, browser_engine, text, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} .r{{height:30px}}</style></head><body><div class=r><input style=\"letter-spacing:2px\" value=\"Alpha\"></div><div class=r><input style=\"letter-spacing:2px;text-align:center\" value=\"Alpha\"></div><div class=r><input style=\"letter-spacing:2px;text-align:right\" value=\"Alpha\"></div><div class=r><input style=\"letter-spacing:1.3px\" value=\"Alpha\"></div><div class=r><input style=\"word-spacing:2.5px\" value=\"Wi Alpha\"></div><div class=r><input style=\"letter-spacing:1.3px;text-align:center\" value=\"Alpha\"></div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_w: i32, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, css_w, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((css_w * k * css_h * k) as i64)
+    expect(_probe_text(px, css_w * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "A spaced text input value pens and aligns as Chrome 159 does":
+    it "AC-1: 1x, letter- and word-spaced values, left / centred / right":
+        _check(PAGE, 400, 180, 1, [[26, 9], [25, 10], [97, 36], [95, 37], [163, 67], [148, 69], [14, 98], [20, 99], [45, 127], [46, 128], [77, 157], [77, 158]], [[87, 167, 223], [151, 71, 31], [39, 55, 119], [255, 255, 255], [119, 55, 31], [223, 159, 79], [255, 239, 199], [0, 31, 87], [119, 55, 31], [71, 111, 119], [95, 63, 79], [191, 111, 55]])
+
+    it "AC-2: 4x, the same values in the device content box":
+        _check(PAGE, 400, 180, 4, [[82, 39], [82, 47], [399, 142], [289, 144], [676, 262], [545, 264], [168, 397], [76, 403], [150, 519], [150, 527], [293, 623], [298, 624]], [[255, 255, 255], [255, 255, 255], [255, 255, 255], [0, 0, 0], [255, 255, 255], [0, 0, 0], [120, 120, 120], [255, 255, 255], [255, 255, 255], [255, 255, 255], [101, 101, 101], [0, 0, 0]])
+
+val PAGE_TEXT: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} .r{{height:30px}}</style></head><body><div class=r style=\"word-spacing:3px\">Wi Alpha</div><div class=r style=\"word-spacing:2.25px\">Wi Alpha</div><div class=r style=\"letter-spacing:2.5px\">Wi Alpha</div><div class=r style=\"word-spacing:2.5px\">Wi Alpha Wi</div><div class=r style=\"word-spacing:2.5px;font-size:16px\">Wi Alpha</div><div class=r style=\"word-spacing:0.5px\">Wi Alpha</div></body></html>"
+
+describe "A spaced gray run keeps its exact quarter-px pens (Chrome 159, k = 4)":
+    it "AC-3: the spacing is added to the exact unit pen, and the end pen never declines the run":
+        # Base dropped the exact unit grid for any spaced run (the `l` of
+        # `Alpha` a quarter device px right, 76-78 px a row) and declined a
+        # run whose anchored last advance was over 3 device px from its pen
+        # (`word-spacing:0.5px`: every gray cell lost, 1202 px). 1514 px.
+        _check(PAGE_TEXT, 400, 180, 4, [[125, 14], [129, 18], [153, 254], [157, 258], [115, 621], [126, 624]], [[29, 29, 29], [62, 62, 62], [29, 29, 29], [62, 62, 62], [29, 29, 29], [255, 255, 255]])

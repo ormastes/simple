@@ -1,0 +1,121 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) buffer RankWords { uint words[]; };
+layout(push_constant) uniform RankBounds {
+    uint rows;
+    uint flags;
+    uint width;
+    uint src_offset;
+    uint dst_offset;
+} bounds;
+
+const uint LANES = 128u;
+const uint DESCENDING = 1u;
+const uint MISSING_LAST = 2u;
+const uint SENTINEL = 0xffffffffu;
+
+shared uint tile[128];
+
+bool present(uint row) {
+    return ((words[bounds.rows + row / 32u] >> (row % 32u)) & 1u) != 0u;
+}
+
+bool earlier(uint left, uint right) {
+    if (left == SENTINEL) {
+        return false;
+    }
+    if (right == SENTINEL) {
+        return true;
+    }
+    bool left_present = present(left);
+    bool right_present = present(right);
+    if (left_present != right_present) {
+        return (bounds.flags & MISSING_LAST) != 0u ? left_present : right_present;
+    }
+    if (left_present) {
+        uint left_key = words[left];
+        uint right_key = words[right];
+        if (left_key != right_key) {
+            return (bounds.flags & DESCENDING) != 0u ? left_key > right_key : left_key < right_key;
+        }
+    }
+    return left < right;
+}
+
+void sort_tile(uint lane, uint row) {
+    tile[lane] = row < bounds.rows ? row : SENTINEL;
+    barrier();
+    for (uint size = 2u; size <= LANES; size <<= 1u) {
+        for (uint stride = size >> 1u; stride != 0u; stride >>= 1u) {
+            uint partner = lane ^ stride;
+            // Exactly one lane updates both entries in each disjoint pair.
+            if (lane < partner) {
+                uint left = tile[lane];
+                uint right = tile[partner];
+                bool ascending = (lane & size) == 0u;
+                bool swap_pair = ascending ? earlier(right, left) : earlier(left, right);
+                if (swap_pair) {
+                    tile[lane] = right;
+                    tile[partner] = left;
+                }
+            }
+            barrier();
+        }
+    }
+    if (row < bounds.rows) {
+        words[bounds.dst_offset + row] = tile[lane];
+    }
+}
+
+void merge_ordinal(uint row) {
+    uint span = 2u * bounds.width;
+    uint start = (row / span) * span;
+    uint left_count = min(bounds.width, bounds.rows - start);
+    uint right_count = min(bounds.width, bounds.rows - start - left_count);
+    uint left_base = bounds.src_offset + start;
+    uint right_base = left_base + left_count;
+    uint rank = row - start;
+
+    // Locate the partition before this output rank. Between the bounds,
+    // mid is below left_count and rank; rank-mid-1 is in the right run.
+    uint low = rank > right_count ? rank - right_count : 0u;
+    uint high = min(rank, left_count);
+    while (low < high) {
+        uint mid = low + (high - low) / 2u;
+        uint right_prior = rank - mid - 1u;
+        if (earlier(words[left_base + mid], words[right_base + right_prior])) {
+            low = mid + 1u;
+        } else {
+            high = mid;
+        }
+    }
+
+    uint left_index = low;
+    uint right_index = rank - low;
+    uint selected;
+    if (left_index == left_count) {
+        selected = words[right_base + right_index];
+    } else if (right_index == right_count) {
+        selected = words[left_base + left_index];
+    } else {
+        uint left = words[left_base + left_index];
+        uint right = words[right_base + right_index];
+        selected = earlier(left, right) ? left : right;
+    }
+    words[bounds.dst_offset + row] = selected;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint start = group * LANES;
+    uint row = start + lane;
+    if (bounds.width == 0u) {
+        if (start < bounds.rows) {
+            sort_tile(lane, row);
+        }
+    } else if (row < bounds.rows) {
+        merge_ordinal(row);
+    }
+}

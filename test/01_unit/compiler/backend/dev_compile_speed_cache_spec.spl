@@ -1,0 +1,179 @@
+use std.spec.*
+use std.io_runtime.{env_get_nullable, file_write, file_read, file_exists, file_delete, file_hash_sha256_or_empty, dir_create_all, dir_remove_all, getpid}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.backend.runtime_object_cache.{
+    runtime_object_cache_material_v1,
+    runtime_object_cache_key_v1,
+    runtime_object_cache_digest_valid_v1,
+    runtime_object_cache_publish_v1
+}
+use compiler.backend.runtime_object_cache_windows.{
+    runtime_windows_cache_driver_kind_v1,
+    runtime_windows_cache_toolchain_v1,
+    runtime_windows_cache_publish_batch_v1,
+    runtime_windows_bundle_key_v1,
+    runtime_windows_bundle_warm_lookup_v1,
+    runtime_windows_bundle_publish_v1,
+    runtime_cached_file_sha256_v1
+}
+use compiler.backend.linker.coff.coff_object.{
+    coff_scan_symbols_only,
+    COFF_STORAGE_CLASS_EXTERNAL,
+    COFF_STORAGE_CLASS_WEAK_EXTERNAL
+}
+use app.cli.shard_mem_clamp.{
+    BUILD_MEMORY_RESERVE_CAP_KIB_V1,
+    build_memory_start_admits_without_total_probe_v1
+}
+
+fn _unwrap_ok_text(res: Result<text, text>) -> text:
+    match res:
+        case Ok(v): v
+        case Err(_): ""
+
+fn _spec_scratch_dir(tag: text) -> text:
+    val base = (env_get_nullable("TEMP") ?? env_get_nullable("TMP") ?? "build").replace("\\", "/")
+    val path = "{base}/simple_dev_cache_spec_{tag}_{getpid()}"
+    val _rm = dir_remove_all(path)
+    val _mk = dir_create_all(path)
+    path
+
+describe "Windows dev compile-speed runtime cache helpers":
+    it "computes in-memory cache keys matching sha256_text and zero-key publish returns true":
+        val staged = _spec_scratch_dir("key")
+        expect(staged != "").to_equal(true)
+        val digest_a = sha256_text("alpha")
+        val mat = _unwrap_ok_text(runtime_object_cache_material_v1(digest_a, digest_a, digest_a, ["--opt=2", "--profile=dev"]))
+        expect(mat != "").to_equal(true)
+        val key1 = _unwrap_ok_text(runtime_object_cache_key_v1(staged, mat))
+        val key2 = _unwrap_ok_text(runtime_object_cache_key_v1(staged, mat))
+        expect(runtime_object_cache_digest_valid_v1(key1)).to_equal(true)
+        expect(key1).to_equal(key2)
+        expect(key1).to_equal(sha256_text(mat))
+        val zero_pub = runtime_windows_cache_publish_batch_v1(staged, staged + "/missing/clang.exe", digest_a, [], [])
+        expect(zero_pub).to_equal(true)
+        val _rm = dir_remove_all(staged)
+
+    it "resolves toolchain identity consistently across memoized and uncached calls":
+        val staged = _spec_scratch_dir("tc")
+        val cache = staged + "/cache"
+        val bin = staged + "/bin"
+        dir_create_all(cache)
+        dir_create_all(bin)
+        val compiler = bin + "/clang.exe"
+        val dll = bin + "/libLLVM-23.dll"
+        file_write(compiler, "clang-driver-v1")
+        file_write(dll, "llvm-shared-v1")
+        val tc1 = runtime_windows_cache_toolchain_v1(cache, compiler)
+        expect(runtime_object_cache_digest_valid_v1(tc1)).to_equal(true)
+        expect(runtime_windows_cache_toolchain_v1(cache, compiler)).to_equal(tc1)
+        file_write(dll, "llvm-shared-v2-mutated")
+        val tc2 = runtime_windows_cache_toolchain_v1(cache, compiler)
+        expect(runtime_object_cache_digest_valid_v1(tc2)).to_equal(true)
+        expect(tc2 != tc1).to_equal(true)
+        val _rm = dir_remove_all(staged)
+
+    it "hits and invalidates the Windows runtime bundle cache on header change":
+        val staged = _spec_scratch_dir("bundle")
+        val cache = staged + "/cache"
+        val src_dir = staged + "/rt"
+        dir_create_all(cache)
+        dir_create_all(cache + "/keys")
+        dir_create_all(cache + "/objects")
+        dir_create_all(src_dir)
+        val h_file = src_dir + "/runtime.h"
+        val obj_file = staged + "/runtime_native.o"
+        file_write(h_file, "#define RT_VER 1\n")
+        file_write(obj_file, "FAKECOFFOBJECT")
+        val tc_dig = sha256_text("tc-bundle-test")
+        val mat = _unwrap_ok_text(runtime_object_cache_material_v1(tc_dig, tc_dig, sha256_text("c-unit"), ["--opt=2"]))
+        val obj_key = _unwrap_ok_text(runtime_object_cache_key_v1(cache, mat))
+        expect(runtime_object_cache_publish_v1(cache, obj_key, obj_file)).to_equal(true)
+        val bkey = runtime_windows_bundle_key_v1(cache, tc_dig, tc_dig, ["target=x86_64-pc-windows-gnu", "opt=2"], ["runtime_native"])
+        expect(runtime_object_cache_digest_valid_v1(bkey)).to_equal(true)
+        var dep_map: Dict<text, text> = {}
+        dep_map[h_file] = file_hash_sha256_or_empty(h_file)
+        val manifest_path = runtime_windows_bundle_publish_v1(cache, bkey, ".o", [obj_key], dep_map)
+        expect(manifest_path != "").to_equal(true)
+        val hit1 = runtime_windows_bundle_warm_lookup_v1(cache, bkey, ".o", ["runtime_native"])
+        expect(hit1.len()).to_equal(1)
+        if hit1.len() == 1:
+            expect(file_exists(hit1[0])).to_equal(true)
+        file_write(h_file, "#define RT_VER 2\n")
+        val miss1 = runtime_windows_bundle_warm_lookup_v1(cache, bkey, ".o", ["runtime_native"])
+        expect(miss1.len()).to_equal(0)
+        val _rm = dir_remove_all(staged)
+
+    it "returns matching sha256 across settled helper calls and detects mutations":
+        val staged = _spec_scratch_dir("filesha")
+        val target = staged + "/probe.bin"
+        file_write(target, "cached-file-bytes-v1")
+        val want1 = file_hash_sha256_or_empty(target)
+        val got1 = runtime_cached_file_sha256_v1(staged, target)
+        expect(got1).to_equal(want1)
+        file_write(target, "cached-file-bytes-v2-mutated")
+        val want2 = file_hash_sha256_or_empty(target)
+        val got2 = runtime_cached_file_sha256_v1(staged, target)
+        expect(got2).to_equal(want2)
+        expect(got2 != got1).to_equal(true)
+        val _rm = dir_remove_all(staged)
+
+    it "classifies versioned clang-<N>.exe as gnu without misclassifying clang-cl or clang++":
+        expect(runtime_windows_cache_driver_kind_v1("C:/Users/u/.simple/toolchains/llvm-mingw/bin/clang-23.exe")).to_equal("gnu")
+        expect(runtime_windows_cache_driver_kind_v1("C:/Users/u/.simple/toolchains/llvm-mingw/bin/clang.exe")).to_equal("gnu")
+        expect(runtime_windows_cache_driver_kind_v1("C:/Program Files/LLVM/bin/clang-cl.exe")).to_equal("cl")
+        expect(runtime_windows_cache_driver_kind_v1("C:/Users/u/.simple/toolchains/llvm-mingw/bin/clang-tidy.exe")).to_equal("")
+        expect(runtime_windows_cache_driver_kind_v1("C:/Users/u/.simple/toolchains/llvm-mingw/bin/clang++-23.exe")).to_equal("")
+
+    it "scans COFF symbol tables without copying sections and rejects non-COFF bytes":
+        val non_coff: [u8] = [0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00]
+        expect(coff_scan_symbols_only(non_coff).is_err()).to_equal(true)
+        var obj: [u8] = [
+            0x64, 0x86, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            60, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x2e, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00
+        ]
+        var pad = 0
+        while pad < 32:
+            obj.push(0x00)
+            pad = pad + 1
+        # Symbol 0: long name at strtab offset 4 ("___module_init_foo"), section 1, external
+        for b in [0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+                  0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00,
+                  0x02, 0x00]:
+            obj.push(b as u8)
+        # Symbol 1: short name "weak_fn", section 0, weak external, 1 aux
+        for b in [119, 101, 97, 107, 95, 102, 110, 0,
+                  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                  105, 0x01]:
+            obj.push(b as u8)
+        # Aux record 2: fallback index 0, search policy 1
+        for b in [0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                  0x00, 0x00]:
+            obj.push(b as u8)
+        # String table: size=23, "___module_init_foo\0"
+        for b in [23, 0x00, 0x00, 0x00,
+                  95, 95, 95, 109, 111, 100, 117, 108, 101, 95, 105, 110, 105, 116, 95, 102, 111, 111, 0]:
+            obj.push(b as u8)
+        val scan_res = coff_scan_symbols_only(obj)
+        expect(scan_res.is_ok()).to_equal(true)
+        val syms = scan_res.unwrap()
+        expect(syms.len()).to_equal(2)
+        expect(syms[0].name).to_equal("___module_init_foo")
+        expect(syms[0].section_number).to_equal(1)
+        expect(syms[0].storage_class).to_equal(COFF_STORAGE_CLASS_EXTERNAL)
+        expect(syms[1].name).to_equal("weak_fn")
+        expect(syms[1].storage_class).to_equal(COFF_STORAGE_CLASS_WEAK_EXTERNAL)
+
+    it "fast-admits start memory gate without probing installed RAM when default cap is met":
+        expect(build_memory_start_admits_without_total_probe_v1(0, "", 0)).to_equal(true)
+        expect(build_memory_start_admits_without_total_probe_v1(-1, "", 0)).to_equal(true)
+        expect(build_memory_start_admits_without_total_probe_v1(BUILD_MEMORY_RESERVE_CAP_KIB_V1, "", 0)).to_equal(true)
+        expect(build_memory_start_admits_without_total_probe_v1(BUILD_MEMORY_RESERVE_CAP_KIB_V1 + 1024, "", 0)).to_equal(true)
+        expect(build_memory_start_admits_without_total_probe_v1(BUILD_MEMORY_RESERVE_CAP_KIB_V1 - 1, "", 0)).to_equal(false)
+        expect(build_memory_start_admits_without_total_probe_v1(BUILD_MEMORY_RESERVE_CAP_KIB_V1, "1073741824", 0)).to_equal(false)
+        expect(build_memory_start_admits_without_total_probe_v1(BUILD_MEMORY_RESERVE_CAP_KIB_V1, "", 1048576)).to_equal(false)

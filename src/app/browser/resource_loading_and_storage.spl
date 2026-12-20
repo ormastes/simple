@@ -1,0 +1,1934 @@
+"""
+# Browser Resource Loading, HTTP Cache, SRI & Origin-Partitioned Storage
+
+Implements Dec-14 Plan §2 Stream F & §4 Loading/Script Correctness:
+1. `DocumentResourceGraph`: tracks critical resources (`document`, `stylesheet`,
+   `web_font`, `classic_script`, `defer_script`, `async_script`, `es_module`),
+   enforces `X-Content-Type-Options: nosniff` MIME rules, verifies Subresource
+   Integrity (`sha256-<hex>` via `std.common.crypto.sha256.{sha256_text}`), and
+   schedules deterministic script execution (`classic` before `defer` in
+   document order before `DOMContentLoaded`).
+2. `BrowserHttpCache`: enforces `Cache-Control: no-store` and `max-age=<sec>`,
+   handles conditional `ETag` (`If-None-Match` -> `304 Not Modified` warm hit),
+   serves cached entries in `offline_mode == BrowserFlag.On`, and cancels stale
+   in-flight requests via `cancel_inflight_before_epoch(new_epoch)`.
+3. `OriginStorageVault`: extracts canonical `scheme://host:port` origins,
+   isolates `localStorage`, `sessionStorage`, and cookies strictly per origin,
+   enforces `HttpOnly` and `Secure` (rejected on non-loopback `http://`),
+   enforces per-origin byte quotas, supports signed-out clean profile reset,
+   and exports/imports canonical SDN.
+"""
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse as sdn_parse}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.types.{Count}
+use std.gc_async_mut.gpu.browser_engine.security.origin_policy.{
+    is_opaque, is_tuple_origin, origin_from_url_text
+}
+use app.browser.browser_types.{BrowserByteCount, BrowserFlag}
+
+pub val BROWSER_ORIGIN_STORAGE_SCHEMA: text = "simple-browser-origin-storage-v1"
+pub val BROWSER_ORIGIN_STORAGE_SCHEMA_VERSION: i64 = 1
+pub val DEFAULT_ORIGIN_QUOTA_BYTES: i64 = 5242880
+
+# =========================================================================
+# Shared Header & String Helpers
+# =========================================================================
+
+pub fn extract_header_value(headers: text, header_name: text) -> text:
+    """Case-insensitive HTTP header lookup returning the trimmed value or empty text."""
+    val target = header_name.trim().to_lower()
+    if target == "":
+        return ""
+    val normalized = headers.replace("\r\n", "\n")
+    for raw_line in normalized.split("\n"):
+        val line = raw_line.trim()
+        if line == "":
+            continue
+        val colon = line.index_of(":") ?? -1
+        if colon <= 0:
+            continue
+        val name = line.slice(0, colon).trim().to_lower()
+        if name == target:
+            return line.slice(colon + 1, line.byte_len()).trim()
+    ""
+
+pub fn has_nosniff_header(headers: text) -> BrowserFlag:
+    """Return BrowserFlag.On when `X-Content-Type-Options: nosniff` is present."""
+    val raw = extract_header_value(headers, "x-content-type-options")
+    if raw == "":
+        return BrowserFlag.Off
+    for token in raw.split(","):
+        if token.trim().to_lower() == "nosniff":
+            return BrowserFlag.On
+    BrowserFlag.Off
+
+pub fn normalize_mime_essence(content_type: text) -> text:
+    """Strip parameters (`; charset=...`), trim whitespace, and lowercase."""
+    val semi = content_type.index_of(";") ?? -1
+    val head = if semi >= 0:
+        content_type.slice(0, semi)
+    else:
+        content_type
+    head.trim().to_lower()
+
+fn _has_control_bytes(value: text) -> bool:
+    value.contains("\0") or value.contains("\r") or value.contains("\n")
+
+fn _is_hex_digit(code: i64) -> bool:
+    (code >= 48 and code <= 57) or (code >= 65 and code <= 70) or (code >= 97 and code <= 102)
+
+fn _is_ascii_digits(raw: text) -> bool:
+    if raw == "":
+        return false
+    var i = 0
+    val n = raw.byte_len()
+    while i < n:
+        val c = raw.byte_at(i)
+        if c < 48 or c > 57:
+            return false
+        i = i + 1
+    true
+
+fn _parse_nonneg_i64(raw: text) -> Option<i64>:
+    val clean = raw.trim()
+    if not _is_ascii_digits(clean):
+        return None
+    clean.to_int()
+
+fn _parse_signed_i64(raw: text) -> Option<i64>:
+    val clean = raw.trim()
+    if clean == "":
+        return None
+    if clean.starts_with("-"):
+        val rest = clean.slice(1, clean.byte_len())
+        if not _is_ascii_digits(rest):
+            return None
+        return clean.to_int()
+    _parse_nonneg_i64(clean)
+
+# =========================================================================
+# 1. Subresource & Script Milestone Graph (`DocumentResourceGraph`)
+# =========================================================================
+
+pub enum ResourceKind:
+    Document
+    Stylesheet
+    WebFont
+    ClassicScript
+    DeferScript
+    AsyncScript
+    EsModule
+
+pub fn resource_kind_label(kind: ResourceKind) -> text:
+    match kind:
+        case ResourceKind.Document: "document"
+        case ResourceKind.Stylesheet: "stylesheet"
+        case ResourceKind.WebFont: "web_font"
+        case ResourceKind.ClassicScript: "classic_script"
+        case ResourceKind.DeferScript: "defer_script"
+        case ResourceKind.AsyncScript: "async_script"
+        case ResourceKind.EsModule: "es_module"
+
+pub fn parse_resource_kind(raw: text) -> Option<ResourceKind>:
+    val lo = raw.trim().to_lower()
+    if lo == "document":
+        return Some(ResourceKind.Document)
+    if lo == "stylesheet":
+        return Some(ResourceKind.Stylesheet)
+    if lo == "web_font":
+        return Some(ResourceKind.WebFont)
+    if lo == "classic_script":
+        return Some(ResourceKind.ClassicScript)
+    if lo == "defer_script":
+        return Some(ResourceKind.DeferScript)
+    if lo == "async_script":
+        return Some(ResourceKind.AsyncScript)
+    if lo == "es_module":
+        return Some(ResourceKind.EsModule)
+    None
+
+pub enum ResourceLoadState:
+    Pending
+    Loaded
+    Executed
+    BlockedMimeNosniff
+    BlockedSriMismatch
+    Failed
+    Cancelled
+
+pub enum DocumentMilestone:
+    Loading
+    ParserBlockingReady
+    DomContentLoaded
+    LoadComplete
+
+pub fn document_milestone_label(milestone: DocumentMilestone) -> text:
+    match milestone:
+        case DocumentMilestone.Loading: "loading"
+        case DocumentMilestone.ParserBlockingReady: "parser_blocking_ready"
+        case DocumentMilestone.DomContentLoaded: "dom_content_loaded"
+        case DocumentMilestone.LoadComplete: "load_complete"
+
+pub enum MimeCheckVerdict:
+    Allowed
+    RejectedNosniff
+
+pub enum SriCheckVerdict:
+    Verified
+    NoIntegrityRequired
+    Mismatch
+    InvalidFormat
+
+fn _is_script_kind(kind: ResourceKind) -> bool:
+    match kind:
+        case ResourceKind.ClassicScript: true
+        case ResourceKind.DeferScript: true
+        case ResourceKind.AsyncScript: true
+        case ResourceKind.EsModule: true
+        case _: false
+
+fn _is_deferred_script_kind(kind: ResourceKind) -> bool:
+    match kind:
+        case ResourceKind.DeferScript: true
+        case ResourceKind.EsModule: true
+        case _: false
+
+fn _is_js_mime(mime: text) -> bool:
+    (
+        mime == "application/javascript" or
+        mime == "text/javascript" or
+        mime == "application/ecmascript" or
+        mime == "text/ecmascript" or
+        mime == "application/x-javascript" or
+        mime == "text/x-javascript" or
+        mime == "application/x-ecmascript" or
+        mime == "text/jscript" or
+        mime == "text/livescript"
+    )
+
+fn _is_font_mime(mime: text) -> bool:
+    (
+        mime == "font/woff2" or
+        mime == "font/woff" or
+        mime == "font/ttf" or
+        mime == "font/otf" or
+        mime == "font/sfnt" or
+        mime == "font/collection" or
+        mime == "application/font-woff" or
+        mime == "application/font-woff2" or
+        mime == "application/font-sfnt" or
+        mime == "application/x-font-ttf" or
+        mime == "application/x-font-woff" or
+        mime == "application/x-font-opentype" or
+        mime == "application/vnd.ms-fontobject" or
+        mime == "application/octet-stream"
+    )
+
+fn _is_document_mime(mime: text) -> bool:
+    (
+        mime == "text/html" or
+        mime == "application/xhtml+xml" or
+        mime == "text/plain" or
+        mime == "image/svg+xml" or
+        mime == "application/xml" or
+        mime == "text/xml"
+    )
+
+pub fn check_mime_nosniff(kind: ResourceKind, content_type: text, nosniff: BrowserFlag) -> MimeCheckVerdict:
+    """Validate Content-Type against ResourceKind when `nosniff` is active."""
+    if nosniff == BrowserFlag.Off:
+        return MimeCheckVerdict.Allowed
+    val mime = normalize_mime_essence(content_type)
+    if _is_script_kind(kind):
+        if _is_js_mime(mime):
+            return MimeCheckVerdict.Allowed
+        return MimeCheckVerdict.RejectedNosniff
+    match kind:
+        case ResourceKind.Stylesheet:
+            if mime == "text/css":
+                return MimeCheckVerdict.Allowed
+            return MimeCheckVerdict.RejectedNosniff
+        case ResourceKind.WebFont:
+            if _is_font_mime(mime):
+                return MimeCheckVerdict.Allowed
+            return MimeCheckVerdict.RejectedNosniff
+        case ResourceKind.Document:
+            if _is_document_mime(mime):
+                return MimeCheckVerdict.Allowed
+            return MimeCheckVerdict.RejectedNosniff
+        case _:
+            MimeCheckVerdict.RejectedNosniff
+
+pub fn compute_sri_sha256(body: text) -> text:
+    """Compute canonical `sha256-<hex>` Subresource Integrity token for `body`."""
+    "sha256-" + sha256_text(body)
+
+fn _is_valid_sha256_hex(hex_str: text) -> bool:
+    if hex_str.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        if not _is_hex_digit(hex_str.byte_at(i)):
+            return false
+        i = i + 1
+    true
+
+pub fn check_sri_sha256(integrity: text, body: text) -> SriCheckVerdict:
+    """Verify `sha256-<hex>` SRI metadata against `sha256_text(body)`."""
+    val trimmed = integrity.trim()
+    if trimmed == "":
+        return SriCheckVerdict.NoIntegrityRequired
+    val normalized_ws = trimmed.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    val actual = sha256_text(body)
+    var saw_valid_sha256 = false
+    for raw_tok in normalized_ws.split(" "):
+        val tok = raw_tok.trim()
+        if tok == "":
+            continue
+        val lower_tok = tok.to_lower()
+        if not lower_tok.starts_with("sha256-"):
+            continue
+        val hex_part = lower_tok.slice(7, lower_tok.byte_len())
+        if not _is_valid_sha256_hex(hex_part):
+            continue
+        saw_valid_sha256 = true
+        if hex_part == actual:
+            return SriCheckVerdict.Verified
+    if saw_valid_sha256:
+        return SriCheckVerdict.Mismatch
+    SriCheckVerdict.InvalidFormat
+
+@allow(primitive_api)  # Document-order index for deterministic script/milestone scheduling
+pub struct DocumentResourceNode:
+    resource_id: text
+    kind: ResourceKind
+    url: text
+    order_index: i64
+    integrity: text
+    nosniff: BrowserFlag
+    content_type: text
+    state: ResourceLoadState
+    body: text
+    failure_reason: text
+
+pub struct ResourceCompletionOutcome:
+    resource_id: text
+    state: ResourceLoadState
+    mime_verdict: MimeCheckVerdict
+    sri_verdict: SriCheckVerdict
+    executed_ids: [text]
+    milestone: DocumentMilestone
+    reason: text
+
+fn _state_is_pending(state: ResourceLoadState) -> bool:
+    match state:
+        case ResourceLoadState.Pending: true
+        case _: false
+
+fn _state_is_loaded(state: ResourceLoadState) -> bool:
+    match state:
+        case ResourceLoadState.Loaded: true
+        case _: false
+
+@allow(primitive_api)  # Sequential order counter and milestone flags for document loading graph
+pub class DocumentResourceGraph:
+    document_url: text
+    nodes: [DocumentResourceNode]
+    next_order_index: i64
+    parser_finished: BrowserFlag
+    dom_content_loaded: BrowserFlag
+    load_complete: BrowserFlag
+    execution_log: [text]
+
+    pub static fn create(document_url: text) -> DocumentResourceGraph:
+        DocumentResourceGraph(
+            document_url: document_url,
+            nodes: [],
+            next_order_index: 0,
+            parser_finished: BrowserFlag.Off,
+            dom_content_loaded: BrowserFlag.Off,
+            load_complete: BrowserFlag.Off,
+            execution_log: []
+        )
+
+    pub me register_resource(
+        resource_id: text,
+        kind: ResourceKind,
+        url: text,
+        integrity: text,
+        nosniff: BrowserFlag
+    ) -> BrowserFlag:
+        """Register a critical resource in document order."""
+        val clean_id = resource_id.trim()
+        if clean_id == "":
+            return BrowserFlag.Off
+        for existing in self.nodes:
+            if existing.resource_id == clean_id:
+                return BrowserFlag.Off
+        val node = DocumentResourceNode(
+            resource_id: clean_id,
+            kind: kind,
+            url: url,
+            order_index: self.next_order_index,
+            integrity: integrity.trim(),
+            nosniff: nosniff,
+            content_type: "",
+            state: ResourceLoadState.Pending,
+            body: "",
+            failure_reason: ""
+        )
+        self.nodes.push(node)
+        self.next_order_index = self.next_order_index + 1
+        BrowserFlag.On
+
+    me _update_node_at(target_idx: i64, replacement: DocumentResourceNode):
+        var updated: [DocumentResourceNode] = []
+        var i: i64 = 0
+        for node in self.nodes:
+            if i == target_idx:
+                updated.push(replacement)
+            else:
+                updated.push(node)
+            i = i + 1
+        self.nodes = updated
+
+    fn _find_node_index(resource_id: text) -> i64:
+        var i: i64 = 0
+        for node in self.nodes:
+            if node.resource_id == resource_id:
+                return i
+            i = i + 1
+        -1
+
+    me _mark_node_executed(target_idx: i64):
+        val node = self.nodes[target_idx]
+        val next_node = DocumentResourceNode(
+            resource_id: node.resource_id,
+            kind: node.kind,
+            url: node.url,
+            order_index: node.order_index,
+            integrity: node.integrity,
+            nosniff: node.nosniff,
+            content_type: node.content_type,
+            state: ResourceLoadState.Executed,
+            body: node.body,
+            failure_reason: node.failure_reason
+        )
+        self._update_node_at(target_idx, next_node)
+        self.execution_log.push(node.resource_id)
+
+    fn _has_earlier_pending_stylesheet(order_idx: i64) -> bool:
+        for node in self.nodes:
+            match node.kind:
+                case ResourceKind.Stylesheet:
+                    if node.order_index < order_idx and _state_is_pending(node.state):
+                        return true
+                case _:
+                    pass_dn
+        false
+
+    fn _has_unresolved_classic_or_stylesheet() -> bool:
+        for node in self.nodes:
+            match node.kind:
+                case ResourceKind.ClassicScript:
+                    if _state_is_pending(node.state) or _state_is_loaded(node.state):
+                        return true
+                case ResourceKind.Stylesheet:
+                    if _state_is_pending(node.state):
+                        return true
+                case _:
+                    pass_dn
+        false
+
+    me _advance_execution_and_milestones() -> [text]:
+        var executed_now: [text] = []
+
+        # 1. Async scripts execute as soon as loaded, independent of document order.
+        var idx: i64 = 0
+        val count = self.nodes.len() as i64
+        while idx < count:
+            val node = self.nodes[idx]
+            match node.kind:
+                case ResourceKind.AsyncScript:
+                    if _state_is_loaded(node.state):
+                        self._mark_node_executed(idx)
+                        executed_now.push(node.resource_id)
+                case _:
+                    pass_dn
+            idx = idx + 1
+
+        # 2. Parser-blocking classic scripts execute strictly in document order.
+        idx = 0
+        while idx < count:
+            val node = self.nodes[idx]
+            match node.kind:
+                case ResourceKind.ClassicScript:
+                    if _state_is_pending(node.state):
+                        break
+                    if _state_is_loaded(node.state):
+                        if self._has_earlier_pending_stylesheet(node.order_index):
+                            break
+                        self._mark_node_executed(idx)
+                        executed_now.push(node.resource_id)
+                case _:
+                    pass_dn
+            idx = idx + 1
+
+        # 3. Deferred scripts & ES modules execute in document order after parsing
+        #    finishes and all parser-blocking classic scripts/stylesheets settle.
+        if self.parser_finished == BrowserFlag.On and not self._has_unresolved_classic_or_stylesheet():
+            idx = 0
+            while idx < count:
+                val node = self.nodes[idx]
+                if _is_deferred_script_kind(node.kind):
+                    if _state_is_pending(node.state):
+                        break
+                    if _state_is_loaded(node.state):
+                        self._mark_node_executed(idx)
+                        executed_now.push(node.resource_id)
+                idx = idx + 1
+
+        # 4. Milestones: DOMContentLoaded -> LoadComplete.
+        if self.parser_finished == BrowserFlag.On and self.dom_content_loaded == BrowserFlag.Off:
+            var critical_pending = false
+            for node in self.nodes:
+                match node.kind:
+                    case ResourceKind.Document:
+                        if _state_is_pending(node.state):
+                            critical_pending = true
+                    case ResourceKind.Stylesheet:
+                        if _state_is_pending(node.state):
+                            critical_pending = true
+                    case ResourceKind.ClassicScript:
+                        if _state_is_pending(node.state) or _state_is_loaded(node.state):
+                            critical_pending = true
+                    case ResourceKind.DeferScript:
+                        if _state_is_pending(node.state) or _state_is_loaded(node.state):
+                            critical_pending = true
+                    case ResourceKind.EsModule:
+                        if _state_is_pending(node.state) or _state_is_loaded(node.state):
+                            critical_pending = true
+                    case _:
+                        pass_dn
+            if not critical_pending:
+                self.dom_content_loaded = BrowserFlag.On
+
+        if self.dom_content_loaded == BrowserFlag.On and self.load_complete == BrowserFlag.Off:
+            var any_pending = false
+            for node in self.nodes:
+                if _state_is_pending(node.state) or (_is_script_kind(node.kind) and _state_is_loaded(node.state)):
+                    any_pending = true
+            if not any_pending:
+                self.load_complete = BrowserFlag.On
+
+        executed_now
+
+    pub me complete_resource(
+        resource_id: text,
+        headers: text,
+        content_type_override: text,
+        body: text
+    ) -> ResourceCompletionOutcome:
+        """Complete a pending resource with MIME nosniff and SRI sha256 verification."""
+        val idx = self._find_node_index(resource_id)
+        if idx < 0:
+            return ResourceCompletionOutcome(
+                resource_id: resource_id,
+                state: ResourceLoadState.Failed,
+                mime_verdict: MimeCheckVerdict.Allowed,
+                sri_verdict: SriCheckVerdict.NoIntegrityRequired,
+                executed_ids: [],
+                milestone: self.milestone(),
+                reason: "unknown resource_id"
+            )
+        val node = self.nodes[idx]
+        if not _state_is_pending(node.state):
+            return ResourceCompletionOutcome(
+                resource_id: resource_id,
+                state: node.state,
+                mime_verdict: MimeCheckVerdict.Allowed,
+                sri_verdict: SriCheckVerdict.NoIntegrityRequired,
+                executed_ids: [],
+                milestone: self.milestone(),
+                reason: "resource is not pending"
+            )
+
+        val effective_nosniff = if node.nosniff == BrowserFlag.On or has_nosniff_header(headers) == BrowserFlag.On:
+            BrowserFlag.On
+        else:
+            BrowserFlag.Off
+        val raw_ct = if content_type_override.trim() != "":
+            content_type_override.trim()
+        else:
+            extract_header_value(headers, "content-type")
+        val mime_verdict = check_mime_nosniff(node.kind, raw_ct, effective_nosniff)
+        match mime_verdict:
+            case MimeCheckVerdict.RejectedNosniff:
+                val reason = "blocked by X-Content-Type-Options: nosniff for MIME '{normalize_mime_essence(raw_ct)}'"
+                self._update_node_at(idx, DocumentResourceNode(
+                    resource_id: node.resource_id,
+                    kind: node.kind,
+                    url: node.url,
+                    order_index: node.order_index,
+                    integrity: node.integrity,
+                    nosniff: effective_nosniff,
+                    content_type: raw_ct,
+                    state: ResourceLoadState.BlockedMimeNosniff,
+                    body: "",
+                    failure_reason: reason
+                ))
+                val executed = self._advance_execution_and_milestones()
+                return ResourceCompletionOutcome(
+                    resource_id: resource_id,
+                    state: ResourceLoadState.BlockedMimeNosniff,
+                    mime_verdict: MimeCheckVerdict.RejectedNosniff,
+                    sri_verdict: SriCheckVerdict.NoIntegrityRequired,
+                    executed_ids: executed,
+                    milestone: self.milestone(),
+                    reason: reason
+                )
+            case MimeCheckVerdict.Allowed:
+                pass_dn
+
+        val sri_verdict = check_sri_sha256(node.integrity, body)
+        var sri_ok = true
+        match sri_verdict:
+            case SriCheckVerdict.Mismatch: sri_ok = false
+            case SriCheckVerdict.InvalidFormat: sri_ok = false
+            case _: sri_ok = true
+        if not sri_ok:
+            val reason = "blocked by Subresource Integrity sha256 verification failure"
+            self._update_node_at(idx, DocumentResourceNode(
+                resource_id: node.resource_id,
+                kind: node.kind,
+                url: node.url,
+                order_index: node.order_index,
+                integrity: node.integrity,
+                nosniff: effective_nosniff,
+                content_type: raw_ct,
+                state: ResourceLoadState.BlockedSriMismatch,
+                body: "",
+                failure_reason: reason
+            ))
+            val executed = self._advance_execution_and_milestones()
+            return ResourceCompletionOutcome(
+                resource_id: resource_id,
+                state: ResourceLoadState.BlockedSriMismatch,
+                mime_verdict: MimeCheckVerdict.Allowed,
+                sri_verdict: sri_verdict,
+                executed_ids: executed,
+                milestone: self.milestone(),
+                reason: reason
+            )
+
+        self._update_node_at(idx, DocumentResourceNode(
+            resource_id: node.resource_id,
+            kind: node.kind,
+            url: node.url,
+            order_index: node.order_index,
+            integrity: node.integrity,
+            nosniff: effective_nosniff,
+            content_type: raw_ct,
+            state: ResourceLoadState.Loaded,
+            body: body,
+            failure_reason: ""
+        ))
+        val executed = self._advance_execution_and_milestones()
+        val final_state = self.nodes[idx].state
+        ResourceCompletionOutcome(
+            resource_id: resource_id,
+            state: final_state,
+            mime_verdict: MimeCheckVerdict.Allowed,
+            sri_verdict: sri_verdict,
+            executed_ids: executed,
+            milestone: self.milestone(),
+            reason: ""
+        )
+
+    pub me fail_resource(resource_id: text, reason: text) -> ResourceCompletionOutcome:
+        """Mark a pending resource failed so later milestones do not deadlock."""
+        val idx = self._find_node_index(resource_id)
+        if idx < 0:
+            return ResourceCompletionOutcome(
+                resource_id: resource_id,
+                state: ResourceLoadState.Failed,
+                mime_verdict: MimeCheckVerdict.Allowed,
+                sri_verdict: SriCheckVerdict.NoIntegrityRequired,
+                executed_ids: [],
+                milestone: self.milestone(),
+                reason: "unknown resource_id"
+            )
+        val node = self.nodes[idx]
+        if _state_is_pending(node.state):
+            self._update_node_at(idx, DocumentResourceNode(
+                resource_id: node.resource_id,
+                kind: node.kind,
+                url: node.url,
+                order_index: node.order_index,
+                integrity: node.integrity,
+                nosniff: node.nosniff,
+                content_type: node.content_type,
+                state: ResourceLoadState.Failed,
+                body: "",
+                failure_reason: reason
+            ))
+        val executed = self._advance_execution_and_milestones()
+        ResourceCompletionOutcome(
+            resource_id: resource_id,
+            state: self.nodes[idx].state,
+            mime_verdict: MimeCheckVerdict.Allowed,
+            sri_verdict: SriCheckVerdict.NoIntegrityRequired,
+            executed_ids: executed,
+            milestone: self.milestone(),
+            reason: reason
+        )
+
+    pub me cancel_pending_resources(reason: text) -> Count:
+        """Cancel all pending resources (e.g., navigation stop or tab close)."""
+        var cancelled: i64 = 0
+        var updated: [DocumentResourceNode] = []
+        for node in self.nodes:
+            if _state_is_pending(node.state):
+                updated.push(DocumentResourceNode(
+                    resource_id: node.resource_id,
+                    kind: node.kind,
+                    url: node.url,
+                    order_index: node.order_index,
+                    integrity: node.integrity,
+                    nosniff: node.nosniff,
+                    content_type: node.content_type,
+                    state: ResourceLoadState.Cancelled,
+                    body: "",
+                    failure_reason: reason
+                ))
+                cancelled = cancelled + 1
+            else:
+                updated.push(node)
+        self.nodes = updated
+        val _ = self._advance_execution_and_milestones()
+        Count(value: cancelled)
+
+    pub me finish_parsing() -> [text]:
+        """Signal end of HTML parsing and run ready deferred scripts + milestones."""
+        self.parser_finished = BrowserFlag.On
+        self._advance_execution_and_milestones()
+
+    pub fn milestone() -> DocumentMilestone:
+        if self.load_complete == BrowserFlag.On:
+            return DocumentMilestone.LoadComplete
+        if self.dom_content_loaded == BrowserFlag.On:
+            return DocumentMilestone.DomContentLoaded
+        if not self._has_unresolved_classic_or_stylesheet():
+            return DocumentMilestone.ParserBlockingReady
+        DocumentMilestone.Loading
+
+    pub fn is_dom_content_loaded() -> BrowserFlag:
+        self.dom_content_loaded
+
+    pub fn is_load_complete() -> BrowserFlag:
+        self.load_complete
+
+    pub fn executed_script_ids() -> [text]:
+        self.execution_log
+
+    pub fn node_state(resource_id: text) -> Option<ResourceLoadState>:
+        val idx = self._find_node_index(resource_id)
+        if idx < 0:
+            return None
+        Some(self.nodes[idx].state)
+
+    pub fn get_node(resource_id: text) -> Option<DocumentResourceNode>:
+        val idx = self._find_node_index(resource_id)
+        if idx < 0:
+            return None
+        Some(self.nodes[idx])
+
+    pub fn pending_count() -> Count:
+        var n: i64 = 0
+        for node in self.nodes:
+            if _state_is_pending(node.state):
+                n = n + 1
+        Count(value: n)
+
+# =========================================================================
+# 2. HTTP Cache & Epoch Cancellation (`BrowserHttpCache`)
+# =========================================================================
+
+pub enum CacheStoreDisposition:
+    Stored
+    SkippedNoStore
+    SkippedNonCacheableStatus
+    SkippedInvalidUrl
+
+pub enum CacheLookupOutcome:
+    FreshHit
+    NeedsRevalidation
+    WarmHit304
+    OfflineHit
+    Miss
+
+pub enum InflightStatus:
+    Active
+    Completed
+    Cancelled
+
+@allow(primitive_api)  # Parsed Cache-Control max-age seconds
+pub struct CacheControlDirectives:
+    no_store: BrowserFlag
+    no_cache: BrowserFlag
+    must_revalidate: BrowserFlag
+    max_age_sec: i64
+    has_max_age: BrowserFlag
+
+@allow(primitive_api)  # Cached HTTP response metadata with status code, timestamp, and max-age
+pub struct HttpCacheEntry:
+    url: text
+    status_code: i64
+    headers: text
+    body: text
+    etag: text
+    stored_at_sec: i64
+    max_age_sec: i64
+    no_cache: BrowserFlag
+    must_revalidate: BrowserFlag
+
+@allow(primitive_api)  # Cache lookup outcome with HTTP status code and age in seconds
+pub struct CacheLookupResult:
+    outcome: CacheLookupOutcome
+    url: text
+    status_code: i64
+    headers: text
+    body: text
+    etag: text
+    if_none_match_header: text
+    age_sec: i64
+
+@allow(primitive_api)  # In-flight subresource request bound to a navigation epoch
+pub struct InflightRequest:
+    request_id: text
+    url: text
+    kind: text
+    epoch: i64
+    status: InflightStatus
+    cancel_reason: text
+
+pub fn parse_cache_control(headers: text) -> CacheControlDirectives:
+    """Parse `Cache-Control` directives (`no-store`, `no-cache`, `must-revalidate`, `max-age`)."""
+    var no_store = BrowserFlag.Off
+    var no_cache = BrowserFlag.Off
+    var must_revalidate = BrowserFlag.Off
+    var max_age_sec: i64 = 0
+    var has_max_age = BrowserFlag.Off
+
+    val normalized = headers.replace("\r\n", "\n")
+    for raw_line in normalized.split("\n"):
+        val line = raw_line.trim()
+        val colon = line.index_of(":") ?? -1
+        if colon <= 0:
+            continue
+        val name = line.slice(0, colon).trim().to_lower()
+        if name != "cache-control":
+            continue
+        val raw_val = line.slice(colon + 1, line.byte_len())
+        for raw_dir in raw_val.split(","):
+            val dir = raw_dir.trim().to_lower()
+            if dir == "":
+                continue
+            if dir == "no-store":
+                no_store = BrowserFlag.On
+            elif dir == "no-cache":
+                no_cache = BrowserFlag.On
+            elif dir == "must-revalidate":
+                must_revalidate = BrowserFlag.On
+            elif dir.starts_with("max-age="):
+                has_max_age = BrowserFlag.On
+                var rhs = dir.slice(8, dir.byte_len()).trim()
+                if rhs.starts_with("\"") and rhs.ends_with("\"") and rhs.byte_len() >= 2:
+                    rhs = rhs.slice(1, rhs.byte_len() - 1).trim()
+                match _parse_nonneg_i64(rhs):
+                    case Some(v):
+                        max_age_sec = v
+                    case None:
+                        max_age_sec = 0
+
+    CacheControlDirectives(
+        no_store: no_store,
+        no_cache: no_cache,
+        must_revalidate: must_revalidate,
+        max_age_sec: max_age_sec,
+        has_max_age: has_max_age
+    )
+
+pub fn extract_etag(headers: text) -> text:
+    """Extract trimmed ETag header value."""
+    extract_header_value(headers, "etag")
+
+fn _is_cacheable_status(status_code: i64) -> bool:
+    (
+        status_code == 200 or
+        status_code == 203 or
+        status_code == 206 or
+        status_code == 300 or
+        status_code == 301 or
+        status_code == 410
+    )
+
+@allow(primitive_api)  # Navigation epoch counter and integer time/status HTTP cache APIs
+pub class BrowserHttpCache:
+    entries: [HttpCacheEntry]
+    inflight: [InflightRequest]
+    current_epoch: i64
+    offline_mode: BrowserFlag
+
+    pub static fn create() -> BrowserHttpCache:
+        BrowserHttpCache(
+            entries: [],
+            inflight: [],
+            current_epoch: 1,
+            offline_mode: BrowserFlag.Off
+        )
+
+    pub me set_offline_mode(enabled: BrowserFlag):
+        self.offline_mode = enabled
+
+    pub fn is_offline_mode() -> BrowserFlag:
+        self.offline_mode
+
+    @allow(primitive_api)  # Current monotonic navigation epoch counter
+    pub fn epoch() -> i64:
+        self.current_epoch
+
+    me _remove_entry_for_url(url: text):
+        var kept: [HttpCacheEntry] = []
+        for entry in self.entries:
+            if entry.url != url:
+                kept.push(entry)
+        self.entries = kept
+
+    me _upsert_entry(new_entry: HttpCacheEntry):
+        var updated: [HttpCacheEntry] = []
+        var replaced = false
+        for entry in self.entries:
+            if entry.url == new_entry.url:
+                updated.push(new_entry)
+                replaced = true
+            else:
+                updated.push(entry)
+        if not replaced:
+            updated.push(new_entry)
+        self.entries = updated
+
+    fn _find_entry(url: text) -> Option<HttpCacheEntry>:
+        for entry in self.entries:
+            if entry.url == url:
+                return Some(entry)
+        None
+
+    @allow(primitive_api)  # HTTP status code and Unix timestamp seconds for cache freshness
+    pub me store_response(
+        url: text,
+        status_code: i64,
+        headers: text,
+        body: text,
+        now_sec: i64
+    ) -> CacheStoreDisposition:
+        """Store a cacheable response unless `Cache-Control: no-store` forbids caching."""
+        val clean_url = url.trim()
+        if clean_url == "":
+            return CacheStoreDisposition.SkippedInvalidUrl
+        if not _is_cacheable_status(status_code):
+            return CacheStoreDisposition.SkippedNonCacheableStatus
+        val cc = parse_cache_control(headers)
+        if cc.no_store == BrowserFlag.On:
+            self._remove_entry_for_url(clean_url)
+            return CacheStoreDisposition.SkippedNoStore
+        val etag = extract_etag(headers)
+        val max_age = if cc.has_max_age == BrowserFlag.On: cc.max_age_sec else: 0
+        self._upsert_entry(HttpCacheEntry(
+            url: clean_url,
+            status_code: status_code,
+            headers: headers,
+            body: body,
+            etag: etag,
+            stored_at_sec: now_sec,
+            max_age_sec: max_age,
+            no_cache: cc.no_cache,
+            must_revalidate: cc.must_revalidate
+        ))
+        CacheStoreDisposition.Stored
+
+    @allow(primitive_api)  # Current time in seconds for cache freshness evaluation
+    pub fn lookup(url: text, now_sec: i64) -> CacheLookupResult:
+        """Look up a URL in cache, respecting max-age, ETag revalidation, and offline mode."""
+        val clean_url = url.trim()
+        val found = self._find_entry(clean_url)
+        if found.is_none():
+            return CacheLookupResult(
+                outcome: CacheLookupOutcome.Miss,
+                url: clean_url,
+                status_code: 0,
+                headers: "",
+                body: "",
+                etag: "",
+                if_none_match_header: "",
+                age_sec: 0
+            )
+        val entry = found.unwrap()
+        val age = if now_sec >= entry.stored_at_sec: now_sec - entry.stored_at_sec else: 0
+        if self.offline_mode == BrowserFlag.On:
+            return CacheLookupResult(
+                outcome: CacheLookupOutcome.OfflineHit,
+                url: entry.url,
+                status_code: entry.status_code,
+                headers: entry.headers,
+                body: entry.body,
+                etag: entry.etag,
+                if_none_match_header: "",
+                age_sec: age
+            )
+        if entry.no_cache == BrowserFlag.Off and entry.max_age_sec > 0 and age < entry.max_age_sec:
+            return CacheLookupResult(
+                outcome: CacheLookupOutcome.FreshHit,
+                url: entry.url,
+                status_code: entry.status_code,
+                headers: entry.headers,
+                body: entry.body,
+                etag: entry.etag,
+                if_none_match_header: "",
+                age_sec: age
+            )
+        if entry.etag != "":
+            return CacheLookupResult(
+                outcome: CacheLookupOutcome.NeedsRevalidation,
+                url: entry.url,
+                status_code: entry.status_code,
+                headers: entry.headers,
+                body: "",
+                etag: entry.etag,
+                if_none_match_header: "If-None-Match: " + entry.etag,
+                age_sec: age
+            )
+        CacheLookupResult(
+            outcome: CacheLookupOutcome.Miss,
+            url: clean_url,
+            status_code: 0,
+            headers: "",
+            body: "",
+            etag: "",
+            if_none_match_header: "",
+            age_sec: age
+        )
+
+    @allow(primitive_api)  # Revalidation timestamp in seconds for 304 Not Modified refresh
+    pub me revalidate_with_304(
+        url: text,
+        response_headers: text,
+        now_sec: i64
+    ) -> CacheLookupResult:
+        """Refresh cached metadata on `304 Not Modified` and return a `WarmHit304`."""
+        val clean_url = url.trim()
+        val cc = parse_cache_control(response_headers)
+        if cc.no_store == BrowserFlag.On:
+            self._remove_entry_for_url(clean_url)
+            return CacheLookupResult(
+                outcome: CacheLookupOutcome.Miss,
+                url: clean_url,
+                status_code: 0,
+                headers: "",
+                body: "",
+                etag: "",
+                if_none_match_header: "",
+                age_sec: 0
+            )
+        val found = self._find_entry(clean_url)
+        if found.is_none():
+            return CacheLookupResult(
+                outcome: CacheLookupOutcome.Miss,
+                url: clean_url,
+                status_code: 0,
+                headers: "",
+                body: "",
+                etag: "",
+                if_none_match_header: "",
+                age_sec: 0
+            )
+        val entry = found.unwrap()
+        val new_etag_raw = extract_etag(response_headers)
+        val next_etag = if new_etag_raw != "": new_etag_raw else: entry.etag
+        val next_max_age = if cc.has_max_age == BrowserFlag.On: cc.max_age_sec else: entry.max_age_sec
+        val next_no_cache = if response_headers.to_lower().contains("cache-control"):
+            cc.no_cache
+        else:
+            entry.no_cache
+        val next_must_rev = if response_headers.to_lower().contains("cache-control"):
+            cc.must_revalidate
+        else:
+            entry.must_revalidate
+        val next_headers = if response_headers.trim() != "": response_headers else: entry.headers
+        val refreshed = HttpCacheEntry(
+            url: entry.url,
+            status_code: entry.status_code,
+            headers: next_headers,
+            body: entry.body,
+            etag: next_etag,
+            stored_at_sec: now_sec,
+            max_age_sec: next_max_age,
+            no_cache: next_no_cache,
+            must_revalidate: next_must_rev
+        )
+        self._upsert_entry(refreshed)
+        CacheLookupResult(
+            outcome: CacheLookupOutcome.WarmHit304,
+            url: refreshed.url,
+            status_code: refreshed.status_code,
+            headers: refreshed.headers,
+            body: refreshed.body,
+            etag: refreshed.etag,
+            if_none_match_header: "",
+            age_sec: 0
+        )
+
+    pub fn entry_count() -> Count:
+        Count(value: self.entries.len() as i64)
+
+    @allow(primitive_api)  # Increments and returns the monotonic navigation epoch
+    pub me begin_navigation_epoch() -> i64:
+        val next_epoch = self.current_epoch + 1
+        val _ = self.cancel_inflight_before_epoch(next_epoch)
+        next_epoch
+
+    @allow(primitive_api)  # Associates an in-flight request with a navigation epoch
+    pub me register_inflight(request_id: text, url: text, kind: text, epoch: i64) -> InflightStatus:
+        val clean_id = request_id.trim()
+        if clean_id == "":
+            return InflightStatus.Cancelled
+        val status = if epoch < self.current_epoch:
+            InflightStatus.Cancelled
+        else:
+            InflightStatus.Active
+        val reason = if epoch < self.current_epoch:
+            "stale epoch {epoch} < current {self.current_epoch}"
+        else:
+            ""
+        val record = InflightRequest(
+            request_id: clean_id,
+            url: url,
+            kind: kind,
+            epoch: epoch,
+            status: status,
+            cancel_reason: reason
+        )
+        var updated: [InflightRequest] = []
+        var replaced = false
+        for req in self.inflight:
+            if req.request_id == clean_id:
+                updated.push(record)
+                replaced = true
+            else:
+                updated.push(req)
+        if not replaced:
+            updated.push(record)
+        self.inflight = updated
+        status
+
+    @allow(primitive_api)  # Cancels all active requests from earlier navigation epochs
+    pub me cancel_inflight_before_epoch(new_epoch: i64) -> Count:
+        """Cancel all active in-flight requests whose epoch < `new_epoch`."""
+        if new_epoch > self.current_epoch:
+            self.current_epoch = new_epoch
+        var cancelled: i64 = 0
+        var updated: [InflightRequest] = []
+        for req in self.inflight:
+            match req.status:
+                case InflightStatus.Active:
+                    if req.epoch < new_epoch:
+                        updated.push(InflightRequest(
+                            request_id: req.request_id,
+                            url: req.url,
+                            kind: req.kind,
+                            epoch: req.epoch,
+                            status: InflightStatus.Cancelled,
+                            cancel_reason: "superseded by epoch {new_epoch}"
+                        ))
+                        cancelled = cancelled + 1
+                    else:
+                        updated.push(req)
+                case _:
+                    updated.push(req)
+        self.inflight = updated
+        Count(value: cancelled)
+
+    pub me cancel_all_inflight(reason: text) -> Count:
+        """Cancel all active in-flight requests (tab close or Stop action)."""
+        var cancelled: i64 = 0
+        var updated: [InflightRequest] = []
+        for req in self.inflight:
+            match req.status:
+                case InflightStatus.Active:
+                    updated.push(InflightRequest(
+                        request_id: req.request_id,
+                        url: req.url,
+                        kind: req.kind,
+                        epoch: req.epoch,
+                        status: InflightStatus.Cancelled,
+                        cancel_reason: reason
+                    ))
+                    cancelled = cancelled + 1
+                case _:
+                    updated.push(req)
+        self.inflight = updated
+        Count(value: cancelled)
+
+    @allow(primitive_api)  # Completes an active request only if its epoch matches current navigation
+    pub me complete_inflight(request_id: text, epoch: i64) -> BrowserFlag:
+        var accepted = BrowserFlag.Off
+        var updated: [InflightRequest] = []
+        for req in self.inflight:
+            if req.request_id == request_id:
+                match req.status:
+                    case InflightStatus.Active:
+                        if epoch >= self.current_epoch and req.epoch >= self.current_epoch:
+                            updated.push(InflightRequest(
+                                request_id: req.request_id,
+                                url: req.url,
+                                kind: req.kind,
+                                epoch: req.epoch,
+                                status: InflightStatus.Completed,
+                                cancel_reason: ""
+                            ))
+                            accepted = BrowserFlag.On
+                        else:
+                            updated.push(InflightRequest(
+                                request_id: req.request_id,
+                                url: req.url,
+                                kind: req.kind,
+                                epoch: req.epoch,
+                                status: InflightStatus.Cancelled,
+                                cancel_reason: "superseded by epoch {self.current_epoch}"
+                            ))
+                    case _:
+                        updated.push(req)
+            else:
+                updated.push(req)
+        self.inflight = updated
+        accepted
+
+    pub fn inflight_status(request_id: text) -> Option<InflightStatus>:
+        for req in self.inflight:
+            if req.request_id == request_id:
+                return Some(req.status)
+        None
+
+    pub fn active_inflight_count() -> Count:
+        var n: i64 = 0
+        for req in self.inflight:
+            match req.status:
+                case InflightStatus.Active:
+                    n = n + 1
+                case _:
+                    pass_dn
+        Count(value: n)
+
+# =========================================================================
+# 3. Origin-Partitioned Cookie & Web Storage Vault (`OriginStorageVault`)
+# =========================================================================
+
+pub enum StorageArea:
+    Local
+    Session
+
+pub enum StorageWriteStatus:
+    Stored
+    QuotaExceeded
+    RejectedOpaqueOrigin
+    RejectedInvalidKey
+
+pub enum CookieStoreStatus:
+    Stored
+    Deleted
+    QuotaExceeded
+    RejectedOpaqueOrigin
+    RejectedInsecureTransport
+    RejectedInvalidCookie
+
+pub enum CookieSameSite:
+    Lax
+    Strict
+    None
+
+pub fn cookie_same_site_label(ss: CookieSameSite) -> text:
+    match ss:
+        case CookieSameSite.Lax: "Lax"
+        case CookieSameSite.Strict: "Strict"
+        case CookieSameSite.None: "None"
+
+pub fn parse_cookie_same_site(raw: text) -> Option<CookieSameSite>:
+    val lo = raw.trim().to_lower()
+    if lo == "lax":
+        return Some(CookieSameSite.Lax)
+    if lo == "strict":
+        return Some(CookieSameSite.Strict)
+    if lo == "none":
+        return Some(CookieSameSite.None)
+    None
+
+pub struct StorageEntry:
+    key: text
+    value: text
+
+@allow(primitive_api)  # Cookie Max-Age attribute in seconds
+pub struct CookieRecord:
+    origin_key: text
+    name: text
+    value: text
+    path: text
+    http_only: BrowserFlag
+    secure: BrowserFlag
+    same_site: CookieSameSite
+    max_age_sec: i64
+    has_max_age: BrowserFlag
+
+pub struct OriginPartition:
+    origin_key: text
+    local_entries: [StorageEntry]
+    session_entries: [StorageEntry]
+    cookies: [CookieRecord]
+
+pub fn is_loopback_origin_host(host: text) -> BrowserFlag:
+    val lo = host.trim().to_lower()
+    if lo == "localhost" or lo == "127.0.0.1" or lo == "::1" or lo == "[::1]":
+        return BrowserFlag.On
+    BrowserFlag.Off
+
+pub fn canonical_origin_from_url(url: text) -> Result<text, text>:
+    """Extract canonical `scheme://host:port` origin for http/https URLs; fail-closed otherwise."""
+    val origin = origin_from_url_text(url, "origin-storage-vault")
+    if is_opaque(origin) or not is_tuple_origin(origin):
+        return Err("opaque or invalid origin rejected")
+    if origin.scheme != "http" and origin.scheme != "https":
+        return Err("unsupported origin scheme: {origin.scheme}")
+    Ok("{origin.scheme}://{origin.host}:{origin.port}")
+
+fn _is_origin_transport_secure(url: text) -> BrowserFlag:
+    val origin = origin_from_url_text(url, "origin-transport")
+    if is_opaque(origin) or not is_tuple_origin(origin):
+        return BrowserFlag.Off
+    if origin.scheme == "https":
+        return BrowserFlag.On
+    if origin.scheme == "http" and is_loopback_origin_host(origin.host) == BrowserFlag.On:
+        return BrowserFlag.On
+    BrowserFlag.Off
+
+fn _is_valid_cookie_name(name: text) -> bool:
+    if name == "" or _has_control_bytes(name):
+        return false
+    if name.contains(" ") or name.contains("\t") or name.contains(";") or name.contains("="):
+        return false
+    true
+
+pub fn parse_set_cookie_header(url: text, header_value: text) -> Result<CookieRecord, CookieStoreStatus>:
+    """Parse a `Set-Cookie` header value scoped to `url`'s canonical origin."""
+    val origin_key = match canonical_origin_from_url(url):
+        case Ok(k): k
+        case Err(_): return Err(CookieStoreStatus.RejectedOpaqueOrigin)
+    if _has_control_bytes(header_value):
+        return Err(CookieStoreStatus.RejectedInvalidCookie)
+    val parts = header_value.split(";")
+    if parts.len() == 0:
+        return Err(CookieStoreStatus.RejectedInvalidCookie)
+    val nv = parts[0].trim()
+    val eq = nv.index_of("=") ?? -1
+    if eq <= 0:
+        return Err(CookieStoreStatus.RejectedInvalidCookie)
+    val name = nv.slice(0, eq).trim()
+    val value = nv.slice(eq + 1, nv.byte_len()).trim()
+    if not _is_valid_cookie_name(name):
+        return Err(CookieStoreStatus.RejectedInvalidCookie)
+
+    var path = "/"
+    var http_only = BrowserFlag.Off
+    var secure = BrowserFlag.Off
+    var same_site = CookieSameSite.Lax
+    var max_age_sec: i64 = 0
+    var has_max_age = BrowserFlag.Off
+
+    var i = 1
+    while i < parts.len():
+        val attr = parts[i].trim()
+        i = i + 1
+        if attr == "":
+            continue
+        val attr_eq = attr.index_of("=") ?? -1
+        if attr_eq < 0:
+            val attr_lo = attr.to_lower()
+            if attr_lo == "httponly":
+                http_only = BrowserFlag.On
+            elif attr_lo == "secure":
+                secure = BrowserFlag.On
+        else:
+            val attr_name = attr.slice(0, attr_eq).trim().to_lower()
+            val attr_val = attr.slice(attr_eq + 1, attr.byte_len()).trim()
+            if attr_name == "path" and attr_val != "":
+                path = attr_val
+            elif attr_name == "samesite":
+                match parse_cookie_same_site(attr_val):
+                    case Some(ss): same_site = ss
+                    case None: pass_dn
+            elif attr_name == "max-age":
+                match _parse_signed_i64(attr_val):
+                    case Some(v):
+                        max_age_sec = v
+                        has_max_age = BrowserFlag.On
+                    case None:
+                        return Err(CookieStoreStatus.RejectedInvalidCookie)
+
+    if secure == BrowserFlag.On and _is_origin_transport_secure(url) == BrowserFlag.Off:
+        return Err(CookieStoreStatus.RejectedInsecureTransport)
+
+    Ok(CookieRecord(
+        origin_key: origin_key,
+        name: name,
+        value: value,
+        path: path,
+        http_only: http_only,
+        secure: secure,
+        same_site: same_site,
+        max_age_sec: max_age_sec,
+        has_max_age: has_max_age
+    ))
+
+fn _storage_entry_bytes(entry: StorageEntry) -> i64:
+    (entry.key.byte_len() + entry.value.byte_len()) as i64
+
+fn _cookie_record_bytes(cookie: CookieRecord) -> i64:
+    (cookie.name.byte_len() + cookie.value.byte_len() + cookie.path.byte_len()) as i64
+
+fn _partition_bytes(part: OriginPartition) -> i64:
+    var total: i64 = 0
+    for e in part.local_entries:
+        total = total + _storage_entry_bytes(e)
+    for e in part.session_entries:
+        total = total + _storage_entry_bytes(e)
+    for c in part.cookies:
+        total = total + _cookie_record_bytes(c)
+    total
+
+fn _get_storage_entry(entries: [StorageEntry], key: text) -> Option<text>:
+    for entry in entries:
+        if entry.key == key:
+            return Some(entry.value)
+    None
+
+fn _existing_storage_entry_bytes(entries: [StorageEntry], key: text) -> i64:
+    for entry in entries:
+        if entry.key == key:
+            return _storage_entry_bytes(entry)
+    0
+
+fn _upsert_storage_entries(entries: [StorageEntry], key: text, value: text) -> [StorageEntry]:
+    var updated: [StorageEntry] = []
+    var replaced = false
+    for entry in entries:
+        if entry.key == key:
+            updated.push(StorageEntry(key: key, value: value))
+            replaced = true
+        else:
+            updated.push(entry)
+    if not replaced:
+        updated.push(StorageEntry(key: key, value: value))
+    updated
+
+fn _remove_storage_entries(entries: [StorageEntry], key: text) -> [StorageEntry]:
+    var kept: [StorageEntry] = []
+    for entry in entries:
+        if entry.key != key:
+            kept.push(entry)
+    kept
+
+fn _existing_cookie_bytes(cookies: [CookieRecord], name: text, path: text) -> i64:
+    for c in cookies:
+        if c.name == name and c.path == path:
+            return _cookie_record_bytes(c)
+    0
+
+fn _upsert_cookie_records(cookies: [CookieRecord], next_cookie: CookieRecord) -> [CookieRecord]:
+    var updated: [CookieRecord] = []
+    var replaced = false
+    for c in cookies:
+        if c.name == next_cookie.name and c.path == next_cookie.path:
+            updated.push(next_cookie)
+            replaced = true
+        else:
+            updated.push(c)
+    if not replaced:
+        updated.push(next_cookie)
+    updated
+
+fn _remove_cookie_records(cookies: [CookieRecord], name: text, path: text) -> [CookieRecord]:
+    var kept: [CookieRecord] = []
+    for c in cookies:
+        if not (c.name == name and c.path == path):
+            kept.push(c)
+    kept
+
+@allow(primitive_api)  # Exposes per-origin byte quota configuration and measurement
+pub class OriginStorageVault:
+    partitions: [OriginPartition]
+    per_origin_quota_bytes: i64
+
+    pub static fn create() -> OriginStorageVault:
+        OriginStorageVault(
+            partitions: [],
+            per_origin_quota_bytes: DEFAULT_ORIGIN_QUOTA_BYTES
+        )
+
+    @allow(primitive_api)  # Per-origin byte quota in bytes
+    pub static fn with_quota(quota_bytes: i64) -> OriginStorageVault:
+        val clamped = if quota_bytes >= 0: quota_bytes else: 0
+        OriginStorageVault(
+            partitions: [],
+            per_origin_quota_bytes: clamped
+        )
+
+    @allow(primitive_api)  # Per-origin byte quota in bytes
+    pub fn quota_bytes() -> i64:
+        self.per_origin_quota_bytes
+
+    pub fn origin_count() -> Count:
+        Count(value: self.partitions.len() as i64)
+
+    fn _find_partition_index(origin_key: text) -> i64:
+        var i: i64 = 0
+        for part in self.partitions:
+            if part.origin_key == origin_key:
+                return i
+            i = i + 1
+        -1
+
+    me _upsert_partition(next_part: OriginPartition):
+        var updated: [OriginPartition] = []
+        var replaced = false
+        for part in self.partitions:
+            if part.origin_key == next_part.origin_key:
+                updated.push(next_part)
+                replaced = true
+            else:
+                updated.push(part)
+        if not replaced:
+            updated.push(next_part)
+        self.partitions = updated
+
+    fn _get_or_empty_partition(origin_key: text) -> OriginPartition:
+        val idx = self._find_partition_index(origin_key)
+        if idx >= 0:
+            return self.partitions[idx]
+        OriginPartition(
+            origin_key: origin_key,
+            local_entries: [],
+            session_entries: [],
+            cookies: []
+        )
+
+    pub fn origin_byte_usage(url: text) -> BrowserByteCount:
+        val origin_key = match canonical_origin_from_url(url):
+            case Ok(k): k
+            case Err(_): return BrowserByteCount(value: 0)
+        val idx = self._find_partition_index(origin_key)
+        if idx < 0:
+            return BrowserByteCount(value: 0)
+        BrowserByteCount(value: _partition_bytes(self.partitions[idx]))
+
+    fn _storage_get(url: text, key: text, area: StorageArea) -> Option<text>:
+        if key == "":
+            return None
+        val origin_key = match canonical_origin_from_url(url):
+            case Ok(k): k
+            case Err(_): return None
+        val idx = self._find_partition_index(origin_key)
+        if idx < 0:
+            return None
+        val part = self.partitions[idx]
+        match area:
+            case StorageArea.Local: _get_storage_entry(part.local_entries, key)
+            case StorageArea.Session: _get_storage_entry(part.session_entries, key)
+
+    me _storage_set(url: text, key: text, value: text, area: StorageArea) -> StorageWriteStatus:
+        if key == "" or _has_control_bytes(key):
+            return StorageWriteStatus.RejectedInvalidKey
+        val origin_key = match canonical_origin_from_url(url):
+            case Ok(k): k
+            case Err(_): return StorageWriteStatus.RejectedOpaqueOrigin
+        val part = self._get_or_empty_partition(origin_key)
+        val cur_total = _partition_bytes(part)
+        val existing_bytes = match area:
+            case StorageArea.Local: _existing_storage_entry_bytes(part.local_entries, key)
+            case StorageArea.Session: _existing_storage_entry_bytes(part.session_entries, key)
+        val new_bytes = (key.byte_len() + value.byte_len()) as i64
+        val projected = cur_total - existing_bytes + new_bytes
+        if projected > self.per_origin_quota_bytes:
+            return StorageWriteStatus.QuotaExceeded
+        val next_local = match area:
+            case StorageArea.Local: _upsert_storage_entries(part.local_entries, key, value)
+            case StorageArea.Session: part.local_entries
+        val next_session = match area:
+            case StorageArea.Local: part.session_entries
+            case StorageArea.Session: _upsert_storage_entries(part.session_entries, key, value)
+        self._upsert_partition(OriginPartition(
+            origin_key: origin_key,
+            local_entries: next_local,
+            session_entries: next_session,
+            cookies: part.cookies
+        ))
+        StorageWriteStatus.Stored
+
+    me _storage_remove(url: text, key: text, area: StorageArea) -> BrowserFlag:
+        if key == "":
+            return BrowserFlag.Off
+        val origin_key = match canonical_origin_from_url(url):
+            case Ok(k): k
+            case Err(_): return BrowserFlag.Off
+        val idx = self._find_partition_index(origin_key)
+        if idx < 0:
+            return BrowserFlag.Off
+        val part = self.partitions[idx]
+        val existed = match area:
+            case StorageArea.Local: _get_storage_entry(part.local_entries, key).is_some()
+            case StorageArea.Session: _get_storage_entry(part.session_entries, key).is_some()
+        if not existed:
+            return BrowserFlag.Off
+        val next_local = match area:
+            case StorageArea.Local: _remove_storage_entries(part.local_entries, key)
+            case StorageArea.Session: part.local_entries
+        val next_session = match area:
+            case StorageArea.Local: part.session_entries
+            case StorageArea.Session: _remove_storage_entries(part.session_entries, key)
+        self._upsert_partition(OriginPartition(
+            origin_key: origin_key,
+            local_entries: next_local,
+            session_entries: next_session,
+            cookies: part.cookies
+        ))
+        BrowserFlag.On
+
+    me _storage_clear(url: text, area: StorageArea) -> Count:
+        val origin_key = match canonical_origin_from_url(url):
+            case Ok(k): k
+            case Err(_): return Count(value: 0)
+        val idx = self._find_partition_index(origin_key)
+        if idx < 0:
+            return Count(value: 0)
+        val part = self.partitions[idx]
+        val cleared = match area:
+            case StorageArea.Local: part.local_entries.len() as i64
+            case StorageArea.Session: part.session_entries.len() as i64
+        val next_local = match area:
+            case StorageArea.Local: []
+            case StorageArea.Session: part.local_entries
+        val next_session = match area:
+            case StorageArea.Local: part.session_entries
+            case StorageArea.Session: []
+        self._upsert_partition(OriginPartition(
+            origin_key: origin_key,
+            local_entries: next_local,
+            session_entries: next_session,
+            cookies: part.cookies
+        ))
+        Count(value: cleared)
+
+    pub fn local_get(url: text, key: text) -> Option<text>:
+        self._storage_get(url, key, StorageArea.Local)
+
+    pub me local_set(url: text, key: text, value: text) -> StorageWriteStatus:
+        self._storage_set(url, key, value, StorageArea.Local)
+
+    pub me local_remove(url: text, key: text) -> BrowserFlag:
+        self._storage_remove(url, key, StorageArea.Local)
+
+    pub me local_clear(url: text) -> Count:
+        self._storage_clear(url, StorageArea.Local)
+
+    pub fn session_get(url: text, key: text) -> Option<text>:
+        self._storage_get(url, key, StorageArea.Session)
+
+    pub me session_set(url: text, key: text, value: text) -> StorageWriteStatus:
+        self._storage_set(url, key, value, StorageArea.Session)
+
+    pub me session_remove(url: text, key: text) -> BrowserFlag:
+        self._storage_remove(url, key, StorageArea.Session)
+
+    pub me session_clear(url: text) -> Count:
+        self._storage_clear(url, StorageArea.Session)
+
+    pub me set_cookie_header(url: text, set_cookie_header_value: text) -> CookieStoreStatus:
+        """Parse and store an HTTP `Set-Cookie` header scoped to `url`'s canonical origin."""
+        val record = match parse_set_cookie_header(url, set_cookie_header_value):
+            case Ok(r): r
+            case Err(status): return status
+        self.set_cookie(url, record)
+
+    pub me set_cookie(url: text, record: CookieRecord) -> CookieStoreStatus:
+        """Store or delete a cookie record inside `url`'s canonical origin partition."""
+        val origin_key = match canonical_origin_from_url(url):
+            case Ok(k): k
+            case Err(_): return CookieStoreStatus.RejectedOpaqueOrigin
+        if not _is_valid_cookie_name(record.name) or _has_control_bytes(record.value) or _has_control_bytes(record.path):
+            return CookieStoreStatus.RejectedInvalidCookie
+        if record.secure == BrowserFlag.On and _is_origin_transport_secure(url) == BrowserFlag.Off:
+            return CookieStoreStatus.RejectedInsecureTransport
+
+        val part = self._get_or_empty_partition(origin_key)
+        if record.has_max_age == BrowserFlag.On and record.max_age_sec <= 0:
+            val trimmed_cookies = _remove_cookie_records(part.cookies, record.name, record.path)
+            self._upsert_partition(OriginPartition(
+                origin_key: origin_key,
+                local_entries: part.local_entries,
+                session_entries: part.session_entries,
+                cookies: trimmed_cookies
+            ))
+            return CookieStoreStatus.Deleted
+
+        val clean_record = CookieRecord(
+            origin_key: origin_key,
+            name: record.name,
+            value: record.value,
+            path: if record.path == "": "/" else: record.path,
+            http_only: record.http_only,
+            secure: record.secure,
+            same_site: record.same_site,
+            max_age_sec: record.max_age_sec,
+            has_max_age: record.has_max_age
+        )
+        val cur_total = _partition_bytes(part)
+        val existing_bytes = _existing_cookie_bytes(part.cookies, clean_record.name, clean_record.path)
+        val projected = cur_total - existing_bytes + _cookie_record_bytes(clean_record)
+        if projected > self.per_origin_quota_bytes:
+            return CookieStoreStatus.QuotaExceeded
+
+        val next_cookies = _upsert_cookie_records(part.cookies, clean_record)
+        self._upsert_partition(OriginPartition(
+            origin_key: origin_key,
+            local_entries: part.local_entries,
+            session_entries: part.session_entries,
+            cookies: next_cookies
+        ))
+        CookieStoreStatus.Stored
+
+    fn _cookies_formatted(url: text, include_http_only: BrowserFlag) -> text:
+        val origin_key = match canonical_origin_from_url(url):
+            case Ok(k): k
+            case Err(_): return ""
+        val idx = self._find_partition_index(origin_key)
+        if idx < 0:
+            return ""
+        val secure_transport = _is_origin_transport_secure(url) == BrowserFlag.On
+        val part = self.partitions[idx]
+        var pairs: [text] = []
+        for c in part.cookies:
+            if c.secure == BrowserFlag.On and not secure_transport:
+                continue
+            if include_http_only == BrowserFlag.Off and c.http_only == BrowserFlag.On:
+                continue
+            pairs.push("{c.name}={c.value}")
+        pairs.join("; ")
+
+    pub fn cookies_for_http_request(url: text) -> text:
+        """Return `Cookie` header pairs for HTTP transport (includes HttpOnly cookies)."""
+        self._cookies_formatted(url, BrowserFlag.On)
+
+    pub fn cookies_for_document_script(url: text) -> text:
+        """Return `document.cookie` pairs for page script (excludes HttpOnly cookies)."""
+        self._cookies_formatted(url, BrowserFlag.Off)
+
+    pub me reset_signed_out_profile() -> Count:
+        """Clear all origins' localStorage, sessionStorage, and cookies for a clean signed-out profile."""
+        val cleared = self.partitions.len() as i64
+        self.partitions = []
+        Count(value: cleared)
+
+    pub fn export_sdn() -> text:
+        """Serialize the vault as canonical SDN."""
+        var origin_rows: [SdnValue] = []
+        for part in self.partitions:
+            var local_rows: [SdnValue] = []
+            for e in part.local_entries:
+                var ed: Dict<text, SdnValue> = {}
+                ed["key"] = SdnValue.String(e.key)
+                ed["value"] = SdnValue.String(e.value)
+                local_rows.push(SdnValue.Dict(ed))
+
+            var session_rows: [SdnValue] = []
+            for e in part.session_entries:
+                var ed: Dict<text, SdnValue> = {}
+                ed["key"] = SdnValue.String(e.key)
+                ed["value"] = SdnValue.String(e.value)
+                session_rows.push(SdnValue.Dict(ed))
+
+            var cookie_rows: [SdnValue] = []
+            for c in part.cookies:
+                var cd: Dict<text, SdnValue> = {}
+                cd["name"] = SdnValue.String(c.name)
+                cd["value"] = SdnValue.String(c.value)
+                cd["path"] = SdnValue.String(c.path)
+                cd["http_only"] = SdnValue.Bool(c.http_only == BrowserFlag.On)
+                cd["secure"] = SdnValue.Bool(c.secure == BrowserFlag.On)
+                cd["same_site"] = SdnValue.String(cookie_same_site_label(c.same_site))
+                cd["max_age_sec"] = SdnValue.Int(c.max_age_sec)
+                cd["has_max_age"] = SdnValue.Bool(c.has_max_age == BrowserFlag.On)
+                cookie_rows.push(SdnValue.Dict(cd))
+
+            var pd: Dict<text, SdnValue> = {}
+            pd["origin"] = SdnValue.String(part.origin_key)
+            pd["local_storage"] = SdnValue.Array(local_rows)
+            pd["session_storage"] = SdnValue.Array(session_rows)
+            pd["cookies"] = SdnValue.Array(cookie_rows)
+            origin_rows.push(SdnValue.Dict(pd))
+
+        var root: Dict<text, SdnValue> = {}
+        root["schema"] = SdnValue.String(BROWSER_ORIGIN_STORAGE_SCHEMA)
+        root["version"] = SdnValue.Int(BROWSER_ORIGIN_STORAGE_SCHEMA_VERSION)
+        root["quota_bytes"] = SdnValue.Int(self.per_origin_quota_bytes)
+        root["origins"] = SdnValue.Array(origin_rows)
+        sdn_encode_canonical(SdnValue.Dict(root)) + "\n"
+
+    pub static fn import_sdn(source: text) -> Result<OriginStorageVault, text>:
+        """Decode and validate SDN into a fresh OriginStorageVault (fail-closed)."""
+        if source.trim() == "":
+            return Err("corrupt origin storage SDN: empty input")
+        val parsed = match sdn_parse(source):
+            case Ok(v): v
+            case Err(reason): return Err("corrupt origin storage SDN: parse error: {reason}")
+        if not parsed.is_dict():
+            return Err("corrupt origin storage SDN: root must be a dict")
+        val schema_val = parsed.get("schema")
+        if schema_val.is_none():
+            return Err("corrupt origin storage SDN: missing schema")
+        val schema_str = schema_val.unwrap().as_str()
+        if schema_str.is_none() or schema_str.unwrap() != BROWSER_ORIGIN_STORAGE_SCHEMA:
+            return Err("corrupt origin storage SDN: unexpected schema")
+        val ver_val = parsed.get("version")
+        if ver_val.is_none():
+            return Err("corrupt origin storage SDN: missing version")
+        val ver_num = ver_val.unwrap().as_i64()
+        if ver_num.is_none() or ver_num.unwrap() != BROWSER_ORIGIN_STORAGE_SCHEMA_VERSION:
+            return Err("corrupt origin storage SDN: unsupported version")
+        val quota_val = parsed.get("quota_bytes")
+        if quota_val.is_none():
+            return Err("corrupt origin storage SDN: missing quota_bytes")
+        val quota_num = quota_val.unwrap().as_i64()
+        if quota_num.is_none() or quota_num.unwrap() < 0:
+            return Err("corrupt origin storage SDN: invalid quota_bytes")
+        val origins_val = parsed.get("origins")
+        if origins_val.is_none():
+            return Err("corrupt origin storage SDN: missing origins")
+        val origins_arr = origins_val.unwrap().as_array()
+        if origins_arr.is_none():
+            return Err("corrupt origin storage SDN: origins must be an array")
+
+        var vault = OriginStorageVault.with_quota(quota_num.unwrap())
+        for item in origins_arr.unwrap():
+            if not item.is_dict():
+                return Err("corrupt origin storage SDN: origin entry must be a dict")
+            val origin_val = item.get("origin")
+            if origin_val.is_none():
+                return Err("corrupt origin storage SDN: missing origin key")
+            val origin_str = origin_val.unwrap().as_str()
+            if origin_str.is_none():
+                return Err("corrupt origin storage SDN: origin must be string")
+            val canonical_origin = match canonical_origin_from_url(origin_str.unwrap()):
+                case Ok(k): k
+                case Err(err): return Err("corrupt origin storage SDN: invalid origin: {err}")
+
+            val local_val = item.get("local_storage")
+            if local_val.is_none() or local_val.unwrap().as_array().is_none():
+                return Err("corrupt origin storage SDN: invalid local_storage array")
+            for entry_v in local_val.unwrap().as_array().unwrap():
+                val kv = _decode_storage_kv(entry_v)?
+                match vault.local_set(canonical_origin, kv.key, kv.value):
+                    case StorageWriteStatus.Stored: pass_dn
+                    case _: return Err("corrupt origin storage SDN: failed importing localStorage entry")
+
+            val session_val = item.get("session_storage")
+            if session_val.is_none() or session_val.unwrap().as_array().is_none():
+                return Err("corrupt origin storage SDN: invalid session_storage array")
+            for entry_v in session_val.unwrap().as_array().unwrap():
+                val kv = _decode_storage_kv(entry_v)?
+                match vault.session_set(canonical_origin, kv.key, kv.value):
+                    case StorageWriteStatus.Stored: pass_dn
+                    case _: return Err("corrupt origin storage SDN: failed importing sessionStorage entry")
+
+            val cookies_val = item.get("cookies")
+            if cookies_val.is_none() or cookies_val.unwrap().as_array().is_none():
+                return Err("corrupt origin storage SDN: invalid cookies array")
+            for cookie_v in cookies_val.unwrap().as_array().unwrap():
+                val rec = _decode_cookie_record(canonical_origin, cookie_v)?
+                match vault.set_cookie(canonical_origin, rec):
+                    case CookieStoreStatus.Stored: pass_dn
+                    case CookieStoreStatus.Deleted: pass_dn
+                    case _: return Err("corrupt origin storage SDN: failed importing cookie")
+
+        Ok(vault)
+
+    pub me load_sdn(source: text) -> Result<Count, text>:
+        """Replace vault contents from SDN source."""
+        val imported = OriginStorageVault.import_sdn(source)?
+        self.partitions = imported.partitions
+        self.per_origin_quota_bytes = imported.per_origin_quota_bytes
+        Ok(Count(value: self.partitions.len() as i64))
+
+fn _decode_storage_kv(entry_v: SdnValue) -> Result<StorageEntry, text>:
+    if not entry_v.is_dict():
+        return Err("corrupt origin storage SDN: storage entry must be a dict")
+    val k_v = entry_v.get("key")
+    val v_v = entry_v.get("value")
+    if k_v.is_none() or v_v.is_none():
+        return Err("corrupt origin storage SDN: storage entry missing key/value")
+    val k_str = k_v.unwrap().as_str()
+    val v_str = v_v.unwrap().as_str()
+    if k_str.is_none() or v_str.is_none():
+        return Err("corrupt origin storage SDN: storage key/value must be strings")
+    Ok(StorageEntry(key: k_str.unwrap(), value: v_str.unwrap()))
+
+fn _decode_cookie_record(origin_key: text, cookie_v: SdnValue) -> Result<CookieRecord, text>:
+    if not cookie_v.is_dict():
+        return Err("corrupt origin storage SDN: cookie entry must be a dict")
+    val name_v = cookie_v.get("name")
+    val val_v = cookie_v.get("value")
+    val path_v = cookie_v.get("path")
+    val http_v = cookie_v.get("http_only")
+    val sec_v = cookie_v.get("secure")
+    val ss_v = cookie_v.get("same_site")
+    val max_age_v = cookie_v.get("max_age_sec")
+    val has_max_v = cookie_v.get("has_max_age")
+    if (name_v.is_none() or val_v.is_none() or path_v.is_none() or
+            http_v.is_none() or sec_v.is_none() or ss_v.is_none() or
+            max_age_v.is_none() or has_max_v.is_none()):
+        return Err("corrupt origin storage SDN: cookie missing required field")
+    val name_s = name_v.unwrap().as_str()
+    val val_s = val_v.unwrap().as_str()
+    val path_s = path_v.unwrap().as_str()
+    val http_b = http_v.unwrap().as_bool()
+    val sec_b = sec_v.unwrap().as_bool()
+    val ss_s = ss_v.unwrap().as_str()
+    val max_age_i = max_age_v.unwrap().as_i64()
+    val has_max_b = has_max_v.unwrap().as_bool()
+    if (name_s.is_none() or val_s.is_none() or path_s.is_none() or
+            http_b.is_none() or sec_b.is_none() or ss_s.is_none() or
+            max_age_i.is_none() or has_max_b.is_none()):
+        return Err("corrupt origin storage SDN: invalid cookie field type")
+    val ss = match parse_cookie_same_site(ss_s.unwrap()):
+        case Some(parsed): parsed
+        case None: return Err("corrupt origin storage SDN: invalid cookie same_site")
+    Ok(CookieRecord(
+        origin_key: origin_key,
+        name: name_s.unwrap(),
+        value: val_s.unwrap(),
+        path: path_s.unwrap(),
+        http_only: if http_b.unwrap(): BrowserFlag.On else: BrowserFlag.Off,
+        secure: if sec_b.unwrap(): BrowserFlag.On else: BrowserFlag.Off,
+        same_site: ss,
+        max_age_sec: max_age_i.unwrap(),
+        has_max_age: if has_max_b.unwrap(): BrowserFlag.On else: BrowserFlag.Off
+    ))

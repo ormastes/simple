@@ -1,0 +1,83 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.spec.*
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBinaryDigest, TestDefinitionDigest}
+use std.common.traceability.run_plan.{TracePlannedCase, TraceRunPlan, TraceCaseEventFile, reconcile_trace_case_events}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+
+fn worker_file(path: text, digest: text) -> TraceCaseEventFile:
+    var facts = TraceCaseFacts()
+    if digest != "":
+        facts = TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: digest)))
+    TraceCaseEventFile(test_path: path, events: [
+        TraceCaseEvent(case_name: "work", phase: "started", outcome: "not_finished", facts: Some(facts)),
+        TraceCaseEvent(case_name: "work", phase: "finished", outcome: "passed", facts: Some(facts))])
+
+fn worker_run(identity: text, first: text, second: text) -> Result<bool, text>:
+    val plan = TraceRunPlan(run_id: "run", subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: identity, cases: [
+        TracePlannedCase(case_id: "a", test_path: "a.spl", case_name: "work", test_definition_id: "one", lane_id: "lane"),
+        TracePlannedCase(case_id: "b", test_path: "b.spl", case_name: "work", test_definition_id: "two", lane_id: "lane")])
+    val completion = reconcile_trace_case_events(plan, [worker_file("a.spl", first), worker_file("b.spl", second)])?
+    Ok(completion.complete == TraceCompletenessV1.Complete)
+
+describe "Planned worker executable identity":
+    val expected = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    val identity = "worker-sha256:" + expected
+
+    it "rejects internally consistent events from a different worker":
+        expect(worker_run(identity, expected, other).is_err()).to_equal(true)
+        expect(worker_run(identity, other, other).is_err()).to_equal(true)
+
+    it "rejects absent worker facts even when both files omit them":
+        expect(worker_run(identity, "", expected).is_err()).to_equal(true)
+        expect(worker_run(identity, "", "").is_err()).to_equal(true)
+
+    it "rejects malformed reserved identities":
+        expect(worker_run("worker-sha256:", "", "").is_err()).to_equal(true)
+        expect(worker_run(identity + "a", expected, expected).is_err()).to_equal(true)
+        expect(worker_run("worker-sha256:" + expected.to_upper(), expected, expected).is_err()).to_equal(true)
+
+    it "accepts matching facts across files and preserves opaque legacy plans":
+        expect(worker_run(identity, expected, expected).unwrap()).to_equal(true)
+        expect(worker_run("binary:legacy", "", "").unwrap()).to_equal(true)
+
+fn source_pair(name: text, digest: text) -> [TraceCaseEvent]:
+    var facts = TraceCaseFacts()
+    if digest != "":
+        facts = TraceCaseFacts(definition_digest: Some(TestDefinitionDigest(value: digest)))
+    [TraceCaseEvent(case_name: name, phase: "started", outcome: "not_finished", facts: Some(facts)),
+     TraceCaseEvent(case_name: name, phase: "finished", outcome: "passed", facts: Some(facts))]
+
+fn same_file_completion(first: text, second: text) -> Result<bool, text>:
+    val plan = TraceRunPlan(run_id: "run", subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: "legacy", cases: [
+        TracePlannedCase(case_id: "a", test_path: "one.spl", case_name: "left", test_definition_id: "one", lane_id: "lane"),
+        TracePlannedCase(case_id: "b", test_path: "one.spl", case_name: "right", test_definition_id: "two", lane_id: "lane")])
+    val left = source_pair("left", first)
+    val right = source_pair("right", second)
+    val file = TraceCaseEventFile(test_path: "one.spl", events: [left[0], right[0], right[1], left[1]])
+    val completion = reconcile_trace_case_events(plan, [file])?
+    Ok(completion.complete == TraceCompletenessV1.Complete)
+
+describe "Source identity across interleaved cases in one file":
+    val one = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val two = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    it "rejects individually consistent pairs from different source bytes":
+        expect(same_file_completion(one, two).is_err()).to_equal(true)
+
+    it "rejects partial definition coverage in either order":
+        expect(same_file_completion(one, "").is_err()).to_equal(true)
+        expect(same_file_completion("", one).is_err()).to_equal(true)
+
+    it "accepts matching source digests and uniformly absent legacy facts":
+        expect(same_file_completion(one, one).unwrap()).to_equal(true)
+        expect(same_file_completion("", "").unwrap()).to_equal(true)
+
+    it "allows different source bytes in separate files":
+        val plan = TraceRunPlan(run_id: "run", subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: "legacy", cases: [
+            TracePlannedCase(case_id: "a", test_path: "a.spl", case_name: "a", test_definition_id: "one", lane_id: "lane"),
+            TracePlannedCase(case_id: "b", test_path: "b.spl", case_name: "b", test_definition_id: "two", lane_id: "lane")])
+        val files = [TraceCaseEventFile(test_path: "a.spl", events: source_pair("a", one)),
+                     TraceCaseEventFile(test_path: "b.spl", events: source_pair("b", two))]
+        val completion = reconcile_trace_case_events(plan, files).unwrap()
+        expect(completion.complete).to_equal(TraceCompletenessV1.Complete)

@@ -1,0 +1,56 @@
+# Regression spec for the P2 retention/subject follow-ups in
+# doc/08_tracking/bug/container_retention_subject_followups_2026-11-16.md:
+#   1. native-retired workspace subject never reverts to cleanup on error
+#   2. CPU vs workspace type mismatch returns before any cleanup transition
+#   3. stats parse failures do not move a live ready subject to cleanup
+#   4. attach gate subject_primary_effect_v3 requires state.primary_observed
+use std.spec.{describe, it, expect, step}
+use std.io.{file_read_text}
+
+val SUBJECT_PATH = "src/lib/nogc_sync_mut/io/linux_fresh_workload_subject_v2.spl"
+
+fn subject_fn_body_v2(source: text, name: text) -> text:
+    val parts = source.split("fn " + name + "(")
+    if parts.len() < 2: return ""
+    parts[1].split("\nfn ")[0]
+
+describe "LinuxFreshWorkloadSubjectV2 retention/subject follow-up guards":
+    it "never reverts an irreversible native-retired phase back to cleanup":
+        val source = file_read_text(SUBJECT_PATH)
+        val ws = subject_fn_body_v2(source, "subject_workspace_current_v3")
+        expect(ws.contains("loaded.unwrap().phase == \"ready\"")).to_equal(true)
+        expect(ws.contains("phase != \"closed\"")).to_equal(false)
+        val helper = subject_fn_body_v2(source, "subject_mark_cleanup_if_ready_v2")
+        expect(helper.contains("loaded.unwrap().phase == \"ready\"")).to_equal(true)
+        expect(helper.contains("phase != \"closed\"")).to_equal(false)
+
+    it "returns subject-type mismatches before any cleanup transition on CPU, workspace, and stats paths":
+        val source = file_read_text(SUBJECT_PATH)
+        val cpu = subject_fn_body_v2(source, "subject_current_v2")
+        expect(cpu.index_of("if initial.workspace.is_some(): return Err(\"fresh-workload-subject-request-changed\")") > 0).to_equal(true)
+        expect(cpu.index_of("if initial.workspace.is_some():") < cpu.index_of("subject_mark_cleanup_if_ready_v2(")).to_equal(true)
+        val ws = subject_fn_body_v2(source, "subject_workspace_current_v3")
+        expect(ws.index_of("if initial.workspace.is_none(): return Err(\"fresh-workspace-subject-request-changed\")") > 0).to_equal(true)
+        expect(ws.index_of("if initial.workspace.is_none():") < ws.index_of("phase = \"cleanup\"")).to_equal(true)
+        val stats = subject_fn_body_v2(source, "subject_stats_v1")
+        expect(stats.index_of("if workspace.is_some() and initial.workspace.is_none():") > 0).to_equal(true)
+        expect(stats.index_of("if workspace.is_none() and initial.workspace.is_some():") > 0).to_equal(true)
+        expect(stats.index_of("if workspace.is_none() and initial.workspace.is_some():") < stats.index_of("subject_mark_cleanup_if_ready_v2(")).to_equal(true)
+
+    it "keeps cleanup transition for custody/identity errors only, never stats parse errors":
+        val source = file_read_text(SUBJECT_PATH)
+        val stats = subject_fn_body_v2(source, "subject_stats_v1")
+        expect(stats.contains("linux_cgroup_stats_counters_parse_v1(cpu_res.unwrap(), memory_res.unwrap(), pids_res.unwrap(), io_res.unwrap())?")).to_equal(true)
+        expect(stats.contains("before_res.is_err()")).to_equal(true)
+        expect(stats.contains("after_res.is_err()")).to_equal(true)
+
+    it "requires state.primary_observed on the attach gate while allowing primary observation itself":
+        val source = file_read_text(SUBJECT_PATH)
+        val guard = subject_fn_body_v2(source, "subject_primary_effect_v3")
+        expect(guard.contains("require_observed: bool = true")).to_equal(true)
+        expect(guard.contains("if require_observed and not state.primary_observed:")).to_equal(true)
+        expect(guard.contains("fresh-workspace-primary-observation-required")).to_equal(true)
+        val observe = subject_fn_body_v2(source, "subject_primary_body_v3")
+        expect(observe.contains("subject_primary_effect_v3(slot, generation, command, false)?")).to_equal(true)
+        val method = source.split("pub fn validate_workspace_primary_effect_v3(")[1].split("\n    pub fn ")[0]
+        expect(method.contains("subject_primary_effect_v3(self.slot, self.generation, command)")).to_equal(true)

@@ -1,0 +1,499 @@
+# Shared `pack_generation_id` pin, verification, and lease retirement over
+# `phase_cell_*_v1` (`node_lifecycle_contracts.spl`) and `ProviderPinLeaseV1`
+# (`frozen_provider_table_v1.spl`), backed by `pack_manifest.sdn` (`libver`).
+#
+# Used across all 6 tooling consumers (`simple`, `simple_lsp_mcp_server`,
+# `simple_mcp_server`, `simple-orchestrator`, `buildrunner`, and workers) so
+# generation pinning never duplicates a second readiness or lease state machine.
+
+use compiler.common.data.node_lifecycle_contracts.{
+    PhaseCellTableV1, PhaseAwaitOutcomeV1,
+    phase_cell_table_new_v1, phase_cell_declare_v1, phase_cell_publish_v1,
+    phase_cell_fail_v1, phase_cell_await_v1, phase_cell_retire_v1,
+    phase_cell_key_v1
+}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_CONST, ProviderDeclInputV1, ProviderPinLeaseV1, FrozenProviderStoreV1,
+    frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
+    frozen_provider_seal_v1, frozen_provider_store_new_v1,
+    frozen_provider_publish_v1, frozen_provider_pin_v1,
+    frozen_provider_retire_pin_v1, frozen_provider_pin_count_v1,
+    frozen_provider_evict_unpinned_v1
+}
+use compiler.driver.libver.cache.{libver_parse_pack_manifest_opt_v1}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.env_ops.{env_get}
+use app.io.file_ops.{file_exists, file_read_regular_no_follow_bounded}
+
+pub const PACK_GENERATION_ENV_V1: text = "SIMPLE_PACK_GENERATION_ID"
+pub const PACK_MANIFEST_ENV_V1: text = "SIMPLE_PACK_MANIFEST"
+pub const PACK_GENERATION_CELL_PHASE_V1: text = "pack_gen"
+pub const PACK_GENERATION_PROVIDER_ID_V1: text = "carbon_pack_manifest"
+pub const PACK_GENERATION_MISMATCH_CODE_V1: text = "PACK_GENERATION_MISMATCH"
+pub const PACK_GENERATION_MAX_MANIFEST_BYTES_V1: i64 = 1048576
+
+pub enum PackGenerationPinStatusV1:
+    Pinned
+    Unpinned
+    Unset
+    GenerationMismatch
+    ManifestMissing
+    ManifestMalformed
+    CellFailed
+
+impl PackGenerationPinStatusV1:
+    pub fn name() -> text:
+        match self:
+            case PackGenerationPinStatusV1.Pinned: "Pinned"
+            case PackGenerationPinStatusV1.Unpinned: "Unpinned"
+            case PackGenerationPinStatusV1.Unset: "Unset"
+            case PackGenerationPinStatusV1.GenerationMismatch: "GenerationMismatch"
+            case PackGenerationPinStatusV1.ManifestMissing: "ManifestMissing"
+            case PackGenerationPinStatusV1.ManifestMalformed: "ManifestMalformed"
+            case PackGenerationPinStatusV1.CellFailed: "CellFailed"
+
+pub struct PackGenerationSeqV1:
+    value: i64
+
+pub struct PackGenerationPinCountV1:
+    value: i64
+
+pub enum PackGenerationOutcomeV1:
+    Ok
+    Err
+
+pub enum PackGenerationRetireV1:
+    RetireCell
+    KeepCell
+
+pub struct PackGenerationRegistryV1:
+    tool_name: text
+    process_instance_id: text
+    cells: PhaseCellTableV1
+    store: FrozenProviderStoreV1
+    generation_seq: Dict<text, i64>
+    next_seq: PackGenerationSeqV1
+    active_generation_id: text
+    active_lease: Option<ProviderPinLeaseV1>
+    retired_generations: [text]
+
+pub struct PackGenerationPinResultV1:
+    outcome: PackGenerationOutcomeV1
+    status: PackGenerationPinStatusV1
+    pinned_generation_id: text
+    presented_generation_id: text
+    diagnostic: text
+    registry: PackGenerationRegistryV1
+    lease: Option<ProviderPinLeaseV1>
+
+fn _clone_texts_v1(items: [text]) -> [text]:
+    var out: [text] = []
+    for item in items:
+        out.push(item)
+    out
+
+fn _clone_gen_seq_v1(src: Dict<text, i64>) -> Dict<text, i64>:
+    var out: Dict<text, i64> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _with_registry_state_v1(
+    reg: PackGenerationRegistryV1,
+    cells: PhaseCellTableV1,
+    store: FrozenProviderStoreV1,
+    generation_seq: Dict<text, i64>,
+    next_seq: PackGenerationSeqV1,
+    active_generation_id: text,
+    active_lease: Option<ProviderPinLeaseV1>,
+    retired_generations: [text]
+) -> PackGenerationRegistryV1:
+    PackGenerationRegistryV1(
+        tool_name: reg.tool_name,
+        process_instance_id: reg.process_instance_id,
+        cells: cells,
+        store: store,
+        generation_seq: generation_seq,
+        next_seq: next_seq,
+        active_generation_id: active_generation_id,
+        active_lease: active_lease,
+        retired_generations: _clone_texts_v1(retired_generations)
+    )
+
+fn _pin_result_v1(
+    ok: bool,
+    status: PackGenerationPinStatusV1,
+    pinned_id: text,
+    presented_id: text,
+    diagnostic: text,
+    reg: PackGenerationRegistryV1,
+    lease: Option<ProviderPinLeaseV1>
+) -> PackGenerationPinResultV1:
+    val outcome = if ok: PackGenerationOutcomeV1.Ok else: PackGenerationOutcomeV1.Err
+    PackGenerationPinResultV1(
+        outcome: outcome,
+        status: status,
+        pinned_generation_id: pinned_id,
+        presented_generation_id: presented_id,
+        diagnostic: diagnostic,
+        registry: reg,
+        lease: lease
+    )
+
+pub fn pack_generation_registry_new_v1(tool_name: text, process_instance_id: text) -> PackGenerationRegistryV1:
+    val tname = if tool_name.trim() == "": "simple-tool" else: tool_name.trim()
+    val pid = if process_instance_id.trim() == "": tname + "-instance" else: process_instance_id.trim()
+    PackGenerationRegistryV1(
+        tool_name: tname,
+        process_instance_id: pid,
+        cells: phase_cell_table_new_v1(),
+        store: frozen_provider_store_new_v1(4194304, 64, pid, ""),
+        generation_seq: {},
+        next_seq: PackGenerationSeqV1(value: 1),
+        active_generation_id: "",
+        active_lease: None,
+        retired_generations: []
+    )
+
+pub fn pack_generation_active_id_v1(reg: PackGenerationRegistryV1) -> text:
+    reg.active_generation_id
+
+pub fn pack_generation_active_pin_count_v1(reg: PackGenerationRegistryV1) -> PackGenerationPinCountV1:
+    if reg.active_generation_id == "":
+        return PackGenerationPinCountV1(value: 0)
+    if not reg.generation_seq.contains_key(reg.active_generation_id):
+        return PackGenerationPinCountV1(value: 0)
+    val seq = reg.generation_seq[reg.active_generation_id]
+    PackGenerationPinCountV1(value: frozen_provider_pin_count_v1(reg.store, PACK_GENERATION_PROVIDER_ID_V1, seq))
+
+pub fn pack_generation_pin_id_v1(
+    reg: PackGenerationRegistryV1,
+    generation_id: text,
+    consumer_id: text
+) -> PackGenerationPinResultV1:
+    val gen = generation_id.trim()
+    if gen == "":
+        return _pin_result_v1(
+            false,
+            PackGenerationPinStatusV1.CellFailed,
+            reg.active_generation_id,
+            "",
+            "{PACK_GENERATION_MISMATCH_CODE_V1}: tool={reg.tool_name} empty generation_id",
+            reg,
+            None
+        )
+    if reg.active_generation_id != "":
+        if reg.active_generation_id != gen:
+            return _pin_result_v1(
+                false,
+                PackGenerationPinStatusV1.GenerationMismatch,
+                reg.active_generation_id,
+                gen,
+                "{PACK_GENERATION_MISMATCH_CODE_V1}: tool={reg.tool_name} pinned={reg.active_generation_id} presented={gen}",
+                reg,
+                None
+            )
+        val key = phase_cell_key_v1(PACK_GENERATION_CELL_PHASE_V1, gen)
+        val cid = if consumer_id.trim() == "": reg.tool_name else: consumer_id.trim()
+        match phase_cell_await_v1(reg.cells, cid, key):
+            case Ok(res):
+                val next_cells = res.0
+                val outcome = res.1
+                match outcome:
+                    case PhaseAwaitOutcomeV1.Ready(_):
+                        val next_reg = _with_registry_state_v1(
+                            reg, next_cells, reg.store, reg.generation_seq,
+                            reg.next_seq, reg.active_generation_id, reg.active_lease,
+                            reg.retired_generations)
+                        return _pin_result_v1(
+                            true, PackGenerationPinStatusV1.Pinned,
+                            gen, gen, "", next_reg, reg.active_lease)
+                    case PhaseAwaitOutcomeV1.ProducerFailed(reason):
+                        return _pin_result_v1(
+                            false, PackGenerationPinStatusV1.CellFailed,
+                            reg.active_generation_id, gen, reason, reg, None)
+                    case PhaseAwaitOutcomeV1.Waiting:
+                        return _pin_result_v1(
+                            false, PackGenerationPinStatusV1.CellFailed,
+                            reg.active_generation_id, gen, "pack generation cell is not settled", reg, None)
+            case Err(err):
+                return _pin_result_v1(
+                    false, PackGenerationPinStatusV1.CellFailed,
+                    reg.active_generation_id, gen, err, reg, None)
+
+    var cells = reg.cells
+    val key = phase_cell_key_v1(PACK_GENERATION_CELL_PHASE_V1, gen)
+    if not cells.cells.contains_key(key):
+        match phase_cell_declare_v1(cells, PACK_GENERATION_CELL_PHASE_V1, gen):
+            case Ok(c1): cells = c1
+            case Err(err):
+                return _pin_result_v1(
+                    false, PackGenerationPinStatusV1.CellFailed,
+                    reg.active_generation_id, gen, err, reg, None)
+        match phase_cell_publish_v1(cells, key, gen):
+            case Ok(pub_res): cells = pub_res.0
+            case Err(err):
+                return _pin_result_v1(
+                    false, PackGenerationPinStatusV1.CellFailed,
+                    reg.active_generation_id, gen, err, reg, None)
+
+    val cid = if consumer_id.trim() == "": reg.tool_name else: consumer_id.trim()
+    match phase_cell_await_v1(cells, cid, key):
+        case Ok(aw_res):
+            cells = aw_res.0
+            match aw_res.1:
+                case PhaseAwaitOutcomeV1.Ready(_): ()
+                case PhaseAwaitOutcomeV1.ProducerFailed(reason):
+                    return _pin_result_v1(
+                        false, PackGenerationPinStatusV1.CellFailed,
+                        reg.active_generation_id, gen, reason, reg, None)
+                case PhaseAwaitOutcomeV1.Waiting:
+                    return _pin_result_v1(
+                        false, PackGenerationPinStatusV1.CellFailed,
+                        reg.active_generation_id, gen, "pack generation cell still waiting", reg, None)
+        case Err(err):
+            return _pin_result_v1(
+                false, PackGenerationPinStatusV1.CellFailed,
+                reg.active_generation_id, gen, err, reg, None)
+
+    val prior_seq_exists = reg.generation_seq.contains_key(gen)
+    val seq = if prior_seq_exists: reg.generation_seq[gen] else: reg.next_seq.value
+    val next_seq = if prior_seq_exists: reg.next_seq.value else: reg.next_seq.value + 1
+
+    var store = reg.store
+    val decl = ProviderDeclInputV1(
+        name: "pack_generation_id",
+        kind: FPT_DECL_CONST,
+        is_public: true,
+        is_inline: false,
+        signature_digest: sha256_text(gen),
+        abi_digest: sha256_text(reg.tool_name),
+        body_digest: sha256_text(gen),
+        inline_body_bytes: []
+    )
+    var builder = frozen_provider_builder_new_v1(PACK_GENERATION_PROVIDER_ID_V1, gen)
+    match frozen_provider_builder_add_v1(builder, decl):
+        case Ok(b2): builder = b2
+        case Err(err):
+            return _pin_result_v1(
+                false, PackGenerationPinStatusV1.CellFailed,
+                reg.active_generation_id, gen, err, reg, None)
+    val art = match frozen_provider_seal_v1(builder, seq):
+        case Ok(a): a
+        case Err(err):
+            return _pin_result_v1(
+                false, PackGenerationPinStatusV1.CellFailed,
+                reg.active_generation_id, gen, err, reg, None)
+    match frozen_provider_publish_v1(store, art):
+        case Ok(s2): store = s2
+        case Err(err):
+            return _pin_result_v1(
+                false, PackGenerationPinStatusV1.CellFailed,
+                reg.active_generation_id, gen, err, reg, None)
+
+    val pin_res = frozen_provider_pin_v1(store, PACK_GENERATION_PROVIDER_ID_V1, seq)
+    if not pin_res.ok:
+        return _pin_result_v1(
+            false, PackGenerationPinStatusV1.CellFailed,
+            reg.active_generation_id, gen, pin_res.error, reg, None)
+
+    var gen_seq = _clone_gen_seq_v1(reg.generation_seq)
+    if not prior_seq_exists:
+        gen_seq[gen] = seq
+    val next_reg = _with_registry_state_v1(
+        reg, cells, pin_res.store, gen_seq, PackGenerationSeqV1(value: next_seq),
+        gen, Some(pin_res.lease), reg.retired_generations)
+    _pin_result_v1(
+        true,
+        PackGenerationPinStatusV1.Pinned,
+        gen,
+        gen,
+        "",
+        next_reg,
+        Some(pin_res.lease)
+    )
+
+pub fn pack_generation_verify_request_v1(
+    reg: PackGenerationRegistryV1,
+    presented_generation_id: text
+) -> PackGenerationPinResultV1:
+    val presented = presented_generation_id.trim()
+    if reg.active_generation_id == "":
+        if presented == "":
+            return _pin_result_v1(true, PackGenerationPinStatusV1.Unset, "", "", "", reg, None)
+        return _pin_result_v1(
+            false,
+            PackGenerationPinStatusV1.Unpinned,
+            "",
+            presented,
+            "{PACK_GENERATION_MISMATCH_CODE_V1}: tool={reg.tool_name} unpinned while request requires {presented}",
+            reg,
+            None
+        )
+    if presented != "" and presented != reg.active_generation_id:
+        return _pin_result_v1(
+            false,
+            PackGenerationPinStatusV1.GenerationMismatch,
+            reg.active_generation_id,
+            presented,
+            "{PACK_GENERATION_MISMATCH_CODE_V1}: tool={reg.tool_name} pinned={reg.active_generation_id} presented={presented}",
+            reg,
+            None
+        )
+    _pin_result_v1(
+        true,
+        PackGenerationPinStatusV1.Pinned,
+        reg.active_generation_id,
+        presented,
+        "",
+        reg,
+        reg.active_lease
+    )
+
+pub fn pack_generation_unpin_v1(
+    reg: PackGenerationRegistryV1,
+    retire_policy: PackGenerationRetireV1
+) -> PackGenerationPinResultV1:
+    val retire_cell = retire_policy == PackGenerationRetireV1.RetireCell
+    val prev_gen = reg.active_generation_id
+    var store = reg.store
+    match reg.active_lease:
+        case Some(lease):
+            val ret = frozen_provider_retire_pin_v1(store, lease)
+            store = frozen_provider_evict_unpinned_v1(ret.store, false)
+        case None:
+            ()
+    var cells = reg.cells
+    var retired = _clone_texts_v1(reg.retired_generations)
+    if retire_cell and prev_gen != "":
+        val key = phase_cell_key_v1(PACK_GENERATION_CELL_PHASE_V1, prev_gen)
+        if cells.cells.contains_key(key):
+            match phase_cell_retire_v1(cells, key):
+                case Ok(ret_res):
+                    cells = ret_res.0
+                    retired.push(prev_gen)
+                case Err(_): ()
+    val next_reg = _with_registry_state_v1(
+        reg, cells, store, reg.generation_seq, reg.next_seq,
+        "", None, retired)
+    _pin_result_v1(true, PackGenerationPinStatusV1.Unpinned, "", prev_gen, "", next_reg, None)
+
+pub fn pack_generation_fail_cell_v1(
+    reg: PackGenerationRegistryV1,
+    generation_id: text,
+    reason: text
+) -> PackGenerationPinResultV1:
+    val gen = generation_id.trim()
+    if gen == "":
+        return _pin_result_v1(false, PackGenerationPinStatusV1.CellFailed, reg.active_generation_id, "", reason, reg, None)
+    var cells = reg.cells
+    val key = phase_cell_key_v1(PACK_GENERATION_CELL_PHASE_V1, gen)
+    if not cells.cells.contains_key(key):
+        match phase_cell_declare_v1(cells, PACK_GENERATION_CELL_PHASE_V1, gen):
+            case Ok(c1): cells = c1
+            case Err(err):
+                return _pin_result_v1(false, PackGenerationPinStatusV1.CellFailed, reg.active_generation_id, gen, err, reg, None)
+    match phase_cell_fail_v1(cells, key, reason):
+        case Ok(f_res): cells = f_res.0
+        case Err(err):
+            return _pin_result_v1(false, PackGenerationPinStatusV1.CellFailed, reg.active_generation_id, gen, err, reg, None)
+    val next_reg = _with_registry_state_v1(
+        reg, cells, reg.store, reg.generation_seq, reg.next_seq,
+        reg.active_generation_id, reg.active_lease, reg.retired_generations)
+    _pin_result_v1(false, PackGenerationPinStatusV1.CellFailed, reg.active_generation_id, gen, reason, next_reg, None)
+
+pub fn pack_generation_pin_from_manifest_text_v1(
+    reg: PackGenerationRegistryV1,
+    manifest_sdn: text,
+    consumer_id: text
+) -> PackGenerationPinResultV1:
+    if manifest_sdn.trim() == "":
+        return _pin_result_v1(
+            false, PackGenerationPinStatusV1.ManifestMissing,
+            reg.active_generation_id, "", "pack_manifest.sdn is empty or missing", reg, None)
+    match libver_parse_pack_manifest_opt_v1(manifest_sdn):
+        case Some(manifest):
+            pack_generation_pin_id_v1(reg, manifest.generation_id, consumer_id)
+        case None:
+            _pin_result_v1(
+                false, PackGenerationPinStatusV1.ManifestMalformed,
+                reg.active_generation_id, "", "pack_manifest.sdn is malformed", reg, None)
+
+pub fn pack_generation_check_manifest_text_v1(
+    reg: PackGenerationRegistryV1,
+    manifest_sdn: text
+) -> PackGenerationPinResultV1:
+    if manifest_sdn.trim() == "":
+        return _pin_result_v1(
+            false, PackGenerationPinStatusV1.ManifestMissing,
+            reg.active_generation_id, "", "pack_manifest.sdn is empty or missing", reg, None)
+    match libver_parse_pack_manifest_opt_v1(manifest_sdn):
+        case Some(manifest):
+            pack_generation_verify_request_v1(reg, manifest.generation_id)
+        case None:
+            _pin_result_v1(
+                false, PackGenerationPinStatusV1.ManifestMalformed,
+                reg.active_generation_id, "", "pack_manifest.sdn is malformed", reg, None)
+
+fn _resolve_env_generation_v1(reg: PackGenerationRegistryV1) -> Result<text, PackGenerationPinResultV1>:
+    val env_gen = env_get(PACK_GENERATION_ENV_V1).trim()
+    val manifest_path = env_get(PACK_MANIFEST_ENV_V1).trim()
+    var manifest_gen = ""
+    if manifest_path != "":
+        if not file_exists(manifest_path):
+            return Err(_pin_result_v1(
+                false, PackGenerationPinStatusV1.ManifestMissing,
+                reg.active_generation_id, env_gen,
+                "pack_manifest.sdn missing at {manifest_path}", reg, None))
+        match file_read_regular_no_follow_bounded(manifest_path, PACK_GENERATION_MAX_MANIFEST_BYTES_V1):
+            case Err(err):
+                return Err(_pin_result_v1(
+                    false, PackGenerationPinStatusV1.ManifestMissing,
+                    reg.active_generation_id, env_gen,
+                    "unreadable pack_manifest.sdn at {manifest_path}: {err}", reg, None))
+            case Ok(sdn_text):
+                match libver_parse_pack_manifest_opt_v1(sdn_text):
+                    case None:
+                        return Err(_pin_result_v1(
+                            false, PackGenerationPinStatusV1.ManifestMalformed,
+                            reg.active_generation_id, env_gen,
+                            "malformed pack_manifest.sdn at {manifest_path}", reg, None))
+                    case Some(manifest):
+                        manifest_gen = manifest.generation_id
+    if env_gen != "" and manifest_gen != "" and env_gen != manifest_gen:
+        return Err(_pin_result_v1(
+            false, PackGenerationPinStatusV1.GenerationMismatch,
+            if reg.active_generation_id != "": reg.active_generation_id else: manifest_gen,
+            env_gen,
+            "{PACK_GENERATION_MISMATCH_CODE_V1}: tool={reg.tool_name} manifest={manifest_gen} env={env_gen}",
+            reg, None))
+    val effective_gen = if manifest_gen != "": manifest_gen else: env_gen
+    Ok(effective_gen)
+
+pub fn pack_generation_pin_from_env_v1(
+    reg: PackGenerationRegistryV1,
+    consumer_id: text
+) -> PackGenerationPinResultV1:
+    val effective_gen = match _resolve_env_generation_v1(reg):
+        case Err(err_res): return err_res
+        case Ok(g): g
+    if effective_gen == "":
+        return _pin_result_v1(true, PackGenerationPinStatusV1.Unset, "", "", "", reg, None)
+    pack_generation_pin_id_v1(reg, effective_gen, consumer_id)
+
+pub fn pack_generation_verify_env_v1(reg: PackGenerationRegistryV1) -> PackGenerationPinResultV1:
+    val observed = match _resolve_env_generation_v1(reg):
+        case Err(err_res): return err_res
+        case Ok(g): g
+    pack_generation_verify_request_v1(reg, observed)
+
+export PACK_GENERATION_ENV_V1, PACK_MANIFEST_ENV_V1, PACK_GENERATION_CELL_PHASE_V1
+export PACK_GENERATION_PROVIDER_ID_V1, PACK_GENERATION_MISMATCH_CODE_V1
+export PACK_GENERATION_MAX_MANIFEST_BYTES_V1
+export PackGenerationSeqV1, PackGenerationPinCountV1, PackGenerationOutcomeV1, PackGenerationRetireV1
+export PackGenerationPinStatusV1, PackGenerationRegistryV1, PackGenerationPinResultV1
+export pack_generation_registry_new_v1, pack_generation_active_id_v1, pack_generation_active_pin_count_v1
+export pack_generation_pin_id_v1, pack_generation_verify_request_v1, pack_generation_unpin_v1
+export pack_generation_fail_cell_v1, pack_generation_pin_from_manifest_text_v1
+export pack_generation_check_manifest_text_v1, pack_generation_pin_from_env_v1
+export pack_generation_verify_env_v1

@@ -1,0 +1,779 @@
+# Dynamic Library Loader (SFFI)
+#
+# Provides convention-based dynamic loading of .so/.dylib/.dll for SFFI.
+# Convention: rt_{prefix}_{fn} -> $SIMPLE_SFFI_PATH/libspl_{prefix}{.so|.dylib|.dll}
+#
+# The native runtime and Rust bootstrap interpreter both register the loader
+# externs; provider admission and callable lifetime still require this owner.
+#
+# Usage:
+#   val lib = DynLib.load("build/libspl_torch.so")
+#   match lib:
+#     case Some(h):
+#       val result = h.call1("rt_torch_available", 0)
+#     case None:
+#       pass
+#
+#   # Or via DynLoader singleton:
+#   DynLoader.instance().ensure_loaded("build/libspl_torch.so")
+#   val result = DynLoader.instance().call0("build/libspl_torch.so", "rt_torch_available")
+#
+#   # Or via convention:
+#   val result = sffi_call("rt_torch_available", [])
+
+use std.common.sffi.raw_bytes.{bytes_from_raw}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.rt_prims.{env_get}
+use std.nogc_sync_mut.rt_path_prims.{host_os}
+use std.nogc_sync_mut.sffi.io.{file_exists}
+use std.nogc_sync_mut.sffi.dynlib_lifetime_owner_v1.{
+    dynlib_lifetime_register_v1, dynlib_lifetime_begin_v1,
+    dynlib_lifetime_end_v1, dynlib_lifetime_retire_v1,
+    dynlib_lifetime_live_v1
+}
+use std.nogc_sync_mut.sffi.dynlib_snapshot_registry_v1.{
+    dynlib_snapshot_pin_process_v1
+}
+
+# ============================================================================
+# Raw SFFI Declarations
+# ============================================================================
+
+@unsafe(reason: "raw dynamic library admission ABI", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "status/out dynamic library admission ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_dlopen_checked(path: text, out_handle: *mut i64) -> i64
+@unsafe(reason: "raw dynamic symbol resolution ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "status/out dynamic symbol resolution ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym_checked(handle: i64, name: text, out_symbol: *mut i64) -> i64
+@unsafe(reason: "status/out current-process symbol resolution ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym_process_checked(name: text, out_symbol: i64) -> i64
+@unsafe(reason: "raw dynamic library release ABI", capabilities: [ffi])
+extern fn spl_dlclose(handle: i64) -> i64
+@unsafe(reason: "copies the provider into a sealed Linux admission snapshot", capabilities: [ffi])
+extern fn spl_dynlib_snapshot_linux(path: text) -> i64
+@unsafe(reason: "closes the provider artifact admission descriptor", capabilities: [ffi])
+extern fn rt_file_close(fd: i32) -> bool
+@unsafe(reason: "hashes the exact open provider artifact through its descriptor path", capabilities: [ffi])
+extern fn rt_file_hash_sha256(path: text) -> text?
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+@unsafe(reason: "checked integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_checked(fptr: i64, args: [i64], nargs: i64) -> [i64]
+@unsafe(reason: "allocation-free checked integer status/out ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_try_call_i64_out(fptr: i64, args: [i64], nargs: i64, out_value: i64) -> i64
+# Caller-owned out slots for the status/out externs above (see
+# `_sffi_i64_out_transport_honoured`).
+extern fn rt_alloc(size: i64) -> i64
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "write one aligned word to a live caller-owned foreign output slot", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
+@unsafe(reason: "read one initialized aligned word from a live caller-owned foreign output slot", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_read_i64(addr: i64, offset: i64) -> i64
+# Bounded OUT-byte-buffer dispatch.
+#
+# Its sibling `spl_wffi_call_i64_with_bytes` passes bytes IN only: the pointer
+# the callee receives is a frame-local copy, so anything written through it is
+# discarded. Providers that follow the `(buf, cap, out_len)` idiom -- the only
+# shape that keeps the allocation on the Simple side instead of handing Simple a
+# block of C memory to own -- therefore had no facade at all, which is what
+# pinned the chrome dynlib showcase to `frame_source=stub-pattern`.
+#
+# The callee is handed `prefix..., buf_ptr, cap, out_len_ptr, suffix...`;
+# `out_bytes[offset .. offset + cap]` is the writable window, `out_bytes.len()`
+# never changes, and the callee's own `i64` return is returned verbatim so a
+# provider status reaches Simple unaltered.
+@unsafe(reason: "bounded caller-allocated out-byte-buffer foreign call ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_into_bytes(fptr: i64, prefix_args: [i64], out_bytes: &mut [u8],
+                                       offset: i64, capacity: i64, out_len: *mut i64,
+                                       suffix_args: [i64]) -> i64
+
+@unsafe(reason: "bytes-in foreign call ABI; callee sees a call-scoped copy of bytes[offset .. offset + length]", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64,
+                                       length: i64, suffix_args: [i64]) -> i64
+
+# Packed zeroed out-buffer for `spl_wffi_call_i64_into_bytes`. Both runtimes
+# back `rt_byte_array_new_len` with packed byte storage (seed:
+# `Value::ByteArray`), so the buffer crosses the FFI boundary without the
+# element-wise widening an interpreted `push` loop or `[]` literal costs.
+@unsafe(reason: "raw runtime ABI for rt_byte_array_new_len", capabilities: [ffi])
+extern fn rt_byte_array_new_len(len: i64) -> [u8]?
+
+# Upper bound for one zeroed out-buffer (256 MiB).
+val BYTES_ZEROED_MAX: i64 = 268435456
+
+# `n` zero bytes in packed storage; None when n is negative, above
+# BYTES_ZEROED_MAX, or the allocation fails.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in bytes_zeroed", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn bytes_zeroed(n: i64) -> [u8]?:
+    if n < 0 or n > BYTES_ZEROED_MAX:
+        return None
+    unsafe(capabilities: [ffi]):
+        rt_byte_array_new_len(n)
+
+@unsafe(reason: "minimal raw dynamic FFI scope; caller validates status and result shape", capabilities: [ffi])
+fn _sffi_call_i64_raw_checked(fptr: i64, args: [i64]) -> [i64]:
+    spl_wffi_call_i64_checked(fptr, args, args.len())
+
+# Does this lane actually deliver the out-slot writeback?
+#
+# The out slot is a caller-owned 8-byte heap cell passed by ADDRESS (`i64`),
+# never as `&mut local`: a short borrow of a local handed to a foreign callee
+# fails the borrow stage (`short borrow escapes: call argument requires a
+# checked non-retaining short contract`, census 2026-11-13), and the Cranelift
+# lane passed the borrow as the slot VALUE rather than its address. The C ABI
+# (`int64_t* out_value`) is unchanged by the address form.
+#
+# A null function pointer with a valid out slot is answered
+# SPL_WFFI_NULL_FUNCTION (2) by every provider that honours the contract: the C
+# provider zeroes the out slot and only then rejects the pointer, enters no
+# foreign code, and so the probe has no side effects. The seed interpreter
+# (`interpreter_extern/wsffi.rs`) only recognises a `&mut` out argument and
+# answers SPL_WFFI_INVALID_ARGUMENT (1) for an address, so on that lane
+# `_sffi_call_i64_checked` keeps falling back to the `[status, value]`
+# transport below.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_i64_out_transport_honoured", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+@unsafe(reason: "probes the raw status/out ABI without entering foreign code", capabilities: [ffi, raw_ptr])
+fn _sffi_i64_out_transport_honoured() -> bool:
+    val out_slot = rt_alloc(8)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_i64(out_slot, 0, 0)
+    val status = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_try_call_i64_out(0, [], 0, out_slot)
+    rt_free(out_slot)
+    status == 2
+
+# Canonical checked integer dispatch. The status/out transport costs one 8-byte
+# caller-owned slot per call (rt_alloc/rt_free). Mapping-lifetime admission is a separate owner operation
+# and has not yet met the cached-call latency/allocation target. Only when the
+# out transport is not honoured by this lane does the call fall
+# back to the allocating `[status, value]` transport, which stays the public
+# API. A valid foreign zero remains distinct from a bridge failure either way.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_call_i64_checked", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+@unsafe(reason: "checked transport cannot verify the foreign ABI", capabilities: [ffi, raw_ptr])
+fn _sffi_call_i64_checked(fptr: i64, args: [i64], symbol: text) -> Result<i64, text>:
+    val out_slot = rt_alloc(8)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_i64(out_slot, 0, 0)
+    val status = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_try_call_i64_out(fptr, args, args.len(), out_slot)
+    val value = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(out_slot, 0)
+    rt_free(out_slot)
+    if status == 0:
+        return Ok(value)
+    if _sffi_i64_out_transport_honoured():
+        return Err("E-SFFI-014: foreign bridge rejected {symbol} with status {status}")
+    val result = _sffi_call_i64_raw_checked(fptr, args)
+    if result.len() != 2:
+        return Err("E-SFFI-017: corrupt checked transport result: {symbol}")
+    val fallback_status = result[0]
+    if fallback_status == 0:
+        return Ok(result[1])
+    Err("E-SFFI-014: foreign bridge rejected {symbol} with status {fallback_status}")
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_dlopen_checked", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@unsafe(reason: "checked loader returns an unverified raw provider handle", capabilities: [ffi, raw_ptr])
+fn _sffi_dlopen_checked(path: text) -> Result<i64, text>:
+    # An absent provider artifact can never load. Reject it before entering the
+    # raw loader so the fail-closed Err is reported without a loader round trip.
+    # (The seed interpreter's `spl_dlopen` now returns 0 on load failure, like the
+    # C runtime, so the non-positive-handle path below is observable in every
+    # lane; this probe is an early, cheaper rejection, not a workaround.) Existence is probed through the typed `file_exists` wrapper of
+    # std.nogc_sync_mut.sffi.io, not a new raw `rt_*` call site.
+    if path == "":
+        return Err("E-SFFI-001: failed to load provider: empty provider path")
+    # Only a path (one containing a separator) names a filesystem artifact. A
+    # bare soname such as `libsimple_audio_cuda.so` is resolved by the dynamic
+    # loader's own search path and must still be handed to it.
+    if (path.contains("/") or path.contains("\\")) and not file_exists(path):
+        return Err("E-SFFI-001: failed to load provider: {path} (artifact not present)")
+    # Direct-return ABI only. `spl_dlopen_checked(path, &mut handle)` hands a
+    # live short borrow to a foreign callee, which the borrow stage rejects
+    # ("call argument requires a checked non-retaining short contract"); the
+    # address form is not available because the seed interpreter's
+    # `spl_dlopen_checked` accepts only a `&mut` out. `spl_dlopen` is the same
+    # provider operation (C: the checked call, its handle on status 0, else 0)
+    # and behaves identically in compiled, JIT and interpreted lanes.
+    # doc/08_tracking/bug/p3_census_mir_classes_2026-11-13.md
+    val handle = unsafe(capabilities: [ffi]):
+        spl_dlopen(path)
+    if handle <= 0:
+        return Err("E-SFFI-001: failed to load provider: {path} (dlopen/LoadLibrary returned null: wrong architecture, missing dependency, or not a shared library)")
+    Ok(handle)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_dlsym_checked", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@unsafe(reason: "checked resolver returns an unverified raw function pointer", capabilities: [ffi, raw_ptr])
+fn _sffi_dlsym_checked(handle: i64, name: text) -> Result<i64, text>:
+    if handle <= 0:
+        return Err("E-SFFI-001: cannot resolve {name} from a null provider handle")
+    # Direct-return ABI only, for the reason given in _sffi_dlopen_checked.
+    val symbol = unsafe(capabilities: [ffi]):
+        spl_dlsym(handle, name)
+    if symbol <= 0:
+        return Err("E-SFFI-001: unresolved foreign symbol: {name}")
+    Ok(symbol)
+
+# Resolved, immutable integer-only call slot. Resolution happens once; calls do
+# not perform dlsym, path lookup, hashing, or signature verification. This is a
+# migration type, not a generally safe FFI type: it can represent only the
+# explicit C family `i64(i64...)`, with 0..8 arguments.
+class DynI64FnSlot:
+    fptr: i64
+    symbol: text
+    provider_path: text
+    arity: i64
+    lifetime_identity: u64
+
+impl DynI64FnSlot:
+    @unsafe(reason: "resolved integer slot cannot prove the provider artifact or declared C ABI", capabilities: [ffi, raw_ptr])
+    fn call_checked(args: [i64]) -> Result<i64, text>:
+        if args.len() != self.arity:
+            return Err("E-SFFI-003: {self.symbol} expects {self.arity} i64 arguments, got {args.len()}")
+        val identity = self.lifetime_identity
+        if dynlib_lifetime_begin_v1(identity) <= 0:
+            return Err("E-SFFI-019: provider mapping is retired: {self.provider_path}")
+        val result = _sffi_call_i64_checked(self.fptr, args, self.symbol)
+        dynlib_lifetime_end_v1(identity)
+        result
+
+# ============================================================================
+# DynLib — single loaded shared library handle
+# ============================================================================
+
+class DynLib:
+    handle: i64
+    path: text
+    lifetime_identity: u64
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _dynlib_owned", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@unsafe(reason: "transfers a raw loaded handle into the revocable mapping owner", capabilities: [ffi])
+fn _dynlib_owned(handle: i64, path: text) -> Result<DynLib, text>:
+    val identity = dynlib_lifetime_register_v1(handle)
+    if identity == 0u64:
+        unsafe(capabilities: [ffi]):
+            spl_dlclose(handle)
+        return Err("E-SFFI-019: dynamic library lifetime owner is unavailable: {path}")
+    Ok(DynLib(handle: handle, path: path, lifetime_identity: identity))
+
+# Linux sealed-snapshot admission result. File-private fields confine aggregate
+# construction to this canonical loader owner while public methods expose only
+# read-only identity and unsafe resolution. The type remains ffi-unsafe until
+# the loader verifies signed trust policy rather than a caller-supplied digest.
+pub class ExactArtifactDynLib:
+    lib: DynLib
+    artifact_sha256: text
+
+impl ExactArtifactDynLib:
+    pub fn artifact_digest() -> text:
+        self.artifact_sha256
+
+    @unsafe(reason: "resolves a symbol only from the sealed exact-artifact handle", capabilities: [ffi, raw_ptr])
+    pub fn resolve_i64_checked(name: text, arg_count: i64) -> Result<DynI64FnSlot, text>:
+        self.lib.resolve_i64_checked(name, arg_count)
+
+    @unsafe(
+        reason: "sealed Linux snapshot is hashed and loaded against a caller-supplied digest, not loader-verified trust policy",
+        capabilities: [ffi],
+    )
+    pub(package) static fn load_exact_linux(path: text, expected_sha256: text) -> Result<ExactArtifactDynLib, text>:
+        if platform_name() != "linux":
+            return Err("E-SFFI-020: exact artifact loading is currently supported only on Linux")
+        if not sha256_lower_hex_valid(expected_sha256):
+            return Err("E-SFFI-004: expected provider artifact SHA-256 must be 64 lowercase hex characters")
+
+        val fd = spl_dynlib_snapshot_linux(path)
+        if fd < 0:
+            return Err("E-SFFI-001: failed to open provider artifact: {path}")
+        val fd_i32 = fd.to_i32()
+        val descriptor_path = "/proc/self/fd/{fd}"
+        val actual_sha256 = rt_file_hash_sha256(descriptor_path)
+        if actual_sha256 == nil:
+            rt_file_close(fd_i32)
+            return Err("E-SFFI-004: provider artifact SHA-256 unreadable: {path}")
+        if actual_sha256.unwrap() != expected_sha256:
+            rt_file_close(fd_i32)
+            return Err("E-SFFI-004: provider artifact SHA-256 mismatch: {path}")
+        # The descriptor pathname is the loader's mapping identity. Reserve it
+        # before dlopen and keep it until process exit: dlclose does not prove
+        # that the loader discarded the name (for example RTLD_NODELETE).
+        if not dynlib_snapshot_pin_process_v1(fd):
+            rt_file_close(fd_i32)
+            return Err("E-SFFI-019: sealed provider snapshot registry is full: {path}")
+        match _sffi_dlopen_checked(descriptor_path):
+            case Ok(handle):
+                match _dynlib_owned(handle, path):
+                    case Ok(lib):
+                        Ok(ExactArtifactDynLib(
+                            lib: lib, artifact_sha256: actual_sha256.unwrap()))
+                    case Err(error): Err(error)
+            case Err(error): Err(error)
+
+# Dynamic-load policy (lib-split Q1, 2026-12-11): an explicit immutable value
+# every load site passes; no registration hook and no ambient policy. A signed
+# load is not a third arm: std-security (sffi/dynamic_signed) verifies the
+# evidence and maps the sealed image itself through
+# ExactArtifactDynLib.load_exact_linux (pub(package)), not through this policy.
+pub enum DynLoadPolicyV1:
+    Unchecked
+    ExactDigest(text)
+
+# Loads `path` under `policy`. Unchecked maps the provider as found;
+# ExactDigest maps a sealed snapshot only if it hashes to the lowercase-hex
+# SHA-256 (Linux only today; other hosts fail closed with E-SFFI-020).
+@unsafe(reason: "maps a dynamic provider; the policy decides how much of its identity is checked", capabilities: [ffi])
+pub fn dynlib_load_by_policy_v1(path: text, policy: DynLoadPolicyV1) -> Result<DynLib, text>:
+    match policy:
+        case DynLoadPolicyV1.Unchecked:
+            DynLib.load_checked(path)
+        case DynLoadPolicyV1.ExactDigest(sha256_hex):
+            match ExactArtifactDynLib.load_exact_linux(path, sha256_hex):
+                case Ok(sealed): Ok(sealed.lib)
+                case Err(error): Err(error)
+
+impl DynLib:
+    @unsafe(reason: "loads an unverified dynamic provider", capabilities: [ffi])
+    static fn load_checked(path: text) -> Result<DynLib, text>:
+        match _sffi_dlopen_checked(path):
+            case Ok(handle): _dynlib_owned(handle, path)
+            case Err(error): Err(error)
+
+    # Load a shared library from the given path.
+    # Returns nil if dlopen fails.
+    @unsafe(reason: "loads an unverified dynamic provider", capabilities: [ffi])
+    static fn load(path: text) -> DynLib?:
+        match DynLib.load_checked(path):
+            case Ok(lib): Some(lib)
+            case Err(_): nil
+
+    @unsafe(reason: "loads an unverified dynamic provider", capabilities: [ffi])
+    static fn open(path: text) -> DynLib:
+        match DynLib.load_checked(path):
+            case Ok(lib): lib
+            case Err(error): panic(error)
+
+    # Look up a symbol by name. Returns 0 if not found.
+    @unsafe(reason: "resolves an unverified raw function pointer", capabilities: [ffi, raw_ptr])
+    fn sym(name: text) -> i64:
+        val identity = self.lifetime_identity
+        val handle = dynlib_lifetime_begin_v1(identity)
+        if handle <= 0:
+            return 0
+        val symbol = spl_dlsym(handle, name)
+        dynlib_lifetime_end_v1(identity)
+        symbol
+
+    @unsafe(reason: "resolves an unverified raw function pointer into a typed error channel", capabilities: [ffi, raw_ptr])
+    fn sym_checked(name: text) -> Result<i64, text>:
+        val identity = self.lifetime_identity
+        val handle = dynlib_lifetime_begin_v1(identity)
+        if handle <= 0:
+            return Err("E-SFFI-019: provider mapping is retired: {self.path}")
+        val result = _sffi_dlsym_checked(handle, name)
+        dynlib_lifetime_end_v1(identity)
+        result
+
+    # Call a function with 0 arguments.
+    @unsafe(reason: "invokes an untyped foreign function pointer", capabilities: [ffi, raw_ptr])
+    fn call0(name: text) -> i64:
+        self.call_n(name, [])
+
+    # Call a function with 1 argument.
+    @unsafe(reason: "invokes an untyped foreign function pointer", capabilities: [ffi, raw_ptr])
+    fn call1(name: text, a0: i64) -> i64:
+        self.call_n(name, [a0])
+
+    # Call a function with 2 arguments.
+    @unsafe(reason: "invokes an untyped foreign function pointer", capabilities: [ffi, raw_ptr])
+    fn call2(name: text, a0: i64, a1: i64) -> i64:
+        self.call_n(name, [a0, a1])
+
+    # Call a function with 3 arguments.
+    @unsafe(reason: "invokes an untyped foreign function pointer", capabilities: [ffi, raw_ptr])
+    fn call3(name: text, a0: i64, a1: i64, a2: i64) -> i64:
+        self.call_n(name, [a0, a1, a2])
+
+    # Call a function with 4 arguments.
+    @unsafe(reason: "invokes an untyped foreign function pointer", capabilities: [ffi, raw_ptr])
+    fn call4(name: text, a0: i64, a1: i64, a2: i64, a3: i64) -> i64:
+        self.call_n(name, [a0, a1, a2, a3])
+
+    # Call a function with a pre-built args array (general case).
+    @unsafe(reason: "invokes an untyped foreign function pointer", capabilities: [ffi, raw_ptr])
+    fn call_n(name: text, args: [i64]) -> i64:
+        if args.len() > 8:
+            panic("E-SFFI-014: integer bridge supports at most 8 arguments")
+        val identity = self.lifetime_identity
+        val handle = dynlib_lifetime_begin_v1(identity)
+        if handle <= 0:
+            panic("E-SFFI-019: provider mapping is retired: {self.path}")
+        val fptr = match _sffi_dlsym_checked(handle, name):
+            case Ok(symbol): symbol
+            case Err(error):
+                dynlib_lifetime_end_v1(identity)
+                panic(error)
+        val nargs = args.len()
+        val result = spl_wffi_call_i64(fptr, args, nargs)
+        dynlib_lifetime_end_v1(identity)
+        result
+
+    # Canonical checked dispatch. A valid foreign zero stays distinct from a
+    # bridge failure, and the mapping stays retained throughout the call.
+    @unsafe(reason: "checked transport cannot verify the foreign ABI", capabilities: [ffi, raw_ptr])
+    fn call_checked(name: text, args: [i64]) -> Result<i64, text>:
+        val identity = self.lifetime_identity
+        val handle = dynlib_lifetime_begin_v1(identity)
+        if handle <= 0:
+            return Err("E-SFFI-019: provider mapping is retired: {self.path}")
+        val fptr = match _sffi_dlsym_checked(handle, name):
+            case Ok(symbol): symbol
+            case Err(error):
+                dynlib_lifetime_end_v1(identity)
+                return Err(error)
+        val result = _sffi_call_i64_checked(fptr, args, name)
+        dynlib_lifetime_end_v1(identity)
+        result
+
+    @unsafe(reason: "resolves a raw native address while the owning generation is pinned", capabilities: [ffi, raw_ptr])
+    # @allow(primitive_api): opaque native symbol address consumed by the typed invocation bridge under the generation pin
+    pub(package) fn resolve_native_address_under_pin_v1(name: text) -> Result<i64, text>:
+        val identity = self.lifetime_identity
+        val handle = dynlib_lifetime_begin_v1(identity)
+        if handle <= 0:
+            return Err("E-SFFI-019: provider mapping is retired: {self.path}")
+        val address = _sffi_dlsym_checked(handle, name)
+        dynlib_lifetime_end_v1(identity)
+        address
+
+    # Resolve one exact integer-only ABI slot. Callers cache the returned slot
+    # and avoid dlsym/string lookup on every invocation.
+    @unsafe(reason: "resolves an unverified integer-only foreign ABI slot", capabilities: [ffi, raw_ptr])
+    fn resolve_i64_checked(name: text, arity: i64) -> Result<DynI64FnSlot, text>:
+        if arity < 0 or arity > 8:
+            return Err("E-SFFI-003: unsupported i64 ABI arity {arity} for {name}; expected 0..8")
+        val identity = self.lifetime_identity
+        val handle = dynlib_lifetime_begin_v1(identity)
+        if handle <= 0:
+            return Err("E-SFFI-019: provider mapping is retired: {self.path}")
+        val fptr = match _sffi_dlsym_checked(handle, name):
+            case Ok(symbol): symbol
+            case Err(error):
+                dynlib_lifetime_end_v1(identity)
+                return Err(error)
+        dynlib_lifetime_end_v1(identity)
+        Ok(DynI64FnSlot(
+            fptr: fptr,
+            symbol: name,
+            provider_path: self.path,
+            arity: arity,
+            lifetime_identity: identity
+        ))
+
+    # Retire the mapping without mutating fields shared by class aliases.
+    # A later call uses the owner identity and refuses the retired mapping.
+    fn is_live() -> bool:
+        dynlib_lifetime_live_v1(self.lifetime_identity)
+
+    # Raw foreign calls that use a previously resolved symbol must reserve a
+    # use before entering the provider and end it on every return path. Closing
+    # another alias then defers unload until the call has left native code.
+    @unsafe(reason: "reserves an admitted raw provider call", capabilities: [ffi, raw_ptr])
+    fn begin_raw_call() -> bool:
+        dynlib_lifetime_begin_v1(self.lifetime_identity) > 0
+
+    @unsafe(reason: "ends an admitted raw provider call", capabilities: [ffi, raw_ptr])
+    fn end_raw_call():
+        dynlib_lifetime_end_v1(self.lifetime_identity)
+
+    @unsafe(reason: "releases an unverified dynamic provider", capabilities: [ffi])
+    me close():
+        _ = dynlib_lifetime_retire_v1(self.lifetime_identity)
+
+# ============================================================================
+# Module-level singleton state for DynLoader
+# ============================================================================
+
+var _dyn_loader_libs: {text: DynLib} = {}
+
+# ============================================================================
+# DynLoader — convention-based singleton loader
+# ============================================================================
+
+class DynLoader:
+    libs: {text: DynLib}
+
+impl DynLoader:
+    # Return a DynLoader wrapping the module-level shared state.
+    static fn instance() -> DynLoader:
+        DynLoader(libs: _dyn_loader_libs)
+
+    # Ensure the library at path is loaded. Returns true if available.
+    @unsafe(reason: "legacy boolean load result omits provider admission evidence", capabilities: [ffi])
+    me ensure_loaded(path: text) -> bool:
+        if self.libs.contains(path) and
+           dynlib_lifetime_live_v1(self.libs[path].lifetime_identity):
+            true
+        else:
+            match DynLib.load(path):
+                case Some(lib):
+                    self.libs[path] = lib
+                    _dyn_loader_libs[path] = lib
+                    true
+                case None:
+                    false
+
+    # Fail-closed load path for callers migrating away from boolean/sentinel
+    # results. This caches exactly the same DynLib value as ensure_loaded and
+    # performs no hashing, signature verification, or symbol lookup per call.
+    # It remains unsafe because this legacy loader has not admitted the
+    # provider artifact or verified its ABI registry.
+    @unsafe(reason: "checked load result cannot admit or verify the dynamic provider", capabilities: [ffi])
+    me ensure_loaded_checked(path: text) -> Result<DynLib, text>:
+        if self.libs.contains(path) and
+           dynlib_lifetime_live_v1(self.libs[path].lifetime_identity):
+            return Ok(self.libs[path])
+        match dynlib_load_by_policy_v1(path, DynLoadPolicyV1.Unchecked):
+            case Ok(lib):
+                self.libs[path] = lib
+                _dyn_loader_libs[path] = lib
+                Ok(lib)
+            case Err(error):
+                Err(error)
+
+    # Return the loaded DynLib for path, or nil.
+    @unsafe(reason: "exposes an unverified dynamic provider handle", capabilities: [ffi, raw_ptr])
+    fn get_lib(path: text) -> DynLib?:
+        if self.libs.contains(path) and
+           dynlib_lifetime_live_v1(self.libs[path].lifetime_identity):
+            self.libs[path]
+        else:
+            nil
+
+    # Call with 0 arguments, loading the library if needed.
+    @unsafe(reason: "legacy untyped dispatch is fail-closed but cannot verify the foreign ABI", capabilities: [ffi, raw_ptr])
+    me call0(path: text, func: text) -> i64:
+        if not self.ensure_loaded(path):
+            panic("E-SFFI-001: failed to load provider: {path}")
+        val lib = self.libs[path]
+        lib.call0(func)
+
+    # Call with 1 argument.
+    @unsafe(reason: "legacy untyped dispatch is fail-closed but cannot verify the foreign ABI", capabilities: [ffi, raw_ptr])
+    me call1(path: text, func: text, a0: i64) -> i64:
+        if not self.ensure_loaded(path):
+            panic("E-SFFI-001: failed to load provider: {path}")
+        val lib = self.libs[path]
+        lib.call1(func, a0)
+
+    # Call with 2 arguments.
+    @unsafe(reason: "legacy untyped dispatch is fail-closed but cannot verify the foreign ABI", capabilities: [ffi, raw_ptr])
+    me call2(path: text, func: text, a0: i64, a1: i64) -> i64:
+        if not self.ensure_loaded(path):
+            panic("E-SFFI-001: failed to load provider: {path}")
+        val lib = self.libs[path]
+        lib.call2(func, a0, a1)
+
+    # Call with 3 arguments.
+    @unsafe(reason: "legacy untyped dispatch is fail-closed but cannot verify the foreign ABI", capabilities: [ffi, raw_ptr])
+    me call3(path: text, func: text, a0: i64, a1: i64, a2: i64) -> i64:
+        if not self.ensure_loaded(path):
+            panic("E-SFFI-001: failed to load provider: {path}")
+        val lib = self.libs[path]
+        lib.call3(func, a0, a1, a2)
+
+    # General dispatch with pre-built args array.
+    @unsafe(reason: "legacy untyped dispatch is fail-closed but cannot verify the foreign ABI", capabilities: [ffi, raw_ptr])
+    me call(path: text, func: text, args: [i64]) -> i64:
+        if not self.ensure_loaded(path):
+            panic("E-SFFI-001: failed to load provider: {path}")
+        val lib = self.libs[path]
+        lib.call_n(func, args)
+
+    # Canonical fail-closed singleton dispatch. The provider cache lookup and
+    # dlsym cost match the legacy general path; only the checked bridge result
+    # allocation is added. ABI typing and provider admission remain unresolved,
+    # so this surface is intentionally unsafe.
+    @unsafe(reason: "checked transport cannot verify the provider artifact or all-i64 ABI", capabilities: [ffi, raw_ptr])
+    me call_checked(path: text, func: text, args: [i64]) -> Result<i64, text>:
+        match self.ensure_loaded_checked(path):
+            case Ok(lib):
+                lib.call_checked(func, args)
+            case Err(error):
+                Err(error)
+
+# ============================================================================
+# Platform helpers
+# ============================================================================
+
+# Return the current platform name: "linux", "macos", "windows", or "freebsd".
+pub fn platform_name() -> text:
+    val detected = host_os()
+    if detected == "windows" or detected == "macos" or detected == "linux" or detected == "freebsd":
+        return detected
+    val os = env_get("OS") ?? ""
+    if os == "Windows_NT":
+        return "windows"
+    val ostype = env_get("OSTYPE") ?? ""
+    if ostype.starts_with("darwin"):
+        return "macos"
+    if ostype.starts_with("freebsd"):
+        return "freebsd"
+    if ostype.starts_with("msys") or ostype.starts_with("cygwin") or ostype.starts_with("mingw") or ostype == "win32":
+        return "windows"
+    "linux"
+
+# Return the shared library extension for the current platform: ".so", ".dylib", or ".dll".
+pub fn platform_lib_extension() -> text:
+    val plat = platform_name()
+    if plat == "windows":
+        return ".dll"
+    if plat == "macos":
+        return ".dylib"
+    ".so"
+
+# ============================================================================
+# Convention helpers
+# ============================================================================
+
+fn _sffi_join_lib_path(base: text, filename: text) -> text:
+    if base == "":
+        return filename
+    if base.ends_with("/") or base.ends_with("\\"):
+        return "{base}{filename}"
+    if base.contains("\\") and not base.contains("/"):
+        return "{base}\\{filename}"
+    "{base}/{filename}"
+
+# Build ordered shared-library path candidates for a platform and SFFI prefix.
+# On Windows, MinGW (`libspl_{prefix}.dll`) is checked before MSVC cdylib (`spl_{prefix}.dll`).
+# On macOS, `.dylib` (`libspl_{prefix}.dylib`); on Linux/FreeBSD ELF, `.so` (`libspl_{prefix}.so`).
+pub fn sffi_lib_candidates_for_platform(base: text, prefix: text, plat: text) -> [text]:
+    if plat == "windows":
+        return [
+            _sffi_join_lib_path(base, "libspl_{prefix}.dll"),
+            _sffi_join_lib_path(base, "spl_{prefix}.dll")
+        ]
+    if plat == "macos":
+        return [_sffi_join_lib_path(base, "libspl_{prefix}.dylib")]
+    [_sffi_join_lib_path(base, "libspl_{prefix}.so")]
+
+# Select the preferred shared-library path for an explicit base dir and platform.
+# Prefers existing MinGW (`libspl_{prefix}.dll`) or MSVC (`spl_{prefix}.dll`) artifact on Windows,
+# and defaults to the primary candidate if none exists on disk yet.
+pub fn sffi_select_lib_path_for_platform(base: text, prefix: text, plat: text) -> text:
+    val candidates = sffi_lib_candidates_for_platform(base, prefix, plat)
+    var i = 0
+    while i < candidates.len():
+        if file_exists(candidates[i]):
+            return candidates[i]
+        i = i + 1
+    candidates[0]
+
+fn _sffi_base_dir() -> text:
+    var base = env_get("SIMPLE_SFFI_PATH") ?? ""
+    if base == "":
+        base = "build"
+    base
+
+# Return ordered shared-library path candidates for a given SFFI prefix on the current platform.
+pub fn sffi_lib_candidates(prefix: text) -> [text]:
+    sffi_lib_candidates_for_platform(_sffi_base_dir(), prefix, platform_name())
+
+# Build the library path for a given SFFI prefix.
+# Reads SIMPLE_SFFI_PATH env var; defaults to "build" if empty.
+# Prefers existing MinGW (`libspl_{prefix}.dll`) or MSVC (`spl_{prefix}.dll`) artifact on Windows,
+# and defaults to the primary candidate if none exists on disk yet.
+pub fn sffi_lib_path(prefix: text) -> text:
+    sffi_select_lib_path_for_platform(_sffi_base_dir(), prefix, platform_name())
+
+# Call an SFFI function by its full rt_{prefix}_{rest} name.
+# Parses the prefix from the function name, resolves the library path
+# via sffi_lib_path, and dispatches through the DynLoader singleton.
+#
+# Example:
+#   sffi_call("rt_torch_available", [])
+@unsafe(reason: "legacy convention dispatch is fail-closed but cannot verify the foreign ABI", capabilities: [ffi, raw_ptr])
+fn sffi_call(func_name: text, args: [i64]) -> i64:
+    val parts = func_name.split("_")
+    if parts.len() < 2:
+        panic("E-SFFI-003: malformed foreign symbol name: {func_name}")
+    val prefix = parts[1]
+    if prefix == "":
+        panic("E-SFFI-003: malformed foreign symbol name: {func_name}")
+    val lib_path = sffi_lib_path(prefix)
+    var loader = DynLoader.instance()
+    loader.call(lib_path, func_name, args)
+
+# Fail-closed convention dispatch for migration callers. This distinguishes a
+# valid foreign zero from malformed naming, provider load failure, missing
+# symbol, corrupt bridge transport, and bridge rejection. It is not a safe ABI:
+# all arguments/results are still untyped i64 values and the provider is not
+# cryptographically admitted by this module.
+@unsafe(reason: "checked convention transport cannot verify the provider artifact or all-i64 ABI", capabilities: [ffi, raw_ptr])
+fn sffi_call_checked(func_name: text, args: [i64]) -> Result<i64, text>:
+    val parts = func_name.split("_")
+    if parts.len() < 2:
+        return Err("E-SFFI-014: malformed convention symbol: {func_name}")
+    val prefix = parts[1]
+    if prefix == "":
+        return Err("E-SFFI-014: empty convention provider prefix: {func_name}")
+    val lib_path = sffi_lib_path(prefix)
+    var loader = DynLoader.instance()
+    loader.call_checked(lib_path, func_name, args)
+
+struct SffiBytesOut:
+    status: i64
+    bytes: [u8]
+    out_len: i64
+
+# Bounded OUT-byte-buffer foreign call without `&mut` short borrows.
+# Allocates caller-owned heap buffers via rt_alloc so the call passes MIR
+# borrow checks and links under both core-c-bootstrap and Rust runtimes.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in sffi_call_i64_into_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+@unsafe(reason: "bounded caller-allocated out-byte-buffer foreign call using heap slots", capabilities: [ffi, raw_ptr])
+fn sffi_call_i64_into_bytes(fptr: i64, prefix_args: [i64], capacity: i64) -> SffiBytesOut:
+    if fptr == 0:
+        return SffiBytesOut(status: -2, bytes: [], out_len: 0)
+    if capacity < 0:
+        return SffiBytesOut(status: -1, bytes: [], out_len: 0)
+    if prefix_args.len() > 5:
+        return SffiBytesOut(status: -3, bytes: [], out_len: 0)
+    val alloc_cap = if capacity > 0: capacity else: 1
+    val buf_ptr = rt_alloc(alloc_cap)
+    if buf_ptr == 0:
+        return SffiBytesOut(status: -1, bytes: [], out_len: 0)
+    val out_slot = rt_alloc(8)
+    if out_slot == 0:
+        rt_free(buf_ptr)
+        return SffiBytesOut(status: -1, bytes: [], out_len: 0)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_i64(out_slot, 0, 0)
+    var args: [i64] = []
+    var i = 0
+    while i < prefix_args.len():
+        args.push(prefix_args[i])
+        i = i + 1
+    args.push(buf_ptr)
+    args.push(capacity)
+    args.push(out_slot)
+    val rc = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, args, args.len())
+    val raw_len = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(out_slot, 0)
+    val written = if raw_len > 0: raw_len else: 0
+    var bytes: [u8] = []
+    if capacity > 0 and written > 0:
+        val copy_len = if written <= capacity: written else: capacity
+        bytes = bytes_from_raw(buf_ptr, copy_len)
+    rt_free(buf_ptr)
+    rt_free(out_slot)
+    SffiBytesOut(status: rc, bytes: bytes, out_len: written)
+
+export spl_dlopen, spl_dlopen_checked, spl_dlsym, spl_dlsym_checked, spl_dlsym_process_checked, spl_dlclose
+export spl_wffi_call_i64, spl_wffi_call_i64_checked, spl_wffi_try_call_i64_out
+export spl_wffi_call_i64_with_bytes, spl_wffi_call_i64_into_bytes
+export SffiBytesOut, sffi_call_i64_into_bytes
+export bytes_zeroed, BYTES_ZEROED_MAX
+export DynI64FnSlot, DynLib, DynLoader
+export platform_name, platform_lib_extension, sffi_lib_candidates_for_platform, sffi_lib_candidates, sffi_select_lib_path_for_platform, sffi_lib_path

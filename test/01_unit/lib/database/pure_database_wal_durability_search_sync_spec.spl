@@ -1,0 +1,111 @@
+# PureDatabase WAL immediate durability under _wal_force_full and search() MVCC/FTS sync spec.
+# @req REQ-LIB-PURE-DATABASE-WAL-SEARCH-SYNC
+
+use std.spec.*
+use std.database.pure_sql.{PureDatabase, PureSearchAlgorithm}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{file_delete, file_exists, getpid, time_now_unix_micros}
+
+fn _temp_db_path(suffix: text) -> text:
+    "/tmp/pure_db_wal_search_sync_{getpid()}_{time_now_unix_micros()}_{suffix}.sdb"
+
+fn _cleanup_db(path: text):
+    if file_exists(path):
+        file_delete(path)
+    if file_exists(path + ".wal"):
+        file_delete(path + ".wal")
+    if file_exists(path + ".commit.lock"):
+        file_delete(path + ".commit.lock")
+
+describe "PureDatabase WAL durability and search MVCC/FTS sync":
+    it "preserves immediate durability on put() in open(path) after search() sets _wal_force_full":
+        val path = _temp_db_path("imm_put_after_search")
+        _cleanup_db(path)
+
+        var db = PureDatabase.open(path).unwrap()
+        expect(db.exec_sql("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)").is_ok()).to_equal(true)
+        expect(db.put("docs", [DbValue.Integer(value: 1), DbValue.Text(value: "alpha seed")]).unwrap()).to_equal(1)
+
+        # Trigger FTS build on file-backed DB (sets _wal_force_full = true)
+        val warm = db.fts5_search("docs", ["body"], "alpha", 5).unwrap()
+        expect(warm.len()).to_equal(1)
+        expect(warm[0].row.get("id").unwrap().to_text()).to_equal("1")
+
+        # Subsequent put() in immediate mode must persist immediately without close()/checkpoint()
+        expect(db.put("docs", [DbValue.Integer(value: 2), DbValue.Text(value: "beta durable")]).unwrap()).to_equal(1)
+
+        var reader = PureDatabase.open(path).unwrap()
+        val got2 = reader.get("docs", "id", DbValue.Integer(value: 2)).unwrap()
+        expect(got2.is_some()).to_equal(true)
+        expect(got2.unwrap().get("body").unwrap().to_text()).to_equal("beta durable")
+        val r_search = reader.fts5_search("docs", ["body"], "durable", 5).unwrap()
+        expect(r_search.len()).to_equal(1)
+        expect(r_search[0].row.get("id").unwrap().to_text()).to_equal("2")
+
+        reader.close().unwrap()
+        db.close().unwrap()
+        _cleanup_db(path)
+
+    it "reflects fast-path put, update_value_by_key, and delete_by_key in search() and BM25":
+        var db = PureDatabase.memory().unwrap()
+        expect(db.exec_sql("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)").is_ok()).to_equal(true)
+        expect(db.put("docs", [DbValue.Integer(value: 1), DbValue.Text(value: "alpha initial")]).unwrap()).to_equal(1)
+        expect(db.put("docs", [DbValue.Integer(value: 2), DbValue.Text(value: "gamma target")]).unwrap()).to_equal(1)
+
+        # Warm both BM25 cache and non-BM25 search
+        expect(db.fts5_search("docs", ["body"], "alpha", 5).unwrap().len()).to_equal(1)
+        expect(db.search("docs", ["body"], "gamma", PureSearchAlgorithm.Contains, 5).unwrap().len()).to_equal(1)
+
+        # Fast-path put() must invalidate FTS cache and sync MVCC before search()
+        expect(db.put("docs", [DbValue.Integer(value: 3), DbValue.Text(value: "omega fresh")]).unwrap()).to_equal(1)
+        val after_put = db.fts5_search("docs", ["body"], "omega", 5).unwrap()
+        expect(after_put.len()).to_equal(1)
+        expect(after_put[0].row.get("id").unwrap().to_text()).to_equal("3")
+        expect(db.search("docs", ["body"], "omega", PureSearchAlgorithm.Contains, 5).unwrap().len()).to_equal(1)
+
+        # Fast-path update_value_by_key() must invalidate FTS cache and reflect updated text
+        expect(db.update_value_by_key("docs", "id", DbValue.Integer(value: 1), "body", DbValue.Text(value: "delta rewritten")).unwrap()).to_equal(1)
+        expect(db.fts5_search("docs", ["body"], "alpha", 5).unwrap().len()).to_equal(0)
+        val after_upd = db.fts5_search("docs", ["body"], "rewritten", 5).unwrap()
+        expect(after_upd.len()).to_equal(1)
+        expect(after_upd[0].row.get("id").unwrap().to_text()).to_equal("1")
+
+        # Fast-path delete_by_key() must remove deleted row from search() and BM25
+        expect(db.delete_by_key("docs", "id", DbValue.Integer(value: 2)).unwrap()).to_equal(1)
+        expect(db.fts5_search("docs", ["body"], "gamma", 5).unwrap().len()).to_equal(0)
+        expect(db.search("docs", ["body"], "gamma", PureSearchAlgorithm.Contains, 5).unwrap().len()).to_equal(0)
+        expect(db.fts5_search("docs", ["body"], "omega", 5).unwrap().len()).to_equal(1)
+
+    it "reflects uncheckpointed WAL-replayed put, update, and delete rows in search() on reopen":
+        val path = _temp_db_path("wal_replay_search")
+        _cleanup_db(path)
+
+        var writer = PureDatabase.open(path).unwrap()
+        expect(writer.exec_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)").is_ok()).to_equal(true)
+        expect(writer.put("items", [DbValue.Integer(value: 1), DbValue.Text(value: "seedalpha keep")]).unwrap()).to_equal(1)
+        expect(writer.put("items", [DbValue.Integer(value: 2), DbValue.Text(value: "seedbeta remove")]).unwrap()).to_equal(1)
+        expect(writer.checkpoint().is_ok()).to_equal(true)
+
+        # Append uncheckpointed WAL transaction covering put, update, and delete
+        writer.set_auto_checkpoint(false)
+        expect(writer.put("items", [DbValue.Integer(value: 3), DbValue.Text(value: "walgamma added")]).unwrap()).to_equal(1)
+        expect(writer.update_value_by_key("items", "id", DbValue.Integer(value: 1), "body", DbValue.Text(value: "walalpha updated")).unwrap()).to_equal(1)
+        expect(writer.delete_by_key("items", "id", DbValue.Integer(value: 2)).unwrap()).to_equal(1)
+        expect(writer.commit_wal().is_ok()).to_equal(true)
+        expect(file_exists(path + ".wal")).to_equal(true)
+
+        # Reopen without closing/checkpointing writer: search() must see WAL-replayed state
+        var reopened = PureDatabase.open_deferred(path).unwrap()
+        expect(file_exists(path + ".wal")).to_equal(true)
+        expect(reopened.fts5_search("items", ["body"], "seedbeta", 5).unwrap().len()).to_equal(0)
+        expect(reopened.fts5_search("items", ["body"], "seedalpha", 5).unwrap().len()).to_equal(0)
+        val r_upd = reopened.fts5_search("items", ["body"], "walalpha", 5).unwrap()
+        expect(r_upd.len()).to_equal(1)
+        expect(r_upd[0].row.get("id").unwrap().to_text()).to_equal("1")
+        val r_put = reopened.fts5_search("items", ["body"], "walgamma", 5).unwrap()
+        expect(r_put.len()).to_equal(1)
+        expect(r_put[0].row.get("id").unwrap().to_text()).to_equal("3")
+        expect(reopened.search("items", ["body"], "walgamma", PureSearchAlgorithm.Contains, 5).unwrap().len()).to_equal(1)
+
+        reopened.close().unwrap()
+        _cleanup_db(path)

@@ -1,0 +1,52 @@
+#!/bin/sh
+# Only run the scan path in an isolated repository, as in the push guard's
+# recursive fixtures. Inject errors after output to exercise partial reads.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+repo="$tmp/example repo"
+mkdir -p "$repo/src/runtime" "$repo/tools" "$tmp/bin"
+git init -q "$repo"
+printf '#include "../../tools/one.h"\nint main(void) {return VALUE;}\n' > "$repo/src/runtime/a file.c"
+printf '#define VALUE 0\n' >"$repo/tools/one.h"
+git -C "$repo" add .
+git -C "$repo" -c user.name=fixture -c user.email=fixture@example.com commit -qm fixture
+export REAL_GIT="$(command -v git)" REAL_FIND="$(command -v find)"
+cat >"$tmp/bin/git" <<'SH'
+#!/bin/sh
+"$REAL_GIT" "$@" || exit $?
+if [ "$1" = "$FAULT" ]; then exit 8; fi
+SH
+cat >"$tmp/bin/find" <<'SH'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit $?
+case "$FAULT:$*" in
+    sources:*'*.c'*|headers:*'-quit'*|includes:*'*.h'*) exit 8 ;;
+esac
+SH
+chmod +x "$tmp/bin/git" "$tmp/bin/find"
+export PATH="$tmp/bin:$PATH" C_RUNTIME_COMPILES_SELFTEST_CHILD=1 C_RUNTIME_GREEN_MARKER_DIR="$tmp/cache"
+checks=0
+check() {
+    fault=$1 expected=$2 message=$3
+    shift 3
+    rc=0
+    FAULT=$fault sh scripts/check/check-c-runtime-compiles-push.shs --root "$repo" "$@" >"$tmp/result" 2>&1 || rc=$?
+    if [ "$rc" != "$expected" ] || ! grep -Fq "$message" "$tmp/result"; then
+        echo "unexpected result for $fault (rc=$rc)" >&2
+        cat "$tmp/result" >&2
+        exit 1
+    fi
+    checks=$((checks + 1))
+}
+check sources 2 'incomplete C source inventory'
+check archive 2 'could not materialise' --rev HEAD
+check includes 2 'incomplete relative include inventory' --rev HEAD
+check clean 0 'PASS — 1 file(s) compiled' --rev HEAD
+check ls-tree 2 'incomplete revision inventory' --rev HEAD
+check cached 0 'compile skipped' --rev HEAD
+printf '#include <uninstalled_fixture_external.h>\n' >"$repo/src/runtime/b.c"
+check headers 2 'incomplete runtime header lookup'
+check external 0 '1 file(s) compiled, 0 errors (1 skipped'
+echo "PASS $checks push inventory controls"

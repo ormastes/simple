@@ -1,0 +1,43 @@
+# @req REQ-SSPEC-COMPILER
+# The hosted C runtime's byte-array helpers must be STRONG definitions.
+# Regression: builder3 (sha256 7457b4b97e1a7a6a, 2026-12-08) failed every
+# compiling command with SCV-E-ADMISSION: snapshot-chunk-publish-failed. Its
+# link took libsimple_native_all.a (--runtime-path) after the fresh C runtime:
+# rt_array_new stayed the C owner (strong, first), but runtime_native.c's
+# weak rt_array_bytes_validate lost to the Rust archive's strong copy, which
+# answered -22 for every C-allocated array, so every file_write_bytes failed
+# before reaching open(2). The helpers must bind like their allocator: strong
+# on hosted targets, weak only on SimpleOS (pure-Simple core_array owner).
+use std.spec.{describe, it, expect, fail}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io_runtime.{process_run, file_delete, dir_remove_all}
+
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn symbol_binding(nm_out: text, name: text) -> text:
+    for line in nm_out.split("\n"):
+        val parts = line.trim().split(" ")
+        if parts.len() >= 3 and parts[parts.len() - 1] == name:
+            return parts[parts.len() - 2]
+    ""
+
+describe "hosted runtime_native.c byte-array helpers share rt_array_new's owner":
+    it "defines rt_array_new and the rt_array_bytes_* helpers as strong symbols":
+        match secure_temp_dir("{TMP_ROOT}", "hosted-array-bytes-owner-"):
+            case Err(reason): fail("temporary object directory unavailable: {reason}")
+            case Ok(root):
+                val object_path = root + "/runtime_native.o"
+                val (_, compile_err, compile_code) = process_run("clang", [
+                    "-c", "-O0", "-fPIC", "-std=gnu11", "-I", "src/runtime",
+                    "src/runtime/runtime_native.c", "-o", object_path])
+                expect(compile_code).to_equal(0)
+                if compile_code == 0:
+                    val (nm_out, _, nm_code) = process_run("nm", [object_path])
+                    expect(nm_code).to_equal(0)
+                    expect(symbol_binding(nm_out, "rt_array_new")).to_equal("T")
+                    expect(symbol_binding(nm_out, "rt_array_bytes_validate")).to_equal("T")
+                    expect(symbol_binding(nm_out, "rt_array_bytes_copy_checked")).to_equal("T")
+                    expect(symbol_binding(nm_out, "rt_array_bytes_store_checked")).to_equal("T")
+                    expect(file_delete(object_path)).to_equal(true)
+                expect(dir_remove_all(root)).to_equal(true)

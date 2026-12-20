@@ -1,0 +1,56 @@
+# @cover scripts/check/check-called-but-undefined-functions.shs 80%
+"""
+## Purpose and audience
+Purpose: prevention spec for doc/08_tracking/bug/arity_census_reaudit_declaration_side_defects_2026-08-04.md.
+The tree-wipe casualty class (a function called but defined nowhere) is guarded by
+scripts/check/check-called-but-undefined-functions.shs; this spec pins the gate's
+discriminator (selftest), fail-closed exits, and the filed baseline shape.
+Audience: maintainers of scripts/check/*.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "called-but-undefined-functions census gate":
+
+    it "selftest finds the one dangling call and no false positives":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available")
+        else:
+            step("run --selftest")
+            val (out, _err, code) = run_sh("sh scripts/check/check-called-but-undefined-functions.shs --selftest")
+            expect(code).to_equal(0)
+            expect(out).to_contain("PASS — selftest: 2 dangling calls found, 0 false positives")
+
+    it "fails closed on unknown flags and on an empty scan root":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available")
+        else:
+            step("unknown flag exits 2")
+            val (out1, _e1, code1) = run_sh("sh scripts/check/check-called-but-undefined-functions.shs --no-such-flag")
+            expect(code1).to_equal(2)
+            expect(out1).to_contain("ERROR — nothing was checked (unknown arg")
+            step("a root with no src/*.spl is ERROR, never a pass")
+            val (out2, _e2, code2) = run_sh("d=$(mktemp -d) && CCU_NO_GIT=1 sh scripts/check/check-called-but-undefined-functions.shs --root $d")
+            expect(code2).to_equal(2)
+            expect(out2).to_contain("ERROR — nothing was checked")
+
+    it "baseline rows are symbol|file, one per calling file, with no extern-census symbols":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available")
+        else:
+            step("count malformed rows in the filed baseline")
+            val cmd = "f=scripts/check/called_but_undefined_functions_baseline.txt; test -s $f && awk -F'|' 'NF != 2 || $2 !~ /[.]spl$/ || $1 ~ /^(rt|spl)_/ {b++} END {print \"bad=\" b+0 \" rows=\" NR}' $f"
+            val (out, _err, code) = run_sh(cmd)
+            expect(code).to_equal(0)
+            expect(out).to_contain("bad=0 ")

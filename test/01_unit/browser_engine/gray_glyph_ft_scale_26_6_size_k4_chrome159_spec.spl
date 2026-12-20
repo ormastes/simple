@@ -1,0 +1,79 @@
+"""
+## Purpose and audience
+Purpose: Pin the scale of a gray glyph's outline points (k = 4, one AAA
+sample per pixel) to FreeType's, against Chrome 159. FreeType scales a font
+unit by FT_MulFix(u, x_scale), where x_scale = FT_DivFix(size26_6, upem) is a
+16.16 number built from the 26.6 size. Simple scaled by the milli-px size
+(x_milli / 1000 / upem). That size is the 26.6 size rounded to milli-px, so
+it drops up to half a milli. A 13.3333 px button label at k = 4 is 3413/64 px
+(53.328125). As milli-px it is 53.328, so Liberation Sans `m` control
+y 1012 became 1686.498 / 64 (rounded down to 1686) where FreeType has
+1012 * 3413 / 2048 = 1686.5 (rounded up to 1687). That 1/64 px puts the
+first arch's chord end on the other side of a quarter-row tie. In Chrome the
+junction pixels are up to 37 levels darker.
+Audience: SFNT gray glyph rasterizer (`sfnt_glyf.spl` `_aaa_device_points`).
+
+Chrome oracle (Chrome for Testing 159, `--headless=new --disable-gpu
+--hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=4 --window-size=300,400 --screenshot`,
+2026-12-05): the page below. The `m` of `Forms` sits at device (119, 55),
+quarter phase 0. A linked Skia probe (FreeType outline + SkScan AAA) gives the
+same cells. With those two FreeType points moved down 1/64 px it gives
+Simple's cells, so the AAA port is exact and only the point scale differs.
+"""
+
+"""
+Traceability: REQ-WEB-GRAY-GLYPH-FT-SCALE-K4-001 - a gray glyph's points are FreeType's FT_MulFix by the 16.16 scale of the 26.6 size, as in Chrome.
+"""
+# @tag: unit, browser_engine, text, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 40
+val DEV_W: i32 = 1200
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>*{{box-sizing:border-box}}body{{margin:0;background:#fff;color:#172033}}button{{color:#172033;background:#fff;padding:8px;border:1px solid #94a3b8;border-radius:5px}}</style></head><body><button>Forms &amp; Media</button></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+fn _sample_text(px: [u32], pts: [[i32]], chrome: [[i32]], tol: i32) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val x = pts[i][0]
+        val y = pts[i][1]
+        val got = _rgb(px[y * DEV_W + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > tol or d < 0 - tol:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({x},{y})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+describe "Gray glyph points scaled by FreeType's 16.16 size scale at 4x (Chrome 159)":
+    it "AC-1: the 13.3333 px `m` arch junction shades as Chrome's":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        val pts: [[i32]] = [
+            [127, 56], [126, 57], [125, 58], [124, 59], [125, 59], [124, 60], [122, 60]
+        ]
+        val chrome: [[i32]] = [
+            [184, 186, 192], [139, 144, 153], [160, 164, 171], [204, 206, 210],
+            [41, 49, 67], [83, 90, 104], [23, 32, 51]
+        ]
+        expect(_sample_text(px, pts, chrome, 8)).to_equal(_want_text(pts, chrome))

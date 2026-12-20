@@ -1,0 +1,68 @@
+#!/bin/sh
+# Exercise both public paths without needing a native compiler.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/aot-roster-status.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+dir=$work/scripts/check
+mkdir -p "$dir"
+cp scripts/check/check-aot-lane-fences.shs "$dir/runner.shs"
+opt=$dir/aot_fence_roster_optout.txt
+: > "$opt"
+export AOT_FENCE_ONLY=check-native-tuple-to-text
+
+verify_status() {
+    expected=$1
+    shift
+    rc=0
+    sh "$dir/runner.shs" "$@" > "$work/log" 2>&1 || rc=$?
+    if [ "$rc" != "$expected" ]; then
+        cat "$work/log"
+        echo "Expected $expected, got $rc ($*)"
+        exit 1
+    fi
+}
+
+for mode in --roster normal; do
+    set --
+    if [ "$mode" = --roster ]; then set -- --roster; fi
+    verify_status 2 "$@"
+    echo 'echo ran > "$MARKER"' > "$dir/check-native-tuple-to-text.shs"
+    export MARKER="$work/ran"
+    : > "$dir/check-native-unassigned.shs"
+    verify_status 1 "$@"
+    echo check-native-unassigned > "$opt"
+    verify_status 1 "$@"
+    echo 'check-native-unassigned  Requires a separate platform' > "$opt"
+    test ! -e "$MARKER"
+    verify_status 0 "$@"
+    if [ "$mode" = normal ]; then grep -qx ran "$MARKER"; else test ! -e "$MARKER"; fi
+    rm "$dir/check-native-tuple-to-text.shs" "$dir/check-native-unassigned.shs"
+    : > "$opt"
+done
+echo "PASS AOT roster status (8 cases)"
+
+# Exercise compiler selection and each argument convention with a path
+# containing whitespace. A stale SIMPLE_BIN must never override Stage 3.
+export SIMPLE_BINARY="$work/stage 3" SIMPLE_BIN="$work/stale"
+export AOT_FENCE_LOG_DIR="$work/log dir"
+export AOT_FENCE_ONLY="check-native-build-entry-memory-budget check-native-text-to-i64-parses check-native-captured-record-callback check-native-if-val-option-payload"
+for name in $AOT_FENCE_ONLY; do
+    cat > "$dir/$name.shs" <<'STUB'
+set -eu
+test "$SIMPLE_BINARY" = "$SIMPLE_BIN"
+test "$SIMPLE_BINARY" = "${MARKER%/*}/stage 3"
+case "$0" in
+    *budget.shs) test "$1" = --candidate && test "$2" = "$SIMPLE_BINARY" || exit 1 ;;
+    *parses.shs) test "$1" = --binary && test "$2" = "$SIMPLE_BINARY" || exit 1 ;;
+    *callback.shs) test "$1" = "$SIMPLE_BINARY" && test -d "$2" || exit 1 ;;
+    *) test "$#" = 0 ;;
+esac
+echo ran >> "$MARKER"
+STUB
+done
+: > "$MARKER"
+verify_status 0
+test "$(wc -l < "$MARKER")" -eq 4
+echo 'PASS AOT compiler selection (4 conventions)'

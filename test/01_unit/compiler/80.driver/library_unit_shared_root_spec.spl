@@ -1,0 +1,28 @@
+use std.spec
+use compiler.driver.driver_build.library_unit_plan_v1.{library_unit_decl_parse_v1, library_unit_path_normalize_v1}
+
+fn listed_source(target: text) -> text:
+    "project:\n  name: fixture\n  type: library\n  source_paths:\n    - \"" + target + "\"\n"
+
+describe "Generated library manifest source roots":
+    it "matches general normalization for relative and absolute roots and Unicode tails":
+        for base in ["src/lib/unit_manifests/core", "a/b", "/a/b", "/a", "a", "../src"]:
+            for rel in ["../../common/日本.spl", "../../.hidden/a..b", "../../", "../../x/../y", "../..//x", "../.././x", "../../../x", "../../x/", "../legacy"]:
+                val decl = library_unit_decl_parse_v1(base, listed_source(rel)).unwrap()
+                expect(decl.sources[0]).to_equal(library_unit_path_normalize_v1(base, rel))
+
+    it "keeps declaration order and rejects aliases across normalized and ordinary rows":
+        val first = listed_source("../../common/a.spl")
+        val ordered = first + "    - \"../other.spl\"\n"
+        val decl = library_unit_decl_parse_v1("root/a/b", ordered).unwrap()
+        expect(decl.sources).to_equal(["root/common/a.spl", "root/a/other.spl"])
+        val duplicate = first + "    - \"../../common/./a.spl\"\n"
+        expect(library_unit_decl_parse_v1("root/a/b", duplicate).is_err()).to_equal(true)
+
+    it "rejects absolute paths after a row with a shared parent prefix":
+        val first = listed_source("../../common/ไทย.spl")
+        for target in ["/var/a.spl", "D:/src/a.spl", "\\\\server/share.spl"]:
+            val source = first + "    - \"" + target + "\"\n"
+            match library_unit_decl_parse_v1("src/lib/unit_manifests/core", source):
+                case Ok(_): fail("accepted absolute source path")
+                case Err(reason): expect(reason).to_contain("is absolute")

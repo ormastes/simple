@@ -1,0 +1,133 @@
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use app.scv.solver_commands_v1.{scv_solver_command_v1}
+use test.fixtures.scv.scv_config_fixture_v1.{scv_config_fixture_source_v1}
+
+fn _solver_tmp(tag: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    val root = "{base}/scv_solver_cmd_{tag}_{current_time_ms()}"
+    dir_remove_all(root)
+    expect(dir_create_all(root + "/config")).to_equal(true)
+    root
+
+fn _write_lock(root: text, domain: text, parser_id: text, model_id: text, solver_id: text, schema_name: text, policy_rev: text) -> text:
+    expect(dir_create_all(root + "/plugins/p")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/m")).to_equal(true)
+    expect(dir_create_all(root + "/plugins/s")).to_equal(true)
+    val pb = "p-art".bytes()
+    val mb = "m-art".bytes()
+    val sb = "s-art".bytes()
+    val ps = sha256_u8_hex(pb)
+    val ms = sha256_u8_hex(mb)
+    val ss = sha256_u8_hex(sb)
+    val p_domain = if domain == "source.simple": "source.bytes" else: domain
+    val p_schema = if domain == "source.simple": "raw-bytes-v1" else: schema_name
+    val pm = "schema_version: 1\nprovider_id: \"{parser_id}\"\ndomain: \"{p_domain}\"\nrole: \"parser\"\nartifact_path: \"plugins/p/a.bin\"\nartifact_sha256: \"{ps}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"{p_schema}\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val mm = "schema_version: 1\nprovider_id: \"{model_id}\"\ndomain: \"{domain}\"\nrole: \"model\"\nartifact_path: \"plugins/m/a.bin\"\nartifact_sha256: \"{ms}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"{schema_name}\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val sm = "schema_version: 1\nprovider_id: \"{solver_id}\"\ndomain: \"{domain}\"\nrole: \"solver\"\nartifact_path: \"plugins/s/a.bin\"\nartifact_sha256: \"{ss}\"\nbuild_identity: \"b1\"\nabi_version: \"scv-provider-abi-v1\"\nprovider_schema: \"{schema_name}\"\npolicy_revision: \"{policy_rev}\"\nhost_capability: \"host:builtin-in-process-v1\"\n"
+    val lock = [
+        "schema_version: 1",
+        "providers |provider_id, domain, role, plugin_manifest, manifest_sha256, artifact_path, artifact_sha256, lock_digest, build_identity, abi_version, provider_schema, policy_revision, host_capability|",
+        "    \"{parser_id}\", \"{p_domain}\", \"parser\", \"plugins/p/plugin.sdn\", \"{sha256_u8_hex(pm.bytes())}\", \"plugins/p/a.bin\", \"{ps}\", \"{ps}\", \"b1\", \"scv-provider-abi-v1\", \"{p_schema}\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"{model_id}\", \"{domain}\", \"model\", \"plugins/m/plugin.sdn\", \"{sha256_u8_hex(mm.bytes())}\", \"plugins/m/a.bin\", \"{ms}\", \"{ms}\", \"b1\", \"scv-provider-abi-v1\", \"{schema_name}\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+        "    \"{solver_id}\", \"{domain}\", \"solver\", \"plugins/s/plugin.sdn\", \"{sha256_u8_hex(sm.bytes())}\", \"plugins/s/a.bin\", \"{ss}\", \"{ss}\", \"b1\", \"scv-provider-abi-v1\", \"{schema_name}\", \"{policy_rev}\", \"host:builtin-in-process-v1\"",
+    ].join("\n") + "\n"
+    expect(file_write_bytes(root + "/plugins/p/plugin.sdn", pm.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/m/plugin.sdn", mm.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/s/plugin.sdn", sm.bytes())).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/p/a.bin", pb)).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/m/a.bin", mb)).to_equal(true)
+    expect(file_write_bytes(root + "/plugins/s/a.bin", sb)).to_equal(true)
+    expect(file_write_bytes(root + "/config/scv-providers.lock.sdn", lock.bytes())).to_equal(true)
+    sha256_u8_hex(lock.bytes())
+
+describe "SCV solver_commands_v1 CLI":
+    it "prints usage and rejects unknown subcommands fail-closed":
+        val help = scv_solver_command_v1("", ["--help"])
+        expect(help.exit_code).to_equal(0)
+        expect(help.output).to_contain("scv solve")
+        expect(help.output).to_contain("publication_authorized: false")
+        val bad = scv_solver_command_v1("", ["bogus"])
+        expect(bad.exit_code).to_equal(1)
+        expect(bad.output).to_contain("invalid_request")
+
+    it "runs validated 3-way config solve and persists conflicts on downgrade":
+        val root = _solver_tmp("cfg")
+        val lock_pin = _write_lock(root, "config.sdn",
+            "scv.parser.sdn-strict.v1", "scv.model.scv-config-v1.v1", "scv.solver.scv-config-v1.v1",
+            "scv-config-v1", "policy-v1")
+        val base = scv_config_fixture_source_v1()
+        val left = base.replace("gateway_profile: \"team_gateway\"", "gateway_profile: \"edge_gateway\"")
+        val right = base.replace("edit_debounce_ms: 150", "edit_debounce_ms: 250")
+        expect(file_write_bytes(root + "/base.sdn", base.bytes())).to_equal(true)
+        expect(file_write_bytes(root + "/left.sdn", left.bytes())).to_equal(true)
+        expect(file_write_bytes(root + "/right.sdn", right.bytes())).to_equal(true)
+
+        val ok = scv_solver_command_v1(root, [
+            "config", "--base", root + "/base.sdn", "--left", root + "/left.sdn", "--right", root + "/right.sdn",
+            "--lock-sha256", lock_pin, "--validate", "--out", root + "/merged.sdn"
+        ])
+        expect(ok.exit_code).to_equal(0)
+        expect(ok.output).to_contain("status: proposed")
+        expect(ok.output).to_contain("validation_status: validated")
+
+        val bad_left = base.replace("allow_secure_downgrade: false", "allow_secure_downgrade: true")
+        expect(file_write_bytes(root + "/bad_left.sdn", bad_left.bytes())).to_equal(true)
+        val conflict = scv_solver_command_v1(root, [
+            "config", "--base", root + "/base.sdn", "--left", root + "/bad_left.sdn", "--right", root + "/base.sdn",
+            "--lock-sha256", lock_pin, "--validate", "--save-conflicts"
+        ])
+        expect(conflict.exit_code).to_equal(1)
+        expect(conflict.output).to_contain("CONFIG_POLICY_DOWNGRADE")
+        dir_remove_all(root)
+
+    it "runs source and simple solvers and fails closed without a lock pin":
+        val root = _solver_tmp("src")
+        expect(file_write_bytes(root + "/b.spl", "fn f() -> i64:\n    1\n".bytes())).to_equal(true)
+        expect(file_write_bytes(root + "/l.spl", "fn f() -> i64:\n    2\n".bytes())).to_equal(true)
+        expect(file_write_bytes(root + "/r.spl", "fn f() -> i64:\n    1\n".bytes())).to_equal(true)
+        val no_pin = scv_solver_command_v1(root, [
+            "source", "--base", root + "/b.spl", "--left", root + "/l.spl", "--right", root + "/r.spl"
+        ])
+        expect(no_pin.exit_code).to_equal(1)
+        expect(no_pin.output).to_contain("needs_inputs")
+
+        val lock_pin = _write_lock(root, "source.simple",
+            "scv.parser.raw-bytes.v1", "scv.model.simple-entity-edits.v1", "scv.solver.simple-entity-edits.v1",
+            "simple-entity-edits-v1", "policy-v1")
+        val simple_res = scv_solver_command_v1(root, [
+            "simple", "--base", root + "/b.spl", "--left", root + "/l.spl", "--right", root + "/r.spl",
+            "--lock-sha256", lock_pin, "--out", root + "/out.spl"
+        ])
+        expect(simple_res.exit_code).to_equal(1)
+        expect(simple_res.output).to_contain("unqualified-builtin-execution")
+        dir_remove_all(root)
+
+    it "saves, lists, loads, and resolves durable conflict records":
+        val root = _solver_tmp("conflicts")
+        val save = scv_solver_command_v1(root, [
+            "conflicts", "--save", "--key", "k-conflict-1", "--domain", "config.sdn",
+            "--code", "CONFIG_KEY_CONFLICT", "--subject", "scv.capture.edit_debounce_ms",
+            "--policy-revision", "policy-v1"
+        ])
+        expect(save.exit_code).to_equal(0)
+        expect(save.output).to_contain("conflict_saved")
+
+        val listed = scv_solver_command_v1(root, ["conflicts"])
+        expect(listed.exit_code).to_equal(0)
+        expect(listed.output).to_contain("k-conflict-1")
+
+        val loaded = scv_solver_command_v1(root, ["conflicts", "--key", "k-conflict-1"])
+        expect(loaded.exit_code).to_equal(0)
+        expect(loaded.output).to_contain("CONFIG_KEY_CONFLICT")
+
+        val resolved = scv_solver_command_v1(root, [
+            "resolve", "--key", "k-conflict-1", "--resolution-root", "sha256_res_1", "--resolver", "reviewer-1"
+        ])
+        expect(resolved.exit_code).to_equal(0)
+        expect(resolved.output).to_contain("conflict_resolved")
+        dir_remove_all(root)

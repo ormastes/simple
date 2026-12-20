@@ -1,0 +1,107 @@
+# Prevention spec for Bug: schema_exact_binding_admits_implicit_any_erasure_2026-11-07
+# Dedicated prevention checks proving concrete schema binding and generic v2
+# canonicalization refuse unbound names, bare dynamic tags, and Any erasure.
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.cache_contract.generic_type_binder_v2.{GenericTypeBinderV2}
+use compiler.common.data.data_semantic_type_identity_v1.{
+    DataSemanticTypeIdentityV1,
+    data_semantic_type_identity_equal_v1, data_semantic_type_identity_valid_v1}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.data_semantic_type_identity_v1.*
+use compiler.hir.data_type_binding_v1.*
+
+fn make_schema_binder_owner_v1(source: text, path: text, mod_name: text) -> HirLowering:
+    val parsed = parse_and_build_module_checked_reference_v1(source, path).unwrap()
+    val surfaces = module_surfaces_from_modules(
+        {mod_name: parsed},
+        [SourceFile(path: path, content: source, module_name: mod_name)]
+    ).unwrap()
+    var lowering = hirlowering_for_module(path, surfaces)
+    lowering.begin_module(path)
+    val prepared = lowering.data_prepare_module_type_bindings_v1(parsed)
+    expect(prepared.is_ok()).to_equal(true)
+    lowering
+
+fn bind_schema_text_v1(owner: HirLowering, spelling: text, path: text) -> Result<DataSemanticTypeIdentityV1, text>:
+    var mutable_owner = owner
+    mutable_owner.data_bind_type_text_identity_v1(spelling, path)
+
+fn make_binder_v2(owner: HirLowering, name: text, depth: i64, index: i64) -> (HirLowering, GenericTypeBinderV2):
+    var updated = owner
+    var symbols = updated.symbols
+    val sym = symbols.define(name, SymbolKind.TypeParam, None, Span.empty(), Visibility.Private, false, Some("pkg/schema.spl"))
+    updated.symbols = symbols
+    (updated, GenericTypeBinderV2(symbol_id: sym.id, source_name: name, scope_depth: depth, index: index, kind: "type"))
+
+describe "Schema exact binding refuses implicit Any erasure across compound and generic shapes":
+    it "rejects unknown names bare dynamic shorthands and nested unknowns":
+        val source = "struct NodeView:\n    id: i64\n"
+        val owner = make_schema_binder_owner_v1(source, "pkg/schema.spl", "pkg.schema")
+
+        step("Verify unknown names and explicit/internal Any spellings fail closed")
+        expect(bind_schema_text_v1(owner, "UnknownSchema", "pkg/schema.spl").is_err()).to_equal(true)
+        expect(bind_schema_text_v1(owner, "Any", "pkg/schema.spl").is_err()).to_equal(true)
+        expect(bind_schema_text_v1(owner, "any", "pkg/schema.spl").is_err()).to_equal(true)
+        expect(bind_schema_text_v1(owner, "__any", "pkg/schema.spl").is_err()).to_equal(true)
+
+        step("Verify nested containers carrying unbound names or bare Result/Dict fail closed")
+        expect(bind_schema_text_v1(owner, "Result", "pkg/schema.spl").is_err()).to_equal(true)
+        expect(bind_schema_text_v1(owner, "Dict", "pkg/schema.spl").is_err()).to_equal(true)
+        expect(bind_schema_text_v1(owner, "fn", "pkg/schema.spl").is_err()).to_equal(true)
+        expect(bind_schema_text_v1(owner, "Option<MissingElem>", "pkg/schema.spl").is_err()).to_equal(true)
+        expect(bind_schema_text_v1(owner, "Result<text, MissingErr>", "pkg/schema.spl").is_err()).to_equal(true)
+        expect(bind_schema_text_v1(owner, "Dict<text, MissingVal>", "pkg/schema.spl").is_err()).to_equal(true)
+        expect(bind_schema_text_v1(owner, "[MissingArrayElem]", "pkg/schema.spl").is_err()).to_equal(true)
+
+    it "admits concrete primitives containers nominal structs and aliases identically":
+        val source = "struct NodeView:\n    id: i64\n\ntype NodeAlias = NodeView\n"
+        val owner = make_schema_binder_owner_v1(source, "pkg/schema.spl", "pkg.schema")
+
+        step("Bind concrete primitive, collection, and declared nominal spellings")
+        val prim_id = bind_schema_text_v1(owner, "i64", "pkg/schema.spl").unwrap()
+        val array_id = bind_schema_text_v1(owner, "[u64?]", "pkg/schema.spl").unwrap()
+        val dict_id = bind_schema_text_v1(owner, "Dict<text, i64>", "pkg/schema.spl").unwrap()
+        val res_id = bind_schema_text_v1(owner, "Result<text, i64>", "pkg/schema.spl").unwrap()
+        val nominal_id = bind_schema_text_v1(owner, "NodeView", "pkg/schema.spl").unwrap()
+        val alias_id = bind_schema_text_v1(owner, "NodeAlias", "pkg/schema.spl").unwrap()
+
+        expect(data_semantic_type_identity_valid_v1(prim_id)).to_equal(true)
+        expect(data_semantic_type_identity_valid_v1(array_id)).to_equal(true)
+        expect(data_semantic_type_identity_valid_v1(dict_id)).to_equal(true)
+        expect(data_semantic_type_identity_valid_v1(res_id)).to_equal(true)
+        expect(data_semantic_type_identity_equal_v1(nominal_id, alias_id)).to_equal(true)
+        expect(data_semantic_type_identity_equal_v1(prim_id, nominal_id)).to_equal(false)
+
+    it "prevents Any or Error inside generic_type_canonical_v2 while allowing valid bound params":
+        var owner = make_schema_binder_owner_v1("fn anchor() -> i64:\n    0\n", "pkg/schema.spl", "pkg.schema")
+        val (owner2, binder_t) = make_binder_v2(owner, "T", 0, 0)
+        owner = owner2
+
+        val any_ty = HirType(kind: HirTypeKind.Any, span: Span.empty())
+        val err_ty = HirType(kind: HirTypeKind.Error, span: Span.empty())
+        val str_ty = HirType(kind: HirTypeKind.Str, span: Span.empty())
+        val opt_any = HirType(kind: HirTypeKind.Optional(any_ty), span: Span.empty())
+        val dict_any = HirType(kind: HirTypeKind.Dict(str_ty, any_ty), span: Span.empty())
+        val bound_t = HirType(kind: HirTypeKind.TypeParam("T", []), span: Span.empty())
+        val dict_bound = HirType(kind: HirTypeKind.Dict(str_ty, bound_t), span: Span.empty())
+
+        step("Ensure erased Any/Error leaves fail closed even inside composite generic nodes")
+        expect(owner.generic_type_canonical_v2(any_ty, []).is_err()).to_equal(true)
+        expect(owner.generic_type_canonical_v2(err_ty, []).is_err()).to_equal(true)
+        expect(owner.generic_type_canonical_v2(opt_any, [binder_t]).is_err()).to_equal(true)
+        expect(owner.generic_type_canonical_v2(dict_any, [binder_t]).is_err()).to_equal(true)
+        expect(owner.generic_type_canonical_v2(bound_t, []).is_err()).to_equal(true)
+
+        step("Ensure properly bound generic parameter T inside Dict<text, T> succeeds")
+        val canonical = owner.generic_type_canonical_v2(dict_bound, [binder_t])
+        expect(canonical.is_ok()).to_equal(true)

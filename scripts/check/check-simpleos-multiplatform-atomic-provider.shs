@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+error() { echo "ERROR — nothing was checked: $*" >&2; exit 2; }
+fail() { echo "FAIL — $*" >&2; exit 1; }
+work_dir=$(mktemp -d) || error "cannot create probe directory"
+trap 'rm -rf "$work_dir"' EXIT
+host_cc=${CC:-clang}
+cross_cc=${CROSS_CC:-clang}
+if [ -z "${CROSS_CC:-}" ] && [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
+    cross_cc=/opt/homebrew/opt/llvm/bin/clang
+fi
+probe="$repo_root/test/01_unit/os/libc/simpleos_baremetal_atomic_shared_test.c"
+
+[ -s "$probe" ] || error "missing atomic probe $probe"
+for tool in "$host_cc" "$cross_cc" grep; do
+    command -v "$tool" >/dev/null 2>&1 || error "missing $tool"
+done
+
+"$host_cc" -O2 -pthread "$probe" -o "$work_dir/shared-host" || fail "host probe compilation"
+"$work_dir/shared-host" || fail "host contention and ABI probe"
+
+"$cross_cc" --target=aarch64-unknown-none-elf \
+    -DSIMPLEOS_FREESTANDING_ATOMIC_PROBE -O2 -ffreestanding -nostdlib \
+    -c "$probe" -o "$work_dir/shared-aarch64.o" || fail "aarch64 .o compilation"
+[ -s "$work_dir/shared-aarch64.o" ] || fail "missing aarch64 .o output"
+"$cross_cc" --target=aarch64-unknown-none-elf \
+    -DSIMPLEOS_FREESTANDING_ATOMIC_PROBE -O2 -ffreestanding -nostdlib \
+    -S "$probe" -o "$work_dir/shared-aarch64.s" || fail "aarch64 .s compilation"
+[ -s "$work_dir/shared-aarch64.s" ] || fail "missing aarch64 .s output"
+grep -Eq '^[[:space:]]*(ldaxr|casal|ldadd(a|al|l)?)[[:space:]]' "$work_dir/shared-aarch64.s" || fail "aarch64 missing ldaxr|casal|ldadd"
+grep -Eq '^[[:space:]]*(stlxr|casal|ldadd(a|al|l)?)[[:space:]]' "$work_dir/shared-aarch64.s" || fail "aarch64 missing stlxr|casal|ldadd"
+
+"$cross_cc" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d \
+    -DSIMPLEOS_FREESTANDING_ATOMIC_PROBE -O2 -ffreestanding -nostdlib \
+    -c "$probe" -o "$work_dir/shared-rv64.o" || fail "rv64 .o compilation"
+[ -s "$work_dir/shared-rv64.o" ] || fail "missing rv64 .o output"
+"$cross_cc" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d \
+    -DSIMPLEOS_FREESTANDING_ATOMIC_PROBE -O2 -ffreestanding -nostdlib \
+    -S "$probe" -o "$work_dir/shared-rv64.s" || fail "rv64 .s compilation"
+[ -s "$work_dir/shared-rv64.s" ] || fail "missing rv64 .s output"
+grep -Eq '^[[:space:]]*(amoadd|lr)\.d(\.aqrl|\.aq|\.rl)?[[:space:]]' "$work_dir/shared-rv64.s" || fail "rv64 missing atomic load"
+grep -Eq '^[[:space:]]*(sc|amoadd)\.d(\.aqrl|\.aq|\.rl)?[[:space:]]' "$work_dir/shared-rv64.s" || fail "rv64 missing atomic store"
+printf 'PASS — 3 probes checked: host and shared AArch64/RV64 atomic ABI, contention, and target instructions\n'

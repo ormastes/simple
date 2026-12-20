@@ -1,0 +1,194 @@
+# Caret <-> Browser workspace & smux pane coordination (Phase 3).
+# Maps (smux_session_id, window_id, pane_id) <-> (task_id, tab_id, attachment_id)
+# through BrowserServiceBroker without creating duplicate tabs or second Caret tasks.
+# Intentionally decoupled from app.llm_caret.provider.
+
+use common.types.{Count, Millis}
+use app.browser.service.types.{BrowserServiceError, browser_service_error}
+use app.browser.service.ipc_auth.{BrowserIpcConnection}
+use app.browser.service.broker.{BrowserServiceBroker}
+
+@allow(primitive_api)  # Visual controller ownership and binding liveness flags
+pub struct BrowserPaneBinding:
+    smux_session_id: text
+    window_id: text
+    pane_id: text
+    task_id: text
+    tab_id: text
+    attachment_id: text
+    host_kind: text
+    is_visual_controller: bool
+    control_epoch: Count
+    active: bool
+
+pub struct CaretTaskLink:
+    task_id: text
+    tab_id: text
+    transcript_entries: [text]
+    pending_approvals: [text]
+    active_workspace: text
+    agent_count: Count
+
+class CaretBrowserCoordinator:
+    tasks: [CaretTaskLink]
+    bindings: [BrowserPaneBinding]
+
+impl CaretBrowserCoordinator:
+    static fn new() -> CaretBrowserCoordinator:
+        CaretBrowserCoordinator(tasks: [], bindings: [])
+
+    fn _find_task_idx(task_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.tasks.len():
+            if self.tasks[i].task_id == task_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_binding_idx(smux_session: text, window_id: text, pane_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.bindings.len():
+            val b = self.bindings[i]
+            if b.active and b.smux_session_id == smux_session and b.window_id == window_id and b.pane_id == pane_id:
+                return i
+            i = i + 1
+        -1
+
+    me bind_task(task_id: text, tab_id: text, workspace: text) -> CaretTaskLink:
+        val tidx = self._find_task_idx(task_id)
+        if tidx >= 0:
+            var existing = self.tasks[tidx]
+            existing.tab_id = tab_id
+            existing.active_workspace = workspace
+            self.tasks[tidx] = existing
+            return existing
+        val link = CaretTaskLink(
+            task_id: task_id,
+            tab_id: tab_id,
+            transcript_entries: [],
+            pending_approvals: [],
+            active_workspace: workspace,
+            agent_count: Count(value: 1)
+        )
+        self.tasks.push(link)
+        link
+
+    me append_transcript(task_id: text, entry: text) -> Result<(), BrowserServiceError>:
+        val tidx = self._find_task_idx(task_id)
+        if tidx < 0:
+            return Err(browser_service_error("task_not_found", "Caret task {task_id} not found", false))
+        var task = self.tasks[tidx]
+        task.transcript_entries.push(entry)
+        self.tasks[tidx] = task
+        Ok(())
+
+    me add_pending_approval(task_id: text, approval_id: text) -> Result<(), BrowserServiceError>:
+        val tidx = self._find_task_idx(task_id)
+        if tidx < 0:
+            return Err(browser_service_error("task_not_found", "Caret task {task_id} not found", false))
+        var task = self.tasks[tidx]
+        if not task.pending_approvals.contains(approval_id):
+            task.pending_approvals.push(approval_id)
+        self.tasks[tidx] = task
+        Ok(())
+
+    me resolve_pending_approval(task_id: text, approval_id: text) -> Result<(), BrowserServiceError>:
+        val tidx = self._find_task_idx(task_id)
+        if tidx < 0:
+            return Err(browser_service_error("task_not_found", "Caret task {task_id} not found", false))
+        var task = self.tasks[tidx]
+        var kept: [text] = []
+        for item in task.pending_approvals:
+            if item != approval_id:
+                kept.push(item)
+        task.pending_approvals = kept
+        self.tasks[tidx] = task
+        Ok(())
+
+    @allow(primitive_api)  # Internal view attachment helper taking visual controller ownership flag
+    me _attach_workspace(broker: BrowserServiceBroker, conn: BrowserIpcConnection, task_id: text, workspace: text, host_kind: text, is_visual_controller: bool, smux_session: text, window_id: text, pane_id: text, w: Count, h: Count, now_ms: Millis) -> Result<BrowserPaneBinding, BrowserServiceError>:
+        val tidx = self._find_task_idx(task_id)
+        if tidx < 0:
+            return Err(browser_service_error("task_not_found", "Caret task {task_id} not found", false))
+        var task = self.tasks[tidx]
+        val existing_idx = self._find_binding_idx(smux_session, window_id, pane_id)
+        if existing_idx >= 0:
+            val existing = self.bindings[existing_idx]
+            if existing.tab_id == task.tab_id:
+                task.active_workspace = workspace
+                self.tasks[tidx] = task
+                return Ok(existing)
+
+        val att_res = broker.attach_view(conn, task.tab_id, host_kind, pane_id, is_visual_controller, w, h, now_ms)
+        if att_res.is_err():
+            return Err(att_res.unwrap_err())
+        val att = att_res.unwrap()
+        val lease_opt = broker.get_lease(task.tab_id)
+        val epoch = if lease_opt.is_some(): lease_opt!.control_epoch else: Count(value: 1)
+
+        if is_visual_controller:
+            var bi: i64 = 0
+            while bi < self.bindings.len():
+                if self.bindings[bi].active and self.bindings[bi].tab_id == task.tab_id and self.bindings[bi].is_visual_controller:
+                    var old_b = self.bindings[bi]
+                    old_b.is_visual_controller = false
+                    self.bindings[bi] = old_b
+                bi = bi + 1
+
+        val binding = BrowserPaneBinding(
+            smux_session_id: smux_session,
+            window_id: window_id,
+            pane_id: pane_id,
+            task_id: task_id,
+            tab_id: task.tab_id,
+            attachment_id: att.attachment_id,
+            host_kind: host_kind,
+            is_visual_controller: is_visual_controller,
+            control_epoch: epoch,
+            active: true
+        )
+        self.bindings.push(binding)
+        task.active_workspace = workspace
+        self.tasks[tidx] = task
+        Ok(binding)
+
+    me show_in_browser(broker: BrowserServiceBroker, conn: BrowserIpcConnection, task_id: text, smux_session: text, window_id: text, pane_id: text, win_w: Count, win_h: Count, now_ms: Millis) -> Result<BrowserPaneBinding, BrowserServiceError>:
+        self._attach_workspace(broker, conn, task_id, "browser", "browser_window", true, smux_session, window_id, pane_id, win_w, win_h, now_ms)
+
+    me continue_in_caret(broker: BrowserServiceBroker, conn: BrowserIpcConnection, task_id: text, smux_session: text, window_id: text, pane_id: text, cols: Count, rows: Count, now_ms: Millis) -> Result<BrowserPaneBinding, BrowserServiceError>:
+        self._attach_workspace(broker, conn, task_id, "caret", "smux", false, smux_session, window_id, pane_id, cols, rows, now_ms)
+
+    me detach_pane(broker: BrowserServiceBroker, smux_session: text, window_id: text, pane_id: text) -> Result<(), BrowserServiceError>:
+        val bidx = self._find_binding_idx(smux_session, window_id, pane_id)
+        if bidx < 0:
+            return Err(browser_service_error("binding_not_found", "Pane {smux_session}/{window_id}/{pane_id} is not bound", false))
+        val target = self.bindings[bidx]
+        val det = broker.detach_view(target.attachment_id)
+        if det.is_err():
+            return det
+        var kept: [BrowserPaneBinding] = []
+        var i: i64 = 0
+        while i < self.bindings.len():
+            if i != bidx:
+                kept.push(self.bindings[i])
+            i = i + 1
+        self.bindings = kept
+        Ok(())
+
+    fn get_task(task_id: text) -> CaretTaskLink?:
+        val tidx = self._find_task_idx(task_id)
+        if tidx < 0:
+            return None
+        Some(self.tasks[tidx])
+
+    fn active_bindings_for_tab(tab_id: text) -> [BrowserPaneBinding]:
+        var out: [BrowserPaneBinding] = []
+        for b in self.bindings:
+            if b.active and b.tab_id == tab_id:
+                out.push(b)
+        out
+
+    fn binding_count_for_tab(tab_id: text) -> Count:
+        Count(value: self.active_bindings_for_tab(tab_id).len().to_i64())
+
+export BrowserPaneBinding, CaretTaskLink, CaretBrowserCoordinator

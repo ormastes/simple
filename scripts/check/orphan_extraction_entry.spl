@@ -1,0 +1,72 @@
+# Entry for scripts/check/check-orphan-extractions.shs: runs the pure
+# app.audit.orphan_extraction ratchet over the TRACKED tree.
+#
+# Inputs come from git so that build/ snapshots and untracked scratch files
+# never count as importers (the audit's fail-open warning):
+#   files        = `git ls-files src`
+#   import lines = `git grep -E '^\s*(pub +)?(use|export|import) '` over the
+#                  tracked .spl files in src/, test/ and examples/
+# Allowlist: scripts/check/orphan_extraction_allowlist.txt (path  # reason).
+#
+# Usage: bin/simple run scripts/check/orphan_extraction_entry.spl -- [--list] [<allowlist>]
+#   --list   print every current orphan (one path per line) and exit 0; use it
+#            to review findings, never to blindly regenerate the allowlist.
+# Last stdout line is the verdict; exit 0 PASS / 1 FAIL / 2 ERROR.
+
+use app.audit.orphan_extraction.{
+    orphan_extraction_report_v1, orphan_extraction_exit_code_v1, orphan_extraction_verdict_v1,
+    orphan_allowlist_parse, orphan_candidate_paths, orphan_findings}
+use app.io.mod.{file_exists, file_read}
+use std.io_runtime.{get_args, process_run}
+
+val DEFAULT_ALLOWLIST = "scripts/check/orphan_extraction_allowlist.txt"
+
+fn _user_args() -> [text]:
+    var out: [text] = []
+    var seen = false
+    for a in get_args():
+        if seen:
+            if not (out.len() == 0 and a == "--"):
+                out.push(a)
+        elif a.ends_with("orphan_extraction_entry.spl"):
+            seen = true
+    out
+
+fn _lines(stdout: text) -> [text]:
+    var out: [text] = []
+    for raw in stdout.replace("\r", "").split("\n"):
+        if raw.trim() != "":
+            out.push(raw)
+    out
+
+fn main() -> i64:
+    var list_only = false
+    var allowlist_path = DEFAULT_ALLOWLIST
+    for a in _user_args():
+        if a == "--list":
+            list_only = true
+        else:
+            allowlist_path = a
+    val (files_out, files_err, files_rc) = process_run("git", ["ls-files", "--", "src"])
+    if files_rc != 0:
+        print("ERROR — nothing was checked (git ls-files failed: {files_err.trim()})")
+        return 2
+    val (grep_out, grep_err, grep_rc) = process_run("git", ["grep", "-I", "-E",
+        "^[[:space:]]*(pub +)?(use|export|import) ", "--",
+        "src/*.spl", "test/*.spl", "examples/*.spl"])
+    if grep_rc != 0 and grep_rc != 1:
+        print("ERROR — nothing was checked (git grep failed rc={grep_rc}: {grep_err.trim()})")
+        return 2
+    val files = _lines(files_out)
+    val import_lines = _lines(grep_out)
+    if list_only:
+        for p in orphan_findings(orphan_candidate_paths(files), import_lines):
+            print(p)
+        return 0
+    if not file_exists(allowlist_path):
+        print("ERROR — nothing was checked (missing allowlist: {allowlist_path})")
+        return 2
+    val allowlist = orphan_allowlist_parse(file_read(allowlist_path) ?? "")
+    val report = orphan_extraction_report_v1(files, import_lines, allowlist)
+    print(orphan_extraction_verdict_v1(report).trim())
+    orphan_extraction_exit_code_v1(report)

@@ -1,0 +1,90 @@
+# Prevention spec for Bug: stage4_post_hir_corrupt_module_runaway_2026-08-02
+# Verifies driver HIR error-collection accounting, module poisoning budget cap,
+# and driver_dict_entry_count invariants that prevent post-HIR runaway loops.
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_hir_pipeline_support.{
+    driver_shown_fatal_count, driver_collect_hir_errors, driver_dict_entry_count}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{
+    HirLowering, hirlowering_for_module, LoweringError, LoweringErrorKind}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+fn lower_module_for_driver_count(source: text, path: text, mod_name: text) -> HirModule:
+    val parsed = parse_and_build_module_checked_reference_v1(source, path).unwrap()
+    val surfaces = module_surfaces_from_modules(
+        {mod_name: parsed},
+        [SourceFile(path: path, content: source, module_name: mod_name)]
+    ).unwrap()
+    var lowering = hirlowering_for_module(path, surfaces)
+    lowering.begin_module(path)
+    lowering.lower_module(parsed)
+
+describe "Stage 4 post-HIR corrupt module runaway prevention":
+    it "bounds displayed fatal diagnostics unless unbounded trace mode is requested":
+        step("Check bounded vs unbounded fatal error display caps")
+        expect(driver_shown_fatal_count(0, false)).to_equal(0)
+        expect(driver_shown_fatal_count(5, false)).to_equal(5)
+        expect(driver_shown_fatal_count(10, false)).to_equal(10)
+        expect(driver_shown_fatal_count(42, false)).to_equal(10)
+        expect(driver_shown_fatal_count(42, true)).to_equal(42)
+
+    it "separates recovered warnings from fatal HIR lowering errors":
+        step("Collect one Recovered warning without incrementing fatal error count")
+        var ctx = CompileContext.create(driver_core_compile_options_default())
+        val recovered = LoweringError(
+            message: "[W-ANY-COMPILE-001] advisory",
+            span: Span.empty(),
+            kind: LoweringErrorKind.Recovered
+        )
+        driver_collect_hir_errors(ctx, "pkg.warn_mod", [recovered])
+        expect(ctx.error_count()).to_equal(0)
+        expect(ctx.warnings.len()).to_equal(1)
+
+        step("Collect a fatal lowering error and verify fatal error count increments")
+        val fatal = LoweringError(
+            message: "unresolved type: MissingToken",
+            span: Span.empty(),
+            kind: LoweringErrorKind.UnresolvedName
+        )
+        driver_collect_hir_errors(ctx, "pkg.bad_mod", [fatal])
+        expect(ctx.error_count()).to_equal(1)
+        expect(ctx.error_message_at(0)).to_contain("pkg.bad_mod")
+        expect(ctx.error_message_at(0)).to_contain("unresolved type: MissingToken")
+
+    it "enforces module poison budget so corrupt module loops terminate deterministically":
+        step("Exhaust the context poison budget and assert termination guard activates")
+        var ctx = CompileContext.create(driver_core_compile_options_default())
+        val limit = ctx.poison_budget()
+        expect(limit).to_be_greater_than(0)
+        expect(ctx.poison_budget_exhausted()).to_equal(false)
+
+        var idx: i64 = 0
+        while idx < limit - 1:
+            ctx.mark_module_poisoned("pkg.corrupt_{idx}")
+            idx = idx + 1
+        expect(ctx.poisoned_module_count()).to_equal(limit - 1)
+        expect(ctx.is_module_poisoned("pkg.corrupt_0")).to_equal(true)
+        expect(ctx.poison_budget_exhausted()).to_equal(false)
+
+        ctx.mark_module_poisoned("pkg.corrupt_final")
+        expect(ctx.poisoned_module_count()).to_equal(limit)
+        expect(ctx.poison_budget_exhausted()).to_equal(true)
+
+    it "counts real lowered HIR functions via driver_dict_entry_count without negative drift":
+        step("Count functions on empty vs two-function lowered HIR modules")
+        val empty_hir = lower_module_for_driver_count("val X: i64 = 1\n", "pkg/empty.spl", "pkg.empty")
+        val two_hir = lower_module_for_driver_count(
+            "fn alpha() -> i64:\n    1\nfn beta(x: i64) -> i64:\n    x + 1\n",
+            "pkg/two.spl",
+            "pkg.two"
+        )
+        expect(driver_dict_entry_count(empty_hir.functions)).to_equal(0)
+        expect(driver_dict_entry_count(two_hir.functions)).to_equal(2)

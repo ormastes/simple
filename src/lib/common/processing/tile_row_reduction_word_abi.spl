@@ -1,0 +1,113 @@
+"""Shared strict-device word transport for binary16 Tile row reductions."""
+
+use std.common.binary_io.{f32_from_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileF32RowMaximum, ProcessingTileF32RowMinimum, ProcessingTileF32RowSum,
+    ProcessingTileRowReductionIr, ProcessingTileRowReductionKind, ProcessingTileRowReductionResult,
+    TILE_ROW_CANONICAL_NAN_BITS, processing_tile_pack_f16_view_words,
+    processing_tile_row_reduction_validation_reason
+}
+
+pub const PROCESSING_TILE_ROW_REDUCTION_LANES: i64 = 128
+pub const PROCESSING_TILE_ROW_REDUCTION_MAX_ROWS: i64 = 65536
+pub const PROCESSING_TILE_ROW_REDUCTION_MAX_ACTIVE_COLS: i64 = 4096
+pub const PROCESSING_TILE_ROW_REDUCTION_ABSENT_WORD: u32 = 0xffffffffu32
+pub const PROCESSING_TILE_ROW_REDUCTION_POISON_WORD: u32 = 0x7fc0deadu32
+
+pub struct ProcessingTileRowReductionWordLayout:
+    # @allow(primitive_api) reason: Bounds the input transfer in U32 words.
+    input_words: i64
+    # @allow(primitive_api) reason: Indexes the output region in U32 words.
+    output_offset: i64
+    # @allow(primitive_api) reason: Bounds the output readback in U32 words.
+    output_words: i64
+    # @allow(primitive_api) reason: Bounds the full native workspace in U32 words.
+    total_words: i64
+    # @allow(primitive_api) reason: Carries the workgroup count for native dispatch geometry.
+    groups: i64
+
+pub struct ProcessingTileRowReductionWordPacket:
+    layout: ProcessingTileRowReductionWordLayout
+    kind: ProcessingTileRowReductionKind
+    # For dispatch: nominal rows, valid rows, valid columns, minimum, kind, output offset.
+    push: [u32]
+    words: [u32]
+
+pub fn processing_tile_row_reduction_word_layout(ir: ProcessingTileRowReductionIr) -> Result<ProcessingTileRowReductionWordLayout, text>:
+    val reason = processing_tile_row_reduction_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    val mask = ir.tile.validity
+    if mask.rows > PROCESSING_TILE_ROW_REDUCTION_MAX_ROWS:
+        return Err("tile-row-reduction-device-row-limit")
+    val active = mask.valid_rows > 0 and mask.valid_cols > 0 and mask.valid_cols >= ir.min_observations
+    if active and mask.valid_cols > PROCESSING_TILE_ROW_REDUCTION_MAX_ACTIVE_COLS:
+        return Err("tile-row-reduction-device-column-limit")
+    # CPU validation bounds the nominal tile to 16,777,216 lanes. The
+    # smaller valid rectangle requires at most 8,388,608 packed words.
+    val input_words = if active: (mask.valid_rows * mask.valid_cols + 1) / 2 else: 0
+    val groups = (mask.rows + PROCESSING_TILE_ROW_REDUCTION_LANES - 1) / PROCESSING_TILE_ROW_REDUCTION_LANES
+    Ok(ProcessingTileRowReductionWordLayout(input_words: input_words, output_offset: input_words,
+        output_words: mask.rows, total_words: input_words + mask.rows, groups: groups))
+
+# @allow(primitive_api) reason: Maps the typed reduction kind to the exact U32 program word shared by device backends.
+pub fn processing_tile_row_reduction_kind_word(kind: ProcessingTileRowReductionKind) -> u32:
+    match kind:
+        case ProcessingTileRowReductionKind.Maximum: 0u32
+        case ProcessingTileRowReductionKind.Sum: 1u32
+        case ProcessingTileRowReductionKind.Minimum: 2u32
+
+pub fn processing_tile_row_reduction_pack_words(ir: ProcessingTileRowReductionIr) -> Result<ProcessingTileRowReductionWordPacket, text>:
+    val layout = processing_tile_row_reduction_word_layout(ir)?
+    if layout.output_words == 0:
+        # No work even if a zero-row tile declares a very wide nominal shape.
+        return Ok(ProcessingTileRowReductionWordPacket(layout: layout, kind: ir.kind, push: [], words: []))
+    val mask = ir.tile.validity
+    var words: [u32] = []
+    if layout.input_words > 0:
+        val view = ProcessingTileF16View(values: ir.tile.values,
+            rows: mask.valid_rows, cols: mask.valid_cols, offset: 0, row_stride: mask.cols)
+        words = processing_tile_pack_f16_view_words(view)?
+    for row in 0..layout.output_words:
+        words.push(PROCESSING_TILE_ROW_REDUCTION_POISON_WORD)
+    val kind = processing_tile_row_reduction_kind_word(ir.kind)
+    val push = [mask.rows.to_u32(), mask.valid_rows.to_u32(), mask.valid_cols.to_u32(),
+        ir.min_observations.to_u32(), kind, layout.output_offset.to_u32()]
+    Ok(ProcessingTileRowReductionWordPacket(layout: layout, kind: ir.kind, push: push, words: words))
+
+fn _decode_row_word(word: u32, present: bool) -> Result<f32?, text>:
+    if not present:
+        if word != PROCESSING_TILE_ROW_REDUCTION_ABSENT_WORD:
+            return Err("tile-row-reduction-invalid-readback-value")
+        return Ok(None)
+    # Canonical NaN is the only accepted NaN payload. The absent and poison
+    # words are both noncanonical and cannot pass as written results.
+    if (word & 0x7fffffffu32) > 0x7f800000u32 and word != TILE_ROW_CANONICAL_NAN_BITS:
+        return Err("tile-row-reduction-invalid-readback-value")
+    Ok(Some(f32_from_bits(word)))
+
+# Decode only the output range. The prepared geometry, rather than a value
+# payload, defines presence and counts. Physical readback is 4 bytes per row.
+pub fn processing_tile_row_reduction_decode_words(words: [u32], ir: ProcessingTileRowReductionIr) -> Result<ProcessingTileRowReductionResult, text>:
+    val layout = processing_tile_row_reduction_word_layout(ir)?
+    if words.len() != layout.output_words:
+        return Err("tile-row-reduction-invalid-readback-length")
+    val mask = ir.tile.validity
+    var maxima: [ProcessingTileF32RowMaximum] = []
+    var sums: [ProcessingTileF32RowSum] = []
+    var minima: [ProcessingTileF32RowMinimum] = []
+    for row in 0..layout.output_words:
+        val observations = if row < mask.valid_rows: mask.valid_cols else: 0
+        val present = observations > 0 and observations >= ir.min_observations
+        val value = _decode_row_word(words[row], present)?
+        match ir.kind:
+            case ProcessingTileRowReductionKind.Maximum:
+                maxima.push(ProcessingTileF32RowMaximum(maximum: value, observations: observations))
+            case ProcessingTileRowReductionKind.Sum:
+                sums.push(ProcessingTileF32RowSum(sum: value, observations: observations))
+            case ProcessingTileRowReductionKind.Minimum:
+                minima.push(ProcessingTileF32RowMinimum(minimum: value, observations: observations))
+    match ir.kind:
+        case ProcessingTileRowReductionKind.Maximum: Ok(ProcessingTileRowReductionResult.Maximum(maxima))
+        case ProcessingTileRowReductionKind.Sum: Ok(ProcessingTileRowReductionResult.Sum(sums))
+        case ProcessingTileRowReductionKind.Minimum: Ok(ProcessingTileRowReductionResult.Minimum(minima))

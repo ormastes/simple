@@ -1,0 +1,349 @@
+#!/bin/sh
+# selftest.shs — end-to-end test of the round-robin CI on a throwaway fixture repo.
+#
+# Fixture targets (2 essential + 2 other, plus tests):
+#   essential: minicc (expression compiler -> bytecode), minivm (bytecode interpreter/loader)
+#   other:     libcalc (shared library), calc (app linked against libcalc)
+#   tests:     test-vm (essential: compile+run programs), test-calc (other)
+# Platforms: host (local), aarch64 (local, toolchain missing -> skip),
+#            x86_64-unknown-linux-musl (runner gh, served by a fake `gh` that runs
+#            `rr.shs run-one` in a fresh clone, exercising the GitHub dispatch path).
+#
+# Checks: branch pattern filter, round robin over main + release/*, unchanged-input
+# reuse (no rebuild), failure recording, blocked dependents, last-good..first-bad
+# range, bisect to the exact commit, recovery, and background mode with workers.
+#
+# Also: one-commit lookup (`commit`, `--queue`) and yielding GitHub runners to PRs.
+#
+# Usage: sh scripts/ci/rr/selftest.shs [--keep]
+# Exit: 0 all checks passed, 1 a check failed.
+set -u
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$HERE/../../lib/host.shs"
+RR="$HERE/rr.shs"
+CC=${CC:-clang}
+command -v "$CC" >/dev/null 2>&1 || { echo "selftest needs clang (CC=$CC)"; exit 2; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/rr-selftest.XXXXXX")
+keep=0; [ "${1:-}" = --keep ] && keep=1
+cleanup() { sh "$RR" stop >/dev/null 2>&1 || true; [ $keep = 1 ] && echo "kept $T" || rm -rf "$T"; }
+trap cleanup EXIT
+
+fails=0 checks=0
+check() { # <description> <command...>
+    local d; d=$1; shift; checks=$((checks + 1))
+    if "$@" >/dev/null 2>&1; then echo "  ok   $d"; else echo "  FAIL $d"; fails=$((fails + 1)); fi
+}
+ledger_has() { awk -F'\t' -v b="$1" -v s="$2" -v t="$3" -v p="$4" -v st="$5" -v n="${6:-}" \
+    '$3==b && $4==s && $5==t && $6==p && $7==st && (n=="" || $10==n) {f=1} END{exit !f}' "$RR_STATE/ledger.tsv"; }
+commit() { git -C "$O" add -A && git -C "$O" commit -q -m "$1" && git -C "$O" rev-parse HEAD; }
+built_count() { ls "$RR_STATE/logs" | grep -c '^[0-9a-f]\{24\}\.log$'; }
+
+# ------------------------------------------------------------ fixture repo ----
+O="$T/origin"; mkdir -p "$O/tools/minicc" "$O/tools/minivm" "$O/libs/libcalc" "$O/apps/calc" "$O/tests"
+git -C "$O" init -q -b main
+git -C "$O" config user.email rr@selftest; git -C "$O" config user.name rr-selftest
+
+cat > "$O/tools/minicc/minicc.c" <<'EOF'
+/* minicc: compiles "1+2*3" style expressions to stack bytecode (one op per line). */
+#include <stdio.h>
+#include <string.h>
+static const char *p;
+static void expr(void);
+static void atom(void) { long v = 0; while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0'); printf("PUSH %ld\n", v); }
+static void term(void) { atom(); while (*p == '*') { p++; atom(); puts("MUL"); } }
+static void expr(void) { term(); while (*p == '+' || *p == '-') { char o = *p++; term(); puts(o == '+' ? "ADD" : "SUB"); } }
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--version") == 0) { puts("minicc 1.0"); return 0; }
+    char buf[256]; if (!fgets(buf, sizeof buf, stdin)) return 1;
+    buf[strcspn(buf, "\n")] = 0; p = buf; expr(); puts("PRINT"); return *p ? 2 : 0;
+}
+EOF
+cat > "$O/tools/minivm/minivm.c" <<'EOF'
+/* minivm: loads stack bytecode from stdin and interprets it. */
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--version") == 0) { puts("minivm 1.0"); return 0; }
+    long st[64]; int sp = 0; char op[16]; long v;
+    while (scanf("%15s", op) == 1) {
+        if (!strcmp(op, "PUSH")) { if (scanf("%ld", &v) != 1) return 3; st[sp++] = v; }
+        else if (!strcmp(op, "ADD")) { sp--; st[sp-1] += st[sp]; }
+        else if (!strcmp(op, "SUB")) { sp--; st[sp-1] -= st[sp]; }
+        else if (!strcmp(op, "MUL")) { sp--; st[sp-1] *= st[sp]; }
+        else if (!strcmp(op, "PRINT")) printf("%ld\n", st[sp-1]);
+        else return 4;
+    }
+    return 0;
+}
+EOF
+cat > "$O/libs/libcalc/calc.h" <<'EOF'
+long calc_scale(long v);
+EOF
+cat > "$O/libs/libcalc/calc.c" <<'EOF'
+#include "calc.h"
+long calc_scale(long v) { return v * 10; }
+EOF
+cat > "$O/apps/calc/main.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include "calc.h"
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--version") == 0) { puts("calc 1.0"); return 0; }
+    printf("%ld\n", calc_scale(argc > 1 ? 4 : 7)); return 0;
+}
+EOF
+printf '1+2*3 7\n10-4 6\n2*3*4 24\n' > "$O/tests/vm.cases"
+cat > "$O/tests/run_vm.sh" <<'EOF'
+# usage: sh tests/run_vm.sh <minicc> <minivm>
+rc=0
+while read -r src want; do
+    got=$(echo "$src" | "$1" | "$2")
+    if [ "$got" = "$want" ]; then echo "pass $src = $got"; else echo "FAIL $src = $got (want $want)"; rc=1; fi
+done < tests/vm.cases
+exit $rc
+EOF
+echo "fixture" > "$O/README"
+A=$(commit "A: initial")
+git -C "$O" branch release/1.0
+git -C "$O" branch work/ignored
+
+# --------------------------------------------------------------- config ----
+RR_STATE="$T/state"; RR_CONFIG="$T/rr.sdn"; RR_GH="$T/bin/gh"
+export RR_STATE RR_CONFIG RR_GH
+cat > "$RR_CONFIG" <<EOF
+ci:
+    repo: $O
+    branches: main release/*
+    host_platform: x86_64-unknown-linux-gnu
+    build_workers: 2
+    test_workers: 2
+    remote_slots: 2
+    poll_seconds: 2
+    gh_poll_seconds: 1
+    worker_idle_seconds: 1
+    timeout: 120
+    common_test: sh $HERE/common-tests.shs {out} {triple} --run '{run}' --smoke '{smoke}'
+
+platform x86_64-unknown-linux-gnu:
+    runner: local
+    run: native
+    env: CC=$CC
+
+platform aarch64-unknown-linux-gnu:
+    runner: local
+    requires: command -v rr-selftest-no-such-toolchain
+    run: none
+
+platform x86_64-unknown-linux-musl:
+    runner: gh
+    gh_runner: ubuntu-latest
+    env: CC=$CC
+
+target minicc:
+    tier: essential
+    kind: build
+    platforms: all
+    inputs: tools/minicc
+    run: \$CC -O1 -o {out}/minicc tools/minicc/minicc.c
+    collect: minicc
+    bin: minicc
+    smoke: minicc
+
+target minivm:
+    tier: essential
+    kind: build
+    platforms: all
+    inputs: tools/minivm
+    run: \$CC -O1 -o {out}/minivm tools/minivm/minivm.c
+    collect: minivm
+    bin: minivm
+    smoke: minivm
+
+target libcalc:
+    tier: other
+    kind: build
+    platforms: host
+    inputs: libs/libcalc
+    run: \$CC -O1 -shared -fPIC -o {out}/libcalc.so libs/libcalc/calc.c
+    collect: libcalc.so
+
+target calc:
+    tier: other
+    kind: build
+    platforms: host
+    deps: libcalc
+    inputs: apps/calc libs/libcalc/calc.h
+    run: \$CC -O1 -I libs/libcalc -o {out}/calc apps/calc/main.c -L{art:libcalc} -lcalc -Wl,-rpath,{art:libcalc}
+    collect: calc
+    bin: calc
+    smoke: calc
+
+target test-vm:
+    tier: essential
+    kind: test
+    platforms: host x86_64-unknown-linux-musl
+    deps: minicc minivm
+    inputs: tests
+    run: sh tests/run_vm.sh {bin:minicc} {bin:minivm}
+
+target test-calc:
+    tier: other
+    kind: test
+    platforms: host
+    deps: calc
+    inputs: tests
+    run: test "\$({bin:calc})" = 70
+EOF
+
+# ------------------------------------------------- fake gh (dispatch path) ----
+mkdir -p "$T/bin" "$T/gh"
+cat > "$RR_GH" <<EOF
+#!/bin/sh
+# Fake gh: workflow run / run list / run download / run view, backed by $T/gh.
+D="$T/gh"
+EOF
+cat >> "$RR_GH" <<'EOF'
+case "$1 $2" in
+"workflow run")
+    shift 3
+    while [ $# -gt 0 ]; do
+        case "$1" in --ref) shift ;; -f) eval "f_${2%%=*}=\${2#*=}"; shift ;; esac; shift
+    done
+    id=$(( $(ls "$D" | wc -l) + 1 )); r="$D/$id"; mkdir -p "$r"
+    echo "rr $f_key" > "$r/title"; echo in_progress > "$r/status"
+    (
+        git clone -q "$RR_FAKE_ORIGIN" "$r/ws" && git -C "$r/ws" checkout -q "$f_sha" &&
+        RR_STATE="$r/state" sh "$RR_FAKE_SELF" run-one --ws "$r/ws" --target "$f_target" \
+            --platform "$f_platform" --sha "$f_sha" --key "$f_key" --out "$r/out" > "$r/runlog" 2>&1
+        if [ $? = 0 ]; then echo success > "$r/concl"; else echo failure > "$r/concl"; fi
+        echo completed > "$r/status"
+    ) >/dev/null 2>&1 &
+    ;;
+"run list")
+    case "$*" in *"--status queued"*)
+        if [ -f "$D.busy" ]; then echo 1; else echo 0; fi; exit 0 ;;
+    esac
+    key=$(printf '%s' "$*" | sed -n 's/.*"rr \([0-9a-f]*\)".*/\1/p')
+    for r in "$D"/*; do
+        [ "$(cat "$r/title")" = "rr $key" ] || continue
+        echo "$(basename "$r") $(cat "$r/status") $(cat "$r/concl" 2>/dev/null)"
+    done ;;
+"run download")
+    id=$3; shift 3
+    while [ $# -gt 0 ]; do case "$1" in -D) dir=$2; shift ;; esac; shift; done
+    [ -d "$D/$id/out" ] && cp -R "$D/$id/out/." "$dir/" ;;
+"run view") cat "$D/$3/runlog" ;;
+*) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$RR_GH"
+RR_FAKE_ORIGIN=$O RR_FAKE_SELF=$RR; export RR_FAKE_ORIGIN RR_FAKE_SELF
+
+tip_status() { cut -d' ' -f1 "$RR_STATE/seen/$1/$2@$3" 2>/dev/null; }
+H=x86_64-unknown-linux-gnu M=x86_64-unknown-linux-musl X=aarch64-unknown-linux-gnu
+
+# ------------------------------------------------------------- scenario ----
+echo "== 1. first round: main + release/1.0 at commit A"
+sh "$RR" drain 200 >"$T/drain1.log" 2>&1
+for t in minicc minivm libcalc calc test-vm test-calc; do
+    check "main $t host pass" test "$(tip_status "$A" $t $H)" = pass
+done
+check "minicc built on gh platform" test "$(tip_status "$A" minicc $M)" = pass
+check "test-vm ran on gh platform" test "$(tip_status "$A" test-vm $M)" = pass
+check "aarch64 without toolchain is skip, not fail" test "$(tip_status "$A" minicc $X)" = skip
+check "release/1.0 reuses main's results (cached)" ledger_has release/1.0 "$A" minicc $H pass cached
+check "work/* is not scheduled" sh -c "! grep -q 'work/ignored' '$RR_STATE/ledger.tsv'"
+check "common test wrote an artifact manifest" sh -c "ls '$RR_STATE'/artifacts/*/MANIFEST.sha256"
+n1=$(built_count)
+
+echo "== 2. library-only change: essential tools must not rebuild"
+echo 'long calc_scale(long v) { return v * 10 + 0; }' > "$O/libs/libcalc/calc.c"
+host_sed_inplace '1i #include "calc.h"' "$O/libs/libcalc/calc.c"
+B=$(commit "B: tweak libcalc")
+sh "$RR" drain 200 >"$T/drain2.log" 2>&1
+check "minicc reused at B" ledger_has main "$B" minicc $H pass cached
+check "minivm reused at B" ledger_has main "$B" minivm $H pass cached
+check "calc rebuilt and passes at B" test "$(tip_status "$B" calc $H)" = pass
+check "only libcalc, calc, test-calc ran (3 new jobs)" test "$(( $(built_count) - n1 ))" -eq 3
+
+echo "== 3. break minivm inside a run of commits"
+echo '/* harmless comment */' >> "$O/tools/minivm/minivm.c"; C1=$(commit "C1: comment in minivm")
+host_sed_inplace 's/st\[sp-1\] \*= st\[sp\];/st[sp-1] *= st[sp] +;/' "$O/tools/minivm/minivm.c"; C2=$(commit "C2: break minivm")
+echo "docs" >> "$O/README"; D=$(commit "D: docs only")
+sh "$RR" drain 200 >"$T/drain3.log" 2>&1
+check "minivm fails at tip D" test "$(tip_status "$D" minivm $H)" = fail
+check "test-vm is blocked, not failed" test "$(tip_status "$D" test-vm $H)" = blocked
+check "unrelated calc still passes at D" test "$(tip_status "$D" calc $H)" = pass
+check "release/1.0 is still green" test "$(tip_status "$A" minivm $H)" = pass
+sh "$RR" ranges -b main -t minivm -p $H >"$T/ranges1.txt" 2>&1
+check "ranges reports a B..C2 range" grep -q "range $(git -C "$O" rev-parse --short "$B")..$(git -C "$O" rev-parse --short "$C2")" "$T/ranges1.txt"
+check "docs-only D is known bad without a build" sh -c "! grep -q 'D: docs only' '$T/ranges1.txt'"
+
+echo "== 4. bisect narrows the range to the first bad commit"
+sh "$RR" bisect -b main -t minivm -p $H >"$T/bisect.txt" 2>&1
+check "bisect queued C1" grep -q "C1: comment in minivm" "$T/bisect.txt"
+sh "$RR" drain 200 >"$T/drain4.log" 2>&1
+sh "$RR" ranges -b main -t minivm -p $H >"$T/ranges2.txt" 2>&1
+check "first bad commit is C2" grep -q "FIRST BAD $(git -C "$O" rev-parse --short "$C2") .*C2: break minivm" "$T/ranges2.txt"
+
+echo "== 5. fix on main"
+host_sed_inplace 's/st\[sp-1\] \*= st\[sp\] +;/st[sp-1] *= st[sp];/' "$O/tools/minivm/minivm.c"; E=$(commit "E: fix minivm")
+sh "$RR" drain 200 >"$T/drain5.log" 2>&1
+check "minivm passes at E" test "$(tip_status "$E" minivm $H)" = pass
+check "test-vm passes at E" test "$(tip_status "$E" test-vm $H)" = pass
+check "the fix reuses the C1 binary bisect built (same inputs => no rebuild)" ledger_has main "$E" minivm $H pass cached
+check "no broken ranges left" sh "$RR" ranges
+
+echo "== 6. record of one commit"
+sh "$RR" commit "$C2" -t minivm -p $H >"$T/commit-c2.txt" 2>&1; rc=$?
+check "commit C2: minivm fail, exit 1" sh -c "[ $rc -eq 1 ] && grep -q '^  fail *minivm' '$T/commit-c2.txt'"
+check "commit C2 resolved from same-input tip D" grep -q "via $(git -C "$O" rev-parse --short=10 "$D")" "$T/commit-c2.txt"
+sh "$RR" commit "$A" >"$T/commit-a.txt" 2>&1; rc=$?
+check "commit A: everything recorded, exit 0" test $rc -eq 0
+echo 'unsigned char pad[1];' >> "$O/libs/libcalc/calc.c"; G=$(commit "G: never a tip on its own")
+echo "more docs" >> "$O/README"; G2=$(commit "G2: docs")
+sh "$RR" drain 200 >"$T/drain6.log" 2>&1
+git -C "$O" checkout -q -b scratch "$G"; echo '/* g3 */' >> "$O/apps/calc/main.c"; echo '/* g3 */' >> "$O/tools/minicc/minicc.c"
+G3=$(commit "G3: off-branch commit")
+git -C "$O" checkout -q main
+sh "$RR" commit "$G3" -t calc -p $H >"$T/commit-g3.txt" 2>&1; rc=$?
+check "off-branch commit is fetched and reported untested (exit 3)" sh -c "[ $rc -eq 3 ] && grep -q 'untested calc' '$T/commit-g3.txt'"
+sh "$RR" commit "$G3" -t calc -p $H --queue >/dev/null 2>&1
+check "--queue puts it ahead of the round robin" sh -c "ls '$RR_STATE'/queue/local-build/0*.job"
+sh "$RR" drain 200 >"$T/drain7.log" 2>&1
+sh "$RR" commit "$G3" -t calc -p $H >"$T/commit-g3b.txt" 2>&1; rc=$?
+check "after drain the commit's record is pass" sh -c "[ $rc -eq 0 ] && grep -q '^  pass *calc' '$T/commit-g3b.txt'"
+
+echo "== 7. never slow PRs: no GitHub dispatch while PR runs wait for runners"
+touch "$T/gh.busy"
+sh "$RR" commit "$G3" -t minicc -p $M --queue >/dev/null 2>&1
+before=$(ls "$T/gh" | wc -l)
+sh "$RR" drain 3 >"$T/drain8.log" 2>&1
+check "nothing dispatched while busy" test "$(ls "$T/gh" | wc -l)" -eq "$before"
+check "yield was logged" grep -q 'yield:' "$T/drain8.log"
+rm -f "$T/gh.busy"
+sh "$RR" drain 200 >"$T/drain9.log" 2>&1
+check "dispatched once runners are free" test "$(ls "$T/gh" | wc -l)" -gt "$before"
+check "local jobs ran at low priority" grep -q 'nice -n 19' "$T/drain7.log" "$RR_STATE"/logs/*.log
+
+echo "== 8. background mode: scheduler + 2 build + 2 test workers + gh poller"
+sh "$RR" start >"$T/start.txt" 2>&1
+check "6 background processes started" test "$(ls "$RR_STATE/pids" | wc -l)" -eq 6
+git -C "$O" checkout -q release/1.0
+host_sed_inplace 's/minicc 1.0/minicc 1.0.1/' "$O/tools/minicc/minicc.c"; F=$(commit "F: release minicc version")
+git -C "$O" checkout -q main
+i=0
+while [ $i -lt 90 ]; do
+    [ "$(tip_status "$F" test-vm $H)" = pass ] && [ "$(tip_status "$F" test-vm $M)" = pass ] && break
+    sleep 1; i=$((i + 1))
+done
+check "release/1.0 tip F built and tested by background workers" test "$(tip_status "$F" test-vm $H)" = pass
+check "gh platform finished in background too" test "$(tip_status "$F" test-vm $M)" = pass
+check "jobs ran on more than one worker" sh -c "ls '$RR_STATE'/logs/worker-*.log | xargs grep -l 'start ' | wc -l | grep -qv '^[01]\$'"
+sh "$RR" status >"$T/status.txt" 2>&1
+sh "$RR" stop >/dev/null 2>&1
+sleep 1
+check "stop leaves no pid files" test -z "$(ls "$RR_STATE/pids")"
+
+echo "== $checks checks, $fails failed"
+[ $fails -eq 0 ] || { echo "logs: $T (rerun with --keep to inspect)"; keep=1; exit 1; }

@@ -1,0 +1,140 @@
+# Caret Qualification View v1 (SDN-first)
+#
+# Projects `simple-qualification-receipt/2` records into Caret's
+# product -> target -> scenario -> failing_phase view, linking each row to the
+# exact verification command and log reference. A runner-resolution failure
+# explicitly renders `suites_executed: 0` with `failing_phase: "runner_resolution"`.
+
+use app.release.qualification_receipt_v2.{QualificationReceiptV2}
+
+pub val CARET_QUALIFICATION_VIEW_SCHEMA_V1 = "simple-caret-qualification-view/1"
+
+pub struct CaretQualificationRowV1:
+    product_role: text
+    target_triple: text
+    scenario_id: text
+    outcome: text
+    failing_phase: text
+    suites_executed: i64
+    expected_suites: i64
+    passed_suites: i64
+    failed_suites: i64
+    skipped_suites: i64
+    command: text
+    log_ref: text
+
+fn _caret_sdn_quote(value: text) -> text:
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\r", " ")
+    out = out.replace("\n", " ")
+    "\"" + out + "\""
+
+fn _caret_md_cell(value: text) -> text:
+    value.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+pub fn project_receipt_to_caret_row_v1(
+    receipt: QualificationReceiptV2,
+    scenario_id: text,
+    command: text,
+    failing_phase_hint: text
+) -> CaretQualificationRowV1:
+    var row_outcome = "passed"
+    var row_phase = "none"
+    var row_executed = receipt.executed
+
+    if receipt.outcome == "unexecuted":
+        row_outcome = "unexecuted"
+        row_phase = if failing_phase_hint != "": failing_phase_hint else: "runner_resolution"
+        row_executed = 0
+    elif receipt.outcome == "blocked" or receipt.producer_phase < 3:
+        row_outcome = "blocked"
+        row_phase = if failing_phase_hint != "": failing_phase_hint else: "runner_resolution"
+        row_executed = 0
+    elif receipt.fallback_occurred:
+        row_outcome = "blocked"
+        row_phase = "backend_admission"
+        row_executed = receipt.executed
+    elif receipt.outcome == "failed" or receipt.failed > 0:
+        row_outcome = "failed"
+        row_phase = if failing_phase_hint != "": failing_phase_hint else: "execution"
+        row_executed = receipt.executed
+    elif receipt.skipped > 0:
+        row_outcome = "blocked"
+        row_phase = "mandatory_skip"
+        row_executed = receipt.executed
+
+    CaretQualificationRowV1(
+        product_role: receipt.product_role,
+        target_triple: receipt.target_triple,
+        scenario_id: scenario_id,
+        outcome: row_outcome,
+        failing_phase: row_phase,
+        suites_executed: row_executed,
+        expected_suites: receipt.expected,
+        passed_suites: receipt.passed,
+        failed_suites: receipt.failed,
+        skipped_suites: receipt.skipped,
+        command: command,
+        log_ref: receipt.log_ref
+    )
+
+pub fn format_caret_qualification_view_sdn_v1(
+    source_commit: text,
+    rows: [CaretQualificationRowV1]
+) -> text:
+    var lines: [text] = [
+        "# Caret qualification view (SDN)",
+        "caret_qualification_view:",
+        "  schema: " + _caret_sdn_quote(CARET_QUALIFICATION_VIEW_SCHEMA_V1),
+        "  source_commit: " + _caret_sdn_quote(source_commit),
+        "  row_count: " + str(rows.len())
+    ]
+    if rows.len() == 0:
+        lines.push("  rows: []")
+        return lines.join("\n") + "\n"
+    lines.push("  rows:")
+    for row in rows:
+        lines.push("    - product_role: " + _caret_sdn_quote(row.product_role))
+        lines.push("      target_triple: " + _caret_sdn_quote(row.target_triple))
+        lines.push("      scenario_id: " + _caret_sdn_quote(row.scenario_id))
+        lines.push("      outcome: " + _caret_sdn_quote(row.outcome))
+        lines.push("      failing_phase: " + _caret_sdn_quote(row.failing_phase))
+        lines.push("      suites_executed: " + str(row.suites_executed))
+        lines.push("      expected_suites: " + str(row.expected_suites))
+        lines.push("      passed_suites: " + str(row.passed_suites))
+        lines.push("      failed_suites: " + str(row.failed_suites))
+        lines.push("      skipped_suites: " + str(row.skipped_suites))
+        lines.push("      command: " + _caret_sdn_quote(row.command))
+        lines.push("      log_ref: " + _caret_sdn_quote(row.log_ref))
+    lines.join("\n") + "\n"
+
+pub fn format_caret_qualification_summary_md_v1(
+    source_commit: text,
+    rows: [CaretQualificationRowV1]
+) -> text:
+    var lines: [text] = [
+        "# Caret Qualification Summary (" + source_commit + ")",
+        "",
+        "| Product | Target | Scenario | Outcome | Failing Phase | Executed | Command | Log |",
+        "|---|---|---|---|---|---:|---|---|"
+    ]
+    for row in rows:
+        val exec_str = str(row.suites_executed) + "/" + str(row.expected_suites)
+        lines.push(
+            "| " + _caret_md_cell(row.product_role) +
+            " | " + _caret_md_cell(row.target_triple) +
+            " | " + _caret_md_cell(row.scenario_id) +
+            " | " + _caret_md_cell(row.outcome) +
+            " | " + _caret_md_cell(row.failing_phase) +
+            " | " + exec_str +
+            " | `" + _caret_md_cell(row.command) + "`" +
+            " | " + _caret_md_cell(row.log_ref) + " |"
+        )
+    lines.join("\n") + "\n"
+
+export CARET_QUALIFICATION_VIEW_SCHEMA_V1
+export CaretQualificationRowV1
+export project_receipt_to_caret_row_v1
+export format_caret_qualification_view_sdn_v1
+export format_caret_qualification_summary_md_v1

@@ -1,0 +1,73 @@
+#!/bin/sh
+# Exercise the real bootstrap hook and environment filter with a small producer.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/phase3-observer.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+launcher=$root/scripts/bootstrap/build-phase3-phase4.shs
+MEM_GUARD_SCRIPT=$root/scripts/bootstrap/coordinator-exit-observer.shs
+sed -n '/^if .*MEM_GUARD_SCRIPT.*; then$/,/^fi$/p; /^run_guarded_cmd() {$/,/^}$/p' "$launcher" > "$work/launcher.sh"
+. "$work/launcher.sh"
+command -v run_with_mem_guard >/dev/null
+command -v run_guarded_cmd >/dev/null
+log="$work/stage 3.log"
+producer="$work/mock producer"
+cat > "$producer" <<'PRODUCER'
+#!/bin/sh
+set -eu
+[ "$1" = native-build ]
+[ "$2" = "entry with spaces" ]
+[ "$SIMPLE_LIB" = "src path" ]
+[ -z "${UNRELATED_TEST_VAR:-}" ]
+[ "$SIMPLE_PHASE_RSS" = "$SIMPLE_EXPECTED_RSS" ]
+if [ "$SIMPLE_PHASE_RSS" = 1 ]; then
+    [ -f "$SIMPLE_RECEIPT" ]
+    grep -Fxq '  state: "running"' "$SIMPLE_RECEIPT"
+fi
+echo "producer invoked"
+if [ "$3" = signal ]; then kill -TERM "$$"; fi
+exit "$3"
+PRODUCER
+chmod +x "$producer"
+export SIMPLE_PHASE_RSS=0 SIMPLE_LIB="src path" UNRELATED_TEST_VAR=private
+export SIMPLE_EXPECTED_RSS=1 SIMPLE_RECEIPT="$log.status.sdn"
+check_phase() {
+    rc=0
+    run_guarded_cmd "$1" "$log" "$producer" native-build "entry with spaces" "$2" || rc=$?
+    if [ "$2" = signal ]; then [ "$rc" -gt 128 ]; else [ "$rc" = "$2" ]; fi
+    grep -Fxq 'producer invoked' "$log"
+    grep -Fxq '  state: "completed"' "$SIMPLE_RECEIPT"
+    grep -Fxq "  phase: \"$1\"" "$SIMPLE_RECEIPT"
+    grep -Fxq "  shell_exit_status: $rc" "$SIMPLE_RECEIPT"
+    grep -Fxq '  native_exit_status: "unobserved"' "$SIMPLE_RECEIPT"
+    [ "$SIMPLE_PHASE_RSS" = 0 ]
+}
+check_phase P3a 0
+check_phase P3b 73
+check_phase P3b signal
+
+# P4 must keep the original RSS setting and receive no Phase 3 receipt.
+rm "$SIMPLE_RECEIPT"
+export SIMPLE_EXPECTED_RSS=0
+run_guarded_cmd P4-cli-release "$log" "$producer" native-build "entry with spaces" 0
+[ ! -e "$SIMPLE_RECEIPT" ]
+
+# The wrapper must preserve a failed build's status even if post-run publishing fails.
+export SIMPLE_EXPECTED_RSS=1
+REAL_MKTEMP=$(command -v mktemp)
+MKTEMP_COUNT_FILE="$work/mktemp_calls"
+: > "$MKTEMP_COUNT_FILE"
+mktemp() {
+    if [ -s "$MKTEMP_COUNT_FILE" ]; then
+        return 1
+    fi
+    printf '1\n' > "$MKTEMP_COUNT_FILE"
+    "$REAL_MKTEMP" "$@"
+}
+rc=0
+run_guarded_cmd P3b "$log" "$producer" native-build "entry with spaces" 26 2>"$work/error" || rc=$?
+[ "$rc" = 26 ]
+grep -Fq 'cannot publish coordinator status' "$work/error"
+grep -Fxq '  state: "running"' "$SIMPLE_RECEIPT"
+echo "PASS — 5 Phase 3 coordinator status controls checked"

@@ -1,0 +1,84 @@
+# Purpose and audience: Phase 0 executable specification for MDSOC security integration.
+# @req REQ-SEC-PHASE0-MDSOC
+# plan: doc/03_plan/infra/security/security_sso_architecture_implementation_plan.md
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.mdsoc.types.dimension_def.{DimensionDef}
+use compiler.mdsoc.types.layer_def.{LayerDef}
+use compiler.mdsoc.types.layer_direction.{LayerDirection}
+use compiler.mdsoc.security.{
+    security_dimension_def,
+    security_layer_order,
+    check_security_dependency,
+    classify_security_module,
+    check_security_export_classified,
+    verify_security_gate_coverage,
+    validate_security_dimension
+}
+
+describe "Phase 0 MDSOC security dimension validation and closure":
+    it "enforces direction, cycle rejection, explicit bind, and forbidden symbol merge":
+        step("Verify validate_security_dimension checks all 4 documented invariants")
+        val canonical = security_dimension_def()
+        expect(validate_security_dimension(canonical).is_ok()).to_equal(true)
+
+        var wrong_dir = security_dimension_def()
+        wrong_dir.layer = LayerDef.new(security_layer_order(), LayerDirection.UpperToLower)
+        expect(validate_security_dimension(wrong_dir).is_err()).to_equal(true)
+
+        var allows_cycles = security_dimension_def()
+        allows_cycles.dep_cycles = "allow"
+        expect(validate_security_dimension(allows_cycles).is_err()).to_equal(true)
+
+        var implicit_bind = security_dimension_def()
+        implicit_bind.participation = "implicit"
+        expect(validate_security_dimension(implicit_bind).is_err()).to_equal(true)
+
+        var implicit_merge = security_dimension_def()
+        implicit_merge.symbol_merge = "allow_implicit"
+        expect(validate_security_dimension(implicit_merge).is_err()).to_equal(true)
+
+    it "classifies nested security modules and blocks upward nested dependencies":
+        step("Verify nested submodule layer classification and dependency direction checks")
+        expect(classify_security_module("std.security.crypto.aes_gcm")).to_equal("crypto")
+        expect(classify_security_module("std.common.crypto.ed25519")).to_equal("crypto")
+        expect(classify_security_module("std.security.enforcement.capability")).to_equal("enforcement")
+        expect(classify_security_module("std.security.validation.url_validator")).to_equal("validation")
+        expect(classify_security_module("std.security.auth.context_propagation")).to_equal("auth")
+        expect(classify_security_module("std.security.audit.audit_chain")).to_equal("audit")
+
+        val bad_nested = check_security_dependency(
+            "std.security.crypto.aes_gcm",
+            "std.security.audit.audit_log"
+        )
+        expect(bad_nested.?).to_equal(true)
+
+        val bad_enf_to_auth = check_security_dependency(
+            "std.security.enforcement.capability",
+            "std.security.auth.context_propagation"
+        )
+        expect(bad_enf_to_auth.?).to_equal(true)
+
+        val ok_nested = check_security_dependency(
+            "std.security.auth.context_propagation",
+            "std.security.enforcement.capability"
+        )
+        expect(ok_nested.?).to_equal(false)
+
+    it "rejects unclassified exports in security namespaces and verifies gate coverage":
+        step("Verify check_security_export_classified and verify_security_gate_coverage")
+        val ok_export = check_security_export_classified("std.security.auth.context_propagation", "enter_owned_task_context")
+        expect(ok_export.is_ok()).to_equal(true)
+
+        val bad_export = check_security_export_classified("std.security.mystery.backdoor", "bypass")
+        expect(bad_export.is_err()).to_equal(true)
+
+        val missing_gate = verify_security_gate_coverage("delete_user", "std.http.admin", ["pure"], true)
+        expect(missing_gate.is_err()).to_equal(true)
+
+        val present_gate = verify_security_gate_coverage("delete_user", "std.http.admin", ["cap=admin:users", "resource=/users"], true)
+        expect(present_gate.is_ok()).to_equal(true)
+
+        val non_gated = verify_security_gate_coverage("health", "std.http.public", [], false)
+        expect(non_gated.is_ok()).to_equal(true)

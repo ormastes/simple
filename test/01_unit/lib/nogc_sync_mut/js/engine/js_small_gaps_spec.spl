@@ -1,0 +1,72 @@
+# Small JS-engine conformance gaps, node v22 as the oracle:
+#   - String.fromCharCode builds a string from UTF-16 code units (todo 692);
+#   - calling a non-function throws a catchable TypeError (todo 617);
+#   - closed rows 595, 596, 626, 633, 634 are pinned (already fixed).
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-small-gaps-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "String.fromCharCode":
+    it "builds a string from code units":
+        expect(run_js("var r = String.fromCharCode(72, 105);")).to_equal("Hi")
+        expect(run_js("var r = String.fromCharCode();")).to_equal("")
+        expect(run_js("var r = String.fromCharCode(65 + 65536);")).to_equal("A")
+        expect(run_js("var r = String.fromCharCode(55357, 56832).length;")).to_equal("2")
+        expect(run_js("var r = String.fromCharCode(55357, 56832).codePointAt(0);")).to_equal("128512")
+
+    it "is callable as a value":
+        expect(run_js("var f = String.fromCharCode; var r = f(97, 98);")).to_equal("ab")
+        expect(run_js("var r = String.fromCharCode.apply(null, [104, 105]);")).to_equal("hi")
+
+describe "calling a non-function":
+    it "throws a catchable TypeError":
+        expect(run_js("var r; try { var o = {}; o.next(); r = 'no throw'; } catch (e) { r = (e instanceof TypeError) ? 'TypeError' : 'other'; }")).to_equal("TypeError")
+        expect(run_js("var r; try { var x = 5; x(); r = 'no throw'; } catch (e) { r = (e instanceof TypeError) ? 'TypeError' : 'other'; }")).to_equal("TypeError")
+        expect(run_js("var r; try { var u; u.foo(); r = 'no throw'; } catch (e) { r = (e instanceof TypeError) ? 'TypeError' : 'other'; }")).to_equal("TypeError")
+
+    it "still calls real functions and optional calls":
+        expect(run_js("var o = {f: function() { return 3; }}; var r = o.f();")).to_equal("3")
+        expect(run_js("var o = {}; var r = String(o.f?.());")).to_equal("undefined")
+
+# Already fixed on release; pinned here so the closed rows stay closed.
+describe "already-landed conformance":
+    it "applies ToPrimitive before relational comparison (todo 595)":
+        expect(run_js("var r = String(['a'] < ['b']) + String(['b'] < ['a']) + String([2] < [10]);")).to_equal("truefalsefalse")
+    it "sorts without a comparator by string form, undefined last (todo 596)":
+        expect(run_js("var r = [10,9,1,undefined,'b',2].sort().join(',');")).to_equal("1,10,2,9,b,")
+    it "returns getter values (todo 634)":
+        expect(run_js("var o = {get x() { return 5; }}; var r = o.x;")).to_equal("5")
+        expect(run_js("class A { get y() { return 7; } } var r = new A().y;")).to_equal("7")
+    it "shares the enclosing arguments with an arrow function (todo 633)":
+        expect(run_js("function f() { var g = () => arguments[0]; return g(5); } var r = f(1);")).to_equal("1")
+    it "has String.prototype.codePointAt (todo 626)":
+        expect(run_js("var r = 'a'.codePointAt(0);")).to_equal("97")
+
+describe "arguments with unpassed or strict parameters":
+    it "does not alias a parameter that was not passed":
+        expect(run_js("function f(a, b) { arguments[1] = 7; return String(b); } var r = f(1);")).to_equal("undefined")
+    it "does not alias in strict mode":
+        expect(run_js("function f(a) { 'use strict'; arguments[0] = 9; return a; } var r = f(1);")).to_equal("1")
+
+describe "Symbol.for registry":
+    it "returns one value per key (React reads Symbol.for at load)":
+        expect(run_js("var r = String(Symbol.for('react.element') === Symbol.for('react.element')) + String(Symbol.for('a') === Symbol.for('b'));")).to_equal("truefalse")

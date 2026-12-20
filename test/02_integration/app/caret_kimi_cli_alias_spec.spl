@@ -1,0 +1,58 @@
+# @tag:unix
+use std.spec.{describe, it, expect}
+use app.llm_caret.agent_plan.{AgentLaunchRequest}
+use app.llm_caret.agent_runtime.{agent_command_for_provider_with_all}
+use app.llm_caret.workbench.pane_team.{prepare_pane_launches}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+val KIMI_STUB: text = "test/fixtures/caret_workbench/kimi_pane_probe.shs"
+val CLAUDE_STUB: text = "test/fixtures/caret_workbench/agent_pane_stub.shs"
+
+fn _probe_cli(provider: text, argv: [text]) -> (text, text, i64):
+    val binary = agent_command_for_provider_with_all(provider, CLAUDE_STUB, "", "", KIMI_STUB, "")
+    if binary != KIMI_STUB and binary != CLAUDE_STUB:
+        return ("", "unexpected fixture", 99)
+    # Only the fixed stdin producer is shell code. Pass the exact argv positionally.
+    val args = ["-c", "echo probe | \"$@\"", "pane-check", binary] + argv
+    process_run_bounded("/bin/sh", args, 5000, 4096)
+
+fn _request(provider: text, agent: text, task: text) -> AgentLaunchRequest:
+    AgentLaunchRequest(provider: provider, agent_md_path: "agents/{agent}.md",
+        skill_path: "skills/{task}.md", task_desc: task, model: "", session_id: "", extra_args: [])
+
+describe "Caret checked Kimi CLI process plans":
+    it "keeps the alias prompt distinct across an intervening Claude process":
+        val requests = [_request("kimi", "kimi", "review"), _request("claude", "middle", "work"),
+            _request("kimi_cli", "alias", "check")]
+        val batch = prepare_pane_launches(requests, KIMI_STUB).unwrap()
+        expect(batch.kimi_executable).to_equal(KIMI_STUB)
+        expect(batch.plans.len()).to_equal(3)
+        val first = batch.plans[0]
+        val middle = batch.plans[1]
+        val alias = batch.plans[2]
+        expect(alias.provider).to_equal("kimi")
+        val (a, _, ra) = _probe_cli(first.provider, first.argv)
+        expect(ra).to_equal(0)
+        expect(a.trim()).to_equal("CHECKED-KIMI:probe")
+        val (b, _, rb) = _probe_cli(middle.provider, middle.argv)
+        expect(rb).to_equal(0)
+        expect(b).to_contain("AGENT:probe")
+        val (c, _, rc_alias) = _probe_cli(alias.provider, alias.argv)
+        expect(rc_alias).to_equal(0)
+        expect(c.trim()).to_equal("CHECKED-ALIAS:probe")
+        val (bad, _, rejected) = _probe_cli(alias.provider, ["--output-format", "stream-json",
+            "--prompt=Agent: agents/alias.md\nSkill: skills/review.md\nTask: review"])
+        expect(rejected).to_equal(3)
+        expect(bad).to_equal("")
+
+    it "refuses extra arguments before probing a missing binary":
+        val bad = AgentLaunchRequest(provider: "kimi_cli", agent_md_path: "agents/alias.md",
+            skill_path: "skills/check.md", task_desc: "check", model: "",
+            session_id: "", extra_args: ["--unknown"])
+        val result = prepare_pane_launches([bad], "test/fixtures/caret_workbench/missing-kimi")
+        expect(result.unwrap_err()).to_equal("agent-cli-extra-args-unsupported")
+
+    it "leaves ordinary requests independent of an absent Kimi binary":
+        val batch = prepare_pane_launches([_request("claude", "middle", "work")], "missing-kimi").unwrap()
+        expect(batch.plans.len()).to_equal(1)
+        expect(batch.plans[0].provider).to_equal("claude")

@@ -1,0 +1,69 @@
+# Unit regression spec for Phase A HIR lowering, interpreter builtin print,
+# and driver TLDR docstring fixes.
+#
+# Uses std.spec + std.io_runtime.{file_read} (106-module closure) so it runs
+# end-to-end through compiled HIR lowering and the tree-walking interpreter:
+# 1. Multi-arm if/elif/else value lowering (ExprKind.IfChain -> if_arms_t)
+# 2. Parameterized lambda lowering (ExprKind.Lambda -> lam_params_t)
+# 3. Local struct constructor with ArrayLit field (try_register_local_struct_type -> call_args_t)
+# 4. print / println with text variable (Value.String -> val sv_t: text = sv)
+# 5. Source-contract guards for all four Phase A compiler fixes.
+
+use std.spec
+use std.io_runtime.{file_read}
+
+struct PhaseABox:
+    items: [i64]
+    count: i64
+
+fn classify_if_chain(x: i64) -> text:
+    if x < 0:
+        "neg"
+    elif x == 0:
+        "zero"
+    elif x < 10:
+        "small"
+    else:
+        "large"
+
+describe "Phase A HIR lowering and interpreter print regressions":
+    it "evaluates multi-arm if/elif/else chains cleanly":
+        expect(classify_if_chain(-1)).to_equal("neg")
+        expect(classify_if_chain(0)).to_equal("zero")
+        expect(classify_if_chain(5)).to_equal("small")
+        expect(classify_if_chain(42)).to_equal("large")
+
+    it "lowers and invokes parameterized lambdas cleanly":
+        val add_fn: fn(i64, i64) -> i64 = \a, b: a + b
+        val mul_untyped = \a, b: a * b
+        expect(add_fn(10, 32)).to_equal(42)
+        expect(mul_untyped(6, 7)).to_equal(42)
+
+    it "lowers local struct construction with array literal argument cleanly":
+        val box_lit = PhaseABox(items: [1, 2, 3], count: 3)
+        val box_empty = PhaseABox(items: [], count: 0)
+        expect(box_lit.count).to_equal(3)
+        expect(box_lit.items.len()).to_equal(3)
+        expect(box_empty.count).to_equal(0)
+        expect(box_empty.items.len()).to_equal(0)
+
+    it "prints dynamic text values without Value.String enum payload corruption":
+        val msg = "phase-a-print-ok"
+        print msg
+        println("phase-a-println-ok")
+        expect(msg).to_equal("phase-a-print-ok")
+
+    it "retains typed match-array rebinds and clean docstring guards in compiler sources":
+        val expr_src = file_read("src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl")
+        expect(expr_src).to_contain("val if_arms_t: [IfArm] = arms")
+        expect(expr_src).to_contain("val lam_params_t: [LambdaParam] = params")
+
+        val stmt_src = file_read("src/compiler/20.hir/hir_lowering/statements.spl")
+        expect(stmt_src).to_contain("val hir_args_t: [HirCallArg] = args")
+        expect(stmt_src).to_contain("val call_args_t: [CallArg] = call_args")
+
+        val interp_src = file_read("src/compiler/70.backend/backend/interpreter_calls.spl")
+        expect(interp_src).to_contain("val sv_t: text = sv")
+
+        val tldr_src = file_read("src/compiler/80.driver/driver_unit_tldr_metadata_v1.spl")
+        expect(tldr_src).to_contain("test/01_unit/compiler/driver/unit_tldr_metadata_admission_spec.spl")

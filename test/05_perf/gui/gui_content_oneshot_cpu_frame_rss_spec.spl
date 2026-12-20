@@ -1,0 +1,83 @@
+# @jit_spec_entry
+# @tag:in-development, unix
+# Tracks: doc/08_tracking/bug/jit_aliased_import_cross_module_symbol_unresolved_2026-12-15.md
+# Reason: needs the seed JIT; on the 2026-12-15 seed this module graph is dropped
+# to the interpreter (aliased imports in backend_intel_kernels.spl stay unresolved,
+# see doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md).
+"""One-shot CPU GUI content frames must not grow RSS by megabytes per frame.
+
+`gui_session_content_frame_selected(.., "software")` on a 152x84 settings
+window grew ~26 MB per frame under the seed JIT (bug
+gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30). The
+renderer now reuses one spare CPU engine and its font owner across one-shot
+frames. Measured 2026-12-15 under the JIT: ~3,980 KB/frame with the
+pre-reuse renderer (486d9e460c7), ~545 KB/frame with reuse; the residue is
+seed JIT stage S5 (dead struct temporaries keep their arrays).
+
+The interpreter never retained these arrays, so the spec requires the JIT
+(`rt_is_jit_runtime()`) and fails on an unreadable RSS.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_read}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent, UITree}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    gui_content_frame_cache_clear, gui_session_content_frame_selected
+}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val _FRAMES: i64 = 20
+val _WARMUP: i64 = 2
+
+fn _tree() -> UITree:
+    build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", true),
+    ]))
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn _growth_kb_per_frame() -> (i64, bool, i64):
+    gui_content_frame_cache_clear()
+    var before: i64 = -1
+    var full: i64 = 0
+    var i: i64 = 0
+    while i < _FRAMES + _WARMUP:
+        if i == _WARMUP:
+            before = _rss_kb()
+        var s = UISession.new(_tree())
+        s.dispatch(UIEvent.Resize(152, 84))
+        val rev = i + 1
+        val f = gui_session_content_frame_selected(
+            s, "1", "", 0, 0, 152, 84, rev, rev, [], "software")
+        if f.fallback_reason == "" and f.frame.pixels.len() == 152 * 84:
+            full = full + 1
+        i = i + 1
+    val after = _rss_kb()
+    gui_content_frame_cache_clear()
+    if before <= 0 or after <= 0:
+        return (full, false, 0)
+    val per_frame = (after - before) / _FRAMES
+    print "[rss] one-shot cpu 152x84: frames={_FRAMES} full={full} before_kb={before} after_kb={after} per_frame_kb={per_frame}"
+    (full, true, per_frame)
+
+describe "one-shot CPU GUI content frames":
+    it "keep RSS growth far below a megabyte per frame":
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        val _t = install_default_host_wm_theme()
+        val (full, rss_ok, per_frame) = _growth_kb_per_frame()
+        expect(rss_ok).to_equal(true)
+        expect(full).to_equal(_FRAMES + _WARMUP)
+        # Pre-reuse renderer: ~3,980 KB/frame; reuse: ~545 KB/frame (S5 residue).
+        expect(per_frame < 1500).to_equal(true)

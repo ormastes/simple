@@ -1,0 +1,168 @@
+# Value semantics of `xs.push(v)` / `xs.append(v)` around aliases, run directly
+# (no embedded frontend) so the Stage 2 binary executes it through `run`.
+#
+# Companion to `interpreter_backend_walker_slice1_spec.spl` (embedded HIR walker).
+# Covers `stage2_interp_push_aliases_shared_array_2026-12-13`:
+#   - `var c = b; c.push(5)` detaches from `b`
+#   - `f = ...; h = f; f.push(4)` detaches from `h`
+#   - ownership revocation on alias creation, returned-push independence,
+#     loop push detachment, closure capture, struct/nested/mut/me interactions.
+#
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/env.spl
+#
+# doc/08_tracking/bug/stage2_interp_push_aliases_shared_array_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+
+struct PushBox:
+    items: [i64]
+
+impl PushBox:
+    me add_item(v: i64):
+        self.items.push(v)
+
+fn push_join(xs: [i64]) -> text:
+    var parts: [text] = []
+    for x in xs:
+        parts.push(x.to_text())
+    parts.join(",")
+
+fn push_alias_bc_line() -> text:
+    var b = [1, 2, 3]
+    var c = b
+    c.push(5)
+    "b={push_join(b)} c={push_join(c)}"
+
+fn push_alias_fh_line() -> text:
+    var f = [9, 2, 3]
+    var h = f
+    f.push(4)
+    "f={push_join(f)} h={push_join(h)}"
+
+fn push_append_re_alias_line() -> text:
+    var a = [1]
+    a.push(2)
+    val saved = a
+    a.append(3)
+    a.push(4)
+    "saved={push_join(saved)} a={push_join(a)}"
+
+fn push_returned_value_line() -> text:
+    var a = [1]
+    val saved = a.push(2)
+    a.push(3)
+    "saved={push_join(saved)} a={push_join(a)}"
+
+fn push_reassign_line() -> text:
+    var a = [1]
+    val saved = a
+    a = a.push(2)
+    a.push(3)
+    "saved={push_join(saved)} a={push_join(a)}"
+
+fn push_loop_pattern4_line() -> text:
+    var a = [1]
+    val saved = a
+    var i = 0
+    var s = 0
+    while i < 4:
+        s = s + 1
+        a.push(s)
+        i = i + 1
+    "saved={push_join(saved)} a={push_join(a)}"
+
+fn push_for_snapshot_line() -> text:
+    var xs = [1, 2, 3]
+    var seen: [i64] = []
+    for x in xs:
+        seen.push(x)
+        xs.push(x + 10)
+    "seen={push_join(seen)} xs={push_join(xs)}"
+
+fn push_struct_field_line() -> text:
+    var a = [1, 2]
+    val box = PushBox(items: a)
+    a.push(9)
+    "box={push_join(box.items)} a={push_join(a)}"
+
+fn push_closure_capture_line() -> text:
+    var a = [1, 2]
+    a.push(3)
+    val read_len = \: a.len()
+    a.push(4)
+    "closure={read_len()} a={push_join(a)}"
+
+fn push_nested_elem_line() -> text:
+    var row = [1, 2]
+    var rows = [row]
+    rows[0].push(5)
+    "row={push_join(row)} row0={push_join(rows[0])}"
+
+fn push_param_local_copy(xs: [i64]) -> text:
+    var local = xs
+    local.push(99)
+    push_join(local)
+
+fn push_param_copy_line() -> text:
+    var a = [1, 2]
+    val local_out = push_param_local_copy(a)
+    a.push(3)
+    "local={local_out} a={push_join(a)}"
+
+fn push_mut_helper(mut xs: [i64]):
+    xs.push(9)
+    xs.push(10)
+
+fn push_mut_copyout_line() -> text:
+    var a = [1, 2]
+    val snap = a
+    push_mut_helper(a)
+    "snap={push_join(snap)} a={push_join(a)}"
+
+fn push_me_receiver_line() -> text:
+    var s1 = PushBox(items: [1])
+    val s2 = s1
+    s1.add_item(5)
+    "s2={push_join(s2.items)} s1={push_join(s1.items)}"
+
+describe "interpreter push value semantics (direct)":
+    it "detaches c.push(5) from b":
+        expect(push_alias_bc_line()).to_equal("b=1,2,3 c=1,2,3,5")
+
+    it "detaches f.push(4) from h":
+        expect(push_alias_fh_line()).to_equal("f=9,2,3,4 h=9,2,3")
+
+    it "revokes ownership when an alias is taken after a push":
+        expect(push_append_re_alias_line()).to_equal("saved=1,2 a=1,2,3,4")
+
+    it "keeps a returned push value independent of later pushes":
+        expect(push_returned_value_line()).to_equal("saved=1,2 a=1,2,3")
+
+    it "keeps an alias unchanged across self-reassigned push":
+        expect(push_reassign_line()).to_equal("saved=1 a=1,2,3")
+
+    it "detaches the destination array in a tight push while-loop":
+        expect(push_loop_pattern4_line()).to_equal("saved=1 a=1,1,2,3,4")
+
+    it "keeps for-loop iteration snapshot unchanged when body pushes":
+        expect(push_for_snapshot_line()).to_equal("seen=1,2,3 xs=1,2,3,11,12,13")
+
+    it "keeps an array placed into a struct field unchanged":
+        expect(push_struct_field_line()).to_equal("box=1,2 a=1,2,9")
+
+    it "keeps a closure capture unchanged when outer binding pushes":
+        expect(push_closure_capture_line()).to_equal("closure=3 a=1,2,3,4")
+
+    it "detaches nested element push from the original row binding":
+        expect(push_nested_elem_line()).to_equal("row=1,2 row0=1,2,5")
+
+    it "detaches local copy of a parameter on push":
+        expect(push_param_copy_line()).to_equal("local=1,2,99 a=1,2,3")
+
+    it "writes mut-parameter pushes back to caller without mutating prior alias":
+        expect(push_mut_copyout_line()).to_equal("snap=1,2 a=1,2,9,10")
+
+    it "writes me-method array field pushes back without mutating struct alias":
+        expect(push_me_receiver_line()).to_equal("s2=1 s1=1,5")

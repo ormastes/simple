@@ -1,0 +1,101 @@
+"""Shared U32 word transport for trailing optional U32 window sums."""
+
+use std.common.processing.db_window_u32_ir.{
+    ProcessingDbWindowU32Sum, processing_db_window_u32_sum_shape_validation_reason
+}
+
+pub const PROCESSING_DB_WINDOW_U32_GROUP_ROWS: i64 = 128
+pub const PROCESSING_DB_WINDOW_U32_WORDS_PER_RESULT: i64 = 3
+val _PRESENT_BIT: u32 = 0x80000000u32
+
+pub struct ProcessingDbWindowU32WordLayout:
+    # @allow(primitive_api) reason: Sizes the packed presence region in U32 words.
+    presence_words: i64
+    # @allow(primitive_api) reason: Carries the workgroup count for native dispatch geometry.
+    groups: i64
+    # @allow(primitive_api) reason: Bounds the output readback in U32 words.
+    output_words: i64
+    # @allow(primitive_api) reason: Bounds the full native workspace in U32 words.
+    total_words: i64
+
+# Offsets are in U32 words. For N rows, the values and packed mask begin at
+# offsets 0 and N. The final phase reuses that region for output after all
+# input reads end. Prefixes and group state begin at 3*N and 6*N respectively.
+# @allow(primitive_api) reason: The row extent, width and observation threshold define the native window buffer bounds.
+pub fn processing_db_window_u32_word_layout(rows: i64, width: i64,
+        min_observations: i64) -> Result<ProcessingDbWindowU32WordLayout, text>:
+    val reason = processing_db_window_u32_sum_shape_validation_reason(rows, width, min_observations)
+    if reason != "ok":
+        return Err(reason)
+    val groups = (rows + PROCESSING_DB_WINDOW_U32_GROUP_ROWS - 1) / PROCESSING_DB_WINDOW_U32_GROUP_ROWS
+    val presence_words = (rows + 31) / 32
+    val output_words = PROCESSING_DB_WINDOW_U32_WORDS_PER_RESULT * rows
+    val total_words = 2 * output_words + PROCESSING_DB_WINDOW_U32_WORDS_PER_RESULT * groups
+    Ok(ProcessingDbWindowU32WordLayout(presence_words: presence_words, groups: groups,
+        output_words: output_words, total_words: total_words))
+
+pub fn processing_db_window_u32_pack_presence(present: [bool]) -> [u32]:
+    var words: [u32] = []
+    var word = 0u32
+    var bit = 0u32
+    for valid in present:
+        if valid:
+            word = word | (1u32 << bit)
+        bit = bit + 1u32
+        if bit == 32u32:
+            words.push(word)
+            word = 0u32
+            bit = 0u32
+    if bit != 0u32:
+        words.push(word)
+    words
+
+# @allow(primitive_api) reason: The submitted extent and window counts validate each decoded native result triplet.
+pub fn processing_db_window_u32_decode_words(words: [u32], rows: i64, width: i64,
+        min_observations: i64) -> Result<[ProcessingDbWindowU32Sum], text>:
+    _processing_db_window_u32_decode(words, rows, width, min_observations, None)
+
+# Check against the exact mask uploaded by the device owner. Input key
+# values are unnecessary for verifying the observation count.
+# @allow(primitive_api) reason: The submitted extent, width and threshold check native triplets against the uploaded presence mask.
+pub fn processing_db_window_u32_decode_words_with_presence(words: [u32], rows: i64, width: i64,
+        min_observations: i64, presence_words: [u32]) -> Result<[ProcessingDbWindowU32Sum], text>:
+    _processing_db_window_u32_decode(words, rows, width, min_observations, Some(presence_words))
+
+fn _processing_db_window_u32_presence_bit(words: [u32], row: i64) -> i64:
+    ((words[row / 32] >> (row % 32).to_u32()) & 1u32).to_i64()
+
+# Each output triplet holds a low and high sum word and the observations.
+# The high bit of the observations marks the optional sum as present.
+fn _processing_db_window_u32_decode(words: [u32], rows: i64, width: i64,
+        min_observations: i64, presence: [u32]?) -> Result<[ProcessingDbWindowU32Sum], text>:
+    val layout = processing_db_window_u32_word_layout(rows, width, min_observations)?
+    if words.len() != layout.output_words:
+        return Err("db-window-invalid-readback-length")
+    val exact = presence.is_some()
+    val masks: [u32] = match presence:
+        case Some(packed): packed
+        case None: []
+    if exact and masks.len() != layout.presence_words:
+        return Err("db-window-invalid-presence-length")
+    var expected: i64 = 0
+    var result: [ProcessingDbWindowU32Sum] = []
+    for row in 0..rows:
+        val base = PROCESSING_DB_WINDOW_U32_WORDS_PER_RESULT * row
+        val count_word = words[base + 2]
+        val present = (count_word & _PRESENT_BIT) != 0u32
+        val observations = (count_word & 0x7fffffffu32).to_i64()
+        if exact:
+            expected = expected + _processing_db_window_u32_presence_bit(masks, row)
+            if row >= width:
+                expected = expected - _processing_db_window_u32_presence_bit(masks, row - width)
+            if observations != expected:
+                return Err("db-window-invalid-readback-value")
+        val available = if row + 1 < width: row + 1 else: width
+        val total: u64 = words[base].to_u64() | (words[base + 1].to_u64() << 32u32)
+        if observations > available or present != (observations >= min_observations) or
+           (not present and total != 0u64) or total > observations.to_u64() * 0xffffffffu64:
+            return Err("db-window-invalid-readback-value")
+        val sum: u64? = if present: Some(total) else: None
+        result.push(ProcessingDbWindowU32Sum(sum: sum, observations: observations))
+    Ok(result)

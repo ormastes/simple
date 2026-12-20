@@ -1,0 +1,471 @@
+# Simple IDE Native OS Window Host (Engine2D + GuiRenderer, zero Electron).
+#
+# Opens a real OS window via nogc_sync_mut.ui.gui_renderer.GuiRenderer,
+# renders frames via a retained app.editor.ide_gui_frame.IdeGuiFrameEngine,
+# handles local mouse/key input, and exposes an optional non-blocking
+# --ui-access-port TCP control API (/api/test/ready, /api/test/ui/*).
+
+use std.editor.core.session.{EditSession}
+use app.editor.commands.{editor_dispatch, editor_cmd, editor_cmd_with}
+use app.editor.gui_shell_render.{IdeGuiFrame}
+use app.editor.ide_gui_frame.{IdeGuiFrameEngine}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer,
+    GUI_EVT_NONE,
+    GUI_EVT_CLOSE,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_TEXT_INPUT,
+    GUI_EVT_MOUSE_BUTTON
+}
+use common.ui.key_code.{
+    winit_keycode_to_canon,
+    CANON_BACKSPACE,
+    CANON_ENTER,
+    CANON_LEFT,
+    CANON_UP,
+    CANON_RIGHT,
+    CANON_DOWN
+}
+use app.ui.native_gui_control.{
+    argb_u32_to_xrgb_i64,
+    save_argb_png,
+    native_http_read_request,
+    native_http_write_json,
+    json_field_text,
+    json_field_int,
+    json_kv_str,
+    json_kv_int,
+    json_kv_bool,
+    gui_coord_to_i64,
+    http_path_matches
+}
+use std.nogc_sync_mut.io.tcp.{
+    tcp_listener_bind_fd,
+    tcp_listener_accept_fd_timeout,
+    tcp_fd_set_read_timeout,
+    tcp_fd_close
+}
+use std.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_pixels_are_callers}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{
+    engine2d_backend_request_is_unpinned,
+    engine2d_auto_gpu_lane_for_platform,
+    engine2d_auto_lane_platform_measured,
+    engine2d_gui_window_auto_gpu_min_pixels
+}
+use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name}
+
+val IDE_WIN_W: i32 = 960
+val IDE_WIN_H: i32 = 600
+val IDE_ACT_W: i64 = 46
+val IDE_SIDE_W: i64 = 208
+val IDE_MAIN_X: i64 = 254
+val IDE_TAB_H: i64 = 36
+val IDE_GUTTER_W: i64 = 52
+val IDE_LINE_STEP: i64 = 24
+val IDE_STATUS_H: i64 = 26
+
+# reason: native IDE host state shared with system spec
+@allow(primitive_api)
+pub struct IdeNativeState:
+    session: EditSession
+    profile: text
+    backend: text
+    last_frame: IdeGuiFrame
+    # One retained engine for the window, reused by every rerender.
+    frame_engine: IdeGuiFrameEngine
+    running: bool
+    last_hit: text
+    render_count: i64
+
+fn _ide_rect_hit(x: i64, y: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool:
+    x >= rx and x < rx + rw and y >= ry and y < ry + rh
+
+pub fn ide_native_state_new(session: EditSession, profile: text, backend: text) -> IdeNativeState:
+    var s = session
+    if s.documents.len() > 0:
+        s.switch_to_index(0)
+    val prof = if profile != "": profile else: "editor"
+    val bkd = if backend != "": backend else: "software"
+    var frame_engine = IdeGuiFrameEngine.empty()
+    val frame = frame_engine.render(s, prof, IDE_WIN_W, IDE_WIN_H, bkd)
+    IdeNativeState(
+        session: s,
+        profile: prof,
+        backend: bkd,
+        last_frame: frame,
+        frame_engine: frame_engine,
+        running: true,
+        last_hit: "",
+        render_count: 1
+    )
+
+pub fn ide_native_rerender(state: IdeNativeState) -> IdeNativeState:
+    var frame_engine = state.frame_engine
+    val frame = frame_engine.render(state.session, state.profile, IDE_WIN_W, IDE_WIN_H, state.backend)
+    IdeNativeState(
+        session: state.session,
+        profile: state.profile,
+        backend: state.backend,
+        last_frame: frame,
+        frame_engine: frame_engine,
+        running: state.running,
+        last_hit: state.last_hit,
+        render_count: state.render_count + 1
+    )
+
+# reason: backend request, SIMPLE_GUI_AUTO_GPU value and platform are the CLI/env text forms
+@allow(primitive_api)
+pub fn ide_native_auto_gpu_lane(requested: text, auto_gpu_setting: text, platform: text) -> text:
+    """The lane a native IDE window renders on after its first frame
+    (owner decision 2026-12-01: the IDE renders on GPU).
+
+    A pinned backend (--backend / SIMPLE_GUI_BACKEND) is returned unchanged.
+    An unpinned window ("" / "auto") moves to vulkan when the GUI window band
+    of decision D1 is on (SIMPLE_GUI_AUTO_GPU unset or "4k", the shipped
+    default since todo 863; "off" or a bad value = software) on a measured
+    platform (hosted Linux). The band's 4K output floor does not apply: it
+    exists because a content window restarts its device after every settled
+    resize, while the IDE window is fixed at 960x600 and starts it once.
+    Measured 2026-12-05 at 960x600 (seed sha256 1d9d1ae141b9cf55, GB10,
+    gpu_4k_sweep_probe ide scene, JIT, 5 alternated rounds, 0 px): steady
+    vulkan 2.3-2.6 ms vs software 2.9-5.6 ms; device start 336-476 ms, which
+    `run_ide_native_gui` takes after the first software frame is presented.
+    """
+    if not engine2d_backend_request_is_unpinned(requested):
+        return requested
+    if not engine2d_auto_lane_platform_measured(platform):
+        return "software"
+    match engine2d_gui_window_auto_gpu_min_pixels(auto_gpu_setting):
+        Ok(pixels):
+            if pixels > 0:
+                return engine2d_auto_gpu_lane_for_platform(platform)
+            "software"
+        Err(reason):
+            print "[ide] error: {reason}; IDE window stays on software"
+            "software"
+
+# reason: lane is the Engine2D backend key text
+@allow(primitive_api)
+pub fn ide_native_upgrade_backend(state: IdeNativeState, lane: text) -> IdeNativeState:
+    """Rerender a window on `lane` (the deferred device start, after the
+    first frame is presented). Fail-closed: unless the frame really rendered
+    on `lane` with no CPU fallback, the window goes back to a software engine
+    and stays there. Like `ide_native_rerender`, `state.last_frame` is not
+    released; a host adopts the result with `ide_native_host_adopt`. The one
+    exception to "`ide_native_*` never releases": the refused frame is a
+    temporary nothing else holds, and it is released here."""
+    if lane == state.backend:
+        return state
+    var attempt = state
+    attempt.backend = lane
+    val upgraded = ide_native_rerender(attempt)
+    if upgraded.last_frame.resolved_backend == lane and not upgraded.last_frame.cpu_fallback_used:
+        return upgraded
+    var fallback = upgraded
+    fallback.backend = "software"
+    # The engine owner releases the refused engine on the backend change.
+    ide_native_host_adopt(upgraded, ide_native_rerender(fallback))
+
+# reason: coordinate hit-test entrypoint used by host loop and system spec
+@allow(primitive_api)
+pub fn ide_native_click(state: IdeNativeState, x: i64, y: i64) -> (IdeNativeState, text):
+    var s = state
+    var hit = ""
+
+    # Activity bar buttons
+    if _ide_rect_hit(x, y, 8, 12, 30, 28):
+        s.profile = "editor"
+        hit = "activity_explorer"
+    elif _ide_rect_hit(x, y, 8, 50, 30, 28):
+        s.profile = "search"
+        hit = "activity_search"
+    elif _ide_rect_hit(x, y, 8, 88, 30, 28):
+        s.profile = "caret"
+        hit = "activity_caret"
+
+    # Explorer sidebar items
+    if hit == "":
+        val max_items = if s.session.documents.len() < 16: s.session.documents.len() else: 16
+        var i: i64 = 0
+        while i < max_items:
+            val ry = IDE_TAB_H + 7 + i * 28
+            if _ide_rect_hit(x, y, IDE_ACT_W + 8, ry, IDE_SIDE_W - 16, 24):
+                s.session.switch_to_index(i)
+                hit = "explorer_item_" + i.to_text()
+                break
+            i = i + 1
+
+    # Tab strip items
+    if hit == "":
+        val max_tabs = if s.session.documents.len() < 4: s.session.documents.len() else: 4
+        var ti: i64 = 0
+        while ti < max_tabs:
+            val tx = IDE_MAIN_X + ti * 188
+            if _ide_rect_hit(x, y, tx, 0, 188, IDE_TAB_H):
+                s.session.switch_to_index(ti)
+                hit = "tab_" + ti.to_text()
+                break
+            ti = ti + 1
+
+    # Main editor canvas
+    if hit == "" and _ide_rect_hit(x, y, IDE_MAIN_X + IDE_GUTTER_W, IDE_TAB_H, 960 - IDE_MAIN_X - IDE_GUTTER_W, 600 - IDE_TAB_H - IDE_STATUS_H):
+        var row = (y - (IDE_TAB_H + 11)) / IDE_LINE_STEP
+        if row < 0:
+            row = 0
+        var col = (x - (IDE_MAIN_X + IDE_GUTTER_W + 14)) / 8
+        if col < 0:
+            col = 0
+        var buf = s.session.active_buffer()
+        buf.move_cursor(row, col)
+        s.session.update_active_buffer(buf)
+        hit = "editor_canvas"
+
+    if hit == "":
+        hit = "background"
+
+    s.last_hit = hit
+    s = ide_native_rerender(s)
+    (s, hit)
+
+pub fn ide_native_type(state: IdeNativeState, input_text: text) -> IdeNativeState:
+    var s = state
+    var buf = s.session.active_buffer()
+    if input_text == "enter":
+        _ = editor_dispatch(buf, editor_cmd("newline"))
+    elif input_text == "backspace":
+        _ = editor_dispatch(buf, editor_cmd("backspace"))
+    elif input_text == "up":
+        _ = editor_dispatch(buf, editor_cmd("move-up"))
+    elif input_text == "down":
+        _ = editor_dispatch(buf, editor_cmd("move-down"))
+    elif input_text == "left":
+        _ = editor_dispatch(buf, editor_cmd("move-left"))
+    elif input_text == "right":
+        _ = editor_dispatch(buf, editor_cmd("move-right"))
+    elif input_text != "":
+        _ = editor_dispatch(buf, editor_cmd_with("insert-text", input_text))
+    s.session.update_active_buffer(buf)
+    ide_native_rerender(s)
+
+pub fn ide_native_snapshot_json(state: IdeNativeState) -> text:
+    val buf = state.session.active_buffer()
+    val fields = [
+        json_kv_bool("ok", true),
+        json_kv_str("app", "ide"),
+        json_kv_str("profile", state.profile),
+        json_kv_int("active_index", state.session.active_index),
+        json_kv_str("active_file", state.last_frame.active_file),
+        json_kv_int("document_count", state.session.documents.len()),
+        json_kv_int("cursor_row", buf.cursor_row),
+        json_kv_int("cursor_col", buf.cursor_col),
+        json_kv_str("line_0", buf.line_at(0)),
+        json_kv_str("line_1", buf.line_at(1)),
+        json_kv_int("line_count", buf.line_count()),
+        json_kv_int("checksum", state.last_frame.checksum),
+        json_kv_int("width", state.last_frame.width.to_i64()),
+        json_kv_int("height", state.last_frame.height.to_i64()),
+        json_kv_str("resolved_backend", state.last_frame.resolved_backend),
+        json_kv_str("last_hit", state.last_hit),
+        json_kv_int("render_count", state.render_count)
+    ]
+    "{" + fields.join(",") + "}"
+
+fn _ide_present(renderer: GuiRenderer, frame: IdeGuiFrame) -> bool:
+    val xrgb = argb_u32_to_xrgb_i64(frame.pixels)
+    renderer.present_rgba(frame.width.to_i64(), frame.height.to_i64(), xrgb)
+
+pub fn ide_native_host_adopt(held: IdeNativeState, next: IdeNativeState) -> IdeNativeState:
+    """Replace the state a host loop holds with the result of one input.
+
+    Only for the single holder of `held` (the window loop and its HTTP
+    handler): once `next` carries a newer frame, nothing reads
+    `held.last_frame` again and its pixels are released. Presenting and
+    capturing copy the frame, they do not keep it. The pure
+    `ide_native_*` functions never release: a caller may apply them to
+    one state more than once.
+    """
+    if next.render_count != held.render_count and engine2d_readback_pixels_are_callers(held.last_frame.resolved_backend):
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(held.last_frame.pixels)
+    next
+
+fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> IdeNativeState:
+    var s = state
+    val req = native_http_read_request(fd)
+    if req.method == "" or req.path == "":
+        return s
+
+    if req.method == "GET" and http_path_matches(req.path, "/api/test/ready"):
+        val ready = "{" + json_kv_bool("ready", true) + "," + json_kv_int("protocol_version", 1) + "," + json_kv_str("app", "ide") + "}"
+        native_http_write_json(fd, 200, ready)
+        return s
+
+    if req.method == "GET" and http_path_matches(req.path, "/api/test/ui/snapshot"):
+        native_http_write_json(fd, 200, ide_native_snapshot_json(s))
+        return s
+
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/click"):
+        val x = json_field_int(req.body, "x", -1)
+        val y = json_field_int(req.body, "y", -1)
+        val res = ide_native_click(s, x, y)
+        s = ide_native_host_adopt(s, res.0)
+        val hit = res.1
+        _ = _ide_present(renderer, s.last_frame)
+        val body = "{" + [
+            json_kv_bool("ok", true),
+            json_kv_str("hit", hit),
+            json_kv_str("profile", s.profile),
+            json_kv_int("active_index", s.session.active_index),
+            json_kv_str("active_file", s.last_frame.active_file),
+            json_kv_int("checksum", s.last_frame.checksum)
+        ].join(",") + "}"
+        native_http_write_json(fd, 200, body)
+        return s
+
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/type"):
+        val typed = json_field_text(req.body, "text")
+        s = ide_native_host_adopt(s, ide_native_type(s, typed))
+        _ = _ide_present(renderer, s.last_frame)
+        val buf = s.session.active_buffer()
+        val body = "{" + [
+            json_kv_bool("ok", true),
+            json_kv_str("line_0", buf.line_at(0)),
+            json_kv_int("cursor_row", buf.cursor_row),
+            json_kv_int("cursor_col", buf.cursor_col),
+            json_kv_int("checksum", s.last_frame.checksum)
+        ].join(",") + "}"
+        native_http_write_json(fd, 200, body)
+        return s
+
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/capture"):
+        val out_path = json_field_text(req.body, "path")
+        val ok = save_argb_png(out_path, s.last_frame.pixels, s.last_frame.width, s.last_frame.height)
+        val status: i32 = if ok: 200 else: 400
+        val body = "{" + [
+            json_kv_bool("ok", ok),
+            json_kv_str("path", out_path),
+            json_kv_int("width", s.last_frame.width.to_i64()),
+            json_kv_int("height", s.last_frame.height.to_i64()),
+            json_kv_int("checksum", s.last_frame.checksum)
+        ].join(",") + "}"
+        native_http_write_json(fd, status, body)
+        return s
+
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/quit"):
+        s.running = false
+        native_http_write_json(fd, 200, "{" + json_kv_bool("ok", true) + "," + json_kv_bool("quit", true) + "}")
+        return s
+
+    native_http_write_json(fd, 404, "{" + json_kv_str("error", "not_found") + "}")
+    s
+
+# reason: local keyboard handler converts canonical VK codes to IDE edit/navigation actions
+@allow(primitive_api)
+pub fn ide_native_handle_key(state: IdeNativeState, keycode: i64) -> (IdeNativeState, bool):
+    val canon = winit_keycode_to_canon(keycode)
+    if canon == CANON_ENTER or keycode == 13:
+        return (ide_native_type(state, "enter"), true)
+    if canon == CANON_BACKSPACE or keycode == 8:
+        return (ide_native_type(state, "backspace"), true)
+    if canon == CANON_LEFT or keycode == 37:
+        return (ide_native_type(state, "left"), true)
+    if canon == CANON_RIGHT or keycode == 39:
+        return (ide_native_type(state, "right"), true)
+    if canon == CANON_UP or keycode == 38:
+        return (ide_native_type(state, "up"), true)
+    if canon == CANON_DOWN or keycode == 40:
+        return (ide_native_type(state, "down"), true)
+    (state, false)
+
+fn _ide_release_frame_engine(state: IdeNativeState):
+    """Shut down the window's retained engine (window close and error exits)."""
+    var frame_engine = state.frame_engine
+    frame_engine.release()
+
+# reason: CLI/GUI entrypoint returns POSIX i64 exit code and accepts port flag
+@allow(primitive_api)
+pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, access_port: i32, capture_png: text) -> i64:
+    val created = GuiRenderer.create("auto", IDE_WIN_W, IDE_WIN_H, "Simple IDE")
+    if created.is_none():
+        print "Error: failed to open native Simple IDE window (requires SIMPLE_GUI=1 and build/sffi/libspl_winit.dylib)"
+        return 1
+    var renderer = created.unwrap()
+    # An unpinned window shows its first frame on software, then moves to the
+    # lane `ide_native_auto_gpu_lane` picks (vulkan by default), fail-closed.
+    val first_lane = if engine2d_backend_request_is_unpinned(backend): "software" else: backend
+    val lane = ide_native_auto_gpu_lane(backend, env_get("SIMPLE_GUI_AUTO_GPU"), platform_name())
+    var state = ide_native_state_new(session, profile, first_lane)
+    if not _ide_present(renderer, state.last_frame):
+        print "Error: failed to present initial IDE frame"
+        _ide_release_frame_engine(state)
+        _ = renderer.close()
+        return 1
+    val upgraded_unpinned = lane != state.backend
+    if upgraded_unpinned:
+        state = ide_native_host_adopt(state, ide_native_upgrade_backend(state, lane))
+        _ = _ide_present(renderer, state.last_frame)
+
+    if capture_png != "":
+        _ = save_argb_png(capture_png, state.last_frame.pixels, state.last_frame.width, state.last_frame.height)
+
+    var listener_fd: i64 = -1
+    if access_port > 0:
+        val addr = "127.0.0.1:" + access_port.to_text()
+        listener_fd = tcp_listener_bind_fd(addr)
+        if listener_fd < 0:
+            print "Error: IDE UI access bind failed: {addr}"
+            _ide_release_frame_engine(state)
+            _ = renderer.close()
+            return 1
+        print "[ide] UI access ready on http://{addr}/api/test/ready"
+
+    while state.running and renderer.is_open():
+        # A device that later falls back to CPU (the engine owner already
+        # released it) keeps an upgraded window on software from then on,
+        # instead of restarting the device on every input.
+        if upgraded_unpinned and state.backend != "software" and state.last_frame.cpu_fallback_used:
+            state.backend = "software"
+        var dirty = false
+        var ev = renderer.poll_event()
+        while ev.kind != GUI_EVT_NONE:
+            if ev.kind == GUI_EVT_CLOSE:
+                state.running = false
+                break
+            elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.pressed and ev.btn == 0:
+                val lx = gui_coord_to_i64(ev.x)
+                val ly = gui_coord_to_i64(ev.y)
+                val click_res = ide_native_click(state, lx, ly)
+                state = ide_native_host_adopt(state, click_res.0)
+                dirty = true
+            elif ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "":
+                state = ide_native_host_adopt(state, ide_native_type(state, ev.text_ch))
+                dirty = true
+            elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+                val key_res = ide_native_handle_key(state, ev.keycode)
+                if key_res.1:
+                    state = ide_native_host_adopt(state, key_res.0)
+                    dirty = true
+            ev = renderer.poll_event()
+
+        if dirty and state.running:
+            _ = _ide_present(renderer, state.last_frame)
+
+        if not state.running:
+            break
+
+        if listener_fd >= 0:
+            val client_fd = tcp_listener_accept_fd_timeout(listener_fd, 16)
+            if client_fd >= 0:
+                tcp_fd_set_read_timeout(client_fd, 1000)
+                state = _ide_handle_http(client_fd, state, renderer)
+                _ = tcp_fd_close(client_fd)
+        else:
+            thread_sleep(16)
+
+    if listener_fd >= 0:
+        _ = tcp_fd_close(listener_fd)
+    _ide_release_frame_engine(state)
+    _ = renderer.close()
+    0

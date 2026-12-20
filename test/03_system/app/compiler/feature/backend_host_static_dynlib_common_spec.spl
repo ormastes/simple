@@ -1,0 +1,304 @@
+# Purpose and audience: executable specification evidence for host-only vs full backend composition, plugin ABI v1, opt-in build groups, and common spy-debug contracts.
+# @req REQ-HOST-DYN-COMMON-001
+# @req REQ-HOST-DYN-COMMON-002
+# @req REQ-HOST-DYN-COMMON-003
+# @req REQ-HOST-DYN-COMMON-004
+# @tag:unix
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all, process_run, remove_file_if_exists, dir_remove_all}
+use app.build.targets.build_targets.{parse_targets_text, find_target, BACKEND_PROVIDER_ABI_VERSION}
+use app.build.targets.provider_entry.{render_provider_descriptor, emit_provider_sidecar}
+use app.build.targets.provider_gate.{provider_gate, provider_sidecar_path, parse_provider_descriptor}
+use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_ABI_VERSION_V1, BackendRole, BackendCapability, BackendPluginRequestV1}
+use compiler.common.backend_plugin.receipt.{validate_backend_plugin_request, backend_plugin_receipt}
+use compiler.backend.static_backend_registry.{resolve_backend_composition_mode_v1, backend_composition_receipt_v1, format_backend_composition_receipt_v1}
+use std.common.trace.observer_contract_v1.{TraceInstrumentationV1, TraceBackendV1, TraceFailureV1}
+use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, trace_build_route_v1}
+
+fn _cleanup_common_tmp(dir: text):
+    if file_exists(dir):
+        val _ = dir_remove_all(dir)
+
+fn _line_index_containing(src: text, needle: text) -> i64:
+    var idx = 0
+    for raw_line in src.split("\n"):
+        if raw_line.contains(needle):
+            return idx
+        idx = idx + 1
+    -1
+
+fn _has_import_containing(src: text, needle: text) -> bool:
+    for raw_line in src.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed.starts_with("#"):
+            continue
+        if (trimmed.starts_with("use ") or trimmed.starts_with("export use ")) and trimmed.contains(needle):
+            return true
+    false
+
+fn _make_request(backend_name: text, target: text, caps: [BackendCapability], plugin_path: text, has_plugin_path: bool) -> BackendPluginRequestV1:
+    BackendPluginRequestV1(
+        role: BackendRole.CompilerAot,
+        backend_name: backend_name,
+        target: target,
+        cpu: "generic",
+        features: [],
+        optimization: "O2",
+        mir_abi_digest: "mir-v1-test-digest",
+        required_capabilities: caps,
+        plugin_path: plugin_path,
+        has_plugin_path: has_plugin_path
+    )
+
+describe "Host-only static/dynlib backend composition & common contracts":
+    it "REQ-HOST-DYN-COMMON-001: resolves Stage-3 host-only default, formats SDN receipt, and keeps host-only overlay free of optional backend imports":
+        step("Resolve Stage-3 composition mode defaults, overrides, and invalid mode rejection")
+        expect(resolve_backend_composition_mode_v1("", "1")).to_equal("host-only")
+        expect(resolve_backend_composition_mode_v1("", "0")).to_equal("full")
+        expect(resolve_backend_composition_mode_v1("", "")).to_equal("full")
+        expect(resolve_backend_composition_mode_v1("full", "1")).to_equal("full")
+        expect(resolve_backend_composition_mode_v1("  HOST-ONLY  ", "0")).to_equal("host-only")
+        expect(resolve_backend_composition_mode_v1("invalid-mode", "1")).to_equal("")
+
+        step("Format BackendCompositionReceiptV1 as canonical SDN for host-only and full modes")
+        val host_receipt = backend_composition_receipt_v1("host-only", "llvm-cranelift", false)
+        val host_sdn = format_backend_composition_receipt_v1(host_receipt)
+        expect(host_sdn).to_contain("schema: simple.backend_composition_receipt/1")
+        expect(host_sdn).to_contain("composition_mode: host-only")
+        expect(host_sdn).to_contain("k1_policy: llvm-cranelift")
+        expect(host_sdn).to_contain("optional_static_backends_installed: false")
+
+        val full_receipt = backend_composition_receipt_v1("full", "llvm", true)
+        val full_sdn = format_backend_composition_receipt_v1(full_receipt)
+        expect(full_sdn).to_contain("schema: simple.backend_composition_receipt/1")
+        expect(full_sdn).to_contain("composition_mode: full")
+        expect(full_sdn).to_contain("k1_policy: llvm")
+        expect(full_sdn).to_contain("optional_static_backends_installed: true")
+
+        step("Verify host-only registry overlay imports zero optional plugins.backend_* modules")
+        val reg_path = "src/compositions/backends_host_only/plugins/backend_registry/full_static_backend_registry.spl"
+        expect(file_exists(reg_path)).to_equal(true)
+        val reg_src = file_read(reg_path)
+        expect(_has_import_containing(reg_src, "plugins.backend_")).to_equal(false)
+        expect(reg_src).to_contain("install_host_only_static_backend_composition_v1")
+
+    it "REQ-HOST-DYN-COMMON-002: aligns backend plugin ABI v1, validates requests, and verifies C ABI header exports":
+        step("Verify ABI version constants match v1 across build targets and compiler plugin model")
+        expect(BACKEND_PROVIDER_ABI_VERSION).to_equal(1)
+        expect(BACKEND_PLUGIN_ABI_VERSION_V1).to_equal(1)
+        expect(BACKEND_PROVIDER_ABI_VERSION).to_equal(BACKEND_PLUGIN_ABI_VERSION_V1)
+
+        step("Admit host and cross-target BackendPluginRequestV1 via validate_backend_plugin_request")
+        val host_req = _make_request("llvm", "aarch64-apple-darwin", [BackendCapability.ObjectEmit], "", false)
+        val host_res = validate_backend_plugin_request(host_req)
+        expect(host_res.is_ok()).to_equal(true)
+
+        val cross_req = _make_request(
+            "c",
+            "aarch64-unknown-linux-gnu",
+            [BackendCapability.ObjectEmit, BackendCapability.CrossTarget],
+            "build/backends/host/backend_c-v1.so",
+            true
+        )
+        val cross_res = validate_backend_plugin_request(cross_req)
+        expect(cross_res.is_ok()).to_equal(true)
+
+        step("Reject blank target or missing plugin path when explicitly selected")
+        val blank_target_req = _make_request("c", "", [BackendCapability.ObjectEmit], "", false)
+        val blank_target_res = validate_backend_plugin_request(blank_target_req)
+        expect(blank_target_res.is_err()).to_equal(true)
+        expect(blank_target_res.unwrap_err().code()).to_equal("BACKEND_PLUGIN_PROVIDER_REJECTED")
+        expect(blank_target_res.unwrap_err().diagnostic()).to_contain("target is required")
+
+        val missing_path_req = _make_request("c", "x86_64-unknown-linux-gnu", [BackendCapability.ObjectEmit], "", true)
+        val missing_path_res = validate_backend_plugin_request(missing_path_req)
+        expect(missing_path_res.is_err()).to_equal(true)
+        expect(missing_path_res.unwrap_err().code()).to_equal("BACKEND_PLUGIN_PROVIDER_REJECTED")
+        expect(missing_path_res.unwrap_err().diagnostic()).to_contain("plugin path is required")
+
+        step("Inspect simple_backend_plugin_v1.h for entry symbol and 6-function vtable")
+        val abi_hdr_path = "src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h"
+        expect(file_exists(abi_hdr_path)).to_equal(true)
+        val abi_hdr = file_read(abi_hdr_path)
+        expect(abi_hdr).to_contain("SIMPLE_BACKEND_PLUGIN_ABI_V1 UINT32_C(1)")
+        expect(abi_hdr).to_contain("SIMPLE_BACKEND_PLUGIN_ENTRY_V1 \"simple_backend_plugin_v1\"")
+        expect(abi_hdr).to_contain("SIMPLE_BACKEND_PLUGIN_EXPORT const simple_backend_descriptor_v1 *simple_backend_plugin_v1(void);")
+        expect(abi_hdr).to_contain("simple_backend_open_session_v1_fn open_session;")
+        expect(abi_hdr).to_contain("simple_backend_compile_module_v1_fn compile_module;")
+        expect(abi_hdr).to_contain("simple_backend_finalize_object_v1_fn finalize_object;")
+        expect(abi_hdr).to_contain("simple_backend_diagnostics_v1_fn diagnostics;")
+        expect(abi_hdr).to_contain("simple_backend_close_session_v1_fn close_session;")
+        expect(abi_hdr).to_contain("simple_backend_release_buffer_v1_fn release_buffer;")
+
+    it "REQ-HOST-DYN-COMMON-003: parses opt-in build groups with default false and enforces fail-closed provider_gate":
+        step("Parse opt-in backend, cross-target, and CPU-tier SDN configs with default: false")
+        val config_paths = [
+            "config/build/backends_c.sdn",
+            "config/build/backends_cuda.sdn",
+            "config/build/backends_rocm.sdn",
+            "config/build/backends_vhdl.sdn",
+            "config/build/backends_vulkan.sdn",
+            "config/build/cross_targets.sdn",
+            "config/build/cpu_tier_artifacts.sdn"
+        ]
+        for cfg_path in config_paths:
+            expect(file_exists(cfg_path)).to_equal(true)
+            val ts = parse_targets_text(file_read(cfg_path))
+            expect(ts.errors.len()).to_equal(0)
+            expect(ts.groups.len()).to_equal(1)
+            expect(ts.groups[0].is_default).to_equal(false)
+            expect(ts.targets.len()).to_equal(1)
+            expect(find_target(ts, ts.groups[0].members[0])).to_be_greater_than(-1)
+
+        step("Prepare scratch provider artifact under build/tmp and verify fail-closed provider_gate refusals")
+        val tmp_root = "build/tmp/backend_host_static_dynlib_common_spec"
+        _cleanup_common_tmp(tmp_root)
+        expect(dir_create_all(tmp_root)).to_equal(true)
+
+        val ts_c = parse_targets_text(file_read("config/build/backends_c.sdn"))
+        val idx_c = find_target(ts_c, "//backend:c")
+        expect(idx_c).to_be_greater_than(-1)
+        val target_c = ts_c.targets[idx_c]
+
+        val artifact_path = tmp_root + "/backend_c-v1.so"
+        expect(file_write(artifact_path, "dummy-provider-binary-v1")).to_equal(true)
+        val sidecar_path = provider_sidecar_path(artifact_path)
+        val host_triple = "aarch64-apple-darwin"
+        val receipt_dir = tmp_root + "/receipts"
+
+        val missing_refusal = provider_gate(ts_c, target_c, artifact_path, artifact_path, host_triple, receipt_dir)
+        expect(missing_refusal).to_contain("SPL-PROVIDER-ABI-001")
+        expect(missing_refusal).to_contain("provider-missing")
+
+        val bad_abi_sdn = "schema: provider_descriptor_v1\ngroup: backends_c\nabi_version: 99\nhost_triple: aarch64-apple-darwin\ncapabilities: [object_emit]\n"
+        expect(file_write(sidecar_path, bad_abi_sdn)).to_equal(true)
+        val bad_abi_refusal = provider_gate(ts_c, target_c, artifact_path, artifact_path, host_triple, receipt_dir)
+        expect(bad_abi_refusal).to_contain("SPL-PROVIDER-ABI-001")
+        expect(bad_abi_refusal).to_contain("abi-mismatch")
+
+        val bad_triple_sdn = "schema: provider_descriptor_v1\ngroup: backends_c\nabi_version: 1\nhost_triple: x86_64-pc-windows-gnu\ncapabilities: [object_emit]\n"
+        expect(file_write(sidecar_path, bad_triple_sdn)).to_equal(true)
+        val bad_triple_refusal = provider_gate(ts_c, target_c, artifact_path, artifact_path, host_triple, receipt_dir)
+        expect(bad_triple_refusal).to_contain("SPL-PROVIDER-ABI-001")
+        expect(bad_triple_refusal).to_contain("triple-mismatch")
+
+        step("Emit valid provider sidecar via emit_provider_sidecar and pass provider_gate")
+        expect(remove_file_if_exists(sidecar_path)).to_equal(true)
+        val rendered = render_provider_descriptor("backends_c", host_triple)
+        expect(rendered).to_contain("abi_version: 1")
+        expect(rendered).to_contain("host_triple: aarch64-apple-darwin")
+        val emit_err = emit_provider_sidecar("backends_c", artifact_path, host_triple)
+        expect(emit_err).to_equal("")
+        val parsed_desc = parse_provider_descriptor(file_read(sidecar_path))
+        expect(parsed_desc.is_ok()).to_equal(true)
+        expect(parsed_desc.unwrap().abi_version).to_equal(1)
+
+        val admit_res = provider_gate(ts_c, target_c, artifact_path, artifact_path, host_triple, receipt_dir)
+        expect(admit_res).to_equal("")
+
+        _cleanup_common_tmp(tmp_root)
+
+    it "REQ-HOST-DYN-COMMON-004: enforces common spy-debug Off route, release XRay guard, unified .shs P3->P4a->P4b order, CI permission guard, and Stage-3 mismatch rejection":
+        step("Verify trace_build_route_v1 Off mode produces Off route with zero target restrictions")
+        val off_targets = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "riscv64gc-unknown-linux-gnu",
+            "custom-unknown-none"
+        ]
+        for tgt in off_targets:
+            val route_res = trace_build_route_v1(tgt, TraceInstrumentationV1.Off, TraceBackendV1.Auto)
+            expect(route_res.is_ok()).to_equal(true)
+            val route = route_res.unwrap()
+            expect(route.kind).to_equal(TraceBuildRouteKindV1.Off)
+            expect(route.backend).to_equal(TraceBackendV1.None)
+            expect(route.target).to_equal(tgt)
+
+        step("Verify driver_xray_policy.spl forbids --xray on --release")
+        val xray_policy_path = "src/compiler/80.driver/driver_xray_policy.spl"
+        expect(file_exists(xray_policy_path)).to_equal(true)
+        val xray_policy_src = file_read(xray_policy_path)
+        expect(xray_policy_src).to_contain("TARGET-PROFILE-E-CONFLICT: release forbids XRay instrumentation")
+
+        step("Verify unified build-phase3-phase4.shs path-check enforces P3 one-binary and P4a before P4b (actions=17 non-Darwin / actions=19 Darwin)")
+        val (d_out, d_err, d_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--path-check",
+            "--phase=all",
+            "--simulate-host=macos-aarch64"
+        ])
+        expect(d_code).to_equal(0)
+        expect(d_out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=darwin|cpu=aarch64|target=aarch64-apple-darwin|actions=19|status=PASS")
+        expect(d_out).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|")
+        expect(d_out).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=1|release=0|")
+        expect(d_out).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(d_out).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+        expect(d_out).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+
+        val (d_dry_out, _d_dry_err, d_dry_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--dry-run",
+            "--phase=all",
+            "--simulate-host=macos-aarch64"
+        ])
+        expect(d_dry_code).to_equal(0)
+        expect(d_dry_out).to_contain("P4_LINK_MODE=one-binary")
+        expect(d_dry_out).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,opencl,metal,lean,lua,vhdl")
+
+        val idx_dbg = _line_index_containing(d_out, "step=cli-debug-xray|")
+        val idx_dyn_dbg = _line_index_containing(d_out, "step=dynlib-backends-debug|")
+        val idx_dyn_san = _line_index_containing(d_out, "step=dynlib-backends-sanity|")
+        val idx_rel = _line_index_containing(d_out, "step=cli-release|")
+        val idx_dyn_rel = _line_index_containing(d_out, "step=dynlib-backends-release|")
+        expect(idx_dbg).to_be_greater_than(-1)
+        expect(idx_dyn_dbg).to_be_greater_than(idx_dbg)
+        expect(idx_dyn_san).to_be_greater_than(idx_dyn_dbg)
+        expect(idx_rel).to_be_greater_than(idx_dyn_san)
+        expect(idx_dyn_rel).to_be_greater_than(idx_rel)
+
+        val (l_out, l_err, l_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--path-check",
+            "--phase=all",
+            "--simulate-host=linux-x86_64"
+        ])
+        expect(l_code).to_equal(0)
+        expect(l_out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=linux|cpu=x86_64|target=x86_64-unknown-linux-gnu|actions=17|status=PASS")
+        expect(l_out).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|")
+
+        step("Verify protected bootstrap manifest and CI user-permission guard")
+        val manifest_src = file_read("config/check/bootstrap_protected_scripts.sdn")
+        expect(manifest_src).to_contain("scripts/bootstrap/build-phase3-phase4.shs")
+        expect(manifest_src).to_contain("scripts/bootstrap/build-phase3-phase4.sh")
+        expect(manifest_src).to_contain("scripts/bootstrap/build-phase3-phase4.bat")
+        expect(manifest_src).to_contain("scripts/bootstrap/stage3-native-host-link-policy.shs")
+
+        val perm_guard_path = "scripts/check/check-protected-bootstrap-user-permission.shs"
+        expect(file_exists(perm_guard_path)).to_equal(true)
+        val perm_guard_src = file_read(perm_guard_path)
+        expect(perm_guard_src).to_contain("allow-protected-bootstrap-change")
+        expect(perm_guard_src).to_contain("ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT")
+        expect(file_read(".github/workflows/required-gates.yml")).to_contain("check-protected-bootstrap-user-permission.shs")
+        expect(file_read(".github/workflows/bootstrap-scripts-contract.yml")).to_contain("check-protected-bootstrap-user-permission.shs")
+
+        step("Verify stage3-native-host-link-policy.shs rejects mismatched OS and CPU targets")
+        val (os_out, os_err, os_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/stage3-native-host-link-policy.shs",
+            "--simulate-host", "darwin-aarch64",
+            "--target", "x86_64-unknown-linux-gnu",
+            "--check"
+        ])
+        val os_combined = os_out + "\n" + os_err
+        expect(os_code).to_be_greater_than(0)
+        expect(os_combined).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
+
+        val (cpu_out, cpu_err, cpu_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/stage3-native-host-link-policy.shs",
+            "--simulate-host", "linux-x86_64",
+            "--target", "aarch64-unknown-linux-gnu",
+            "--check"
+        ])
+        val cpu_combined = cpu_out + "\n" + cpu_err
+        expect(cpu_code).to_be_greater_than(0)
+        expect(cpu_combined).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")

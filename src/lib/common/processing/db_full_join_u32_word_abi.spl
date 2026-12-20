@@ -1,0 +1,183 @@
+"""Bounded Full join admission and stable (left,right) ordinal readback proof."""
+
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinPair, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir,
+    processing_db_join_u32_validation_reason
+}
+use std.common.processing.db_inner_join_u32_word_abi.{
+    PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS, PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS
+}
+use std.common.processing.db_outer_join_u32_word_abi.{
+    ProcessingDbOuterJoinU32Submission, PROCESSING_DB_OUTER_JOIN_U32_ABSENT, processing_db_outer_join_u32_decode_words
+}
+
+use std.common.processing.db_rank_u32_word_abi.{ProcessingDbRankU32WordLayout, PROCESSING_DB_RANK_U32_GROUP_ROWS, processing_db_rank_u32_join_layout}
+
+pub struct ProcessingDbFullJoinU32Submission:
+    prefix: ProcessingDbOuterJoinU32Submission
+    unmatched_right: [bool]
+    # @allow(primitive_api) reason: Checks the native pair count before reading the result buffer.
+    pair_count: i64
+
+    # @allow(primitive_api) reason: The provider consumes this Boolean to skip an empty native dispatch.
+    fn no_work() -> bool:
+        self.prefix.probe.values.len() == 0 and self.prefix.build.values.len() == 0
+
+fn freeze_column(source: ProcessingDbJoinU32Column) -> ProcessingDbJoinU32Column:
+    var values: [u32] = []
+    var present: [bool] = []
+    for i in 0..source.values.len():
+        values.push(source.values[i])
+        present.push(source.present[i])
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+pub fn processing_db_full_join_u32_freeze_and_preflight(ir: ProcessingDbJoinU32Ir) -> Result<ProcessingDbFullJoinU32Submission,text>:
+    val reason = processing_db_join_u32_validation_reason(ir)
+    if reason != "ok": return Err(reason)
+    if ir.kind != ProcessingDbJoinKind.Full: return Err("db-full-join-u32-kind-unsupported")
+    if ir.left.values.len() > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS or ir.right.values.len() > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS:
+        return Err("db-full-join-u32-input-capacity")
+    val left = freeze_column(ir.left)
+    val right = freeze_column(ir.right)
+    var left_keys: Dict<i64,bool> = {}
+    for row in 0..left.values.len():
+        if left.present[row]: left_keys[left.values[row].to_i64()] = true
+        elif ir.match_missing: left_keys[-1] = true
+    var frequency: Dict<i64,i64> = {}
+    var unmatched: [bool] = []
+    var suffix_count: i64 = 0
+    for row in 0..right.values.len():
+        val key = if right.present[row]: right.values[row].to_i64() else: -1
+        val absent = not left_keys.has(key)
+        unmatched.push(absent)
+        if absent: suffix_count = suffix_count + 1
+        else:
+            val n = if frequency.has(key): frequency[key] else: 0
+            frequency[key] = n + 1
+    var matches: [i64] = []
+    var prefix_count: i64 = 0
+    for row in 0..left.values.len():
+        val key = if left.present[row]: left.values[row].to_i64() else: -1
+        val n = if frequency.has(key): frequency[key] else: 0
+        matches.push(n)
+        prefix_count = prefix_count + (if n == 0: 1 else: n)
+    # Check the whole result before applying the provider limit to either part.
+    val total = prefix_count + suffix_count
+    if total > ir.max_pairs: return Err("db-join-output-limit")
+    if total > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS: return Err("db-full-join-u32-output-capacity")
+    val prefix = ProcessingDbOuterJoinU32Submission(probe: left, build: right, mirror: false, match_missing: ir.match_missing,
+        matches: matches, pair_count: prefix_count, max_pairs: ir.max_pairs)
+    Ok(ProcessingDbFullJoinU32Submission(prefix: prefix, unmatched_right: unmatched, pair_count: total))
+
+# @allow(primitive_api) reason: Returns the checked U32 header pair count to bound the following readback.
+pub fn processing_db_full_join_u32_readback_count(header: [u32], s: ProcessingDbFullJoinU32Submission) -> Result<i64,text>:
+    if header.len() != 1: return Err("db-full-join-u32-invalid-readback")
+    val count = header[0].to_i64()
+    if count != s.pair_count or count > s.prefix.max_pairs or count > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS:
+        return Err("db-full-join-u32-invalid-readback")
+    Ok(count)
+
+pub fn processing_db_full_join_u32_decode_words(words: [u32], s: ProcessingDbFullJoinU32Submission) -> Result<[ProcessingDbJoinPair],text>:
+    val bad = "db-full-join-u32-invalid-readback"
+    if s.prefix.mirror or s.unmatched_right.len() != s.prefix.build.values.len() or s.pair_count < 0 or
+       s.pair_count > s.prefix.max_pairs or s.pair_count > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS or words.len() != 2*s.pair_count or
+       s.prefix.pair_count < 0 or s.prefix.pair_count > s.pair_count: return Err(bad)
+    val boundary = 2*s.prefix.pair_count
+    var prefix_words: [u32] = []
+    for i in 0..boundary: prefix_words.push(words[i])
+    var pairs = match processing_db_outer_join_u32_decode_words(prefix_words,s.prefix):
+        case Ok(rows): rows
+        case Err(_): return Err(bad)
+    var offset = boundary
+    for right in 0..s.unmatched_right.len():
+        if not s.unmatched_right[right]: continue
+        if offset >= words.len() or words[offset] != PROCESSING_DB_OUTER_JOIN_U32_ABSENT or words[offset+1].to_i64() != right:
+            return Err(bad)
+        pairs.push(ProcessingDbJoinPair(left: None, right: Some(words[offset+1].to_i64())))
+        offset = offset + 2
+    if offset != words.len(): return Err(bad)
+    Ok(pairs)
+
+pub struct ProcessingDbFullJoinU32WordLayout:
+    rank: ProcessingDbRankU32WordLayout
+    # @allow(primitive_api) reason: Carries the probe-side row extent used in native dispatch.
+    probe_rows: i64
+    # @allow(primitive_api) reason: Carries the build-side row extent used in native dispatch.
+    build_rows: i64
+    # @allow(primitive_api) reason: Carries the native operation flags as one U32 word.
+    flags: u32
+    # @allow(primitive_api) reason: Carries the checked pair count for the left-result prefix.
+    prefix_count: i64
+    # @allow(primitive_api) reason: Carries the expected pair count in the native push packet.
+    expected_pairs: i64
+    # @allow(primitive_api) reason: Indexes the probe-key region in U32 words.
+    probe_values_offset: i64
+    # @allow(primitive_api) reason: Indexes the packed probe presence region in U32 words.
+    probe_mask_offset: i64
+    # @allow(primitive_api) reason: Indexes the first-match region in U32 words.
+    first_offset: i64
+    # @allow(primitive_api) reason: Indexes the per-row scatter base region in U32 words.
+    local_base_offset: i64
+    # @allow(primitive_api) reason: Indexes the matched-build-row marker region in U32 words.
+    marks_offset: i64
+    # @allow(primitive_api) reason: Indexes the workgroup prefix bases in U32 words.
+    group_base_offset: i64
+    # @allow(primitive_api) reason: Indexes the readback header in U32 words.
+    header_offset: i64
+    # @allow(primitive_api) reason: Indexes the output pair region in U32 words.
+    pairs_offset: i64
+    # @allow(primitive_api) reason: Bounds the full native workspace in U32 words.
+    total_words: i64
+
+fn group_count(rows: i64) -> i64:
+    (rows + PROCESSING_DB_RANK_U32_GROUP_ROWS - 1) / PROCESSING_DB_RANK_U32_GROUP_ROWS
+
+pub fn processing_db_full_join_u32_layout(s: ProcessingDbFullJoinU32Submission) -> Result<ProcessingDbFullJoinU32WordLayout,text>:
+    val p = s.prefix.probe.values.len()
+    val r = s.prefix.build.values.len()
+    val prefix = s.prefix.pair_count
+    val total = s.pair_count
+    if s.prefix.mirror or p > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS or r > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS or
+       p != s.prefix.matches.len() or r != s.unmatched_right.len() or p != s.prefix.probe.present.len() or r != s.prefix.build.present.len() or
+       prefix < p or total < prefix or total > s.prefix.max_pairs or total > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS or
+       total - prefix > r or (p == 0 and (prefix != 0 or total != r)) or (r == 0 and (prefix != p or total != p)):
+        return Err("db-full-join-u32-invalid-layout")
+    val build = if p > 0 and r > 0: s.prefix.build else: ProcessingDbJoinU32Column(values: [],present: [])
+    val rank = processing_db_rank_u32_join_layout(build)?
+    val mask = rank.total_words + p
+    val first = mask + (p + 31)/32
+    val local_base = first + p
+    val marks = local_base + p
+    val group_base = marks + r
+    val groups = group_count(if p > r: p else: r)
+    val header = if groups == 0: 0 else: group_base + groups + 1
+    val pairs = if groups == 0: 0 else: header + 1
+    Ok(ProcessingDbFullJoinU32WordLayout(rank: rank, probe_rows: p, build_rows: r, flags: if s.prefix.match_missing: 1u32 else: 0u32,
+        prefix_count: prefix, expected_pairs: total, probe_values_offset: rank.total_words,
+        probe_mask_offset: mask, first_offset: first, local_base_offset: local_base, marks_offset: marks,
+        group_base_offset: group_base, header_offset: header, pairs_offset: pairs, total_words: pairs + 2*total))
+
+# Phase 7 clears all right marks and scans left match lengths. Phase 8 writes
+# the actual prefix count at header-1, even for zero probes. Phase 9 scatters
+# ordered left pairs and atomically marks real right ordinals. Phase 10 scans
+# unmarked right rows, replacing each right mark with its local prefix; phase
+# 11 writes the combined public count. Phase 12 scatters the unmatched suffix
+# after the private prefix. Barrier between each nonempty dependent phase.
+# @allow(primitive_api) reason: Maps a native full-join phase number to its dispatch workgroup count.
+pub fn processing_db_full_join_u32_groups(layout: ProcessingDbFullJoinU32WordLayout, phase: i64) -> i64:
+    if layout.total_words == 0: return 0
+    if phase == 7: return group_count(if layout.probe_rows > layout.build_rows: layout.probe_rows else: layout.build_rows)
+    if phase == 8 or phase == 11: return 1
+    if phase == 9: return group_count(layout.prefix_count)
+    if phase == 10: return group_count(layout.build_rows)
+    if phase == 12: return group_count(layout.expected_pairs - layout.prefix_count)
+    0
+
+# @allow(primitive_api) reason: The phase number is encoded in the full-join push words.
+pub fn processing_db_full_join_u32_push(layout: ProcessingDbFullJoinU32WordLayout, phase: i64) -> [u32]:
+    if processing_db_full_join_u32_groups(layout,phase) == 0: return []
+    val expected = if phase <= 9: layout.prefix_count else: layout.expected_pairs
+    [phase.to_u32(), layout.probe_rows.to_u32(), layout.build_rows.to_u32(), layout.flags, layout.rank.output_offset.to_u32(),
+        layout.probe_values_offset.to_u32(), layout.probe_mask_offset.to_u32(), layout.first_offset.to_u32(),
+        layout.local_base_offset.to_u32(), layout.group_base_offset.to_u32(), layout.header_offset.to_u32(),
+        layout.pairs_offset.to_u32(), expected.to_u32()]

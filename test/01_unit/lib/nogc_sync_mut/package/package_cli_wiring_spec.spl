@@ -1,0 +1,57 @@
+"""
+Package CLI wiring unit tests for build checksum, safe verify, and install/upgrade imports (#782, #785, #786).
+
+**Requirements:** N/A
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, secure_temp_dir}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.package.build.{PackageBuild, calculate_checksum}
+use std.nogc_sync_mut.package.install.{PackageInstall}
+use std.nogc_sync_mut.package.verify.{PackageVerify}
+use std.nogc_sync_mut.package.upgrade.{PackageUpgrade}
+use std.nogc_sync_mut.package.stream_archive.{StreamPackageMember, encode_targz_streaming}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        out.push(s.byte_at(i).to_u8())
+        i = i + 1
+    out
+
+describe "Package CLI Wiring (#782, #785, #786)":
+    it "computes real SHA-256 checksums instead of placeholder":
+        step("computes real sha256:<hex> for existing file and empty for missing file")
+        val parent = secure_temp_dir("/tmp", "pkg-cli-wire-").unwrap()
+        val fpath = parent + "/artifact.bin"
+        val bytes = _ascii_bytes("simple-package-payload")
+        expect(file_atomic_write_bytes_durable(fpath, bytes)).to_equal(true)
+        val expected = "sha256:" + sha256_u8_hex(bytes)
+
+        expect(calculate_checksum(fpath)).to_equal(expected)
+        expect(calculate_checksum(parent + "/does-not-exist")).to_equal("")
+        dir_remove_all(parent)
+
+    it "verifies a real .spk archive with safe extraction and SHA-256":
+        step("builds an in-memory .tar.gz .spk archive and runs PackageVerify.run")
+        val parent = secure_temp_dir("/tmp", "pkg-verify-wire-").unwrap()
+        val spk_path = parent + "/demo.spk"
+        val bin_bytes = _ascii_bytes("#!/bin/sh\necho ok\n")
+        val manifest_sdn = "package:\n  name: simple-bootstrap\n  version: 1.0.0\n"
+        val members = [
+            StreamPackageMember(path: "manifest.sdn", mode: 420, data: _ascii_bytes(manifest_sdn)),
+            StreamPackageMember(path: "bin/simple", mode: 493, data: bin_bytes)
+        ]
+        val targz = encode_targz_streaming(members, 65536, 512, true).unwrap()
+        expect(file_atomic_write_bytes_durable(spk_path, targz.archive_bytes)).to_equal(true)
+
+        PackageVerify.run([spk_path, "--prefix=" + parent + "/prefix", "--sha256=" + targz.archive_sha256])
+        expect(calculate_checksum(spk_path)).to_equal("sha256:" + targz.archive_sha256)
+        dir_remove_all(parent)

@@ -1,0 +1,202 @@
+# @tag:unix
+"""
+## Purpose and audience
+Purpose: Verify that a test client waiting on the light daemon stops waiting
+when the daemon that claimed its request is gone.
+Audience: compiler and tooling engineers who maintain the light test daemon.
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines;
+a failing scenario pinpoints the behavior that regressed.
+## Compatibility and limitations
+Covers the client-side response wait only; the fixture directory is local to
+this spec. Linux only, like the light daemon itself (it probes /proc).
+# @manual: primary
+REQ-APP-TESTRUNNERNE-001
+"""
+# @req: REQ-APP-TESTRUNNERNE-001
+
+"""A client must not wait out its whole budget for a daemon that is dead.
+
+Why this spec exists (REPRODUCER, measured 2026-12-03). The client submits a
+request, the daemon claims it (`<id>.req` -> `<id>.req.inflight`) and then the
+daemon dies. Nothing will ever write the response, but the client's wait loop
+only looked at the response file and its own deadline, so it slept in 10 ms
+steps for the rest of the spec budget: 293 s after the daemon's death with
+`--timeout 300`. The default budget is 900 s, so an outer `timeout 900` ends
+such a client before the `daemon-no-response` verdict is printed. From the outside that is
+`simple test` asleep with one `<defunct>` child and no worker, while
+`simple run <spec>` on the same file completes.
+
+The daemon dying is ordinary: it is started with `sh -c "... &"` and stays in
+the process group of the client that started it, so a `timeout` expiry or a
+stopped job on that client takes the shared daemon with it.
+
+Assertions are on the returned STATUS, never on wall clock: every scenario
+that must return early is given a deadline ten minutes away, so the old
+behaviour could only ever answer DAEMON_WAIT_DEADLINE.
+
+# @req: REQ-SSPEC-APP
+"""
+
+use std.spec.step
+
+use std.spec.*
+
+use app.test_runner_new.daemon_backlog.{
+    daemon_await_response,
+    DAEMON_WAIT_RESPONSE,
+    DAEMON_WAIT_WITHDRAWN,
+    DAEMON_WAIT_DAEMON_DIED,
+    DAEMON_WAIT_DEADLINE,
+    daemon_died_verdict_line,
+    daemon_claim_marker_path
+}
+use app.test_daemon.light_protocol.{has_verdict_line, light_request_inflight_path}
+
+use std.io_runtime.{dir_create_all}
+use std.io_runtime.{file_delete}
+use std.io_runtime.{file_exists}
+use std.io_runtime.{file_write}
+use std.io_runtime.{getpid}
+use std.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+val TEN_MINUTES_MICROS: i64 = 600000000
+
+fn fixture_dir() -> text:
+    val dir = ".build/test_tmp/daemon_response_wait_{getpid()}"
+    dir_create_all(dir)
+    dir
+
+fn far_deadline() -> i64:
+    time_now_unix_micros() + TEN_MINUTES_MICROS
+
+fn never_alive(pid: text) -> bool:
+    false
+
+fn always_alive(pid: text) -> bool:
+    true
+
+fn proc_alive(pid: text) -> bool:
+    file_exists("/proc/{pid}")
+
+# A live daemon that publishes its response on the third liveness probe.
+var _late_response_path: text = ""
+var _late_probe_count: i64 = 0
+
+fn alive_and_publishes_late(pid: text) -> bool:
+    _late_probe_count = _late_probe_count + 1
+    if _late_probe_count == 3:
+        file_write(_late_response_path, "0\nlate response")
+    true
+
+describe "client wait on the light daemon", :
+    # @manual scenario evidence
+    describe "the daemon that claimed the request is dead", :
+        it "stops waiting long before the deadline", :
+            # @req: REQ-APP-TESTRUNNERNE-001
+            # @req: REQ-SSPEC-APP
+            step("Verify: a claimed request with no response and a dead daemon reports DAEMON_DIED")
+            val dir = fixture_dir()
+            val req = "{dir}/dead.req"
+            val resp = "{dir}/dead.req.resp"
+            file_delete(req)
+            file_delete(resp)
+            # `req` absent == the daemon renamed it to `.req.inflight`.
+            expect(daemon_await_response(req, resp, far_deadline(), "4194303", \p: never_alive(p))).to_equal(DAEMON_WAIT_DAEMON_DIED)
+
+        it "still delivers a response the daemon published before it died", :
+            # @req: REQ-APP-TESTRUNNERNE-001
+            step("Verify: a present response wins over a dead daemon")
+            val dir = fixture_dir()
+            val req = "{dir}/answered.req"
+            val resp = "{dir}/answered.req.resp"
+            file_delete(req)
+            file_write(resp, "0\nok")
+            expect(daemon_await_response(req, resp, far_deadline(), "4194303", \p: never_alive(p))).to_equal(DAEMON_WAIT_RESPONSE)
+            file_delete(resp)
+
+        it "sees a real daemon process that has exited", :
+            # @req: REQ-APP-TESTRUNNERNE-001
+            step("Verify: the pid of a real, already exited process reads as a dead daemon")
+            val dir = fixture_dir()
+            val req = "{dir}/exited.req"
+            val resp = "{dir}/exited.req.resp"
+            file_delete(req)
+            file_delete(resp)
+            val ran = process_run_bounded("/bin/sh", ["-c", "echo $$"], 30000, 4096)
+            val dead_pid = ran.0.trim()
+            expect(ran.2).to_equal(0)
+            expect(dead_pid.len() > 0).to_be_true()
+            expect(proc_alive(dead_pid)).to_be_false()
+            expect(daemon_await_response(req, resp, far_deadline(), dead_pid, \p: proc_alive(p))).to_equal(DAEMON_WAIT_DAEMON_DIED)
+
+
+    describe "a successor daemon answers just after the recorded daemon died", :
+        it "reroutes instead of reporting daemon-died", :
+            # @req: REQ-APP-TESTRUNNERNE-001
+            step("Verify: a response published inside the grace window after the death probe is delivered")
+            val dir = fixture_dir()
+            val req = "{dir}/successor.req"
+            val resp = "{dir}/successor.req.resp"
+            file_delete(req)
+            file_delete(resp)
+            # The recorded pid is dead and the successor claimed the request;
+            # its reroute response lands ~150 ms after the client's first liveness probe (500 ms).
+            val bg = process_run_bounded("/bin/sh", ["-c", "(sleep 0.65; printf '0\\nrerouted' > {resp}) >/dev/null 2>&1 </dev/null &"], 30000, 4096)
+            expect(bg.2).to_equal(0)
+            expect(daemon_await_response(req, resp, far_deadline(), "4194303", \p: never_alive(p))).to_equal(DAEMON_WAIT_RESPONSE)
+            file_delete(resp)
+
+    describe "the daemon is alive", :
+        it "keeps waiting and returns the response when it lands", :
+            # @req: REQ-APP-TESTRUNNERNE-001
+            step("Verify: liveness probes do not cut a live daemon's run short")
+            val dir = fixture_dir()
+            val req = "{dir}/late.req"
+            val resp = "{dir}/late.req.resp"
+            file_delete(req)
+            file_delete(resp)
+            _late_response_path = resp
+            _late_probe_count = 0
+            expect(daemon_await_response(req, resp, far_deadline(), "1", \p: alive_and_publishes_late(p))).to_equal(DAEMON_WAIT_RESPONSE)
+            expect(_late_probe_count).to_equal(3)
+            file_delete(resp)
+
+        it "reports the deadline when a live daemon never answers", :
+            # @req: REQ-APP-TESTRUNNERNE-001
+            step("Verify: the deadline path is unchanged for a live daemon")
+            val dir = fixture_dir()
+            val req = "{dir}/silent.req"
+            val resp = "{dir}/silent.req.resp"
+            file_delete(req)
+            file_delete(resp)
+            val deadline = time_now_unix_micros() + 1500000
+            expect(daemon_await_response(req, resp, deadline, "1", \p: always_alive(p))).to_equal(DAEMON_WAIT_DEADLINE)
+
+    describe "the request was never claimed", :
+        it "withdraws it after the claim window instead of reporting a death", :
+            # @req: REQ-APP-TESTRUNNERNE-001
+            step("Verify: an unclaimed request is withdrawn, so the caller may run it directly")
+            val dir = fixture_dir()
+            val req = "{dir}/unclaimed.req"
+            val resp = "{dir}/unclaimed.req.resp"
+            file_delete(resp)
+            file_write(req, "request")
+            expect(daemon_await_response(req, resp, far_deadline(), "4194303", \p: never_alive(p))).to_equal(DAEMON_WAIT_WITHDRAWN)
+            expect(file_exists(req)).to_be_false()
+            expect(file_exists("{req}.withdrawn")).to_be_false()
+
+    describe "the verdict for a dead daemon", :
+        it "is a fail-closed, inconclusive verdict line that is not a timeout", :
+            # @req: REQ-APP-TESTRUNNERNE-001
+            step("Verify: the line is machine-visible and does not claim the spec failed or timed out")
+            val line = daemon_died_verdict_line("test/x_spec.spl", 4200, 900000)
+            expect(has_verdict_line(line)).to_be_true()
+            expect(line).to_equal("SPEC FILE VERDICT: test/x_spec.spl declared>=1 executed=0 passed=0 failed=0 dropped=1 timeout=0 inconclusive=1 reason=daemon-died elapsed_ms=4200 budget_ms=900000")
+
+        it "removes the claim marker the daemon itself would have named", :
+            # @req: REQ-APP-TESTRUNNERNE-001
+            step("Verify: the client-side marker name is the daemon's inflight name")
+            expect(daemon_claim_marker_path("d/1-2-0.req")).to_equal(light_request_inflight_path("d/1-2-0.req"))
+            expect(daemon_claim_marker_path("d/1-2-0.req")).to_equal("d/1-2-0.req.inflight")

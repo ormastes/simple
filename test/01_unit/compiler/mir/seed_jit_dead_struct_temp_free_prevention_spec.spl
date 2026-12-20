@@ -1,0 +1,166 @@
+# Prevention spec for seed_jit_dead_struct_temporary_array_fields_never_freed_2026-12-15 (Stage S5):
+# Verifies Stage S5 ownership/release analysis structures, MIR emission guards,
+# and negative escape safety (returned, array/dict/outer-struct stored,
+# escaping callee, field alias, producer-shared field/row, global, param).
+#
+# @cover src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/tests/seed_jit_dead_struct_temp_free.rs
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read}
+
+struct PrevHolder:
+    name: text
+    data: [i64]
+    rows: [[i64]]
+
+struct PrevOuter:
+    h: PrevHolder
+    tag: i64
+
+var PREV_G_ARR: [i64] = [77, 88, 99]
+var PREV_G_ROWS: [[i64]] = [[11, 22], [33, 44]]
+var PREV_STASH_H: [PrevHolder] = []
+var PREV_STASH_ARR: [[i64]] = []
+
+fn _prev_make_holder(i: i64) -> PrevHolder:
+    var d: [i64] = []
+    d.push(i + 10)
+    d.push(i + 20)
+    var r: [[i64]] = []
+    r.push([i, i + 1])
+    r.push([i + 2, i + 3])
+    PrevHolder(name: "h", data: d, rows: r)
+
+fn _prev_ret_holder(i: i64) -> PrevHolder:
+    val h = _prev_make_holder(i)
+    h
+
+fn _prev_stash_callee(h: PrevHolder) -> i64:
+    PREV_STASH_H.push(h)
+    h.data.len()
+
+fn _prev_stash_arr_callee(xs: [i64]) -> i64:
+    PREV_STASH_ARR.push(xs)
+    xs.len()
+
+fn _prev_make_with_shared_field(i: i64) -> PrevHolder:
+    var d = [i + 100, i + 200]
+    PREV_STASH_ARR.push(d)
+    PrevHolder(name: "s", data: d, rows: [[i]])
+
+fn _prev_make_with_shared_row(i: i64) -> PrevHolder:
+    var row = [i + 300, i + 400]
+    PREV_STASH_ARR.push(row)
+    var r: [[i64]] = []
+    r.push(row)
+    PrevHolder(name: "r", data: [i], rows: r)
+
+fn _prev_make_with_global() -> PrevHolder:
+    PrevHolder(name: "g", data: PREV_G_ARR, rows: PREV_G_ROWS)
+
+fn _prev_wrap_param(d: [i64]) -> PrevHolder:
+    PrevHolder(name: "p", data: d, rows: [[1]])
+
+describe "Stage S5 dead struct temporary array field reclamation prevention":
+    it "preserves escaping, stored, aliased, shared, global, and param struct array fields without corruption":
+        step("Exercise all negative escape shapes matching the Rust S5 safety suite")
+        PREV_STASH_H = []
+        PREV_STASH_ARR = []
+        var acc: i64 = 0
+
+        val r1 = _prev_ret_holder(5)
+        acc = acc + r1.data[0] + r1.rows[1][1]
+
+        var arr: [PrevHolder] = []
+        var i = 0
+        while i < 10:
+            val h = _prev_make_holder(i)
+            arr.push(h)
+            i = i + 1
+        acc = acc + arr[9].data[1] + arr[0].rows[0][1]
+
+        var dict: Dict<text, PrevHolder> = {}
+        val hd = _prev_make_holder(3)
+        dict["k"] = hd
+        acc = acc + dict["k"].data[0] + dict["k"].rows[1][0]
+
+        val h_out = _prev_make_holder(4)
+        val outer = PrevOuter(h: h_out, tag: 99)
+        acc = acc + outer.h.data[1] + outer.h.rows[0][0] + outer.tag
+
+        val h_esc = _prev_make_holder(6)
+        acc = acc + _prev_stash_callee(h_esc)
+        acc = acc + PREV_STASH_H[0].data[0] + PREV_STASH_H[0].rows[1][1]
+
+        var alias_d: [i64] = []
+        val h_fa = _prev_make_holder(7)
+        alias_d = h_fa.data
+        acc = acc + alias_d[1]
+
+        val h_fa2 = _prev_make_holder(8)
+        acc = acc + _prev_stash_arr_callee(h_fa2.data)
+        acc = acc + PREV_STASH_ARR[0][0]
+
+        val h_ra = _prev_make_holder(9)
+        acc = acc + _prev_stash_arr_callee(h_ra.rows[1])
+        acc = acc + PREV_STASH_ARR[1][1]
+
+        val h_sf = _prev_make_with_shared_field(1)
+        acc = acc + h_sf.data[0] + PREV_STASH_ARR[2][1]
+
+        val h_sr = _prev_make_with_shared_row(2)
+        acc = acc + h_sr.rows[0][0] + PREV_STASH_ARR[3][1]
+
+        val h_gl = _prev_make_with_global()
+        acc = acc + h_gl.data[2] + h_gl.rows[1][1] + PREV_G_ARR[0] + PREV_G_ROWS[0][1]
+
+        var p_arr = [500, 600]
+        val h_pm = _prev_wrap_param(p_arr)
+        acc = acc + h_pm.data[0] + p_arr[1]
+
+        acc = acc + _prev_stash_callee(_prev_make_holder(11))
+        acc = acc + PREV_STASH_H[1].data[1]
+        acc = acc + _prev_stash_arr_callee(_prev_make_holder(12).data)
+        acc = acc + PREV_STASH_ARR[4][0]
+
+        var alias_m = _prev_make_holder(13).data
+        alias_m.push(777)
+        acc = acc + alias_m[2]
+
+        var shared_r = [1, 2]
+        val h_sr2 = PrevHolder(name: "sr2", data: [3], rows: [shared_r, shared_r])
+        acc = acc + h_sr2.rows[0][0] + h_sr2.rows[1][1]
+
+        expect(acc).to_equal(3471)
+
+    it "wires Stage S5 ownership analysis and MIR release emission in compiler_rust":
+        step("Check Stage S5 analysis structures in returned_struct_free.rs")
+        val rsf_path = "src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs"
+        expect(file_exists(rsf_path)).to_equal(true)
+        val rsf_src = file_read(rsf_path)
+        expect(rsf_src).to_contain("pub(crate) struct StructArrayFields")
+        expect(rsf_src).to_contain("pub local_array_fields:")
+        expect(rsf_src).to_contain("pub literal_array_fields:")
+        expect(rsf_src).to_contain("pub discarded_literals:")
+        expect(rsf_src).to_contain("pub stmt_temp_structs:")
+        expect(rsf_src).to_contain("pub arg_temp_array_fields:")
+        expect(rsf_src).to_contain("prune_unsafe_struct_array_fields")
+
+        step("Check Stage S5 MIR release emission in lowering_core.rs and lowering_stmt.rs")
+        val core_src = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_core.rs")
+        expect(core_src).to_contain("fresh_struct_array_fields")
+        expect(core_src).to_contain("param_scalar_array_only")
+        expect(core_src).to_contain("stmt_temp_regs")
+
+        val stmt_src = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs")
+        expect(stmt_src).to_contain("emit_guarded_struct_array_fields_free")
+        expect(stmt_src).to_contain("release_stmt_temp_structs_from")
+        expect(stmt_src).to_contain("rt_array_free_deep")
+        expect(stmt_src).to_contain("rt_array_free")
+
+        step("Check Stage S5 negative escape Rust test coverage")
+        val test_src = file_read("src/compiler_rust/compiler/tests/seed_jit_dead_struct_temp_free.rs")
+        expect(test_src).to_contain("s5_negative_escape_cases_preserve_values_without_uaf_or_double_free")

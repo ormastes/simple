@@ -1,0 +1,92 @@
+"""CPU-only prepared-provider admission and packed submission controls."""
+
+use std.common.processing.tile_aot_admission_v1.*
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+
+fn capability(prepared: bool = false,
+        numerics: ProcessingTileAotNumericsV1 = ProcessingTileAotNumericsV1.IntegralF32AnyOrder) -> ProcessingTileAotCapabilityV1:
+    ProcessingTileAotCapabilityV1(schema_version: 1u32, producer_identity: "test.producer", target_identity: "test.target",
+        operation: ProcessingTileAotOperationV1.F16F16F32GemmWithRelu, layout: ProcessingTileAotLayoutV1.CompactRowMajor,
+        numerics: numerics, zero: ProcessingTileAotZeroV1.CanonicalPositive, tile_rows: 64, tile_cols: 64, inner_step: 32,
+        max_rows: 3, max_cols: 3, max_depth: 2, prepared_executor: prepared)
+
+fn view(values: [u16], rows: i64, cols: i64) -> ProcessingTileF16View:
+    ProcessingTileF16View(values: values, rows: rows, cols: cols, offset: 0, row_stride: cols)
+
+fn gemm(left: ProcessingTileF16View, right: ProcessingTileF16View, relu: bool = false) -> ProcessingTileGemmIr:
+    ProcessingTileGemmIr(left: left, right: right, tile_rows: 64, tile_cols: 64, inner_step: 32, relu: relu)
+
+fn check_prepared_zero_products() -> bool:
+    val prepared = capability(prepared: true)
+    val legacy = capability()
+    val ordered = capability(numerics: ProcessingTileAotNumericsV1.OrderedF32Rne)
+    val zero = view([0u16], 1, 1)
+    val one = view([0x3c00u16], 1, 1)
+    val negative = view([0xbc00u16], 1, 1)
+    val left_zero = gemm(zero, negative)
+    val right_zero = gemm(negative, zero, relu: true)
+    val reason = "tile-aot-prepared-negative-zero-product-unsupported"
+    if processing_tile_aot_validate_gemm_request_v1(left_zero, "test.producer", "test.target", prepared).unwrap_err() != reason:
+        return false
+    if processing_tile_aot_validate_gemm_request_v1(right_zero, "test.producer", "test.target", prepared).unwrap_err() != reason:
+        return false
+    val legacy_result = processing_tile_gemm_admit_required_aot_v1(left_zero, "test.producer", "test.target", Some(legacy))
+    if not legacy_result.is_ok() or
+            not processing_tile_aot_validate_gemm_request_v1(left_zero, "test.producer", "test.target", ordered).is_ok():
+        return false
+    if not processing_tile_aot_validate_gemm_request_v1(gemm(zero, one), "test.producer", "test.target", prepared).is_ok():
+        return false
+    val cancellation = gemm(view([0x3c00u16, 0x3c00u16], 1, 2), view([0x3c00u16, 0xbc00u16], 2, 1))
+    processing_tile_aot_validate_gemm_request_v1(cancellation, "test.producer", "test.target", prepared).is_ok()
+
+fn check_packed_submission() -> i32:
+    val prepared = capability(prepared: true)
+    val ordered = capability(numerics: ProcessingTileAotNumericsV1.OrderedF32Rne)
+    # Only the logical compact words participate. Poison after each view must
+    # neither cause a refusal nor become the unused high half of an odd tail.
+    val a = view([0x3c00u16, 0x4000u16, 0x4200u16, 0x7fffu16], 3, 1)
+    val b = view([0x4400u16, 0x4500u16, 0x4600u16, 0x8000u16], 1, 3)
+    val original = gemm(a, b, relu: true)
+    if not processing_tile_aot_validate_gemm_request_v1(original, "test.producer", "test.target", prepared).is_ok():
+        return 2
+    val paired = match processing_tile_aot_pack_gemm_request_v1(original, prepared):
+        case Ok(value): value
+        case Err(_): return 3
+    if paired.left.len() != 2 or paired.right.len() != 2:
+        return 4
+    if paired.left[0] != 0x40003c00u32 or paired.left[1] != 0x00004200u32 or
+            paired.right[0] != 0x45004400u32 or paired.right[1] != 0x00004600u32:
+        return 5
+
+    # Same shape and route as the preflight, but different submitted values.
+    val fractional = gemm(view([0x3800u16, 0x4000u16, 0x4200u16], 3, 1), b, relu: true)
+    if processing_tile_aot_pack_gemm_request_v1(fractional, prepared).unwrap_err() != "tile-aot-input-is-not-finite-integral-f16":
+        return 6
+    val negative_zero = gemm(view([0x8000u16, 0x4000u16, 0x4200u16], 3, 1), b, relu: true)
+    if processing_tile_aot_pack_gemm_request_v1(negative_zero, prepared).unwrap_err() != "tile-aot-negative-zero-input-unsupported":
+        return 7
+    val signed_zero = gemm(view([0u16], 1, 1), view([0xbc00u16], 1, 1))
+    if processing_tile_aot_pack_gemm_request_v1(signed_zero, prepared).unwrap_err() != "tile-aot-prepared-negative-zero-product-unsupported":
+        return 8
+    val overflow = gemm(view([0x7bffu16], 1, 1), view([0x7bffu16], 1, 1))
+    if processing_tile_aot_pack_gemm_request_v1(overflow, prepared).unwrap_err() != "tile-aot-f32-proof-bound-exceeded":
+        return 9
+
+    # Ordered routes retain raw nonfinite and signed-zero representations.
+    val nonfinite = gemm(view([0x7c01u16, 0x8000u16], 1, 2), view([0x7c00u16, 0xfc00u16], 2, 1))
+    val exact = match processing_tile_aot_pack_gemm_request_v1(nonfinite, ordered):
+        case Ok(value): value
+        case Err(_): return 10
+    if exact.left.len() != 1 or exact.right.len() != 1 or
+            exact.left[0] != 0x80007c01u32 or exact.right[0] != 0xfc007c00u32:
+        return 11
+    0
+
+fn main() -> i32:
+    if not check_prepared_zero_products():
+        return 1
+    val packing = check_packed_submission()
+    if packing != 0:
+        return packing
+    print("PASS prepared zero-product contract, exact packed upload words and fresh operand refusal")
+    0

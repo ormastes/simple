@@ -1,0 +1,304 @@
+# Base58 and Base58Check encoding/decoding.
+#
+# Implements the Bitcoin BIP-0058 Base58Check encoding used in
+# cryptocurrency addresses and keys (BIP-32, BIP-44, etc.).
+#
+# Base58 alphabet (58 chars): 123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
+# Excluded: 0 (zero), O (capital o), I (capital i), l (lowercase L).
+#
+# Usage:
+#   use std.common.encoding.base58.{base58_encode, base58_decode,
+#       base58check_encode, base58check_decode, Base58Error}
+#   val encoded = base58_encode(bytes)
+#   val r = base58check_decode(address_text)
+#
+# References:
+#   https://en.bitcoin.it/wiki/Base58Check_encoding
+#   BIP-0058, BIP-0032
+#
+use std.crypto.sha256.{sha256_bytes}
+use std.common.text_bytes.{bytes_to_text}
+
+# ============================================================================
+# Public types
+# ============================================================================
+
+enum Base58Error:
+    """Error variants for base58 decoding operations."""
+    InvalidChar
+    InvalidChecksum
+    TooShort
+
+# ============================================================================
+# Internal helpers — alphabet
+# ============================================================================
+
+fn _b58_alphabet_ord(pos: i64) -> i64:
+    """Return the ASCII ordinal of alphabet[pos] (0..57).
+    reason: positional base58 alphabet lookup"""
+    # Alphabet: 123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
+    val a = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    a.byte_at(pos)
+
+fn _b58_alpha_index_ord(char_ord: i64) -> i64:
+    """Return base58 alphabet index of character with ASCII value char_ord,
+    or -1 if not in alphabet.
+    reason: positional base58 alphabet decode"""
+    # Digit chars: '1'=49 .. '9'=57 → index 0..8
+    if char_ord >= 49 and char_ord <= 57:
+        return char_ord - 49
+    # Uppercase: A=65..Z=90, skip I(73) and O(79)
+    # A-H (65..72) → indices 9..16
+    if char_ord >= 65 and char_ord <= 72:
+        return 9 + (char_ord - 65)
+    # J-N (74..78) → indices 17..21
+    if char_ord >= 74 and char_ord <= 78:
+        return 17 + (char_ord - 74)
+    # P-Z (80..90) → indices 22..32
+    if char_ord >= 80 and char_ord <= 90:
+        return 22 + (char_ord - 80)
+    # Lowercase: a=97..z=122, skip l(108)
+    # a-k (97..107) → indices 33..43
+    if char_ord >= 97 and char_ord <= 107:
+        return 33 + (char_ord - 97)
+    # m-z (109..122) → indices 44..57
+    if char_ord >= 109 and char_ord <= 122:
+        return 44 + (char_ord - 109)
+    -1
+
+fn _b58_list_all_zero(lst: [i64]) -> bool:
+    """Return true if all elements in list are zero.
+    reason: positional base58 encode all-digits-consumed check"""
+    # `lst: [i64]`, not the untyped `list` type -- a `list`-typed function
+    # PARAMETER is a third, independently-proven trigger for the campaign's
+    # `<<3` tag-box miscompile (see
+    # doc/08_tracking/bug/sha256_bytes_engine_divergence_rootcause_2026-07-29.md):
+    # under the default engine, reading `lst[i]` inside a callee whose
+    # parameter is declared `list` applies a spurious left-shift-by-3
+    # BEFORE this function even runs, for EVERY caller shape tested
+    # (a genuine untyped `list` argument built via `.push()`, and a typed
+    # `[i64]` argument alike) -- e.g. element value 32 reads back as
+    # `(32<<3)&0xFF == 0`. That silently made this exact function return
+    # `true` ("all zero") for `[32]`, so `base58_encode([32])` returned ""
+    # instead of "Z" -- a real, previously-undetected, silent-corruption
+    # security bug (confirmed against an independent python3 base58
+    # encoder), not hypothetical. Typing the parameter concretely as
+    # `[i64]` (matching every real caller) avoids the trigger entirely
+    # (proved safe in isolation for the `[i64]`-typed-parameter shape).
+    var i = 0
+    while i < lst.len():
+        if (lst[i] & 0xFF) != 0:
+            return false
+        i = i + 1
+    true
+
+# ============================================================================
+# Base58 encode
+# ============================================================================
+
+pub fn base58_encode(input: [u8]) -> text:
+    """Encode a byte array as a base58 string.
+    Leading zero bytes map to leading '1' characters.
+    reason: positional base58 encode"""
+    val n = input.len()
+
+    if n == 0:
+        return ""
+
+    # Count leading zero bytes
+    var lzb = 0
+    while lzb < n and (input[lzb].to_i64() & 0xFF) == 0:
+        lzb = lzb + 1
+
+    if lzb == n:
+        var zeros: [u8] = [49u8; lzb]
+        return bytes_to_text(zeros)
+
+    # Copy only the non-zero suffix into a pre-sized [i64] work buffer.
+    val rem_len = n - lzb
+    var work: [i64] = [0; rem_len]
+    var j = 0
+    while j < rem_len:
+        work[j] = input[lzb + j].to_i64() & 0xFF
+        j = j + 1
+
+    # Collect base58 digits (LSB first) by repeated divmod-58 on work[first_nonzero..rem_len].
+    # log(256)/log(58) ~= 1.3657, so rem_len * 138 / 100 + 2 strictly bounds output digits.
+    val max_digits = rem_len * 138 / 100 + 2
+    var digits: [i64] = [0; max_digits]
+    var num_digits = 0
+    var first_nonzero = 0
+    while first_nonzero < rem_len:
+        var carry: i64 = 0
+        var k = first_nonzero
+        while k < rem_len:
+            val x = carry * 256 + work[k]
+            work[k] = x / 58
+            carry = x % 58
+            k = k + 1
+        digits[num_digits] = carry
+        num_digits = num_digits + 1
+        while first_nonzero < rem_len and work[first_nonzero] == 0:
+            first_nonzero = first_nonzero + 1
+
+    # Single-pass ASCII [u8] output: pre-filled with '1' (49) for leading zero bytes.
+    val alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    val total_len = lzb + num_digits
+    var out_bytes: [u8] = [49u8; total_len]
+    var d = num_digits - 1
+    var out_pos = lzb
+    while d >= 0:
+        out_bytes[out_pos] = alphabet.byte_at(digits[d]).to_u8()
+        out_pos = out_pos + 1
+        d = d - 1
+
+    bytes_to_text(out_bytes)
+
+# ============================================================================
+# Base58 decode
+# ============================================================================
+
+fn base58_decode(input: text) -> Result<[u8], Base58Error>:
+    """Decode a base58-encoded string to a byte array.
+    Returns Err(InvalidChar) if any character is not in the alphabet.
+    reason: positional base58 decode"""
+    val n = input.byte_len()
+
+    if n == 0:
+        return Ok([])
+
+    # Count leading '1' characters (ASCII 49)
+    var lz1: i64 = 0
+    while lz1 < n and input.byte_at(lz1) == 49:
+        lz1 = lz1 + 1
+
+    if lz1 == n:
+        var zeros: [u8] = [0u8; lz1]
+        return Ok(zeros)
+
+    # Pre-sized LSB-first [i64] work buffer (never pushed to or reassigned inside the loop).
+    # log(58)/log(256) ~= 0.73225, so rem * 733 / 1000 + 2 strictly bounds output bytes.
+    val rem = n - lz1
+    val max_bytes = rem * 733 / 1000 + 2
+    var work: [i64] = [0; max_bytes]
+    var used_len: i64 = 0
+
+    var k: i64 = lz1
+    while k < n:
+        val idx = _b58_alpha_index_ord(input.byte_at(k))
+        if idx == -1:
+            return Err(Base58Error.InvalidChar)
+        var carry: i64 = idx
+        var wi: i64 = 0
+        while wi < used_len:
+            val x = work[wi] * 58 + carry
+            work[wi] = x & 0xFF
+            carry = x >> 8
+            wi = wi + 1
+        while carry > 0:
+            work[used_len] = carry & 0xFF
+            carry = carry >> 8
+            used_len = used_len + 1
+        k = k + 1
+
+    # Build result: lz1 leading zero bytes + work bytes emitted MSB-first.
+    val total_out = lz1 + used_len
+    var result: [u8] = [0u8; total_out]
+    var out_i = lz1
+    var wi2 = used_len - 1
+    while wi2 >= 0:
+        result[out_i] = work[wi2].to_u8()
+        out_i = out_i + 1
+        wi2 = wi2 - 1
+
+    Ok(result)
+
+# ============================================================================
+# SHA-256 bridge (for base58check)
+# ============================================================================
+
+fn _b58_double_sha256_first4(data: [u8]) -> [u8]:
+    """Compute SHA-256(SHA-256(data)) and return first 4 bytes.
+    reason: positional base58check checksum"""
+    val h1: [u8] = sha256_bytes(data)
+    val h2: [u8] = sha256_bytes(h1)
+    [h2[0], h2[1], h2[2], h2[3]]
+
+# ============================================================================
+# Base58Check encode/decode
+# ============================================================================
+
+fn base58check_encode(payload: [u8], version: i64) -> text:
+    """Encode payload with version byte using Base58Check.
+    prefix = [version] || payload; appends 4-byte double-SHA256 checksum.
+    reason: positional base58check encode"""
+    val plen = payload.len()
+    # Build prefix = [version_byte] || payload
+    var prefix: [u8] = [0u8; plen + 1]
+    prefix[0] = (version & 0xFF).to_u8()
+    var i = 0
+    while i < plen:
+        prefix[i + 1] = payload[i]
+        i = i + 1
+
+    # Compute checksum: first 4 bytes of SHA256(SHA256(prefix))
+    val checksum = _b58_double_sha256_first4(prefix)
+
+    # Build full = prefix || checksum
+    var full: [u8] = [0u8; plen + 5]
+    var j = 0
+    while j < plen + 1:
+        full[j] = prefix[j]
+        j = j + 1
+    full[plen + 1] = checksum[0]
+    full[plen + 2] = checksum[1]
+    full[plen + 3] = checksum[2]
+    full[plen + 4] = checksum[3]
+
+    base58_encode(full)
+
+fn base58check_decode(input: text) -> Result<(i64, [u8]), Base58Error>:
+    """Decode a Base58Check string into (version, payload).
+    Returns Err(TooShort) if fewer than 5 bytes, Err(InvalidChecksum) on mismatch.
+    reason: positional base58check decode"""
+    val r = base58_decode(input)
+    # Avoid `match`-with-`return` arm (the interpreter doesn't propagate a
+    # `return` from inside a match-expression, leaving `bytes` bound to the
+    # whole Result and crashing on `.len()`). Branch explicitly instead.
+    if not r.is_ok():
+        return Err(r.unwrap_err())
+    val bytes = r.unwrap()
+    val total = bytes.len()
+    if total < 5:
+        return Err(Base58Error.TooShort)
+
+    val prefix_len = total - 4
+
+    # Extract prefix
+    var prefix: [u8] = [0u8; prefix_len]
+    var pi = 0
+    while pi < prefix_len:
+        prefix[pi] = bytes[pi]
+        pi = pi + 1
+
+    # Compute actual checksum
+    val actual_cs = _b58_double_sha256_first4(prefix)
+
+    # Compare all 4 checksum bytes directly against bytes[prefix_len..total]
+    if (bytes[prefix_len].to_i64() & 0xFF) != (actual_cs[0].to_i64() & 0xFF):
+        return Err(Base58Error.InvalidChecksum)
+    if (bytes[prefix_len + 1].to_i64() & 0xFF) != (actual_cs[1].to_i64() & 0xFF):
+        return Err(Base58Error.InvalidChecksum)
+    if (bytes[prefix_len + 2].to_i64() & 0xFF) != (actual_cs[2].to_i64() & 0xFF):
+        return Err(Base58Error.InvalidChecksum)
+    if (bytes[prefix_len + 3].to_i64() & 0xFF) != (actual_cs[3].to_i64() & 0xFF):
+        return Err(Base58Error.InvalidChecksum)
+
+    val version = prefix[0].to_i64() & 0xFF
+    var payload_out: [u8] = [0u8; prefix_len - 1]
+    var xi = 1
+    while xi < prefix_len:
+        payload_out[xi - 1] = prefix[xi]
+        xi = xi + 1
+
+    Ok((version, payload_out))

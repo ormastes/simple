@@ -1,0 +1,1070 @@
+# HIR item lowering - function, class, struct, enum, and field lowering.
+# HIR Lowering - Item Lowering
+#
+# This module handles lowering of top-level items (functions, classes, structs, enums, traits, impls) from AST to HIR.
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.tile_cooperative_binding.{CooperativeTileBinding, bind_cooperative_tile_loop, cooperative_tile_schedule_diagnostic}
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types.{ParserFunction, ImportItem}
+use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.frontend.join_point_attr_registry.{join_point_attr_record, join_point_attr_record_empty}
+use compiler.hir.hir_lowering.context_helpers.*
+use compiler.hir.hir_lowering.async.*
+use compiler.hir.hir_lowering.expressions.*
+use compiler.hir.hir_lowering._Items.lowering_helpers.{platform_attr_fields_for, function_params}
+use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, is_valid_asm_symbol_name, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
+use compiler.common._Attributes.decl_attrs.{function_attr_with_gpu_kernel_v1}
+use compiler.hir.function_cold_attrs_v1.{cold_hir_vhdl_metadata_v1}
+use compiler.common.cache.reverse_reference_facts.{
+    reverse_reference_owner_mark_known_v1,
+    reverse_reference_register_annotation_v1
+}
+
+pub fn declaration_lowering_publish_annotation_consumer_v1(subject: text,
+        consumer: text, evidence: text):
+    reverse_reference_owner_mark_known_v1("annotation-consumer")
+    reverse_reference_register_annotation_v1(subject, consumer, evidence)
+use compiler.common.layout_attributes.{LayoutAttr, TypeLayoutKind, PlatformParseResult}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.core.ast_stmt.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
+use compiler.core.ast_expr.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_BLOCK, EXPR_RETURN, expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_get_stmts}
+use compiler.core.tokens.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ}
+use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, custom_primitive_bind_symbol, custom_primitive_is_name}
+use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
+use compiler.core.types.{int_to_str}
+use compiler.core.parser_decls.{parser_unsafe_annotation_caps, parser_unsafe_annotation_reason}
+use compiler.common.assurance.unsafe_capabilities.{unknown_unsafe_capability_names, valid_unsafe_capability_names_help}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use compiler.hir.hir_lowering._Items.lowering_helpers.{PlatformAttrFields}
+
+extern fn rt_env_get(key: text) -> text?
+
+# `rt_env_get` yields nil for an UNSET variable, so both the extern and this
+# wrapper are OPTIONAL — every call site below already uses the optional-safe
+# `?? ""` / `== "1"` form, which distinguishes unset from explicitly-empty.
+# Same fix as flat_bridge_env_get (7825f01def2) and compiler/00.common/config.
+fn hir_lower_env_get(key: text) -> text?:
+    rt_env_get(key)
+
+fn hir_module_owns_core_string_aliases(module_filename: text) -> bool:
+    """True when the module is simple_core/core_string.spl, the owner of the
+    reserved `__simple_rt_string_*` text aliases. native-build lowers sources
+    from an absolute SCV snapshot path, so accept the repo-relative path itself
+    or any path ending in `/` + it (a lookalike `mysrc/...` stays rejected)."""
+    val owner = "src/runtime/simple_core/core_string.spl"
+    val path = module_filename.replace("\\", "/")
+    path == owner or path.ends_with("/" + owner)
+
+fn hir_lower_diag_enabled() -> bool:
+    val trace = hir_lower_env_get("SIMPLE_COMPILER_TRACE") ?? ""
+    val diag = hir_lower_env_get("SIMPLE_BOOTSTRAP_DIAG") ?? ""
+    if trace == "1":
+        return true
+    diag == "1"
+
+# Single source of truth for "this generic FUNCTION is an erased
+# TEMPLATE" (#158 Phase B). Currently the Phase A loud gate below is its only
+# caller; it exists as a named predicate because the sibling struct/class
+# tiers RECORD template-ness on the HIR node
+# (`HirStruct/HirClass.is_generic_template`, see lower_struct), and the
+# function tier now does too: `HirFunction.is_generic_template`
+# (hir_definitions.spl) is set from this predicate at both lowering sites
+# below, so all four tiers agree. Tracked in
+# doc/08_tracking/bug/hir_generic_templates_unconsumed_by_mono_pass_2026-08-21.md.
+# Keeping the gate condition behind this predicate means the marking, when it
+# is added, cannot drift from the refusal: a declaration that is refused is
+# exactly a declaration that is a template. (The former SIMPLE_BOOTSTRAP=1-only
+# allowlist of three `<T>` array-len helpers was retired 2026-08-22: the
+# helpers were rewritten to plain `.len()` at every call site, because an
+# env-gated exemption fatals on any stage build that does not export the env
+# var -- see eprint_builtin_native_path_spec.spl for the sibling defect.)
+fn hir_generic_fn_is_template(name: text, type_param_count: i64) -> bool:
+    if type_param_count == 0:
+        return false
+    true
+
+impl HirLowering:
+    me checked_unsafe_caps(caps: [text], span: Span) -> [text]:
+        """Report unknown `@unsafe` capability names; never drop them silently."""
+        val unknown_caps = unknown_unsafe_capability_names(caps)
+        if unknown_caps.len() > 0:
+            self.error("unknown unsafe capability `" + unknown_caps[0] + "`; " + valid_unsafe_capability_names_help(), span)
+        caps
+
+    me lower_function(fn_: ParserFunction, impl_symbol_name: text = "",
+            impl_type_params: [HirTypeParam] = []) -> HirFunction:
+        if fn_.attributes.len() == 0:
+            join_point_attr_record_empty(self.module_filename, fn_.name)
+        else:
+            var jp_attr_names: [text] = []
+            for jp_attr in fn_.attributes:
+                jp_attr_names.push(jp_attr.name)
+            join_point_attr_record(self.module_filename, fn_.name, jp_attr_names)
+        if fn_.name == "__simple_rt_string_char_code_at":
+            val owns_alias = hir_module_owns_core_string_aliases(self.module_filename)
+            if not owns_alias:
+                self.error("function name '__simple_rt_string_char_code_at' is reserved for compiler-generated text calls", fn_.span)
+        if fn_.name == "__simple_rt_string_byte_at":
+            val owns_byte_at_alias = hir_module_owns_core_string_aliases(self.module_filename)
+            if not owns_byte_at_alias:
+                self.error("function name '__simple_rt_string_byte_at' is reserved for compiler-generated text calls", fn_.span)
+        val bootstrap_diag = self.ambient_bootstrap_enabled() and hir_lower_diag_enabled()
+        if bootstrap_diag:
+            eprint("[hir-lower] lower_function:start {fn_.name}")
+        var fn_symbol_id = SymbolId(id: -1)
+        var fn_symbol_name = fn_.name
+        # Statics too (`static fn` has is_method=false, is_static=true): two
+        # impls each declaring `static fn code()` otherwise collide on the bare
+        # symbol name — one shared symbol id AND a duplicate bare `code` symbol
+        # in the emitted LLVM IR ("invalid redefinition of function").
+        if fn_.is_method or fn_.is_static:
+            if val owner_type = self.current_method_self_type:
+                match owner_type.kind:
+                    case Named(owner_symbol, _):
+                        fn_symbol_name = self.symbols.method_symbol_name(owner_symbol, fn_.name)
+                    case _: ()
+        # Primitive trait impls are distinguished by concrete Self and trait
+        # identity before lookup; changing only the emitted name is too late
+        # because lower_impl stores bodies in a SymbolId-keyed dictionary.
+        if impl_symbol_name != "":
+            fn_symbol_name = impl_symbol_name
+        val fn_symbol_kind = if fn_.is_method and not fn_.is_static: SymbolKind.Method else: SymbolKind.Function
+        # Static impl/class methods arrive with is_method=false, so the
+        # qualification above never applies to them: the lookup below misses
+        # the owner-qualified symbol that module_lowering's impl-method
+        # declaration pass predeclared WITH its full signature
+        # (declared_callable_type), and a fresh plain-name symbol is defined
+        # instead. That fresh symbol is what HirImpl.methods -- and therefore
+        # MIR's "static::{Owner}::{method}" dispatch in struct_method_syms --
+        # carries, so resolved_call_return_type fell back to its untyped i64
+        # default and a text-returning static's print rendered the raw tagged
+        # string handle as a decimal integer (bug
+        # native_method_text_return_prints_handle_2026-07-16). Renaming the
+        # symbol to the qualified form is NOT an option: the module ALSO
+        # lowers the same static as a plain top-level function (module
+        # .functions carries impl methods), and that copy emits the DEFINITION
+        # under the plain name -- a qualified call site then fails to link
+        # (verified empirically: ld.lld undefined symbol Widget.category).
+        # Instead, give the fallback-defined symbol its real declared
+        # signature so call-result typing works exactly like the predeclared
+        # instance-method path. Statics have no receiver param, so no owner
+        # context is needed.
+        var fn_fallback_type: HirType? = None
+        if fn_.is_static:
+            if val owner_type = self.current_method_self_type:
+                fn_fallback_type = Some(self.declared_callable_type(fn_, None))
+        if impl_symbol_name != "":
+            fn_fallback_type = Some(self.declared_callable_type(fn_, None))
+        # The declaration table owns callable identity in every mode. Fixed
+        # bootstrap IDs are not reserved in this table: assigning main=6 can
+        # alias a local extern and attach the entry body to its runtime name.
+        # Reuse the predeclared signature/ID, or allocate a real row for a
+        # synthesized function, exactly as ordinary functions and methods do.
+        val fn_defining_module: text? = if self.module_filename != "": Some(self.module_filename) else: None
+        val fn_symbol_lookup = self.symbols.lookup(fn_symbol_name)
+        if fn_symbol_lookup.?:
+            fn_symbol_id = fn_symbol_lookup.unwrap()
+        else:
+            fn_symbol_id = self.symbols.define(fn_symbol_name, fn_symbol_kind, fn_fallback_type, fn_.span, fn_.visibility, false, fn_defining_module)
+        self.record_call_arity_row(fn_symbol_id.id, fn_, fn_.is_method and not fn_.is_static)
+        if fn_.is_mutable and not fn_.is_method and not fn_.is_static:
+            self.free_me_function_symbols[fn_symbol_id.id] = true
+        if fn_.is_mutable and fn_.is_method and not fn_.is_static:
+            self.mutable_method_symbols[fn_symbol_id.id] = true
+            if val owner_type = self.current_method_self_type:
+                match owner_type.kind:
+                    case Named(owner_symbol, _):
+                        if val owner_sym = self.symbols.get_symbol_raw(owner_symbol.id):
+                            if owner_sym.name != "":
+                                self.mutable_method_keys[owner_sym.name + "::" + fn_.name] = true
+                    case _: ()
+        self.current_function = Some(fn_symbol_id)
+        # NOTE(#133): push the function scope unconditionally, including under
+        # SIMPLE_BOOTSTRAP. Bug #133: params were never lowered under bootstrap
+        # (see below), so the `define` emitted zero params while callers passed
+        # real args (`call ... (nil, nil)`) and the body's own identifier
+        # references (e.g. `args`, `i`) resolved to `i64 undef` because no
+        # scope/symbol existed for them. Body identifiers resolve through
+        # `self.symbols.lookup(name)` (expressions.spl Ident arm) regardless of
+        # bootstrap mode. Pushing the scope here and
+        # lowering params below (via the existing `lower_param`, which calls
+        # `self.symbols.define`) makes `args`/`i` resolve to real param locals
+        # under bootstrap too.
+        self.symbols.push_scope(ScopeKind.Function)
+        if bootstrap_diag:
+            eprint("[hir-lower] lower_function:scope {fn_.name}")
+
+        # Lower type parameters
+        val saved_fn_prescan_parameters = self.prescan_type_parameters
+        var type_params: [HirTypeParam] = []
+        var tpi = 0
+        val direct = not fn_.is_method and not fn_.is_static and not fn_.is_extern
+        while tpi < fn_.type_params.len():
+            type_params = type_params.push(self.lower_type_param(fn_.type_params[tpi], direct))
+            tpi = tpi + 1
+        # Resolve the RHS only after all binders are in scope (I: Iter<Item=T>, T).
+        # Use the actual trait symbol, since erased builtin bounds shift indices.
+        if direct:
+            for index in 0..fn_.type_params.len():
+                val formal: ParserTypeParam = fn_.type_params[index]
+                if formal.associated_bindings.len() == 0: continue
+                var lowered: HirTypeParam = type_params[index]
+                var equalities: [HirAssociatedBinding] = []
+                for binding in formal.associated_bindings:
+                    if binding.bound_index < 0 or binding.bound_index >= formal.bounds.len():
+                        self.error("invalid associated type bound index", formal.span)
+                        continue
+                    val owner = self.lower_type(formal.bounds[binding.bound_index])
+                    match owner.kind:
+                        case HirTypeKind.Named(trait_id, args):
+                            if args.len() != 0:
+                                self.error("parameterized trait equality requires argument-aware solver admission", formal.span)
+                                continue
+                            equalities.push(HirAssociatedBinding(trait_symbol: trait_id, member: binding.member,
+                                target: self.lower_type(binding.target)))
+                        case _: self.error("associated type equality requires a named trait", formal.span)
+                lowered.associated_bindings = equalities
+                type_params[index] = lowered
+        if bootstrap_diag:
+            eprint("[hir-lower] lower_function:type_params {fn_.name}")
+
+        # Phase A gate (#158): generic functions (`fn id<T>(x: T) -> T`) are
+        # not specialized on the native --entry build path -- the erased
+        # `T` parameter/return type silently degrades to `Infer`/ANY, which
+        # previously made calls to generic functions return 0 instead of the
+        # real argument (silent-wrong, no diagnostic). Now that
+        # `ParserFunction.type_params` is threaded through from the frontend
+        # (convert_decl_fn in the flat-AST bridge), fail loudly here instead
+        # of proceeding into codegen with an erased template. This is a
+        # deliberate hard stop, not a workaround.
+        # Phase B (2026-08-22): the gate is OPEN. A generic fn now lowers to a
+        # HirFunction marked `is_generic_template` (below).
+        # 2026-10-31 (owner decision, final): generics = ONE ERASED BODY per
+        # generic fn. MIR emits the template once with every `T` slot as the
+        # tagged runtime word and boxes/decodes at each boundary
+        # (50.mir `local_needs_erased_decode`); a direct call is an ordinary
+        # call. No specialization, no substitution, no E-GEN-001 refusal.
+
+        # Lower parameters
+        # NOTE(#133): lowered unconditionally, including under SIMPLE_BOOTSTRAP.
+        # Previously this whole block was skipped under bootstrap, so `params`
+        # stayed empty for every bootstrap entry function -- the MIR `define`
+        # emitted zero params while callers passed real args (mismatched arity,
+        # `call ... (nil, nil)`), and the body's references to those params
+        # (e.g. `args`, `i` in bootstrap_output_from_args) resolved to `i64
+        # undef` since no symbol/local existed for them. `lower_param` (below)
+        # calls `self.symbols.define`, and the body's Ident lowering resolves
+        # names via `self.symbols.lookup` (scope-based, not bootstrap's
+        # name-based function-symbol scheme) -- so lowering params the same way
+        # as non-bootstrap, now that the function scope above is always pushed,
+        # makes the body's param references bind correctly under bootstrap too.
+        var params: [HirParam] = []
+        val fn_params = function_params(fn_)
+        # Compute the implicit-`self` condition with nested checks + an
+        # intermediate bool rather than one compound `A and B and C and
+        # (D or E)` expression: the cranelift backend mis-lowered the fused
+        # form, nil-checking the boolean result of the `(len()==0 or
+        # [0].name != ...)` sub-expression as if it were a heap pointer,
+        # trapping with "field access on nil receiver" (SIGILL) even for a
+        # plain non-method `fn main()`. Short-circuiting via nested ifs keeps
+        # the array-indexing operand out of the fused boolean entirely.
+        # `me` is Simple's explicit MUTABLE receiver written in the parameter
+        # list (`fn selfset(me): me.x = 41`) -- the by-reference counterpart of
+        # `self`. The frontend (parser_decls_use.spl parse_class_body_method)
+        # already recognizes a leading `me` as the receiver: it backfills its
+        # struct type and marks the method mutable, so it arrives here as
+        # fn_params[0] named "me" and typed. Treating it like a plain param
+        # (name != "self") wrongly SYNTHESIZED a second implicit `self`,
+        # demoting the real `me` to slot 1 where it received no call argument --
+        # `c.getx()` read `me` as undef (garbage pointer) and `me.x = 41` stored
+        # into nothing (Bug native_me_receiver_no_mutate). Exclude "me" here so
+        # it stays the sole receiver, exactly like an explicit `self`.
+        var needs_implicit_self = false
+        var implicit_self_type = HirType(kind: HirTypeKind.Unit, span: fn_.span)
+        if fn_.is_method and not fn_.is_static:
+            if val bound_self_type = self.current_method_self_type:
+                implicit_self_type = bound_self_type
+                if fn_params.len() == 0:
+                    needs_implicit_self = true
+                elif fn_params[0].name != "self" and fn_params[0].name != "me":
+                    needs_implicit_self = true
+        if needs_implicit_self:
+            val self_type = implicit_self_type
+            val self_symbol = self.symbols.define("self", SymbolKind.Parameter, Some(self_type), fn_.span, Visibility.Private, false, None)
+            params = params.push(HirParam(
+                symbol: self_symbol,
+                name: "self",
+                type_: self_type,
+                has_default: false,
+                default: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: fn_.span), span: fn_.span),
+                span: fn_.span,
+                is_mutable: false
+            ))
+        var sibling_param_names: [text] = []
+        var spi = 0
+        while spi < fn_params.len():
+            sibling_param_names = sibling_param_names.push(fn_params[spi].name)
+            spi = spi + 1
+        var pi = 0
+        while pi < fn_params.len():
+            # The parser may already synthesize self/me with no type (notably
+            # primitive impl owners). It is still the receiver, not an ordinary
+            # inference variable. Only its enclosing method owns this context.
+            # A TYPED receiver gets the context too: the parser backfills it
+            # with the bare owner (no type arguments), and lower_param uses
+            # the impl-bound applied owner only for that exact bare shape.
+            var declared_receiver: HirType? = None
+            if pi == 0 and fn_.is_method and not fn_.is_static:
+                if fn_params[pi].name == "self" or fn_params[pi].name == "me":
+                    declared_receiver = self.current_method_self_type
+            params = params.push(self.lower_param(fn_params[pi], self.dynamic_callback_param_type(fn_, fn_params[pi]), declared_receiver, sibling_param_names))
+            pi = pi + 1
+        if bootstrap_diag:
+            eprint("[hir-lower] lower_function:params {fn_.name}")
+
+        # Lower return type — use explicit check instead of .map() ?? default
+        # to avoid crash with null coalescing on Option.map result
+        var return_type = HirType(kind: HirTypeKind.Unit, span: fn_.span)
+        var semantic_return_type = return_type
+        # Set when an UNANNOTATED function is typed from its own `return <value>`
+        # (bootstrap arm, or the up-front symbol-type inference
+        # below). Its body must then be lowered in value
+        # position like an annotated one: the unit lowering keeps a trailing
+        # tail value (`orphans_stopped` after an early `return 0`) as a plain
+        # statement, MIR then sees no tail result and fails closed with
+        # E-SFFI-016 "missing return in non-unit function".
+        var untyped_value_return = false
+        # Gate on has_return_type, not `return_type.?`: return_type is a
+        # non-optional Type whose placeholder for an omitted annotation is a
+        # bare `Infer` node, so `.?` is always true and we would lower that
+        # Infer placeholder — which segfaults in lower_type_list. A function
+        # without an explicit return type keeps the default Unit result.
+        #
+        # DECLARED type takes priority in BOTH modes. The bootstrap arm used
+        # to unconditionally consult bootstrap_builtin_return_type(name) —
+        # a workaround from when the flat bridge discarded declared returns
+        # (see convert_nodes.spl `inferred_ret`). After the bridge fix that
+        # inversion silently retyped EVERY declared `-> text` (etc.) to the
+        # table's i64 default, so call results lost their static type and
+        # interpolation/concat rendered text handles as raw integers
+        # (native_call_return_type_loss 2026-07-23). The table remains the
+        # fallback for bootstrap functions with no declaration.
+        if fn_.has_return_type:
+            var declared_ret = self.lower_type(fn_.return_type)
+            if parser_type_kind_named_name(fn_.return_type.kind) == "tuple":
+                val bare_tuple_elems = self.bare_tuple_return_elements_v1(fn_)
+                if bare_tuple_elems.len() > 0:
+                    declared_ret = HirType(kind: HirTypeKind.Tuple(bare_tuple_elems), span: fn_.span)
+            semantic_return_type = declared_ret
+            if self.ambient_bootstrap_enabled():
+                # NARROW (deliberate): in bootstrap mode scalar declarations
+                # whose ABI has an established direct MIR representation take
+                # priority. Arrays/structs/dicts remain on the legacy fallback:
+                # widening every declared type immediately broke consumers tuned
+                # to the uniform-i64 convention (`get_args()` -> Array-typed
+                # local made `a.len()` lower to the raw receiver -> strlen
+                # SIGSEGV, W92). `bool` is a scalar i1 throughout HIR, MIR and
+                # LLVM, so erasing it here was not a compatibility boundary: it
+                # published imported `-> bool` helpers as i64, then later call
+                # lowering could not retain the actual return slot. Preserve it
+                # alongside `text`; expand other shapes only with dedicated ABI
+                # evidence. See native_imported_bool_return_void_2026-09-14.
+                # `f32`/`f64` have that evidence: they are the one scalar class
+                # the uniform-i64 lane cannot absorb. The body still produces
+                # a float value and every caller already sees the declared
+                # float (declared_callable_type lowers it unconditionally), so
+                # erasing only the definition's return made Cranelift reject
+                # `return vN: result 0 has type f64, must match function
+                # signature of i64` (lib.common.math.math, simd, ...). See
+                # cranelift_float_return_erased_to_i64_2026-10-24.
+                # `-> T` (erased generic) is a tagged-word ABI boundary, not a
+                # scalar: the one erased body boxes its tail into the slot
+                # and every caller decodes once (the `Any | TypeParam` arms
+                # of 50.mir function_lowering / lower_call). Collapsing it
+                # to the table's i64 default made the DEFINITION decode its
+                # already-tagged `T` tail (`rt_value_as_int_wide`) and return
+                # a raw word that the caller decoded again, so `ident(7)`
+                # read back as 0 while text handles passed through unharmed
+                # (generics = one erased body, 2026-11-01).
+                match declared_ret.kind:
+                    case HirTypeKind.Str | HirTypeKind.Bool | HirTypeKind.Float(_) | HirTypeKind.Unit | HirTypeKind.TypeParam(_, _):
+                        return_type = declared_ret
+                    case _:
+                        return_type = bootstrap_builtin_return_type(fn_.name, fn_.span)
+            else:
+                return_type = declared_ret
+        elif self.ambient_bootstrap_enabled() and fn_.name != "main":
+            # A declared helper with no value return has a Unit body. The
+            # builtin table's default i64 is only compatible with a body that
+            # actually returns a value; applying it to side-effect helpers
+            # produces E-SFFI-016 before the LSP server can be emitted.
+            # Keep the existing bootstrap value-return ABI unchanged here.
+            val return_scan = self.scan_ast_block_for_returns(fn_.body, fn_.params)
+            if return_scan.found_value_return:
+                return_type = bootstrap_builtin_return_type(fn_.name, fn_.span)
+                untyped_value_return = true
+        if bootstrap_diag:
+            eprint("[hir-lower] lower_function:return_type {fn_.name}")
+
+        # Untyped-return inference (native --entry path). A function with NO
+        # declared return type defaults to Unit above -- but if its body has
+        # an explicit `return <value>`, that default is wrong: the backend
+        # still emits `void`, yet MIR carries a real value out of the
+        # `return`, producing invalid LLVM IR (`ret void %t0` after a bogus
+        # bitcast) that llc rejects with a cryptic, far-from-the-cause error.
+        # The actual inference (and, when it can't agree on one simple type,
+        # the fatal route-(b) error) already ran BEFORE this function's body
+        # was lowered, in the module's up-front signature-declaration pass
+        # (`infer_untyped_return_type` in module_lowering.spl) -- it has to
+        # run that early so CALLERS of this function see the right type too,
+        # not just this function's own `ret` instruction. Here we just pick
+        # up whatever that pass decided, by reading it back off this
+        # function's own symbol. Gated out of SIMPLE_BOOTSTRAP: that path
+        # computes return_type via `bootstrap_builtin_return_type` above and
+        # is owned by the parallel bootstrap-redeploy lane (module_lowering's
+        # inference pass is itself skipped entirely under plain bootstrap).
+        # `and fn_.name != "main"`: the synthesized entry `main` (bare-statement
+        # program) is not registered like a normal function, so `lookup("main")`
+        # binds a nil `fn_symbol_id` that no `== nil`/`.?` check rejects (seed
+        # nil-representation limit); passing it to get_symbol_type destructures the
+        # nil and traps "field access on nil receiver", dropping the in-guest
+        # interpreter's main. main's untyped body returns Unit (defaulted above),
+        # so it needs none of this user-function return inference.
+        if (not fn_.has_return_type) and not self.ambient_bootstrap_enabled() and fn_.name != "main":
+            val fn_sym_type = self.symbols.get_symbol_type(fn_symbol_id)
+            # Bind the Option payload directly. Calling `.unwrap()` here can
+            # resolve to an unrelated imported `unwrap` implementation after
+            # the Phase boundary (observed as Poll.unwrap in native HIR), then
+            # turn a present HirType into nil before the kind match.
+            if val present_fn_sym_type = fn_sym_type:
+                match present_fn_sym_type.kind:
+                    case HirTypeKind.Function(_, ret, _):
+                        return_type = ret
+                        match ret.kind:
+                            case HirTypeKind.Unit: pass
+                            case _: untyped_value_return = true
+                    case _:
+                        pass
+            # Untyped PARAMETERS make declared_callable_type bail before
+            # infer_untyped_return_type runs, so `fn f(crc): return crc ^ 1`
+            # kept the Unit default while its body still returned a value:
+            # MIR carried Ret(value) out of a void signature (Cranelift:
+            # "arguments of return must match function signature"; LLVM:
+            # the value was dropped). Such a function is dynamically typed
+            # already, so its value return is dynamic too -- the same Any
+            # result the bootstrap route uses ("Unit would discard it").
+            if (not untyped_value_return) and fn_has_untyped_value_param(fn_.params):
+                val dynamic_return_scan = self.scan_ast_block_for_returns(fn_.body, fn_.params)
+                if dynamic_return_scan.found_value_return:
+                    return_type = HirType(kind: HirTypeKind.Any, span: fn_.span)
+                    untyped_value_return = true
+
+        # Robust mode (owner decision 2026-11-06): a function that returns a
+        # value must declare `-> T`; inference is the default-mode behavior.
+        if self.require_declared_return_type and (not fn_.has_return_type) and fn_.name != "main":
+            var returns_value = untyped_value_return
+            if not returns_value:
+                val robust_scan = self.scan_ast_block_for_returns(fn_.body, fn_.params)
+                returns_value = robust_scan.found_value_return
+            if returns_value:
+                self.error("[E-RET-DECL-001] function '{fn_.name}' returns a value but declares no return type; robust mode requires '-> T'", fn_.span)
+
+        # Lower body. A function WITHOUT an explicit return type returns Unit, so
+        # its body is not in value position — use `lower_hir_block_unit`, which
+        # keeps a trailing expression-statement (`fn main(): print(...)`) IN
+        # `stmts` and never extracts a trailing value. This sidesteps the seed's
+        # ANY-erased `case Expr(expr)` mis-extraction that stored a garbage
+        # HirExpr as `block.value` (iteration 14), which made the interpreter's
+        # trailing-value eval silently no-op (or SIGSEGV on a typed rebind). A
+        # value IS needed only when the function returns a real type, so the
+        # value-extracting path is kept for `has_return_type`.
+        val enclosing_return_type = self.contextual_integer_return_type
+        self.contextual_integer_return_type = None
+        if fn_.has_return_type and self.admits_contextual_integer_slot(semantic_return_type):
+            self.contextual_integer_return_type = Some(semantic_return_type)
+        # The receiver of a plain `fn` method on a value struct is immutable:
+        # its fields are not write-back places for a free `me` callee.
+        val enclosing_immutable_receiver = self.immutable_receiver_symbol_id
+        self.immutable_receiver_symbol_id = -1
+        if fn_.is_method and not fn_.is_static and not fn_.is_mutable and params.len() > 0:
+            val receiver_param: HirParam = params[0]
+            if receiver_param.name == "self" or receiver_param.name == "me":
+                match receiver_param.type_.kind:
+                    case HirTypeKind.Named(receiver_owner, _):
+                        if val receiver_owner_sym = self.symbols.get_symbol_raw(receiver_owner.id):
+                            if receiver_owner_sym.kind == SymbolKind.Struct:
+                                self.immutable_receiver_symbol_id = receiver_param.symbol.id
+                    case _: ()
+        val body = if fn_.has_return_type or untyped_value_return:
+            self.lower_hir_block(fn_.body)
+        else:
+            self.lower_hir_block_unit(fn_.body)
+        self.immutable_receiver_symbol_id = enclosing_immutable_receiver
+        self.contextual_integer_return_type = enclosing_return_type
+        if fn_.has_return_type:
+            self.validate_contextual_integer_tail(body, semantic_return_type)
+        if bootstrap_diag:
+            eprint("[hir-lower] lower_function:body {fn_.name}")
+
+        # Contract predicates are lowered after return inference but while the
+        # function parameter scope is still active. Outcome bindings receive
+        # their exact normal/error type and never enter the executable body.
+        val verification_contract = self.lower_verification_contract(fn_.contract, return_type)
+
+        # NOTE(#133): pop unconditionally, matching the unconditional push above.
+        self.symbols.pop_scope()
+        self.prescan_type_parameters = saved_fn_prescan_parameters
+        self.current_function = None
+
+        # Compute effective visibility using filename matching
+        val effective_visibility = self.compute_visibility(fn_.name, fn_.visibility)
+
+        for attribute in fn_.attributes:
+            declaration_lowering_publish_annotation_consumer_v1(
+                attribute.name, fn_.name,
+                "function-attribute:{attribute.name}:{fn_.name}")
+        # Parse function attributes (@entry, @naked, @noreturn, @section, @interrupt)
+        var fa: FunctionAttr = parse_function_attrs(fn_.attributes)
+        if fa.rt_hal_error != "":
+            self.error(fa.rt_hal_error, fn_.span)
+        if fa.placement_error != "":
+            self.error(fa.placement_error, fn_.span)
+        if fa.is_global and not is_valid_asm_symbol_name(fn_.name):
+            self.error("E-GLOBAL-MANGLE: `{fn_.name}` is not a valid assembler symbol name for @global", fn_.span)
+        if fn_.is_kernel:
+            fa = function_attr_with_gpu_kernel_v1(fa, fa.gpu_target, fa.gpu_backends)
+        # Parse export attributes (@export("C"))
+        val parsed_export_attr: ExportAttr? = parse_export_attrs(fn_.attributes)
+        val driver_manifest: DriverManifestAttr? = parse_driver_manifest_attrs(fn_.attributes)
+        val vhdl_metadata: VhdlHardwareMetadata = parse_vhdl_hardware_attrs(fn_.attributes)
+        # Presence is carried by the Option itself (FunctionColdAttrsV1); never
+        # derive a bool with `.?` -- it is the TryOperator, has no native lowering,
+        # and under SIMPLE_BOOTSTRAP=1 yields the nil sentinel (3), which once made
+        # every function look like it carried @export/@driver (2026-08-01).
+        val cold_attrs = function_cold_attrs_v1(parsed_export_attr, driver_manifest,
+            cold_hir_vhdl_metadata_v1(vhdl_metadata), verification_contract)
+
+        # Seed effects from is_async annotation. This is the FINAL value, not a
+        # seed to be refined: effect_pass.spl was deleted on 2026-08-02 as
+        # unreachable dead code, so nothing refines HirFunction.effects later.
+        var initial_effects: [Effect] = []
+        if fn_.is_async:
+            initial_effects = initial_effects.push(Effect(kind: EffectKind.Async, span: fn_.span))
+
+        # Generic predeclarations are untyped until their binders are lowered.
+        # Publish their semantic signature independently of the bootstrap ABI;
+        # generic callers need the declared result even when a binder occurs only there.
+        # lower_impl supplies its already-bound parameters in declaration order;
+        # a method can have none of its own and still belong to a generic owner.
+        # Its body return remains the bootstrap ABI, but that ABI is not the
+        # provider's semantic declaration consumed by imported RTI callers.
+        if fn_.has_return_type and (type_params.len() > 0 or
+                (impl_type_params.len() > 0 and self.current_method_self_symbol_id >= 0)):
+            if val declared_symbol = self.symbols.get_symbol_raw(fn_symbol_id.id):
+                var semantic_symbol = declared_symbol
+                var semantic_params: [HirType] = []
+                for raw_param in params:
+                    val semantic_param: HirParam = raw_param
+                    semantic_params = semantic_params.push(semantic_param.type_)
+                semantic_symbol.type_ = Some(HirType(kind: HirTypeKind.Function(semantic_params, semantic_return_type, initial_effects), span: fn_.span))
+                self.symbols.symbols[fn_symbol_id.id] = semantic_symbol
+
+        # Declaration-level `@unsafe(...)`, rebuilt by the flat-AST bridge as
+        # an `unsafe` attribute: args[0] is the reason, the rest capabilities.
+        var unsafe_attr_reason = ""
+        var unsafe_attr_caps: [text] = []
+        for unsafe_attr in fn_.attributes:
+            if unsafe_attr.name == "unsafe":
+                var unsafe_arg_index = 0
+                for unsafe_arg in unsafe_attr.args:
+                    match unsafe_arg.kind:
+                        case ExprKind.StringLit(reason_text, _):
+                            if unsafe_arg_index == 0:
+                                unsafe_attr_reason = reason_text
+                        case ExprKind.Ident(cap_name):
+                            unsafe_attr_caps.push(cap_name)
+                        case _:
+                            pass
+                    unsafe_arg_index = unsafe_arg_index + 1
+        unsafe_attr_caps = self.checked_unsafe_caps(unsafe_attr_caps, fn_.span)
+        var hir_func = HirFunction(
+            symbol: fn_symbol_id,
+            name: fn_.name,
+            type_params: type_params,
+            params: params,
+            return_type: return_type,
+            body: body,
+            effects: initial_effects,
+            visibility: effective_visibility,
+            is_async: fn_.is_async,
+            is_static: fn_.is_static,
+            is_public: fn_.is_public,
+            is_method: fn_.is_method,
+            is_mutable: fn_.is_mutable,
+            is_const: fn_.is_const,
+            is_extern: fn_.is_extern,
+            func_attr: fa,
+            has_suspension: false,
+            has_doc_comment: fn_.has_doc_comment,
+            doc_comment: fn_.doc_comment,
+            span: fn_.span,
+            is_gpu_kernel: fa.is_gpu_kernel,
+            gpu_target: fa.gpu_target,
+            gpu_backend_order: fa.gpu_backends,
+            is_generic_template: hir_generic_fn_is_template(fn_.name, type_params.len()),
+            extern_runtime_value_abi: 0,
+            unsafe_reason: unsafe_attr_reason,
+            unsafe_caps: unsafe_attr_caps
+        )
+        # Assigned, not named in the construction: effect_region (defaulted)
+        # sits between, and the seed fills partial named constructions
+        # positionally.
+        hir_func.cold = cold_attrs
+        if fn_.is_extern:
+            for link_attr in fn_.attributes:
+                if link_attr.name == "extern_link" and link_attr.args.len() == 1:
+                    match link_attr.args[0].kind:
+                        case ExprKind.StringLit(link_target, _):
+                            hir_func.extern_link_name = link_target
+                        case _:
+                            pass
+        for region_attr in fn_.attributes:
+            if region_attr.name == "pure" or region_attr.name == "nogc" or region_attr.name == "nonblocking":
+                hir_func.effect_region = region_attr.name
+
+        match bind_cooperative_tile_loop(hir_func, self.symbols, self.call_arity_symbol_ids, self.call_arity_rows):
+            case CooperativeTileBinding.Ordinary: pass
+            case CooperativeTileBinding.Rejected(reason):
+                self.error("[E-TILE-DOMAIN] " + reason, hir_func.body.span)
+            case CooperativeTileBinding.Gemm(bound):
+                # Explicit unsupported schedule constraints must remain errors.
+                for attr in fn_.attributes:
+                    val diagnostic = cooperative_tile_schedule_diagnostic(attr.name)
+                    if diagnostic != "":
+                        self.error("[E-TILE-DOMAIN] " + diagnostic, attr.span)
+                        return hir_func
+                hir_func.body = HirBlock(stmts: [], has: true, value: bound.invocation, span: hir_func.body.span)
+                hir_func.func_attr.is_simd = false
+                hir_func.func_attr.simd_enable = false
+
+        # Validate async functions
+        if fn_.is_async:
+            self.validate_async_fn(hir_func)
+
+        hir_func
+
+    me lower_struct(struct_: ParserStruct) -> HirStruct:
+        # DIRECT field access, NOT `match struct_: case Struct(...)`: the struct
+        # destructure yields GARBAGE positional fields on stage4 (struct-pattern
+        # destructure hazard, bug doc iteration 17/20 #86). The garbage `fields`
+        # array then flows into lower_field -> lower_type where the corrupt
+        # field-type Type pointer crashes the TypeKind match (SIGSEGV on any
+        # struct/class run file). A typed receiver's direct field access
+        # resolves correct offsets.
+        val struct_name: text = struct_.name
+        val struct_type_params: [ParserTypeParam] = struct_.type_params
+        val struct_fields: [ParserField] = struct_.fields
+        val struct_visibility: Visibility = struct_.visibility
+        val struct_is_public: bool = struct_.is_public
+        val struct_attributes: [Attribute] = struct_.attributes
+        val struct_doc_comment: text = struct_.doc_comment
+        val struct_span: Span = struct_.span
+
+        val symbol = self.symbols.lookup_or_invalid(struct_name)
+        if custom_primitive_is_name(struct_name):
+            custom_primitive_bind_symbol(struct_name, symbol.id)
+
+        # Struct type parameters are scoped exactly like class type parameters:
+        # they must remain visible while field annotations are lowered.  Without
+        # this scope, multi-character parameters such as `Id` are immediately
+        # discarded and every `Id` field becomes an unresolved type.
+        val saved_struct_prescan_parameters = self.prescan_type_parameters
+        self.prescan_type_parameters = {}
+        self.symbols.push_scope(ScopeKind.Class)
+        var type_params: [HirTypeParam] = []
+        for tp in struct_type_params:
+            type_params = type_params.push(self.lower_type_param(tp))
+
+        # #158 Phase C (extended to structs 2026-08-23): a generic struct is a
+        # non-emittable TEMPLATE, not an error at its declaration site
+        # (hardening plan 9.3 step 12) -- exactly the rule already applied to a
+        # generic CLASS in class_declaration_lowering.spl and to a generic
+        # IMPL in trait_impl_lowering. It is recorded as `is_generic_template`
+        # below and never emitted.
+        #
+        # The old Phase A fatal's reasoning (a `T`-typed field degrades to an
+        # opaque pointer-width slot at MIR, truncating a fat value) is
+        # answered since 2026-10-31 by the erased-body contract: a `T` slot is
+        # the TAGGED runtime word (f64 and wide i64 are heap-boxed, records
+        # pass as pointers), and 50.mir types a generic struct's `T` field
+        # from the INSTANCE's type arguments (`generic_instance_field_hir_arg`).
+        # HWIR-E-GENERIC still applies to hardware lowering only.
+        #
+        # Enumerated, not assumed (the 43ead88be55 precedent): `grep -rn
+        # '^struct <Name><'` over src/compiler, src/runtime and src/app/cli
+        # returns ZERO generic structs, and none of the 28 that exist under
+        # src/lib (ecs, ndarray, db, storage, tooling/ds_utils, async,
+        # common/search) is imported by anything in the stage1 closure. So no
+        # stage1 instantiation exists to be silently mislowered by this change.
+
+        var fields: [HirField] = []
+        for f in struct_fields:
+            val sf: ParserField = f
+            val lowered_field: HirField = self.lower_field(sf)
+            fields = fields.push(lowered_field)
+        self.symbols.pop_scope()
+        self.prescan_type_parameters = saved_struct_prescan_parameters
+
+        # Compute effective visibility using filename matching
+        val effective_visibility = self.compute_visibility(struct_name, struct_visibility)
+
+        # Parse layout attributes (@repr, @packed, @align, @embed, @preserve_order, @compactq)
+        val layout: LayoutAttr = parse_layout_attrs(struct_attributes)
+        val has_layout = layout.layout_kind != TypeLayoutKind.Simple or layout.has_explicit_align or layout.is_packed or layout.is_preserve_order or layout.is_compactq
+        val platform: PlatformParseResult = parse_platform_attrs(struct_attributes)
+        val platform_fields: PlatformAttrFields = platform_attr_fields_for(platform)
+
+        HirStruct(
+            symbol: symbol,
+            name: struct_name,
+            type_params: type_params,
+            fields: fields,
+            visibility: effective_visibility,
+            is_public: struct_is_public,
+            has_doc_comment: struct_.has_doc_comment,
+            doc_comment: struct_doc_comment,
+            span: struct_span,
+            has_layout_attr: has_layout,
+            layout_attr: layout,
+            has_platform_attr: platform_fields.has_platform,
+            platform_has_error: platform_fields.has_error,
+            platform_has_warning: platform_fields.has_warning,
+            platform_diagnostic_message: platform_fields.message,
+            platform_diagnostic_line: platform_fields.line,
+            # #158 Phase B (HIR half): recorded truthfully instead of the
+            # hardcoded `false` this used to carry. See lower_class in
+            # class_declaration_lowering.spl for the full rationale.
+            is_generic_template: struct_type_params.len() > 0,
+            has_specialization_of: false,
+            specialization_of: "",
+            type_bindings: {}
+        )
+
+    me lower_field(f: ParserField) -> HirField:
+        # Typed rebind before any field access. On the stage4 unstub path the
+        # `f` param arrives ANY-erased (callers iterate `for f in struct_fields`
+        # / `class_fields` on an ANY-typed [ParserField]); reading `f.type_`/`f.name`
+        # off an ANY receiver hits the seed's most-fields-wins field resolver ->
+        # WRONG field index -> nil -> SIGSEGV inside lower_type. Binding to a
+        # `ParserField`-typed local restores correct field-index resolution (same
+        # idiom as interpreter process_module; bug: struct/class run file
+        # SIGSEGVs on the unstub path, iteration 19).
+        val fld: ParserField = f
+        val fld_type: Type = fld.type_
+        val type_ = self.lower_type(fld_type)
+        self.lower_field_with_type(fld, type_, true)
+
+    me lower_field_with_type(fld: ParserField, type_: HirType, bind_lexical: bool) -> HirField:
+        # Struct/class fields bind inside their own pushed Class scope. Enum
+        # struct-variant payload fields have no such scope (the variant name
+        # itself must stay module-visible), so they pass bind_lexical=false:
+        # a payload field is never a legal bare reference, and binding it
+        # shadowed same-named callables for every body lowered after the enum
+        # (UIEvent.MouseEvent(button:) turned `button(...)` in app.office
+        # class methods into a Field callee with no proven MIR call origin).
+        val symbol = self.symbols.define_with_binding(fld.name, SymbolKind.Field, Some(type_), fld.span, fld.visibility, false, None, bind_lexical)
+
+        # Lower default without closures to avoid bootstrap SSA issues.
+        # `ParserField.default` is a DESUGARED plain Expr field gated by `has_default`
+        # (NOT an Optional): the old `fld.default.?` / `.unwrap()` applied Option
+        # semantics to a plain field, which on stage4 mis-evaluates to true and
+        # unwraps a nil Expr -> lower_hir_expr(nil) -> "field access on nil
+        # receiver" SIGILL (bug doc iteration 20 #86; same class as the iter14
+        # eval_block trailing-value fix). Gate on has_default + use default
+        # directly.
+        # `HirField.default` is likewise a DESUGARED plain HirExpr gated by
+        # its own `has_default` (hir_definitions.spl:151), NOT an Optional:
+        # the old code wrapped the lowered expr in Some(...) (type mismatch,
+        # silently erased) and — decisively — OMITTED `has_default:` in the
+        # ctor below, so it defaulted false downstream and MIR's
+        # omitted-field default fill (switch_operators_calls.spl) never
+        # fired (jit-0x890 defaulted-field bug chain).
+        val fld_has_default = fld.has_default
+        var optional_field_none = false
+        if fld_has_default:
+            match type_.kind:
+                case HirTypeKind.Optional(_):
+                    match fld.default.kind:
+                        case ExprKind.Ident(ident_name):
+                            optional_field_none = ident_name == "None"
+                        case _: ()
+                case _: ()
+        val lowered_default = if fld_has_default and optional_field_none:
+            # An `Option<T> = None` field default denotes built-in `Option.None`, even
+            # when an unrelated enum in the same module registered a bare `None`
+            # `EnumVariant` symbol in lexical scope.
+            var none_sym = self.symbols.lookup_or_invalid("None")
+            var needs_builtin_none = not none_sym.is_valid()
+            if not needs_builtin_none and self.symbols.symbols.has(none_sym.id):
+                val existing_none: HirSymbol = self.symbols.symbols[none_sym.id]
+                if existing_none.kind == SymbolKind.EnumVariant:
+                    needs_builtin_none = true
+            if needs_builtin_none:
+                val bind_lex = not self.symbols.lookup_or_invalid("None").is_valid()
+                none_sym = self.symbols.define_with_binding("None", SymbolKind.Function, None, fld.default.span, Visibility.Private, false, None, bind_lex)
+            if none_sym.is_valid() and self.symbols.symbols.has(none_sym.id):
+                val resolved_none: HirSymbol = self.symbols.symbols[none_sym.id]
+                if resolved_none.kind == SymbolKind.Function and (resolved_none.defining_module ?? "") == "":
+                    HirExpr(kind: HirExprKind.NamedVar(none_sym, "None"), has_type_: true, type_: type_, span: fld.default.span)
+                else:
+                    self.lower_hir_expr(fld.default)
+            else:
+                self.lower_hir_expr(fld.default)
+        elif fld_has_default:
+            val initializer = self.lower_hir_expr(fld.default)
+            self.retain_attributed_collection_type(initializer, type_)
+        else:
+            HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: HirType(kind: HirTypeKind.Unit, span: fld.span), span: fld.span)
+
+        HirField(
+            symbol: symbol,
+            name: fld.name,
+            type_: type_,
+            has_default: fld_has_default,
+            default: lowered_default,
+            visibility: fld.visibility,
+            is_public: fld.is_public,
+            is_volatile: fld.is_volatile,
+            has_bits_attr: fld.has_bits,
+            bits_width: fld.bits,
+            has_fixed_address: fld.has_fixed_address,
+            fixed_address: fld.fixed_address,
+            span: fld.span
+        )
+
+    me lower_enum(enum_: ParserEnum, owner_module: text) -> HirEnum:
+        self.lower_enum_with_symbol(enum_, owner_module, enum_.name, false)
+
+    me lower_enum_with_symbol(enum_: ParserEnum, owner_module: text, lookup_name: text, project_imported_payloads: bool) -> HirEnum:
+        # Field access, NOT a positional `case ParserEnum(...)` destructure: that
+        # arm was written for an 8-field ParserEnum and stopped matching once
+        # `attributes` (and later fields) were appended, so every enum lowered
+        # to nil (doc/08_tracking/bug/enum_decorators_dropped_before_hir_2026-08-21.md).
+        val name = enum_.name
+        val type_params = enum_.type_params
+        val variants = enum_.variants
+        val visibility = enum_.visibility
+        val is_public = enum_.is_public
+        val doc_comment = enum_.doc_comment
+        val span = enum_.span
+        var symbol = self.symbols.lookup_or_invalid(lookup_name)
+        if project_imported_payloads and self.imported_enum_symbol_ids.contains_key(lookup_name):
+            symbol = SymbolId(id: self.imported_enum_symbol_ids[lookup_name])
+        if project_imported_payloads and not symbol.is_valid():
+            self.error("imported enum `{lookup_name}` has no materialized symbol", span)
+        val saved_enum_prescan_parameters = self.prescan_type_parameters
+        self.prescan_type_parameters = {}
+        var hir_type_params: [HirTypeParam] = []
+        for tp in type_params:
+            hir_type_params = hir_type_params.push(self.lower_type_param(tp))
+        var hir_variants: [HirVariant] = []
+        # Imported enum payload dependencies are registered in the declaring
+        # owner's qualified type index. Resolving their raw parser spellings in
+        # the consumer can either miss (`Effect`) or bind a distinct same-named
+        # type, so only imported variants project through that owner.
+        for v in variants:
+            hir_variants = hir_variants.push(self.lower_variant(v, owner_module, project_imported_payloads))
+        self.prescan_type_parameters = saved_enum_prescan_parameters
+        var hir_attrs: [HirAttribute] = []
+        for raw_attr in enum_.attributes:
+            hir_attrs = hir_attrs.push(hir_attribute_from_raw(raw_attr))
+        # Every field is named explicitly, in declaration order: the
+        # Rust seed fills PARTIAL named constructions positionally, so
+        # the previously-omitted has_doc_comment / has_specialization_of
+        # slots silently absorbed the new trailing `attributes` field
+        # and produced a nil HirEnum.
+        HirEnum(
+            symbol: symbol,
+            name: name,
+            runtime_name: if owner_module != "": "{owner_module}.{name}" else: name,
+            type_params: hir_type_params,
+            variants: hir_variants,
+            visibility: self.compute_visibility(name, visibility),
+            is_public: is_public,
+            has_doc_comment: doc_comment != "",
+            doc_comment: doc_comment,
+            span: span,
+            is_generic_template: false,
+            has_specialization_of: false,
+            specialization_of: "",
+            type_bindings: {},
+            attributes: hir_attrs,
+            # D1 extension axis: a trailing `complete:` / `dyn:` section in the
+            # enum body declares that region OPEN. Neither section = closed, so
+            # an enum written without the new syntax keeps both flags false and
+            # behaves exactly as before.
+            complete_open: enum_.complete_open,
+            dyn_open: enum_.dyn_open
+        )
+
+    me lower_variant_declared_type(type_: Type, owner_module: text, project_imported_payloads: bool) -> HirType:
+        if project_imported_payloads:
+            self.imported_surface_type(type_, owner_module)
+        else:
+            self.lower_type(type_)
+
+    fn scope_binds_type_symbol(name: text) -> bool:
+        """The current scope binds `name` to a type declaration."""
+        val bound = self.symbols.local_type_binding_raw(name)
+        if bound < 0: return false
+        if val symbol = self.symbols.get_symbol_raw(bound):
+            match symbol.kind:
+                case SymbolKind.Struct | SymbolKind.Class | SymbolKind.Enum | SymbolKind.Trait | SymbolKind.TypeAlias: return true
+                case _: return false
+        false
+
+    me lower_variant(v: Variant, owner_module: text, project_imported_payloads: bool) -> HirVariant:
+        # A variant name never displaces a type binding in the same scope.
+        # `ExprKind.Block(Block)` / `StmtKind.Expr(Expr)` (lowered here for
+        # local AND imported enums) used to rebind bare `Block`/`Expr` to an
+        # untyped EnumVariant symbol, so a later `val b: Block` or
+        # `f<Block>(..)` lowered to Named(<variant>), which has no proven
+        # declaration owner. Variants stay
+        # reachable through their enum; only the bare spelling is kept.
+        # bug: mono_tuple_get_nominal_owner_e_mono_041_2026_10_19
+        val bind_variant_name = not self.scope_binds_type_symbol(v.name)
+        val symbol = self.symbols.define_with_binding(v.name, SymbolKind.EnumVariant, None, v.span, Visibility.Public, false, None, bind_variant_name)
+
+        # QUALIFIED patterns in a statement match, not `val kind = match` over
+        # bare `Tuple(types)` arms: on the seed the bare arm bound `types` to a
+        # 620-element garbage list, so every variant lowered as
+        # Tuple(620 junk types) and any reader of a HirVariantKind.Tuple
+        # payload (enum_contract's variant_shape) died on it.
+        var kind = HirVariantKind.Unit
+        match v.kind:
+            case VariantKind.Unit:
+                kind = HirVariantKind.Unit
+            case VariantKind.Tuple(types):
+                var hir_types: [HirType] = []
+                for t in types:
+                    val lowered_type = self.lower_variant_declared_type(t, owner_module, project_imported_payloads)
+                    hir_types = hir_types.push(lowered_type)
+                kind = HirVariantKind.Tuple(hir_types)
+            case VariantKind.Struct(fields):
+                var hir_fields: [HirField] = []
+                for f in fields:
+                    val fld: ParserField = f
+                    val lowered_type = self.lower_variant_declared_type(fld.type_, owner_module, project_imported_payloads)
+                    hir_fields = hir_fields.push(self.lower_field_with_type(fld, lowered_type, false))
+                kind = HirVariantKind.Struct(hir_fields)
+
+        var discriminant = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: v.span), span: v.span)
+        if v.has_discriminant:
+            discriminant = self.lower_hir_expr(v.discriminant)
+
+        HirVariant(
+            symbol: symbol,
+            name: v.name,
+            kind: kind,
+            has_discriminant: v.has_discriminant,
+            discriminant: discriminant,
+            span: v.span
+        )
+
+    me lower_bitfield(bf: Bitfield) -> HirBitfield:
+        # NOTE: previously destructured via `val x: T` pre-declarations
+        # assigned inside a `match bf: case Bitfield(...)` arm -- the same
+        # interpreter defect documented for MirLowering.lower_stmt (values
+        # bind to unresolved placeholders; see doc/08_tracking/bug/
+        # vhdl_backend_spec_remaining_failures_2026-07-02.md, "Interpreter
+        # defects" #2). Bitfield is a plain struct: read fields directly.
+        val bitfield_name = bf.name
+        val bitfield_backing_type = bf.backing_type
+        val bitfield_fields = bf.fields
+        val bitfield_visibility = bf.visibility
+        val bitfield_is_public = bf.is_public
+        val bitfield_attributes = bf.attributes
+        val bitfield_doc_comment = bf.doc_comment
+        val bitfield_span = bf.span
+
+        val symbol = self.symbols.lookup_or_invalid(bitfield_name)
+
+        val backing = self.lower_type(bitfield_backing_type)
+        val layout_attr = parse_layout_attrs(bitfield_attributes)
+
+        # Pre-compute bit widths for all fields
+        var widths: [i64] = []
+        for f in bitfield_fields:
+            val w = if f.has_bits:
+                f.bits
+            elif f.is_reserved:
+                0
+            else:
+                self.infer_bit_width(f.type_)
+            widths.push(w)
+
+        # Build index array for field ordering
+        var indices: [i64] = []
+        var idx: i64 = 0
+        while idx < bitfield_fields.len():
+            indices.push(idx)
+            idx = idx + 1
+
+        # Sort by bit width descending unless @preserve_order
+        if not layout_attr.is_preserve_order:
+            var i: i64 = 1
+            while i < indices.len():
+                var j = i
+                while j > 0 and widths[indices[j - 1]] < widths[indices[j]]:
+                    val tmp = indices[j]
+                    indices[j] = indices[j - 1]
+                    indices[j - 1] = tmp
+                    j = j - 1
+                i = i + 1
+
+        # Lower fields in sorted order with word-straddle avoidance
+        var fields: [HirBitfieldField] = []
+        var bit_offset: i64 = 0
+        val word_bits: i64 = 32
+        for sorted_idx in indices:
+            val f = bitfield_fields[sorted_idx]
+            val w = widths[sorted_idx]
+
+            if not layout_attr.is_compactq and w > 0 and w < word_bits:
+                val word_end = ((bit_offset / word_bits) + 1) * word_bits
+                if (bit_offset + w) > word_end:
+                    bit_offset = word_end
+
+            val hir_field = self.lower_bitfield_field(f, bit_offset)
+            fields = fields.push(hir_field)
+            bit_offset = bit_offset + w
+
+        # Compute effective visibility using filename matching
+        val effective_visibility = self.compute_visibility(bitfield_name, bitfield_visibility)
+
+        HirBitfield(
+            symbol: symbol,
+            name: bitfield_name,
+            backing_type: backing,
+            fields: fields,
+            total_bits: bit_offset,
+            visibility: effective_visibility,
+            is_public: bitfield_is_public,
+            has_doc_comment: bf.has_doc_comment,
+            doc_comment: bitfield_doc_comment,
+            span: bitfield_span
+        )
+
+fn fn_has_untyped_value_param(params: [Param]) -> bool:
+    """True when a non-receiver parameter has no type annotation."""
+    for raw_param in params:
+        val param_: Param = raw_param
+        if param_.name == "self" or param_.name == "me":
+            continue
+        if not param_.has_type_:
+            return true
+    false

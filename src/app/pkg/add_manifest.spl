@@ -1,0 +1,185 @@
+# Pure, source-preserving manifest edits for explicit Git/path dependencies.
+# Registry selection and executable project expressions are outside this owner.
+use app.pkg.manifest.{Dependency, parse_manifest}
+use std.sdn.{SdnValue}
+use std.common.sdn.parser.{parse_with_issues}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+pub enum PackageAddSection:
+    Dependencies
+    DevDependencies
+
+pub struct PackageAddRequest:
+    dependency: Dependency
+    section: PackageAddSection
+
+@allow(primitive_api) # reason: pure alias-validation predicate exposes success/failure, not a domain quantity
+pub fn valid_package_dependency_alias(name: text) -> bool:
+    if name == "" or name.byte_len() > 255 or name.starts_with(".") or name.ends_with("."):
+        return false
+    for character in name.chars():
+        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.".contains(character):
+            return false
+    val stem = name.split(".")[0].upper()
+    if stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL": return false
+    if stem.len() == 4 and (stem.starts_with("COM") or stem.starts_with("LPT")):
+        if "123456789".contains(stem[3:]): return false
+    true
+
+fn _require_add_source_value(value: text) -> Result<(), text>:
+    if value.byte_len() > 4096: return Err("Package source value exceeds 4096 bytes")
+    for index in 0..value.byte_len():
+        val byte = value.byte_at(index)
+        if byte < 32 or byte == 127: return Err("Package source values cannot contain control bytes")
+    Ok(())
+
+@allow(primitive_api) # reason: is_dev is the CLI --dev switch translated immediately into PackageAddSection
+pub fn package_add_request(name: text, git_url: text, branch: text, tag: text,
+        path: text, is_dev: bool) -> Result<PackageAddRequest, text>:
+    if name.contains("@"):
+        return Err("Registry and version selectors are not supported by add; use an explicit Git/path alias")
+    if not valid_package_dependency_alias(name): return Err("Invalid Git/path dependency alias")
+    if git_url != "" and path != "": return Err("Choose exactly one of --git and --path")
+    if git_url == "" and path == "": return Err("Registry add is unavailable; choose --git or --path")
+    if git_url == "" and (branch != "" or tag != ""):
+        return Err("Git branch/tag options require --git")
+    if branch != "" and tag != "": return Err("Choose exactly one Git branch or tag")
+    for value in [git_url, branch, tag, path]: _require_add_source_value(value)?
+    Ok(PackageAddRequest(dependency: Dependency(name: name, version_constraint: "*",
+        git_url: git_url, git_branch: if path != "": "" elif branch == "": "main" else: branch,
+        git_tag: tag, git_rev: "", path: path),
+        section: if is_dev: PackageAddSection.DevDependencies else: PackageAddSection.Dependencies))
+
+fn _add_document(source: text) -> Result<SdnValue, text>:
+    if source.byte_len() > 1048576: return Err("Package manifest exceeds add edit limit")
+    val parsed = parse_with_issues(source)?
+    if parsed.1.len() != 0: return Err("Package add requires an unambiguous SDN document")
+    match parsed.0:
+        case SdnValue.Dict(_): Ok(parsed.0)
+        case _: Err("Package manifest must be an SDN mapping")
+
+fn _add_section_name(section: PackageAddSection) -> text:
+    if section == PackageAddSection.DevDependencies: "dev_dependencies" else: "dependencies"
+
+fn _add_entry_value(request: PackageAddRequest) -> SdnValue:
+    val dep = request.dependency
+    var fields: Dict<text, SdnValue> = {}
+    if dep.path != "":
+        fields["path"] = SdnValue.String(dep.path)
+    else:
+        fields["git"] = SdnValue.String(dep.git_url)
+        if dep.git_tag != "": fields["tag"] = SdnValue.String(dep.git_tag)
+        elif dep.git_branch != "main": fields["branch"] = SdnValue.String(dep.git_branch)
+    SdnValue.Dict(fields)
+
+fn _add_indent(line: text) -> i64:
+    var offset = 0
+    while offset < line.byte_len() and line.byte_at(offset) == 32: offset = offset + 1
+    offset
+
+fn _add_header(line: text, field: text) -> bool:
+    line.trim().split("#")[0].trim() == field + ":"
+
+fn _add_child_indent(lines: [text], header: i64, parent_indent: i64) -> i64:
+    var index = header + 1
+    while index < lines.len():
+        val line = lines[index]
+        if line.trim() != "" and not line.trim().starts_with("#"):
+            val indent = _add_indent(line)
+            if indent <= parent_indent: break
+            return indent
+        index = index + 1
+    parent_indent + 4
+
+# Edits one readable root/project mapping. Unsupported inline/quoted/tabbed
+# section layouts refuse before publication. Canonical semantic comparison
+# verifies that no original value outside the new dependency has changed.
+pub fn add_dependency_manifest_source(source: text, request: PackageAddRequest) -> Result<text, text>:
+    val raw = request.dependency
+    if raw.version_constraint != "*" or raw.git_rev != "":
+        return Err("Package add request contains an unsupported version or revision selector")
+    val branch = if raw.git_tag != "" and raw.git_branch == "main": "" else: raw.git_branch
+    package_add_request(raw.name, raw.git_url, branch, raw.git_tag, raw.path,
+        request.section == PackageAddSection.DevDependencies)?
+    val original = _add_document(source)?
+    val manifest = parse_manifest(source, true)?
+    val dep = request.dependency
+    if manifest.has_dep(dep.name): return Err("Dependency already exists: " + dep.name)
+    val field = _add_section_name(request.section)
+    var root = match original:
+        case SdnValue.Dict(items): items
+        case _: return Err("Package manifest must be a mapping")
+    var project: Dict<text, SdnValue> = {}
+    var has_project = false
+    match root.get("project"):
+        case Some(SdnValue.Dict(items)):
+            project = items
+            has_project = true
+        case _: ()
+    val nested = not root.contains_key(field) and has_project and
+        (project.contains_key(field) or (not root.contains_key("dependencies") and not root.contains_key("dev_dependencies")))
+    var owner = if nested: project else: root
+    val had_field = owner.contains_key(field)
+    var entries: Dict<text, SdnValue> = {}
+    match owner.get(field):
+        case Some(SdnValue.Dict(items)): entries = items
+        case Some(SdnValue.Null): ()
+        case None: ()
+        case _: return Err("Package add requires a readable dependency mapping")
+    entries[dep.name] = _add_entry_value(request)
+    owner[field] = SdnValue.Dict(entries)
+    if nested: root["project"] = SdnValue.Dict(owner)
+    else: root = owner
+    val expected = sdn_encode_canonical(SdnValue.Dict(root))
+    val lines = source.split("\n")
+    var project_line = -1
+    var header = -1
+    var in_project = false
+    var offset = 0
+    var insert_at = source.byte_len()
+    var indent = 0
+    var index = 0
+    while index < lines.len():
+        val line = lines[index]
+        val level = _add_indent(line)
+        if line.trim() != "" and not line.trim().starts_with("#") and level == 0:
+            in_project = _add_header(line, "project")
+            if in_project: project_line = index
+        if _add_header(line, field) and ((not nested and level == 0) or (nested and in_project and level > 0)):
+            if header >= 0: return Err("Ambiguous dependency section layout")
+            header = index
+            insert_at = offset + line.byte_len()
+            if index < lines.len() - 1: insert_at = insert_at + 1
+            indent = _add_child_indent(lines, index, level)
+        offset = offset + line.byte_len() + 1
+        index = index + 1
+    val newline = if source.contains("\r\n"): "\r\n" else: "\n"
+    var insertion = ""
+    if header < 0:
+        if had_field:
+            return Err("Unsupported dependency section layout; use a readable SDN mapping")
+        if nested:
+            if project_line < 0: return Err("Unsupported project mapping layout")
+            var before = 0
+            for row in 0..(project_line + 1): before = before + lines[row].byte_len() + 1
+            insert_at = if before > source.byte_len(): source.byte_len() else: before
+            val level = _add_child_indent(lines, project_line, 0)
+            if insert_at == source.byte_len() and not source.ends_with("\n"): insertion = newline
+            insertion = insertion + " ".repeat(level) + field + ":" + newline
+            indent = level + 4
+        else:
+            if source != "" and not source.ends_with("\n"): insertion = newline
+            insertion = insertion + field + ":" + newline
+            indent = 4
+    elif insert_at == source.byte_len() and not source.ends_with("\n"):
+        insertion = newline
+    insertion = insertion + " ".repeat(indent) + dep.name + ": " + sdn_encode_canonical(_add_entry_value(request)) + newline
+    val prospective = source.substring(0, insert_at) + insertion + source.substring(insert_at)
+    val actual = _add_document(prospective)?
+    if sdn_encode_canonical(actual) != expected:
+        return Err("Dependency edit would alter unrelated manifest values; use a readable SDN mapping")
+    val bound = parse_manifest(prospective, true)?
+    if not bound.has_dep(dep.name): return Err("Dependency edit did not bind the requested alias")
+    Ok(prospective)
+
+export PackageAddSection

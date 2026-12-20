@@ -1,0 +1,102 @@
+"""
+# The Vulkan device box-shadow paints only its in-frame region, pixel-exact
+## Purpose and audience
+For the Engine2D Vulkan backend owners. `_draw_shadow_rect_device` used to
+build its two coverage profiles and dispatch its kernel over the WHOLE padded
+shadow region. On web_catalog/html.html two catalog sections are ~10,000 px
+tall on a 760 px surface, so every warm frame built two 10,058-entry
+interpreted profiles (~140 ms each) and dispatched 9.3 M pixels for 0.7 M
+visible ones. It now crops the region to the surface first, as the host twin
+`emu_draw_shadow_rect_outside` already did.
+## Operator workflow
+Run with a Vulkan device (the NVIDIA ICD on the reference host):
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json \\
+  SIMPLE_EXECUTION_MODE=interpreter \\
+  <seed built with --features vulkan> test \\
+  test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_shadow_frame_crop_spec.spl
+## Compatibility and limitations
+REQUIRES a Vulkan device and fails (never skips) when the engine falls back:
+a CPU lane would compare the software twin with itself.
+## Verification guidance and troubleshooting
+Every case compares the Vulkan surface with the software twin byte for byte.
+The cases put the shadow across each surface edge, taller than the surface,
+fully inside it, and fully outside it, because the crop is exact only when
+each kernel pixel still reads the profile entry for its own row and column.
+A mismatch on one edge only means the crop origin and the profile origin
+disagree on that axis.
+"""
+# @tag: unit, gpu, engine2d, vulkan, shadow
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl 1%
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val W: i32 = 97
+val H: i32 = 61
+val SHADOW: u32 = 0x601E293Bu32
+
+fn paint_shadow_crop(backend: text, x: i32, y: i32, w: i32, h: i32, blur: i32) -> ([u32], text, text):
+    var e = Engine2D.create_with_backend_fast(W, H, backend)
+    val name = e.backend_name()
+    e.clear(0xFFEEF2FFu32)
+    # Content under the shadow, so the kernel's destination read matters.
+    e.draw_rect_filled(10, 12, 40, 9, 0xFF1A2B33u32)
+    e.draw_rect_filled(60, 40, 30, 15, 0x80FF0000u32)
+    e.draw_shadow_rect(x, y, w, h, 0, 6, blur, SHADOW)
+    val rb = e.read_pixels_with_source()
+    e.shutdown()
+    (rb.pixels, rb.source, name)
+
+fn shadow_crop_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+fn check_shadow_crop(x: i32, y: i32, w: i32, h: i32, blur: i32):
+    val want = paint_shadow_crop("software", x, y, w, h, blur)
+    val got = paint_shadow_crop("vulkan", x, y, w, h, blur)
+    expect(got.2).to_equal("vulkan")
+    expect(got.1).to_equal("device_readback")
+    expect(got.0.len()).to_equal((W * H) as i64)
+    expect(shadow_crop_mismatches(got.0, want.0)).to_equal(0)
+
+describe "Vulkan device box-shadow cropped to the surface":
+    it "matches the software twin for a box taller than the surface":
+        step("Shadow a 40 x 2000 box that starts inside and runs past the bottom")
+        check_shadow_crop(20, 8, 40, 2000, 9)
+
+    it "matches the software twin across the top and left edges":
+        step("Shadow a box that starts above and left of the surface")
+        check_shadow_crop(-300, -500, 330, 530, 9)
+
+    it "matches the software twin across the right and bottom edges":
+        step("Shadow a box that ends right of and below the surface")
+        check_shadow_crop(70, 45, 400, 300, 7)
+
+    it "matches the software twin for a box wider and taller than the surface":
+        step("Shadow a box that covers the surface on every side")
+        check_shadow_crop(-900, -700, 2000, 1600, 9)
+
+    it "matches the software twin fully inside and fully outside":
+        step("Shadow a small inside box, then a box far below the surface")
+        check_shadow_crop(30, 20, 20, 12, 4)
+        check_shadow_crop(10, 400, 30, 30, 9)
+
+    it "matches the software twin when only the falloff reaches the surface":
+        step("Put the box just off each edge so only its blurred falloff lands inside")
+        check_shadow_crop(-45, 20, 40, 20, 9)
+        check_shadow_crop(102, 20, 40, 20, 9)
+        check_shadow_crop(30, -32, 40, 20, 9)
+        check_shadow_crop(30, 62, 40, 20, 9)
+
+    it "matches the software twin for small blurs on the mirror-tiled branch":
+        step("Shadow a box across the bottom edge with blur 1, 2 and 3")
+        check_shadow_crop(20, 40, 50, 300, 1)
+        check_shadow_crop(20, 40, 50, 300, 2)
+        check_shadow_crop(-10, -200, 50, 230, 3)

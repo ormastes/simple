@@ -1,0 +1,233 @@
+"""Data-policy cache identity & fail-closed artifact admission (Wave 7, W8b)."""
+
+use std.common.crypto.sha256.{sha256_text}
+
+val DATA_POLICY_CACHE_CONTRACT_V1: i64 = 1
+
+struct DataPolicyCacheIdentityV1:
+    semantic_digest: text
+    physical_digest: text
+    instrumentation_digest: text
+    combined_cache_key: text
+
+struct DataPolicyArtifactScopeV1:
+    contract_version: i64
+    snapshot_id: text
+    artifact_digest: text
+    rr_complete: bool
+    corrupt: bool
+    generation: i64
+
+struct DataCacheAdmissionV1:
+    admitted: bool
+    reason: text
+    owner_instance_id: i64
+    cache_key: text
+
+var _next_owner_instance_id_v1: i64 = 100
+
+fn data_policy_cache_key_v1(
+    schema_digest: text,
+    export_surface_digest: text,
+    layout_policy_digest: text,
+    collection_policy_digest: text,
+    xray_enabled: bool,
+    abi_profile: text,
+    manifest_incarnation: i64
+) -> DataPolicyCacheIdentityV1:
+    val semantic = sha256_text("sem/v1\n{schema_digest}\n{export_surface_digest}")
+    val physical = sha256_text("phys/v1\n{semantic}\n{layout_policy_digest}\n{collection_policy_digest}")
+    val xray_flag = if xray_enabled: "1" else: "0"
+    val instr = sha256_text("instr/v1\n{xray_flag}\n{abi_profile}\n{manifest_incarnation}")
+    val combined = sha256_text("key/v1\n{semantic}\n{physical}\n{instr}")
+    DataPolicyCacheIdentityV1(
+        semantic_digest: semantic,
+        physical_digest: physical,
+        instrumentation_digest: instr,
+        combined_cache_key: combined
+    )
+
+fn data_policy_cache_admit_v1(
+    expected_identity: DataPolicyCacheIdentityV1,
+    expected_snapshot_id: text,
+    min_fresh_generation: i64,
+    artifact: DataPolicyArtifactScopeV1
+) -> DataCacheAdmissionV1:
+    if artifact.contract_version != DATA_POLICY_CACHE_CONTRACT_V1:
+        return DataCacheAdmissionV1(admitted: false, reason: "cache-version-mismatch",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.corrupt:
+        return DataCacheAdmissionV1(admitted: false, reason: "corrupt-artifact-rejected",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if not artifact.rr_complete:
+        return DataCacheAdmissionV1(admitted: false, reason: "incomplete-rr-requires-rebuild",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.snapshot_id != expected_snapshot_id:
+        return DataCacheAdmissionV1(admitted: false, reason: "wrong-snapshot-reference",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.artifact_digest != expected_identity.combined_cache_key:
+        return DataCacheAdmissionV1(admitted: false, reason: "cache-key-mismatch",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.generation < min_fresh_generation:
+        return DataCacheAdmissionV1(admitted: false, reason: "replayed-generation-rejected",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    val owner_id = _next_owner_instance_id_v1
+    _next_owner_instance_id_v1 = _next_owner_instance_id_v1 + 1
+    DataCacheAdmissionV1(admitted: true, reason: "admitted",
+        owner_instance_id: owner_id, cache_key: expected_identity.combined_cache_key)
+
+# ============================================================================
+# Contract V2 — adds pointer_policy_digest, consumed_profile_digest,
+# public_layout_abi_digest, target_triple, codec_version, truncation check,
+# and mandatory required-capability admission (PTR-CACHE-01).
+# ============================================================================
+
+val DATA_POLICY_CACHE_CONTRACT_V2: i64 = 2
+
+struct DataPolicyCacheIdentityV2:
+    semantic_digest: text
+    physical_digest: text
+    instrumentation_digest: text
+    consumed_profile_digest: text
+    public_layout_abi_digest: text
+    combined_cache_key: text
+
+struct DataPolicyArtifactScopeV2:
+    contract_version: i64
+    snapshot_id: text
+    artifact_digest: text
+    rr_complete: bool
+    corrupt: bool
+    truncated: bool
+    generation: i64
+    public_layout_abi_digest: text
+    target_triple: text
+    required_capabilities: [text]
+
+fn _cache_lp_v2(value: text) -> text:
+    "{value.len()}:{value}"
+
+fn _cache_supports_cap_v2(supported: [text], cap: text) -> bool:
+    for item in supported:
+        if item == cap:
+            return true
+    false
+
+fn data_policy_cache_key_v2(
+    schema_digest: text,
+    export_surface_digest: text,
+    layout_policy_digest: text,
+    collection_policy_digest: text,
+    pointer_policy_digest: text,
+    consumed_profile_digest: text,
+    public_layout_abi_digest: text,
+    target_triple: text,
+    codec_version: text,
+    xray_enabled: bool,
+    abi_profile: text,
+    manifest_incarnation: i64
+) -> DataPolicyCacheIdentityV2:
+    val semantic = sha256_text(
+        "sem/v2\n" +
+        _cache_lp_v2(schema_digest) + "\n" +
+        _cache_lp_v2(export_surface_digest)
+    )
+    val physical = sha256_text(
+        "phys/v2\n" +
+        _cache_lp_v2(semantic) + "\n" +
+        _cache_lp_v2(layout_policy_digest) + "\n" +
+        _cache_lp_v2(collection_policy_digest) + "\n" +
+        _cache_lp_v2(pointer_policy_digest) + "\n" +
+        _cache_lp_v2(consumed_profile_digest) + "\n" +
+        _cache_lp_v2(public_layout_abi_digest) + "\n" +
+        _cache_lp_v2(target_triple) + "\n" +
+        _cache_lp_v2(codec_version)
+    )
+    val xray_flag = if xray_enabled: "1" else: "0"
+    val instr = sha256_text(
+        "instr/v2\n" +
+        xray_flag + "\n" +
+        _cache_lp_v2(abi_profile) + "\n" +
+        "{manifest_incarnation}"
+    )
+    val combined = sha256_text(
+        "key/v2\n" +
+        _cache_lp_v2(semantic) + "\n" +
+        _cache_lp_v2(physical) + "\n" +
+        _cache_lp_v2(instr) + "\n" +
+        _cache_lp_v2(consumed_profile_digest) + "\n" +
+        _cache_lp_v2(public_layout_abi_digest)
+    )
+    DataPolicyCacheIdentityV2(
+        semantic_digest: semantic,
+        physical_digest: physical,
+        instrumentation_digest: instr,
+        consumed_profile_digest: consumed_profile_digest,
+        public_layout_abi_digest: public_layout_abi_digest,
+        combined_cache_key: combined
+    )
+
+fn data_policy_cache_admit_v2(
+    expected_identity: DataPolicyCacheIdentityV2,
+    expected_snapshot_id: text,
+    expected_target: text,
+    supported_capabilities: [text],
+    min_fresh_generation: i64,
+    artifact: DataPolicyArtifactScopeV2
+) -> DataCacheAdmissionV1:
+    if artifact.contract_version != DATA_POLICY_CACHE_CONTRACT_V2:
+        return DataCacheAdmissionV1(admitted: false, reason: "cache-version-mismatch",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.corrupt:
+        return DataCacheAdmissionV1(admitted: false, reason: "corrupt-artifact-rejected",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.truncated:
+        return DataCacheAdmissionV1(admitted: false, reason: "truncated-artifact-rejected",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if not artifact.rr_complete:
+        return DataCacheAdmissionV1(admitted: false, reason: "incomplete-rr-requires-rebuild",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if expected_snapshot_id.len() == 0 or artifact.snapshot_id.len() == 0:
+        return DataCacheAdmissionV1(admitted: false, reason: "empty-snapshot-reference",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.snapshot_id != expected_snapshot_id:
+        return DataCacheAdmissionV1(admitted: false, reason: "wrong-snapshot-reference",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if expected_target.len() == 0 or artifact.target_triple.len() == 0:
+        return DataCacheAdmissionV1(admitted: false, reason: "empty-target-triple",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.target_triple != expected_target:
+        return DataCacheAdmissionV1(admitted: false, reason: "target-mismatch",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.public_layout_abi_digest != expected_identity.public_layout_abi_digest:
+        return DataCacheAdmissionV1(admitted: false, reason: "public-layout-abi-mismatch",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    for cap in artifact.required_capabilities:
+        if cap.len() == 0:
+            return DataCacheAdmissionV1(admitted: false, reason: "empty-required-capability",
+                owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+        if not _cache_supports_cap_v2(supported_capabilities, cap):
+            return DataCacheAdmissionV1(admitted: false, reason: "unknown-required-capability:{cap}",
+                owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if expected_identity.combined_cache_key.len() == 0 or artifact.artifact_digest.len() == 0:
+        return DataCacheAdmissionV1(admitted: false, reason: "empty-cache-key-rejected",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.artifact_digest != expected_identity.combined_cache_key:
+        return DataCacheAdmissionV1(admitted: false, reason: "cache-key-mismatch",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if min_fresh_generation <= 0 or artifact.generation <= 0:
+        return DataCacheAdmissionV1(admitted: false, reason: "invalid-generation-rejected",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    if artifact.generation < min_fresh_generation:
+        return DataCacheAdmissionV1(admitted: false, reason: "replayed-generation-rejected",
+            owner_instance_id: -1, cache_key: expected_identity.combined_cache_key)
+    val owner_id = _next_owner_instance_id_v1
+    _next_owner_instance_id_v1 = _next_owner_instance_id_v1 + 1
+    DataCacheAdmissionV1(admitted: true, reason: "admitted",
+        owner_instance_id: owner_id, cache_key: expected_identity.combined_cache_key)
+
+export DATA_POLICY_CACHE_CONTRACT_V1, DATA_POLICY_CACHE_CONTRACT_V2
+export DataPolicyCacheIdentityV1, DataPolicyArtifactScopeV1, DataCacheAdmissionV1
+export data_policy_cache_key_v1, data_policy_cache_admit_v1
+export DataPolicyCacheIdentityV2, DataPolicyArtifactScopeV2
+export data_policy_cache_key_v2, data_policy_cache_admit_v2

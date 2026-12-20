@@ -1,0 +1,26 @@
+#!/bin/sh
+# Run the framework and the reader in distinct processes using one executable.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$root"
+cli=${1:-bin/simple}
+fixture=test/fixtures/trace_worker_evidence
+work=$(mktemp -d "${TMPDIR:-/tmp}/sspec-evidence.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+# The producer deliberately fails its second case. Its exit status alone
+# cannot distinguish a planned failure from a framework or compiler error.
+SIMPLE_TRACE_CASE_EVENTS=1 SIMPLE_TEST_RESULT_FILE="$work/result" \
+    "$cli" run "$fixture/framework.spl" --mode=interpreter >"$work/producer.log" 2>&1 || {
+        status=$?
+        if [ "$status" -ne 1 ]; then tail -n 6 "$work/producer.log" >&2; exit "$status"; fi
+    }
+SSPEC_DIAGNOSTIC_RESULT="$work/result" "$cli" run "$fixture/check.spl" --mode=interpreter >"$work/check.log" 2>&1 || {
+    tail -n 6 "$work/check.log" >&2
+    exit 1
+}
+grep -Fxq TRACE_WORKER_EVIDENCE_OK "$work/check.log" || {
+    tail -n 6 "$work/check.log" >&2
+    exit 1
+}
+printf '%s\n' 'PASS - SSpec events match the framework tally and worker identity'

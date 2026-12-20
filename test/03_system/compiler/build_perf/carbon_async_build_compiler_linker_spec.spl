@@ -1,0 +1,226 @@
+"""System verification for Carbon Fully Async BuildRunner + Compiler + Linker
+Pipeline: single-process/single-fiber `source -> .o` default, configurable
+`fibers_per_process` (`default` = 2 | explicit `N >= 1` | `auto`), bounded
+byte-token backpressure, streaming compile -> link readiness, deterministic
+parent-authoritative commit, cancellation resource cleanup, and SDN receipts.
+"""
+# codex-system-test
+# @cover src/app/buildrunner/async_build_compiler_linker_v1.spl 80%
+# @tag: system, compiler, build_perf, async_pipeline, carbon
+# @manual_section: Carbon Fully Async BuildRunner + Compiler + Linker Pipeline
+# @req REQ-CA-001 REQ-CA-002 REQ-CA-003 REQ-CA-004 REQ-CA-005 REQ-CA-006 REQ-CA-007
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
+use app.buildrunner.async_build_compiler_linker_v1.{
+    ASYNC_FIBER_MODE_DEFAULT, ASYNC_FIBER_MODE_EXPLICIT, ASYNC_FIBER_MODE_AUTO,
+    ASYNC_DEFAULT_FIBERS_PER_PROCESS,
+    ASYNC_UNIT_STATE_CODEGEN, ASYNC_UNIT_STATE_LINK_READY, ASYNC_UNIT_STATE_LINKED,
+    ASYNC_UNIT_STATE_CANCELLED, ASYNC_LINKER_INTERNAL_COFF, ASYNC_LINKER_INTERNAL_ELF,
+    AsyncBuildConfigV1, AsyncBuildUnitSpecV1,
+    async_build_config_default_v1, async_resolve_fibers_per_process_v1,
+    async_pipeline_execute_v1, async_linker_mode_for_os_v1
+}
+
+var ca_stage_trace: [text] = []
+
+fn _ca_unit(id: text, bytes: i64, scc: text, deps: [text]) -> AsyncBuildUnitSpecV1:
+    AsyncBuildUnitSpecV1(
+        unit_id: id,
+        source_path: "src/" + id + ".spl",
+        source_digest: sha256_text("ca-src:" + id + ":" + str(bytes)),
+        scc_id: scc,
+        est_bytes: bytes,
+        io_tokens: bytes,
+        has_macro_barrier: false,
+        has_aop_barrier: false,
+        dependencies: deps)
+
+fn _ca_stage_exec(u: AsyncBuildUnitSpecV1, stage_label: text) -> Result<(text, i64), text>:
+    ca_stage_trace = ca_stage_trace.push(u.unit_id + ":" + stage_label)
+    if stage_label == ASYNC_UNIT_STATE_CODEGEN:
+        return Ok(("mem://" + u.unit_id + ".o", u.est_bytes))
+    if stage_label == ASYNC_UNIT_STATE_LINK_READY:
+        return Ok(("linked://" + u.unit_id + ".o", u.est_bytes))
+    Ok(("", 0))
+
+describe "Carbon fully async BuildRunner + Compiler + Linker pipeline":
+    # @req REQ-CA-001
+    it "resolves fibers_per_process across default (2), explicit N >= 1, and auto with SDN telemetry":
+        step("Verify default resolves to 2, explicit N >= 1 preserves N, invalid < 1 fails, and auto resolves >= 1")
+        val cfg_def = async_build_config_default_v1("windows")
+        val res_def = async_resolve_fibers_per_process_v1(cfg_def)
+        expect(res_def.ok).to_equal(true)
+        expect(res_def.fiber_mode).to_equal(ASYNC_FIBER_MODE_DEFAULT)
+        expect(res_def.resolved_fibers_per_process).to_equal(2)
+
+        val cfg_exp = AsyncBuildConfigV1(
+            fiber_mode: ASYNC_FIBER_MODE_EXPLICIT,
+            requested_fibers_per_process: 6,
+            host_workers: 8, io_concurrency: 4, mem_budget: 65536,
+            max_byte_tokens: 16384, max_inflight: 4,
+            target_os: "linux", allow_external_worker_split: false)
+        val res_exp = async_resolve_fibers_per_process_v1(cfg_exp)
+        expect(res_exp.ok).to_equal(true)
+        expect(res_exp.fiber_mode).to_equal(ASYNC_FIBER_MODE_EXPLICIT)
+        expect(res_exp.resolved_fibers_per_process).to_equal(6)
+
+        val cfg_bad = AsyncBuildConfigV1(
+            fiber_mode: ASYNC_FIBER_MODE_EXPLICIT,
+            requested_fibers_per_process: 0,
+            host_workers: 4, io_concurrency: 4, mem_budget: 65536,
+            max_byte_tokens: 16384, max_inflight: 4,
+            target_os: "linux", allow_external_worker_split: false)
+        val res_bad = async_resolve_fibers_per_process_v1(cfg_bad)
+        expect(res_bad.ok).to_equal(false)
+
+        val cfg_auto = AsyncBuildConfigV1(
+            fiber_mode: ASYNC_FIBER_MODE_AUTO,
+            requested_fibers_per_process: 0,
+            host_workers: 8, io_concurrency: 4, mem_budget: 65536,
+            max_byte_tokens: 4096, max_inflight: 3,
+            target_os: "linux", allow_external_worker_split: false)
+        val res_auto = async_resolve_fibers_per_process_v1(cfg_auto)
+        expect(res_auto.ok).to_equal(true)
+        expect(res_auto.fiber_mode).to_equal(ASYNC_FIBER_MODE_AUTO)
+        expect(res_auto.resolved_fibers_per_process).to_equal(3)
+
+    # @req REQ-CA-002
+    it "enforces bounded byte-token and max-inflight backpressure without deadlock":
+        step("Run 3 units whose total tokens exceed max_byte_tokens and confirm stalls + bounded peak")
+        ca_stage_trace = []
+        val cfg = AsyncBuildConfigV1(
+            fiber_mode: ASYNC_FIBER_MODE_DEFAULT,
+            requested_fibers_per_process: 2,
+            host_workers: 4, io_concurrency: 2, mem_budget: 4096,
+            max_byte_tokens: 2048, max_inflight: 2,
+            target_os: "windows", allow_external_worker_split: false)
+        val units = [
+            _ca_unit("m_a", 1024, "scc0", []),
+            _ca_unit("m_b", 1024, "scc0", []),
+            _ca_unit("m_c", 1024, "scc0", [])
+        ]
+        val out = async_pipeline_execute_v1(cfg, units, -1, _ca_stage_exec)
+        expect(out.ok).to_equal(true)
+        expect(out.peak_byte_tokens).to_be_less_than(2049)
+        expect(out.peak_inflight).to_be_less_than(3)
+        expect(out.backpressure_stalls).to_be_greater_than(0)
+        expect(out.linked_count).to_equal(3)
+
+    # @req REQ-CA-003
+    it "streams compile->link readiness so early units link before later units finish codegen":
+        step("Verify drain-first linker intake links earlier units while later units remain in upstream stages")
+        ca_stage_trace = []
+        val cfg = AsyncBuildConfigV1(
+            fiber_mode: ASYNC_FIBER_MODE_DEFAULT,
+            requested_fibers_per_process: 2,
+            host_workers: 2, io_concurrency: 2, mem_budget: 4096,
+            max_byte_tokens: 2048, max_inflight: 2,
+            target_os: "linux", allow_external_worker_split: false)
+        val units = [
+            _ca_unit("u_first", 1024, "scc0", []),
+            _ca_unit("u_second", 1024, "scc1", []),
+            _ca_unit("u_third", 1024, "scc2", [])
+        ]
+        val out = async_pipeline_execute_v1(cfg, units, -1, _ca_stage_exec)
+        expect(out.ok).to_equal(true)
+        expect(out.linker_mode).to_equal(ASYNC_LINKER_INTERNAL_ELF)
+        expect(out.link_ready_count).to_equal(3)
+        expect(out.linked_count).to_equal(3)
+        var first_linked_idx: i64 = -1
+        var third_codegen_idx: i64 = -1
+        for idx in 0..ca_stage_trace.len():
+            if ca_stage_trace[idx] == "u_first:link_ready" and first_linked_idx < 0:
+                first_linked_idx = idx
+            if ca_stage_trace[idx] == "u_third:codegen" and third_codegen_idx < 0:
+                third_codegen_idx = idx
+        expect(first_linked_idx).to_be_greater_than(-1)
+        expect(third_codegen_idx).to_be_greater_than(first_linked_idx)
+
+    # @req REQ-CA-004
+    it "commits parent-authoritative ledger entries deterministically independent of completion order":
+        step("Run units submitted out of alphabetical order and verify deterministic unit_id commit sorting")
+        ca_stage_trace = []
+        val cfg = async_build_config_default_v1("windows")
+        val units = [
+            _ca_unit("z_mod", 1024, "scc0", []),
+            _ca_unit("a_mod", 1024, "scc0", ["z_mod"]),
+            _ca_unit("m_mod", 1024, "scc0", [])
+        ]
+        val out = async_pipeline_execute_v1(cfg, units, -1, _ca_stage_exec)
+        expect(out.ok).to_equal(true)
+        expect(out.linker_mode).to_equal(ASYNC_LINKER_INTERNAL_COFF)
+        expect(out.commits.len()).to_equal(3)
+        expect(out.commits[0].unit_id).to_equal("a_mod")
+        expect(out.commits[0].commit_order).to_equal(0)
+        expect(out.commits[1].unit_id).to_equal("m_mod")
+        expect(out.commits[1].commit_order).to_equal(1)
+        expect(out.commits[2].unit_id).to_equal("z_mod")
+        expect(out.commits[2].commit_order).to_equal(2)
+
+    # @req REQ-CA-005
+    it "releases 100% of byte tokens, memory, and stage handles on mid-flight cancellation":
+        step("Cancel after 3 admitted steps and confirm complete resource cleanup")
+        ca_stage_trace = []
+        val cfg = async_build_config_default_v1("windows")
+        val units = [
+            _ca_unit("c1", 2048, "scc0", []),
+            _ca_unit("c2", 2048, "scc0", [])
+        ]
+        val out = async_pipeline_execute_v1(cfg, units, 3, _ca_stage_exec)
+        expect(out.ok).to_equal(false)
+        expect(out.cancelled).to_equal(true)
+        expect(out.exit_code).to_equal(130)
+        expect(out.pipeline.used_total_tokens).to_equal(0)
+        expect(out.pipeline.sched.reserved).to_equal(0)
+        expect(out.cleaned_tokens).to_be_greater_than(0)
+        expect(out.cleaned_mem_bytes).to_be_greater_than(0)
+        expect(out.cleaned_handles_count).to_be_greater_than(0)
+        expect(out.unit_states[0].state).to_equal(ASYNC_UNIT_STATE_CANCELLED)
+        expect(out.unit_states[1].state).to_equal(ASYNC_UNIT_STATE_CANCELLED)
+
+    # @req REQ-CA-006
+    it "emits SDN receipt by default with schema, fiber config, linker mode, and commit table":
+        step("Inspect emitted SDN receipt fields for both Windows COFF and Linux ELF")
+        ca_stage_trace = []
+        val cfg = async_build_config_default_v1("windows")
+        val units = [_ca_unit("app_main", 1024, "scc0", [])]
+        val out = async_pipeline_execute_v1(cfg, units, -1, _ca_stage_exec)
+        expect(out.ok).to_equal(true)
+        expect(out.receipt_sdn).to_contain("schema: \"simple-carbon-async-pipeline-receipt/v1\"")
+        expect(out.receipt_sdn).to_contain("fiber_mode: \"default\"")
+        expect(out.receipt_sdn).to_contain("resolved_fibers_per_process: 2")
+        expect(out.receipt_sdn).to_contain("unit_subprocess_spawns: 0")
+        expect(out.receipt_sdn).to_contain("linker_mode: \"internal:coff\"")
+        expect(out.receipt_sdn).to_contain("commits |unit_id, source_digest, object_digest, object_bytes, commit_order, unit_subprocess_spawns|")
+        expect(async_linker_mode_for_os_v1("linux")).to_equal(ASYNC_LINKER_INTERNAL_ELF)
+
+    # @req REQ-CA-007
+    it "executes 1 source file -> .o in a single process/fiber with 0 subprocess spawns across all default modes":
+        step("Verify default, explicit, and auto single-file source -> .o runs execute with unit_subprocess_spawns == 0")
+        ca_stage_trace = []
+        val unit = [_ca_unit("single_unit", 1536, "scc0", [])]
+        val out_def = async_pipeline_execute_v1(async_build_config_default_v1("windows"), unit, -1, _ca_stage_exec)
+        expect(out_def.ok).to_equal(true)
+        expect(out_def.unit_subprocess_spawns).to_equal(0)
+        expect(out_def.commits[0].unit_subprocess_spawns).to_equal(0)
+
+        val cfg_auto = AsyncBuildConfigV1(
+            fiber_mode: ASYNC_FIBER_MODE_AUTO,
+            requested_fibers_per_process: 0,
+            host_workers: 4, io_concurrency: 4, mem_budget: 65536,
+            max_byte_tokens: 16384, max_inflight: 4,
+            target_os: "linux", allow_external_worker_split: false)
+        val out_auto = async_pipeline_execute_v1(cfg_auto, unit, -1, _ca_stage_exec)
+        expect(out_auto.ok).to_equal(true)
+        expect(out_auto.unit_subprocess_spawns).to_equal(0)
+
+        val cfg_split = AsyncBuildConfigV1(
+            fiber_mode: ASYNC_FIBER_MODE_DEFAULT,
+            requested_fibers_per_process: 2,
+            host_workers: 4, io_concurrency: 4, mem_budget: 65536,
+            max_byte_tokens: 16384, max_inflight: 4,
+            target_os: "linux", allow_external_worker_split: true)
+        val out_split = async_pipeline_execute_v1(cfg_split, unit, -1, _ca_stage_exec)
+        expect(out_split.ok).to_equal(false)
+        expect(out_split.error).to_contain("forbids external worker subprocess splitting")

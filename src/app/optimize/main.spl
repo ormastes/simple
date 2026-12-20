@@ -1,0 +1,150 @@
+# Simple CLI - optimize command
+# General-purpose optimizer: MIR passes, DB query patterns, and general optimizations.
+
+use std.cli.cli_util.{get_cli_args}
+use std.io.{file_exists}
+use app.optimize.analyze.{optimize_analyze, optimize_db_analyze, optimize_full_analyze}
+use app.optimize.compare.{optimize_compare}
+use app.optimize.apply.{optimize_apply}
+use app.optimize.profile_layout_cli.{profile_layout_write_manifest_file, profile_layout_write_artifact_file}
+use app.optimize.collection_plan_cli.{collection_plan_explain_file}
+use app.optimize.collection_typed_plan_cli.{collection_typed_plan_explain_file}
+use app.optimize.optimize_args.{
+    OptimizeArgs, print_optimize_help, parse_flag_value, has_flag,
+    has_named_option, split_passes, parse_optimize_args
+}
+
+export OptimizeArgs, parse_optimize_args, print_optimize_help
+
+fn run_profile_layout_command(opt_args: OptimizeArgs) -> i64:
+    if opt_args.profile_path == "":
+        print "Error: --layout-plan requires --profile=PATH"
+        return 1
+    if opt_args.manifest_path == "":
+        print "Error: --layout-plan requires --manifest=PATH"
+        return 1
+    if opt_args.out_path == "":
+        print "Error: --layout-plan requires --out=PATH"
+        return 1
+    if not file_exists(opt_args.profile_path):
+        print "Error: profile not found: {opt_args.profile_path}"
+        return 1
+    if not file_exists(opt_args.manifest_path):
+        print "Error: manifest not found: {opt_args.manifest_path}"
+        return 1
+
+    val result = profile_layout_write_manifest_file(
+        opt_args.manifest_path,
+        opt_args.profile_path,
+        opt_args.out_path,
+        4096,
+        8192,
+        500,
+        2
+    )
+    if result.status != "ok":
+        print "Error: layout plan failed: {result.diagnostics.join(\",\")}"
+        return 1
+    print "Wrote layout manifest: {opt_args.out_path}"
+    if opt_args.order_out_path != "":
+        val order_result = profile_layout_write_artifact_file(
+            opt_args.manifest_path,
+            opt_args.profile_path,
+            opt_args.order_out_path,
+            "native-symbol-order",
+            4096,
+            8192,
+            500,
+            2
+        )
+        if order_result.status != "ok":
+            print "Error: symbol order failed: {order_result.diagnostics.join(\",\")}"
+            return 1
+        print "Wrote native symbol order: {opt_args.order_out_path}"
+    if opt_args.c_section_map_out_path != "":
+        val c_result = profile_layout_write_artifact_file(
+            opt_args.manifest_path,
+            opt_args.profile_path,
+            opt_args.c_section_map_out_path,
+            "simple-c-section-map",
+            4096,
+            8192,
+            500,
+            2
+        )
+        if c_result.status != "ok":
+            print "Error: C section map failed: {c_result.diagnostics.join(\",\")}"
+            return 1
+        print "Wrote C section map: {opt_args.c_section_map_out_path}"
+    0
+
+fn run_optimize_command(opt_args: OptimizeArgs) -> i64:
+    if not file_exists(opt_args.file_path):
+        print "Error: file not found: {opt_args.file_path}"
+        return 1
+
+    var exit_code = 0
+
+    if opt_args.collection_option_error != "":
+        print "error: {opt_args.collection_option_error}"
+        return 1
+    val typed_collection = (opt_args.do_typed_collection_plan or
+        opt_args.collection_memory_budget != "" or opt_args.native_target != "")
+    if typed_collection and not opt_args.do_explain_collection_plan:
+        print "Error: collection policy, budget, and target require --explain-collection-plan"
+        return 1
+
+    if opt_args.do_explain_collection_plan:
+        if typed_collection:
+            if opt_args.profile_path != "" or opt_args.collection_workload != "" or opt_args.collection_target != "":
+                print "error: typed MIR explanation does not yet admit runtime collection profile options"
+                return 1
+            val policy = if opt_args.collection_policy == "": "moderate" else: opt_args.collection_policy
+            val explanation = collection_typed_plan_explain_file(
+                opt_args.file_path, policy, opt_args.collection_memory_budget,
+                opt_args.native_target, opt_args.level, opt_args.collection_site)
+            print explanation
+            return if explanation.starts_with("error:"): 1 else: 0
+        val explanation = collection_plan_explain_file(
+            opt_args.file_path, opt_args.profile_path,
+            opt_args.collection_workload, opt_args.collection_target,
+            opt_args.collection_site
+        )
+        print explanation
+        exit_code = if explanation.starts_with("error:"): 1 else: 0
+    elif opt_args.do_layout_plan:
+        exit_code = run_profile_layout_command(opt_args)
+    elif opt_args.do_compare:
+        exit_code = optimize_compare(opt_args.file_path)
+    elif opt_args.do_apply:
+        exit_code = optimize_apply(opt_args.file_path, opt_args.passes, opt_args.level)
+    elif opt_args.do_db_analyze:
+        exit_code = optimize_db_analyze(opt_args.file_path, opt_args.verbose)
+    elif opt_args.do_full:
+        exit_code = optimize_full_analyze(opt_args.file_path, opt_args.level, opt_args.verbose)
+    else:
+        exit_code = optimize_analyze(opt_args.file_path, opt_args.level, opt_args.verbose)
+
+    exit_code
+
+fn main() -> i64:
+    val args = get_cli_args()
+
+    if args.len() == 0:
+        print_optimize_help()
+        return 0
+
+    # Check for help flag anywhere in args
+    var hi = 0
+    while hi < args.len():
+        if args[hi] == "-h" or args[hi] == "--help":
+            print_optimize_help()
+            return 0
+        hi = hi + 1
+
+    val opt_args = parse_optimize_args(args)
+    if opt_args.file_path != "":
+        return run_optimize_command(opt_args)
+    else:
+        print_optimize_help()
+        return 1

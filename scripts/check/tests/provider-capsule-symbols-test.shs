@@ -1,0 +1,65 @@
+#!/bin/sh
+# Exercise Linux ELF export policy independently of full capsule production.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$root/scripts/check/lib/provider-capsule-symbols.shs"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+cc=${CC:-clang}
+nm=${NM:-nm}
+
+cat >runtime.c <<'C'
+int rt_needed(void) { return 42; }
+int rt_private(void) { return 7; }
+C
+cat >provider.c <<'C'
+extern int rt_needed(void);
+int query(void) { return rt_needed(); }
+C
+cat >host.c <<'C'
+#include <dlfcn.h>
+int main(void) {
+    void *module = dlopen("./provider.so", RTLD_NOW | RTLD_LOCAL);
+    if (!module) return 1;
+    int (*query)(void) = (int (*)(void))dlsym(module, "query");
+    return query && query() == 42 ? 0 : 2;
+}
+C
+"$cc" -ffunction-sections -c runtime.c -o runtime.o
+"${AR:-ar}" rcs runtime.a runtime.o
+"$cc" -fPIC -shared provider.c -o provider.so
+provider_capsule_symbols "$nm" archive runtime.a runtime-symbols.txt
+provider_capsule_symbols "$nm" imports provider.so imports.txt
+LC_ALL=C comm -12 runtime-symbols.txt imports.txt >required-runtime.txt
+printf '%s\n' rt_needed >expected.txt
+cmp expected.txt required-runtime.txt
+link_host() {
+    "$cc" host.c -Wl,--undefined=rt_needed "$@" runtime.a -Wl,--gc-sections -Wl,-z,defs -ldl -o host
+}
+link_host -Wl,--export-dynamic-symbol=rt_needed
+provider_capsule_check_host_exports "$work" "$nm"
+./host
+
+link_host -Wl,--export-dynamic-symbol=rt_needed -Wl,--export-dynamic-symbol=rt_private
+if provider_capsule_check_host_exports "$work" "$nm"; then
+    echo 'FAIL unrelated runtime export accepted' >&2
+    exit 1
+fi
+grep -Fxq rt_private host-runtime-exports.txt
+link_host
+if provider_capsule_check_host_exports "$work" "$nm"; then
+    echo 'FAIL missing runtime export accepted' >&2
+    exit 1
+fi
+test ! -s host-runtime-exports.txt
+
+partial_nm() {
+    printf '%s\n' '00000000 T rt_needed'
+    return 9
+}
+if provider_capsule_symbols partial_nm exports host partial.txt; then
+    echo 'FAIL partial symbol scan accepted' >&2
+    exit 1
+fi
+echo 'PASS provider capsule ELF fixture, missing/extra export and partial scan controls'

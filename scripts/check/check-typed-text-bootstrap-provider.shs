@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+owner="$root/src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl"
+provider_dir=${1:-}
+
+error() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+[ -n "$provider_dir" ] || fail "usage: $0 <admitted-provider-directory>"
+[ -d "$provider_dir" ] || error "provider directory is missing: $provider_dir"
+command -v nm >/dev/null 2>&1 || error "nm is unavailable"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/typed-text-provider.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+# The lowering owner delegates tagged discriminants to the canonical value
+# accessor. Include its actual ABI dependency alongside any direct externs.
+access="$root/src/compiler/00.common/value_access.spl"
+grep -F 'compiler_value_discriminant<T>(value)' "$owner" >/dev/null ||
+    error "typed-text value accessor binding absent"
+grep -F 'rt_enum_discriminant(value)' "$access" >/dev/null ||
+    error "value accessor implementation absent"
+sed -n 's/^[[:space:]]*extern fn \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p' "$owner" >"$tmp/direct" ||
+    error "cannot read compiler owner"
+sed -n 's/^[[:space:]]*extern fn \(rt_enum_discriminant\)<.*/\1/p' "$access" >"$tmp/access" ||
+    error "cannot read value accessor"
+[ -s "$tmp/access" ] || error "missing discriminant extern"
+LC_ALL=C sort -u "$tmp/direct" "$tmp/access" >"$tmp/required" || error "cannot sort required symbols"
+[ -s "$tmp/required" ] || error "no required symbols"
+find "$provider_dir" -maxdepth 2 -type f \( -name '*.a' -o -name '*.rlib' \) -print >"$tmp/archives" ||
+    error "provider enumeration failed"
+archives=0
+: > "$tmp/defined.unsorted"
+while IFS= read -r archive; do
+    nm -g --defined-only "$archive" >"$tmp/symbols" || error "cannot inspect $archive"
+    awk 'NF >= 2 && $NF !~ /:$/ { sub(/^_/, "", $NF); print $NF }' "$tmp/symbols" >>"$tmp/defined.unsorted" ||
+        error "cannot extract symbols from $archive"
+    archives=$((archives + 1))
+done <"$tmp/archives"
+[ "$archives" -gt 0 ] || error "no provider archives"
+[ -s "$tmp/defined.unsorted" ] || error "no provider definitions"
+LC_ALL=C sort -u "$tmp/defined.unsorted" > "$tmp/defined"
+LC_ALL=C comm -23 "$tmp/required" "$tmp/defined" > "$tmp/missing"
+[ ! -s "$tmp/missing" ] || {
+    sed 's/^/missing: /' "$tmp/missing" >&2
+    fail "typed-text compiler externs exceed admitted provider ABI"
+}
+
+! grep -Fq 'extern fn rt_text_eq_any' "$owner" ||
+    fail "unadmitted rt_text_eq_any dependency returned"
+! grep -Fq 'extern fn rt_text_cmp_any' "$owner" ||
+    fail "LLVM-registering comparator dependency returned"
+grep -Fq 'builtin_method_tag == BUILTIN_METHOD_STR_STRIP' "$owner" ||
+    fail "scalar strip tag lowering is absent"
+grep -Fq 'builtin_method_tag == BUILTIN_METHOD_STR_LINES' "$owner" ||
+    fail "scalar lines tag lowering is absent"
+
+count=$(awk 'END { print NR }' "$tmp/required") || error "cannot count symbols"
+echo "PASS: admitted provider owns all $count typed-text compiler externs, files=$archives checked"

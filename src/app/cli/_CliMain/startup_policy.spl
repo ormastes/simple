@@ -1,0 +1,167 @@
+# Lightweight CLI startup fast-path and dispatch fall-through policy helpers.
+# Kept free of full subcommand imports so startup/dispatch unit specs and
+# early CLI dispatch avoid pulling the entire app/OS module graph.
+use app.io.cli_ops.{cli_file_exists}
+
+# Workaround: native codegen string == is broken (length-only comparison)
+fn str_eq(a: text, b: text) -> bool:
+    a.len() == b.len() and a.starts_with(b)
+
+val CLI_STATIC_FAST_PATH_NONE: i32 = 0
+val CLI_STATIC_FAST_PATH_HELP: i32 = 1
+val CLI_STATIC_FAST_PATH_VERSION: i32 = 2
+
+fn cli_static_fast_path_kind(args: [text], phase7_child_apk_required: bool) -> i32:
+    if phase7_child_apk_required or args.len() != 1:
+        return CLI_STATIC_FAST_PATH_NONE
+    if str_eq(args[0], "-h") or str_eq(args[0], "--help"):
+        return CLI_STATIC_FAST_PATH_HELP
+    if str_eq(args[0], "-v") or str_eq(args[0], "--version"):
+        return CLI_STATIC_FAST_PATH_VERSION
+    CLI_STATIC_FAST_PATH_NONE
+
+# CLI_USAGE_ERROR_EXIT_CODE is the exit code for an unknown-token dispatch
+# fall-through: `first` matched no known subcommand and does not resolve as
+# an existing file to run. Distinct from the code a real-but-failing file
+# execution returns (that path returns cli_run_file's own exit code).
+val CLI_USAGE_ERROR_EXIT_CODE: i64 = 2
+
+fn cli_dispatch_fallthrough_exit_code(token: text) -> i64:
+    """Exit code for the dispatch fall-through path given `token`.
+
+    Only meaningful when `token` has already been ruled out as a known
+    subcommand name (the caller's elif chain does that). Returns
+    CLI_USAGE_ERROR_EXIT_CODE (2) when `token` also does not resolve to an
+    existing file (pure usage error: unknown/misspelled/unimplemented
+    subcommand). Returns -1 when `token` IS an existing file, signalling the
+    caller should run the file and use its own exit code instead — this
+    function is never authoritative for that case. In `main()`, the -1
+    sentinel is unreachable as a process exit code: the caller's
+    `elif cli_file_exists(first):` branch runs `cli_run_file` and returns
+    BEFORE this function is ever called, so the `else` branch that calls
+    `cli_dispatch_fallthrough_exit_code` only fires when `cli_file_exists`
+    is already known false, and this function always returns
+    CLI_USAGE_ERROR_EXIT_CODE (2) in that path.
+
+    See doc/08_tracking/bug/cli_unknown_subcommand_exits_zero_fail_open_2026-08-07.md
+    """
+    if cli_file_exists(token):
+        -1
+    else:
+        CLI_USAGE_ERROR_EXIT_CODE
+
+fn cli_internal_flag_action(arg: text) -> text:
+    if (str_eq(arg, "--max-recursion-depth") or str_eq(arg, "--timeout") or
+            str_eq(arg, "--execution-limit") or str_eq(arg, "--interpreter-mode") or
+            str_eq(arg, "--run-config") or str_eq(arg, "--jit-threshold") or
+            str_eq(arg, "--mem-infra")):
+        return "skip_next"
+    if (arg.starts_with("--gc") or str_eq(arg, "--notui") or str_eq(arg, "--lang") or
+            str_eq(arg, "--stack-overflow-detection") or str_eq(arg, "--no-stack-overflow-detection") or
+            str_eq(arg, "--interpret") or str_eq(arg, "--interpret-optimized") or
+            str_eq(arg, "--no-jit") or str_eq(arg, "--fixed-be") or
+            str_eq(arg, "--mem-infra-strict") or str_eq(arg, "--allow-deprecated")):
+        return "drop"
+    if (arg.starts_with("--lang=") or arg.starts_with("--max-recursion-depth=") or
+            arg.starts_with("--timeout=") or arg.starts_with("--execution-limit=") or
+            arg.starts_with("--interpreter-mode") or arg.starts_with("--run-config") or
+            arg.starts_with("--jit-threshold=") or arg.starts_with("--fixed-be=") or
+            arg.starts_with("--mem-infra=")):
+        return "drop"
+    "keep"
+
+fn cli_test_child_args(args: [text]) -> [text]:
+    """Argv for the `test` provider: `args` filtered like the global internal
+    flags, except `--timeout N` / `--timeout=N` are forwarded to the runner
+    (it owns its own wall-clock budget, default 900 s). Drops the leading
+    `test` command token. See
+    doc/08_tracking/bug/test_cli_drops_timeout_forward_2026-12-17.md"""
+    var result: [text] = []
+    var skip_next = false
+    var seen_command = false
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if skip_next:
+            skip_next = false
+        elif str_eq(arg, "--timeout"):
+            result.push(arg)
+            if i + 1 < args.len():
+                result.push(args[i + 1])
+                i = i + 1
+        elif arg.starts_with("--timeout="):
+            result.push(arg)
+        else:
+            val action = cli_internal_flag_action(arg)
+            if str_eq(action, "skip_next"):
+                skip_next = true
+            elif str_eq(action, "keep"):
+                if not seen_command and str_eq(arg, "test"):
+                    seen_command = true
+                else:
+                    result.push(arg)
+        i = i + 1
+    result
+
+fn _parse_nonnegative_timeout(value: text, default_value: i64) -> i64:
+    val trimmed = value.trim()
+    if trimmed.len() == 0:
+        return default_value
+    for ch in trimmed:
+        if ch < "0" or ch > "9":
+            return default_value
+    val parsed = trimmed.to_int() ?? default_value
+    if parsed < 0:
+        return default_value
+    parsed
+
+# reason: CLI startup policy helper; takes raw argv text list, timeout seconds, and interpreter mode flag
+@allow(primitive_api)
+pub fn cli_outer_timeout_secs_for_args(args: [text], global_timeout_secs: i64, force_interpreter: bool) -> i64:
+    """Resolve outer fault-detection timeout for `bin/simple`.
+
+    In compiled mode when the subcommand is `test`, `simple_test_runner` owns
+    its own `--timeout` budget; only a `--timeout` placed BEFORE `test` acts
+    as an outer `bin/simple` fault watchdog. Under `force_interpreter` or any
+    non-`test` subcommand, preserve `global_timeout_secs`.
+    """
+    if force_interpreter:
+        return global_timeout_secs
+    var pre_subcommand_timeout: i64 = 0
+    var subcommand = ""
+    var i = 0
+    var done = false
+    while i < args.len() and not done:
+        val arg = args[i]
+        if str_eq(arg, "--timeout"):
+            if i + 1 < args.len():
+                pre_subcommand_timeout = _parse_nonnegative_timeout(args[i + 1], pre_subcommand_timeout)
+                i = i + 2
+            else:
+                i = i + 1
+        elif arg.starts_with("--timeout="):
+            pre_subcommand_timeout = _parse_nonnegative_timeout(arg.substring(10), pre_subcommand_timeout)
+            i = i + 1
+        elif (str_eq(cli_internal_flag_action(arg), "skip_next") or
+                str_eq(arg, "--lang") or str_eq(arg, "--backend") or str_eq(arg, "--mode")):
+            if i + 1 < args.len():
+                i = i + 2
+            else:
+                i = i + 1
+        elif str_eq(arg, "--"):
+            done = true
+        elif not arg.starts_with("-"):
+            subcommand = arg
+            done = true
+        else:
+            i = i + 1
+    if str_eq(subcommand, "test"):
+        return pre_subcommand_timeout
+    global_timeout_secs
+
+export str_eq,
+    CLI_STATIC_FAST_PATH_NONE, CLI_STATIC_FAST_PATH_HELP, CLI_STATIC_FAST_PATH_VERSION,
+    cli_static_fast_path_kind,
+    CLI_USAGE_ERROR_EXIT_CODE, cli_dispatch_fallthrough_exit_code,
+    cli_internal_flag_action, cli_test_child_args,
+    cli_outer_timeout_secs_for_args

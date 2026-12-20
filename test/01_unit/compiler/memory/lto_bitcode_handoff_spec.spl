@@ -1,0 +1,195 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-MEM-014
+# @cover src/compiler/80.driver/driver_build/lto_bitcode_handoff_v1.spl 80%
+"""
+# LTO bitcode handoff, MIR retirement gate, and bounded concurrency
+
+**Category:** Compiler / driver
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+
+## Purpose and Audience
+
+Verifies fail-closed rejection when producer MIR is still live or unretired,
+ThinLTO bounded backend concurrency within total memory budget, Full LTO single-job
+clamping, deterministic `OBJ_INPUT_BITCODE` descriptor ordering, and canonical
+SDN handoff receipt emission.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    batch_memory_counters_empty_v1,
+    batch_memory_record_module_live_v1,
+    batch_memory_record_module_retired_v1}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_BITCODE, OBJ_BACKING_PINNED_FILE_RANGE, OBJ_BACKING_SPOOL_FILE}
+use compiler.driver.driver_build.lto_bitcode_handoff_v1.{
+    LTO_MODE_NONE, LTO_MODE_THIN, LTO_MODE_FULL,
+    LtoBudgetPolicyV1, LtoBitcodeUnitV1,
+    lto_budget_policy_default_v1, lto_handoff_session_new_v1,
+    lto_handoff_admit_unit_v1, lto_handoff_compute_plan_v1,
+    lto_handoff_to_handoff_descriptors_v1, lto_handoff_receipt_sdn_v1}
+
+fn _make_unit(name: text, pos: i64, path: text, bc_bytes: i64, sum_bytes: i64,
+        retired: bool, cache_hit: bool) -> LtoBitcodeUnitV1:
+    LtoBitcodeUnitV1(
+        module_name: name,
+        logical_position: pos,
+        bitcode_path: path,
+        bitcode_bytes: bc_bytes,
+        summary_bytes: sum_bytes,
+        content_digest: "sha256-" + name,
+        producer_mir_retired: retired,
+        is_cache_hit: cache_hit
+    )
+
+describe "LTO bitcode handoff fail-closed MIR retirement gate":
+    it "rejects bitcode admission while live_mir_modules > 0 or producer_mir_retired is false":
+        # @req REQ-MEM-014
+        val policy = lto_budget_policy_default_v1(LTO_MODE_THIN, 4294967296)
+        var session = lto_handoff_session_new_v1(policy)
+
+        step("reject unit while BatchMemoryCountersV1 still has live MIR modules")
+        var counters = batch_memory_counters_empty_v1()
+        counters = batch_memory_record_module_live_v1(counters, 65536, true)
+        val u_live = _make_unit("mod_a", 0, "build/bc/mod_a.bc", 4096, 512, true, false)
+        val r_live = lto_handoff_admit_unit_v1(session, u_live, counters)
+        expect(r_live.ok).to_be(false)
+        expect(r_live.error).to_equal("producer-mir-not-retired")
+        expect(r_live.session.rejected_unretired_producers).to_equal(1)
+        expect(r_live.session.producer_retire_verified).to_be(false)
+        expect(r_live.session.units.len()).to_equal(0)
+
+        step("reject unit when counters are zero but unit.producer_mir_retired is false")
+        counters = batch_memory_record_module_retired_v1(counters, 65536, true)
+        expect(counters.live_mir_modules).to_equal(0)
+        val u_unretired = _make_unit("mod_a", 0, "build/bc/mod_a.bc", 4096, 512, false, false)
+        val r_unretired = lto_handoff_admit_unit_v1(r_live.session, u_unretired, counters)
+        expect(r_unretired.ok).to_be(false)
+        expect(r_unretired.error).to_equal("producer-mir-not-retired")
+        expect(r_unretired.session.rejected_unretired_producers).to_equal(2)
+        expect(r_unretired.session.producer_retire_verified).to_be(false)
+
+        step("reject empty path or non-positive bitcode bytes fail-closed")
+        val u_bad_path = _make_unit("mod_bad", 0, "", 4096, 512, true, false)
+        val r_bad_path = lto_handoff_admit_unit_v1(r_unretired.session, u_bad_path, counters)
+        expect(r_bad_path.ok).to_be(false)
+        expect(r_bad_path.error).to_equal("invalid-bitcode-unit")
+
+        val u_bad_size = _make_unit("mod_zero", 0, "build/bc/zero.bc", 0, 128, true, false)
+        val r_bad_size = lto_handoff_admit_unit_v1(r_unretired.session, u_bad_size, counters)
+        expect(r_bad_size.ok).to_be(false)
+        expect(r_bad_size.error).to_equal("invalid-bitcode-unit")
+
+        step("admit valid unit once producer MIR is retired")
+        val r_ok = lto_handoff_admit_unit_v1(r_unretired.session, u_live, counters)
+        expect(r_ok.ok).to_be(true)
+        expect(r_ok.error).to_equal("")
+        expect(r_ok.session.producer_retire_verified).to_be(true)
+        expect(r_ok.session.units.len()).to_equal(1)
+        expect(r_ok.session.total_bitcode_bytes).to_equal(4096)
+        expect(r_ok.session.total_summary_bytes).to_equal(512)
+
+describe "LTO bounded concurrency and mode clamping":
+    it "bounds ThinLTO concurrency within total_mem_budget_bytes and fails when budget exhausted":
+        # @req REQ-MEM-014
+        # total=4GiB, cache=1GiB, avail_before_sum=3GiB, per_job=512MiB => raw 6 jobs, clamped by 4 units => 4 jobs
+        val total_budget: i64 = 4294967296
+        val policy = lto_budget_policy_default_v1(LTO_MODE_THIN, total_budget)
+        expect(policy.backend_cache_budget_bytes).to_equal(1073741824)
+        expect(policy.per_backend_job_bytes).to_equal(536870912)
+        expect(policy.max_parallel_jobs).to_equal(8)
+        expect(policy.require_mir_retired_before_lto).to_be(true)
+
+        val counters = batch_memory_counters_empty_v1()
+        var session = lto_handoff_session_new_v1(policy)
+        session = lto_handoff_admit_unit_v1(session, _make_unit("u0", 0, "bc/u0.bc", 1024, 1024, true, false), counters).session
+        session = lto_handoff_admit_unit_v1(session, _make_unit("u1", 1, "bc/u1.bc", 1024, 1024, true, true), counters).session
+        session = lto_handoff_admit_unit_v1(session, _make_unit("u2", 2, "bc/u2.bc", 1024, 1024, true, false), counters).session
+        session = lto_handoff_admit_unit_v1(session, _make_unit("u3", 3, "bc/u3.bc", 1024, 1024, true, false), counters).session
+
+        val plan = lto_handoff_compute_plan_v1(session)
+        expect(plan.ok).to_be(true)
+        expect(plan.recommended_jobs).to_equal(4)
+        expect(plan.session.admitted_backend_jobs).to_equal(4)
+        expect(plan.estimated_peak_bytes).to_be_less_than(total_budget + 1)
+        expect(plan.estimated_peak_bytes).to_equal(4096 + 1073741824 + 4 * 536870912)
+
+        step("fail closed with lto-budget-exhausted when avail < per_backend_job_bytes")
+        val tight_policy = LtoBudgetPolicyV1(
+            mode: LTO_MODE_THIN,
+            total_mem_budget_bytes: 500000000,
+            per_backend_job_bytes: 536870912,
+            backend_cache_budget_bytes: 100000000,
+            max_parallel_jobs: 4,
+            require_mir_retired_before_lto: true
+        )
+        val tight_session = lto_handoff_session_new_v1(tight_policy)
+        val tight_plan = lto_handoff_compute_plan_v1(tight_session)
+        expect(tight_plan.ok).to_be(false)
+        expect(tight_plan.error).to_equal("lto-budget-exhausted")
+        expect(tight_plan.recommended_jobs).to_equal(0)
+
+    it "clamps Full LTO recommended_jobs to 1 and LTO_MODE_NONE to 0":
+        # @req REQ-MEM-014
+        val counters = batch_memory_counters_empty_v1()
+        val full_policy = lto_budget_policy_default_v1(LTO_MODE_FULL, 8589934592)
+        expect(full_policy.max_parallel_jobs).to_equal(1)
+
+        var full_session = lto_handoff_session_new_v1(full_policy)
+        full_session = lto_handoff_admit_unit_v1(full_session, _make_unit("a", 0, "bc/a.bc", 2048, 256, true, false), counters).session
+        full_session = lto_handoff_admit_unit_v1(full_session, _make_unit("b", 1, "bc/b.bc", 2048, 256, true, false), counters).session
+        val full_plan = lto_handoff_compute_plan_v1(full_session)
+        expect(full_plan.ok).to_be(true)
+        expect(full_plan.recommended_jobs).to_equal(1)
+        expect(full_plan.estimated_peak_bytes).to_be_less_than(full_policy.total_mem_budget_bytes + 1)
+
+        val none_policy = lto_budget_policy_default_v1(LTO_MODE_NONE, 1073741824)
+        val none_session = lto_handoff_session_new_v1(none_policy)
+        val none_plan = lto_handoff_compute_plan_v1(none_session)
+        expect(none_plan.ok).to_be(true)
+        expect(none_plan.recommended_jobs).to_equal(0)
+
+describe "Deterministic OBJ_INPUT_BITCODE descriptors and SDN receipt":
+    it "emits descriptors sorted by logical_position and generates canonical SDN receipt":
+        # @req REQ-MEM-014
+        val counters = batch_memory_counters_empty_v1()
+        val policy = lto_budget_policy_default_v1(LTO_MODE_THIN, 4294967296)
+        var session = lto_handoff_session_new_v1(policy)
+
+        step("admit units out of logical_position order: 2, 0, 1")
+        session = lto_handoff_admit_unit_v1(session, _make_unit("mod_c", 2, "bc/mod_c.bc", 3072, 300, true, false), counters).session
+        session = lto_handoff_admit_unit_v1(session, _make_unit("mod_a", 0, "bc/mod_a.bc", 1024, 100, true, true), counters).session
+        session = lto_handoff_admit_unit_v1(session, _make_unit("mod_b", 1, "bc/mod_b.bc", 2048, 200, true, false), counters).session
+
+        val descs = lto_handoff_to_handoff_descriptors_v1(session, "x86_64-linux")
+        expect(descs.len()).to_equal(3)
+
+        expect(descs[0].logical_position).to_equal(0)
+        expect(descs[0].logical_name).to_equal("mod_a")
+        expect(descs[0].kind).to_equal(OBJ_INPUT_BITCODE)
+        expect(descs[0].backing_kind).to_equal(OBJ_BACKING_PINNED_FILE_RANGE)
+        expect(descs[0].range_length).to_equal(1024)
+        expect(descs[0].target_abi).to_equal("x86_64-linux")
+
+        expect(descs[1].logical_position).to_equal(1)
+        expect(descs[1].logical_name).to_equal("mod_b")
+        expect(descs[1].kind).to_equal(OBJ_INPUT_BITCODE)
+        expect(descs[1].backing_kind).to_equal(OBJ_BACKING_SPOOL_FILE)
+        expect(descs[1].range_length).to_equal(2048)
+
+        expect(descs[2].logical_position).to_equal(2)
+        expect(descs[2].logical_name).to_equal("mod_c")
+        expect(descs[2].kind).to_equal(OBJ_INPUT_BITCODE)
+        expect(descs[2].backing_kind).to_equal(OBJ_BACKING_SPOOL_FILE)
+        expect(descs[2].range_length).to_equal(3072)
+
+        step("verify canonical SDN receipt")
+        val plan = lto_handoff_compute_plan_v1(session)
+        val sdn = lto_handoff_receipt_sdn_v1(plan.session, plan)
+        expect(sdn).to_start_with("lto_handoff_receipt:")
+        expect(sdn).to_contain("mode: 1")
+        expect(sdn).to_contain("units: 3")
+        expect(sdn).to_contain("total_bitcode_bytes: 6144")
+        expect(sdn).to_contain("total_summary_bytes: 600")
+        expect(sdn).to_contain("recommended_jobs: 3")
+        expect(sdn).to_contain("producer_retire_verified: true")

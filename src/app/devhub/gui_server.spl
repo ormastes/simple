@@ -1,0 +1,142 @@
+# DevHub loopback GUI host and Electron/browser launcher.
+
+use app.devhub.gui.{devhub_gui_html, devhub_gui_status_json}
+use app.io.mod.{file_exists, process_spawn_async, process_spawn_async_env}
+use app.ui.electron.app_launcher.{resolve_workspace_electron_app_launch,
+    electron_app_launch_args}
+use std.io.tcp.{TcpListener, TcpStream}
+use std.io_runtime.{platform_name}
+use std.nogc_sync_mut.desktop.shell_open.{open_url_command_for_platform}
+
+fn _devhub_gui_open(host: text, port: i64, shell: text) -> bool:
+    val url = "http://{host}:{port}/"
+    if shell == "electron":
+        val launch = resolve_workspace_electron_app_launch()
+        if not launch.ready:
+            print "Error: DevHub Electron launch unavailable: {launch.reason}"
+            return false
+        var electron_env: {text: text} = {}
+        electron_env["SIMPLE_ELECTRON_TITLE"] = "DevHub"
+        electron_env["SIMPLE_ELECTRON_WIDTH"] = "1100"
+        electron_env["SIMPLE_ELECTRON_HEIGHT"] = "760"
+        val pid = process_spawn_async_env(launch.binary,
+            electron_app_launch_args(launch.package_dir, url, ""), electron_env)
+        if pid <= 0:
+            print "Error: failed to launch DevHub Electron window"
+            return false
+        print "DevHub GUI launched pid={pid} url={url} shell=electron"
+        return true
+    var opener = ""
+    var opener_args: [text] = [url]
+    if file_exists("/usr/bin/open"):
+        opener = "/usr/bin/open"
+    elif file_exists("/usr/bin/xdg-open"):
+        opener = "/usr/bin/xdg-open"
+    elif platform_name() == "windows":
+        match open_url_command_for_platform("windows", url):
+            Ok(cmd):
+                opener = cmd.0
+                opener_args = cmd.1
+            Err(_):
+                opener = ""
+    if opener == "":
+        print "Error: no browser opener is available; open {url} manually"
+        return false
+    val pid = process_spawn_async(opener, opener_args)
+    if pid <= 0:
+        print "Error: failed to open {url}"
+        return false
+    print "DevHub GUI launched pid={pid} url={url} shell=browser"
+    true
+
+pub fn _devhub_gui_status_text(status: i64) -> text:
+    if status == 200: return "OK"
+    if status == 404: return "Not Found"
+    if status == 500: return "Internal Server Error"
+    "Bad Request"
+
+fn _devhub_gui_write(stream: TcpStream, status: i64, content_type: text, body: text) -> bool:
+    val response = "HTTP/1.1 {status} {_devhub_gui_status_text(status)}\r\n" +
+        "Content-Type: {content_type}\r\n" +
+        "Content-Length: {body.len()}\r\n" +
+        "Connection: close\r\n\r\n" + body
+    match stream.write_text(response):
+        Ok(_):
+            match stream.flush():
+                Ok(_): true
+                Err(_): false
+        Err(_): false
+
+fn _devhub_gui_handle(stream: TcpStream):
+    stream.set_read_timeout(1000)
+    var path = ""
+    match stream.read_line_bounded(8192):
+        Err(_): pass_dn
+        Ok(line):
+            val parts = line.trim().split(" ")
+            if parts.len() >= 2 and parts[0] == "GET":
+                path = parts[1]
+    var header_count = 0
+    if path != "":
+        loop:
+            match stream.read_line_bounded(8192):
+                Err(_): break
+                Ok(line):
+                    if line.trim() == "": break
+                    header_count = header_count + 1
+                    if header_count >= 64: break
+    if path == "/" or path == "/index.html":
+        val _written = _devhub_gui_write(stream, 200, "text/html; charset=utf-8", devhub_gui_html())
+    elif path == "/api/status":
+        val _written = _devhub_gui_write(stream, 200, "application/json; charset=utf-8", devhub_gui_status_json())
+    else:
+        val _written = _devhub_gui_write(stream, 404, "application/json; charset=utf-8", "{\"error\":\"not found\"}")
+    val _closed = stream.close()
+
+pub fn devhub_gui_options(args: [text]) -> (i64, text):
+    var port: i64 = 8765
+    var shell = "electron"
+    var i = 0
+    while i < args.len():
+        if args[i] == "--browser":
+            shell = "browser"
+        elif args[i] == "--headless":
+            shell = "headless"
+        elif args[i] == "--port" or args[i] == "-p":
+            if i + 1 < args.len():
+                port = args[i + 1].to_int() ?? 0
+                i = i + 1
+            else:
+                port = 0
+        elif args[i].starts_with("--port="):
+            port = args[i].substring(7).to_int() ?? 0
+        i = i + 1
+    (port, shell)
+
+pub fn run_devhub_gui(args: [text]) -> i64:
+    val options = devhub_gui_options(args)
+    val port = options.0
+    val shell = options.1
+    if port < 1024 or port > 65535:
+        print "Error: --port must be between 1024 and 65535"
+        return 2
+    val host = "127.0.0.1"
+    val addr = "{host}:{port}"
+    match TcpListener.bind(addr):
+        Err(e):
+            print "Error: failed to bind DevHub GUI to {addr}: {e}"
+            return 1
+        Ok(listener):
+            if shell == "headless":
+                print "DevHub GUI listening url=http://{host}:{port}/ shell=headless"
+            elif not _devhub_gui_open(host, port, shell):
+                val _closed = listener.close()
+                return 1
+            loop:
+                match listener.accept():
+                    Err(e):
+                        print "DevHub GUI accept error: {e}"
+                        val _closed = listener.close()
+                        return 1
+                    Ok(stream): _devhub_gui_handle(stream)
+    0

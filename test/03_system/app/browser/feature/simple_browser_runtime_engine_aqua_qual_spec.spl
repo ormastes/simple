@@ -1,0 +1,236 @@
+"""
+## Purpose and audience
+System acceptance specification and scenario manual for Simple Browser Wave 5: Live Browser Runtime Coordinator (`REQ-SBVP-013`), CSS Layout Invalidation & <=1px Geometry Gate (`REQ-SBVP-014`), JS Event Loop, Transformed Hit-Testing, Shadow DOM Dispatch, IME Guard & 5 Section 5 Family Proofs (`REQ-SBVP-015`), and Multi-Scale Aqua Contact Sheets, WCAG 2.1 Accessibility Matrix, i18n RTL/CJK/DE Audits & `liquid_showcase` 7-Theme/Icon Catalog Verification (`REQ-SBVP-016`).
+Audience: Browser shell (`B1`), Simple Web (`B2`), Engine2D Vulkan & Studio theme/icon (`B3`), and browser qualification maintainers (`B6/G`).
+Requirements covered: REQ-SBVP-013, REQ-SBVP-014, REQ-SBVP-015, REQ-SBVP-016.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.spl --mode=interpreter` and confirm `SIMPLE_SEED=bin/simple sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.spl` scores `GATE >= 95` and `SCAN >= 95` with zero blockers.
+
+## Compatibility and limitations
+Deterministic headless suites verify runtime epoch coordination, XSS-safe error pages, agent runtime verbs, CSS batching/flush, live negative `z-index` pixel stacking, 7-script SFNT widths, event-loop starvation/epoch cancellation, Shadow DOM/IME input, live JS + 5 repo/framework family checks, multi-scale DPI hit-test parity, WCAG 8x5 contrast, 11-scene Engine2D contact sheets, and `liquid_showcase` 7-theme + 46-app/17-action icon catalog audits locally. Live physical Vulkan swapchains and external 1,600-slot public network sweeps remain separate host-runner passes.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/browser/live_runtime_coordinator.spl`, `src/app/browser_qual/css_layout_invalidation_and_geometry.spl`, `src/app/browser_qual/js_event_loop_and_input_conformance.spl`, `src/app/browser_qual/aqua_contact_sheet_and_a11y_audit.spl`, and `src/app/liquid_showcase/theme_scale_matrix.spl` if any check diverges.
+"""
+# Lifecycle: doc/01_research/local/simple_browser_vulkan_pure_ui_production.md ; doc/03_plan/sys_test/simple_browser_vulkan_pure_ui_production.md ; doc/04_architecture/simple_browser_vulkan_pure_ui_production.md ; doc/05_design/simple_browser_vulkan_pure_ui_production.md
+# @manual_section: browser-runtime-engine-aqua-qual
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.live_runtime_coordinator.{LiveBrowserRuntimeCoordinator}
+use app.browser.navigation_controller.{browser_error_page_html}
+use app.browser.service.agent_steps_runner.{
+    AgentStepOptions, execute_agent_step_script, format_agent_run_report_sdn
+}
+use app.browser.render_lane.{BROWSER_GPU_TIER_GPU_DIRECT}
+use app.browser.resource_loading_and_storage.{
+    ResourceKind, ResourceLoadState, compute_sri_sha256
+}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixel_array}
+use app.browser_qual.css_layout_invalidation_and_geometry.{
+    CssLayoutInvalidationTracker, CssBoxSample, HitTargetProbe,
+    compare_key_boxes_and_hit_targets, run_live_css_and_multiscript_probes
+}
+use app.browser_qual.js_event_loop_and_input_conformance.{
+    BrowserEventLoopScheduler, verify_async_race_constraints,
+    HitTestTransformContext, HitTestLayerNode, route_transformed_hit_test,
+    DomEventNode, DomEventListener, DomComposedEvent, dispatch_composed_event,
+    ImeCompositionSession, run_live_js_and_repo_family_proofs
+}
+use app.browser_qual.aqua_contact_sheet_and_a11y_audit.{
+    audit_aqua_multiscale_chrome, audit_state_and_a11y_matrix,
+    audit_i18n_and_render_11_contact_sheets
+}
+use app.liquid_showcase.theme_scale_matrix.{
+    studio_showcase_all_theme_ids, audit_studio_icon_catalog_10pt
+}
+
+# @step: Exercise LiveBrowserRuntimeCoordinator epoch navigation, SRI/nosniff loading, XSS error page escaping, and agent runtime verbs
+fn verify_w5_live_runtime_coordinator() -> (i64, i64, text, text, i64):
+    var coord = LiveBrowserRuntimeCoordinator.create(1280, 720)
+    val nav_ok = coord.begin_coordinated_navigation("https://portal.example.test/", BrowserFlag.Off)
+    val epoch = nav_ok.unwrap()
+    val defer_js = "window.w5Defer = 1;"
+    val classic_js = "window.w5Classic = 1;"
+    val _ = coord.commit_subresource(
+        "def_1", ResourceKind.DeferScript, "https://portal.example.test/def.js",
+        compute_sri_sha256(defer_js), BrowserFlag.On, 200,
+        "Content-Type: application/javascript\r\nCache-Control: max-age=120", defer_js, 1000
+    )
+    val _ = coord.commit_subresource(
+        "cls_1", ResourceKind.ClassicScript, "https://portal.example.test/cls.js",
+        compute_sri_sha256(classic_js), BrowserFlag.On, 200,
+        "Content-Type: application/javascript", classic_js, 1000
+    )
+    val exec_ids = coord.finish_navigation_and_record_visit("https://portal.example.test/", "Portal", 5000)
+    val (_, nav_tel) = coord.admit_damage_and_frame(0, 0, 64, 64, epoch, 1, 1, "AMD Radeon RX 7900 XT", BROWSER_GPU_TIER_GPU_DIRECT, 4100)
+    val (_, tile_tel) = coord.admit_damage_and_frame(0, 0, 64, 64, epoch, 1, 2, "AMD Radeon RX 7900 XT", BROWSER_GPU_TIER_GPU_DIRECT, 4100)
+
+    val err_html = browser_error_page_html("javascript:<script>alert(1)</script>", "blocked scheme")
+    val xss_escaped = err_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;") and not err_html.contains("<script>")
+
+    val opts = AgentStepOptions(
+        script_path: "w5_runtime.sdn",
+        output_format: "sdn",
+        render_mode: "none",
+        capture_path: "",
+        theme_id: "aqua_light",
+        width: 1280,
+        height: 720,
+        show_help: false
+    )
+    val script_lines = [
+        "steps:",
+        "  history_record url=\"https://portal.test/app?token=topsecret999&tab=home\" title=\"Portal\" visited_at_ms=1000",
+        "  autocomplete query=\"portal\" max=5",
+        "  storage_set url=\"https://portal.test/\" key=\"pref\" value=\"Bearer mysecretvalue\" area=\"local\"",
+        "  cookie_set url=\"https://portal.test/\" header=\"session=cookie_secret_val; HttpOnly; Secure\"",
+        "  download_verify url=\"https://portal.test/data.txt\" filename=\"data.txt\" payload=\"ok\"",
+        "  history_clear start_ms=0 end_ms=2000",
+        "  device_loss_recover reason=\"simulated_loss\" frame_seq=2 frame_time_us=3500",
+        "  profile_reset"
+    ]
+    val report = execute_agent_step_script(script_lines.join("\n"), opts)
+    val sdn = format_agent_run_report_sdn(report)
+    val scrubbed = sdn.contains("token=[REDACTED]") and not sdn.contains("topsecret999") and not sdn.contains("cookie_secret_val")
+    val summary_tag = "{exec_ids.join(\",\")}:{xss_escaped}:{report.verdict}:{scrubbed}:{nav_tel.bytes_uploaded}"
+    (epoch, tile_tel.bytes_uploaded, summary_tag, "{err_html.contains(\"data-error-category=\\\"scheme_blocked\\\"\")}", report.passed_steps)
+
+# @step: Exercise CssLayoutInvalidationTracker write batching, observable layout flush, live pixel parity, <= 1px box gate, and negative z-index/multiscript probes
+fn verify_w5_css_layout_invalidation() -> (i64, i64, text, text, i64):
+    var tracker = CssLayoutInvalidationTracker.create(128, 128)
+    tracker.queue_style_write(1, 2, BrowserFlag.Off, 8, 8, 24, 24)
+    val non_layout_flushes = tracker.read_observable_layout_metric("dataset")
+    val layout_flushes = tracker.read_observable_layout_metric("getBoundingClientRect")
+
+    val html = "<!doctype html><html><body style=\"margin:0;background:#ffffff\"><div style=\"width:20px;height:10px;background:#16a34a\"></div></body></html>"
+    val full_pixels = render_html_to_pixel_array(html, 40, 20)
+    val parity = tracker.verify_incremental_vs_full_pixels(full_pixels, html, 40, 20)
+
+    val ok_geom = compare_key_boxes_and_hit_targets(
+        [CssBoxSample(element_id: "cta", ref_x: 100, ref_y: 40, ref_width: 200, ref_height: 44, cand_x: 101, cand_y: 40, cand_width: 199, cand_height: 45)],
+        [HitTargetProbe(probe_id: "cta_center", x: 150, y: 60, expected_target_id: "cta", observed_target_id: "cta", obscured_primary_control: BrowserFlag.Off)]
+    )
+    val bad_geom = compare_key_boxes_and_hit_targets(
+        [CssBoxSample(element_id: "cta", ref_x: 100, ref_y: 40, ref_width: 200, ref_height: 44, cand_x: 100, cand_y: 40, cand_width: 200, cand_height: 44)],
+        [HitTargetProbe(probe_id: "cta_center", x: 150, y: 60, expected_target_id: "cta", observed_target_id: "overlay", obscured_primary_control: BrowserFlag.On)]
+    )
+    val live = run_live_css_and_multiscript_probes()
+    val z30 = (live.z_index_pixel_30_10 & 0xFFFFFFu32) == 0x00AA00u32
+    val z10 = (live.z_index_pixel_10_10 & 0xFFFFFFu32) == 0xAA0000u32
+    val status_tag = "{parity.status}:{ok_geom.status}:{bad_geom.status}"
+    val live_tag = "{live.status}:{z30}:{z10}"
+    (non_layout_flushes, layout_flushes, status_tag, live_tag, live.multiscript_positive_count)
+
+# @step: Exercise BrowserEventLoopScheduler, transformed hit routing, Shadow DOM dispatch, Hangul IME composition, and live JS + 5 repo/framework families
+fn verify_w5_js_event_loop_and_input() -> (i64, text, text, i64, text):
+    var sched = BrowserEventLoopScheduler.new(1, 32)
+    sched.enqueue_raf("raf_1")
+    sched.enqueue_mutation("mo_1")
+    sched.enqueue_microtask_with_nested("m_1", ["m_1_nested"])
+    sched.enqueue_task("task_1", 0)
+    val frame = sched.step_frame(0)
+    val race = verify_async_race_constraints(frame.trace, [("task_1", "m_1"), ("m_1_nested", "mo_1"), ("mo_1", "raf_1"), ("raf_1", "paint")])
+
+    val ctx = HitTestTransformContext(
+        physical_x: 600, physical_y: 300, dpi_milli: 2000, zoom_milli: 1500,
+        scroll_x: 50, scroll_y: 25, pointer_capture_id: ""
+    )
+    val btn = HitTestLayerNode(
+        node_id: "translated_btn", rect_x: 200, rect_y: 100, rect_w: 80, rect_h: 40,
+        translate_x: 20, translate_y: 10, has_clip: BrowserFlag.Off, clip_x: 0, clip_y: 0, clip_w: 0, clip_h: 0,
+        z_index: 10, paint_order: 2, pointer_events_none: BrowserFlag.Off
+    )
+    val hit = route_transformed_hit_test(ctx, [btn])
+
+    val path = [
+        DomEventNode(node_id: "doc", is_shadow_boundary: BrowserFlag.Off, retarget_id: ""),
+        DomEventNode(node_id: "host", is_shadow_boundary: BrowserFlag.Off, retarget_id: ""),
+        DomEventNode(node_id: "shadow_root", is_shadow_boundary: BrowserFlag.On, retarget_id: "host"),
+        DomEventNode(node_id: "inner_btn", is_shadow_boundary: BrowserFlag.Off, retarget_id: "")
+    ]
+    val listeners = [
+        DomEventListener(listener_id: "l_doc", node_id: "doc", event_type: "click",
+            use_capture: BrowserFlag.On, once: BrowserFlag.On, passive: BrowserFlag.Off, action: "none")
+    ]
+    val dom_ev = dispatch_composed_event(path, listeners, DomComposedEvent(event_type: "click", bubbles: BrowserFlag.On, cancelable: BrowserFlag.On, composed: BrowserFlag.On))
+
+    var ime = ImeCompositionSession.new()
+    ime.composition_start("")
+    ime.composition_update("하")
+    val suppressed_ok = not ime.key_enter()
+    ime.composition_commit("한국어")
+    val submitted_ok = ime.key_enter()
+
+    val proofs = run_live_js_and_repo_family_proofs()
+    val loop_tag = "{frame.status}:{race.status}:{hit.target_id}:{dom_ev.deliveries[0].observed_target_id}"
+    val proof_tag = "{proofs.status}:{proofs.live_js.positive_title}:{suppressed_ok}:{submitted_ok}:{ime.commit_count}"
+    (frame.executed_microtasks, loop_tag, proof_tag, proofs.families.len().to_i64(), proofs.families[4].unsupported_dependencies.join(","))
+
+# @step: Exercise Aqua multiscale DPI/hit parity, 8x5 WCAG matrix, i18n + 11-scene Engine2D contact sheets, and liquid_showcase 7-theme + 46-app/17-action icon catalog audit
+fn verify_w5_aqua_and_showcase() -> (i64, i64, i64, i64, i64, text):
+    val ms = audit_aqua_multiscale_chrome([1000, 1250, 1500, 2000])
+    val a11y = audit_state_and_a11y_matrix()
+    val sheets = audit_i18n_and_render_11_contact_sheets()
+    val themes = studio_showcase_all_theme_ids()
+    val cat = audit_studio_icon_catalog_10pt()
+    val all_ok = ms.ok and ms.narrow_origin_ok and ms.tabs_50_ok and a11y.ok and a11y.logical_focus_order_ok and a11y.zero_color_only_ok and sheets.ok and sheets.ko_kr_ok and sheets.ar_sa_rtl_ok and sheets.ja_jp_ok and sheets.de_de_overflow_ok and cat.ok
+    val tag = "{all_ok}:{sheets.traffic_lights_total}:{cat.banned_motif_count}:{cat.core_17_action_count}"
+    (ms.hit_test_mismatch_px, a11y.cell_count, a11y.min_text_contrast_milli, sheets.scene_count, themes.len().to_i64(), "{tag}:{cat.app_icon_count}")
+
+describe "Simple Browser Wave 5 Runtime Coordinator, CSS/JS Conformance, Aqua Contact & Showcase":
+
+    context "REQ-SBVP-013 LiveBrowserRuntimeCoordinator, XSS error page escaping, and agent runtime verbs":
+        it "coordinates navigation epochs, enforces SRI/nosniff, escapes error XSS, and runs 8 agent runtime verbs":
+            # @req REQ-SBVP-013
+            step("Run LiveBrowserRuntimeCoordinator navigation, subresource commit, XSS check, and agent_steps_runner runtime verbs")
+            val (epoch, uploaded, summary_tag, cat_ok, passed_steps) = verify_w5_live_runtime_coordinator()
+            # @capture(protocol_text): epoch=2, nav=3686400B then partial=16384B upload, cls_1+def_1 executed, XSS escaped, 8/8 runtime verbs redacted
+            step("Assert epoch transition, full-nav then 64x64 tile upload bytes, script ordering, XSS escaping, and redacted agent verbs")
+            expect(epoch).to_equal(2)  # oracle: initial epoch 1 advances to epoch 2 on safe navigation
+            expect(uploaded).to_equal(16384)  # oracle: frame 2 64x64 RGBA8 dirty tile = 16,384 bytes uploaded after nav frame clears
+            expect(summary_tag).to_equal("cls_1,def_1:true:PASS:true:3686400")
+            expect(cat_ok).to_equal("true")
+            expect(passed_steps).to_equal(8)  # oracle: all 8 delegated runtime verbs execute and pass
+
+    context "REQ-SBVP-014 CssLayoutInvalidationTracker, live pixel parity, <=1px geometry, and negative z-index/multiscript probes":
+        it "defers flushes until observable layout reads, validates live pixel parity and <=1px bounds, and verifies 7-script SFNT widths":
+            # @req REQ-SBVP-014
+            step("Run CssLayoutInvalidationTracker, live render_html_to_pixel_array parity, geometry gate, and 7-script SFNT probes")
+            val (non_layout_flushes, layout_flushes, status_tag, live_tag, script_cnt) = verify_w5_css_layout_invalidation()
+            # @capture(protocol_text): 0 non-layout flushes, 1 layout flush, PASS:PASS:FAIL_HIT_TARGET_MISMATCH, 7/7 scripts positive
+            step("Assert batching vs observable flush counts, pixel parity, hit-target rejection, negative z-index stacking, and 7 scripts")
+            expect(non_layout_flushes).to_equal(0)  # oracle: dataset DOM read causes zero layout flushes
+            expect(layout_flushes).to_equal(1)  # oracle: getBoundingClientRect forces exactly 1 synchronous flush
+            expect(status_tag).to_equal("PASS:PASS:FAIL_HIT_TARGET_MISMATCH")
+            expect(live_tag).to_equal("PASS:true:true")
+            expect(script_cnt).to_equal(7)  # oracle: Latin, Hangul, Japanese, Trad Chinese, Arabic, Devanagari, Thai all >0px
+
+    context "REQ-SBVP-015 BrowserEventLoopScheduler, transformed hit routing, Shadow DOM dispatch, IME guard, and 5 §5 family proofs":
+        it "orders Task->Microtask->MO->rAF->Paint, routes transformed hits, retargets Shadow DOM, guards Hangul IME, and verifies 5 §5 families":
+            # @req REQ-SBVP-015
+            step("Run BrowserEventLoopScheduler, transformed hit-test, Shadow DOM click dispatch, IME Enter guard, and live JS + 5 §5 proofs")
+            val (micro_cnt, loop_tag, proof_tag, fam_cnt, unsup_deps) = verify_w5_js_event_loop_and_input()
+            # @capture(protocol_text): 2 microtasks drained, PASS:PASS:translated_btn:host, LiveProofTimer:42, 5 families verified
+            step("Assert microtask drain count, causal order, transformed hit target, Shadow DOM retargeting, IME commit, and 5 families")
+            expect(micro_cnt).to_equal(2)  # oracle: m_1 plus nested m_1_nested drain in FIFO microtask checkpoint
+            expect(loop_tag).to_equal("PASS:PASS:translated_btn:host")
+            expect(proof_tag).to_equal("PASS:LiveProofTimer:42:true:true:1")
+            expect(fam_cnt).to_equal(5)  # oracle: all 5 Dec-14 §5 repository/framework families evaluated
+            expect(unsup_deps).to_contain("Worker")
+
+    context "REQ-SBVP-016 Aqua multi-scale chrome, 8x5 WCAG a11y, i18n/11 contact sheets, and liquid_showcase 7-theme + icon catalog":
+        it "achieves 0-px hit mismatch across 4 scales, passes 40 WCAG cells and 11 Engine2D scenes, 7 themes, and 46-app + 17-action icons":
+            # @req REQ-SBVP-016
+            step("Run Aqua multi-scale DPI/hit audit, 8x5 WCAG matrix, i18n/11-scene Engine2D contact sheets, 7 showcase themes, and 46/17 icon audit")
+            val (mismatch_px, cells, min_cr, scenes, theme_cnt, tag) = verify_w5_aqua_and_showcase()
+            # @capture(protocol_text): mismatch=0px, 40 WCAG cells, 11 contact sheets, 7 themes, 46 apps + 17 actions, 0 banned motifs
+            step("Assert 0px hit-test mismatch, 40/40 WCAG cells, 11/11 scenes, 7 Studio themes, 46 apps, 17 core actions, and 0 banned motifs")
+            expect(mismatch_px).to_equal(0)  # oracle: 0px delta between painted chrome and hit rects across 4 DPI scales
+            expect(cells).to_equal(40)  # oracle: 8 states x 5 modes = 40 audited accessibility cells
+            expect(min_cr).to_be_greater_than(4499)  # oracle: WCAG AA normal text contrast floor >= 4.50:1 (4500 milli)
+            expect(scenes).to_equal(11)  # oracle: all 11 Dec-14 §3 contact sheet scenes rendered and non-blank
+            expect(theme_cnt).to_equal(7)  # oracle: all 7 Studio showcase themes supported
+            expect(tag).to_equal("true:0:0:17:46")

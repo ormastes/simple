@@ -1,0 +1,449 @@
+#![allow(primitive_api)] # Exposes viewport dimensions, native layer handle, device scale, and pixel checksums at iOS Metal backend boundary
+# iOS Pure-Simple Metal UI Render Backend & ScreenHost
+#
+# Implements both common.ui.backend.RenderBackend (supports_touch() = true)
+# and common.ui.screen_host.ScreenHost (host_name() = "ios_metal"),
+# delegating rendering to IosMetalGuiHost / IosMetalSurfaceHost and
+# preserving honest IosSurfaceProvenance (HostSimulatedNoMetal on Linux host,
+# never falsely claiming NativeMetalDisplay or SimulatorMetalDisplay).
+
+use common.ui.screen_host.{ScreenHost}
+use common.ui.widget.{UITree, UIState, UIEvent, WidgetNode, WidgetRect}
+use common.ui.builder.{panel, label}
+use common.ui.capability.{Capability, NotSupported}
+use common.ui.capability_policy.{CapabilityPolicy, require_capability}
+use common.ui.form_factor.{DeviceClass, FormFactorProfile}
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_BACKEND_GPU,
+    DrawIrBatch,
+    DrawIrCommand,
+    DrawIrComposition,
+    draw_ir_batch_with_source,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_rect,
+    draw_ir_source_gui_ast,
+    draw_ir_text
+}
+use common.ui.draw_ir_v3.{
+    DRAW_IR_V3_KIND_RECT,
+    DRAW_IR_V3_KIND_TEXT,
+    DrawIrV3Scene,
+    draw_ir_v3_geometry_at,
+    draw_ir_v3_paint_at,
+    draw_ir_v3_text_run_at
+}
+use common.ui.host_input_event.{HostInputEvent, host_input_from_ui_event}
+use common.ui.ios.types.{
+    IosDisplayMetrics,
+    IosLifecycleState,
+    IosMetalPresentationMode,
+    IosSafeAreaInsets,
+    IosScenePhase,
+    IosSurfaceDescriptor,
+    IosSurfaceProvenance,
+    ios_provenance_label,
+    ios_surface_descriptor_new
+}
+use common.ui.ios.insets.{ios_form_factor}
+use std.common.display_protocol.display_protocol.{DamageRect}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.gpu.engine2d.ios_metal_surface.{IosMetalFrameReceipt}
+use std.gc_async_mut.ui.ios_metal_host.{IosMetalGuiHost}
+use app.ui.render.html_widgets.{render_html_tree}
+
+val DEFAULT_IOS_VIEWPORT_W: i32 = 390
+val DEFAULT_IOS_VIEWPORT_H: i32 = 844
+
+fn _default_ios_session() -> UISession:
+    val root = panel("ios-metal-root", "iOS Metal", [
+        label("ios-metal-status", "ready")
+    ])
+    val tree = UITree.new(root).with_theme("glass_dark")
+    var sess = UISession.new(tree)
+    sess.set_active_backend("ios_metal")
+    sess
+
+fn _v3_scene_to_draw_ir_composition(scene: DrawIrV3Scene, width: i32, height: i32, use_gpu: bool) -> DrawIrComposition:
+    val backend_target = if use_gpu: DRAW_IR_BACKEND_GPU else: DRAW_IR_BACKEND_CPU
+    var cmds: [DrawIrCommand] = []
+    val count = scene.commands.len().to_i64()
+    var i: i64 = 0
+    while i < count:
+        val cmd = scene.commands[i]
+        val geom = draw_ir_v3_geometry_at(scene.geometry, cmd.geometry_id)
+        val paint = draw_ir_v3_paint_at(scene.paint, cmd.paint_id)
+        val comp_id = "v3-cmd-{i}"
+        val color = if paint.present: paint.fill_color else: 0xff202430u32
+        if cmd.kind == DRAW_IR_V3_KIND_RECT and geom.present:
+            cmds.push(draw_ir_rect(comp_id, geom.x, geom.y, geom.width, geom.height, color))
+        elif cmd.kind == DRAW_IR_V3_KIND_TEXT:
+            val tr = draw_ir_v3_text_run_at(scene.text_runs, cmd.text_run_id)
+            val tx = if tr.present: tr.baseline_x else: if geom.present: geom.x else: 0
+            val ty = if tr.present: tr.baseline_y else: if geom.present: geom.y else: 0
+            val tcolor = if tr.present: tr.color else: color
+            cmds.push(draw_ir_text(comp_id, tx, ty, "text", tcolor))
+        elif geom.present:
+            cmds.push(draw_ir_rect(comp_id, geom.x, geom.y, geom.width, geom.height, color))
+        i = i + 1
+    val emb = draw_ir_embedding_config(
+        "ios_metal", "scene-{scene.scene_id}", 0, 0, width, height, 0, 1000, false
+    )
+    val src = draw_ir_source_gui_ast("ios_metal", "scene-{scene.scene_id}", "{scene.generation}")
+    val batch = draw_ir_batch_with_source("ios_metal_v3", backend_target, emb, cmds, src)
+    draw_ir_composition("ios-v3-{scene.scene_id}-{scene.generation}", "ios_metal", backend_target, [batch])
+
+# ============================================================================
+# IosMetalBackend — RenderBackend + ScreenHost
+# ============================================================================
+
+pub class IosMetalBackend:
+    port: i32
+    width: i32
+    height: i32
+    scale_factor: i64
+    native_layer_handle: i64
+    presentation_mode: IosMetalPresentationMode
+    initialized: bool
+    closed: bool
+    allow_software_fallback: bool
+    gui_host: IosMetalGuiHost
+    session: UISession
+    ui_event_queue: [UIEvent]
+    host_input_queue: [HostInputEvent]
+    capability_policy: CapabilityPolicy
+    last_receipt: IosMetalFrameReceipt?
+    render_count_total: i64
+    last_error: text
+
+    static fn new(port: i32) -> Result<IosMetalBackend, text>:
+        """Create a touch-enabled iOS Metal backend with honest Linux headless/software fallback."""
+        IosMetalBackend.create(
+            DEFAULT_IOS_VIEWPORT_W,
+            DEFAULT_IOS_VIEWPORT_H,
+            1,
+            true,
+            port,
+            1,
+            IosMetalPresentationMode.MtkView
+        )
+
+    static fn create(
+        width: i32,
+        height: i32,
+        native_layer_handle: i64,
+        allow_software_fallback: bool,
+        port: i32 = 0,
+        scale_factor: i64 = 1,
+        presentation_mode: IosMetalPresentationMode = IosMetalPresentationMode.MtkView
+    ) -> Result<IosMetalBackend, text>:
+        """Create an IosMetalBackend with explicit dimensions, layer handle, scale factor, and fallback policy."""
+        if width <= 0 or height <= 0:
+            return Err("invalid-ios-metal-viewport")
+        val safe_scale = if scale_factor > 0: scale_factor else: 1
+        var sess = _default_ios_session()
+        sess.set_viewport(width, height, "ios_metal")
+        var gui_host = IosMetalGuiHost.create(allow_software_fallback, false)
+        gui_host.set_display_metrics(IosDisplayMetrics(
+            width_pt: (width.to_i64()) / safe_scale,
+            height_pt: (height.to_i64()) / safe_scale,
+            scale_factor: safe_scale,
+            refresh_hz: 60
+        ))
+        Ok(IosMetalBackend(
+            port: port,
+            width: width,
+            height: height,
+            scale_factor: safe_scale,
+            native_layer_handle: native_layer_handle,
+            presentation_mode: presentation_mode,
+            initialized: false,
+            closed: false,
+            allow_software_fallback: allow_software_fallback,
+            gui_host: gui_host,
+            session: sess,
+            ui_event_queue: [],
+            host_input_queue: [],
+            capability_policy: CapabilityPolicy.allow_all("ios_metal"),
+            last_receipt: None,
+            render_count_total: 0,
+            last_error: ""
+        ))
+
+    static fn open(width: i32, height: i32, allow_software_fallback: bool = true) -> Result<IosMetalBackend, text>:
+        """Open and immediately initialize an IosMetalBackend ScreenHost."""
+        var backend = IosMetalBackend.create(width, height, 1, allow_software_fallback, 0)?
+        backend.init()?
+        Ok(backend)
+
+    me _sync_dimensions_from_descriptor(desc: IosSurfaceDescriptor):
+        if desc.width_px > 0 and desc.height_px > 0:
+            self.width = desc.width_px.to_i32()
+            self.height = desc.height_px.to_i32()
+            self.scale_factor = if desc.scale_factor > 0: desc.scale_factor else: 1
+            self.native_layer_handle = desc.native_layer_handle
+            self.presentation_mode = desc.presentation_mode
+            self.session.set_viewport(self.width, self.height, "ios_metal")
+
+    me attach_descriptor(desc: IosSurfaceDescriptor) -> Result<IosSurfaceProvenance, text>:
+        """Attach an IosSurfaceDescriptor (MTKView/CAMetalLayer) to the underlying GUI host."""
+        val res = self.gui_host.attach_surface(desc)
+        match res:
+            Ok(prov):
+                self._sync_dimensions_from_descriptor(desc)
+                self.initialized = true
+                self.closed = false
+                self.last_error = ""
+                Ok(prov)
+            Err(e):
+                self.last_error = e
+                Err(e)
+
+    me resize_descriptor(desc: IosSurfaceDescriptor) -> Result<IosSurfaceProvenance, text>:
+        """Resize the attached MTKView/CAMetalLayer surface descriptor cleanly."""
+        val res = self.gui_host.resize_surface(desc)
+        match res:
+            Ok(prov):
+                self._sync_dimensions_from_descriptor(desc)
+                self.initialized = true
+                self.last_error = ""
+                Ok(prov)
+            Err(e):
+                self.last_error = e
+                Err(e)
+
+    me handle_scene_phase(phase: IosScenePhase) -> Result<text, text>:
+        """Forward a UIScenePhase transition to IosMetalGuiHost."""
+        val res = self.gui_host.handle_scene_phase(phase)
+        if res.is_ok():
+            self.last_error = ""
+        else:
+            self.last_error = res.unwrap_err()
+        res
+
+    me handle_lifecycle_state(state: IosLifecycleState) -> Result<text, text>:
+        """Forward a UIApplication lifecycle state transition to IosMetalGuiHost."""
+        val res = self.gui_host.handle_lifecycle_state(state)
+        if res.is_ok():
+            match state:
+                case IosLifecycleState.Terminated:
+                    self.closed = true
+                case _:
+                    pass_do_nothing
+            self.last_error = ""
+        else:
+            self.last_error = res.unwrap_err()
+        res
+
+    me set_insets(insets: IosSafeAreaInsets):
+        """Apply UIKit safe-area and keyboard insets to IosMetalGuiHost."""
+        self.gui_host.set_insets(insets)
+
+    me set_display_metrics(metrics: IosDisplayMetrics):
+        """Apply display metrics (points, scale factor, refresh Hz) to IosMetalGuiHost."""
+        self.gui_host.set_display_metrics(metrics)
+
+    me handle_memory_pressure():
+        """Forward UIApplicationDidReceiveMemoryWarning to IosMetalGuiHost."""
+        self.gui_host.handle_memory_pressure()
+
+    me pause():
+        """Pause CADisplayLink rendering without destroying the surface."""
+        self.gui_host.suspend()
+
+    me resume():
+        """Resume rendering when a Metal/simulated surface is attached."""
+        self.gui_host.resume()
+
+    me detach_surface():
+        """Detach the active MTKView/CAMetalLayer surface cleanly."""
+        self.gui_host.detach_surface()
+
+    me inject_event(event: UIEvent):
+        """Queue a semantic UIEvent for RenderBackend.poll_event / ScreenHost.poll_input."""
+        self.ui_event_queue.push(event)
+        if val Some(host_ev) = host_input_from_ui_event(event):
+            self.host_input_queue.push(host_ev)
+
+    me inject_host_input(event: HostInputEvent):
+        """Queue a HostInputEvent directly for ScreenHost.poll_input."""
+        self.host_input_queue.push(event)
+
+    me render_session(session: UISession, timestamp_ns: i64 = 0) -> Result<IosMetalFrameReceipt, text>:
+        """Render a UISession through IosMetalGuiHost and record the frame receipt."""
+        if self.closed:
+            self.last_error = "backend-shutdown"
+            return Err("backend-shutdown")
+        if not self.initialized:
+            self.init()?
+        val res = self.gui_host.render_session(session, timestamp_ns)
+        match res:
+            Ok(receipt):
+                self.last_receipt = Some(receipt)
+                self.render_count_total = self.render_count_total + 1
+                self.last_error = ""
+                Ok(receipt)
+            Err(e):
+                self.last_error = e
+                Err(e)
+
+    fn capabilities() -> [Capability]:
+        """Report iOS Metal UI capabilities (Touch, Color, Images, ImeCompose)."""
+        [Capability.Touch, Capability.Color, Capability.Images, Capability.ImeCompose]
+
+    fn show_notification(title: text, body: text) -> Result<bool, NotSupported>:
+        Err(NotSupported.for_capability("show_notification", Capability.Notification, "ios_metal"))
+
+    fn render_image(node: WidgetNode, rect: WidgetRect) -> Result<bool, NotSupported>:
+        val cap_check = require_capability(self.capability_policy, Capability.Images)
+        match cap_check:
+            Err(e): return Err(e)
+            _: pass_do_nothing
+        Ok(true)
+
+    fn provenance() -> IosSurfaceProvenance:
+        """Return the honest IosSurfaceProvenance from the underlying surface host."""
+        self.gui_host.provenance()
+
+    fn provenance_label() -> text:
+        """Return the wire string for the active IosSurfaceProvenance."""
+        ios_provenance_label(self.gui_host.provenance())
+
+    fn last_frame_receipt() -> IosMetalFrameReceipt?:
+        self.last_receipt
+
+    fn read_pixels() -> [u32]:
+        self.gui_host.read_pixels()
+
+    fn pixel_checksum() -> u64:
+        self.gui_host.pixel_checksum()
+
+    fn render_count() -> i64:
+        self.render_count_total
+
+    fn is_attached() -> bool:
+        self.gui_host.is_attached()
+
+    fn is_paused() -> bool:
+        self.gui_host.is_paused()
+
+    fn form_factor() -> FormFactorProfile:
+        """Compute FormFactorProfile for the active iOS display metrics."""
+        ios_form_factor(self.gui_host.metrics)
+
+    fn device_class() -> DeviceClass:
+        """Return the classified DeviceClass (Phone or Tablet) from iOS metrics."""
+        self.form_factor().device
+
+    # --- RenderBackend Contract Methods ---
+
+    me init() -> Result<bool, text>:
+        if self.closed:
+            self.last_error = "backend-shutdown"
+            return Err("backend-shutdown")
+        if self.gui_host.is_attached():
+            self.initialized = true
+            return Ok(true)
+        val desc = ios_surface_descriptor_new(
+            self.native_layer_handle,
+            self.width.to_i64(),
+            self.height.to_i64(),
+            self.scale_factor,
+            self.presentation_mode
+        )
+        match self.attach_descriptor(desc):
+            Ok(_): Ok(true)
+            Err(e): Err(e)
+
+    me render(state: UIState) -> Result<bool, text>:
+        if self.closed:
+            self.last_error = "backend-shutdown"
+            return Err("backend-shutdown")
+        if not self.initialized:
+            self.init()?
+        self.session.update_tree(state.tree)
+        self.session.state = state
+        match self.gui_host.render_session(self.session, 0):
+            Ok(receipt):
+                self.last_receipt = Some(receipt)
+                self.render_count_total = self.render_count_total + 1
+                self.last_error = ""
+                Ok(true)
+            Err(e):
+                self.last_error = e
+                Err(e)
+
+    fn render_html(state: UIState) -> text:
+        render_html_tree(state.tree.root_node(), state)
+
+    me poll_event(timeout_ms: i32) -> UIEvent?:
+        if self.ui_event_queue.len() == 0:
+            return None
+        val ev = self.ui_event_queue[0]
+        var rest: [UIEvent] = []
+        var i: i64 = 1
+        while i < self.ui_event_queue.len():
+            rest.push(self.ui_event_queue[i])
+            i = i + 1
+        self.ui_event_queue = rest
+        ev
+
+    fn supports_mouse() -> bool: false
+    fn supports_color() -> bool: true
+    fn supports_images() -> bool: true
+    fn supports_touch() -> bool: true
+
+    fn viewport_width() -> i32: self.width
+    fn viewport_height() -> i32: self.height
+
+    fn backend_name() -> text: "ios_metal"
+
+impl ScreenHost for IosMetalBackend:
+
+    fn host_name() -> text: "ios_metal"
+
+    fn size() -> (i32, i32): (self.width, self.height)
+
+    me present_scene(scene: DrawIrV3Scene) -> bool:
+        if self.closed:
+            self.last_error = "backend-shutdown"
+            return false
+        if not self.initialized:
+            if self.init().is_err():
+                return false
+        if not self.gui_host.surface_host.is_ready():
+            self.last_error = "surface-detached-or-paused"
+            return false
+        if scene.commands.len() <= 0:
+            self.last_error = "empty-draw-ir-v3-scene"
+            return false
+        val use_gpu = self.gui_host.surface_host.is_gpu_backed()
+        val comp = _v3_scene_to_draw_ir_composition(scene, self.width, self.height, use_gpu)
+        val dmg = [DamageRect(x: 0u32, y: 0u32, width: self.width.to_u32(), height: self.height.to_u32())]
+        match self.gui_host.surface_host.render_composition(comp, dmg, 0):
+            Ok(receipt):
+                self.last_receipt = Some(receipt)
+                self.render_count_total = self.render_count_total + 1
+                self.last_error = ""
+                receipt.non_empty
+            Err(e):
+                self.last_error = e
+                false
+
+    me poll_input() -> HostInputEvent?:
+        if self.host_input_queue.len() == 0:
+            return None
+        val ev = self.host_input_queue[0]
+        var rest: [HostInputEvent] = []
+        var i: i64 = 1
+        while i < self.host_input_queue.len():
+            rest.push(self.host_input_queue[i])
+            i = i + 1
+        self.host_input_queue = rest
+        ev
+
+    me shutdown():
+        self.closed = true
+        self.initialized = false
+        self.gui_host.shutdown()

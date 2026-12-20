@@ -1,0 +1,89 @@
+# @bug stage2_binary_vulkan_backend_init_segfault_2026-08-09
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl
+# @cover src/lib/gc_async_mut/gpu/engine2d/vulkan_session.spl
+# @tag: unit, gpu, engine2d, vulkan, init_guard
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+describe "VulkanBackend.init guard and lifecycle prevention":
+
+    it "create() initializes all handle and state fields safely before init":
+        var backend = VulkanBackend.create()
+        expect(backend.initialized).to_equal(false)
+        expect(backend.owns_session).to_equal(false)
+        expect(backend.d_framebuffer).to_equal(0)
+        expect(backend.w).to_equal(0)
+        expect(backend.h).to_equal(0)
+        expect(backend.last_error).to_equal("")
+        expect(backend.session.is_valid()).to_equal(false)
+        # Uninitialized readback and shutdown must fail closed without crashing.
+        val rb = backend.read_pixels_with_source()
+        expect(rb.source).to_equal("readback_failed")
+        expect(rb.pixels.len()).to_equal(0)
+        backend.shutdown()
+        expect(backend.initialized).to_equal(false)
+
+    it "rejects invalid and overflowing framebuffer dimensions before session init":
+        var b0 = VulkanBackend.create()
+        expect(b0.init(0, 64)).to_equal(false)
+        expect(b0.last_error).to_contain("dimensions")
+        expect(b0.initialized).to_equal(false)
+
+        var bneg = VulkanBackend.create()
+        expect(bneg.init(64, -1)).to_equal(false)
+        expect(bneg.last_error).to_contain("dimensions")
+        expect(bneg.initialized).to_equal(false)
+
+        var bovf = VulkanBackend.create()
+        expect(bovf.init(50000, 50000)).to_equal(false)
+        expect(bovf.last_error).to_contain("32-bit pixel limit")
+        expect(bovf.initialized).to_equal(false)
+
+        var bshared = VulkanBackend.create()
+        expect(bshared.init_shared(0, 64)).to_equal(false)
+        expect(bshared.last_error).to_contain("dimensions")
+
+    it "rejects re-initialization when already initialized or session-owned":
+        var backend = VulkanBackend.create()
+        expect(backend.init_cpu_fallback_surface(16, 16, "test-guard")).to_equal(true)
+        expect(backend.initialized).to_equal(true)
+        expect(backend.init(32, 32)).to_equal(false)
+        expect(backend.last_error).to_contain("already owns an active session")
+        expect(backend.w).to_equal(16)
+        expect(backend.h).to_equal(16)
+        backend.shutdown()
+        expect(backend.initialized).to_equal(false)
+
+    it "rejects init_with_session with an uninitialized VulkanSession":
+        var backend = VulkanBackend.create()
+        val session = VulkanSession.create()
+        expect(backend.init_with_session(64, 64, session)).to_equal(false)
+        expect(backend.last_error).to_contain("invalid")
+        expect(backend.initialized).to_equal(false)
+        expect(backend.owns_session).to_equal(false)
+
+    it "runs minimal 64x64 VulkanBackend.init probe cleanly when Vulkan is viable":
+        val probe = Engine2D.probe_backend_viable("vulkan")
+        if not probe.available:
+            var backend = VulkanBackend.create()
+            # Even when unavailable, init() must fail cleanly without crashing.
+            val ok = backend.init(64, 64)
+            if ok:
+                backend.shutdown()
+            else:
+                expect(backend.initialized).to_equal(false)
+                expect(backend.last_error.len()).to_be_greater_than(0)
+        else:
+            var backend = VulkanBackend.create()
+            expect(backend.init(64, 64)).to_equal(true)
+            backend.clear(0xFF204060u32)
+            backend.draw_rect_filled(8, 8, 16, 16, 0xFFCC3020u32)
+            val px = backend.read_pixels()
+            expect(px.len()).to_equal(64 * 64)
+            expect(px[16 * 64 + 16]).to_equal(0xFFCC3020u32)
+            expect(px[0]).to_equal(0xFF204060u32)
+            backend.shutdown()
+            expect(backend.initialized).to_equal(false)

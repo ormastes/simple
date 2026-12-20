@@ -1,0 +1,91 @@
+#!/bin/sh
+# A good sibling and an untouched range must never mask incomplete seal evidence.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+gate=$root/scripts/check/check-sdn-crc32-sealed.shs
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+mkdir -p "$tmp/bin" "$tmp/repo/config/check"
+cd "$tmp/repo"
+git init -q
+git config user.name fixture
+git config user.email fixture@example.invalid
+git config core.autocrlf false
+git config core.hooksPath /dev/null
+git config commit.gpgsign false
+printf 'seal_policy |glob, algo|\n    *.sdn, crc32\n' >config/check/sdn_seal_policy.sdn
+printf 123456789 >current.sdn
+: >current.crc32_cbf43926.csm
+printf '#sdn-crc32:3421780262\n123456789' >old.sdn
+git add .
+git commit -qm base
+echo note >other
+git add other
+git commit -qm unrelated
+
+export REAL_AWK=$(command -v awk) REAL_CAT=$(command -v cat) REAL_HEAD=$(command -v head)
+export HIT=$tmp/injected
+cat >"$tmp/bin/cat" <<'SH'
+#!/bin/sh
+case "$1" in
+    */h/out.crc32.part)
+        case "$FAULT" in
+            short) touch "$HIT"; echo 00000000; exit 0 ;;
+            extra) touch "$HIT"; "$REAL_CAT" "$@"; echo cbf43926; exit 0 ;;
+            malformed) touch "$HIT"; printf '00000000\ncbf43926 junk\n'; exit 0 ;;
+            short_kat) touch "$HIT"; printf '0\ncbf43926\n'; exit 0 ;;
+            wrong_kat) touch "$HIT"; printf '00000001\ncbf43926\n'; exit 0 ;;
+            partial) touch "$HIT"; "$REAL_CAT" "$@"; exit 9 ;;
+        esac ;;
+esac
+exec "$REAL_CAT" "$@"
+SH
+cat >"$tmp/bin/head" <<'SH'
+#!/bin/sh
+case "$FAULT:$*" in
+    legacy:*'/tree/old.sdn') touch "$HIT"; exit 9 ;;
+esac
+exec "$REAL_HEAD" "$@"
+SH
+cat >"$tmp/bin/awk" <<'SH'
+#!/bin/sh
+for last do :; done
+case "$*" in *hashes_file=*|*idx.crc32*) ;; *) exec "$REAL_AWK" "$@" ;; esac
+case "$FAULT:$last" in
+    join:*/h/idx.crc32) touch "$HIT"; "$REAL_AWK" "$@"; exit 9 ;;
+    lost_legacy:*/files.txt) touch "$HIT"; rm -f "${last%/*}/legacy_states.tsv" ;;
+    bad_pass:*/files.txt) touch "$HIT"; echo 'PASS — 2 sealed .sdn file(s) checked at HEAD, 10 stale'; exit 0 ;;
+    silent:*/files.txt) touch "$HIT"; exit 0 ;;
+esac
+exec "$REAL_AWK" "$@"
+SH
+chmod +x "$tmp/bin/"*
+cases=0
+check() {
+    fault=$1
+    expected=$2
+    pattern=$3
+    shift 3
+    rm -f "$HIT"
+    rc=0
+    PATH="$tmp/bin:$PATH" FAULT="$fault" sh "$gate" --no-selftest --root "$tmp/repo" "$@" >"$tmp/log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected" ] || ! tail -1 "$tmp/log" | grep -F "$pattern" >/dev/null; then
+        cat "$tmp/log" >&2
+        echo "FAIL $fault expected $expected $pattern got $rc" >&2
+        exit 1
+    fi
+    if [ "$fault" != none ]; then test -f "$HIT"; fi
+    cases=$((cases + 1))
+}
+check none 0 'PASS — 2 sealed' --rev HEAD
+for fault in short extra malformed wrong_kat partial join legacy lost_legacy silent short_kat bad_pass; do
+    check "$fault" 2 'ERROR — nothing was checked' --range HEAD~1..HEAD
+done
+echo changed >current.sdn
+git commit -qam stale
+check none 1 '1 stale: current.sdn' --rev HEAD
+echo unchanged >>other
+git commit -qam unrelated
+check none 0 '0 in range), 0 stale' --range HEAD~1..HEAD
+echo "PASS — $cases seal hash and verdict controls checked"

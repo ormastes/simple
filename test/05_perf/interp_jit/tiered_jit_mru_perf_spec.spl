@@ -1,0 +1,246 @@
+"""
+## Purpose and audience
+Purpose: Benchmark and regression suite for `TieredJitManager` hot paths
+(`record_call`, `get_tier`, `is_compiled`, `invalidate_function`, `cleanup`),
+verifying multi-instance isolation, tier transitions, negative-cache short-circuiting,
+and accurate hotness accounting alongside `[tiered-jit-mru-bench]` timings (INT-05 / CMP-INT-15).
+Audience: compiler, interpreter, and JIT maintainers.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/05_perf/interp_jit/tiered_jit_mru_perf_spec.spl --mode=interpreter`
+and inspect the verdicts and `[tiered-jit-mru-bench]` timing lines.
+"""
+# @req REQ-PERF-INT-05
+# @tag: perf, compiler, interp, jit
+
+use std.spec.{describe, it, expect, step}
+use compiler.interp.execution.tiered_jit.{TieredJitConfig, JitTier}
+use compiler.interp.execution.tiered_jit_manager.{TieredJitManager}
+use std.common.exec_contract.hotspot_service.{SharedExecTier, shared_exec_tier_code}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+fn bench_inc_src(name: text) -> text:
+    "fn " + name + "(x: i64) -> i64:\n    x + 1\n"
+
+fn bench_bad_src(name: text) -> text:
+    "fn " + name + "(x: i64) -> i64:\n    @@@\n"
+
+describe "TieredJitManager hot-path MRU cache & multi-instance isolation":
+    it "isolates multiple TieredJitManager instances sharing identical function names":
+        # @req REQ-PERF-INT-05
+        step("Create two managers with different thresholds and identical function names")
+        val cfg1 = TieredJitConfig(tier1_threshold: 4, tier2_threshold: 1000, debug_mode: false)
+        val cfg2 = TieredJitConfig(tier1_threshold: 100, tier2_threshold: 1000, debug_mode: false)
+        var m1 = TieredJitManager.create(cfg1)
+        var m2 = TieredJitManager.create(cfg2)
+
+        m1.register_function("shared_hot", bench_inc_src("shared_hot"))
+        m2.register_function("shared_hot", bench_inc_src("shared_hot"))
+
+        step("Promote shared_hot in m1 while keeping m2 cold and verify strict isolation")
+        var i: i64 = 0
+        while i < 5:
+            val _t1 = m1.record_call("shared_hot")
+            i = i + 1
+
+        expect(m1.get_tier("shared_hot")).to_equal(JitTier.Fast)
+        expect(m1.is_compiled("shared_hot")).to_equal(true)
+        expect(m1.is_native("shared_hot")).to_equal(true)
+        expect(m1.get_call_count("shared_hot")).to_equal(5)
+
+        expect(m2.get_tier("shared_hot")).to_equal(JitTier.Interpreted)
+        expect(m2.is_compiled("shared_hot")).to_equal(false)
+        expect(m2.is_native("shared_hot")).to_equal(false)
+        expect(m2.jit_created()).to_equal(false)
+        expect(m2.get_call_count("shared_hot")).to_equal(0)
+
+        step("Interleave record_call and get_tier across m1 and m2 on the same name")
+        i = 0
+        while i < 20:
+            val t1 = m1.record_call("shared_hot")
+            val t2 = m2.record_call("shared_hot")
+            expect(t1).to_equal(JitTier.Fast)
+            expect(t2).to_equal(JitTier.Interpreted)
+            expect(m1.get_tier("shared_hot")).to_equal(JitTier.Fast)
+            expect(m2.get_tier("shared_hot")).to_equal(JitTier.Interpreted)
+            i = i + 1
+
+        expect(m1.get_call_count("shared_hot")).to_equal(25)
+        expect(m2.get_call_count("shared_hot")).to_equal(20)
+        expect(m1.get_profile("shared_hot").unwrap().call_count).to_equal(25)
+        expect(m2.get_profile("shared_hot").unwrap().call_count).to_equal(20)
+        expect(m2.jit_created()).to_equal(false)
+
+        step("Cleanup m1 and verify m2 state remains intact")
+        m1.cleanup()
+        expect(m1.get_call_count("shared_hot")).to_equal(0)
+        expect(m1.get_tier("shared_hot")).to_equal(JitTier.Interpreted)
+        expect(m2.get_call_count("shared_hot")).to_equal(20)
+        expect(m2.get_tier("shared_hot")).to_equal(JitTier.Interpreted)
+        expect(m2.record_call("shared_hot")).to_equal(JitTier.Interpreted)
+        expect(m2.get_call_count("shared_hot")).to_equal(21)
+        m2.cleanup()
+
+    it "tracks tier transitions, invalidation, backedges, negative cache, and cleanup accurately":
+        # @req REQ-PERF-INT-05
+        step("Verify cold -> Fast -> invalidate -> re-promote lifecycle")
+        val cfg = TieredJitConfig(tier1_threshold: 4, tier2_threshold: 1000, debug_mode: false)
+        var mgr = TieredJitManager.create(cfg)
+        mgr.register_function("hot_life", bench_inc_src("hot_life"))
+        mgr.register_function("bad_life", bench_bad_src("bad_life"))
+
+        expect(mgr.get_tier("hot_life")).to_equal(JitTier.Interpreted)
+        expect(mgr.is_compiled("hot_life")).to_equal(false)
+
+        var i: i64 = 0
+        while i < 3:
+            expect(mgr.record_call("hot_life")).to_equal(JitTier.Interpreted)
+            i = i + 1
+        expect(mgr.jit_created()).to_equal(false)
+        expect(mgr.get_call_count("hot_life")).to_equal(3)
+
+        # 4th call promotes to Fast
+        expect(mgr.record_call("hot_life")).to_equal(JitTier.Fast)
+        expect(mgr.get_tier("hot_life")).to_equal(JitTier.Fast)
+        expect(mgr.is_compiled("hot_life")).to_equal(true)
+        expect(mgr.is_native("hot_life")).to_equal(true)
+        expect(mgr.get_stats().tier1_compilations).to_equal(1)
+        expect(mgr.get_stats().tier2_compilations).to_equal(0)
+        expect(shared_exec_tier_code(mgr.get_shared_tier("hot_life"))).to_equal(shared_exec_tier_code(SharedExecTier.SandboxedJit))
+
+        # Additional hot calls keep count and tier accurate
+        i = 0
+        while i < 10:
+            expect(mgr.record_call("hot_life")).to_equal(JitTier.Fast)
+            i = i + 1
+        expect(mgr.get_call_count("hot_life")).to_equal(14)
+
+        # Invalidate demotes tier cleanly and clears native_ready & MRU cache
+        mgr.invalidate_function("hot_life", "spec-invalidation")
+        expect(mgr.get_tier("hot_life")).to_equal(JitTier.Interpreted)
+        expect(mgr.is_compiled("hot_life")).to_equal(false)
+        expect(mgr.is_native("hot_life")).to_equal(false)
+        expect(mgr.get_call_count("hot_life")).to_equal(14)
+        expect(shared_exec_tier_code(mgr.get_shared_tier("hot_life")) < shared_exec_tier_code(SharedExecTier.SandboxedJit)).to_equal(true)
+
+        # Separate function: verify backedges + record_call stay synced through MRU
+        mgr.register_function("hot_be", bench_inc_src("hot_be"))
+        i = 0
+        while i < 4:
+            val _tbe = mgr.record_call("hot_be")
+            i = i + 1
+        expect(mgr.get_tier("hot_be")).to_equal(JitTier.Fast)
+        expect(mgr.get_call_count("hot_be")).to_equal(4)
+        val be_dec = mgr.record_backedge("hot_be", 5)
+        expect(be_dec.total_hotness).to_equal(9)
+        expect(mgr.get_call_count("hot_be")).to_equal(9)
+        expect(mgr.record_call("hot_be")).to_equal(JitTier.Fast)
+        expect(mgr.get_call_count("hot_be")).to_equal(10)
+        expect(mgr.get_stats().tier1_compilations).to_equal(2)
+
+        # Negative cache compiles once and stays Interpreted
+        i = 0
+        while i < 20:
+            expect(mgr.record_call("bad_life")).to_equal(JitTier.Interpreted)
+            i = i + 1
+        expect(mgr.compile_failure_count()).to_equal(1)
+        expect(mgr.has_compile_failed("bad_life")).to_equal(true)
+        expect(mgr.get_call_count("bad_life")).to_equal(20)
+        expect(mgr.get_tier("bad_life")).to_equal(JitTier.Interpreted)
+
+        # Cleanup resets everything cleanly
+        mgr.cleanup()
+        expect(mgr.get_call_count("hot_life")).to_equal(0)
+        expect(mgr.get_tier("hot_life")).to_equal(JitTier.Interpreted)
+        expect(mgr.is_compiled("hot_life")).to_equal(false)
+        expect(mgr.jit_created()).to_equal(false)
+        expect(mgr.record_call("hot_life")).to_equal(JitTier.Interpreted)
+        expect(mgr.get_call_count("hot_life")).to_equal(1)
+        mgr.cleanup()
+
+    it "benchmarks CMP-INT-15 record_call and get_tier hot paths":
+        # @req REQ-PERF-INT-05
+        step("Benchmark cold same-fn, Fast same-fn, get_tier, multi-fn, and negative-cache record_call")
+        val n_calls: i64 = 10000
+        val cfg_cold = TieredJitConfig(tier1_threshold: 1000000, tier2_threshold: 10000000, debug_mode: false)
+        var m_cold = TieredJitManager.create(cfg_cold)
+        m_cold.register_function("bench_cold", bench_inc_src("bench_cold"))
+
+        val t0 = rt_time_now_unix_micros()
+        var i: i64 = 0
+        while i < n_calls:
+            val _t = m_cold.record_call("bench_cold")
+            i = i + 1
+        val dt_cold = rt_time_now_unix_micros() - t0
+        expect(m_cold.get_call_count("bench_cold")).to_equal(n_calls)
+        expect(m_cold.get_tier("bench_cold")).to_equal(JitTier.Interpreted)
+        expect(m_cold.jit_created()).to_equal(false)
+        m_cold.cleanup()
+
+        val cfg_fast = TieredJitConfig(tier1_threshold: 4, tier2_threshold: 1000000, debug_mode: false)
+        var m_fast = TieredJitManager.create(cfg_fast)
+        m_fast.register_function("bench_fast", bench_inc_src("bench_fast"))
+        var w: i64 = 0
+        while w < 4:
+            val _tw = m_fast.record_call("bench_fast")
+            w = w + 1
+        expect(m_fast.get_tier("bench_fast")).to_equal(JitTier.Fast)
+
+        val t1 = rt_time_now_unix_micros()
+        i = 0
+        while i < n_calls:
+            val _tf = m_fast.record_call("bench_fast")
+            i = i + 1
+        val dt_fast = rt_time_now_unix_micros() - t1
+        expect(m_fast.get_call_count("bench_fast")).to_equal(n_calls + 4)
+
+        val t2 = rt_time_now_unix_micros()
+        var fast_hits: i64 = 0
+        i = 0
+        while i < n_calls:
+            if m_fast.get_tier("bench_fast") == JitTier.Fast:
+                fast_hits = fast_hits + 1
+            i = i + 1
+        val dt_tier = rt_time_now_unix_micros() - t2
+        expect(fast_hits).to_equal(n_calls)
+        m_fast.cleanup()
+
+        var m_multi = TieredJitManager.create(cfg_cold)
+        val names = ["fn_0", "fn_1", "fn_2", "fn_3", "fn_4", "fn_5", "fn_6", "fn_7"]
+        for nm in names:
+            m_multi.register_function(nm, bench_inc_src(nm))
+        val t3 = rt_time_now_unix_micros()
+        i = 0
+        while i < n_calls:
+            val _tm = m_multi.record_call(names[i % 8])
+            i = i + 1
+        val dt_multi = rt_time_now_unix_micros() - t3
+        expect(m_multi.get_call_count("fn_0")).to_equal(1250)
+        expect(m_multi.get_call_count("fn_7")).to_equal(1250)
+        m_multi.cleanup()
+
+        var m_fail = TieredJitManager.create(cfg_fast)
+        m_fail.register_function("bench_bad", bench_bad_src("bench_bad"))
+        w = 0
+        while w < 4:
+            val _tb = m_fail.record_call("bench_bad")
+            w = w + 1
+        expect(m_fail.compile_failure_count()).to_equal(1)
+
+        val t4 = rt_time_now_unix_micros()
+        i = 0
+        while i < n_calls:
+            val _tb2 = m_fail.record_call("bench_bad")
+            i = i + 1
+        val dt_fail = rt_time_now_unix_micros() - t4
+        expect(m_fail.get_call_count("bench_bad")).to_equal(n_calls + 4)
+        expect(m_fail.compile_failure_count()).to_equal(1)
+        m_fail.cleanup()
+
+        print "[tiered-jit-mru-bench] cold_same_10k={dt_cold}us fast_same_10k={dt_fast}us get_tier_10k={dt_tier}us multi8_10k={dt_multi}us neg_cache_10k={dt_fail}us"
+        expect(dt_cold >= 0).to_equal(true)
+        expect(dt_fast >= 0).to_equal(true)
+        expect(dt_tier >= 0).to_equal(true)
+        expect(dt_multi >= 0).to_equal(true)
+        expect(dt_fail >= 0).to_equal(true)

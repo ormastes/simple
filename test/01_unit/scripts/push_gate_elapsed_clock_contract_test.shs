@@ -1,0 +1,92 @@
+#!/bin/sh
+# Test real gate accounting under a controlled backwards realtime step.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+. "$root/scripts/check/lib/gate-clock.shs"
+sed -n '/^push_elapsed_ms() {$/,/^# run_three_push_gates_parallel:/p'     "$root/scripts/check/check-push-must-pass.shs" > "$work/gates.sh"
+. "$work/gates.sh"
+
+REAL_TIMEOUT=$(command -v timeout || command -v gtimeout)
+CLOCK_FIXTURE="$work/wall"
+TIMEOUT_LOG="$work/timeout.log"
+export REAL_TIMEOUT CLOCK_FIXTURE TIMEOUT_LOG
+mkdir -p "$work/bin"
+cat > "$work/bin/date" <<'EOF'
+#!/bin/sh
+cat "$CLOCK_FIXTURE"
+EOF
+cat > "$work/bin/probe-timeout" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$3" >> "$TIMEOUT_LOG"
+exec "$REAL_TIMEOUT" "$@"
+EOF
+cat > "$work/rewind.sh" <<'EOF'
+printf '%s\n' 1999999991000000000 > "$CLOCK_FIXTURE"
+sleep 0.12
+EOF
+cat > "$work/quick.sh" <<'EOF'
+exit 0
+EOF
+cat > "$work/slow.sh" <<'EOF'
+sleep 3
+EOF
+chmod +x "$work/bin/date" "$work/bin/probe-timeout"
+PATH="$work/bin:$PATH"
+TIMEOUT_BIN="$work/bin/probe-timeout"
+export PATH
+
+reset_budget() {
+    MUST_CHECK_BUDGET_MS=120000
+    MUST_CHECK_BUDGET_SPENT_MS=0
+    MUST_CHECK_BUDGET_OVERRUN=""
+    MUST_CHECK_BLOCKING_RUN=0
+    printf '%s\n' 2000000000000000000 > "$CLOCK_FIXTURE"
+    : > "$TIMEOUT_LOG"
+}
+
+assert_charge() {
+    if [ "$MUST_CHECK_BUDGET_SPENT_MS" -lt 100 ] ||
+        [ "$MUST_CHECK_BUDGET_SPENT_MS" -ge "$MUST_CHECK_BUDGET_MS" ]; then
+        echo "FAIL — blocking time was not charged: ${MUST_CHECK_BUDGET_SPENT_MS}ms" >&2
+        exit 1
+    fi
+}
+
+gate_clock_init
+reset_budget
+run_push_gate sequential true "$work/rewind.sh"
+assert_charge
+run_push_gate next true "$work/quick.sh"
+awk 'NR == 1 && $1 != 120 { exit 1 }
+     NR == 2 { if ($1 >= 120) exit 1; found = 1 }
+     END { if (!found) exit 1 }' "$TIMEOUT_LOG"
+
+reset_budget
+push_gate_defer_begin
+run_push_gate parallel-rewind true "$work/rewind.sh"
+run_push_gate parallel-quick true "$work/quick.sh"
+push_gate_defer_collect
+assert_charge
+
+reset_budget
+MUST_CHECK_BUDGET_MS=200
+if run_push_gate deadline true "$work/slow.sh"; then
+    echo 'FAIL — the blocking deadline allowed a slow gate to pass' >&2
+    exit 1
+fi
+[ "$MUST_CHECK_BUDGET_OVERRUN" = deadline ]
+
+reset_budget
+GATE_CLOCK_BACKEND=wall
+run_push_gate legacy-wall true "$work/rewind.sh"
+[ "$MUST_CHECK_BUDGET_SPENT_MS" -eq "$MUST_CHECK_BUDGET_MS" ]
+if run_push_gate legacy-next true "$work/quick.sh"; then
+    echo 'FAIL — a backwards wall step restored the blocking budget' >&2
+    exit 1
+fi
+[ "$MUST_CHECK_BUDGET_OVERRUN" = legacy-next ]
+
+echo 'PASS — sequential and parallel elapsed accounting, deadline, and backwards fallback'

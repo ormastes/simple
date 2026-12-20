@@ -1,0 +1,83 @@
+# Prevention spec for windows_symlink_stub_app_dirs_break_cli_closure_2026-11-14.
+#
+# The reproducer (windows_app_symlink_rewrite_spec.spl) pins the four trace32
+# app names. This spec guards the CLASS: the stub detector must classify by
+# SHAPE (single-line relative path made of [A-Za-z0-9_.-/]), never by the
+# trace32 names, and must never mistake real source for a stub, because a
+# false positive redirects a real source file to another directory.
+use std.spec.{describe, it, expect}
+use compiler.driver.driver_entry_closure_core.{driver_detect_git_symlink_stub_text_v1}
+
+fn _repeat_char(ch: text, n: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < n:
+        out = out + ch
+        i = i + 1
+    out
+
+fn _is_stub(content: text) -> bool:
+    driver_detect_git_symlink_stub_text_v1(content).is_some()
+
+describe "git symlink stub detection is shape based":
+    it "accepts any single-line relative target regardless of directory names":
+        for target in [
+            "../../examples/other_tool/cli",
+            "../lib/common",
+            "a/b",
+            "./x/y",
+            "../z",
+            "deep/er/and/deeper/still/dir_name-1.2",
+            "UPPER/Case_9"
+        ]:
+            val got = driver_detect_git_symlink_stub_text_v1(target)
+            expect(got.is_some()).to_equal(true)
+            expect(got ?? "").to_equal(target)
+
+    it "strips only trailing LF and CR and keeps the target text exact":
+        val target = "../../examples/x/y"
+        for suffix in ["", "\n", "\r\n", "\n\n", "\r", "\r\n\r\n"]:
+            expect(driver_detect_git_symlink_stub_text_v1(target + suffix) ?? "NONE").to_equal(target)
+        expect(_is_stub("\n" + target)).to_equal(false)
+        expect(_is_stub(" " + target)).to_equal(false)
+        expect(_is_stub(target + " ")).to_equal(false)
+        expect(_is_stub(target + "\t")).to_equal(false)
+
+    it "rejects multi-line content so real source is never rewritten":
+        expect(_is_stub("../a/b\n../c/d")).to_equal(false)
+        expect(_is_stub("../a/b\nfn main(): 0")).to_equal(false)
+        expect(_is_stub("../a/b\r\nx")).to_equal(false)
+
+    it "rejects every character outside the path alphabet":
+        for bad in [" ", "\t", ":", "{", "}", "(", ")", "=", "\"", "'", "#", "\\", "*", "?", "<", ">", "|", "$", "@", "%", ","]:
+            expect(_is_stub("../a" + bad + "b/c")).to_equal(false)
+
+    it "rejects targets that are not a relative path shape":
+        expect(_is_stub("")).to_equal(false)
+        expect(_is_stub("\n")).to_equal(false)
+        expect(_is_stub("\r\n")).to_equal(false)
+        expect(_is_stub("noslash")).to_equal(false)
+        expect(_is_stub(".")).to_equal(false)
+        expect(_is_stub("..")).to_equal(false)
+        expect(_is_stub("/abs/path")).to_equal(false)
+        expect(_is_stub("trailing/")).to_equal(false)
+        expect(_is_stub("dou//ble")).to_equal(false)
+        expect(_is_stub("/")).to_equal(false)
+
+    it "rejects typical one-line source files that happen to be short":
+        expect(_is_stub("pass")).to_equal(false)
+        expect(_is_stub("pass\n")).to_equal(false)
+        expect(_is_stub("val x = 1 / 2")).to_equal(false)
+        expect(_is_stub("use std.spec.{describe}")).to_equal(false)
+        expect(_is_stub("# comment/with/slashes")).to_equal(false)
+        expect(_is_stub("// c style/comment")).to_equal(false)
+
+    it "enforces the 512 byte length bound exactly":
+        val at_limit = "a/" + _repeat_char("b", 510)
+        val over_limit = "a/" + _repeat_char("b", 511)
+        expect(at_limit.byte_len()).to_equal(512)
+        expect(over_limit.byte_len()).to_equal(513)
+        expect(_is_stub(at_limit)).to_equal(true)
+        expect(_is_stub(at_limit + "\n")).to_equal(true)
+        expect(_is_stub(over_limit)).to_equal(false)
+        expect(_is_stub(over_limit + "\r\n")).to_equal(false)

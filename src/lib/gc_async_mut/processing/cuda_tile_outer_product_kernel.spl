@@ -1,0 +1,142 @@
+"""One-warp compact binary16 outer-product entry for the scalar CUDA Tile module."""
+
+fn processing_cuda_tile_outer_product_eligible(rows: i64, cols: i64, depth: i64,
+        tile_rows: i64, tile_cols: i64) -> bool:
+    if depth != 1 or rows <= 0 or cols <= 0 or rows > 32:
+        return false
+    cols <= 32 / rows and tile_rows >= rows and tile_cols >= cols
+
+# Appended to the existing module after its PTX version and target declarations.
+# Uses the same ten-word launch packet as processing_tile_gemm. Word dimensions
+# are compared with the actual block coordinates before any memory access.
+val TILE_CUDA_OUTER_PRODUCT_PTX_BODY: text = """
+
+.visible .entry processing_tile_gemm_outer_product_f16(
+    .param .u64 output,
+    .param .u64 left_input,
+    .param .u64 right_input,
+    .param .u64 rows,
+    .param .u64 cols,
+    .param .u64 depth,
+    .param .u64 tile_rows,
+    .param .u64 tile_cols,
+    .param .u64 inner_step,
+    .param .u64 relu
+) {
+    .reg .pred %p<3>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<7>;
+    .reg .b64 %d<12>;
+    .reg .f32 %f<3>;
+
+    mov.u32 %r0, %ntid.x;
+    mov.u32 %r1, %ntid.y;
+    mov.u32 %r2, %ntid.z;
+    mul.lo.u32 %r3, %r0, %r1;
+    setp.gt.u32 %p0, %r3, 32;
+    setp.ne.or.u32 %p0, %r2, 1, %p0;
+    mov.u32 %r4, %nctaid.x;
+    mov.u32 %r5, %nctaid.y;
+    mov.u32 %r6, %nctaid.z;
+    setp.ne.or.u32 %p0, %r4, 1, %p0;
+    setp.ne.or.u32 %p0, %r5, 1, %p0;
+    setp.ne.or.u32 %p0, %r6, 1, %p0;
+
+    cvt.u64.u32 %d0, %r1;
+    cvt.u64.u32 %d1, %r0;
+    ld.param.u64 %d2, [rows];
+    ld.param.u64 %d3, [cols];
+    ld.param.u64 %d4, [depth];
+    ld.param.u64 %d5, [tile_rows];
+    ld.param.u64 %d6, [tile_cols];
+    ld.param.u64 %d7, [inner_step];
+    setp.ne.or.u64 %p0, %d2, %d0, %p0;
+    setp.ne.or.u64 %p0, %d3, %d1, %p0;
+    setp.ne.or.u64 %p0, %d4, 1, %p0;
+    setp.lt.or.u64 %p0, %d5, %d2, %p0;
+    setp.lt.or.u64 %p0, %d6, %d3, %p0;
+    setp.eq.or.u64 %p0, %d7, 0, %p0;
+    @%p0 bra done;
+
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, %tid.y;
+    mad.lo.u32 %r4, %r3, %r0, %r2;
+    ld.param.u64 %d8, [left_input];
+    ld.param.u64 %d9, [right_input];
+    ld.param.u64 %d10, [output];
+    mad.wide.u32 %d8, %r3, 2, %d8;
+    mad.wide.u32 %d9, %r2, 2, %d9;
+    mad.wide.u32 %d10, %r4, 4, %d10;
+    ld.global.b16 %h0, [%d8];
+    ld.global.b16 %h1, [%d9];
+    cvt.f32.f16 %f0, %h0;
+    cvt.f32.f16 %f1, %h1;
+    // Any finite binary16 product fits in binary32 exactly (22 bits of
+    // significand, magnitude from 2^-48 through less than 2^32). The
+    // positive-zero seed makes fused and separately rounded results agree.
+    fma.rn.f32 %f2, %f0, %f1, 0f00000000;
+
+    ld.param.u64 %d11, [relu];
+    setp.ne.u64 %p1, %d11, 0;
+    setp.lt.and.f32 %p2, %f2, 0f00000000, %p1;
+    @%p2 mov.f32 %f2, 0f00000000;
+    st.global.f32 [%d10], %f2;
+
+done:
+    ret;
+}
+"""
+
+fn processing_cuda_tile_outer_product_entry(rows: i64, cols: i64, relu: bool) -> text:
+    val mode = if relu: "relu" else: "plain"
+    "processing_tile_outer_product_fixed_{rows}x{cols}_{mode}"
+
+fn processing_cuda_tile_outer_product_specialized_ptx(rows: i64, cols: i64) -> text:
+    if not processing_cuda_tile_outer_product_eligible(rows, cols, 1, rows, cols):
+        return ""
+    val template = TILE_CUDA_OUTER_PRODUCT_SPECIALIZED_TEMPLATE.replace("MROWS", rows.to_text()).replace("NCOLS", cols.to_text())
+    val plain = template.replace("MODE", "plain").replace("RELU_EPILOGUE", "")
+    val relu_epilogue = "    setp.lt.f32 %p1, %f2, 0f00000000;\n    @%p1 mov.f32 %f2, 0f00000000;"
+    val relu = template.replace("MODE", "relu").replace("RELU_EPILOGUE", relu_epilogue)
+    ".version 7.0\n.target sm_53\n.address_size 64\n\n" + plain + "\n" + relu + "\n"
+
+# A shape-specific module holds exactly two immutable entries, one per epilogue.
+val TILE_CUDA_OUTER_PRODUCT_SPECIALIZED_TEMPLATE: text = """.visible .entry processing_tile_outer_product_fixed_MROWSxNCOLS_MODE(
+    .param .u64 output,
+    .param .u64 left_input,
+    .param .u64 right_input
+)
+.reqntid NCOLS, MROWS, 1
+{
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<3>;
+    .reg .b64 %d<3>;
+    .reg .f32 %f<3>;
+
+    // Device launch proof handles block extent via .reqntid. No caller
+    // may launch a multi-block grid against the same compact result.
+
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %tid.y;
+    mad.lo.u32 %r2, %r1, NCOLS, %r0;
+    ld.param.u64 %d0, [left_input];
+    ld.param.u64 %d1, [right_input];
+    ld.param.u64 %d2, [output];
+    mad.wide.u32 %d0, %r1, 2, %d0;
+    mad.wide.u32 %d1, %r0, 2, %d1;
+    mad.wide.u32 %d2, %r2, 4, %d2;
+    ld.global.b16 %h0, [%d0];
+    ld.global.b16 %h1, [%d1];
+    cvt.f32.f16 %f0, %h0;
+    cvt.f32.f16 %f1, %h1;
+    fma.rn.f32 %f2, %f0, %f1, 0f00000000;
+RELU_EPILOGUE
+    st.global.f32 [%d2], %f2;
+done:
+    ret;
+}
+"""
+
+export processing_cuda_tile_outer_product_entry, processing_cuda_tile_outer_product_specialized_ptx
+export TILE_CUDA_OUTER_PRODUCT_PTX_BODY, processing_cuda_tile_outer_product_eligible

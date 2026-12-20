@@ -1,0 +1,86 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+describe "Vulkan DrawIR no-readback presentation":
+    it "submits a fenced frame without invoking backend present or readback":
+        val draw_ir = file_read(
+            "src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl")
+        expect(draw_ir).to_contain(
+            "fn engine2d_draw_ir_adv_strict_vulkan_submit_with_images(")
+        expect(draw_ir).to_contain(
+            "val finalized = if submitted: eng.finalize_compute_frame_no_readback() else: false")
+        expect(draw_ir).to_contain(
+            "no_readback and readback_bytes == 0 and backend_handle > 0")
+        expect(draw_ir).to_contain(
+            "fn engine2d_draw_ir_adv_composition_window_present_with_images(")
+        expect(draw_ir).to_contain(
+            "engine, composition, true, images, false, false, false)")
+        expect(draw_ir).to_contain(
+            "fn engine2d_draw_ir_adv_composition_owner_device_resident_with_images(")
+
+    it "publishes native identities only from a healthy Vulkan backend":
+        val engine = file_read(
+            "src/lib/gc_async_mut/gpu/engine2d/engine.spl")
+        expect(engine).to_contain("fn vulkan_framebuffer_handle() -> i64")
+        expect(engine).to_contain("fn vulkan_device_identity() -> i64")
+        expect(engine).to_contain("fn vulkan_submission_generation() -> i64")
+        val backend = file_read(
+            "src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl")
+        expect(backend).to_contain(
+            "fn vulkan_submitted_framebuffer_handle(backend: VulkanBackend)")
+        expect(backend).to_contain("if not _vulkan_submission_is_proven(backend): return 0")
+        expect(backend).to_contain("backend.cpu_fallback_used")
+        expect(backend).to_contain("backend.completion_unknown")
+        expect(backend).to_contain("if not backend.initialized: return false")
+        expect(backend).to_contain("if backend.observed_device_submit_count <= 0: return false")
+        expect(backend).to_contain(
+            "backend.observed_device_fence_count >= backend.observed_device_submit_count")
+
+    it "routes hosted WM normal frames through direct present with explicit fallback readback":
+        val compositor = file_read(
+            "src/os/compositor/compositor_engine2d.spl")
+        val host_core = file_read(
+            "src/os/compositor/host_compositor_core.spl")
+        val hosted = file_read("src/os/hosted/hosted_entry.spl")
+        expect(compositor).to_contain("fn window_present_enabled() -> bool:")
+        expect(compositor).to_contain(
+            "engine2d_draw_ir_adv_composition_window_present_with_images")
+        expect(compositor).to_contain(
+            "receipt.present_mode == \"window-swapchain\"")
+        expect(compositor).to_contain(
+            "receipt.no_readback and receipt.completion_known")
+        expect(compositor).to_contain("self.engine.read_pixels()")
+        expect(host_core).to_contain("if executor.window_present_enabled():")
+        expect(host_core).to_contain(
+            "executor.render_draw_ir_composition_resources_window_revision_damaged(")
+        expect(host_core).to_contain("if (not host_wm_draw_ir_result_valid(")
+        expect(hosted).to_contain(
+            "Engine2dCompositorBackend.create_vulkan_external_window_present(")
+        expect(hosted).to_contain("if not raster.window_present_enabled():")
+        expect(hosted).to_contain("hosted_winit_present_pure_simple_pixels(")
+        expect(hosted).to_contain("elif raster.window_present_enabled():")
+        expect(hosted).to_contain("comp.represent_retained_engine2d(raster)")
+
+    it "binds and consumes each direct candidate exactly once":
+        val compositor = file_read(
+            "src/os/compositor/compositor_engine2d.spl")
+        val host_core = file_read(
+            "src/os/compositor/host_compositor_core.spl")
+        val surface_owner = file_read(
+            "src/os/compositor/compositor_gpu_surface_owner.spl")
+        expect(host_core).to_contain(
+            "self._offer_gpu_surface_frame(executor, resources)")
+        expect(host_core).to_contain(
+            "self.gpu_surface_owner.begin_provider_attempt()")
+        expect(host_core).to_contain(
+            "self.gpu_surface_owner.quarantine_after_provider_attempt(")
+        expect(host_core).to_contain(
+            "self._accept_gpu_surface_frame(executor)")
+        expect(surface_owner).to_contain(
+            "if self.state != COMPOSITOR_GPU_SURFACE_READY:")
+        expect(surface_owner).to_contain(
+            "self.state = COMPOSITOR_GPU_SURFACE_OFFERED")
+        expect(compositor).to_contain("hosted_vulkan_present_identity_valid(")
+        expect(compositor).to_contain("hosted_vulkan_present_revision_valid(")
+        expect(compositor).to_contain("_engine2d_compositor_clear_override(self.id)")
+        expect(compositor).to_contain("self.invalidate_frame_receipt()")

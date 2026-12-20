@@ -1,0 +1,60 @@
+# Purpose: U03 offscreen useful content and input target acceptance.
+# @req REQ-SSPEC-LIB
+"""A label/button scene through the selected Tiny GUI and software surface.
+
+The memory adapter receipt proves content delivery to a bounded buffer, not
+desktop presentation, OS input latency or process memory.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.tiny.common.abi.{TINY_2D_CAP_DRAW_STREAM_V1}
+use std.tiny.common.event.{TinyEvent, TINY_EVENT_POINTER_DOWN}
+use std.tiny.common.types.{TinyHandle, TinyPoint, TinyRect}
+use std.tiny.gui.component.{TINY_COMPONENT_BUTTON}
+use std.tiny.gui.state.{TinyGuiState}
+use std.tiny.gui.event_dispatch.{tiny_gui_dispatch}
+use std.tiny.draw.writer.{TinyDrawWriter}
+use std.tiny.engine2d.software.{TinySoftware2D}
+use std.tiny.engine2d.pixel_format.{TINY_PIXEL_ARGB8888}
+use os.apps.tiny_browser.memory_ports.{TinyMemoryPresent}
+
+describe "U03 tiny GUI useful offscreen component":
+    it "presents a nonblank labeled button and dispatches a click to it":
+        step("Create one bounded button and write the matching background, rectangle and glyph commands")
+        var state = TinyGuiState.bounded(1)
+        val bounds = TinyRect(x: 1, y: 1, width: 5, height: 4)
+        val added = state.add(TinyHandle.invalid(), TINY_COMPONENT_BUTTON, bounds, "A")
+        expect(added.is_ok()).to_equal(true)
+        var writer = TinyDrawWriter.create(32)
+        expect(writer.clear(-16777216).is_ok()).to_equal(true)
+        expect(writer.fill_rect(1, 1, 5, 4, -65536).is_ok()).to_equal(true)
+        expect(writer.glyph_mono(2, 2, 3, 2, -1, [5, 2]).is_ok()).to_equal(true)
+        expect(writer.end_stream().is_ok()).to_equal(true)
+
+        step("Execute the stream and deliver the rendered surface to the memory presentation adapter")
+        var renderer = TinySoftware2D.create(8, 6, TINY_PIXEL_ARGB8888)
+        val executed = renderer.execute_stream(writer.envelope(TINY_2D_CAP_DRAW_STREAM_V1))
+        expect(executed.is_ok()).to_equal(true)
+        var present = TinyMemoryPresent.create(8, 6, 1)
+        val started = present.begin([TinyRect(x: 0, y: 0, width: 8, height: 6)], 1)
+        val surface = renderer.surface_receipt()
+        val finished = present.finish(surface)
+        expect(started.is_ok()).to_equal(true)
+        expect(finished.is_ok()).to_equal(true)
+        expect(present.frame_count).to_equal(1)
+        expect(present.last_surface.frame_id).to_equal(1)
+        expect(present.last_surface.pixel_count).to_equal(48)
+        expect(present.last_surface.pixels[0]).to_equal(-16777216)
+        expect(present.last_surface.pixels[9]).to_equal(-65536)
+        expect(present.last_surface.pixels[18]).to_equal(-1)
+        expect(present.last_surface.pixels[19]).to_equal(-65536)
+        expect(present.last_surface.pixels[20]).to_equal(-1)
+        expect(present.last_surface.checksum).to_equal(surface.checksum)
+
+        step("Click within the visible button and require the corresponding target")
+        val click = TinyEvent(kind: TINY_EVENT_POINTER_DOWN, point: TinyPoint(x: 3, y: 2), code: 0, value: 0)
+        val dispatched = tiny_gui_dispatch(state, click)
+        expect(dispatched.status.is_ok()).to_equal(true)
+        expect(dispatched.target_index).to_equal(0)
+        expect(dispatched.changed).to_equal(true)

@@ -1,0 +1,119 @@
+# @cover src/compiler/70.backend/backend/runtime_c_compile_pool_v1.spl
+# @cover src/runtime/platform/windows_command_line_private.h
+# doc/08_tracking/bug/windows_runtime_c_cmd_fallback_unowned_and_unquoted_metachars_2026-12-16.md
+
+use std.spec.{describe, it, expect}
+use compiler.backend.runtime_c_compile_pool_v1.{
+    runtime_c_shell_invocation_for_v1,
+    runtime_c_windows_redirected_refusal_policy_v1
+}
+use std.nogc_sync_mut.io_runtime.{
+    host_os, process_run, file_exists, file_write, file_read_nullable,
+    file_delete, dir_create_all, dir_remove_all
+}
+use std.nogc_sync_mut.fs.host_path.{host_path_native}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+
+fn _win_temp_root() -> text:
+    val raw = env_get("TEMP") ?? env_get("TMP") ?? "/tmp"
+    host_path_native(raw).replace("\\", "/")
+
+describe "runtime C compile pool cmd.exe metacharacter quoting and Windows C selfcheck":
+    it "quotes every cmd.exe metacharacter and empty argument":
+        val metachars = [
+            "a&b", "a|b", "a^b", "C:/Program Files (x86)/clang.exe",
+            "a<b", "a>b", "a;b", "a,b", "a=b", "a!b", "a\tb", ""
+        ]
+        for arg in metachars:
+            val inv = runtime_c_shell_invocation_for_v1(true, "C:/llvm/bin/clang.exe", [arg], "C:/t/a.log")
+            expect(inv.0).to_equal("cmd.exe")
+            expect(inv.1.len()).to_equal(2)
+            expect(inv.1[0]).to_equal("/c")
+            expect(inv.1[1]).to_contain("\"" + arg + "\"")
+
+    it "fails closed with empty invocation on unsafe cmd chars or empty inputs":
+        val unsafe_args = ["a\"b", "%PATH%", "a\rb", "a\nb"]
+        for bad in unsafe_args:
+            val inv_arg = runtime_c_shell_invocation_for_v1(true, "C:/llvm/bin/clang.exe", [bad], "C:/t/a.log")
+            expect(inv_arg.0).to_equal("")
+            expect(inv_arg.1.len()).to_equal(0)
+
+            val inv_cc = runtime_c_shell_invocation_for_v1(true, bad, ["-c"], "C:/t/a.log")
+            expect(inv_cc.0).to_equal("")
+            expect(inv_cc.1.len()).to_equal(0)
+
+            val inv_log = runtime_c_shell_invocation_for_v1(true, "C:/llvm/bin/clang.exe", ["-c"], bad)
+            expect(inv_log.0).to_equal("")
+            expect(inv_log.1.len()).to_equal(0)
+
+        val inv_empty_cc = runtime_c_shell_invocation_for_v1(true, "", ["-c"], "C:/t/a.log")
+        expect(inv_empty_cc.0).to_equal("")
+        expect(inv_empty_cc.1.len()).to_equal(0)
+
+        val inv_empty_log = runtime_c_shell_invocation_for_v1(true, "C:/llvm/bin/clang.exe", ["-c"], "")
+        expect(inv_empty_log.0).to_equal("")
+        expect(inv_empty_log.1.len()).to_equal(0)
+
+    it "exposes fail-closed Windows redirected refusal policy":
+        val policy = runtime_c_windows_redirected_refusal_policy_v1("owner quarantined")
+        expect(policy.0).to_equal(-1)
+        expect(policy.1).to_equal(false)
+        expect(policy.2).to_contain("Windows owned redirected spawn refused")
+        expect(policy.2).to_contain("owner quarantined")
+        expect(policy.2).to_contain("refusing unowned cmd.exe fallback")
+
+    it "runs live cmd.exe with (x86) and & in paths without shell injection":
+        if host_os() != "windows":
+            val inv = runtime_c_shell_invocation_for_v1(true, "C:/Program Files (x86)/llvm & cc/clang.exe", ["-DFLAG=1", "unit(1).c"], "C:/t/a&b.log")
+            expect(inv.0).to_equal("cmd.exe")
+            expect(inv.1[1]).to_contain("\"C:/Program Files (x86)/llvm & cc/clang.exe\"")
+            expect(inv.1[1]).to_contain("\"-DFLAG=1\"")
+            expect(inv.1[1]).to_contain("\"unit(1).c\"")
+            expect(inv.1[1]).to_contain("\"C:/t/a&b.log\"")
+            return
+        val base = _win_temp_root() + "/simple_qf4_meta_repro"
+        val _clean = dir_remove_all(base)
+        val tool_dir = base + "/Program Files (x86)/cc & bin"
+        expect(dir_create_all(tool_dir)).to_equal(true)
+        val bat_path = tool_dir + "/mock_cc.cmd"
+        val log_path = base + "/out (x86) & log.txt"
+        val sentinel = base + "/INJECTED.txt"
+        val _del_s = file_delete(sentinel)
+        val _del_l = file_delete(log_path)
+        val wrote = file_write(bat_path, "@echo off\r\necho QUOTED_ARG=[%~1]\r\nexit /b 0\r\n")
+        expect(wrote).to_equal(true)
+        val arg = "unit (x86) & safe"
+        val inv = runtime_c_shell_invocation_for_v1(true, bat_path, [arg], log_path)
+        expect(inv.0).to_equal("cmd.exe")
+        val (_out, _err, code) = process_run(inv.0, inv.1)
+        val captured = file_read_nullable(log_path) ?? ""
+        val injected_exists = file_exists(sentinel)
+        val _rm = dir_remove_all(base)
+        expect(code).to_equal(0)
+        expect(captured).to_contain("QUOTED_ARG=[unit (x86) & safe]")
+        expect(injected_exists).to_equal(false)
+
+    it "passes C runtime windows_command_line_private.h selfcheck via clang":
+        if host_os() != "windows":
+            return
+        val base = _win_temp_root() + "/simple_qf4_c_selfcheck"
+        val _clean = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+        val exe_path = base + "/rt_windows_command_line_quoting_selfcheck.exe"
+        val (c_out, c_err, c_code) = process_run("clang", [
+            "-DRT_PROCESS_OWNED_CORE_ONLY",
+            "-I", "src/runtime",
+            "-I", "src/runtime/include",
+            "-o", exe_path,
+            "src/runtime/test/rt_windows_command_line_quoting_selfcheck.c",
+            "src/runtime/runtime_process_owned.c",
+            "-lshell32"
+        ])
+        expect(c_code).to_equal(0)
+        val (r_out, r_err, r_code) = process_run(exe_path, [])
+        val _rm = dir_remove_all(base)
+        expect(r_code).to_equal(0)
+        expect(r_out).to_contain("PASS:")
+        expect(r_out).to_contain("0 failure(s)")
+        expect(r_out).to_contain("explicit cmd.exe /c emits /D /S")
+        expect(r_out).to_contain("explicit cmd.exe /D /c payload built with /D /S")

@@ -1,0 +1,115 @@
+"""
+## Purpose and audience
+Purpose: a box with a `transform` other than none is the containing block
+of its `position:fixed` descendants (CSS Transforms 1 sec. 2): the fixed
+box is placed, `%`-resolved and overflow-clipped against that ancestor's
+padding box, not the viewport. A fixed box with no transformed ancestor
+keeps the viewport, whatever positioned or clipping boxes sit in between.
+Companion of `abspos_containing_block_ancestor_chrome159_spec.spl` and
+`abspos_overflow_clip_containing_block_chrome159_spec.spl`.
+Audience: layout (`simple_web_html_layout_renderer_layout_engine.spl`
+`abspos_containing_block_pass`, `abs_cb_containing_width`) and paint
+(`simple_web_html_layout_renderer_paint_raster.spl` `build_ancestor_clip_cache`).
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --window-size=400,300`, screenshots at
+device scale 1 and 4, measured 2026-11-29: the device bounding box and
+pixel count of #aa0000 (whole viewport, or each half for P3).
+
+| page | case | Chrome CSS bbox |
+|------|------|-----------------|
+| P1 | abs wrapper (20,20) > static box margin (10,5) translate(7px,4px) > fixed 30x20 at (15,12) | 52..81 41..60 |
+| P2 | static translateX(0) overflow:hidden 50x50 at (265,35) > fixed 60x60 at (-20,10): clipped | 265..304 45..84 |
+| P3 left | static translateX(0) 100x60 padding 10 at (25,165) > fixed left:10% top:25% width:25% | 37..66 185..204 |
+| P3 right | abs translateX(0) 180x140 at (205,155) > fixed right:10% bottom:25% | 337..366 240..259 |
+| P4 | no transform: abs > relative overflow:hidden > fixed left:62.5% top:200px: viewport, unclipped | 250..289 200..229 |
+| P5 | three abs translateX(0) 120x100 at (10|140|270, 10) > fixed `inset:10%` / four 10px insets / `height:50%` | 22..117 20..99, 150..249 20..99, 270..279 10..59 |
+"""
+
+"""
+Traceability: REQ-WEB-001 — a transformed ancestor is the containing block of position:fixed descendants (CSS Transforms 1 sec. 2).
+"""
+# @tag: unit, browser_engine, device_scale, layout, paint, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 300
+
+val P1: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"position:absolute;left:20px;top:20px;width:100px;height:80px\"><div style=\"margin-left:10px;margin-top:5px;width:100px;height:80px;transform:translate(7px,4px)\"><div style=\"position:fixed;left:15px;top:12px;width:30px;height:20px;background:#aa0000\"></div></div></div></body></html>"
+val P2: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"position:absolute;left:205px;top:5px;width:180px;height:140px\"><div style=\"margin-left:60px;margin-top:30px;width:50px;height:50px;transform:translateX(0);overflow:hidden\"><div style=\"position:fixed;left:-20px;top:10px;width:60px;height:60px;background:#aa0000\"></div></div></div></body></html>"
+val P3: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"position:absolute;left:5px;top:155px;width:180px;height:140px\"><div style=\"margin-left:20px;margin-top:10px;width:100px;height:60px;padding:10px;transform:translateX(0)\"><div style=\"position:fixed;left:10%;top:25%;width:25%;height:20px;background:#aa0000\"></div></div></div><div style=\"position:absolute;left:205px;top:155px;width:180px;height:140px;transform:translateX(0)\"><div style=\"position:fixed;right:10%;bottom:25%;width:30px;height:20px;background:#aa0000\"></div></div></body></html>"
+val P4: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"position:absolute;left:205px;top:155px;width:180px;height:140px\"><div style=\"position:relative;left:5px;top:5px;width:100px;height:60px;overflow:hidden\"><div style=\"position:fixed;left:62.5%;top:200px;width:40px;height:30px;background:#aa0000\"></div></div></div></body></html>"
+val P5: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"position:absolute;left:10px;top:10px;width:120px;height:100px;transform:translateX(0)\"><div style=\"position:fixed;inset:10%;background:#aa0000\"></div></div><div style=\"position:absolute;left:140px;top:10px;width:120px;height:100px;transform:translateX(0)\"><div style=\"position:fixed;left:10px;right:10px;top:10px;bottom:10px;background:#aa0000\"></div></div><div style=\"position:absolute;left:270px;top:10px;width:120px;height:100px;transform:translateX(0)\"><div style=\"position:fixed;left:0;top:0;width:10px;height:50%;background:#aa0000\"></div></div></body></html>"
+
+fn _render(page: text, k: i32) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, CSS_W, CSS_H, k, "cpu_simd")
+
+# "x0..x1 y0..y1 n=<count>" device bounding box of #aa0000 in a CSS rect.
+fn _bbox_in(px: [u32], k: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> text:
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var n = 0
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if (px[y * w + x] & 0xFFFFFFu32) == 0xAA0000u32:
+                n = n + 1
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f} n={n}"
+
+fn _whole(page: text, k: i32) -> text:
+    _bbox_in(_render(page, k), k, 0, 0, CSS_W, CSS_H)
+
+fn _halves(page: text, k: i32) -> text:
+    val px = _render(page, k)
+    val l = _bbox_in(px, k, 0, 0, 200, CSS_H)
+    val r = _bbox_in(px, k, 200, 0, CSS_W, CSS_H)
+    "{l} | {r}"
+
+describe "A transformed ancestor is the containing block of a fixed box (Chrome 159)":
+    it "AC-1: P1 fixed inside a translated static box, k=1":
+        expect(_whole(P1, 1)).to_equal("52..81 41..60 n=600")
+    it "AC-2: P1 fixed inside a translated static box, k=4":
+        expect(_whole(P1, 4)).to_equal("208..327 164..243 n=9600")
+    it "AC-3: P2 fixed clipped by its transformed overflow:hidden containing block, k=1":
+        expect(_whole(P2, 1)).to_equal("265..304 45..84 n=1600")
+    it "AC-4: P2 fixed clipped by its transformed overflow:hidden containing block, k=4":
+        expect(_whole(P2, 4)).to_equal("1060..1219 180..339 n=25600")
+    it "AC-5: P3 fixed % insets against the transformed padding box, k=1":
+        expect(_halves(P3, 1)).to_equal("37..66 185..204 n=600 | 337..366 240..259 n=600")
+    it "AC-6: P3 fixed % insets against the transformed padding box, k=4":
+        expect(_halves(P3, 4)).to_equal("148..267 740..819 n=9600 | 1348..1467 960..1039 n=9600")
+    it "AC-7: P4 fixed with no transformed ancestor keeps the viewport, k=1":
+        expect(_whole(P4, 1)).to_equal("250..289 200..229 n=1200")
+    it "AC-8: P4 fixed with no transformed ancestor keeps the viewport, k=4":
+        expect(_whole(P4, 4)).to_equal("1000..1159 800..919 n=19200")
+
+fn _thirds(page: text, k: i32) -> text:
+    val px = _render(page, k)
+    val a = _bbox_in(px, k, 0, 0, 135, CSS_H)
+    val b = _bbox_in(px, k, 135, 0, 265, CSS_H)
+    val c = _bbox_in(px, k, 265, 0, CSS_W, CSS_H)
+    "{a} | {b} | {c}"
+
+describe "A fixed box is sized against its transformed containing block (Chrome 159)":
+    it "AC-9: P5 inset:10%, four px insets, height:50%, k=1":
+        expect(_thirds(P5, 1)).to_equal("22..117 20..99 n=7680 | 150..249 20..99 n=8000 | 270..279 10..59 n=500")
+    it "AC-10: P5 inset:10%, four px insets, height:50%, k=4":
+        expect(_thirds(P5, 4)).to_equal("88..471 80..399 n=122880 | 600..999 80..399 n=128000 | 1080..1119 40..239 n=8000")

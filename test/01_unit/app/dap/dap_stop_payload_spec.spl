@@ -1,0 +1,42 @@
+# @req REQ-SSPEC-UNIT
+# R10: `simple dap broker frames|variables` carry real data read from the broker stop record:
+# the inferior's ASSERT-RECORD (assert_record_render_v1) -> debug backend core -> DAP lines.
+use std.spec.{describe, it, expect}
+use app.dap.dap_broker.{dap_frames_lines_v1, dap_variables_lines_v1}
+use app.dap.dap_stop_payload.{dap_stop_frames_v1, dap_stop_variables_v1}
+use app.debug.common.assert_record_v1.{assert_record_new_v1, assert_record_render_v1}
+use app.cli_debug.debug_broker_adapter_v1.{debug_assert_stop_v1}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{SessionRecordV1, record_new, record_on_assert_stop}
+
+fn stopped_on_assert() -> SessionRecordV1:
+    val id = QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d1", incarnation: 1)
+    val line = assert_record_render_v1(assert_record_new_v1("s1", "src/app.spl", 42, "a < b", "a=3 b=4", "main"))
+    record_on_assert_stop(record_new(id, "debug", 1), debug_assert_stop_v1("noise\n" + line + "\n"), -1, 5)
+
+describe "R10 DAP frames/variables from the stop record":
+    it "frames name the assert site of the real stop":
+        val live = stopped_on_assert()
+        val fr = dap_stop_frames_v1(live.core)
+        expect(fr.len()).to_equal(1)
+        expect(fr[0].file).to_equal("src/app.spl")
+        expect(fr[0].line).to_equal(42)
+        expect(fr[0].thread).to_equal("main")
+        val lines = dap_frames_lines_v1(7, live)
+        expect(lines[0]).to_equal("frame 7 stop {live.stop_generation} src/app.spl:42 thread=main")
+
+    it "variables carry cond, message and each operand value":
+        val live = stopped_on_assert()
+        val vs = dap_stop_variables_v1(live.core)
+        expect(vs.len()).to_equal(4)
+        expect(vs[0].1).to_equal("a < b")
+        val lines = dap_variables_lines_v1("7", live)
+        expect(lines[2]).to_equal("variable a = 3")
+        expect(lines[3]).to_equal("variable b = 4")
+
+    it "a stop without an assert payload reports no data instead of inventing it":
+        val id = QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d2", incarnation: 1)
+        val live = record_on_assert_stop(record_new(id, "debug", 1), "breakpoint", -1, 5)
+        expect(dap_stop_frames_v1(live.core).len()).to_equal(0)
+        expect(dap_frames_lines_v1(1, live)[0].contains("no frame payload")).to_equal(true)
+        expect(dap_variables_lines_v1("1", live)[0].contains("no variable payload")).to_equal(true)

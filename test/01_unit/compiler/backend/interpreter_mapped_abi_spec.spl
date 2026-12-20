@@ -1,0 +1,43 @@
+# @req REQ-COMPILER-LINKER-001
+use std.spec
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn _mapped_call(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    interpreter_run_abi(name, "compiler.loader.smf_mmap_native", true, args, [])
+
+fn _mapped_outcome(name: text, args: [Value]) -> text:
+    match _mapped_call(name, args):
+        case Some(Err(error)): return error.message
+        case Some(Ok(Value.Int(n))): return "int=" + n.to_text()
+        case Some(Ok(Value.Unit)): return "unit"
+        case Some(Ok(Value.Array(items))):
+            if items.len() == 1:
+                match items[0]:
+                    case Value.Int(n): return "byte=" + n.to_text()
+                    case _: return "non-integer byte"
+            return "unexpected byte count"
+        case Some(Ok(_)): return "unexpected value"
+        case _: return "unhandled"
+
+fn _mapped_alloc() -> i64:
+    val args = [Value.Int(0), Value.Int(8), Value.Int(3), Value.Int(34), Value.Int(-1), Value.Int(0)]
+    match _mapped_call("rt_mmap_raw", args):
+        case Some(Ok(Value.Int(addr))): return addr
+        case _: return -1
+
+describe "Loader mapping extern dispatch":
+    it "isolates two live mappings and rejects stale pointers":
+        val base = _mapped_alloc()
+        val other = _mapped_alloc()
+        expect(base).to_be_greater_than(0)
+        expect(other).to_be_greater_than(base)
+        val write = [Value.Int(other), Value.Int(4), Value.Int(7)]
+        expect(_mapped_outcome("rt_ptr_write_i32", write)).to_equal("unit")
+        val first = [Value.Int(base + 4), Value.Int(1)]
+        val second = [Value.Int(other + 4), Value.Int(1)]
+        expect(_mapped_outcome("rt_bytes_from_raw", first)).to_equal("byte=0")
+        expect(_mapped_outcome("rt_munmap_raw", [Value.Int(base), Value.Int(8)])).to_equal("int=0")
+        expect(_mapped_outcome("rt_bytes_from_raw", first)).to_contain("outside live interpreter mapping")
+        expect(_mapped_outcome("rt_bytes_from_raw", second)).to_equal("byte=7")
+        expect(_mapped_outcome("rt_munmap_raw", [Value.Int(other), Value.Int(8)])).to_equal("int=0")

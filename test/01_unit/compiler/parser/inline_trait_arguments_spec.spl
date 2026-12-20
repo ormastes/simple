@@ -1,0 +1,37 @@
+# @req REQ-GENERIC-BOUND-TRANSPORT
+use std.spec.*
+use compiler.core.parser.{parse_module_silent_checked}
+use compiler.core.ast.{module_decl_at, decl_get_type_param_constraints}
+
+describe "Inline function trait argument transport":
+    it "retains a named argument up to adjacent closing brackets":
+        val source = "fn carry<T, U: Carrier<T>>(a: T, b: U) -> U:\n    b\n"
+        expect(parse_module_silent_checked(source, "inline.spl")).to_equal(false)
+        val rows = decl_get_type_param_constraints(module_decl_at(0))
+        expect(rows[1]).to_equal(["Carrier<T>"])
+
+    it "keeps associated equality inside the bound and outer traits separate":
+        val source = "fn keep<I: Iterator<Item=T> + Clone, T>(a: I, b: T) -> T:\n    b\n"
+        expect(parse_module_silent_checked(source, "item.spl")).to_equal(false)
+        val rows = decl_get_type_param_constraints(module_decl_at(0))
+        expect(rows[0]).to_equal(["Iterator<Item=T>", "Clone"])
+
+    it "preserves nested argument commas and the outer default separately":
+        val source = "fn map<T, U: Read + Map<Pair<T, T>, T> = T>(a: U) -> U:\n    a\n"
+        expect(parse_module_silent_checked(source, "nested.spl")).to_equal(false)
+        val rows = decl_get_type_param_constraints(module_decl_at(0))
+        expect(rows[1]).to_equal(["Read", "Map<Pair<T, T>, T>", "=T"])
+
+    it "reports an unclosed bound at the declaration colon":
+        val source = "fn invalid<I: Iterator<Item=T:\n    pass\n"
+        expect(parse_module_silent_checked(source, "bad.spl")).to_equal(true)
+
+    it "rejects parameterized constraints in names-only extern headers":
+        val source = "extern fn invalid<I: Iterator<Item=T>, T>(x: I) -> T\n"
+        expect(parse_module_silent_checked(source, "external.spl")).to_equal(true)
+
+    it "preserves bare enum and alias bounds through the shared parser":
+        val source = "enum Flag<T: Clone>:\n    Ready\ntype Alias<U: Read> = U\n"
+        expect(parse_module_silent_checked(source, "others.spl")).to_equal(false)
+        expect(decl_get_type_param_constraints(module_decl_at(0))[0]).to_equal(["Clone"])
+        expect(decl_get_type_param_constraints(module_decl_at(1))[0]).to_equal(["Read"])

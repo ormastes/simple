@@ -1,0 +1,59 @@
+#!/bin/sh
+set -eu
+PATH=/usr/bin:/bin:$PATH
+export PATH
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+tag=${1:?fixture tag is required}
+case "$tag" in
+    *[!A-Za-z0-9_-]*|'') echo "invalid fixture tag" >&2; exit 2 ;;
+esac
+out="$root/build/test-artifacts/dynamic-loader/$tag-$$"
+rm -rf "$out"
+mkdir -p "$out"
+
+good_src="$root/test/fixtures/backend_plugin/dynamic_loader_provider_v1.c"
+missing_src="$root/test/fixtures/backend_plugin/dynamic_loader_missing_symbol.c"
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        # Windows default toolchain: llvm-mingw UCRT (never GCC, no MSVC/clang-cl).
+        mingw_root=${SIMPLE_LLVM_MINGW_ROOT:-}
+        if [ -z "$mingw_root" ]; then
+            for d in "$HOME"/.simple/toolchains/llvm-mingw-*-ucrt-x86_64; do
+                [ -d "$d" ] && mingw_root=$d
+            done
+        fi
+        compiler="$mingw_root/bin/x86_64-w64-mingw32-clang.exe"
+        [ -x "$compiler" ] || { echo "missing llvm-mingw UCRT clang (set SIMPLE_LLVM_MINGW_ROOT)" >&2; exit 3; }
+        "$compiler" --version | grep -E "clang version [0-9]+[.]" >/dev/null || { echo "llvm-mingw clang version probe failed" >&2; exit 5; }
+        good="$out/provider-v1.dll"
+        missing="$out/provider-missing.dll"
+        "$compiler" -std=c11 -shared -fuse-ld=lld "$(cygpath -m "$good_src")" -o "$(cygpath -m "$good")"
+        "$compiler" -std=c11 -shared -fuse-ld=lld "$(cygpath -m "$missing_src")" -o "$(cygpath -m "$missing")"
+        ;;
+    Darwin*)
+        compiler=clang
+        good="$out/provider-v1.dylib"
+        missing="$out/provider-missing.dylib"
+        "$compiler" -std=c11 -dynamiclib "$good_src" -o "$good"
+        "$compiler" -std=c11 -dynamiclib "$missing_src" -o "$missing"
+        ;;
+    *)
+        compiler=clang
+        good="$out/provider-v1.so"
+        missing="$out/provider-missing.so"
+        "$compiler" -std=c11 -fPIC -shared "$good_src" -o "$good"
+        "$compiler" -std=c11 -fPIC -shared "$missing_src" -o "$missing"
+        ;;
+esac
+
+[ -s "$good" ] && [ -s "$missing" ] || exit 6
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        good=$(cygpath -m "$good")
+        missing=$(cygpath -m "$missing")
+        ;;
+esac
+marker=$(dirname "$good")/unloaded.marker
+printf 'FIXTURE_OK\nGOOD=%s\nMISSING=%s\nUNLOAD=%s\n' "$good" "$missing" "$marker"

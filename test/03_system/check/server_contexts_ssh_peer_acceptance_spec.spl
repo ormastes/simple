@@ -1,0 +1,194 @@
+# @cover src/app/orchestrator/server_ssh_transport_v1.spl 80%
+# @req: REQ-B7-01-SERVER-CONTEXTS-SSH-PEER
+"""
+## Purpose and audience
+Purpose: Verify server context config decode/resolve, host identity store,
+stdin command contract/platform owners, and orchestrator SSH relay/transport
+modules unconditionally, and gate live SSH peer execution qualification on
+`SIMPLE_SERVER_CONTEXTS_SSH_PEER_BIN`.
+Audience: Orchestrator, platform, and security engineers qualifying `B7-01`
+server contexts and authenticated SSH peer transport.
+
+# Server contexts SSH peer acceptance
+
+Static contract checks run unconditionally to pin:
+- Server context types, strict SDN decode, and context/consumer resolution
+  (`server_context_types_v1.spl`, `server_context_decode_v1.spl`,
+  `server_context_resolve_v1.spl`).
+- Host identity store ABI, Linux/Windows platform stores, and facade
+  (`host_identity_store_{abi,linux,windows,v1}.spl`).
+- Stdin command contract/POSIX/Windows owners and orchestrator SSH command,
+  profile, relay, and transport modules (`server_{command,ssh_profile,ssh_relay,ssh_transport}_v1.spl`).
+- Fail-closed candidate validation when `SIMPLE_SERVER_CONTEXTS_SSH_PEER_BIN` is
+  unset or points to a nonexistent path.
+
+Live verification cases bind through environment variables:
+- `SIMPLE_SERVER_CONTEXTS_SSH_PEER_BIN`: path to a deployed `simple` binary on
+  a provisioned host environment with an authenticated SSH peer target.
+
+When `SIMPLE_SERVER_CONTEXTS_SSH_PEER_BIN` is unset, live cases report
+`pending("BLOCKED: ...")`. When set to a nonexistent path, validation fails closed.
+"""
+# @tag: system, orchestrator, server_contexts, ssh, acceptance
+use std.io_runtime.{process_run, env_get, file_exists, file_read}
+use std.spec.*
+
+fn validate_candidate_binary(candidate: text) -> text:
+    if candidate == "":
+        return "BLOCKED: SIMPLE_SERVER_CONTEXTS_SSH_PEER_BIN is unset (requires provisioned SSH peer host binary)"
+    if not file_exists(candidate):
+        return "INVALID: candidate binary does not exist: " + candidate
+    ""
+
+fn require_live_candidate() -> (text, text):
+    val candidate = env_get("SIMPLE_SERVER_CONTEXTS_SSH_PEER_BIN")
+    val check_msg = validate_candidate_binary(candidate)
+    if check_msg != "":
+        return ("", check_msg)
+    (candidate, "")
+
+fn check_candidate_or_gate() -> text:
+    val (candidate, gate_msg) = require_live_candidate()
+    if gate_msg != "":
+        if gate_msg.starts_with("BLOCKED:"):
+            pending(gate_msg)
+            return ""
+        fail(gate_msg)
+        return ""
+    candidate
+
+describe "Server contexts SSH peer acceptance (B7-01)":
+    it "pins server context config decode/resolve and host identity store owners":
+        step("Verify server context types, decode, resolve, and host identity store files")
+        val ctx_types = "src/lib/common/config_core/server_context_types_v1.spl"
+        val ctx_decode = "src/lib/common/config_core/server_context_decode_v1.spl"
+        val ctx_resolve = "src/lib/common/config_core/server_context_resolve_v1.spl"
+        val store_abi = "src/lib/nogc_sync_mut/io/host_identity_store_abi_v1.spl"
+        val store_linux = "src/lib/nogc_sync_mut/io/host_identity_store_linux_v1.spl"
+        val store_win = "src/lib/nogc_sync_mut/io/host_identity_store_windows_v1.spl"
+        val store_v1 = "src/lib/nogc_sync_mut/io/host_identity_store_v1.spl"
+
+        val required_files = [
+            ctx_types, ctx_decode, ctx_resolve,
+            store_abi, store_linux, store_win, store_v1
+        ]
+        var missing: [text] = []
+        for path in required_files:
+            if not file_exists(path):
+                missing.push(path)
+        expect(missing.len()).to_equal(0)
+
+        val types_text = file_read(ctx_types)
+        expect(types_text).to_contain("ServerRecordV1")
+        expect(types_text).to_contain("ServerContextV1")
+        expect(types_text).to_contain("ServerConfigV1")
+        expect(types_text).to_contain("ResolvedServerV1")
+        expect(types_text).to_contain("server_record_validate_v1")
+
+        expect(file_read(ctx_decode)).to_contain("decode_server_config_v1")
+        expect(file_read(ctx_resolve)).to_contain("resolve_server_context_v1")
+
+        expect(file_read(store_abi)).to_contain("HostIdentityStorePublicationV1")
+        expect(file_read(store_linux)).to_contain("HostIdentityPlatformV1")
+        expect(file_read(store_win)).to_contain("HostIdentityWindowsPlatformV1")
+
+        val store_text = file_read(store_v1)
+        expect(store_text).to_contain("host_identity_store_open_v1")
+        expect(store_text).to_contain("host_identity_store_projection_begin_v1")
+        expect(store_text).to_contain("host_identity_store_transport_preflight_v1")
+
+    it "pins stdin command owners and orchestrator SSH relay/transport modules":
+        step("Verify stdin command contract/platform owners and orchestrator SSH modules")
+        val stdin_contract = "src/lib/nogc_sync_mut/io/stdin_command_contract_v1.spl"
+        val stdin_posix = "src/lib/nogc_sync_mut/io/stdin_command_posix_v1.spl"
+        val stdin_win = "src/lib/nogc_sync_mut/io/stdin_command_windows_v1.spl"
+        val srv_cmd = "src/app/orchestrator/server_command_v1.spl"
+        val srv_prof = "src/app/orchestrator/server_ssh_profile_v1.spl"
+        val srv_relay = "src/app/orchestrator/server_ssh_relay_v1.spl"
+        val srv_tx = "src/app/orchestrator/server_ssh_transport_v1.spl"
+
+        val required_files = [
+            stdin_contract, stdin_posix, stdin_win,
+            srv_cmd, srv_prof, srv_relay, srv_tx
+        ]
+        var missing: [text] = []
+        for path in required_files:
+            if not file_exists(path):
+                missing.push(path)
+        expect(missing.len()).to_equal(0)
+
+        val contract_text = file_read(stdin_contract)
+        expect(contract_text).to_contain("StdinCommandRequestV1")
+        expect(contract_text).to_contain("stdin_command_path_valid_v1")
+        expect(contract_text).to_contain("stdin_command_store_root_valid_v1")
+
+        expect(file_read(stdin_posix)).to_contain("stdin_command_platform_begin_v1")
+        expect(file_read(stdin_win)).to_contain("stdin_command_platform_begin_v1")
+
+        val cmd_text = file_read(srv_cmd)
+        expect(cmd_text).to_contain("orchestrator_server_command_v1")
+        expect(cmd_text).to_contain("orchestrator_server_ssh_begin_v1")
+        expect(cmd_text).to_contain("orchestrator_gateway_stdio_v1")
+
+        val prof_text = file_read(srv_prof)
+        expect(prof_text).to_contain("server_ssh_profile_validate_v1")
+        expect(prof_text).to_contain("server_ssh_profile_decode_v1")
+
+        val relay_text = file_read(srv_relay)
+        expect(relay_text).to_contain("server_gateway_frame_encode_v1")
+        expect(relay_text).to_contain("server_gateway_response_decode_v1")
+
+        val tx_text = file_read(srv_tx)
+        expect(tx_text).to_contain("server_ssh_argv_v1")
+        expect(tx_text).to_contain("server_ssh_start_v1")
+        expect(tx_text).to_contain("BatchMode=yes")
+        expect(tx_text).to_contain("StrictHostKeyChecking=yes")
+
+    it "fails closed when SIMPLE_SERVER_CONTEXTS_SSH_PEER_BIN is empty or missing":
+        step("Validate empty candidate returns BLOCKED")
+        expect(validate_candidate_binary("")).to_start_with("BLOCKED:")
+        step("Validate nonexistent candidate returns INVALID")
+        expect(validate_candidate_binary("build/nonexistent/simple_ssh_peer")).to_start_with("INVALID:")
+
+    it "type-checks server context, host identity store, and SSH transport modules on live candidate":
+        step("Resolve deployed candidate from SIMPLE_SERVER_CONTEXTS_SSH_PEER_BIN")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        val (ver_out, ver_err, ver_code) = process_run(candidate, ["--version"])
+        expect(ver_code).to_equal(0)
+        expect(ver_out.len()).to_be_greater_than(0)
+        expect(ver_err).to_equal("")
+        val targets = [
+            "src/lib/common/config_core/server_context_types_v1.spl",
+            "src/lib/common/config_core/server_context_resolve_v1.spl",
+            "src/lib/nogc_sync_mut/io/host_identity_store_v1.spl",
+            "src/app/orchestrator/server_ssh_transport_v1.spl"
+        ]
+        var failures: [text] = []
+        for target in targets:
+            val (out, err, code) = process_run(candidate, ["check", target])
+            if code != 0:
+                failures.push(target + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)
+
+    it "runs server contexts and SSH peer qualification specs on live candidate":
+        step("Resolve deployed candidate from SIMPLE_SERVER_CONTEXTS_SSH_PEER_BIN")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        val specs = [
+            "test/01_unit/lib/common/config_core/server_context_v1_spec.spl",
+            "test/01_unit/app/orchestrator/server_ssh_v1_spec.spl",
+            "test/03_system/app/orchestrator/feature/server_contexts_spec.spl"
+        ]
+        var failures: [text] = []
+        for sp in specs:
+            val (out, err, code) = process_run(candidate, ["test", sp])
+            if code != 0:
+                failures.push(sp + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)

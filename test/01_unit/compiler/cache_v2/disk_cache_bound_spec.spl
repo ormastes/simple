@@ -1,0 +1,184 @@
+"""Flat disk caches (HIR, warm artifacts) obey per-source and total caps."""
+
+use std.spec.*
+use compiler.driver.cache.gc.disk_cache_bound_v1.{disk_cache_source_record_v1,
+    disk_cache_sweep_v1, disk_cache_admit_v1, disk_cache_dir_bytes_v1,
+    disk_cache_reap_orphans_at_v1}
+use compiler.driver.cache.metadata.cache_limits.{CacheRetentionLimitsV1}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_mark_used}
+use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
+use app.io.env_ops.{env_get, env_set, env_unset}
+use std.io_runtime.{dir_remove_all, getpid, time_now_unix_micros, file_write, file_read, file_exists, dir_create}
+
+fn bound_limits(versions: i64, per_source_bytes: i64, storage: i64) -> CacheRetentionLimitsV1:
+    CacheRetentionLimitsV1(memory_max_bytes: 1024, storage_max_bytes: storage,
+        max_branches: 4, kept_branches: ["main"], versions_per_source: versions,
+        per_source_max_disk_bytes: per_source_bytes, per_source_max_memory_bytes: 1024)
+
+fn bound_dir(label: text) -> text:
+    val dir = "build/disk_cache_bound_{getpid()}_{time_now_unix_micros()}_{label}"
+    dir_create(dir, true)
+    dir
+
+describe "disk cache bounds":
+    it "keeps at most versions_per_source entries per source, oldest out":
+        val dir = bound_dir("count")
+        val limits = bound_limits(2, 1000000, 1000000)
+        for name in ["a1.hir", "a2.hir", "a3.hir"]:
+            file_write(dir + "/" + name, "xxxx")
+            disk_cache_source_record_v1(dir, "src-a", name, limits)
+        file_write(dir + "/b1.hir", "xxxx")
+        disk_cache_source_record_v1(dir, "src-b", "b1.hir", limits)
+        expect(file_exists(dir + "/a1.hir")).to_equal(false)
+        expect(file_exists(dir + "/a2.hir")).to_equal(true)
+        expect(file_exists(dir + "/a3.hir")).to_equal(true)
+        expect(file_exists(dir + "/b1.hir")).to_equal(true)
+        dir_remove_all(dir)
+
+    it "evicts by per-source bytes but never the newest entry":
+        val dir = bound_dir("bytes")
+        val limits = bound_limits(10, 6, 1000000)
+        for name in ["a1.hir", "a2.hir"]:
+            file_write(dir + "/" + name, "xxxxx")
+            disk_cache_source_record_v1(dir, "src-a", name, limits)
+        expect(file_exists(dir + "/a1.hir")).to_equal(false)
+        expect(file_exists(dir + "/a2.hir")).to_equal(true)
+        dir_remove_all(dir)
+
+    it "sweeps the directory down to the target bytes":
+        val dir = bound_dir("sweep")
+        for name in ["k1.hir", "k2.hir", "k3.hir"]:
+            file_write(dir + "/" + name, "0123456789")
+        expect(disk_cache_sweep_v1(dir, 10)).to_equal(2)
+        expect(disk_cache_dir_bytes_v1(dir)).to_equal(10)
+        dir_remove_all(dir)
+
+    it "refuses a write that would exceed the hard cap after sweeping":
+        val dir = bound_dir("admit")
+        val limits = bound_limits(10, 1000000, 100)
+        file_write(dir + "/old.hir", "0123456789")
+        expect(disk_cache_admit_v1(dir, 50, -1, limits).admitted).to_equal(true)
+        val refused = disk_cache_admit_v1(dir, 1000, 60, limits)
+        expect(refused.admitted).to_equal(false)
+        expect(refused.reason).to_equal("over_hard_limit")
+        dir_remove_all(dir)
+
+    it "forgets .used markers when per-source eviction deletes an old entry":
+        val dir = bound_dir("forget_used")
+        val limits = bound_limits(1, 1000000, 1000000)
+        file_write(dir + "/v1.hir", "xxxx")
+        disk_bound_mark_used(dir, dir + "/v1.hir")
+        disk_cache_source_record_v1(dir, "src-x", "v1.hir", limits)
+        expect(file_exists(dir + "/.used/v1.hir")).to_equal(true)
+        file_write(dir + "/v2.hir", "xxxx")
+        expect(disk_cache_source_record_v1(dir, "src-x", "v2.hir", limits)).to_equal(1)
+        expect(file_exists(dir + "/v1.hir")).to_equal(false)
+        expect(file_exists(dir + "/.used/v1.hir")).to_equal(false)
+        dir_remove_all(dir)
+
+    it "counts zero-byte entries toward versions_per_source and preserves idempotent re-records":
+        val dir = bound_dir("zero_byte_and_rerecord")
+        val limits = bound_limits(1, 1000000, 1000000)
+        file_write(dir + "/empty1.hir", "")
+        expect(disk_cache_source_record_v1(dir, "src-z", "empty1.hir", limits)).to_equal(0)
+        expect(disk_cache_source_record_v1(dir, "src-z", "empty1.hir", limits)).to_equal(0)
+        expect(file_read(dir + "/.by-source/src-z.idx")).to_equal("empty1.hir\n")
+        file_write(dir + "/empty2.hir", "")
+        expect(disk_cache_source_record_v1(dir, "src-z", "empty2.hir", limits)).to_equal(1)
+        expect(file_exists(dir + "/empty1.hir")).to_equal(false)
+        expect(file_exists(dir + "/empty2.hir")).to_equal(true)
+        dir_remove_all(dir)
+
+    it "refuses oversized write when known_total is -1 and sweep evicts nothing":
+        val dir = bound_dir("admit_unmeasured_over_hard")
+        val limits = bound_limits(10, 1000000, 100)
+        val refused = disk_cache_admit_v1(dir, 200, -1, limits)
+        expect(refused.admitted).to_equal(false)
+        expect(refused.evicted).to_equal(0)
+        expect(refused.total).to_equal(0)
+        expect(refused.reason).to_equal("over_hard_limit")
+        dir_remove_all(dir)
+
+    it "ignores queue- and mir-queue- subdirectories during flat measure, sweep, and admit":
+        val dir = bound_dir("flat_ignores_queues")
+        val limits = bound_limits(10, 1000000, 100)
+        dir_create(dir + "/queue-123-0/owners", true)
+        dir_create(dir + "/mir-queue-123-0", true)
+        file_write(dir + "/queue-123-0/owners/big.receipt", "012345678901234567890123456789012345678901234567890123456789")
+        file_write(dir + "/mir-queue-123-0/claim.claim", "012345678901234567890123456789012345678901234567890123456789")
+        file_write(dir + "/entry.hir", "0123456789")
+        expect(disk_cache_dir_bytes_v1(dir)).to_equal(10)
+        expect(disk_cache_admit_v1(dir, 50, -1, limits).admitted).to_equal(true)
+        expect(disk_cache_sweep_v1(dir, 0)).to_equal(1)
+        expect(file_exists(dir + "/queue-123-0/owners/big.receipt")).to_equal(true)
+        expect(file_exists(dir + "/mir-queue-123-0/claim.claim")).to_equal(true)
+        dir_remove_all(dir)
+
+    it "excludes atomic-write *.parser-v4.hir.tmp.<pid>.<seq> from flat HIR measure, admit, and sweep, and reaps once stale":
+        val saved_epoch = env_get("SPL_CACHE_BUILD_EPOCH_SECS") ?? ""
+        env_unset("SPL_CACHE_BUILD_EPOCH_SECS")
+        val dir = bound_dir("flat_atomic_tmp")
+        val limits = bound_limits(10, 1000000, 30)
+        file_write(dir + "/d56b.parser-v4.hir", "0123456789")
+        file_write(dir + "/d56b.parser-v4.hir.tmp.529858.42", "0123456789012345678901234567890123456789")
+        file_write(dir + "/archive.a.tmp.529858", "01234567890123456789")
+        expect(disk_cache_dir_bytes_v1(dir)).to_equal(10)
+        val admitted = disk_cache_admit_v1(dir, 15, -1, limits)
+        expect(admitted.admitted).to_equal(true)
+        expect(admitted.total).to_equal(25)
+        expect(disk_cache_sweep_v1(dir, 0)).to_equal(1)
+        expect(file_exists(dir + "/d56b.parser-v4.hir")).to_equal(false)
+        expect(file_exists(dir + "/d56b.parser-v4.hir.tmp.529858.42")).to_equal(true)
+        expect(file_exists(dir + "/archive.a.tmp.529858")).to_equal(true)
+        val now_s = time_now_seconds()
+        expect(disk_cache_reap_orphans_at_v1(dir, now_s)).to_equal(0)
+        expect(file_exists(dir + "/d56b.parser-v4.hir.tmp.529858.42")).to_equal(true)
+        expect(file_exists(dir + "/archive.a.tmp.529858")).to_equal(true)
+        expect(disk_cache_reap_orphans_at_v1(dir, now_s + 7200)).to_equal(2)
+        expect(file_exists(dir + "/d56b.parser-v4.hir.tmp.529858.42")).to_equal(false)
+        expect(file_exists(dir + "/archive.a.tmp.529858")).to_equal(false)
+        if saved_epoch != "":
+            val _restored = env_set("SPL_CACHE_BUILD_EPOCH_SECS", saved_epoch)
+        dir_remove_all(dir)
+
+    it "reaps orphaned .by-source index and stale lock files while keeping live source indexes":
+        val dir = bound_dir("reap_by_source_orphans")
+        val limits = bound_limits(2, 1000000, 1000000)
+        file_write(dir + "/dead1.hir", "0123456789")
+        disk_cache_source_record_v1(dir, "src-dead", "dead1.hir", limits)
+        file_write(dir + "/live1.hir", "0123456789")
+        disk_cache_source_record_v1(dir, "src-live", "live1.hir", limits)
+        expect(file_exists(dir + "/.by-source/src-dead.idx")).to_equal(true)
+        expect(file_exists(dir + "/.by-source/src-live.idx")).to_equal(true)
+        # Sweep down to 10 bytes evicts dead1.hir (same mtime, lexicographically before live1.hir)
+        expect(disk_cache_sweep_v1(dir, 10)).to_equal(1)
+        expect(file_exists(dir + "/dead1.hir")).to_equal(false)
+        expect(file_exists(dir + "/live1.hir")).to_equal(true)
+        val now_s = time_now_seconds()
+        # Fresh lock file stays protected when now == now_s, while dead .idx is reaped
+        val reaped_now = disk_cache_reap_orphans_at_v1(dir, now_s)
+        expect(reaped_now).to_equal(1)
+        expect(file_exists(dir + "/.by-source/src-dead.idx")).to_equal(false)
+        expect(file_exists(dir + "/.by-source/src-live.idx")).to_equal(true)
+        expect(file_exists(dir + "/.by-source/src-dead.idx.lock")).to_equal(true)
+        # Once stale threshold elapses, orphaned .idx.lock is reaped while live tag stays intact
+        val reaped_stale = disk_cache_reap_orphans_at_v1(dir, now_s + 7200)
+        expect(reaped_stale).to_equal(1)
+        expect(file_exists(dir + "/.by-source/src-dead.idx.lock")).to_equal(false)
+        expect(file_exists(dir + "/.by-source/src-live.idx")).to_equal(true)
+        expect(file_exists(dir + "/.by-source/src-live.idx.lock")).to_equal(true)
+        dir_remove_all(dir)
+
+    it "returns exact post-sweep total from disk_cache_admit_v1 without extra walk":
+        val dir = bound_dir("admit_post_sweep_total")
+        val limits = bound_limits(4, 1000000, 30)
+        file_write(dir + "/e1.hir", "0123456789")
+        file_write(dir + "/e2.hir", "0123456789")
+        file_write(dir + "/e3.hir", "0123456789")
+        # 30 + 10 > 30 triggers sweep to cap*3/4 = 22 (evicts 1 -> 20 remaining), then admits +10 -> 30
+        val adm = disk_cache_admit_v1(dir, 10, 30, limits)
+        expect(adm.admitted).to_equal(true)
+        expect(adm.evicted).to_equal(1)
+        expect(adm.total).to_equal(30)
+        expect(disk_cache_dir_bytes_v1(dir)).to_equal(20)
+        dir_remove_all(dir)

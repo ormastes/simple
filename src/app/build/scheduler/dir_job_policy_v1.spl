@@ -1,0 +1,159 @@
+# REQ-DTA-D1 & REQ-DTA-D-T3: Per-directory compile job scheduler policy.
+# Schedules one resident-TLDR job per directory when dir_count >= threshold;
+# splits large directories into chunks of >= min_chunk_files sharing a read-only
+# dir TLDR snapshot when dir_count < threshold; orders smallest ready dir first
+# so the first job finishes TLDR validation within 2s and emits .o within 10s.
+
+# @allow(primitive_api) member size counter DTO for REQ-DTA-D-T3 wall estimation
+pub struct DirMemberCostV1:
+    member_path: text
+    file_bytes: i64
+
+# @allow(primitive_api) per-directory scheduler input metrics (history rate, readiness, check latency)
+pub struct DirJobInputV1:
+    scope_id: text
+    dir_tldr_digest: text
+    members: [DirMemberCostV1]
+    history_ns_per_byte: i64
+    tldr_ready: bool
+    tldr_check_est_ms: i64
+
+# @allow(primitive_api) scheduler resource budget limits (jobs, MB, chunk count, ms budgets)
+pub struct DirJobBudgetV1:
+    max_jobs: i64
+    mem_budget_mb: i64
+    per_job_rss_est_mb: i64
+    min_chunk_files: i64
+    first_obj_wall_budget_ms: i64
+    first_tldr_check_budget_ms: i64
+
+pub struct DirJobThresholdV1:
+    threshold: i64
+
+# @allow(primitive_api) planned directory/chunk compile job telemetry and budget flags
+pub struct DirCompileJobV1:
+    job_id: text
+    scope_id: text
+    chunk_index: i64
+    chunk_count: i64
+    shared_dir_tldr_digest: text
+    member_paths: [text]
+    est_wall_ms: i64
+    tldr_check_est_ms: i64
+    meets_first_obj_budget: bool
+    meets_tldr_check_budget: bool
+
+pub fn dir_job_default_budget_v1() -> DirJobBudgetV1:
+    DirJobBudgetV1(
+        max_jobs: 80,
+        mem_budget_mb: 16384,
+        per_job_rss_est_mb: 256,
+        min_chunk_files: 8,
+        first_obj_wall_budget_ms: 10000,
+        first_tldr_check_budget_ms: 2000)
+
+pub fn dir_job_split_threshold_v1(budget: DirJobBudgetV1) -> DirJobThresholdV1:
+    val safe_rss = if budget.per_job_rss_est_mb <= 0: 1 else: budget.per_job_rss_est_mb
+    val mem_cap = budget.mem_budget_mb / safe_rss
+    val raw = if budget.max_jobs < mem_cap: budget.max_jobs else: mem_cap
+    val clamped = if raw < 1: 1 else: raw
+    DirJobThresholdV1(threshold: clamped)
+
+fn _dir_total_bytes_v1(members: [DirMemberCostV1]) -> i64:
+    var total = 0
+    for m in members:
+        if m.file_bytes > 0:
+            total = total + m.file_bytes
+    total
+
+fn _dir_est_wall_ms_v1(total_bytes: i64, history_ns_per_byte: i64) -> i64:
+    val ns_per_byte = if history_ns_per_byte <= 0: 1 else: history_ns_per_byte
+    val est_ns = total_bytes * ns_per_byte
+    val ms = est_ns / 1000000
+    if ms < 1 and total_bytes > 0: return 1
+    ms
+
+fn _sort_dirs_smallest_ready_first_v1(dirs: [DirJobInputV1]) -> [DirJobInputV1]:
+    var out: [DirJobInputV1] = []
+    for d in dirs:
+        var idx = out.len()
+        out.push(d)
+        while idx > 0:
+            val prev = out[idx - 1]
+            val d_ready = if d.tldr_ready: 0 else: 1
+            val p_ready = if prev.tldr_ready: 0 else: 1
+            val d_bytes = _dir_total_bytes_v1(d.members)
+            val p_bytes = _dir_total_bytes_v1(prev.members)
+            val before = (d_ready < p_ready) or
+                (d_ready == p_ready and d_bytes < p_bytes) or
+                (d_ready == p_ready and d_bytes == p_bytes and d.scope_id < prev.scope_id)
+            if not before:
+                break
+            out[idx] = prev
+            idx = idx - 1
+        out[idx] = d
+    out
+
+fn _sort_members_v1(members: [DirMemberCostV1]) -> [DirMemberCostV1]:
+    var out: [DirMemberCostV1] = []
+    for m in members:
+        var idx = out.len()
+        out.push(m)
+        while idx > 0 and out[idx - 1].member_path > m.member_path:
+            out[idx] = out[idx - 1]
+            idx = idx - 1
+        out[idx] = m
+    out
+
+fn _make_chunk_job_v1(dir: DirJobInputV1, chunk_members: [DirMemberCostV1],
+        chunk_index: i64, chunk_count: i64, budget: DirJobBudgetV1) -> DirCompileJobV1:
+    var paths: [text] = []
+    for m in chunk_members:
+        paths.push(m.member_path)
+    val est_ms = _dir_est_wall_ms_v1(_dir_total_bytes_v1(chunk_members), dir.history_ns_per_byte)
+    DirCompileJobV1(
+        job_id: "{dir.scope_id}#chunk{chunk_index}",
+        scope_id: dir.scope_id,
+        chunk_index: chunk_index,
+        chunk_count: chunk_count,
+        shared_dir_tldr_digest: dir.dir_tldr_digest,
+        member_paths: paths,
+        est_wall_ms: est_ms,
+        tldr_check_est_ms: dir.tldr_check_est_ms,
+        meets_first_obj_budget: est_ms <= budget.first_obj_wall_budget_ms,
+        meets_tldr_check_budget: dir.tldr_check_est_ms <= budget.first_tldr_check_budget_ms)
+
+pub fn dir_job_plan_v1(dirs: [DirJobInputV1], budget: DirJobBudgetV1) -> [DirCompileJobV1]:
+    val sorted_dirs = _sort_dirs_smallest_ready_first_v1(dirs)
+    val thresh = dir_job_split_threshold_v1(budget).threshold
+    val min_k = if budget.min_chunk_files < 1: 1 else: budget.min_chunk_files
+    val should_split = sorted_dirs.len() < thresh
+    var jobs: [DirCompileJobV1] = []
+    for d in sorted_dirs:
+        val members = _sort_members_v1(d.members)
+        if not should_split or members.len() < min_k * 2:
+            jobs.push(_make_chunk_job_v1(d, members, 0, 1, budget))
+        else:
+            var max_chunks = members.len() / min_k
+            val target_slots = thresh / sorted_dirs.len()
+            val desired = if target_slots > 1: target_slots else: 2
+            val chunk_count = if desired < max_chunks: desired else: max_chunks
+            val base_size = members.len() / chunk_count
+            val rem = members.len() % chunk_count
+            var offset = 0
+            var ci = 0
+            while ci < chunk_count:
+                val extra = if ci < rem: 1 else: 0
+                val size = base_size + extra
+                var slice: [DirMemberCostV1] = []
+                var j = 0
+                while j < size:
+                    slice.push(members[offset + j])
+                    j = j + 1
+                jobs.push(_make_chunk_job_v1(d, slice, ci, chunk_count, budget))
+                offset = offset + size
+                ci = ci + 1
+    jobs
+
+export DirMemberCostV1, DirJobInputV1, DirJobBudgetV1, DirJobThresholdV1, DirCompileJobV1
+export dir_job_default_budget_v1, dir_job_split_threshold_v1, dir_job_plan_v1

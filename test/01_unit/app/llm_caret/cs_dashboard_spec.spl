@@ -1,0 +1,606 @@
+"""
+## Purpose and audience
+Purpose: Prove that running `cs` with no arguments gives me a usable multi-agent
+dashboard - I can see at a glance whether the agent manager is reachable and how
+many agents it holds, pick one out of the list and read its detail, switch or
+maximize its pane, and type into a command line that always sits on the bottom
+row. When something cannot be measured or reached, the dashboard must tell me so
+instead of showing me a comfortable zero.
+Audience: compiler and tooling engineers who maintain the caret-suite dashboard.
+## Operator workflow
+Run `./src/compiler_rust/target/bootstrap/simple run test/01_unit/app/llm_caret/cs_dashboard_spec.spl`
+from the repo root; scenarios are in-process (no real tmux session is needed
+except the deliberately-absent one used for the honest-state checks).
+## Compatibility and limitations
+Rendering scenarios pin an 80x14 (or 60x8) grid, so a deliberate layout change
+updates both sides. Executable-resolution scenarios depend only on `sh` existing
+on PATH; the honest-state scenarios poll a session name that never exists and
+accept either a connected or disconnected verdict, never the un-polled one.
+## Verification guidance and troubleshooting
+A launch-scenario failure usually means the spec parser (`/launch` harness
+table) changed; a bottom-row failure means `cs_render` stopped reserving the
+input row. An honest-state failure indicates the refresh path began fabricating
+measurements — treat that as a product defect, not a test artifact.
+"""
+# Lifecycle: doc/01_research/app/dashboard/dashboard_ui_research.md ;
+# doc/03_plan/agent_tasks/llm_caret_claude_cli_harden.md ;
+# doc/04_architecture/app/ui/kairos_like_simple_mcp_llm_dashboard.md ;
+# doc/05_design/app/ui/kairos_like_simple_mcp_llm_dashboard.md
+# @manual_section: cs-dashboard-launch
+
+use std.spec.*
+use app.llm_caret.cs_dashboard.{cs_resolve_exe, windows_executable_names,
+    CsAgent, CsDashboard, cs_dashboard_new, cs_refresh, cs_render,
+    cs_handle_command, cs_help_text, cs_shell_words,
+    cs_launch_argv, cs_launch_argv_with_extras, cs_apply_action, cs_fit, cs_fit_sgr
+}
+use std.common.layout.text_metrics.{text_cell_width}
+use std.common.encoding.utf8.{char_from_codepoint}
+use app.llm_caret.pane_backend.{pane_spawn, pane_kill}
+use app.io.mod.{env_get, env_set, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1}
+
+fn _launched(session: text, specs: [text]) -> CsDashboard:
+    var d = cs_dashboard_new(session)
+    for s in specs:
+        val (next, _out) = cs_handle_command(d, "/launch " + s)
+        d = next
+    d
+
+fn _lines(rendered: text) -> [text]:
+    rendered.split("\n")
+
+describe "cs dashboard - launching agents":
+
+
+
+    it "resolves a launch command to a real executable before spawning a pane":
+        """
+        argv[0] is a NAME. The repo's Simple binary is not installed on PATH,
+        so launching the bare name spawned a pane that died instantly on exec
+        while the roster showed an agent that never existed. Resolution has to
+        happen before the pane is created.
+        """
+        # @req REQ-CSDASH-001
+        # @capture(protocol): resolved executable paths for three commands
+        step("A command that exists on PATH resolves to a path")
+        val sh = cs_resolve_exe("sh")
+        val cmd = cs_resolve_exe("cmd")
+        expect((sh + cmd).len()).to_be_greater_than(0)
+
+        step("Windows resolution tries runnable PATHEXT targets in priority order")
+        expect(windows_executable_names("agent")).to_equal(
+            ["agent.exe", "agent.cmd", "agent.bat"])
+
+        step("A command that exists nowhere resolves to empty, not to itself")
+        expect(cs_resolve_exe("no-such-binary-xyz-9f2")).to_equal("")
+
+        step("'simple' resolves even though it is not on PATH, via the repo wrapper")
+        expect(cs_resolve_exe("simple")).to_contain("simple")
+    it "refuses a chat message for an agent that has no pane instead of dropping it":
+        """
+        A launched-but-unattached agent has no pane to type into. The message
+        must come back with a reason the operator can act on; silently
+        swallowing it is the failure mode this guards.
+        """
+        # @req REQ-CSDASH-002
+        # @capture(protocol): chat action outcome for a paneless agent
+        step("Launch an agent, which starts with no pane attached")
+        val d0 = cs_dashboard_new("cs-spec-session")
+        val (d1, launched) = cs_handle_command(d0, "/launch caret:glm")
+        expect(launched).to_contain("launch:")
+
+        step("A bare message produces a chat action aimed at that agent")
+        val (d2, action) = cs_handle_command(d1, "hello there")
+        expect(action).to_start_with("chat:")
+
+        step("Executing it reports the missing pane rather than succeeding")
+        val (d3, outcome) = cs_apply_action(d2, action)
+        expect(outcome).to_contain("has no pane yet")
+        expect(outcome.contains("sent to")).to_equal(false)
+
+    it "reports a malformed chat action rather than sending a partial line":
+        # @req REQ-CSDASH-002
+        # @capture(protocol): apply_action verdict for a bodyless chat action
+        step("An action with no message body is rejected")
+        val d = cs_dashboard_new("cs-spec-session")
+        val (_, outcome) = cs_apply_action(d, "chat:a1")
+        expect(outcome).to_contain("malformed chat action")
+    it "adds an agent I can see when I launch a valid short spec":
+        # @req REQ-CSDASH-003
+        # @capture(protocol): roster state after one launch command
+        step("start with an empty dashboard")
+        val empty = cs_dashboard_new("caret")
+        expect(empty.agents.len()).to_equal(0)  # oracle: a fresh dashboard starts with no agents
+        expect(empty.selected).to_equal(-1)  # oracle: -1 is the explicit no-selection sentinel
+
+        step("launch caret:glm/glm-4.6")
+        val (after, answer) = cs_handle_command(empty, "/launch caret:glm/glm-4.6")
+        expect(after.agents.len()).to_equal(1)  # oracle: one launch command adds exactly one agent
+        expect(after.agents[0].spec).to_equal("caret:glm/glm-4.6")
+        expect(after.selected).to_equal(0)  # oracle: the first agent is auto-selected at index 0
+        expect(answer).to_contain("launch:")
+        expect(answer).to_contain("caret:glm/glm-4.6")
+
+        step("the new agent is honestly marked as not yet launched")
+        expect(after.agents[0].status).to_contain("pending")
+        expect(after.agents[0].pid).to_equal(-1)  # oracle: -1 means no process was ever spawned
+        expect(after.agents[0].rss_mb).to_equal(-1)  # oracle: -1 means no measurement was taken
+
+    it "tells me exactly what is wrong when I mistype a launch spec":
+        # @req REQ-CSDASH-004
+        # @capture(protocol): rejection answers for mistyped launch specs
+        step("launch an unknown harness")
+        val d = cs_dashboard_new("caret")
+        val (after, answer) = cs_handle_command(d, "/launch claudee")
+        expect(after.agents.len()).to_equal(0)  # oracle: a rejected spec must add no agent
+        expect(answer).to_contain("unknown harness")
+        expect(answer).to_contain("claudee")
+
+        step("a provider on a CLI harness is refused with the parser's own words")
+        val (after2, answer2) = cs_handle_command(d, "/launch claude:kimi")
+        expect(after2.agents.len()).to_equal(0)  # oracle: a rejected spec must add no agent
+        expect(answer2).to_contain("does not take a provider")
+
+    it "builds a launch command line that matches the spec I typed":
+        # @req REQ-CSDASH-005
+        # @capture(protocol): launch argv for caret, CLI, and invalid specs
+        step("a caret harness runs caret with its provider and model")
+        val caret_argv = cs_launch_argv("caret:glm/glm-4.6")
+        expect(caret_argv).to_contain("--provider")
+        expect(caret_argv).to_contain("glm")
+        expect(caret_argv).to_contain("glm-4.6")
+
+        step("a CLI harness runs its own binary with just the model")
+        val cli_argv = cs_launch_argv("claude/opus")
+        expect(cli_argv[0]).to_equal("claude")
+        expect(cli_argv).to_contain("opus")
+
+        step("an invalid spec yields no command at all")
+        expect(cs_launch_argv("claudee").len()).to_equal(0)  # oracle: an unparsable spec must produce no argv
+
+    it "passes extra words after the spec through to the agent argv":
+        # @req REQ-CSDASH-005
+        step("extras ride on the action string and the agent spec")
+        val d = cs_dashboard_new("caret")
+        val (after, answer) = cs_handle_command(d, "/launch caret:slang/m --config /tmp/a.sdn")
+        expect(answer.ends_with("--config /tmp/a.sdn")).to_equal(true)
+        expect(after.agents.len()).to_equal(1)
+        expect(after.agents[0].spec).to_contain("--config /tmp/a.sdn")
+
+        step("argv gets the extras appended verbatim, in order")
+        val argv = cs_launch_argv_with_extras("caret:slang/m", ["--config", "/tmp/a.sdn"])
+        expect(argv.len()).to_equal(cs_launch_argv("caret:slang/m").len() + 2)
+        expect(argv[argv.len() - 2]).to_equal("--config")
+        expect(argv[argv.len() - 1]).to_equal("/tmp/a.sdn")
+
+    it "keeps the no-extras launch action unchanged":
+        # @req REQ-CSDASH-005
+        step("plain launch")
+        val d = cs_dashboard_new("caret")
+        val (after, answer) = cs_handle_command(d, "/launch caret:slang/m")
+        expect(answer).to_equal("launch:a1 caret:slang/m")
+        expect(after.agents[0].spec).to_equal("caret:slang/m")
+
+    it "still rejects an invalid first word when extras follow":
+        # @req REQ-CSDASH-004
+        step("bad harness with extras")
+        val d = cs_dashboard_new("caret")
+        val (after, answer) = cs_handle_command(d, "/launch nope:x --config y")
+        expect(after.agents.len()).to_equal(0)
+        expect(answer).to_contain("unknown harness")
+
+describe "cs dashboard - selecting and maximizing panes":
+    # @manual_section: cs-dashboard-panes
+
+    it "moves the selection when I switch by number or by id":
+        # @req REQ-CSDASH-006
+        # @capture(protocol): selection index after each switch form
+        step("launch three agents so the last one is selected")
+        val d = _launched("caret", ["claude", "codex", "kimi"])
+        expect(d.selected).to_equal(2)  # oracle: the most recently launched agent holds the selection
+
+        step("switch by 1-based position")
+        val (by_num, _a) = cs_handle_command(d, "/switch 1")
+        expect(by_num.selected).to_equal(0)  # oracle: position 1 maps to 0-based index 0
+
+        step("switch by agent id")
+        val (by_id, _b) = cs_handle_command(d, "/switch a2")
+        expect(by_id.selected).to_equal(1)  # oracle: agent a2 sits at roster index 1
+
+        step("switching to something that is not there changes nothing")
+        val (missing, answer) = cs_handle_command(d, "/switch a9")
+        expect(missing.selected).to_equal(2)  # oracle: a failed switch must leave the selection untouched
+        expect(answer).to_contain("no such agent")
+
+    it "maximizes the pane of the agent that is taking my commands":
+        # @req REQ-CSDASH-007
+        # @capture(protocol): zoom target pane ids before and after a switch
+        step("give two agents real panes and select the second")
+        val base = _launched("caret", ["claude", "codex"])
+        val a1 = CsAgent(agent_id: "a1", spec: "claude", status: "running",
+            pid: 111, pane_id: "%1", cpu_pct: 1.0, rss_mb: 10, detail: "one")
+        val a2 = CsAgent(agent_id: "a2", spec: "codex", status: "running",
+            pid: 222, pane_id: "%2", cpu_pct: 2.0, rss_mb: 20, detail: "two")
+        val d = CsDashboard(session: base.session,
+            manager_status: base.manager_status, agents: [a1, a2],
+            selected: 1, input: "", log: [], screen: [], pins: [], mru: [])
+
+        step("/max targets the SELECTED agent's pane, not the first one")
+        val (_after, answer) = cs_handle_command(d, "/max")
+        expect(answer).to_contain("pane:zoom")
+        expect(answer).to_contain("%2")
+
+        step("after switching to the first agent, /max targets its pane instead")
+        val (switched, select_answer) = cs_handle_command(d, "/switch a1")
+        expect(select_answer).to_contain("pane:select")
+        expect(select_answer).to_contain("%1")
+        val (_after2, answer2) = cs_handle_command(switched, "/max")
+        expect(answer2).to_contain("%1")
+
+    it "refuses to maximize when I have not selected anything":
+        # @req REQ-CSDASH-007
+        # @capture(protocol): zoom refusal on an empty roster
+        step("ask /max for a zoom with no agent selected")
+        val d = cs_dashboard_new("caret")
+        val (_after, answer) = cs_handle_command(d, "/max")
+        expect(answer).to_contain("no agent selected")
+
+describe "cs dashboard - the command line":
+    # @manual_section: cs-dashboard-command-line
+
+    it "never silently drops a chat message I typed with nothing selected":
+        # @req REQ-CSDASH-008
+        # @capture(protocol): chat refusal with an empty roster
+        step("type bare text into an empty dashboard")
+        val d = cs_dashboard_new("caret")
+        val (after, answer) = cs_handle_command(d, "please summarize the plan")
+        expect(after.log.len()).to_equal(0)  # oracle: an undeliverable message must not enter the log
+        expect(answer).to_contain("no agent selected")
+
+    it "routes bare text to the selected agent":
+        # @req REQ-CSDASH-008
+        # @capture(protocol): chat action routed to the selected agent
+        step("type bare text with one agent selected")
+        val d = _launched("caret", ["claude"])
+        val (after, answer) = cs_handle_command(d, "please summarize the plan")
+        expect(answer).to_contain("chat:a1")
+        expect(answer).to_contain("summarize")
+        expect(after.log.len()).to_equal(2)  # oracle: the log records the echoed input plus the chat action
+
+    it "names an unknown slash command instead of guessing":
+        # @req REQ-CSDASH-009
+        # @capture(protocol): unknown-command answer
+        step("issue a slash command that does not exist")
+        val d = cs_dashboard_new("caret")
+        val (_after, answer) = cs_handle_command(d, "/frobnicate")
+        expect(answer).to_contain("unknown command")
+        expect(answer).to_contain("/help")
+
+    it "offers a short usage list covering every command":
+        # @req REQ-CSDASH-009
+        # @capture(tui): help text command inventory
+        step("render the help text and check every command is listed")
+        val help = cs_help_text()
+        expect(help).to_contain("/launch")
+        expect(help).to_contain("/switch")
+        expect(help).to_contain("/max")
+        expect(help).to_contain("/kill")
+        expect(help).to_contain("/agents")
+        expect(help).to_contain("/quit")
+
+describe "cs dashboard - the rendered screen":
+    # @manual_section: cs-dashboard-render
+
+    it "shows status, the roster, the selected agent's detail, and the input last":
+        # @req REQ-CSDASH-010
+        # @capture(tui): full 80x14 dashboard frame
+        step("build a two-agent dashboard with the second selected")
+        val base = _launched("caret", ["claude", "codex"])
+        val a1 = CsAgent(agent_id: "a1", spec: "claude", status: "running",
+            pid: 111, pane_id: "%1", cpu_pct: 3.5, rss_mb: 42,
+            detail: "pane %1 title a1")
+        val a2 = CsAgent(agent_id: "a2", spec: "codex", status: "running",
+            pid: 222, pane_id: "%2", cpu_pct: 1.5, rss_mb: 21,
+            detail: "pane %2 title a2")
+        val d = CsDashboard(session: "caret",
+            manager_status: "connected: tmux session caret, 2 agent(s), 2 running",
+            agents: [a1, a2], selected: 1, input: "hello there", log: [], screen: [], pins: [], mru: [])
+
+        step("render at 80x14")
+        val out = cs_render(d, 80, 14)
+        val lines = _lines(out)
+
+        step("the screen occupies exactly the rows it was given")
+        expect(lines.len()).to_equal(14)  # oracle: the frame fills the requested grid height exactly
+
+        step("the first row is the status header")
+        expect(lines[0]).to_contain("caret")
+        expect(lines[0]).to_contain("connected")
+        expect(lines[0]).to_contain("2 running")
+
+        step("both agents are listed")
+        expect(out).to_contain("a1")
+        expect(out).to_contain("a2")
+
+        step("the SELECTED agent's detail is shown")
+        expect(out).to_contain("DETAIL")
+        expect(out).to_contain("%2")
+        expect(out).to_contain("21")
+
+        step("the input line is the LAST row")
+        expect(lines[13]).to_contain("hello there")
+        assert_false(lines[12].contains("hello there"))
+
+    it "keeps the input on the bottom row even when the roster is long":
+        # @req REQ-CSDASH-011
+        # @capture(tui): 60x8 frame with a 12-agent roster
+        step("build a roster longer than the screen can list")
+        var agents: [CsAgent] = []
+        var i = 0
+        while i < 12:
+            agents = agents + [CsAgent(agent_id: "a" + (i + 1).to_text(),
+                spec: "claude", status: "running", pid: 100 + i,
+                pane_id: "%" + (i + 1).to_text(), cpu_pct: 1.0, rss_mb: 10,
+                detail: "d")]
+            i = i + 1
+        val d = CsDashboard(session: "caret", manager_status: "connected: tmux",
+            agents: agents, selected: 0, input: "tail", log: [], screen: [], pins: [], mru: [])
+
+        step("render into fewer rows than the roster needs")
+        val lines = _lines(cs_render(d, 60, 8))
+        expect(lines.len()).to_equal(8)  # oracle: the frame must never exceed the requested grid height
+        expect(lines[7]).to_contain("tail")
+
+    it "shows the dashboard on the left and the selected agent's screen on the right":
+        # @req REQ-CSDASH-014
+        # @capture(tui): 100x12 split frame, dashboard | agent screen
+        step("Select an agent whose pane has printed three lines")
+        val a1 = CsAgent(agent_id: "a1", spec: "claude", status: "running",
+            pid: 111, pane_id: "id3", cpu_pct: 1.0, rss_mb: 10, detail: "one")
+        val a2 = CsAgent(agent_id: "a2", spec: "codex", status: "running",
+            pid: 222, pane_id: "id4", cpu_pct: 2.0, rss_mb: 20, detail: "two")
+        val d = CsDashboard(session: "caret", manager_status: "connected: smux",
+            agents: [a1, a2], selected: 1, input: "draft",
+            log: [], screen: ["old line", "codex> thinking", "codex> hello from a2"], pins: [], mru: [])
+
+        step("Render a 100x12 frame")
+        val lines = _lines(cs_render(d, 100, 12))
+        expect(lines.len()).to_equal(12)  # oracle: the frame fills the requested grid height exactly
+
+        step("The status header and the input line span the full width")
+        expect(lines[0]).to_contain("connected: smux")
+        expect(lines[11]).to_contain("draft")
+
+        step("Every middle row is split at the same column: dashboard | screen")
+        val bar = lines[1].index_of("│")
+        expect(bar).to_be_greater_than(30)
+        var row = 1
+        while row < 10:
+            expect(lines[row].index_of("│")).to_equal(bar)
+            row = row + 1
+
+        step("The row above the input is the full-width command help bar")
+        expect(lines[10]).to_contain("/launch")
+        expect(lines[10].contains("│")).to_equal(false)
+
+        step("The left half lists agents, the right half names the selected agent")
+        expect(lines[1].substring(0, bar)).to_contain("AGENTS")
+        expect(lines[1].substring(bar, lines[1].len())).to_contain("AGENT  a2")
+
+        step("The agent's newest output is on the right, below its title")
+        var found = false
+        for line in lines:
+            val bi = line.index_of("│")
+            if bi > 0 and line.substring(bi, line.len()).contains("hello from a2"):
+                found = true
+        assert_true(found)
+
+    it "falls back to one column when the terminal is too narrow to split":
+        # @req REQ-CSDASH-014
+        # @capture(tui): 50x8 single-column frame
+        step("Render the same dashboard into a 50-column terminal")
+        val a1 = CsAgent(agent_id: "a1", spec: "claude", status: "running",
+            pid: 111, pane_id: "id3", cpu_pct: 1.0, rss_mb: 10, detail: "one")
+        val d = CsDashboard(session: "caret", manager_status: "connected: smux",
+            agents: [a1], selected: 0, input: "x", log: [], screen: ["agent says hi"], pins: [], mru: [])
+        val out = cs_render(d, 50, 8)
+        step("No split column below the header, and the agent screen is not squeezed in")
+        val lines = _lines(out)
+        var row = 1
+        while row < lines.len():
+            expect(lines[row].contains("│")).to_equal(false)
+            row = row + 1
+        expect(out.contains("agent says hi")).to_equal(false)
+
+    it "says it has not polled yet rather than showing an empty screen as truth":
+        # @req REQ-CSDASH-012
+        # @capture(tui): fresh dashboard frame with the un-polled status
+        step("render a dashboard that has never been polled")
+        val fresh = cs_dashboard_new("caret")
+        expect(fresh.manager_status).to_contain("unknown")
+        expect(cs_render(fresh, 80, 6)).to_contain("unknown")
+
+describe "cs dashboard - honest state when nothing can be measured":
+    # @manual_section: cs-dashboard-honest-state
+
+    it "reports an honest manager status and no fabricated usage after a poll":
+        # @req REQ-CSDASH-013
+        # @capture(tui): polled frame of an unreachable session
+        step("launch an agent that was never really started, then poll")
+        val d = _launched("cs-dashboard-spec-no-such-session", ["claude"])
+        val polled = cs_refresh(d)
+
+        step("the status names a real outcome, not the un-polled placeholder")
+        assert_false(polled.manager_status.contains("not polled"))
+        val reachable = polled.manager_status.starts_with("connected")
+        val unreachable = polled.manager_status.starts_with("disconnected")
+        assert_true(reachable or unreachable)
+
+        step("an unlaunched agent still reports no measurement, not zero")
+        expect(polled.agents.len()).to_equal(1)  # oracle: the launched spec stays on the roster even when unreachable
+        expect(polled.agents[0].rss_mb).to_equal(-1)  # oracle: -1 means never measured, never zero
+        assert_false(polled.agents[0].status == "running")
+
+        step("the rendered screen shows dashes where nothing was measured")
+        expect(cs_render(polled, 80, 12)).to_contain("cpu -")
+
+    it "refuses to pretend a message was delivered when it cannot be":
+        # @req REQ-CSDASH-013
+        # @capture(protocol): delivery refusal for an unreachable agent
+        step("send a message to an agent whose pane cannot exist")
+        val d = _launched("cs-dashboard-spec-no-such-session", ["claude"])
+        val (_after, action) = cs_handle_command(d, "ping")
+        val (_after2, result) = cs_apply_action(d, action)
+        expect(result).to_contain("cannot deliver")
+
+describe "cs dashboard - killing an agent":
+    it "keeps a killed agent gone when its pane id is reused by the next spawn":
+        # @req REQ-CSDASH-013
+        # @capture(protocol): roster state after kill and a respawn into the same slot
+        val session = "cs-dashboard-spec-kill-reuse"
+        step("attach agent a1 to a live shell pane")
+        val first = pane_spawn(session, "a1", "sh", [])
+        expect(first.pane_id).to_not_equal("")
+        val a1 = CsAgent(agent_id: "a1", spec: "caret:glm/glm-4.6", status: "running",
+            pid: first.pid, pane_id: first.pane_id, cpu_pct: -1.0, rss_mb: -1, detail: "")
+        val d = CsDashboard(session: session, manager_status: "", agents: [a1],
+            selected: 0, input: "", log: [], screen: [], pins: [], mru: [])
+
+        step("kill a1, then spawn another child that may reuse the same pane id")
+        val (killed, outcome) = cs_apply_action(d, "pane:kill a1 " + first.pane_id)
+        expect(outcome).to_contain("killed pane")
+        val second = pane_spawn(session, "a2", "sh", [])
+        expect(second.pane_id).to_not_equal("")
+
+        step("a refresh must not hand the new pane to the killed agent")
+        val polled = cs_refresh(killed)
+        assert_false(polled.agents[0].status == "running")
+        expect(polled.agents[0].status).to_contain("gone")
+        assert_true(pane_kill(session, second.pane_id))
+
+describe "cs dashboard - outcomes name only what happened":
+    it "refuses to close an agent that does not exist instead of reporting it closed":
+        step("close an id that is neither on the roster nor a tracked container")
+        val d = cs_dashboard_new("cs-dashboard-spec-close-unknown")
+        val (after, action) = cs_handle_command(d, "/close nope")
+        val (_after2, outcome) = cs_apply_action(after, action)
+        expect(outcome).to_equal("no such agent: nope")
+
+    it "reports nothing to reap for a session that owns no containers":
+        val prev_path = env_get("PATH") ?? ""
+        val prev_backend = env_get("CS_PANE_BACKEND") ?? ""
+        val prev_store = env_get("SIMPLE_CONTAINER_SESSION_ROOT") ?? ""
+        val empty_bin = secure_temp_dir(get_temp_dir().replace("\\", "/"), "cs-nopod-").unwrap()
+        env_set("PATH", empty_bin)
+        env_set("CS_PANE_BACKEND", "smux")
+        env_set("SIMPLE_CONTAINER_SESSION_ROOT", empty_bin + "/store")
+        step("reap a session that never launched anything")
+        val d = cs_dashboard_new("cs-dashboard-spec-reap-empty")
+        val (_after, outcome) = cs_apply_action(d, "container:reap-session")
+        env_set("PATH", prev_path)
+        env_set("CS_PANE_BACKEND", prev_backend)
+        env_set("SIMPLE_CONTAINER_SESSION_ROOT", prev_store)
+        val _rm = dir_remove_all(empty_bin)
+        expect(outcome).to_equal("no containers owned by session cs-dashboard-spec-reap-empty")
+
+    it "says restored, not maximized, when /max toggles a maximized pane back":
+        val session = "cs-dashboard-spec-max-toggle"
+        step("attach agent a1 to a live shell pane and select it")
+        val pane = pane_spawn(session, "a1", "sh", [])
+        expect(pane.pane_id).to_not_equal("")
+        val a1 = CsAgent(agent_id: "a1", spec: "caret:dummy", status: "running",
+            pid: pane.pid, pane_id: pane.pane_id, cpu_pct: -1.0, rss_mb: -1, detail: "")
+        val d = CsDashboard(session: session, manager_status: "", agents: [a1],
+            selected: 0, input: "", log: [], screen: [], pins: [], mru: [])
+
+        step("/max maximizes, a second /max restores the split")
+        val (d1, zoom_in) = cs_handle_command(d, "/max")
+        val (d2, first) = cs_apply_action(d1, zoom_in)
+        expect(first).to_equal("maximized pane " + pane.pane_id)
+        val (d3, zoom_out) = cs_handle_command(d2, "/max")
+        val (_d4, second) = cs_apply_action(d3, zoom_out)
+        expect(second).to_equal("restored pane " + pane.pane_id)
+        assert_true(pane_kill(session, pane.pane_id))
+
+describe "cs dashboard - agent screen colours":
+    it "keeps an agent's colour runs, drops other escapes and resets each row":
+        step("Fit a styled agent row with a colour run and a cursor-hide escape")
+        val row = cs_fit_sgr("\x1b[0;32mok\x1b[?25l done", 7)
+        # @capture(text): fitted styled row
+        step("Colours survive, the mode escape does not, the row ends reset and padded")
+        expect(row).to_equal("\x1b[0;32mok done\x1b[0m")
+        step("A long styled row is cut at the visible width, escapes not counted")
+        expect(cs_fit_sgr("\x1b[1mabcdef", 3)).to_equal("\x1b[1mabc\x1b[0m")
+
+describe "cs dashboard - orchestrator, containers, worktree, and agy commands":
+    it "parses quoted prompts and routes /orchestrator, /containers, /crashed, /relaunch, and /close":
+        step("cs_shell_words keeps multi-word quoted prompts intact")
+        val parsed = cs_shell_words("/orchestrator launch agy --container macos-seatbelt --worktree -p \"hello world\"")
+        expect(parsed.len()).to_equal(8)
+        expect(parsed[2]).to_equal("agy")
+        expect(parsed[7]).to_equal("hello world")
+
+        step("agy launch argv maps to agy CLI")
+        val agy_argv = cs_launch_argv("agy")
+        expect(agy_argv.len()).to_equal(1)
+        expect(agy_argv[0]).to_equal("agy")
+
+        step("/orchestrator, /containers, /crashed, /relaunch, and /close produce pure actions")
+        val d0 = cs_dashboard_new("caret")
+        val (d1, launch_act) = cs_handle_command(d0, "/launch agy --container macos-seatbelt --worktree -p \"hello world\"")
+        expect(launch_act).to_equal("launch:a1 agy --container macos-seatbelt --worktree -p \"hello world\"")
+        val (_c1, list_all) = cs_handle_command(d1, "/containers")
+        expect(list_all).to_equal("container:list-all")
+        val (_c2, list_crashed) = cs_handle_command(d1, "/crashed")
+        expect(list_crashed).to_equal("container:list-crashed")
+        val (_c3, relaunch_act) = cs_handle_command(d1, "/relaunch 1 -p \"hello again\"")
+        expect(relaunch_act).to_equal("container:relaunch a1 -p \"hello again\"")
+        val (_c4, close_act) = cs_handle_command(d1, "/close a1")
+        expect(close_act).to_equal("session:close a1")
+        val (_c5, orch_act) = cs_handle_command(d1, "/orchestrator status")
+        expect(orch_act).to_equal("orchestrator:status")
+        val (_c6, cleanup_act) = cs_handle_command(d1, "/orchestrator cleanup crashed-claude")
+        expect(cleanup_act).to_equal("orchestrator:cleanup crashed-claude")
+        expect(cs_orchestrator_dispatch_v1("caret", ["help"])).to_contain("cleanup <id>")
+        expect(cs_orchestrator_dispatch_v1("caret", ["cleanup"])).to_equal("usage: /orchestrator cleanup <id>")
+        expect(cs_orchestrator_dispatch_v1("caret", ["cleanup", "crashed-claude", "other-id"])).to_equal("usage: /orchestrator cleanup <id>")
+        val (_c7, preview_cleanup) = cs_handle_command(d1, "/cleanup-old")
+        val (_c8, apply_cleanup) = cs_handle_command(d1, "/cleanup-old --apply")
+        val (_c9, invalid_cleanup) = cs_handle_command(d1, "/cleanup-old --force")
+        expect(preview_cleanup).to_equal("container:cleanup-old-preview")
+        expect(apply_cleanup).to_equal("container:cleanup-old-apply")
+        expect(invalid_cleanup).to_equal("usage: /cleanup-old [--apply]")
+
+    it "fits wide CJK, emoji, combining marks, and OSC ST sequences to exact display cells":
+        val wide = cs_fit("日本語", 5)
+        expect(wide).to_equal("日本 ")
+        expect(text_cell_width(wide)).to_equal(5)
+        val comb = cs_fit("e" + char_from_codepoint(0x0301) + "xy", 2)
+        expect(comb).to_equal("e" + char_from_codepoint(0x0301) + "x")
+        expect(text_cell_width(comb)).to_equal(2)
+        val osc_st = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
+        expect(cs_fit(osc_st, 6)).to_equal("link  ")
+        expect(cs_fit_sgr("\x1b[32m" + osc_st, 6)).to_equal("\x1b[32mlink\x1b[0m  ")
+
+    it "preserves the header, help, and input row order in wide pane modes":
+        step("Render the same dashboard and remote pane in every wide mode")
+        val base = cs_dashboard_new("frame-order")
+        for mode in ["split", "maximized", "minimized"]:
+            val dashboard = CsDashboard(..base, pane_mode: mode, input: "draft")
+            val lines = _lines(cs_render(dashboard, 100, 12, ["remote header", "remote line"]))
+            expect(lines.len()).to_equal(12)
+            expect(lines[0]).to_contain("frame-order")
+            expect(lines[10]).to_contain("/launch")
+            expect(lines[11]).to_start_with("> draft")
+            if mode == "minimized":
+                expect(lines[6]).to_contain("PANE  [MINIMIZED]")
+            else:
+                expect(lines[2]).to_contain("remote line")
+
+    it "prints usage when /pin has no argument and no agent is selected":
+        val d0 = cs_dashboard_new("caret")
+        val (_d1, pin_msg) = cs_handle_command(d0, "/pin")
+        expect(pin_msg).to_contain("usage: /pin")

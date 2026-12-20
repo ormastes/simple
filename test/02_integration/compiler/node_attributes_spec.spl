@@ -1,0 +1,280 @@
+# @cover src/compiler/00.common/data/attribute_schema_v1.spl 80%
+# @cover src/compiler/00.common/data/stable_attr_store_v2.spl 80%
+# @cover src/compiler/00.common/data/representation_migration.spl 85%
+# @cover src/compiler/00.common/data/async_init_registry_v1.spl 80%
+# @cover src/compiler/20.hir/hir_lowering/required_field_init_v1.spl 75%
+# @req REQ-006 REQ-007 REQ-015
+"""
+## Purpose and audience
+Compiler integration specification verifying representation parity across
+`direct`, `column`, `array_index`, and `sparse_hash` (plus V2 `array_ptr` and
+`hash_ptr`), HIR required-field/async-init diagnostics paired with
+`AsyncInitRegistryV1`, and transactional representation migration lease,
+physical-pin, and budget-guard refusals.
+Category: Compiler Integration / Node Attributes.
+## Operator workflow
+SIMPLE_LIB=src bin/simple test test/02_integration/compiler/node_attributes_spec.spl --mode=interpreter
+## Compatibility and limitations
+Exercises compiler data contracts, view generator, and HIR lowering via the
+interpreter lane without requiring external fixtures outside the sparse tree.
+## Verification guidance and troubleshooting
+A failure on one placement token indicates parity drift across representations.
+A failure on migration leases or pins indicates unsafe epoch reclamation or
+unblocked conversion under an active borrow.
+"""
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/sys_test/node_attributes.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/node_attributes.md
+# @manual_section: node-attributes-compiler-integration
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.data.attribute_schema_v1.*
+use compiler.common.data.data_schema_contracts.*
+use compiler.common.data.node_lifecycle_contracts.*
+use compiler.common.data.async_init_registry_v1.*
+use compiler.common.data.representation_migration.*
+use compiler.common.data.adaptation_hysteresis.*
+use compiler.common.data.stable_attr_store_v2.{
+    AttrHandleV2, HandleAccessErrorV2, handle_access_error_token_v2,
+    stable_attr_i64_store_for_token_v2, stable_attr_i64_store_v2
+}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.required_field_init_v1.{
+    hir_required_field_init_check_v1, hir_async_immutable_attr_v1
+}
+use app.compiler_schema.node_view_gen.{node_view_generate_with_source_text}
+
+class IntegrationOwnerCells:
+    cells: [i64?]
+
+impl IntegrationOwnerCells:
+    static fn create() -> IntegrationOwnerCells:
+        IntegrationOwnerCells(cells: [])
+
+impl AttrOwnerV1<i64> for IntegrationOwnerCells:
+    fn owner_read(node: i64) -> i64?:
+        if node < 0 or node >= self.cells.len():
+            return None
+        self.cells[node]
+    me owner_write(node: i64, value: i64?):
+        while self.cells.len() <= node:
+            self.cells = self.cells.push(None)
+        self.cells[node] = value
+
+fn run_parity_sequence(token: text) -> [i64]:
+    val owner = IntegrationOwnerCells.create()
+    var store = attr_store_for_token_v1("op", token, owner).unwrap()
+    expect(store.placement_token()).to_equal(token)
+    expect(store.has(4)).to_equal(false)
+    expect(store.get(4).is_err()).to_equal(true)
+    expect(store.set(4, 0).is_ok()).to_equal(true)
+    expect(store.set(1, 19).is_ok()).to_equal(true)
+    expect(store.has(4)).to_equal(true)
+    expect(store.get(4).unwrap()).to_equal(0)
+    expect(store.get(1).unwrap()).to_equal(19)
+    expect(store.set(4, 77).is_ok()).to_equal(true)
+    expect(store.retire(1)).to_equal(true)
+    expect(store.has(1)).to_equal(false)
+    expect(store.get(1).is_err()).to_equal(true)
+    expect(store.len()).to_equal(1)
+    [store.get(4).unwrap(), store.len()]
+
+describe "Node attribute representation parity (direct, column, sparse_hash, and V2 backings)":
+    it "returns identical values, zero-vs-absent semantics, and counts across direct, column, array_index, and sparse_hash":
+        # @req REQ-006
+        step("Execute identical set/overwrite/retire/zero sequences across all V1 placements")
+        val direct_res = run_parity_sequence("direct")
+        val column_res = run_parity_sequence("column")
+        val index_res = run_parity_sequence("array_index")
+        val sparse_res = run_parity_sequence("sparse_hash")
+        expect(column_res).to_equal(direct_res)
+        expect(index_res).to_equal(direct_res)
+        expect(sparse_res).to_equal(direct_res)
+        expect(direct_res).to_equal([77, 1])
+
+        step("Verify AoS and SoA AttrGroupStoreV1 parity and V1 pointer placement refusal")
+        var aos = attr_group_store_v1<i64>("pair", AttrPlacementV1.Column, 2, AttrLayoutV1.Aos).unwrap()
+        var soa = attr_group_store_v1<i64>("pair", AttrPlacementV1.ArrayIndex, 2, AttrLayoutV1.Soa).unwrap()
+        expect(aos.set(3, 0, 10).is_ok()).to_equal(true)
+        expect(aos.set(3, 1, 20).is_ok()).to_equal(true)
+        expect(soa.set(3, 0, 10).is_ok()).to_equal(true)
+        expect(soa.set(3, 1, 20).is_ok()).to_equal(true)
+        expect(aos.get(3, 0).unwrap()).to_equal(soa.get(3, 0).unwrap())
+        expect(aos.get(3, 1).unwrap()).to_equal(soa.get(3, 1).unwrap())
+        expect(aos.get(2, 0).is_err()).to_equal(true)
+
+        val owner = IntegrationOwnerCells.create()
+        expect(attr_store_for_token_v1("p", "array_ptr", owner).is_err()).to_equal(true)
+        expect(attr_store_for_token_v1("p", "hash_ptr", owner).is_err()).to_equal(true)
+
+    it "maintains handle identity and logical parity across StableAttrI64StoreV2 live backing switches":
+        # @req REQ-006 REQ-015
+        step("Populate array_ptr store and switch across all 6 representations")
+        var v2 = stable_attr_i64_store_for_token_v2("op", "array_ptr").unwrap()
+        val h0 = v2.set(0, 0).unwrap()
+        val h5 = v2.set(5, 505).unwrap()
+        val rev_before = v2.semantic_revision
+        val calls_before = v2.user_setter_calls
+
+        for target in [AttrPlacementV1.Embedded, AttrPlacementV1.Column, AttrPlacementV1.ArrayIndex, AttrPlacementV1.SparseHash, AttrPlacementV1.HashPointer]:
+            val receipt = v2.switch_backing_v2(target, false, false, false).unwrap()
+            expect(receipt.committed).to_equal(true)
+            expect(v2.get(0).unwrap()).to_equal(0)
+            expect(v2.get(5).unwrap()).to_equal(505)
+            expect(v2.get_handle(h0).unwrap()).to_equal(0)
+            expect(v2.get_handle(h5).unwrap()).to_equal(505)
+            expect(v2.get(9).is_err()).to_equal(true)
+
+        expect(v2.semantic_revision).to_equal(rev_before)
+        expect(v2.user_setter_calls).to_equal(calls_before)
+
+    it "rejects Option<T> mapped to dense column in the view generator":
+        # @req REQ-006
+        step("Attempt to generate a node view with an Option<text> attribute pinned to column")
+        val bad_sdn =
+            "data_policy:\n" +
+            "    schema: \"simple.data-policy/v1\"\n" +
+            "    declarations:\n" +
+            "        bad_expr:\n" +
+            "            tree: \"compiler.ast\"\n" +
+            "            view: \"compiler.ast.BadExprView\"\n" +
+            "            attributes:\n" +
+            "                note:\n" +
+            "                    type: \"Option\"\n" +
+            "                    args: [\"text\"]\n" +
+            "    rules:\n" +
+            "        note_col:\n" +
+            "            site: \"compiler.ast.BadExprView.note\"\n" +
+            "            layout: \"column\"\n" +
+            "            pin: true\n" +
+            "node_views:\n" +
+            "    bad_expr:\n" +
+            "        class: \"BadExprView\"\n" +
+            "        owner_import: \"compiler.core.ast\"\n" +
+            "        stores:\n" +
+            "            note: \"BadExprNoteStore\"\n"
+        val gen_res = node_view_generate_with_source_text(bad_sdn, "config/bad.sdn", "", "")
+        expect(gen_res.is_err()).to_equal(true)
+        expect(gen_res.unwrap_err()).to_contain("must not be Option<T>")
+
+describe "Async init compiler verifier and migration lease/pin refusal":
+    it "connects HIR required-field/async-init diagnostics with AsyncInitRegistryV1 gating":
+        # @req REQ-003 REQ-007
+        step("Parse and lower SPL @node_tree and @support_async_immutable declarations into HIR")
+        val src =
+            "@node_tree(\"compiler.demo\")\n" +
+            "@support_async_immutable(\"payload\")\n" +
+            "class AsyncItem:\n" +
+            "    id: i64\n" +
+            "    payload: text\n" +
+            "\n" +
+            "@node_tree(\"compiler.demo\")\n" +
+            "class ConflictingItem:\n" +
+            "    payload: i64\n" +
+            "\n" +
+            "fn touch_item(item: AsyncItem) -> i64:\n" +
+            "    item.id = 2\n" +
+            "    item.id += 3\n" +
+            "    item.id\n"
+        val filename = "testdata/node_attr_it_async.spl"
+        val parsed = parse_full_frontend(src, filename, "node_attr_it_async", Logger(level: 0))
+        var lowering = HirLowering.with_filename(filename)
+        val hir = lowering.lower_module(parsed)
+        expect(hir.attr_sites.len() == 3).to_equal(true)
+
+        val async_meta = hir_async_immutable_attr_v1(parsed.classes["AsyncItem"].attributes)
+        val sync_meta = hir_async_immutable_attr_v1(parsed.classes["ConflictingItem"].attributes)
+        expect(async_meta.0).to_equal(true)
+        expect(async_meta.1).to_equal(["payload"])
+        expect(sync_meta.0).to_equal(false)
+
+        val conflict_src =
+            "@node_tree(\"compiler.demo\")\n" +
+            "class TreeNodeA:\n" +
+            "    payload: text\n" +
+            "\n" +
+            "@node_tree(\"compiler.demo\")\n" +
+            "class TreeNodeB:\n" +
+            "    payload: i64\n"
+        val conflict_file = "testdata/node_attr_it_conflict.spl"
+        val conflict_parsed = parse_full_frontend(conflict_src, conflict_file, "node_attr_it_conflict", Logger(level: 0))
+        var conflict_lowering = HirLowering.with_filename(conflict_file)
+        val conflict_hir = conflict_lowering.lower_module(conflict_parsed)
+        val report = hir_required_field_init_check_v1(conflict_hir.name, conflict_hir.path, conflict_hir.symbols,
+            conflict_parsed.classes, conflict_hir.classes, conflict_hir.structs, conflict_hir.functions)
+
+        var codes: [text] = []
+        for row in report.rows:
+            codes.push(row.code + ":" + row.class_name + "." + row.field)
+        expect(codes.contains("E_ATTR_TYPE_CONFLICT:TreeNodeB.payload")).to_equal(true)
+
+        step("Verify AsyncInitRegistryV1 enforces matching type, missing-claim refusal, and build epoch")
+        var owner = NodeRegionTableV1.create(1)
+        val region = owner.alloc_region()
+        val node = owner.alloc_node(region, 42).unwrap()
+        val bad_type = async_init_claim_v1(async_init_registry_new_v1(5), owner, node, "payload", "text", "i64", 1)
+        expect(bad_type.is_err()).to_equal(true)
+        expect(bad_type.unwrap_err()).to_start_with("E_ASYNC_INIT_TYPE")
+
+        val unclaimed_await = async_init_await_owned_field_v1(async_init_registry_new_v1(5), owner, node, "payload", "reader:early")
+        expect(unclaimed_await.is_err()).to_equal(true)
+        expect(unclaimed_await.unwrap_err()).to_start_with("E_ASYNC_INIT_MISSING")
+
+        val claimed = async_init_claim_v1(async_init_registry_new_v1(5), owner, node, "payload", "text", "text", 1).unwrap()
+        val stale_epoch_permit = async_init_claim_v1(async_init_registry_new_v1(4), owner, node, "payload", "text", "text", 1).unwrap().1
+        expect(async_init_publish_claimed_v1(claimed.0, owner, stale_epoch_permit, "ok").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        val settled = async_init_publish_claimed_v1(claimed.0, owner, claimed.1, "ok").unwrap()
+        val awaited = async_init_await_owned_field_v1(settled.0, owner, node, "payload", "reader:main").unwrap()
+        expect(phase_await_value_v1(awaited.1)).to_equal("ok")
+
+    it "blocks representation migration under exclusive leases, physical pins, and hysteresis cooldowns":
+        # @req REQ-015
+        step("Verify MigrationCoordinatorV1 exclusive lease and physical pin refusal plus reader lease retention")
+        val coord = migration_coordinator_new_v1("column", 32, 4242)
+        val excl = migration_acquire_lease_v1(coord, true)
+        expect(migration_stage_v1(coord, 1, "sparse_hash", 32, 4242, false, false).unwrap_err()).to_equal("incompatible-exclusive-lease-blocks-migration")
+        expect(migration_release_lease_v1(coord, excl.lease_id)).to_equal(true)
+
+        val pin_id = migration_acquire_physical_pin_v1(coord)
+        expect(migration_stage_v1(coord, 1, "sparse_hash", 32, 4242, false, false).unwrap_err()).to_equal("incompatible-physical-pin-blocks-migration")
+        expect(migration_release_physical_pin_v1(coord, pin_id)).to_equal(true)
+
+        val reader = migration_acquire_lease_v1(coord, false)
+        expect(migration_stage_v1(coord, 1, "sparse_hash", 32, 4242, false, false).is_ok()).to_equal(true)
+        expect(migration_validate_v1(coord).is_ok()).to_equal(true)
+        val committed = migration_commit_v1(coord).unwrap()
+        expect(committed.epoch).to_equal(2)
+        expect(coord.pending_retirement_epochs).to_equal([1])
+        expect(coord.retired_epochs.len()).to_equal(0)
+        expect(migration_rollback_v1(coord).unwrap_err()).to_equal("post-publication-blind-rollback-forbidden")
+        expect(migration_release_lease_v1(coord, reader.lease_id)).to_equal(true)
+        expect(coord.retired_epochs).to_equal([1])
+
+        step("Verify StableAttrI64StoreV2 physical pin, snapshot cap, budget guard, and hysteresis blocking")
+        var store = stable_attr_i64_store_v2("mig_it", AttrPlacementV1.ArrayPointer)
+        store.set_max_retained_epochs(1)
+        val _h = store.set(1, 10).unwrap()
+        val store_pin = store.acquire_physical_pin()
+        expect(store.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).unwrap_err()).to_equal("pinned-address-blocks-switch")
+        expect(store.release_physical_pin(store_pin)).to_equal(true)
+
+        val lease1 = store.acquire_snapshot_lease()
+        expect(store.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).is_ok()).to_equal(true)
+        val lease2 = store.acquire_snapshot_lease()
+        expect(store.switch_backing_v2(AttrPlacementV1.Column, false, false, false).unwrap_err()).to_equal("retired-retention-cap-exceeded")
+        expect(store.read_snapshot_v2(lease1, 1).unwrap()).to_equal(10)
+        expect(store.release_snapshot_lease(lease1.lease_id)).to_equal(true)
+        expect(store.release_snapshot_lease(lease2.lease_id)).to_equal(true)
+
+        store.set_budget_guard(migration_budget_guard_new_v1(4, 3, 1, 2))
+        expect(store.switch_backing_v2(AttrPlacementV1.SparseHash, false, false, false).unwrap_err()).to_equal("insufficient-observation-window")
+
+        val hyst_policy = hysteresis_default_policy_v1()
+        val hyst_state = hysteresis_state_new_v1("column")
+        val blocked = hysteresis_evaluate_v1(hyst_policy, hyst_state, "sparse_hash", 3, 3000, 10)
+        expect(blocked.outcome == HysteresisOutcomeV1.BlockedMinSamples).to_equal(true)
+        val allowed = hysteresis_evaluate_v1(hyst_policy, hyst_state, "sparse_hash", 12, 2000, 10)
+        expect(allowed.outcome == HysteresisOutcomeV1.Migrate).to_equal(true)

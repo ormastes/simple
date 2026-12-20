@@ -1,0 +1,112 @@
+schema_version: 1
+scope: "Vulkan Tile GEMM shader through the actual managed Vulkan runtime ring on NVIDIA GB10"
+release_base: "71130c5e088b0e5f07e702f24d3316ced10dd1ca"
+provider_source_commit: "172d4adc1be8d9a9e711738b27e13c03c7c147f5"
+provider_build: "cargo build --offline -p simple-runtime --lib --features vulkan -j3"
+provider_sha256: "59d5443ab0cb3bab3bd17fcca89b9e032a98273fb2c6ab536426d04053929754"
+shader_source: "test/03_system/feature/processing/fixtures/vulkan_tile_gemm.comp"
+shader_source_sha256: "994d1fe368022319c7ad4439812a3a4c13002b1366324ad846d1f75cbc2acada"
+shader_spirv_sha256: "8979845d38fbcd77ce1b620e2d973fd188aff1201fe80fce925bec2418d07041"
+embedded_shader: "src/lib/gc_async_mut/processing/vulkan_ring_tile_gemm.spl"
+shader_compiler: "glslang 16.0.0"
+spirv_tools: "SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee"
+spirv_target: "Vulkan 1.2"
+spirv_build: "Compile for Vulkan 1.2 with glslangValidator -V -S comp. Disassemble with spirv-dis --raw-id. Add capabilities SignedZeroInfNanPreserve and RoundingModeRTE immediately after Shader. Add both matching 32-bit execution modes immediately after LocalSize. Require NoContraction on OpFMul and OpFAdd and absence of Fma. Assemble with spirv-as --target-env vulkan1.2. Validate with spirv-val --target-env vulkan1.2."
+spirv_validate: "PASS"
+device: "NVIDIA GB10"
+device_uuid: "1883ff9c30a91b8abc50ef34ac2f5a89"
+driver_uuid: "6d5e1e1841115cbdae1ec369f9e3c390"
+float_controls_observed_vulkaninfo:
+    shaderSignedZeroInfNanPreserveFloat32: true
+    shaderRoundingModeRTEFloat32: true
+float_controls_required: "Require both float controls on the leased selected physical device before admitting the pipeline."
+runtime_identity_entry: "rt_vulkan_selected_device_identity_v1 in src/compiler_rust/runtime/src/vulkan_graphics_runtime_device.rs. It verifies the selected token, nonquarantined generation, physical device type, and nonzero UUIDs."
+runtime_float_controls_entry: "rt_vulkan_selected_device_fp32_controls_v1. Uses the same selected physical owner as the identity query. The Simple Vulkan SFFI admits Tile FP32 only when the result has both baseline control bits."
+runtime_float_controls_abi:
+    bit_0: "FP32 round-to-nearest-even"
+    bit_1: "FP32 signed-zero, infinity and NaN preservation"
+    fail_closed: "Zero for absent, stale, quarantined or software owners, absent provider, and targets below Vulkan 1.2."
+runtime_api_negotiation: "Declare Vulkan 1.2 when supported by the loader and retain the Vulkan 1.1 path on older loaders. Require both declared application and selected physical versions to support Vulkan 1.2 for the controls query."
+runtime_admission_requalification:
+    provider_sha256: "6b3297a46701888a4fd369fc29367851bde5a54d9f533aae89f6df542b44500d"
+    gpu_admission: "PASS: the leased GB10 generation returned both bits and all six cases below matched after application API negotiation."
+    generation_gate: "PASS: absent or wrong tokens returned zero. After shutdown and reopen the old generation returned zero and the replacement returned both bits."
+    software_gate: "PASS: forced llvmpipe opened a real software ring and the selected generation returned zero."
+    host_mapping: "PASS: Linux, macOS, Windows and FreeBSD mapping audit."
+    native_c_syntax: "PASS: runtime_native.c and runtime_dynload.c with GNU_SOURCE on ARM64 Linux."
+    remaining_audits: "Repo-wide pointer/ref map reported unrelated findings. Generated C-contract scan could not attribute this symbol after preincluded-header F_ADD_SEALS errors. Full Simple SSpec and integrated Tile dispatch remain pending."
+numeric_reference: "Independent IEEE binary16 decode and binary32 rounding at every multiplication and addition. Finite and infinite output compared as binary32 bits, NaNs compared by classification."
+layout: "Private set 0 binding 0 storage buffer with dense row-major packed half words for left, then right, then disjoint uint words for row-major FP32 output. Materialize validated strided views at their declared offsets. Low half comes first. A zero pad completes each odd operand. Read back the output span only after ring retirement."
+push_words: ["M", "N", "K", "right_word_offset", "output_word_offset", "positive_clipped_inner_step", "relu_0_or_1", "positive_clipped_tile_rows", "positive_clipped_tile_columns"]
+dispatch: "128 local invocations per group. Tile row and column geometry partition logical cells with clipped tails and output remains row-major. Split group count at X=65535 and flatten X/Y in the shader. Input and output each capped at 16,777,216 logical values. Positive output with K=0 still dispatches. Empty output skips payload allocation and submission."
+provider_ring: "Actual canonical runtime compiled with the Vulkan feature. Create private descriptor/storage, verify generation-bound physical identity, confirm global shutdown and reselect rejected under lease, bind, push, dispatch, end, submit, poll, retire, transfer, reject stale token, close, then global shutdown."
+physical_probe: "PASS"
+cases:
+  - {name: "strided-odd-grid", m: 17, n: 11, k: 5, output_cells: 187, submitted: true, oracle: "Exact binary32 parity through odd input packing and partial workgroup tail"}
+  - {name: "strided-relu", m: 3, n: 3, k: 3, output_cells: 9, submitted: true, oracle: "Ordered negative values clamp to positive zero"}
+  - {name: "ordered-f32-tie", m: 1, n: 1, k: 3, output_cells: 1, submitted: true, oracle: "16,777,216 + 1 - 16,777,216 rounds to zero in ascending K"}
+  - {name: "nan-infinity-half-subnormal", m: 4, n: 3, k: 1, output_cells: 12, submitted: true, oracle: "Half minimum subnormal, NaN and signed infinity inputs preserve the reference semantics"}
+  - {name: "zero-k", m: 3, n: 5, k: 0, output_cells: 15, submitted: true, oracle: "Positive zero at each output without reading operands"}
+  - {name: "zero-output", m: 0, n: 1, k: 3, output_cells: 0, submitted: false, oracle: "No work"}
+wrapper_source: "src/lib/gc_async_mut/processing/vulkan_ring_tile_gemm.spl"
+wrapper_ring_owner: "ProcessingVulkanRingDispatch owns command submission, observation, payload, and provider lease for Scan and Tile."
+wrapper_fixture: "test/fixtures/processing_vulkan_tile/main.spl"
+wrapper_smf_build: "PASS: retained self-hosted compiler, 106-module Tile and Scan closure."
+wrapper_smf_sha256: "ad1a833e3b5ba2c0e1e8b8500b7d42966166e322a8e9d6e75f00be4761b13538"
+wrapper_native_bundle: "host-gpu-native-all, compiled with the Vulkan feature and generation-bound FP32 controls"
+wrapper_native_bundle_sha256: "d9b60658f76f71f13a0f5521fe225c009ef81be87d7e019fdcba52fe6c3bb55a"
+wrapper_native_build: "Retained self-hosted Stage 2 LLVM native-build, dynload with entry closure, stub fallback disabled, whole-program route and HIR/MIR sharding disabled. Timeout wrapper returned 124. The exact retained worker published a linked AArch64 executable before exiting."
+wrapper_native_executable_sha256: "c5547d271bc116e65be2e856d41b8c1e6decd6996a5964863e1e073261afab4c"
+wrapper_native_run: "PASS: GB10, exit 0. Leased physical FP32 admission, strided 3 by 5 Tile with clipped row and column tails, CPU binary32 parity and NaN classification, zero K dispatch, empty output without submission, retired token rejection, followed by Scan rows 0, 2 and 3 with a fresh lease on the same selected device."
+tile_geometry_oracle: "All 10,920 small shape/schedule pairs mapped each row-major output exactly once."
+wrapper_scope: "PENDING: configured Vulkan Tile selection, SOSIX Tile integration and full SSpec."
+spec_reference: "https://docs.vulkan.org/spec/latest/appendices/spirvenv.html"
+instance_version_reference: "https://docs.vulkan.org/spec/latest/chapters/initialization.html"
+
+configured_sosix:
+    implementation_head: "85ac76fce68"
+    executable_source_head: "9c193af0194"
+    fixture: "test/fixtures/processing_configured_sosix/main.spl"
+    profile_selection: "CPU through the default configuration entry, VulkanHybrid through the same executor's explicit profile entry."
+    implementation_smf: "PASS, 142-module closure at 85ac76fce68 before the fixture-only whole-ticket correction."
+    implementation_smf_sha256: "1725a02b54628c35e605abd48fd2608de783308eaa3c8373ffdb5100a959ca93"
+    executable_sha256: "154a58759c3a4aca93802a312a2700b8fc2c5c4f19f6213408b9c4195c2e368c"
+    build: "PASS, retained self-hosted Stage 2 LLVM native-build, dynload, entry closure, 122 objects, real host-gpu-native-all Vulkan bundle above, stub fallback disabled, HIR and MIR sharding disabled."
+    hardware: "NVIDIA GB10 through NVIDIA's Vulkan ICD."
+    result: "PASS, exit 0, elapsed 0.56 s. Configured SOSIX CPU and same-lease Vulkan scan, Tile GEMM and no-work parity passed."
+    cases:
+        - "CPU reference and authority snapshot validation."
+        - "Physical scan rows 0, 2, and 3 with a bound Vulkan ring lease."
+        - "Strided 2 by 3 Tile with partial row and column tiles, ReLU and NaN class parity against the CPU oracle."
+        - "Same SOSIX provider generation and matching device and driver UUIDs across scan and Tile."
+        - "Passive consumption before observe is rejected. Switching programs with a live Tile token is rejected. Stale and already-consumed tickets are rejected."
+        - "Empty Tile preserves shape, reports zero transferred bytes, and returns without a device submission."
+        - "Reusing the first scan plan after the Tile operations succeeds on the same ring. Shutdown releases the lease before device teardown."
+    program_lifecycle: "The ring owns one prepared program. Repeated operations reuse it. Changing operations after retirement can create another pipeline."
+
+program_cache:
+    executable_source_head: "61830728caf"
+    fixture: "test/fixtures/processing_vulkan_tile/main.spl"
+    smf: "PASS, 106-module retained self-hosted compiler closure."
+    smf_sha256: "501abf442289fe21f64177583155a8578884166aae0606b15369aa23179d1e6b"
+    executable_sha256: "c531f20c1167c76399508257532f2d89e39cd9c8e84db3a2e7f33f9c482f4f47"
+    build: "PASS, retained self-hosted Stage 2 LLVM native-build, dynload, entry closure, 92 objects, real host-gpu-native-all Vulkan bundle above, stub fallback and HIR/MIR sharding disabled."
+    hardware: "NVIDIA GB10 through NVIDIA's Vulkan ICD."
+    result: "PASS, exit 0, elapsed 0.58 s. Vulkan Scan and Tile parity passed with two reused programs and the single-program path."
+    warm_alternation: "Three Tile-to-Scan alternations after the initial working pair. The canonical dispatcher counted exactly two successful pipeline creations throughout."
+    ownership: "The active Tile token rejected use of the cached scan pipeline before retirement. Final idle shutdown retired both programs and released the one ring lease before device teardown."
+    single_program: "Explicit one-program admission physically executed Scan, Tile, Scan. The dispatcher counted three successful creations, retained no standby, and retired the final program."
+    resource_retry: "A failed second creation retires the idle programs and retries once under the one-program policy. Hardware evidence exercises the explicit one-program setting."
+
+program_identity:
+    executable_source_head: "3fe032edb0c"
+    fixture: "test/fixtures/processing_vulkan_tile/main.spl"
+    cache_key: "Closed Scan and Tile enum. The dispatcher selects the exact embedded shader, push ABI and FP32 admission from the key."
+    tile_artifact: "Source move preserved all 1,941 words and the previously validated shader digest."
+    smf: "PASS, 107-module retained self-hosted compiler closure."
+    smf_sha256: "7d2885c5c9cf88e41d48ebc6cbadedb5f747c769a1d41a4ded7d06061f3d94fd"
+    executable_sha256: "40ec2f4f454e284e9404caac2b5e3f991ba97f92bb21b73835f1af3557ba733d"
+    build: "PASS, retained self-hosted Stage 2 LLVM native-build, dynload, entry closure, 93 objects, real host-gpu-native-all Vulkan bundle above, stub fallback and HIR/MIR sharding disabled."
+    hardware: "NVIDIA GB10 through NVIDIA's Vulkan ICD."
+    result: "PASS, exit 0, elapsed 0.56 s. Wrong-key submit rejected while the corresponding Tile program was resident and Scan was active. Two-program reuse and explicit single-program parity still pass."
+    resource_retry: "The automatic downgrade after provider creation refusal is code-reviewed. The GB10 fixture exercises the explicit single-program setting."

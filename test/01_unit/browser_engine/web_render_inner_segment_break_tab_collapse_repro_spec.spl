@@ -1,0 +1,66 @@
+"""
+## Purpose and audience
+Purpose: Reproducer for `web_render_inner_segment_break_tab_not_collapsed_2026-12-01`
+verifying that inner segment breaks (`\r`, `\n`), tabs (`\t`), form feeds (`\f`),
+and repeated spaces inside `#text` nodes collapse to a single ASCII space under
+`white-space: normal` and `nowrap`, preserve segment breaks while collapsing
+horizontal whitespace under `pre-line`, and stay uncollapsed under `pre` / `pre-wrap`.
+Audience: browser-engine layout and Draw IR maintainers.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir,
+    simple_web_layout_render_html_software_pixels
+}
+
+fn _collect_draw_ir_texts(html: text) -> [text]:
+    val comp = simple_web_layout_render_html_draw_ir(html, 480, 200)
+    var out: [text] = []
+    for batch in comp.batches:
+        for cmd in batch.commands:
+            if cmd.kind == "text":
+                out.push(cmd.text_value)
+    out
+
+fn _count_ink(pixels: [u32]) -> i64:
+    var count: i64 = 0
+    for px in pixels:
+        if px != 0xFFFFFFFFu32:
+            count = count + 1
+    count
+
+describe "Web render inner segment-break and tab collapsing":
+    it "collapses inner newline, tab, cr, ff, and multi-space in normal flow":
+        val html = "<!doctype html><html><body style=\"margin:0;background:#fff;color:#000\"><p>alpha\t\n  beta\r\n\x0c  gamma</p></body></html>"
+        val texts = _collect_draw_ir_texts(html)
+        expect(texts.len()).to_equal(1)
+        expect(texts[0]).to_equal("alpha beta gamma")
+
+    it "renders identical software pixels to single-space reference in normal flow":
+        val messy = "<!doctype html><html><body style=\"margin:0;background:#fff;color:#000\"><p>alpha\n\t   beta</p></body></html>"
+        val clean = "<!doctype html><html><body style=\"margin:0;background:#fff;color:#000\"><p>alpha beta</p></body></html>"
+        val messy_px = simple_web_layout_render_html_software_pixels(messy, 240, 60)
+        val clean_px = simple_web_layout_render_html_software_pixels(clean, 240, 60)
+        expect(_count_ink(messy_px)).to_be_greater_than(0)
+        expect(messy_px).to_equal(clean_px)
+
+    it "collapses inner segment breaks and tabs under white-space: nowrap":
+        val html = "<!doctype html><html><body style=\"margin:0;background:#fff;color:#000\"><div style=\"white-space:nowrap\">  left\t\n  right  </div></body></html>"
+        val texts = _collect_draw_ir_texts(html)
+        expect(texts.len()).to_equal(1)
+        expect(texts[0]).to_equal(" left right ")
+
+    it "collapses horizontal whitespace while keeping newlines under white-space: pre-line":
+        val html = "<!doctype html><html><body style=\"margin:0;background:#fff;color:#000\"><div style=\"white-space:pre-line\">row1\t  col2  \n  row2\t col2</div></body></html>"
+        val texts = _collect_draw_ir_texts(html)
+        expect(texts.len()).to_equal(2)
+        expect(texts[0]).to_equal("row1 col2")
+        expect(texts[1]).to_equal("row2 col2")
+
+    it "preserves tabs and newlines under pre and pre-wrap":
+        val html_pre = "<!doctype html><html><body style=\"margin:0;background:#fff;color:#000\"><pre>a\t b\nc  d</pre></body></html>"
+        val pre_texts = _collect_draw_ir_texts(html_pre)
+        expect(pre_texts.len()).to_equal(2)
+        expect(pre_texts[0]).to_equal("a\t b")
+        expect(pre_texts[1]).to_equal("c  d")

@@ -1,0 +1,41 @@
+"""STile (Simple Tile) versioned region IR lowering."""
+
+use std.common.processing.tile_ir.*
+use std.spec.*
+
+fn region_test_ir() -> ProcessingTileGemmIr:
+    val left = ProcessingTileF16View(values: [0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16],
+        rows: 3, cols: 2, offset: 0, row_stride: 2)
+    val right = ProcessingTileF16View(values: [0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16],
+        rows: 2, cols: 3, offset: 0, row_stride: 3)
+    ProcessingTileGemmIr(left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: false)
+
+describe "STile versioned tile region":
+    it "lowers a GEMM to a region whose mask equals the clipped output":
+        val request = ProcessingTileOutputRegion(row: 2, col: 1, rows: 4, cols: 8)
+        val lowered = tile_region_from_gemm(region_test_ir(), request)
+        expect(lowered.is_ok()).to_equal(true)
+        val region = lowered.unwrap()
+        expect(region.version).to_equal(TILE_IR_VERSION)
+        expect(region.rows).to_equal(3)
+        expect(region.cols).to_equal(3)
+        expect(region.inner).to_equal(2)
+        expect(region.mask.row).to_equal(2)
+        expect(region.mask.col).to_equal(1)
+        expect(region.mask.rows).to_equal(1)
+        expect(region.mask.cols).to_equal(2)
+        expect(region.effects).to_equal(["read:left", "read:right", "write:output"])
+        expect(tile_region_validate(region).valid).to_equal(true)
+
+    it "rejects a version mismatch":
+        val request = ProcessingTileOutputRegion(row: 0, col: 0, rows: 3, cols: 3)
+        val region = tile_region_from_gemm(region_test_ir(), request).unwrap()
+        val stale = ProcessingTileRegion(version: TILE_IR_VERSION + 1, rows: region.rows, cols: region.cols,
+            inner: region.inner, mask: region.mask, effects: region.effects)
+        val checked = tile_region_validate(stale)
+        expect(checked.valid).to_equal(false)
+        expect(checked.reason).to_equal("tile-region-version-mismatch")
+
+    it "rejects an out-of-bounds request":
+        val request = ProcessingTileOutputRegion(row: 4, col: 0, rows: 1, cols: 1)
+        expect(tile_region_from_gemm(region_test_ir(), request).is_err()).to_equal(true)

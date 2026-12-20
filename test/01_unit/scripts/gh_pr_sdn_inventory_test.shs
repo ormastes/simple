@@ -1,0 +1,103 @@
+#!/bin/sh
+# Exercise the sync inventory and anti-rewind helpers without a remote.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+sed -n '/^sealed_list() {/,/^}/p; /^extra_outside() {/,/^}/p; /^outside_files() {/,/^}/p' \
+    scripts/vcs/gh-pr-sdn-sync.shs > "$tmp/functions"
+. "$tmp/functions"
+w="$tmp/work dir"
+mkdir "$tmp/repo" "$tmp/bin" "$w"
+cd "$tmp/repo"
+git init -q
+git config user.name fixture
+git config user.email fixture@example.com
+snapshot() {
+    git add -A
+    git commit -qm fixture
+    git rev-parse HEAD
+}
+echo plain >plain.sdn
+base=$(snapshot)
+echo work >'in PR.txt'
+head=$(snapshot)
+echo rows >'side car.sdn'
+touch 'side car.crc32_abc.csm'
+side=$(snapshot)
+echo '#sdn-crc32:0' >legacy.sdn
+legacy=$(snapshot)
+echo extra >'not in PR.txt'
+touch other.crc32_abc.csm
+extra=$(snapshot)
+export REAL_GIT="$(command -v git)" REAL_COMM="$(command -v comm)" REAL_SORT="$(command -v sort)"
+cat >"$tmp/bin/git" <<'SH'
+#!/bin/sh
+"$REAL_GIT" "$@" || exit $?
+[ "$1" != -c ] || shift 2
+case "$FAULT:$1:$3" in
+    ls-tree:ls-tree:*|grep:grep:*|before:diff:*...*) exit 8 ;;
+    after:diff:*...*) exit 0 ;;
+    after:diff:*) exit 8 ;;
+esac
+SH
+for tool in sort comm; do
+    cat >"$tmp/bin/$tool" <<'SH'
+#!/bin/sh
+case "${0##*/}" in
+    sort) "$REAL_SORT" "$@" || exit $? ;;
+    comm) "$REAL_COMM" "$@" || exit $? ;;
+esac
+if [ "$FAULT" = "${0##*/}" ]; then exit 9; fi
+SH
+done
+chmod +x "$tmp/bin/"*
+PATH="$tmp/bin:$PATH"
+checks=0
+check() {
+    FAULT=$1 expected=$2
+    export FAULT
+    shift 2
+    rc=0
+    "$@" > "$tmp/output" 2>"$tmp/errors" || rc=$?
+    if [ "$rc" -ne "$expected" ]; then
+        echo "unexpected exit $rc for $FAULT $*" >&2
+        cat "$tmp/errors" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+check plain 0 sealed_list "$w" "$base"
+[ ! -s "$tmp/output" ]
+: > "$w/empty"
+check side 0 sealed_list "$w" "$side"
+[ "$(cat "$tmp/output")" = 'side car.sdn' ]
+check both 0 sealed_list "$w" "$legacy" "$side"
+printf 'legacy.sdn\nside car.sdn\n' > "$w/sealed"
+cmp "$w/sealed" "$tmp/output"
+for fault in ls-tree grep sort; do
+    check "$fault" 2 sealed_list "$w" "$legacy"
+done
+check no-extra 0 outside_files "$base" "$head" "$legacy" "$w" "$w/sealed"
+[ ! -s "$tmp/output" ]
+check plain-list 0 outside_files "$base" "$head" "$side" "$w" "$w/empty"
+grep -Fxq 'side car.sdn' "$tmp/output"
+check extras 0 outside_files "$base" "$head" "$extra" "$w" "$w/sealed"
+printf 'not in PR.txt\nother.crc32_abc.csm\n' > "$w/expected"
+cmp "$w/expected" "$tmp/output"
+for fault in before after sort comm; do
+    check "$fault" 2 outside_files "$base" "$head" "$extra" "$w" "$w/sealed"
+done
+check missing 2 outside_files "$base" "$head" "$extra" "$w" "$w/missing"
+echo rows >'한글.sdn'
+touch '한글.crc32_abc.csm'
+echo '#sdn-crc32:0' >'레거시.sdn'
+unicode=$(snapshot)
+check unicode 0 sealed_list "$w" "$unicode"
+grep -Fxq '한글.sdn' "$tmp/output"
+grep -Fxq '레거시.sdn' "$tmp/output"
+cp "$tmp/output" "$w/unicode"
+check unicode-diff 0 outside_files "$extra" "$extra" "$unicode" "$w" "$w/unicode"
+[ ! -s "$tmp/output" ]
+echo "PASS $checks SDN inventory controls"

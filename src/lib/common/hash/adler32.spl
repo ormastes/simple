@@ -1,0 +1,99 @@
+# Adler-32 & Fletcher-32 Checksums
+#
+# Adler-32: RFC 1950 section 9 — used in zlib/gzip.
+# Fletcher-32: lightweight checksum over 16-bit words.
+#
+# Both are NON-cryptographic; suitable for integrity checks only.
+
+fn _adler_reduce(value: u64) -> u64:
+    var reduced = (value & 0xFFFFu64) + ((value >> 16u64) * 15u64)
+    reduced = (reduced & 0xFFFFu64) + ((reduced >> 16u64) * 15u64)
+    # Each fold preserves the value mod 65521 (65536 = 15 mod 65521), but two
+    # folds do NOT bring a full NMAX block's B sum (~2^44) below 2 * 65521, so
+    # the old single conditional subtraction left B unreduced for inputs over
+    # a few hundred KB (a 640x360 PNG IDAT carried a wrong Adler-32 that zlib
+    # rejects). Finish with an exact remainder.
+    reduced % 65521u64
+
+# ============================================================================
+# Adler-32 (RFC 1950 section 9)
+# ============================================================================
+
+@allow(primitive_api)  # reason: RFC 1950 checksum value: the integer is the checksum format itself
+pub fn adler32(data: [u8]) -> i64:
+    """Compute Adler-32 checksum per RFC 1950.
+
+    A = 1 + sum of all bytes (mod 65521)
+    B = sum of running A values (mod 65521)
+    Result = (B << 16) | A
+
+    Example:
+        adler32([])          # 1
+        adler32([97])        # 0x00620062
+        adler32([97,98,99])  # 0x024D0127
+    """
+    adler32_extend(1, data)
+
+@allow(primitive_api)  # reason: RFC 1950 checksum value: the integer is the checksum format itself
+pub fn adler32_extend(prior: i64, data: [u8]) -> i64:
+    """Continue an Adler-32 over `data` from the checksum `prior` of a prefix.
+
+    `adler32_extend(adler32(p), s) == adler32(p + s)`, so an append can update
+    a stored checksum in O(len(s)) instead of rehashing the whole prefix.
+    """
+    var nmax: u64 = 355328u64
+    var a: u64 = prior.to_u64() & 0xFFFFu64
+    var b: u64 = (prior.to_u64() >> 16u64) & 0xFFFFu64
+    var length = data.len().to_u64()
+    var i: u64 = 0u64
+    while i < length:
+        var end = i + nmax
+        if end > length:
+            end = length
+        # The packed-word fast path miscomputed freestanding DBFS blob
+        # checksums. Accumulate each byte directly, matching RFC 1950 and the
+        # independently verified reference loop on every array layout.
+        while i < end:
+            var byte_val: u64 = data[i as i32].to_u64()
+            a = a + byte_val
+            b = b + a
+            i = i + 1u64
+        a = _adler_reduce(a)
+        b = _adler_reduce(b)
+    ((b << 16u64) | a).to_i64()
+
+
+# ============================================================================
+# Fletcher-32
+# ============================================================================
+
+@allow(primitive_api)  # reason: RFC 1950 checksum value: the integer is the checksum format itself
+pub fn fletcher32(data: [u8]) -> i64:
+    """Compute Fletcher-32 checksum over 16-bit little-endian words.
+
+    If data has odd length, the final byte is padded with a zero high byte.
+
+    sum1 = sum2 = 0
+    For each 16-bit word w (LE pairs):
+        sum1 = (sum1 + w) % 65535
+        sum2 = (sum2 + sum1) % 65535
+    Result = (sum2 << 16) | sum1
+
+    Example:
+        fletcher32([97, 98, 99, 100])  # pairs: 0x6261, 0x6463
+    """
+    var sum1: i64 = 0
+    var sum2: i64 = 0
+    var mod_val: i64 = 65535
+    var length: i64 = data.len()
+    var i: i64 = 0
+    while i < length:
+        var lo: i64 = data[i].to_i64()
+        var hi: i64 = 0
+        if i + 1 < length:
+            hi = data[i + 1].to_i64()
+        var word: i64 = lo | (hi << 8)
+        sum1 = (sum1 + word) % mod_val
+        sum2 = (sum2 + sum1) % mod_val
+        i = i + 2
+    (sum2 << 16) | sum1

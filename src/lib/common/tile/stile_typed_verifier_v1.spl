@@ -1,0 +1,738 @@
+# Library-First Simple Tile (STile) V1/V2 Typed Frontend Verifier
+#
+# Provides ordinary Simple-compatible declarative kernel specs and builders
+# (`TileKernelSpec`, `TileDimSpec`, `TileBufferSpec`, `TileBarrierRule`,
+# `TileTargetCaps`, `TileVerifyResult`) with deterministic frontend checks
+# before backend lowering:
+#   STILE-SHAPE-001  Invalid thread/block/tile/buffer shapes or strides
+#   STILE-MASK-002   Tail/mask policy mismatch on non-divisible problem extents
+#   STILE-ALIAS-003  Aliased mutable buffers or duplicate buffer names
+#   STILE-SYNC-004   Divergent/under-scoped/under-ordered barrier or missing sync
+#   STILE-MEM-005    Shared memory budget overflow or invalid alignment/stride
+#   STILE-CAP-006    Hardcoded concrete backend tag or mismatched target limits
+#
+# Backend-agnostic: NO concrete backend (CUDA/Vulkan/Metal/ROCm/etc.) may be
+# hardcoded in a frontend `TileKernelSpec`.
+
+pub val STILE_DIAG_SHAPE = "STILE-SHAPE-001"
+pub val STILE_DIAG_MASK = "STILE-MASK-002"
+pub val STILE_DIAG_ALIAS = "STILE-ALIAS-003"
+pub val STILE_DIAG_SYNC = "STILE-SYNC-004"
+pub val STILE_DIAG_MEM = "STILE-MEM-005"
+pub val STILE_DIAG_CAP = "STILE-CAP-006"
+
+pub enum TileMemorySpace:
+    Global
+    Shared
+    Register
+    Uniform
+
+pub enum TileSyncScope:
+    None
+    Warp
+    Subgroup
+    Block
+    Workgroup
+    Device
+
+pub enum TileBarrierOrder:
+    Relaxed
+    Acquire
+    Release
+    AcqRel
+    SeqCst
+
+pub enum TileMaskPolicy:
+    ExactMultiple
+    PredicatedTail
+    PadZero
+    ExplicitMask
+    Unmasked
+
+pub enum TileComputePrecision:
+    Fp16Exact
+    Fp32Accumulate
+    Bf16
+
+pub struct TileVerifyDiagnostic:
+    code: text
+    severity: text
+    subject: text
+    message: text
+
+@allow(primitive_api)
+pub struct TileDimSpec:
+    thread_x: i64
+    thread_y: i64
+    thread_z: i64
+    block_x: i64
+    block_y: i64
+    block_z: i64
+    tile_rows: i64
+    tile_cols: i64
+    tile_depth: i64
+
+@allow(primitive_api)
+impl TileDimSpec:
+    static fn new(
+        thread_x: i64, thread_y: i64, thread_z: i64,
+        block_x: i64, block_y: i64, block_z: i64,
+        tile_rows: i64, tile_cols: i64, tile_depth: i64
+    ) -> TileDimSpec:
+        TileDimSpec(
+            thread_x: thread_x,
+            thread_y: thread_y,
+            thread_z: thread_z,
+            block_x: block_x,
+            block_y: block_y,
+            block_z: block_z,
+            tile_rows: tile_rows,
+            tile_cols: tile_cols,
+            tile_depth: tile_depth
+        )
+
+    static fn tile_2d(
+        thread_x: i64, thread_y: i64,
+        block_x: i64, block_y: i64,
+        tile_rows: i64, tile_cols: i64
+    ) -> TileDimSpec:
+        TileDimSpec(
+            thread_x: thread_x,
+            thread_y: thread_y,
+            thread_z: 1,
+            block_x: block_x,
+            block_y: block_y,
+            block_z: 1,
+            tile_rows: tile_rows,
+            tile_cols: tile_cols,
+            tile_depth: 1
+        )
+
+    fn threads_per_block() -> i64:
+        self.thread_x * self.thread_y * self.thread_z
+
+@allow(primitive_api)
+pub struct TileBufferSpec:
+    name: text
+    space: TileMemorySpace
+    elem_bytes: i64
+    rows: i64
+    cols: i64
+    stride_bytes: i64
+    alignment_bytes: i64
+    mutable: bool
+    alias_group: text
+
+@allow(primitive_api)
+impl TileBufferSpec:
+    static fn new(
+        name: text,
+        space: TileMemorySpace,
+        elem_bytes: i64,
+        rows: i64,
+        cols: i64,
+        stride_bytes: i64,
+        alignment_bytes: i64,
+        mutable: bool,
+        alias_group: text
+    ) -> TileBufferSpec:
+        TileBufferSpec(
+            name: name,
+            space: space,
+            elem_bytes: elem_bytes,
+            rows: rows,
+            cols: cols,
+            stride_bytes: stride_bytes,
+            alignment_bytes: alignment_bytes,
+            mutable: mutable,
+            alias_group: alias_group
+        )
+
+    static fn global_ro(name: text, elem_bytes: i64, rows: i64, cols: i64, alignment_bytes: i64) -> TileBufferSpec:
+        TileBufferSpec(
+            name: name,
+            space: TileMemorySpace.Global,
+            elem_bytes: elem_bytes,
+            rows: rows,
+            cols: cols,
+            stride_bytes: cols * elem_bytes,
+            alignment_bytes: alignment_bytes,
+            mutable: false,
+            alias_group: ""
+        )
+
+    static fn global_rw(name: text, elem_bytes: i64, rows: i64, cols: i64, alignment_bytes: i64) -> TileBufferSpec:
+        TileBufferSpec(
+            name: name,
+            space: TileMemorySpace.Global,
+            elem_bytes: elem_bytes,
+            rows: rows,
+            cols: cols,
+            stride_bytes: cols * elem_bytes,
+            alignment_bytes: alignment_bytes,
+            mutable: true,
+            alias_group: ""
+        )
+
+    static fn shared_rw(name: text, elem_bytes: i64, rows: i64, cols: i64, alignment_bytes: i64) -> TileBufferSpec:
+        TileBufferSpec(
+            name: name,
+            space: TileMemorySpace.Shared,
+            elem_bytes: elem_bytes,
+            rows: rows,
+            cols: cols,
+            stride_bytes: cols * elem_bytes,
+            alignment_bytes: alignment_bytes,
+            mutable: true,
+            alias_group: ""
+        )
+
+    fn byte_size() -> i64:
+        self.rows * self.cols * self.elem_bytes
+
+@allow(primitive_api)
+pub struct TileBarrierRule:
+    op_name: text
+    sync_scope: TileSyncScope
+    mem_order: TileBarrierOrder
+    is_conditional: bool
+    touches_shared: bool
+
+@allow(primitive_api)
+impl TileBarrierRule:
+    static fn new(
+        op_name: text,
+        sync_scope: TileSyncScope,
+        mem_order: TileBarrierOrder,
+        is_conditional: bool,
+        touches_shared: bool
+    ) -> TileBarrierRule:
+        TileBarrierRule(
+            op_name: op_name,
+            sync_scope: sync_scope,
+            mem_order: mem_order,
+            is_conditional: is_conditional,
+            touches_shared: touches_shared
+        )
+
+    static fn block_acq_rel(op_name: text) -> TileBarrierRule:
+        TileBarrierRule(
+            op_name: op_name,
+            sync_scope: TileSyncScope.Block,
+            mem_order: TileBarrierOrder.AcqRel,
+            is_conditional: false,
+            touches_shared: true
+        )
+
+    static fn workgroup_acq_rel(op_name: text) -> TileBarrierRule:
+        TileBarrierRule(
+            op_name: op_name,
+            sync_scope: TileSyncScope.Workgroup,
+            mem_order: TileBarrierOrder.AcqRel,
+            is_conditional: false,
+            touches_shared: true
+        )
+
+@allow(primitive_api)
+pub struct TileKernelSpec:
+    kernel_name: text
+    dims: TileDimSpec
+    problem_rows: i64
+    problem_cols: i64
+    mask_policy: TileMaskPolicy
+    has_tail_mask: bool
+    shared_mem_bytes: i64
+    alignment_bytes: i64
+    precision: TileComputePrecision
+    buffers: [TileBufferSpec]
+    barriers: [TileBarrierRule]
+    required_caps: [text]
+
+@allow(primitive_api)
+impl TileKernelSpec:
+    static fn new(
+        kernel_name: text,
+        dims: TileDimSpec,
+        problem_rows: i64,
+        problem_cols: i64,
+        mask_policy: TileMaskPolicy,
+        has_tail_mask: bool,
+        shared_mem_bytes: i64,
+        alignment_bytes: i64,
+        precision: TileComputePrecision,
+        buffers: [TileBufferSpec],
+        barriers: [TileBarrierRule],
+        required_caps: [text]
+    ) -> TileKernelSpec:
+        TileKernelSpec(
+            kernel_name: kernel_name,
+            dims: dims,
+            problem_rows: problem_rows,
+            problem_cols: problem_cols,
+            mask_policy: mask_policy,
+            has_tail_mask: has_tail_mask,
+            shared_mem_bytes: shared_mem_bytes,
+            alignment_bytes: alignment_bytes,
+            precision: precision,
+            buffers: buffers,
+            barriers: barriers,
+            required_caps: required_caps
+        )
+
+    static fn create(
+        kernel_name: text,
+        dims: TileDimSpec,
+        problem_rows: i64,
+        problem_cols: i64
+    ) -> TileKernelSpec:
+        TileKernelSpec(
+            kernel_name: kernel_name,
+            dims: dims,
+            problem_rows: problem_rows,
+            problem_cols: problem_cols,
+            mask_policy: TileMaskPolicy.PredicatedTail,
+            has_tail_mask: true,
+            shared_mem_bytes: 0,
+            alignment_bytes: 16,
+            precision: TileComputePrecision.Fp32Accumulate,
+            buffers: [],
+            barriers: [],
+            required_caps: []
+        )
+
+    fn with_mask_policy(policy: TileMaskPolicy, has_tail_mask: bool) -> TileKernelSpec:
+        TileKernelSpec(
+            kernel_name: self.kernel_name,
+            dims: self.dims,
+            problem_rows: self.problem_rows,
+            problem_cols: self.problem_cols,
+            mask_policy: policy,
+            has_tail_mask: has_tail_mask,
+            shared_mem_bytes: self.shared_mem_bytes,
+            alignment_bytes: self.alignment_bytes,
+            precision: self.precision,
+            buffers: self.buffers,
+            barriers: self.barriers,
+            required_caps: self.required_caps
+        )
+
+    fn with_shared_mem(shared_mem_bytes: i64, alignment_bytes: i64) -> TileKernelSpec:
+        TileKernelSpec(
+            kernel_name: self.kernel_name,
+            dims: self.dims,
+            problem_rows: self.problem_rows,
+            problem_cols: self.problem_cols,
+            mask_policy: self.mask_policy,
+            has_tail_mask: self.has_tail_mask,
+            shared_mem_bytes: shared_mem_bytes,
+            alignment_bytes: alignment_bytes,
+            precision: self.precision,
+            buffers: self.buffers,
+            barriers: self.barriers,
+            required_caps: self.required_caps
+        )
+
+    fn with_precision(precision: TileComputePrecision) -> TileKernelSpec:
+        TileKernelSpec(
+            kernel_name: self.kernel_name,
+            dims: self.dims,
+            problem_rows: self.problem_rows,
+            problem_cols: self.problem_cols,
+            mask_policy: self.mask_policy,
+            has_tail_mask: self.has_tail_mask,
+            shared_mem_bytes: self.shared_mem_bytes,
+            alignment_bytes: self.alignment_bytes,
+            precision: precision,
+            buffers: self.buffers,
+            barriers: self.barriers,
+            required_caps: self.required_caps
+        )
+
+    fn with_buffer(buf: TileBufferSpec) -> TileKernelSpec:
+        var next_buffers = self.buffers
+        next_buffers = next_buffers.push(buf)
+        TileKernelSpec(
+            kernel_name: self.kernel_name,
+            dims: self.dims,
+            problem_rows: self.problem_rows,
+            problem_cols: self.problem_cols,
+            mask_policy: self.mask_policy,
+            has_tail_mask: self.has_tail_mask,
+            shared_mem_bytes: self.shared_mem_bytes,
+            alignment_bytes: self.alignment_bytes,
+            precision: self.precision,
+            buffers: next_buffers,
+            barriers: self.barriers,
+            required_caps: self.required_caps
+        )
+
+    fn with_barrier(rule: TileBarrierRule) -> TileKernelSpec:
+        var next_barriers = self.barriers
+        next_barriers = next_barriers.push(rule)
+        TileKernelSpec(
+            kernel_name: self.kernel_name,
+            dims: self.dims,
+            problem_rows: self.problem_rows,
+            problem_cols: self.problem_cols,
+            mask_policy: self.mask_policy,
+            has_tail_mask: self.has_tail_mask,
+            shared_mem_bytes: self.shared_mem_bytes,
+            alignment_bytes: self.alignment_bytes,
+            precision: self.precision,
+            buffers: self.buffers,
+            barriers: next_barriers,
+            required_caps: self.required_caps
+        )
+
+    fn with_required_cap(cap: text) -> TileKernelSpec:
+        var next_caps = self.required_caps
+        next_caps = next_caps.push(cap)
+        TileKernelSpec(
+            kernel_name: self.kernel_name,
+            dims: self.dims,
+            problem_rows: self.problem_rows,
+            problem_cols: self.problem_cols,
+            mask_policy: self.mask_policy,
+            has_tail_mask: self.has_tail_mask,
+            shared_mem_bytes: self.shared_mem_bytes,
+            alignment_bytes: self.alignment_bytes,
+            precision: self.precision,
+            buffers: self.buffers,
+            barriers: self.barriers,
+            required_caps: next_caps
+        )
+
+@allow(primitive_api)
+pub struct TileTargetCaps:
+    target_name: text
+    max_threads_per_block: i64
+    max_thread_x: i64
+    max_thread_y: i64
+    max_thread_z: i64
+    max_shared_mem_bytes: i64
+    max_tile_rows: i64
+    max_tile_cols: i64
+    min_alignment_bytes: i64
+    supported_caps: [text]
+
+@allow(primitive_api)
+impl TileTargetCaps:
+    static fn new(
+        target_name: text,
+        max_threads_per_block: i64,
+        max_thread_x: i64,
+        max_thread_y: i64,
+        max_thread_z: i64,
+        max_shared_mem_bytes: i64,
+        max_tile_rows: i64,
+        max_tile_cols: i64,
+        min_alignment_bytes: i64,
+        supported_caps: [text]
+    ) -> TileTargetCaps:
+        TileTargetCaps(
+            target_name: target_name,
+            max_threads_per_block: max_threads_per_block,
+            max_thread_x: max_thread_x,
+            max_thread_y: max_thread_y,
+            max_thread_z: max_thread_z,
+            max_shared_mem_bytes: max_shared_mem_bytes,
+            max_tile_rows: max_tile_rows,
+            max_tile_cols: max_tile_cols,
+            min_alignment_bytes: min_alignment_bytes,
+            supported_caps: supported_caps
+        )
+
+@allow(primitive_api)
+pub struct TileVerifyResult:
+    admitted: bool
+    kernel_name: text
+    target_name: text
+    diagnostics: [TileVerifyDiagnostic]
+
+@allow(primitive_api)
+impl TileVerifyResult:
+    fn has_code(code: text) -> bool:
+        for d in self.diagnostics:
+            if d.code == code:
+                return true
+        false
+
+    fn codes() -> [text]:
+        var out: [text] = []
+        for d in self.diagnostics:
+            out = out.push(d.code)
+        out
+
+    fn errors() -> [text]:
+        var out: [text] = []
+        for d in self.diagnostics:
+            if d.severity == "error":
+                out = out.push("{d.code}: {d.subject}: {d.message}")
+        out
+
+fn _push_diag(diags: [TileVerifyDiagnostic], code: text, subject: text, message: text) -> [TileVerifyDiagnostic]:
+    var next = diags
+    next = next.push(TileVerifyDiagnostic(
+        code: code,
+        severity: "error",
+        subject: subject,
+        message: message
+    ))
+    next
+
+fn _is_power_of_two(n: i64) -> bool:
+    if n <= 0:
+        return false
+    var v = n
+    while v > 1:
+        if (v % 2) != 0:
+            return false
+        v = v / 2
+    true
+
+fn _is_concrete_backend_tag(tag: text) -> bool:
+    val low = tag.to_lower().trim()
+    val forbidden = [
+        "cuda", "vulkan", "metal", "rocm", "hip", "ptx",
+        "spirv", "spir-v", "dx12", "directx", "opencl",
+        "nvidia", "amd", "apple", "intel"
+    ]
+    for f in forbidden:
+        if low == f or low.starts_with(f + ".") or low.starts_with(f + ":") or low.contains("." + f):
+            return true
+    false
+
+fn _has_cap(supported: [text], wanted: text) -> bool:
+    for s in supported:
+        if s == wanted:
+            return true
+    false
+
+fn _check_shapes(spec: TileKernelSpec, diags_in: [TileVerifyDiagnostic]) -> [TileVerifyDiagnostic]:
+    var diags = diags_in
+    if spec.kernel_name.trim() == "":
+        diags = _push_diag(diags, STILE_DIAG_SHAPE, "kernel_name", "kernel name must be non-empty")
+    val d = spec.dims
+    if d.thread_x <= 0 or d.thread_y <= 0 or d.thread_z <= 0:
+        diags = _push_diag(diags, STILE_DIAG_SHAPE, "dims.thread", "thread dimensions must be positive")
+    if d.block_x <= 0 or d.block_y <= 0 or d.block_z <= 0:
+        diags = _push_diag(diags, STILE_DIAG_SHAPE, "dims.block", "block grid dimensions must be positive")
+    if d.tile_rows <= 0 or d.tile_cols <= 0 or d.tile_depth <= 0:
+        diags = _push_diag(diags, STILE_DIAG_SHAPE, "dims.tile", "tile dimensions must be positive")
+    for buf in spec.buffers:
+        if buf.elem_bytes <= 0:
+            diags = _push_diag(diags, STILE_DIAG_SHAPE, buf.name, "element size must be positive")
+        if buf.rows <= 0 or buf.cols <= 0:
+            diags = _push_diag(diags, STILE_DIAG_SHAPE, buf.name, "buffer shape rows/cols must be positive")
+        if buf.elem_bytes > 0 and buf.cols > 0 and buf.stride_bytes < buf.cols * buf.elem_bytes:
+            diags = _push_diag(diags, STILE_DIAG_SHAPE, buf.name, "buffer stride_bytes is smaller than row byte width")
+    diags
+
+fn _check_masks(spec: TileKernelSpec, diags_in: [TileVerifyDiagnostic]) -> [TileVerifyDiagnostic]:
+    var diags = diags_in
+    if spec.problem_rows <= 0 or spec.problem_cols <= 0:
+        diags = _push_diag(diags, STILE_DIAG_MASK, "problem_dims", "problem rows and cols must be positive")
+        return diags
+    if spec.dims.tile_rows > 0 and spec.dims.tile_cols > 0:
+        val row_tail = (spec.problem_rows % spec.dims.tile_rows) != 0
+        val col_tail = (spec.problem_cols % spec.dims.tile_cols) != 0
+        if row_tail or col_tail:
+            if spec.mask_policy == TileMaskPolicy.ExactMultiple or spec.mask_policy == TileMaskPolicy.Unmasked:
+                diags = _push_diag(
+                    diags,
+                    STILE_DIAG_MASK,
+                    "mask_policy",
+                    "non-divisible problem extent requires PredicatedTail, PadZero, or ExplicitMask policy"
+                )
+    if spec.mask_policy == TileMaskPolicy.ExplicitMask and not spec.has_tail_mask:
+        diags = _push_diag(diags, STILE_DIAG_MASK, "has_tail_mask", "ExplicitMask policy requires has_tail_mask=true")
+    diags
+
+fn _check_aliases(spec: TileKernelSpec, diags_in: [TileVerifyDiagnostic]) -> [TileVerifyDiagnostic]:
+    var diags = diags_in
+    var i = 0
+    while i < spec.buffers.len():
+        val a = spec.buffers[i]
+        if a.name.trim() == "":
+            diags = _push_diag(diags, STILE_DIAG_ALIAS, "buffers[{i}]", "buffer name must be non-empty")
+        var j = i + 1
+        while j < spec.buffers.len():
+            val b = spec.buffers[j]
+            if a.name != "" and a.name == b.name:
+                diags = _push_diag(diags, STILE_DIAG_ALIAS, a.name, "duplicate buffer declaration")
+            if a.alias_group != "" and a.alias_group == b.alias_group:
+                if a.mutable or b.mutable:
+                    diags = _push_diag(
+                        diags,
+                        STILE_DIAG_ALIAS,
+                        "{a.name}/{b.name}",
+                        "mutable buffer aliasing prohibited in alias_group '{a.alias_group}'"
+                    )
+            j = j + 1
+        i = i + 1
+    diags
+
+fn _check_sync(spec: TileKernelSpec, diags_in: [TileVerifyDiagnostic]) -> [TileVerifyDiagnostic]:
+    var diags = diags_in
+    var has_mutable_shared = false
+    for buf in spec.buffers:
+        if buf.space == TileMemorySpace.Shared and buf.mutable:
+            has_mutable_shared = true
+
+    var has_valid_shared_barrier = false
+    for rule in spec.barriers:
+        if rule.op_name.trim() == "":
+            diags = _push_diag(diags, STILE_DIAG_SYNC, "barrier", "barrier rule op_name must be non-empty")
+        if rule.sync_scope == TileSyncScope.None:
+            diags = _push_diag(diags, STILE_DIAG_SYNC, rule.op_name, "barrier rule must specify a non-empty sync scope")
+        if rule.is_conditional and rule.sync_scope != TileSyncScope.None:
+            diags = _push_diag(
+                diags,
+                STILE_DIAG_SYNC,
+                rule.op_name,
+                "collective barrier inside conditional control flow risks divergence"
+            )
+        if rule.touches_shared:
+            val scope_ok = rule.sync_scope == TileSyncScope.Block or rule.sync_scope == TileSyncScope.Workgroup or rule.sync_scope == TileSyncScope.Device
+            if not scope_ok:
+                diags = _push_diag(
+                    diags,
+                    STILE_DIAG_SYNC,
+                    rule.op_name,
+                    "shared-memory barrier requires Block or Workgroup scope"
+                )
+            if rule.mem_order == TileBarrierOrder.Relaxed:
+                diags = _push_diag(
+                    diags,
+                    STILE_DIAG_SYNC,
+                    rule.op_name,
+                    "shared-memory barrier cannot use Relaxed memory ordering"
+                )
+            if not rule.is_conditional and scope_ok and rule.mem_order != TileBarrierOrder.Relaxed:
+                has_valid_shared_barrier = true
+
+    if has_mutable_shared and not has_valid_shared_barrier:
+        diags = _push_diag(
+            diags,
+            STILE_DIAG_SYNC,
+            "shared_barrier",
+            "mutable Shared memory buffer requires an unconditional Block/Workgroup barrier with Acquire/Release/AcqRel order"
+        )
+    diags
+
+fn _check_memory(spec: TileKernelSpec, diags_in: [TileVerifyDiagnostic]) -> [TileVerifyDiagnostic]:
+    var diags = diags_in
+    if spec.shared_mem_bytes < 0:
+        diags = _push_diag(diags, STILE_DIAG_MEM, "shared_mem_bytes", "shared memory budget cannot be negative")
+    if not _is_power_of_two(spec.alignment_bytes):
+        diags = _push_diag(diags, STILE_DIAG_MEM, "alignment_bytes", "kernel alignment_bytes must be a positive power of two")
+
+    var shared_bytes_used: i64 = 0
+    for buf in spec.buffers:
+        if not _is_power_of_two(buf.alignment_bytes):
+            diags = _push_diag(diags, STILE_DIAG_MEM, buf.name, "buffer alignment_bytes must be a positive power of two")
+        if spec.alignment_bytes > 0 and buf.alignment_bytes > 0 and buf.alignment_bytes < spec.alignment_bytes:
+            diags = _push_diag(diags, STILE_DIAG_MEM, buf.name, "buffer alignment is smaller than kernel alignment_bytes")
+        if buf.alignment_bytes > 0 and buf.stride_bytes > 0 and (buf.stride_bytes % buf.alignment_bytes) != 0:
+            diags = _push_diag(diags, STILE_DIAG_MEM, buf.name, "buffer stride_bytes must be a multiple of buffer alignment_bytes")
+        if buf.space == TileMemorySpace.Shared and buf.rows > 0 and buf.cols > 0 and buf.elem_bytes > 0:
+            shared_bytes_used = shared_bytes_used + buf.byte_size()
+
+    if shared_bytes_used > spec.shared_mem_bytes:
+        diags = _push_diag(
+            diags,
+            STILE_DIAG_MEM,
+            "shared_mem_bytes",
+            "declared Shared buffers need {shared_bytes_used} bytes, exceeding shared_mem_bytes={spec.shared_mem_bytes}"
+        )
+    diags
+
+fn _check_abstract_caps(spec: TileKernelSpec, diags_in: [TileVerifyDiagnostic]) -> [TileVerifyDiagnostic]:
+    var diags = diags_in
+    for cap in spec.required_caps:
+        if cap.trim() == "":
+            diags = _push_diag(diags, STILE_DIAG_CAP, "required_caps", "capability tag must be non-empty")
+        elif _is_concrete_backend_tag(cap):
+            diags = _push_diag(
+                diags,
+                STILE_DIAG_CAP,
+                cap,
+                "frontend STile spec must use abstract capability tags rather than concrete backend '{cap}'"
+            )
+    diags
+
+pub fn verify_stile_kernel_v1(spec: TileKernelSpec) -> TileVerifyResult:
+    """Deterministic V1/V2 frontend verification for a backend-agnostic STile kernel spec."""
+    var diags: [TileVerifyDiagnostic] = []
+    diags = _check_shapes(spec, diags)
+    diags = _check_masks(spec, diags)
+    diags = _check_aliases(spec, diags)
+    diags = _check_sync(spec, diags)
+    diags = _check_memory(spec, diags)
+    diags = _check_abstract_caps(spec, diags)
+    TileVerifyResult(
+        admitted: diags.is_empty(),
+        kernel_name: spec.kernel_name,
+        target_name: "frontend.portable",
+        diagnostics: diags
+    )
+
+pub fn verify_stile_target_caps_v1(spec: TileKernelSpec, caps: TileTargetCaps) -> TileVerifyResult:
+    """Preflight a verified STile kernel spec against concrete target hardware capability limits."""
+    val base = verify_stile_kernel_v1(spec)
+    var diags = base.diagnostics
+
+    for req in spec.required_caps:
+        if not _has_cap(caps.supported_caps, req):
+            diags = _push_diag(
+                diags,
+                STILE_DIAG_CAP,
+                req,
+                "target '{caps.target_name}' does not support required capability '{req}'"
+            )
+
+    val tpb = spec.dims.threads_per_block()
+    if caps.max_threads_per_block > 0 and tpb > caps.max_threads_per_block:
+        diags = _push_diag(
+            diags,
+            STILE_DIAG_CAP,
+            "threads_per_block",
+            "threads_per_block={tpb} exceeds target limit {caps.max_threads_per_block}"
+        )
+    if caps.max_thread_x > 0 and spec.dims.thread_x > caps.max_thread_x:
+        diags = _push_diag(diags, STILE_DIAG_CAP, "thread_x", "thread_x exceeds target limit {caps.max_thread_x}")
+    if caps.max_thread_y > 0 and spec.dims.thread_y > caps.max_thread_y:
+        diags = _push_diag(diags, STILE_DIAG_CAP, "thread_y", "thread_y exceeds target limit {caps.max_thread_y}")
+    if caps.max_thread_z > 0 and spec.dims.thread_z > caps.max_thread_z:
+        diags = _push_diag(diags, STILE_DIAG_CAP, "thread_z", "thread_z exceeds target limit {caps.max_thread_z}")
+    if spec.shared_mem_bytes > caps.max_shared_mem_bytes:
+        diags = _push_diag(
+            diags,
+            STILE_DIAG_CAP,
+            "shared_mem_bytes",
+            "shared_mem_bytes={spec.shared_mem_bytes} exceeds target limit {caps.max_shared_mem_bytes}"
+        )
+    if caps.max_tile_rows > 0 and spec.dims.tile_rows > caps.max_tile_rows:
+        diags = _push_diag(diags, STILE_DIAG_CAP, "tile_rows", "tile_rows exceeds target limit {caps.max_tile_rows}")
+    if caps.max_tile_cols > 0 and spec.dims.tile_cols > caps.max_tile_cols:
+        diags = _push_diag(diags, STILE_DIAG_CAP, "tile_cols", "tile_cols exceeds target limit {caps.max_tile_cols}")
+    if caps.min_alignment_bytes > 0 and spec.alignment_bytes < caps.min_alignment_bytes:
+        diags = _push_diag(
+            diags,
+            STILE_DIAG_CAP,
+            "alignment_bytes",
+            "alignment_bytes={spec.alignment_bytes} is below target minimum {caps.min_alignment_bytes}"
+        )
+
+    TileVerifyResult(
+        admitted: diags.is_empty(),
+        kernel_name: spec.kernel_name,
+        target_name: caps.target_name,
+        diagnostics: diags
+    )
+
+export STILE_DIAG_SHAPE, STILE_DIAG_MASK, STILE_DIAG_ALIAS, STILE_DIAG_SYNC, STILE_DIAG_MEM, STILE_DIAG_CAP
+export TileMemorySpace, TileSyncScope, TileBarrierOrder, TileMaskPolicy, TileComputePrecision
+export TileVerifyDiagnostic, TileDimSpec, TileBufferSpec, TileBarrierRule
+export TileKernelSpec, TileTargetCaps, TileVerifyResult
+export verify_stile_kernel_v1, verify_stile_target_caps_v1

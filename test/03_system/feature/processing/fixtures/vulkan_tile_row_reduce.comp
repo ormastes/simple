@@ -1,0 +1,82 @@
+// Compact binary16 inputs followed by one binary32 word per nominal row.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer TileRowWords { uint words[]; } tile;
+layout(push_constant, std430) uniform TileRowParameters {
+    uint rows;
+    uint validRows;
+    uint validColumns;
+    uint minimum;
+    uint kind;
+    uint packedWords;
+} params;
+
+const uint absent = 0xffffffffu;
+const uint canonicalNaN = 0x7fc00000u;
+
+uint readHalfBits(uint index) {
+    uint packed = tile.words[index >> 1u];
+    return (packed >> (16u * (index & 1u))) & 0xffffu;
+}
+
+// Widen by bits, so neither FP16 support nor device half-denormal behavior
+// affects the result. Half NaNs are handled before calling this function.
+float widenHalf(uint bits) {
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exponent = (bits >> 10u) & 31u;
+    uint fraction = bits & 1023u;
+    if (exponent == 0u) {
+        if (fraction == 0u) {
+            return uintBitsToFloat(sign);
+        }
+        int topBit = findMSB(fraction);
+        uint normalized = fraction << uint(10 - topBit);
+        return uintBitsToFloat(sign | (uint(topBit + 103) << 23u) |
+            ((normalized & 1023u) << 13u));
+    }
+    if (exponent == 31u) {
+        return uintBitsToFloat(sign | 0x7f800000u);
+    }
+    return uintBitsToFloat(sign | ((exponent + 112u) << 23u) | (fraction << 13u));
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= params.rows) {
+        return;
+    }
+    uint outputWord = params.packedWords + row;
+    if (row >= params.validRows || params.validColumns == 0u || params.validColumns < params.minimum) {
+        tile.words[outputWord] = absent;
+        return;
+    }
+
+    uint first = row * params.validColumns;
+    uint halfBits = readHalfBits(first);
+    if ((halfBits & 0x7fffu) > 0x7c00u) {
+        tile.words[outputWord] = canonicalNaN;
+        return;
+    }
+    precise float value = widenHalf(halfBits);
+    for (uint col = 1u; col < params.validColumns; ++col) {
+        halfBits = readHalfBits(first + col);
+        if ((halfBits & 0x7fffu) > 0x7c00u) {
+            tile.words[outputWord] = canonicalNaN;
+            return;
+        }
+        float lane = widenHalf(halfBits);
+        if (params.kind == 0u) {
+            // Keep the first equal lane, including the sign of a zero tie.
+            if (lane > value) {
+                value = lane;
+            }
+        } else {
+            // Seed from the first lane and round each addition in column order.
+            value = value + lane;
+        }
+    }
+    uint result = floatBitsToUint(value);
+    // Sum of opposite infinities produces a NaN without a NaN input lane.
+    tile.words[outputWord] = (result & 0x7fffffffu) > 0x7f800000u ? canonicalNaN : result;
+}

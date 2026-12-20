@@ -1,0 +1,333 @@
+# Unit tests for std.common.script_host.script_compile_config
+use std.spec
+use std.common.script_host.script_compile_config.{
+    ScriptArtifactFormat,
+    ScriptCompileTargetKind,
+    ScriptCompileConfig,
+    script_compile_config_default,
+    script_compile_config_parse_sdn,
+    script_compile_dynlib_ext,
+    script_compile_resolve_format,
+    script_compile_should_bg_build,
+    script_compile_apply_env_and_args,
+    script_compile_cache_key_v1
+}
+
+fn _format_tag(fmt: ScriptArtifactFormat) -> text:
+    match fmt:
+        case ScriptArtifactFormat.Auto: "auto"
+        case ScriptArtifactFormat.Smf: "smf"
+        case ScriptArtifactFormat.Dynlib: "dynlib"
+
+describe "script_compile_config":
+    """Verifies defaults, fail-closed SDN parsing, OS extensions, format policy, background thresholds, overrides, and v1 cache keys."""
+
+    describe "defaults":
+        """Checks default configuration fields and fail-closed hostile format."""
+        it "returns canonical fail-closed defaults":
+            step("check default config fields")
+            val cfg = script_compile_config_default()
+            expect(_format_tag(cfg.artifact_format)).to_equal("auto")
+            assert_true(cfg.pack_libraries)
+            assert_true(cfg.background)
+            expect(cfg.cache_dir).to_equal(".build/script_cache")
+            expect(cfg.leaf_script_bg_min_runs).to_equal(2)
+            expect(cfg.max_bg_workers).to_equal(2)
+            expect(cfg.web_hostile_format).to_equal("jir_smf")
+            expect(cfg.source).to_equal("default")
+
+    describe "SDN parsing and fail-closed validation":
+        """Validates section-scoped parsing, quote/comment handling, and fail-closed errors."""
+        it "parses script_compile section with quotes, comments, and CRLF":
+            val sdn = "# top comment\r\nother_section:\r\n  artifact_format: invalid_ignored\r\n\r\nscript_compile:\r\n  artifact_format: \"dynlib\" # trailing comment\r\n  pack_libraries: false\r\n  background: true\r\n  cache_dir: '.build/cache#1' # comment after quote\r\n  leaf_script_bg_min_runs: 5\r\n  max_bg_workers: 4\r\n  web_hostile_format: \"jir_smf\"\r\nfollowing_section:\r\n  background: false\r\n"
+            val res = script_compile_config_parse_sdn(sdn)
+            assert_true(res.is_ok())
+            match res:
+                case Ok(cfg):
+                    expect(_format_tag(cfg.artifact_format)).to_equal("dynlib")
+                    expect_not(cfg.pack_libraries)
+                    assert_true(cfg.background)
+                    expect(cfg.cache_dir).to_equal(".build/cache#1")
+                    expect(cfg.leaf_script_bg_min_runs).to_equal(5)
+                    expect(cfg.max_bg_workers).to_equal(4)
+                    expect(cfg.web_hostile_format).to_equal("jir_smf")
+                case Err(e):
+                    expect(e).to_equal("")
+
+        it "fails closed on unknown artifact_format":
+            val sdn = "script_compile:\n  artifact_format: jit\n"
+            assert_true(script_compile_config_parse_sdn(sdn).is_err())
+
+        it "fails closed on non-positive or non-integer thresholds":
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  leaf_script_bg_min_runs: 0\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  leaf_script_bg_min_runs: -1\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  leaf_script_bg_min_runs: 2ms\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  max_bg_workers: 0\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  max_bg_workers: abc\n").is_err())
+
+        it "fails closed on invalid booleans, empty cache_dir, and unterminated quotes":
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  pack_libraries: yes\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  background: 1\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  cache_dir: \"\"\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  cache_dir: \"   \"\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  cache_dir: \"unterminated\n").is_err())
+
+        it "fails closed on any web_hostile_format other than jir_smf":
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  web_hostile_format: dynlib\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  web_hostile_format: smf\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  web_hostile_format: auto\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  web_hostile_format: \"JIR_SMF\"\n").is_err())
+            assert_true(script_compile_config_parse_sdn("script_compile:\n  web_hostile_format: \"\"\n").is_err())
+
+    describe "dynlib extension mapping":
+        """Checks host OS shared library extensions."""
+        it "maps host OSes to .so, .dylib, or .dll":
+            expect(script_compile_dynlib_ext("linux")).to_equal(".so")
+            expect(script_compile_dynlib_ext("freebsd")).to_equal(".so")
+            expect(script_compile_dynlib_ext("openbsd")).to_equal(".so")
+            expect(script_compile_dynlib_ext("bsd")).to_equal(".so")
+            expect(script_compile_dynlib_ext("macos")).to_equal(".dylib")
+            expect(script_compile_dynlib_ext("Darwin")).to_equal(".dylib")
+            expect(script_compile_dynlib_ext("windows")).to_equal(".dll")
+            expect(script_compile_dynlib_ext("Windows")).to_equal(".dll")
+
+    describe "format resolution and hostile web invariant":
+        """Checks auto/smf/dynlib policy and unconditional jir_smf enforcement."""
+        it "always resolves HostileWebPage to jir_smf regardless of config":
+            val dflt = script_compile_config_default()
+            expect(script_compile_resolve_format(dflt, ScriptCompileTargetKind.HostileWebPage, "linux", false)).to_equal("jir_smf")
+            val forced_dyn = ScriptCompileConfig(
+                artifact_format: ScriptArtifactFormat.Dynlib,
+                pack_libraries: true,
+                background: true,
+                cache_dir: ".build/script_cache",
+                leaf_script_bg_min_runs: 2,
+                max_bg_workers: 2,
+                web_hostile_format: "jir_smf",
+                source: "cli"
+            )
+            expect(script_compile_resolve_format(forced_dyn, ScriptCompileTargetKind.HostileWebPage, "macos", false)).to_equal("jir_smf")
+            expect(script_compile_resolve_format(forced_dyn, ScriptCompileTargetKind.HostileWebPage, "windows", false)).to_equal("jir_smf")
+            expect(script_compile_resolve_format(forced_dyn, ScriptCompileTargetKind.HostileWebPage, "simpleos", true)).to_equal("jir_smf")
+
+        it "applies auto policy across SimpleOS, packed TrustedLibrary, unpacked TrustedLibrary, and leaf scripts":
+            val dflt = script_compile_config_default()
+            expect(script_compile_resolve_format(dflt, ScriptCompileTargetKind.TrustedLibrary, "linux", false)).to_equal("dynlib")
+            expect(script_compile_resolve_format(dflt, ScriptCompileTargetKind.TrustedLeafScript, "linux", false)).to_equal("smf")
+            expect(script_compile_resolve_format(dflt, ScriptCompileTargetKind.TrustedLibrary, "simpleos", true)).to_equal("smf")
+            expect(script_compile_resolve_format(dflt, ScriptCompileTargetKind.TrustedLeafScript, "simpleos", true)).to_equal("smf")
+
+            val unpacked = ScriptCompileConfig(
+                artifact_format: ScriptArtifactFormat.Auto,
+                pack_libraries: false,
+                background: true,
+                cache_dir: ".build/script_cache",
+                leaf_script_bg_min_runs: 2,
+                max_bg_workers: 2,
+                web_hostile_format: "jir_smf",
+                source: "default"
+            )
+            expect(script_compile_resolve_format(unpacked, ScriptCompileTargetKind.TrustedLibrary, "linux", false)).to_equal("smf")
+
+        it "honors explicit smf and dynlib formats for trusted targets":
+            val smf_cfg = ScriptCompileConfig(
+                artifact_format: ScriptArtifactFormat.Smf,
+                pack_libraries: true,
+                background: true,
+                cache_dir: ".build/script_cache",
+                leaf_script_bg_min_runs: 2,
+                max_bg_workers: 2,
+                web_hostile_format: "jir_smf",
+                source: "cli"
+            )
+            expect(script_compile_resolve_format(smf_cfg, ScriptCompileTargetKind.TrustedLibrary, "linux", false)).to_equal("smf")
+            expect(script_compile_resolve_format(smf_cfg, ScriptCompileTargetKind.TrustedLeafScript, "linux", false)).to_equal("smf")
+
+            val dyn_cfg = ScriptCompileConfig(
+                artifact_format: ScriptArtifactFormat.Dynlib,
+                pack_libraries: false,
+                background: true,
+                cache_dir: ".build/script_cache",
+                leaf_script_bg_min_runs: 2,
+                max_bg_workers: 2,
+                web_hostile_format: "jir_smf",
+                source: "cli"
+            )
+            expect(script_compile_resolve_format(dyn_cfg, ScriptCompileTargetKind.TrustedLibrary, "linux", false)).to_equal("dynlib")
+            expect(script_compile_resolve_format(dyn_cfg, ScriptCompileTargetKind.TrustedLeafScript, "linux", false)).to_equal("dynlib")
+
+    describe "background build threshold":
+        """Checks background compilation eligibility across target kinds and run/time gates."""
+        it "disables all background builds when cfg.background is false":
+            val off_cfg = ScriptCompileConfig(
+                artifact_format: ScriptArtifactFormat.Auto,
+                pack_libraries: true,
+                background: false,
+                cache_dir: ".build/script_cache",
+                leaf_script_bg_min_runs: 2,
+                max_bg_workers: 2,
+                web_hostile_format: "jir_smf",
+                source: "cli"
+            )
+            expect_not(script_compile_should_bg_build(off_cfg, ScriptCompileTargetKind.TrustedLibrary, 100, 1000))
+            expect_not(script_compile_should_bg_build(off_cfg, ScriptCompileTargetKind.TrustedLeafScript, 100, 1000))
+            expect_not(script_compile_should_bg_build(off_cfg, ScriptCompileTargetKind.HostileWebPage, 100, 1000))
+
+        it "enables background builds by target kind and run/latency threshold":
+            val dflt = script_compile_config_default()
+            assert_true(script_compile_should_bg_build(dflt, ScriptCompileTargetKind.TrustedLibrary, 0, 0))
+            assert_true(script_compile_should_bg_build(dflt, ScriptCompileTargetKind.HostileWebPage, 0, 0))
+            expect_not(script_compile_should_bg_build(dflt, ScriptCompileTargetKind.TrustedLeafScript, 1, 49))
+            assert_true(script_compile_should_bg_build(dflt, ScriptCompileTargetKind.TrustedLeafScript, 2, 0))
+            assert_true(script_compile_should_bg_build(dflt, ScriptCompileTargetKind.TrustedLeafScript, 0, 50))
+
+    describe "env and CLI overrides":
+        """Checks env and CLI precedence and fail-closed validation of overrides."""
+        it "applies env overrides and lets CLI args win":
+            val base = script_compile_config_default()
+            val env_res = script_compile_apply_env_and_args(base, "smf", "0", "false", [])
+            assert_true(env_res.is_ok())
+            match env_res:
+                case Ok(cfg):
+                    expect(_format_tag(cfg.artifact_format)).to_equal("smf")
+                    expect_not(cfg.background)
+                    expect_not(cfg.pack_libraries)
+                    expect(cfg.source).to_equal("env")
+                case Err(e):
+                    expect(e).to_equal("")
+
+            val cli_res = script_compile_apply_env_and_args(
+                base,
+                "smf",
+                "0",
+                "0",
+                ["run", "app.spl", "--script-format=dynlib", "--script-bg-compile", "--script-pack-libs=true"]
+            )
+            assert_true(cli_res.is_ok())
+            match cli_res:
+                case Ok(cfg):
+                    expect(_format_tag(cfg.artifact_format)).to_equal("dynlib")
+                    assert_true(cfg.background)
+                    assert_true(cfg.pack_libraries)
+                    expect(cfg.source).to_equal("cli")
+                case Err(e):
+                    expect(e).to_equal("")
+
+            val no_bg_res = script_compile_apply_env_and_args(base, "", "1", "", ["--no-script-bg-compile"])
+            assert_true(no_bg_res.is_ok())
+            match no_bg_res:
+                case Ok(cfg):
+                    expect_not(cfg.background)
+                    expect(cfg.source).to_equal("cli")
+                case Err(e):
+                    expect(e).to_equal("")
+
+        it "preserves source when no env or CLI overrides are present":
+            val base = ScriptCompileConfig(
+                artifact_format: ScriptArtifactFormat.Auto,
+                pack_libraries: true,
+                background: true,
+                cache_dir: ".build/script_cache",
+                leaf_script_bg_min_runs: 2,
+                max_bg_workers: 2,
+                web_hostile_format: "jir_smf",
+                source: "repo_config"
+            )
+            val res = script_compile_apply_env_and_args(base, "", "", "", ["run", "foo.spl"])
+            assert_true(res.is_ok())
+            match res:
+                case Ok(cfg):
+                    expect(cfg.source).to_equal("repo_config")
+                case Err(e):
+                    expect(e).to_equal("")
+
+        it "fails closed on invalid env or CLI values":
+            val base = script_compile_config_default()
+            assert_true(script_compile_apply_env_and_args(base, "native", "", "", []).is_err())
+            assert_true(script_compile_apply_env_and_args(base, "", "maybe", "", []).is_err())
+            assert_true(script_compile_apply_env_and_args(base, "", "", "2", []).is_err())
+            assert_true(script_compile_apply_env_and_args(base, "", "", "", ["--script-format=jit"]).is_err())
+            assert_true(script_compile_apply_env_and_args(base, "", "", "", ["--script-format="]).is_err())
+            assert_true(script_compile_apply_env_and_args(base, "", "", "", ["--script-pack-libs=yes"]).is_err())
+
+    describe "cache key v1":
+        """Verifies deterministic, collision-resistant cache key derivation."""
+        it "is deterministic and changes across every axis and field boundary":
+            val k1 = script_compile_cache_key_v1(
+                ScriptCompileTargetKind.TrustedLibrary,
+                "dynlib",
+                "src_abc",
+                "dep_123",
+                "x86_64-unknown-linux-gnu",
+                "abi-1"
+            )
+            val k2 = script_compile_cache_key_v1(
+                ScriptCompileTargetKind.TrustedLibrary,
+                "dynlib",
+                "src_abc",
+                "dep_123",
+                "x86_64-unknown-linux-gnu",
+                "abi-1"
+            )
+            expect(k1).to_equal(k2)
+            expect_not(k1.contains("/"))
+            expect_not(k1.contains(":"))
+
+            val k_kind = script_compile_cache_key_v1(
+                ScriptCompileTargetKind.TrustedLeafScript,
+                "dynlib",
+                "src_abc",
+                "dep_123",
+                "x86_64-unknown-linux-gnu",
+                "abi-1"
+            )
+            val k_fmt = script_compile_cache_key_v1(
+                ScriptCompileTargetKind.TrustedLibrary,
+                "smf",
+                "src_abc",
+                "dep_123",
+                "x86_64-unknown-linux-gnu",
+                "abi-1"
+            )
+            val k_src = script_compile_cache_key_v1(
+                ScriptCompileTargetKind.TrustedLibrary,
+                "dynlib",
+                "src_abd",
+                "dep_123",
+                "x86_64-unknown-linux-gnu",
+                "abi-1"
+            )
+            val k_dep = script_compile_cache_key_v1(
+                ScriptCompileTargetKind.TrustedLibrary,
+                "dynlib",
+                "src_abc",
+                "dep_124",
+                "x86_64-unknown-linux-gnu",
+                "abi-1"
+            )
+            val k_tgt = script_compile_cache_key_v1(
+                ScriptCompileTargetKind.TrustedLibrary,
+                "dynlib",
+                "src_abc",
+                "dep_123",
+                "aarch64-unknown-linux-gnu",
+                "abi-1"
+            )
+            val k_abi = script_compile_cache_key_v1(
+                ScriptCompileTargetKind.TrustedLibrary,
+                "dynlib",
+                "src_abc",
+                "dep_123",
+                "x86_64-unknown-linux-gnu",
+                "abi-2"
+            )
+            expect_not(k1 == k_kind)
+            expect_not(k1 == k_fmt)
+            expect_not(k1 == k_src)
+            expect_not(k1 == k_dep)
+            expect_not(k1 == k_tgt)
+            expect_not(k1 == k_abi)
+
+            val b1 = script_compile_cache_key_v1(ScriptCompileTargetKind.TrustedLibrary, "a", "bc", "d", "t", "1")
+            val b2 = script_compile_cache_key_v1(ScriptCompileTargetKind.TrustedLibrary, "ab", "c", "d", "t", "1")
+            expect_not(b1 == b2)

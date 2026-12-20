@@ -1,0 +1,55 @@
+#!/bin/sh
+# Audit guard for SPK v2 & crypto policy rules:
+# 1. No bare untagged sha256 digest fields added in v2 SPK/trust modules
+# 2. No discarded VerifyReleaseResult / verify_spk_release_v2 calls
+# 3. No silent v1 fallback past a pinned v2 trust floor
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$repo_root"
+
+v2_files="src/app/pkg/digest_contract.spl src/app/pkg/registry_trust_v2.spl src/app/pkg/registry_bundle_provider.spl src/lib/common/spk/format.spl src/lib/common/spk/reader.spl src/lib/common/spk/writer.spl"
+
+fail=0
+for f in $v2_files; do
+  [ -f "$f" ] || continue
+  # Detect discarded calls:
+  # - `val _ = verify_...(`
+  # - bare indented call `    verify_...(` not preceded by `=`, `match `, `return `, `case `, or `,`
+  if grep -nE 'val _[[:space:]]*=[[:space:]]*(verify_release_manifest_|verify_spk_release_v2_)' "$f" >/dev/null 2>&1; then
+    echo "FAIL: explicitly discarded verification result in $f:"
+    grep -nE 'val _[[:space:]]*=[[:space:]]*(verify_release_manifest_|verify_spk_release_v2_)' "$f"
+    fail=1
+  fi
+  bad_bare=$(awk '
+    /^[[:space:]]*(verify_release_manifest_|verify_spk_release_v2_)[a-zA-Z0-9_]*\(/ {
+      prev_trimmed = prev
+      sub(/[[:space:]]+$/, "", prev_trimmed)
+      if (prev_trimmed !~ /(match .*|=|return|:)$/) {
+        printf "%d:%s\n", NR, $0
+      }
+    }
+    { prev = $0 }
+  ' "$f")
+  if [ -n "$bad_bare" ]; then
+    echo "FAIL: potentially discarded verification result in $f:"
+    printf '%s\n' "$bad_bare"
+    fail=1
+  fi
+done
+
+if [ -f src/app/pkg/registry_trust_v2.spl ]; then
+  if ! grep -q 'meta\.schema_version < floor\.min_schema_version' src/app/pkg/registry_trust_v2.spl; then
+    echo "FAIL: missing v2 schema floor check in src/app/pkg/registry_trust_v2.spl"
+    fail=1
+  fi
+  if ! grep -q '_suite_satisfies' src/app/pkg/registry_trust_v2.spl; then
+    echo "FAIL: missing signature suite downgrade check in src/app/pkg/registry_trust_v2.spl"
+    fail=1
+  fi
+fi
+
+if [ "$fail" -ne 0 ]; then
+  exit 1
+fi
+echo "PASS: spk-crypto-policy-guard"

@@ -1,0 +1,125 @@
+use std.spec.{describe, it, expect}
+use app.cli.worker_hir_owner_v1.{
+    WorkerHirOwnerV1,
+    worker_hir_cleanup_deadline_v1,
+    worker_hir_remaining_budget_v1,
+    worker_hir_budget_slice_expired_v1,
+    worker_hir_should_emit_stderr_v1,
+    worker_hir_tick_steady_gate_v1,
+    worker_hir_state_steady_v1,
+    worker_hir_packet_steady_v1,
+    worker_hir_receipt_peak_kib_v1,
+    PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS}
+use std.nogc_sync_mut.io.process_observation_v4.{PROCESS_OBSERVATION_RESERVED_READY_V4,
+    PROCESS_OBSERVATION_RESERVED_NO_CHILD_V4}
+use std.common.process.observation_v4.{ProcessObservationPacketKindV4,
+    ProcessObservationTreeMetricKindV4, POV4_VALID_DIRECT_RSS, POV4_VALID_TREE_METRIC}
+
+# An owner with no reservation, as a retired or never-launched worker leaves it.
+fn unreserved_owner(done: bool, cleanup_deadline_ms: i64) -> WorkerHirOwnerV1:
+    WorkerHirOwnerV1(executable: [], directory: [], reservations: [], deadline_ms: 10000,
+        cleanup_deadline_ms: cleanup_deadline_ms, cancelled: false, deadline_expired: false,
+        uncertain_launch: false, done: done, stopped: done, code: 0, reason: "", budget_ms: 10000, _budget_slice_expired: false,
+        _stderr_emitted: false, _owns_exec_pin: false)
+
+describe "worker_hir_owner_v1 helpers":
+    it "preserves an existing cleanup deadline and adds 5s grace otherwise":
+        expect(worker_hir_cleanup_deadline_v1(9999, 1000)).to_equal(9999)
+        expect(worker_hir_cleanup_deadline_v1(0, 1000)).to_equal(6000)
+        expect(worker_hir_cleanup_deadline_v1(0, 0)).to_equal(-1)
+
+    it "clamps remaining worker wall budget to V4 max ceiling":
+        val max_ms = PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS / 1000000
+        expect(worker_hir_remaining_budget_v1(1000, 1000)).to_equal(-1)
+        expect(worker_hir_remaining_budget_v1(2500, 1000)).to_equal(1500)
+        expect(worker_hir_remaining_budget_v1(1000 + max_ms + 5000, 1000)).to_equal(max_ms)
+
+    it "emits buffered stderr at most once across cleanup poll ticks":
+        expect(worker_hir_should_emit_stderr_v1(false, true)).to_equal(true)
+        expect(worker_hir_should_emit_stderr_v1(true, true)).to_equal(false)
+        expect(worker_hir_should_emit_stderr_v1(false, false)).to_equal(false)
+
+# The coordinator skips tick() (and its unreclaimed receipt) only when the tick
+# would change nothing; every branch of tick_observed_v1 that writes a field
+# must read as not steady.
+describe "worker_hir steady tick":
+    it "is steady only for a live, uncancelled owner inside its deadline with a reservation":
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, false, 0, true)).to_equal(true)
+
+    it "is not steady once done, cancelled, or asked to cancel":
+        expect(worker_hir_tick_steady_gate_v1(true, 1000, false, 5000, false, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, true, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, true, 5000, false, 0, true)).to_equal(false)
+
+    it "is not steady on a failed clock or at the wall deadline":
+        expect(worker_hir_tick_steady_gate_v1(false, 0, false, 5000, false, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, -1, false, 5000, false, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 5000, false, 5000, false, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 4999, false, 5000, false, 0, true)).to_equal(true)
+
+    it "is not steady with a cleanup deadline armed or no reservation":
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, false, 6000, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, false, -1, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, false, 0, false)).to_equal(false)
+
+    it "treats a ready or no-child reservation as a change":
+        expect(worker_hir_state_steady_v1(PROCESS_OBSERVATION_RESERVED_READY_V4)).to_equal(false)
+        expect(worker_hir_state_steady_v1(PROCESS_OBSERVATION_RESERVED_NO_CHILD_V4)).to_equal(false)
+        expect(worker_hir_state_steady_v1(4)).to_equal(true)
+
+    it "treats a frozen or cleanup-frozen packet as a change and a poll as steady":
+        expect(worker_hir_packet_steady_v1(ProcessObservationPacketKindV4.Poll)).to_equal(true)
+        expect(worker_hir_packet_steady_v1(ProcessObservationPacketKindV4.Frozen)).to_equal(false)
+        expect(worker_hir_packet_steady_v1(ProcessObservationPacketKindV4.CleanupFrozen)).to_equal(false)
+
+    it "reports an owner without a reservation as not steady and leaves its fields alone":
+        val owner = unreserved_owner(false, 0)
+        expect(owner.tick_is_steady_v1(false, 1000)).to_equal(false)
+        expect(owner.done).to_equal(false)
+        expect(owner.cancelled).to_equal(false)
+        expect(owner.cleanup_deadline_ms).to_equal(0)
+        expect(owner.code).to_equal(0)
+        expect(owner.reason).to_equal("")
+
+    it "reports a done owner as not steady":
+        val owner = unreserved_owner(true, 0)
+        expect(owner.tick_is_steady_v1(false, 1000)).to_equal(false)
+        expect(owner.done).to_equal(true)
+
+describe "worker_hir_budget_slice_expired_v1":
+    # Stage 2 matrix 2026-12-16: every slow HIR worker was SIGTERMed by the V4
+    # runtime at its 1 h clamped wall budget (failure_reason ExecutionDeadline)
+    # and reported "status=CRASH exit=-1", sealing its in-flight row.
+    it "classifies a V4 execution-deadline retirement before the parent deadline as a slice":
+        expect(worker_hir_budget_slice_expired_v1(false, false, true, 3600000, 10800000, 3600500)).to_equal(true)
+
+    it "is not a slice when the parent deadline itself was reached":
+        expect(worker_hir_budget_slice_expired_v1(false, false, true, 3600000, 3600000, 3600500)).to_equal(false)
+        expect(worker_hir_budget_slice_expired_v1(false, true, true, 3600000, 10800000, 3600500)).to_equal(false)
+
+    it "is not a slice for a cancelled worker or a non-deadline failure":
+        expect(worker_hir_budget_slice_expired_v1(true, false, true, 3600000, 10800000, 3600500)).to_equal(false)
+        expect(worker_hir_budget_slice_expired_v1(false, false, false, 3600000, 10800000, 3600500)).to_equal(false)
+
+    it "needs a launched budget and a readable clock":
+        expect(worker_hir_budget_slice_expired_v1(false, false, true, 0, 10800000, 3600500)).to_equal(false)
+        expect(worker_hir_budget_slice_expired_v1(false, false, true, 3600000, 10800000, 0)).to_equal(false)
+
+describe "worker_hir_receipt_peak_kib_v1":
+    it "extracts direct RSS and process-tree peaks only when validity bits and metric kind certify them":
+        val direct_and_tree = worker_hir_receipt_peak_kib_v1(
+            POV4_VALID_DIRECT_RSS | POV4_VALID_TREE_METRIC,
+            3407872 * 1024, true, ProcessObservationTreeMetricKindV4.ProcessTreePeakBytes, 4194304 * 1024)
+        expect(direct_and_tree.0).to_equal(3407872)
+        expect(direct_and_tree.1).to_equal(4194304)
+        # Cgroup-wide peaks must not be attributed as a single HIR worker's own peak.
+        val cgroup_ignored = worker_hir_receipt_peak_kib_v1(
+            POV4_VALID_DIRECT_RSS | POV4_VALID_TREE_METRIC,
+            2097152 * 1024, true, ProcessObservationTreeMetricKindV4.CgroupPeakBytes, 16777216 * 1024)
+        expect(cgroup_ignored.0).to_equal(2097152)
+        expect(cgroup_ignored.1).to_equal(0)
+        # Missing validity bits stay 0.
+        val uncertified = worker_hir_receipt_peak_kib_v1(
+            0, 2097152 * 1024, true, ProcessObservationTreeMetricKindV4.ProcessTreePeakBytes, 4194304 * 1024)
+        expect(uncertified.0).to_equal(0)
+        expect(uncertified.1).to_equal(0)

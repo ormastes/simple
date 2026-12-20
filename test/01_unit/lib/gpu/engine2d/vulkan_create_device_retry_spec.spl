@@ -1,0 +1,223 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/vulkan_session.spl 10%
+# @tag: unit, gpu, engine2d, vulkan, cuda, session
+"""
+## Purpose and audience
+vkCreateDevice transient-failure retry for callers that name cuda_vulkan.
+
+On the GB10 host NVIDIA's vkCreateDevice returns VK_ERROR_INITIALIZATION_FAILED
+(-3) when the driver cannot allocate a graphics-context buffer, the same
+host-memory fragmentation cause as the transient cuCtxCreate OOM
+(doc/08_tracking/bug/cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md).
+Same policy as `CudaSession.init_with_retry`: a caller that names the lane
+retries only -3 with bounded backoff from a process-wide budget; auto and
+candidate probes make ONE attempt and report the VkResult.
+
+The examples run in order: the candidate example must run before any example
+that leaves a valid shared Vulkan session in the process.
+Audience: engineers maintaining the Engine2D GPU lanes.
+"""
+
+use std.spec.step
+use std.common.ui.ui_frame_clock.{FixedStepClock}
+use std.nogc_sync_mut.atomic.{atomic_i64_new, MemoryOrdering}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{
+    vulkan_init_error_create_device_result, vk_create_device_retry_delay_ms,
+    vulkan_init_inject_create_device_failure_for_spec, vulkan_create_device_retry_count,
+    VK_CREATE_DEVICE_RETRY_BUDGET_MS, VulkanSession, vk_create_device_retry_within_limits,
+    VK_CREATE_DEVICE_MAX_ATTEMPTS, VK_CREATE_DEVICE_RETRY_CEILING_MS,
+    VkCreateDeviceOutcome, vk_create_device_attempts
+}
+use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_is_available}
+use std.gc_async_mut.cuda.{cuda_available}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.gpu.engine2d.backend_cuda.{cuda_shared_session_with_retry}
+
+val _VK_INJECTED_ERR: text = "runtime-init: vkCreateDevice(injected): VK_ERROR_INITIALIZATION_FAILED (-3)"
+
+# @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+describe "vkCreateDevice transient-failure retry":
+
+    it "reads the VkResult of a failed vkCreateDevice from the init error":
+        # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+        step("Verify: only a vkCreateDevice failure with a code yields a VkResult")
+        val seed_text = "runtime-init: vkCreateDevice(device 0 of 2, queue family 0, 5 attempt(s)): VK_ERROR_INITIALIZATION_FAILED (-3)"
+        expect(vulkan_init_error_create_device_result(seed_text)).to_equal(-3)
+        expect(vulkan_init_error_create_device_result("runtime-init: vkCreateDevice(x): VK_ERROR_OUT_OF_DEVICE_MEMORY (-2)")).to_equal(-2)
+        expect(vulkan_init_error_create_device_result("runtime-init: vkCreateInstance: VK_ERROR_INITIALIZATION_FAILED (-3)")).to_equal(0)
+        expect(vulkan_init_error_create_device_result("availability")).to_equal(0)
+        expect(vulkan_init_error_create_device_result("")).to_equal(0)
+
+    it "retries only VK_ERROR_INITIALIZATION_FAILED, with bounded backoff":
+        # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+        step("Verify: 50/100/200 ms, then 200 ms per attempt, stop at the budget, never other codes")
+        expect("{vk_create_device_retry_delay_ms(-3, 1, 0)},{vk_create_device_retry_delay_ms(-3, 2, 0)},{vk_create_device_retry_delay_ms(-3, 3, 0)},{vk_create_device_retry_delay_ms(-3, 4, 0)},{vk_create_device_retry_delay_ms(-3, 5, 0)},{vk_create_device_retry_delay_ms(-3, 9, 0)}").to_equal("50,100,200,200,200,200")
+        expect(vk_create_device_retry_delay_ms(-3, 5, VK_CREATE_DEVICE_RETRY_BUDGET_MS - 200)).to_equal(200)
+        expect(vk_create_device_retry_delay_ms(-3, 5, VK_CREATE_DEVICE_RETRY_BUDGET_MS - 199)).to_equal(-1)
+        expect(vk_create_device_retry_delay_ms(-2, 1, 0)).to_equal(-1)
+        expect(vk_create_device_retry_delay_ms(-1, 1, 0)).to_equal(-1)
+        expect(vk_create_device_retry_delay_ms(0, 1, 0)).to_equal(-1)
+        expect(vk_create_device_retry_delay_ms(-3, 0, 0)).to_equal(-1)
+
+    it "candidate-iterating viability probe makes ONE attempt on an injected -3":
+        # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+        step("Verify: auto/unrequested candidate probes never wait on vkCreateDevice")
+        if not vulkan_sffi_is_available() or not cuda_available():
+            print "[vk-create-device-retry] candidate probe: not exercised (no Vulkan or CUDA runtime)"
+            return
+        # Bring the shared CUDA context up first (with its own OOM retry) so a
+        # transient cuCtxCreate OOM cannot stand in for the Vulkan failure.
+        if not cuda_shared_session_with_retry().is_valid():
+            print "[vk-create-device-retry] candidate probe: not exercised (CUDA context unavailable)"
+            return
+        val before = vulkan_create_device_retry_count()
+        vulkan_init_inject_create_device_failure_for_spec(2)
+        val probe = Engine2D.probe_backend_viable_candidate("cuda_vulkan")
+        vulkan_init_inject_create_device_failure_for_spec(0)
+        expect(backend_probe_initialized(probe)).to_equal(false)
+        expect(probe.reason).to_contain("VK_ERROR_INITIALIZATION_FAILED (-3)")
+        expect(vulkan_create_device_retry_count() - before).to_equal(0)
+
+    it "explicit-name viability probe retries 12 injected -3s past the old 8-attempt cap and comes up":
+        # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+        step("Verify: a caller naming cuda_vulkan gets the retry past 8 attempts and the lane comes up")
+        if not vulkan_sffi_is_available() or not cuda_available():
+            print "[vk-create-device-retry] explicit probe: not exercised (no Vulkan or CUDA runtime)"
+            return
+        val before = vulkan_create_device_retry_count()
+        vulkan_init_inject_create_device_failure_for_spec(12)
+        val probe = Engine2D.probe_backend_viable("cuda_vulkan")
+        vulkan_init_inject_create_device_failure_for_spec(0)
+        val retries = vulkan_create_device_retry_count() - before
+        print "[vk-create-device-retry] explicit probe: ok={backend_probe_initialized(probe)} retries={retries} reason={probe.reason}"
+        # At least the 12 injected failures; a real -3 window adds more.
+        expect(backend_probe_initialized(probe)).to_equal(true)
+        expect(retries >= 12 and retries <= VK_CREATE_DEVICE_MAX_ATTEMPTS - 1).to_equal(true)
+
+    it "bounds a persistent -3 by the shared atomic budget and never retries other errors":
+        # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+        step("Verify: retry=false makes one attempt and never sleeps")
+        var one_shot = _VkInitScript(rcs: [2, 2, 0], errs: [_VK_INJECTED_ERR, _VK_INJECTED_ERR, ""], calls: 0, slept: [], now: 0, init_ms: 0)
+        val cand = vk_create_device_attempts(\: one_shot.next_rc(), \: one_shot.last_err(), \ms: one_shot.sleep(ms), \: one_shot.now_ms(), false, atomic_i64_new(0))
+        expect(_vk_outcome_text(cand, one_shot)).to_equal("rc=2 attempts=1 waited=0 calls=1 slept=[]")
+
+        step("Verify: one shared atomic budget caps total backoff across inits")
+        val budget = atomic_i64_new(0)
+        val fail_rcs = _vk_fail_rcs(64)
+        val fail_errs = _vk_fail_errs(64, _VK_INJECTED_ERR)
+        var capped = _VkInitScript(rcs: fail_rcs, errs: fail_errs, calls: 0, slept: [], now: 0, init_ms: 0)
+        val out = vk_create_device_attempts(\: capped.next_rc(), \: capped.last_err(), \ms: capped.sleep(ms), \: capped.now_ms(), true, budget)
+        expect(_vk_outcome_counts(out, capped)).to_equal("rc=2 attempts=48 waited=9150 calls=48 clock=9150")
+        var second = _VkInitScript(rcs: fail_rcs, errs: fail_errs, calls: 0, slept: [], now: 0, init_ms: 0)
+        val b = vk_create_device_attempts(\: second.next_rc(), \: second.last_err(), \ms: second.sleep(ms), \: second.now_ms(), true, budget)
+        expect(_vk_outcome_text(b, second)).to_equal("rc=2 attempts=6 waited=750 calls=6 slept=[50, 100, 200, 200, 200]")
+        var third = _VkInitScript(rcs: fail_rcs, errs: fail_errs, calls: 0, slept: [], now: 0, init_ms: 0)
+        val t = vk_create_device_attempts(\: third.next_rc(), \: third.last_err(), \ms: third.sleep(ms), \: third.now_ms(), true, budget)
+        expect(_vk_outcome_text(t, third)).to_equal("rc=2 attempts=2 waited=50 calls=2 slept=[50]")
+        expect(budget.load(MemoryOrdering.SeqCst)).to_equal(9950)
+        var non_transient = _VkInitScript(rcs: [2, 0], errs: ["runtime-init: vkCreateDevice(x): VK_ERROR_OUT_OF_DEVICE_MEMORY (-2)", ""], calls: 0, slept: [], now: 0, init_ms: 0)
+        val c = vk_create_device_attempts(\: non_transient.next_rc(), \: non_transient.last_err(), \ms: non_transient.sleep(ms), \: non_transient.now_ms(), true, atomic_i64_new(0))
+        expect(_vk_outcome_text(c, non_transient)).to_equal("rc=2 attempts=1 waited=0 calls=1 slept=[]")
+        expect(c.transient).to_equal(false)
+
+    it "spends the 10 s wall ceiling on attempts: an init that succeeds on attempt 20 recovers":
+        # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+        step("Verify: 19 -3 results at 150 ms each, then success")
+        var rcs = _vk_fail_rcs(19)
+        rcs.push(0)
+        var errs = _vk_fail_errs(19, _VK_INJECTED_ERR)
+        errs.push("")
+        var late = _VkInitScript(rcs: rcs, errs: errs, calls: 0, slept: [], now: 0, init_ms: 150)
+        val out = vk_create_device_attempts(\: late.next_rc(), \: late.last_err(), \ms: late.sleep(ms), \: late.now_ms(), true, atomic_i64_new(0))
+        expect(_vk_outcome_counts(out, late)).to_equal("rc=0 attempts=20 waited=3550 calls=20 clock=6550")
+        step("Verify: a host that never recovers stops at the 10 s wall ceiling")
+        var never = _VkInitScript(rcs: _vk_fail_rcs(64), errs: _vk_fail_errs(64, _VK_INJECTED_ERR), calls: 0, slept: [], now: 0, init_ms: 150)
+        val gave_up = vk_create_device_attempts(\: never.next_rc(), \: never.last_err(), \ms: never.sleep(ms), \: never.now_ms(), true, atomic_i64_new(0))
+        expect(_vk_outcome_counts(gave_up, never)).to_equal("rc=2 attempts=30 waited=5550 calls=30 clock=10050")
+        expect(gave_up.transient).to_equal(true)
+
+    it "caps one named call at 10 s since its first attempt, with a 48-attempt backstop":
+        # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+        step("Verify: the per-call limits, whichever comes first")
+        expect(VK_CREATE_DEVICE_MAX_ATTEMPTS).to_equal(48)
+        expect(VK_CREATE_DEVICE_RETRY_CEILING_MS).to_equal(10000)
+        expect(vk_create_device_retry_within_limits(1, 0, 50)).to_equal(true)
+        expect(vk_create_device_retry_within_limits(47, 0, 200)).to_equal(true)
+        expect(vk_create_device_retry_within_limits(48, 0, 50)).to_equal(false)
+        expect(vk_create_device_retry_within_limits(3, 9800, 200)).to_equal(true)
+        expect(vk_create_device_retry_within_limits(3, 9801, 200)).to_equal(false)
+        expect(vk_create_device_retry_within_limits(1, 12000, 50)).to_equal(false)
+        expect(vk_create_device_retry_within_limits(1, 0, -1)).to_equal(false)
+        step("Verify: slow attempts stop at the wall ceiling, attempt time included")
+        var slow = _VkInitScript(rcs: _vk_fail_rcs(64), errs: _vk_fail_errs(64, _VK_INJECTED_ERR), calls: 0, slept: [], now: 0, init_ms: 3000)
+        val out = vk_create_device_attempts(\: slow.next_rc(), \: slow.last_err(), \ms: slow.sleep(ms), \: slow.now_ms(), true, atomic_i64_new(0))
+        expect(_vk_outcome_text(out, slow)).to_equal("rc=2 attempts=4 waited=350 calls=4 slept=[50, 100, 200]")
+
+    it "a persistent -3 stops at the attempt cap and names the attempts":
+        # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+        step("Verify: a named caller on a host where -3 never clears stops after at most 48 inits")
+        # Runs LAST: it spends the process-wide sleep budget. The test clock
+        # makes the backoff instant (the budget is still reserved).
+        if not vulkan_sffi_is_available():
+            print "[vk-create-device-retry] cap: not exercised (no Vulkan runtime)"
+            return
+        val before = vulkan_create_device_retry_count()
+        var session = VulkanSession.create()
+        session.clock = FixedStepClock.new(0)
+        vulkan_init_inject_create_device_failure_for_spec(1000)
+        val rc = session.init_with_retry()
+        vulkan_init_inject_create_device_failure_for_spec(0)
+        val retries = vulkan_create_device_retry_count() - before
+        print "[vk-create-device-retry] cap: rc={rc} retries={retries} error={session.init_error}"
+        expect(rc).to_equal(2)
+        expect(session.init_error).to_contain("VK_ERROR_INITIALIZATION_FAILED (-3) after ")
+        expect(session.init_error).to_contain(" ms total")
+        expect(retries > 7 and retries <= VK_CREATE_DEVICE_MAX_ATTEMPTS - 1).to_equal(true)
+
+class _VkInitScript:
+    rcs: [i64]
+    errs: [text]
+    calls: i64
+    slept: [i64]
+    now: i64
+    init_ms: i64
+    current_err: text
+
+    me next_rc() -> i64:
+        val i = self.calls
+        self.calls = i + 1
+        self.now = self.now + self.init_ms
+        self.current_err = self.errs[i]
+        self.rcs[i]
+
+    fn last_err() -> text:
+        self.current_err
+
+    me sleep(ms: i64):
+        self.slept.push(ms)
+        self.now = self.now + ms
+
+    fn now_ms() -> i64:
+        self.now
+
+fn _vk_fail_rcs(n: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(2)
+        i = i + 1
+    out
+
+fn _vk_fail_errs(n: i64, msg: text) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < n:
+        out.push(msg)
+        i = i + 1
+    out
+
+fn _vk_outcome_text(out: VkCreateDeviceOutcome, script: _VkInitScript) -> text:
+    "rc={out.rc} attempts={out.attempts} waited={out.waited_ms} calls={script.calls} slept={script.slept}"
+
+fn _vk_outcome_counts(out: VkCreateDeviceOutcome, script: _VkInitScript) -> text:
+    "rc={out.rc} attempts={out.attempts} waited={out.waited_ms} calls={script.calls} clock={script.now}"

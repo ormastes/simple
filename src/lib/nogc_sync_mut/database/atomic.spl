@@ -1,0 +1,458 @@
+@allow(unnamed_duplicate_typed_args) # reason: positional API -- arg order is conventional
+# Atomic File Operations with Locking
+#
+# ⚠️ WARNING: INTERNAL MODULE - DO NOT USE DIRECTLY
+# ⚠️ Applications should use domain databases (BugDatabase, TestDatabase, etc.)
+# ⚠️ Direct use of atomic operations bypasses type safety and validation
+#
+# Provides thread-safe file operations using file-based locking.
+#
+# INTERNAL USE ONLY:
+#   This module is used by SdnDatabase.save() and domain databases.
+#   Applications should NOT import from lib.database.atomic directly.
+#
+# CORRECT USAGE (from application code):
+#   use std.database.bug (create_bug_database)  // ✅ Use domain database
+#
+# INCORRECT USAGE (from application code):
+#   use std.database.atomic (atomic_write)      // ❌ Internal API
+
+# Host access goes through the SOSIX fs facade (no direct rt_* here).
+use std.io_runtime.{file_rename}
+use std.nogc_sync_mut.sosix.fs_v1.{file_create_excl, file_sync, file_write_text, file_publish_noreplace_raw, secure_temp_dir_raw}
+export use std.nogc_sync_mut.sosix.fs_v1.{file_exists, file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes, secure_temp_dir, file_lock, file_unlock, file_modified_time}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.path.{dirname}
+use std.io_runtime.{getpid}
+use std.io_runtime.{time_now_unix_micros}
+use std.io_runtime.{thread_sleep}
+use std.io_runtime.{process_is_running}
+use std.io_runtime.{dir_exists}
+# Canonical text read: std.io_runtime's single blessed `pub fn file_read`; absent
+# or unreadable still yields "" for this module's callers. Not redefined here
+# (doc/08_tracking/bug/file_read_has_23_definitions_with_two_return_types_2026-08-16.md).
+use std.io_runtime.{file_read, file_append_text, file_size_signed, file_read_text_at_nullable, file_read_bytes_at}
+fn file_write(path: text, content: text) -> bool:
+    file_write_text(path, content)
+
+fn get_timestamp() -> i64:
+    time_now_unix_micros()
+
+# Local millisecond facade over canonical thread_sleep.
+fn sleep_ms(ms: i64):
+    thread_sleep(ms)
+
+# Exports
+
+# ============================================================================
+# Process Utilities
+# ============================================================================
+
+# Check if a process is alive (cross-platform)
+fn is_process_alive(pid: i64) -> bool:
+    if pid <= 0:
+        return false
+
+    process_is_running(pid)
+
+# ============================================================================
+# FileLock - File-based locking mechanism
+# ============================================================================
+
+class FileLock:
+    path: text              # Path to file being locked
+    lock_path: text         # Path to lock file
+    acquired: bool          # Whether lock is held
+
+    # Create lock for file
+    static fn for_file(path: text) -> FileLock:
+        FileLock(
+            path: path,
+            lock_path: path + ".lock",
+            acquired: false
+        )
+
+    # Acquire lock (blocks until available)
+    me acquire() -> bool:
+        # Try to acquire with infinite timeout
+        self.try_acquire(300000)  # 5 minutes max
+
+    # Try to acquire lock with timeout
+    me try_acquire(timeout_ms: i64) -> bool:
+        if self.acquired:
+            return true
+
+        val start_time = get_timestamp()
+        val timeout_us = timeout_ms * 1000
+
+        # Polling loop
+        while true:
+            # Try to create lock file
+            if self.try_create_lock():
+                self.acquired = true
+                return true
+
+            # Fail fast when the lock file's parent directory does not exist:
+            # create_lock_file cannot ever succeed there, and polling until
+            # the timeout (or forever, for the no-timeout acquire) turns a
+            # missing-directory publisher bug into a hang. Measured 2026-11-12:
+            # scv structural publish into a missing .scv/objects/syntax dir
+            # hung the spec child for its full budget.
+            if not dir_exists(dirname(self.lock_path)):
+                return false
+
+            # Check timeout
+            val elapsed = get_timestamp() - start_time
+            if elapsed > timeout_us:
+                return false
+
+            # Sleep 10ms before retry
+            sleep_ms(10)
+
+        false
+
+    # Try to create lock file (atomic via O_EXCL). A lock that exists is only
+    # ever removed by break_stale(), under the kernel .break lock.
+    me try_create_lock() -> bool:
+        if self.create_lock_file():
+            return true
+        val judged = file_read(self.lock_path)
+        if not self.is_stale_content(judged):
+            return false
+        # The break outcome IS the acquire outcome: break_stale recreates the
+        # lock under the .break kernel lock, so returning anything else drops
+        # a successful acquisition and sends the caller back into the poll.
+        self.break_stale(judged)
+
+    fn create_lock_file() -> bool:
+        val pid = getpid()
+        val lock_content = "{pid}\n{get_timestamp()}"
+        file_create_excl(self.lock_path, lock_content)
+
+    # Break a lock previously judged stale (`judged` is the content that was
+    # seen). Breakers are serialized by a kernel lock; under it the lock is
+    # re-read and deleted ONLY if it is still byte-identical to `judged` and
+    # still stale, so a live lock created after the judgement is never removed.
+    me break_stale(judged: text) -> bool:
+        val handle = file_lock(self.lock_path + ".break", 5)
+        if handle < 0:
+            return false
+        var created = false
+        val current = file_read(self.lock_path)
+        if current == judged and self.is_stale_content(current):
+            file_delete(self.lock_path)
+            created = self.create_lock_file()
+        elif not file_exists(self.lock_path):
+            created = self.create_lock_file()
+        file_unlock(handle)
+        created
+
+    # Stale means: complete content ("<pid>\n<timestamp>") whose pid is dead.
+    # Empty or partial content is a lock still being written, and a live pid
+    # is never stale regardless of age. A never-completed lock file (crash
+    # between create and write) is stale only after a 10 s mtime grace.
+    fn is_stale_content(content: text) -> bool:
+        val lines: [text] = content.split("\n")
+        if lines.len() < 2 or lines[1].trim() == "":
+            return self.is_incomplete_lock_abandoned()
+        val pid = lines[0].trim().to_int() ?? 0
+        if pid <= 0:
+            return false
+        not is_process_alive(pid)
+
+    fn is_incomplete_lock_abandoned() -> bool:
+        val mtime = file_modified_time(self.lock_path)
+        if mtime <= 0:
+            return false
+        val now_secs = get_timestamp() / 1000000
+        now_secs - mtime > 10
+
+    # Release lock: only if the lock file still names our own pid.
+    me release():
+        if not self.acquired:
+            return
+
+        if file_exists(self.lock_path):
+            val lines: [text] = file_read(self.lock_path).split("\n")
+            val owner = lines[0].trim().to_int() ?? 0
+            if owner == getpid():
+                file_delete(self.lock_path)
+
+        self.acquired = false
+
+# ============================================================================
+# Atomic File Operations
+# ============================================================================
+
+# Read file with lock
+fn atomic_read(path: text) -> text?:
+    # Fast path: if file doesn't exist, no need to acquire lock
+    if not file_exists(path):
+        return None
+
+    var lock = FileLock.for_file(path)
+    if not lock.acquire():
+        return None
+
+    val content = if file_exists(path):
+        Some(file_read(path))
+    else:
+        nil
+
+    lock.release()
+    content
+
+fn atomic_temp_path(path: text) -> text:
+    if path == "/SERVER.DB":
+        return "/SERVER.TMP"
+    path + ".tmp"
+
+# Write file atomically
+fn atomic_write(path: text, content: text) -> bool:
+    var lock = FileLock.for_file(path)
+    if not lock.acquire():
+        return false
+
+    # Write to temp file first
+    val temp_path = atomic_temp_path(path)
+    if not file_write(temp_path, content):
+        lock.release()
+        return false
+
+    # Flush to durable storage before rename (crash safety)
+    if not file_sync(temp_path):
+        lock.release()
+        return false
+
+    # Rename temp to actual (atomic on Unix)
+    val success = file_rename(temp_path, path)
+
+    lock.release()
+    success
+
+# Create a database only when the destination is absent. The stage directory
+# lives beside the destination so publication stays on one filesystem, and
+# publish_noreplace treats every existing directory entry (including a
+# dangling symlink) as occupied. A failed stage is cleaned only from the
+# private directory this call created.
+fn atomic_write_exclusive(path: text, content: text) -> bool:
+    if path == "" or content == "":
+        return false
+    val separator = path.rfind("/")
+    val parent = if separator < 0: "." else if separator == 0: "/" else: path[0:separator]
+    val stage_dir = secure_temp_dir_raw(parent, ".sdn-create")
+    if stage_dir.len() <= 0:
+        return false
+    val staged_path = stage_dir + "/database.sdn"
+    if not file_create_excl(staged_path, content):
+        # A provider may have created the private stage file before a partial
+        # write failed. Remove only this attempt's stage entry.
+        file_delete(staged_path)
+        dir_remove(stage_dir, false)
+        return false
+    if not file_sync(staged_path):
+        file_delete(staged_path)
+        dir_remove(stage_dir, false)
+        return false
+    val status = file_publish_noreplace_raw(staged_path, path)
+    # Native and interpreter no-replace providers consume the stage on success;
+    # also remove it here in case a provider reports success with a hard-link
+    # fallback whose source unlink failed.
+    file_delete(staged_path)
+    dir_remove(stage_dir, false)
+    status == 1
+
+# Byte-exact replacement for arbitrary user destinations. The secure-temp
+# owner exclusively creates a private directory on the destination filesystem;
+# only our exclusively-created payload is written, synced, renamed or removed.
+# Never borrow destination.tmp or destination.lock: those may be user files.
+# Whole-payload replacement needs no shared read/modify lock. Concurrent writers
+# retain ordinary atomic-replace semantics. This does not claim directory fsync.
+fn atomic_write_bytes(path: text, content: [u8]) -> bool:
+    val parent = dirname(path)
+    val staging = match secure_temp_dir(parent, ".simple-atomic-bytes-"):
+        Ok(directory): directory
+        Err(error): return false
+    val temp_path = "{staging}/payload"
+    if not file_create_excl(temp_path, ""):
+        dir_remove(staging, false)
+        return false
+    if not file_write_bytes(temp_path, content):
+        file_delete(temp_path)
+        dir_remove(staging, false)
+        return false
+    if not file_sync(temp_path):
+        file_delete(temp_path)
+        dir_remove(staging, false)
+        return false
+    val success = file_rename(temp_path, path)
+    if not success:
+        file_delete(temp_path)
+    dir_remove(staging, false)
+    success
+
+# Write multiple files atomically: acquire all locks, write via temp, rename all, release all.
+# Locks are acquired in sorted path order to prevent deadlocks.
+# Returns false if any lock or write fails; already-acquired locks are released.
+fn atomic_write_batch(paths: [text], contents: [text]) -> bool:
+    if paths.len() != contents.len():
+        return false
+    if paths.len() == 0:
+        return true
+
+    # Sort indices by path for consistent lock ordering
+    var sorted_indices: [i64] = []
+    var i: i64 = 0
+    while i < paths.len():
+        sorted_indices.push(i)
+        i = i + 1
+    # Insertion sort by path string
+    var si = 1
+    while si < sorted_indices.len():
+        val key = sorted_indices[si]
+        var sj = si - 1
+        while sj >= 0 and paths[sorted_indices[sj]] > paths[key]:
+            sorted_indices[sj + 1] = sorted_indices[sj]
+            sj = sj - 1
+        sorted_indices[sj + 1] = key
+        si = si + 1
+
+    # Acquire all locks in sorted order
+    var locks: [FileLock] = []
+    var acquired_count: i64 = 0
+    for idx in sorted_indices:
+        var lock = FileLock.for_file(paths[idx])
+        if not lock.acquire():
+            # Release already-acquired locks
+            var ri: i64 = 0
+            while ri < acquired_count:
+                locks[ri].release()
+                ri = ri + 1
+            return false
+        locks.push(lock)
+        acquired_count = acquired_count + 1
+
+    # Write all temp files
+    var wrote: i64 = 0
+    for idx in sorted_indices:
+        val temp_path = atomic_temp_path(paths[idx])
+        if not file_write(temp_path, contents[idx]):
+            # Release all locks
+            var ri: i64 = 0
+            while ri < locks.len():
+                locks[ri].release()
+                ri = ri + 1
+            return false
+        wrote = wrote + 1
+
+    # Flush all temp files to durable storage before rename (crash safety)
+    for idx in sorted_indices:
+        val temp_path = atomic_temp_path(paths[idx])
+        if not file_sync(temp_path):
+            var ri: i64 = 0
+            while ri < locks.len():
+                locks[ri].release()
+                ri = ri + 1
+            return false
+
+    # Rename all temp files to final paths
+    var renamed: i64 = 0
+    var all_ok = true
+    for idx in sorted_indices:
+        val temp_path = atomic_temp_path(paths[idx])
+        if not file_rename(temp_path, paths[idx]):
+            all_ok = false
+        renamed = renamed + 1
+
+    # Release all locks
+    var ri: i64 = 0
+    while ri < locks.len():
+        locks[ri].release()
+        ri = ri + 1
+
+    all_ok
+
+# Append to file atomically
+fn atomic_append(path: text, content: text) -> bool:
+    var lock = FileLock.for_file(path)
+    if not lock.acquire():
+        return false
+
+    # Read existing content
+    val existing = if file_exists(path):
+        file_read(path)
+    else:
+        ""
+
+    # Append new content
+    val new_content = existing + content
+
+    # Write via temp file
+    val temp_path = atomic_temp_path(path)
+    if not file_write(temp_path, new_content):
+        lock.release()
+        return false
+
+    # Flush to durable storage before rename (crash safety)
+    if not file_sync(temp_path):
+        lock.release()
+        return false
+
+    # Rename temp to actual
+    val success = file_rename(temp_path, path)
+
+    lock.release()
+    success
+
+# Append a framed suffix and create its header under the SAME file lease.
+# Existing empty/unreadable or differently framed files fail closed. This is
+# internal database plumbing; domain writers continue to use their WAL owner.
+fn atomic_append_framed(path: text, content: text, header: text) -> bool:
+    if header == "":
+        return false
+    var lock = FileLock.for_file(path)
+    if not lock.acquire():
+        return false
+    val sz = file_size_signed(path)
+    if sz < 0:
+        if file_exists(path):
+            lock.release()
+            return false
+        val temp_path = atomic_temp_path(path)
+        if not file_write(temp_path, header + content):
+            lock.release()
+            return false
+        if not file_sync(temp_path):
+            lock.release()
+            return false
+        val success = file_rename(temp_path, path)
+        lock.release()
+        return success
+    val hlen = header.byte_len()
+    if sz < hlen or sz < 1:
+        lock.release()
+        return false
+    if sz <= 4096:
+        val existing = file_read(path)
+        if not existing.starts_with(header) or not existing.ends_with("\n"):
+            lock.release()
+            return false
+    else:
+        val head_read = file_read_text_at_nullable(path, 0, hlen)
+        if head_read.is_none() or head_read.unwrap() != header:
+            lock.release()
+            return false
+        val tail_bytes = file_read_bytes_at(path, sz - 1, 1)
+        if tail_bytes.is_none() or tail_bytes.unwrap().len() != 1 or tail_bytes.unwrap()[0] != 10u8:
+            lock.release()
+            return false
+    if content == "":
+        lock.release()
+        return true
+    if not file_append_text(path, content):
+        lock.release()
+        return false
+    val ok = file_sync(path)
+    lock.release()
+    ok

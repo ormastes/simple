@@ -1,0 +1,47 @@
+#!/bin/sh
+# A second guard cannot inherit a manual exemption by reusing its basename.
+set -eu
+checker=$(git rev-parse --show-toplevel)/scripts/check/check-guard-wiring.shs
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+(
+    cd "$fixture"
+    git init -q
+    mkdir -p scripts/check scripts/audit .github/workflows
+    printf '# empty\n' >scripts/check/guard_wiring_unwired_baseline.txt
+    printf 'run: sh scripts/check/entry.shs\n' >.github/workflows/fixture.yml
+    printf '#!/bin/sh\n' >scripts/check/entry.shs
+    # Stay above the production minimum without relaxing its threshold.
+    i=0
+    while [ "$i" -lt 300 ]; do
+        printf '#!/bin/sh\n' >"scripts/check/fixture-$i.shs"
+        printf 'sh scripts/check/fixture-%s.shs\n' "$i" >>scripts/check/entry.shs
+        i=$((i + 1))
+    done
+    printf 'manual.shs  needs local hardware\n' >scripts/check/guard_wiring_optout.txt
+    printf '#!/bin/sh\n' >scripts/check/manual.shs
+    printf '#!/bin/sh\nexit 1\n' >scripts/audit/manual.shs
+    rc=0
+    GUARD_WIRING_SELFTEST_CHILD=1 sh "$checker" >verdict 2>&1 || rc=$?
+    if [ "$rc" != 1 ] || ! grep -qx 'ambiguous_optout=manual.shs' verdict; then
+        tail -15 verdict >&2
+        exit 1
+    fi
+    rm scripts/audit/manual.shs
+    GUARD_WIRING_SELFTEST_CHILD=1 sh "$checker" >control 2>&1 || { tail -15 control >&2; exit 1; }
+
+    # The dot in a reached name must not match an exempt guard whose body
+    # would falsely make a third guard reachable.
+    echo 'sh scripts/check/a.b.shs' >>scripts/check/entry.shs
+    echo '#!/bin/sh' >scripts/check/a.b.shs
+    echo 'axb.shs  manual hardware suite' >>scripts/check/guard_wiring_optout.txt
+    echo 'sh scripts/check/hidden.shs' >scripts/check/axb.shs
+    echo '#!/bin/sh' >scripts/check/hidden.shs
+    rc=0
+    GUARD_WIRING_SELFTEST_CHILD=1 sh "$checker" >literal 2>&1 || rc=$?
+    if [ "$rc" != 1 ] || ! grep -qx 'unwired_guard=hidden.shs' literal; then
+        tail -15 literal >&2
+        exit 1
+    fi
+)
+echo 'PASS: guard exemptions require unique literal names'

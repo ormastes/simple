@@ -1,0 +1,190 @@
+# @req REQ-TRC-ENFORCE-001 REQ-TRC-ENFORCE-002 REQ-TRC-ENFORCE-003 REQ-TRC-ENFORCE-004
+# @cover src/lib/common/traceability/enforce/prefix_table_v1.spl
+# @cover src/lib/common/traceability/enforce/registry_index_v1.spl
+# @cover src/lib/common/traceability/enforce/cache_key_v1.spl
+# @cover src/lib/common/traceability/enforce/delta_eval_v1.spl
+"""
+# Carbon DOD Traceability Enforcement Kernel
+
+Verifies:
+- Unrelated `.spl` source edits take the zero-IO fast path (`docs_opened == 0`, `processes_spawned == 0`).
+- Ad-hoc duplicate documents and `doc/06_spec/*_spec.spl` fail with `TRACE-PATH` and repair destination.
+- Unsettled `PROV-*` IDs and tombstoned IDs fail at landing with `TRACE-ID`.
+- Deleting an artifact with incoming dependents fails with `TRACE-REF`.
+- Missing/corrupt registry index fails closed with exit code `2` (`incomplete`).
+- Worktree cache never satisfies staged or CI verification; incremental matches full audit.
+"""
+
+use std.spec.*
+use std.common.traceability.model.{TraceRelation}
+use std.common.traceability.model_v2.{
+    TraceArtifactKindV2, TraceLifecycleStageV2, TraceArtifactRecordV2,
+    TraceEdgeConfidenceV2, TraceRelationshipV2
+}
+use std.common.traceability.enforce_types_v1.{
+    TraceEnforceDeltaV1, TraceRenamedPathV1, TraceLegacyBaselineEntryV1
+}
+use std.common.traceability.enforce.prefix_table_v1.{trace_default_prefix_table_v1}
+use std.common.traceability.enforce.registry_index_v1.{
+    trace_registry_index_empty_v1, trace_registry_index_build_v1
+}
+use std.common.traceability.enforce.cache_key_v1.{
+    trace_enforce_cache_key_v1, trace_cache_valid_for_trust_v1
+}
+use std.common.traceability.enforce.delta_eval_v1.{
+    trace_enforce_eval_delta_v1, trace_enforce_audit_full_v1
+}
+
+fn _sample_index():
+    val a1 = TraceArtifactRecordV2(
+        stable_id: "ART-QUEUE-0001",
+        human_id: "REQ-QUEUE-0042",
+        kind: TraceArtifactKindV2.DesignDoc,
+        owner: "queue-ctrl-team",
+        stage: TraceLifecycleStageV2.DesignReady,
+        feature_keys: ["queue_ctrl"],
+        snapshot_id: "rev:1",
+        content_digest: "sha256:aaa",
+        path: "doc/05_design/queue_ctrl.md",
+        anchor: "#reset-idle",
+        aliases: [],
+        tombstone: false
+    )
+    val a2 = TraceArtifactRecordV2(
+        stable_id: "ART-QUEUE-0002",
+        human_id: "PROV-agt1-0001",
+        kind: TraceArtifactKindV2.Requirement,
+        owner: "queue-ctrl-team",
+        stage: TraceLifecycleStageV2.Draft,
+        feature_keys: ["queue_ctrl"],
+        snapshot_id: "rev:1",
+        content_digest: "sha256:bbb",
+        path: "doc/02_requirements/feature/queue_ctrl.md",
+        anchor: "#q2",
+        aliases: [],
+        tombstone: false
+    )
+    val rel = TraceRelationshipV2(
+        from_id: "S1",
+        to_id: "REQ-QUEUE-0042",
+        relation: TraceRelation.AcceptedBy,
+        confidence: TraceEdgeConfidenceV2.Declared,
+        extraction_rule_id: "spipe-decl",
+        source_path: "test/03_system/app/traceability/feature/traceability_enforcement_spec.spl",
+        source_span: "L10",
+        authority_id: "intent:queue_ctrl",
+        revision_id: "rev:1",
+        unresolved: false,
+        conflict_reason: ""
+    )
+    trace_registry_index_build_v1([a1, a2], [rel])
+
+describe "Carbon DOD delta enforcement":
+    it "skips doc scanning completely on unrelated source edits":
+        val table = trace_default_prefix_table_v1()
+        val idx = _sample_index()
+        val delta = TraceEnforceDeltaV1(
+            snapshot_id: "rev:2",
+            base_snapshot_id: "rev:1",
+            added_paths: [],
+            modified_paths: ["src/app/cli/main.spl", "src/lib/common/text.spl"],
+            deleted_paths: [],
+            renamed_pairs: [],
+            policy_or_schema_changed: false
+        )
+        val verdict = trace_enforce_eval_delta_v1(table, idx, [], delta, true)
+        expect(verdict.exit_code).to_equal(0)
+        expect(verdict.fast_path_skipped).to_be(true)
+        expect(verdict.docs_opened).to_equal(0)
+        expect(verdict.processes_spawned).to_equal(0)
+
+    it "rejects ad-hoc governed documents and doc/06_spec *_spec.spl files with TRACE-PATH":
+        val table = trace_default_prefix_table_v1()
+        val idx = _sample_index()
+        val delta = TraceEnforceDeltaV1(
+            snapshot_id: "rev:2",
+            base_snapshot_id: "rev:1",
+            added_paths: ["doc/05_design/reset_second.md", "doc/06_spec/03_system/bad_spec.spl"],
+            modified_paths: [],
+            deleted_paths: [],
+            renamed_pairs: [],
+            policy_or_schema_changed: false
+        )
+        val verdict = trace_enforce_eval_delta_v1(table, idx, [], delta, true)
+        expect(verdict.exit_code).to_equal(1)
+        expect(verdict.diagnostics.len()).to_equal(2)
+        expect(verdict.diagnostics[0].code).to_equal("TRACE-PATH")
+        expect(verdict.diagnostics[0].repair_target).to_contain("queue_ctrl.md")
+        expect(verdict.diagnostics[1].rule_id).to_equal("R-DOC06-NO-SPL")
+
+    it "rejects unsettled provisional IDs at landing and broken incoming refs on delete":
+        val table = trace_default_prefix_table_v1()
+        val idx = _sample_index()
+        val delta = TraceEnforceDeltaV1(
+            snapshot_id: "rev:2",
+            base_snapshot_id: "rev:1",
+            added_paths: [],
+            modified_paths: ["doc/02_requirements/feature/queue_ctrl.md"],
+            deleted_paths: ["doc/05_design/queue_ctrl.md"],
+            renamed_pairs: [],
+            policy_or_schema_changed: false
+        )
+        val verdict = trace_enforce_eval_delta_v1(table, idx, [], delta, true)
+        expect(verdict.exit_code).to_equal(1)
+        expect(verdict.diagnostics.len()).to_equal(2)
+        expect(verdict.diagnostics[0].code).to_equal("TRACE-ID")
+        expect(verdict.diagnostics[1].code).to_equal("TRACE-REF")
+
+    it "grandfathers exact legacy baseline entries while still failing new debt":
+        val table = trace_default_prefix_table_v1()
+        val idx = _sample_index()
+        val base_debt = [TraceLegacyBaselineEntryV1(
+            rule_id: "R-UNREGISTERED-DOC",
+            path: "doc/05_design/legacy_only.md",
+            record_id: "*",
+            violation_sha256: "sha256:000"
+        )]
+        val ok_delta = TraceEnforceDeltaV1(
+            snapshot_id: "rev:2", base_snapshot_id: "rev:1",
+            added_paths: ["doc/05_design/legacy_only.md"],
+            modified_paths: [], deleted_paths: [], renamed_pairs: [], policy_or_schema_changed: false
+        )
+        expect(trace_enforce_eval_delta_v1(table, idx, base_debt, ok_delta, false).exit_code).to_equal(0)
+
+        val new_debt = TraceEnforceDeltaV1(
+            snapshot_id: "rev:2", base_snapshot_id: "rev:1",
+            added_paths: ["doc/05_design/new_adhoc.md"],
+            modified_paths: [], deleted_paths: [], renamed_pairs: [], policy_or_schema_changed: false
+        )
+        expect(trace_enforce_eval_delta_v1(table, idx, base_debt, new_debt, false).exit_code).to_equal(1)
+
+    it "returns exit 2 when index is invalid and isolates worktree cache from CI":
+        val table = trace_default_prefix_table_v1()
+        val invalid = trace_registry_index_empty_v1(false)
+        val delta = TraceEnforceDeltaV1(
+            snapshot_id: "rev:2", base_snapshot_id: "rev:1",
+            added_paths: [], modified_paths: [], deleted_paths: [], renamed_pairs: [], policy_or_schema_changed: false
+        )
+        val v = trace_enforce_eval_delta_v1(table, invalid, [], delta, true)
+        expect(v.exit_code).to_equal(2)
+        expect(v.status).to_equal("incomplete")
+
+        expect(trace_cache_valid_for_trust_v1("worktree", "ci")).to_be(false)
+        expect(trace_cache_valid_for_trust_v1("worktree", "staged")).to_be(false)
+        expect(trace_cache_valid_for_trust_v1("git_commit", "git_commit")).to_be(true)
+        val k1 = trace_enforce_cache_key_v1("s1", "t1", "1", "1", "2", "1", ["b", "a"], ["y", "x"], "g0")
+        val k2 = trace_enforce_cache_key_v1("s1", "t1", "1", "1", "2", "1", ["a", "b"], ["x", "y"], "g0")
+        expect(k1.artifact_digests_sha256).to_equal(k2.artifact_digests_sha256)
+
+    it "matches full audit verdict on governed path sets":
+        val table = trace_default_prefix_table_v1()
+        val idx = _sample_index()
+        val delta = TraceEnforceDeltaV1(
+            snapshot_id: "rev:2", base_snapshot_id: "rev:1",
+            added_paths: ["doc/05_design/queue_ctrl.md", "doc/05_design/rogue.md"],
+            modified_paths: [], deleted_paths: [], renamed_pairs: [], policy_or_schema_changed: false
+        )
+        val inc = trace_enforce_eval_delta_v1(table, idx, [], delta, false)
+        val full = trace_enforce_audit_full_v1(table, idx, [], ["doc/05_design/queue_ctrl.md", "doc/05_design/rogue.md"], false)
+        expect(inc.exit_code).to_equal(full.exit_code)
+        expect(inc.diagnostics.len()).to_equal(full.diagnostics.len())

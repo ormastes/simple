@@ -1,0 +1,44 @@
+# @manual_section: Linux phase ladder telemetry and pre-starvation guardrails
+# @tag: unit, scripts, bootstrap, telemetry
+# @req phase_ladder_linux_phase2_stage1_sigsegv_hir_2026-11-26
+"""Verify the Linux phase-ladder deadline supervisor's periodic resource
+telemetry, pre-starvation exit-125 guardrails, and preflight memory/disk
+logging by executing the Python test suite and checking real script contracts."""
+
+use std.spec.{describe, it, step, expect}
+use std.io_runtime.{file_read, process_run}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.env_ops.{host_os}
+
+describe "Linux phase ladder resource telemetry and pre-starvation guardrails":
+    it "pins supervisor telemetry defaults, exit-125 guardrails, and CI preflight snapshot":
+        step("Read scripts/bootstrap/phase-ladder-linux-deadline.py and scripts/bootstrap/build-next-phase-ci.shs")
+        val supervisor = file_read("scripts/bootstrap/phase-ladder-linux-deadline.py")
+        val ci_builder = file_read("scripts/bootstrap/build-next-phase-ci.shs")
+        expect(supervisor).to_contain("DEFAULT_SAMPLE_INTERVAL_S = 10.0")
+        expect(supervisor).to_contain("DEFAULT_MIN_DISK_MIB = 1536")
+        expect(supervisor).to_contain("DEFAULT_MIN_AVAIL_MEM_SWAP_MIB = 512")
+        expect(supervisor).to_contain("PHASE_LADDER_MIN_DISK_MIB")
+        expect(supervisor).to_contain("PHASE_LADDER_MIN_AVAIL_MEM_SWAP_MIB")
+        expect(supervisor).to_contain("resource-starvation-guard")
+        expect(supervisor).to_contain("[phase-ladder-telemetry]")
+        expect(ci_builder).to_contain("[phase-ladder-preflight]")
+
+    it "passes the Python telemetry, starvation-guard, and Linux session cleanup suite":
+        step("Execute scripts/bootstrap/tests/phase-ladder-linux-deadline-test.py")
+        val python = if host_is_windows_host(): "python" else: "python3"
+        val (output, diagnostic, status) = process_run(
+            python,
+            ["-I", "scripts/bootstrap/tests/phase-ladder-linux-deadline-test.py"]
+        )
+        if status != 0:
+            print("python test failed status={status}\n{output}\n{diagnostic}")
+        expect(status).to_equal(0)
+        expect(output).to_contain("PASS: 5/5 portable resource telemetry & pre-starvation guardrail tests")
+        if host_os() == "linux":
+            expect(output).to_contain("[phase-ladder-telemetry]")
+            expect(output).to_contain("MemAvailable=")
+            expect(output).to_contain("SwapFree=")
+            expect(output).to_contain("disk_free_mib=")
+            expect(output).to_contain("tree_rss_kib=")
+            expect(output).to_contain("PASS: Linux ladder deadline, exit propagation, interruption and detached worker cleanup")

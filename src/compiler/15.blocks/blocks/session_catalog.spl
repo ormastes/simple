@@ -1,0 +1,636 @@
+# Slim Frontend Seam & Immutable Session Block Catalog (M1, FE-01..FE-05)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §3, §4, §10
+# Separates immutable session catalog resolution, explicit import-scoped alias binding,
+# bounded lexical brace/quote/escape/comment envelope capture, E0-E4 extension hooks,
+# and domain-reported dependency/signature summaries from global mutable BlockRegistry state.
+
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.common.extension_sdk.dsl_profile_catalog.{DslProfileDescriptor, dsl_profile_descriptors_v1, dsl_profile_by_id}
+use compiler.common.extension_sdk.domain_verification_v1.{
+    domain_verification_contract_v1, domain_verification_helper_abi_v2,
+    DomainVerificationSpecV1, DomainVerificationHelperV2,
+    DomainVerificationDiagnosticV1, VerificationBatchItemV2, VerificationBatchReportV2,
+    run_domain_verification_session_v2
+}
+use std.common.diagnostics.span.{Span}
+
+enum ExtensionLevel:
+    E0Library
+    E1Attribute
+    E2DomainClause
+    E3NestedRegion
+    E4ForeignSource
+
+impl ExtensionLevel:
+    fn name() -> text:
+        match self:
+            case ExtensionLevel.E0Library: "E0"
+            case ExtensionLevel.E1Attribute: "E1"
+            case ExtensionLevel.E2DomainClause: "E2"
+            case ExtensionLevel.E3NestedRegion: "E3"
+            case ExtensionLevel.E4ForeignSource: "E4"
+
+enum CaptureEnvelopeErrorKind:
+    MissingImport
+    AliasCollision
+    MalformedNesting
+    CaptureAmbiguity
+    UnregisteredNestedExtension
+    InvalidAlias
+    InvalidMetadata
+
+impl CaptureEnvelopeErrorKind:
+    fn name() -> text:
+        match self:
+            case CaptureEnvelopeErrorKind.MissingImport: "missing-import"
+            case CaptureEnvelopeErrorKind.AliasCollision: "alias-collision"
+            case CaptureEnvelopeErrorKind.MalformedNesting: "malformed-nesting"
+            case CaptureEnvelopeErrorKind.CaptureAmbiguity: "capture-ambiguity"
+            case CaptureEnvelopeErrorKind.UnregisteredNestedExtension: "unregistered-nested-extension"
+            case CaptureEnvelopeErrorKind.InvalidAlias: "invalid-alias"
+            case CaptureEnvelopeErrorKind.InvalidMetadata: "invalid-metadata"
+
+struct CaptureEnvelopeError:
+    kind: CaptureEnvelopeErrorKind
+    alias_name: text
+    line: i64
+    column: i64
+    message: text
+
+struct DomainSignatureSummary:
+    domain_id: text
+    exported_symbol: text
+    type_signature: text
+    is_pure: bool
+
+struct DomainDependencyEdge:
+    from_module: text
+    to_module: text
+    origin_kind: text
+    span_label: text
+
+struct DomainRegionSpec:
+    domain_id: text
+    version: text
+    abi_major: i64
+    allow_raw_escape: bool
+    supports_nested_extensions: bool
+
+struct ExtensionDialectSpec:
+    extension_id: text
+    parent_domain_id: text
+    version: text
+    level: ExtensionLevel
+    hook_name: text
+    grammar_digest: text
+    selects_provider: bool
+
+struct SessionCatalogEntry:
+    local_alias: text
+    domain_spec: DomainRegionSpec
+    source_module: text
+
+struct SessionBlockBinding:
+    alias_name: text
+    block_def: BlockDefinition
+
+struct CapturedRegionEnvelope:
+    alias_name: text
+    payload: text
+    source_module: text
+    line: i64
+    column: i64
+    is_raw_delimited: bool
+
+struct SessionBlockCatalog:
+    session_epoch: i64
+    builtin_keywords: [text]
+    imported_regions: [SessionCatalogEntry]
+    extension_dialects: [ExtensionDialectSpec]
+    block_bindings: [SessionBlockBinding]
+    frozen: bool
+    source_profiles: [DslProfileDescriptor] = []
+    verification_specs: [DomainVerificationSpecV1] = []
+    verification_helpers: [DomainVerificationHelperV2] = []
+
+fn _catalog_list_contains_text(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+impl SessionBlockCatalog:
+    static fn empty(session_epoch: i64) -> SessionBlockCatalog:
+        SessionBlockCatalog(
+            session_epoch: session_epoch,
+            builtin_keywords: [],
+            imported_regions: [],
+            extension_dialects: [],
+            block_bindings: [],
+            frozen: true,
+            source_profiles: [],
+            verification_specs: [],
+            verification_helpers: []
+        )
+
+    fn resolve_verification_spec(module_path: text, symbol_name: text, attachment_kind: text) -> DomainVerificationSpecV1?:
+        for spec in self.verification_specs:
+            if spec.attachment.matches_resolved(module_path, symbol_name, attachment_kind, false):
+                return Some(spec)
+        None
+
+    fn resolve_verification_helper(helper_id: text) -> DomainVerificationHelperV2?:
+        if helper_id == "":
+            return None
+        for helper in self.verification_helpers:
+            if helper.describe().helper_id == helper_id:
+                return Some(helper)
+        None
+
+    fn verify_resolved_attachment_v2(
+        module_path: text,
+        symbol_name: text,
+        attachment_kind: text,
+        items: [VerificationBatchItemV2]
+    ) -> Result<VerificationBatchReportV2, DomainVerificationDiagnosticV1>:
+        match self.resolve_verification_spec(module_path, symbol_name, attachment_kind):
+            case None:
+                Ok(VerificationBatchReportV2(
+                    helper_id: "none",
+                    admitted: true,
+                    checked_count: items.len(),
+                    matched_count: 0,
+                    diagnostics: []
+                ))
+            case Some(spec):
+                val helper_opt = self.resolve_verification_helper(spec.mandatory_helper_id)
+                run_domain_verification_session_v2(spec, helper_opt, self.session_epoch, items)
+
+    fn resolve_profile_by_id(profile_id: text) -> DslProfileDescriptor?:
+        for p in self.source_profiles:
+            if p.profile_id == profile_id:
+                return Some(p)
+        None
+
+    fn resolve_profile_for_extension(ext: text) -> DslProfileDescriptor?:
+        for p in self.source_profiles:
+            for e in p.file_extensions:
+                if e == ext:
+                    return Some(p)
+        None
+
+    fn resolve_profile_for_inline_alias(alias_name: text) -> DslProfileDescriptor?:
+        for p in self.source_profiles:
+            for a in p.inline_aliases:
+                if a == alias_name:
+                    return Some(p)
+        None
+
+    fn legacy_compatibility_profiles() -> [DslProfileDescriptor]:
+        var out: [DslProfileDescriptor] = []
+        for p in self.source_profiles:
+            if p.is_legacy_compat:
+                out.push(p)
+        out
+
+    fn has_active_domains() -> bool:
+        # Domain-free compilation (FE-03): when no domain regions or extensions
+        # are imported for a unit, zero domain side-tables or providers load.
+        not self.imported_regions.is_empty() or not self.extension_dialects.is_empty()
+
+    fn is_block_keyword(kind: text) -> bool:
+        for kw in self.builtin_keywords:
+            if kw == kind:
+                return true
+        for entry in self.imported_regions:
+            if entry.local_alias == kind:
+                return true
+        for binding in self.block_bindings:
+            if binding.alias_name == kind:
+                return true
+        false
+
+    fn lookup_block(kind: text) -> BlockDefinition?:
+        for binding in self.block_bindings:
+            if binding.alias_name == kind:
+                return Some(binding.block_def)
+        None
+
+    fn all_block_keywords() -> [text]:
+        var keywords: [text] = []
+        for kw in self.builtin_keywords:
+            if not _catalog_list_contains_text(keywords, kw):
+                keywords.push(kw)
+        for entry in self.imported_regions:
+            if not _catalog_list_contains_text(keywords, entry.local_alias):
+                keywords.push(entry.local_alias)
+        for binding in self.block_bindings:
+            if not _catalog_list_contains_text(keywords, binding.alias_name):
+                keywords.push(binding.alias_name)
+        keywords
+
+    fn resolve_region_alias(alias_name: text) -> Result<SessionCatalogEntry, CaptureEnvelopeError>:
+        for entry in self.imported_regions:
+            if entry.local_alias == alias_name:
+                return Ok(entry)
+        Err(CaptureEnvelopeError(
+            kind: CaptureEnvelopeErrorKind.MissingImport,
+            alias_name: alias_name,
+            line: 0,
+            column: 0,
+            message: "region alias '" + alias_name + "' is not bound by an explicit import in this scope"
+        ))
+
+    fn resolve_nested_extension(parent_domain_id: text, hook_alias: text) -> Result<ExtensionDialectSpec, CaptureEnvelopeError>:
+        for ext in self.extension_dialects:
+            if ext.parent_domain_id == parent_domain_id and ext.hook_name == hook_alias:
+                return Ok(ext)
+        Err(CaptureEnvelopeError(
+            kind: CaptureEnvelopeErrorKind.UnregisteredNestedExtension,
+            alias_name: hook_alias,
+            line: 0,
+            column: 0,
+            message: "nested extension '" + hook_alias + "' is not registered under domain '" + parent_domain_id + "'"
+        ))
+
+    fn cache_key_for_region(alias_name: text, payload_hash: text) -> text:
+        match self.resolve_region_alias(alias_name):
+            case Ok(entry):
+                var ext_digests = ""
+                for ext in self.extension_dialects:
+                    if ext.parent_domain_id == entry.domain_spec.domain_id:
+                        ext_digests = ext_digests + "|" + ext.extension_id + "@" + ext.version + "#" + ext.grammar_digest
+                entry.domain_spec.domain_id + "@" + entry.domain_spec.version + ":" + payload_hash + ext_digests
+            case Err(_):
+                "unbound:" + alias_name + ":" + payload_hash
+
+struct SessionCatalogBuilder:
+    session_epoch: i64
+    builtin_keywords: [text]
+    imported_regions: [SessionCatalogEntry]
+    extension_dialects: [ExtensionDialectSpec]
+    block_bindings: [SessionBlockBinding]
+    errors: [CaptureEnvelopeError]
+    source_profiles: [DslProfileDescriptor] = []
+    verification_specs: [DomainVerificationSpecV1] = []
+    verification_helpers: [DomainVerificationHelperV2] = []
+
+impl SessionCatalogBuilder:
+    static fn new(session_epoch: i64) -> SessionCatalogBuilder:
+        SessionCatalogBuilder(
+            session_epoch: session_epoch,
+            builtin_keywords: [],
+            imported_regions: [],
+            extension_dialects: [],
+            block_bindings: [],
+            errors: [],
+            source_profiles: [],
+            verification_specs: [],
+            verification_helpers: []
+        )
+
+    static fn from_catalog(base: SessionBlockCatalog, session_epoch: i64) -> SessionCatalogBuilder:
+        """Start an independent session builder seeded from an immutable base catalog."""
+        # Rebuild element by element: array-field aliasing differs by engine
+        # (bug struct_param_scalar_fields_detach_array_fields_alias_2026-09-03),
+        # so a push on this builder must never reach the base or a sibling.
+        var keywords: [text] = []
+        for k in base.builtin_keywords:
+            keywords.push(k)
+        var regions: [SessionCatalogEntry] = []
+        for r in base.imported_regions:
+            regions.push(r)
+        var dialects: [ExtensionDialectSpec] = []
+        for d in base.extension_dialects:
+            dialects.push(d)
+        var bindings: [SessionBlockBinding] = []
+        for b in base.block_bindings:
+            bindings.push(b)
+        var profiles: [DslProfileDescriptor] = []
+        for p in base.source_profiles:
+            profiles.push(p)
+        var vspecs: [DomainVerificationSpecV1] = []
+        for vs in base.verification_specs:
+            vspecs.push(vs)
+        var vhelpers: [DomainVerificationHelperV2] = []
+        for vh in base.verification_helpers:
+            vhelpers.push(vh)
+        SessionCatalogBuilder(
+            session_epoch: session_epoch,
+            builtin_keywords: keywords,
+            imported_regions: regions,
+            extension_dialects: dialects,
+            block_bindings: bindings,
+            errors: [],
+            source_profiles: profiles,
+            verification_specs: vspecs,
+            verification_helpers: vhelpers
+        )
+
+    me register_verification_spec(spec: DomainVerificationSpecV1) -> bool:
+        if spec.contract_version != domain_verification_contract_v1():
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: spec.profile_id,
+                line: 0,
+                column: 0,
+                message: "unsupported verification contract '" + spec.contract_version + "'"
+            ))
+            return false
+        var known_profile = false
+        for p in self.source_profiles:
+            if p.profile_id == spec.profile_id:
+                known_profile = true
+        if not known_profile and dsl_profile_by_id(spec.profile_id).is_some():
+            known_profile = true
+        if not known_profile:
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: spec.profile_id,
+                line: 0,
+                column: 0,
+                message: "verification spec profile_id '" + spec.profile_id + "' is not declared in dsl_profile_catalog"
+            ))
+            return false
+        if spec.attachment.module_path == "" or spec.attachment.symbol_name == "":
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: spec.profile_id,
+                line: 0,
+                column: 0,
+                message: "verification attachment requires canonical module_path and symbol_name"
+            ))
+            return false
+        for existing in self.verification_specs:
+            if existing.profile_id == spec.profile_id and existing.attachment.canonical_id() == spec.attachment.canonical_id():
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: spec.attachment.symbol_name,
+                    line: 0,
+                    column: 0,
+                    message: "duplicate verification attachment '" + spec.attachment.canonical_id() + "'"
+                ))
+                return false
+        self.verification_specs.push(spec)
+        true
+
+    me register_verification_helper(helper: DomainVerificationHelperV2) -> bool:
+        val desc = helper.describe()
+        if desc.helper_id == "" or desc.abi_version != domain_verification_helper_abi_v2():
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: desc.helper_id,
+                line: 0,
+                column: 0,
+                message: "V2 verification helper requires non-empty helper_id and abi_version == 2"
+            ))
+            return false
+        for existing in self.verification_helpers:
+            if existing.describe().helper_id == desc.helper_id:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: desc.helper_id,
+                    line: 0,
+                    column: 0,
+                    message: "duplicate V2 verification helper '" + desc.helper_id + "'"
+                ))
+                return false
+        self.verification_helpers.push(helper)
+        true
+
+    me register_declared_profile(profile: DslProfileDescriptor) -> bool:
+        if profile.profile_id == "" or profile.owner_module == "":
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: profile.profile_id,
+                line: 0,
+                column: 0,
+                message: "declared DSL profile requires non-empty profile_id and owner_module"
+            ))
+            return false
+        for existing in self.source_profiles:
+            if existing.profile_id == profile.profile_id:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: profile.profile_id,
+                    line: 0,
+                    column: 0,
+                    message: "duplicate declared DSL profile_id '" + profile.profile_id + "'"
+                ))
+                return false
+        self.source_profiles.push(profile)
+        true
+
+    me register_builtin_keyword(keyword: text):
+        for existing in self.builtin_keywords:
+            if existing == keyword:
+                return
+        self.builtin_keywords.push(keyword)
+
+    me register_builtin_block(block_def: BlockDefinition):
+        val kind = block_def.kind()
+        self.register_builtin_keyword(kind)
+        var updated: [SessionBlockBinding] = []
+        var replaced = false
+        for existing in self.block_bindings:
+            if existing.alias_name == kind:
+                updated.push(SessionBlockBinding(alias_name: kind, block_def: block_def))
+                replaced = true
+            else:
+                updated.push(existing)
+        if not replaced:
+            updated.push(SessionBlockBinding(alias_name: kind, block_def: block_def))
+        self.block_bindings = updated
+
+    me bind_imported_block(local_alias: text, spec: DomainRegionSpec, source_module: text, block_def: BlockDefinition) -> bool:
+        if not self.bind_imported_region(local_alias, spec, source_module):
+            return false
+        self.block_bindings.push(SessionBlockBinding(alias_name: local_alias, block_def: block_def))
+        true
+
+    me bind_imported_region(local_alias: text, spec: DomainRegionSpec, source_module: text) -> bool:
+        if not alias_spelling_is_valid(local_alias):
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidAlias,
+                alias_name: local_alias,
+                line: 0,
+                column: 0,
+                message: "region alias '" + local_alias + "' is not a valid identifier"
+            ))
+            return false
+        if spec.domain_id == "" or spec.version == "" or spec.abi_major < 1:
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: local_alias,
+                line: 0,
+                column: 0,
+                message: "domain metadata for '" + local_alias + "' needs a domain id, a version and abi_major >= 1"
+            ))
+            return false
+        for kw in self.builtin_keywords:
+            if kw == local_alias:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: local_alias,
+                    line: 0,
+                    column: 0,
+                    message: "region alias '" + local_alias + "' collides with built-in keyword"
+                ))
+                return false
+        for existing in self.imported_regions:
+            if existing.local_alias == local_alias:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: local_alias,
+                    line: 0,
+                    column: 0,
+                    message: "region alias '" + local_alias + "' is already bound to '" + existing.domain_spec.domain_id + "'"
+                ))
+                return false
+        self.imported_regions.push(SessionCatalogEntry(
+            local_alias: local_alias,
+            domain_spec: spec,
+            source_module: source_module
+        ))
+        true
+
+    me bind_extension_dialect(spec: ExtensionDialectSpec) -> bool:
+        if spec.selects_provider:
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.CaptureAmbiguity,
+                alias_name: spec.hook_name,
+                line: 0,
+                column: 0,
+                message: "extension dialect '" + spec.extension_id + "' may not implicitly select a backend provider"
+            ))
+            return false
+        for existing in self.extension_dialects:
+            if existing.parent_domain_id == spec.parent_domain_id and existing.hook_name == spec.hook_name:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: spec.hook_name,
+                    line: 0,
+                    column: 0,
+                    message: "extension hook '" + spec.hook_name + "' collides under domain '" + spec.parent_domain_id + "'"
+                ))
+                return false
+        self.extension_dialects.push(spec)
+        true
+
+    fn build() -> Result<SessionBlockCatalog, [CaptureEnvelopeError]>:
+        if not self.errors.is_empty():
+            return Err(self.errors)
+        Ok(SessionBlockCatalog(
+            session_epoch: self.session_epoch,
+            builtin_keywords: self.builtin_keywords,
+            imported_regions: self.imported_regions,
+            extension_dialects: self.extension_dialects,
+            block_bindings: self.block_bindings,
+            frozen: true,
+            source_profiles: self.source_profiles,
+            verification_specs: self.verification_specs,
+            verification_helpers: self.verification_helpers
+        ))
+
+@allow(primitive_api)  # session_epoch identifies the immutable catalog epoch
+pub fn default_declared_session_catalog(session_epoch: i64) -> SessionBlockCatalog:
+    """Build a frozen SessionBlockCatalog seeded with all declared inventoried DSL profiles."""
+    var builder = SessionCatalogBuilder.new(session_epoch)
+    for profile in dsl_profile_descriptors_v1():
+        val _ok = builder.register_declared_profile(profile)
+        for alias_name in profile.inline_aliases:
+            if profile.lexed_inline_expr or profile.is_module_domain:
+                builder.register_builtin_keyword(alias_name)
+    match builder.build():
+        case Ok(cat): cat
+        case Err(_): SessionBlockCatalog.empty(session_epoch)
+
+fn alias_spelling_is_valid(alias_name: text) -> bool:
+    """An alias is a non-empty identifier: [A-Za-z_][A-Za-z0-9_]*."""
+    val letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+    val digits = "0123456789"
+    val n = alias_name.len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val ch = alias_name.slice(i, i + 1)
+        val ok = letters.contains(ch) or (i > 0 and digits.contains(ch))
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn validate_capture_envelope(alias_name: text, payload: text, allow_raw_escape: bool) -> Result<CapturedRegionEnvelope, CaptureEnvelopeError>:
+    """Validate bounded lexical brace/quote/escape/comment balance for DomainRegion { payload }."""
+    var brace_depth: i64 = 1
+    var in_double_quote = false
+    var in_single_quote = false
+    var in_line_comment = false
+    var escaped = false
+    var i: i64 = 0
+    val n = payload.len()
+    while i < n:
+        val ch = payload.slice(i, i + 1)
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = false
+        elif escaped:
+            escaped = false
+        elif in_double_quote:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_double_quote = false
+        elif in_single_quote:
+            if ch == "\\":
+                escaped = true
+            elif ch == "'":
+                in_single_quote = false
+        else:
+            if ch == "#":
+                in_line_comment = true
+            elif ch == "\"":
+                in_double_quote = true
+            elif ch == "'":
+                in_single_quote = true
+            elif ch == "{":
+                brace_depth = brace_depth + 1
+            elif ch == "}":
+                brace_depth = brace_depth - 1
+                if brace_depth <= 0:
+                    return Err(CaptureEnvelopeError(
+                        kind: CaptureEnvelopeErrorKind.MalformedNesting,
+                        alias_name: alias_name,
+                        line: 1,
+                        column: i + 1,
+                        message: "unexpected closing '}' inside captured payload for '" + alias_name + "'"
+                    ))
+        i = i + 1
+
+    if in_double_quote or in_single_quote:
+        if not allow_raw_escape:
+            return Err(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.MalformedNesting,
+                alias_name: alias_name,
+                line: 1,
+                column: n,
+                message: "unterminated string literal in '" + alias_name + "' region payload"
+            ))
+    if brace_depth != 1:
+        return Err(CaptureEnvelopeError(
+            kind: CaptureEnvelopeErrorKind.MalformedNesting,
+            alias_name: alias_name,
+            line: 1,
+            column: n,
+            message: "unbalanced '{' in '" + alias_name + "' region payload"
+        ))
+    Ok(CapturedRegionEnvelope(
+        alias_name: alias_name,
+        payload: payload,
+        source_module: "",
+        line: 1,
+        column: 1,
+        is_raw_delimited: allow_raw_escape
+    ))

@@ -1,0 +1,12 @@
+# A7 per-recipient mail delivery state: scoped native receipt
+
+Production transition contract and [design](../../05_design/app/mail_server/delivery_state_v1.md) distinguish envelope replies, final SMTP DATA acceptance, temporary/permanent failures and uncertain outcome. A persisted submission boundary is required by the contract before the transport sends the final DATA terminator; the pure model does not itself persist or send anything.
+
+Actual native diagnostic at source `4635c023369aff1bc015c244d8f49a68adb9f19e`, entry `test/fixtures/mail_server/delivery_state/main.spl`. Production owner, SSpec, direct fixture and design bytes are identical in rebased tree `772bbdfc768` (release base `c2ddc1fcd77a58614b9a1b267fbfef42b9a3e176`).
+
+- Producer: admitted attempt-six Stage 2 SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`, not a qualified installed SDK.
+- `native-build --source src/app --source src/lib --entry test/fixtures/mail_server/delivery_state/main.spl --entry-closure --runtime-bundle core-c-bootstrap --threads 2`, then execute the artifact: build 0, run 0.
+- Binary SHA-256 `81ef729a242bb11f0a868d5c2fd8785ee1286a7116c8b3ba9c6c083f66d3a9f6`; build log `5de280c210fb4df67412ab37c08d5b56ac000c14ec79c2a229f0c7a9a80ca09d`; run log `c302b686ab87c46ffd96509dd9381d1ccee2c83617b1c48c3b988038206162f8`.
+- Executed controls: immutable delivery/payload identity, intermediate 250 rejection, temporary retry and due-time scheduling, increased generation/fencing, wrong worker/delivery, delayed envelope 250 and same-tick envelope 450 rejection, pre-boundary final response rejection, final 250 with phase and observation retained, separate permanent recipient outcome, pre-/post-boundary expiry, post-boundary lost response, stale/intermediate reply rejection and no automatic retry of uncertain/accepted states. Output `PASS mail delivery transition: recipient outcomes, retry, lease fencing, SMTP acceptance and uncertain recovery`.
+
+The earlier revision passed a narrower in-memory diagnostic but Astra identified missing response phase/time and wrong-worker coverage. The recorded final execution covers those changes. Neither run opens a network socket, delivers mail, persists a spool, qualifies SMTP/IMAP or proves durable CAS. Canonical SSpec execution with the installed runner, two independent clients/accounts, relay denial, durable spool recovery and mailbox identity restore remain open.

@@ -1,0 +1,299 @@
+# @cover src/lib/common/trace/observer_profile_v1.spl
+# @cover src/app/spy/main.spl
+# @cover src/lib/nogc_async_mut_noalloc/spy/bm_spy_emitter.spl
+# @cover src/lib/nogc_sync_mut/trace/bm_spy_drain_v1.spl
+# @req REQ-04 REQ-11 REQ-13
+
+"""
+# JIT and loader observation acceptance
+
+Read a recorded observer stream, preserve function identity and raw clock units,
+and distinguish complete calls from data that cannot support a precise span.
+The bounded emitter workflows use its real production ring and host drain.
+
+Evidence scope: encoded V1 records exercise the production codec, Spy report and
+V2 fold. The missing-file scenario calls the actual Spy CLI. The emitter
+scenarios exercise hosted library behavior; the drain allocates by design.
+They do not establish native hook execution, target no-allocation, interrupt
+safety, counter overhead, p95/RSS budgets or CPU/OS qualification. Those require
+separately retained target/runtime evidence. None is inferred from synthetic
+wire data, a source test count or the emitter's directory name.
+
+Each requirement has one happy, one edge and one error workflow. Expected
+counts and durations come from the explicit event timelines and fixed ring
+contract, never from another invocation of the owner under test.
+"""
+use std.spec.{describe, it, expect, step, fail}
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
+use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
+use std.common.trace.observer_profile_v1.{TraceProfileV2, TraceProfileLimitsV2,
+    trace_profile_start_v2, trace_profile_append_v2, trace_profile_snapshot_v2,
+    trace_profile_fold_v2, trace_profile_complete_v2, trace_profile_clock_unknown_v2,
+    trace_profile_function_v2}
+use app.spy.main.{spy_profile_report_v2, spy_profile_lines_v2}
+use std.spy.bm_spy_emitter.{bm_spy_init, bm_spy_emit, bm_spy_capacity,
+    bm_spy_count, bm_spy_lost_total, bm_spy_complete}
+use std.nogc_sync_mut.trace.bm_spy_drain_v1.{BmSpyDrainV1}
+use std.io_runtime.{file_exists, getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
+use test.helpers.jit_loader_acceptance_v1.{jit_loader_acceptance_run_v1}
+
+fn observation_edge_v1(kind: TraceEventKindV1, module_id: u64, generation: u64,
+    function_id: u32, sequence: u64, ticks: u64) -> TraceEventV1:
+    TraceEventV1(kind: kind, flags: 0, generation: generation, module_instance: module_id,
+        function_id: function_id, site_id: function_id, context_id: 1,
+        sequence: sequence, timestamp: ticks, span_token: 0,
+        payload0: 0, payload1: 0, payload2: 0)
+
+fn observation_encode_v1(events: [TraceEventV1]) -> [u8]:
+    var bytes: [u8] = []
+    for event in events:
+        for value in trace_event_encode_v1(event):
+            bytes.push(value)
+    bytes
+
+fn observation_limits_v1() -> TraceProfileLimitsV2:
+    TraceProfileLimitsV2(max_functions: 8, max_contexts: 2, max_depth: 8)
+
+fn observation_fold_v1(events: [TraceEventV1]) -> TraceProfileV2:
+    trace_profile_fold_v2(events, observation_limits_v1(), trace_profile_clock_unknown_v2())
+
+describe "REQ-04: shared observation through the production Spy surface":
+    it "should report exact module generation and function identities with raw clock units":
+        # @req REQ-04
+        step("Encode three completed calls whose numeric function ID is reused")
+        val bytes = observation_encode_v1([
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 7, 1, 10),
+            observation_edge_v1(TraceEventKindV1.Exit, 11, 1, 7, 2, 20),
+            observation_edge_v1(TraceEventKindV1.Entry, 22, 1, 7, 3, 30),
+            observation_edge_v1(TraceEventKindV1.Exit, 22, 1, 7, 4, 50),
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 2, 7, 5, 60),
+            observation_edge_v1(TraceEventKindV1.Exit, 11, 2, 7, 6, 90)])
+        expect(bytes.len()).to_equal(576)
+        step("Read the wire stream through the same production report used by Spy")
+        val report = spy_profile_report_v2(bytes)
+        val lines = spy_profile_lines_v2(report)
+        if lines.len() != 8:
+            fail("Expected three identity rows, clock/header lines and final diagnostics")
+            return
+        expect(lines[1]).to_equal("clock: unknown (raw ticks; no nanosecond conversion)")
+        expect(lines[3]).to_equal("11  1  7  1  1  10  10  1  0")
+        expect(lines[4]).to_equal("22  1  7  1  1  20  20  1  0")
+        expect(lines[5]).to_equal("11  2  7  1  1  30  30  1  0")
+        expect(lines[7]).to_equal("status: complete")
+        expect(report.profile.clock.domain).to_equal("")
+        expect(report.profile.clock.ticks_per_second).to_equal(0u64)
+
+    it "should retain loss sequence gaps and invalid identity as incomplete evidence":
+        # @req REQ-04
+        step("Record an interrupted call, a control-sequence gap and an invalid raw edge")
+        var loss = observation_edge_v1(TraceEventKindV1.Loss, 0, 1, 0, 2, 0)
+        loss.payload0 = 3
+        val bytes = observation_encode_v1([
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 7, 1, 10), loss,
+            observation_edge_v1(TraceEventKindV1.Exit, 11, 1, 7, 3, 20),
+            observation_edge_v1(TraceEventKindV1.Transition, 0, 1, 0, 4, 0),
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 7, 7, 30),
+            observation_edge_v1(TraceEventKindV1.Exit, 11, 1, 7, 8, 40),
+            observation_edge_v1(TraceEventKindV1.Entry, 0, 1, 7, 9, 45),
+            observation_edge_v1(TraceEventKindV1.Exit, 11, 1, 7, 10, 50)])
+        step("Keep only the later complete call's duration and disclose every damaged region")
+        val report = spy_profile_report_v2(bytes)
+        expect(report.profile.lost_events).to_equal(3u64)
+        expect(report.profile.open_entries).to_equal(1u64)
+        expect(report.profile.unmatched_exits).to_equal(2u64)
+        expect(report.profile.invalid_edges).to_equal(1u64)
+        expect(report.profile.discontinuities).to_be_greater_than(0u64)
+        match trace_profile_function_v2(report.profile, 11, 1, 7):
+            case Some(row):
+                expect(row.entries).to_equal(2u64)
+                expect(row.calls).to_equal(1u64)
+                expect(row.inclusive_ticks).to_equal(10u64)
+            case None:
+                fail("The valid observed function must remain visible after damaged input")
+                return
+        val lines = spy_profile_lines_v2(report)
+        expect(lines[lines.len() - 1]).to_start_with("status: incomplete")
+
+    it "should reject a missing trace through the real Spy command without printing a profile":
+        # @req REQ-04
+        step("Choose an absent trace path without creating or replacing a file")
+        val path = "test/fixtures/compiler/jit_loader_acceptance/observer/missing-{getpid()}-{time_now_micros()}.trace"
+        if file_exists(path):
+            fail("The missing-trace precondition unexpectedly names an existing file")
+            return
+        step("Run the actual Spy CLI and retain its failure status and diagnostic")
+        match jit_loader_acceptance_run_v1(["spy", "profile", path], "interpret", "0"):
+            case Err(reason):
+                fail("Spy CLI could not be exercised: {reason}")
+                return
+            case Ok(run):
+                expect(run.status).to_equal(1)
+                expect(run.stdout).to_contain("spy-error: trace file not found: {path}")
+                expect(run.stdout.contains("spy profile:")).to_equal(false)
+                expect(run.stdout.contains("observer-preinit accepted=")).to_equal(false)
+
+describe "REQ-11: bounded observation and fail-closed wire intake":
+    it "should consume successive chunks while keeping bounded function and context state":
+        # @req REQ-11
+        step("Start a bounded capture and observe an outer call entering its child")
+        var state = trace_profile_start_v2(
+            TraceProfileLimitsV2(max_functions: 2, max_contexts: 1, max_depth: 2),
+            trace_profile_clock_unknown_v2())
+        state = trace_profile_append_v2(state, [
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 1, 1, 10),
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 2, 2, 20)])
+        val pending = trace_profile_snapshot_v2(state)
+        expect(pending.open_entries).to_equal(2u64)
+        step("Append their exits and report elapsed ticks without retaining event history")
+        state = trace_profile_append_v2(state, [
+            observation_edge_v1(TraceEventKindV1.Exit, 11, 1, 2, 3, 30),
+            observation_edge_v1(TraceEventKindV1.Exit, 11, 1, 1, 4, 50)])
+        val complete = trace_profile_snapshot_v2(state)
+        expect(complete.events).to_equal(4u64)
+        expect(complete.functions.len()).to_equal(2)
+        expect(state.context_states.len()).to_equal(1)
+        expect(state.context_states[0].stack.len()).to_equal(0)
+        expect(complete.open_entries).to_equal(0u64)
+        expect(complete.capacity_drops).to_equal(0u64)
+        match trace_profile_function_v2(complete, 11, 1, 1):
+            case Some(row):
+                expect(row.calls).to_equal(1u64)
+                expect(row.inclusive_ticks).to_equal(40u64)
+                expect(row.exclusive_ticks).to_equal(30u64)
+                expect(row.incomplete_calls).to_equal(0u64)
+            case None:
+                fail("The completed outer call is absent from its exact identity")
+                return
+        expect(trace_profile_complete_v2(complete)).to_equal(true)
+
+    it "should disclose function context and depth capacity refusals while preserving valid work":
+        # @req REQ-11
+        step("Accept one complete call at the configured resource limits")
+        var state = trace_profile_start_v2(
+            TraceProfileLimitsV2(max_functions: 1, max_contexts: 1, max_depth: 1),
+            trace_profile_clock_unknown_v2())
+        state = trace_profile_append_v2(state, [
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 1, 1, 10),
+            observation_edge_v1(TraceEventKindV1.Exit, 11, 1, 1, 2, 20)])
+        step("Submit a second function, another context and an excessive recursive depth")
+        var another_context = observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 1, 1, 30)
+        another_context.context_id = 2
+        state = trace_profile_append_v2(state, [
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 2, 3, 25), another_context,
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 1, 4, 40),
+            observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 1, 5, 50),
+            observation_edge_v1(TraceEventKindV1.Exit, 11, 1, 1, 6, 60)])
+        val profile = trace_profile_snapshot_v2(state)
+        expect(profile.capacity_drops).to_equal(3u64)
+        expect(profile.functions.len()).to_equal(1)
+        expect(state.context_states.len()).to_equal(1)
+        expect(state.context_states[0].stack.len()).to_equal(0)
+        expect(profile.open_entries).to_equal(1u64)
+        expect(profile.unmatched_exits).to_equal(1u64)
+        expect(profile.functions[0].calls).to_equal(1u64)
+        expect(profile.functions[0].inclusive_ticks).to_equal(10u64)
+        expect(trace_profile_complete_v2(profile)).to_equal(false)
+
+    it "should disclose rejected records and a truncated tail instead of pairing across corruption":
+        # @req REQ-11
+        step("Place a malformed wire record between a call's entry and exit")
+        var invalid = trace_event_encode_v1(observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 7, 1, 10))
+        invalid[0] = 255u8
+        val bytes = trace_event_encode_v1(observation_edge_v1(TraceEventKindV1.Entry, 11, 1, 7, 1, 10)) +
+            invalid + trace_event_encode_v1(observation_edge_v1(TraceEventKindV1.Exit, 11, 1, 7, 2, 20)) +
+            [1u8, 2u8, 3u8]
+        step("Read the damaged recording through the production decoder and report")
+        val report = spy_profile_report_v2(bytes)
+        expect(report.rejected_records).to_equal(1u64)
+        expect(report.trailing_bytes).to_equal(3u64)
+        expect(report.profile.open_entries).to_equal(1u64)
+        expect(report.profile.unmatched_exits).to_equal(1u64)
+        expect(report.profile.discontinuities).to_equal(2u64)
+        match trace_profile_function_v2(report.profile, 11, 1, 7):
+            case Some(row):
+                expect(row.calls).to_equal(0u64)
+                expect(row.inclusive_ticks).to_equal(0u64)
+            case None:
+                fail("The observed entry must remain visible as incomplete evidence")
+                return
+        val lines = spy_profile_lines_v2(report)
+        expect(lines[lines.len() - 1]).to_start_with("status: incomplete")
+
+describe "REQ-13: constrained emitter behavior through its real hosted APIs":
+    it "should drain a bounded emitter call into the shared observer fold":
+        # @req REQ-13
+        step("Explicitly initialize the production ring and record one call")
+        bm_spy_init()
+        expect(bm_spy_emit(1, 7, 10)).to_equal(true)
+        expect(bm_spy_emit(2, 7, 30)).to_equal(true)
+        expect(bm_spy_count()).to_equal(2)
+        step("Drain through the production adapter and read the exact completed call")
+        var drain = BmSpyDrainV1(generation: 1, module_instance: 11, context_id: 1, next_sequence: 1)
+        match drain.drain():
+            case Err(reason):
+                fail("The production host drain refused valid emitter records: {reason}")
+                return
+            case Ok(events):
+                val report = spy_profile_report_v2(observation_encode_v1(events))
+                match trace_profile_function_v2(report.profile, 11, 1, 7):
+                    case Some(row):
+                        expect(row.entries).to_equal(1u64)
+                        expect(row.calls).to_equal(1u64)
+                        expect(row.inclusive_ticks).to_equal(20u64)
+                    case None:
+                        fail("The drained function is absent from the shared profile")
+                        return
+                expect(trace_profile_complete_v2(report.profile)).to_equal(true)
+        expect(bm_spy_count()).to_equal(0)
+        expect(bm_spy_lost_total()).to_equal(0)
+        expect(bm_spy_complete()).to_equal(true)
+
+    it "should retain a full ring prefix and disclose the dropped event at drain end":
+        # @req REQ-13
+        step("Fill the initialized fixed-capacity ring with known function IDs")
+        bm_spy_init()
+        val capacity = bm_spy_capacity()
+        expect(capacity).to_equal(256)
+        for index in 0..capacity:
+            if not bm_spy_emit(1, index + 1, index + 10):
+                fail("The bounded ring refused an event before reaching its stated capacity")
+                return
+        step("Attempt one additional event and preserve the buffered prefix")
+        expect(bm_spy_emit(1, 999, 999)).to_equal(false)
+        expect(bm_spy_count()).to_equal(256)
+        expect(bm_spy_lost_total()).to_equal(1)
+        var drain = BmSpyDrainV1(generation: 1, module_instance: 11, context_id: 1, next_sequence: 1)
+        match drain.drain():
+            case Err(reason):
+                fail("The production drain refused the bounded ring: {reason}")
+                return
+            case Ok(events):
+                if events.len() != 257:
+                    fail("Expected the retained 256-record prefix and one trailing Loss record")
+                    return
+                expect(events[0].function_id).to_equal(1u32)
+                expect(events[255].function_id).to_equal(256u32)
+                expect(events[256].kind).to_equal(TraceEventKindV1.Loss)
+                expect(events[256].payload0).to_equal(1u64)
+                expect(events[256].sequence).to_equal(257u64)
+        expect(bm_spy_count()).to_equal(0)
+        expect(bm_spy_complete()).to_equal(false)
+
+    it "should refuse uninitialized and unsupported emitter input without implicit setup":
+        # @req REQ-13
+        step("Start a fresh process that calls the production emitter before initialization")
+        match jit_loader_acceptance_run_v1([
+            "run", "test/fixtures/compiler/jit_loader_acceptance/observer/emitter_preinit.spl"], "interpret", "0"):
+            case Err(reason):
+                fail("The fresh emitter process could not be exercised: {reason}")
+                return
+            case Ok(run):
+                expect(run.status).to_equal(0)
+                expect(run.stdout).to_contain("observer-preinit accepted=false buffered=0 lost=1 complete=false")
+        step("Initialize the current ring and reject a kind reserved for no production edge")
+        bm_spy_init()
+        expect(bm_spy_emit(999, 7, 10)).to_equal(false)
+        expect(bm_spy_count()).to_equal(0)
+        expect(bm_spy_lost_total()).to_equal(0)
+        expect(bm_spy_complete()).to_equal(true)

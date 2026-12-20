@@ -1,0 +1,50 @@
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, secure_temp_dir}
+use test.helpers.simple_cli_spawn_fixture.{simple_cli_run}
+
+fn _run_run(args: [text]) -> (text, text, i64):
+    simple_cli_run(["src/app/run/main.spl"] + args, 120000)
+
+fn _run_run_temp_script() -> (text, text, i64):
+    val scope = match secure_temp_dir(get_temp_dir(), "run-delegate-script-"):
+        Ok(path): path.replace("\\", "/")
+        Err(reason): return ("", "error: script scope: " + reason, 125)
+    val script_path = scope + "/probe.spl"
+    if not file_create_exclusive(script_path, "print \"run-delegate-ok\"\n"):
+        val _removed = dir_remove_all(scope)
+        return ("", "error: script fixture creation failed", 125)
+    val (out, err, code) = simple_cli_run(["src/app/run/main.spl", script_path], 120000)
+    val _removed = dir_remove_all(scope)
+    (out, err, code)
+
+describe "run log mode CLI options":
+    # @manual scenario evidence
+    it "shows shared log options in help":
+        val (out, err, code) = _run_run(["--help"])
+        expect(code).to_equal(0)
+        expect(out).to_contain("Usage: simple run")
+        expect(out).to_contain("--log-mode")
+        expect(out).to_contain("--progress")
+
+    it "supports log-mode json for missing file output":
+        val (out, err, code) = _run_run(["--log-mode=json"])
+        expect(code).to_equal(1)
+        expect(out).to_contain("\"command\":\"run\"")
+        expect(out).to_contain("\"error\":\"no file specified\"")
+
+    it "supports dot progress for help output":
+        val (out, err, code) = _run_run(["--progress=dot", "--help"])
+        expect(code).to_equal(0)
+        expect(out).to_start_with(".")
+        expect(out).to_contain("Usage: simple run")
+
+    it "rejects invalid log mode":
+        val (out, err, code) = _run_run(["--log-mode=noisy"])
+        expect(code).to_equal(1)
+
+    it "delegates real file execution to the rust CLI":
+        val (out, err, code) = _run_run_temp_script()
+        expect(code).to_equal(0)
+        expect(out).to_contain("run-delegate-ok")

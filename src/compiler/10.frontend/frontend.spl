@@ -1,0 +1,521 @@
+use compiler.frontend.frontend_aop_owner.{frontend_aop_bind_module_owner}
+# Compiler Frontend Runner
+#
+# Shared frontend entrypoint for full Simple compiler modes:
+# outline (TreeSitter) -> block resolution -> full parse -> desugar.
+#
+# This keeps frontend orchestration centralized so compiler modes
+# (check/interpret/jit/aot) all consume exactly one parse pipeline.
+
+use compiler.frontend.parser_types.{ParserModule, DomainBlock}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module, parse_and_build_module_scoped, parse_and_build_module_in_borrowed_scope}
+use compiler.frontend.flat_ast_bridge.{build_module_from_flat_pool_blob, flat_pool_capture_arm, flat_pool_capture_take, flat_pool_capture_already_captured, flat_pool_capture_record}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_load, frontend_parse_cache_store}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_phase3_immutable_v1, frontend_parse_cache_last_verify_us}
+use compiler.frontend.frontend_shared_parse_cas_v1.{frontend_shared_parse_load_v1, frontend_shared_parse_store_v1}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_note_hit, frontend_parse_cache_note_miss}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_unit_conflicts, frontend_parse_cache_load_unit_conflicts}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_parser_warnings, frontend_parse_cache_load_parser_warnings}
+use compiler.frontend.core.parser_warning_report.{parser_warning_report_wants, parser_warning_report_file}
+use compiler.core.parser.{parser_warnings_get, par_had_error_get, par_had_error_mirror_get}
+use compiler.frontend.frontend_spab_cache_v1.{frontend_spab_enabled_v1, frontend_spab_load_v1, frontend_spab_store_v1,
+    frontend_spab_last_verify_us_v1, frontend_spab_last_build_us_v1, frontend_spab_last_store_refusal_reason_v1}
+use compiler.frontend.flat_ast_bridge.{flat_pool_capture_take_trace, flat_pool_capture_take_refs}
+use compiler.frontend.core.collection_feedback.{parser_collection_feedback_active}
+use compiler.frontend.desugar.desugar_async.{desugar_module}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.extension_sdk.dsl_profile_catalog.{dsl_match_domain_block_line, dsl_source_may_have_domain_block}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.env.{env_get}
+# @cfg/@when conditional-compilation preprocessor. Delegate to the real
+# implementation under a UNIQUE name: a local `preprocess_conditionals` that
+# collided with a same-name `use` import previously shadowed the real one,
+# leaving @cfg stripping inert (all arch variants survived → wrong-arch
+# dispatch, e.g. arm64 byte_len on x86_64). The unique `_pp_*` name cannot
+# collide, so the real stripping always runs.
+use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals}
+use compiler.core.unit_constraint.{unit_constraint_set_conflict_owner, unit_constraint_conflicts_for, unit_constraint_requeue_conflicts}
+use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals_target_receipted_v1, pp_declared_target}
+use compiler.frontend.frontend_target_cfg_receipt_v1.{
+    FrontendCfgDecisionReceiptV1, frontend_cfg_target_from_triple_v1,
+    frontend_cfg_decision_digest_v1, frontend_cfg_portable_parse_identity_v1}
+fn preprocess_conditionals(source: text) -> text:
+    _pp_preprocess_conditionals(source)
+use compiler.common.config.{Logger}
+use std.io_runtime.{env_get_opt, file_exists}
+use compiler.frontend.frontend_advisory_preprocess_port_v1.{
+    FrontendAdvisoryPreprocessPolicyV1,
+    FrontendAdvisoryPreprocessDispatchErrorV1,
+    frontend_advisory_preprocess_dispatch_checked_scoped_v1}
+use std.common.crypto.sha256.{sha256_text, sha256_text_native_or_empty}
+use compiler.frontend.frontend_parse_cache.{frontend_cache_note_native_digest_unavailable}
+use std.nogc_sync_mut.sffi.runtime.{xxh3_128_text}
+
+@unsafe(reason: "raw wall-clock timestamp ABI", capabilities: [ffi])
+extern fn rt_time_now_unix_micros() -> i64
+
+fn frontend_log_trace(log: Logger, message: text):
+    if log.level >= 20:
+        pass_dn
+
+var _frontend_phase_trace_state: i64 = -1
+
+@always_inline
+fn frontend_phase_trace_enabled() -> bool:
+    if _frontend_phase_trace_state < 0:
+        _frontend_phase_trace_state = if env_get_opt("SIMPLE_COMPILER_TRACE") == Some("1"): 1 else: 0
+    _frontend_phase_trace_state == 1
+
+# Cache-boundary attribution is deliberately independent from the broader
+# parse profile.  It is OFF unless explicitly requested, so normal compiler
+# output remains byte-for-byte silent.
+var _frontend_cache_boundary_profile_state: i64 = -1
+
+@always_inline
+fn frontend_cache_boundary_profile_enabled() -> bool:
+    if _frontend_cache_boundary_profile_state < 0:
+        # env_get_opt carries an optional text through the flattened frontend.
+        # Compare its normalized value, not an Option constructor: the latter
+        # did not match in the bootstrap interpreter even when the bridge's
+        # equivalent raw-env gate was enabled.
+        _frontend_cache_boundary_profile_state = if (env_get_opt("SIMPLE_FRONTEND_CACHE_BOUNDARY_PROFILE") ?? "") == "1": 1 else: 0
+    _frontend_cache_boundary_profile_state == 1
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in frontend_cache_boundary_profile_now", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn frontend_cache_boundary_profile_now() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_time_now_unix_micros()
+
+fn frontend_domain_kind_for_line(line: text) -> text:
+    val kind = dsl_match_domain_block_line(line)
+    if kind != "" and line.ends_with("}}"):
+        return kind
+    ""
+
+fn frontend_may_have_domain_block(source: text) -> bool:
+    dsl_source_may_have_domain_block(source)
+
+fn frontend_extract_domain_blocks(source: text) -> ([DomainBlock], text):
+    var blocks: [DomainBlock] = []
+    var lines: [text] = []
+    for raw_line in source.split("\n"):
+        val line = raw_line.trim()
+        val kind = frontend_domain_kind_for_line(line)
+        if kind != "":
+            val payload = line.substring(kind.byte_len() + 1, line.byte_len() - 1).trim()
+            blocks.push(DomainBlock(kind, payload, "module", Span.empty()))
+            lines.push("")
+        else:
+            lines.push(raw_line)
+    (blocks, lines.join("\n"))
+
+
+# Front-end cache boundary. A HIT restores the flat pools and runs the same
+# bridge, so what comes back is the identical ParserModule and everything after
+# this point -- domain blocks, async desugar, surfaces, HIR, type checking --
+# runs unchanged. See src/compiler/10.frontend/frontend_parse_cache.spl for why
+# that makes the cache sound with no dependency-invalidation prerequisite.
+#
+# A hit replays the cold parse's warnings into the run reporter. A file the
+# reporter wants whose entry recorded none (older entry, streaming store) is
+# treated as a miss, so a warm run prints what a cold one does. Files the
+# reporter ignores (stdlib, dependencies) keep every hit.
+fn frontend_parse_cache_replay_parser_warnings(key: text, file_path: text, identity_sha: text) -> bool:
+    if not parser_warning_report_wants(file_path):
+        return true
+    if val recorded = frontend_parse_cache_load_parser_warnings(key, identity_sha):
+        parser_warning_report_file(file_path, recorded)
+        return true
+    false
+
+# Every doubt is a MISS. A missing key (source not on disk), an absent entry, a
+# foreign scope, a torn blob: all fall through to a real parse.
+fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scope: bool,
+    advisory_cache_identity: text, borrowed_scope: bool,
+    shared_target_identity: text, private_source_key: text, raw_source_sha: text,
+    allow_cached_parse: bool = true) -> ParserModule:
+    # A profile-enriched initializer differs from a source-only flat AST.
+    # Keep ordinary parse-cache entries untouched until profile identity is
+    # included in that cache's key.
+    # Key the supplied source observation, not a second read of its path.
+    # Ordinary callers hash source; target-receipted callers validate it first.
+    # Source admission remains the driver owner, and missing files stay uncached.
+    val source_key = if allow_cached_parse and frontend_parse_cache_enabled() and
+            not parser_collection_feedback_active() and file_exists(file_path):
+        private_source_key
+    else:
+        ""
+    val key = if source_key != "" and advisory_cache_identity != "":
+        xxh3_128_text("frontend-advisory-cache-v1|" + source_key + "|" + advisory_cache_identity)
+    else:
+        source_key
+    # One native sha256 of the exact parse source, shared by the packed load,
+    # the line-cache identity and the packed store ("" => native digest unavailable).
+    val parse_source_sha = if key == "": "" else: sha256_text_native_or_empty(parse_source)
+    if key != "" and frontend_spab_enabled_v1():
+        # Packed .spab hit first (frontend_spab_cache_v1.spl); any doubt falls
+        # through to the line cache and then a real parse.
+        val spab_t0 = if frontend_cache_boundary_profile_enabled(): frontend_cache_boundary_profile_now() else: 0
+        val packed = frontend_spab_load_v1(key, parse_source, parse_source_sha, file_path)
+        if frontend_cache_boundary_profile_enabled():
+            val spab_t1 = frontend_cache_boundary_profile_now()
+            print("PARSECACHE\tload_ms={(spab_t1 - spab_t0) / 1000}\tverify_ms={frontend_spab_last_verify_us_v1() / 1000}\tbuild_ms={frontend_spab_last_build_us_v1() / 1000}\tformat=spab\thit={packed.is_some()}\tpath={file_path}")
+        if val packed_hit = packed:
+            if frontend_parse_cache_replay_parser_warnings(key, file_path, parse_source_sha):
+                frontend_parse_cache_note_hit()
+                unit_constraint_requeue_conflicts(file_path, frontend_parse_cache_load_unit_conflicts(key))
+                return packed_hit
+    if key != "":
+        val load_t0 = if frontend_cache_boundary_profile_enabled(): frontend_cache_boundary_profile_now() else: 0
+        # A-2: the xxh3 key is an index only; the line cache hit must also match
+        # the sha256 of the exact parse source (native digest unavailable => miss).
+        val fpc_identity = parse_source_sha
+        if fpc_identity == "":
+            frontend_cache_note_native_digest_unavailable()
+        val cached_blob = if fpc_identity == "": "" else: frontend_parse_cache_load(key, fpc_identity)
+        val load_t1 = if frontend_cache_boundary_profile_enabled(): frontend_cache_boundary_profile_now() else: 0
+        val cached_module = build_module_from_flat_pool_blob(
+            cached_blob, parse_source, file_path)
+        if frontend_cache_boundary_profile_enabled():
+            val build_t1 = frontend_cache_boundary_profile_now()
+            print("PARSECACHE\tload_ms={(load_t1 - load_t0) / 1000}\tverify_ms={frontend_parse_cache_last_verify_us() / 1000}\tbuild_ms={(build_t1 - load_t1) / 1000}\tformat=fpc\tbytes={cached_blob.len()}\tpath={file_path}")
+        if cached_module.is_some() and frontend_parse_cache_replay_parser_warnings(key, file_path, parse_source_sha):
+            val hit = cached_module.unwrap()
+            frontend_parse_cache_note_hit()
+            unit_constraint_requeue_conflicts(file_path, frontend_parse_cache_load_unit_conflicts(key))
+            if (env_get("SIMPLE_M4_WORK_RECEIPT") ?? "") == "1":
+                print "[M4 parse] module={file_path} work=0 imports={hit.imports.len()}"
+            return hit
+        # The shared store is consulted only after a private miss. Its
+        # target-receipted identity and bounded no-follow read are independent
+        # of the per-OS private cache scope.
+        val shared_blob = frontend_shared_parse_load_v1(raw_source_sha,
+            parse_source, shared_target_identity, file_path)
+        if shared_blob != "":
+            val shared_module = build_module_from_flat_pool_blob(
+                shared_blob, parse_source, file_path)
+            if shared_module.is_some() and frontend_parse_cache_replay_parser_warnings(key, file_path, parse_source_sha):
+                val _hydrated = if fpc_identity == "": false else: frontend_parse_cache_store_phase3_immutable_v1(
+                    key, shared_blob, fpc_identity)
+                frontend_parse_cache_note_hit()
+                unit_constraint_requeue_conflicts(file_path, frontend_parse_cache_load_unit_conflicts(key))
+                return shared_module.unwrap()
+        frontend_parse_cache_note_miss()
+        val _already_captured = flat_pool_capture_already_captured(file_path, key)
+        if not _already_captured:
+            flat_pool_capture_set_tag("frontend-miss")
+            flat_pool_capture_arm()
+        val queued_before = unit_constraint_conflicts_for(file_path).len()
+        val fresh = if borrowed_scope:
+            parse_and_build_module_in_borrowed_scope(parse_source, file_path)
+        else:
+            parse_and_build_module_scoped(parse_source, file_path, streaming_scope)
+        val queued_after = unit_constraint_conflicts_for(file_path)
+        # Streaming scope reclaims parse-time strings: no sidecar, so a later
+        # hit on a reported file re-parses (see frontend_parse_cache_replay_parser_warnings).
+        val _pwarn_stored = if streaming_scope: false else: frontend_parse_cache_store_parser_warnings(key, parse_source_sha, parser_warnings_get())
+        val _u006_stored = frontend_parse_cache_store_unit_conflicts(key,
+            queued_after[queued_before:queued_after.len()])
+        if (env_get("SIMPLE_M4_WORK_RECEIPT") ?? "") == "1":
+            print "[M4 parse] module={file_path} work=1 imports={fresh.imports.len()}"
+        val captured_blob = if _already_captured:
+            ""
+        else:
+            flat_pool_capture_take()
+        if not _already_captured:
+            flat_pool_capture_record(file_path, key)
+        val store_t0 = if frontend_cache_boundary_profile_enabled(): frontend_cache_boundary_profile_now() else: 0
+        # Packed .spab is the default store; the text .fpc entry is written only
+        # under SIMPLE_FRONTEND_SPAB=0 or when the packed store was refused.
+        # Under streaming_scope=true, module_assembly.spl promotes only
+        # _fab_captured_blob before ending its transient scope, leaving
+        # _fab_captured_trace/_refs reclaimed; skip .spab store there.
+        val spab_enabled = frontend_spab_enabled_v1()
+        val spab_stored = if spab_enabled and not streaming_scope and captured_blob != "":
+            frontend_spab_store_v1(key, file_path, captured_blob, flat_pool_capture_take_trace(),
+                flat_pool_capture_take_refs(), parse_source_sha)
+        else:
+            false
+        val stored = if spab_stored: true else: frontend_parse_cache_store(key, captured_blob, fpc_identity)
+        val _shared_stored = frontend_shared_parse_store_v1(raw_source_sha,
+            parse_source, shared_target_identity, file_path, captured_blob)
+        if frontend_cache_boundary_profile_enabled():
+            val store_t1 = frontend_cache_boundary_profile_now()
+            val spab_refusal = if not spab_enabled or spab_stored: ""
+                elif streaming_scope: "streaming-scope-unpromoted"
+                elif captured_blob == "": "empty-captured-blob"
+                else: frontend_spab_last_store_refusal_reason_v1()
+            print("PARSECACHE\tstore_ms={(store_t1 - store_t0) / 1000}\tbytes={captured_blob.len()}\tstored={stored}\tspab={spab_stored}\tspab_refusal={spab_refusal}\tpath={file_path}")
+        return fresh
+    val uncached = if borrowed_scope:
+        parse_and_build_module_in_borrowed_scope(parse_source, file_path)
+    else:
+        parse_and_build_module_scoped(parse_source, file_path, streaming_scope)
+    if (env_get("SIMPLE_M4_WORK_RECEIPT") ?? "") == "1":
+        print "[M4 parse] module={file_path} work=1 imports={uncached.imports.len()}"
+    uncached
+
+var _tldr_stub_cache_hits_v1: i64 = 0
+
+# reason: diagnostic cache-hit counter matching frontend_parse_cache_hits()
+@allow(primitive_api)
+pub fn tldr_stub_parse_cache_hits_v1() -> i64:
+    _tldr_stub_cache_hits_v1
+
+# Cached parser entrypoint for synthesized TLDR interface stubs. Uses a
+# dedicated "tldr-stub-v1|" key so stub parses never collide with source-file
+# entries, never replay source parser warnings, and never store error parses.
+# reason: raw stub text and module path matching parse_and_build_module()
+@allow(primitive_api)
+pub fn parse_tldr_stub_cached_v1(stub: text, module_path: text) -> ParserModule:
+    if not frontend_parse_cache_enabled() or parser_collection_feedback_active():
+        return parse_and_build_module(stub, module_path)
+    val stub_key = xxh3_128_text("tldr-stub-v1|" + module_path + "|" + stub)
+    val stub_sha = sha256_text_native_or_empty(stub)
+    if stub_key == "" or stub_sha == "":
+        return parse_and_build_module(stub, module_path)
+    if frontend_spab_enabled_v1():
+        val packed = frontend_spab_load_v1(stub_key, stub, stub_sha, module_path)
+        if val packed_hit = packed:
+            _tldr_stub_cache_hits_v1 = _tldr_stub_cache_hits_v1 + 1
+            return packed_hit
+    val cached_blob = frontend_parse_cache_load(stub_key, stub_sha)
+    val cached_module = build_module_from_flat_pool_blob(cached_blob, stub, module_path)
+    if cached_module.is_some():
+        _tldr_stub_cache_hits_v1 = _tldr_stub_cache_hits_v1 + 1
+        return cached_module.unwrap()
+    flat_pool_capture_set_tag("tldr-stub")
+    flat_pool_capture_arm()
+    val fresh = parse_and_build_module(stub, module_path)
+    val captured_blob = flat_pool_capture_take()
+    val captured_trace = flat_pool_capture_take_trace()
+    val captured_refs = flat_pool_capture_take_refs()
+    if fresh.name != "" and not par_had_error_get() and not par_had_error_mirror_get() and captured_blob != "":
+        val spab_stored = if frontend_spab_enabled_v1():
+            # Pass "" for file_path so synthetic stub entries are never recorded into
+            # coordinator source pack capture (_spab_captured_pack_seen_v1).
+            frontend_spab_store_v1(stub_key, "", captured_blob, captured_trace, captured_refs, stub_sha)
+        else:
+            false
+        if not spab_stored:
+            val _fpc_stored = frontend_parse_cache_store(stub_key, captured_blob, stub_sha)
+    fresh
+
+# Text the private parse-cache key hashes for `source`: the source itself, or
+# the @when/@cfg-selected text tagged so it never collides with raw source.
+pub fn frontend_private_parse_keyed_text_v1(source: text, preprocessed: text) -> text:
+    if preprocessed == source: source else: "frontend-cfg-selected-v1|" + preprocessed
+
+# Private frontend-cache key of `source` (before advisory scoping), exactly as
+# parse_full_frontend_with_scope computes it.
+pub fn frontend_private_parse_key_v1(source: text) -> text:
+    xxh3_128_text(frontend_private_parse_keyed_text_v1(source, preprocess_conditionals(source)))
+
+fn _frontend_shared_target_identity_for_scope_v1(source: text, preprocessed: text) -> text:
+    val declared = pp_declared_target()
+    val triple = if declared != "": declared else: (env_get_opt("SIMPLE_NATIVE_BUILD_TARGET") ?? "")
+    if triple == "":
+        return ""
+    match frontend_cfg_target_from_triple_v1(triple):
+        case Err(_): ""
+        case Ok(target):
+            if not source.contains("@cfg") and not source.contains("@when"):
+                return frontend_cfg_portable_parse_identity_v1(preprocessed, [])
+            sha256_text("marker-target-cfg-v1|" + target.0 + "|" + target.1 + "|" +
+                preprocessed.byte_len().to_text() + ":" + preprocessed)
+
+fn parse_full_frontend_with_scope(source: text, file_path: text, module_name: text,
+    log: Logger, streaming_scope: bool, borrowed_scope: bool,
+    advisory_policy: FrontendAdvisoryPreprocessPolicyV1,
+    advisory_owner_id: u64, advisory_session_id: u64,
+    advisory_generation: u64, advisory_cache_identity: text, allow_cached_parse: bool = true
+) -> Result<ParserModule, FrontendAdvisoryPreprocessDispatchErrorV1>:
+    val preprocessed = preprocess_conditionals(source)
+    # The private parse cache keys on this text. When @when/@cfg selected
+    # text, the selection depends on the build target, so key the selected
+    # text: a cache written for one target must not restore for another.
+    val keyed = frontend_private_parse_keyed_text_v1(source, preprocessed)
+    # Private key: runtime XXH3-128 (local, per-scope directory). The shared
+    # store keeps its SHA-256 identity, paid for only when a root is set.
+    val private_key = xxh3_128_text(keyed)
+    val shared_cas_active = (env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? "") != ""
+    val source_sha = if not shared_cas_active: "" else: sha256_text(source)
+    val shared_target_id = if not shared_cas_active: "" else: _frontend_shared_target_identity_for_scope_v1(source, preprocessed)
+    match parse_full_frontend_preprocessed_with_scope(preprocessed,
+            file_path, module_name, log, streaming_scope, borrowed_scope,
+            advisory_policy, advisory_owner_id, advisory_session_id,
+            advisory_generation, advisory_cache_identity, shared_target_id,
+            private_key, source_sha, allow_cached_parse):
+        case Ok(parsed): Ok(parsed[0])
+        case Err(error): Err(error)
+
+pub fn frontend_prepare_preprocessed_source_v1(
+    preprocessed: text, advisory_policy: FrontendAdvisoryPreprocessPolicyV1,
+    advisory_owner_id: u64, advisory_session_id: u64, advisory_generation: u64
+) -> Result<(text, [DomainBlock]), FrontendAdvisoryPreprocessDispatchErrorV1>:
+    var domain_blocks: [DomainBlock] = []
+    var parse_source = preprocessed
+    if frontend_may_have_domain_block(preprocessed):
+        val (found_blocks, stripped_source) = frontend_extract_domain_blocks(preprocessed)
+        domain_blocks = found_blocks
+        parse_source = stripped_source
+    val advisory = frontend_advisory_preprocess_dispatch_checked_scoped_v1(
+        parse_source, advisory_policy, advisory_owner_id, advisory_session_id,
+        advisory_generation)?
+    Ok((advisory.parse_source, domain_blocks))
+
+fn parse_full_frontend_preprocessed_with_scope(
+    preprocessed: text, file_path: text, module_name: text,
+    log: Logger, streaming_scope: bool, borrowed_scope: bool,
+    advisory_policy: FrontendAdvisoryPreprocessPolicyV1,
+    advisory_owner_id: u64, advisory_session_id: u64,
+    advisory_generation: u64, advisory_cache_identity: text,
+    shared_target_identity: text, private_source_key: text, raw_source_sha: text,
+    allow_cached_parse: bool = true
+) -> Result<(ParserModule, text), FrontendAdvisoryPreprocessDispatchErrorV1>:
+    # Advisory classification is identity-only. A required provider failure is
+    # returned to the driver before the reference parser result can be admitted.
+    val prepared = frontend_prepare_preprocessed_source_v1(
+        preprocessed, advisory_policy, advisory_owner_id, advisory_session_id,
+        advisory_generation)?
+    val parse_source = prepared[0]
+    val domain_blocks = prepared[1]
+
+    frontend_log_trace(log, "2: core parser bridge...")
+    if frontend_phase_trace_enabled():
+        eprint("[frontend] parse_and_build:start path={file_path}")
+    unit_constraint_set_conflict_owner(file_path)
+    var module = frontend_parse_or_restore(
+        parse_source, file_path, streaming_scope, advisory_cache_identity,
+        borrowed_scope, shared_target_identity, private_source_key, raw_source_sha,
+        allow_cached_parse)
+    if module_name != "":
+        module.name = module_name
+    if module.aop_advices.len() > 0:
+        module.aop_advices = frontend_aop_bind_module_owner(module.aop_advices, module_name)
+    if domain_blocks.len() > 0:
+        # Keep token-parsed arch metadata when other raw domain blocks were
+        # extracted before the core parser. Their typed manifest facts remain
+        # owned by ParserModule across this full frontend path.
+        module.domain_blocks = module.domain_blocks + domain_blocks
+    if frontend_phase_trace_enabled():
+        eprint("[frontend] parse_and_build:done path={file_path}")
+    if frontend_phase_trace_enabled():
+        print "[frontend] parsed module path={file_path}"
+
+    # Phase 2d: Desugar async/await/spawn/actor syntax
+    frontend_log_trace(log, "2d: desugaring...")
+    val desugar_t0 = if frontend_cache_boundary_profile_enabled(): frontend_cache_boundary_profile_now() else: 0
+    module = desugar_module(module)
+    if frontend_cache_boundary_profile_enabled():
+        val desugar_t1 = frontend_cache_boundary_profile_now()
+        print("PARSECACHE\tdesugar_ms={(desugar_t1 - desugar_t0) / 1000}\tpath={file_path}")
+
+    # Also return the exact bytes passed to the reference parser (after domain
+    # extraction and advisory selection). Only the target-receipted caller
+    # hashes them, so ordinary parses skip a whole-file SHA-256.
+    Ok((module, parse_source))
+
+pub fn parse_full_frontend_target_receipted_v1(
+    source: text, filename: text, module_name: text, logger: Logger,
+    source_identity: text, source_digest: text, target_triple: text
+) -> Result<(ParserModule, FrontendCfgDecisionReceiptV1), text>:
+    parse_full_frontend_target_receipted_scope_v1(source, filename,
+        module_name, logger, source_identity, source_digest, target_triple,
+        false)
+
+pub fn parse_full_frontend_target_receipted_in_borrowed_scope_v1(
+    source: text, filename: text, module_name: text, logger: Logger,
+    source_identity: text, source_digest: text, target_triple: text
+) -> Result<(ParserModule, FrontendCfgDecisionReceiptV1), text>:
+    parse_full_frontend_target_receipted_scope_v1(source, filename,
+        module_name, logger, source_identity, source_digest, target_triple,
+        true)
+
+fn parse_full_frontend_target_receipted_scope_v1(
+    source: text, filename: text, module_name: text, logger: Logger,
+    source_identity: text, source_digest: text, target_triple: text,
+    borrowed_scope: bool, allow_cached_parse: bool = true
+) -> Result<(ParserModule, FrontendCfgDecisionReceiptV1), text>:
+    if source_identity == "" or source_digest != sha256_text(source):
+        return Err("target cfg source identity or digest differs")
+    val target = match frontend_cfg_target_from_triple_v1(target_triple):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val preprocessed = match _pp_preprocess_conditionals_target_receipted_v1(
+            source, target.0, target.1):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val cache_identity = sha256_text("target-cfg-v1|" + target_triple + "|" + preprocessed.source)
+    # Shared flat pools depend on the selected source and the actual cfg
+    # decisions, not the spelling of the host target triple. The private
+    # frontend scope remains target-specific above.
+    val shared_identity = frontend_cfg_portable_parse_identity_v1(
+        preprocessed.source, preprocessed.decisions)
+    val parsed = match parse_full_frontend_preprocessed_with_scope(
+            preprocessed.source, filename, module_name, logger, false, borrowed_scope,
+            FrontendAdvisoryPreprocessPolicyV1.Reference, 0u64, 0u64, 0u64,
+            cache_identity, shared_identity, source_digest, source_digest,
+            allow_cached_parse):
+        case Ok(value): value
+        case Err(_): return Err("target cfg reference parser unavailable")
+    val receipt = FrontendCfgDecisionReceiptV1(
+        source_identity: source_identity, source_digest: source_digest,
+        target_triple: target_triple, target_os: target.0, target_arch: target.1,
+        preprocessed_digest: sha256_text(parsed[1]), decisions: preprocessed.decisions,
+        decision_digest: frontend_cfg_decision_digest_v1(preprocessed.decisions),
+        parsed_byte_length: parsed[1].byte_len())
+    Ok((parsed[0], receipt))
+
+# Source-to-HIR admission replays the real parser rather than trusting a
+# mechanically valid private/shared flat-AST cache. Preprocessing, target CFG,
+# advisory selection, domain handling, desugaring and receipts stay identical.
+pub fn parse_full_frontend_target_receipted_uncached_in_borrowed_scope_v1(
+    source: text, filename: text, module_name: text, logger: Logger,
+    source_identity: text, source_digest: text, target_triple: text
+) -> Result<(ParserModule, FrontendCfgDecisionReceiptV1), text>:
+    parse_full_frontend_target_receipted_scope_v1(source, filename,
+        module_name, logger, source_identity, source_digest, target_triple, true, false)
+
+pub fn parse_full_frontend(source: text, file_path: text, module_name: text, log: Logger) -> ParserModule:
+    parse_full_frontend_with_scope(source, file_path, module_name, log, false, false,
+        FrontendAdvisoryPreprocessPolicyV1.Reference, 0u64, 0u64, 0u64, "").unwrap()
+
+# The streaming HIR owner keeps this scope active through lowering.
+# This reference-policy entry borrows it and never reclaims its allocations.
+pub fn parse_full_frontend_in_borrowed_scope(source: text, file_path: text,
+    module_name: text, log: Logger) -> ParserModule:
+    parse_full_frontend_with_scope(source, file_path, module_name, log, false, true,
+        FrontendAdvisoryPreprocessPolicyV1.Reference, 0u64, 0u64, 0u64, "").unwrap()
+
+pub fn parse_full_frontend_with_advisory_policy_v1(source: text, file_path: text,
+    module_name: text, log: Logger, policy: FrontendAdvisoryPreprocessPolicyV1,
+    owner_id: u64, session_id: u64, generation: u64, cache_identity: text
+) -> Result<ParserModule, FrontendAdvisoryPreprocessDispatchErrorV1>:
+    parse_full_frontend_with_scope(source, file_path, module_name, log, false, false, policy,
+        owner_id, session_id, generation, cache_identity)
+
+pub fn parse_full_frontend_stage4_streaming(source: text, file_path: text, module_name: text, log: Logger) -> ParserModule:
+    parse_full_frontend_with_scope(source, file_path, module_name, log, true, false,
+        FrontendAdvisoryPreprocessPolicyV1.Reference, 0u64, 0u64, 0u64, "").unwrap()
+
+# The driver retains cleanup ownership on success and every provider/parser
+# error path. Cache misses borrow its existing scope; hits remain in that same
+# parent lifetime until the driver commits/promotes the resulting surface.
+pub fn parse_full_frontend_in_borrowed_scope_with_advisory_policy_v1(
+    source: text, file_path: text, module_name: text, log: Logger,
+    policy: FrontendAdvisoryPreprocessPolicyV1, owner_id: u64, session_id: u64,
+    generation: u64, cache_identity: text
+) -> Result<ParserModule, FrontendAdvisoryPreprocessDispatchErrorV1>:
+    parse_full_frontend_with_scope(source, file_path, module_name, log, false, true,
+        policy, owner_id, session_id, generation, cache_identity)
+
+pub fn parse_full_frontend_uncached_in_borrowed_scope_with_advisory_policy_v1(
+    source: text, file_path: text, module_name: text, log: Logger,
+    policy: FrontendAdvisoryPreprocessPolicyV1, owner_id: u64, session_id: u64,
+    generation: u64, cache_identity: text
+) -> Result<ParserModule, FrontendAdvisoryPreprocessDispatchErrorV1>:
+    parse_full_frontend_with_scope(source, file_path, module_name, log, false, true,
+        policy, owner_id, session_id, generation, cache_identity, false)

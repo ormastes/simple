@@ -1,0 +1,69 @@
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinU32Column, ProcessingDbJoinKind, ProcessingDbJoinU32Ir, processing_db_join_u32_cpu
+}
+use std.common.processing.db_inner_join_u32_word_abi.{
+    processing_db_inner_join_u32_freeze_and_preflight, processing_db_inner_join_u32_readback_count,
+    processing_db_inner_join_u32_decode_words, processing_db_inner_join_u32_layout,
+    processing_db_inner_join_u32_groups, processing_db_inner_join_u32_push
+}
+
+fn request(left: ProcessingDbJoinU32Column, right: ProcessingDbJoinU32Column, missing: bool, limit: i64) -> ProcessingDbJoinU32Ir:
+    ProcessingDbJoinU32Ir(left: left, right: right, kind: ProcessingDbJoinKind.Inner, match_missing: missing, max_pairs: limit)
+
+fn repeated(n: i64) -> ProcessingDbJoinU32Column:
+    var values: [u32] = []
+    var present: [bool] = []
+    for i in 0..n:
+        values.push(7u32)
+        present.push(true)
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+fn main() -> i64:
+    var values: [u32] = [0xffffffffu32,17u32,0xffffffffu32,0u32]
+    val left = ProcessingDbJoinU32Column(values: values, present: [true,false,true,true])
+    val right = ProcessingDbJoinU32Column(values: [0xffffffffu32,0u32,13u32,0xffffffffu32], present: [true,true,false,true])
+    for missing in [false, true]:
+        val ir = request(left, right, missing, if missing: 6 else: 5)
+        val prepared = processing_db_inner_join_u32_freeze_and_preflight(ir).unwrap()
+        assert(not prepared.no_work())
+        val oracle = processing_db_join_u32_cpu(ir).unwrap()
+        val words = if missing: [0u32,0u32,0u32,3u32,1u32,2u32,2u32,0u32,2u32,3u32,3u32,1u32] else: [0u32,0u32,0u32,3u32,2u32,0u32,2u32,3u32,3u32,1u32]
+        val count = processing_db_inner_join_u32_readback_count([oracle.len().to_u32()], prepared).unwrap()
+        val pairs = processing_db_inner_join_u32_decode_words(words, prepared).unwrap()
+        assert(count == pairs.len() and pairs.len() == oracle.len())
+        for i in 0..count:
+            assert(pairs[i].left.unwrap() == oracle[i].left.unwrap() and pairs[i].right.unwrap() == oracle[i].right.unwrap())
+        assert(processing_db_inner_join_u32_readback_count([0u32], prepared).is_err())
+        assert(processing_db_inner_join_u32_decode_words([], prepared).is_err())
+        assert(processing_db_inner_join_u32_freeze_and_preflight(request(left,right,missing,count-1)).unwrap_err() == "db-join-output-limit")
+    val small = processing_db_inner_join_u32_freeze_and_preflight(request(repeated(1), repeated(2), false, 2)).unwrap()
+    for bad in [[0u32,0u32,0u32,0u32],[0u32,1u32,0u32,0u32],[0u32,0u32,0u32,2u32]]:
+        assert(processing_db_inner_join_u32_decode_words(bad, small).is_err())
+    val frozen = processing_db_inner_join_u32_freeze_and_preflight(request(left,right,false,5)).unwrap()
+    values[0] = 33u32
+    assert(frozen.ir.left.values[0] == 0xffffffffu32)
+    val disjoint = processing_db_inner_join_u32_freeze_and_preflight(request(right,repeated(1),false,0)).unwrap()
+    assert(not disjoint.no_work() and disjoint.pair_count == 0)
+    assert(processing_db_inner_join_u32_readback_count([0u32],disjoint).unwrap() == 0)
+    assert(processing_db_inner_join_u32_decode_words([],disjoint).unwrap().len() == 0)
+    assert(processing_db_inner_join_u32_freeze_and_preflight(request(right,repeated(0),false,0)).unwrap().no_work())
+    assert(processing_db_inner_join_u32_freeze_and_preflight(request(repeated(0),left,true,0)).unwrap().no_work())
+    val malformed = ProcessingDbJoinU32Column(values: [1u32], present: [])
+    assert(processing_db_inner_join_u32_freeze_and_preflight(request(malformed,repeated(0),true,0)).unwrap_err() == "db-join-validity-length-mismatch")
+    assert(processing_db_inner_join_u32_freeze_and_preflight(request(repeated(4097),left,false,0)).unwrap_err() == "db-inner-join-u32-input-capacity")
+    assert(processing_db_inner_join_u32_freeze_and_preflight(request(repeated(128),repeated(128),false,16384)).unwrap().pair_count == 16384)
+    assert(processing_db_inner_join_u32_freeze_and_preflight(request(repeated(129),repeated(128),false,16777216)).unwrap_err() == "db-inner-join-u32-output-capacity")
+    assert(processing_db_inner_join_u32_freeze_and_preflight(request(repeated(129),repeated(128),false,16384)).unwrap_err() == "db-join-output-limit")
+    val layout = processing_db_inner_join_u32_layout(small).unwrap()
+    assert(layout.rank.flags == 0u32 and layout.rank.passes == 1 and layout.total_words == 17)
+    assert(processing_db_inner_join_u32_push(layout,0) == [0u32,1u32,2u32,0u32,3u32,7u32,8u32,9u32,10u32,11u32,12u32,13u32,2u32])
+    val zero_output = processing_db_inner_join_u32_layout(disjoint).unwrap()
+    assert(processing_db_inner_join_u32_groups(zero_output,0) == 1 and processing_db_inner_join_u32_groups(zero_output,1) == 1)
+    assert(processing_db_inner_join_u32_push(zero_output,2).len() == 0)
+    val no_work = processing_db_inner_join_u32_layout(processing_db_inner_join_u32_freeze_and_preflight(request(repeated(0),right,true,0)).unwrap()).unwrap()
+    assert(no_work.total_words == 0 and no_work.rank.passes == 0 and processing_db_inner_join_u32_groups(no_work,1) == 0)
+    val full = processing_db_inner_join_u32_layout(processing_db_inner_join_u32_freeze_and_preflight(request(repeated(4),repeated(4096),true,16384)).unwrap()).unwrap()
+    assert(full.rank.passes == 6 and full.rank.output_offset == full.rank.run_b_offset)
+    assert(processing_db_inner_join_u32_groups(full,2) == 128 and processing_db_inner_join_u32_push(full,2)[3] == 1u32)
+    print("PASS bounded strict inner join cardinality and stable pair verification")
+    0

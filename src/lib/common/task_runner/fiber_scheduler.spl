@@ -1,0 +1,1997 @@
+# Pure fiber scheduler core: per-worker queues, socket-local work stealing,
+# memory-budget admission, Carbon DOD multi-class work lanes (file IO, cache
+# check, parse, lowering, heavy files, net/remote, object/SMF IO writeback),
+# byte-bounded queue backpressure, LPT heavy-first ordering, and a no-deadlock
+# progress rule.
+#
+# Design:
+# - doc/05_design/compiler/incremental_build/build_runner_fiber_scheduler_v1.md §3-4
+# - doc/05_design/compiler/incremental_build/carbon_parallel_build_scheduler_v1.md
+#
+# Immutable-step style (takes FiberSchedV1, returns updated FiberSchedV1):
+# testable on the interpreter and safe to drive from one thread or under a
+# lock on many. Every scalar-field transition constructs FiberSchedV1
+# explicitly so native Cranelift codegen cannot drop `reserved` updates
+# (BUG-ASYNC-FIBER-RESERVED-NATIVE-20261028).
+#
+# Queue discipline:
+#   push at bottom (array tail), owner pops from bottom (LIFO, hot cache),
+#   stealer takes from top (index 0, oldest work, least contention).
+#   Victim choice: fullest queue on the same socket; only when the thief's
+#   whole socket is idle does it steal from the fullest queue on another.
+#
+# Work classes (dense flat SoA integer IDs 0..6, zero hash-map lookups):
+#   0 = IO_FILE   (async open/read via FiberIoReactorV1)
+#   1 = IO_CACHE  (async local cache lookup/validation/publish)
+#   2 = CPU_PARSE (frontend lex/parse/TLDR)
+#   3 = CPU_LOWER (HIR/MIR lowering and codegen)
+#   4 = HEAVY     (large files >= heavy_threshold_bytes, LPT-prioritized)
+#   5 = NET       (remote cache / network / RPC fetches)
+#   6 = IO_WRITE  (async staged object/SMF writeback, digest check, atomic rename)
+#
+# Admission & backpressure:
+#   A pending fiber is admitted when `est_bytes <= budget - reserved` AND its
+#   work class is below `lane_caps[class]` (0 = unlimited). If the head fiber's
+#   lane is full or its estimate exceeds remaining budget, later pending fibers
+#   in non-capped fitting lanes may still be admitted so heavy or net work never
+#   starves disk/cache/parse/lowering/write lanes.
+#   When `max_queued_bytes > 0` and `queued_bytes >= max_queued_bytes`, prefetch
+#   lanes (`IO_FILE`, `NET`) pause (counted in `backpressure_pauses`) while
+#   draining lanes (`IO_WRITE`, `CPU_LOWER`, then remaining non-prefetch lanes)
+#   continue admitting so buffers drain without deadlock.
+#   Progress rule: if pending work exists and runnable == 0 and
+#   external_inflight == 0, admit the first representable pending fiber even if
+#   it exceeds `budget` (counted in `overcommits`) or is backpressured so a
+#   build cannot deadlock.
+
+val FIBER_STEP_DONE: i64 = 0
+val FIBER_STEP_YIELD: i64 = 1
+val FIBER_STEP_PARK: i64 = 2
+
+val FIBER_STATE_PENDING: i64 = 0
+val FIBER_STATE_READY: i64 = 1
+val FIBER_STATE_PARKED: i64 = 2
+val FIBER_STATE_DONE: i64 = 3
+
+val FIBER_WORK_IO_FILE: i64 = 0
+val FIBER_WORK_IO_CACHE: i64 = 1
+val FIBER_WORK_CPU_PARSE: i64 = 2
+val FIBER_WORK_CPU_LOWER: i64 = 3
+val FIBER_WORK_HEAVY: i64 = 4
+val FIBER_WORK_NET: i64 = 5
+val FIBER_WORK_IO_WRITE: i64 = 6
+val FIBER_WORK_CLASS_COUNT: i64 = 7
+
+struct FiberStepV1:
+    kind: i64
+    token: i64
+
+fn fiber_step_done() -> FiberStepV1:
+    FiberStepV1(kind: FIBER_STEP_DONE, token: 0)
+
+fn fiber_step_yield() -> FiberStepV1:
+    FiberStepV1(kind: FIBER_STEP_YIELD, token: 0)
+
+fn fiber_step_park(token: i64) -> FiberStepV1:
+    """Suspend until `fiber_sched_wake(token)`; token > 0."""
+    FiberStepV1(kind: FIBER_STEP_PARK, token: token)
+
+struct FiberLaneCapsV1:
+    io_file: i64
+    io_cache: i64
+    cpu_parse: i64
+    cpu_lower: i64
+    heavy: i64
+    net: i64
+    heavy_threshold_bytes: i64
+    io_write: i64 = 0
+
+fn fiber_lane_caps_unlimited() -> FiberLaneCapsV1:
+    FiberLaneCapsV1(
+        io_file: 0, io_cache: 0, cpu_parse: 0, cpu_lower: 0,
+        heavy: 0, net: 0, heavy_threshold_bytes: 0, io_write: 0)
+
+fn fiber_lane_caps_carbon_default(workers: i64) -> FiberLaneCapsV1:
+    """Default Carbon multi-lane caps scaled from worker count.
+    Heavy files are capped to prevent RSS spikes while IO/cache/net/write stay high."""
+    val w = if workers > 0: workers else: 1
+    val heavy_cap = if w >= 4: w / 2 else: 1
+    val io_cap = if w * 8 > 32: w * 8 else: 32
+    val cache_cap = if w * 4 > 16: w * 4 else: 16
+    val net_cap = if w * 2 > 8: w * 2 else: 8
+    FiberLaneCapsV1(
+        io_file: io_cap,
+        io_cache: cache_cap,
+        cpu_parse: w,
+        cpu_lower: w,
+        heavy: heavy_cap,
+        net: net_cap,
+        heavy_threshold_bytes: 65536 * 64,
+        io_write: io_cap)
+
+fn _fs_clamp_class(work_class: i64) -> i64:
+    if work_class < 0 or work_class >= FIBER_WORK_CLASS_COUNT:
+        return FIBER_WORK_CPU_PARSE
+    work_class
+
+fn _fs_zero_lanes() -> [i64]:
+    [0, 0, 0, 0, 0, 0, 0]
+
+fn _fs_caps_to_array(caps: FiberLaneCapsV1) -> [i64]:
+    [
+        if caps.io_file > 0: caps.io_file else: 0,
+        if caps.io_cache > 0: caps.io_cache else: 0,
+        if caps.cpu_parse > 0: caps.cpu_parse else: 0,
+        if caps.cpu_lower > 0: caps.cpu_lower else: 0,
+        if caps.heavy > 0: caps.heavy else: 0,
+        if caps.net > 0: caps.net else: 0,
+        if caps.io_write > 0: caps.io_write else: 0
+    ]
+
+fn _fs_lane_name(c: i64) -> text:
+    if c == FIBER_WORK_IO_FILE: return "io_file"
+    if c == FIBER_WORK_IO_CACHE: return "io_cache"
+    if c == FIBER_WORK_CPU_PARSE: return "cpu_parse"
+    if c == FIBER_WORK_CPU_LOWER: return "cpu_lower"
+    if c == FIBER_WORK_HEAVY: return "heavy"
+    if c == FIBER_WORK_NET: return "net"
+    if c == FIBER_WORK_IO_WRITE: return "io_write"
+    "unknown"
+
+struct FiberSchedV1:
+    budget: i64
+    reserved: i64
+    overcommits: i64
+    worker_socket: [i64]
+    queues: [[i64]]
+    fiber_state: [i64]
+    fiber_est: [i64]
+    fiber_worker: [i64]
+    fiber_token: [i64]
+    fiber_class: [i64]
+    pending: [i64]
+    lane_caps: [i64]
+    lane_inflight: [i64]
+    lane_peaks: [i64]
+    lane_completed: [i64]
+    heavy_threshold_bytes: i64
+    steals_local: i64
+    steals_remote: i64
+    # Parks the caller knows will resolve without new admissions (IO in
+    # flight). While > 0 the progress rule must not overcommit: the IO wakes
+    # someone. The carrier sets it from its reactor before each admit.
+    external_inflight: i64
+    error: text
+    # Byte-bounded write/prefetch queue backpressure (0 = unlimited).
+    queued_bytes: i64 = 0
+    max_queued_bytes: i64 = 0
+    peak_queued_bytes: i64 = 0
+    backpressure_pauses: i64 = 0
+
+fn fiber_sched_new(worker_socket: [i64], budget: i64) -> FiberSchedV1:
+    """`worker_socket[w]` = socket of worker w (e.g. [0,0,1,1] for 2x2)."""
+    var queues: [[i64]] = []
+    for _w in worker_socket:
+        queues = queues.push([])
+    var err = ""
+    if worker_socket.len() == 0: err = "no workers"
+    if budget <= 0: err = "budget must be positive"
+    FiberSchedV1(
+        budget: budget, reserved: 0, overcommits: 0,
+        worker_socket: worker_socket, queues: queues,
+        fiber_state: [], fiber_est: [], fiber_worker: [],
+        fiber_token: [], fiber_class: [], pending: [],
+        lane_caps: _fs_zero_lanes(), lane_inflight: _fs_zero_lanes(),
+        lane_peaks: _fs_zero_lanes(), lane_completed: _fs_zero_lanes(),
+        heavy_threshold_bytes: 0,
+        steals_local: 0, steals_remote: 0, external_inflight: 0, error: err,
+        queued_bytes: 0, max_queued_bytes: 0, peak_queued_bytes: 0, backpressure_pauses: 0)
+
+fn fiber_sched_set_max_queued_bytes(sched: FiberSchedV1, max_bytes: i64) -> FiberSchedV1:
+    """Configure the byte-bounded queue backpressure ceiling (0 = unlimited)."""
+    val limit = if max_bytes > 0: max_bytes else: 0
+    FiberSchedV1(
+        budget: sched.budget, reserved: sched.reserved, overcommits: sched.overcommits,
+        worker_socket: sched.worker_socket, queues: sched.queues,
+        fiber_state: sched.fiber_state, fiber_est: sched.fiber_est,
+        fiber_worker: sched.fiber_worker, fiber_token: sched.fiber_token,
+        fiber_class: sched.fiber_class, pending: sched.pending,
+        lane_caps: sched.lane_caps, lane_inflight: sched.lane_inflight,
+        lane_peaks: sched.lane_peaks, lane_completed: sched.lane_completed,
+        heavy_threshold_bytes: sched.heavy_threshold_bytes,
+        steals_local: sched.steals_local, steals_remote: sched.steals_remote,
+        external_inflight: sched.external_inflight, error: sched.error,
+        queued_bytes: sched.queued_bytes, max_queued_bytes: limit,
+        peak_queued_bytes: sched.peak_queued_bytes, backpressure_pauses: sched.backpressure_pauses)
+
+fn fiber_sched_queue_bytes_add(sched: FiberSchedV1, delta: i64) -> FiberSchedV1:
+    """Account for buffered prefetch/writeback bytes and update peak watermark."""
+    if delta <= 0: return sched
+    val next_queued = if delta > 9223372036854775807 - sched.queued_bytes:
+        9223372036854775807
+    else:
+        sched.queued_bytes + delta
+    val next_peak = if next_queued > sched.peak_queued_bytes: next_queued else: sched.peak_queued_bytes
+    FiberSchedV1(
+        budget: sched.budget, reserved: sched.reserved, overcommits: sched.overcommits,
+        worker_socket: sched.worker_socket, queues: sched.queues,
+        fiber_state: sched.fiber_state, fiber_est: sched.fiber_est,
+        fiber_worker: sched.fiber_worker, fiber_token: sched.fiber_token,
+        fiber_class: sched.fiber_class, pending: sched.pending,
+        lane_caps: sched.lane_caps, lane_inflight: sched.lane_inflight,
+        lane_peaks: sched.lane_peaks, lane_completed: sched.lane_completed,
+        heavy_threshold_bytes: sched.heavy_threshold_bytes,
+        steals_local: sched.steals_local, steals_remote: sched.steals_remote,
+        external_inflight: sched.external_inflight, error: sched.error,
+        queued_bytes: next_queued, max_queued_bytes: sched.max_queued_bytes,
+        peak_queued_bytes: next_peak, backpressure_pauses: sched.backpressure_pauses)
+
+fn fiber_sched_queue_bytes_release(sched: FiberSchedV1, delta: i64) -> FiberSchedV1:
+    """Release drained buffer bytes, clamping `queued_bytes` at 0."""
+    if delta <= 0: return sched
+    val next_queued = if sched.queued_bytes > delta: sched.queued_bytes - delta else: 0
+    FiberSchedV1(
+        budget: sched.budget, reserved: sched.reserved, overcommits: sched.overcommits,
+        worker_socket: sched.worker_socket, queues: sched.queues,
+        fiber_state: sched.fiber_state, fiber_est: sched.fiber_est,
+        fiber_worker: sched.fiber_worker, fiber_token: sched.fiber_token,
+        fiber_class: sched.fiber_class, pending: sched.pending,
+        lane_caps: sched.lane_caps, lane_inflight: sched.lane_inflight,
+        lane_peaks: sched.lane_peaks, lane_completed: sched.lane_completed,
+        heavy_threshold_bytes: sched.heavy_threshold_bytes,
+        steals_local: sched.steals_local, steals_remote: sched.steals_remote,
+        external_inflight: sched.external_inflight, error: sched.error,
+        queued_bytes: next_queued, max_queued_bytes: sched.max_queued_bytes,
+        peak_queued_bytes: sched.peak_queued_bytes, backpressure_pauses: sched.backpressure_pauses)
+
+fn fiber_sched_is_backpressured(sched: FiberSchedV1) -> bool:
+    """True when byte-bounded backpressure is active and prefetch should pause."""
+    sched.max_queued_bytes > 0 and sched.queued_bytes >= sched.max_queued_bytes
+
+fn fiber_sched_with_lanes(s: FiberSchedV1, caps: FiberLaneCapsV1) -> FiberSchedV1:
+    """Configure Carbon per-work-class concurrency caps and heavy-file threshold.
+    Any already-pending fiber whose estimate meets `threshold` is promoted to
+    `FIBER_WORK_HEAVY` so callers can configure lanes before or after submission."""
+    val threshold = if caps.heavy_threshold_bytes > 0: caps.heavy_threshold_bytes else: 0
+    var next_class = s.fiber_class
+    if threshold > 0:
+        for id in s.pending:
+            if id >= 0 and id < s.fiber_est.len() and s.fiber_est[id] >= threshold:
+                next_class[id] = FIBER_WORK_HEAVY
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: s.queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: next_class, pending: s.pending,
+        lane_caps: _fs_caps_to_array(caps), lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: threshold,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn fiber_sched_submit_in_lane(s: FiberSchedV1, est_bytes: i64, work_class: i64) -> FiberSchedV1:
+    """Register a fiber (id = submission index) in an explicit Carbon work class.
+    Auto-promotes fibers meeting `heavy_threshold_bytes` into FIBER_WORK_HEAVY."""
+    val est = if est_bytes > 0: est_bytes else: 0
+    val base_cls = _fs_clamp_class(work_class)
+    val cls = if s.heavy_threshold_bytes > 0 and est >= s.heavy_threshold_bytes:
+        FIBER_WORK_HEAVY
+    else:
+        base_cls
+    val id = s.fiber_state.len()
+    var next_state = s.fiber_state
+    var next_est = s.fiber_est
+    var next_worker = s.fiber_worker
+    var next_token = s.fiber_token
+    var next_class = s.fiber_class
+    var next_pending = s.pending
+    next_state = next_state.push(FIBER_STATE_PENDING)
+    next_est = next_est.push(est)
+    next_worker = next_worker.push(-1)
+    next_token = next_token.push(0)
+    next_class = next_class.push(cls)
+    next_pending = next_pending.push(id)
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: s.queues,
+        fiber_state: next_state, fiber_est: next_est,
+        fiber_worker: next_worker, fiber_token: next_token,
+        fiber_class: next_class, pending: next_pending,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn fiber_sched_submit(s: FiberSchedV1, est_bytes: i64) -> FiberSchedV1:
+    """Register a fiber (id = submission index) as pending admission."""
+    fiber_sched_submit_in_lane(s, est_bytes, FIBER_WORK_CPU_PARSE)
+
+fn fiber_sched_prioritize(s: FiberSchedV1, fiber: i64) -> FiberSchedV1:
+    """Move a still-pending fiber to the head of the admission order."""
+    var rest: [i64] = []
+    var found = false
+    for id in s.pending:
+        if id == fiber: found = true
+        else: rest = rest.push(id)
+    var next_pending = s.pending
+    if found:
+        var head: [i64] = [fiber]
+        for id in rest: head = head.push(id)
+        next_pending = head
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: s.queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: s.fiber_class, pending: next_pending,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn fiber_sched_sort_pending_lpt(s: FiberSchedV1) -> FiberSchedV1:
+    """Sort pending fibers in Carbon LPT order (heaviest `fiber_est` first,
+    tie-broken by smaller fiber id) so heavy files start earliest."""
+    val n = s.pending.len()
+    if n <= 1: return s
+    var arr: [i64] = []
+    for id in s.pending: arr = arr.push(id)
+    # Deterministic insertion sort on bounded pending window
+    var i = 1
+    while i < n:
+        val key = arr[i]
+        val key_est = s.fiber_est[key]
+        var j = i - 1
+        while j >= 0:
+            val cur = arr[j]
+            val cur_est = s.fiber_est[cur]
+            val move_right = (cur_est < key_est) or (cur_est == key_est and cur > key)
+            if move_right:
+                arr[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        arr[j + 1] = key
+        i = i + 1
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: s.queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: s.fiber_class, pending: arr,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn fiber_sched_reclassify(s: FiberSchedV1, fiber: i64, next_class: i64) -> FiberSchedV1:
+    """Move a live fiber between Carbon work lanes (e.g. IO_CACHE -> IO_FILE ->
+    CPU_PARSE -> CPU_LOWER / IO_WRITE / HEAVY / NET) while maintaining exact inflight & peak counts."""
+    if fiber < 0 or fiber >= s.fiber_class.len(): return s
+    val old_cls = s.fiber_class[fiber]
+    val new_cls = _fs_clamp_class(next_class)
+    if old_cls == new_cls: return s
+    var next_classes = s.fiber_class
+    next_classes[fiber] = new_cls
+    var next_inflight = s.lane_inflight
+    var next_peaks = s.lane_peaks
+    val st = s.fiber_state[fiber]
+    if st == FIBER_STATE_READY or st == FIBER_STATE_PARKED:
+        if next_inflight[old_cls] > 0:
+            next_inflight[old_cls] = next_inflight[old_cls] - 1
+        next_inflight[new_cls] = next_inflight[new_cls] + 1
+        if next_inflight[new_cls] > next_peaks[new_cls]:
+            next_peaks[new_cls] = next_inflight[new_cls]
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: s.queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: next_classes, pending: s.pending,
+        lane_caps: s.lane_caps, lane_inflight: next_inflight,
+        lane_peaks: next_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn _fs_least_loaded_worker(s: FiberSchedV1) -> i64:
+    var best = 0
+    for w in 0..s.queues.len():
+        if s.queues[w].len() < s.queues[best].len(): best = w
+    best
+
+fn _fs_lane_has_room(s: FiberSchedV1, cls: i64) -> bool:
+    val cap = s.lane_caps[cls]
+    if cap <= 0: return true
+    s.lane_inflight[cls] < cap
+
+fn _fs_is_prefetch_class(cls: i64) -> bool:
+    cls == FIBER_WORK_IO_FILE or cls == FIBER_WORK_NET
+
+fn _fs_backpressure_priority(cls: i64) -> i64:
+    if cls == FIBER_WORK_IO_WRITE: return 0
+    if cls == FIBER_WORK_CPU_LOWER: return 1
+    2
+
+fn _fs_add_backpressure_pauses(s: FiberSchedV1, delta: i64) -> FiberSchedV1:
+    if delta <= 0: return s
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: s.queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: s.fiber_class, pending: s.pending,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses + delta)
+
+fn _fs_admit_at(s: FiberSchedV1, pending_pos: i64) -> FiberSchedV1:
+    val id = s.pending[pending_pos]
+    var rest: [i64] = []
+    for i in 0..s.pending.len():
+        if i != pending_pos: rest = rest.push(s.pending[i])
+    val est = s.fiber_est[id]
+    val next_overcommits = if est > s.budget - s.reserved: s.overcommits + 1 else: s.overcommits
+    val next_reserved = s.reserved + est
+    val w = _fs_least_loaded_worker(s)
+    var next_state = s.fiber_state
+    var next_worker = s.fiber_worker
+    var next_queues = s.queues
+    var next_inflight = s.lane_inflight
+    var next_peaks = s.lane_peaks
+    next_state[id] = FIBER_STATE_READY
+    next_worker[id] = w
+    next_queues[w] = next_queues[w].push(id)
+    val cls = s.fiber_class[id]
+    next_inflight[cls] = next_inflight[cls] + 1
+    if next_inflight[cls] > next_peaks[cls]:
+        next_peaks[cls] = next_inflight[cls]
+    FiberSchedV1(
+        budget: s.budget, reserved: next_reserved, overcommits: next_overcommits,
+        worker_socket: s.worker_socket, queues: next_queues,
+        fiber_state: next_state, fiber_est: s.fiber_est,
+        fiber_worker: next_worker, fiber_token: s.fiber_token,
+        fiber_class: s.fiber_class, pending: rest,
+        lane_caps: s.lane_caps, lane_inflight: next_inflight,
+        lane_peaks: next_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn _fs_admit_head(s: FiberSchedV1) -> FiberSchedV1:
+    _fs_admit_at(s, 0)
+
+fn fiber_sched_runnable_count(s: FiberSchedV1) -> i64:
+    var n = 0
+    for q in s.queues: n = n + q.len()
+    n
+
+fn _fs_any_lane_capped(s: FiberSchedV1) -> bool:
+    for cap in s.lane_caps:
+        if cap > 0: return true
+    false
+
+fn _fs_with_error(s: FiberSchedV1, msg: text) -> FiberSchedV1:
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: s.queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: s.fiber_class, pending: s.pending,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: msg,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn fiber_sched_admit(s: FiberSchedV1) -> FiberSchedV1:
+    """Admit pending fibers while budget, per-lane caps, and byte-bounded
+    backpressure hold; apply the no-deadlock progress rule. When lane caps are
+    active, a full lane (such as HEAVY or NET) is skipped so ready work in other
+    lanes keeps progressing. While backpressured, IO_FILE and NET pause while
+    IO_WRITE, CPU_LOWER, and remaining non-prefetch lanes keep draining."""
+    var t = s
+    if t.error != "": return t
+    val multi_lane = _fs_any_lane_capped(t)
+    val backpressured = fiber_sched_is_backpressured(t)
+    # The progress rule may exceed budget, but the reservation total must
+    # always remain representable. Leave the pending head untouched on error.
+    if not multi_lane and not backpressured:
+        while t.pending.len() > 0:
+            val id = t.pending[0]
+            if t.reserved < 0 or t.fiber_est[id] < 0:
+                return _fs_with_error(t, "reservation total exceeds i64")
+            if t.fiber_est[id] <= t.budget - t.reserved:
+                t = _fs_admit_at(t, 0)
+            else:
+                break
+    elif not backpressured:
+        var progressed = true
+        while progressed and t.pending.len() > 0:
+            progressed = false
+            var pos = 0
+            while pos < t.pending.len():
+                val id = t.pending[pos]
+                if t.reserved < 0 or t.fiber_est[id] < 0:
+                    return _fs_with_error(t, "reservation total exceeds i64")
+                val cls = t.fiber_class[id]
+                if t.fiber_est[id] <= t.budget - t.reserved and _fs_lane_has_room(t, cls):
+                    t = _fs_admit_at(t, pos)
+                    progressed = true
+                    break
+                pos = pos + 1
+    else:
+        var progressed = true
+        while progressed and t.pending.len() > 0:
+            progressed = false
+            var best_pos: i64 = -1
+            var best_prio: i64 = 99
+            var pos = 0
+            while pos < t.pending.len():
+                val id = t.pending[pos]
+                if t.reserved < 0 or t.fiber_est[id] < 0:
+                    return _fs_with_error(t, "reservation total exceeds i64")
+                val cls = t.fiber_class[id]
+                if not _fs_is_prefetch_class(cls):
+                    if t.fiber_est[id] <= t.budget - t.reserved and _fs_lane_has_room(t, cls):
+                        val prio = _fs_backpressure_priority(cls)
+                        if prio < best_prio:
+                            best_prio = prio
+                            best_pos = pos
+                            if prio == 0: break
+                pos = pos + 1
+            if best_pos >= 0:
+                t = _fs_admit_at(t, best_pos)
+                progressed = true
+        var paused_now: i64 = 0
+        for id in t.pending:
+            val cls = t.fiber_class[id]
+            if _fs_is_prefetch_class(cls) and _fs_lane_has_room(t, cls):
+                paused_now = paused_now + 1
+        if paused_now > 0:
+            t = _fs_add_backpressure_pauses(t, paused_now)
+    if t.pending.len() > 0 and fiber_sched_runnable_count(t) == 0 and t.external_inflight == 0:
+        var prog_pos: i64 = 0
+        if backpressured:
+            var best_prog_prio: i64 = 99
+            var p_idx: i64 = 0
+            while p_idx < t.pending.len():
+                val pid = t.pending[p_idx]
+                val pcls = t.fiber_class[pid]
+                if not _fs_is_prefetch_class(pcls):
+                    val pprio = _fs_backpressure_priority(pcls)
+                    if pprio < best_prog_prio:
+                        best_prog_prio = pprio
+                        prog_pos = p_idx
+                        if pprio == 0: break
+                p_idx = p_idx + 1
+        val id = t.pending[prog_pos]
+        if t.reserved < 0 or t.fiber_est[id] < 0 or
+           t.fiber_est[id] > 9223372036854775807 - t.reserved:
+            return _fs_with_error(t, "reservation total exceeds i64")
+        t = _fs_admit_at(t, prog_pos)
+    t
+
+fn _fs_take_bottom(s: FiberSchedV1, w: i64) -> FiberSchedV1:
+    var next_queues = s.queues
+    var q: [i64] = []
+    for i in 0..(next_queues[w].len() - 1): q = q.push(next_queues[w][i])
+    next_queues[w] = q
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: next_queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: s.fiber_class, pending: s.pending,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn _fs_take_top(s: FiberSchedV1, w: i64) -> FiberSchedV1:
+    var next_queues = s.queues
+    var q: [i64] = []
+    for i in 1..next_queues[w].len(): q = q.push(next_queues[w][i])
+    next_queues[w] = q
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: next_queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: s.fiber_class, pending: s.pending,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn _fs_victim(s: FiberSchedV1, w: i64, same_socket: bool) -> i64:
+    """Fullest other queue on the same (or another) socket, -1 if none."""
+    var best = -1
+    for v in 0..s.queues.len():
+        if v != w and s.queues[v].len() > 0 and (s.worker_socket[v] == s.worker_socket[w]) == same_socket:
+            if best < 0 or s.queues[v].len() > s.queues[best].len(): best = v
+    best
+
+fn _fs_socket_idle(s: FiberSchedV1, socket: i64) -> bool:
+    for v in 0..s.queues.len():
+        if s.worker_socket[v] == socket and s.queues[v].len() > 0: return false
+    true
+
+struct FiberPickV1:
+    sched: FiberSchedV1
+    fiber: i64
+
+fn fiber_sched_pick(s: FiberSchedV1, w: i64) -> FiberPickV1:
+    """Worker w takes its own bottom (LIFO); else steals a same-socket top;
+    crosses sockets only when w's whole socket is idle. fiber = -1 if none."""
+    if s.queues[w].len() > 0:
+        val id = s.queues[w][s.queues[w].len() - 1]
+        return FiberPickV1(sched: _fs_take_bottom(s, w), fiber: id)
+    var v = _fs_victim(s, w, true)
+    var next_local = s.steals_local
+    var next_remote = s.steals_remote
+    if v >= 0:
+        next_local = next_local + 1
+    elif _fs_socket_idle(s, s.worker_socket[w]):
+        v = _fs_victim(s, w, false)
+        if v >= 0: next_remote = next_remote + 1
+    if v < 0:
+        return FiberPickV1(sched: s, fiber: -1)
+    val id = s.queues[v][0]
+    val popped = _fs_take_top(s, v)
+    var next_worker = popped.fiber_worker
+    next_worker[id] = w
+    val next_sched = FiberSchedV1(
+        budget: popped.budget, reserved: popped.reserved, overcommits: popped.overcommits,
+        worker_socket: popped.worker_socket, queues: popped.queues,
+        fiber_state: popped.fiber_state, fiber_est: popped.fiber_est,
+        fiber_worker: next_worker, fiber_token: popped.fiber_token,
+        fiber_class: popped.fiber_class, pending: popped.pending,
+        lane_caps: popped.lane_caps, lane_inflight: popped.lane_inflight,
+        lane_peaks: popped.lane_peaks, lane_completed: popped.lane_completed,
+        heavy_threshold_bytes: popped.heavy_threshold_bytes,
+        steals_local: next_local, steals_remote: next_remote,
+        external_inflight: popped.external_inflight, error: popped.error,
+        queued_bytes: popped.queued_bytes, max_queued_bytes: popped.max_queued_bytes,
+        peak_queued_bytes: popped.peak_queued_bytes, backpressure_pauses: popped.backpressure_pauses)
+    FiberPickV1(sched: next_sched, fiber: id)
+
+fn fiber_sched_complete(s: FiberSchedV1, w: i64, fiber: i64, step: FiberStepV1) -> FiberSchedV1:
+    """Apply one step result of `fiber`, run on worker w.
+
+    A voluntary yield goes behind already-ready peers in local dispatch order.
+    Local picks use the array bottom, so enqueue the yielding fiber at the top.
+    This preserves retained admission and costs O(local ready queue length).
+    """
+    # READY plus absence from the owner's queue is this single-carrier core's
+    # implicit picked state. Reject duplicate/unowned delivery before changing
+    # queues or reservations. A valid owner may still drain after an error.
+    if w < 0 or w >= s.queues.len():
+        if s.error == "": return _fs_with_error(s, "completion worker index out of range")
+        return s
+    if fiber < 0 or fiber >= s.fiber_state.len():
+        if s.error == "": return _fs_with_error(s, "completion fiber index out of range")
+        return s
+    if s.fiber_state[fiber] != FIBER_STATE_READY or s.fiber_worker[fiber] != w or s.queues[w].contains(fiber):
+        if s.error == "": return _fs_with_error(s, "completion requires a picked fiber owned by worker")
+        return s
+    if step.kind == FIBER_STEP_DONE:
+        var next_state = s.fiber_state
+        next_state[fiber] = FIBER_STATE_DONE
+        val next_reserved = s.reserved - s.fiber_est[fiber]
+        var next_inflight = s.lane_inflight
+        var next_completed = s.lane_completed
+        val cls = s.fiber_class[fiber]
+        if next_inflight[cls] > 0:
+            next_inflight[cls] = next_inflight[cls] - 1
+        next_completed[cls] = next_completed[cls] + 1
+        val done_sched = FiberSchedV1(
+            budget: s.budget, reserved: next_reserved, overcommits: s.overcommits,
+            worker_socket: s.worker_socket, queues: s.queues,
+            fiber_state: next_state, fiber_est: s.fiber_est,
+            fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+            fiber_class: s.fiber_class, pending: s.pending,
+            lane_caps: s.lane_caps, lane_inflight: next_inflight,
+            lane_peaks: s.lane_peaks, lane_completed: next_completed,
+            heavy_threshold_bytes: s.heavy_threshold_bytes,
+            steals_local: s.steals_local, steals_remote: s.steals_remote,
+            external_inflight: s.external_inflight, error: s.error,
+            queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+            peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+        return fiber_sched_admit(done_sched)
+    if step.kind == FIBER_STEP_PARK and step.token > 0:
+        var next_state = s.fiber_state
+        var next_token = s.fiber_token
+        next_state[fiber] = FIBER_STATE_PARKED
+        next_token[fiber] = step.token
+        val parked_sched = FiberSchedV1(
+            budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+            worker_socket: s.worker_socket, queues: s.queues,
+            fiber_state: next_state, fiber_est: s.fiber_est,
+            fiber_worker: s.fiber_worker, fiber_token: next_token,
+            fiber_class: s.fiber_class, pending: s.pending,
+            lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+            lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+            heavy_threshold_bytes: s.heavy_threshold_bytes,
+            steals_local: s.steals_local, steals_remote: s.steals_remote,
+            external_inflight: s.external_inflight, error: s.error,
+            queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+            peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+        return fiber_sched_admit(parked_sched)
+    var next_queues = s.queues
+    var ready: [i64] = [fiber]
+    for peer in next_queues[w]:
+        ready = ready.push(peer)
+    next_queues[w] = ready
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: next_queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: s.fiber_class, pending: s.pending,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn fiber_sched_wake(s: FiberSchedV1, token: i64) -> FiberSchedV1:
+    """Requeue every fiber parked on `token` onto the worker that parked it."""
+    var next_state = s.fiber_state
+    var next_token = s.fiber_token
+    var next_queues = s.queues
+    for id in 0..next_state.len():
+        if next_state[id] == FIBER_STATE_PARKED and next_token[id] == token:
+            next_state[id] = FIBER_STATE_READY
+            next_token[id] = 0
+            val w = s.fiber_worker[id]
+            next_queues[w] = next_queues[w].push(id)
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: next_queues,
+        fiber_state: next_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: next_token,
+        fiber_class: s.fiber_class, pending: s.pending,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+# Registered upward wakeup hooks for external wait-port tokens (deps: none).
+# Upper layers (nogc_async_mut / driver carriers) register a scalar token hook
+# so wait-port settle notifications wake parked fibers without simple_common
+# importing any nogc_* package.
+var _fs_ext_wake_hooks: [fn(i64) -> i64] = []
+var _fs_ext_wake_tokens: [i64] = []
+
+# reason: registers an upward scalar wake hook without introducing cross-pack deps
+@allow(primitive_api)
+pub fn fiber_sched_register_wake_hook(hook: fn(i64) -> i64) -> i64:
+    """Register an external wake hook invoked with parked token (> 0); returns hook index."""
+    _fs_ext_wake_hooks = _fs_ext_wake_hooks.push(hook)
+    _fs_ext_wake_hooks.len() - 1
+
+pub fn fiber_sched_clear_wake_hooks():
+    """Clear registered external wake hooks and pending wake tokens (for tests)."""
+    _fs_ext_wake_hooks = []
+    _fs_ext_wake_tokens = []
+
+# reason: notifies registered fiber wake hooks for scalar wait-port token > 0
+@allow(primitive_api)
+pub fn fiber_sched_notify_wake_token(token: i64) -> i64:
+    """Notify registered wake hooks and enqueue `token` for fiber_sched_drain_wake_tokens."""
+    if token <= 0:
+        return 0
+    var already = false
+    for existing in _fs_ext_wake_tokens:
+        if existing == token:
+            already = true
+            break
+    if not already:
+        _fs_ext_wake_tokens = _fs_ext_wake_tokens.push(token)
+    var notified: i64 = 0
+    for hook in _fs_ext_wake_hooks:
+        if hook(token) > 0:
+            notified = notified + 1
+    notified
+
+# reason: returns the number of externally notified tokens awaiting drain
+@allow(primitive_api)
+pub fn fiber_sched_pending_wake_tokens_count() -> i64:
+    """Return the count of externally notified wake tokens not yet drained."""
+    _fs_ext_wake_tokens.len()
+
+pub fn fiber_sched_drain_wake_tokens(s: FiberSchedV1) -> FiberSchedV1:
+    """Drain all externally notified wake tokens and requeue matching parked fibers."""
+    if _fs_ext_wake_tokens.len() == 0:
+        return s
+    var tokens: [i64] = []
+    for t in _fs_ext_wake_tokens:
+        tokens = tokens.push(t)
+    _fs_ext_wake_tokens = []
+    var next_sched = s
+    for token in tokens:
+        next_sched = fiber_sched_wake(next_sched, token)
+    next_sched
+
+fn fiber_sched_abort(s: FiberSchedV1) -> FiberSchedV1:
+    """Terminalize all work after the carrier has drained its external work."""
+    var next_state = s.fiber_state
+    var next_token = s.fiber_token
+    for id in 0..next_state.len():
+        next_state[id] = FIBER_STATE_DONE
+        next_token[id] = 0
+    var queues: [[i64]] = []
+    for _w in s.worker_socket: queues = queues.push([])
+    FiberSchedV1(
+        budget: s.budget, reserved: 0, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: queues,
+        fiber_state: next_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: next_token,
+        fiber_class: s.fiber_class, pending: [],
+        lane_caps: s.lane_caps, lane_inflight: _fs_zero_lanes(),
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: 0, error: s.error,
+        queued_bytes: 0, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
+
+fn fiber_sched_parked_count(s: FiberSchedV1) -> i64:
+    var n = 0
+    for st in s.fiber_state:
+        if st == FIBER_STATE_PARKED: n = n + 1
+    n
+
+fn fiber_sched_all_done(s: FiberSchedV1) -> bool:
+    for st in s.fiber_state:
+        if st != FIBER_STATE_DONE: return false
+    true
+
+fn fiber_sched_lane_inflight(s: FiberSchedV1, work_class: i64) -> i64:
+    s.lane_inflight[_fs_clamp_class(work_class)]
+
+fn fiber_sched_lane_peak(s: FiberSchedV1, work_class: i64) -> i64:
+    s.lane_peaks[_fs_clamp_class(work_class)]
+
+fn fiber_sched_lane_completed(s: FiberSchedV1, work_class: i64) -> i64:
+    s.lane_completed[_fs_clamp_class(work_class)]
+
+fn fiber_sched_carbon_receipt_sdn(s: FiberSchedV1) -> text:
+    """Deterministic SDN telemetry for Carbon multi-lane scheduler admission & peaks."""
+    var out = "schema: simple-carbon-fiber-sched-v1\n"
+    out = out + "budget: {s.budget}\n"
+    out = out + "reserved: {s.reserved}\n"
+    out = out + "overcommits: {s.overcommits}\n"
+    out = out + "heavy_threshold_bytes: {s.heavy_threshold_bytes}\n"
+    out = out + "queued_bytes: {s.queued_bytes}\n"
+    out = out + "max_queued_bytes: {s.max_queued_bytes}\n"
+    out = out + "peak_queued_bytes: {s.peak_queued_bytes}\n"
+    out = out + "backpressure_pauses: {s.backpressure_pauses}\n"
+    out = out + "steals_local: {s.steals_local}\n"
+    out = out + "steals_remote: {s.steals_remote}\n"
+    out = out + "lanes |name, cap, inflight, peak, completed|\n"
+    for c in 0..FIBER_WORK_CLASS_COUNT:
+        out = out + "    {_fs_lane_name(c)}, {s.lane_caps[c]}, {s.lane_inflight[c]}, {s.lane_peaks[c]}, {s.lane_completed[c]}\n"
+    out
+
+fn fiber_sched_run_round(s: FiberSchedV1, step_fn: fn(i64) -> FiberStepV1) -> FiberSchedV1:
+    """Single-carrier round: every worker in turn picks and steps one fiber."""
+    var t = fiber_sched_admit(s)
+    for w in 0..t.queues.len():
+        val pick = fiber_sched_pick(t, w)
+        t = pick.sched
+        if pick.fiber >= 0:
+            val result = step_fn(pick.fiber)
+            t = fiber_sched_complete(t, w, pick.fiber, result)
+    t
+
+# ============================================================================
+# Carbon Multi-Process Pool + Multi-Fiber Async Supervisor with Crash Failover
+# ============================================================================
+#
+# Shared by BOTH the test runner and the build runner:
+#   - Parent launches `pool_size` pooled worker processes.
+#   - Each pooled worker process runs up to `fibers_per_process` concurrent
+#     fibers using `FiberSchedV1` + Carbon 6-lane caps + LPT heavy-first order.
+#   - Non-blocking async dispatch: `carbon_pool_poll_dispatch` returns the next
+#     typed action (restart crashed pool slot, launch dedicated crash-failover
+#     process, or dispatch a multi-fiber batch to an idle pooled process).
+#   - Crash failover: when a pooled process crashes, every item in its batch
+#     that has NOT already committed a terminal result is atomically reclaimed,
+#     escalated to `CARBON_MODE_DEDICATED`, and restarted in its own dedicated
+#     single-item process (1 process = 1 fiber = 1 item) while the crashed pool
+#     slot restarts as a fresh replacement worker for remaining pending work.
+
+val CARBON_PROC_IDLE: i64 = 0
+val CARBON_PROC_RUNNING: i64 = 1
+val CARBON_PROC_CRASHED: i64 = 2
+val CARBON_PROC_DEAD: i64 = 3
+
+val CARBON_ITEM_PENDING: i64 = 0
+val CARBON_ITEM_IN_POOL: i64 = 1
+val CARBON_ITEM_IN_DEDICATED: i64 = 2
+val CARBON_ITEM_DONE: i64 = 3
+val CARBON_ITEM_FAILED: i64 = 4
+val CARBON_ITEM_EXHAUSTED: i64 = 5
+
+val CARBON_MODE_POOLED: i64 = 0
+val CARBON_MODE_DEDICATED: i64 = 1
+
+val CARBON_DISPATCH_NONE: i64 = 0
+val CARBON_DISPATCH_POOL_BATCH: i64 = 1
+val CARBON_DISPATCH_DEDICATED: i64 = 2
+val CARBON_DISPATCH_RESTART_POOL: i64 = 3
+
+struct CarbonProcessPoolConfigV1:
+    pool_size: i64
+    fibers_per_process: i64
+    max_dedicated_procs: i64
+    max_pool_restarts: i64
+    max_item_retries: i64
+    heavy_threshold_bytes: i64
+
+struct CarbonProcessPoolV1:
+    cfg: CarbonProcessPoolConfigV1
+    # Dense per-pool-slot SoA (indexed 0..pool_size-1)
+    slot_state: [i64]
+    slot_restarts: [i64]
+    slot_batches: [[i64]]
+    # Dense per-item SoA (indexed 0..N-1)
+    item_weight: [i64]
+    item_state: [i64]
+    item_mode: [i64]
+    item_slot: [i64]
+    item_attempts: [i64]
+    item_error: [text]
+    # Bounded work queues
+    pending_queue: [i64]
+    dedicated_queue: [i64]
+    dedicated_active: i64
+    # Deterministic telemetry
+    pool_restarts_total: i64
+    dedicated_failovers: i64
+    completed_in_pool: i64
+    completed_in_dedicated: i64
+    crashed_exhausted: i64
+    error: text
+
+struct CarbonPoolDispatchV1:
+    pool: CarbonProcessPoolV1
+    kind: i64
+    slot: i64
+    item_ids: [i64]
+    fiber_caps: FiberLaneCapsV1
+
+fn carbon_pool_config_default(pool_size: i64, fibers_per_process: i64) -> CarbonProcessPoolConfigV1:
+    val p = if pool_size > 0: pool_size else: 1
+    val f = if fibers_per_process > 0: fibers_per_process else: 4
+    val ded = if p > 1: p else: 2
+    CarbonProcessPoolConfigV1(
+        pool_size: p,
+        fibers_per_process: f,
+        max_dedicated_procs: ded,
+        max_pool_restarts: 4,
+        max_item_retries: 1,
+        heavy_threshold_bytes: 65536 * 64)
+
+fn _cp_order_lpt(weights: [i64]) -> [i64]:
+    val n = weights.len()
+    var arr: [i64] = []
+    for i in 0..n: arr = arr.push(i)
+    var i = 1
+    while i < n:
+        val key = arr[i]
+        val key_w = weights[key]
+        var j = i - 1
+        while j >= 0:
+            val cur = arr[j]
+            val cur_w = weights[cur]
+            if cur_w < key_w or (cur_w == key_w and cur > key):
+                arr[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        arr[j + 1] = key
+        i = i + 1
+    arr
+
+fn _cp_slot_fiber_caps(cfg: CarbonProcessPoolConfigV1) -> FiberLaneCapsV1:
+    var caps = fiber_lane_caps_carbon_default(cfg.fibers_per_process)
+    if cfg.heavy_threshold_bytes > 0:
+        caps.heavy_threshold_bytes = cfg.heavy_threshold_bytes
+    caps
+
+fn _cp_dedicated_fiber_caps(cfg: CarbonProcessPoolConfigV1) -> FiberLaneCapsV1:
+    FiberLaneCapsV1(
+        io_file: 1, io_cache: 1, cpu_parse: 1,
+        cpu_lower: 1, heavy: 1, net: 1,
+        heavy_threshold_bytes: cfg.heavy_threshold_bytes,
+        io_write: 1)
+
+fn carbon_pool_new(cfg: CarbonProcessPoolConfigV1, item_weights: [i64]) -> CarbonProcessPoolV1:
+    """Initialize a Carbon multi-process + multi-fiber pool with LPT ordering."""
+    var err = ""
+    if cfg.pool_size <= 0: err = "pool_size must be positive"
+    if cfg.fibers_per_process <= 0: err = "fibers_per_process must be positive"
+    if cfg.max_dedicated_procs <= 0: err = "max_dedicated_procs must be positive"
+    var slot_state: [i64] = []
+    var slot_restarts: [i64] = []
+    var slot_batches: [[i64]] = []
+    var s_idx = 0
+    while s_idx < cfg.pool_size:
+        slot_state = slot_state.push(CARBON_PROC_IDLE)
+        slot_restarts = slot_restarts.push(0)
+        var empty_batch: [i64] = []
+        slot_batches = slot_batches.push(empty_batch)
+        s_idx = s_idx + 1
+    var weights: [i64] = []
+    var states: [i64] = []
+    var modes: [i64] = []
+    var slots: [i64] = []
+    var attempts: [i64] = []
+    var errors: [text] = []
+    for w in item_weights:
+        weights = weights.push(if w > 0: w else: 0)
+        states = states.push(CARBON_ITEM_PENDING)
+        modes = modes.push(CARBON_MODE_POOLED)
+        slots = slots.push(-1)
+        attempts = attempts.push(0)
+        errors = errors.push("")
+    val pending = _cp_order_lpt(weights)
+    CarbonProcessPoolV1(
+        cfg: cfg,
+        slot_state: slot_state, slot_restarts: slot_restarts, slot_batches: slot_batches,
+        item_weight: weights, item_state: states, item_mode: modes,
+        item_slot: slots, item_attempts: attempts, item_error: errors,
+        pending_queue: pending, dedicated_queue: [], dedicated_active: 0,
+        pool_restarts_total: 0, dedicated_failovers: 0,
+        completed_in_pool: 0, completed_in_dedicated: 0,
+        crashed_exhausted: 0, error: err)
+
+fn _cp_has_live_pool_slot(pool: CarbonProcessPoolV1) -> bool:
+    for st in pool.slot_state:
+        if st == CARBON_PROC_IDLE or st == CARBON_PROC_RUNNING or st == CARBON_PROC_CRASHED:
+            return true
+    false
+
+fn carbon_pool_poll_dispatch(pool: CarbonProcessPoolV1) -> CarbonPoolDispatchV1:
+    """Non-blocking parent dispatch step:
+    1. Restart any crashed pool slot (if restarts remain and pending work exists).
+    2. Dispatch crash-escalated items onto dedicated isolated single-item processes.
+    3. Dispatch multi-fiber batches (up to `fibers_per_process`) to idle pooled processes.
+    If all pool slots are permanently DEAD, remaining pending items fall back to dedicated."""
+    val empty_caps = _cp_dedicated_fiber_caps(pool.cfg)
+    if pool.error != "":
+        return CarbonPoolDispatchV1(pool: pool, kind: CARBON_DISPATCH_NONE, slot: -1,
+            item_ids: [], fiber_caps: empty_caps)
+
+    # 1. Heal crashed pool slots first when pending work remains.
+    if pool.pending_queue.len() > 0:
+        var s = 0
+        while s < pool.slot_state.len():
+            if pool.slot_state[s] == CARBON_PROC_CRASHED:
+                if pool.slot_restarts[s] < pool.cfg.max_pool_restarts:
+                    var next_slot_state = pool.slot_state
+                    var next_restarts = pool.slot_restarts
+                    next_restarts[s] = next_restarts[s] + 1
+                    next_slot_state[s] = CARBON_PROC_IDLE
+                    val updated = CarbonProcessPoolV1(
+                        cfg: pool.cfg,
+                        slot_state: next_slot_state, slot_restarts: next_restarts,
+                        slot_batches: pool.slot_batches,
+                        item_weight: pool.item_weight, item_state: pool.item_state,
+                        item_mode: pool.item_mode, item_slot: pool.item_slot,
+                        item_attempts: pool.item_attempts, item_error: pool.item_error,
+                        pending_queue: pool.pending_queue, dedicated_queue: pool.dedicated_queue,
+                        dedicated_active: pool.dedicated_active,
+                        pool_restarts_total: pool.pool_restarts_total + 1,
+                        dedicated_failovers: pool.dedicated_failovers,
+                        completed_in_pool: pool.completed_in_pool,
+                        completed_in_dedicated: pool.completed_in_dedicated,
+                        crashed_exhausted: pool.crashed_exhausted, error: pool.error)
+                    return CarbonPoolDispatchV1(pool: updated, kind: CARBON_DISPATCH_RESTART_POOL,
+                        slot: s, item_ids: [], fiber_caps: _cp_slot_fiber_caps(pool.cfg))
+                else:
+                    var next_slot_state = pool.slot_state
+                    next_slot_state[s] = CARBON_PROC_DEAD
+                    val updated = CarbonProcessPoolV1(
+                        cfg: pool.cfg,
+                        slot_state: next_slot_state, slot_restarts: pool.slot_restarts,
+                        slot_batches: pool.slot_batches,
+                        item_weight: pool.item_weight, item_state: pool.item_state,
+                        item_mode: pool.item_mode, item_slot: pool.item_slot,
+                        item_attempts: pool.item_attempts, item_error: pool.item_error,
+                        pending_queue: pool.pending_queue, dedicated_queue: pool.dedicated_queue,
+                        dedicated_active: pool.dedicated_active,
+                        pool_restarts_total: pool.pool_restarts_total,
+                        dedicated_failovers: pool.dedicated_failovers,
+                        completed_in_pool: pool.completed_in_pool,
+                        completed_in_dedicated: pool.completed_in_dedicated,
+                        crashed_exhausted: pool.crashed_exhausted, error: pool.error)
+                    return carbon_pool_poll_dispatch(updated)
+            s = s + 1
+
+    # 2. Dispatch dedicated crash-failover processes (1 process = 1 fiber = 1 item).
+    if pool.dedicated_queue.len() > 0 and pool.dedicated_active < pool.cfg.max_dedicated_procs:
+        val item_id = pool.dedicated_queue[0]
+        var rest_ded: [i64] = []
+        var d_idx = 1
+        while d_idx < pool.dedicated_queue.len():
+            rest_ded = rest_ded.push(pool.dedicated_queue[d_idx])
+            d_idx = d_idx + 1
+        var next_states = pool.item_state
+        var next_modes = pool.item_mode
+        var next_slots = pool.item_slot
+        var next_attempts = pool.item_attempts
+        next_states[item_id] = CARBON_ITEM_IN_DEDICATED
+        next_modes[item_id] = CARBON_MODE_DEDICATED
+        next_slots[item_id] = -1
+        next_attempts[item_id] = next_attempts[item_id] + 1
+        val updated = CarbonProcessPoolV1(
+            cfg: pool.cfg,
+            slot_state: pool.slot_state, slot_restarts: pool.slot_restarts,
+            slot_batches: pool.slot_batches,
+            item_weight: pool.item_weight, item_state: next_states,
+            item_mode: next_modes, item_slot: next_slots,
+            item_attempts: next_attempts, item_error: pool.item_error,
+            pending_queue: pool.pending_queue, dedicated_queue: rest_ded,
+            dedicated_active: pool.dedicated_active + 1,
+            pool_restarts_total: pool.pool_restarts_total,
+            dedicated_failovers: pool.dedicated_failovers,
+            completed_in_pool: pool.completed_in_pool,
+            completed_in_dedicated: pool.completed_in_dedicated,
+            crashed_exhausted: pool.crashed_exhausted, error: pool.error)
+        return CarbonPoolDispatchV1(pool: updated, kind: CARBON_DISPATCH_DEDICATED,
+            slot: -1, item_ids: [item_id], fiber_caps: _cp_dedicated_fiber_caps(pool.cfg))
+
+    # 3. Dispatch multi-fiber batch to an idle pooled worker process.
+    if pool.pending_queue.len() > 0:
+        var s = 0
+        while s < pool.slot_state.len():
+            if pool.slot_state[s] == CARBON_PROC_IDLE:
+                val take = if pool.pending_queue.len() < pool.cfg.fibers_per_process:
+                    pool.pending_queue.len()
+                else:
+                    pool.cfg.fibers_per_process
+                var batch: [i64] = []
+                var rest_pend: [i64] = []
+                var next_states = pool.item_state
+                var next_modes = pool.item_mode
+                var next_slots = pool.item_slot
+                var next_attempts = pool.item_attempts
+                var p_idx = 0
+                while p_idx < pool.pending_queue.len():
+                    val id = pool.pending_queue[p_idx]
+                    if p_idx < take:
+                        batch = batch.push(id)
+                        next_states[id] = CARBON_ITEM_IN_POOL
+                        next_modes[id] = CARBON_MODE_POOLED
+                        next_slots[id] = s
+                        next_attempts[id] = next_attempts[id] + 1
+                    else:
+                        rest_pend = rest_pend.push(id)
+                    p_idx = p_idx + 1
+                var next_slot_state = pool.slot_state
+                var next_batches = pool.slot_batches
+                next_slot_state[s] = CARBON_PROC_RUNNING
+                next_batches[s] = batch
+                val updated = CarbonProcessPoolV1(
+                    cfg: pool.cfg,
+                    slot_state: next_slot_state, slot_restarts: pool.slot_restarts,
+                    slot_batches: next_batches,
+                    item_weight: pool.item_weight, item_state: next_states,
+                    item_mode: next_modes, item_slot: next_slots,
+                    item_attempts: next_attempts, item_error: pool.item_error,
+                    pending_queue: rest_pend, dedicated_queue: pool.dedicated_queue,
+                    dedicated_active: pool.dedicated_active,
+                    pool_restarts_total: pool.pool_restarts_total,
+                    dedicated_failovers: pool.dedicated_failovers,
+                    completed_in_pool: pool.completed_in_pool,
+                    completed_in_dedicated: pool.completed_in_dedicated,
+                    crashed_exhausted: pool.crashed_exhausted, error: pool.error)
+                return CarbonPoolDispatchV1(pool: updated, kind: CARBON_DISPATCH_POOL_BATCH,
+                    slot: s, item_ids: batch, fiber_caps: _cp_slot_fiber_caps(pool.cfg))
+            s = s + 1
+
+        # Fallback if every pooled worker slot is permanently DEAD: drain remaining
+        # pending items safely through dedicated isolated single-item processes.
+        if not _cp_has_live_pool_slot(pool) and pool.dedicated_active < pool.cfg.max_dedicated_procs:
+            val item_id = pool.pending_queue[0]
+            var rest_pend: [i64] = []
+            var p_idx = 1
+            while p_idx < pool.pending_queue.len():
+                rest_pend = rest_pend.push(pool.pending_queue[p_idx])
+                p_idx = p_idx + 1
+            var next_states = pool.item_state
+            var next_modes = pool.item_mode
+            var next_slots = pool.item_slot
+            var next_attempts = pool.item_attempts
+            next_states[item_id] = CARBON_ITEM_IN_DEDICATED
+            next_modes[item_id] = CARBON_MODE_DEDICATED
+            next_slots[item_id] = -1
+            next_attempts[item_id] = next_attempts[item_id] + 1
+            val updated = CarbonProcessPoolV1(
+                cfg: pool.cfg,
+                slot_state: pool.slot_state, slot_restarts: pool.slot_restarts,
+                slot_batches: pool.slot_batches,
+                item_weight: pool.item_weight, item_state: next_states,
+                item_mode: next_modes, item_slot: next_slots,
+                item_attempts: next_attempts, item_error: pool.item_error,
+                pending_queue: rest_pend, dedicated_queue: pool.dedicated_queue,
+                dedicated_active: pool.dedicated_active + 1,
+                pool_restarts_total: pool.pool_restarts_total,
+                dedicated_failovers: pool.dedicated_failovers + 1,
+                completed_in_pool: pool.completed_in_pool,
+                completed_in_dedicated: pool.completed_in_dedicated,
+                crashed_exhausted: pool.crashed_exhausted, error: pool.error)
+            return CarbonPoolDispatchV1(pool: updated, kind: CARBON_DISPATCH_DEDICATED,
+                slot: -1, item_ids: [item_id], fiber_caps: _cp_dedicated_fiber_caps(pool.cfg))
+
+    CarbonPoolDispatchV1(pool: pool, kind: CARBON_DISPATCH_NONE, slot: -1,
+        item_ids: [], fiber_caps: empty_caps)
+
+fn carbon_pool_item_done(pool: CarbonProcessPoolV1, item_id: i64, ok: bool,
+        error_msg: text) -> CarbonProcessPoolV1:
+    """Parent commits durable completion of one fiber item (pooled or dedicated)."""
+    if item_id < 0 or item_id >= pool.item_state.len(): return pool
+    val cur_st = pool.item_state[item_id]
+    if cur_st != CARBON_ITEM_IN_POOL and cur_st != CARBON_ITEM_IN_DEDICATED:
+        return pool
+    var next_states = pool.item_state
+    var next_errors = pool.item_error
+    var next_slots = pool.item_slot
+    var next_slot_state = pool.slot_state
+    var next_batches = pool.slot_batches
+    var next_ded_active = pool.dedicated_active
+    var next_comp_pool = pool.completed_in_pool
+    var next_comp_ded = pool.completed_in_dedicated
+
+    next_states[item_id] = if ok: CARBON_ITEM_DONE else: CARBON_ITEM_FAILED
+    next_errors[item_id] = if ok: "" else: error_msg
+    val slot = pool.item_slot[item_id]
+    next_slots[item_id] = -1
+
+    if cur_st == CARBON_ITEM_IN_DEDICATED:
+        if next_ded_active > 0: next_ded_active = next_ded_active - 1
+        next_comp_ded = next_comp_ded + 1
+    else:
+        next_comp_pool = next_comp_pool + 1
+        if slot >= 0 and slot < next_batches.len():
+            var remaining: [i64] = []
+            for id in next_batches[slot]:
+                if id != item_id: remaining = remaining.push(id)
+            next_batches[slot] = remaining
+            if remaining.len() == 0 and next_slot_state[slot] == CARBON_PROC_RUNNING:
+                next_slot_state[slot] = CARBON_PROC_IDLE
+
+    CarbonProcessPoolV1(
+        cfg: pool.cfg,
+        slot_state: next_slot_state, slot_restarts: pool.slot_restarts,
+        slot_batches: next_batches,
+        item_weight: pool.item_weight, item_state: next_states,
+        item_mode: pool.item_mode, item_slot: next_slots,
+        item_attempts: pool.item_attempts, item_error: next_errors,
+        pending_queue: pool.pending_queue, dedicated_queue: pool.dedicated_queue,
+        dedicated_active: next_ded_active,
+        pool_restarts_total: pool.pool_restarts_total,
+        dedicated_failovers: pool.dedicated_failovers,
+        completed_in_pool: next_comp_pool,
+        completed_in_dedicated: next_comp_ded,
+        crashed_exhausted: pool.crashed_exhausted, error: pool.error)
+
+fn carbon_pool_process_crashed(pool: CarbonProcessPoolV1, slot: i64,
+        reason: text) -> CarbonProcessPoolV1:
+    """Atomic crash failover for a pooled multi-fiber process:
+    - Marks pool `slot` as CRASHED so next dispatch restarts a replacement worker.
+    - Preserves any items that already committed DONE/FAILED before the crash.
+    - Escalates every still-in-flight fiber in `slot`'s batch into `dedicated_queue`
+      so each runs in its own isolated dedicated process (1 process = 1 fiber)."""
+    if slot < 0 or slot >= pool.slot_state.len(): return pool
+    var next_slot_state = pool.slot_state
+    var next_batches = pool.slot_batches
+    var next_states = pool.item_state
+    var next_modes = pool.item_mode
+    var next_slots = pool.item_slot
+    var next_errors = pool.item_error
+    var next_ded = pool.dedicated_queue
+    var next_failovers = pool.dedicated_failovers
+    var next_exhausted = pool.crashed_exhausted
+    val crash_msg = if reason != "": reason else: "pooled worker process crashed"
+
+    next_slot_state[slot] = CARBON_PROC_CRASHED
+    val active_batch = next_batches[slot]
+    var cleared: [i64] = []
+    next_batches[slot] = cleared
+
+    val max_attempts = pool.cfg.max_item_retries + 1
+    for id in active_batch:
+        if next_states[id] == CARBON_ITEM_IN_POOL:
+            next_slots[id] = -1
+            next_modes[id] = CARBON_MODE_DEDICATED
+            if pool.item_attempts[id] < max_attempts:
+                next_states[id] = CARBON_ITEM_PENDING
+                next_ded = next_ded.push(id)
+                next_failovers = next_failovers + 1
+            else:
+                next_states[id] = CARBON_ITEM_EXHAUSTED
+                next_errors[id] = crash_msg
+                next_exhausted = next_exhausted + 1
+
+    CarbonProcessPoolV1(
+        cfg: pool.cfg,
+        slot_state: next_slot_state, slot_restarts: pool.slot_restarts,
+        slot_batches: next_batches,
+        item_weight: pool.item_weight, item_state: next_states,
+        item_mode: next_modes, item_slot: next_slots,
+        item_attempts: pool.item_attempts, item_error: next_errors,
+        pending_queue: pool.pending_queue, dedicated_queue: next_ded,
+        dedicated_active: pool.dedicated_active,
+        pool_restarts_total: pool.pool_restarts_total,
+        dedicated_failovers: next_failovers,
+        completed_in_pool: pool.completed_in_pool,
+        completed_in_dedicated: pool.completed_in_dedicated,
+        crashed_exhausted: next_exhausted, error: pool.error)
+
+fn carbon_pool_dedicated_crashed(pool: CarbonProcessPoolV1, item_id: i64,
+        reason: text) -> CarbonProcessPoolV1:
+    """Crash handler for an isolated dedicated single-item process."""
+    if item_id < 0 or item_id >= pool.item_state.len(): return pool
+    if pool.item_state[item_id] != CARBON_ITEM_IN_DEDICATED: return pool
+    var next_states = pool.item_state
+    var next_errors = pool.item_error
+    var next_ded = pool.dedicated_queue
+    var next_ded_active = if pool.dedicated_active > 0: pool.dedicated_active - 1 else: 0
+    var next_failovers = pool.dedicated_failovers
+    var next_exhausted = pool.crashed_exhausted
+    val crash_msg = if reason != "": reason else: "dedicated isolated process crashed"
+    val max_attempts = pool.cfg.max_item_retries + 1
+    if pool.item_attempts[item_id] < max_attempts:
+        next_states[item_id] = CARBON_ITEM_PENDING
+        next_ded = next_ded.push(item_id)
+        next_failovers = next_failovers + 1
+    else:
+        next_states[item_id] = CARBON_ITEM_EXHAUSTED
+        next_errors[item_id] = crash_msg
+        next_exhausted = next_exhausted + 1
+    CarbonProcessPoolV1(
+        cfg: pool.cfg,
+        slot_state: pool.slot_state, slot_restarts: pool.slot_restarts,
+        slot_batches: pool.slot_batches,
+        item_weight: pool.item_weight, item_state: next_states,
+        item_mode: pool.item_mode, item_slot: pool.item_slot,
+        item_attempts: pool.item_attempts, item_error: next_errors,
+        pending_queue: pool.pending_queue, dedicated_queue: next_ded,
+        dedicated_active: next_ded_active,
+        pool_restarts_total: pool.pool_restarts_total,
+        dedicated_failovers: next_failovers,
+        completed_in_pool: pool.completed_in_pool,
+        completed_in_dedicated: pool.completed_in_dedicated,
+        crashed_exhausted: next_exhausted, error: pool.error)
+
+fn carbon_pool_all_done(pool: CarbonProcessPoolV1) -> bool:
+    if pool.dedicated_active > 0: return false
+    if pool.pending_queue.len() > 0 or pool.dedicated_queue.len() > 0: return false
+    for st in pool.item_state:
+        if st != CARBON_ITEM_DONE and st != CARBON_ITEM_FAILED and st != CARBON_ITEM_EXHAUSTED:
+            return false
+    true
+
+fn carbon_pool_receipt_sdn(pool: CarbonProcessPoolV1) -> text:
+    """Deterministic SDN receipt for Carbon process-pool + crash-failover runs."""
+    var out = "schema: simple-carbon-process-pool-v1\n"
+    out = out + "pool_size: {pool.cfg.pool_size}\n"
+    out = out + "fibers_per_process: {pool.cfg.fibers_per_process}\n"
+    out = out + "max_dedicated_procs: {pool.cfg.max_dedicated_procs}\n"
+    out = out + "items_total: {pool.item_state.len()}\n"
+    out = out + "pool_restarts_total: {pool.pool_restarts_total}\n"
+    out = out + "dedicated_failovers: {pool.dedicated_failovers}\n"
+    out = out + "completed_in_pool: {pool.completed_in_pool}\n"
+    out = out + "completed_in_dedicated: {pool.completed_in_dedicated}\n"
+    out = out + "crashed_exhausted: {pool.crashed_exhausted}\n"
+    out
+
+# ============================================================================
+# Wave 4: Bounded Byte-Token Async Pipeline, Adaptive Stage Concurrency,
+# SCC/Macro/AOP Barriers & Guaranteed Cancellation Resource Cleanup
+# ============================================================================
+
+pub val PIPELINE_STAGE_READ: i64 = 0
+pub val PIPELINE_STAGE_PARSE_IFACE: i64 = 1
+pub val PIPELINE_STAGE_SEMANTIC_SCC: i64 = 2
+pub val PIPELINE_STAGE_LOWER_CODEGEN: i64 = 3
+pub val PIPELINE_STAGE_ASYNC_WRITE: i64 = 4
+pub val PIPELINE_STAGE_DONE: i64 = 5
+pub val PIPELINE_STAGE_CANCELLED: i64 = 6
+pub val PIPELINE_STAGE_COUNT: i64 = 5
+
+@allow(primitive_api) # reason: byte-token admission outcome pairing updated scheduler with boolean grant flag
+pub struct FiberTokenAcquireV1:
+    sched: FiberSchedV1
+    acquired: bool
+
+@allow(primitive_api) # reason: acquires raw byte tokens against scheduler backpressure ceiling
+pub fn fiber_sched_acquire_byte_tokens(sched: FiberSchedV1, tokens: i64) -> FiberTokenAcquireV1:
+    """Acquire `tokens` from `max_queued_bytes` backpressure ceiling without exceeding cap."""
+    val need = if tokens > 0: tokens else: 0
+    if need == 0:
+        return FiberTokenAcquireV1(sched: sched, acquired: true)
+    if sched.max_queued_bytes > 0 and sched.queued_bytes + need > sched.max_queued_bytes:
+        val paused = _fs_add_backpressure_pauses(sched, 1)
+        return FiberTokenAcquireV1(sched: paused, acquired: false)
+    FiberTokenAcquireV1(sched: fiber_sched_queue_bytes_add(sched, need), acquired: true)
+
+@allow(primitive_api) # reason: releases raw byte tokens back to scheduler backpressure ceiling
+pub fn fiber_sched_release_byte_tokens(sched: FiberSchedV1, tokens: i64) -> FiberSchedV1:
+    """Release byte tokens back to the bounded queue ceiling."""
+    fiber_sched_queue_bytes_release(sched, tokens)
+
+@allow(primitive_api) # reason: computes adaptive lane concurrency caps from base worker and IO slot counts
+pub fn fiber_sched_adapt_lane_caps(sched: FiberSchedV1, base_workers: i64, base_io: i64) -> FiberLaneCapsV1:
+    """Adapt stage concurrency caps from memory pressure and byte-token utilization.
+    High pressure throttles upstream prefetch/parse while keeping lower/write draining."""
+    val w = if base_workers > 0: base_workers else: 1
+    val io = if base_io > 0: base_io else: 1
+    val mem_high = sched.budget > 0 and (sched.reserved * 4 >= sched.budget * 3)
+    val tok_high = sched.max_queued_bytes > 0 and (sched.queued_bytes * 4 >= sched.max_queued_bytes * 3)
+    val heavy_cap = if w >= 4: w / 2 else: 1
+    if mem_high or tok_high:
+        return FiberLaneCapsV1(
+            io_file: 1,
+            io_cache: if io > 1: io / 2 else: 1,
+            cpu_parse: 1,
+            cpu_lower: w,
+            heavy: 1,
+            net: 1,
+            heavy_threshold_bytes: sched.heavy_threshold_bytes,
+            io_write: io)
+    FiberLaneCapsV1(
+        io_file: io,
+        io_cache: if io > 2: io else: 2,
+        cpu_parse: w,
+        cpu_lower: w,
+        heavy: heavy_cap,
+        net: if io > 2: io / 2 else: 1,
+        heavy_threshold_bytes: sched.heavy_threshold_bytes,
+        io_write: io)
+
+pub fn fiber_sched_cancel_cleanup(sched: FiberSchedV1, reason: text = "cancelled") -> FiberSchedV1:
+    """Abort scheduler, zero reserved/queued_bytes/inflight, and record cancellation."""
+    val aborted = fiber_sched_abort(sched)
+    val msg = if aborted.error != "": aborted.error elif reason != "": reason else: "cancelled"
+    _fs_with_error(aborted, msg)
+
+@allow(primitive_api) # reason: dense pipeline unit descriptor carrying byte estimates, IO tokens, and barrier flags
+pub struct PipelineUnitV1:
+    unit_id: text
+    scc_id: text
+    est_bytes: i64
+    io_tokens: i64
+    has_macro_barrier: bool
+    has_aop_barrier: bool
+    dependencies: [text]
+
+@allow(primitive_api) # reason: bounded byte-token pipeline configuration carrying worker, IO, memory, and token ceilings
+pub struct ByteTokenPipelineConfigV1:
+    workers: i64
+    io_concurrency: i64
+    mem_budget: i64
+    max_total_byte_tokens: i64
+    stage_token_caps: [i64]
+    heavy_threshold_bytes: i64
+
+@allow(primitive_api) # reason: SoA pipeline state tracking byte-token watermarks, stalls, barriers, and cleanup totals
+pub struct ByteTokenPipelineV1:
+    cfg: ByteTokenPipelineConfigV1
+    sched: FiberSchedV1
+    units: [PipelineUnitV1]
+    unit_index: Dict<text, i64>
+    unit_dep_indices: [[i64]]
+    unit_stage: [i64]
+    unit_inflight: [bool]
+    unit_held_tokens: [i64]
+    unit_held_mem: [i64]
+    unit_handles: [text]
+    stage_inflight: [i64]
+    stage_caps: [i64]
+    stage_used_tokens: [i64]
+    stage_peak_tokens: [i64]
+    stage_completed: [i64]
+    used_total_tokens: i64
+    peak_total_tokens: i64
+    backpressure_stalls: i64
+    barrier_waits: i64
+    adaptive_throttles: i64
+    cancelled: bool
+    cleaned_handles: [text]
+    cleaned_tokens: i64
+    cleaned_mem_bytes: i64
+    error: text
+
+@allow(primitive_api) # reason: pipeline admission decision returning boolean grant, dense unit index, and stage ID
+pub struct ByteTokenPipelineDispatchV1:
+    pipeline: ByteTokenPipelineV1
+    admitted: bool
+    unit_index: i64
+    stage: i64
+
+@allow(primitive_api) # reason: constructs bounded byte-token pipeline config from worker, IO, memory, and token limits
+pub fn pipeline_config_default_v1(
+    workers: i64,
+    io_concurrency: i64,
+    mem_budget: i64,
+    max_total_byte_tokens: i64
+) -> ByteTokenPipelineConfigV1:
+    val w = if workers > 0: workers else: 1
+    val io = if io_concurrency > 0: io_concurrency else: 1
+    val mem = if mem_budget > 0: mem_budget else: 1048576
+    val max_tok = if max_total_byte_tokens > 0: max_total_byte_tokens else: 65536
+    val per_stage = if max_tok / 2 > 0: max_tok / 2 else: max_tok
+    ByteTokenPipelineConfigV1(
+        workers: w,
+        io_concurrency: io,
+        mem_budget: mem,
+        max_total_byte_tokens: max_tok,
+        stage_token_caps: [per_stage, per_stage, per_stage, per_stage, max_tok],
+        heavy_threshold_bytes: 65536 * 64)
+
+fn _pl_zero_stages() -> [i64]:
+    [0, 0, 0, 0, 0]
+
+fn _pl_clone_i64(src: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in src: out = out.push(v)
+    out
+
+fn _pl_clone_bool(src: [bool]) -> [bool]:
+    var out: [bool] = []
+    for v in src: out = out.push(v)
+    out
+
+fn _pl_clone_text(src: [text]) -> [text]:
+    var out: [text] = []
+    for v in src: out = out.push(v)
+    out
+
+fn _pl_make(
+    cfg: ByteTokenPipelineConfigV1,
+    sched: FiberSchedV1,
+    units: [PipelineUnitV1],
+    unit_index: Dict<text, i64>,
+    unit_dep_indices: [[i64]],
+    unit_stage: [i64],
+    unit_inflight: [bool],
+    unit_held_tokens: [i64],
+    unit_held_mem: [i64],
+    unit_handles: [text],
+    stage_inflight: [i64],
+    stage_caps: [i64],
+    stage_used_tokens: [i64],
+    stage_peak_tokens: [i64],
+    stage_completed: [i64],
+    used_total_tokens: i64,
+    peak_total_tokens: i64,
+    backpressure_stalls: i64,
+    barrier_waits: i64,
+    adaptive_throttles: i64,
+    cancelled: bool,
+    cleaned_handles: [text],
+    cleaned_tokens: i64,
+    cleaned_mem_bytes: i64,
+    error: text
+) -> ByteTokenPipelineV1:
+    ByteTokenPipelineV1(
+        cfg: cfg, sched: sched, units: units, unit_index: unit_index,
+        unit_dep_indices: unit_dep_indices, unit_stage: unit_stage,
+        unit_inflight: unit_inflight, unit_held_tokens: unit_held_tokens,
+        unit_held_mem: unit_held_mem, unit_handles: unit_handles,
+        stage_inflight: stage_inflight, stage_caps: stage_caps,
+        stage_used_tokens: stage_used_tokens, stage_peak_tokens: stage_peak_tokens,
+        stage_completed: stage_completed, used_total_tokens: used_total_tokens,
+        peak_total_tokens: peak_total_tokens, backpressure_stalls: backpressure_stalls,
+        barrier_waits: barrier_waits, adaptive_throttles: adaptive_throttles,
+        cancelled: cancelled, cleaned_handles: cleaned_handles,
+        cleaned_tokens: cleaned_tokens, cleaned_mem_bytes: cleaned_mem_bytes,
+        error: error)
+
+pub fn pipeline_new_v1(cfg: ByteTokenPipelineConfigV1, units: [PipelineUnitV1]) -> ByteTokenPipelineV1:
+    var err = ""
+    if cfg.workers <= 0 or cfg.io_concurrency <= 0 or cfg.mem_budget <= 0 or cfg.max_total_byte_tokens <= 0:
+        err = "pipeline config limits must be positive"
+    if cfg.stage_token_caps.len() != PIPELINE_STAGE_COUNT:
+        err = "pipeline requires 5 stage token caps"
+    var worker_sockets: [i64] = []
+    var w_idx: i64 = 0
+    while w_idx < (if cfg.workers > 0: cfg.workers else: 1):
+        worker_sockets = worker_sockets.push(0)
+        w_idx = w_idx + 1
+    var sched = fiber_sched_with_lanes(
+        fiber_sched_new(worker_sockets, if cfg.mem_budget > 0: cfg.mem_budget else: 1),
+        fiber_lane_caps_carbon_default(cfg.workers))
+    sched = fiber_sched_set_max_queued_bytes(sched, cfg.max_total_byte_tokens)
+    var unit_index: Dict<text, i64> = {}
+    for i in 0..units.len():
+        val uid = units[i].unit_id
+        if uid == "" or unit_index.contains_key(uid):
+            err = "invalid or duplicate pipeline unit_id"
+        else:
+            unit_index[uid] = i
+    var dep_indices: [[i64]] = []
+    var stages: [i64] = []
+    var inflight: [bool] = []
+    var held_tok: [i64] = []
+    var held_mem: [i64] = []
+    var handles: [text] = []
+    for i in 0..units.len():
+        var deps: [i64] = []
+        for dep_id in units[i].dependencies:
+            if not unit_index.contains_key(dep_id):
+                err = "unknown pipeline dependency: " + dep_id
+            else:
+                deps = deps.push(unit_index[dep_id])
+        dep_indices = dep_indices.push(deps)
+        stages = stages.push(PIPELINE_STAGE_READ)
+        inflight = inflight.push(false)
+        held_tok = held_tok.push(0)
+        held_mem = held_mem.push(0)
+        handles = handles.push("")
+    val init_caps = [cfg.io_concurrency, cfg.workers, cfg.workers, cfg.workers, cfg.io_concurrency]
+    _pl_make(
+        cfg, sched, units, unit_index, dep_indices, stages, inflight,
+        held_tok, held_mem, handles,
+        _pl_zero_stages(), init_caps, _pl_zero_stages(), _pl_zero_stages(), _pl_zero_stages(),
+        0, 0, 0, 0, 0, false, [], 0, 0, err)
+
+fn _pipeline_stage_barrier_ready_v1(p: ByteTokenPipelineV1, u_idx: i64, stage: i64) -> bool:
+    if stage == PIPELINE_STAGE_READ or stage == PIPELINE_STAGE_PARSE_IFACE:
+        return true
+    val u = p.units[u_idx]
+    val deps = p.unit_dep_indices[u_idx]
+    if stage == PIPELINE_STAGE_SEMANTIC_SCC:
+        for d in deps:
+            if p.unit_stage[d] < PIPELINE_STAGE_SEMANTIC_SCC:
+                return false
+            val dep_u = p.units[d]
+            val cross_scc = dep_u.scc_id != u.scc_id or u.scc_id == "" or dep_u.scc_id == ""
+            val barrier = cross_scc or dep_u.has_macro_barrier or dep_u.has_aop_barrier or u.has_macro_barrier or u.has_aop_barrier
+            if barrier and p.unit_stage[d] < PIPELINE_STAGE_LOWER_CODEGEN:
+                return false
+        return true
+    if stage == PIPELINE_STAGE_LOWER_CODEGEN:
+        for d in deps:
+            if p.unit_stage[d] < PIPELINE_STAGE_LOWER_CODEGEN:
+                return false
+        return true
+    true
+
+pub fn pipeline_adapt_concurrency_v1(p: ByteTokenPipelineV1) -> ByteTokenPipelineV1:
+    """Adapt upstream vs downstream stage concurrency based on memory and token pressure."""
+    if p.cancelled or p.error != "":
+        return p
+    val mem_high = p.cfg.mem_budget > 0 and (p.sched.reserved * 4 >= p.cfg.mem_budget * 3)
+    val tok_high = p.cfg.max_total_byte_tokens > 0 and (p.used_total_tokens * 4 >= p.cfg.max_total_byte_tokens * 3)
+    val mem_low = p.sched.reserved * 2 <= p.cfg.mem_budget
+    val tok_low = p.used_total_tokens * 2 <= p.cfg.max_total_byte_tokens
+    var next_caps = _pl_clone_i64(p.stage_caps)
+    var next_throttles = p.adaptive_throttles
+    if mem_high or tok_high:
+        if next_caps[PIPELINE_STAGE_READ] > 1 or next_caps[PIPELINE_STAGE_PARSE_IFACE] > 1:
+            next_throttles = next_throttles + 1
+        next_caps[PIPELINE_STAGE_READ] = 1
+        next_caps[PIPELINE_STAGE_PARSE_IFACE] = 1
+        next_caps[PIPELINE_STAGE_LOWER_CODEGEN] = p.cfg.workers
+        next_caps[PIPELINE_STAGE_ASYNC_WRITE] = p.cfg.io_concurrency
+    elif mem_low and tok_low:
+        next_caps[PIPELINE_STAGE_READ] = p.cfg.io_concurrency
+        next_caps[PIPELINE_STAGE_PARSE_IFACE] = p.cfg.workers
+        next_caps[PIPELINE_STAGE_SEMANTIC_SCC] = p.cfg.workers
+        next_caps[PIPELINE_STAGE_LOWER_CODEGEN] = p.cfg.workers
+        next_caps[PIPELINE_STAGE_ASYNC_WRITE] = p.cfg.io_concurrency
+    _pl_make(
+        p.cfg, p.sched, p.units, p.unit_index, p.unit_dep_indices,
+        p.unit_stage, p.unit_inflight, p.unit_held_tokens, p.unit_held_mem, p.unit_handles,
+        p.stage_inflight, next_caps, p.stage_used_tokens, p.stage_peak_tokens, p.stage_completed,
+        p.used_total_tokens, p.peak_total_tokens, p.backpressure_stalls,
+        p.barrier_waits, next_throttles, p.cancelled, p.cleaned_handles,
+        p.cleaned_tokens, p.cleaned_mem_bytes, p.error)
+
+pub fn pipeline_poll_ready_v1(p0: ByteTokenPipelineV1) -> ByteTokenPipelineDispatchV1:
+    """Admit next overlapped pipeline step in drain-first stage order while honoring
+    bounded byte-token queues, memory budget, and SCC/macro/AOP barriers."""
+    if p0.cancelled or p0.error != "":
+        return ByteTokenPipelineDispatchV1(pipeline: p0, admitted: false, unit_index: -1, stage: -1)
+    var p = pipeline_adapt_concurrency_v1(p0)
+    var total_inflight: i64 = 0
+    for c in p.stage_inflight: total_inflight = total_inflight + c
+    var next_stalls = p.backpressure_stalls
+    var next_waits = p.barrier_waits
+    var first_barrier_ready_idx: i64 = -1
+    var first_barrier_ready_stage: i64 = -1
+    val drain_order = [
+        PIPELINE_STAGE_ASYNC_WRITE,
+        PIPELINE_STAGE_LOWER_CODEGEN,
+        PIPELINE_STAGE_SEMANTIC_SCC,
+        PIPELINE_STAGE_PARSE_IFACE,
+        PIPELINE_STAGE_READ
+    ]
+    for stage in drain_order:
+        if p.stage_inflight[stage] >= p.stage_caps[stage]:
+            continue
+        for u_idx in 0..p.units.len():
+            if p.unit_inflight[u_idx] or p.unit_stage[u_idx] != stage:
+                continue
+            if not _pipeline_stage_barrier_ready_v1(p, u_idx, stage):
+                next_waits = next_waits + 1
+                continue
+            if first_barrier_ready_idx < 0:
+                first_barrier_ready_idx = u_idx
+                first_barrier_ready_stage = stage
+            val u = p.units[u_idx]
+            val tok_req = if u.io_tokens > 0: u.io_tokens else: 1
+            val delta_global = if stage == PIPELINE_STAGE_READ: tok_req else: 0
+            val delta_stage = if stage == PIPELINE_STAGE_ASYNC_WRITE: 0 else: tok_req
+            val delta_mem = if stage == PIPELINE_STAGE_READ: (if u.est_bytes > 0: u.est_bytes else: 0) else: 0
+            val fits_global = p.used_total_tokens + delta_global <= p.cfg.max_total_byte_tokens
+            val fits_stage = p.stage_used_tokens[stage] + delta_stage <= p.cfg.stage_token_caps[stage]
+            val fits_mem = p.sched.reserved + delta_mem <= p.cfg.mem_budget
+            if fits_global and fits_stage and fits_mem:
+                return _pl_admit_unit(p, u_idx, stage, delta_global, delta_stage, delta_mem,
+                    next_stalls, next_waits, false)
+            else:
+                next_stalls = next_stalls + 1
+    # Progress rule: if nothing is currently inflight anywhere in the pipeline
+    # and a barrier-ready unit exists, admit it as an overcommit so we never deadlock.
+    if total_inflight == 0 and first_barrier_ready_idx >= 0:
+        val u_idx = first_barrier_ready_idx
+        val stage = first_barrier_ready_stage
+        val u = p.units[u_idx]
+        val tok_req = if u.io_tokens > 0: u.io_tokens else: 1
+        val delta_global = if stage == PIPELINE_STAGE_READ: tok_req else: 0
+        val delta_stage = if stage == PIPELINE_STAGE_ASYNC_WRITE: 0 else: tok_req
+        val delta_mem = if stage == PIPELINE_STAGE_READ: (if u.est_bytes > 0: u.est_bytes else: 0) else: 0
+        return _pl_admit_unit(p, u_idx, stage, delta_global, delta_stage, delta_mem,
+            next_stalls, next_waits, true)
+    val updated = _pl_make(
+        p.cfg, p.sched, p.units, p.unit_index, p.unit_dep_indices,
+        p.unit_stage, p.unit_inflight, p.unit_held_tokens, p.unit_held_mem, p.unit_handles,
+        p.stage_inflight, p.stage_caps, p.stage_used_tokens, p.stage_peak_tokens, p.stage_completed,
+        p.used_total_tokens, p.peak_total_tokens, next_stalls,
+        next_waits, p.adaptive_throttles, p.cancelled, p.cleaned_handles,
+        p.cleaned_tokens, p.cleaned_mem_bytes, p.error)
+    ByteTokenPipelineDispatchV1(pipeline: updated, admitted: false, unit_index: -1, stage: -1)
+
+fn _pl_admit_unit(
+    p: ByteTokenPipelineV1,
+    u_idx: i64,
+    stage: i64,
+    delta_global: i64,
+    delta_stage: i64,
+    delta_mem: i64,
+    stalls: i64,
+    waits: i64,
+    overcommit: bool
+) -> ByteTokenPipelineDispatchV1:
+    var next_inflight = _pl_clone_bool(p.unit_inflight)
+    var next_held_tok = _pl_clone_i64(p.unit_held_tokens)
+    var next_held_mem = _pl_clone_i64(p.unit_held_mem)
+    var next_handles = _pl_clone_text(p.unit_handles)
+    var next_st_inf = _pl_clone_i64(p.stage_inflight)
+    var next_st_tok = _pl_clone_i64(p.stage_used_tokens)
+    var next_st_peak = _pl_clone_i64(p.stage_peak_tokens)
+    next_inflight[u_idx] = true
+    next_held_tok[u_idx] = next_held_tok[u_idx] + delta_global
+    next_held_mem[u_idx] = next_held_mem[u_idx] + delta_mem
+    next_handles[u_idx] = "handle:" + p.units[u_idx].unit_id + ":stage" + str(stage)
+    next_st_inf[stage] = next_st_inf[stage] + 1
+    next_st_tok[stage] = next_st_tok[stage] + delta_stage
+    if next_st_tok[stage] > next_st_peak[stage]:
+        next_st_peak[stage] = next_st_tok[stage]
+    val next_global_tok = p.used_total_tokens + delta_global
+    val next_global_peak = if next_global_tok > p.peak_total_tokens: next_global_tok else: p.peak_total_tokens
+    val next_sched = FiberSchedV1(
+        budget: p.sched.budget,
+        reserved: p.sched.reserved + delta_mem,
+        overcommits: if overcommit: p.sched.overcommits + 1 else: p.sched.overcommits,
+        worker_socket: p.sched.worker_socket, queues: p.sched.queues,
+        fiber_state: p.sched.fiber_state, fiber_est: p.sched.fiber_est,
+        fiber_worker: p.sched.fiber_worker, fiber_token: p.sched.fiber_token,
+        fiber_class: p.sched.fiber_class, pending: p.sched.pending,
+        lane_caps: p.sched.lane_caps, lane_inflight: p.sched.lane_inflight,
+        lane_peaks: p.sched.lane_peaks, lane_completed: p.sched.lane_completed,
+        heavy_threshold_bytes: p.sched.heavy_threshold_bytes,
+        steals_local: p.sched.steals_local, steals_remote: p.sched.steals_remote,
+        external_inflight: p.sched.external_inflight, error: p.sched.error,
+        queued_bytes: next_global_tok,
+        max_queued_bytes: p.sched.max_queued_bytes,
+        peak_queued_bytes: next_global_peak,
+        backpressure_pauses: stalls)
+    val updated = _pl_make(
+        p.cfg, next_sched, p.units, p.unit_index, p.unit_dep_indices,
+        p.unit_stage, next_inflight, next_held_tok, next_held_mem, next_handles,
+        next_st_inf, p.stage_caps, next_st_tok, next_st_peak, p.stage_completed,
+        next_global_tok, next_global_peak, stalls,
+        waits, p.adaptive_throttles, p.cancelled, p.cleaned_handles,
+        p.cleaned_tokens, p.cleaned_mem_bytes, p.error)
+    ByteTokenPipelineDispatchV1(pipeline: updated, admitted: true, unit_index: u_idx, stage: stage)
+
+@allow(primitive_api) # reason: transitions dense unit index and pipeline stage ID upon stage completion
+pub fn pipeline_complete_stage_v1(p: ByteTokenPipelineV1, u_idx: i64, stage: i64) -> ByteTokenPipelineV1:
+    """Complete one inflight stage for `u_idx`, clean its stage handle, and release
+    held byte tokens & memory admission when `PIPELINE_STAGE_ASYNC_WRITE` finishes."""
+    if p.cancelled or p.error != "":
+        return p
+    if u_idx < 0 or u_idx >= p.units.len() or stage < 0 or stage >= PIPELINE_STAGE_COUNT:
+        return _pl_make(
+            p.cfg, p.sched, p.units, p.unit_index, p.unit_dep_indices,
+            p.unit_stage, p.unit_inflight, p.unit_held_tokens, p.unit_held_mem, p.unit_handles,
+            p.stage_inflight, p.stage_caps, p.stage_used_tokens, p.stage_peak_tokens, p.stage_completed,
+            p.used_total_tokens, p.peak_total_tokens, p.backpressure_stalls,
+            p.barrier_waits, p.adaptive_throttles, p.cancelled, p.cleaned_handles,
+            p.cleaned_tokens, p.cleaned_mem_bytes, "invalid pipeline stage completion")
+    if not p.unit_inflight[u_idx] or p.unit_stage[u_idx] != stage:
+        return p
+    val u = p.units[u_idx]
+    val tok_req = if u.io_tokens > 0: u.io_tokens else: 1
+    val delta_stage = if stage == PIPELINE_STAGE_ASYNC_WRITE: 0 else: tok_req
+    var next_stages = _pl_clone_i64(p.unit_stage)
+    var next_inflight = _pl_clone_bool(p.unit_inflight)
+    var next_held_tok = _pl_clone_i64(p.unit_held_tokens)
+    var next_held_mem = _pl_clone_i64(p.unit_held_mem)
+    var next_handles = _pl_clone_text(p.unit_handles)
+    var next_cleaned = _pl_clone_text(p.cleaned_handles)
+    var next_st_inf = _pl_clone_i64(p.stage_inflight)
+    var next_st_tok = _pl_clone_i64(p.stage_used_tokens)
+    var next_st_comp = _pl_clone_i64(p.stage_completed)
+    if next_handles[u_idx] != "":
+        next_cleaned = next_cleaned.push(next_handles[u_idx])
+        next_handles[u_idx] = ""
+    next_inflight[u_idx] = false
+    next_stages[u_idx] = stage + 1
+    if next_st_inf[stage] > 0: next_st_inf[stage] = next_st_inf[stage] - 1
+    next_st_tok[stage] = if next_st_tok[stage] > delta_stage: next_st_tok[stage] - delta_stage else: 0
+    next_st_comp[stage] = next_st_comp[stage] + 1
+    var next_global_tok = p.used_total_tokens
+    var next_reserved = p.sched.reserved
+    var next_cleaned_tok = p.cleaned_tokens
+    var next_cleaned_mem = p.cleaned_mem_bytes
+    if stage == PIPELINE_STAGE_ASYNC_WRITE:
+        val rel_tok = next_held_tok[u_idx]
+        val rel_mem = next_held_mem[u_idx]
+        next_global_tok = if next_global_tok > rel_tok: next_global_tok - rel_tok else: 0
+        next_reserved = if next_reserved > rel_mem: next_reserved - rel_mem else: 0
+        next_cleaned_tok = next_cleaned_tok + rel_tok
+        next_cleaned_mem = next_cleaned_mem + rel_mem
+        next_held_tok[u_idx] = 0
+        next_held_mem[u_idx] = 0
+    val next_sched = FiberSchedV1(
+        budget: p.sched.budget,
+        reserved: next_reserved,
+        overcommits: p.sched.overcommits,
+        worker_socket: p.sched.worker_socket, queues: p.sched.queues,
+        fiber_state: p.sched.fiber_state, fiber_est: p.sched.fiber_est,
+        fiber_worker: p.sched.fiber_worker, fiber_token: p.sched.fiber_token,
+        fiber_class: p.sched.fiber_class, pending: p.sched.pending,
+        lane_caps: p.sched.lane_caps, lane_inflight: p.sched.lane_inflight,
+        lane_peaks: p.sched.lane_peaks, lane_completed: p.sched.lane_completed,
+        heavy_threshold_bytes: p.sched.heavy_threshold_bytes,
+        steals_local: p.sched.steals_local, steals_remote: p.sched.steals_remote,
+        external_inflight: p.sched.external_inflight, error: p.sched.error,
+        queued_bytes: next_global_tok,
+        max_queued_bytes: p.sched.max_queued_bytes,
+        peak_queued_bytes: p.sched.peak_queued_bytes,
+        backpressure_pauses: p.backpressure_stalls)
+    _pl_make(
+        p.cfg, next_sched, p.units, p.unit_index, p.unit_dep_indices,
+        next_stages, next_inflight, next_held_tok, next_held_mem, next_handles,
+        next_st_inf, p.stage_caps, next_st_tok, p.stage_peak_tokens, next_st_comp,
+        next_global_tok, p.peak_total_tokens, p.backpressure_stalls,
+        p.barrier_waits, p.adaptive_throttles, p.cancelled, next_cleaned,
+        next_cleaned_tok, next_cleaned_mem, p.error)
+
+pub fn pipeline_cancel_cleanup_v1(p: ByteTokenPipelineV1, reason: text = "cancelled") -> ByteTokenPipelineV1:
+    """Cancel the pipeline and guarantee full resource cleanup: release 100% of
+    held byte tokens, memory reservations, and open stage handles."""
+    var next_stages = _pl_clone_i64(p.unit_stage)
+    var next_inflight = _pl_clone_bool(p.unit_inflight)
+    var next_held_tok = _pl_clone_i64(p.unit_held_tokens)
+    var next_held_mem = _pl_clone_i64(p.unit_held_mem)
+    var next_handles = _pl_clone_text(p.unit_handles)
+    var next_cleaned = _pl_clone_text(p.cleaned_handles)
+    var next_cleaned_tok = p.cleaned_tokens
+    var next_cleaned_mem = p.cleaned_mem_bytes
+    for i in 0..p.units.len():
+        if next_handles[i] != "":
+            next_cleaned = next_cleaned.push(next_handles[i])
+            next_handles[i] = ""
+        next_cleaned_tok = next_cleaned_tok + next_held_tok[i]
+        next_cleaned_mem = next_cleaned_mem + next_held_mem[i]
+        next_held_tok[i] = 0
+        next_held_mem[i] = 0
+        next_inflight[i] = false
+        if next_stages[i] < PIPELINE_STAGE_DONE:
+            next_stages[i] = PIPELINE_STAGE_CANCELLED
+    val cleaned_sched = fiber_sched_cancel_cleanup(p.sched, reason)
+    val msg = if reason != "": reason else: "cancelled"
+    _pl_make(
+        p.cfg, cleaned_sched, p.units, p.unit_index, p.unit_dep_indices,
+        next_stages, next_inflight, next_held_tok, next_held_mem, next_handles,
+        _pl_zero_stages(), p.stage_caps, _pl_zero_stages(), p.stage_peak_tokens, p.stage_completed,
+        0, p.peak_total_tokens, p.backpressure_stalls,
+        p.barrier_waits, p.adaptive_throttles, true, next_cleaned,
+        next_cleaned_tok, next_cleaned_mem, msg)
+
+@allow(primitive_api) # reason: boolean terminal completion check across all dense pipeline units
+pub fn pipeline_all_done_v1(p: ByteTokenPipelineV1) -> bool:
+    for st in p.unit_stage:
+        if st != PIPELINE_STAGE_DONE:
+            return false
+    true
+
+export FIBER_STEP_DONE, FIBER_STEP_YIELD, FIBER_STEP_PARK
+export FIBER_STATE_PENDING, FIBER_STATE_READY, FIBER_STATE_PARKED, FIBER_STATE_DONE
+export FIBER_WORK_IO_FILE, FIBER_WORK_IO_CACHE, FIBER_WORK_CPU_PARSE
+export FIBER_WORK_CPU_LOWER, FIBER_WORK_HEAVY, FIBER_WORK_NET, FIBER_WORK_IO_WRITE, FIBER_WORK_CLASS_COUNT
+export FiberStepV1, fiber_step_done, fiber_step_yield, fiber_step_park
+export FiberLaneCapsV1, fiber_lane_caps_unlimited, fiber_lane_caps_carbon_default
+export FiberSchedV1, FiberPickV1, FiberTokenAcquireV1, fiber_sched_new, fiber_sched_with_lanes
+export fiber_sched_set_max_queued_bytes, fiber_sched_queue_bytes_add
+export fiber_sched_queue_bytes_release, fiber_sched_is_backpressured
+export fiber_sched_acquire_byte_tokens, fiber_sched_release_byte_tokens
+export fiber_sched_adapt_lane_caps, fiber_sched_cancel_cleanup
+export fiber_sched_submit, fiber_sched_submit_in_lane, fiber_sched_prioritize
+export fiber_sched_sort_pending_lpt, fiber_sched_reclassify
+export fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_abort
+export fiber_sched_register_wake_hook, fiber_sched_clear_wake_hooks
+export fiber_sched_notify_wake_token, fiber_sched_pending_wake_tokens_count, fiber_sched_drain_wake_tokens
+export fiber_sched_runnable_count, fiber_sched_parked_count, fiber_sched_all_done, fiber_sched_run_round
+export fiber_sched_lane_inflight, fiber_sched_lane_peak, fiber_sched_lane_completed
+export fiber_sched_carbon_receipt_sdn
+export CARBON_PROC_IDLE, CARBON_PROC_RUNNING, CARBON_PROC_CRASHED, CARBON_PROC_DEAD
+export CARBON_ITEM_PENDING, CARBON_ITEM_IN_POOL, CARBON_ITEM_IN_DEDICATED
+export CARBON_ITEM_DONE, CARBON_ITEM_FAILED, CARBON_ITEM_EXHAUSTED
+export CARBON_MODE_POOLED, CARBON_MODE_DEDICATED
+export CARBON_DISPATCH_NONE, CARBON_DISPATCH_POOL_BATCH, CARBON_DISPATCH_DEDICATED, CARBON_DISPATCH_RESTART_POOL
+export CarbonProcessPoolConfigV1, CarbonProcessPoolV1, CarbonPoolDispatchV1
+export carbon_pool_config_default, carbon_pool_new, carbon_pool_poll_dispatch
+export carbon_pool_item_done, carbon_pool_process_crashed, carbon_pool_dedicated_crashed
+export carbon_pool_all_done, carbon_pool_receipt_sdn
+export PIPELINE_STAGE_READ, PIPELINE_STAGE_PARSE_IFACE, PIPELINE_STAGE_SEMANTIC_SCC
+export PIPELINE_STAGE_LOWER_CODEGEN, PIPELINE_STAGE_ASYNC_WRITE, PIPELINE_STAGE_DONE
+export PIPELINE_STAGE_CANCELLED, PIPELINE_STAGE_COUNT
+export PipelineUnitV1, ByteTokenPipelineConfigV1, ByteTokenPipelineV1, ByteTokenPipelineDispatchV1
+export pipeline_config_default_v1, pipeline_new_v1, pipeline_adapt_concurrency_v1
+export pipeline_poll_ready_v1, pipeline_complete_stage_v1, pipeline_cancel_cleanup_v1
+export pipeline_all_done_v1

@@ -1,0 +1,635 @@
+# CompilerDriver HIR resolution and type checking passes.
+
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.common.api_signature_facts_v1.{ApiSignatureFactsV1, ApiCallableFactV1, ApiSignatureNodeV1}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1, collect_module_fn_value_receipt_v1}
+use compiler.driver.driver_unit_profile.{unit_profile_policy, unit_profile_apply, unit_profile_drain_diagnostics}
+use compiler.driver.hir_semantic_consumer_v1.{collect_module_safety_receipt_v1,
+    collect_module_any_escape_receipt_v1, collect_module_enum_contract_receipt_v1,
+    collect_module_representation_receipt_v1}
+use compiler.common.assurance.representation_context_v1.{RepresentationProjectContextV1, RepresentationSourceContextV1, representation_context_from_project_v1, representation_source_context_v1}
+use compiler.common.assurance.representation_manifest_v1.{RepresentationDeclarationV1}
+use compiler.semantics.representation_boundary.hir_binding.{representation_bind_hir_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.env.{env_get}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.common.driver_core_types.{CompileMode}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfacesByName}
+use compiler.hir.hir_lowering.api_export_route_projection_v1.{bind_api_signature_surface_v1, project_api_export_routes_v1}
+use compiler.types.type_infer.api_exposure_walker_v1.{walk_api_exposure_v1}
+use compiler.types.type_infer_types.{HmProjectTypeLayerV1}
+use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
+use compiler.types.type_infer.api_exposure_closure_v1.{apply_api_export_closure_v1}
+use compiler.hir.hir_lowering.api_export_closure_projection_v1.{project_api_export_closure_v1}
+use compiler.hir.hir.*
+use compiler.driver.driver_log_helpers.{log_debug, log_phase}
+use compiler.semantics.resolve.{resolve_methods, resolve_methods_quiet, resolve_methods_module_owner}
+use compiler.semantics.critical_alloc_closure.{CRITICAL_ALLOC_MAX_FUNCTIONS, CRITICAL_ALLOC_MAX_EDGES, critical_alloc_nodes_from_hir_v1, critical_alloc_closure_check_v1, critical_alloc_format_v1}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use compiler.driver.driver_safety_severity.{
+    SafetyPassSeverity,
+    safety_pass_severity_phased
+}
+use compiler.driver.driver_typecheck_severity.{
+    TypecheckPassSeverity,
+    typecheck_pass_severity
+}
+use compiler.common.parallel_policy.policy_schema.{ResolvedParallelPolicyV1}
+use compiler.common.assurance.policy_schema.{AssuranceStrictness}
+use compiler.driver.driver_pass_receipt.{PassReceipt, record_pass_receipt}
+
+impl CompilerDriver:
+    fn resolve_methods_impl() -> (CompileContext, bool):
+        var ctx = self.ctx
+
+        for name in ctx.hir_modules.keys():
+            # Cycle-120: the plain dict-value read arrives erased (the
+            # cycle-76/77 class) and this lane REINSERTS the corrupted value,
+            # poisoning ctx.hir_modules for every later phase. Guard-first
+            # double access (the campaign's 10/10 extraction form) instead;
+            # the resolved module returns in a tuple and is reinserted from
+            # the tuple element without an intermediate named bind.
+            if not ctx.hir_modules.has(name):
+                continue
+            val hir_module: HirModule = ctx.hir_modules[name]
+            val resolve_result = resolve_methods(hir_module)
+            # Cycle-130: persist the owner-published module, not the tuple
+            # slot (the tuple's HirModule corrupts at the native value ABI).
+            ctx.hir_modules[name] = resolve_methods_module_owner.?
+
+            # Update the module with resolved method calls (direct mutation)
+            val resolve_errors = resolve_result.1
+
+            # Collect errors
+            for err in resolve_errors:
+                ctx.add_error(
+                    "Method resolution error in {name}: {err.message}")
+
+        (ctx, not ctx.has_errors())
+
+    me run_resolve_methods_quiet_gated():
+        """SIMPLE_RESOLVE_METHODS=1 experiment (default OFF, 2026-09-01).
+
+        Runs the QUIET method-resolution pass over every assembled HIR module
+        — the pass real multi-source builds structurally never ran (see
+        doc/08_tracking/bug/resolve_methods_never_runs_on_real_compile_path_2026-09-01.md,
+        Fix scoping). Called from compile orchestration AFTER phase 3
+        succeeds, so it covers both the streaming and the non-streaming
+        lowering branches, and runs after every hir_cache store/load — the
+        cache therefore carries unresolved modules on both flag settings and
+        cannot be poisoned by the flag. Quiet mode records zero errors by
+        construction (MethodResolver.add_error early-returns), so a build
+        with the flag on can only gain resolved calls, never new failures."""
+        val quiet_module_names = self.ctx.hir_modules.keys()
+        var quiet_resolved_count = 0
+        for quiet_name in quiet_module_names:
+            val quiet_hir_module = self.ctx.hir_modules[quiet_name]
+            val (quiet_resolved_module, quiet_errors) = resolve_methods_quiet(quiet_hir_module)
+            # Cycle-130: owner-published module (tuple slot corrupts).
+            self.ctx.hir_modules[quiet_name] = resolve_methods_module_owner.?
+            quiet_resolved_count = quiet_resolved_count + 1
+            if quiet_errors.len() > 0:
+                # Cannot happen (quiet add_error is a no-op); loud if it does,
+                # because silent error loss is this repo's worst failure class.
+                eprint("[resolve-methods-quiet] INVARIANT BREAK: {quiet_errors.len()} error(s) recorded in quiet mode for module {quiet_name}")
+        print "[resolve-methods-quiet] SIMPLE_RESOLVE_METHODS=1: {quiet_resolved_count} module(s) re-resolved"
+
+    fn type_check_impl() -> (CompileContext, bool):
+        var ctx = self.ctx
+        # Type inference runs inside lower_and_check_impl() for Check mode.
+        # This standalone method is kept for API compatibility but is a no-op.
+        (ctx, not ctx.has_errors())
+
+export publish_module_typecheck_receipt_v1
+
+pub fn publish_module_typecheck_receipt_v1(ctx: CompileContext, receipt: HirTypecheckReceiptV1):
+    if val facts = receipt.api_signatures:
+        if ctx.api_signature_facts.has(facts.module_name):
+            ctx.api_signature_node_count = ctx.api_signature_node_count - ctx.api_signature_facts[facts.module_name].nodes.len()
+            ctx.api_signature_facts.remove(facts.module_name)
+        if ctx.api_exposure.has(facts.module_name):
+            ctx.api_exposure.remove(facts.module_name)
+        if facts.module_name != "" and ctx.api_signature_facts.len() < 256 and facts.nodes.len() <= 16384 - ctx.api_signature_node_count:
+            ctx.api_signature_facts[facts.module_name] = facts
+            ctx.api_signature_node_count = ctx.api_signature_node_count + facts.nodes.len()
+            # Classify exactly the retained facts; an unretained module keeps
+            # no exposure row, so a missing row means NotCollected.
+            ctx.api_exposure[facts.module_name] = walk_api_exposure_v1(facts)
+        else:
+            ctx.api_signature_retention_exhausted = true
+    for message in receipt.warnings:
+        ctx.add_warning(message)
+    for message in receipt.errors:
+        ctx.add_error(message)
+
+pub fn run_typecheck_warn_pass(
+    ctx: CompileContext,
+    hir_modules: Dict<text, HirModule>,
+    surfaces: ModuleSurfacesByName? = None
+) -> [text]:
+    """Type-inference + visibility diagnostics, profile-gated for enforcement.
+
+    This pass is where declared return types actually get checked: the check
+    itself lives at 30.types/type_infer/inference_control.spl:564-574, where an
+    annotated function's body is inferred in Check mode and `subsume(body_ty,
+    fn_.return_type)` compares it against the declaration. Those errors land in
+    `ictx.errors` and arrive here.
+
+    Until 2026-08-17 this function returned them as strings and the caller only
+    `log_warn`ed them, so a `fn f() -> bool` returning a text literal produced a
+    genuine, correct diagnostic that was then thrown away — the build stayed
+    green and both engines returned different wrong values at rc=0. That is a
+    FAIL-OPEN, the same shape as `[use-warning]` reporting an unresolved import
+    at rc=0.
+
+    `severity` now decides whether the diagnostic also reaches `ctx`:
+    Advisory (default, unchanged) log-only; Warn -> ctx.add_warning; Deny ->
+    ctx.add_error, which fails the build. The default is deliberately Advisory
+    because the true violation count over the full module set has never been
+    measured — see the bug doc's step 2. Promote via SIMPLE_TYPECHECK_PROFILE
+    only after a census.
+    """
+    # Keep module iteration, severity, diagnostic order, and feature policy.
+    val severity = typecheck_pass_severity()
+    # A fresh pass replaces the prior observation generation, including failed
+    # and budget-limited runs. Absent modules never inherit previous facts.
+    ctx.api_signature_facts = {}
+    ctx.api_signature_node_count = 0
+    ctx.api_signature_retention_exhausted = false
+    ctx.api_export_route_facts = None
+    ctx.api_export_closure_facts = None
+    ctx.api_exposure = {}
+    ctx.api_publication_decision = None
+    var out: [text] = []
+    # Script (interpreted) execution is the only SPL-UNIT-002 relaxation.
+    val script_mode = ctx.options.mode == CompileMode.Interpret
+    # Warm lazy unit-profile policy and edition resolution before per-module
+    # transient scopes begin so neither the global snapshot nor
+    # _EDITION_UNKNOWN_WARN_COUNTS is allocated inside module 0's scratch heap.
+    if hir_modules.len() > 0:
+        val _warm_unit_policy = unit_profile_policy()
+        unit_profile_apply(env_get("SIMPLE_TYPECHECK_PROFILE") ?? "", script_mode)
+        val _warm_unit_notices = unit_profile_drain_diagnostics("<warm>")
+    for name in hir_modules.keys():
+        val collect_signatures = not ctx.api_signature_retention_exhausted
+        var receipt = _typecheck_receipt_scoped_v1(name, hir_modules[name], severity, collect_signatures, script_mode, hir_modules)
+        if val registry = surfaces:
+            if val facts = receipt.api_signatures:
+                receipt.api_signatures = Some(bind_api_signature_surface_v1(facts, registry))
+        for message in receipt.messages:
+            out = out.push(message)
+        publish_module_typecheck_receipt_v1(ctx, receipt)
+    if val registry = surfaces:
+        ctx.api_export_route_facts = Some(project_api_export_routes_v1(registry, ctx.api_signature_facts))
+        # Effective export closure over the frozen routes, applied to every
+        # retained exposure row so a module verdict can become Safe.
+        val closure = project_api_export_closure_v1(registry, ctx.api_export_route_facts, ctx.api_signature_facts)
+        ctx.api_export_closure_facts = Some(closure)
+        for module_name in ctx.api_exposure.keys():
+            ctx.api_exposure[module_name] = apply_api_export_closure_v1(ctx.api_exposure[module_name], closure)
+    out
+
+pub fn collect_streaming_module_typecheck_receipt_v1(
+    ctx: CompileContext,
+    name: text,
+    module: HirModule,
+    project_modules: Dict<text, HirModule> = {},
+    project_layer: HmProjectTypeLayerV1? = None
+) -> HirTypecheckReceiptV1:
+    """Typecheck receipt selector shared by streaming HIR lanes: runs the full
+    pass when a non-Advisory profile or SIMPLE_TYPECHECK_WARN=1 is requested,
+    and otherwise runs only the Advisory-safe E-TYPE-FN-VALUE gate."""
+    val severity = typecheck_pass_severity()
+    val full_enforced = match severity:
+        case TypecheckPassSeverity.Advisory: false
+        case _: true
+    if ((env_get("SIMPLE_TYPECHECK_WARN")) == "1") or full_enforced:
+        val script_mode = ctx.options.mode == CompileMode.Interpret
+        return collect_module_typecheck_receipt_v1(name, module, severity, false, script_mode, project_modules, project_layer)
+    collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
+
+# Gate receipts that read one project type index instead of re-registering
+# the whole project per module (a deterministic counter for the spec).
+var _fn_value_gate_layered_receipts: i64 = 0
+# reason: a diagnostic event count, not a domain quantity
+@allow(primitive_api)
+pub fn fn_value_gate_layered_receipts_v1() -> i64: _fn_value_gate_layered_receipts
+
+pub fn run_fn_value_typecheck_gate_pass(
+    ctx: CompileContext,
+    hir_modules: Dict<text, HirModule>
+) -> [text]:
+    """Fail-closed E-TYPE-FN-VALUE gate for default Advisory compiles."""
+    var out: [text] = []
+    # One index over the whole project, synced outside every receipt scope so
+    # its tables persist; each receipt reads it instead of re-registering the
+    # project (project_type_index_v1.spl). SIMPLE_HIR_PROJECT_TYPE_INDEX=0
+    # restores the per-receipt registration.
+    var project_type_index = HmProjectTypeIndexV1.new()
+    var project_layer: HmProjectTypeLayerV1? = None
+    if (env_get("SIMPLE_HIR_PROJECT_TYPE_INDEX") ?? "") != "0" and transient_array_scope_state_v1() == 0:
+        project_type_index.sync_v1(hir_modules)
+        project_layer = Some(project_type_index.layer_v1())
+    for name in hir_modules.keys():
+        val receipt = _fn_value_receipt_scoped_v1(name, hir_modules[name], hir_modules, project_layer)
+        if project_layer.?:
+            _fn_value_gate_layered_receipts = _fn_value_gate_layered_receipts + 1
+        for message in receipt.messages:
+            out = out.push(message)
+        publish_module_typecheck_receipt_v1(ctx, receipt)
+    out
+
+pub fn run_safety_warn_pass(ctx: CompileContext,
+        hir_modules: Dict<text, HirModule>) -> [text]:
+    # Keep the existing warning-phase downgrade and shared transfer policy.
+    val severity = safety_pass_severity_phased()
+    val parallel_policy = ResolvedParallelPolicyV1.for_assurance(ctx.assurance_policy.strictness)
+    var out: [text] = []
+    for name in hir_modules.keys():
+        val receipt = _safety_receipt_scoped_v1(name, hir_modules[name], severity, parallel_policy)
+        for message in receipt.messages: out.push(message)
+        publish_module_typecheck_receipt_v1(ctx, receipt)
+    out
+
+# ---------------------------------------------------------------------------
+# Hardening passes (integrator I0, 2026-08-21)
+#
+# Both follow `run_safety_warn_pass` exactly: walk `hir_modules`, turn each
+# checker diagnostic into a message, and route it to ctx.add_warning /
+# ctx.add_error by profile. `critical` denies; every other profile warns.
+# Unlike the safety pass there is no Advisory (log-only) rung: these checkers
+# exist because the corresponding defect class was shipping silently, so the
+# quietest setting they have is a visible warning.
+#
+# Every invocation records a receipt (driver_pass_receipt.spl), including the
+# zero-diagnostic case, so "the checker is advisory because it never ran" is
+# distinguishable from "it ran and found nothing".
+# ---------------------------------------------------------------------------
+
+# Bug native_build_hir_phase_scopes_2026_10_24: the any-escape, enum-contract
+# and representation passes walk every module with no transient scope, so
+# each walk's scratch (~1.3 MB/module measured for the enum-contract window at
+# 472 modules) stays immortal in the no-GC runtime. The collectors are
+# read-only ("Only rendered diagnostic arrays escape",
+# hir_semantic_consumer_v1.spl) and write no global or ctx state, so each one
+# runs in its own scope and only its receipt is promoted. Every persistent
+# write -- publish_module_typecheck_receipt_v1 (ctx.add_warning/add_error),
+# the `out` push, the representation write-back into `hir_modules` -- runs
+# AFTER scope end. SIMPLE_HIR_SEMANTIC_PASS_SCOPE=0 restores the unscoped walk.
+fn hir_semantic_pass_scope_enabled_v1() -> bool:
+    (env_get("SIMPLE_HIR_SEMANTIC_PASS_SCOPE") ?? "") != "0"
+
+# SIMPLE_HIR_SEMANTIC_PASS_SCOPE_SKIP=<comma pass names> runs just those passes
+# unscoped (typecheck, safety_warn, any_escape, enum_contract,
+# representation_manifest, representation_bind) so a dangling-scope crash can be
+# bisected without giving up scoping for every pass. Bug
+# hir_semantic_pass_scope_dangling_hirtype_2026-11-24.
+fn hir_pass_scope_skipped_v1(skip_list: text, pass_name: text) -> bool:
+    for item in skip_list.split(","):
+        if item.trim() == pass_name: return true
+    false
+
+# SIMPLE_HIR_SEMANTIC_PASS_TRACE=1 prints the module entering each scoped pass,
+# so the last line before E-HIR-VISIT-UNHANDLED names the failing module.
+fn _hir_pass_scope_open_v1(pass_name: text, name: text) -> bool:
+    if not hir_semantic_pass_scope_enabled_v1(): return false
+    if (env_get("SIMPLE_HIR_SEMANTIC_PASS_TRACE") ?? "") == "1":
+        eprint("[hir-pass-scope] trace pass={pass_name} module={name}")
+    if hir_pass_scope_skipped_v1(env_get("SIMPLE_HIR_SEMANTIC_PASS_SCOPE_SKIP") ?? "", pass_name): return false
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        eprint("[hir-pass-scope] WARNING transient scope refused; running {pass_name} UNSCOPED, arena retained: module={name}")
+        return false
+    true
+
+# Promotion stays in the frame that owns the receipt (a struct passed by value
+# could reach a helper as a copy), and the three arrays are promoted too so the
+# children survive even if the struct shell is a by-value no-op promotion.
+# Re-promoting an already-immortal child is a documented no-op success.
+fn _hir_pass_scope_failed_v1(pass_name: text, name: text, paused: bool, owned: bool, ended: bool):
+    eprint("[hir-pass-scope] WARNING receipt promotion failed (paused={paused} owned={owned} ended={ended}); re-running {pass_name} UNSCOPED: module={name}")
+
+fn _typecheck_receipt_scoped_v1(name: text, module: HirModule,
+        severity: TypecheckPassSeverity, collect_signatures: bool,
+        script_mode: bool, project_modules: Dict<text, HirModule>) -> HirTypecheckReceiptV1:
+    if not _hir_pass_scope_open_v1("typecheck", name):
+        return collect_module_typecheck_receipt_v1(name, module, severity, collect_signatures, script_mode, project_modules)
+    val receipt: HirTypecheckReceiptV1 = collect_module_typecheck_receipt_v1(
+        name, module, severity, collect_signatures, script_mode, project_modules)
+    val paused = transient_scope_pause()
+    var owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and
+        transient_promote(receipt.warnings) and transient_promote(receipt.errors)
+    if owned:
+        if val facts_v = receipt.api_signatures:
+            owned = transient_promote(receipt.api_signatures) and transient_promote(facts_v) and
+                transient_promote(facts_v.callables) and transient_promote(facts_v.nodes) and
+                transient_promote(facts_v.unknown_reasons) and transient_promote(facts_v.module_name) and
+                transient_promote(facts_v.module_path) and transient_promote(facts_v.surface_path) and
+                transient_promote(facts_v.surface_binding_reason)
+    val ended = transient_scope_end()
+    if paused and owned and ended: return receipt
+    _hir_pass_scope_failed_v1("typecheck", name, paused, owned, ended)
+    collect_module_typecheck_receipt_v1(name, module, severity, collect_signatures, script_mode, project_modules)
+
+fn _fn_value_receipt_scoped_v1(name: text, module: HirModule,
+        project_modules: Dict<text, HirModule>,
+        project_layer: HmProjectTypeLayerV1? = None) -> HirTypecheckReceiptV1:
+    if not _hir_pass_scope_open_v1("typecheck_fn_value", name):
+        return collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
+    val receipt: HirTypecheckReceiptV1 = collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and
+        transient_promote(receipt.warnings) and transient_promote(receipt.errors)
+    val ended = transient_scope_end()
+    if paused and owned and ended: return receipt
+    _hir_pass_scope_failed_v1("typecheck_fn_value", name, paused, owned, ended)
+    collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
+
+fn _safety_receipt_scoped_v1(name: text, module: HirModule,
+        severity: SafetyPassSeverity,
+        parallel_policy: ResolvedParallelPolicyV1) -> HirTypecheckReceiptV1:
+    if not _hir_pass_scope_open_v1("safety_warn", name):
+        return collect_module_safety_receipt_v1(name, module, severity, parallel_policy)
+    val receipt: HirTypecheckReceiptV1 = collect_module_safety_receipt_v1(
+        name, module, severity, parallel_policy)
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and
+        transient_promote(receipt.warnings) and transient_promote(receipt.errors)
+    val ended = transient_scope_end()
+    if paused and owned and ended: return receipt
+    _hir_pass_scope_failed_v1("safety_warn", name, paused, owned, ended)
+    collect_module_safety_receipt_v1(name, module, severity, parallel_policy)
+
+fn _any_escape_receipt_scoped_v1(name: text, module: HirModule,
+        strictness: AssuranceStrictness) -> HirTypecheckReceiptV1:
+    if not _hir_pass_scope_open_v1("any_escape", name):
+        return collect_module_any_escape_receipt_v1(name, module, strictness)
+    val receipt: HirTypecheckReceiptV1 = collect_module_any_escape_receipt_v1(name, module, strictness)
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and
+        transient_promote(receipt.warnings) and transient_promote(receipt.errors)
+    val ended = transient_scope_end()
+    if paused and owned and ended: return receipt
+    _hir_pass_scope_failed_v1("any_escape", name, paused, owned, ended)
+    collect_module_any_escape_receipt_v1(name, module, strictness)
+
+fn _enum_contract_receipt_scoped_v1(name: text, module: HirModule,
+        strictness: AssuranceStrictness) -> HirTypecheckReceiptV1:
+    if not _hir_pass_scope_open_v1("enum_contract", name):
+        return collect_module_enum_contract_receipt_v1(name, module, strictness)
+    val receipt: HirTypecheckReceiptV1 = collect_module_enum_contract_receipt_v1(name, module, strictness)
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and
+        transient_promote(receipt.warnings) and transient_promote(receipt.errors)
+    val ended = transient_scope_end()
+    if paused and owned and ended: return receipt
+    _hir_pass_scope_failed_v1("enum_contract", name, paused, owned, ended)
+    collect_module_enum_contract_receipt_v1(name, module, strictness)
+
+fn _representation_receipt_scoped_v1(name: text, module: HirModule,
+        strictness: AssuranceStrictness) -> HirTypecheckReceiptV1:
+    if not _hir_pass_scope_open_v1("representation_manifest", name):
+        return collect_module_representation_receipt_v1(name, module, strictness)
+    val receipt: HirTypecheckReceiptV1 = collect_module_representation_receipt_v1(name, module, strictness)
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and
+        transient_promote(receipt.warnings) and transient_promote(receipt.errors)
+    val ended = transient_scope_end()
+    if paused and owned and ended: return receipt
+    _hir_pass_scope_failed_v1("representation_manifest", name, paused, owned, ended)
+    collect_module_representation_receipt_v1(name, module, strictness)
+
+# The bind result is written back into the persistent `hir_modules` by the
+# caller, so it is promoted here and the module is never mutated in scope.
+fn _representation_bind_scoped_v1(contexts: Dict<text, RepresentationSourceContextV1>,
+        name: text, module: HirModule) -> [RepresentationDeclarationV1]:
+    if not _hir_pass_scope_open_v1("representation_bind", name):
+        return representation_bind_module_facts_v1(contexts, name, module)
+    val declarations = representation_bind_module_facts_v1(contexts, name, module)
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(declarations)
+    val ended = transient_scope_end()
+    if paused and owned and ended: return declarations
+    eprint("[hir-pass-scope] WARNING declaration promotion failed (paused={paused} owned={owned} ended={ended}); re-running representation_bind UNSCOPED: module={name}")
+    representation_bind_module_facts_v1(contexts, name, module)
+
+export hir_pass_scope_skipped_v1
+
+pub fn run_any_escape_pass(
+    ctx: CompileContext,
+    hir_modules: Dict<text, HirModule>
+) -> [text]:
+    """REQ-MC-ANY-001: `Any` origin/escape analysis over every HIR module."""
+    val strictness = ctx.assurance_policy.strictness
+    var out: [text] = []
+    var errors_raised = 0
+    var modules_checked = 0
+    for name in hir_modules.keys():
+        modules_checked = modules_checked + 1
+        val receipt = _any_escape_receipt_scoped_v1(name, hir_modules[name], strictness)
+        for message in receipt.messages: out.push(message)
+        errors_raised = errors_raised + receipt.errors.len()
+        publish_module_typecheck_receipt_v1(ctx, receipt)
+    val _receipt = record_pass_receipt(PassReceipt(
+        pass_name: "any_escape",
+        profile: strictness.name(),
+        executed: true,
+        modules_checked: modules_checked,
+        diagnostics: out.len(),
+        errors_raised: errors_raised
+    ))
+    out
+
+pub fn run_enum_contract_pass(
+    ctx: CompileContext,
+    hir_modules: Dict<text, HirModule>
+) -> [text]:
+    """S2/S3: `@closed` / `@evolving` enum declaration contracts.
+
+    Match-coverage half (`enum_contract_check_matches`) is driven from MIR
+    lowering, which is where ResolvedMatchCoverage records are built; this pass
+    owns the DECLARATION half, which only needs HIR."""
+    val strictness = ctx.assurance_policy.strictness
+    var out: [text] = []
+    var errors_raised = 0
+    var modules_checked = 0
+    for name in hir_modules.keys():
+        modules_checked = modules_checked + 1
+        val receipt = _enum_contract_receipt_scoped_v1(name, hir_modules[name], strictness)
+        for message in receipt.messages: out.push(message)
+        errors_raised = errors_raised + receipt.errors.len()
+        publish_module_typecheck_receipt_v1(ctx, receipt)
+    val _receipt = record_pass_receipt(PassReceipt(
+        pass_name: "enum_contract",
+        profile: strictness.name(),
+        executed: true,
+        modules_checked: modules_checked,
+        diagnostics: out.len(),
+        errors_raised: errors_raised
+    ))
+    out
+
+pub fn representation_invocation_context_index_v1(ctx: CompileContext) -> Dict<text, RepresentationSourceContextV1>:
+    if val ready = ctx.representation_context_index_v1:
+        return ready
+    var contexts: Dict<text, RepresentationSourceContextV1> = {}
+    var conflicting: Dict<text, bool> = {}
+    for context in ctx.options.representation_sources:
+        if contexts.contains_key(context.module_identity):
+            conflicting[context.module_identity] = true
+        else:
+            contexts[context.module_identity] = context
+    val derive_from_project = ctx.options.representation_sources.len() == 0 and
+        ctx.options.representation_project_root != ""
+    if ctx.options.representation_sources.len() == 0 and not derive_from_project:
+        ctx.representation_context_index_v1 = Some(contexts)
+        return contexts
+    var source_identities: Dict<text, text> = {}
+    var source_paths: Dict<text, text> = {}
+    var source_conflicts: Dict<text, bool> = {}
+    if ctx.source_module_names_owner.len() > 0 and
+            ctx.source_module_names_owner.len() == ctx.source_identities_owner.len() and
+            ctx.source_module_names_owner.len() == ctx.source_paths_owner.len():
+        for i in 0..ctx.source_module_names_owner.len():
+            val name = ctx.source_module_names_owner[i]
+            if source_identities.contains_key(name):
+                source_conflicts[name] = true
+            else:
+                source_identities[name] = ctx.source_identities_owner[i]
+                source_paths[name] = ctx.source_paths_owner[i]
+    else:
+        for source in ctx.sources:
+            if source_identities.contains_key(source.module_name):
+                source_conflicts[source.module_name] = true
+            else:
+                source_identities[source.module_name] = sha256_text(source.content)
+                source_paths[source.module_name] = if source.authored_path != "": source.authored_path else: source.path
+    var admitted: Dict<text, RepresentationSourceContextV1> = {}
+    if derive_from_project:
+        admitted = representation_derive_project_contexts_v1(
+            ctx.options.representation_project_root, source_identities, source_paths, source_conflicts)
+    else:
+        for name in contexts.keys():
+            if contexts.contains_key(name) and not conflicting.contains_key(name) and
+                    not source_conflicts.contains_key(name) and source_identities.contains_key(name):
+                val proposed = contexts[name]
+                if proposed.source_identity == source_identities[name]:
+                    admitted[name] = proposed
+    ctx.representation_context_index_v1 = Some(admitted)
+    admitted
+
+# Derive one representation source context per admitted source from the
+# nearest simple.sdn manifest at or below the explicitly selected project
+# root. Sources outside the root, sources without a manifest on their
+# ancestor chain, conflicting module names, and malformed manifests all
+# fail closed to "no context" (the pre-derivation behavior for that source).
+# Each manifest is parsed once per invocation.
+pub fn representation_derive_project_contexts_v1(root: text,
+        source_identities: Dict<text, text>, source_paths: Dict<text, text>,
+        source_conflicts: Dict<text, bool>) -> Dict<text, RepresentationSourceContextV1>:
+    var out: Dict<text, RepresentationSourceContextV1> = {}
+    val norm_root = _representation_path_normalize_v1(root)
+    if norm_root == "":
+        return out
+    var projects: Dict<text, RepresentationProjectContextV1> = {}
+    var dir_manifests: Dict<text, text> = {}
+    for name in source_identities.keys():
+        if source_conflicts.contains_key(name) or not source_paths.contains_key(name):
+            continue
+        val source_path = _representation_path_normalize_v1(source_paths[name])
+        if source_path != norm_root and not source_path.starts_with(norm_root + "/"):
+            continue
+        var dir = _representation_path_dirname_v1(source_path)
+        var manifest_path = ""
+        var walked: [text] = []
+        var resolved = false
+        while dir != "" and (dir == norm_root or dir.starts_with(norm_root + "/")):
+            if dir_manifests.contains_key(dir):
+                manifest_path = dir_manifests[dir]
+                resolved = true
+                break
+            walked.push(dir)
+            val candidate = dir + "/simple.sdn"
+            if file_exists(candidate):
+                manifest_path = candidate
+                resolved = true
+                break
+            if dir == norm_root:
+                break
+            dir = _representation_path_dirname_v1(dir)
+        for visited in walked:
+            dir_manifests[visited] = if resolved: manifest_path else: ""
+        if manifest_path == "":
+            continue
+        if not projects.contains_key(manifest_path):
+            projects[manifest_path] = representation_context_from_project_v1(
+                file_read(manifest_path), manifest_path)
+        val project = projects[manifest_path]
+        if project.error != "":
+            continue
+        out[name] = representation_source_context_v1(project, name, source_identities[name])
+    out
+
+fn _representation_path_normalize_v1(path: text) -> text:
+    var out = ""
+    for i in 0..path.byte_len():
+        val ch = path.substring(i, i + 1)
+        out = out + if ch == "\\": "/" else: ch
+    while out.ends_with("/"):
+        out = out.substring(0, out.byte_len() - 1)
+    out
+
+fn _representation_path_dirname_v1(path: text) -> text:
+    val idx = path.last_index_of("/")
+    if idx < 0:
+        return ""
+    path.substring(0, idx)
+
+pub fn representation_bind_module_facts_v1(contexts: Dict<text, RepresentationSourceContextV1>,
+        name: text, module: HirModule) -> [RepresentationDeclarationV1]:
+    val missing = RepresentationSourceContextV1(package_identity: "", module_identity: name,
+        owner_kind: "project-config", owner_manifest_path: "", owner_manifest_digest: "", source_identity: "")
+    val context = contexts[name] ?? missing
+    representation_bind_hir_v1(module, context)
+
+pub fn run_representation_manifest_pass(ctx: CompileContext,
+        hir_modules: Dict<text, HirModule>) -> [text]:
+    val strictness = ctx.assurance_policy.strictness
+    val contexts = representation_invocation_context_index_v1(ctx)
+    var out: [text] = []
+    var errors_raised = 0
+    for name in hir_modules.keys():
+        var module: HirModule = hir_modules[name]
+        module.representation_declarations = _representation_bind_scoped_v1(contexts, name, module)
+        hir_modules[name] = module
+        val receipt = _representation_receipt_scoped_v1(name, module, strictness)
+        for message in receipt.messages: out.push(message)
+        errors_raised = errors_raised + receipt.errors.len()
+        publish_module_typecheck_receipt_v1(ctx, receipt)
+    val _receipt = record_pass_receipt(PassReceipt(pass_name: "representation_manifest",
+        profile: strictness.name(), executed: true, modules_checked: hir_modules.keys().len(),
+        diagnostics: out.len(), errors_raised: errors_raised))
+    out
+
+pub fn run_critical_alloc_closure_pass(
+    ctx: CompileContext,
+    hir_modules: Dict<text, HirModule>
+) -> [text]:
+    """REQ-011 typed allocation closure from @no_alloc / @rt(hal) roots.
+    Warning-only in the driver: findings are reported, never raised as errors."""
+    val nodes = critical_alloc_nodes_from_hir_v1(hir_modules)
+    val findings = critical_alloc_closure_check_v1(
+        nodes, CRITICAL_ALLOC_MAX_FUNCTIONS, CRITICAL_ALLOC_MAX_EDGES)
+    var out: [text] = []
+    for finding in findings:
+        out.push(critical_alloc_format_v1(finding))
+    val _receipt = record_pass_receipt(PassReceipt(
+        pass_name: "critical_alloc_closure",
+        profile: ctx.assurance_policy.strictness.name(),
+        executed: true,
+        modules_checked: hir_modules.len(),
+        diagnostics: out.len(),
+        errors_raised: 0
+    ))
+    out

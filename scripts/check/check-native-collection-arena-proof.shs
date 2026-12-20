@@ -1,0 +1,107 @@
+#!/bin/sh
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+# Native arena proof for the P2/P7 selected collection sites (#13122).
+#
+# Native-builds test/05_perf/compiler/native/collection_arena_probe.spl with the
+# seed's cranelift lane, runs the exe once per collection policy
+# (off, linear, hash, ordered) and checks that the MIR text, the point-operation
+# transcripts and the arena-promote results are identical across policies.
+# Prints the per-operation cost table (never compared).
+#
+# Usage:
+#   sh scripts/check/check-native-collection-arena-proof.shs [--out DIR] [--run-only]
+#   SEED=<seed exe> sh scripts/check/check-native-collection-arena-proof.shs
+#
+# Verdict (last line of stdout): PASS / FAIL (exit 1) / ERROR (exit 2).
+# A policy run that prints no VERDICT line, or whose exit code is not 0, is a
+# FAIL; a probe that was never built or run is ERROR, never a pass.
+# Windows host (Git Bash) lane; the seed must be a native-build capable seed.
+
+SEED=${SEED:-C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe}
+OUT=${OUT:-build/native_arena_proof}
+RUN_ONLY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) OUT=$2; shift 2 ;;
+        --run-only) RUN_ONLY=1; shift ;;
+        *) echo "ERROR - unknown argument $1"; exit 2 ;;
+    esac
+done
+
+root=$(cd "$(dirname "$0")/../.." && pwd) || { echo "ERROR - cannot resolve repo root"; exit 2; }
+cd "$root" || exit 2
+[ -f "$SEED" ] || { echo "ERROR - seed not found: $SEED"; exit 2; }
+mkdir -p "$OUT" || exit 2
+exe="$OUT/collection_arena_probe.exe"
+
+echo "seed=$SEED size=$(wc -c < "$SEED") sha256=$(host_sha256_file "$SEED" || :)"
+echo "release=$(git rev-parse HEAD 2>/dev/null)"
+
+if [ "$RUN_ONLY" -eq 0 ]; then
+    [ -f scripts/setup/windows-gitbash-bootstrap-env.shs ] && . scripts/setup/windows-gitbash-bootstrap-env.shs >/dev/null 2>&1
+    start=$(date +%s)
+    SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_BOOTSTRAP=1 SIMPLE_NO_STUB_FALLBACK=${NO_STUB_FALLBACK:-0} SIMPLE_NO_DEPRECATED_WARNINGS=1 \
+    SIMPLE_ABI_POLICY=v1 SIMPLE_PLUGIN_MANIFEST_POLICY=simple-sdn SIMPLE_KERNEL_K1_POLICY=llvm-cranelift \
+    SIMPLE_BINARY="$SEED" "$SEED" native-build --backend cranelift \
+        --runtime-bundle core-c-bootstrap \
+        --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
+        --source src/compiler --source src/app --source src/lib --source src/plugins \
+        --source test/05_perf/compiler/native \
+        --entry-closure --threads 3 \
+        --cache-dir "$OUT/cache" --entry test/05_perf/compiler/native/collection_arena_probe.spl \
+        -o "$exe" > "$OUT/build.log" 2>&1
+    rc=$?
+    echo "build rc=$rc secs=$(( $(date +%s) - start )) overload_rejections=$(grep -c 'selects none of the overloads' "$OUT/build.log")"
+    if [ "$rc" -ne 0 ]; then
+        echo "FAIL - native-build rc=$rc (see $OUT/build.log)"
+        if [ "${NO_STUB_FALLBACK:-0}" -ne 0 ]; then
+            echo "  action: link failed with NO_STUB_FALLBACK=${NO_STUB_FALLBACK}; re-run with NO_STUB_FALLBACK=0 (the closure hits unresolved sffi_env_get)"
+        fi
+        exit 1
+    fi
+fi
+[ -f "$exe" ] || { echo "ERROR - nothing was checked: $exe missing"; exit 2; }
+
+bad=0
+runs=0
+for p in off linear hash ordered; do
+    runs=$((runs + 1))
+    PROBE_POLICY=$p "$exe" > "$OUT/run_$p.raw" 2>&1
+    prc=$?
+    echo "run $p: rc=$prc"
+    [ "$prc" -eq 0 ] || { echo "  FAIL policy $p: probe exit rc=$prc"; bad=$((bad + 1)); }
+    tr -d '\r' < "$OUT/run_$p.raw" > "$OUT/run_$p.out"
+    verdict=$(grep "^VERDICT policy=$p fails=" "$OUT/run_$p.out")
+    echo "run $p: $verdict"
+    case "$verdict" in
+        "VERDICT policy=$p fails=0") ;;
+        *) echo "  FAIL policy $p: missing or non-zero verdict"; grep '^FAIL ' "$OUT/run_$p.out" | sed 's/^/    /'; bad=$((bad + 1)) ;;
+    esac
+    sed -n '/^MIRBEGIN/,/^MIREND/p' "$OUT/run_$p.out" > "$OUT/mir_$p.txt"
+    grep '^PARITY arena' "$OUT/run_$p.out" > "$OUT/arena_$p.txt"
+    grep '^PARITY alt_i64_bool' "$OUT/run_$p.out" | sed 's/^PARITY alt_i64_bool //' > "$OUT/alt_$p.txt"
+    grep '^PARITY dict_i64_bool' "$OUT/run_$p.out" | sed 's/^PARITY dict_i64_bool //' > "$OUT/dict_$p.txt"
+done
+
+[ "$runs" -eq 4 ] || { echo "ERROR - nothing was checked: expected 4 policy runs, got $runs"; exit 2; }
+[ -s "$OUT/mir_off.txt" ] || { echo "ERROR - nothing was checked: no MIR block from the default run"; exit 2; }
+[ -s "$OUT/dict_off.txt" ] || { echo "ERROR - nothing was checked: no Dict transcript from the default run"; exit 2; }
+
+for p in linear hash ordered; do
+    cmp -s "$OUT/mir_off.txt" "$OUT/mir_$p.txt" || { echo "FAIL MIR differs: off vs $p"; bad=$((bad + 1)); }
+    cmp -s "$OUT/dict_off.txt" "$OUT/dict_$p.txt" || { echo "FAIL Dict transcript differs: off vs $p"; bad=$((bad + 1)); }
+    cmp -s "$OUT/dict_off.txt" "$OUT/alt_$p.txt" || { echo "FAIL selected-map transcript differs from the Dict: $p"; bad=$((bad + 1)); }
+    [ -s "$OUT/arena_$p.txt" ] || { echo "FAIL no arena line from $p"; bad=$((bad + 1)); }
+    cmp -s "$OUT/arena_linear.txt" "$OUT/arena_$p.txt" || { echo "FAIL arena result differs: linear vs $p"; bad=$((bad + 1)); }
+done
+
+echo "--- cost (ns per point operation, native cranelift lane) ---"
+for p in off linear hash ordered; do grep '^COST ' "$OUT/run_$p.out"; done
+
+if [ "$bad" -eq 0 ]; then
+    echo "PASS - 4 policies, MIR (plain + arena-scoped) and transcripts and arena promote identical, $(wc -c < "$OUT/mir_off.txt") MIR bytes compared"
+    exit 0
+fi
+echo "FAIL - $bad check(s) failed"
+exit 1

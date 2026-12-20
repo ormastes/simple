@@ -1,0 +1,81 @@
+#!/bin/sh
+# Verify both audits fail closed when a forbidden-pattern scan fails.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+REAL_GREP=$(command -v grep)
+export REAL_GREP
+
+for path in scripts/audit/oneapi-sffi-contracts.shs scripts/audit/rocm-io-sffi-contracts.shs \
+    src/lib/nogc_sync_mut/io/oneapi_sffi.spl src/lib/nogc_sync_mut/io/rocm_sffi.spl \
+    src/runtime/runtime_rocm.c src/compiler_rust/compiler/src/interpreter_extern/oneapi.rs \
+    src/compiler_rust/compiler/src/interpreter_extern/gpu_rocm.rs
+do
+    mkdir -p "$scratch/$(dirname "$path")"
+    cp "$root/$path" "$scratch/$path"
+done
+
+for name in runtime_native.c runtime_native_gpu_stub.c runtime_hosted_backend_stubs_impl.h; do
+    cp "$root/src/runtime/$name" "$scratch/src/runtime/$name"
+done
+native="$scratch/src/runtime/runtime_hosted_backend_stubs_impl.h"
+
+mkdir "$scratch/bin"
+cat > "$scratch/bin/grep" <<'EOF'
+#!/bin/sh
+for arg do
+    if [ -n "$FAULT_PATTERN" ] && [ "$arg" = "$FAULT_PATTERN" ]; then
+        echo 'injected grep failure' >&2
+        exit 2
+    fi
+done
+exec "$REAL_GREP" "$@"
+EOF
+chmod +x "$scratch/bin/grep"
+
+checks=0
+check() {
+    name=$1
+    expected=$2
+    diagnostic=$3
+    code=0
+    FAULT_PATTERN=$4 PATH="$scratch/bin:$PATH" \
+        sh "$scratch/scripts/audit/$name.shs" > "$scratch/log" 2>&1 || code=$?
+    if [ "$code" -ne "$expected" ] || ! "$REAL_GREP" -Fq "$diagnostic" "$scratch/log"; then
+        printf 'FAIL %s expected exit %s and %s, got exit %s\n' "$name" "$expected" "$diagnostic" "$code" >&2
+        cat "$scratch/log" >&2
+        exit 1
+    fi
+    if [ "$expected" -ne 0 ] && "$REAL_GREP" -Fq 'audit: PASS' "$scratch/log"; then
+        printf 'FAIL %s emitted PASS after rejecting evidence\n' "$name" >&2
+        exit 1
+    fi
+    checks=$((checks + 1))
+}
+
+check oneapi-sffi-contracts 0 'audit: PASS' ''
+check rocm-io-sffi-contracts 0 'audit: PASS' ''
+check oneapi-sffi-contracts 2 'oneAPI wrapper success scan failed' '^[[:space:]]*true$'
+check rocm-io-sffi-contracts 2 'ROCm wrapper success scan failed' '^[[:space:]]*true$'
+check oneapi-sffi-contracts 2 'oneAPI forbidden-symbol scan failed' '^[a-z_][a-z_0-9 *]*rt_oneapi_device_name('
+check rocm-io-sffi-contracts 2 'ROCm launch grid scan failed' 'total_elements + block_size - 1'
+
+sed 's/rt_oneapi_init(/rt_oneapi_device_name(/' "$native" > "$native.new"
+mv "$native.new" "$native"
+check oneapi-sffi-contracts 1 'new oneAPI symbol rt_oneapi_device_name' ''
+cp "$root/src/runtime/runtime_hosted_backend_stubs_impl.h" "$native"
+seed="$scratch/src/runtime/runtime_native_gpu_stub.c"
+: > "$seed"
+check oneapi-sffi-contracts 1 'missing shared oneAPI provider include' ''
+cp "$root/src/runtime/runtime_native_gpu_stub.c" "$seed"
+printf 'void rt_oneapi_extra(void) {}\n' >> "$seed"
+check oneapi-sffi-contracts 1 'unexpected local oneAPI provider' ''
+cp "$root/src/runtime/runtime_native_gpu_stub.c" "$seed"
+printf '\n    true\n' >> "$scratch/src/lib/nogc_sync_mut/io/oneapi_sffi.spl"
+check oneapi-sffi-contracts 1 'fabricates successful cleanup/wait' ''
+printf '\n    true\n' >> "$scratch/src/lib/nogc_sync_mut/io/rocm_sffi.spl"
+check rocm-io-sffi-contracts 1 'fabricates successful cleanup/synchronization' ''
+
+printf 'PASS — %s SFFI source-scan controls\n' "$checks"

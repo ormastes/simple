@@ -1,0 +1,22 @@
+# Feature Requirements: Complete Executable and Self-Installing SPK
+
+Date: 2026-12-07 · Branch: `release/1.0.0` · Source proposal:
+[Complete executable and self-installing SPK in Simple](../../03_plan/release/1.0.0/complete_executable_and_self_installing_spk_2026-12-07.md)
+
+| ID | Requirement | Acceptance Owner |
+|---|---|---|
+| REQ-SPK-001 | Detect container (`simple-spk-archive/1`, `spk-executable/1`, `spk-library/1`, `spk-installer/1`) from bounded format parsing rather than filename alone. | `src/lib/common/spk/`, `src/app/pkg/inspect_cli.spl` |
+| REQ-SPK-002 | Implement a shared, bounded pure-Simple SPK1 reader/writer independent of execution, enforcing section non-overlap, valid flags/versions, unique safe resource paths, exact lengths, and aggregate expanded-size limits before allocating/mapping. | `src/lib/common/spk/` |
+| REQ-SPK-003 | Reuse `src/compiler/99.loader/settlement` and provide Rust-compatible 248-byte `SSMF` wire encoding/decoding plus bidirectional Rust <-> Simple SPK1 golden compatibility (preserving v1 CRC-32 reading and fixing the `0xFE` RLE literal cap). | `src/compiler/99.loader/settlement/ssmf_wire.spl`, `src/compiler_rust/*/package/` |
+| REQ-SPK-004 | Support native application launch (`spk-executable/1`) and stubless library bundles (`spk-library/1`): preserve `argv`, exact exit status, clean cwd, read-only/Unicode/spaces media, lazy bounded resource decompression, and write zero installation receipts on launch. | `src/app/spk_stub/main.spl`, `src/lib/common/spk/reader.spl` |
+| REQ-SPK-005 | Support format-aware `SPK1` trailer location when OS code signing appends a certificate/signature table after physical trailer, keeping layout verifiable after signing. | `src/lib/common/spk/format.spl` |
+| REQ-SPK-006 | Project one unified typed package manifest from SPK1 TOML and archive SDN, rejecting inconsistent identity, role, or entry points. | `src/lib/common/spk/format.spl` |
+| REQ-SPK-007 | Extend `simple pkg pack` preserving default archive mode while adding `--format=executable`, `--format=library`, and `--format=installer` (embedding the exact canonical `.spk` with RLE compression disabled). | `src/app/pkg/pack_cli.spl`, `src/app/pkg/pack.spl` |
+| REQ-SPK-008 | Extend `simple pkg inspect --archive FILE` to report actual container, host/SIMD variant, inner payload, signer policy, and verification state without launching. | `src/app/pkg/inspect_cli.spl` |
+| REQ-SPK-009 | Add `simple pkg install --archive FILE` with trusted metadata/snapshot binding and structured refusal for loose unauthenticated archives. | `src/app/pkg/registry_install_cli.spl` |
+| REQ-SPK-010 | Implement WP6 standalone self-installer (`spk-installer/1`) with `--inspect`, `--prefix`, confirmation prompt + `--yes`/`--unattended`, retained local bundle provider, and exact parity with `simple pkg install` receipts/graphs (recording separate wrapper vs inner archive identities). | `src/app/spk_stub/main.spl`, `src/app/pkg/registry_bundle_provider.spl` |
+| REQ-SPK-011 | Support policy-checked rollback (`simple pkg rollback`) and dependency-preserving uninstall (`simple pkg uninstall`) plus idempotent recoverable entrypoint linking. | `src/app/pkg/archive_lifecycle.spl`, `src/app/pkg/main.spl` |
+| REQ-SPK-012 | Extend `std.common.crypto.purpose` with bounded streaming SHA-512 release digest & manifest sign/verify helpers (Ed25519, ML-DSA-87, dual Ed25519+ML-DSA-87). | `src/lib/common/crypto/purpose.spl` |
+| REQ-SPK-013 | Implement versioned v2 package trust (`SpkReleaseMetadataV2`, `RegistryTrustFloorV2`, `DualArchiveHasherV2`, `objects/sha512/` namespace, dual-root rotation) preserving v1 replay while refusing v1 once v2 floor is pinned and preventing caller algorithm downgrade. | `src/app/pkg/digest_contract.spl`, `src/app/pkg/registry_trust_v2.spl` |
+| REQ-SPK-014 | Update `doc/07_guide/crypto/secure_coding.md` and `doc/07_guide/platform/misc/packaging.md`, and enforce CI/lint guard for untagged digests, discarded verification results, and v1 downgrade. | `doc/07_guide/**`, `scripts/audit/spk-crypto-policy-guard.shs` |
+| REQ-SPK-015 | Support all declared platforms (Linux GNU/musl, Windows MSVC/GNU, macOS, FreeBSD, Wasm, and SimpleOS x86_64/aarch64/riscv64/riscv32) behind shared OS-independent SPK core (`std.common.spk`) and HAL/OS adapters (`src/os/tools/pkg/spk_simpleos_adapter.spl`, `src/lib/nogc_sync_mut/spk/file_io.spl`), honoring `one_app_host_interface_rule`. | `src/lib/common/spk/platform.spl`, `src/app/pkg/archive_host.spl`, `src/os/` |

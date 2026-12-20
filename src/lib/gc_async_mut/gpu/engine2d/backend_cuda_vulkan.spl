@@ -1,0 +1,832 @@
+#![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)]  # Low-level CUDA/Vulkan SFFI external FD handles and 2D coordinates
+# 2D Engine — Hybrid CUDA + Vulkan Zero-Copy Interop Backend
+#
+# Shares a single GPU device-local framebuffer between Vulkan compute/graphics
+# and CUDA kernels via VK_KHR_external_memory_fd + cuImportExternalMemory and
+# synchronizes cross-API ownership handoffs on the GPU timeline via
+# VK_KHR_external_semaphore_fd + cuImportExternalSemaphore (ZERO host mirror,
+# ZERO CPU staging bounce between backends).
+#
+# Usage:
+#   use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
+
+use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DReadback, engine2d_readback, engine2d_readback_with_identity}
+use std.gpu.engine2d.backend_capability.{BackendCapability, backend_capability_default}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendProbeResult, BackendStatus, backend_probe_initialized}
+use std.gc_async_mut.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session_with_retry, cuda_shared_session_error, cuda_device_name, cuda_runtime_unavailable_reason}
+use std.gc_async_mut.cuda.{cuda_available, cuda_init}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{
+    VulkanBackend,
+    vulkan_set_pending_wait_semaphore, vulkan_take_pending_wait_semaphore
+}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{vulkan_shared_session, vulkan_shared_session_with_retry}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontCompositeEvidence}
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_is_available, vulkan_sffi_supports_external_interop,
+    vulkan_sffi_device_uuid_identity, vulkan_sffi_alloc_external_buffer,
+    vulkan_sffi_export_buffer_fd, vulkan_sffi_free_buffer,
+    vulkan_sffi_create_external_semaphore, vulkan_sffi_export_semaphore_fd,
+    vulkan_sffi_destroy_semaphore, vulkan_sffi_begin_compute,
+    vulkan_sffi_cmd_compute_barrier, vulkan_sffi_end_compute,
+    vulkan_sffi_discard_command,
+    vulkan_sffi_submit_with_semaphores, vulkan_sffi_wait_fence,
+    vulkan_sffi_destroy_fence, vulkan_sffi_wait_idle, vulkan_sffi_last_error
+}
+use std.nogc_sync_mut.sffi.fs.{io_file_close}
+use std.nogc_sync_mut.gpu.engine2d.sffi_cuda.{
+    cuda_sffi_vulkan_interop_supported, cuda_sffi_import_external_memory_fd,
+    cuda_sffi_external_memory_devptr, cuda_sffi_destroy_external_memory,
+    cuda_sffi_import_external_semaphore_fd, cuda_sffi_wait_external_semaphore,
+    cuda_sffi_signal_external_semaphore, cuda_sffi_destroy_external_semaphore
+}
+
+val _VK_EXTERNAL_FB_USAGE: i64 = 0x83
+val _VK_FENCE_TIMEOUT_NS: i64 = 5000000000
+
+pub fn probe_cuda_vulkan_2d() -> BackendProbeResult:
+    """Probe whether CUDA + Vulkan zero-copy external memory/semaphore interop
+    is supported. ONE vkCreateDevice attempt (auto/candidate probes)."""
+    _probe_cuda_vulkan_2d(false)
+
+pub fn probe_cuda_vulkan_2d_with_retry() -> BackendProbeResult:
+    """probe_cuda_vulkan_2d() for a caller that named cuda_vulkan: a transient
+    vkCreateDevice VK_ERROR_INITIALIZATION_FAILED is retried
+    (vulkan_shared_session_with_retry)."""
+    _probe_cuda_vulkan_2d(true)
+
+fn _probe_cuda_vulkan_2d(vk_retry: bool) -> BackendProbeResult:
+    if not vulkan_sffi_is_available():
+        return BackendProbeResult.unavailable("cuda_vulkan", "Vulkan runtime unavailable for cuda_vulkan interop")
+    val vk_sess = if vk_retry: vulkan_shared_session_with_retry() else: vulkan_shared_session()
+    if not vk_sess.is_valid():
+        val err = if vk_sess.init_error != "": vk_sess.init_error else: vulkan_sffi_last_error()
+        return BackendProbeResult.unavailable("cuda_vulkan", if err != "": err else: "Vulkan shared session unavailable for cuda_vulkan interop")
+    if not vulkan_sffi_supports_external_interop():
+        return BackendProbeResult.unavailable("cuda_vulkan", "Vulkan external memory/semaphore FD interop unavailable")
+    if not cuda_available():
+        # Not an interop gap: cuInit itself failed (e.g. OOM under host memory exhaustion).
+        return BackendProbeResult.unavailable("cuda_vulkan", cuda_runtime_unavailable_reason(cuda_init()) + " for cuda_vulkan interop")
+    if not cuda_sffi_vulkan_interop_supported(0):
+        return BackendProbeResult.unavailable("cuda_vulkan", "CUDA external memory/semaphore interop unavailable or device UUID mismatch")
+    val uuid_id = vulkan_sffi_device_uuid_identity()
+    if uuid_id <= 0:
+        return BackendProbeResult.unavailable("cuda_vulkan", "Vulkan device UUID identity unavailable")
+    var r = BackendProbeResult.create(
+        "cuda_vulkan",
+        BackendStatus.Initialized,
+        "cuda+vulkan",
+        "vk_khr_external_fd+cu_import_external",
+        "ptx+spirv",
+        "CUDA + Vulkan external FD zero-copy interop ready on " + cuda_device_name(0)
+    )
+    r.has_compute = true
+    r.has_graphics = true
+    r.has_present = true
+    r
+
+pub class CudaVulkanBackend:
+    vk: VulkanBackend
+    cuda: CudaBackend
+    vk_ext_fb: i64
+    cuda_ext_mem: i64
+    cuda_devptr: i64
+    vk_sem_vk_to_cuda: i64
+    cuda_sem_vk_to_cuda: i64
+    vk_sem_cuda_to_vk: i64
+    cuda_sem_cuda_to_vk: i64
+    pending_vk_fence: i64
+    owner: i32
+    cuda_dirty: bool
+    handoff_count: i64
+    vk_to_cuda_handoffs: i64
+    cuda_to_vk_handoffs: i64
+    frame_handoffs: i64
+    last_frame_handoffs: i64
+    frame_poisoned: bool
+    poison_reason: text
+    interop_quarantined: bool
+    present_device_copy: bool
+    w: i32
+    h: i32
+    clip_enabled: bool
+    has_mask: bool
+    initialized: bool
+    last_error: text
+    last_probe: BackendProbeResult
+
+    static fn create() -> CudaVulkanBackend:
+        CudaVulkanBackend(
+            vk: VulkanBackend.create(),
+            cuda: CudaBackend.create(),
+            vk_ext_fb: 0,
+            cuda_ext_mem: 0,
+            cuda_devptr: 0,
+            vk_sem_vk_to_cuda: 0,
+            cuda_sem_vk_to_cuda: 0,
+            vk_sem_cuda_to_vk: 0,
+            cuda_sem_cuda_to_vk: 0,
+            pending_vk_fence: 0,
+            owner: 0,
+            cuda_dirty: false,
+            handoff_count: 0,
+            vk_to_cuda_handoffs: 0,
+            cuda_to_vk_handoffs: 0,
+            frame_handoffs: 0,
+            last_frame_handoffs: 0,
+            frame_poisoned: false,
+            poison_reason: "",
+            interop_quarantined: false,
+            present_device_copy: false,
+            w: 0,
+            h: 0,
+            clip_enabled: false,
+            has_mask: false,
+            initialized: false,
+            last_error: "",
+            last_probe: BackendProbeResult.unavailable("cuda_vulkan", "not initialized")
+        )
+
+    me _release_interop_handles():
+        if self.cuda_sem_vk_to_cuda > 0:
+            val _d1 = cuda_sffi_destroy_external_semaphore(self.cuda_sem_vk_to_cuda)
+        self.cuda_sem_vk_to_cuda = 0
+        if self.cuda_sem_cuda_to_vk > 0:
+            val _d2 = cuda_sffi_destroy_external_semaphore(self.cuda_sem_cuda_to_vk)
+        self.cuda_sem_cuda_to_vk = 0
+        if self.cuda.initialized or self.cuda.owns_session:
+            self.cuda.shutdown()
+        if self.cuda_ext_mem > 0:
+            val _dm = cuda_sffi_destroy_external_memory(self.cuda_ext_mem)
+        self.cuda_ext_mem = 0
+        self.cuda_devptr = 0
+        if self.vk.initialized or self.vk.owns_session:
+            self.vk.shutdown()
+        if self.vk_ext_fb > 0:
+            val _fb = vulkan_sffi_free_buffer(self.vk_ext_fb)
+            self.vk_ext_fb = 0
+        if self.vk_sem_vk_to_cuda > 0:
+            val _sv1 = vulkan_sffi_destroy_semaphore(self.vk_sem_vk_to_cuda)
+            self.vk_sem_vk_to_cuda = 0
+        if self.vk_sem_cuda_to_vk > 0:
+            val _sv2 = vulkan_sffi_destroy_semaphore(self.vk_sem_cuda_to_vk)
+            self.vk_sem_cuda_to_vk = 0
+
+    me _note_fence_wait(waited: bool, site: text) -> bool:
+        """Classify one host fence wait. A timed-out wait leaves the GPU still
+        writing the shared buffer, so the frame is poisoned, never published."""
+        if waited:
+            return true
+        self._poison_frame(site + ":fence-timeout")
+        false
+
+    me _retire_pending_vk_fence():
+        if self.pending_vk_fence > 0:
+            val waited = vulkan_sffi_wait_fence(self.pending_vk_fence, _VK_FENCE_TIMEOUT_NS)
+            # A fence still in flight must not be destroyed; leak it (quarantine).
+            if self._note_fence_wait(waited, "cuda_vulkan.retire"):
+                val _d = vulkan_sffi_destroy_fence(self.pending_vk_fence)
+            self.pending_vk_fence = 0
+
+    me _poison_frame(reason: text):
+        """Sticky frame poison: the shared device buffer is no longer attestable.
+
+        Marks the borrowed Vulkan view `completion_unknown` too, so every
+        Vulkan-side draw becomes a guarded no-op and nothing can publish the
+        partial buffer as `device_readback` (run-lane truncation, 2026-08-02).
+        """
+        self.present_device_copy = false
+        if not self.frame_poisoned:
+            self.poison_reason = reason
+            self.last_error = "cuda_vulkan frame poisoned: " + reason
+        self.frame_poisoned = true
+        self.vk.mark_completion_unknown()
+
+    me _note_submit_status(status: i64, site: text) -> bool:
+        """Classify one Vulkan flush status for the shared framebuffer.
+
+        1 is the only clean flush. A negative status leaves device completion
+        unknown, 0 lost the batched draws, and 2
+        (VK_DISPATCH_COMPLETED_INELIGIBLE) means the Vulkan view mutated its
+        host copy, which the shared device buffer -- also written by CUDA --
+        never sees. Every non-1 status therefore poisons the frame. This is
+        the single classifier every real flush flows through, so a spec can
+        inject a status without a GPU.
+        """
+        if status == 1:
+            return true
+        self._poison_frame(site + ":status=" + status.to_text())
+        false
+
+    me _flush_vk(site: text) -> bool:
+        if self.vk.completion_unknown:
+            return self._note_submit_status(-1, site)
+        self._note_submit_status(self.vk._flush_pending_compute_at(site), site)
+
+    me _count_handoff():
+        self.handoff_count = self.handoff_count + 1
+        self.frame_handoffs = self.frame_handoffs + 1
+
+    me _check_cuda_health(site: text) -> bool:
+        """Poison the hybrid frame if CUDA hit a host fallback or lost completion."""
+        if self.cuda.cpu_fallback_used:
+            self._poison_frame(site + ":cuda-host-fallback:" + self.cuda.cpu_fallback_ops)
+            return false
+        if self.cuda.completion_unknown or self.cuda.session.completion_unknown:
+            self._poison_frame(site + ":cuda-completion-unknown")
+            return false
+        true
+
+    me _classify_handoff_submit_failure(fence: i64, pending_wait: i64, wait_idle_ok: bool) -> bool:
+        """Classify a non-positive fence on Vulkan->CUDA handoff.
+
+        A negative fence (`-1`, CompletionUnknown) means GPU work may still be
+        in flight and ALWAYS poisons, even when `pending_wait == 0`. Any pending
+        CUDA->Vulkan wait semaphore or failed `wait_idle` also poisons.
+        """
+        if fence < 0:
+            self._poison_frame("cuda_vulkan.handoff-to-cuda:submit-completion-unknown")
+            return false
+        if pending_wait > 0:
+            self._poison_frame("cuda_vulkan.handoff-to-cuda:submit-failed")
+            return false
+        if not wait_idle_ok:
+            self._poison_frame("cuda_vulkan.handoff-to-cuda:wait-idle-failed")
+            return false
+        true
+
+    me _acquire_for_cuda() -> bool:
+        """Hand the shared buffer to CUDA. False: skip the draw (poisoned/uninit)."""
+        if not self.initialized or self.frame_poisoned:
+            return false
+        self.present_device_copy = false
+        if not self._check_cuda_health("cuda_vulkan.acquire-cuda"):
+            return false
+        if self.owner == 1:
+            if not self._flush_vk("cuda_vulkan.handoff-to-cuda"):
+                return false
+            self._retire_pending_vk_fence()
+            val pending_wait = vulkan_take_pending_wait_semaphore()
+            var handed_off = false
+            var submit_fence: i64 = 0
+            val cmd = vulkan_sffi_begin_compute()
+            if cmd > 0:
+                val _bar = vulkan_sffi_cmd_compute_barrier(cmd)
+                if vulkan_sffi_end_compute(cmd):
+                    submit_fence = vulkan_sffi_submit_with_semaphores(cmd, pending_wait, self.vk_sem_vk_to_cuda)
+                    if submit_fence > 0:
+                        self.pending_vk_fence = submit_fence
+                        if not cuda_sffi_wait_external_semaphore(self.cuda_sem_vk_to_cuda, 0):
+                            # The Vulkan->CUDA semaphore stays signaled with no
+                            # waiter; its next signal is invalid usage.
+                            self._poison_frame("cuda_vulkan.handoff-to-cuda:cuda-wait-failed")
+                            return false
+                        self._count_handoff()
+                        self.vk_to_cuda_handoffs = self.vk_to_cuda_handoffs + 1
+                        handed_off = true
+                else:
+                    val _dc = vulkan_sffi_discard_command(cmd)
+            if not handed_off:
+                val wait_idle_ok = if submit_fence >= 0 and pending_wait <= 0:
+                    vulkan_sffi_wait_idle()
+                else:
+                    false
+                if not self._classify_handoff_submit_failure(submit_fence, pending_wait, wait_idle_ok):
+                    return false
+        self.owner = 2
+        self.cuda_dirty = true
+        self.cuda.device_current = true
+        self.cuda.mirror_current = false
+        self.vk.host_mirror_valid = false
+        self.vk.host_mirror_frame_fresh = false
+        self.vk.present_damage_valid = false
+        true
+
+    me _acquire_for_vk() -> bool:
+        """Hand the shared buffer to Vulkan. False: skip the draw (poisoned/uninit)."""
+        if not self.initialized or self.frame_poisoned:
+            return false
+        self.present_device_copy = false
+        if not self._check_cuda_health("cuda_vulkan.acquire-vk"):
+            return false
+        if self.owner == 2:
+            if cuda_sffi_signal_external_semaphore(self.cuda_sem_cuda_to_vk, 0):
+                vulkan_set_pending_wait_semaphore(self.vk_sem_cuda_to_vk)
+                self._count_handoff()
+                self.cuda_to_vk_handoffs = self.cuda_to_vk_handoffs + 1
+            else:
+                val sync_rc = self.cuda.session.sync()
+                if sync_rc != 0:
+                    self._poison_frame("cuda_vulkan.handoff-to-vk:cuda-sync-failed")
+                    return false
+        self.owner = 1
+        self.vk.dirty = true
+        self.vk.host_mirror_valid = false
+        self.vk.host_mirror_frame_fresh = false
+        self.vk.present_damage_valid = false
+        true
+
+    me _drain_for_readback() -> bool:
+        """Retire both APIs' work on the shared buffer.
+
+        Always synchronizes (shutdown relies on it), and returns false when
+        the frame is poisoned or any flush in the drain failed: the caller
+        must then report a non-device readback, never the partial buffer.
+        """
+        if not self.initialized:
+            return false
+        if self.owner == 2:
+            val _v = self._acquire_for_vk()
+        if self.owner == 1:
+            val _f = self._flush_vk("cuda_vulkan.drain")
+        val rem_wait = vulkan_take_pending_wait_semaphore()
+        if rem_wait > 0:
+            var consumed = false
+            val cmd = vulkan_sffi_begin_compute()
+            if cmd > 0:
+                val _bar = vulkan_sffi_cmd_compute_barrier(cmd)
+                if vulkan_sffi_end_compute(cmd):
+                    val fence = vulkan_sffi_submit_with_semaphores(cmd, rem_wait, 0)
+                    if fence > 0:
+                        val waited = vulkan_sffi_wait_fence(fence, _VK_FENCE_TIMEOUT_NS)
+                        if self._note_fence_wait(waited, "cuda_vulkan.drain"):
+                            val _df = vulkan_sffi_destroy_fence(fence)
+                        consumed = true
+                else:
+                    val _dc = vulkan_sffi_discard_command(cmd)
+            if not consumed:
+                val _wi = vulkan_sffi_wait_idle()
+                self._poison_frame("cuda_vulkan.drain:wait-submit-failed")
+        self._retire_pending_vk_fence()
+        if self.cuda.session.is_valid():
+            val sync_rc = self.cuda.session.sync()
+            if sync_rc != 0:
+                self._poison_frame("cuda_vulkan.drain:cuda-sync-failed")
+        if self.cuda_dirty:
+            self.vk.dirty = true
+            self.vk.host_mirror_valid = false
+            self.vk.host_mirror_frame_fresh = false
+            self.vk.present_damage_valid = false
+            self.cuda_dirty = false
+        # A Vulkan or CUDA view that mutated its host copy (engine fallback, an
+        # ineligible dispatch) or lost completion is never attestable on this lane.
+        if self.vk.cpu_fallback_used:
+            self._poison_frame("cuda_vulkan.vk-host-fallback:" + self.vk.cpu_fallback_reason)
+        val _cuda_ok = self._check_cuda_health("cuda_vulkan.drain")
+        self.owner = 0
+        not self.frame_poisoned
+
+    me _contract_readback(rb: Engine2DReadback) -> Engine2DReadback:
+        """M5 readback contract for the hybrid lane.
+
+        `device_readback` must name the shared external buffer (`vk_ext_fb`)
+        as `backend_handle` and the Vulkan device (`vk.session.device`) as
+        `device_identity`; any mismatch poisons the frame. A
+        `host_cache_after_device_copy` read keeps that label and carries the
+        real handle and identity (as plain Vulkan does for `d_framebuffer`)
+        only while `present_device_copy` attests that present() downloaded the
+        drained shared buffer and nothing was drawn since. Every other source
+        carries handle 0 and identity 0, and a poisoned frame reads as
+        `completion_unknown` with no pixels.
+        """
+        if self.vk.cpu_fallback_used:
+            self._poison_frame("cuda_vulkan.vk-host-fallback:" + self.vk.cpu_fallback_reason)
+        val _cuda_ok = self._check_cuda_health("cuda_vulkan.readback")
+        if self.frame_poisoned:
+            return engine2d_readback([], "completion_unknown")
+        if rb.source == "device_readback":
+            if rb.backend_handle != self.vk_ext_fb or rb.device_identity != self.vk.session.device:
+                self._poison_frame("cuda_vulkan.readback:handle-mismatch")
+                return engine2d_readback([], "completion_unknown")
+            return rb
+        if (rb.source == "host_cache_after_device_copy" and self.present_device_copy and
+                self.vk_ext_fb > 0 and rb.backend_handle == self.vk_ext_fb and
+                rb.device_identity == self.vk.session.device):
+            # present() downloaded the drained shared buffer into the Vulkan
+            # host cache and nothing was drawn since (every acquire and every
+            # poison clears the latch): keep the host-cache label, name the
+            # shared buffer and device it was copied from.
+            return rb
+        engine2d_readback_with_identity(rb.pixels, rb.source, 0, 0)
+
+    me _force_device_download_if_unattested():
+        """A clean Vulkan mirror that no completed present() download attests
+        (e.g. a present that was a no-op) is re-downloaded from the shared
+        device buffer, so the readback is device pixels, never an unattested
+        host cache. While latched (reads after an attested present) the cache
+        is reused, not re-downloaded."""
+        if self.present_device_copy or self.frame_poisoned or self.vk.dirty:
+            return
+        self.vk.dirty = true
+        self.vk.host_mirror_valid = false
+        self.vk.host_mirror_frame_fresh = false
+        self.vk.present_damage_valid = false
+
+    me end_frame_handoffs() -> i64:
+        """Latch this frame's Vulkan<->CUDA ownership switches and start the next."""
+        self.last_frame_handoffs = self.frame_handoffs
+        self.frame_handoffs = 0
+        self.last_frame_handoffs
+
+    fn get_frame_handoffs() -> i64:
+        self.frame_handoffs
+
+    me init_with_sessions(width: i32, height: i32) -> bool:
+        self.init(width, height)
+
+    me composite_font_batch(origin_x: i32, origin_y: i32, batch: FontRenderBatch, gray_preblend: bool = true) -> VulkanFontCompositeEvidence:
+        # A poisoned frame left `vk.completion_unknown` set, so the Vulkan
+        # font path returns its guard evidence instead of drawing.
+        val _owned = self._acquire_for_vk()
+        self.vk.composite_font_batch(origin_x, origin_y, batch, gray_preblend)
+
+    me draw_blur_rect(x: i32, y: i32, w: i32, h: i32, radius: i32):
+        if self._acquire_for_vk():
+            self.vk.draw_blur_rect(x, y, w, h, radius)
+
+    me draw_shadow_rect(x: i32, y: i32, w: i32, h: i32, offset_x: i32, offset_y: i32, blur_r: i32, color: u32):
+        if self._acquire_for_vk():
+            self.vk.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
+
+    me draw_gradient_layer_device(x0: i32, y0: i32, w: i32, h: i32, mode: i32, tables: [u32]) -> bool:
+        if not self._acquire_for_vk():
+            return false
+        self.vk.draw_gradient_layer_device(x0, y0, w, h, mode, tables)
+
+    me draw_image_transform(dst_x: i32, dst_y: i32, src_w: i32, src_h: i32, a: i32, b: i32, c: i32, d: i32, tx: i32, ty: i32, pixels: [u32]):
+        if self._acquire_for_vk():
+            self.vk.draw_image_transform(dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
+
+    me draw_ir_apply_glass_material_device(config: Engine2dGlassMaterialConfig) -> bool:
+        if not self._acquire_for_vk():
+            return false
+        self.vk.draw_ir_apply_glass_material_device(config)
+
+    me draw_css_group_restore_device(layer_fb: i64, dst_x: i32, dst_y: i32, width: i32, height: i32, alpha8: i32) -> bool:
+        if layer_fb <= 0 or not self._acquire_for_vk():
+            return false
+        self.vk.draw_css_group_restore_device(layer_fb, dst_x, dst_y, width, height, alpha8)
+
+    me draw_image_layer_device(layer_fb: i64, dst_x: i32, dst_y: i32, width: i32, height: i32, opacity_milli: i32) -> bool:
+        if layer_fb <= 0 or not self._acquire_for_vk():
+            return false
+        self.vk.draw_image_layer_device(layer_fb, dst_x, dst_y, width, height, opacity_milli)
+
+    me device_layer_handle() -> i64:
+        """Drained shared buffer handle for device-side layer composition.
+
+        0 unless every CUDA and Vulkan write has landed in `vk_ext_fb` and
+        neither side fell back to host mutation.
+        """
+        if not self._drain_for_readback() or self.vk.cpu_fallback_used or self.cuda.cpu_fallback_used:
+            return 0
+        self.vk_ext_fb
+
+    me finalize_compute_frame_no_readback() -> bool:
+        """Finalize the frame device-resident; false (caller presents) on poison."""
+        val drained = self._drain_for_readback()
+        val _latched = self.end_frame_handoffs()
+        if not drained:
+            return false
+        self.vk.finalize_compute_frame_no_readback()
+
+    me hint_image_key(key: i64):
+        self.vk.hint_image_key(key)
+
+    me draw_rect_blend(x: i32, y: i32, w: i32, h: i32, color: u32):
+        if self._acquire_for_vk():
+            self.vk.draw_rect_blend(x, y, w, h, color)
+
+    me draw_gradient_rect_h(x: i32, y: i32, w: i32, h: i32, left_color: u32, right_color: u32):
+        if self._acquire_for_vk():
+            self.vk.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
+
+    me draw_image_scaled(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixels: [u32]):
+        if self._acquire_for_vk():
+            self.vk.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+
+    me draw_image_scaled_blend(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixels: [u32]):
+        if self._acquire_for_vk():
+            self.vk.draw_image_scaled_blend(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+
+    me draw_rect_blend_mode(x: i32, y: i32, w: i32, h: i32, color: u32, mode: i32):
+        if self._acquire_for_vk():
+            self.vk.draw_rect_blend_mode(x, y, w, h, color, mode)
+
+    me draw_text_bg(x: i32, y: i32, text_val: text, fg: u32, bg: u32, font_size: i32):
+        if self._acquire_for_vk():
+            self.vk.draw_text_bg(x, y, text_val, fg, bg, font_size)
+
+    me draw_rect_list_filled(rects: [i32], colors: [u32]):
+        if self._acquire_for_vk():
+            self.vk.draw_rect_list_filled(rects, colors)
+
+    me read_pixels_region(x: i32, y: i32, width: i32, height: i32) -> Engine2DReadback:
+        if not self._drain_for_readback():
+            return engine2d_readback([], "completion_unknown")
+        self._force_device_download_if_unattested()
+        self._contract_readback(self.vk.read_pixels_region(x, y, width, height))
+
+    me get_handoff_count() -> i64:
+        self.handoff_count
+
+    me get_vk_to_cuda_handoffs() -> i64:
+        self.vk_to_cuda_handoffs
+
+    me get_cuda_to_vk_handoffs() -> i64:
+        self.cuda_to_vk_handoffs
+
+    fn device_uuid_identity() -> i64:
+        vulkan_sffi_device_uuid_identity()
+
+    fn capability() -> BackendCapability:
+        if self.initialized and not self.frame_poisoned:
+            return self.vk.capability()
+        backend_capability_default()
+
+    me draw_image_blend_checked(x: i32, y: i32, w: i32, h: i32, pixels: [u32], opacity_milli: i32) -> bool:
+        if not self._acquire_for_vk():
+            return false
+        val completed = self.vk.draw_image_blend_checked(x, y, w, h, pixels, opacity_milli)
+        if self.vk.cpu_fallback_used:
+            self._poison_frame("cuda_vulkan.vk-host-fallback:" + self.vk.cpu_fallback_reason)
+            return false
+        if self.vk.completion_unknown:
+            self._poison_frame("cuda_vulkan.checked-image-blend-completion-unknown")
+            return false
+        completed
+
+impl RenderBackend for CudaVulkanBackend:
+    fn name() -> text: "cuda_vulkan"
+
+    me init(width: i32, height: i32) -> bool:
+        if self.initialized:
+            return true
+        if width <= 0 or height <= 0:
+            self.last_error = "invalid cuda_vulkan framebuffer dimensions"
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        # init() runs only for a caller that created cuda_vulkan by name, so a
+        # transient vkCreateDevice failure is retried; candidate probes fail
+        # fast before reaching here (Engine2D._probe_backend_viable_ctx).
+        val probe = probe_cuda_vulkan_2d_with_retry()
+        if not backend_probe_initialized(probe):
+            self.last_probe = probe
+            self.last_error = probe.reason
+            return false
+        val vk_sess = vulkan_shared_session_with_retry()
+        if not vk_sess.is_valid():
+            val vk_err = if vk_sess.init_error != "": vk_sess.init_error else: vulkan_sffi_last_error()
+            self.last_error = if vk_err != "": vk_err else: "shared Vulkan session failed"
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        val cuda_sess = cuda_shared_session_with_retry()
+        if not cuda_sess.is_valid():
+            self.last_error = "shared CUDA session failed: " + cuda_shared_session_error()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        val byte_size = (width as i64) * (height as i64) * 4
+        self.vk_ext_fb = vulkan_sffi_alloc_external_buffer(byte_size, _VK_EXTERNAL_FB_USAGE)
+        if self.vk_ext_fb <= 0:
+            self.vk_ext_fb = 0
+            self.last_error = "vulkan external buffer alloc failed: " + vulkan_sffi_last_error()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        val mem_fd = vulkan_sffi_export_buffer_fd(self.vk_ext_fb)
+        if mem_fd < 0:
+            self.last_error = "vulkan export buffer fd failed: " + vulkan_sffi_last_error()
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.cuda_ext_mem = cuda_sffi_import_external_memory_fd(mem_fd, byte_size)
+        if self.cuda_ext_mem <= 0:
+            self.cuda_ext_mem = 0
+            val _cm = io_file_close(mem_fd)
+            self.last_error = "cuda import external memory fd failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.cuda_devptr = cuda_sffi_external_memory_devptr(self.cuda_ext_mem)
+        if self.cuda_devptr == 0:
+            self.last_error = "cuda external memory mapped devptr failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.vk_sem_vk_to_cuda = vulkan_sffi_create_external_semaphore()
+        self.vk_sem_cuda_to_vk = vulkan_sffi_create_external_semaphore()
+        if self.vk_sem_vk_to_cuda <= 0 or self.vk_sem_cuda_to_vk <= 0:
+            self.last_error = "vulkan external semaphore creation failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        val fd_v2c = vulkan_sffi_export_semaphore_fd(self.vk_sem_vk_to_cuda)
+        val fd_c2v = vulkan_sffi_export_semaphore_fd(self.vk_sem_cuda_to_vk)
+        if fd_v2c < 0 or fd_c2v < 0:
+            if fd_v2c >= 0:
+                val _cv = io_file_close(fd_v2c)
+            if fd_c2v >= 0:
+                val _cc = io_file_close(fd_c2v)
+            self.last_error = "vulkan external semaphore export fd failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.cuda_sem_vk_to_cuda = cuda_sffi_import_external_semaphore_fd(fd_v2c)
+        if self.cuda_sem_vk_to_cuda <= 0:
+            self.cuda_sem_vk_to_cuda = 0
+            val _cv = io_file_close(fd_v2c)
+            val _cc = io_file_close(fd_c2v)
+            self.last_error = "cuda external semaphore import fd failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.cuda_sem_cuda_to_vk = cuda_sffi_import_external_semaphore_fd(fd_c2v)
+        if self.cuda_sem_cuda_to_vk <= 0:
+            self.cuda_sem_cuda_to_vk = 0
+            val _cc = io_file_close(fd_c2v)
+            self.last_error = "cuda external semaphore import fd failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.vk = VulkanBackend.create()
+        if not self.vk.init_with_session_borrowed_fb(width, height, vk_sess, self.vk_ext_fb):
+            self.last_error = "vulkan borrowed-fb init failed: " + self.vk.last_error
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.vk.enable_frame_batching()
+        self.cuda = CudaBackend.create()
+        if not self.cuda.init_with_session_borrowed_fb(width, height, cuda_sess, self.cuda_devptr):
+            self.last_error = "cuda borrowed-fb init failed: " + self.cuda.last_probe.reason
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.w = width
+        self.h = height
+        self.clip_enabled = false
+        self.has_mask = false
+        self.owner = 0
+        self.cuda_dirty = false
+        self.handoff_count = 0
+        self.vk_to_cuda_handoffs = 0
+        self.cuda_to_vk_handoffs = 0
+        self.frame_handoffs = 0
+        self.last_frame_handoffs = 0
+        self.frame_poisoned = false
+        self.poison_reason = ""
+        self.present_device_copy = false
+        self.initialized = true
+        self.last_error = ""
+        self.last_probe = probe
+        true
+
+    me shutdown():
+        if not self.initialized and self.vk_ext_fb == 0 and self.cuda_ext_mem == 0:
+            return
+        val _drained = self._drain_for_readback()
+        val _rem = vulkan_take_pending_wait_semaphore()
+        if self.frame_poisoned and not vulkan_sffi_wait_idle():
+            # Completion still unknown: the device may be using the shared
+            # buffer and semaphores. Keep them alive (mirrors the Vulkan
+            # lane keeping a completion_unknown backend) instead of freeing.
+            # After a successful device wait-idle nothing can reference
+            # them, so the release below is safe.
+            self.interop_quarantined = true
+            self.initialized = false
+            return
+        self._release_interop_handles()
+        self.initialized = false
+        self.w = 0
+        self.h = 0
+
+    me clear(color: u32):
+        if self._acquire_for_cuda():
+            self.cuda.clear(color)
+
+    me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
+        if self._acquire_for_vk():
+            self.vk.draw_rect(x, y, w, h, color)
+
+    me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
+        if not self.has_mask:
+            if self._acquire_for_cuda():
+                self.cuda.draw_rect_filled(x, y, w, h, color)
+        else:
+            if self._acquire_for_vk():
+                self.vk.draw_rect_filled(x, y, w, h, color)
+
+    me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
+        if not self.clip_enabled and not self.has_mask:
+            if self._acquire_for_cuda():
+                self.cuda.draw_line(x1, y1, x2, y2, color, thickness)
+        else:
+            if self._acquire_for_vk():
+                self.vk.draw_line(x1, y1, x2, y2, color, thickness)
+
+    me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
+        if not self.has_mask:
+            if self._acquire_for_cuda():
+                self.cuda.draw_circle(cx, cy, r, color)
+        else:
+            if self._acquire_for_vk():
+                self.vk.draw_circle(cx, cy, r, color)
+
+    me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
+        if not self.has_mask:
+            if self._acquire_for_cuda():
+                self.cuda.draw_circle_filled(cx, cy, r, color)
+        else:
+            if self._acquire_for_vk():
+                self.vk.draw_circle_filled(cx, cy, r, color)
+
+    me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
+        if not self.has_mask:
+            if self._acquire_for_cuda():
+                self.cuda.draw_rounded_rect(x, y, w, h, radius, color)
+        else:
+            if self._acquire_for_vk():
+                self.vk.draw_rounded_rect(x, y, w, h, radius, color)
+
+    me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
+        if not self.has_mask:
+            if self._acquire_for_cuda():
+                self.cuda.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+        else:
+            if self._acquire_for_vk():
+                self.vk.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+
+    me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
+        if not self.clip_enabled and not self.has_mask:
+            if self._acquire_for_cuda():
+                self.cuda.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+        else:
+            if self._acquire_for_vk():
+                self.vk.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+
+    me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
+        if self._acquire_for_vk():
+            self.vk.draw_text(x, y, text_val, color, font_size)
+
+    me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        if self._acquire_for_vk():
+            self.vk.draw_image(x, y, w, h, pixels)
+
+    me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        if self._acquire_for_vk():
+            self.vk.draw_image_blend(x, y, w, h, pixels)
+
+    me set_clip(x: i32, y: i32, w: i32, h: i32):
+        self.clip_enabled = true
+        self.vk.set_clip(x, y, w, h)
+        self.cuda.set_clip(x, y, w, h)
+
+    me clear_clip():
+        self.clip_enabled = false
+        self.vk.clear_clip()
+        self.cuda.clear_clip()
+
+    me set_mask(mask_pixels: [u8], w: i32, h: i32):
+        self.has_mask = true
+        self.vk.set_mask(mask_pixels, w, h)
+        self.cuda.set_mask(mask_pixels, w, h)
+
+    me clear_mask():
+        self.has_mask = false
+        self.vk.clear_mask()
+        self.cuda.clear_mask()
+
+    me submit_batch() -> bool:
+        # The drain already flushed the Vulkan batch through the status
+        # classifier; a second submit on the cleared batch would report a
+        # clean no-op and hide a failed flush.
+        self._drain_for_readback()
+
+    me present():
+        val drained = self._drain_for_readback()
+        val _latched = self.end_frame_handoffs()
+        if drained:
+            self.vk.present()
+            # Attest the host cache only when this present really completed a
+            # device-to-host download of the drained shared buffer.
+            self.present_device_copy = (self.vk.frame_readback_completed and
+                not self.vk.dirty and not self.vk.completion_unknown and
+                not self.vk.cpu_fallback_used and not self.frame_poisoned and
+                self.vk.frame_present_mode != "cpu-fallback-host-surface")
+
+    me read_pixels() -> [u32]:
+        val rb = self.read_pixels_with_source()
+        if rb.source == "completion_unknown" or self.vk.cpu_fallback_used or self.cuda.cpu_fallback_used:
+            return []
+        rb.pixels
+
+    me read_pixels_with_source() -> Engine2DReadback:
+        if not self._drain_for_readback():
+            return engine2d_readback([], "completion_unknown")
+        self._force_device_download_if_unattested()
+        self._contract_readback(self.vk.read_pixels_with_source())
+
+    fn width() -> i32: self.w
+    fn height() -> i32: self.h
+
+export CudaVulkanBackend, probe_cuda_vulkan_2d, probe_cuda_vulkan_2d_with_retry

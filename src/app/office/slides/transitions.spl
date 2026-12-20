@@ -1,0 +1,127 @@
+"""Slide transition + auto-advance timing model.
+
+A minimal presentation timeline: each slide carries a transition kind, a
+transition duration, and an optional auto-advance dwell time (kiosk mode).
+Provides PowerPoint (`p:transition`) XML export for a single slide's timing
+and whole-timeline summaries (total run length, count of auto-advancing
+slides).
+
+`TransitionTiming` is a slide's transition duration + CSS easing; the easing
+math is the shared owner `std.common.animation.timing` (no solver here).
+"""
+
+use std.common.animation.timing.{TimingFunction, parse_timing_function, evaluate_timing}
+
+struct TransitionTiming:
+    duration_ms: i32
+    # Canonical easing text: `linear`, `ease`, `ease-in`, `ease-out`,
+    # `ease-in-out` or `cubic-bezier(x1, y1, x2, y2)` (x1, x2 in [0, 1]).
+    easing: text
+
+fn transition_timing_default() -> TransitionTiming:
+    """No timing: 0 ms (complete at once), linear."""
+    TransitionTiming(duration_ms: 0, easing: "linear")
+
+fn transition_timing_is_default(t: TransitionTiming) -> bool:
+    t.duration_ms == 0 and t.easing == "linear"
+
+fn _transition_easing_fn(easing: text) -> TimingFunction?:
+    """The parsed easing, or None when it is not an admitted slide easing:
+    any control byte (it would break the one-line deck format), `steps(...)`,
+    or anything `parse_timing_function` rejects (incl. x outside [0, 1])."""
+    var i = 0
+    while i < easing.byte_len():
+        if easing.byte_at(i) < 32 or easing.byte_at(i) == 127:
+            return None
+        i = i + 1
+    val lowered = easing.trim().lower()
+    if lowered.starts_with("steps(") or lowered == "step-start" or lowered == "step-end":
+        return None
+    parse_timing_function(lowered)
+
+fn transition_timing_new(duration_ms: i32, easing: text) -> Result<TransitionTiming, text>:
+    """Validated timing; Err names the bad part (`duration` / `easing`).
+    The stored easing is trimmed and lowercased."""
+    if duration_ms < 0:
+        return Err("transition duration must be >= 0 ms, got {duration_ms}")
+    if _transition_easing_fn(easing).is_none():
+        return Err("unsupported transition easing: {easing}")
+    Ok(TransitionTiming(duration_ms: duration_ms, easing: easing.trim().lower()))
+
+fn transition_progress(kind: text, timing: TransitionTiming, t_ms: i32) -> f64:
+    """Eased fraction in [0, 1] at `t_ms` after the transition starts.
+    No transition (`""` / `none`) or a 0 ms duration is complete at once;
+    t <= 0 -> 0, t >= duration -> 1; overshooting curves are clamped."""
+    if kind == "" or kind == "none" or timing.duration_ms <= 0:
+        return 1.0
+    if t_ms <= 0:
+        return 0.0
+    if t_ms >= timing.duration_ms:
+        return 1.0
+    val linear_t = (t_ms as f64) / (timing.duration_ms as f64)
+    var eased = linear_t
+    if val tf = _transition_easing_fn(timing.easing):
+        eased = evaluate_timing(tf, linear_t)
+    if eased < 0.0:
+        return 0.0
+    if eased > 1.0:
+        return 1.0
+    eased
+
+struct SlideTiming:
+    slide_title: text
+    transition: text
+    duration_ms: i32
+    advance_ms: i32
+
+fn timing_new(slide_title: text, transition: text, duration_ms: i32, advance_ms: i32) -> SlideTiming:
+    return SlideTiming(slide_title: slide_title, transition: transition, duration_ms: duration_ms, advance_ms: advance_ms)
+
+struct Timeline:
+    slides: [SlideTiming]
+
+fn timeline_new() -> Timeline:
+    return Timeline(slides: [])
+
+fn timeline_add(timeline: Timeline, timing: SlideTiming) -> Timeline:
+    var slides = timeline.slides
+    slides.push(timing)
+    return Timeline(slides: slides)
+
+fn timeline_total_ms(timeline: Timeline) -> i32:
+    var total = 0
+    for timing in timeline.slides:
+        total = total + timing.duration_ms + timing.advance_ms
+    return total
+
+fn timeline_auto_slides(timeline: Timeline) -> i32:
+    var count = 0
+    for timing in timeline.slides:
+        if timing.advance_ms > 0:
+            count = count + 1
+    return count
+
+fn transition_speed(duration_ms: i32) -> text:
+    if duration_ms <= 500:
+        return "fast"
+    elif duration_ms <= 1000:
+        return "med"
+    else:
+        return "slow"
+
+fn timing_to_pptx_xml(timing: SlideTiming) -> text:
+    if timing.transition == "none":
+        return ""
+    val spd = transition_speed(timing.duration_ms)
+    var adv_tm_attr = ""
+    if timing.advance_ms > 0:
+        adv_tm_attr = " advTm=\"{timing.advance_ms}\""
+    val xml = "<p:transition spd=\"{spd}\"{adv_tm_attr}><p:{timing.transition}/></p:transition>"
+    return xml
+
+fn timeline_summary(timeline: Timeline) -> [text]:
+    var lines: [text] = []
+    for timing in timeline.slides:
+        val line_text = "{timing.slide_title}: {timing.transition} {timing.duration_ms}ms advance={timing.advance_ms}ms"
+        lines.push(line_text)
+    return lines

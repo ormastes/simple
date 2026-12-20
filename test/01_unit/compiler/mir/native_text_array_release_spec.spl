@@ -1,0 +1,28 @@
+"""
+A push-filled `[text]` local that dies at the end of a loop body must have its
+buffer released in native LLVM builds (caret_cs_jit_lane_never_frees_rss_growth_2026-11-14,
+`returned_struct_free_v1.spl` `rsf_array_prim_elem_v1` admits text, buffer only).
+The buffer is now freed each iteration (rt_array_free); the pushed text
+copies are still leaked (~1.4 KB/iter), so this spec pins correctness (no
+double free, no crash) of the buffer release, not a flat RSS.
+Set SIMPLE_NATIVE_COMPILER to an admitted self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+describe "native [text] buffer release":
+    it "releases the [text] buffer every iteration without corrupting results":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        expect(compiler.len()).to_be_greater_than(0)
+        val directory = "build/test/native_text_array_release_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        val (build_out, build_err, build_code) = process_run_timeout(compiler, [
+            "native-build", "--backend", "llvm", "--threads", "1",
+            "--mode", "dynload", "-o", output,
+            "test/fixtures/native_text_array_release/main.spl"
+        ], 360000)
+        expect(build_code).to_equal(0)
+        val (native_out, native_err, native_code) = process_run_timeout("./" + output, [], 60000)
+        expect(native_code).to_equal(0)
+        expect(native_out).to_equal("acc=4800000\n")

@@ -1,0 +1,177 @@
+#!/bin/sh
+# check-per-file-overlap-receipt.shs — prove the per-file pipeline overlapped.
+#
+# Reads the file-worker receipts (NativeFileWorkerReceiptV1, "<key>=<value>"
+# lines: module, hir_start_ms, hir_done_ms, deps_ready_ms, mir_done_ms,
+# obj_done_ms, status, object) under one or more directories (searched
+# recursively for *.receipt) and verifies that SOME pair of distinct modules
+# A, B has obj_done(A) < hir_start(B): an object was finished before another
+# module's HIR began, i.e. the whole-program HIR->MIR barrier is gone.
+# Times are monotonic ms; -1 means "not observed by this role" and is ignored.
+#
+# Also reports:
+#   first_object_ms  min(obj_done) - min(hir_start)
+#   objects_per_min  objects / ((max(obj_done) - min(hir_start)) / 60000)
+#
+# Usage: sh scripts/check/check-per-file-overlap-receipt.shs [--selftest] DIR...
+# Verdict (last stdout line):
+#   PASS — <n> receipt(s) checked, overlap <A> obj_done=<t> < <B> hir_start=<t> ... exit 0
+#   FAIL — <n> receipt(s) checked, no obj_done(A) < hir_start(B) pair ...           exit 1
+#   ERROR — nothing was checked (<reason>)                                           exit 2
+# --selftest runs first, always, and is fatal.
+
+set -u
+
+overlap_scan() {
+  # Read each inventory entry separately so a read failure cannot disappear
+  # in a pipeline or a receipt line masquerade as a file delimiter.
+  awk '
+    function invalid(reason) {
+      print "ERROR — nothing was checked (" reason ": " file ")"
+      bad=1
+      exit 2
+    }
+    {
+      file=$0
+      for (k in fields) delete fields[k]
+      while ((rc=(getline line < file)) > 0) {
+        sub(/\r$/, "", line)
+        if (line == "") continue
+        eq=index(line, "=")
+        if (eq < 2) invalid("malformed receipt")
+        k=substr(line,1,eq-1)
+        if (k in fields) invalid("duplicate field")
+        fields[k]=substr(line,eq+1)
+      }
+      close(file)
+      if (rc < 0) invalid("unreadable receipt")
+      if (fields["module"] == "" || !("object" in fields) ||
+          fields["status"] !~ /^(PASS|FAILED|CLOSURE-INCOMPLETE)$/) invalid("invalid module, status or object")
+      split("hir_start_ms hir_done_ms mir_done_ms obj_done_ms deps_ready_ms", stamps, " ")
+      for (i=1; i<=5; i++) {
+        key=stamps[i]
+        if (key=="deps_ready_ms" && !(key in fields)) continue
+        if (fields[key] !~ /^(-1|[0-9]+)$/) invalid("invalid " key)
+      }
+      n++
+      M[n]=fields["module"]
+      HS[n]=fields["hir_start_ms"]+0
+      OD[n]=(fields["status"]=="PASS" ? fields["obj_done_ms"]+0 : -1)
+      if (HS[n]>=0 && (!first_hir || HS[n]<minhs)) { minhs=HS[n]; first_hir=n }
+      if (OD[n]>=0) {
+        if (!objs || OD[n]<minod) { minod=OD[n]; minod_i=n }
+        if (!objs || OD[n]>maxod) maxod=OD[n]
+        objs++
+      }
+    }
+    END {
+      if (bad) exit 2
+      if (!n) invalid("no receipts")
+      # If the earliest object and latest HIR belong to the same module,
+      # either endpoint can be replaced by a witness from another module.
+      best_a=minod_i
+      best_b=0
+      for (j=1; j<=n; j++)
+        if (M[j]!=M[minod_i] && HS[j]>=0 && (!best_b || HS[j]>HS[best_b])) best_b=j
+      if (objs && (!best_b || minod>=HS[best_b])) {
+        best_a=best_b=0
+        for (j=1; j<=n; j++) {
+          if (M[j]!=M[minod_i] && OD[j]>=0 && (!best_a || OD[j]<OD[best_a])) best_a=j
+          if (M[j]==M[minod_i] && HS[j]>=0 && (!best_b || HS[j]>HS[best_b])) best_b=j
+        }
+      }
+      if (!best_a || !best_b || OD[best_a]>=HS[best_b]) {
+        printf "FAIL — %d receipt(s) checked, %d object(s), no overlap\n", n, objs
+        exit 1
+      }
+      span=maxod-minhs
+      rate=(objs>=2 && span>0) ? sprintf("%.1f", objs*60000/span) : "n/a"
+      printf "first_object_ms=%d\nobjects=%d\nobjects_per_min=%s\n", minod-minhs, objs, rate
+      printf "PASS — " n " receipt(s) checked, overlap %s obj_done=%d < %s hir_start=%d; first object %d ms, %s objects/min\n", M[best_a], OD[best_a], M[best_b], HS[best_b], minod-minhs, rate
+    }'
+}
+
+scan_dirs() (
+  work=$(mktemp -d) || exit 2
+  trap 'rm -rf "$work"' EXIT
+  for dir in "$@"; do
+    [ -d "$dir" ] || { echo "ERROR — nothing was checked (not a directory: $dir)"; exit 2; }
+  done
+  find "$@" -type f -name '*.receipt' -print >"$work/list" ||
+    { echo "ERROR — nothing was checked (receipt enumeration failed)"; exit 2; }
+  LC_ALL=C sort "$work/list" >"$work/ordered" || exit 2
+  overlap_scan <"$work/ordered"
+)
+
+receipt() { # dir module hir_start obj_done
+  printf 'module=%s\nhir_start_ms=%s\nhir_done_ms=-1\ndeps_ready_ms=-1\nmir_done_ms=-1\nobj_done_ms=%s\nstatus=PASS\nobject=/o/%s.o\n' \
+    "$2" "$3" "$4" "$2" >"$1/$2.receipt"
+}
+
+selftest() {
+  st=$(mktemp -d 2>/dev/null || mktemp -d -t pfoverlap) || { echo "ERROR — nothing was checked (selftest: mktemp)"; exit 2; }
+  trap 'rm -rf "$st"' EXIT
+  mkdir -p "$st/ok/sub" "$st/barrier" "$st/empty" "$st/single" "$st/dup/hir" "$st/dup/mir" "$st/batched"
+  # overlap: a's object (t=500) finishes before c's HIR starts (t=700)
+  receipt "$st/ok" a 0 500; receipt "$st/ok" b 100 900; receipt "$st/ok/sub" c 700 1200
+  # batched overlap with telemetry fields across two worker rounds
+  printf 'module=m1\nhir_start_ms=10\nhir_done_ms=40\ndeps_ready_ms=-1\nmir_done_ms=90\nobj_done_ms=120\nstatus=PASS\nobject=/o/m1.o\nworker_pid=1234\nlibrary_id=simple-compiler\ncache_result=miss\nwait_reason=none\n' >"$st/batched/m1.receipt"
+  printf 'module=m2\nhir_start_ms=150\nhir_done_ms=180\ndeps_ready_ms=-1\nmir_done_ms=210\nobj_done_ms=240\nstatus=PASS\nobject=/o/m2.o\nworker_pid=1234\nlibrary_id=simple-compiler\ncache_result=hit\nwait_reason=deps\n' >"$st/batched/m2.receipt"
+  # whole-program barrier: every HIR starts before any object exists
+  receipt "$st/barrier" a 0 900; receipt "$st/barrier" b 100 950; receipt "$st/barrier" c 200 1000
+  # one module cannot witness a pair
+  receipt "$st/single" a 0 500
+  # same module twice (HIR + MIR queue): a's own later receipt is no witness
+  receipt "$st/dup/mir" a 0 500; receipt "$st/dup/hir" a 600 -1; receipt "$st/dup/mir" b 100 900
+  out=$(scan_dirs "$st/ok"); rc=$?
+  [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^PASS — 3 receipt(s) checked, overlap a obj_done=500 < c hir_start=700' &&
+    printf '%s\n' "$out" | grep -q '^first_object_ms=500$' &&
+    printf '%s\n' "$out" | grep -q '^objects_per_min=150.0$' || { echo "selftest: overlap fixture: rc=$rc $out"; selftest_fail=1; }
+  out=$(scan_dirs "$st/batched"); rc=$?
+  [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^PASS — 2 receipt(s) checked, overlap m1 obj_done=120 < m2 hir_start=150' || { echo "selftest: batched-telemetry fixture: rc=$rc $out"; selftest_fail=1; }
+  out=$(scan_dirs "$st/barrier"); rc=$?
+  [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q '^FAIL' || { echo "selftest: barrier fixture: rc=$rc $out"; selftest_fail=1; }
+  out=$(scan_dirs "$st/single"); rc=$?
+  [ "$rc" -eq 1 ] || { echo "selftest: single fixture: rc=$rc $out"; selftest_fail=1; }
+  out=$(scan_dirs "$st/dup"); rc=$?
+  [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q '^FAIL' || { echo "selftest: duplicate-module fixture: rc=$rc $out"; selftest_fail=1; }
+  out=$(scan_dirs "$st/empty"); rc=$?
+  [ "$rc" -eq 2 ] || { echo "selftest: empty fixture: rc=$rc $out"; selftest_fail=1; }
+  mkdir -p "$st/failed" "$st/retry" "$st/broken"
+  receipt "$st/failed" bad 0 10
+  sed 's/status=PASS/status=FAILED/' "$st/failed/bad.receipt" > "$st/bad"
+  mv "$st/bad" "$st/failed/bad.receipt"
+  receipt "$st/failed" later 50 100
+  out=$(scan_dirs "$st/failed"); rc=$?
+  [ "$rc" -eq 1 ] || { echo "failed object used as witness: $out"; selftest_fail=1; }
+  receipt "$st/retry" a 0 10
+  receipt "$st/retry" b 5 20
+  receipt "$st/retry" retry 30 -1
+  sed 's/module=retry/module=a/' "$st/retry/retry.receipt" > "$st/new"
+  mv "$st/new" "$st/retry/retry.receipt"
+  out=$(scan_dirs "$st/retry"); rc=$?
+  [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q 'overlap b obj_done=20 < a hir_start=30' ||
+    { echo "retry witness lost: $out"; selftest_fail=1; }
+  receipt "$st/broken" corrupt 1 malformed
+  receipt "$st/broken" later 100 200
+  out=$(scan_dirs "$st/broken"); rc=$?
+  [ "$rc" -eq 2 ] || { echo "malformed timestamp accepted: $out"; selftest_fail=1; }
+  out=$(find() { command find "$@"; return 9; }; scan_dirs "$st/ok"); rc=$?
+  [ "$rc" -eq 2 ] || { echo "failed inventory accepted: $out"; selftest_fail=1; }
+  out=$(scan_dirs "$st/missing"); rc=$?
+  [ "$rc" -eq 2 ] || { echo "selftest: missing-dir fixture: rc=$rc $out"; selftest_fail=1; }
+  rm -rf "$st"; trap - EXIT
+  [ "${selftest_fail:-0}" -eq 0 ] || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+}
+
+selftest_only=0
+case "${1:-}" in --selftest) selftest_only=1; shift ;; esac
+selftest_fail=0
+selftest
+if [ "$selftest_only" -eq 1 ]; then
+  echo "PASS — selftest: 11 fixture(s) checked"
+  exit 0
+fi
+[ "$#" -gt 0 ] || { echo "ERROR — nothing was checked (usage: $0 [--selftest] RECEIPT_DIR...)"; exit 2; }
+scan_dirs "$@"
+exit $?

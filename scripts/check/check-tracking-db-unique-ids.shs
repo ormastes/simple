@@ -1,0 +1,315 @@
+#!/bin/sh
+# Fail-closed uniqueness gate over the tracking DB `.sdn` files.
+#
+# Incident: doc/08_tracking/bug/todo_db_duplicate_ids_2026-09-13.md (and its
+# sibling in the same tree) — a whole-working-copy "chore(sync)" commit
+# (13ca132a222) appended a stale local `todo-scan` re-numbering starting back
+# at id 0 onto the existing todo_db.sdn table, producing 263 duplicate ids
+# (0-262 each twice, 559 rows total) that PR #850 claimed to have repaired but
+# did not touch the DB file at all. No guard existed to catch a table whose
+# ids are not unique, so the duplication sat on `main` undetected.
+#
+# This checks bug_db.sdn (`bugs` and `bugs_active` tables) and todo_db.sdn
+# (`todos` table): bugs and bugs_active share ONE logical bug ID namespace;
+# todos has its own namespace. Child metadata tables contain references, not
+# primary IDs, and are excluded. Reject TODO and FR rows misplaced under
+# todo_work_claims so they cannot silently evade the primary ID check.
+# A table is identified by its header line `<name> |id, ...|`; rows
+# are the non-empty, non-header lines that follow up to the next header or
+# EOF. Quoted commas inside a description field are respected so a
+# description containing a comma does not shift the id column.
+#
+# Verdict convention matches the sibling push guards in this directory:
+#   PASS  — "PASS — <n> row(s) checked across <k> table(s), 0 duplicate ids"  exit 0
+#   FAIL  — "FAIL — <n> row(s) checked, <m> duplicate id(s): <table>:<id> (x<count>) ..."  exit 1
+#   ERROR — "ERROR — nothing was checked (<reason>)"  exit 2
+# A 0-row scan is always ERROR, never a vacuous PASS.
+#
+# Usage:
+#   sh scripts/check/check-tracking-db-unique-ids.shs [file ...]
+#   sh scripts/check/check-tracking-db-unique-ids.shs --selftest
+#
+# With no file argument, scans the two canonical DBs:
+#   doc/08_tracking/bug/bug_db.sdn
+#   doc/08_tracking/todo/todo_db.sdn
+
+set -eu
+
+repo_root=$(cd "$(dirname "$0")/../.." && pwd)
+
+# ---------------------------------------------------------------------------
+# Core: scan_file <path> -> writes "<table>\t<id>" lines to stdout for every
+# data row found, split into one or more tables per header line.
+# ---------------------------------------------------------------------------
+scan_file() {
+    path="$1"
+    [ -f "$path" ] || { echo "ERR_MISSING $path" >&2; return 2; }
+    awk '
+        BEGIN { table = "" }
+        {
+            line = $0
+            # Header line: "<name> |id, ...|" — first non-space token, then a
+            # literal " |" introducing the column spec.
+            if (line ~ /^[A-Za-z_][A-Za-z0-9_]* \|/) {
+                split(line, parts, " ")
+                in_claims = (parts[1] == "todo_work_claims")
+                if (parts[1] == "bugs" || parts[1] == "bugs_active")
+                    table = "bugs/bugs_active"
+                else if (parts[1] == "todos")
+                    table = "todos"
+                else
+                    table = ""
+                next
+            }
+            if (in_claims && line ~ /^[ 	]*"?[0-9]+"?[ 	]*,[ 	]*"?(TODO|FR)"?[ 	]*,/) {
+                print "FAIL — " FILENAME ":" FNR ": primary row under todo_work_claims" > "/dev/stderr"
+                exit 1
+            }
+            if (table == "") next
+            # Skip blank lines
+            tmp = line
+            gsub(/^[ \t]+/, "", tmp)
+            if (tmp == "") next
+            # Extract the id: leading token up to the first UNQUOTED comma.
+            id = ""
+            in_quotes = 0
+            n = length(tmp)
+            for (i = 1; i <= n; i++) {
+                c = substr(tmp, i, 1)
+                if (c == "\"") { in_quotes = !in_quotes; continue }
+                if (c == "," && !in_quotes) { break }
+                id = id c
+            }
+            gsub(/^[ \t]+|[ \t]+$/, "", id)
+            if (id == "") next
+            print table "\t" id
+        }
+    ' "$path"
+}
+
+run_selftest() {
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+
+    # Fixture 1: clean table, must PASS.
+    cat > "$tmp/clean.sdn" <<'EOF'
+todos |id, keyword, description|
+    0, TODO, "first"
+    1, TODO, "second"
+    2, TODO, "has, a comma", extra
+EOF
+    out=$(sh "$0" "$tmp/clean.sdn") || { echo "SELFTEST FAIL: fixture 1 (clean) unexpectedly failed: $out" >&2; exit 1; }
+    case "$out" in
+        "PASS —"*) ;;
+        *) echo "SELFTEST FAIL: fixture 1 expected PASS, got: $out" >&2; exit 1 ;;
+    esac
+
+    # Fixture 2: duplicate id within one table, must FAIL naming it.
+    cat > "$tmp/dup.sdn" <<'EOF'
+todos |id, keyword, description|
+    0, TODO, "first"
+    1, TODO, "second"
+    0, TODO, "duplicate of first"
+EOF
+    set +e
+    out=$(sh "$0" "$tmp/dup.sdn" 2>&1)
+    rc=$?
+    set -e
+    [ "$rc" -eq 1 ] || { echo "SELFTEST FAIL: fixture 2 (dup) expected exit 1, got $rc: $out" >&2; exit 1; }
+    case "$out" in
+        *"FAIL —"*"todos:0"*) ;;
+        *) echo "SELFTEST FAIL: fixture 2 expected FAIL naming todos:0, got: $out" >&2; exit 1 ;;
+    esac
+
+    # Fixture 3: split bug partitions are one logical primary-ID namespace.
+    cat > "$tmp/twotables.sdn" <<'EOF'
+bugs |id, title|
+    0, "bug zero"
+    1, "bug one"
+bugs_active |id, title|
+    0, "active duplicate zero"
+EOF
+    set +e
+    out=$(sh "$0" "$tmp/twotables.sdn" 2>&1)
+    rc=$?
+    set -e
+    [ "$rc" -eq 1 ] || { echo "SELFTEST FAIL: fixture 3 expected exit 1, got $rc: $out" >&2; exit 1; }
+    case "$out" in
+        *"bugs/bugs_active:0 (x2)"*) ;;
+        *) echo "SELFTEST FAIL: fixture 3 expected combined bug namespace: $out" >&2; exit 1 ;;
+    esac
+
+    # Fixture 4: empty scan must ERROR, never a vacuous pass.
+    cat > "$tmp/empty.sdn" <<'EOF'
+todos |id, keyword, description|
+EOF
+    set +e
+    out=$(sh "$0" "$tmp/empty.sdn" 2>&1)
+    rc=$?
+    set -e
+    [ "$rc" -eq 2 ] || { echo "SELFTEST FAIL: fixture 4 (empty) expected exit 2, got $rc: $out" >&2; exit 1; }
+    case "$out" in
+        *"ERROR —"*) ;;
+        *) echo "SELFTEST FAIL: fixture 4 expected ERROR, got: $out" >&2; exit 1 ;;
+    esac
+
+    # Fixture 5: distinct split bug IDs pass; a todo may reuse a bug ID.
+    cat > "$tmp/distinct.sdn" <<'EOF'
+bugs |id, title|
+    0, "bug zero"
+bugs_active |id, title|
+    1, "active one"
+todos |id, description|
+    0, "independent todo zero"
+EOF
+    out=$(sh "$0" "$tmp/distinct.sdn") || { echo "SELFTEST FAIL: fixture 5: $out" >&2; exit 1; }
+    case "$out" in
+        "PASS — 3 row(s) checked across 2 table(s),"*) ;;
+        *) echo "SELFTEST FAIL: fixture 5 expected 3 primary rows in 2 namespaces: $out" >&2; exit 1 ;;
+    esac
+
+    # Fixture 6: repeated child references and string IDs are not primary bugs.
+    cat > "$tmp/metadata.sdn" <<'EOF'
+bugs_active |id, title|
+    "quoted,id", "has, a comma"
+bug_descriptions |bug_id, line_num, content|
+    "quoted,id", 0, "first line"
+    "quoted,id", 1, "second line"
+strings |id, value|
+    0, "first"
+    0, "second"
+bugs |id, title|
+    "other,id", "another, title"
+EOF
+    out=$(sh "$0" "$tmp/metadata.sdn") || { echo "SELFTEST FAIL: fixture 6: $out" >&2; exit 1; }
+    case "$out" in
+        "PASS — 2 row(s) checked across 1 table(s),"*) ;;
+        *) echo "SELFTEST FAIL: fixture 6 metadata counted as primary rows: $out" >&2; exit 1 ;;
+    esac
+
+    # Fixture 7: quotes and embedded commas cannot hide a duplicate bug ID.
+    cat > "$tmp/quoted-dup.sdn" <<'EOF'
+bugs |id, title|
+    "quoted,id", "old, title"
+bugs_active |id, title|
+    "quoted,id", "active, title"
+EOF
+    set +e
+    out=$(sh "$0" "$tmp/quoted-dup.sdn" 2>&1)
+    rc=$?
+    set -e
+    [ "$rc" -eq 1 ] || { echo "SELFTEST FAIL: fixture 7 expected exit 1, got $rc: $out" >&2; exit 1; }
+    case "$out" in
+        *"bugs/bugs_active:quoted,id (x2)"*) ;;
+        *) echo "SELFTEST FAIL: fixture 7 expected quoted ID diagnostic: $out" >&2; exit 1 ;;
+    esac
+
+    # Fixture 8: metadata alone is zero primary rows, never a vacuous PASS.
+    cat > "$tmp/metadata-only.sdn" <<'EOF'
+bug_descriptions |bug_id, line_num, content|
+    reference, 0, "line zero"
+    reference, 1, "line one"
+EOF
+    set +e
+    out=$(sh "$0" "$tmp/metadata-only.sdn" 2>&1)
+    rc=$?
+    set -e
+    [ "$rc" -eq 2 ] || { echo "SELFTEST FAIL: fixture 8 expected exit 2, got $rc: $out" >&2; exit 1; }
+    case "$out" in
+        *"ERROR —"*"0 rows found"*) ;;
+        *) echo "SELFTEST FAIL: fixture 8 expected empty-primary ERROR: $out" >&2; exit 1 ;;
+    esac
+
+    # Claims may repeat a primary ID, but a misplaced primary row must fail
+    # even if its ID is unique.
+    cat > "$tmp/claims.sdn" <<'EOF'
+todos |id, keyword, description|
+    7, TODO, "primary"
+todo_work_claims |todo_id, state, session_id|
+    7, done, "session"
+EOF
+    out=$(sh "$0" "$tmp/claims.sdn") || { echo "SELFTEST FAIL: valid claim: $out" >&2; exit 1; }
+    echo '    8, TODO, "misplaced"' >> "$tmp/claims.sdn"
+    rc=0
+    out=$(sh "$0" "$tmp/claims.sdn" 2>&1) || rc=$?
+    case "$rc:$out" in
+        1:*"primary row under todo_work_claims"*) ;;
+        *) echo "SELFTEST FAIL: expected misplaced TODO rejection, got $rc: $out" >&2; exit 1 ;;
+    esac
+
+    echo "SELFTEST PASS: 10/10 fixtures"
+    trap - EXIT
+    rm -rf "$tmp"
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+    export TRACKING_DB_UNIQUE_IDS_NO_SELFTEST=1
+    run_selftest
+    exit 0
+fi
+
+# Selftest recurses into `sh "$0" <fixture>` invocations; guard against those
+# nested invocations re-running the selftest themselves (which would recurse
+# without bound).
+if [ "${TRACKING_DB_UNIQUE_IDS_NO_SELFTEST:-}" != "1" ]; then
+    export TRACKING_DB_UNIQUE_IDS_NO_SELFTEST=1
+    run_selftest > /dev/null
+fi
+
+if [ "$#" -gt 0 ]; then
+    files="$*"
+else
+    files="$repo_root/doc/08_tracking/bug/bug_db.sdn $repo_root/doc/08_tracking/todo/todo_db.sdn"
+fi
+
+rows_file=$(mktemp)
+trap 'rm -f "$rows_file"' EXIT
+
+checked_files=0
+for f in $files; do
+    if [ ! -f "$f" ]; then
+        echo "ERROR — nothing was checked (file not found: $f)"
+        exit 2
+    fi
+    # Sharded bug DB: scan the merged view and fail on any shard whose row
+    # ids do not match its file stem (a duplicate/misplaced bug across shards).
+    case "$f" in
+        */bug_db.sdn)
+            if [ -d "$(dirname "$f")/db" ]; then
+                shard_verdict=$(sh "$(dirname "$0")/bug-db-shard.shs" check "$f" | tail -n 1)
+                case "$shard_verdict" in PASS*) ;; *) echo "FAIL — bug shards: $shard_verdict"; exit 1 ;; esac
+                merged_view=$(mktemp); sh "$(dirname "$0")/bug-db-shard.shs" merged "$f" > "$merged_view" || exit 2
+                scan_file "$merged_view" >> "$rows_file"; rm -f "$merged_view"
+                checked_files=$((checked_files + 1)); continue
+            fi ;;
+    esac
+    scan_file "$f" >> "$rows_file"
+    checked_files=$((checked_files + 1))
+done
+
+total_rows=$(wc -l < "$rows_file" | tr -d ' ')
+
+if [ "$total_rows" -eq 0 ]; then
+    echo "ERROR — nothing was checked (0 rows found across $checked_files file(s): $files)"
+    exit 2
+fi
+
+# uniq -c output fields (default whitespace FS, tab counts as whitespace):
+#   $1 = count, $2 = table, $3 = id
+dup_lines=$(sort "$rows_file" | uniq -c | awk '$1 > 1')
+
+dup_count=0
+dup_names=""
+if [ -n "$dup_lines" ]; then
+    dup_count=$(printf '%s\n' "$dup_lines" | wc -l | tr -d ' ')
+    dup_names=$(printf '%s\n' "$dup_lines" | awk '{ printf " %s:%s (x%s)", $2, $3, $1 }')
+fi
+
+if [ "$dup_count" -gt 0 ]; then
+    echo "FAIL — $total_rows row(s) checked across $checked_files table file(s), $dup_count duplicate id(s):$dup_names"
+    exit 1
+fi
+
+table_count=$(awk -F'\t' '{print $1}' "$rows_file" | sort -u | wc -l | tr -d ' ')
+echo "PASS — $total_rows row(s) checked across $table_count table(s), 0 duplicate ids"
+exit 0

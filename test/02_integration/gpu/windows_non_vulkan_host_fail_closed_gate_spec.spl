@@ -1,0 +1,57 @@
+# @cover scripts/setup/setup-gui-web-2d-vulkan-env.ps1 80%
+# @cover scripts/check/check-gui-web-2d-vulkan-strict-evidence.ps1 80%
+# @cover scripts/check/check-engine2d-vulkan-window-8k.shs 80%
+# @req REQ-PLAN10-W1-FAIL-CLOSED REQ-PLAN10-W1-8K-ADMISSION
+# research: doc/03_plan/release/1.0.0/plan10_windows_native_host_replan_2026-12-15.md
+# plan: doc/03_plan/release/1.0.0/plan10_windows_native_and_vulkan_resolution_2026-12-15.md
+# architecture: doc/05_design/infra/tracking/tracking_db.md
+# design: doc/09_report/release/plan10_w1_vulkan_display_host_receipts_2026-12-15.md
+# @manual: show
+
+"""# Windows Non-Vulkan Host Fail-Closed Vulkan/8K Gate Specification
+
+## Purpose and audience
+Purpose: ensures the Windows Vulkan readiness wrapper and strict evidence
+validator never emit a false pass when `vulkaninfo.exe` exists on disk but
+`vulkaninfo --summary` fails to enumerate any physical Vulkan GPU, and confirms
+the 8K display admission script fails closed on non-8K / Windows hosts.
+Audience: GPU/display release engineers qualifying Windows Vulkan lanes.
+"""
+
+use std.spec.*
+use std.spec.step
+use app.io.mod.{file_read_text, shell_lines}
+
+val SETUP_PS1 = "scripts/setup/setup-gui-web-2d-vulkan-env.ps1"
+val STRICT_PS1 = "scripts/check/check-gui-web-2d-vulkan-strict-evidence.ps1"
+val WIN_8K_SHS = "scripts/check/check-engine2d-vulkan-window-8k.shs"
+
+describe "Windows non-Vulkan host fail-closed GPU gates":
+    # @manual scenario evidence
+    it "verifies vulkaninfo --summary execution before marking vulkaninfo pass":
+        # @req REQ-PLAN10-W1-FAIL-CLOSED
+        step("Inspect setup-gui-web-2d-vulkan-env.ps1 for live vulkaninfo --summary probing")
+        val setup_src = file_read_text(SETUP_PS1)
+        expect(setup_src).to_contain("Invoke-ProcessBound $vulkanInfoSource @(\"--summary\")")
+        expect(setup_src).to_contain("blocked:vulkaninfo-no-physical-device")
+
+        step("Verify strict evidence checker requires vulkaninfoStatus == pass and positive metrics")
+        val strict_src = file_read_text(STRICT_PS1)
+        expect(strict_src).to_contain("$vulkaninfoStatus -ne \"pass\"")
+        expect(strict_src).to_contain("simple-vulkan-readback-metrics")
+
+    # @manual scenario evidence
+    it "rejects missing EDID and sub-80Hz modes in the 8K physical display parser":
+        # @req REQ-PLAN10-W1-8K-ADMISSION
+        step("Run check-engine2d-vulkan-window-8k.shs --self-test")
+        val lines = shell_lines("sh scripts/check/check-engine2d-vulkan-window-8k.shs --self-test")
+        var saw_pass = false
+        for line in lines:
+            if line.contains("engine2d_vulkan_window_8k_selftest=pass"):
+                saw_pass = true
+        expect(saw_pass).to_equal(true)
+
+        step("Confirm check-engine2d-vulkan-window-8k.shs still requires physical EDID and >=80Hz mode")
+        val gate_src = file_read_text(WIN_8K_SHS)
+        expect(gate_src).to_contain("physical-edid-8k80-mode-not-active")
+        expect(gate_src).to_contain("physical-display-unreachable")

@@ -1,0 +1,475 @@
+# Test Runner Core Output Formatting (sdoctest-free)
+#
+# Result printing, summary output, and spec-only SDN serialization without
+# importing sdoctest.types. `test_runner_output.spl` re-exports all items from
+# here and adds `combined_test_run_sdn` for callers that include sdoctest runs.
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TestRunResult}
+use std.nogc_sync_mut.test_runner.test_runner_types.{test_file_result_outcome_class, TestOmissionEvidence, TestOmissionStatus}
+use std.nogc_sync_mut.io.sysinfo_ops.{path_basename}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.perf.execution_metrics.{resource_evidence_quality_name, termination_cause_name}
+use std.common.perf.execution_metrics.{ResourceUsage}
+use std.nogc_sync_mut.io.process_completion.{ProcessCompletionV1}
+
+# =========================================================================
+# Outcome classification -- the SINGLE source of truth
+# =========================================================================
+
+fn test_file_outcome_class(result: TestFileResult) -> text:
+    test_file_result_outcome_class(result)
+
+fn test_file_outcome_tag(result: TestFileResult) -> text:
+    match test_file_outcome_class(result):
+        case "CRASHED": "CRASH"
+        case "TERMINATED": "TERM"
+        case "TIMEOUT": "TOUT"
+        case "NOT_RUN": "NRUN"
+        case "VACUOUS": "VACU"
+        case "SKIP": "SKIP"
+        case "ADMISSION": "GATE"
+        case "OK": "PASS"
+        case _: "FAIL"
+
+fn _test_peak_rss_suffix(result: TestFileResult) -> text:
+    if result.peak_rss_kib >= 0:
+        return ", peak_rss={result.peak_rss_kib}KiB"
+    ""
+
+fn print_result_default(result: TestFileResult):
+    val tag = test_file_outcome_tag(result)
+    if tag == "SKIP":
+        if result.feature_gated == "":
+            print "  SKIP  {result.path} ({result.skipped} explicitly skipped examples, {result.duration_ms}ms)"
+        return
+    if tag == "CRASH" or tag == "TERM" or tag == "NRUN" or tag == "GATE":
+        print "  {tag}  {result.path} ({result.duration_ms}ms)"
+        if result.error != "":
+            print "        Error: {result.error}"
+        else:
+            print "        Error: no result line and no examples -- the unit produced no verdict"
+        return
+    if result.timed_out:
+        print "  TOUT  {result.path} ({result.duration_ms}ms)"
+        print "        Error: {result.error}"
+    elif result.is_ok():
+        var msg = "  PASS  {result.path} ({result.passed} passed"
+        if result.skipped > 0:
+            msg = msg + ", {result.skipped} skipped"
+        if result.pending > 0:
+            msg = msg + ", {result.pending} pending"
+        msg = msg + ", {result.duration_ms}ms" + _test_peak_rss_suffix(result) + ")"
+        if result.setup_ms > 0:
+            msg = msg + " [setup: {result.setup_ms}ms]"
+        if result.cached:
+            msg = msg + " [cached]"
+        print msg
+    else:
+        var msg = "  FAIL  {result.path} ({result.passed} passed, {result.failed} failed"
+        if result.skipped > 0:
+            msg = msg + ", {result.skipped} skipped"
+        if result.pending > 0:
+            msg = msg + ", {result.pending} pending"
+        msg = msg + ", {result.duration_ms}ms" + _test_peak_rss_suffix(result) + ")"
+        if result.setup_ms > 0:
+            msg = msg + " [setup: {result.setup_ms}ms]"
+        print msg
+        if result.error != "":
+            print "        Error: {result.error}"
+
+fn print_result_doc(result: TestFileResult):
+    val name = path_basename(result.path)
+    if test_file_outcome_class(result) == "ADMISSION":
+        print "  {name}: coverage admission failed; test not executed"
+        return
+    if test_file_outcome_class(result) == "SKIP":
+        if result.feature_gated == "":
+            print "  {name}: {result.skipped} explicitly skipped examples; no passing examples"
+        return
+    if result.timed_out:
+        print "  {name}"
+        print "    TIMEOUT ({result.duration_ms}ms)"
+    elif result.is_ok():
+        print "  {name}"
+        print "    {result.passed} examples, 0 failures ({result.duration_ms}ms)"
+    else:
+        print "  {name}"
+        print "    {result.passed + result.failed} examples, {result.failed} failures ({result.duration_ms}ms)"
+    if result.peak_rss_kib >= 0:
+        print "    Peak RSS: {result.peak_rss_kib} KiB"
+
+pub fn validate_test_output_format(format: text) -> Result<(), text>:
+    if format == "json":
+        return Err("JSON test output is retired; use SDN or a human output format")
+    if format != "text" and format != "doc" and format != "sdn":
+        return Err("Unsupported test output format; expected text, doc or sdn")
+    Ok(())
+
+fn print_result(result: TestFileResult, format: text):
+    match validate_test_output_format(format):
+        case Err(reason):
+            eprint "ERROR: {reason}"
+            return
+        case Ok(_): pass
+    if format == "doc":
+        print_result_doc(result)
+    elif format == "sdn":
+        return
+    else:
+        print_result_default(result)
+
+fn test_file_group(path: text) -> text:
+    var rest = path
+    if rest.starts_with("test/"):
+        rest = rest["test/".len():rest.len()]
+    val idx = rest.index_of("/")
+    if idx > 0:
+        return rest[0:idx]
+    "other"
+
+# =========================================================================
+# Versioned native SDN worker-output transport (core spec portion).
+# =========================================================================
+
+val TEST_RUN_SDN_OUTPUT_MAX: i64 = 1048576
+
+fn _test_output_record(names: [text], values: [SdnValue]) -> SdnValue:
+    var fields: Dict<text, SdnValue> = {}
+    var i = 0
+    while i < names.len():
+        fields[names[i]] = values[i]
+        i += 1
+    SdnValue.Dict(fields)
+
+fn _test_output_text(value: text) -> SdnValue:
+    SdnValue.String(value)
+
+fn _test_output_text_array(values: [text]) -> SdnValue:
+    var items: [SdnValue] = []
+    for value in values: items.push(_test_output_text(value))
+    SdnValue.Array(items)
+
+fn _test_output_omission(value: TestOmissionEvidence) -> SdnValue:
+    val status = match value.status:
+        case TestOmissionStatus.Blocked: "blocked"
+        case TestOmissionStatus.Unsupported: "unsupported"
+    _test_output_record(
+        ["status", "scenario_id", "reason", "prerequisite", "owner", "tracking_id", "artifact_paths", "resume_command"],
+        [_test_output_text(status), _test_output_text(value.scenario_id), _test_output_text(value.reason),
+            _test_output_text(value.prerequisite), _test_output_text(value.owner), _test_output_text(value.tracking_id),
+            _test_output_text_array(value.artifact_paths), _test_output_text(value.resume_command)])
+
+fn _test_output_resource_usage(value: ResourceUsage) -> SdnValue:
+    _test_output_record(
+        ["wall_ms", "user_cpu_ms", "system_cpu_ms", "peak_tree_charge_bytes", "peak_direct_child_rss_bytes", "heap_live_end_bytes", "heap_peak_bytes", "io_read_bytes", "io_write_bytes", "pids_peak", "evidence_quality", "termination", "signal", "exit_code"],
+        [SdnValue.Int(value.wall_ms.value), SdnValue.Int(value.user_cpu_ms.value), SdnValue.Int(value.system_cpu_ms.value),
+            SdnValue.Int(value.peak_tree_charge_bytes.value), SdnValue.Int(value.peak_direct_child_rss_bytes.value),
+            SdnValue.Int(value.heap_live_end_bytes.value), SdnValue.Int(value.heap_peak_bytes.value),
+            SdnValue.Int(value.io_read_bytes.value), SdnValue.Int(value.io_write_bytes.value), SdnValue.Int(value.pids_peak.value),
+            _test_output_text(resource_evidence_quality_name(value.evidence_quality)),
+            _test_output_text(termination_cause_name(value.termination)), SdnValue.Int(value.signal.value), SdnValue.Int(value.exit_code.value)])
+
+fn _test_output_process_completion(value: ProcessCompletionV1) -> SdnValue:
+    _test_output_record(
+        ["pid", "process_generation", "exit_code", "signal_number", "tree_reaped", "timed_out", "cancelled", "stdout_digest", "stderr_digest", "transport_execution_digest"],
+        [SdnValue.Int(value.pid), SdnValue.Int(value.process_generation), SdnValue.Int(value.exit_code),
+            SdnValue.Int(value.signal_number), SdnValue.Bool(value.tree_reaped), SdnValue.Bool(value.timed_out),
+            SdnValue.Bool(value.cancelled), _test_output_text(value.stdout_digest), _test_output_text(value.stderr_digest),
+            _test_output_text(value.transport_execution_digest)])
+
+fn _test_output_file_result(value: TestFileResult) -> SdnValue:
+    var omissions: [SdnValue] = []
+    for omission in value.omission_evidence: omissions.push(_test_output_omission(omission))
+    val resource = match value.resource_usage:
+        case Some(usage): _test_output_resource_usage(usage)
+        case None: SdnValue.Null
+    val completion = match value.process_completion:
+        case Some(receipt): _test_output_process_completion(receipt)
+        case _: SdnValue.Null
+    _test_output_record(
+        ["path", "passed", "failed", "skipped", "pending", "duration_ms", "peak_rss_kib", "setup_ms", "error", "timed_out", "cached", "in_development", "feature_gated", "mcdc_evidence_v1", "mcdc_skip_reason", "degraded_reason", "blocked", "unsupported", "omission_evidence", "compile_ms", "execution_ms", "resource_usage", "resource_class", "cohort_id", "budget_status", "anomaly_status", "process_completion", "trace_case_events_sdn"],
+        [_test_output_text(value.path), SdnValue.Int(value.passed), SdnValue.Int(value.failed),
+            SdnValue.Int(value.skipped), SdnValue.Int(value.pending), SdnValue.Int(value.duration_ms), SdnValue.Int(value.peak_rss_kib),
+            SdnValue.Int(value.setup_ms), _test_output_text(value.error), SdnValue.Bool(value.timed_out),
+            SdnValue.Bool(value.cached), SdnValue.Int(value.in_development), _test_output_text(value.feature_gated),
+            _test_output_text(value.mcdc_evidence_v1), _test_output_text(value.mcdc_skip_reason),
+            _test_output_text(value.degraded_reason), SdnValue.Int(value.blocked), SdnValue.Int(value.unsupported),
+            SdnValue.Array(omissions), SdnValue.Int(value.compile_ms), SdnValue.Int(value.execution_ms), resource,
+            _test_output_text(value.resource_class), _test_output_text(value.cohort_id), _test_output_text(value.budget_status),
+            _test_output_text(value.anomaly_status), completion, _test_output_text(value.trace_case_events_sdn)])
+
+fn _test_output_group_summaries(files: [TestFileResult]) -> SdnValue:
+    var names: [text] = []
+    var passed: Dict<text, i64> = {}
+    var failed: Dict<text, i64> = {}
+    var skipped: Dict<text, i64> = {}
+    var pending: Dict<text, i64> = {}
+    for file in files:
+        val group = test_file_group(file.path)
+        if not passed.contains_key(group):
+            names.push(group)
+            passed[group] = 0
+            failed[group] = 0
+            skipped[group] = 0
+            pending[group] = 0
+        passed[group] = passed[group] + file.passed
+        failed[group] = failed[group] + file.failed
+        skipped[group] = skipped[group] + file.skipped
+        pending[group] = pending[group] + file.pending
+    var rows: [SdnValue] = []
+    for name in names:
+        val denominator = passed[name] + failed[name] + pending[name]
+        rows.push(_test_output_record(
+            ["name", "passed", "failed", "skipped", "pending", "done_pct"],
+            [_test_output_text(name), SdnValue.Int(passed[name]), SdnValue.Int(failed[name]),
+                SdnValue.Int(skipped[name]), SdnValue.Int(pending[name]),
+                SdnValue.Int(if denominator > 0: passed[name] * 100 / denominator else: 0)]))
+    SdnValue.Array(rows)
+
+fn _test_output_spec_result(value: TestRunResult) -> SdnValue:
+    var files: [SdnValue] = []
+    for file in value.files: files.push(_test_output_file_result(file))
+    _test_output_record(
+        ["success", "total_passed", "total_failed", "total_skipped", "total_pending", "total_timed_out", "total_duration_ms", "total_setup_ms", "total_cached", "groups", "files"],
+        [SdnValue.Bool(value.is_ok()), SdnValue.Int(value.total_passed), SdnValue.Int(value.total_failed),
+            SdnValue.Int(value.total_skipped), SdnValue.Int(value.total_pending), SdnValue.Int(value.total_timed_out),
+            SdnValue.Int(value.total_duration_ms), SdnValue.Int(value.total_setup_ms), SdnValue.Int(value.total_cached),
+            _test_output_group_summaries(value.files), SdnValue.Array(files)])
+
+fn _test_output_consume(remaining: i64, amount: i64) -> Result<i64, text>:
+    if amount < 0 or amount > remaining:
+        return Err("test runner SDN output exceeds bounded preflight budget")
+    Ok(remaining - amount)
+
+fn _test_output_rows(remaining: i64, count: i64, overhead: i64) -> Result<i64, text>:
+    if count > 65536 or count > remaining / overhead:
+        return Err("test runner SDN output exceeds bounded collection budget")
+    Ok(remaining - count * overhead)
+
+fn _test_output_text_budget(remaining: i64, values: [text]) -> Result<i64, text>:
+    var available = remaining
+    for value in values:
+        if available < 4 or value.len() > (available - 4) / 2:
+            return Err("test runner SDN output text exceeds bounded preflight budget")
+        available -= value.len() * 2 + 4
+    Ok(available)
+
+fn _test_output_preflight_spec(spec_enabled: bool, spec: TestRunResult) -> Result<(i64, i64), text>:
+    var available = TEST_RUN_SDN_OUTPUT_MAX - 4096
+    var rows_left: i64 = 65536
+    var counter_budget: i64 = 92233720368547758
+    if spec_enabled:
+        rows_left = _test_output_consume(rows_left, spec.files.len())?
+        available = _test_output_rows(available, spec.files.len(), 2048)?
+        for file in spec.files:
+            for count in [file.passed, file.failed, file.skipped, file.pending]:
+                if count < 0 or count > counter_budget:
+                    return Err("test runner SDN counter aggregation would overflow or contains negative counts")
+                counter_budget -= count
+            available = _test_output_text_budget(available, [file.path, file.error, file.feature_gated,
+                file.mcdc_evidence_v1, file.mcdc_skip_reason, file.degraded_reason, file.trace_case_events_sdn,
+                file.resource_class, file.cohort_id, file.budget_status, file.anomaly_status])?
+            available = _test_output_text_budget(available, [file.path])?
+            match file.resource_usage:
+                case Some(usage):
+                    available = _test_output_consume(available, 512)?
+                    available = _test_output_text_budget(available, [resource_evidence_quality_name(usage.evidence_quality), termination_cause_name(usage.termination)])?
+                case None: pass
+            match file.process_completion:
+                case Some(receipt):
+                    available = _test_output_consume(available, 512)?
+                    available = _test_output_text_budget(available, [receipt.stdout_digest, receipt.stderr_digest, receipt.transport_execution_digest])?
+                case _: pass
+            rows_left = _test_output_consume(rows_left, file.omission_evidence.len())?
+            available = _test_output_rows(available, file.omission_evidence.len(), 512)?
+            for omission in file.omission_evidence:
+                available = _test_output_text_budget(available, [omission.scenario_id, omission.reason, omission.prerequisite,
+                    omission.owner, omission.tracking_id, omission.resume_command])?
+                rows_left = _test_output_consume(rows_left, omission.artifact_paths.len())?
+                available = _test_output_rows(available, omission.artifact_paths.len(), 4)?
+                available = _test_output_text_budget(available, omission.artifact_paths)?
+    Ok((available, rows_left))
+
+# reason: mirrors combined_test_run_sdn boolean flags for spec-only SDN output
+@allow(primitive_api)
+pub fn spec_test_run_sdn(
+    runner_ok: bool,
+    spec_enabled: bool,
+    spec_result: TestRunResult
+) -> Result<text, text>:
+    val _ = _test_output_preflight_spec(spec_enabled, spec_result)?
+    val success = runner_ok and (not spec_enabled or spec_result.is_ok())
+    val value = _test_output_record(
+        ["schema", "success", "runner_ok", "spec", "spl_doctest", "sdoctest"],
+        [_test_output_text("simple.test-runner.output/v1"), SdnValue.Bool(success), SdnValue.Bool(runner_ok),
+            if spec_enabled: _test_output_spec_result(spec_result) else: SdnValue.Null,
+            SdnValue.Null, SdnValue.Null])
+    val encoded = sdn_encode_canonical(value)
+    if encoded.len() > TEST_RUN_SDN_OUTPUT_MAX:
+        return Err("test runner SDN output exceeds 1 MiB")
+    Ok(encoded)
+
+pub fn test_run_result_sdn(result: TestRunResult) -> Result<text, text>:
+    spec_test_run_sdn(true, true, result)
+
+fn aggregate_failed_count(result: TestRunResult) -> i64:
+    var uncounted_bad = 0
+    for f in result.files:
+        val cls = test_file_outcome_class(f)
+        if cls != "OK" and cls != "SKIP" and cls != "ADMISSION" and f.failed == 0:
+            uncounted_bad = uncounted_bad + 1
+    if result.files.len() == 0 and result.total_timed_out > uncounted_bad:
+        uncounted_bad = result.total_timed_out
+    result.total_failed + uncounted_bad
+
+fn cover_admission_failure_count(result: TestRunResult) -> i64:
+    var rejected = 0
+    for file in result.files:
+        if test_file_outcome_class(file) == "ADMISSION":
+            rejected = rejected + 1
+    rejected
+
+fn run_aborted_before_execution(result: TestRunResult) -> bool:
+    if result.carried_from_checkpoint:
+        return false
+    val admission_failed = cover_admission_failure_count(result)
+    if admission_failed > 0 and admission_failed == result.files.len():
+        return true
+    result.files.len() == 0 and result.total_passed == 0 and result.total_failed > 0
+
+pub fn mcdc_degrade_summary_line(files: [TestFileResult]) -> text:
+    var degraded = 0
+    for f in files:
+        if f.mcdc_skip_reason != "":
+            degraded = degraded + 1
+    if degraded == 0:
+        return ""
+    "MC/DC: NOT compliant -- {degraded} of {files.len()} file(s) degraded (no MC/DC evidence collected; test verdicts unaffected)"
+
+fn print_summary(result: TestRunResult, format: text):
+    match validate_test_output_format(format):
+        case Err(reason):
+            eprint "ERROR: {reason}"
+            return
+        case Ok(_): pass
+    if format == "sdn":
+        match test_run_result_sdn(result):
+            case Ok(document): print document
+            case Err(reason): eprint "ERROR: cannot encode test summary SDN: {reason}"
+        return
+    print ""
+    print "========================================="
+    val admission_failed = cover_admission_failure_count(result)
+    if admission_failed > 0:
+        print "Coverage gate: FAIL -- {admission_failed} file(s) missing # @cover; not executed"
+    if admission_failed > 0 and run_aborted_before_execution(result):
+        print "ABORTED BEFORE EXECUTION"
+        print "Units executed:     0"
+        print "Units not admitted: {admission_failed}"
+        print "========================================="
+        return
+    if run_aborted_before_execution(result) and not result.carried_from_checkpoint:
+        print "ABORTED BEFORE EXECUTION"
+        print "========================================="
+        print "Units executed:     0"
+        print "Units not run:      {result.total_failed}"
+        print ""
+        print "This run was aborted by a preflight gate. NOTHING was executed,"
+        print "so this is NOT a test result: the {result.total_failed} unit(s) above are"
+        print "UNKNOWN, not failed. See the ERROR block above for the gate that"
+        print "aborted, and re-run with its documented bypass to get a verdict."
+        print "========================================="
+        return
+    var crashed = 0
+    var terminated = 0
+    var timed_out = 0
+    var not_run = 0
+    var errored = 0
+    var gated = 0
+    var skipped_files = 0
+    var blocked_examples = 0
+    for f in result.files:
+        match test_file_outcome_class(f):
+            case "SKIP":
+                skipped_files = skipped_files + 1
+                if f.feature_gated != "": gated = gated + 1
+            case "BLOCKED": blocked_examples = blocked_examples + f.blocked
+            case "CRASHED": crashed = crashed + 1
+            case "TERMINATED": terminated = terminated + 1
+            case "TIMEOUT": timed_out = timed_out + 1
+            case "NOT_RUN": not_run = not_run + 1
+            case "ERROR": errored = errored + 1
+            case _: 0
+    if crashed == 0 and terminated == 0 and timed_out == 0 and not_run == 0:
+        timed_out = result.total_timed_out
+    val head_failed = aggregate_failed_count(result)
+    val total = result.total_passed + head_failed
+    var summary = "Results: {total} total, {result.total_passed} passed, {head_failed} failed"
+    if result.total_skipped > 0:
+        summary = summary + ", {result.total_skipped} skipped"
+    if result.total_pending > 0:
+        summary = summary + ", {result.total_pending} pending"
+    if crashed > 0:
+        summary = summary + ", {crashed} crashed"
+    if terminated > 0:
+        summary = summary + ", {terminated} terminated (unverified)"
+    if timed_out > 0:
+        summary = summary + ", {timed_out} timed out (unverified)"
+    if not_run > 0:
+        summary = summary + ", {not_run} not run"
+    if blocked_examples > 0:
+        summary = summary + ", {blocked_examples} blocked"
+    if result.total_cached > 0:
+        summary = summary + ", {result.total_cached} cached"
+    print summary
+    val in_dev_line = in_development_files_line(result.files)
+    if in_dev_line != "":
+        print in_dev_line
+    val mcdc_line = mcdc_degrade_summary_line(result.files)
+    if mcdc_line != "":
+        print mcdc_line
+    if result.total_setup_ms > 0:
+        print "Time:    {result.total_duration_ms}ms (setup: {result.total_setup_ms}ms)"
+    else:
+        print "Time:    {result.total_duration_ms}ms"
+    print "========================================="
+    val real_failures = result.total_failed + crashed + not_run + errored
+    val unverified = terminated + timed_out
+    if result.files.len() == 0 and result.is_ok() and not result.carried_from_checkpoint:
+        print "No tests selected."
+    elif real_failures > 0:
+        print "Some tests failed."
+    elif unverified > 0:
+        print "INCONCLUSIVE: {unverified} unit(s) were terminated or timed out and never produced a verdict."
+    elif blocked_examples > 0:
+        print "BLOCKED: {blocked_examples} example(s) could not run (environment missing); not a pass."
+    elif admission_failed > 0:
+        print "Coverage admission failed; executed test verdicts are reported above."
+    elif gated > 0 and gated == result.files.len() and result.is_ok():
+        print "No tests ran: {gated} file(s) gated (build feature off or @platform OS mismatch)."
+    elif result.total_passed == 0 and skipped_files > 0 and skipped_files == result.files.len() and result.is_ok():
+        print "No tests passed: all {skipped_files} file(s) skipped."
+    elif result.is_ok():
+        print "All tests passed!"
+    else:
+        print "Some tests failed."
+
+pub fn in_development_files_line(files: [TestFileResult]) -> text:
+    var n = 0
+    for f in files:
+        if f.in_development > 0:
+            n = n + 1
+    if n == 0:
+        return ""
+    "In development: {n} file(s) expected to fail (neutralised; not counted in Results: total)"
+
+export test_file_outcome_class, test_file_outcome_tag, print_result_default
+export print_result_doc, validate_test_output_format, print_result, test_file_group
+export TEST_RUN_SDN_OUTPUT_MAX, _test_output_record, _test_output_text
+export _test_output_spec_result, _test_output_consume, _test_output_rows
+export _test_output_text_budget, _test_output_preflight_spec
+export spec_test_run_sdn, test_run_result_sdn
+export aggregate_failed_count, cover_admission_failure_count
+export run_aborted_before_execution, mcdc_degrade_summary_line
+export print_summary, in_development_files_line

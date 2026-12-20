@@ -1,0 +1,369 @@
+"""
+## Purpose and audience
+Executable definition of the `cyclomatic_complexity` lint rule (CPLX001,
+CPLX002) for people who write Simple code and for the lint maintainers. It
+states exactly what the two numbers count, so a reported value can be checked
+by hand against the source.
+## Operator workflow
+Run: <seed> run test/01_unit/compiler/lint/cyclomatic_complexity_spec.spl
+The rule is off by default. Turn it on with `lint --warn-all` or with a
+`cyclomatic_complexity: warn` entry under `lints:` in `simple.sdn`. Set
+`SIMPLE_LINT_CYCLOMATIC_MAX` (default 15) or `SIMPLE_LINT_NESTING_MAX`
+(default 4) to change a limit. Requirement ids used below, from the owner
+decision of 2026-11-28: REQ-CPLX-001 the cyclomatic count, REQ-CPLX-002 the
+nesting depth, REQ-CPLX-003 which lines are a function and which text is
+code, REQ-CPLX-004 the limits, REQ-CPLX-005 off by default and bounded cost.
+## Compatibility and limitations
+The rule reads lines; it builds no syntax tree. A function declared inside
+another function is counted as part of the outer one. Text inside string
+literals, including `{...}` interpolations, is not counted. Single-quoted
+text is not treated as a string. The limits come from the environment, not
+from `simple.sdn`.
+## Verification guidance and troubleshooting
+A count that is one too high usually means a keyword inside a string or a
+comment was counted, or an identifier that contains a keyword. A count that
+is too low usually means a function ended early at a line indented the same
+as its declaration. A finding in a default run means the default level is no
+longer `allow`.
+"""
+# Lifecycle: doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @cover src/compiler/35.semantics/lint/cyclomatic_complexity.spl
+# @cover src/compiler/90.tools/lint/rules/cyclomatic_complexity_rule.spl
+# @manual_section: cyclomatic-complexity
+
+use std.spec.*
+use compiler.semantics.lint.cyclomatic_complexity.{
+    CYCLOMATIC_DEFAULT_MAX, NESTING_DEFAULT_MAX, FunctionComplexity,
+    check_cyclomatic_complexity, complexity_limit_from_text, measure_function_complexity
+}
+use compiler.tools.lint.rules.cyclomatic_complexity_rule.{
+    cyclomatic_complexity_findings, cyclomatic_complexity_lint_rule
+}
+use compiler.tools.lint.lint_rule_api.{LintParamsV1, LintUnit, StaticLintCategory, StaticLintLevel}
+use compiler.tools.lint.main.{LintLevel, Linter, lint_cli_source, map_lint_code_to_config_name}
+use compiler.tools.lint._LintMain.rule_cost_tier.{LintCostTier, lint_rule_cost_tier}
+
+fn cx_one(body: [text]) -> FunctionComplexity:
+    var lines: [text] = ["fn subject(items: [i64], flag: bool) -> i64:"]
+    for b in body:
+        lines.push("    " + b)
+    measure_function_complexity(lines.join("\n"))[0]
+
+fn cx_deep_src() -> text:
+    [
+        "fn classify(items: [i64], flag: bool) -> i64:",
+        "    var total = 0",
+        "    for item in items:",
+        "        if item > 0 and flag:",
+        "            while total < item:",
+        "                if total == 3 or total == 5:",
+        "                    for k in items:",
+        "                        if k == item:",
+        "                            total = total + 1",
+        "                total = total + 1",
+        "        elif item < 0:",
+        "            total = total - 1",
+        "    total",
+        "",
+        "fn plain(n: i64) -> i64:",
+        "    n + 1",
+        ""
+    ].join("\n")
+
+fn cx_codes(src: text, max_cyclomatic: i64, max_nesting: i64) -> [text]:
+    var codes: [text] = []
+    for w in check_cyclomatic_complexity(src, "cx.spl", max_cyclomatic, max_nesting):
+        codes.push(w.code)
+    codes
+
+describe "cyclomatic complexity of one function":
+    it "is 1 for a body with no decision":
+        # @req REQ-CPLX-001
+        # @capture(statistics): the two counts of a straight-line function
+        step("Measure a function whose body is two plain statements")
+        val f = cx_one(["val n = items.len()", "n + 1"])
+        expect(f.name).to_equal("subject")
+        expect(f.cyclomatic).to_equal(1)  # oracle: the base path, no decision point
+        expect(f.nesting_depth).to_equal(0)  # oracle: no control block is opened
+
+    it "adds one for each if, elif, while and for":
+        # @req REQ-CPLX-001
+        # @capture(statistics): the cyclomatic count
+        step("Measure a body with one if, one elif, one else, one while and one for")
+        val f = cx_one([
+            "var t = 0",
+            "if flag:",
+            "    t = 1",
+            "elif t == 0:",
+            "    t = 2",
+            "else:",
+            "    t = 3",
+            "while t < 9:",
+            "    t = t + 1",
+            "for item in items:",
+            "    t = t + item",
+            "t"
+        ])
+        expect(f.cyclomatic).to_equal(5)  # oracle: 1 + if + elif + while + for; else adds nothing
+
+    it "adds one for each and, or and null-coalescing operator":
+        # @req REQ-CPLX-001
+        # @capture(statistics): the cyclomatic count
+        step("Measure one line that holds and, or and two ?? operators")
+        val f = cx_one(["val ok = (flag and items.len() > 0) or flag", "val n = first ?? second ?? 0", "n"])
+        expect(f.cyclomatic).to_equal(5)  # oracle: 1 + and + or + two ??
+        step("Measure a line that ends with or, and a line with single question marks")
+        val g = cx_one(["val ok = flag or", "    flag", "val m = first?.size", "Maybe(ok)", "~m"])
+        expect(g.cyclomatic).to_equal(2)  # oracle: 1 + the trailing or; one question mark is not ??
+
+    it "adds one for each case arm except the catch-all":
+        # @req REQ-CPLX-001
+        # @capture(statistics): the cyclomatic count and the nesting depth
+        step("Measure a match with two value arms and a catch-all arm")
+        val f = cx_one([
+            "match items.len():",
+            "    case 0: 0",
+            "    case 1:",
+            "        1",
+            "    case _: 2"
+        ])
+        expect(f.cyclomatic).to_equal(3)  # oracle: 1 + case 0 + case 1; match and case _ add nothing
+        expect(f.nesting_depth).to_equal(1)  # oracle: the match is one block, its arms add no level
+
+    it "counts the for and the if of a comprehension":
+        # @req REQ-CPLX-001
+        # @capture(statistics): the cyclomatic count
+        step("Measure a body that is one filtered comprehension")
+        val f = cx_one(["[x * 2 for x in items if x > 0]"])
+        expect(f.cyclomatic).to_equal(3)  # oracle: 1 + for + if
+
+    it "adds nothing for loop, return, break and continue":
+        # @req REQ-CPLX-001
+        # @capture(statistics): the cyclomatic count and the nesting depth
+        step("Measure an unconditional loop that returns")
+        val f = cx_one(["loop:", "    return 1"])
+        expect(f.cyclomatic).to_equal(1)  # oracle: an unconditional loop is not a decision
+        expect(f.nesting_depth).to_equal(1)  # oracle: the loop opens one block
+
+describe "text that is not counted":
+    it "ignores keywords inside strings and after a comment mark":
+        # @req REQ-CPLX-003
+        # @capture(statistics): the cyclomatic count
+        step("Measure lines whose only keywords are in a string, an escaped string and a comment")
+        val f = cx_one([
+            "val a = \"if x and y or z\"",
+            "val b = \"say \\\"if\\\" for me\"  # while and for",
+            "# if flag and flag",
+            "a"
+        ])
+        expect(f.cyclomatic).to_equal(1)  # oracle: every keyword is string or comment text
+
+    it "ignores the rest of a line after an unclosed string":
+        # @req REQ-CPLX-003
+        # @capture(statistics): the cyclomatic count
+        step("Measure a line with an opening quote and no closing quote")
+        val f = cx_one(["val a = \"if this and that", "a"])
+        expect(f.cyclomatic).to_equal(1)  # oracle: text after the open quote is string text
+
+    it "ignores identifiers that only contain a keyword":
+        # @req REQ-CPLX-003
+        # @capture(statistics): the cyclomatic count
+        step("Measure names such as iffy, order, format, band and if_ready")
+        val f = cx_one(["val iffy = order + format + band + android", "val if_ready = iffy", "if_ready"])
+        expect(f.cyclomatic).to_equal(1)  # oracle: no keyword stands as a whole word
+
+    it "ignores docstring lines":
+        # @req REQ-CPLX-003
+        # @capture(statistics): the cyclomatic count
+        step("Measure a function whose docstring talks about if and for")
+        val src = [
+            "fn documented(n: i64) -> i64:",
+            "    \"\"\"",
+            "    if n and for each or while",
+            "    \"\"\"",
+            "    n"
+        ].join("\n")
+        expect(measure_function_complexity(src)[0].cyclomatic).to_equal(1)  # oracle: the three inner lines are docstring
+
+describe "which lines start and end a function":
+    it "recognises the declaration forms and skips lines that are not declarations":
+        # @req REQ-CPLX-003
+        # @capture(statistics): the names of the functions found
+        step("Measure a file with pub, static, me, generic, extern and paren-less forms next to look-alike lines")
+        val src = [
+            "pub fn alpha(n: i64) -> i64:",
+            "    n",
+            "pub static fn beta<T>(n: T) -> T:",
+            "    n",
+            "extern fn gamma(n: i64) -> i64",
+            "val handler: fn(i64) -> i64 = alpha",
+            "fn",
+            "fn broken:",
+            "fn bare",
+            "fn zeta -> i64:",
+            "    1",
+            "fn (n)",
+            "class Box:",
+            "    pub me delta(n: i64):",
+            "        self.n = n",
+            "    me epsilon(n: i64):",
+            "        self.n = n",
+            "val tail = 1"
+        ].join("\n")
+        var names: [text] = []
+        for f in measure_function_complexity(src):
+            names.push(f.name)
+        expect(names).to_equal(["alpha", "beta", "gamma", "zeta", "delta", "epsilon"])
+
+    it "treats a parameter list over several lines as part of the declaration":
+        # @req REQ-CPLX-003
+        # @capture(statistics): the count and the declaration line of the function
+        step("Measure a function whose parameters are indented less than its body")
+        val src = [
+            "fn wide(",
+            "    first: i64,",
+            "    second: i64",
+            ") -> i64:",
+            "    if first > second:",
+            "        return first",
+            "    second"
+        ].join("\n")
+        val fns = measure_function_complexity(src)
+        expect(fns.len()).to_equal(1)  # oracle: the closing parenthesis line does not end the function
+        expect(fns[0].cyclomatic).to_equal(2)  # oracle: 1 + the one if
+        expect(fns[0].line_num).to_equal(1)  # oracle: the declaration starts on line 1
+
+    it "counts a decision written on the declaration line":
+        # @req REQ-CPLX-003
+        # @capture(statistics): the cyclomatic count
+        step("Measure a function whose body is an if expression on the declaration line")
+        val src = "fn pick(flag: bool) -> i64: if flag: 1 else: 2"
+        expect(measure_function_complexity(src)[0].cyclomatic).to_equal(2)  # oracle: 1 + the inline if
+
+    it "counts a tab as one indent character":
+        # @req REQ-CPLX-003
+        # @capture(statistics): the number of functions and the nesting depth
+        step("Measure a function whose body is indented with tabs")
+        val src = ["fn tabbed(flag: bool) -> i64:", "\tif flag:", "\t\treturn 1", "\t0"].join("\n")
+        val fns = measure_function_complexity(src)
+        expect(fns.len()).to_equal(1)  # oracle: the tab lines are deeper than the declaration
+        expect(fns[0].nesting_depth).to_equal(1)  # oracle: the if opens one block
+
+    it "counts a nested function into the function that contains it":
+        # @req REQ-CPLX-003
+        # @capture(statistics): the number of functions and the outer count
+        step("Measure a function that declares a helper function in its body")
+        val src = [
+            "fn outer(items: [i64]) -> i64:",
+            "    fn inner(n: i64) -> i64:",
+            "        if n > 0:",
+            "            return n",
+            "        0",
+            "    for item in items:",
+            "        inner(item)",
+            "    0"
+        ].join("\n")
+        val fns = measure_function_complexity(src)
+        expect(fns.len()).to_equal(1)  # oracle: inner is indented deeper than outer
+        expect(fns[0].cyclomatic).to_equal(3)  # oracle: 1 + the if in inner + the for in outer
+
+describe "nesting depth of one function":
+    it "is the largest number of control blocks open at one line":
+        # @req REQ-CPLX-002
+        # @capture(statistics): both counts of the deep fixture and of its neighbour
+        step("Measure a function that nests for, if, while, if, for, if")
+        val fns = measure_function_complexity(cx_deep_src())
+        expect(fns[0].nesting_depth).to_equal(6)  # oracle: for > if > while > if > for > if
+        expect(fns[0].cyclomatic).to_equal(10)  # oracle: 1 + 2 for + 3 if + elif + while + and + or
+        expect(fns[1].name).to_equal("plain")
+        expect(fns[1].nesting_depth).to_equal(0)  # oracle: plain has no control block
+
+    it "does not grow for elif and else at the level of their if":
+        # @req REQ-CPLX-002
+        # @capture(statistics): the nesting depth
+        step("Measure an if, elif, else chain followed by a second if")
+        val f = cx_one(["if flag:", "    1", "elif flag:", "    2", "else:", "    3", "if flag:", "    4", "0"])
+        expect(f.nesting_depth).to_equal(1)  # oracle: each block closes before the next opens
+
+    it "opens no block for a single-line if":
+        # @req REQ-CPLX-002
+        # @capture(statistics): the nesting depth and the cyclomatic count
+        step("Measure a body whose only if has its statement on the same line")
+        val f = cx_one(["if flag: return 1", "0"])
+        expect(f.nesting_depth).to_equal(0)  # oracle: the line does not end with a colon
+        expect(f.cyclomatic).to_equal(2)  # oracle: 1 + the if
+
+describe "limits and findings":
+    it "reads a limit from text and keeps the default for anything else":
+        # @req REQ-CPLX-004
+        # @capture(statistics): the limit chosen for each setting value
+        step("Parse an empty value (the unset case), a number, a padded number, a word and zero")
+        expect(complexity_limit_from_text("", 15)).to_equal(15)  # oracle: empty, which is also what an unset variable gives, keeps the default
+        expect(complexity_limit_from_text("20", 15)).to_equal(20)  # oracle: the number given
+        expect(complexity_limit_from_text(" 7 ", 15)).to_equal(7)  # oracle: surrounding spaces are dropped
+        expect(complexity_limit_from_text("many", 15)).to_equal(15)  # oracle: not a number
+        expect(complexity_limit_from_text("-3", 15)).to_equal(15)  # oracle: a sign is not a digit
+        expect(complexity_limit_from_text("0", 15)).to_equal(15)  # oracle: zero is not a usable limit
+        expect(complexity_limit_from_text("99999999999999999999999", 15)).to_equal(1000000)  # oracle: a huge value saturates at the ceiling instead of overflowing
+        expect(CYCLOMATIC_DEFAULT_MAX).to_equal(15)  # oracle: the documented default
+        expect(NESTING_DEFAULT_MAX).to_equal(4)  # oracle: the documented default
+
+    it "reports a function only when a count is above its limit":
+        # @req REQ-CPLX-004
+        # @capture(artifact): the finding codes and the message text
+        step("Check the deep fixture at its exact counts, then one below each")
+        expect(cx_codes(cx_deep_src(), 10, 6).len()).to_equal(0)  # oracle: 10 and 6 are the fixture's own counts
+        expect(cx_codes(cx_deep_src(), 9, 6)).to_equal(["CPLX001"])
+        expect(cx_codes(cx_deep_src(), 10, 5)).to_equal(["CPLX002"])
+        val both = check_cyclomatic_complexity(cx_deep_src(), "cx.spl", 9, 5)
+        expect(both[0].message).to_equal("function `classify` has cyclomatic complexity 10 (limit 9)")
+        expect(both[1].message).to_equal("function `classify` nests control blocks 6 deep (limit 5)")
+        expect(both[0].line_num).to_equal(1)  # oracle: classify is declared on line 1
+        expect(both[0].file_path).to_equal("cx.spl")
+
+describe "the lint rule":
+    it "emits warnings in the style category under the rule name":
+        # @req REQ-CPLX-004
+        # @capture(statistics): rule id and the level, category and code of each finding
+        step("Run the rule function with explicit limits, then through the rule entry with default limits")
+        val unit = LintUnit("cx.spl", cx_deep_src())
+        val found = cyclomatic_complexity_findings(unit, 9, 5)
+        expect(found.len()).to_equal(2)  # oracle: one function is above both limits
+        expect(found[0].level == StaticLintLevel.Warn).to_equal(true)
+        expect(found[0].category == StaticLintCategory.Style).to_equal(true)
+        val rule = cyclomatic_complexity_lint_rule()
+        expect(rule.id()).to_equal("cyclomatic_complexity")
+        val by_default = rule.check(LintParamsV1.defaults(), unit)
+        expect(by_default.len()).to_equal(1)  # oracle: 10 is under the default 15, 6 is over the default 4
+        expect(by_default[0].code).to_equal("CPLX002")
+
+    it "is off by default and runs when its level is raised":
+        # @req REQ-CPLX-005
+        # @capture(statistics): the CPLX codes emitted before and after the level change
+        step("Lint the deep fixture with a default configuration")
+        val quiet = Linter.new(false)
+        var quiet_codes: [text] = []
+        for r in lint_cli_source(quiet, "cx.spl", cx_deep_src()):
+            if r.lint.code.starts_with("CPLX"):
+                quiet_codes.push(r.lint.code)
+        expect(quiet.config.get_level("cyclomatic_complexity") == LintLevel.Allow).to_equal(true)
+        expect(quiet_codes.len()).to_equal(0)  # oracle: an allow-level rule is not run
+        step("Raise the rule to warn and lint again")
+        val loud = Linter.new(false)
+        loud.config.set_level("cyclomatic_complexity", LintLevel.Warn)
+        var loud_codes: [text] = []
+        for r in lint_cli_source(loud, "cx.spl", cx_deep_src()):
+            if r.lint.code.starts_with("CPLX"):
+                loud_codes.push(r.lint.code)
+        expect(loud_codes).to_equal(["CPLX002"])
+
+    it "maps both codes to the rule name and sits in the low cost tier":
+        # @req REQ-CPLX-005
+        # @capture(statistics): the config name of each code and the cost tier
+        step("Look up the two codes and the rule's cost tier")
+        expect(map_lint_code_to_config_name("CPLX001")).to_equal("cyclomatic_complexity")
+        expect(map_lint_code_to_config_name("CPLX002")).to_equal("cyclomatic_complexity")
+        expect(lint_rule_cost_tier("cyclomatic_complexity") == LintCostTier.Low).to_equal(true)

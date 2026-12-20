@@ -1,0 +1,44 @@
+# Schema contract for the gallery capture receipt (plan D4). Pure: builds
+# receipts in memory, never renders or writes an image.
+use std.spec.{describe, it, expect}
+use app.test.capture_receipt.{CaptureReceipt, capture_receipt_validate, capture_receipt_to_sdn, capture_receipt_hex}
+
+val GOOD_SHA: text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn sample(kind: text, renderer: text) -> CaptureReceipt:
+    CaptureReceipt(
+        kind: kind, product: "ide", app_commit: "deadbeef", sdk_build: "simple 1.0.0",
+        platform: "windows-x86_64", renderer: renderer, fixture: "f.spl",
+        scenario: "edit_open_file", viewport_w: 960, viewport_h: 600,
+        theme_id: "t", theme_rev: "r1", icon_pack_id: "none", icon_pack_rev: "none",
+        image_path: "out/a.ppm", image_sha256: GOOD_SHA, alt_text: "alt")
+
+describe "capture receipt schema":
+    it "accepts a complete gui receipt":
+        expect(capture_receipt_validate(sample("gui", "software")).len()).to_equal(0)
+    it "accepts a complete terminal receipt on the tty renderer":
+        expect(capture_receipt_validate(sample("terminal", "tty")).len()).to_equal(0)
+    it "rejects a terminal receipt that names a pixel renderer":
+        expect(capture_receipt_validate(sample("terminal", "software")).len()).to_equal(1)
+    it "rejects a gui receipt on the tty renderer":
+        expect(capture_receipt_validate(sample("gui", "tty")).len()).to_equal(1)
+    it "rejects a non-hex digest":
+        var r = sample("gui", "software")
+        r.image_sha256 = "not-a-digest"
+        expect(capture_receipt_validate(r).len()).to_equal(1)
+    it "rejects missing alt text":
+        var r = sample("gui", "software")
+        r.alt_text = ""
+        expect(capture_receipt_validate(r).len()).to_equal(1)
+    it "rejects an unknown product":
+        var r = sample("gui", "software")
+        r.product = "other"
+        expect(capture_receipt_validate(r).len()).to_equal(1)
+    it "serializes every required field to SDN":
+        val s = capture_receipt_to_sdn(sample("gui", "software"))
+        expect(s.contains("schema: capture_receipt_v1")).to_equal(true)
+        expect(s.contains("viewport: [960, 600]")).to_equal(true)
+        expect(s.contains("image_sha256: \"" + GOOD_SHA + "\"")).to_equal(true)
+        expect(s.contains("icon_pack: {{id: \"none\", rev: \"none\"}}")).to_equal(true)
+    it "hex-encodes bytes lowercase":
+        expect(capture_receipt_hex([0u8, 15u8, 255u8])).to_equal("000fff")

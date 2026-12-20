@@ -1,0 +1,264 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+# DEFECT-CLASS SPEC with POSITIVE CONTROL for audit gap #14.
+#
+# The failure mode this fix could introduce is worse than the slowness it
+# removes: mapping fewer regions but resolving symbols to the wrong
+# address. Counting mappings alone cannot catch that -- a loader that maps
+# one region and resolves every symbol to its base would score perfectly
+# on the mapping-count spec.
+#
+# So this spec is the control: symbols placed in ONE shared segment must
+# each resolve to base+offset AND the code at that address must actually
+# EXECUTE and return that symbol's own value. Three distinct return values
+# means an aliased or off-by-one address fails loudly.
+#
+# Machine code is host-native: x86-64 B8 <imm32> C3 (mov eax, imm32 ; ret),
+# or on arm64 `movz w0, #imm16 ; ret` (exactly one 8-byte SLOT).
+
+use std.spec.step
+
+use std.spec.{describe, it, assert_true, assert_eq}
+use compiler.loader.segment_mapper.{SegmentMapper, segment_key}
+use compiler.loader.smf_mmap_native.{native_call_function_0}
+use std.platform.{get_host_arch}
+
+
+val SLOT: i64 = 8   # each function occupies an 8-byte slot
+
+
+# Host-native fixture: the code below is EXECUTED, so it must be in the host's
+# instruction set. arm64 (Apple Silicon, aarch64 Linux): `movz w0, #imm16; ret`.
+# Any other host keeps the historical x86-64 `mov eax, imm32; ret` bytes.
+fn _host_is_arm64() -> bool:
+    val arch = get_host_arch()
+    arch == "aarch64" or arch == "arm64"
+
+fn _arm64_ret_const(value: i64) -> [u8]:
+    val word = 0x52800000 | ((value & 0xFFFF) << 5)
+    [(word & 0xFF) as u8, ((word >> 8) & 0xFF) as u8,
+     ((word >> 16) & 0xFF) as u8, ((word >> 24) & 0xFF) as u8,
+     0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8]
+
+# `mov eax, value ; ret` padded to SLOT bytes with nops (arm64: see above).
+fn ret_const(value: i64) -> [u8]:
+    if _host_is_arm64():
+        return _arm64_ret_const(value)
+    var out: [u8] = []
+    out.push(0xB8u8)
+    out.push((value & 0xFF) as u8)
+    out.push(((value >> 8) & 0xFF) as u8)
+    out.push(((value >> 16) & 0xFF) as u8)
+    out.push(((value >> 24) & 0xFF) as u8)
+    out.push(0xC3u8)
+    while out.len() < SLOT:
+        out.push(0x90u8)
+    out
+
+# One segment holding three distinct functions back to back.
+fn three_fn_segment() -> [u8]:
+    var out: [u8] = []
+    for b in ret_const(11):
+        out.push(b)
+    for b in ret_const(22):
+        out.push(b)
+    for b in ret_const(33):
+        out.push(b)
+    out
+
+fn mapped_trio(owner: text) -> SegmentMapper:
+    var mapper = SegmentMapper.new()
+    match mapper.map_segment(owner, 0, three_fn_segment(), 16):
+        case Ok(_):
+            pass
+        case Err(e):
+            print "map_segment failed: {e}"
+    var i = 0i64
+    while i < 3:
+        val names = ["f_eleven", "f_twentytwo", "f_thirtythree"]
+        match mapper.bind_symbol(owner, 0, names[i], i * SLOT, 6):
+            case Ok(_):
+                pass
+            case Err(e):
+                print "bind_symbol failed: {e}"
+        i = i + 1
+    match mapper.seal_owner(owner):
+        case Ok(_):
+            pass
+        case Err(e):
+            print "seal_owner failed: {e}"
+    mapper
+
+fn call_mapped_0(address: i64) -> i64:
+    var result: Result<i64, text> = Err("mapped call was not attempted")
+    unsafe(capabilities: [raw_ptr]):
+        result = native_call_function_0(address)
+    result.unwrap()
+
+describe "symbols resolve to correct offsets inside one mapping":
+    # @manual scenario evidence
+    it "places each symbol at base + its segment offset":
+        # @req REQ-SSPEC-UNIT
+        step("places each symbol at base + its segment offset")
+        val mapper = mapped_trio("trio_addr")
+        val base = mapper.segment_base("trio_addr", 0)
+        assert_true(base != 0)
+        assert_eq(mapper.lookup("f_eleven") ?? 0, base)
+        assert_eq(mapper.lookup("f_twentytwo") ?? 0, base + SLOT)
+        assert_eq(mapper.lookup("f_thirtythree") ?? 0, base + 2 * SLOT)
+
+    it "gives three DISTINCT addresses from a single mapping":
+        # @req REQ-SSPEC-UNIT
+        step("gives three DISTINCT addresses from a single mapping")
+        # Guards the degenerate "map once, alias everything to base" fix.
+        val mapper = mapped_trio("trio_distinct")
+        val a = mapper.lookup("f_eleven") ?? 0
+        val b = mapper.lookup("f_twentytwo") ?? 0
+        val c = mapper.lookup("f_thirtythree") ?? 0
+        assert_true(a != b)
+        assert_true(b != c)
+        assert_true(a != c)
+        assert_eq(mapper.stats().mapping_calls, 1)
+
+describe "POSITIVE CONTROL: the mapped code still executes correctly":
+    it "calls each symbol and gets that symbol's own value back":
+        # @req REQ-SSPEC-UNIT
+        step("calls each symbol and gets that symbol's own value back")
+        val mapper = mapped_trio("trio_exec")
+        # If the segment were mapped without the RW->RX transition, or the
+        # bytes were copied at the wrong offset, these calls would crash or
+        # return the wrong constant.
+        assert_eq(call_mapped_0(mapper.lookup("f_eleven") ?? 0), 11)
+        assert_eq(call_mapped_0(mapper.lookup("f_twentytwo") ?? 0), 22)
+        assert_eq(call_mapped_0(mapper.lookup("f_thirtythree") ?? 0), 33)
+
+describe "bounds and lifecycle stay correct":
+    it "refuses a symbol that does not lie inside its segment":
+        # @req REQ-SSPEC-UNIT
+        step("refuses a symbol that does not lie inside its segment")
+        var mapper = SegmentMapper.new()
+        _ = mapper.map_segment("bad", 0, three_fn_segment(), 16)
+        val too_far = mapper.bind_symbol("bad", 0, "outside", 24, 8)
+        assert_true(match too_far:
+            case Ok(_): false
+            case Err(_): true)
+
+    it "refuses a negative offset":
+        # @req REQ-SSPEC-UNIT
+        step("refuses a negative offset")
+        var mapper = SegmentMapper.new()
+        _ = mapper.map_segment("neg", 0, three_fn_segment(), 16)
+        val bad = mapper.bind_symbol("neg", 0, "negative", -8, 8)
+        assert_true(match bad:
+            case Ok(_): false
+            case Err(_): true)
+
+    it "refuses an alignment stronger than a page":
+        # @req REQ-SSPEC-UNIT
+        step("refuses an alignment stronger than a page")
+        var mapper = SegmentMapper.new()
+        val over = mapper.map_segment("align", 0, three_fn_segment(), 65536)
+        assert_true(match over:
+            case Ok(_): false
+            case Err(_): true)
+        assert_eq(mapper.stats().segment_count, 0)
+
+    it "frees one region per segment on unmap, dropping its symbols":
+        # @req REQ-SSPEC-UNIT
+        step("frees one region per segment on unmap, dropping its symbols")
+        var mapper = SegmentMapper.new()
+        _ = mapper.map_segment("own", 0, three_fn_segment(), 16)
+        _ = mapper.map_segment("own", 1, three_fn_segment(), 16)
+        _ = mapper.bind_symbol("own", 0, "s0", 0, 6)
+        _ = mapper.bind_symbol("own", 1, "s1", 0, 6)
+        assert_eq(mapper.stats().segment_count, 2)
+        assert_eq(mapper.unmap_owner("own"), 2)
+        val after = mapper.stats()
+        assert_eq(after.segment_count, 0)
+        assert_eq(after.symbol_count, 0)
+        assert_eq(after.bytes_mapped, 0)
+
+    it "rejects stale handles after owner reuse":
+        var mapper = SegmentMapper.new()
+        _ = mapper.map_segment("reuse", 0, three_fn_segment(), 16)
+        _ = mapper.bind_symbol("reuse", 0, "generation_bound", 0, 6)
+        val stale = mapper.get_symbol("generation_bound").unwrap()
+        assert_true(mapper.is_symbol_current(stale))
+        assert_eq(mapper.unmap_owner("reuse"), 1)
+        # BUG-PHASE1-OPTION-ASSERT-20261011: compare absence in the typed
+        # expression; the cached producer's generic helper sees Option::None.
+        assert_true(mapper.lookup("generation_bound") == nil)
+        assert_eq(mapper.is_symbol_current(stale), false)
+
+        _ = mapper.map_segment("reuse", 0, three_fn_segment(), 16)
+        _ = mapper.bind_symbol("reuse", 0, "generation_bound", SLOT, 6)
+        val current = mapper.get_symbol("generation_bound").unwrap()
+        assert_true(current.generation > stale.generation)
+        assert_eq(mapper.is_symbol_current(stale), false)
+        assert_true(mapper.is_symbol_current(current))
+        _ = mapper.unmap_owner("reuse")
+
+    it "refuses a live symbol name from another owner":
+        var mapper = SegmentMapper.new()
+        _ = mapper.map_segment("owner-a", 0, three_fn_segment(), 16)
+        _ = mapper.map_segment("owner-b", 0, three_fn_segment(), 16)
+        assert_true(mapper.bind_symbol("owner-a", 0, "shared-name", 0, 6).is_ok())
+        assert_true(mapper.bind_symbol("owner-b", 0, "shared-name", SLOT, 6).is_err())
+        assert_eq(mapper.get_symbol("shared-name").unwrap().owner_id, "owner-a")
+        _ = mapper.unmap_owner("owner-a")
+        _ = mapper.unmap_owner("owner-b")
+
+    it "builds a stable segment key":
+        # @req REQ-SSPEC-UNIT
+        step("builds a stable segment key")
+        assert_eq(segment_key("mod", 3), "mod#3")
+
+    it "keeps repeated identical binding idempotent and refuses a changed extent":
+        var mapper = SegmentMapper.new()
+        _ = mapper.map_segment("idempotent", 0, three_fn_segment(), 16)
+        val first = mapper.bind_symbol("idempotent", 0, "same", 0, 6).unwrap()
+        assert_eq(mapper.bind_symbol("idempotent", 0, "same", 0, 6).unwrap(), first)
+        assert_true(mapper.bind_symbol("idempotent", 0, "same", SLOT, 6).is_err())
+        assert_eq(mapper.stats().symbol_count, 1)
+        assert_eq(mapper.get_symbol("same").unwrap().offset, 0)
+        _ = mapper.unmap_owner("idempotent")
+
+    it "rejects extents whose addition would overflow without publishing a symbol":
+        var mapper = SegmentMapper.new()
+        _ = mapper.map_segment("overflow", 0, three_fn_segment(), 16)
+        assert_true(mapper.bind_symbol("overflow", 0, "oversized", 1,
+            9223372036854775807).is_err())
+        assert_true(mapper.bind_symbol("overflow", 0, "huge-offset",
+            9223372036854775807, 1).is_err())
+        assert_eq(mapper.stats().symbol_count, 0)
+        _ = mapper.unmap_owner("overflow")
+
+    it "binds symbol freshness to the owning mapper instance":
+        var first = SegmentMapper.new()
+        var second = SegmentMapper.new()
+        _ = first.map_segment("same-owner", 0, three_fn_segment(), 16)
+        _ = second.map_segment("same-owner", 0, three_fn_segment(), 16)
+        _ = first.bind_symbol("same-owner", 0, "same-name", 0, 6)
+        _ = second.bind_symbol("same-owner", 0, "same-name", 0, 6)
+        val snapshot = first.get_symbol("same-name").unwrap()
+        assert_true(first.is_symbol_current(snapshot))
+        assert_eq(second.is_symbol_current(snapshot), false)
+        _ = first.unmap_owner("same-owner")
+        _ = second.unmap_owner("same-owner")
+
+    it "seals writable owner segments once and refuses an unknown owner":
+        var mapper = SegmentMapper.new()
+        assert_true(mapper.seal_owner("missing").is_err())
+        _ = mapper.map_segment_writable("writable", 0, three_fn_segment(), 16)
+        _ = mapper.bind_symbol("writable", 0, "sealed-return", 0, 6)
+        assert_eq(mapper.stats().protection_transitions, 0)
+        assert_true(mapper.seal_owner("writable").is_ok())
+        assert_eq(mapper.stats().protection_transitions, 1)
+        assert_true(mapper.seal_owner("writable").is_ok())
+        assert_eq(mapper.stats().protection_transitions, 1)
+        assert_eq(call_mapped_0(mapper.lookup("sealed-return").unwrap()), 11)
+        _ = mapper.unmap_owner("writable")

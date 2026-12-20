@@ -1,0 +1,139 @@
+# Call ownership transfer for `mut` array parameters, run directly so the
+# Stage 2 binary executes it through `run`. An owned plain local argument
+# hands its ownership to the callee's `mut` param (pushes write in place, no
+# per-call copy); every alias taken anywhere still keeps the array it saw.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/env.spl
+#
+# doc/08_tracking/bug/stage2_interp_push_aliases_shared_array_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+
+var tr_saved: [i64] = []
+var tr_stash: [i64] = []
+var tr_global: [i64] = [1, 2]
+
+fn tr_join(xs: [i64]) -> text:
+    var parts: [text] = []
+    for x in xs:
+        parts.push(x.to_text())
+    parts.join(",")
+
+fn tr_add(mut xs: [i64], v: i64):
+    xs.push(v)
+
+fn tr_add_alias(mut xs: [i64], v: i64):
+    val t = xs
+    xs.push(v)
+    tr_saved = t
+
+fn tr_rec(mut xs: [i64], n: i64):
+    if n > 0:
+        xs.push(n)
+        tr_rec(xs, n - 1)
+
+fn tr_pair(mut xs: [i64], ys: [i64]):
+    xs.push(ys.len())
+
+fn tr_stash_len(xs: [i64]) -> i64:
+    tr_stash = xs
+    xs.len()
+
+fn tr_add_n(mut xs: [i64], k: i64):
+    xs.push(k)
+
+fn tr_owned_line() -> text:
+    var a: [i64] = []
+    a.push(0)
+    val snap = a
+    a.push(1)
+    tr_add(a, 2)
+    tr_add(a, 3)
+    "snap={tr_join(snap)} a={tr_join(a)}"
+
+fn tr_callee_alias_line() -> text:
+    var a: [i64] = []
+    a.push(1)
+    tr_add_alias(a, 2)
+    "saved={tr_join(tr_saved)} a={tr_join(a)}"
+
+fn tr_recursion_line() -> text:
+    var a: [i64] = []
+    a.push(9)
+    val snap = a
+    tr_rec(a, 3)
+    "snap={tr_join(snap)} a={tr_join(a)}"
+
+fn tr_same_arg_line() -> text:
+    var a: [i64] = []
+    a.push(5)
+    tr_pair(a, a)
+    "a={tr_join(a)}"
+
+fn tr_wrapped_arg_line() -> text:
+    var a: [i64] = []
+    a.push(5)
+    tr_add_n(a, tr_stash_len(a))
+    "stash={tr_join(tr_stash)} a={tr_join(a)}"
+
+fn tr_closure_line() -> text:
+    var a: [i64] = []
+    a.push(1)
+    val count = \: a.len()
+    tr_add(a, 2)
+    "count={count()} a={tr_join(a)}"
+
+fn tr_global_line() -> text:
+    val snap = tr_global
+    tr_add(tr_global, 3)
+    "snap={tr_join(snap)} g={tr_join(tr_global)}"
+
+fn tr_tail(mut xs: [i64], v: i64) -> [i64]:
+    xs.push(v)
+
+fn tr_result_line() -> text:
+    var a: [i64] = []
+    a.push(1)
+    val r = tr_tail(a, 2)
+    a.push(3)
+    a[0] = 7
+    "r={tr_join(r)} a={tr_join(a)}"
+
+fn tr_loop_line() -> text:
+    var a: [i64] = []
+    for i in 0..2000:
+        tr_add(a, i)
+    var total = 0
+    for x in a:
+        total = total + x
+    "n={a.len()} total={total}"
+
+describe "mut array params take ownership from an owned caller array (direct)":
+    it "grows an owned caller array through the callee, keeping an earlier alias":
+        expect(tr_owned_line()).to_equal("snap=0 a=0,1,2,3")
+
+    it "keeps an alias the callee takes of its own param":
+        expect(tr_callee_alias_line()).to_equal("saved=1 a=1,2")
+
+    it "transfers level by level through recursion":
+        expect(tr_recursion_line()).to_equal("snap=9 a=9,3,2,1")
+
+    it "does not transfer an array passed twice":
+        expect(tr_same_arg_line()).to_equal("a=5,1")
+
+    it "does not transfer an array another argument read":
+        expect(tr_wrapped_arg_line()).to_equal("stash=5 a=5,1")
+
+    it "keeps a closure capture unchanged":
+        expect(tr_closure_line()).to_equal("count=1 a=1,2")
+
+    it "copies a module global argument":
+        expect(tr_global_line()).to_equal("snap=1,2 g=1,2,3")
+
+    it "leaves a kept callee result detached from the caller":
+        expect(tr_result_line()).to_equal("r=1,2 a=7,2,3")
+
+    it "grows across many calls":
+        expect(tr_loop_line()).to_equal("n=2000 total=1999000")

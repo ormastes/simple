@@ -1,0 +1,220 @@
+"""
+# Process Supervision State Machine V1 Specification
+
+**Requirements:** SUP-01 (explicit monotonic clocks, stall vs livelock detection,
+single-winner terminal commit, silent-success & cleanup-failure admission, incident projection)
+"""
+
+# @feature process_supervisor_v1
+# tag: unit
+
+use std.spec.*
+use std.common.incident.model_v1.{
+    IncidentCategory, IncidentEvidenceQuality, IncidentSeverity
+}
+use std.common.process.supervisor_v1.{
+    SupervisorMicrosV1, SupervisorCountV1, SupervisorExitCodeV1,
+    SupervisorStateV1, SupervisorFaultKindV1, SupervisorTerminalWinnerV1,
+    SupervisorCleanupStatusV1, SupervisorOutputRequirementV1, SupervisorWaitKindV1,
+    SupervisorPolicyV1, SupervisorCleanupReceiptV1,
+    supervisor_default_policy_v1, supervisor_child_budget_v1,
+    supervisor_init_v1, supervisor_mark_ready_v1, supervisor_start_work_v1,
+    supervisor_enter_waiting_v1, supervisor_record_heartbeat_v1,
+    supervisor_record_progress_v1, supervisor_tick_v1,
+    supervisor_commit_terminal_v1, supervisor_to_incident_v1
+}
+
+fn _test_policy(req_out: SupervisorOutputRequirementV1) -> SupervisorPolicyV1:
+    SupervisorPolicyV1(
+        launch_budget_us: SupervisorMicrosV1(value: 1000),
+        queue_budget_us: SupervisorMicrosV1(value: 500),
+        execution_budget_us: SupervisorMicrosV1(value: 10000),
+        shutdown_reap_budget_us: SupervisorMicrosV1(value: 400),
+        stall_budget_us: SupervisorMicrosV1(value: 2000),
+        output_requirement: req_out
+    )
+
+fn _clean_receipt() -> SupervisorCleanupReceiptV1:
+    SupervisorCleanupReceiptV1(
+        status: SupervisorCleanupStatusV1.Verified,
+        remaining_children: SupervisorCountV1(value: 0),
+        note: ""
+    )
+
+describe "SupervisorV1 budgets and startup/idle transitions":
+    it "clamps child budgets to min(parent_remaining, requested) and >= 0":
+        # @req SUP-01
+        step("Check clamping against parent remaining, requested, and negative inputs")
+        val def_pol = supervisor_default_policy_v1()
+        expect(def_pol.execution_budget_us.value).to_equal(30000000)
+        expect(supervisor_child_budget_v1(
+            SupervisorMicrosV1(value: 1500), SupervisorMicrosV1(value: 3000)
+        ).value).to_equal(1500)
+        expect(supervisor_child_budget_v1(
+            SupervisorMicrosV1(value: 4000), SupervisorMicrosV1(value: 1200)
+        ).value).to_equal(1200)
+        expect(supervisor_child_budget_v1(
+            SupervisorMicrosV1(value: -50), SupervisorMicrosV1(value: 1200)
+        ).value).to_equal(0)
+
+    it "keeps Ready idle stdio sessions immune to stall and timeout, but times out Starting past launch_budget_us":
+        # @req SUP-01
+        step("Verify Starting -> Cancelling(StartupTimeout) past launch_budget_us")
+        val pol = _test_policy(SupervisorOutputRequirementV1.Optional)
+        var s0 = supervisor_init_v1("exec-start", "att-1", "", pol, SupervisorMicrosV1(value: 100))
+        expect(s0.state == SupervisorStateV1.Starting).to_equal(true)
+        s0 = supervisor_tick_v1(s0, SupervisorMicrosV1(value: 1100), SupervisorWaitKindV1.Active)
+        expect(s0.state == SupervisorStateV1.Starting).to_equal(true)
+        val s_timeout = supervisor_tick_v1(s0, SupervisorMicrosV1(value: 1101), SupervisorWaitKindV1.Active)
+        expect(s_timeout.state == SupervisorStateV1.Cancelling).to_equal(true)
+        expect(s_timeout.fault == SupervisorFaultKindV1.StartupTimeout).to_equal(true)
+
+        step("Verify Ready idle session never stalls or times out across long idle periods")
+        var r0 = supervisor_init_v1("exec-idle", "att-1", "", pol, SupervisorMicrosV1(value: 100))
+        r0 = supervisor_mark_ready_v1(r0, SupervisorMicrosV1(value: 200))
+        expect(r0.state == SupervisorStateV1.Ready).to_equal(true)
+        r0 = supervisor_tick_v1(r0, SupervisorMicrosV1(value: 99999999), SupervisorWaitKindV1.IdleSession)
+        expect(r0.state == SupervisorStateV1.Ready).to_equal(true)
+        expect(r0.fault == SupervisorFaultKindV1.None).to_equal(true)
+
+describe "SupervisorV1 heartbeat, progress, stall, livelock, and teardown":
+    it "never counts heartbeats as progress and distinguishes DeadlockStall vs Livelock":
+        # @req SUP-01
+        val pol = _test_policy(SupervisorOutputRequirementV1.Optional)
+
+        step("Silent run beyond stall_budget_us enters Suspect with DeadlockStall")
+        var dead = supervisor_init_v1("exec-dead", "att-1", "", pol, SupervisorMicrosV1(value: 0))
+        dead = supervisor_start_work_v1(dead, "compile", SupervisorMicrosV1(value: 100))
+        dead = supervisor_tick_v1(dead, SupervisorMicrosV1(value: 2101), SupervisorWaitKindV1.DeclaredWait)
+        expect(dead.state == SupervisorStateV1.Suspect).to_equal(true)
+        expect(dead.fault == SupervisorFaultKindV1.DeadlockStall).to_equal(true)
+
+        step("Heartbeat updates last_heartbeat_us ONLY and triggers Livelock when no work progress occurs")
+        var live = supervisor_init_v1("exec-live", "att-1", "", pol, SupervisorMicrosV1(value: 0))
+        live = supervisor_start_work_v1(live, "spin", SupervisorMicrosV1(value: 100))
+        live = supervisor_record_heartbeat_v1(live, SupervisorMicrosV1(value: 1500))
+        expect(live.progress.last_heartbeat_us.value).to_equal(1500)
+        expect(live.progress.last_progress_us.value).to_equal(100)
+        live = supervisor_tick_v1(live, SupervisorMicrosV1(value: 2101), SupervisorWaitKindV1.IdleSession)
+        expect(live.state == SupervisorStateV1.Suspect).to_equal(true)
+        expect(live.fault == SupervisorFaultKindV1.Livelock).to_equal(true)
+
+        step("Zero-unit unchanged-stage progress does not clear Suspect; positive progress clears Suspect -> Running")
+        val ignored = supervisor_record_progress_v1(live, SupervisorCountV1(value: 0), "spin", SupervisorMicrosV1(value: 2150))
+        expect(ignored.state == SupervisorStateV1.Suspect).to_equal(true)
+        val recovered = supervisor_record_progress_v1(ignored, SupervisorCountV1(value: 3), "spin", SupervisorMicrosV1(value: 2200))
+        expect(recovered.state == SupervisorStateV1.Running).to_equal(true)
+        expect(recovered.fault == SupervisorFaultKindV1.None).to_equal(true)
+        expect(recovered.progress.work_units.value).to_equal(3)
+
+        step("Unrecovered Suspect escalates to Cancelling then Terminating after grace")
+        val esc = supervisor_tick_v1(live, SupervisorMicrosV1(value: 2301), SupervisorWaitKindV1.Active)
+        expect(esc.state == SupervisorStateV1.Cancelling).to_equal(true)
+        val term = supervisor_tick_v1(esc, SupervisorMicrosV1(value: 2702), SupervisorWaitKindV1.Active)
+        expect(term.state == SupervisorStateV1.Terminating).to_equal(true)
+
+    it "exempts Waiting from stall but enforces WallTimeout past execution_budget_us":
+        # @req SUP-01
+        step("Enter Waiting and tick past stall_budget_us without triggering Suspect")
+        val pol = _test_policy(SupervisorOutputRequirementV1.Optional)
+        var w = supervisor_init_v1("exec-wait", "att-1", "", pol, SupervisorMicrosV1(value: 0))
+        w = supervisor_start_work_v1(w, "run", SupervisorMicrosV1(value: 100))
+        w = supervisor_enter_waiting_v1(w, "await_io", SupervisorMicrosV1(value: 200))
+        expect(w.state == SupervisorStateV1.Waiting).to_equal(true)
+        w = supervisor_tick_v1(w, SupervisorMicrosV1(value: 5000), SupervisorWaitKindV1.DeclaredWait)
+        expect(w.state == SupervisorStateV1.Waiting).to_equal(true)
+        val wall = supervisor_tick_v1(w, SupervisorMicrosV1(value: 10101), SupervisorWaitKindV1.DeclaredWait)
+        expect(wall.state == SupervisorStateV1.Cancelling).to_equal(true)
+        expect(wall.fault == SupervisorFaultKindV1.WallTimeout).to_equal(true)
+
+describe "SupervisorV1 atomic terminal commit and incident projection":
+    it "preserves the first committed winner, reclassifies SilentSuccess, and rejects unverified leftover children":
+        # @req SUP-01
+        step("Commit NormalResponse when RequiredNonEmpty has Optional/empty output -> SilentSuccess")
+        val pol_req = _test_policy(SupervisorOutputRequirementV1.RequiredNonEmpty)
+        var a1 = supervisor_init_v1("exec-silent", "att-1", "", pol_req, SupervisorMicrosV1(value: 0))
+        a1 = supervisor_start_work_v1(a1, "emit", SupervisorMicrosV1(value: 10))
+        val out_silent = supervisor_commit_terminal_v1(
+            a1,
+            SupervisorTerminalWinnerV1.NormalResponse,
+            SupervisorFaultKindV1.None,
+            SupervisorExitCodeV1(value: 0),
+            SupervisorOutputRequirementV1.Optional,
+            _clean_receipt(),
+            SupervisorMicrosV1(value: 50)
+        )
+        expect(out_silent.winner == SupervisorTerminalWinnerV1.Fault).to_equal(true)
+        expect(out_silent.fault == SupervisorFaultKindV1.SilentSuccess).to_equal(true)
+
+        step("Second commit on same attempt preserves original winner and records late note")
+        val out_late = supervisor_commit_terminal_v1(
+            out_silent.attempt,
+            SupervisorTerminalWinnerV1.NormalResponse,
+            SupervisorFaultKindV1.None,
+            SupervisorExitCodeV1(value: 0),
+            SupervisorOutputRequirementV1.RequiredNonEmpty,
+            _clean_receipt(),
+            SupervisorMicrosV1(value: 90)
+        )
+        expect(out_late.winner == SupervisorTerminalWinnerV1.Fault).to_equal(true)
+        expect(out_late.fault == SupervisorFaultKindV1.SilentSuccess).to_equal(true)
+        expect(out_late.note).to_contain("late_completion_ignored")
+
+        step("Cleanup receipt with unverified remaining children fails admission with CleanupFailure")
+        val pol_opt = _test_policy(SupervisorOutputRequirementV1.Optional)
+        var a2 = supervisor_init_v1("exec-leak", "att-1", "", pol_opt, SupervisorMicrosV1(value: 0))
+        a2 = supervisor_start_work_v1(a2, "spawn", SupervisorMicrosV1(value: 10))
+        val dirty_cleanup = SupervisorCleanupReceiptV1(
+            status: SupervisorCleanupStatusV1.Pending,
+            remaining_children: SupervisorCountV1(value: 2),
+            note: "grandchild_still_alive"
+        )
+        val out_leak = supervisor_commit_terminal_v1(
+            a2,
+            SupervisorTerminalWinnerV1.NormalResponse,
+            SupervisorFaultKindV1.None,
+            SupervisorExitCodeV1(value: 0),
+            SupervisorOutputRequirementV1.RequiredNonEmpty,
+            dirty_cleanup,
+            SupervisorMicrosV1(value: 60)
+        )
+        expect(out_leak.winner == SupervisorTerminalWinnerV1.Fault).to_equal(true)
+        expect(out_leak.fault == SupervisorFaultKindV1.CleanupFailure).to_equal(true)
+
+    it "projects fault outcomes to IncidentRecordV1 and suppresses NormalResponse and UserCancellation":
+        # @req SUP-01
+        val pol = _test_policy(SupervisorOutputRequirementV1.Optional)
+
+        step("NormalResponse yields None")
+        var ok_att = supervisor_init_v1("exec-ok", "att-1", "", pol, SupervisorMicrosV1(value: 0))
+        ok_att = supervisor_start_work_v1(ok_att, "done", SupervisorMicrosV1(value: 10))
+        val ok_out = supervisor_commit_terminal_v1(
+            ok_att, SupervisorTerminalWinnerV1.NormalResponse, SupervisorFaultKindV1.None,
+            SupervisorExitCodeV1(value: 0), SupervisorOutputRequirementV1.Optional,
+            _clean_receipt(), SupervisorMicrosV1(value: 20)
+        )
+        expect(supervisor_to_incident_v1(ok_out.attempt, ok_out, "bld-1", "mcp", "SUP-01").?).to_equal(false)
+
+        step("UserCancellation yields None")
+        var cancel_att = supervisor_init_v1("exec-cancel", "att-1", "", pol, SupervisorMicrosV1(value: 0))
+        cancel_att = supervisor_start_work_v1(cancel_att, "run", SupervisorMicrosV1(value: 10))
+        val cancel_out = supervisor_commit_terminal_v1(
+            cancel_att, SupervisorTerminalWinnerV1.Cancellation, SupervisorFaultKindV1.UserCancellation,
+            SupervisorExitCodeV1(value: 0), SupervisorOutputRequirementV1.Optional,
+            _clean_receipt(), SupervisorMicrosV1(value: 20)
+        )
+        expect(supervisor_to_incident_v1(cancel_out.attempt, cancel_out, "bld-1", "mcp", "SUP-01").?).to_equal(false)
+
+        step("WallTimeout yields IncidentRecordV1 with fp-v1 fingerprint and Timeout category")
+        var tout_att = supervisor_init_v1("exec-tout", "att-1", "", pol, SupervisorMicrosV1(value: 0))
+        tout_att = supervisor_start_work_v1(tout_att, "exec", SupervisorMicrosV1(value: 10))
+        val tout_out = supervisor_commit_terminal_v1(
+            tout_att, SupervisorTerminalWinnerV1.Fault, SupervisorFaultKindV1.WallTimeout,
+            SupervisorExitCodeV1(value: -1), SupervisorOutputRequirementV1.Optional,
+            _clean_receipt(), SupervisorMicrosV1(value: 10500)
+        )
+        val inc = supervisor_to_incident_v1(tout_out.attempt, tout_out, "bld-1", "mcp.worker", "SUP-02").unwrap()
+        expect(inc.category == IncidentCategory.Timeout).to_equal(true)
+        expect(inc.severity == IncidentSeverity.High).to_equal(true)
+        expect(inc.evidence_quality == IncidentEvidenceQuality.Complete).to_equal(true)
+        expect(inc.fingerprint.value).to_start_with("fp-v1:")

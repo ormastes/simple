@@ -1,0 +1,124 @@
+#!/bin/sh
+# Environment/argv/guard fixture, NOT native compiler or memory-fit evidence.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+. "$root/scripts/bootstrap/phase-c-backend-commands.shs"
+parent=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+tmp=$(mktemp -d "$parent/phase-c-single-unit.XXXXXXXX")
+resolved=$(CDPATH= cd -- "$tmp" && pwd -P)
+case "$resolved" in "$parent"/phase-c-single-unit.*) ;; *) exit 2 ;; esac
+[ ! -L "$tmp" ] && [ "$resolved" = "$tmp" ] || exit 2
+mkdir -p "$tmp/scripts/bootstrap/lib"
+cleanup() {
+  rm -f "$tmp/argv" "$tmp/expected" "$tmp/prior.log" "$tmp/mode.log" "$tmp/negative.log" \
+    "$tmp/scripts/bootstrap/lib/tree-rss-policy.shs" "$tmp/scripts/bootstrap/lib/product-frontend-policy.shs"
+  rmdir "$tmp/scripts/bootstrap/lib" "$tmp/scripts/bootstrap" "$tmp/scripts" "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+# Only the resource policy probe is a fixture double. The real command owner,
+# diagnostic guards, environment launcher and argv construction execute below.
+cat > "$tmp/scripts/bootstrap/lib/tree-rss-policy.shs" <<'EOF'
+bootstrap_tree_rss_resolve() {
+  bootstrap_tree_rss_cap_kib=9590925
+  bootstrap_tree_rss_ceiling_kib=58720256
+}
+EOF
+cat > "$tmp/scripts/bootstrap/lib/product-frontend-policy.shs" <<'EOF'
+bootstrap_product_frontend_fanout_host() { return 1; }
+bootstrap_product_frontend_policy() {
+  [ "$2" = 9590925 ] && [ "$3" = enforce ] && [ "$4" = 58720256 ] || return 1
+  share=3000000
+  [ "${SIMPLE_FILE_WORKERS:-0}" != 1 ] || share=$2
+  printf '%s\n' SIMPLE_SHARD_MEM_CLAMP=1 SIMPLE_HIR_SHARD_WORKER_KB=3000000 \
+    "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$share"
+}
+EOF
+source_root=$tmp
+pure_tool_threads=1
+hash_stream() { sha256sum | awk '{print $1}'; }
+bootstrap_tree_rss_row_cap_enter() { return 0; }
+bootstrap_tree_rss_row_cap_leave() { return 0; }
+run_matrix_task() {
+  bootstrap_phase_c_apply_frontend_policy || return 88
+  printf '%s\n' "$@" > "$tmp/argv"
+  printf 'fixture_file_workers=%s\nfixture_single=%s\n' "$SIMPLE_FILE_WORKERS" "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-absent}"
+}
+run() {
+  bootstrap_phase_c_run_tool_build cranelift compiler_cli_build /fixture/compiler \
+    src/app/cli/_CliMain/main_and_help.spl /fixture/full-cli /fixture/cache "$1"
+}
+assert_line() {
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ "$line" != "$1" ] || return 0
+  done < "$2"
+  return 1
+}
+assert_contains() {
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in *"$1"*) return 0 ;; esac
+  done < "$2"
+  return 1
+}
+unset SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY SIMPLE_FILE_WORKER_UNIT \
+  SIMPLE_MIR_SHARDING SIMPLE_HIR_SHARDING SIMPLE_PARSE_SHARDING SIMPLE_HIR_CACHE \
+  SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_SHARD_MEM_CLAMP SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
+  BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG
+# Normal one-thread default is held; no implicit diagnostic selection.
+printf '%s\n' 'fixture_stage=normal-default'
+run 1 > "$tmp/mode.log"
+assert_line 'fixture_file_workers=0' "$tmp/mode.log"
+assert_line 'fixture_single=absent' "$tmp/mode.log"
+assert_line 'verification_frontend_policy=SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=3000000' "$tmp/mode.log"
+! assert_contains 'verification_memory_mode=monitored' "$tmp/mode.log"
+
+printf '%s\n' 'error: MIR shard aggregate failure (memory budget cannot fit an explicitly requested MIR worker alongside the coordinator); link and artifact publication blocked' > "$tmp/prior.log"
+BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC=1
+BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG=$tmp/prior.log
+export BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG
+printf '%s\n' 'fixture_stage=diagnostic-guards-and-argv'
+run 1 > "$tmp/mode.log"
+assert_line 'fixture_file_workers=1' "$tmp/mode.log"
+assert_line 'fixture_single=1' "$tmp/mode.log"
+assert_line 'verification_memory_mode=monitored-single-unit-diagnostic' "$tmp/mode.log"
+assert_line 'verification_static_memory_fit=unproven' "$tmp/mode.log"
+assert_line 'verification_current_normal_mir_admission=not-retried' "$tmp/mode.log"
+assert_line 'verification_full_closure_and_strict_gates=unchanged' "$tmp/mode.log"
+assert_line 'verification_frontend_policy=SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=9590925' "$tmp/mode.log"
+printf '%s\n' compiler_cli_build --verification-expect-executable=/fixture/full-cli \
+  /fixture/compiler native-build --entry src/app/cli/_CliMain/main_and_help.spl \
+  --backend=cranelift --low-memory --mode dynload --entry-closure --cache-dir /fixture/cache \
+  --threads 1 -o /fixture/full-cli > "$tmp/expected"
+cmp "$tmp/argv" "$tmp/expected"
+[ -z "${SIMPLE_FILE_WORKERS+x}" ] && [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ]
+
+reject() {
+  rm -f "$tmp/argv"
+  if "$@" > "$tmp/negative.log" 2>&1; then echo 'FAIL: diagnostic negative accepted' >&2; exit 1; fi
+  [ ! -f "$tmp/argv" ] || { echo 'FAIL: rejected mode reached compiler fixture' >&2; exit 1; }
+}
+printf '%s\n' 'fixture_stage=negative-guards'
+reject run 2
+assert_contains 'contradictory' "$tmp/negative.log"
+(SIMPLE_HIR_CACHE=0; export SIMPLE_HIR_CACHE; reject run 1)
+(SIMPLE_FILE_WORKER_UNIT=1; export SIMPLE_FILE_WORKER_UNIT; reject run 1)
+(SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1; export SIMPLE_BOOTSTRAP_WHOLE_PROGRAM; reject run 1)
+(SIMPLE_MIR_SHARDING=0; export SIMPLE_MIR_SHARDING; reject run 1)
+(SIMPLE_BOOTSTRAP_RSS_CAP_MODE=observe; export SIMPLE_BOOTSTRAP_RSS_CAP_MODE; reject run 1)
+assert_contains 'enforcing unchanged RSS/memory' "$tmp/negative.log"
+(SIMPLE_SHARD_MEM_CLAMP=0; export SIMPLE_SHARD_MEM_CLAMP; reject run 1)
+(BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG=$tmp/absent; export BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG; reject run 1)
+assert_contains 'requires retained prior' "$tmp/negative.log"
+(unset BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC; SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1; export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY; reject run 1)
+assert_contains 'requires the explicit diagnostic owner' "$tmp/negative.log"
+# Execute the real env-i owner once; this is an environment probe, not a build.
+printf '%s\n' 'fixture_stage=production-env-i'
+(
+  SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+  export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+  bootstrap_phase_c_tool_row_exec sh -c 'test "$SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY" = 1'
+)
+printf '%s\n' 'fixture_stage=owned-cleanup'
+cleanup
+trap - EXIT
+printf '%s\n' 'PASS phase-c single-unit diagnostic owner fixture (not native qualification)'

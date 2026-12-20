@@ -1,0 +1,146 @@
+# Native diagnostic: a fixture-owned mount registry and synthetic trusted
+# policy adapter. Actual local index reads occur only in the lookup callback.
+use app.spipe.knowledge_scope_resolver_v1.*
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove}
+use std.io_runtime.{file_write, file_exists}
+use std.common.crypto.sha256.sha256_text
+
+var fixture_root: text = ""
+var policy_mode: text = ""
+var authority_calls: [text] = []
+var lookup_calls: [text] = []
+
+fn selected(kind: KnowledgeScopeKindV1, id: text, index: i64, requirement: KnowledgeScopeRequirementV1) -> KnowledgeScopeSelectionV1:
+    KnowledgeScopeSelectionV1(key: KnowledgeScopeKeyV1(kind: kind, id: id),
+        order: KnowledgeScopeOrderV1(value: index), requirement: requirement)
+
+fn selection() -> [KnowledgeScopeSelectionV1]:
+    val req = KnowledgeScopeRequirementV1.Required
+    val opt = KnowledgeScopeRequirementV1.Optional
+    val suffixes = ["b", "aa", "a"]
+    val prefix = "org-"
+    [selected(KnowledgeScopeKindV1.Host, "host-absent", 0, opt),
+     selected(KnowledgeScopeKindV1.Project, "project-hidden", 1, opt),
+     selected(KnowledgeScopeKindV1.Organization, prefix + suffixes[0], 1, opt),
+     selected(KnowledgeScopeKindV1.Common, "common", 0, req),
+     selected(KnowledgeScopeKindV1.Organization, prefix + suffixes[1], 1, opt),
+     selected(KnowledgeScopeKindV1.Organization, prefix + suffixes[2], 1, opt),
+     selected(KnowledgeScopeKindV1.User, "user", 0, opt),
+     selected(KnowledgeScopeKindV1.Company, "company", 0, opt),
+     selected(KnowledgeScopeKindV1.Project, "project-visible", 0, opt),
+     selected(KnowledgeScopeKindV1.Organization, "org-z", 0, opt)]
+
+fn authorize(key: KnowledgeScopeKeyV1, revision: KnowledgeScopePolicyRevisionV1) -> KnowledgeScopeAccessDecisionV1:
+    authority_calls.push(key.id)
+    val verdict = if policy_mode == "unavailable": KnowledgeScopeAccessV1.Unavailable else: if key.id == "project-hidden" or (policy_mode == "required-denied" and key.id == "common"): KnowledgeScopeAccessV1.Denied else: KnowledgeScopeAccessV1.Allowed
+    val actual_revision = if policy_mode == "wrong-revision" and key.id == "project-visible": KnowledgeScopePolicyRevisionV1(value: revision.value + 1) else: revision
+    var granted_key = key
+    if policy_mode == "wrong-key" and key.id == "project-visible": granted_key.id = "other-project"
+    KnowledgeScopeAccessDecisionV1(key: granted_key, revision: actual_revision, verdict: verdict)
+
+fn lookup(key: KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
+    lookup_calls.push(key.id)
+    # The fixture registry knows exact opaque IDs; it never enumerates roots.
+    if not ["common", "company", "org-a", "org-aa", "org-b", "org-z", "project-visible", "project-hidden", "user", "host-absent"].contains(key.id):
+        return Err(KnowledgeScopeMountErrorV1.Invalid)
+    val root = fixture_root + "/" + key.id
+    if not file_exists(root + "/index.md"): return Err(KnowledgeScopeMountErrorV1.Missing)
+    val read = file_read_regular_no_follow_bounded(root + "/index.md", 4096)
+    if read.is_err(): return Err(KnowledgeScopeMountErrorV1.Unavailable)
+    var returned = key
+    if policy_mode == "wrong-mount" and key.id == "project-visible":
+        returned.id = "other-project"
+    Ok(KnowledgeScopeMountV1(key: returned, owner_id: "owner-" + key.id,
+        revision: sha256_text(read.unwrap()), wiki_root: root))
+
+fn reset(mode: text):
+    policy_mode = mode
+    authority_calls = []
+    lookup_calls = []
+
+fn has_decision(resolution: KnowledgeScopeResolutionV1, id: text, want: text) -> bool:
+    for row in resolution.explanation:
+        if row.key.id == id:
+            val actual = match row.decision:
+                case KnowledgeScopeDecisionV1.Selected: "selected"
+                case KnowledgeScopeDecisionV1.Denied: "denied"
+                case KnowledgeScopeDecisionV1.AuthorityUnavailable: "unavailable"
+                case KnowledgeScopeDecisionV1.Missing: "missing"
+                case KnowledgeScopeDecisionV1.MountInvalid: "invalid"
+                case KnowledgeScopeDecisionV1.MountUnavailable: "mount-unavailable"
+            return actual == want
+    false
+
+fn exercise(root: text) -> i64:
+    fixture_root = root
+    for id in ["common", "company", "org-a", "org-aa", "org-b", "org-z", "project-visible", "project-hidden", "user"]:
+        if not dir_create(root + "/" + id, false) or not file_write(root + "/" + id + "/index.md", "fixture " + id + "\n"): return 1
+    val revision = KnowledgeScopePolicyRevisionV1(value: 7)
+    val input = selection()
+    reset("")
+    val first = resolve_active_scopes_v1("workspace", revision, input, authorize, lookup)
+    if first.is_err(): return 2
+    val result = first.unwrap()
+    match result.status:
+        case KnowledgeScopeStatusV1.Ready: pass
+        case _: return 3
+    if result.policy_revision.value != 7 or result.workspace_id != "workspace" or result.selected.len() != 8 or result.explanation.len() != 10: return 4
+    val expected = ["common", "company", "org-z", "org-a", "org-aa", "org-b", "project-visible", "user"]
+    for i in 0..expected.len():
+        val mount = result.selected[i]
+        if mount.key.id != expected[i] or mount.owner_id != "owner-" + expected[i] or mount.revision != sha256_text("fixture " + expected[i] + "\n"): return 5
+    if authority_calls.join(",") != "common,company,org-z,org-a,org-aa,org-b,project-visible,project-hidden,user,host-absent": return 6
+    if lookup_calls.join(",") != "common,company,org-z,org-a,org-aa,org-b,project-visible,user,host-absent": return 7
+    if not has_decision(result, "project-hidden", "denied") or not has_decision(result, "host-absent", "missing"): return 8
+
+    reset("wrong-revision")
+    val mismatch = resolve_active_scopes_v1("workspace", revision, input, authorize, lookup)
+    if mismatch.is_err() or mismatch.unwrap().selected.len() != 7 or lookup_calls.contains("project-visible") or not has_decision(mismatch.unwrap(), "project-visible", "unavailable"): return 9
+    reset("wrong-key")
+    val wrong_key = resolve_active_scopes_v1("workspace", revision, input, authorize, lookup)
+    if wrong_key.is_err() or wrong_key.unwrap().selected.len() != 7 or lookup_calls.contains("project-visible") or not has_decision(wrong_key.unwrap(), "project-visible", "unavailable"): return 16
+    reset("wrong-mount")
+    val wrong = resolve_active_scopes_v1("workspace", revision, input, authorize, lookup)
+    if wrong.is_err() or wrong.unwrap().selected.len() != 7 or not has_decision(wrong.unwrap(), "project-visible", "invalid"): return 10
+
+    reset("required-denied")
+    val denied = resolve_active_scopes_v1("workspace", revision, input, authorize, lookup)
+    if denied.is_err() or denied.unwrap().selected.len() != 0 or lookup_calls.contains("common"): return 11
+    match denied.unwrap().status:
+        case KnowledgeScopeStatusV1.Incomplete: pass
+        case _: return 12
+    reset("unavailable")
+    val unavailable = resolve_active_scopes_v1("workspace", revision, input, authorize, lookup)
+    if unavailable.is_err() or unavailable.unwrap().selected.len() != 0 or lookup_calls.len() != 0: return 13
+    match unavailable.unwrap().status:
+        case KnowledgeScopeStatusV1.Incomplete: pass
+        case _: return 14
+    reset("")
+    var duplicate = input
+    duplicate.push(input[0])
+    if resolve_active_scopes_v1("workspace", revision, duplicate, authorize, lookup).is_ok() or authority_calls.len() != 0 or lookup_calls.len() != 0: return 15
+    reset("")
+    var singleton = input
+    singleton.push(selected(KnowledgeScopeKindV1.Company, "other-company", 0, KnowledgeScopeRequirementV1.Optional))
+    if resolve_active_scopes_v1("workspace", revision, singleton, authorize, lookup).is_ok() or authority_calls.len() != 0 or lookup_calls.len() != 0: return 17
+    reset("unavailable")
+    var maximum = [selected(KnowledgeScopeKindV1.Common, "common", 0, KnowledgeScopeRequirementV1.Required)]
+    for i in 0..127:
+        maximum.push(selected(KnowledgeScopeKindV1.Organization, "bounded-" + i.to_text(), i, KnowledgeScopeRequirementV1.Optional))
+    val bounded = resolve_active_scopes_v1("workspace", revision, maximum, authorize, lookup)
+    if bounded.is_err() or bounded.unwrap().explanation.len() != 128 or authority_calls.len() != 128 or lookup_calls.len() != 0: return 18
+    reset("unavailable")
+    maximum.push(selected(KnowledgeScopeKindV1.Organization, "over-limit", 128, KnowledgeScopeRequirementV1.Optional))
+    if resolve_active_scopes_v1("workspace", revision, maximum, authorize, lookup).is_ok() or authority_calls.len() != 0 or lookup_calls.len() != 0: return 19
+    print "PASS ordered scope resolution, actual authorized index reads, denied/no-authority no lookup, stale grant/key/mount, required incomplete and selection bounds"
+    0
+
+fn main() -> i64:
+    val root = match secure_temp_dir(".", "spipe-scope-fixture-"):
+        case Ok(value): value
+        case Err(_): return 90
+    val result = exercise(root)
+    if not dir_remove(root, true): return 91
+    if result != 0: print "FAIL scope check {result}"
+    result

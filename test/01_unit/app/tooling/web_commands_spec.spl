@@ -1,0 +1,113 @@
+# # Web Render & Commands Specification
+#
+# **Feature IDs:** Tooling-Web
+# **Category:** Tooling
+# **Status:** Active
+#
+# Exercises std.common.ui.web_render_api (capability summaries, full HTML
+# assembly, Electron/Tauri IPC JSON packaging, dynamic-island detection,
+# cache key / optimization profiles, and vector-font compute evidence).
+
+"""
+## Operator workflow
+Run `bin/simple test test/01_unit/app/tooling/web_commands_spec.spl` and require the final Results line to report 0 failed.
+
+## Compatibility and limitations
+Executed on the interpreter test lane; asserts observable values only and makes no performance claims.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.common.ui.web_render_api.{
+    WEB_RENDER_TARGET_SIMPLE_WEB, WEB_RENDER_TARGET_ELECTRON,
+    WEB_RENDER_TARGET_TAURI, WEB_RENDER_TARGET_HEADLESS,
+    WEB_RENDER_TARGET_TUI_WEB, WEB_RENDER_TARGET_CHROME,
+    WEB_RENDER_TARGET_HOST_WM_WASM,
+    WEB_RENDER_CACHE_SCHEMA_VERSION,
+    WEB_RENDER_ENGINE2D_STATUS_NOT_REQUESTED,
+    WEB_RENDER_QUEUE_STATUS_NOT_REQUESTED,
+    WebRenderRequest,
+    web_render_capability_summary,
+    web_render_capabilities_for_target,
+    web_render_full_html,
+    web_render_ipc_json_with_html,
+    web_render_dynamic_region_count,
+    web_render_cache_key,
+    web_render_optimization_profile,
+    web_render_to_artifact,
+    web_render_vector_font_compute_reason,
+    web_render_vector_font_compute_offload_status
+}
+
+describe "web render capability profiles":
+    # @manual scenario evidence
+    it "reports target-specific capability summaries and enums":
+        # @req REQ-SSPEC-UNIT
+        step("Verify capability summaries across headless, tui_web, electron, chrome, and wasm")
+        expect(web_render_capability_summary(WEB_RENDER_TARGET_HEADLESS)).to_equal("headless")
+        expect(web_render_capability_summary(WEB_RENDER_TARGET_TUI_WEB)).to_equal("color")
+        expect(web_render_capability_summary(WEB_RENDER_TARGET_ELECTRON)).to_equal("mouse,color,images,native_dialogs,notification")
+        expect(web_render_capability_summary(WEB_RENDER_TARGET_CHROME)).to_equal("mouse,color,images,notification")
+        expect(web_render_capability_summary(WEB_RENDER_TARGET_HOST_WM_WASM)).to_equal("mouse,color,images,touch,generated_wasm,no_javascript")
+        expect(web_render_capabilities_for_target(WEB_RENDER_TARGET_HEADLESS).len()).to_equal(0)
+        expect(web_render_capabilities_for_target(WEB_RENDER_TARGET_TAURI).len()).to_equal(5)
+
+describe "web render HTML, IPC, and cache planning":
+    it "builds responsive HTML documents and Electron IPC envelopes":
+        # @req REQ-SSPEC-UNIT
+        step("Render HTML + IPC payload for Electron target and verify escaping")
+        val req = WebRenderRequest(
+            target: WEB_RENDER_TARGET_ELECTRON,
+            surface_id: "surf-1",
+            title: "My \"App\"",
+            body_html: "<main>hello</main>",
+            css: "body{margin:0}",
+            js: "console.log(1)",
+            viewport_w: 800,
+            viewport_h: 600,
+            wants_pixels: false,
+            root_attrs: ""
+        )
+        val html = web_render_full_html(req)
+        expect(html).to_contain("<!DOCTYPE html>")
+        expect(html).to_contain("<meta name=\"viewport\"")
+        expect(html).to_contain("<title>My \\\"App\\\"</title>")
+        expect(html).to_contain("<style>body{margin:0}</style>")
+        expect(html).to_contain("<div id=\"app\"><main>hello</main></div>")
+
+        val artifact = web_render_to_artifact(req)
+        expect(artifact.target).to_equal(WEB_RENDER_TARGET_ELECTRON)
+        expect(artifact.viewport_w).to_equal(800)
+        expect(artifact.viewport_h).to_equal(600)
+        expect(artifact.engine2d_status).to_equal(WEB_RENDER_ENGINE2D_STATUS_NOT_REQUESTED)
+        expect(artifact.queue_submit_status).to_equal(WEB_RENDER_QUEUE_STATUS_NOT_REQUESTED)
+        expect(artifact.ipc_json).to_contain("\"type\":\"render\"")
+        expect(artifact.ipc_json).to_contain("\"surface_id\":\"surf-1\"")
+
+    it "distinguishes static shells from dynamic islands in optimization profile":
+        # @req REQ-SSPEC-UNIT
+        step("Check dynamic_region_count and cache_key across static vs live requests")
+        val static_req = WebRenderRequest.html(WEB_RENDER_TARGET_SIMPLE_WEB, "S", "<p>ok</p>", "p{}", "", 320, 240)
+        val static_prof = web_render_optimization_profile(static_req)
+        expect(static_prof.cache_schema).to_equal(WEB_RENDER_CACHE_SCHEMA_VERSION)
+        expect(static_prof.cacheable_static_shell).to_equal(true)
+        expect(static_prof.dynamic_region_count).to_equal(0)
+        expect(static_prof.render_plan).to_equal("binary_static_shell")
+        expect(web_render_cache_key(static_req)).to_contain("|target=simple_web|")
+
+        val dyn_req = WebRenderRequest.html(WEB_RENDER_TARGET_SIMPLE_WEB, "D", "<div data-simple-dynamic='1' data-live='x'></div>", "", "", 320, 240)
+        val dyn_prof = web_render_optimization_profile(dyn_req)
+        expect(dyn_prof.cacheable_static_shell).to_equal(false)
+        expect(dyn_prof.dynamic_region_count).to_equal(2)
+        expect(dyn_prof.render_plan).to_equal("static_shell_with_dynamic_islands")
+
+describe "web render vector-font offload validation":
+    it "fails closed when blur tolerance is used or checksums mismatch":
+        # @req REQ-SSPEC-UNIT
+        step("Verify vector_font_compute_reason rejects blur and checksum mismatches")
+        expect(web_render_vector_font_compute_reason("", 10, 5, "pass", "matched-cpu", 10, "pass", "matched-cpu", 10, false)).to_equal("missing-scene")
+        expect(web_render_vector_font_compute_reason("sc1", 10, 5, "pass", "matched-cpu", 10, "pass", "matched-cpu", 10, true)).to_equal("blur-or-tolerance-not-allowed")
+        expect(web_render_vector_font_compute_reason("sc1", 10, 5, "pass", "matched-cpu", 99, "pass", "matched-cpu", 10, false)).to_equal("cuda-checksum-mismatch")
+        expect(web_render_vector_font_compute_reason("sc1", 10, 5, "pass", "matched-cpu", 10, "unavailable", "no-opencl", 0, false)).to_equal("pass")
+        expect(web_render_vector_font_compute_offload_status("pass", "glyph-pixels-returned", "unavailable", "none")).to_equal("gpu-glyph-returned")
+        expect(web_render_vector_font_compute_offload_status("unavailable", "none", "unavailable", "none")).to_equal("accelerator-unavailable")

@@ -1,0 +1,588 @@
+# Process-local timed process capture storage. Readers stay with the
+# controller. This leaf never starts, signals or reaps a process.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate the complete frame before accepting a reader", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release the exclusive owner's frame after its final borrower", capabilities: [ffi, raw_ptr])
+extern fn free(ptr: *mut u8)
+@unsafe(reason: "check flags before adopting the caller's reader", capabilities: [ffi])
+extern fn fcntl(fd: i32, command: i32, argument: i32) -> i32
+@unsafe(reason: "read only from the owner's nonblocking pipe", capabilities: [ffi, raw_ptr])
+extern fn read(fd: i32, buffer: *mut u8, size: u64) -> i64
+@unsafe(reason: "close a detached process-local reader once", capabilities: [ffi])
+extern fn close(fd: i32) -> i32
+@unsafe(reason: "read the immediate error from the nonblocking read", capabilities: [ffi, raw_ptr])
+extern fn __errno_location() -> *const u8
+@unsafe(reason: "reject access to a frame inherited after fork", capabilities: [ffi])
+extern fn getpid() -> i32
+@unsafe(reason: "format a collected exec error into the controller's private capture scratch", capabilities: [ffi, raw_ptr])
+extern fn __xpg_strerror_r(error: i32, buffer: *mut u8, size: u64) -> i32
+@unsafe(reason: "read a trusted capture frame word", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "write a trusted capture frame word", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "read one allocated capture byte", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "write one allocated capture byte", capabilities: [ffi, raw_ptr])
+extern fn spl_store_u8(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "copy between disjoint capture areas", capabilities: [ffi, raw_ptr])
+extern fn memcpy(dst: *mut u8, src: *const u8, size: u64) -> *mut u8
+@unsafe(reason: "shift the ordered tail to open the in-place truncation marker", capabilities: [ffi, raw_ptr])
+extern fn memmove(dst: *mut u8, src: *const u8, size: u64) -> *mut u8
+@unsafe(reason: "query only the live capture owner exclusively borrowed by the sequential reader", capabilities: [ffi, raw_ptr])
+extern fn core_timed_owner_stop_state_v1(owner: i64) -> i64
+
+val CAPTURE_PID = 0
+val CAPTURE_FD = 8
+val CAPTURE_STATE = 16
+val CAPTURE_TOTAL_LOW = 24
+val CAPTURE_HEAD_LEN = 32
+val CAPTURE_TAIL_LEN = 40
+val CAPTURE_TAIL_START = 48
+val CAPTURE_STOP_REASON = 56
+val CAPTURE_TOTAL_HIGH = 64
+val CAPTURE_RETAIN_READER = 72
+val CAPTURE_CUTOFF = 80
+val CAPTURE_EXEC_ERROR = 88 # Zero until appended, then errno + 1.
+val CAPTURE_DATA = 96
+val CAPTURE_HALF = 2097152
+val CAPTURE_MAX_MARKER = 96
+val CAPTURE_SCRATCH = CAPTURE_DATA + 2 * CAPTURE_HALF + 3 * CAPTURE_MAX_MARKER + 2
+val CAPTURE_CHUNK = 4096
+val CAPTURE_READ_ATTEMPTS = 16
+# Count up to the C provider's UINT64_MAX using two positive signed words.
+# The lower word uses base 10^9, also simplifying the omitted-byte marker.
+val CAPTURE_COUNT_BASE = 1000000000
+val CAPTURE_MAX_HIGH = 18446744073
+val CAPTURE_MAX_LOW = 709551615
+val CAPTURE_O_ACCMODE = 3
+val CAPTURE_O_NONBLOCK = 2048
+val CAPTURE_FD_CLOEXEC = 1
+
+val CAPTURE_VACANT = 0
+val CAPTURE_OPEN = 1
+val CAPTURE_EOF = 2
+val CAPTURE_READ_ERROR = 3
+val CAPTURE_FINISHED = 4
+
+@always_inline
+fn capture_get(ptr: i64, offset: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_load_i64(ptr, offset)
+
+@always_inline
+fn capture_set(ptr: i64, offset: i64, value: i64):
+    unsafe(capabilities: [ffi, raw_ptr]): spl_store_i64(ptr, offset, value)
+
+@always_inline
+fn capture_byte(ptr: i64, offset: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_load_u8(ptr, offset)
+
+@always_inline
+fn capture_put(ptr: i64, offset: i64, value: i64):
+    unsafe(capabilities: [ffi, raw_ptr]): spl_store_u8(ptr, offset, value)
+
+@always_inline
+fn capture_copy(dst: i64, src: i64, count: i64):
+    if count > 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            memcpy(dst as *mut u8, src as *const u8, count as u64)
+
+@always_inline
+fn capture_owns(stream: i64) -> bool:
+    if stream <= 0: return false
+    unsafe(capabilities: [ffi]):
+        (getpid() as i64) == capture_get(stream, CAPTURE_PID)
+
+fn capture_close_reader(stream: i64):
+    val fd = capture_get(stream, CAPTURE_FD)
+    capture_set(stream, CAPTURE_FD, -1)
+    if fd >= 0:
+        unsafe(capabilities: [ffi]):
+            close(fd as i32)
+
+fn capture_detach(stream: i64, state: i64):
+    capture_set(stream, CAPTURE_STATE, state)
+    capture_close_reader(stream)
+
+@representation_boundary(kind: "ffi", reason: "allocate all bounded raw storage before admitting spawn", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_stream_new_v1() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val origin = getpid()
+        if origin <= 0: return 0
+        val stream = calloc(1u64, (CAPTURE_SCRATCH + CAPTURE_CHUNK) as u64) as i64
+        if stream > 0:
+            capture_set(stream, CAPTURE_PID, origin as i64)
+            capture_set(stream, CAPTURE_FD, -1)
+        stream
+
+@representation_boundary(kind: "ffi", reason: "admit an exclusive nonblocking close-on-exec read descriptor", reviewers: ["codex"], capabilities: ["ffi"])
+fn capture_attach(stream: i64, fd: i32, retain: bool) -> bool:
+    if fd < 0 or not capture_owns(stream) or capture_get(stream, CAPTURE_STATE) != CAPTURE_VACANT:
+        return false
+    unsafe(capabilities: [ffi]):
+        val flags = fcntl(fd, 3, 0) # F_GETFL.
+        val descriptor_flags = fcntl(fd, 1, 0) # F_GETFD.
+        if flags < 0 or descriptor_flags < 0 or (flags & CAPTURE_O_ACCMODE) != 0 or
+                (flags & CAPTURE_O_NONBLOCK) == 0 or (descriptor_flags & CAPTURE_FD_CLOEXEC) == 0:
+            return false
+    capture_set(stream, CAPTURE_FD, fd as i64)
+    capture_set(stream, CAPTURE_RETAIN_READER, if retain: 1 else: 0)
+    capture_set(stream, CAPTURE_STATE, CAPTURE_OPEN)
+    true
+
+# Only success transfers the reader. A descriptor may have one owner.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_stream_attach_v1(stream: i64, fd: i32) -> bool:
+    capture_attach(stream, fd, false)
+
+# The serialized controller keeps its sole descriptor through natural EOF
+# or error for a possible final post-kill drain.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_stream_attach_retained_v1(stream: i64, fd: i32) -> bool:
+    capture_attach(stream, fd, true)
+
+# -1 invalid, 0 vacant, 1 open, 2 EOF, 3 read error, 4 rendered.
+pub fn core_timed_capture_stream_state_v1(stream: i64) -> i64:
+    if not capture_owns(stream): return -1
+    capture_get(stream, CAPTURE_STATE)
+
+pub fn core_timed_capture_stream_fd_v1(stream: i64) -> i64:
+    if not capture_owns(stream): return -1
+    if capture_get(stream, CAPTURE_STATE) != CAPTURE_OPEN or capture_get(stream, CAPTURE_CUTOFF) != 0:
+        return -1
+    capture_get(stream, CAPTURE_FD)
+
+fn capture_retained_active(stream: i64) -> bool:
+    if not capture_owns(stream) or capture_get(stream, CAPTURE_RETAIN_READER) == 0 or
+            capture_get(stream, CAPTURE_CUTOFF) != 0 or capture_get(stream, CAPTURE_FD) < 0:
+        return false
+    true
+
+# Record POLLERR or POLLNVAL observed on this retained descriptor before
+# cutoff. An error flag from the same poll can accompany a preceding EOF.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_stream_note_poll_error_v1(stream: i64) -> bool:
+    if not capture_retained_active(stream): return false
+    capture_set(stream, CAPTURE_STATE, CAPTURE_READ_ERROR)
+    true
+
+# No collection, transfer, concurrent poll or release may overlap either
+# guarded call. Only the controller with the stream's live worker can
+# borrow its stop marker and the scratch word used by the poll.
+@representation_boundary(kind: "ffi", reason: "check the level-triggered stop event without consuming it", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn capture_stop_guard(owner: i64) -> i64:
+    if owner <= 0 or (owner & 7) != 0: return -3
+    val state = unsafe(capabilities: [ffi, raw_ptr]): core_timed_owner_stop_state_v1(owner)
+    if state == 0: return 0
+    if state == 1: return -2
+    return -3
+
+# 0 recorded, -1 invalid retained stream, -2 stop observed, -3 unavailable.
+pub fn core_timed_capture_stream_note_poll_error_guarded_v1(stream: i64, owner: i64) -> i64:
+    if not capture_retained_active(stream): return -1
+    val stop_check = capture_stop_guard(owner)
+    if stop_check != 0: return stop_check
+    capture_set(stream, CAPTURE_STATE, CAPTURE_READ_ERROR)
+    0
+
+fn capture_append(stream: i64, bytes: i64, count: i64):
+    val sum = capture_get(stream, CAPTURE_TOTAL_LOW) + count
+    val high = capture_get(stream, CAPTURE_TOTAL_HIGH) + sum / CAPTURE_COUNT_BASE
+    val low = sum % CAPTURE_COUNT_BASE
+    if high > CAPTURE_MAX_HIGH or (high == CAPTURE_MAX_HIGH and low > CAPTURE_MAX_LOW):
+        capture_set(stream, CAPTURE_TOTAL_HIGH, CAPTURE_MAX_HIGH)
+        capture_set(stream, CAPTURE_TOTAL_LOW, CAPTURE_MAX_LOW)
+    else:
+        capture_set(stream, CAPTURE_TOTAL_HIGH, high)
+        capture_set(stream, CAPTURE_TOTAL_LOW, low)
+    val data = stream + CAPTURE_DATA
+    val head_len = capture_get(stream, CAPTURE_HEAD_LEN)
+    val head_room = CAPTURE_HALF - head_len
+    val head_add = if count < head_room: count else: head_room
+    capture_copy(data + head_len, bytes, head_add)
+    capture_set(stream, CAPTURE_HEAD_LEN, head_len + head_add)
+    val remaining = count - head_add
+    if remaining == 0: return
+    val tail = data + CAPTURE_HALF
+    val suffix = bytes + head_add
+    if remaining >= CAPTURE_HALF:
+        capture_copy(tail, suffix + remaining - CAPTURE_HALF, CAPTURE_HALF)
+        capture_set(stream, CAPTURE_TAIL_START, 0)
+        capture_set(stream, CAPTURE_TAIL_LEN, CAPTURE_HALF)
+        return
+    val start = capture_get(stream, CAPTURE_TAIL_START)
+    val size = capture_get(stream, CAPTURE_TAIL_LEN)
+    val combined = size + remaining
+    val overflow = if combined > CAPTURE_HALF: combined - CAPTURE_HALF else: 0
+    val next_start = (start + overflow) % CAPTURE_HALF
+    val write_at = (next_start + size - overflow) % CAPTURE_HALF
+    val room = CAPTURE_HALF - write_at
+    val first = if remaining < room: remaining else: room
+    capture_copy(tail + write_at, suffix, first)
+    capture_copy(tail, suffix + first, remaining - first)
+    capture_set(stream, CAPTURE_TAIL_START, next_start)
+    capture_set(stream, CAPTURE_TAIL_LEN, combined - overflow)
+
+fn capture_note_read_end(stream: i64, state: i64, cleanup: bool):
+    if cleanup:
+        capture_close_reader(stream)
+    elif capture_get(stream, CAPTURE_RETAIN_READER) != 0:
+        capture_set(stream, CAPTURE_STATE, state)
+    else:
+        capture_detach(stream, state)
+
+# EINTR consumes an attempt so a signal storm cannot stop the controller
+# from observing the competing stream or a deadline.
+@representation_boundary(kind: "ffi", reason: "drain one bounded reader turn into private scratch", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn capture_read_turn(stream: i64, cleanup: bool, guard_owner: i64) -> i64:
+    val fd = capture_get(stream, CAPTURE_FD) as i32
+    val scratch = stream + CAPTURE_SCRATCH
+    var drained = 0
+    var attempts = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        while attempts < CAPTURE_READ_ATTEMPTS:
+            if guard_owner != 0:
+                val precheck = capture_stop_guard(guard_owner)
+                if precheck != 0: return precheck
+            attempts = attempts + 1
+            val count = read(fd, scratch as *mut u8, CAPTURE_CHUNK as u64)
+            if count > 0:
+                capture_append(stream, scratch, count)
+                drained = drained + count
+                continue
+            var terminal = CAPTURE_EOF
+            if count < 0:
+                # The marker poll can change errno. Decode this read first.
+                val errno_address = __errno_location() as i64
+                val error = capture_byte(errno_address, 0) + 256 * capture_byte(errno_address, 1)
+                if error == 11: return drained # EAGAIN / EWOULDBLOCK.
+                if error == 4: continue # EINTR.
+                terminal = CAPTURE_READ_ERROR
+            # An EOF or hard error racing a stop cannot classify the stream.
+            if guard_owner != 0:
+                val postcheck = capture_stop_guard(guard_owner)
+                if postcheck != 0: return postcheck
+            capture_note_read_end(stream, terminal, cleanup)
+            return drained
+    drained
+
+pub fn core_timed_capture_stream_drain_v1(stream: i64) -> i64:
+    if not capture_owns(stream): return -1
+    if capture_get(stream, CAPTURE_STATE) != CAPTURE_OPEN or capture_get(stream, CAPTURE_CUTOFF) != 0:
+        return 0
+    capture_read_turn(stream, false, 0)
+
+# Nonnegative results count newly drained bytes. -1 invalid stream,
+# -2 stop observed, -3 marker unavailable. Either guard failure retains
+# all appended bytes, the prior stream state and the exclusive reader.
+# The controller resolves cutoff before resuming, forcing or collecting.
+pub fn core_timed_capture_stream_drain_guarded_v1(stream: i64, owner: i64) -> i64:
+    if not capture_retained_active(stream): return -1
+    if owner <= 0: return -3
+    if capture_get(stream, CAPTURE_STATE) != CAPTURE_OPEN: return 0
+    capture_read_turn(stream, false, owner)
+
+# Call before forced cleanup and final draining. A later EOF caused by that
+# cleanup cannot make an open stream complete. Reasons: deadline (1),
+# poll/wait failure (2), inherited-descriptor inactivity grace (3).
+# With a retained reader this freezes the pre-cutoff state in the
+# serialized controller before the worker can signal.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_stream_force_v1(stream: i64, reason: i64) -> bool:
+    if not capture_owns(stream) or reason < 1 or reason > 3:
+        return false
+    val state = capture_get(stream, CAPTURE_STATE)
+    if state == CAPTURE_VACANT or state == CAPTURE_FINISHED:
+        return false
+    if state == CAPTURE_OPEN and capture_get(stream, CAPTURE_STOP_REASON) == 0:
+        capture_set(stream, CAPTURE_STOP_REASON, reason)
+    if capture_get(stream, CAPTURE_RETAIN_READER) != 0:
+        capture_set(stream, CAPTURE_CUTOFF, 1)
+    true
+
+pub fn core_timed_capture_stream_cleanup_fd_v1(stream: i64) -> i64:
+    if not capture_owns(stream) or capture_get(stream, CAPTURE_CUTOFF) == 0:
+        return -1
+    capture_get(stream, CAPTURE_FD)
+
+# POLLNVAL already says this descriptor is invalid. Forget the stale
+# number without reading it or trying to close a possibly reused fd.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_stream_cleanup_forget_fd_v1(stream: i64) -> bool:
+    if not capture_owns(stream) or capture_get(stream, CAPTURE_CUTOFF) == 0:
+        return false
+    capture_set(stream, CAPTURE_FD, -1)
+    true
+
+# After cleanup has started, the caller supplies fair polling and the
+# shared post-kill deadline. A turn may append bytes, but its EOF and errors
+# cannot modify the snapshot.
+pub fn core_timed_capture_stream_cleanup_drain_v1(stream: i64) -> i64:
+    if not capture_owns(stream): return -1
+    if capture_get(stream, CAPTURE_CUTOFF) == 0 or capture_get(stream, CAPTURE_FD) < 0:
+        return 0
+    capture_read_turn(stream, true, 0)
+
+fn capture_write_word(dst: i64, offset: i64, word: i64):
+    # The result tail can start at any byte alignment.
+    var i = 0
+    while i < 8:
+        capture_put(dst, offset + i, (word >> (i * 8)) & 255)
+        i = i + 1
+
+# Use raw ASCII and reserve room for the last partial word. The C-visible
+# output length excludes all staging padding.
+
+# Only the controller with an authenticated ordinary exec failure may
+# supply its retained stderr stream here. Render in the parent before
+# finish, preserving the original ring accounting and read-error suffix.
+@representation_boundary(kind: "ffi", reason: "format libc perror bytes in bounded capture scratch after collection", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_stream_append_exec_error_v1(stream: i64, error: i64) -> bool:
+    if error < 0 or error > 4095 or not capture_owns(stream): return false
+    if capture_get(stream, CAPTURE_RETAIN_READER) == 0 or capture_get(stream, CAPTURE_CUTOFF) != 0:
+        return false
+    # Packing can retry even after the stream has already been rendered.
+    val previous = capture_get(stream, CAPTURE_EXEC_ERROR)
+    if previous != 0: return previous == error + 1
+    val state = capture_get(stream, CAPTURE_STATE)
+    if state != CAPTURE_EOF and state != CAPTURE_READ_ERROR: return false
+
+    val scratch = stream + CAPTURE_SCRATCH
+    # "rt_process_run_timeout execvp: "
+    capture_write_word(scratch, 0, 7305805557827335282)
+    capture_write_word(scratch, 8, 8385542481896239987)
+    capture_write_word(scratch, 16, 7286952244814376297)
+    capture_write_word(scratch, 24, 9071453951714680)
+    val prefix = 31
+    val message = scratch + prefix
+    val capacity = CAPTURE_CHUNK - prefix
+    val status = unsafe(capabilities: [ffi, raw_ptr]): __xpg_strerror_r(error as i32, message as *mut u8, capacity as u64)
+    # glibc returns EINVAL with usable "Unknown error N" text. Reject
+    # ERANGE or missing text before changing any ring state.
+    if status != 0 and status != 22: return false
+    var length = 0
+    while length < capacity and capture_byte(message, length) != 0:
+        length = length + 1
+    if length == 0 or length == capacity: return false
+    capture_put(message, length, 10)
+    capture_append(stream, scratch, prefix + length + 1)
+    capture_set(stream, CAPTURE_EXEC_ERROR, error + 1)
+    true
+
+fn capture_truncated_label(dst: i64) -> i64:
+    # "\n[output truncated: "
+    capture_write_word(dst, 0, 8391737126163536650)
+    capture_write_word(dst, 8, 8386093307208561696)
+    capture_write_word(dst, 16, 540697701)
+    return 20
+
+fn capture_omitted_label(dst: i64) -> i64:
+    # " bytes omitted]\n"
+    capture_write_word(dst, 0, 8007527017047745056)
+    capture_write_word(dst, 8, 746863500121631085)
+    capture_write_word(dst, 16, 0)
+    return 16
+
+fn capture_incomplete_label(dst: i64) -> i64:
+    # "\n[capture incomplete: "
+    capture_write_word(dst, 0, 8247626318617991946)
+    capture_write_word(dst, 8, 8101253777554219109)
+    capture_write_word(dst, 16, 35435182318956)
+    return 22
+
+fn capture_no_eof_label(dst: i64) -> i64:
+    # "; stream never reached EOF]\n"
+    capture_write_word(dst, 0, 7881692365129457723)
+    capture_write_word(dst, 8, 8223698699682147872)
+    capture_write_word(dst, 16, 4981091574577586533)
+    capture_write_word(dst, 24, 173885007)
+    return 28
+
+fn capture_out_error_label(dst: i64) -> i64:
+    # "read error on the stdout pipe"
+    capture_write_word(dst, 0, 8246765057466262898)
+    capture_write_word(dst, 8, 7526676535925830255)
+    capture_write_word(dst, 16, 8391735957915902053)
+    capture_write_word(dst, 24, 435677655072)
+    return 29
+
+fn capture_err_error_label(dst: i64) -> i64:
+    # "read error on the stderr pipe"
+    capture_write_word(dst, 0, 8246765057466262898)
+    capture_write_word(dst, 8, 7526676535925830255)
+    capture_write_word(dst, 16, 8246765349793636453)
+    capture_write_word(dst, 24, 435677655072)
+    return 29
+
+fn capture_killed_label(dst: i64) -> i64:
+    # "timeout reached, child killed"
+    capture_write_word(dst, 0, 2338623227815618932)
+    capture_write_word(dst, 8, 3198793134358226290)
+    capture_write_word(dst, 16, 7719280178100724512)
+    capture_write_word(dst, 24, 431198334057)
+    return 29
+
+fn capture_descendants_label(dst: i64) -> i64:
+    # "no output for the inherited-fd grace period after the child exited; descendants killed"
+    capture_write_word(dst, 0, 8462391747553554286)
+    capture_write_word(dst, 8, 7526676553110265972)
+    capture_write_word(dst, 16, 7598247020530835557)
+    capture_write_word(dst, 24, 7431049775172314484)
+    capture_write_word(dst, 32, 8243117977413837170)
+    capture_write_word(dst, 40, 7310580662470471529)
+    capture_write_word(dst, 48, 7521891422555086962)
+    capture_write_word(dst, 56, 8388368156684741737)
+    capture_write_word(dst, 64, 7166182912788489317)
+    capture_write_word(dst, 72, 2338340648964615781)
+    capture_write_word(dst, 80, 110386773518699)
+    return 86
+
+fn capture_poll_error_label(dst: i64) -> i64:
+    # "poll() failed on the capture pipes"
+    capture_write_word(dst, 0, 7358927044717866864)
+    capture_write_word(dst, 8, 7957614682157377889)
+    capture_write_word(dst, 16, 8097862595780310048)
+    capture_write_word(dst, 24, 8100128689245812084)
+    capture_write_word(dst, 32, 29541)
+    return 34
+
+fn capture_timeout_label(dst: i64) -> i64:
+    # "[TIMEOUT: Process killed after "
+    capture_write_word(dst, 0, 6076850431274341467)
+    capture_write_word(dst, 8, 8315161617319862330)
+    capture_write_word(dst, 16, 7234307589321465971)
+    capture_write_word(dst, 24, 9132979324870944)
+    return 31
+
+fn capture_ms_label(dst: i64) -> i64:
+    # "ms]"
+    capture_write_word(dst, 0, 6124397)
+    return 3
+
+fn capture_decimal(dst: i64, value: i64, first_divisor: i64) -> i64:
+    var divisor = first_divisor
+    while value / divisor >= 10:
+        divisor = divisor * 10
+    var length = 0
+    while divisor > 0:
+        capture_put(dst, length, 48 + ((value / divisor) % 10))
+        length = length + 1
+        divisor = divisor / 10
+    length
+
+fn capture_omitted_marker(stream: i64, scratch: i64, retained: i64) -> i64:
+    val high = capture_get(stream, CAPTURE_TOTAL_HIGH)
+    val low = capture_get(stream, CAPTURE_TOTAL_LOW)
+    if high == 0 and low <= retained: return 0
+    val borrow = if low < retained: 1 else: 0
+    val omitted_high = high - borrow
+    val omitted_low = low + borrow * CAPTURE_COUNT_BASE - retained
+    var size = capture_truncated_label(scratch)
+    if omitted_high > 0:
+        size = size + capture_decimal(scratch + size, omitted_high, 1)
+        size = size + capture_decimal(scratch + size, omitted_low, CAPTURE_COUNT_BASE / 10)
+    else:
+        size = size + capture_decimal(scratch + size, omitted_low, 1)
+    size + capture_omitted_label(scratch + size)
+
+fn capture_reverse(data: i64, length: i64):
+    var left = 0
+    var right = length - 1
+    while left < right:
+        val byte = capture_byte(data, left)
+        capture_put(data, left, capture_byte(data, right))
+        capture_put(data, right, byte)
+        left = left + 1
+        right = right - 1
+
+@representation_boundary(kind: "ffi", reason: "linearize the retained ring and splice the bounded truncation marker", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn capture_join(stream: i64) -> i64:
+    val data = stream + CAPTURE_DATA
+    val tail = data + CAPTURE_HALF
+    val head_len = capture_get(stream, CAPTURE_HEAD_LEN)
+    val tail_len = capture_get(stream, CAPTURE_TAIL_LEN)
+    val start = capture_get(stream, CAPTURE_TAIL_START)
+    if start != 0 and tail_len != 0:
+        capture_reverse(tail, start)
+        capture_reverse(tail + start, tail_len - start)
+        capture_reverse(tail, tail_len)
+    val retained = head_len + tail_len
+    val scratch = stream + CAPTURE_SCRATCH
+    val marker = capture_omitted_marker(stream, scratch, retained)
+    if tail_len > 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            memmove((data + head_len + marker) as *mut u8, tail as *const u8, tail_len as u64)
+    capture_copy(data + head_len, scratch, marker)
+    retained + marker
+
+fn capture_incomplete(dst: i64, scratch: i64, is_stderr: bool, stop: i64) -> i64:
+    var bytes = capture_incomplete_label(scratch)
+    if stop == 1:
+        bytes = bytes + capture_killed_label(scratch + bytes)
+    elif stop == 2:
+        bytes = bytes + capture_poll_error_label(scratch + bytes)
+    elif stop == 3:
+        bytes = bytes + capture_descendants_label(scratch + bytes)
+    elif is_stderr:
+        bytes = bytes + capture_err_error_label(scratch + bytes)
+    else:
+        bytes = bytes + capture_out_error_label(scratch + bytes)
+    bytes = bytes + capture_no_eof_label(scratch + bytes)
+    # The C snprintf buffer reserves the last of 96 bytes for its NUL.
+    val retained = if bytes < CAPTURE_MAX_MARKER: bytes else: CAPTURE_MAX_MARKER - 1
+    capture_copy(dst, scratch, retained)
+    retained
+
+# Pass a positive timeout only when the controller actually timed out the
+# process. Return the raw text length, retaining embedded NULs. Another
+# finish, or finishing an open stream without forced cleanup, fails.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_stream_finish_v1(stream: i64, is_stderr: bool, timeout_ms: i64) -> i64:
+    if not capture_owns(stream) or timeout_ms < 0: return -1
+    val state = capture_get(stream, CAPTURE_STATE)
+    val stop = capture_get(stream, CAPTURE_STOP_REASON)
+    if state == CAPTURE_VACANT or state == CAPTURE_FINISHED or (state == CAPTURE_OPEN and stop == 0):
+        return -1
+    capture_detach(stream, CAPTURE_FINISHED)
+    val data = stream + CAPTURE_DATA
+    var length = capture_join(stream)
+    if stop != 0 or state == CAPTURE_READ_ERROR:
+        length = length + capture_incomplete(data + length, stream + CAPTURE_SCRATCH, is_stderr, stop)
+    if is_stderr and timeout_ms > 0:
+        if length > 0:
+            capture_put(data, length, 10)
+            length = length + 1
+        length = length + capture_timeout_label(data + length)
+        length = length + capture_decimal(data + length, timeout_ms, 1)
+        length = length + capture_ms_label(data + length)
+    capture_put(data, length, 0)
+    length
+
+# Borrow finished bytes until the controller's exclusive release.
+pub fn core_timed_capture_stream_data_v1(stream: i64) -> i64:
+    if core_timed_capture_stream_state_v1(stream) != CAPTURE_FINISHED:
+        return 0
+    stream + CAPTURE_DATA
+
+@representation_boundary(kind: "ffi", reason: "close any reader and free the controller's exclusive frame", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_stream_drop_v1(stream: i64):
+    if capture_owns(stream):
+        capture_detach(stream, CAPTURE_FINISHED)
+        unsafe(capabilities: [ffi, raw_ptr]):
+            free(stream as *mut u8)
+@end
+@end

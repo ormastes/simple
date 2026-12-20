@@ -1,0 +1,105 @@
+#!/bin/sh
+set -eu
+
+src_root="tmp/claude/claude-code-main/src"
+trace_dir="doc/03_plan/trace"
+feature_matrix="$trace_dir/llm_caret_claude_cli_full_parity_feature_matrix.tsv"
+file_matrix="$trace_dir/llm_caret_claude_cli_full_parity_file_matrix.tsv"
+symbol_matrix="$trace_dir/llm_caret_claude_cli_full_parity_symbol_matrix.tsv"
+
+for path in "$feature_matrix" "$file_matrix" "$symbol_matrix"; do
+  if [ ! -f "$path" ]; then
+    echo "missing_matrix=$path"
+    echo "STATUS: FAIL llm-caret-full-parity-plan"
+    exit 1
+  fi
+done
+
+if [ ! -d "$src_root" ]; then
+  # Untracked parity evidence (Claude Code source snapshot) is absent: nothing
+  # was compared. Fail closed with exit 2, never a pass.
+  echo "missing_source_root=$src_root"
+  echo "STATUS: BLOCKED llm-caret-full-parity-plan (parity source evidence unavailable; see doc/03_plan/app/llm_caret/p8_release_qualification.md)"
+  exit 2
+fi
+
+error() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
+tmp=$(mktemp -d) || error "cannot create inventory directory"
+trap 'rm -rf "$tmp"' EXIT
+find "$src_root" -type f -print >"$tmp/files" || error "Claude source enumeration failed"
+source_files=$(awk 'END { print NR }' "$tmp/files") || error "cannot count sources"
+[ "$source_files" -gt 0 ] || error "empty Claude source snapshot"
+matrix_rows() {
+  awk 'END { if (NR <= 1) exit 2; print NR - 1 }' "$1" || error "empty or unreadable matrix: $1"
+}
+file_rows=$(matrix_rows "$file_matrix")
+feature_rows=$(matrix_rows "$feature_matrix")
+symbol_rows=$(matrix_rows "$symbol_matrix")
+
+echo "claude_source_files=$source_files"
+echo "full_parity_file_rows=$file_rows"
+echo "full_parity_feature_rows=$feature_rows"
+echo "full_parity_symbol_rows=$symbol_rows"
+
+# Equal row counts can hide a duplicate path replacing an omitted file.
+awk -F '\t' -v root="$src_root" 'NR > 1 { print root "/" $1 }' "$file_matrix" >"$tmp/planned" ||
+  error "cannot extract planned paths"
+LC_ALL=C sort "$tmp/planned" >"$tmp/expected" || error "cannot sort planned paths"
+LC_ALL=C sort "$tmp/files" >"$tmp/actual" || error "cannot sort source paths"
+if ! cmp -s "$tmp/expected" "$tmp/actual"; then
+  echo "source_inventory_mismatch=true"
+  echo "STATUS: FAIL llm-caret-full-parity-plan"
+  exit 1
+fi
+
+awk -F '\t' '
+  NR > 1 {
+    if ($5 == "" || $8 == "" || $9 == "" || $10 == "") bad++
+    if ($6 + 0 < $2 + 0) small++
+    row = tolower($8 " " $10)
+    if (row ~ /(^|[[:space:][:punct:]])(skip|skipped|defer|deferred|n\/a|todo)([[:space:][:punct:]]|$)/) forbidden++
+  }
+  END {
+    print "file_rows_missing_required_fields=" bad + 0
+    print "file_rows_below_source_loc=" small + 0
+    print "file_rows_with_skip_markers=" forbidden + 0
+    if (bad || small || forbidden) exit 1
+  }
+' "$file_matrix" || {
+  echo "STATUS: FAIL llm-caret-full-parity-plan"
+  exit 1
+}
+
+awk -F '\t' '
+  NR > 1 {
+    if ($5 == "" || $6 == "" || $7 == "" || $8 == "" || $9 == "") bad++
+    row = tolower($8 " " $9)
+    if (row ~ /(^|[[:space:][:punct:]])(skip|skipped|defer|deferred|n\/a|todo)([[:space:][:punct:]]|$)/) forbidden++
+  }
+  END {
+    print "symbol_rows_missing_required_fields=" bad + 0
+    print "symbol_rows_with_skip_markers=" forbidden + 0
+    if (bad || forbidden) exit 1
+  }
+' "$symbol_matrix" || {
+  echo "STATUS: FAIL llm-caret-full-parity-plan"
+  exit 1
+}
+
+awk -F '\t' '
+  NR > 1 {
+    if ($1 == "" || $3 == "" || $4 == "" || $5 == "" || $6 == "" || $7 == "") bad++
+    row = tolower($6 " " $7)
+    if (row ~ /(^|[[:space:][:punct:]])(skip|skipped|defer|deferred|n\/a|todo)([[:space:][:punct:]]|$)/) forbidden++
+  }
+  END {
+    print "feature_rows_missing_required_fields=" bad + 0
+    print "feature_rows_with_skip_markers=" forbidden + 0
+    if (bad || forbidden) exit 1
+  }
+' "$feature_matrix" || {
+  echo "STATUS: FAIL llm-caret-full-parity-plan"
+  exit 1
+}
+
+echo "STATUS: PASS llm-caret-full-parity-plan files=$source_files checked features=$feature_rows symbols=$symbol_rows"

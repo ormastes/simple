@@ -1,0 +1,1154 @@
+# @req: REQ-GENERIC-F1A-001 REQ-GENERIC-F1A-002 REQ-GENERIC-F1A-003 REQ-GENERIC-F1A-004 REQ-GENERIC-F1A-005 - open needs: the provider half of generic instance traceability (S3-F1).
+"""
+# Generic open needs (`generic_open_need_v1`)
+
+## Purpose and audience
+
+Purpose: pin the behaviour of the leaf module that describes what instances a
+generic template body needs, as rows over the template's own binders: the row,
+its canonical order, the identity digest that instance keys fold, the nested
+frame codec, and the wire form of the write-once open-needs slot.
+
+Audience: compiler-cache maintainers who change the generic TLDR sections, and
+reviewers who must be sure that moving a call never rebuilds an instance while
+adding a needed instance always does.
+
+Scope: `src/compiler/00.common/cache_contract/generic_open_need_v1.spl` only.
+The section that carries the slot is specified in `generic_template_section_v3_spec.spl`.
+
+Assumptions: argument keys are opaque non-empty text here; a binder key looks
+like `v<symbol>#<index>` but this module never parses it.
+
+Limitations: the evidence is runs of this spec on the Rust-seed interpreter
+(`simple-local-20261128f.exe`); no native-compiled run backs it.
+
+Verification and troubleshooting: run `simple test` on this file and read the
+`SPEC FILE VERDICT:` line. A failure naming an error text means a refusal rule
+changed its wording; the wording is part of the contract because callers surface it.
+
+**Research:** doc/01_research/compiler/compile_speed/mono_instance_census_2026-10-19.md (instance census this stage serves)
+**Architecture:** doc/04_architecture/generic_rr_hir_variant_obj.md (generic template facets and instance objects)
+**Plan:** doc/03_plan/language/type_system/no_any_inference_plan.md (rows S3-F0..F10, row S3-F1)
+**Design:** doc/05_design/compiler/cache/generic_instance_tldr_trace.md (sections 3, 4, 5, 9, 14)
+
+| Requirement | Plan acceptance sentence it serves |
+|---|---|
+| REQ-GENERIC-F1A-001 frames | a v2 reader misses; every codec refusal is a miss, not a guess |
+| REQ-GENERIC-F1A-002 rows and order | editing a body so that it needs one more instance changes the decoded open needs |
+| REQ-GENERIC-F1A-003 identity digest | a call that only moves keeps its keys; a new needed instance changes them |
+| REQ-GENERIC-F1A-004 instance key | the keys of that template's instances change with its needs |
+| REQ-GENERIC-F1A-005 slot wire | Absent and Filled-empty differ on the wire; decode is the strict inverse of encode |
+"""
+# @tag:unit
+# @tag:compiler
+# @tag:cache
+# @tag:generics
+
+use std.spec.*
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.generic_open_need_v1.*
+
+fn span(a: i64, b: i64) -> GenericNeedSpanV1:
+    GenericNeedSpanV1(start: GenericSourceOffsetV1(value: a), end: GenericSourceOffsetV1(value: b))
+
+fn need(callee: text, keys: [text], a: i64, b: i64, cause: text) -> GenericOpenNeedV1:
+    GenericOpenNeedV1(callee_template_id: callee, callee_module: "pkg", callee_symbol: "pkg.Vec",
+        arg_keys: keys, span: span(a, b), cause: cause, admission: GenericNeedAdmissionV1.Safe)
+
+fn need_in(adm: GenericNeedAdmissionV1, keys: [text]) -> GenericOpenNeedV1:
+    var row = need("c", keys, 3, 12, "call")
+    row.admission = adm
+    row
+
+fn need_named(module: text, symbol: text) -> GenericOpenNeedV1:
+    var row = need("c", ["c1:x"], 3, 12, "call")
+    row.callee_module = module
+    row.callee_symbol = symbol
+    row
+
+# Row blob of the slot schema v2: eight frames.
+fn blob(callee: text, module: text, symbol: text, start: text, end: text, cause: text,
+        admission: text, keys: [text]) -> text:
+    generic_need_frames_v1([callee, module, symbol, start, end, cause, admission, generic_need_frames_v1(keys)])
+
+fn good_blob() -> text:
+    blob("c", "pkg", "pkg.Vec", "3", "12", "call", "safe", ["c1:x"])
+
+val DEPTH_TEXT = "argument key nests deeper than the instantiation depth limit"
+
+# `inner` wrapped in `levels` one-argument applications F<...>: depth grows by `levels`.
+fn nested(levels: i64, inner: text) -> text:
+    var prefix: [text] = []
+    var i = 0
+    while i < levels:
+        prefix = prefix.push("a1:Fl1:")
+        i = i + 1
+    prefix.join("") + inner
+
+# A slot wire of schema v2 holding the given row blobs.
+fn slot_wire(blobs: [text]) -> text:
+    generic_need_frames_v1([GENERIC_OPEN_NEEDS_SCHEMA_V2, "filled"] + blobs)
+
+val SCHEMA_FRAME = "21:generic-open-needs/v2"
+
+fn simple_need() -> GenericOpenNeedV1:
+    need("c", ["c1:x"], 3, 12, "call")
+
+fn callees_of(rows: [GenericOpenNeedV1]) -> [text]:
+    var out: [text] = []
+    for row in rows:
+        out = out.push(row.callee_template_id)
+    out
+
+fn starts_of(rows: [GenericOpenNeedV1]) -> [i64]:
+    var out: [i64] = []
+    for row in rows:
+        out = out.push(row.span.start.value)
+    out
+
+fn causes_of(rows: [GenericOpenNeedV1]) -> [text]:
+    var out: [text] = []
+    for row in rows:
+        out = out.push(row.cause)
+    out
+
+fn is_absent(slot: GenericOpenNeedsSlotV1) -> bool:
+    match slot:
+        case GenericOpenNeedsSlotV1.Absent: true
+        case GenericOpenNeedsSlotV1.Filled(_): false
+
+fn filled_rows(slot: GenericOpenNeedsSlotV1) -> [GenericOpenNeedV1]:
+    match slot:
+        case GenericOpenNeedsSlotV1.Absent: []
+        case GenericOpenNeedsSlotV1.Filled(rows): rows
+
+# One slot refusal: the text the decoder returns for `wire`.
+fn slot_refusal(wire: text) -> text:
+    val r = generic_open_needs_slot_decode_v1(wire)
+    if r.is_ok():
+        return "ACCEPTED"
+    r.unwrap_err()
+
+val DIGEST_LABEL = "generic-open-needs-identity/v1"
+# oracle: twelve digits spell at most 999999999999
+val LARGEST_ENCODABLE_OFFSET = 999999999999
+
+describe "open needs of a generic template (plan S3-F1, provider side)":
+    context "Frame codec of open needs":
+        context "writing frames":
+            it "writes each value as its byte length, a colon and the value":
+                # @capture(exec): the frame text written for two values
+                # @req REQ-GENERIC-F1A-001
+                step("write two values as frames")
+                expect(generic_need_frames_v1(["ab", "c"])).to_equal("2:ab1:c")
+
+            it "writes an empty value as a zero-length frame":
+                # @capture(exec): the frame text written for one empty value
+                step("write one empty value")
+                expect(generic_need_frames_v1([""])).to_equal("0:")
+
+            it "counts UTF-8 bytes, not characters, for a non-ASCII value":
+                # @capture(exec): the frame text written for a three-byte character, with its byte length
+                step("write one non-ASCII value")
+                # oracle: the character 箱 is three UTF-8 bytes
+                expect(generic_need_frames_v1(["箱"])).to_equal("3:箱")
+
+            it "writes no frames for no values":
+                # @capture(exec): the frame text written for an empty value list
+                step("write an empty value list")
+                expect(generic_need_frames_v1([])).to_equal("")
+
+        context "reading frames back":
+            it "returns the original values, including empty and non-ASCII ones":
+                # @capture(exec): the values read back from frames holding an empty and a non-ASCII value
+                step("write the frames of ab, an empty value, 箱 and x:y, then read them back")
+                val values = ["ab", "", "箱", "x:y"]
+                val back = generic_need_frames_read_v1(generic_need_frames_v1(values))
+                expect(back.is_ok()).to_equal(true)
+                expect(back.unwrap()).to_equal(values)
+
+            it "reads a nested frame list as one value and the inner list again":
+                # @capture(exec): the outer values and the inner values read from a nested frame
+                step("write an inner list and wrap it as a single outer frame")
+                val inner = generic_need_frames_v1(["c2:k1", "c2:k2"])
+                val outer = generic_need_frames_v1(["head", inner])
+                step("read the outer list, then the inner frame")
+                val outer_values = generic_need_frames_read_v1(outer).unwrap()
+                expect(outer_values.len()).to_equal(2)   # oracle: the outer list holds the head and the inner list
+                expect(outer_values[1]).to_equal(inner)
+                expect(generic_need_frames_read_v1(outer_values[1]).unwrap()).to_equal(["c2:k1", "c2:k2"])
+
+            it "reads empty data as no values":
+                # @capture(exec): the value list read from empty data
+                step("read the empty string as a frame list")
+                expect(generic_need_frames_read_v1("").unwrap()).to_equal([])
+
+            it "refuses a header with no colon":
+                # @manual: folded
+                # @capture(exec): the error text of the read of a header lacking its colon
+                step("read a frame header with no colon")
+                val r = generic_need_frames_read_v1("5")
+                expect(r.is_err()).to_equal(true)
+                expect(r.unwrap_err()).to_equal("frame header has no ':'")
+
+            it "refuses a non-digit length":
+                # @capture(exec): the error text of the read of a non-digit length
+                step("read the data x:a")
+                expect(generic_need_frames_read_v1("x:a").unwrap_err()).to_equal("frame length: decimal holds a non-digit")
+
+            it "refuses an empty length":
+                # @capture(exec): the error text of the read of an empty length
+                step("read the data :a")
+                expect(generic_need_frames_read_v1(":a").unwrap_err()).to_equal("frame length: empty decimal")
+
+            it "refuses a length with a leading zero":
+                # @capture(exec): the error text of the read of a leading-zero length
+                step("read the data 01:a")
+                expect(generic_need_frames_read_v1("01:a").unwrap_err()).to_equal("frame length: decimal has a leading zero")
+
+            it "refuses a frame that runs past the end":
+                # @capture(exec): the error text of the read of a frame longer than the data
+                step("read the data 5:ab")
+                expect(generic_need_frames_read_v1("5:ab").unwrap_err()).to_equal("frame runs past the end")
+
+    context "Canonical decimals of a span":
+        # The decimal reader is private; its rules are reached through the span wire form.
+        context "accepted spellings":
+            it "accepts zero and the widest twelve-digit offset":
+                # @capture(exec): the start and end offsets parsed from the smallest and widest spellings
+                step("parse the offsets 0 and 999999999999")
+                # oracle: the module allows 12 digits, so twelve 9s is the largest spelling
+                val widest = "999999999999"
+                val r = generic_need_span_from_values_v1("0", widest)
+                expect(r.is_ok()).to_equal(true)
+                expect(r.unwrap().start.value).to_equal(0)   # oracle: "0" is the smallest canonical offset
+                expect(r.unwrap().end.value).to_equal(999999999999)   # oracle: twelve nines is the widest spelling
+
+        context "rejected spellings":
+            it "refuses an empty offset":
+                # @capture(exec): the error text naming the empty span start
+                step("parse an empty start with the end 1")
+                expect(generic_need_span_from_values_v1("", "1").unwrap_err()).to_equal("span start: empty decimal")
+
+            it "refuses a thirteen-digit offset as too long":
+                # @capture(exec): the error text naming the too-long span end
+                step("parse the end 1234567890123")
+                # oracle: 13 digits is one more than the 12-digit width
+                expect(generic_need_span_from_values_v1("1", "1234567890123").unwrap_err()).to_equal("span end: decimal too long")
+
+            it "refuses a character just below the digits":
+                # @capture(exec): the error text for the character below the digits
+                step("parse the start /")
+                # oracle: '/' is code 47, one below '0'
+                expect(generic_need_span_from_values_v1("/", "1").unwrap_err()).to_equal("span start: decimal holds a non-digit")
+
+            it "refuses a character just above the digits":
+                # @capture(exec): the error text for the character above the digits
+                step("parse the end :")
+                # oracle: ':' is code 58, one above '9'
+                expect(generic_need_span_from_values_v1("1", ":").unwrap_err()).to_equal("span end: decimal holds a non-digit")
+
+            it "refuses a leading zero":
+                # @capture(exec): the error text naming the leading-zero span start
+                step("parse the start 01 with the end 2")
+                expect(generic_need_span_from_values_v1("01", "2").unwrap_err()).to_equal("span start: decimal has a leading zero")
+
+    context "Canonical order of ranks":
+        it "lists indices in ascending rank order":
+            # @capture(exec): the order of the returned indices for three distinct ranks
+            step("order the ranks c, a, b")
+            expect(generic_need_order_v1(["c", "a", "b"])).to_equal([1, 2, 0])
+
+        it "keeps an already sorted list in place":
+            # @capture(exec): the order of the returned indices for ascending input
+            step("order the ranks a, b, c")
+            expect(generic_need_order_v1(["a", "b", "c"])).to_equal([0, 1, 2])
+
+        it "reverses a reverse-sorted list":
+            # @capture(exec): the order of the returned indices for descending input
+            step("order the ranks c, b, a")
+            expect(generic_need_order_v1(["c", "b", "a"])).to_equal([2, 1, 0])
+
+        it "drops a duplicate rank and keeps its first occurrence":
+            # @capture(exec): the indices kept after a repeated rank was dropped
+            step("order the ranks b, a, b, c")
+            expect(generic_need_order_v1(["b", "a", "b", "c"])).to_equal([1, 0, 3])
+
+        it "returns no indices for no ranks":
+            # @capture(exec): the indices returned for an empty rank list
+            step("order an empty rank list")
+            expect(generic_need_order_v1([])).to_equal([])
+
+        it "keeps the first occurrence of a rank repeated three times, wherever it sorts":
+            # @capture(exec): the indices kept for repeated ranks
+            step("order the ranks b, b, a, b, a")
+            expect(generic_need_order_v1(["b", "b", "a", "b", "a"])).to_equal([2, 0])
+
+    context "Stable sort of ranks":
+        it "lists every index, equal ranks in input order":
+            # @capture(exec): the sorted indices of a list with repeats
+            step("sort the ranks b, a, b, a, c")
+            expect(generic_need_sorted_v1(["b", "a", "b", "a", "c"])).to_equal([1, 3, 0, 2, 4])
+
+        it "sorts lists of odd length and of one element":
+            # @capture(exec): the sorted indices of seven ranks and of one rank
+            step("sort g, f, e, d, c, b, a and the single rank x")
+            expect(generic_need_sorted_v1(["g", "f", "e", "d", "c", "b", "a"])).to_equal([6, 5, 4, 3, 2, 1, 0])
+            expect(generic_need_sorted_v1(["x"])).to_equal([0])
+            expect(generic_need_sorted_v1([])).to_equal([])
+
+        it "agrees with the dedupe order on a shuffled list":
+            # @capture(exec): sorted and deduplicated indices of one list
+            step("sort and order d, b, a, c, b")
+            expect(generic_need_sorted_v1(["d", "b", "a", "c", "b"])).to_equal([2, 1, 4, 3, 0])
+            expect(generic_need_order_v1(["d", "b", "a", "c", "b"])).to_equal([2, 1, 3, 0])
+
+    context "Causes and spans of a need":
+        context "the four known causes":
+            it "accepts field, call, construct and bound-dispatch":
+                # @capture(exec): the verdict of the cause check for each of the four known causes
+                step("check each cause constant")
+                expect(generic_need_cause_check_v1(GENERIC_NEED_CAUSE_FIELD).unwrap()).to_equal("field")
+                expect(generic_need_cause_check_v1(GENERIC_NEED_CAUSE_CALL).unwrap()).to_equal("call")
+                expect(generic_need_cause_check_v1(GENERIC_NEED_CAUSE_CONSTRUCT).unwrap()).to_equal("construct")
+                expect(generic_need_cause_check_v1(GENERIC_NEED_CAUSE_BOUND_DISPATCH).unwrap()).to_equal("bound-dispatch")
+
+            it "refuses an unknown cause and names it":
+                # @capture(exec): the error text of the refused cause
+                step("check the cause guess")
+                expect(generic_need_cause_check_v1("guess").unwrap_err()).to_equal("unknown need cause 'guess'")
+
+        context "span ordering rule":
+            it "accepts an empty span and a forward span":
+                # @capture(exec): the verdicts of the span check for an empty and a forward span
+                step("check the spans 5..5 and 5..9")
+                expect(generic_need_span_check_v1(span(5, 5)).is_ok()).to_equal(true)
+                expect(generic_need_span_check_v1(span(5, 9)).is_ok()).to_equal(true)
+
+            it "refuses a span that starts before the source":
+                # @capture(exec): the error text of the span with a negative start
+                step("check the span -1..4")
+                expect(generic_need_span_check_v1(span(-1, 4)).unwrap_err()).to_equal("span starts before the source")
+
+            it "refuses a span that ends before it starts":
+                # @capture(exec): the error text of the span ending before its start
+                step("check the span 9..4")
+                expect(generic_need_span_check_v1(span(9, 4)).unwrap_err()).to_equal("span ends before it starts")
+
+        context "span wire values":
+            it "spells a span as two canonical decimals":
+                # @capture(exec): the two decimal texts written for a span
+                step("write the wire values of the span 7..30")
+                expect(generic_need_span_values_v1(span(7, 30))).to_equal(["7", "30"])
+
+            it "refuses a backward span read from the wire":
+                # @capture(exec): the error text of the backward span read from wire values
+                step("parse the start 9 with the end 4")
+                expect(generic_need_span_from_values_v1("9", "4").unwrap_err()).to_equal("span ends before it starts")
+
+            it "ranks spans numerically, not alphabetically":
+                # @capture(exec): the comparison of the ranks of spans starting at offsets 9 and 10
+                step("rank the spans 9..12 and 10..12")
+                val nine = generic_need_span_rank_v1(span(9, 12))
+                val ten = generic_need_span_rank_v1(span(10, 12))
+                expect(nine < ten).to_equal(true)
+
+    context "Rows of open needs":
+        context "a well-formed row":
+            it "is accepted unchanged":
+                # @capture(exec): the verdict and callee of the checked well-formed row
+                step("check the row c<x> at 3..12 caused by call")
+                val r = generic_open_need_check_v1(simple_need())
+                expect(r.is_ok()).to_equal(true)
+                expect(r.unwrap().callee_template_id).to_equal("c")
+
+        context "row rejection rules":
+            it "refuses a need with no callee":
+                # @capture(exec): the error text of the row with no callee
+                step("check a row whose callee is empty")
+                expect(generic_open_need_check_v1(need("", ["c1:x"], 1, 2, "call")).unwrap_err()).to_equal("need names no callee template")
+
+            it "refuses a malformed argument key":
+                # @capture(exec): the error text of the row with an empty argument key text
+                step("check a row with the keys c1:x and an empty key")
+                expect(generic_open_need_check_v1(need("c", ["c1:x", ""], 1, 2, "call")).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses an unknown cause":
+                # @capture(exec): the error text of the row with an unknown cause
+                step("check a row with the cause wish")
+                expect(generic_open_need_check_v1(need("c", ["c1:x"], 1, 2, "wish")).unwrap_err()).to_equal("unknown need cause 'wish'")
+
+            it "refuses a malformed span":
+                # @capture(exec): the error text of the row with a backward span
+                step("check a row spanning 5..2")
+                expect(generic_open_need_check_v1(need("c", ["c1:x"], 5, 2, "call")).unwrap_err()).to_equal("span ends before it starts")
+
+            it "accepts a need with no argument keys":
+                # @capture(exec): the verdict of the check of a row with no argument keys
+                step("check a row with no argument keys")
+                expect(generic_open_need_check_v1(need("c", [], 1, 2, "field")).is_ok()).to_equal(true)
+
+    context "Canonical order of a row list":
+        it "orders rows by callee first":
+            # @capture(exec): the callee order of the sorted rows
+            step("sort the rows b<x> and a<x>")
+            # @req REQ-GENERIC-F1A-002
+            val rows = [need("b", ["c1:x"], 1, 2, "call"), need("a", ["c1:x"], 1, 2, "call")]
+            expect(callees_of(generic_open_needs_canonical_v1(rows).unwrap())).to_equal(["a", "b"])
+
+        it "orders rows of one callee by argument keys":
+            # @capture(exec): the argument keys of the two sorted rows
+            step("sort the rows c<y> and c<x>")
+            val rows = [need("c", ["c1:y"], 1, 2, "call"), need("c", ["c1:x"], 1, 2, "call")]
+            val sorted = generic_open_needs_canonical_v1(rows).unwrap()
+            expect(sorted[0].arg_keys).to_equal(["c1:x"])
+            expect(sorted[1].arg_keys).to_equal(["c1:y"])
+
+        it "orders rows with equal callee and keys by span numerically (offset 9 before offset 10)":
+            # @capture(exec): the start offsets of the sorted rows
+            step("sort the rows c<x> at 10..11 and 9..11")
+            val rows = [need("c", ["c1:x"], 10, 11, "call"), need("c", ["c1:x"], 9, 11, "call")]
+            expect(starts_of(generic_open_needs_canonical_v1(rows).unwrap())).to_equal([9, 10])
+
+        it "orders rows that differ only by cause by the cause text":
+            # @capture(exec): the cause order of the sorted rows
+            step("sort the rows c<x> caused by field and by call")
+            val rows = [need("c", ["c1:x"], 1, 2, "field"), need("c", ["c1:x"], 1, 2, "call")]
+            expect(causes_of(generic_open_needs_canonical_v1(rows).unwrap())).to_equal(["call", "field"])
+
+        it "drops an exact duplicate row":
+            # @capture(exec): the row count after an exact duplicate was given twice
+            step("sort the same row given twice")
+            val rows = [simple_need(), simple_need()]
+            expect(generic_open_needs_canonical_v1(rows).unwrap().len()).to_equal(1)   # oracle: an exact duplicate collapses to one row
+
+        it "keeps rows that differ only by span":
+            # @capture(exec): the row count when only the span differs
+            step("sort the rows c<x> at 1..2 and 3..4")
+            val rows = [need("c", ["c1:x"], 1, 2, "call"), need("c", ["c1:x"], 3, 4, "call")]
+            expect(generic_open_needs_canonical_v1(rows).unwrap().len()).to_equal(2)   # oracle: rows that differ only by span are both kept
+
+        it "fails the whole list when one row is malformed":
+            # @capture(exec): the verdict and error text of the list with one malformed row
+            step("sort a valid row together with a row of empty callee")
+            val rows = [simple_need(), need("", ["c1:x"], 1, 2, "call")]
+            val r = generic_open_needs_canonical_v1(rows)
+            expect(r.is_err()).to_equal(true)
+            expect(r.unwrap_err()).to_equal("need names no callee template")
+
+        it "returns an empty list for no rows":
+            # @capture(exec): the row count of an empty list
+            step("sort an empty row list")
+            expect(generic_open_needs_canonical_v1([]).unwrap().len()).to_equal(0)   # oracle: no rows in, no rows out
+
+    context "Identity digest of open needs":
+        it "equals a sha256 over the label and the hand-framed identity":
+            # @capture(exec): the identity digest against a sha256 of the hand-framed identity
+            step("digest the single row c<x> and hash the hand-framed text")
+            # @req REQ-GENERIC-F1A-003
+            # oracle: identity of callee "c" with keys ["c1:x"] is "1:c" + "6:4:c1:x" (the key list "4:c1:x" is
+        # six bytes); the label is 30 bytes; the identity frame is 11 bytes.
+            val expected = sha256_text("30:" + DIGEST_LABEL + "11:1:c6:4:c1:x")
+            expect(generic_open_needs_identity_digest_v1([simple_need()])).to_equal(expected)
+
+        it "ignores where a call moved to":
+            # @capture(exec): the identity digest before and after the span moves
+            step("digest the row c<x> at 3..12 and at 400..420")
+            val before = generic_open_needs_identity_digest_v1([need("c", ["c1:x"], 3, 12, "call")])
+            val after = generic_open_needs_identity_digest_v1([need("c", ["c1:x"], 400, 420, "call")])
+            expect(after).to_equal(before)
+
+        it "ignores why the instance is needed":
+            # @capture(exec): the identity digest before and after the cause changes
+            step("digest the row c<x> caused by call and by construct")
+            val a = generic_open_needs_identity_digest_v1([need("c", ["c1:x"], 3, 12, "call")])
+            val b = generic_open_needs_identity_digest_v1([need("c", ["c1:x"], 3, 12, "construct")])
+            expect(b).to_equal(a)
+
+        it "ignores the order of rows and repeated rows":
+            # @capture(exec): the identity digest of the rows in two orders and with repeats
+            step("digest rows a and b in both orders and with repeats")
+            val one = need("a", ["c1:x"], 1, 2, "call")
+            val two = need("b", ["c1:y"], 5, 6, "field")
+            val base = generic_open_needs_identity_digest_v1([one, two])
+            expect(generic_open_needs_identity_digest_v1([two, one])).to_equal(base)
+            expect(generic_open_needs_identity_digest_v1([one, two, one, one])).to_equal(base)
+
+        it "changes when a callee changes":
+            # @capture(exec): the identity digest before and after the callee changes
+            step("digest the row c<x> and the row d<x>")
+            val a = generic_open_needs_identity_digest_v1([need("c", ["c1:x"], 1, 2, "call")])
+            val b = generic_open_needs_identity_digest_v1([need("d", ["c1:x"], 1, 2, "call")])
+            expect(b != a).to_equal(true)
+
+        it "changes when an argument key changes":
+            # @capture(exec): the identity digest before and after an argument key changes
+            step("digest the row c<x> and the row c<y>")
+            val a = generic_open_needs_identity_digest_v1([need("c", ["c1:x"], 1, 2, "call")])
+            val b = generic_open_needs_identity_digest_v1([need("c", ["c1:y"], 1, 2, "call")])
+            expect(b != a).to_equal(true)
+
+        it "changes when a row is added":
+            # @capture(exec): the identity digest before and after a row is added
+            step("digest the row c<x> alone and with c<z> added")
+            val a = generic_open_needs_identity_digest_v1([need("c", ["c1:x"], 1, 2, "call")])
+            val b = generic_open_needs_identity_digest_v1([need("c", ["c1:x"], 1, 2, "call"), need("c", ["c1:z"], 8, 9, "call")])
+            expect(b != a).to_equal(true)
+
+        it "differs between no needs and one need":
+            # @capture(exec): the identity digest of no needs and of one need
+            step("digest an empty row list and a one-row list")
+            expect(generic_open_needs_identity_digest_v1([]) != generic_open_needs_identity_digest_v1([simple_need()])).to_equal(true)
+
+    context "Open-needs component of an instance key":
+        it "equals a sha256 over the label, the concrete key and the needs digest":
+            # @capture(exec): the instance needs key against a sha256 of the hand-framed parts
+            step("build the key of ck and nd and hash the hand-framed text")
+            # @req REQ-GENERIC-F1A-004
+            # oracle: label "generic-instance-needs/v1" is 25 bytes; "ck" is 2; "nd" is 2
+            expect(generic_instance_needs_key_v1("ck", "nd")).to_equal(sha256_text("25:generic-instance-needs/v12:ck2:nd"))
+
+        it "moves when the concrete instance changes":
+            # @capture(exec): the instance needs key under two concrete keys
+            step("build the keys of ck1 and ck2 over the needs digest nd")
+            expect(generic_instance_needs_key_v1("ck1", "nd") != generic_instance_needs_key_v1("ck2", "nd")).to_equal(true)
+
+        it "moves when the needs it was built against change":
+            # @capture(exec): the instance needs key under two needs digests
+            step("build the keys of ck over the needs digests nd1 and nd2")
+            expect(generic_instance_needs_key_v1("ck", "nd1") != generic_instance_needs_key_v1("ck", "nd2")).to_equal(true)
+
+    context "Wire form of the open-needs slot":
+        context "complete literal wires":
+            it "writes an absent slot as the single frame 'absent'":
+                # @capture(exec): the encoded text of an absent slot
+                step("encode the absent slot")
+                expect(generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Absent).unwrap()).to_equal(SCHEMA_FRAME + "6:absent")
+
+            it "writes a filled slot with no rows as the single frame 'filled'":
+                # @capture(exec): the encoded text of a filled slot with no rows
+                step("encode the filled slot holding no rows")
+                expect(generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [])).unwrap()).to_equal(SCHEMA_FRAME + "6:filled")
+
+            it "writes one row as state, then one nested row frame":
+                # @capture(exec): the complete wire text of a slot with one row
+                step("encode the slot holding the row c<x> at 3..12 caused by call")
+                # @req REQ-GENERIC-F1A-005
+                # oracle: row blob = "1:c" "3:pkg" "7:pkg.Vec" "1:3" "2:12" "4:call" "4:safe" "6:4:c1:x" = 44 bytes;
+            # the slot is the 21-byte schema frame, the 6-byte state frame, then "44:" and that blob
+                val wire = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [simple_need()])).unwrap()
+                expect(wire).to_equal("21:generic-open-needs/v26:filled44:1:c3:pkg7:pkg.Vec1:32:124:call4:safe6:4:c1:x")
+
+        context "round trip":
+            it "decodes what it encoded, with a non-ASCII callee and several keys":
+                # @capture(exec): the decoded row fields and the re-encoded wire
+                step("encode the row 箱<k1, k2> at 4..8, decode it and encode it again")
+                val row = need("箱", ["c2:k1", "c2:k2"], 4, 8, "construct")
+                val wire = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [row])).unwrap()
+                val back = generic_open_needs_slot_decode_v1(wire).unwrap()
+                val rows = filled_rows(back)
+                expect(rows.len()).to_equal(1)   # oracle: one row was written
+                expect(rows[0].callee_template_id).to_equal("箱")
+                expect(rows[0].arg_keys).to_equal(["c2:k1", "c2:k2"])
+                expect(rows[0].span.end.value).to_equal(8)   # oracle: the row was written with end offset 8
+                expect(generic_open_needs_slot_encode_v1(back).unwrap()).to_equal(wire)
+
+            it "keeps an absent slot and a filled-empty slot apart":
+                # @capture(exec): the wire text and the decoded state of each slot kind
+                step("encode both states")
+                val absent_wire = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Absent).unwrap()
+                val empty_wire = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [])).unwrap()
+                expect(absent_wire != empty_wire).to_equal(true)
+                step("decode both and read the state back")
+                val absent_back = generic_open_needs_slot_decode_v1(absent_wire).unwrap()
+                val empty_back = generic_open_needs_slot_decode_v1(empty_wire).unwrap()
+                expect(is_absent(absent_back)).to_equal(true)
+                expect(is_absent(empty_back)).to_equal(false)
+                expect(filled_rows(empty_back).len()).to_equal(0)   # oracle: a filled-empty slot holds no rows
+
+            it "writes the canonical order whatever order the rows arrive in":
+                # @capture(exec): the wires of one row set given in two orders
+                step("encode the rows a and b in both orders")
+                val a = need("a", ["c1:x"], 1, 2, "call")
+                val b = need("b", ["c1:x"], 1, 2, "call")
+                val w1 = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [a, b])).unwrap()
+                val w2 = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [b, a])).unwrap()
+                expect(w2).to_equal(w1)
+
+        context "encoder refusal":
+            it "refuses to write a filled slot holding a malformed row":
+                # @capture(exec): the error text of encoding a slot with a malformed row
+                step("encode a slot whose row has an empty argument key")
+                val r = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [need("c", [""], 1, 2, "call")]))
+                expect(r.is_err()).to_equal(true)
+                expect(r.unwrap_err()).to_equal("argument key is not a type key")
+
+        context "decoder refusal: framing and state":
+            it "refuses broken framing":
+                # @capture(exec): the error text of decoding a slot whose frame is cut short
+                step("decode the schema frame followed by the cut-short frame 6:abs")
+                expect(slot_refusal(SCHEMA_FRAME + "6:abs")).to_equal("frame runs past the end")
+
+            it "refuses a slot holding only its schema frame":
+                # @capture(exec): the error text of decoding a slot with the schema frame and no state
+                step("decode the single frame generic-open-needs/v2")
+                expect(slot_refusal(SCHEMA_FRAME)).to_equal("open-needs slot has no schema and state")
+
+            it "refuses an absent slot that holds rows":
+                # @capture(exec): the error text of an absent slot followed by a frame
+                step("decode the frames absent and ab")
+                expect(slot_refusal(SCHEMA_FRAME + "6:absent2:ab")).to_equal("absent open-needs slot holds rows")
+
+            it "refuses an unknown state":
+                # @capture(exec): the error text of a slot with the state later
+                step("decode the frame later")
+                expect(slot_refusal(SCHEMA_FRAME + "5:later")).to_equal("unknown open-needs state 'later'")
+
+        context "decoder refusal: rows":
+            it "refuses a row with the wrong number of frames":
+                # @capture(exec): the error text of a row with one frame instead of five
+                step("decode filled with one row frame holding only 1:a")
+                # oracle: a row blob must hold eight frames; "1:a" holds one
+                expect(slot_refusal(SCHEMA_FRAME + "6:filled3:1:a")).to_equal("need row does not hold eight frames")
+
+            it "refuses a row whose inner framing is broken":
+                # @capture(exec): the error text of a row whose inner frame has no colon
+                step("decode filled with a row frame ab")
+                expect(slot_refusal(SCHEMA_FRAME + "6:filled2:ab")).to_equal("frame header has no ':'")
+
+            it "refuses a row with a bad span":
+                # @capture(exec): the error text of a row whose end precedes its start
+                step("decode a row spanning 3..2")
+                # row blob "1:c" "1:3" "1:2" "4:call" "3:1:x": end 2 is before start 3
+                expect(slot_refusal(slot_wire([blob("c", "pkg", "pkg.Vec", "3", "2", "call", "safe", ["c1:x"])]))).to_equal("span ends before it starts")
+
+            it "refuses a row with a non-canonical span decimal":
+                # @capture(exec): the error text of a row with a leading-zero span start
+                step("decode a row whose start is spelled 03")
+                # start spelled "03"
+                expect(slot_refusal(slot_wire([blob("c", "pkg", "pkg.Vec", "03", "4", "call", "safe", ["c1:x"])]))).to_equal("span start: decimal has a leading zero")
+
+            it "refuses a row whose argument keys are not valid frames":
+                # @capture(exec): the error text of a row whose argument keys overrun their frame
+                step("decode a row whose key list is 5:ab")
+                # key list "5:ab" claims five bytes but holds two
+                expect(slot_refusal(slot_wire([generic_need_frames_v1(["c", "pkg", "pkg.Vec", "1", "2", "call", "safe", "5:ab"])]))).to_equal("frame runs past the end")
+
+            it "refuses a row with an unknown cause":
+                # @capture(exec): the error text of a row with the cause wish
+                step("decode a row with the cause wish")
+                # row blob "1:c" "1:3" "2:12" "4:wish" "3:1:x"
+                expect(slot_refusal(slot_wire([blob("c", "pkg", "pkg.Vec", "3", "12", "wish", "safe", ["c1:x"])]))).to_equal("unknown need cause 'wish'")
+
+            it "refuses rows that are not in canonical order":
+                # @capture(exec): the error text of two rows written in reverse order
+                step("decode the rows b then a")
+                # rows "b" then "a": a valid encoder would write "a" first
+                val b_row = blob("b", "pkg", "pkg.Vec", "1", "2", "call", "safe", ["c1:x"])
+                val a_row = blob("a", "pkg", "pkg.Vec", "1", "2", "call", "safe", ["c1:x"])
+                val wire = slot_wire([b_row, a_row])
+                expect(slot_refusal(wire)).to_equal("open-needs slot is not in canonical form")
+
+            it "refuses a duplicate row":
+                # @capture(exec): the error text of the same row written twice
+                step("decode the row a written twice")
+                val row = blob("a", "pkg", "pkg.Vec", "1", "2", "call", "safe", ["c1:x"])
+                val wire = slot_wire([row, row])
+                expect(slot_refusal(wire)).to_equal("open-needs slot is not in canonical form")
+
+    context "Span end bound of the wire form":
+        # A span end is spelled in at most twelve digits, so 999999999999 is the largest end
+        # the slot wire can carry; the check refuses anything above before it is written.
+        it "accepts a span ending at the largest encodable offset":
+            # @capture(exec): the verdict of the span check for an end at the largest encodable offset
+            step("check a span from 0 to 999999999999")
+            expect(generic_need_span_check_v1(span(0, LARGEST_ENCODABLE_OFFSET)).is_ok()).to_equal(true)
+
+        it "refuses a span ending one past the largest encodable offset":
+            # @capture(exec): the error text of the span check for an end one above the largest offset
+            step("check a span from 0 to 1000000000000")
+            val r = generic_need_span_check_v1(span(0, LARGEST_ENCODABLE_OFFSET + 1))
+            expect(r.is_err()).to_equal(true)
+            expect(r.unwrap_err()).to_equal("span ends past the largest encodable offset")
+
+        it "refuses such a row in the row check, in canonicalisation and in slot encoding":
+            # @capture(exec): the error text of the row check, canonical order and slot encode for the too-far end
+            step("take a row ending one past the largest offset and pass it to each entry point")
+            val row = need("c", ["c1:x"], 1, LARGEST_ENCODABLE_OFFSET + 1, "call")
+            expect(generic_open_need_check_v1(row).unwrap_err()).to_equal("span ends past the largest encodable offset")
+            expect(generic_open_needs_canonical_v1([simple_need(), row]).unwrap_err()).to_equal("span ends past the largest encodable offset")
+            val encoded = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [row]))
+            expect(encoded.unwrap_err()).to_equal("span ends past the largest encodable offset")
+
+        it "round-trips a row ending at the largest encodable offset":
+            # @capture(exec): the decoded span of a row written with the largest end offset
+            step("encode and decode a slot holding a row from 5 to 999999999999")
+            val row = need("c", ["c1:x"], 5, LARGEST_ENCODABLE_OFFSET, "call")
+            val wire = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [row])).unwrap()
+            val back = filled_rows(generic_open_needs_slot_decode_v1(wire).unwrap())
+            expect(back.len()).to_equal(1)   # oracle: one row was written
+            expect(back[0].span.end.value).to_equal(LARGEST_ENCODABLE_OFFSET)
+
+        it "reaches a thirteen-digit end from the wire only as a too-long decimal":
+            # @capture(exec): the error text of reading a thirteen-digit end from wire values
+            step("read the end offset 1000000000000 from wire values")
+            # The decimal rule fires first, so the span bound is reached only by typed values.
+            expect(generic_need_span_from_values_v1("0", "1000000000000").unwrap_err()).to_equal("span end: decimal too long")
+
+    context "Bytewise order of ranks":
+        it "orders ranks by UTF-8 bytes: B, a, é, 한 (this pins bytewise order)":
+            # @capture(exec): the order of the returned indices for ranks given as 한, a, B, é
+            step("order the ranks 한, a, B, é")
+            # oracle: UTF-8 first bytes are B 0x42, a 0x61, é 0xC3, 한 0xED, so B, a, é, 한 are input indices 2, 1, 3, 0
+            expect(generic_need_order_v1(["한", "a", "B", "é"])).to_equal([2, 1, 3, 0])
+
+        it "puts an upper-case letter before its lower-case twin after a shared prefix (bytewise)":
+            # @capture(exec): the order of the returned indices for ranks differing only in case after a prefix
+            step("order the ranks key-a, key-B, key-b, key-A")
+            # oracle: bytewise A 0x41 < B 0x42 < a 0x61 < b 0x62, so input indices 3, 1, 0, 2
+            expect(generic_need_order_v1(["key-a", "key-B", "key-b", "key-A"])).to_equal([3, 1, 0, 2])
+
+    context "Admission of a need":
+        it "spells each admission as its wire text":
+            # @capture(exec): the wire text of the three admissions
+            step("write safe, unsafe and script as text")
+            expect(generic_need_admission_text_v1(GenericNeedAdmissionV1.Safe)).to_equal("safe")
+            expect(generic_need_admission_text_v1(GenericNeedAdmissionV1.Unsafe)).to_equal("unsafe")
+            expect(generic_need_admission_text_v1(GenericNeedAdmissionV1.Script)).to_equal("script")
+
+        it "reads each wire text back as its admission":
+            # @capture(exec): the admission read from each of the three texts
+            step("read the texts safe, unsafe and script")
+            expect(generic_need_admission_from_text_v1("safe").unwrap() == GenericNeedAdmissionV1.Safe).to_equal(true)
+            expect(generic_need_admission_from_text_v1("unsafe").unwrap() == GenericNeedAdmissionV1.Unsafe).to_equal(true)
+            expect(generic_need_admission_from_text_v1("script").unwrap() == GenericNeedAdmissionV1.Script).to_equal(true)
+
+        it "refuses an unknown admission text and names it":
+            # @capture(exec): the error text of reading the admission root
+            step("read the text root as an admission")
+            expect(generic_need_admission_from_text_v1("root").unwrap_err()).to_equal("unknown need admission 'root'")
+
+    context "Type keys of needs":
+        # Grammar: v<n>:<name> | c<n>:<name> | a<n>:<ctor>l<count>: then count keys; n counts UTF-8 bytes.
+        context "well-formed shapes":
+            it "accepts a constant":
+                # @capture(exec): the open-check and closed-check verdicts for the constant i64
+                step("check the key c3:i64 as safe")
+                expect(generic_open_need_key_check_v1("c3:i64", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+                expect(generic_closed_need_key_check_v1("c3:i64", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+
+            it "accepts a variable as open but refuses it as closed":
+                # @capture(exec): the open-check verdict and the closed-check error text for a binder variable
+                step("check the key v9:pkg.Box#0 as safe")
+                expect(generic_open_need_key_check_v1("v9:pkg.Box#0", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+                expect(generic_closed_need_key_check_v1("v9:pkg.Box#0", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not closed")
+
+            it "accepts an application with no arguments":
+                # @capture(exec): the closed-check verdict for the application Unit with zero arguments
+                step("check the key a4:Unitl0:")
+                expect(generic_closed_need_key_check_v1("a4:Unitl0:", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+
+            it "accepts an application with one argument":
+                # @capture(exec): the closed-check verdict for Array of i64
+                step("check the key a5:Arrayl1:c3:i64")
+                expect(generic_closed_need_key_check_v1("a5:Arrayl1:c3:i64", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+
+            it "accepts an application with two arguments":
+                # @capture(exec): the closed-check verdict for Pair of i64 and text
+                step("check the key a4:Pairl2:c3:i64c4:text")
+                expect(generic_closed_need_key_check_v1("a4:Pairl2:c3:i64c4:text", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+
+            it "accepts nested applications":
+                # @capture(exec): the open-check verdict for Array of Pair of i64 and a variable
+                step("check the key a5:Arrayl1:a4:Pairl2:c3:i64v1:U as safe")
+                expect(generic_open_need_key_check_v1("a5:Arrayl1:a4:Pairl2:c3:i64v1:U", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+
+            it "counts the length of a non-ASCII name in bytes":
+                # @capture(exec): the closed-check verdict for an application whose name holds a three-byte character
+                step("check the key a14:Named:箱.Iteml0:")
+                # oracle: "Named:" is 6 bytes, 箱 is 3, ".Item" is 5, so the name is 14 bytes
+                expect(generic_closed_need_key_check_v1("a14:Named:箱.Iteml0:", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+
+            it "accepts the unknown constant as open but refuses it as closed":
+                # @capture(exec): the open-check verdict and closed-check error text for c1:?
+                step("check the key c1:?")
+                expect(generic_open_need_key_check_v1("c1:?", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+                expect(generic_closed_need_key_check_v1("c1:?", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not closed")
+
+        context "malformed keys":
+            it "refuses the empty key":
+                # @capture(exec): the error text for the empty key
+                step("check the key with no characters")
+                expect(generic_open_need_key_check_v1("", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses an unknown tag":
+                # @capture(exec): the error text for a key tagged x
+                step("check the key x3:i64")
+                expect(generic_open_need_key_check_v1("x3:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses a node with no colon":
+                # @capture(exec): the error text for a key cut before its colon
+                step("check the key c3")
+                expect(generic_open_need_key_check_v1("c3", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses an empty length":
+                # @capture(exec): the error text for a key with an empty length
+                step("check the key c:i64")
+                expect(generic_open_need_key_check_v1("c:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses a non-digit length":
+                # @capture(exec): the error text for a key with the length x
+                step("check the key cx:i64")
+                expect(generic_open_need_key_check_v1("cx:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses a length with a leading zero":
+                # @capture(exec): the error text for a key with the length 03
+                step("check the key c03:i64")
+                expect(generic_open_need_key_check_v1("c03:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses an overlong length":
+                # @capture(exec): the error text for a key whose length has thirteen digits
+                step("check a constant whose length is 1234567890123")
+                expect(generic_open_need_key_check_v1("c1234567890123:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses a name running past the end":
+                # @capture(exec): the error text for a name longer than the remaining text
+                step("check the key c9:i64")
+                expect(generic_open_need_key_check_v1("c9:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses an application without its argument count":
+                # @capture(exec): the error text for an application that ends after its name
+                step("check the key a3:Vec")
+                expect(generic_open_need_key_check_v1("a3:Vec", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses an application whose count is not introduced by l":
+                # @capture(exec): the error text for an application followed by another letter
+                step("check the key a3:Vecx1:c3:i64")
+                expect(generic_open_need_key_check_v1("a3:Vecx1:c3:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses an application count with no colon":
+                # @capture(exec): the error text for an application count cut before its colon
+                step("check the key a3:Vecl1")
+                expect(generic_open_need_key_check_v1("a3:Vecl1", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses a non-canonical application count":
+                # @capture(exec): the error text for an application count with a leading zero
+                step("check the key a3:Vecl01:c3:i64")
+                expect(generic_open_need_key_check_v1("a3:Vecl01:c3:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses an application with too few arguments":
+                # @capture(exec): the error text for an application promising two arguments and holding one
+                step("check the key a3:Vecl2:c3:i64")
+                expect(generic_open_need_key_check_v1("a3:Vecl2:c3:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses an application with too many arguments":
+                # @capture(exec): the error text for an application promising none and followed by a key
+                step("check the key a3:Vecl0:c3:i64")
+                expect(generic_open_need_key_check_v1("a3:Vecl0:c3:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "refuses trailing text after a complete key":
+                # @capture(exec): the error text for two constants written one after the other
+                step("check the key c3:i64c3:i64")
+                expect(generic_open_need_key_check_v1("c3:i64c3:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+        context "any from a safe origin":
+            it "refuses the constant Any":
+                # @capture(exec): the error text for the constant Any as safe
+                step("check the key c3:Any as safe")
+                expect(generic_open_need_key_check_v1("c3:Any", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("`any` argument from a safe origin")
+
+            it "refuses Any nested as an argument":
+                # @capture(exec): the error text for Array of Any as safe
+                step("check the key a5:Arrayl1:c3:Any as safe")
+                expect(generic_open_need_key_check_v1("a5:Arrayl1:c3:Any", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("`any` argument from a safe origin")
+
+            it "refuses an application whose constructor is Any":
+                # @capture(exec): the error text for the application Any of i64 as safe
+                step("check the key a3:Anyl1:c3:i64 as safe")
+                expect(generic_open_need_key_check_v1("a3:Anyl1:c3:i64", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("`any` argument from a safe origin")
+
+            it "accepts any from an unsafe origin":
+                # @capture(exec): the verdicts for the three any shapes as unsafe
+                step("check the three any keys as unsafe")
+                expect(generic_open_need_key_check_v1("c3:Any", GenericNeedAdmissionV1.Unsafe).is_ok()).to_equal(true)
+                expect(generic_open_need_key_check_v1("a5:Arrayl1:c3:Any", GenericNeedAdmissionV1.Unsafe).is_ok()).to_equal(true)
+                expect(generic_open_need_key_check_v1("a3:Anyl1:c3:i64", GenericNeedAdmissionV1.Unsafe).is_ok()).to_equal(true)
+
+            it "accepts any from a script origin":
+                # @capture(exec): the verdicts for the three any shapes as script
+                step("check the three any keys as script")
+                expect(generic_open_need_key_check_v1("c3:Any", GenericNeedAdmissionV1.Script).is_ok()).to_equal(true)
+                expect(generic_open_need_key_check_v1("a5:Arrayl1:c3:Any", GenericNeedAdmissionV1.Script).is_ok()).to_equal(true)
+                expect(generic_open_need_key_check_v1("a3:Anyl1:c3:i64", GenericNeedAdmissionV1.Script).is_ok()).to_equal(true)
+
+        context "the closed check keeps the earlier refusals first":
+            it "reports a malformed key before it is open":
+                # @capture(exec): the closed-check error text for a malformed key
+                step("check the key v9 as closed")
+                expect(generic_closed_need_key_check_v1("v9", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("argument key is not a type key")
+
+            it "reports any from a safe origin before it is open":
+                # @capture(exec): the closed-check error text for an open key holding Any as safe
+                step("check the key a4:Pairl2:c3:Anyv1:U as closed and safe")
+                expect(generic_closed_need_key_check_v1("a4:Pairl2:c3:Anyv1:U", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("`any` argument from a safe origin")
+
+            it "accepts a closed key holding Any from an unsafe origin":
+                # @capture(exec): the closed-check verdict for the constant Any as unsafe
+                step("check the key c3:Any as closed and unsafe")
+                expect(generic_closed_need_key_check_v1("c3:Any", GenericNeedAdmissionV1.Unsafe).is_ok()).to_equal(true)
+
+            it "reports a key nested past the limit before `any` and before it is open":
+                # @capture(exec): the closed-check error text for a deep open key holding Any as safe
+                step("check the key F<...<Pair<Any, U>>...> nested 33 deep as closed and safe")
+                val deep = nested(GENERIC_NEED_KEY_DEPTH_LIMIT, "a4:Pairl2:c3:Anyv1:U")
+                expect(generic_closed_need_key_check_v1(deep, GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal(DEPTH_TEXT)
+
+        context "every spelling of any":
+            it "the names list holds the constant and the source spellings the type system lowers to any":
+                # @capture(exec): the any names list and the constant
+                step("read the exported names and the projected constant")
+                expect(GENERIC_NEED_ANY_NAMES_V1).to_equal(["Any", "any", "__any"])
+                expect(GENERIC_NEED_ANY_CONSTANT_V1).to_equal("Any")
+
+            it "refuses lowercase any and __any constants and constructors from a safe origin":
+                # @capture(exec): the error text per spelling as safe
+                step("check c3:any, c5:__any, a3:anyl0: and a dictionary of text to any as safe")
+                expect(generic_open_need_key_check_v1("c3:any", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("`any` argument from a safe origin")
+                expect(generic_open_need_key_check_v1("c5:__any", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("`any` argument from a safe origin")
+                expect(generic_open_need_key_check_v1("a3:anyl0:", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("`any` argument from a safe origin")
+                expect(generic_open_need_key_check_v1("a4:Dictl2:c4:textc3:any", GenericNeedAdmissionV1.Safe).unwrap_err()).to_equal("`any` argument from a safe origin")
+
+            it "a variable named any is a variable, not the any type":
+                # @capture(exec): the verdict for the variable v3:any as safe
+                step("check the key v3:any as safe")
+                expect(generic_open_need_key_check_v1("v3:any", GenericNeedAdmissionV1.Safe).is_ok()).to_equal(true)
+
+    context "Depth of a type key":
+        it "accepts a key nested exactly to the limit and refuses one level more":
+            # @capture(exec): the verdicts at depth 32 and 33
+            step("check Array nested 32 and 33 deep around i64")
+            expect(generic_need_key_check_v1(nested(GENERIC_NEED_KEY_DEPTH_LIMIT - 1, "a5:Arrayl1:c3:i64")).is_ok()).to_equal(true)
+            expect(generic_need_key_check_v1(nested(GENERIC_NEED_KEY_DEPTH_LIMIT, "a5:Arrayl1:c3:i64")).unwrap_err()).to_equal(DEPTH_TEXT)
+
+        it "counts a zero-argument application as one level":
+            # @capture(exec): the verdicts with a zero-argument application at depth 32 and 33
+            step("nest the empty application a1:Gl0: inside 31 and 32 levels")
+            expect(generic_need_key_check_v1(nested(GENERIC_NEED_KEY_DEPTH_LIMIT - 1, "a1:Gl0:")).is_ok()).to_equal(true)
+            expect(generic_need_key_check_v1(nested(GENERIC_NEED_KEY_DEPTH_LIMIT, "a1:Gl0:")).unwrap_err()).to_equal(DEPTH_TEXT)
+
+        it "measures depth along a path, not over the whole key":
+            # @capture(exec): the verdict for a wide key whose every branch is shallow
+            step("check Pair<Array 31 deep, Array 31 deep>: wide, but depth 32")
+            val branch = nested(GENERIC_NEED_KEY_DEPTH_LIMIT - 2, "a5:Arrayl1:c3:i64")
+            expect(generic_need_key_check_v1("a4:Pairl2:" + branch + branch).is_ok()).to_equal(true)
+
+        it "refuses a crafted key nested twenty thousand deep after reading only the limit's worth of headers":
+            # @capture(exec): the error text for the crafted deep key, through every key check
+            step("check F<...<i64>...> nested 20000 deep, which a recursive reader would overflow on")
+            val deep = nested(20000, "c3:i64")
+            expect(generic_need_key_check_v1(deep).unwrap_err()).to_equal(DEPTH_TEXT)
+            expect(generic_open_need_key_check_v1(deep, GenericNeedAdmissionV1.Unsafe).unwrap_err()).to_equal(DEPTH_TEXT)
+            step("and a slot row holding it is refused at decode")
+            val wire = slot_wire([blob("c", "pkg", "pkg.Vec", "3", "12", "call", "unsafe", [deep])])
+            expect(generic_open_needs_slot_decode_v1(wire).unwrap_err()).to_equal(DEPTH_TEXT)
+
+        it "a malformed key is reported with the exported malformed text":
+            # @capture(exec): the error text and the exported constant
+            step("check the key zz")
+            expect(generic_need_key_check_v1("zz").unwrap_err()).to_equal(GENERIC_NEED_KEY_MALFORMED_TEXT_V1)
+            expect(GENERIC_NEED_KEY_MALFORMED_TEXT_V1).to_equal("argument key is not a type key")
+
+        it "the key check admits an open key holding any: it checks shape and depth only":
+            # @capture(exec): the verdict for a variable inside Array of any
+            step("check Pair<Any, U>")
+            expect(generic_need_key_check_v1("a4:Pairl2:c3:Anyv1:U").unwrap()).to_equal("a4:Pairl2:c3:Anyv1:U")
+
+    context "Callee names and admission of a row":
+        it "refuses a row with no callee module":
+            # @capture(exec): the error text of a row whose callee module is empty
+            step("check a row naming an empty module and symbol pkg.Vec")
+            expect(generic_open_need_check_v1(need_named("", "pkg.Vec")).unwrap_err()).to_equal("need names no callee module")
+
+        it "refuses a row with no callee symbol":
+            # @capture(exec): the error text of a row whose callee symbol is empty
+            step("check a row naming module pkg and an empty symbol")
+            expect(generic_open_need_check_v1(need_named("pkg", "")).unwrap_err()).to_equal("need names no callee symbol")
+
+        it "refuses a safe row holding Any in the row check, canonical order and slot encoding":
+            # @capture(exec): the three error texts for a safe row with the key c3:Any
+            step("pass the safe row with the key c3:Any to each entry point")
+            val row = need_in(GenericNeedAdmissionV1.Safe, ["c3:Any"])
+            expect(generic_open_need_check_v1(row).unwrap_err()).to_equal("`any` argument from a safe origin")
+            expect(generic_open_needs_canonical_v1([row]).unwrap_err()).to_equal("`any` argument from a safe origin")
+            expect(generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [row])).unwrap_err()).to_equal("`any` argument from a safe origin")
+
+        it "refuses a hand-sealed slot whose row says safe and holds Any":
+            # @capture(exec): the decoder error text for a slot row written safe with the key c3:Any
+            step("decode a schema v2 slot whose only row is safe with the key c3:Any")
+            expect(slot_refusal(slot_wire([blob("c", "pkg", "pkg.Vec", "3", "12", "call", "safe", ["c3:Any"])]))).to_equal("`any` argument from a safe origin")
+
+        it "accepts the same row from an unsafe or script origin and round-trips it":
+            # @capture(exec): the admissions and keys of the rows decoded back from the slot
+            step("encode and decode a slot holding the row c3:Any as unsafe and as script")
+            val unsafe_row = need_in(GenericNeedAdmissionV1.Unsafe, ["c3:Any"])
+            val script_row = need_in(GenericNeedAdmissionV1.Script, ["c3:Any"])
+            for row in [unsafe_row, script_row]:
+                val wire = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [row])).unwrap()
+                val back = filled_rows(generic_open_needs_slot_decode_v1(wire).unwrap())
+                expect(back.len()).to_equal(1)   # oracle: one row was written
+                expect(back[0].admission == row.admission).to_equal(true)
+                expect(back[0].arg_keys).to_equal(["c3:Any"])
+                expect(generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: back)).unwrap()).to_equal(wire)
+
+        it "keeps the callee module and symbol through the wire":
+            # @capture(exec): the callee module and symbol decoded from a slot
+            step("encode and decode a slot holding a row for module lib.core and symbol lib.core.Vec")
+            val wire = generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [need_named("lib.core", "lib.core.Vec")])).unwrap()
+            val back = filled_rows(generic_open_needs_slot_decode_v1(wire).unwrap())
+            expect(back[0].callee_module).to_equal("lib.core")
+            expect(back[0].callee_symbol).to_equal("lib.core.Vec")
+
+    context "Order and identity of rows that differ in admission or callee names":
+        it "keeps rows equal up to admission, ordered safe, script, unsafe":
+            # @capture(exec): the admission order of the rows sorted from unsafe, script, safe
+            step("sort three rows that differ only in admission, given as unsafe, script, safe")
+            # oracle: the rank holds the length-framed admission text: 4:safe < 6:script < 6:unsafe
+            val rows = [need_in(GenericNeedAdmissionV1.Unsafe, ["c1:x"]), need_in(GenericNeedAdmissionV1.Script, ["c1:x"]),
+                need_in(GenericNeedAdmissionV1.Safe, ["c1:x"])]
+            val sorted = generic_open_needs_canonical_v1(rows).unwrap()
+            expect(sorted.len()).to_equal(3)   # oracle: none of the three is a duplicate
+            expect(sorted[0].admission == GenericNeedAdmissionV1.Safe).to_equal(true)
+            expect(sorted[1].admission == GenericNeedAdmissionV1.Script).to_equal(true)
+            expect(sorted[2].admission == GenericNeedAdmissionV1.Unsafe).to_equal(true)
+
+        it "keeps rows equal up to callee module, ordered by module":
+            # @capture(exec): the callee modules of the rows sorted from pkg.b, pkg.a
+            step("sort the rows of module pkg.b symbol pkg.b.Vec and module pkg.a symbol pkg.a.Vec")
+            val sorted = generic_open_needs_canonical_v1([need_named("pkg.b", "pkg.b.Vec"), need_named("pkg.a", "pkg.a.Vec")]).unwrap()
+            expect(sorted.len()).to_equal(2)   # oracle: the two rows differ
+            expect(sorted[0].callee_module).to_equal("pkg.a")
+            expect(sorted[1].callee_module).to_equal("pkg.b")
+
+        it "keeps rows equal up to callee symbol, ordered by symbol":
+            # @capture(exec): the callee symbols of the rows sorted from pkg.B, pkg.A
+            step("sort two rows that differ only in callee symbol")
+            val sorted = generic_open_needs_canonical_v1([need_named("pkg", "pkg.B"), need_named("pkg", "pkg.A")]).unwrap()
+            expect(sorted.len()).to_equal(2)   # oracle: the two rows differ
+            expect(sorted[0].callee_symbol).to_equal("pkg.A")
+            expect(sorted[1].callee_symbol).to_equal("pkg.B")
+
+        it "still drops a row repeated in every field":
+            # @capture(exec): the row count after the same safe row was given twice
+            step("sort the same row twice")
+            expect(generic_open_needs_canonical_v1([need_named("pkg", "pkg.A"), need_named("pkg", "pkg.A")]).unwrap().len()).to_equal(1)   # oracle: exact duplicates collapse
+
+        it "does not move the identity digest when only admission, module or symbol change":
+            # @capture(exec): the identity digests of rows that differ in admission, module and symbol
+            step("digest four variants of the row c with key c1:x")
+            val base = generic_open_needs_identity_digest_v1([need_in(GenericNeedAdmissionV1.Safe, ["c1:x"])])
+            expect(generic_open_needs_identity_digest_v1([need_in(GenericNeedAdmissionV1.Unsafe, ["c1:x"])])).to_equal(base)
+            expect(generic_open_needs_identity_digest_v1([need_named("other", "other.Vec")])).to_equal(base)
+            expect(generic_open_needs_identity_digest_v1([need_named("pkg", "pkg.Other")])).to_equal(base)
+
+    context "Slot schema v2 refusals":
+        it "refuses a v1 slot that starts with its state and holds a row":
+            # @capture(exec): the error text for a v1-shaped filled slot
+            step("decode the frames filled and a five-frame row")
+            val v1_row = generic_need_frames_v1(["c", "3", "12", "call", generic_need_frames_v1(["c1:x"])])
+            expect(slot_refusal(generic_need_frames_v1(["filled", v1_row]))).to_equal("unsupported open-needs schema 'filled'")
+
+        it "refuses a bare v1 absent slot for lacking a schema and state":
+            # @capture(exec): the error text for the single frame absent
+            step("decode the data 6:absent")
+            # The one-frame v1 slot has fewer than two frames, so this rule fires before the schema rule.
+            expect(slot_refusal("6:absent")).to_equal("open-needs slot has no schema and state")
+
+        it "refuses a schema that is not v2":
+            # @capture(exec): the error text for the schema generic-open-needs/v1
+            step("decode the frames generic-open-needs/v1 and absent")
+            expect(slot_refusal(generic_need_frames_v1(["generic-open-needs/v1", "absent"]))).to_equal("unsupported open-needs schema 'generic-open-needs/v1'")
+
+        it "refuses a row with seven frames":
+            # @capture(exec): the error text for a row blob of seven frames
+            step("decode a row from which the key list was dropped")
+            val seven = generic_need_frames_v1(["c", "pkg", "pkg.Vec", "3", "12", "call", "safe"])
+            expect(slot_refusal(slot_wire([seven]))).to_equal("need row does not hold eight frames")
+
+        it "refuses a row with nine frames":
+            # @capture(exec): the error text for a row blob of nine frames
+            step("decode a row with one frame after the key list")
+            val nine = generic_need_frames_v1(["c", "pkg", "pkg.Vec", "3", "12", "call", "safe", generic_need_frames_v1(["c1:x"]), "extra"])
+            expect(slot_refusal(slot_wire([nine]))).to_equal("need row does not hold eight frames")
+
+        it "refuses a row with an unknown admission frame":
+            # @capture(exec): the error text for a row whose admission frame is root
+            step("decode a row whose admission is root")
+            expect(slot_refusal(slot_wire([blob("c", "pkg", "pkg.Vec", "3", "12", "call", "root", ["c1:x"])]))).to_equal("unknown need admission 'root'")
+
+        it "refuses a row with a malformed argument key":
+            # @capture(exec): the error text for a row holding the key c9:i64
+            step("decode a row whose key is c9:i64")
+            expect(slot_refusal(slot_wire([blob("c", "pkg", "pkg.Vec", "3", "12", "call", "safe", ["c9:i64"])]))).to_equal("argument key is not a type key")
+
+        it "refuses a row with no callee module":
+            # @capture(exec): the error text for a row whose module frame is empty
+            step("decode a row with an empty module frame")
+            expect(slot_refusal(slot_wire([blob("c", "", "pkg.Vec", "3", "12", "call", "safe", ["c1:x"])]))).to_equal("need names no callee module")
+
+    context "Ownership of a callee symbol by its module":
+        # A symbol is `<module>.<Name>` with a plain declaration name; every refusal says the same text.
+        it "lets a module own a symbol declared directly in it":
+            # @capture(exec): the owner-check verdict and symbol for module pkg and symbol pkg.Vec
+            step("check module pkg against symbol pkg.Vec")
+            expect(generic_need_symbol_owner_check_v1("pkg", "pkg.Vec").unwrap()).to_equal("pkg.Vec")
+
+        it "lets a nested module own its own symbol":
+            # @capture(exec): the owner-check verdict for module pkg.sub and symbol pkg.sub.Vec
+            step("check module pkg.sub against symbol pkg.sub.Vec")
+            expect(generic_need_symbol_owner_check_v1("pkg.sub", "pkg.sub.Vec").unwrap()).to_equal("pkg.sub.Vec")
+
+        it "does not let an ancestor module own a symbol of its nested module":
+            # @capture(exec): the owner-check error text for module pkg and symbol pkg.sub.Vec
+            step("check module pkg against symbol pkg.sub.Vec")
+            expect(generic_need_symbol_owner_check_v1("pkg", "pkg.sub.Vec").unwrap_err()).to_equal("module does not own the symbol")
+
+        it "does not let a text prefix of the module name own the symbol":
+            # @capture(exec): the owner-check error text for module pk and symbol pkg.Vec
+            step("check module pk against symbol pkg.Vec")
+            expect(generic_need_symbol_owner_check_v1("pk", "pkg.Vec").unwrap_err()).to_equal("module does not own the symbol")
+
+        it "does not let an unrelated module own the symbol":
+            # @capture(exec): the owner-check error text for module lib and symbol pkg.Vec
+            step("check module lib against symbol pkg.Vec")
+            expect(generic_need_symbol_owner_check_v1("lib", "pkg.Vec").unwrap_err()).to_equal("module does not own the symbol")
+
+        it "does not let the empty module own anything":
+            # @capture(exec): the owner-check error text for an empty module and symbol .Vec
+            step("check an empty module against symbol .Vec")
+            expect(generic_need_symbol_owner_check_v1("", ".Vec").unwrap_err()).to_equal("module does not own the symbol")
+
+        it "lets a non-ASCII module own its symbol":
+            # @capture(exec): the owner-check verdict for module 箱 and symbol 箱.Item
+            step("check module 箱 against symbol 箱.Item")
+            expect(generic_need_symbol_owner_check_v1("箱", "箱.Item").unwrap()).to_equal("箱.Item")
+
+        it "refuses a dotted declaration name under the plain module (stated limitation)":
+            # @capture(exec): the owner-check error text for module pkg and the dotted name pkg.Box.Inner
+            step("check module pkg against symbol pkg.Box.Inner")
+            # A template entry does not record its module, so Box.Inner cannot be told from a nested module.
+            expect(generic_need_symbol_owner_check_v1("pkg", "pkg.Box.Inner").unwrap_err()).to_equal("module does not own the symbol")
+
+        it "refuses a row whose module does not own its symbol in the row check, canonical order and slot encoding":
+            # @capture(exec): the three error texts for a row naming module lib and symbol pkg.Vec
+            step("pass the row with module lib and symbol pkg.Vec to each entry point")
+            val row = need_named("lib", "pkg.Vec")
+            val text_of_refusal = "need callee module does not own the callee symbol"
+            expect(generic_open_need_check_v1(row).unwrap_err()).to_equal(text_of_refusal)
+            expect(generic_open_needs_canonical_v1([row]).unwrap_err()).to_equal(text_of_refusal)
+            expect(generic_open_needs_slot_encode_v1(GenericOpenNeedsSlotV1.Filled(rows: [row])).unwrap_err()).to_equal(text_of_refusal)
+
+        it "refuses a hand-sealed slot whose row names a module that does not own its symbol":
+            # @capture(exec): the decoder error text for a slot row with module lib and symbol pkg.Vec
+            step("decode a schema v2 slot whose only row has module lib and symbol pkg.Vec")
+            expect(slot_refusal(slot_wire([blob("c", "lib", "pkg.Vec", "3", "12", "call", "safe", ["c1:x"])]))).to_equal("need callee module does not own the callee symbol")

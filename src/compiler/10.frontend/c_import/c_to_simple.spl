@@ -1,0 +1,120 @@
+# C to Simple Conversion
+#
+# Converts parsed CStruct definitions from the c_parser library into
+# Simple struct AST-compatible representations with @repr(C) @preserve_order.
+
+use common.c_parser.c_types.{CStruct, CField, CTypedef}
+use common.c_parser.c_name_match.{c_find_matching_struct}
+
+fn convert_c_structs(c_structs: [CStruct], matches: [CImportMatch], strict_default: bool, typedefs: [CTypedef]) -> CImportResult:
+    var imported_structs: [CImportedStruct] = []
+    var errors: [text] = []
+
+    var aliases: {text: text} = {}
+    for td in typedefs:
+        aliases[td.name] = td.target_type
+
+    if matches.len() == 0:
+        for cs in c_structs:
+            match convert_single_struct(cs, aliases, cs.name):
+                case Ok(converted): imported_structs.push(converted)
+                case Err(problem): errors.push(problem)
+    else:
+        for m in matches:
+            val found = find_c_struct_by_match(c_structs, m, strict_default)
+            if val Some(selected) = found:
+                val name = if m.simple_name != "": m.simple_name else: selected.name
+                match convert_single_struct(selected, aliases, name):
+                    case Ok(converted): imported_structs.push(converted)
+                    case Err(problem): errors.push(problem)
+            else:
+                val target = if m.c_name != "": m.c_name else: m.simple_name
+                errors.push("no matching C struct found for: " + target)
+
+    CImportResult(structs: imported_structs, extern_fns: [], errors: errors)
+
+fn convert_single_struct(cs: CStruct, aliases: {text: text}, name: text) -> Result<CImportedStruct, text>:
+    var fields: [CImportedField] = []
+    for cf in cs.fields:
+        # Typed rebind so the seed's field-index resolver sees a concrete struct
+        val cfield: CField = cf
+        var base = cfield.c_type
+        var visited: [text] = []
+        while not cfield.is_pointer and aliases.contains_key(base):
+            if visited.contains(base):
+                return Err("cyclic typedef for {cs.name}.{cfield.name}: {base}")
+            visited.push(base)
+            base = aliases[base]
+        val element_type = c_type_to_simple(base, cfield.is_pointer or base.ends_with("*"))
+        if element_type == "":
+            return Err("unsupported C field type for {cs.name}.{cfield.name}: {base}")
+        val simple_type = if cfield.array_size > 0: "[{element_type}; {cfield.array_size}]" else: element_type
+        fields.push(CImportedField(
+            name: cfield.name,
+            simple_type: simple_type,
+            aka_name: "",
+            bit_width: cfield.bit_width
+        ))
+    val kind = if cs.is_union: "union" else: "C"
+    Ok(CImportedStruct(name: name, fields: fields, is_union: cs.is_union, layout_kind: kind))
+
+fn c_type_to_simple(c_type: text, is_pointer: bool) -> text:
+    if is_pointer:
+        return "ptr"
+    if c_type == "int" or c_type == "signed int" or c_type == "signed":
+        return "i32"
+    if c_type == "unsigned int" or c_type == "unsigned":
+        return "u32"
+    if c_type == "char" or c_type == "signed char":
+        return "i8"
+    if c_type == "unsigned char":
+        return "u8"
+    if c_type == "short" or c_type == "short int" or c_type == "signed short":
+        return "i16"
+    if c_type == "unsigned short":
+        return "u16"
+    # C long and long double need a target ABI. No target is available here.
+    if c_type == "long long" or c_type == "long long int":
+        return "i64"
+    if c_type == "unsigned long long":
+        return "u64"
+    if c_type == "float":
+        return "f32"
+    if c_type == "double":
+        return "f64"
+    if c_type == "bool" or c_type == "_Bool":
+        return "bool"
+    if c_type == "uint8_t":
+        return "u8"
+    if c_type == "uint16_t":
+        return "u16"
+    if c_type == "uint32_t":
+        return "u32"
+    if c_type == "uint64_t":
+        return "u64"
+    if c_type == "int8_t":
+        return "i8"
+    if c_type == "int16_t":
+        return "i16"
+    if c_type == "int32_t":
+        return "i32"
+    if c_type == "int64_t":
+        return "i64"
+    if c_type == "size_t" or c_type == "uintptr_t":
+        return "usize"
+    if c_type == "ssize_t" or c_type == "intptr_t" or c_type == "ptrdiff_t":
+        return "isize"
+    ""
+
+fn find_c_struct_by_match(c_structs: [CStruct], m: CImportMatch, strict_default: bool) -> CStruct?:
+    val strict = m.strict or strict_default
+    val target = if m.c_name != "": m.c_name else: m.simple_name
+    var names: [text] = []
+    for cs in c_structs:
+        names.push(cs.name)
+    val matched_name = c_find_matching_struct(target, names, strict)
+    if matched_name != "":
+        for cs in c_structs:
+            if cs.name == matched_name:
+                return cs
+    None

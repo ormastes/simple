@@ -1,0 +1,77 @@
+"""Bounded interpreter device state. Addresses are keys, never native pointers."""
+
+use std.nogc_sync_mut.runtime.thread_local.{thread_local_i64_new, thread_local_i64_get, thread_local_i64_set, rt_thread_local_free}
+use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
+
+class HostedVolatileDevice:
+    mask: i64
+    capacity: i64
+    # Zero is unclaimed, -1 reserves initialization, positive values publish
+    # the creator's thread-local slot.
+    claim: AtomicI64
+    generation: i64
+    values: Dict<i64, i64>
+
+    static fn create(mask: i64, capacity: i64) -> HostedVolatileDevice:
+        HostedVolatileDevice(mask: mask, capacity: capacity, claim: atomic_i64_new(0),
+            generation: 0, values: {})
+
+    fn admitted() -> bool:
+        self.claim.load(MemoryOrdering.SeqCst) > 0
+
+    fn owned() -> bool:
+        val token = self.claim.load(MemoryOrdering.SeqCst)
+        if token <= 0:
+            return false
+        thread_local_i64_get(token) == token
+
+    me admit() -> bool:
+        if not self.claim.compare_exchange(0, -1, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+            return false
+        val slot = thread_local_i64_new()
+        if slot <= 0:
+            self.claim.store(0, MemoryOrdering.SeqCst)
+            return false
+        thread_local_i64_set(slot, slot)
+        if thread_local_i64_get(slot) != slot:
+            rt_thread_local_free(slot)
+            self.claim.store(0, MemoryOrdering.SeqCst)
+            return false
+        self.generation = 1
+        self.claim.store(slot, MemoryOrdering.SeqCst)
+        true
+
+    me reset() -> bool:
+        if not self.owned():
+            return false
+        self.values = {}
+        self.generation = self.generation + 1
+        true
+
+    me register(addr: i64, initial_value: i64) -> bool:
+        if not self.owned() or addr <= 0 or self.values.has(addr) or self.values.len() >= self.capacity:
+            return false
+        self.values[addr] = initial_value & self.mask
+        self.generation = self.generation + 1
+        true
+
+    me unregister(addr: i64) -> bool:
+        if not self.owned() or not self.values.has(addr):
+            return false
+        self.values.delete(addr)
+        self.generation = self.generation + 1
+        true
+
+    fn try_read(addr: i64) -> i64:
+        if not self.owned():
+            return -1
+        self.values.get(addr) ?? -1
+
+    me write(addr: i64, value: i64) -> bool:
+        if not self.owned() or not self.values.has(addr):
+            return false
+        self.values[addr] = value & self.mask
+        self.generation = self.generation + 1
+        true
+
+export HostedVolatileDevice

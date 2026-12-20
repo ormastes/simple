@@ -1,0 +1,182 @@
+"""
+## Purpose and audience
+
+Unit specification for the HIR-level SoSIX/HAL host-access checker, native
+symbol dump parser, and fingerprint ratchet helpers.
+"""
+# @manual_section: host access hir check and ratchet unit tests
+# @req: REQ-HOST-ACCESS-001
+# @req: REQ-HOST-ACCESS-002
+# @req: REQ-HOST-ACCESS-009
+
+use std.spec.*
+use compiler.common.host_access.policy.{default_host_access_policy}
+use compiler.common.attributes.{function_attr_absent_shared_v1}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{
+    HirModule, HirImport, HirImportItem, SymbolId, SymbolTable,
+    HirType, HirTypeKind
+}
+use compiler.hir.hir_definitions.{HirFunction, HirBlock, HirExpr, HirExprKind}
+use compiler.semantics.lint.host_access.hir_check.{
+    HostAccessHirFinding,
+    run_hir_host_access_check_with_policy
+}
+use compiler.tools.verify.host_access.analytic.{
+    parse_native_symbol_dump,
+    inspect_native_imports,
+    compute_site_fingerprints_for_source,
+    compare_host_access_fingerprints
+}
+
+fn _spec_span() -> Span:
+    Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
+
+fn _spec_fn(id: i64, name: text, is_extern: bool) -> HirFunction:
+    val span = _spec_span()
+    val unit_ty = HirType(kind: HirTypeKind.Unit, span: span)
+    val empty_expr = HirExpr(
+        kind: HirExprKind.UnitLit,
+        has_type_: false,
+        type_: unit_ty,
+        span: span,
+        is_uninit_marker: false
+    )
+    val body = HirBlock(
+        stmts: [],
+        has: false,
+        value: empty_expr,
+        span: span,
+        unsafe_caps: []
+    )
+    HirFunction(
+        symbol: SymbolId.new(id),
+        name: name,
+        type_params: [],
+        params: [],
+        return_type: unit_ty,
+        body: body,
+        effects: [],
+        visibility: Visibility.Public,
+        is_async: false,
+        is_static: false,
+        is_public: true,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: is_extern,
+        func_attr: function_attr_absent_shared_v1(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: span,
+        is_gpu_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_generic_template: false
+    )
+
+fn _spec_module(path: text, fns: [HirFunction], imports: [HirImport]) -> HirModule:
+    var fn_map: Dict<SymbolId, HirFunction> = {}
+    for f in fns:
+        fn_map[f.symbol] = f
+    HirModule(
+        name: path,
+        path: path,
+        imports: imports,
+        exports: [],
+        domain_blocks: [],
+        symbols: SymbolTable.new(),
+        functions: fn_map,
+        gpu_function_targets: {},
+        gpu_function_backend_orders: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: []
+    )
+
+describe "Host-access HIR checker and analytic ratchet":
+    context "when checking lowered HirModule declarations and imports":
+        it "allows pure local functions without findings":
+            # @req REQ-HOST-ACCESS-001
+            val mod = _spec_module("src/app/cfg/loader.spl", [_spec_fn(1, "rt_example", false)], [])
+            val findings = run_hir_host_access_check_with_policy(mod, default_host_access_policy())
+            expect(findings.len()).to_equal(0)
+
+        it "rejects unauthorized extern rt_file_open with HOST-ACCESS-001":
+            # @req REQ-HOST-ACCESS-001
+            val mod = _spec_module("src/app/cfg/loader.spl", [_spec_fn(1, "rt_file_open", true)], [])
+            val findings = run_hir_host_access_check_with_policy(mod, default_host_access_policy())
+            expect(findings.len()).to_equal(1)
+            expect(findings[0].code).to_equal("HOST-ACCESS-001")
+            expect(findings[0].symbol).to_equal("rt_file_open")
+
+        it "catches aliased raw import rt_file_open as opener via HirImportItem.name":
+            # @req REQ-HOST-ACCESS-001
+            val imp = HirImport(
+                module_path: "std.nogc_async_mut.sffi.fs",
+                items: [HirImportItem(name: "rt_file_open", alias: Some("opener"), resolved: None)],
+                is_lazy: false,
+                span: _spec_span()
+            )
+            val mod = _spec_module("src/app/cfg/loader.spl", [], [imp])
+            val findings = run_hir_host_access_check_with_policy(mod, default_host_access_policy())
+            expect(findings.len()).to_equal(1)
+            expect(findings[0].code).to_equal("HOST-ACCESS-001")
+            expect(findings[0].symbol).to_equal("rt_file_open")
+
+        it "approves extern rt_file_open inside sanctioned SoSIX provider":
+            # @req REQ-HOST-ACCESS-001
+            val mod = _spec_module("src/lib/nogc_async_mut/sosix/posix.spl", [_spec_fn(1, "rt_file_open", true)], [])
+            val findings = run_hir_host_access_check_with_policy(mod, default_host_access_policy())
+            expect(findings.len()).to_equal(0)
+
+        it "rejects unauthorized HAL extern rt_mmio_read_u32 with HOST-ACCESS-002":
+            # @req REQ-HOST-ACCESS-002
+            val mod = _spec_module("src/app/hal_bad.spl", [_spec_fn(1, "rt_mmio_read_u32", true)], [])
+            val findings = run_hir_host_access_check_with_policy(mod, default_host_access_policy())
+            expect(findings.len()).to_equal(1)
+            expect(findings[0].code).to_equal("HOST-ACCESS-002")
+            expect(findings[0].symbol).to_equal("rt_mmio_read_u32")
+
+    context "when parsing native symbol dumps and ratcheting fingerprints":
+        it "parses ELF, PE, and Mach-O symbol dumps into NativeImportRecord rows":
+            # @req REQ-HOST-ACCESS-009
+            val policy = default_host_access_policy()
+            val elf_recs = parse_native_symbol_dump("elf", "x86_64-linux-gnu", "src/app/elf.spl", "                 U open\n0000000000000000 U mmap@GLIBC_2.2.5\n")
+            expect(elf_recs.len()).to_equal(2)
+            expect(elf_recs[0].raw_symbol).to_equal("open")
+            expect(elf_recs[1].raw_symbol).to_equal("mmap@GLIBC_2.2.5")
+
+            val pe_recs = parse_native_symbol_dump("pe", "windows-msvc", "src/app/win.spl", "  1a0  0  __imp_CreateFileW\n")
+            expect(pe_recs.len()).to_equal(1)
+            expect(pe_recs[0].raw_symbol).to_equal("__imp_CreateFileW")
+
+            val macho_recs = parse_native_symbol_dump("macho", "aarch64-apple-darwin", "src/app/mac.spl", "U _open\n")
+            expect(macho_recs.len()).to_equal(1)
+            val inspected = inspect_native_imports(macho_recs, policy, "aarch64-apple-darwin", "runtime", "2026-12-02")
+            expect(inspected.policy_compliance).to_equal("NonCompliant")
+            expect(inspected.normalized_symbols).to_contain("open")
+
+        it "rejects net-zero fingerprint swaps and computes sorted unique source fingerprints":
+            # @req REQ-HOST-ACCESS-009
+            val policy = default_host_access_policy()
+            val src = "extern fn rt_file_open(p: text, m: i32) -> i32\nfn run():\n    rt_file_open(\"x\", 0)\n"
+            val fps = compute_site_fingerprints_for_source(src, "src/app/a.spl", policy)
+            expect(fps.len()).to_be_greater_than(0)
+
+            val diff = compare_host_access_fingerprints(["fp_a", "fp_b"], ["fp_b", "fp_c"])
+            expect(diff.passed).to_equal(false)
+            expect(diff.added).to_contain("fp_c")
+            expect(diff.removed).to_contain("fp_a")

@@ -1,0 +1,739 @@
+# Browser JS Event Loop, Transformed Hit-Testing, Shadow Event Dispatch,
+# IME Composition & Live Repo-Family Proofs (`REQ-SBVP-015`).
+
+use app.browser.browser_types.{BrowserFlag}
+use std.common.crypto.sha256.{sha256_text}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.engine.js_error.{JsError, JsLogger}
+use std.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+pub val JS_EVENT_LOOP_PROOF_SCHEMA: text = "simple.browser-js-eventloop-input-proof/v1"
+
+# =========================================================================
+# 1. BrowserEventLoopScheduler & Async Causal Ordering Verifier
+# =========================================================================
+
+pub enum EventLoopPhase:
+    Task
+    MicrotaskCheckpoint
+    MutationObserverBatch
+    AnimationFrameBatch
+    PaintCommit
+
+pub fn event_loop_phase_label(phase: EventLoopPhase) -> text:
+    match phase:
+        EventLoopPhase.Task: "Task"
+        EventLoopPhase.MicrotaskCheckpoint: "MicrotaskCheckpoint"
+        EventLoopPhase.MutationObserverBatch: "MutationObserverBatch"
+        EventLoopPhase.AnimationFrameBatch: "AnimationFrameBatch"
+        EventLoopPhase.PaintCommit: "PaintCommit"
+
+@allow(primitive_api)  # Macrotask queue entry stamped with navigation epoch and due time
+pub struct ScheduledTask:
+    task_id: text
+    nav_epoch: i64
+    due_ms: i64
+
+@allow(primitive_api)  # Microtask FIFO entry with optional nested spawns or runaway flag
+pub struct ScheduledMicrotask:
+    microtask_id: text
+    nav_epoch: i64
+    nested_ids: [text]
+    requeue_self: bool
+
+@allow(primitive_api)  # MutationObserver batch record stamped with navigation epoch
+pub struct ScheduledMutation:
+    mutation_id: text
+    nav_epoch: i64
+
+@allow(primitive_api)  # requestAnimationFrame callback entry stamped with navigation epoch
+pub struct ScheduledRaf:
+    raf_id: text
+    nav_epoch: i64
+
+@allow(primitive_api)  # Single frame step summary across the 5 deterministic event-loop phases
+pub struct SchedulerStepResult:
+    status: text
+    nav_epoch: i64
+    executed_tasks: i64
+    executed_microtasks: i64
+    executed_mutations: i64
+    executed_rafs: i64
+    paint_committed: bool
+    dropped_stale_count: i64
+    trace: [text]
+    phase_trace: [text]
+
+@allow(primitive_api)  # Deterministic browser event-loop scheduler with epoch fencing and starvation cap
+pub class BrowserEventLoopScheduler:
+    nav_epoch: i64
+    max_microtasks: i64
+    now_ms: i64
+    tasks: [ScheduledTask]
+    microtasks: [ScheduledMicrotask]
+    mutations: [ScheduledMutation]
+    raf_callbacks: [ScheduledRaf]
+    paint_pending: bool
+    dropped_stale_count: i64
+    trace: [text]
+    phase_trace: [text]
+
+    @allow(primitive_api)  # Construct scheduler with initial navigation epoch and microtask cap
+    static fn new(initial_epoch: i64 = 1, max_microtasks: i64 = 128) -> BrowserEventLoopScheduler:
+        val safe_cap = if max_microtasks > 0: max_microtasks else: 128
+        BrowserEventLoopScheduler(nav_epoch: initial_epoch, max_microtasks: safe_cap, now_ms: 0, tasks: [], microtasks: [], mutations: [], raf_callbacks: [], paint_pending: false, dropped_stale_count: 0, trace: [], phase_trace: [])
+
+    @allow(primitive_api)  # Enqueue macrotask at current navigation epoch
+    me enqueue_task(task_id: text, delay_ms: i64 = 0):
+        val safe_delay = if delay_ms > 0: delay_ms else: 0
+        self.tasks.push(ScheduledTask(task_id: task_id, nav_epoch: self.nav_epoch, due_ms: self.now_ms + safe_delay))
+
+    @allow(primitive_api)  # Enqueue macrotask stamped with an explicit epoch for cancellation tests
+    me enqueue_task_at_epoch(task_id: text, delay_ms: i64, epoch: i64):
+        val safe_delay = if delay_ms > 0: delay_ms else: 0
+        self.tasks.push(ScheduledTask(task_id: task_id, nav_epoch: epoch, due_ms: self.now_ms + safe_delay))
+
+    me enqueue_microtask(microtask_id: text):
+        self.microtasks.push(ScheduledMicrotask(microtask_id: microtask_id, nav_epoch: self.nav_epoch, nested_ids: [], requeue_self: false))
+
+    me enqueue_microtask_with_nested(microtask_id: text, nested_ids: [text]):
+        self.microtasks.push(ScheduledMicrotask(microtask_id: microtask_id, nav_epoch: self.nav_epoch, nested_ids: nested_ids, requeue_self: false))
+
+    me enqueue_runaway_microtask(microtask_id: text):
+        self.microtasks.push(ScheduledMicrotask(microtask_id: microtask_id, nav_epoch: self.nav_epoch, nested_ids: [], requeue_self: true))
+
+    me enqueue_mutation(mutation_id: text):
+        self.mutations.push(ScheduledMutation(mutation_id: mutation_id, nav_epoch: self.nav_epoch))
+
+    me enqueue_raf(raf_id: text):
+        self.raf_callbacks.push(ScheduledRaf(raf_id: raf_id, nav_epoch: self.nav_epoch))
+
+    @allow(primitive_api)  # Enqueue rAF callback stamped with an explicit epoch for cancellation tests
+    me enqueue_raf_at_epoch(raf_id: text, epoch: i64):
+        self.raf_callbacks.push(ScheduledRaf(raf_id: raf_id, nav_epoch: epoch))
+
+    me request_paint():
+        self.paint_pending = true
+
+    @allow(primitive_api)  # Advance navigation epoch and purge all superseded tasks, microtasks, mutations, and rAFs
+    me abort_or_navigate(new_epoch: i64) -> i64:
+        self.nav_epoch = new_epoch
+        var dropped: i64 = 0
+        var kept_tasks: [ScheduledTask] = []
+        for item in self.tasks:
+            if item.nav_epoch == new_epoch: kept_tasks.push(item)
+            else: dropped = dropped + 1
+        self.tasks = kept_tasks
+        var kept_micros: [ScheduledMicrotask] = []
+        for item in self.microtasks:
+            if item.nav_epoch == new_epoch: kept_micros.push(item)
+            else: dropped = dropped + 1
+        self.microtasks = kept_micros
+        var kept_muts: [ScheduledMutation] = []
+        for item in self.mutations:
+            if item.nav_epoch == new_epoch: kept_muts.push(item)
+            else: dropped = dropped + 1
+        self.mutations = kept_muts
+        var kept_rafs: [ScheduledRaf] = []
+        for item in self.raf_callbacks:
+            if item.nav_epoch == new_epoch: kept_rafs.push(item)
+            else: dropped = dropped + 1
+        self.raf_callbacks = kept_rafs
+
+        self.paint_pending = false
+        self.dropped_stale_count = self.dropped_stale_count + dropped
+        dropped
+
+    @allow(primitive_api)  # Execute one deterministic frame: Task -> Microtask -> MutationObserver -> rAF -> Paint
+    me step_frame(advance_ms: i64 = 0) -> SchedulerStepResult:
+        if advance_ms > 0:
+            self.now_ms = self.now_ms + advance_ms
+        var exec_tasks: i64 = 0
+        var exec_micros: i64 = 0
+        var exec_muts: i64 = 0
+        var exec_rafs: i64 = 0
+
+        # 1. Task phase: pick first due task at current nav_epoch; purge stale tasks.
+        var picked_idx: i64 = -1
+        var kept_tasks: [ScheduledTask] = []
+        for t in self.tasks:
+            if t.nav_epoch != self.nav_epoch:
+                self.dropped_stale_count = self.dropped_stale_count + 1
+                continue
+            if picked_idx < 0 and t.due_ms <= self.now_ms:
+                picked_idx = kept_tasks.len()
+            kept_tasks.push(t)
+        if picked_idx >= 0:
+            val ran_task = kept_tasks[picked_idx]
+            var next_tasks: [ScheduledTask] = []
+            var idx: i64 = 0
+            while idx < kept_tasks.len():
+                if idx != picked_idx: next_tasks.push(kept_tasks[idx])
+                idx = idx + 1
+            self.tasks = next_tasks
+            self.trace.push(ran_task.task_id)
+            self.phase_trace.push("Task:{ran_task.task_id}")
+            exec_tasks = 1
+        else:
+            self.tasks = kept_tasks
+
+        # 2. MicrotaskCheckpoint: strict FIFO drain including nested microtasks, bounded by max_microtasks.
+        var m_cursor: i64 = 0
+        while m_cursor < self.microtasks.len():
+            val m = self.microtasks[m_cursor]
+            m_cursor = m_cursor + 1
+            if m.nav_epoch != self.nav_epoch:
+                self.dropped_stale_count = self.dropped_stale_count + 1
+                continue
+            exec_micros = exec_micros + 1
+            if exec_micros > self.max_microtasks:
+                var remaining: [ScheduledMicrotask] = []
+                while m_cursor < self.microtasks.len():
+                    remaining.push(self.microtasks[m_cursor])
+                    m_cursor = m_cursor + 1
+                self.microtasks = remaining
+                self.phase_trace.push("MicrotaskCheckpoint:HANG_MICROTASK_STARVATION")
+                return SchedulerStepResult(status: "HANG_MICROTASK_STARVATION", nav_epoch: self.nav_epoch, executed_tasks: exec_tasks, executed_microtasks: exec_micros, executed_mutations: 0, executed_rafs: 0, paint_committed: false, dropped_stale_count: self.dropped_stale_count, trace: self.trace, phase_trace: self.phase_trace)
+            self.trace.push(m.microtask_id)
+            self.phase_trace.push("MicrotaskCheckpoint:{m.microtask_id}")
+            for nested in m.nested_ids:
+                self.microtasks.push(ScheduledMicrotask(microtask_id: nested, nav_epoch: self.nav_epoch, nested_ids: [], requeue_self: false))
+            if m.requeue_self:
+                self.microtasks.push(m)
+        self.microtasks = []
+
+        # 3. MutationObserverBatch
+        val muts = self.mutations
+        self.mutations = []
+        for mo in muts:
+            if mo.nav_epoch != self.nav_epoch:
+                self.dropped_stale_count = self.dropped_stale_count + 1
+                continue
+            self.trace.push(mo.mutation_id)
+            self.phase_trace.push("MutationObserverBatch:{mo.mutation_id}")
+            exec_muts = exec_muts + 1
+
+        # 4. AnimationFrameBatch (snapshot length so rAF scheduled during rAF waits for next frame)
+        val raf_count = self.raf_callbacks.len()
+        var next_rafs: [ScheduledRaf] = []
+        var r_idx: i64 = 0
+        while r_idx < self.raf_callbacks.len():
+            val raf = self.raf_callbacks[r_idx]
+            if r_idx < raf_count:
+                if raf.nav_epoch != self.nav_epoch:
+                    self.dropped_stale_count = self.dropped_stale_count + 1
+                else:
+                    self.trace.push(raf.raf_id)
+                    self.phase_trace.push("AnimationFrameBatch:{raf.raf_id}")
+                    exec_rafs = exec_rafs + 1
+            else:
+                next_rafs.push(raf)
+            r_idx = r_idx + 1
+        self.raf_callbacks = next_rafs
+
+        # 5. PaintCommit
+        var painted = false
+        if self.paint_pending or exec_tasks > 0 or exec_micros > 0 or exec_muts > 0 or exec_rafs > 0:
+            self.trace.push("paint")
+            self.phase_trace.push("PaintCommit:paint")
+            painted = true
+            self.paint_pending = false
+
+        SchedulerStepResult(status: "PASS", nav_epoch: self.nav_epoch, executed_tasks: exec_tasks, executed_microtasks: exec_micros, executed_mutations: exec_muts, executed_rafs: exec_rafs, paint_committed: painted, dropped_stale_count: self.dropped_stale_count, trace: self.trace, phase_trace: self.phase_trace)
+
+    @allow(primitive_api)  # Drain frames until queues are idle or starvation cap trips
+    me run_until_idle(max_frames: i64 = 64) -> SchedulerStepResult:
+        var frames: i64 = 1
+        var last = self.step_frame(0)
+        if last.status != "PASS":
+            return last
+        while frames < max_frames:
+            val has_more = self.tasks.len() > 0 or self.microtasks.len() > 0 or self.mutations.len() > 0 or self.raf_callbacks.len() > 0 or self.paint_pending
+            if not has_more:
+                break
+            last = self.step_frame(0)
+            if last.status != "PASS":
+                return last
+            frames = frames + 1
+        last
+
+@allow(primitive_api)  # Causal happens-before trace verification verdict
+pub struct OrderingVerdict:
+    ok: bool
+    status: text
+    checked_edges: i64
+    failed_edges: [text]
+    detail: text
+
+fn _first_index_in_trace(trace: [text], target: text) -> i64:
+    var i: i64 = 0
+    while i < trace.len():
+        if trace[i] == target:
+            return i
+        i = i + 1
+    -1
+
+pub fn verify_async_race_constraints(trace: [text], required_edges: [(text, text)]) -> OrderingVerdict:
+    """Verify causal happens-before edges `(before, after)` on trace without wall-clock comparisons."""
+    var failures: [text] = []
+    for edge in required_edges:
+        val before = edge.0
+        val after = edge.1
+        val ib = _first_index_in_trace(trace, before)
+        val ia = _first_index_in_trace(trace, after)
+        if ib < 0:
+            failures.push("missing_before:{before}")
+        elif ia < 0:
+            failures.push("missing_after:{after}")
+        elif ib >= ia:
+            failures.push("order_violation:{before}({ib})>={after}({ia})")
+    val ok = failures.len() == 0
+    val status = if ok: "PASS" else: "FAIL_ORDERING_VIOLATION"
+    val detail = if ok: "verified {required_edges.len()} causal edges" else: failures.join("; ")
+    OrderingVerdict(ok: ok, status: status, checked_edges: required_edges.len(), failed_edges: failures, detail: detail)
+
+# =========================================================================
+# 2. Transformed Hit-Testing, Shadow Event Dispatch & IME Composition
+# =========================================================================
+
+@allow(primitive_api)  # Physical pointer input + DPI/zoom/scroll/pointer-capture routing context
+pub struct HitTestTransformContext:
+    physical_x: i64
+    physical_y: i64
+    dpi_milli: i64
+    zoom_milli: i64
+    scroll_x: i64
+    scroll_y: i64
+    pointer_capture_id: text
+
+@allow(primitive_api)  # Composited/layout hit-test layer geometry, clip, z-index & paint order
+pub struct HitTestLayerNode:
+    node_id: text
+    rect_x: i64
+    rect_y: i64
+    rect_w: i64
+    rect_h: i64
+    translate_x: i64
+    translate_y: i64
+    has_clip: BrowserFlag
+    clip_x: i64
+    clip_y: i64
+    clip_w: i64
+    clip_h: i64
+    z_index: i64
+    paint_order: i64
+    pointer_events_none: BrowserFlag
+
+@allow(primitive_api)  # Result of transformed pointer hit-test
+pub struct HitTestResult:
+    hit: bool
+    target_id: text
+    doc_x: i64
+    doc_y: i64
+    used_pointer_capture: bool
+    skipped_pointer_events_none: i64
+    clipped_out_count: i64
+
+fn _point_in_rect(px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool:
+    if rw <= 0 or rh <= 0:
+        return false
+    px >= rx and px < rx + rw and py >= ry and py < ry + rh
+
+pub fn route_transformed_hit_test(ctx: HitTestTransformContext, layers: [HitTestLayerNode]) -> HitTestResult:
+    """Convert physical coords via `(dpi_milli, zoom_milli, scroll_x, scroll_y)`, apply translation/clip, skip `pointer-events: none`, and pick frontmost `(z_index, paint_order)` or active `pointer_capture_id`."""
+    if ctx.dpi_milli <= 0 or ctx.zoom_milli <= 0:
+        return HitTestResult(hit: false, target_id: "", doc_x: 0, doc_y: 0, used_pointer_capture: false, skipped_pointer_events_none: 0, clipped_out_count: 0)
+    val scale_den = ctx.dpi_milli * ctx.zoom_milli
+    val doc_x = ((ctx.physical_x * 1000000) / scale_den) + ctx.scroll_x
+    val doc_y = ((ctx.physical_y * 1000000) / scale_den) + ctx.scroll_y
+
+    if ctx.pointer_capture_id != "":
+        for layer in layers:
+            if layer.node_id == ctx.pointer_capture_id and layer.pointer_events_none != BrowserFlag.On:
+                return HitTestResult(hit: true, target_id: layer.node_id, doc_x: doc_x, doc_y: doc_y, used_pointer_capture: true, skipped_pointer_events_none: 0, clipped_out_count: 0)
+
+    var best_id = ""
+    var best_z: i64 = -9223372036854775807
+    var best_paint: i64 = -9223372036854775807
+    var skipped_none: i64 = 0
+    var clipped_cnt: i64 = 0
+
+    for layer in layers:
+        if layer.pointer_events_none == BrowserFlag.On:
+            skipped_none = skipped_none + 1
+            continue
+        if not _point_in_rect(doc_x, doc_y, layer.rect_x + layer.translate_x, layer.rect_y + layer.translate_y, layer.rect_w, layer.rect_h):
+            continue
+        if layer.has_clip == BrowserFlag.On:
+            if not _point_in_rect(doc_x, doc_y, layer.clip_x, layer.clip_y, layer.clip_w, layer.clip_h):
+                clipped_cnt = clipped_cnt + 1
+                continue
+        if best_id == "" or layer.z_index > best_z or (layer.z_index == best_z and layer.paint_order > best_paint):
+            best_id = layer.node_id
+            best_z = layer.z_index
+            best_paint = layer.paint_order
+
+    HitTestResult(hit: best_id != "", target_id: best_id, doc_x: doc_x, doc_y: doc_y, used_pointer_capture: false, skipped_pointer_events_none: skipped_none, clipped_out_count: clipped_cnt)
+
+pub struct DomEventNode:
+    node_id: text
+    is_shadow_boundary: BrowserFlag
+    retarget_id: text
+
+pub struct DomEventListener:
+    listener_id: text
+    node_id: text
+    event_type: text
+    use_capture: BrowserFlag
+    once: BrowserFlag
+    passive: BrowserFlag
+    action: text
+
+pub struct DomComposedEvent:
+    event_type: text
+    bubbles: BrowserFlag
+    cancelable: BrowserFlag
+    composed: BrowserFlag
+
+pub struct EventDeliveryRecord:
+    listener_id: text
+    current_target_id: text
+    observed_target_id: text
+    phase: text
+
+@allow(primitive_api)  # Capture -> Target -> Bubble dispatch trace, passive warnings & once-listener pruning
+pub struct ComposedEventDispatchResult:
+    default_prevented: bool
+    propagation_stopped: bool
+    immediate_propagation_stopped: bool
+    passive_warning_count: i64
+    warnings: [text]
+    deliveries: [EventDeliveryRecord]
+    removed_once_listener_ids: [text]
+    remaining_listeners: [DomEventListener]
+
+fn _contains_text(xs: [text], needle: text) -> bool:
+    for item in xs:
+        if item == needle:
+            return true
+    false
+
+fn _build_effective_path_and_targets(path: [DomEventNode], composed: BrowserFlag) -> ([DomEventNode], [text]):
+    val n = path.len()
+    if n == 0:
+        return ([], [])
+    var start_idx: i64 = 0
+    if composed == BrowserFlag.Off:
+        var k: i64 = n - 1
+        while k >= 0:
+            if path[k].is_shadow_boundary == BrowserFlag.On:
+                start_idx = k
+                break
+            k = k - 1
+    var eff_nodes: [DomEventNode] = []
+    var i: i64 = start_idx
+    while i < n:
+        eff_nodes.push(path[i])
+        i = i + 1
+    val m = eff_nodes.len()
+    var targets_rev: [text] = []
+    var cur_target = eff_nodes[m - 1].node_id
+    var j: i64 = m - 1
+    while j >= 0:
+        targets_rev.push(cur_target)
+        if eff_nodes[j].is_shadow_boundary == BrowserFlag.On:
+            if eff_nodes[j].retarget_id != "":
+                cur_target = eff_nodes[j].retarget_id
+            elif j > 0:
+                cur_target = eff_nodes[j - 1].node_id
+            else:
+                cur_target = eff_nodes[j].node_id
+        j = j - 1
+    var eff_targets: [text] = []
+    var r: i64 = targets_rev.len() - 1
+    while r >= 0:
+        eff_targets.push(targets_rev[r])
+        r = r - 1
+    (eff_nodes, eff_targets)
+
+pub fn dispatch_composed_event(
+    path: [DomEventNode],
+    listeners: [DomEventListener],
+    event: DomComposedEvent
+) -> ComposedEventDispatchResult:
+    """Dispatch event through Capture -> Target -> Bubble with Shadow DOM retargeting, `once`, `passive`, `stopPropagation`, and `stopImmediatePropagation`."""
+    val (eff_nodes, eff_targets) = _build_effective_path_and_targets(path, event.composed)
+    var default_prevented = false
+    var prop_stopped = false
+    var imm_stopped = false
+    var passive_warnings: i64 = 0
+    var warnings: [text] = []
+    var deliveries: [EventDeliveryRecord] = []
+    var removed_ids: [text] = []
+
+    if eff_nodes.len() == 0:
+        return ComposedEventDispatchResult(
+            default_prevented: false, propagation_stopped: false, immediate_propagation_stopped: false,
+            passive_warning_count: 0, warnings: [], deliveries: [], removed_once_listener_ids: [], remaining_listeners: listeners
+        )
+
+    var phase_indices: [i64] = []
+    var phase_names: [text] = []
+    val target_idx = eff_nodes.len() - 1
+    var ci: i64 = 0
+    while ci < target_idx:
+        phase_indices.push(ci)
+        phase_names.push("capture")
+        ci = ci + 1
+    phase_indices.push(target_idx)
+    phase_names.push("target")
+    if event.bubbles == BrowserFlag.On:
+        var bi: i64 = target_idx - 1
+        while bi >= 0:
+            phase_indices.push(bi)
+            phase_names.push("bubble")
+            bi = bi - 1
+
+    var step_k: i64 = 0
+    while step_k < phase_indices.len() and not prop_stopped:
+        val node_idx = phase_indices[step_k]
+        val phase_name = phase_names[step_k]
+        val cur_node_id = eff_nodes[node_idx].node_id
+        val obs_target = eff_targets[node_idx]
+        for l in listeners:
+            if imm_stopped:
+                break
+            if l.node_id != cur_node_id or l.event_type != event.event_type or _contains_text(removed_ids, l.listener_id):
+                continue
+            val phase_matches = if phase_name == "capture": l.use_capture == BrowserFlag.On elif phase_name == "bubble": l.use_capture == BrowserFlag.Off else: true
+            if not phase_matches:
+                continue
+            if l.once == BrowserFlag.On:
+                removed_ids.push(l.listener_id)
+            deliveries.push(EventDeliveryRecord(listener_id: l.listener_id, current_target_id: cur_node_id, observed_target_id: obs_target, phase: phase_name))
+            if l.action.contains("prevent_default"):
+                if l.passive == BrowserFlag.On:
+                    passive_warnings = passive_warnings + 1
+                    warnings.push("Ignored preventDefault() in passive listener {l.listener_id}")
+                elif event.cancelable == BrowserFlag.On:
+                    default_prevented = true
+            if l.action.contains("stop_immediate_propagation"):
+                prop_stopped = true
+                imm_stopped = true
+                break
+            if l.action.contains("stop_propagation"):
+                prop_stopped = true
+        step_k = step_k + 1
+
+    var remaining: [DomEventListener] = []
+    for l in listeners:
+        if not _contains_text(removed_ids, l.listener_id):
+            remaining.push(l)
+
+    ComposedEventDispatchResult(default_prevented: default_prevented, propagation_stopped: prop_stopped, immediate_propagation_stopped: imm_stopped, passive_warning_count: passive_warnings, warnings: warnings, deliveries: deliveries, removed_once_listener_ids: removed_ids, remaining_listeners: remaining)
+
+@allow(primitive_api)  # IME composition lifecycle suppressing Enter submits until commit
+pub class ImeCompositionSession:
+    is_composing: bool
+    preedit_text: text
+    committed_text: text
+    commit_count: i64
+    submit_count: i64
+    suppressed_enter_count: i64
+    event_log: [text]
+
+    static fn new() -> ImeCompositionSession:
+        ImeCompositionSession(is_composing: false, preedit_text: "", committed_text: "", commit_count: 0, submit_count: 0, suppressed_enter_count: 0, event_log: [])
+
+    me composition_start(initial_preedit: text = ""):
+        self.is_composing = true
+        self.preedit_text = initial_preedit
+        self.event_log.push("compositionstart")
+
+    me composition_update(preedit: text):
+        if not self.is_composing:
+            self.is_composing = true
+            self.event_log.push("compositionstart")
+        self.preedit_text = preedit
+        self.event_log.push("compositionupdate:{preedit}")
+
+    @allow(primitive_api)  # Returns true if Enter submits; false when suppressed during IME composition
+    me key_enter() -> bool:
+        if self.is_composing:
+            self.suppressed_enter_count = self.suppressed_enter_count + 1
+            self.event_log.push("keydown:Enter:suppressed")
+            return false
+        self.submit_count = self.submit_count + 1
+        self.event_log.push("submit:{self.committed_text}")
+        true
+
+    me composition_commit(final_text: text):
+        if not self.is_composing:
+            self.event_log.push("compositionend:ignored_duplicate")
+            return
+        self.committed_text = self.committed_text + final_text
+        self.preedit_text = ""
+        self.is_composing = false
+        self.commit_count = self.commit_count + 1
+        self.event_log.push("compositionend:{final_text}")
+
+# =========================================================================
+# 3. Live JS Evaluation & Dec-14 Section 5 Repo/Framework Family Proofs
+# =========================================================================
+
+@allow(primitive_api)  # Positive DOM/compute + negative exception fingerprint JS evaluation proof
+pub struct LiveJsFixtureProof:
+    positive_ok: bool
+    positive_title: text
+    positive_rendered_ok: bool
+    positive_compute_ok: bool
+    negative_exception_ok: bool
+    negative_error_message: text
+    exception_fingerprint: text
+
+@allow(primitive_api)  # Single Dec-14 Section 5 proof family result with 1-mutation control check
+pub struct ProofFamilyResult:
+    family_id: text
+    ok: bool
+    status: text
+    visible_mutation_count: i64
+    unsupported_dependencies: [text]
+    detail: text
+
+@allow(primitive_api)  # Combined W5 JS, Event Loop & Section 5 Repo-Family conformance report
+pub struct JsAndRepoProofReport:
+    schema: text
+    overall_ok: bool
+    status: text
+    live_js: LiveJsFixtureProof
+    families: [ProofFamilyResult]
+    sdn: text
+
+fn _run_live_js_fixture_proof() -> LiveJsFixtureProof:
+    var compute_ok = false
+    var rt = JsRuntime.new_browser(JsLogger.error_logger("w5-live-pos"))
+    match rt.eval(r"var acc = 0; for (var i = 1; i <= 7; i = i + 1) { acc = acc + i; } acc"):
+        Ok(JsValue.Number(n)):
+            if n == 28.0: compute_ok = true
+        _: pass_dn
+
+    var session = BrowserSession.new()
+    val pos_html = r"<html><head><title>Init</title></head><body><div id='box'>before</div>" +
+        r"<script>var v = 40 + 2; document.title = 'LiveProof:' + v; " +
+        r"var el = document.getElementById('box'); if (el) { el.textContent = 'dom-updated-' + v; } " +
+        r"setTimeout(function() { document.title = 'LiveProofTimer:' + v; }, 10);</script></body></html>"
+    var dom_ok = false
+    var timer_ok = false
+    if session.open_html("https://qual.test/live-js", pos_html).is_ok():
+        val rendered = session.render_html_document()
+        if session.current_title == "LiveProof:42" and rendered.contains("dom-updated-42"):
+            dom_ok = true
+        val fired = session.advance_time(10)
+        if fired >= 1 and session.current_title == "LiveProofTimer:42":
+            timer_ok = true
+    val positive_ok = compute_ok and dom_ok and timer_ok
+
+    var neg_rt = JsRuntime.new_browser(JsLogger.error_logger("w5-live-neg"))
+    var neg_ok = false
+    var neg_msg = ""
+    match neg_rt.eval(r"function boom() { throw new Error('SBVP015_UNCAUGHT'); } boom();"):
+        Err(err):
+            neg_msg = err.message
+            neg_ok = neg_msg != ""
+        Ok(_):
+            neg_msg = "unexpected_ok"
+    val fp = if neg_ok: sha256_text(neg_msg) else: ""
+
+    LiveJsFixtureProof(
+        positive_ok: positive_ok, positive_title: session.current_title,
+        positive_rendered_ok: dom_ok, positive_compute_ok: compute_ok,
+        negative_exception_ok: neg_ok, negative_error_message: neg_msg, exception_fingerprint: fp
+    )
+
+pub fn evaluate_interactive_control_family(
+    family_id: text,
+    html: text,
+    control_script: text,
+    expected_marker: text,
+    declared_unsupported: [text]
+) -> ProofFamilyResult:
+    """Evaluate one interactive UI control fixture in `BrowserSession`, enforcing `visible_mutation_count == 1` and recording unsupported Worker/iframe dependencies."""
+    var session = BrowserSession.new()
+    if session.open_html("https://qual.test/family/{family_id}", html).is_err():
+        return ProofFamilyResult(family_id: family_id, ok: false, status: "FAIL_OPEN_HTML", visible_mutation_count: 0, unsupported_dependencies: declared_unsupported, detail: "failed to open fixture html")
+
+    var unsupported: [text] = []
+    for dep in declared_unsupported:
+        if not _contains_text(unsupported, dep):
+            unsupported.push(dep)
+    match session.eval_script("typeof Worker === 'undefined' ? 'missing_worker' : 'has_worker'"):
+        Ok(JsValue.String(w_state)):
+            if w_state == "missing_worker" and html.contains("data-requires-worker") and not _contains_text(unsupported, "Worker"):
+                unsupported.push("Worker")
+        _: pass_dn
+
+    var mut_count: i64 = 0
+    match session.eval_script(control_script):
+        Ok(JsValue.Number(n)): mut_count = n.to_i64()
+        Ok(JsValue.String(s)): mut_count = s.to_int() ?? 0
+        Err(err):
+            return ProofFamilyResult(family_id: family_id, ok: false, status: "FAIL_SCRIPT_ERROR", visible_mutation_count: 0, unsupported_dependencies: unsupported, detail: err)
+        _: mut_count = 0
+
+    val rendered = session.render_html_document()
+    val has_marker = rendered.contains(expected_marker) or session.current_title.contains(expected_marker)
+    val dep_note = if unsupported.len() > 0: "unsupported=[" + unsupported.join(",") + "]" else: "unsupported=none"
+
+    if mut_count == 0:
+        return ProofFamilyResult(family_id: family_id, ok: false, status: "FAIL_ZERO_MUTATION", visible_mutation_count: 0, unsupported_dependencies: unsupported, detail: "control produced 0 visible mutations; {dep_note}")
+    if mut_count != 1:
+        return ProofFamilyResult(family_id: family_id, ok: false, status: "FAIL_MULTI_MUTATION", visible_mutation_count: mut_count, unsupported_dependencies: unsupported, detail: "expected visible_mutation_count == 1, got {mut_count}; {dep_note}")
+    if not has_marker:
+        return ProofFamilyResult(family_id: family_id, ok: false, status: "FAIL_CONTROL_EFFECT", visible_mutation_count: mut_count, unsupported_dependencies: unsupported, detail: "missing expected DOM marker {expected_marker}; {dep_note}")
+
+    ProofFamilyResult(family_id: family_id, ok: true, status: "PASS", visible_mutation_count: mut_count, unsupported_dependencies: unsupported, detail: "title={session.current_title}; {dep_note}")
+
+pub fn format_js_event_loop_report_sdn(report: JsAndRepoProofReport) -> text:
+    var lines: [text] = [
+        "js_event_loop_and_input_proof_report {",
+        "  schema: \"" + report.schema + "\"",
+        "  status: \"" + report.status + "\"",
+        "  overall_ok: " + (if report.overall_ok: "true" else: "false"),
+        "  live_js {",
+        "    positive_ok: " + (if report.live_js.positive_ok: "true" else: "false"),
+        "    positive_title: \"" + report.live_js.positive_title + "\"",
+        "    negative_exception_ok: " + (if report.live_js.negative_exception_ok: "true" else: "false"),
+        "    exception_fingerprint: \"" + report.live_js.exception_fingerprint + "\"",
+        "  }",
+        "  families |family_id, ok, status, visible_mutation_count, unsupported_dependencies, detail|"
+    ]
+    for fam in report.families:
+        val ok_txt = if fam.ok: "true" else: "false"
+        val deps = fam.unsupported_dependencies.join(";")
+        lines.push("    \"" + fam.family_id + "\", " + ok_txt + ", \"" + fam.status + "\", " + fam.visible_mutation_count.to_text() + ", \"" + deps + "\", \"" + fam.detail + "\"")
+    lines.push("}")
+    lines.join("\n") + "\n"
+
+pub fn run_live_js_and_repo_family_proofs() -> JsAndRepoProofReport:
+    """Run positive + negative live JS proofs and all 5 Dec-14 Section 5 proof families."""
+    val live_js = _run_live_js_fixture_proof()
+    val specs: [(text, text, text, text, [text])] = [
+        ("github_gitlab_npm", "<html><head><title>Repo</title></head><body><button id='tab-code'>Code</button><div id='panel'>readme-view</div></body></html>", r"var p = document.getElementById('panel'); var m = 0; if (p) { p.textContent = 'files-tab-active'; m = m + 1; } document.title = 'github-files'; m", "files-tab-active", []),
+        ("bootstrap_tailwind_mdn", "<html><head><title>Docs</title></head><body><button id='acc' aria-expanded='false'>Toggle</button><div id='body'>collapsed</div></body></html>", r"var b = document.getElementById('body'); var m = 0; if (b) { b.textContent = 'accordion-expanded'; m = m + 1; } document.title = 'mdn-expanded'; m", "accordion-expanded", []),
+        ("cdnjs_jsdelivr_unpkg", "<html><head><title>CDN</title></head><body><button id='copy'>Copy</button><span id='toast'>idle</span></body></html>", r"var t = document.getElementById('toast'); var m = 0; if (t) { t.textContent = 'cdn-url-copied'; m = m + 1; } document.title = 'jsdelivr-copied'; m", "cdn-url-copied", []),
+        ("react_vue_svelte_angular_lit", "<html><head><title>SPA</title></head><body><div id='app'><button id='inc'>+1</button><span id='count'>0</span></div></body></html>", r"var c = document.getElementById('count'); var m = 0; if (c) { c.textContent = 'count:1'; m = m + 1; } document.title = 'spa-hydrated'; m", "count:1", []),
+        ("codepen_stackblitz_codesandbox", "<html><head><title>Sandbox</title></head><body data-requires-worker='true'><button id='run'>Run</button><div id='out'>idle</div><iframe id='preview' sandbox='allow-scripts'></iframe></body></html>", r"var o = document.getElementById('out'); var m = 0; if (o) { o.textContent = 'preview-updated'; m = m + 1; } document.title = 'sandbox-ran'; m", "preview-updated", ["Worker", "iframe"])
+    ]
+    var families: [ProofFamilyResult] = []
+    var all_fam_ok = true
+    for sp in specs:
+        val res = evaluate_interactive_control_family(sp.0, sp.1, sp.2, sp.3, sp.4)
+        if not res.ok: all_fam_ok = false
+        families.push(res)
+    val overall_ok = live_js.positive_ok and live_js.negative_exception_ok and all_fam_ok
+    val status = if overall_ok: "PASS" else: "FAIL"
+    val draft = JsAndRepoProofReport(schema: JS_EVENT_LOOP_PROOF_SCHEMA, overall_ok: overall_ok, status: status, live_js: live_js, families: families, sdn: "")
+    JsAndRepoProofReport(schema: draft.schema, overall_ok: draft.overall_ok, status: draft.status, live_js: draft.live_js, families: draft.families, sdn: format_js_event_loop_report_sdn(draft))

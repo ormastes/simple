@@ -1,0 +1,78 @@
+# @req REQ-PROD-002 NFR-PROD-001
+use std.spec.*
+use app.release.qualification_receipt_v2.*
+
+fn _valid_receipt(target: text, commit: text) -> QualificationReceiptV2:
+    QualificationReceiptV2(
+        schema: QUALIFICATION_RECEIPT_SCHEMA_V2,
+        source_commit: commit,
+        product_role: "hosted_sdk",
+        producer_phase: 4,
+        producer_digest: "sha256:producer-p3-abc",
+        compiler_under_test_digest: "sha256:sut-p4-def",
+        artifact_digest: "sha256:sdk-pkg-123",
+        tools_compiler_compat: "exact:sha256:sut-p4-def",
+        host_triple: target,
+        target_triple: target,
+        abi: "gnu",
+        backend: "llvm",
+        runtime_family: "nogc_sync_mut",
+        build_profile: "release",
+        scenario_manifest_digest: "sha256:manifest-999",
+        expected: 10,
+        executed: 10,
+        passed: 10,
+        failed: 0,
+        skipped: 0,
+        outcome: "passed",
+        fallback_occurred: false,
+        log_ref: "logs/" + target + ".log"
+    )
+
+describe "Release Qualification Receipt v2 & Union Promotion Gate":
+    it "validates and formats canonical SDN with separated producer and SUT digests":
+        val r = _valid_receipt("x86_64-unknown-linux-gnu", "561151a99bb5")
+        expect(validate_qualification_receipt_v2(r).is_ok()).to_equal(true)
+        val sdn = format_qualification_receipt_v2_sdn(r)
+        expect(sdn).to_contain("schema: simple-qualification-receipt/2")
+        expect(sdn).to_contain("producer_digest: \"sha256:producer-p3-abc\"")
+        expect(sdn).to_contain("compiler_under_test_digest: \"sha256:sut-p4-def\"")
+        expect(sdn).to_contain("fallback_occurred: false")
+
+    it "admits union promotion only when every required target has a matching passing receipt":
+        val commit = "561151a99bb5"
+        val r_x64 = _valid_receipt("x86_64-unknown-linux-gnu", commit)
+        val r_arm = _valid_receipt("aarch64-unknown-linux-gnu", commit)
+        val ok_decision = evaluate_candidate_promotion_v2(
+            commit, "hosted_sdk", ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"], [r_x64, r_arm]
+        )
+        expect(ok_decision.admitted).to_equal(true)
+        expect(ok_decision.missing_targets.len()).to_equal(0)
+
+        val partial = evaluate_candidate_promotion_v2(
+            commit, "hosted_sdk", ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"], [r_x64]
+        )
+        expect(partial.admitted).to_equal(false)
+        expect(partial.missing_targets).to_equal(["x86_64-pc-windows-msvc"])
+
+    it "fails closed on Phase < 3, skipped scenarios, silent fallback, blocked outcome, and commit drift":
+        val commit = "561151a99bb5"
+        var bad_phase = _valid_receipt("x86_64-unknown-linux-gnu", commit)
+        bad_phase.producer_phase = 2
+        expect(validate_qualification_receipt_v2(bad_phase).is_err()).to_equal(true)
+
+        var bad_fallback = _valid_receipt("x86_64-unknown-linux-gnu", commit)
+        bad_fallback.fallback_occurred = true
+        val d_fb = evaluate_candidate_promotion_v2(commit, "hosted_sdk", ["x86_64-unknown-linux-gnu"], [bad_fallback])
+        expect(d_fb.admitted).to_equal(false)
+
+        var bad_skip = _valid_receipt("x86_64-unknown-linux-gnu", commit)
+        bad_skip.skipped = 1
+        bad_skip.executed = 9
+        bad_skip.passed = 9
+        val d_skip = evaluate_candidate_promotion_v2(commit, "hosted_sdk", ["x86_64-unknown-linux-gnu"], [bad_skip])
+        expect(d_skip.admitted).to_equal(false)
+
+        var bad_commit = _valid_receipt("x86_64-unknown-linux-gnu", "000000000000")
+        val d_cm = evaluate_candidate_promotion_v2(commit, "hosted_sdk", ["x86_64-unknown-linux-gnu"], [bad_commit])
+        expect(d_cm.admitted).to_equal(false)

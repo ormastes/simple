@@ -1,0 +1,345 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-PERF
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# Native Backend Performance Benchmarks
+#
+# Measures real native binaries produced by `simple compile --native`:
+# - Cold start time (wall clock over repeated runs)
+# - Minor page faults (`/usr/bin/time -v`)
+# - Binary size (file stat)
+# - Compilation time and its scaling with function count
+#
+# Layout-optimized vs baseline comparisons are not measured here: on
+# 2026-12-11 `--layout-optimize` / `@layout(phase=...)` produced byte-identical
+# binaries with unchanged function order, so there is no difference to measure.
+
+use std.spec.step
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{process_run, getpid, file_size_signed, file_write, file_exists, file_delete}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+# Per-run prefix so concurrent runs on a shared box never clobber files.
+val RUN_ID: text = "native_{getpid()}"
+
+# ============================================================================
+# Benchmark Helpers
+# ============================================================================
+
+fn simple_binary() -> text:
+    # Resolved relative to the repo root (the native link needs that cwd).
+    "bin/simple"
+
+fn dedent_source(source: text) -> text:
+    # Triple-quoted fixtures keep the spec's indentation; strip the common
+    # leading spaces of non-blank lines so the compiler sees top-level code.
+    val lines = source.split("\n")
+    var min_indent: i64 = -1
+    for line in lines:
+        if line.trim().len() == 0:
+            continue
+        var n: i64 = 0
+        while n < line.len() and line.char_at(n) == " ":
+            n = n + 1
+        if min_indent < 0 or n < min_indent:
+            min_indent = n
+    if min_indent <= 0:
+        return source
+    var out: [text] = []
+    for line in lines:
+        if line.len() >= min_indent:
+            out.push(line.slice(min_indent, line.len()))
+        else:
+            out.push(line.trim())
+    out.join("\n")
+
+fn compile_native(source: text, binary_path: text) -> bool:
+    # Compile `source` to a linked native binary; true only when the compiler
+    # exits 0 and the binary exists.
+    val source_path = binary_path + ".spl"
+    file_write(source_path, dedent_source(source))
+    if file_exists(binary_path):
+        file_delete(binary_path)
+    val (_out, _err, rc) = process_run(simple_binary(), ["compile", source_path, "--native", "-o", binary_path])
+    file_delete(source_path)
+    rc == 0 and file_exists(binary_path)
+
+fn benchmark_cold_start(binary_path: text, iterations: i64) -> f64:
+    # Average wall-clock time in milliseconds to execute the binary to
+    # completion. Fail-closed: -1.0 when any run exits non-zero.
+    # (Page-cache dropping needs root, so runs after the first are warm.)
+    var total_us: i64 = 0
+    for i in 0..iterations:
+        val start = time_now_micros()
+        val (_out, _err, rc) = process_run(binary_path, [])
+        val end = time_now_micros()
+        if rc != 0:
+            return -1.0
+        total_us = total_us + (end - start)
+    total_us.to_f64() / 1000.0 / iterations.to_f64()
+
+fn count_page_faults(binary_path: text) -> i64:
+    # Minor page faults of one run, via `/usr/bin/time -v`; -1 when the
+    # measurement is unavailable (see parse_time_v_page_faults).
+    val (_out, err, rc) = process_run("/usr/bin/time", ["-v", binary_path])
+    if rc != 0:
+        return -1
+    parse_time_v_page_faults(err)
+
+fn _pf_char_digit(ch: text) -> i64:
+    if ch == "0": 0
+    elif ch == "1": 1
+    elif ch == "2": 2
+    elif ch == "3": 3
+    elif ch == "4": 4
+    elif ch == "5": 5
+    elif ch == "6": 6
+    elif ch == "7": 7
+    elif ch == "8": 8
+    elif ch == "9": 9
+    else: -1
+
+fn _pf_parse_i64(s: text) -> i64:
+    var result: i64 = 0
+    var idx: i64 = 0
+    while idx < s.len():
+        val d = _pf_char_digit(s.char_at(idx))
+        if d >= 0:
+            result = result * 10 + d
+        idx = idx + 1
+    result
+
+fn _pf_last_colon_idx(s: text) -> i64:
+    var idx: i64 = -1
+    var ci: i64 = 0
+    while ci < s.len():
+        if s.char_at(ci) == ":":
+            idx = ci
+        ci = ci + 1
+    idx
+
+fn parse_time_v_page_faults(output: text) -> i64:
+    # Parse "Minor (reclaiming a frame) page faults: N" out of `/usr/bin/time
+    # -v` stderr output. Fail-closed: returns -1 (never 0) when the line is
+    # absent or empty, so a shell-out that captured nothing cannot be
+    # mistaken for "measured zero faults".
+    if output.len() == 0:
+        return -1
+    val lines = output.split("\n")
+    var i: i64 = 0
+    while i < lines.len():
+        val line = lines[i]
+        if line.contains("Minor (reclaiming a frame) page faults"):
+            val colon_idx = _pf_last_colon_idx(line)
+            if colon_idx >= 0:
+                val raw = line.slice(colon_idx + 1, line.len())
+                val num_str = raw.trim()
+                if num_str.len() > 0:
+                    return _pf_parse_i64(num_str)
+        i = i + 1
+    -1
+
+fn measure_compilation_time(source_path: text) -> f64:
+    # Wall-clock milliseconds of a real native compile of `source_path`;
+    # -1.0 when the compile fails.
+    val binary_path = source_path + ".bin"
+    val start = time_now_micros()
+    val (_out, _err, rc) = process_run(simple_binary(), ["compile", source_path, "--native", "-o", binary_path])
+    val end = time_now_micros()
+    val ok = rc == 0 and file_exists(binary_path)
+    if file_exists(binary_path):
+        file_delete(binary_path)
+    if not ok:
+        return -1.0
+    (end - start).to_f64() / 1000.0
+
+fn get_binary_size(binary_path: text) -> i64:
+    # Binary size in bytes from the file stat; -1 when missing/unreadable.
+    file_size_signed(binary_path)
+
+# ============================================================================
+# Cold Start Benchmarks
+# ============================================================================
+
+fn slow_it(name: text, block: fn()):
+    it(name, block)
+
+describe "Performance - Cold Start Time":
+    # @manual scenario evidence
+    context "native binary":
+        slow_it "measures cold start of a native binary":
+            # @req REQ-SSPEC-PERF
+            step("measures cold start of a native binary")
+            val source = """
+            fn init_fast():
+                print "Starting..."
+
+            fn main():
+                init_fast()
+                print "Done"
+            """
+
+            val binary = "{TMP_ROOT}/{RUN_ID}_bench_cold_start.bin"
+            expect(compile_native(source, binary)).to_equal(true)
+
+            val avg_time = benchmark_cold_start(binary, 10)
+
+            # Measured 2026-12-11 (aarch64 Linux): a few ms per run. Every run
+            # must succeed (> 0); the bound is loose (500 ms) because the box
+            # is shared and process_run adds its own spawn overhead.
+            expect(avg_time).to_be_greater_than(0.0)
+            expect(avg_time).to_be_less_than(500.0)
+
+            file_delete(binary)
+
+# ============================================================================
+# Page Fault Benchmarks
+# ============================================================================
+
+describe "Performance - Page Faults":
+    context "native execution":
+        slow_it "counts page faults of a small native program":
+            # @req REQ-SSPEC-PERF
+            step("counts page faults of a small native program")
+            val source = """
+            fn startup1():
+                print "s1"
+
+            fn startup2():
+                print "s2"
+
+            fn main():
+                startup1()
+                startup2()
+            """
+
+            val binary = "{TMP_ROOT}/{RUN_ID}_bench_pagefault.bin"
+            expect(compile_native(source, binary)).to_equal(true)
+
+            val faults = count_page_faults(binary)
+
+            # Measured 2026-12-11: ~75 minor faults for hello world (mostly
+            # libc + loader). A real measurement is > 0; a small program
+            # stays under 1000.
+            expect(faults).to_be_greater_than(0)
+            expect(faults).to_be_less_than(1000)
+
+            file_delete(binary)
+
+# ============================================================================
+# Binary Size Benchmarks
+# ============================================================================
+
+describe "Performance - Binary Size":
+    context "small program":
+        slow_it "measures native binary size":
+            # @req REQ-SSPEC-PERF
+            step("measures native binary size")
+            val source = """
+            fn s1():
+                print "s1"
+
+            fn s2():
+                print "s2"
+
+            fn main():
+                s1()
+                s2()
+            """
+
+            val binary = "{TMP_ROOT}/{RUN_ID}_bench_size.bin"
+            expect(compile_native(source, binary)).to_equal(true)
+            val size = get_binary_size(binary)
+
+            # Measured 2026-12-11: ~48 KiB for hello world (runtime included).
+            expect(size).to_be_greater_than(0)
+            expect(size).to_be_less_than(131072)
+
+            file_delete(binary)
+            expect(get_binary_size(binary)).to_equal(-1)
+
+# ============================================================================
+# Compilation Time Benchmarks
+# ============================================================================
+
+describe "Performance - Compilation Time":
+    context "native compile":
+        slow_it "measures native compilation time":
+            # @req REQ-SSPEC-PERF
+            step("measures native compilation time")
+            val source = """
+            fn f1(): pass
+            fn f2(): pass
+            fn f3(): pass
+
+            fn main():
+                f1()
+                f2()
+            """
+
+            val source_path = "{TMP_ROOT}/{RUN_ID}_bench_compile_time.spl"
+            file_write(source_path, dedent_source(source))
+
+            val compile_time = measure_compilation_time(source_path)
+
+            # Measured 2026-12-11: ~11 s (dominated by the fixed runtime
+            # link). The compile must succeed and finish within 120 s.
+            expect(compile_time).to_be_greater_than(0.0)
+            expect(compile_time).to_be_less_than(120000.0)
+
+            file_delete(source_path)
+
+    context "scalability":
+        slow_it "scales no worse than linearly with number of functions":
+            # @req REQ-SSPEC-PERF
+            step("scales no worse than linearly with number of functions")
+            val sizes = [10, 50]
+            var times: [f64] = []
+
+            for size in sizes:
+                var source = ""
+                for i in 0..size:
+                    source = source + "fn f{i}(): pass\n"
+                source = source + "fn main(): f0()\n"
+
+                val path = "{TMP_ROOT}/{RUN_ID}_bench_scale_{size}.spl"
+                file_write(path, source)
+
+                val time = measure_compilation_time(path)
+                times = times + [time]
+
+                file_delete(path)
+
+            expect(times[0]).to_be_greater_than(0.0)
+            expect(times[1]).to_be_greater_than(0.0)
+            # 5x the functions must cost less than 5x the time.
+            val ratio = times[1] / times[0]
+            expect(ratio).to_be_less_than(5.0)
+
+# ============================================================================
+# time -v Output Parsing
+# ============================================================================
+
+describe "parse_time_v_page_faults":
+    it "extracts the minor page fault count from real time -v output":
+        val output = """	Command being timed: "true"
+	User time (seconds): 0.00
+	System time (seconds): 0.00
+	Percent of CPU this job got: 0%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.00
+	Maximum resident set size (kbytes): 1024
+	Minor (reclaiming a frame) page faults: 123
+	Major (requiring I/O) page faults: 0
+	Voluntary context switches: 1
+	Involuntary context switches: 2
+	Exit status: 0
+"""
+        expect(parse_time_v_page_faults(output)).to_equal(123)
+
+    it "fails closed (-1) when the line is absent":
+        val output = "Command exited with non-zero status 1\n"
+        expect(parse_time_v_page_faults(output)).to_equal(-1)
+
+    it "fails closed (-1) on empty output rather than reporting zero faults":
+        expect(parse_time_v_page_faults("")).to_equal(-1)

@@ -1,0 +1,366 @@
+"""Strict grouped-count coverage and one dependent chain on both physical providers."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTicket, processing_bindings_match, processing_tickets_match
+}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.db_group_u32_ir.{
+    ProcessingDbGroupU32Count, ProcessingDbGroupU32CountIr, processing_db_group_u32_count_cpu
+}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir}
+use std.common.processing.db_reduce_u32_ir.{ProcessingDbReduceU32Ir}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir}
+use std.common.processing.db_window_u32_ir.{ProcessingDbWindowU32SumIr}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_init}
+use std.gc_async_mut.gpu.tile.{gemm_ready, matrix_f16_bits}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ProcessingDeviceEvidence, ProcessingSosixResult, ProcessingVulkanPhysicalDevice, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn require_stage(condition: bool, diagnostic: text):
+    if not condition:
+        panic(diagnostic)
+
+fn submit_stage(ready: ProcessingReadyOperationsV1, operation: ProcessingCpuOperation,
+        stage: text) -> ProcessingTicket:
+    print("strict stage " + stage)
+    val plan = ready.prepare(operation)
+    if plan.is_err():
+        panic(stage + " prepare failed: " + plan.unwrap_err())
+    val submitted = ready.submit(plan.unwrap())
+    if submitted.is_err():
+        panic(stage + " submit failed: " + submitted.unwrap_err())
+    submitted.unwrap()
+
+fn require_readback(result: ProcessingSosixResult, expected: u64, stage: text):
+    val actual = result.device_readback_bytes
+    require_stage(actual.is_some(), stage + " device readback byte count missing")
+    require_stage(actual.unwrap() == expected, stage + " device readback byte count mismatch")
+
+fn assert_device(result: ProcessingSosixResult, expected: ProcessingDeviceEvidence, stage: text):
+    match expected:
+        case ProcessingDeviceEvidence.Cuda(expected_id):
+            require_stage(result.origin == ProcessingBackendOrigin.Cuda, stage + " CUDA origin mismatch")
+            match result.device:
+                case ProcessingDeviceEvidence.Cuda(identity): require_stage(identity == expected_id, stage + " CUDA selected identity mismatch")
+                case _: panic(stage + " device identity is not CUDA")
+        case ProcessingDeviceEvidence.Vulkan(expected_id):
+            require_stage(result.origin == ProcessingBackendOrigin.Vulkan, stage + " Vulkan origin mismatch")
+            match result.device:
+                case ProcessingDeviceEvidence.Vulkan(identity):
+                    require_stage(identity.device_uuid == expected_id.device_uuid and identity.driver_uuid == expected_id.driver_uuid, stage + " Vulkan selected identity mismatch")
+                case _: panic(stage + " device identity is not Vulkan")
+        case _: panic("strict fixture requires a physical device")
+
+fn take_stage(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket,
+        generation: u32, previous: ProcessingTicket?, stage: text) -> ProcessingSosixResult:
+    require_stage(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE, stage + " ticket API mismatch")
+    require_stage(ticket.operation.slot == 5u32 and ticket.operation.generation == generation, stage + " operation slot or generation mismatch")
+    require_stage(ticket.binding.session.slot == 45u32 and ticket.binding.session.generation == 1u32, stage + " session slot or generation mismatch")
+    if val old = previous:
+        require_stage(processing_bindings_match(old.binding, ticket.binding), stage + " binding changed within ready scope")
+        require_stage(old.operation.generation + 1u32 == ticket.operation.generation, stage + " operation generation did not advance")
+        require_stage(ready.observe(old).is_err() and ready.take_result(old).is_err(), stage + " previous ticket is still usable")
+    var terminal = false
+    for attempt in 0..200000:
+        val observed = ready.observe(ticket)
+        if observed.is_err():
+            panic(stage + " observe failed: " + observed.unwrap_err())
+        match observed.unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: panic(stage + " completion unknown")
+            case ProcessingObservation.Terminal(receipt):
+                require_stage(processing_tickets_match(receipt.ticket, ticket), stage + " terminal ticket mismatch")
+                terminal = true
+                break
+    require_stage(terminal, stage + " timed out awaiting terminal completion")
+    val taken = ready.take_result(ticket)
+    if taken.is_err():
+        panic(stage + " take failed: " + taken.unwrap_err())
+    val result = taken.unwrap()
+    require_stage(processing_tickets_match(result.completion.ticket, ticket), stage + " take returned a different ticket")
+    require_stage(result.completion.completion.status == 0i32, stage + " completion status mismatch")
+    require_stage(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err(), stage + " consumed ticket is still usable")
+    result
+
+struct CheckedGroup:
+    ticket: ProcessingTicket
+    groups: [ProcessingDbGroupU32Count]
+
+fn check_group(ready: ProcessingReadyOperationsV1, ir: ProcessingDbGroupU32CountIr,
+        generation: u32, previous: ProcessingTicket?, device: ProcessingDeviceEvidence) -> CheckedGroup:
+    val stage = "group generation {generation}"
+    val expected = processing_db_group_u32_count_cpu(ir).unwrap()
+    val ticket = submit_stage(ready, ProcessingCpuOperation.GroupU32Count(ir), stage)
+    val result = take_stage(ready, ticket, generation, previous, stage)
+    val group_count = expected.len().to_u64()
+    require_stage(result.completion.completion.transferred == group_count * 28u64, stage + " group logical transfer byte count mismatch")
+    if ir.keys.values.len() == 0:
+        require_stage(result.origin == ProcessingBackendOrigin.NoWork, stage + " empty group origin mismatch")
+        require_readback(result, 0u64, stage)
+        match result.device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: panic(stage + " empty grouping reported physical execution")
+    else:
+        require_readback(result, 8u64 + group_count * 20u64, stage)
+        assert_device(result, device, stage)
+    var groups: [ProcessingDbGroupU32Count] = []
+    match result.output:
+        case ProcessingCpuOutput.GroupU32Count(actual_groups):
+            groups = actual_groups
+            require_stage(groups.len() == expected.len(), stage + " group output count mismatch")
+            for index in 0..groups.len():
+                val actual = groups[index]
+                val reference = expected[index]
+                require_stage(actual.key == reference.key and actual.first_row == reference.first_row, stage + " group key or first row mismatch")
+                require_stage(actual.row_count == reference.row_count and actual.value_count == reference.value_count, stage + " group row or present-value count mismatch")
+        case _: panic(stage + " incorrect output type")
+    CheckedGroup(ticket: ticket, groups: groups)
+
+fn group_input(rows: i64, include_missing: bool, capacity: i64) -> ProcessingDbGroupU32CountIr:
+    var keys: [u32] = []
+    var present: [bool] = []
+    var values_present: [bool] = []
+    for row in 0..rows:
+        # First-seen order differs from numeric order. The final distinct key
+        # crosses both a workgroup boundary and the two-group capacity case.
+        val key: u32 = if row == rows - 1: 0u32 elif row % 3 == 0: 0xffffffffu32 else: row.to_u32()
+        keys.push(key)
+        present.push(row == rows - 1 or row % 3 == 0)
+        values_present.push(row % 2 == 0)
+    ProcessingDbGroupU32CountIr(keys: ProcessingDbJoinU32Column(values: keys, present: present),
+        values_present: values_present, include_missing_keys: include_missing, max_groups: capacity)
+
+fn colliding_input() -> ProcessingDbGroupU32CountIr:
+    var keys: [u32] = []
+    var present: [bool] = []
+    var values_present: [bool] = []
+    for row in 0..260:
+        # These keys hash to slot 242 in the 1024-slot table. First-seen
+        # order is reverse numeric order and crosses two workgroup boundaries.
+        val key: u32 = if row < 129: 120u32 elif row < 258: 84u32 else: 58u32
+        keys.push(key)
+        present.push(true)
+        values_present.push(row % 3 != 0)
+    ProcessingDbGroupU32CountIr(keys: ProcessingDbJoinU32Column(values: keys, present: present),
+        values_present: values_present, include_missing_keys: true, max_groups: 5)
+
+fn check_composition(ready: ProcessingReadyOperationsV1, device: ProcessingDeviceEvidence) -> CheckedGroup:
+    val first = check_group(ready, group_input(260, true, 3), 1u32, None, device)
+    var window_keys: [u32] = []
+    var window_present: [bool] = []
+    for group in first.groups:
+        # Bound the u64 sums to values exactly representable by the half table.
+        window_keys.push((group.row_count % 7).to_u32())
+        window_present.push(group.value_count > 0)
+    val window_ir = ProcessingDbWindowU32SumIr(
+        column: ProcessingDbJoinU32Column(values: window_keys, present: window_present),
+        width: 2, min_observations: 1)
+    val window_ticket = submit_stage(ready, ProcessingCpuOperation.WindowU32Sum(window_ir), "window")
+    val window_result = take_stage(ready, window_ticket, 2u32, Some(first.ticket), "window")
+    assert_device(window_result, device, "window")
+    require_stage(window_result.completion.completion.transferred == 48u64, "window logical transfer byte count mismatch")
+    require_readback(window_result, 36u64, "window")
+
+    val half_bits: [u16] = [0x0000u16, 0x3c00u16, 0x4000u16, 0x4200u16, 0x4400u16, 0x4500u16, 0x4600u16,
+        0x4700u16, 0x4800u16, 0x4880u16, 0x4900u16, 0x4980u16, 0x4a00u16]
+    var operands: [u16] = []
+    match window_result.output:
+        case ProcessingCpuOutput.WindowU32Sum(window):
+            require_stage(window.len() == 3, "window row count mismatch")
+            require_stage(window[0].observations == 1 and window[0].sum.is_some() and window[0].sum.unwrap() == 3u64, "window first row mismatch")
+            require_stage(window[1].observations == 2 and window[1].sum.is_some() and window[1].sum.unwrap() == 7u64, "window middle row mismatch")
+            require_stage(window[2].observations == 1 and window[2].sum.is_some() and window[2].sum.unwrap() == 4u64, "window last row mismatch")
+            for row in window:
+                val value = row.sum.unwrap().to_i64()
+                require_stage(value >= 0 and value < half_bits.len(), "window value cannot be encoded as a fixture FP16 input")
+                operands.push(half_bits[value])
+        case _: panic("composition returned the wrong window output type")
+
+    val left = matrix_f16_bits(operands, rows: operands.len(), cols: 1)
+    val right = matrix_f16_bits([0x4000u16], rows: 1, cols: 1)
+    print("strict stage Tile GEMM")
+    val submitted = gemm_ready(ready, left, right, relu: true)
+    if submitted.is_err():
+        panic("Tile GEMM submit failed: " + submitted.unwrap_err())
+    val tile_ticket = submitted.unwrap()
+    val tile_result = take_stage(ready, tile_ticket, 3u32, Some(window_ticket), "Tile GEMM")
+    assert_device(tile_result, device, "Tile GEMM")
+    require_stage(tile_result.completion.completion.transferred == 12u64, "Tile GEMM logical transfer byte count mismatch")
+    require_readback(tile_result, 12u64, "Tile GEMM")
+    var scores: [u32] = []
+    match tile_result.output:
+        case ProcessingCpuOutput.TileGemm(tile):
+            require_stage(tile.rows == 3 and tile.cols == 1 and tile.values.len() == 3, "Tile GEMM result shape mismatch")
+            require_stage(tile.values[0] == 6.0 and tile.values[1] == 14.0 and tile.values[2] == 8.0, "Tile GEMM scores mismatch")
+            for score in tile.values:
+                scores.push(score.to_u32())
+        case _: panic("composition returned the wrong Tile output type")
+
+    val filter = processing_ir_db_filter_u32(scores, 8u32, 14u32)
+    val scan_ticket = submit_stage(ready, ProcessingCpuOperation.FilterU32(filter), "scan")
+    val scan_result = take_stage(ready, scan_ticket, 4u32, Some(tile_ticket), "scan")
+    assert_device(scan_result, device, "scan")
+    require_stage(scan_result.completion.completion.transferred == 16u64, "scan logical transfer byte count mismatch")
+    require_readback(scan_result, 12u64, "scan")
+    var keys: [u32] = []
+    var key_present: [bool] = []
+    var value_present: [bool] = []
+    match scan_result.output:
+        case ProcessingCpuOutput.FilterU32(rows):
+            require_stage(rows.len() == 2 and rows[0] == 1 and rows[1] == 2, "scan row IDs mismatch")
+            for ordinal in rows:
+                val key = first.groups[ordinal].key
+                val has_key = key.is_some()
+                val payload = if has_key: key.unwrap() else: 0xffffffffu32
+                keys.push(payload)
+                key_present.push(has_key)
+                value_present.push(scores[ordinal] > 8u32)
+        case _: panic("composition returned the wrong scan output type")
+
+    require_stage(not key_present[0] and keys[0] == 0xffffffffu32, "scan gather lost the missing key or its poison")
+    require_stage(key_present[1] and keys[1] == 0u32, "scan gather lost the present-zero key")
+    require_stage(value_present[0] and not value_present[1], "scan gather produced incorrect value presence")
+    val final_ir = ProcessingDbGroupU32CountIr(
+        keys: ProcessingDbJoinU32Column(values: keys, present: key_present),
+        values_present: value_present, include_missing_keys: true, max_groups: 2)
+    # Exercise the same group program again after all other programs ran.
+    val last = check_group(ready, final_ir, 5u32, Some(scan_ticket), device)
+    require_stage(last.groups.len() == 2, "final group count mismatch")
+    require_stage(not last.groups[0].key.is_some(), "final first group has a present key")
+    require_stage(last.groups[0].first_row == 0, "final missing group first row mismatch")
+    require_stage(last.groups[0].row_count == 1 and last.groups[0].value_count == 1, "final missing group counts mismatch")
+    require_stage(last.groups[1].key.is_some() and last.groups[1].key.unwrap() == 0u32 and last.groups[1].first_row == 1, "final present-zero key or first row mismatch")
+    require_stage(last.groups[1].row_count == 1 and last.groups[1].value_count == 0, "final present-zero group counts mismatch")
+    last
+
+fn check_join_rank_reduce(ready: ProcessingReadyOperationsV1, previous: CheckedGroup,
+        device: ProcessingDeviceEvidence) -> ProcessingTicket:
+    var keys: [u32] = []
+    var present: [bool] = []
+    for group in previous.groups:
+        val has_key = group.key.is_some()
+        keys.push(if has_key: group.key.unwrap() else: 0xffffffffu32)
+        present.push(has_key)
+    val left = ProcessingDbJoinU32Column(values: keys, present: present)
+    val right = ProcessingDbJoinU32Column(values: [0xffffffffu32, 0u32, 17u32], present: [false, true, true])
+    val full = ProcessingDbJoinU32Ir(left: left, right: right, kind: ProcessingDbJoinKind.Full,
+        match_missing: true, max_pairs: 3)
+    val join_ticket = submit_stage(ready, ProcessingCpuOperation.JoinU32(full), "Full join")
+    val joined = take_stage(ready, join_ticket, 6u32, Some(previous.ticket), "Full join")
+    assert_device(joined, device, "Full join")
+    require_stage(joined.completion.completion.transferred == 48u64, "Full join logical transfer byte count mismatch")
+    require_readback(joined, 28u64, "Full join")
+    val pairs = match joined.output:
+        case ProcessingCpuOutput.JoinU32(rows): rows
+        case _: panic("composition returned the wrong join output type")
+    require_stage(pairs.len() == 3, "Full join pair count mismatch")
+    require_stage(pairs[0].left == Some(0) and pairs[0].right == Some(0), "Full join lost the matching missing key")
+    require_stage(pairs[1].left == Some(1) and pairs[1].right == Some(1), "Full join lost the matching present zero")
+    require_stage(pairs[2].left.is_none() and pairs[2].right == Some(2), "Full join lost the unmatched suffix")
+
+    var rank_keys: [u32] = []
+    var rank_present: [bool] = []
+    for pair in pairs:
+        val ordinal = pair.right.unwrap()
+        rank_keys.push(right.values[ordinal])
+        rank_present.push(right.present[ordinal])
+    val rank = ProcessingDbTopKU32Ir(
+        keys: ProcessingDbJoinU32Column(values: rank_keys, present: rank_present),
+        k: 2, descending: true, missing_last: true)
+    val rank_ticket = submit_stage(ready, ProcessingCpuOperation.TopKU32(rank), "TopK")
+    val ranked = take_stage(ready, rank_ticket, 7u32, Some(join_ticket), "TopK")
+    assert_device(ranked, device, "TopK")
+    require_stage(ranked.completion.completion.transferred == 16u64, "TopK logical transfer byte count mismatch")
+    require_readback(ranked, 8u64, "TopK")
+    val order = match ranked.output:
+        case ProcessingCpuOutput.TopKU32(rows): rows
+        case _: panic("composition returned the wrong rank output type")
+    require_stage(order == [2, 1], "TopK lost descending order or admitted a missing key")
+
+    var summary_values: [u32] = []
+    var summary_presence: [bool] = []
+    for ordinal in order:
+        summary_values.push(rank_keys[ordinal])
+        summary_presence.push(rank_present[ordinal])
+    summary_values.push(rank_keys[0])
+    summary_presence.push(rank_present[0])
+    val reduction = ProcessingDbReduceU32Ir(
+        column: ProcessingDbJoinU32Column(values: summary_values, present: summary_presence))
+    val reduce_ticket = submit_stage(ready, ProcessingCpuOperation.ReduceU32(reduction), "summary")
+    val reduced = take_stage(ready, reduce_ticket, 8u32, Some(rank_ticket), "summary")
+    assert_device(reduced, device, "summary")
+    require_stage(reduced.completion.completion.transferred == 32u64, "summary logical transfer byte count mismatch")
+    require_readback(reduced, 20u64, "summary")
+    match reduced.output:
+        case ProcessingCpuOutput.ReduceU32(summary):
+            require_stage(summary.row_count == 3 and summary.present_count == 2, "summary counts mismatch")
+            require_stage(summary.sum.unwrap() == 17u64 and summary.minimum.unwrap() == 0u32 and
+                summary.maximum.unwrap() == 17u32, "summary counted the masked payload or lost a ranked value")
+        case _: panic("composition returned the wrong summary output type")
+    reduce_ticket
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val args = get_args()
+    val require_cuda = args.contains("--expect-cuda_strict")
+    val require_vulkan = args.contains("--expect-vulkan_strict")
+    if require_cuda and require_vulkan: return 64
+    if require_cuda and profile != ProcessingBackendProfile.CudaStrict: return 1
+    if require_vulkan and profile != ProcessingBackendProfile.VulkanStrict: return 1
+    val is_vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    require_stage(is_vulkan or profile == ProcessingBackendProfile.CudaStrict, "strict GPU profile not selected")
+    var device: ProcessingDeviceEvidence = ProcessingDeviceEvidence.NoDevice
+    if is_vulkan:
+        require_stage(vulkan_init(), "Vulkan init failed")
+        val selected = unsafe(capabilities: [ffi]):
+            vulkan_sffi_selected_device_identity_v1(vulkan_get_device()).unwrap()
+        require_stage(selected.device_uuid.len() > 0 and selected.driver_uuid.len() > 0, "Vulkan selected physical identity is empty")
+        device = ProcessingDeviceEvidence.Vulkan(ProcessingVulkanPhysicalDevice(
+            device_uuid: selected.device_uuid, driver_uuid: selected.driver_uuid))
+    else:
+        require_stage(cuda_init() == CUDA_SUCCESS, "CUDA init failed")
+        val identity = cuda_device_identity(0)
+        require_stage(identity > 0, "CUDA selected physical identity is missing")
+        device = ProcessingDeviceEvidence.Cuda(identity)
+    val opened = processing_open_configured_sosix(SosixCapabilityRef(slot: 45u32, generation: 1u32), 5u32)
+    if opened.is_err():
+        panic("strict fixture owner open failed: " + opened.unwrap_err())
+    val owner = opened.unwrap()
+    val scoped = processing_ready_direct_v1(owner)
+    if scoped.is_err():
+        panic("strict fixture ready scope failed: " + scoped.unwrap_err())
+    val control = scoped.unwrap()
+    val ready = control.operations
+    require_stage(ready.prepare(ProcessingCpuOperation.GroupU32Count(group_input(4097, true, 3))).is_err(), "group provider accepted 4097 rows")
+    val excess = ready.prepare(ProcessingCpuOperation.GroupU32Count(group_input(260, true, 2)))
+    if excess.is_err():
+        panic("strict group capacity case could not prepare: " + excess.unwrap_err())
+    match ready.submit(excess.unwrap()):
+        case Err(reason): require_stage(reason == "db-group-output-limit", "group excess capacity returned wrong error")
+        case Ok(_): panic("excess groups consumed a ticket")
+    val composed = check_composition(ready, device)
+    val summarized = check_join_rank_reduce(ready, composed, device)
+    val ignored = ProcessingDbGroupU32CountIr(
+        keys: ProcessingDbJoinU32Column(values: [0xffffffffu32, 0u32, 5u32], present: [false, false, false]),
+        values_present: [true, false, true], include_missing_keys: false, max_groups: 0)
+    val all_absent = check_group(ready, ignored, 9u32, Some(summarized), device)
+    val boundary = check_group(ready, group_input(4096, false, 2), 10u32, Some(all_absent.ticket), device)
+    val collisions = check_group(ready, colliding_input(), 11u32, Some(boundary.ticket), device)
+    _ = check_group(ready, group_input(0, true, 0), 12u32, Some(collisions.ticket), device)
+    require_stage(control.revoke() and owner.shutdown(), "scope or owner failed to retire")
+    if is_vulkan:
+        require_stage(vulkan_shutdown(), "Vulkan failed to shut down")
+    print("PASS strict Group, Window, Tile, Scan, Join, TopK and summary through one physical Ready scope")
+    0

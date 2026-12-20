@@ -1,0 +1,123 @@
+# Test-only local-file transport for independently signed_registry.py bytes.
+# This exercises production signature/hash/policy/selection/staging APIs, not
+# HTTPS certificate validation or publisher admission. Successful completion
+# also exercises offline atomic apply and an already-active repeat.
+use app.io.mod.{env_get}
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.archive_selection.{PackageArchiveRequest}
+use app.pkg.archive_stage.{stage_registry_install_plan}
+use app.pkg.registry_binding.{load_package_registry_binding}
+use app.pkg.registry_apply.{RegistryPackageInstallResult, apply_offline_registry_install_plan}
+use app.pkg.registry_install.{plan_offline_registry_package_install}
+use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+use std.io_runtime.{time_now_unix_micros}
+
+fn _local_fixture_tamper(data: [u8]) -> [u8]:
+    var changed: [u8] = []
+    var index = 0
+    while index < data.len():
+        changed.push(if index == 0: (data[index] ^ 1u8) as u8 else: data[index])
+        index = index + 1
+    changed
+
+fn _local_fixture_equal(left: [u8], right: [u8]) -> bool:
+    if left.len() != right.len(): return false
+    var index = 0
+    while index < left.len():
+        if left[index] != right[index]: return false
+        index = index + 1
+    true
+
+fn _run_local_signed_fixture(root: text) -> Result<bool, text>:
+    # Trust is selected out of band from the fixture; it is not extracted from
+    # unsigned package metadata. The origin remains HTTPS but is never fetched.
+    val binding = load_package_registry_binding("{root}/binding.sdn", "simple.fixture")?
+    val now = time_now_unix_micros() / 1000000
+    val trust = PackageSnapshotTrust(registry: binding.registry,
+        snapshot_key: binding.snapshot_key, release_shard_key: binding.release_shard_key,
+        now_unix_seconds: now, minimum_generation: 0, previous_sha256: None,
+        minimum_policy_revision: 0)
+    val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@ormastes/greeting",
+        version: "1.0.0", kind: "library")
+    var name_hash = sha256_stream_v1_new()
+    if not name_hash.update(text_to_bytes_linear(identity.name)):
+        return Err("Cannot hash fixture package shard identity")
+    val name_digest = match name_hash.finish_hex():
+        case Some(value): value
+        case None: return Err("Cannot finish fixture shard identity")
+    val shard = PackageShardRequest(shard: name_digest.substring(0, 2),
+        minimum_generation: 0, previous_sha256: None)
+    # Explicit fixture platform, not a claim of collected host qualification.
+    val host = PackageArchiveHost(triple: "x86_64-pc-windows-msvc", cpu_baselines: ["x86_64"],
+        libc: None, libc_version: None, package_epoch: 3, compiler_abi: None,
+        runtime_abi: None, plugin_abi: None)
+    val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: None)
+    val plan = plan_offline_registry_package_install(root, binding, now, shard, identity, request, host)?
+    if plan.selection.identity.name != identity.name or plan.selection.identity.version != identity.version:
+        return Err("Verified registry plan selected another package")
+    print "PASS local-file provider: genuine Ed25519 snapshot/shard and bound policy/sidecar selected the exact archive"
+
+    match plan_offline_registry_package_install(root, binding, now + 901, shard, identity, request, host):
+        case Ok(_): return Err("Expired offline snapshot was accepted")
+        case Err(reason):
+            if not reason.contains("expired"):
+                return Err("Unexpected offline expiry refusal: {reason}")
+    print "PASS offline provider: signed expiry is enforced without a network refresh"
+
+    val snapshot = file_read_under_root_bytes(root, "snapshot.sdn", 1048576)?
+    val signature = file_read_under_root_bytes(root, "snapshot.ed25519", 64)?
+    match verify_package_snapshot(_local_fixture_tamper(snapshot), signature, trust):
+        case Ok(_): return Err("Modified signed snapshot was accepted")
+        case Err(reason):
+            if reason != "Package registry snapshot signature is invalid":
+                return Err("Unexpected snapshot tamper refusal: {reason}")
+    print "PASS local-file provider: signed snapshot byte tamper refused"
+
+    val digest = plan.selection.artifact.sha256
+    val archive = file_read_under_root_bytes(root, "objects/sha256/{digest}.spk", 3145728)?
+    val limits = PackageArchiveLimits(compressed_bytes: 3145728, expanded_bytes: 8388608, files: 128)
+    val staging = "{root}/staging"
+    if not dir_create_all(staging): return Err("Cannot create owned fixture staging parent")
+    match stage_registry_install_plan(_local_fixture_tamper(archive), plan, limits, host, now, staging):
+        case Ok(_): return Err("Modified archive bytes were staged")
+        case Err(reason):
+            if not reason.contains("SHA-256") and not reason.contains("digest"):
+                return Err("Unexpected archive tamper refusal: {reason}")
+    print "PASS local-file provider: expected archive digest rejected modified bytes before staging"
+
+    val applied = apply_offline_registry_install_plan(plan, host, limits, root)?
+    val (payload_root, pointer_digest) = match applied:
+        case RegistryPackageInstallResult.Activated(active): (active.prepared.payload_root, active.pointer_sha256)
+        case RegistryPackageInstallResult.AlreadyActive(active): (active.payload_root, active.pointer_sha256)
+    val installed = file_read_under_root_bytes(payload_root, "lib/greeting/greeting.spl", 4096)?
+    val expected = text_to_bytes_linear("pub fn greeting() -> text:\n    \"Hello from the Simple registry.\"\n")
+    if not _local_fixture_equal(installed, expected):
+        return Err("Staged package source differs from the independent fixture payload")
+    print "PASS offline provider: digest-addressed archive applied atomically and actual installed source read back"
+    match apply_offline_registry_install_plan(plan, host, limits, root)?:
+        case RegistryPackageInstallResult.AlreadyActive(active):
+            if active.pointer_sha256 != pointer_digest or active.payload_root != payload_root:
+                return Err("Offline repeat changed the active generation")
+        case RegistryPackageInstallResult.Activated(_): return Err("Offline repeat rewrote an unchanged active generation")
+    print "PASS offline provider: repeated exact install retained the active pointer and payload generation"
+    print "payload_root: {payload_root}"
+    Ok(true)
+
+fn main() -> i64:
+    val root = env_get("SIMPLE_PKG_SIGNED_FIXTURE_ROOT") ?? ""
+    if root == "":
+        print "FAIL set SIMPLE_PKG_SIGNED_FIXTURE_ROOT to the generated absolute local fixture directory"
+        return 1
+    match _run_local_signed_fixture(root):
+        case Ok(_):
+            print "PASS signed registry local-file conformance diagnostic"
+            0
+        case Err(reason):
+            print "FAIL signed registry local-file diagnostic: {reason}"
+            1

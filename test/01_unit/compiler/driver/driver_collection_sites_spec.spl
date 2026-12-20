@@ -1,0 +1,170 @@
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+"""
+## Purpose and audience
+Two driver module tables, `native_parsed_classifications` (module name ->
+"this module has no code of its own") and `native_parsed_objectless_proofs`
+(module name -> proof text), are config-selected collection sites. This spec
+shows that the driver records and reads a module the same way whether each
+table is its builtin Dict (the default) or a selected alternative map, and that
+with nothing selected the Dict really is the store. Readers are driver authors
+who convert another table and want to see the seam pattern in use.
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/driver/driver_collection_sites_spec.spl
+Select the tables with SIMPLE_COLLECTION_POLICY_SDN=<rules file>; unset keeps
+both on the builtin Dict.
+## Compatibility and limitations
+Interpreter lane. The two driver methods are called directly on a fresh
+driver; no source is compiled. The third use site, the frozen-objectless check
+inside the native object loop of `driver_aot_native_output.spl`, reads through
+`driver_native_parsed_objectless_proof_stored_v1`, which is called directly;
+the loop itself needs a full native build and is not reached here.
+## Verification guidance and troubleshooting
+A record that differs between "off" and a selected algorithm means a use site
+reads one store and writes the other: check that every site of the table tests
+the same `*_alt` handle.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# config/data_policy/compiler_collections_v1.sdn
+# @req REQ-COLLDRV-01 REQ-COLLDRV-02
+# @manual_section: Driver module tables as selected collection sites
+
+use std.spec.*
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{driver_native_parsed_objectless_proof_stored_v1}
+use compiler.common.data.collection_site_alt_v1.{site_alt_text_bool_algorithm_v1, site_alt_text_text_algorithm_v1}
+use std.nogc_sync_mut.io_runtime.{env_set, env_remove_process}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.common.driver_source_file.{SourceFile}
+use compiler.common.data.collection_site_select_v1.{collection_site_select_install_v1, collection_site_select_clear_v1, COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS, COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS}
+use compiler.common.data.collection_site_alt_v1.{site_alt_text_bool_len_v1, site_alt_text_text_len_v1, site_alt_text_text_has_v1}
+
+# A cache key and a source identity are sha256 hex texts; the binding rejects any other length.
+val HEX64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn facade() -> SourceFile:
+    SourceFile(path: "sites/facade.spl", content: "export use sites.impl.*\n", module_name: "sites.facade")
+
+fn bodyful() -> SourceFile:
+    SourceFile(path: "sites/impl.spl", content: "fn run() -> i64:\n    1\n", module_name: "sites.impl")
+
+# What the driver answers for the two modules after recording them: the cache
+# record kind of each (text before the first ':'), and of a module never recorded.
+fn record_kinds(algorithm: text) -> [text]:
+    collection_site_select_clear_v1()
+    if algorithm != "off":
+        val installed = collection_site_select_install_v1(
+            [COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS, COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS],
+            [algorithm, algorithm])
+        expect(installed.is_ok()).to_equal(true)
+    var driver = CompilerDriver.create(driver_core_compile_options_default())
+    driver.ctx.source_identities_owner = [HEX64, HEX64, HEX64]
+    val unknown = SourceFile(path: "sites/unknown.spl", content: "", module_name: "sites.unknown")
+    var kinds: [text] = [driver.native_parser_cache_record_v1(HEX64, facade(), 0)]
+    driver.capture_native_parsed_objectless_v1(true, facade())
+    driver.capture_native_parsed_objectless_v1(false, bodyful())
+    kinds.push(driver.native_parser_cache_record_v1(HEX64, facade(), 0).split(":")[0])
+    kinds.push(driver.native_parser_cache_record_v1(HEX64, bodyful(), 1).split(":")[0])
+    kinds.push(driver.native_parser_cache_record_v1(HEX64, unknown, 2))
+    kinds.push(driver.native_parser_cache_record_v1("", facade(), 0))
+    if algorithm == "off":
+        kinds.push("dict:{driver.ctx.native_parsed_classifications.len()}:{driver.ctx.native_parsed_classifications_alt}")
+    else:
+        kinds.push("alt:{site_alt_text_bool_len_v1(driver.ctx.native_parsed_classifications_alt)}:{driver.ctx.native_parsed_classifications.len()}")
+    collection_site_select_clear_v1()
+    kinds
+
+describe "driver module tables as selected collection sites":
+    it "records a module as objectless or bodyful and answers nothing for an unrecorded one":
+        # @req REQ-COLLDRV-01
+        step("With nothing selected the builtin Dict is the store")
+        val off = record_kinds("off")
+        expect(off[0]).to_equal("")
+        expect(off[1]).to_equal("objectless")
+        expect(off[2]).to_equal("bodyful")
+        expect(off[3]).to_equal("")
+        expect(off[4]).to_equal("")
+        expect(off[5]).to_equal("dict:2:-1")  # oracle: two modules recorded in the Dict; -1 is the "not selected" handle
+
+    it "answers the same records from a linear, hash or ordered table":
+        # @req REQ-COLLDRV-02
+        val off = record_kinds("off")
+        for algorithm in ["linear", "hash", "ordered"]:
+            step("Both tables selected as {algorithm}")
+            val on = record_kinds(algorithm)
+            expect(on[0]).to_equal(off[0])
+            expect(on[1]).to_equal(off[1])
+            expect(on[2]).to_equal(off[2])
+            expect(on[3]).to_equal(off[3])
+            expect(on[4]).to_equal(off[4])
+            expect(on[5]).to_equal("alt:2:0")  # oracle: two modules in the alternative map, none in the unused Dict
+
+    it "keeps an objectless proof only for a module recorded as objectless":
+        # @req REQ-COLLDRV-02
+        for algorithm in ["off", "hash"]:
+            step("Proof table with {algorithm}")
+            collection_site_select_clear_v1()
+            if algorithm != "off":
+                val installed = collection_site_select_install_v1([COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS], [algorithm])
+                expect(installed.is_ok()).to_equal(true)
+            var driver = CompilerDriver.create(driver_core_compile_options_default())
+            driver.capture_native_parsed_objectless_v1(true, facade())
+            driver.capture_native_parsed_objectless_v1(false, bodyful())
+            val alt = driver.ctx.native_parsed_objectless_proofs_alt
+            val proofs = if alt < 0: driver.ctx.native_parsed_objectless_proofs.len() else: site_alt_text_text_len_v1(alt)
+            val has_bodyful = if alt < 0: driver.ctx.native_parsed_objectless_proofs.has("sites.impl") else: site_alt_text_text_has_v1(alt, "sites.impl")
+            expect(has_bodyful).to_equal(false)
+            expect(proofs <= 1).to_equal(true)
+            step("Recording the facade again as bodyful drops its proof")
+            driver.capture_native_parsed_objectless_v1(false, facade())
+            val left = if alt < 0: driver.ctx.native_parsed_objectless_proofs.len() else: site_alt_text_text_len_v1(alt)
+            expect(left).to_equal(0)  # oracle: no module is objectless any more
+            collection_site_select_clear_v1()
+
+    it "writes no proof for an objectless module whose source has no path":
+        # @req REQ-COLLDRV-02
+        for algorithm in ["off", "ordered"]:
+            step("A proof needs a module name, a path and a source digest; without a path none is stored ({algorithm})")
+            collection_site_select_clear_v1()
+            if algorithm != "off":
+                val installed = collection_site_select_install_v1([COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS], [algorithm])
+                expect(installed.is_ok()).to_equal(true)
+            var driver = CompilerDriver.create(driver_core_compile_options_default())
+            driver.capture_native_parsed_objectless_v1(true, SourceFile(path: "", content: "", module_name: "sites.pathless"))
+            val alt = driver.ctx.native_parsed_objectless_proofs_alt
+            val proofs = if alt < 0: driver.ctx.native_parsed_objectless_proofs.len() else: site_alt_text_text_len_v1(alt)
+            expect(proofs).to_equal(0)  # oracle: the only recorded module produced no proof
+            collection_site_select_clear_v1()
+
+    it "answers the stored proof that the native object loop reads, from either store":
+        # @req REQ-COLLDRV-02
+        for algorithm in ["off", "hash"]:
+            step("The native object loop reads a module's proof through one lookup ({algorithm})")
+            collection_site_select_clear_v1()
+            if algorithm != "off":
+                val installed = collection_site_select_install_v1([COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS], [algorithm])
+                expect(installed.is_ok()).to_equal(true)
+            var driver = CompilerDriver.create(driver_core_compile_options_default())
+            driver.capture_native_parsed_objectless_v1(true, facade())
+            driver.capture_native_parsed_objectless_v1(false, bodyful())
+            val stored = driver_native_parsed_objectless_proof_stored_v1(driver.ctx, "sites.facade")
+            expect(stored.is_some()).to_equal(true)
+            expect(stored.unwrap().len()).to_equal(64)  # oracle: a proof is a sha256 hex digest
+            expect(driver_native_parsed_objectless_proof_stored_v1(driver.ctx, "sites.impl").is_some()).to_equal(false)  # oracle: a bodyful module has no proof
+            collection_site_select_clear_v1()
+
+    it "selects the driver tables from the policy file named by the environment":
+        # @req REQ-COLLDRV-01
+        step("CompilerDriver.create latches the shipped policy when SIMPLE_COLLECTION_POLICY_SDN names it")
+        collection_site_select_clear_v1()
+        env_set("SIMPLE_COLLECTION_POLICY_SDN", "config/data_policy/compiler_collections_v1.sdn")
+        var driver = CompilerDriver.create(driver_core_compile_options_default())
+        val _removed = env_remove_process("SIMPLE_COLLECTION_POLICY_SDN")
+        val classes = driver.ctx.native_parsed_classifications_alt
+        val proofs = driver.ctx.native_parsed_objectless_proofs_alt
+        expect(classes >= 0).to_equal(true)
+        expect(proofs >= 0).to_equal(true)
+        expect(site_alt_text_bool_algorithm_v1(classes)).to_equal("linear")  # oracle: the shipped file pins classifications to linear
+        expect(site_alt_text_text_algorithm_v1(proofs)).to_equal("hash")  # oracle: and objectless proofs to hash
+        collection_site_select_clear_v1()

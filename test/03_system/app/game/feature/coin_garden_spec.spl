@@ -1,0 +1,172 @@
+# @manual_section: primary
+# @req REQ-GAME-007
+# @req NFR-GAME-001
+# @cover src/lib/nogc_sync_mut/game2d/host/game2d_host.spl 85%
+# @cover examples/11_advanced/game2d/coin_garden/src/main.spl 80%
+"""
+# Coin Garden End-to-End 2D Vertical Slice
+
+**Feature ID:** #GAME-2D-COIN-007
+**Category:** Game Framework
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_game_framework.md
+**Plan:** doc/03_plan/app/game_platform/simple_game_framework_carbon_review_replan_2026-12-06.md
+**Architecture:** doc/04_architecture/app/game_platform/simple_game_framework.md
+**Design:** doc/05_design/app/game_platform/simple_game_framework_carbon_architecture_v1.md
+**Research:** doc/01_research/local/simple_game_framework.md
+
+## Purpose and Audience
+This specification validates the first-party **Coin Garden** 2D platformer vertical
+slice for authors and release QA, exercising real `Game2D` gameplay rules,
+coalesced colliders, checkpoint respawn, score-gated exit logic, multi-rate
+replay parity, and standalone headless binary execution.
+
+## Scope, Assumptions and Preconditions
+- **Scope:** `examples/11_advanced/game2d/coin_garden/data/game.sdn`, `course.sdn`, and `src/main.spl`.
+- **Preconditions:** Canonical Coin Garden project files present on disk; `SIMPLE_LIB=src/lib` and `bin/simple`.
+
+## Overview
+1. Give `coin_1` two overlapping colliders, walk across it, and verify `score == 1` (single claim).
+2. Advance across `ledge` (`coin_2`, `score == 2`) to `garden`, activate `midway`, fall below `-5.0`,
+   and verify respawn at `midway` preserves `score == 2` while invalidating the previous avatar handle.
+3. Visit `gate` with `score == 2` -> `is_finished() == false`.
+4. Collect `coin_3` (`score == 3`) and touch `gate` -> `is_finished() == true` and `finish_count == 1`.
+5. Run `examples/11_advanced/game2d/coin_garden/src/main.spl` with `SIMPLE_GAME_HEADLESS=1 SIMPLE_GAME_MAX_FRAMES=5`
+   and verify exit code `0`.
+
+## Syntax
+```simple
+use std.game2d.{GameTest}
+```
+
+## Operator workflow and Verification
+```bash
+SIMPLE_LIB=src/lib bin/simple test test/03_system/app/game/feature/coin_garden_spec.spl --mode=interpreter
+```
+
+## Troubleshooting and Evidence
+- Reaching `gate` before collecting 3 coins must leave the course open so returning with coin 3 finishes cleanly.
+- Dual colliders on `coin_1` coalesce into a single overlap claim event per `(object_id, player_id)`.
+- Retained evidence: Coin Garden playthrough assertions, respawn handle invalidation check, and `main.spl` headless exit code 0.
+
+## Compatibility and limitations
+Exercises the full Coin Garden course deterministically via `GameTest` and headless CLI runner.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.game.{ObjectId, InputContext, ActionFrame, action_frame_from_controller}
+use std.game2d.{GameTest}
+use app.io.mod.{process_run}
+
+val COIN_GARDEN_DIR: text = "examples/11_advanced/game2d/coin_garden"
+val COIN_GARDEN_MANIFEST: text = "examples/11_advanced/game2d/coin_garden/data/game.sdn"
+
+fn _abs_f(v: f64) -> f64:
+    if v < 0.0: -v else: v
+
+fn _step_until_x(gt: GameTest, dir_x: f64, target_x: f64, max_ticks: i64):
+    var i: i64 = 0
+    while i < max_ticks:
+        if dir_x > 0.0 and gt.player_x() >= target_x:
+            return
+        if dir_x < 0.0 and gt.player_x() <= target_x:
+            return
+        gt.step(action_frame_from_controller(dir_x, 0.0, false, false, false, false, InputContext.Gameplay))
+        i = i + 1
+
+fn _wait_grounded(gt: GameTest, max_ticks: i64):
+    var i: i64 = 0
+    while i < max_ticks:
+        if gt.host.grounded:
+            return
+        gt.step(action_frame_from_controller(0.0, 0.0, false, false, false, false, InputContext.Gameplay))
+        i = i + 1
+
+fn _jump_to_x(gt: GameTest, dir_x: f64, release_x: f64, air_ticks: i64):
+    gt.step(action_frame_from_controller(dir_x, 0.0, true, true, false, false, InputContext.Gameplay))
+    var i: i64 = 1
+    while i < air_ticks:
+        val moving = (dir_x > 0.0 and gt.player_x() < release_x) or (dir_x < 0.0 and gt.player_x() > release_x)
+        val mx = if moving: dir_x else: 0.0
+        gt.step(action_frame_from_controller(mx, 0.0, true, false, false, false, InputContext.Gameplay))
+        if not moving and gt.host.grounded:
+            return
+        i = i + 1
+
+describe "Coin Garden End-to-End 2D Course":
+    it "completes Coin Garden: dual-collider claim, checkpoint respawn, 2-coin lock, 3-coin single finish":
+        # @req REQ-GAME-007
+        # @req NFR-GAME-001
+        step("Open Coin Garden manifest and enable dual colliders on coin_1")
+        var gt = GameTest.open(COIN_GARDEN_MANIFEST).unwrap().with_coin_garden_rules()
+        gt.host.scene.set_pickup_collider_count(ObjectId.literal("coin_1"), 2)
+
+        step("Walk across meadow to collect coin_1 despite 2 colliders")
+        _step_until_x(gt, 1.0, 1.8, 60)
+        _wait_grounded(gt, 20)
+        # oracle: dual-collider coin_1 claims exactly once
+        expect(gt.score()).to_equal(1)
+
+        step("Jump onto ledge to collect coin_2, then advance onto garden and midway checkpoint")
+        _jump_to_x(gt, 1.0, 6.0, 70)
+        _wait_grounded(gt, 20)
+        _step_until_x(gt, 1.0, 6.1, 20)
+        # oracle: collecting coin_2 increments score to 2
+        expect(gt.score()).to_equal(2)
+
+        _jump_to_x(gt, 1.0, 10.0, 70)
+        _wait_grounded(gt, 20)
+        _step_until_x(gt, 1.0, 10.2, 25)
+        # oracle: midway checkpoint activated
+        expect(gt.active_checkpoint_id()).to_equal("midway")
+
+        step("Drop off garden left edge below -5.0 and verify checkpoint respawn at midway")
+        val handle_before_fall = gt.avatar_handle()
+        _step_until_x(gt, -1.0, 7.4, 50)
+        var fall_ticks: i64 = 0
+        while fall_ticks < 90:
+            gt.step(action_frame_from_controller(0.0, 0.0, false, false, false, false, InputContext.Gameplay))
+            if not gt.require_avatar(handle_before_fall):
+                fall_ticks = 90
+            fall_ticks = fall_ticks + 1
+        # oracle: falling below -5.0 invalidates old avatar handle and respawns at midway while preserving score 2
+        expect(gt.require_avatar(handle_before_fall)).to_equal(false)
+        expect(gt.require_avatar(gt.avatar_handle())).to_equal(true)
+        expect(_abs_f(gt.player_x() - 10.0) < 0.25).to_equal(true)
+        expect(gt.score()).to_equal(2)
+
+        step("Verify reaching gate with 2 coins stays locked (jump over coin_3 to finish_bank)")
+        _wait_grounded(gt, 20)
+        _jump_to_x(gt, 1.0, 15.8, 80)
+        _wait_grounded(gt, 20)
+        _step_until_x(gt, 1.0, 17.0, 40)
+        # oracle: score is still 2 at gate, so course does not finish
+        expect(gt.score()).to_equal(2)
+        expect(gt.is_finished()).to_equal(false)
+
+        step("Return to collect coin_3 (score = 3) and enter gate again to finish once")
+        _step_until_x(gt, -1.0, 15.4, 40)
+        _wait_grounded(gt, 10)
+        _jump_to_x(gt, -1.0, 12.0, 70)
+        _wait_grounded(gt, 20)
+        _step_until_x(gt, -1.0, 12.0, 30)
+        # oracle: coin_3 collected, score equals 3
+        expect(gt.score()).to_equal(3)
+
+        _jump_to_x(gt, 1.0, 17.0, 80)
+        _wait_grounded(gt, 20)
+        _step_until_x(gt, 1.0, 17.0, 40)
+        # oracle: entering gate with 3 coins finishes exactly once
+        expect(gt.is_finished()).to_equal(true)
+        expect(gt.finish_count()).to_equal(1)
+
+    it "executes Coin Garden src/main.spl headlessly for 5 frames cleanly":
+        # @req REQ-GAME-007
+        step("Run examples/11_advanced/game2d/coin_garden/src/main.spl with bounded headless frame env")
+        val res = process_run(
+            "sh",
+            ["-c", "cd '{COIN_GARDEN_DIR}' && SIMPLE_LIB=../../../../src/lib SIMPLE_GAME_HEADLESS=1 SIMPLE_GAME_MAX_FRAMES=5 ../../../../bin/simple run src/main.spl"]
+        )
+        # oracle: Coin Garden main.spl exits with status 0
+        expect(res.2).to_equal(0)

@@ -1,0 +1,238 @@
+"""
+## Purpose and audience
+
+Regression evidence for Option flow-narrowing after an early-return guard,
+written for the compiler engineers who own narrowing in the type checker and
+native trait dispatch. The motivating defect: in
+`src/lib/gc_async_mut/gpu/engine2d/engine.spl`
+(`acquire_shared_vulkan_offscreen_pooled`) the shape
+
+    val active = self.vulkan_backend
+    if active.is_none():
+        return Err(...)
+    var parent = active
+    self.backend = parent          # backend: RenderBackend
+
+was reported to fail self-hosted `native-build` with
+`missing native trait implementation: RenderBackend for` (empty type name),
+while the same shape with `val` compiles. The cause is not asserted here.
+
+## Operator workflow
+
+Each helper below is one guard shape x one binding kind x one trait-typed
+sink (field, parameter, return, nested Option field, `me` method on self).
+The `it` blocks assert the runtime value, including the None path. On the
+Rust seed `test` lane all examples pass (2026-11-29). The `var` cases are the
+native-lane regression targets; the `val` cases are the control.
+
+## Compatibility and limitations
+
+A green seed run proves value semantics only; it does not prove the native
+trait coercion of a narrowed `var` binding.
+"""
+# @cover src/compiler/30.types
+# @manual_section: Option narrowing into trait-typed sinks
+
+use std.spec.step
+
+use std.spec
+
+
+trait Shape:
+    fn area() -> i64
+
+
+class Sq:
+    side: i64
+
+
+impl Shape for Sq:
+    fn area() -> i64:
+        self.side * self.side
+
+
+class Inner:
+    sq: Sq? = None
+
+
+class Holder:
+    shape: Shape
+    opt: Sq? = None
+    inner: Inner? = None
+
+
+impl Holder:
+    me adopt_var() -> i64:
+        val active = self.opt
+        if active.is_none():
+            return -1
+        var parent = active
+        self.shape = parent
+        self.shape.area()
+
+    me adopt_val() -> i64:
+        val active = self.opt
+        if active.is_none():
+            return -1
+        val parent = active
+        self.shape = parent
+        self.shape.area()
+
+
+fn take_shape(s: Shape) -> i64:
+    s.area()
+
+
+# --- is_none() early return -> trait-typed field -------------------------
+
+fn field_var_after_is_none(h: Holder) -> i64:
+    val active = h.opt
+    if active.is_none():
+        return -1
+    var parent = active
+    h.shape = parent
+    h.shape.area()
+
+
+fn field_val_after_is_none(h: Holder) -> i64:
+    val active = h.opt
+    if active.is_none():
+        return -1
+    val parent = active
+    h.shape = parent
+    h.shape.area()
+
+
+# --- `if not x.is_some(): return` -> trait-typed parameter ----------------
+
+fn param_var_after_not_is_some(o: Sq?) -> i64:
+    if not o.is_some():
+        return -1
+    var p = o
+    take_shape(p)
+
+
+fn param_val_after_not_is_some(o: Sq?) -> i64:
+    if not o.is_some():
+        return -1
+    val p = o
+    take_shape(p)
+
+
+# --- `match x: None: return` -> trait-typed return ------------------------
+
+fn return_var_after_match_none(o: Sq?) -> Shape:
+    match o:
+        None:
+            return Sq(side: 0)
+        _: pass
+    var p = o
+    p
+
+
+fn return_val_after_match_none(o: Sq?) -> Shape:
+    match o:
+        None:
+            return Sq(side: 0)
+        _: pass
+    val p = o
+    p
+
+
+# --- is_none() early return -> trait-typed return -------------------------
+
+fn return_var_after_is_none(o: Sq?) -> Shape:
+    if o.is_none():
+        return Sq(side: 0)
+    var p = o
+    p
+
+
+# --- nested Option field (h.inner.sq) -> trait-typed field ----------------
+
+fn nested_var_after_is_none(h: Holder) -> i64:
+    if h.inner.is_none():
+        return -1
+    val inn = h.inner.unwrap()
+    val cand = inn.sq
+    if cand.is_none():
+        return -2
+    var p = cand
+    h.shape = p
+    h.shape.area()
+
+
+fn nested_val_after_is_none(h: Holder) -> i64:
+    if h.inner.is_none():
+        return -1
+    val inn = h.inner.unwrap()
+    val cand = inn.sq
+    if cand.is_none():
+        return -2
+    val p = cand
+    h.shape = p
+    h.shape.area()
+
+
+fn holder_with(o: Sq?) -> Holder:
+    Holder(shape: Sq(side: 1), opt: o)
+
+
+describe "Option narrowing after an early-return guard":
+    """
+    A binding taken from an Option after the None path has returned must be
+    usable as the payload type, for `var` exactly as for `val`.
+    """
+
+    it "assigns a var narrowed by is_none() into a trait-typed field":
+        step("narrow `h.opt` with an is_none early return, bind with var, store in `h.shape`")
+        expect(field_var_after_is_none(holder_with(Some(Sq(side: 3))))).to_equal(9)
+        expect(field_var_after_is_none(holder_with(None))).to_equal(-1)
+
+    it "assigns a val narrowed by is_none() into a trait-typed field":
+        step("same shape with val (control)")
+        expect(field_val_after_is_none(holder_with(Some(Sq(side: 3))))).to_equal(9)
+        expect(field_val_after_is_none(holder_with(None))).to_equal(-1)
+
+    it "assigns a var narrowed inside a me method into self's trait field":
+        step("the engine2d shape: self.opt -> var parent -> self.shape")
+        var h = holder_with(Some(Sq(side: 4)))
+        expect(h.adopt_var()).to_equal(16)
+        var miss = holder_with(None)
+        expect(miss.adopt_var()).to_equal(-1)
+
+    it "assigns a val narrowed inside a me method into self's trait field":
+        var h = holder_with(Some(Sq(side: 4)))
+        expect(h.adopt_val()).to_equal(16)
+
+    it "passes a var narrowed by `not is_some()` to a trait-typed parameter":
+        step("narrow with `if not o.is_some(): return`, bind with var, pass as Shape")
+        expect(param_var_after_not_is_some(Some(Sq(side: 5)))).to_equal(25)
+        expect(param_var_after_not_is_some(None)).to_equal(-1)
+
+    it "passes a val narrowed by `not is_some()` to a trait-typed parameter":
+        expect(param_val_after_not_is_some(Some(Sq(side: 5)))).to_equal(25)
+
+    it "returns a var narrowed by `match None: return` as a trait value":
+        step("narrow with a returning None arm, bind with var, return as Shape")
+        expect(return_var_after_match_none(Some(Sq(side: 6))).area()).to_equal(36)
+        expect(return_var_after_match_none(None).area()).to_equal(0)
+
+    it "returns a val narrowed by `match None: return` as a trait value":
+        expect(return_val_after_match_none(Some(Sq(side: 6))).area()).to_equal(36)
+
+    it "returns a var narrowed by is_none() as a trait value":
+        expect(return_var_after_is_none(Some(Sq(side: 7))).area()).to_equal(49)
+        expect(return_var_after_is_none(None).area()).to_equal(0)
+
+    it "assigns a var narrowed from a nested Option field into a trait field":
+        step("narrow h.inner then inner.sq, bind with var, store in h.shape")
+        val h = Holder(shape: Sq(side: 1), inner: Some(Inner(sq: Some(Sq(side: 3)))))
+        expect(nested_var_after_is_none(h)).to_equal(9)
+        val empty = Holder(shape: Sq(side: 1), inner: Some(Inner(sq: None)))
+        expect(nested_var_after_is_none(empty)).to_equal(-2)
+        expect(nested_var_after_is_none(holder_with(None))).to_equal(-1)
+
+    it "assigns a val narrowed from a nested Option field into a trait field":
+        val h = Holder(shape: Sq(side: 1), inner: Some(Inner(sq: Some(Sq(side: 3)))))
+        expect(nested_val_after_is_none(h)).to_equal(9)

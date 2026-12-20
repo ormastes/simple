@@ -1,0 +1,153 @@
+# Failing-first unit/perf spec for TODO 640 (advance_time publish coalescing)
+# and TODO 697 (click default-action publish path).
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_find_by_id, be_dom_get_attr, be_dom_get_text_content
+}
+use std.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+fn _make_rows_page(rows: i64, script_html: text) -> text:
+    var parts: [text] = []
+    parts.push("<html><body><button id='btn'>Click</button><input id='cb' type='checkbox'><div id='out'>0</div><table>")
+    var i = 0
+    while i < rows:
+        parts.push("<tr id='r{i}'><td>row {i}</td><td>val {i}</td></tr>")
+        i = i + 1
+    parts.push("</table>")
+    parts.push(script_html)
+    parts.push("</body></html>")
+    parts.join("")
+
+describe "TODO 640: advance_time coalesced DOM publish":
+    it "coalesces 100 DOM-mutating interval turns in advance_time(1000) into one publish":
+        var session = BrowserSession.new()
+        val html = _make_rows_page(
+            40,
+            "<script>var n = 0; setInterval(function(){ n = n + 1; document.title = 't' + n; document.getElementById('out').textContent = 'row-' + n; }, 10);</script>"
+        )
+        expect(session.open_html("https://example.test/batch", html).is_ok()).to_equal(true)
+        val rev_before = session.dom_revision
+        val ran = session.advance_time(1000)
+        expect(ran).to_be_greater_than(99)
+        expect(session.current_title).to_equal("t100")
+        val out_node = be_dom_find_by_id(session.current_dom, "out").unwrap()
+        expect(be_dom_get_text_content(out_node)).to_equal("row-100")
+        expect(session.dom_revision - rev_before).to_equal(1)
+
+    it "flushes mid-jump when interval mutates history or replaces document":
+        var session = BrowserSession.new()
+        val html = (
+            "<html><body><div id='out'>0</div><script>" +
+            "var n = 0; setInterval(function(){ " +
+            "n = n + 1; " +
+            "document.getElementById('out').textContent = 's' + n; " +
+            "if (n === 2) { history.pushState({}, '', '/step2'); } " +
+            "}, 10);</script></body></html>"
+        )
+        expect(session.open_html("https://example.test/nav", html).is_ok()).to_equal(true)
+        val _ = session.advance_time(40)
+        expect(session.current_url).to_equal("https://example.test/step2")
+        val out_node = be_dom_find_by_id(session.current_dom, "out").unwrap()
+        expect(be_dom_get_text_content(out_node)).to_equal("s4")
+        expect(session.history.len()).to_equal(2)
+
+    it "preserves rollback on invalid document during batched advance_time":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/atomic",
+            "<html><body><p>stable</p></body></html>"
+        ).is_ok()).to_equal(true)
+        session.broker_network_policy = true
+        expect(session.eval_script(
+            "setInterval(function(){ document.cookie='leak=1'; document.body.innerHTML='<p>bad</p>'; }, 10);"
+        ).is_ok()).to_equal(true)
+        val saved_index = session.current_dom_identity_index().unwrap()
+        val saved_body = session.current_body_html
+        session.dom_identity_index = nil
+        expect(session.advance_time(50)).to_equal(0)
+        expect(session.current_body_html).to_equal(saved_body)
+        expect(session.cookie_header_for_request("https://example.test/atomic")).to_equal("")
+        session.dom_identity_index = Some(saved_index)
+        expect(session.advance_time(50)).to_be_greater_than(0)
+        expect(session.current_body_html).to_contain("<p>bad</p>")
+
+describe "TODO 697: click default-action publish path":
+    it "publishes button focus and checkbox default actions on 2000-row page in O(1) time without full-tree re-walks":
+        var session = BrowserSession.new()
+        val html = _make_rows_page(2000, "")
+        expect(session.open_html("https://example.test/click2k", html).is_ok()).to_equal(true)
+        val btn = be_dom_find_by_id(session.current_dom, "btn").unwrap()
+        val btn_route = DomNodeRoute(generation: session.document_generation(), node_id: btn.node_id)
+        val cb = be_dom_find_by_id(session.current_dom, "cb").unwrap()
+        val cb_route = DomNodeRoute(generation: session.document_generation(), node_id: cb.node_id)
+
+        val rev0 = session.dom_revision
+        val c1_t0 = time_now_unix_micros()
+        val c1 = session.dispatch_dom_event_route(btn_route, "click", true, true)
+        val c1_t1 = time_now_unix_micros()
+        expect(c1.is_ok()).to_equal(true)
+        val btn_after = be_dom_find_by_id(session.current_dom, "btn").unwrap()
+        expect(be_dom_get_attr(btn_after, "data-focused")).to_equal("true")
+        expect(session.focused_dom_route().unwrap().node_id).to_equal(btn.node_id)
+        # First click sets data-focused; avoid double-publish on button-activate + trailing _sync_runtime_body_from_dom
+        expect(session.dom_revision - rev0).to_be_less_than(2)
+        expect(c1_t1 - c1_t0).to_be_less_than(1000000)
+
+        # Second click on already-focused button with no JS listener should publish 0 extra snapshots
+        val rev1 = session.dom_revision
+        val c2_t0 = time_now_unix_micros()
+        val c2 = session.dispatch_dom_event_route(btn_route, "click", true, true)
+        val c2_t1 = time_now_unix_micros()
+        expect(c2.is_ok()).to_equal(true)
+        expect(session.dom_revision - rev1).to_equal(0)
+        expect(c2_t1 - c2_t0).to_be_less_than(500000)
+
+        # Checkbox click updates checked state without redundant _sync_runtime_body_from_dom re-walk
+        val cb_t0 = time_now_unix_micros()
+        val cb_res = session.dispatch_dom_event_route(cb_route, "click", true, true)
+        val cb_t1 = time_now_unix_micros()
+        expect(cb_res.is_ok()).to_equal(true)
+        val cb_after = be_dom_find_by_id(session.current_dom, "cb").unwrap()
+        expect(be_dom_get_attr(cb_after, "checked")).to_equal("checked")
+        expect(cb_t1 - cb_t0).to_be_less_than(1000000)
+
+    it "skips redundant publish_dom_snapshot tree walk on non-structural JS click listener and checkbox sync":
+        var session = BrowserSession.new()
+        val html = _make_rows_page(
+            150,
+            "<script>var c = 0; document.getElementById('btn').addEventListener('click', function(){ c = c + 1; document.getElementById('out').textContent = String(c); });</script>"
+        )
+        expect(session.open_html("https://example.test/click150", html).is_ok()).to_equal(true)
+        val btn = be_dom_find_by_id(session.current_dom, "btn").unwrap()
+        val route = DomNodeRoute(generation: session.document_generation(), node_id: btn.node_id)
+        val cb = be_dom_find_by_id(session.current_dom, "cb").unwrap()
+        val cb_route = DomNodeRoute(generation: session.document_generation(), node_id: cb.node_id)
+
+        val r1 = session.dispatch_dom_event_route(route, "click", true, true)
+        expect(r1.is_ok()).to_equal(true)
+        val out_node = be_dom_find_by_id(session.current_dom, "out").unwrap()
+        expect(be_dom_get_text_content(out_node)).to_equal("1")
+
+        # Second click on already-focused button with no default-action DOM delta: 1 publish from JS sync
+        val rev_before = session.dom_revision
+        val r2 = session.dispatch_dom_event_route(route, "click", true, true)
+        expect(r2.is_ok()).to_equal(true)
+        val out_node2 = be_dom_find_by_id(session.current_dom, "out").unwrap()
+        expect(be_dom_get_text_content(out_node2)).to_equal("2")
+        expect(session.dom_revision - rev_before).to_equal(1)
+
+        # Checkbox click updates both DOM and JS runtime host mirrors accurately
+        val cb_res = session.dispatch_dom_event_route(cb_route, "click", true, true)
+        expect(cb_res.is_ok()).to_equal(true)
+        val cb_after = be_dom_find_by_id(session.current_dom, "cb").unwrap()
+        expect(be_dom_get_attr(cb_after, "checked")).to_equal("checked")
+        match session.eval_script("document.getElementById('cb').checked"):
+            Ok(JsValue.Boolean(b)): expect(b).to_equal(true)
+            Ok(_): fail("expected boolean checked")
+            Err(e): fail("eval failed: {e}")

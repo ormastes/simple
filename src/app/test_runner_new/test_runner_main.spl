@@ -1,0 +1,1730 @@
+# Test Runner Main Orchestration
+#
+# Main test runner entry point and orchestration logic.
+# Supports DB writes, parallel execution, feature DB, and doc generation.
+#
+# Split into:
+#   - test_runner_config.spl: CLI args, env propagation, mode conversion, run management
+#   - test_runner_modes.spl: Execution modes (doctest, combined, parallel, container),
+#                            result parsing, categorization, warnings, database updates
+
+use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source, spec_aux_lane_timeout_ms}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
+use std.nogc_sync_mut.spec.dir_prevention.{DIR_PREVENTION_ENV, dir_prevention_env_value}
+use std.nogc_sync_mut.host_limits.{host_limit_value}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_exists, file_atomic_write}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.io_runtime.{get_args, getpid}
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestExecutionMode, TestFileResult, TestOptions, TestRunResult, TEST_OUTPUT_CAPTURE_BYTES, classify_test_run_result, test_run_outcome_exit_code, test_empty_selection_is_success, test_file_result_is_unverified, test_file_result_outcome_class}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options, resolve_session_daemon_options, apply_test_host_config_defaults}
+use app.test_runner.nogc_sync_mut.test_lane_plan.{plan_test_lanes}
+use app.test_runner.nogc_sync_mut.test_kinds_args.{test_kind_requested, test_kind_strip_args, test_kind_validation_error, test_kind_is_external, test_kind_perf_path}
+use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_library_lanes_error, native_test_library_mode_error, native_test_library_resume_error}
+use std.nogc_sync_mut.test_runner.compiler_select.{select_test_child_binary}
+use app.test_runner.nogc_sync_mut.test_config.{TestConfig, load_test_config}
+use std.nogc_sync_mut.test_runner.test_runner_files.{discover_test_files, discover_test_files_fast, print_discovery_summary, strip_ansi, file_has_di_test_tag, is_skip_marker_file, count_skip_marker_cases, save_manifest_from_discovery, order_tests_by_duration, validate_system_test_covers, partition_serial_test_files}
+use std.nogc_sync_mut.test_runner.mode_filter.{path_mode_matches}
+use std.spec.in_development.{in_development_summary_line}
+use app.test_runner.nogc_sync_mut.in_development_policy.{file_is_in_development, in_development_adjust}
+use std.spec.requires_feature.{spec_required_features, feature_env_names, disabled_required_features, feature_skip_line, feature_skip_summary_line, feature_disabled_reason}
+use std.spec.platform_os.{platform_os_skip_reason, platform_skip_line, platform_skip_summary_line, is_platform_skip_reason}
+use std.nogc_sync_mut.test_runner.test_runner_files.{file_get_platform_tags}
+use std.io_runtime.{host_os}
+use std.nogc_sync_mut.test_runner.test_manifest.{MANIFEST_PATH, manifest_load, manifest_save, manifest_is_fresh}
+use std.nogc_sync_mut.test_runner.test_manifest_scanner.{manifest_full_scan}
+use app.test_runner.nogc_sync_mut.source_route.{source_has_bdd_structure}
+use app.test_runner.nogc_sync_mut.test_runner_execute.{run_test_file_interpreter, run_test_file_smf, run_test_file_native, run_test_file_compile, run_test_file_safe_mode}
+use app.test_runner_new.test_composite_seam.{run_test_file_composite_via_lane}
+use app.test_runner.nogc_sync_mut.test_runner_output_core.{spec_test_run_sdn, print_result, print_summary}
+use app.test_runner_new.mcdc_gate_seam.{test_runner_mcdc_run_gate}
+use app.test_runner.nogc_sync_mut.test_runner_config.{resolve_effective_profile, report_free_mem, mode_to_str, propagate_env_vars, mcdc_mode_error_message, get_cli_args, get_flag_value, handle_run_management, has_run_management_flag}
+use app.test_runner_new.cover_admission.{cover_admitted_files, cover_append_failures}
+use app.test_runner_new.trace_worker_observation.{TraceWorkerObservation}
+use app.test_runner_new.trace_public_admission.{trace_public_qualification_args}
+use app.test_runner_new.trace_qualification_main.{qualify_trace_parent_in}
+use app.io.env_ops.{env_vars, cwd}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner_new.test_runner_worker_admission.{test_runner_admitted_worker_count, test_runner_auto_worker_budget_from_host_v1}
+# MEMORY DEBUG: groups 3-9 commented out to isolate memory usage
+# GROUP 3: Container
+# use sequential_container.{SequentialContainerConfig, sequential_container_run_all_tests}
+# use test_runner_container.container_detect_runtime
+use std.nogc_sync_mut.test_runner.test_runner_coverage.{setup_coverage, collect_coverage, print_coverage_summary, generate_coverage_reports, check_coverage_threshold, check_cover_annotation_thresholds, get_coverage_threshold, print_coverage_delta, coverage_evidence_publishable, coverage_session_should_finalize}
+# GROUP 4: Database & feature tracking -- recorded by the test-db lane child
+# (test_db_lane_main.spl) so the database modules stay out of this closure.
+use app.test_runner.nogc_sync_mut.test_db_record.{test_db_run_record_from_result, test_db_run_record_encode}
+use app.test_runner.nogc_sync_mut.test_db_trace_record.{TestDbTraceFile, TestDbTraceRecord, test_db_trace_record_encode}
+use app.test_runner.nogc_sync_mut.trace_transport.{validate_requested_trace_transport}
+use app.test_runner.nogc_sync_mut.test_executor_parsing.{find_simple_binary, shell_safe_child_binary_path}
+use app.cli.optional_tool_dispatch_v1.{optional_tool_dispatch_v1}
+# use test_db_types.*
+# use std.database.feature.{FeatureDatabase, load_feature_database, create_feature_database, FeatureStatus}
+# GROUP 5: Doc generation & sdoctest -- dispatched via test_doctest_lane_main.spl
+# so sdoctest/doctest_runner/test_runner_modes stay out of the slim-core closure.
+use std.nogc_sync_mut.io.file_ops.{file_remove}
+use app.test_runner_new.test_doctest_seam.{run_doctest_lanes_via_child}
+# Change-detection cache for incremental test runs
+use app.test_incremental_state_shared.{IncrementalTestState, incremental_test_state_new, incremental_test_state_load}
+# GROUP 6: Self-protection imports
+use app.test_runner.nogc_sync_mut.checkpoint.{checkpoint_load, checkpoint_exists, checkpoint_skip_completed, checkpoint_save, checkpoint_delete, checkpoint_resume_banner, make_empty_checkpoint, checkpoint_owned_claim, checkpoint_owned_retire}
+use app.test_runner.nogc_sync_mut.system_monitor.{system_exceeds_threshold, ensure_kill_monitor_running, is_linux}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use app.test_runner.nogc_sync_mut.shutdown.{shutdown_graceful}
+# GROUP 7: Parallel execution imports
+use app.test_runner.nogc_sync_mut.test_runner_async.{run_tests_parallel_with_monitoring, get_cpu_count}
+# GROUP 7: Lifecycle imports
+# use app.test_runner_new.runner_lifecycle.{cleanup_all_children, lifecycle_enable_heartbeat, lifecycle_send_heartbeat}
+# GROUP 7b: QEMU test runner + classification + session sharing seam
+use app.test_runner.nogc_sync_mut.parallel_progress.{persist_parallel_normal_progress}
+use app.test_runner_new.test_daemon_seam.{
+    TestDaemonConfig, test_daemon_config_default, TestResult,
+    TestSessionMeta, classify_test_session, separate_session_tests,
+    schedule_session_tests, schedule_session_file_paths, schedule_summary,
+    separate_qemu_tests, run_qemu_tests_all,
+    test_daemon_ensure_responsive, test_submit_and_wait, test_submit_native_and_wait,
+    aggregate_spec_file_verdict_line
+}
+val TRESP_COMPLETED: i64 = 2
+val TRESP_FAILED: i64 = 3
+val TRESP_CACHED: i64 = 6
+# GROUP 8: Signal handler imports (with fallback)
+# use app.test_runner_new.process_tracker.{tracker_kill_all_children, tracker_stop_all_containers}
+# GROUP 9: Closure warnings
+# use compiler.core.closure_analysis.{closure_warnings_get, closure_warnings_has}
+# GROUP 9: Call graph warnings
+# use compiler.core.call_graph.{call_graph_warnings_get, call_graph_warnings_has}
+
+# =========================================================================
+# Runner
+# =========================================================================
+
+val TEST_DB_LANE_ENTRY = "src/app/test_runner_new/test_db_lane_main.spl"
+
+fn trace_events_requested(result: TestRunResult) -> bool:
+    if (env_get("SIMPLE_TRACE_CASE_EVENTS") ?? "") == "1":
+        return true
+    for file_result in result.files:
+        if not file_result.cached and file_result.trace_case_events_sdn != "":
+            return true
+    false
+
+var _test_db_record_seq_v1: i64 = 0
+
+# reason: run timestamp integer builds PID-unique DB record path for concurrent runners
+@allow(primitive_api)
+pub fn test_db_record_path_v1(run_start: i64) -> text:
+    _test_db_record_seq_v1 = _test_db_record_seq_v1 + 1
+    "build/test_runner/test_db_record_{getpid()}_{run_start}_{_test_db_record_seq_v1}.txt"
+
+fn record_test_run_via_db_lane(result: TestRunResult, run_start: i64, run_end: i64, requested_timeout: SpecTimeoutSecs = SpecTimeoutSecs(value: 0)) -> Result<(), text>:
+    """Persist summary and optional SDN trace transport in the DB child."""
+    val trace_requested = trace_events_requested(result)
+    val record = test_db_run_record_from_result(result, run_start, run_end)
+    # A wholly rejected selection produced no test run to persist. Keep
+    # requested trace validation active even when there were no test rows.
+    if not trace_requested and record.files.len() == 0:
+        return Ok(())
+    var trace_validation_error = ""
+    if trace_requested:
+        match validate_requested_trace_transport(result.files):
+            case Ok(_): pass
+            case Err(reason): trace_validation_error = reason
+    val record_dir = "build/test_runner"
+    dir_create_all(record_dir)
+    val record_path = test_db_record_path_v1(run_start)
+    val trace_path = "{record_path}.trace.sdn"
+    var trace_rows: [TestDbTraceFile] = []
+    for file_result in result.files:
+        if not file_result.cached and file_result.trace_case_events_sdn != "":
+            trace_rows.push(TestDbTraceFile(path: file_result.path, events_sdn: file_result.trace_case_events_sdn))
+    var child_args: [text] = ["run", TEST_DB_LANE_ENTRY, "--record={record_path}"]
+    if trace_rows.len() > 0:
+        file_remove(trace_path)
+        # Always pass the expected path when events exist. A codec/write failure
+        # then becomes an explicit child-lane error after summary persistence.
+        child_args.push("--trace-record={trace_path}")
+        match test_db_trace_record_encode(TestDbTraceRecord(files: trace_rows)):
+            case Ok(encoded):
+                if not file_atomic_write(trace_path, encoded):
+                    print "Warning: could not write trace event transport {trace_path}"
+            case Err(reason):
+                print "Warning: could not encode trace event transport: {reason}"
+    if not file_write(record_path, test_db_run_record_encode(record)):
+        print "Warning: test database not updated: could not write {record_path}"
+        file_remove(trace_path)
+        if trace_requested:
+            return Err("trace and summary records could not be written")
+        return Ok(())
+    val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), child_args, spec_aux_lane_timeout_ms(requested_timeout), TEST_OUTPUT_CAPTURE_BYTES)
+    file_remove(record_path)
+    file_remove(trace_path)
+    if code != 0:
+        print "Warning: test-db lane reported an error (exit {code})"
+        if stdout.trim() != "":
+            print stdout.trim()
+        if stderr.trim() != "":
+            print stderr.trim()
+        if trace_requested:
+            return Err("test-db lane failed to persist requested trace observations (exit {code})")
+    if trace_validation_error != "":
+        return Err(trace_validation_error)
+    Ok(())
+pub fn generate_spipe_docs_for_results(results: [TestFileResult], options: TestOptions, binary: text = "bin/simple") -> i64:
+    if options.format != "doc" or options.list or options.list_ignored:
+        return 0
+
+    var docgen_args: [text] = ["spipe-docgen"]
+    for result in results:
+        if result.cached or not result.is_ok():
+            continue
+        if not result.path.ends_with("_spec.spl"):
+            continue
+        if result.path.contains("/.spipe_matchers_") or result.path.contains("/.sspec_wrapped_entry_"):
+            continue
+        docgen_args.push(result.path)
+
+    if docgen_args.len() <= 1:
+        return 0
+
+    docgen_args.push("--output")
+    docgen_args.push("doc/06_spec")
+    docgen_args.push("--no-index")
+    val (stdout, stderr, code) = process_run_bounded(binary, docgen_args, spec_aux_lane_timeout_ms(SpecTimeoutSecs(value: options.timeout)), TEST_OUTPUT_CAPTURE_BYTES)
+    val spec_count = docgen_args.len() - 4
+    if code == 0:
+        if options.verbose:
+            print "Generated SPipe manual docs for {spec_count} spec file(s)"
+    else:
+        print "ERROR: spipe-docgen failed for {spec_count} spec file(s)"
+        if options.verbose:
+            print stderr
+        return 3
+    0
+
+
+# Discover test files across EVERY requested target, not just the first.
+#
+# `simple test a/ b/` used to discover only `a/` because parse_test_args kept a
+# single scalar path; the remaining targets were dropped with no diagnostic.
+# Discovery now unions all of them, and the per-target counts are reported so a
+# target that contributes nothing is visible in the log rather than silent.
+fn test_file_effective_options(file_path: text, options: TestOptions) -> TestOptions:
+    # Override timeout for advanced testing modes
+    var effective_options = options
+    if options.fuzz_mode:
+        val fuzz_timeout = options.fuzz_time_secs + 30
+        if fuzz_timeout > effective_options.timeout:
+            effective_options.timeout = fuzz_timeout
+    if options.chaos_mode:
+        var chaos_timeout = options.chaos_trials * 2
+        if chaos_timeout < 300:
+            chaos_timeout = 300
+        if chaos_timeout > effective_options.timeout:
+            effective_options.timeout = chaos_timeout
+    val source = file_read(file_path) ?? ""
+    effective_options.timeout = spec_timeout_from_source(source, SpecTimeoutSecs(value: effective_options.timeout)).value
+    effective_options
+
+fn discover_all_requested_files(options: TestOptions, use_cache: bool) -> [text]:
+    val requested = if options.paths.len() > 0: options.paths else: [options.path]
+    if requested.len() == 1:
+        return discover_test_files_fast(requested[0], options, use_cache)
+    var all_files: [text] = []
+    # contains_key + bracket assign only: Dict.len()/.get() are unreliable
+    # under native codegen (doc/07_guide/language/dict_native_pitfalls.md).
+    var seen: dict<text, bool> = {}
+    for rp in requested:
+        val found = discover_test_files_fast(rp, options, use_cache)
+        var added = 0
+        for f in found:
+            if not seen.contains_key(f):
+                seen[f] = true
+                all_files.push(f)
+                added = added + 1
+        print "  target {rp}: {found.len()} test file(s) discovered, {added} new"
+    print "Requested {requested.len()} target(s); {all_files.len()} distinct test file(s) to run."
+    all_files
+
+fn coverage_setup_failure_result(paths: [text]) -> TestRunResult:
+    var failed_paths = paths
+    if failed_paths.len() == 0:
+        failed_paths.push("<coverage setup>")
+    var files: [TestFileResult] = []
+    for path in failed_paths:
+        files.push(TestFileResult(path: path, passed: 0, failed: 1,
+            skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0,
+            error: "ABORTED BEFORE EXECUTION — coverage setup failed; stale artifacts could not be removed",
+            timed_out: false, cached: false))
+    TestRunResult(files: files, total_passed: 0, total_failed: files.len(),
+        total_skipped: 0, total_pending: 0, total_timed_out: 0,
+        total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+
+fn coverage_setup_failed(result: TestRunResult) -> bool:
+    for file in result.files:
+        if file.path == "<coverage setup>": return true
+        if file.error.contains("coverage setup failed"): return true
+    false
+
+fn run_tests(options: TestOptions) -> TestRunResult:
+    # CI mode override (config already loaded by main(), use options.ci_mode)
+    # Apply CI mode overrides
+    var updated_options = options
+    if options.ci_mode:
+        updated_options.run_all = true
+        updated_options.fail_fast = false
+        updated_options.verbose = true
+        print "CI mode enabled (via --ci flag)"
+        print ""
+
+    # Unstable mode: run to the END of the test list with classified outcomes.
+    # Default ON for the bootstrap path, OFF for ordinary interactive runs;
+    # `--unstable` / `--no-unstable` override in both directions.
+    # Bootstrap detection reuses the EXISTING marker, not a new mechanism:
+    # `SIMPLE_BOOTSTRAP=1` is exported by scripts/bootstrap/bootstrap-from-scratch.sh
+    # and by every stage-3 driver, and is already read across the compiler
+    # (e.g. src/compiler/20.hir/hir_lowering/_Items/module_lowering.spl).
+    val bootstrap_path = (env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
+    var unstable_origin = "interactive default"
+    if options.unstable_mode_set:
+        updated_options.unstable_mode = options.unstable_mode
+        unstable_origin = if options.unstable_mode: "--unstable" else: "--no-unstable"
+    else:
+        updated_options.unstable_mode = bootstrap_path
+        if bootstrap_path:
+            unstable_origin = "bootstrap default"
+    val unstable_state = if updated_options.unstable_mode: "ON" else: "OFF"
+    # The mode must be visible: today the keep-going behaviour is an emergent
+    # property of a default, so a human cannot tell which mode actually ran.
+    print "Unstable mode: {unstable_state} ({unstable_origin})"
+    if updated_options.unstable_mode:
+        # Explicit, not emergent — run to the end of the test list.
+        updated_options.fail_fast = false
+    print ""
+
+    # Recheck the effective request after defaults/overrides, not only raw argv.
+    # A legacy checkpoint cannot certify execution under a selected profile.
+    val library_resume_error = native_test_library_resume_error(updated_options.library_mode, updated_options.resume)
+    if library_resume_error != "":
+        return summarize_test_results([TestFileResult(path: updated_options.path,
+            passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0,
+            error: library_resume_error, timed_out: false, cached: false)])
+
+    # Parallel progress is invocation-owned evidence, not a bound resume cache.
+    # Refuse before discovery or any checkpoint credit; never replay path-only
+    # progress under a different request, runtime, source tree, or spec body.
+    if updated_options.resume and updated_options.parallel and not updated_options.sequential:
+        val refusal = "PARALLEL_RESUME_UNSUPPORTED: parallel checkpoints are not bound to request/runtime/source/spec identity. Start fresh: simple test {updated_options.path} --parallel (omit --resume)"
+        print "Error: {refusal}"
+        return summarize_test_results([TestFileResult(path: updated_options.path,
+            passed: 0, failed: 0, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0,
+            error: "NOT_RUN: {refusal}", timed_out: false, cached: false)])
+
+    # Progress carried over from a --resume checkpoint (loaded below).
+    var ckpt_passed = 0
+    var ckpt_failed = 0
+    var ckpt_skipped = 0
+    var ckpt_completed: [text] = []
+
+    # Handle --manifest-status: show manifest info and exit
+    if updated_options.manifest_status:
+        val manifest = manifest_load(MANIFEST_PATH)
+        val fresh = manifest_is_fresh(manifest)
+        val fresh_str = if fresh: "fresh" else: "stale"
+        print "Manifest: {MANIFEST_PATH}"
+        print "  Status: {fresh_str}"
+        val manifest_entries = manifest.entries
+        val manifest_sdoctest = manifest.sdoctest_entries
+        print "  Entries: {manifest_entries.len()} test files"
+        print "  Sdoctest: {manifest_sdoctest.len()} files"
+        print "  Scan timestamp: {manifest.scan_timestamp}"
+        return TestRunResult(files: [], total_passed: 0, total_failed: 0, total_skipped: 0, total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+
+    # Handle --refresh-manifest: force full rescan before running
+    if updated_options.refresh_manifest:
+        print "Refreshing test manifest..."
+        var scan_dirs: [text] = ["test/"]
+        if updated_options.path != "test/" and updated_options.path != "test":
+            scan_dirs = [updated_options.path]
+        val fresh_manifest = manifest_full_scan(scan_dirs)
+        manifest_save(fresh_manifest, MANIFEST_PATH)
+        val fresh_entries = fresh_manifest.entries
+        val fresh_sdoctest = fresh_manifest.sdoctest_entries
+        print "  Indexed {fresh_entries.len()} test files, {fresh_sdoctest.len()} sdoctest files"
+        print ""
+
+    # Session env setup starts here — this time is tracked separately
+    val session_setup_start = time_now_unix_micros()
+
+    # Phase timings for session setup. Emitted as they COMPLETE, not batched
+    # into the single trailing "Session setup: Nms" line, because that line is
+    # printed only after every phase is done -- on a slow tree that is minutes
+    # of total silence, which three separate lanes on 2026-08-17 mistook for a
+    # hang and killed while the run was healthy. A phase line the moment each
+    # phase ends is what distinguishes "slow" from "dead".
+    val use_cache = not updated_options.no_cache
+    # BEGIN marker, not just the completion line below: measured 2026-08-17, a
+    # one-file directory target sat >10min with `AFTER_PARSE_ARGS` as its last
+    # output and never reached the completion line, so a completion-only timer
+    # reports nothing at all for exactly the runs that need it most. The begin
+    # marker is what tells an operator which phase is in progress.
+    print "  [setup] discover: begin (target: {updated_options.path})"
+    val _t_discover_start = time_now_unix_micros()
+    val all_files = discover_all_requested_files(updated_options, use_cache)
+    val _t_discover_ms = (time_now_unix_micros() - _t_discover_start) / 1000
+    print "  [setup] discover: {_t_discover_ms}ms ({all_files.len()} file(s))"
+
+    # Inventory must precede execution-only admission gates. Missing coverage
+    # annotations are findings for a run, not reasons to suppress a listing.
+    if options.list:
+        print_discovery_summary(all_files, options)
+        return TestRunResult(files: [], total_passed: 0, total_failed: 0, total_skipped: 0, total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+
+    # Start coverage only for execution requests. A listing neither consumes
+    # coverage nor clears artifacts from a previous run.
+    if options.coverage and not setup_coverage():
+        return coverage_setup_failure_result(all_files)
+
+    var missing_covers: [text] = []
+    # Validate # @cover annotations for system tests
+    if not updated_options.no_cover_check:
+        val _t_cover_start = time_now_unix_micros()
+        missing_covers = validate_system_test_covers(all_files)
+        val _t_cover_ms = (time_now_unix_micros() - _t_cover_start) / 1000
+        print "  [setup] cover-check: {_t_cover_ms}ms"
+        if missing_covers.len() > 0:
+            print ""
+            print "ERROR: System test(s) missing required # @cover annotation:"
+            for mc in missing_covers:
+                print "  COVER ADMISSION FAILED: {mc} (missing header # @cover; test not executed)"
+            print ""
+            print "Add at the top of each file:"
+            print "  # @cover src/path/to/component.spl 80%"
+            print ""
+            print "Bypass: --no-cover-check"
+            print "Found {missing_covers.len()} system test(s) without # @cover."
+            print "Continuing admitted files; coverage gate failures remain a separate nonzero verdict."
+
+    var files = cover_admitted_files(all_files, missing_covers)
+    # --resume was a silent no-op from 2026-07-25 ("MEMORY DEBUG ... GROUP 6"
+    # isolation) until 2026-10-19: the flag parsed, the checkpoint module was
+    # imported and checkpoint_save ran every 50 files, but the filter below was
+    # commented out, so a resumed run re-executed everything and the summary
+    # dropped the previous progress. The memory reason no longer holds (the
+    # module is live in this same function), so the filter is back, and never
+    # silent: a missing checkpoint is reported.
+    if updated_options.resume:
+        val ckpt_found = checkpoint_exists()
+        val ckpt = if ckpt_found: checkpoint_load() else: make_empty_checkpoint()
+        # The shipped parallel writer used this global path without identity.
+        # Preserve authentic sequential checkpoints, but never carry its stale
+        # figures or delete another invocation's legacy parallel evidence.
+        if ckpt_found and ckpt.shutdown_reason == "parallel-normal-complete":
+            val refusal = "UNBOUND_PARALLEL_CHECKPOINT: legacy parallel progress cannot certify this request. Start fresh: simple test {updated_options.path} (omit --resume)"
+            print "Error: {refusal}"
+            val refused = summarize_test_results([TestFileResult(path: updated_options.path,
+                passed: 0, failed: 0, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0,
+                error: "NOT_RUN: {refusal}", timed_out: false, cached: false)])
+            # Keep the checkpoint refusal primary and report every independent
+            # cover rejection without counting it as an executed assertion.
+            return cover_append_failures(refused, missing_covers)
+        print checkpoint_resume_banner(ckpt_found, ckpt)
+        print ""
+        if ckpt_found:
+            ckpt_passed = ckpt.total_passed
+            ckpt_failed = ckpt.total_failed
+            ckpt_skipped = ckpt.total_skipped
+            ckpt_completed = ckpt.completed_files
+            files = checkpoint_skip_completed(files, ckpt)
+            if files.len() == 0:
+                print "Resume: every admitted file is already in the checkpoint; nothing left to run."
+                print "Checkpoint-carried figures: {ckpt_passed} passed, {ckpt_failed} failed, {ckpt_skipped} skipped (nothing executed in this invocation); current coverage admission failures are additional."
+                checkpoint_delete()
+                # A completed checkpoint does not admit newly rejected files.
+                val carried = TestRunResult(files: [], total_passed: ckpt_passed, total_failed: ckpt_failed, total_skipped: ckpt_skipped, total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0, carried_from_checkpoint: true)
+                return cover_append_failures(carried, missing_covers)
+
+    if files.len() == 0:
+        if missing_covers.len() > 0:
+            return cover_append_failures(summarize_test_results([]), missing_covers)
+        print "No test files found in {options.path}"
+        return TestRunResult(files: [], total_passed: 0, total_failed: 0, total_skipped: 0, total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+
+    # Freeze the admitted file set. The daemon retains its existing option
+    # semantics; direct worker dispatch captures its effective options below.
+    val admitted_paths = files
+
+    # Propagate env vars
+    propagate_env_vars(options)
+
+    # MEMORY DEBUG: container mode disabled (GROUP 3)
+    # val exec_mode = options.execution_mode
+    # val is_container_seq1 = exec_mode == "container-seq"
+    # val is_container_seq2 = exec_mode == "container_seq"
+    # val is_container_seq3 = exec_mode == "container-sequential"
+    # val is_container_seq = is_container_seq1 or is_container_seq2 or is_container_seq3
+    # if is_container_seq or options.container_sequential:
+    #     return run_tests_sequential_containers(files, options)
+
+    # Partition @serial / tag:serial specs out before parallel vs daemon routing,
+    # and resolve default multi-file parallelism while keeping single-file runs direct.
+    val (par_paths, ser_paths) = if admitted_paths.len() > 1:
+        partition_serial_test_files(admitted_paths)
+    else:
+        (admitted_paths, [])
+    val parallel_probe_count = if admitted_paths.len() > 1: par_paths.len() else: admitted_paths.len()
+    val resolved_options = resolve_parallel_execution_options(updated_options, parallel_probe_count)
+    val run_multi_parallel = resolved_options.parallel and par_paths.len() > 1
+
+    # Session-daemon mode serializes through a single-worker FIFO; bypass it
+    # for parallel multi-file runs so workers execute concurrently, and
+    # disable implicit daemon/share defaults on hosts without Linux /proc.
+    val config = load_test_config()
+    val session_options = resolve_session_daemon_options(updated_options, host_os())
+    val session_enabled = session_options.session_daemon or session_options.session_share
+    val show_session_debug = session_options.session_debug or config.session_debug
+    if session_enabled and not run_multi_parallel:
+        val daemon_config = _make_daemon_config(session_options, config)
+        val daemon_ok = test_daemon_ensure_responsive(daemon_config)
+        if daemon_ok or session_options.native_backend != "":
+            if show_session_debug:
+                print "  [session] Routing {admitted_paths.len()} test(s) through daemon"
+            val daemon_results = run_tests_via_daemon(admitted_paths, session_options, daemon_config)
+            for dr in daemon_results:
+                print_result(dr, session_options.format)
+            return cover_append_failures(reconcile_discovered_vs_executed(admitted_paths, summarize_test_results(daemon_results), false), missing_covers)
+        else:
+            # Daemon could not start/respond (e.g. stale pidfile, light_daemon
+            # IPC mismatch). Fall back to direct execution instead of failing the
+            # whole run 0/N — the parallel path below has its own resource
+            # governor. Mirrors test_runner_client.spl's "running directly".
+            print "WARNING: test daemon unavailable; running directly [fallback]"
+
+    # All direct execution lanes consume this same immutable run-level pair.
+    # Per-file timeout, cache, and feature-gate decisions are still worker
+    # behavior and are not represented as frozen trace evidence.
+    val execution_paths = if run_multi_parallel: par_paths else: admitted_paths
+    val execution_options = resolved_options
+
+    # Parallel execution with resource governor (plus disjoint @serial tail)
+    if execution_options.parallel:
+        if not is_linux():
+            print "WARNING: --parallel is experimental on non-Linux platforms. Attempting with graceful fallback."
+        val progress_owner = "{getpid()}-{time_now_unix_micros()}"
+        if not checkpoint_owned_claim(progress_owner):
+            val refusal = "PARALLEL_CHECKPOINT_OWNERSHIP: cannot exclusively claim invocation progress; no tests launched"
+            print "Error: {refusal}"
+            return cover_append_failures(summarize_test_results([TestFileResult(path: updated_options.path,
+                passed: 0, failed: 0, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0,
+                error: "NOT_RUN: {refusal}", timed_out: false, cached: false)]), missing_covers)
+        val parallel_result = run_tests_parallel_mode(
+            execution_paths,
+            execution_options,
+            progress_owner: progress_owner,
+            ckpt_passed: ckpt_passed,
+            ckpt_failed: ckpt_failed,
+            ckpt_skipped: ckpt_skipped,
+            ckpt_completed: ckpt_completed
+        )
+        var merged_result = parallel_result
+        if ser_paths.len() > 0:
+            var serial_options = execution_options
+            serial_options.parallel = false
+            serial_options.sequential = true
+            var combined_files = parallel_result.files
+            var total_passed = parallel_result.total_passed
+            var total_failed = parallel_result.total_failed
+            var total_skipped = parallel_result.total_skipped
+            var total_pending = parallel_result.total_pending
+            var total_timed_out = parallel_result.total_timed_out
+            var total_duration_ms = parallel_result.total_duration_ms
+            var total_setup_ms = parallel_result.total_setup_ms
+            var total_cached = parallel_result.total_cached
+            for ser_path in ser_paths:
+                val gate = feature_gate_decision(ser_path)
+                val sr = if gate.os_skip != "":
+                    platform_skipped_result(ser_path, gate.os_skip)
+                elif gate.off.len() > 0:
+                    feature_gated_result(ser_path, gate.off)
+                else:
+                    run_single_test(ser_path, serial_options)
+                print_result(sr, serial_options.format)
+                combined_files.push(sr)
+                total_passed = total_passed + sr.passed
+                total_failed = total_failed + sr.failed
+                total_skipped = total_skipped + sr.skipped
+                total_pending = total_pending + sr.pending
+                if sr.timed_out:
+                    total_timed_out = total_timed_out + 1
+                total_duration_ms = total_duration_ms + sr.duration_ms
+                total_setup_ms = total_setup_ms + sr.setup_ms
+                if sr.cached:
+                    total_cached = total_cached + 1
+            merged_result = TestRunResult(
+                files: combined_files,
+                total_passed: total_passed,
+                total_failed: total_failed,
+                total_skipped: total_skipped,
+                total_pending: total_pending,
+                total_timed_out: total_timed_out,
+                total_duration_ms: total_duration_ms,
+                total_setup_ms: total_setup_ms,
+                total_cached: total_cached
+            )
+        # Only a terminal invocation retires its own pre-QEMU progress. A
+        # killed/interrupted parent leaves its scoped diagnostic files intact.
+        if not checkpoint_owned_retire(progress_owner):
+            print "WARNING: could not retire owned parallel checkpoint {progress_owner}"
+        return cover_append_failures(reconcile_discovered_vs_executed(admitted_paths, merged_result, false), missing_covers)
+
+    report_free_mem("BEFORE_TEST_LOOP")
+    val mode_name = mode_to_str(execution_options.mode)
+    var fork_label = ""
+    if execution_options.fork_mode:
+        fork_label = ", fork"
+    print "Running {execution_paths.len()} test file(s) [mode: {mode_name}{fork_label}]..."
+    if execution_options.seed_set:
+        print "Seed: {execution_options.seed}"
+    if execution_options.self_protect:
+        val free_cpu = 100.0 - execution_options.cpu_threshold
+        val free_mem = 100.0 - execution_options.mem_threshold
+        print "Self-protection enabled (stops when free CPU < {free_cpu}% AND free RAM < {free_mem}%)"
+    if execution_options.max_mem_gb > 0 and not execution_options.no_limits:
+        print "  Max memory per test: {execution_options.max_mem_gb}GB"
+
+    # Load change-detection cache (skip if --clean)
+    val cache_path = ".simple/test-result-cache.sdn"
+    var incremental_state = incremental_test_state_new(cache_path, "", false)
+    var use_result_cache = false
+    if use_result_cache:
+        incremental_state = incremental_test_state_load(cache_path, "", false)
+    else:
+        print "Change-detection cache bypassed (--clean)"
+
+    # Smart test ordering: sort longest-first to avoid tail blockers
+    if use_result_cache:
+        files = order_tests_by_duration(files, incremental_state.entries)
+
+    # Session env setup complete — record setup time
+    val session_setup_end = time_now_unix_micros()
+    val session_setup_ms = (session_setup_end - session_setup_start) / 1000
+    if session_setup_ms > 0:
+        print "Session setup: {session_setup_ms}ms"
+
+    print ""
+
+    var results: [TestFileResult] = []
+    var total_passed = ckpt_passed
+    var total_failed = ckpt_failed
+    var total_skipped = ckpt_skipped
+    var total_pending = 0
+    var total_timed_out = 0
+    var total_duration_ms = 0
+    var total_setup_ms = session_setup_ms
+    var total_cached = 0
+    # Seeded from the checkpoint on --resume so a periodic save mid-resume does
+    # not drop the files the previous run already completed.
+    var completed_files: [text] = ckpt_completed
+    var tests_run = 0
+    var stopped_early = false
+
+    for file_path in execution_paths:
+        # Only check system thresholds every 20 tests (avoids 100ms CPU sleep per check)
+        # `tests_run > 0` is load-bearing, not a micro-optimisation. Without it
+        # the very first iteration checks, and a violation there shuts the run
+        # down with `Completed tests: 0` — a checkpoint recording no progress,
+        # so `simple test --resume` re-checks the same still-loaded machine and
+        # shuts down again: a livelock that can never advance. Measured
+        # 2026-09-06: six of eight plan-acceptance sweep shards died exactly
+        # this way ("cpu=82.0%>75.0% AND memory=79.0%>75.0%", "Completed tests:
+        # 0"), emitting no per-spec marker for any of the 28 specs they held.
+        # The periodic-checkpoint branch below already carried this guard.
+        if updated_options.self_protect and tests_run > 0 and tests_run % 20 == 0:
+            val (violated, reason) = system_exceeds_threshold(updated_options.cpu_threshold, updated_options.mem_threshold)
+            if violated:
+                shutdown_graceful(reason, completed_files, total_passed, total_failed, total_skipped)
+
+        if updated_options.self_protect and tests_run % 50 == 0 and tests_run > 0:
+            checkpoint_save(completed_files, total_passed, total_failed, total_skipped, "periodic")
+
+        # Check change-detection cache before running.
+        # EXCEPTION: system specs (test/03_system/*) MUST actually execute their
+        # `it{}` bodies — they drive QEMU guests, capture framebuffers, and
+        # check serial markers. The change-detection cache would replay a
+        # silent PASSED (0ms) from an earlier interpreter-mode load, hiding
+        # real regressions. Route system specs through the real execution
+        # path instead. Mirrors the Rust seed `is_system_spec` bypass in
+        # src/compiler_rust/driver/src/cli/test_runner/runner.rs.
+        # Feature-gated specs bypass the change-detection cache in BOTH
+        # directions: its key is content/deps only, so a cached ON-pass would
+        # replay while OFF and a cached gated skip would replay while ON.
+        val gate = feature_gate_decision(file_path)
+        if use_result_cache and not gate.declared and not file_path.contains("test/03_system/"):
+            val cached_entry = incremental_state.check_freshness(file_path)
+            if cached_entry.result_status != -1:
+                val cached_result = TestFileResult(
+                    path: file_path,
+                    passed: cached_entry.passed,
+                    failed: cached_entry.failed,
+                    skipped: cached_entry.skipped,
+                    pending: 0,
+                    duration_ms: cached_entry.duration_ms,
+                    setup_ms: 0,
+                    error: "",
+                    timed_out: false,
+                    cached: true
+                )
+                print_result(cached_result, execution_options.format)
+                total_passed = total_passed + cached_result.passed
+                total_failed = total_failed + cached_result.failed
+                total_skipped = total_skipped + cached_result.skipped
+                total_duration_ms = total_duration_ms + cached_result.duration_ms
+                total_cached = total_cached + 1
+                results.push(cached_result)
+                completed_files.push(file_path)
+                tests_run = tests_run + 1
+                continue
+
+        # Run test (or report it feature-gated without running it)
+        val result = if gate.os_skip != "": platform_skipped_result(file_path, gate.os_skip) else: (if gate.off.len() > 0: feature_gated_result(file_path, gate.off) else: run_single_test(file_path, execution_options))
+        print_result(result, execution_options.format)
+
+        # Record result in cache (system specs skip the cache entirely so
+        # a stale interpreter-mode load never replays as a silent 0ms pass)
+        if use_result_cache and not gate.declared and not file_path.contains("test/03_system/"):
+            incremental_state.record_runner_result(file_path, result.passed, result.failed, result.skipped, result.duration_ms)
+
+        total_passed = total_passed + result.passed
+        total_failed = total_failed + result.failed
+        total_skipped = total_skipped + result.skipped
+        total_pending = total_pending + result.pending
+        if result.timed_out:
+            total_timed_out = total_timed_out + 1
+        total_duration_ms = total_duration_ms + result.duration_ms
+        total_setup_ms = total_setup_ms + result.setup_ms
+        results.push(result)
+        completed_files.push(file_path)
+        tests_run = tests_run + 1
+
+        if execution_options.fail_fast and (result.failed > 0 or result.timed_out):
+            print ""
+            print "Stopping early (--fail-fast)"
+            stopped_early = true
+            break
+
+    # Save cache
+    if use_result_cache:
+        incremental_state.save()
+
+    if total_cached > 0:
+        print "Skipped {total_cached} unchanged test(s) (cached)"
+
+    # The resumed run reached its end: the checkpoint it consumed is spent.
+    if options.resume and checkpoint_exists():
+        checkpoint_delete()
+
+    val sequential_result = TestRunResult(
+        files: results,
+        total_passed: total_passed,
+        total_failed: total_failed,
+        total_skipped: total_skipped,
+        total_pending: total_pending,
+        total_timed_out: total_timed_out,
+        total_duration_ms: total_duration_ms,
+        total_setup_ms: total_setup_ms,
+        total_cached: total_cached
+    )
+    cover_append_failures(reconcile_discovered_vs_executed(files, sequential_result, stopped_early), missing_covers)
+
+fn run_tests_parallel_mode(
+    files: [text],
+    options: TestOptions,
+    progress_owner: text,
+    ckpt_passed: i64,
+    ckpt_failed: i64,
+    ckpt_skipped: i64,
+    ckpt_completed: [text]
+) -> TestRunResult:
+    val parallel_setup_start = time_now_unix_micros()
+    val mode_name = mode_to_str(options.mode)
+
+    # Load change-detection cache (skip if --clean)
+    val cache_path = ".simple/test-result-cache.sdn"
+    var incremental_state = incremental_test_state_new(cache_path, "", false)
+    var use_result_cache = false
+    if use_result_cache:
+        incremental_state = incremental_test_state_load(cache_path, "", false)
+    var cached_results: [TestFileResult] = []
+    var uncached_files: [text] = []
+
+    # Same pre-run decision as the sequential path: gated files are reported
+    # here, in the parent, and never dispatched to a worker or the cache.
+    var gated_results: [TestFileResult] = []
+    var gate_declared_files: [text] = []
+    var runnable_files: [text] = []
+    for file_path in files:
+        val gate = feature_gate_decision(file_path)
+        if gate.declared:
+            gate_declared_files.push(file_path)
+        if gate.os_skip != "":
+            gated_results.push(platform_skipped_result(file_path, gate.os_skip))
+        elif gate.off.len() > 0:
+            gated_results.push(feature_gated_result(file_path, gate.off))
+        else:
+            runnable_files.push(file_path)
+
+    if use_result_cache:
+        for file_path in runnable_files:
+            # System specs (test/03_system/*) bypass the change-detection cache
+            # so they always go through real execution. See the sequential
+            # mode comment above for the rationale.
+            if file_path.contains("test/03_system/") or gate_declared_files.contains(file_path):
+                uncached_files.push(file_path)
+                continue
+            val cached_entry = incremental_state.check_freshness(file_path)
+            if cached_entry.result_status != -1:
+                val cached_result = TestFileResult(
+                    path: file_path,
+                    passed: cached_entry.passed,
+                    failed: cached_entry.failed,
+                    skipped: cached_entry.skipped,
+                    pending: 0,
+                    duration_ms: cached_entry.duration_ms,
+                    setup_ms: 0,
+                    error: "",
+                    timed_out: false,
+                    cached: true
+                )
+                cached_results.push(cached_result)
+            else:
+                uncached_files.push(file_path)
+    else:
+        uncached_files = runnable_files
+
+    # Smart test ordering: sort longest-first to avoid tail blockers
+    if use_result_cache:
+        uncached_files = order_tests_by_duration(uncached_files, incremental_state.entries)
+
+    # Session-aware routing: if --session-daemon, route session tests through daemon
+    # CLI flags OR SDN config can enable session sharing
+    val par_config = load_test_config()
+    val par_session_options = resolve_session_daemon_options(options, host_os())
+    val par_session_enabled = (par_session_options.session_daemon or par_session_options.session_share) and not par_session_options.parallel
+    val par_session_debug = par_session_options.session_debug or par_config.session_debug
+    var daemon_results: [TestFileResult] = []
+    var session_routed: i64 = 0
+    if par_session_enabled:
+        val daemon_config = _make_daemon_config(par_session_options, par_config)
+        val daemon_ok = test_daemon_ensure_responsive(daemon_config)
+        if daemon_ok:
+            val (regular_files, session_files) = separate_session_tests(uncached_files)
+            if session_files.len() > 0:
+                # Build schedule for optimal ordering
+                var session_metas: [TestSessionMeta] = []
+                for sf in session_files:
+                    session_metas.push(classify_test_session(sf))
+                val schedule = schedule_session_tests(session_metas)
+                val ordered_session_files = schedule_session_file_paths(schedule)
+                if par_session_debug:
+                    print "  [session] {schedule_summary(schedule)}"
+                    print "  [session] {ordered_session_files.len()} session-capable test(s) routed to daemon"
+                daemon_results = run_tests_via_daemon(ordered_session_files, par_session_options, daemon_config)
+                session_routed = ordered_session_files.len()
+            uncached_files = regular_files
+        else:
+            if par_session_debug:
+                print "  [session] Daemon unavailable, falling back to direct execution"
+
+    # Separate QEMU and normal tests from uncached files
+    val (normal_files, qemu_files) = separate_qemu_tests(uncached_files)
+
+    # Determine worker count dynamically from live CPUs, cgroup limits, MemAvailable, and host config.
+    val auto_workers = test_runner_auto_worker_budget_from_host_v1(
+        options.resource_limit_pct, options.worker_memory_mb, get_cpu_count())
+    val max_workers = test_runner_admitted_worker_count(options.max_workers,
+        auto_workers, host_limit_value("max_threads"), auto_workers)
+
+    val parallel_setup_end = time_now_unix_micros()
+    val parallel_setup_ms = (parallel_setup_end - parallel_setup_start) / 1000
+
+    val total_cached = cached_results.len()
+    print "Running {files.len()} test file(s) in parallel [mode: {mode_name}, workers: {max_workers}]"
+    if parallel_setup_ms > 0:
+        print "  Session setup: {parallel_setup_ms}ms"
+    if total_cached > 0:
+        print "  Cached: {total_cached}, to run: {uncached_files.len()}"
+    if session_routed > 0:
+        print "  Session-routed: {session_routed}"
+    if qemu_files.len() > 0:
+        print "  Normal tests: {normal_files.len()}, QEMU tests: {qemu_files.len()}"
+    print ""
+
+    # Print cached results first
+    for cached_r in cached_results:
+        print_result(cached_r, options.format)
+
+    # Run normal files via parallel runner with resource governor
+    val normal_results = run_tests_parallel_with_monitoring(normal_files, options, max_workers)
+
+    # Combine results
+    var total_passed = ckpt_passed
+    var total_failed = ckpt_failed
+    var total_skipped = ckpt_skipped
+    var total_pending = 0
+    var total_timed_out = 0
+    var total_duration_ms = 0
+    var all_results: [TestFileResult] = []
+
+    # Feature-gated (not run): counted as skips, carried as feature_gated.
+    for gated_r in gated_results:
+        total_skipped = total_skipped + gated_r.skipped
+        all_results.push(gated_r)
+
+    # Add cached results
+    for cached_r in cached_results:
+        total_passed = total_passed + cached_r.passed
+        total_failed = total_failed + cached_r.failed
+        total_skipped = total_skipped + cached_r.skipped
+        total_duration_ms = total_duration_ms + cached_r.duration_ms
+        all_results.push(cached_r)
+
+    for result in normal_results:
+        print_result(result, options.format)
+        total_passed = total_passed + result.passed
+        total_failed = total_failed + result.failed
+        total_skipped = total_skipped + result.skipped
+        total_pending = total_pending + result.pending
+        if result.timed_out:
+            total_timed_out = total_timed_out + 1
+        total_duration_ms = total_duration_ms + result.duration_ms
+        all_results.push(result)
+
+        # Record result in cache (system specs skip caching — see sequential mode)
+        if use_result_cache and not gate_declared_files.contains(result.path) and not result.path.contains("test/03_system/"):
+            incremental_state.record_runner_result(result.path, result.passed, result.failed, result.skipped, result.duration_ms)
+
+    # Human receipts and durable raw outcomes precede QEMU admission. The
+    # authoritative SPEC FILE VERDICT emitter remains at final aggregation.
+    if not persist_parallel_normal_progress(progress_owner, normal_results, ckpt_completed, ckpt_passed, ckpt_failed, ckpt_skipped):
+        print "WARNING: could not persist parallel normal terminal receipts"
+
+    val qemu_results = run_qemu_tests_all(qemu_files, options)
+    for result in qemu_results:
+        total_passed = total_passed + result.passed
+        total_failed = total_failed + result.failed
+        total_skipped = total_skipped + result.skipped
+        total_pending = total_pending + result.pending
+        if result.timed_out:
+            total_timed_out = total_timed_out + 1
+        total_duration_ms = total_duration_ms + result.duration_ms
+        all_results.push(result)
+
+    # Add daemon session results
+    for result in daemon_results:
+        print_result(result, options.format)
+        total_passed = total_passed + result.passed
+        total_failed = total_failed + result.failed
+        total_skipped = total_skipped + result.skipped
+        total_pending = total_pending + result.pending
+        if result.timed_out:
+            total_timed_out = total_timed_out + 1
+        total_duration_ms = total_duration_ms + result.duration_ms
+        all_results.push(result)
+
+        if use_result_cache and not gate_declared_files.contains(result.path) and not result.path.contains("test/03_system/"):
+            incremental_state.record_runner_result(result.path, result.passed, result.failed, result.skipped, result.duration_ms)
+
+    # Save cache
+    if use_result_cache:
+        incremental_state.save()
+
+    if total_cached > 0:
+        print "Skipped {total_cached} unchanged test(s) (cached)"
+
+    TestRunResult(
+        files: all_results,
+        total_passed: total_passed,
+        total_failed: total_failed,
+        total_skipped: total_skipped,
+        total_pending: total_pending,
+        total_timed_out: total_timed_out,
+        total_duration_ms: total_duration_ms,
+        total_setup_ms: parallel_setup_ms,
+        total_cached: total_cached
+    )
+
+fn run_single_test(file_path: text, options: TestOptions) -> TestFileResult:
+    if is_skip_marker_file(file_path):
+        val skipped = count_skip_marker_cases(file_path)
+        return TestFileResult(path: file_path, passed: 0, failed: 0, skipped: skipped, pending: 0, duration_ms: 0, setup_ms: 0, error: "", timed_out: false, cached: false)
+
+    # Set runtime mode env var so skip_it/skip_on_interpreter can detect mode
+    val mode_str = mode_to_str(options.mode)
+    env_set("SIMPLE_RUNTIME_MODE", mode_str)
+
+    # File-level execution-mode filter: `# @mode: a, b` restricts a spec to the
+    # listed modes, `# @skip_mode: c` excludes it from those. A file the active
+    # mode is not valid for is SKIPPED for this mode, not run and failed.
+    if not path_mode_matches(file_path, mode_str):
+        val mode_skipped = count_skip_marker_cases(file_path)
+        return TestFileResult(path: file_path, passed: 0, failed: 0, skipped: mode_skipped, pending: 0, duration_ms: 0, setup_ms: 0, error: "", timed_out: false, cached: false)
+    if options.assert_ran:
+        env_set("SIMPLE_TEST_ASSERT_RAN", "1")
+    else:
+        env_set("SIMPLE_TEST_ASSERT_RAN", "0")
+
+    # DI system test lock: block DI modifications in system tests unless @di_test
+    val is_system = file_path.contains("/system/") or file_path.contains("/feature/")
+    if is_system:
+        env_set("SIMPLE_SYSTEM_TEST", "1")
+    else:
+        env_set("SIMPLE_SYSTEM_TEST", "0")
+    if is_system and file_has_di_test_tag(file_path):
+        env_set("SIMPLE_DI_TEST", "1")
+    else:
+        env_set("SIMPLE_DI_TEST", "0")
+
+    val effective_options = test_file_effective_options(file_path, options)
+
+    val monitor_timeout = env_get("SIMPLE_TIMEOUT_SECONDS") ?? ""
+    # to_int("") throws, and the interpreter evaluates both sides of `and`,
+    # so the unset case MUST be split out before any to_int call — the
+    # combined condition broke every `simple test` run when the var was
+    # unset. Unset means the monitor may use a lower default, so set it.
+    if monitor_timeout == "":
+        env_set("SIMPLE_TIMEOUT_SECONDS", "{effective_options.timeout}")
+    elif monitor_timeout != "0":
+        if (monitor_timeout.to_int() ?? 0) < effective_options.timeout:
+            env_set("SIMPLE_TIMEOUT_SECONDS", "{effective_options.timeout}")
+
+    val library_route_error = native_test_library_mode_error(effective_options.library_mode,
+        effective_options.native_backend, mode_to_str(effective_options.mode) == "native" and not effective_options.safe_mode)
+    if library_route_error != "":
+        return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
+            duration_ms: 0, setup_ms: 0, error: library_route_error, timed_out: false, cached: false)
+    if effective_options.safe_mode and effective_options.native_backend != "":
+        return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
+            duration_ms: 0, setup_ms: 0, error: "Explicit native backend and --safe cannot be combined",
+            timed_out: false, cached: false)
+    # G1: Use safe mode with resource limits when enabled
+    if effective_options.safe_mode:
+        return in_development_adjust(file_path, options, run_test_file_safe_mode(file_path, effective_options))
+    # Bound rather than returned as a tail expression so the in-development
+    # adjustment below sees EVERY execution mode's result.
+    print "[route] mode=" + mode_to_str(effective_options.mode) + " file=" + file_path
+    # Directory-wide prevention policy: every lane below spawns the spec as a
+    # child that inherits this process's environment, so the spec's
+    # `_prevention.sdn` chain (cached per directory) is published here, once,
+    # and restored afterwards so a later spec in a policy-free directory
+    # never inherits it.
+    val previous_dir_prevention = env_get(DIR_PREVENTION_ENV) ?? ""
+    env_set(DIR_PREVENTION_ENV, dir_prevention_env_value(file_path))
+    val raw = match effective_options.mode:
+        case TestExecutionMode.Interpreter:
+            run_test_file_interpreter(file_path, effective_options)
+        case TestExecutionMode.Smf:
+            run_test_file_smf(file_path, effective_options)
+        case TestExecutionMode.Native:
+            run_test_file_native(file_path, effective_options)
+        case TestExecutionMode.Compile:
+            run_test_file_compile(file_path, effective_options)
+        case TestExecutionMode.Composite(spec):
+            run_test_file_composite_via_lane(file_path, effective_options, spec)
+    env_set(DIR_PREVENTION_ENV, previous_dir_prevention)
+    in_development_adjust(file_path, options, raw)
+
+# =========================================================================
+# In-development tag (`# @tag:in-development`)
+# =========================================================================
+#
+# A spec declaring `# @tag:in-development` is WORK IN PROGRESS and is
+# EXPECTED TO FAIL. In a sweep its failure is neutralised -- but it is
+# COUNTED and PRINTED, never silently dropped. Run by explicit path it
+# reports the honest verdict so a developer can actually work on it.
+#
+# Semantics, the rationale for each branch, and why the tag is spelled
+# `in-development` rather than `wip`/`pending`, all live in the module
+# docstring of src/lib/nogc_sync_mut/spec/in_development.spl. The rule
+# itself lives THERE, in `classify_in_development`, and is not re-derived
+# here -- same discipline as `test_file_result_outcome_class`: two
+# spellings of one rule is how two surfaces come to disagree.
+
+fn in_development_totals(results: [TestFileResult]) -> (i64, i64):
+    """(neutralised skips, unexpected passes) across a finished run.
+
+    Re-reads the tag from source rather than trusting a marker in the
+    result, so a result that arrived from the daemon or a cache replay --
+    paths that never went through `in_development_adjust` in THIS process
+    -- is still classified correctly."""
+    var skipped = 0
+    var unexpected = 0
+    for r in results:
+        if file_is_in_development(r.path):
+            if r.failed == 0 and r.passed > 0:
+                unexpected = unexpected + 1
+            elif r.skipped > 0:
+                skipped = skipped + 1
+    (skipped, unexpected)
+
+fn print_in_development_summary(results: [TestFileResult]):
+    """Print the in-development row of the run summary.
+
+    Printed whenever either count is non-zero, on the ordinary summary
+    surface and not behind --verbose: a count nobody sees is not a count."""
+    val (skipped, unexpected) = in_development_totals(results)
+    if skipped > 0 or unexpected > 0:
+        print in_development_summary_line(skipped, unexpected)
+
+# =========================================================================
+# Build-feature switches (`# @tag:requires-<feature>`)
+# =========================================================================
+#
+# Rule, known features and defaults live in
+# src/lib/nogc_sync_mut/spec/requires_feature.spl. Only the I/O (host-config
+# documents + env) is done here.
+
+struct FeatureGateDecision:
+    declared: bool   # names a known `requires-<feature>` gate (never cached)
+    off: [text]      # required features OFF for this build ([] = run it)
+    os_skip: text = ""  # non-empty: @platform OS tag excludes this host (not run)
+
+fn feature_gate_decision(file_path: text) -> FeatureGateDecision:
+    """The ONE pre-run decision shared by the sequential and parallel paths.
+    Reads the spec source once. Gate-declaring specs bypass the
+    change-detection cache in both directions (its key is content/deps only,
+    so a cached ON-pass would replay while OFF and vice versa).
+
+    The session daemon path (`--session-daemon`, run_tests_via_daemon) does
+    not consult this gate: there a tagged spec simply runs and reports its
+    honest verdict, never a false pass. Bootstrap uses --no-session-daemon."""
+    val source = file_read(file_path) ?? ""
+    val ptags = file_get_platform_tags(source)
+    if ptags.len() > 0:
+        val os_reason = platform_os_skip_reason(ptags, host_os())
+        if os_reason != "":
+            return FeatureGateDecision(declared: true, off: [], os_skip: os_reason)
+    if spec_required_features(source).len() == 0:
+        return FeatureGateDecision(declared: false, off: [])
+    val home = env_get("HOME") ?? (env_get("USERPROFILE") ?? "")
+    var user_path = env_get("SIMPLE_HOST_CONFIG") ?? ""
+    if user_path == "" and home != "":
+        user_path = home + "/.config/simple/host.sdn"
+    val user_text = if user_path != "": file_read(user_path) ?? "" else: ""
+    # The tracked defaults file ships every value commented out (it pins
+    # nothing), so reading it relative to cwd cannot change a decision; an
+    # unreadable file just means "no default layer", same as an empty one.
+    val defaults_text = file_read("config/host/host_config.sdn") ?? ""
+    var env: [(text, text)] = []
+    for name in feature_env_names():
+        env.push((name, env_get(name) ?? ""))
+    FeatureGateDecision(declared: true, off: disabled_required_features(source, defaults_text, user_text, env))
+
+fn feature_gated_result(file_path: text, off_features: [text]) -> TestFileResult:
+    """Counted, reasoned skip for a spec whose required feature is off.
+    `feature_gated` carries the reason so the DB row is "feature_gated",
+    never "passed" (is_ok() alone would read this shape as a pass)."""
+    print feature_skip_line(file_path, off_features)
+    TestFileResult(path: file_path, passed: 0, failed: 0, skipped: 1, pending: 0, duration_ms: 0, setup_ms: 0, error: "", timed_out: false, cached: false, feature_gated: feature_disabled_reason(off_features))
+
+fn print_feature_gate_summary(results: [TestFileResult]):
+    """Count gated files (every gating path sets `feature_gated`; gated
+    files are never cached). Printed whenever non-zero, never behind --verbose."""
+    var files = 0
+    var platform_files = 0
+    for r in results:
+        if is_platform_skip_reason(r.feature_gated):
+            platform_files = platform_files + 1
+        elif r.feature_gated != "":
+            files = files + 1
+    if files > 0:
+        print feature_skip_summary_line(files)
+    if platform_files > 0:
+        print platform_skip_summary_line(platform_files)
+
+fn platform_skipped_result(file_path: text, reason: text) -> TestFileResult:
+    """Counted, reasoned skip for a spec whose `# @platform:` OS tag excludes
+    this host. Rides the `feature_gated` channel (reason prefixed
+    `platform:`) so every printer says SKIP and the DB row is never "passed"."""
+    print platform_skip_line(file_path, reason)
+    TestFileResult(path: file_path, passed: 0, failed: 0, skipped: 1, pending: 0, duration_ms: 0, setup_ms: 0, error: "", timed_out: false, cached: false, feature_gated: reason)
+
+# =========================================================================
+# Session Config Propagation
+# =========================================================================
+
+fn _make_daemon_config(options: TestOptions, config: TestConfig) -> TestDaemonConfig:
+    """
+    Builds a TestDaemonConfig merging SDN config and CLI overrides.
+    CLI flags take precedence over SDN settings.
+    """
+    var dc = test_daemon_config_default()
+    # Apply SDN config
+    dc.session_share = config.session_share
+    dc.session_daemon = config.session_daemon
+    dc.session_idle_timeout_ms = config.session_idle_timeout_ms
+    dc.session_startup_timeout_ms = config.session_startup_timeout_ms
+    # CLI overrides SDN
+    if options.session_share:
+        dc.session_share = true
+    if options.session_daemon:
+        dc.session_daemon = true
+        dc.session_share = true
+    if options.max_sessions > 0:
+        dc.max_qemu_sessions = options.max_sessions
+    # `--timeout N` must govern the session STARTUP wall too, not just the
+    # per-file run budget. Previously session_startup_timeout_ms stayed pinned
+    # at its SDN value (default 60000) no matter what --timeout said, so a spec
+    # whose module-level `val`s took longer than 60s to evaluate was cut off
+    # mid-startup and reported "no examples executed" — and raising --timeout
+    # did nothing to help, because the flag never reached this field. A startup
+    # wall TIGHTER than the declared per-file budget is never what the caller
+    # asked for, so take the larger of the two.
+    val requested_startup_ms = options.timeout * 1000
+    if requested_startup_ms > dc.session_startup_timeout_ms:
+        dc.session_startup_timeout_ms = requested_startup_ms
+    dc
+
+# =========================================================================
+# Session-Aware Daemon Execution
+# =========================================================================
+
+fn run_tests_via_daemon(
+    files: [text],
+    options: TestOptions,
+    daemon_config: TestDaemonConfig
+) -> [TestFileResult]:
+    """
+    Runs tests through the test daemon, which manages session sharing.
+    Falls back to direct execution if daemon is unavailable.
+    """
+    var results: [TestFileResult] = []
+    # `--no-cache` must bypass the daemon's own incremental result cache, not
+    # just file-discovery caching (that's the separate `use_cache` check in
+    # run_test_cli above). Before this fix, `clean` was `options.clean` alone
+    # (the explicit `--clean` flag), so a `--no-cache` request still hit
+    # handle_run_single's freshness check and got a stale TRESP_CACHED replay
+    # of whatever an EARLIER daemon-served run recorded (e.g. a genuine
+    # timeout from a slow render) -- fast (cache lookup only, no re-execution)
+    # and, per the bug below, silently missing its own diagnostic text. See
+    # doc/08_tracking/bug/wm_showcase_session_capture_spec_no_examples_executed_2026-08-06.md.
+    val clean = options.clean or options.no_cache
+
+    if options.session_debug:
+        print "  [session] Routing {files.len()} test(s) through daemon"
+
+    for file_path in files:
+        val start_time = time_now_unix_micros()
+
+        # Expand the same per-file budget before the daemon owns the child.
+        val daemon_options = if options.native_backend != "": test_file_effective_options(file_path, options) else: options
+        # Submit to daemon and wait for result
+        val daemon_result = if options.native_backend != "":
+                test_submit_native_and_wait(file_path, daemon_config, daemon_options)
+            else:
+                test_submit_and_wait(file_path, daemon_config, clean, options.timeout * 1000)
+        val duration_ms = (time_now_unix_micros() - start_time) / 1000
+
+        if daemon_result.status == TRESP_COMPLETED or daemon_result.status == TRESP_FAILED or daemon_result.status == TRESP_CACHED:
+            val result = TestFileResult(
+                path: file_path,
+                passed: daemon_result.passed,
+                failed: daemon_result.failed,
+                skipped: daemon_result.skipped,
+                pending: 0,
+                duration_ms: if daemon_result.duration_ms > 0: daemon_result.duration_ms else: duration_ms,
+                setup_ms: 0,
+                # A TRESP_CACHED replay of a stale FAILED run must not go
+                # silent: before this fix only TRESP_FAILED copied `.output`
+                # into `.error`, so a cached failure (daemon_result.failed >
+                # 0) displayed as a bare "0 passed, 1 failed" with no `Error:`
+                # line at all -- the exact "no examples executed, zero
+                # diagnostic output" symptom in the bug doc referenced above.
+                error: if daemon_result.status == TRESP_FAILED or (daemon_result.status == TRESP_CACHED and daemon_result.failed > 0): daemon_result.output else: "",
+                timed_out: false,
+                cached: daemon_result.cached
+            )
+            results.push(result)
+
+            if options.session_debug:
+                val cached_str = if daemon_result.cached: " (cached)" else: ""
+                print "  [session] {file_path}: {daemon_result.passed}p {daemon_result.failed}f{cached_str}"
+        else:
+            val failed_result = TestFileResult(
+                path: file_path,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                pending: 0,
+                duration_ms: duration_ms,
+                setup_ms: 0,
+                error: if daemon_result.output != "": daemon_result.output else: "daemon returned unexpected status",
+                timed_out: false,
+                cached: false
+            )
+            results.push(failed_result)
+
+        if options.fail_fast:
+            val last = results[results.len() - 1]
+            if last.failed > 0 or last.timed_out:
+                break
+
+    results
+
+fn reconcile_discovered_vs_executed(
+    discovered: [text],
+    result: TestRunResult,
+    stopped_early: bool
+) -> TestRunResult:
+    """Fail-closed accounting: every discovered spec file must produce a result.
+
+    A directory run that returns fewer file results than files discovered has
+    silently truncated coverage — the historical failure mode where an abort
+    part-way through a directory still printed a clean `Results:` line for the
+    subset that happened to run. Print the discovered/executed pair on EVERY
+    run so the gap is visible, and turn each unaccounted-for file into a
+    counted failure so a truncated run can never read green.
+
+    `stopped_early` marks a deliberate stop (--fail-fast). It is still
+    reported, but it is not re-counted as extra failures.
+    """
+    var executed_paths: {text: bool} = {}
+    for r in result.files:
+        executed_paths[r.path] = true
+
+    var missing: [text] = []
+    for f in discovered:
+        if not executed_paths.contains_key(f):
+            missing.push(f)
+
+    val discovered_n = discovered.len()
+    val executed_n = discovered_n - missing.len()
+    print ""
+    print "Files:   {discovered_n} discovered, {executed_n} executed"
+
+    if missing.len() == 0:
+        return result
+
+    if stopped_early:
+        print "         {missing.len()} not executed (stopped early by --fail-fast)"
+        return result
+
+    print ""
+    print "ERROR: {missing.len()} discovered test file(s) produced NO result."
+    print "       A directory run must never silently skip files; each is counted as failed."
+    var shown = 0
+    for m in missing:
+        if shown < 25:
+            print "  NOT EXECUTED  {m}"
+        shown = shown + 1
+    if missing.len() > 25:
+        print "  ... and {missing.len() - 25} more"
+    print ""
+
+    var augmented = result.files
+    for m in missing:
+        augmented.push(TestFileResult(
+            path: m,
+            passed: 0,
+            failed: 1,
+            skipped: 0,
+            pending: 0,
+            duration_ms: 0,
+            setup_ms: 0,
+            error: "NOT EXECUTED: discovered but never run (truncated test run)",
+            timed_out: false,
+            cached: false
+        ))
+
+    TestRunResult(
+        files: augmented,
+        total_passed: result.total_passed,
+        total_failed: result.total_failed + missing.len(),
+        total_skipped: result.total_skipped,
+        total_pending: result.total_pending,
+        total_timed_out: result.total_timed_out,
+        total_duration_ms: result.total_duration_ms,
+        total_setup_ms: result.total_setup_ms,
+        total_cached: result.total_cached
+    )
+
+fn emit_spec_file_verdicts(results: [TestFileResult]):
+    """
+    Emit one `SPEC FILE VERDICT:` line per file for the AGGREGATING lane.
+
+    This is the directory-lane half of the fail-open that 0ff267a366a closed
+    only for single files. `bin/simple test <dir>` builds TestFileResult records
+    and prints its own `PASS`/`FAIL` summary lines; it never routed through
+    test_runner_single's zero-executed branch, so it emitted no verdict lines at
+    all -- measured on test/01_unit/lib/blink: 24 files, exit 1, ZERO verdict
+    lines, while the same spec run singly emitted exactly one. Every sweep that
+    counts verdict lines rather than exit codes was therefore blind to the whole
+    directory, which is how 24 unresolvable modules stayed invisible for weeks.
+
+    ONE emission site, delegating every classification decision to
+    light_protocol -- the module both runner lanes already import. Nothing here
+    re-derives a reason token or re-formats a verdict; adding a third
+    independent emitter is what would let the lanes drift apart again.
+    """
+    for r in results:
+        if test_file_result_outcome_class(r) == "ADMISSION":
+            print "COVER FILE VERDICT: {r.path} executed=0 passed=0 failed=0 admission_failed=1"
+        else:
+            val verdict = aggregate_spec_file_verdict_line(r.path, r.passed, r.failed,
+                r.in_development, r.error, r.degraded_reason, r.timed_out, r.duration_ms, r.blocked)
+            # A host-OS @platform skip says WHY it did not run, on the line sweeps parse.
+            if is_platform_skip_reason(r.feature_gated):
+                print verdict + " skipped=1 reason=platform-os-mismatch"
+            else:
+                print verdict
+
+fn summarize_test_results(results: [TestFileResult]) -> TestRunResult:
+    var total_passed = 0
+    var total_failed = 0
+    var total_skipped = 0
+    var total_pending = 0
+    var total_timed_out = 0
+    var total_duration_ms = 0
+    var total_setup_ms = 0
+    var total_cached = 0
+    for result in results:
+        total_passed = total_passed + result.passed
+        total_failed = total_failed + result.failed
+        total_skipped = total_skipped + result.skipped
+        total_pending = total_pending + result.pending
+        if result.timed_out:
+            total_timed_out = total_timed_out + 1
+        total_duration_ms = total_duration_ms + result.duration_ms
+        total_setup_ms = total_setup_ms + result.setup_ms
+        if result.cached:
+            total_cached = total_cached + 1
+    TestRunResult(files: results, total_passed: total_passed, total_failed: total_failed, total_skipped: total_skipped, total_pending: total_pending, total_timed_out: total_timed_out, total_duration_ms: total_duration_ms, total_setup_ms: total_setup_ms, total_cached: total_cached)
+
+# =========================================================================
+# Main Entry Point
+# =========================================================================
+
+val TEST_QUERY_LANE_ENTRY = "src/app/test_runner_new/test_query_lane_main.spl"
+val TEST_SDN_LANE_ENTRY = "src/app/test_runner_new/test_sdn_lane_main.spl"
+val TEST_KINDS_LANE_ENTRY = "src/app/test_runner_new/test_kinds_lane_main.spl"
+
+fn _test_query_subcommand_args(args: [text]) -> [text]:
+    val start = if args.len() > 0 and args[0] == "test": 1 else: 0
+    if start >= args.len():
+        return []
+    if args[start] != "query" and args[start] != "explain":
+        return []
+    args.slice(start, args.len())
+
+fn _run_optional_runner_lane(entry_path: text, sub_args: [text]) -> i64:
+    var child_args: [text] = ["run", entry_path]
+    for a in sub_args:
+        child_args.push(a)
+    val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), child_args, 600000, TEST_OUTPUT_CAPTURE_BYTES)
+    if stdout != "":
+        val clean_out = if stdout.ends_with("\n"): stdout[0:stdout.len() - 1] else: stdout
+        print clean_out
+    if stderr != "":
+        val clean_err = if stderr.ends_with("\n"): stderr[0:stderr.len() - 1] else: stderr
+        eprint clean_err
+    code
+
+fn run_test_cli(observation: TraceWorkerObservation? = None) -> i64:
+    # Read-only TestDB subcommands never reach the runner, its lock or its save path.
+    val raw_args = if val observed = observation: observed.raw_args else: get_cli_args()
+    val query_args = _test_query_subcommand_args(raw_args)
+    if query_args.len() > 0:
+        return _run_optional_runner_lane(TEST_QUERY_LANE_ENTRY, query_args)
+    val parsed = match parse_private_sdn_worker_args(raw_args, env_get("SIMPLE_TEST_SDN_WORKER_AUTH") == "1"):
+        case Ok(value): value
+        case Err(reason):
+            eprint "ERROR: {reason}"
+            return 2
+    if parsed.trace_input_sha256 != "":
+        eprint "ERROR: frozen trace input requires standalone worker dispatch"
+        return 2
+    if parsed.public_sdn_requested:
+        return _run_optional_runner_lane(TEST_SDN_LANE_ENTRY, parsed.forwarded_args)
+    # `--kind=<k>` selects one test kind; in-runner kinds become their
+    # existing flags, external kinds (rust, shs-selftest, c-runtime) are
+    # dispatched to app.test_runner.nogc_sync_mut.test_kinds after argument validation.
+    val test_kind = test_kind_requested(parsed.forwarded_args)
+    val args = test_kind_strip_args(parsed.forwarded_args)
+    val sdn_worker = parsed.worker
+    val sdn_result_path = parsed.result_path
+    # A fully pinned trace request goes to the qualification parent before this
+    # runner sets any variable or starts a helper: the parent re-checks the live
+    # environment against the one it was handed. Workers never delegate.
+    if not sdn_worker and not observation.? and (env_get("SIMPLE_TRACE_CASE_EVENTS") ?? "") == "1":
+        val trace_environment = (unsafe(capabilities: [ffi]): env_vars()) ?? []
+        match trace_public_qualification_args(args, trace_environment):
+            case Ok(qualification_args):
+                match qualify_trace_parent_in(qualification_args, cwd(), trace_environment):
+                    case Ok(code): return code
+                    case Err(reason):
+                        eprint "ERROR: trace qualification refused: {reason}"
+                        return 2
+            case Err(_): pass
+    if sdn_worker:
+        env_set("SIMPLE_TEST_SDN_WORKER_AUTH", "")
+    report_free_mem("START")
+    # Argument rejection precedes resource safeguards and test side effects.
+    ensure_kill_monitor_running()
+    # Handle run management commands (status/stop/etc.)
+    if has_run_management_flag(args):
+        return handle_run_management(args)
+
+    val args_error = test_args_validation_error(args)
+    if args_error != "":
+        print "Error: {args_error}"
+        return 2
+    val kind_error = test_kind_validation_error(test_kind)
+    if kind_error != "":
+        print "Error: {kind_error}"
+        return 2
+    if test_kind == "list":
+        return _run_optional_runner_lane(TEST_KINDS_LANE_ENTRY, ["--list-table"])
+
+    var options = parse_test_args(args)
+    if options.arch != "":
+        env_set("SIMPLE_TEST_ARCH", options.arch)
+        if not options.path_explicit and not options.list and not options.sdoctest and not options.spl_doctest:
+            val os_args = if options.arch == "all":
+                ["test", "--all"]
+            else:
+                ["test", "--arch={options.arch}"]
+            return optional_tool_dispatch_v1("os", os_args)
+    if test_kind_is_external(test_kind):
+        if sdn_worker:
+            eprint "ERROR: --kind={test_kind} has no SDN worker output"
+            return 2
+        val kind_filter = if options.path_explicit: options.path else: ""
+        return _run_optional_runner_lane(TEST_KINDS_LANE_ENTRY, [
+            "--kind=" + test_kind,
+            "--filter=" + kind_filter,
+            if options.list: "--list-only=true" else: "--list-only=false"
+        ])
+    if test_kind == "perf" and not options.path_explicit:
+        options.path = test_kind_perf_path(test_kind, options.path, options.path_explicit)
+        # Discovery reads `paths` (parse_test_args defaulted it to [path] = test/).
+        options.paths = [options.path]
+        options.path_explicit = true
+    # --compiler=phase2: fail closed (exit 2) unless the phase2 full CLI is
+    # present and matches its declared sha256; then children run on it.
+    match select_test_child_binary(options.compiler):
+        case Err(message):
+            print "error: test-runner: " + message
+            return 2
+        case Ok(selected):
+            if selected != "":
+                options.compiler_binary = selected
+                env_set("SIMPLE_BINARY", selected)
+    # Directory lane: publish the same nested-probe authority the single-file
+    # lane does (test_runner_single.spl), so contract specs that shell out to
+    # SIMPLE_TEST_BINARY run the admitted binary instead of guessing a
+    # cwd-relative `bin/simple` that does not exist in a worktree.
+    if (env_get("SIMPLE_TEST_BINARY") ?? "") == "":
+        val child_binary = find_simple_binary()
+        if child_binary != "":
+            env_set("SIMPLE_TEST_BINARY", shell_safe_child_binary_path(child_binary))
+    report_free_mem("AFTER_PARSE_ARGS")
+
+    # Load test configuration to determine what to run
+    val config = load_test_config()
+    options = apply_test_host_config_defaults(options, config, args)
+    # Explicit kinds select one category; --whole independently keeps its
+    # global discovery scope. Enumeration and execution consume this one plan.
+    # Only legacy source-flag routing needs a source BDD observation.
+    var source_bdd = false
+    if test_kind == "" and options.spl_doctest and not options.run_all and options.path.ends_with(".spl"):
+        source_bdd = source_has_bdd_structure(file_read(options.path) ?? "")
+    val (run_spec, run_sdoc, run_spl_doc) = plan_test_lanes(test_kind, options,
+        config.run_spec_tests, config.run_sdoctests, config.run_spl_doctests, source_bdd)
+
+    if options.verbose:
+        eprint "test lanes: target={options.path} spec={run_spec} markdown={run_sdoc} source={run_spl_doc}"
+
+    val library_lanes_error = native_test_library_lanes_error(options.library_mode, run_sdoc, run_spl_doc)
+    if library_lanes_error != "":
+        print "Error: {library_lanes_error}"
+        return 2
+
+    var spec_result = TestRunResult(files: [], total_passed: 0, total_failed: 0, total_skipped: 0, total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+
+    if not run_spec and not run_sdoc and not run_spl_doc:
+        print "Error: No test types enabled. Check config/simple.test.sdn configuration."
+        print "  run_spec_tests: {config.run_spec_tests}"
+        print "  run_sdoctests: {config.run_sdoctests}"
+        print "  run_spl_doctests: {config.run_spl_doctests}"
+        if sdn_worker:
+            match spec_test_run_sdn(false, false, spec_result):
+                case Ok(document):
+                    if not file_atomic_write(sdn_result_path, document):
+                        eprint "ERROR: cannot atomically write worker SDN output"
+                        return 3
+                case Err(reason):
+                    eprint "ERROR: cannot encode worker SDN failure: {reason}"
+                    return 3
+        return 1
+
+    propagate_env_vars(options)
+    # An invalid MC/DC mode (off without a complete waiver on a normal-or-
+    # stricter profile, or an unknown spelling) must refuse, never fall
+    # through to a run that silently carries no MC/DC evidence.
+    val mcdc_mode_error = mcdc_mode_error_message(env_get("SIMPLE_MCDC_MODE_ERROR") ?? "")
+    if run_spec and not options.list and mcdc_mode_error != "":
+        print mcdc_mode_error
+        return 2
+
+    # Fail-closed gate: this runner never executes trace mode itself, because it
+    # runs live checkout bytes with options not bound to a preparation receipt.
+    # Trace mode is admitted only through the qualification parent above, which
+    # binds the frozen source bytes, pinned worker and DB CLI, worker options,
+    # timeout and transport. Anything reaching here is refused.
+    if run_spec and not options.list and (env_get("SIMPLE_TRACE_CASE_EVENTS") ?? "") == "1":
+        if options.no_db:
+            eprint "ERROR: trace event mode requires database persistence; remove --no-db"
+            return 2
+        val environment = (unsafe(capabilities: [ffi]): env_vars()) ?? []
+        match trace_public_qualification_args(args, environment):
+            case Err(reason): eprint "ERROR: {reason}"
+            case Ok(_): eprint "ERROR: trace event mode is not admitted for a worker or observed launch"
+        return 2
+
+    var exit_code = 0
+    var trace_infra_failed = false
+
+    # Run spec tests with self-protection enabled in run_tests()
+    if run_spec:
+        print "Simple Test Runner v0.8.1"
+        print ""
+
+        val run_start = time_now_unix_micros()
+        spec_result = run_tests(options)
+        val run_end = time_now_unix_micros()
+        val spec_exit_code = test_run_outcome_exit_code(classify_test_run_result(spec_result, test_empty_selection_is_success(options)))
+
+        val result_files = spec_result.files
+        report_free_mem("AFTER_RUN_{result_files.len()}_files")
+        if not options.list and options.no_db and trace_events_requested(spec_result):
+            print "ERROR: trace event mode requested but database persistence is disabled"
+            trace_infra_failed = true
+        if not options.list and not options.no_db and (result_files.len() > 0 or trace_events_requested(spec_result)):
+            match record_test_run_via_db_lane(spec_result, run_start, run_end, SpecTimeoutSecs(value: options.timeout)):
+                case Ok(_): pass
+                case Err(reason):
+                    print "ERROR: trace event persistence is incomplete: {reason}"
+                    trace_infra_failed = true
+        if generate_spipe_docs_for_results(result_files, options, find_simple_binary()) != 0:
+            if exit_code == 0: exit_code = 3
+        if not sdn_worker:
+            emit_spec_file_verdicts(result_files)
+            print_summary(spec_result, options.format)
+            # In-development counts ride on the ordinary summary surface,
+            # right after it, so they are in the block every session pastes
+            # as evidence. Never hidden behind --verbose.
+            print_in_development_summary(result_files)
+            print_feature_gate_summary(result_files)
+
+        val inspection_only = options.list or options.manifest_status
+        # MC/DC end-of-run gate: aggregate per-file evidence, print the
+        # decision report, and fail a required-MC/DC run that is not satisfied.
+        if not inspection_only:
+            val mcdc_gate = test_runner_mcdc_run_gate(env_get("SIMPLE_MCDC_MODE") ?? "",
+                resolve_effective_profile(options), result_files,
+                SpecTimeoutSecs(value: options.timeout))
+            if not sdn_worker:
+                for mcdc_line in mcdc_gate.lines:
+                    print mcdc_line
+            elif mcdc_gate.failed:
+                for mcdc_line in mcdc_gate.lines:
+                    if mcdc_line.starts_with("error: "):
+                        eprint(mcdc_line)
+            if mcdc_gate.failed and exit_code == 0:
+                exit_code = 1
+        if coverage_session_should_finalize(options.coverage, inspection_only,
+                coverage_setup_failed(spec_result), spec_result.carried_from_checkpoint):
+            val coverage = collect_coverage()
+            if not sdn_worker:
+                print_coverage_summary(coverage)
+            val threshold = get_coverage_threshold()
+            var threshold_passed = true
+            if threshold > 0:
+                threshold_passed = check_coverage_threshold(coverage, threshold)
+            var coverage_test_files: [text] = []
+            for result_file in result_files:
+                coverage_test_files.push(result_file.path)
+            var annotation_thresholds_passed = true
+            if not options.no_cover_check:
+                annotation_thresholds_passed = check_cover_annotation_thresholds(coverage, coverage_test_files)
+            # An explicit threshold or @cover contract can require evidence even
+            # when the compiler emitted no site manifest. A branchless run with
+            # no such contract remains valid and is not treated as a runner bug.
+            val evidence_required = threshold > 0 or not annotation_thresholds_passed
+            if not coverage_evidence_publishable(coverage, evidence_required):
+                print "[Coverage] ERROR: required coverage produced no runtime decision/condition outcomes; no coverage report was published"
+                exit_code = 1
+            else:
+                if generate_coverage_reports(coverage):
+                    print_coverage_delta(coverage)
+                else:
+                    exit_code = 1
+            if not threshold_passed:
+                exit_code = 1
+            if not annotation_thresholds_passed:
+                exit_code = 1
+
+        # Name every spec that produced no verdict. Absence of a result must
+        # never read as success, and an unnamed non-zero exit is nearly as hard
+        # to act on as a silent green. R3, supervised_test_runner.md.
+        if spec_exit_code == 5:
+            for unverified_file in result_files:
+                if test_file_result_is_unverified(unverified_file):
+                    val why = unverified_file.error
+                    if why == "":
+                        print "  UNVERIFIED  {unverified_file.path}: child produced no result line"
+                    else:
+                        print "  UNVERIFIED  {unverified_file.path}: {why}"
+            print "ERROR — nothing was verified: spec produced no verdict (unverified, not a pass)"
+
+        if spec_exit_code != 0:
+            exit_code = spec_exit_code
+
+    val runner_ok_before_doctest = (not trace_infra_failed) and (exit_code == 0)
+    if run_spl_doc or run_sdoc:
+        val doc_exit = run_doctest_lanes_via_child(
+            args,
+            run_spl_doc,
+            run_sdoc,
+            sdn_worker,
+            sdn_result_path,
+            runner_ok_before_doctest,
+            run_spec,
+            spec_result,
+            SpecTimeoutSecs(value: options.timeout)
+        )
+        if doc_exit != 0 and exit_code == 0:
+            exit_code = doc_exit
+    elif sdn_worker:
+        if trace_infra_failed and exit_code == 0:
+            exit_code = 1
+        match spec_test_run_sdn(exit_code == 0, run_spec, spec_result):
+            case Ok(document):
+                if not file_atomic_write(sdn_result_path, document):
+                    eprint "ERROR: cannot atomically write worker SDN output"
+                    if exit_code == 0: exit_code = 3
+            case Err(reason):
+                eprint "ERROR: cannot encode worker SDN output: {reason}"
+                if exit_code == 0: exit_code = 3
+
+    if trace_infra_failed and exit_code == 0:
+        exit_code = 1
+
+    exit_code
+
+# =========================================================================
+# Exports
+# =========================================================================
+
+# Functions defined in this file

@@ -1,0 +1,114 @@
+# C header tokens retain source spelling except for line splices and 0X.
+use common.c_parser.c_types.{CToken}
+
+pub fn c_keyword_kind(ident: text) -> text:
+    match ident:
+        case "struct": "kw_struct"
+        case "class": "kw_class"
+        case "union": "kw_union"
+        case "enum": "kw_enum"
+        case "typedef": "kw_typedef"
+        case "unsigned": "kw_unsigned"
+        case "signed": "kw_signed"
+        case "public": "kw_public"
+        case "private": "kw_private"
+        case "protected": "kw_protected"
+        case _: "ident"
+
+fn c_digit(b: i64) -> bool:
+    b >= 48 and b <= 57
+
+fn c_name_byte(b: i64) -> bool:
+    b == 95 or b >= 128 or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+fn c_hex_digit(b: i64) -> bool:
+    c_digit(b) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+
+# Keep U/L suffixes attached for c_integer_literal to validate.
+fn c_integer_end(s: text, offset: i64) -> i64:
+    var i = offset
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b != 85 and b != 117 and b != 76 and b != 108:
+            break
+        i = i + 1
+    i
+
+pub fn c_tokenize(source: text) -> [CToken]:
+    val s = source.replace("\\\r\n", "").replace("\\\n", "")
+    val n = s.byte_len()
+    var tokens: [CToken] = []
+    var i = 0
+    while i < n:
+        val start = i
+        val b = s.byte_at(i)
+        i = i + 1
+        if b == 32 or (b >= 9 and b <= 13):
+            continue
+        if c_name_byte(b):
+            # Non-ASCII bytes stay together. Slice only at ASCII delimiters.
+            while i < n and (c_name_byte(s.byte_at(i)) or c_digit(s.byte_at(i))):
+                i = i + 1
+            val word = s.substring(start, i)
+            tokens.push(CToken(kind: c_keyword_kind(word), value: word))
+            continue
+        val next = if i < n and s.byte_at(i) < 128: s.substring(i, i + 1) else: ""
+        if b == 47 and next == "/":
+            while i < n and s.byte_at(i) != 10:
+                i = i + 1
+        elif b == 47 and next == "*":
+            i = i + 1
+            while i + 1 < n and not (s.byte_at(i) == 42 and s.byte_at(i + 1) == 47):
+                i = i + 1
+            if i + 1 >= n:
+                tokens.push(CToken(kind: "error", value: s.substring(start, n)))
+                break
+            i = i + 2
+        elif b == 35:
+            while i < n and (s.byte_at(i) == 32 or s.byte_at(i) == 9):
+                i = i + 1
+            val name_start = i
+            while i < n and c_name_byte(s.byte_at(i)):
+                i = i + 1
+            val directive = s.substring(name_start, i)
+            val body = i
+            while i < n and s.byte_at(i) != 10:
+                i = i + 1
+            if directive != "":
+                tokens.push(CToken(kind: "pp_" + directive, value: s.substring(body, i).trim()))
+        elif b == 34 or b == 39:
+            while i < n and s.byte_at(i) != b and s.byte_at(i) != 10 and s.byte_at(i) != 13:
+                if s.byte_at(i) == 92 and i + 1 < n:
+                    i = i + 1
+                i = i + 1
+            if i == n or s.byte_at(i) != b:
+                tokens.push(CToken(kind: "error", value: s.substring(start, i)))
+                continue
+            i = i + 1
+            val literal = s.substring(start, i)
+            if b == 34:
+                tokens.push(CToken(kind: "string", value: literal))
+            elif i == start + 2:
+                tokens.push(CToken(kind: "error", value: literal))
+            else:
+                tokens.push(CToken(kind: "char", value: literal))
+        elif b == 48 and (next == "x" or next == "X"):
+            i = i + 1
+            val digits = i
+            while i < n and c_hex_digit(s.byte_at(i)):
+                i = i + 1
+            if i == digits:
+                tokens.push(CToken(kind: "error", value: s.substring(start, i)))
+            else:
+                i = c_integer_end(s, i)
+                val num_val = "0x" + s.substring(digits, i)
+                tokens.push(CToken(kind: "number", value: num_val))
+        elif c_digit(b):
+            while i < n and c_digit(s.byte_at(i)):
+                i = i + 1
+            i = c_integer_end(s, i)
+            tokens.push(CToken(kind: "number", value: s.substring(start, i)))
+        else:
+            val punctuation = s.substring(start, i)
+            tokens.push(CToken(kind: punctuation, value: punctuation))
+    tokens

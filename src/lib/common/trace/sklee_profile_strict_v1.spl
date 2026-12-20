@@ -1,0 +1,548 @@
+# Cold-path strict_v1 SDN decoder and canonicalizer for simple.spy/sklee-v1 (Report 2, SK-01, SK-18).
+# Never resolves or loads any symbolic execution engine or SMT solver during parsing.
+
+#![allow(primitive_api)]
+# reason: Configuration decoder produces typed policy structs with schema version, integer bounds, resource caps, and canonical digests.
+
+use std.common.rt_base.checked_ops_v1.{CHECKED_I64_MAX, text_compare_bytes_v1, fnv1a_hash64_text_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+
+pub const SKLEE_ANALYSIS_EXT_V1: text = "simple.spy/sklee-v1"
+
+pub const SKLEE_PROFILE_E_SYNTAX: text = "SKLEE-PROFILE-E-SYNTAX"
+pub const SKLEE_PROFILE_E_UNKNOWN_FIELD: text = "SKLEE-PROFILE-E-UNKNOWN-FIELD"
+pub const SKLEE_PROFILE_E_DUPLICATE_FIELD: text = "SKLEE-PROFILE-E-DUPLICATE-FIELD"
+pub const SKLEE_PROFILE_E_TYPE_MISMATCH: text = "SKLEE-PROFILE-E-TYPE-MISMATCH"
+pub const SKLEE_PROFILE_E_BOUNDS_FORMAT: text = "SKLEE-PROFILE-E-BOUNDS-FORMAT"
+pub const SKLEE_PROFILE_E_BOUNDS_REVERSED: text = "SKLEE-PROFILE-E-BOUNDS-REVERSED"
+pub const SKLEE_PROFILE_E_BOUNDS_OVERFLOW: text = "SKLEE-PROFILE-E-BOUNDS-OVERFLOW"
+pub const SKLEE_PROFILE_E_CONFLICTING_POLICY: text = "SKLEE-PROFILE-E-CONFLICTING-POLICY"
+pub const SKLEE_PROFILE_E_REPLAY_OVERLAP: text = "SKLEE-PROFILE-E-REPLAY-OVERLAP"
+pub const SKLEE_PROFILE_E_LIMIT_ORDER: text = "SKLEE-PROFILE-E-LIMIT-ORDER"
+pub const SKLEE_PROFILE_E_SCHEMA_MAJOR: text = "SKLEE-PROFILE-E-SCHEMA-MAJOR"
+
+pub enum SkleeIntTypeKindV1:
+    SkleeU8
+    SkleeI8
+    SkleeU16
+    SkleeI16
+    SkleeU32
+    SkleeI32
+    SkleeU64
+    SkleeI64
+
+pub enum SkleePropertyKindV1:
+    SkleePropAssertion
+    SkleePropPostcondition
+    SkleePropCalleePrecondition
+
+pub enum SkleeReplayEngineKindV1:
+    SkleeReplayMir
+    SkleeReplayNative
+
+pub struct SkleeSymBindingV1:
+    param_name: text
+    lo_text: text
+    hi_text: text
+    width_bits: i64
+    is_signed: bool
+
+pub struct SkleeStrictProfileV1:
+    schema: i64
+    name: text
+    entry: text
+    symbolic: [SkleeSymBindingV1]
+    properties: [SkleePropertyKindV1]
+    max_steps_per_path: i64
+    max_live_states: i64
+    max_call_frames: i64
+    max_query_ms: i64
+    max_run_ms: i64
+    replay_required: [SkleeReplayEngineKindV1]
+    replay_optional: [SkleeReplayEngineKindV1]
+    canonical_digest: u64
+    provider_load_count: i64
+
+pub struct SkleeProfileSelectionResultV1:
+    ok: bool
+    profile_name: text
+    explicit_origin: text
+    tag_origin: text
+    error_code: text
+
+pub fn sklee_int_type_width_v1(kind: SkleeIntTypeKindV1) -> i64:
+    match kind:
+        case SkleeIntTypeKindV1.SkleeU8: 8
+        case SkleeIntTypeKindV1.SkleeI8: 8
+        case SkleeIntTypeKindV1.SkleeU16: 16
+        case SkleeIntTypeKindV1.SkleeI16: 16
+        case SkleeIntTypeKindV1.SkleeU32: 32
+        case SkleeIntTypeKindV1.SkleeI32: 32
+        case SkleeIntTypeKindV1.SkleeU64: 64
+        case SkleeIntTypeKindV1.SkleeI64: 64
+
+pub fn sklee_int_type_is_signed_v1(kind: SkleeIntTypeKindV1) -> bool:
+    match kind:
+        case SkleeIntTypeKindV1.SkleeU8: false
+        case SkleeIntTypeKindV1.SkleeI8: true
+        case SkleeIntTypeKindV1.SkleeU16: false
+        case SkleeIntTypeKindV1.SkleeI16: true
+        case SkleeIntTypeKindV1.SkleeU32: false
+        case SkleeIntTypeKindV1.SkleeI32: true
+        case SkleeIntTypeKindV1.SkleeU64: false
+        case SkleeIntTypeKindV1.SkleeI64: true
+
+pub fn sklee_int_type_bounds_v1(kind: SkleeIntTypeKindV1) -> (text, text):
+    match kind:
+        case SkleeIntTypeKindV1.SkleeU8: ("0", "255")
+        case SkleeIntTypeKindV1.SkleeI8: ("-128", "127")
+        case SkleeIntTypeKindV1.SkleeU16: ("0", "65535")
+        case SkleeIntTypeKindV1.SkleeI16: ("-32768", "32767")
+        case SkleeIntTypeKindV1.SkleeU32: ("0", "4294967295")
+        case SkleeIntTypeKindV1.SkleeI32: ("-2147483648", "2147483647")
+        case SkleeIntTypeKindV1.SkleeU64: ("0", "18446744073709551615")
+        case SkleeIntTypeKindV1.SkleeI64: ("-9223372036854775808", "9223372036854775807")
+
+pub fn sklee_property_kind_name_v1(prop: SkleePropertyKindV1) -> text:
+    match prop:
+        case SkleePropertyKindV1.SkleePropAssertion: "assertion"
+        case SkleePropertyKindV1.SkleePropPostcondition: "postcondition"
+        case SkleePropertyKindV1.SkleePropCalleePrecondition: "callee_precondition"
+
+pub fn sklee_replay_engine_name_v1(eng: SkleeReplayEngineKindV1) -> text:
+    match eng:
+        case SkleeReplayEngineKindV1.SkleeReplayMir: "mir"
+        case SkleeReplayEngineKindV1.SkleeReplayNative: "native"
+
+fn _sklee_strict_limits() -> SdnStrictLimitsV1:
+    SdnStrictLimitsV1(
+        max_source_bytes: 16384,
+        max_depth: 8,
+        max_nodes: 512,
+        max_rows: 64,
+        max_cells: 256,
+        max_columns: 16
+    )
+
+fn _is_ascii_profile_id(s: text) -> bool:
+    val n = s.byte_len()
+    if n < 1 or n > 128:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 33 or b > 126:
+            return false
+        i = i + 1
+    true
+
+pub fn sklee_is_canonical_base10_v1(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return false
+    if s == "0":
+        return true
+    var idx: i64 = 0
+    if s.byte_at(0) == 45:
+        if n < 2:
+            return false
+        idx = 1
+    val first = s.byte_at(idx) as i64
+    if first < 49 or first > 57:
+        return false
+    idx = idx + 1
+    while idx < n:
+        val d = s.byte_at(idx) as i64
+        if d < 48 or d > 57:
+            return false
+        idx = idx + 1
+    true
+
+pub fn sklee_compare_canonical_base10_v1(left: text, right: text) -> i64:
+    val l_neg = left.starts_with("-")
+    val r_neg = right.starts_with("-")
+    if l_neg and not r_neg:
+        return -1
+    if not l_neg and r_neg:
+        return 1
+    val l_len = left.byte_len()
+    val r_len = right.byte_len()
+    if not l_neg:
+        if l_len < r_len:
+            return -1
+        if l_len > r_len:
+            return 1
+        return text_compare_bytes_v1(left, right)
+    if l_len < r_len:
+        return 1
+    if l_len > r_len:
+        return -1
+    val cmp = text_compare_bytes_v1(left, right)
+    if cmp < 0:
+        return 1
+    if cmp > 0:
+        return -1
+    0
+
+fn _expect_text(v: SdnValue, field_name: text) -> Result<text, text>:
+    match v:
+        case String(s): Ok(s)
+        case _: Err("{SKLEE_PROFILE_E_TYPE_MISMATCH}: expected string for {field_name}")
+
+fn _expect_int(v: SdnValue, field_name: text) -> Result<i64, text>:
+    match v:
+        case Int(n): Ok(n)
+        case _: Err("{SKLEE_PROFILE_E_TYPE_MISMATCH}: expected integer for {field_name}")
+
+fn _expect_positive_limit(v: SdnValue, field_name: text) -> Result<i64, text>:
+    val n = _expect_int(v, field_name)?
+    if n <= 0 or n > CHECKED_I64_MAX:
+        return Err("{SKLEE_PROFILE_E_LIMIT_ORDER}: {field_name} must be a positive integer")
+    Ok(n)
+
+pub fn sklee_property_kind_from_name_v1(pname: text) -> SkleePropertyKindV1?:
+    match pname:
+        case "assertion": Some(SkleePropertyKindV1.SkleePropAssertion)
+        case "postcondition": Some(SkleePropertyKindV1.SkleePropPostcondition)
+        case "callee_precondition": Some(SkleePropertyKindV1.SkleePropCalleePrecondition)
+        case _: None
+
+pub fn sklee_replay_engine_from_name_v1(ename: text) -> SkleeReplayEngineKindV1?:
+    match ename:
+        case "mir": Some(SkleeReplayEngineKindV1.SkleeReplayMir)
+        case "native": Some(SkleeReplayEngineKindV1.SkleeReplayNative)
+        case _: None
+
+fn _parse_properties(v: SdnValue) -> Result<[SkleePropertyKindV1], text>:
+    var out: [SkleePropertyKindV1] = []
+    match v:
+        case Array(items):
+            for item in items:
+                val pname = _expect_text(item, "properties")?
+                val pk_opt = sklee_property_kind_from_name_v1(pname)
+                if val pk = pk_opt:
+                    for prev in out:
+                        if sklee_property_kind_name_v1(prev) == pname:
+                            return Err("{SKLEE_PROFILE_E_DUPLICATE_FIELD}: duplicate property {pname}")
+                    out.push(pk)
+                else:
+                    return Err("{SKLEE_PROFILE_E_UNKNOWN_FIELD}: unknown property kind {pname}")
+        case _:
+            return Err("{SKLEE_PROFILE_E_TYPE_MISMATCH}: properties must be an array")
+    if out.len() == 0:
+        return Err("{SKLEE_PROFILE_E_SYNTAX}: properties must be non-empty")
+    Ok(out)
+
+fn _parse_replay_list(v: SdnValue, field_name: text) -> Result<[SkleeReplayEngineKindV1], text>:
+    var out: [SkleeReplayEngineKindV1] = []
+    match v:
+        case Array(items):
+            for item in items:
+                val ename = _expect_text(item, field_name)?
+                val ek_opt = sklee_replay_engine_from_name_v1(ename)
+                if val ek = ek_opt:
+                    for prev in out:
+                        if sklee_replay_engine_name_v1(prev) == ename:
+                            return Err("{SKLEE_PROFILE_E_DUPLICATE_FIELD}: duplicate replay engine {ename} in {field_name}")
+                    out.push(ek)
+                else:
+                    return Err("{SKLEE_PROFILE_E_UNKNOWN_FIELD}: unknown replay engine {ename} in {field_name}")
+        case _:
+            return Err("{SKLEE_PROFILE_E_TYPE_MISMATCH}: {field_name} must be an array")
+    Ok(out)
+
+fn _sort_bindings(bindings: [SkleeSymBindingV1]) -> [SkleeSymBindingV1]:
+    var arr: [SkleeSymBindingV1] = []
+    for b in bindings:
+        arr.push(b)
+    var i: i64 = 1
+    while i < arr.len():
+        val key = arr[i]
+        var j: i64 = i - 1
+        while j >= 0 and text_compare_bytes_v1(arr[j].param_name, key.param_name) > 0:
+            arr[j + 1] = arr[j]
+            j = j - 1
+        arr[j + 1] = key
+        i = i + 1
+    arr
+
+fn _canonical_profile_text(
+    schema: i64,
+    name: text,
+    entry: text,
+    symbolic: [SkleeSymBindingV1],
+    properties: [SkleePropertyKindV1],
+    max_steps: i64,
+    max_states: i64,
+    max_frames: i64,
+    max_query_ms: i64,
+    max_run_ms: i64,
+    replay_req: [SkleeReplayEngineKindV1],
+    replay_opt: [SkleeReplayEngineKindV1]
+) -> text:
+    var sym_s = ""
+    var i: i64 = 0
+    while i < symbolic.len():
+        if i > 0:
+            sym_s = "{sym_s},"
+        val b = symbolic[i]
+        sym_s = "{sym_s}{b.param_name}:[{b.lo_text},{b.hi_text}]/{b.width_bits}/{b.is_signed}"
+        i = i + 1
+    var prop_s = ""
+    var pi: i64 = 0
+    while pi < properties.len():
+        if pi > 0:
+            prop_s = "{prop_s},"
+        prop_s = "{prop_s}{sklee_property_kind_name_v1(properties[pi])}"
+        pi = pi + 1
+    var req_s = ""
+    var ri: i64 = 0
+    while ri < replay_req.len():
+        if ri > 0:
+            req_s = "{req_s},"
+        req_s = "{req_s}{sklee_replay_engine_name_v1(replay_req[ri])}"
+        ri = ri + 1
+    var opt_s = ""
+    var oi: i64 = 0
+    while oi < replay_opt.len():
+        if oi > 0:
+            opt_s = "{opt_s},"
+        opt_s = "{opt_s}{sklee_replay_engine_name_v1(replay_opt[oi])}"
+        oi = oi + 1
+    "ext={SKLEE_ANALYSIS_EXT_V1}|schema={schema}|name={name}|entry={entry}|sym={sym_s}|props={prop_s}|steps={max_steps}|states={max_states}|frames={max_frames}|qms={max_query_ms}|rms={max_run_ms}|req={req_s}|opt={opt_s}"
+
+pub fn sklee_profile_parse_strict_v1(
+    src: text,
+    declared_types: Dict<text, SkleeIntTypeKindV1>
+) -> Result<SkleeStrictProfileV1, text>:
+    if src.byte_len() > 16384:
+        return Err("{SKLEE_PROFILE_E_SYNTAX}: profile source exceeds 16384 bytes")
+    val parsed = sdn_parse_strict_v1(src, _sklee_strict_limits())
+    match parsed:
+        case Err(issue):
+            if issue.code == "duplicate_key":
+                return Err("{SKLEE_PROFILE_E_DUPLICATE_FIELD}: {issue.message}")
+            return Err("{SKLEE_PROFILE_E_SYNTAX}: {issue.message}")
+        case Ok(doc):
+            match doc.value:
+                case Dict(root):
+                    if root.keys().len() != 1 or not root.contains_key("sklee"):
+                        for rk in root.keys():
+                            if rk != "sklee":
+                                return Err("{SKLEE_PROFILE_E_UNKNOWN_FIELD}: unexpected top-level key {rk}")
+                        return Err("{SKLEE_PROFILE_E_SYNTAX}: sklee: sole root required")
+                    match root["sklee"]:
+                        case Dict(fields):
+                            var schema_v: i64 = 0
+                            var name_v = ""
+                            var entry_v = ""
+                            var sym_v: [SkleeSymBindingV1] = []
+                            var props_v: [SkleePropertyKindV1] = []
+                            var steps_v: i64 = 0
+                            var states_v: i64 = 0
+                            var frames_v: i64 = 0
+                            var qms_v: i64 = 0
+                            var rms_v: i64 = 0
+                            var req_v: [SkleeReplayEngineKindV1] = []
+                            var opt_v: [SkleeReplayEngineKindV1] = []
+
+                            var has_schema = false
+                            var has_name = false
+                            var has_entry = false
+                            var has_symbolic = false
+                            var has_properties = false
+                            var has_steps = false
+                            var has_states = false
+                            var has_frames = false
+                            var has_qms = false
+                            var has_rms = false
+                            var has_req = false
+                            var has_opt = false
+
+                            for fk in fields.keys():
+                                val fv = fields[fk]
+                                match fk:
+                                    case "schema":
+                                        val sv = _expect_int(fv, "sklee.schema")?
+                                        if sv != 1:
+                                            return Err("{SKLEE_PROFILE_E_SCHEMA_MAJOR}: unsupported sklee schema {sv}")
+                                        schema_v = sv
+                                        has_schema = true
+                                    case "name":
+                                        val nv = _expect_text(fv, "sklee.name")?
+                                        if not _is_ascii_profile_id(nv):
+                                            return Err("{SKLEE_PROFILE_E_SYNTAX}: sklee.name must be 1..128 ASCII chars")
+                                        name_v = nv
+                                        has_name = true
+                                    case "entry":
+                                        val ev = _expect_text(fv, "sklee.entry")?
+                                        if ev.byte_len() < 1 or ev.byte_len() > 512:
+                                            return Err("{SKLEE_PROFILE_E_SYNTAX}: sklee.entry must be 1..512 UTF-8 bytes")
+                                        entry_v = ev
+                                        has_entry = true
+                                    case "symbolic":
+                                        match fv:
+                                            case Dict(sym_dict):
+                                                if sym_dict.keys().len() > 64:
+                                                    return Err("{SKLEE_PROFILE_E_SYNTAX}: symbolic bindings exceed max 64")
+                                                for dt_key in declared_types.keys():
+                                                    if not sym_dict.contains_key(dt_key):
+                                                        return Err("{SKLEE_PROFILE_E_SYNTAX}: missing symbolic binding for declared parameter {dt_key}")
+                                                for param in sym_dict.keys():
+                                                    if not declared_types.contains_key(param):
+                                                        return Err("{SKLEE_PROFILE_E_UNKNOWN_FIELD}: unknown symbolic parameter {param}")
+                                                    val int_kind = declared_types[param]
+                                                    val (min_s, max_s) = sklee_int_type_bounds_v1(int_kind)
+                                                    match sym_dict[param]:
+                                                        case Array(pair):
+                                                            if pair.len() != 2:
+                                                                return Err("{SKLEE_PROFILE_E_BOUNDS_FORMAT}: symbolic.{param} must have exactly 2 bounds")
+                                                            val lo_s = _expect_text(pair[0], "symbolic.{param}[0]")?
+                                                            val hi_s = _expect_text(pair[1], "symbolic.{param}[1]")?
+                                                            if not sklee_is_canonical_base10_v1(lo_s) or not sklee_is_canonical_base10_v1(hi_s):
+                                                                return Err("{SKLEE_PROFILE_E_BOUNDS_FORMAT}: non-canonical base-10 bound for {param}")
+                                                            if sklee_compare_canonical_base10_v1(lo_s, min_s) < 0 or sklee_compare_canonical_base10_v1(lo_s, max_s) > 0:
+                                                                return Err("{SKLEE_PROFILE_E_BOUNDS_OVERFLOW}: lower bound {lo_s} out of range for {param}")
+                                                            if sklee_compare_canonical_base10_v1(hi_s, min_s) < 0 or sklee_compare_canonical_base10_v1(hi_s, max_s) > 0:
+                                                                return Err("{SKLEE_PROFILE_E_BOUNDS_OVERFLOW}: upper bound {hi_s} out of range for {param}")
+                                                            if sklee_compare_canonical_base10_v1(lo_s, hi_s) > 0:
+                                                                return Err("{SKLEE_PROFILE_E_BOUNDS_REVERSED}: reversed bounds [{lo_s}, {hi_s}] for {param}")
+                                                            sym_v.push(SkleeSymBindingV1(
+                                                                param_name: param,
+                                                                lo_text: lo_s,
+                                                                hi_text: hi_s,
+                                                                width_bits: sklee_int_type_width_v1(int_kind),
+                                                                is_signed: sklee_int_type_is_signed_v1(int_kind)
+                                                            ))
+                                                        case _:
+                                                            return Err("{SKLEE_PROFILE_E_TYPE_MISMATCH}: symbolic.{param} must be a 2-string array")
+                                                has_symbolic = true
+                                            case _:
+                                                return Err("{SKLEE_PROFILE_E_TYPE_MISMATCH}: sklee.symbolic must be a dictionary")
+                                    case "properties":
+                                        props_v = _parse_properties(fv)?
+                                        has_properties = true
+                                    case "max_steps_per_path":
+                                        steps_v = _expect_positive_limit(fv, "sklee.max_steps_per_path")?
+                                        has_steps = true
+                                    case "max_live_states":
+                                        states_v = _expect_positive_limit(fv, "sklee.max_live_states")?
+                                        has_states = true
+                                    case "max_call_frames":
+                                        frames_v = _expect_positive_limit(fv, "sklee.max_call_frames")?
+                                        has_frames = true
+                                    case "max_query_ms":
+                                        qms_v = _expect_positive_limit(fv, "sklee.max_query_ms")?
+                                        has_qms = true
+                                    case "max_run_ms":
+                                        rms_v = _expect_positive_limit(fv, "sklee.max_run_ms")?
+                                        has_rms = true
+                                    case "replay_required":
+                                        req_v = _parse_replay_list(fv, "sklee.replay_required")?
+                                        has_req = true
+                                    case "replay_optional":
+                                        opt_v = _parse_replay_list(fv, "sklee.replay_optional")?
+                                        has_opt = true
+                                    case _:
+                                        return Err("{SKLEE_PROFILE_E_UNKNOWN_FIELD}: unknown sklee field {fk}")
+
+                            if (not has_schema or not has_name or not has_entry or not has_symbolic or
+                                not has_properties or not has_steps or not has_states or not has_frames or
+                                not has_qms or not has_rms or not has_req or not has_opt):
+                                return Err("{SKLEE_PROFILE_E_SYNTAX}: missing required sklee profile field(s)")
+
+                            if qms_v > rms_v:
+                                return Err("{SKLEE_PROFILE_E_LIMIT_ORDER}: max_query_ms ({qms_v}) exceeds max_run_ms ({rms_v})")
+
+                            var has_mir_req = false
+                            for r_eng in req_v:
+                                val rname = sklee_replay_engine_name_v1(r_eng)
+                                if rname == "mir":
+                                    has_mir_req = true
+                                for o_eng in opt_v:
+                                    if sklee_replay_engine_name_v1(o_eng) == rname:
+                                        return Err("{SKLEE_PROFILE_E_REPLAY_OVERLAP}: {rname} appears in both replay_required and replay_optional")
+                            if not has_mir_req:
+                                return Err("{SKLEE_PROFILE_E_CONFLICTING_POLICY}: replay_required must include mir for scalar qualification")
+
+                            val sorted_sym = _sort_bindings(sym_v)
+                            val canon = _canonical_profile_text(
+                                schema_v, name_v, entry_v, sorted_sym, props_v,
+                                steps_v, states_v, frames_v, qms_v, rms_v, req_v, opt_v
+                            )
+                            Ok(SkleeStrictProfileV1(
+                                schema: schema_v,
+                                name: name_v,
+                                entry: entry_v,
+                                symbolic: sorted_sym,
+                                properties: props_v,
+                                max_steps_per_path: steps_v,
+                                max_live_states: states_v,
+                                max_call_frames: frames_v,
+                                max_query_ms: qms_v,
+                                max_run_ms: rms_v,
+                                replay_required: req_v,
+                                replay_optional: opt_v,
+                                canonical_digest: fnv1a_hash64_text_v1(canon),
+                                provider_load_count: 0
+                            ))
+                        case _:
+                            Err("{SKLEE_PROFILE_E_TYPE_MISMATCH}: sklee section must be a dictionary")
+                case _:
+                    Err("{SKLEE_PROFILE_E_TYPE_MISMATCH}: profile root must be a dictionary")
+
+pub fn sklee_resolve_profile_selection_v1(
+    explicit_name_opt: text?,
+    tag_names: [text]
+) -> SkleeProfileSelectionResultV1:
+    var unique_tags: [text] = []
+    for raw_tag in tag_names:
+        val t = raw_tag.trim()
+        if t != "":
+            var seen = false
+            for prev in unique_tags:
+                if prev == t:
+                    seen = true
+            if not seen:
+                unique_tags.push(t)
+
+    val tag_orig = if unique_tags.len() > 0: "tag:{unique_tags[0]}" else: ""
+
+    if val explicit_name = explicit_name_opt:
+        val trimmed = explicit_name.trim()
+        if trimmed != "":
+            return SkleeProfileSelectionResultV1(
+                ok: true,
+                profile_name: trimmed,
+                explicit_origin: "explicit:{trimmed}",
+                tag_origin: tag_orig,
+                error_code: ""
+            )
+
+    if unique_tags.len() == 0:
+        return SkleeProfileSelectionResultV1(
+            ok: false,
+            profile_name: "",
+            explicit_origin: "",
+            tag_origin: "",
+            error_code: SKLEE_PROFILE_E_SYNTAX
+        )
+
+    if unique_tags.len() > 1:
+        return SkleeProfileSelectionResultV1(
+            ok: false,
+            profile_name: "",
+            explicit_origin: "",
+            tag_origin: "tag:{unique_tags[0]},{unique_tags[1]}",
+            error_code: SKLEE_PROFILE_E_CONFLICTING_POLICY
+        )
+
+    SkleeProfileSelectionResultV1(
+        ok: true,
+        profile_name: unique_tags[0],
+        explicit_origin: "",
+        tag_origin: tag_orig,
+        error_code: ""
+    )

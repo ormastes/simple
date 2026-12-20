@@ -1,0 +1,170 @@
+use std.convert.{try_parse_int}
+use std.spec
+use std.database.core.{SdnDatabase, SdnTable}
+use std.database.server.protocol.{
+    encode_request, encode_response, parse_response,
+    escape_wire_value, unescape_wire_value, ok_with, err_response
+}
+use std.database.server.capability.{
+    CapabilityTable, capability_with, grant_key, deny_op_key, empty_capability
+}
+use std.database.server.durability.{durability_off}
+use std.database.server.server.{DbServerCapsule}
+use std.database.server.transport.{DbListenerControl}
+use std.database.server.client.{InMemoryDbClient, TcpDbClient}
+use std.nogc_sync_mut.concurrent.thread.{thread_spawn_with_args, thread_sleep}
+
+fn make_client_test_capsule() -> DbServerCapsule:
+    var db = SdnDatabase.new("")
+    db.set_table("kv", SdnTable.new("kv", ["id", "value", "valid"]))
+    var policy = CapabilityTable.new()
+    policy.register_authenticated(capability_with("app", [
+        grant_key("kv", "read"),
+        grant_key("kv", "write")
+    ]), "secret-token")
+    policy.register_authenticated(empty_capability("guest"), "guest-token")
+    DbServerCapsule.new_with_durability(db, policy, durability_off())
+
+describe "DB server protocol client helpers, InMemoryDbClient, and TcpDbClient":
+    it "encodes requests and parses OK and ERR responses":
+        var args: Dict<text, text> = {}
+        args["tbl"] = "kv"
+        args["id"] = "u1"
+        args["value"] = "hello world"
+        val req_line = encode_request("PUT", args)
+        expect(req_line).to_equal("PUT id=u1 tbl=kv value=\"hello world\"")
+
+        val ok_line = encode_response(ok_with("value", "Ada Lovelace"))
+        match parse_response(ok_line):
+            Ok(resp):
+                expect(resp.ok).to_equal(true)
+                expect(resp.fields["value"]).to_equal("Ada Lovelace")
+            Err(e):
+                panic("unexpected parse_response error: {e}")
+
+        val err_line = encode_response(err_response("denied", "permission denied"))
+        match parse_response(err_line):
+            Ok(resp):
+                expect(resp.ok).to_equal(false)
+                expect(resp.code).to_equal("denied")
+                expect(resp.fields["msg"]).to_equal("permission denied")
+            Err(e):
+                panic("unexpected parse_response error: {e}")
+
+    it "escapes and unescapes newlines, quotes, percents, and Korean UTF-8":
+        val original = "이서연\n\"한강뷰 100%\"\r\n테스트"
+        val esc = escape_wire_value(original)
+        expect(esc.contains("\n")).to_equal(false)
+        expect(esc.contains("\"")).to_equal(false)
+        expect(unescape_wire_value(esc)).to_equal(original)
+
+    it "supports authenticated session, commit, rollback, delete, and UTF-8 round-trip":
+        var client = InMemoryDbClient.connect(make_client_test_capsule(), "app", "secret-token")
+        expect(client.open_session()).to_equal(true)
+        expect(client.ping()).to_equal(true)
+
+        expect(client.begin_txn()).to_equal(true)
+        expect(client.put("kv", "k1", "김민수\n\"개발자\" 100%")).to_equal(true)
+        expect(client.commit_txn()).to_equal(true)
+        expect(client.get("kv", "k1")).to_equal(Some("김민수\n\"개발자\" 100%"))
+
+        # Reject wire protocol injection in identifiers & reserved field overwrite
+        var bad_fields: Dict<text, text> = {}
+        bad_fields["tbl"] = "other"
+        expect(client.put_fields("kv", "k2", bad_fields)).to_equal(false)
+        expect(client.put("kv", "k2\nPING", "x")).to_equal(false)
+
+        expect(client.begin_txn()).to_equal(true)
+        expect(client.put("kv", "k2", "temp")).to_equal(true)
+        expect(client.rollback_txn()).to_equal(true)
+        expect(client.get("kv", "k2")).to_be_nil()
+
+        expect(client.begin_txn()).to_equal(true)
+        expect(client.del("kv", "k1")).to_equal(true)
+        expect(client.commit_txn()).to_equal(true)
+        expect(client.get("kv", "k1")).to_be_nil()
+        expect(client.close_session()).to_equal(true)
+
+    it "enforces deny-op and batch denial and paginates range_get_all beyond 64 keys":
+        var denied = InMemoryDbClient.connect(make_client_test_capsule(), "guest", "guest-token")
+        expect(denied.open_session()).to_equal(true)
+        expect(denied.begin_txn()).to_equal(true)
+        expect(denied.put("kv", "x", "1")).to_equal(false)
+        expect(denied.close_session()).to_equal(true)
+
+        var db_append = SdnDatabase.new("")
+        db_append.set_table("audit_log", SdnTable.new("audit_log", ["id", "value", "valid"]))
+        var append_pol = CapabilityTable.new()
+        append_pol.register_authenticated(capability_with("writer", [
+            grant_key("audit_log", "read"),
+            grant_key("audit_log", "write"),
+            deny_op_key("audit_log", "DEL"),
+            deny_op_key("audit_log", "PUT")
+        ]), "writer-secret")
+        var append_cap = DbServerCapsule.new_with_durability(db_append, append_pol, durability_off())
+        var srv_direct = append_cap
+        # BATCH_PUT must also be denied when PUT is denied
+        var open_rep = srv_direct.bounded_message_response("OPEN as=writer credential=writer-secret")
+        expect(open_rep.starts_with("OK session=")).to_equal(true)
+        val sid = open_rep.slice(11, open_rep.byte_len()).trim()
+        expect(srv_direct.bounded_message_response("BEGIN session={sid}").starts_with("OK")).to_equal(true)
+        val batch_rep = srv_direct.bounded_message_response("BATCH_PUT session={sid} tbl=audit_log ids=1,2 value=x")
+        expect(batch_rep.contains("code=denied")).to_equal(true)
+        val _ = srv_direct.bounded_message_response("CLOSE session={sid}")
+
+        var client = InMemoryDbClient.connect(make_client_test_capsule(), "app", "secret-token")
+        expect(client.open_session()).to_equal(true)
+        expect(client.begin_txn()).to_equal(true)
+        var i = 1
+        while i <= 70:
+            val tag = if i < 10: "0{i}" else: "{i}"
+            expect(client.put("kv", "k_{tag}", "v{tag}")).to_equal(true)
+            i = i + 1
+        expect(client.commit_txn()).to_equal(true)
+
+        val limited = client.range_get("kv", 10)
+        expect(limited.len()).to_equal(10)
+        val all = client.range_get_all("kv")
+        expect(all.len()).to_equal(70)
+        expect(client.close_session()).to_equal(true)
+
+    it "round-trips TcpDbClient against live DbServerCapsule loopback listener and fails closed when down":
+        var dead = TcpDbClient.connect_with_timeout("127.0.0.1", 1, "app", "secret-token", 150)
+        expect(dead.ping()).to_equal(false)
+        expect(dead.get("kv", "k1")).to_be_nil()
+        expect(dead.last_error == "").to_equal(false)
+
+        var control = match DbListenerControl.bind("127.0.0.1:0"):
+            Err(e): panic("bind failed: {e.message}")
+            Ok(c): c
+        val addr = match control.local_addr():
+            Err(e): panic("local_addr failed: {e.message}")
+            Ok(a): a
+        val parts = addr.split(":")
+        val port_num = try_parse_int(parts[parts.len() - 1]) ?? 0
+        var retained = control.stop_handle()
+        val cap = make_client_test_capsule()
+        val worker = thread_spawn_with_args(cap, control, \c_val, l_val:
+            var srv: DbServerCapsule = c_val
+            val ctrl: DbListenerControl = l_val
+            match srv.serve_listener(ctrl, 10):
+                Ok(n): n
+                Err(_): -1
+        )
+        var attempts = 0
+        while retained.accept_attempt_count() == 0 and attempts < 500:
+            thread_sleep(1)
+            attempts = attempts + 1
+
+        var tcp = TcpDbClient.connect("127.0.0.1", port_num, "app", "secret-token")
+        expect(tcp.ping()).to_equal(true)
+        expect(tcp.put("kv", "tcp1", "안녕 TCP\n\"quoted\"")).to_equal(true)
+        expect(tcp.get("kv", "tcp1")).to_equal(Some("안녕 TCP\n\"quoted\""))
+        expect(tcp.begin_txn()).to_equal(true)
+        expect(tcp.put("kv", "tcp2", "rollback-me")).to_equal(true)
+        expect(tcp.rollback_txn()).to_equal(true)
+        expect(tcp.get("kv", "tcp2")).to_be_nil()
+
+        val _ = retained.request_stop()
+        val accepted: i64 = worker.join() ?? -1
+        expect(accepted >= 5).to_equal(true)

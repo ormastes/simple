@@ -1,0 +1,257 @@
+"""Package Signing — Ed25519 cryptographic signatures for packages
+
+Provides key loading, package signing, and signature data types for the Simple
+package registry. Cryptographic-provider failures are fail-closed; no fallback
+algorithm is relabeled as Ed25519.
+
+Key storage:
+    ~/.simple/signing_key.pem   (private key, chmod 600)
+    ~/.simple/signing_key.pub   (public key, shareable)
+
+Usage:
+    val key_pair = SigningKeyPair.generate()?
+    key_pair.save("~/.simple")?
+    val sig = sign_package("my_pkg-1.0.0.spk", key_pair)?
+"""
+
+use std.crypto.{sha256_text}
+use std.common.crypto.types.{bytes_to_hex}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.fs.{read_file, write_file, is_file, file_exists}
+use std.io.{timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
+use std.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.io.signature_sffi.{ed25519_sign_pkcs8_checked}
+
+# --- Data Types ---
+
+pub class SigningKey:
+    """A public key for verifying signatures."""
+    public_key: [u8]
+
+pub class SigningKeyPair:
+    """An Ed25519 signing key pair.
+
+    The private key is stored on disk (not as a class field) and loaded
+    only when signing. The public key and fingerprint are kept in memory.
+    """
+    public_key: [u8]
+    fingerprint: text
+    _private_key_path: text
+
+    static fn generate() -> Result<SigningKeyPair, text>:
+        """Generate a new Ed25519 key pair.
+
+        Returns a key pair with the private key stored at a temporary
+        path. Call save() to persist to a specific directory.
+        """
+        Err("E-SFFI-001: checked Ed25519 key-generation provider unavailable")
+
+    static fn load(key_path: text) -> Result<SigningKeyPair, text>:
+        """Load a signing key pair from disk.
+
+        Args:
+            key_path: Path to the private key file (e.g. ~/.simple/signing_key.pem)
+
+        Returns: The loaded key pair, or an error if the file is missing/corrupt.
+        """
+        if not is_file(key_path):
+            return Err("signing key not found: {key_path}")
+
+        val content = read_file(key_path)
+        if content == "":
+            return Err("signing key is empty: {key_path}")
+
+        if not content.contains("BEGIN SIMPLE SIGNING KEY"):
+            return Err("invalid signing key format: {key_path}")
+
+        # Parse the private key hex from the PEM-like envelope
+        val private_hex = parse_private_key_hex(content)
+        if private_hex == "":
+            return Err("could not parse private key from: {key_path}")
+
+        Err("E-SFFI-006: signing key lacks a cryptographically bound Ed25519 public key")
+
+    fn sign(data: [u8]) -> Result<[u8], text>:
+        """Sign data with this key pair.
+
+        Reads the private key from disk, signs the data, and returns
+        the raw signature bytes.
+        """
+        if not is_file(self._private_key_path):
+            return Err("private key file not found: {self._private_key_path}")
+
+        val key_content = read_file(self._private_key_path)
+        val private_hex = parse_private_key_hex(key_content)
+        if private_hex == "":
+            return Err("could not read private key")
+
+        ed25519_sign_pkcs8_checked(pkg_hex_to_bytes(private_hex), data)
+
+    fn save(dir: text) -> Result<(), text>:
+        """Save the key pair to a directory.
+
+        Creates:
+            {dir}/signing_key.pem   (private key)
+            {dir}/signing_key.pub   (public key + fingerprint)
+
+        The private key file should be chmod 600 (handled by caller or setup script).
+        """
+        # Read existing private key to copy it
+        if not is_file(self._private_key_path):
+            return Err("private key source not found: {self._private_key_path}")
+
+        val private_content = read_file(self._private_key_path)
+        val target_private = "{dir}/signing_key.pem"
+        val target_public = "{dir}/signing_key.pub"
+
+        write_file(target_private, private_content)
+
+        val pub_hex = bytes_to_hex(self.public_key)
+        val pub_content = "-----BEGIN SIMPLE PUBLIC KEY-----\nfingerprint: {self.fingerprint}\nalgorithm: ed25519\n{pub_hex}\n-----END SIMPLE PUBLIC KEY-----\n"
+        write_file(target_public, pub_content)
+
+        Ok(())
+
+pub class PackageSignature:
+    """Signature metadata attached to a published package."""
+    signature: text
+    signer_fingerprint: text
+    algorithm: text
+    signed_at: text
+
+# --- Public API ---
+
+pub fn sign_package(package_path: text, key_pair: SigningKeyPair) -> Result<PackageSignature, text>:
+    """Sign a package file and return the signature metadata.
+
+    Args:
+        package_path: Path to the .spk package archive
+        key_pair: The signing key pair to use
+
+    Returns: A PackageSignature with hex-encoded signature, fingerprint,
+             algorithm, and ISO 8601 timestamp.
+    """
+    if not is_file(package_path):
+        return Err("package file not found: {package_path}")
+
+    val content = read_file(package_path)
+    if content == "":
+        return Err("package file is empty: {package_path}")
+
+    # Hash the package content
+    val content_hash = sha256_text(content)
+    val hash_bytes = pkg_hex_to_bytes(content_hash)
+
+    # Sign the hash
+    val sig_bytes = key_pair.sign(hash_bytes)?
+    val sig_hex = bytes_to_hex(sig_bytes)
+
+    val timestamp = current_iso8601()
+
+    Ok(PackageSignature(
+        signature: sig_hex,
+        signer_fingerprint: key_pair.fingerprint,
+        algorithm: "ed25519",
+        signed_at: timestamp
+    ))
+
+pub fn sign_data(data: [u8], key_pair: SigningKeyPair) -> Result<text, text>:
+    """Sign arbitrary data and return the hex-encoded signature.
+
+    Args:
+        data: Raw bytes to sign
+        key_pair: The signing key pair
+
+    Returns: Hex-encoded signature string.
+    """
+    val sig_bytes = key_pair.sign(data)?
+    Ok(bytes_to_hex(sig_bytes))
+
+pub fn fingerprint_key(public_key: [u8]) -> text:
+    """Compute the fingerprint (SHA-256 hash) of a public key.
+
+    Args:
+        public_key: Raw public key bytes
+
+    Returns: Hex-encoded SHA-256 fingerprint (64 characters).
+    """
+    val pub_hex = bytes_to_hex(public_key)
+    sha256_text(pub_hex)
+
+# --- Internal Helpers ---
+
+pub fn parse_private_key_hex(content: text) -> text:
+    """Extract the hex-encoded private key from PEM-like content."""
+    val lines = content.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        # Skip PEM markers, comments, and metadata lines
+        if trimmed == "":
+            pass_dn
+        elif trimmed.starts_with("-----"):
+            pass_dn
+        elif trimmed.starts_with("#"):
+            pass_dn
+        elif trimmed.contains(":"):
+            pass_dn
+        else:
+            # This should be the hex key line
+            if trimmed.len() >= 32:
+                return trimmed
+    ""
+
+pub fn current_iso8601() -> text:
+    """Return current time in ISO 8601 format."""
+    val micros = time_now_unix_micros()
+    val year = timestamp_year(micros) as i64
+    val month = timestamp_month(micros) as i64
+    val day = timestamp_day(micros) as i64
+    val hour = timestamp_hour(micros) as i64
+    val minute = timestamp_minute(micros) as i64
+    val second = timestamp_second(micros) as i64
+    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+
+pub fn pkg_hex_to_bytes(hex: text) -> [u8]:
+    """Convert a hex string to a byte array."""
+    var result: [u8] = []
+    var i = 0
+    while i + 1 < hex.len():
+        val high = pkg_hex_digit_value(hex[i:i + 1])
+        val low = pkg_hex_digit_value(hex[i + 1:i + 2])
+        val byte_val = high * 16 + low
+        result.push(byte_val)
+        i = i + 2
+    result
+
+@allow(primitive_api) # reason: hex digit numeric value
+pub fn pkg_hex_digit_value(ch: text) -> i64:
+    """Convert a single hex character to its numeric value."""
+    if ch >= "0" and ch <= "9":
+        return ch[0:1].ord() - "0".ord()
+    if ch >= "a" and ch <= "f":
+        return ch[0:1].ord() - "a".ord() + 10
+    if ch >= "A" and ch <= "F":
+        return ch[0:1].ord() - "A".ord() + 10
+    0
+
+pub fn sha256_hex_digest(data: [u8]) -> text:
+    """Compute lowercase 64-char SHA-256 hex digest of payload bytes."""
+    sha256_u8_hex(data)
+
+@allow(primitive_api) # reason: constant-time digest verification predicate
+pub fn verify_sha256_digest(data: [u8], expected_hex: text) -> bool:
+    """Constant-time verification of payload bytes against expected SHA-256 hex (with or without 'sha256:' prefix)."""
+    var normalized = expected_hex.trim().lower()
+    if normalized.starts_with("sha256:"):
+        normalized = normalized.substring(7, normalized.byte_len())
+    if normalized.byte_len() != 64:
+        return false
+    val actual = sha256_u8_hex(data)
+    if actual.byte_len() != 64:
+        return false
+    var diff: i64 = 0
+    var i = 0
+    while i < 64:
+        diff = diff | (actual.byte_at(i) ^ normalized.byte_at(i))
+        i = i + 1
+    diff == 0

@@ -1,0 +1,605 @@
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_lock, file_unlock, file_modified_time}
+use std.io_runtime.{file_exists, read_file_text, file_write, file_delete, file_rename, getpid, thread_sleep, time_now_unix_micros}
+
+val LIGHT_REQUEST_DEFAULT_TIMEOUT_MS: i64 = 600000
+# Ceiling on an EXPLICITLY requested budget, not the default (which stays
+# 600s above). It used to equal the default, so a spec that asked for more —
+# via `--timeout` or the `# @timeout_secs <N>` header directive — was silently
+# clamped back to 600s on the light-daemon lane, killed mid-run, and reported
+# "Process timed out" with no verdict line: a spec that cannot print a verdict
+# can never print a failure either. Only specs that declare a larger budget
+# can reach this ceiling. See tile_paint_parity_spec (measured 1108s honest).
+val LIGHT_REQUEST_MAX_TIMEOUT_MS: i64 = 2400000
+pub val LIGHT_REQUEST_RESPONSE_GRACE_MS: i64 = 2000
+val LIGHT_REQUEST_V1_HEADER: text = "simple-test-daemon-request-v1"
+val LIGHT_REQUEST_V2_HEADER: text = "simple-test-daemon-request-v2"
+pub val LIGHT_REQUEST_ENVIRONMENT_REROUTE_CODE: i64 = 75
+pub val LIGHT_REQUEST_ENVIRONMENT_REROUTE_MARKER: text =
+    "TEST_DAEMON_REROUTE_ENVIRONMENT"
+pub val LIGHT_REQUEST_ENVIRONMENT_REROUTE_RESULT: i64 = -750075
+
+fn light_response_is_environment_reroute(code: i64, body: text) -> bool:
+    code == LIGHT_REQUEST_ENVIRONMENT_REROUTE_CODE and
+        body.trim() == LIGHT_REQUEST_ENVIRONMENT_REROUTE_MARKER
+
+pub fn light_response_client_result(code: i64, body: text) -> i64:
+    if light_response_is_environment_reroute(code, body):
+        return LIGHT_REQUEST_ENVIRONMENT_REROUTE_RESULT
+    code
+
+fn light_request_clamp_timeout_ms(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return LIGHT_REQUEST_DEFAULT_TIMEOUT_MS
+    if timeout_ms > LIGHT_REQUEST_MAX_TIMEOUT_MS:
+        return LIGHT_REQUEST_MAX_TIMEOUT_MS
+    timeout_ms
+
+pub fn light_request_timeout_ms_from_seconds(timeout_secs: i64) -> i64:
+    if timeout_secs <= 0:
+        return LIGHT_REQUEST_DEFAULT_TIMEOUT_MS
+    if timeout_secs > LIGHT_REQUEST_MAX_TIMEOUT_MS / 1000:
+        return LIGHT_REQUEST_MAX_TIMEOUT_MS
+    timeout_secs * 1000
+
+pub fn light_request_expiry_micros(now_micros: i64, timeout_ms: i64) -> i64:
+    now_micros + (light_request_clamp_timeout_ms(timeout_ms) * 1000)
+
+fn light_request_encode(path: text, expiry_micros: i64) -> text:
+    "{LIGHT_REQUEST_V1_HEADER}\n{expiry_micros}\n{path}"
+
+pub fn light_request_encode_v2(path: text, expiry_micros: i64,
+        environment_digest: text, daemon_generation: text) -> text:
+    "{LIGHT_REQUEST_V2_HEADER}\n{expiry_micros}\n{environment_digest}\n{daemon_generation}\n{path}"
+
+fn light_request_parse_v2(content: text) -> (text, i64, text, text):
+    val lines = content.split("\n")
+    if lines.len() == 0 or lines[0] != LIGHT_REQUEST_V2_HEADER:
+        val legacy = light_request_parse(content)
+        return (legacy.0, legacy.1, "", "")
+    if lines.len() < 5:
+        return ("", -1, "", "")
+    val parsed_expiry_micros = lines[1].trim().to_int() ?? -1
+    val expiry_micros = if parsed_expiry_micros > 0: parsed_expiry_micros else: -1
+    var path_parts: [text] = []
+    var i = 4
+    while i < lines.len():
+        path_parts.push(lines[i])
+        i = i + 1
+    (path_parts.join("\n"), expiry_micros, lines[2].trim(), lines[3].trim())
+
+fn light_request_matches_daemon_v2(request_environment_digest: text,
+        request_generation: text, daemon_environment_digest: text,
+        daemon_generation: text) -> bool:
+    request_environment_digest.len() == 64 and
+        request_environment_digest == daemon_environment_digest and
+        request_generation != "" and request_generation == daemon_generation
+
+fn light_request_parse(content: text) -> (text, i64):
+    val lines = content.split("\n")
+    if lines.len() == 0 or lines[0] != LIGHT_REQUEST_V1_HEADER:
+        return (content, 0)
+    if lines.len() < 3:
+        return ("", -1)
+    val expiry_text = lines[1].trim()
+    val parsed_expiry_micros = expiry_text.to_int() ?? -1
+    val expiry_micros = if parsed_expiry_micros > 0: parsed_expiry_micros else: -1
+    var path_parts: [text] = []
+    var i = 2
+    while i < lines.len():
+        path_parts.push(lines[i])
+        i = i + 1
+    (path_parts.join("\n"), expiry_micros)
+
+# ---------------------------------------------------------------------------
+# Timeout verdict emission (bug: killed_spec_emits_no_verdict_line_2026-08-09)
+# ---------------------------------------------------------------------------
+# A spec killed at the per-file budget used to produce "Process timed out",
+# exit 255, and NO verdict line at all. In a sweep that reads as "not yet run"
+# rather than "broken" — the most dangerous shape in this corpus, because a
+# broken spec becomes invisible instead of red. Every timeout path in the test
+# lane now emits THIS line so existing tooling (which greps
+# `^SPEC FILE VERDICT:` and parses executed=/passed=/failed=/dropped=) counts
+# the kill as a real failure. The shape is byte-compatible with the driver's
+# own verdict line (report_spec_file_verdict); the extra `timeout=1` and
+# `reason=` fields are appended AFTER dropped= so no existing parser is
+# disturbed, and give a grep-able marker that distinguishes a killed spec from
+# an honestly-failing one.
+pub fn timeout_verdict_line(path: text, reason: text, budget_ms: i64) -> text:
+    "SPEC FILE VERDICT: {path} declared>=1 executed=1 passed=0 failed=1 dropped=0 timeout=1 reason={reason} budget_ms={budget_ms}"
+
+# A child that died long BEFORE its budget did not time out, however much its
+# exit code resembles a kill. -1/124/143/255 are ambiguous: each is produced
+# both by a bounded-wait kill and by an ordinary early failure (255 in
+# particular is any worker error). Reporting such a death as
+# `reason=outer-bound-timeout budget_ms=<budget>` states two things that are
+# measurably false — that the run lasted the budget, and that the cause was a
+# timeout — and sends triage to the timeout owner instead of the real fault.
+# Keep it machine-visible and fail-closed without fabricating either claim:
+# `inconclusive=1`, the reason, and the MEASURED elapsed time.
+# See doc/08_tracking/bug/test_runner_reports_early_child_death_as_outer_bound_timeout_2026-09-12.md
+#
+# Classify a bounded-wait outcome from its exit code and MEASURED duration.
+# Returns "ran" (the child produced its own outcome), "timeout" (it really did
+# reach the outer bound) or "early-death" (a kill-shaped exit code far inside
+# the budget). The elapsed time is the only evidence that separates the last
+# two, so it is a required argument and never defaulted.
+pub fn bounded_run_classification(code: i64, elapsed_ms: i64, outer_timeout_ms: i64) -> text:
+    val kill_shaped = code == -1 or code == 124 or code == 143 or code == 255
+    if not kill_shaped:
+        return "ran"
+    # The client grants the inner runner 30s of grace on top of the child
+    # budget so the inner timeout handler wins the race. A death before that
+    # grace window opens cannot be the outer bound firing.
+    val timeout_floor_ms = outer_timeout_ms - 30000
+    if elapsed_ms < timeout_floor_ms:
+        return "early-death"
+    "timeout"
+
+pub fn early_death_verdict_line(path: text, code: i64, elapsed_ms: i64, budget_ms: i64) -> text:
+    "SPEC FILE VERDICT: {path} declared>=1 executed=0 passed=0 failed=0 dropped=1 timeout=0 inconclusive=1 reason=child-died-early exit_code={code} elapsed_ms={elapsed_ms} budget_ms={budget_ms}"
+
+# The native worker can return 255 without reaching its verdict epilogue.
+# At the inner boundary the supplied budget belongs to this child itself,
+# so the outer client's grace window does not apply.
+@allow(primitive_api) # reason: worker status and timing use the process exit-code and millisecond wire fields.
+pub fn silent_worker_exit_verdict(path: text, output: text, code: i64, elapsed_ms: i64, budget_ms: i64) -> text:
+    if code != 255 or has_verdict_line(output):
+        return ""
+    if elapsed_ms >= budget_ms:
+        return timeout_verdict_line(path, "child-timeout", budget_ms)
+    early_death_verdict_line(path, code, elapsed_ms, budget_ms)
+
+# A client-side response deadline proves only that the daemon did not answer.
+# It does not prove that the spec started, executed an example, or failed an
+# assertion. Keep that infrastructure outcome machine-visible without
+# fabricating a RED test result. The nonzero client exit still fails the lane
+# closed; `inconclusive=1` lets sweep tooling route it to the daemon owner.
+fn no_response_verdict_line(path: text, budget_ms: i64) -> text:
+    "SPEC FILE VERDICT: {path} declared>=1 executed=0 passed=0 failed=0 dropped=1 timeout=1 inconclusive=1 reason=daemon-no-response budget_ms={budget_ms}"
+
+pub fn has_verdict_line(output: text) -> bool:
+    output.contains("SPEC FILE VERDICT:")
+
+# Unrun verdict emission (bug: unrun_spec_emits_no_verdict_line_2026-08-10)
+# ---------------------------------------------------------------------------
+# Same invisibility mechanism as the timeout line above, different cause. A
+# spec that CANNOT LOAD — its `use` names a module that does not exist, it does
+# not parse, or it otherwise reaches the driver epilogue having executed
+# nothing — never emits a verdict line either. The exit code is already correct
+# and loud (the `real_executed == 0` guard in test_runner_single.spl fails
+# closed at exit 1), but any sweep that counts `^SPEC FILE VERDICT:` lines
+# instead of exit codes reads such a file as NOT YET RUN rather than BROKEN.
+# That is how 24 missing render-lane modules / 25 specs stayed invisible: the
+# per-file exit code was never what the automation looked at.
+#
+# The shape is byte-compatible with report_spec_file_verdict and with
+# timeout_verdict_line. `executed=0 dropped=1` is the load-bearing pair: it
+# distinguishes a spec that DECLARED examples but could not load (this line)
+# from a spec that honestly declares zero examples, and it keeps the file RED
+# under the existing `dropped == 0` greenwash gate in test_runner_single.spl,
+# which refuses to treat any verdict with dropped>0 as positive evidence of
+# completion. `unrun=1` and `reason=` are appended AFTER dropped= so no
+# existing parser is disturbed.
+# `outcome=ERROR` sits in the same position the driver's own
+# report_spec_file_verdict puts it (immediately after the path), so the line
+# stays byte-compatible while carrying the one field every outcome-reading
+# sweep looks at first. Without it a spec that executed NOTHING printed a
+# verdict line with no outcome at all, and
+# scripts/check/check-test-runner-executes-bodies.shs (assert_zero) correctly
+# refused to accept it as an error report.
+pub fn unrun_verdict_line(path: text, reason: text) -> text:
+    "SPEC FILE VERDICT: {path} outcome=ERROR declared>=1 executed=0 passed=0 failed=1 dropped=1 unrun=1 reason={reason}"
+
+pub fn process_failure_verdict_line(path: text, passed: i64, in_development: i64 = 0) -> text:
+    val executed = passed + in_development
+    "SPEC FILE VERDICT: {path} outcome=ERROR declared>={executed} executed={executed} passed={passed} failed=0 in_development={in_development} dropped=0 process_error=1 reason=child-exit-nonzero"
+
+# Classify WHY a spec executed nothing, from the child's combined output. The
+# reason is a grep-able token on the verdict line so a sweep can separate a
+# missing module (an infrastructure gap someone must land) from a spec that
+# genuinely declares no examples (an authoring gap). Ordered most-specific
+# first; falls back to a token that never claims more than it knows.
+pub fn unrun_reason(output: text) -> text:
+    if output.starts_with("COVER ADMISSION FAILED:"):
+        return "cover-admission-failed"
+    if output == "no parseable pass/fail summary in test output; refusing synthetic pass":
+        return "bdd-evidence-unavailable"
+    if output.contains("test-runner: structured BDD evidence unavailable"):
+        return "bdd-evidence-unavailable"
+    if output.contains("--assert-ran: no BDD examples executed"):
+        return "zero-examples"
+    if output.contains("Cannot resolve module:"):
+        return "unresolved-module"
+    if output.contains("compile failed: parse:") or output.contains("error: parse") or output.contains("error: syntax") or output.contains("Unexpected token"):
+        return "parse-error"
+    if output.contains("Cannot resolve") or output.contains("unresolved symbol"):
+        return "unresolved-symbol"
+    return "zero-examples"
+
+# Did this result fail without authenticated execution evidence, rather than
+# run examples and fail an assertion? Assertion failures must stay on the ran
+# path with their real count. A structured-evidence refusal with zero examples
+# gets the existing unrun verdict shape, carrying reason=zero-examples.
+fn is_unrun_failure(output: text) -> bool:
+    if output.starts_with("test-runner: authenticated BDD assertion failure:"):
+        return false
+    val reason = unrun_reason(output)
+    reason != "zero-examples" or output.contains("--assert-ran: no BDD examples executed")
+
+pub fn aggregate_spec_file_verdict_line(path: text, passed: i64, failed: i64,
+        in_development: i64, error: text, degraded: text,
+        timed_out: bool, duration_ms: i64, blocked: i64 = 0) -> text:
+    if timed_out:
+        return timeout_verdict_line(path, "aggregate-lane-timeout", duration_ms)
+    if error.starts_with("test-runner: BDD process failure after authenticated pass"):
+        return process_failure_verdict_line(path, passed, in_development)
+    if error != "" and is_unrun_failure(error):
+        return unrun_verdict_line(path, unrun_reason(error))
+    ran_verdict_line(path, passed, failed, in_development, degraded, blocked)
+
+# Verdict line for a spec the AGGREGATING (directory) lane actually ran.
+#
+# Bug: directory_lane_emits_no_verdict_line_2026-08-10. The directory lane was
+# the missing half of 0ff267a366a: that commit taught the SINGLE-FILE lane
+# (test_runner_single.spl) to emit an unrun line, and it does — measured, one
+# verdict line, reason=unresolved-module. But `bin/simple test <dir>` never
+# routed through that branch at all. It aggregates per-file TestFileResult
+# records and prints its own `PASS`/`FAIL <path> (n passed, m failed)` summary
+# lines, so it emitted ZERO `SPEC FILE VERDICT:` lines for EVERY file in the
+# directory -- passing files included, not just the unloadable ones. A sweep
+# counting verdict lines therefore read an entire green directory as "not yet
+# run" exactly as it read a broken one. The single-file fix could never have
+# closed that, because the gap was not in the classification of a failure; it
+# was that this lane emitted no verdict lines whatsoever.
+#
+# `dropped` is 0 here: this file RAN. Skips are reported separately and must
+# not be laundered into `dropped`, which the greenwash gate reads as evidence
+# that a file did not complete.
+# The ONE place the verdict token is derived from the counts.
+#
+# Invariant, enforced here so no lane can restate it differently:
+#   failed > 0     => never OK  (a failure is a verdict, and it is not a pass)
+#   executed == 0  => never OK  (nothing was verified; absence is not success)
+# `outcome=OK` alongside `failed=1` was observed on a real run — the token said
+# the module ran to completion while the counts said a test failed, and readers
+# took the token. See doc/08_tracking/bug/
+# test_runner_exits_zero_on_failed_spec_2026-08-21.md
+# `blocked` (2026-11-12) counts examples that could not run because their
+# ENVIRONMENT is missing -- `pending("BLOCKED: ...")` or an
+# `Err("precondition: ...")` failure (parse_blocked_examples). A blocked example
+# is never a pass and never OK: any blocked example with no real failure makes
+# the file `outcome=BLOCKED`; a real failure still wins (`ERROR`). Exit code 6
+# (TestRunOutcome.BlockedScenario) so gates can decide how to treat it.
+# See doc/08_tracking/bug/llm_caret_env_gated_specs_no_blocked_outcome_2026-11-12.md
+@allow(primitive_api)  # verdict-line counters (executed/failed/blocked) are raw example tallies; pinned by blocked_outcome_spec and spec_verdict_invariant_spec
+pub fn verdict_outcome_token(executed: i64, failed: i64, blocked: i64 = 0) -> text:
+    if failed > 0:
+        return "ERROR"
+    if blocked > 0:
+        return "BLOCKED"
+    if executed <= 0:
+        return "NOT_RUN"
+    "OK"
+
+# Human-readable companion of a BLOCKED verdict: the reason is free text, so it
+# lives on its own line instead of breaking the verdict's one-token-per-key shape.
+pub fn blocked_reason_line(path: text, blocked: i64, reason: text) -> text:
+    "SPEC FILE BLOCKED: {path} blocked={blocked} reason={reason}"
+
+# `in_development` counts examples that RAN and were then neutralised by
+# `# @tag:in-development`. They are executed work and must be counted as such:
+# computing `executed` from passed+failed alone made a fully-neutralised file
+# print `outcome=NOT_RUN executed=0`, byte-identical to a file that never
+# loaded. Every sweep that classifies by parsing this line therefore read all
+# 36 tagged plan-acceptance specs as load failures. Environment skips are
+# deliberately NOT counted here -- folding those in would turn a file whose
+# examples all skipped for a missing dependency into `outcome=OK`, which is
+# the greenwash this field exists to avoid.
+#
+# `degraded` (2026-09-12) names the reason this file was NOT run the way the
+# lane intended -- today, that its standalone-SMF compile failed and it ran on
+# the interpreter instead. Appended as a trailing `degraded=<token>` ONLY when
+# non-empty, so every existing reader and every existing verdict line is
+# byte-identical to before. It is deliberately on this line rather than in a
+# side channel: a degrade that is stated only in a `[mcdc-fallback]` print is
+# invisible to every sweep that parses verdict lines, which is how a file that
+# never compiled read as an ordinary red. The token carries no whitespace (see
+# `verdict_degrade_token_field` in test_runner_execute.spl) so a reader
+# splitting this line on whitespace still sees exactly one token per key.
+pub fn ran_verdict_line(path: text, passed: i64, failed: i64, in_development: i64 = 0, degraded: text = "", blocked: i64 = 0) -> text:
+    val executed = passed + failed + in_development + blocked
+    val outcome = verdict_outcome_token(executed, failed, blocked)
+    val base = "SPEC FILE VERDICT: {path} outcome={outcome} declared>={executed} executed={executed} passed={passed} failed={failed} in_development={in_development} blocked={blocked} dropped=0"
+    if degraded == "": base else: base + " degraded={degraded}"
+
+# Human-readable gloss for a process exit status seen on the test lane. Exit
+# codes here have repeatedly been misread (144 was chased as a spec defect when
+# it comes from the reporting harness), so every timeout/abort report prints
+# the number WITH this sentence. See doc/07_guide/infra/testing.md
+# "Test-lane exit codes".
+pub fn exit_code_reason(code: i64) -> text:
+    if code == 0:
+        return "exit 0 (clean; but with NO verdict line it means the spec RAN NOTHING)"
+    if code == 124:
+        return "exit 124 (coreutils/`timeout` wall-clock kill)"
+    if code == 143:
+        return "exit 143 (128+15, SIGTERM — usually the kill_monitor watchdog on a >=60s high-CPU run; re-run with SIMPLE_TIMEOUT_SECONDS=3600)"
+    if code == 144:
+        return "exit 144 (from the reporting harness, NOT from any spec; a `pkill -f` that matched its own wrapper produces this)"
+    if code == 255:
+        return "exit 255 (worker killed / daemon request timed out)"
+    if code == -1:
+        return "code -1 (process_run_bounded killed the child at its budget)"
+    "exit {code}"
+
+fn light_request_deadline(expiry_micros: i64, now_micros: i64) -> (bool, i64):
+    if expiry_micros == 0:
+        return (false, LIGHT_REQUEST_DEFAULT_TIMEOUT_MS)
+    if expiry_micros < 0 or expiry_micros <= now_micros:
+        return (true, 0)
+    val max_expiry_micros = now_micros + (LIGHT_REQUEST_MAX_TIMEOUT_MS * 1000)
+    if expiry_micros > max_expiry_micros:
+        return (false, LIGHT_REQUEST_MAX_TIMEOUT_MS)
+    val remaining_micros = expiry_micros - now_micros
+    (false, (remaining_micros + 999) / 1000)
+
+# ---------------------------------------------------------------------------
+# Request claiming (bug: web_showcase_slow_specs_relaunch_loop_at_900s_cap_2026-09-13)
+# ---------------------------------------------------------------------------
+# A request must be CLAIMED — moved out of the pollable name space — before its
+# spec is executed, not after the response is written. Until 2026-09-13 the
+# `<id>.req` file stayed in place for the whole run, so a worker (or the daemon
+# itself) killed at the budget left the request re-servable: the next poll, or a
+# successor daemon spawned by another client, started the SAME spec again, and
+# again, indefinitely. An over-budget spec then looked "still running" instead
+# of failing once. These two helpers are the whole protocol: a claimed name is
+# derived from the request name and is deliberately NOT pollable, so no amount
+# of re-listing can resurrect a run that was already attempted.
+fn light_request_inflight_path(req_path: text) -> text:
+    """The claimed name for a request. Derived, never guessed, so the daemon
+    and anyone auditing the request directory agree on which files are runs
+    already attempted."""
+    "{req_path}.inflight"
+
+fn light_request_is_pollable(name: text) -> bool:
+    """True when a request-directory entry is a request the daemon may serve.
+    A claimed (`.req.inflight`) entry is NOT pollable — that is what bounds the
+    retry count of a killed run to exactly one attempt. Neither are the
+    `.req.tmp` files of an in-flight atomic write."""
+    if not name.ends_with(".req"):
+        return false
+    true
+
+fn light_request_client_pid(name: text) -> i64:
+    """Pid of the client that published a request, from its id
+    `<micros>-<pid>-<seq>.req` (run_one_via_daemon); 0 for any other name.
+
+    The daemon hands this pid to the worker it spawns for the request
+    (SIMPLE_TEST_CLIENT_PID), so the worker's client-death watch cancels the
+    spec when that client is killed. No wire change: the id already carries
+    the pid, so a request from an older client simply has no watch."""
+    val parts = name.split("/")
+    val base = parts[parts.len() - 1]
+    if not base.ends_with(".req"):
+        return 0
+    val fields = base.substring(0, base.byte_len() - 4).split("-")
+    if fields.len() != 3:
+        return 0
+    for f in fields:
+        if f == "":
+            return 0
+        for ch in f.chars():
+            if ch < "0" or ch > "9":
+                return 0
+    fields[1].to_int() ?? 0
+
+pub val LIGHT_DAEMON_DEFAULT_WORKERS: i64 = 4
+pub val LIGHT_DAEMON_MAX_WORKERS: i64 = 8
+
+@allow(primitive_api) # reason: adaptive poll sleep interval in milliseconds for light_daemon
+pub fn light_daemon_poll_sleep_ms(active_count: i64, active_poll_tick: i64) -> i64:
+    """Adaptive poll sleep for light_daemon.spl (2 -> 5 -> 10 ms while active, 10 ms idle)."""
+    if active_count <= 0:
+        return 10
+    if active_poll_tick < 5:
+        return 2
+    if active_poll_tick < 15:
+        return 5
+    10
+
+@allow(primitive_api) # reason: adaptive startup/response poll sleep interval in milliseconds
+pub fn light_daemon_record_poll_backoff_ms(wait_round: i64) -> i64:
+    """Adaptive poll sleep when waiting for daemon startup or response (2 -> 5 -> 10 -> 25 -> 50 ms)."""
+    if wait_round <= 4:
+        return 2
+    if wait_round <= 10:
+        return 5
+    if wait_round <= 20:
+        return 10
+    if wait_round <= 30:
+        return 25
+    50
+
+@allow(primitive_api)  # bounded worker-pool count in light daemon protocol
+pub fn light_daemon_resolve_worker_limit(raw: text) -> i64:
+    """Resolve the bounded concurrent worker limit for light_daemon.spl."""
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return LIGHT_DAEMON_DEFAULT_WORKERS
+    val parsed = trimmed.to_int() ?? LIGHT_DAEMON_DEFAULT_WORKERS
+    if parsed < 1:
+        return 1
+    if parsed > LIGHT_DAEMON_MAX_WORKERS:
+        return LIGHT_DAEMON_MAX_WORKERS
+    parsed
+
+@allow(primitive_api)  # bounded free-slot count in light daemon protocol
+pub fn light_daemon_collect_claimable(entries: [text], free_slots: i64) -> [text]:
+    """Select up to `free_slots` pollable `.req` entries for concurrent launch."""
+    var batch: [text] = []
+    if free_slots <= 0:
+        return batch
+    for name in entries:
+        if batch.len() >= free_slots:
+            return batch
+        if light_request_is_pollable(name):
+            batch.push(name)
+    batch
+
+# --- Lane lock protocol (shared by light_daemon.spl and test_runner_client.spl)
+#
+# daemon.lock holds "<pid>\n<environment digest>". It is created with O_EXCL
+# (exactly one creator wins) and is only ever deleted by its owner, or by a
+# breaker that proved the recorded pid dead while holding the kernel lock
+# "<lock>.break". An empty or one-line file is "being written", never stale.
+# Bug: test_daemon_ensure_daemon_deletes_live_lock_and_shared_tmp_claim_2026-11-02.
+
+pub fn light_lock_is_complete(content: text) -> bool:
+    val lines = content.split("\n")
+    lines.len() >= 2 and lines[0].trim() != "" and lines[1].trim() != ""
+
+pub fn light_lock_pid(content: text) -> text:
+    (content.split("\n")[0]).trim()
+
+var _light_tmp_seq: i64 = 0
+
+pub fn light_unique_tmp_path(path: text) -> text:
+    _light_tmp_seq = _light_tmp_seq + 1
+    "{path}.{getpid()}.{time_now_unix_micros()}.{_light_tmp_seq}.tmp"
+
+pub fn light_atomic_publish(path: text, content: text) -> bool:
+    """Unique tmp + same-directory rename. No shared tmp name, no plain-write fallback."""
+    val tmp_path = light_unique_tmp_path(path)
+    if not file_write(tmp_path, content):
+        file_delete(tmp_path)
+        return false
+    if file_rename(tmp_path, path):
+        return true
+    file_delete(tmp_path)
+    false
+
+pub fn light_lock_older_than(path: text, secs: i64) -> bool:
+    val mtime = file_modified_time(path)
+    mtime > 0 and (time_now_unix_micros() / 1000000) - mtime > secs
+
+pub fn light_lock_break_stale(lock_path: text, binary_path: text, judged_pid: text, alive: fn(text) -> bool) -> bool:
+    """Delete the lock iff it is complete, still names judged_pid, and that pid is dead,
+    or if an aged incomplete/torn lock is empty or its recorded pid is dead."""
+    val h = file_lock("{lock_path}.break", 10)
+    if h < 0:
+        return false
+    var broke = false
+    if file_exists(lock_path):
+        val content = read_file_text(lock_path)
+        val pid = light_lock_pid(content)
+        if light_lock_is_complete(content):
+            if pid == judged_pid and not alive(pid):
+                # Delete binary_path BEFORE lock_path so a new daemon claiming
+                # lock_path via O_EXCL cannot have its binary_path removed.
+                if binary_path != "":
+                    file_delete(binary_path)
+                file_delete(lock_path)
+                broke = true
+        else:
+            val dead_or_empty = pid == "" or not alive(pid)
+            if (judged_pid == "" or pid == judged_pid) and dead_or_empty and light_lock_older_than(lock_path, 10):
+                # Torn or 1-line record from a dead/crashed claimant: stale only after a grace.
+                if binary_path != "":
+                    file_delete(binary_path)
+                file_delete(lock_path)
+                broke = true
+    file_unlock(h)
+    broke
+
+pub fn light_lock_release(lock_path: text, binary_path: text, my_pid: text):
+    """Release only a lock this pid owns, deleting binary_path before lock_path."""
+    val h = file_lock("{lock_path}.break", 10)
+    if file_exists(lock_path) and light_lock_pid(read_file_text(lock_path)) == my_pid:
+        if binary_path != "":
+            file_delete(binary_path)
+        file_delete(lock_path)
+    if h >= 0:
+        file_unlock(h)
+
+pub fn light_lock_claim(lock_path: text, digest: text, my_pid: text, alive: fn(text) -> bool, binary_path: text) -> bool:
+    """Become the lane owner or report that someone else is. O_EXCL decides; no sleep arbitration."""
+    var attempt = 0
+    while attempt < 4:
+        if file_create_exclusive(lock_path, my_pid + "\n" + digest):
+            return true
+        val content = read_file_text(lock_path)
+        if light_lock_is_complete(content):
+            val pid = light_lock_pid(content)
+            if pid == my_pid:
+                return true
+            if alive(pid):
+                return false
+            light_lock_break_stale(lock_path, binary_path, pid, alive)
+        else:
+            # Another claimant is between create and write (or the file is gone).
+            thread_sleep(light_daemon_record_poll_backoff_ms(attempt))
+            if attempt == 3:
+                light_lock_break_stale(lock_path, binary_path, "", alive)
+        attempt = attempt + 1
+    false
+
+pub fn lock_alive_at(lock_path: text, alive: fn(text) -> bool) -> bool:
+    if not file_exists(lock_path):
+        return false
+    val pid = light_lock_pid(read_file_text(lock_path))
+    pid != "" and alive(pid)
+
+
+
+
+pub fn ensure_daemon_at(lock_path: text, binary_path: text, alive: fn(text) -> bool, launch: fn() -> bool, on_stale: fn(), after_first_check: fn()) -> bool:
+    """Start the light daemon at most once however many clients race here.
+
+    The unlocked alive check is only a fast path. Everything after it runs under
+    a kernel lock (auto-released if this process dies), re-checks liveness, and
+    deletes a lock only after proving its recorded pid dead. `after_first_check`
+    is a test seam that runs between the fast-path check and the spawn lock."""
+    if lock_alive_at(lock_path, alive):
+        return true
+    after_first_check()
+    val h = file_lock("{lock_path}.spawn", 30)
+    if h < 0:
+        return false
+    var ok = false
+    if lock_alive_at(lock_path, alive):
+        ok = true
+    else:
+        if file_exists(lock_path):
+            val content = read_file_text(lock_path)
+            val pid = light_lock_pid(content)
+            if pid != "":
+                on_stale()
+            light_lock_break_stale(lock_path, binary_path, pid, alive)
+        ok = launch() and wait_for_daemon_record(lock_path, binary_path)
+    file_unlock(h)
+    ok
+
+pub fn wait_for_daemon_record(lock_path: text, binary_path: text) -> bool:
+    # The daemon claims LIGHT_LOCK first and publishes LIGHT_BINARY right
+    # after. Returning on the lock alone raced that publish: the caller then
+    # read no binary record, reported "identity unavailable or mismatched" and
+    # bypassed the daemon it had just started. Wait for both to be complete.
+    val deadline_micros = time_now_unix_micros() + 2000000
+    var waits = 0
+    while true:
+        if file_exists(lock_path) and file_exists(binary_path):
+            if light_lock_is_complete(read_file_text(lock_path)) and read_file_text(binary_path).trim() != "":
+                return true
+        val remaining_micros = deadline_micros - time_now_unix_micros()
+        if remaining_micros <= 0:
+            break
+        val step_ms = light_daemon_record_poll_backoff_ms(waits)
+        val rem_ms = (remaining_micros + 999) / 1000
+        val sleep_ms = if rem_ms < step_ms: rem_ms else: step_ms
+        if sleep_ms > 0:
+            thread_sleep(sleep_ms)
+        waits = waits + 1
+    if lock_path == ".build/test_daemon_light/daemon.lock" and not file_exists("/tmp/simple-test-daemon-light.log"):
+        file_write("/tmp/simple-test-daemon-light.log", "light daemon shell exited but did not create lock\n")
+    false
+

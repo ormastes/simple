@@ -1,0 +1,437 @@
+# Complete-body read-only HM/frontend/visibility consumer shared by retained
+# driver and owned archive leases. No CompileContext/driver orchestration.
+use compiler.hir.hir_types.{HirModule}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.types.type_infer_types.{HmInferContext, HmProjectTypeLayerV1, TypeInferError}
+use compiler.hir.hir.{HirType, HirTypeKind}
+use compiler.types.type_infer.*
+use compiler.types.type_infer.format_error.{format_type_infer_error_v1}
+use compiler.semantics.visibility_integration.{check_module_visibility}
+use compiler.semantics.lint.hir_frontend_diagnostics.{run_hir_frontend_diagnostics, frontend_diag_enabled}
+use compiler.semantics.lint.host_access.hir_check.{run_hir_host_access_check, host_access_hir_check_enabled}
+use compiler.types.cfg_decl_check.{cfg_decl_check_module}
+use compiler.common.api_signature_facts_v1.{ApiSignatureFactsV1}
+use compiler.types.type_infer.api_signature_projection_v1.{project_api_signatures_v1}
+use compiler.driver.driver_unit_profile.{unit_profile_apply, unit_profile_drain_diagnostics}
+use compiler.core.unit_constraint.{unit_constraint_drain_conflicts_for}
+use compiler.semantics.must_use_discard.{must_use_discard_scan_module}
+use compiler.common.must_use_policy.{must_use_finding_severity}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+# The only values a typecheck body lease may retain. No HIR/type/symbol roots.
+struct HirTypecheckReceiptV1:
+    messages: [text]
+    warnings: [text]
+    errors: [text]
+    # Retained path only; archive leases keep their existing diagnostic payload.
+    # Owned flat observations, never HIR/type/symbol roots or admission evidence.
+    api_signatures: ApiSignatureFactsV1? = None
+
+enum OptionShapeSeverityVerdictV1:
+    MandatoryError
+    StandardSeverity
+
+pub fn option_shape_severity_verdict_v1(msg: text) -> OptionShapeSeverityVerdictV1:
+    """Option/nil pattern and Option method receiver/default mismatches are hard compile errors even under Advisory."""
+    val is_mandatory = (msg.contains("error[SPL-PAT-001]") or
+        msg.contains("Option method '") or
+        msg.contains("Option pattern '") or
+        msg.contains("E-OPTION-UNGUARDED-ASSIGN") or
+        msg.contains("cannot satisfy the non-optional return type") or
+        msg.contains("Result method 'unwrap_or' default argument type mismatch"))
+    if is_mandatory:
+        return OptionShapeSeverityVerdictV1.MandatoryError
+    OptionShapeSeverityVerdictV1.StandardSeverity
+
+export HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1, collect_module_fn_value_receipt_v1, bootstrap_erased_return_keys_v1, OptionShapeSeverityVerdictV1, option_shape_severity_verdict_v1
+
+# Shared actual-body consumer. Policy is resolved by the caller outside scratch.
+# E-TYPE-FN-VALUE (bug typecheck_accepts_fn_value_for_text_param_2026-11-06).
+# A function value (fn name, lambda, `_1` placeholder lambda) unified against a
+# plain DATA slot (scalar, text, collection, tuple) is never a representation
+# the backend can carry: natively the slot receives a code pointer and the
+# callee reads it as text/int (real AV: builder.build(... _1), fixed at the call
+# site by 45fb9585333). The HM checker already reports the Mismatch; this makes
+# that one class an error at every SIMPLE_TYPECHECK_PROFILE, like cfg-check.
+# Named/TypeParam/Infer/Any-like slots stay at pass severity (an alias or a
+# generic may legitimately be function-typed).
+fn typecheck_type_is_fn_v1(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Function(_, _, _): true
+        case _: false
+
+fn typecheck_type_is_plain_data_v1(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Int(_, _): true
+        case HirTypeKind.Float(_): true
+        case HirTypeKind.Bool: true
+        case HirTypeKind.Char: true
+        case HirTypeKind.Str: true
+        case HirTypeKind.Array(_, _): true
+        case HirTypeKind.Slice(_): true
+        case HirTypeKind.Dict(_, _): true
+        case HirTypeKind.Tuple(_): true
+        case HirTypeKind.Optional(inner):
+            typecheck_type_is_plain_data_v1(inner)
+        case _: false
+
+pub fn typecheck_error_is_fn_value_into_data_slot_v1(ictx: HmInferContext, err: TypeInferError) -> bool:
+    match err:
+        case TypeInferError.Mismatch(expected, found, _):
+            val e = ictx.resolve(expected)
+            val f = ictx.resolve(found)
+            if typecheck_type_is_fn_v1(f) and typecheck_type_is_plain_data_v1(e):
+                return true
+            typecheck_type_is_fn_v1(e) and typecheck_type_is_plain_data_v1(f)
+        case _: false
+
+fn typecheck_type_is_float_v1(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Float(_): true
+        case _: false
+
+fn typecheck_type_is_text_slot_v1(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Str: true
+        case HirTypeKind.Optional(inner):
+            typecheck_type_is_text_slot_v1(inner)
+        case _: false
+
+fn typecheck_type_is_bool_slot_v1(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Bool: true
+        case HirTypeKind.Optional(inner):
+            typecheck_type_is_bool_slot_v1(inner)
+        case _: false
+
+fn _abi_mismatch_crosses_text_v1(mut ictx: HmInferContext, err: TypeInferError, want_bool: bool) -> bool:
+    match err:
+        case TypeInferError.Mismatch(expected, found, _):
+            val e = ictx.resolve(expected)
+            val f = ictx.resolve(found)
+            val e_side = if want_bool: typecheck_type_is_bool_slot_v1(e) else: typecheck_type_is_float_v1(e)
+            val f_side = if want_bool: typecheck_type_is_bool_slot_v1(f) else: typecheck_type_is_float_v1(f)
+            (f_side and typecheck_type_is_text_slot_v1(e)) or (e_side and typecheck_type_is_text_slot_v1(f))
+        case _: false
+
+fn typecheck_error_is_float_text_mismatch_v1(mut ictx: HmInferContext, err: TypeInferError) -> bool:
+    """E-TYPE-FLOAT-TEXT (bug parser_cli_float_lit_f64_into_text_param_2026-11-06):
+    a float (f32/f64) unified against text or text? crosses FP and pointer ABIs."""
+    _abi_mismatch_crosses_text_v1(ictx, err, false)
+
+fn typecheck_error_is_bool_text_mismatch_v1(mut ictx: HmInferContext, err: TypeInferError) -> bool:
+    """E-TYPE-BOOL-TEXT (bug type_check_bool_return_accepts_optional_text_2026-12-16):
+    bool or bool? unified against text or text? crosses boolean and pointer ABIs."""
+    _abi_mismatch_crosses_text_v1(ictx, err, true)
+
+fn _span_key_v1(t: HirType) -> text:
+    "{t.span.start}:{t.span.end}:{t.span.line}:{t.span.col}"
+
+# Bootstrap HIR lowering (SIMPLE_BOOTSTRAP) erases a declared return such as
+# `-> fn()` to the builtin i64 return ABI, stamped with the FUNCTION's span
+# (bootstrap_builtin_return_type in declaration_lowering.spl); a written
+# `-> i64` keeps its annotation span. HM checks the body against that erased
+# slot, so `return some_fn` reads as fn-value-into-i64. That is an artifact of
+# the lowering, not a data slot the program wrote: key those returns so the
+# mandatory gate leaves them at pass severity (bug
+# bootstrap_erased_fn_return_trips_fn_value_gate_2026-12-16).
+pub fn bootstrap_erased_return_keys_v1(m: HirModule) -> Dict<text, bool>:
+    var keys: Dict<text, bool> = {}
+    for f in m.functions.values():
+        match f.return_type.kind:
+            case HirTypeKind.Int(bits, signed):
+                val fn_key = "{f.span.start}:{f.span.end}:{f.span.line}:{f.span.col}"
+                if bits == 64 and signed and _span_key_v1(f.return_type) == fn_key:
+                    keys[fn_key] = true
+            case _: pass
+    keys
+
+fn _mismatch_expects_erased_return_v1(ierr: TypeInferError, erased: Dict<text, bool>) -> bool:
+    match ierr:
+        case TypeInferError.Mismatch(expected, _, _): erased.contains_key(_span_key_v1(expected))
+        case _: false
+
+fn _mandatory_abi_mismatch_msg_v1(name: text, ictx: HmInferContext, ierr: TypeInferError, err_index: i64,
+        erased: Dict<text, bool> = {}) -> text:
+    """Format an HM mismatch that crosses native ABIs (mandatory at all profiles), or empty text."""
+    if _mismatch_expects_erased_return_v1(ierr, erased):
+        return ""
+    if typecheck_error_is_fn_value_into_data_slot_v1(ictx, ierr):
+        return "[typecheck] {name}: E-TYPE-FN-VALUE: " +
+            format_type_infer_error_v1(ierr) +
+            "|||HELP:a function value cannot be passed where a data value is expected; call it, or check placeholder `_1` scoping"
+    if typecheck_error_is_float_text_mismatch_v1(ictx, ierr):
+        return "[typecheck] {name}: E-TYPE-FLOAT-TEXT: " +
+            format_type_infer_error_v1(ierr) +
+            "|||HELP:a float value cannot be passed where text is expected; format explicitly before calling" +
+            _abi_mismatch_where_note_v1(ictx, ierr, err_index)
+    if typecheck_error_is_bool_text_mismatch_v1(ictx, ierr):
+        return "[typecheck] {name}: E-TYPE-BOOL-TEXT: " +
+            format_type_infer_error_v1(ierr) +
+            "|||HELP:a bool and text value cannot be substituted across return or data ABI boundaries; use an explicit comparison or conversion instead" +
+            _abi_mismatch_where_note_v1(ictx, ierr, err_index)
+    ""
+
+# A float/bool/text label built by match, never by enum interpolation: Stage 2
+# native renders `{kind}` as `<enum@0x..>` (boot-s6 test_runner_build).
+fn _abi_type_label_v1(t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Float(bits): "f{bits}"
+        case HirTypeKind.Bool: "bool"
+        case HirTypeKind.Str: "text"
+        case HirTypeKind.Optional(inner): _abi_type_label_v1(inner) + "?"
+        case _: "other"
+
+# Names the enclosing function and the resolved sides, so a mismatch whose
+# span is synthesized (0:0) is still locatable.
+fn _abi_mismatch_where_note_v1(ictx: HmInferContext, ierr: TypeInferError, err_index: i64) -> text:
+    match ierr:
+        case TypeInferError.Mismatch(expected, found, _):
+            var fn_name = "?"
+            if err_index >= 0 and err_index < ictx.error_fn_names.len() and
+                    ictx.error_fn_names.len() == ictx.errors.len():
+                val recorded = ictx.error_fn_names[err_index]
+                if recorded != "": fn_name = recorded
+            "|||NOTE:in fn {fn_name}: resolved expected=" +
+                _abi_type_label_v1(ictx.resolve(expected)) + " found=" +
+                _abi_type_label_v1(ictx.resolve(found))
+        case _: ""
+
+fn _is_enum_payload_option_arg_v1(ierr: TypeInferError) -> bool:
+    match ierr:
+        case TypeInferError.Other(detail, _): detail.starts_with("[enum payload] E-OPTION-ARG:")
+        case _: false
+
+fn _is_non_optional_return_mismatch_v1(ierr: TypeInferError) -> bool:
+    match ierr:
+        case TypeInferError.Other(detail, _): detail.contains("cannot satisfy the non-optional return type")
+        case _: false
+
+pub fn collect_module_typecheck_receipt_v1(
+    name: text, m: HirModule, severity: TypecheckPassSeverity,
+    collect_api_signatures: bool = false, script_mode: bool = false,
+    project_modules: Dict<text, HirModule> = {},
+    project_layer: HmProjectTypeLayerV1? = None
+) -> HirTypecheckReceiptV1:
+    var warnings: [text] = []
+    var errors: [text] = []
+    var out: [text] = []
+    # Type inference diagnostics (unification / occurs-check / mismatch),
+    # including declared-vs-actual return type mismatches.
+    var ictx = HmInferContext.with_builtins()
+    # SPL-UNIT-004: the active profile's policy row picks unit_ops strict
+    # mode (Deny verdicts arrive via ictx.errors); default-mode warnings are
+    # drained below. Stale warnings from an earlier module are discarded.
+    # SPL-UNIT-002 (mixed-unit product/quotient) is an error unless
+    # script_mode (CompileMode.Interpret), where it is a warning.
+    unit_profile_apply(env_get("SIMPLE_TYPECHECK_PROFILE"), script_mode)
+    val _stale_unit = unit_profile_drain_diagnostics(name)
+    # A synced HmProjectTypeIndexV1 layer replaces the per-receipt full
+    # project registration (same tables, read through, nothing re-registered).
+    if val layer = project_layer:
+        ictx.project_layer = layer
+    else:
+        ictx.register_project_type_methods(project_modules)
+    ictx.infer_module(m)
+    val erased_returns = bootstrap_erased_return_keys_v1(m)
+    for umsg in unit_profile_drain_diagnostics(name):
+        out = out.push(umsg)
+        match severity:
+            case TypecheckPassSeverity.Advisory:
+                val _ = 0
+            case _:
+                warnings.push(umsg)
+    # SPL-UNIT-006: two units sharing a name with different bounds (the later
+    # declaration won in the constraint pool). Warning at every non-Advisory
+    # severity; never an error. Only conflicts queued while this module was
+    # parsed (keyed by its source path) are drained here.
+    for cmsg in unit_constraint_drain_conflicts_for(m.path):
+        val cfmsg = "[unit SPL-UNIT-006] " + name + ": " + cmsg
+        out = out.push(cfmsg)
+        match severity:
+            case TypecheckPassSeverity.Advisory:
+                val _ = 0
+            case _:
+                warnings.push(cfmsg)
+    var signature_facts: ApiSignatureFactsV1? = None
+    if collect_api_signatures:
+        var projected = project_api_signatures_v1(m, ictx)
+        # Retain under the pass's logical module identity (the registry alias
+        # and diagnostic key), not the parser's filename-derived HirModule.name.
+        if name.len() > 0 and name.len() <= 512 and projected.module_name.len() > 0:
+            projected.module_name = name
+        signature_facts = Some(projected)
+    # Inference may revisit a return expression during recovery.
+    var reported_payloads: Dict<text, bool> = {}
+    var e_idx = 0
+    while e_idx < ictx.errors.len():
+        val ierr = ictx.errors[e_idx]
+        val fmsg = _mandatory_abi_mismatch_msg_v1(name, ictx, ierr, e_idx, erased_returns)
+        if fmsg.len() > 0:
+            out = out.push(fmsg)
+            errors.push(fmsg)
+            e_idx = e_idx + 1
+            continue
+        val msg = "[typecheck] {name}: " +
+            format_type_infer_error_v1(ierr)
+        # E-OPTION-ARG (gap 2 of seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08):
+        # an unguarded `T?` argument to a plain `T` parameter. Stage 1 is a
+        # WARNING-level promotion: visible even under Advisory, an error only
+        # under Deny. It cannot be a hard error yet: the cross-module fallout
+        # is unmeasured (`simple check` resolves no imports), see the bug doc.
+        val payload_mismatch = _is_enum_payload_option_arg_v1(ierr)
+        if payload_mismatch:
+            if reported_payloads.contains_key(msg):
+                e_idx = e_idx + 1
+                continue
+            reported_payloads[msg] = true
+        out = out.push(msg)
+        if payload_mismatch:
+            errors.push(msg)
+            e_idx = e_idx + 1
+            continue
+        elif msg.contains("E-OPTION-ARG"):
+            match severity:
+                case TypecheckPassSeverity.Deny:
+                    errors.push(msg)
+                case _:
+                    warnings.push(msg)
+            e_idx = e_idx + 1
+            continue
+        match option_shape_severity_verdict_v1(msg):
+            case OptionShapeSeverityVerdictV1.MandatoryError:
+                errors.push(msg)
+                e_idx = e_idx + 1
+                continue
+            case OptionShapeSeverityVerdictV1.StandardSeverity:
+                val _ = 0
+        # E-TYPE-NIL-COMPARE rides this list at the pass's own severity:
+        # a non-optional-vs-nil comparison was a unification ERROR here
+        # before the rule named it, so under Deny it stays an error (an
+        # existing check is never loosened by naming it).
+        match severity:
+            case TypecheckPassSeverity.Advisory:
+                val _ = 0
+            case TypecheckPassSeverity.Warn:
+                warnings.push(msg)
+            case TypecheckPassSeverity.Deny:
+                errors.push(msg)
+        e_idx = e_idx + 1
+    # HIR frontend rules (MEXH007/008/009, W-HIR-INFER-00x): read-only over
+    # the lowered module, always warn-first -> never add_error.
+    # SIMPLE_FRONTEND_DIAG=0 is the kill switch.
+    if frontend_diag_enabled():
+        for finding in run_hir_frontend_diagnostics(m):
+            val fmsg = "[frontend {finding.code}] {name}: {finding.line}:{finding.col}: in `{finding.function_name}`: {finding.message}"
+            out = out.push(fmsg)
+            match severity:
+                case TypecheckPassSeverity.Advisory:
+                    val _ = 0
+                case _:
+                    warnings.push(fmsg)
+    # Host-access HIR policy check (HOST-ACCESS-001/002/003): read-only over
+    # the lowered module, always warn-first -> never errors.
+    # SIMPLE_HOST_ACCESS_HIR_CHECK=0 is the kill switch.
+    if host_access_hir_check_enabled():
+        for finding in run_hir_host_access_check(m):
+            val hmsg = "[host-access {finding.code}] {name}: {finding.message}"
+            out = out.push(hmsg)
+            match severity:
+                case TypecheckPassSeverity.Advisory:
+                    val _ = 0
+                case _:
+                    warnings.push(hmsg)
+    # ROB-USE-01/02: discarded Result/Option/@must_use value. Error when compiled,
+    # warning in script mode (same script_mode as SPL-UNIT-002); the pass
+    # severity still bounds it (Advisory drops, Warn downgrades).
+    # `project_modules` is the project's whole HIR set so imported callees
+    # resolve across modules; absent (single-module callers) it is just `m`.
+    var scan_modules: Dict<text, HirModule> = {}
+    if project_modules.contains_key(name):
+        scan_modules = project_modules
+    else:
+        scan_modules[name] = m
+    val use_severity = must_use_finding_severity(script_mode)
+    for finding in must_use_discard_scan_module(scan_modules, name, []):
+        val umsg = "[must-use {finding.code}] {name}: in `{finding.function}`: value of `{finding.callee}` is discarded; consume it, or write `_ = {finding.callee}(...)`"
+        out = out.push(umsg)
+        match severity:
+            case TypecheckPassSeverity.Advisory:
+                val _ = 0
+            case TypecheckPassSeverity.Warn:
+                warnings.push(umsg)
+            case TypecheckPassSeverity.Deny:
+                if use_severity == "error":
+                    errors.push(umsg)
+                else:
+                    warnings.push(umsg)
+    # Visibility diagnostics (cross-module private/friend/package access).
+    val vwarnings = check_module_visibility(m, name)
+    var v_idx = 0
+    while v_idx < vwarnings.len():
+        val vw = vwarnings[v_idx]
+        val vmsg = "[visibility {vw.code}] {name}: {vw.message}"
+        out = out.push(vmsg)
+        match severity:
+            case TypecheckPassSeverity.Advisory:
+                val _ = 0
+            case TypecheckPassSeverity.Warn:
+                warnings.push(vmsg)
+            case TypecheckPassSeverity.Deny:
+                errors.push(vmsg)
+        v_idx = v_idx + 1
+    # Decl-level @cfg coherence (E-CFG-*): real errors at every severity, since
+    # an overlapping or non-exhaustive guarded declaration is ill-formed, not
+    # a style finding. Returns [] immediately for a module with no guarded item.
+    for cfg_msg in cfg_decl_check_module(m):
+        val cmsg = "[cfg-check] {name}: {cfg_msg}"
+        out = out.push(cmsg)
+        errors.push(cmsg)
+    HirTypecheckReceiptV1(messages: out, warnings: warnings, errors: errors,
+        api_signatures: signature_facts)
+
+pub fn collect_module_fn_value_receipt_v1(
+    name: text, m: HirModule,
+    project_modules: Dict<text, HirModule> = {},
+    project_layer: HmProjectTypeLayerV1? = None
+) -> HirTypecheckReceiptV1:
+    """Advisory-safe E-TYPE-FN-VALUE, E-TYPE-FLOAT-TEXT, E-TYPE-BOOL-TEXT,
+    [enum payload] E-OPTION-ARG, and non-optional return gate for default
+    compile and native-build.
+    Runs HM inference and promotes ABI-crossing fn-value-into-data-slot,
+    float-vs-text, bool-vs-text, unguarded optional enum-payload argument
+    mismatches, and optional-vs-non-optional return mismatches to receipt.errors
+    so default Advisory builds fail closed without turning unrelated unmeasured
+    Advisory diagnostics into hard errors."""
+    var errors: [text] = []
+    var out: [text] = []
+    var reported_payloads: Dict<text, bool> = {}
+    var ictx = HmInferContext.with_builtins()
+    # A synced HmProjectTypeIndexV1 layer replaces the per-receipt full
+    # project registration (same tables, read through, nothing re-registered).
+    if val layer = project_layer:
+        ictx.project_layer = layer
+    else:
+        ictx.register_project_type_methods(project_modules)
+    ictx.infer_module(m)
+    val erased_returns = bootstrap_erased_return_keys_v1(m)
+    var e_idx = 0
+    for ierr in ictx.errors:
+        val fmsg = _mandatory_abi_mismatch_msg_v1(name, ictx, ierr, e_idx, erased_returns)
+        if fmsg.len() > 0:
+            out = out.push(fmsg)
+            errors.push(fmsg)
+            e_idx = e_idx + 1
+            continue
+        if _is_enum_payload_option_arg_v1(ierr):
+            val pmsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr)
+            if not reported_payloads.contains_key(pmsg):
+                reported_payloads[pmsg] = true
+                out = out.push(pmsg)
+                errors.push(pmsg)
+        elif _is_non_optional_return_mismatch_v1(ierr):
+            val rmsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr)
+            out = out.push(rmsg)
+            errors.push(rmsg)
+        e_idx = e_idx + 1
+    HirTypecheckReceiptV1(messages: out, warnings: [], errors: errors)

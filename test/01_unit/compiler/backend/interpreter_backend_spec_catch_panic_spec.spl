@@ -1,0 +1,75 @@
+# Purpose and audience: executable spec of the self-hosted (pure-Simple) HIR
+# interpreter's panic capture boundary, for interpreter and test-framework
+# maintainers. It is the twin of the seed's `spec_catch_panic` arm
+# (src/compiler_rust/compiler/src/interpreter_call/bdd.rs, Rust test
+# src/compiler_rust/compiler/tests/spec_catch_panic_boundary.rs).
+# Scope: `spec_catch_panic(block)` returns Some(message) for a `panic(...)`,
+# None for a completed block, propagates every non-panic error, and restores
+# the environment scopes the panic unwound through.
+# Assumptions: each program declares `spec_catch_panic` with the same
+# fallback body as std.spec; the interpreter intercepts the name before the
+# body runs, exactly as it does for std.spec's own definition.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val BOUNDARY_DECL: text = "fn spec_catch_panic(block: fn()) -> text?:\n    block()\n    None\n\n"
+
+fn scp_run(src: text) -> text:
+    val module = parse_full_frontend(BOUNDARY_DECL + src, "scp_main.spl", "scp_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("scp_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter spec_catch_panic boundary":
+    it "returns the message of a panic inside the block":
+        expect(scp_run("fn main() -> i64:\n    val m = spec_catch_panic(fn(): panic(\"capacity exceeded\"))\n    if (m ?? \"\") == \"capacity exceeded\": 7 else: 1\n")).to_equal("int:7")
+
+    it "returns None when the block completes (matched like expect_panic does)":
+        expect(scp_run("fn main() -> i64:\n    match spec_catch_panic(fn(): 1 + 1):\n        case Some(_): 1\n        case None: 7\n")).to_equal("int:7")
+
+    it "returns Some(message) through a match, the shape expect_panic runs":
+        expect(scp_run("fn main() -> i64:\n    match spec_catch_panic(fn(): panic(\"boom\")):\n        case Some(m): if m == \"boom\": 7 else: 2\n        case None: 1\n")).to_equal("int:7")
+
+    it "catches a panic from a nested call and keeps running":
+        val src = "fn inner(n: i64) -> i64:\n    if n > 2:\n        panic(\"too deep\")\n    inner(n + 1)\n\nfn plain(n: i64) -> i64:\n    val k = n + 1\n    k\n\nfn main() -> i64:\n    val m = spec_catch_panic(fn(): inner(0))\n    val again = spec_catch_panic(fn(): inner(0))\n    val after = plain(5)\n    if (m ?? \"\") == \"too deep\" and (again ?? \"\") == \"too deep\" and after == 6: 7 else: 1\n"
+        expect(scp_run(src)).to_equal("int:7")
+
+    it "reads a bare panic() as the message \"panic\", like the seed":
+        expect(scp_run("fn main() -> i64:\n    val m = spec_catch_panic(fn(): panic())\n    if (m ?? \"\") == \"panic\": 7 else: 1\n")).to_equal("int:7")
+
+    it "propagates a runtime error that is not a panic":
+        val out = scp_run("fn scp_check(n: i64) -> i64:\n    assert n > 0, \"n must be positive\"\n    n\n\nfn main() -> i64:\n    val m = spec_catch_panic(fn(): scp_check(0))\n    7\n")
+        expect(out).to_contain("assertion failed")
+        expect(out.contains("panic:")).to_equal(false)
+
+    it "catches a panic raised while evaluating a call argument":
+        val src = "fn make_key() -> i64:\n    panic(\"bad key\")\n    0\n\nfn take(k: i64) -> i64:\n    k\n\nfn main() -> i64:\n    val m = spec_catch_panic(fn(): take(make_key()))\n    if (m ?? \"\") == \"bad key\": 7 else: 1\n"
+        expect(scp_run(src)).to_equal("int:7")
+
+    it "does not treat an assert whose message says panic: as a panic":
+        val out = scp_run("fn scp_check(n: i64) -> i64:\n    assert n > 0, \"panic: fake\"\n    n\n\nfn main() -> i64:\n    val m = spec_catch_panic(fn(): scp_check(0))\n    7\n")
+        expect(out).to_contain("assertion failed")
+
+    it "propagates a type error from a non-callable argument":
+        val out = scp_run("fn main() -> i64:\n    val m = spec_catch_panic(5)\n    7\n")
+        expect(out).to_contain("not callable")
+
+    it "rejects a call without exactly one block":
+        val out = scp_run("fn main() -> i64:\n    val m = spec_catch_panic()\n    7\n")
+        expect(out).to_contain("expects one block argument")

@@ -1,0 +1,157 @@
+#![allow(primitive_api)] # Coverage numerators, denominators, and FSM counts are scalar metrics
+"""Six-level coverage inventory, denominator calculation, and FSM/surface helpers."""
+# @req REQ-TRC-V2-003
+
+use std.common.traceability.model_v2.{
+    TraceTestLevelV2, TraceExclusionV2, TraceCaptureCompletenessV2,
+    trace_test_level_name_v2, trace_capture_completeness_name_v2
+}
+
+pub enum TraceCoverageStatusV1:
+    Met
+    Gap
+    Unknown
+    NonApplicable
+
+pub fn trace_coverage_status_name_v1(s: TraceCoverageStatusV1) -> text:
+    match s:
+        case TraceCoverageStatusV1.Met: "met"
+        case TraceCoverageStatusV1.Gap: "gap"
+        case TraceCoverageStatusV1.Unknown: "unknown"
+        case TraceCoverageStatusV1.NonApplicable: "non_applicable"
+
+pub struct TraceCoverageRecordV1:
+    level: TraceTestLevelV2
+    metric_name: text
+    target_ratio_permille: i64
+    eligible_denominator: i64
+    observed_numerator: i64
+    excluded_count: i64
+    exclusions: [TraceExclusionV2]
+    source_revision: text
+    completeness: TraceCaptureCompletenessV2
+    reduced_domain_note: text
+
+pub struct TraceFsmCoverageSummaryV1:
+    values_record: TraceCoverageRecordV1
+    states_record: TraceCoverageRecordV1
+    pairs_record: TraceCoverageRecordV1
+
+pub fn trace_coverage_status_v1(rec: TraceCoverageRecordV1) -> TraceCoverageStatusV1:
+    if rec.eligible_denominator < 0 or rec.completeness != TraceCaptureCompletenessV2.Complete:
+        return TraceCoverageStatusV1.Unknown
+    if rec.eligible_denominator == 0:
+        if rec.exclusions.len() > 0:
+            return TraceCoverageStatusV1.NonApplicable
+        return TraceCoverageStatusV1.Unknown
+    if rec.target_ratio_permille < 0:
+        return TraceCoverageStatusV1.NonApplicable
+    val observed_permille = (rec.observed_numerator * 1000) / rec.eligible_denominator
+    if observed_permille >= rec.target_ratio_permille:
+        return TraceCoverageStatusV1.Met
+    TraceCoverageStatusV1.Gap
+
+pub fn trace_coverage_format_v1(rec: TraceCoverageRecordV1) -> text:
+    val st = trace_coverage_status_name_v1(trace_coverage_status_v1(rec))
+    val level_s = trace_test_level_name_v2(rec.level)
+    val cap_s = trace_capture_completeness_name_v2(rec.completeness)
+    if rec.eligible_denominator < 0:
+        return "{level_s}.{rec.metric_name}: Unknown (missing inventory, capture={cap_s})"
+    if rec.eligible_denominator == 0:
+        return "{level_s}.{rec.metric_name}: 0/0 ({st}, excl={rec.excluded_count}, capture={cap_s})"
+    val pct = (rec.observed_numerator * 100) / rec.eligible_denominator
+    val base = "{level_s}.{rec.metric_name}: {rec.observed_numerator}/{rec.eligible_denominator} ({pct}%, status={st}, capture={cap_s})"
+    if rec.reduced_domain_note != "":
+        return base + " [reduced: " + rec.reduced_domain_note + "]"
+    base
+
+fn _pow2_i64(bits: i64) -> i64:
+    if bits <= 0:
+        return 0
+    var acc = 1
+    var i = 0
+    while i < bits and i < 20:
+        acc = acc * 2
+        i = i + 1
+    acc
+
+pub fn trace_fsm_coverage_v1(
+    cmd_bits: i64,
+    seen_cmd_values: i64,
+    total_states: i64,
+    seen_states: i64,
+    seen_state_cmd_pairs: i64,
+    source_revision: text,
+    completeness: TraceCaptureCompletenessV2,
+    reduced_domain_note: text
+) -> TraceFsmCoverageSummaryV1:
+    """Compute value, state, and state x command cross-product coverage records."""
+    val cmd_domain = _pow2_i64(cmd_bits)
+    val total_pairs = if cmd_domain > 0 and total_states > 0: cmd_domain * total_states else: -1
+    val val_rec = TraceCoverageRecordV1(
+        level: TraceTestLevelV2.RtlVhdl,
+        metric_name: "input_values",
+        target_ratio_permille: 1000,
+        eligible_denominator: cmd_domain,
+        observed_numerator: seen_cmd_values,
+        excluded_count: 0,
+        exclusions: [],
+        source_revision: source_revision,
+        completeness: completeness,
+        reduced_domain_note: reduced_domain_note
+    )
+    val st_rec = TraceCoverageRecordV1(
+        level: TraceTestLevelV2.RtlVhdl,
+        metric_name: "fsm_states",
+        target_ratio_permille: 1000,
+        eligible_denominator: total_states,
+        observed_numerator: seen_states,
+        excluded_count: 0,
+        exclusions: [],
+        source_revision: source_revision,
+        completeness: completeness,
+        reduced_domain_note: reduced_domain_note
+    )
+    val pair_rec = TraceCoverageRecordV1(
+        level: TraceTestLevelV2.RtlVhdl,
+        metric_name: "state_cmd_pairs",
+        target_ratio_permille: 1000,
+        eligible_denominator: total_pairs,
+        observed_numerator: seen_state_cmd_pairs,
+        excluded_count: 0,
+        exclusions: [],
+        source_revision: source_revision,
+        completeness: completeness,
+        reduced_domain_note: reduced_domain_note
+    )
+    TraceFsmCoverageSummaryV1(values_record: val_rec, states_record: st_rec, pairs_record: pair_rec)
+
+pub fn trace_public_surface_coverage_v1(
+    target_profile: text,
+    declared_contracts: [text],
+    checked_contracts: [text],
+    source_revision: text,
+    completeness: TraceCaptureCompletenessV2
+) -> TraceCoverageRecordV1:
+    var covered: i64 = 0
+    for c in declared_contracts:
+        if checked_contracts.contains(c):
+            covered = covered + 1
+    val denom = if declared_contracts.len() == 0: -1 else: declared_contracts.len()
+    TraceCoverageRecordV1(
+        level: TraceTestLevelV2.IntegrationPublicSurface,
+        metric_name: "public_contracts_" + target_profile,
+        target_ratio_permille: 1000,
+        eligible_denominator: denom,
+        observed_numerator: covered,
+        excluded_count: 0,
+        exclusions: [],
+        source_revision: source_revision,
+        completeness: completeness,
+        reduced_domain_note: ""
+    )
+
+export TraceCoverageStatusV1, trace_coverage_status_name_v1
+export TraceCoverageRecordV1, TraceFsmCoverageSummaryV1
+export trace_coverage_status_v1, trace_coverage_format_v1
+export trace_fsm_coverage_v1, trace_public_surface_coverage_v1

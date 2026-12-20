@@ -1,0 +1,922 @@
+use compiler.common.library_mode_policy_v1.{library_mode_policy_v1}
+# Module-surface registry construction and compatibility lookup.
+
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestEvidenceV1, VisibilityManifestReadV1}
+use compiler.common.cache.visibility_manifest_policy_v1.{VisibilityManifestPolicyV1}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.frontend.parser_types.*
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceBuilder, ModuleSurfacesByName, ModuleSurfaceCallable, ModuleSurfaceComposite, ModuleSurfaceEnum, ModuleSurfaceTrait, ModuleSurfaceTypeAlias, ModuleSurfaceConst, ModuleSurfaceImpl, ModuleSurfaceSelectedExportIndexV1, ModuleSurfaceExportOriginIndex, ModuleSurfaceExportOrigin, ModuleSurfaceDeclarationAuthorityIndex}
+use compiler.common.cache.native_resolution_trace.{NativeResolutionTraceV1}
+use compiler.hir.hir_lowering.module_surface_declarations.{module_surface_from_module}
+use compiler.hir.hir_lowering.module_surface_export_index.{module_surface_name_index_build}
+use compiler.hir.hir_lowering.module_surface_registry_index.{module_surfaces_freeze, module_surfaces_frozen_alignment, module_surfaces_frozen_alignment_error, module_surfaces_validate_index_alignment}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_fold_std_alias, module_surface_declaration_matches, module_surface_logical_name_from_path}
+use std.io_runtime.{hash_text}
+
+extern fn rt_hash_text(content: text) -> i64
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+extern fn rt_array_free<T>(array: [T])
+extern fn rt_enum_box_free<T>(value: T) -> i64
+extern fn rt_is_interpreter_runtime() -> bool
+extern fn rt_is_jit_runtime() -> bool
+
+@unsafe(reason: "open promotion share window over paused registry retention scope; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_transient_heap_promote_share_begin() -> bool
+
+@unsafe(reason: "close promotion share window over paused registry retention scope; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_transient_heap_promote_share_end() -> bool
+
+fn module_surface_promote_share_begin() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote_share_begin()
+
+fn module_surface_promote_share_end() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote_share_end()
+
+# One managed root array per batch keeps promotion a single traversal. Each
+# element boxes one retained owner (a runtime enum object), and the walk
+# follows its payload into the owner exactly as it would follow an array slot.
+enum ModuleSurfaceRoot:
+    Imports([ParserImport])
+    Exports([Export])
+    Ints([i64])
+    Texts([text])
+    Bools([bool])
+    Traces([NativeResolutionTraceV1])
+    Callables([ModuleSurfaceCallable])
+    Composites([ModuleSurfaceComposite])
+    Enums([ModuleSurfaceEnum])
+    Traits([ModuleSurfaceTrait])
+    TypeAliases([ModuleSurfaceTypeAlias])
+    Constants([ModuleSurfaceConst])
+    Impls([ModuleSurfaceImpl])
+    Surface(ModuleSurface)
+    Registry(ModuleSurfacesByName)
+    SelectedExports(ModuleSurfaceSelectedExportIndexV1)
+    ExportOrigins(ModuleSurfaceExportOriginIndex)
+    ExportOriginMap(Dict<text, ModuleSurfaceExportOrigin>)
+    DeclarationAuthority(ModuleSurfaceDeclarationAuthorityIndex)
+    TextIndex(Dict<text, i64>)
+    Visibilities([Visibility])
+    ManifestEvidence(VisibilityManifestEvidenceV1)
+    ManifestReads([VisibilityManifestReadV1])
+    ManifestPolicies([VisibilityManifestPolicyV1])
+    ManifestPolicy(VisibilityManifestPolicyV1)
+    # A list the carrier builder itself allocated (a literal `[a, b, ...]` of
+    # retained texts). The carrier owns it; every other payload is retained.
+    FreshTexts([text])
+
+# Carrier ownership (parse_phase_rss_growth_2026-12-07.md, "Registry freeze:
+# what pins the freed memory"). Every `[ModuleSurfaceRoot]` built in this file
+# is promote-only scaffolding: its enum shells, its FreshTexts lists and the
+# outer array are allocated after the registry freeze scope is paused, so a
+# live build session adopts them and they used to live until session end,
+# one pinning each page the freeze scope had otherwise freed (about 390 K
+# objects, upper bound ~420 MiB of resident main heap on the full CLI).
+# `module_surface_root_carrier_free_boxes` releases the shells and FreshTexts
+# lists, never a retained payload, right after the single batched promote; the
+# caller then frees the outer array (`rt_array_free`, shallow).
+
+fn module_surface_root_carrier_free_supported() -> bool:
+    """Native runtimes only. The interpreter owns its own values, and a JIT
+    host's runtime may predate `rt_enum_box_free`."""
+    not rt_is_interpreter_runtime() and not rt_is_jit_runtime()
+
+fn module_surface_root_carrier_free_boxes(roots: [ModuleSurfaceRoot]) -> i64:
+    """Free what a promote carrier holds that the carrier itself allocated:
+    each FreshTexts list (shallow) and each enum shell (box only, never its
+    payload). Leaves the outer array to the caller. Returns the number of
+    shells freed, or -1 where the runtime does not free.
+
+    An index loop, not `for`: the walk must allocate nothing. A shell the
+    runtime refuses (a C-runtime interned box) is left as it was before,
+    and so is its FreshTexts list: the list is freed only after its shell
+    was (result exactly 1). Freeing it first left a refused, interned shell
+    pointing at a freed list; a later list at the recycled address got that
+    shell back from `rt_enum_new`, already committed in an open share
+    window, so the new list was not walked."""
+    if not module_surface_root_carrier_free_supported():
+        return -1
+    var freed = 0
+    var index = 0
+    while index < roots.len():
+        val root = roots[index]
+        # Every arm and branch yields an i64: a `()` value lowers to
+        # `rt_tuple_new(0)`, a session-owned allocation per root that cancels
+        # the shell it frees
+        # (doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md).
+        val shell_freed = match root:
+            case ModuleSurfaceRoot.FreshTexts(values):
+                val fresh_shell_freed = rt_enum_box_free(root)
+                if fresh_shell_freed == 1:
+                    rt_array_free(values)
+                fresh_shell_freed
+            case _:
+                rt_enum_box_free(root)
+        freed = freed + shell_freed
+        index = index + 1
+    freed
+
+fn module_surface_manifest_roots_v1(evidence: VisibilityManifestEvidenceV1) -> [ModuleSurfaceRoot]:
+    """Manifest roots, in carrier order. Each literal list is FreshTexts
+    (carrier-owned); the policy value lists are pushed one by one so no
+    temporary `[[text]]` is built per policy."""
+    var roots = [ModuleSurfaceRoot.ManifestEvidence(evidence),
+        ModuleSurfaceRoot.ManifestReads(evidence.reads),
+        ModuleSurfaceRoot.ManifestPolicies(evidence.policies),
+        ModuleSurfaceRoot.FreshTexts([evidence.root, evidence.snapshot_id, evidence.reason])]
+    for read in evidence.reads:
+        roots.push(ModuleSurfaceRoot.FreshTexts([read.source_path, read.directory_path,
+            read.manifest_path, read.content_sha256, read.snapshot_id]))
+    for policy in evidence.policies:
+        roots.push(ModuleSurfaceRoot.ManifestPolicy(policy))
+        roots.push(ModuleSurfaceRoot.FreshTexts([policy.source_path, policy.directory_path,
+            policy.coverage_root, policy.content_sha256, policy.snapshot_id,
+            policy.dimension, policy.layer, policy.frontend_identity, policy.parser_provider_id,
+            policy.frontend_route, policy.advisory_policy, policy.advisory_identity,
+            policy.target_triple, policy.preprocessed_source_sha256, policy.cfg_source_identity,
+            policy.cfg_preprocessed_sha256, policy.cfg_decision_digest]))
+        roots.push(ModuleSurfaceRoot.Texts(policy.expose_paths))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_names))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_visibilities))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_modifiers))
+        roots.push(ModuleSurfaceRoot.Texts(policy.friend_modules))
+        roots.push(ModuleSurfaceRoot.Texts(policy.internal_exports))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_target_paths))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_target_sha256))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_target_kinds))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_resolution_outcomes))
+    roots
+
+fn module_surface_promote_roots(roots: [ModuleSurfaceRoot]) -> bool:
+    val promoted = rt_transient_heap_promote(roots)
+    val _freed = module_surface_root_carrier_free_boxes(roots)
+    rt_array_free(roots)
+    promoted
+
+impl ModuleSurfacesByName:
+    static fn from_parts(
+        surfaces: [ModuleSurface],
+        index_by_name: Dict<text, i64>,
+        ordered_names: [text],
+        ordered_indices: [i64]
+    ) -> Result<ModuleSurfacesByName, text>:
+        module_surfaces_by_name_from_parts(
+            surfaces, index_by_name, ordered_names, ordered_indices)
+
+impl ModuleSurfaceBuilder:
+    static fn new(library_mode: text = "") -> ModuleSurfaceBuilder:
+        ModuleSurfaceBuilder(library_mode: library_mode,
+            surfaces: [], index_by_name: {}, index_by_path: {},
+            ordered_names: [], ordered_indices: [], frozen: false,
+            index_by_path_keys: [], index_by_path_values: [],
+            index_by_path_hash_buckets: [], index_by_path_hash_next: [],
+            index_by_path_hash_mask: 0)
+
+    me index_by_path_lookup(path: text) -> i64:
+        """Slot of `path` in the scalar path->index chain table, or -1. Never
+        reads the {text: i64} Dict: contains_key on it false-positives under
+        stage-2 native codegen (BOOT-20 family, 2026-10-13 compiler_cli_build
+        victims; see the field comment on ModuleSurfaceBuilder)."""
+        if self.index_by_path_hash_buckets.len() == 0:
+            return -1
+        val bucket = hash_text(path) & self.index_by_path_hash_mask
+        var index = self.index_by_path_hash_buckets[bucket]
+        while index >= 0:
+            if self.index_by_path_keys[index] == path:
+                return index
+            index = self.index_by_path_hash_next[index]
+        -1
+
+    me index_by_path_lookup_index(path: text) -> i64:
+        """Surface index for `path`, or -1. Scalar authority; the Dict is not
+        consulted (same native defect class as index_by_path_lookup)."""
+        val slot = self.index_by_path_lookup(path)
+        if slot < 0:
+            return -1
+        self.index_by_path_values[slot]
+
+    me index_by_path_record(path: text, surface_index: i64):
+        """Append one path -> surface index row to the scalar chain table; the
+        legacy Dict is written in lockstep so its shape stays spec-visible."""
+        if self.index_by_path_hash_buckets.len() == 0:
+            # 4096 buckets, built once per builder: bounded by the closure's
+            # source count, chains absorb the alias volume.
+            val path_bucket_count: i64 = 4096
+            self.index_by_path_hash_mask = path_bucket_count - 1
+            var fill = 0
+            while fill < path_bucket_count:
+                self.index_by_path_hash_buckets = self.index_by_path_hash_buckets.push(-1)
+                fill = fill + 1
+        val bucket = hash_text(path) & self.index_by_path_hash_mask
+        self.index_by_path_hash_next = self.index_by_path_hash_next.push(
+            self.index_by_path_hash_buckets[bucket])
+        self.index_by_path_hash_buckets[bucket] = self.index_by_path_keys.len()
+        self.index_by_path_keys = self.index_by_path_keys.push(path)
+        self.index_by_path_values = self.index_by_path_values.push(surface_index)
+        self.index_by_path[path] = surface_index
+
+    me add_indexed_name(name: text, surface_index: i64) -> Result<(), text>:
+        if self.frozen:
+            return Err("module surface builder is frozen")
+        # Preserve the compatibility dictionary and its existing conflict
+        # behavior, while recording each newly discovered alias exactly once
+        # in the stable scalar representation.
+        if self.ordered_names.len() != self.ordered_indices.len():
+            return Err("module surface builder name/index arrays have different lengths")
+        if self.index_by_name.contains_key(name):
+            val existing_index = self.index_by_name[name]
+            if existing_index != surface_index:
+                return Err("module surface name maps to conflicting indices: {name}")
+            return Ok(())
+
+        val name_result = module_surfaces_add_name(
+            self.index_by_name, name, surface_index)
+        if name_result.is_err():
+            return Err(name_result.unwrap_err())
+        self.index_by_name = name_result.unwrap()
+
+        self.ordered_names = self.ordered_names.push(name)
+        self.ordered_indices = self.ordered_indices.push(surface_index)
+        Ok(())
+
+    me add_indexed_canonical_identity(
+        name: text, surface_index: i64, physical_canonical_name: text
+    ) -> Result<(), text>:
+        """Register one resolver spelling and its logical identity once.
+
+        The first spelling for a physical source is not guaranteed to be the
+        path-derived layered spelling. Later aliases must therefore publish
+        their tier-free/std-folded identity too. add_indexed_name remains the
+        single conflict authority, so two physical surfaces can never claim
+        the same logical key.
+        """
+        val name_result = self.add_indexed_name(name, surface_index)
+        if name_result.is_err():
+            return Err(name_result.unwrap_err())
+        val std_folded_name = module_surface_fold_std_alias(name)
+        if std_folded_name != name:
+            val folded_result = self.add_indexed_name(
+                std_folded_name, surface_index)
+            if folded_result.is_err():
+                return Err(folded_result.unwrap_err())
+        if physical_canonical_name != name and
+           physical_canonical_name != std_folded_name:
+            val canonical_result = self.add_indexed_name(
+                physical_canonical_name, surface_index)
+            if canonical_result.is_err():
+                return Err(canonical_result.unwrap_err())
+        Ok(())
+
+    me has_path(path: text) -> bool:
+        self.index_by_path_lookup_index(module_surface_canonical_path(path)) >= 0
+
+    me has_canonical_path(canonical_path: text) -> bool:
+        self.index_by_path_lookup_index(canonical_path) >= 0
+
+    me add_parsed(module: ParserModule, source: SourceFile, source_index: i64) -> Result<(), text>:
+        val canonical_path = module_surface_canonical_path(source.path)
+        self.add_parsed_canonical(module, source, source_index, canonical_path)
+
+    me add_parsed_canonical(module: ParserModule, source: SourceFile, source_index: i64, canonical_path: text) -> Result<(), text>:
+        if self.frozen:
+            return Err("module surface builder is frozen")
+        if self.index_by_path_lookup_index(canonical_path) >= 0:
+            return Err("module surface already exists for physical source: {canonical_path}")
+        val surface_result = module_surface_from_module(module, source, source_index)
+        if surface_result.is_err():
+            return Err(surface_result.unwrap_err())
+        self.add_surface_canonical(
+            surface_result.unwrap(), source, canonical_path)
+
+    # Commit an already-built surface to the persistent registry.  Streaming
+    # parsing builds the compact surface while the parse arena is still
+    # transient, promotes that surface, and only then calls this method.  This
+    # keeps construction temporaries out of the process-lifetime heap.
+    me add_surface_canonical(
+        surface: ModuleSurface, source: SourceFile, canonical_path: text
+    ) -> Result<(), text>:
+        self.add_surface_canonical_identity(
+            surface, source.module_name, canonical_path)
+
+    # Streaming commit accepts only retained scalar owners. A SourceFile value
+    # created in the parser scope must never cross this persistent boundary.
+    me add_surface_canonical_identity(
+        surface: ModuleSurface, module_name: text, canonical_path: text
+    ) -> Result<(), text>:
+        if self.frozen:
+            return Err("module surface builder is frozen")
+        if self.index_by_path_lookup_index(canonical_path) >= 0:
+            return Err("module surface already exists for physical source: {canonical_path}")
+        # ADMISSION NAME VALIDATION, CANONICAL LANE ONLY (cycle-37, evidence in
+        # doc/08_tracking/bug/compiler_cli_unresolved_mirtype_chase_nondeterminism_2026-10-13):
+        # a source row admitted with a module_name that disagrees with its
+        # OWN path's logical derivation cross-maps the registry's name->index
+        # routing (observed: compiler.mir_opt.optimization_passes routed to
+        # the lib.compiler.* stub facade, surf_idx 871, all-zero declaration
+        # arrays, hard 'has no exported item' for every consumer). The check
+        # runs ONLY on canonical admissions (a NEW physical source): the
+        # first spelling of a path is path-derived by construction
+        # (_driver_collect_entry_import_source_untimed lists the canonical
+        # spelling first), so a divergent canonical row is mis-tagged by
+        # definition. The ALIAS lane deliberately has NO such check:
+        # module_surface_numbered_path_spec pins derivation-divergent alias
+        # names as legal (std.editor.alias_types on the types.spl path), and
+        # the entry-closure dual-tree import walk registers exactly such rows
+        # (a lib-tree file walked under a compiler.* import spelling). The
+        # bad alias row is registry-indistinguishable from those legal rows;
+        # the durable fix for its class belongs at the closure/inventory
+        # selection layer, not here.
+        # Scope: src/ trees ONLY. Non-src roots (examples/, test/, doc/) are
+        # admitted under their own naming conventions -- the cli closure
+        # resolves examples/10_tooling/trace32_tools/t32_cli/mod.spl as
+        # app.t32_cli.mod (cycle-39 verifier regression: this check rejected
+        # that admission and killed the whole cli closure at parse). The
+        # dual-tree mis-tagging the check targets only exists under src/.
+        val admit_in_src_tree = canonical_path.starts_with("src/") or canonical_path.contains("/src/")
+        # Mirror-layout carve-out: vendored crates at src/lib/<crate>/src/ use
+        # crate-relative module names (loader-authoritative: collections.hashmap
+        # for src/lib/nogc_sync_mut/src/collections/hashmap.spl), which this
+        # check's repo-relative derivation cannot reproduce -- the cycle-40
+        # verifier fired it as a false positive on every nogc_sync_mut module,
+        # killing the cli closure. The check's target class (a lib-tree file
+        # mis-tagged with a compiler.* name) can never match on these paths:
+        # the derivation yields lib.<crate>.src.*, never compiler.*, so the
+        # comparison is vacuous here anyway.
+        var admit_path_rest = canonical_path
+        if admit_path_rest.starts_with("src/"):
+            admit_path_rest = admit_path_rest.substring(4)
+        else:
+            val src_at = admit_path_rest.index_of("/src/")
+            if src_at >= 0:
+                admit_path_rest = admit_path_rest.substring(src_at + 5)
+        val admit_is_mirror_layout = admit_path_rest.starts_with("lib/") and admit_path_rest.contains("/src/")
+        if admit_in_src_tree and not admit_is_mirror_layout:
+            val admit_derived = module_surface_fold_std_alias(
+                module_surface_logical_name_from_path(canonical_path))
+            val admit_folded_name = module_surface_fold_std_alias(module_name)
+            var admit_overlay_match = false
+            if admit_derived.starts_with("compositions."):
+                val after_comp = admit_derived.substring(13)
+                val dot_idx = after_comp.index_of(".")
+                if dot_idx > 0 and dot_idx + 1 < after_comp.byte_len():
+                    val overlay_rest = after_comp.substring(dot_idx + 1)
+                    if overlay_rest != "__init__" and admit_folded_name == overlay_rest:
+                        admit_overlay_match = true
+            if admit_folded_name != admit_derived and not admit_overlay_match:
+                return Err("module surface name disagrees with its path derivation: path={canonical_path} module_name={module_name} derived={admit_derived}")
+        val surface_index = self.surfaces.len()
+        val name_result = self.add_indexed_canonical_identity(
+            module_name, surface_index, surface.canonical_name)
+        if name_result.is_err():
+            return Err(name_result.unwrap_err())
+        self.surfaces = self.surfaces.push(surface)
+        self.index_by_path_record(canonical_path, surface_index)
+        Ok(())
+
+    me add_alias(source: SourceFile) -> Result<(), text>:
+        val canonical_path = module_surface_canonical_path(source.path)
+        self.add_alias_canonical(source, canonical_path)
+
+    me add_alias_canonical(source: SourceFile, canonical_path: text) -> Result<(), text>:
+        self.add_alias_canonical_identity(
+            source.module_name, source.content, canonical_path)
+
+    me add_alias_canonical_identity(
+        module_name: text, content: text, canonical_path: text
+    ) -> Result<(), text>:
+        if self.frozen:
+            return Err("module surface builder is frozen")
+        # NO admission name validation in the alias lane, deliberately:
+        # module_surface_numbered_path_spec pins derivation-divergent alias
+        # names as legal (std.editor.alias_types admitted for the
+        # types.spl path, fold-std derivation lib.editor.alias_types), and
+        # the entry-closure dual-tree import walk depends on them (a lib-tree
+        # file walked under a compiler.* import spelling registers exactly
+        # such an alias row). The cross-map row observed in cycle-37
+        # (facade path + compiler.mir_opt.optimization_passes, surf_idx 871)
+        # is registry-indistinguishable from those legal rows -- any
+        # derivation check here breaks the spec. See the canonical-lane
+        # comment in add_surface_canonical_identity and the bug doc.
+        val alias_slot = self.index_by_path_lookup(canonical_path)
+        if alias_slot < 0:
+            return Err("missing physical module surface for alias: {canonical_path}")
+        val surface_index = self.index_by_path_values[alias_slot]
+        if surface_index < 0 or surface_index >= self.surfaces.len():
+            return Err("invalid physical module surface index for alias: path={canonical_path} index={surface_index} len={self.surfaces.len()}")
+        val surface: ModuleSurface = self.surfaces[surface_index]
+        if (surface.canonical_path != canonical_path or
+            surface.content_length != content.byte_len() or
+            surface.content_hash != rt_hash_text(content)):
+            return Err("conflicting physical source: {canonical_path}")
+        val name_result = self.add_indexed_canonical_identity(
+            module_name, surface_index, surface.canonical_name)
+        if name_result.is_err():
+            return Err(name_result.unwrap_err())
+        Ok(())
+
+    me finish() -> Result<ModuleSurfacesByName, text>:
+        if self.frozen:
+            return Err("module surface builder is frozen")
+        val result = module_surfaces_by_name_from_parts(
+            self.surfaces, self.index_by_name,
+            self.ordered_names, self.ordered_indices, self.library_mode, true)
+        if result.is_ok():
+            self.frozen = true
+        result
+
+    # Add every parsed source (and each extra parser-map spelling as an
+    # alias) without freezing, so a caller can append more surfaces (e.g.
+    # TLDR summaries) before finish/finish_into. module_surfaces_from_modules
+    # is this plus finish().
+    me add_parsed_modules(modules: Dict<text, ParserModule>, sources: [SourceFile]) -> Result<(), text>:
+        if self.frozen:
+            return Err("module surface builder is frozen")
+        var source_index = 0
+        while source_index < sources.len():
+            val source: SourceFile = sources[source_index]
+            # Source-map entries cross the parser/driver ownership boundary.  A
+            # native nil must be reported with its stable position, never consumed
+            # by the first `source.module_name` field access below.
+            if source == nil:
+                return Err("invalid source entry at index: {source_index}")
+            if not modules.contains_key(source.module_name):
+                return Err("missing parsed module for source: {source.module_name}")
+            val module: ParserModule = modules[source.module_name]
+            # A parser-map entry is transport data at this boundary.  Never let an
+            # invalid entry become an anonymous native nil-receiver trap during a
+            # self-hosted build: preserve the source identity for the driver error.
+            if module == nil:
+                return Err("invalid parsed module for source: {source.module_name}")
+            # Membership and nil guards establish a concrete ParserModule value.
+            # Optional-pattern unwrapping here can reinterpret the record as i64.
+            val canonical_path = module_surface_canonical_path(source.path)
+            if self.has_canonical_path(canonical_path):
+                val surface = self.surfaces[self.index_by_path_lookup_index(canonical_path)]
+                if not module_surface_declaration_matches(surface, module):
+                    return Err("conflicting declaration metadata for physical source: {canonical_path}")
+                val alias_result = self.add_alias_canonical(source, canonical_path)
+                if alias_result.is_err():
+                    return Err(alias_result.unwrap_err())
+            else:
+                val add_result = self.add_parsed_canonical(
+                    module, source, source_index, canonical_path)
+                if add_result.is_err():
+                    return Err(add_result.unwrap_err())
+            source_index = source_index + 1
+        for alias in modules.keys():
+            if self.index_by_name.contains_key(alias):
+                continue
+            val module: ParserModule = modules[alias]
+            if module == nil:
+                return Err("invalid parsed module alias: {alias}")
+            # The alias dictionary likewise stores concrete ParserModule values.
+            # Parsed aliases retain the physical source path in ParserModule.name.
+            # Resolve that identity before declaration-shape matching: unrelated
+            # physical modules may expose the same API.
+            val parsed_path = module_surface_canonical_path(module.name)
+            val parsed_slot = self.index_by_path_lookup(parsed_path)
+            if parsed_slot >= 0:
+                val physical_index = self.index_by_path_values[parsed_slot]
+                val canonical_result = self.add_indexed_canonical_identity(
+                    alias, physical_index,
+                    self.surfaces[physical_index].canonical_name)
+                if canonical_result.is_err():
+                    return Err(canonical_result.unwrap_err())
+                continue
+            # parse_full_frontend stores the module NAME in ParserModule.name, so
+            # the path lookup above misses for a second spelling of one parsed
+            # module (`std.X` aliasing `lib.X`). When that name is already a
+            # registered source surface with the same declarations, the alias is
+            # that surface; shape matching alone is ambiguous once another
+            # physical module exposes the same API.
+            if module.name != alias and self.index_by_name.contains_key(module.name):
+                val named_index = self.index_by_name[module.name]
+                if named_index >= 0 and named_index < self.surfaces.len() and module_surface_declaration_matches(self.surfaces[named_index], module):
+                    val named_result = self.add_indexed_canonical_identity(
+                        alias, named_index,
+                        self.surfaces[named_index].canonical_name)
+                    if named_result.is_err():
+                        return Err(named_result.unwrap_err())
+                    continue
+            var matching_index: i64 = -1
+            var surface_index = 0
+            while surface_index < self.surfaces.len():
+                if module_surface_declaration_matches(self.surfaces[surface_index], module):
+                    if matching_index >= 0:
+                        return Err("ambiguous parsed module alias: {alias}")
+                    matching_index = surface_index
+                surface_index = surface_index + 1
+            if matching_index < 0:
+                return Err("parsed module has no source surface: {alias}")
+            val alias_result = self.add_indexed_canonical_identity(
+                alias, matching_index,
+                self.surfaces[matching_index].canonical_name)
+            if alias_result.is_err():
+                return Err(alias_result.unwrap_err())
+        Ok(())
+
+
+    # Native bootstrap must keep the registry owner in the caller. Returning a
+    # class through Result can preserve the Ok tag while losing its payload.
+    # Populate and freeze the caller-created owner, and return scalar status.
+    me finish_into(registry: ModuleSurfacesByName) -> text:
+        if self.frozen:
+            return "module surface builder is frozen"
+        if registry == nil:
+            return "module surface destination is missing"
+        val validation = module_surfaces_validate_index_alignment(
+            self.surfaces, self.index_by_name,
+            self.ordered_names, self.ordered_indices)
+        if validation.is_err():
+            return validation.unwrap_err()
+        if library_mode_policy_v1(self.library_mode).is_err(): return "LIBRARY_MODE_INVALID: surface builder"
+        registry.library_mode = self.library_mode
+        registry.surfaces = self.surfaces
+        registry.index_by_name = self.index_by_name
+        registry.ordered_names = self.ordered_names
+        registry.ordered_indices = self.ordered_indices
+        val freeze_result = module_surfaces_freeze(registry, true)
+        if freeze_result.is_err():
+            return freeze_result.unwrap_err()
+        self.frozen = true
+        ""
+
+pub(package) fn module_surfaces_by_name_from_parts(
+    surfaces: [ModuleSurface],
+    index_by_name: Dict<text, i64>,
+    ordered_names: [text],
+    ordered_indices: [i64], library_mode: text = "",
+    reclaim_superseded: bool = false
+) -> Result<ModuleSurfacesByName, text>:
+    val validation = module_surfaces_validate_index_alignment(
+        surfaces, index_by_name, ordered_names, ordered_indices)
+    if validation.is_err():
+        return Err(validation.unwrap_err())
+    if library_mode_policy_v1(library_mode).is_err(): return Err("LIBRARY_MODE_INVALID: surface registry")
+    var registry = ModuleSurfacesByName(library_mode: library_mode,
+        surfaces: surfaces,
+        index_by_name: index_by_name,
+        ordered_names: ordered_names,
+        ordered_indices: ordered_indices,
+        generation: 0,
+        frozen: false)
+    val freeze_result = module_surfaces_freeze(registry, reclaim_superseded)
+    if freeze_result.is_err():
+        return Err(freeze_result.unwrap_err())
+    # module_surfaces_freeze mutates this class owner in place. Do not unwrap
+    # and rewrap its class-valued Result payload: the staged native ABI can
+    # preserve Ok while losing that nested payload to nil. The original owner
+    # remains authoritative and now contains the frozen fields.
+    Ok(registry)
+
+pub(package) fn module_surfaces_add_name(index_by_name: Dict<text, i64>, name: text, surface_index: i64) -> Result<Dict<text, i64>, text>:
+    # contains_key + index read, never `.get()`: a native `Dict.get()` HIT
+    # returns a still-boxed i64 (7 reads back as 56).
+    # See doc/07_guide/language/dict_native_pitfalls.md
+    if index_by_name.contains_key(name) and index_by_name[name] != surface_index:
+        return Err("module surface name conflict: {name}")
+    index_by_name[name] = surface_index
+    Ok(index_by_name)
+
+pub fn module_surfaces_from_modules(modules: Dict<text, ParserModule>, sources: [SourceFile], library_mode: text = "") -> Result<ModuleSurfacesByName, text>:
+    if modules == nil:
+        return Err("missing parsed module dictionary")
+    var builder = ModuleSurfaceBuilder.new(library_mode)
+    if builder == nil:
+        return Err("unable to allocate module surface builder")
+    val parsed_result = builder.add_parsed_modules(modules, sources)
+    if parsed_result.is_err():
+        return Err(parsed_result.unwrap_err())
+    builder.finish()
+
+pub fn module_surface_promote(surface: ModuleSurface) -> bool:
+    # A class/raw carrier may already outlive the current scope and therefore
+    # cannot be relied on as the traversal root for children allocated in this
+    # per-file scope. Promote the retained scalar/array owners explicitly.
+    # Dict<text, aggregate> is construction-only; retained declaration payload
+    # arrays are the required follow-up owner before Stage 3 can be admitted.
+    val origin_index = surface.export_origin_index
+    var roots: [ModuleSurfaceRoot] = []
+    roots.push(ModuleSurfaceRoot.Imports(surface.imports))
+    roots.push(ModuleSurfaceRoot.Exports(surface.exports))
+    roots.push(ModuleSurfaceRoot.Texts(surface.composite_names))
+    roots.push(ModuleSurfaceRoot.Texts(surface.enum_names))
+    roots.push(ModuleSurfaceRoot.Texts(surface.trait_names))
+    roots.push(ModuleSurfaceRoot.Texts(surface.callable_names))
+    roots.push(ModuleSurfaceRoot.Texts(surface.type_alias_names))
+    roots.push(ModuleSurfaceRoot.Texts(surface.constant_names))
+    roots.push(ModuleSurfaceRoot.Ints(surface.import_item_offsets))
+    roots.push(ModuleSurfaceRoot.Texts(surface.import_item_names))
+    roots.push(ModuleSurfaceRoot.Texts(surface.import_item_aliases))
+    roots.push(ModuleSurfaceRoot.Bools(surface.import_item_has_alias))
+    roots.push(ModuleSurfaceRoot.Callables(surface.callable_values))
+    roots.push(ModuleSurfaceRoot.Composites(surface.composite_values))
+    roots.push(ModuleSurfaceRoot.Enums(surface.enum_values))
+    roots.push(ModuleSurfaceRoot.Traits(surface.trait_values))
+    roots.push(ModuleSurfaceRoot.TypeAliases(surface.type_alias_values))
+    roots.push(ModuleSurfaceRoot.Constants(surface.constant_values))
+    roots.push(ModuleSurfaceRoot.Impls(surface.impls))
+    roots.push(ModuleSurfaceRoot.Texts(origin_index.names))
+    roots.push(ModuleSurfaceRoot.Texts(origin_index.owner_modules))
+    roots.push(ModuleSurfaceRoot.Texts(origin_index.source_names))
+    roots.push(ModuleSurfaceRoot.Texts(origin_index.resolution_kinds))
+    roots.push(ModuleSurfaceRoot.Surface(surface))
+    # The manifest shells move into `roots` (freed with it); their own outer
+    # array is freed here.
+    val manifest = module_surface_manifest_roots_v1(surface.visibility_manifest_evidence_v1)
+    var manifest_index = 0
+    while manifest_index < manifest.len():
+        roots.push(manifest[manifest_index])
+        manifest_index = manifest_index + 1
+    rt_array_free(manifest)
+    module_surface_promote_roots(roots)
+
+fn module_surface_promote_fields(surface: ModuleSurface) -> bool:
+    """Promote every retained surface field. No per-field verdict is decidable.
+
+    From `6a49e75efe0`: the 24-way `promote(a) or promote(b) or ...` chain this
+    replaces could only answer a bare `false`, so the driver raised `Module
+    surface registry graph promotion failed after phase 2` naming neither the
+    surface nor the field. That opacity cost two full bootstrap cycles on the
+    macOS lane, and a 24-operand boolean chain is also a form the Rust-seed
+    aarch64 backend has mis-lowered in this file's neighbours. A flat sequence
+    of statements keeps both improvements.
+
+    From `db127a8e8c4`: a field that is ALREADY persistent returns false from
+    the FIRST promote, and that is NOT an error. True, and the fix that commit
+    shipped for it was not: it required a SECOND promote to answer false, on
+    the premise that a repeat promote reports true only for a value still owned
+    by the dying scope. `460aa9781cc` had already MEASURED that premise false
+    with gdb nine hours earlier and deleted the same post-condition from
+    `module_surface_promote_freeze_names`; `db127a8e8c4` reinstated it there and
+    newly applied it to all 24 fields here, self-described as "NOT YET VERIFIED
+    end to end", and left `460aa9781cc`'s regression spec unrun (it has been RED
+    at 2 of 3 examples since).
+
+    The premise holds for a transient heap STRING only, whose
+    `RT_CORE_STRING_FLAG_TRANSIENT` the C runtime clears on promote
+    (runtime_native.c:2474) so that `rt_core_transient_classify`
+    (runtime_native.c:2362) then answers "untracked" and the repeat promote
+    answers false. Every field here is an ARRAY: promote only zeroes its
+    `transient_scope_id` (runtime_native.c:2493), classify consults neither that
+    nor the raw-lookup owned bit, and so a repeat promote of a registered array
+    answers TRUE forever. The post-condition was therefore red by construction
+    on the very first field of the very first surface — measured on macOS run
+    34 as `field composite_names of surface[0]`.
+
+    Individual already-retained fields still do not supply a failure signal.
+    The batched fields carrier, however, is freshly allocated in this scope.
+    Its promotion result is meaningful and must reach the caller: the later
+    registry carrier can prune old parents and cannot prove these new children
+    survived. The driver also checks retained alignment after scope teardown.
+
+    Linux S3-1 (2026-09-14, doc/08_tracking/bug/
+    stage3_phase2_surface_stall_after_huffman_46gb_2026-09-14.md): on the real
+    832-surface `bootstrap_main.spl` closure the Stage-2 native candidate hung
+    for 45+ minutes at ~46 GB RSS, one core pegged. Two live `gdb -batch -ex
+    run -ex bt` captures both stopped inside `rt_transient_heap_promote` ->
+    `TRANSIENT_HEAP_SCOPE.with(..)` -> `Vec<RuntimeValue>::retain(..)`
+    (src/compiler_rust/runtime/src/value/collections.rs:2078):
+    `TransientHeapScope.objects` is a `Vec` of every transient allocation
+    tracked since the scope began, and EVERY promote call does a full O(N)
+    linear scan+filter over it. That per-call cost lives in the Rust runtime
+    and cannot be fixed from here. What this file DOES control is the call
+    COUNT: 24 individual promote calls per surface, each paying that O(N)
+    scan, is 24x more expensive than it needs to be. `module_surface_promote`
+    (a few lines above) already proves the batched shape is safe for exactly
+    this promote function: collect many roots into ONE `[ModuleSurfaceRoot]` array and
+    promote it once — the reachability walk inside `rt_transient_heap_promote`
+    already recurses into an array's elements via `transient_heap_children`,
+    so a single call over an array of all 24 fields promotes the same set of
+    values a single call would from any one of them. This cuts calls/surface
+    from 24 to 1 (23,296 -> 832 across the real closure, once
+    `module_surface_promote_freeze_names` below does the same). Pinned by
+    `test/01_unit/compiler/hir/module_surface_promote_field_batching_spec.spl`.
+
+    2026-12-08 (fix A, parse_phase_rss_growth_2026-12-07.md): the carrier is
+    promote-only scaffolding built while the registry freeze scope is paused,
+    so a live build session adopted every shell, literal list and outer array
+    and kept them past the freeze, pinning the pages the scope freed. They are
+    freed right after the one batched promote
+    (`module_surface_root_carrier_free_boxes`, then the outer array); the
+    promote call and its verdict are unchanged.
+    """
+    # Manifest roots first (carrier order unchanged), then every field.
+    var fields = module_surface_manifest_roots_v1(surface.visibility_manifest_evidence_v1)
+    fields.push(ModuleSurfaceRoot.Texts(surface.composite_names))
+    fields.push(ModuleSurfaceRoot.Texts(surface.enum_names))
+    fields.push(ModuleSurfaceRoot.Texts(surface.trait_names))
+    fields.push(ModuleSurfaceRoot.Texts(surface.callable_names))
+    fields.push(ModuleSurfaceRoot.Texts(surface.type_alias_names))
+    fields.push(ModuleSurfaceRoot.Texts(surface.constant_names))
+    fields.push(ModuleSurfaceRoot.Composites(surface.composite_values))
+    fields.push(ModuleSurfaceRoot.Enums(surface.enum_values))
+    fields.push(ModuleSurfaceRoot.Traits(surface.trait_values))
+    fields.push(ModuleSurfaceRoot.Callables(surface.callable_values))
+    fields.push(ModuleSurfaceRoot.TypeAliases(surface.type_alias_values))
+    fields.push(ModuleSurfaceRoot.Constants(surface.constant_values))
+    fields.push(ModuleSurfaceRoot.Ints(surface.import_target_indices))
+    fields.push(ModuleSurfaceRoot.Texts(surface.import_target_names))
+    fields.push(ModuleSurfaceRoot.Traces(surface.import_resolution_traces))
+    fields.push(ModuleSurfaceRoot.Ints(surface.import_item_offsets))
+    fields.push(ModuleSurfaceRoot.Texts(surface.import_item_names))
+    fields.push(ModuleSurfaceRoot.Texts(surface.import_item_aliases))
+    fields.push(ModuleSurfaceRoot.Bools(surface.import_item_has_alias))
+    fields.push(ModuleSurfaceRoot.Texts(surface.export_route_sources))
+    fields.push(ModuleSurfaceRoot.Texts(surface.export_route_locals))
+    fields.push(ModuleSurfaceRoot.Ints(surface.export_route_target_indices))
+    fields.push(ModuleSurfaceRoot.Texts(surface.export_route_target_names))
+    fields.push(ModuleSurfaceRoot.Bools(surface.export_route_is_glob))
+    fields.push(ModuleSurfaceRoot.Ints(surface.export_route_rows_v1))
+    fields.push(ModuleSurfaceRoot.Ints(surface.export_route_items_v1))
+    # Freeze creates the selected projection and may extend old authority
+    # arrays. An already retained raw surface/class is not a traversal root
+    # for these new children; retain both carriers and their child owners.
+    val origins = surface.export_origin_index
+    fields.push(ModuleSurfaceRoot.ExportOrigins(origins))
+    fields.push(ModuleSurfaceRoot.ExportOriginMap(origins.origins))
+    fields.push(ModuleSurfaceRoot.TextIndex(origins.index_by_name))
+    fields.push(ModuleSurfaceRoot.Texts(origins.names))
+    fields.push(ModuleSurfaceRoot.Texts(origins.owner_modules))
+    fields.push(ModuleSurfaceRoot.Texts(origins.source_names))
+    fields.push(ModuleSurfaceRoot.Texts(origins.resolution_kinds))
+    val authority = surface.declaration_authority_index
+    fields.push(ModuleSurfaceRoot.DeclarationAuthority(authority))
+    fields.push(ModuleSurfaceRoot.TextIndex(authority.index_by_name))
+    fields.push(ModuleSurfaceRoot.TextIndex(authority.index_by_binding))
+    fields.push(ModuleSurfaceRoot.Texts(authority.names))
+    fields.push(ModuleSurfaceRoot.Texts(authority.declaring_modules))
+    fields.push(ModuleSurfaceRoot.Texts(authority.source_names))
+    fields.push(ModuleSurfaceRoot.Visibilities(authority.visibilities))
+    fields.push(ModuleSurfaceRoot.Texts(authority.source_modifiers))
+    fields.push(ModuleSurfaceRoot.Texts(authority.source_paths))
+    fields.push(ModuleSurfaceRoot.Texts(authority.projection_keys))
+    val promoted = rt_transient_heap_promote(fields)
+    val _freed = module_surface_root_carrier_free_boxes(fields)
+    rt_array_free(fields)
+    promoted
+
+fn module_surface_promote_scope_sentinel() -> bool:
+    """Promote a freshly built carrier to tell a scope/linkage fault from a field fault.
+
+    `rt_transient_heap_promote` answers false unconditionally when the transient
+    array scope is not both ACTIVE and PAUSED (runtime_native.c:2430) — the same
+    `false` a genuinely unpromotable field produces. A fresh `[ModuleSurfaceRoot]` is the same
+    shape as the `roots` carrier the tail already promotes, so a false here means
+    the scope state (or a split runtime copy under `--mode=dynload`) is at fault
+    and no field name would be meaningful. Reported, never fatal on its own.
+    """
+    var probe: [i64] = []
+    probe.push(0)
+    val ok = rt_transient_heap_promote(probe)
+    rt_array_free(probe)
+    ok
+
+pub fn module_surfaces_promote_reason(registry: ModuleSurfacesByName) -> text:
+    """Promote the registry graph; return "" on success, else a named reason.
+
+    Fail-closed: the one route that can answer a meaningful `false` — the
+    registry root carrier, a freshly built `[ModuleSurfaceRoot]` — returns a non-empty text
+    naming it plus the scope sentinel, rather than the bare `false` the driver
+    used to surface as an unattributed phase-2 failure.
+
+    There is deliberately NO per-surface or per-field route. Promoting a
+    retained field cannot yield a verdict at all (see
+    `module_surface_promote_fields`), so a field-level reason could only ever be
+    false. The real post-condition on the retained names runs after this, in the
+    driver: `module_surfaces_retained_alignment_error`, called once
+    `_sffi_transient_array_scope_end()` has ended the scope.
+
+    Each surface raw object was already promoted in its per-file scope. Freeze
+    attaches these route arrays later, in the registry scope; a graph walk
+    cannot traverse an old raw allocation that is no longer registered in the
+    current transient scope. Promote the new children explicitly while their
+    owning scope is paused, then retain the registry carriers.
+    """
+    val sentinel = module_surface_promote_scope_sentinel()
+    val _share_opened = module_surface_promote_share_begin()
+    var roots: [ModuleSurfaceRoot] = []
+    var surface_index = 0
+    while surface_index < registry.surfaces.len():
+        val surface = registry.surfaces[surface_index]
+        if not module_surface_promote_fields(surface):
+            val _share_closed_err = module_surface_promote_share_end()
+            return "surface field root carrier failed: index={surface_index}"
+        module_surface_promote_freeze_names(surface)
+        surface_index = surface_index + 1
+    if registry.library_mode != "": roots.push(ModuleSurfaceRoot.FreshTexts([registry.library_mode]))
+    val selected = registry.selected_exports_v1
+    roots.push(ModuleSurfaceRoot.SelectedExports(selected))
+    roots.push(ModuleSurfaceRoot.Ints(selected.source_surfaces))
+    roots.push(ModuleSurfaceRoot.Ints(selected.roles))
+    roots.push(ModuleSurfaceRoot.Texts(selected.categories))
+    roots.push(ModuleSurfaceRoot.Texts(selected.names))
+    roots.push(ModuleSurfaceRoot.Ints(selected.states))
+    roots.push(ModuleSurfaceRoot.Ints(selected.terminal_surfaces))
+    roots.push(ModuleSurfaceRoot.Texts(selected.terminal_names))
+    roots.push(ModuleSurfaceRoot.Texts(selected.terminal_projections))
+    roots.push(ModuleSurfaceRoot.Ints(selected.tiers))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_starts))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_counts))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_sources))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_kinds))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_targets))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_import_rows))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_import_items))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_export_rows))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_export_items))
+    roots.push(ModuleSurfaceRoot.Ints(selected.hop_export_routes))
+    roots.push(ModuleSurfaceRoot.Texts(selected.lookup_keys))
+    roots.push(ModuleSurfaceRoot.Ints(selected.lookup_rows))
+    roots.push(ModuleSurfaceRoot.Texts(selected.surface_digests))
+    roots.push(ModuleSurfaceRoot.FreshTexts([selected.route_generation, selected.snapshot_digest, registry.configured_route_generation_v1]))
+    roots.push(ModuleSurfaceRoot.Registry(registry))
+    val roots_ok = module_surface_promote_roots(roots)
+    val _share_closed = module_surface_promote_share_end()
+    if not roots_ok:
+        return "registry root carrier (scope sentinel promote={sentinel}, surfaces={registry.surfaces.len()} names={registry.ordered_names.len()} indices={registry.ordered_indices.len()} dict={registry.index_by_name.len()})"
+    ""
+
+pub fn module_surfaces_promote(registry: ModuleSurfacesByName) -> bool:
+    """Bool-shaped compatibility wrapper over `module_surfaces_promote_reason`."""
+    module_surfaces_promote_reason(registry) == ""
+
+fn module_surface_promote_freeze_names(surface: ModuleSurface):
+    """Promote the four scalar texts `module_surfaces_freeze` re-assigns.
+
+    `module_surfaces_freeze` (module_surface_registry_index.spl) overwrites
+    `logical_name`, `canonical_name`, `package_name` and
+    `preferred_registry_name` with FRESHLY allocated strings, and it runs inside
+    the registry retention scope. The surface's own raw allocation belongs to an
+    older, already-ended per-file scope, so the graph walk inside
+    `rt_transient_heap_promote` applied to `registry` never reaches those strings: ending the
+    scope free()s them and every later reader holds a dangling handle. That is
+    the Stage-3 `phase3:hir:validate:value_struct_layouts` SIGSEGV — the freed
+    `logical_name` is what `validation_module_keys` carries, so the validator
+    built nil/garbage node keys and dereferenced a nil `HirStruct`. See
+    doc/08_tracking/bug/stage3_module_surface_freeze_names_freed_value_struct_layouts_segv_2026-09-06.md
+
+    A field that is ALREADY persistent returns false from the first promote and
+    that is not an error: `canonical_name` aliases `logical_name`, and an empty
+    `preferred_registry_name` is a shared literal.
+
+    This used to end in a post-condition asserting that a SECOND promote of each
+    name answers false, on the premise that a repeat promote reports true only
+    for a value still owned by the dying scope. `460aa9781cc` measured that
+    premise false with gdb on the Stage-2 candidate and removed it;
+    `db127a8e8c4` reinstated it unverified and the macOS lane went red again.
+    It holds only for a plain transient heap STRING, whose
+    `RT_CORE_STRING_FLAG_TRANSIENT` the C runtime clears on promote
+    (runtime_native.c:2474); a raw allocation keeps its lookup-table entry and
+    only loses `RT_CORE_TRANSIENT_RAW_OWNED_BIT` (runtime_native.c:2488), an
+    array/dict/enum/closure only has its `transient_scope_id` zeroed
+    (runtime_native.c:2493), and `rt_core_transient_classify`
+    (runtime_native.c:2362) consults neither — so the repeat promote keeps
+    answering true. Under `SIMPLE_NATIVE_ARENA_DECLS=1` these four names are not
+    plain transient heap strings, so the guard fired on every run.
+
+    The four promotes are the work and stay. The real post-condition runs
+    elsewhere and at the only moment it means anything: the driver calls
+    `module_surfaces_retained_alignment_error` AFTER
+    `_sffi_transient_array_scope_end()`, and that check reads these names back
+    from the dead scope (module_surface_registry_index.spl:321).
+
+    Linux S3-1 (2026-09-14, BOOT-18): briefly batched into one
+    `rt_transient_heap_promote` call over a constructed `[ModuleSurfaceRoot]` array, the same
+    shape as `module_surface_promote_fields` above (each call pays an O(N)
+    native scan over the whole transient-scope tracking vector — see
+    doc/08_tracking/bug/stage3_phase2_surface_stall_after_huffman_46gb_2026-09-14.md
+    — so 4 calls/surface instead of 1 is 4x more of that cost than needed).
+
+    Reverted (BOOT-19, 2026-09-14): `scripts/check/check-transient-scope-text-field-promotion.shs`
+    is a static push-gate ratchet against the exact SIGSEGV above
+    (doc/08_tracking/bug/stage3_module_surface_freeze_names_freed_value_struct_layouts_segv_2026-09-06.md)
+    and it greps the committed source for four literal
+    `rt_transient_heap_promote` calls, one per `surface.<field>`; it has no
+    allowlist/baseline and is deliberately not semantic, so the batched
+    `names.push(...)` shape reads as "not promoted" even though every field is
+    still reachable through the array. The batching precedent
+    (`module_surface_promote`/`module_surface_promote_fields`) is proven safe
+    only for arrays of ARRAYS — `transient_heap_children` recursing into a
+    scalar `text` element inside a scope-promote array was never exercised by
+    either BOOT-18 Stage-3 run (both stopped earlier, at the unrelated S3-2 HIR
+    import-surface defect, before reaching this phase's real 832-surface
+    scale). The four calls below are direct again, keeping the gate's proven
+    literal safety net; the load-bearing 24->1 cut in
+    `module_surface_promote_fields` above is untouched. This is 4 calls/surface
+    here (3,328 total) instead of 1 (832 total) — still 5.6x below the 28
+    calls/surface (23,296 total) this file carried before S3-1.
+    """
+    val _logical = rt_transient_heap_promote(surface.logical_name)
+    val _canonical = rt_transient_heap_promote(surface.canonical_name)
+    val _package = rt_transient_heap_promote(surface.package_name)
+    val _preferred = rt_transient_heap_promote(surface.preferred_registry_name)
+
+pub fn module_surfaces_retained_alignment(registry: ModuleSurfacesByName) -> bool:
+    module_surfaces_frozen_alignment(registry)
+
+pub fn module_surfaces_retained_alignment_error(registry: ModuleSurfacesByName) -> text:
+    module_surfaces_frozen_alignment_error(registry)

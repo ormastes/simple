@@ -1,0 +1,47 @@
+"""Check the shared Selection-to-Tile operand and terminal result layouts."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.selection_tile_ir.{processing_selection_tile_cpu_copy}
+use std.common.processing.selection_tile_word_abi.*
+
+fn main() -> i64:
+    val scan = processing_ir_db_filter_u32([5u32, 99u32, 7u32], 5u32, 7u32)
+    val left = [0xbc00u16, 0x7e55u16, 0x4000u16]
+    val right = [0x4200u16, 0x4400u16]
+    val packet = processing_selection_tile_pack_operands(scan, left, right).unwrap()
+    val layout = packet.layout
+    # The first right operand shares a physical word with the last left one.
+    if packet.words != [0x7e55bc00u32, 0x42004000u32, 0x4400u32]: return 1
+    if layout.source_rows != 3 or layout.output_cols != 2 or layout.operand_words != 3 or layout.output_words != 6:
+        return 2
+    val result = processing_selection_tile_decode_output(layout, 2u32, [0u32, 2u32],
+        [0xc0400000u32, 0xc0800000u32, 0x40c00000u32, 0x41000000u32]).unwrap()
+    if result.row_ids != [0, 2] or result.cols != 2 or result.values.len() != 4: return 3
+    if f32_to_bits(result.values[0]) != 0xc0400000u32 or f32_to_bits(result.values[3]) != 0x41000000u32:
+        return 4
+    if not processing_selection_tile_decode_output(layout, 2u32, [2u32, 0u32], [0u32, 0u32, 0u32, 0u32]).is_err():
+        return 5
+    if not processing_selection_tile_decode_output(layout, 1u32, [3u32], [0u32, 0u32]).is_err(): return 6
+    if not processing_selection_tile_decode_output(layout, 2u32, [0u32, 2u32], [0u32]).is_err(): return 7
+    if not processing_selection_tile_pack_operands(scan, [0u16], right).is_err(): return 8
+    val inverted = processing_ir_db_filter_u32([0u32], 2u32, 1u32)
+    if not processing_selection_tile_pack_operands(inverted, [0u16], right).is_err(): return 9
+    val no_rows = processing_selection_tile_decode_output(layout, 0u32, [], []).unwrap()
+    if no_rows.row_ids.len() != 0 or no_rows.values.len() != 0 or no_rows.cols != 2: return 10
+    val poisoned = [PROCESSING_SELECTION_TILE_POISON_WORD, 0u32]
+    if not processing_selection_tile_decode_output(layout, 1u32, [0u32], poisoned).is_err(): return 11
+    val nan_result = processing_selection_tile_decode_output(layout, 1u32, [0u32], [0x7fc00000u32, 0u32]).unwrap()
+    if f32_to_bits(nan_result.values[0]) != 0x7fc00000u32: return 12
+    val copied = processing_selection_tile_cpu_copy(scan, left, right, false).unwrap()
+    if copied.row_ids != result.row_ids or copied.cols != result.cols or copied.values.len() != result.values.len():
+        return 13
+    for lane in 0..result.values.len():
+        if f32_to_bits(copied.values[lane]) != f32_to_bits(result.values[lane]): return 14
+    val relu = processing_selection_tile_cpu_copy(scan, left, right, true).unwrap()
+    if f32_to_bits(relu.values[0]) != 0u32 or f32_to_bits(relu.values[2]) != 0x40c00000u32: return 15
+    val zero_cols = processing_selection_tile_cpu_copy(scan, left, [], false).unwrap()
+    if zero_cols.row_ids != [0, 2] or zero_cols.cols != 0 or zero_cols.values.len() != 0: return 16
+    val empty = processing_selection_tile_cpu_copy(processing_ir_db_filter_u32([], 5u32, 7u32), [], right, false).unwrap()
+    if empty.row_ids.len() != 0 or empty.cols != 2 or empty.values.len() != 0: return 17
+    0

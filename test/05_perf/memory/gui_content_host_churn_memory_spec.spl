@@ -1,0 +1,236 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/os/compositor/host_compositor_core.spl 5%
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 10%
+# @tag: perf, gui, compositor, wm, engine2d, vulkan, gpu_offload, rss
+"""Hosted compositor host memory stays flat over a churn of GUI frames.
+
+Two growth bugs on the hosted compositor's Draw IR lane with a Vulkan
+executor and one GUI content window (592x464 content):
+
+- (A) every frame kept about one content frame of array capacity, on the
+  pixel hop (`render_selected`) and on the device hop
+  (`render_device_resident`) alike;
+- (B) every re-creation of the window's retained engine (a resize) kept
+  about 59 MB of array capacity
+  (doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md).
+
+This spec drives the product path, `HostCompositor.render_frame_engine2d`,
+alternates the window's tree every frame so every frame re-renders, and
+measures array capacity over the whole loop after a warm-up (not only the
+render calls), so a buffer kept anywhere in the frame counts. It requires
+
+- (A) on both hops: growth per frame below a quarter content frame;
+- (B) on the device hop, with the window 16 px narrower for one frame in
+  every ten (two engine re-creations per ten frames): growth per
+  re-creation, over the same churn without resize, below a quarter
+  content frame;
+- 0 px: after the churn, the window's content rect equals a one-shot
+  software render of the same tree.
+
+The interpreter owns arrays by value, so the spec requires the JIT.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/memory/gui_content_host_churn_memory_spec.spl`
+`HCM_FRAMES=<n>` lengthens each churn.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read, env_get}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent, UITree}
+use common.window_protocol.geometry.{Size}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_compositor_entry.{HostCompositor}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW, COMP_RESIZE}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.ui.gui_content_renderer.{gui_session_content_frame_on_backend}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+
+extern fn rt_is_jit_runtime() -> bool
+extern fn rt_time_now_unix_micros() -> i64
+
+val DESK_W: i32 = 1280
+val DESK_H: i32 = 800
+val WIN_X: i32 = 660
+val WIN_Y: i32 = 40
+val WIN_W: i32 = 600
+val WIN_H: i32 = 500
+# Window 600x500 -> content 592x464 (8 px frame, 36 px title + border).
+val CONTENT_W: i32 = 592
+val CONTENT_H: i32 = 464
+val WARM: i64 = 12
+val FRAMES: i64 = 40
+# A quarter of one 592x464 content frame as array capacity (2,146 KB).
+val FLAT_KB: i64 = 536
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn scene_tree(checked: bool) -> UITree:
+    build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", checked),
+    ]))
+
+fn oracle_pixels(checked: bool) -> [u32]:
+    var session = UISession.new(scene_tree(checked))
+    session.dispatch(UIEvent.Resize(CONTENT_W, CONTENT_H))
+    gui_session_content_frame_on_backend(
+        session, "1", "", 0, 0, CONTENT_W, CONTENT_H, 1, 1, [], "software").frame.pixels
+
+fn content_mismatches(desktop: [u32], oracle: [u32]) -> i64:
+    if desktop.len() != (DESK_W * DESK_H).to_i64() or oracle.len() != (CONTENT_W * CONTENT_H).to_i64():
+        return -1
+    var bad: i64 = 0
+    var row_i: i32 = 0
+    while row_i < CONTENT_H:
+        var col: i32 = 0
+        while col < CONTENT_W:
+            if desktop[(WIN_Y + 32 + row_i) * DESK_W + WIN_X + 4 + col] != oracle[row_i * CONTENT_W + col]:
+                bad = bad + 1
+            col = col + 1
+        row_i = row_i + 1
+    bad
+
+fn desktop_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() != (DESK_W * DESK_H).to_i64():
+        return -1
+    var bad: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
+
+# One frame of the same tree on a fresh host, resized once to the size the
+# churn ends on: no engine re-creation, no churn.
+fn control_desktop(checked: bool) -> [u32]:
+    var host = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+    host.apply_bridge_request(
+        1, 10, COMP_CREATE_WINDOW.to_i64(), 0, "GUI", WIN_X, WIN_Y, WIN_W, WIN_H,
+        "", 99, "wm.gui")
+    # The same resize request the churn ends on, so the geometry matches.
+    host.apply_bridge_request(
+        2, 10, COMP_RESIZE.to_i64(), 1, "", 0, 0, WIN_W, WIN_H, "", 99, "wm.gui")
+    expect(host.attach_window_gui_tree(1, scene_tree(checked))).to_equal(true)
+    var exec = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+    host.dirty.add_full_screen(DESK_W, DESK_H)
+    expect(host.render_frame_engine2d(exec)).to_equal(true)
+    val px = host.pure_simple_pixel_buffer().clone()
+    host.release_gui_content_engines()
+    exec.shutdown()
+    px
+
+fn churn_frames() -> i64:
+    val raw = env_get("HCM_FRAMES")
+    if raw != "":
+        return raw.to_int() ?? FRAMES
+    FRAMES
+
+fn vulkan_ready() -> bool:
+    val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+    expect(is_jit).to_equal(true)
+    if not backend_probe_initialized(Engine2D.probe_backend_viable("vulkan")):
+        print "[host-churn] vulkan: not exercised (probe not initialized)"
+        return false
+    true
+
+# [capacity KB per frame over the whole loop, RSS KB per frame, capacity KB
+#  per frame over the render calls, refused frames, engines created in the
+#  measured window, mismatched content px after the churn, us per frame]
+fn churn(hop_off: bool, resize: bool, frames: i64) -> [i64]:
+    val _theme = install_default_host_wm_theme()
+    val oracle = oracle_pixels(true)
+    var host = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+    host.apply_bridge_request(
+        1, 10, COMP_CREATE_WINDOW.to_i64(), 0, "GUI", WIN_X, WIN_Y, WIN_W, WIN_H,
+        "", 99, "wm.gui")
+    expect(host.attach_window_gui_tree(1, scene_tree(true))).to_equal(true)
+    if hop_off:
+        host.gui_content_device_hop_off = "spec-control"
+    var exec = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+    var refused: i64 = 0
+    var call_grown: i64 = 0
+    var loop_start: i64 = 0
+    var rss_start: i64 = 0
+    var engines_start: i64 = 0
+    var us_start: i64 = 0
+    var n: i64 = 0
+    val total = WARM + frames
+    while n < total:
+        if n == WARM:
+            loop_start = heap_array_capacity_bytes()
+            rss_start = _rss_kb()
+            engines_start = host.gui_content_engines.engines_created
+            us_start = rt_time_now_unix_micros()
+        if resize and n < total - 1:
+            # One narrower frame in every ten: two re-creations per ten.
+            val w = if (n % 10) == 9: WIN_W - 16 else: WIN_W
+            host.apply_bridge_request(
+                2 + n, 10, COMP_RESIZE.to_i64(), 1, "", 0, 0, w, WIN_H, "", 99, "wm.gui")
+        elif resize:
+            host.apply_bridge_request(
+                2 + n, 10, COMP_RESIZE.to_i64(), 1, "", 0, 0, WIN_W, WIN_H, "", 99, "wm.gui")
+        # The last frame renders the oracle's tree.
+        val on = (n % 2) == 1 or n == total - 1
+        expect(host.attach_window_gui_tree(1, scene_tree(on))).to_equal(true)
+        host.dirty.add_full_screen(DESK_W, DESK_H)
+        val before = heap_array_capacity_bytes()
+        if not host.render_frame_engine2d(exec):
+            refused = refused + 1
+        if n >= WARM:
+            call_grown = call_grown + (heap_array_capacity_bytes() - before)
+        n = n + 1
+    val us_per_frame = (rt_time_now_unix_micros() - us_start) / frames
+    val loop_kb = (heap_array_capacity_bytes() - loop_start) / 1024 / frames
+    val rss_kb = (_rss_kb() - rss_start) / frames
+    val call_kb = call_grown / 1024 / frames
+    val engines = host.gui_content_engines.engines_created - engines_start
+    val desktop = host.pure_simple_pixel_buffer()
+    val mismatches = if resize: desktop_mismatches(desktop, control_desktop(true)) else: content_mismatches(desktop, oracle)
+    val src = if host.gui_content_receipts.len() == 1: host.gui_content_receipts[0].readback_source else: "none"
+    print "[host-churn] hop={src} resize={resize} frames={frames} loop_capacity_kb_per_frame={loop_kb} call_capacity_kb_per_frame={call_kb} rss_kb_per_frame={rss_kb} us_per_frame={us_per_frame} engines_created={engines} refused={refused} mismatches={mismatches}"
+    host.release_gui_content_engines()
+    exec.shutdown()
+    reset_wm_chrome_theme()
+    [loop_kb, rss_kb, call_kb, refused, engines, mismatches, us_per_frame]
+
+
+describe "Hosted compositor GUI content host memory churn":
+    it "keeps array capacity flat per frame on the device and the pixel hop":
+        # @req REQ-2D-OFFLOAD-002
+        if vulkan_ready():
+            val frames = churn_frames()
+            step("Pixel hop first, then the device hop, on fresh hosts")
+            val pixel = churn(true, false, frames)
+            val device = churn(false, false, frames)
+            for got in [pixel, device]:
+                expect(got[3]).to_equal(0)
+                expect(got[5]).to_equal(0)
+                expect(got[0] < FLAT_KB).to_equal(true)
+
+    it "keeps array capacity flat per engine re-creation on resize":
+        # @req REQ-2D-OFFLOAD-002
+        if vulkan_ready():
+            val frames = churn_frames()
+            step("Device hop, the window 16 px narrower one frame in ten, against the same churn without resize")
+            val plain = churn(false, false, frames)
+            val got = churn(false, true, frames)
+            expect(got[3]).to_equal(0)
+            expect(got[5]).to_equal(0)
+            # Two re-creations per ten frames.
+            expect(got[4] >= frames / 5).to_equal(true)
+            if got[4] > 0:
+                # Growth the re-creations add over the same frames without them.
+                val per_engine_kb = (got[0] - plain[0]) * frames / got[4]
+                print "[host-churn] resize capacity_kb_per_recreation={per_engine_kb}"
+                expect(per_engine_kb < FLAT_KB).to_equal(true)

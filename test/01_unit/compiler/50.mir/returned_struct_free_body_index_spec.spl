@@ -1,0 +1,387 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# Per-function body index for the returned-struct release scan
+
+`compute_struct_return_releases_v1` used to answer each whole-body question about a candidate
+`Let` (does it escape, how many mentions, how many lends, pushes, scalar reads...) by walking
+`fn_.body` again through `hir_children_of`, once per question per `Let`
+(doc/08_tracking/bug/mir_shard_first_module_lowering_growth_2026-12-08.md: 999 MiB on one
+module). `RsfBodyIndexV1` lists the body once in preorder with subtree ends and per-node scalar
+facts. These examples check the index holds exactly the walk's nodes, and that every indexed
+question returns what the walk returns, for every local of every function in a fixture that has
+shadowing, nested blocks, loops, closures, casts, `unwrap()` and `x[i]` field chains, pushes,
+lends and returns through `if` / `match` arms. Questions with no walk left (`iterated`, wrapped
+reads, variant tests, unwrap chains) are checked by value.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+
+val INDEX_SOURCE = [
+    "struct Inner:",
+    "    v: i64",
+    "",
+    "struct Memo:",
+    "    length: i64",
+    "    inner: Inner",
+    "",
+    "class Cell:",
+    "    n: i64",
+    "",
+    "var STASH: [Memo] = []",
+    "",
+    "fn make(n: i64) -> Memo:",
+    "    Memo(length: n, inner: Inner(v: n))",
+    "",
+    "fn maybe(n: i64) -> Option<Memo>:",
+    "    if n < 0:",
+    "        return None",
+    "    Some(Memo(length: n, inner: Inner(v: n)))",
+    "",
+    "fn peek(m: Memo) -> i64:",
+    "    m.length",
+    "",
+    "fn peek_cell(c: Cell) -> i64:",
+    "    c.n",
+    "",
+    "fn g_mix(c: bool, k: i64) -> i64:",
+    "    val r = make(k)",
+    "    var acc = r.length",
+    "    if c:",
+    "        val r = make(2)",
+    "        acc = acc + r.inner.v",
+    "        return acc",
+    "    for e in [1, 2]:",
+    "        val q = make(e)",
+    "        acc = acc + q.length + peek(q)",
+    "    val f = \\x: x + r.length",
+    "    acc = acc + f(1)",
+    "    val t = r.length as i64",
+    "    match k:",
+    "        case 0: acc + t",
+    "        case _: acc",
+    "",
+    "fn g_arrays(n: i64) -> i64:",
+    "    var a: [i64] = []",
+    "    a.push(n)",
+    "    a.push(n + 1)",
+    "    var s = a.len()",
+    "    for x in a:",
+    "        s = s + x",
+    "    val ms = [make(1), make(2)]",
+    "    s = s + ms[0].length + ms[1].inner.v",
+    "    var b: [Memo] = []",
+    "    b.push(make(3))",
+    "    s = s + b[0].length",
+    "    val i0 = a[0]",
+    "    s + i0",
+    "",
+    "fn g_wrapped(n: i64) -> i64:",
+    "    val o = maybe(n)",
+    "    var s = 0",
+    "    if o.is_some():",
+    "        s = o.unwrap().length + o.unwrap().inner.v",
+    "    if o.is_none():",
+    "        s = s + 1",
+    "    val w = maybe(n + 1)",
+    "    val got = w.unwrap()",
+    "    s + got.length",
+    "",
+    "fn g_objects() -> i64:",
+    "    val c = Cell(n: 1)",
+    "    val d = Cell(n: 2)",
+    "    var total = peek_cell(c) + c.n",
+    "    total = total + d.n",
+    "    STASH.push(make(total))",
+    "    total",
+    "",
+    "fn g_arms(c: bool) -> Memo:",
+    "    val r = make(1)",
+    "    val p = Memo(length: 2, inner: Inner(v: 3))",
+    "    var u = make(4)",
+    "    u = make(5)",
+    "    if c:",
+    "        return r",
+    "    while u.length > 0:",
+    "        val z = make(u.length)",
+    "        u = make(z.length - 1)",
+    "    if p.length > 0: p else: u",
+    ""
+].join("\n")
+
+var _ML: MirLowering? = None
+var _HIR: HirModule? = None
+
+fn fixture() -> (MirLowering, HirModule):
+    if not _ML.?:
+        val src = INDEX_SOURCE
+        val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, Module> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("app.main", surfaces)
+        val hir = lowering.lower_module(ast)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var ml = MirLowering.new(hir.symbols)
+        ml.free_returned_structs = true
+        ml.prescan_module_struct_names(providers, "app.main")
+        ml.lower_module(hir)
+        _ML = Some(ml)
+        _HIR = Some(hir)
+    (_ML.unwrap(), _HIR.unwrap())
+
+fn module_function(name: text) -> HirFunction?:
+    val (_, hir) = fixture()
+    for f in hir.functions.values():
+        if f.name == name:
+            return Some(f)
+    None
+
+fn function_index(name: text) -> RsfBodyIndexV1:
+    val ix = rsf_body_index_new_v1()
+    if val f = module_function(name):
+        ix.ensure_v1(f.body)
+    ix
+
+fn walk_node_count(body: HirBlock) -> i64:
+    """Nodes a `hir_children_of` walk of `body` visits."""
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        for child in hir_children_of(node):
+            work = work.push(child)
+    work.len()
+
+fn index_shape_errors(ix: RsfBodyIndexV1) -> text:
+    """Empty when every subtree range is non-empty, in bounds and nested in its parent's."""
+    val n = ix.kind.len()
+    if ix.end.len() != n or ix.sym.len() != n or ix.aux.len() != n or ix.aux2.len() != n or ix.nodes.len() != n:
+        return "column lengths differ"
+    var i = 0
+    while i < n:
+        if ix.end[i] <= i or ix.end[i] > n:
+            return "node {i} has range end {ix.end[i]}"
+        var c = i + 1
+        while c < ix.end[i]:
+            if ix.end[c] > ix.end[i]:
+                return "child {c} of {i} ends outside its parent"
+            c = ix.end[c]
+        if c != ix.end[i]:
+            return "children of {i} do not tile its range"
+        i = i + 1
+    ""
+
+struct LetSite:
+    blk: HirBlock
+    index: i64
+    sid: i64
+
+fn let_sites_in_expr(expr: HirExpr, acc: [LetSite]) -> [LetSite]:
+    var out = acc
+    match expr.kind:
+        case HirExprKind.If(_, then_, else_):
+            out = let_sites_in_block(then_, out)
+            if val eb = else_:
+                out = let_sites_in_block(eb, out)
+        case HirExprKind.IfChain(arms, else_):
+            for arm in arms:
+                out = let_sites_in_block(arm.then_, out)
+            if val eb = else_:
+                out = let_sites_in_block(eb, out)
+        case HirExprKind.While(_, body, _) | HirExprKind.Loop(body, _):
+            out = let_sites_in_block(body, out)
+        case HirExprKind.For(_, _, body, _):
+            out = let_sites_in_block(body, out)
+        case HirExprKind.MatchCase(_, arms):
+            for arm in arms:
+                out = let_sites_in_block(arm.body, out)
+        case HirExprKind.Block(inner):
+            out = let_sites_in_block(inner, out)
+        case _: ()
+    out
+
+fn let_sites_in_block(blk: HirBlock, acc: [LetSite]) -> [LetSite]:
+    """Every `Let` statement in `blk` and the statement-position blocks under it, with its list position."""
+    var out = acc
+    var si = 0
+    while si < blk.stmts.len():
+        val stmt: HirStmt = blk.stmts[si]
+        match stmt.kind:
+            case HirStmtKind.Let(symbol, _, init):
+                out = out.push(LetSite(blk: blk, index: si, sid: symbol.id))
+                out = let_sites_in_expr(init, out)
+            case HirStmtKind.Expr(e):
+                out = let_sites_in_expr(e, out)
+            case HirStmtKind.Block(inner):
+                out = let_sites_in_block(inner, out)
+            case _: ()
+        si = si + 1
+    if blk.has:
+        out = let_sites_in_expr(blk.value, out)
+    out
+
+fn body_symbols(ix: RsfBodyIndexV1) -> [i64]:
+    """Distinct symbols bound or named in the body (lets, loop variables, params read)."""
+    var seen: Dict<i64, bool> = {}
+    var out: [i64] = []
+    var i = 0
+    while i < ix.kind.len():
+        val k = ix.kind[i]
+        if k == RSF_IX_VAR_V1 or k == RSF_IX_LET_V1 or k == RSF_IX_FOR_V1:
+            val s = ix.sym[i]
+            if not seen.has(s):
+                seen[s] = true
+                out = out.push(s)
+        i = i + 1
+    out
+
+var _CHECKS: i64 = 0
+
+fn note(mismatch: text, acc: text) -> text:
+    _CHECKS = _CHECKS + 1
+    if mismatch == "":
+        return acc
+    if acc == "":
+        return mismatch
+    "{acc}; {mismatch}"
+
+fn same_i(what: text, a: i64, b: i64) -> text:
+    if a == b: "" else: "{what}: index {a} walk {b}"
+
+fn same_b(what: text, a: bool, b: bool) -> text:
+    if a == b: "" else: "{what}: index {a} walk {b}"
+
+fn memo_layout() -> text:
+    val (ml, _) = fixture()
+    if val f = module_function("make"):
+        return ml.rsf_value_struct_layout_key_v1(f.return_type)
+    ""
+
+fn cell_symbol() -> i64:
+    val (ml, _) = fixture()
+    if val f = module_function("peek_cell"):
+        return ml.rsf_object_type_symbol_v1(f.params[0].type_)
+    -1
+
+fn equivalence_mismatches(name: text) -> text:
+    """Every indexed question against its walk, for every symbol of `name`'s body."""
+    val (ml, _) = fixture()
+    val fn_opt = module_function(name)
+    if not fn_opt.?:
+        return "missing function {name}"
+    val f: HirFunction = fn_opt.unwrap()
+    val body = f.body
+    val ix = function_index(name)
+    val n = ix.kind.len()
+    var acc = ""
+    acc = note(same_i("node count", n, walk_node_count(body)), acc)
+    acc = note(index_shape_errors(ix), acc)
+    acc = note(same_b("has lambda", rsf_ix_has_lambda_v1(ix), rsf_body_has_lambda_v1(body)), acc)
+    val layouts = ["", "#prim", memo_layout()]
+    val obj = cell_symbol()
+    for sid in body_symbols(ix):
+        for unwrap_reads in [false, true]:
+            for overwrite in [false, true]:
+                acc = note(same_i("escape {sid} {unwrap_reads} {overwrite}", rsf_ix_escape_scan_v1(ix, sid, sid, unwrap_reads, overwrite), rsf_escape_scan_ex_v1(body, sid, sid, unwrap_reads, overwrite)), acc)
+                acc = note(same_i("escape-nonexempt {sid}", rsf_ix_escape_scan_v1(ix, sid, -7, unwrap_reads, overwrite), rsf_escape_scan_ex_v1(body, sid, -7, unwrap_reads, overwrite)), acc)
+        acc = note(same_i("mentions {sid}", rsf_ix_count_mentions_v1(ix, 0, n, sid), rsf_count_symbol_mentions_block_v1(body, sid)), acc)
+        acc = note(same_i("object lends {sid}", ml.rsf_ix_object_lend_count_v1(ix, sid, obj), ml.rsf_object_lend_count_v1(body, sid, obj)), acc)
+        for layout in layouts:
+            acc = note(same_b("field chains {sid} {layout}", ml.rsf_ix_field_chains_all_scalar_v1(ix, sid, layout), ml.rsf_field_chains_all_scalar_v1(body, sid, layout)), acc)
+            acc = note(same_i("entry lends {sid} {layout}", ml.rsf_ix_lend_count_in_v1(ix, sid, layout, ml.entry_copy_params), ml.rsf_lend_count_in_v1(body, sid, layout, ml.entry_copy_params)), acc)
+            acc = note(same_i("literal lends {sid} {layout}", ml.rsf_ix_lend_count_in_v1(ix, sid, layout, ml.literal_lend_params), ml.rsf_lend_count_in_v1(body, sid, layout, ml.literal_lend_params)), acc)
+            acc = note(same_i("read exempt {sid} {layout}", ml.rsf_ix_array_read_exempt_count_v1(ix, sid, layout), ml.rsf_array_read_exempt_count_v1(body, sid, layout)), acc)
+            for static_links in [false, true]:
+                val (ip, io) = ml.rsf_ix_push_scan_v1(ix, body, sid, layout, static_links)
+                val (wp, wo) = ml.rsf_push_scan_v1(body, sid, layout, static_links)
+                acc = note(same_i("pushes {sid} {layout}", ip, wp), acc)
+                acc = note(same_b("pushes owned {sid} {layout}", io, wo), acc)
+    for site in let_sites_in_block(body, []):
+        acc = note(same_i("tail {site.sid}@{site.index}", rsf_ix_tail_mentions_v1(ix, site.blk, site.index, site.sid), rsf_count_symbol_mentions_tail_v1(site.blk.stmts, site.index + 1, site.blk.has, site.blk.value, site.sid)), acc)
+    acc
+
+fn local_sid(name: text, local: text) -> i64:
+    """Symbol of the first `Let` of `local` in `name`'s body."""
+    val (ml, _) = fixture()
+    val ix = function_index(name)
+    var i = 0
+    while i < ix.kind.len():
+        if ix.kind[i] == RSF_IX_LET_V1:
+            val sym_opt: HirSymbol? = ml.symbols.get_symbol_raw(ix.sym[i])
+            if val s = sym_opt:
+                if s.name == local:
+                    return ix.sym[i]
+        i = i + 1
+    -1
+
+describe "returned-struct release body index":
+    it "lists exactly the walk's nodes with nested subtree ranges":
+        for name in ["g_mix", "g_arrays", "g_wrapped", "g_objects", "g_arms"]:
+            val ix = function_index(name)
+            expect(ix.kind.len() > 10).to_equal(true)
+            expect(index_shape_errors(ix)).to_equal("")
+            if val f = module_function(name):
+                expect(ix.kind.len()).to_equal(walk_node_count(f.body))
+
+    it "answers every walk question identically for shadowing, closures, casts and match arms":
+        _CHECKS = 0
+        expect(equivalence_mismatches("g_mix")).to_equal("")
+        expect(_CHECKS > 100).to_equal(true)
+
+    it "answers every walk question identically for pushes, iteration and indexed reads":
+        expect(equivalence_mismatches("g_arrays")).to_equal("")
+
+    it "answers every walk question identically for wrapped results, objects and reassignment":
+        expect(equivalence_mismatches("g_wrapped")).to_equal("")
+        expect(equivalence_mismatches("g_objects")).to_equal("")
+        expect(equivalence_mismatches("g_arms")).to_equal("")
+
+    it "finds a for loop over a local, and none over another":
+        val ix = function_index("g_arrays")
+        expect(rsf_ix_iterated_v1(ix, local_sid("g_arrays", "a"))).to_equal(true)
+        expect(rsf_ix_iterated_v1(ix, local_sid("g_arrays", "b"))).to_equal(false)
+
+    it "counts variant tests and unwrap field reads of a wrapped local":
+        val ix = function_index("g_wrapped")
+        val o = local_sid("g_wrapped", "o")
+        val w = local_sid("g_wrapped", "w")
+        # o: is_some, is_none, two unwrap().f chains
+        expect(rsf_ix_wrapped_read_count_v1(ix, o)).to_equal(4)
+        expect(rsf_ix_variant_test_count_v1(ix, o, "Option")).to_equal(2)
+        expect(rsf_ix_variant_test_count_v1(ix, o, "Result")).to_equal(0)
+        # w: a bare unwrap() bound to a local is neither
+        expect(rsf_ix_wrapped_read_count_v1(ix, w)).to_equal(0)
+
+    it "judges unwrap field chains by the field type they end in":
+        val (ml, _) = fixture()
+        val ix = function_index("g_wrapped")
+        val o = local_sid("g_wrapped", "o")
+        expect(ml.rsf_ix_unwrap_chains_all_scalar_v1(ix, o, memo_layout())).to_equal(true)
+        expect(ml.rsf_ix_unwrap_chains_all_scalar_v1(ix, local_sid("g_wrapped", "w"), memo_layout())).to_equal(true)
+
+    it "counts the tail of a let from the index position of its only Let":
+        val ix = function_index("g_mix")
+        # the outer `r` is shadowed inside the `if`, so it has two Lets and the tail falls back to the walk;
+        # `t` has one Let and one later mention (the match arm)
+        val t = local_sid("g_mix", "t")
+        expect(ix.let_pos.has(t)).to_equal(true)
+        expect(ix.let_pos[t] >= 0).to_equal(true)

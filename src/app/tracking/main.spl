@@ -1,0 +1,406 @@
+# Tracking CLI v2 entrypoint: export/import/sync/check/add-feature + query/mutate/stats/migration
+
+use std.cli.cli_util.{get_cli_args, parse_csv_fields}
+use std.cli.log_modes.{parse_log_options, log_options_help}
+use std.io_runtime.{file_exists, file_read, is_dir}
+use std.log.{error}
+use std.database.bug.{load_bug_database_checked, bug_shard_dir}
+use std.nogc_sync_mut.database.core.{SdnDatabase}
+use std.nogc_sync_mut.database.feature_request_rows.{
+    add_feature_request_row, add_feature_request_with_classification, FeatureRequestRow
+}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingApplicability, TrackingScopeConfidence,
+    TrackingComponentFamily, TrackingWorkKind, TrackingClassification,
+    tracking_kind_to_text, tracking_applicability_parse,
+    tracking_component_parse, tracking_component_candidate_for_path,
+    tracking_legacy_area_to_component, tracking_work_kind_parse,
+    tracking_confidence_parse
+}
+use std.common.database.tracking_policy_v2.{tracking_policy_classify}
+use std.nogc_sync_mut.database.tracking_classification.{validate_classification_table}
+use app.tracking.cli_common.{
+    TrkPaths,
+    trk_lbrace, trk_rbrace, trk_json_str,
+    trk_is_log_option, trk_parse_flag, trk_resolve_paths, trk_path_for_kind,
+    trk_today_or_arg
+}
+use app.tracking.cli_query.{trk_cmd_list, trk_cmd_show}
+use app.tracking.cli_mutate.{
+    trk_cmd_classify, trk_cmd_estimate, trk_cmd_acceptance,
+    trk_cmd_verify, trk_cmd_close
+}
+use app.tracking.cli_stats.{trk_cmd_stats}
+use app.tracking.cli_migration.{trk_cmd_migration}
+
+fn _trk_print_help():
+    print "Usage: simple tracking <command> [options]"
+    print ""
+    print "Commands:"
+    print "  list          Filter and list tracking items (default --format sdn)"
+    print "  show          Show item details, v2 metadata, estimates, and receipts"
+    print "  classify      Set v2 scope, component, work kind, confidence, and selectors (--batch <ledger.sdn> [--dry-run] [--skip-claimed])"
+    print "  estimate      Record v2 minute effort estimate or unknown reason"
+    print "  acceptance    Upsert acceptance criterion for an item"
+    print "  verify        Append an acceptance verification receipt (never auto-closes)"
+    print "  close         Evaluate v2 closure policy and close item if allowed"
+    print "  stats         Print §11.1 breakdown tables (default --format sdn)"
+    print "  migration     Dry-run or apply candidate v2 side-table backfill"
+    print "  export        Export summary of tracking databases"
+    print "  import        External import adapter hint (offline by default)"
+    print "  sync          External sync adapter hint (offline by default)"
+    print "  check         Validate feature traceability, bug shards, and v2 side tables"
+    print "  add-feature   Add a feature request row"
+    print ""
+    print "Global Options:"
+    print "  --root=<dir>       Resolve doc/08_tracking/... under <dir>"
+    print "  --db=<path>        Override single-tracker database path"
+    print "  --format=<fmt>     sdn (default for v2 cmds), markdown, or json"
+    print "  --target=<name>    github (default) or generic (export/import/sync)"
+    print "  --kind=<name>      tracker kind for export/check, or work_kind for list"
+    print "  --tracker=<name>   bug|todo|feature|task|all"
+    for line in log_options_help():
+        print "  {line}"
+    print "  -h, --help         Show this help"
+
+fn _trk_first_command(args: [text]) -> text:
+    for arg in args:
+        if arg == "-h" or arg == "--help":
+            return "help"
+        if trk_is_log_option(arg):
+            continue
+        if not arg.starts_with("--"):
+            return arg
+    "export"
+
+fn _trk_table_count(path: text, table_name: text) -> i64:
+    if not file_exists(path):
+        return 0
+    val content = file_read(path)
+    val lines = content.split("\n")
+    var in_table = false
+    var count = 0
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("{table_name} |"):
+            in_table = true
+            continue
+        if not in_table or trimmed == "" or trimmed.starts_with("#"):
+            if in_table and trimmed != "" and not trimmed.starts_with("#") and not trimmed.starts_with(" "):
+                in_table = false
+            continue
+        val fields = parse_csv_fields(trimmed)
+        if fields.len() > 0:
+            count = count + 1
+    count
+
+fn _trk_is_blank_artifact(value: text) -> bool:
+    value == "" or value == "none" or value == "tbd" or value == "-"
+
+fn _trk_done_traceability_issue_count(feature_path: text) -> i64:
+    if not file_exists(feature_path):
+        return 1
+    val content = file_read(feature_path)
+    val lines = content.split("\n")
+    var in_table = false
+    var issues = 0
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("features |"):
+            in_table = true
+            continue
+        if not in_table or trimmed == "" or trimmed.starts_with("#"):
+            if in_table and trimmed != "" and not trimmed.starts_with("#") and not trimmed.starts_with(" "):
+                in_table = false
+            continue
+        val fields = parse_csv_fields(trimmed)
+        if fields.len() >= 27 and fields[26] == "true" and fields[6] == "done":
+            val req_missing = _trk_is_blank_artifact(fields[9]) or _trk_is_blank_artifact(fields[10])
+            val plan_missing = _trk_is_blank_artifact(fields[11]) or _trk_is_blank_artifact(fields[12])
+            val design_missing = _trk_is_blank_artifact(fields[13])
+            val spec_missing = _trk_is_blank_artifact(fields[14]) or _trk_is_blank_artifact(fields[15])
+            val impl_missing = _trk_is_blank_artifact(fields[16])
+            if req_missing or plan_missing or design_missing or spec_missing or impl_missing:
+                issues = issues + 1
+    issues
+
+fn _trk_bug_db_merged_count_checked(path: text) -> Result<i64, text>:
+    match load_bug_database_checked(path):
+        case Ok(db): Ok(db.all_bugs().len())
+        case Err(reason): Err(reason)
+
+fn _trk_bug_db_merged_count(path: text) -> i64:
+    match _trk_bug_db_merged_count_checked(path):
+        case Ok(n): n
+        case Err(_): 0
+
+fn _trk_collect_primary_ids(db: SdnDatabase, tables: [text]) -> Dict<text, bool>:
+    var ids: Dict<text, bool> = {}
+    for tname in tables:
+        if val Some(t) = db.get_table(tname):
+            for row in t.valid_rows():
+                val rid = (row.get("id") ?? "").trim()
+                if rid != "":
+                    ids[rid] = true
+    ids
+
+fn _trk_check_v2_tables_for(kind: TrackingKind, path: text, tables: [text]) -> i64:
+    if not file_exists(path):
+        return 0
+    val sdn_db = match SdnDatabase.load(path):
+        Some(d): d
+        None:
+            print "{tracking_kind_to_text(kind)} tracking: failed to load {path}"
+            return 1
+    val pids = _trk_collect_primary_ids(sdn_db, tables)
+    val issues = validate_classification_table(sdn_db, kind, pids, tracking_kind_to_text(kind))
+    for iss in issues:
+        print "  [{iss.severity}] {iss.issue_type}: {iss.message}"
+    issues.len()
+
+fn _trk_print_tracking_check(kind: text, paths: TrkPaths) -> i64:
+    var issues = 0
+    if kind == "all" or kind == "feature":
+        val feature_issues = _trk_done_traceability_issue_count(paths.feature_db)
+        issues = issues + feature_issues
+        if feature_issues == 0:
+            print "feature tracking: done traceability clean"
+        else:
+            print "feature tracking: {feature_issues} done feature(s) missing required pipeline artifacts"
+        if file_exists(paths.feature_db):
+            issues = issues + _trk_check_v2_tables_for(TrackingKind.Feature, paths.feature_db, ["features"])
+    if kind == "all" or kind == "bug":
+        match load_bug_database_checked(paths.bug_db):
+            case Ok(db):
+                val n = db.all_bugs().len()
+                print "bug tracking: merged shard view ok ({n} bugs)"
+                val pids = _trk_collect_primary_ids(db.db, db.available_bug_tables())
+                val v2_issues = validate_classification_table(db.db, TrackingKind.Bug, pids, "bug")
+                for iss in v2_issues:
+                    print "  [{iss.severity}] {iss.issue_type}: {iss.message}"
+                issues = issues + v2_issues.len()
+            case Err(reason):
+                issues = issues + 1
+                print "bug tracking: merged shard load failed ({reason})"
+    if kind == "all" or kind == "todo":
+        if file_exists(paths.todo_db):
+            val todo_issues = _trk_check_v2_tables_for(TrackingKind.Todo, paths.todo_db, ["todos"])
+            issues = issues + todo_issues
+            if todo_issues == 0:
+                print "todo tracking: v2 tables ok"
+    if kind == "all" or kind == "task":
+        if file_exists(paths.task_db):
+            val task_issues = _trk_check_v2_tables_for(TrackingKind.Task, paths.task_db, ["tasks"])
+            issues = issues + task_issues
+            if task_issues == 0:
+                print "task tracking: v2 tables ok"
+    if issues == 0:
+        print "tracking: clean"
+        return 0
+    print "tracking: {issues} issue(s)"
+    1
+
+fn _trk_print_markdown_export(target: text, kind: text, paths: TrkPaths):
+    print "# Tracking Export"
+    print ""
+    print "- Target: {target}"
+    print "- Kind: {kind}"
+    print "- Source: local SDN/text databases"
+    print ""
+    print "| Kind | Database | Rows | External mapping |"
+    print "|------|----------|------|------------------|"
+    if kind == "all" or kind == "feature":
+        print "| feature | `{paths.feature_db}` | {_trk_table_count(paths.feature_db, \"features\")} | GitHub issue/project fields via external_* columns |"
+    if kind == "all" or kind == "bug":
+        print "| bug | `{paths.bug_db}` | {_trk_bug_db_merged_count(paths.bug_db)} | GitHub issue labels severity/status |"
+    if kind == "all" or kind == "task":
+        print "| task | `{paths.task_db}` | {_trk_table_count(paths.task_db, \"tasks\")} | GitHub issue or project item |"
+    if kind == "all" or kind == "todo":
+        print "| todo | `{paths.todo_db}` | {_trk_table_count(paths.todo_db, \"todos\")} | GitHub issue only when issue/external field is set |"
+    print ""
+
+fn _trk_print_json_export(target: text, kind: text, paths: TrkPaths):
+    val lb = trk_lbrace()
+    val rb = trk_rbrace()
+    var entries: [text] = []
+    if kind == "all" or kind == "feature":
+        entries.push("    " + lb + trk_json_str("kind") + ":" + trk_json_str("feature") + "," + trk_json_str("path") + ":" + trk_json_str(paths.feature_db) + "," + trk_json_str("rows") + ":{_trk_table_count(paths.feature_db, \"features\")}" + rb)
+    if kind == "all" or kind == "bug":
+        entries.push("    " + lb + trk_json_str("kind") + ":" + trk_json_str("bug") + "," + trk_json_str("path") + ":" + trk_json_str(paths.bug_db) + "," + trk_json_str("rows") + ":{_trk_bug_db_merged_count(paths.bug_db)}" + rb)
+    if kind == "all" or kind == "task":
+        entries.push("    " + lb + trk_json_str("kind") + ":" + trk_json_str("task") + "," + trk_json_str("path") + ":" + trk_json_str(paths.task_db) + "," + trk_json_str("rows") + ":{_trk_table_count(paths.task_db, \"tasks\")}" + rb)
+    if kind == "all" or kind == "todo":
+        entries.push("    " + lb + trk_json_str("kind") + ":" + trk_json_str("todo") + "," + trk_json_str("path") + ":" + trk_json_str(paths.todo_db) + "," + trk_json_str("rows") + ":{_trk_table_count(paths.todo_db, \"todos\")}" + rb)
+    print lb
+    print "  " + trk_json_str("command") + ": " + trk_json_str("tracking") + ","
+    print "  " + trk_json_str("target") + ": " + trk_json_str(target) + ","
+    print "  " + trk_json_str("kind") + ": " + trk_json_str(kind) + ","
+    print "  " + trk_json_str("databases") + ": ["
+    if entries.len() > 0:
+        print entries.join(",\n")
+    print "  ]"
+    print rb
+
+fn _trk_add_feature_request(args: [text], paths: TrkPaths) -> i64:
+    val id = trk_parse_flag(args, "id", "")
+    val title = trk_parse_flag(args, "title", "")
+    if id == "":
+        print "tracking add-feature: missing --id"
+        return 1
+    if title == "":
+        print "tracking add-feature: missing --title"
+        return 1
+
+    val now = match trk_today_or_arg(trk_parse_flag(args, "date", "")):
+        Ok(d): d
+        Err(why):
+            print "tracking add-feature: {why}"
+            return 1
+    val group = trk_parse_flag(args, "group", "llm_runtime_vllm_torch_interface")
+    val comp_raw = trk_parse_flag(args, "component", group)
+    val source_path = trk_parse_flag(args, "source", "")
+    val feature = FeatureRequestRow(
+        id: id,
+        group: group,
+        component: comp_raw,
+        title: title,
+        description: trk_parse_flag(args, "description", ""),
+        priority: trk_parse_flag(args, "priority", "P2"),
+        source_file: source_path,
+        plan: trk_parse_flag(args, "plan", ""),
+        architecture: trk_parse_flag(args, "architecture", ""),
+        design: trk_parse_flag(args, "design", ""),
+        system_spec: trk_parse_flag(args, "system-spec", ""),
+        spec_doc: trk_parse_flag(args, "spec-doc", ""),
+        guide: trk_parse_flag(args, "guide", ""),
+        created_at: now,
+        updated_at: now
+    )
+
+    val scope_arg = trk_parse_flag(args, "scope", "")
+    val wk_arg = trk_parse_flag(args, "work-kind", "")
+    val conf_arg = trk_parse_flag(args, "confidence", "")
+    val v2_comp_arg = trk_parse_flag(args, "v2-component", "")
+    var cls_opt: TrackingClassification? = None
+    if scope_arg != "" or wk_arg != "" or conf_arg != "" or v2_comp_arg != "":
+        val app = if scope_arg != "":
+            match tracking_applicability_parse(scope_arg):
+                Some(a): a
+                None:
+                    print "tracking add-feature: invalid --scope '{scope_arg}'"
+                    return 1
+        else:
+            TrackingApplicability.Unknown
+        val comp_target = if v2_comp_arg != "": v2_comp_arg else: comp_raw
+        val comp = match tracking_component_parse(comp_target):
+            Some(c): c
+            None:
+                val leg = tracking_legacy_area_to_component(comp_target)
+                if leg.family != TrackingComponentFamily.Unknown or source_path == "":
+                    leg
+                else:
+                    tracking_component_candidate_for_path(source_path)
+        val wk = if wk_arg != "":
+            match tracking_work_kind_parse(wk_arg):
+                Some(w): w
+                None:
+                    print "tracking add-feature: invalid --work-kind '{wk_arg}'"
+                    return 1
+        else:
+            TrackingWorkKind.Implementation
+        val conf = if conf_arg != "":
+            match tracking_confidence_parse(conf_arg):
+                Some(c): c
+                None:
+                    print "tracking add-feature: invalid --confidence '{conf_arg}'"
+                    return 1
+        else:
+            TrackingScopeConfidence.Candidate
+        val cls = TrackingClassification(
+            item_id: id, applicability: app, component: comp, work_kind: wk,
+            confidence: conf, root_owner_ref: trk_parse_flag(args, "owner", source_path),
+            review_ref: trk_parse_flag(args, "review", ""),
+            assessed_at: now, assessed_by: trk_parse_flag(args, "by", "cli")
+        )
+        if val Err(why) = tracking_policy_classify(cls):
+            print "tracking add-feature: {why}"
+            return 1
+        cls_opt = Some(cls)
+
+    val ok = if cls_opt.?:
+        add_feature_request_with_classification(paths.feature_db, feature, cls_opt)
+    else:
+        add_feature_request_row(paths.feature_db, feature)
+    if not ok:
+        print "tracking add-feature: failed to add {id}"
+        return 1
+    print "tracking add-feature: {id}"
+    0
+
+fn main() -> i64:
+    val args = get_cli_args()
+    val log_opts = parse_log_options(args)
+    if not log_opts.valid:
+        error("tracking", log_opts.error)
+        return 1
+
+    val default_json = log_opts.log_mode == "json"
+    val command = _trk_first_command(args)
+    if command == "help":
+        _trk_print_help()
+        return 0
+
+    if command == "list":
+        return trk_cmd_list(args, default_json)
+    if command == "show":
+        return trk_cmd_show(args, default_json)
+    if command == "classify":
+        return trk_cmd_classify(args)
+    if command == "estimate":
+        return trk_cmd_estimate(args)
+    if command == "acceptance":
+        return trk_cmd_acceptance(args)
+    if command == "verify":
+        return trk_cmd_verify(args)
+    if command == "close":
+        return trk_cmd_close(args, default_json)
+    if command == "stats":
+        return trk_cmd_stats(args, default_json)
+    if command == "migration":
+        return trk_cmd_migration(args, default_json)
+
+    val target = trk_parse_flag(args, "target", "github")
+    val kind = trk_parse_flag(args, "kind", "all")
+    val paths = trk_resolve_paths(args, kind)
+    var format = trk_parse_flag(args, "format", if default_json: "json" else: "markdown")
+    if format == "":
+        format = "markdown"
+
+    if command == "export":
+        if format == "json":
+            _trk_print_json_export(target, kind, paths)
+        else:
+            _trk_print_markdown_export(target, kind, paths)
+        return 0
+
+    if command == "import":
+        print "tracking import: no network side effects are run by default"
+        print "target={target} kind={kind}"
+        print "Use the connector/gh adapter to write external IDs back into local DB rows."
+        return 0
+
+    if command == "sync":
+        print "tracking sync: explicit GitHub/task-system sync entrypoint"
+        print "target={target} kind={kind}"
+        print "Local DB rows remain source-of-truth for offline work; external IDs are stored in external_* columns."
+        return 0
+
+    if command == "check":
+        return _trk_print_tracking_check(kind, paths)
+
+    if command == "add-feature":
+        return _trk_add_feature_request(args, paths)
+
+    print "Unknown tracking command: {command}"
+    _trk_print_help()
+    1

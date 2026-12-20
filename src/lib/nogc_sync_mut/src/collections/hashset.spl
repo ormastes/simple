@@ -1,0 +1,538 @@
+# HashSet - Pure Simple Implementation
+#
+# No SFFI, no Rust - 100% Pure Simple
+# Uses standalone hash buckets for membership; traversal materializes from occupied slots.
+
+
+use std.nogc_sync_mut.hash_prim.{hash_text}
+
+struct HashSetProbeResult:
+    found: bool
+    probes: i64
+    collisions: i64
+
+class HashSet:
+    """Pure Simple HashSet using text keys.
+
+    Example:
+        var set = HashSet.new()
+        set.insert("apple")
+        set.insert("banana")
+        val has_apple = set.contains("apple")  # true
+    """
+    slot_keys: [text]
+    slot_used: [u8]
+    size: i64
+    capacity: i64
+
+    static fn empty() -> HashSet:
+        """Create new empty HashSet with lazy zero-allocation backing (`capacity = 0`)."""
+        HashSet(slot_keys: [], slot_used: [], size: 0, capacity: 0)
+
+    static fn new() -> HashSet:
+        """Create new empty HashSet with lazy zero-allocation backing (`capacity = 0`)."""
+        HashSet.empty()
+
+    static fn with_capacity(capacity: i64) -> HashSet:
+        """Create new empty HashSet with preallocated probe storage."""
+        var actual_capacity = HashSet._normalize_capacity(capacity)
+        var slot_keys = HashSet._blank_keys(actual_capacity)
+        var slot_used = HashSet._blank_used(actual_capacity)
+        HashSet(slot_keys: slot_keys, slot_used: slot_used, size: 0, capacity: actual_capacity)
+
+    static fn _blank_keys(capacity: i64) -> [text]:
+        """Length-`capacity` key slot array, every slot empty.
+
+        Built with ordinary Simple array pushes rather than a raw runtime
+        allocator: an array handed back by `rt_array_new_with_cap_text` /
+        `rt_byte_array_new` is not index-assignable on the interpreter
+        (`invalid assignment: cannot index assign ... of type array`), which
+        made every probe-table write fail there.
+        """
+        var slots: [text] = []
+        var i = 0
+        while i < capacity:
+            slots.push("")
+            i = i + 1
+        slots
+
+    static fn _blank_used(capacity: i64) -> [u8]:
+        """Length-`capacity` occupancy array, every slot free. See `_blank_keys`."""
+        var slots: [u8] = []
+        var i = 0
+        while i < capacity:
+            slots.push(0u8)
+            i = i + 1
+        slots
+
+    static fn _normalize_capacity(capacity: i64) -> i64:
+        var actual_capacity = 1
+        while actual_capacity < capacity:
+            actual_capacity = actual_capacity * 2
+        actual_capacity
+
+    me insert(value: text) -> bool:
+        """Insert value into set.
+
+        Returns:
+            true if newly inserted, false if already present
+        """
+        if self.capacity <= 0:
+            self._rebuild_storage(16)
+        elif self.size * 4 > self.capacity * 3:
+            self._resize()
+
+        val hash = hash_text(value)
+        val mask = self.capacity - 1
+        var slot = hash & mask
+        while self.slot_used[slot] != 0u8:
+            if self.slot_keys[slot] == value:
+                return false
+            slot = (slot + 1) & mask
+
+        self.slot_keys[slot] = value
+        self.slot_used[slot] = 1u8
+        self.size = self.size + 1
+        true
+
+    me insert_known_new(value: text) -> bool:
+        """Insert a value when the caller already knows it is not present.
+
+        This preserves the table representation used by insert() but skips the
+        duplicate string comparison on occupied probe slots.
+        """
+        if self.capacity <= 0:
+            self._rebuild_storage(16)
+        elif self.size * 4 > self.capacity * 3:
+            self._resize()
+
+        val hash = hash_text(value)
+        val mask = self.capacity - 1
+        var slot = hash & mask
+        while self.slot_used[slot] != 0u8:
+            slot = (slot + 1) & mask
+
+        self.slot_keys[slot] = value
+        self.slot_used[slot] = 1u8
+        self.size = self.size + 1
+        true
+
+    me insert_known_new_no_resize(value: text) -> bool:
+        """Insert a known-new value into a table with sufficient capacity."""
+        if self.capacity <= 0:
+            self._rebuild_storage(16)
+
+        val hash = hash_text(value)
+        val mask = self.capacity - 1
+        var slot = hash & mask
+        while self.slot_used[slot] != 0u8:
+            slot = (slot + 1) & mask
+
+        self.slot_keys[slot] = value
+        self.slot_used[slot] = 1u8
+        self.size = self.size + 1
+        true
+
+    fn contains(value: text) -> bool:
+        """Check if value exists."""
+        if self.capacity <= 0 or self.size == 0:
+            return false
+        val hash = hash_text(value)
+        val mask = self.capacity - 1
+        val keys = self.slot_keys
+        val used = self.slot_used
+        var slot = hash & mask
+        var probes = 0
+        while probes < self.capacity and used[slot] != 0u8:
+            if keys[slot] == value:
+                return true
+            probes = probes + 1
+            slot = (slot + 1) & mask
+        false
+
+    fn contains_observed(value: text) -> HashSetProbeResult:
+        """Look up once and report inspected slots and nonmatching occupied slots."""
+        if self.capacity <= 0:
+            return HashSetProbeResult(found: false, probes: 1, collisions: 0)
+        val hash = hash_text(value)
+        val mask = self.capacity - 1
+        val keys = self.slot_keys
+        val used = self.slot_used
+        var slot = hash & mask
+        var probes = 0
+        var collisions = 0
+        while probes < self.capacity:
+            probes = probes + 1
+            if used[slot] == 0u8:
+                return HashSetProbeResult(found: false, probes: probes, collisions: collisions)
+            if keys[slot] == value:
+                return HashSetProbeResult(found: true, probes: probes, collisions: collisions)
+            collisions = collisions + 1
+            slot = (slot + 1) & mask
+        HashSetProbeResult(found: false, probes: probes, collisions: collisions)
+
+    me remove(value: text) -> bool:
+        """Remove value from set in place without reallocating storage.
+
+        Returns:
+            true if value was present
+        """
+        if self.capacity <= 0 or self.size == 0:
+            return false
+        val hash = hash_text(value)
+        val mask = self.capacity - 1
+        var slot = hash & mask
+        var probes = 0
+        while probes < self.capacity and self.slot_used[slot] != 0u8:
+            if self.slot_keys[slot] == value:
+                var hole = slot
+                self.slot_used[hole] = 0u8
+                self.slot_keys[hole] = ""
+                self.size = self.size - 1
+                var next = (hole + 1) & mask
+                while self.slot_used[next] != 0u8:
+                    val natural = hash_text(self.slot_keys[next]) & mask
+                    if ((next - natural) & mask) >= ((next - hole) & mask):
+                        self.slot_keys[hole] = self.slot_keys[next]
+                        self.slot_used[hole] = 1u8
+                        hole = next
+                        self.slot_used[hole] = 0u8
+                        self.slot_keys[hole] = ""
+                    next = (next + 1) & mask
+                if self.size == 0 and self.capacity > 64:
+                    self.slot_keys = []
+                    self.slot_used = []
+                    self.capacity = 0
+                return true
+            probes = probes + 1
+            slot = (slot + 1) & mask
+        false
+
+    me clear():
+        """Remove all values."""
+        if self.capacity <= 0:
+            self.size = 0
+            return
+        if self.capacity > 64:
+            self.slot_keys = []
+            self.slot_used = []
+            self.capacity = 0
+            self.size = 0
+            return
+        var i = 0
+        while i < self.capacity:
+            self.slot_keys[i] = ""
+            self.slot_used[i] = 0u8
+            i = i + 1
+        self.size = 0
+
+    me clear_retaining_storage():
+        """Remove all values without clearing retained key slots."""
+        val cap = self.capacity
+        if cap <= 0:
+            self.size = 0
+            return
+        var i = 0
+        while i < cap:
+            self.slot_used[i] = 0u8
+            i = i + 1
+        self.size = 0
+
+    fn len() -> i64:
+        """Get number of values."""
+        self.size
+
+    fn is_empty() -> bool:
+        """Check if empty."""
+        self.size == 0
+
+    fn to_vec() -> [text]:
+        """Convert to vector."""
+        if self.capacity <= 0 or self.size == 0:
+            return []
+        var out: [text] = []
+        val keys = self.slot_keys
+        val used = self.slot_used
+        var i = 0
+        val cap = self.capacity
+        while i < cap:
+            if used[i] != 0u8:
+                out.push(keys[i])
+            i = i + 1
+        out
+
+    fn to_array() -> [text]:
+        """Compatibility alias matching the std HashSet API."""
+        self.to_vec()
+
+    fn union(other: HashSet) -> HashSet:
+        """Return a new set with values from both sets."""
+        val total = self.size + other.size
+        if total == 0:
+            return HashSet.new()
+        val needed = (total * 4 + 2) / 3
+        val target_cap = if needed < 16: 16 else: needed
+        var result = HashSet.with_capacity(target_cap)
+        var i = 0
+        val self_cap = self.capacity
+        val self_used = self.slot_used
+        val self_keys = self.slot_keys
+        if self.size > 0:
+            while i < self_cap:
+                if self_used[i] != 0u8:
+                    result.insert_known_new_no_resize(self_keys[i])
+                i = i + 1
+        i = 0
+        val other_cap = other.capacity
+        val other_used = other.slot_used
+        val other_keys = other.slot_keys
+        if other.size > 0:
+            if self.size == 0:
+                while i < other_cap:
+                    if other_used[i] != 0u8:
+                        result.insert_known_new_no_resize(other_keys[i])
+                    i = i + 1
+            else:
+                while i < other_cap:
+                    if other_used[i] != 0u8:
+                        result.insert(other_keys[i])
+                    i = i + 1
+        result
+
+    fn intersection(other: HashSet) -> HashSet:
+        """Return a new set containing values present in both sets."""
+        if self.size == 0 or other.size == 0:
+            return HashSet.new()
+        var matched: [text] = []
+        var i = 0
+        if self.size <= other.size:
+            val cap = self.capacity
+            val used = self.slot_used
+            val keys = self.slot_keys
+            while i < cap:
+                if used[i] != 0u8:
+                    val item = keys[i]
+                    if other.contains(item):
+                        matched.push(item)
+                i = i + 1
+        else:
+            val cap = other.capacity
+            val used = other.slot_used
+            val keys = other.slot_keys
+            while i < cap:
+                if used[i] != 0u8:
+                    val item = keys[i]
+                    if self.contains(item):
+                        matched.push(item)
+                i = i + 1
+        val count = matched.len()
+        if count == 0:
+            return HashSet.new()
+        val needed = (count * 4 + 2) / 3
+        val target_cap = if needed < 16: 16 else: needed
+        var result = HashSet.with_capacity(target_cap)
+        var k = 0
+        while k < count:
+            result.insert_known_new_no_resize(matched[k])
+            k = k + 1
+        result
+
+    fn difference(other: HashSet) -> HashSet:
+        """Return a new set containing values present only in this set."""
+        if self.size == 0:
+            return HashSet.new()
+        val cap = self.capacity
+        val used = self.slot_used
+        val keys = self.slot_keys
+        if other.size == 0:
+            val needed = (self.size * 4 + 2) / 3
+            val target_cap = if needed < 16: 16 else: needed
+            var result = HashSet.with_capacity(target_cap)
+            var i = 0
+            while i < cap:
+                if used[i] != 0u8:
+                    result.insert_known_new_no_resize(keys[i])
+                i = i + 1
+            return result
+        var kept: [text] = []
+        var i = 0
+        while i < cap:
+            if used[i] != 0u8:
+                val item = keys[i]
+                if not other.contains(item):
+                    kept.push(item)
+            i = i + 1
+        val count = kept.len()
+        if count == 0:
+            return HashSet.new()
+        val needed = (count * 4 + 2) / 3
+        val target_cap = if needed < 16: 16 else: needed
+        var result = HashSet.with_capacity(target_cap)
+        var k = 0
+        while k < count:
+            result.insert_known_new_no_resize(kept[k])
+            k = k + 1
+        result
+
+    fn symmetric_difference(other: HashSet) -> HashSet:
+        """Return a new set containing values present in either set but not both."""
+        if self.size == 0 and other.size == 0:
+            return HashSet.new()
+        var kept: [text] = []
+        var i = 0
+        if self.size > 0:
+            val self_cap = self.capacity
+            val self_used = self.slot_used
+            val self_keys = self.slot_keys
+            while i < self_cap:
+                if self_used[i] != 0u8:
+                    val item = self_keys[i]
+                    if other.size == 0 or not other.contains(item):
+                        kept.push(item)
+                i = i + 1
+        i = 0
+        if other.size > 0:
+            val other_cap = other.capacity
+            val other_used = other.slot_used
+            val other_keys = other.slot_keys
+            while i < other_cap:
+                if other_used[i] != 0u8:
+                    val item = other_keys[i]
+                    if self.size == 0 or not self.contains(item):
+                        kept.push(item)
+                i = i + 1
+        val count = kept.len()
+        if count == 0:
+            return HashSet.new()
+        val needed = (count * 4 + 2) / 3
+        val target_cap = if needed < 16: 16 else: needed
+        var result = HashSet.with_capacity(target_cap)
+        var k = 0
+        while k < count:
+            result.insert_known_new_no_resize(kept[k])
+            k = k + 1
+        result
+
+    fn is_subset(other: HashSet) -> bool:
+        """Check whether every value in this set is present in other."""
+        if self.size == 0:
+            return true
+        if self.size > other.size:
+            return false
+        var i = 0
+        val cap = self.capacity
+        val used = self.slot_used
+        val keys = self.slot_keys
+        while i < cap:
+            if used[i] != 0u8:
+                if not other.contains(keys[i]):
+                    return false
+            i = i + 1
+        true
+
+    fn is_superset(other: HashSet) -> bool:
+        """Check whether every value in other is present in this set."""
+        other.is_subset(self)
+
+    fn each(f: fn(text) -> void):
+        """Call f for every set value."""
+        var i = 0
+        val cap = self.capacity
+        val used = self.slot_used
+        val keys = self.slot_keys
+        while i < cap:
+            if used[i] != 0u8:
+                f(keys[i])
+            i = i + 1
+
+    fn map(f: fn(text) -> text) -> HashSet:
+        """Map values into a new set."""
+        if self.size == 0:
+            return HashSet.new()
+        val needed = (self.size * 4 + 2) / 3
+        val target_cap = if needed < 16: 16 else: needed
+        var result = HashSet.with_capacity(target_cap)
+        var i = 0
+        val cap = self.capacity
+        val used = self.slot_used
+        val keys = self.slot_keys
+        while i < cap:
+            if used[i] != 0u8:
+                result.insert(f(keys[i]))
+            i = i + 1
+        result
+
+    fn filter(predicate: fn(text) -> bool) -> HashSet:
+        """Filter values into a new set."""
+        if self.size == 0:
+            return HashSet.new()
+        var kept: [text] = []
+        var i = 0
+        val cap = self.capacity
+        val used = self.slot_used
+        val keys = self.slot_keys
+        while i < cap:
+            if used[i] != 0u8:
+                val item = keys[i]
+                if predicate(item):
+                    kept.push(item)
+            i = i + 1
+        val count = kept.len()
+        if count == 0:
+            return HashSet.new()
+        val needed = (count * 4 + 2) / 3
+        val target_cap = if needed < 16: 16 else: needed
+        var result = HashSet.with_capacity(target_cap)
+        var k = 0
+        while k < count:
+            result.insert_known_new_no_resize(kept[k])
+            k = k + 1
+        result
+
+    fn _bucket_index_hash(hash: i64) -> u64:
+        val cap = self.capacity
+        if cap <= 0:
+            return 0u64
+        if (cap & (cap - 1)) == 0:
+            (hash & (cap - 1)).to_u64()
+        elif hash < 0:
+            ((0 - hash) % cap).to_u64()
+        else:
+            (hash % cap).to_u64()
+
+    me _resize():
+        val new_capacity = if self.capacity <= 0: 16 else: self.capacity * 2
+        self._rebuild_storage(new_capacity)
+
+    me _rebuild_storage(new_capacity: i64):
+        var new_slot_keys = HashSet._blank_keys(new_capacity)
+        var new_slot_used = HashSet._blank_used(new_capacity)
+
+        val old_keys = self.slot_keys
+        val old_used = self.slot_used
+        var i = 0
+        val old_capacity = self.capacity
+        while i < old_capacity:
+            if old_used[i] == 0u8:
+                i = i + 1
+                continue
+            val item = old_keys[i]
+            val hash = hash_text(item)
+            val idx = hash & (new_capacity - 1)
+            var slot = idx
+            while new_slot_used[slot] != 0u8:
+                slot = (slot + 1) & (new_capacity - 1)
+            new_slot_keys[slot] = item
+            new_slot_used[slot] = 1u8
+            i = i + 1
+
+        self.slot_keys = new_slot_keys
+        self.slot_used = new_slot_used
+        self.capacity = new_capacity
+
+# Build an empty HashSet whose probe storage is preallocated to the given capacity.
+fn hashset_with_capacity(capacity: i64) -> HashSet:
+    """Create a HashSet with preallocated probe storage."""
+    HashSet.with_capacity(capacity)
+
+export hashset_with_capacity

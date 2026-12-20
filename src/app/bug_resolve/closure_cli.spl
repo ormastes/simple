@@ -1,0 +1,281 @@
+# Shared CLI adapter for the pure bug closure gate (plan section 4.3).
+#
+# bug-resolve and closure-check both build the typed evaluator inputs here and
+# read the verdict from bug_closure_evaluate_v1, so the E-BUG-* codes and the
+# receipt are the single source of the decision. This module only reads: the
+# bug database, the workaround index, git HEAD and spec-file existence. It never
+# writes; the caller transitions the bug only on an Allowed receipt.
+#
+# Run evidence: when --pre-fix-run / --post-fix-run / --required-backend are
+# supplied, run evidence is Observed from the TestDB (read-only) via
+# bug_closure_load_selected_from_path_v1. Otherwise run evidence stays
+# NotObserved, which blocks fix transitions (`fixed`/`closed`) fail-closed with
+# E-BUG-EVIDENCE-003 (run_evidence:not_observed). Non-fix dispositions remain
+# allowed without TestDB runs.
+
+use app.bug.closure_gate.{BugIdV1, SnapshotDigestV1, TestCaseIdV1, ReviewerIdV1, ClosureRationaleV1,
+    BackendIdV1, BugClosureDispositionV1, BugClosureCandidateV1, BugClosureKindV1, bug_closure_disposition_kind_v1, BugClosurePolicyV1, BugRunEvidenceV1,
+    BugTestDbViewV1, BugTestRunV1, BugClosureReceiptV1, BugClosureVerdictV1,
+    bug_closure_evaluate_v1, bug_closure_block_code_v1, bug_closure_disposition_text_v1,
+    bug_closure_kind_text_v1, bug_closure_run_evidence_text_v1}
+use app.bug.closure_ancestry.{verify_bug_run_ancestry}
+use app.bug.closure_testdb.{bug_closure_load_selected_from_path_v1}
+use app.bug_resolve.close_gate.{bug_close_gate}
+use app.bug.workaround_index.{WorkaroundIndex, WorkaroundCompleteness, empty_workaround_index}
+use app.bug.workaround_store.{load_workarounds, refresh_workarounds, workaround_git, WorkaroundScanV1}
+use app.test_runner_new.test_query_cli.{TestDbFilePath}
+use std.common.traceability.test_query.{TestRunId}
+use nogc_sync_mut.database.bug.{Bug, BugStatus, load_bug_database}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+
+val DEFAULT_TEST_DB_PATH = "doc/08_tracking/test/test_db.sdn"
+
+struct BugDbPathV1:
+    value: text
+
+struct BugClosureRequestV1:
+    bug: BugIdV1
+    disposition: BugClosureDispositionV1
+    reproducer: TestCaseIdV1?
+    prevention: TestCaseIdV1?
+    rationale: ClosureRationaleV1
+    # None: use git HEAD of the working directory.
+    source_head: SnapshotDigestV1?
+    # The bug-record snapshot the caller started from (see bug_closure_bug_state_v1).
+    bug_state: SnapshotDigestV1
+    pre_fix_run: TestRunId? = None
+    # Preserve the original single-run constructor for programmatic callers.
+    post_fix_run: TestRunId? = None
+    required_backends: [BackendIdV1] = []
+    test_db_path: TestDbFilePath? = None
+    post_fix_runs: [TestRunId] = []
+
+struct BugClosureEvaluationV1:
+    receipt: BugClosureReceiptV1
+    notes: [text]
+
+fn _status_text(status: BugStatus) -> text:
+    match status:
+        case BugStatus.Open: "open"
+        case BugStatus.Investigating: "investigating"
+        case BugStatus.Confirmed: "confirmed"
+        case BugStatus.Fixed: "fixed"
+        case BugStatus.Closed: "closed"
+        case BugStatus.Wontfix: "wontfix"
+
+fn _read_bug(db_path: BugDbPathV1, bug: BugIdV1) -> Result<Bug, text>:
+    val db = match load_bug_database(db_path.value):
+        case Some(value): value
+        case None: return Err("could not load bug database at {db_path.value}")
+    match db.get_bug(bug.value):
+        case Some(found): Ok(found)
+        case None: Err("bug '{bug.value}' not found in database")
+
+pub fn bug_closure_state_of_v1(found: Bug) -> SnapshotDigestV1:
+    """Digest of the bug record's lifecycle state (status and last update)."""
+    SnapshotDigestV1(value: "{_status_text(found.status)}:{found.updated_at}")
+
+pub fn bug_closure_bug_state_v1(db_path: BugDbPathV1, bug: BugIdV1) -> Result<SnapshotDigestV1, text>:
+    val found = _read_bug(db_path, bug)?
+    Ok(bug_closure_state_of_v1(found))
+
+fn _source_head(request: BugClosureRequestV1) -> Result<SnapshotDigestV1, text>:
+    match request.source_head:
+        case Some(head): return Ok(head)
+        case None: pass
+    val raw = workaround_git(cwd(), ["rev-parse", "HEAD"])?
+    val head = raw.trim()
+    if head == "":
+        return Err("cannot determine source head; pass --source-head=<rev>")
+    Ok(SnapshotDigestV1(value: head))
+
+fn _case_file_path(case_id: text) -> text:
+    val sep = case_id.index_of("::") ?? -1
+    if sep > 0 and sep + 2 < case_id.byte_len():
+        return case_id.substring(0, sep)
+    case_id
+
+fn _existing_cases(request: BugClosureRequestV1) -> [TestCaseIdV1]:
+    var out: [TestCaseIdV1] = []
+    match request.reproducer:
+        case Some(case_id):
+            if file_exists(_case_file_path(case_id.value)): out.push(case_id)
+        case None: pass
+    match request.prevention:
+        case Some(case_id):
+            if file_exists(_case_file_path(case_id.value)): out.push(case_id)
+        case None: pass
+    out
+
+pub fn bug_closure_parse_required_backends(args: [text]) -> [BackendIdV1]:
+    """Parse repeatable or comma-separated --required-backend / --required-backends flags."""
+    var out: [BackendIdV1] = []
+    for arg in args:
+        for prefix in ["--required-backend=", "--required-backends="]:
+            if arg.starts_with(prefix):
+                val raw = arg[prefix.len():]
+                if raw.trim() == "":
+                    out.push(BackendIdV1(value: ""))
+                else:
+                    for part in raw.split(","):
+                        out.push(BackendIdV1(value: part.trim()))
+    out
+
+pub struct BugClosureRunSelectionV1:
+    pre: TestRunId?
+    post: [TestRunId]
+
+fn run_selection_problem(pre: TestRunId?, post: [TestRunId]) -> text:
+    var seen: Dict<text, bool> = {}
+    for id in post:
+        if id.value.trim() == "": return "--post-fix-run must be non-empty"
+        match pre:
+            case Some(before):
+                if before.value == id.value:
+                    return "--pre-fix-run and --post-fix-run must name distinct runs"
+            case None: pass
+        if seen.contains_key(id.value): return "duplicate --post-fix-run"
+        seen[id.value] = true
+    ""
+
+pub fn bug_closure_parse_runs_v1(args: [text]) -> Result<BugClosureRunSelectionV1, text>:
+    var pre: TestRunId? = None
+    var post: [TestRunId] = []
+    val before = "--pre-fix-run="
+    val after = "--post-fix-run="
+    for arg in args:
+        if arg == "--pre-fix-run" or arg == "--post-fix-run": return Err("run flags require =ID")
+        if arg.starts_with(before):
+            if pre.?: return Err("duplicate --pre-fix-run")
+            val id = arg.substring(before.byte_len())
+            if id.trim() == "": return Err("--pre-fix-run must be non-empty")
+            pre = Some(TestRunId(value: id))
+        elif arg.starts_with(after):
+            post.push(TestRunId(value: arg.substring(after.byte_len())))
+    val problem = run_selection_problem(pre, post)
+    if problem != "": return Err(problem)
+    Ok(BugClosureRunSelectionV1(pre: pre, post: post))
+
+fn selected_post_runs(request: BugClosureRequestV1) -> [TestRunId]:
+    match request.post_fix_run:
+        case Some(id): [id] + request.post_fix_runs
+        case None: request.post_fix_runs
+
+pub fn bug_closure_argument_problem_v1(request: BugClosureRequestV1) -> text:
+    """Empty when the arguments are well formed: CU-015 spec checks for a fix, a rationale otherwise."""
+    val problem = run_selection_problem(request.pre_fix_run, selected_post_runs(request))
+    if problem != "": return problem
+    for backend in request.required_backends:
+        if backend.value.trim() == "":
+            return "--required-backend must be non-empty"
+    if bug_closure_disposition_kind_v1(request.disposition) == BugClosureKindV1.NonFixDisposition:
+        if request.rationale.value == "":
+            return "a non-fix disposition needs --rationale=<text>; it is not recorded as a verified fix"
+        return ""
+    var reproducer = ""
+    match request.reproducer:
+        case Some(case_id): reproducer = _case_file_path(case_id.value)
+        case None: pass
+    var prevention = ""
+    match request.prevention:
+        case Some(case_id): prevention = _case_file_path(case_id.value)
+        case None: pass
+    bug_close_gate(reproducer, prevention,
+        reproducer != "" and file_exists(reproducer), prevention != "" and file_exists(prevention))
+
+fn _workaround_staleness_note(index: WorkaroundIndex, head: SnapshotDigestV1) -> text:
+    if index.revision != head.value:
+        return "workaround index is stale (index revision {index.revision} != head {head.value}); run simple check-dbs --fullscan bugs"
+    if index.complete != WorkaroundCompleteness.Complete:
+        return "workaround index is incomplete; run simple check-dbs --fullscan bugs"
+    ""
+
+fn _load_workarounds_for_closure(head: SnapshotDigestV1, allow_refresh: bool, verified_fix: bool) -> (WorkaroundIndex, [text]):
+    var notes: [text] = []
+    var loaded_opt: WorkaroundIndex? = None
+    var initial_err = ""
+    match load_workarounds():
+        case Ok(loaded):
+            loaded_opt = Some(loaded)
+        case Err(reason):
+            initial_err = reason
+    val needs_refresh = match loaded_opt:
+        case Some(loaded):
+            loaded.revision != head.value or loaded.complete != WorkaroundCompleteness.Complete
+        case None:
+            true
+    if verified_fix and allow_refresh and needs_refresh:
+        match refresh_workarounds(WorkaroundScanV1.Full, []):
+            case Ok(refreshed):
+                val stale_note = _workaround_staleness_note(refreshed, head)
+                if stale_note != "":
+                    notes.push(stale_note)
+                return (refreshed, notes)
+            case Err(refresh_err):
+                match loaded_opt:
+                    case Some(loaded):
+                        val stale_note = _workaround_staleness_note(loaded, head)
+                        if stale_note != "":
+                            notes.push("{stale_note} (auto-refresh failed: {refresh_err})")
+                        return (loaded, notes)
+                    case None:
+                        notes.push("workaround index unavailable: {initial_err} (auto-refresh failed: {refresh_err})")
+                        return (empty_workaround_index(head.value), notes)
+    match loaded_opt:
+        case Some(loaded):
+            val stale_note = _workaround_staleness_note(loaded, head)
+            if stale_note != "":
+                notes.push(stale_note)
+            (loaded, notes)
+        case None:
+            notes.push("workaround index unavailable: {initial_err}")
+            (empty_workaround_index(head.value), notes)
+
+pub fn bug_closure_cli_evaluate(request: BugClosureRequestV1, db_path: BugDbPathV1) -> Result<BugClosureEvaluationV1, text>:
+    """Read-only evaluation of one closure attempt; Err means the environment could not be read."""
+    val fresh_state = bug_closure_bug_state_v1(db_path, request.bug)?
+    val head = _source_head(request)?
+    val verified_fix = bug_closure_disposition_kind_v1(request.disposition) == BugClosureKindV1.VerifiedFix
+    val allow_refresh = request.source_head.is_none()
+    val loaded_workarounds = _load_workarounds_for_closure(head, allow_refresh, verified_fix)
+    val index: WorkaroundIndex = loaded_workarounds.0
+    var notes: [text] = loaded_workarounds.1
+    val post_runs = selected_post_runs(request)
+    val observed_requested = request.pre_fix_run.? or post_runs.len() > 0 or request.required_backends.len() > 0
+    var run_evidence = BugRunEvidenceV1.NotObserved
+    var runs: [BugTestRunV1] = []
+    if observed_requested:
+        val test_db_path = request.test_db_path ?? TestDbFilePath(value: DEFAULT_TEST_DB_PATH)
+        val loaded = match bug_closure_load_selected_from_path_v1(test_db_path, request.pre_fix_run, post_runs):
+            case Ok(found): found
+            case Err(err): return Err("test database error ({err.detail})")
+        run_evidence = BugRunEvidenceV1.Observed
+        runs = loaded.runs
+        if verified_fix:
+            verify_bug_run_ancestry(cwd(), head, runs)?
+        for note in loaded.notes:
+            notes.push(note)
+    elif bug_closure_disposition_kind_v1(request.disposition) == BugClosureKindV1.VerifiedFix:
+        notes.push("observed TestDB runs are required for fix closure: pass --pre-fix-run=<id>, --post-fix-run=<id>, and --required-backend=<name>")
+    val candidate = BugClosureCandidateV1(bug_id: request.bug, disposition: request.disposition,
+        author: ReviewerIdV1(value: "bug-closure-cli"), head: head, bug_state: request.bug_state,
+        rationale: request.rationale, reproducer: request.reproducer, prevention: request.prevention,
+        prevention_exception: None, requirements: [])
+    val policy = BugClosurePolicyV1(required_backends: request.required_backends, run_evidence: run_evidence)
+    val view = BugTestDbViewV1(head: head, bug_state: fresh_state, known_bugs: [request.bug],
+        known_cases: _existing_cases(request), known_requirements: [], runs: runs)
+    val receipt = bug_closure_evaluate_v1(candidate, request.bug, policy, view, index)
+    Ok(BugClosureEvaluationV1(receipt: receipt, notes: notes))
+
+pub fn bug_closure_render_v1(evaluation: BugClosureEvaluationV1) -> [text]:
+    """Receipt summary line, one line per finding (code and exact proof), then notes."""
+    val receipt = evaluation.receipt
+    val verdict = if receipt.verdict == BugClosureVerdictV1.Allowed: "allowed" else: "blocked"
+    var lines: [text] = ["closure bug={receipt.bug_id.value} disposition={bug_closure_disposition_text_v1(receipt.disposition)} kind={bug_closure_kind_text_v1(receipt.kind)} verdict={verdict} run_evidence={bug_closure_run_evidence_text_v1(receipt.run_evidence)} head={receipt.head.value}"]
+    for finding in receipt.findings:
+        lines.push("  {bug_closure_block_code_v1(finding.reason)} proof={finding.proof.value}")
+    for note in evaluation.notes:
+        lines.push("  note: {note}")
+    lines
+

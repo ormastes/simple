@@ -1,0 +1,224 @@
+# MAP_SHARED read-only file views for the Linux AArch64 glibc provider.
+# Provider startup initializes the locks and table before workers or fork.
+# The descriptor owner calls open with a borrowed fd under its mutex.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate aligned zeroed storage for the process map registry", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release the private file identity record", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "map a verified regular file while its descriptor is held", capabilities: [ffi, raw_ptr])
+extern fn mmap(address: *mut u8, length: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> *mut u8
+@unsafe(reason: "release a mapping once its owner has retired the registry entry", capabilities: [ffi, raw_ptr])
+extern fn munmap(address: *mut u8, length: u64) -> i32
+@unsafe(reason: "load the size word from the successful private identity record", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "read one byte within the validated interval of a locked live mapping", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(address: i64, offset: i64) -> i64
+@unsafe(reason: "copy into a fresh byte array before releasing the map read lock", capabilities: [ffi, raw_ptr])
+extern fn memcpy(destination: i64, source: i64, length: u64) -> i64
+
+extern fn core_file_view_map_registry_bytes_v1() -> i64
+extern fn core_file_view_map_max_bytes_v1() -> i64
+extern fn core_file_view_map_lock_v1(write_mode: bool) -> bool
+@unsafe(reason: "release the map lock after successful acquisition", capabilities: [ffi, raw_ptr])
+extern fn core_file_view_map_unlock_v1() -> bool
+@unsafe(reason: "register the held mapping under the map write lock", capabilities: [ffi, raw_ptr])
+extern fn core_file_view_map_register_locked_v1(registry: i64, base: i64, size: i64) -> i64
+@unsafe(reason: "find a live generation while the map registry is pinned", capabilities: [ffi, raw_ptr])
+extern fn core_file_view_map_record_locked_v1(registry: i64, handle: i64) -> i64
+@unsafe(reason: "borrow the base of the verified record while holding the map lock", capabilities: [ffi, raw_ptr])
+extern fn core_file_view_map_base_locked_v1(registry: i64, record: i64) -> i64
+@unsafe(reason: "read the extent of the verified record while holding the map lock", capabilities: [ffi, raw_ptr])
+extern fn core_file_view_map_extent_locked_v1(registry: i64, record: i64) -> i64
+@unsafe(reason: "retire the verified record under the map write lock", capabilities: [ffi, raw_ptr])
+extern fn core_file_view_map_retire_locked_v1(registry: i64, record: i64)
+@unsafe(reason: "obtain a regular-file identity while the descriptor owner pins the fd", capabilities: [ffi, raw_ptr])
+extern fn core_file_view_aarch64_glibc_identity_v1(fd: i32, record: i64, capacity: u64) -> bool
+extern fn core_file_view_read_fits_v1(offset: u64, length: u64, extent: i64) -> bool
+@unsafe(reason: "allocate a fresh runtime packed array for a bounded map read", capabilities: [ffi])
+extern fn rt_byte_array_new_len(length: i64) -> i64
+@unsafe(reason: "borrow the fresh packed array's data pointer for copying", capabilities: [ffi, raw_ptr])
+extern fn rt_array_data_ptr(array: i64) -> i64
+@unsafe(reason: "release the fresh array if the data pointer is unavailable", capabilities: [ffi])
+extern fn rt_array_free(array: i64)
+@unsafe(reason: "copy verified UTF-8 into a fresh runtime text", capabilities: [ffi, raw_ptr])
+extern fn rt_string_new(source: i64, size: i64) -> i64
+
+var file_view_map_registry: i64 = 0
+
+@unsafe(reason: "initialize the table on the initial thread before use or fork", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_start_v1() -> bool:
+    if file_view_map_registry != 0: return true
+    unsafe(capabilities: [ffi, raw_ptr]):
+        file_view_map_registry = calloc(1u64, core_file_view_map_registry_bytes_v1() as u64) as i64
+    file_view_map_registry != 0
+
+@unsafe(reason: "use a borrowed descriptor and publish the created mapping under the map write lock", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_open_held_fd_v1(fd: i32) -> i64:
+    if fd < 0 or file_view_map_registry == 0: return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val record = calloc(1u64, 24u64)
+        if (record as i64) == 0: return -1
+        var size: i64 = -1
+        if core_file_view_aarch64_glibc_identity_v1(fd, record as i64, 24u64):
+            size = spl_load_i64(record as i64, 16)
+        free(record)
+        if size < 0 or size > core_file_view_map_max_bytes_v1(): return -1
+        if not core_file_view_map_lock_v1(true): return -1
+
+        # The descriptor-then-map order matches the fork callbacks.
+        var base: i64 = 0
+        if size > 0:
+            base = mmap(0 as *mut u8, size as u64, 1, 1, fd, 0) as i64
+        var handle: i64 = -1
+        if base != -1:
+            handle = core_file_view_map_register_locked_v1(file_view_map_registry, base, size)
+            if handle < 0 and size > 0:
+                munmap(base as *mut u8, size as u64)
+        core_file_view_map_unlock_v1()
+        handle
+
+@unsafe(reason: "read metadata while holding the map read lock", capabilities: [ffi, raw_ptr])
+pub fn core_file_view_map_size_v1(handle: i64) -> i64:
+    if not core_file_view_map_lock_v1(false): return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val record = core_file_view_map_record_locked_v1(file_view_map_registry, handle)
+        val size = if record < 0: -1 else: core_file_view_map_extent_locked_v1(file_view_map_registry, record)
+        core_file_view_map_unlock_v1()
+        size
+
+# Return -1 on failure, zero for a valid empty read, and an address otherwise.
+@unsafe(reason: "borrow a bounded span without exposing it after unlocking", capabilities: [ffi, raw_ptr])
+fn file_view_map_span_locked(handle: i64, offset: u64, length: u64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val record = core_file_view_map_record_locked_v1(file_view_map_registry, handle)
+        if record < 0: return -1
+        val size = core_file_view_map_extent_locked_v1(file_view_map_registry, record)
+        if (offset as i64) < 0 or (length as i64) < 0: return -1
+        if not core_file_view_read_fits_v1(offset, length, size): return -1
+        if length == 0: return 0
+        core_file_view_map_base_locked_v1(file_view_map_registry, record) + (offset as i64)
+
+@unsafe(reason: "assemble a bounded little-endian word before unlocking the map", capabilities: [ffi, raw_ptr])
+fn file_view_map_read_word(handle: i64, offset: u64, length: u64) -> i64:
+    if not core_file_view_map_lock_v1(false): return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val source = file_view_map_span_locked(handle, offset, length)
+        var word: i64 = -1
+        if source > 0:
+            word = 0
+            var index: i64 = 0
+            while index < (length as i64):
+                word = word | (spl_load_u8(source, index) << (index * 8))
+                index = index + 1
+        core_file_view_map_unlock_v1()
+        word
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_read_u32_le_v1(handle: i64, offset: u64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): file_view_map_read_word(handle, offset, 4u64)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_read_u64_le_v1(handle: i64, offset: u64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): file_view_map_read_word(handle, offset, 8u64)
+
+@unsafe(reason: "copy a locked map span into an independently owned packed byte array", capabilities: [ffi, raw_ptr])
+fn file_view_map_copy_slice(source: i64, size: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val result = rt_byte_array_new_len(size)
+        if result == 0 or result == 3: return 3
+        if size > 0:
+            val target = rt_array_data_ptr(result)
+            if target == 0:
+                rt_array_free(result)
+                return 3
+            memcpy(target, source, size as u64)
+        result
+
+@unsafe(reason: "copy while the mapping is pinned by the map read lock", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_read_slice_v1(handle: i64, offset: u64, length: u64) -> i64:
+    if not core_file_view_map_lock_v1(false): return 3
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val source = file_view_map_span_locked(handle, offset, length)
+        val result = if source < 0: 3 else: file_view_map_copy_slice(source, length as i64)
+        core_file_view_map_unlock_v1()
+        result
+
+@unsafe(reason: "validate UTF-8 only over bytes in the bounded locked map span", capabilities: [ffi, raw_ptr])
+fn file_view_map_utf8_valid(source: i64, size: i64) -> bool:
+    # Unicode Table 3-7, also used by the C owner. The first continuation
+    # carries the restrictions on overlong, surrogate and out-of-range forms.
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var index = 0
+        while index < size:
+            val lead = spl_load_u8(source, index)
+            index = index + 1
+            if lead < 0x80: continue
+            var remaining = 0
+            var low = 0x80
+            var high = 0xBF
+            if lead >= 0xC2 and lead <= 0xDF:
+                remaining = 1
+            elif lead >= 0xE0 and lead <= 0xEF:
+                remaining = 2
+                if lead == 0xE0: low = 0xA0
+                if lead == 0xED: high = 0x9F
+            elif lead >= 0xF0 and lead <= 0xF4:
+                remaining = 3
+                if lead == 0xF0: low = 0x90
+                if lead == 0xF4: high = 0x8F
+            else:
+                return false
+            if remaining > size - index: return false
+            while remaining > 0:
+                val next = spl_load_u8(source, index)
+                if next < low or next > high: return false
+                low = 0x80
+                high = 0xBF
+                index = index + 1
+                remaining = remaining - 1
+    true
+
+@unsafe(reason: "validate and copy text while the mapping is pinned by the map read lock", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_read_utf8_v1(handle: i64, offset: u64, length: u64) -> i64:
+    if not core_file_view_map_lock_v1(false): return 3
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val source = file_view_map_span_locked(handle, offset, length)
+        var result: i64 = 3
+        if source >= 0 and file_view_map_utf8_valid(source, length as i64):
+            val copied = rt_string_new(source, length as i64)
+            if copied != 0: result = copied
+        core_file_view_map_unlock_v1()
+        result
+
+@unsafe(reason: "transfer the mapping under the write lock and unmap it after releasing the lock", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_close_v1(handle: i64) -> bool:
+    if not core_file_view_map_lock_v1(true): return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val record = core_file_view_map_record_locked_v1(file_view_map_registry, handle)
+        if record < 0:
+            core_file_view_map_unlock_v1()
+            return false
+        val base = core_file_view_map_base_locked_v1(file_view_map_registry, record)
+        val size = core_file_view_map_extent_locked_v1(file_view_map_registry, record)
+        core_file_view_map_retire_locked_v1(file_view_map_registry, record)
+        core_file_view_map_unlock_v1()
+        if size == 0: return true
+        munmap(base as *mut u8, size as u64) == 0
+
+@end
+@end

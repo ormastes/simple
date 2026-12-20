@@ -1,0 +1,277 @@
+"""
+## Purpose and audience
+Purpose: Pin where a right-, end- or center-aligned line starts its pen
+against Chrome 159. Chrome aligns the line by its exact width rounded up to a
+LayoutUnit (1/64 px), and a centred line takes half the LayoutUnit slack,
+floored. `ABC` at 8 px Liberation Sans is 16.453125 px, so (per-glyph `Range`
+rects in Chrome 159):
+
+| page | Chrome `A` x | whole-px anchor |
+|------|--------------|-----------------|
+| ltr `text-align:right`, 96 px | 79.546875 | 80 |
+| ltr `text-align:end`, 96 px | 79.546875 | 80 |
+| ltr `text-align:center`, 96 px (even slack) | 39.765625 | 40 |
+| ltr `text-align:center`, 95 px (odd slack) | 39.265625 | 39 |
+| rtl `text-align:center`, 96 px | 39.765625 | 40 |
+| ltr right `ABC ABC ABC`, 40 px, line 2 | 23.546875 | 24 |
+
+The engine anchored these lines by their whole-px width (the rtl
+end-anchored line was fixed first, rtl_run_pen_phase_chrome159_spec).
+Audience: web renderer / text layout maintainers.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6, `--headless=new --disable-gpu
+--hide-scrollbars --window-size=400,300`, `--force-device-scale-factor` 1 and
+4, a 96x32 crop of each page below).
+
+Mismatching px (> 8 levels per channel) against the capture, base -> fix:
+
+| page | k=1 | k=4 |
+|------|-----|-----|
+| ltr right `ABC`, 96 px | 82 -> 20 | 765 -> 235 |
+| ltr end `ABC`, 96 px | 82 -> 20 | 765 -> 235 |
+| ltr center `ABC`, 96 px | 65 -> 0 | 650 -> 234 |
+| ltr center `ABC`, 95 px | 87 -> 0 | 674 -> 234 |
+| ltr right `ABC ABC ABC`, 40 px | 253 -> 0 | 2404 -> 1181 |
+| ltr center `ABC ABC ABC`, 40 px | 191 -> 0 | 2077 -> 1061 |
+| rtl center `ABC`, 96 px | 65 -> 0 | 650 -> 234 |
+| rtl start `ABC`, 17 px (lane before: 84 / 775) | 26 -> 26 | 235 -> 235 |
+| ltr right `ABC`, text-indent 3.5px (lane before: 20 / 791) | 82 -> 20 | 495 -> 235 |
+| ltr center `ABC`, text-indent 3.5px (lane before: 84 / 667) | 84 -> 0 | 339 -> 234 |
+| rtl start `ABC`, text-indent 3.5px | 106 -> 0 | 951 -> 235 |
+| ltr right / center `ABC`, 17 px | 84 / 88 -> 26 / 27 | 775 / 670 -> 235 / 234 |
+| ltr right `hi <span>ABC</span> yo` (unchanged) | 196 | 2015 |
+
+The left-aligned `ABC` floor is 29 / 319, so what is left is glyph coverage.
+The span line is a multi-run line: layout places its runs and paint does not
+move them run by run (AC-8 passes on base too); Chrome's whole-line LayoutUnit
+offset for it is not modelled yet.
+
+Tolerance: 8 levels per channel, the catalog differ's own tolerance
+(src/app/ui/chrome_showcase/pixel_diff.spl TOLERANCE).
+"""
+
+"""
+Traceability: REQ-LIB-GC-ASYNC-MUT-001 - a right/end/center-aligned line starts at Chrome 159's LayoutUnit pen.
+"""
+# @tag: unit, browser_engine, text, engine2d, chrome159
+use std.spec.*
+use std.io_runtime.{file_exists}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixels_with_viewport}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_at_device_scale}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val TOL: i64 = 8
+
+fn _page(width: i32, style: text, content: text) -> text:
+    "<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: {width}px; " + style + " }</style></head><body><div class='label'>" + content + "</div></body></html>"
+
+fn _chan(v: u32, shift: u32) -> i64:
+    ((v >> shift) & 0xFFu32).to_i64()
+
+# Every channel of pixel (x, y) is within TOL of Chrome's `want`.
+fn _near(px: [u32], w: i32, x: i32, y: i32, want: u32) -> bool:
+    val got = px[y * w + x] & 0xFFFFFFu32
+    var ok = true
+    var shift: u32 = 0u32
+    while shift <= 16u32:
+        var d = _chan(got, shift) - _chan(want, shift)
+        if d < 0: d = 0 - d
+        if d > TOL: ok = false
+        shift = shift + 8u32
+    ok
+
+fn _render(width: i32, style: text, content: text, k: i32) -> [u32]:
+    if k == 1:
+        return render_html_to_pixels_with_viewport(_page(width, style, content), 96, 32).pixel_data
+    simple_web_render_html_to_pixels_at_device_scale(_page(width, style, content), 96, 32, k)
+
+describe "right/end/center-aligned line pen phase against Chrome 159":
+    it "AC-1: ltr right ABC in a 96 px div at 1x starts at 79.55":
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render(96, "text-align: right;", "ABC", 1)
+        expect(px.len()).to_equal(96 * 32)
+        step("(79,6) f7e2c2, (83,2) 8fccf1, (86,4) 805856, (88,3) f7d3a0")
+        expect(_near(px, 96, 79, 6, 0xf7e2c2u32)).to_equal(true)
+        expect(_near(px, 96, 83, 2, 0x8fccf1u32)).to_equal(true)
+        expect(_near(px, 96, 86, 4, 0x805856u32)).to_equal(true)
+        expect(_near(px, 96, 88, 3, 0xf7d3a0u32)).to_equal(true)
+
+    it "AC-2: ltr right ABC at 4x starts at device 318.19":
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render(96, "text-align: right;", "ABC", 4)
+        expect(px.len()).to_equal(384 * 128)
+        step("(318,28) e1a86a, (323,27) bce2f1, (325,15) b4673b, (331,9) 2e6ebb")
+        expect(_near(px, 384, 318, 28, 0xe1a86au32)).to_equal(true)
+        expect(_near(px, 384, 323, 27, 0xbce2f1u32)).to_equal(true)
+        expect(_near(px, 384, 325, 15, 0xb4673bu32)).to_equal(true)
+        expect(_near(px, 384, 331, 9, 0x2e6ebbu32)).to_equal(true)
+
+    it "AC-3: ltr center, even slack (96 px): starts at 39.77, not 40":
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(96, "text-align: center;", "ABC", 1)
+        step("1x (40,6) b4847e, (41,4) 9e7d7e, (42,1) 795863")
+        expect(_near(px1, 96, 40, 6, 0xb4847eu32)).to_equal(true)
+        expect(_near(px1, 96, 41, 4, 0x9e7d7eu32)).to_equal(true)
+        expect(_near(px1, 96, 42, 1, 0x795863u32)).to_equal(true)
+        val px4 = _render(96, "text-align: center;", "ABC", 4)
+        step("4x (159,28) b47548, (165,20) 111827, (168,8) e1a863")
+        expect(_near(px4, 384, 159, 28, 0xb47548u32)).to_equal(true)
+        expect(_near(px4, 384, 165, 20, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 168, 8, 0xe1a863u32)).to_equal(true)
+
+    it "AC-4: ltr center, odd slack (95 px): starts at 39.27, not 39":
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(95, "text-align: center;", "ABC", 1)
+        step("1x (50,2) f7f0c9, (51,5) 8f677e")
+        expect(_near(px1, 96, 50, 2, 0xf7f0c9u32)).to_equal(true)
+        expect(_near(px1, 96, 51, 5, 0x8f677eu32)).to_equal(true)
+        val px4 = _render(95, "text-align: center;", "ABC", 4)
+        step("4x (156,28) ffffea, (161,22) d99956, (169,8) 112d6a")
+        expect(_near(px4, 384, 156, 28, 0xffffeau32)).to_equal(true)
+        expect(_near(px4, 384, 161, 22, 0xd99956u32)).to_equal(true)
+        expect(_near(px4, 384, 169, 8, 0x112d6au32)).to_equal(true)
+
+    it "AC-5: wrapped ltr right lines: each line takes its own exact pen":
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(40, "text-align: right;", "ABC ABC ABC", 1)
+        step("1x line 1 (9,2) 8fccf1, (12,4) 805856; line 2 (25,13) 797585")
+        expect(_near(px1, 96, 9, 2, 0x8fccf1u32)).to_equal(true)
+        expect(_near(px1, 96, 12, 4, 0x805856u32)).to_equal(true)
+        expect(_near(px1, 96, 25, 13, 0x797585u32)).to_equal(true)
+        val px4 = _render(40, "text-align: right;", "ABC ABC ABC", 4)
+        step("4x line 1 (26,22) f0cc8c; line 2 (105,45) 111827, (121,51) 3d1827")
+        expect(_near(px4, 384, 26, 22, 0xf0cc8cu32)).to_equal(true)
+        expect(_near(px4, 384, 105, 45, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 121, 51, 0x3d1827u32)).to_equal(true)
+
+    it "AC-6: ltr text-align:end paints like right":
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(96, "text-align: end;", "ABC", 1)
+        step("1x (79,6) f7e2c2, (83,2) 8fccf1, (86,4) 805856")
+        expect(_near(px1, 96, 79, 6, 0xf7e2c2u32)).to_equal(true)
+        expect(_near(px1, 96, 83, 2, 0x8fccf1u32)).to_equal(true)
+        expect(_near(px1, 96, 86, 4, 0x805856u32)).to_equal(true)
+        val px4 = _render(96, "text-align: end;", "ABC", 4)
+        step("4x (318,28) e1a86a, (325,15) b4673b, (331,9) 2e6ebb")
+        expect(_near(px4, 384, 318, 28, 0xe1a86au32)).to_equal(true)
+        expect(_near(px4, 384, 325, 15, 0xb4673bu32)).to_equal(true)
+        expect(_near(px4, 384, 331, 9, 0x2e6ebbu32)).to_equal(true)
+
+    it "AC-7: rtl center starts at 39.77 like ltr center":
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(96, "direction: rtl; text-align: center;", "ABC", 1)
+        step("1x (40,6) b4847e, (42,1) 795863")
+        expect(_near(px1, 96, 40, 6, 0xb4847eu32)).to_equal(true)
+        expect(_near(px1, 96, 42, 1, 0x795863u32)).to_equal(true)
+        val px4 = _render(96, "direction: rtl; text-align: center;", "ABC", 4)
+        step("4x (165,20) 111827, (168,8) e1a863")
+        expect(_near(px4, 384, 165, 20, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 168, 8, 0xe1a863u32)).to_equal(true)
+
+    it "AC-8: a right-aligned line with an inline span is not moved run by run":
+        # A multi-run line: layout places each run, and the paint pen
+        # fraction applies only to a run whose box is wider than its own
+        # width, so no run of this line moves alone. Passes on base too: it
+        # pins the 4x pixels where the line already matches Chrome. The 1x
+        # line is off by a pre-existing layout gap (the space between `hi`
+        # and the span is 1 px wider right-aligned than left-aligned).
+        # (285,16) 5b2d27 was dropped 2026-12-05: Chrome's `A` left leg sits
+        # there, but Simple's `A` is about 6 device px further left (row 16:
+        # Chrome legs at 285/291, Simple at 279/285), so that cell matched
+        # Simple's RIGHT leg by coincidence. Unhinted LCD text above DSF 1
+        # (lcd_text_unhinted_above_dsf1_chrome159_spec) changes that leg's
+        # edge; aligned on Chrome's `A`, the run is closer to Chrome
+        # (463 -> 422 px over 8).
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px4 = _render(96, "text-align: right;", "hi <span>ABC</span> yo", 4)
+        step("4x (249,28) 111827, (297,28) 111827, (303,8) 111827, (319,21) 111827")
+        expect(_near(px4, 384, 249, 28, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 297, 28, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 303, 8, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 319, 21, 0x111827u32)).to_equal(true)
+
+    it "AC-9: rtl start in a 17 px div (0.55 px slack) still takes the pen":
+        # The box is authored, not sized to the text: Chrome starts `A` at
+        # 0.546875. A slack-below-1px guard turned the pen off here.
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(17, "text-align: start; direction: rtl;", "ABC", 1)
+        step("1x (7,4) 805856, (9,2) f7daa7, (10,5) a56e63")
+        expect(_near(px1, 96, 7, 4, 0x805856u32)).to_equal(true)
+        expect(_near(px1, 96, 9, 2, 0xf7daa7u32)).to_equal(true)
+        expect(_near(px1, 96, 10, 5, 0xa56e63u32)).to_equal(true)
+        val px4 = _render(17, "text-align: start; direction: rtl;", "ABC", 4)
+        step("4x (2,28) e1a86a, (5,26) b46e3b, (6,25) 2e182d, (8,17) e1a863")
+        expect(_near(px4, 384, 2, 28, 0xe1a86au32)).to_equal(true)
+        expect(_near(px4, 384, 5, 26, 0xb46e3bu32)).to_equal(true)
+        expect(_near(px4, 384, 6, 25, 0x2e182du32)).to_equal(true)
+        expect(_near(px4, 384, 8, 17, 0xe1a863u32)).to_equal(true)
+
+    it "AC-10: right with text-indent:3.5px counts the indent rest once":
+        # Chrome ignores the indent on a right-aligned line (A at 79.546875);
+        # the pen must not stack on the indent's device offset at 4x.
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(96, "text-align: right; text-indent: 3.5px;", "ABC", 1)
+        step("1x (83,2) 8fccf1, (86,4) 805856, (88,3) f7d3a0")
+        expect(_near(px1, 96, 83, 2, 0x8fccf1u32)).to_equal(true)
+        expect(_near(px1, 96, 86, 4, 0x805856u32)).to_equal(true)
+        expect(_near(px1, 96, 88, 3, 0xf7d3a0u32)).to_equal(true)
+        val px4 = _render(96, "text-align: right; text-indent: 3.5px;", "ABC", 4)
+        step("4x (317,28) fffff8, (321,24) fff0c9, (322,22) f0cc8c, (323,19) f7daa0")
+        expect(_near(px4, 384, 317, 28, 0xfffff8u32)).to_equal(true)
+        expect(_near(px4, 384, 321, 24, 0xfff0c9u32)).to_equal(true)
+        expect(_near(px4, 384, 322, 22, 0xf0cc8cu32)).to_equal(true)
+        expect(_near(px4, 384, 323, 19, 0xf7daa0u32)).to_equal(true)
+
+    it "AC-11: center with text-indent:3.5px starts at 41.52":
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(96, "text-align: center; text-indent: 3.5px;", "ABC", 1)
+        step("1x (43,1) f0cc99, (46,4) caf0ff, (49,3) c3f0ff, (51,3) 6a7dbb")
+        expect(_near(px1, 96, 43, 1, 0xf0cc99u32)).to_equal(true)
+        expect(_near(px1, 96, 46, 4, 0xcaf0ffu32)).to_equal(true)
+        expect(_near(px1, 96, 49, 3, 0xc3f0ffu32)).to_equal(true)
+        expect(_near(px1, 96, 51, 3, 0x6a7dbbu32)).to_equal(true)
+        val px4 = _render(96, "text-align: center; text-indent: 3.5px;", "ABC", 4)
+        step("4x (165,28) ffffea, (169,22) fffff8, (170,20) fff7e4, (171,28) 111827")
+        expect(_near(px4, 384, 165, 28, 0xffffeau32)).to_equal(true)
+        expect(_near(px4, 384, 169, 22, 0xfffff8u32)).to_equal(true)
+        expect(_near(px4, 384, 170, 20, 0xfff7e4u32)).to_equal(true)
+        expect(_near(px4, 384, 171, 28, 0x111827u32)).to_equal(true)
+
+    it "AC-12: rtl start with text-indent:3.5px ends 3.5 px before the right edge":
+        # An rtl indent insets the line's right end: Chrome starts `A` at
+        # 76.046875 (96 - 3.5 - 16.453125).
+        if not file_exists(SANS):
+            skip("text_align_pen_phase_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px1 = _render(96, "direction: rtl; text-align: start; text-indent: 3.5px;", "ABC", 1)
+        step("1x (77,6) 79a8d6, (79,2) 7175ae, (80,5) 6a75b4")
+        expect(_near(px1, 96, 77, 6, 0x79a8d6u32)).to_equal(true)
+        expect(_near(px1, 96, 79, 2, 0x7175aeu32)).to_equal(true)
+        expect(_near(px1, 96, 80, 5, 0x6a75b4u32)).to_equal(true)
+        val px4 = _render(96, "direction: rtl; text-align: start; text-indent: 3.5px;", "ABC", 4)
+        step("4x (304,28) e1a86a, (307,26) b46e3b, (308,24) 713c27")
+        expect(_near(px4, 384, 304, 28, 0xe1a86au32)).to_equal(true)
+        expect(_near(px4, 384, 307, 26, 0xb46e3bu32)).to_equal(true)
+        expect(_near(px4, 384, 308, 24, 0x713c27u32)).to_equal(true)

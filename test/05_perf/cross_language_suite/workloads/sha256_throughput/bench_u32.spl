@@ -1,0 +1,116 @@
+# Width-matched u8/u32 streaming companion for SHA-256 (§3 width parity).
+# Matches the exact 4-round, 64 KiB checksum of sha256_throughput/bench.spl.
+fn sha256_u32_prefix(data: [u8], k_table: [u32], w: [u32], tail: [u8]) -> (u32, u32):
+    val n = data.len()
+    var h0: u32 = 0x6a09e667u32
+    var h1: u32 = 0xbb67ae85u32
+    var h2: u32 = 0x3c6ef372u32
+    var h3: u32 = 0xa54ff53au32
+    var h4: u32 = 0x510e527fu32
+    var h5: u32 = 0x9b05688cu32
+    var h6: u32 = 0x1f83d9abu32
+    var h7: u32 = 0x5be0cd19u32
+
+    val full_len = n & (~63)
+    val rem = n - full_len
+    val tail_len = if rem < 56: 64 else: 128
+    var t_i = 0
+    while t_i < rem:
+        tail[t_i] = data[full_len + t_i]
+        t_i = t_i + 1
+    tail[rem] = 0x80u8
+    t_i = rem + 1
+    while t_i < tail_len - 8:
+        tail[t_i] = 0u8
+        t_i = t_i + 1
+    val bit_len = n * 8
+    var s = 56
+    var b_pos = tail_len - 8
+    while s >= 0:
+        tail[b_pos] = ((bit_len >> s) & 0xff) as u8
+        b_pos = b_pos + 1
+        s = s - 8
+
+    val full_blocks = full_len >> 6
+    val total_blocks = full_blocks + (tail_len >> 6)
+    var blk = 0
+    while blk < total_blocks:
+        var i = 0
+        if blk < full_blocks:
+            var p = blk << 6
+            while i < 16:
+                val b0 = data[p] as u32
+                val b1 = data[p + 1] as u32
+                val b2 = data[p + 2] as u32
+                val b3 = data[p + 3] as u32
+                w[i] = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+                p = p + 4
+                i = i + 1
+        else:
+            var p = (blk - full_blocks) << 6
+            while i < 16:
+                val b0 = tail[p] as u32
+                val b1 = tail[p + 1] as u32
+                val b2 = tail[p + 2] as u32
+                val b3 = tail[p + 3] as u32
+                w[i] = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+                p = p + 4
+                i = i + 1
+        i = 16
+        while i < 64:
+            val w15 = w[i - 15]
+            val w2 = w[i - 2]
+            val s0 = ((w15 >> 7u32) | (w15 << 25u32)) ^ ((w15 >> 18u32) | (w15 << 14u32)) ^ (w15 >> 3u32)
+            val s1 = ((w2 >> 17u32) | (w2 << 15u32)) ^ ((w2 >> 19u32) | (w2 << 13u32)) ^ (w2 >> 10u32)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+            i = i + 1
+
+        var a = h0; var b = h1; var c = h2; var d = h3
+        var e = h4; var f = h5; var g = h6; var h = h7
+        i = 0
+        while i < 64:
+            val S1 = ((e >> 6u32) | (e << 26u32)) ^ ((e >> 11u32) | (e << 21u32)) ^ ((e >> 25u32) | (e << 7u32))
+            val ch = (e & f) ^ ((~e) & g)
+            val temp1 = h + S1 + ch + k_table[i] + w[i]
+            val S0 = ((a >> 2u32) | (a << 30u32)) ^ ((a >> 13u32) | (a << 19u32)) ^ ((a >> 22u32) | (a << 10u32))
+            val maj = (a & b) ^ (a & c) ^ (b & c)
+            val temp2 = S0 + maj
+            h = g; g = f; f = e; e = d + temp1
+            d = c; c = b; b = a; a = temp1 + temp2
+            i = i + 1
+
+        h0 = h0 + a; h1 = h1 + b
+        h2 = h2 + c; h3 = h3 + d
+        h4 = h4 + e; h5 = h5 + f
+        h6 = h6 + g; h7 = h7 + h
+        blk = blk + 1
+    (h0, h1 ^ h7)
+
+fn main():
+    val k_table: [u32] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32
+    ]
+    var buf: [u8] = [0u8; 65536]
+    var i = 0
+    while i < 65536:
+        buf[i] = ((i * 17 + 31) & 0xff) as u8
+        i = i + 1
+    var w: [u32] = [0u32; 64]
+    var tail: [u8] = [0u8; 128]
+    var acc0: u32 = 0u32
+    var acc1: u32 = 0u32
+    var r = 0
+    while r < 4:
+        val res = sha256_u32_prefix(buf, k_table, w, tail)
+        acc0 = acc0 ^ res.0
+        acc1 = acc1 + res.1
+        buf[0] = buf[0] + 1u8
+        r = r + 1
+    print "sha256={acc0},{acc1}"

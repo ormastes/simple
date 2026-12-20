@@ -1,0 +1,52 @@
+"""Trailing windows over optional U32 values with exact U64 sums."""
+
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+
+pub struct ProcessingDbWindowU32SumIr:
+    column: ProcessingDbJoinU32Column
+    # @allow(primitive_api) reason: Carries the trailing-window extent in source rows.
+    width: i64
+    # @allow(primitive_api) reason: Carries the observation threshold used to encode optional window results.
+    min_observations: i64
+
+pub struct ProcessingDbWindowU32Sum:
+    # @allow(primitive_api) reason: Preserves the optional exact U64 aggregate reconstructed from two native words.
+    sum: u64?
+    # @allow(primitive_api) reason: Reports the checked number of present rows in the window.
+    observations: i64
+
+pub const PROCESSING_DB_WINDOW_U32_MAX_ROWS: i64 = 16777216
+
+# @allow(primitive_api) reason: Validates the row count, width and observation threshold before computing native offsets.
+pub fn processing_db_window_u32_sum_shape_validation_reason(rows: i64, width: i64, min_observations: i64) -> text:
+    if rows < 0 or rows > PROCESSING_DB_WINDOW_U32_MAX_ROWS: return "db-window-input-limit"
+    if width < 1 or width > PROCESSING_DB_WINDOW_U32_MAX_ROWS: return "db-window-invalid-width"
+    if min_observations < 0 or min_observations > width:
+        return "db-window-invalid-min-observations"
+    "ok"
+
+pub fn processing_db_window_u32_sum_validation_reason(ir: ProcessingDbWindowU32SumIr) -> text:
+    val rows = ir.column.values.len()
+    if rows != ir.column.present.len(): return "db-window-validity-length-mismatch"
+    processing_db_window_u32_sum_shape_validation_reason(rows, ir.width, ir.min_observations)
+
+pub fn processing_db_window_u32_sum_cpu(ir: ProcessingDbWindowU32SumIr) -> Result<[ProcessingDbWindowU32Sum], text>:
+    val validation = processing_db_window_u32_sum_validation_reason(ir)
+    if validation != "ok": return Err(validation)
+
+    var sums: [ProcessingDbWindowU32Sum] = []
+    var total: u64 = 0u64
+    var observations: i64 = 0
+    for row in 0..ir.column.values.len():
+        if row >= ir.width:
+            val expired = row - ir.width
+            if ir.column.present[expired]:
+                total = total - ir.column.values[expired].to_u64()
+                observations = observations - 1
+        if ir.column.present[row]:
+            # At most 2^24 unsigned 32-bit values contribute to the sum.
+            total = total + ir.column.values[row].to_u64()
+            observations = observations + 1
+        val value: u64? = if observations >= ir.min_observations: Some(total) else: None
+        sums.push(ProcessingDbWindowU32Sum(sum: value, observations: observations))
+    Ok(sums)

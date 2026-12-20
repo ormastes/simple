@@ -1,0 +1,131 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+"""
+# Multi-column `auto` and implicit-column grid `%` padding basis (Chrome 159)
+
+`web_styles_with_painted_percent_padding` previously resolved grid item
+percent padding using `grid_track_sizes(grid_template_columns, basis, gap)`,
+which returns `[]` for any template containing `auto` (such as `auto 1fr`,
+`auto auto`, `100px auto`) and omits implicit columns (`grid-auto-columns`).
+When `columns` was empty, painted percent padding fell back to the full grid
+container width instead of the item's track or spanned grid area.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 headless, `--no-sandbox
+--disable-gpu --dump-dom`, `width:400px` grids, `.p{padding:10%;height:80px;
+box-sizing:border-box}`):
+
+| id | grid / item | Chrome x,w,paddingLeft |
+|----|-------------|------------------------|
+| a1 | `auto 1fr`, col 1 `width:80px` | `0,80,8px` |
+| a2 | `auto 1fr`, col 2 | `80,320,32px` |
+| b1 | `auto auto`, col 1 (40px child) | `0,180,18px` |
+| b2 | `auto auto`, col 2 (80px child) | `180,220,22px` |
+| c1 | `100px auto; gap:20px`, col 1 | `0,100,10px` |
+| c2 | `100px auto; gap:20px`, col 2 | `120,280,28px` |
+| d1 | `100px` / `grid-auto-columns:200px`, col 1 | `0,100,10px` |
+| d2 | `100px` / `grid-auto-columns:200px`, col 2 | `120,200,20px` |
+| e1 | `auto 100px; justify-content:center`, col 1 (`width:80px`) | `110,80,8px` |
+| e2 | `auto 100px; justify-content:center`, col 2 | `190,100,10px` |
+| f1 | `auto 100px 1fr; gap:20px`, `grid-column:1 / span 2` | `0,200,20px` |
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-PERCENT-PADDING-001 — painted percent padding resolves against resolved `auto` and implicit grid column tracks as in Chrome 159.
+"""
+# @tag: unit, browser_engine, layout, grid, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    LayoutResult, parse_html, build_child_index, extract_css_vw, compute_styles,
+    layout_selected
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_engine.{
+    web_styles_with_painted_percent_padding
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.g{{display:grid;width:400px}}.p{{padding:10%;height:80px;box-sizing:border-box;background:#00f;background-clip:content-box}}</style></head><body><div class=\"g\" style=\"grid-template-columns:auto 1fr\"><div id=\"a1\" class=\"p\" style=\"width:80px\"></div><div id=\"a2\" class=\"p\"></div></div><div class=\"g\" style=\"grid-template-columns:auto auto\"><div id=\"b1\" class=\"p\"><div style=\"width:40px;height:10px\"></div></div><div id=\"b2\" class=\"p\"><div style=\"width:80px;height:10px\"></div></div></div><div class=\"g\" style=\"grid-template-columns:100px auto;column-gap:20px\"><div id=\"c1\" class=\"p\"></div><div id=\"c2\" class=\"p\"></div></div><div class=\"g\" style=\"grid-template-columns:100px;grid-auto-columns:200px;column-gap:20px\"><div id=\"d1\" class=\"p\"></div><div id=\"d2\" class=\"p\" style=\"grid-column:2\"></div></div><div class=\"g\" style=\"grid-template-columns:auto 100px;justify-content:center\"><div id=\"e1\" class=\"p\" style=\"width:80px\"></div><div id=\"e2\" class=\"p\"></div></div><div class=\"g\" style=\"grid-template-columns:auto 100px 1fr;column-gap:20px\"><div style=\"width:80px;height:10px\"></div><div></div><div></div><div id=\"f1\" class=\"p\" style=\"grid-column:1 / span 2\"></div></div></body></html>"
+
+fn _id_idx(nodes, id: text) -> i32:
+    var i = 0
+    while i < nodes.len():
+        if nodes[i].id_attr == id:
+            return i as i32
+        i = i + 1
+    -1
+
+fn _painted_metrics(html: text, ids: [text]) -> [text]:
+    val nodes = parse_html(html)
+    val child_index = build_child_index(nodes)
+    val authored = compute_styles(nodes, extract_css_vw(html, 400, false), child_index, false, false)
+    val laid = layout_selected(
+        nodes, authored, child_index, [1], 400, 500,
+        LayoutResult(bx: [], by: [], bw: [], bh: [], wrap_starts: [], wrap_ends: [], intrinsic_widths: [], height: 0)
+    ).layout
+    val painted = web_styles_with_painted_percent_padding(nodes, authored, laid.bx, laid.bw)
+    var out: [text] = []
+    for id in ids:
+        val idx = _id_idx(nodes, id)
+        val x = laid.bx[idx]
+        val w = laid.bw[idx]
+        val pl = painted[idx].pad_l
+        out.push("{id}:{x},{w},{pl}")
+    out
+
+fn _blue_runs(px: [u32], dw: i32, y: i32) -> text:
+    var out = ""
+    var x = 0
+    var inr = false
+    var start = 0
+    while x <= dw:
+        var blue = false
+        if x < dw:
+            val v = px[y * dw + x]
+            val r = ((v >> 16u32) & 0xFFu32).to_i32()
+            val b = (v & 0xFFu32).to_i32()
+            blue = b > 128 and r < 128
+        if blue and not inr:
+            inr = true
+            start = x
+        if not blue and inr:
+            inr = false
+            out = out + " {start}..{x - 1}"
+        x = x + 1
+    out
+
+describe "Multi-column auto and implicit grid percent padding basis (Chrome 159)":
+    it "AC-1: painted percent padding resolves against resolved auto, 1fr, and implicit column tracks":
+        val got = _painted_metrics(PAGE, ["a1", "a2", "b1", "b2", "c1", "c2", "d1", "d2", "e1", "e2", "f1"])
+        expect(got[0]).to_equal("a1:0,80,8")
+        expect(got[1]).to_equal("a2:80,320,32")
+        expect(got[2]).to_equal("b1:0,180,18")
+        expect(got[3]).to_equal("b2:180,220,22")
+        expect(got[4]).to_equal("c1:0,100,10")
+        expect(got[5]).to_equal("c2:120,280,28")
+        expect(got[6]).to_equal("d1:0,100,10")
+        expect(got[7]).to_equal("d2:120,200,20")
+        expect(got[8]).to_equal("e1:110,80,8")
+        expect(got[9]).to_equal("e2:190,100,10")
+        expect(got[10]).to_equal("f1:0,200,20")
+
+    it "AC-2: background-clip:content-box renders Chrome's content boxes at device scale 1 and 4":
+        val p1 = simple_web_render_html_to_pixels_with_engine2d_backend(PAGE, 400, 500, "cpu_simd")
+        expect(_blue_runs(p1, 400, 40)).to_equal(" 8..71 112..367")
+        expect(_blue_runs(p1, 400, 120)).to_equal(" 18..161 202..377")
+        expect(_blue_runs(p1, 400, 200)).to_equal(" 10..89 148..371")
+        expect(_blue_runs(p1, 400, 280)).to_equal(" 10..89 140..299")
+        expect(_blue_runs(p1, 400, 360)).to_equal(" 118..181 200..279")
+        expect(_blue_runs(p1, 400, 450)).to_equal(" 20..179")
+        val p4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, 400, 500, 4, "cpu_simd")
+        expect(_blue_runs(p4, 1600, 40 * 4)).to_equal(" 32..287 448..1471")
+        expect(_blue_runs(p4, 1600, 120 * 4)).to_equal(" 72..647 808..1511")
+        expect(_blue_runs(p4, 1600, 200 * 4)).to_equal(" 40..359 592..1487")
+        expect(_blue_runs(p4, 1600, 280 * 4)).to_equal(" 40..359 560..1199")
+        expect(_blue_runs(p4, 1600, 360 * 4)).to_equal(" 472..727 800..1119")
+        expect(_blue_runs(p4, 1600, 450 * 4)).to_equal(" 80..719")

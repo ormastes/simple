@@ -1,0 +1,195 @@
+# @cover src/app/llm_caret/cs_main.spl 80%
+# @cover src/app/llm_caret/cs_gui.spl 80%
+# @cover src/app/llm_caret/a2ui/cs_session_store.spl 80%
+# @req REQ-A2UI-009 REQ-A2UI-011
+"""
+## Purpose and audience
+Purpose: Integration verification for Caret live TUI & GUI A2UI loops:
+`/a2ui watch <path>` + 200ms tick reload (`cs_a2ui_tick`), invalid SDN rollback
+preserving `/draft`, `/a2ui live on|off` status badge (`code_gen`/`comp_rev`/`variant`)
+in live frame output, `cs_render_gui_a2ui_html`, and `cs_handle_gui_a2ui_event`
+routing GUI clicks into `CaretA2uiSessionStore` / `CaretA2uiHost.dispatch_action`
+with `user_activated: true`, Message-only `/kill` inert delivery, and
+`sendDataModel: false`.
+Audience: Caret Suite TUI/GUI, A2UI runtime, and integration engineers.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_write, file_delete, dir_create_all}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, A2uiArgPresence, a2ui_obj_get, a2ui_value_as_text}
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard}
+use app.llm_caret.cs_dashboard.{cs_render}
+use app.llm_caret.a2ui.cs_session_store.{CaretA2uiSessionStore}
+use app.llm_caret.cs_gui.{cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event}
+use app.llm_caret.cs_main.{
+    cs_a2ui_reset_store,
+    cs_a2ui_step,
+    cs_a2ui_tick,
+    cs_a2ui_status_dashboard,
+    cs_a2ui_live_badge
+}
+
+fn _caret_watch_sdn_v1() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "title, root, children, 0, workspace, null, null, \"Text(text=\\\"Caret Watched v1\\\")\"\n" +
+    "status, root, children, 1, workspace, null, null, \"Text(text=$/view/status/summary)\"\n" +
+    "agents, root, children, 2, roster, null, null, \"List()\"\n" +
+    "agent, agents, children, 0, roster, \"/view/roster\", key, \"Column()\"\n" +
+    "agent_lbl, agent, children, 0, roster, null, null, \"Text(text=$label)\""
+
+fn _caret_watch_sdn_v2() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "title, root, children, 0, workspace, null, null, \"Text(text=\\\"Caret Watched v2\\\")\"\n" +
+    "status, root, children, 1, workspace, null, null, \"Text(text=$/view/status/summary)\"\n" +
+    "agents, root, children, 2, roster, null, null, \"List()\"\n" +
+    "agent, agents, children, 0, roster, \"/view/roster\", key, \"Column()\"\n" +
+    "agent_lbl, agent, children, 0, roster, null, null, \"Text(text=$label)\""
+
+fn _caret_watch_sdn_invalid() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "bad, root, children, 0, root_escalation, null, null, \"Text(text=\\\"Denied\\\")\""
+
+fn _caret_custom_v2_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    val s = match a2ui_obj_get(args, "search"):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+    Ok("gui_custom_v2:" + action_name + ":" + s)
+
+fn _sample_dash(sess: text) -> CsDashboard:
+    val alpha = CsAgent(agent_id: "alpha", spec: "claude", status: "running", pid: 101, pane_id: "%1", cpu_pct: 1.0, rss_mb: 64, detail: "")
+    val beta = CsAgent(agent_id: "beta", spec: "codex", status: "running", pid: 102, pane_id: "%2", cpu_pct: 2.0, rss_mb: 128, detail: "")
+    CsDashboard(
+        session: sess,
+        manager_status: "connected: smux",
+        agents: [alpha, beta],
+        selected: 0,
+        input: "",
+        log: [],
+        screen: ["caret ready"],
+        pins: [],
+        mru: []
+    )
+
+describe "Caret Live TUI and GUI A2UI Shell Integration":
+
+    it "REQ-A2UI-009 REQ-A2UI-011: supports /a2ui watch, tick auto-reload with rollback, /a2ui live on|off, and live badge rendering":
+        expect(dir_create_all("build/tmp")).to_equal(true)
+        val screen_path = "build/tmp/caret_live_watch.screen.sdn"
+        expect(file_write(screen_path, _caret_watch_sdn_v1())).to_equal(true)
+
+        cs_a2ui_reset_store()
+        var d = _sample_dash("caret_live_test")
+
+        step("Enable /a2ui watch <path> and preserve a draft")
+        val (d_draft, draft_out, q_draft) = cs_a2ui_step(d, "/a2ui draft keep_caret_draft")
+        expect(q_draft).to_equal(false)
+        expect(draft_out).to_contain("draft_seq=1")
+        d = d_draft
+
+        val (d_watch, watch_out, q_watch) = cs_a2ui_step(d, "/a2ui watch " + screen_path)
+        expect(q_watch).to_equal(false)
+        expect(watch_out).to_contain("watching " + screen_path)
+        d = d_watch
+
+        step("Verify live badge shows code_gen, comp_rev, and variant in live frame output")
+        val badge = cs_a2ui_live_badge("caret_live_test")
+        expect(badge).to_contain("gen=1")
+        expect(badge).to_contain("rev=")
+        expect(badge).to_contain("var=v1_standard")
+        val live_frame = cs_render(cs_a2ui_status_dashboard(d), 100, 24)
+        expect(live_frame).to_contain("a2ui[gen=1")
+
+        step("Unchanged poll is a no-op; modified .screen.sdn reloads on tick")
+        val (d_noop, changed_noop) = cs_a2ui_tick(d, 5000)
+        expect(changed_noop).to_equal(false)
+        d = d_noop
+
+        expect(file_write(screen_path, _caret_watch_sdn_v2())).to_equal(true)
+        val (d_rel, changed_rel) = cs_a2ui_tick(d, 5200)
+        expect(changed_rel).to_equal(true)
+        d = d_rel
+        expect(d.log.join("\n")).to_contain("reloaded " + screen_path)
+        val (_, html_v2, _) = cs_a2ui_step(d, "/a2ui html")
+        expect(html_v2).to_contain("Caret Watched v2")
+
+        step("Invalid .screen.sdn rolls back cleanly on tick while preserving /draft")
+        expect(file_write(screen_path, _caret_watch_sdn_invalid())).to_equal(true)
+        val (d_rb, changed_rb) = cs_a2ui_tick(d, 5400)
+        expect(changed_rb).to_equal(true)
+        d = d_rb
+        expect(d.log.join("\n")).to_contain("rollback")
+        val (_, html_still_v2, _) = cs_a2ui_step(d, "/a2ui html")
+        expect(html_still_v2).to_contain("Caret Watched v2")
+
+        step("Toggle /a2ui live off and back on")
+        val (_, off_out, _) = cs_a2ui_step(d, "/a2ui live off")
+        expect(off_out).to_equal("cs-a2ui live=off")
+        expect(cs_a2ui_live_badge("caret_live_test")).to_equal("")
+        val (_, on_out, _) = cs_a2ui_step(d, "/a2ui live on")
+        expect(on_out).to_contain("cs-a2ui live=on")
+        expect(cs_a2ui_live_badge("caret_live_test")).to_contain("gen=1")
+
+        val _del = file_delete(screen_path)
+
+    it "REQ-A2UI-009 REQ-A2UI-011: renders GUI A2UI HTML, routes GUI events with user_activated=true, preserves Message-only send and sendDataModel=false":
+        var store = CaretA2uiSessionStore.new()
+        var d = _sample_dash("caret_gui_test")
+
+        step("Route GUI draft and caret.select / caret.refresh clicks")
+        val sel_res = cs_handle_gui_a2ui_event(store, d, "a2ui-action", "caret.select|beta", 1000)
+        expect(sel_res.is_ok()).to_equal(true)
+        match sel_res:
+            case Ok(pair):
+                d = pair.0
+                expect(pair.1).to_contain("Selected beta")
+                expect(d.selected).to_equal(1)
+            case Err(_): expect(false).to_equal(true)
+
+        val ref_res = cs_handle_gui_a2ui_event(store, d, "a2ui-action", "caret.refresh|search=beta", 1001)
+        expect(ref_res.is_ok()).to_equal(true)
+        expect(store.session_draft_text("caret_gui_test", "/draft/search")).to_equal("beta")
+
+        step("Verify Message-only caret.send keeps slash-prefixed text inert and never executes /kill")
+        val draft_res = cs_handle_gui_a2ui_event(store, d, "a2ui-draft", "/draft/body|/kill alpha", 1002)
+        expect(draft_res.is_ok()).to_equal(true)
+        val send_res = cs_handle_gui_a2ui_event(store, d, "a2ui-action", "caret.send|", 1003)
+        expect(send_res.is_ok()).to_equal(true)
+        match send_res:
+            case Ok(pair):
+                d = pair.0
+                expect(pair.1).to_contain("Sent to beta")
+                expect(d.agents.len()).to_equal(2)
+            case Err(_): expect(false).to_equal(true)
+
+        step("Verify cs_render_gui_a2ui_html and wire JSON preserve sendDataModel: false")
+        match store.session_host("caret_gui_test"):
+            case None: expect(false).to_equal(true)
+            case Some(host):
+                match cs_render_gui_a2ui_html(host, d, 960, 600):
+                    case Ok(html):
+                        expect(html).to_contain("Caret Suite")
+                        expect(html).to_contain("data-viewport=\"960x600\"")
+                        expect(html).to_contain("data-code-gen=\"1\"")
+                    case Err(_): expect(false).to_equal(true)
+                match host.export_live_wire_messages():
+                    case Ok(msgs):
+                        expect(msgs.len()).to_equal(2)
+                        expect(msgs[0]).to_contain("\"sendDataModel\":false")
+                    case Err(_): expect(false).to_equal(true)
+
+        step("Hot-swap Caret handler variant and confirm GUI click routes through new generation")
+        expect(store.register_session_action_variant(
+            "caret_gui_test", "v2_gui", "caret_handler_abi_v1", _caret_custom_v2_handler, 1004
+        ).is_ok()).to_equal(true)
+        expect(store.handle_slash(d, [], "/a2ui hotswap v2_gui caret_handler_abi_v1", 1005).is_ok()).to_equal(true)
+        val v2_res = cs_handle_gui_a2ui_event(store, d, "a2ui-action", "caret.refresh|search=live", 1006)
+        expect(v2_res.is_ok()).to_equal(true)
+        match v2_res:
+            case Ok(pair):
+                expect(pair.1).to_contain("gui_custom_v2:caret.refresh:live")
+                expect(pair.1).to_contain("[gen=2:v2_gui]")
+            case Err(_): expect(false).to_equal(true)

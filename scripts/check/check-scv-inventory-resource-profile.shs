@@ -1,0 +1,245 @@
+#!/bin/sh
+# Collector for the executable SCV resource SSpec; no bootstrap or seed fallback.
+set -u
+
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script root)"
+    exit 2
+}
+ROOT_DIR=${ROOT_DIR:-$SCRIPT_ROOT}
+ADMISSION_ONLY=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2
+            shift 2
+            ;;
+        --help)
+            printf '%s\n' 'SCV_PROFILE_COMPILER=/absolute/admitted/stage2/simple sh scripts/check/check-scv-inventory-resource-profile.shs' \
+              'Compiles one native fixture, then measures scoped/baseline and batch/sequential at N/2N.' \
+              'Run test/05_perf/scv/compile_source_inventory_resource_profile_spec.spl for semantic/resource assertions.'
+            exit 0
+            ;;
+        --admission-only)
+            ADMISSION_ONLY=1
+            shift
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2
+            ;;
+    esac
+done
+
+[ -f "$ROOT_DIR/scripts/lib/host.shs" ] || {
+    echo "ERROR — nothing was checked (missing scripts/lib/host.shs under $ROOT_DIR)"
+    exit 2
+}
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT_DIR/scripts/lib/host.shs"
+cd "$ROOT_DIR" 2>/dev/null || {
+    echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"
+    exit 2
+}
+
+fail() {
+    echo "FAIL — SCV profile: $*"
+    exit 1
+}
+err() {
+    echo "ERROR — nothing was checked ($*)"
+    exit 2
+}
+
+sha256_file() {
+    host_sha256_file "$1" 2>/dev/null || return 1
+}
+receipt_value() {
+    [ -f "$1" ] && [ -r "$1" ] || return 2
+    awk -F= -v wanted="$2" '$1 == wanted {n++; value=substr($0,length($1)+2)} END {if (n != 1 || value == "") exit 1; print value}' "$1"
+}
+
+COMPILER=${SCV_PROFILE_COMPILER:-}
+[ -n "$COMPILER" ] && [ -x "$COMPILER" ] || err 'SCV_PROFILE_COMPILER must name an admitted pure-Simple executable'
+COMPILER_DIR=$(CDPATH= cd -- "$(dirname -- "$COMPILER")" 2>/dev/null && pwd -P) || err "cannot resolve compiler directory"
+COMPILER="$COMPILER_DIR/$(basename -- "$COMPILER")"
+PROVENANCE=$(dirname -- "$COMPILER")/stage2-provenance.receipt
+SANITY=$(dirname -- "$COMPILER")/stage2-sanity.receipt
+[ -f "$PROVENANCE" ] && [ -f "$SANITY" ] || err 'missing Stage 2 admission receipts'
+
+prov_schema=$(receipt_value "$PROVENANCE" schema) || fail 'invalid or missing provenance schema'
+[ "$prov_schema" = simple-bootstrap-stage2-parent-provenance-v1 ] || fail 'invalid provenance schema'
+sanity_schema=$(receipt_value "$SANITY" schema) || fail 'invalid or missing sanity schema'
+[ "$sanity_schema" = simple-bootstrap-stage2-parent-sanity-v1 ] || fail 'invalid sanity schema'
+prov_auth=$(receipt_value "$PROVENANCE" authority) || fail 'missing Stage 2 parent authority'
+case "$prov_auth" in
+    explicit-full-bootstrap-stage2-trust-root|admitted-pure-simple-runtime-stage2-trust-root) ;;
+    *) fail 'unsupported Stage 2 parent authority' ;;
+esac
+
+g_rc=0
+grep -qx 'stage2-provenance: pure-simple' "$PROVENANCE" || g_rc=$?
+[ "$g_rc" -le 1 ] || err 'failed reading provenance receipt'
+[ "$g_rc" -eq 0 ] || fail 'producer is not pure-Simple'
+
+g_rc=0
+grep -qx 'stage2-sanity: pass' "$SANITY" || g_rc=$?
+[ "$g_rc" -le 1 ] || err 'failed reading sanity receipt'
+[ "$g_rc" -eq 0 ] || fail 'producer sanity is not admitted'
+
+COMPILER_HASH=$(sha256_file "$COMPILER") || err 'failed hashing SCV_PROFILE_COMPILER'
+prov_cand=$(receipt_value "$PROVENANCE" candidate_sha256) || fail 'missing provenance candidate_sha256'
+[ "$prov_cand" = "$COMPILER_HASH" ] || fail 'provenance hash mismatch'
+sanity_cand=$(receipt_value "$SANITY" candidate_sha256) || fail 'missing sanity candidate_sha256'
+[ "$sanity_cand" = "$COMPILER_HASH" ] || fail 'sanity hash mismatch'
+
+ADMISSION=$(receipt_value "$PROVENANCE" admission_receipt_path) || fail 'missing admission_receipt_path in provenance'
+[ -f "$ADMISSION" ] || fail 'missing admission authority'
+sanity_adm=$(receipt_value "$SANITY" admission_receipt_path) || fail 'missing admission_receipt_path in sanity'
+[ "$sanity_adm" = "$ADMISSION" ] || fail 'admission authorities differ'
+ADMISSION_HASH=$(sha256_file "$ADMISSION") || err 'failed hashing admission receipt'
+prov_adm_sha=$(receipt_value "$PROVENANCE" admission_receipt_sha256) || fail 'missing provenance admission_receipt_sha256'
+[ "$prov_adm_sha" = "$ADMISSION_HASH" ] || fail 'admission hash mismatch'
+sanity_adm_sha=$(receipt_value "$SANITY" admission_receipt_sha256) || fail 'missing sanity admission_receipt_sha256'
+[ "$sanity_adm_sha" = "$ADMISSION_HASH" ] || fail 'sanity admission hash mismatch'
+adm_status=$(receipt_value "$ADMISSION" status) || fail 'missing admission status'
+[ "$adm_status" = admitted ] || fail 'producer is not admitted'
+adm_cand=$(receipt_value "$ADMISSION" candidate_sha256) || fail 'missing admission candidate_sha256'
+[ "$adm_cand" = "$COMPILER_HASH" ] || fail 'admission candidate mismatch'
+
+# Replay the canonical admission binding, including sanity/receiver evidence,
+# frozen runtime identity and source/tool snapshots. Receipt-shaped files with
+# self-consistent hashes are not admission authority by themselves.
+BOOTSTRAP_STAGE3_FACADE_PATH="$ROOT_DIR/scripts/check/lib/bootstrap-stage3-provenance.shs"
+export BOOTSTRAP_STAGE3_FACADE_PATH
+[ -f "$BOOTSTRAP_STAGE3_FACADE_PATH" ] || err "missing provenance facade: $BOOTSTRAP_STAGE3_FACADE_PATH"
+. "$BOOTSTRAP_STAGE3_FACADE_PATH" || err "failed loading provenance facade"
+
+for authority_file in "$COMPILER" "$PROVENANCE" "$SANITY" "$ADMISSION"; do
+    canon=$(bootstrap_stage3_canonical_file "$authority_file" 2>/dev/null) || fail 'noncanonical admission input'
+    [ "$canon" = "$authority_file" ] || fail 'noncanonical admission input'
+done
+
+ADMISSION_ROOT=$(dirname -- "$(dirname -- "$ADMISSION")")
+ADMITTED_CANDIDATE=$ADMISSION_ROOT/stage2-admitted/simple
+SOURCE_SNAPSHOT=$ADMISSION_ROOT/source-inputs-before.txt
+RUNTIME_SNAPSHOT=$ADMISSION_ROOT/runtime-admitted.txt
+TOOL_SNAPSHOT=$ADMISSION_ROOT/tool-authority-before.txt
+RUNTIME_DIR=$ADMISSION_ROOT/stage2-runtime-authority
+SANITY_EVIDENCE=$ADMISSION_ROOT/stage2-sanity.env
+RECEIVER_EVIDENCE=$ADMISSION_ROOT/stage2-receiver.env
+RECEIVER_LOG=$ADMISSION_ROOT/stage2-receiver.log
+ARGS_HASH=$(receipt_value "$ADMISSION" build_args_sha256) || fail 'missing admitted build arguments'
+SIMPLE_ABI_POLICY=v1
+export SIMPLE_ABI_POLICY
+bootstrap_stage3_verify_stage2_admission_receipt \
+    "$ADMISSION" "$ADMISSION" "$ADMITTED_CANDIDATE" "$ADMITTED_CANDIDATE" \
+    "$SOURCE_SNAPSHOT" "$SOURCE_SNAPSHOT" "$RUNTIME_SNAPSHOT" "$RUNTIME_SNAPSHOT" \
+    "$RUNTIME_DIR" "$RUNTIME_DIR" "$TOOL_SNAPSHOT" "$TOOL_SNAPSHOT" "$ARGS_HASH" \
+    "$SANITY_EVIDENCE" "$SANITY_EVIDENCE" "$ADMISSION_ROOT" \
+    "$RECEIVER_EVIDENCE" "$RECEIVER_EVIDENCE" "$RECEIVER_LOG" "$RECEIVER_LOG" \
+    "$ROOT_DIR" || fail 'canonical Stage 2 admission validation failed'
+admitted_hash=$(sha256_file "$ADMITTED_CANDIDATE") || err 'failed hashing admitted candidate'
+[ "$admitted_hash" = "$COMPILER_HASH" ] || fail 'admitted candidate differs from requested compiler'
+for binding in source_snapshot_sha256 runtime_snapshot_sha256 tool_authority_sha256; do
+    p_bind=$(receipt_value "$PROVENANCE" "$binding") || fail "missing provenance $binding"
+    a_bind=$(receipt_value "$ADMISSION" "$binding") || fail "missing admission $binding"
+    [ "$p_bind" = "$a_bind" ] || fail "parent $binding binding mismatch"
+done
+
+if [ "$ADMISSION_ONLY" -eq 1 ]; then
+    printf 'admission_validated=yes\n'
+    echo "PASS — Stage 2 admission verified for SCV resource profile"
+    exit 0
+fi
+
+TIMEOUT=${SCV_TIMEOUT_BIN:-}
+if [ -z "$TIMEOUT" ]; then
+    if command -v timeout >/dev/null 2>&1; then TIMEOUT=$(command -v timeout);
+    elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT=$(command -v gtimeout);
+    else err 'timeout or gtimeout is required for bounded measurement'; fi
+fi
+[ -x "$TIMEOUT" ] || command -v "$TIMEOUT" >/dev/null 2>&1 || err "timeout tool not executable: $TIMEOUT"
+
+TIME_BIN=${SCV_TIME_BIN:-/usr/bin/time}
+[ -x "$TIME_BIN" ] || command -v "$TIME_BIN" >/dev/null 2>&1 || err "GNU/BSD time tool unavailable: $TIME_BIN"
+
+TIME_STYLE=${SCV_TIME_STYLE:-}
+if [ -z "$TIME_STYLE" ]; then
+    case "$(host_os)" in
+        macos) TIME_STYLE=darwin ;;
+        linux) TIME_STYLE=linux ;;
+        *) err 'peak RSS collector supports Darwin and Linux (or SCV_TIME_STYLE override)' ;;
+    esac
+fi
+
+[ -f "$ROOT_DIR/test/fixtures/scv_inventory_memory/profile.spl" ] ||
+    err 'missing fixture test/fixtures/scv_inventory_memory/profile.spl'
+
+mkdir -p "$ROOT_DIR/build" 2>/dev/null || err "cannot create build directory under $ROOT_DIR"
+BUILD_DIR=$(mktemp -d "$ROOT_DIR/build/scv-resource-profile.XXXXXX" 2>/dev/null) || err 'mktemp failed'
+trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
+printf 'SCV evidence: %s\n' "$BUILD_DIR" >&2
+printf 'compiler_sha256=%s\n' "$COMPILER_HASH"
+
+measured=0
+measure() {
+    row=$1
+    limit=$2
+    shift 2
+    result=0
+    if [ "$TIME_STYLE" = darwin ]; then
+        "$TIMEOUT" -k 3 "$limit" "$TIME_BIN" -lp "$@" >"$BUILD_DIR/$row.out" 2>"$BUILD_DIR/$row.time" || result=$?
+        [ -f "$BUILD_DIR/$row.time" ] || err "$row missing time receipt"
+        rss=$(awk '/maximum resident set size/ {print $1}' "$BUILD_DIR/$row.time" 2>/dev/null) || err "$row failed parsing RSS"
+        elapsed=$(awk '$1 == "real" {printf "%.0f", $2 * 1000000}' "$BUILD_DIR/$row.time" 2>/dev/null) || err "$row failed parsing elapsed"
+    else
+        "$TIMEOUT" -k 3 "$limit" "$TIME_BIN" -f 'SCV_RSS_KIB=%M\nSCV_WALL_SECONDS=%e' "$@" >"$BUILD_DIR/$row.out" 2>"$BUILD_DIR/$row.time" || result=$?
+        [ -f "$BUILD_DIR/$row.time" ] || err "$row missing time receipt"
+        rss=$(awk -F= '$1 == "SCV_RSS_KIB" {printf "%.0f", $2 * 1024}' "$BUILD_DIR/$row.time" 2>/dev/null) || err "$row failed parsing RSS"
+        elapsed=$(awk -F= '$1 == "SCV_WALL_SECONDS" {printf "%.0f", $2 * 1000000}' "$BUILD_DIR/$row.time" 2>/dev/null) || err "$row failed parsing elapsed"
+    fi
+    if [ "$result" -ge 126 ]; then
+        err "$row tool failed to execute (exit $result)"
+    fi
+    if [ "$result" -ne 0 ]; then
+        tail -n 8 "$BUILD_DIR/$row.out" >&2
+        tail -n 8 "$BUILD_DIR/$row.time" >&2
+        fail "$row failed (exit $result); no completed profile"
+    fi
+    case "$rss" in ''|*[!0-9]*) fail "$row missing numeric peak RSS" ;; esac
+    case "$elapsed" in ''|*[!0-9]*) fail "$row missing numeric wall time" ;; esac
+    [ "$rss" -gt 0 ] && [ "$rss" -lt 1000000000 ] || fail "$row exceeded strict 1 GB peak RSS cap ($rss bytes)"
+    printf '%s_peak_rss_bytes=%s\n' "$row" "$rss"
+    if [ "$row" = compile ]; then
+        [ "$elapsed" -gt 0 ] || fail 'compile wall time is not measurable'
+        printf 'compile_elapsed_us=%s\n' "$elapsed"
+    else
+        g_rc=0
+        done_cnt=$(grep -c '^SCV_PROFILE_DONE$' "$BUILD_DIR/$row.out") || g_rc=$?
+        [ "$g_rc" -le 1 ] || err "$row failed scanning profile output"
+        [ "${done_cnt:-0}" = 1 ] || fail "$row missing native completion"
+        for field in count elapsed_us digest live_allocations; do
+            value=$(receipt_value "$BUILD_DIR/$row.out" "$field") || fail "$row missing/duplicate $field"
+            printf '%s_%s=%s\n' "$row" "$field" "$value"
+        done
+    fi
+    measured=$((measured + 1))
+}
+
+# Bare positional native-build is the admitted Stage 2 entry. Direct mode is
+# a micro compile, not the full jobs=8 SCV coordinator qualification.
+measure compile 180 env SIMPLE_LIB="$ROOT_DIR/src" SIMPLE_RUNTIME_PATH="$RUNTIME_DIR" \
+    SIMPLE_BOOTSTRAP_STAGE3_REQUESTED_ROUTE=direct SIMPLE_NO_STUB_FALLBACK=1 \
+    SIMPLE_PACKAGE_INDEX_COLD_INIT=1 SIMPLE_NATIVE_BUILD_CLEAN=1 "$COMPILER" native-build \
+    test/fixtures/scv_inventory_memory/profile.spl -o "$BUILD_DIR/profile"
+[ -x "$BUILD_DIR/profile" ] || fail 'compiler did not produce an executable'
+for mode in scoped baseline batch sequential; do
+    measure "${mode}_n" 60 "$BUILD_DIR/profile" "--$mode"
+    measure "${mode}_double" 60 "$BUILD_DIR/profile" "--$mode" --double
+done
+after_hash=$(sha256_file "$COMPILER") || err 'failed re-hashing compiler after measurement'
+[ "$after_hash" = "$COMPILER_HASH" ] || fail 'compiler changed during measurement'
+[ "$measured" -eq 9 ] || err "expected 9 measurements, got $measured"
+printf 'complete=yes\n'
+echo "PASS — $measured SCV resource profile measurements checked (compile + 4 modes x N/2N)"

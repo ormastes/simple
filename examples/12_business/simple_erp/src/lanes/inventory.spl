@@ -1,0 +1,75 @@
+# Inventory Lane — multi-warehouse stock, moving-average cost, and guarded moves
+
+use framework.guarded.{Tenant, Actor, Session, WriteResult, gate_write_for}
+use framework.registry.{LaneDef}
+
+struct StockItem:
+    val id: i64
+    val sku: text
+    val name: text
+    val warehouse: text
+    val on_hand: i64
+    val reserved: i64
+    val reorder_point: i64
+    val unit_cost_minor: i64
+
+struct StockMove:
+    val id: i64
+    val sku: text
+    val from_warehouse: text
+    val to_warehouse: text
+    val qty: i64
+    val unit_cost_minor: i64
+    val kind: text
+
+pub fn validate_stock_item(item: StockItem) -> bool:
+    return (item.id > 0 and item.sku.len() > 0 and item.name.len() > 0 and item.warehouse.len() > 0 and item.on_hand >= 0 and item.reserved >= 0 and item.reserved <= item.on_hand and item.reorder_point >= 0 and item.unit_cost_minor >= 0)
+
+pub fn validate_stock_move(mv: StockMove) -> bool:
+    val valid_kind = (mv.kind == "receipt" or mv.kind == "issue" or mv.kind == "transfer" or mv.kind == "adjust")
+    return (mv.id > 0 and mv.sku.len() > 0 and mv.qty > 0 and mv.unit_cost_minor >= 0 and valid_kind)
+
+pub fn available_qty(item: StockItem) -> i64:
+    return item.on_hand - item.reserved
+
+pub fn needs_reorder(item: StockItem) -> bool:
+    return available_qty(item) <= item.reorder_point
+
+pub fn receive_stock(item: StockItem, qty: i64, unit_cost_minor: i64) -> StockItem:
+    if qty <= 0 or unit_cost_minor < 0:
+        return item
+    val total_qty = item.on_hand + qty
+    val total_val = item.on_hand * item.unit_cost_minor + qty * unit_cost_minor
+    val avg_cost = total_val / total_qty
+    return StockItem { id: item.id, sku: item.sku, name: item.name, warehouse: item.warehouse, on_hand: total_qty, reserved: item.reserved, reorder_point: item.reorder_point, unit_cost_minor: avg_cost }
+
+pub fn reserve_stock(item: StockItem, qty: i64) -> StockItem:
+    if qty <= 0 or qty > available_qty(item):
+        return item
+    return StockItem { id: item.id, sku: item.sku, name: item.name, warehouse: item.warehouse, on_hand: item.on_hand, reserved: item.reserved + qty, reorder_point: item.reorder_point, unit_cost_minor: item.unit_cost_minor }
+
+pub fn release_reservation(item: StockItem, qty: i64) -> StockItem:
+    if qty <= 0 or qty > item.reserved:
+        return item
+    return StockItem { id: item.id, sku: item.sku, name: item.name, warehouse: item.warehouse, on_hand: item.on_hand, reserved: item.reserved - qty, reorder_point: item.reorder_point, unit_cost_minor: item.unit_cost_minor }
+
+pub fn issue_stock(item: StockItem, qty: i64) -> StockItem:
+    if qty <= 0 or qty > available_qty(item):
+        return item
+    return StockItem { id: item.id, sku: item.sku, name: item.name, warehouse: item.warehouse, on_hand: item.on_hand - qty, reserved: item.reserved, reorder_point: item.reorder_point, unit_cost_minor: item.unit_cost_minor }
+
+pub fn stock_valuation(items: [StockItem]) -> i64:
+    var total = 0
+    for item in items:
+        total = total + item.on_hand * item.unit_cost_minor
+    return total
+
+pub fn reorder_alert_count(items: [StockItem]) -> i64:
+    var count = 0
+    for item in items:
+        if needs_reorder(item):
+            count = count + 1
+    return count
+
+pub fn submit_stock_move_write(lanes: [LaneDef], session: Session, tenant: Tenant, user: Actor, mv: StockMove, key: text, used_keys: [text]) -> WriteResult:
+    return gate_write_for(lanes, session, tenant, user, "inventory.write", validate_stock_move(mv), key, used_keys)

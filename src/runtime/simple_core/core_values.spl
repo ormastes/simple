@@ -1,0 +1,802 @@
+# Pure-Simple `simple-core` ABI subset.
+#
+# This file intentionally implements only runtime symbols that do not require
+# host memory, string, stdio, time, or process primitives.
+
+@unsafe(reason: "raw tagged enum projection ABI; contract: caller supplies enum-tagged value", capabilities: [ffi])
+extern fn rt_enum_discriminant(value: i64) -> i64
+@unsafe(reason: "raw tagged enum projection ABI; contract: caller supplies enum-tagged value", capabilities: [ffi])
+extern fn rt_enum_id(value: i64) -> i64
+@unsafe(reason: "raw tagged enum projection ABI; contract: caller supplies enum-tagged value", capabilities: [ffi])
+extern fn rt_enum_payload(value: i64) -> i64
+@unsafe(reason: "raw libc zeroed allocation ABI; contract: zero sentinel means failure", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: i64, size: i64) -> i64
+@unsafe(reason: "raw libc owned allocation release ABI", capabilities: [ffi, raw_ptr])
+extern fn free(ptr: i64)
+@unsafe(reason: "raw pointer i64 load ABI; contract: caller establishes alignment and bounds", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "raw pointer i64 store ABI; contract: caller establishes alignment and bounds", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "raw float bit projection ABI; contract: preserves exact IEEE-754 bits", capabilities: [ffi])
+extern fn spl_f64_to_bits(value: f64) -> i64
+@unsafe(reason: "bit-preserving IEEE-754 reconstruction ABI", capabilities: [ffi])
+extern fn spl_bits_to_f64(bits: i64) -> f64
+@unsafe(reason: "raw process abort ABI; contract: never returns", capabilities: [ffi])
+extern fn abort()
+@unsafe(reason: "raw transient-tracking runtime note ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_transient_note(ptr: i64, kind: i64) -> i64
+@unsafe(reason: "pure core allocation owner ABI; contract: zero means no active scope owner", capabilities: [ffi])
+extern fn rt_allocation_owner_identity_v1() -> i64
+@unsafe(reason: "query transient array scope state (0=idle, 1=active, 2=paused)", capabilities: [ffi])
+extern fn rt_transient_array_scope_state_v1() -> i64
+@unsafe(reason: "registers a privately constructed numeric box with an invocation owner", capabilities: [ffi])
+extern fn snapshot_owner_record(owner: i64, value: i64, kind: i64) -> i64
+
+@when(os="linux"):
+@when(arch="aarch64"):
+@unsafe(reason: "query process-lifetime lock publication before entering the numeric registry", capabilities: [ffi])
+extern fn core_runtime_metadata_lock_ready_v1() -> bool
+@unsafe(reason: "acquire allocator metadata slot zero for a numeric registry operation", capabilities: [ffi])
+extern fn core_runtime_metadata_lock_v1(slot: i64) -> bool
+@unsafe(reason: "release allocator metadata acquired on this thread", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_metadata_unlock_v1(slot: i64) -> bool
+@unsafe(reason: "observe generation publication independently of the metadata locks", capabilities: [ffi])
+extern fn core_runtime_allocation_generation_ready_v1() -> bool
+@unsafe(reason: "record a fresh numeric allocation before publication", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_register_v1(address: i64) -> i64
+@unsafe(reason: "reserve the live allocation before unpublishing its numeric box", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_claim_v1(address: i64, expected: i64) -> i64
+@unsafe(reason: "retire only the claimed identity after physical release", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_finish_v1(address: i64, claimed: i64) -> bool
+@unsafe(reason: "restore a claimed identity when the numeric registry rejects removal", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_cancel_v1(address: i64, claimed: i64) -> bool
+@unsafe(reason: "stop without cleanup if ownership of the numeric registry is lost", capabilities: [ffi])
+extern fn _exit(code: i32)
+@end
+@end
+
+val CORE_VALUE_FLAG_SNAPSHOT_OWNER = 4294967296
+val CORE_VALUE_FLAG_RC_ROOTED = 8589934592
+
+# The allocator generation table also uses slot zero. Calls to that table,
+# transient notes and snapshot callbacks must run outside this critical section.
+fn core_values_registry_enter() -> bool:
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi]):
+        if core_runtime_metadata_lock_ready_v1():
+            if not core_runtime_metadata_lock_v1(0): _exit(127)
+            return true
+    @end
+    @end
+    false
+
+fn core_values_registry_leave(locked: bool):
+    if not locked: return
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if not core_runtime_metadata_unlock_v1(0): _exit(127)
+    @end
+    @end
+
+# Zero denotes the legacy single-threaded path. A negative result prevents
+# allocation publication or reclamation. An exact drain never accepts zero.
+fn core_values_register_generation(ptr: i64) -> i64:
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if core_runtime_allocation_generation_ready_v1():
+            val generation = core_runtime_allocation_generation_register_v1(ptr)
+            return if generation > 0: generation else: -1
+    @end
+    @end
+    0
+
+fn core_values_claim_generation(ptr: i64, expected: i64) -> i64:
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if core_runtime_allocation_generation_ready_v1():
+            return core_runtime_allocation_generation_claim_v1(ptr, expected)
+    @end
+    @end
+    return if expected == 0: 0 else: -1
+
+fn core_values_complete_claim(ptr: i64, claimed: i64, removed: bool):
+    if removed: _sffi_core_values_free(ptr)
+    if claimed <= 0: return
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if removed:
+            # A genuine fresh allocation may already have replaced the record.
+            val _ = core_runtime_allocation_generation_finish_v1(ptr, claimed)
+        elif not core_runtime_allocation_generation_cancel_v1(ptr, claimed):
+            _exit(127)
+    @end
+    @end
+
+@always_inline
+fn _sffi_core_values_enum_discriminant(value: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_enum_discriminant(value)
+
+@always_inline
+fn _sffi_core_values_enum_id(value: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_enum_id(value)
+
+@always_inline
+fn _sffi_core_values_enum_payload(value: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_enum_payload(value)
+
+@always_inline
+fn _sffi_core_values_calloc(count: i64, size: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        calloc(count, size)
+
+@always_inline
+fn _sffi_core_values_load_i64(ptr: i64, offset: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_load_i64(ptr, offset)
+
+@always_inline
+fn _sffi_core_values_store_i64(ptr: i64, offset: i64, value: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_i64(ptr, offset, value)
+
+@always_inline
+fn _sffi_core_values_f64_to_bits(value: f64) -> i64:
+    unsafe(capabilities: [ffi]):
+        spl_f64_to_bits(value)
+
+@always_inline
+fn _sffi_core_values_bits_to_f64(bits: i64) -> f64:
+    unsafe(capabilities: [ffi]):
+        spl_bits_to_f64(bits)
+
+@always_inline
+fn _sffi_core_values_free(ptr: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        free(ptr)
+
+@always_inline
+fn _sffi_core_values_abort():
+    unsafe(capabilities: [ffi]):
+        abort()
+
+@always_inline
+fn _sffi_core_values_transient_note(ptr: i64, kind: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_simple_core_transient_note(ptr, kind)
+
+@always_inline
+fn _sffi_core_values_transient_scope_state() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_state_v1()
+
+fn snapshot_scope_matches(scope: i64) -> bool:
+    if scope <= 0: return false
+    unsafe(capabilities: [ffi]):
+        rt_allocation_owner_identity_v1() == scope
+
+pub fn __simple_runtime_init() -> i64:
+    return 0
+
+pub fn __simple_runtime_shutdown() -> i64:
+    # Shutdown runs after workers stop. Retire each allocation before
+    # dropping the table, rechecking the same bucket after backshift.
+    var index = 0
+    while true:
+        val locked = core_values_registry_enter()
+        if core_values_float_registry_len == 0:
+            val storage = core_values_float_registry_items
+            core_values_float_registry_items = 0
+            core_values_float_registry_cap = 0
+            core_values_registry_leave(locked)
+            if storage > 0: _sffi_core_values_free(storage)
+            return 0
+        var ptr = 0
+        while index < core_values_float_registry_cap and ptr == 0:
+            ptr = _sffi_core_values_load_i64(core_values_float_registry_items, index * 8) & -8
+            if ptr == 0: index = index + 1
+        core_values_registry_leave(locked)
+        if ptr <= 0 or not core_values_drop_box(ptr, 0, 0, 0): return -1
+    return -1
+
+pub fn rt_value_int(value: i64) -> i64:
+    if value < -1152921504606846976 or value > 1152921504606846975:
+        return core_values_numeric_box(0x494E5431, value)
+    return value << 3
+
+pub fn rt_value_int_wide(value: i64) -> i64:
+    return rt_value_int(value)
+
+# Numeric boxes share the existing owned membership table and shutdown sweep.
+# Membership precedes every header read. Ordinary wide Int/UInt constructors
+# create persistent leaves. Snapshot callers explicitly request a scope owner.
+fn core_values_allocate_numeric_box(kind: i64, bits: i64, owner: i64, snapshot_integer: bool) -> i64:
+    val size = if owner > 0: 24 else: 16
+    val ptr = _sffi_core_values_calloc(1, size)
+    if ptr < 1: return 3
+    _sffi_core_values_store_i64(ptr, 0, kind)
+    _sffi_core_values_store_i64(ptr, 8, bits)
+    if owner > 0: _sffi_core_values_store_i64(ptr, 16, owner)
+    val generation = core_values_register_generation(ptr)
+    if generation < 0:
+        _sffi_core_values_free(ptr)
+        return 3
+    val locked = core_values_registry_enter()
+    val registered = core_values_float_register(ptr, snapshot_integer)
+    core_values_registry_leave(locked)
+    if not registered:
+        val claimed = core_values_claim_generation(ptr, generation)
+        if claimed >= 0: core_values_complete_claim(ptr, claimed, true)
+        return 3
+    ptr | 1
+
+fn core_values_numeric_box(kind: i64, bits: i64) -> i64:
+    core_values_allocate_numeric_box(kind, bits, 0, false)
+
+pub fn numeric_box_kind(value: i64) -> i64:
+    if (value & 7) != 1: return 0
+    val ptr = value & -8
+    val locked = core_values_registry_enter()
+    var kind = 0
+    if core_values_float_find(ptr):
+        kind = _sffi_core_values_load_i64(ptr, 0) & 4294967295
+    core_values_registry_leave(locked)
+    kind
+
+# Validate membership and copy the payload under a single lock. A requested
+# kind of zero accepts either integer width, never a floating-point box.
+fn core_values_numeric_bits(value: i64, wanted: i64, fallback: i64) -> i64:
+    if value < 4096 or (value & 7) != 1: return fallback
+    val ptr = value & -8
+    val locked = core_values_registry_enter()
+    var bits = fallback
+    if core_values_float_find(ptr):
+        val kind = _sffi_core_values_load_i64(ptr, 0) & 4294967295
+        if (wanted != 0 and kind == wanted) or (wanted == 0 and (kind == 0x494E5431 or kind == 0x55494E54)):
+            bits = _sffi_core_values_load_i64(ptr, 8)
+    core_values_registry_leave(locked)
+    bits
+
+pub fn signed_integer_is_valid(value: i64) -> i64:
+    if (value & 7) == 0: return 1
+    if numeric_box_kind(value) == 0x494E5431: return 1
+    0
+
+pub fn rt_value_as_int(value: i64) -> i64:
+    core_values_numeric_bits(value, 0, value >> 3)
+
+pub fn rt_value_as_int_wide(value: i64) -> i64:
+    if (value & 7) == 1:
+        return core_values_numeric_bits(value, 0x494E5431, value)
+    value >> 3
+
+pub fn rt_value_unbox_int(value: i64) -> i64:
+    rt_value_as_int(value)
+
+pub fn rt_value_u64(bits: i64) -> i64:
+    return core_values_numeric_box(0x55494E54, bits)
+
+pub fn rt_value_as_u64(value: i64) -> i64:
+    core_values_numeric_bits(value, 0, value >> 3)
+
+# Snapshot boxes must stay private until a typed caller transfers the leaves.
+# Generic graph promotion does not traverse wide integer boxes.
+fn core_values_snapshot_box(kind: i64, bits: i64, transient_kind: i64) -> i64:
+    val value = core_values_allocate_numeric_box(kind, bits, 0, transient_kind == 9)
+    if value == 3: return 3
+    val ptr = value & -8
+    if _sffi_core_values_transient_note(ptr, transient_kind) != 1:
+        val _ = core_values_drop_box(ptr, 0, 0, 0)
+        return 3
+    value
+
+# reason: native snapshot ABI carries the allocator scope id and tagged word
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_box_i64_v1(scope: i64, value: i64) -> i64:
+    if not snapshot_scope_matches(scope): return 3
+    if value >= -1152921504606846976 and value <= 1152921504606846975:
+        return value << 3
+    core_values_snapshot_box(0x494E5431, value, 9)
+
+# reason: native snapshot ABI carries unsigned bits without signed conversion
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_box_u64_v1(scope: i64, bits: i64) -> i64:
+    if not snapshot_scope_matches(scope): return 3
+    core_values_snapshot_box(0x55494E54, bits, 9)
+
+# reason: native snapshot ABI carries exact IEEE-754 bits
+@allow(primitive_api)
+pub fn snapshot_box_f64_bits(scope: i64, bits: i64) -> i64:
+    if not snapshot_scope_matches(scope): return 3
+    core_values_snapshot_box(0x464C5431, bits, 5)
+
+# reason: native snapshot ABI projects validated float bits
+@allow(primitive_api)
+pub fn snapshot_f64_bits(value: i64) -> i64:
+    core_values_numeric_bits(value, 0x464C5431, 0)
+
+# reason: codec supplies its invocation identity, numeric kind and exact bits
+@allow(primitive_api)
+pub fn snapshot_owner_box(owner: i64, kind: i64, bits: i64) -> i64:
+    if owner <= 0: return 3
+    var tag = 0x494E5431
+    var transient_kind = 9
+    if kind == 1:
+        if bits >= -1152921504606846976 and bits <= 1152921504606846975:
+            return bits << 3
+    elif kind == 2:
+        tag = 0x55494E54
+    elif kind == 3:
+        tag = 0x464C5431
+        transient_kind = 5
+    else:
+        return 3
+    # Ordinary boxes leave the upper kind word zero. An owned box extends
+    # its allocation with an invocation identity while retaining the numeric ABI.
+    val value = core_values_allocate_numeric_box(tag | 4294967296, bits, owner, false)
+    if value == 3: return 3
+    val ptr = value & -8
+    unsafe(capabilities: [ffi]):
+        if snapshot_owner_record(owner, value, transient_kind) == 0:
+            val _ = core_values_drop_box(ptr, 0, owner, 0)
+            return 3
+    value
+
+# reason: identifies an invocation-owned numeric runtime word
+@allow(primitive_api)
+pub fn snapshot_box_owner(value: i64) -> i64:
+    if (value & 7) != 1: return 0
+    val ptr = value & -8
+    val locked = core_values_registry_enter()
+    var owner = 0
+    if core_values_float_find(ptr):
+        if (_sffi_core_values_load_i64(ptr, 0) & 4294967296) != 0:
+            owner = _sffi_core_values_load_i64(ptr, 16)
+    core_values_registry_leave(locked)
+    owner
+
+# reason: transfer commits a previously validated extended numeric header
+@allow(primitive_api)
+pub fn snapshot_box_transfer_checked(value: i64, parent: i64):
+    if parent <= 0 or (value & 7) != 1: return
+    val ptr = value & -8
+    val locked = core_values_registry_enter()
+    if core_values_float_find(ptr):
+        if (_sffi_core_values_load_i64(ptr, 0) & 4294967296) != 0:
+            _sffi_core_values_store_i64(ptr, 16, parent)
+    core_values_registry_leave(locked)
+
+# reason: the invocation ledger supplies its expected numeric box generation
+@allow(primitive_api)
+pub fn snapshot_owner_box_reclaim(owner: i64, value: i64):
+    if owner <= 0 or (value & 7) != 1: return
+    val _ = core_values_drop_box(value & -8, 0, owner, 0)
+
+# reason: cross-module core membership ABI takes a tagged word
+@allow(primitive_api)
+pub fn snapshot_integer_box_is_valid(value: i64) -> i64:
+    val kind = numeric_box_kind(value)
+    if kind == 0x494E5431 or kind == 0x55494E54:
+        return 1
+    0
+
+fn core_values_reclaim_bootstrap_box(ptr: i64, kind: i64):
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi]):
+        if core_runtime_allocation_generation_ready_v1(): return
+    @end
+    @end
+    val _ = core_values_drop_box(ptr, kind, 0, 0)
+
+# reason: invoked by the bootstrap scope table with an untagged owned pointer
+@allow(primitive_api)
+pub fn snapshot_integer_box_reclaim(ptr: i64):
+    core_values_reclaim_bootstrap_box(ptr, 9)
+
+# A zero kind with no owner is reserved for private rollback and shutdown.
+# Both registry membership and the owner word are rechecked after claiming.
+fn core_values_matches_locked(ptr: i64, transient_kind: i64, owner: i64, exact: bool) -> bool:
+    val entry = core_values_registry_entry_locked(ptr)
+    if entry == 0: return false
+    if transient_kind == 0 and owner == 0: return true
+    val header = _sffi_core_values_load_i64(ptr, 0)
+    if (header & 4294967296) != 0:
+        return owner > 0 and _sffi_core_values_load_i64(ptr, 16) == owner
+    if owner != 0: return false
+    val kind = header & 4294967295
+    if transient_kind == 5: return kind == 0x464C5431
+    if transient_kind != 9 or (exact and (entry & 1) == 0): return false
+    return kind == 0x494E5431 or kind == 0x55494E54
+
+fn core_values_drop_box(ptr: i64, transient_kind: i64, owner: i64, expected: i64) -> bool:
+    if ptr < 4096 or (ptr & 7) != 0: return false
+    if owner != 0 or transient_kind != 0:
+        val checking = core_values_registry_enter()
+        val allowed = core_values_matches_locked(ptr, transient_kind, owner, expected > 0)
+        core_values_registry_leave(checking)
+        if not allowed: return false
+    val claimed = core_values_claim_generation(ptr, expected)
+    if claimed < 0: return false
+    if expected > 0 and claimed != expected:
+        core_values_complete_claim(ptr, claimed, false)
+        return false
+    val locked = core_values_registry_enter()
+    var removed = false
+    if core_values_matches_locked(ptr, transient_kind, owner, expected > 0):
+        removed = core_values_float_erase(ptr)
+    core_values_registry_leave(locked)
+    core_values_complete_claim(ptr, claimed, removed)
+    removed
+
+fn core_values_is_unrooted_kind_locked(ptr: i64, float_only: bool) -> bool:
+    val entry = core_values_registry_entry_locked(ptr)
+    if entry == 0 or (entry & 1) != 0:
+        return false
+    val header = _sffi_core_values_load_i64(ptr, 0)
+    if (header & (CORE_VALUE_FLAG_SNAPSHOT_OWNER | CORE_VALUE_FLAG_RC_ROOTED)) != 0:
+        return false
+    val kind = header & 4294967295
+    if float_only:
+        return kind == 0x464C5431
+    kind == 0x494E5431 or kind == 0x55494E54
+
+fn core_values_release_unrooted_kind(value: i64, float_only: bool) -> i64:
+    if value < 4096 or (value & 7) != 1:
+        return 0
+    if float_only and _sffi_core_values_transient_scope_state() != 0:
+        return 0
+    val ptr = value & -8
+    if ptr < 4096:
+        return 0
+    val checking = core_values_registry_enter()
+    val allowed = core_values_is_unrooted_kind_locked(ptr, float_only)
+    core_values_registry_leave(checking)
+    if not allowed:
+        return 0
+    val claimed = core_values_claim_generation(ptr, 0)
+    if claimed < 0:
+        return 0
+    val locked = core_values_registry_enter()
+    var removed = false
+    if core_values_is_unrooted_kind_locked(ptr, float_only):
+        removed = core_values_float_erase(ptr)
+    core_values_registry_leave(locked)
+    core_values_complete_claim(ptr, claimed, removed)
+    if removed: 1 else: 0
+
+# Release a direct wide HeapInt/HeapUInt payload box for rt_option_release_local.
+# Refuses non-heap/unregistered words, HeapFloat boxes, invocation-owned
+# snapshot boxes, transient snapshot integers, and RC-rooted wide boxes.
+# reason: archive-internal wide HeapInt/HeapUInt payload release ABI takes raw tagged word
+@allow(primitive_api)
+pub fn core_values_release_wide_int_v1(value: i64) -> i64:
+    core_values_release_unrooted_kind(value, false)
+
+# Release an unrooted HeapFloat box for rt_float_option_release_word.
+# Refuses non-heap/unregistered words, active or paused transient scopes, wide ints,
+# invocation-owned snapshot boxes, and RC-rooted float boxes.
+# reason: archive-internal HeapFloat release ABI takes raw tagged word
+@allow(primitive_api)
+pub fn core_values_release_float_v1(value: i64) -> i64:
+    core_values_release_unrooted_kind(value, true)
+
+# reason: the transient ledger supplies a raw float address and exact allocation generation
+@allow(primitive_api)
+pub fn rt_simple_core_float_free_generation_v1(ptr: i64, generation: i64) -> i8:
+    if generation <= 0: return 0
+    return if core_values_drop_box(ptr, 5, 0, generation): 1 else: 0
+
+# reason: the transient ledger supplies a raw snapshot integer address and exact allocation generation
+@allow(primitive_api)
+pub fn rt_simple_core_integer_free_generation_v1(ptr: i64, generation: i64) -> i8:
+    if generation <= 0: return 0
+    return if core_values_drop_box(ptr, 9, 0, generation): 1 else: 0
+
+pub fn rt_pool_safepoint() -> i64:
+    # simple-core bootstrap execution is single-threaded.
+    return 0
+
+# Open-addressed numeric-box membership guard. Candidate pointers are never dereferenced
+# before membership succeeds, and lookup remains expected O(1) as boxes grow.
+var core_values_float_registry_items: i64 = 0
+var core_values_float_registry_len: i64 = 0
+var core_values_float_registry_cap: i64 = 0
+
+# Scope reader budgets both numeric membership checks in signed validation
+# followed by wide projection. Each existing lookup is capped at this capacity.
+pub fn scope_read_numeric_bound_v1() -> i64:
+    val locked = core_values_registry_enter()
+    val capacity = core_values_float_registry_cap
+    core_values_registry_leave(locked)
+    capacity
+
+@always_inline
+# Bit zero of the private registry entry identifies snapshot integers.
+# Hashing ignores the low three bits. Rebuild and backshift move whole
+# entries. Only untagged addresses are passed to load, free and generation.
+fn core_values_float_hash(entry: i64) -> i64:
+    (entry >> 3) ^ (entry >> 17) ^ (entry >> 31)
+
+fn core_values_float_find(ptr: i64) -> bool:
+    core_values_registry_entry_locked(ptr) != 0
+
+fn core_values_registry_entry_locked(ptr: i64) -> i64:
+    val items = core_values_float_registry_items
+    val cap = core_values_float_registry_cap
+    if ptr < 4096 or (ptr & 7) != 0 or items < 1 or cap < 1:
+        return 0
+    val mask = cap - 1
+    var index = core_values_float_hash(ptr) & mask
+    var probes = 0
+    while probes < cap:
+        val slot = _sffi_core_values_load_i64(items, index * 8)
+        if slot == 0:
+            return 0
+        if (slot & -8) == ptr:
+            return slot
+        index = (index + 1) & mask
+        probes = probes + 1
+    0
+
+fn core_values_float_erase(ptr: i64) -> bool:
+    val items = core_values_float_registry_items
+    val cap = core_values_float_registry_cap
+    if ptr < 4096 or (ptr & 7) != 0 or items < 1 or cap < 1:
+        return false
+    val mask = cap - 1
+    var index = core_values_float_hash(ptr) & mask
+    var probes = 0
+    while probes < cap:
+        val slot = _sffi_core_values_load_i64(items, index * 8)
+        if slot == 0:
+            return false
+        if (slot & -8) == ptr:
+            # Backward-shift deletion preserves every probe chain without
+            # tombstones. Repeated transient scopes therefore cannot turn
+            # absent-pointer membership checks into full-table scans.
+            var hole = index
+            var scan = (hole + 1) & mask
+            var next = _sffi_core_values_load_i64(items, scan * 8)
+            while next != 0:
+                val home = core_values_float_hash(next) & mask
+                val scan_distance = (scan - home) & mask
+                val hole_distance = (hole - home) & mask
+                if hole_distance < scan_distance:
+                    _sffi_core_values_store_i64(items, hole * 8, next)
+                    hole = scan
+                scan = (scan + 1) & mask
+                next = _sffi_core_values_load_i64(items, scan * 8)
+            _sffi_core_values_store_i64(items, hole * 8, 0)
+            core_values_float_registry_len = core_values_float_registry_len - 1
+            return true
+        index = (index + 1) & mask
+        probes = probes + 1
+    false
+
+fn core_values_float_insert_into(items: i64, cap: i64, entry: i64) -> bool:
+    val mask = cap - 1
+    var index = core_values_float_hash(entry) & mask
+    var probes = 0
+    while probes < cap:
+        if _sffi_core_values_load_i64(items, index * 8) == 0:
+            _sffi_core_values_store_i64(items, index * 8, entry)
+            return true
+        index = (index + 1) & mask
+        probes = probes + 1
+    false
+
+fn core_values_float_rebuild(next_cap: i64) -> bool:
+    if next_cap < 64 or next_cap > 576460752303423488 or (next_cap & (next_cap - 1)) != 0:
+        return false
+    val next_items = _sffi_core_values_calloc(next_cap, 8)
+    if next_items < 1:
+        return false
+    val old_items = core_values_float_registry_items
+    val old_cap = core_values_float_registry_cap
+    var copied = 0
+    var index = 0
+    while index < old_cap:
+        val slot = _sffi_core_values_load_i64(old_items, index * 8)
+        if slot > 0:
+            if not core_values_float_insert_into(next_items, next_cap, slot):
+                _sffi_core_values_free(next_items)
+                return false
+            copied = copied + 1
+        index = index + 1
+    if copied != core_values_float_registry_len:
+        _sffi_core_values_free(next_items)
+        return false
+    core_values_float_registry_items = next_items
+    core_values_float_registry_cap = next_cap
+    if old_items > 0:
+        _sffi_core_values_free(old_items)
+    true
+
+fn core_values_float_register(ptr: i64, snapshot_integer: bool) -> bool:
+    if core_values_float_registry_cap < 1:
+        if not core_values_float_rebuild(64):
+            return false
+    elif core_values_float_registry_len + 1 > core_values_float_registry_cap / 2:
+        if not core_values_float_rebuild(core_values_float_registry_cap * 2):
+            return false
+    val entry = if snapshot_integer: ptr | 1 else: ptr
+    if not core_values_float_insert_into(core_values_float_registry_items, core_values_float_registry_cap, entry):
+        return false
+    core_values_float_registry_len = core_values_float_registry_len + 1
+    true
+
+fn core_values_box_float_bits(raw_bits: i64) -> i64:
+    val boxed = core_values_numeric_box(0x464C5431, raw_bits)
+    if boxed == 3:
+        # OOM retains the hosted runtime's legacy lossy fallback contract.
+        return (raw_bits & -8) | 2
+    val ptr = boxed & -8
+    if _sffi_core_values_transient_note(ptr, 5) < 0:
+        val _ = core_values_drop_box(ptr, 0, 0, 0)
+        return (raw_bits & -8) | 2
+    boxed
+
+fn core_values_u64_to_f64(bits: i64) -> f64:
+    if bits >= 0:
+        return bits as f64
+    val half = (bits >> 1) & 0x7FFFFFFFFFFFFFFF
+    ((half | (bits & 1)) as f64) * 2.0
+
+pub fn rt_value_float(value: f64) -> i64:
+    core_values_box_float_bits(_sffi_core_values_f64_to_bits(value))
+
+# reason: archive-internal HeapFloat constructor accepts exact IEEE-754 bits
+@allow(primitive_api)
+pub fn core_values_box_f64_bits_v1(raw_bits: i64) -> i64:
+    core_values_box_float_bits(raw_bits)
+
+# reason: archive-internal HeapFloat bit reader takes tagged word and fallback bits
+@allow(primitive_api)
+pub fn core_values_float_bits_v1(value: i64, fallback: i64) -> i64:
+    core_values_numeric_bits(value, 0x464C5431, fallback)
+
+# Normalize a non-raw-f64 Option payload (from_option != 0) or non-enum
+# numeric operand (from_option == 0) to a tagged float RuntimeValue.
+# reason: archive-internal float normalization ABI takes raw tagged word and mode flag
+@allow(primitive_api)
+pub fn core_values_float_tagged_operand_v1(value: i64, from_option: i64) -> i64:
+    if value >= 4096 and (value & 7) == 1:
+        val ptr = value & -8
+        val locked = core_values_registry_enter()
+        var found_kind: i64 = 0
+        var bits: i64 = 0
+        if core_values_float_find(ptr):
+            found_kind = _sffi_core_values_load_i64(ptr, 0) & 4294967295
+            bits = _sffi_core_values_load_i64(ptr, 8)
+        core_values_registry_leave(locked)
+        if found_kind == 0x464C5431:
+            return value
+        if found_kind == 0x494E5431:
+            return rt_value_float(bits as f64)
+        if found_kind == 0x55494E54:
+            return rt_value_float(core_values_u64_to_f64(bits))
+    if from_option != 0:
+        return core_values_box_float_bits(value)
+    if (value & 7) == 0:
+        return rt_value_float((value >> 3) as f64)
+    value
+
+pub fn float_is_valid(value: i64) -> i64:
+    return if numeric_box_kind(value) == 0x464C5431: 1 else: 0
+
+pub fn float_reclaim_transient(ptr: i64):
+    core_values_reclaim_bootstrap_box(ptr, 5)
+
+pub fn rt_value_as_float(value: i64) -> f64:
+    val bits = core_values_numeric_bits(value, 0x464C5431, value & -8)
+    return _sffi_core_values_bits_to_f64(bits)
+
+pub fn rt_value_bool(value: i64) -> i64:
+    return ((2 - value) << 3) | 3
+
+# RuntimeValue::as_bool tests the tagged true value, not general truthiness.
+pub fn rt_value_as_bool(value: i64) -> i8:
+    return if value == 11: 1 else: 0
+
+pub fn rt_value_nil() -> i64:
+    return 3
+
+pub fn rt_is_some(value: i64) -> i8:
+    return if rt_is_none(value) != 0: 0 else: 1
+
+# Twin of rt_is_none_variant in runtime_native.c and the Rust runtime (the test
+# of a bare None/nil arm over an untyped subject). The core lane does not stamp
+# None-named user variants (rt_enum_new_none below builds a plain value), so
+# this answers like rt_is_none.
+# reason: SFFI twin of the C/Rust rt_is_none_variant ABI (raw i64 word)
+@allow(primitive_api)
+pub fn rt_is_none_variant(value: i64) -> i8:
+    return rt_is_none(value)
+
+pub fn rt_is_none(value: i64) -> i8:
+    if value == 3:
+        return 1
+    if _sffi_core_values_enum_id(value) != 1:
+        return 0
+    # Both reference twins -- rt_is_none in src/runtime/runtime_native.c
+    # (`discriminant == 1 || discriminant == RT_DISC_NONE`) and the Rust
+    # runtime's objects.rs rt_is_none (`== 1 || == hash_variant_discriminant
+    # ("None")`) -- accept the legacy HASHED None discriminant alongside the
+    # positional one. This twin accepted only the positional 1, so a boxed
+    # None built by a hashed-discriminant producer read as SOME here and as
+    # NONE on the C/Rust lanes -- and rt_unwrap_or_trap five lines below
+    # already knew the hashed form, which is precisely the "`.?` says present,
+    # `unwrap()` yields nil" split. 2371748697 is hash("None"), the same
+    # constant that function uses.
+    val discriminant = _sffi_core_values_enum_discriminant(value)
+    return if discriminant == 1 or discriminant == 2371748697: 1 else: 0
+
+pub fn rt_unwrap_or_self(value: i64) -> i64:
+    # Only the canonical Option (enum_id 1, Some=0/None=1) unwraps here.
+    # `rt_enum_discriminant(value) >= 0` is true for ANY boxed enum, so
+    # gating on that alone unwraps user enums to their raw payload instead
+    # of returning the enum itself -- see
+    # doc/08_tracking/bug/stage3_nil_coalesce_unwraps_user_enum_payload_2026-08-08.md.
+    if _sffi_core_values_enum_id(value) == 1 and _sffi_core_values_enum_discriminant(value) >= 0:
+        return _sffi_core_values_enum_payload(value)
+    value
+
+pub fn rt_unwrap_or_trap(value: i64) -> i64:
+    # Flat nil has no enum id; reject it before the non-enum passthrough.
+    # Match this owner's existing boxed-None abort contract.
+    if value == rt_value_nil():
+        _sffi_core_values_abort()
+        return rt_value_nil()
+    # Canonical Option and Result values use ordinal discriminants. Result
+    # appears under reserved id 2 and the legacy untagged id 0 used by MIR;
+    # older hashed Result values remain accepted below.
+    val enum_id = _sffi_core_values_enum_id(value)
+    if enum_id < 0:
+        return value
+    val discriminant = _sffi_core_values_enum_discriminant(value)
+    if enum_id == 1:
+        if discriminant == 0 or discriminant == 4053299545:
+            return _sffi_core_values_enum_payload(value)
+        if discriminant == 1 or discriminant == 2371748697:
+            _sffi_core_values_abort()
+            return 3
+        return value
+    if (enum_id == 0 or enum_id == 2) and discriminant == 0:
+        return _sffi_core_values_enum_payload(value)
+    if (enum_id == 0 or enum_id == 2) and discriminant == 1:
+        _sffi_core_values_abort()
+        return 3
+    if discriminant == 2405352012:
+        return _sffi_core_values_enum_payload(value)
+    if discriminant == 4200179024:
+        _sffi_core_values_abort()
+        return 3
+    return value
+
+pub fn rt_enum_check_discriminant(value: i64, expected: i64) -> i8:
+    val discriminant = _sffi_core_values_enum_discriminant(value)
+    return if discriminant < expected or discriminant > expected: 0 else: 1
+
+# `?` absence test: exactly rt_is_none(value) or rt_enum_check_variant(value, expected_enum_id, err_discriminant).
+# Twin of rt_try_is_absent in runtime_native.c and the Rust runtime (value/objects.rs).
+pub fn rt_try_is_absent(value: i64, expected_enum_id: i64, err_discriminant: i64) -> i8:
+    if rt_is_none(value) == 1:
+        return 1
+    return rt_enum_check_variant(value, expected_enum_id, err_discriminant)
+
+pub fn rt_enum_check_variant(value: i64, expected_enum_id: i64, expected_discriminant: i64) -> i8:
+    val actual_discriminant = _sffi_core_values_enum_discriminant(value)
+    if actual_discriminant != expected_discriminant:
+        return 0
+    val actual_enum_id = rt_enum_id(value)
+    if actual_enum_id < 0:
+        return 0
+    return if expected_enum_id == 0 or actual_enum_id == 0 or actual_enum_id == expected_enum_id: 1 else: 0

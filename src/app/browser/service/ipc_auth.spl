@@ -1,0 +1,59 @@
+# OS-authenticated per-user local IPC policy and connection admission.
+# Enforces private POSIX socket directory permissions or restrictive Windows
+# named-pipe ACLs and forbids inferring authorization from knowing an ID alone.
+
+use common.types.{Count}
+use app.browser.service.types.{BrowserServiceError, browser_service_error}
+
+pub val IPC_TRANSPORT_POSIX_SOCKET: text = "posix_unix_socket"
+pub val IPC_TRANSPORT_WINDOWS_PIPE: text = "windows_named_pipe"
+
+@allow(primitive_api)  # Windows restrictive ACL flag on local IPC policy
+pub struct BrowserIpcEndpointPolicy:
+    transport_kind: text
+    socket_or_pipe_path: text
+    owner_uid_or_sid: text
+    dir_mode_octal: text
+    restrictive_acl: bool
+
+@allow(primitive_api)  # OS-authenticated peer connection state flag
+pub struct BrowserIpcConnection:
+    connection_id: text
+    principal_id: text
+    grant_id: text
+    peer_uid_or_sid: text
+    peer_pid: Count
+    authenticated: bool
+
+pub fn browser_ipc_validate_endpoint(policy: BrowserIpcEndpointPolicy) -> Result<(), BrowserServiceError>:
+    if policy.owner_uid_or_sid == "":
+        return Err(browser_service_error("ipc_invalid_owner", "IPC endpoint policy requires owner UID or SID", false))
+    if policy.transport_kind == IPC_TRANSPORT_POSIX_SOCKET:
+        if policy.socket_or_pipe_path == "":
+            return Err(browser_service_error("ipc_invalid_path", "POSIX Unix socket path must not be empty", false))
+        if policy.dir_mode_octal != "0700":
+            return Err(browser_service_error("ipc_insecure_permissions", "POSIX socket directory must enforce mode 0700", false))
+        return Ok(())
+    if policy.transport_kind == IPC_TRANSPORT_WINDOWS_PIPE:
+        if not policy.socket_or_pipe_path.starts_with("\\\\.\\pipe\\"):
+            return Err(browser_service_error("ipc_invalid_path", "Windows named pipe must start with \\\\.\\pipe\\", false))
+        if not policy.restrictive_acl:
+            return Err(browser_service_error("ipc_insecure_acl", "Windows named pipe requires a restrictive owner ACL", false))
+        return Ok(())
+    Err(browser_service_error("ipc_unsupported_transport", "Unsupported IPC transport kind: {policy.transport_kind}", false))
+
+pub fn browser_ipc_admit_connection(policy: BrowserIpcEndpointPolicy, conn: BrowserIpcConnection) -> Result<(), BrowserServiceError>:
+    val policy_check = browser_ipc_validate_endpoint(policy)
+    if policy_check.is_err():
+        return policy_check
+    if not conn.authenticated:
+        return Err(browser_service_error("ipc_unauthenticated", "Connection is not OS-authenticated", false))
+    if conn.peer_uid_or_sid != policy.owner_uid_or_sid:
+        return Err(browser_service_error("ipc_peer_mismatch", "Peer identity does not match endpoint owner", false))
+    if conn.principal_id == "" or conn.grant_id == "":
+        return Err(browser_service_error("ipc_missing_grant_binding", "Authorization cannot be inferred from knowing an ID alone; connection requires bound principal and grant", false))
+    Ok(())
+
+export IPC_TRANSPORT_POSIX_SOCKET, IPC_TRANSPORT_WINDOWS_PIPE
+export BrowserIpcEndpointPolicy, BrowserIpcConnection
+export browser_ipc_validate_endpoint, browser_ipc_admit_connection

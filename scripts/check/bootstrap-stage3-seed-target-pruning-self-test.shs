@@ -1,0 +1,221 @@
+#!/bin/sh
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo=${ROOT_DIR:-$(CDPATH= cd -- "$script_dir/../.." && pwd -P)}
+
+error_exit() {
+    printf 'ERROR — nothing was checked (%s)\n' "$1"
+    exit 2
+}
+
+fail_exit() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || error_exit "missing --root value"
+            repo=$2; shift 2 ;;
+        --root=*)
+            repo=${1#--root=}
+            [ -n "$repo" ] || error_exit "empty --root value"
+            shift ;;
+        *)
+            error_exit "unknown argument: $1" ;;
+    esac
+done
+
+[ -r "$repo/scripts/lib/host.shs" ] || error_exit "missing host library: $repo/scripts/lib/host.shs"
+[ -r "$repo/scripts/check/lib/bootstrap-stage3/authority.shs" ] || error_exit "missing authority library: $repo/scripts/check/lib/bootstrap-stage3/authority.shs"
+
+. "$repo/scripts/lib/host.shs" || error_exit "cannot load host library"
+. "$repo/scripts/check/lib/bootstrap-stage3/authority.shs" || error_exit "cannot load authority library"
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/stage3-target-prune.XXXXXX" 2>/dev/null) || error_exit "mktemp failed"
+trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+fixture="$scratch/repo"
+mkdir -p "$fixture/src/compiler_rust/vendor/cc/src/target" \
+    "$fixture/src/runtime" "$fixture/tools/counterpart/sdk/c" \
+    "$fixture/driver/rust[fixture]/src/target" "$fixture/src/compiler_rust/target" \
+    "$fixture/src/compiler_rust/vendor/cc/target" \
+    "$fixture/driver/rust[fixture]/target" "$fixture/src/runtime/test-dependency*/src/target" \
+    "$fixture/src/runtime/test-dependency*/target" || error_exit "cannot create fixture tree"
+
+printf '1.0.0\n' >"$fixture/VERSION" &&
+printf 'version = 3\n' >"$fixture/src/compiler_rust/Cargo.lock" &&
+printf 'channel = "stable"\n' >"$fixture/src/compiler_rust/rust-toolchain.toml" &&
+printf '[dependencies]\ncommon = { path = "../../driver/rust[fixture]" }\nruntime_dep = { path = "../runtime/test-dependency*" }\n' \
+    >"$fixture/src/compiler_rust/Cargo.toml" &&
+printf '[package]\nname = "common"\nversion = "0.1.0"\n' \
+    >"$fixture/driver/rust[fixture]/Cargo.toml" &&
+printf 'pub fn common() {}\n' >"$fixture/driver/rust[fixture]/src/lib.rs" &&
+printf '[package]\nname = "runtime-dependency"\nversion = "0.1.0"\n' \
+    >"$fixture/src/runtime/test-dependency*/Cargo.toml" &&
+printf 'pub fn runtime_dependency() {}\n' \
+    >"$fixture/src/runtime/test-dependency*/src/lib.rs" &&
+printf 'int runtime_input;\n' >"$fixture/src/runtime/runtime.c" &&
+printf '/* counterpart */\n' \
+    >"$fixture/tools/counterpart/sdk/c/simple_counterpart_abi.h" &&
+printf 'tracked vendor baseline\n' \
+    >"$fixture/src/compiler_rust/vendor/cc/src/target/tracked.rs" &&
+printf 'generated compiler cache\n' >"$fixture/src/compiler_rust/target/cache.bin" &&
+printf 'generated vendor cache\n' >"$fixture/src/compiler_rust/vendor/cc/target/cache.bin" &&
+printf 'generated driver cache\n' >"$fixture/driver/rust[fixture]/target/cache.bin" &&
+printf 'generated runtime dependency cache\n' \
+    >"$fixture/src/runtime/test-dependency*/target/cache.bin" &&
+printf 'tracked runtime dependency nested target\n' \
+    >"$fixture/src/runtime/test-dependency*/src/target/tracked.rs" &&
+mkdir -p "$fixture/src/compiler_rust/vendor/cc/build/target-lookalike" &&
+printf 'prefix lookalike\n' \
+    >"$fixture/src/compiler_rust/vendor/cc/build/target-lookalike/tracked.rs" ||
+    error_exit "cannot populate fixture files"
+
+# Keep the real fingerprint traversal and hashing, while making tool identity
+# deterministic so this self-test needs no compiler build or host toolchain.
+bootstrap_stage3_resolve_llvm_build_authority() {
+    printf 'llvm-build-status=disabled\n'
+}
+bootstrap_stage3_resolve_rust_toolchain() {
+    printf 'rust-sysroot=%s\nrustc-path=%s\ncargo-path=%s\n' \
+        "$scratch/sysroot" "$scratch/fake-rustc${bootstrap_stage3_fake_bin_suffix}" \
+        "$scratch/fake-cargo${bootstrap_stage3_fake_bin_suffix}"
+}
+bootstrap_stage3_seed_rust_policy_identity() { printf 'rust-policy=self-test\n'; }
+bootstrap_stage3_native_metadata_probe() {
+    case "$1" in
+        rustc-fingerprint-version) printf 'rustc 1.0.0\nhost: self-test\n' ;;
+        cargo-fingerprint-version) printf 'cargo 1.0.0\n' ;;
+        # The fingerprint records ambient llvm-config identity whenever the
+        # tool is on the recorded build PATH (the fast-gates CI runner installs
+        # llvm, so /usr/bin/llvm-config exists there): the disabled-authority
+        # branch still probes --version/--prefix, and this fixture must answer
+        # deterministically like the rustc/cargo probes above.
+        llvm-config-version) printf 'llvm-config 1.0.0\n' ;;
+        llvm-config-prefix) printf '%s\n' "$scratch/sysroot" ;;
+        *) return 1 ;;
+    esac
+}
+bootstrap_stage3_target_c_compiler() { printf '\n'; }
+# Git Bash / MSYS2 noacl mounts never honor chmod +x on extensionless files, so
+# the fake toolchain binaries must carry the platform executable suffix to be
+# admissible by the fingerprint's `[ -x ]` gate (same rule authority.shs uses
+# for real rustc/cargo paths).
+bootstrap_stage3_fake_bin_suffix=$(host_exe_suffix 2>/dev/null || printf '')
+touch "$scratch/fake-rustc${bootstrap_stage3_fake_bin_suffix}" \
+    "$scratch/fake-cargo${bootstrap_stage3_fake_bin_suffix}" &&
+chmod +x "$scratch/fake-rustc${bootstrap_stage3_fake_bin_suffix}" \
+    "$scratch/fake-cargo${bootstrap_stage3_fake_bin_suffix}" ||
+    error_exit "cannot create fake toolchain binaries"
+
+fingerprint() (
+    cd "$fixture" || exit 1
+    bootstrap_stage3_test_digest=$(SIMPLE_ABI_POLICY=v1 PATH=/usr/bin:/bin \
+        bootstrap_stage3_seed_inputs_fingerprint \
+            "$fixture" cranelift '' /usr/bin:/bin x86_64-unknown-linux-gnu) || exit 1
+    [ -n "$bootstrap_stage3_test_digest" ] || exit 1
+    printf '%s\n' "$bootstrap_stage3_test_digest"
+)
+checks=0
+assert_changed() {
+    label=$1
+    path=$2
+    before=$(fingerprint) || fail_exit "$label initial fingerprint failed"
+    printf 'changed bytes\n' >>"$fixture/$path" || error_exit "cannot mutate $path"
+    after=$(fingerprint) || fail_exit "$label changed fingerprint failed"
+    [ "$before" != "$after" ] || fail_exit "$label mutation was omitted"
+    printf 'restored baseline\n' >"$fixture/$path" || error_exit "cannot restore $path"
+    checks=$((checks + 1))
+}
+assert_ignored() {
+    label=$1
+    path=$2
+    before=$(fingerprint) || fail_exit "$label initial fingerprint failed"
+    printf 'changed generated bytes\n' >>"$fixture/$path" || error_exit "cannot mutate $path"
+    after=$(fingerprint) || fail_exit "$label changed fingerprint failed"
+    [ "$before" = "$after" ] || fail_exit "$label generated mutation changed digest"
+    printf 'generated baseline\n' >"$fixture/$path" || error_exit "cannot restore $path"
+    checks=$((checks + 1))
+}
+
+assert_changed 'vendored nested target' \
+    src/compiler_rust/vendor/cc/src/target/tracked.rs
+assert_changed 'target prefix lookalike' \
+    src/compiler_rust/vendor/cc/build/target-lookalike/tracked.rs
+assert_changed 'external dependency nested target' \
+    'driver/rust[fixture]/src/target/tracked.rs'
+assert_changed 'runtime dependency nested target' \
+    'src/runtime/test-dependency*/src/target/tracked.rs'
+assert_ignored 'compiler generated target' src/compiler_rust/target/cache.bin
+assert_changed 'vendored target directory' src/compiler_rust/vendor/cc/target/cache.bin
+assert_ignored 'external direct target' \
+    'driver/rust[fixture]/target/cache.bin'
+assert_ignored 'runtime dependency direct target' \
+    'src/runtime/test-dependency*/target/cache.bin'
+
+cat >"$fixture/src/compiler_rust/vendor/cc/src/target/Cargo.toml" <<'EOF'
+[build-dependencies]
+missing = { path = "../../../../../../missing" }
+EOF
+if fingerprint >/dev/null 2>&1; then
+    fail_exit 'nested target Cargo.toml with missing dependency was skipped'
+fi
+rm "$fixture/src/compiler_rust/vendor/cc/src/target/Cargo.toml" || error_exit "cannot clean Cargo.toml"
+checks=$((checks + 1))
+
+host_symlink /etc/passwd "$fixture/src/compiler_rust/target/linked.rs" || error_exit "host_symlink failed"
+fingerprint >/dev/null || fail_exit 'symlink beneath compiler generated target was not pruned'
+rm "$fixture/src/compiler_rust/target/linked.rs" || error_exit "cannot remove symlink"
+checks=$((checks + 1))
+
+host_symlink /etc/passwd "$fixture/driver/rust[fixture]/target/linked.rs" || error_exit "host_symlink failed"
+fingerprint >/dev/null || fail_exit 'symlink beneath external generated target was not pruned'
+rm "$fixture/driver/rust[fixture]/target/linked.rs" || error_exit "cannot remove symlink"
+checks=$((checks + 1))
+
+host_symlink /etc/passwd "$fixture/src/runtime/test-dependency*/target/linked.rs" || error_exit "host_symlink failed"
+fingerprint >/dev/null || fail_exit 'symlink beneath runtime dependency target was not pruned'
+rm "$fixture/src/runtime/test-dependency*/target/linked.rs" || error_exit "cannot remove symlink"
+checks=$((checks + 1))
+
+host_symlink /etc/passwd "$fixture/src/compiler_rust/vendor/cc/src/target/linked.rs" || error_exit "host_symlink failed"
+if fingerprint >/dev/null 2>&1; then
+    fail_exit 'nested-source target symlink was accepted'
+fi
+rm "$fixture/src/compiler_rust/vendor/cc/src/target/linked.rs" || error_exit "cannot remove symlink"
+checks=$((checks + 1))
+
+mv "$fixture/src/compiler_rust/target" "$fixture/compiler-target-saved" || error_exit "cannot move target dir"
+host_symlink "$fixture/compiler-target-saved" "$fixture/src/compiler_rust/target" || error_exit "host_symlink failed"
+if fingerprint >/dev/null 2>&1; then
+    fail_exit 'compiler generated target root symlink was accepted'
+fi
+rm "$fixture/src/compiler_rust/target" &&
+mv "$fixture/compiler-target-saved" "$fixture/src/compiler_rust/target" || error_exit "cannot restore target dir"
+checks=$((checks + 1))
+
+mv "$fixture/driver/rust[fixture]/target" "$fixture/driver-target-saved" || error_exit "cannot move driver target dir"
+host_symlink "$fixture/driver-target-saved" "$fixture/driver/rust[fixture]/target" || error_exit "host_symlink failed"
+if fingerprint >/dev/null 2>&1; then
+    fail_exit 'external generated target root symlink was accepted'
+fi
+rm "$fixture/driver/rust[fixture]/target" &&
+mv "$fixture/driver-target-saved" "$fixture/driver/rust[fixture]/target" || error_exit "cannot restore driver target dir"
+checks=$((checks + 1))
+
+mv "$fixture/src/runtime/test-dependency*/target" "$fixture/runtime-target-saved" || error_exit "cannot move runtime target dir"
+host_symlink "$fixture/runtime-target-saved" \
+    "$fixture/src/runtime/test-dependency*/target" || error_exit "host_symlink failed"
+if fingerprint >/dev/null 2>&1; then
+    fail_exit 'runtime dependency target root symlink was accepted'
+fi
+rm "$fixture/src/runtime/test-dependency*/target" &&
+mv "$fixture/runtime-target-saved" \
+    "$fixture/src/runtime/test-dependency*/target" || error_exit "cannot restore runtime target dir"
+checks=$((checks + 1))
+
+[ "$checks" -gt 0 ] || error_exit "0 checks ran"
+printf 'PASS — %s stage3 seed target-pruning check(s) passed\n' "$checks"
+exit 0

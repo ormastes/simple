@@ -1,0 +1,136 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Native trait call omitting trailing default arguments
+
+Regression for `native_trailing_default_param_guard_three_stage_red_2026-08-17`:
+a call through a trait-typed local (`var g: Greeter = ...; g.greet("Bob")`)
+that omits trailing parameters with declared defaults failed native MIR
+lowering with `native trait argument count mismatch: ...::Greeter::greet`
+(`lower_native_trait_method` required one operand per slot parameter and
+had no default padding, unlike the direct-call lane).
+
+Verifies the call now lowers with no MIR error and every dispatch through
+the slot passes the full slot arity, whether the caller omitted both
+defaults, one default, or passed one by name.
+"""
+
+# @tag: unit, compiler, mir, trait
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instruction_kinds.*
+use compiler.mir.mir_instruction_support.*
+use compiler.mir.mir_types.*
+
+val TRAIT_DEFAULT_SRC = "trait Greeter:\n    me greet(name: text, loud: bool = false, times: i64 = 1) -> i64\n\nclass FriendlyGreeter:\n    prefix: text\n\nimpl Greeter for FriendlyGreeter:\n    me greet(name: text, loud: bool = false, times: i64 = 1) -> i64:\n        times\n\nfn main() -> i64:\n    var g: Greeter = FriendlyGreeter(prefix: \"hi\")\n    val a = g.greet(\"Bob\")\n    val b = g.greet(\"Bob\", true)\n    val c = g.greet(\"Bob\", times: 3)\n    val d = g.greet(\"Bob\", false, 2)\n    a + b + c + d\n"
+
+struct TrailingDefaultProbe:
+    hir_errors: [text]
+    mir_errors: [text]
+    indirect_arg_counts: [i64]
+    # Per trait call, the last two operands resolved to their defining
+    # constant: "int:1", "bool:false", or "operand-const:..." for an
+    # operand-level constant (the unfilled-slot placeholder kind).
+    indirect_tail_args: [[text]]
+
+fn const_text(value: MirConstValue) -> text:
+    match value:
+        case MirConstValue.Int(v): "int:{v}"
+        case MirConstValue.Bool(b): "bool:{b}"
+        case _: "other"
+
+fn resolve_operand(op: MirOperand, consts: Dict<i64, text>, copies: Dict<i64, i64>) -> text:
+    var local_id: i64 = -1
+    match op.kind:
+        case MirOperandKind.Const(value, _): return "operand-const:" + const_text(value)
+        case MirOperandKind.Copy(local): local_id = local.id
+        case MirOperandKind.Move(local): local_id = local.id
+    var hops = 0
+    while hops < 8:
+        if consts.contains(local_id):
+            return consts[local_id]
+        if not copies.contains(local_id):
+            return "local"
+        local_id = copies[local_id]
+        hops = hops + 1
+    "local"
+
+fn lower_trailing(src: text) -> TrailingDefaultProbe:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var hir_errors: [text] = []
+    for he in hl.errors:
+        hir_errors.push(he.message)
+    var hm: Dict<text, HirModule> = {}
+    hm["app.main"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    ml.prescan_module_struct_names(hm, "app.main")
+    val mir = ml.lower_module(hir, [], true)
+    var mir_errors: [text] = []
+    for err in ml.errors:
+        mir_errors.push(err.message)
+    var counts: [i64] = []
+    var tails: [[text]] = []
+    for fn_ in mir.functions.values():
+        if not fn_.name.starts_with("__simple_trait"):
+            var consts: Dict<i64, text> = {}
+            var copies: Dict<i64, i64> = {}
+            for block in fn_.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Const(dest, value, _): consts[dest.id] = const_text(value)
+                        case MirInstKind.Copy(dest, src_local): copies[dest.id] = src_local.id
+                        case MirInstKind.Move(dest, src_local): copies[dest.id] = src_local.id
+                        case _: ()
+            for block in fn_.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.CallIndirect(_, _, args, _):
+                            counts.push(args.len())
+                            if args.len() >= 2:
+                                tails.push([resolve_operand(args[args.len() - 2], consts, copies), resolve_operand(args[args.len() - 1], consts, copies)])
+                        case _: ()
+    TrailingDefaultProbe(hir_errors: hir_errors, mir_errors: mir_errors, indirect_arg_counts: counts, indirect_tail_args: tails)
+
+describe "native trait call omitting trailing default arguments":
+    it "lowers omitted, positional-partial and named-partial trait calls without a MIR error":
+        val probe = lower_trailing(TRAIT_DEFAULT_SRC)
+        expect(probe.hir_errors).to_equal([])
+        expect(probe.mir_errors).to_equal([])
+
+    it "dispatches every trait call with the full slot arity":
+        val probe = lower_trailing(TRAIT_DEFAULT_SRC)
+        expect(probe.indirect_arg_counts.len()).to_equal(4)
+        val full = probe.indirect_arg_counts[3]
+        for count in probe.indirect_arg_counts:
+            expect(count).to_equal(full)
+
+    it "fills omitted slots with the declared defaults, not the placeholder":
+        val probe = lower_trailing(TRAIT_DEFAULT_SRC)
+        expect(probe.indirect_tail_args.len()).to_equal(4)
+        # g.greet("Bob"): loud=false, times=1 from the trait declaration.
+        val omitted_both = probe.indirect_tail_args[0]
+        expect(omitted_both[1]).to_equal("int:1")
+        expect(omitted_both[0].starts_with("operand-const")).to_equal(false)
+        expect(omitted_both[0] == "bool:false" or omitted_both[0] == "int:0").to_equal(true)
+        # g.greet("Bob", true): times=1 from the default.
+        expect(probe.indirect_tail_args[1][1]).to_equal("int:1")
+        # g.greet("Bob", times: 3): loud from the default, times as named.
+        expect(probe.indirect_tail_args[2][1]).to_equal("int:3")
+        expect(probe.indirect_tail_args[2][0].starts_with("operand-const")).to_equal(false)

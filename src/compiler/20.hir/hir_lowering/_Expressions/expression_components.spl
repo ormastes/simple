@@ -1,0 +1,1490 @@
+# HIR lowering - Expression collections, operators, and pattern conversion.
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_env_get, _hir_expr_symbol_or_invalid}
+use compiler.hir.hir_definitions.*
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.*
+use compiler.frontend.parser_types_expr.{EnumPatternPayload}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.types.{HirLowering, HirDeclaredPatternEnumSlots}
+use compiler.hir.hir_lowering._Expressions.source_union_pattern_v1.*
+use compiler.hir.hir_lowering.pattern_enum_substitution.{declared_pattern_slot_type_is_concrete, declared_pattern_slot_types_are_concrete, declared_pattern_slot_type_is_resolved, declared_pattern_slot_types_are_resolved, substitute_declared_pattern_types, declared_pattern_payload_avoids_type_parameters}
+
+# Literal suffixes use the expression cast representation in the flat bridge.
+# Fold integer-only casts here so all match consumers see a literal predicate,
+# retaining the target type and the same truncation/sign-extension semantics.
+# Non-integer casts remain explicit and reach the ordinary unsupported-pattern
+# diagnostic; they must never turn into an unconditional wildcard.
+fn hir_normalize_integer_pattern_literal(expr: HirExpr) -> HirExpr:
+    match expr.kind:
+        case HirExprKind.Unary(op, operand):
+            # `case -1:` -- the flat bridge preserves the unary minus over the
+            # literal (convert_nodes.spl EXPR_UNARY pattern arm), so without
+            # this fold a negative arm reaches MIR match dispatch as a
+            # Literal(non-IntLit) and the whole match is rejected (bug
+            # negative_integer_match_arms_native_2026-09-30). Fold negation
+            # of an integer literal into the literal itself. The i64 minimum
+            # has no positive counterpart: leave it unfolded so it fails at
+            # the ordinary unsupported-pattern diagnostic instead of
+            # overflowing silently.
+            match op:
+                case HirUnaryOp.Neg:
+                    match operand.kind:
+                        case HirExprKind.IntLit(value, _):
+                            if value != -9223372036854775808:
+                                return HirExpr(kind: HirExprKind.IntLit(0 - value, None),
+                                    has_type_: true, type_: operand.type_, span: expr.span)
+                        case _: ()
+                case _: ()
+        case HirExprKind.Cast(operand, target):
+            match operand.kind:
+                case HirExprKind.IntLit(value, _):
+                    match target.kind:
+                        case HirTypeKind.Int(bits, signed):
+                            if bits != 8 and bits != 16 and bits != 32 and bits != 64:
+                                return expr
+                            var normalized = value
+                            if bits < 64:
+                                val modulus = 1 << bits
+                                normalized = value & (modulus - 1)
+                                if signed and normalized >= (1 << (bits - 1)):
+                                    normalized = normalized - modulus
+                            return HirExpr(kind: HirExprKind.IntLit(normalized, None),
+                                has_type_: true, type_: target, span: expr.span)
+                        case _: ()
+                case _: ()
+        case _: ()
+    expr
+
+
+fn or_bare_name_is_variant_reference(name: text) -> bool:
+    """Bare Capitalized pattern name: a constructor, never a variable."""
+    val first = name.char_at(0)
+    first >= "A" and first <= "Z"
+
+
+fn nil_payload_pattern_non_optional_message(variant: text) -> text:
+    "`{variant}(nil)` can never match: the {variant} payload is not optional (nil is only the T? absence literal); match absence with `case nil:` on an optional subject, or declare the payload as T?"
+
+impl HirLowering:
+    me lower_expr_list(exprs: [Expr]) -> [HirExpr]:
+        var result: [HirExpr] = []
+        for e in exprs:
+            result = result.push(self.lower_hir_expr(e))
+        result
+
+    me lower_interpolation_list(interps: [Interpolation]) -> [HirInterpolation]:
+        var result: [HirInterpolation] = []
+        for i in interps:
+            result = result.push(HirInterpolation(
+                expr: self.lower_hir_expr(i.expr),
+                has_format: i.has_format,
+                format: i.format,
+                span: i.span
+            ))
+        result
+
+    me lower_dict_entry(entry: (Expr, Expr)) -> (HirExpr, HirExpr):
+        val (key, value) = entry
+        (self.lower_hir_expr(key), self.lower_hir_expr(value))
+
+    me lower_dict_entries(entries: [(Expr, Expr)]) -> [(HirExpr, HirExpr)]:
+        var result: [(HirExpr, HirExpr)] = []
+        for entry in entries:
+            result = result.push(self.lower_dict_entry(entry))
+        result
+
+    me lower_struct_field(field: (text, Expr)) -> (text, HirExpr):
+        val (name, value) = field
+        (name, self.lower_hir_expr(value))
+
+    me lower_struct_fields(fields: [(text, Expr)]) -> [(text, HirExpr)]:
+        var result: [(text, HirExpr)] = []
+        for field in fields:
+            result = result.push(self.lower_struct_field(field))
+        result
+
+    me lower_binop(op: BinOp, span: Span) -> HirBinOp:
+        match op:
+            case BinOp.Add: HirBinOp.Add
+            case BinOp.Sub: HirBinOp.Sub
+            case BinOp.Mul: HirBinOp.Mul
+            case BinOp.Div: HirBinOp.Div
+            case BinOp.Mod: HirBinOp.Mod
+            case BinOp.Pow: HirBinOp.Pow
+            case BinOp.MatMul: HirBinOp.MatMul
+            case BinOp.Eq: HirBinOp.Eq
+            case BinOp.NotEq: HirBinOp.NotEq
+            case BinOp.Lt: HirBinOp.Lt
+            case BinOp.LtEq: HirBinOp.LtEq
+            case BinOp.Gt: HirBinOp.Gt
+            case BinOp.GtEq: HirBinOp.GtEq
+            case BinOp.And: HirBinOp.And
+            case BinOp.Or: HirBinOp.Or
+            case BinOp.BitAnd: HirBinOp.BitAnd
+            case BinOp.BitOr: HirBinOp.BitOr
+            case BinOp.BitXor: HirBinOp.BitXor
+            case BinOp.Shl: HirBinOp.Shl
+            case BinOp.Shr: HirBinOp.Shr
+            case BinOp.BroadcastAdd: HirBinOp.BroadcastAdd
+            case BinOp.BroadcastSub: HirBinOp.BroadcastSub
+            case BinOp.BroadcastMul: HirBinOp.BroadcastMul
+            case BinOp.BroadcastDiv: HirBinOp.BroadcastDiv
+            case BinOp.BroadcastPow: HirBinOp.BroadcastPow
+            case BinOp.PipeForward: HirBinOp.PipeForward
+            case BinOp.Compose: HirBinOp.Compose
+            case BinOp.ComposeBack: HirBinOp.ComposeBack
+            case BinOp.Parallel: HirBinOp.Parallel
+            case BinOp.LayerConnect: HirBinOp.LayerConnect
+            case BinOp.In: HirBinOp.In
+            case BinOp.NotIn: HirBinOp.NotIn
+            case BinOp.Is: HirBinOp.Is
+            case BinOp.IsNot: HirBinOp.IsNot
+            case _:
+                self.error("invalid binary operator", span)
+                # Type-required recovery value; the fatal diagnostic prevents
+                # this HIR from reaching a backend.
+                HirBinOp.Add
+
+    me lower_unaryop(op: UnaryOp) -> HirUnaryOp:
+        val disc = rt_enum_discriminant(op)
+        if disc == rt_enum_discriminant(UnaryOp.Not):
+            return HirUnaryOp.Not
+        if disc == rt_enum_discriminant(UnaryOp.BitNot):
+            return HirUnaryOp.BitNot
+        if disc == rt_enum_discriminant(UnaryOp.Ref):
+            return HirUnaryOp.Ref
+        if disc == rt_enum_discriminant(UnaryOp.RefMut):
+            return HirUnaryOp.RefMut
+        if disc == rt_enum_discriminant(UnaryOp.Deref):
+            return HirUnaryOp.Deref
+        if disc == rt_enum_discriminant(UnaryOp.Transpose):
+            return HirUnaryOp.Transpose
+        HirUnaryOp.Neg
+
+    me register_enum_unit_patterns(enum_: ParserEnum, local_name: text):
+        val owner = self.symbols.lookup_or_invalid(local_name)
+        if not owner.is_valid():
+            return
+        # A field type can retain the provider-qualified identity while an
+        # explicit import has a distinct consumer-local alias. Register both
+        # only when their enum symbols prove the same declaration origin.
+        var canonical_owner = -1
+        if val local_symbol = self.symbols.get_symbol_raw(owner.id):
+            if local_symbol.kind != SymbolKind.Enum:
+                return
+            if self.imported_enum_owners.contains_key(local_name):
+                val origin = self.imported_enum_owners[local_name]
+                if origin != "" and (local_symbol.defining_module ?? "") == origin:
+                    val candidate = self.symbols.lookup_qualified_type_raw(origin, local_symbol.name)
+                    if candidate >= 0:
+                        if val canonical_symbol = self.symbols.get_symbol_raw(candidate):
+                            if canonical_symbol.kind == SymbolKind.Enum and canonical_symbol.name == local_symbol.name and (canonical_symbol.defining_module ?? "") == origin:
+                                canonical_owner = candidate
+        self.generic_enum_constructor_owners[owner.id] = enum_.type_params.len() > 0
+        if canonical_owner >= 0:
+            self.generic_enum_constructor_owners[canonical_owner] = enum_.type_params.len() > 0
+        for untyped_variant in enum_.variants:
+            # The flat-AST bridge builds EVERY payload-less variant as
+            # `VariantKind.Tuple([])` (module_assembly.spl), never
+            # `VariantKind.Unit`, so a Unit-only test registered nothing and
+            # every bare variant arm (`case Pass:`, `case Native | Host:`)
+            # lowered as a binding. Typed rebind + qualified arms as in
+            # lower_variant (seed mis-decodes the untyped/bare forms).
+            val variant: Variant = untyped_variant
+            var is_unit = false
+            match variant.kind:
+                case VariantKind.Unit:
+                    is_unit = true
+                case VariantKind.Tuple(payload_types):
+                    is_unit = payload_types.len() == 0
+                    # Slot rows: which enum each payload slot is declared as,
+                    # for patterns whose OUTER enum HIR cannot name (an
+                    # untyped subject, a generic enum, non-concrete slots);
+                    # declared_pattern_enum_slots covers every other case.
+                    var slot_idx = 0
+                    for untyped_slot_type in payload_types:
+                        val slot_type: Type = untyped_slot_type
+                        self.register_enum_payload_slot(owner.id, variant.name, slot_idx, slot_type, "")
+                        slot_idx = slot_idx + 1
+                case VariantKind.Struct(payload_fields):
+                    # A named payload (`BinOp(dest: LocalId, op: MirBinOp, ..)`)
+                    # arrives as Struct; positional patterns index its fields.
+                    var field_idx = 0
+                    for untyped_payload_field in payload_fields:
+                        val payload_field: ParserField = untyped_payload_field
+                        self.register_enum_payload_slot(owner.id, variant.name, field_idx, payload_field.type_, "")
+                        field_idx = field_idx + 1
+                case _: ()
+            if is_unit:
+                val unit_row_known = self.enum_unit_pattern_names.contains_key("{owner.id}:{variant.name}")
+                self.enum_unit_pattern_names["{owner.id}:{variant.name}"] = true
+                if canonical_owner >= 0:
+                    self.enum_unit_pattern_names["{canonical_owner}:{variant.name}"] = true
+                # Name-only row: answers "is this bare name a unit variant of
+                # SOME visible enum" when the subject's enum is unknown.
+                # `**:` marks a name that a SECOND enum also declares: the
+                # name alone then identifies no enum.
+                if self.enum_unit_pattern_names.contains_key("*:{variant.name}") and not unit_row_known:
+                    self.enum_unit_pattern_names["**:{variant.name}"] = true
+                self.enum_unit_pattern_names["*:{variant.name}"] = true
+
+    me bare_name_may_be_unit_variant(name: text) -> bool:
+        """The name-only rule's precondition: a Capitalized name that is a
+        unit variant of some visible enum. Lowercase names are excluded on
+        purpose -- the closure has enums with lowercase unit variants
+        (`body`, `mir`, `module`, ...) and a lowercase bare name in a
+        pattern is an ordinary binding the arm body reads."""
+        if name.len() == 0 or not "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(name[0:1]):
+            return false
+        self.enum_unit_pattern_names.contains_key("*:{name}")
+
+    me warn_bare_variant(name: text, message: text):
+        """Advisory on stderr, once per (module, name); lowering is unchanged.
+        `SIMPLE_BARE_VARIANT_WARN=0` silences it."""
+        if (hir_expr_env_get("SIMPLE_BARE_VARIANT_WARN") ?? "") == "0":
+            return
+        if self.enum_unit_pattern_names.contains_key("warned:{name}"):
+            return
+        self.enum_unit_pattern_names["warned:{name}"] = true
+        eprint("[hir-lower] WARNING: bare `{name}` {message} ({self.module_filename}; SIMPLE_BARE_VARIANT_WARN=0 silences)")
+
+    me register_enum_payload_slot(outer_owner: i64, variant_name: text, slot: i64, slot_type: Type, path: text):
+        """Row `{outer enum id}:{slot enum name}` under the index key
+        `{variant}:{slot}:{path}` (enum_payload_slot_rows), so a lookup reads
+        one list instead of walking every table key.
+        `path` is the chain of Option/Result wrappers between the slot and the enum
+        (`op: Op?` -> "/Some", `r: Result<i64, Op>` -> "/Err"), so
+        `case W(Some(Eq))` resolves `Eq` through the generic instantiation.
+        The outer enum is part of the key: two enums may declare the same
+        variant name with differently typed slots."""
+        val slot_type_name = parser_type_kind_named_name(slot_type.kind)
+        if slot_type_name != "":
+            val slot_type_args = parser_type_kind_named_args(slot_type.kind)
+            if slot_type_name == "Option" and slot_type_args.len() == 1:
+                val option_arg: Type = slot_type_args[0]
+                self.register_enum_payload_slot(outer_owner, variant_name, slot, option_arg, path + "/Some")
+                return
+            if slot_type_name == "Result" and slot_type_args.len() == 2:
+                val ok_arg: Type = slot_type_args[0]
+                val err_arg: Type = slot_type_args[1]
+                self.register_enum_payload_slot(outer_owner, variant_name, slot, ok_arg, path + "/Ok")
+                self.register_enum_payload_slot(outer_owner, variant_name, slot, err_arg, path + "/Err")
+                return
+            val slot_owner = self.symbols.lookup_or_invalid(slot_type_name)
+            if slot_owner.is_valid():
+                val row_key = "{variant_name}:{slot}:{path}"
+                val row = "{outer_owner}:{slot_type_name}"
+                var rows: [text] = []
+                if self.enum_payload_slot_rows.contains_key(row_key):
+                    rows = self.enum_payload_slot_rows[row_key]
+                if not rows.contains(row):
+                    rows = rows.push(row)
+                    self.enum_payload_slot_rows[row_key] = rows
+            return
+        if parser_type_kind_is_optional(slot_type.kind):
+            val optional_inner: Type = parser_type_kind_optional_inner(slot_type.kind, slot_type)
+            self.register_enum_payload_slot(outer_owner, variant_name, slot, optional_inner, path + "/Some")
+
+    me payload_slot_enum_owner(outer_owner: i64, outer_variant: text, slot: i64, path: text, name: text) -> i64:
+        """Symbol id of the one enum that payload slot `slot` (through `path`)
+        of `outer_variant` is declared as AND that owns the unit variant
+        `name`. `outer_owner` < 0 = outer enum unknown: every enum declaring
+        `outer_variant` is considered. -1 = none, -2 = several.
+
+        Reads the per-(variant, slot, path) row list and re-resolves the slot
+        enum by name:
+        the keys of an `{i64: bool}` dict come back as text on the seed, so
+        an id taken from such a key is not usable as a SymbolId there."""
+        val row_key = "{outer_variant}:{slot}:{path}"
+        if not self.enum_payload_slot_rows.contains_key(row_key):
+            return -1
+        val rows: [text] = self.enum_payload_slot_rows[row_key]
+        val wanted_outer = "{outer_owner}"
+        var found: i64 = -1
+        for untyped_row in rows:
+            val row: text = untyped_row
+            val row_parts = row.split(":")
+            val row_outer: text = row_parts[0]
+            if outer_owner < 0 or row_outer == wanted_outer:
+                val slot_type_name: text = row_parts[1]
+                val slot_owner = self.symbols.lookup_or_invalid(slot_type_name)
+                if slot_owner.is_valid() and self.enum_unit_pattern_names.contains_key("{slot_owner.id}:{name}"):
+                    if found >= 0 and found != slot_owner.id:
+                        return -2
+                    found = slot_owner.id
+        found
+
+    me lower_payload_slot_pattern(p: Pattern, outer_owner: i64, outer_variant: text, slot: i64, path: text) -> HirPattern:
+        """Sub-pattern in payload slot `slot` of `outer_variant` (of enum
+        `outer_owner`, < 0 when unknown), `path` wrappers deep. A bare name
+        that is a unit variant of the slot's declared enum
+        (`case BinOp(_, Eq, _, _) | BinOp(_, Ne, _, _):`,
+        `case W(Some(Eq)):`) is a variant test, typed with that enum so a
+        name several enums share (`Eq`) needs no owner search. Exactly one
+        slot enum must own the name; otherwise it stays a binding (the seed
+        binds when the slot's type is not an enum owning the name)."""
+        match p.kind:
+            case PatternKind.Binding(name, mutable):
+                if not mutable and self.bare_name_may_be_unit_variant(name):
+                    val slot_owner_id = self.payload_slot_enum_owner(outer_owner, outer_variant, slot, path, name)
+                    if slot_owner_id >= 0:
+                        val slot_enum_type = HirType(kind: HirTypeKind.Named(SymbolId(id: slot_owner_id), []), span: p.span)
+                        return HirPattern(kind: HirPatternKind.Enum(slot_enum_type, name, None), has_type_: true, type_: slot_enum_type, span: p.span)
+            case PatternKind.Enum(wrapper_enum, wrapper, wrapper_payload):
+                if wrapper_enum == "" and (wrapper == "Some" or wrapper == "Ok" or wrapper == "Err"):
+                    # ANY-transport: EnumPatternPayload? is a composite option;
+                    # rebind before the if-val destructure (p2_add cycle-66 class).
+                    val wrapper_payload_opt: EnumPatternPayload? = wrapper_payload
+                    if val wrapped = wrapper_payload_opt:
+                        match wrapped:
+                            case Tuple(wrapped_patterns):
+                                if wrapped_patterns.len() == 1:
+                                    val inner = self.lower_payload_slot_pattern(wrapped_patterns[0], outer_owner, outer_variant, slot, path + "/" + wrapper)
+                                    return self.wrapper_pattern(wrapper, inner, p.span)
+                            case _: ()
+            case PatternKind.Or(alternatives):
+                var slot_alts: [HirPattern] = []
+                for alt in alternatives:
+                    slot_alts = slot_alts.push(self.lower_payload_slot_pattern(alt, outer_owner, outer_variant, slot, path))
+                return HirPattern(kind: HirPatternKind.Or(self.unify_or_pattern_bindings(slot_alts, p.span)), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
+            case _: ()
+        self.lower_pattern(p)
+
+    me wrapper_pattern(wrapper: text, inner: HirPattern, span: Span) -> HirPattern:
+        """`Some(inner)` / `Ok(inner)` / `Err(inner)` exactly as lower_pattern
+        builds a bare one-slot enum pattern (unqualified -> Error type; the
+        payload wrapped in an explicit Some, see the landmine note there)."""
+        var wrapper_payload: HirPatternPayload? = None
+        wrapper_payload = Some(HirPatternPayload.Tuple([inner]))
+        HirPattern(kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: span), wrapper, wrapper_payload), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+
+    fn pattern_is_builtin_wrapper_v1(p: Pattern) -> bool:
+        """Unqualified one-slot `Some(..)` / `Ok(..)` / `Err(..)` pattern."""
+        match p.kind:
+            case PatternKind.Enum(enum_name, variant_name, payload):
+                if enum_name != "": return false
+                if variant_name != "Some" and variant_name != "Ok" and variant_name != "Err": return false
+                val payload_opt: EnumPatternPayload? = payload
+                if val pl = payload_opt:
+                    match pl:
+                        case Tuple(items): return items.len() == 1
+                        case _: ()
+            case _: ()
+        false
+
+    me wrapper_slot_subject_v1(variant_name: text, subject_type: HirType?) -> HirType?:
+        """Concrete payload slot type of builtin wrapper `variant_name` over
+        `subject_type` (`T` of `T?` / `Option<T>`, `T`/`E` of `Result<T, E>`),
+        or nil when the subject does not prove it."""
+        if val subject = subject_type:
+            match subject.kind:
+                case HirTypeKind.Optional(inner):
+                    if variant_name == "Some": return Some(inner)
+                case HirTypeKind.Result(ok_type, err_type):
+                    if variant_name == "Ok": return Some(ok_type)
+                    if variant_name == "Err": return Some(err_type)
+                case HirTypeKind.Named(symbol, args):
+                    val type_name = self.symbols.symbol_name_scalar_raw(symbol.id)
+                    if type_name == "Option" and args.len() == 1 and variant_name == "Some": return Some(args[0])
+                    if type_name == "Result" and args.len() == 2:
+                        if variant_name == "Ok": return Some(args[0])
+                        if variant_name == "Err": return Some(args[1])
+                case _: ()
+        None
+
+    me lower_nested_wrapper_v1(p: Pattern, subject_type: HirType) -> HirPattern?:
+        """Lower a builtin wrapper pattern nested in another wrapper with its
+        payload typed from `subject_type`; nil when the slot is not proven, so
+        the caller keeps its existing lowering."""
+        match p.kind:
+            case PatternKind.Enum(_, variant_name, payload):
+                val slot_type = self.wrapper_slot_subject_v1(variant_name, Some(subject_type))
+                if val slot = slot_type:
+                    val payload_opt: EnumPatternPayload? = payload
+                    if val pl = payload_opt:
+                        match pl:
+                            case Tuple(items):
+                                if items.len() != 1: return None
+                                val inner_p: Pattern = items[0]
+                                var inner_lowered: HirPattern? = None
+                                if self.pattern_is_builtin_wrapper_v1(inner_p):
+                                    inner_lowered = self.lower_nested_wrapper_v1(inner_p, slot)
+                                if inner_lowered.is_none():
+                                    var lowered = self.lower_match_pattern(inner_p, Some(slot))
+                                    if self.pattern_is_nil_literal(inner_p):
+                                        match slot.kind:
+                                            case HirTypeKind.Optional(_):
+                                                lowered = HirPattern(kind: lowered.kind, has_type_: true, type_: slot, span: lowered.span)
+                                            case _: ()
+                                    inner_lowered = Some(lowered)
+                                if val done = inner_lowered:
+                                    return Some(self.wrapper_pattern(variant_name, done, p.span))
+                            case _: ()
+            case _: ()
+        None
+
+    fn pattern_is_nil_literal(p: Pattern) -> bool:
+        match p.kind:
+            case PatternKind.Literal(value):
+                match value.kind:
+                    case ExprKind.NilLit: return true
+                    case _: ()
+            case _: ()
+        false
+
+    me pattern_names_unit_variant(p: Pattern) -> bool:
+        """True when `p` contains a bare immutable name that is a unit
+        variant of some visible enum (directly, in an or-alternative, or
+        inside a positional payload)."""
+        match p.kind:
+            case PatternKind.Binding(name, mutable):
+                return not mutable and self.bare_name_may_be_unit_variant(name)
+            case PatternKind.Or(alternatives):
+                for alt in alternatives:
+                    if self.pattern_names_unit_variant(alt):
+                        return true
+            case PatternKind.Enum(_, _, nested_payload):
+                val nested_payload_opt: EnumPatternPayload? = nested_payload
+                if val nested_pl = nested_payload_opt:
+                    match nested_pl:
+                        case Tuple(nested_patterns):
+                            for nested in nested_patterns:
+                                if self.pattern_names_unit_variant(nested):
+                                    return true
+                        case _: ()
+            case _: ()
+        false
+
+    me pattern_args_are_own_type_params(arguments: [HirType], names: [text]) -> bool:
+        if arguments.len() != names.len():
+            return false
+        var index = 0
+        while index < arguments.len():
+            val argument: HirType = arguments[index]
+            match argument.kind:
+                case HirTypeKind.TypeParam(name, _):
+                    if name != names[index]:
+                        return false
+                case _: return false
+            index = index + 1
+        true
+
+    me pattern_enum_same_owner(left: SymbolId, right: SymbolId) -> bool:
+        if left.id == right.id:
+            return true
+        if val left_symbol = self.symbols.get_symbol_raw(left.id):
+            if val right_symbol = self.symbols.get_symbol_raw(right.id):
+                val origin = left_symbol.defining_module ?? ""
+                return left_symbol.kind == SymbolKind.Enum and right_symbol.kind == SymbolKind.Enum and origin != "" and origin == (right_symbol.defining_module ?? "") and left_symbol.name == right_symbol.name
+        false
+
+    me pattern_subject_type_is_untyped(subject_type: HirType?) -> bool:
+        """True when the match subject has no inferred nominal type.
+
+        Only these carriers may drop to the payload-only admission: a Named
+        subject of another owner, or Optional, still errors downstream."""
+        if val subject = subject_type:
+            match subject.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: return true
+                case _: return false
+        true
+
+    me pattern_enum_owner_provably_differs(left: SymbolId, right: SymbolId) -> bool:
+        """True only for two ENUM symbols with different names.
+
+        `pattern_enum_same_owner` proves sameness (one id, or one defining
+        module and name). Its negation is not proof of a mismatch: an inferred
+        subject owner may be a non-enum carrier, or the same enum registered
+        under another module spelling. Both made Stage 3 reject
+        `case HirExprKind.Var(..)` in 35.semantics/perf/collection_plan.spl."""
+        if self.pattern_enum_same_owner(left, right):
+            return false
+        if val left_symbol = self.symbols.get_symbol_raw(left.id):
+            if val right_symbol = self.symbols.get_symbol_raw(right.id):
+                return left_symbol.kind == SymbolKind.Enum and right_symbol.kind == SymbolKind.Enum and left_symbol.name != right_symbol.name
+        false
+
+    me register_declared_pattern_enum_slots(declaration: ParserEnum, owner: SymbolId, owner_module: text, project_imported_payloads: bool):
+        if not owner.is_valid():
+            return
+        var canonical = -1
+        var owner_is_enum = false
+        if val symbol = self.symbols.get_symbol_raw(owner.id):
+            if symbol.kind != SymbolKind.Enum:
+                return
+            owner_is_enum = true
+            val origin = symbol.defining_module ?? ""
+            if origin != "":
+                val candidate = self.symbols.lookup_qualified_type_raw(origin, symbol.name)
+                if candidate >= 0 and self.pattern_enum_same_owner(owner, SymbolId(id: candidate)):
+                    canonical = candidate
+        if not owner_is_enum:
+            return
+        # Reserve declaration-scoped binders before lowering any payload.
+        # These shadow importer names but never leak into another declaration.
+        val saved_parameters = self.prescan_type_parameters
+        self.prescan_type_parameters = {}
+        self.symbols.push_scope(ScopeKind.Class)
+        var parameter_names: [text] = []
+        var validation_arguments: [HirType] = []
+        for raw_parameter in declaration.type_params:
+            val parameter: ParserTypeParam = raw_parameter
+            val parameter_symbol = self.symbols.define(parameter.name, SymbolKind.TypeParam, nil, parameter.span, Visibility.Private, false, nil)
+            self.prescan_type_parameters[parameter_symbol.id] = HirType(kind: HirTypeKind.TypeParam(parameter.name, []), span: parameter.span)
+            parameter_names = parameter_names.push(parameter.name)
+            validation_arguments = validation_arguments.push(HirType(kind: HirTypeKind.Unit, span: parameter.span))
+        for untyped_variant in declaration.variants:
+            val variant: Variant = untyped_variant
+            var tuple_types: [HirType] = []
+            var field_names: [text] = []
+            var field_types: [HirType] = []
+            var is_struct = false
+            match variant.kind:
+                case VariantKind.Tuple(types):
+                    for type_ in types:
+                        tuple_types = tuple_types.push(self.lower_variant_declared_type(type_, owner_module, project_imported_payloads))
+                case VariantKind.Struct(fields):
+                    is_struct = true
+                    for untyped_field in fields:
+                        val field: ParserField = untyped_field
+                        field_names = field_names.push(field.name)
+                        field_types = field_types.push(self.lower_variant_declared_type(field.type_, owner_module, project_imported_payloads))
+                case VariantKind.Unit: ()
+            # Substituting concrete sentinels validates only binder/template
+            # structure. Real ownership comes exclusively from matched args.
+            val valid_template = declared_pattern_slot_types_are_concrete(substitute_declared_pattern_types(tuple_types, parameter_names, validation_arguments)) and declared_pattern_slot_types_are_concrete(substitute_declared_pattern_types(field_types, parameter_names, validation_arguments))
+            if not valid_template and parameter_names.len() == 0:
+                continue
+            # Keep unresolved generic rows: the use-site must diagnose a
+            # failed substitution instead of silently entering the old route.
+            val slots = HirDeclaredPatternEnumSlots(tuple_types: tuple_types, field_names: field_names, field_types: field_types, is_struct: is_struct, type_parameters: parameter_names, declaring_owner: owner)
+            self.declared_pattern_enum_slots["{owner.id}:{variant.name}"] = slots
+            if canonical >= 0:
+                self.declared_pattern_enum_slots["{canonical}:{variant.name}"] = slots
+        self.symbols.pop_scope()
+        self.prescan_type_parameters = saved_parameters
+
+    me lower_declared_enum_pattern(p: Pattern, enum_name: text, variant_name: text, payload: EnumPatternPayload?, subject_type: HirType?) -> HirPattern?:
+        var owner = self.symbols.lookup_or_invalid(enum_name)
+        var subject_owner = SymbolId(id: -1)
+        var subject_arguments: [HirType] = []
+        if val subject = subject_type:
+            match subject.kind:
+                case HirTypeKind.Named(named_owner, arguments):
+                    subject_owner = named_owner
+                    subject_arguments = arguments
+                case _: ()
+        if enum_name == "":
+            owner = subject_owner
+        val key = "{owner.id}:{variant_name}"
+        if not owner.is_valid() or not self.declared_pattern_enum_slots.contains_key(key):
+            return None
+        if enum_name != "" and subject_owner.is_valid() and self.pattern_enum_owner_provably_differs(owner, subject_owner):
+            # Only a proven enum slot participates; struct patterns retain
+            # their existing lowering and are not compared as enum owners.
+            self.error("qualified enum pattern owner differs from subject owner", p.span)
+            return None
+        val declaration_slots: HirDeclaredPatternEnumSlots = self.declared_pattern_enum_slots[key]
+        var slots = declaration_slots
+        var enum_arguments: [HirType] = []
+        # An untyped subject (HIR inference gap: `.unwrap()`, an `Ok(x)` binder,
+        # a match-expression value) cannot supply type arguments. A qualified
+        # variant whose payload binds no type-parameter slot (only concrete
+        # slots or `_`) needs none: lower it against the declaration as-is.
+        # Any binder over a generic slot still fails closed below (REQ-ACOWN-03).
+        val untyped_generic_ok = declaration_slots.type_parameters.len() > 0 and enum_name != "" and self.pattern_subject_type_is_untyped(subject_type) and declared_pattern_payload_avoids_type_parameters(declaration_slots, payload)
+        if declaration_slots.type_parameters.len() > 0 and not untyped_generic_ok:
+            if not subject_owner.is_valid() or not self.pattern_enum_same_owner(declaration_slots.declaring_owner, subject_owner):
+                self.error("generic enum pattern requires its declared subject owner", p.span)
+                return None
+            # Inside the generic enum's OWN method (`match self:`), the receiver
+            # type carries no concrete arguments (empty, or the enum's own
+            # rigid type params). The declaration's slot types are already
+            # written in terms of those params, so identity substitution is
+            # exact: use them as-is. See
+            # doc/08_tracking/bug/hir_generic_enum_self_match_2026-10-23.md
+            val in_own_method = self.current_method_self_symbol_id >= 0 and self.pattern_enum_same_owner(SymbolId(id: self.current_method_self_symbol_id), subject_owner)
+            val own_params_only = in_own_method and (subject_arguments.len() == 0 or self.pattern_args_are_own_type_params(subject_arguments, declaration_slots.type_parameters))
+            if own_params_only:
+                var own_arguments: [HirType] = []
+                for parameter_name in declaration_slots.type_parameters:
+                    own_arguments = own_arguments.push(HirType(kind: HirTypeKind.TypeParam(parameter_name, []), span: p.span))
+                subject_arguments = own_arguments
+            elif subject_arguments.len() != declaration_slots.type_parameters.len() or not declared_pattern_slot_types_are_resolved(subject_arguments):
+                # Resolved, not concrete: `Poll<T>` inside `fn f<T>(p: Poll<T>)`
+                # carries the erased binder, the arm is picked by the variant
+                # tag and the payload binds the tagged word (one erased body).
+                self.error("generic enum pattern requires concrete declaration-ordered type arguments", p.span)
+                return None
+            val tuple_types = if own_params_only: declaration_slots.tuple_types else: substitute_declared_pattern_types(declaration_slots.tuple_types, declaration_slots.type_parameters, subject_arguments)
+            val field_types = if own_params_only: declaration_slots.field_types else: substitute_declared_pattern_types(declaration_slots.field_types, declaration_slots.type_parameters, subject_arguments)
+            if not own_params_only and (not declared_pattern_slot_types_are_resolved(tuple_types) or not declared_pattern_slot_types_are_resolved(field_types)):
+                self.error("generic enum pattern payload substitution is unresolved", p.span)
+                return None
+            slots = HirDeclaredPatternEnumSlots(tuple_types: tuple_types, field_names: declaration_slots.field_names, field_types: field_types, is_struct: declaration_slots.is_struct, type_parameters: declaration_slots.type_parameters, declaring_owner: declaration_slots.declaring_owner)
+            enum_arguments = subject_arguments
+        val enum_type = HirType(kind: HirTypeKind.Named(owner, enum_arguments), span: p.span)
+        var hir_payload: HirPatternPayload? = None
+        if not payload.? and (slots.tuple_types.len() > 0 or slots.field_names.len() > 0):
+            self.error("enum pattern is missing its declared payload", p.span)
+            return None
+        val payload_opt: EnumPatternPayload? = payload
+        if val input_payload = payload_opt:
+            match input_payload:
+                case EnumPatternPayload.Tuple(patterns):
+                    # Named declaration slots also support positional matching
+                    # in declaration order (e.g. Composite(spec: text) with
+                    # case Composite(value)). Retain their declared types.
+                    var positional_types = slots.tuple_types
+                    if slots.is_struct:
+                        positional_types = slots.field_types
+                    if patterns.len() != positional_types.len():
+                        self.error("enum pattern payload arity differs from declared variant: {enum_name}.{variant_name} pattern has {patterns.len()} slot(s), declaration has {positional_types.len()} (owner symbol {owner.id})", p.span)
+                        return None
+                    var children: [HirPattern] = []
+                    var index = 0
+                    while index < patterns.len():
+                        children = children.push(self.lower_match_pattern(patterns[index], Some(positional_types[index])))
+                        index = index + 1
+                    hir_payload = Some(HirPatternPayload.Tuple(children))
+                case EnumPatternPayload.Struct(fields):
+                    if not slots.is_struct:
+                        self.error("enum pattern payload shape differs from declared variant", p.span)
+                        return None
+                    var children: [(text, HirPattern)] = []
+                    for (field_name, field_pattern) in fields:
+                        var found = false
+                        var index = 0
+                        while index < slots.field_names.len():
+                            if slots.field_names[index] == field_name:
+                                children = children.push((field_name, self.lower_match_pattern(field_pattern, Some(slots.field_types[index]))))
+                                found = true
+                            index = index + 1
+                        if not found:
+                            self.error("enum pattern field is absent from declared variant: " + field_name, p.span)
+                            return None
+                    hir_payload = Some(HirPatternPayload.Struct(children))
+        return Some(HirPattern(kind: HirPatternKind.Enum(enum_type, variant_name, hir_payload), has_type_: true, type_: enum_type, span: p.span))
+
+    fn declared_match_subject_type(subject: HirExpr) -> HirType?:
+        if subject.has_type_:
+            if declared_pattern_slot_type_is_concrete(subject.type_):
+                return Some(subject.type_)
+        val symbol = _hir_expr_symbol_or_invalid(subject.kind)
+        if symbol.is_valid():
+            if val declaration = self.symbols.get_symbol_raw(symbol.id):
+                if val decl_ty = declaration.type_:
+                    if declared_pattern_slot_type_is_concrete(decl_ty):
+                        return Some(decl_ty)
+        # Tuple literals do not carry an inferred HIR annotation on the
+        # native path. Their declared children still identify each slot's
+        # owner. Inspect existing HIR only; never evaluate the subject again.
+        var fallback_field_type: HirType? = None
+        match subject.kind:
+            case HirExprKind.Field(_, _, resolved_field):
+                # `match sym.kind:` over a resolved struct field carries no
+                # expression annotation; the field's declaration still names
+                # its enum owner. Without it a bare variant shared by several
+                # enums (`case Function:`) took the untyped-subject path and
+                # bound as a catch-all (bare_enum_pattern_binding_in_compiler_2026_10_14).
+                if val field_symbol = resolved_field:
+                    if val field_declaration = self.symbols.get_symbol_raw(field_symbol.id):
+                        if val field_ty = field_declaration.type_:
+                            if declared_pattern_slot_type_is_concrete(field_ty):
+                                return Some(field_ty)
+                            fallback_field_type = Some(field_ty)
+            case HirExprKind.TupleLit(elements):
+                var slot_types: [HirType] = []
+                for element in elements:
+                    if val slot_type = self.declared_match_subject_type(element):
+                        if not declared_pattern_slot_type_is_concrete(slot_type):
+                            return None
+                        slot_types = slot_types.push(slot_type)
+                    else:
+                        return None
+                return Some(HirType(kind: HirTypeKind.Tuple(slot_types), span: subject.span))
+            case _: ()
+        # A call / method call / `expr?` / unsafe-block subject carries its
+        # declared type through the same transport `val` bindings use. Without
+        # it `match read(): Ok(r): if val c = r` bound `r` untyped and the
+        # if-val payload as a unit slot (E-BACKEND-LLVM-CONST-TYPE,
+        # rt_hal_isolated_host.host_join_exact).
+        val transported = self.binding_kind_type(subject.kind, subject.span)
+        match transported.kind:
+            case HirTypeKind.Error: ()
+            case _: return Some(transported)
+        if subject.has_type_:
+            return Some(subject.type_)
+        if symbol.is_valid():
+            if val declaration = self.symbols.get_symbol_raw(symbol.id):
+                if declaration.type_.?:
+                    return declaration.type_
+        fallback_field_type
+
+    me lower_match_pattern(p: Pattern, subject_type: HirType?) -> HirPattern:
+        # Standalone/nested subject positions own their description. The actual
+        # match loop prepares once and calls the explicit-context method below.
+        var context: SourceUnionPatternContextV1? = None
+        if source_union_pattern_needs_context_v1(p):
+            context = self.prepare_source_union_pattern_v1(subject_type)
+        self.lower_match_pattern_with_union_v1(p, subject_type, context)
+
+    me lower_match_pattern_with_union_v1(p: Pattern, subject_type: HirType?, context: SourceUnionPatternContextV1?) -> HirPattern:
+        # A bare name is a variant only when the subject's enum owns it.
+        # Unrelated enums, mutable bindings and unknown names remain bindings.
+        match p.kind:
+            case PatternKind.TypeTest(type_name, binder_name):
+                if val narrowed = self.lower_source_union_type_pattern_v1(p, context, type_name, binder_name):
+                    return narrowed
+            case PatternKind.Binding(name, mutable):
+                if not mutable:
+                    # subject_unknown: HIR has NO static type for the subject
+                    # (nil / Infer / Error / Any). A known primitive, struct or
+                    # enum subject never takes the name-only rule below: there
+                    # the seed binds (`fn h(x: i64): match x: case Var:`).
+                    var subject_unknown = true
+                    if val type_ = subject_type:
+                        match type_.kind:
+                            case HirTypeKind.Named(owner, _):
+                                if self.enum_unit_pattern_names.contains_key("{owner.id}:{name}"):
+                                    return HirPattern(kind: HirPatternKind.Enum(type_, name, None), has_type_: true, type_: type_, span: p.span)
+                                if name == "None" and self.symbols.symbol_name_scalar_raw(owner.id) == "Option" and self.symbols.symbol_defining_module_scalar_raw(owner.id) == "":
+                                    return HirPattern(kind: HirPatternKind.Enum(type_, "None", None), has_type_: true, type_: type_, span: p.span)
+                                subject_unknown = false
+                                # Subject is a registered enum that does not
+                                # own `name`, yet `name` is a unit variant of
+                                # another visible enum (`op: Op`, `case Return:`
+                                # with Return only in Kind). The seed rejects
+                                # this; here it still BINDS (a catch-all, as
+                                # before) and is reported on stderr only.
+                                # Warn-first on purpose: the closure has not
+                                # been measured for such arms, and an error
+                                # here would fail the bootstrap.
+                                if self.generic_enum_constructor_owners.contains_key(owner.id) and self.bare_name_may_be_unit_variant(name):
+                                    val subject_enum_name = self.symbols.symbol_name_scalar_raw(owner.id)
+                                    self.warn_bare_variant(name, "in a match over `{subject_enum_name}` is not one of its variants (it is a unit variant of another visible enum); it binds as a catch-all -- qualify it or rename the binding")
+                            case HirTypeKind.Optional(_):
+                                if name == "None":
+                                    return HirPattern(kind: HirPatternKind.Enum(type_, "None", None), has_type_: true, type_: type_, span: p.span)
+                                subject_unknown = false
+                            case HirTypeKind.Infer(_, _):
+                                subject_unknown = true
+                            case HirTypeKind.Error:
+                                subject_unknown = true
+                            case HirTypeKind.Any:
+                                subject_unknown = true
+                            case _:
+                                subject_unknown = false
+                    # Subject enum not statically known (a genuinely untyped
+                    # subject: `fn f(x): match x: case Eq:`). The seed decides by
+                    # the runtime value's enum; statically, a bare name that is a
+                    # unit variant of a visible enum (glob-facade imports
+                    # included) is the same unqualified variant pattern
+                    # `case BinOp(..)` lowers to: MIR resolves it against the
+                    # scrutinee's enum (so a name shared by several enums
+                    # needs no choice here) and rejects an unknown variant.
+                    # Capitalized names only (bare_name_may_be_unit_variant). A
+                    # name two enums share identifies no enum on an untyped
+                    # subject: it binds, as on release, with a warning.
+                    if subject_unknown and self.bare_name_may_be_unit_variant(name):
+                        if self.enum_unit_pattern_names.contains_key("**:{name}"):
+                            self.warn_bare_variant(name, "over an untyped subject is a unit variant of several visible enums; it binds as a catch-all -- annotate the subject or qualify the variant")
+                        else:
+                            return HirPattern(kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: p.span), name, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
+                    if val constant = self.lower_scalar_const_pattern(name, p.span):
+                        return constant
+                if val binding_type = subject_type:
+                    # A binder over an erased `T` slot is defined with type
+                    # `T` (the tagged word); refusing it left the arm body
+                    # with "unresolved name: value".
+                    if declared_pattern_slot_type_is_resolved(binding_type):
+                        val symbol = self.symbols.define(name, SymbolKind.Variable, Some(binding_type), p.span, Visibility.Private, mutable, nil)
+                        return HirPattern(kind: HirPatternKind.Binding(symbol, mutable), has_type_: true, type_: binding_type, span: p.span)
+            case PatternKind.Enum(enum_name, variant_name, payload):
+                val errors_before = self.errors.len()
+                if val declared_pattern = self.lower_declared_enum_pattern(p, enum_name, variant_name, payload, subject_type):
+                    return declared_pattern
+                if self.errors.len() != errors_before:
+                    # Preserve the fatal; do not run old lowering and create
+                    # extra bindings after owner/arity/shape validation failed.
+                    return HirPattern(kind: HirPatternKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
+                if enum_name == "" and (variant_name == "Some" or variant_name == "Ok" or variant_name == "Err"):
+                    # `case Some(PriorModuleTld):` over a `Role?` subject. The
+                    # declared-slot path above only knows user enums; the
+                    # wrapped slot's type comes from the subject's generic
+                    # instantiation instead, so the bare name is resolved
+                    # exactly like a top-level arm over a `Role` subject (the
+                    # seed tests the variant; binding it made every later
+                    # `Some(..)` arm dead).
+                    val payload_opt: EnumPatternPayload? = payload
+                    if val wrapper_pl = payload_opt:
+                        match wrapper_pl:
+                            case Tuple(wrapper_patterns):
+                                # native_enum_nil_payload_pattern_2026_10_11:
+                                # `Ok(Some(chunk))` over `Result<text?, E>`. The
+                                # nested wrapper's binder must carry the slot
+                                # type (`text`), else native MIR binds the raw
+                                # payload word and formats it as an integer.
+                                if wrapper_patterns.len() == 1 and self.pattern_is_builtin_wrapper_v1(wrapper_patterns[0]):
+                                    if val nested_outer_slot = self.wrapper_slot_subject_v1(variant_name, subject_type):
+                                        if val nested_lowered = self.lower_nested_wrapper_v1(wrapper_patterns[0], nested_outer_slot):
+                                            return self.wrapper_pattern(variant_name, nested_lowered, p.span)
+                                # A plain binder `Ok(r)` / `Some(x)` / `Err(e)`
+                                # carries the subject's proven slot type, so a
+                                # later `if val c = r` binds `text`, not a unit
+                                # slot (E-BACKEND-LLVM-CONST-TYPE,
+                                # rt_hal_isolated_host.host_join_exact).
+                                if wrapper_patterns.len() == 1 and not self.pattern_names_unit_variant(wrapper_patterns[0]):
+                                    match wrapper_patterns[0].kind:
+                                        case PatternKind.Binding(_, _):
+                                            if val binder_slot = self.wrapper_slot_subject_v1(variant_name, subject_type):
+                                                if declared_pattern_slot_type_is_resolved(binder_slot):
+                                                    return self.wrapper_pattern(variant_name, self.lower_match_pattern(wrapper_patterns[0], Some(binder_slot)), p.span)
+                                        case _: ()
+                                # Only when the wrapped pattern names a possible
+                                # unit variant: a plain `Some(x)` keeps its
+                                # existing lowering untouched.
+                                if wrapper_patterns.len() == 1 and (self.pattern_names_unit_variant(wrapper_patterns[0]) or self.pattern_is_nil_literal(wrapper_patterns[0])):
+                                    var wrapper_applies = false
+                                    var slot_subject: HirType? = None
+                                    if val wrapper_subject = subject_type:
+                                        match wrapper_subject.kind:
+                                            case HirTypeKind.Optional(optional_inner):
+                                                if variant_name == "Some":
+                                                    slot_subject = Some(optional_inner)
+                                                    wrapper_applies = true
+                                            case HirTypeKind.Result(result_ok, result_err):
+                                                if variant_name == "Ok":
+                                                    slot_subject = Some(result_ok)
+                                                    wrapper_applies = true
+                                                if variant_name == "Err":
+                                                    slot_subject = Some(result_err)
+                                                    wrapper_applies = true
+                                            case HirTypeKind.Named(wrapper_symbol, wrapper_args):
+                                                val wrapper_type_name = self.symbols.symbol_name_scalar_raw(wrapper_symbol.id)
+                                                if wrapper_type_name == "Option" and wrapper_args.len() == 1 and variant_name == "Some":
+                                                    slot_subject = Some(wrapper_args[0])
+                                                    wrapper_applies = true
+                                                if wrapper_type_name == "Result" and wrapper_args.len() == 2:
+                                                    if variant_name == "Ok":
+                                                        slot_subject = Some(wrapper_args[0])
+                                                        wrapper_applies = true
+                                                    if variant_name == "Err":
+                                                        slot_subject = Some(wrapper_args[1])
+                                                        wrapper_applies = true
+                                            case HirTypeKind.Infer(_, _):
+                                                wrapper_applies = true
+                                            case HirTypeKind.Error:
+                                                wrapper_applies = true
+                                            case HirTypeKind.Any:
+                                                wrapper_applies = true
+                                            case _: ()
+                                    else:
+                                        wrapper_applies = true
+                                    if wrapper_applies:
+                                        var wrapped_inner = self.lower_match_pattern(wrapper_patterns[0], slot_subject)
+                                        # match_nil_subpattern_requires_declared_optional_slot_2026-10-24:
+                                        # `Ok(nil)` over `Result<T?, E>` -- the subject's own
+                                        # generic arguments prove the slot is Optional; carry
+                                        # that proof on the nil sub-pattern for MIR.
+                                        if self.pattern_is_nil_literal(wrapper_patterns[0]):
+                                            if val nil_slot_type = slot_subject:
+                                                match nil_slot_type.kind:
+                                                    case HirTypeKind.Optional(_):
+                                                        wrapped_inner = HirPattern(kind: wrapped_inner.kind, has_type_: true, type_: nil_slot_type, span: wrapped_inner.span)
+                                                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.TypeParam(_, _): ()
+                                                    case HirTypeKind.Named(nil_slot_owner, _):
+                                                        if self.symbols.symbol_name_scalar_raw(nil_slot_owner.id) != "Option":
+                                                            self.error(nil_payload_pattern_non_optional_message(variant_name), p.span)
+                                                            return HirPattern(kind: HirPatternKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
+                                                    case _:
+                                                        # nil_payload_pattern_on_non_optional_slot_2026-11-05:
+                                                        # nil is only the T? absence literal; it can never
+                                                        # match a non-optional payload.
+                                                        self.error(nil_payload_pattern_non_optional_message(variant_name), p.span)
+                                                        return HirPattern(kind: HirPatternKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
+                                        return self.wrapper_pattern(variant_name, wrapped_inner, p.span)
+                            case _: ()
+            case PatternKind.Tuple(elements):
+                if val tuple_type = subject_type:
+                    match tuple_type.kind:
+                        case HirTypeKind.Tuple(slot_types):
+                            if elements.len() == slot_types.len():
+                                var children: [HirPattern] = []
+                                var index = 0
+                                while index < elements.len():
+                                    children = children.push(self.lower_match_pattern(elements[index], Some(slot_types[index])))
+                                    index = index + 1
+                                return HirPattern(kind: HirPatternKind.Tuple(children), has_type_: true, type_: tuple_type, span: p.span)
+                        case _: ()
+            case PatternKind.Or(alternatives):
+                # Every alternative matches the same subject, so a bare name
+                # in `case Native | Host:` is resolved against the subject's
+                # enum exactly like a top-level bare arm (seed:
+                # collect_pattern_bindings recurses with the same expected
+                # type). Lowering the alternatives without the subject type
+                # turned imported-enum variants into bindings and failed
+                # unify_or_pattern_bindings with "[Native] vs [Host]".
+                var hir_alts: [HirPattern] = []
+                for alt in alternatives:
+                    hir_alts = hir_alts.push(self.lower_match_pattern_with_union_v1(alt, subject_type, context))
+                return HirPattern(kind: HirPatternKind.Or(self.unify_or_pattern_bindings(hir_alts, p.span)), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
+            case _: ()
+        self.lower_pattern(p)
+
+    me lower_scalar_const_pattern(name: text, span: Span) -> HirPattern?:
+        var existing_id = self.symbols.lookup_or_invalid(name)
+        if not existing_id.is_valid():
+            # Pattern position resolves a name the way expression position
+            # does (expression_support.spl's unbound-name fallback): a
+            # constant reachable only through the lazy glob / unique-owner
+            # registration was never bound here, so `case NET_BIND:` became a
+            # catch-all binder and the next such arm tripped MIR B5b. Only
+            # Capitalized names take the lazy route -- a lowercase bare name
+            # stays an ordinary binder, exactly as in bare_name_may_be_unit_variant.
+            if name.len() == 0 or not "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(name[0:1]):
+                return None
+            if not self.try_register_bootstrap_global_symbol(name, span):
+                return None
+            existing_id = self.symbols.lookup_or_invalid(name)
+            if not existing_id.is_valid():
+                return None
+        if val existing = self.symbols.get_symbol_raw(existing_id.id):
+            if existing.kind == SymbolKind.Const and not existing.is_mutable:
+                var constant_index = 0
+                while constant_index < self.scalar_const_pattern_symbols.len():
+                    if self.scalar_const_pattern_symbols[constant_index] == existing_id.id:
+                        val integer = self.scalar_const_pattern_values[constant_index]
+                        val value_type = existing.type_ ?? HirType(kind: HirTypeKind.Int(64, true), span: span)
+                        return Some(HirPattern(
+                            kind: HirPatternKind.Literal(HirExpr(kind: HirExprKind.IntLit(integer, None), has_type_: true, type_: value_type, span: span)),
+                            has_type_: true,
+                            type_: value_type,
+                            span: span))
+                    constant_index = constant_index + 1
+                if val value_type = existing.type_:
+                    match value_type.kind:
+                        case HirTypeKind.Int(_, _):
+                            return Some(HirPattern(
+                                kind: HirPatternKind.Literal(HirExpr(kind: HirExprKind.Var(existing_id), has_type_: true, type_: value_type, span: span)),
+                                has_type_: true,
+                                type_: value_type,
+                                span: span))
+                        case _: ()
+        None
+
+    me lower_pattern(p: Pattern) -> HirPattern:
+        val kind = match p.kind:
+            case PatternKind.Wildcard:
+                HirPatternKind.Wildcard
+
+            case Literal(value):
+                HirPatternKind.Literal(hir_normalize_integer_pattern_literal(self.lower_hir_expr(value)))
+
+            case Binding(name, mutable):
+                if not mutable:
+                    if val constant = self.lower_scalar_const_pattern(name, p.span):
+                        return constant
+                val symbol = self.symbols.define(name, SymbolKind.Variable, nil, p.span, Visibility.Private, mutable, nil)
+                # Level-gated (default off): traces every pattern binding that
+                # is actually entered into the current scope. A binding that
+                # the arm body cannot resolve but that never appears here was
+                # dropped by the FRONTEND pattern conversion, not by this pass.
+                if (hir_expr_env_get("SIMPLE_DEBUG_MATCH_PAT") ?? "") == "1":
+                    eprint("[match-pat] define binding: {name}")
+                HirPatternKind.Binding(symbol, mutable)
+
+            case Tuple(elements):
+                var hir_elements: [HirPattern] = []
+                for elem in elements:
+                    hir_elements = hir_elements.push(self.lower_pattern(elem))
+                HirPatternKind.Tuple(hir_elements)
+
+            case Array(elements, rest):
+                var hir_elements: [HirPattern] = []
+                for elem in elements:
+                    hir_elements = hir_elements.push(self.lower_pattern(elem))
+                val rest_symbol: SymbolId? = match rest:
+                    case Some(rest_name): self.symbols.define(rest_name, SymbolKind.Variable, nil, p.span, Visibility.Private, false, nil)
+                    case _: nil
+                HirPatternKind.Array(hir_elements, rest_symbol)
+
+            case Struct(type_, fields):
+                val symbol = self.symbols.lookup_or_invalid(type_)
+                val hir_type = if symbol.is_valid():
+                    HirType(kind: HirTypeKind.Named(symbol, []), span: p.span)
+                else:
+                    HirType(kind: HirTypeKind.Error, span: p.span)
+                var hir_fields: [(text, HirPattern)] = []
+                for (fname, fpat) in fields:
+                    hir_fields = hir_fields.push((fname, self.lower_pattern(fpat)))
+                HirPatternKind.Struct(hir_type, hir_fields)
+
+            case Enum(enum_, variant, payload):
+                # nestedmatch lane: bare positional struct-pattern
+                # reinterpretation. `case Point(x, y):` and a nested payload
+                # sub-pattern like `case Circle(Point(x, y)):` both parse
+                # IDENTICALLY to a bare (unqualified) enum-variant pattern --
+                # convert_flat_pattern (frontend, _FlatAstBridge/
+                # convert_nodes.spl) has no dedicated struct-positional-
+                # pattern grammar and none is invented here (brace `Point{x,
+                # y}` pattern syntax does not parse either -- matchpat lane
+                # finding). When the unqualified `variant` name is a
+                # REGISTERED STRUCT (the local declarations and import passes
+                # populate field order before any function body is lowered),
+                # reinterpret this pattern as a genuine Struct pattern,
+                # reusing the SAME positional-field-order convention already
+                # established for struct CONSTRUCTION call sites (`Point(3,
+                # 4)`) -- not new grammar, just an existing convention
+                # applied symmetrically to pattern position. A bare pattern
+                # whose name matches neither a struct nor any registered enum
+                # variant still falls through unchanged to the plain Enum
+                # path below, which the MIR enum-match lowering already
+                # rejects with a genuine "unknown variant" compile error
+                # (verified empirically: build fails loudly, no binary --
+                # never silently wrong), so this branch is purely additive.
+                val positional_struct_symbol = self.symbols.lookup_or_invalid(variant)
+                val positional_record_owner: text = self.symbols.record_owner_identity_scalar_raw(positional_struct_symbol.id)
+                # Qualified declaration identity wins. Local prescan rows use
+                # the authored module spelling; admit those only for this
+                # actual declaration owner, not an imported same-name record.
+                val positional_raw_owner = self.symbols.symbol_defining_module_scalar_raw(positional_struct_symbol.id)
+                val positional_record_name: text = self.symbols.symbol_name_scalar_raw(positional_struct_symbol.id)
+                val positional_local_key: text = self.module_filename + "." + positional_record_name
+                val positional_field_key = if positional_record_owner != "" and rt_dict_contains(self.struct_field_order_by_name, positional_record_owner):
+                    positional_record_owner
+                elif positional_record_owner != "" and positional_raw_owner == self.module_filename and rt_dict_contains(self.struct_field_order_by_name, positional_local_key):
+                    positional_local_key
+                elif positional_record_owner != "" and (positional_raw_owner == self.module_filename or positional_raw_owner == "") and positional_record_owner == positional_record_name and rt_dict_contains(self.struct_field_order_by_name, positional_record_name):
+                    positional_record_name
+                else:
+                    ""
+                if enum_ == "" and positional_field_key != "" and not rt_dict_contains(self.enum_variant_names, variant):
+                    val field_order = self.struct_field_order_by_name[positional_field_key]
+                    var sub_patterns: [Pattern] = []
+                    val payload_opt: EnumPatternPayload? = payload
+                    if val pl_s = payload_opt:
+                        match pl_s:
+                            case Tuple(patterns_s):
+                                sub_patterns = patterns_s
+                            case Struct(_):
+                                ()
+                    val struct_symbol = positional_struct_symbol
+                    val struct_hir_type = if struct_symbol.is_valid():
+                        HirType(kind: HirTypeKind.Named(struct_symbol, []), span: p.span)
+                    else:
+                        HirType(kind: HirTypeKind.Error, span: p.span)
+                    var struct_hir_fields: [(text, HirPattern)] = []
+                    var sfi = 0
+                    while sfi < sub_patterns.len() and sfi < field_order.len():
+                        struct_hir_fields = struct_hir_fields.push((field_order[sfi], self.lower_pattern(sub_patterns[sfi])))
+                        sfi = sfi + 1
+                    HirPatternKind.Struct(struct_hir_type, struct_hir_fields)
+                else:
+                    # Level-gated (default off): traces the enum-pattern path,
+                    # including whether a payload was seen at all. An arm whose
+                    # payload bindings never reach the Binding case above will
+                    # show no `payload-tuple` line here.
+                    val dbg_on = (hir_expr_env_get("SIMPLE_DEBUG_MATCH_PAT") ?? "") == "1"
+                    if dbg_on:
+                        eprint("[match-pat] enum pattern: {enum_}.{variant}")
+                        val payload_opt: EnumPatternPayload? = payload
+                        if val dbg_pl = payload_opt:
+                            eprint("[match-pat]   payload present")
+                            match dbg_pl:
+                                case Tuple(dbg_pats):
+                                    val dbg_n: i64 = dbg_pats.len()
+                                    eprint("[match-pat]   payload-tuple n={dbg_n}")
+                                case Struct(dbg_flds):
+                                    val dbg_m: i64 = dbg_flds.len()
+                                    eprint("[match-pat]   payload-struct n={dbg_m}")
+                        else:
+                            eprint("[match-pat]   payload absent")
+                    val symbol = self.symbols.lookup_or_invalid(enum_)
+                    val hir_type = if symbol.is_valid():
+                        HirType(kind: HirTypeKind.Named(symbol, []), span: p.span)
+                    else:
+                        HirType(kind: HirTypeKind.Error, span: p.span)
+                    # No `.map(\pl: ...)` lambda here: the seed interpreter does not
+                    # bind `self` inside a lambda body, so `self.lower_pattern` in a
+                    # closure fails native-build with "variable `self` not found".
+                    #
+                    # The payload is destructured with the `if val` idiom, NOT
+                    # with `match payload: case Some(pl): ...`. On this lane a
+                    # `case Some(binding)` arm over an OPTIONAL (`T?`, which is
+                    # a nullable -- not the `Option` enum) does not run its
+                    # body, so the whole payload sub-pattern walk below was
+                    # skipped silently: `lower_pattern` was never called on the
+                    # payload's sub-patterns, so none of their `Binding` names
+                    # were ever entered into scope via `symbols.define`, and
+                    # every arm body that used one failed HIR lowering with
+                    # "unresolved name: <binding>" -- unless a same-named
+                    # parameter or outer local happened to exist and absorb the
+                    # lookup. The sibling `if val pl_s = payload:` read in the
+                    # struct-positional branch above already uses this idiom;
+                    # this makes the two consistent.
+                    #
+                    # The sub-pattern lists are built with explicit
+                    # reassignment (`xs = xs.push(..)`) rather than a bare
+                    # `xs.push(..)` whose result is discarded, so the result
+                    # does not depend on `.push` happening to mutate in place.
+                    # Bare-to-Option assignment landmine (seed interpreter,
+                    # SIMPLE_EXECUTION_MODE=interpret -- the engine
+                    # native-build's own MIR lowering runs under): assigning a
+                    # BARE enum-variant value (`HirPatternPayload.Tuple(...)`)
+                    # directly into a `var x: HirPatternPayload? = nil` slot
+                    # relies on implicit bare->Some coercion, which the seed
+                    # silently drops for an enum payload carrying an array
+                    # field -- `hir_payload.?` reads false/nil immediately
+                    # after the assignment, and that stale "absent" state
+                    # then propagates into every downstream consumer (MIR's
+                    # `enum_pat_binding_syms`/`enum_pat_arity` in
+                    # switch_operators_calls.spl silently return empty/0 for
+                    # a payload that is `.?`-false, so `case Ok(h): h` compiled
+                    # under native-build with `undefined variable: h` even
+                    # though HIR genuinely built the Tuple([Binding(h)])
+                    # payload one statement earlier -- see bug doc
+                    # native_build_filehandle_instance_method_unresolved_2026-08-09.md).
+                    # Fully isolated with a standalone, compiler-free repro:
+                    # `val x: T? = EnumVariant(...)` reads `.?` false;
+                    # `val x: T? = Some(EnumVariant(...))` reads it true.
+                    # Explicit `Some(...)` is the fix -- never leave the
+                    # bare-value coercion to do the wrapping for an
+                    # array-payload enum assigned into an Option slot.
+                    var hir_payload: HirPatternPayload? = None
+                    val payload_opt: EnumPatternPayload? = payload
+                    if val pl = payload_opt:
+                        match pl:
+                            case Tuple(patterns):
+                                var hir_patterns: [HirPattern] = []
+                                # Reached only when lower_declared_enum_pattern
+                                # could not type the slots. A qualified pattern
+                                # still names its outer enum.
+                                var payload_outer_owner: i64 = -1
+                                if symbol.is_valid():
+                                    payload_outer_owner = symbol.id
+                                var payload_slot = 0
+                                for pat in patterns:
+                                    hir_patterns = hir_patterns.push(self.lower_payload_slot_pattern(pat, payload_outer_owner, variant, payload_slot, ""))
+                                    payload_slot = payload_slot + 1
+                                hir_payload = Some(HirPatternPayload.Tuple(hir_patterns))
+                            case Struct(fields):
+                                var hir_fields: [(text, HirPattern)] = []
+                                for (fname, fpat) in fields:
+                                    hir_fields = hir_fields.push((fname, self.lower_pattern(fpat)))
+                                hir_payload = Some(HirPatternPayload.Struct(hir_fields))
+                    HirPatternKind.Enum(hir_type, variant, hir_payload)
+
+            case Or(patterns):
+                var hir_patterns: [HirPattern] = []
+                for pat in patterns:
+                    hir_patterns = hir_patterns.push(self.lower_pattern(pat))
+                HirPatternKind.Or(self.unify_or_pattern_bindings(hir_patterns, p.span))
+
+            case Range(start, end, inclusive):
+                # HirPatternKind.Range(start: HirExpr, end: HirExpr, ...) has
+                # non-optional bounds; an absent AST bound was stored as nil
+                # there (rejected by the MIR enum payload check). Statement
+                # matches avoid the if-val / value-if-nil miscompile shapes on
+                # the stage4 native lane (bug doc 2026-07-23).
+                var range_kind: HirPatternKind = HirPatternKind.Error
+                var range_complete = false
+                match start:
+                    case Some(pstart_src):
+                        match end:
+                            case Some(pend_src):
+                                val pstart: HirExpr = self.lower_hir_expr(pstart_src)
+                                val pend: HirExpr = self.lower_hir_expr(pend_src)
+                                range_kind = HirPatternKind.Range(pstart, pend, inclusive)
+                                range_complete = true
+                            case _: ()
+                    case _: ()
+                if not range_complete:
+                    self.error("range pattern requires both a start and an end bound", p.span)
+                range_kind
+
+            case Error:
+                HirPatternKind.Error
+
+            # `case complete b:` / `case dyn b:` region arms. Their downstream
+            # lowering (region dispatch, interface requirement, seal check) is
+            # NOT implemented yet -- §11.6 of
+            # doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+            # requires that an unlowered construct raise a NAMED diagnostic
+            # rather than silently degrade. Falling into the `case _:` arm below
+            # would produce a generic "unsupported pattern kind" and an
+            # HirPatternKind.Error that later passes read as an ordinary
+            # malformed pattern, which is exactly the silent-drop this rule
+            # forbids. The pattern kind is still carried into HIR so a later
+            # pass can lower it without re-parsing.
+            case CompleteRegion(complete_binder):
+                self.error("E-COMPLETE-UNLOWERED: `case complete " + complete_binder + "` is parsed but not yet lowered", p.span)
+                HirPatternKind.CompleteRegion(complete_binder)
+
+            case DynRegion(dyn_binder):
+                self.error("E-COMPLETE-UNLOWERED: `case dyn " + dyn_binder + "` is parsed but not yet lowered", p.span)
+                HirPatternKind.DynRegion(dyn_binder)
+
+            # `case i64 v:` type-pattern arm. Carried into HIR verbatim; the
+            # union rewrite (compiler.semantics.union_normalize.narrow) turns
+            # it into an Enum pattern of the synthesized `__Union_` enum once
+            # the scrutinee type is known, and reports E-NARROW-001 when the
+            # scrutinee is not a union.
+            case TypeTest(tt_type, tt_binder):
+                HirPatternKind.TypeTest(tt_type, tt_binder)
+
+            case _:
+                self.error("unsupported pattern kind", p.span)
+                HirPatternKind.Error
+
+        HirPattern(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
+
+    # ========================================================================
+    # matchpat lane: match-pattern forms beyond basic enum-match.
+    #
+    # The MIR-level match lowering ("B5b", 50.mir/_MirLoweringExpr/
+    # expr_dispatch.spl::lower_match_case) only natively supports Wildcard |
+    # Binding | Literal(IntLit) | Or(all IntLit) for plain value matches, and
+    # Enum patterns whose payload sub-patterns are themselves plain
+    # Binding/Wildcard. Every other pattern kind hits a `self.error(...)`
+    # there and returns a bare unit temp -- but native-build's lower_to_mir
+    # never checks MirLowering.errors, so the build "succeeds" and the
+    # resulting binary silently returns a garbage value instead of the
+    # correct one or a clean build failure (matchpat lane root-cause; that
+    # MIR file is owned by a different lane this round and is not touched
+    # here). The HIR-only fix below closes this gap without ever touching
+    # the fenced MIR files:
+    #
+    # Enum-pattern arms keep routing through HirExprKind.MatchCase, via
+    # build_match_expr's has_enum branch, which now normalizes the nested
+    # payload sub-pattern kinds first (match_desugaring.spl):
+    #   * Tuple/Struct  -- flattened to a fresh binding + Field/Index prelude
+    #                      statements (flatten_enum_match_arm),
+    #   * Enum/Literal  -- passed through to MIR's emit_enum_payload_deep,
+    #                      which emits the real runtime test + nested binds
+    #                      with fallthrough to the next arm,
+    #   * Or            -- expanded into sibling arms of the same variant
+    #                      (expand_or_payload_arms), which is exactly
+    #                      or-pattern semantics under that fallthrough,
+    #   * Range         -- replaced by a fresh binding whose test moves into
+    #                      the arm body, with the else branch re-dispatching
+    #                      the remaining arms over a scrutinee temp
+    #                      (lower_range_payload_arms).
+    # Nested enum-payload destructure therefore WORKS (pinned by
+    # test/fixtures/compiler/nested_payload_subpattern_matrix.spl); only
+    # Array/Error sub-patterns are still a loud compile error.
+    #
+    # No arm has an Enum pattern, but some arm needs a pattern kind the MIR
+    # fast path can't test (Literal(non-IntLit) e.g. text/bool, Range, Or,
+    # Tuple, Struct): desugar the WHOLE match into an ordinary if/else-if
+    # chain over a single scrutinee temp, entirely bypassing
+    # HirExprKind.MatchCase. The LAST arm in source order always becomes the
+    # unconditional terminal branch (mirroring a compiler that only ever
+    # lowers programs an earlier front-end stage already accepted), so no
+    # synthetic panic/dummy-value fallback is needed for any of the
+    # exhaustive forms this lane covers (wildcard/binding default, bool
+    # true/false, irrefutable tuple/struct destructure). A match that is
+    # genuinely non-exhaustive with no default arm is a pre-existing gap
+    # (this compiler does not check pattern exhaustiveness anywhere yet) and
+    # is unchanged by this fix.
+    # ========================================================================
+
+    fn or_binding_ids(p: HirPattern) -> [i64]:
+        """Symbol ids of every variable binding in `p` (any depth). Bare
+        names that are enum variants (`case Red | Green:`) are unit-variant
+        references, not bindings, and are skipped; so are `_` wildcards (a
+        payload `_` may arrive as a Binding named "_").
+
+        A bare Capitalized name is a variant reference even when this module
+        cannot resolve its enum: `enum_variant_names` only holds the module's
+        own and explicitly registered imported enums, so `case NilLit | UnitLit`
+        over an enum reached another way arrived here as two "bindings" and
+        failed Stage 3 with `[NilLit] vs [UnitLit]`. Such names are resolved
+        by variant name later, exactly as a single bare arm is."""
+        var out: [i64] = []
+        match p.kind:
+            case Binding(sym, _):
+                val bname = self.symbols.symbol_name_scalar_raw(sym.id)
+                if bname != "_" and bname != "" and not self.enum_variant_names.contains_key(bname) and not or_bare_name_is_variant_reference(bname):
+                    out.push(sym.id)
+            case Tuple(elems):
+                for e in elems:
+                    for id in self.or_binding_ids(e):
+                        out.push(id)
+            case Array(elems, rest):
+                for e in elems:
+                    for id in self.or_binding_ids(e):
+                        out.push(id)
+                if val rest_sym = rest:
+                    out.push(rest_sym.id)
+            case Struct(_, fields):
+                for (_, fp) in fields:
+                    for id in self.or_binding_ids(fp):
+                        out.push(id)
+            case Enum(_, _, payload):
+                val payload_opt: HirPatternPayload? = payload
+                if val pl = payload_opt:
+                    match pl:
+                        case Tuple(pats):
+                            for e in pats:
+                                for id in self.or_binding_ids(e):
+                                    out.push(id)
+                        case Struct(sfields):
+                            for (_, sp) in sfields:
+                                for id in self.or_binding_ids(sp):
+                                    out.push(id)
+            case Or(alts):
+                # Nested Or was already unified; its first alternative
+                # carries the shared ids.
+                if alts.len() > 0:
+                    for id in self.or_binding_ids(alts[0]):
+                        out.push(id)
+            case _: ()
+        out
+
+    fn remap_or_bindings(p: HirPattern, names: [text], ids: [i64]) -> HirPattern:
+        """Rebuild `p` with every binding named names[k] using symbol ids[k]."""
+        val kind = match p.kind:
+            case Binding(sym, mutable):
+                val bname = self.symbols.symbol_name_scalar_raw(sym.id)
+                var mapped = sym.id
+                var k = 0
+                while k < names.len():
+                    if names[k] == bname:
+                        mapped = ids[k]
+                    k = k + 1
+                HirPatternKind.Binding(SymbolId(id: mapped), mutable)
+            case Tuple(elems):
+                var ne: [HirPattern] = []
+                for e in elems:
+                    ne.push(self.remap_or_bindings(e, names, ids))
+                HirPatternKind.Tuple(ne)
+            case Array(elems, rest):
+                var na: [HirPattern] = []
+                for e in elems:
+                    na.push(self.remap_or_bindings(e, names, ids))
+                var new_rest: SymbolId? = None
+                if val rest_sym = rest:
+                    val rname = self.symbols.symbol_name_scalar_raw(rest_sym.id)
+                    var rmapped = rest_sym.id
+                    var rk = 0
+                    while rk < names.len():
+                        if names[rk] == rname:
+                            rmapped = ids[rk]
+                        rk = rk + 1
+                    new_rest = Some(SymbolId(id: rmapped))
+                HirPatternKind.Array(na, new_rest)
+            case Struct(stype, fields):
+                var nf: [(text, HirPattern)] = []
+                for (fname, fp) in fields:
+                    nf.push((fname, self.remap_or_bindings(fp, names, ids)))
+                HirPatternKind.Struct(stype, nf)
+            case Enum(etype, variant, payload):
+                var new_payload: HirPatternPayload? = None
+                val payload_opt: HirPatternPayload? = payload
+                if val pl = payload_opt:
+                    match pl:
+                        case Tuple(pats):
+                            var np: [HirPattern] = []
+                            for e in pats:
+                                np.push(self.remap_or_bindings(e, names, ids))
+                            new_payload = Some(HirPatternPayload.Tuple(np))
+                        case Struct(sfields):
+                            var nsf: [(text, HirPattern)] = []
+                            for (sname, sp) in sfields:
+                                nsf.push((sname, self.remap_or_bindings(sp, names, ids)))
+                            new_payload = Some(HirPatternPayload.Struct(nsf))
+                HirPatternKind.Enum(etype, variant, new_payload)
+            case Or(alts):
+                var no: [HirPattern] = []
+                for e in alts:
+                    no.push(self.remap_or_bindings(e, names, ids))
+                HirPatternKind.Or(no)
+            case _:
+                p.kind
+        HirPattern(kind: kind, has_type_: p.has_type_, type_: p.type_, span: p.span)
+
+    me unify_or_pattern_bindings(alts: [HirPattern], span: Span) -> [HirPattern]:
+        """`case S.A(x) | S.B(x):` -- every alternative must bind the same set
+        of names, and they must all bind the SAME symbol per name: the arm
+        body was resolved against one symbol, and native lowering binds each
+        alternative separately. Each alternative defined its own symbols, and
+        lexical lookup resolves the body to the LAST definition, so every
+        alternative is remapped to the last alternative's symbols. Slot-type
+        agreement is checked where payload types are known (MIR
+        lower_enum_match_flat)."""
+        if alts.len() < 2:
+            return alts
+        val last_ids = self.or_binding_ids(alts[alts.len() - 1])
+        var last_names: [text] = []
+        for lid in last_ids:
+            last_names.push(self.symbols.symbol_name_scalar_raw(lid))
+        var out: [HirPattern] = []
+        var ai = 0
+        while ai < alts.len():
+            val alt = alts[ai]
+            var alt_names: [text] = []
+            for aid in self.or_binding_ids(alt):
+                alt_names.push(self.symbols.symbol_name_scalar_raw(aid))
+            # Compare name SETS: the same name may legitimately occur at
+            # different positions/arity in each alternative.
+            var same = true
+            for an in alt_names:
+                if not last_names.contains(an):
+                    same = false
+            for ln in last_names:
+                if not alt_names.contains(ln):
+                    same = false
+            if not same:
+                self.error("or-pattern alternatives must bind the same variables: [" + alt_names.join(", ") + "] vs [" + last_names.join(", ") + "]", span)
+            out.push(self.remap_or_bindings(alt, last_names, last_ids))
+            ai = ai + 1
+        out
+
+    me pattern_is_mir_native(kind: HirPatternKind) -> bool:
+        """True iff the MIR B5b fast path already handles this pattern kind
+        correctly on its own (see lower_match_case in the fenced
+        expr_dispatch.spl)."""
+        match kind:
+            case HirPatternKind.Wildcard:
+                true
+            case Binding(_, _):
+                true
+            case Literal(lit_expr):
+                match lit_expr.kind:
+                    case IntLit(_, _):
+                        true
+                    case _:
+                        false
+            case Or(patterns):
+                var ok = true
+                for raw_p in patterns:
+                    val p: HirPattern = raw_p
+                    match p.kind:
+                        case Literal(lit2):
+                            match lit2.kind:
+                                case IntLit(_, _):
+                                    ()
+                                case _:
+                                    ok = false
+                        case _:
+                            ok = false
+                ok
+            case Enum(_, _, _):
+                # Enum arms always route through the pre-existing, tested
+                # MatchCase enum-match lowering unchanged (see
+                # build_match_expr's `has_enum` branch below) regardless of
+                # this function's answer, so this is never actually
+                # consulted for them -- true is the conservative "don't
+                # touch it" answer. (Nested payload sub-patterns are
+                # normalized there before MIR ever sees them: Tuple/Struct
+                # flattened, Enum/Literal passed to emit_enum_payload_deep,
+                # Or expanded into sibling arms, Range turned into an
+                # in-body test with arm fallthrough -- see the block comment
+                # above.)
+                true
+            case _:
+                # Tuple, Array, Struct, Range, Error
+                false

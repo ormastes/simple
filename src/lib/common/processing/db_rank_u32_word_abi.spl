@@ -1,0 +1,128 @@
+"""Stable optional-U32 ordinal ordering for the bounded CUDA and Vulkan routes."""
+
+
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_sort_u32_ir.{ProcessingDbSortU32Ir, processing_db_sort_u32_validation_reason}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir, processing_db_top_k_u32_validation_reason}
+use std.common.processing.db_window_u32_word_abi.{processing_db_window_u32_pack_presence}
+
+pub const PROCESSING_DB_RANK_U32_MAX_ROWS: i64 = 4096
+pub const PROCESSING_DB_RANK_U32_GROUP_ROWS: i64 = 128
+pub const PROCESSING_DB_RANK_U32_PUSH_WORDS: i64 = 5
+
+pub struct ProcessingDbRankU32WordLayout:
+    # @allow(primitive_api) reason: Carries the row extent used to size the native workspace.
+    rows: i64
+    # @allow(primitive_api) reason: Carries the output count cap to the native rank stage.
+    limit: i64
+    # @allow(primitive_api) reason: Carries the native operation flags as one U32 word.
+    flags: u32
+    # @allow(primitive_api) reason: Sizes the packed presence region in U32 words.
+    mask_words: i64
+    # @allow(primitive_api) reason: Indexes the packed presence region in U32 words.
+    mask_offset: i64
+    # @allow(primitive_api) reason: Indexes the first native sort run in U32 words.
+    run_a_offset: i64
+    # @allow(primitive_api) reason: Indexes the second native sort run in U32 words.
+    run_b_offset: i64
+    # @allow(primitive_api) reason: Bounds the full native workspace in U32 words.
+    total_words: i64
+    # @allow(primitive_api) reason: Carries the workgroup count for native dispatch geometry.
+    groups: i64
+    # @allow(primitive_api) reason: Carries the number of native merge passes.
+    passes: i64
+    # @allow(primitive_api) reason: Indexes the output region in U32 words.
+    output_offset: i64
+
+fn rank_layout(rows: i64, limit: i64, descending: bool, missing_last: bool) -> Result<ProcessingDbRankU32WordLayout, text>:
+    var flags = 0u32
+    if descending: flags = flags | 1u32
+    if missing_last: flags = flags | 2u32
+    if limit == 0:
+        return Ok(ProcessingDbRankU32WordLayout(rows: rows, limit: 0, flags: flags,
+            mask_words: 0, mask_offset: 0, run_a_offset: 0, run_b_offset: 0,
+            total_words: 0, groups: 0, passes: 0, output_offset: 0))
+    if rows > PROCESSING_DB_RANK_U32_MAX_ROWS: return Err("db-rank-u32-capacity")
+    val masks = (rows + 31) / 32
+    val run_a = rows + masks
+    val run_b = run_a + rows
+    var passes = 1
+    var width = PROCESSING_DB_RANK_U32_GROUP_ROWS
+    while width < rows:
+        passes = passes + 1
+        width = width * 2
+    val groups = (rows + PROCESSING_DB_RANK_U32_GROUP_ROWS - 1) / PROCESSING_DB_RANK_U32_GROUP_ROWS
+    val output = if passes % 2 == 1: run_a else: run_b
+    Ok(ProcessingDbRankU32WordLayout(rows: rows, limit: limit, flags: flags, mask_words: masks,
+        mask_offset: rows, run_a_offset: run_a, run_b_offset: run_b, total_words: run_b + rows,
+        groups: groups, passes: passes, output_offset: output))
+
+# The join build side always sorts ascending with missing keys first.
+pub fn processing_db_rank_u32_join_layout(keys: ProcessingDbJoinU32Column) -> Result<ProcessingDbRankU32WordLayout, text>:
+    if keys.values.len() != keys.present.len(): return Err("db-join-validity-length-mismatch")
+    val rows = keys.values.len()
+    rank_layout(rows, rows, false, false)
+
+pub fn processing_db_rank_u32_sort_layout(ir: ProcessingDbSortU32Ir) -> Result<ProcessingDbRankU32WordLayout, text>:
+    val reason = processing_db_sort_u32_validation_reason(ir)
+    if reason != "ok": return Err(reason)
+    val rows = ir.keys.values.len()
+    rank_layout(rows, rows, ir.descending, ir.missing_last)
+
+pub fn processing_db_rank_u32_top_k_layout(ir: ProcessingDbTopKU32Ir) -> Result<ProcessingDbRankU32WordLayout, text>:
+    val reason = processing_db_top_k_u32_validation_reason(ir)
+    if reason != "ok": return Err(reason)
+    val rows = ir.keys.values.len()
+    val limit = if ir.k < rows: ir.k else: rows
+    rank_layout(rows, limit, ir.descending, ir.missing_last)
+
+# The local sort uses width=0. Each merge pass reads the previous run and writes
+# the opposite run. All offsets are U32 words relative to the storage base.
+# @allow(primitive_api) reason: The pass index selects a native merge pass and its input/output runs.
+pub fn processing_db_rank_u32_push(layout: ProcessingDbRankU32WordLayout, pass_index: i64) -> [u32]:
+    if pass_index < 0 or pass_index >= layout.passes: return []
+    if pass_index == 0: return [layout.rows.to_u32(), layout.flags, 0u32, 0u32, layout.run_a_offset.to_u32()]
+    var width = PROCESSING_DB_RANK_U32_GROUP_ROWS
+    for step in 1..pass_index: width = width * 2
+    val source = if pass_index % 2 == 1: layout.run_a_offset else: layout.run_b_offset
+    val destination = if pass_index % 2 == 1: layout.run_b_offset else: layout.run_a_offset
+    [layout.rows.to_u32(), layout.flags, width.to_u32(), source.to_u32(), destination.to_u32()]
+
+pub fn processing_db_rank_u32_pack_presence(present: [bool]) -> [u32]:
+    processing_db_window_u32_pack_presence(present)
+
+# Total order: null bucket, unsigned key (present only), original ordinal.
+fn ranks_before(keys: ProcessingDbJoinU32Column, flags: u32, left: i64, right: i64) -> bool:
+    val lp = keys.present[left]
+    val rp = keys.present[right]
+    if lp != rp: return if (flags & 2u32) != 0u32: lp else: rp
+    if lp:
+        val a: u32 = keys.values[left]
+        val b: u32 = keys.values[right]
+        if a != b: return if (flags & 1u32) != 0u32: a > b else: a < b
+    left < right
+
+pub fn processing_db_rank_u32_decode_words(words: [u32], keys: ProcessingDbJoinU32Column,
+        layout: ProcessingDbRankU32WordLayout) -> Result<[i64], text>:
+    if layout.rows != keys.values.len() or layout.rows != keys.present.len() or
+       layout.flags > 3u32 or layout.limit < 0 or layout.limit > layout.rows or words.len() != layout.limit:
+        return Err("db-rank-u32-invalid-readback")
+    var ordinals: [i64] = []
+    if layout.limit == 0: return Ok(ordinals)
+    if layout.rows > PROCESSING_DB_RANK_U32_MAX_ROWS: return Err("db-rank-u32-capacity")
+    var last: i64 = -1
+    for word in words:
+        val row = word.to_i64()
+        if row >= layout.rows: return Err("db-rank-u32-invalid-readback")
+        if last >= 0 and not ranks_before(keys, layout.flags, last, row):
+            return Err("db-rank-u32-invalid-readback")
+        ordinals.push(row)
+        last = row
+    # Strict order already establishes uniqueness. Exactly L-1 source rows
+    # must precede the last result, or the device omitted a better candidate.
+    if layout.limit < layout.rows:
+        var preceding: i64 = 0
+        for row in 0..layout.rows:
+            if ranks_before(keys, layout.flags, row, last): preceding = preceding + 1
+        if preceding != layout.limit - 1: return Err("db-rank-u32-invalid-readback")
+    Ok(ordinals)

@@ -1,0 +1,106 @@
+# Effect System Tests
+# Tests for async safety tracking and effect verification
+
+use std.spec.*
+use std.game_engine.effects.{GameEffect, EffectContext}
+
+describe "GameEffect":
+    it "creates RenderEffect":
+        val effect = GameEffect.RenderEffect("draw_sprite")
+        match effect:
+            case RenderEffect(operation):
+                expect(operation).to_equal("draw_sprite")
+            case _:
+                fail("expected RenderEffect")
+
+    it "creates PhysicsEffect":
+        val effect = GameEffect.PhysicsEffect("apply_force")
+        match effect:
+            case PhysicsEffect(operation):
+                expect(operation).to_equal("apply_force")
+            case _:
+                fail("expected PhysicsEffect")
+
+    it "creates AudioEffect":
+        val effect = GameEffect.AudioEffect("play_sound")
+        match effect:
+            case AudioEffect(operation):
+                expect(operation).to_equal("play_sound")
+            case _:
+                fail("expected AudioEffect")
+
+    it "creates IOEffect":
+        val effect = GameEffect.IOEffect("load_asset")
+        match effect:
+            case IOEffect(operation):
+                expect(operation).to_equal("load_asset")
+            case _:
+                fail("expected IOEffect")
+
+    it "creates EngineSyncEffect":
+        val effect = GameEffect.EngineSyncEffect("update_scene")
+        match effect:
+            case EngineSyncEffect(operation):
+                expect(operation).to_equal("update_scene")
+            case _:
+                fail("expected EngineSyncEffect")
+
+describe "EffectContext":
+    context "creation":
+        it "creates empty context":
+            val ctx = EffectContext.new()
+            expect(ctx.is_empty()).to_equal(true)
+            expect(ctx.effect_count()).to_equal(0)
+
+        it "starts as async safe":
+            val ctx = EffectContext.new()
+            expect(ctx.is_async_safe()).to_equal(true)
+
+    context "effect management":
+        it "adds effects":
+            var ctx = EffectContext.new()
+            ctx.add_effect(GameEffect.RenderEffect("draw"))
+            expect(ctx.has_effects()).to_equal(true)
+            expect(ctx.effect_count()).to_equal(1)
+
+        it "checks for specific effect":
+            var ctx = EffectContext.new()
+            ctx.add_effect(GameEffect.PhysicsEffect("collision"))
+            expect(ctx.has_effect("collision")).to_equal(true)
+            expect(ctx.has_effect("other")).to_equal(false)
+
+    context "async safety":
+        it "remains async safe with render effects":
+            var ctx = EffectContext.new()
+            ctx.add_effect(GameEffect.RenderEffect("draw"))
+            expect(ctx.is_async_safe()).to_equal(true)
+
+        it "becomes unsafe with sync effects":
+            var ctx = EffectContext.new()
+            ctx.add_effect(GameEffect.EngineSyncEffect("main_thread_op"))
+            expect(ctx.is_async_safe()).to_equal(false)
+
+    context "summary":
+        it "provides context summary":
+            var ctx = EffectContext.new()
+            ctx.add_effect(GameEffect.RenderEffect("draw"))
+            val summary = ctx.summary()
+            expect(summary.contains("1 effects") or summary.contains("1 effect")).to_equal(true)
+
+describe "EffectContext across operations":
+    it "retains repeated operations and sync requirements across later effects":
+        var ctx = EffectContext.new()
+        ctx.add_effect(GameEffect.RenderEffect("frame"))
+        ctx.add_effect(GameEffect.PhysicsEffect("move"))
+        ctx.add_effect(GameEffect.AudioEffect("bell"))
+        ctx.add_effect(GameEffect.IOEffect("save"))
+        expect(ctx.is_async_safe()).to_equal(true)
+        ctx.add_effect(GameEffect.EngineSyncEffect("commit"))
+        ctx.add_effect(GameEffect.RenderEffect("frame"))
+        for name in ["frame", "move", "bell", "save", "commit"]:
+            expect(ctx.has_effect(name)).to_equal(true)
+        expect(ctx.has_effect("sav")).to_equal(false)
+        expect(ctx.is_async_safe()).to_equal(false)
+        expect(ctx.summary()).to_equal("6 effects")
+        val empty_ctx = EffectContext.new()
+        expect(empty_ctx.is_empty()).to_equal(true)

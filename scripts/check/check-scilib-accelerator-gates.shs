@@ -1,0 +1,152 @@
+#!/bin/sh
+set -eu
+_hs_root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+. "$ROOT/scripts/lib/host.shs"
+
+REQUIRE_SIMD="${SCILIB_REQUIRE_SIMD:-0}"
+REQUIRE_CUDA="${SCILIB_REQUIRE_CUDA:-0}"
+REQUIRE_PYTORCH="${SCILIB_REQUIRE_PYTORCH:-0}"
+
+simd_available=false
+simd_profile=unknown
+if [ -r /proc/cpuinfo ]; then
+    if rg -q 'avx2|sse2|neon|asimd|rvv' /proc/cpuinfo 2>/dev/null; then
+        simd_available=true
+        simd_profile="$(rg -o 'avx2|sse2|neon|asimd|rvv' /proc/cpuinfo 2>/dev/null | sort -u | paste -sd, -)"
+    fi
+fi
+
+# ldconfig is optional. Reject partial output from a failed lookup.
+library_cache() {
+    if [ "$(host_os 2>/dev/null || :)" = linux ] && command -v ldconfig >/dev/null 2>&1; then
+        ldconfig -p || {
+            echo "error: cannot read shared library cache" >&2
+            return 2
+        }
+    fi
+}
+library_listing=$(library_cache) || exit 2
+cuda_available=false
+cuda_reason="runtime libraries not found"
+if printf '%s\n' "$library_listing" | rg -q 'libcuda\.so|libcublas\.so'; then
+    cuda_available=true
+    cuda_reason="runtime libraries present"
+fi
+if command -v nvidia-smi >/dev/null 2>&1; then
+    if nvidia-smi >/dev/null 2>&1; then
+        cuda_available=true
+        cuda_reason="nvidia-smi device probe passed"
+    else
+        cuda_available=false
+        cuda_reason="nvidia-smi device probe failed"
+    fi
+fi
+
+# Only the CPU library or libtorch itself establishes availability.
+# A directory with just libc10 must not hide a later installation.
+torch_lookup() {
+    torch_names=
+    pytorch_available=false
+    torch_cuda_available=false
+    while IFS= read -r library; do
+        case "$library" in *' => '*) torch_candidate "${library##* => }" ;; esac
+    done <<EOF
+$library_listing
+EOF
+    if [ "$pytorch_available" = false ]; then
+        for torch_dir do
+            [ -d "$torch_dir" ] || continue
+            for library in "$torch_dir"/libtorch*.so* "$torch_dir"/libc10*.so*; do
+                torch_candidate "$library"
+            done
+        done
+    fi
+}
+
+torch_candidate() {
+    [ -f "$1" ] && [ -r "$1" ] || return 0
+    name=${1##*/}
+    case "$name" in
+        *.so.*) case "${name#*.so.}" in *[!0-9.]*|*..*|*.) return 0 ;; esac ;;
+    esac
+    case "$name" in
+        libtorch.so|libtorch.so.[0-9]*|libtorch_cpu.so|libtorch_cpu.so.[0-9]*) pytorch_available=true ;;
+        libtorch_cuda.so|libtorch_cuda.so.[0-9]*|libc10_cuda.so|libc10_cuda.so.[0-9]*) torch_cuda_available=true ;;
+        libc10.so|libc10.so.[0-9]*) ;;
+        *) return 0 ;;
+    esac
+    case ",$torch_names," in
+        *",$name,"*) ;;
+        *) torch_names="${torch_names}${torch_names:+,}$name" ;;
+    esac
+}
+
+torch_lookup /usr/lib /usr/local/lib /usr/lib64 /usr/local/lib64 /opt/libtorch/lib "${HOME:-/nonexistent}/.local/lib"
+pytorch_report="pytorch_available=false
+pytorch_source=libtorch
+pytorch_error=libtorch_not_found
+pytorch_cuda_available=false"
+if [ "$pytorch_available" = true ]; then
+    pytorch_report="pytorch_available=true
+pytorch_source=libtorch
+pytorch_version=unknown
+pytorch_libraries=$torch_names
+pytorch_cuda_available=$torch_cuda_available"
+fi
+
+echo "simd_available=$simd_available"
+echo "simd_profile=$simd_profile"
+echo "cuda_available=$cuda_available"
+echo "cuda_reason=$cuda_reason"
+printf '%s\n' "$pytorch_report"
+
+required_gates=0
+passed_gates=0
+failed=0
+if [ "$REQUIRE_SIMD" = "1" ]; then
+    required_gates=$((required_gates + 1))
+    if [ "$simd_available" != "true" ]; then
+        echo "error: SCILIB_REQUIRE_SIMD=1 but no supported SIMD profile was detected" >&2
+        failed=1
+    else
+        passed_gates=$((passed_gates + 1))
+    fi
+fi
+if [ "$REQUIRE_CUDA" = "1" ]; then
+    required_gates=$((required_gates + 1))
+    if [ "$cuda_available" != "true" ]; then
+        echo "error: SCILIB_REQUIRE_CUDA=1 but CUDA availability gate did not pass" >&2
+        failed=1
+    else
+        passed_gates=$((passed_gates + 1))
+    fi
+fi
+if [ "$REQUIRE_PYTORCH" = "1" ]; then
+    required_gates=$((required_gates + 1))
+    if [ "$pytorch_available" != "true" ]; then
+        echo "error: SCILIB_REQUIRE_PYTORCH=1 but PyTorch/libtorch availability gate did not pass" >&2
+        failed=1
+    else
+        passed_gates=$((passed_gates + 1))
+    fi
+fi
+
+if [ "$failed" -ne 0 ]; then
+    echo "FAIL — $required_gates accelerator gate(s) checked, unavailable required accelerator" >&2
+    exit 1
+fi
+
+if [ "$required_gates" -eq 0 ]; then
+    if [ "$cuda_available" != "true" ] || [ "$pytorch_available" != "true" ]; then
+        echo "ERROR — nothing was checked (no SCILIB_REQUIRE_* set and accelerators unavailable: simd=$simd_available cuda=$cuda_available pytorch=$pytorch_available)" >&2
+        exit 2
+    fi
+    echo "PASS — 3 accelerator probe(s) checked (simd=$simd_available cuda=$cuda_available pytorch=$pytorch_available)"
+    exit 0
+fi
+
+echo "PASS — $passed_gates of $required_gates required accelerator gate(s) passed"
+exit 0

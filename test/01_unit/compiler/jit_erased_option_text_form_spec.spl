@@ -1,0 +1,66 @@
+# Purpose and audience: compiler engineers who own the compiled-lane `T?`
+# representation (raw payload/nil vs boxed Option enum).
+# @req REQ-SSPEC-UNIT
+# Tracks: parse_family_strips_option_jit_native_2026-08-02
+"""
+# An optional keeps one text form across an untyped boundary (JIT lane)
+
+The compiled lane carries `"12".parse_int()` raw and an explicit `Some(12)` as
+a boxed Option enum, so through an untyped parameter the JIT prints `12`,
+`nil` or `<enum@0x...>` where the interpreter prints `Option::Some(12)` and
+`Option::None`. Unifying the representation at the erased boundary is the open
+part of the bug; `match x: Some(v)` over the raw form is fixed and covered by
+src/compiler_rust/compiler/tests/seed_jit_erased_option_some_pattern.rs.
+
+**This spec must shell out**: `bin/simple test` runs specs under the
+interpreter, which is correct here. Set SIMPLE_BIN to target a binary.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io_runtime.{env_get, file_exists, file_read, file_delete, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe, marked_backend_source, backend_probe_matches}
+
+val OPTION_FIXTURE = "test/fixtures/jit_differential/erased_option_text_form.spl"
+
+fn simple_binary() -> text:
+    for key in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
+        val configured = env_get(key)
+        if configured != "" and file_exists(configured):
+            return configured
+    for candidate in ["bin/local/simple.exe", "bin/local/simple", "bin/simple.exe", "bin/simple"]:
+        if file_exists(candidate):
+            return candidate
+    "bin/simple"
+
+fn run_engine(mode: text) -> text:
+    val dir = get_temp_dir().replace("\\", "/")
+    val path = "{dir}/jit-erased-option-{getpid()}-{time_now_unix_micros()}-{mode}.spl"
+    val output = run_bounded_backend_probe(simple_binary(), path, file_read(OPTION_FIXTURE), mode)
+    val _ = file_delete(path)
+    output
+
+describe "Erased option engine marker":
+    it "requires JIT even if the unmarked program prints the expected Option":
+        val marked = marked_backend_source(file_read(OPTION_FIXTURE), "jit")
+        expect(marked).to_contain("if rt_is_jit_runtime(): print(\"backend=jit\")")
+        expect(backend_probe_matches("backend=jit\nparsed=Option::Some(12)\n", "jit")).to_equal(true)
+        expect(backend_probe_matches("parsed=Option::Some(12)\n", "jit")).to_equal(false)
+
+describe "erased optional text form under the JIT":
+    it "prints a parsed Some like the interpreter":
+        step("prints a parsed Some like the interpreter")
+        expect(run_engine("jit")).to_contain("parsed=Option::Some(12)")
+
+    it "prints a parsed None like the interpreter":
+        step("prints a parsed None like the interpreter")
+        expect(run_engine("jit")).to_contain("parsed_none=Option::None")
+
+    it "prints an explicit Some like the interpreter":
+        step("prints an explicit Some like the interpreter")
+        expect(run_engine("jit")).to_contain("explicit=Option::Some(12)")
+
+    it "keeps the Option form through an untyped relay":
+        step("keeps the Option form through an untyped relay")
+        expect(run_engine("jit")).to_contain("relay=Option::Some(12) Option::None")

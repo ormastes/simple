@@ -1,0 +1,198 @@
+# @cover src/lib/nogc_sync_mut/io/linux_installed_fresh_epoch_owner_v1.spl 80%
+# @req: REQ-B7-04-LINUX-FRESH-EPOCH-ADMIN
+"""
+## Purpose and audience
+Purpose: Verify Linux fresh-epoch contract, storage binding, installed
+profile/owner custody, WAL, and launch modules unconditionally, and gate live
+administrator-provisioned Linux fresh-epoch admission and capability checks on
+`SIMPLE_LINUX_FRESH_ADMIN_FIXTURE`.
+Audience: Container, orchestration, and platform engineers qualifying `B7-04`
+Linux fresh-epoch admission on an administrator-provisioned host.
+
+# Linux fresh epoch admin acceptance
+
+Static contract checks run unconditionally to pin:
+- Common Linux fresh-epoch contract and strict profile decode/validation
+  (`linux_fresh_epoch_v1.spl`).
+- Storage binding, lifecycle custody, and launch/helper environment owners
+  (`linux_fresh_epoch_storage_binding_v1.spl`,
+  `machine_fresh_epoch_lifecycle_v1.spl`, `linux_fresh_epoch_launch_v1.spl`).
+- Installed Linux fresh-epoch owner, profile, native, population, store
+  inventory, and read-only WAL owners
+  (`linux_installed_fresh_epoch_{owner,profile}_v1.spl`,
+  `linux_fresh_epoch_{manager,native,population,store_inventory}_v1.spl`,
+  `linux_machine_fresh_epoch_wal_v1.spl`).
+- Fail-closed candidate validation when `SIMPLE_LINUX_FRESH_ADMIN_FIXTURE` is
+  unset or points to a nonexistent path.
+
+Live verification cases bind through environment variables:
+- `SIMPLE_LINUX_FRESH_ADMIN_FIXTURE`: path to an administrator-provisioned
+  Linux fresh-epoch fixture root or manifest.
+- `SIMPLE_LINUX_FRESH_ADMIN_BINARY` (optional): path to a deployed Linux
+  `simple` runner binary (defaults to `bin/simple`).
+
+When `SIMPLE_LINUX_FRESH_ADMIN_FIXTURE` is unset, live cases report
+`pending("BLOCKED: ...")`. When set to a nonexistent path, validation fails closed.
+"""
+# @tag: system, linux, container, fresh_epoch, acceptance
+use std.io_runtime.{process_run, env_get, file_exists, dir_exists, file_read}
+use std.spec.*
+
+fn validate_candidate_fixture(candidate: text) -> text:
+    if candidate == "":
+        return "BLOCKED: SIMPLE_LINUX_FRESH_ADMIN_FIXTURE is unset (requires administrator-provisioned Linux fresh-epoch fixture)"
+    if not file_exists(candidate) and not dir_exists(candidate):
+        return "INVALID: candidate fixture does not exist: " + candidate
+    ""
+
+fn require_live_fixture() -> (text, text):
+    val candidate = env_get("SIMPLE_LINUX_FRESH_ADMIN_FIXTURE")
+    val check_msg = validate_candidate_fixture(candidate)
+    if check_msg != "":
+        return ("", check_msg)
+    (candidate, "")
+
+fn check_fixture_or_gate() -> text:
+    val (candidate, gate_msg) = require_live_fixture()
+    if gate_msg != "":
+        if gate_msg.starts_with("BLOCKED:"):
+            pending(gate_msg)
+            return ""
+        fail(gate_msg)
+        return ""
+    candidate
+
+fn resolve_live_runner() -> text:
+    val explicit_bin = env_get("SIMPLE_LINUX_FRESH_ADMIN_BINARY")
+    if explicit_bin != "":
+        if not file_exists(explicit_bin):
+            fail("INVALID: SIMPLE_LINUX_FRESH_ADMIN_BINARY does not exist: " + explicit_bin)
+            return ""
+        return explicit_bin
+    "bin/simple"
+
+describe "Linux fresh epoch admin acceptance (B7-04)":
+    it "pins Linux fresh-epoch contracts, storage binding, and lifecycle custody owners":
+        step("Verify common contract, storage binding, and machine lifecycle files")
+        val contract_v1 = "src/lib/common/contracts/container/linux_fresh_epoch_v1.spl"
+        val binding_v1 = "src/lib/nogc_sync_mut/container/linux_fresh_epoch_storage_binding_v1.spl"
+        val lifecycle_v1 = "src/lib/nogc_sync_mut/container/machine_fresh_epoch_lifecycle_v1.spl"
+        val commit_v3 = "src/lib/nogc_sync_mut/container/machine_fresh_epoch_commit_v3.spl"
+
+        val required_files = [contract_v1, binding_v1, lifecycle_v1, commit_v3]
+        var missing: [text] = []
+        for path in required_files:
+            if not file_exists(path):
+                missing.push(path)
+        expect(missing.len()).to_equal(0)
+
+        val contract_text = file_read(contract_v1)
+        expect(contract_text).to_contain("LinuxFreshEpochProfileV1")
+        expect(contract_text).to_contain("LinuxFreshEpochObservationV1")
+        expect(contract_text).to_contain("linux_fresh_epoch_profile_validate_v1")
+        expect(contract_text).to_contain("linux_fresh_epoch_profile_decode_v1")
+
+        expect(file_read(binding_v1)).to_contain("linux_fresh_epoch_storage_binding_v1")
+
+        val life_text = file_read(lifecycle_v1)
+        expect(life_text).to_contain("MachineFreshEpochLifecycleV1")
+        expect(life_text).to_contain("machine_fresh_epoch_lifecycle_open_v1")
+
+        expect(file_read(commit_v3)).to_contain("machine_fresh_epoch_prepare_commit_v3")
+
+    it "pins installed Linux fresh-epoch owner, profile, launch, native, and WAL modules":
+        step("Verify Linux IO fresh-epoch owner, profile, launch, native, and WAL modules")
+        val inst_owner = "src/lib/nogc_sync_mut/io/linux_installed_fresh_epoch_owner_v1.spl"
+        val inst_prof = "src/lib/nogc_sync_mut/io/linux_installed_fresh_epoch_profile_v1.spl"
+        val launch_v1 = "src/lib/nogc_sync_mut/io/linux_fresh_epoch_launch_v1.spl"
+        val manager_v1 = "src/lib/nogc_sync_mut/io/linux_fresh_epoch_manager_v1.spl"
+        val native_v1 = "src/lib/nogc_sync_mut/io/linux_fresh_epoch_native_v1.spl"
+        val pop_v1 = "src/lib/nogc_sync_mut/io/linux_fresh_epoch_population_v1.spl"
+        val inv_v1 = "src/lib/nogc_sync_mut/io/linux_fresh_epoch_store_inventory_v1.spl"
+        val wal_v1 = "src/lib/nogc_sync_mut/io/linux_machine_fresh_epoch_wal_v1.spl"
+
+        val required_files = [
+            inst_owner, inst_prof, launch_v1, manager_v1,
+            native_v1, pop_v1, inv_v1, wal_v1
+        ]
+        var missing: [text] = []
+        for path in required_files:
+            if not file_exists(path):
+                missing.push(path)
+        expect(missing.len()).to_equal(0)
+
+        val owner_text = file_read(inst_owner)
+        expect(owner_text).to_contain("LinuxInstalledFreshEpochOwnerV1")
+        expect(owner_text).to_contain("LinuxFreshEpochSuccessorCustodyV1")
+        expect(owner_text).to_contain("linux_installed_fresh_epoch_open_v1")
+
+        val prof_text = file_read(inst_prof)
+        expect(prof_text).to_contain("LinuxInstalledFreshEpochProfileV1")
+        expect(prof_text).to_contain("linux_installed_fresh_epoch_profile_open_v1")
+
+        val launch_text = file_read(launch_v1)
+        expect(launch_text).to_contain("linux_fresh_epoch_broker_environment_v1")
+        expect(launch_text).to_contain("linux_fresh_epoch_helper_environment_v1")
+        expect(launch_text).to_contain("linux_fresh_epoch_project_launch_v1")
+
+        expect(file_read(manager_v1)).to_contain("linux_fresh_epoch_manager_current_v1")
+        expect(file_read(native_v1)).to_contain("linux_fresh_epoch_native_open_v1")
+        expect(file_read(pop_v1)).to_contain("linux_fresh_epoch_population_open_v1")
+        expect(file_read(inv_v1)).to_contain("linux_fresh_epoch_store_inventory_borrow_v1")
+        expect(file_read(wal_v1)).to_contain("linux_machine_fresh_wal_open_v1")
+
+    it "fails closed when SIMPLE_LINUX_FRESH_ADMIN_FIXTURE is empty or missing":
+        step("Validate empty fixture returns BLOCKED")
+        expect(validate_candidate_fixture("")).to_start_with("BLOCKED:")
+        step("Validate nonexistent fixture returns INVALID")
+        expect(validate_candidate_fixture("build/nonexistent/linux_fresh_admin_fixture")).to_start_with("INVALID:")
+
+    it "type-checks Linux fresh-epoch owner and provider modules against provisioned fixture":
+        step("Resolve provisioned fixture from SIMPLE_LINUX_FRESH_ADMIN_FIXTURE")
+        val fixture = check_fixture_or_gate()
+        if fixture == "":
+            return
+        val runner = resolve_live_runner()
+        if runner == "":
+            return
+        val (ver_out, ver_err, ver_code) = process_run(runner, ["--version"])
+        expect(ver_code).to_equal(0)
+        expect(ver_out.len()).to_be_greater_than(0)
+        expect(ver_err).to_equal("")
+        val targets = [
+            "src/lib/common/contracts/container/linux_fresh_epoch_v1.spl",
+            "src/lib/nogc_sync_mut/io/linux_installed_fresh_epoch_owner_v1.spl",
+            "src/lib/nogc_sync_mut/io/linux_installed_fresh_epoch_profile_v1.spl",
+            "src/lib/nogc_async_mut/container/providers/linux/fresh_epoch_creator_v1.spl",
+            "src/lib/nogc_async_mut/container/providers/linux/fresh_epoch_workload_v2.spl"
+        ]
+        var failures: [text] = []
+        for target in targets:
+            val (out, err, code) = process_run(runner, ["check", target])
+            if code != 0:
+                failures.push(target + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)
+
+    it "runs Linux fresh-epoch admission and capability qualification specs":
+        step("Resolve provisioned fixture from SIMPLE_LINUX_FRESH_ADMIN_FIXTURE")
+        val fixture = check_fixture_or_gate()
+        if fixture == "":
+            return
+        val runner = resolve_live_runner()
+        if runner == "":
+            return
+        val specs = [
+            "test/03_system/tools/linux_installed_fresh_epoch_v1_spec.spl",
+            "test/03_system/tools/linux_fresh_epoch_admission_v1_spec.spl",
+            "test/03_system/tools/linux_fresh_epoch_executable_capability_v1_spec.spl"
+        ]
+        var failures: [text] = []
+        for sp in specs:
+            val (out, err, code) = process_run(runner, ["test", sp])
+            if code != 0:
+                failures.push(sp + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)

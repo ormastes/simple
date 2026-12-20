@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+fail() { echo "platform_tool_shards_test: $*" >&2; exit 1; }
+. "$ROOT/scripts/release/platform-tool-shards.shs"
+
+expected='[{"id": "1", "tools": "caret,caret_suite,cs"}, {"id": "2", "tools": "devhub"}]'
+[ "$(tool_shards_json caret,caret_suite,cs,devhub 2)" = "$expected" ] || fail "caret_suite/cs crossed the shard boundary"
+[ "$(tool_shards_json cs,caret_suite 1)" = '[{"id": "1", "tools": "cs"}, {"id": "2", "tools": "caret_suite"}]' ] || fail "explicit keys reordered"
+for size in 0 5 bad; do
+  if tool_shards_json caret "$size" >/dev/null 2>&1; then fail "accepted invalid width $size"; fi
+done
+for invalid in '' ',caret' 'caret,' 'caret,,cs' 'caret,"'; do
+  if tool_shards_json "$invalid" 2 >/dev/null 2>&1; then fail "accepted invalid tools $invalid"; fi
+done
+
+# Replay the actual workflow formatter load, checkout, target dry-run and output.
+# This target predates the formatter and is the only revision defining its catalog alias.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+cd "$tmp"
+git init -q target
+cd target
+git config user.name fixture
+git config user.email fixture@invalid
+mkdir -p scripts/release
+cat > scripts/release/cross-compile-platform-tools.shs <<'TARGET'
+[ "$#" -eq 11 ] && [ "$7" = --tools ] && [ "$8" = historical-selection ] && [ "${11}" = --dry-run ] || exit 2
+printf 'TOOLS=caret,caret_suite,cs,devhub\n'
+TARGET
+git add scripts
+git -c commit.gpgsign=false commit -qm historical
+TARGET_COMMIT=$(git rev-parse HEAD)
+cp "$ROOT/scripts/release/platform-tool-shards.shs" scripts/release/
+git add scripts
+git -c commit.gpgsign=false commit -qm workflow
+workflow="$ROOT/.github/workflows/platform-wide-tools-rc.yml"
+sed -n '/^          \. \.\/scripts\/release\/platform-tool-shards\.shs$/,/^          git checkout --detach /p' "$workflow" > "$tmp/plan.sh"
+sed -n '/^          STABLE_DEFAULT=/,/^          SHARDS_JSON=/p' "$workflow" >> "$tmp/plan.sh"
+printf '%s\n' 'printf "%s\n" "$SHARDS_JSON"' >> "$tmp/plan.sh"
+result=$(TARGET_COMMIT="$TARGET_COMMIT" INPUT_PLATFORMS=linux-x86_64 INPUT_TOOLS=historical-selection INPUT_VARIANT=release INPUT_TOOLS_PER_JOB=2 sh -eu "$tmp/plan.sh")
+[ "$(git rev-parse HEAD)" = "$TARGET_COMMIT" ] && [ ! -e scripts/release/platform-tool-shards.shs ] || fail "historical checkout missing"
+[ "$result" = "$expected" ] || fail "historical target catalog did not produce expected shards"
+echo "platform_tool_shards_test: PASS"

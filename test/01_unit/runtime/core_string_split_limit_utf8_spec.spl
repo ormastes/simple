@@ -1,0 +1,135 @@
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use runtime.simple_core.core_string_utf8_pure_v1.{pure_core_utf8_scalar_count_v1}
+
+fn wt_root_prefix() -> text:
+    val lib_dir = env_get("SIMPLE_LIB") ?? ""
+    if lib_dir.ends_with("/src"):
+        return lib_dir.substring(0, lib_dir.len() - 4) + "/"
+    if lib_dir.ends_with("\\src"):
+        return lib_dir.substring(0, lib_dir.len() - 4) + "\\"
+    ""
+
+fn read_repo_file(rel_path: text) -> text:
+    val prefixed = wt_root_prefix() + rel_path
+    if prefixed != rel_path and file_exists(prefixed):
+        return file_read(prefixed)
+    file_read(rel_path)
+
+fn extract_fn_body(source: text, signature: text, next_marker: text) -> text:
+    val start = source.find(signature) ?? -1
+    if start < 0:
+        return ""
+    val finish = source.find(next_marker) ?? -1
+    if finish <= start:
+        return ""
+    source.substring(start, finish)
+
+describe "core_string rt_string_split_limit UTF-8 and bounded split":
+    it "implements bounded codepoint stepping without parts->len or 1-byte stepping in core_string.spl":
+        val source = read_repo_file("src/runtime/simple_core/core_string.spl")
+        val body = extract_fn_body(
+            source,
+            "pub fn rt_string_split_limit(value: i64, delimiter: i64, limit: i64) -> i64:",
+            "pub fn rt_string_join("
+        )
+        expect(body.len()).to_be_greater_than(0)
+        expect(body).to_contain("if del_len < 1:")
+        expect(body).to_contain("var taken = 0")
+        expect(body).to_contain("while byte_start < len and taken < limit - 1:")
+        expect(body).to_contain("val lead = _sffi_core_string_spl_load_u8(data, byte_start) & 255")
+        expect(body).to_contain("lead >= 0xc2 and lead <= 0xdf")
+        expect(body).to_contain("lead >= 0xe0 and lead <= 0xef")
+        expect(body).to_contain("lead >= 0xf0 and lead <= 0xf4")
+        expect(body).to_contain("not (lead == 0xe0 and b1 < 0xa0) and not (lead == 0xed and b1 > 0x9f)")
+        expect(body).to_contain("not (lead == 0xf0 and b1 < 0x90) and not (lead == 0xf4 and b1 > 0x8f)")
+        expect(body).to_contain("_sffi_core_string_rt_array_push(result, rt_string_new(data + byte_start, width))")
+        expect(body).to_contain("_sffi_core_string_rt_array_push(result, rt_string_new(data + byte_start, len - byte_start))")
+        expect(body.contains("_sffi_core_string_rt_array_len(result) < limit - 1")).to_equal(false)
+
+    it "implements bounded codepoint stepping without tagged parts->len dereference in runtime_native.c":
+        val source = read_repo_file("src/runtime/runtime_native.c")
+        val body = extract_fn_body(
+            source,
+            "int64_t rt_string_split_limit(int64_t value, int64_t delimiter, int64_t limit) {",
+            "/* Element `i` of an already-validated array"
+        )
+        expect(body.len()).to_be_greater_than(0)
+        expect(body).to_contain("if (d_len == 0) {")
+        expect(body).to_contain("int64_t taken = 0;")
+        expect(body).to_contain("while (start < (uint64_t)s_len && taken < limit - 1) {")
+        expect(body).to_contain("lead >= 0xc2 && lead <= 0xdf")
+        expect(body).to_contain("lead >= 0xe0 && lead <= 0xef")
+        expect(body).to_contain("lead >= 0xf0 && lead <= 0xf4")
+        expect(body).to_contain("!(lead == 0xe0 && b1 < 0xa0) && !(lead == 0xed && b1 > 0x9f)")
+        expect(body).to_contain("!(lead == 0xf0 && b1 < 0x90) && !(lead == 0xf4 && b1 > 0x8f)")
+        expect(body).to_contain("rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, width));")
+        expect(body).to_contain("rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, (uint64_t)s_len - start));")
+        expect(body.contains("parts->len")).to_equal(false)
+
+    it "handles ASCII and empty string cases under bounded split":
+        val p1 = "abc".split("", 2)
+        expect(p1.len()).to_equal(2)
+        expect(p1[0]).to_equal("a")
+        expect(p1[1]).to_equal("bc")
+
+        val p2 = "abc".split("", 3)
+        expect(p2.len()).to_equal(3)
+        expect(p2[0]).to_equal("a")
+        expect(p2[1]).to_equal("b")
+        expect(p2[2]).to_equal("c")
+
+        val p_empty = "".split("", 2)
+        expect(p_empty.len()).to_equal(1)
+        expect(p_empty[0]).to_equal("")
+
+        val p_empty_sep = "".split(":", 2)
+        expect(p_empty_sep.len()).to_equal(1)
+        expect(p_empty_sep[0]).to_equal("")
+
+    it "handles single-byte and multi-byte separator cases under bounded split":
+        val s1 = "a:b:c".split(":", 2)
+        expect(s1.len()).to_equal(2)
+        expect(s1[0]).to_equal("a")
+        expect(s1[1]).to_equal("b:c")
+
+        val s2 = "a:b:c".split(":", 1)
+        expect(s2.len()).to_equal(1)
+        expect(s2[0]).to_equal("a:b:c")
+
+        val s3 = "a:b:c".split(":", 0)
+        expect(s3.len()).to_equal(3)
+        expect(s3[0]).to_equal("a")
+        expect(s3[1]).to_equal("b")
+        expect(s3[2]).to_equal("c")
+
+        val mb1 = "a✓b✓c".split("✓", 2)
+        expect(mb1.len()).to_equal(2)
+        expect(mb1[0]).to_equal("a")
+        expect(mb1[1]).to_equal("b✓c")
+
+        val mb2 = "a😀b😀c".split("😀", 2)
+        expect(mb2.len()).to_equal(2)
+        expect(mb2[0]).to_equal("a")
+        expect(mb2[1]).to_equal("b😀c")
+
+    it "handles 2-byte, 3-byte, and 4-byte UTF-8 empty-separator bounded splits":
+        val u1 = "é✓日".split("", 2)
+        expect(u1.len()).to_equal(2)
+        expect(u1[0]).to_equal("é")
+        expect(u1[1]).to_equal("✓日")
+
+        val u2 = "é✓日".split("", 3)
+        expect(u2.len()).to_equal(3)
+        expect(u2[0]).to_equal("é")
+        expect(u2[1]).to_equal("✓")
+        expect(u2[2]).to_equal("日")
+
+        val u3 = "😀é✓".split("", 2)
+        expect(u3.len()).to_equal(2)
+        expect(u3[0]).to_equal("😀")
+        expect(u3[1]).to_equal("é✓")
+
+        val scalars = pure_core_utf8_scalar_count_v1([0xf0, 0x9f, 0x98, 0x80, 0xc3, 0xa9, 0xe2, 0x9c, 0x93]).unwrap()
+        expect(scalars).to_equal(3)

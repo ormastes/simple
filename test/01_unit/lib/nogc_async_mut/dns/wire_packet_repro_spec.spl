@@ -1,0 +1,119 @@
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.dns.build.{dns_build_query, dns_build_a_query_bytes, dns_serialize_wire_bytes}
+use std.nogc_async_mut.dns.parse.{dns_parse_wire_response, dns_extract_answers, dns_filter_a_records, dns_compress_name, dns_decompress_name}
+use std.nogc_async_mut.dns.query.{dns_get_message_header, dns_get_header_id, dns_get_rcode, dns_is_response, dns_get_rr_name, dns_get_rr_data, dns_get_rr_ttl}
+use std.nogc_async_mut.dns.types.{DNS_TYPE_A, DNS_CLASS_IN, dns_create_header, dns_create_question, dns_create_rr, dns_create_message}
+use std.nogc_async_mut.dns.utilities.{dns_int_to_byte, dns_byte_to_int}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.udp.{AsyncUdpSocket}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+
+describe "Async DNS wire packet integration reproducer":
+    it "builds RFC 1035 binary wire A-query instead of DNS-MESSAGE text stub":
+        val pkt = dns_build_a_query_bytes(0x1234, "example.com")
+        expect(pkt.len()).to_equal(29)
+        expect(pkt[0] as i64).to_equal(0x12)
+        expect(pkt[1] as i64).to_equal(0x34)
+        expect(pkt[2] as i64).to_equal(0x01)
+        expect(pkt[3] as i64).to_equal(0x00)
+        expect(pkt[4] as i64).to_equal(0x00)
+        expect(pkt[5] as i64).to_equal(0x01)
+        expect(pkt[12] as i64).to_equal(7)
+        expect(pkt[13] as i64).to_equal(101)
+        expect(pkt[20] as i64).to_equal(3)
+        expect(pkt[24] as i64).to_equal(0)
+        expect(pkt[25] as i64).to_equal(0)
+        expect(pkt[26] as i64).to_equal(1)
+        expect(pkt[27] as i64).to_equal(0)
+        expect(pkt[28] as i64).to_equal(1)
+
+        val text_wire = dns_build_query(0x1234, "example.com", DNS_TYPE_A)
+        expect(text_wire.starts_with("DNS-MESSAGE:")).to_equal(false)
+
+    it "round-trips bytes above 8 without clamping":
+        val b25 = dns_int_to_byte(25)
+        expect(dns_byte_to_int(b25)).to_equal(25)
+        val b63 = dns_int_to_byte(63)
+        expect(dns_byte_to_int(b63)).to_equal(63)
+        val compressed = dns_compress_name("verylonglabelname.example")
+        expect(dns_decompress_name(compressed)).to_equal("verylonglabelname.example")
+
+    it "parses RFC 1035 compressed A response bytes and rejects malformed packets":
+        # Response ID=0x1234, flags=0x8180, QD=1, AN=1, Q=example.com A IN,
+        # Answer: ptr 0xC00C, type A, class IN, TTL=300, RDLEN=4, IP=93.184.216.34
+        val resp: [u8] = [
+            0x12u8, 0x34u8, 0x81u8, 0x80u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x07u8, 0x65u8, 0x78u8, 0x61u8, 0x6du8, 0x70u8, 0x6cu8, 0x65u8,
+            0x03u8, 0x63u8, 0x6fu8, 0x6du8, 0x00u8,
+            0x00u8, 0x01u8, 0x00u8, 0x01u8,
+            0xc0u8, 0x0cu8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+            0x00u8, 0x00u8, 0x01u8, 0x2cu8, 0x00u8, 0x04u8,
+            93u8, 184u8, 216u8, 34u8
+        ]
+        val msg_res = dns_parse_wire_response(resp)
+        expect(msg_res.valid).to_equal(true)
+        val msg = msg_res.message
+        val hdr = dns_get_message_header(msg)
+        expect(dns_get_header_id(hdr)).to_equal(0x1234)
+        expect(dns_is_response(hdr)).to_equal(1)
+        expect(dns_get_rcode(hdr)).to_equal(0)
+        val a_rrs = dns_filter_a_records(dns_extract_answers(msg))
+        expect(a_rrs.len()).to_equal(1)
+        expect(dns_get_rr_name(a_rrs[0])).to_equal("example.com")
+        expect(dns_get_rr_data(a_rrs[0])).to_equal("93.184.216.34")
+        expect(dns_get_rr_ttl(a_rrs[0])).to_equal(300)
+
+        # Truncated header -> valid == false
+        expect(dns_parse_wire_response([0x12u8, 0x34u8]).valid).to_equal(false)
+        # Self-referencing compression loop at offset 12 (0xC0 0x0C) -> valid == false
+        val loop_pkt: [u8] = [
+            0x12u8, 0x34u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0xc0u8, 0x0cu8, 0x00u8, 0x01u8, 0x00u8, 0x01u8
+        ]
+        expect(dns_parse_wire_response(loop_pkt).valid).to_equal(false)
+
+    it "round-trips binary DNS packets over AsyncUdpSocket without UTF-8 mangling":
+        var server = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val server_addr = server.local_addr().unwrap()
+        val driver = IoDriver.new()
+        var client = AsyncUdpSocket.bind(driver, "127.0.0.1:0").unwrap()
+
+        val qbytes = dns_build_a_query_bytes(0x9A8B, "loopback.test")
+        val send_op = client.send_bytes_to(qbytes, server_addr)
+        var drv = driver
+        val _f1 = drv.flush()
+        val c1 = drv.poll_count(16, 200)
+        expect(c1 >= 1).to_equal(true)
+        expect(drv.poll_id(0)).to_equal(send_op)
+        expect(drv.poll_result(0)).to_equal(qbytes.len())
+
+        val req = server.recv_from(512).unwrap()
+        val req_msg_res = dns_parse_wire_response(req.0)
+        expect(req_msg_res.valid).to_equal(true)
+        val req_msg = req_msg_res.message
+        expect(dns_get_header_id(dns_get_message_header(req_msg))).to_equal(0x9A8B)
+
+        val resp_hdr = dns_create_header(0x9A8B, 1, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0)
+        val resp_q = dns_create_question("loopback.test", DNS_TYPE_A, DNS_CLASS_IN)
+        val resp_a = dns_create_rr("loopback.test", DNS_TYPE_A, DNS_CLASS_IN, 120, "203.0.113.42")
+        val resp_bytes = dns_serialize_wire_bytes(dns_create_message(resp_hdr, [resp_q], [resp_a], [], []))
+        val _sent_back = server.send_to(resp_bytes, req.1).unwrap()
+
+        val recv_op = client.recv_from(512)
+        val _f2 = drv.flush()
+        val c2 = drv.poll_count(16, 200)
+        expect(c2 >= 1).to_equal(true)
+        expect(drv.poll_id(0)).to_equal(recv_op)
+        val rx = drv.poll_recv_bytes(0)
+        val parsed_res = dns_parse_wire_response(rx)
+        expect(parsed_res.valid).to_equal(true)
+        val parsed = parsed_res.message
+        val rx_a = dns_filter_a_records(dns_extract_answers(parsed))
+        expect(rx_a.len()).to_equal(1)
+        expect(dns_get_rr_data(rx_a[0])).to_equal("203.0.113.42")
+
+        client.close()
+        server.close()
+        drv.close()

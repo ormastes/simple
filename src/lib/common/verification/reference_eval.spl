@@ -1,0 +1,138 @@
+# Native Finite-State Reference Evaluator for Exporter Qualification (M5, §6.3, TLA-06)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §6.3
+# Evaluates small finite TransitionModelIr instances (BoundedCounter / ResourcePool shapes)
+# independently of TLA+/Lean exporters to detect semantic divergence or wrong exporters.
+
+use std.common.verification.transition_ir.{TransitionModelIr}
+
+struct ReferenceEvalResult:
+    distinct_states: i64
+    all_invariants_hold: bool
+    violated_invariant: text
+    terminal_reached: bool
+
+fn _parse_simple_cmp(expr: text, env: Dict<text, i64>) -> bool:
+    val e = expr.trim()
+    val le_i = e.find("<=")
+    if le_i > 0:
+        val l = _eval_int(e.slice(0, le_i), env)
+        val r = _eval_int(e.slice(le_i + 2, e.len()), env)
+        return l <= r
+    val eq_i = e.find("==")
+    if eq_i > 0:
+        val l = _eval_int(e.slice(0, eq_i), env)
+        val r = _eval_int(e.slice(eq_i + 2, e.len()), env)
+        return l == r
+    val lt_i = e.find("<")
+    if lt_i > 0:
+        val l = _eval_int(e.slice(0, lt_i), env)
+        val r = _eval_int(e.slice(lt_i + 1, e.len()), env)
+        return l < r
+    val gt_i = e.find(">")
+    if gt_i > 0:
+        val l = _eval_int(e.slice(0, gt_i), env)
+        val r = _eval_int(e.slice(gt_i + 1, e.len()), env)
+        return l > r
+    false
+
+fn _eval_int(expr: text, env: Dict<text, i64>) -> i64:
+    val e = expr.trim()
+    if env.contains_key(e):
+        return env[e]
+    val plus_i = e.find("+")
+    if plus_i > 0:
+        return _eval_int(e.slice(0, plus_i), env) + _eval_int(e.slice(plus_i + 1, e.len()), env)
+    val minus_i = e.find("-")
+    if minus_i > 0:
+        return _eval_int(e.slice(0, minus_i), env) - _eval_int(e.slice(minus_i + 1, e.len()), env)
+    e.to_i64()
+
+fn _state_key(model: TransitionModelIr, st: Dict<text, i64>) -> text:
+    var parts: [text] = []
+    for f in model.states:
+        parts.push(f.name + "=" + "{st[f.name]}")
+    parts.join(";")
+
+fn evaluate_finite_model_reference(
+    model: TransitionModelIr,
+    const_ints: Dict<text, i64>,
+    set_consts: Dict<text, [i64]>,
+    max_steps: i64
+) -> ReferenceEvalResult:
+    """BFS explore a small finite TransitionModelIr using simultaneous pre-state updates."""
+    var init_state: Dict<text, i64> = {}
+    for sf in model.states:
+        init_state[sf.name] = _eval_int(sf.init_expr, const_ints)
+
+    var queue: [Dict<text, i64>] = [init_state]
+    var visited: [text] = [_state_key(model, init_state)]
+    var terminal_reached = false
+    var steps: i64 = 0
+
+    while not queue.is_empty() and steps < max_steps:
+        val cur = queue[0]
+        queue = queue[1:]
+        steps = steps + 1
+
+        var env: Dict<text, i64> = {}
+        for ck in const_ints.keys():
+            env[ck] = const_ints[ck]
+        for sk in cur.keys():
+            env[sk] = cur[sk]
+
+        for inv in model.invariants:
+            if not _parse_simple_cmp(inv.expr, env):
+                return ReferenceEvalResult(visited.len(), false, inv.name, terminal_reached)
+
+        for term in model.terminals:
+            if _parse_simple_cmp(term.predicate_expr, env):
+                terminal_reached = true
+
+        # Generate next states from actions (or step_choice finite domain binding).
+        if model.step_choice.?:
+            val sc = model.step_choice!
+            val dom = if set_consts.contains_key(sc.finite_domain_const): set_consts[sc.finite_domain_const] else: []
+            for param_val in dom:
+                var p_env: Dict<text, i64> = {}
+                for k in env.keys():
+                    p_env[k] = env[k]
+                p_env[sc.bound_var] = param_val
+                for act in model.actions:
+                    var enabled = true
+                    for g in act.guards:
+                        if not _parse_simple_cmp(g, p_env):
+                            enabled = false
+                            break
+                    if enabled:
+                        var nxt: Dict<text, i64> = {}
+                        for k in cur.keys():
+                            nxt[k] = cur[k]
+                        # Simultaneous updates strictly read pre-state p_env.
+                        for u in act.updates:
+                            nxt[u.field_name] = _eval_int(u.rhs_prestate_expr, p_env)
+                        val k = _state_key(model, nxt)
+                        if not visited.contains(k):
+                            visited.push(k)
+                            queue.push(nxt)
+        else:
+            for act in model.actions:
+                if not act.params.is_empty():
+                    continue
+                var enabled = true
+                for g in act.guards:
+                    if not _parse_simple_cmp(g, env):
+                        enabled = false
+                        break
+                if enabled:
+                    var nxt: Dict<text, i64> = {}
+                    for k in cur.keys():
+                        nxt[k] = cur[k]
+                    for u in act.updates:
+                        nxt[u.field_name] = _eval_int(u.rhs_prestate_expr, env)
+                    val k = _state_key(model, nxt)
+                    if not visited.contains(k):
+                        visited.push(k)
+                        queue.push(nxt)
+
+    ReferenceEvalResult(visited.len(), true, "", terminal_reached)

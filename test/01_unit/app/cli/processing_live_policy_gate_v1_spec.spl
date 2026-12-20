@@ -1,0 +1,54 @@
+use std.spec.*
+use app.cli.environment_processing_activation_v1.{app_switch_processing_environment_v1, app_activate_processing_environment_v1}
+use compiler.common.structural_contracts.environment_variant_catalog_policy_bridge_v1.{EnvironmentVariantCatalogPolicyRequestV1, EnvironmentVariantCatalogPolicyProjectionV1}
+use compiler.common.structural_contracts.offload_profile.{OffloadMode, OffloadFallbackPolicy}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.gc_async_mut.processing.activation_owner_v1.{ProcessingActivationOwnerV1}
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.*
+use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.{BindingRuntimeV1}
+use std.nogc_sync_mut.composition.provider_generation.{ProviderGenerationManagerV1, ProviderActivationCandidateV1, provider_generation_activate_v1}
+use compiler.driver.environment_variant_composite_publication_v1.{environment_composite_publication_commit_v1}
+use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.{BINDING_RUNTIME_OK_V1}
+use test.helpers.processing_root_publication_fixture.{d, publication}
+
+describe "Production processing live-switch policy gate":
+    it "rejects missing, mismatched and frontend-only decisions before any acquisition":
+        val runtime = BindingRuntimeV1.create()
+        val owner = ProcessingActivationOwnerV1.create(SosixCapabilityRef(slot: 11u32, generation: 1u32), 3u32,
+            runtime, ProviderGenerationManagerV1.create())
+        val prepared = publication(ENV_FACET_PROCESSING_V1, environment_processing_root_contract_identity_v1(), 1u64, 1u64)
+        val request = EnvironmentVariantCatalogPolicyRequestV1(mode: 2u16,
+            requested_provider: prepared.admission.root_provider_identity, preferred_variant: prepared.admission.root_variant_identity,
+            max_architecture: ENV_ARCH_X86_64_V1, max_startup_budget_us: 0u64, max_placement: 0u16,
+            max_feature_ceiling: prepared.root_descriptor.required_cpu_features)
+        var policy = EnvironmentVariantCatalogPolicyProjectionV1(cap_request: request, selection_request: request,
+            frontend_offload: OffloadMode.CpuReference, frontend_offload_auto: false,
+            frontend_fallback: OffloadFallbackPolicy.AllowCpu, explain_policy_digest: prepared.policy_explanation_digest,
+            binding_policy_digest: prepared.admission.plan.policy_digest)
+        expect(app_switch_processing_environment_v1(owner, prepared, [], None).unwrap_err()).to_equal("processing-live-policy-missing")
+        expect(app_switch_processing_environment_v1(owner, prepared, [], Some(policy)).unwrap_err()).to_equal("processing-live-policy-lacks-processing-route")
+        policy.selection_request.requested_provider = d(77u64)
+        expect(app_switch_processing_environment_v1(owner, prepared, [], Some(policy)).unwrap_err()).to_equal("processing-live-policy-provider-mismatch")
+        policy.binding_policy_digest = d(99u64)
+        expect(app_switch_processing_environment_v1(owner, prepared, [], Some(policy)).unwrap_err()).to_equal("processing-live-policy-digest-mismatch")
+        expect(runtime.sessions.len()).to_equal(0)
+        expect(runtime.staged.is_some()).to_equal(false)
+        expect(owner.standby.is_some()).to_equal(false)
+
+    it "refuses bootstrap re-entry over a published live environment":
+        val runtime = BindingRuntimeV1.create()
+        val manager = ProviderGenerationManagerV1.create()
+        val hash = "0300000000000000000000000000000000000000000000000000000000000000"
+        val activated = provider_generation_activate_v1(manager, ProviderActivationCandidateV1(provider_handle: 41u64,
+            provider_identity_digest: 1u64, implementation_digest: 2u64, abi_digest: 19u64,
+            expected_artifact_digest: hash, artifact_digest: hash, query_symbol_address: 4096, admitted: true, process_callable: true))
+        val prepared = publication(ENV_FACET_PROCESSING_V1, environment_processing_root_contract_identity_v1(),
+            activated.generation, activated.generation)
+        val receipt = environment_composite_publication_commit_v1(runtime, manager, prepared, [41u64])
+        expect(receipt.status).to_equal(BINDING_RUNTIME_OK_V1)
+        val owner = ProcessingActivationOwnerV1.create(SosixCapabilityRef(slot: 11u32, generation: 1u32), 3u32, runtime, manager)
+        val repeated = unsafe(capabilities: [ffi, raw_ptr]):
+            app_activate_processing_environment_v1(owner, prepared, [41u64], None)
+        expect(repeated.unwrap_err()).to_equal("processing-live-switch-requires-policy")
+        expect(runtime.active_publication_generation).to_equal(receipt.publication_generation)
+        expect(runtime.sessions.len()).to_equal(0)

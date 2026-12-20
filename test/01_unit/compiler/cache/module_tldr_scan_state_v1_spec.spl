@@ -1,0 +1,168 @@
+# @req REQ-ASPECT-TLDR-AW1
+"""
+# TLDR section extraction around triple-quoted text
+
+## Purpose and audience
+
+Purpose: document and pin how
+`src/compiler/80.driver/cache/module_tldr_sections_v1.spl` keeps one lexical
+state across the lines of a module while it cuts out TLDR sections. A line
+that merely LOOKS like a declaration, or a body line that starts in column 0,
+must not start, end or split a section when it sits inside a triple-quoted
+block. The state is carried by `module_tldr_scan_triple_state_v1`, which is
+shared by section collection (`module_tldr_sections_of_source_v1`), block
+cutting (`module_tldr_block_at_v1`) and the scalar summary scan.
+
+Audience: compiler engineers who maintain the module TLDR companion and
+reviewers deciding whether a source with docstrings can corrupt a section.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/cache/module_tldr_scan_state_v1_spec.spl`
+   from the repository root. Every scenario works on in-memory text; no file
+   is read or written.
+2. Measure coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/dir_tldr_aspect.md
+Plan: doc/03_plan/compiler/aspect_cache/aspect_tldr_async_trace_plan.md (AW-1)
+Architecture: doc/04_architecture/compiler/aspect_dynload/typed_facet_pipeline_2026-08-22.md
+Design: doc/05_design/compiler/cache/aspect_tldr_async_trace.md (section 3)
+
+## Assumptions and preconditions
+
+Input is source text split into lines. A top-level declaration owns every
+following indented or blank line, and also every line inside a triple-quoted
+block, whatever its indentation. The scan is line-local: the only state that
+crosses a line is whether a triple-quoted block is still open.
+
+## Decision inventory (MC/DC)
+
+| Function | Decision | Covering scenario |
+|----------|----------|-------------------|
+| `module_tldr_scan_triple_state_v1` | block open: a triple quote closes it or not | "a triple quote opens and closes a block" |
+| | double-quoted text: escape, closing quote | "quotes and escapes hide a triple quote" |
+| | single-quoted text: escape, closing quote | "quotes and escapes hide a triple quote" |
+| | a hash ends the scan | "a comment hides a triple quote" |
+| | a lone or doubled quote is not a triple quote | "a lone or doubled quote does not open a block" |
+| `_tldr_block_end_v1` | stop at an unindented line only outside a block | "a docstring with unindented lines stays in its section" |
+| `module_tldr_sections_of_source_v1` | a declaration-looking line inside a block starts no section | same scenario |
+| `module_tldr_block_at_v1` (impl) | member header seen outside a block; continuation lines of a parameter list | the two impl scenarios |
+
+Exclusions: none.
+
+## Compatibility and limitations
+
+Triple quotes are recognised with double quotes only; a single-quote triple
+is not a block. That is the language's own docstring rule, not a limit of the
+scan.
+
+## Verification guidance and troubleshooting
+
+When a section ends early or swallows the next declaration, feed the
+offending lines to `module_tldr_scan_triple_state_v1` one at a time with the
+previous result as `start_in_block`; the first line where the answer differs
+from the expectations below is the one the scan misreads.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:cache
+# @tag:coverage
+
+use std.spec.*
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_scan_triple_state_v1,
+    module_tldr_block_at_v1, module_tldr_sections_of_source_v1}
+
+val TQ = "\"\"\""
+
+fn lines_of(source: text) -> [text]:
+    source.split("\n")
+
+# @manual_section: The line-local state
+describe "module_tldr_scan_triple_state_v1":
+    it "a triple quote opens and closes a block":
+        # @req REQ-ASPECT-TLDR-AW1
+        step("Scan lines that open, keep open, close, and open-and-close a block")
+        val plain = module_tldr_scan_triple_state_v1("val x = 1", false)
+        val opens = module_tldr_scan_triple_state_v1(TQ + "doc", false)
+        val whole = module_tldr_scan_triple_state_v1(TQ + "doc" + TQ, false)
+        val inside = module_tldr_scan_triple_state_v1("plain text", true)
+        val closes = module_tldr_scan_triple_state_v1("end" + TQ, true)
+        # @capture(exec): block state after each line
+        step("Observe only an unmatched opening quote leaves a block open")
+        expect([plain, opens, whole, inside, closes]).to_equal([false, true, false, true, false])
+
+    it "a lone or doubled quote does not open a block":
+        # @req REQ-ASPECT-TLDR-AW1
+        step("Scan lines holding one or two quotes, inside and outside a block")
+        val inside_one = module_tldr_scan_triple_state_v1("say \"hi\" now", true)
+        val inside_end = module_tldr_scan_triple_state_v1("x\"", true)
+        val inside_two = module_tldr_scan_triple_state_v1("\"\"x", true)
+        val outside_pair = module_tldr_scan_triple_state_v1("\"\" x", false)
+        val outside_end = module_tldr_scan_triple_state_v1("x = \"", false)
+        val outside_text = module_tldr_scan_triple_state_v1("\"a\"", false)
+        # @capture(exec): block state after each line
+        step("Observe a block stays open inside and a block never opens outside")
+        expect([inside_one, inside_end, inside_two]).to_equal([true, true, true])
+        expect([outside_pair, outside_end, outside_text]).to_equal([false, false, false])
+
+    it "quotes and escapes hide a triple quote":
+        # @req REQ-ASPECT-TLDR-AW1
+        step("Scan literals that contain an escaped or foreign quote run")
+        val escaped_dq = module_tldr_scan_triple_state_v1("\"\\\"\\\"\\\"\"", false)
+        val plain_escape = module_tldr_scan_triple_state_v1("\"a\\qb\"", false)
+        val single_hides = module_tldr_scan_triple_state_v1("'" + TQ + "'", false)
+        val escaped_sq = module_tldr_scan_triple_state_v1("'\\n'", false)
+        val sq_then_block = module_tldr_scan_triple_state_v1("'\\'' " + TQ + "x", false)
+        val dq_apostrophe = module_tldr_scan_triple_state_v1("\"it's\"", false)
+        val sq_dquote = module_tldr_scan_triple_state_v1("'a\"b'", false)
+        # @capture(exec): block state after each line
+        step("Observe a quote run inside a literal never opens a block, and one after the literal does")
+        expect([escaped_dq, plain_escape, single_hides, escaped_sq]).to_equal([false, false, false, false])
+        expect(sq_then_block).to_equal(true)  # oracle: the single-quoted text ends before the triple quote
+        expect([dq_apostrophe, sq_dquote]).to_equal([false, false])
+
+    it "a comment hides a triple quote":
+        # @req REQ-ASPECT-TLDR-AW1
+        step("Scan lines whose triple quote follows a hash")
+        val whole_line = module_tldr_scan_triple_state_v1("# " + TQ, false)
+        val trailing = module_tldr_scan_triple_state_v1("x = 1  # " + TQ + " y", false)
+        # @capture(exec): block state after each line
+        step("Observe no block is opened by comment text")
+        expect([whole_line, trailing]).to_equal([false, false])
+
+# @manual_section: Sections of a source
+describe "module_tldr_sections_of_source_v1 with triple-quoted text":
+    it "a docstring with unindented lines stays in its section":
+        # @req REQ-ASPECT-TLDR-AW1
+        step("Extract sections from a generic function whose docstring has column-0 lines and a fake declaration")
+        val source = "fn pick<T>(x: T) -> T:\n    " + TQ + "\nstruct Fake:\nunindented doc line\n" + TQ + "\n    x\n\nval after = 1\n"
+        val entries = module_tldr_sections_of_source_v1(source)
+        # @capture(exec): extracted section entries
+        step("Observe one generic section holding the whole docstring and one const section, and no section for the fake struct")
+        expect(entries.len()).to_equal(2)  # oracle: the generic function and the trailing val
+        expect(entries[0]).to_equal("generic|fn pick<T>(x: T) -> T:\n    " + TQ + "\nstruct Fake:\nunindented doc line\n" + TQ + "\n    x")
+        expect(entries[1]).to_equal("const|val after = 1")
+
+# @manual_section: Blocks of an impl
+describe "module_tldr_block_at_v1 for an impl":
+    it "an impl keeps member headers and parameter lists, not docstring text":
+        # @req REQ-ASPECT-TLDR-AW1
+        step("Cut the block of an impl with a one-line header, a multi-line parameter list and a docstring that mentions a member")
+        val source = "impl Foo:\n    fn a(x: i64) -> i64:\n        x\n    me b(\n        p: i64,\n        q: i64\n    ) -> i64:\n        p\n    fn c():\n        " + TQ + "\n    fn hidden():\n        " + TQ + "\n        1"
+        val block = module_tldr_block_at_v1(lines_of(source), 0, "impl")
+        # @capture(exec): cut block text
+        step("Observe member headers and the whole parameter list are kept and bodies and the docstring are dropped")
+        expect(block).to_equal("impl Foo:\n    fn a(x: i64) -> i64:\n    me b(\n        p: i64,\n        q: i64\n    ) -> i64:\n    fn c():")
+
+    it "an unclosed parameter list ends with the block":
+        # @req REQ-ASPECT-TLDR-AW1
+        step("Cut the block of an impl whose last member header never closes its parameter list")
+        val block = module_tldr_block_at_v1(lines_of("impl Bar:\n    fn open(\n        a: i64"), 0, "impl")
+        # @capture(exec): cut block text
+        step("Observe the header and its trailing line are kept and the cut stops at the end of the block")
+        expect(block).to_equal("impl Bar:\n    fn open(\n        a: i64")

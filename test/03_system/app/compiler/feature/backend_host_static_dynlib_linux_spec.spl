@@ -1,0 +1,244 @@
+# @tag:linux
+# Reason: Linux x86_64/aarch64/riscv64 Stage-3/4 static-dynlib link policy via /bin/sh.
+# Purpose and audience: executable specification evidence for Linux x86_64/aarch64/riscv64 Stage-3/4 static-dynlib link policy, provider isolation, and Linux spy-debug contracts.
+# @req REQ-HOST-DYN-LINUX-001
+# @req REQ-HOST-DYN-LINUX-002
+# @req REQ-HOST-DYN-LINUX-003
+# @req REQ-HOST-DYN-LINUX-004
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all, process_run, dir_remove_all}
+use app.build.targets.build_targets.{parse_targets_text, find_target}
+use app.build.targets.provider_entry.{emit_provider_sidecar}
+use app.build.targets.provider_gate.{provider_gate}
+use compiler.common.backend_plugin.model.{BackendRole, BackendCapability, BackendPluginRequestV1}
+use compiler.common.backend_plugin.receipt.{validate_backend_plugin_request}
+use std.common.trace.observer_contract_v1.{TraceInstrumentationV1, TraceBackendV1, TraceFailureV1}
+use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, trace_build_route_v1}
+
+fn _cleanup_linux_tmp(dir: text):
+    if file_exists(dir):
+        val _ = dir_remove_all(dir)
+
+fn _linux_line_index(src: text, needle: text) -> i64:
+    var idx = 0
+    for raw_line in src.split("\n"):
+        if raw_line.contains(needle):
+            return idx
+        idx = idx + 1
+    -1
+
+describe "Linux static/dynlib backend composition & spy-debug contracts":
+    it "REQ-HOST-DYN-LINUX-001: verifies stage3-native-host-link-policy.shs --print-env across Linux CPUs and cross-CPU mismatch failure":
+        step("Simulate Linux x86_64, aarch64, and riscv64 hosts and inspect printed policy environment")
+        val cpus = ["x86_64", "aarch64", "riscv64"]
+        val triples = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "riscv64gc-unknown-linux-gnu"
+        ]
+        val archives = [
+            "libsimple-primitive-linux-x86_64.a",
+            "libsimple-primitive-linux-aarch64.a",
+            "libsimple-primitive-linux-riscv64.a"
+        ]
+
+        var i = 0
+        while i < cpus.len():
+            val sim_host = "linux-" + cpus[i]
+            val (out, err, code) = process_run("/bin/sh", [
+                "scripts/bootstrap/stage3-native-host-link-policy.shs",
+                "--simulate-host", sim_host,
+                "--print-env"
+            ])
+            expect(code).to_equal(0)
+            expect(out).to_contain("STAGE3_RESOLVED_TARGET=\"" + triples[i] + "\"")
+            expect(out).to_contain("SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE=\"" + archives[i] + "\"")
+            expect(out).to_contain("SIMPLE_STAGE3_LIB_DYNLIB=\"1\"")
+            i = i + 1
+
+        step("Verify cross-CPU target override fails closed with STAGE3-E-NATIVE-HOST-MISMATCH")
+        val (m1_out, m1_err, m1_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/stage3-native-host-link-policy.shs",
+            "--simulate-host", "linux-x86_64",
+            "--target", "aarch64-unknown-linux-gnu",
+            "--print-env"
+        ])
+        expect(m1_code).to_be_greater_than(0)
+        expect(m1_out + "\n" + m1_err).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
+
+        val (m2_out, m2_err, m2_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/stage3-native-host-link-policy.shs",
+            "--simulate-host", "linux-aarch64",
+            "--target", "riscv64gc-unknown-linux-gnu",
+            "--print-env"
+        ])
+        expect(m2_code).to_be_greater_than(0)
+        expect(m2_out + "\n" + m2_err).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
+
+    it "REQ-HOST-DYN-LINUX-002: executes build-phase3-phase4.shs --path-check across all 3 Linux CPUs (Tier 1 gnu spy vs Tier 2 riscv64 plain-debug)":
+        step("Run --path-check --phase=all for linux-x86_64, linux-aarch64, and linux-riscv64")
+        val cpus = ["x86_64", "aarch64", "riscv64"]
+        val triples = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "riscv64gc-unknown-linux-gnu"
+        ]
+        val expected_xrays = ["1", "1", "0"]
+
+        var i = 0
+        while i < cpus.len():
+            val sim_arg = "--simulate-host=linux-" + cpus[i]
+            val (out, err, code) = process_run("/bin/sh", [
+                "scripts/bootstrap/build-phase3-phase4.shs",
+                "--path-check",
+                "--phase=all",
+                sim_arg
+            ])
+            expect(code).to_equal(0)
+            expect(out).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=" + expected_xrays[i] + "|")
+            expect(out).to_contain("step=verify-dynlib-units-no-extra-backends")
+            expect(out).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=" + expected_xrays[i] + "|release=0|")
+            expect(out).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=" + expected_xrays[i] + "|release=0|")
+            expect(out).to_contain("step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=" + expected_xrays[i] + "|release=0|")
+            expect(out).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+            expect(out).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+            expect(out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=linux|cpu=" + cpus[i] + "|target=" + triples[i] + "|actions=17|status=PASS")
+
+            val idx_dbg = _linux_line_index(out, "step=cli-debug-xray|")
+            val idx_dyn_dbg = _linux_line_index(out, "step=dynlib-backends-debug|")
+            val idx_dyn_san = _linux_line_index(out, "step=dynlib-backends-sanity|")
+            val idx_rel = _linux_line_index(out, "step=cli-release|")
+            val idx_dyn_rel = _linux_line_index(out, "step=dynlib-backends-release|")
+            expect(idx_dbg).to_be_greater_than(-1)
+            expect(idx_dyn_dbg).to_be_greater_than(idx_dbg)
+            expect(idx_dyn_san).to_be_greater_than(idx_dyn_dbg)
+            expect(idx_rel).to_be_greater_than(idx_dyn_san)
+            expect(idx_dyn_rel).to_be_greater_than(idx_rel)
+            i = i + 1
+
+        step("Verify build-phase3-phase4.sh is a thin forwarding wrapper and --dry-run resolves Linux needed backends")
+        val sh_wrapper = file_read("scripts/bootstrap/build-phase3-phase4.sh")
+        expect(sh_wrapper).to_contain("build-phase3-phase4.shs")
+        val (dr_linux, _dr_err, dr_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--dry-run",
+            "--phase=all",
+            "--simulate-host=linux-x86_64"
+        ])
+        expect(dr_code).to_equal(0)
+        expect(dr_linux).to_contain("P4_LINK_MODE=one-binary")
+        expect(dr_linux).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl")
+
+    it "REQ-HOST-DYN-LINUX-003: enforces Linux .so host-ABI admission vs cross-target emission isolation":
+        step("Emit provider sidecars and admit matching Linux triples across x86_64, aarch64, and riscv64gc")
+        val tmp_root = "build/tmp/backend_host_static_dynlib_linux_spec"
+        _cleanup_linux_tmp(tmp_root)
+        expect(dir_create_all(tmp_root)).to_equal(true)
+
+        val ts_c = parse_targets_text(file_read("config/build/backends_c.sdn"))
+        val idx_c = find_target(ts_c, "//backend:c")
+        expect(idx_c).to_be_greater_than(-1)
+        val target_c = ts_c.targets[idx_c]
+
+        val x64_triple = "x86_64-unknown-linux-gnu"
+        val arm_triple = "aarch64-unknown-linux-gnu"
+        val rv_triple = "riscv64gc-unknown-linux-gnu"
+
+        val x64_dir = tmp_root + "/x86_64"
+        val arm_dir = tmp_root + "/aarch64"
+        val rv_dir = tmp_root + "/riscv64"
+        expect(dir_create_all(x64_dir)).to_equal(true)
+        expect(dir_create_all(arm_dir)).to_equal(true)
+        expect(dir_create_all(rv_dir)).to_equal(true)
+
+        val x64_so = x64_dir + "/backend_c-v1.so"
+        val arm_so = arm_dir + "/backend_c-v1.so"
+        val rv_so = rv_dir + "/backend_c-v1.so"
+        expect(file_write(x64_so, "elf-x86_64-shared-provider")).to_equal(true)
+        expect(file_write(arm_so, "elf-aarch64-shared-provider")).to_equal(true)
+        expect(file_write(rv_so, "elf-riscv64-shared-provider")).to_equal(true)
+
+        expect(emit_provider_sidecar("backends_c", x64_so, x64_triple)).to_equal("")
+        expect(emit_provider_sidecar("backends_c", arm_so, arm_triple)).to_equal("")
+        expect(emit_provider_sidecar("backends_c", rv_so, rv_triple)).to_equal("")
+
+        expect(provider_gate(ts_c, target_c, x64_so, x64_so, x64_triple, tmp_root + "/rcpt_x64")).to_equal("")
+        expect(provider_gate(ts_c, target_c, arm_so, arm_so, arm_triple, tmp_root + "/rcpt_arm")).to_equal("")
+        expect(provider_gate(ts_c, target_c, rv_so, rv_so, rv_triple, tmp_root + "/rcpt_rv")).to_equal("")
+
+        step("Verify host-ABI vs emitted-target isolation: aarch64 .so rejected on x86_64 host, x86_64 .so cross-targeting aarch64 passes")
+        val cross_host_refusal = provider_gate(ts_c, target_c, arm_so, arm_so, x64_triple, tmp_root + "/rcpt_mismatch")
+        expect(cross_host_refusal).to_contain("SPL-PROVIDER-ABI-001")
+        expect(cross_host_refusal).to_contain("triple-mismatch")
+
+        val cross_req = BackendPluginRequestV1(
+            role: BackendRole.CompilerAot,
+            backend_name: "c",
+            target: arm_triple,
+            cpu: "generic",
+            features: [],
+            optimization: "O2",
+            mir_abi_digest: "mir-v1-linux-cross",
+            required_capabilities: [BackendCapability.ObjectEmit, BackendCapability.CrossTarget],
+            plugin_path: x64_so,
+            has_plugin_path: true
+        )
+        val cross_req_res = validate_backend_plugin_request(cross_req)
+        expect(cross_req_res.is_ok()).to_equal(true)
+
+        _cleanup_linux_tmp(tmp_root)
+
+    it "REQ-HOST-DYN-LINUX-004: verifies Linux spy-debug routes, native ELF emitters, RTLD_LOCAL dlopen, and dynlib snapshot uniqueness":
+        step("Verify trace_build_route_v1 Linux LLVM/Simple candidates for x86_64 and aarch64, and UnsupportedTarget for riscv64")
+        val linux_supported = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+        for tgt in linux_supported:
+            val llvm_res = trace_build_route_v1(tgt, TraceInstrumentationV1.Dynamic, TraceBackendV1.Llvm)
+            expect(llvm_res.is_ok()).to_equal(true)
+            expect(llvm_res.unwrap().kind).to_equal(TraceBuildRouteKindV1.LinuxLlvmCandidate)
+            expect(llvm_res.unwrap().backend).to_equal(TraceBackendV1.Llvm)
+
+            val auto_res = trace_build_route_v1(tgt, TraceInstrumentationV1.Dynamic, TraceBackendV1.Auto)
+            expect(auto_res.is_ok()).to_equal(true)
+            expect(auto_res.unwrap().kind).to_equal(TraceBuildRouteKindV1.LinuxLlvmCandidate)
+
+            val simple_res = trace_build_route_v1(tgt, TraceInstrumentationV1.Dynamic, TraceBackendV1.Simple)
+            expect(simple_res.is_ok()).to_equal(true)
+            expect(simple_res.unwrap().kind).to_equal(TraceBuildRouteKindV1.LinuxSimpleCandidate)
+            expect(simple_res.unwrap().backend).to_equal(TraceBackendV1.Simple)
+
+        val rv_llvm = trace_build_route_v1("riscv64gc-unknown-linux-gnu", TraceInstrumentationV1.Dynamic, TraceBackendV1.Llvm)
+        expect(rv_llvm.is_err()).to_equal(true)
+        expect(rv_llvm.unwrap_err()).to_equal(TraceFailureV1.UnsupportedTarget)
+
+        val rv_simple = trace_build_route_v1("riscv64gc-unknown-linux-gnu", TraceInstrumentationV1.Dynamic, TraceBackendV1.Simple)
+        expect(rv_simple.is_err()).to_equal(true)
+        expect(rv_simple.unwrap_err()).to_equal(TraceFailureV1.UnsupportedTarget)
+
+        step("Verify emit_elf_x86_64, emit_elf_aarch64, and emit_elf_riscv64 symbols in native/mod.spl")
+        val native_mod_path = "src/compiler/70.backend/backend/native/mod.spl"
+        expect(file_exists(native_mod_path)).to_equal(true)
+        val native_mod_src = file_read(native_mod_path)
+        expect(native_mod_src).to_contain("emit_elf_x86_64")
+        expect(native_mod_src).to_contain("emit_elf_aarch64")
+        expect(native_mod_src).to_contain("emit_elf_riscv64")
+
+        step("Verify RTLD_NOW | RTLD_LOCAL in runtime_dynload.c and unique-path reservation in dynlib_snapshot_registry_v1.spl")
+        val dynload_path = "src/runtime/runtime_dynload.c"
+        expect(file_exists(dynload_path)).to_equal(true)
+        val dynload_src = file_read(dynload_path)
+        expect(dynload_src).to_contain("dlopen(path, RTLD_NOW | RTLD_LOCAL)")
+
+        val snap_path = "src/lib/nogc_sync_mut/sffi/dynlib_snapshot_registry_v1.spl"
+        expect(file_exists(snap_path)).to_equal(true)
+        val snap_src = file_read(snap_path)
+        expect(snap_src).to_contain("dynlib_snapshot_pin_process_v1")
+        expect(snap_src).to_contain("/proc/self/fd/<number>")
+        expect(snap_src).to_contain("_DYNLIB_SNAPSHOT_CAPACITY_V1")
+
+        step("Verify xray_llvm_image_linux.c provides dl_iterate_phdr image scanning for Tier 1 Linux DSO spy")
+        val img_linux_path = "src/runtime/xray/xray_llvm_image_linux.c"
+        expect(file_exists(img_linux_path)).to_equal(true)
+        val img_linux_src = file_read(img_linux_path)
+        expect(img_linux_src).to_contain("dl_iterate_phdr")
+        expect(img_linux_src).to_contain("simple_xray_image_snapshot_create_v1")

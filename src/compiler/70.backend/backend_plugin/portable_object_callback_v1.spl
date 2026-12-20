@@ -1,0 +1,193 @@
+# Shared fixed-width callback implementation for portable MIR object providers (LLVM / Cranelift).
+
+use compiler.backend.backend.backend_types.{
+    BackendCompileOptions, CodegenTarget, OptimizationLevel, compileoptions_default_options}
+use compiler.backend.backend_helpers.{backend_helper_target_opt_context}
+use compiler.backend.codegen_types.{CodegenOutput, CodegenOutputKind}
+use compiler.backend.llvm_target.{LlvmTargetConfig, LlvmTargetTriple}
+use compiler.backend.backend_plugin.builtin_adapter.{builtin_backend_target}
+use compiler.backend.backend_plugin.portable_provider_input_v1.{backend_plugin_portable_input_v1}
+use compiler.backend.backend_plugin.transport.{backend_plugin_request_decode_v1}
+use compiler.common.backend_plugin.model.{BackendPluginRequestV1}
+use compiler.mir.mir_instructions.{MirModule}
+use std.common.string_core.{text_to_bytes}
+
+val PORTABLE_OBJECT_MAX_INPUT_BYTES_V1: i64 = 16777216
+val PORTABLE_OBJECT_MAX_CONFIG_BYTES_V1: i64 = 65536
+val PORTABLE_OBJECT_MAX_OUTPUT_BYTES_V1: i64 = 67108864
+
+@unsafe(reason: "borrowed provider input bytes validated by the ABI owner", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
+
+@unsafe(reason: "bounded provider-owned output allocation", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_u8(addr: i64, offset: i64, value: i64)
+
+@unsafe(reason: "provider ABI allocates and frees its own buffers; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn simple_portable_object_reserve_v1(session: i64, diagnostic: i32, len: i64) -> i64
+
+pub fn portable_object_optimization_v1(optimization: text) -> Result<(OptimizationLevel, bool), text>:
+    match optimization:
+        case "none" | "o0": Ok((OptimizationLevel.None_, false))
+        case "debug" | "debug-o0": Ok((OptimizationLevel.Debug, true))
+        case "debug-o1": Ok((OptimizationLevel.Basic, true))
+        case "debug-o2": Ok((OptimizationLevel.Standard, true))
+        case "debug-o3": Ok((OptimizationLevel.Aggressive, true))
+        case "basic" | "o1" | "release-o1": Ok((OptimizationLevel.Basic, false))
+        case "size" | "os": Ok((OptimizationLevel.Size, false))
+        case "standard": Ok((OptimizationLevel.Standard, false))
+        case "speed" | "o2" | "release-o2": Ok((OptimizationLevel.Speed, false))
+        case "aggressive" | "o3" | "release" | "release-o3": Ok((OptimizationLevel.Aggressive, false))
+        case "release-o0": Ok((OptimizationLevel.None_, false))
+        case _:
+            Err("unsupported portable object optimization: " + optimization)
+
+fn _portable_arch_selector_v1(arch: text) -> text:
+    match arch:
+        case "amd64" | "x64": "x86_64"
+        case "arm64": "aarch64"
+        case "i386" | "i486" | "i586" | "i686": "x86"
+        case "armv7" | "armv7a": "arm"
+        case "riscv64gc": "riscv64"
+        case "riscv32imac": "riscv32"
+        case _: arch
+
+pub fn portable_object_target_v1(target_text: text) -> Result<(CodegenTarget, text?), text>:
+    val normalized = target_text.trim().lower()
+    if normalized == "":
+        return Err("target is required")
+    if normalized.contains("-"):
+        val parts = normalized.split("-")
+        if parts.len() < 3 or parts.len() > 4:
+            return Err("invalid LLVM target triple '" + target_text + "': expected arch-vendor-os[-environment]")
+        val selector = _portable_arch_selector_v1(parts[0])
+        val target = match builtin_backend_target(selector):
+            case Ok(value): value
+            case Err(err): return Err(err.diagnostic())
+        return Ok((target, Some(normalized)))
+    val selector = _portable_arch_selector_v1(normalized)
+    match builtin_backend_target(selector):
+        case Ok(target): Ok((target, None))
+        case Err(err): Err(err.diagnostic())
+
+pub fn portable_object_compile_options_v1(
+    request: BackendPluginRequestV1
+) -> Result<(BackendCompileOptions, text?, text, [text]), text>:
+    val (target, triple_opt) = portable_object_target_v1(request.target)?
+    val (opt_level, debug_info) = portable_object_optimization_v1(request.optimization)?
+    val defaults = compileoptions_default_options()
+    val effective_cpu = if request.cpu == "": "generic" else: request.cpu
+    val options = BackendCompileOptions(
+        target: target,
+        opt_level: opt_level,
+        debug_info: debug_info,
+        emit_assembly: defaults.emit_assembly,
+        emit_llvm_ir: defaults.emit_llvm_ir,
+        emit_mir: defaults.emit_mir,
+        verify_output: defaults.verify_output,
+        target_opt_ctx: backend_helper_target_opt_context(request.target, effective_cpu, false),
+        backend_kind: Some(request.backend_name),
+        allowed_families: defaults.allowed_families
+    )
+    Ok((options, triple_opt, effective_cpu, request.features))
+
+pub fn portable_object_llvm_config_v1(
+    target: CodegenTarget,
+    triple_opt: text?,
+    cpu: text,
+    features: [text]
+) -> Result<LlvmTargetConfig, text>:
+    var formatted_features: [text] = []
+    for item in features:
+        if item.starts_with("+") or item.starts_with("-"):
+            formatted_features.push(item)
+        else:
+            formatted_features.push("+" + item)
+    if val triple_text = triple_opt:
+        val parts = triple_text.split("-")
+        if parts.len() < 3 or parts.len() > 4:
+            return Err("invalid LLVM target triple: " + triple_text)
+        val env_opt = if parts.len() == 4: Some(parts[3]) else: None
+        val triple = LlvmTargetTriple(
+            arch: parts[0], vendor: parts[1], os: parts[2], env: env_opt)
+        val bare_metal = parts[2] == "none" or parts[2] == "simpleos"
+        val base = LlvmTargetConfig.for_target_portable_numeric_with_mode(
+            target, Some(cpu), bare_metal)
+        val final_features = if formatted_features.len() > 0:
+            formatted_features
+        else:
+            base.features
+        return Ok(LlvmTargetConfig(
+            triple: triple, cpu: base.cpu, features: final_features, abi: base.abi))
+    val base = LlvmTargetConfig.for_target_portable_numeric_with_mode(
+        target, Some(cpu), false)
+    val final_features = if formatted_features.len() > 0:
+        formatted_features
+    else:
+        base.features
+    Ok(LlvmTargetConfig(
+        triple: base.triple, cpu: base.cpu, features: final_features, abi: base.abi))
+
+@representation_boundary(kind: "ffi", reason: "write the allocated object provider result", capabilities: ["ffi", "raw_ptr"])
+fn portable_object_write_v1(session: i64, diagnostic: i32, bytes: [u8]) -> bool:
+    if bytes.len() <= 0 or bytes.len() > PORTABLE_OBJECT_MAX_OUTPUT_BYTES_V1:
+        return false
+    val address = unsafe(capabilities: [ffi, raw_ptr]):
+        simple_portable_object_reserve_v1(session, diagnostic, bytes.len())
+    if address <= 0:
+        return false
+    var offset = 0
+    while offset < bytes.len():
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(address, offset, bytes[offset] as i64)
+        offset = offset + 1
+    true
+
+fn portable_object_error_v1(session: i64, reason: text) -> i32:
+    val diag_bytes = text_to_bytes(reason)
+    if diag_bytes.len() > 0 and portable_object_write_v1(session, 1, diag_bytes):
+        return -6
+    -5
+
+@representation_boundary(kind: "ffi", reason: "portable object backend provider C callback", capabilities: ["ffi", "raw_ptr"])
+# reason: Native provider callbacks carry fixed-width config/MIR addresses, sizes, context handle, and status.
+@allow(primitive_api)
+pub fn portable_object_callback_v1(
+    config_ptr: i64,
+    config_size: i64,
+    input_ptr: i64,
+    input_size: i64,
+    context: i64,
+    emit: fn(BackendPluginRequestV1, BackendCompileOptions, text?, text, [text], MirModule) -> Result<CodegenOutput, text>
+) -> i32:
+    if config_ptr <= 0 or input_ptr <= 0 or context <= 0 or
+            config_size <= 0 or config_size > PORTABLE_OBJECT_MAX_CONFIG_BYTES_V1 or
+            input_size <= 0 or input_size > PORTABLE_OBJECT_MAX_INPUT_BYTES_V1:
+        return -3
+    val config_bytes = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_bytes_from_raw(config_ptr, config_size)
+    val request = match backend_plugin_request_decode_v1(config_bytes):
+        case Ok(value): value
+        case Err(reason): return portable_object_error_v1(context, reason)
+    val (options, triple_opt, cpu, features) = match portable_object_compile_options_v1(request):
+        case Ok(value): value
+        case Err(reason): return portable_object_error_v1(context, reason)
+    val mir_bytes = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_bytes_from_raw(input_ptr, input_size)
+    val module = match backend_plugin_portable_input_v1(mir_bytes):
+        case Ok(value): value
+        case Err(reason): return portable_object_error_v1(context, reason)
+    match emit(request, options, triple_opt, cpu, features, module):
+        case Ok(result):
+            if result.kind != CodegenOutputKind.ObjectCode or not result.has_object_code or result.object_code.len() == 0:
+                return portable_object_error_v1(context, "backend did not return object code")
+            if portable_object_write_v1(context, 0, result.object_code):
+                0
+            else:
+                -5
+        case Err(reason):
+            portable_object_error_v1(context, reason)
+
+export PORTABLE_OBJECT_MAX_INPUT_BYTES_V1, PORTABLE_OBJECT_MAX_OUTPUT_BYTES_V1
+export portable_object_optimization_v1, portable_object_target_v1
+export portable_object_compile_options_v1, portable_object_llvm_config_v1
+export portable_object_callback_v1

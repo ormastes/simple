@@ -1,0 +1,38 @@
+# Parity probes use the child CLI and prove which runtime executed main.
+# Never depend on environment mutations surviving a test-runner boundary.
+use std.spec.{expect, fail}
+use std.io_runtime.{write_file}
+use app.io.process_ops.{process_run_timeout, process_run_bounded}
+
+pub fn backend_probe_matches(output: text, mode: text) -> bool:
+    if mode != "interpreter" and mode != "jit": return false
+    if not output.starts_with("backend=" + mode + "\n"): return false
+    not output.contains("\nbackend=")
+
+pub fn marked_backend_source(source: text, mode: text) -> text:
+    expect(mode == "interpreter" or mode == "jit").to_equal(true)
+    val predicate = "rt_is_" + mode + "_runtime"
+    val declaration = "extern fn " + predicate + "() -> bool\n"
+    val header = if source.contains("fn main() -> i64:\n"): "fn main() -> i64:\n" else: "fn main():\n"
+    val marker = "backend=" + mode
+    val entry = header + "    if " + predicate + "(): print(\"" + marker + "\")\n"
+    expect(source.contains(header)).to_equal(true)
+    declaration + source.replace(header, entry)
+
+pub fn run_backend_probe(binary: text, path: text, source: text, mode: text) -> (text, text, i64):
+    expect(write_file(path, marked_backend_source(source, mode))).to_equal(true)
+    val marker = "backend=" + mode
+    val (out, err, rc) = process_run_timeout(binary, ["run", "--mode=" + mode, path], 300000)
+    val normalized = out.replace("\r\n", "\n")
+    val prefix = marker + "\n"
+    expect(backend_probe_matches(normalized, mode)).to_equal(true)
+    (normalized.substring(prefix.len()), err, rc)
+
+pub fn run_bounded_backend_probe(binary: text, path: text, source: text, mode: text) -> text:
+    expect(write_file(path, marked_backend_source(source, mode))).to_equal(true)
+    val (out, err, code) = process_run_bounded(binary, ["run", "--mode=" + mode, path], 240000, 1000000)
+    val normalized = out.replace("\r\n", "\n")
+    if code != 0 or not backend_probe_matches(normalized, mode):
+        fail("Expected {mode} runtime marker and exit 0, got {code}: {err} {out}")
+        return ""
+    normalized.substring(("backend=" + mode + "\n").len())

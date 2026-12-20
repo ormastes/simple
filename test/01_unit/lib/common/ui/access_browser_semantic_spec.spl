@@ -1,0 +1,161 @@
+# Phase 1 shared browser semantics, redaction, compact tree, and BrowserSession adapter tests.
+
+use std.spec.{describe, it, expect}
+use common.types.{Count, Millis}
+use common.ui.access.{
+    WIN_TEXT_SOURCE_BROWSER,
+    ACCESS_OPERATION_LIST,
+    UiAccessProp,
+    UiAccessNode,
+    UiBrowserTabMeta,
+    UiCompactRenderOptions,
+    win_text_browser_snapshot,
+    ui_access_cache_partition_key,
+    ui_access_render_compact_tree,
+    ui_access_find_semantic,
+    ui_access_describe_node,
+    ui_access_find_node,
+    access_result_from_snapshot,
+    access_render_human
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_ui_access.{browser_session_win_text_snapshot}
+
+fn _sample_meta(tab_id: text, origin: text) -> UiBrowserTabMeta:
+    UiBrowserTabMeta(
+        tab_id: tab_id,
+        profile_id: "acct-work",
+        title: "Work Issue",
+        url: origin + "/issues/1",
+        origin: origin,
+        active: true,
+        document_generation: Count(value: 7),
+        viewport_width: Count(value: 1440),
+        viewport_height: Count(value: 900),
+        attachment_count: Count(value: 2),
+        capabilities: ["snapshot", "find", "describe", "act"]
+    )
+
+fn _raw_node(wid: text, kind: text, text_val: text, enabled: bool, props: [UiAccessProp], actions: [text]) -> UiAccessNode:
+    UiAccessNode(
+        canonical_id: "browser:tab-1#" + wid,
+        surface_id: "browser:tab-1",
+        widget_id: wid,
+        kind: kind,
+        visible: true,
+        focused: false,
+        enabled: enabled,
+        selected: false,
+        text_value: text_val,
+        props: props,
+        child_ids: [],
+        action_names: actions
+    )
+
+describe "common.ui.access_browser and BrowserSession semantic adapter":
+    it "builds redacted WinTextSnapshot browser source protecting passwords and cross-origin frames":
+        val meta = _sample_meta("tab-1", "https://app.example.com")
+        val nodes = [
+            _raw_node("pwd", "textfield", "super-secret-password", true, [
+                UiAccessProp(key: "input_type", value: "password"),
+                UiAccessProp(key: "value", value: "super-secret-password"),
+                UiAccessProp(key: "label", value: "Password"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ], ["set_value"]),
+            _raw_node("xframe_btn", "button", "ThirdPartySecret", true, [
+                UiAccessProp(key: "label", value: "ThirdPartySecret"),
+                UiAccessProp(key: "frame_id", value: "iframe-1"),
+                UiAccessProp(key: "frame_origin", value: "https://other.example.net")
+            ], ["click"]),
+            _raw_node("canvas_0", "canvas", "", false, [
+                UiAccessProp(key: "frame_id", value: "main"),
+                UiAccessProp(key: "unsupported_reason", value: "canvas_no_semantic_subtree")
+            ], []),
+            _raw_node("save_a", "button", "Save", true, [
+                UiAccessProp(key: "label", value: "Save"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ], ["click"]),
+            _raw_node("save_b", "button", "Save", false, [
+                UiAccessProp(key: "label", value: "Save"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ], [])
+        ]
+        val wts = win_text_browser_snapshot(meta, nodes, Count(value: 3), Millis(value: 1000), Millis(value: 5000), Millis(value: 1200))
+        expect(wts.sources.len()).to_equal(1)
+        expect(wts.sources[0].source_id).to_equal(WIN_TEXT_SOURCE_BROWSER)
+        expect(wts.sources[0].stale).to_be(false)
+
+        val pwd_node = ui_access_find_node(wts.access, "browser:tab-1#pwd")!
+        expect(pwd_node.text_value).to_equal("")
+        val pwd_desc = ui_access_describe_node(wts.access, "browser:tab-1#pwd")
+        expect(pwd_desc).to_contain("value: <redacted>")
+        expect(pwd_desc.contains("super-secret-password")).to_equal(false)
+
+        val xnode = ui_access_find_node(wts.access, "browser:tab-1#xframe_btn")!
+        expect(xnode.text_value).to_equal("")
+        expect(xnode.action_names.len()).to_equal(0)
+
+        val compact = ui_access_render_compact_tree(wts.access, UiCompactRenderOptions(
+            surface_id: "browser:tab-1",
+            root_id: "",
+            frame_id: "",
+            max_depth: Count(value: 3),
+            max_nodes: Count(value: 20),
+            include_unsupported: true
+        ))
+        val tree_text = compact.lines.join("\n")
+        expect(compact.unsupported_count.value).to_equal(2)
+        expect(tree_text).to_contain("[unsupported:canvas] reason=canvas_no_semantic_subtree")
+        expect(tree_text).to_contain("[unsupported:button] reason=cross_origin_frame_restricted")
+
+        val dup_find = ui_access_find_semantic(wts.access, "browser:tab-1", "button", "Save", "", "", Count(value: 10))
+        expect(dup_find.match_count.value).to_equal(2)
+        expect(dup_find.ambiguous).to_be(true)
+        expect(dup_find.hint).to_contain("Multiple matches")
+
+        val disabled_find = ui_access_find_semantic(wts.access, "browser:tab-1", "button", "Save", "", "disabled", Count(value: 10))
+        expect(disabled_find.match_count.value).to_equal(1)
+        expect(disabled_find.ambiguous).to_be(false)
+        expect(disabled_find.nodes[0].canonical_id).to_equal("browser:tab-1#save_b")
+
+        val v1_list = access_result_from_snapshot(ACCESS_OPERATION_LIST, "browser", "sess-1", wts.access, 10)
+        expect(access_render_human(v1_list)).to_contain("browser:tab-1")
+
+    it "separates observation cache partition keys by principal, profile, grant, and model":
+        val k1 = ui_access_cache_partition_key("user1", "work", "grant-a", "local-model")
+        val k2 = ui_access_cache_partition_key("user1", "personal", "grant-a", "local-model")
+        val k3 = ui_access_cache_partition_key("user1", "work", "grant-a", "remote-model")
+        expect(k1 == k2).to_equal(false)
+        expect(k1 == k3).to_equal(false)
+
+    it "wraps live BrowserSession HTML fixture with password redaction and canvas unsupported node":
+        var session = BrowserSession.new()
+        val html = "<html><head><title>Login & Paint</title></head><body>" +
+            "<input type=\"password\" value=\"topsecret99\" />" +
+            "<button>Submit</button>" +
+            "<button disabled>Submit</button>" +
+            "<canvas aria-label=\"Chart\"></canvas>" +
+            "</body></html>"
+        session.open_html("https://login.example.com/form", html)
+        val wts = browser_session_win_text_snapshot(
+            session, "tab-live", "acct-1", Count(value: 1),
+            Millis(value: 2000), Millis(value: 10000), Millis(value: 2500)
+        )
+        expect(wts.sources[0].source_id).to_equal(WIN_TEXT_SOURCE_BROWSER)
+        expect(wts.access.surfaces[0].surface_id).to_equal("browser:tab-live")
+        val canvas_matches = ui_access_find_semantic(wts.access, "browser:tab-live", "canvas", "", "", "unsupported", Count(value: 10))
+        expect(canvas_matches.match_count.value).to_equal(1)
+        val pwd_matches = ui_access_find_semantic(wts.access, "browser:tab-live", "", "", "", "redacted", Count(value: 10))
+        expect(pwd_matches.match_count.value).to_equal(1)
+        expect(pwd_matches.nodes[0].text_value).to_equal("")
+        val rendered = ui_access_render_compact_tree(wts.access, UiCompactRenderOptions(
+            surface_id: "browser:tab-live",
+            root_id: "",
+            frame_id: "main",
+            max_depth: Count(value: 3),
+            max_nodes: Count(value: 40),
+            include_unsupported: true
+        )).lines.join("\n")
+        expect(rendered.contains("topsecret99")).to_equal(false)
+        expect(rendered).to_contain("[unsupported:canvas] reason=canvas_no_semantic_subtree")

@@ -1,0 +1,625 @@
+"""Passive SDN profile strict-admission boundary (DSL plugin M2).
+
+Reuses the independent passive SDN reader (`std.common.sdn.strict_v1`) without
+importing `std.common.sdn.lexer` (preserving `TokenKind` isolation from
+`10.frontend.core.lexer_types`). Rejects non-passive constructs, duplicate keys,
+unknown schema versions/fields, and budget violations fail-closed.
+"""
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1, SdnStrictIssueV1, SdnStrictDocumentV1, sdn_strict_limits_v1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1, sdn_strict_limits_valid_v1}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.base_encoding.utilities.{validate_utf8_bytes_located_v1}
+use std.common.string_core.{char_from_code}
+
+@allow(primitive_api)  # reason: schema field descriptor uses primitive required flag
+pub struct PassiveSdnSchemaFieldV1:
+    name: text
+    required: bool
+    expected_kind: text
+
+@allow(primitive_api)  # reason: profile admission configuration carries bounded primitive limits and flags
+pub struct PassiveSdnProfileConfigV1:
+    profile_id: text
+    admitted_schema_versions: [i64]
+    require_root_dict: bool
+    allow_unknown_fields: bool
+    required_fields: [PassiveSdnSchemaFieldV1]
+    allowed_field_names: [text]
+    max_text_bytes: i64
+    limits: SdnStrictLimitsV1
+
+@allow(primitive_api)  # reason: admission diagnostic carries source offset, line, and column
+pub struct PassiveSdnIssueV1:
+    code: text
+    message: text
+    path: text
+    offset: i64
+    line: i64
+    column: i64
+
+@allow(primitive_api)  # reason: admission receipt reports status, metrics, and digest
+pub struct PassiveSdnAdmissionResultV1:
+    ok: bool
+    profile_id: text
+    schema_version: i64
+    value: SdnValue?
+    consumed_bytes: i64
+    nodes: i64
+    effective_digest: text
+    issues: [PassiveSdnIssueV1]
+    checks_applied: [text]
+
+@allow(primitive_api)  # reason: constructs a passive SDN schema field requirement
+pub fn passive_sdn_schema_field_v1(name: text, required: bool, expected_kind: text) -> PassiveSdnSchemaFieldV1:
+    PassiveSdnSchemaFieldV1(name: name, required: required, expected_kind: expected_kind)
+
+pub fn passive_sdn_profile_data_v1() -> PassiveSdnProfileConfigV1:
+    """Default passive data profile: allows any strict passive SDN root, forbids non-passive constructs."""
+    PassiveSdnProfileConfigV1(
+        profile_id: "simple.sdn.passive.data.v1",
+        admitted_schema_versions: [],
+        require_root_dict: false,
+        allow_unknown_fields: true,
+        required_fields: [],
+        allowed_field_names: [],
+        max_text_bytes: 524288,
+        limits: sdn_strict_limits_v1()
+    )
+
+@allow(primitive_api)  # reason: constructs strict manifest/rule schema admission profile
+pub fn passive_sdn_profile_manifest_v1(
+    profile_id: text,
+    admitted_schema_versions: [i64],
+    required_fields: [PassiveSdnSchemaFieldV1],
+    allowed_field_names: [text],
+    allow_unknown_fields: bool
+) -> PassiveSdnProfileConfigV1:
+    PassiveSdnProfileConfigV1(
+        profile_id: profile_id,
+        admitted_schema_versions: admitted_schema_versions,
+        require_root_dict: true,
+        allow_unknown_fields: allow_unknown_fields,
+        required_fields: required_fields,
+        allowed_field_names: allowed_field_names,
+        max_text_bytes: 262144,
+        limits: sdn_strict_limits_v1()
+    )
+
+fn _sdn_is_char_indexed() -> bool:
+    "é".substring(0, 1) == "é"
+
+fn _sdn_char_offset_for_byte(bytes: [u8], byte_pos: i64) -> i64:
+    var chars = 0
+    var idx = 0
+    val limit = if byte_pos < bytes.len(): byte_pos else: bytes.len()
+    while idx < limit:
+        val b = bytes[idx].to_i64()
+        if b < 128 or b >= 192:
+            chars = chars + 1
+        idx = idx + 1
+    chars
+
+fn _sdn_is_utf8_boundary(bytes: [u8], offset: i64) -> bool:
+    if offset < 0 or offset > bytes.len():
+        return false
+    if offset == bytes.len():
+        return true
+    val b = bytes[offset].to_i64()
+    b < 128 or b >= 192
+
+fn _sdn_slice_bytes(source: text, bytes: [u8], start_byte: i64, end_byte: i64) -> text:
+    if end_byte <= start_byte:
+        return ""
+    if not _sdn_is_char_indexed() and end_byte <= source.byte_len():
+        return source.substring(start_byte, end_byte)
+    val c_start = _sdn_char_offset_for_byte(bytes, start_byte)
+    val c_end = _sdn_char_offset_for_byte(bytes, end_byte)
+    source.substring(c_start, c_end)
+
+fn _sdn_compute_origin(bytes: [u8], start_byte: i64) -> (i64, i64):
+    var line = 1
+    var col = 1
+    var i = 0
+    val limit = if start_byte < bytes.len(): start_byte else: bytes.len()
+    while i < limit:
+        val b = bytes[i].to_i64()
+        if b == 10:
+            line = line + 1
+            col = 1
+        elif b < 128 or b >= 192:
+            col = col + 1
+        i = i + 1
+    (line, col)
+
+fn _sdn_value_kind(v: SdnValue) -> text:
+    match v:
+        case SdnValue.Null: "null"
+        case SdnValue.Bool(_): "bool"
+        case SdnValue.Int(_): "int"
+        case SdnValue.Float(_): "float"
+        case SdnValue.String(_): "text"
+        case SdnValue.Array(_): "array"
+        case SdnValue.Dict(_): "dict"
+        case SdnValue.Table(_, _): "table"
+
+fn _sdn_contains_eval_marker(s: text) -> bool:
+    val ob = char_from_code(123)
+    if s.contains("$" + ob) or s.contains("$("):
+        return true
+    false
+
+fn _sdn_is_passive_ident(s: text) -> bool:
+    if s.len() == 0:
+        return false
+    val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_."
+    var i = 0
+    while i < s.len():
+        val ch = s[i:i + 1]
+        if not allowed.contains(ch):
+            return false
+        i = i + 1
+    true
+
+fn _sdn_is_forbidden_key_name(key: text) -> bool:
+    val lower = key.lower()
+    if (lower == "eval" or lower == "exec" or lower == "inline_code" or
+        lower == "shell_command" or lower == "shell_exec" or
+        lower == "comptime_expr" or lower == "mixin_code" or
+        lower == "code_eval" or lower == "__eval__"):
+        return true
+    if lower.starts_with("@"):
+        return true
+    val ob = char_from_code(123)
+    val cb = char_from_code(125)
+    if key.contains("(") or key.contains(")") or key.contains(";") or key.contains("$") or key.contains("`") or key.contains(ob) or key.contains(cb):
+        return true
+    val code_prefixes: [text] = [
+        "fn ", "val ", "var ", "use ", "import ", "extern ",
+        "class ", "struct ", "enum ", "impl ", "trait ",
+        "if ", "elif ", "else ", "for ", "while ", "match ",
+        "comptime ", "mixin ", "me ", "static fn "
+    ]
+    for prefix in code_prefixes:
+        if lower.starts_with(prefix):
+            return true
+    false
+
+fn _sdn_scan_non_passive_source(source: text, mut issues: [PassiveSdnIssueV1]):
+    val lines = source.split("\n")
+    var line_no = 1
+    for raw_line in lines:
+        var line = raw_line
+        if line.ends_with("\r"):
+            line = line[0:line.len() - 1]
+        val trimmed = line.trim()
+        if trimmed != "" and not trimmed.starts_with("#"):
+            # Reject Simple preprocessor / attribute / lambda directives in passive SDN
+            if trimmed.starts_with("@when") or trimmed.starts_with("@cfg") or trimmed.starts_with("@allow") or trimmed.starts_with("\\"):
+                issues.push(PassiveSdnIssueV1(
+                    code: "non_passive_directive",
+                    message: "Passive SDN forbids executable attribute or lambda directives",
+                    path: "",
+                    offset: 0,
+                    line: line_no,
+                    column: 1
+                ))
+            # Check outside double quotes and comments for template/command substitution or arrow operators
+            var in_quote = false
+            var escaped = false
+            var outside_parts: [text] = []
+            var i = 0
+            while i < trimmed.len():
+                val ch = trimmed[i:i + 1]
+                if escaped:
+                    escaped = false
+                elif in_quote:
+                    if ch == "\\":
+                        escaped = true
+                    elif ch == "\"":
+                        in_quote = false
+                else:
+                    if ch == "#":
+                        break
+                    elif ch == "\"":
+                        in_quote = true
+                    else:
+                        outside_parts.push(ch)
+                i = i + 1
+            val outside = outside_parts.join("")
+            val ob = char_from_code(123)
+            if outside.contains("$" + ob) or outside.contains("$("):
+                issues.push(PassiveSdnIssueV1(
+                    code: "non_passive_interpolation",
+                    message: "Passive SDN forbids template or command interpolation outside data strings",
+                    path: "",
+                    offset: 0,
+                    line: line_no,
+                    column: 1
+                ))
+            if outside.contains("=>") or outside.contains("->"):
+                issues.push(PassiveSdnIssueV1(
+                    code: "non_passive_operator",
+                    message: "Passive SDN forbids executable arrow operators",
+                    path: "",
+                    offset: 0,
+                    line: line_no,
+                    column: 1
+                ))
+        line_no = line_no + 1
+
+fn _sdn_validate_callbacks(callbacks_val: SdnValue, base_path: text, mut issues: [PassiveSdnIssueV1]):
+    match callbacks_val:
+        case SdnValue.Dict(entries):
+            for name in entries.keys():
+                val cb_path = base_path + "." + name
+                match entries[name]:
+                    case SdnValue.Dict(cb_fields):
+                        var has_service = false
+                        var has_op = false
+                        for fk in cb_fields.keys():
+                            if fk == "service":
+                                has_service = true
+                                match cb_fields[fk]:
+                                    case SdnValue.String(sv):
+                                        if not _sdn_is_passive_ident(sv):
+                                            issues.push(PassiveSdnIssueV1(
+                                                code: "invalid_callback_identity",
+                                                message: "Callback service must be a passive identifier",
+                                                path: cb_path + ".service",
+                                                offset: 0, line: 0, column: 0
+                                            ))
+                                    case _:
+                                        issues.push(PassiveSdnIssueV1(
+                                            code: "invalid_callback_identity",
+                                            message: "Callback service must be text",
+                                            path: cb_path + ".service",
+                                            offset: 0, line: 0, column: 0
+                                        ))
+                            elif fk == "operation":
+                                has_op = true
+                                match cb_fields[fk]:
+                                    case SdnValue.String(ov):
+                                        if not _sdn_is_passive_ident(ov):
+                                            issues.push(PassiveSdnIssueV1(
+                                                code: "invalid_callback_identity",
+                                                message: "Callback operation must be a passive identifier",
+                                                path: cb_path + ".operation",
+                                                offset: 0, line: 0, column: 0
+                                            ))
+                                    case _:
+                                        issues.push(PassiveSdnIssueV1(
+                                            code: "invalid_callback_identity",
+                                            message: "Callback operation must be text",
+                                            path: cb_path + ".operation",
+                                            offset: 0, line: 0, column: 0
+                                        ))
+                            elif fk != "phase":
+                                issues.push(PassiveSdnIssueV1(
+                                    code: "non_passive_callback_field",
+                                    message: "Callback entry permits only service, operation, and phase; got '" + fk + "'",
+                                    path: cb_path + "." + fk,
+                                    offset: 0, line: 0, column: 0
+                                ))
+                        if not has_service or not has_op:
+                            issues.push(PassiveSdnIssueV1(
+                                code: "incomplete_callback_identity",
+                                message: "Callback entry requires passive service and operation fields",
+                                path: cb_path,
+                                offset: 0, line: 0, column: 0
+                            ))
+                    case _:
+                        issues.push(PassiveSdnIssueV1(
+                            code: "non_passive_callback",
+                            message: "Callback entry must be a passive descriptor dictionary",
+                            path: cb_path,
+                            offset: 0, line: 0, column: 0
+                        ))
+        case _:
+            issues.push(PassiveSdnIssueV1(
+                code: "non_passive_callbacks",
+                message: "callbacks section must be a dictionary of passive callback identities",
+                path: base_path,
+                offset: 0, line: 0, column: 0
+            ))
+
+fn _sdn_walk_passive_value(
+    v: SdnValue,
+    path: text,
+    max_text_bytes: i64,
+    total_text_bytes: i64,
+    mut issues: [PassiveSdnIssueV1]
+) -> i64:
+    var acc = total_text_bytes
+    match v:
+        case SdnValue.String(s):
+            acc = acc + s.byte_len()
+            if acc > max_text_bytes:
+                issues.push(PassiveSdnIssueV1(
+                    code: "text_budget",
+                    message: "SDN string payload exceeds configured text budget",
+                    path: path, offset: 0, line: 0, column: 0
+                ))
+                return acc
+            if _sdn_contains_eval_marker(s):
+                issues.push(PassiveSdnIssueV1(
+                    code: "non_passive_string_eval",
+                    message: "Passive SDN forbids interpolation or command substitution markers in strings",
+                    path: path, offset: 0, line: 0, column: 0
+                ))
+            return acc
+        case SdnValue.Array(items):
+            var idx = 0
+            for item in items:
+                val item_path = if path == "": "[" + idx.to_text() + "]" else: path + "[" + idx.to_text() + "]"
+                acc = _sdn_walk_passive_value(item, item_path, max_text_bytes, acc, issues)
+                if acc > max_text_bytes:
+                    return acc
+                idx = idx + 1
+            return acc
+        case SdnValue.Dict(entries):
+            for key in entries.keys():
+                val child_path = if path == "": key else: path + "." + key
+                acc = acc + key.byte_len()
+                if acc > max_text_bytes:
+                    issues.push(PassiveSdnIssueV1(
+                        code: "text_budget",
+                        message: "SDN keys exceed configured text budget",
+                        path: child_path, offset: 0, line: 0, column: 0
+                    ))
+                    return acc
+                if _sdn_is_forbidden_key_name(key):
+                    issues.push(PassiveSdnIssueV1(
+                        code: "non_passive_key",
+                        message: "Key '" + key + "' is not an admissible passive SDN field name",
+                        path: child_path, offset: 0, line: 0, column: 0
+                    ))
+                if key == "callbacks":
+                    _sdn_validate_callbacks(entries[key], child_path, issues)
+                acc = _sdn_walk_passive_value(entries[key], child_path, max_text_bytes, acc, issues)
+                if acc > max_text_bytes:
+                    return acc
+            return acc
+        case SdnValue.Table(headers, rows):
+            for h in headers:
+                acc = acc + h.byte_len()
+                if acc > max_text_bytes:
+                    issues.push(PassiveSdnIssueV1(
+                        code: "text_budget",
+                        message: "SDN table headers exceed configured text budget",
+                        path: path, offset: 0, line: 0, column: 0
+                    ))
+                    return acc
+                if _sdn_is_forbidden_key_name(h):
+                    issues.push(PassiveSdnIssueV1(
+                        code: "non_passive_header",
+                        message: "Table column '" + h + "' is not an admissible passive SDN field name",
+                        path: path, offset: 0, line: 0, column: 0
+                    ))
+            var r_idx = 0
+            for row in rows:
+                var c_idx = 0
+                for cell in row:
+                    val cell_path = path + "[" + r_idx.to_text() + "][" + c_idx.to_text() + "]"
+                    acc = _sdn_walk_passive_value(cell, cell_path, max_text_bytes, acc, issues)
+                    if acc > max_text_bytes:
+                        return acc
+                    c_idx = c_idx + 1
+                r_idx = r_idx + 1
+            return acc
+        case _:
+            return acc
+
+fn _sdn_validate_schema(
+    root: SdnValue,
+    config: PassiveSdnProfileConfigV1,
+    mut issues: [PassiveSdnIssueV1]
+) -> i64:
+    var schema_ver: i64 = 0
+    if config.require_root_dict:
+        match root:
+            case SdnValue.Dict(_): ()
+            case _:
+                issues.push(PassiveSdnIssueV1(
+                    code: "root_not_dict",
+                    message: "Passive SDN profile requires a dictionary root",
+                    path: "", offset: 0, line: 1, column: 1
+                ))
+                return 0
+    match root:
+        case SdnValue.Dict(entries):
+            if config.admitted_schema_versions.len() > 0:
+                if not entries.contains_key("schema_version"):
+                    issues.push(PassiveSdnIssueV1(
+                        code: "missing_schema_version",
+                        message: "Missing required schema_version",
+                        path: "schema_version", offset: 0, line: 1, column: 1
+                    ))
+                else:
+                    match entries["schema_version"]:
+                        case SdnValue.Int(v):
+                            schema_ver = v
+                            var admitted = false
+                            for ok_v in config.admitted_schema_versions:
+                                if ok_v == v:
+                                    admitted = true
+                            if not admitted:
+                                issues.push(PassiveSdnIssueV1(
+                                    code: "unknown_schema_version",
+                                    message: "Unsupported schema_version: " + v.to_text(),
+                                    path: "schema_version", offset: 0, line: 1, column: 1
+                                ))
+                        case _:
+                            issues.push(PassiveSdnIssueV1(
+                                code: "invalid_schema_version",
+                                message: "schema_version must be an integer",
+                                path: "schema_version", offset: 0, line: 1, column: 1
+                            ))
+            for f in config.required_fields:
+                if not entries.contains_key(f.name):
+                    if f.required:
+                        issues.push(PassiveSdnIssueV1(
+                            code: "missing_required_field",
+                            message: "Missing required field '" + f.name + "'",
+                            path: f.name, offset: 0, line: 1, column: 1
+                        ))
+                elif f.expected_kind != "any" and _sdn_value_kind(entries[f.name]) != f.expected_kind:
+                    issues.push(PassiveSdnIssueV1(
+                        code: "field_type_mismatch",
+                        message: "Field '" + f.name + "' expected " + f.expected_kind + ", got " + _sdn_value_kind(entries[f.name]),
+                        path: f.name, offset: 0, line: 1, column: 1
+                    ))
+            if not config.allow_unknown_fields:
+                for key in entries.keys():
+                    var allowed = key == "schema_version" and config.admitted_schema_versions.len() > 0
+                    if not allowed:
+                        for f in config.required_fields:
+                            if f.name == key:
+                                allowed = true
+                    if not allowed:
+                        for name in config.allowed_field_names:
+                            if name == key:
+                                allowed = true
+                    if not allowed:
+                        issues.push(PassiveSdnIssueV1(
+                            code: "unknown_field",
+                            message: "Unknown field '" + key + "' rejected by strict passive SDN schema",
+                            path: key, offset: 0, line: 1, column: 1
+                        ))
+        case _: ()
+    schema_ver
+
+fn _sdn_rebase_issues(
+    issues: [PassiveSdnIssueV1],
+    base_byte: i64,
+    base_line: i64,
+    base_col: i64
+) -> [PassiveSdnIssueV1]:
+    var out: [PassiveSdnIssueV1] = []
+    for it in issues:
+        val mapped_line = if it.line > 0: base_line + it.line - 1 else: base_line
+        val mapped_col = if it.line == 1 and it.column > 0: base_col + it.column - 1 elif it.column > 0: it.column else: 1
+        val mapped_offset = base_byte + it.offset
+        out.push(PassiveSdnIssueV1(
+            code: it.code,
+            message: it.message,
+            path: it.path,
+            offset: mapped_offset,
+            line: mapped_line,
+            column: mapped_col
+        ))
+    out
+
+@allow(primitive_api)  # reason: passive SDN profile admission takes raw source text and returns admission verdict
+pub fn admit_passive_sdn_v1(source: text, config: PassiveSdnProfileConfigV1) -> PassiveSdnAdmissionResultV1:
+    """Strictly parse and admit passive SDN source, failing closed on any non-passive or schema error."""
+    val checks = ["strict_sdn_parse", "passive_syntax_scan", "value_budget", "schema_admission", "configuration_digest"]
+    var issues: [PassiveSdnIssueV1] = []
+    if not sdn_strict_limits_valid_v1(config.limits):
+        issues.push(PassiveSdnIssueV1(
+            code: "invalid_limits",
+            message: "Strict SDN limits are outside hard bounds",
+            path: "", offset: 0, line: 1, column: 1
+        ))
+        return PassiveSdnAdmissionResultV1(
+            ok: false, profile_id: config.profile_id, schema_version: 0,
+            value: None, consumed_bytes: 0, nodes: 0, effective_digest: "",
+            issues: issues, checks_applied: checks
+        )
+    _sdn_scan_non_passive_source(source, issues)
+    match sdn_parse_strict_v1(source, config.limits):
+        case Err(parse_err):
+            issues.push(PassiveSdnIssueV1(
+                code: parse_err.code,
+                message: parse_err.message,
+                path: "",
+                offset: parse_err.offset,
+                line: parse_err.line,
+                column: parse_err.column
+            ))
+            return PassiveSdnAdmissionResultV1(
+                ok: false, profile_id: config.profile_id, schema_version: 0,
+                value: None, consumed_bytes: 0, nodes: 0, effective_digest: "",
+                issues: issues, checks_applied: checks
+            )
+        case Ok(doc):
+            val _final_text_bytes = _sdn_walk_passive_value(doc.value, "", config.max_text_bytes, 0, issues)
+            val schema_ver = _sdn_validate_schema(doc.value, config, issues)
+            if not issues.is_empty():
+                return PassiveSdnAdmissionResultV1(
+                    ok: false, profile_id: config.profile_id, schema_version: schema_ver,
+                    value: None, consumed_bytes: doc.consumed_bytes, nodes: doc.nodes,
+                    effective_digest: "", issues: issues, checks_applied: checks
+                )
+            val canonical = sdn_encode_canonical(doc.value)
+            val digest = sha256_text(config.profile_id + "|" + schema_ver.to_text() + "|" + canonical)
+            return PassiveSdnAdmissionResultV1(
+                ok: true, profile_id: config.profile_id, schema_version: schema_ver,
+                value: Some(doc.value), consumed_bytes: doc.consumed_bytes, nodes: doc.nodes,
+                effective_digest: digest, issues: [], checks_applied: checks
+            )
+
+@allow(primitive_api)  # reason: sub-range passive SDN source-view entry takes explicit UTF-8 byte bounds
+pub fn admit_passive_sdn_source_view_v1(
+    snapshot_text: text,
+    start_byte: i64,
+    end_byte: i64,
+    config: PassiveSdnProfileConfigV1
+) -> PassiveSdnAdmissionResultV1:
+    """Strictly parse and admit a sub-range [start_byte, end_byte) as passive SDN, mapping issue coordinates back."""
+    val checks = ["strict_sdn_parse", "passive_syntax_scan", "value_budget", "schema_admission", "configuration_digest"]
+    val bytes = snapshot_text.bytes()
+    match validate_utf8_bytes_located_v1(bytes):
+        case Err(uerr):
+            return PassiveSdnAdmissionResultV1(
+                ok: false, profile_id: config.profile_id, schema_version: 0,
+                value: None, consumed_bytes: 0, nodes: 0, effective_digest: "",
+                issues: [PassiveSdnIssueV1(
+                    code: "invalid_utf8", message: uerr.message, path: "",
+                    offset: uerr.offset, line: 1, column: 1
+                )],
+                checks_applied: checks
+            )
+        case Ok(_): ()
+    if start_byte < 0 or end_byte < start_byte or end_byte > bytes.len():
+        return PassiveSdnAdmissionResultV1(
+            ok: false, profile_id: config.profile_id, schema_version: 0,
+            value: None, consumed_bytes: 0, nodes: 0, effective_digest: "",
+            issues: [PassiveSdnIssueV1(
+                code: "invalid_range", message: "SDN source-view byte range is out of bounds",
+                path: "", offset: start_byte, line: 1, column: 1
+            )],
+            checks_applied: checks
+        )
+    if not _sdn_is_utf8_boundary(bytes, start_byte) or not _sdn_is_utf8_boundary(bytes, end_byte):
+        return PassiveSdnAdmissionResultV1(
+            ok: false, profile_id: config.profile_id, schema_version: 0,
+            value: None, consumed_bytes: 0, nodes: 0, effective_digest: "",
+            issues: [PassiveSdnIssueV1(
+                code: "utf8_boundary", message: "SDN source-view byte range splits a UTF-8 codepoint",
+                path: "", offset: start_byte, line: 1, column: 1
+            )],
+            checks_applied: checks
+        )
+    val sub_source = _sdn_slice_bytes(snapshot_text, bytes, start_byte, end_byte)
+    val origin = _sdn_compute_origin(bytes, start_byte)
+    val res = admit_passive_sdn_v1(sub_source, config)
+    if res.ok:
+        return res
+    PassiveSdnAdmissionResultV1(
+        ok: false,
+        profile_id: res.profile_id,
+        schema_version: res.schema_version,
+        value: None,
+        consumed_bytes: res.consumed_bytes,
+        nodes: res.nodes,
+        effective_digest: "",
+        issues: _sdn_rebase_issues(res.issues, start_byte, origin.0, origin.1),
+        checks_applied: res.checks_applied
+    )
+
+export PassiveSdnSchemaFieldV1, PassiveSdnProfileConfigV1, PassiveSdnIssueV1, PassiveSdnAdmissionResultV1
+export passive_sdn_schema_field_v1, passive_sdn_profile_data_v1, passive_sdn_profile_manifest_v1
+export admit_passive_sdn_v1, admit_passive_sdn_source_view_v1

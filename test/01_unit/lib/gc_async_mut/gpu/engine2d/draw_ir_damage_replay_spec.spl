@@ -1,0 +1,83 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 80%
+# @tag: unit, engine2d, draw_ir, retained, damage
+
+use std.spec
+use std.gpu.engine2d.engine.Engine2D
+use common.ui.draw_ir.draw_ir_rect
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    Engine2dResolvedDrawIrImage,
+    engine2d_draw_ir_adv_composition_owner_with_images,
+    engine2d_draw_ir_render_composition_damaged_with_images,
+    engine2d_draw_ir_render_damaged_with_images
+}
+use common.ui.draw_ir.{draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, DRAW_IR_BACKEND_CPU}
+
+fn empty_images() -> [Engine2dResolvedDrawIrImage]:
+    []
+
+describe "DrawIR retained local damage replay":
+    it "replays the full list only under exact disjoint clips":
+        val engine = Engine2D.create_with_backend(8, 4, "software")
+        # Prior retained frame: background plus the old red location.
+        engine.draw_rect_filled(0, 0, 8, 4, 0xFFFFFFFF)
+        engine.draw_rect_filled(0, 0, 2, 2, 0xFFFF0000)
+        val commands = [
+            draw_ir_rect("background", 0, 0, 8, 4, 0xFFFFFFFF),
+            draw_ir_rect("moved", 4, 0, 2, 2, 0xFFFF0000)
+        ]
+        val outcome = engine2d_draw_ir_render_damaged_with_images(
+            engine, commands, empty_images(),
+            [0i64, 0i64, 2i64, 2i64, 4i64, 0i64, 2i64, 2i64], true)
+        expect(outcome.unsupported_kinds).to_equal("none")
+        expect(outcome.tiles_rendered).to_equal(2)
+        expect(outcome.ops_rendered).to_equal(2)
+        expect(outcome.readback.pixels[0]).to_equal(0xFFFFFFFF)
+        expect(outcome.readback.pixels[4]).to_equal(0xFFFF0000)
+        outcome.engine.shutdown()
+
+    it "rejects overlapping local rectangles before clearing or repainting":
+        val engine = Engine2D.create_with_backend(8, 4, "software")
+        engine.draw_rect_filled(0, 0, 1, 1, 0xFF123456)
+        val outcome = engine2d_draw_ir_render_damaged_with_images(
+            engine, [draw_ir_rect("box", 0, 0, 4, 4, 0xFFFFFFFF)],
+            empty_images(), [0i64, 0i64, 3i64, 3i64, 2i64, 2i64, 3i64, 2i64], true)
+        assert_true(outcome.unsupported_kinds == "invalid-damage-plan")
+        assert_true(outcome.readback.source == "preflight_rejected")
+        assert_true(outcome.engine.read_pixels()[0] == 0xFF123456)
+        outcome.engine.shutdown()
+
+    it "returns the post-render engine explicitly for a retained full-frame owner":
+        val engine = Engine2D.create_with_backend(4, 4, "software")
+        val composition = draw_ir_composition("full", "scene", DRAW_IR_BACKEND_CPU, [
+            draw_ir_batch("root", DRAW_IR_BACKEND_CPU,
+                draw_ir_embedding_config("", "", 0, 0, 0, 0, 0, 1000, false), [
+                    draw_ir_rect("box", 1, 1, 2, 2, 0xFF00FF00)
+                ])
+        ])
+        val owner = engine2d_draw_ir_adv_composition_owner_with_images(
+            engine, composition, false, empty_images())
+        assert_true(not owner.result.fallback_required)
+        var retained = owner.engine
+        assert_true(retained.read_pixels()[5] == 0xFF00FF00)
+        retained.shutdown()
+
+    it "replays surfaced embedded batches at their offset while preserving outside pixels":
+        val engine = Engine2D.create_with_backend(8, 5, "software")
+        engine.draw_rect_filled(0, 0, 8, 5, 0xFFFFFFFF)
+        engine.draw_rect_filled(2, 1, 3, 2, 0xFFFF0000)
+        val composition = draw_ir_composition("embedded", "scene", DRAW_IR_BACKEND_CPU, [
+            draw_ir_batch("desktop", DRAW_IR_BACKEND_CPU,
+                draw_ir_embedding_config("desktop", "desktop", 0, 0, 8, 5, 0, 1000, true), [
+                    draw_ir_rect("background", 0, 0, 8, 5, 0xFFFFFFFF)
+                ]),
+            draw_ir_batch("window", DRAW_IR_BACKEND_CPU,
+                draw_ir_embedding_config("window", "window", 2, 1, 3, 2, 1, 1000, true), [
+                    draw_ir_rect("window-body", 0, 0, 3, 2, 0xFF00FF00)
+                ])
+        ])
+        val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
+            engine, composition, empty_images(), [2i64, 1i64, 3i64, 2i64], true)
+        assert_true(outcome.unsupported_kinds == "none")
+        assert_true(outcome.readback.pixels[2 + 1 * 8] == 0xFF00FF00)
+        assert_true(outcome.readback.pixels[0] == 0xFFFFFFFF)
+        outcome.engine.shutdown()

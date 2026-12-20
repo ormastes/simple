@@ -1,0 +1,102 @@
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, TraceSpecSource, capture_trace_execution_configuration}
+use app.test_runner_new.trace_preparation.{TraceSspecInputs, encode_trace_sspec_inputs, prepare_trace_sspec_run_via_db_lane}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.run_plan.{TracePlannedCase}
+use std.common.traceability.run_request.{TraceRunRequest}
+use std.common.traceability.sspec_inventory.{TraceSspecCase, TraceSspecPlannedDefinition, TraceSspecPlannedRequest,
+    trace_sspec_definition_id, trace_sspec_planned_case_id, trace_sspec_inventory_digest}
+use std.common.traceability.sspec_inventory_codec.{encode_trace_sspec_planned_request}
+
+fn _inputs(body: text) -> TraceSspecInputs:
+    val path = "test/frozen_spec.spl"
+    val content = "use std.spec.*\ndescribe \"suite\":\n    it \"case\":\n        " + body + "\n"
+    val snapshot = TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+    TraceSspecInputs(options: parse_test_args(["--mode=interpreter", "--timeout=90", "--no-cache"]),
+        selected_paths: [path], sources: [snapshot], lane_id: "lane", shard_id: "shard",
+        shard_index: TraceShardIndexV1(value: 0), shard_count: TraceShardCountV1(value: 1))
+
+fn _planned(inputs: TraceSspecInputs, lane: text) -> TraceSspecPlannedRequest:
+    val snapshot = inputs.sources[0]
+    val config = capture_trace_execution_configuration(inputs.options, inputs.selected_paths,
+        inputs.lane_id, inputs.shard_id, 0, 1, inputs.sources, inputs.launch).unwrap()
+    val item = TraceSspecCase(test_path: snapshot.path, case_name: "suite > case", leaf_name: "case",
+        kind: "normal", suite_path: ["suite"], context_path: [], start_byte: TraceByteOffsetV1(value: 37),
+        end_byte: TraceByteOffsetV1(value: snapshot.content.byte_len()), line: TraceLineNumberV1(value: 3),
+        column: TraceColumnNumberV1(value: 5))
+    val version = "simple.sspec.literal-ast/v1"
+    val definition = trace_sspec_definition_id(snapshot.source_sha256, version, item)
+    val id = trace_sspec_planned_case_id("subject", config.configuration_id, "expectation", "bin", lane, definition)
+    val planned = TracePlannedCase(case_id: id, test_path: snapshot.path, case_name: item.case_name,
+        test_definition_id: definition, lane_id: lane)
+    val request = TraceRunRequest(subject_id: "subject", configuration_id: config.configuration_id,
+        expectation_id: "expectation", binary_id: "bin", cases: [planned])
+    val records = [TraceSspecPlannedDefinition(case_id: id, test_definition_id: definition,
+        source_sha256: snapshot.source_sha256, extractor_version: version, definition: item)]
+    TraceSspecPlannedRequest(request: request, definitions: records,
+        inventory_digest: trace_sspec_inventory_digest(request, records).unwrap(), evidence_validity: "unverified")
+
+describe "Trace inventory binding before database transport":
+    it "preserves the exact validated metadata payload":
+        val inputs = _inputs("expect(1).to_equal(1)")
+        val metadata = _planned(inputs, "lane")
+        expect(encode_trace_sspec_inputs(metadata, inputs).unwrap()).to_equal(encode_trace_sspec_planned_request(metadata).unwrap())
+
+    it "rejects replacement bytes even with a matching replacement digest and identical timeout":
+        val metadata = _planned(_inputs("expect(1).to_equal(1)"), "lane")
+        val changed = _inputs("expect(2).to_equal(1)")
+        expect(encode_trace_sspec_inputs(metadata, changed).unwrap_err()).to_contain("source differs from inventory")
+
+    it "refuses changed shard settings or a different planned lane":
+        var inputs = _inputs("expect(1).to_equal(1)")
+        val metadata = _planned(inputs, "lane")
+        val other = _planned(inputs, "other")
+        expect(encode_trace_sspec_inputs(other, inputs).unwrap_err()).to_contain("lane differs")
+        inputs.shard_id = "changed"
+        expect(encode_trace_sspec_inputs(metadata, inputs).unwrap_err()).to_contain("configuration differs")
+
+    it "rejects an absent snapshot before checking transport arguments":
+        var inputs = _inputs("expect(2 + 2).to_equal(4)")
+        val metadata = _planned(inputs, "lane")
+        inputs.sources = []
+        val outcome = prepare_trace_sspec_run_via_db_lane(metadata, inputs, "", "")
+        expect(outcome.unwrap_err()).to_contain("source snapshots")
+
+    it "rejects a source shortened past the planned case span":
+        val inputs = _inputs("expect(2 + 2).to_equal(4)")
+        var metadata = _planned(inputs, "lane")
+        var record = metadata.definitions[0]
+        record.definition.end_byte = TraceByteOffsetV1(value: 600)
+        val id = trace_sspec_definition_id(record.source_sha256, record.extractor_version, record.definition)
+        val request = metadata.request
+        val case_id = trace_sspec_planned_case_id(request.subject_id, request.configuration_id,
+            request.expectation_id, request.binary_id, "lane", id)
+        record.test_definition_id = id
+        record.case_id = case_id
+        metadata.definitions = [record]
+        var planned = request.cases[0]
+        planned.case_id = case_id
+        planned.test_definition_id = id
+        metadata.request.cases = [planned]
+        metadata.inventory_digest = trace_sspec_inventory_digest(metadata.request, metadata.definitions).unwrap()
+        expect(encode_trace_sspec_inputs(metadata, inputs).unwrap_err()).to_contain("definition exceeds source")
+
+describe "trace launch binding before database transport":
+    it "rejects a changed executable label or unsupported execution options before staging":
+        var inputs = _inputs("expect(2 + 2).to_equal(4)")
+        var options = parse_test_args(["--mode=interpreter", "--timeout=90", "--no-cache",
+            "--sequential", "--no-session-daemon", "--no-session-share", "--no-limits"])
+        options.native_backend = "llvm"
+        inputs.options = options
+        val path = inputs.selected_paths[0]
+        inputs.launch = Some(TraceWorkerLaunch(environment: [], directory: "/work", args: ["simple", "test", path]))
+        val metadata = _planned(inputs, "lane")
+        expect(encode_trace_sspec_inputs(metadata, inputs).is_ok()).to_equal(true)
+        inputs.launch = Some(TraceWorkerLaunch(environment: [], directory: "/work", args: ["other", "test", path]))
+        expect(encode_trace_sspec_inputs(metadata, inputs).unwrap_err()).to_contain("configuration differs")
+        options.fork_mode = true
+        inputs.options = options
+        expect(encode_trace_sspec_inputs(_planned(inputs, "lane"), inputs).unwrap_err()).to_contain("unsupported fields")

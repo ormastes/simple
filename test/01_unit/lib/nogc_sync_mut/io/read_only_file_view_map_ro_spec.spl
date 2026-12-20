@@ -1,0 +1,227 @@
+use std.spec.*
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1,
+    read_only_file_view_map_ro_open_v1, read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_read_slice_v1, read_only_file_view_map_ro_read_u32_le_v1,
+    read_only_file_view_map_ro_read_u64_le_v1, read_only_file_view_map_ro_read_utf8_v1,
+    read_only_file_view_map_ro_close_v1
+}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _make_map_ro_fixture_bytes() -> [u8]:
+    var out: [u8] = []
+    # [0..4) "FPT2"
+    out.push(0x46u8)
+    out.push(0x50u8)
+    out.push(0x54u8)
+    out.push(0x32u8)
+    # [4..8) version = 2
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    # [8..16) 0x0102030405060708 LE
+    out.push(0x08u8)
+    out.push(0x07u8)
+    out.push(0x06u8)
+    out.push(0x05u8)
+    out.push(0x04u8)
+    out.push(0x03u8)
+    out.push(0x02u8)
+    out.push(0x01u8)
+    # [16..24) 0x8000000000000001 LE (high bit set)
+    out.push(0x01u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x80u8)
+    # [24..36) "hello-ir-shm" (12B ASCII)
+    val ascii = "hello-ir-shm".bytes()
+    for b in ascii:
+        out.push(b)
+    # [36..42) valid UTF-8 "αβ" (CE B1 CE B2) + 2 zero bytes
+    out.push(0xCEu8)
+    out.push(0xB1u8)
+    out.push(0xCEu8)
+    out.push(0xB2u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    # [42..46) invalid UTF-8 (ED A0 80 = surrogate, 80 = stray continuation)
+    out.push(0xEDu8)
+    out.push(0xA0u8)
+    out.push(0x80u8)
+    out.push(0x80u8)
+    # [46..54) all 0xFF (-1i64)
+    var i = 0
+    while i < 8:
+        out.push(0xFFu8)
+        i = i + 1
+    out
+
+describe "persistent MAP_SHARED read-only file view v2":
+    it "reads u32_le, u64_le (including high-bit-set), and direct utf8 strings":
+        val root = secure_temp_dir_raw(TMP_ROOT, "map-ro-v2-")
+        expect(root.len()).to_be_greater_than(0)
+        val path = root + "/slab.fpt2"
+        val payload = _make_map_ro_fixture_bytes()
+        expect(file_write_bytes(path, payload)).to_equal(true)
+
+        val opened = read_only_file_view_map_ro_open_v1(root, "slab.fpt2")
+        expect(opened.is_ok()).to_equal(true)
+        var view = opened.unwrap()
+        expect(read_only_file_view_map_ro_size_v1(view)).to_equal(54)
+
+        val magic = read_only_file_view_map_ro_read_u32_le_v1(view, 0u64)
+        expect(magic.unwrap()).to_equal(0x32545046)
+
+        val u64_pos = read_only_file_view_map_ro_read_u64_le_v1(view, 8u64)
+        expect(u64_pos.unwrap()).to_equal(0x0102030405060708)
+
+        val u64_neg = read_only_file_view_map_ro_read_u64_le_v1(view, 16u64)
+        expect(u64_neg.is_ok()).to_equal(true)
+        expect(u64_neg.unwrap() < 0).to_equal(true)
+
+        val u64_all_ones = read_only_file_view_map_ro_read_u64_le_v1(view, 46u64)
+        expect(u64_all_ones.unwrap()).to_equal(-1)
+
+        val s_ascii = read_only_file_view_map_ro_read_utf8_v1(view, 24u64, 12u64)
+        expect(s_ascii.unwrap()).to_equal("hello-ir-shm")
+
+        val s_utf8 = read_only_file_view_map_ro_read_utf8_v1(view, 36u64, 4u64)
+        expect(s_utf8.unwrap()).to_equal("αβ")
+
+        val s_empty = read_only_file_view_map_ro_read_utf8_v1(view, 54u64, 0u64)
+        expect(s_empty.unwrap()).to_equal("")
+
+        val sl_magic = read_only_file_view_map_ro_read_slice_v1(view, 0u64, 4u64)
+        expect(sl_magic.unwrap()).to_equal([0x46u8, 0x50u8, 0x54u8, 0x32u8])
+
+        val sl_empty = read_only_file_view_map_ro_read_slice_v1(view, 54u64, 0u64)
+        expect(sl_empty.unwrap().len()).to_equal(0)
+
+        expect(read_only_file_view_map_ro_close_v1(view)).to_equal(true)
+        expect(read_only_file_view_map_ro_close_v1(view)).to_equal(false)
+        expect(read_only_file_view_map_ro_size_v1(view)).to_equal(-1)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "fails closed on out-of-bounds, overflow, invalid utf8, confinement, and closed views":
+        val root = secure_temp_dir_raw(TMP_ROOT, "map-ro-v2-err-")
+        expect(root.len()).to_be_greater_than(0)
+        expect(file_write_bytes(root + "/slab.fpt2", _make_map_ro_fixture_bytes())).to_equal(true)
+        expect(file_write_bytes(root + "/empty.fpt2", [])).to_equal(true)
+
+        match read_only_file_view_map_ro_open_v1(root, "../escape.fpt2"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.path_outside_snapshot)
+
+        match read_only_file_view_map_ro_open_v1(root, "missing.fpt2"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.open_failed)
+
+        var empty_v = read_only_file_view_map_ro_open_v1(root, "empty.fpt2").unwrap()
+        expect(read_only_file_view_map_ro_size_v1(empty_v)).to_equal(0)
+        expect(read_only_file_view_map_ro_read_utf8_v1(empty_v, 0u64, 0u64).unwrap()).to_equal("")
+        expect(read_only_file_view_map_ro_read_slice_v1(empty_v, 0u64, 0u64).unwrap().len()).to_equal(0)
+        match read_only_file_view_map_ro_read_u64_le_v1(empty_v, 0u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+        expect(read_only_file_view_map_ro_close_v1(empty_v)).to_equal(true)
+
+        var view = read_only_file_view_map_ro_open_v1(root, "slab.fpt2").unwrap()
+
+        match read_only_file_view_map_ro_read_u32_le_v1(view, 51u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+
+        match read_only_file_view_map_ro_read_u32_le_v1(view, 0xFFFFFFFFFFFFFFFCu64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+
+        match read_only_file_view_map_ro_read_u64_le_v1(view, 47u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+
+        match read_only_file_view_map_ro_read_u64_le_v1(view, 0xFFFFFFFFFFFFFFFCu64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+
+        match read_only_file_view_map_ro_read_slice_v1(view, 50u64, 8u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+
+        match read_only_file_view_map_ro_read_slice_v1(view, 0xFFFFFFFFFFFFFFFCu64, 8u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+
+        match read_only_file_view_map_ro_read_utf8_v1(view, 42u64, 3u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+
+        match read_only_file_view_map_ro_read_utf8_v1(view, 50u64, 8u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+
+        match read_only_file_view_map_ro_read_utf8_v1(view, 0xFFFFFFFFFFFFFFFCu64, 8u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.invalid_range)
+
+        expect(read_only_file_view_map_ro_close_v1(view)).to_equal(true)
+
+        match read_only_file_view_map_ro_read_slice_v1(view, 0u64, 4u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.closed)
+
+        match read_only_file_view_map_ro_read_u32_le_v1(view, 0u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.closed)
+
+        match read_only_file_view_map_ro_read_u64_le_v1(view, 8u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.closed)
+
+        match read_only_file_view_map_ro_read_utf8_v1(view, 24u64, 12u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.closed)
+
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "supports 1024 simultaneous mapped views, fails on 1025th, and survives 100 open/close cycles":
+        val root = secure_temp_dir_raw(TMP_ROOT, "map-ro-v2-cap-")
+        expect(root.len()).to_be_greater_than(0)
+        expect(file_write_bytes(root + "/slab.fpt2", _make_map_ro_fixture_bytes())).to_equal(true)
+
+        var views: [PersistentMappedFileViewV1] = []
+        var i = 0
+        while i < 1024:
+            val opened = read_only_file_view_map_ro_open_v1(root, "slab.fpt2")
+            expect(opened.is_ok()).to_equal(true)
+            views.push(opened.unwrap())
+            i = i + 1
+
+        match read_only_file_view_map_ro_open_v1(root, "slab.fpt2"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal(ReadOnlyFileViewErrorV1.mapping_failed)
+
+        expect(read_only_file_view_map_ro_read_u64_le_v1(views[0], 8u64).unwrap()).to_equal(0x0102030405060708)
+        expect(read_only_file_view_map_ro_read_utf8_v1(views[1023], 24u64, 12u64).unwrap()).to_equal("hello-ir-shm")
+
+        var j = 0
+        while j < views.len():
+            expect(read_only_file_view_map_ro_close_v1(views[j])).to_equal(true)
+            j = j + 1
+
+        var k = 0
+        while k < 100:
+            var v = read_only_file_view_map_ro_open_v1(root, "slab.fpt2").unwrap()
+            expect(read_only_file_view_map_ro_read_utf8_v1(v, 24u64, 12u64).unwrap()).to_equal("hello-ir-shm")
+            expect(read_only_file_view_map_ro_close_v1(v)).to_equal(true)
+            k = k + 1
+
+        expect(dir_remove_all(root)).to_equal(true)

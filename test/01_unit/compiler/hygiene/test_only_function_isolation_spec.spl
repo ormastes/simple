@@ -1,0 +1,48 @@
+# @req test_only_functions_family_census_2026-08-04
+"""Production-surface hygiene for the test-only function census (batch 1).
+
+Functions whose only callers were tests were either deleted (dead wrappers
+with no production caller) or moved out of the production tree into a test
+helper. These checks pin both outcomes and the production siblings that the
+deleted wrappers delegated to.
+"""
+
+use std.spec.*
+use test.helpers.generic_subst_universe.{mu_closed_atoms, mu_closed_range, mu_substs}
+
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_exists(path: text) -> bool
+
+val EXPR_SUPPORT = "src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl"
+val LOWERING_HELPERS = "src/compiler/20.hir/hir_lowering/_Items/lowering_helpers.spl"
+val INVENTORY = "src/compiler/source_inventory.lock"
+
+fn read_source(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+describe "test-only function census batch 1":
+    it "deletes the dead HIR field-type wrappers and keeps the raw production lookup":
+        val src = read_source(EXPR_SUPPORT)
+        expect(src.len()).to_be_greater_than(0)
+        expect(src.contains("fn _hir_named_type_symbol(")).to_equal(false)
+        expect(src.contains("me field_type_for_owner(")).to_equal(false)
+        expect(src).to_contain("me field_type_for_owner_raw(raw_owner_symbol_id: i64, field_name: text) -> HirType:")
+        expect(src).to_contain("me field_type_for_base(")
+
+    it "deletes the uncalled bootstrap name gate and keeps the bootstrap symbol mapper":
+        val src = read_source(LOWERING_HELPERS)
+        expect(src.len()).to_be_greater_than(0)
+        expect(src.contains("fn bootstrap_hir_symbol_known_name(")).to_equal(false)
+        expect(src).to_contain("fn bootstrap_hir_symbol_for_name(name: text) -> SymbolId:")
+
+    it "moves the bounded generic substitution universe out of the production tree":
+        expect(rt_file_exists("src/compiler/30.types/generic_subst/generic_subst_universe.spl")).to_equal(false)
+        expect(rt_file_exists("test/helpers/generic_subst_universe.spl")).to_equal(true)
+        val inventory = read_source(INVENTORY)
+        expect(inventory).to_contain("30.types/generic_subst/generic_subst_model.spl")
+        expect(inventory.contains("generic_subst_universe.spl")).to_equal(false)
+
+    it "still serves the moved universe to the model specs from the test helper":
+        expect(mu_closed_atoms().len()).to_equal(3)  # oracle: i64, text, bool
+        expect(mu_closed_range().len()).to_equal(8)  # oracle: header table of the universe
+        expect(mu_substs(mu_closed_range(), true).len()).to_equal(64)  # oracle: 8 x 8 total bindings

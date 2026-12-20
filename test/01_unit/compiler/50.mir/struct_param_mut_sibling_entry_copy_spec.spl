@@ -1,0 +1,182 @@
+# @tag:unix
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+# A plain struct parameter keeps its entry copy beside a `mut` sibling
+
+Site J: a plain (non-`mut`) by-value struct parameter is copied on entry so
+the callee can never alias the caller's storage. The read-only-leaf elision
+may drop that copy only when NO sibling is `mut`, the function is not a `me`
+method and not async: those can alias the struct or carry it out
+(`sink.push(p)`, `self.items.push(p)`). The seed keeps the copy whenever any
+parameter is `mut` (`site_j_keeps_entry_copy`, lowering_core.rs).
+
+From 09760f3f95f to the fix, `site_j_keeps_struct_entry_copy_v1` returned
+false as soon as `fn_has_mut_param` held, so every plain struct parameter of
+a `me`/`mut`-sibling/async function was bound to the caller's storage.
+See doc/08_tracking/bug/site_j_mut_sibling_drops_struct_entry_copy_2026-12-15.md
+
+## Engine
+
+The defect is in MIR lowering of a native build, so the example shells out to
+`SIMPLE_BIN native-build` (absolute path; the self-hosted compiler under test;
+default `<checkout>/bin/simple`, since the suite runner does not set it)
+and runs the produced binary. One build: ~1 min, < 1 GB. The earlier
+MIR-count version of this spec imported the whole frontend/HIR/MIR closure
+and was OOM-killed at the 6 GB cap on Stage 2 `run`.
+
+Red on stage2_relctl_7a44eb2 (MUTSIB99, MEKEEP99, RET99, MERET99);
+green on a Stage 2 built from the fix.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_write, process_run_bounded, env_get, cwd_process}
+
+# NOTE: no braces in the embedded source -- the spec lexer would interpolate
+# them. Each value is printed after a label; the run output is compared with
+# newlines stripped, so a label always follows a value.
+val SITE_J_SOURCE = (
+    "struct Pt:\n" +
+    "    x: i64\n" +
+    "    y: i64\n" +
+    "\n" +
+    "class Bag:\n" +
+    "    items: [Pt]\n" +
+    "    total: i64\n" +
+    "\n" +
+    "impl Bag:\n" +
+    "    me keep(p: Pt):\n" +
+    "        self.items.push(p)\n" +
+    "\n" +
+    "    me absorb(p: Pt):\n" +
+    "        self.total = self.total + p.x\n" +
+    "\n" +
+    "    me keep_and_return(p: Pt) -> Pt:\n" +
+    "        self.items.push(p)\n" +
+    "        p\n" +
+    "\n" +
+    "fn stash(p: Pt, mut sink: [Pt]):\n" +
+    "    sink.push(p)\n" +
+    "\n" +
+    "fn stash_no_mut(p: Pt) -> [Pt]:\n" +
+    "    var out: [Pt] = []\n" +
+    "    out.push(p)\n" +
+    "    out\n" +
+    "\n" +
+    "fn bump(mut q: Pt):\n" +
+    "    q.x = q.x + 100\n" +
+    "\n" +
+    "fn stash_and_return(p: Pt, mut sink: [Pt]) -> Pt:\n" +
+    "    sink.push(p)\n" +
+    "    p\n" +
+    "\n" +
+    "fn main():\n" +
+    "    var c = Pt(x: 7, y: 1)\n" +
+    "    var sink: [Pt] = []\n" +
+    "    stash(c, sink)\n" +
+    "    c.x = 99\n" +
+    "    print(\"MUTSIB\")\n" +
+    "    print(sink[0].x)\n" +
+    "    var f = Pt(x: 7, y: 1)\n" +
+    "    val kept = stash_no_mut(f)\n" +
+    "    f.x = 99\n" +
+    "    print(\"CONTROL\")\n" +
+    "    print(kept[0].x)\n" +
+    "    val bag = Bag(items: [], total: 0)\n" +
+    "    var d = Pt(x: 7, y: 1)\n" +
+    "    bag.keep(d)\n" +
+    "    d.x = 99\n" +
+    "    print(\"MEKEEP\")\n" +
+    "    print(bag.items[0].x)\n" +
+    "    bag.absorb(Pt(x: 5, y: 0))\n" +
+    "    print(\"MERECV\")\n" +
+    "    print(bag.total)\n" +
+    "    var m = Pt(x: 1, y: 0)\n" +
+    "    bump(m)\n" +
+    "    print(\"MUTPARAM\")\n" +
+    "    print(m.x)\n" +
+    "    var g = Pt(x: 7, y: 1)\n" +
+    "    var sink2: [Pt] = []\n" +
+    "    val r = stash_and_return(g, sink2)\n" +
+    "    g.x = 99\n" +
+    "    print(\"RET\")\n" +
+    "    print(r.x)\n" +
+    "    print(\"SINK\")\n" +
+    "    print(sink2[0].x)\n" +
+    "    var h = Pt(x: 7, y: 1)\n" +
+    "    val r2 = bag.keep_and_return(h)\n" +
+    "    h.x = 99\n" +
+    "    print(\"MERET\")\n" +
+    "    print(r2.x)\n" +
+    "    print(\"MEITEM\")\n" +
+    "    print(bag.items[1].x)\n" +
+    "    print(\"DONE\")\n")
+
+fn native_build_and_run(dir: text, src_text: text) -> text:
+    val root = cwd_process()
+    expect(root.starts_with("/")).to_equal(true)
+    if not root.starts_with("/"):
+        return "BUILD-FAILED: absolute workspace required"
+    # The suite runner does not set SIMPLE_BIN; fall back to the checkout's
+    # deployed compiler so a whole-suite run still exercises native-build.
+    val configured = env_get("SIMPLE_BIN")
+    val bin = if configured.len() > 0: configured else: root + "/bin/simple"
+    expect(bin.starts_with("/")).to_equal(true)
+    if not bin.starts_with("/"):
+        return "BUILD-FAILED: absolute SIMPLE_BIN required"
+    val absolute_dir = root + "/" + dir
+    val src = absolute_dir + "/repro.spl"
+    val bin_out = absolute_dir + "/repro.bin"
+    val setup = process_run_bounded("/bin/mkdir", ["-p", absolute_dir], 5000, 65536)
+    if setup.2 != 0:
+        return "BUILD-FAILED: setup exit {setup.2}"
+    val clean = process_run_bounded("/bin/rm", ["-f", bin_out, absolute_dir + "/run.stdout.log", absolute_dir + "/build.stdout.log", absolute_dir + "/build.stderr.log"], 5000, 65536)
+    if clean.2 != 0:
+        return "BUILD-FAILED: clean exit {clean.2}"
+    if not file_write(src, src_text):
+        return "BUILD-FAILED: fixture source write failed"
+    val build = process_run_bounded("/usr/bin/env", ["SIMPLE_BOOTSTRAP=1", bin,
+        "native-build", "--source", absolute_dir, "--entry", src,
+        "--entry-closure", "-o", bin_out], 600000, 4194304)
+    file_write(absolute_dir + "/build.stdout.log", build.0)
+    file_write(absolute_dir + "/build.stderr.log", build.1)
+    if build.2 != 0:
+        return "BUILD-FAILED: build exit {build.2}"
+    val run = process_run_bounded(bin_out, [], 10000, 65536)
+    file_write(absolute_dir + "/run.stdout.log", run.0)
+    if run.2 != 0:
+        return "BUILD-FAILED: run exit {run.2}"
+    run.0
+
+describe "site J entry copy beside a mut sibling or in a me method":
+
+    it "keeps every plain struct param private to the callee":
+        step("Build the fixture once with SIMPLE_BIN and run it")
+        val raw = native_build_and_run("build/test-artifacts/site_j_mut_sibling", SITE_J_SOURCE)
+        val out = raw.replace("\n", "")
+
+        step("Refuse to pass on a build or run that produced nothing")
+        expect(raw.contains("BUILD-FAILED")).to_equal(false)
+        expect(out).to_contain("DONE")
+
+        step("Control: no mut sibling, the stored copy keeps the old value")
+        expect(out).to_contain("CONTROL7MEKEEP")
+
+        step("A plain param pushed into a mut sibling is a copy")
+        expect(out).to_contain("MUTSIB7CONTROL")
+
+        step("A plain param of a me method pushed into self is a copy")
+        expect(out).to_contain("MEKEEP7MERECV")
+
+        step("A plain param returned beside a mut sibling is a copy, once")
+        expect(out).to_contain("RET7SINK7MERET")
+
+        step("A plain param returned from a me method is a copy, once")
+        expect(out).to_contain("MERET7MEITEM7DONE")
+
+        step("me absorb still updates self.total through the receiver")
+        expect(out).to_contain("MERECV5MUTPARAM")
+
+        step("bump(mut q) still updates the caller's struct")
+        expect(out).to_contain("MUTPARAM101RET")

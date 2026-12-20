@@ -1,0 +1,77 @@
+"""
+## Purpose and audience
+Purpose: Pin that adjacent glyphs kern across an inline element boundary.
+Chrome 159 shapes the whole inline run as one unit, so in
+`working anchor</a>.` the `r` + `.` pair is kerned and the link box (and its
+underline) ends that kern earlier and the `.` sits that much left. Simple used
+to measure each #text node alone: the link ended 1.5 px late and the period
+landed 1 px right (catalog overview 1x, 11 px over tol 8).
+Audience: browser-engine maintainers.
+
+Chrome 159 arm64 headless (Playwright chromium-1255, --disable-gpu), window
+400x300, scale 1, `16px/1.5 sans-serif`: crop x 206..229, y 10..25, red channel
+(link is #0000ee, so red carries the ink), 16 rows of 24 bytes. Tolerance 8.
+"""
+
+"""
+Traceability: doc/00_llm_process/feature_expert/web_render_css_parity/skill.md
+("2026-12-03 cross-node kerning").
+"""
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val XK_PAGE = "<!DOCTYPE html><html><head><style>body { margin: 0; font: 16px/1.5 sans-serif; color: #172033; background: #ffffff; }</style></head><body><p style='margin:0'>Paragraph with <a href='#forms'>working anchor</a>.</p></body></html>"
+val XK_W = 400
+val XK_H = 300
+val XK_X0 = 206
+val XK_Y0 = 10
+val XK_COLS = 24
+val XK_CROP: [text] = [
+    "ff770fd7ffffdf1767ffa70097ffffffffffffffffffffff",
+    "ff4f2ff7fffff73f3ff7a707c7ffffffffffffffffffffff",
+    "f73f3ff7ffffff472ff7a70fd7ffffffffffffffffffffff",
+    "ff4f2ff7fffff73f3ff7a70fd7ffffffffffffffffffffff",
+    "ff770fd7ffffdf176fffa70fd7ffffffffffffffffffffff",
+    "ffd71f47d7bf2f07cfffa70fd7ffffaf51e9ffffffffffff",
+    "ffffdf6f17002fafffffa70fd7ffff921edaffffffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffff",
+    "0000000000000000000000000050ffffffffffffffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffff",
+]
+
+fn xk_hex(s: text) -> i32:
+    val digits = "0123456789abcdef"
+    (digits.index_of(s.substring(0, 1)) ?? 0) * 16 + (digits.index_of(s.substring(1, 2)) ?? 0)
+
+# Pixels of the crop whose red channel is more than 8 from Chrome.
+fn xk_mismatches(px: [u32], lane: text) -> i32:
+    var bad = 0
+    var r = 0
+    # cpu-lane-loop-ok: test pin scan; bound is the crop size
+    while r < XK_CROP.len():
+        var c = 0
+        # cpu-lane-loop-ok: test pin scan; bound is the crop width
+        while c < XK_COLS:
+            val want = xk_hex(XK_CROP[r].substring(c * 2, c * 2 + 2))
+            val got = ((px[(XK_Y0 + r) * XK_W + XK_X0 + c] >> 16u32) & 0xFFu32) as i32
+            val d = got - want
+            if d > 8 or d < -8:
+                if bad < 6:
+                    print "{lane} x={XK_X0 + c} y={XK_Y0 + r} got {got} want {want}"
+                bad = bad + 1
+            c = c + 1
+        r = r + 1
+    bad
+
+describe "inline text kerns across an element boundary at 1x (Chrome 159)":
+    it "cpu_simd kerns the r + period pair across </a>":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(XK_PAGE, XK_W, XK_H, 1, "cpu_simd")
+        expect(xk_mismatches(px, "cpu_simd k1")).to_equal(0)

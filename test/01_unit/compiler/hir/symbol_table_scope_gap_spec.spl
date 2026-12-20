@@ -1,0 +1,169 @@
+# Scope readers on a symbol table whose `scopes` has gaps.
+#
+# The interface-only HIR prune (`hir_interface_scope_prune_v1`,
+# src/compiler/80.driver/driver_mir_shard_hir_residency_v1.spl, PR #15534)
+# keeps only the current-scope chain and the root, so a pruned table has
+# `scopes.len() < next_scope_id` and `0 <= id < next_scope_id` no longer means
+# the id is present. A missing-key Dict read is not an error on the native
+# path, it returns garbage, so every reader that takes a scope id must test
+# membership and return its contract's miss value for a pruned id.
+#
+# Each `it` builds the gap the way the prune does: open scopes, record their
+# ids, then keep only the scopes the prune would keep.
+
+use std.spec.*
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.*
+use compiler.mir._MirLowering.provider_metadata.{mir_visible_scalar_traits_v1}
+
+fn span() -> Span: Span.empty()
+
+fn i64_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: span())
+
+class GapFixture:
+    table: SymbolTable
+    outer: i64
+    mid: i64
+    inner: i64
+    mid_scope: i64
+    inner_scope: i64
+
+# root(0) binds `Shape` (a trait) and `outer`; scope `mid_scope` (a function,
+# parent 0) binds `mid`; scope `inner_scope` (a block, parent `mid_scope`)
+# binds `inner`. The current scope is left at `inner_scope`.
+fn gap_fixture() -> GapFixture:
+    var table = SymbolTable.new()
+    _ = table.define("Shape", SymbolKind.Trait, None, span(), Visibility.Public, false, Some("app.shapes"))
+    val outer = table.define("outer", SymbolKind.Variable, Some(i64_type()), span(), Visibility.Private, false, Some("app.shapes"))
+    val mid_scope = table.push_scope(ScopeKind.Function)
+    val mid = table.define("mid", SymbolKind.Variable, Some(i64_type()), span(), Visibility.Private, false, Some("app.shapes"))
+    val inner_scope = table.push_scope(ScopeKind.Block)
+    val inner = table.define("inner", SymbolKind.Variable, Some(i64_type()), span(), Visibility.Private, false, Some("app.shapes"))
+    GapFixture(table: table, outer: outer.id, mid: mid.id, inner: inner.id,
+        mid_scope: mid_scope.id, inner_scope: inner_scope.id)
+
+# Drop `gap` from the table's scopes, as the prune drops a scope outside the
+# kept chain. `next_scope_id` is unchanged, exactly like the prune.
+fn drop_scope(table: SymbolTable, gap: i64):
+    var kept: Dict<i64, Scope> = {}
+    for key in table.scopes.keys():
+        if key != gap:
+            kept[key] = table.scopes[key]
+    table.scopes = kept
+
+describe "scope gap fixture":
+    it "is a real gap: in range of next_scope_id but absent from scopes":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        expect(f.mid_scope >= 0).to_equal(true)
+        expect(f.mid_scope < f.table.next_scope_id).to_equal(true)
+        expect(f.table.scopes.has(f.mid_scope)).to_equal(false)
+        expect(f.table.scopes.len() < f.table.next_scope_id).to_equal(true)
+
+describe "binding_version_v1 on a pruned scope":
+    it "returns -1 for a pruned scope id":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        expect(f.table.binding_version_v1(f.mid_scope, "mid")).to_equal(-1)
+        expect(f.table.binding_version_v1(f.mid_scope, "absent")).to_equal(-1)
+
+    it "still reads a present scope: a bound name is versioned, an unbound one is 0":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        expect(f.table.binding_version_v1(f.inner_scope, "inner") > 0).to_equal(true)
+        expect(f.table.binding_version_v1(f.inner_scope, "absent")).to_equal(0)
+        expect(f.table.binding_version_v1(0, "outer") > 0).to_equal(true)
+
+    it "returns -1 out of range, gap or not":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        expect(f.table.binding_version_v1(-1, "outer")).to_equal(-1)
+        expect(f.table.binding_version_v1(f.table.next_scope_id, "outer")).to_equal(-1)
+
+    it "returns -1 for every scope a root-only prune dropped":
+        val f = gap_fixture()
+        f.table.pop_scope()
+        f.table.pop_scope()
+        expect(f.table.current_scope.id).to_equal(0)
+        drop_scope(f.table, f.mid_scope)
+        drop_scope(f.table, f.inner_scope)
+        expect(f.table.binding_version_v1(f.mid_scope, "mid")).to_equal(-1)
+        expect(f.table.binding_version_v1(f.inner_scope, "inner")).to_equal(-1)
+        expect(f.table.binding_version_v1(0, "outer") > 0).to_equal(true)
+
+describe "lookup family with a pruned current scope":
+    it "misses every name instead of reading the absent scope":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        f.table.current_scope = ScopeId(id: f.mid_scope)
+        expect(f.table.lookup_binding_scope_raw_v1("outer")).to_equal(-1)
+        expect(f.table.lookup_binding_scope_raw_v1("mid")).to_equal(-1)
+        expect(f.table.lookup("outer").is_none()).to_equal(true)
+        expect(f.table.lookup_or_invalid("outer").id).to_equal(-1)
+        expect(f.table.lookup_local_or_invalid("mid").id).to_equal(-1)
+        val binding = f.table.lookup_binding_v1("outer")
+        expect(binding.scope_id).to_equal(-1)
+        expect(binding.symbol_id).to_equal(-1)
+
+    it "stops at a pruned ancestor: names below it resolve, names above it miss":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        expect(f.table.current_scope.id).to_equal(f.inner_scope)
+        expect(f.table.lookup_or_invalid("inner").id).to_equal(f.inner)
+        expect(f.table.lookup_binding_scope_raw_v1("inner")).to_equal(f.inner_scope)
+        expect(f.table.lookup_or_invalid("mid").id).to_equal(-1)
+        expect(f.table.lookup_or_invalid("outer").id).to_equal(-1)
+
+    it "resolves the whole chain when nothing is pruned (control)":
+        val f = gap_fixture()
+        expect(f.table.lookup_or_invalid("inner").id).to_equal(f.inner)
+        expect(f.table.lookup_or_invalid("mid").id).to_equal(f.mid)
+        expect(f.table.lookup_or_invalid("outer").id).to_equal(f.outer)
+        expect(f.table.lookup_binding_scope_raw_v1("outer")).to_equal(0)
+        expect(f.table.lookup_or_invalid("absent").id).to_equal(-1)
+
+describe "define and pop_scope with a pruned current scope":
+    it "define recovers to the root scope and binds there":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        f.table.current_scope = ScopeId(id: f.mid_scope)
+        val fresh = f.table.define("fresh", SymbolKind.Variable, Some(i64_type()), span(), Visibility.Private, false, Some("app.shapes"))
+        expect(f.table.current_scope.id).to_equal(0)
+        expect(f.table.lookup_binding_scope_raw_v1("fresh")).to_equal(0)
+        expect(f.table.lookup_or_invalid("fresh").id).to_equal(fresh.id)
+        expect(f.table.scopes.has(f.mid_scope)).to_equal(false)
+
+    it "pop_scope recovers to the root scope":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        f.table.current_scope = ScopeId(id: f.mid_scope)
+        f.table.pop_scope()
+        expect(f.table.current_scope.id).to_equal(0)
+        expect(f.table.scopes.has(f.mid_scope)).to_equal(false)
+
+    it "popping onto a pruned parent leaves lookups a defined miss and the next pop at the root":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        f.table.pop_scope()
+        expect(f.table.lookup_or_invalid("outer").id).to_equal(-1)
+        expect(f.table.lookup_or_invalid("inner").id).to_equal(-1)
+        f.table.pop_scope()
+        expect(f.table.current_scope.id).to_equal(0)
+        expect(f.table.lookup_or_invalid("outer").id).to_equal(f.outer)
+
+describe "mir_visible_scalar_traits_v1 with a pruned current scope":
+    it "returns no traits instead of reading the absent scope":
+        val f = gap_fixture()
+        drop_scope(f.table, f.mid_scope)
+        f.table.current_scope = ScopeId(id: f.mid_scope)
+        expect(mir_visible_scalar_traits_v1(f.table, "app.shapes").len()).to_equal(0)
+
+    it "sees the root trait from the root (control)":
+        val f = gap_fixture()
+        f.table.pop_scope()
+        f.table.pop_scope()
+        drop_scope(f.table, f.mid_scope)
+        drop_scope(f.table, f.inner_scope)
+        expect(mir_visible_scalar_traits_v1(f.table, "app.shapes").len()).to_equal(1)

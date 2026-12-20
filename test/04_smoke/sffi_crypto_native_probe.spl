@@ -1,0 +1,71 @@
+# Native AOT parity probe for SFFI crypto v2 contracts (TODO #905).
+# Verifies SSH AES-256-GCM v2 tagged decrypt, checked Ed25519 verify, and the
+# single-decrypt-per-call benchmark on a compiled native binary.
+
+use std.common.crypto.signature_sffi.{ed25519_verify_native_checked}
+use os.apps.sshd.ssh_cipher_live.{ssh_encrypt_packet_aes_gcm, ssh_decrypt_packet_aes256_gcm_payload_direct}
+use os.apps.sshd.ssh_gcm_bench.{
+    SshGcmBenchConfig, SshGcmBenchStatus, SshGcmIterCount, SshGcmPayloadSize,
+    run_ssh_gcm_v2_benchmark, verify_ssh_cipher_live_single_v2_decrypt
+}
+
+fn _fill(n: i64, v: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(v)
+        i = i + 1
+    out
+
+fn _check(cond: bool, label: text) -> i64:
+    if cond:
+        return 0
+    print("FAIL: " + label)
+    1
+
+fn _status_is_passed(s: SshGcmBenchStatus) -> bool:
+    match s:
+        case SshGcmBenchStatus.Passed: true
+        case SshGcmBenchStatus.Failed: false
+
+fn main() -> i64:
+    var failures = 0
+    val key = _fill(32, 7u8)
+    val iv = _fill(12, 9u8)
+    val frame = ssh_encrypt_packet_aes_gcm([0x11u8, 0x22u8, 0x33u8], 0u32, key, iv)
+
+    val dec_ok = ssh_decrypt_packet_aes256_gcm_payload_direct(frame, 0u32, key, iv)
+    failures = failures + _check(dec_ok.is_ok(), "gcm_valid_ok")
+    if dec_ok.is_ok():
+        failures = failures + _check(dec_ok.unwrap().len() == 3, "gcm_valid_len")
+
+    var tampered = frame
+    val last = tampered.len() - 1
+    tampered[last] = tampered[last] ^ 1u8
+    val dec_tamper = ssh_decrypt_packet_aes256_gcm_payload_direct(tampered, 0u32, key, iv)
+    failures = failures + _check(dec_tamper.is_err(), "gcm_tamper_err")
+
+    val dec_bad_key = ssh_decrypt_packet_aes256_gcm_payload_direct(frame, 0u32, _fill(16, 7u8), iv)
+    failures = failures + _check(dec_bad_key.is_err(), "gcm_bad_key_err")
+
+    val dec_bad_seq = ssh_decrypt_packet_aes256_gcm_payload_direct(frame, 1u32, key, iv)
+    failures = failures + _check(dec_bad_seq.is_err(), "gcm_bad_seq_err")
+
+    val ed_bad = ed25519_verify_native_checked(_fill(5, 1u8), [], _fill(64, 2u8))
+    failures = failures + _check(ed_bad.is_err(), "ed25519_malformed_err")
+
+    val ed_forged = ed25519_verify_native_checked(_fill(32, 1u8), [0x01u8], _fill(64, 2u8))
+    failures = failures + _check(ed_forged.is_ok() and not ed_forged.unwrap(), "ed25519_forged_false")
+
+    val auth_proof = verify_ssh_cipher_live_single_v2_decrypt("src/os/apps/sshd/ssh_cipher_live.spl")
+    failures = failures + _check(_status_is_passed(auth_proof.status), "gcm_single_call_authority")
+
+    val cfg = SshGcmBenchConfig(
+        payload_sizes: [SshGcmPayloadSize(value: 64)],
+        iterations_per_size: SshGcmIterCount(value: 2)
+    )
+    val report = run_ssh_gcm_v2_benchmark(cfg)
+    failures = failures + _check(_status_is_passed(report.status), "gcm_bench_passed")
+
+    print("SFFI_CRYPTO_NATIVE_PROBE: failures=" + str(failures))
+    if failures == 0: 0 else: 1

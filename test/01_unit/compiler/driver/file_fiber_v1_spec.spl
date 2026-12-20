@@ -1,0 +1,286 @@
+"""
+## Purpose and audience
+Purpose: Verify FileFiber v1: one fiber per source file runs async read ->
+one parse -> TLDR publish -> import waits, with no parse-all barrier.
+Audience: compiler-driver and build-runner engineers.
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines.
+## Compatibility and limitations
+Uses a stub SourceReader (the real one is module_artifacts_emit_v1); writes
+small temp source files in the working directory and deletes them.
+Design: doc/05_design/compiler/incremental_build/build_runner_fiber_scheduler_v1.md §2
+"""
+use std.spec
+use compiler.driver.driver_build.file_fiber_v1.{FileFiberEntryV1, CarbonFileFiberOptionsV1, file_fiber_run_v1, file_fiber_begin_v1, file_fiber_begin_carbon_v1, file_fiber_finished_v1, file_fiber_end_v1}
+use compiler.driver.driver_build.parse_fiber_claim_window_v1.{parse_fiber_order_lpt_indices_v1}
+use compiler.driver.cache.source_reader_v1.{SourceReader}
+use compiler.frontend.parser_types.{ParserModule}
+use std.nogc_sync_mut.io_runtime.{file_write_exact, file_delete, file_exists, file_read, getpid}
+use std.common.task_runner.fiber_scheduler.{fiber_lane_caps_carbon_default, fiber_sched_new, fiber_sched_submit, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_all_done, fiber_step_park}
+
+class StubReader:
+    parsed: [text]
+    broken: text
+
+impl SourceReader for StubReader:
+    fn read_src(path: text) -> ParserModule?:
+        nil
+    fn read_tldr(path: text) -> text:
+        if path.ends_with(".missing"): return ""
+        "tldr:" + path
+    fn update_src(path: text) -> bool:
+        true
+    fn update_tldr(path: text) -> text:
+        if path == self.broken: return "parse error in {path}"
+        ""
+
+fn _imports(source: text) -> [text]:
+    var out: [text] = []
+    for line in source.split("\n"):
+        val t = line.trim()
+        if t.starts_with("use "): out = out.push(t.substring(4, t.len()))
+    out
+
+fn _path_of_key(key: text) -> text:
+    "ext/{key}.spl"
+
+fn _src(name: text, body: text) -> text:
+    val p = ".ff_spec_{getpid()}_{name}.spl"
+    file_write_exact(p, body)
+    p
+
+fn _entry(key: text, path: text) -> FileFiberEntryV1:
+    FileFiberEntryV1(module_key: key, path: path, est_bytes: 10, content: "")
+
+describe "FileFiber v1":
+    it "terminates invalid scheduler configuration before starting file work":
+        var run = file_fiber_begin_v1([_entry("invalid", "virtual/invalid.spl")], [], 100)
+        expect(file_fiber_finished_v1(run)).to_be(true)
+        file_fiber_end_v1(run)
+        expect(run.error[0]).to_equal("fiber scheduler failed: no workers")
+        expect(fiber_sched_all_done(run.sched)).to_be(true)
+        expect(run.sched.reserved).to_equal(0)
+
+    it "surfaces scheduler reservation overflow and terminates the host loop":
+        val max_i64 = 9223372036854775807
+        val entries = [
+            FileFiberEntryV1(module_key: "a", path: "virtual/a.spl", est_bytes: max_i64, content: ""),
+            FileFiberEntryV1(module_key: "b", path: "virtual/b.spl", est_bytes: max_i64, content: "")]
+        var run = file_fiber_begin_v1(entries, [0], max_i64)
+
+        var s = fiber_sched_new([0], max_i64)
+        s = fiber_sched_submit(s, max_i64)
+        s = fiber_sched_submit(s, max_i64)
+        s = fiber_sched_admit(s)
+        val pick = fiber_sched_pick(s, 0)
+        s = fiber_sched_complete(pick.sched, 0, pick.fiber, fiber_step_park(9))
+        run.sched = s
+
+        expect(run.sched.error).to_equal("reservation total exceeds i64")
+        expect(run.reactor.in_flight).to_equal(0)
+        expect(run.parse_requests.len()).to_equal(0)
+        expect(run.async_idx.len()).to_equal(0)
+        expect(run.async_done.len()).to_equal(0)
+        expect(run.table.fill_queue.len()).to_equal(0)
+        expect(file_fiber_finished_v1(run)).to_be(true)
+
+        # If a host fill is still queued, keep the carrier state alive so the
+        # host can consume it before terminal cleanup.
+        run.table.fill_queue = ["pending"]
+        expect(file_fiber_finished_v1(run)).to_be(false)
+        file_fiber_end_v1(run)
+        expect(run.sched.reserved).to_equal(max_i64)
+        run.table.fill_queue = []
+        expect(file_fiber_finished_v1(run)).to_be(true)
+
+        run.advance(_imports)
+        file_fiber_end_v1(run)
+        expect(run.error[0]).to_equal("fiber scheduler failed: reservation total exceeds i64")
+        expect(run.error[1]).to_equal("fiber scheduler failed: reservation total exceeds i64")
+        expect(run.sched.reserved).to_equal(0)
+        expect(run.sched.pending.len()).to_equal(0)
+        expect(fiber_sched_all_done(run.sched)).to_be(true)
+
+    it "does not force overflow while a queued fill can wake a parked fiber":
+        val max_i64 = 9223372036854775807
+        val entries = [
+            FileFiberEntryV1(module_key: "a", path: "virtual/a.spl", est_bytes: max_i64, content: ""),
+            FileFiberEntryV1(module_key: "b", path: "virtual/b.spl", est_bytes: max_i64, content: "")]
+        var run = file_fiber_begin_v1(entries, [0], max_i64)
+
+        var s = fiber_sched_new([0], max_i64)
+        s = fiber_sched_submit(s, max_i64)
+        s = fiber_sched_submit(s, max_i64)
+        s = fiber_sched_admit(s)
+        s.external_inflight = 1
+        val pick = fiber_sched_pick(s, 0)
+        s = fiber_sched_complete(pick.sched, 0, pick.fiber, fiber_step_park(9))
+        run.sched = s
+        run.table.fill_queue = ["a"]
+
+        run.advance(_imports)
+        expect(run.sched.error).to_equal("")
+        expect(run.sched.reserved).to_equal(max_i64)
+        expect(run.sched.pending).to_equal([1])
+        # Drain the synthetic host work, then let the overflow terminate the run.
+        val _fills = run.take_fill_requests()
+        run.advance(_imports)
+        file_fiber_end_v1(run)
+        expect(fiber_sched_all_done(run.sched)).to_be(true)
+
+    it "runs a file whose import is produced by another fiber of the run":
+        val a = _src("a", "use b\nfn a(): 1\n")
+        val b = _src("b", "fn b(): 2\n")
+        val r = StubReader(parsed: [], broken: "")
+        val run = file_fiber_run_v1([_entry("a", a), _entry("b", b)], r, _imports, _path_of_key, [0, 0], 1000)
+        expect(run.error[0]).to_equal("")
+        expect(run.error[1]).to_equal("")
+        expect(run.done_order.len()).to_equal(2)
+        expect(run.table.is_loaded("a")).to_be(true)
+        expect(run.table.is_loaded("b")).to_be(true)
+        expect(run.source[0].starts_with("use b")).to_be(true)
+        file_delete(a)
+        file_delete(b)
+
+    it "import cycles do not deadlock (TLDR published before waiting)":
+        val a = _src("ca", "use cb\n")
+        val b = _src("cb", "use ca\n")
+        val run = file_fiber_run_v1([_entry("ca", a), _entry("cb", b)], StubReader(parsed: [], broken: ""), _imports, _path_of_key, [0], 1000)
+        expect(run.error[0]).to_equal("")
+        expect(run.error[1]).to_equal("")
+        expect(run.done_order.len()).to_equal(2)
+        file_delete(a)
+        file_delete(b)
+
+    it "fills an import from outside the run through the reader chain":
+        val a = _src("x", "use std_thing\n")
+        val run = file_fiber_run_v1([_entry("x", a)], StubReader(parsed: [], broken: ""), _imports, _path_of_key, [0], 1000)
+        expect(run.error[0]).to_equal("")
+        expect(run.fills).to_equal(1)
+        expect(run.table.is_loaded("std_thing")).to_be(true)
+        file_delete(a)
+
+    it "a failed parse fails the file and its importers, never hangs":
+        val a = _src("fa", "use fb\n")
+        val b = _src("fb", "fn broken(\n")
+        val run = file_fiber_run_v1([_entry("fa", a), _entry("fb", b)], StubReader(parsed: [], broken: b), _imports, _path_of_key, [0, 0], 1000)
+        expect(run.error[1].starts_with("parse error")).to_be(true)
+        expect(run.error[0].starts_with("import fb failed")).to_be(true)
+        file_delete(a)
+        file_delete(b)
+
+    it "a missing source file is an error, not a hang":
+        val run = file_fiber_run_v1([_entry("m", ".ff_spec_{getpid()}_nope.spl")], StubReader(parsed: [], broken: ""), _imports, _path_of_key, [0], 1000)
+        expect(run.error[0].starts_with("open failed")).to_be(true)
+
+    it "completes many files under a tight memory budget across two sockets":
+        var entries: [FileFiberEntryV1] = []
+        var paths: [text] = []
+        for i in 0..12:
+            val body = if i > 0: "use m{i - 1}\n" else: "fn root(): 0\n"
+            val p = _src("m{i}", body)
+            paths = paths.push(p)
+            entries = entries.push(_entry("m{i}", p))
+        val run = file_fiber_run_v1(entries, StubReader(parsed: [], broken: ""), _imports, _path_of_key, [0, 0, 1, 1], 30)
+        var errors = 0
+        for e in run.error:
+            if e != "": errors = errors + 1
+        expect(errors).to_equal(0)
+        expect(run.done_order.len()).to_equal(12)
+        expect(run.sched.reserved).to_equal(0)
+        for p in paths: file_delete(p)
+
+    it "skips the read for pre-read content and lets the host own the one parse":
+        val entries = [FileFiberEntryV1(module_key: "p", path: "virtual/p.spl", est_bytes: 5, content: "use q\n"),
+            FileFiberEntryV1(module_key: "q", path: "virtual/q.spl", est_bytes: 5, content: "fn q(): 0\n")]
+        var run = file_fiber_begin_v1(entries, [0], 100)
+        var parses = 0
+        while not file_fiber_finished_v1(run):
+            run.advance(_imports)
+            for i in run.take_parse_requests():
+                parses = parses + 1
+                run.parse_done(i, "host-tldr:" + run.entries[i].module_key, "")
+        file_fiber_end_v1(run)
+        expect(parses).to_equal(2)
+        expect(run.error[0]).to_equal("")
+        expect(run.error[1]).to_equal("")
+        expect(run.done_order.len()).to_equal(2)
+        expect(run.table.is_loaded("q")).to_be(true)
+
+    it "a host parse error fails the file and its importer":
+        val entries = [FileFiberEntryV1(module_key: "u", path: "virtual/u.spl", est_bytes: 5, content: "use v\n"),
+            FileFiberEntryV1(module_key: "v", path: "virtual/v.spl", est_bytes: 5, content: "broken(\n")]
+        var run = file_fiber_begin_v1(entries, [0], 100)
+        while not file_fiber_finished_v1(run):
+            run.advance(_imports)
+            for i in run.take_parse_requests():
+                if run.entries[i].module_key == "v":
+                    run.parse_done(i, "", "syntax error in v")
+                else:
+                    run.parse_done(i, "tldr-u", "")
+        file_fiber_end_v1(run)
+        expect(run.error[1]).to_equal("syntax error in v")
+        expect(run.error[0].starts_with("import v failed")).to_be(true)
+
+    it "per-file result arrays are distinct (tldr write never sets error)":
+        var run = file_fiber_begin_v1([FileFiberEntryV1(module_key: "a", path: "a.spl", est_bytes: 64, content: "x")], [0], 1048576)
+        run.tldr[0] = "tldr:a"
+        run.op[0] = 7
+        expect(run.error[0]).to_equal("")
+        expect(run.fd[0]).to_equal(0)
+
+    it "runs Carbon multi-stage pipeline (cache check, net fetch, parse, deps, lower)":
+        val entries = [
+            FileFiberEntryV1(module_key: "cached_mod", path: "virtual/cached.spl", est_bytes: 64, content: ""),
+            FileFiberEntryV1(module_key: "remote_mod", path: "virtual/remote.spl", est_bytes: 64, content: ""),
+            FileFiberEntryV1(module_key: "local_mod", path: "virtual/local.spl", est_bytes: 128, content: "use cached_mod\nuse remote_mod\n")]
+        val opts = CarbonFileFiberOptionsV1(
+            enable_cache_check: true,
+            enable_net_fetch: true,
+            enable_lower: true,
+            sort_lpt: true,
+            lane_caps: fiber_lane_caps_carbon_default(1))
+        var run = file_fiber_begin_carbon_v1(entries, [0], 1048576, opts)
+        var cache_probes = 0
+        var net_probes = 0
+        var parses = 0
+        var lowers = 0
+        while not file_fiber_finished_v1(run):
+            run.advance(_imports)
+            for i in run.take_cache_check_requests():
+                cache_probes = cache_probes + 1
+                if run.entries[i].module_key == "cached_mod":
+                    run.cache_check_done(i, true, "cached-tldr:cached_mod", "")
+                else:
+                    run.cache_check_done(i, false, "", "")
+            for i in run.take_net_fetch_requests():
+                net_probes = net_probes + 1
+                if run.entries[i].module_key == "remote_mod":
+                    run.net_fetch_done(i, true, "remote-tldr:remote_mod", "")
+                else:
+                    run.net_fetch_done(i, false, "", "")
+            for i in run.take_parse_requests():
+                parses = parses + 1
+                run.parse_done(i, "parsed-tldr:" + run.entries[i].module_key, "")
+            for i in run.take_lower_requests():
+                lowers = lowers + 1
+                run.lower_done(i, "")
+        file_fiber_end_v1(run)
+        expect(cache_probes).to_equal(3)
+        expect(net_probes).to_equal(2)
+        expect(parses).to_equal(1)
+        expect(lowers).to_equal(3)
+        expect(run.cache_hits).to_equal(1)
+        expect(run.net_hits).to_equal(1)
+        expect(run.done_order.len()).to_equal(3)
+        expect(run.error[0]).to_equal("")
+        expect(run.error[1]).to_equal("")
+        expect(run.error[2]).to_equal("")
+        val receipt = run.carbon_receipt_sdn()
+        expect(receipt).to_contain("cache_hits: 1")
+        expect(receipt).to_contain("net_hits: 1")
+
+    it "orders claimed indices in Carbon LPT order (heaviest file first)":
+        val weights = [10, 800, 40, 800, 120]
+        val ordered = parse_fiber_order_lpt_indices_v1([0, 1, 2, 3, 4], weights)
+        expect(ordered).to_equal([1, 3, 4, 2, 0])

@@ -1,0 +1,233 @@
+# Caret Web Backend-For-Frontend (BFF) & Gateway Session (Phase 3, RFC 10017)
+#
+# Implements:
+#   - Same-origin BFF login transaction with state, nonce, and S256 PKCE
+#   - Host-only Secure; HttpOnly; SameSite=Strict opaque session cookies
+#   - Short-lived callback transaction cookie distinct from established Strict session
+#   - CSRF token enforcement on all state-changing commands
+#   - WebSocket upgrade Origin + session validation + per-command authorization
+#   - Server-side OAuth token ownership (browser never holds access/refresh tokens)
+#   - Multi-tab logout revocation
+
+use std.common.contracts.security.authority_v1.{
+    AuthorizationDenialV1,
+    ExecutionPermitV1,
+    PrincipalId,
+    SessionId,
+    AuditDurabilityObligation
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.security.sso.pkce_v1.{
+    PkcePairV1,
+    create_pkce_pair,
+    verify_pkce_s256
+}
+use std.nogc_sync_mut.security.workload.admission_v1.{
+    GatewayCallerProofV1,
+    WorkloadExecutionIntentV1,
+    admit_workload_execution
+}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+pub struct BffLoginTransactionV1:
+    tx_cookie: text
+    state: text
+    nonce: text
+    pkce: PkcePairV1
+    redirect_uri: text
+    expires_at_sec: i64
+    consumed: bool
+
+pub struct BffSessionV1:
+    session_cookie: text
+    principal_id: text
+    csrf_token: text
+    access_token_server_only: text
+    refresh_token_server_only: text
+    session_generation: i64
+    expires_at_sec: i64
+    revoked: bool
+
+pub struct BffCookiePolicyV1:
+    cookie_header: text
+    http_only: bool
+    secure: bool
+    same_site: text
+
+pub class WebBffServiceV1:
+    origin: text
+    client_id: text
+    registered_redirect_uri: text
+    next_seq: i64
+    transactions: Dict<text, BffLoginTransactionV1>
+    sessions: Dict<text, BffSessionV1>
+    ws_connections: Dict<text, text>
+
+    pub static fn new(origin: text, client_id: text, redirect_uri: text) -> WebBffServiceV1:
+        WebBffServiceV1(
+            origin: origin,
+            client_id: client_id,
+            registered_redirect_uri: redirect_uri,
+            next_seq: 1,
+            transactions: {},
+            sessions: {},
+            ws_connections: {}
+        )
+
+    pub me begin_login(code_verifier: text, now_sec: i64) -> Result<(BffLoginTransactionV1, BffCookiePolicyV1), text>:
+        val pkce = create_pkce_pair(code_verifier)?
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+        val tx_cookie = sha256_text("bff-tx|{seq}|{now_sec}")
+        val state = sha256_text("state|{seq}|{now_sec}")
+        val nonce = sha256_text("nonce|{seq}|{now_sec}")
+        val tx = BffLoginTransactionV1(
+            tx_cookie: tx_cookie,
+            state: state,
+            nonce: nonce,
+            pkce: pkce,
+            redirect_uri: self.registered_redirect_uri,
+            expires_at_sec: now_sec + 300,
+            consumed: false
+        )
+        self.transactions[tx_cookie] = tx
+        val cookie = BffCookiePolicyV1(
+            cookie_header: "__Host-caret_tx={tx_cookie}; Path=/auth/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=300",
+            http_only: true,
+            secure: true,
+            same_site: "Lax"
+        )
+        Ok((tx, cookie))
+
+    pub me complete_callback(
+        tx_cookie: text,
+        state: text,
+        callback_uri: text,
+        verified_principal: text,
+        server_access_token: text,
+        server_refresh_token: text,
+        now_sec: i64,
+        session_ttl_sec: i64
+    ) -> Result<(BffSessionV1, BffCookiePolicyV1), text>:
+        if not self.transactions.contains_key(tx_cookie):
+            return Err("unknown BFF login transaction")
+        var tx = self.transactions[tx_cookie]
+        if tx.consumed:
+            return Err("BFF callback replay rejected")
+        if now_sec >= tx.expires_at_sec:
+            return Err("BFF login transaction expired")
+        if state != tx.state:
+            return Err("OAuth state mismatch")
+        if callback_uri != self.registered_redirect_uri:
+            return Err("registered callback URI mismatch")
+        verify_pkce_s256(tx.pkce.code_verifier, tx.pkce.code_challenge, tx.pkce.method)?
+        if verified_principal == "":
+            return Err("verified principal required")
+
+        tx.consumed = true
+        self.transactions[tx_cookie] = tx
+
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+        val sess_cookie = sha256_text("bff-sess|{seq}|{verified_principal}|{now_sec}")
+        val csrf = sha256_text("bff-csrf|{seq}|{sess_cookie}")
+        val sess = BffSessionV1(
+            session_cookie: sess_cookie,
+            principal_id: verified_principal,
+            csrf_token: csrf,
+            access_token_server_only: server_access_token,
+            refresh_token_server_only: server_refresh_token,
+            session_generation: 1,
+            expires_at_sec: now_sec + session_ttl_sec,
+            revoked: false
+        )
+        self.sessions[sess_cookie] = sess
+        val cookie = BffCookiePolicyV1(
+            cookie_header: "__Host-caret_sid={sess_cookie}; Path=/; HttpOnly; Secure; SameSite=Strict",
+            http_only: true,
+            secure: true,
+            same_site: "Strict"
+        )
+        Ok((sess, cookie))
+
+    pub fn validate_state_changing_request(
+        session_cookie: text,
+        origin_header: text,
+        csrf_header: text,
+        now_sec: i64
+    ) -> Result<BffSessionV1, text>:
+        if origin_header != self.origin:
+            return Err("origin '{origin_header}' rejected; expected '{self.origin}'")
+        if not self.sessions.contains_key(session_cookie):
+            return Err("invalid or missing BFF session cookie")
+        val sess = self.sessions[session_cookie]
+        if sess.revoked or now_sec >= sess.expires_at_sec:
+            return Err("BFF session expired or revoked")
+        if csrf_header == "" or csrf_header != sess.csrf_token:
+            return Err("CSRF token validation failed")
+        Ok(sess)
+
+    # Browser-supplied X-User-Id / X-Principal headers are NEVER trusted;
+    # gateway mints verified delegation from the opaque server-side BFF session.
+    pub fn dispatch_authorized_command(
+        session_cookie: text,
+        origin_header: text,
+        csrf_header: text,
+        mut auth_store: AuthorityStoreV1,
+        intent: WorkloadExecutionIntentV1,
+        expected_host_audience: text,
+        allowed_operations: [text],
+        now_sec: i64
+    ) -> Result<ExecutionPermitV1, text>:
+        val sess = self.validate_state_changing_request(session_cookie, origin_header, csrf_header, now_sec)?
+        val delegation_sig = sha256_text("bff-delegation|{self.client_id}|{sess.principal_id}|{sess.session_cookie}|{sess.session_generation}")
+        val caller = GatewayCallerProofV1.VerifiedBffDelegation(
+            bff_id: self.client_id,
+            user_principal: sess.principal_id,
+            delegation_sig: delegation_sig,
+            session_id: sess.session_cookie,
+            session_gen: sess.session_generation
+        )
+        match admit_workload_execution(auth_store, caller, intent, expected_host_audience, "", allowed_operations, now_sec * 1000):
+            Ok(permit): Ok(permit)
+            Err(denial): Err("{denial.code}: {denial.reason}")
+
+    pub me open_websocket(
+        ws_id: text,
+        session_cookie: text,
+        origin_header: text,
+        now_sec: i64
+    ) -> Result<(), text>:
+        if origin_header != self.origin:
+            return Err("WebSocket origin '{origin_header}' rejected")
+        if not self.sessions.contains_key(session_cookie):
+            return Err("WebSocket session unauthorized")
+        val sess = self.sessions[session_cookie]
+        if sess.revoked or now_sec >= sess.expires_at_sec:
+            return Err("WebSocket session expired or revoked")
+        self.ws_connections[ws_id] = session_cookie
+        Ok(())
+
+    pub fn authorize_websocket_command(ws_id: text, now_sec: i64) -> Result<BffSessionV1, text>:
+        if not self.ws_connections.contains_key(ws_id):
+            return Err("WebSocket connection not open")
+        val sid = self.ws_connections[ws_id]
+        if not self.sessions.contains_key(sid):
+            return Err("WebSocket session missing")
+        val sess = self.sessions[sid]
+        if sess.revoked or now_sec >= sess.expires_at_sec:
+            return Err("WebSocket session revoked or expired")
+        Ok(sess)
+
+    # Multi-tab logout: revokes session cookie and closes all bound WebSockets.
+    pub me logout(session_cookie: text):
+        if self.sessions.contains_key(session_cookie):
+            var sess = self.sessions[session_cookie]
+            sess.revoked = true
+            sess.session_generation = sess.session_generation + 1
+            self.sessions[session_cookie] = sess
+        var kept_ws: Dict<text, text> = {}
+        for wid in self.ws_connections.keys():
+            if self.ws_connections[wid] != session_cookie:
+                kept_ws[wid] = self.ws_connections[wid]
+        self.ws_connections = kept_ws

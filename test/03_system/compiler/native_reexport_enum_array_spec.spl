@@ -1,0 +1,39 @@
+"""Native MIR regression for a payload enum re-exported into a global array.
+
+The Windows RC68 producer at 56ad7d154571 reports a record layout failure for
+provider.Value with this three-module input. Its frozen bootstrap input at
+8dd47263f9d already guards the array-return layout lookup for enum owners.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{cwd, dir_create_all, dir_remove_all, env_get_or, host_os, process_run}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
+
+describe "native indexing of a re-exported enum in a global array":
+    it "preserves the provider's integer payload through push, index and match":
+        step("Compile the provider, re-export and consumer in one native entry closure")
+        val fixture = "test/fixtures/compiler/reexport_enum_array"
+        val compiler = env_get_or("SIMPLE_TEST_BINARY", self_exe_path() ?? "")
+        expect(compiler.len()).to_be_greater_than(0)
+        val output = secure_temp_dir(cwd(), "enum-array-spec-").unwrap()
+        val cache = output + "/cache"
+        val binary = output + (if host_os() == "windows": "/enum-array.exe" else: "/enum-array")
+        val cache_created = dir_create_all(cache)
+        var build_code: i64 = -1
+        var run_code: i64 = -1
+        if cache_created:
+            val (_, _, compiled) = process_run(compiler, ["native-build", "--source", fixture,
+                "--entry", fixture + "/main.spl", "--entry-closure", "--threads", "1",
+                "--cache-dir", cache, "-o", binary])
+            build_code = compiled
+            if compiled == 0:
+                step("Read element zero and return its matched integer payload")
+                val (_, _, executed) = process_run(binary, [])
+                run_code = executed
+        val removed = dir_remove_all(output)
+        expect(cache_created).to_equal(true)
+        expect(build_code).to_equal(0)
+        expect(run_code).to_equal(23)
+        expect(removed).to_equal(true)

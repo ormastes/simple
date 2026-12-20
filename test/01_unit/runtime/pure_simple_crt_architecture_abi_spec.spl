@@ -1,0 +1,92 @@
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+val ELF_ARRAY_GETTERS = [
+    "__spl_init_array_start_address_v1",
+    "__spl_init_array_end_address_v1",
+    "__spl_fini_array_start_address_v1",
+    "__spl_fini_array_end_address_v1"
+]
+
+describe "pure-Simple CRT architecture ABI and linker lifecycle":
+    it "requires every baremetal linker-bound getter and a zero-argument entry":
+        val bare = file_read("src/runtime/startup/baremetal/crt_baremetal.spl")
+        expect(bare).to_contain("pub fn __spl_start_bare():")
+        expect(bare).to_contain("__spl_zero_bss(__spl_bss_start_address_v1(), __spl_bss_end_address_v1())")
+        expect(bare).to_contain("__spl_start_with_arrays(0, 0, 0,")
+        val getters = ["__spl_bss_start_address_v1", "__spl_bss_end_address_v1"] + ELF_ARRAY_GETTERS
+        for arch in ["arm32", "arm64", "riscv32", "riscv64", "x86", "x86_64"]:
+            val source = file_read("src/runtime/startup/baremetal/{arch}/start.spl")
+            for getter in getters:
+                expect(source).to_contain("fn {getter}() -> i64:")
+                expect(bare).to_contain("extern fn {getter}() -> i64")
+            if arch == "x86":
+                expect(source).to_contain("xor %edx, %edx")
+            elif arch == "arm32":
+                expect(source).to_contain("mov r1, #0")
+            elif arch == "riscv32":
+                expect(source).to_contain("li a1, 0")
+
+    it "passes real Linux and FreeBSD array bounds in constructor/destructor order":
+        val common = file_read("src/runtime/startup/common/crt_common.spl")
+        expect(common).to_contain("@when(os=\"linux\" or os=\"freebsd\"):")
+        for path in [
+            "src/runtime/startup/linux/x86/start.spl",
+            "src/runtime/startup/linux/x86_64/start.spl",
+            "src/runtime/startup/linux/arm64/start.spl",
+            "src/runtime/startup/linux/riscv64/start.spl",
+            "src/runtime/startup/freebsd/x86/start.spl",
+            "src/runtime/startup/freebsd/x86_64/start.spl"
+        ]:
+            val source = file_read(path)
+            for getter in ELF_ARRAY_GETTERS:
+                expect(source).to_contain("fn {getter}() -> i64:")
+                expect(common).to_contain("extern fn {getter}() -> i64")
+            if path.contains("/x86/"):
+                expect(source).to_contain("xor %edx, %edx")
+        expect(common).to_contain("_spl_hosted_init_array_start(), _spl_hosted_init_array_end()")
+        expect(common).to_contain("_spl_hosted_fini_array_start(), _spl_hosted_fini_array_end()")
+        val lifecycle_start = common.index_of("pub fn __spl_start_after_thread_init")
+        expect(lifecycle_start).to_be_greater_than(-1)
+        val lifecycle = common.substring(lifecycle_start, common.len())
+        val init = lifecycle.index_of("spl_crt_run_array_v1(init_start, init_end, false)")
+        val args = lifecycle.index_of("_spl_crt_init_args(argc, argv)")
+        val main = lifecycle.index_of("_spl_crt_main(argc, argv)")
+        val fini = lifecycle.index_of("spl_crt_run_array_v1(fini_start, fini_end, true)")
+        val exit = lifecycle.index_of("__spl_exit(status)")
+        expect(init).to_be_greater_than(-1)
+        expect(args).to_be_greater_than(init)
+        expect(main).to_be_greater_than(args)
+        expect(fini).to_be_greater_than(main)
+        expect(exit).to_be_greater_than(fini)
+        expect(file_read("src/runtime/startup/macos/arm64/start.spl").contains("__init_array")).to_equal(false)
+        expect(file_read("src/runtime/startup/macos/x86_64/start.spl").contains("__init_array")).to_equal(false)
+
+    it "uses the 32-bit x86 C boundary once before i64 raw processing":
+        val common = file_read("src/runtime/startup/common/crt_common.spl")
+        val process = file_read("src/runtime/simple_core/core_process.spl")
+        expect(common).to_contain("extern fn spl_init_args(argc: i32, argv: u32)")
+        expect(common).to_contain("extern fn main(argc: i32, argv: u32) -> i32")
+        expect(common).to_contain("pub fn __spl_start(argc: i32, argv: u32, envp: u32):")
+        expect(common).to_contain("val raw_argc = argc as i64")
+        expect(common).to_contain("val raw_argv = argv as i64")
+        expect(common).to_contain("val raw_envp = envp as i64")
+        expect(process).to_contain("pub fn spl_init_args(argc: i32, argv: u32):")
+        expect(process).to_contain("rt_set_args(argc as i64, argv as i64)")
+
+    it "loads argv pointers with target width and retains unrelated i64 loads":
+        val process = file_read("src/runtime/simple_core/core_process.spl")
+        expect(process).to_contain("fn _sffi_core_process_load_argv_ptr(argv: i64, index: i64) -> i64:")
+        expect(process).to_contain("argv + (index * 4), byte")
+        expect(process).to_contain("_sffi_core_process_load_i64(argv, index * 8)")
+        expect(process.split("_sffi_core_process_load_argv_ptr(_rt_cli_argv,").len()).to_equal(4)
+        expect(process.contains("_sffi_core_process_load_i64(_rt_cli_argv")).to_equal(false)
+        expect(process).to_contain("_sffi_core_process_load_i64(tv, 0)")
+
+    it "keeps the three-argument Win32 entry and pointer-width null terminator":
+        val common = file_read("src/runtime/startup/common/crt_common.spl")
+        val windows = file_read("src/runtime/startup/windows/crt_windows.spl")
+        expect(common).to_contain("pub fn __spl_start(argc: i32, argv: u32, envp: u32):")
+        expect(windows).to_contain("fn _spl_win_pointer_bytes() -> i64:\n    4")
+        expect(windows).to_contain("argv + (index * pointer_bytes)")
+        expect(windows).to_contain("_spl_win_store_pointer(argv + (argc * pointer_bytes), 0)")

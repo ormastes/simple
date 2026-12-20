@@ -1,0 +1,571 @@
+#!/bin/sh
+# Repo Hygiene Regression Gate
+# Scans for policy violations that indicate clutter or drift.
+# Exit 0 = clean, exit 1 = violations found, exit 2 = incomplete inventory.
+set -eu
+
+sha256_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{print $1}'
+    else
+        echo "ERROR — SHA-256 tool unavailable (need sha256sum or shasum)" >&2
+        return 1
+    fi
+}
+
+sha256_symlink_target() {
+    symlink_target=$(readlink "$1") || {
+        echo "ERROR — cannot read symlink target: $1" >&2
+        return 1
+    }
+    printf '%s' "$symlink_target" | sha256_stdin
+}
+
+scan_error() { echo "ERROR — nothing was checked ($*)"; exit 2; }
+
+scan_forbidden_extension_files() (
+    listing=$(mktemp) || return 2
+    trap 'rm -f "$listing"' EXIT
+    {
+        find . \( -type f -o -type l \) -name '*.py' \
+            -not -path './.git/*' \
+            -not -path './.jj/*' \
+            -not -path '*/vendor/*' \
+            -not -path '*/node_modules/*' \
+            -not -path '*/__pycache__/*' \
+            -not -path '*/build/*' || return 2
+        # Sanctioned bootstrap scripts (.claude/rules/bootstrap.md, "Sanctioned bootstrap
+        # shell scripts"): the resume-stage* scripts and lib/stage3-native-build-worker.sh
+        # are exec'd by bootstrap-from-scratch.sh, are POSIX sh, and are named by ~150
+        # files, so they are exempt rather than renamed.
+        find . \( -type f -o -type l \) \( -name '*.bash' -o -name '*.sh' \) \
+            -not -path './.git/*' \
+            -not -path './.jj/*' \
+            -not -path '*/vendor/*' \
+            -not -path '*/node_modules/*' \
+            -not -path '*/build/*' \
+            -not -path './scripts/bootstrap/bootstrap.sh' \
+            -not -path './scripts/bootstrap/bootstrap-from-scratch.sh' \
+            -not -path './scripts/bootstrap/bootstrap-seed.sh' \
+            -not -path './scripts/bootstrap/bootstrap-verify.sh' \
+            -not -path './scripts/bootstrap/build-phase3-phase4.sh' \
+            -not -path './scripts/bootstrap/resume-stage2-from-cache.sh' \
+            -not -path './scripts/bootstrap/resume-stage3-from-admitted.sh' \
+            -not -path './scripts/bootstrap/resume-stage4-from-admitted.sh' \
+            -not -path './scripts/bootstrap/lib/stage3-native-build-worker.sh' || return 2
+    } >"$listing"
+    LC_ALL=C sort -u "$listing" || return 2
+)
+
+# Regular files are hashed in ONE batched sha256 invocation (xargs), not one
+# subshell+hash+awk spawn per file: on hosts with slow process start (Windows
+# Git Bash, 2026-11-30) the per-file loop did not finish 170 files within a
+# 600 s budget, while one batched sha256sum over the same 170 took 3.6 s. Output is normalised to `file:<hex>  <path>`
+# (GNU sha256sum on Windows marks binary mode with `*`), and the batch is
+# fail-closed: every requested path must come back as exactly one valid row.
+sha256_files_batch() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        tr '\n' '\0' < "$1" | xargs -0 sha256sum --
+    elif command -v shasum >/dev/null 2>&1; then
+        tr '\n' '\0' < "$1" | xargs -0 shasum -a 256 --
+    else
+        echo "ERROR — SHA-256 tool unavailable (need sha256sum or shasum)" >&2
+        return 1
+    fi
+}
+
+fingerprint_forbidden_extension_files() {
+    fp_dir=$(mktemp -d) || return 1
+    : > "$fp_dir/regular"
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        if [ -L "$file" ]; then
+            fingerprint=$(sha256_symlink_target "$file") || { rm -rf "$fp_dir"; return 1; }
+            printf 'symlink:%s  %s\n' "$fingerprint" "$file"
+        elif [ -f "$file" ]; then
+            printf '%s\n' "$file" >> "$fp_dir/regular"
+        else
+            echo "ERROR: forbidden-extension path changed type during scan: $file" >&2
+            rm -rf "$fp_dir"
+            return 1
+        fi
+    done
+    if [ -s "$fp_dir/regular" ]; then
+        sha256_files_batch "$fp_dir/regular" > "$fp_dir/raw" || {
+            echo "ERROR: batched SHA-256 failed over forbidden-extension files" >&2
+            rm -rf "$fp_dir"
+            return 1
+        }
+        sed -n 's/^\([0-9a-f]\{64\}\) [ *]\(.*\)$/file:\1  \2/p' "$fp_dir/raw" > "$fp_dir/rows"
+        sed 's/^file:[0-9a-f]*  //' "$fp_dir/rows" | LC_ALL=C sort > "$fp_dir/got"
+        LC_ALL=C sort "$fp_dir/regular" > "$fp_dir/want"
+        if ! cmp -s "$fp_dir/got" "$fp_dir/want"; then
+            echo "ERROR: batched SHA-256 rows do not match the requested forbidden-extension paths" >&2
+            rm -rf "$fp_dir"
+            return 1
+        fi
+        cat "$fp_dir/rows"
+    fi
+    rm -rf "$fp_dir"
+}
+
+classify_forbidden_extension_debt() {
+    current_file="$1"
+    baseline_file="$2"
+    new_file="$3"
+    stale_file="$4"
+    known_file="$5"
+    comm -23 "$current_file" "$baseline_file" > "$new_file"
+    comm -13 "$current_file" "$baseline_file" > "$stale_file"
+    comm -12 "$current_file" "$baseline_file" > "$known_file"
+}
+
+selftest_symlink() {
+    _sl_target="$1"
+    _sl_link="$2"
+    rm -f "$_sl_link" 2>/dev/null || :
+    if (
+        case "${MSYS:-}" in
+            *winsymlinks:nativestrict*) ;;
+            *) MSYS="${MSYS:+${MSYS} }winsymlinks:nativestrict"; export MSYS ;;
+        esac
+        ln -s "$_sl_target" "$_sl_link" 2>/dev/null
+    ) && [ -L "$_sl_link" ]; then
+        return 0
+    fi
+    rm -f "$_sl_link" 2>/dev/null || :
+    return 1
+}
+
+selftest_assert_equal() {
+    description="$1"
+    expected="$2"
+    actual="$3"
+    if [ "$expected" != "$actual" ]; then
+        echo "SELFTEST FAILED: $description (expected '$expected', got '$actual')"
+        SELFTEST_FAILURES=$((SELFTEST_FAILURES + 1))
+    fi
+}
+
+selftest() {
+    fixture_dir=$(mktemp -d) || return 1
+    mkdir -p "$fixture_dir/scripts/bootstrap" "$fixture_dir/vendor/pkg" "$fixture_dir/build/out"
+    printf 'print("known")\n' > "$fixture_dir/known.py"
+    printf 'probe\n' > "$fixture_dir/.symlink_probe_target"
+    if selftest_symlink ".symlink_probe_target" "$fixture_dir/.symlink_probe_link"; then
+        SYMLINK_SUPPORTED=1
+    else
+        SYMLINK_SUPPORTED=0
+    fi
+    rm -f "$fixture_dir/.symlink_probe_target" "$fixture_dir/.symlink_probe_link"
+
+    if [ "$SYMLINK_SUPPORTED" -eq 1 ]; then
+        selftest_symlink known.py "$fixture_dir/linked.py" || {
+            rm -rf "$fixture_dir"
+            echo "ERROR — nothing was checked (selftest symlink fixture failed)"
+            return 1
+        }
+    fi
+    printf '#!/bin/sh\n' > "$fixture_dir/new.sh"
+    printf '#!/bin/sh\n' > "$fixture_dir/allowed.shs"
+    printf '#!/bin/sh\n' > "$fixture_dir/scripts/bootstrap/bootstrap-seed.sh"
+    printf '#!/bin/sh\n' > "$fixture_dir/scripts/bootstrap/build-phase3-phase4.sh"
+    printf 'ignored\n' > "$fixture_dir/vendor/pkg/ignored.py"
+    printf 'ignored\n' > "$fixture_dir/build/out/ignored.py"
+
+    (cd "$fixture_dir" && scan_forbidden_extension_files) > "$fixture_dir/files"
+    SELFTEST_FAILURES=0
+    if [ "$SYMLINK_SUPPORTED" -eq 1 ]; then
+        selftest_assert_equal "scanner finds exactly forbidden fixture paths" \
+            "./known.py ./linked.py ./new.sh" \
+            "$(tr '\n' ' ' < "$fixture_dir/files" | sed 's/ $//')"
+        printf './known.py\n./linked.py\n' | (cd "$fixture_dir" && fingerprint_forbidden_extension_files) \
+            | LC_ALL=C sort > "$fixture_dir/baseline"
+        expected_known_count=2
+    else
+        selftest_assert_equal "scanner finds exactly forbidden fixture paths" \
+            "./known.py ./new.sh" \
+            "$(tr '\n' ' ' < "$fixture_dir/files" | sed 's/ $//')"
+        printf './known.py\n' | (cd "$fixture_dir" && fingerprint_forbidden_extension_files) \
+            | LC_ALL=C sort > "$fixture_dir/baseline"
+        expected_known_count=1
+    fi
+
+    (cd "$fixture_dir" && fingerprint_forbidden_extension_files < "$fixture_dir/files") \
+        | LC_ALL=C sort > "$fixture_dir/current"
+    classify_forbidden_extension_debt "$fixture_dir/current" "$fixture_dir/baseline" \
+        "$fixture_dir/new" "$fixture_dir/stale" "$fixture_dir/known"
+    selftest_assert_equal "exact type/path/hash is known debt" "$expected_known_count" "$(wc -l < "$fixture_dir/known" | tr -d ' ')"
+    # The batched hash must emit the canonical baseline row shape (no
+    # sha256sum binary-mode `*` marker), or every baseline row goes stale.
+    selftest_assert_equal "batched regular-file row has canonical shape" 1 \
+        "$(grep -Ec '^file:[0-9a-f]{64}  \./known\.py$' "$fixture_dir/known")"
+    if [ "$SYMLINK_SUPPORTED" -eq 1 ]; then
+        selftest_assert_equal "symlink target has an explicit fingerprint type" symlink \
+            "$(sed -n '/linked\.py$/s/:.*//p' "$fixture_dir/known")"
+    else
+        linked_hash=$(printf 'known.py' | sha256_stdin)
+        printf 'symlink:%s  ./linked.py\n' "$linked_hash" > "$fixture_dir/symlink_synth"
+        selftest_assert_equal "symlink target has an explicit fingerprint type" symlink \
+            "$(sed -n '/linked\.py$/s/:.*//p' "$fixture_dir/symlink_synth")"
+    fi
+    selftest_assert_equal "new forbidden path is rejected" "./new.sh" \
+        "$(sed -n 's/^[^ ]*  //p' "$fixture_dir/new")"
+    selftest_assert_equal "unchanged baseline has no stale rows" 0 \
+        "$(wc -l < "$fixture_dir/stale" | tr -d ' ')"
+
+    printf 'print("modified")\n' > "$fixture_dir/known.py"
+    if [ "$SYMLINK_SUPPORTED" -eq 1 ]; then
+        printf './known.py\n./linked.py\n' | (cd "$fixture_dir" && fingerprint_forbidden_extension_files) \
+            | LC_ALL=C sort > "$fixture_dir/modified"
+    else
+        printf './known.py\n' | (cd "$fixture_dir" && fingerprint_forbidden_extension_files) \
+            | LC_ALL=C sort > "$fixture_dir/modified"
+    fi
+    classify_forbidden_extension_debt "$fixture_dir/modified" "$fixture_dir/baseline" \
+        "$fixture_dir/modified_new" "$fixture_dir/modified_stale" "$fixture_dir/modified_known"
+    selftest_assert_equal "modified forbidden content is new debt" 1 \
+        "$(wc -l < "$fixture_dir/modified_new" | tr -d ' ')"
+    selftest_assert_equal "old content hash becomes stale" 1 \
+        "$(wc -l < "$fixture_dir/modified_stale" | tr -d ' ')"
+
+    # A reviewed fingerprint refresh admits only those exact bytes; a later
+    # edit must still produce both new debt and a stale baseline row.
+    classify_forbidden_extension_debt "$fixture_dir/modified" "$fixture_dir/modified" \
+        "$fixture_dir/refreshed_new" "$fixture_dir/refreshed_stale" "$fixture_dir/refreshed_known"
+    selftest_assert_equal "refreshed exact fingerprints have no new debt" 0 \
+        "$(wc -l < "$fixture_dir/refreshed_new" | tr -d ' ')"
+    selftest_assert_equal "refreshed exact fingerprints have no stale debt" 0 \
+        "$(wc -l < "$fixture_dir/refreshed_stale" | tr -d ' ')"
+    selftest_assert_equal "refreshed exact fingerprints retain known paths" "$expected_known_count" \
+        "$(wc -l < "$fixture_dir/refreshed_known" | tr -d ' ')"
+    printf 'print("modified again")\n' > "$fixture_dir/known.py"
+    if [ "$SYMLINK_SUPPORTED" -eq 1 ]; then
+        printf './known.py\n./linked.py\n' | (cd "$fixture_dir" && fingerprint_forbidden_extension_files) \
+            | LC_ALL=C sort > "$fixture_dir/modified_again"
+    else
+        printf './known.py\n' | (cd "$fixture_dir" && fingerprint_forbidden_extension_files) \
+            | LC_ALL=C sort > "$fixture_dir/modified_again"
+    fi
+    classify_forbidden_extension_debt "$fixture_dir/modified_again" "$fixture_dir/modified" \
+        "$fixture_dir/again_new" "$fixture_dir/again_stale" "$fixture_dir/again_known"
+    selftest_assert_equal "edit after fingerprint refresh is new debt" 1 \
+        "$(wc -l < "$fixture_dir/again_new" | tr -d ' ')"
+    selftest_assert_equal "edit after fingerprint refresh leaves stale debt" 1 \
+        "$(wc -l < "$fixture_dir/again_stale" | tr -d ' ')"
+
+    if [ "$SYMLINK_SUPPORTED" -eq 1 ]; then
+        grep '  \./linked\.py$' "$fixture_dir/baseline" > "$fixture_dir/symlink_baseline"
+        selftest_symlink new.sh "$fixture_dir/linked.py" || {
+            rm -rf "$fixture_dir"
+            echo "ERROR — nothing was checked (selftest symlink retarget failed)"
+            return 1
+        }
+        printf './linked.py\n' | (cd "$fixture_dir" && fingerprint_forbidden_extension_files) \
+            | LC_ALL=C sort > "$fixture_dir/retargeted"
+    else
+        cp "$fixture_dir/symlink_synth" "$fixture_dir/symlink_baseline"
+        retargeted_hash=$(printf 'new.sh' | sha256_stdin)
+        printf 'symlink:%s  ./linked.py\n' "$retargeted_hash" > "$fixture_dir/retargeted"
+    fi
+    classify_forbidden_extension_debt "$fixture_dir/retargeted" "$fixture_dir/symlink_baseline" \
+        "$fixture_dir/retargeted_new" "$fixture_dir/retargeted_stale" "$fixture_dir/retargeted_known"
+    selftest_assert_equal "retargeted forbidden symlink is new debt" 1 \
+        "$(wc -l < "$fixture_dir/retargeted_new" | tr -d ' ')"
+    selftest_assert_equal "old symlink-target fingerprint becomes stale" 1 \
+        "$(wc -l < "$fixture_dir/retargeted_stale" | tr -d ' ')"
+
+    grep '  \./known\.py$' "$fixture_dir/baseline" > "$fixture_dir/regular_baseline"
+    printf 'print("known")\n' > "$fixture_dir/renamed.py"
+    printf './renamed.py\n' | (cd "$fixture_dir" && fingerprint_forbidden_extension_files) \
+        | LC_ALL=C sort > "$fixture_dir/substitution"
+    classify_forbidden_extension_debt "$fixture_dir/substitution" "$fixture_dir/regular_baseline" \
+        "$fixture_dir/substitution_new" "$fixture_dir/substitution_stale" "$fixture_dir/substitution_known"
+    selftest_assert_equal "same-hash path substitution is new debt" "./renamed.py" \
+        "$(sed -n 's/^[^ ]*  //p' "$fixture_dir/substitution_new")"
+    selftest_assert_equal "same-hash path substitution leaves stale debt" "./known.py" \
+        "$(sed -n 's/^[^ ]*  //p' "$fixture_dir/substitution_stale")"
+
+    if [ "$SYMLINK_SUPPORTED" -eq 1 ]; then
+        printf 'print("known")\n' > "$fixture_dir/source"
+        rm "$fixture_dir/known.py"
+        selftest_symlink source "$fixture_dir/known.py" || {
+            rm -rf "$fixture_dir"
+            echo "ERROR — nothing was checked (selftest symlink substitution failed)"
+            return 1
+        }
+        printf './known.py\n' | (cd "$fixture_dir" && fingerprint_forbidden_extension_files) \
+            | LC_ALL=C sort > "$fixture_dir/type_changed"
+    else
+        known_reg_hash=$(sed -n 's/^file:\([0-9a-f]*\)  \./known\.py$/\1/p' "$fixture_dir/regular_baseline")
+        printf 'symlink:%s  ./known.py\n' "$known_reg_hash" > "$fixture_dir/type_changed"
+    fi
+    classify_forbidden_extension_debt "$fixture_dir/type_changed" "$fixture_dir/regular_baseline" \
+        "$fixture_dir/type_new" "$fixture_dir/type_stale" "$fixture_dir/type_known"
+    selftest_assert_equal "regular-file to symlink substitution is new debt" 1 \
+        "$(wc -l < "$fixture_dir/type_new" | tr -d ' ')"
+    selftest_assert_equal "regular-file fingerprint becomes stale after symlink substitution" 1 \
+        "$(wc -l < "$fixture_dir/type_stale" | tr -d ' ')"
+
+    rm -rf "$fixture_dir"
+    if [ "$SELFTEST_FAILURES" -ne 0 ]; then
+        echo "FAIL — check-repo-hygiene selftest failed ($SELFTEST_FAILURES assertion(s))"
+        return 1
+    fi
+    if [ "$SYMLINK_SUPPORTED" -eq 1 ]; then
+        echo "PASS — check-repo-hygiene selftest 19/19 fixtures correct (symlinks=native)"
+    else
+        echo "PASS — check-repo-hygiene selftest 19/19 fixtures correct (symlinks=fallback)"
+    fi
+    return 0
+}
+
+ROOT_DIR=""
+SELFTEST_ONLY=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --selftest|--selftest-only)
+            SELFTEST_ONLY=1
+            shift
+            ;;
+        --root)
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "ERROR — nothing was checked (missing --root argument)"
+                exit 2
+            fi
+            ROOT_DIR="$2"
+            shift 2
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2
+            ;;
+    esac
+done
+
+if [ "$SELFTEST_ONLY" -eq 1 ]; then
+    selftest || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+    exit 0
+fi
+
+if [ -z "$ROOT_DIR" ]; then
+    ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+fi
+cd "$ROOT_DIR" || scan_error "cannot enter root directory: $ROOT_DIR"
+
+VIOLATIONS=0
+WARNINGS=0
+
+log_violation() {
+    VIOLATIONS=$((VIOLATIONS + 1))
+    echo "VIOLATION: $1"
+}
+
+log_warning() {
+    WARNINGS=$((WARNINGS + 1))
+    echo "WARNING: $1"
+}
+
+# --- Check 1: Forbidden file types across entire repo ---
+# The tree has historical .py/.sh debt. Freeze it by exact object type, path,
+# and content/link-target hash: count-only baselines allow an old offender to be
+# replaced by a new one while the total stays flat. New paths, renamed copies,
+# retargeted symlinks, type changes, and modified bytes must all fail.
+FORBIDDEN_BASELINE="scripts/check/repo_hygiene_forbidden_extensions_baseline.txt"
+FORBIDDEN_TMP=$(mktemp -d)
+trap 'rm -rf "$FORBIDDEN_TMP"' 0 1 2 3 15
+
+scan_forbidden_extension_files > "$FORBIDDEN_TMP/files" ||
+    scan_error 'extension inventory failed'
+fingerprint_forbidden_extension_files < "$FORBIDDEN_TMP/files" >"$FORBIDDEN_TMP/fingerprints" ||
+    scan_error 'extension fingerprinting failed'
+LC_ALL=C sort "$FORBIDDEN_TMP/fingerprints" > "$FORBIDDEN_TMP/current"
+
+if [ ! -f "$FORBIDDEN_BASELINE" ]; then
+    log_violation "missing exact path/hash baseline: $FORBIDDEN_BASELINE"
+    : > "$FORBIDDEN_TMP/baseline"
+else
+    sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$FORBIDDEN_BASELINE" \
+        > "$FORBIDDEN_TMP/baseline_raw"
+    INVALID_BASELINE=$(grep -Ev '^(file|symlink):[0-9a-f]{64}  \./[^[:cntrl:]]+$' \
+        "$FORBIDDEN_TMP/baseline_raw" || true)
+    if [ -n "$INVALID_BASELINE" ]; then
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            log_violation "invalid forbidden-extension baseline row: $entry"
+        done <<EOF
+$INVALID_BASELINE
+EOF
+    fi
+    LC_ALL=C sort "$FORBIDDEN_TMP/baseline_raw" > "$FORBIDDEN_TMP/baseline"
+    DUPLICATE_BASELINE=$(uniq -d "$FORBIDDEN_TMP/baseline" || true)
+    if [ -n "$DUPLICATE_BASELINE" ]; then
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            log_violation "duplicate forbidden-extension baseline row: $entry"
+        done <<EOF
+$DUPLICATE_BASELINE
+EOF
+    fi
+fi
+
+classify_forbidden_extension_debt \
+    "$FORBIDDEN_TMP/current" "$FORBIDDEN_TMP/baseline" \
+    "$FORBIDDEN_TMP/new" "$FORBIDDEN_TMP/stale" "$FORBIDDEN_TMP/known"
+
+KNOWN_FORBIDDEN_COUNT=$(wc -l < "$FORBIDDEN_TMP/known" | tr -d ' ')
+if [ "$KNOWN_FORBIDDEN_COUNT" -gt 0 ]; then
+    log_warning "$KNOWN_FORBIDDEN_COUNT pre-existing forbidden-extension file(s) match the exact type/path/hash baseline"
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        echo "BASELINED DEBT: ${entry#*  } (fingerprint ${entry%%  *})"
+    done < "$FORBIDDEN_TMP/known"
+fi
+
+while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    log_violation "new or modified forbidden-extension file: ${entry#*  } (fingerprint ${entry%%  *})"
+done < "$FORBIDDEN_TMP/new"
+
+while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    log_violation "stale forbidden-extension baseline row: ${entry#*  } (remove it after debt cleanup; fingerprint ${entry%%  *})"
+done < "$FORBIDDEN_TMP/stale"
+
+# --- Check 2: Stale .smf placeholders (179 bytes = empty stub) ---
+find src/ -name '*.smf' -size 179c -print >"$FORBIDDEN_TMP/stale_smf" || scan_error 'SMF inventory failed'
+if [ -s "$FORBIDDEN_TMP/stale_smf" ]; then
+    STALE_SMF_COUNT=$(wc -l <"$FORBIDDEN_TMP/stale_smf")
+    log_warning "$STALE_SMF_COUNT stale 179-byte .smf placeholder(s) found"
+fi
+
+# --- Check 3: Report clutter is advisory when a reference timestamp exists ---
+if [ -f doc/09_report/.gitkeep ]; then
+    find doc/09_report/ -name '*.md' -newer doc/09_report/.gitkeep -print >"$FORBIDDEN_TMP/reports" ||
+        scan_error 'report inventory failed'
+    if [ -s "$FORBIDDEN_TMP/reports" ]; then
+        log_warning "reports newer than .gitkeep: $(wc -l <"$FORBIDDEN_TMP/reports")"
+    fi
+fi
+
+# --- Check 4: Naming convention in src/lib — dirs should be snake_case ---
+find src/lib/ -mindepth 2 -maxdepth 2 -type d -print >"$FORBIDDEN_TMP/dirs" ||
+    scan_error 'library inventory failed'
+# Package IDs are project names from the generator, not source modules.
+# Require a declared ID, the matching generated project, and no other files.
+manifests=src/lib/unit_manifests
+unit_map=/dev/null
+: >"$FORBIDDEN_TMP/entries"
+if [ -d "$manifests" ]; then
+    unit_map=scripts/check/lib_unit_graph/unit_map.txt
+    find "$manifests" -mindepth 1 -maxdepth 2 -print >"$FORBIDDEN_TMP/entries" ||
+        scan_error 'library package inventory failed'
+    find "$manifests" -mindepth 1 -maxdepth 2 \( -type l -o ! \( -type d -o -type f \) \) -print >"$FORBIDDEN_TMP/special" ||
+        scan_error 'library package type check failed'
+    [ ! -s "$FORBIDDEN_TMP/special" ] || scan_error 'unexpected library package entry type'
+fi
+awk -v base="$manifests/" '
+    FILENAME == ARGV[1] {
+        if ($1 == "order" && $2 != "simple-std") declared[base $2] = $2
+        next
+    }
+    FILENAME == ARGV[2] {
+        if (index($0, base) == 1) dirs[$0] = 1
+        else if ($0 ~ "[/][^/]*[A-Z-][^/]*$") print "non-snake_case dir in src/lib/: " $0
+        next
+    }
+    {
+        if ($0 in dirs) next
+        dir = $0
+        sub("[/][^/]*$", "", dir)
+        if (!(dir in dirs) || $0 != dir "/simple.sdn") {
+            print "unexpected library unit entry: " $0
+            next
+        }
+        projects = names = matched = in_project = 0
+        while ((rc = (getline line < $0)) > 0) {
+            if (line ~ /^[^[:space:]#]/) in_project = (line == "project:")
+            if (line == "project:") projects++
+            if (line ~ /^  name:/) names++
+            if (in_project && line == "  name: std-" declared[dir]) matched++
+        }
+        close($0)
+        if (rc < 0) exit 2
+        if (projects == 1 && names == 1 && matched == 1) valid[dir] = 1
+    }
+    END {
+        for (d in dirs) {
+            if (!declared[d]) print "undeclared library unit: " d
+            else if (!valid[d]) print "invalid library unit manifest: " d
+        }
+    }
+' "$unit_map" "$FORBIDDEN_TMP/dirs" "$FORBIDDEN_TMP/entries" >"$FORBIDDEN_TMP/bad_dirs" ||
+    scan_error 'library name validation failed'
+while IFS= read -r message; do
+    log_violation "$message"
+done <"$FORBIDDEN_TMP/bad_dirs"
+
+# --- Check 5: Credentials / secrets leak guard ---
+find . -maxdepth 3 \
+    \( -name '.env' -o -name 'credentials.json' -o -name '*.pem' -o -name '*.key' \) \
+    -not -path './.git/*' -not -path './vendor/*' -print >"$FORBIDDEN_TMP/secrets" ||
+    scan_error 'credential inventory failed'
+while IFS= read -r f; do
+    log_violation "potential secret/credential file: $f"
+done <"$FORBIDDEN_TMP/secrets"
+
+# --- Check 6: Count nonempty Simple files and TODO lines in the same batches ---
+find src/ -type f -name '*.spl' -exec awk '
+    FNR == 1 { files++ }
+    /TODO|FIXME/ { todos++ }
+    END { print files + 0, todos + 0 }
+' {} + >"$FORBIDDEN_TMP/counts" || scan_error 'Simple source scan failed'
+awk '{ files += $1; todos += $2 } END { print files + 0, todos + 0 }' \
+    "$FORBIDDEN_TMP/counts" >"$FORBIDDEN_TMP/totals" || scan_error 'cannot count sources'
+read -r SOURCE_FILES TODO_COUNT <"$FORBIDDEN_TMP/totals" || scan_error 'missing source counts'
+[ "$SOURCE_FILES" -gt 0 ] || scan_error 'empty Simple source inventory'
+
+# --- Check 7: Live KMS workflow must remain manual and credential-gated ---
+if ! sh scripts/check/check-live-kms-security-workflow.shs; then
+    log_violation "live KMS workflow invariant check failed"
+fi
+
+# --- Check 8: Workspace root write guard for newly added files ---
+if ! sh scripts/check-workspace-root-guard.shs audit --staged; then
+    log_violation "workspace root write guard staged audit failed"
+fi
+
+# --- Check 9: LLM-style numbered artifact guard for newly added/renamed files ---
+if ! sh scripts/audit/numbered-artifact-guard.shs --working; then
+    log_violation "numbered artifact working-copy audit failed"
+fi
+if ! sh scripts/audit/numbered-artifact-guard.shs --staged; then
+    log_violation "numbered artifact staged audit failed"
+fi
+
+NUMBERED_BASE_REF="${NUMBERED_ARTIFACT_BASE_REF:-}"
+if [ -z "$NUMBERED_BASE_REF" ] && git rev-parse --verify origin/main >/dev/null 2>&1; then
+    NUMBERED_BASE_REF="$(git merge-base HEAD origin/main 2>/dev/null || true)"
+fi
+if [ -n "$NUMBERED_BASE_REF" ]; then
+    if ! sh scripts/audit/numbered-artifact-guard.shs --changed-from "$NUMBERED_BASE_REF"; then
+        log_violation "numbered artifact changed-path audit failed"
+    fi
+fi
+
+# --- Summary ---
+echo ""
+echo "=== Repo Hygiene Gate ==="
+echo "Violations: $VIOLATIONS"
+echo "Warnings:   $WARNINGS"
+echo "TODOs/FIXMEs in src/: $TODO_COUNT"
+
+if [ "$VIOLATIONS" -gt 0 ]; then
+    echo "FAIL — $VIOLATIONS violation(s) found"
+    exit 1
+fi
+
+echo "PASS — repository is clean, files=$SOURCE_FILES checked"
+exit 0

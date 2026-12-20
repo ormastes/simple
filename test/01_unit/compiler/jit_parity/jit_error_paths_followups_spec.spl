@@ -1,0 +1,149 @@
+# Prevention spec for jit_error_paths_followups_2026-12-03.
+#
+# Covers the follow-up items that previously had only Rust integration tests:
+#   - item 2/9: `for x in xs` iterates the entry snapshot when xs is shrunk
+#   - item 3:   runtime-index tuple reads out of range fail with exit 1
+#   - item 8:   array patterns on non-array heap values fall through
+#   - item 13:  nested untyped lambda call decodes its result once (8, not 64)
+#   - item 14:  untyped f64 lambda accumulator adds floats (15.0 / 7.5)
+# Each snippet runs on both the interpreter and strict Cranelift JIT.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_exists}
+
+fn _jit_runner_bin() -> text:
+    for env_name in ["SIMPLE_BINARY", "SIMPLE_PARITY_BIN"]:
+        val v = shell("printenv {env_name} 2>/dev/null || true").stdout.trim()
+        if v != "" and file_exists(v):
+            return v
+    for rel in ["bin/local/simple", "bin/simple", "src/compiler_rust/target/bootstrap/simple"]:
+        if file_exists(rel):
+            return rel
+    shell("command -v simple 2>/dev/null || true").stdout.trim()
+
+fn _run_snippet(runner: text, body: text, mode: text) -> (i64, text):
+    val strict = if mode == "jit": "SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1 " else: ""
+    val cmd = (
+        "d=$(mktemp -d) && cat > $d/case.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
+        "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=" + mode + " " + strict + "'" + runner + "' run $d/case.spl 2>&1; rc=$?; rm -rf $d; exit $rc"
+    )
+    val res = shell(cmd)
+    (res.exit_code, (res.stdout + res.stderr).replace("\r\n", "\n"))
+
+describe "seed JIT error-path follow-ups match interpreter":
+    it "rejects positive and negative out-of-range runtime tuple indexes with exit 1":
+        val runner = _jit_runner_bin()
+        expect(runner != "").to_equal(true)
+
+        val cases: [(text, text, text)] = [
+            ("oob_tuple_pos", "fn main():\n    val t = (1, 2, 3)\n    val k = 7\n    print \"start\"\n    print t[k]\n    print \"after\"", "tuple index out of bounds: index is 7 but length is 3"),
+            ("oob_tuple_neg", "fn main():\n    val t = (1, 2, 3)\n    val k = 0 - 5\n    print \"start\"\n    print t[k]\n    print \"after\"", "tuple index out of bounds: index is -5 but length is 3")
+        ]
+        for row in cases:
+            val (name, body, expected_msg) = row
+            val (interp_rc, interp_out) = _run_snippet(runner, body, "interpret")
+            val (jit_rc, jit_out) = _run_snippet(runner, body, "jit")
+            expect(interp_rc).to_equal(1)
+            expect(jit_rc).to_equal(1)
+            expect(interp_out).to_contain("start")
+            expect(jit_out).to_contain("start")
+            expect(interp_out.contains("after")).to_equal(false)
+            expect(jit_out.contains("after")).to_equal(false)
+            expect(interp_out).to_contain(expected_msg)
+            expect(jit_out).to_contain(expected_msg)
+
+    it "iterates the entry snapshot when the loop body or a closure shrinks the array":
+        val runner = _jit_runner_bin()
+        val direct = r"""fn main():
+    var xs = [1, 2, 3, 4, 5, 6]
+    var s = 0
+    for x in xs:
+        s = s + x
+        xs.pop()
+    print "SUM:{s}"
+"""
+        val (direct_interp_rc, direct_interp_out) = _run_snippet(runner, direct, "interpret")
+        val (direct_jit_rc, direct_jit_out) = _run_snippet(runner, direct, "jit")
+        expect(direct_interp_rc).to_equal(0)
+        expect(direct_jit_rc).to_equal(0)
+        expect(direct_interp_out).to_contain("SUM:21")
+        expect(direct_jit_out).to_contain("SUM:21")
+
+        val captured = r"""var xs = [1, 2, 3, 4, 5, 6]
+fn main():
+    val f = \: xs.pop()
+    var s = 0
+    for x in xs:
+        s = s + x
+        f()
+    print "CSUM:{s}"
+"""
+        val (cap_interp_rc, cap_interp_out) = _run_snippet(runner, captured, "interpret")
+        val (cap_jit_rc, cap_jit_out) = _run_snippet(runner, captured, "jit")
+        expect(cap_interp_rc).to_equal(0)
+        expect(cap_jit_rc).to_equal(0)
+        expect(cap_interp_out).to_contain("CSUM:21")
+        expect(cap_jit_out).to_contain("CSUM:21")
+
+    it "falls through array patterns on non-array heap values":
+        val runner = _jit_runner_bin()
+        val body = r"""fn kind(v) -> text:
+    match v:
+        case [x]: "arr1"
+        case [x, y]: "arr2"
+        case _: "other"
+fn main():
+    val a = kind("ab")
+    val b = kind((1, 2))
+    val c = kind(Some(1))
+    val d = kind([7])
+    val e = kind([7, 8])
+    print "PAT:{a}|{b}|{c}|{d}|{e}"
+"""
+        val (interp_rc, interp_out) = _run_snippet(runner, body, "interpret")
+        val (jit_rc, jit_out) = _run_snippet(runner, body, "jit")
+        expect(interp_rc).to_equal(0)
+        expect(jit_rc).to_equal(0)
+        expect(interp_out).to_contain("PAT:other|other|other|arr1|arr2")
+        expect(jit_out).to_contain("PAT:other|other|other|arr1|arr2")
+
+    it "decodes nested untyped lambda results once and adds f64 accumulators":
+        val runner = _jit_runner_bin()
+        val nested = r"""fn main():
+    val xs = [1, 2, 3, 4]
+    val outer = \k:
+        val inner = \j:
+            var s = 0
+            for x in xs:
+                s = s + j
+            s
+        inner(k)
+    val r = outer(2)
+    print "NESTED:{r}"
+"""
+        val (nested_interp_rc, nested_interp_out) = _run_snippet(runner, nested, "interpret")
+        val (nested_jit_rc, nested_jit_out) = _run_snippet(runner, nested, "jit")
+        expect(nested_interp_rc).to_equal(0)
+        expect(nested_jit_rc).to_equal(0)
+        expect(nested_interp_out).to_contain("NESTED:8")
+        expect(nested_jit_out).to_contain("NESTED:8")
+
+        val acc = r"""fn mix():
+    val fs = [1.5, 2.5, 3.5]
+    val f = \k:
+        var s = 0.0
+        for v in fs:
+            s = s + v * k
+        s
+    val r = fs.reduce(0.0, \acc, x: acc + x)
+    val a = f(2.0)
+    print "F64:{a}:{r}"
+fn main():
+    mix()
+"""
+        val (acc_interp_rc, acc_interp_out) = _run_snippet(runner, acc, "interpret")
+        val (acc_jit_rc, acc_jit_out) = _run_snippet(runner, acc, "jit")
+        expect(acc_interp_rc).to_equal(0)
+        expect(acc_jit_rc).to_equal(0)
+        expect(acc_interp_out).to_contain("F64:15.0:7.5")
+        expect(acc_jit_out).to_contain("F64:15.0:7.5")

@@ -1,0 +1,124 @@
+# Purpose and audience: Windows Blink/DirectWrite SFNT line metric selection unit spec.
+# @req REQ-SSPEC-UNIT
+# @tag: unit, lib, encoding, sfnt, win_line_metrics
+
+use std.spec.*
+use std.spec.step
+use std.common.encoding.sfnt_kern.{sfnt_blob_line_metric_units, sfnt_blob_win_line_metric_units}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+
+extern fn rt_file_exists(path: text) -> bool
+
+val TAG_HEAD: i64 = 0x68656164
+val TAG_HHEA: i64 = 0x68686561
+val TAG_OS2: i64 = 0x4F532F32
+
+fn _zero_bytes(count: i64) -> [u8]:
+    var bytes: [u8] = []
+    var index: i64 = 0
+    while index < count:
+        bytes.push(0 as u8)
+        index = index + 1
+    bytes
+
+fn _set_u16_be(bytes: [u8], offset: i64, value: i64) -> [u8]:
+    var result = bytes
+    result[offset] = ((value / 256) % 256) as u8
+    result[offset + 1] = (value % 256) as u8
+    result
+
+fn _set_i16_be(bytes: [u8], offset: i64, value: i64) -> [u8]:
+    val encoded = if value < 0: 65536 + value else: value
+    _set_u16_be(bytes, offset, encoded)
+
+fn _set_u32_be(bytes: [u8], offset: i64, value: i64) -> [u8]:
+    var result = bytes
+    result[offset] = ((value / 16777216) % 256) as u8
+    result[offset + 1] = ((value / 65536) % 256) as u8
+    result[offset + 2] = ((value / 256) % 256) as u8
+    result[offset + 3] = (value % 256) as u8
+    result
+
+fn _sfnt(entries: [(i64, [u8])]) -> [u8]:
+    val directory_size = 12 + entries.len() * 16
+    var total_size = directory_size
+    for entry in entries:
+        total_size = ((total_size + 3) / 4) * 4 + entry.1.len()
+    var bytes = _zero_bytes(total_size)
+    bytes = _set_u32_be(bytes, 0, 65536)
+    bytes = _set_u16_be(bytes, 4, entries.len())
+    var data_offset = directory_size
+    var index: i64 = 0
+    while index < entries.len():
+        val entry = entries[index]
+        val record = 12 + index * 16
+        data_offset = ((data_offset + 3) / 4) * 4
+        bytes = _set_u32_be(bytes, record, entry.0)
+        bytes = _set_u32_be(bytes, record + 8, data_offset)
+        bytes = _set_u32_be(bytes, record + 12, entry.1.len())
+        var byte_index: i64 = 0
+        while byte_index < entry.1.len():
+            bytes[data_offset + byte_index] = entry.1[byte_index]
+            byte_index = byte_index + 1
+        data_offset = data_offset + entry.1.len()
+        index = index + 1
+    bytes
+
+fn _build_test_font(os2_len: i64, os2_version: i64, fs_selection: i64, typo_asc: i64, typo_desc: i64, typo_gap: i64, win_asc: i64, win_desc: i64) -> [u8]:
+    var head = _zero_bytes(54)
+    head = _set_u16_be(head, 18, 2048)
+
+    var hhea = _zero_bytes(36)
+    hhea = _set_i16_be(hhea, 4, 1521)
+    hhea = _set_i16_be(hhea, 6, -527)
+    hhea = _set_i16_be(hhea, 8, 0)
+
+    var os2 = _zero_bytes(os2_len)
+    os2 = _set_u16_be(os2, 0, os2_version)
+    os2 = _set_u16_be(os2, 62, fs_selection)
+    os2 = _set_i16_be(os2, 68, typo_asc)
+    os2 = _set_i16_be(os2, 70, typo_desc)
+    os2 = _set_i16_be(os2, 72, typo_gap)
+    if os2_len >= 78:
+        os2 = _set_u16_be(os2, 74, win_asc)
+        os2 = _set_u16_be(os2, 76, win_desc)
+
+    _sfnt([(TAG_OS2, os2), (TAG_HEAD, head), (TAG_HHEA, hhea)])
+
+describe "sfnt Windows line metric units":
+    it "returns usWinAscent/usWinDescent when USE_TYPO_METRICS is 0 while keeping hhea on Linux/macOS":
+        # @req REQ-SSPEC-UNIT
+        step("build synthetic SFNT with OS/2 USE_TYPO_METRICS=0")
+        val blob = _build_test_font(78, 4, 0, 1600, -400, 48, 1884, 514)
+        step("verify sfnt_blob_win_line_metric_units returns [usWinAscent, usWinDescent, 0, upem]")
+        expect(sfnt_blob_win_line_metric_units(blob)).to_equal([1884, 514, 0, 2048])
+        step("verify sfnt_blob_line_metric_units stays unchanged and returns hhea")
+        expect(sfnt_blob_line_metric_units(blob)).to_equal([1521, 527, 0, 2048])
+
+    it "returns sTypoAscender/sTypoDescender/sTypoLineGap when USE_TYPO_METRICS bit 7 is set":
+        # @req REQ-SSPEC-UNIT
+        step("build synthetic SFNT with OS/2 v4 USE_TYPO_METRICS=1 (fsSelection bit 7 = 128)")
+        val blob = _build_test_font(78, 4, 128, 1600, -400, 48, 1884, 514)
+        step("verify sfnt_blob_win_line_metric_units returns OS/2 typo metrics")
+        expect(sfnt_blob_win_line_metric_units(blob)).to_equal([1600, 400, 48, 2048])
+        expect(sfnt_blob_line_metric_units(blob)).to_equal([1600, 400, 48, 2048])
+
+    it "falls back to sfnt_blob_line_metric_units when OS/2 lacks win metrics or usWinAscent is zero":
+        # @req REQ-SSPEC-UNIT
+        step("verify short OS/2 (< 78 bytes) falls back to hhea")
+        val short_os2 = _build_test_font(74, 4, 0, 1600, -400, 48, 1884, 514)
+        expect(sfnt_blob_win_line_metric_units(short_os2)).to_equal([1521, 527, 0, 2048])
+        step("verify usWinAscent == 0 falls back to hhea")
+        val zero_win = _build_test_font(78, 4, 0, 1600, -400, 48, 0, 514)
+        expect(sfnt_blob_win_line_metric_units(zero_win)).to_equal([1521, 527, 0, 2048])
+
+    it "matches Consolas and Times New Roman Windows metrics when installed":
+        # @req REQ-SSPEC-UNIT
+        step("check C:/Windows/Fonts/consola.ttf presence and line metric units")
+        if rt_file_exists("C:/Windows/Fonts/consola.ttf"):
+            val blob = file_read_bytes("C:/Windows/Fonts/consola.ttf")
+            expect(sfnt_blob_win_line_metric_units(blob)).to_equal([1884, 514, 0, 2048])
+        step("check C:/Windows/Fonts/times.ttf preserves DirectWrite hhea lineGap")
+        if rt_file_exists("C:/Windows/Fonts/times.ttf"):
+            val times_blob = file_read_bytes("C:/Windows/Fonts/times.ttf")
+            expect(sfnt_blob_win_line_metric_units(times_blob)).to_equal([1825, 443, 87, 2048])

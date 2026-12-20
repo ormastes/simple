@@ -1,0 +1,171 @@
+"""Bounded affine tile layout descriptors: strides, normalization, digest."""
+
+use std.common.processing.processing_ir.{ProcessingIrValidation}
+
+# Bounds keep every offset computation inside i64 without wrapping.
+val TILE_LAYOUT_MAX_RANK: i64 = 8
+val TILE_LAYOUT_MAX_ELEMENTS: i64 = 16777216
+val TILE_LAYOUT_MAX_SPAN: i64 = 1099511627776
+
+# offset(coord) = offset + sum(coord[i] * strides[i]); shape[0] is outermost.
+struct TileLayout:
+    shape: [i64]
+    strides: [i64]
+    offset: i64
+
+fn tile_layout_strided(shape: [i64], strides: [i64], offset: i64) -> TileLayout:
+    TileLayout(shape: shape, strides: strides, offset: offset)
+
+# An oversized shape yields empty strides, which validation rejects as a rank mismatch.
+fn tile_layout_row_major(shape: [i64]) -> TileLayout:
+    var strides: [i64] = []
+    var acc: i64 = 1
+    var i = shape.len().to_i64() - 1
+    while i >= 0:
+        val extent = shape[i]
+        if extent < 0 or (extent > 0 and acc > TILE_LAYOUT_MAX_ELEMENTS / extent):
+            return TileLayout(shape: shape, strides: [], offset: 0)
+        strides = [acc] + strides
+        if extent > 0:
+            acc = acc * extent
+        i = i - 1
+    TileLayout(shape: shape, strides: strides, offset: 0)
+
+fn tile_layout_col_major(shape: [i64]) -> TileLayout:
+    var strides: [i64] = []
+    var acc: i64 = 1
+    var i: i64 = 0
+    while i < shape.len().to_i64():
+        val extent = shape[i]
+        if extent < 0 or (extent > 0 and acc > TILE_LAYOUT_MAX_ELEMENTS / extent):
+            return TileLayout(shape: shape, strides: [], offset: 0)
+        strides = strides + [acc]
+        if extent > 0:
+            acc = acc * extent
+        i = i + 1
+    TileLayout(shape: shape, strides: strides, offset: 0)
+
+fn tile_layout_validate(layout: TileLayout) -> ProcessingIrValidation:
+    val rank = layout.shape.len().to_i64()
+    if rank > TILE_LAYOUT_MAX_RANK:
+        return ProcessingIrValidation(valid: false, reason: "tile-layout-rank-too-large")
+    if layout.strides.len().to_i64() != rank:
+        return ProcessingIrValidation(valid: false, reason: "tile-layout-rank-mismatch")
+    if layout.offset < 0 or layout.offset > TILE_LAYOUT_MAX_SPAN:
+        return ProcessingIrValidation(valid: false, reason: "tile-layout-invalid-offset")
+    var elements: i64 = 1
+    var span: i64 = layout.offset
+    var empty = false
+    var i: i64 = 0
+    while i < rank:
+        val extent = layout.shape[i]
+        val stride = layout.strides[i]
+        if extent < 0 or stride < 0:
+            return ProcessingIrValidation(valid: false, reason: "tile-layout-negative-extent-or-stride")
+        if extent == 0:
+            empty = true
+        elif elements > TILE_LAYOUT_MAX_ELEMENTS / extent:
+            return ProcessingIrValidation(valid: false, reason: "tile-layout-too-many-elements")
+        else:
+            elements = elements * extent
+        if extent > 1:
+            val steps = extent - 1
+            if stride > TILE_LAYOUT_MAX_SPAN / steps:
+                return ProcessingIrValidation(valid: false, reason: "tile-layout-span-overflow")
+            span = span + steps * stride
+            if span > TILE_LAYOUT_MAX_SPAN:
+                return ProcessingIrValidation(valid: false, reason: "tile-layout-span-overflow")
+        i = i + 1
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+fn tile_layout_has_empty_dim(layout: TileLayout) -> bool:
+    var i: i64 = 0
+    while i < layout.shape.len().to_i64():
+        if layout.shape[i] == 0:
+            return true
+        i = i + 1
+    false
+
+# Drops extent-1 dims, merges adjacent contiguous dims, collapses empty layouts.
+# Callers must validate first; an invalid layout is returned unchanged.
+fn tile_layout_normalize(layout: TileLayout) -> TileLayout:
+    if not tile_layout_validate(layout).valid:
+        return layout
+    if tile_layout_has_empty_dim(layout):
+        return TileLayout(shape: [0], strides: [0], offset: 0)
+    var shape: [i64] = []
+    var strides: [i64] = []
+    var i: i64 = 0
+    while i < layout.shape.len().to_i64():
+        val extent = layout.shape[i]
+        val stride = layout.strides[i]
+        if extent != 1:
+            val last = shape.len().to_i64() - 1
+            if last >= 0 and strides[last] == extent * stride:
+                shape[last] = shape[last] * extent
+                strides[last] = stride
+            else:
+                shape = shape + [extent]
+                strides = strides + [stride]
+        i = i + 1
+    TileLayout(shape: shape, strides: strides, offset: layout.offset)
+
+# Equal layouts (same coordinate-to-offset map) yield the same digest text.
+fn tile_layout_digest(layout: TileLayout) -> text:
+    if not tile_layout_validate(layout).valid:
+        return "invalid"
+    val n = tile_layout_normalize(layout)
+    var out = "tile-layout/v1;o={n.offset};"
+    var i: i64 = 0
+    while i < n.shape.len().to_i64():
+        out = out + "{n.shape[i]}:{n.strides[i]};"
+        i = i + 1
+    out
+
+fn tile_layout_offset_at(layout: TileLayout, coord: [i64]) -> i64:
+    if not tile_layout_validate(layout).valid:
+        return -1
+    val rank = layout.shape.len().to_i64()
+    if coord.len().to_i64() != rank:
+        return -1
+    var total = layout.offset
+    var i: i64 = 0
+    while i < rank:
+        val c = coord[i]
+        if c < 0 or c >= layout.shape[i]:
+            return -1
+        total = total + c * layout.strides[i]
+        i = i + 1
+    total
+
+# Sufficient bounded test: dims sorted by stride must nest without overlap.
+# Broadcast (zero stride, extent > 1) and overlapping strides are rejected.
+fn tile_layout_validate_write_map(layout: TileLayout) -> ProcessingIrValidation:
+    val base = tile_layout_validate(layout)
+    if not base.valid:
+        return base
+    val n = tile_layout_normalize(layout)
+    if tile_layout_has_empty_dim(layout):
+        return ProcessingIrValidation(valid: true, reason: "ok")
+    var remaining = n.shape.len().to_i64()
+    var used: [bool] = []
+    var k: i64 = 0
+    while k < remaining:
+        used = used + [false]
+        k = k + 1
+    var floor: i64 = 1
+    var round: i64 = 0
+    while round < n.shape.len().to_i64():
+        # Pick the smallest unused stride.
+        var best: i64 = -1
+        var j: i64 = 0
+        while j < n.shape.len().to_i64():
+            if not used[j] and (best < 0 or n.strides[j] < n.strides[best]):
+                best = j
+            j = j + 1
+        used[best] = true
+        if n.strides[best] < floor:
+            return ProcessingIrValidation(valid: false, reason: "tile-layout-non-injective-write-map")
+        floor = n.strides[best] * n.shape[best]
+        round = round + 1
+    ProcessingIrValidation(valid: true, reason: "ok")

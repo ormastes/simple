@@ -1,0 +1,48 @@
+# @cover src/compiler/70.backend/backend/interpreter_aop_weave.spl 30%
+"""
+## Purpose and audience
+Tests HIR interpreter AOP parity for `get(...)`, `set(...)`, `attr(...)`,
+`within(...)`, `# @semantic_artifact` exclusion from `execution(...)`, and
+Read/Write/ReadModifyWrite matching on `HirAttrAccessV1`.
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+(REQ-AOP-01..09). Category: Compiler Interpreter AOP.
+"""
+use std.spec.*
+use compiler.backend.interpreter_aop_weave.{
+    InterpAopTargetContext, interp_aop_matches_target,
+    interp_aop_is_semantic_artifact_attr, interp_aop_collect_field_advices
+}
+use compiler.frontend.core.aop.{AopTargetContext, aop_pointcut_matches_target}
+use compiler.hir.hir.{HirAopAdvice}
+use compiler.hir.hir_types.{HirAttrAccessV1, HirAttrAccessKindV1}
+use compiler.common.diagnostics.span.{Span}
+
+describe "Interpreter AOP field selectors & parity (REQ-AOP-01..09)":
+    it "matches compiler/interpreter parity on get, set, attr, within, and semantic_artifact":
+        val mir_ctx = AopTargetContext(fn_name: "eval_node", module_path: "compiler.ast", attributes: ["logged"], access_kind: "read_modify_write", field_target: "BinaryExprView.op", is_semantic_artifact: false)
+        val int_ctx = InterpAopTargetContext(fn_name: "eval_node", module_path: "compiler.ast", attributes: ["logged"], access_kind: "read_modify_write", field_target: "BinaryExprView.op", is_semantic_artifact: false)
+
+        for pred in [
+            "get(BinaryExprView.op)",
+            "set(BinaryExprView.op)",
+            "get(*.op) & attr(logged)",
+            "within(compiler.*) & !attr(skip)",
+            "execution(* eval_node(..))"
+        ]:
+            expect(interp_aop_matches_target(pred, int_ctx)).to_equal(aop_pointcut_matches_target(pred, mir_ctx))
+
+        expect(interp_aop_matches_target("get(BinaryExprView.op) & attr(logged)", int_ctx)).to_equal(true)
+        expect(interp_aop_matches_target("execution(* eval_node(..))", int_ctx)).to_equal(false)
+
+    it "collects field-access advices for HirAttrAccessV1 sites and excludes @semantic_artifact from execution":
+        val site = HirAttrAccessV1(site_id: "m:fn@1#1", kind: HirAttrAccessKindV1.Write, tree: "compiler.ast", class_name: "BinaryExprView", attr: "op", function: "fn", span: Span.empty())
+        val advices = [
+            HirAopAdvice(predicate_text: "set(BinaryExprView.op)", advice_function: "audit_write", form: "before", priority: 10, span: Span.empty()),
+            HirAopAdvice(predicate_text: "get(BinaryExprView.op)", advice_function: "audit_read", form: "before", priority: 10, span: Span.empty())
+        ]
+        val matched = interp_aop_collect_field_advices(advices, "before", site, "compiler.ast", [])
+        expect(matched.len()).to_equal(1)
+        expect(matched[0].advice_function).to_equal("audit_write")
+
+        val sem_ctx = InterpAopTargetContext(fn_name: "get_op", module_path: "compiler.ast", attributes: ["semantic_artifact"], access_kind: "", field_target: "", is_semantic_artifact: interp_aop_is_semantic_artifact_attr(["semantic_artifact"]))
+        expect(interp_aop_matches_target("execution(* *(..))", sem_ctx)).to_equal(false)

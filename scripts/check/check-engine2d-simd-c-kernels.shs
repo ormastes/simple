@@ -1,0 +1,118 @@
+#!/bin/sh
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+# Bit-exactness gate for the engine2d C SIMD row kernels.
+#
+# Every other engine2d gate runs in interpreter mode, which uses a Rust shim
+# rather than the C kernels in src/runtime/runtime_simd_dispatch.c. This is the
+# ONLY check that exercises the C kernels' bit-exactness (fill/copy/blend),
+# including the NEON-vectorized blend path on aarch64.
+#
+# It compiles the private-kernel test with the production dispatch unit in
+# scope, then checks the exported in-place span ABI in a separate executable.
+# Unused runtime functions are discarded at link time.
+#
+# On a host with no C compiler the check skips cleanly (exit 0).
+#
+# Usage:
+#   sh scripts/check/check-engine2d-simd-c-kernels.shs
+#
+# Env knobs:
+#   CC          C compiler override (else clang/cc autodetected)
+#   BUILD_DIR   default: build/check/engine2d-simd-c-kernels
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$ROOT_DIR"
+
+SRC="src/runtime/runtime_simd_dispatch.c"
+TEST="test/09_baselines/engine2d_simd/engine2d_simd_c_test.c"
+SPAN_TEST="test/09_baselines/engine2d_simd/engine2d_simd_span_test.c"
+BUILD_DIR="${BUILD_DIR:-build/check/engine2d-simd-c-kernels}"
+BIN="$BUILD_DIR/engine2d_simd_c_test"
+SPAN_OBJ="$BUILD_DIR/runtime_simd_dispatch_span.o"
+SPAN_TEST_OBJ="$BUILD_DIR/engine2d_simd_span_test.o"
+SPAN_BIN="$BUILD_DIR/engine2d_simd_span_test"
+EXTRA_CFLAGS="${ENGINE2D_SIMD_C_KERNELS_CFLAGS:-}"
+RUNNER="${ENGINE2D_SIMD_C_KERNELS_RUNNER:-}"
+# `-DSIMPLE_RUNTIME_DISABLE_AVX2` in EXTRA_CFLAGS verifies the compiled
+# baseline-only backend; `SIMPLE_RUNTIME_FORCE_NO_AVX2` only disables runtime
+# selection and leaves AVX2 code compiled.
+
+fail() {
+    echo "engine2d-simd-c-kernels: fail"
+    exit 1
+}
+
+if [ ! -f "$SRC" ]; then
+    echo "ERROR: source not found: $SRC" >&2
+    fail
+fi
+if [ ! -f "$TEST" ]; then
+    echo "ERROR: test not found: $TEST" >&2
+    fail
+fi
+if [ ! -f "$SPAN_TEST" ]; then
+    echo "ERROR: source not found: $SPAN_TEST" >&2
+    fail
+fi
+
+# Locate a C compiler; skip cleanly if none.
+CC_BIN=""
+if [ -n "${CC:-}" ] && command -v "${CC%% *}" >/dev/null 2>&1; then
+    CC_BIN="$CC"
+elif command -v clang >/dev/null 2>&1; then
+    CC_BIN="clang"
+fi
+
+if [ -z "$CC_BIN" ]; then
+    echo "SKIP: no C compiler (clang/cc) found on this host"
+    echo "engine2d-simd-c-kernels: skip"
+    exit 0
+fi
+
+mkdir -p "$BUILD_DIR"
+
+CFLAGS="-O2 -Isrc/runtime -Wall -ffunction-sections -fdata-sections $EXTRA_CFLAGS"
+
+# On Apple aarch64, force arm64 so the NEON (#if __aarch64__) path compiles.
+case "$(host_os 2>/dev/null)" in
+    macos)
+        if [ "$(host_arch 2>/dev/null)" = "aarch64" ]; then
+            CFLAGS="$CFLAGS -arch arm64"
+        fi
+        ;;
+esac
+
+GC_SECTIONS="-Wl,--gc-sections"
+if [ "$(host_os 2>/dev/null)" = "macos" ]; then
+    GC_SECTIONS="-Wl,-dead_strip"
+fi
+
+echo "Compiling $TEST with $CC_BIN $CFLAGS"
+if ! $CC_BIN $CFLAGS $GC_SECTIONS "$TEST" -o "$BIN"; then
+    echo "ERROR: compilation failed" >&2
+    fail
+fi
+
+echo "Running $BIN"
+# shellcheck disable=SC2086
+if ! $RUNNER "$BIN"; then
+    fail
+fi
+
+echo "Compiling in-place span ABI test"
+$CC_BIN $CFLAGS -c "$SRC" -o "$SPAN_OBJ"
+$CC_BIN $CFLAGS -c "$SPAN_TEST" -o "$SPAN_TEST_OBJ"
+$CC_BIN $CFLAGS $GC_SECTIONS "$SPAN_OBJ" "$SPAN_TEST_OBJ" -o "$SPAN_BIN"
+if $RUNNER "$SPAN_BIN"; then
+    sh scripts/check/check-engine2d-row-scheduling.shs
+    echo "engine2d-simd-c-kernels: pass"
+    exit 0
+else
+    span_status=$?
+    echo "ERROR: in-place span ABI test exited with status $span_status" >&2
+fi
+
+fail

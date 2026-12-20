@@ -1,0 +1,286 @@
+#!/bin/sh
+# check-scan-guard-vacuity.shs
+#
+# SIMILAR-PROBLEM DETECTION gate for the defect class found in
+# scripts/check/check-expect-footgun.shs on 2026-08-17:
+#
+#   A "scan" guard counts HITS but never counts the INPUTS it scanned, so a run
+#   that examined ZERO files produces byte-identical output to a run that
+#   examined the whole tree and found nothing -- and exits 0. Absence of
+#   evidence is reported as evidence of absence. Every pre-push guard in this
+#   repo that ever failed open failed open in exactly this shape.
+#
+# The reproducing fix (the footgun gate's own --selftest) pins ONE script. This
+# gate generalises to the CLASS: it asserts that every scanning guard under
+# scripts/check/ is capable of reporting a non-vacuous verdict at all.
+#
+# WHAT IS ASSERTED, per candidate script
+#   A script is a CANDIDATE if it is a scanning guard: its body invokes a
+#   corpus-walking command (find / git ls-files / grep -r) AND it is named
+#   check-*.shs. Non-scanning guards (which run a compiler, boot a VM, or probe
+#   hardware) are out of scope and are reported as such, never counted as passes.
+#
+#   For each candidate, BOTH must hold:
+#     1. NON-VACUITY ORACLE: the script contains an explicit path that treats a
+#        zero-input scan as ERROR / exit 2 -- i.e. it mentions "nothing was
+#        checked" or has a `-eq 0` guard leading to `exit 2`.
+#     2. COUNTED VERDICT: the script's success verdict states HOW MANY inputs it
+#        examined (a PASS/OK line that interpolates a count variable), so a
+#        vacuous run cannot be mistaken for a real one.
+#
+# This is a static oracle, deliberately. A dynamic oracle would have to run every
+# guard in the repo (minutes to hours, several needing GPUs or a VM), and the
+# 2026-08-11 gate-oracle census
+# (doc/08_tracking/bug/gate_oracle_soundness_census_2026-08-11.md) established
+# that the fail-open shape is statically visible in every confirmed instance.
+#
+# BASELINE, not a big-bang cleanup. The repo has many pre-existing offenders;
+# failing on all of them on day one would make the gate un-landable and it would
+# be disabled, which is how the last three ratchets died. So the known offenders
+# are recorded in scripts/check/scan_guard_vacuity_baseline.txt and this gate
+# FAILS on:
+#   - any NEW offender not in the baseline, and
+#   - any baselined entry that now passes (stale baseline -- ratchet forward).
+# There is no flag that widens the baseline silently; --generate-baseline exists
+# only for a deliberate, reviewed update.
+#
+# EXIT CODES (repo pre-push guard convention)
+#   PASS  -- <n> scanning guard(s) checked, ...   exit 0   (n > 0 always)
+#   FAIL  -- ...                                  exit 1
+#   ERROR -- nothing was checked                  exit 2
+#
+# Usage:
+#   sh scripts/check/check-scan-guard-vacuity.shs
+#   sh scripts/check/check-scan-guard-vacuity.shs --selftest
+#   sh scripts/check/check-scan-guard-vacuity.shs --generate-baseline
+set -u
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
+BASELINE="$SCRIPT_DIR/scan_guard_vacuity_baseline.txt"
+
+MODE=check
+for arg in "$@"; do
+    case "$arg" in
+        --selftest) MODE=selftest ;;
+        --generate-baseline) MODE=genbaseline ;;
+        -h|--help) sed -n '2,60p' "$0"; exit 0 ;;
+        *) echo "ERROR -- nothing was checked (unknown option: $arg)"; exit 2 ;;
+    esac
+done
+
+# Classify executable lines only. This is a static triage signal, so a
+# counted verdict still needs a behavioral test of the failure path.
+classify_tree() {
+    [ -r "$1" ] && [ -x "$1" ] || return 2
+    for f in "$1"/check-*.shs; do
+        [ -f "$f" ] || continue
+        awk -v name="${f##*/}" '
+            /^[[:space:]]*#/ { next }
+            # Literal operation lists and UI subcommands do not walk files.
+            # Preserve command substitutions and any commands after a semicolon.
+            {
+                sub(/^[[:space:]]*for[[:space:]]+[[:alnum:]_]+[[:space:]]+in[[:space:]]+[[:alnum:]_[:space:]-]+;/, ";")
+                gsub(/[[:space:]]ui[[:space:]]+find[[:space:]]+--/, " ui query --")
+            }
+            /(^|[^a-zA-Z_-])(find[[:space:]]|git[[:space:]]+(-C[[:space:]]+[^[:space:]]+[[:space:]]+)?ls-files|grep -r)/ { scan=1 }
+            /nothing was checked/ { empty=1 }
+            /-(eq|lt)[[:space:]]+(0|1)([^0-9]|$)/ { zero=1 }
+            /exit[[:space:]]+2([^0-9]|$)/ { error=1 }
+            /(^|[^A-Za-z0-9_])(PASS|OK)[^A-Za-z0-9_][^"]*[$][{]?[A-Za-z_]/ { counted=1 }
+            /printf.*[^A-Za-z0-9_](PASS|OK)[^A-Za-z0-9_].*%[ds][[:space:]][A-Za-z_-]+[(]s[)].*[$][{]?[A-Za-z_]/ && !/selftest/ { counted=1 }
+            /printf "PASS [^"]*"[[:space:]]+[A-Za-z_][A-Za-z_0-9]*[[:space:]]+" [A-Za-z_-]+[(]s[)] checked/ { counted=1 }
+            /print .*PASS.*(rows|files|documents)="[[:space:]]+[A-Za-z_][A-Za-z_0-9]*[[:space:]].*checked/ { counted=1 }
+            END {
+                if (!scan) print "NONSCAN", name
+                else if ((empty || (zero && error)) && counted) print "CLEAN", name
+                else print "OFFENDER", name
+            }
+        ' "$f" || return 2
+    done
+}
+
+# ---------------------------------------------------------------- SELFTEST
+# Fatal, runs before every scan. Fourteen fixtures.
+run_selftest() {
+    t="$(mktemp -d)" || { echo "ERROR -- nothing was checked (mktemp failed)"; exit 2; }
+    n_fail=0
+    exp() { # exp <expected> <name>
+        _got=$(classify_tree "$t" | grep " $2\$" | cut -d' ' -f1)
+        if [ "$_got" != "$1" ]; then
+            echo "selftest: $2 expected $1, got '${_got:-<none>}'" >&2
+            n_fail=$((n_fail + 1))
+        fi
+    }
+
+    # 1. incident replay: counts hits, walks a corpus, no non-vacuity oracle
+    cat > "$t/check-replay.shs" <<'EOF'
+H=$(find test -name '*_spec.spl' | xargs grep -c foo | wc -l)
+if [ "$H" -gt 0 ]; then echo "found $H"; exit 1; fi
+echo "OK: nothing found"
+exit 0
+EOF
+    exp OFFENDER check-replay.shs
+
+    # 2. a correct scanning guard: ERROR path + counted PASS
+    cat > "$t/check-good.shs" <<'EOF'
+N=$(find src -name '*.spl' | wc -l)
+if [ "$N" -eq 0 ]; then echo "ERROR - nothing was checked"; exit 2; fi
+echo "PASS - $N file(s) checked, 0 problems"
+exit 0
+EOF
+    exp CLEAN check-good.shs
+
+    # 3. counted verdict but NO non-vacuity oracle -> still an offender
+    cat > "$t/check-counted-only.shs" <<'EOF'
+N=$(git ls-files 'src/*.spl' | wc -l)
+echo "PASS - $N file(s) checked"
+exit 0
+EOF
+    exp OFFENDER check-counted-only.shs
+
+    # 4. non-vacuity oracle but UNCOUNTED verdict -> still an offender
+    cat > "$t/check-uncounted.shs" <<'EOF'
+N=$(find src -name '*.spl' | wc -l)
+if [ "$N" -eq 0 ]; then echo "ERROR - nothing was checked"; exit 2; fi
+echo "PASS - no problems"
+exit 0
+EOF
+    exp OFFENDER check-uncounted.shs
+
+    # 5. a non-scanning guard (runs a compiler) -> out of scope, not a pass
+    cat > "$t/check-compiles.shs" <<'EOF'
+clang -fsyntax-only src/runtime/a.c
+rc=$?
+exit $rc
+EOF
+    exp NONSCAN check-compiles.shs
+    # Prose about a scan is not evidence of an invocation or verdict.
+    cat > "$t/check-prose.shs" <<'EOF'
+# We used to find the executable here.
+echo ready
+EOF
+    exp NONSCAN check-prose.shs
+    cat > "$t/check-comments.shs" <<'EOF'
+# nothing was checked
+# PASS — $count files
+find src -type f
+EOF
+    exp OFFENDER check-comments.shs
+    cat > "$t/check-git-root.shs" <<'EOF'
+git -C "$root" ls-files
+EOF
+    exp OFFENDER check-git-root.shs
+    cat > "$t/check-format.shs" <<'EOF'
+n=$(find src -type f | wc -l)
+[ "$n" -gt 0 ] || { echo 'nothing was checked'; exit 2; }
+printf 'PASS — %s file(s) checked\n' "$n"
+EOF
+    exp CLEAN check-format.shs
+    cat > "$t/check-awk-count.shs" <<'EOF'
+find src -type f > "$files"
+awk 'END {
+    if (NR == 0) { print "nothing was checked"; exit 2 }
+    print (bad ? "FAIL" : "PASS") " rows=" NR " checked"
+}' "$files"
+EOF
+    exp CLEAN check-awk-count.shs
+
+
+    cat > "$t/check-format-label.shs" <<'EOF'
+find src -type f
+[ -s "$file" ] || { echo "nothing was checked"; exit 2; }
+printf 'PASS — %s (done)\n' "$label"
+EOF
+    exp OFFENDER check-format-label.shs
+
+    cat > "$t/check-substring.shs" <<'EOF'
+find src -type f
+[ -s "$file" ] || { echo "nothing was checked"; exit 2; }
+echo "SMOKE_DIR=$dir"
+EOF
+    exp OFFENDER check-substring.shs
+
+    cat > "$t/check-awk-printf.shs" <<'EOF'
+find src -type f > "$files"
+awk 'END {
+    if (!NR) { print "nothing was checked"; exit 2 }
+    printf "PASS — " NR " receipt(s) checked"
+}' "$files"
+EOF
+    exp CLEAN check-awk-printf.shs
+
+    cat > "$t/check-ui.shs" <<'EOF'
+for op in snapshot find act; do
+    "$bin" ui find --limit 1
+done
+EOF
+    exp NONSCAN check-ui.shs
+    cat > "$t/check-loop.shs" <<'EOF'
+for op in snapshot find act; do find src -type f; done
+EOF
+    exp OFFENDER check-loop.shs
+    cat > "$t/check-substitution.shs" <<'EOF'
+for path in $(find src -name "*.spl"); do echo "$path"; done
+EOF
+    exp OFFENDER check-substitution.shs
+
+    # An empty tree must classify zero scripts, forcing the caller to ERROR
+    e="$(mktemp -d)"
+    if [ "$(classify_tree "$e" | wc -l | tr -d ' ')" -ne 0 ]; then
+        echo "selftest: empty tree expected 0 classifications" >&2
+        n_fail=$((n_fail + 1))
+    fi
+    rm -rf "$e"
+
+    rm -rf "$t"
+    if [ "$n_fail" -gt 0 ]; then
+        echo "ERROR -- nothing was checked (selftest failed with $n_fail fixture failure(s))"
+        exit 2
+    fi
+}
+
+run_selftest
+if [ "$MODE" = selftest ]; then
+    echo "PASS -- 17 selftest fixture(s) checked, 0 failures"
+    exit 0
+fi
+
+oops() { echo "ERROR -- nothing was checked ($1)" >&2; exit 2; }
+work=$(mktemp -d) || oops "mktemp failed"
+trap 'rm -rf "$work"' EXIT
+export LC_ALL=C
+RESULTS=$work/results
+CUR=$work/current
+BASE=$work/base
+classify_tree "$SCRIPT_DIR" > "$RESULTS" || oops "incomplete script classification"
+SCANNING=$(awk '$1 != "NONSCAN" { n++ } END {print n+0}' "$RESULTS") || oops "count failed"
+[ "$SCANNING" -gt 0 ] || oops "no scanning guards found"
+awk '$1=="OFFENDER" {sub(/^OFFENDER /, ""); print}' "$RESULTS" > "$work/hits" || oops "filter failed"
+sort "$work/hits" > "$CUR" || oops "sort failed"
+NOFF=$(awk 'END {print NR}' "$CUR") || oops "offender count failed"
+if [ "$MODE" = genbaseline ]; then
+    cp "$CUR" "$BASELINE" || oops "baseline write failed"
+    echo "PASS -- $SCANNING scanning guard(s) checked, baseline regenerated with $NOFF offender(s)"
+    exit 0
+fi
+
+awk '!/^[[:space:]]*(#|$)/' "$BASELINE" > "$work/entries" || oops "baseline read failed"
+sort "$work/entries" > "$BASE" || oops "baseline sort failed"
+comm -23 "$CUR" "$BASE" > "$work/new" || oops "new finding comparison failed"
+comm -13 "$CUR" "$BASE" > "$work/fixed" || oops "stale entry comparison failed"
+NEW=$(tr '\n' ' ' < "$work/new") || oops "new findings read failed"
+FIXED=$(tr '\n' ' ' < "$work/fixed") || oops "stale entries read failed"
+status=0
+if [ -n "$NEW" ]; then
+    echo "FAIL -- $SCANNING scanning guard(s) checked, newly fail-open: $NEW"
+    status=1
+fi
+if [ -n "$FIXED" ]; then
+    echo "FAIL -- $SCANNING scanning guard(s) checked, stale baseline (these now pass, remove them): $FIXED"
+    status=1
+fi
+[ "$status" = 0 ] || exit "$status"
+
+echo "PASS -- $SCANNING scanning guard(s) checked, $NOFF baselined offender(s), 0 newly introduced"
+exit 0

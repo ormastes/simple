@@ -1,0 +1,133 @@
+# Pure release consumer: inventory declares obligations, never admission results.
+use app.devhub.version_manifest.{parse_version_manifest}
+use app.release.support_policy.{parse_support_policy, check_required_support}
+use app.pkg.register.{validate_registration_package, registration_component}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+
+pub struct ReleaseProduct:
+    id: text
+    package: text
+    kind: text
+    entrypoint: text
+    version_source: text
+    version: text?
+    lifecycle: text
+    producer_evidence: text
+    payload_authority: text
+    qualification: text
+    qualification_owner: text
+    required_targets: [text]
+
+fn _product_text(value: SdnValue, key: text) -> Result<text, text>:
+    match value.get(key):
+        case Some(SdnValue.String(content)):
+            if content.byte_len() > 0 and content.byte_len() <= 512:
+                return Ok(content)
+        case _: ()
+    Err("Product inventory requires bounded text: " + key)
+
+fn _product_path(value: text) -> Result<(), text>:
+    if value.starts_with("/") or value.contains("\\") or value.contains(":"):
+        return Err("Product inventory paths must be repository relative")
+    for part in value.split("/"):
+        if part == "" or part == "." or part == "..":
+            return Err("Product inventory contains a noncanonical path")
+    Ok(())
+
+# A missing independent version is intentional: callers must import that
+# product's own admitted release. Never substitute the compiler SemVer.
+pub fn project_release_products(data: [u8], version_source: text,
+        support_source: text) -> Result<[ReleaseProduct], text>:
+    val version = parse_version_manifest(version_source)
+    if not version.valid:
+        return Err("Invalid authoritative release version: " + version.error)
+    val support = parse_support_policy(support_source)
+    if not support.valid:
+        return Err("Invalid authoritative support policy: " + support.error)
+    val support_error = check_required_support(support, version.channel)
+    if support_error != "":
+        return Err(support_error)
+    val limits = SdnStrictLimitsV1(max_source_bytes: 131072, max_depth: 5, max_nodes: 4096,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val record = match sdn_parse_strict_bytes_v1(data, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid product inventory ({issue.code})")
+    if _product_text(record, "schema")? != "simple-product-inventory/1":
+        return Err("Unsupported product inventory schema")
+    match record:
+        case SdnValue.Dict(fields):
+            for key in fields.keys():
+                if key != "schema" and key != "products": return Err("Unknown product inventory field: " + key)
+        case _: return Err("Product inventory must be a mapping")
+    val entries = match record.get("products"):
+        case Some(SdnValue.Array(values)): values
+        case _: return Err("Product inventory requires a products array")
+    if entries.len() == 0 or entries.len() > 128:
+        return Err("Product inventory requires between 1 and 128 products")
+    var ids: Dict<text, text> = {}
+    var packages: Dict<text, text> = {}
+    var result: [ReleaseProduct] = []
+    for entry in entries:
+        match entry:
+            case SdnValue.Dict(fields):
+                for key in fields.keys():
+                    if not ["id", "package", "kind", "entrypoint", "version_mode", "version_source", "support_source", "lifecycle", "producer_evidence", "payload_authority", "qualification", "qualification_owner"].contains(key):
+                        return Err("Unknown product field: " + key)
+            case _: return Err("Product entry must be a mapping")
+        val id = _product_text(entry, "id")?
+        val package = _product_text(entry, "package")?
+        if not registration_component(id, "abcdefghijklmnopqrstuvwxyz0123456789-", 64):
+            return Err("Invalid product identifier")
+        validate_registration_package(package)?
+        if ids.contains_key(id) or packages.contains_key(package):
+            return Err("Duplicate product identifier or package")
+        ids[id] = ""
+        packages[package] = ""
+        val kind = _product_text(entry, "kind")?
+        if not ["compiler", "tool", "adapter"].contains(kind): return Err("Unsupported product kind")
+        val entrypoint = _product_text(entry, "entrypoint")?
+        val source = _product_text(entry, "version_source")?
+        val producer = _product_text(entry, "producer_evidence")?
+        val oracle = _product_text(entry, "qualification_owner")?
+        _product_path(entrypoint)?
+        _product_path(source)?
+        _product_path(producer)?
+        _product_path(oracle)?
+        val mode = _product_text(entry, "version_mode")?
+        val lifecycle = _product_text(entry, "lifecycle")?
+        val payload = _product_text(entry, "payload_authority")?
+        var projected: text? = None
+        if mode == "release":
+            if source != "release/version.sdn" or lifecycle != "simple":
+                return Err("Simple products must consume the existing release version authority")
+            projected = Some(version.semver)
+        elif mode == "independent":
+            if source == "release/version.sdn" or (lifecycle != "independent" and lifecycle != "spipe_external"):
+                return Err("Independent products require their own version authority")
+        else:
+            return Err("Unsupported product version mode")
+        if lifecycle == "spipe_external":
+            if id != "spipe" or kind != "adapter" or source != ".spipe/spipe" or
+                    not entrypoint.starts_with(".spipe/spipe/") or payload != "external_lifecycle_adapter_only":
+                return Err("SPipe must preserve its external lifecycle and adapter boundary")
+        elif payload != "admitted_candidate_closure":
+            return Err("Product payload requires an admitted candidate closure")
+        val qualification = _product_text(entry, "qualification")?
+        if not ["compiler_phase_receipts", "clean_install_runtime_closure", "actual_test_execution", "actual_build_action", "initialize_tools_list", "protocol_resource_closure", "trace32_runtime_plugin_closure", "external_release_and_interoperability"].contains(qualification):
+            return Err("Unsupported product qualification contract")
+        var targets: [text] = []
+        val support_binding = _product_text(entry, "support_source")?
+        if kind == "compiler":
+            if support_binding != "release/support.sdn" or mode != "release" or qualification != "compiler_phase_receipts":
+                return Err("Compiler support must consume existing release authority")
+            for requirement in support.requirements:
+                if requirement.channel == version.channel and requirement.required:
+                    targets.push(requirement.target)
+        elif support_binding != "candidate_receipts":
+            return Err("Tool platform support must come from actual qualification receipts")
+        result.push(ReleaseProduct(id: id, package: package, kind: kind, entrypoint: entrypoint,
+            version_source: source, version: projected, lifecycle: lifecycle, producer_evidence: producer,
+            payload_authority: payload, qualification: qualification, qualification_owner: oracle, required_targets: targets))
+    Ok(result)

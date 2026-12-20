@@ -1,0 +1,60 @@
+# @cover examples/09_embedded/simpleos_nvme_fw/fw/ftl_map.spl 80%
+# @cover examples/09_embedded/simpleos_nvme_fw/fw/rain.spl 80%
+# Purpose and audience: regression unit specification for repaired NVMe firmware
+# FTL map cache bounds/saturation/sanitization and RAIN block-index geometry
+# after squashed snapshot e274cd33719.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+val FTL_MAP_PATH: text = "examples/09_embedded/simpleos_nvme_fw/fw/ftl_map.spl"
+val RAIN_PATH: text = "examples/09_embedded/simpleos_nvme_fw/fw/rain.spl"
+val FTL_PATH: text = "examples/09_embedded/simpleos_nvme_fw/fw/ftl.spl"
+val CHECK_PATH: text = "examples/09_embedded/simpleos_nvme_fw/fw/ftl_map_rain_check.spl"
+
+describe "NVMe firmware ftl_map and rain clobber recovery":
+    it "restores bounded array-cap helpers in ftl_map.spl":
+        val src = file_read(FTL_MAP_PATH)
+        expect(src).to_contain("fn ftl_map_array_cap(cap: i64, arr_len: i64) -> i64:")
+        expect(src).to_contain("val lim: i64 = ftl_map_array_cap(cap, c_age.len())")
+        expect(src).to_contain("if lim <= 0:\n        return UNMAP")
+        expect(src).to_contain("while i < lim:")
+        expect(src).to_contain("val lim: i64 = ftl_map_array_cap(cap, c_lba.len())")
+        expect(src.contains("while i < cap:")).to_equal(false)
+
+    it "restores cache_slot_ready guards, counter saturation, PPN sanitization, and negative counter clamping in ftl_map.spl":
+        val src = file_read(FTL_MAP_PATH)
+        expect(src).to_contain("if me.cache_slot_ready(found):")
+        expect(src).to_contain("if not me.cache_slot_ready(found):")
+        expect(src.contains("if found >= 0:")).to_equal(false)
+        expect(src).to_contain("me.hits = ftl_map_counter_next(me.hits)")
+        expect(src).to_contain("me.tick = ftl_map_counter_next(me.tick)")
+        expect(src).to_contain("me.evicts = ftl_map_counter_next(me.evicts)")
+        expect(src.contains("me.hits = me.hits + 1")).to_equal(false)
+        expect(src).to_contain("me.c_ppn[lru] = ftl_map_sanitize_ppn(me.l2p[lba])")
+        expect(src).to_contain("if me.hits < 0:\n            return 0")
+        expect(src).to_contain("if me.misses < 0:\n            return 0")
+        expect(src).to_contain("if me.evicts < 0:\n            return 0")
+
+    it "restores rain_blk and fail-closed bounds checks in rain.spl required by ftl.spl":
+        val rain_src = file_read(RAIN_PATH)
+        val ftl_src = file_read(FTL_PATH)
+        expect(ftl_src).to_contain("rain_blk(group, failed)")
+        expect(rain_src).to_contain("fn rain_blk(group: i64, channel: i64) -> i64:")
+        expect(rain_src).to_contain("block_first_ppn(rain_blk(group, channel)) + page")
+        expect(rain_src).to_contain("if not ppn_in_range(ppn):\n        return UNMAP")
+        expect(rain_src).to_contain("rain: negative group fails closed")
+
+    it "commits executable ftl_map_rain_check oracle covering real ftl_map and rain functions":
+        val check_src = file_read(CHECK_PATH)
+        expect(check_src).to_contain("use ftl_map.*")
+        expect(check_src).to_contain("use rain.*")
+        expect(check_src).to_contain("ftl_map_array_cap(")
+        expect(check_src).to_contain("ftl_lru_slot(")
+        expect(check_src).to_contain("ftl_cache_find(")
+        expect(check_src).to_contain("ftl_map_counter_next(")
+        expect(check_src).to_contain("ftl_map_sanitize_ppn(")
+        expect(check_src).to_contain("rain_blk(")
+        expect(check_src).to_contain("rain_ppn(")
+        expect(check_src).to_contain("rain_stripe_idx(")
+        expect(check_src).to_contain("FTL MAP RAIN OK")

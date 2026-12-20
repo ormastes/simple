@@ -1,0 +1,77 @@
+"""Device-free oracle for the typed (`[u32]`) font-atlas upload switch (F36).
+
+The font atlas is the LAST host pixel loop the GPU-boundary audit reported:
+`font_atlas_pack_u32_to_u8`, 1,048,576 interpreted iterations per full repack of
+the fixed 1024x1024 atlas, purely because `vulkan_sffi_copy_to_buffer` truncates
+each array element to one byte and so a `[u32]` atlas has to be exploded into
+four host stores per pixel first. `vulkan_sffi_copy_to_buffer_u32` takes the
+words as words, so on the typed lane no pack runs at all.
+
+What this file pins is the CONTRACT around that switch, which is device-free:
+the typed lane is the DEFAULT since 2026-11-30 (`SIMPLE_VK_FONT_UPLOAD=bytes`
+forces the byte lane; see backend_vulkan_typed_upload_default_spec.spl), and the mode/reason
+evidence must distinguish "not requested" from "requested and declined" -- the
+two look identical on the wire and only the reason tells a debugger which
+happened.
+
+Deliberately NOT covered here: that the typed lane carries the right pixels.
+That is the live device lane's job -- the audit gate reports the same
+`frame_digest` (`a15c50cd` on overview.html 900x760) for the typed and byte
+lanes, and a deliberate byte-order swap inside the typed upload moved it to
+`acadc75d`. See
+`doc/08_tracking/bug/vulkan_font_atlas_host_pack_last_host_loop_2026-09-12.md`.
+"""
+
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{
+    vulkan_font_upload_u32_requested, vulkan_font_upload_last_mode,
+    vulkan_font_upload_last_reason, vulkan_font_upload_note}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_init, vulkan_sffi_select_device, vulkan_sffi_alloc_buffer,
+    vulkan_sffi_copy_to_buffer_u32, vulkan_sffi_copy_to_buffer_u32_admitted}
+use std.io_runtime.{file_exists, env_get}
+
+val LVP_ICD: text = "/usr/share/vulkan/icd.d/lvp_icd.json"
+
+describe "typed font atlas upload opt-in":
+    it "defaults to the typed payload unless bytes is forced":
+        # Default ON since 2026-11-30: shadow and gradient already call the
+        # same extern on the default path, so the old-binary hazard no longer
+        # gates this lane. `SIMPLE_VK_FONT_UPLOAD=bytes` is the A/B control.
+        val forced = (env_get("SIMPLE_VK_FONT_UPLOAD") ?? "") == "bytes"
+        expect(vulkan_font_upload_u32_requested()).to_equal(not forced)  # oracle: REQ-VK-FONT-U32-001
+
+    it "reports no upload before any atlas has crossed the boundary":
+        expect(vulkan_font_upload_last_mode()).to_equal("unset")  # oracle: REQ-VK-FONT-U32-002
+        expect(vulkan_font_upload_last_reason()).to_equal("no-upload-yet")  # oracle: REQ-VK-FONT-U32-003
+
+    it "distinguishes a declined typed upload from one that was never requested":
+        # Both end on the byte payload; only the reason says which, and that is
+        # the difference between "old binary, expected" and "the runtime
+        # refused these words", which need opposite responses.
+        vulkan_font_upload_note("bytes", "typed-not-requested")
+        expect(vulkan_font_upload_last_mode()).to_equal("bytes")  # oracle: REQ-VK-FONT-U32-004
+        expect(vulkan_font_upload_last_reason()).to_equal("typed-not-requested")  # oracle: REQ-VK-FONT-U32-005
+        vulkan_font_upload_note("bytes", "typed-declined")
+        expect(vulkan_font_upload_last_reason()).to_equal("typed-declined")  # oracle: REQ-VK-FONT-U32-006
+
+    it "records the typed lane when the words were accepted":
+        vulkan_font_upload_note("u32", "typed-requested")
+        expect(vulkan_font_upload_last_mode()).to_equal("u32")  # oracle: REQ-VK-FONT-U32-007
+        expect(vulkan_font_upload_last_reason()).to_equal("typed-requested")  # oracle: REQ-VK-FONT-U32-008
+
+    it "admits the typed lane only where the word upload really succeeds":
+        # The font lane PARKS the atlas words and copies them at the next
+        # submit, so by the time `rt_vulkan_copy_to_buffer_u32` can decline
+        # the glyph dispatches are already recorded. Under the compiled array
+        # ABI it always declines (`_vulkan_copy_to_buffer_u32_abi`), which made
+        # every run on the u32 lane draw no text at all (forms-media 900x760:
+        # 26,956 pixels off the byte lane). The admission check must therefore
+        # answer the same question the copy will, before anything is parked.
+        if not file_exists(LVP_ICD):
+            print("[skip] typed-upload-admission: no llvmpipe ICD at {LVP_ICD}; the live copy was not exercised")
+            return
+        expect(vulkan_sffi_init()).to_equal(true)
+        expect(vulkan_sffi_select_device(0)).to_equal(true)
+        val buf = vulkan_sffi_alloc_buffer(16, 3)
+        expect(buf > 0).to_equal(true)
+        val words: [u32] = [1u32, 0xff000000u32, 0x00ffffffu32]
+        expect(vulkan_sffi_copy_to_buffer_u32(buf, words, 0)).to_equal(vulkan_sffi_copy_to_buffer_u32_admitted())

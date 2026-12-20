@@ -1,0 +1,108 @@
+use std.spec.{describe, context, it, expect}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_SOFTWARE, BROWSER_GPU_TIER_CPU_UPLOAD,
+    BROWSER_GPU_TIER_GPU_READBACK, BROWSER_GPU_TIER_GPU_DIRECT
+}
+use app.browser_qual.vulkan_live_qual_gate.{
+    BROWSER_VULKAN_LIVE_QUAL_POLICY_PATH, BROWSER_VULKAN_LIVE_QUAL_POLICY_SCHEMA,
+    BROWSER_VULKAN_PILOT_CORPUS_PATH, BROWSER_VULKAN_PILOT_CORPUS_SCHEMA,
+    load_vulkan_live_qual_policy, parse_vulkan_live_qual_policy_sdn,
+    load_vulkan_pilot_corpus_manifest, verify_vulkan_pilot_corpus_digests,
+    synthesize_pilot_twin_fixture_html, evaluate_vulkan_hardware_release_gate,
+    evaluate_country_slot_ledger, verify_all_nine_negative_controls
+}
+
+fn _fifteen_market_ids() -> [text]:
+    ["KR", "JP", "TW", "IN", "TH", "SA", "DE", "FR", "BR", "US", "CN", "ID", "MX", "GB", "TR"]
+
+fn _filled_15(v: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < 15:
+        out.push(v)
+        i = i + 1
+    out
+
+describe "Dec-14 Vulkan Live-Site Qualification Gate & CAS Pilot Corpus":
+
+    context "Canonical Dec-14 policy manifest":
+        it "loads 15 markets, 1600 core slots, 7 studio themes, 4 Vulkan tiers, 8 verdicts, and 9 negative controls":
+            val policy = load_vulkan_live_qual_policy(BROWSER_VULKAN_LIVE_QUAL_POLICY_PATH)
+            expect(policy.ok).to_be(true)
+            expect(policy.schema).to_equal(BROWSER_VULKAN_LIVE_QUAL_POLICY_SCHEMA)
+            expect(policy.global_top_slots).to_equal(100)
+            expect(policy.ranked_country_count).to_equal(15)
+            expect(policy.country_top_slots).to_equal(100)
+            expect(policy.total_core_slots).to_equal(1600)
+            expect(policy.market_count).to_equal(15)
+            expect(policy.rtl_market_count).to_equal(1)
+            expect(policy.tier_count).to_equal(4)
+            expect(policy.verdict_count).to_equal(8)
+            expect(policy.negative_control_count).to_equal(9)
+            expect(policy.studio_theme_count).to_equal(7)
+            expect(parse_vulkan_live_qual_policy_sdn("").ok).to_be(false)
+
+    context "25-fixture 15-market pilot CAS manifest":
+        it "verifies exact 80/20 cohort split (20 dev / 5 holdout) and all 25 SHA-256 fixture digests":
+            val manifest = load_vulkan_pilot_corpus_manifest(BROWSER_VULKAN_PILOT_CORPUS_PATH)
+            expect(manifest.ok).to_be(true)
+            expect(manifest.schema).to_equal(BROWSER_VULKAN_PILOT_CORPUS_SCHEMA)
+            expect(manifest.entry_count).to_equal(25)
+            expect(manifest.market_count).to_equal(15)
+            expect(manifest.dev_count).to_equal(20)
+            expect(manifest.holdout_count).to_equal(5)
+            expect(verify_vulkan_pilot_corpus_digests(manifest)).to_equal("PASS")
+
+            var tampered = manifest
+            tampered.entries[0].sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+            expect(verify_vulkan_pilot_corpus_digests(tampered)).to_start_with("FAIL_CAS_DIGEST:")
+            expect(synthesize_pilot_twin_fixture_html("kr_hangul_search", "KR", "ko-KR", "ltr")).to_contain("한국어")
+
+    context "4-tier hardware Vulkan release gate":
+        it "accepts native OS window + hardware GPU + gpu_paint_direct_present and rejects all fallbacks":
+            val ok = evaluate_vulkan_hardware_release_gate(
+                "native_os_window", "NVIDIA GeForce RTX 4080", BROWSER_GPU_TIER_GPU_DIRECT, false, 42, 0
+            )
+            expect(ok).to_equal("PASS")
+            expect(evaluate_vulkan_hardware_release_gate(
+                "headless_offscreen", "NVIDIA GeForce RTX 4080", BROWSER_GPU_TIER_GPU_DIRECT, false, 42, 0
+            )).to_equal("FAIL_NOT_NATIVE_WINDOW")
+            expect(evaluate_vulkan_hardware_release_gate(
+                "native_os_window", "llvmpipe (LLVM 19.1.0, 256 bits)", BROWSER_GPU_TIER_GPU_DIRECT, false, 42, 0
+            )).to_equal("FAIL_SOFTWARE_VULKAN_ICD")
+            expect(evaluate_vulkan_hardware_release_gate(
+                "native_os_window", "AMD Radeon RX 7900", BROWSER_GPU_TIER_CPU_UPLOAD, false, 42, 0
+            )).to_equal("FAIL_CPU_PAINT_UPLOAD_NOT_RELEASE_ELIGIBLE")
+            expect(evaluate_vulkan_hardware_release_gate(
+                "native_os_window", "AMD Radeon RX 7900", BROWSER_GPU_TIER_GPU_READBACK, true, 42, 0
+            )).to_equal("FAIL_ROUTINE_READBACK_CORRECTNESS_ONLY")
+            expect(evaluate_vulkan_hardware_release_gate(
+                "native_os_window", "AMD Radeon RX 7900", BROWSER_GPU_TIER_GPU_DIRECT, false, 0, 0
+            )).to_equal("FAIL_GPU_TOOLBAR_OVER_CPU_PAGE")
+
+    context "1600-slot per-country ledger & 9 negative controls":
+        it "passes qualifying 15-market 1600-slot run and catches missing region or low worst-country floor":
+            val mkts = _fifteen_market_ids()
+            val pass_rep = evaluate_country_slot_ledger(
+                98, 2, 0, 0, 0,
+                mkts, _filled_15(97), _filled_15(3), _filled_15(0), _filled_15(0), _filled_15(0)
+            )
+            expect(pass_rep.verdict).to_equal("PASS")
+            expect(pass_rep.total_slots).to_equal(1600)
+            expect(pass_rep.country_count).to_equal(15)
+            expect(pass_rep.global_pass_bps).to_equal(9800)
+            expect(pass_rep.worst_country_pass_bps).to_equal(9700)
+
+            var bad_country_pass = _filled_15(99)
+            bad_country_pass[14] = 90
+            var bad_country_fail = _filled_15(1)
+            bad_country_fail[14] = 10
+            val worst_fail = evaluate_country_slot_ledger(
+                99, 1, 0, 0, 0,
+                mkts, bad_country_pass, bad_country_fail, _filled_15(0), _filled_15(0), _filled_15(0)
+            )
+            expect(worst_fail.verdict).to_equal("FAIL_COUNTRY_PASS_FLOOR_95")
+            expect(worst_fail.worst_country_id).to_equal("TR")
+
+        it "enforces all 9 Section 6.5 negative controls against their distinct assigned assertions":
+            expect(verify_all_nine_negative_controls()).to_equal("PASS")

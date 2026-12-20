@@ -1,0 +1,67 @@
+"""
+## Purpose and audience
+Purpose: Pin `<audio controls>` `0:00 / 0:00` vertical alignment at 4x and 1x
+when an ancestor sets an inherited unitless line-height (`body { font: 16px/1.5 sans-serif }`).
+Previously `_html_draw_ir_replaced_media_commands` reset `label_st.line_height_px = 0`,
+discarding inherited `1.5` and placing `0:00 / 0:00` 1 device px too low at 4x
+(1674 px delta on the catalog `animation` page).
+Audience: browser-engine media controls and Draw IR maintainers.
+
+Chrome oracle (`tdd_oracle.chrome.png` & `anim1.chrome.png`, Chrome 159 headless):
+- 4x (`body { font: 16px/1.5 sans-serif }`): pill top = 1016; `0:00 / 0:00` dark ink (<128) covers `dy = 87..126` (`dy = 127` has 0 dark pixels).
+- 1x (`animation.html`): `0:00 / 0:00` dark ink spans the exact same 1x rows as `normal` (`dy = 21..31` below pill top).
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-REPLACED-006 — audio time text inherits container line-height cleanly at device scale 1 and 4.
+"""
+# @tag: unit, browser_engine, paint, media_controls, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 100
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>*{{box-sizing:border-box}}body{{margin:0;font:16px/1.5 sans-serif;background:#fff}}audio{{display:block;margin:10px 20px}}</style></head><body><audio controls></audio></body></html>"
+
+fn _red(p: u32) -> i32:
+    ((p >> 16u32) & 0xFFu32) as i32
+
+fn _find_pill_top(px: [u32], w: i32, h: i32, probe_x: i32) -> i32:
+    var y = 0
+    while y < h:
+        if _red(px[y * w + probe_x]) <= 245:
+            return y
+        y = y + 1
+    -1
+
+fn _dark_count_in_row(px: [u32], w: i32, y: i32, x0: i32, x1: i32) -> i32:
+    var count = 0
+    var x = x0
+    while x < x1:
+        if _red(px[y * w + x]) < 128:
+            count = count + 1
+        x = x + 1
+    count
+
+describe "audio time display with inherited line-height (Chrome 159)":
+    it "AC-1: at 4x, 0:00 / 0:00 ink starts at dy=87 and ends before dy=127 below the pill top":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        val w = CSS_W * 4
+        val h = CSS_H * 4
+        val pill_top = _find_pill_top(px, w, h, 400)
+        expect(pill_top >= 0).to_equal(true)
+        val top_row = _dark_count_in_row(px, w, pill_top + 87, 250, 560)
+        val below_row = _dark_count_in_row(px, w, pill_top + 127, 250, 560)
+        expect(top_row > 0).to_equal(true)
+        expect(below_row).to_equal(0)
+
+    it "AC-2: at 1x, 0:00 / 0:00 ink starts at dy=21 and ends at dy=31 below the pill top":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val pill_top = _find_pill_top(px, CSS_W, CSS_H, 100)
+        expect(pill_top >= 0).to_equal(true)
+        expect(_dark_count_in_row(px, CSS_W, pill_top + 20, 60, 145)).to_equal(0)
+        expect(_dark_count_in_row(px, CSS_W, pill_top + 21, 60, 145) > 0).to_equal(true)
+        expect(_dark_count_in_row(px, CSS_W, pill_top + 31, 60, 145) > 0).to_equal(true)
+        expect(_dark_count_in_row(px, CSS_W, pill_top + 32, 60, 145)).to_equal(0)

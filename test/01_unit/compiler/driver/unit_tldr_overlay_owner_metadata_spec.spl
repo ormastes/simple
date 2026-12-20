@@ -1,0 +1,53 @@
+# @req REQ-BUG-STAGE2-FILE-WORKER-SILENT-EXIT
+# @cover src/compiler/80.driver/driver_unit_tldr_metadata_v1.spl
+#
+# Prevention spec for stage2_cli_build_file_worker_silent_exit_2026-12-06:
+# `unit_tldr_provider_metadata_error_v1` must accept canonical overlay module
+# owners (`provider.name`) alongside physical path owners (`provider.path`)
+# so valid overlaid composition modules do not fail the post-HIR unit check.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.driver.driver_unit_tldr_metadata_v1.{
+    unit_tldr_provider_metadata_error_v1,
+    unit_tldr_required_hir_error_v1
+}
+
+describe "unit TLDR overlay owner metadata check":
+    it "accepts nominal provider lowered under overlaid logical module name":
+        val log = Logger(level: 0)
+        val path = "src/compositions/kernel_llvm_cranelift/compiler/driver/overlay_provider.spl"
+        val logical = "compiler.driver.overlay_provider"
+        val src = "pub struct OverlayEntry:\n    slot: i64\n"
+        val ast = parse_full_frontend(src, path, logical, log)
+        var modules: Dict<text, Module> = {}
+        modules[logical] = ast
+        val surf = module_surfaces_from_modules(
+            modules, [SourceFile(path: path, content: src, module_name: logical)]).unwrap()
+        var hl = hirlowering_for_module(path, surf)
+        val hm = hl.lower_module(ast)
+        expect(hl.errors.len()).to_equal(0)
+        val err = unit_tldr_provider_metadata_error_v1(path, ["struct OverlayEntry"], hm)
+        expect(err).to_equal("")
+        val req_err = unit_tldr_required_hir_error_v1({path: ["struct OverlayEntry"]}, {logical: hm})
+        expect(req_err).to_equal("")
+
+    it "still rejects genuinely missing required nominal declarations":
+        val log = Logger(level: 0)
+        val path = "src/app/cli/missing_nominal_mod.spl"
+        val logical = "app.cli.missing_nominal_mod"
+        val src = "pub fn helper() -> i64:\n    1\n"
+        val ast = parse_full_frontend(src, path, logical, log)
+        var modules: Dict<text, Module> = {}
+        modules[logical] = ast
+        val surf = module_surfaces_from_modules(
+            modules, [SourceFile(path: path, content: src, module_name: logical)]).unwrap()
+        var hl = hirlowering_for_module(path, surf)
+        val hm = hl.lower_module(ast)
+        val err = unit_tldr_provider_metadata_error_v1(path, ["class AbsentClass"], hm)
+        expect(err).to_contain("E-UNIT-TLDR-PROVIDER-METADATA")

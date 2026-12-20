@@ -1,0 +1,290 @@
+#!/bin/sh
+# generate-prsb-script-disposition.shs
+# Scans `git ls-files scripts .github/workflows`, classifies every single tracked
+# file into explicit simple-script-disposition/v1 categories, fails closed if
+# unclassified_count != 0, and writes:
+#   doc/03_plan/release/1.0.0/prsb_script_disposition_registry_2026-12-11.sdn
+#
+# Usage: sh scripts/check/generate-prsb-script-disposition.shs [--output=PATH] [--check]
+set -u
+export LC_ALL=C
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+OUT_PATH="$ROOT_DIR/doc/03_plan/release/1.0.0/prsb_script_disposition_registry_2026-12-11.sdn"
+CHECK_ONLY=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output=*) OUT_PATH=${1#*=}; shift ;;
+    --check) CHECK_ONLY=1; shift ;;
+    --help|-h)
+      echo "Usage: sh scripts/check/generate-prsb-script-disposition.shs [--output=PATH] [--check]"
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown option '$1'" >&2
+      exit 2
+      ;;
+  esac
+done
+
+PROTECTED_MANIFEST="$ROOT_DIR/config/check/bootstrap_protected_scripts.sdn"
+[ -f "$PROTECTED_MANIFEST" ] || {
+  echo "ERROR: missing protected manifest $PROTECTED_MANIFEST" >&2
+  exit 2
+}
+
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/prsb-disposition.XXXXXX") || {
+  echo "ERROR: mktemp failed" >&2
+  exit 2
+}
+trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+
+FILES_LIST="$TMP_DIR/tracked_files.txt"
+PROTECTED_LIST="$TMP_DIR/protected_paths.txt"
+CLASSIFIED_TSV="$TMP_DIR/classified.tsv"
+UNCLASSIFIED_LIST="$TMP_DIR/unclassified.txt"
+
+git -C "$ROOT_DIR" -c core.quotePath=false ls-files -- scripts .github/workflows | LC_ALL=C sort > "$FILES_LIST" || {
+  echo "ERROR: git ls-files failed" >&2
+  exit 2
+}
+
+awk '
+  function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+  /^[ \t]*bootstrap_protected_scripts[ \t]*\|/ { in_tbl = 1; next }
+  in_tbl && /^[ \t\r]*$/ { in_tbl = 0; next }
+  in_tbl && /^    / {
+    row = substr($0, 5)
+    if (row ~ /^[ \t]*#/) next
+    split(row, c, ",")
+    p = trim(c[1])
+    if (p != "") print p
+  }
+' "$PROTECTED_MANIFEST" > "$PROTECTED_LIST"
+
+awk -v ROOT="$ROOT_DIR" -v PROT_FILE="$PROTECTED_LIST" -v OUT_TSV="$CLASSIFIED_TSV" -v UNCLASS="$UNCLASSIFIED_LIST" '
+function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+function ext_of(p,   b, n, parts, dot) {
+  n = split(p, parts, "/")
+  b = parts[n]
+  if (b ~ /^\./ && index(substr(b, 2), ".") == 0) return "<dotfile>"
+  if (match(b, /\.[^.]+$/)) {
+    return substr(b, RSTART + 1)
+  }
+  return "<none>"
+}
+function first_line(p,   full, line) {
+  full = ROOT "/" p
+  line = ""
+  if ((getline line < full) > 0) {
+    gsub(/\r$/, "", line)
+  }
+  close(full)
+  return line
+}
+BEGIN {
+  while ((getline l < PROT_FILE) > 0) {
+    l = trim(l)
+    if (l != "") prot[l] = 1
+  }
+  close(PROT_FILE)
+}
+{
+  p = $0
+  if (p == "") next
+  ext = ext_of(p)
+  cat = ""
+  runner = ""
+
+  if ((p in prot) || ext == "csm") {
+    cat = "protected_sealed_csm"
+    if (ext == "csm") runner = "sdn_xxh3_sidecar"
+    else if (ext == "bat" || ext == "cmd") runner = "windows_cmd_sealed"
+    else runner = "posix_sh_sealed"
+  } else if (p == "scripts/bootstrap/phase1.sh" || p == "scripts/bootstrap/phase1.bat" || p == "scripts/bootstrap/phase1.shs" || p == "scripts/bootstrap/bootstrap-session-exec.c") {
+    cat = "phase1_native_exception"
+    if (ext == "bat") runner = "windows_cmd"
+    else if (ext == "c") runner = "native_c_syscall_boundary"
+    else runner = "posix_sh"
+  } else if (p ~ /^\.github\/workflows\/.*\.(yml|yaml)$/) {
+    cat = "workflow_yaml_metadata"
+    runner = "github_actions_yaml"
+  } else if (ext == "spl") {
+    cat = "genuine_shs_or_simple"
+    runner = "bin/simple"
+  } else if (ext == "shs") {
+    l1 = first_line(p)
+    if (l1 ~ /^# Genuine SimpleOS Hosted Shell \(shs 0\.2\)/ || l1 ~ /^# genuine shs 0\.2/ || l1 ~ /^#!shs/) {
+      cat = "genuine_shs_or_simple"
+      runner = "bin/shs"
+    } else {
+      cat = "posix_shs_to_port"
+      runner = "posix_sh_or_bash"
+    }
+  } else if (ext == "sh" ||
+             p == "scripts/hooks/post-checkout" ||
+             p == "scripts/hooks/pre-commit" ||
+             p == "scripts/hooks/pre-commit-root-guard" ||
+             p == "scripts/hooks/pre-push" ||
+             p == "scripts/hooks/pre-push-worktree-launcher" ||
+             p == "scripts/os/buildroot/board/simple-riscv/overlay/etc/profile") {
+    cat = "posix_shs_to_port"
+    runner = "posix_sh"
+  } else if (ext == "py" || ext == "pl" || ext == "pm" || ext == "ps1" ||
+             ext == "bat" || ext == "cmd" || ext == "awk" ||
+             ext == "js" || ext == "mjs" || ext == "cjs" ||
+             ext == "tcl" || ext == "jq") {
+    cat = "foreign_script_to_port"
+    runner = ext
+  } else if (ext == "txt" || ext == "md" || ext == "sdn" || ext == "json" ||
+             ext == "toml" || ext == "cfg" || ext == "env" ||
+             ext == "out" || ext == "err" || ext == "stdout" || ext == "stderr" ||
+             ext == "sha256" || ext == "sig" || ext == "asc" ||
+             ext == "tsv" || ext == "html" || ext == "swbc" ||
+             ext == "deps" || ext == "desc" || ext == "fragment" ||
+             ext == "ignore" || ext == "in" || ext == "lock" ||
+             ext == "log" || ext == "patch" || ext == "time" ||
+             ext == "s" || ext == "ll" || ext == "xdc" || ext == "sail" ||
+             ext == "metal" || ext == "cu" || ext == "cl" ||
+             ext == "c" || ext == "cpp" || ext == "h" || ext == "rs" || ext == "mk" ||
+             (p ~ /^scripts\/check\/fixtures\/.*\.(yml|yaml)$/) ||
+             p == "scripts/build/gui_perf_current/gtk_size_speed/gtk_gui_baseline" ||
+             p == "scripts/os/buildroot/board/simple-riscv/overlay/SIMPLE_RISCV_LINUX_LOGIN_LS_PASS" ||
+             p == "scripts/os/buildroot/configs/simple_rv32_defconfig" ||
+             p == "scripts/os/buildroot/configs/simple_rv64_defconfig") {
+    cat = "fixture_or_data"
+    runner = "static_asset"
+  } else {
+    print p > UNCLASS
+    unclass_n++
+    next
+  }
+
+  printf "%s\t%s\t%s\t%s\n", p, cat, ext, runner > OUT_TSV
+  total_n++
+}
+END {
+  printf "%d\t%d\n", total_n + 0, unclass_n + 0
+}
+' "$FILES_LIST" > "$TMP_DIR/counts.txt"
+
+TOTAL_FILES=$(awk '{print $1}' "$TMP_DIR/counts.txt")
+UNCLASSIFIED_COUNT=$(awk '{print $2}' "$TMP_DIR/counts.txt")
+
+if [ "${UNCLASSIFIED_COUNT:-1}" -ne 0 ]; then
+  echo "FAIL — prsb script disposition found $UNCLASSIFIED_COUNT unclassified file(s):" >&2
+  head -n 20 "$UNCLASSIFIED_LIST" >&2
+  exit 1
+fi
+
+if [ "${TOTAL_FILES:-0}" -le 0 ]; then
+  echo "ERROR — 0 tracked files scanned under scripts and .github/workflows" >&2
+  exit 2
+fi
+
+GEN_TMP="$TMP_DIR/registry.sdn"
+{
+  cat <<EOF
+# PRSB M2-M3 Repository Script & Workflow Disposition Registry
+schema: "simple-script-disposition/v1"
+date: "2026-12-11"
+milestone: "M2-M3"
+generator: "scripts/check/generate-prsb-script-disposition.shs"
+scope: "scripts/**,.github/workflows/**"
+total_tracked_files: $TOTAL_FILES
+unclassified_count: $UNCLASSIFIED_COUNT
+status: "PASS"
+
+disposition_summary |category, count, target_disposition, status|
+EOF
+
+  awk -F'\t' '
+    BEGIN {
+      order[1] = "phase1_native_exception"
+      order[2] = "protected_sealed_csm"
+      order[3] = "genuine_shs_or_simple"
+      order[4] = "posix_shs_to_port"
+      order[5] = "foreign_script_to_port"
+      order[6] = "workflow_yaml_metadata"
+      order[7] = "fixture_or_data"
+      target["phase1_native_exception"] = "retained_phase1_trust_boundary"
+      target["protected_sealed_csm"] = "sealed_csm_read_only"
+      target["genuine_shs_or_simple"] = "active_pure_simple_or_shs"
+      target["posix_shs_to_port"] = "migrate_to_shs_or_simple"
+      target["foreign_script_to_port"] = "retire_to_pure_simple"
+      target["workflow_yaml_metadata"] = "ci_cleanroom_shs_cutover"
+      target["fixture_or_data"] = "non_executable_asset"
+      stat["phase1_native_exception"] = "kept_phase1"
+      stat["protected_sealed_csm"] = "sealed"
+      stat["genuine_shs_or_simple"] = "active"
+      stat["posix_shs_to_port"] = "queued_m3"
+      stat["foreign_script_to_port"] = "queued_m3"
+      stat["workflow_yaml_metadata"] = "gated"
+      stat["fixture_or_data"] = "static"
+    }
+    { cnt[$2]++ }
+    END {
+      for (i = 1; i <= 7; i++) {
+        c = order[i]
+        printf "    %s, %d, %s, %s\n", c, cnt[c] + 0, target[c], stat[c]
+      }
+    }
+  ' "$CLASSIFIED_TSV"
+
+  echo ""
+  echo "extension_counts |extension, category, count|"
+  awk -F'\t' '
+    { k = $3 "\t" $2; cnt[k]++ }
+    END {
+      for (k in cnt) {
+        split(k, a, "\t")
+        printf "    %s, %s, %d\n", a[1], a[2], cnt[k]
+      }
+    }
+  ' "$CLASSIFIED_TSV" | LC_ALL=C sort
+
+  echo ""
+  echo "phase1_native_exceptions |path, classification, reader_or_runner, status|"
+  awk -F'\t' '$2 == "phase1_native_exception" { printf "    %s, %s, %s, kept_phase1\n", $1, $2, $4 }' "$CLASSIFIED_TSV"
+
+  echo ""
+  echo "protected_sealed_scripts |path, classification, reader_or_runner, status|"
+  awk -F'\t' '$2 == "protected_sealed_csm" { printf "    %s, %s, %s, sealed\n", $1, $2, $4 }' "$CLASSIFIED_TSV"
+
+  echo ""
+  echo "genuine_shs_entrypoints |path, classification, reader_or_runner, status|"
+  awk -F'\t' '$2 == "genuine_shs_or_simple" && $3 == "shs" { printf "    %s, %s, %s, active\n", $1, $2, $4 }' "$CLASSIFIED_TSV"
+
+  echo ""
+  echo "workflow_dispositions |path, classification, cleanroom_gate_role, status|"
+  awk -F'\t' '
+    $2 == "workflow_yaml_metadata" {
+      role = "standard_ci_workflow"
+      if ($1 ~ /pure-simple-shs-cleanroom-gate\.yml$/) role = "cleanroom_shs_enforcer"
+      else if ($1 ~ /bootstrap/) role = "bootstrap_contract_gate"
+      else if ($1 ~ /required-gates|pr-admission|repo-hygiene/) role = "release_gate_caller"
+      printf "    %s, %s, %s, active\n", $1, $2, role
+    }
+  ' "$CLASSIFIED_TSV"
+} > "$GEN_TMP"
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+  [ -f "$OUT_PATH" ] || {
+    echo "FAIL — missing disposition registry $OUT_PATH" >&2
+    exit 1
+  }
+  if diff -u "$OUT_PATH" "$GEN_TMP" >/dev/null 2>&1; then
+    echo "PASS — disposition registry current ($TOTAL_FILES tracked files, unclassified=0)"
+    exit 0
+  else
+    echo "FAIL — disposition registry $OUT_PATH is stale" >&2
+    exit 1
+  fi
+fi
+
+mkdir -p "$(dirname "$OUT_PATH")"
+cp "$GEN_TMP" "$OUT_PATH"
+echo "PASS — generated $OUT_PATH ($TOTAL_FILES tracked files, unclassified=$UNCLASSIFIED_COUNT)"
+exit 0

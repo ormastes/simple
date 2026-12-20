@@ -1,0 +1,316 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+use std.spec.step
+
+use std.io.{file_read}
+use std.spec.{describe, it, expect}
+
+
+val DRIVER = "src/compiler/80.driver/driver_hir_pipeline_lowering.spl"
+val LOWERING = "src/compiler/20.hir/hir_lowering/types.spl"
+val CONTEXT_HELPERS = "src/compiler/20.hir/hir_lowering/context_helpers.spl"
+
+describe "Stage3 HIR lowerer retained-owner lifecycle":
+    it "tracks streaming surface reuse and poison through keyed per-surface owners":
+        # @req REQ-SSPEC-UNIT
+        step("orders the identity check, lowering, poison and store per surface")
+        val source = file_read(DRIVER)
+        val start = source.index_of(
+            "me lower_and_check_streaming_surfaces_impl() -> bool:")
+        val end = source.index_of("me lower_and_check_impl()", start)
+        expect(start).to_be_greater_than(0)
+        expect(end).to_be_greater_than(start)
+        val body = source.substring(start, end)
+        val lowered_owner = body.index_of(
+            "var lowered_by_surface: Dict<i64, HirModule> = {}")
+        val poisoned_owner = body.index_of(
+            "var poisoned_by_surface: Dict<i64, bool> = {}", lowered_owner)
+        val reuse_gate = body.index_of(
+            "if lowered_by_surface.contains_key(surface_index):", poisoned_owner)
+        val poison_gate = body.index_of(
+            "if poisoned_by_surface.contains_key(surface_index):", reuse_gate)
+        val identity = body.index_of(
+            "driver_stage3_surface_identity_matches(", poison_gate)
+        val physical_lower = body.index_of(
+            "self.lower_streaming_surface_source(", identity)
+        val lower_poison = body.index_of(
+            "poisoned_by_surface[surface_index] = true", physical_lower)
+        val store_hir = body.index_of(
+            "lowered_by_surface[surface_index] = hir_module", lower_poison)
+        expect(lowered_owner).to_be_greater_than(0)
+        expect(poisoned_owner).to_be_greater_than(lowered_owner)
+        expect(reuse_gate).to_be_greater_than(poisoned_owner)
+        expect(poison_gate).to_be_greater_than(reuse_gate)
+        expect(identity).to_be_greater_than(poison_gate)
+        expect(physical_lower).to_be_greater_than(identity)
+        expect(lower_poison).to_be_greater_than(physical_lower)
+        expect(store_hir).to_be_greater_than(lower_poison)
+        expect(body).to_contain("poison_ctx.mark_module_poisoned(source.module_name)")
+        expect(body.contains("module_surface_source_matches(")).to_equal(false)
+
+    it "keeps recoverable poison and happy source continuation unchanged":
+        # @req REQ-SSPEC-UNIT
+        step("poisons a failed surface and advances; stores a lowered surface and advances")
+        val source = file_read(DRIVER)
+        val failure_start = source.index_of(
+            "val lower_result: Result<HirModule, text> =")
+        val success_start = source.index_of(
+            "hir_module = lower_result.unwrap()", failure_start)
+        expect(failure_start).to_be_greater_than(0)
+        expect(success_start).to_be_greater_than(failure_start)
+        val failure = source.substring(failure_start, success_start)
+        val poison = failure.index_of(
+            "poisoned_by_surface[surface_index] = true")
+        val poison_next = failure.index_of(
+            "hir_loop_pos = hir_loop_pos + 1", poison)
+        expect(failure).to_contain("Streaming HIR lowering error:")
+        expect(poison).to_be_greater_than(0)
+        expect(poison_next).to_be_greater_than(poison)
+
+        val stored = source.index_of(
+            "lowered_by_surface[surface_index] = hir_module", success_start)
+        val happy_next = source.index_of(
+            "hir_loop_pos = hir_loop_pos + 1", stored)
+        expect(stored).to_be_greater_than(success_start)
+        expect(happy_next).to_be_greater_than(stored)
+
+    it "constructs the registry-bearing lowerer once outside the source loop":
+        # @req REQ-SSPEC-UNIT
+        step("constructs the registry-bearing lowerer once outside the source loop")
+        val source = file_read(DRIVER)
+        # Anchor after the non-streaming entry: the streaming implementation has
+        # its own earlier phase_hir_modules declaration and is a different owner.
+        val impl_start = source.index_of("if self.ctx.sources.len() <= 0:")
+        val owner_start = source.index_of(
+            "var phase_hir_modules: Dict<text, HirModule>", impl_start)
+        val owner = source.substring(owner_start, source.index_of(
+            "# Step 3b: ParserTrait coherence checking", owner_start))
+        val loop = owner.index_of("while hir_loop_pos < hir_visit_order.len():")
+        expect(loop).to_be_greater_than(0)
+        val constructor = owner.index_of(
+            "var lowering: HirLowering = hirlowering_for_module_with_diagnostics(")
+        expect(constructor).to_be_greater_than(0)
+        expect(loop).to_be_greater_than(constructor)
+        val loop_body = owner.substring(loop, owner.len())
+        expect(loop_body).to_contain("lowering.begin_module(src_path ?? \"\")")
+        expect(loop_body.contains(
+            "hirlowering_for_module_with_diagnostics(")).to_equal(false)
+        expect(loop_body.contains(
+            "lowering.lowered_traits = shared_lowered_traits")).to_equal(false)
+        expect(loop_body.contains(
+            "shared_lowered_traits = lowering.lowered_traits")).to_equal(false)
+
+    it "resets transient owners in place while preserving the frozen registry":
+        # @req REQ-SSPEC-UNIT
+        step("resets transient owners in place while preserving the frozen registry")
+        val source = file_read(CONTEXT_HELPERS)
+        val start = source.index_of("me begin_module(filename: text):")
+        val end = source.index_of("static fn with_resolver(", start)
+        expect(start).to_be_greater_than(0)
+        expect(end).to_be_greater_than(start)
+        val body = source.substring(start, end)
+        expect(body.contains("hirlowering_new()")).to_equal(false)
+        expect(body.contains("val preserved_surfaces")).to_equal(false)
+        expect(body).to_contain("self.symbols.reset_module()")
+        expect(body.contains("self.module_surfaces =")).to_equal(false)
+        expect(body.contains("self.type_inference_config =")).to_equal(false)
+        # Current design: trait defaults are module-local; retaining every
+        # HirTrait kept prior module graphs alive, so begin_module drops them.
+        expect(body).to_contain("self.lowered_traits = {}")
+        for field in [
+            "lowered_impl_functions", "imported_traits", "imported_enums",
+            "imported_enum_owners", "materialized_payload_origins",
+            "materialized_payload_bindings", "struct_field_types_by_name",
+            "local_struct_types", "struct_field_order_by_name",
+            "local_tuple_types", "enum_variant_names", "fn_tuple_returns",
+            "glob_expand_memo", "field_handle_capabilities",
+            "callable_return_handles", "callable_return_handles_by_name",
+            "ordered_query_row_methods_v1", "projection_records"
+        ]:
+            expect(body).to_contain("self." + field + " = {}")
+            expect(body.contains("self." + field + ".clear()")).to_equal(false)
+        for reset in [
+            "self.errors = []", "self.diagnostic_messages = []",
+            "self.diagnostic_recovered = []", "self.loaded_modules = []",
+            "self.imported_enum_owner_rows = []",
+            "self.reexport_visit_surface_indices = []",
+            "self.reexport_visit_wanted = []",
+            "self.reexport_visit_depths = []",
+            "self.module_resolver = None",
+            "self.current_function = nil",
+            "self.current_method_self_type = nil",
+            "self.reexport_walk_complete = true",
+            "self.reexport_walk_valid = true"
+        ]:
+            expect(body).to_contain(reset)
+
+    it "reuses one lowerer in the source-less compatibility loop too":
+        # @req REQ-SSPEC-UNIT
+        step("reuses one lowerer in the source-less compatibility loop too")
+        val source = file_read(DRIVER)
+        val start = source.index_of("if self.ctx.sources.len() <= 0:")
+        val end = source.index_of("var phase_hir_modules: Dict<text, HirModule>", start)
+        val body = source.substring(start, end)
+        val constructor = body.index_of(
+            "var bootstrap_lowering: HirLowering = hirlowering_for_module_with_diagnostics(")
+        val loop = body.index_of("for module in self.ctx.modules.values():")
+        expect(constructor).to_be_greater_than(0)
+        expect(loop).to_be_greater_than(constructor)
+        val loop_body = body.substring(loop, body.len())
+        expect(loop_body).to_contain("bootstrap_lowering.begin_module(name)")
+        expect(loop_body.contains("hirlowering_for_module(")).to_equal(false)
+
+    it "validates compatibility spellings through physical source identity":
+        # @req REQ-SSPEC-UNIT
+        step("validates compatibility spellings through physical source identity")
+        val source = file_read(DRIVER)
+        val start = source.index_of(
+            "var validation_surface_index: i64 = -1")
+        # The anchor deliberately STOPS before the driver's `{source_idx}`
+        # interpolation. A literal `{name}` in this spec's own string is
+        # interpolated by the Simple string rule, so spelling the driver line in
+        # full made this example die with `semantic: variable source_idx not
+        # found` before any comparison ran. The truncated prefix locates the same
+        # position.
+        val end = source.index_of(
+            "if source_idx < 4:\n                log_phase(\"phase3:hir:validation:lookup:done index=",
+            start)
+        val body = source.substring(start, end)
+        expect(body).to_contain("if validation_surface_index < 0:")
+        expect(body).to_contain("physical_source_index == source_idx")
+        expect(body).to_contain("driver_stage3_surface_identity_matches_receipt(")
+        expect(body).to_contain("validation_content_length")
+        expect(body).to_contain("validation_content_hash")
+        expect(body).to_contain(".canonical_path")
+        expect(body.contains("module_surface_index_for_source(")).to_equal(false)
+
+    it "bounds retained-parser HIR scratch with one scoped promotion lifecycle":
+        # @req REQ-STAGE3-HIR-RSS
+        # The fixture is the normal retained-parser Stage-3 loop below. Its
+        # correctness output is the promoted HirModule; its resource contract
+        # is one begin/pause/promote/end sequence for each cache miss. Keeping
+        # both assertions in this contract prevents an RSS repair from quietly
+        # returning an unpromoted or partial module.
+        step("promotes a correct retained-parser HIR module and then releases its scratch scope")
+        val source = file_read(DRIVER)
+        val helper_start = source.index_of(
+            "me lower_retained_surface_module(lowering: HirLowering")
+        val helper_end = source.index_of(
+            "me lower_streaming_surface_source(", helper_start)
+        val helper = source.substring(helper_start, helper_end)
+        expect(helper_start).to_be_greater_than(0)
+        expect(helper).to_contain("rt_transient_array_scope_begin()")
+        expect(helper).to_contain(
+            "lowering.lower_parser_module_unstub(module, is_entry)")
+        expect(helper).to_contain("rt_transient_array_scope_pause()")
+        expect(helper).to_contain("rt_transient_heap_promote(hir_module)")
+        expect(helper).to_contain(
+            "lowering.promote_diagnostics_transient_owner()")
+        expect(helper).to_contain(
+            "lowering.promote_phase_memo_transient_owners()")
+        expect(helper).to_contain("driver_publish_flat_hir_row_v1(self.ctx.session.active(), flat_row_count_before)")
+        expect(helper).to_contain("driver_promote_frontend_registry_owners()")
+        expect(helper).to_contain("driver_end_transient_parse_scope()")
+        expect(helper).to_contain(
+            "driver_publish_reverse_reference_parse_scope_v1(reverse_token)")
+        expect(helper).to_contain("Ok(hir_module)")
+        val begin = helper.index_of("rt_transient_array_scope_begin()")
+        val lower = helper.index_of(
+            "lowering.lower_parser_module_unstub(module, is_entry)")
+        val pause = helper.index_of("rt_transient_array_scope_pause()", lower)
+        val promote = helper.index_of("rt_transient_heap_promote(hir_module)", pause)
+        val phase_memos = helper.index_of(
+            "lowering.promote_phase_memo_transient_owners()", promote)
+        val end = helper.last_index_of(
+            "driver_publish_reverse_reference_parse_scope_v1(reverse_token)")
+        expect(begin).to_be_less_than(lower)
+        expect(lower).to_be_less_than(pause)
+        expect(pause).to_be_less_than(promote)
+        expect(promote).to_be_less_than(phase_memos)
+        expect(promote).to_be_less_than(end)
+
+        val lowering = file_read(LOWERING)
+        val memo_start = lowering.index_of(
+            "me promote_phase_memo_transient_owners() -> bool:")
+        val memo_end = lowering.index_of("me lower_type(", memo_start)
+        val memos = lowering.substring(memo_start, memo_end)
+        for memo_owner in [
+            "field_package_dep_memo",
+            "surface_package_name_memo",
+            "surface_package_name_memo_keys",
+            "surface_package_name_memo_values",
+            "surface_package_name_memo_hash_buckets",
+            "surface_package_name_memo_hash_next",
+            "surface_decl_pair_names",
+            "surface_decl_pair_surfaces",
+            "surface_decl_pair_hash_buckets",
+            "surface_decl_pair_hash_next",
+            "package_sibling_names",
+            "package_sibling_canons",
+            "surface_index_by_name",
+            "explicit_dep_target_memo",
+            "explicit_dep_item_memo",
+            "explicit_dep_target_memo_keys",
+            "explicit_dep_target_memo_target_values",
+            "explicit_dep_target_memo_item_values",
+            "explicit_dep_target_memo_hash_buckets",
+            "explicit_dep_target_memo_hash_next",
+            "payload_origin_miss_memo",
+            "payload_origin_miss_memo_keys",
+            "payload_origin_miss_memo_hash_buckets",
+            "payload_origin_miss_memo_hash_next",
+            "impl_index_built",
+            "impl_index_positions",
+            "impl_method_name_index",
+            "impl_trait_name_index",
+            "name_index_built",
+            "name_index_positions",
+            "name_index_keys",
+            "name_index_positions_values",
+            "name_index_hash_buckets",
+            "name_index_hash_next",
+            "name_index_built_keys",
+            "name_index_built_buckets",
+            "name_index_built_next",
+            "glob_reachable_miss_memo",
+            "glob_reachable_miss_memo_keys",
+            "glob_reachable_miss_memo_hash_buckets",
+            "glob_reachable_miss_memo_hash_next",
+            "glob_reachable_importer_owner",
+            "reexport_root_memo_index",
+            "reexport_root_memo_item",
+            "reexport_root_memo_keys",
+            "reexport_root_memo_index_values",
+            "reexport_root_memo_item_values",
+            "reexport_root_memo_walk_flag_values",
+            "reexport_root_memo_hash_buckets",
+            "reexport_root_memo_hash_next",
+            "sibling_placeholder_memo_keys_v1",
+            "sibling_placeholder_memo_values_v1",
+            "sibling_placeholder_memo_hash_buckets_v1",
+            "sibling_placeholder_memo_hash_next_v1"
+        ]:
+            val rooted = memos.contains("HirPhaseMemoRoot.") and memos.contains("(self." + memo_owner + ")")
+            val promoted = memos.contains("rt_transient_heap_promote(self." + memo_owner + ")")
+            expect(rooted or promoted).to_equal(true)
+
+        val owner_start = source.index_of("var phase_hir_modules: Dict<text, HirModule>")
+        val owner_end = source.index_of("# Step 3b: ParserTrait coherence checking", owner_start)
+        val owner = source.substring(owner_start, owner_end)
+        val cache_start = owner.index_of("if hir_cache_hit:")
+        val lower_start = owner.index_of(
+            "var hir_module: HirModule = if hir_cache_hit:")
+        val cache_branch = owner.substring(cache_start, lower_start)
+        val lowering_branch = owner.substring(lower_start, owner.len())
+        # Negative control: an admitted cache entry does no lowering and opens
+        # no transient scope. A cache hit therefore cannot hide a per-source
+        # time or RSS increase from the measured cache-miss fixture.
+        expect(cache_branch.contains("lower_retained_surface_module(")).to_equal(false)
+        expect(lowering_branch).to_contain(
+            "self.lower_retained_surface_module(")
+        expect(lowering_branch.contains(
+            "lowering.lower_parser_module_unstub(self.ctx.modules[name]")).to_equal(false)

@@ -1,0 +1,72 @@
+# @cover src/runtime/providers/vulkan/vulkan_runtime_provider_v1.c
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl
+# @tag: unit, gpu, engine2d, vulkan, barrier, first_frame
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_provider_loaded, vulkan_sffi_cmd_compute_barrier,
+    vulkan_sffi_dispatch_nobarrier
+}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn _count_px_diff(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            diff = diff + 1
+        i = i + 1
+    diff
+
+describe "Vulkan first-frame and compute-to-host barrier prevention":
+
+    it "keeps host-read visibility barriers in C provider and Rust download staging":
+        val c_src = file_read("src/runtime/providers/vulkan/vulkan_runtime_provider_v1.c")
+        expect(c_src).to_contain("needs_compute_barrier")
+        expect(c_src).to_contain("VK_ACCESS_HOST_READ_BIT")
+        expect(c_src).to_contain("emit_compute_barrier_locked")
+
+        val rs_src = file_read("src/compiler_rust/runtime/src/vulkan/buffer.rs")
+        expect(rs_src).to_contain("HOST_READ")
+        expect(rs_src).to_contain("TRANSFER_WRITE")
+
+        val shs_src = file_read("scripts/bootstrap/build-vulkan-runtime-provider.shs")
+        expect(shs_src).to_contain("-Wl,-Bsymbolic")
+
+    it "produces exact first-frame parity against software across repeated cold Vulkan engines":
+        val probe = Engine2D.probe_backend_viable("vulkan")
+        if not probe.available:
+            print "[skip] vulkan probe not available on this host"
+        else:
+            var sw = Engine2D.create_with_backend(520, 340, "software")
+            sw.clear(0xFF111827u32)
+            sw.draw_rounded_rect(24, 24, 220, 120, 12, 0xFF3B82F6u32)
+            sw.draw_rect_filled(80, 180, 320, 64, 0xCC10B981u32)
+            val oracle = sw.read_pixels()
+            sw.shutdown()
+            expect(oracle.len()).to_equal(520 * 340)
+
+            var total_mismatches: i64 = 0
+            var cycle: i64 = 0
+            while cycle < 6:
+                val created = Engine2D.create_requested_backend(520, 340, "vulkan")
+                expect(created.is_ok()).to_equal(true)
+                if val Ok(live) = created:
+                    var vk = live
+                    vk.clear(0xFF111827u32)
+                    vk.draw_rounded_rect(24, 24, 220, 120, 12, 0xFF3B82F6u32)
+                    vk.draw_rect_filled(80, 180, 320, 64, 0xCC10B981u32)
+                    vk.submit_batch()
+                    val rb = vk.read_pixels_with_source()
+                    expect(rb.source).to_equal("device_readback")
+                    val diff = _count_px_diff(oracle, rb.pixels)
+                    expect(diff).to_equal(0)
+                    if diff > 0:
+                        total_mismatches = total_mismatches + diff
+                    vk.shutdown()
+                cycle = cycle + 1
+            expect(total_mismatches).to_equal(0)

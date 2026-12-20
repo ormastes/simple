@@ -1,0 +1,1326 @@
+# JsInterpreter — object store, global scope, and environment setup methods.
+
+use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult, JsBrowserError, js_nan, js_infinity, js_neg_infinity, is_nan}
+use std.js.types.pair.{Pair}
+use std.js.types.js_types.JsValue
+use std.js.types.js_types.JsObject
+use std.js.types.js_types.JsProperty
+use std.js.types.ast_types.{JsExpression}
+use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.vm_object_store.{ObjectStore}
+use std.js.engine.runtime_ids.{NATIVE_MATH_EXT_LAST, JS_MATH_EXT_NAMES}
+use std.js.engine.runtime.{NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_ERROR_TO_STRING, NATIVE_ARRAY_BUFFER_CONSTRUCTOR, NATIVE_UINT8_ARRAY_CONSTRUCTOR, NATIVE_SYMBOL_CONSTRUCTOR, NATIVE_SYMBOL_KEY_FOR, NATIVE_PROXY_CONSTRUCTOR, NATIVE_PROXY_REVOCABLE, NATIVE_REFLECT_OWN_KEYS, NATIVE_REFLECT_GET_OWN_PROPERTY_DESCRIPTOR, NATIVE_REFLECT_GET, NATIVE_REFLECT_SET, NATIVE_REFLECT_HAS, NATIVE_REFLECT_DELETE_PROPERTY, NATIVE_REFLECT_APPLY}
+use std.common.js.engine.response_body.{JS_RESPONSE_HOST_KEY, JS_RESPONSE_CONSUMED_KEY, JS_RESPONSE_BODY_USED_KEY}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JsCoroutine, JS_CO_STATE_RUNNING, JS_CO_STATE_DONE}
+
+val JS_STORAGE_ENTRY_LIMIT: i64 = 1024
+val JS_STORAGE_TEXT_LIMIT: i64 = 5 * 1024 * 1024
+
+impl JsInterpreter:
+    # Register a native function placeholder and return its index
+    me _register_native(name: text, native_id: i64) -> i64:
+        # In-place pushes, not local-alias-store-back: the alias form
+        # deep-copies both tables per registration, so each timer handle's
+        # eight native method registrations cost O(total functions) — the
+        # O(n^2) that hung the 4096-entry timer queue
+        # (js_timer_queue_4096_entries_hang_2026-09-01).
+        val fn_idx = self.functions.len()
+        self.functions.push(JsFunction(name: name, params: [], body: [], closure_env: -1, is_arrow: false, uses_arguments: false))
+        self.native_id_map.push(NativeIdMapping(first: fn_idx, second: native_id))
+        fn_idx
+
+    # Native id registered for `fn_id`, or 0 when it is a script function
+    # (native ids are strictly negative, so 0 is unambiguous).
+    # native_id_map is sorted by fn_id (registrations append increasing
+    # function indices), so binary search replaces the former linear scan
+    # that made every JS call O(registered natives) — O(n^2) once
+    # per-object natives grow the table (timer handles, promises).
+    me _lookup_native_id(fn_id: i64) -> i64:
+        var lo = 0
+        var hi = self.native_id_map.len() - 1
+        while lo <= hi:
+            val mid = (lo + hi) / 2
+            val mapping = self.native_id_map[mid]
+            if mapping.first == fn_id:
+                return mapping.second
+            if mapping.first < fn_id:
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        0
+
+    # Define a native function in the global scope
+    me define_global_native_fn(name: text, native_id: i64):
+        val fn_idx = self._register_native(name, native_id)
+        self.define_global_value(name, JsValue.Function(id: fn_idx))
+
+    me _define_global_native(name: text, native_id: i64):
+        self.define_global_native_fn(name, native_id)
+
+    me define_global_value(name: text, value: JsValue):
+        if self.global_var_dict.has(name):
+            self.global_var_dict[name] = value
+            var i = self.global_var_names.len() - 1
+            while i >= 0:
+                if self.global_var_names[i] == name:
+                    self.global_var_values[i] = value
+                    return
+                i = i - 1
+        self.global_var_names.push(name)
+        self.global_var_values.push(value)
+        self.global_var_dict[name] = value
+
+    me create_object() -> i64:
+        # Single-owner mutation: aliasing self.object_store into a local and
+        # storing it back deep-copies the entire object store per object
+        # creation. See .claude/rules/code-style.md.
+        # `alloc_object` is a `me` on the store: the nested
+        # `self.object_store.obj_proto_ids.push(-1)` was dropped by the seed
+        # interpreter, so the proto table never grew.
+        self.object_store.alloc_object()
+
+    fn _wasm_instance_for_export_fn(fn_id: i64) -> i64:
+        if fn_id < 0:
+            return -1
+        var target_fn = fn_id
+        var hop = 0
+        while hop < 64:
+            var found_bind = false
+            var bi = 0
+            while bi < self.bound_function_ids.len():
+                if self.bound_function_ids[bi] == target_fn:
+                    target_fn = self.bound_function_target_ids[bi]
+                    found_bind = true
+                    break
+                bi = bi + 1
+            if not found_bind:
+                break
+            hop = hop + 1
+        self.wasm_engine.instance_for_export_fn(target_fn)
+
+    fn _gc_root_id_for_value(value: JsValue) -> i64:
+        match value:
+            JsValue.Object(id): id
+            JsValue.Array(id): id
+            JsValue.Function(fn_id): self._wasm_instance_for_export_fn(fn_id)
+            _: -1
+
+    me _sweep_freed_wasm_instances(freed: [bool]):
+        if self.wasm_export_body_fn_ids.len() > 0:
+            var keep_fn: [i64] = []
+            var keep_mod: [i64] = []
+            var keep_idx: [i64] = []
+            var i = 0
+            while i < self.wasm_export_body_fn_ids.len():
+                val inst_id = self.wasm_engine.instance_for_export_fn(self.wasm_export_body_fn_ids[i])
+                val is_dead = inst_id < 0 or (inst_id < freed.len() and freed[inst_id])
+                if not is_dead:
+                    keep_fn.push(self.wasm_export_body_fn_ids[i])
+                    keep_mod.push(self.wasm_export_body_module_ids[i])
+                    keep_idx.push(self.wasm_export_body_indices[i])
+                i = i + 1
+            if keep_fn.len() != self.wasm_export_body_fn_ids.len():
+                self.wasm_export_body_fn_ids = keep_fn
+                self.wasm_export_body_module_ids = keep_mod
+                self.wasm_export_body_indices = keep_idx
+        if self.wasm_export_fn_ids.len() > 0:
+            var keep_fn: [i64] = []
+            var keep_imp: [JsValue] = []
+            var wi = 0
+            while wi < self.wasm_export_fn_ids.len():
+                val inst_id = self.wasm_engine.instance_for_export_fn(self.wasm_export_fn_ids[wi])
+                val is_dead = inst_id < 0 or (inst_id < freed.len() and freed[inst_id])
+                if not is_dead:
+                    keep_fn.push(self.wasm_export_fn_ids[wi])
+                    keep_imp.push(self.wasm_export_bound_imports[wi])
+                wi = wi + 1
+            if keep_fn.len() != self.wasm_export_fn_ids.len():
+                self.wasm_export_fn_ids = keep_fn
+                self.wasm_export_bound_imports = keep_imp
+        if self.wasm_export_const_fn_ids.len() > 0:
+            var keep_fn: [i64] = []
+            var keep_val: [i64] = []
+            var ci = 0
+            while ci < self.wasm_export_const_fn_ids.len():
+                val inst_id = self.wasm_engine.instance_for_export_fn(self.wasm_export_const_fn_ids[ci])
+                val is_dead = inst_id < 0 or (inst_id < freed.len() and freed[inst_id])
+                if not is_dead:
+                    keep_fn.push(self.wasm_export_const_fn_ids[ci])
+                    keep_val.push(self.wasm_export_const_values[ci])
+                ci = ci + 1
+            if keep_fn.len() != self.wasm_export_const_fn_ids.len():
+                self.wasm_export_const_fn_ids = keep_fn
+                self.wasm_export_const_values = keep_val
+        val _ = self.wasm_engine.sweep_freed(freed)
+
+    # Swap-pop mapped `arguments` record `r` and mark its object id detached.
+    me _margs_drop_at(r: i64):
+        val obj_id = self.margs_obj[r]
+        val last = self.margs_obj.len() - 1
+        self.margs_index[obj_id] = -1
+        if r != last:
+            self.margs_index[self.margs_obj[last]] = r
+        self.margs_obj[r] = self.margs_obj[last]
+        self.margs_env[r] = self.margs_env[last]
+        self.margs_names[r] = self.margs_names[last]
+        self.margs_obj.pop()
+        self.margs_env.pop()
+        self.margs_names.pop()
+
+    # Drop mapped `arguments` records whose env frame is gone, whose object was
+    # freed by GC, or whose indices have all been unmapped.
+    me _sweep_freed_margs(freed: [bool]):
+        if self.margs_obj.len() == 0:
+            return
+        var r = self.margs_obj.len() - 1
+        while r >= 0:
+            val obj_id = self.margs_obj[r]
+            val env = self.margs_env[r]
+            val env_dead = env < 0 or env >= self.env_stack.frames.len()
+            val obj_freed = obj_id < 0 or (obj_id < freed.len() and freed[obj_id])
+            var has_live_alias = false
+            for mname in self.margs_names[r]:
+                if mname != "":
+                    has_live_alias = true
+            if env_dead or obj_freed or not has_live_alias:
+                self._margs_drop_at(r)
+            r = r - 1
+
+    me collect_garbage() -> i64:
+        """Reachability-based reclamation of the object heap.
+
+        Roots: globals (latest binding per name wins, matching
+        lookup_global_value), environments, call frames, pending
+        callbacks/promises, timers, host bindings, and listener registries —
+        everything that can hold a live reference across a quiescence point.
+        Only objects proven unreachable are reclaimed. Callers must invoke
+        this only at event-loop quiescence points, never during dispatch.
+        """
+        var roots: [i64] = []
+        var shadowed_globals: [text] = []
+        var global_i = self.global_var_names.len() - 1
+        while global_i >= 0:
+            val global_name = self.global_var_names[global_i]
+            var already_shadowed = false
+            for seen in shadowed_globals:
+                if seen == global_name:
+                    already_shadowed = true
+            if not already_shadowed:
+                shadowed_globals.push(global_name)
+                val gid = self._gc_root_id_for_value(self.global_var_values[global_i])
+                if gid >= 0:
+                    roots.push(gid)
+            global_i = global_i - 1
+        for env_frame in self.env_stack.frames:
+            # Argument values waiting for a lazily created `arguments` object.
+            for pending_arg in env_frame.pending_args:
+                val pid = self._gc_root_id_for_value(pending_arg)
+                if pid >= 0:
+                    roots.push(pid)
+            for binding_name in env_frame.bindings.keys():
+                val bid = self._gc_root_id_for_value(env_frame.bindings[binding_name])
+                if bid >= 0:
+                    roots.push(bid)
+        for lex_name in self.env_stack.global_lexical.keys():
+            val lbid = self._gc_root_id_for_value(self.env_stack.global_lexical[lex_name])
+            if lbid >= 0:
+                roots.push(lbid)
+        # Active mapped `arguments` objects stay rooted while their owning frame
+        # is alive and at least one parameter alias remains mapped.
+        var mai = 0
+        while mai < self.margs_obj.len():
+            val mobj = self.margs_obj[mai]
+            val menv = self.margs_env[mai]
+            if mobj >= 0 and menv >= 0 and menv < self.env_stack.frames.len():
+                var has_live_alias = false
+                for mname in self.margs_names[mai]:
+                    if mname != "":
+                        has_live_alias = true
+                if has_live_alias:
+                    roots.push(mobj)
+            mai = mai + 1
+        for call in self.call_stack:
+            val tid = self._gc_root_id_for_value(call.this_value)
+            if tid >= 0:
+                roots.push(tid)
+            val rvid = self._gc_root_id_for_value(call.return_value)
+            if rvid >= 0:
+                roots.push(rvid)
+        for timer_task in self.pending_timer_tasks:
+            val cb_inst_id = self._wasm_instance_for_export_fn(timer_task.callback_id)
+            if cb_inst_id >= 0:
+                roots.push(cb_inst_id)
+            for timer_arg in timer_task.callback_args:
+                val taid = self._gc_root_id_for_value(timer_arg)
+                if taid >= 0:
+                    roots.push(taid)
+        for promise_task in self.pending_promise_tasks:
+            roots.push(promise_task.promise_id)
+        for co in self.coroutines:
+            roots.push(co.promise_id)
+            for req_promise in co.req_promises:
+                roots.push(req_promise)
+            var co_values: [JsValue] = [co.this_val]
+            for req_value in co.req_values:
+                co_values.push(req_value)
+            for frame in co.frames:
+                co_values.push(frame.value)
+                co_values.push(frame.value2)
+                for replay_value in frame.replay:
+                    co_values.push(replay_value)
+                for memo_value in frame.memo_values:
+                    co_values.push(memo_value)
+            for co_value in co_values:
+                val cid = self._gc_root_id_for_value(co_value)
+                if cid >= 0:
+                    roots.push(cid)
+        # The leaf being evaluated: values finished before its suspension.
+        var leaf_values: [JsValue] = []
+        for memo_value in self.co_memo_values:
+            leaf_values.push(memo_value)
+        for rec_value in self.co_rec_values:
+            leaf_values.push(rec_value)
+        for leaf_value in leaf_values:
+            val lid = self._gc_root_id_for_value(leaf_value)
+            if lid >= 0:
+                roots.push(lid)
+        var bc_ri = 0
+        val bc_rtop = if self.bc_reg_top < self.bc_reg_vals.len(): self.bc_reg_top else: self.bc_reg_vals.len()
+        while bc_ri < bc_rtop:
+            if self.bc_reg_tags[bc_ri] == 0:
+                val bc_rid = self._gc_root_id_for_value(self.bc_reg_vals[bc_ri])
+                if bc_rid >= 0:
+                    roots.push(bc_rid)
+            bc_ri = bc_ri + 1
+        var bc_ci = 0
+        val bc_clen = self.bc_cell_vals.len()
+        while bc_ci < bc_clen:
+            if self.bc_cell_tags[bc_ci] == 0:
+                val bc_cid = self._gc_root_id_for_value(self.bc_cell_vals[bc_ci])
+                if bc_cid >= 0:
+                    roots.push(bc_cid)
+            bc_ci = bc_ci + 1
+        var bc_si = 0
+        val bc_stop = if self.bc_stack_top < self.bc_stack_this_v.len(): self.bc_stack_top else: self.bc_stack_this_v.len()
+        while bc_si < bc_stop:
+            val bc_tid = self._gc_root_id_for_value(self.bc_stack_this_v[bc_si])
+            if bc_tid >= 0:
+                roots.push(bc_tid)
+            if bc_si < self.bc_stack_args_made.len() and self.bc_stack_args_made[bc_si]:
+                val bc_aoid = self._gc_root_id_for_value(self.bc_stack_args_obj[bc_si])
+                if bc_aoid >= 0:
+                    roots.push(bc_aoid)
+            bc_si = bc_si + 1
+        var bc_ai = 0
+        val bc_atop = if self.bc_call_args_top < self.bc_call_args_vals.len(): self.bc_call_args_top else: self.bc_call_args_vals.len()
+        while bc_ai < bc_atop:
+            val bc_caid = self._gc_root_id_for_value(self.bc_call_args_vals[bc_ai])
+            if bc_caid >= 0:
+                roots.push(bc_caid)
+            bc_ai = bc_ai + 1
+        var bc_li = 0
+        val bc_ltop = self.bc_fn_has_lex_this.len()
+        while bc_li < bc_ltop:
+            if self.bc_fn_has_lex_this[bc_li]:
+                val bc_ltid = self._gc_root_id_for_value(self.bc_fn_lex_this[bc_li])
+                if bc_ltid >= 0:
+                    roots.push(bc_ltid)
+            bc_li = bc_li + 1
+        for async_job in self.async_jobs:
+            roots.push(async_job.target_id)
+            val aj_fn_inst = self._wasm_instance_for_export_fn(async_job.fn_id)
+            if aj_fn_inst >= 0:
+                roots.push(aj_fn_inst)
+            val ajid = self._gc_root_id_for_value(async_job.value)
+            if ajid >= 0:
+                roots.push(ajid)
+        for rejected_id in self.unhandled_rejection_ids:
+            roots.push(rejected_id)
+        for promise_record in self.promise_handlers:
+            roots.push(promise_record.id)
+            roots.push(promise_record.next_promise_id)
+            val pf_inst = self._wasm_instance_for_export_fn(promise_record.on_fulfilled)
+            if pf_inst >= 0:
+                roots.push(pf_inst)
+            val pr_inst = self._wasm_instance_for_export_fn(promise_record.on_rejected)
+            if pr_inst >= 0:
+                roots.push(pr_inst)
+        for promise_registration in self.promise_handler_registrations:
+            roots.push(promise_registration.promise_id)
+            roots.push(promise_registration.next_promise_id)
+            val rg_f_inst = self._wasm_instance_for_export_fn(promise_registration.on_fulfilled)
+            if rg_f_inst >= 0:
+                roots.push(rg_f_inst)
+            val rg_r_inst = self._wasm_instance_for_export_fn(promise_registration.on_rejected)
+            if rg_r_inst >= 0:
+                roots.push(rg_r_inst)
+        for async_request in self.pending_async_requests:
+            roots.push(async_request.request_obj_id)
+        for async_request in self.pending_async_request_registry:
+            roots.push(async_request.request_obj_id)
+        for event_callback in self.pending_host_event_callbacks:
+            val ecid = self._gc_root_id_for_value(event_callback)
+            if ecid >= 0:
+                roots.push(ecid)
+        for listener_callback in self.host_listener_view_callbacks:
+            match listener_callback:
+                JsValue.Function(fn_id):
+                    val lcb_owner = self._wasm_instance_for_export_fn(fn_id)
+                    if lcb_owner >= 0:
+                        roots.push(lcb_owner)
+                _:
+                    pass_dn
+        for timer_handle_object_id in self.timer_handle_object_ids:
+            roots.push(timer_handle_object_id)
+        for bound_arg_array_id in self.bound_function_arg_array_ids:
+            roots.push(bound_arg_array_id)
+        for bound_this in self.bound_function_this_values:
+            val btid = self._gc_root_id_for_value(bound_this)
+            if btid >= 0:
+                roots.push(btid)
+        for require_cache_value in self.node_require_cache_values:
+            val rcid = self._gc_root_id_for_value(require_cache_value)
+            if rcid >= 0:
+                roots.push(rcid)
+        val lcid = self._gc_root_id_for_value(self.node_require_last_cache_value)
+        if lcid >= 0:
+            roots.push(lcid)
+        val ret_id = self._gc_root_id_for_value(self.return_value)
+        if ret_id >= 0:
+            roots.push(ret_id)
+        val thr_id = self._gc_root_id_for_value(self.thrown_value)
+        if thr_id >= 0:
+            roots.push(thr_id)
+        val doc_t_id = self._gc_root_id_for_value(self.host_document_title_value)
+        if doc_t_id >= 0:
+            roots.push(doc_t_id)
+        val doc_c_id = self._gc_root_id_for_value(self.host_document_cookie_value)
+        if doc_c_id >= 0:
+            roots.push(doc_c_id)
+        val body_h_id = self._gc_root_id_for_value(self.host_body_inner_html_value)
+        if body_h_id >= 0:
+            roots.push(body_h_id)
+        val body_t_id = self._gc_root_id_for_value(self.host_body_text_content_value)
+        if body_t_id >= 0:
+            roots.push(body_t_id)
+        # Host bindings and well-known prototypes.
+        roots.push(self.host_window_id)
+        roots.push(self.standalone_global_id)
+        roots.push(self.host_document_id)
+        roots.push(self.host_body_id)
+        roots.push(self.host_location_id)
+        roots.push(self.host_navigator_id)
+        roots.push(self.host_chrome_id)
+        roots.push(self.host_session_storage_id)
+        roots.push(self.host_local_storage_id)
+        roots.push(self.host_promise_id)
+        roots.push(self.host_dom_element_list_id)
+        roots.push(self.promise_ctor_id)
+        roots.push(self.promise_proto_id)
+        roots.push(self.response_proto_id)
+        roots.push(self.array_buffer_proto_id)
+        roots.push(self.uint8_array_proto_id)
+        roots.push(self.data_view_proto_id)
+        roots.push(self.text_encoder_proto_id)
+        roots.push(self.text_decoder_proto_id)
+        for host_element_id in self.host_dom_element_ids:
+            roots.push(host_element_id)
+        for host_style_id in self.host_dom_style_ids:
+            roots.push(host_style_id)
+        for class_proto_id in self.class_proto_ids:
+            roots.push(class_proto_id)
+        for fn_prop_id in self.fn_prop_ids:
+            roots.push(fn_prop_id)
+        var wasm_fn_ids: [i64] = []
+        var wasm_owner_ids: [i64] = []
+        if self.wasm_engine.export_fn_ids.len() > 0:
+            var wfi = 0
+            while wfi < self.wasm_engine.export_fn_ids.len():
+                wasm_fn_ids.push(self.wasm_engine.export_fn_ids[wfi])
+                wasm_owner_ids.push(self.wasm_engine.export_fn_instance_ids[wfi])
+                wfi = wfi + 1
+            var wbi = 0
+            while wbi < self.bound_function_ids.len():
+                val bound_id = self.bound_function_ids[wbi]
+                val owner_id = self._wasm_instance_for_export_fn(bound_id)
+                if owner_id >= 0:
+                    wasm_fn_ids.push(bound_id)
+                    wasm_owner_ids.push(owner_id)
+                wbi = wbi + 1
+        val reclaimed = self.object_store.collect_unreachable_with_fn_owners(roots, wasm_fn_ids, wasm_owner_ids)
+        # A generator whose object was just collected can never be called
+        # again: release its slot. One with queued async requests or a pending
+        # await still has work; it is marked orphaned (gen_obj_id -2, since the
+        # object id may be reused) and released by a later collection once idle.
+        var freed: [bool] = []
+        while freed.len() <= self.object_store.obj_proto_ids.len():
+            freed.push(false)
+        for free_id in self.object_store.free_object_ids:
+            if free_id >= 0 and free_id < freed.len():
+                freed[free_id] = true
+        self._sweep_freed_wasm_instances(freed)
+        self._sweep_freed_margs(freed)
+        var ci = 0
+        while ci < self.coroutines.len():
+            var co = self.coroutines[ci]
+            val dead = co.gen_obj_id == -2 or (co.gen_obj_id >= 0 and co.gen_obj_id < freed.len() and freed[co.gen_obj_id])
+            if dead:
+                if co.state != JS_CO_STATE_RUNNING and not co.awaiting and co.req_kinds.len() == 0:
+                    self._co_release(ci)
+                elif co.gen_obj_id != -2:
+                    co.gen_obj_id = -2
+                    self.coroutines[ci] = co
+            ci = ci + 1
+        reclaimed
+
+    # Drop everything a finished coroutine holds and make its slot reusable;
+    # the resume/throw natives stay with the slot.
+    me _co_release(co_id: i64):
+        val old = self.coroutines[co_id]
+        var blank = JsCoroutine.create(old.kind, "", [], -1, JsValue.Undefined)
+        blank.state = JS_CO_STATE_DONE
+        blank.resume_fn = old.resume_fn
+        blank.throw_fn = old.throw_fn
+        self.coroutines[co_id] = blank
+        self.co_free_ids.push(co_id)
+
+    me _storage_api_property(key: text) -> bool:
+        key == "__proto__" or key == "getItem" or key == "setItem" or
+        key == "removeItem" or key == "clear" or key == "key" or
+        key == "length"
+
+    me _storage_internal_prefix() -> text:
+        "__simple_storage_data:"
+
+    me _storage_internal_key(key: text) -> text:
+        self._storage_internal_prefix() + key
+
+    me _storage_public_key_from_internal(key: text) -> text:
+        val prefix = self._storage_internal_prefix()
+        if key.starts_with(prefix):
+            return key.slice(prefix.byte_len(), key.byte_len())
+        key
+
+    me _storage_property_key(key: text) -> text:
+        if self._storage_api_property(key):
+            return self._storage_internal_key(key)
+        key
+
+    me _storage_keys(storage_id: i64) -> [text]:
+        val obj = self.object_store.get_object(storage_id)
+        var keys: [text] = []
+        for prop in obj.properties:
+            if prop.key.starts_with(self._storage_internal_prefix()):
+                keys.push(self._storage_public_key_from_internal(prop.key))
+            elif not self._storage_api_property(prop.key):
+                keys.push(prop.key)
+        keys
+
+    me _storage_write_allowed(storage_id: i64, key: text, value: text) -> bool:
+        val keys = self._storage_keys(storage_id)
+        var found = false
+        var retained_text = 0
+        for existing_key in keys:
+            if existing_key == key:
+                found = true
+            else:
+                retained_text = retained_text + existing_key.len()
+                retained_text = retained_text + js_to_string(
+                    self.get_object_property(
+                        storage_id, self._storage_property_key(existing_key)
+                    )
+                ).len()
+        if not found and keys.len() >= JS_STORAGE_ENTRY_LIMIT:
+            return false
+        retained_text + key.len() + value.len() <= JS_STORAGE_TEXT_LIMIT
+
+    me _sync_storage_length(storage_id: i64):
+        val keys = self._storage_keys(storage_id)
+        self.set_object_property(
+            storage_id, "length", JsValue.Number(v: keys.len().to_f64())
+        )
+
+    me _is_response_body_consumed(response_id: i64) -> bool:
+        match self.get_object_property(response_id, JS_RESPONSE_CONSUMED_KEY):
+            JsValue.Boolean(true): true
+            _: false
+
+    me _write_response_body_flag(response_id: i64, consumed: bool):
+        val flag_value = JsValue.Boolean(v: consumed)
+        self.object_store.sync_prop_slots()
+        val existing_i = self.object_store.find_prop_slot(response_id, JS_RESPONSE_CONSUMED_KEY)
+        if existing_i >= 0:
+            self.object_store.update_slot(existing_i, flag_value)
+        else:
+            self.object_store.append_slot(response_id, JS_RESPONSE_CONSUMED_KEY, flag_value)
+            self.object_store.sync_prop_slots()
+        val used_i = self.object_store.find_prop_slot(response_id, JS_RESPONSE_BODY_USED_KEY)
+        if used_i >= 0:
+            self.object_store.update_slot(used_i, flag_value)
+        else:
+            self.object_store.append_slot(response_id, JS_RESPONSE_BODY_USED_KEY, flag_value)
+            self.object_store.sync_prop_slots()
+
+    me set_object_property(obj_id: i64, key: text, value: JsValue):
+        if key != "__simple_frozen" and self._is_object_frozen(obj_id):
+            self.logger.debug("Ignoring write to frozen object {obj_id}.{key}")
+            return
+        # A mapped `arguments` index writes its parameter too (todo 632).
+        if self.margs_obj.len() > 0:
+            val margs_slot = self._margs_slot(obj_id, key)
+            if margs_slot >= 0:
+                self._margs_write(margs_slot, value)
+
+        # WHATWG Fetch: `Response.bodyUsed` is a read-only accessor that
+        # mirrors the internal "disturbed" flag. A script assignment
+        # (`r.bodyUsed = false`) is ignored in sloppy mode, not an error. The
+        # internal disturbed slot is likewise protected from script tampering.
+        var write_value = value
+        if key == JS_RESPONSE_CONSUMED_KEY:
+            match self.get_object_property(obj_id, JS_RESPONSE_HOST_KEY):
+                JsValue.Boolean(true):
+                    return
+                _:
+                    pass_dn("not a Response host object")
+        if key == JS_RESPONSE_BODY_USED_KEY:
+            match self.get_object_property(obj_id, JS_RESPONSE_HOST_KEY):
+                JsValue.Boolean(true):
+                    val consumed = self._is_response_body_consumed(obj_id)
+                    write_value = JsValue.Boolean(v: consumed)
+                _:
+                    pass_dn("not a Response host object")
+
+        if key == "__simple_array_buffer" or key == "__simple_typed_array_buffer":
+            self.has_buffer_views = true
+
+        var stored_value = write_value
+        if self.has_buffer_views:
+            val indexed_key = key.parse_int() ?? -1
+            if indexed_key >= 0:
+                match self.get_object_property(obj_id, "__simple_typed_array_buffer"):
+                    JsValue.Number(buffer_id_value):
+                        var byte_offset = 0
+                        match self.get_object_property(obj_id, "byteOffset"):
+                            JsValue.Number(offset_value):
+                                byte_offset = f64_to_i64(offset_value)
+                            _:
+                                pass_dn
+                        val backing_index = indexed_key + byte_offset
+                        val backing_key = backing_index.to_text()
+                        var byte = f64_to_i64(to_number(value))
+                        while byte < 0:
+                            byte = byte + 256
+                        while byte > 255:
+                            byte = byte - 256
+                        self.set_object_property(f64_to_i64(buffer_id_value), backing_key, JsValue.Number(v: byte.to_f64()))
+                        stored_value = JsValue.Number(v: byte.to_f64())
+                    _:
+                        match self.get_object_property(obj_id, "__simple_array_buffer"):
+                            JsValue.Boolean(is_buffer):
+                                if is_buffer:
+                                    var byte = f64_to_i64(to_number(value))
+                                    while byte < 0:
+                                        byte = byte + 256
+                                    while byte > 255:
+                                        byte = byte - 256
+                                    stored_value = JsValue.Number(v: byte.to_f64())
+                            _:
+                                pass_dn
+
+        # The window object is the global scope (todo 635): a write to a name
+        # the script declared (`var gv; window.gv = 5`) is that binding.
+        if (obj_id == self.host_window_id or obj_id == self.standalone_global_id) and obj_id >= 0:
+            if self._is_unforgeable_host_global(key) or self._host_global_attached(key):
+                return
+            if self.env_stack.get_var_scope_binding(key).is_some() or self.global_var_dict.has(key) or _js_is_builtin_global_name(key):
+                self.env_stack.define_var(self.global_env, key, stored_value)
+
+        # Mutate through the single owner (self.object_store.<field>). Taking
+        # `var prop_* = object_store.prop_*` aliases and storing them back
+        # deep-copies all seven parallel property arrays on every property
+        # write under Simple's copy-on-write value semantics — O(total
+        # properties) per write. See .claude/rules/code-style.md.
+        # The latest slot for (obj_id, key) comes from ObjectStore's slot
+        # index (same answer as the former backward scan over every stored
+        # property, which made each write O(total properties)).
+        # The nested array writes go through ObjectStore `me` methods: the seed
+        # interpreter drops `self.object_store.<array>.push(x)` made from here
+        # (the array is read as a copy), which left every property write lost.
+        if key == "__proto__" or key == "prototype":
+            self.object_store.bump_proto_epoch()
+            self.object_store.invalidate_object_shape(obj_id)
+            if key == "__proto__":
+                self.object_store.set_obj_proto_id_from_val(obj_id, stored_value)
+        elif key.starts_with("__simple_"):
+            self.object_store.mark_special_object(obj_id)
+        elif (obj_id >= 1 and obj_id != self.host_window_id and obj_id != self.standalone_global_id and obj_id != self.host_document_id
+                and obj_id != self.host_body_id and obj_id != self.host_location_id
+                and obj_id != self.host_navigator_id and obj_id != self.host_chrome_id
+                and obj_id != self.host_session_storage_id and obj_id != self.host_local_storage_id
+                and obj_id != self.host_promise_id and obj_id != self.host_dom_element_list_id):
+            if self.object_store.set_plain_shaped_property(obj_id, key, stored_value):
+                return
+
+        self.object_store.sync_prop_slots()
+        val existing_i = self.object_store.find_prop_slot(obj_id, key)
+        if existing_i >= 0:
+            if self.object_store.prop_enumerables[existing_i] or self.object_store.prop_configurables[existing_i]:
+                self.object_store.update_slot(existing_i, stored_value)
+                if self.object_store.is_proto_object(obj_id):
+                    self.object_store.bump_proto_epoch()
+                return
+        self.object_store.append_slot(obj_id, key, stored_value)
+        self.object_store.sync_prop_slots()
+        if self.object_store.is_proto_object(obj_id):
+            self.object_store.bump_proto_epoch()
+
+    me get_object_property(obj_id: i64, key: text) -> JsValue:
+        # A mapped `arguments` index reads its parameter (todo 632).
+        if self.margs_obj.len() > 0:
+            val margs_slot = self._margs_slot(obj_id, key)
+            if margs_slot >= 0:
+                return self._margs_read(margs_slot)
+        var indexed_key: i64 = -1
+        if self.has_buffer_views:
+            indexed_key = key.parse_int() ?? -1
+            if indexed_key >= 0:
+                match self.get_object_property(obj_id, "__simple_typed_array_buffer"):
+                    JsValue.Number(buffer_id_value):
+                        var byte_offset = 0
+                        var byte_length = -1
+                        match self.get_object_property(obj_id, "byteOffset"):
+                            JsValue.Number(offset_value):
+                                byte_offset = f64_to_i64(offset_value)
+                            _:
+                                pass_dn
+                        match self.get_object_property(obj_id, "byteLength"):
+                            JsValue.Number(length_value):
+                                byte_length = f64_to_i64(length_value)
+                            _:
+                                pass_dn
+                        if byte_length >= 0 and indexed_key >= byte_length:
+                            return JsValue.Undefined
+                        val backing_index = indexed_key + byte_offset
+                        val backing_value = self.get_object_property(f64_to_i64(buffer_id_value), backing_index.to_text())
+                        match backing_value:
+                            JsValue.Undefined:
+                                if byte_length >= 0:
+                                    return JsValue.Number(v: 0.0)
+                            _:
+                                pass_dn
+                        return backing_value
+                    _:
+                        pass_dn
+                match self.get_object_property(obj_id, "__simple_array_buffer"):
+                    JsValue.Boolean(is_buffer):
+                        if is_buffer:
+                            val early_i = self.object_store.find_prop_slot(obj_id, key)
+                            if early_i >= 0:
+                                return self.object_store.slot_value(early_i)
+                            match self.get_object_property(obj_id, "byteLength"):
+                                JsValue.Number(byte_length):
+                                    if indexed_key < f64_to_i64(byte_length):
+                                        return JsValue.Number(v: 0.0)
+                                _:
+                                    pass_dn
+                    _:
+                        pass_dn
+        # The window object is the global scope (todo 635): a declared global
+        # is read from its binding, so `gw = 6` shows as `window.gw`. Attached
+        # host globals (`window`, `document`, ...) cannot be shadowed via
+        # `global_env` (matching `_script_binding`).
+        if obj_id == self.host_window_id and obj_id >= 0:
+            if not self._host_global_attached(key):
+                if val Some(bound) = self.env_stack.get_var_scope_binding(key):
+                    return bound
+        val slot = self.object_store.find_prop_slot(obj_id, key)
+        if slot >= 0:
+            return self.object_store.slot_value(slot)
+        if indexed_key >= 0:
+            match self.get_object_property(obj_id, "__simple_array_buffer"):
+                JsValue.Boolean(is_buffer):
+                    if is_buffer:
+                        match self.get_object_property(obj_id, "byteLength"):
+                            JsValue.Number(byte_length):
+                                if indexed_key < f64_to_i64(byte_length):
+                                    return JsValue.Number(v: 0.0)
+                            _:
+                                pass_dn
+                _:
+                    pass_dn
+        # The window object mirrors the global scope: a top-level `var X`
+        # or undeclared assignment is readable as `window.X`. Miss path only.
+        if (obj_id == self.host_window_id or obj_id == self.standalone_global_id) and obj_id >= 0:
+            if key == "globalThis":
+                return JsValue.Object(id: obj_id)
+            if obj_id == self.host_window_id and (key == "window" or key == "self"):
+                return JsValue.Object(id: self.host_window_id)
+            if self.node_compat_enabled:
+                if key == "Buffer":
+                    return self._native_node_buffer_global()
+                if key == "process":
+                    return self._native_node_process_object()
+                if key == "require":
+                    return self._native_node_require_function()
+            if val Some(global_value) = self.lookup_global_value(key):
+                return global_value
+            # Builtins resolved by the identifier path (`Array`, `Math`,
+            # `parseInt`): UMD bundles read them off the global object
+            # (lodash `context.Array`).
+            if _js_is_builtin_global_name(key):
+                match self.eval_expression(JsExpression.Identifier(name: key), self.global_env):
+                    Ok(v): return v
+                    Err(_): pass_dn
+        JsValue.Undefined
+
+    me get_object_property_exact_key(obj_id: i64, key: text) -> JsValue:
+        # Same last-match-wins exact-key scan as before, restricted to this
+        # object's indexed slots instead of every stored property.
+        val slots = self.object_store.object_slots(obj_id)
+        var i = slots.len() - 1
+        while i >= 0:
+            val s = slots[i]
+            val prop_key = self.object_store.prop_keys[s]
+            if prop_key.len() == key.len():
+                var exact = true
+                var j = 0
+                while j < key.len():
+                    if prop_key.slice(j, j + 1) != key.slice(j, j + 1):
+                        exact = false
+                    j = j + 1
+                if exact:
+                    return self.object_store.prop_values[s]
+            i = i - 1
+        JsValue.Undefined
+
+    me set_object_property_direct(obj_id: i64, key: text, value: JsValue):
+        self.set_object_property(obj_id, key, value)
+
+    me _mark_object_frozen(obj_id: i64):
+        if self._is_object_frozen(obj_id):
+            return
+        self.object_store.append_frozen_marker(obj_id)
+
+    me _is_object_frozen(obj_id: i64) -> bool:
+        match self.get_object_property(obj_id, "__simple_frozen"):
+            JsValue.Boolean(v): v
+            _:
+                false
+
+    fn _host_global_attached(name: text) -> bool:
+        ((name == "window" and self.host_window_id >= 0)
+            or (name == "self" and self.host_window_id >= 0)
+            or (name == "document" and self.host_document_id >= 0)
+            or (name == "location" and self.host_location_id >= 0)
+            or (name == "navigator" and self.host_navigator_id >= 0)
+            or (name == "chrome" and self.host_chrome_id >= 0)
+            or (name == "sessionStorage" and self.host_session_storage_id >= 0)
+            or (name == "localStorage" and self.host_local_storage_id >= 0))
+
+    fn _is_unforgeable_host_global(name: text) -> bool:
+        (name == "window" and self.host_window_id >= 0) or (name == "document" and self.host_document_id >= 0)
+
+    fn _is_nonconfigurable_builtin_global(name: text) -> bool:
+        name == "undefined" or name == "NaN" or name == "Infinity"
+
+    fn _is_builtin_global_name(name: text) -> bool:
+        _js_is_builtin_global_name(name)
+
+    me _sync_window_global_slot(name: text, value: JsValue, non_configurable: bool):
+        if self.host_window_id < 0 or name.starts_with("__simple_") or self._host_global_attached(name):
+            return
+        self.object_store.sync_prop_slots()
+        val slot = self.object_store.find_prop_slot(self.host_window_id, name)
+        if slot >= 0:
+            if self.object_store.prop_enumerables[slot] or self.object_store.prop_configurables[slot]:
+                self.object_store.update_slot(slot, value)
+            return
+        self.object_store.append_slot(self.host_window_id, name, value)
+        self.object_store.sync_prop_slots()
+        if non_configurable:
+            val new_slot = self.object_store.find_prop_slot(self.host_window_id, name)
+            if new_slot >= 0:
+                self.object_store.set_slot_configurable(new_slot, false)
+
+    me _define_global_var(name: text, value: JsValue, non_configurable: bool):
+        if self._is_unforgeable_host_global(name) or self._host_global_attached(name):
+            return
+        self.env_stack.define_var(self.global_env, name, value)
+        self._sync_window_global_slot(name, value, non_configurable)
+
+    me _assign_var_binding(env: i64, name: text, value: JsValue) -> JsBrowserResult<JsValue>:
+        if self.env_stack.is_const_binding(env, name):
+            return self._throw_type_error("Assignment to constant variable '" + name + "'")
+        val holder = self.env_stack._resolve_above_global(env, name)
+        if holder > 0:
+            self.env_stack.set_var(env, name, value)
+            return Ok(value)
+        if self.env_stack.has_global_lexical(name):
+            self.env_stack.set_var(env, name, value)
+            return Ok(value)
+        if self._is_unforgeable_host_global(name) or self._host_global_attached(name):
+            return Ok(value)
+        self.env_stack.set_var(env, name, value)
+        self._sync_window_global_slot(name, value, false)
+        Ok(value)
+
+    me lookup_global_value(name: text) -> Option<JsValue>:
+        if val Some(found) = self.env_stack.get_var_scope_binding(name):
+            return Some(found)
+        if self.global_var_dict.has(name):
+            return Some(self.global_var_dict[name])
+        None
+
+    # Define a native method on an object
+    me define_method_on_object(obj_id: i64, method_name: text, native_id: i64):
+        val fn_idx = self._register_native(method_name, native_id)
+        self.set_object_property(obj_id, method_name, JsValue.Function(id: fn_idx))
+
+    me _define_method_on(obj_id: i64, method_name: text, native_id: i64):
+        self.define_method_on_object(obj_id, method_name, native_id)
+
+    # Initialize global environment with built-in objects and functions.
+    # Must be a `me` method on JsInterpreter — JsRuntime wrapper hits copy-semantics bug.
+    me setup_globals():
+        # Global values
+        self.define_global_value("undefined", JsValue.Undefined)
+        self.define_global_value("NaN", JsValue.Number(v: js_nan()))
+        self.define_global_value("Infinity", JsValue.Number(v: js_infinity()))
+
+        # Global functions (native IDs from runtime.spl)
+        self._define_global_native("parseInt", -10)
+        self._define_global_native("parseFloat", -11)
+        self._define_global_native("isNaN", -12)
+        self._define_global_native("isFinite", -13)
+        self._setup_symbol_global()
+        self._setup_proxy_and_reflect()
+        # fetch global: parity with the pre-split common runtime
+        # (std.common.js.engine.runtime JsRuntime.initialize installed it
+        # unconditionally). Without a host window the native handler fails
+        # closed (returns Undefined), so a bare runtime is safe.
+        self._define_global_native("fetch", -50)
+
+        # console object
+        val console_id = self.create_object()
+        self._define_method_on(console_id, "log", -1)
+        self._define_method_on(console_id, "error", -2)
+        self._define_method_on(console_id, "warn", -3)
+        self.define_global_value("console", JsValue.Object(id: console_id))
+
+        # Math and JSON namespace objects
+        self._js_builtin_namespace("Math")
+        self._js_builtin_namespace("JSON")
+
+        # Timer stubs
+        self._define_global_native("setTimeout", -40)
+        self._define_global_native("setInterval", -41)
+        self._define_global_native("clearTimeout", -42)
+        self._define_global_native("clearInterval", -43)
+        self._define_global_native("requestAnimationFrame", NATIVE_REQUEST_ANIMATION_FRAME)
+        self._define_global_native("cancelAnimationFrame", NATIVE_CANCEL_ANIMATION_FRAME)
+        self._define_global_native("setImmediate", -201)
+        self._define_global_native("clearImmediate", -202)
+        # HTML queueMicrotask (NATIVE_QUEUE_MICROTASK, jobs/promise_jobs.spl).
+        self._define_global_native("queueMicrotask", -901)
+
+        # Binary data and text encoding constructors (ES2015 / WHATWG
+        # globals; TextEncoder.encodeInto and TextDecoder.decode take Uint8Array)
+        self._define_global_native("ArrayBuffer", NATIVE_ARRAY_BUFFER_CONSTRUCTOR)
+        self._define_global_native("Uint8Array", NATIVE_UINT8_ARRAY_CONSTRUCTOR)
+        self._define_global_native("TextEncoder", -86)
+        self._define_global_native("TextDecoder", -88)
+        self._define_global_native("DataView", -168)
+
+        # Error constructors: one body-less function per type (distinct
+        # identity for instanceof and aliases), each with a prototype that
+        # holds hidden `name`/`message` and links to Error.prototype, which
+        # carries `toString`.
+        var error_proto_id = -1
+        for err_name in ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError"]:
+            val err_fn_id = self.functions.len()
+            self.functions.push(JsFunction(name: err_name, params: ["message"], body: [], closure_env: -1, is_arrow: false, uses_arguments: false))
+            val err_proto_id = self.create_object()
+            self.object_store.sync_prop_slots()
+            if error_proto_id < 0:
+                error_proto_id = err_proto_id
+                val to_string_fn = JsValue.Function(id: self._register_native("toString", NATIVE_ERROR_TO_STRING))
+                self.object_store.append_hidden_slot(err_proto_id, "toString", to_string_fn)
+                self.object_store.append_hidden_slot(err_proto_id, "message", JsValue.String(v: ""))
+            else:
+                self.object_store.append_hidden_slot(err_proto_id, "__proto__", JsValue.Object(id: error_proto_id))
+            self.object_store.append_hidden_slot(err_proto_id, "name", JsValue.String(v: err_name))
+            self.object_store.sync_prop_slots()
+            self._register_class_proto(err_fn_id, err_proto_id)
+            self.define_global_value(err_name, JsValue.Function(id: err_fn_id))
+
+    # The `Math` / `JSON` globals as namespace objects (created on first
+    # read, or by setup_globals). Every method is a callable value, so a call
+    # through any receiver holding the namespace (`var J = JSON`, a bytecode
+    # register) dispatches like `JSON.stringify(..)`: JSON methods are
+    # NATIVE_STATIC_METHOD stubs that re-enter the call-site implementation.
+    me _js_builtin_namespace(name: text) -> JsValue:
+        if val Some(v) = self.lookup_global_value(name):
+            return v
+        val ns_id = self.create_object()
+        if name == "JSON":
+            self.set_object_property(ns_id, "parse", self._static_method_value("JSON", "parse"))
+            self.set_object_property(ns_id, "stringify", self._static_method_value("JSON", "stringify"))
+        else:
+            self.set_object_property(ns_id, "PI", JsValue.Number(v: 3.141592653589793))
+            self.set_object_property(ns_id, "E", JsValue.Number(v: 2.718281828459045))
+            self.set_object_property(ns_id, "SQRT2", JsValue.Number(v: 1.4142135623730951))
+            self._define_method_on(ns_id, "floor", -20)
+            self._define_method_on(ns_id, "ceil", -21)
+            self._define_method_on(ns_id, "round", -22)
+            self._define_method_on(ns_id, "random", -23)
+            self._define_method_on(ns_id, "abs", -24)
+            self._define_method_on(ns_id, "max", -25)
+            self._define_method_on(ns_id, "min", -26)
+            self._define_method_on(ns_id, "sqrt", -27)
+            self._define_method_on(ns_id, "pow", -28)
+            self._define_method_on(ns_id, "clamp", -29)
+            self.set_object_property(ns_id, "LN2", JsValue.Number(v: 0.6931471805599453))
+            self.set_object_property(ns_id, "LN10", JsValue.Number(v: 2.302585092994046))
+            self.set_object_property(ns_id, "LOG2E", JsValue.Number(v: 1.4426950408889634))
+            self.set_object_property(ns_id, "LOG10E", JsValue.Number(v: 0.4342944819032518))
+            self.set_object_property(ns_id, "SQRT1_2", JsValue.Number(v: 0.7071067811865476))
+            var math_ext_i = 0
+            while math_ext_i < JS_MATH_EXT_NAMES.len():
+                self._define_method_on(ns_id, JS_MATH_EXT_NAMES[math_ext_i], NATIVE_MATH_EXT_LAST - math_ext_i)
+                math_ext_i = math_ext_i + 1
+        val ns = JsValue.Object(id: ns_id)
+        self.define_global_value(name, ns)
+        ns
+
+    me _setup_symbol_global() -> JsValue:
+        if val Some(existing) = self.lookup_global_value("Symbol"):
+            return existing
+        val sym_fn_id = self._register_native("Symbol", NATIVE_SYMBOL_CONSTRUCTOR)
+        val sym_fn = JsValue.Function(id: sym_fn_id)
+        val sym_proto_id = self.create_object()
+        self.object_store.mark_proto_object(sym_proto_id)
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(sym_proto_id, "constructor", sym_fn)
+        self.object_store.sync_prop_slots()
+        self._register_class_proto(sym_fn_id, sym_proto_id)
+        val sym_prop_id = self._fn_prop_id(sym_fn_id, true)
+        self.set_object_property(sym_prop_id, "prototype", JsValue.Object(id: sym_proto_id))
+        self.set_object_property(sym_prop_id, "for", self._static_method_value("Symbol", "for"))
+        self._define_method_on(sym_prop_id, "keyFor", NATIVE_SYMBOL_KEY_FOR)
+        for wk in ["iterator", "asyncIterator", "toPrimitive", "toStringTag", "hasInstance", "isConcatSpreadable", "match", "replace", "search", "species", "split", "unscopables"]:
+            self.set_object_property(sym_prop_id, wk, JsValue.String(v: "Symbol." + wk))
+        self.define_global_value("Symbol", sym_fn)
+        sym_fn
+
+    me _setup_proxy_and_reflect():
+        if self.lookup_global_value("Proxy").is_none():
+            val proxy_fn_id = self._register_native("Proxy", NATIVE_PROXY_CONSTRUCTOR)
+            val proxy_fn = JsValue.Function(id: proxy_fn_id)
+            val proxy_prop_id = self._fn_prop_id(proxy_fn_id, true)
+            self._define_method_on(proxy_prop_id, "revocable", NATIVE_PROXY_REVOCABLE)
+            self.define_global_value("Proxy", proxy_fn)
+        if self.lookup_global_value("Reflect").is_none():
+            val refl_id = self.create_object()
+            self._define_method_on(refl_id, "ownKeys", NATIVE_REFLECT_OWN_KEYS)
+            self._define_method_on(refl_id, "getOwnPropertyDescriptor", NATIVE_REFLECT_GET_OWN_PROPERTY_DESCRIPTOR)
+            self._define_method_on(refl_id, "get", NATIVE_REFLECT_GET)
+            self._define_method_on(refl_id, "set", NATIVE_REFLECT_SET)
+            self._define_method_on(refl_id, "has", NATIVE_REFLECT_HAS)
+            self._define_method_on(refl_id, "deleteProperty", NATIVE_REFLECT_DELETE_PROPERTY)
+            self._define_method_on(refl_id, "apply", NATIVE_REFLECT_APPLY)
+            self.define_global_value("Reflect", JsValue.Object(id: refl_id))
+
+export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+
+# Globals the identifier path defines on demand rather than as stored
+# bindings; readable as `window.<name>` too.
+fn _js_is_builtin_global_name(name: text) -> bool:
+    name == "Array" or name == "Object" or name == "Function" or name == "String" or name == "Number" or name == "Boolean" or name == "Symbol" or name == "Proxy" or name == "Reflect" or name == "Math" or name == "JSON" or name == "Date" or name == "RegExp" or name == "Error" or name == "TypeError" or name == "RangeError" or name == "ReferenceError" or name == "SyntaxError" or name == "Promise" or name == "parseInt" or name == "parseFloat" or name == "isNaN" or name == "isFinite" or name == "setTimeout" or name == "clearTimeout" or name == "setInterval" or name == "clearInterval" or name == "setImmediate" or name == "clearImmediate" or name == "queueMicrotask" or name == "requestAnimationFrame" or name == "cancelAnimationFrame" or name == "encodeURIComponent" or name == "decodeURIComponent" or name == "console" or name == "Uint8Array" or name == "ArrayBuffer" or name == "DataView" or name == "TextEncoder" or name == "TextDecoder" or name == "fetch" or name == "Map" or name == "Set" or name == "WeakMap" or name == "WeakSet"
+
+# Date, Map, Set, WeakMap and WeakSet as JS source, installed into the global
+# scope on the first lookup of one of those names (`_install_builtin_polyfills`).
+# The source runs in a private scope: only the five constructors become
+# globals, the `__sd_*` / `__simple_map_*` helpers stay invisible to the page.
+# Instance state lives in hidden (non-enumerable) `__simple_*` slots, so
+# Object.keys / for-in / JSON.stringify do not see it; `size` is a getter.
+# ponytail: Date is UTC-only (no local zone: local getters equal the UTC ones,
+# and Date.parse reads a string without an offset as UTC) with a deterministic clock (`__simple_now` =
+# JS_CLOCK_EPOCH_MS + the session's virtual timer time, so advance_time moves
+# it); keys()/values()/entries() return arrays, not iterators. Upgrade: native
+# Date with a host time zone, and the iterator protocol once the JS async lane
+# lands generators/iterators.
+pub val JS_BUILTIN_POLYFILL_SOURCE = r"""
+function __sp_hide(o, k, v) { Object.defineProperty(o, k, {value: v, writable: true, enumerable: false, configurable: true}); }
+function __sp_is_obj(v) { var t = typeof v; return (t === "object" && v !== null) || t === "function"; }
+function __sd_div(a, b) { return Math.floor(a / b); }
+function __sd_opt(v, d) { return v === undefined ? d : Number(v); }
+function __sd_clip(t) { return (t !== t || t > 8640000000000000 || t < -8640000000000000) ? NaN : Math.trunc(t) + 0; }
+function __sd_days_from_civil(y, m, d) { y = m <= 2 ? y - 1 : y; var era = __sd_div(y, 400); var yoe = y - era * 400; var mp = (m + 9) % 12; var doy = __sd_div(153 * mp + 2, 5) + d - 1; var doe = yoe * 365 + __sd_div(yoe, 4) - __sd_div(yoe, 100) + doy; return era * 146097 + doe - 719468; }
+function __sd_civil(days) { var z = days + 719468; var era = __sd_div(z, 146097); var doe = z - era * 146097; var yoe = __sd_div(doe - __sd_div(doe, 1460) + __sd_div(doe, 36524) - __sd_div(doe, 146096), 365); var doy = doe - (365 * yoe + __sd_div(yoe, 4) - __sd_div(yoe, 100)); var mp = __sd_div(5 * doy + 2, 153); var d = doy - __sd_div(153 * mp + 2, 5) + 1; var m = mp < 10 ? mp + 3 : mp - 9; var y = yoe + era * 400; return [m <= 2 ? y + 1 : y, m, d]; }
+function __sd_make(y, mo, d, h, mi, s, ms) { var ym = y + __sd_div(mo, 12); var mn = mo - __sd_div(mo, 12) * 12; return (__sd_days_from_civil(ym, mn + 1, 1) + d - 1) * 86400000 + h * 3600000 + mi * 60000 + s * 1000 + ms; }
+function __sd_fields(t) { var days = __sd_div(t, 86400000); var msd = t - days * 86400000; var c = __sd_civil(days); return [c[0], c[1] - 1, c[2], __sd_div(msd, 3600000), __sd_div(msd, 60000) % 60, __sd_div(msd, 1000) % 60, msd % 1000, ((days % 7) + 11) % 7]; }
+function __sd_field(dt, i) { var t = dt.__simple_t; if (t !== t) { return NaN; } return __sd_fields(t)[i]; }
+function __sd_set(dt, idx, vals) { var t = dt.__simple_t; if (t !== t) { if (idx !== 0) { return NaN; } t = 0; } var f = __sd_fields(t); for (var i = 0; i < vals.length; i = i + 1) { if (vals[i] !== undefined) { f[idx + i] = Number(vals[i]); } } dt.__simple_t = __sd_clip(__sd_make(f[0], f[1], f[2], f[3], f[4], f[5], f[6])); return dt.__simple_t; }
+function __sd_pad(n, w) { var s = String(Math.abs(n)); while (s.length < w) { s = "0" + s; } return n < 0 ? "-" + s : s; }
+function __sd_digits(s, a, b) { var t = s.slice(a, b); if (t.length !== b - a || t.length === 0) { return NaN; } for (var i = 0; i < t.length; i = i + 1) { var c = t.charCodeAt(i); if (c < 48 || c > 57) { return NaN; } } return Number(t); }
+// ISO 8601 (Date Time String Format), with +/-YYYYYY extended years. This
+// engine is UTC-only: a date-time with no offset is read as UTC, not local.
+function __sd_parse_iso(s) {
+  var y; var p;
+  var c0 = s.charAt(0);
+  if (c0 === "+" || c0 === "-") { y = __sd_digits(s, 1, 7); if (c0 === "-") { if (y === 0) { return NaN; } y = -y; } p = 7; }
+  else { y = __sd_digits(s, 0, 4); p = 4; }
+  if (y !== y) { return NaN; }
+  var mo = 1; var d = 1; var h = 0; var mi = 0; var sec = 0; var ms = 0;
+  if (s.charAt(p) === "-") { mo = __sd_digits(s, p + 1, p + 3); p = p + 3; if (s.charAt(p) === "-") { d = __sd_digits(s, p + 1, p + 3); p = p + 3; } }
+  if (s.charAt(p) === "T" || s.charAt(p) === " ") {
+    if (s.charAt(p + 3) !== ":") { return NaN; }
+    h = __sd_digits(s, p + 1, p + 3); mi = __sd_digits(s, p + 4, p + 6); p = p + 6;
+    if (s.charAt(p) === ":") {
+      sec = __sd_digits(s, p + 1, p + 3); p = p + 3;
+      if (s.charAt(p) === ".") { var q = p + 1; while (q < s.length && s.charCodeAt(q) >= 48 && s.charCodeAt(q) <= 57) { q = q + 1; } ms = Math.floor(Number("0." + s.slice(p + 1, q)) * 1000); p = q; }
+    }
+  }
+  var off = 0;
+  if (s.charAt(p) === "Z") { p = p + 1; }
+  else if (p > 7 && (s.charAt(p) === "+" || s.charAt(p) === "-")) { var sign = s.charAt(p) === "-" ? -1 : 1; var oh = __sd_digits(s, p + 1, p + 3); var om = s.charAt(p + 3) === ":" ? __sd_digits(s, p + 4, p + 6) : __sd_digits(s, p + 3, p + 5); off = sign * (oh * 60 + om); p = s.length; }
+  if (p !== s.length || mo !== mo || d !== d || h !== h || mi !== mi || sec !== sec || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || sec > 59) { return NaN; }
+  return __sd_clip(__sd_make(y, mo - 1, d, h, mi, sec, ms) - off * 60000);
+}
+var __sd_month_names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+var __sd_day_names = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+// "+hhmm" / "-hh:mm" -> minutes east of UTC, NaN when malformed.
+function __sd_offset(t) { var sign = t.charAt(0) === "-" ? -1 : 1; var oh; var om; if (t.charAt(3) === ":") { oh = __sd_digits(t, 1, 3); om = __sd_digits(t, 4, 6); if (t.length !== 6) { return NaN; } } else { oh = __sd_digits(t, 1, 3); om = __sd_digits(t, 3, 5); if (t.length !== 5) { return NaN; } } return sign * (oh * 60 + om); }
+// The implementation-defined forms browsers accept, enough to round-trip
+// toString() and toUTCString(): "Wed Jan 15 2020 10:20:30 GMT+0000 (...)",
+// "Wed, 15 Jan 2020 10:20:30 GMT", "Jan 1, 2020", "2 Jan 2020",
+// "2020/01/02 10:00". No local zone: a missing offset means UTC.
+function __sd_parse_loose(s) {
+  var paren = s.indexOf("(");
+  if (paren >= 0) { s = s.slice(0, paren); }
+  var toks = []; var cur = "";
+  for (var i = 0; i <= s.length; i = i + 1) {
+    var ch = i < s.length ? s.charAt(i) : " ";
+    if (ch === " " || ch === ",") { if (cur.length > 0) { toks.push(cur); } cur = ""; } else { cur = cur + ch; }
+  }
+  var y = NaN; var mo = NaN; var d = NaN; var h = 0; var mi = 0; var sec = 0; var ms = 0; var off = 0; var pm = -1; var nums = [];
+  for (var j = 0; j < toks.length; j = j + 1) {
+    var t = toks[j]; var lo = t.toLowerCase();
+    if (t.indexOf(":") > 0) {
+      var parts = t.split(":");
+      if (parts.length > 3) { return NaN; }
+      h = __sd_digits(parts[0], 0, parts[0].length); mi = __sd_digits(parts[1], 0, parts[1].length);
+      if (parts.length === 3) { var sp = parts[2].split("."); sec = __sd_digits(sp[0], 0, sp[0].length); if (sp.length === 2) { ms = Math.floor(Number("0." + sp[1]) * 1000); } }
+      if (h !== h || mi !== mi || sec !== sec || ms !== ms) { return NaN; }
+    } else if (t.indexOf("/") > 0) {
+      var sl = t.split("/");
+      if (sl.length !== 3) { return NaN; }
+      if (sl[0].length >= 3) { y = __sd_digits(sl[0], 0, sl[0].length); mo = __sd_digits(sl[1], 0, sl[1].length); d = __sd_digits(sl[2], 0, sl[2].length); }
+      else { mo = __sd_digits(sl[0], 0, sl[0].length); d = __sd_digits(sl[1], 0, sl[1].length); y = __sd_digits(sl[2], 0, sl[2].length); }
+      if (y !== y || mo !== mo || d !== d) { return NaN; }
+    } else if (lo === "gmt" || lo === "utc" || lo === "ut" || lo === "z") {
+    } else if (lo.slice(0, 3) === "gmt" || lo.slice(0, 3) === "utc") {
+      off = __sd_offset(t.slice(3)); if (off !== off) { return NaN; }
+    } else if (t.charAt(0) === "+" || (t.charAt(0) === "-" && j > 0)) {
+      off = __sd_offset(t); if (off !== off) { return NaN; }
+    } else if (lo === "am" || lo === "pm") {
+      pm = lo === "pm" ? 1 : 0;
+    } else if (__sd_digits(t, 0, t.length) === __sd_digits(t, 0, t.length)) {
+      nums.push(t);
+    } else {
+      var mi3 = __sd_month_names.indexOf(lo.slice(0, 3));
+      if (mi3 >= 0 && mo !== mo) { mo = mi3 + 1; }
+      else if (__sd_day_names.indexOf(lo.slice(0, 3)) < 0) { return NaN; }
+    }
+  }
+  for (var k = 0; k < nums.length; k = k + 1) {
+    var n = Number(nums[k]);
+    if ((nums[k].length >= 3 || n > 31) && y !== y) { y = n; }
+    else if (d !== d) { d = n; }
+    else if (y !== y) { y = nums[k].length <= 2 ? (n < 50 ? 2000 + n : 1900 + n) : n; }
+    else { return NaN; }
+  }
+  if (pm === 1 && h < 12) { h = h + 12; } else if (pm === 0 && h === 12) { h = 0; }
+  if (y !== y || mo !== mo || d !== d || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || sec > 59) { return NaN; }
+  return __sd_clip(__sd_make(y, mo - 1, d, h, mi, sec, ms) - off * 60000);
+}
+function __sd_parse(text) { var s = String(text).trim(); var t = __sd_parse_iso(s); return t === t ? t : __sd_parse_loose(s); }
+var __sd_days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+var __sd_months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+class Date {
+  constructor(a, b, c, d, e, f, g) {
+    var t;
+    if (arguments.length === 0) { t = __simple_now(); }
+    else if (arguments.length === 1) {
+      if (typeof a === "object" && a !== null && a.__simple_t !== undefined) { t = a.__simple_t; }
+      else if (typeof a === "string") { t = __sd_parse(a); }
+      else { t = __sd_clip(Number(a)); }
+    } else {
+      var y = Number(a);
+      if (y >= 0 && y <= 99 && Math.trunc(y) === y) { y = 1900 + y; }
+      t = __sd_clip(__sd_make(y, Number(b), __sd_opt(c, 1), __sd_opt(d, 0), __sd_opt(e, 0), __sd_opt(f, 0), __sd_opt(g, 0)));
+    }
+    __sp_hide(this, "__simple_t", t);
+  }
+  getTime() { return this.__simple_t; }
+  valueOf() { return this.__simple_t; }
+  getFullYear() { return __sd_field(this, 0); }
+  getMonth() { return __sd_field(this, 1); }
+  getDate() { return __sd_field(this, 2); }
+  getHours() { return __sd_field(this, 3); }
+  getMinutes() { return __sd_field(this, 4); }
+  getSeconds() { return __sd_field(this, 5); }
+  getMilliseconds() { return __sd_field(this, 6); }
+  getDay() { return __sd_field(this, 7); }
+  getUTCFullYear() { return __sd_field(this, 0); }
+  getUTCMonth() { return __sd_field(this, 1); }
+  getUTCDate() { return __sd_field(this, 2); }
+  getUTCHours() { return __sd_field(this, 3); }
+  getUTCMinutes() { return __sd_field(this, 4); }
+  getUTCSeconds() { return __sd_field(this, 5); }
+  getUTCMilliseconds() { return __sd_field(this, 6); }
+  getUTCDay() { return __sd_field(this, 7); }
+  getTimezoneOffset() { return this.__simple_t !== this.__simple_t ? NaN : 0; }
+  setTime(t) { this.__simple_t = __sd_clip(Number(t)); return this.__simple_t; }
+  setFullYear(y, m, d) { return __sd_set(this, 0, [y, m, d]); }
+  setMonth(m, d) { return __sd_set(this, 1, [m, d]); }
+  setDate(d) { return __sd_set(this, 2, [d]); }
+  setHours(h, m, s, ms) { return __sd_set(this, 3, [h, m, s, ms]); }
+  setMinutes(m, s, ms) { return __sd_set(this, 4, [m, s, ms]); }
+  setSeconds(s, ms) { return __sd_set(this, 5, [s, ms]); }
+  setMilliseconds(ms) { return __sd_set(this, 6, [ms]); }
+  setUTCFullYear(y, m, d) { return __sd_set(this, 0, [y, m, d]); }
+  setUTCMonth(m, d) { return __sd_set(this, 1, [m, d]); }
+  setUTCDate(d) { return __sd_set(this, 2, [d]); }
+  setUTCHours(h, m, s, ms) { return __sd_set(this, 3, [h, m, s, ms]); }
+  setUTCMinutes(m, s, ms) { return __sd_set(this, 4, [m, s, ms]); }
+  setUTCSeconds(s, ms) { return __sd_set(this, 5, [s, ms]); }
+  setUTCMilliseconds(ms) { return __sd_set(this, 6, [ms]); }
+  toISOString() {
+    if (this.__simple_t !== this.__simple_t) { throw new RangeError("Invalid time value"); }
+    var f = __sd_fields(this.__simple_t);
+    var ys = (f[0] >= 0 && f[0] <= 9999) ? __sd_pad(f[0], 4) : (f[0] < 0 ? "-" : "+") + __sd_pad(Math.abs(f[0]), 6);
+    return ys + "-" + __sd_pad(f[1] + 1, 2) + "-" + __sd_pad(f[2], 2) + "T" + __sd_pad(f[3], 2) + ":" + __sd_pad(f[4], 2) + ":" + __sd_pad(f[5], 2) + "." + __sd_pad(f[6], 3) + "Z";
+  }
+  toJSON() { return this.__simple_t !== this.__simple_t ? null : this.toISOString(); }
+  toDateString() { if (this.__simple_t !== this.__simple_t) { return "Invalid Date"; } var f = __sd_fields(this.__simple_t); return __sd_days[f[7]] + " " + __sd_months[f[1]] + " " + __sd_pad(f[2], 2) + " " + __sd_pad(f[0], 4); }
+  toTimeString() { if (this.__simple_t !== this.__simple_t) { return "Invalid Date"; } var f = __sd_fields(this.__simple_t); return __sd_pad(f[3], 2) + ":" + __sd_pad(f[4], 2) + ":" + __sd_pad(f[5], 2) + " GMT+0000 (Coordinated Universal Time)"; }
+  toString() { if (this.__simple_t !== this.__simple_t) { return "Invalid Date"; } return this.toDateString() + " " + this.toTimeString(); }
+  toUTCString() { if (this.__simple_t !== this.__simple_t) { return "Invalid Date"; } var f = __sd_fields(this.__simple_t); return __sd_days[f[7]] + ", " + __sd_pad(f[2], 2) + " " + __sd_months[f[1]] + " " + __sd_pad(f[0], 4) + " " + __sd_pad(f[3], 2) + ":" + __sd_pad(f[4], 2) + ":" + __sd_pad(f[5], 2) + " GMT"; }
+  toGMTString() { return this.toUTCString(); }
+  toLocaleDateString() { if (this.__simple_t !== this.__simple_t) { return "Invalid Date"; } var f = __sd_fields(this.__simple_t); return (f[1] + 1) + "/" + f[2] + "/" + f[0]; }
+  toLocaleTimeString() { if (this.__simple_t !== this.__simple_t) { return "Invalid Date"; } var f = __sd_fields(this.__simple_t); var h12 = f[3] % 12 === 0 ? 12 : f[3] % 12; return h12 + ":" + __sd_pad(f[4], 2) + ":" + __sd_pad(f[5], 2) + (f[3] < 12 ? " AM" : " PM"); }
+  toLocaleString() { if (this.__simple_t !== this.__simple_t) { return "Invalid Date"; } return this.toLocaleDateString() + ", " + this.toLocaleTimeString(); }
+}
+Date.now = function() { return __simple_now(); };
+Date.parse = function(s) { return __sd_parse(s); };
+Date.UTC = function(y, m, d, h, mi, s, ms) { var yy = Number(y); if (yy >= 0 && yy <= 99 && Math.trunc(yy) === yy) { yy = 1900 + yy; } return __sd_clip(__sd_make(yy, __sd_opt(m, 0), __sd_opt(d, 1), __sd_opt(h, 0), __sd_opt(mi, 0), __sd_opt(s, 0), __sd_opt(ms, 0))); };
+var __simple_map_seq = 0;
+// The SameValueZero key of a Map entry; objects get a hidden id.
+function __simple_map_key(k) {
+  if (k === null) { return "null"; }
+  var t = typeof k;
+  if (t === "object" || t === "function") {
+    if (!Object.prototype.hasOwnProperty.call(k, "__simple_map_id")) { __simple_map_seq = __simple_map_seq + 1; Object.defineProperty(k, "__simple_map_id", {value: __simple_map_seq}); }
+    return "o" + k.__simple_map_id;
+  }
+  if (t === "number") { if (k !== k) { return "NaN"; } if (k === 0) { return "n0"; } }
+  return t.charAt(0) + String(k);
+}
+// A deleted Map slot. Entries live in insertion-ordered parallel arrays plus a
+// key -> slot index; delete leaves a hole and an undefined index entry (O(1):
+// removing a property rewrites the whole object store); the arrays and index
+// are rebuilt once holes outnumber live entries, never during a forEach.
+var __simple_map_hole = {};
+class Map {
+  constructor(init) {
+    __sp_hide(this, "__simple_map_k", []); __sp_hide(this, "__simple_map_v", []); __sp_hide(this, "__simple_map_i", {});
+    __sp_hide(this, "__simple_map_n", 0); __sp_hide(this, "__simple_map_holes", 0); __sp_hide(this, "__simple_map_iter", 0);
+    if (init !== undefined && init !== null) { var a = Array.from(init); for (var i = 0; i < a.length; i = i + 1) { this.set(a[i][0], a[i][1]); } }
+  }
+  get(k) { var i = this.__simple_map_i[__simple_map_key(k)]; return i === undefined ? undefined : this.__simple_map_v[i]; }
+  has(k) { return this.__simple_map_i[__simple_map_key(k)] !== undefined; }
+  set(k, v) {
+    var key = __simple_map_key(k); var i = this.__simple_map_i[key];
+    if (i === undefined) { this.__simple_map_i[key] = this.__simple_map_k.length; this.__simple_map_k.push(k); this.__simple_map_v.push(v); this.__simple_map_n = this.__simple_map_n + 1; }
+    else { this.__simple_map_v[i] = v; }
+    return this;
+  }
+  delete(k) {
+    var key = __simple_map_key(k); var i = this.__simple_map_i[key];
+    if (i === undefined) { return false; }
+    this.__simple_map_i[key] = undefined;
+    this.__simple_map_k[i] = __simple_map_hole; this.__simple_map_v[i] = undefined;
+    this.__simple_map_n = this.__simple_map_n - 1; this.__simple_map_holes = this.__simple_map_holes + 1;
+    if (this.__simple_map_iter === 0 && this.__simple_map_holes > 8 && this.__simple_map_holes > this.__simple_map_n) { this.__simple_compact(); }
+    return true;
+  }
+  __simple_compact() {
+    var ok = this.__simple_map_k; var ov = this.__simple_map_v; var nk = []; var nv = []; this.__simple_map_i = {};
+    for (var j = 0; j < ok.length; j = j + 1) { if (ok[j] !== __simple_map_hole) { this.__simple_map_i[__simple_map_key(ok[j])] = nk.length; nk.push(ok[j]); nv.push(ov[j]); } }
+    this.__simple_map_k = nk; this.__simple_map_v = nv; this.__simple_map_holes = 0;
+  }
+  clear() { this.__simple_map_k = []; this.__simple_map_v = []; this.__simple_map_i = {}; this.__simple_map_n = 0; this.__simple_map_holes = 0; }
+  // Live iteration: entries added during the walk are visited, deleted ones skipped.
+  forEach(cb, self) {
+    this.__simple_map_iter = this.__simple_map_iter + 1;
+    try { for (var i = 0; i < this.__simple_map_k.length; i = i + 1) { var k = this.__simple_map_k[i]; if (k !== __simple_map_hole) { cb.call(self, this.__simple_map_v[i], k, this); } } }
+    finally { this.__simple_map_iter = this.__simple_map_iter - 1; }
+  }
+  keys() { var out = []; var ks = this.__simple_map_k; for (var i = 0; i < ks.length; i = i + 1) { if (ks[i] !== __simple_map_hole) { out.push(ks[i]); } } return out; }
+  values() { var out = []; var ks = this.__simple_map_k; for (var i = 0; i < ks.length; i = i + 1) { if (ks[i] !== __simple_map_hole) { out.push(this.__simple_map_v[i]); } } return out; }
+  entries() { var out = []; var ks = this.__simple_map_k; for (var i = 0; i < ks.length; i = i + 1) { if (ks[i] !== __simple_map_hole) { out.push([ks[i], this.__simple_map_v[i]]); } } return out; }
+  // What Array.from / Object.fromEntries / new Map(map) iterate.
+  __simple_iter() { return this.entries(); }
+}
+class Set {
+  constructor(init) {
+    __sp_hide(this, "__simple_setv", new Map());
+    if (init !== undefined && init !== null) { var a = Array.from(init); for (var i = 0; i < a.length; i = i + 1) { this.add(a[i]); } }
+  }
+  add(v) { this.__simple_setv.set(v, v); return this; }
+  has(v) { return this.__simple_setv.has(v); }
+  delete(v) { return this.__simple_setv.delete(v); }
+  clear() { this.__simple_setv.clear(); }
+  forEach(cb, self) { var s = this; this.__simple_setv.forEach(function(v) { cb.call(self, v, v, s); }); }
+  values() { return this.__simple_setv.keys(); }
+  keys() { return this.__simple_setv.keys(); }
+  entries() { var vs = this.__simple_setv.keys(); var out = []; for (var i = 0; i < vs.length; i = i + 1) { out.push([vs[i], vs[i]]); } return out; }
+  __simple_iter() { return this.__simple_setv.keys(); }
+}
+function __sp_weak_key(k, what) { if (!__sp_is_obj(k)) { throw new TypeError("Invalid value used " + what); } return k; }
+class WeakMap {
+  constructor(init) {
+    __sp_hide(this, "__simple_wm", new Map());
+    if (init !== undefined && init !== null) { var a = Array.from(init); for (var i = 0; i < a.length; i = i + 1) { this.set(a[i][0], a[i][1]); } }
+  }
+  get(k) { return __sp_is_obj(k) ? this.__simple_wm.get(k) : undefined; }
+  set(k, v) { this.__simple_wm.set(__sp_weak_key(k, "as weak map key"), v); return this; }
+  has(k) { return __sp_is_obj(k) && this.__simple_wm.has(k); }
+  delete(k) { return __sp_is_obj(k) && this.__simple_wm.delete(k); }
+}
+class WeakSet {
+  constructor(init) {
+    __sp_hide(this, "__simple_ws", new Map());
+    if (init !== undefined && init !== null) { var a = Array.from(init); for (var i = 0; i < a.length; i = i + 1) { this.add(a[i]); } }
+  }
+  add(v) { this.__simple_ws.set(__sp_weak_key(v, "in weak set"), true); return this; }
+  has(v) { return __sp_is_obj(v) && this.__simple_ws.has(v); }
+  delete(v) { return __sp_is_obj(v) && this.__simple_ws.delete(v); }
+}
+Object.defineProperty(Map.prototype, "size", {get: function() { return this.__simple_map_n; }, configurable: true});
+Object.defineProperty(Set.prototype, "size", {get: function() { return this.__simple_setv.size; }, configurable: true});
+__sp_hide(Date.prototype, "constructor", Date);
+__sp_hide(Map.prototype, "constructor", Map);
+__sp_hide(Set.prototype, "constructor", Set);
+__sp_hide(WeakMap.prototype, "constructor", WeakMap);
+__sp_hide(WeakSet.prototype, "constructor", WeakSet);
+"""
+
+# 2026-01-01T00:00:00Z: the fixed epoch of the deterministic page clock.
+pub val JS_CLOCK_EPOCH_MS: i64 = 1767225600000
+
+# Names whose first lookup installs JS_BUILTIN_POLYFILL_SOURCE.
+fn _js_is_polyfilled_builtin(name: text) -> bool:
+    name == "Date" or name == "Map" or name == "Set" or name == "WeakMap" or name == "WeakSet"

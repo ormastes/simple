@@ -1,0 +1,124 @@
+# Regression for doc/08_tracking/bug/db/codegen_ssa_cross_block_live_quadratic_memory_2026-12-10.sdn
+#
+# ssa_cross_block_live_locals threaded ONE block-wide `used_raw` array through
+# the by-value operand collectors. In compiled Simple a by-value array
+# parameter that is pushed to is copied whole, and the superseded copies are
+# not released until the codegen phase ends, so a block with N operand uses
+# cost 8*N*N/2 bytes: the 739-line unrolled SHA-512 loop body of
+# `_pbkdf2_s5_iterate` took the compiler from 0.36 GB to 2.78 GB inside this
+# one function.
+#
+# The memory bound only discriminates in a NATIVE build of this file (the
+# interpreter releases the copies as it goes). Run it natively with:
+#   <self-hosted simple> native-build --mode one-binary \
+#       --entry test/01_unit/compiler/mir_opt/ssa_cross_block_live_linear_memory_spec.spl -o <bin> && <bin>
+use std.spec
+use compiler.mir.mir_instructions.{
+    BlockId, MirBlock, MirInst, MirInstKind, MirOperand, MirOperandKind,
+    MirTerminator, MirBinOp
+}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirLocal, MirType}
+use compiler.mir_opt.var_reassign_ssa.{
+    ssa_cross_block_live_locals, ssa_param_local_ids, ssa_block_written_local_ids,
+    _ssa_collect_raw_inst_operand_locals, _ssa_collect_raw_term_operand_locals
+}
+
+use std.nogc_sync_mut.io.sysinfo_ops.{process_peak_rss_kb}
+
+fn lid(id: i64) -> LocalId:
+    LocalId(id: id)
+
+fn copied(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(lid(id)))
+
+fn moved(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Move(lid(id)))
+
+fn int_operand(value: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(value), MirType.i64()))
+
+fn add(dest: i64, left: MirOperand, right: MirOperand) -> MirInst:
+    MirInst(kind: MirInstKind.BinOp(lid(dest), MirBinOp.Add, left, right), span: None)
+
+fn declared(id: i64, kind: LocalKind = LocalKind.Var) -> MirLocal:
+    MirLocal(id: lid(id), name: None, type_: MirType.i64(), kind: kind, is_ghost: false)
+
+fn block(id: i64, instructions: [MirInst], terminator: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId.new(id), label: "b{id}", instructions: instructions, terminator: terminator)
+
+# The old block-wide accumulation is intentionally retained only in this spec,
+# as the oracle for the order and content of the result.
+fn block_wide_cross_block_live_locals(blocks: [MirBlock], mir_locals: [MirLocal]) -> [i64]:
+    if blocks.len() < 2:
+        return []
+    val params = ssa_param_local_ids(mir_locals)
+    var result: [i64] = []
+    var result_seen: Dict<i64, bool> = {}
+    for blk in blocks:
+        val written = ssa_block_written_local_ids(blk)
+        var used_raw: [i64] = []
+        for inst in blk.instructions:
+            used_raw = _ssa_collect_raw_inst_operand_locals(used_raw, inst)
+        used_raw = _ssa_collect_raw_term_operand_locals(used_raw, blk.terminator)
+        for local_id in used_raw:
+            if not result_seen.contains_key(local_id):
+                if not params.contains_key(local_id):
+                    if not written.contains_key(local_id):
+                        result_seen[local_id] = true
+                        result = result.push(local_id)
+    result
+
+# entry defines 1 and 2; the loop body holds `count` adds that each read the
+# previous temp and an entry local; the exit block returns the last temp.
+fn wide_loop_blocks(count: i64) -> [MirBlock]:
+    var body: [MirInst] = []
+    var index = 0
+    while index < count:
+        val left = if index == 0: 1 else: 100 + index - 1
+        body = body.push(add(100 + index, copied(left), copied(2)))
+        index = index + 1
+    [
+        block(0, [add(1, int_operand(3), int_operand(4)), add(2, int_operand(5), int_operand(6))],
+            MirTerminator.Goto(BlockId.new(1))),
+        block(1, body, MirTerminator.If(copied(100 + count - 1), BlockId.new(1), BlockId.new(2))),
+        block(2, [], MirTerminator.Ret(Some(copied(100 + count - 1))))
+    ]
+
+describe "SSA cross-block-live detection stays linear in block width":
+    it "matches the block-wide oracle for params, duplicates, use-before-def and multi-block uses":
+        # 0 is a parameter; 5 is used before its own def in block 1 (still
+        # block-local); 7 is used twice in block 1 and again in block 2; 9 is
+        # read by a terminator only; 8 is moved, not copied.
+        val locals = [declared(0, LocalKind.Arg(0)), declared(5), declared(6), declared(7),
+            declared(8), declared(9), declared(10), declared(11)]
+        val blocks = [
+            block(0, [add(7, copied(0), int_operand(1)), add(8, copied(0), copied(7)),
+                add(9, copied(7), copied(7))], MirTerminator.Goto(BlockId.new(1))),
+            block(1, [add(6, copied(5), copied(7)), add(5, copied(7), moved(8)),
+                add(10, copied(0), copied(6))], MirTerminator.If(copied(9), BlockId.new(1), BlockId.new(2))),
+            block(2, [add(11, copied(10), copied(7))], MirTerminator.Ret(Some(copied(11))))
+        ]
+        val live = ssa_cross_block_live_locals(blocks, locals)
+        expect(live).to_equal(block_wide_cross_block_live_locals(blocks, locals))
+        expect(live).to_equal([7, 8, 9, 10])
+
+    it "keeps the single-block fast path and the wide-loop result unchanged":
+        val locals = [declared(1), declared(2)]
+        val single = [block(0, [add(1, int_operand(1), int_operand(2))], MirTerminator.Ret(Some(copied(1))))]
+        expect(ssa_cross_block_live_locals(single, locals).len()).to_equal(0)
+        val blocks = wide_loop_blocks(300)
+        val live = ssa_cross_block_live_locals(blocks, locals)
+        expect(live).to_equal(block_wide_cross_block_live_locals(blocks, locals))
+        expect(live).to_equal([1, 2, 399])
+
+    it "scans a 12000-instruction loop body without quadratic peak memory":
+        # 24000 operand uses in one block: the block-wide accumulation peaked
+        # above 2 GiB here; the per-instruction scan stays within a few MiB.
+        val locals = [declared(1), declared(2)]
+        val blocks = wide_loop_blocks(12000)
+        val before_kib = process_peak_rss_kb()
+        val live = ssa_cross_block_live_locals(blocks, locals)
+        val grown_kib = process_peak_rss_kb() - before_kib
+        print "ssa_cross_block_live_locals peak growth: {grown_kib} KiB for 12000 instructions"
+        expect(live).to_equal([1, 2, 12099])
+        expect(grown_kib).to_be_less_than(65536)

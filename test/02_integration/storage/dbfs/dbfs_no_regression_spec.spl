@@ -1,0 +1,69 @@
+# Maps to: AC-8, AC-9
+# Run: bin/simple test test/02_integration/storage/dbfs/dbfs_no_regression_spec.spl
+
+"""
+DBFS Hosted Seam Specification
+
+Runs the same hosted mount-table contract as FAT32 so DBFS stays compatible
+with shared filesystem regression coverage.
+"""
+
+use std.spipe.*
+use std.fs_driver.types.{MountOptions, OpenFlags, ExecuteTrust}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.mount_table.{MountTable}
+use std.db.dbfs_driver.{DbFsDriver}
+use test.fixtures.storage.dbfs.hosted_fs_no_regression_shared.{
+    assert_mount_root_is_dir,
+    assert_mount_root_spelling,
+    assert_empty_mount_root,
+    create_empty_readme
+}
+
+fn make_dbfs_mounted() -> MountTable:
+    val mt = MountTable.new()
+    val dbfs = DbFsDriver.new_hosted()
+    mt.mount("/data", DriverInstance.DbFs(dbfs), MountOptions.default()).unwrap()
+    mt
+
+describe "DBFS hosted seam — mount and stat":
+    # @manual scenario evidence
+    it "DBFS volume mounts without error":
+        val mt = make_dbfs_mounted()
+        assert_mount_root_is_dir(mt, "/data")
+
+    it "stat accepts the canonical DBFS root and rejects a trailing slash":
+        val mt = make_dbfs_mounted()
+        assert_mount_root_spelling(mt, "/data")
+
+describe "DBFS hosted seam — readdir and open":
+    it "a fresh DBFS root has no directory entries":
+        val mt = make_dbfs_mounted()
+        assert_empty_mount_root(mt, "/data")
+
+    it "open on a DBFS path returns a valid handle":
+        var mt = create_empty_readme(make_dbfs_mounted(), "/data/README.TXT")
+        val handle = mt.open("/data/README.TXT", OpenFlags.read_only()).unwrap()
+        expect(handle.id > 0).to_equal(true)
+        mt.close(handle).unwrap()
+
+    it "read on DBFS returns empty content rather than erroring":
+        var mt = create_empty_readme(make_dbfs_mounted(), "/data/README.TXT")
+        val handle = mt.open("/data/README.TXT", OpenFlags.read_only()).unwrap()
+        expect(mt.read(handle, 13).unwrap()).to_equal("")
+        mt.close(handle).unwrap()
+
+    it "opens real DBFS bytes for execution without creating misses":
+        var table = make_dbfs_mounted()
+        val created = table.open("/data/program.smf", OpenFlags.create_write()).unwrap()
+        table.write(created, "SMF1").unwrap()
+        table.close(created).unwrap()
+        expect(table.stat("/data/program.smf").unwrap().size).to_equal(4)
+        val binding = table.open_for_execute("/data/program.smf", ExecuteTrust.Trusted).unwrap()
+        expect(binding.backend_name).to_equal("DbFsDriver")
+        expect(binding.size).to_equal(4)
+        expect(table.execute_binding_is_current(binding)).to_equal(true)
+        expect(table.pread(binding.file_handle, 0, binding.size).unwrap()).to_equal("SMF1")
+        table.close(binding.file_handle).unwrap()
+        expect(table.open_for_execute("/data/missing.smf", ExecuteTrust.Trusted).is_err()).to_equal(true)
+        expect(table.stat("/data/missing.smf").is_err()).to_equal(true)

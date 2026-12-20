@@ -1,0 +1,94 @@
+# @req REQ-SPK-015
+# @manual_section Whole-platform target matrix including SimpleOS and hosted OSes
+
+use std.spec.*
+use std.common.spk.format.{default_spk_limits, SpkManifestSection, SpkSimdTier}
+use std.common.spk.platform.{
+    spk_all_supported_targets, spk_parse_platform_target,
+    spk_target_executable_name, spk_target_is_simpleos
+}
+use std.common.spk.writer.{spk_library_options, build_spk_bytes}
+use std.common.crypto.purpose.{
+    ReleaseManifestV1, release_digest_sha512, sign_release_manifest_ml_dsa_87
+}
+use std.common.crypto.ml_dsa.{ml_dsa_keygen_87}
+use compiler.loader.settlement.ssmf_wire.{default_ssmf_header_v1, encode_ssmf_header_v1}
+use os.tools.pkg.spk_simpleos_adapter.{simpleos_plan_spk_install}
+use app.pkg.archive_host.{PackageHostCompatibility, _package_archive_host_from_evidence}
+
+fn _octet_list_to_u8(lst: list) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < (lst.len() as i64):
+        out.push(((lst[i] as i64) & 0xFF).to_u8())
+        i = i + 1
+    out
+
+describe "Whole-platform SPK target matrix and SimpleOS adapter":
+    it "covers Linux GNU/musl, Windows MSVC/GNU, macOS, FreeBSD, Wasm, and SimpleOS":
+        val targets = spk_all_supported_targets()
+        expect((targets.len() as i64) >= 16).to_equal(true)
+
+        val win = spk_parse_platform_target("x86_64-pc-windows-msvc").unwrap()
+        expect(spk_target_executable_name("simple_setup", win)).to_equal("simple_setup.exe")
+
+        val sos = spk_parse_platform_target("aarch64-unknown-simpleos").unwrap()
+        expect(sos.is_simpleos).to_equal(true)
+        expect(sos.install_bin_dir).to_equal("/usr/bin")
+        expect(sos.install_apps_dir).to_equal("/sys/apps")
+        expect(spk_target_executable_name("hello", sos)).to_equal("hello.spk")
+        expect(spk_target_is_simpleos("riscv64-unknown-simpleos")).to_equal(true)
+        expect(spk_target_is_simpleos("x86_64-unknown-linux-gnu")).to_equal(false)
+
+        val compat = PackageHostCompatibility(package_epoch: 3, compiler_abi: Some(7), runtime_abi: None, plugin_abi: None)
+        val sos_host = _package_archive_host_from_evidence("x86_64-unknown-simpleos|x86_64|simpleos|-", compat).unwrap()
+        expect(sos_host.triple).to_equal("x86_64-unknown-simpleos")
+        val musl_host = _package_archive_host_from_evidence("aarch64-unknown-linux-musl|aarch64|musl|-", compat).unwrap()
+        expect(musl_host.triple).to_equal("aarch64-unknown-linux-musl")
+
+    it "authenticates and plans SimpleOS /usr/bin and /sys/apps installs via ML-DSA-87":
+        val limits = default_spk_limits()
+        val settlement = encode_ssmf_header_v1(default_ssmf_header_v1(2, 0), [0xC3u8], []).unwrap()
+        val manifest = SpkManifestSection(
+            manifest_toml: "[package]\nname = \"hello\"\nversion = \"1.0.0\"\n",
+            lock_toml: None,
+            target_triple: Some("aarch64-unknown-simpleos"),
+            simd_tier: SpkSimdTier.Aarch64Neon,
+            runtime_variants: []
+        )
+        val spk_bytes = build_spk_bytes(spk_library_options(), settlement, Some(manifest), [], limits).unwrap()
+
+        var xi = []
+        var k = 0
+        while k < 32:
+            xi.push(k + 1)
+            k = k + 1
+        val kp = ml_dsa_keygen_87(xi)
+        val pk = _octet_list_to_u8(kp.0)
+        val sk = _octet_list_to_u8(kp.1)
+        val d = release_digest_sha512(spk_bytes)
+        val rel_manifest = ReleaseManifestV1(
+            schema_version: 2,
+            product: "simple.official/hello",
+            release_version: "1.0.0",
+            rollback_epoch: 5,
+            digest_algo: "sha512",
+            digest_hex: d.hex,
+            byte_length: spk_bytes.len() as i64,
+            signer_role: "release-signer",
+            sig_algo: "ml-dsa-87",
+            key_id: "sos-key-1"
+        )
+        val rnd = [7u8; 32]
+        val sig = sign_release_manifest_ml_dsa_87(sk, rel_manifest, rnd).unwrap()
+
+        val plan = simpleos_plan_spk_install(
+            spk_bytes, "hello", "1.0.0", "aarch64-unknown-simpleos", SpkSimdTier.Aarch64Neon,
+            true, pk, "sos-key-1", 1, rel_manifest, sig
+        ).unwrap()
+        expect(plan.binary_dest).to_equal("/usr/bin/hello")
+        expect(plan.digest_sha512_hex).to_equal(d.hex)
+        expect(simpleos_plan_spk_install(
+            spk_bytes, "hello", "1.0.0", "x86_64-unknown-linux-gnu", SpkSimdTier.Scalar,
+            true, pk, "sos-key-1", 1, rel_manifest, sig
+        ).is_err()).to_equal(true)

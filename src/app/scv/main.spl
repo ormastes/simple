@@ -1,0 +1,1050 @@
+#![allow(REQC004)]
+# SCV CLI.
+
+use std.cli.cli_util (get_cli_args)
+use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
+use app.io.mod (cwd, file_exists, file_read, file_write, dir_walk, is_dir)
+use app.scv.db.commands.{db_command, db_command_help}
+use app.scv.config_commands.{scv_config_command_v1}
+use app.scv.solver_commands_v1.{scv_solver_command_v1, scv_solver_command_help_v1}
+use app.scv.host_capture_commands_v1.{scv_host_capture_command_v1}
+use app.scv.trace_enforce_adapter_v1.{scv_trace_enforce_cli_paths_v1}
+use app.scv.gateway_commands_v1.{scv_gateway_command_v1, scv_gateway_command_help_v1}
+use app.scv.gateway_publish_commands_v2.{scv_gateway_publish_command_help_v2,
+    scv_gateway_publish_command_v2, scv_gateway_publish_root_command_v2}
+use app.scv.gateway_publish_client_v2.{scv_gateway_publish_client_command_v2}
+use compiler.driver.scv.store.{scv_init_repo, scv_restore_op, scv_mark_current_state, scv_new_change, scv_close_change, scv_repo_exists}
+use compiler.driver.scv.core.{scv_rel_path, scv_status_index_path}
+use compiler.driver.scv.restore_preflight.{scv_restore_preflight}
+use compiler.driver.scv.restore_mutation_owner_v1.{scv_restore_execute_atomic_v1, scv_restore_commit_atomic_v1, scv_restore_recover_v1}
+use compiler.driver.scv.stabilize.{scv_checkpoint, scv_checkpoint_verify, scv_checkpoint_list, scv_doctor, scv_verify_backends_git}
+use compiler.driver.scv.journal.{scv_rebuild_db, scv_event_batch_record, scv_event_batch_commit, scv_event_batch_replay, scv_event_log}
+use compiler.driver.scv.working_copy.{scv_snapshot, scv_auto_snapshot, scv_watch, scv_status, scv_status_fast, scv_log, scv_log_branch, scv_op_log}
+use compiler.driver.scv.warm_status.{scv_warm_index_build, scv_warm_status_reconcile}
+use compiler.driver.scv.worktree_index.{ScvWtEntry, scv_wtindex_path, scv_wtindex_load_checked, scv_wtindex_save}
+use compiler.driver.scv.build_invalidation.{
+    scv_build_invalidation_version, scv_load_dependency_model,
+    scv_loaded_dependency_edges, scv_build_fingerprint_row,
+    scv_build_invalidation_plan
+}
+use compiler.driver.scv.hir_fingerprint.{scv_hir_fingerprint}
+use compiler.driver.scv.history.{scv_log_all_parents, scv_change_log}
+use compiler.driver.scv.parser.{scv_parse_gate, scv_parse_index}
+use compiler.driver.scv.parser_registry.{scv_parsers, scv_parser_install, scv_parser_verify, scv_langmap, scv_langmap_set}
+use compiler.driver.scv.diff.{scv_diff}
+use compiler.driver.scv.gates.{scv_compile_gate, scv_test_gate, scv_public_ready}
+use compiler.driver.scv.maintenance.{scv_stats, scv_export_tree, scv_export_manifest, scv_import_manifest, scv_rebuild_object_index, scv_gc_dry_run, scv_gc_prune}
+use compiler.driver.scv.fast_import.{scv_export_git_fast_import, scv_import_git_fast_import}
+use compiler.driver.scv.integrity.{scv_fsck}
+use compiler.driver.scv.pack.{scv_pack_bytes_to_text, scv_pack_status, scv_pack_write, scv_pack_verify, scv_pack_import, scv_private_sync, scv_private_sync_verify, scv_private_sync_import}
+use compiler.driver.scv.pack_v2.{scv_pack_write_v2, scv_pack_verify_v2, scv_pack_read_object, scv_pack_write_v2_reachable, scv_pack_verify_v2_reachable, scv_pack_v2_fuzz, scv_pack_v2_soak}
+use compiler.driver.scv.structural_pack_v1.{scv_structural_pack_write_v1, scv_structural_pack_verify_v1, scv_structural_pack_status_v1}
+use compiler.driver.scv.public_remote.{scv_public_export, scv_public_export_verify, scv_public_push, scv_public_push_verify, scv_public_pull}
+use compiler.driver.scv.network_remote.{scv_network_push, scv_network_push_chunked, scv_network_push_cas, scv_network_push_verify, scv_network_pull, scv_network_config_set_auth, scv_network_config_set_tls_no_verify, scv_network_pull_simulate_interrupt, scv_network_pull_discard}
+use compiler.driver.scv.merge.{scv_merge_commits, scv_conflicts, scv_resolve_conflict}
+use compiler.driver.scv.refs.{scv_bookmarks, scv_bookmark_set, scv_tag_list, scv_tag_set, scv_tag_verify_immutable}
+use compiler.driver.scv.backend_git.{scv_backend_status, scv_backend_map, scv_backend_verify, scv_promote_verify}
+use compiler.driver.scv.shadow.{scv_shadow_sync}
+use compiler.driver.scv.gc.{scv_gc_command}
+use std.nogc_sync_mut.storage.scv_adapter_v1.{scv_adapter_v1_enable, scv_adapter_v1_store_root}
+use compiler.driver.scv.recover.{scv_recover}
+use compiler.driver.scv.file_history.{scv_snapshot_with_identity, scv_file_history}
+use compiler.driver.scv.three_view_diff.{scv_diff_views}
+use compiler.driver.scv.structural_match.{scv_cst_store_file}
+use compiler.driver.scv.commit_policy.{scv_commit_parse_policy, scv_commit_parse_policy_forced}
+use compiler.driver.scv.identity_corrections.{scv_identity_correct_link, scv_identity_correct_unlink, scv_identity_correct_split, scv_identity_correct_merge, scv_identity_correct_trace}
+use compiler.driver.scv.shadow_write.{scv_shadow_write_enable, scv_shadow_write_sync, scv_shadow_write_status}
+
+# `rt_stdout_write([u8])` is NOT registered by the seed interpreter (only
+# `rt_stdout_write_text` is, and only that one is defined in the C runtime),
+# so calling it made `pack-read-object` abort with
+# "unknown extern function: rt_stdout_write". Write via the registered
+# text entry point instead; it appends no newline, so exact-byte roundtrip
+# holds. Limitation: this goes through scv's byte->text conversion and is
+# therefore not binary-safe for non-UTF8 object payloads.
+extern fn rt_stdout_write_text(s: text)
+
+fn scv_help() -> text:
+    var lines: [text] = []
+    lines.push(db_command_help())
+    lines.push(scv_gateway_command_help_v1())
+    lines.push(scv_gateway_publish_command_help_v2())
+    lines.push(scv_solver_command_help_v1())
+    lines.push("scv config <check|route|effective|transition|providers> (native SDN schema & authority inspection)")
+    lines.push("scv host-capture <path> | host-copy <op> <src> <dst> [--overwrite] | host-move <op> <src> <dst> [--overwrite] | host-delete <op> <path>")
+    lines.push("scv restore <--atomic <op>|--recover|--preflight <op>|<op>> | scv build-plan [--root <dir>] [--baseline <file>] [--write-baseline <file>] [--fingerprint <file>]")
+    lines.push("scv status [--cold] [--stats] | scv tag-verify <name> | scv tag <list|set|verify> ...")
+    lines.push("Usage: scv <init|snapshot|auto-snapshot|watch|status|log|op-log|restore|restore-op|diff|parse-gate|parse-index|compile-gate|test-gate|mark-state|public-ready|stats|fsck|export-tree|export-manifest|import-manifest|export-git-fast-import|import-git-fast-import|db-index|pack-status|pack-write|pack-verify|pack-import|syntax-pack-write|syntax-pack-verify|syntax-pack-status|private-sync|private-sync-verify|private-sync-import|public-export|public-export-verify|public-push|public-push-verify|public-pull|network-push|network-push-verify|network-push-cas|network-pull|network-config|gc-dry-run|gc-prune|merge-commits|conflicts|resolve-conflict|bookmarks|bookmark-set|tag-list|tag-set|tag-verify|tag|parsers|parser-install|parser-verify|langmap|langmap-set|new-change|close-change|checkpoint|doctor|verify-backends|backend|rebuild-db|promote-verify|shadow-sync|gc|store-init|recover|file-history|commit-policy|event-record|event-commit|event-replay|events|solve|config|gateway|host-capture|host-copy|host-move|host-delete|build-plan>")
+    lines.push("Wave-3 D-01: scv cst-store <path>   # store the file CST in the P-05 root store (revision+ContentId)")
+    lines.push("Wave-4 I-06: scv identity <link|unlink|split|merge|trace> ...   # logged identity corrections")
+    lines.push("Wave-5 B-06: scv pack-write-v2r | pack-verify-v2r | pack-fuzz-v2 <seed> <cases> | pack-soak-v2 <iterations>   # reachability-aware pack v2, delta fuzz, GC soak")
+    lines.push("Structural records: scv syntax-pack-write | syntax-pack-verify | syntax-pack-status   # bounded complete-record archive; compression provider optional")
+    lines.push("Wave-4 B-05: scv shadow-write <enable --dest <dir> [--git <dir>]|sync|status>   # continuous native shadow write")
+    lines.push("Native history: scv log --all-parents [bookmark]   # stored-parent DFS; readable loose commits required")
+    lines.push("Native change: scv change-log [change_id]   # reachable revisions of latest, filtered by logical change")
+    lines.push("Restore check: scv restore-op --check <op>   # read-only advisory; does not publish a restore")
+    lines.push("")
+    lines.push("Shared log options:")
+    for line in log_options_help():
+        lines.push("  {line}")
+    lines.join("\n") + "\n"
+
+fn scv_is_log_option(arg: text) -> bool:
+    arg == "--human" or arg == "--llm" or arg == "--json" or
+        arg == "--tui" or arg == "--stdout" or arg == "--quiet" or
+        arg == "--verbose" or arg == "--dots" or arg == "--count" or
+        arg == "--no-progress" or arg == "--log-mode" or arg == "--surface" or
+        arg == "--progress" or arg.starts_with("--log-mode=") or
+        arg.starts_with("--surface=") or arg.starts_with("--progress=")
+
+fn scv_clean_args(args: [text]) -> [text]:
+    var cleaned: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if scv_is_log_option(arg):
+            if arg == "--log-mode" or arg == "--surface" or arg == "--progress":
+                i = i + 1
+        else:
+            cleaned.push(arg)
+        i = i + 1
+    cleaned
+
+fn scv_cli_result(result: text) -> i64:
+    print result
+    if result.starts_with("ERROR"):
+        1
+    else:
+        0
+
+# Three-way verdict mapping for doctor/verify tools: the verdict is the LAST
+# non-empty line — PASS/OK -> 0, FAIL/ERROR-detail -> 1,
+# "ERROR — nothing was checked" -> 2 (fail-closed, never a vacuous pass).
+fn scv_cli_verdict(result: text) -> i64:
+    print result
+    var verdict = ""
+    for line in result.split("\n"):
+        if line.trim() != "":
+            verdict = line.trim()
+    if result.starts_with("ERROR — nothing was checked"):
+        2
+    elif verdict.starts_with("PASS") or verdict.starts_with("OK"):
+        0
+    else:
+        1
+
+fn scv_cli_watch(root: text, args: [text]) -> i64:
+    var iterations = 0
+    var poll_ms = 1000
+    var i = 1
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--once":
+            iterations = 1
+        elif arg == "--iterations":
+            if i + 1 >= args.len():
+                print "ERROR watch --iterations requires a number"
+                return 1
+            iterations = args[i + 1].to_int() ?? -1
+            i = i + 1
+        elif arg == "--poll-ms":
+            if i + 1 >= args.len():
+                print "ERROR watch --poll-ms requires a number"
+                return 1
+            poll_ms = args[i + 1].to_int() ?? -1
+            i = i + 1
+        else:
+            print "ERROR unknown watch option: {arg}"
+            return 1
+        i = i + 1
+    scv_cli_result(scv_watch(root, iterations, poll_ms))
+
+fn _scv_status_line_for_path(index: text, rel: text) -> text:
+    for line in index.split("\n"):
+        if line.starts_with("{rel}|"):
+            return line
+    ""
+
+fn _scv_status_line_chunk(line: text) -> text:
+    val parts = line.split("|")
+    if parts.len() >= 3:
+        parts[2]
+    else:
+        ""
+
+fn _scv_status_diff_from_warm(old_index: text, entries: [ScvWtEntry]) -> text:
+    var out = ""
+    var seen: [text] = []
+    for e in entries:
+        seen.push(e.path)
+        val old_line = _scv_status_line_for_path(old_index, e.path)
+        if old_line == "":
+            out = out + "A {e.path}\n"
+        elif e.worktree_content_id != _scv_status_line_chunk(old_line):
+            out = out + "M {e.path}\n"
+    for line in old_index.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split("|")
+        if parts.len() > 0 and not seen.contains(parts[0]):
+            out = out + "D {parts[0]}\n"
+    if out == "":
+        "clean\n"
+    else:
+        out
+
+fn scv_cli_status(root: text, args: [text]) -> i64:
+    var cold = false
+    var stats = false
+    var i = 1
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--cold":
+            cold = true
+        elif arg == "--stats":
+            stats = true
+        else:
+            print "ERROR unknown status option: {arg}"
+            return 1
+        i = i + 1
+    if not cold and not stats:
+        return scv_cli_result(scv_status_fast(root))
+    if not scv_repo_exists(root):
+        return scv_cli_result("ERROR repository not initialized\n")
+    val old_index = if file_exists(scv_status_index_path(root)): file_read(scv_status_index_path(root)) else: ""
+    if cold:
+        val res = scv_warm_index_build(root)
+        val _saved = scv_wtindex_save(scv_wtindex_path(root), res.index)
+        var out = _scv_status_diff_from_warm(old_index, res.index.entries)
+        if stats:
+            out = out + "stats mode=cold entries={res.index.entries.len()} stat_calls={res.io.stat_calls} content_reads={res.io.content_reads} parses={res.io.parses} dirty_gen={res.index.dirty_generation}\n"
+        return scv_cli_result(out)
+    val (idx_ok, idx) = scv_wtindex_load_checked(scv_wtindex_path(root))
+    if idx_ok:
+        val res = scv_warm_status_reconcile(root, idx)
+        if res.io.content_reads > 0 or res.lines.len() > 0:
+            val _saved = scv_wtindex_save(scv_wtindex_path(root), res.index)
+        var out = _scv_status_diff_from_warm(old_index, res.index.entries)
+        out = out + "stats mode=warm entries={res.index.entries.len()} stat_calls={res.io.stat_calls} content_reads={res.io.content_reads} parses={res.io.parses} dirty_gen={res.index.dirty_generation}\n"
+        return scv_cli_result(out)
+    val cold_res = scv_warm_index_build(root)
+    val _saved = scv_wtindex_save(scv_wtindex_path(root), cold_res.index)
+    var out = _scv_status_diff_from_warm(old_index, cold_res.index.entries)
+    out = out + "stats mode=cold-fallback entries={cold_res.index.entries.len()} stat_calls={cold_res.io.stat_calls} content_reads={cold_res.io.content_reads} parses={cold_res.io.parses} dirty_gen={cold_res.index.dirty_generation}\n"
+    scv_cli_result(out)
+
+fn scv_cli_restore(root: text, args: [text]) -> i64:
+    if args.len() < 2:
+        print "ERROR restore requires an operation id or --atomic|--recover|--preflight"
+        return 1
+    if args[1] == "--recover":
+        if args.len() != 2:
+            print "ERROR restore --recover accepts no extra arguments"
+            return 1
+        return scv_cli_result(scv_restore_recover_v1(root))
+    if args[1] == "--preflight" or args[1] == "--check":
+        if args.len() != 3:
+            print "ERROR restore {args[1]} requires an operation id"
+            return 1
+        return scv_cli_result(scv_restore_preflight(root, args[2]))
+    if args[1] == "--atomic":
+        if args.len() == 4 and args[2] == "--commit":
+            return scv_cli_result(scv_restore_commit_atomic_v1(root, args[3]))
+        if args.len() == 3 and not args[2].starts_with("--"):
+            return scv_cli_result(scv_restore_execute_atomic_v1(root, args[2]))
+        print "ERROR restore --atomic requires <op-id> or --commit <commit-id>"
+        return 1
+    if args.len() != 2 or args[1].starts_with("--"):
+        print "ERROR unknown restore option: {args[1]}"
+        return 1
+    scv_cli_result(scv_restore_op(root, args[1]))
+
+fn _scv_bp_module_name(base_root: text, spl_path: text) -> text:
+    var rel = scv_rel_path(base_root, spl_path).replace("\\", "/")
+    if rel.starts_with("src/"):
+        rel = rel[4:]
+    if rel.ends_with(".spl"):
+        rel = rel[0:rel.len() - 4]
+    if rel.ends_with("/__init__"):
+        rel = rel[0:rel.len() - 9]
+    rel.replace("/", ".")
+
+fn scv_cli_build_plan(root: text, args: [text]) -> i64:
+    var plan_root = root
+    var baseline_path = ""
+    var write_baseline_path = ""
+    var fp_path = ""
+    var i = 1
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--root" and i + 1 < args.len():
+            plan_root = args[i + 1]
+            i = i + 2
+        elif arg == "--baseline" and i + 1 < args.len():
+            baseline_path = args[i + 1]
+            i = i + 2
+        elif arg == "--write-baseline" and i + 1 < args.len():
+            write_baseline_path = args[i + 1]
+            i = i + 2
+        elif arg == "--fingerprint" and i + 1 < args.len():
+            fp_path = args[i + 1]
+            i = i + 2
+        else:
+            print "ERROR unknown build-plan argument: {arg}"
+            return 1
+    if fp_path != "":
+        if not file_exists(fp_path):
+            print "ERROR fingerprint file not found: {fp_path}"
+            return 1
+        val mod_name = _scv_bp_module_name(plan_root, fp_path)
+        print scv_hir_fingerprint(mod_name, file_read(fp_path))
+        return 0
+    if not is_dir(plan_root):
+        print "ERROR build-plan root is not a directory: {plan_root}"
+        return 1
+    val dep_status = scv_load_dependency_model(plan_root)
+    val deps = scv_loaded_dependency_edges()
+    val scan_dir = if is_dir("{plan_root}/src"): "{plan_root}/src" else: plan_root
+    var new_rows: [text] = []
+    var scanned = 0
+    for path in dir_walk(scan_dir):
+        if is_dir(path):
+            continue
+        val norm = path.replace("\\", "/")
+        if not norm.ends_with(".spl"):
+            continue
+        val rel = scv_rel_path(plan_root, norm)
+        if rel.starts_with(".scv/") or rel.starts_with(".git/") or rel.starts_with(".jj/") or rel.starts_with("build/") or rel.starts_with("target/"):
+            continue
+        if scanned >= 512:
+            break
+        val mod_name = _scv_bp_module_name(plan_root, norm)
+        if mod_name == "":
+            continue
+        new_rows.push(scv_build_fingerprint_row(mod_name, file_read(path) ?? ""))
+        scanned = scanned + 1
+    var old_rows: [text] = []
+    val eff_baseline = if baseline_path != "": baseline_path else: "{plan_root}/.scv/build_fingerprints.txt"
+    if file_exists(eff_baseline):
+        for line in (file_read(eff_baseline) ?? "").split("\n"):
+            val trimmed = line.trim()
+            if trimmed != "":
+                old_rows.push(trimmed)
+    val plan = scv_build_invalidation_plan(old_rows, new_rows, deps, dep_status)
+    if write_baseline_path != "":
+        val payload = if new_rows.len() > 0: new_rows.join("\n") + "\n" else: ""
+        if not file_write(write_baseline_path, payload):
+            print "ERROR cannot write build-plan baseline: {write_baseline_path}"
+            return 1
+    var lines: [text] = [
+        "build_invalidation: {scv_build_invalidation_version()}",
+        "dependency_model: {dep_status}",
+        "edges: {deps.len()}",
+        "modules: {new_rows.len()}"
+    ]
+    for row in plan:
+        lines.push(row)
+    print lines.join("\n")
+    0
+
+fn scv_cli_host_op(root: text, args: [text]) -> i64:
+    val out = scv_host_capture_command_v1(root, args)
+    print out
+    if out.contains("status: \"completed\"") or out.contains("status: \"captured_not_durable\""):
+        0
+    else:
+        1
+
+fn scv_cli_tag(root: text, args: [text]) -> i64:
+    if args.len() < 2:
+        print "ERROR tag requires a subcommand: list|set|verify"
+        return 1
+    if args[1] == "list":
+        return scv_cli_result(scv_tag_list(root))
+    if args[1] == "set":
+        if args.len() < 4:
+            print "ERROR tag set requires <name> <commit>"
+            return 1
+        return scv_cli_result(scv_tag_set(root, args[2], args[3]))
+    if args[1] == "verify":
+        if args.len() < 3:
+            print "ERROR tag verify requires <name>"
+            return 1
+        return scv_cli_result(scv_tag_verify_immutable(root, args[2]))
+    print "ERROR unknown tag subcommand: {args[1]}"
+    1
+
+fn main() -> i64:
+    val raw_args = get_cli_args()
+    val log_opts = parse_log_options(raw_args)
+    if not log_opts.valid:
+        print "ERROR scv {log_opts.error}"
+        return 1
+    val args = scv_clean_args(raw_args)
+    val root = cwd()
+    if args.len() == 0:
+        if log_opts.log_mode == "json":
+            print "{\"command\":\"scv\",\"status\":\"usage\"}"
+            return 0
+        val progress = render_progress(log_opts.progress, 0, 1, "usage")
+        if progress != "":
+            print progress
+        print scv_help()
+        return 0
+    scv_dispatch_main_args(root, args)
+
+@allow(primitive_api)  # CLI dispatcher exit code return
+pub fn scv_dispatch_main_args(root: text, args: [text]) -> i64:
+    if args.len() == 0:
+        print scv_help()
+        return 0
+    val cmd = args[0]
+    match cmd:
+        case "--help" | "-h" | "help":
+            print scv_help()
+            return 0
+        case "gateway":
+            if args.len() > 1 and args[1] == "publish-serve":
+                val publish_result = scv_gateway_publish_root_command_v2(args[1:])
+                print publish_result.output
+                return publish_result.exit_code
+            if args.len() > 1 and args[1] == "publish":
+                if args.len() > 2 and ["serve", "queue-status", "queue-tick"].contains(args[2]):
+                    val pub_srv = scv_gateway_publish_command_v2(args[2:])
+                    print pub_srv.output
+                    return pub_srv.exit_code
+                val pub_cli = scv_gateway_publish_client_command_v2(args[2:])
+                print pub_cli.output
+                return pub_cli.exit_code
+            val result = scv_gateway_command_v1(args[1:])
+            print result.output
+            return result.exit_code
+        case "config":
+            val result = scv_config_command_v1(root, args[1:])
+            print result.output
+            return result.exit_code
+        case "solve":
+            val result = scv_solver_command_v1(root, args[1:])
+            print result.output
+            return result.exit_code
+        case "host-capture", "host-copy", "host-move", "host-delete":
+            return scv_cli_host_op(root, args)
+        case "db":
+            return scv_cli_result(db_command(root, args[1:]))
+        case "init":
+            return scv_cli_result(scv_init_repo(root))
+        case "snapshot":
+            # I-02: FileEntityId resolved on every implicit snapshot;
+            # optional editor-txn rename hints: --rename <old> <new>
+            var snap_hints: [text] = []
+            var snap_i = 1
+            while snap_i < args.len():
+                if args[snap_i] == "--rename":
+                    if snap_i + 2 >= args.len():
+                        print "ERROR snapshot --rename requires <old> <new>"
+                        return 1
+                    snap_hints.push("{args[snap_i + 1]}|{args[snap_i + 2]}")
+                    snap_i = snap_i + 2
+                snap_i = snap_i + 1
+            return scv_cli_result(scv_snapshot_with_identity(root, snap_hints))
+        case "auto-snapshot":
+            return scv_cli_result(scv_auto_snapshot(root))
+        case "watch":
+            return scv_cli_watch(root, args)
+        case "status", "st":
+            return scv_cli_status(root, args)
+        case "log":
+            if args.len() >= 2 and args[1] == "--all-parents":
+                if args.len() > 3:
+                    print "ERROR log --all-parents accepts at most one bookmark"
+                    return 1
+                val bookmark = if args.len() == 3: args[2] else: ""
+                return scv_cli_result(scv_log_all_parents(root, bookmark))
+            val log_branch = if args.len() >= 2: args[1] else: ""
+            if log_branch == "":
+                return scv_cli_result(scv_log(root))
+            else:
+                return scv_cli_result(scv_log_branch(root, log_branch))
+        case "change-log":
+            if args.len() > 2:
+                print "ERROR change-log accepts at most one change id"
+                return 1
+            val change = if args.len() == 2: args[1] else: ""
+            return scv_cli_result(scv_change_log(root, change))
+        case "op-log":
+            return scv_cli_result(scv_op_log(root))
+        case "restore":
+            return scv_cli_restore(root, args)
+        case "restore-op":
+            if args.len() >= 2 and args[1] == "--recover":
+                return scv_cli_result(scv_restore_recover_v1(root))
+            if args.len() >= 2 and args[1] == "--atomic":
+                if args.len() < 3:
+                    print "ERROR restore-op --atomic requires an operation id"
+                    return 1
+                return scv_cli_result(scv_restore_execute_atomic_v1(root, args[2]))
+            if args.len() >= 2 and args[1] == "--check":
+                if args.len() != 3:
+                    print "ERROR restore-op --check requires exactly one operation id"
+                    return 1
+                return scv_cli_result(scv_restore_preflight(root, args[2]))
+            if args.len() < 2:
+                print "ERROR restore-op requires an operation id"
+                return 1
+            return scv_cli_result(scv_restore_op(root, args[1]))
+        case "build-plan":
+            return scv_cli_build_plan(root, args)
+        case "diff":
+            # D-02: `scv diff --view raw|syntax|entity|semantic|all [--git-patch]`
+            var diff_view = ""
+            var diff_git_patch = false
+            var diff_i = 1
+            while diff_i < args.len():
+                if args[diff_i] == "--view":
+                    if diff_i + 1 >= args.len():
+                        print "ERROR diff --view requires a view name"
+                        return 1
+                    diff_view = args[diff_i + 1]
+                    diff_i = diff_i + 1
+                elif args[diff_i] == "--git-patch":
+                    diff_git_patch = true
+                diff_i = diff_i + 1
+            if diff_view != "" or diff_git_patch:
+                val view = if diff_view != "": diff_view else: "raw"
+                return scv_cli_result(scv_diff_views(root, view, diff_git_patch))
+            val mode = if args.len() >= 2: args[1] else: "--raw"
+            return scv_cli_result(scv_diff(root, mode))
+        case "file-history":
+            if args.len() < 2:
+                print "ERROR file-history requires a path or file id"
+                return 1
+            return scv_cli_result(scv_file_history(root, args[1]))
+        case "commit-policy":
+            if args.len() < 2:
+                print "ERROR commit-policy requires a path"
+                return 1
+            var cp_force = false
+            var cp_reason = ""
+            var cp_i = 2
+            while cp_i < args.len():
+                if args[cp_i] == "--force-unparsed":
+                    cp_force = true
+                elif args[cp_i] == "--reason" and cp_i + 1 < args.len():
+                    cp_reason = args[cp_i + 1]
+                    cp_i = cp_i + 1
+                cp_i = cp_i + 1
+            if cp_force:
+                return scv_cli_result(scv_commit_parse_policy_forced(root, args[1], cp_reason))
+            return scv_cli_result(scv_commit_parse_policy(root, args[1]))
+        case "parse-gate":
+            if args.len() < 2:
+                print "ERROR parse-gate requires a path"
+                return 1
+            return scv_cli_result(scv_parse_gate(root, args[1]))
+        case "parsers":
+            return scv_cli_result(scv_parsers(root))
+        case "parser-install":
+            if args.len() < 5:
+                print "ERROR parser-install requires language, grammar, version, and wasm path"
+                return 1
+            val abi = if args.len() >= 6: args[5] else: "wasm32"
+            return scv_cli_result(scv_parser_install(root, args[1], args[2], args[3], args[4], abi))
+        case "parser-verify":
+            return scv_cli_result(scv_parser_verify(root))
+        case "parse-index":
+            return scv_cli_result(scv_parse_index(root))
+        case "langmap":
+            return scv_cli_result(scv_langmap(root))
+        case "langmap-set":
+            if args.len() < 5:
+                print "ERROR langmap-set requires extension, language, grammar, and version"
+                return 1
+            return scv_cli_result(scv_langmap_set(root, args[1], args[2], args[3], args[4]))
+        case "compile-gate":
+            if args.len() < 2:
+                print "ERROR compile-gate requires a command"
+                return 1
+            return scv_cli_result(scv_compile_gate(root, args[1]))
+        case "test-gate":
+            if args.len() < 2:
+                print "ERROR test-gate requires a command"
+                return 1
+            return scv_cli_result(scv_test_gate(root, args[1]))
+        case "mark-state":
+            if args.len() < 2:
+                print "ERROR mark-state requires a state"
+                return 1
+            return scv_cli_result(scv_mark_current_state(root, args[1]))
+        case "public-ready":
+            return scv_cli_result(scv_public_ready(root))
+        case "stats":
+            return scv_cli_result(scv_stats(root))
+        case "fsck":
+            return scv_cli_result(scv_fsck(root))
+        case "export-tree":
+            if args.len() < 2:
+                print "ERROR export-tree requires an output directory"
+                return 1
+            return scv_cli_result(scv_export_tree(root, args[1]))
+        case "export-manifest":
+            if args.len() < 2:
+                print "ERROR export-manifest requires an output path"
+                return 1
+            return scv_cli_result(scv_export_manifest(root, args[1]))
+        case "import-manifest":
+            if args.len() < 3:
+                print "ERROR import-manifest requires a manifest path and source directory"
+                return 1
+            return scv_cli_result(scv_import_manifest(root, args[1], args[2]))
+        case "export-git-fast-import":
+            if args.len() < 2:
+                print "ERROR export-git-fast-import requires an output path"
+                return 1
+            var export_branch = "main"
+            var export_since = ""
+            var export_i = 2
+            while export_i < args.len():
+                val export_arg = args[export_i]
+                if export_arg == "--since":
+                    if export_i + 1 >= args.len():
+                        print "ERROR --since requires a commit id"
+                        return 1
+                    export_since = args[export_i + 1]
+                    export_i = export_i + 1
+                elif not export_arg.starts_with("--"):
+                    export_branch = export_arg
+                export_i = export_i + 1
+            return scv_cli_result(scv_export_git_fast_import(root, args[1], export_branch, export_since))
+        case "import-git-fast-import":
+            if args.len() < 2:
+                print "ERROR import-git-fast-import requires an input path"
+                return 1
+            return scv_cli_result(scv_import_git_fast_import(root, args[1]))
+        case "db-index":
+            return scv_cli_result(scv_rebuild_object_index(root))
+        case "pack-status":
+            return scv_cli_result(scv_pack_status(root))
+        case "pack-write":
+            return scv_cli_result(scv_pack_write(root))
+        case "pack-verify":
+            val pack_id = if args.len() >= 2: args[1] else: ""
+            return scv_cli_result(scv_pack_verify(root, pack_id))
+        case "pack-import":
+            if args.len() < 2:
+                print "ERROR pack-import requires a pack directory"
+                return 1
+            val pack_id = if args.len() >= 3: args[2] else: ""
+            return scv_cli_result(scv_pack_import(root, args[1], pack_id))
+        case "pack-write-v2":
+            return scv_cli_result(scv_pack_write_v2(root))
+        case "syntax-pack-write":
+            if args.len() > 1:
+                return scv_cli_result("ERROR compression=optional-not-active reason=unqualified-provider codec=identity\n")
+            return scv_cli_result(scv_structural_pack_write_v1(root))
+        case "syntax-pack-verify":
+            return scv_cli_result(scv_structural_pack_verify_v1(root))
+        case "syntax-pack-status":
+            return scv_cli_result(scv_structural_pack_status_v1(root))
+        case "pack-verify-v2":
+            val pack_id_v2 = if args.len() >= 2: args[1] else: ""
+            return scv_cli_result(scv_pack_verify_v2(root, pack_id_v2))
+        case "pack-write-v2r":
+            return scv_cli_result(scv_pack_write_v2_reachable(root))
+        case "pack-verify-v2r":
+            val pack_id_v2r = if args.len() >= 2: args[1] else: ""
+            return scv_cli_result(scv_pack_verify_v2_reachable(root, pack_id_v2r))
+        case "pack-fuzz-v2":
+            val fuzz_seed = if args.len() >= 2: (args[1].to_int() ?? 1) else: 1
+            val fuzz_cases = if args.len() >= 3: (args[2].to_int() ?? 32) else: 32
+            return scv_cli_result(scv_pack_v2_fuzz(root, fuzz_seed, fuzz_cases))
+        case "pack-soak-v2":
+            val soak_iters = if args.len() >= 2: (args[1].to_int() ?? 50) else: 50
+            return scv_cli_result(scv_pack_v2_soak(root, soak_iters))
+        case "pack-read-object":
+            if args.len() < 3:
+                print "ERROR pack-read-object requires kind and object-id"
+                return 1
+            val kind = args[1]
+            val object_id = args[2]
+            val pack_filter = if args.len() >= 4: args[3] else: ""
+            val data = scv_pack_read_object(root, pack_filter, object_id)
+            if data.len() == 0:
+                print "ERROR pack-read-object not found: {object_id}"
+                return 1
+            rt_stdout_write_text(scv_pack_bytes_to_text(data))
+            return 0
+        case "private-sync":
+            if args.len() < 2:
+                print "ERROR private-sync requires an output directory"
+                return 1
+            return scv_cli_result(scv_private_sync(root, args[1]))
+        case "private-sync-verify":
+            if args.len() < 2:
+                print "ERROR private-sync-verify requires an output directory"
+                return 1
+            return scv_cli_result(scv_private_sync_verify(args[1]))
+        case "private-sync-import":
+            if args.len() < 2:
+                print "ERROR private-sync-import requires an output directory"
+                return 1
+            return scv_cli_result(scv_private_sync_import(root, args[1]))
+        case "public-export":
+            if args.len() < 2:
+                print "ERROR public-export requires an output directory"
+                return 1
+            val branch = if args.len() >= 3: args[2] else: "main"
+            return scv_cli_result(scv_public_export(root, args[1], branch))
+        case "public-export-verify":
+            if args.len() < 2:
+                print "ERROR public-export-verify requires an output directory"
+                return 1
+            return scv_cli_result(scv_public_export_verify(args[1]))
+        case "public-push":
+            if args.len() < 2:
+                print "ERROR public-push requires a remote directory"
+                return 1
+            val branch = if args.len() >= 3: args[2] else: "main"
+            return scv_cli_result(scv_public_push(root, args[1], branch))
+        case "public-push-verify":
+            if args.len() < 2:
+                print "ERROR public-push-verify requires a remote directory"
+                return 1
+            val branch = if args.len() >= 3: args[2] else: "main"
+            return scv_cli_result(scv_public_push_verify(args[1], branch))
+        case "public-pull":
+            if args.len() < 2:
+                print "ERROR public-pull requires a remote directory"
+                return 1
+            val branch = if args.len() >= 3: args[2] else: "main"
+            return scv_cli_result(scv_public_pull(root, args[1], branch))
+        case "gc-dry-run":
+            return scv_cli_result(scv_gc_dry_run(root))
+        case "gc-prune":
+            return scv_cli_result(scv_gc_prune(root))
+        case "store-init":
+            # Opt in to the shared immutable store so `scv gc` pins reachable chunks.
+            if not scv_repo_exists(root):
+                return scv_cli_verdict("ERROR — nothing was checked (repository not initialized)\n")
+            val store_reason = scv_adapter_v1_enable(root)
+            if store_reason != "":
+                return scv_cli_verdict("FAIL — scv store-init failed: {store_reason}\n")
+            return scv_cli_verdict("PASS — scv store enabled at {scv_adapter_v1_store_root(root)}\n")
+        case "gc":
+            # MIG-21: dry run by default; --prune --checkpoint <id> to quarantine
+            return scv_cli_verdict(scv_gc_command(root, args))
+        case "recover":
+            # MIG-22: staged recovery levels 0..5
+            return scv_cli_verdict(scv_recover(root, args))
+        case "merge-commits":
+            if args.len() < 4:
+                print "ERROR merge-commits requires base, left, and right commits"
+                return 1
+            return scv_cli_result(scv_merge_commits(root, args[1], args[2], args[3]))
+        case "conflicts":
+            return scv_cli_result(scv_conflicts(root))
+        case "resolve-conflict":
+            if args.len() < 2:
+                print "ERROR resolve-conflict requires a conflict id"
+                return 1
+            return scv_cli_result(scv_resolve_conflict(root, args[1]))
+        case "bookmarks":
+            return scv_cli_result(scv_bookmarks(root))
+        case "bookmark-set":
+            if args.len() < 2:
+                print "ERROR bookmark-set requires a name"
+                return 1
+            val commit = if args.len() >= 3: args[2] else: ""
+            return scv_cli_result(scv_bookmark_set(root, args[1], commit))
+        case "network-push":
+            if args.len() < 3:
+                print "ERROR network-push requires a base URL and remote directory"
+                return 1
+            var net_push_branch = "main"
+            var net_push_chunk = 0
+            var net_push_i = 3
+            while net_push_i < args.len():
+                val net_push_arg = args[net_push_i]
+                if net_push_arg.starts_with("--chunk-bytes="):
+                    net_push_chunk = net_push_arg[14:].to_int() ?? 0
+                elif not net_push_arg.starts_with("--"):
+                    net_push_branch = net_push_arg
+                net_push_i = net_push_i + 1
+            if net_push_chunk > 0:
+                return scv_cli_result(scv_network_push_chunked(args[1], args[2], net_push_branch, net_push_chunk))
+            return scv_cli_result(scv_network_push(args[1], args[2], net_push_branch))
+        case "network-push-verify":
+            if args.len() < 2:
+                print "ERROR network-push-verify requires a remote directory"
+                return 1
+            val branch = if args.len() >= 3: args[2] else: "main"
+            return scv_cli_result(scv_network_push_verify(args[1], branch))
+        case "network-push-cas":
+            if args.len() < 5:
+                print "ERROR network-push-cas requires base URL, remote directory, branch, and old-etag"
+                return 1
+            return scv_cli_result(scv_network_push_cas(args[1], args[2], args[3], args[4]))
+        case "network-pull":
+            if args.len() < 3:
+                print "ERROR network-pull requires a base URL and remote directory"
+                return 1
+            val branch = if args.len() >= 4: args[3] else: "main"
+            return scv_cli_result(scv_network_pull(args[1], args[2], branch))
+        case "network-pull-simulate-interrupt":
+            if args.len() < 3:
+                print "ERROR network-pull-simulate-interrupt requires a base URL and remote directory"
+                return 1
+            val nps_branch = if args.len() >= 4: args[3] else: "main"
+            return scv_cli_result(scv_network_pull_simulate_interrupt(args[1], args[2], nps_branch))
+        case "network-pull-discard":
+            if args.len() < 2:
+                print "ERROR network-pull-discard requires a remote directory"
+                return 1
+            val npd_branch = if args.len() >= 3: args[2] else: "main"
+            return scv_cli_result(scv_network_pull_discard(args[1], npd_branch))
+        case "network-config":
+            if args.len() < 2:
+                print "ERROR network-config requires a subcommand"
+                return 1
+            if args[1] == "set-auth":
+                if args.len() < 3:
+                    print "ERROR network-config set-auth requires an auth kind"
+                    return 1
+                val kind = args[2]
+                if kind == "token":
+                    var header_name = "Authorization"
+                    var token_val = ""
+                    var nc_i = 3
+                    while nc_i < args.len():
+                        val nc_arg = args[nc_i]
+                        if nc_arg.starts_with("--header="):
+                            header_name = nc_arg[9:]
+                        elif nc_arg.starts_with("--token="):
+                            token_val = nc_arg[8:]
+                        nc_i = nc_i + 1
+                    return scv_cli_result(scv_network_config_set_auth(kind, header_name, token_val))
+                print "ERROR network-config set-auth unknown kind: {kind}"
+                return 1
+            if args[1] == "set-tls-no-verify":
+                var base_url_nc = ""
+                var nc2_i = 2
+                while nc2_i < args.len():
+                    val nc2_arg = args[nc2_i]
+                    if nc2_arg.starts_with("--base-url="):
+                        base_url_nc = nc2_arg[11:]
+                    nc2_i = nc2_i + 1
+                if base_url_nc == "":
+                    print "ERROR network-config set-tls-no-verify requires --base-url="
+                    return 1
+                return scv_cli_result(scv_network_config_set_tls_no_verify(base_url_nc))
+            print "ERROR network-config unknown subcommand: {args[1]}"
+            return 1
+        case "new-change":
+            return scv_cli_result(scv_new_change(root))
+        case "close-change":
+            return scv_cli_result(scv_close_change(root))
+        case "checkpoint":
+            if args.len() >= 2 and args[1] == "verify":
+                if args.len() < 3:
+                    print "ERROR checkpoint verify requires a checkpoint id"
+                    return 1
+                return scv_cli_verdict(scv_checkpoint_verify(root, args[2]))
+            if args.len() >= 2 and args[1] == "list":
+                return scv_cli_result(scv_checkpoint_list(root))
+            return scv_cli_result(scv_checkpoint(root))
+        case "doctor":
+            return scv_cli_verdict(scv_doctor(root))
+        case "rebuild-db":
+            return scv_cli_verdict(scv_rebuild_db(root))
+        case "verify-backends":
+            var vb_git = ""
+            var vb_rev = "HEAD"
+            var vb_i = 1
+            while vb_i < args.len():
+                if args[vb_i] == "--git" and vb_i + 1 < args.len():
+                    vb_git = args[vb_i + 1]
+                    vb_i = vb_i + 2
+                elif args[vb_i] == "--rev" and vb_i + 1 < args.len():
+                    vb_rev = args[vb_i + 1]
+                    vb_i = vb_i + 2
+                else:
+                    vb_i = vb_i + 1
+            if vb_git == "":
+                print "ERROR verify-backends requires --git <path>"
+                return 1
+            return scv_cli_verdict(scv_verify_backends_git(root, vb_git, vb_rev))
+        case "tag-list":
+            return scv_cli_result(scv_tag_list(root))
+        case "tag-set":
+            if args.len() < 3:
+                print "ERROR tag-set requires a name and commit"
+                return 1
+            return scv_cli_result(scv_tag_set(root, args[1], args[2]))
+        case "tag-verify":
+            if args.len() < 2:
+                print "ERROR tag-verify requires a tag name"
+                return 1
+            return scv_cli_result(scv_tag_verify_immutable(root, args[1]))
+        case "tag":
+            return scv_cli_tag(root, args)
+        case "backend":
+            if args.len() < 2:
+                print "ERROR backend requires a subcommand: status|map|verify"
+                return 1
+            var be_git = ""
+            var be_rev = "HEAD"
+            var be_i = 2
+            while be_i < args.len():
+                if args[be_i] == "--git" and be_i + 1 < args.len():
+                    be_git = args[be_i + 1]
+                    be_i = be_i + 2
+                elif args[be_i] == "--rev" and be_i + 1 < args.len():
+                    be_rev = args[be_i + 1]
+                    be_i = be_i + 2
+                else:
+                    be_i = be_i + 1
+            if be_git == "":
+                print "ERROR backend {args[1]} requires --git <path>"
+                return 1
+            if args[1] == "status":
+                return scv_cli_verdict(scv_backend_status(root, be_git))
+            if args[1] == "map":
+                return scv_cli_verdict(scv_backend_map(root, be_git, be_rev))
+            if args[1] == "verify":
+                return scv_cli_verdict(scv_backend_verify(root, be_git, be_rev))
+            print "ERROR backend requires a subcommand: status|map|verify"
+            return 1
+        case "promote-verify":
+            var pv_git = ""
+            var pv_rev = "HEAD"
+            var pv_i = 1
+            while pv_i < args.len():
+                if args[pv_i] == "--git" and pv_i + 1 < args.len():
+                    pv_git = args[pv_i + 1]
+                    pv_i = pv_i + 2
+                elif args[pv_i] == "--rev" and pv_i + 1 < args.len():
+                    pv_rev = args[pv_i + 1]
+                    pv_i = pv_i + 2
+                else:
+                    pv_i = pv_i + 1
+            if pv_git == "":
+                print "ERROR promote-verify requires --git <path>"
+                return 1
+            return scv_cli_verdict(scv_promote_verify(root, pv_git, pv_rev))
+        case "shadow-sync":
+            var ss_dest = ""
+            var ss_i = 1
+            while ss_i < args.len():
+                if args[ss_i] == "--dest" and ss_i + 1 < args.len():
+                    ss_dest = args[ss_i + 1]
+                    ss_i = ss_i + 2
+                else:
+                    ss_i = ss_i + 1
+            if ss_dest == "":
+                print "ERROR shadow-sync requires --dest <dir>"
+                return 1
+            return scv_cli_verdict(scv_shadow_sync(root, ss_dest))
+        case "event-record":
+            if args.len() < 4:
+                print "ERROR event-record requires batch id, kind, and path"
+                return 1
+            val ev_related = if args.len() >= 5: args[4] else: ""
+            if scv_event_batch_record(root, args[1], args[2], args[3], ev_related):
+                print "recorded batch={args[1]}"
+                return 0
+            print "ERROR event-record failed for batch {args[1]}"
+            return 1
+        case "event-commit":
+            if args.len() < 2:
+                print "ERROR event-commit requires a batch id"
+                return 1
+            if scv_event_batch_commit(root, args[1]):
+                print "committed batch={args[1]}"
+                return 0
+            print "ERROR event-commit failed for batch {args[1]} (no pending batch)"
+            return 1
+        case "event-replay":
+            val replayed = scv_event_batch_replay(root)
+            if replayed < 0:
+                print "ERROR event-replay did not complete; inspect pending batch markers"
+                return 1
+            print "replayed {replayed}"
+            return 0
+        case "events":
+            return scv_cli_result(scv_event_log(root))
+        case "cst-store":
+            # SCV-IMPL-D-01 completion: store the working-copy file's CST in
+            # the P-05 root store keyed by (current revision, ContentId).
+            if args.len() < 2:
+                print "ERROR cst-store requires a path"
+                return 1
+            return scv_cli_result(scv_cst_store_file(root, args[1]))
+        case "identity":
+            # SCV-IMPL-I-06: identity corrections as logged operations.
+            if args.len() < 2:
+                print "ERROR identity requires a subcommand: link|unlink|split|merge|trace"
+                return 1
+            if args[1] == "link":
+                if args.len() < 4:
+                    print "ERROR identity link requires <file_id> <path>"
+                    return 1
+                return scv_cli_verdict(scv_identity_correct_link(root, args[2], args[3], if args.len() >= 5: args[4] else: ""))
+            if args[1] == "unlink":
+                if args.len() < 3:
+                    print "ERROR identity unlink requires <path>"
+                    return 1
+                return scv_cli_verdict(scv_identity_correct_unlink(root, args[2], if args.len() >= 4: args[3] else: ""))
+            if args[1] == "split":
+                if args.len() < 5:
+                    print "ERROR identity split requires <file_id> <path_a> <path_b>"
+                    return 1
+                return scv_cli_verdict(scv_identity_correct_split(root, args[2], args[3], args[4], if args.len() >= 6: args[5] else: ""))
+            if args[1] == "merge":
+                if args.len() < 4:
+                    print "ERROR identity merge requires <id_keep> <id_lose>"
+                    return 1
+                return scv_cli_verdict(scv_identity_correct_merge(root, args[2], args[3], if args.len() >= 5: args[4] else: ""))
+            if args[1] == "trace":
+                if args.len() < 3:
+                    print "ERROR identity trace requires <file_id>"
+                    return 1
+                return scv_cli_verdict(scv_identity_correct_trace(root, args[2]))
+            print "ERROR identity unknown subcommand: {args[1]}"
+            return 1
+        case "shadow-write":
+            # SCV-IMPL-B-05: continuous native shadow write on the commit path.
+            if args.len() < 2:
+                print "ERROR shadow-write requires a subcommand: enable|sync|status"
+                return 1
+            if args[1] == "enable":
+                var sw_dest = ""
+                var sw_git = ""
+                var sw_i = 2
+                while sw_i < args.len():
+                    if args[sw_i] == "--dest" and sw_i + 1 < args.len():
+                        sw_dest = args[sw_i + 1]
+                        sw_i = sw_i + 2
+                    elif args[sw_i] == "--git" and sw_i + 1 < args.len():
+                        sw_git = args[sw_i + 1]
+                        sw_i = sw_i + 2
+                    else:
+                        sw_i = sw_i + 1
+                return scv_cli_verdict(scv_shadow_write_enable(root, sw_dest, sw_git))
+            if args[1] == "sync":
+                return scv_cli_verdict(scv_shadow_write_sync(root))
+            if args[1] == "status":
+                return scv_cli_verdict(scv_shadow_write_status(root))
+            print "ERROR shadow-write unknown subcommand: {args[1]}"
+            return 1
+        case "trace-gate":
+            val tg_freeze = args.len() >= 2 and args[1] == "--freeze"
+            var tg_paths: [text] = []
+            for a in args:
+                if a != "trace-gate" and a != "--freeze":
+                    tg_paths.push(a)
+            return scv_trace_enforce_cli_paths_v1(tg_paths, tg_freeze, true)
+        case _:
+            print scv_help()
+            return 1
+
+export scv_dispatch_main_args

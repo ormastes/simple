@@ -1,0 +1,426 @@
+"""
+# SMF Loader Lifecycle & Hot-Path Performance Spec
+
+**Feature IDs:** #PERF-SMF-LOADER-LIFECYCLE
+**Category:** Performance / Loader / SMF
+**Difficulty:** 4/5
+**Status:** Active
+**Requirements:** N/A
+**Plan:** doc/03_plan/compiler/perf/native_interp_jit_loader_performance_optimization_2026-12-05.md
+**Report:** doc/09_report/smf_loader_lifecycle_perf_2026-12-06.md
+
+## Overview
+
+Verifies SMF loader lifecycle invariants and Wave 3 Track D2 hot-path fixes
+across `CMP-LDR-01..24`:
+- Header parsing (`parse_header_minimal`, v1.3 96-byte layout, flags, compression, fallback)
+- Semantic fingerprinting (`smf_semantic_text_hash`, `expected_smf_semantic_fingerprint`)
+- Code relocation partitioning (`smf_partition_code_relocations_v1`, sorted & unsorted tables)
+- File-backed `MappedSmf.open` / `read_section` / `close` cold/warm/evict/clear accounting
+- Reload consistency after on-disk v1.3 SMF replacement and explicit unmap/eviction
+- Executable slab alloc/free accounting (`native_alloc_exec_memory` / `native_free_exec_memory`)
+- `SharedExecMapper` batch `unmap_owner` / `clear` accounting across multiple owners
+- `str_from_utf8_lossy` & `native_mmap_read_string` fast valid UTF-8 path and lossy `?` fallback
+
+Note: Direct `SmfCache.new()` / `SmfCacheManager` tests under `simple test --mode=interpreter`
+hit a pre-existing struct name collision between `smf_cache.CacheStats` and `obj_taker.CacheStats`
+in the seed AST flattener (recorded in `doc/09_report/smf_loader_lifecycle_perf_2026-12-06.md`);
+this spec exercises the real `MappedSmf` mmap lifecycle directly while `SmfCache.new()` /
+`SmfCacheManager` / `ResourceLifecycleManager` are additionally verified via direct interpreter runs.
+
+## Examples
+
+### Header Parsing & Semantic Fingerprinting
+```simple
+val h = smf_semantic_text_hash("abi_v1|fn_main")
+expect(h).to_start_with("14:")
+```
+
+### Relocation Partitioning (Sorted & Unsorted)
+```simple
+val res = smf_partition_code_relocations_v1(relocs, symbols)
+expect(res.is_ok()).to_equal(true)
+```
+"""
+
+use std.spec
+use std.string_core.{char_from_code}
+use std.nogc_sync_mut.io_runtime.{file_write_bytes, file_delete}
+use compiler.backend.linker.smf_enums.{Platform, Arch, CompressionType}
+use compiler.backend.linker.smf_header.{SmfHeader, SMF_HEADER_SIZE, SMF_FLAG_EXECUTABLE, SMF_FLAG_RELOADABLE, SMF_FLAG_PIC}
+use compiler.backend.linker.obj_taker.{SmfSymbol, SymbolType, SymbolBinding}
+use compiler.backend.linker.smf_reader_memory.{SmfRelocEntry}
+use compiler.loader.smf_mmap_native.{
+    native_alloc_exec_memory, native_free_exec_memory,
+    native_exec_memory_count, native_exec_memory_total
+}
+use compiler.loader.loader.smf_mmap_native.{str_from_utf8_lossy, native_mmap_read_string}
+use compiler.loader.loader.smf_reloc_partition.{smf_partition_code_relocations_v1}
+use compiler.loader.loader.object_mapper.{SharedExecMapper, SharedExecMapperConfig}
+use compiler.loader.loader.smf_cache.{
+    MappedSmf, parse_header_minimal,
+    smf_semantic_text_hash, expected_smf_semantic_fingerprint
+}
+
+fn make_section_entry(sec_type: u8, offset: i64, size: i64, name: text) -> [u8]:
+    var entry: [u8] = [0u8; 64]
+    entry[0] = sec_type
+    # offset u64 @8
+    entry[8] = (offset & 0xFF) as u8
+    entry[9] = ((offset >> 8) & 0xFF) as u8
+    entry[10] = ((offset >> 16) & 0xFF) as u8
+    entry[11] = ((offset >> 24) & 0xFF) as u8
+    entry[12] = ((offset >> 32) & 0xFF) as u8
+    entry[13] = ((offset >> 40) & 0xFF) as u8
+    entry[14] = ((offset >> 48) & 0xFF) as u8
+    entry[15] = ((offset >> 56) & 0xFF) as u8
+    # size u64 @16
+    entry[16] = (size & 0xFF) as u8
+    entry[17] = ((size >> 8) & 0xFF) as u8
+    entry[18] = ((size >> 16) & 0xFF) as u8
+    entry[19] = ((size >> 24) & 0xFF) as u8
+    entry[20] = ((size >> 32) & 0xFF) as u8
+    entry[21] = ((size >> 40) & 0xFF) as u8
+    entry[22] = ((size >> 48) & 0xFF) as u8
+    entry[23] = ((size >> 56) & 0xFF) as u8
+    # name[16] @40
+    val nb = name.byte_len()
+    val limit = if nb < 16: nb else: 16
+    var i = 0
+    while i < limit:
+        entry[40 + i] = (name.byte_at(i) & 0xFF) as u8
+        i = i + 1
+    entry
+
+fn build_synthetic_smf_v1_3(payload: [u8], symbol_count: u32, entry_point: u64) -> [u8]:
+    var img: [u8] = []
+    # Section 0 data at offset 0
+    for b in payload:
+        img.push(b)
+    # Section 1 (.simple_meta) metadata bytes at payload.len()
+    val meta_off = img.len() as i64
+    val meta_bytes: [u8] = [0x4Du8, 0x45u8, 0x54u8, 0x41u8, 0x00u8]
+    for b in meta_bytes:
+        img.push(b)
+    val sec_table_off = img.len() as i64
+    val sec0 = make_section_entry(1u8, 0, payload.len() as i64, ".text")
+    val sec1 = make_section_entry(5u8, meta_off, meta_bytes.len() as i64, ".simple_meta")
+    for b in sec0:
+        img.push(b)
+    for b in sec1:
+        img.push(b)
+
+    var hdr = SmfHeader.new_v1_3(Platform.Linux, Arch.Aarch64)
+    hdr.flags = SMF_FLAG_EXECUTABLE | SMF_FLAG_RELOADABLE | SMF_FLAG_PIC
+    hdr.section_count = 2
+    hdr.section_table_offset = sec_table_off as u64
+    hdr.symbol_count = symbol_count
+    hdr.exported_count = symbol_count
+    hdr.entry_point = entry_point
+    val hdr_bytes = hdr.to_bytes()
+    for b in hdr_bytes:
+        img.push(b)
+    img
+
+fn make_code_sym(name: text, offset: i64, size: i64) -> SmfSymbol:
+    SmfSymbol(
+        name: name, section_index: 0, offset: offset, size: size,
+        ty: SymbolType.Function, binding: SymbolBinding.Global,
+        is_generic_template: false, template_param_count: 0, template_offset: 0
+    )
+
+describe "SMF Loader Lifecycle & Hot-Path Performance (CMP-LDR-01..24)":
+    context "Header parsing and semantic fingerprinting (CMP-LDR-02, CMP-LDR-11)":
+        it "parses v1.3 96-byte SMF headers accurately and degrades safely on truncated input":
+            var hdr = SmfHeader.new_v1_3(Platform.Linux, Arch.Aarch64)
+            hdr.flags = SMF_FLAG_EXECUTABLE | SMF_FLAG_RELOADABLE | SMF_FLAG_PIC
+            hdr.section_count = 4
+            hdr.symbol_count = 19
+            hdr.entry_point = 0x120
+            val raw = hdr.to_bytes()
+            expect(raw.len()).to_equal(SMF_HEADER_SIZE)
+
+            val parsed = parse_header_minimal(raw)
+            val (maj, min) = parsed.version
+            expect(maj as i64).to_equal(1)
+            expect(min as i64).to_equal(3)
+            expect(parsed.section_count).to_equal(4)
+            expect(parsed.symbol_count).to_equal(19)
+            expect(parsed.entry_point).to_equal(0x120)
+            expect(parsed.flags.executable).to_equal(true)
+            expect(parsed.flags.reloadable).to_equal(true)
+            expect(parsed.flags.pic).to_equal(true)
+            expect(parsed.has_templates).to_equal(true)
+            expect(parsed.has_note_sdn).to_equal(true)
+            expect(parsed.compression == CompressionType.None_).to_equal(true)
+
+            val fallback = parse_header_minimal([1u8, 2u8, 3u8])
+            expect(fallback.section_count).to_equal(0)
+            expect(fallback.symbol_count).to_equal(0)
+            expect(fallback.flags.executable).to_equal(false)
+
+        it "computes deterministic O(n) semantic fingerprints across ASCII and UTF-8 metadata":
+            val h1 = smf_semantic_text_hash("abi_v1|fn_alpha|i64")
+            val h2 = smf_semantic_text_hash("abi_v1|fn_alpha|i64")
+            val h3 = smf_semantic_text_hash("abi_v1|fn_beta|i64")
+            expect(h1).to_equal(h2)
+            expect(h1 != h3).to_equal(true)
+            expect(h1).to_start_with("19:")
+
+            # UTF-8 multi-byte string uses byte_len, never codepoint count
+            val utf8_str = "mod_한글_v1"
+            val h_utf8 = smf_semantic_text_hash(utf8_str)
+            expect(h_utf8).to_start_with("{utf8_str.byte_len()}:")
+
+            # 16 KiB metadata stress
+            val big_meta = "sym_abi_v1|fn_alpha_beta_gamma_delta|0123456789abcdef\n".repeat(300)
+            val h_big = smf_semantic_text_hash(big_meta)
+            expect(h_big).to_start_with("{big_meta.byte_len()}:")
+
+            var deps: Dict<text, text> = {}
+            deps["dep_a.smf"] = "fp_a_1"
+            deps["dep_b.smf"] = "fp_b_1"
+            val fp1 = expected_smf_semantic_fingerprint("pub1", "acc1", "fw1", deps)
+            val fp2 = expected_smf_semantic_fingerprint("pub1", "acc1", "fw1", deps)
+            deps["dep_b.smf"] = "fp_b_2"
+            val fp3 = expected_smf_semantic_fingerprint("pub1", "acc1", "fw1", deps)
+            expect(fp1.combined).to_equal(fp2.combined)
+            expect(fp1.combined != fp3.combined).to_equal(true)
+
+    context "Relocation partitioning for sorted and unsorted symbol tables (CMP-LDR-07, CMP-LDR-08)":
+        it "partitions 500 relocations identically on sorted and reversed-unsorted symbol tables":
+            var sorted_syms: [SmfSymbol] = []
+            var i = 0
+            while i < 50:
+                sorted_syms.push(make_code_sym("fn_{i}", i * 64, 64))
+                i = i + 1
+
+            var unsorted_syms: [SmfSymbol] = []
+            i = 49
+            while i >= 0:
+                unsorted_syms.push(make_code_sym("fn_{i}", i * 64, 64))
+                i = i - 1
+
+            var relocs: [SmfRelocEntry] = []
+            i = 0
+            while i < 500:
+                val fn_idx = (i * 17) % 50
+                val local_off = (i % 7) * 8
+                val kind = if (i % 5) == 0: 1 else: 2
+                relocs.push(SmfRelocEntry(
+                    offset: fn_idx * 64 + local_off,
+                    symbol_index: fn_idx,
+                    reloc_type: kind,
+                    addend: i
+                ))
+                i = i + 1
+
+            val res_sorted = smf_partition_code_relocations_v1(relocs, sorted_syms)
+            val res_unsorted = smf_partition_code_relocations_v1(relocs, unsorted_syms)
+            expect(res_sorted.is_ok()).to_equal(true)
+            expect(res_unsorted.is_ok()).to_equal(true)
+
+            val ps = res_sorted.unwrap()
+            val pu = res_unsorted.unwrap()
+            expect(ps.len()).to_equal(50)
+            expect(pu.len()).to_equal(50)
+
+            i = 0
+            while i < 50:
+                val key = "fn_{i}"
+                expect(ps[key].len()).to_equal(10)
+                expect(pu[key].len()).to_equal(10)
+                expect(ps[key][0].offset).to_equal(pu[key][0].offset)
+                expect(ps[key][9].addend).to_equal(pu[key][9].addend)
+                i = i + 1
+
+            # Reject overlap even when symbols are unsorted
+            val overlap_res = smf_partition_code_relocations_v1(
+                [SmfRelocEntry(offset: 12, symbol_index: 0, reloc_type: 2, addend: 0)],
+                [make_code_sym("b", 8, 16), make_code_sym("a", 0, 16)]
+            )
+            expect(overlap_res.is_err()).to_equal(true)
+
+    context "MappedSmf cold/warm/section/evict/reload/clear lifecycle (CMP-LDR-03, CMP-LDR-11, CMP-LDR-24)":
+        it "tracks real mmap cold open, warm cache hits, section reads, evict/reload consistency, and clear":
+            val path_a = "/tmp/smf_loader_lifecycle_perf_a.smf"
+            val path_b = "/tmp/smf_loader_lifecycle_perf_b.smf"
+            val payload_v1: [u8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+            val payload_v2: [u8] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x10u8, 0x20u8]
+            val img_a1 = build_synthetic_smf_v1_3(payload_v1, 7, 0x40)
+            val img_b = build_synthetic_smf_v1_3(payload_v1, 3, 0x10)
+            expect(file_write_bytes(path_a, img_a1)).to_equal(true)
+            expect(file_write_bytes(path_b, img_b)).to_equal(true)
+
+            var cached_files: Dict<text, MappedSmf> = {}
+            var cache_hits = 0
+            var cache_misses = 0
+            var total_memory = 0i64
+
+            # Cold open path_a -> miss = 1, hits = 0
+            expect(cached_files.has(path_a)).to_equal(false)
+            cache_misses = cache_misses + 1
+            val r1 = MappedSmf.open(path_a)
+            expect(r1.is_ok()).to_equal(true)
+            val m1 = r1.unwrap()
+            cached_files[path_a] = m1
+            total_memory = total_memory + m1.size
+
+            expect(m1.address).to_be_greater_than(0)
+            expect(m1.size).to_equal(img_a1.len() as i64)
+            expect(m1.section_count).to_equal(2)
+            expect(m1.header.symbol_count).to_equal(7)
+            expect(m1.meta_section_size).to_equal(5)
+
+            # Section read & NUL-terminated mmap string read from real mapped memory
+            val sec0_res = m1.read_section(0)
+            expect(sec0_res.is_ok()).to_equal(true)
+            val sec0 = sec0_res.unwrap()
+            expect(sec0.len()).to_equal(8)
+            expect(sec0[0] as i64).to_equal(0x11)
+            expect(sec0[7] as i64).to_equal(0x88)
+
+            var meta_text = ""
+            unsafe(capabilities: [raw_ptr]):
+                meta_text = native_mmap_read_string(m1.address, m1.meta_section_offset, m1.meta_section_size)
+            expect(meta_text).to_equal("META")
+
+            # Warm cache hits on path_a reuse same mapping address
+            var hit_idx = 0
+            while hit_idx < 2:
+                expect(cached_files.has(path_a)).to_equal(true)
+                cache_hits = cache_hits + 1
+                val warm_m = cached_files[path_a]
+                expect(warm_m.address).to_equal(m1.address)
+                hit_idx = hit_idx + 1
+            expect(cache_hits).to_equal(2)
+            expect(cache_misses).to_equal(1)
+
+            # Cold open second file path_b
+            cache_misses = cache_misses + 1
+            val rb = MappedSmf.open(path_b)
+            expect(rb.is_ok()).to_equal(true)
+            val mb = rb.unwrap()
+            cached_files[path_b] = mb
+            total_memory = total_memory + mb.size
+            expect(cached_files.len()).to_equal(2)
+            expect(total_memory).to_equal((img_a1.len() + img_b.len()) as i64)
+
+            # Overwrite path_a on disk (v2), evict (unmap), and reload -> updated header & payload
+            val img_a2 = build_synthetic_smf_v1_3(payload_v2, 13, 0x80)
+            expect(file_write_bytes(path_a, img_a2)).to_equal(true)
+            expect(m1.close()).to_equal(true)
+            total_memory = total_memory - m1.size
+            var after_evict: Dict<text, MappedSmf> = {}
+            for k in cached_files.keys():
+                if k != path_a:
+                    after_evict[k] = cached_files[k]
+            cached_files = after_evict
+            expect(cached_files.has(path_a)).to_equal(false)
+            expect(cached_files.len()).to_equal(1)
+            expect(total_memory).to_equal(img_b.len() as i64)
+
+            cache_misses = cache_misses + 1
+            val r_reload = MappedSmf.open(path_a)
+            expect(r_reload.is_ok()).to_equal(true)
+            val m_reload = r_reload.unwrap()
+            cached_files[path_a] = m_reload
+            total_memory = total_memory + m_reload.size
+            expect(m_reload.header.symbol_count).to_equal(13)
+            expect(m_reload.header.entry_point).to_equal(0x80)
+            val sec0_v2 = m_reload.read_section(0).unwrap()
+            expect(sec0_v2[0] as i64).to_equal(0xAA)
+            expect(sec0_v2[7] as i64).to_equal(0x20)
+            expect(cache_misses).to_equal(3)
+
+            # Full clear unmaps every resident mapping in one O(F) pass
+            var unmapped = 0
+            for k in cached_files.keys():
+                val cur = cached_files[k]
+                expect(cur.close()).to_equal(true)
+                total_memory = total_memory - cur.size
+                unmapped = unmapped + 1
+            cached_files = {}
+            expect(unmapped).to_equal(2)
+            expect(cached_files.len()).to_equal(0)
+            expect(total_memory).to_equal(0)
+
+            _ = file_delete(path_a)
+            _ = file_delete(path_b)
+
+        it "rejects truncated and nonexistent files cleanly on MappedSmf.open":
+            val missing = MappedSmf.open("/tmp/smf_loader_lifecycle_perf_nonexistent_404.smf")
+            expect(missing.is_err()).to_equal(true)
+
+            val tiny_path = "/tmp/smf_loader_lifecycle_perf_tiny.smf"
+            expect(file_write_bytes(tiny_path, [83u8, 77u8, 70u8, 0u8])).to_equal(true)
+            val tiny = MappedSmf.open(tiny_path)
+            expect(tiny.is_err()).to_equal(true)
+            _ = file_delete(tiny_path)
+
+    context "Exec slab accounting, SharedExecMapper batch teardown, and UTF-8 decode (CMP-LDR-05, CMP-LDR-12)":
+        it "tracks and frees 256 executable slabs in O(M) with exact count and byte accounting":
+            val base_count = native_exec_memory_count()
+            val base_bytes = native_exec_memory_total()
+            var addrs: [i64] = []
+            var i = 0
+            while i < 256:
+                val addr = native_alloc_exec_memory(4096)
+                expect(addr).to_be_greater_than(0)
+                addrs.push(addr)
+                i = i + 1
+            expect(native_exec_memory_count()).to_equal(base_count + 256)
+            expect(native_exec_memory_total()).to_equal(base_bytes + 256 * 4096)
+
+            var freed = 0
+            i = 0
+            while i < 256:
+                unsafe(capabilities: [raw_ptr]):
+                    if native_free_exec_memory(addrs[i], 4096):
+                        freed = freed + 1
+                i = i + 1
+            expect(freed).to_equal(256)
+            expect(native_exec_memory_count()).to_equal(base_count)
+            expect(native_exec_memory_total()).to_equal(base_bytes)
+
+        it "unmaps owners and clears SharedExecMapper in a single O(N) pass":
+            var mapper = SharedExecMapper.new(SharedExecMapperConfig.default())
+            val code_stub: [u8] = [0x1Fu8, 0x20u8, 0x03u8, 0xD5u8, 0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8]
+            var i = 0
+            while i < 64:
+                val res = mapper.map_symbol("owner_{i % 4}", "fn_sym_{i}", code_stub, false)
+                expect(res.is_ok()).to_equal(true)
+                i = i + 1
+            val s_mid = mapper.stats()
+            expect(s_mid.mapped_symbols).to_equal(64)
+            expect(s_mid.owner_count).to_equal(4)
+            expect(s_mid.total_bytes).to_equal(512)
+
+            val removed = mapper.unmap_owner("owner_0")
+            expect(removed).to_equal(16)
+            expect(mapper.stats().mapped_symbols).to_equal(48)
+            expect(mapper.stats().owner_count).to_equal(3)
+            expect(mapper.lookup("fn_sym_0").is_none()).to_equal(true)
+            expect(mapper.lookup("fn_sym_1").is_some()).to_equal(true)
+
+            mapper.clear()
+            expect(mapper.stats().mapped_symbols).to_equal(0)
+            expect(mapper.stats().owner_count).to_equal(0)
+            expect(mapper.stats().total_bytes).to_equal(0)
+
+        it "decodes valid 16 KiB UTF-8 metadata via fast path while preserving lossy replacement":
+            var ascii_buf: [u8] = []
+            var i = 0
+            while i < 16384:
+                ascii_buf.push((65 + (i % 26)) as u8)
+                i = i + 1
+            val decoded_big = str_from_utf8_lossy(ascii_buf)
+            expect(decoded_big.byte_len()).to_equal(16384)
+            expect(decoded_big).to_start_with("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+            # Valid multi-byte UTF-8 + invalid byte 0xFF replacement
+            val mixed = str_from_utf8_lossy([65u8, 0xC2u8, 0xA2u8, 0xFFu8, 66u8])
+            expect(mixed).to_equal("A" + char_from_code(162) + "?B")
+
+            # Empty input
+            expect(str_from_utf8_lossy([])).to_equal("")

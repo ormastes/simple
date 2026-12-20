@@ -1,0 +1,314 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/lib/common/ui/backend.spl 80%
+# @cover src/lib/common/ui/state.spl 60%
+# @cover src/app/ui.render/html_widgets.spl 80%
+"""
+# UI SSR Hydration Specification
+
+**Feature IDs:** #TBD
+**Category:** Runtime
+**Difficulty:** 4/5
+**Status:** Planned
+
+## Overview
+
+Server-Side Rendering (SSR) Hydration enables UI components rendered on the
+server to become interactive on the client by attaching event handlers and
+state management to existing DOM elements without re-rendering them.
+
+## Syntax
+
+```simple
+use std.spec.step
+
+val html = render_to_string(component)
+hydrate(root_element, component)
+```
+
+## Key Concepts
+
+| Concept | Description |
+|---------|-------------|
+| SSR | Rendering UI components to HTML strings on the server |
+| Hydration | Attaching interactivity to server-rendered markup |
+| Partial Hydration | Selectively hydrating interactive islands |
+
+## Behavior
+
+- Preserves server-rendered DOM structure
+- Attaches event listeners without re-rendering
+- Validates client-server markup consistency
+- Supports progressive and partial hydration strategies
+"""
+
+import std.spec
+
+use std.spec.step
+use common.ui.html_ui.doc_ops.{html_parse_text, html_serialize, used_tags, list_elements, add_element, hydrate}
+use common.ui.builder.{build_tree, button, panel, text_widget}
+use common.ui.state.{init_state}
+use common.ui.widget.{UIState, UIMode}
+use app.ui.render.html_widgets.{render_to_string}
+
+describe "UI SSR Hydration":
+    # @manual scenario evidence
+    """
+    ## Core Hydration Functionality
+
+    Tests for server-side rendering and client-side hydration of UI components.
+    Validates that hydration preserves DOM structure while adding interactivity.
+    """
+
+    context "when reading server-rendered markup":
+        it "reports the tags the server markup contains":
+            # @req: REQ-FEATURE-UI-SSR-001
+            step("Enumerate used_tags on the SSR fixture")
+            val tags = used_tags("<html><body><div><p>x</p></div></body></html>")
+            assert_equal(tags.contains("div"), true)
+            assert_equal(tags.contains("p"), true)
+            assert_equal(tags.contains("span"), false)
+
+    context "when hydrating on client":
+        it "hydrates an island by injecting a child without re-rendering siblings":
+            # @req: REQ-FEATURE-UI-SSR-001
+            step("add_element a button island into the server div")
+            val ssr = "<html><body><div id=\"root\"><p>hello</p></div></body></html>"
+            val hydrated = add_element(ssr, "div", "button", "island-1", "Click")
+            assert_equal(hydrated.contains("<p>hello</p>"), true)
+            assert_equal(hydrated.contains("Click"), true)
+            # The server-rendered paragraph position is preserved verbatim.
+            assert_equal(hydrated.find("<p>hello</p>") < hydrated.find("Click"), true)
+
+    context "when rendering to string":
+        """
+        ### Scenario: Server-Side Rendering
+
+        Renders UI components to HTML strings for server delivery.
+        """
+
+        it "renders component to HTML":
+            # @req REQ-SSPEC-SYSTEM
+            step("Render a nested component through the shared HTML widget renderer")
+            val root = panel("ssr-root", "Server rendered", [
+                text_widget("ssr-message", "Hello, SSR!"),
+                button("ssr-action", "Click me", "increment")
+            ])
+            val component = init_state(build_tree(root))
+            val html = render_to_string(component)
+            expect(html).to_start_with("<div class=\"widget-panel layout-vbox focused\" id=\"ssr-root\"")
+            expect(html).to_contain("<div class=\"panel-title\">Server rendered</div>")
+            expect(html).to_contain("<div class=\"widget-text\" id=\"ssr-message\">Hello, SSR!</div>")
+            expect(html).to_contain("<button type=\"button\" class=\"widget-button\" id=\"ssr-action\" data-action=\"increment\">Click me</button>")
+            expect(html).to_end_with("</div>")
+
+        it "escapes SSR text and attribute values":
+            # @req REQ-SSPEC-SYSTEM
+            step("Render markup-like text and an action containing quotes")
+            val root = panel("ssr-escape", "<Server & \"Client\">", [
+                text_widget("ssr-text", "<script>alert(\"x\")</script>&"),
+                button("ssr-button", "<Click & Go>", "run\" onclick=\"alert('x')")
+            ])
+            val html = render_to_string(init_state(build_tree(root)))
+            expect(html).to_contain("<div class=\"panel-title\">&lt;Server &amp; &quot;Client&quot;&gt;</div>")
+            expect(html).to_contain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;")
+            expect(html).to_contain("data-action=\"run&quot; onclick=&quot;alert(&#39;x&#39;)\"")
+            expect(html).to_contain("&lt;Click &amp; Go&gt;")
+            assert_equal(html.contains("<script>"), false)
+
+    context "when serializing initial state":
+        """
+        ### Scenario: Initial-State Serialization
+
+        Serializes component state for client hydration.
+        """
+
+        it "includes initial state in markup":
+            # @req REQ-SSPEC-SYSTEM
+            step("Render a command-mode component and inspect its versioned state element")
+            val component = UIState(
+                tree: build_tree(panel("ssr-root", "Server rendered", [
+                    button("ssr-action", "Click me", "increment")
+                ])),
+                mode: UIMode.Command,
+                focused_id: "ssr-action",
+                command_buffer: "save"
+            )
+            val html = render_to_string(component)
+            expect(html).to_contain("<button type=\"button\" class=\"widget-button focused\" id=\"ssr-action\" data-action=\"increment\">Click me</button>")
+            expect(html).to_end_with("<div id=\"simple-ui-initial-state\" data-version=\"1\" data-mode=\"COMMAND\" data-focused-id=\"ssr-action\" data-command-buffer=\"save\" hidden></div>")
+
+        it "escapes quotes and markup in initial state attributes":
+            # @req REQ-SSPEC-SYSTEM
+            step("Serialize attribute- and script-shaped state values")
+            val component = UIState(
+                tree: build_tree(panel("ssr-escape", "", [])),
+                mode: UIMode.Normal,
+                focused_id: "focus\" onmouseover=\"alert('x')",
+                command_buffer: "</script><script>alert(\"owned\")</script>&\"'"
+            )
+            val html = render_to_string(component)
+            expect(html).to_end_with("<div id=\"simple-ui-initial-state\" data-version=\"1\" data-mode=\"NORMAL\" data-focused-id=\"focus&quot; onmouseover=&quot;alert(&#39;x&#39;)\" data-command-buffer=\"&lt;/script&gt;&lt;script&gt;alert(&quot;owned&quot;)&lt;/script&gt;&amp;&quot;&#39;\" hidden></div>")
+            assert_equal(html.contains("<script>"), false)
+            assert_equal(html.contains(" onmouseover=\"alert("), false)
+
+        it "preserves Unicode in initial state attributes":
+            # @req REQ-SSPEC-SYSTEM
+            step("Serialize Unicode focus and command text with quoted content")
+            val component = UIState(
+                tree: build_tree(panel("ssr-unicode", "", [])),
+                mode: UIMode.Insert,
+                focused_id: "命令-🚀",
+                command_buffer: "검색 \"café\" 日本語"
+            )
+            val html = render_to_string(component)
+            expect(html).to_contain("data-mode=\"INSERT\"")
+            expect(html).to_contain("data-focused-id=\"命令-🚀\"")
+            expect(html).to_contain("data-command-buffer=\"검색 &quot;café&quot; 日本語\"")
+
+    context "when hydrating on client":
+        """
+        ### Scenario: Client-Side Hydration
+
+        Attaches interactivity to server-rendered DOM elements.
+        """
+
+        it "preserves existing DOM structure":
+            # @req REQ-SSPEC-SYSTEM
+            step("Hydrate the rendered root and compare the complete DOM inventory")
+            val root = panel("ssr-root", "Server rendered", [
+                text_widget("ssr-message", "Hello, hydration!"),
+                button("ssr-action", "Click me", "increment")
+            ])
+            val ssr = render_to_string(init_state(build_tree(root)))
+            val hydrated = hydrate(ssr, "ssr-root", "", "")
+            expect(hydrated).to_contain("id=\"ssr-root\"")
+            expect(hydrated).to_contain("data-hydrated=\"true\"")
+            assert_equal(used_tags(hydrated).join(","), used_tags(ssr).join(","))
+            assert_equal(list_elements(hydrated).join("\n"), list_elements(ssr).join("\n"))
+            assert_equal(hydrated.replace(" data-hydrated=\"true\"", ""), ssr)
+
+        it "attaches event handlers":
+            # @req REQ-SSPEC-SYSTEM
+            step("Hydrate the SSR button with a declarative click binding")
+            val root = panel("ssr-root", "", [
+                button("ssr-action", "Click me", "increment")
+            ])
+            val decoy = "<div id=\"ssr-decoy\" data-target-id=\"ssr-action\">decoy</div>"
+            val ssr = decoy + render_to_string(init_state(build_tree(root)))
+            val hydrated = hydrate(ssr, "ssr-action", "click", "increment")
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            expect(hydrated).to_start_with(decoy)
+            expect(hydrated).to_contain("<button type=\"button\" class=\"widget-button\" id=\"ssr-action\" data-action=\"increment\"{binding}>Click me</button>")
+            expect(hydrated).to_contain("<div id=\"simple-ui-initial-state\"")
+            assert_equal(list_elements(hydrated).join("\n"), list_elements(ssr).join("\n"))
+            assert_equal(hydrated.replace(binding, ""), ssr)
+
+        it "preserves Unicode bytes and ignores quoted attribute-shaped decoys":
+            # @req REQ-SSPEC-SYSTEM
+            step("Hydrate an exact ID after Unicode text, quoted >, and an id-shaped quoted decoy")
+            val prefix = "<section data-note=\"🚀 > id='ssr-action'\" data-target-id=\"ssr-action\"><span>한글</span></section>"
+            val target = "<button id=\"ssr-action\" data-action=\"increment\">Click</button>"
+            val sibling = "<div id=\"sibling\" data-state=\"keep\">Sibling 🚀</div>"
+            val ssr = prefix + target + sibling
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val expected = prefix + "<button id=\"ssr-action\" data-action=\"increment\"" + binding + ">Click</button>" + sibling
+            val hydrated = hydrate(ssr, "ssr-action", "click", "increment")
+            assert_equal(hydrated.bytes(), expected.bytes())
+            assert_equal(used_tags(hydrated).join(","), "section,span,button,div")
+            assert_equal(list_elements(hydrated), ["section", "span", "button id=ssr-action", "div id=sibling"])
+
+        it "matches entity-escaped IDs and whitespace around equals":
+            # @req REQ-SSPEC-SYSTEM
+            step("Hydrate an entity-escaped Unicode ID with spaces around the attribute equals sign")
+            val ssr = "<img id = \"root&amp;&#45;🚀\" alt=\"entity\">"
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val expected = "<img id = \"root&amp;&#45;🚀\" alt=\"entity\"" + binding + ">"
+            assert_equal(hydrate(ssr, "root&-🚀", "click", "increment").bytes(), expected.bytes())
+            assert_equal(hydrate(ssr, "root&amp;&#45;🚀", "click", "increment"), ssr)
+
+        it "hydrates a self-closing target without moving its slash":
+            # @req REQ-SSPEC-SYSTEM
+            step("Inject a binding immediately before a self-closing target's slash")
+            val ssr = "<input id = 'self-target' data-note='>'/><span id='sibling'>keep</span>"
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val expected = "<input id = 'self-target' data-note='>'" + binding + "/><span id='sibling'>keep</span>"
+            assert_equal(hydrate(ssr, "self-target", "click", "increment").bytes(), expected.bytes())
+
+        it "ignores hydration decoys in raw script and comment contents":
+            # @req REQ-SSPEC-SYSTEM
+            step("Skip complete raw-text elements and comments before exact-ID matching")
+            val prefix = "<!-- > <button id='save'>comment decoy</button> --><script>const decoy = \"<button id='save'>script decoy</button>\"; const gt = 1 > 0;</SCRIPT><script/><button id='save'>self-closing script decoy</button></script><noscript><button id='save'>noscript decoy</button></noscript>"
+            val target = "<button id=\"save\">real</button>"
+            val suffix = "<span id=\"sibling\">keep</span>"
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val expected = prefix + "<button id=\"save\"" + binding + ">real</button>" + suffix
+            val hydrated = hydrate(prefix + target + suffix, "save", "click", "increment")
+            assert_equal(hydrated.bytes(), expected.bytes())
+            assert_equal(used_tags(hydrated).join(","), "script,noscript,button,span")
+            assert_equal(list_elements(hydrated), ["script", "script", "noscript", "button id=save", "span id=sibling"])
+
+        it "closes abrupt empty comments before matching markup":
+            # @req REQ-SSPEC-SYSTEM
+            step("Treat the buttons after <!--> and <!---> as markup rather than comment contents")
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val ssr = "<!--><button id=\"abrupt\">first</button><!---><button id=\"abrupt\">second</button>"
+            val expected = "<!--><button id=\"abrupt\"" + binding + ">first</button><!---><button id=\"abrupt\">second</button>"
+            assert_equal(hydrate(ssr, "abrupt", "click", "increment"), expected)
+
+        it "treats a less-than sign that does not open a tag name as text":
+            # @req REQ-SSPEC-SYSTEM
+            step("Bind the real div, not a text run that only looks like an id attribute")
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val decoy = "<p>1 < id=\"app\">x</p><div id=\"app\"></div>"
+            assert_equal(hydrate(decoy, "app", "click", "increment"), "<p>1 < id=\"app\">x</p><div id=\"app\"" + binding + "></div>")
+            step("A stray apostrophe in text or an unquoted value does not swallow the rest of the document")
+            val apostrophe = "<p>a < b's</p><div id=\"app\"></div>"
+            assert_equal(hydrate(apostrophe, "app", "click", "increment"), "<p>a < b's</p><div id=\"app\"" + binding + "></div>")
+            val unquoted = "<img alt=Bob's><div id=\"app\"></div>"
+            assert_equal(hydrate(unquoted, "app", "click", "increment"), "<img alt=Bob's><div id=\"app\"" + binding + "></div>")
+            assert_equal(used_tags(unquoted).join(","), "img,div")
+
+        it "closes a comment at --!> as browsers do":
+            # @req REQ-SSPEC-SYSTEM
+            step("Bind the div that follows a comment ended by --!>")
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val ssr = "<!-- x --!><div id=\"app\"></div>"
+            assert_equal(hydrate(ssr, "app", "click", "increment"), "<!-- x --!><div id=\"app\"" + binding + "></div>")
+
+        it "keeps slash inside an unquoted ID instead of treating it as self-closing":
+            # @req REQ-SSPEC-SYSTEM
+            step("Match the canonical unquoted value save/ and leave an unslashed ID untouched")
+            val ssr = "<input id=save/>"
+            assert_equal(hydrate(ssr, "save", "click", "increment"), ssr)
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            assert_equal(hydrate(ssr, "save/", "click", "increment"), "<input id=save/" + binding + ">")
+
+        it "uses browser legacy and invalid-numeric attribute reference semantics":
+            # @req REQ-SSPEC-SYSTEM
+            step("Decode legacy named references with attribute exceptions and recover invalid numeric references")
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val legacy = "<button id=\"save&amp next\">real</button>"
+            assert_equal(hydrate(legacy, "save& next", "click", "increment"), "<button id=\"save&amp next\"" + binding + ">real</button>")
+            val exception = "<button id=\"save&amp=next\">real</button>"
+            assert_equal(hydrate(exception, "save&=next", "click", "increment"), exception)
+            assert_equal(hydrate(exception, "save&amp=next", "click", "increment"), "<button id=\"save&amp=next\"" + binding + ">real</button>")
+            val numeric = "<button id=\"bad&#0;&#xD800;&#x110000;&#128;\">real</button>"
+            assert_equal(hydrate(numeric, "bad���€", "click", "increment"), "<button id=\"bad&#0;&#xD800;&#x110000;&#128;\"" + binding + ">real</button>")
+            val apos = "<button id=\"save&apos\">real</button>"
+            assert_equal(hydrate(apos, "save'", "click", "increment"), apos)
+            assert_equal(hydrate(apos, "save&apos", "click", "increment"), "<button id=\"save&apos\"" + binding + ">real</button>")
+            val apos_semicolon = "<button id=\"save&apos;\">real</button>"
+            assert_equal(hydrate(apos_semicolon, "save'", "click", "increment"), "<button id=\"save&apos;\"" + binding + ">real</button>")
+
+        it "accepts form-feed whitespace and ASCII case-insensitive attribute names":
+            # @req REQ-SSPEC-SYSTEM
+            step("Hydrate an ID attribute separated and spelled with canonical HTML variations")
+            val ssr = "<button\u000CID\u000C=\u000C\"save\">real</button>"
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            assert_equal(hydrate(ssr, "save", "click", "increment"), "<button\u000CID\u000C=\u000C\"save\"" + binding + ">real</button>")
+            step("Form feed inside a name splits it, so I<FF>D is two attributes and no id")
+            val split = "<button I\u000CD=\"save\">real</button>"
+            assert_equal(hydrate(split, "save", "click", "increment"), split)

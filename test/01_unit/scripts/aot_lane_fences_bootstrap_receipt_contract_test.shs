@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+workflow="$root/.github/workflows/aot-lane-fences.yml"
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+awk '
+    /--stop-after-stage2/ { trusted = 1 }
+    /produce-bootstrap-planner-admission-v2.shs/ {
+        if (!trusted || active) exit 1
+        active = 1
+        target = reason = parent = output = 0
+    }
+    active && /--target=\/\/bootstrap:stage4/ && count == 0 { target = 1 }
+    active && /--target=\/\/bootstrap:stage3/ && count == 1 { target = 1 }
+    active && /--reason=self-host-convergence-check/ && count == 0 { reason = 1 }
+    active && /--reason=verify-landed-compiler-fix/ && count == 1 { reason = 1 }
+    active && /--parent-compiler="\$stage2"/ { parent = 1 }
+    active && /--out="\$bootstrap_receipt"/ { output = 1 }
+    /--bootstrap-receipt="\$bootstrap_receipt"/ {
+        if (!active || !target || !reason || !parent || !output) exit 1
+        active = 0
+        count++
+    }
+    END { if (active || count != 2) exit 1 }
+' "$workflow" || fail "expected Stage 4 then Stage 3 admission with matching targets and reasons"
+if grep -Fq 'simple-bootstrap-planner-admission-v2' "$workflow"; then
+  fail "workflow hand-authors an admission envelope instead of using the canonical producer"
+fi
+
+echo "PASS: AOT bootstrap obtains and consumes a canonical hash-bound typed-reason receipt"
+
+# Exercise the paths printed by a failed compiler-test matrix in a pinned tree.
+upload=$(sed -n '/- name: Upload bootstrap failure logs/,/retention-days:/p' "$workflow")
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+cd "$fixture"
+out=build/bootstrap/pinned-src/pinned-12f26f7bae56/.simple/storage/build/bootstrap
+target=x86_64-unknown-linux-gnu
+matrix=$out/stage2-compiler-tests/$target
+mkdir -p "$out/logs/$target" "$matrix/verification" build/bootstrap/logs
+touch "$out/logs/$target/stage2-compiler-tests.log" "$matrix/verification/summary.env" \
+    "$matrix/rejection.env" build/bootstrap/logs/legacy.log "$matrix/unrelated.env"
+printf '%s\n' "$upload" | grep -q 'include-hidden-files: true' ||
+    fail "upload excludes pinned .simple storage"
+patterns=$(printf '%s\n' "$upload" | sed -n 's/^ *\(build\/bootstrap\/.*\)$/\1/p')
+# Expand the workflow's path list against the fixture.
+# shellcheck disable=SC2086
+set -- $patterns
+printf '%s\n' "$@" | sort >actual
+printf '%s\n' "$out/logs/$target/stage2-compiler-tests.log" "$matrix/verification/summary.env" \
+    "$matrix/rejection.env" build/bootstrap/logs/legacy.log | sort >expected
+diff -u expected actual || fail "unexpected bootstrap upload selection"
+echo "PASS: bootstrap upload includes pinned compiler-test diagnostics and legacy logs"

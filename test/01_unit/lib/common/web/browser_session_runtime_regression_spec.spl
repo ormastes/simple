@@ -1,0 +1,240 @@
+# Regression spec for #13670 P0/P1 browser_session_runtime fixes.
+
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomDocumentGeneration, DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_find_by_id, be_dom_find_by_tag, be_dom_get_attr, be_dom_has_attr,
+    be_dom_get_text_content, be_dom_serialize_children
+}
+use std.js.types.js_types.{JsValue}
+
+fn _make_large_nested_page() -> text:
+    var parts: [text] = []
+    parts.push("<html><body><section id='outer'><div id='wrap'><span id='child'>old</span></div></section><table>")
+    var i = 0
+    while i < 72:
+        parts.push("<tr id='r{i}'><td>cell {i}</td></tr>")
+        i = i + 1
+    parts.push("</table><script>var _boot = 1;</script></body></html>")
+    parts.join("")
+
+fn _eval_text(session: BrowserSession, source: text) -> text:
+    match session.eval_script(source):
+        Ok(JsValue.String(v)): v
+        Ok(_): "NON_STRING"
+        Err(e): "ERR:{e}"
+
+describe "browser_session_runtime #13670 P0/P1 regressions":
+
+    it "applies data-activated on button-activate even when button is already focused":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/btn-focus",
+            "<html><body><button id='save'>Save</button></body></html>"
+        ).is_ok()).to_equal(true)
+        val btn = be_dom_find_by_id(session.current_dom, "save").unwrap()
+        val btn_route = DomNodeRoute(
+            generation: session.document_generation(),
+            node_id: btn.node_id
+        )
+
+        # Focus first via focus event -> sets data-focused without data-activated.
+        val focus_res = session.dispatch_dom_event_route(btn_route, "focus", false, false)
+        expect(focus_res.is_ok()).to_equal(true)
+        val focused_btn = be_dom_find_by_id(session.current_dom, "save").unwrap()
+        expect(be_dom_get_attr(focused_btn, "data-focused")).to_equal("true")
+        expect(be_dom_has_attr(focused_btn, "data-activated")).to_equal(false)
+
+        # Clicking the already-focused button must still set data-activated="true".
+        val click_res = session.dispatch_dom_event_route(btn_route, "click", true, true).unwrap()
+        expect(click_res.default_action).to_equal("button-activate")
+        val activated_btn = be_dom_find_by_id(session.current_dom, "save").unwrap()
+        expect(be_dom_get_attr(activated_btn, "data-focused")).to_equal("true")
+        expect(be_dom_get_attr(activated_btn, "data-activated")).to_equal("true")
+        expect(session.current_body_html).to_contain("data-activated=\"true\"")
+
+        # Second click on already-focused and already-activated button is a no-op publish.
+        val rev_before = session.dom_revision
+        val second_click = session.dispatch_dom_event_route(btn_route, "click", true, true)
+        expect(second_click.is_ok()).to_equal(true)
+        expect(session.dom_revision).to_equal(rev_before)
+
+    it "detects data-focused on body and html in _fast_focused_route":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/root-focus",
+            "<html><body><p id='msg'>Body content</p><button id='btn'>Click</button></body></html>"
+        ).is_ok()).to_equal(true)
+        val index = session.current_dom_identity_index().unwrap()
+        val body = be_dom_find_by_tag(session.current_dom, "body")[0]
+        val body_route = DomNodeRoute(generation: index.generation, node_id: body.node_id)
+        val html = be_dom_find_by_tag(session.current_dom, "html")[0]
+        val html_route = DomNodeRoute(generation: index.generation, node_id: html.node_id)
+        val btn = be_dom_find_by_id(session.current_dom, "btn").unwrap()
+        val btn_route = DomNodeRoute(generation: index.generation, node_id: btn.node_id)
+
+        expect(session._publish_dom_action(index, body_route, "focus-element", true, true).is_ok()).to_equal(true)
+        expect(session.focused_dom_route().is_some()).to_equal(true)
+        expect(session.focused_dom_route().unwrap().node_id).to_equal(body.node_id)
+
+        # Focusing html blurs body and makes html observable via focused_dom_route().
+        val idx2 = session.current_dom_identity_index().unwrap()
+        expect(session._publish_dom_action(idx2, html_route, "focus-element", true, true).is_ok()).to_equal(true)
+        expect(session.focused_dom_route().is_some()).to_equal(true)
+        expect(session.focused_dom_route().unwrap().node_id).to_equal(html.node_id)
+        val body_after_html = be_dom_find_by_tag(session.current_dom, "body")[0]
+        expect(be_dom_has_attr(body_after_html, "data-focused")).to_equal(false)
+
+        # Clicking a button blurs html and moves focus to button.
+        expect(session.dispatch_dom_event_route(btn_route, "click", true, true).is_ok()).to_equal(true)
+        expect(session.focused_dom_route().unwrap().node_id).to_equal(btn.node_id)
+        val html_after_btn = be_dom_find_by_tag(session.current_dom, "html")[0]
+        expect(be_dom_has_attr(html_after_btn, "data-focused")).to_equal(false)
+
+    it "refreshes intermediate mutated ancestors when dom_element_ids > 64":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/large-ancestors",
+            _make_large_nested_page()
+        ).is_ok()).to_equal(true)
+        val state = session.runtime_state.unwrap()
+        expect(state.dom_element_ids.len()).to_be_greater_than(64)
+
+        expect(session.eval_script(
+            "document.getElementById('child').textContent = 'new';"
+        ).is_ok()).to_equal(true)
+        expect(_eval_text(session, "document.getElementById('wrap').textContent")).to_equal("new")
+        expect(_eval_text(session, "document.getElementById('wrap').innerText")).to_equal("new")
+        expect(_eval_text(session, "document.getElementById('wrap').innerHTML")).to_equal(
+            "<span id=\"child\">new</span>"
+        )
+        expect(_eval_text(session, "document.getElementById('outer').textContent")).to_equal("new")
+        expect(_eval_text(session, "document.getElementById('outer').innerHTML")).to_contain(
+            "<span id=\"child\">new</span>"
+        )
+
+        expect(session.eval_script(
+            "document.getElementById('child').className = 'active';"
+        ).is_ok()).to_equal(true)
+        expect(_eval_text(session, "document.getElementById('wrap').innerHTML")).to_contain("class=\"active\"")
+        expect(_eval_text(session, "document.getElementById('wrap').textContent")).to_equal("new")
+
+    it "requires immediate sync for queued document.cookie writes and keeps fetch cookies consistent":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/cookie-sync",
+            "<html><body><div id='out'>0</div>" +
+            "<script type='text/simple'>callback 1|title \"mid-simple\"</script>" +
+            "<script>" +
+            "setTimeout(function(){ document.cookie = 'tok=early; Secure'; }, 10);" +
+            "setTimeout(function(){ fetch('https://example.test/api'); }, 20);" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        var sse = session.simple_script_executor
+        val _ = sse.schedule_timeout(1, 0, 15)
+        session.simple_script_executor = sse
+
+        # Advance past first timer only: cookie write must flush immediately without deferring.
+        val r1 = session.advance_time(12)
+        expect(r1).to_equal(1)
+        expect(session.cookie_header_for_request("https://example.test/api")).to_equal("tok=early")
+        val st_mid = session.runtime_state.unwrap()
+        expect(st_mid.runtime.interpreter.pending_host_document_cookie_writes.len()).to_equal(0)
+
+        # Also verify _runtime_requires_immediate_sync directly on pending cookie queue.
+        var st_probe = session.runtime_state.unwrap()
+        var interp = st_probe.runtime.interpreter
+        interp.pending_host_document_cookie_writes.push("extra=1; Secure")
+        st_probe.runtime.interpreter = interp
+        expect(session._runtime_requires_immediate_sync(st_probe)).to_equal(true)
+
+        # Advance past interleaved SimpleScript timer (15ms) and second JS timer (20ms).
+        val r2 = session.advance_time(25)
+        expect(r2).to_equal(2)
+        expect(session.current_title).to_equal("mid-simple")
+        match session.take_pending_request():
+            Some(req):
+                expect(req.url).to_equal("https://example.test/api")
+                expect(req.headers).to_contain("Cookie: tok=early")
+            nil:
+                fail("Expected fetch request after cookie timer")
+
+    it "deduplicates ancestor and descendant routes in _bsr_incremental_body_html and focus transitions":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/ancestor-leaf",
+            "<html><body><div id='wrap' tabindex='0'><button id='btn'>Go</button></div></body></html>"
+        ).is_ok()).to_equal(true)
+        val index = session.current_dom_identity_index().unwrap()
+        val wrap = be_dom_find_by_id(session.current_dom, "wrap").unwrap()
+        val btn = be_dom_find_by_id(session.current_dom, "btn").unwrap()
+        val wrap_route = DomNodeRoute(generation: index.generation, node_id: wrap.node_id)
+        val btn_route = DomNodeRoute(generation: index.generation, node_id: btn.node_id)
+
+        # Focus outer wrapper, then click nested button so changed_leaves has both ancestor and descendant.
+        expect(session.dispatch_dom_event_route(wrap_route, "focus", false, false).is_ok()).to_equal(true)
+        expect(session.dispatch_dom_event_route(btn_route, "click", true, true).is_ok()).to_equal(true)
+
+        val expected_body = be_dom_serialize_children(
+            be_dom_find_by_tag(session.current_dom, "body")[0]
+        )
+        expect(session.current_body_html).to_equal(expected_body)
+        expect(session.current_body_html).to_contain("data-activated=\"true\"")
+        expect(session.current_body_html).to_contain("data-focused=\"true\"")
+
+        # Also test _bsr_incremental_body_html directly with [descendant, ancestor] order.
+        val idx2 = session.current_dom_identity_index().unwrap()
+        val snaps_rev = _bsr_capture_pre_snapshots(
+            session.current_dom, idx2, [btn_route, wrap_route]
+        )
+        expect(snaps_rev.len()).to_equal(1)
+        expect(snaps_rev[0].author_id).to_equal("wrap")
+
+    it "resets history_proposal_url_kind to O on _load_page_source and close":
+        var session = BrowserSession.new()
+        expect(session.history_proposal_url_kind).to_equal("O")
+        expect(session.open_html(
+            "https://example.test/one",
+            "<html><body><script>history.pushState(1, '', '/two');</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.history_proposal_url_kind).to_equal("V")
+
+        expect(session.open_html(
+            "https://example.test/three",
+            "<html><body>three</body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.history_proposal_url_kind).to_equal("O")
+
+        session.history_proposal_url_kind = "V"
+        session.close()
+        expect(session.history_proposal_url_kind).to_equal("O")
+        expect(session.history_proposal_action).to_equal("")
+        expect(session.history_proposal_raw_url).to_equal("")
+
+    it "refreshes advance_time tx_snap after mid-batch flush successes":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/tx-refresh",
+            "<html><body><div id='out'>init</div><script>" +
+            "setTimeout(function(){ history.pushState({}, '', '/step1'); document.body.innerHTML = '<div id=\"out\">step1</div>'; }, 10);" +
+            "setTimeout(function(){ document.body.innerHTML = '<div id=\"out\">step2</div>'; }, 20);" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        session.dom_generation = DomDocumentGeneration.create(9223372036854775805).unwrap()
+        expect(session.publish_dom_snapshot(
+            session.current_dom, true, session.runtime_state
+        ).is_ok()).to_equal(true)
+        expect(session.document_generation().value).to_equal(9223372036854775806)
+
+        val ran = session.advance_time(30)
+        expect(ran).to_equal(1)
+        expect(session.current_url).to_equal("https://example.test/step1")
+        expect(session.history.len()).to_equal(2)
+        expect(session.current_body_html).to_equal("<div id=\"out\">step1</div>")
+        expect(_eval_text(session, "document.body.innerHTML")).to_equal("<div id=\"out\">step1</div>")
+        val out_node = be_dom_find_by_id(session.current_dom, "out").unwrap()
+        expect(be_dom_get_text_content(out_node)).to_equal("step1")

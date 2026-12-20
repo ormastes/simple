@@ -1,0 +1,325 @@
+# Real page loading for the in-process browser: scheme gate + fetch + cache.
+#
+# This is the MERGE point between the two browser fronts. Until 2026-08-16 the
+# app browser stubbed every URL except simple://home while the hosted worker
+# browser had the only wiring into the real network stack. This module gives
+# the app browser real pages by REUSING that same stack — FetchEngine
+# (net/fetch.spl: DNS, cache, cookies, CORS, redirects, H1 transport, TLS) —
+# rather than growing a second fetch implementation. One engine, both
+# browsers; see doc/04_architecture/os/one_app_host_interface_rule.md for the
+# rule this follows.
+#
+# Scheme gate (REQ-WEB-BROWSER-015, previously enforced by NOTHING in this
+# app): top-level http/https and the internal simple://home page are allowed;
+# every other scheme — file, data, javascript, custom — is refused with a
+# reason. Fail-closed: an unparseable URL is a denial, not a guess.
+#
+# Runtime honesty: under the Rust seed interpreter, TCP externs are real and
+# (since 2026-08-16) the rt_tls_* externs are real too — they delegate to the
+# runtime rustls client (interpreter_extern/net_tls_client.rs, driver
+# `runtime-tls` feature), so both http:// and https:// fetch live with real
+# certificate verification (self-signed hosts rejected). If the runtime is
+# built without `runtime-tls` the stub variant refuses honestly. On a
+# compiled runtime both work (runtime/src/value/net_tls.rs). Failures are
+# REPORTED, never papered
+# over with a fallback page pretending to be the origin.
+
+use std.gc_async_mut.gpu.browser_engine.net.fetch.{FetchEngine, resolve_fetch_redirect_url}
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, RequestMode}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
+use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
+use app.browser.https_credential_guard.{RedirectDowngradeStatus, sanitize_redirect_headers}
+use app.io.env_ops.{env_get}
+
+pub val BROWSER_PAGE_HOME_URL: text = "simple://home"
+pub val BROWSER_DEFAULT_MAX_HTML_BYTES: i64 = 8388608
+pub val BROWSER_MAX_HTML_BYTES_ENV: text = "SIMPLE_BROWSER_MAX_HTML_BYTES"
+
+pub fn browser_max_html_bytes() -> i64:
+    """Maximum HTML response body size accepted by the page loader."""
+    val raw = env_get(BROWSER_MAX_HTML_BYTES_ENV) ?? ""
+    if raw.trim() == "":
+        return BROWSER_DEFAULT_MAX_HTML_BYTES
+    val parsed = raw.trim().to_int() ?? 0
+    if parsed > 0: parsed else: BROWSER_DEFAULT_MAX_HTML_BYTES
+
+pub enum BrowserPageLoadStatus:
+    Loaded
+    Redirect
+    Unauthorized
+    HttpError
+    NetworkError
+    Blocked
+
+pub struct BrowserPageLoadResult:
+    status: BrowserPageLoadStatus
+    http_status_code: text
+    final_url: text
+    headers: text
+    body: text
+    error: text
+
+# One-entry page cache: the render pass asks for the same URL from several
+# functions (text lines, chrome html, engine document), and each render must
+# not refetch. Module-level `var` is the established idiom for this
+# (src/lib/nogc_sync_mut/io/debug_state.spl).
+var _loaded_url: text = ""
+var _loaded_html: text = ""
+var _loaded_error: text = ""
+
+pub fn browser_url_scheme_allowed(url: text) -> bool:
+    """Top-level navigation gate. http/https and the internal home page only —
+    the REQ-WEB-BROWSER-015 shape. Everything else is denied here, in the one
+    place every page read passes through."""
+    url == BROWSER_PAGE_HOME_URL or
+        url.starts_with("http://") or url.starts_with("https://")
+
+pub fn browser_scheme_denial_reason(url: text) -> text:
+    """Stable, human-readable reason for a scheme denial; empty when allowed."""
+    if browser_url_scheme_allowed(url):
+        return ""
+    "scheme not permitted for top-level navigation (REQ-WEB-BROWSER-015): only http, https and simple://home are allowed"
+
+fn _is_redirect_status(status: i64) -> bool:
+    status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+
+fn _fetch_single_hop_page(engine: FetchEngine, cur_url: text, cur_method: text, cur_headers: text) -> BrowserPageLoadResult:
+    if cur_url == BROWSER_PAGE_HOME_URL or not browser_url_scheme_allowed(cur_url):
+        val err_msg = if cur_url == BROWSER_PAGE_HOME_URL:
+            "home page is rendered from built-in markup, not fetched"
+        else:
+            browser_scheme_denial_reason(cur_url)
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Blocked,
+            http_status_code: "0",
+            final_url: cur_url,
+            headers: "",
+            body: "",
+            error: err_msg
+        )
+    val parsed = match Url.parse(cur_url):
+        Some(u): u
+        None:
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.NetworkError,
+                http_status_code: "0",
+                final_url: cur_url,
+                headers: "",
+                body: "",
+                error: "URL failed to parse"
+            )
+    val response = match engine.fetch_single_hop(FetchRequest(
+        method: cur_method,
+        url: parsed,
+        headers: cur_headers,
+        body: [],
+        mode: RequestMode.Navigate,
+        credentials: "same-origin"
+    )):
+        Ok(r): r
+        Err(e):
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.NetworkError,
+                http_status_code: "0",
+                final_url: cur_url,
+                headers: "",
+                body: "",
+                error: "fetch failed: {e.message}"
+            )
+    if _is_redirect_status(response.status):
+        val loc_opt = engine.get_header(response.headers, "location")
+        if loc_opt.is_none():
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.HttpError,
+                http_status_code: "{response.status}",
+                final_url: cur_url,
+                headers: response.headers,
+                body: "",
+                error: "HTTP status {response.status} missing Location"
+            )
+        val next_parsed_opt = resolve_fetch_redirect_url(parsed, loc_opt.unwrap())
+        if next_parsed_opt.is_none():
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.Blocked,
+                http_status_code: "{response.status}",
+                final_url: cur_url,
+                headers: response.headers,
+                body: "",
+                error: "Unparseable redirect Location"
+            )
+        val next_url_text = next_parsed_opt.unwrap().to_text()
+        if next_url_text == BROWSER_PAGE_HOME_URL or not browser_url_scheme_allowed(next_url_text):
+            val redir_err = if next_url_text == BROWSER_PAGE_HOME_URL:
+                "Redirect to built-in home page is not allowed"
+            else:
+                browser_scheme_denial_reason(next_url_text)
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.Blocked,
+                http_status_code: "{response.status}",
+                final_url: next_url_text,
+                headers: response.headers,
+                body: "",
+                error: redir_err
+            )
+        val redir = sanitize_redirect_headers(cur_url, next_url_text, cur_headers, [])
+        if redir.downgrade_status == RedirectDowngradeStatus.BlockedHttpsToHttpDowngrade:
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.Blocked,
+                http_status_code: "{response.status}",
+                final_url: next_url_text,
+                headers: response.headers,
+                body: "",
+                error: redir.reason
+            )
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Redirect,
+            http_status_code: "{response.status}",
+            final_url: next_url_text,
+            headers: response.headers,
+            body: "",
+            error: ""
+        )
+    if response.status == 401:
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Unauthorized,
+            http_status_code: "401",
+            final_url: cur_url,
+            headers: response.headers,
+            body: "",
+            error: "HTTP status 401"
+        )
+    if response.status < 200 or response.status >= 400:
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.HttpError,
+            http_status_code: "{response.status}",
+            final_url: cur_url,
+            headers: response.headers,
+            body: "",
+            error: "HTTP status {response.status}"
+        )
+    val max_bytes = browser_max_html_bytes()
+    if response.body.len() > max_bytes:
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Blocked,
+            http_status_code: "{response.status}",
+            final_url: cur_url,
+            headers: response.headers,
+            body: "",
+            error: "response body exceeds SIMPLE_BROWSER_MAX_HTML_BYTES ({response.body.len()} > {max_bytes} bytes)"
+        )
+    val body = match response.body_text():
+        case Ok(t): t
+        case Err(msg):
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.HttpError,
+                http_status_code: "{response.status}",
+                final_url: cur_url,
+                headers: response.headers,
+                body: "",
+                error: msg
+            )
+    if body.trim().len() == 0:
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.HttpError,
+            http_status_code: "{response.status}",
+            final_url: cur_url,
+            headers: response.headers,
+            body: "",
+            error: "empty response body"
+        )
+    BrowserPageLoadResult(
+        status: BrowserPageLoadStatus.Loaded,
+        http_status_code: "{response.status}",
+        final_url: cur_url,
+        headers: response.headers,
+        body: body,
+        error: ""
+    )
+
+fn _fetch_page_with_redirects(url: text, request_headers: text) -> BrowserPageLoadResult:
+    var cur_url = url
+    var cur_headers = request_headers
+    var cur_method = "GET"
+    var engine = FetchEngine.new(Logger.new("browser-app", BrowserLogLevel.Error))
+    var hop: i64 = 0
+    while hop <= 5:
+        val hop_res = _fetch_single_hop_page(engine, cur_url, cur_method, cur_headers)
+        match hop_res.status:
+            case BrowserPageLoadStatus.Redirect:
+                val redir = sanitize_redirect_headers(cur_url, hop_res.final_url, cur_headers, [])
+                val code = hop_res.http_status_code
+                if code == "303" or ((code == "301" or code == "302") and cur_method == "POST"):
+                    cur_method = "GET"
+                cur_url = hop_res.final_url
+                cur_headers = redir.allowed_headers
+                hop = hop + 1
+                continue
+            case _:
+                return hop_res
+    BrowserPageLoadResult(
+        status: BrowserPageLoadStatus.Blocked,
+        http_status_code: "0",
+        final_url: cur_url,
+        headers: "",
+        body: "",
+        error: "Too many redirects"
+    )
+
+pub fn browser_load_page_hop(url: text, method: text, request_headers: text) -> BrowserPageLoadResult:
+    """Fetch a single top-level HTTP/HTTPS hop so BrowserSession owns 3xx redirect commits."""
+    val eff_method = if method.trim() == "": "GET" else: method.trim().upper()
+    var engine = FetchEngine.new(Logger.new("browser-app", BrowserLogLevel.Error))
+    _fetch_single_hop_page(engine, url, eff_method, request_headers)
+
+pub fn browser_load_page_with_headers(url: text, request_headers: text) -> BrowserPageLoadResult:
+    """Load a page through the redirect-sanitizing fetch loop, returning HTTP status & headers."""
+    if url == BROWSER_PAGE_HOME_URL:
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Blocked,
+            http_status_code: "0",
+            final_url: url,
+            headers: "",
+            body: "",
+            error: "home page is rendered from built-in markup, not fetched"
+        )
+    if not browser_url_scheme_allowed(url):
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Blocked,
+            http_status_code: "0",
+            final_url: url,
+            headers: "",
+            body: "",
+            error: browser_scheme_denial_reason(url)
+        )
+    _fetch_page_with_redirects(url, request_headers)
+
+pub fn browser_load_page_html(url: text) -> Result<text, text>:
+    """Load a page's HTML through the shared fetch engine, once per URL per
+    process. Denied schemes and failed loads return Err with the reason —
+    there is no fabricated fallback page, because a fallback that looks like
+    content is a lie about what the origin served."""
+    if url == BROWSER_PAGE_HOME_URL:
+        return Err("home page is rendered from built-in markup, not fetched")
+    if not browser_url_scheme_allowed(url):
+        return Err(browser_scheme_denial_reason(url))
+    if _loaded_url == url:
+        if _loaded_error != "":
+            return Err(_loaded_error)
+        return Ok(_loaded_html)
+    val outcome = _fetch_page_with_redirects(url, "")
+    _loaded_url = url
+    match outcome.status:
+        case BrowserPageLoadStatus.Loaded:
+            _loaded_html = outcome.body
+            _loaded_error = ""
+            Ok(outcome.body)
+        case _:
+            _loaded_html = ""
+            _loaded_error = outcome.error
+            Err(outcome.error)
+
+export BROWSER_PAGE_HOME_URL, BROWSER_DEFAULT_MAX_HTML_BYTES, BROWSER_MAX_HTML_BYTES_ENV
+export browser_max_html_bytes
+export browser_url_scheme_allowed, browser_scheme_denial_reason
+export browser_load_page_html, browser_load_page_with_headers
+export BrowserPageLoadStatus, BrowserPageLoadResult

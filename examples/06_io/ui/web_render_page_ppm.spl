@@ -1,0 +1,123 @@
+# Render an arbitrary HTML+CSS page through the PURE-SIMPLE web lane (layout +
+# paint -> Engine2D CPU backend) and dump a binary P6 PPM for visual inspection.
+#
+# Unlike web_render_dump_ppm.spl (80x60 sanity thumbnail, O(n^2) ASCII P3), this
+# renders at a realistic page resolution and writes binary PPM via encode_ppm_p6
+# (O(1) push, correct [u8] marshalling).
+#
+# Usage:
+#   bin/simple run examples/06_io/ui/web_render_page_ppm.spl <page.html> [out.ppm] [W] [H]
+# Env: PAGE_W / PAGE_H override the resolution (CSS px). PAGE_DEVICE_SCALE=k
+# (integer, default 1) lays out in WxH CSS px and paints a (W*k)x(H*k) frame
+# with text re-rasterized at k x -- the >=300-dpi Chrome-parity lane uses k=4
+# against `--force-device-scale-factor=4`. k=1 keeps the original call path.
+
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend,
+    simple_web_resolved_engine2d_backend_name_with_reason}
+use common.image.ppm_decode.{encode_ppm_p6}
+use std.sffi.cli.{cli_get_args}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{web_draw_ir_route_stage_line,
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_bridge.{simple_web_page_canvas_render_pixels_at_device_scale}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{vulkan_timing_table, vulkan_font_mirror_line}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_engine2d_presenter.{web_presenter_engine_cache_create_attempt_count, web_presenter_engine_cache_reuse_count}
+use std.nogc_sync_mut.sffi.io.{file_write_bytes}
+
+use std.io_runtime.{read_file, file_exists, env_get}
+
+fn arg_with_suffix(suffix: text, fallback: text) -> text:
+    val args = cli_get_args()
+    var i = 0
+    while i < args.len():
+        if args[i].ends_with(suffix):
+            return args[i]
+        i = i + 1
+    fallback
+
+fn int_env(key: text, fallback: i32) -> i32:
+    val v = env_get(key) ?? ""
+    if v == "":
+        return fallback
+    v.to_i32()
+
+fn _is_numeric(v: text) -> bool:
+    if v == "":
+        return false
+    var i = 0
+    while i < v.len():
+        val c = v.substring(i, i + 1)
+        if c < "0" or c > "9":
+            return false
+        i = i + 1
+    true
+
+# Positional args after <page.html> [out.ppm]: optional <w> <h>. Env
+# (PAGE_W/PAGE_H) always wins over argv when set.
+fn size_from_args_or_env(args: [text]) -> (i32, i32):
+    var numeric_args: [text] = []
+    var i = 0
+    while i < args.len():
+        if _is_numeric(args[i]):
+            numeric_args = numeric_args + [args[i]]
+        i = i + 1
+    val default_w = if numeric_args.len() >= 2: numeric_args[0].to_i32() else: 900
+    val default_h = if numeric_args.len() >= 2: numeric_args[1].to_i32() else: 760
+    (int_env("PAGE_W", default_w), int_env("PAGE_H", default_h))
+
+# Requested Engine2D backend: SIMPLE_2D_BACKEND, falling back to "cpu_simd".
+fn requested_backend() -> text:
+    val v = env_get("SIMPLE_2D_BACKEND") ?? ""
+    if v == "": "cpu_simd" else: v
+
+fn main() -> i64:
+    val hp = arg_with_suffix(".html", "test/09_baselines/web_html_input/vanillastyle_demo.html")
+    if not file_exists(hp):
+        print "HTML file not found: {hp}"
+        return 1
+    val (css_w, css_h) = size_from_args_or_env(cli_get_args())
+    val k = int_env("PAGE_DEVICE_SCALE", 1)
+    if k < 1:
+        print "error: PAGE_DEVICE_SCALE must be an integer >= 1, got {k}"
+        return 1
+    # W/H are the DEVICE-px frame; layout stays in css_w x css_h.
+    val W = css_w * k
+    val H = css_h * k
+    val op = arg_with_suffix(".ppm", "/tmp/simple-web-capture/vanillastyle_page.ppm")
+    val requested = requested_backend()
+    val (reported, fallback_reason) = simple_web_resolved_engine2d_backend_name_with_reason(W, H, requested)
+    if fallback_reason != "":
+        print "backend_fallback_reason={fallback_reason}"
+    if requested != "cpu" and requested != "software" and requested != "cpu_simd" and reported == "software" and (env_get("SIMPLE_2D_BACKEND_STRICT") ?? "") == "1":
+        print "error: requested backend '{requested}' unavailable (strict mode): {fallback_reason}"
+        return 1
+
+    val html = read_file(hp)
+    print "rendering {hp} at {W}x{H} via pure-Simple web lane (backend_requested={requested} backend_reported={reported} size={W}x{H} css={css_w}x{css_h} device_scale={k})..."
+    # k=1 keeps the original entry so the 1x ratchet stays byte-stable. k>1
+    # passes the backend resolved at device px (the public at_device_scale
+    # wrapper hardcodes "auto", which would defeat SIMPLE_2D_BACKEND_STRICT).
+    # A page with a <canvas> and a <script> runs its scripts first so the drawn bitmaps reach
+    # the frame (page_canvas_bridge.spl); its 1x render goes through the same
+    # device-scale entry with k = 1. Canvas-free pages are unchanged.
+    val pixels = if html.contains("<canvas") and html.contains("<script"): simple_web_page_canvas_render_pixels_at_device_scale(html, css_w, css_h, k, reported) elif k == 1: simple_web_render_html_to_pixels_with_engine2d_backend(html, W, H, requested) else: simple_web_layout_render_html_pixels_engine2d_at_device_scale(html, css_w, css_h, k, reported)
+    if k > 1 and pixels.len() == 0:
+        print "error: device_scale={k} render returned 0 px (skipped commands, e.g. the stroke-width>1 linear-stroke gap)"
+        return 1
+    if pixels.len() < W * H:
+        print "render produced too few pixels: {pixels.len()} < {W*H}"
+        return 1
+
+    if (env_get("SIMPLE_WEB_ROUTE_STAGES") ?? "") == "1":
+        print web_draw_ir_route_stage_line()
+        print "presenter_engine_cache creates={web_presenter_engine_cache_create_attempt_count()} reuses={web_presenter_engine_cache_reuse_count()}"
+    if (env_get("SIMPLE_VK_TIMING") ?? "") == "1":
+        print vulkan_timing_table()
+    if (env_get("SIMPLE_VK_FONT_SELFCHECK") ?? "") == "1":
+        print vulkan_font_mirror_line()
+    val bytes = encode_ppm_p6(W.to_u32(), H.to_u32(), pixels)
+    if not file_write_bytes(op, bytes):
+        print "failed to write {op}"
+        return 1
+    print "wrote {op} ({pixels.len()} px, {bytes.len()} bytes) backend_requested={requested} backend_reported={reported} size={W}x{H}"
+    0

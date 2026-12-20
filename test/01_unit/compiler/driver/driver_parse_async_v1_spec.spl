@@ -1,0 +1,96 @@
+"""
+# Default compile path awaits the async parse node
+
+## Purpose and audience
+Purpose: The compiler driver's default parse of a source file (the path
+`compile_file` takes) now asks for the module as a Future and awaits it. This
+manual states that the awaited module is the one the driver's selected frontend
+returns directly, so default behaviour is unchanged.
+Audience: compiler-driver engineers.
+
+## What the reader can rely on
+- `driver_parse_async_v1(driver, source)` returns the selected frontend parse
+  of `source` as a Future that is already resolved.
+- `parse_retained_source_with_observation_v1(driver, source, None)`, the call
+  the default retained parse loop makes for every source, awaits that Future
+  and returns its value.
+- Oracle for "unchanged": a second driver built from the same options parses
+  the same source through `parse_full_frontend_selected_v1` directly; the two
+  modules agree on name, declared functions in order, and declared structs.
+
+## Compatibility and limitations
+Design step: section 19, row S1-1, of
+doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md.
+Plan: doc/03_plan/compiler/cache/pseudo_immutable_cache_impl_plan.md.
+Concurrency rule: doc/04_architecture/language/concurrency/concurrency_architecture.md.
+The scenarios run the driver in its default (non-AOT) mode under the
+interpreter; the AOT transient-scope route and native code generation of the
+Future are not exercised here.
+"""
+use std.spec
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_source_parse_selected.*
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.driver.cache.stage_async_v1.{await_now, STAGE_FUTURES_ENV_V1, stage_await_lane_reset_v1}
+use std.io_runtime.{env_set}
+use compiler.driver.cache.retained_source_traversal_observation_v1.{driver_parse_async_v1,
+    parse_retained_source_with_observation_v1}
+
+# The fixture module declares one struct and exactly these two functions.
+val FIXTURE_SOURCE: text = "pub struct P:\n    x: i64\n\nfn one() -> i64:\n    1\n\nfn two() -> i64:\n    2\n"
+val FIXTURE_PATH: text = "virtual/driver_parse_async_a.spl"
+val FIXTURE_MODULE: text = "driver_parse_async_a"
+
+# Sets the lane override and drops the cached lane, so the next seam reads it.
+fn force_stage_lane(value: text):
+    env_set(STAGE_FUTURES_ENV_V1, value)
+    stage_await_lane_reset_v1()
+
+fn fixture_source() -> SourceFile:
+    SourceFile(path: FIXTURE_PATH, content: FIXTURE_SOURCE, module_name: FIXTURE_MODULE)
+
+fn default_driver() -> CompilerDriver:
+    compiler_driver_create(driver_core_compile_options_default())
+
+fn direct_parse() -> ParserModule:
+    default_driver().parse_full_frontend_selected_v1(FIXTURE_SOURCE, FIXTURE_PATH, FIXTURE_MODULE).unwrap()
+
+describe "Default driver parse through the async node":
+    # @manual_section("Parsing one source on the default path")
+    context "when the default retained loop parses a source":
+        it "returns the module the selected frontend returns directly":
+            step("Parse the fixture through the default-path call, with no observation receipt")
+            val parsed = parse_retained_source_with_observation_v1(default_driver(), fixture_source(), None)
+            step("Parse the same fixture directly with the selected frontend on a second driver")
+            val want = direct_parse()
+            step("Observe that the two modules agree")
+            expect(parsed.is_ok()).to_equal(true)
+            val got = parsed.unwrap()
+            expect(got.name).to_equal(want.name)
+            expect(got.function_order).to_equal(want.function_order)
+            expect(got.function_order).to_equal(["one", "two"])
+            expect(got.structs.has("P")).to_equal(want.structs.has("P"))
+            expect(got.structs.has("P")).to_equal(true)
+
+    context "when a caller asks the driver for the parse as a Future":
+        it "the Future is already resolved and carries the same module":
+            step("Request the parse of the fixture as a Future")
+            val future = driver_parse_async_v1(default_driver(), fixture_source())
+            step("Observe that it is resolved, then await it")
+            expect(future.is_ready()).to_equal(true)
+            val parsed = await_now(future)
+            expect(parsed.is_ok()).to_equal(true)
+            expect(parsed.unwrap().function_order).to_equal(direct_parse().function_order)
+
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when the direct lane is forced":
+        it "the default-path call returns the same module without awaiting":
+            step("Force the direct lane and parse the fixture through the default-path call")
+            force_stage_lane("0")
+            val parsed = parse_retained_source_with_observation_v1(default_driver(), fixture_source(), None)
+            force_stage_lane("")
+            expect(parsed.is_ok()).to_equal(true)
+            expect(parsed.unwrap().function_order).to_equal(direct_parse().function_order)

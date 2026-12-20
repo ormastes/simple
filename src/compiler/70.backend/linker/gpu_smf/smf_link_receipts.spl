@@ -1,0 +1,433 @@
+# ============================================================================
+# compiler/70.backend/linker/gpu_smf/smf_link_receipts.spl — StageReceipt
+# wiring for the SmfLinkProfile CPU-reference stages (Lane PROFILE)
+#
+# Wires the frozen cross-stage receipt contract
+# (`StageReceipt`, src/lib/common/compute/placement_contracts/backend.spl —
+# REUSED, never redefined) onto the CPU-reference SMF link stages L2-L8. Each `*_with_receipt` wrapper calls
+# the frozen function unchanged and attaches one receipt keyed by the
+# matching pipeline-stage const from resolve_types.spl:
+#
+#   collect      -> SMF_LINK_STAGE_L2_ARENAS   (record arenas built)
+#   sort         -> SMF_LINK_STAGE_L3_INTERN_SORT
+#   resolve      -> SMF_LINK_STAGE_L4_SELECT   (winning definition selected)
+#   archive      -> SMF_LINK_STAGE_L5_ARCHIVE_FIXPOINT (no-archive closure)
+#   reachability -> SMF_LINK_STAGE_L6_REACHABILITY
+#   layout       -> SMF_LINK_STAGE_L7_ADDRESS_LAYOUT
+#   relocation   -> SMF_LINK_STAGE_L8_RELOCATION
+#
+# The L2 multi-module, L3, L5, L7 and L8 wrappers were added for the
+# L2->L8 driver (smf_link_driver.spl, linker plan lane A6).
+#
+# Receipt content is DETERMINISTIC ONLY: item counts and SHA-256 content
+# roots over canonical serializations of the stage's inputs/outputs
+# (crypto/sha256.spl — the same reuse rule resolve_core's `intern_name`
+# follows). `elapsed_us`, `bytes_read` and `bytes_written` are always 0:
+# this in-memory CPU slice performs no byte I/O and a wall-clock value would
+# break run-to-run receipt equality (no timestamps by lane rule).
+#
+# The wrappers live HERE rather than inside smf_link_profile.spl /
+# smf_reachability.spl because this module must import their types to hash
+# the stage inputs — calls in the other direction would be a circular
+# import. Callers that want receipts call the `*_with_receipt` entry points;
+# the frozen underlying functions stay byte-for-byte untouched.
+#
+# Composition only, no inheritance (repo rule): plain value structs, free
+# functions, same discipline as smf_link_profile.spl.
+# ============================================================================
+
+use std.common.compute.placement_contracts.backend.{StageReceipt}
+use std.common.compute.placement_contracts.semantic.{
+    BackendId,
+    ExecutionMode,
+    Hash256,
+    StageId
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.structural.resolve.resolve_types.{
+    DefinitionRecord,
+    ReferenceRecord,
+    ResolutionRecord,
+    SMF_LINK_STAGE_L2_ARENAS,
+    SMF_LINK_STAGE_L3_INTERN_SORT,
+    SMF_LINK_STAGE_L4_SELECT,
+    SMF_LINK_STAGE_L5_ARCHIVE_FIXPOINT,
+    SMF_LINK_STAGE_L6_REACHABILITY,
+    SMF_LINK_STAGE_L7_ADDRESS_LAYOUT,
+    SMF_LINK_STAGE_L8_RELOCATION
+}
+use std.common.structural.resolve.resolve_core.{sort_definitions_stable, sort_references_stable}
+use std.common.structural.resolve.resolve_frontier.{ResolveEdge, ReachableResult}
+use compiler.backend.linker.gpu_smf.smf_link_profile.{
+    SmfLinkInputs,
+    SmfSymbolInput,
+    smf_collect_records,
+    smf_resolve
+}
+use compiler.backend.linker.gpu_smf.smf_reachability.{smf_reachable_sections}
+use compiler.backend.linker.gpu_smf.smf_section_layout.{SmfLayoutResult, smf_layout_sections}
+use compiler.backend.linker.gpu_smf.smf_reloc_apply.{SmfApplyResult, smf_apply_relocations}
+use compiler.backend.linker.smf_writer.{SmfRelocation}
+
+# ----------------------------------------------------------------------------
+# Receipt identity constants.
+# ----------------------------------------------------------------------------
+
+val SMF_LINK_RECEIPT_BACKEND: text = "cpu_reference"
+val SMF_LINK_RECEIPT_SCHEMA: text = "smf_link_receipt.v1"
+
+fn smf_link_stage_id(stage: i64) -> StageId:
+    """The `StageId` a SmfLinkProfile receipt carries for pipeline stage
+    const `stage` (resolve_types.spl `SMF_LINK_STAGE_L*`): `smf_link.L<n>`.
+    Pure text derivation from the const — the receipt key and the pipeline
+    stage table can never drift apart."""
+    StageId(value: "smf_link.L" + stage.to_text())
+
+# ----------------------------------------------------------------------------
+# Outcome shapes — frozen result + its receipt, one per wrapped stage.
+# ----------------------------------------------------------------------------
+
+struct SmfCollectOutcome:
+    """`smf_collect_records` output plus its L2 StageReceipt."""
+    defs: [DefinitionRecord]
+    refs: [ReferenceRecord]
+    receipt: StageReceipt
+
+struct SmfResolveOutcome:
+    """`smf_resolve` output plus its L4 StageReceipt."""
+    results: [ResolutionRecord]
+    receipt: StageReceipt
+
+struct SmfReachabilityOutcome:
+    """`smf_reachable_sections` output plus its L6 StageReceipt."""
+    result: ReachableResult
+    receipt: StageReceipt
+
+# ----------------------------------------------------------------------------
+# Canonical serializations (hash preimages). Field order is fixed; every
+# record is terminated with `;` and every scalar separated with `,` so no
+# two distinct record sequences share a preimage. Symbol names are
+# length-prefixed for the same reason.
+# ----------------------------------------------------------------------------
+
+fn _ser_bool(b: bool) -> text:
+    if b: "1" else: "0"
+
+fn _ser_symbol_input(sym: SmfSymbolInput) -> text:
+    val name_len = sym.name.len() as i64
+    ("s:" + name_len.to_text() + ":" + sym.name +
+        "," + _ser_bool(sym.defined) +
+        "," + (sym.binding as i64).to_text() +
+        "," + (sym.sym_type as i64).to_text() +
+        "," + (sym.layout_phase as i64).to_text() +
+        "," + _ser_bool(sym.is_event_loop_anchor) +
+        "," + _ser_bool(sym.layout_pinned) +
+        "," + sym.section_index.to_text() + ";")
+
+fn _ser_def_or_ref(tag: text, key_hi: i64, key_lo: i64, space: i64, slot: i64, local: i64, attributes: i64, order: i64) -> text:
+    (tag + ":" + key_hi.to_text() + "," + key_lo.to_text() +
+        "," + space.to_text() + "," + slot.to_text() + "," + local.to_text() +
+        "," + attributes.to_text() + "," + order.to_text() + ";")
+
+fn _ser_definition(d: DefinitionRecord) -> text:
+    _ser_def_or_ref(
+        "d",
+        d.key.name_hash.hi as i64,
+        d.key.name_hash.lo as i64,
+        d.key.space as i64,
+        d.owner.object_slot as i64,
+        d.owner.local_index as i64,
+        d.attributes as i64,
+        d.order as i64)
+
+fn _ser_reference(r: ReferenceRecord) -> text:
+    _ser_def_or_ref(
+        "r",
+        r.key.name_hash.hi as i64,
+        r.key.name_hash.lo as i64,
+        r.key.space as i64,
+        r.owner.object_slot as i64,
+        r.owner.local_index as i64,
+        r.attributes as i64,
+        r.order as i64)
+
+fn _ser_records(defs: [DefinitionRecord], refs: [ReferenceRecord]) -> text:
+    var parts: [text] = ["defs|"]
+    for d in defs:
+        parts.push(_ser_definition(d))
+    parts.push("|refs|")
+    for r in refs:
+        parts.push(_ser_reference(r))
+    parts.join("")
+
+fn _ser_resolution(x: ResolutionRecord) -> text:
+    ("x:" + (x.reference.object_slot as i64).to_text() +
+        "," + (x.reference.local_index as i64).to_text() +
+        "," + (x.definition.object_slot as i64).to_text() +
+        "," + (x.definition.local_index as i64).to_text() +
+        "," + (x.status as i64).to_text() +
+        "," + (x.reason as i64).to_text() + ";")
+
+# ----------------------------------------------------------------------------
+# Receipt assembly.
+# ----------------------------------------------------------------------------
+
+fn _smf_stage_receipt(stage: i64, input_ser: text, output_ser: text, count_in: u64, count_out: u64, malformed: u32) -> StageReceipt:
+    """Assemble one deterministic StageReceipt: content roots are SHA-256
+    over the canonical serializations, `deterministic_hash` binds the stage
+    key, both roots and both counts into a single replay check. Byte and
+    time counters are structurally 0 (see file header)."""
+    val input_root_hex = sha256_text(input_ser)
+    val output_root_hex = sha256_text(output_ser)
+    val det_hex = sha256_text(
+        (SMF_LINK_RECEIPT_SCHEMA + "|L" + stage.to_text() +
+            "|in:" + input_root_hex + "|out:" + output_root_hex +
+            "|nin:" + (count_in as i64).to_text() +
+            "|nout:" + (count_out as i64).to_text() +
+            "|mal:" + (malformed as i64).to_text()))
+    StageReceipt(
+        stage: smf_link_stage_id(stage),
+        backend: BackendId(value: SMF_LINK_RECEIPT_BACKEND),
+        mode: ExecutionMode.CpuReference,
+        input_root: Hash256(value: input_root_hex),
+        output_root: Hash256(value: output_root_hex),
+        item_count_in: count_in,
+        item_count_out: count_out,
+        bytes_read: 0,
+        bytes_written: 0,
+        fallback_count: 0,
+        malformed_count: malformed,
+        overflow_flags: 0,
+        elapsed_us: 0,
+        deterministic_hash: Hash256(value: det_hex))
+
+# ----------------------------------------------------------------------------
+# Stage wrappers — frozen function first, receipt second.
+# ----------------------------------------------------------------------------
+
+fn smf_collect_records_with_receipt(inputs: SmfLinkInputs) -> SmfCollectOutcome:
+    """`smf_collect_records` plus its L2_ARENAS receipt. `item_count_in` =
+    symbols presented, `item_count_out` = records produced (defs + refs —
+    equal to the input count today because collect classifies every symbol,
+    but counted independently so a future filtering collect step cannot
+    silently drop records without the receipt showing it)."""
+    val (defs, refs) = smf_collect_records(inputs)
+    var input_parts: [text] = ["smf.collect.v1|m:" + (inputs.module_index as i64).to_text() + "|"]
+    for sym in inputs.symbols:
+        input_parts.push(_ser_symbol_input(sym))
+    val input_ser = input_parts.join("")
+    val output_ser = _ser_records(defs, refs)
+    val receipt = _smf_stage_receipt(
+        SMF_LINK_STAGE_L2_ARENAS,
+        input_ser,
+        output_ser,
+        inputs.symbols.len() as u64,
+        (defs.len() + refs.len()) as u64,
+        0)
+    SmfCollectOutcome(defs: defs, refs: refs, receipt: receipt)
+
+fn smf_resolve_with_receipt(defs: [DefinitionRecord], refs: [ReferenceRecord]) -> SmfResolveOutcome:
+    """`smf_resolve` plus its L4_SELECT receipt. `item_count_in` = records
+    consumed (defs + refs), `item_count_out` = resolutions produced (one per
+    reference — the frozen every-reference-appears-once contract, now
+    replayable from the receipt alone)."""
+    val results = smf_resolve(defs, refs)
+    val input_ser = "smf.resolve.v1|" + _ser_records(defs, refs)
+    var output_parts: [text] = ["resolutions|"]
+    for x in results:
+        output_parts.push(_ser_resolution(x))
+    val output_ser = output_parts.join("")
+    val receipt = _smf_stage_receipt(
+        SMF_LINK_STAGE_L4_SELECT,
+        input_ser,
+        output_ser,
+        (defs.len() + refs.len()) as u64,
+        results.len() as u64,
+        0)
+    SmfResolveOutcome(results: results, receipt: receipt)
+
+fn smf_reachable_sections_with_receipt(section_count: i64, edges: [ResolveEdge], roots: [u32]) -> SmfReachabilityOutcome:
+    """`smf_reachable_sections` plus its L6_REACHABILITY receipt.
+    `item_count_in` = edges + roots presented, `item_count_out` = sections
+    marked reachable. A bounds-rejected run (`ok: false`) is recorded as
+    `malformed_count: 1` — the receipt never hides a rejected stage."""
+    val result = smf_reachable_sections(section_count, edges, roots)
+    var input_parts: [text] = ["smf.reach.v1|n:" + section_count.to_text() + "|edges|"]
+    for e in edges:
+        input_parts.push("e:" + (e.from_index as i64).to_text() +
+            "," + (e.to_index as i64).to_text() + ";")
+    input_parts.push("|roots|")
+    for root in roots:
+        input_parts.push("t:" + (root as i64).to_text() + ";")
+    val input_ser = input_parts.join("")
+    var output_parts: [text] = ["ok:" + _ser_bool(result.ok) + "|marks|"]
+    var marked: i64 = 0
+    for m in result.values:
+        output_parts.push("m:" + _ser_bool(m) + ";")
+        if m:
+            marked = marked + 1
+    val output_ser = output_parts.join("")
+    val malformed: u32 = if result.ok: 0 else: 1
+    val receipt = _smf_stage_receipt(
+        SMF_LINK_STAGE_L6_REACHABILITY,
+        input_ser,
+        output_ser,
+        (edges.len() + roots.len()) as u64,
+        marked as u64,
+        malformed)
+    SmfReachabilityOutcome(result: result, receipt: receipt)
+
+# ----------------------------------------------------------------------------
+# Driver-stage wrappers (smf_link_driver.spl, lane A6).
+# ----------------------------------------------------------------------------
+
+struct SmfSortOutcome:
+    """`sort_definitions_stable`/`sort_references_stable` output plus its L3
+    StageReceipt."""
+    defs: [DefinitionRecord]
+    refs: [ReferenceRecord]
+    receipt: StageReceipt
+
+struct SmfLayoutOutcome:
+    """`smf_layout_sections` output plus its L7 StageReceipt."""
+    result: SmfLayoutResult
+    receipt: StageReceipt
+
+struct SmfRelocJob:
+    """One section's relocation pass: the exact arguments of
+    `smf_apply_relocations`."""
+    section_bytes: [u8]
+    section_addr: i64
+    relocs: [SmfRelocation]
+    symbol_addrs: [i64]
+
+struct SmfRelocOutcome:
+    """One `SmfApplyResult` per job (job order) plus the L8 StageReceipt."""
+    results: [SmfApplyResult]
+    receipt: StageReceipt
+
+fn _ser_u8s(bytes: [u8]) -> text:
+    var parts: [text] = ["b:" + bytes.len().to_text() + ":"]
+    for b in bytes:
+        parts.push((b as i64).to_text() + ",")
+    parts.push(";")
+    parts.join("")
+
+fn _ser_i64s(values: [i64]) -> text:
+    var parts: [text] = ["v:" + values.len().to_text() + ":"]
+    for v in values:
+        parts.push(v.to_text() + ",")
+    parts.push(";")
+    parts.join("")
+
+fn smf_collect_modules_with_receipt(inputs: [SmfLinkInputs]) -> SmfCollectOutcome:
+    """`smf_collect_records` over several modules, concatenated in input
+    order, with ONE L2_ARENAS receipt for the whole link (the single-module
+    `smf_collect_records_with_receipt` is unchanged)."""
+    var defs: [DefinitionRecord] = []
+    var refs: [ReferenceRecord] = []
+    var input_parts: [text] = ["smf.collect.modules.v1|"]
+    var symbol_count: i64 = 0
+    for module in inputs:
+        val (mdefs, mrefs) = smf_collect_records(module)
+        for d in mdefs:
+            defs.push(d)
+        for r in mrefs:
+            refs.push(r)
+        input_parts.push("m:" + (module.module_index as i64).to_text() + "|")
+        for sym in module.symbols:
+            input_parts.push(_ser_symbol_input(sym))
+        symbol_count = symbol_count + module.symbols.len()
+    val receipt = _smf_stage_receipt(
+        SMF_LINK_STAGE_L2_ARENAS,
+        input_parts.join(""),
+        _ser_records(defs, refs),
+        symbol_count as u64,
+        (defs.len() + refs.len()) as u64,
+        0)
+    SmfCollectOutcome(defs: defs, refs: refs, receipt: receipt)
+
+fn smf_sort_records_with_receipt(defs: [DefinitionRecord], refs: [ReferenceRecord]) -> SmfSortOutcome:
+    """GraphResolveCore's stable sorts plus the L3_INTERN_SORT receipt
+    (names were interned at collect; this stage is the key-order sort).
+    Counts in and out are equal by construction — a sort never drops."""
+    val sorted_defs = sort_definitions_stable(defs)
+    val sorted_refs = sort_references_stable(refs)
+    val n = (defs.len() + refs.len()) as u64
+    val receipt = _smf_stage_receipt(
+        SMF_LINK_STAGE_L3_INTERN_SORT,
+        "smf.sort.v1|" + _ser_records(defs, refs),
+        _ser_records(sorted_defs, sorted_refs),
+        n,
+        (sorted_defs.len() + sorted_refs.len()) as u64,
+        0)
+    SmfSortOutcome(defs: sorted_defs, refs: sorted_refs, receipt: receipt)
+
+fn smf_archive_closure_receipt(unresolved_count: i64) -> StageReceipt:
+    """L5_ARCHIVE_FIXPOINT receipt for an SMF link with NO archive inputs
+    (in-memory modules only): the closure converges immediately, zero
+    members extracted. `item_count_in` = unresolved references presented to
+    the closure, `item_count_out` = members extracted (0). Emitted so the
+    stage sequence is gap-free and a future archive-aware L5 changes the
+    receipt, never the stage count."""
+    val ser = "smf.archive.v1|archives:0|unresolved:" + unresolved_count.to_text()
+    _smf_stage_receipt(
+        SMF_LINK_STAGE_L5_ARCHIVE_FIXPOINT,
+        ser,
+        "extracted:0|unresolved:" + unresolved_count.to_text(),
+        unresolved_count as u64,
+        0,
+        0)
+
+fn smf_layout_sections_with_receipt(base_addr: i64, sizes: [i64], alignments: [i64]) -> SmfLayoutOutcome:
+    """`smf_layout_sections` plus its L7_ADDRESS_LAYOUT receipt. A rejected
+    layout is recorded as `malformed_count: 1`."""
+    val result = smf_layout_sections(base_addr, sizes, alignments)
+    val input_ser = ("smf.layout.v1|base:" + base_addr.to_text() +
+        "|sizes|" + _ser_i64s(sizes) + "|aligns|" + _ser_i64s(alignments))
+    val output_ser = ("ok:" + _ser_bool(result.ok) + "|offsets|" +
+        _ser_i64s(result.offsets) + "|total:" + result.total_size.to_text())
+    val malformed: u32 = if result.ok: 0 else: 1
+    val receipt = _smf_stage_receipt(
+        SMF_LINK_STAGE_L7_ADDRESS_LAYOUT,
+        input_ser,
+        output_ser,
+        sizes.len() as u64,
+        result.offsets.len() as u64,
+        malformed)
+    SmfLayoutOutcome(result: result, receipt: receipt)
+
+fn smf_apply_relocation_jobs_with_receipt(jobs: [SmfRelocJob]) -> SmfRelocOutcome:
+    """`smf_apply_relocations` once per job plus ONE L8_RELOCATION receipt.
+    `item_count_in` = relocations presented, `item_count_out` = relocations
+    applied by accepted jobs; every rejected job counts once in
+    `malformed_count` (all-or-nothing per job, as the applier defines)."""
+    var results: [SmfApplyResult] = []
+    var input_parts: [text] = ["smf.reloc.v1|"]
+    var output_parts: [text] = ["applied|"]
+    var reloc_in: i64 = 0
+    var reloc_out: i64 = 0
+    var rejected: i64 = 0
+    for job in jobs:
+        input_parts.push("j:" + job.section_addr.to_text() + "|" + _ser_u8s(job.section_bytes))
+        for r in job.relocs:
+            input_parts.push("r:" + r.offset.to_text() + "," + r.symbol_index.to_text() +
+                "," + (r.reloc_type.to_wire_u8() as i64).to_text() + "," + r.addend.to_text() + ";")
+        input_parts.push(_ser_i64s(job.symbol_addrs))
+        val applied = smf_apply_relocations(job.section_bytes, job.section_addr, job.relocs, job.symbol_addrs)
+        results.push(applied)
+        output_parts.push("ok:" + _ser_bool(applied.ok) + ",rej:" +
+            applied.rejected_index.to_text() + "|" + _ser_u8s(applied.bytes))
+        reloc_in = reloc_in + job.relocs.len()
+        if applied.ok:
+            reloc_out = reloc_out + job.relocs.len()
+        else:
+            rejected = rejected + 1
+    val receipt = _smf_stage_receipt(
+        SMF_LINK_STAGE_L8_RELOCATION,
+        input_parts.join(""),
+        output_parts.join(""),
+        reloc_in as u64,
+        reloc_out as u64,
+        rejected as u32)
+    SmfRelocOutcome(results: results, receipt: receipt)

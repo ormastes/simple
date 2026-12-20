@@ -1,0 +1,459 @@
+use compiler.hir.function_cold_attrs_v1.{cold_driver_manifest_attr_v1, cold_has_driver_manifest_attr_v1}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
+use compiler.driver.cache.action_key.{interface_digest_of_source}
+use compiler.driver.cache.compile_options_hash.{compile_options_hash_to_bytes, smf_compile_options_identity_hash_v1}
+use compiler.driver.watcher.smf_manifest.{smf_manifest_host_abi_digest, smf_effective_target_triple_v1, update_smf_manifest_entry}
+use std.io_runtime.{is_file}
+# Driver AOT SMF and self-contained outputs.
+
+use compiler.backend.backend_helpers.{
+    compile_module_for_smf_part_scoped_v1,
+    get_effective_backend_name
+}
+use compiler.backend.linker.linker_wrapper.{
+    link_to_smf,
+    link_to_self_contained,
+    SelfContainedConfig
+}
+use compiler.driver.smf_writer.{
+    generate_smf_with_options,
+    generate_smf_with_raw_code_options,
+    Target,
+    build_smf_with_relocations,
+    SmfBuildOptions,
+    SmfDependencyEntry
+}
+use compiler.driver.smf_binary_helpers.{smf_u32_to_bytes}
+use compiler.driver.smf_elf_parser.{smf_object_packaging_error}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.common.driver_core_types.{
+    CompileOptions,
+    CompileResult,
+    compileoptions_effective_mir_opt_level
+}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_log_helpers.{log_build_progress}
+use compiler.common.config.{Logger}
+use compiler.common.attributes.{DriverManifestAttr}
+use compiler.mir.mir_data.{MirModule}
+use compiler.driver.driver_build.smf_staged_parts_v1.{
+    smf_parts_assemble_manifests_v1}
+use compiler.driver.driver_build.smf_object_spool_v1.{smf_object_spool_put_v1,
+    smf_object_spool_assemble_v1, smf_object_spool_release_v1, smf_object_spool_count_v1}
+use compiler.driver.driver_source_loading.{_driver_physical_source_key}
+use compiler.driver.cache.cache_root.{machine_cache_root}
+use compiler.driver.cache.package_archive_cache.{PackageArchiveAuthorityV1}
+use compiler.driver.action_graph.scc_compile_outputs.{
+    SccCompileOutputsV1, SccModuleCompileOutputV1
+}
+use compiler.driver.action_graph.scc_publication_ownership.{
+    scc_publication_complete_smf_v1
+}
+use compiler.driver.action_graph.demand_compile_integration.{
+    demand_compile_complete_scc_outputs_v1
+}
+
+extern fn rt_hash_text(s: text) -> i64
+
+fn smf_log_debug(log: Logger, message: text):
+    if log.level >= 10:
+        print "[DEBUG] {message}"
+
+fn smf_log_trace(log: Logger, message: text):
+    if log.level >= 20:
+        print "[TRACE] {message}"
+
+fn smf_log_info(log: Logger, message: text):
+    if log.level >= 4:
+        print "[INFO] {message}"
+
+fn smf_render_launch_metadata() -> text:
+    val target = Target.host()
+    "simple_launch_metadata:\n" +
+        "  entry_kind: \"smf\"\n" +
+        "  target_os: \"" + target.os + "\"\n" +
+        "  target_arch: \"" + target.arch + "\"\n" +
+        "  target_abi: \"smf\"\n" +
+        "  uses_arg_parser: true\n" +
+        "  mmap_hint: true\n"
+
+fn smf_publish_demand_scc_outputs_v1(ctx: CompileContext, path: text) -> bool:
+    if ctx.demand_scc_publication.is_none():
+        return true
+    if (ctx.demand_compile_execution.is_none() or
+            ctx.demand_mir_admission.is_none() or
+            ctx.demand_dirty_modules.len() == 0):
+        return false
+    var ownership = ctx.demand_scc_publication!
+    var execution = ctx.demand_compile_execution!
+    for index in 0..ownership.modules.len():
+        val module_identity: text = ownership.modules[index].entry.module_identity
+        if not scc_publication_complete_smf_v1(
+                &mut ownership, module_identity, path):
+            ctx.demand_scc_publication = Some(ownership)
+            ctx.demand_compile_execution = Some(execution)
+            return false
+    val dirty = ctx.demand_dirty_modules[0]
+    val authority = PackageArchiveAuthorityV1(
+        dirty.producer_compatibility_id, dirty.package_index_generation,
+        dirty.configuration_variant, dirty.scv_revision,
+        dirty.scv_tree_digest, dirty.scv_inventory_digest)
+    var scc_identities: [text] = []
+    for output in ownership.modules:
+        if not scc_identities.contains(output.entry.scc_identity):
+            scc_identities = scc_identities.push(output.entry.scc_identity)
+    for scc_identity in scc_identities.sorted():
+        var scheduled: [text] = []
+        var modules: [SccModuleCompileOutputV1] = []
+        for output in ownership.modules:
+            if output.entry.scc_identity == scc_identity:
+                scheduled = scheduled.push(output.entry.module_identity)
+                modules = modules.push(output)
+        if modules.len() == 0:
+            ctx.demand_scc_publication = Some(ownership)
+            ctx.demand_compile_execution = Some(execution)
+            return false
+        val completion = demand_compile_complete_scc_outputs_v1(
+                execution, machine_cache_root(), authority,
+                ctx.demand_mir_admission!,
+                SccCompileOutputsV1(
+                    scc_identity, scheduled.sorted(), modules),
+                modules[0].baseline_artifact_identity,
+                modules[0].baseline_artifact_digest)
+        execution = completion.execution
+        if not completion.accepted:
+            ctx.demand_scc_publication = Some(ownership)
+            ctx.demand_compile_execution = Some(execution)
+            return false
+    ctx.demand_scc_publication = Some(ownership)
+    ctx.demand_compile_execution = Some(execution)
+    true
+
+impl CompilerDriver:
+    me compile_to_smf(output: text) -> CompileResult:
+        val ctx = self.ctx
+        val log = ctx.logger
+        val backend_name = ctx.options.backend
+        val effective_backend = get_effective_backend_name(
+            backend_name, ctx.options.release)
+        val spooled_before = smf_object_spool_count_v1(self.native_staged_codegen.smf_part_objects)
+        val smf_total_modules = ctx.mir_modules.len() + spooled_before
+        smf_log_debug(
+            log,
+            "AOT SMF: compiling to {output} (backend: {effective_backend})")
+        log_build_progress("smf_package", "modules", 0, smf_total_modules, output, 0, 1, 0, 0, "running")
+
+        var smf_bytes: [u8] = []
+        match self.collect_smf_bytes():
+            case Ok(collected): smf_bytes = collected
+            case Err(failure):
+                log_build_progress("smf_package", "modules", 0, smf_total_modules, output, 1, 1, 1, 0, "failure")
+                return failure
+
+        match link_to_smf(smf_bytes, output, ctx.options.verbose):
+            case Ok(_):
+                if not smf_publish_demand_scc_outputs_v1(self.ctx, output):
+                    return CompileResult.CodegenError(
+                        "demand-driven SCC SMF publication failed closed")
+                log_build_progress("smf_package", "modules", smf_total_modules, smf_total_modules, output, 1, 1, 0, 0, "complete")
+                smf_log_info(
+                    log,
+                    "SMF module written to {output} (backend: {effective_backend})")
+                CompileResult.Success(output)
+            case Err(e):
+                log_build_progress("smf_package", "modules", 0, smf_total_modules, output, 1, 1, 1, 0, "failure")
+                CompileResult.CodegenError("Failed to write SMF file: {e}")
+
+    me compile_to_self_contained(output: text) -> CompileResult:
+        val ctx = self.ctx
+        val log = ctx.logger
+        val backend_name = ctx.options.backend
+        val effective_backend = get_effective_backend_name(
+            backend_name, ctx.options.release)
+        smf_log_debug(
+            log,
+            "AOT self-contained: compiling to {output} (backend: {effective_backend})")
+
+        var smf_bytes: [u8] = []
+        match self.collect_smf_bytes():
+            case Ok(collected): smf_bytes = collected
+            case Err(failure): return failure
+
+        var config = SelfContainedConfig.default()
+        config.verbose = ctx.options.verbose
+        match link_to_self_contained(smf_bytes, output, config):
+            case Ok(_):
+                smf_log_info(
+                    log,
+                    "Self-contained binary written to {output} (backend: {effective_backend})")
+                CompileResult.Success(output)
+            case Err(e):
+                CompileResult.CodegenError("Self-contained build failed: {e}")
+
+    me smf_record_module_parts_v1(names: [text]) -> text:
+        """Compile the SMF object + driver-manifest bytes of each named module
+        still held in ctx.mir_modules into native_staged_codegen's part maps
+        (smf_staged_parts_v1.spl). Staged batches and MIR shards call it before
+        releasing their MIR; collect_smf_bytes records whatever is still held.
+        Returns "" or the first module's compile error."""
+        val ctx: CompileContext = self.ctx
+        val backend_name = ctx.options.backend
+        val opt_level = compileoptions_effective_mir_opt_level(ctx.options)
+        for name in names:
+            if not ctx.mir_modules.contains_key(name):
+                continue
+            smf_log_trace(ctx.logger, "compiling module for SMF: {name}")
+            val module = ctx.mir_modules[name]
+            # Same arguments as the unscoped chain (target_cpu "", no storage
+            # bindings, nil retained options) so the object bytes are unchanged;
+            # the per-module transient scope reclaims the codegen scratch, which
+            # a MIR-shard worker otherwise holds until exit (+3.28 GiB on a
+            # 401K-instruction claim). The built-in llvm lane takes the scope by
+            # default here (codegen_smf_part_scope_enabled_v1), like its native half.
+            val compiled = compile_module_for_smf_part_scoped_v1(
+                backend_name,
+                module,
+                ctx.options.release,
+                opt_level, "", [], None, None, None, None, []
+            )
+            match compiled:
+                case Err(err):
+                    return "AOT compile error in {name}: {err.to_text()}"
+                case Ok(compiled_module):
+                    var module_bytes: [u8] = []
+                    if val obj_bytes = compiled_module.object_code:
+                        module_bytes = obj_bytes
+                    if module_bytes.len() == 0 and module.functions.len() > 0:
+                        return "AOT compile error in {name}: backend returned no object code for {module.functions.len()} function(s)"
+                    # item5: spool to disk; bytes are not retained per module.
+                    self.native_staged_codegen.smf_part_objects = smf_object_spool_put_v1(
+                        self.native_staged_codegen.smf_part_objects, name, module_bytes)
+                    if self.native_staged_codegen.smf_part_objects.error != "":
+                        return "SMF object spool: {self.native_staged_codegen.smf_part_objects.error}"
+                    self.native_staged_codegen.smf_part_manifests[name] = smf_module_driver_manifest_bytes_v1(module)
+                case _:
+                    return "AOT compile error in {name}: backend result not Ok"
+        ""
+
+    me collect_smf_bytes() -> Result<[u8], CompileResult>:
+        # Fail closed. An SMF with no code still gets a `main` symbol of size
+        # 0 (smf_writer), and the loader then jumps into it. Zero modules,
+        # a module with functions but no object, or no code in total are
+        # compile errors, never a successful empty artifact.
+        var held_names: [text] = []
+        for held_name in self.ctx.mir_modules.keys():
+            held_names = held_names.push(held_name)
+        val record_error = self.smf_record_module_parts_v1(held_names)
+        if record_error != "":
+            return Err(CompileResult.CodegenError(record_error))
+        val ctx: CompileContext = self.ctx
+        if self.native_staged_codegen.smf_part_objects.error != "":
+            val spool_err = self.native_staged_codegen.smf_part_objects.error
+            self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
+                self.native_staged_codegen.smf_part_objects)
+            return Err(CompileResult.CodegenError("SMF object spool: {spool_err}"))
+        # Parts are keyed by module name and assembled in explicitly sorted
+        # key order (smf_object_spool_assemble_v1), so a whole-program,
+        # staged or sharded build packages the same bytes.
+        val module_count = smf_object_spool_count_v1(self.native_staged_codegen.smf_part_objects)
+        if module_count == 0:
+            return Err(CompileResult.CodegenError(
+                "SMF compile produced no MIR modules; nothing to package"))
+        val assembled = smf_object_spool_assemble_v1(self.native_staged_codegen.smf_part_objects)
+        self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
+            self.native_staged_codegen.smf_part_objects)
+        if assembled.is_err():
+            return Err(CompileResult.CodegenError("SMF object spool: {assembled.unwrap_err()}"))
+        val all_object_bytes = assembled.unwrap()
+
+        if all_object_bytes.len() == 0:
+            return Err(CompileResult.CodegenError(
+                "SMF compile produced no object code across {module_count} module(s)"))
+        val mode = ctx.options.smf_output_mode
+        # Fail closed on COFF, unknown object headers, malformed ELF64/Mach-O,
+        # or relocated non-code sections whose constants cannot be represented
+        # in --mode=smf output; ELF64 and Mach-O 64-bit MH_OBJECT extract their
+        # code sections cleanly via extract_code_from_object.
+        val packaging_error = smf_object_packaging_error(all_object_bytes, mode)
+        if packaging_error != "":
+            return Err(CompileResult.CodegenError(packaging_error))
+
+        val deps = smf_collect_dependency_hashes(ctx)
+        val entry_source_hash = if ctx.source_content_hashes_owner.len() > 0:
+            ctx.source_content_hashes_owner[0]
+        else:
+            0
+        val manifest_bytes = smf_parts_assemble_manifests_v1(self.native_staged_codegen.smf_part_manifests)
+        val launch_metadata_bytes = smf_render_launch_metadata().bytes()
+        val target = Target.host()
+        # Unit identity record (.simple_meta kind 3): any reader that admits this
+        # SMF against a manifest row checks it (smf_cached_unit_identity_admit:
+        # interpret cache, hot swap). The interpret cache reads only
+        # build/smf/manifest.sdn; the OutputFormat.Both half records its row
+        # beside the SMF under native_build_cache_dir() and is NOT an interpret
+        # cache input (different build config; a machine-wide root would widen
+        # what `simple run` executes).
+        var identity_source = ""
+        if ctx.options.input_files.len() > 0:
+            identity_source = file_read_text(smf_entry_source_input_v1(ctx.options.input_files))
+        val identity_bytes = smf_unit_identity_bytes_v1(
+            identity_source, ctx.options.native_target, ctx.options.profile, ctx.options.allowed_families)
+        # .simple_meta kind 2: the compile-options identity every SMF cache
+        # validator (validate_smf, smf_cache, object_provider) checks; absent,
+        # each of them refuses the artifact.
+        val options_bytes = compile_options_hash_to_bytes(smf_compile_options_identity_hash_v1(ctx.options))
+        val smf_bytes = if mode == "elf_embedded":
+            var opts = SmfBuildOptions.create(target)
+            opts.deps = deps
+            opts.source_hash = entry_source_hash
+            opts.driver_manifest_bytes = manifest_bytes
+            opts.launch_metadata_bytes = launch_metadata_bytes
+            opts.unit_identity_bytes = identity_bytes
+            opts.compile_options_bytes = options_bytes
+            generate_smf_with_raw_code_options(all_object_bytes, opts)
+        elif mode == "reloc_sections":
+            var opts = SmfBuildOptions.create(target)
+            opts.deps = deps
+            opts.source_hash = entry_source_hash
+            opts.driver_manifest_bytes = manifest_bytes
+            opts.launch_metadata_bytes = launch_metadata_bytes
+            opts.unit_identity_bytes = identity_bytes
+            opts.compile_options_bytes = options_bytes
+            build_smf_with_relocations(all_object_bytes, opts)
+        else:
+            var opts = SmfBuildOptions.create(target)
+            opts.deps = deps
+            opts.source_hash = entry_source_hash
+            opts.driver_manifest_bytes = manifest_bytes
+            opts.launch_metadata_bytes = launch_metadata_bytes
+            opts.unit_identity_bytes = identity_bytes
+            opts.compile_options_bytes = options_bytes
+            generate_smf_with_options(all_object_bytes, opts)
+        Ok(smf_bytes)
+
+fn _smf_manifest_append_bytes(dst: [u8], src: [u8]) -> [u8]:
+    var out: [u8] = dst
+    var i: i64 = 0
+    while i < src.len():
+        out = out.push(src[i])
+        i = i + 1
+    out
+
+fn smf_module_driver_manifest_bytes_v1(module: MirModule) -> [u8]:
+    var payload: [u8] = []
+    for fn_ in module.functions.values():
+        if cold_has_driver_manifest_attr_v1(fn_.cold):
+            payload = _smf_manifest_append_bytes(
+                payload,
+                smf_encode_driver_manifest_record(
+                    fn_.name, cold_driver_manifest_attr_v1(fn_.cold)))
+    payload
+
+fn smf_encode_driver_manifest_record(
+    name: text,
+    attr: DriverManifestAttr
+) -> [u8]:
+    var buf: [u8] = []
+    buf = _smf_manifest_append_bytes(buf, smf_u32_to_bytes(0x44525653))
+    var kind_byte: u8 = 0
+    match attr.kind:
+        case Driver:
+            kind_byte = 0
+        case NativeLib:
+            kind_byte = 1
+    buf = buf.push(kind_byte)
+    buf = buf.push((attr.driver_class & 0xFF).to_u8())
+    buf = buf.push(1)
+    buf = buf.push(0)
+    buf = _smf_manifest_append_bytes(buf, smf_u32_to_bytes(attr.vendor as i32))
+    buf = _smf_manifest_append_bytes(buf, smf_u32_to_bytes(attr.device_ids.len() as i32))
+    buf = _smf_manifest_append_bytes(buf, smf_fixed_ascii_bytes(attr.version, 16))
+    buf = _smf_manifest_append_bytes(buf, smf_fixed_ascii_bytes(name, 32))
+    for id in attr.device_ids:
+        buf = _smf_manifest_append_bytes(buf, smf_u32_to_bytes(0))
+        buf = _smf_manifest_append_bytes(buf, smf_u32_to_bytes(id as i32))
+    buf
+
+fn smf_fixed_ascii_bytes(value: text, width: i64) -> [u8]:
+    var out: [u8] = []
+    val raw = value.bytes()
+    var i = 0
+    while i < width:
+        if i < raw.len():
+            out = out.push(raw[i])
+        else:
+            out = out.push(0)
+        i = i + 1
+    out
+
+fn smf_collect_dependency_hashes(ctx: CompileContext) -> [SmfDependencyEntry]:
+    var deps: [SmfDependencyEntry] = []
+    var seen: Dict<text, bool> = {}
+    # An SMF is a linked whole-program artifact: implementation/body changes
+    # in any source can change its behavior even when the public interface is
+    # stable. Record every loaded physical source by content, rather than only
+    # entry inputs by SHB interface hash.
+    var source_index = 0
+    while source_index < ctx.source_paths_owner.len():
+        # Bind the receipt to the exact physical file whose loaded bytes were
+        # hashed. Coverage wrappers may advertise an authored path while
+        # carrying transformed content; switching to that path would pair one
+        # file's identity with another file's bytes. A removed temp wrapper is
+        # deliberately stale.
+        val physical_path = _driver_physical_source_key(
+            ctx.source_paths_owner[source_index])
+        if physical_path != "" and not seen.has(physical_path):
+            seen[physical_path] = true
+            deps.push(
+                SmfDependencyEntry(
+                    module_path: physical_path,
+                    content_hash: ctx.source_content_hashes_owner[source_index]))
+        source_index = source_index + 1
+    deps
+use compiler.common.diagnostics.span.{Span}
+
+# Canonical unit identity record for an SMF built from `source`. Fields match
+# what the SMF manifest row states (smf_manifest_entry_new_with_iface):
+# iface = interface_digest_of_source (simple/interface/v1), abi = host driver
+# ABI digest, triple = the EFFECTIVE target (smf_effective_target_triple_v1),
+# policy = profile, caps = allowed families. An empty native_target still
+# gets a record naming the host triple: the SMF is packaged with Target.host()
+# regardless, and an unlabeled host artifact is unverifiable on a shared cache
+# (bug smf_interpret_cache_never_admits_default_writer_rows_2026-12-12).
+# reason: identity fields are opaque digest/triple/policy/capability tokens
+@allow(primitive_api)
+fn smf_unit_identity_bytes_v1(source: text, native_target: text, profile: text, allowed_families: [text]) -> [u8]:
+    val id = UnitIdentity(
+        iface_digest: interface_digest_of_source(source),
+        abi_digest: smf_manifest_host_abi_digest(),
+        target_triple: smf_effective_target_triple_v1(native_target),
+        policy: profile,
+        capabilities: allowed_families)
+    unit_identity_encode(id).bytes()
+
+# The entry source of a build: the first input that is a regular file
+# (`--entry-closure` may lead with a directory). The SMF identity record and
+# its manifest row both hash this file, so they must pick the same one.
+fn smf_entry_source_input_v1(input_files: [text]) -> text:
+    for path in input_files:
+        if is_file(path):
+            return path
+    input_files[0]
+
+# Record the manifest row for an SMF written by compile_to_smf, stating the
+# same triple/profile/families that smf_unit_identity_bytes_v1 put in the SMF.
+fn smf_record_manifest_row_v1(options: CompileOptions, source_path: text, smf_path: text, source_hash: i64) -> bool:
+    update_smf_manifest_entry(
+        source_path,
+        smf_path,
+        source_hash,
+        options.backend,
+        compileoptions_effective_mir_opt_level(options),
+        options.release,
+        options.debug_info,
+        options.gc_off,
+        options.profile,
+        options.allowed_families,
+        options.native_target
+    )

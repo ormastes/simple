@@ -1,0 +1,41 @@
+use std.spec.*
+use std.io_runtime.{file_read}
+
+# Prevention: every helper a module imports from the raw-pointer owner must be
+# defined and exported by it. A merge once dropped four of them, which only
+# surfaced as "function not found" when a caller ran.
+
+val OWNER_PATH = "src/lib/nogc_sync_mut/ptr/raw.spl"
+val LEAVES = [
+    "src/lib/nogc_async_mut/linalg/backend_ops.spl",
+    "src/lib/nogc_sync_mut/linalg/blas_openblas.spl"]
+
+fn exported_names(source: text) -> [text]:
+    var names: [text] = []
+    for line in source.split("\n"):
+        if line.starts_with("export "):
+            for name in line.substring(7).split(","):
+                names.push(name.trim())
+    names
+
+fn imported_names(source: text) -> [text]:
+    var names: [text] = []
+    for line in source.split("\n"):
+        if line.starts_with("use std.nogc_sync_mut.ptr.raw.") and line.contains("{"):
+            val inside = line.split("{")[1].split("}")[0]
+            for name in inside.split(","):
+                names.push(name.trim())
+    names
+
+describe "raw-pointer owner exports":
+    it "exports and defines everything the linalg leaves import":
+        val owner = file_read(OWNER_PATH)
+        val exported = exported_names(owner)
+        var missing: [text] = []
+        for leaf in LEAVES:
+            val imports = imported_names(file_read(leaf))
+            expect(imports.len()).to_be_greater_than(0)
+            for name in imports:
+                if not exported.contains(name) or not owner.contains("fn {name}("):
+                    missing.push("{leaf}: {name}")
+        expect(missing.join("; ")).to_equal("")

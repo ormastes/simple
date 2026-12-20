@@ -1,0 +1,145 @@
+"""
+# Borrowing and Reference Capabilities Specification
+
+System-level verification of Simple's short, synchronous, non-retaining borrow
+semantics across shared reads, exclusive helper mutations, strict ownership moves,
+fresh-epoch owned leases, and call-scoped runtime pinning (`BOR-01`..`BOR-22`).
+
+@cover src/compiler/55.borrow/borrow_check/hir_ownership.spl
+@cover src/compiler/55.borrow/borrow_check/borrow_graph.spl
+@cover src/lib/nogc_sync_mut/ptr/lease.spl
+@cover src/lib/nogc_sync_mut/ptr/pin.spl
+"""
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.ptr.weak.{weak_register, weak_reset, weak_create, weak_upgrade_owned, weak_invalidate}
+use std.nogc_sync_mut.ptr.lease.{LeaseView, lease_with_view_result, lease_view_read, lease_release}
+use std.nogc_sync_mut.ptr.pin.{pin_table_reset, pin_resource_acquire, pin_resource_release, pin_token_read, pin_with_foreign_borrow_result, pin_acquire_count, pin_enter_count, pin_exit_count, pin_release_count, pin_blocked_release_count}
+
+var g_borrowing_leaked_view: LeaseView? = None
+var g_borrowing_saved_token: PinnedBorrowToken? = None
+use compiler.borrow.borrow_check.borrow_graph.{BorrowGraph, BorrowKind, place_local}
+use compiler.borrow.borrow_check.call_loans.{CallLoan, check_call_loans}
+use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_module_v1}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_hir_pipeline_support.{driver_admit_nogc_param_effects_v1}
+use compiler.driver.driver_types.{CompileContext}
+
+fn _borrow_sum_short(values: [i64]) -> i64:
+    values[0] + values[1]
+
+fn _borrow_mutate_first(values: [i64], updated: i64):
+    values[0] = updated
+
+fn _borrow_hir_check_errors(body: text) -> [text]:
+    val source = "@no_gc(strict)\n" + body
+    val parsed = parse_full_frontend(source, "testdata/borrowing_sys.spl", "borrowing_sys", Logger(level: 0))
+    val row = SourceFile(path: "testdata/borrowing_sys.spl", content: source, module_name: "borrowing_sys")
+    var modules: Dict<text, ParserModule> = {}
+    modules["borrowing_sys"] = parsed
+    val registry = module_surfaces_from_test_modules(modules, [row]).unwrap()
+    var lowering = HirLowering.with_filename("testdata/borrowing_sys.spl")
+    lowering.module_surfaces = registry
+    val lowered: HirModule = lowering.lower_module(parsed)
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Interpret
+    val ctx = CompileContext.create(opts)
+    ctx.hir_modules["borrowing_sys"] = lowered
+    ctx.validation_module_array = [lowered]
+    driver_admit_nogc_param_effects_v1(ctx, registry.surfaces)
+    expect(ctx.error_count_value).to_equal(0)
+    check_hir_ownership_module_v1(ctx.hir_modules["borrowing_sys"])
+
+describe "Borrowing and Reference Capabilities":
+    """End-to-end borrowing, lease isolation, and ownership transfer behaviors."""
+
+    context "Immutable references":
+        it "allows multiple immutable borrows":
+            step("Verify multiple shared reads on the same owner without consuming it")
+            val data = [10, 20, 30]
+            val first_sum = _borrow_sum_short(data)
+            val second_sum = _borrow_sum_short(data)
+            expect(first_sum).to_equal(30)
+            expect(second_sum).to_equal(30)
+            expect(data[2]).to_equal(30)
+
+            var graph = BorrowGraph.create()
+            val place = place_local(1)
+            graph.record_borrow(1, place, BorrowKind.Shared)
+            graph.record_borrow(2, place, BorrowKind.Shared)
+            expect(graph.has_errors()).to_equal(false)
+
+    context "Mutable references":
+        it "prevents simultaneous immutable and mutable borrows":
+            step("Reject conflicting shared + exclusive borrows while permitting sequential writes")
+            val place = place_local(2)
+            val read_loan = CallLoan(place: place, kind: BorrowKind.Shared, contract_known: true)
+            val write_loan = CallLoan(place: place, kind: BorrowKind.Mutable, contract_known: true)
+            expect(check_call_loans(10, 0, [read_loan, write_loan], []).len()).to_equal(1)
+
+            var graph = BorrowGraph.create()
+            graph.record_borrow(10, place, BorrowKind.Shared)
+            graph.record_borrow(10, place, BorrowKind.Mutable)
+            expect(graph.has_errors()).to_equal(true)
+
+            var items = [1, 2]
+            _borrow_mutate_first(items, 99)
+            expect(_borrow_sum_short(items)).to_equal(101)
+
+    context "Isolated references":
+        it "ensures exclusive access to isolated values":
+            step("Reject use after move in strict HIR and isolate lease view epochs")
+            val move_errors = _borrow_hir_check_errors("fn main() -> i64:\n    val iso_buf = [4, 5]\n    val taken = iso_buf\n    iso_buf[0]\n")
+            expect(move_errors.join("\n")).to_contain("Use of moved value")
+
+            weak_reset()
+            val target = weak_register(77)
+            val wref = weak_create(target)
+            val lease = weak_upgrade_owned(wref).unwrap()
+            var g_reset_ok = true
+            g_borrowing_leaked_view = None
+            val res = lease_with_view_result(lease, \view:
+                g_borrowing_leaked_view = Some(view)
+                match lease_view_read(view):
+                    case Some(v): Ok(v + 1)
+                    case None: Err("missing")
+            )
+            expect(res.unwrap()).to_equal(78)
+            expect(lease_view_read(g_borrowing_leaked_view.unwrap()).is_none()).to_equal(true)
+            expect(lease_release(lease)).to_equal(true)
+            weak_invalidate(target)
+
+    context "Ownership transfer":
+        it "transfers ownership correctly through function calls":
+            step("Preserve owners across short calls while pinning resources cleanly")
+            val legal_errors = _borrow_hir_check_errors("fn read_head(xs: [i64]) -> i64:\n    xs[0]\n\nfn main() -> i64:\n    val buf = [42, 8]\n    val head = read_head(buf)\n    buf[1]\n")
+            expect(legal_errors.len()).to_equal(0)
+
+            pin_table_reset()
+            val handle = pin_resource_acquire(123)
+            g_borrowing_saved_token = None
+            val pin_out = pin_with_foreign_borrow_result(handle, \tok:
+                g_borrowing_saved_token = Some(tok)
+                expect(pin_resource_release(handle)).to_equal(false)
+                match pin_token_read(tok):
+                    case Some(v): Ok(v * 2)
+                    case None: Err("unpinned")
+            )
+            expect(pin_out.unwrap()).to_equal(246)
+            expect(pin_token_read(g_borrowing_saved_token.unwrap()).is_none()).to_equal(true)
+            expect(pin_resource_release(handle)).to_equal(true)
+            expect(pin_acquire_count()).to_equal(1)
+            expect(pin_enter_count()).to_equal(1)
+            expect(pin_exit_count()).to_equal(1)
+            expect(pin_release_count()).to_equal(1)
+            expect(pin_blocked_release_count()).to_equal(1)

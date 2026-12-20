@@ -1,0 +1,331 @@
+# Concrete-view acquisition, resolved needs and the needed-instance producer
+# (plan S3-F2; design doc/05_design/compiler/cache/generic_instance_tldr_trace.md
+# sections 4-5).
+#
+# `acquire_concrete_tldr_v1` answers one generic use `Template<arg keys>` with
+# an immutable `ConcreteTldrAstViewV1`:
+#
+#   Concrete    every argument is closed; the view carries its ConcreteTldrKey;
+#   Partial     some argument still mentions a variable (IDE and hover only;
+#               it has no key);
+#   Unresolved  the request cannot be keyed; `error` says why, and the
+#               requester reports it at the origin span.
+#
+# This file is the only place a Concrete view is made, and nothing here takes
+# a view as trusted input. The two consumers start from the REQUEST and
+# acquire the view themselves:
+#
+#   `produce_needed_instance_set_v1`  a module's direct needs, as the rows of
+#                                     its `needed-instance|` section;
+#   `generic_resolved_needs_v1`       one instance's concrete needs: its
+#                                     arguments substituted into the template's
+#                                     open needs, without opening the body.
+#
+# So a hand-built view, whatever its status says, cannot become a row.
+#
+# Admission (owner rule: `any` exists only in unsafe and script code): a
+# request carries where the use was written. An `any` argument from safe code,
+# or a template field that holds `any` (fields carry no admission), used from
+# safe code, is Unresolved. A resolved need written in safe template code
+# becomes Unsafe when its resolved keys hold `any` (which can only have
+# reached it through the instance's unsafe or script arguments); otherwise it
+# stays Safe, so the resolved needs of one ConcreteTldrKey do not depend on
+# who asked for it.
+#
+# The constraint root, profile digest and active guard root of a request must
+# be admissible digests (`needed_instance_root_check_v1`, the same check the
+# row applies), and every key is checked by the iterative
+# `generic_need_key_check_v1` before the recursive `mt_from_key` reads it.
+#
+# This file is the ONLY importer of the substitution model on the instance
+# path: every binder substitution goes through `generic_subst_model` (plan
+# S3-F0, landed as #12428, c715b7d9aff; the one substitution implementation).
+# Everything here is a pure function of its request: no table, no slot, no
+# scheduler. The single-flight slot per ConcreteTldrKey is plan S3-F3.
+#
+# Keys are byte-framed on both sides (v2 projector and `generic_subst_model`).
+# Every root (a v1 entry's guard root included) must be a digest of a
+# collision-resistant registered algorithm (`needed_instance_root_check_v1`);
+# v2 entries are sha256 by their own validity rule.
+
+use compiler.common.cache_contract.generic_tldr_view_v1.{GenericTemplateEntryV1,
+    GenericParamV1, ConcreteTldrAstViewV1, ConcreteTldrOverrideV1,
+    GENERIC_TLDR_VIEW_SCHEMA_V1, GENERIC_CLOSURE_CONCRETE, GENERIC_CLOSURE_PARTIAL,
+    GENERIC_CLOSURE_UNRESOLVED, GENERIC_INSTANTIATION_DEPTH_LIMIT,
+    GENERIC_PARAM_KIND_TYPE, GENERIC_PARAM_KIND_CONST,
+    generic_template_id_v1, generic_template_id_v2, generic_args_id_v1,
+    concrete_tldr_key_v1}
+use compiler.common.cache_contract.generic_open_need_v1.{GenericOpenNeedV1,
+    GenericOpenNeedsSlotV1, GenericNeedSpanV1, GenericNeedAdmissionV1,
+    GENERIC_NEED_ANY_NAMES_V1, generic_open_needs_canonical_v1,
+    generic_need_symbol_owner_check_v1, generic_need_key_check_v1,
+    GENERIC_NEED_KEY_MALFORMED_TEXT_V1}
+use compiler.common.cache_contract.needed_instance_v1.{NeededInstanceV1,
+    NeededInstanceOriginV1, NeededInstanceSetV1, NeededInstanceCompletenessV1,
+    build_needed_instance_set_v1, needed_instance_root_check_v1}
+use compiler.types.generic_subst.generic_subst_model.{MType, mt_from_key,
+    mt_key_type, mt_is_closed, mt_instantiate_key,
+    MI_STATUS_CLOSED, MI_STATUS_OPEN, MI_STATUS_DEPTH}
+
+pub struct ConcreteViewRequestV1:
+    template: GenericTemplateEntryV1
+    template_module: text    # module whose TLDR holds the template
+    arg_keys: [text]         # positional structural keys of the use
+    constraint_root: text
+    profile_digest: text
+    snapshot_pin: text
+    admission: GenericNeedAdmissionV1   # where the use was written
+
+pub struct NeededInstanceUseV1:
+    request: ConcreteViewRequestV1
+    module_id: text           # the requesting module
+    span: GenericNeedSpanV1   # where in that module
+    cause: text               # one of GENERIC_NEED_CAUSE_*
+
+pub struct NeededInstanceDiagnosticV1:
+    origin: NeededInstanceOriginV1
+    reason: text
+
+pub struct NeededInstanceProductionV1:
+    set: NeededInstanceSetV1
+    diagnostics: [NeededInstanceDiagnosticV1]
+
+fn _unresolved_v1(request: ConcreteViewRequestV1, template_id: text, error: text) -> ConcreteTldrAstViewV1:
+    ConcreteTldrAstViewV1(view_id: "", semantic_key: "", template_id: template_id, args_id: "",
+        arg_keys: request.arg_keys, snapshot_pin: request.snapshot_pin, template: request.template,
+        overrides: [], closure_status: GENERIC_CLOSURE_UNRESOLVED, error: error)
+
+fn _template_id_v1(entry: GenericTemplateEntryV1) -> text:
+    if entry.language_schema == GENERIC_TLDR_VIEW_SCHEMA_V1:
+        return generic_template_id_v1(entry)
+    generic_template_id_v2(entry)
+
+fn _roots_refusal_v1(request: ConcreteViewRequestV1) -> text:
+    # The same admissibility check the needed-instance row applies, so a
+    # Concrete view can always become a row. "" when every root is admissible.
+    val guard = needed_instance_root_check_v1("active guard root", request.template.active_guard_root)
+    if guard.is_err():
+        return "template has no admissible active guard root"
+    val constraint = needed_instance_root_check_v1("constraint root", request.constraint_root)
+    if constraint.is_err():
+        return constraint.unwrap_err()
+    val profile = needed_instance_root_check_v1("profile digest", request.profile_digest)
+    if profile.is_err():
+        return profile.unwrap_err()
+    ""
+
+fn _mentions_any_v1(t: MType) -> bool:
+    match t:
+        case MType.Var(_): false
+        case MType.Con(name): GENERIC_NEED_ANY_NAMES_V1.contains(name)
+        case MType.App(ctor, args):
+            if GENERIC_NEED_ANY_NAMES_V1.contains(ctor):
+                return true
+            for a in args:
+                val at: MType = a
+                if _mentions_any_v1(at):
+                    return true
+            false
+
+fn _arg_type_v1(key: text) -> Result<MType, text>:
+    # The iterative check gates the recursive reader: a refused key is read as
+    # "" (refused at once), and the reader's own `ok` is checked as well.
+    val shape = generic_need_key_check_v1(key)
+    val parsed = mt_from_key(if shape.is_ok(): key else: "")
+    if not parsed.ok:
+        match shape:
+            case Err(reason): return Err(reason)
+            case Ok(_): ()
+        return Err(GENERIC_NEED_KEY_MALFORMED_TEXT_V1)
+    Ok(parsed.t)
+
+fn _any_refused_v1(admission: GenericNeedAdmissionV1, t: MType) -> bool:
+    match admission:
+        case GenericNeedAdmissionV1.Safe: _mentions_any_v1(t)
+        case _: false
+
+pub fn acquire_concrete_tldr_v1(request: ConcreteViewRequestV1) -> ConcreteTldrAstViewV1:
+    """The view of `template<arg_keys>`. Never a key built on missing
+    evidence: every refusal is an Unresolved view naming its reason."""
+    val entry = request.template
+    val template_id = _template_id_v1(entry)
+    if template_id == "":
+        return _unresolved_v1(request, "", "template has no identity")
+    if generic_need_symbol_owner_check_v1(request.template_module, entry.symbol_id).is_err():
+        return _unresolved_v1(request, template_id, "template module does not own the template symbol")
+    val roots = _roots_refusal_v1(request)
+    if roots != "":
+        return _unresolved_v1(request, template_id, roots)
+    if request.arg_keys.len() != entry.params.len():
+        return _unresolved_v1(request, template_id,
+            "arity mismatch: {entry.params.len()} parameter(s), {request.arg_keys.len()} argument(s)")
+    var args: [MType] = []
+    var binders: [text] = []
+    var kinds: [text] = []
+    var open = false
+    var i = 0
+    while i < request.arg_keys.len():
+        # The iterative key check runs before the recursive reader: it refuses
+        # a malformed key, a non-canonical one (a zero-padded length would
+        # name the same type under a second ConcreteTldrKey) and one nested
+        # past the limit after reading at most the limit's worth of headers.
+        val arg = _arg_type_v1(request.arg_keys[i])
+        if arg.is_err():
+            if arg.unwrap_err() == GENERIC_NEED_KEY_MALFORMED_TEXT_V1:
+                return _unresolved_v1(request, template_id, "malformed argument key at position {i}")
+            return _unresolved_v1(request, template_id,
+                "argument nesting exceeds the instantiation depth limit at position {i}")
+        val parsed_t = arg.unwrap()
+        if _any_refused_v1(request.admission, parsed_t):
+            return _unresolved_v1(request, template_id,
+                "`any` argument outside unsafe or script code at position {i}")
+        if not mt_is_closed(parsed_t):
+            open = true
+        val param: GenericParamV1 = entry.params[i]
+        # A v1 entry's identity does not check kinds; the row check does, so
+        # acquisition refuses first and one bad use stays one diagnostic.
+        if param.kind != GENERIC_PARAM_KIND_TYPE and param.kind != GENERIC_PARAM_KIND_CONST:
+            return _unresolved_v1(request, template_id, "unknown parameter kind '" + param.kind + "' at position {i}")
+        args = args.push(parsed_t)
+        binders = binders.push(param.binder_id)
+        kinds = kinds.push(param.kind)
+        i = i + 1
+    # Every field is instantiated: the entry's `generic` flag is presentation
+    # data outside the template identity, so it is not trusted here.
+    var overrides: [ConcreteTldrOverrideV1] = []
+    var f = 0
+    for field in entry.fields:
+        # Same order as for arguments: the iterative check before the recursive reader.
+        val shape = generic_need_key_check_v1(field.type_key)
+        if shape.is_err():
+            if shape.unwrap_err() == GENERIC_NEED_KEY_MALFORMED_TEXT_V1:
+                return _unresolved_v1(request, template_id, "malformed type key of field " + field.name)
+            return _unresolved_v1(request, template_id,
+                "field " + field.name + " exceeds the instantiation depth limit")
+        val instance = mt_instantiate_key(field.type_key, binders, args, GENERIC_INSTANTIATION_DEPTH_LIMIT)
+        if instance.status == MI_STATUS_DEPTH:
+            return _unresolved_v1(request, template_id,
+                "field " + field.name + " exceeds the instantiation depth limit")
+        if instance.status == MI_STATUS_OPEN:
+            if not open:
+                return _unresolved_v1(request, template_id,
+                    "field " + field.name + " stays open under closed arguments")
+        if _any_refused_v1(request.admission, instance.t):
+            # Field types carry no admission of their own, so a field that
+            # holds `any` is not handed to safe code.
+            return _unresolved_v1(request, template_id,
+                "field " + field.name + " holds `any` outside unsafe or script code")
+        val key = mt_key_type(instance.t)
+        if key != field.type_key:
+            overrides = overrides.push(ConcreteTldrOverrideV1(field_index: f, type_key: key))
+        f = f + 1
+    if open:
+        # IDE and hover only: a Partial view has no ConcreteTldrKey.
+        return ConcreteTldrAstViewV1(view_id: "", semantic_key: "", template_id: template_id,
+            args_id: "", arg_keys: request.arg_keys, snapshot_pin: request.snapshot_pin,
+            template: entry, overrides: overrides, closure_status: GENERIC_CLOSURE_PARTIAL, error: "")
+    val args_id = generic_args_id_v1(kinds, request.arg_keys)
+    ConcreteTldrAstViewV1(view_id: "", semantic_key: concrete_tldr_key_v1(template_id, args_id,
+            request.constraint_root, request.profile_digest, entry.active_guard_root),
+        template_id: template_id, args_id: args_id, arg_keys: request.arg_keys,
+        snapshot_pin: request.snapshot_pin, template: entry, overrides: overrides,
+        closure_status: GENERIC_CLOSURE_CONCRETE, error: "")
+
+fn _param_kinds_v1(entry: GenericTemplateEntryV1) -> [text]:
+    var kinds: [text] = []
+    for p in entry.params:
+        val param: GenericParamV1 = p
+        kinds = kinds.push(param.kind)
+    kinds
+
+pub fn produce_needed_instance_set_v1(uses: [NeededInstanceUseV1]) -> Result<NeededInstanceProductionV1, text>:
+    """A module's direct needs. Each use is acquired here: a Concrete view
+    becomes a row carrying what a replay needs to start its instance task; a
+    Partial view writes no row; an Unresolved view writes no row and a
+    diagnostic at its origin. Anything but Concrete marks the set incomplete."""
+    var rows: [NeededInstanceV1] = []
+    var diagnostics: [NeededInstanceDiagnosticV1] = []
+    var completeness = NeededInstanceCompletenessV1.Complete
+    for use_site in uses:
+        val request = use_site.request
+        val origin = NeededInstanceOriginV1(module_id: use_site.module_id, span: use_site.span,
+            cause: use_site.cause, admission: request.admission)
+        val view = acquire_concrete_tldr_v1(request)
+        if view.closure_status == GENERIC_CLOSURE_CONCRETE:
+            rows = rows.push(NeededInstanceV1(concrete_key: view.semantic_key,
+                template_id: view.template_id, args_id: view.args_id,
+                template_module: request.template_module,
+                template_symbol: request.template.symbol_id,
+                constraint_root: request.constraint_root,
+                profile_digest: request.profile_digest,
+                active_guard_root: request.template.active_guard_root,
+                param_kinds: _param_kinds_v1(request.template),
+                arg_keys: view.arg_keys, origins: [origin]))
+        elif view.closure_status == GENERIC_CLOSURE_PARTIAL:
+            completeness = NeededInstanceCompletenessV1.Incomplete
+        else:
+            completeness = NeededInstanceCompletenessV1.Incomplete
+            diagnostics = diagnostics.push(NeededInstanceDiagnosticV1(origin: origin, reason: view.error))
+    val built = build_needed_instance_set_v1(rows, completeness)
+    if built.is_err():
+        return Err(built.unwrap_err())
+    Ok(NeededInstanceProductionV1(set: built.unwrap(), diagnostics: diagnostics))
+
+fn _resolved_admission_v1(written: GenericNeedAdmissionV1, holds_any: bool) -> GenericNeedAdmissionV1:
+    # A need written in safe code whose resolved keys hold `any` (which can
+    # only have come in through the instance arguments) becomes Unsafe, one
+    # fixed admission whoever asked; otherwise it stays Safe. A ConcreteTldrKey
+    # carries no admission, so the resolved needs of one key must not depend
+    # on the requester.
+    match written:
+        case GenericNeedAdmissionV1.Safe:
+            if holds_any:
+                return GenericNeedAdmissionV1.Unsafe
+            written
+        case _: written
+
+pub fn generic_resolved_needs_v1(request: ConcreteViewRequestV1) -> Result<[GenericOpenNeedV1], text>:
+    """The concrete needs of the instance `request` names: its arguments
+    substituted into the template's open needs, in canonical order. Refused
+    when the request does not acquire a Concrete view, for an unfilled slot
+    (the reader must await it), for a need that does not close under the
+    substitution, and for a need that holds `any` although neither the need
+    nor the instance was written in unsafe or script code."""
+    val view = acquire_concrete_tldr_v1(request)
+    if view.closure_status != GENERIC_CLOSURE_CONCRETE:
+        return Err("resolved needs require a Concrete view, got " + view.closure_status)
+    var args: [MType] = []
+    var binders: [text] = []
+    var p = 0
+    for key in view.arg_keys:
+        # Acquisition checked this key already; `?` keeps the read checked.
+        args = args.push(_arg_type_v1(key)?)
+        val param: GenericParamV1 = view.template.params[p]
+        binders = binders.push(param.binder_id)
+        p = p + 1
+    match view.template.open_needs:
+        case GenericOpenNeedsSlotV1.Absent:
+            Err("open needs of " + view.template.symbol_id + " are not filled")
+        case GenericOpenNeedsSlotV1.Filled(rows):
+            # The rows as written must stand on their own admission first, so
+            # that an inherited admission can only cover an `any` that came in
+            # through the instance arguments.
+            val written = generic_open_needs_canonical_v1(rows)
+            if written.is_err():
+                return Err("open needs of " + view.template.symbol_id + ": " + written.unwrap_err())
+            var resolved: [GenericOpenNeedV1] = []
+            for row in rows:
+                var keys: [text] = []
+                var holds_any = false
+                for key in row.arg_keys:
+                    val instance = mt_instantiate_key(key, binders, args, GENERIC_INSTANTIATION_DEPTH_LIMIT)
+                    if instance.status != MI_STATUS_CLOSED:
+                        return Err("need of " + row.callee_symbol + " is " + instance.status)
+                    if _mentions_any_v1(instance.t):
+                        holds_any = true
+                    keys = keys.push(mt_key_type(instance.t))
+                resolved = resolved.push(GenericOpenNeedV1(callee_template_id: row.callee_template_id,
+                    callee_module: row.callee_module, callee_symbol: row.callee_symbol,
+                    arg_keys: keys, span: row.span, cause: row.cause,
+                    admission: _resolved_admission_v1(row.admission, holds_any)))
+            generic_open_needs_canonical_v1(resolved)

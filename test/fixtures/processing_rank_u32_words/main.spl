@@ -1,0 +1,63 @@
+"""Pure control for the device rank transport and exact stable prefixes."""
+
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_sort_u32_ir.{ProcessingDbSortU32Ir}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir, processing_db_top_k_u32_cpu}
+use std.common.processing.db_rank_u32_word_abi.{
+    processing_db_rank_u32_sort_layout, processing_db_rank_u32_top_k_layout,
+    processing_db_rank_u32_push, processing_db_rank_u32_pack_presence, processing_db_rank_u32_decode_words
+}
+
+fn top(keys: ProcessingDbJoinU32Column, k: i64, descending: bool, missing_last: bool) -> ProcessingDbTopKU32Ir:
+    ProcessingDbTopKU32Ir(keys: keys, k: k, descending: descending, missing_last: missing_last)
+
+fn main() -> i64:
+    val keys = ProcessingDbJoinU32Column(values: [0u32, 42u32, 0xffffffffu32, 0u32, 0u32],
+        present: [true, false, true, false, true])
+    assert(processing_db_rank_u32_pack_presence(keys.present) == [21u32])
+    for descending in [false, true]:
+        for missing_last in [false, true]:
+            for limit in [0i64, 1i64, 3i64, 5i64, 9223372036854775807i64]:
+                val ir = top(keys, limit, descending, missing_last)
+                val layout = processing_db_rank_u32_top_k_layout(ir).unwrap()
+                val expected = processing_db_top_k_u32_cpu(ir).unwrap()
+                var words: [u32] = []
+                for ordinal in expected: words.push(ordinal.to_u32())
+                assert(processing_db_rank_u32_decode_words(words, keys, layout).unwrap() == expected)
+    val prefix = processing_db_rank_u32_top_k_layout(top(keys, 2, false, false)).unwrap()
+    assert(processing_db_rank_u32_decode_words([1u32, 3u32], keys, prefix).is_ok())
+    assert(processing_db_rank_u32_decode_words([1u32, 0u32], keys, prefix).is_err())
+    assert(processing_db_rank_u32_decode_words([1u32, 1u32], keys, prefix).is_err())
+    assert(processing_db_rank_u32_decode_words([3u32, 1u32], keys, prefix).is_err())
+    assert(processing_db_rank_u32_decode_words([1u32, 5u32], keys, prefix).is_err())
+    assert(processing_db_rank_u32_decode_words([1u32], keys, prefix).is_err())
+    val malformed = ProcessingDbJoinU32Column(values: [0u32], present: [])
+    assert(processing_db_rank_u32_top_k_layout(top(malformed, 0, false, false)).unwrap_err() == "db-top-k-validity-length-mismatch")
+    assert(processing_db_rank_u32_sort_layout(ProcessingDbSortU32Ir(keys: malformed, descending: true,
+        missing_last: false)).unwrap_err() == "db-sort-validity-length-mismatch")
+    assert(processing_db_rank_u32_top_k_layout(top(keys, -1, false, false)).unwrap_err() == "db-top-k-negative-limit")
+    var values: [u32] = []
+    var present: [bool] = []
+    for i in 0..4096:
+        values.push(i.to_u32())
+        present.push(i == 31 or i == 32)
+    val full = ProcessingDbJoinU32Column(values: values, present: present)
+    val masks = processing_db_rank_u32_pack_presence(present)
+    assert(masks.len() == 128 and masks[0] == 0x80000000u32 and masks[1] == 1u32)
+    val layout = processing_db_rank_u32_sort_layout(ProcessingDbSortU32Ir(keys: full,
+        descending: true, missing_last: true)).unwrap()
+    assert(layout.limit == 4096 and layout.groups == 32 and layout.passes == 6)
+    assert(layout.mask_offset == 4096 and layout.mask_words == 128 and layout.total_words == 12416)
+    assert(layout.output_offset == layout.run_b_offset)
+    assert(processing_db_rank_u32_push(layout, 0) == [4096u32, 3u32, 0u32, 0u32, 4224u32])
+    assert(processing_db_rank_u32_push(layout, 2) == [4096u32, 3u32, 256u32, 8320u32, 4224u32])
+    assert(processing_db_rank_u32_push(layout, 5) == [4096u32, 3u32, 2048u32, 4224u32, 8320u32])
+    assert(processing_db_rank_u32_push(layout, 6).len() == 0)
+    values.push(9u32)
+    present.push(true)
+    val over = ProcessingDbJoinU32Column(values: values, present: present)
+    assert(processing_db_rank_u32_top_k_layout(top(over, 1, false, false)).unwrap_err() == "db-rank-u32-capacity")
+    val empty = processing_db_rank_u32_top_k_layout(top(over, 0, false, false)).unwrap()
+    assert(empty.passes == 0 and empty.groups == 0 and empty.total_words == 0 and empty.limit == 0)
+    print("PASS stable U32 rank layout, packed mask and exact device prefix verification")
+    0

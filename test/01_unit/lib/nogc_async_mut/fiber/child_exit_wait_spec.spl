@@ -1,0 +1,97 @@
+"""
+## Purpose and audience
+Purpose: Verify the child-exit waiter's pure state machine (register / record /
+ready / forget / capability fallback) that the test runner async lane and the
+build runner park on instead of probing every child per round.
+Audience: build-runner and test-runner engineers.
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines.
+## Compatibility and limitations
+No live child is spawned here: the driver answers are injected through
+`child_exit_wait_register_op` / `child_exit_wait_record`. The live path is
+pinned by the C selfcheck `src/runtime/test/runtime_async_child_exit_selfcheck.c`
+and by `io_reactor_child_exit_spec.spl`.
+"""
+use std.nogc_async_mut.fiber.child_exit_wait.{ChildExitWaitV1, CHILD_EXIT_WAIT_NOT_READY, child_exit_wait_disabled, child_exit_wait_pending, child_exit_wait_register_op, child_exit_wait_record, child_exit_wait_ready, child_exit_wait_ready_code, child_exit_wait_forget, child_exit_wait_block}
+
+fn _enabled_waiter() -> ChildExitWaitV1:
+    var w = child_exit_wait_disabled()
+    w.enabled = true
+    w
+
+describe "child exit waiter state":
+    it "tracks one (pid, op) pair per registration and moves it to ready on completion":
+        var w = _enabled_waiter()
+        w = child_exit_wait_register_op(w, 101, 7)
+        w = child_exit_wait_register_op(w, 102, 8)
+        expect(child_exit_wait_pending(w)).to_equal(2)
+        expect(child_exit_wait_ready(w, 101)).to_equal(false)
+        w = child_exit_wait_record(w, 8, 3)
+        expect(child_exit_wait_pending(w)).to_equal(1)
+        expect(child_exit_wait_ready(w, 102)).to_equal(true)
+        expect(child_exit_wait_ready_code(w, 102)).to_equal(3)
+        expect(child_exit_wait_ready(w, 101)).to_equal(false)
+        expect(child_exit_wait_ready_code(w, 101)).to_equal(CHILD_EXIT_WAIT_NOT_READY)
+        expect(w.completions).to_equal(1)
+
+    it "delivers each completion once and ignores unknown or repeated ops":
+        var w = _enabled_waiter()
+        w = child_exit_wait_register_op(w, 201, 11)
+        w = child_exit_wait_record(w, 11, 0)
+        w = child_exit_wait_record(w, 11, 0)
+        w = child_exit_wait_record(w, 999, 5)
+        expect(w.completions).to_equal(1)
+        expect(w.ready_pids.len()).to_equal(1)
+        expect(child_exit_wait_pending(w)).to_equal(0)
+
+    it "does not double-register the same pid":
+        var w = _enabled_waiter()
+        w = child_exit_wait_register_op(w, 301, 21)
+        w = child_exit_wait_register_op(w, 301, 22)
+        expect(child_exit_wait_pending(w)).to_equal(1)
+        expect(w.ops[0]).to_equal(21)
+
+    it "forget releases pending and ready records so memory stays bounded by live children":
+        var w = _enabled_waiter()
+        for i in 0..40:
+            w = child_exit_wait_register_op(w, 1000 + i, 500 + i)
+        expect(child_exit_wait_pending(w)).to_equal(40)
+        for i in 0..40:
+            w = child_exit_wait_record(w, 500 + i, i % 7)
+        expect(child_exit_wait_pending(w)).to_equal(0)
+        expect(w.ready_pids.len()).to_equal(40)
+        for i in 0..40:
+            expect(child_exit_wait_ready_code(w, 1000 + i)).to_equal(i % 7)
+            w = child_exit_wait_forget(w, 1000 + i)
+        expect(w.ready_pids.len()).to_equal(0)
+        expect(w.ready_codes.len()).to_equal(0)
+        expect(w.pids.len()).to_equal(0)
+        expect(w.ops.len()).to_equal(0)
+        # forgetting a still-pending pid drops the pair too
+        w = child_exit_wait_register_op(w, 77, 9)
+        w = child_exit_wait_forget(w, 77)
+        expect(child_exit_wait_pending(w)).to_equal(0)
+
+    it "disables itself when the backend has no child-exit arm and keeps the poll fallback":
+        var w = _enabled_waiter()
+        w = child_exit_wait_register_op(w, 401, -95)   # -ENOTSUP
+        expect(w.enabled).to_equal(false)
+        expect(child_exit_wait_pending(w)).to_equal(0)
+        var u = _enabled_waiter()
+        u = child_exit_wait_register_op(u, 402, 0)     # unbacked extern answers 0
+        expect(u.enabled).to_equal(false)
+        var v = _enabled_waiter()
+        v = child_exit_wait_register_op(v, 403, -22)   # -EINVAL (bad handle)
+        expect(v.enabled).to_equal(false)
+
+    it "skips a transient registration failure without disabling":
+        var w = _enabled_waiter()
+        w = child_exit_wait_register_op(w, 501, -3)    # -ESRCH: child already gone
+        expect(w.enabled).to_equal(true)
+        expect(child_exit_wait_pending(w)).to_equal(0)
+
+    it "block on a disabled waiter is a plain bounded sleep":
+        var w = child_exit_wait_disabled()
+        w = child_exit_wait_block(w, 1)
+        expect(w.fallback_sleeps).to_equal(1)
+        expect(w.enabled).to_equal(false)

@@ -1,0 +1,957 @@
+# DBFS namespace and file-I/O operations.
+#
+# Extension methods mutate only the canonical namespace state declared by
+# dbfs_driver.spl. Public methods acquire the shared namespace/device owner
+# exactly once; `_locked` methods route device work through non-reentrant
+# lock-held operations and never reacquire the owner.
+
+use nogc_sync_mut.db.dbfs_driver.dbfs_driver.{
+    DbFsDriver, DbFsInode, DbFsFd, DbFsKind,
+    _dbfs_inodes, _dbfs_fds,
+    _dbfs_close_dir_fd_locked,
+    _dbfs_remove_fd_locked,
+    _dbfs_push_fd_locked,
+    _dbfs_remove_inode_locked,
+    _dbfs_push_inode_locked,
+    _find_inode_idx_locked, _find_fd_idx_locked, _fd_inode_idx_locked,
+    _alloc_inode_id_locked, _alloc_fd_id_locked, _dbfs_persist_namespace_locked,
+    _dbfs_file_stat_for_inode
+}
+use nogc_sync_mut.db.dbfs_driver.device_commit_owner.{
+    dbfs_text_to_bytes, dbfs_bytes_to_text, dbfs_slice_bytes,
+    dbfs_owner_transaction_begin, dbfs_owner_transaction_end,
+    dbfs_device_append_room_locked
+}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.types.{
+    FileHandle, DirHandle, Path, OpenFlags, DirEntry, Inode, StatInfo, FileStat,
+    ExecuteFileObservationV1
+}
+
+val DBFS_MAX_BOUNDED_PREAD_BYTES: i64 = 65536
+# Largest full-file image a hosted (memory-backed) pwrite may materialize.
+val DBFS_HOSTED_POSITIONED_MAX_BYTES: i64 = 64 * 1024 * 1024
+
+fn _remove_inode_id_locked(inst_id: i64, inode_id: u64):
+    var i: i32 = 0
+    while i < _dbfs_inodes.len() as i32:
+        if _dbfs_inodes[i].inst_id == inst_id and _dbfs_inodes[i].id == inode_id:
+            _dbfs_remove_inode_locked(i)
+            return
+        i = i + 1
+
+fn _restore_inode_locked(inode: DbFsInode):
+    _remove_inode_id_locked(inode.inst_id, inode.id)
+    _dbfs_push_inode_locked(inode)
+
+fn _namespace_finish<T>(result: Result<T, FsError>) -> Result<T, FsError>:
+    # An indeterminate release quarantines the shared owner in
+    # device_commit_owner; never publish a value produced under that lease.
+    if dbfs_owner_transaction_end(): return result
+    Err(FsError.IoError(code: 0u32))
+
+impl DbFsDriver:
+    # --- stat ---
+
+    fn _file_stat_path_locked(path: Path) -> Result<FileStat, FsError>:
+        val raw = if path.raw == "": "/" else: path.raw
+        val inode_idx = _find_inode_idx_locked(self.inst_id, raw)
+        if inode_idx < 0:
+            return Err(FsError.NotFound)
+        Ok(_dbfs_file_stat_for_inode(_dbfs_inodes[inode_idx]))
+
+    fn _file_generation_v1_locked(handle: FileHandle) -> Result<u64, FsError>:
+        """Return the exact live inode version under DBFS's transaction owner."""
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0 or _dbfs_fds[fd_idx].closed:
+            return Err(FsError.StaleHandle)
+        if _dbfs_fds[fd_idx].is_dir:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Err(FsError.StaleHandle)
+        val generation = _dbfs_inodes[inode_idx].content_generation
+        if generation == 0u64:
+            return Err(FsError.Corrupt)
+        Ok(generation)
+
+    fn _execute_observation_v1_locked(
+        handle: FileHandle
+    ) -> Result<ExecuteFileObservationV1, FsError>:
+        """Capture identity, generation, and size in one owner transaction.
+
+        Keeping these facts under the same DBFS lease prevents a same-size
+        write or truncate from being spliced between separate fstat and
+        generation calls. Rename and unlink preserve the retained inode
+        identity, while every content mutation advances content_generation.
+        """
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0 or _dbfs_fds[fd_idx].closed:
+            return Err(FsError.StaleHandle)
+        if _dbfs_fds[fd_idx].is_dir:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Err(FsError.StaleHandle)
+        val inode = _dbfs_inodes[inode_idx]
+        if inode.content_generation == 0u64 or inode.size < 0:
+            return Err(FsError.Corrupt)
+        Ok(ExecuteFileObservationV1(
+            contract_version: 1u32,
+            object_identity: inode.id,
+            content_generation: inode.content_generation,
+            size: inode.size as u64))
+
+    fn _stat_path_locked(path: Path) -> Result<StatInfo, FsError>:
+        """Stat path: look up inode by name in module store."""
+        val raw = path.raw
+        if raw == "/" or raw == "":
+            return Ok(StatInfo(is_dir: true, is_file: false, size: 0))
+        val idx = _find_inode_idx_locked(self.inst_id, raw)
+        if idx < 0:
+            return Err(FsError.NotFound)
+        val inode = _dbfs_inodes[idx]
+        val is_dir: bool = match inode.kind:
+            case Dir:  true
+            case File: false
+        Ok(StatInfo(is_dir: is_dir, is_file: not is_dir, size: inode.size))
+
+    fn _stat_locked(path: text) -> Result<StatInfo, FsError>:
+        """Stat path as text."""
+        self._stat_path_locked(Path(raw: path))
+
+    # --- open ---
+
+    fn _open_path_bounded_v1_locked(
+        path: Path, flags: OpenFlags,
+        max_visible_files: i64, max_live_file_handles: i64
+    ) -> Result<FileHandle, FsError>:
+        if max_visible_files < 0 or max_live_file_handles < 0:
+            return Err(FsError.InvalidArg)
+        # Preserve ordinary open errors before applying admission policy.
+        if (flags.bits & 512u32) != 0u32 and not flags.is_writable():
+            return Err(FsError.InvalidArg)
+        val existing = _find_inode_idx_locked(self.inst_id, path.raw)
+        if existing >= 0:
+            if (flags.bits & 64u32) != 0u32 and (flags.bits & 128u32) != 0u32:
+                return Err(FsError.AlreadyExists)
+        elif (flags.bits & 64u32) == 0u32:
+            return Err(FsError.NotFound)
+        var live_handles: i64 = 0
+        for descriptor in _dbfs_fds:
+            if descriptor.inst_id == self.inst_id and not descriptor.closed and not descriptor.is_dir:
+                live_handles = live_handles + 1
+        if live_handles >= max_live_file_handles:
+            return Err(FsError.TooLarge)
+        if existing < 0:
+            var visible_files: i64 = 0
+            for inode in _dbfs_inodes:
+                if inode.inst_id == self.inst_id and not inode.unlinked and inode.kind == DbFsKind.File:
+                    visible_files = visible_files + 1
+            if visible_files >= max_visible_files:
+                return Err(FsError.TooLarge)
+        # Counting and mutation share the same namespace transaction. Reject
+        # before creating an inode, allocating a descriptor, or truncating.
+        self._open_path_locked(path, flags)
+
+    fn _open_path_locked(path: Path, flags: OpenFlags) -> Result<FileHandle, FsError>:
+        """Open a file by path, creating it only when O_CREAT is present."""
+        val raw = path.raw
+        if (flags.bits & 512u32) != 0u32 and not flags.is_writable():
+            return Err(FsError.InvalidArg)
+        var inode_id: u64 = 0
+        val idx = _find_inode_idx_locked(self.inst_id, raw)
+        if idx >= 0:
+            if (flags.bits & 64u32) != 0u32 and (flags.bits & 128u32) != 0u32:
+                return Err(FsError.AlreadyExists)
+            inode_id = _dbfs_inodes[idx].id
+        else:
+            if (flags.bits & 64u32) == 0u32:
+                return Err(FsError.NotFound)
+            inode_id = _alloc_inode_id_locked(self.inst_id)
+            # content_generation MUST be 1, not the 0 default. A live namespace
+            # entry with generation 0 is rejected by _valid_entry_shape
+            # (device_commit_owner.spl), so omitting it here made the very next
+            # _dbfs_persist_namespace_locked fail with InvalidArg and NO FILE
+            # COULD EVER BE CREATED on a device-backed DBFS volume. This was the
+            # only DbFsInode construction missing the field -- both root-inode
+            # constructions (dbfs_driver.spl:367,418) already set 1u64.
+            _dbfs_push_inode_locked(DbFsInode(
+                inst_id:  self.inst_id,
+                id:       inode_id,
+                content_generation: 1u64,
+                kind:     DbFsKind.File,
+                name:     raw,
+                content:  "",
+                content_bytes: [],
+                parent:   1,
+                size:     0,
+                unlinked: false,
+            ))
+            val committed = self._commit_inode_bytes_to_device_locked(inode_id, [])
+            if committed.is_err():
+                _remove_inode_id_locked(self.inst_id, inode_id)
+                return Err(committed.unwrap_err())
+        val hid = _alloc_fd_id_locked(self.inst_id)
+        _dbfs_push_fd_locked(DbFsFd(
+            inst_id:    self.inst_id,
+            handle_id:  hid,
+            inode_id:   inode_id,
+            is_dir:     false,
+            closed:     false,
+        ))
+        val handle = FileHandle(id: hid)
+        if idx >= 0 and (flags.bits & 512u32) != 0u32:
+            val truncated = self._ftruncate_handle_locked(handle, 0)
+            if truncated.is_err():
+                val fd_idx = _find_fd_idx_locked(self.inst_id, hid)
+                if fd_idx >= 0:
+                    _dbfs_remove_fd_locked(fd_idx)
+                return Err(truncated.unwrap_err())
+        Ok(handle)
+
+    # --- opendir ---
+
+    fn _opendir_path_locked(path: Path) -> Result<DirHandle, FsError>:
+        """Open a directory by path."""
+        val hid = _alloc_fd_id_locked(self.inst_id)
+        _dbfs_push_fd_locked(DbFsFd(
+            inst_id:    self.inst_id,
+            handle_id:  hid,
+            inode_id:   1,
+            is_dir:     true,
+            closed:     false,
+        ))
+        Ok(DirHandle(id: hid))
+
+    # --- readdir ---
+
+    fn _readdir_handle_locked(handle: DirHandle) -> Result<[DirEntry], FsError>:
+        """Return directory entries for handle."""
+        var entries: [DirEntry] = []
+        for inode in _dbfs_inodes:
+            if inode.inst_id == self.inst_id and not inode.unlinked and inode.id != 1:
+                val is_dir_entry: bool = match inode.kind:
+                    case Dir:  true
+                    case File: false
+                entries.push(DirEntry(name: inode.name, inode: Inode(id: inode.id), is_dir: is_dir_entry, size: 0))
+        Ok(entries)
+
+    # --- read ---
+
+    fn _read_handle_locked(handle: FileHandle, length: i64) -> Result<text, FsError>:
+        """Read up to length bytes from open handle."""
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0:
+            return Err(FsError.NotFound)
+        if _dbfs_fds[fd_idx].closed:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Ok("")
+        if self.arena_base >= 0:
+            val device = self._read_inode_bytes_from_device_locked(_dbfs_inodes[inode_idx].id, length)
+            match device:
+                Ok(bytes):
+                    return Ok(dbfs_bytes_to_text(bytes, bytes.len() as i64))
+                Err(error):
+                    return Err(error)
+        val content = _dbfs_inodes[inode_idx].content
+        val cap: i64 = if length < content.len(): length else: content.len()
+        if cap <= 0:
+            return Ok("")
+        Ok(content[0:cap])
+
+    fn _read_bytes_handle_locked(handle: FileHandle, length: i64) -> Result<[u8], FsError>:
+        """Read bytes from open handle without routing binary data through text."""
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0:
+            return Err(FsError.NotFound)
+        if _dbfs_fds[fd_idx].closed:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Ok([])
+        if self.arena_base >= 0:
+            val device = self._read_inode_bytes_from_device_locked(_dbfs_inodes[inode_idx].id, length)
+            return device
+        val content = _dbfs_inodes[inode_idx].content_bytes
+        val cap: i64 = if length < content.len(): length else: content.len()
+        Ok(dbfs_slice_bytes(content, cap))
+
+    # --- pread ---
+
+    fn _pread_bytes_handle_locked(
+        handle: FileHandle, offset: i64, length: i64
+    ) -> Result<[u8], FsError>:
+        """Read up to `length` binary bytes at `offset` without text conversion.
+
+        Positioned reads follow ordinary EOF semantics: an offset at or beyond
+        EOF returns an empty buffer, and a range crossing EOF returns only the
+        available suffix.  Validate the addition before asking a device-backed
+        owner for its prefix so an overflowing request cannot wrap.  A closed
+        or never-allocated descriptor is StaleHandle, a directory InvalidArg.
+        """
+        if offset < 0 or length < 0 or offset > 0x7FFFFFFFFFFFFFFF - length:
+            return Err(FsError.InvalidArg)
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0 or _dbfs_fds[fd_idx].closed:
+            return Err(FsError.StaleHandle)
+        if _dbfs_fds[fd_idx].is_dir:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Err(FsError.StaleHandle)
+        if length == 0:
+            return Ok([])
+
+        val inode = _dbfs_inodes[inode_idx]
+        if self.arena_base < 0 and inode.content_bytes.len() as i64 != inode.size:
+            # Memory-backed DBFS materializes sparse holes, so its byte owner
+            # and advertised size must agree exactly.  Check the whole inode
+            # before the EOF fast path: otherwise a corrupt short payload can
+            # be hidden by reading at an offset in its missing suffix.
+            return Err(FsError.Corrupt)
+        if offset >= inode.size:
+            return Ok([])
+        val available = inode.size - offset
+        val count = if length < available: length else: available
+        if self.arena_base >= 0:
+            return self._pread_inode_bytes_from_device_locked(inode.id, offset, count)
+        val prefix = inode.content_bytes
+        var out: [u8] = []
+        var i: i64 = 0
+        while i < count:
+            out.push(prefix[(offset + i) as i32])
+            i = i + 1
+        Ok(out)
+
+    fn _pread_handle_locked(handle: FileHandle, offset: i64, length: i64) -> Result<text, FsError>:
+        """Read up to `length` characters at `offset` without changing position.
+
+        Match the byte-positioned path's short-read contract: EOF returns an
+        empty value and a request crossing EOF returns only the available
+        suffix.  Reject an overflowing range before deriving a device prefix.
+        """
+        if offset < 0 or length < 0 or offset > 0x7FFFFFFFFFFFFFFF - length:
+            return Err(FsError.InvalidArg)
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0:
+            return Err(FsError.NotFound)
+        if _dbfs_fds[fd_idx].closed:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Err(FsError.NotFound)
+        if length == 0:
+            return Ok("")
+        val inode = _dbfs_inodes[inode_idx]
+        if offset >= inode.size:
+            return Ok("")
+        val available = inode.size - offset
+        val count = if length < available: length else: available
+        if self.arena_base >= 0:
+            val device = self._read_inode_bytes_from_device_locked(inode.id, offset + count)
+            match device:
+                Ok(bytes):
+                    val full = dbfs_bytes_to_text(bytes, bytes.len() as i64)
+                    val requested_end = offset + count
+                    val device_end: i64 = if requested_end < full.len(): requested_end else: full.len()
+                    val device_start: i64 = if offset < device_end: offset else: device_end
+                    return Ok(full[device_start:device_end])
+                Err(error):
+                    return Err(error)
+        val content = inode.content
+        val end_pos: i64 = offset + count
+        val content_end: i64 = if end_pos < content.len(): end_pos else: content.len()
+        val content_start: i64 = if offset < content_end: offset else: content_end
+        Ok(content[content_start:content_end])
+
+    # --- write ---
+
+    fn _write_handle_locked(handle: FileHandle, content: text) -> Result<(), FsError>:
+        """Write content to open handle."""
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0:
+            return Err(FsError.NotFound)
+        if _dbfs_fds[fd_idx].closed:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Err(FsError.NotFound)
+        val old = _dbfs_inodes[inode_idx]
+        if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
+            return Err(FsError.TooLarge)
+        val new_inode = DbFsInode(
+            inst_id:  old.inst_id,
+            id:       old.id,
+            content_generation: old.content_generation + 1u64,  # write_handle: content changed
+            kind:     old.kind,
+            name:     old.name,
+            content:  content,
+            content_bytes: dbfs_text_to_bytes(content),
+            parent:   old.parent,
+            size:     content.len(),
+            unlinked: old.unlinked,
+        )
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
+        val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_text_to_bytes(content))
+        if committed.is_err():
+            _restore_inode_locked(old)
+            return Err(committed.unwrap_err())
+        Ok(())
+
+    fn _write_bytes_handle_locked(handle: FileHandle, content: [u8]) -> Result<(), FsError>:
+        """Write bytes to open handle without lossy text conversion on readback."""
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0:
+            return Err(FsError.NotFound)
+        if _dbfs_fds[fd_idx].closed:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Err(FsError.NotFound)
+        val old = _dbfs_inodes[inode_idx]
+        if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
+            return Err(FsError.TooLarge)
+        val new_inode = DbFsInode(
+            inst_id:  old.inst_id,
+            id:       old.id,
+            content_generation: old.content_generation + 1u64,  # write_bytes_handle: content changed
+            kind:     old.kind,
+            name:     old.name,
+            content:  dbfs_bytes_to_text(content, content.len() as i64),
+            content_bytes: dbfs_slice_bytes(content, content.len() as i64),
+            parent:   old.parent,
+            size:     content.len() as i64,
+            unlinked: old.unlinked,
+        )
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
+        val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_slice_bytes(content, content.len() as i64))
+        if committed.is_err():
+            _restore_inode_locked(old)
+            return Err(committed.unwrap_err())
+        Ok(())
+
+    fn _existing_content_bytes_locked(old: DbFsInode) -> Result<[u8], FsError>:
+        """Current bytes of `old` for a copy-on-write rebuild.
+
+        On a device-backed driver the arena blob is the owner of file bytes:
+        after a remount the namespace replay leaves `content_bytes` empty, so
+        rebuilding from the in-memory mirror would commit an image that drops
+        everything outside the patch.  Read the existing `old.size` bytes from
+        the device instead, exactly as reads do.  Hosted drivers own their
+        bytes in memory.
+        """
+        if self.arena_base < 0 or old.size <= 0:
+            return Ok(old.content_bytes)
+        self._pread_inode_bytes_from_device_locked(old.id, 0, old.size)
+
+    # --- pwrite ---
+
+    fn _pwrite_handle_locked(handle: FileHandle, patch: text, offset: i64) -> Result<(), FsError>:
+        """Write patch starting at offset (COW semantics)."""
+        if offset < 0:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Err(FsError.NotFound)
+        if patch.len() == 0:
+            return Ok(())
+        val old = _dbfs_inodes[inode_idx]
+        if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
+            return Err(FsError.TooLarge)
+        val existing = match self._existing_content_bytes_locked(old):
+            Ok(bytes): bytes
+            Err(error): return Err(error)
+        val old_content = if self.arena_base < 0: old.content else: dbfs_bytes_to_text(existing, existing.len() as i64)
+        val old_len = old_content.len()
+        var prefix = ""
+        if offset <= old_len:
+            prefix = old_content[0:offset]
+        else:
+            var pad_parts: [text] = [old_content]
+            var p: i64 = old_len
+            while p < offset:
+                pad_parts.push("\0")
+                p = p + 1
+            prefix = pad_parts.join("")
+        val tail_start = offset + patch.len()
+        val suffix = if tail_start < old_len: old_content[tail_start:old_len] else: ""
+        val new_content = prefix + patch + suffix
+        val new_size: i64 = if new_content.len() > old.size: new_content.len() else: old.size
+        val new_bytes = dbfs_text_to_bytes(new_content)
+        val new_inode = DbFsInode(
+            inst_id:  old.inst_id,
+            id:       old.id,
+            content_generation: old.content_generation + 1u64,  # pwrite_handle: content changed
+            kind:     old.kind,
+            name:     old.name,
+            content:  new_content,
+            content_bytes: new_bytes,
+            parent:   old.parent,
+            size:     new_size,
+            unlinked: old.unlinked,
+        )
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
+        if self.arena_base >= 0:
+            val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)
+            if committed.is_err():
+                _restore_inode_locked(old)
+                return Err(committed.unwrap_err())
+        Ok(())
+
+    fn _pwrite_bytes_handle_locked(
+        handle: FileHandle, offset: i64, patch: [u8]
+    ) -> Result<i64, FsError>:
+        """Positioned binary write (COW), byte-exact.
+
+        `_pwrite_handle_locked` above rebuilds the file through `text`, which
+        cannot round-trip arbitrary bytes.  NVFS layers its positioned I/O on
+        DBFS and needs the byte-exact form, so this is the binary twin of that
+        method and the write-side counterpart of `_pread_bytes_handle_locked`.
+        Returns the number of bytes written.
+        """
+        val length = patch.len() as i64
+        if offset < 0 or length < 0 or offset > 0x7FFFFFFFFFFFFFFF - length:
+            return Err(FsError.InvalidArg)
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0 or _dbfs_fds[fd_idx].closed:
+            return Err(FsError.StaleHandle)
+        if _dbfs_fds[fd_idx].is_dir:
+            return Err(FsError.InvalidArg)
+        var inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Err(FsError.StaleHandle)
+        if length == 0:
+            return Ok(0)
+        val old = _dbfs_inodes[inode_idx]
+        if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
+            return Err(FsError.TooLarge)
+        if self.arena_base < 0 and offset == old.size and old.content_bytes.len() as i64 == old.size:
+            # Hosted append at EOF: extend the byte array and text mirror in
+            # O(patch.len()) instead of rebuilding the entire file per write.
+            val image_size: i64 = old.size + length
+            if DBFS_HOSTED_POSITIONED_MAX_BYTES >= 0 and image_size > DBFS_HOSTED_POSITIONED_MAX_BYTES:
+                return Err(FsError.TooLarge)
+            var merged = old.content_bytes
+            var j: i64 = 0
+            while j < length:
+                merged.push(patch[j as i32])
+                j = j + 1
+            val new_text = if old.content.len() < old.size:
+                old.content
+            else:
+                old.content + dbfs_bytes_to_text(patch, length)
+            val grown = DbFsInode(
+                inst_id:  old.inst_id,
+                id:       old.id,
+                content_generation: old.content_generation + 1u64,
+                kind:     old.kind,
+                name:     old.name,
+                content:  new_text,
+                content_bytes: merged,
+                parent:   old.parent,
+                size:     image_size,
+                unlinked: old.unlinked,
+            )
+            _dbfs_remove_inode_locked(inode_idx)
+            _dbfs_push_inode_locked(grown)
+            return Ok(length)
+        if self.arena_base >= 0 and offset == old.size:
+            # Append at EOF: extend the tail blob in place instead of rewriting
+            # the whole image.  The device owns the bytes (reads never use the
+            # in-memory mirror), so the inode carries metadata only.
+            val grown = DbFsInode(
+                inst_id:  old.inst_id,
+                id:       old.id,
+                content_generation: old.content_generation + 1u64,
+                kind:     old.kind,
+                name:     old.name,
+                content:  "",
+                content_bytes: [],
+                parent:   old.parent,
+                size:     old.size + length,
+                unlinked: old.unlinked,
+            )
+            _dbfs_remove_inode_locked(inode_idx)
+            _dbfs_push_inode_locked(grown)
+            val extended = self._extend_inode_bytes_on_device_locked(old.id, patch)
+            if extended.is_ok() and extended.unwrap():
+                return Ok(length)
+            _restore_inode_locked(old)
+            if extended.is_err():
+                return Err(extended.unwrap_err())
+            # The restore re-pushed `old` at the end of the inode table, so the
+            # index captured above no longer names it; find it again before the
+            # rebuild path removes it by index.
+            inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+            if inode_idx < 0:
+                return Err(FsError.StaleHandle)
+        # Reject an image the owner can never hold BEFORE materializing it: the
+        # copy-on-write loop below pushes one byte per offset, so an offset of
+        # 1 TiB would otherwise spin effectively forever.  Device-backed files
+        # are bounded by the room REMAINING after the arena's sector-aligned
+        # append end (anything larger is rejected as TooLarge by the device
+        # append anyway); hosted files by DBFS_HOSTED_POSITIONED_MAX_BYTES.  A
+        # negative room means the owner is unregistered or the arena is
+        # malformed; leave that to the device append so its
+        # Unsupported/Corrupt verdict is unchanged.
+        val patch_end = offset + length
+        val image_size: i64 = if patch_end > old.size: patch_end else: old.size
+        val image_cap: i64 = if self.arena_base < 0:
+            DBFS_HOSTED_POSITIONED_MAX_BYTES
+        else:
+            dbfs_device_append_room_locked(self.inst_id, self.arena_block_count)
+        if image_cap >= 0 and image_size > image_cap:
+            return Err(FsError.TooLarge)
+        val old_bytes = match self._existing_content_bytes_locked(old):
+            Ok(bytes): bytes
+            Err(error): return Err(error)
+        val old_len = old_bytes.len() as i64
+        var new_bytes: [u8] = []
+        var i: i64 = 0
+        while i < offset:
+            if i < old_len:
+                new_bytes.push(old_bytes[i as i32])
+            else:
+                new_bytes.push(0 as u8)
+            i = i + 1
+        var j: i64 = 0
+        while j < length:
+            new_bytes.push(patch[j as i32])
+            j = j + 1
+        var k: i64 = offset + length
+        while k < old_len:
+            new_bytes.push(old_bytes[k as i32])
+            k = k + 1
+        val new_len = new_bytes.len() as i64
+        val new_size: i64 = if new_len > old.size: new_len else: old.size
+        val new_inode = DbFsInode(
+            inst_id:  old.inst_id,
+            id:       old.id,
+            content_generation: old.content_generation + 1u64,
+            kind:     old.kind,
+            name:     old.name,
+            content:  dbfs_bytes_to_text(new_bytes, new_len),
+            content_bytes: new_bytes,
+            parent:   old.parent,
+            size:     new_size,
+            unlinked: old.unlinked,
+        )
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
+        if self.arena_base >= 0:
+            val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)
+            if committed.is_err():
+                _restore_inode_locked(old)
+                return Err(committed.unwrap_err())
+        Ok(length)
+
+    # --- close ---
+
+    fn _close_handle_locked(handle: FileHandle) -> Result<(), FsError>:
+        """Mark file descriptor closed."""
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0:
+            return Err(FsError.NotFound)
+        val old_fd = _dbfs_fds[fd_idx]
+        val new_fd = DbFsFd(
+            inst_id:    old_fd.inst_id,
+            handle_id:  old_fd.handle_id,
+            inode_id:   old_fd.inode_id,
+            is_dir:     old_fd.is_dir,
+            closed:     true,
+        )
+        _dbfs_remove_fd_locked(fd_idx)
+        _dbfs_push_fd_locked(new_fd)
+        Ok(())
+
+    fn _close_dir_handle_locked(handle: DirHandle) -> Result<(), FsError>:
+        """Close an exact directory descriptor so device teardown can progress."""
+        val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
+        if fd_idx < 0 or not _dbfs_fds[fd_idx].is_dir or _dbfs_fds[fd_idx].closed:
+            return Err(FsError.StaleHandle)
+        _dbfs_close_dir_fd_locked(fd_idx)
+        Ok(())
+
+    # --- unlink ---
+
+    fn _unlink_path_locked(path: text) -> Result<(), FsError>:
+        """Mark inode unlinked. Open handles still readable until closed."""
+        val idx = _find_inode_idx_locked(self.inst_id, path)
+        if idx < 0:
+            return Err(FsError.NotFound)
+        val old = _dbfs_inodes[idx]
+        val new_inode = DbFsInode(
+            inst_id:  old.inst_id,
+            id:       old.id,
+            content_generation: old.content_generation,  # unlink: metadata only
+            kind:     old.kind,
+            name:     old.name,
+            content:  old.content,
+            content_bytes: old.content_bytes,
+            parent:   old.parent,
+            size:     old.size,
+            unlinked: true,
+        )
+        _dbfs_remove_inode_locked(idx)
+        _dbfs_push_inode_locked(new_inode)
+        val persisted = _dbfs_persist_namespace_locked(self.inst_id, self.arena_base, self.arena_block_count)
+        if persisted.is_err():
+            _restore_inode_locked(old)
+            return Err(persisted.unwrap_err())
+        Ok(())
+
+    # --- rename ---
+
+    fn _rename_path_locked(old_path: text, new_path: text) -> Result<(), FsError>:
+        """Rename: atomically replace new_path with old_path's inode."""
+        if old_path == new_path:
+            return Ok(())
+        val original_src_idx = _find_inode_idx_locked(self.inst_id, old_path)
+        if original_src_idx < 0:
+            return Err(FsError.NotFound)
+        val old = _dbfs_inodes[original_src_idx]
+        var replaced: Option<DbFsInode> = None
+        val target_idx = _find_inode_idx_locked(self.inst_id, new_path)
+        if target_idx >= 0:
+            replaced = Some(_dbfs_inodes[target_idx])
+            _dbfs_remove_inode_locked(target_idx)
+        val src_idx = _find_inode_idx_locked(self.inst_id, old_path)
+        if src_idx < 0:
+            match replaced:
+                Some(target): _dbfs_push_inode_locked(target)
+                None: ()
+            return Err(FsError.NotFound)
+        val new_inode = DbFsInode(
+            inst_id:  old.inst_id,
+            id:       old.id,
+            content_generation: old.content_generation,  # rename: metadata only
+            kind:     old.kind,
+            name:     new_path,
+            content:  old.content,
+            content_bytes: old.content_bytes,
+            parent:   old.parent,
+            size:     old.size,
+            unlinked: false,
+        )
+        _dbfs_remove_inode_locked(src_idx)
+        _dbfs_push_inode_locked(new_inode)
+        val persisted = _dbfs_persist_namespace_locked(self.inst_id, self.arena_base, self.arena_block_count)
+        if persisted.is_err():
+            _restore_inode_locked(old)
+            match replaced:
+                Some(target): _dbfs_push_inode_locked(target)
+                None: ()
+            return Err(persisted.unwrap_err())
+        Ok(())
+
+    # --- ftruncate ---
+
+    fn _ftruncate_handle_locked(handle: FileHandle, new_size: i64) -> Result<(), FsError>:
+        """Truncate or extend file to new_size."""
+        if new_size < 0:
+            return Err(FsError.InvalidArg)
+        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        if inode_idx < 0:
+            return Err(FsError.NotFound)
+        val old = _dbfs_inodes[inode_idx]
+        if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
+            return Err(FsError.TooLarge)
+        val existing = match self._existing_content_bytes_locked(old):
+            Ok(bytes): bytes
+            Err(error): return Err(error)
+        val old_content = if self.arena_base < 0: old.content else: dbfs_bytes_to_text(existing, existing.len() as i64)
+        var new_content: text = ""
+        if new_size <= old_content.len():
+            new_content = old_content[0:new_size]
+        else:
+            var pad_parts: [text] = [old_content]
+            var i: i64 = old_content.len()
+            while i < new_size:
+                pad_parts.push("\0")
+                i = i + 1
+            new_content = pad_parts.join("")
+        val new_bytes = dbfs_text_to_bytes(new_content)
+        val new_inode = DbFsInode(
+            inst_id:  old.inst_id,
+            id:       old.id,
+            content_generation: old.content_generation + 1u64,  # ftruncate: content changed
+            kind:     old.kind,
+            name:     old.name,
+            content:  new_content,
+            content_bytes: new_bytes,
+            parent:   old.parent,
+            size:     new_size,
+            unlinked: old.unlinked,
+        )
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
+        if self.arena_base >= 0:
+            val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)
+            if committed.is_err():
+                _restore_inode_locked(old)
+                return Err(committed.unwrap_err())
+        Ok(())
+
+    # --- mkdir ---
+
+    fn _mkdir_path_locked(path: text, mode: u32) -> Result<(), FsError>:
+        """Create a directory at path."""
+        if _find_inode_idx_locked(self.inst_id, path) >= 0:
+            return Err(FsError.AlreadyExists)
+        val iid = _alloc_inode_id_locked(self.inst_id)
+        _dbfs_push_inode_locked(DbFsInode(
+            inst_id:  self.inst_id,
+            id:       iid,
+            content_generation: 1u64,  # mkdir: new inode, first generation
+            kind:     DbFsKind.Dir,
+            name:     path,
+            content:  "",
+            content_bytes: [],
+            parent:   1,
+            size:     0,
+            unlinked: false,
+        ))
+        val persisted = _dbfs_persist_namespace_locked(self.inst_id, self.arena_base, self.arena_block_count)
+        if persisted.is_err():
+            _remove_inode_id_locked(self.inst_id, iid)
+            return Err(persisted.unwrap_err())
+        Ok(())
+
+    fn _mkdir_locked(path: text, mode: u32) -> Result<(), FsError>:
+        """Alias for mkdir_path (direct driver API)."""
+        self._mkdir_path_locked(path, mode)
+
+    # --- canonical namespace/device transaction boundary ---
+
+    fn stat_path(path: Path) -> Result<StatInfo, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._stat_path_locked(path))
+
+    fn stat(path: text) -> Result<StatInfo, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._stat_locked(path))
+
+    fn file_stat_path(path: Path) -> Result<FileStat, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._file_stat_path_locked(path))
+
+    fn file_generation_v1(handle: FileHandle) -> Result<u64, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._file_generation_v1_locked(handle))
+
+    fn execute_observation_v1(
+        handle: FileHandle
+    ) -> Result<ExecuteFileObservationV1, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._execute_observation_v1_locked(handle))
+
+    fn open_path(path: Path, flags: OpenFlags) -> Result<FileHandle, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._open_path_locked(path, flags))
+
+    fn open_path_bounded_v1(
+        path: Path, flags: OpenFlags,
+        max_visible_files: i64, max_live_file_handles: i64
+    ) -> Result<FileHandle, FsError>:
+        """Admit one open against this instance's actual namespace and handles.
+
+        Existing files remain openable at the visible-file limit. Closed and
+        directory descriptors do not consume file-handle admission. Ordinary
+        DBFS callers retain open_path's existing policy.
+        """
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._open_path_bounded_v1_locked(
+            path, flags, max_visible_files, max_live_file_handles))
+
+    fn opendir_path(path: Path) -> Result<DirHandle, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._opendir_path_locked(path))
+
+    fn readdir_handle(handle: DirHandle) -> Result<[DirEntry], FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._readdir_handle_locked(handle))
+
+    fn read_handle(handle: FileHandle, length: i64) -> Result<text, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._read_handle_locked(handle, length))
+
+    fn read_bytes_handle(handle: FileHandle, length: i64) -> Result<[u8], FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._read_bytes_handle_locked(handle, length))
+
+    fn pread_handle(handle: FileHandle, offset: i64, length: i64) -> Result<text, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._pread_handle_locked(handle, offset, length))
+
+    fn pread_bytes_handle(
+        handle: FileHandle, offset: i64, length: i64
+    ) -> Result<[u8], FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._pread_bytes_handle_locked(handle, offset, length))
+
+    fn pread_bounded_bytes_handle(
+        handle: FileHandle, offset: i64, length: i64
+    ) -> Result<[u8], FsError>:
+        """Return an owned positioned chunk of at most 64 KiB.
+
+        Arrays are value/CoW in the current shared driver surface, so this API
+        intentionally returns ownership instead of claiming caller-visible
+        mutation.  The device-backed path reads at the requested file offset
+        and never allocates or reads the skipped prefix.
+        """
+        if length < 0 or length > DBFS_MAX_BOUNDED_PREAD_BYTES:
+            return Err(FsError.InvalidArg)
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._pread_bytes_handle_locked(handle, offset, length))
+
+    fn write_handle(handle: FileHandle, content: text) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._write_handle_locked(handle, content))
+
+    fn write_bytes_handle(handle: FileHandle, content: [u8]) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._write_bytes_handle_locked(handle, content))
+
+    fn pwrite_handle(handle: FileHandle, patch: text, offset: i64) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._pwrite_handle_locked(handle, patch, offset))
+
+    fn pwrite_bytes_handle(
+        handle: FileHandle, offset: i64, patch: [u8]
+    ) -> Result<i64, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._pwrite_bytes_handle_locked(handle, offset, patch))
+
+    fn close_handle(handle: FileHandle) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._close_handle_locked(handle))
+
+    fn close_dir_handle(handle: DirHandle) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._close_dir_handle_locked(handle))
+
+    fn unlink_path(path: text) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._unlink_path_locked(path))
+
+    fn rename_path(old_path: text, new_path: text) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._rename_path_locked(old_path, new_path))
+
+    fn ftruncate_handle(handle: FileHandle, new_size: i64) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._ftruncate_handle_locked(handle, new_size))
+
+    fn mkdir_path(path: text, mode: u32) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._mkdir_path_locked(path, mode))
+
+    fn mkdir(path: text, mode: u32) -> Result<(), FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._mkdir_locked(path, mode))

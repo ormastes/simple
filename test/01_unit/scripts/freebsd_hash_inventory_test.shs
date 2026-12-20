@@ -1,0 +1,72 @@
+#!/bin/sh
+# Source only the host inventory helpers. Never start QEMU or bootstrap.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+sed -n '/^hash_stdin() {$/,/^)/p' scripts/check/check-freebsd-bootstrap-qemu.shs >"$tmp/helpers"
+. "$tmp/helpers"
+ROOT_DIR="$tmp/repo root"
+tree="$ROOT_DIR/src"
+export TMPDIR="$tmp/scratch"
+mkdir -p "$tree/sub dir" "$TMPDIR" "$tmp/bin"
+export REAL_FIND="$(command -v find)" REAL_SORT="$(command -v sort)"
+cat >"$tmp/bin/find" <<'SH'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit $?
+if [ "$FAULT" = traversal ]; then exit 9; fi
+SH
+cat >"$tmp/bin/sort" <<'SH'
+#!/bin/sh
+"$REAL_SORT" "$@" || exit $?
+if [ "$FAULT" = sorting ]; then exit 9; fi
+SH
+# Emit a plausible digest even on failure, including on the final hash.
+cat >"$tmp/bin/sha256sum" <<'SH'
+#!/bin/sh
+data=$(cat)
+case "$FAULT:$data" in
+    malformed:beta) echo short; exit 0 ;;
+    file:beta|manifest:*'  src/a.spl'*) printf '%064d  -\n' 1; exit 7 ;;
+esac
+printf '%s\n' "$data" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+SH
+chmod +x "$tmp/bin/"*
+PATH="$tmp/bin:$PATH"
+checks=0
+check() {
+    FAULT=$1
+    export FAULT
+    rc=0
+    hash_tree "$tree" >"$tmp/digest" 2>"$tmp/status" || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -Fq "$3" "$tmp/status"; then
+        echo "unexpected $FAULT result (rc=$rc)" >&2
+        cat "$tmp/status" >&2
+        exit 1
+    fi
+    if [ "$rc" -ne 0 ]; then [ ! -s "$tmp/digest" ]; fi
+    [ -z "$(ls -A "$TMPDIR")" ]
+    checks=$((checks+1))
+}
+check empty 2 'empty inventory'
+echo beta >"$tree/sub dir/b file.spl"
+echo alpha >"$tree/a.spl"
+check clean 0 'OK: hashed 2 files'
+python3 - "$tmp/digest" <<'PY'
+import hashlib, pathlib, sys
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+expected = sha((sha(b'alpha\n') + '  src/a.spl\n' + sha(b'beta\n') + '  src/sub dir/b file.spl\n').encode())
+assert pathlib.Path(sys.argv[1]).read_text() == expected + '\n'
+PY
+check traversal 2 'incomplete file inventory'
+check sorting 2 'cannot sort paths'
+check file 2 'cannot hash'
+check malformed 2 'cannot hash'
+check manifest 2 'cannot hash manifest'
+touch "$tree/new
+line"
+check newline 2 'incomplete file inventory'
+rm -r "$tree"
+check missing 2 'incomplete file inventory'
+echo "PASS $checks FreeBSD provenance inventory controls"

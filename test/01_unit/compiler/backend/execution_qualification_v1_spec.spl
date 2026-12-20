@@ -1,0 +1,137 @@
+# @req REQ-06 REQ-07
+# Structural contract tests only; fixture receipts are synthetic observations,
+# never evidence that any listed target executed machine code.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.mir_target_context.{mir_target_context_from_explicit}
+use compiler.common.backend_plugin.model.{
+    BackendPluginDescriptorV1, BackendRole, BackendCapability,
+    backend_plugin_vtable_v1_all_operations,
+    backend_capability_attestation_confirmed_baseline_v2,
+    backend_capability_attestation_unknown_v2}
+use compiler.common.execution_qualification_v1.{
+    ExecutionQualificationEvidenceV1, ExecutionQualificationRowV1,
+    execution_qualification_row_diagnostic_v1, execution_qualification_inventory_diagnostic_v1,
+    execution_qualification_artifact_chain_diagnostic_v1}
+
+fn qualification_test_digest_v1() -> text:
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn qualification_test_image_digest_v1() -> text:
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
+fn qualification_test_provider_v1() -> BackendPluginDescriptorV1:
+    BackendPluginDescriptorV1(1, 9, "test-only", "1", "fixture-build", "fixture-mir",
+        [BackendRole.InterpreterJit], ["x86_64-unknown-linux-gnu"],
+        [BackendCapability.JitExecute, BackendCapability.ObjectEmit],
+        backend_plugin_vtable_v1_all_operations(),
+        backend_capability_attestation_confirmed_baseline_v2(
+            ["x86_64-unknown-linux-gnu"], ["generic"]))
+
+fn qualification_test_item_v1(stage: text, provenance: text) -> ExecutionQualificationEvidenceV1:
+    val execution = stage == "abi_execution" or stage == "fast" or stage == "optimized" or stage == "osr" or stage == "performance"
+    ExecutionQualificationEvidenceV1(stage, "passed", provenance,
+        if stage == "emitted": qualification_test_digest_v1() else: qualification_test_image_digest_v1(),
+        if stage == "linked": qualification_test_digest_v1() else: "", "fixture-only/" + stage,
+        if execution: qualification_test_digest_v1() else: "",
+        if execution and provenance != "emulated": 1 else: 0,
+        if stage == "performance": "fixture-comparator" else: "")
+
+fn qualification_test_row_v1(items: [ExecutionQualificationEvidenceV1]) -> ExecutionQualificationRowV1:
+    val target = mir_target_context_from_explicit("x86_64-unknown-linux-gnu", "llvm", 1).unwrap()
+    ExecutionQualificationRowV1(target, "x86_64-unknown-linux-gnu", "elf", "little", 64,
+        "test-only", "1", "fixture-build", "fixture-mir",
+        "0123456789abcdef0123456789abcdef01234567", "test-only",
+        "scalar fixture only", "fixture-runtime", "generic", [], items)
+
+fn qualification_test_chain_v1(provenance: text) -> [ExecutionQualificationEvidenceV1]:
+    [qualification_test_item_v1("emitted", "object"),
+        qualification_test_item_v1("linked", "link"),
+        qualification_test_item_v1("abi_execution", provenance)]
+
+describe "execution qualification observation consistency":
+    it "keeps a declaration independent of execution and accepts no-evidence inventory":
+        val provider = qualification_test_provider_v1()
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1([]), provider)).to_equal("")
+        val declaration = ExecutionQualificationEvidenceV1("declared", "passed", "declaration", "", "", "fixture-only/descriptor", "", 0, "")
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1([declaration]), provider)).to_equal("")
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1([
+            ExecutionQualificationEvidenceV1(..declaration, native_entries: 1)]), provider)).to_equal("qualification_declaration_is_not_execution")
+
+    it "binds a distinct emitted object to its linked and executed image":
+        val provider = qualification_test_provider_v1()
+        val abi = qualification_test_item_v1("abi_execution", "native")
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1([abi]), provider)).to_equal("qualification_link_evidence_missing")
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1([
+            qualification_test_item_v1("linked", "link"), abi]), provider)).to_equal("qualification_emission_evidence_missing")
+        val chain = qualification_test_chain_v1("native")
+        expect(chain[0].artifact_sha256 == chain[1].artifact_sha256).to_equal(false)
+        expect(execution_qualification_artifact_chain_diagnostic_v1(chain)).to_equal("")
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1(chain), provider)).to_equal("qualification_layout_validation_unavailable")
+        val substituted_link = ExecutionQualificationEvidenceV1(..chain[1],
+            input_artifact_sha256: "0000000000000000000000000000000000000000000000000000000000000000")
+        expect(execution_qualification_artifact_chain_diagnostic_v1([
+            chain[0], substituted_link, abi])).to_equal("qualification_emission_evidence_missing")
+        val other = ExecutionQualificationEvidenceV1(..abi,
+            artifact_sha256: "0000000000000000000000000000000000000000000000000000000000000000")
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1([
+            chain[0], chain[1], other]), provider)).to_equal("qualification_link_evidence_missing")
+
+    it "never upgrades emulated ABI execution to native Fast execution":
+        val provider = qualification_test_provider_v1()
+        var chain = qualification_test_chain_v1("emulated")
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1(chain), provider)).to_equal("qualification_layout_validation_unavailable")
+        chain.push(qualification_test_item_v1("fast", "native"))
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1(chain), provider)).to_equal("qualification_abi_evidence_missing")
+        val emulated = ExecutionQualificationEvidenceV1(..chain[2], native_entries: 1)
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1([
+            chain[0], chain[1], emulated]), provider)).to_equal("qualification_emulation_is_not_native")
+
+    it "rejects unknown attestations, build mismatch and unattested CPU features":
+        val provider = qualification_test_provider_v1()
+        val row = qualification_test_row_v1(qualification_test_chain_v1("native"))
+        val unknown = BackendPluginDescriptorV1(..provider, attestation: backend_capability_attestation_unknown_v2())
+        expect(execution_qualification_row_diagnostic_v1(row, unknown)).to_equal("qualification_target_not_attested")
+        expect(execution_qualification_row_diagnostic_v1(ExecutionQualificationRowV1(..row,
+            provider_build_id: "different"), provider)).to_equal("qualification_provider_identity_mismatch")
+        expect(execution_qualification_row_diagnostic_v1(ExecutionQualificationRowV1(..row,
+            required_features: ["avx2"]), provider)).to_equal("qualification_feature_not_attested")
+        expect(execution_qualification_row_diagnostic_v1(ExecutionQualificationRowV1(..row,
+            cpu: "different"), provider)).to_equal("qualification_cpu_not_attested")
+
+    it "requires ABI evidence before optimized code and optimized evidence before OSR":
+        val provider = qualification_test_provider_v1()
+        val chain = qualification_test_chain_v1("remote_native")
+        val optimized = qualification_test_item_v1("optimized", "remote_native")
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1([
+            chain[0], chain[1], optimized]), provider)).to_equal("qualification_abi_evidence_missing")
+        var osr_chain = chain
+        osr_chain.push(qualification_test_item_v1("osr", "remote_native"))
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1(osr_chain), provider)).to_equal("qualification_optimized_evidence_missing")
+        osr_chain.push(optimized)
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1(osr_chain), provider)).to_equal("qualification_layout_validation_unavailable")
+
+    it "requires comparison identity and refuses unvalidated target layout labels":
+        val provider = qualification_test_provider_v1()
+        var chain = qualification_test_chain_v1("native")
+        val performance = qualification_test_item_v1("performance", "native")
+        chain.push(ExecutionQualificationEvidenceV1(..performance, comparator: ""))
+        expect(execution_qualification_row_diagnostic_v1(qualification_test_row_v1(chain), provider)).to_equal("qualification_comparator_missing")
+        val row = qualification_test_row_v1([])
+        expect(execution_qualification_row_diagnostic_v1(ExecutionQualificationRowV1(..row,
+            address_width: 16), provider)).to_equal("qualification_address_width_invalid")
+        expect(execution_qualification_row_diagnostic_v1(ExecutionQualificationRowV1(..row,
+            endian: "host"), provider)).to_equal("qualification_data_layout_missing")
+        val observed = qualification_test_row_v1(qualification_test_chain_v1("native"))
+        expect(execution_qualification_row_diagnostic_v1(ExecutionQualificationRowV1(..observed,
+            address_width: 32, endian: "big", object_format: "pe"), provider)).to_equal("qualification_layout_validation_unavailable")
+
+    it "parses the retained SDN inventory and rejects forged support and receipt claims":
+        val source = file_read("config/compiler/jit_loader_qualification_matrix_v1.sdn")
+        expect(source.byte_len() > 0).to_equal(true)
+        expect(execution_qualification_inventory_diagnostic_v1(source)).to_equal("")
+        val forged_state = source.replace("state: unknown", "state: passed")
+        expect(execution_qualification_inventory_diagnostic_v1(forged_state)).to_equal("qualification_inventory_scope_claim_invalid")
+        val forged_receipt = source.replace("admitted_execution_receipts: []", "admitted_execution_receipts: [forged]")
+        expect(execution_qualification_inventory_diagnostic_v1(forged_receipt)).to_equal("qualification_inventory_cannot_admit_receipts")
+        expect(execution_qualification_inventory_diagnostic_v1("schema: wrong")).to_equal("qualification_inventory_schema_invalid")

@@ -1,0 +1,233 @@
+"""
+## Purpose and audience
+
+Qualification spec for Lane 7 (`PERF-Q5B-WEB-SEED`): verifies the pure-Simple
+DOM bridge attribute/stack optimizations, the WASM superinstruction/linear-memory
+fill optimizations, and the Rust seed `mir_inline` / `function_exec` writeback
+short-circuit contracts alongside functional parity and scaling checks.
+
+## Operator workflow
+
+1. Run `SIMPLE_LIB=src bin/simple test test/05_perf/qualification/web_wasm_and_seed_perf_spec.spl --mode=interpreter`.
+2. Verify all source contract, correctness, and scaling assertions pass with zero stubs.
+"""
+
+# Feature: Web/WASM and Rust Seed Performance Qualification (PERF-Q5B-WEB-SEED)
+# Category: Perf
+# Status: Active
+"""
+# Web/WASM and Rust Seed Performance Qualification (PERF-Q5B-WEB-SEED)
+
+**Requirements:** N/A
+**Plan:** N/A
+**Design:** N/A
+**Research:** N/A
+
+## Overview
+
+Covers Lane 7 (`PERF-Q5B-WEB-SEED`) optimizations across four runtime and
+compiler bottlenecks while preserving exact language and specification semantics:
+
+1. `src/app/ui.browser/dom_bridge.spl`: removes dead `DomNode` allocations,
+   replaces O(N) closing-tag stack slicing with `.pop()`, and scans attributes
+   using byte offsets (`byte_at`, `byte_len`, `substring`).
+2. `src/lib/nogc_sync_mut/js/wasm/wasm_exec.spl`: removes duplicate
+   `steps > max_steps` checks inside superinstructions and optimizes linear
+   memory `grow_memory` / `memory.fill` (`0x10B`) / `mem_words` updates with
+   bulk repeat and `fill_span`.
+3. `src/compiler_rust/compiler/src/codegen/mir_inline.rs`: moves `MirFunction`
+   by value into `inline_outlined_lambda_calls`'s pool without cloning the
+   whole module's MIR.
+4. `src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs`:
+   short-circuits `park_written_back_arguments` and `write_back_mutable_arguments`
+   via `func_has_writeback_candidates` on scalar-only non-mut calls.
+
+## Examples
+
+- `DomBridge.html_to_dom` parses quoted, single-quoted, unquoted, UTF-8, and
+  boolean attributes and scales linearly from N=100 to N=200 elements.
+- `wasm_invoke` executes `memory.fill` across partial/full 8-byte words and
+  `memory.grow` while keeping `mem_words` coherent and preserving step budgets.
+- `q5b_scalar_sum`, `q5b_mut_bump`, `q5b_mut_arr`, and `q5b_push_box` verify
+  scalar loop throughput alongside `mut` and shared-container writeback.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read, time_now_unix_micros}
+use app.ui.browser.dom_bridge.{DomBridge}
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
+use std.nogc_sync_mut.js.wasm.wasm_exec.{wasm_instance_new, wasm_instance_initialize, wasm_invoke, WASM_STATUS_OK, WASM_STATUS_TRAP}
+
+val Q5B_M1_SUPERINST_HEX = "0061736d01000000010c0260027f7f017f60017f017f030d0c00000100000100000001000007b2010c0b6164645f7375625f6d756c00000a6c7365745f636861696e00010b636f6e73745f636861696e00020c636d70325f62725f766f696400030b636d70325f62725f76616c000410636d705f636f6e73745f62725f76616c00050e6e6f5f63726f73735f626c6f636b0006086c6f6f705f73756d00070d696d756c5f6c7365745f73756200080e636f6e73745f6164645f6f6e6c7900090a636d705f6c74755f6272000a0b7465655f6e6f5f66757365000b0ac9010c0d00200020016a200020016b6c0b1200200020016a2100200020016c210020000b0e002000410a6a21002000417d6b0b1200024020002001480d0041e3000f0b412a0b1200027f41cd00200020014e0d001a410b0b0b1100027f413720004105460d001a41160b0b0a002000027f20010b6a0b1e01017f0340200220006a2102200141016b210120014100470d000b20020b1100200020016c200020016b210020006a0b0700200041116a0b1100027f412120002001490d001a412c0b0b09002000200122006a0b"
+val Q5B_M2_MEMORY_HEX = "0061736d01000000012f0960027f7f0060017f017f60027f7e0060017f017e60027f7d0060017f017d60027f7c0060017f017c60037f7f7f00030f0e00010203040506070008010100080504010101040790010e0773746f726533320000066c6f6164333200010773746f726536340002066c6f6164363400030873746f72656633320004076c6f616466333200050873746f72656636340006076c6f616466363400070673746f7265380008076d656d66696c6c0009076d656d67726f77000a0b6c6f616433325f6f666638000b0773746f72653136000c076d656d636f7079000d0a85010e0900200020013602000b070020002802000b0900200020013703000b070020002903000b0900200020013802000b070020002a02000b0900200020013903000b070020002b03000b0900200020013a00000b0b00200020012002fc0b000b0600200040000b070020002802080b0900200020013b01000b0c00200020012002fc0a00000b"
+
+struct Q5bCounterBox:
+    items: [i64]
+    count: i64
+
+fn q5b_scalar_sum(a: i64, b: i64) -> i64:
+    a + b
+
+fn q5b_mut_bump(x: mut i64) -> i64:
+    x = x + 10
+    x
+
+fn q5b_mut_arr(mut xs: [i64]):
+    xs = [10, 20]
+
+fn q5b_push_box(box: Q5bCounterBox, v: i64):
+    box.items.push(v)
+
+fn q5b_build_html(count: i64) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < count:
+        parts.push("<div id=\"n{i}\" class=\"row active\" data-kind='card' disabled>Item {i}</div>")
+        i = i + 1
+    parts.join("")
+
+describe "PERF-Q5B-WEB-SEED: Pure-Simple DOM Bridge":
+
+    it "removes dead nodes array, O(N) stack slice, and per-char attribute slices":
+        step("Read dom_bridge.spl source and verify optimization contracts")
+        val src = file_read("src/app/ui.browser/dom_bridge.spl")
+        expect(src.contains("var nodes: [DomNode]")).to_be(false)
+        expect(src.contains("stack = stack[0:stack.len() - 1]")).to_be(false)
+        expect(src.contains("stack.pop()")).to_be(true)
+        expect(src.contains("tag_content.byte_at(")).to_be(true)
+        expect(src.contains("attr_text[i:i + 1]")).to_be(false)
+
+    it "parses quoted, single-quoted, unquoted, UTF-8, and boolean attributes accurately":
+        step("Convert multi-attribute HTML with nested and void elements")
+        val html = "<section id=\"main\" data-info='a b' role=banner title=\"café\" hidden><br><span class=\"leaf\">Hello</span></section>"
+        var bridge = DomBridge.new()
+        val dom = bridge.html_to_dom(html, ".leaf { color: blue; }")
+        expect(dom.elements.len()).to_equal(3)
+        expect(dom.elements[0].tag_name).to_equal("section")
+        expect(dom.elements[0].get_attr("id")).to_equal("main")
+        expect(dom.elements[0].get_attr("data-info")).to_equal("a b")
+        expect(dom.elements[0].get_attr("role")).to_equal("banner")
+        expect(dom.elements[0].get_attr("title")).to_equal("café")
+        expect(dom.elements[0].get_attr("hidden")).to_equal("")
+        expect(dom.elements[1].tag_name).to_equal("br")
+        expect(dom.elements[2].tag_name).to_equal("span")
+        expect(dom.text_nodes.len()).to_equal(1)
+        expect(dom.text_nodes[0].data).to_equal("Hello")
+        expect(dom.css_rules.len()).to_equal(1)
+
+    it "scales linearly on multi-tag DOM parsing from N to 2N":
+        step("Benchmark N=100 and 2N=200 attributed HTML elements")
+        val html_small = q5b_build_html(100)
+        val html_large = q5b_build_html(200)
+        var b1 = DomBridge.new()
+        val t0 = time_now_unix_micros()
+        val d1 = b1.html_to_dom(html_small, "")
+        val us_small = time_now_unix_micros() - t0
+
+        var b2 = DomBridge.new()
+        val t1 = time_now_unix_micros()
+        val d2 = b2.html_to_dom(html_large, "")
+        val us_large = time_now_unix_micros() - t1
+
+        expect(d1.elements.len()).to_equal(100)
+        expect(d2.elements.len()).to_equal(200)
+        expect(d2.elements[199].get_attr("data-kind")).to_equal("card")
+        expect(us_large).to_be_less_than(us_small * 4 + 20000)
+
+describe "PERF-Q5B-WEB-SEED: Pure-Simple WASM Engine":
+
+    it "removes duplicate step-budget checks in superinstructions and uses bulk memory fill/grow":
+        step("Read wasm_exec.spl and verify dispatch and memory optimization contracts")
+        val src = file_read("src/lib/nogc_sync_mut/js/wasm/wasm_exec.spl")
+        expect(src.contains("if steps + 2 > max_steps:")).to_be(false)
+        expect(src.contains("if steps + 3 > max_steps:")).to_be(false)
+        expect(src.contains("mem.fill_span(d, n, v)")).to_be(true)
+        expect(src.contains("words.fill_span(")).to_be(true)
+        expect(src.contains("[0u8; new_pages * WASM_PAGE_SIZE]")).to_be(true)
+
+    it "keeps mem_words coherent across unaligned and large memory.fill and memory.grow":
+        step("Instantiate M2_MEMORY_HEX and verify unaligned + aligned memory.fill")
+        val m = wasm_decode_module(wasm_hex_to_bytes(Q5B_M2_MEMORY_HEX))
+        expect(m.error).to_equal("")
+        var inst = wasm_instance_new(m)
+        expect(wasm_instance_initialize(inst)).to_equal("")
+        val fill_idx = m.export_index("memfill", 0)
+        val l32_idx = m.export_index("load32", 0)
+        val l64_idx = m.export_index("load64", 0)
+        val grow_idx = m.export_index("memgrow", 0)
+
+        # Fill 4103 bytes starting at unaligned offset 5 with 0x5A (spans partial head, 512 full words, partial tail)
+        expect(wasm_invoke(inst, fill_idx, [5, 0x5A, 4103])).to_equal(WASM_STATUS_OK)
+        expect(wasm_invoke(inst, l64_idx, [8])).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(6510615555426900570)
+        expect(wasm_invoke(inst, l32_idx, [4096])).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(1515870810)
+        # Bytes 0..4 remain zero, bytes 5..7 are 0x5A => little-endian 0x5A5A5A00 at word 0..3? byte0=0,byte5=5A => load32(0)=0, load32(4)=0x5A5A5A00=1515870720
+        expect(wasm_invoke(inst, l32_idx, [0])).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(0)
+        expect(wasm_invoke(inst, l32_idx, [4])).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(1515870720)
+
+        step("Verify memory.grow preserves existing bytes and traps on OOB fill")
+        expect(wasm_invoke(inst, grow_idx, [1])).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(1)
+        expect(wasm_invoke(inst, l64_idx, [8])).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(6510615555426900570)
+        expect(wasm_invoke(inst, fill_idx, [65536, 0xAA, 1024])).to_equal(WASM_STATUS_OK)
+        expect(wasm_invoke(inst, l32_idx, [65536])).to_equal(WASM_STATUS_OK)
+        expect(inst.results[0]).to_equal(-1431655766)
+        expect(wasm_invoke(inst, fill_idx, [131070, 0x11, 8])).to_equal(WASM_STATUS_TRAP)
+
+    it "preserves exact step accounting for superinstruction loops":
+        step("Invoke loop_sum with exact and tight max_steps budgets")
+        val m = wasm_decode_module(wasm_hex_to_bytes(Q5B_M1_SUPERINST_HEX))
+        var inst_ok = wasm_instance_new(m)
+        expect(wasm_instance_initialize(inst_ok)).to_equal("")
+        val loop_idx = m.export_index("loop_sum", 0)
+        inst_ok.max_steps = 26
+        expect(wasm_invoke(inst_ok, loop_idx, [5, 2])).to_equal(WASM_STATUS_OK)
+        expect(inst_ok.results[0]).to_equal(10)
+        expect(inst_ok.steps).to_equal(26)
+
+        var inst_trap = wasm_instance_new(m)
+        expect(wasm_instance_initialize(inst_trap)).to_equal("")
+        inst_trap.max_steps = 11
+        expect(wasm_invoke(inst_trap, loop_idx, [5, 2])).to_equal(WASM_STATUS_TRAP)
+        expect(inst_trap.trap).to_equal("step budget exceeded")
+
+describe "PERF-Q5B-WEB-SEED: Rust Seed MIR Inline and Writeback Fast Path":
+
+    it "moves MirFunction pool by value in inline_outlined_lambda_calls without cloning":
+        step("Inspect mir_inline.rs for ownership-based pool construction")
+        val src = file_read("src/compiler_rust/compiler/src/codegen/mir_inline.rs")
+        expect(src.contains("functions.iter().cloned().map(Some).collect()")).to_be(false)
+        expect(src.contains("functions.into_iter().map(Some).collect()")).to_be(true)
+        expect(src.contains("pool[callee_idx].as_ref().cloned()")).to_be(false)
+
+    it "short-circuits scalar calls via func_has_writeback_candidates while preserving mut and container writeback":
+        step("Inspect function_exec.rs for func_has_writeback_candidates gate")
+        val src = file_read("src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs")
+        expect(src.contains("fn func_has_writeback_candidates(")).to_be(true)
+
+        step("Verify scalar hot loop, mut param writeback, and struct shared container writeback")
+        var total = 0
+        var i = 0
+        while i < 500:
+            total = q5b_scalar_sum(total, i)
+            i = i + 1
+        expect(total).to_equal(124750)
+
+        var x = 5
+        val res = q5b_mut_bump(x)
+        expect(res).to_equal(15)
+        expect(x).to_equal(15)
+
+        var xs = [1]
+        q5b_mut_arr(xs)
+        expect(xs.len()).to_equal(2)
+        expect(xs[1]).to_equal(20)
+
+        var box = Q5bCounterBox(items: [1, 2], count: 0)
+        q5b_push_box(box, 3)
+        expect(box.items.len()).to_equal(3)
+        expect(box.items[2]).to_equal(3)

@@ -1,0 +1,276 @@
+# Structural checks for retained qualification observations, not an execution
+# admission authority. A caller must independently authenticate each receipt
+# and producer. Passing this checker never issues a trusted runtime receipt.
+use compiler.common.mir_target_context.{MirTargetContext, mir_target_context_from_explicit}
+use compiler.common.backend_plugin.model.{
+    BackendPluginDescriptorV1, backend_plugin_attests_target_v2,
+    backend_plugin_attests_cpu_v2, backend_plugin_attests_feature_v2}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse}
+
+struct ExecutionQualificationEvidenceV1:
+    stage: text
+    state: text
+    provenance: text
+    # Output artifact for emission/link; linked image identity for execution.
+    artifact_sha256: text
+    # A link transforms an emitted object into its output image. Other stages
+    # do not declare an artifact transformation and leave this field empty.
+    input_artifact_sha256: text
+    receipt_ref: text
+    output_sha256: text
+    native_entries: i64
+    comparator: text
+
+struct ExecutionQualificationRowV1:
+    target: MirTargetContext
+    target_triple: text
+    object_format: text
+    endian: text
+    address_width: i64
+    provider_identity: text
+    provider_version: text
+    provider_build_id: text
+    mir_abi_digest: text
+    source_revision: text
+    product_profile: text
+    workload_scope: text
+    runtime_abi_identity: text
+    cpu: text
+    required_features: [text]
+    evidence: [ExecutionQualificationEvidenceV1]
+
+fn _execution_qualification_sha256_v1(value: text) -> bool:
+    if value.len() != 64: return false
+    for character in value.chars():
+        if not "0123456789abcdef".contains(character): return false
+    true
+
+fn _execution_qualification_source_revision_v1(value: text) -> bool:
+    if value.len() != 40 and value.len() != 64: return false
+    for character in value.chars():
+        if not "0123456789abcdef".contains(character): return false
+    true
+
+fn _execution_qualification_has_stage_v1(
+    evidence: [ExecutionQualificationEvidenceV1], stage: text, artifact: text
+) -> bool:
+    for item in evidence:
+        if item.stage == stage and item.state == "passed" and item.artifact_sha256 == artifact:
+            return true
+    false
+
+fn _execution_qualification_has_execution_v1(
+    evidence: [ExecutionQualificationEvidenceV1], stage: text, artifact: text, provenance: text
+) -> bool:
+    for item in evidence:
+        if item.stage == stage and item.state == "passed" and item.artifact_sha256 == artifact:
+            if item.provenance == provenance: return true
+    false
+
+# Graph consistency only: object O -> linked image I -> execution of I.
+# O and I normally differ. This checks relations, not artifact contents,
+# producer authenticity, target layout or execution qualification.
+pub fn execution_qualification_artifact_chain_diagnostic_v1(
+    evidence: [ExecutionQualificationEvidenceV1]
+) -> text:
+    for item in evidence:
+        if item.state != "passed": continue
+        if item.stage != "declared" and not _execution_qualification_sha256_v1(item.artifact_sha256):
+            return "qualification_artifact_digest_invalid"
+        if item.stage == "linked":
+            if not _execution_qualification_sha256_v1(item.input_artifact_sha256):
+                return "qualification_link_input_digest_invalid"
+            if not _execution_qualification_has_stage_v1(evidence, "emitted", item.input_artifact_sha256):
+                return "qualification_emission_evidence_missing"
+        elif item.input_artifact_sha256 != "":
+            return "qualification_unexpected_artifact_input"
+        if ["abi_execution", "fast", "optimized", "osr", "performance"].contains(item.stage):
+            if not _execution_qualification_has_stage_v1(evidence, "linked", item.artifact_sha256):
+                return "qualification_link_evidence_missing"
+            if item.stage != "abi_execution" and not _execution_qualification_has_execution_v1(
+                    evidence, "abi_execution", item.artifact_sha256, item.provenance):
+                return "qualification_abi_evidence_missing"
+            if item.stage == "osr" and not _execution_qualification_has_execution_v1(
+                    evidence, "optimized", item.artifact_sha256, item.provenance):
+                return "qualification_optimized_evidence_missing"
+    ""
+
+# No authoritative target data-layout projection is installed by this slice.
+# An otherwise consistent passed observation therefore remains refused with
+# qualification_layout_validation_unavailable; labels never establish layout.
+pub fn execution_qualification_row_diagnostic_v1(
+    row: ExecutionQualificationRowV1, provider: BackendPluginDescriptorV1
+) -> text:
+    if row.target_triple == "" or row.target.arch == "" or row.target.os == "" or row.target.abi == "":
+        return "qualification_target_identity_missing"
+    if row.object_format == "" or (row.endian != "little" and row.endian != "big"):
+        return "qualification_data_layout_missing"
+    if row.address_width != 32 and row.address_width != 64:
+        return "qualification_address_width_invalid"
+    if row.provider_identity == "" or row.provider_version == "" or row.provider_build_id == "" or row.mir_abi_digest == "":
+        return "qualification_execution_identity_missing"
+    if not _execution_qualification_source_revision_v1(row.source_revision):
+        return "qualification_source_revision_invalid"
+    if row.product_profile == "" or row.workload_scope == "" or row.runtime_abi_identity == "" or row.cpu == "":
+        return "qualification_execution_identity_missing"
+    if row.provider_identity != provider.provider_identity or row.provider_version != provider.provider_version or row.provider_build_id != provider.build_id:
+        return "qualification_provider_identity_mismatch"
+    if row.mir_abi_digest != provider.mir_abi_digest:
+        return "qualification_mir_abi_mismatch"
+    val chain_diagnostic = execution_qualification_artifact_chain_diagnostic_v1(row.evidence)
+    if chain_diagnostic != "": return chain_diagnostic
+    var seen: Dict<text, bool> = {}
+    var needs_layout_validation = false
+    for item in row.evidence:
+        if not ["declared", "emitted", "linked", "abi_execution", "fast", "optimized", "osr", "performance"].contains(item.stage):
+            return "qualification_stage_unknown"
+        if not ["unknown", "unsupported", "passed"].contains(item.state):
+            return "qualification_state_unknown"
+        if item.native_entries < 0: return "qualification_native_entries_invalid"
+        if item.state != "passed":
+            if item.native_entries != 0: return "qualification_unexecuted_native_entries"
+            continue
+        # Length framing avoids collisions between stages and receipt names.
+        val key = item.stage.len().to_string() + ":" + item.stage + item.artifact_sha256
+        if seen.has(key): return "qualification_duplicate_stage_artifact"
+        seen[key] = true
+        if item.receipt_ref == "": return "qualification_receipt_missing"
+        if item.stage == "declared":
+            if item.provenance != "declaration" or item.native_entries != 0:
+                return "qualification_declaration_is_not_execution"
+            continue
+        if not _execution_qualification_sha256_v1(item.artifact_sha256):
+            return "qualification_artifact_digest_invalid"
+        needs_layout_validation = true
+        # Retained diagnostic rows may name not-yet-representable targets, but
+        # a passed observation must agree with the existing target owner.
+        val projected = mir_target_context_from_explicit(row.target_triple, row.target.backend, row.target.version)
+        if projected.is_err(): return "qualification_target_not_representable"
+        val exact = projected.unwrap()
+        if exact.arch != row.target.arch or exact.os != row.target.os or exact.abi != row.target.abi or exact.subarch != row.target.subarch:
+            return "qualification_target_projection_mismatch"
+        if not backend_plugin_attests_target_v2(provider, row.target_triple):
+            return "qualification_target_not_attested"
+        if not backend_plugin_attests_cpu_v2(provider, row.cpu):
+            return "qualification_cpu_not_attested"
+        for feature in row.required_features:
+            if not backend_plugin_attests_feature_v2(provider, feature):
+                return "qualification_feature_not_attested"
+        if item.stage == "emitted":
+            if item.provenance != "object" or item.native_entries != 0:
+                return "qualification_emission_is_not_execution"
+            continue
+        if item.stage == "linked":
+            if item.provenance != "link" or item.native_entries != 0:
+                return "qualification_link_is_not_execution"
+            continue
+        if not ["native", "remote_native", "emulated"].contains(item.provenance):
+            return "qualification_execution_provenance_invalid"
+        if not _execution_qualification_sha256_v1(item.output_sha256):
+            return "qualification_output_digest_invalid"
+        if item.provenance == "emulated":
+            if item.native_entries != 0: return "qualification_emulation_is_not_native"
+        elif item.native_entries <= 0:
+            return "qualification_native_entry_missing"
+        if item.stage == "performance":
+            if item.provenance == "emulated": return "qualification_native_performance_requires_native_runner"
+            if item.comparator == "": return "qualification_comparator_missing"
+    if needs_layout_validation: "qualification_layout_validation_unavailable" else: ""
+
+export ExecutionQualificationEvidenceV1, ExecutionQualificationRowV1
+export execution_qualification_row_diagnostic_v1
+export execution_qualification_artifact_chain_diagnostic_v1
+
+fn _execution_qualification_inventory_text_v1(node: SdnValue, key: text) -> text:
+    match node.get(key):
+        case Some(value):
+            match value.as_str():
+                case Some(s): s
+                case None: ""
+        case None: ""
+
+fn _execution_qualification_inventory_integer_v1(node: SdnValue, key: text) -> i64:
+    match node.get(key):
+        case Some(value):
+            match value.as_i64():
+                case Some(n): n
+                case None: -1
+        case None: -1
+
+# This V1 inventory deliberately cannot carry admitted receipts. Observations
+# are checked separately above after a trusted caller projects their scope.
+# It is useful to reject accidental support/done marks in the checked-in scope
+# file, without silently converting that file into a runtime admission source.
+pub fn execution_qualification_inventory_diagnostic_v1(source: text) -> text:
+    if source.byte_len() > 65536: return "qualification_inventory_too_large"
+    var root = SdnValue.Null
+    match parse(source):
+        case Ok(value): root = value
+        case Err(_): return "qualification_inventory_parse_error"
+    if _execution_qualification_inventory_text_v1(root, "schema") != "simple/jit-loader/qualification-matrix/v1":
+        return "qualification_inventory_schema_invalid"
+    if _execution_qualification_inventory_text_v1(root, "claim_kind") != "scope_inventory_not_runtime_admission":
+        return "qualification_inventory_claim_kind_invalid"
+    if _execution_qualification_inventory_text_v1(root, "default_state") != "unknown" or _execution_qualification_inventory_text_v1(root, "evidence_status") != "not_qualified":
+        return "qualification_inventory_claim_not_unknown"
+    if not _execution_qualification_source_revision_v1(_execution_qualification_inventory_text_v1(root, "source_revision")):
+        return "qualification_inventory_source_revision_invalid"
+    val expected_stages = ["declared", "emitted", "linked", "abi_execution", "fast", "optimized", "osr", "performance"]
+    match root.get("stages"):
+        case Some(value):
+            match value.as_array():
+                case Some(stages):
+                    if stages.len() != expected_stages.len(): return "qualification_inventory_stages_invalid"
+                    var index = 0
+                    for stage in stages:
+                        match stage.as_str():
+                            case Some(name):
+                                if name != expected_stages[index]: return "qualification_inventory_stages_invalid"
+                            case None: return "qualification_inventory_stages_invalid"
+                        index = index + 1
+                case None: return "qualification_inventory_stages_invalid"
+        case None: return "qualification_inventory_stages_invalid"
+    match root.get("admitted_execution_receipts"):
+        case Some(value):
+            match value.as_array():
+                case Some(receipts):
+                    if receipts.len() != 0: return "qualification_inventory_cannot_admit_receipts"
+                case None: return "qualification_inventory_receipts_invalid"
+        case None: return "qualification_inventory_receipts_missing"
+    for section in ["cpu_scope", "os_profile_scope", "initial_tuple_scope", "runner_inventory"]:
+        var rows: [SdnValue] = []
+        match root.get(section):
+            case Some(value):
+                match value.as_array():
+                    case Some(items): rows = items
+                    case None: return "qualification_inventory_section_invalid"
+            case None: return "qualification_inventory_section_missing"
+        if rows.len() == 0 or rows.len() > 4096: return "qualification_inventory_section_size_invalid"
+        for row in rows:
+            val state = _execution_qualification_inventory_text_v1(row, "state")
+            if section == "runner_inventory":
+                if state != "not_qualified": return "qualification_inventory_runner_claim_invalid"
+                if _execution_qualification_inventory_text_v1(row, "runner") == "" or _execution_qualification_inventory_text_v1(row, "observation") == "":
+                    return "qualification_inventory_runner_identity_missing"
+                if _execution_qualification_inventory_text_v1(row, "native_jit_receipt") != "absent":
+                    return "qualification_inventory_cannot_admit_receipts"
+            elif state != "unknown":
+                return "qualification_inventory_scope_claim_invalid"
+            if section == "cpu_scope" and _execution_qualification_inventory_text_v1(row, "family") == "":
+                return "qualification_inventory_cpu_identity_missing"
+            if section == "os_profile_scope":
+                if _execution_qualification_inventory_text_v1(row, "os") == "" or _execution_qualification_inventory_text_v1(row, "profile") == "":
+                    return "qualification_inventory_os_profile_missing"
+            if section == "initial_tuple_scope":
+                if _execution_qualification_inventory_text_v1(row, "target") == "":
+                    return "qualification_inventory_tuple_identity_missing"
+                val width = _execution_qualification_inventory_integer_v1(row, "address_width")
+                val endian = _execution_qualification_inventory_text_v1(row, "endian")
+                if (width != 32 and width != 64) or (endian != "little" and endian != "big"):
+                    return "qualification_inventory_tuple_layout_invalid"
+                if _execution_qualification_inventory_text_v1(row, "provider") != "unassigned" or _execution_qualification_inventory_text_v1(row, "runtime") != "unassigned":
+                    return "qualification_inventory_cannot_admit_provider"
+    ""
+
+export execution_qualification_inventory_diagnostic_v1

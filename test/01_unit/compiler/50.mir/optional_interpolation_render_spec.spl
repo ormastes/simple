@@ -1,0 +1,865 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# String interpolation of an Optional: `{x}` bare, `{x:?}` Option form
+
+Owner decision 2026-12-05: `"{x}"` prints EVERY Optional bare, the payload
+when present and `nil` when absent (Ruby-like). That covers `d.get(k)`,
+`.ok()` / `.err()` and typed `T?`. The debug form `"{x:?}"` prints
+`Option::Some(<payload>)` / `Option::None`, the text of the owner rule of
+2026-11-06 (`rt_opt_value_to_string`). A non-Optional lowers identically
+under both forms.
+
+`"{x}"` with `x: i64?` used to render the raw word natively. For a `d.get(k)`
+presence word that is the decoded payload, so an absent key printed `3` (the
+nil word). A typed `i64?` lowered as a `(bool, i64)` tuple render over a
+one-word handle.
+
+An integer payload branches on presence (the `d.get` bit, else rt_is_none)
+and renders the payload as an integer: a scalar handle stores its payload
+RAW, so the present word 3 must never be classified as nil. A boxed text
+handle branches on rt_is_none FIRST and renders the rt_unwrap_or_self
+payload; it never asks rt_opt_value_to_string, which decided absence by the
+payload word. A typed `bool?` / `f64?` handle branches on rt_is_none and
+renders its unwrapped payload with rt_raw_bool_to_string /
+rt_raw_f64_to_string; an `f32?` handle stores f64 bits and renders through
+the shortest-f32 renderer rt_raw_f32_to_string (TODO 889), as do a plain f32
+`{x}`, `.to_text()` and `print`; a flat `d.get(k)` word over bool is first
+promoted to the handle. A struct / class Optional branches on rt_is_none and
+renders the interpreter's `<Name>` / `<object>` label without reading the
+payload (it used to SIGSEGV when absent). A user enum renders its VARIANT
+in every lane (owner decision 2026-12-07): `Color::Red`, payloads in
+parentheses `Shape::Circle(2.0)` / `Fig::Box(3, 4)`, natively by branching
+on rt_enum_discriminant over the static variant table and rendering each
+scalar / text / nested-enum payload slot by its declared type. A `d.get(k)` over f64 is a real
+`f64?` Option handle (TODO 889, 2026-12-07) and renders like any `f64?`.
+The pure-Simple interpreter renders interpolation through
+`interp_value_to_string`; `value_to_string` keeps the Option form for its
+other callers. A payload-typed `if val` binder, `x ?? 0` and non-Optional
+operands keep their previous lowering exactly.
+
+See doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.backend_types.{Value, BackendResult, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.common.diagnostics.span.{Span}
+
+struct InterpShape:
+    callees: [text]
+    labels: [text]
+    strings: [text]
+    errors: i64
+    # The shared per-enum render functions (`__enum_to_text_*`, TODO 1007):
+    # their names, and the callees / labels / strings of all of them.
+    helpers: [text]
+    helper_callees: [text]
+    helper_labels: [text]
+    helper_strings: [text]
+    # Every callee of every OTHER function (lambda lifts included).
+    other_callees: [text]
+
+fn shape_of(src: text) -> InterpShape:
+    val file = "testdata/optional_interpolation_render_spec.spl"
+    val parsed = parse_full_frontend(src, file, "optional_interpolation_render_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var callees: [text] = []
+    var labels: [text] = []
+    var strings: [text] = []
+    var helpers: [text] = []
+    var helper_callees: [text] = []
+    var helper_labels: [text] = []
+    var helper_strings: [text] = []
+    var other_callees: [text] = []
+    for function in mir.functions.values():
+        val is_f = function.name == "f" or function.name.ends_with(".f")
+        val is_helper = function.name.starts_with("__enum_to_text_")
+        if is_helper:
+            helpers = helpers.push(function.name)
+        for block in function.blocks:
+            if val label = block.label:
+                if is_f: labels = labels.push(label)
+                if is_helper: helper_labels = helper_labels.push(label)
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                if is_f: callees = callees.push(name)
+                                elif is_helper: helper_callees = helper_callees.push(name)
+                                else: other_callees = other_callees.push(name)
+                            case _: pass
+                    case MirInstKind.Const(_, MirConstValue.Str(lit), _):
+                        if is_f: strings = strings.push(lit)
+                        if is_helper: helper_strings = helper_strings.push(lit)
+                    case _: pass
+    InterpShape(callees: callees, labels: labels, strings: strings, errors: lowering.errors.len(),
+        helpers: helpers, helper_callees: helper_callees, helper_labels: helper_labels,
+        helper_strings: helper_strings, other_callees: other_callees)
+
+fn helper_calls(lst: [text]) -> i64:
+    """Calls to a shared `__enum_to_text_*` render function."""
+    var n = 0
+    for x in lst:
+        if x.starts_with("__enum_to_text_"):
+            n = n + 1
+    n
+
+fn count_of(lst: [text], item: text) -> i64:
+    var n = 0
+    for x in lst:
+        if x == item:
+            n = n + 1
+    n
+
+val DICT = "    var tags: Dict<text, i64> = {}\n    tags[\"three\"] = 3\n    tags[\"four\"] = 4\n"
+val NAMES = "    var names: Dict<text, text> = {}\n    names[\"a\"] = \"hi\"\n"
+val I64_PLAIN = "rt_string_new rt_raw_i64_to_string rt_strcat_tagged rt_string_free rt_string_free rt_string_new rt_strcat_tagged rt_string_free rt_string_free"
+val TEXT_PLAIN = "rt_string_new rt_strcat_tagged rt_string_free rt_string_new rt_strcat_tagged rt_string_free rt_string_free"
+val MK = "fn mk(b: bool) -> i64?:\n    if b:\n        return Some(4)\n    None\n"
+
+fn renders_int_option(src: text, by_bit: bool, bare: bool) -> bool:
+    """Branch on presence, render the payload as an integer in the Some arm.
+    A presence word (`d.get(k)`) reads its bit; a handle asks rt_is_none and
+    unwraps. `{x}` renders BARE (the number, or `nil`); `{x:?}` renders
+    `Option::Some(..)` / `Option::None` (owner decision 2026-12-05). Never the
+    raw-word or tuple render alone, and never rt_opt_value_to_string (the
+    handle payload is RAW: a present 3 would print `Option::None`)."""
+    val s = shape_of(src)
+    if s.errors != 0:
+        return false
+    if count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_raw_i64_to_string") != 1 or count_of(s.callees, "rt_raw_bool_to_string") != 0:
+        return false
+    if count_of(s.callees, "rt_opt_value_to_string") != 0:
+        return false
+    val form_ok = if bare: renders_bare(s) else: renders_option_form(s)
+    if by_bit:
+        return count_of(s.callees, "rt_is_none") == 0 and count_of(s.callees, "rt_unwrap_or_self") == 0 and form_ok
+    count_of(s.callees, "rt_is_none") == 1 and count_of(s.callees, "rt_unwrap_or_self") == 1 and form_ok
+
+fn renders_bare(s: InterpShape) -> bool:
+    """`{x}`: the payload alone, `nil` when absent; no Option wrapper."""
+    count_of(s.strings, "nil") == 1 and count_of(s.strings, "Option::Some(") == 0 and count_of(s.strings, "Option::None") == 0
+
+fn renders_option_form(s: InterpShape) -> bool:
+    """`{x:?}`: `Option::Some(<payload>)` / `Option::None`."""
+    count_of(s.strings, "Option::Some(") == 1 and count_of(s.strings, "Option::None") == 1 and count_of(s.strings, "nil") == 0
+
+fn renders_boxed_text_option(src: text, bare: bool) -> bool:
+    """A boxed `text?` handle branches on rt_is_none FIRST, then renders the
+    unwrapped payload text; never rt_opt_value_to_string (which decided
+    absence by the payload word)."""
+    val s = shape_of(src)
+    if s.errors != 0:
+        return false
+    if count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_is_none") != 1 or count_of(s.callees, "rt_unwrap_or_self") != 1:
+        return false
+    if count_of(s.callees, "rt_opt_value_to_string") != 0 or count_of(s.callees, "rt_raw_bool_to_string") != 0:
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+fn renders_text_by_presence(src: text, bare: bool) -> bool:
+    val s = shape_of(src)
+    if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_unwrap_or_self") != 0 or count_of(s.callees, "rt_raw_i64_to_string") != 0:
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+fn renders_by_presence(src: text, bare: bool) -> bool:
+    """Any Optional render: a Some/None branch and the requested form."""
+    val s = shape_of(src)
+    if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+val RES = "fn f(r: Result<i64, text>) -> text:\n"
+
+fn renders_scalar_handle_option(src: text, render_fn: text, bare: bool) -> bool:
+    """A typed `bool?` / `f64?` Option handle (TODO 889): presence from
+    rt_is_none, payload through rt_unwrap_or_self, rendered by its scalar
+    renderer in the Some arm. Never the (tag, payload) tuple render that
+    printed `(false, false)` for Some(true) natively."""
+    val s = shape_of(src)
+    if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_is_none") != 1 or count_of(s.callees, "rt_unwrap_or_self") != 1:
+        return false
+    if count_of(s.callees, render_fn) != 1 or count_of(s.callees, "rt_opt_value_to_string") != 0:
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+describe "native {{x}} renders every Optional bare":
+    it "renders a val d.get(k) int word bare: the number, or nil":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    val hit = tags.get(a)\n    \"x={{hit}}\"\n", true, true)).to_equal(true)
+
+    it "renders a var d.get(k) int word bare: the number, or nil":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    var hit = tags.get(a)\n    \"x={{hit}}\"\n", true, true)).to_equal(true)
+
+    it "renders an inline d.get(k) bare":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    \"x={{tags.get(a)}}\"\n", true, true)).to_equal(true)
+
+    it "renders an i64? parameter bare, not a tuple":
+        expect(renders_int_option("fn f(p: i64?) -> text:\n    \"x={{p}}\"\n", false, true)).to_equal(true)
+
+    it "renders a boxed i64? call result bare":
+        expect(renders_int_option(MK + "fn f(a: text) -> text:\n    val p = mk(a == \"x\")\n    \"x={{p}}\"\n", false, true)).to_equal(true)
+
+    it "renders a Some(3) literal bare":
+        expect(renders_int_option("fn f(a: text) -> text:\n    val p: i64? = Some(3)\n    \"x={{p}}\"\n", false, true)).to_equal(true)
+
+    it "renders a boxed text? bare, deciding absence by rt_is_none":
+        expect(renders_boxed_text_option("fn f(a: text) -> text:\n    val s: text? = Some(a)\n    \"x={{s}}\"\n", true)).to_equal(true)
+
+    it "renders a decoded text d.get(k) bare: the text, or nil":
+        expect(renders_text_by_presence("fn f(a: text) -> text:\n" + NAMES + "    val s = names.get(a)\n    \"x={{s}}\"\n", true)).to_equal(true)
+
+    it "renders r.ok() bare":
+        expect(renders_by_presence(RES + "    val o = r.ok()\n    \"x={{o}}\"\n", true)).to_equal(true)
+
+    it "renders r.err() bare":
+        expect(renders_by_presence(RES + "    val e = r.err()\n    \"x={{e}}\"\n", true)).to_equal(true)
+
+describe "native {{x:?}} renders every Optional as Option::Some / Option::None":
+    it "renders a d.get(k) int word in the Option form, by its bit":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    val hit = tags.get(a)\n    \"x={{hit:?}}\"\n", true, false)).to_equal(true)
+
+    it "renders an inline d.get(k) in the Option form":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    \"x={{tags.get(a):?}}\"\n", true, false)).to_equal(true)
+
+    it "renders an i64? parameter in the Option form":
+        expect(renders_int_option("fn f(p: i64?) -> text:\n    \"x={{p:?}}\"\n", false, false)).to_equal(true)
+
+    it "renders a Some(3) literal in the Option form":
+        expect(renders_int_option("fn f(a: text) -> text:\n    val p: i64? = Some(3)\n    \"x={{p:?}}\"\n", false, false)).to_equal(true)
+
+    it "renders a boxed text? in the Option form, deciding absence by rt_is_none":
+        expect(renders_boxed_text_option("fn f(a: text) -> text:\n    val s: text? = Some(a)\n    \"x={{s:?}}\"\n", false)).to_equal(true)
+
+    it "renders a decoded text d.get(k) in the Option form":
+        expect(renders_text_by_presence("fn f(a: text) -> text:\n" + NAMES + "    val s = names.get(a)\n    \"x={{s:?}}\"\n", false)).to_equal(true)
+
+    it "renders r.ok() in the Option form":
+        expect(renders_by_presence(RES + "    val o = r.ok()\n    \"x={{o:?}}\"\n", false)).to_equal(true)
+
+describe "native typed bool? / f64? Optional interpolation (TODO 889)":
+    it "renders a Some(true) bool? bare":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    val b: bool? = Some(true)\n    \"x={{b}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
+
+    it "renders a Some(true) bool? in the Option form":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    val b: bool? = Some(true)\n    \"x={{b:?}}\"\n", "rt_raw_bool_to_string", false)).to_equal(true)
+
+    it "renders a Some(1.5) f64? bare":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    val v: f64? = Some(1.5)\n    \"x={{v}}\"\n", "rt_raw_f64_to_string", true)).to_equal(true)
+
+    it "renders a Some(1.5) f64? in the Option form":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    val v: f64? = Some(1.5)\n    \"x={{v:?}}\"\n", "rt_raw_f64_to_string", false)).to_equal(true)
+
+    it "renders a bool? parameter bare":
+        expect(renders_scalar_handle_option("fn f(b: bool?) -> text:\n    \"x={{b}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
+
+    it "renders an f64? parameter in the Option form":
+        expect(renders_scalar_handle_option("fn f(v: f64?) -> text:\n    \"x={{v:?}}\"\n", "rt_raw_f64_to_string", false)).to_equal(true)
+
+    it "renders an f32? parameter through the shortest-f32 renderer":
+        expect(renders_scalar_handle_option("fn f(v: f32?) -> text:\n    \"x={{v}}\"\n", "rt_raw_f32_to_string", true)).to_equal(true)
+
+    it "renders a Some(0.1) f32? in the Option form through the shortest-f32 renderer":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    val v: f32? = Some(0.1)\n    \"x={{v:?}}\"\n", "rt_raw_f32_to_string", false)).to_equal(true)
+
+    it "renders a None f32? bare through the shortest-f32 renderer":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    val v: f32? = None\n    \"x={{v}}\"\n", "rt_raw_f32_to_string", true)).to_equal(true)
+
+    it "renders a plain f32 through the shortest-f32 renderer, never the f64 one":
+        val s = shape_of("fn f(v: f32) -> text:\n    \"x={{v}}\"\n")
+        expect(s.errors == 0 and count_of(s.callees, "rt_raw_f32_to_string") == 1 and count_of(s.callees, "rt_raw_f64_to_string") == 0).to_equal(true)
+
+    it "renders f32 .to_text() and print through the shortest-f32 renderer":
+        val t = shape_of("fn f(v: f32) -> text:\n    v.to_text()\n")
+        val p = shape_of("fn f(v: f32) -> text:\n    print(v)\n    \"\"\n")
+        expect(t.errors == 0 and count_of(t.callees, "rt_raw_f32_to_string") == 1 and count_of(t.callees, "rt_raw_f64_to_string") == 0).to_equal(true)
+        expect(p.errors == 0 and count_of(p.callees, "rt_raw_f32_to_string") == 1 and count_of(p.callees, "rt_raw_f64_to_string") == 0).to_equal(true)
+
+    it "keeps a plain f64 on the f64 renderer":
+        val s = shape_of("fn f(v: f64) -> text:\n    \"x={{v}}\"\n")
+        expect(s.errors == 0 and count_of(s.callees, "rt_raw_f64_to_string") == 1 and count_of(s.callees, "rt_raw_f32_to_string") == 0).to_equal(true)
+
+    it "renders a None bool? bare":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    val b: bool? = None\n    \"x={{b}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
+
+    it "renders a boxed bool? call result bare":
+        expect(renders_scalar_handle_option("fn mb(b: bool) -> bool?:\n    if b:\n        return Some(true)\n    None\nfn f(a: text) -> text:\n    val b = mb(a == \"x\")\n    \"x={{b}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
+
+    it "renders a d.get(k) flat word over bool bare by presence, not its raw word":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    var d: Dict<text, bool> = {}\n    d[\"a\"] = false\n    \"x={{d.get(a)}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
+
+    it "renders a d.get(k) bool word without allocating an Option handle":
+        val s = shape_of("fn f(a: text) -> text:\n    var d: Dict<text, bool> = {}\n    \"x={{d.get(a)}}\"\n")
+        expect(count_of(s.callees, "rt_enum_new")).to_equal(0)
+        expect(count_of(s.labels, "interp_opt_some")).to_equal(1)
+
+    it "renders a bound d.get(k) over bool in the Option form":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    var d: Dict<text, bool> = {}\n    val g = d.get(a)\n    \"x={{g:?}}\"\n", "rt_raw_bool_to_string", false)).to_equal(true)
+
+    it "renders r.ok() over Result<bool> and Result<f64> by presence":
+        expect(renders_scalar_handle_option("fn f(r: Result<bool, text>) -> text:\n    \"x={{r.ok()}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
+        expect(renders_scalar_handle_option("fn f(r: Result<f64, text>) -> text:\n    val o = r.ok()\n    \"x={{o:?}}\"\n", "rt_raw_f64_to_string", false)).to_equal(true)
+
+    it "renders a d.get(k) over f64 bare by presence, through its Option handle":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    var d: Dict<text, f64> = {}\n    d[\"a\"] = 0.0\n    \"x={{d.get(a)}}\"\n", "rt_raw_f64_to_string", true)).to_equal(true)
+
+val PT = "struct Pt:\n    x: i64\n    y: i64\nclass Bx:\n    v: i64\n"
+
+fn renders_nominal_option(src: text, label: text, bare: bool) -> bool:
+    """A struct / class Optional (TODO 889 P1): presence from rt_is_none (the
+    `== None` predicate), and the Some arm renders the constant nominal label
+    (`<Pt>` / `<object>`, the interpreter's text) without ever reading the
+    payload. The tuple render read fields off the Option word: `(false, )`
+    when present, SIGSEGV when absent."""
+    val s = shape_of(src)
+    if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_is_none") != 1 or count_of(s.callees, "rt_raw_bool_to_string") != 0:
+        return false
+    if count_of(s.strings, label) != 1 or count_of(s.strings, "(") != 0:
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+describe "native struct / class Optional interpolation (TODO 889 P1)":
+    it "renders a Pt? parameter bare by presence":
+        expect(renders_nominal_option(PT + "fn f(p: Pt?) -> text:\n    \"x={{p}}\"\n", "<Pt>", true)).to_equal(true)
+
+    it "renders a Pt? parameter in the Option form":
+        expect(renders_nominal_option(PT + "fn f(p: Pt?) -> text:\n    \"x={{p:?}}\"\n", "<Pt>", false)).to_equal(true)
+
+    it "renders an absent Bx? local without reading its payload":
+        expect(renders_nominal_option(PT + "fn f(a: text) -> text:\n    val c: Bx? = None\n    \"x={{c}}\"\n", "<object>", true)).to_equal(true)
+
+    it "renders a d.get(k) over a struct by presence":
+        expect(renders_nominal_option(PT + "fn f(a: text) -> text:\n    var d: Dict<text, Pt> = {}\n    \"x={{d.get(a):?}}\"\n", "<Pt>", false)).to_equal(true)
+
+    it "renders a generic struct as its bare name":
+        val s = shape_of("struct Gb<T>:\n    v: T\nfn f(g: Gb<i64>) -> text:\n    \"x={{g}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.strings, "<Gb>")).to_equal(1)
+
+    it "renders a plain struct as its label, like the interpreter":
+        val s = shape_of(PT + "fn f(p: Pt) -> text:\n    \"x={{p}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.strings, "<Pt>")).to_equal(1)
+
+val EN = "enum Color:\n    Red\n    Green\nenum Shape:\n    Circle(r: i64)\n    Dot\n"
+
+fn has_all(lst: [text], items: [text]) -> bool:
+    for item in items:
+        if count_of(lst, item) < 1:
+            return false
+    true
+
+fn renders_enum_variants(s: InterpShape, enum_label: text, names: [text]) -> bool:
+    """A user enum renders its VARIANT (owner decision 2026-12-07): the
+    discriminant is read (rt_enum_discriminant) and each variant arm emits
+    its constant `Enum::Variant` text; the old constant `<Enum>` label is
+    gone (it stays only as the unknown-discriminant fallback arm). The
+    branches live in ONE shared `__enum_to_text_*` function per enum
+    (TODO 1007): the site only calls it, and carries no variant arm."""
+    if s.errors != 0 or helper_calls(s.callees) < 1:
+        return false
+    if count_of(s.callees, "rt_enum_discriminant") != 0 or count_of(s.labels, "interp_enum_variant") != 0:
+        return false
+    if count_of(s.helper_callees, "rt_enum_discriminant") < 1:
+        return false
+    if count_of(s.helper_labels, "interp_enum_variant") < 2:
+        return false
+    has_all(s.helper_strings, names) and count_of(s.helper_strings, enum_label) <= s.helpers.len()
+
+fn renders_enum_option(src: text, enum_label: text, names: [text], bare: bool) -> bool:
+    """An enum Optional: presence from rt_is_none, the Some arm renders the
+    variant (renders_enum_variants), the None arm `nil` / `Option::None`."""
+    val s = shape_of(src)
+    if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_is_none") != 1:
+        return false
+    if not renders_enum_variants(s, enum_label, names):
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+val FIG = "enum Fig:\n    Disc(r: f64)\n    Box(w: i64, h: i64)\n    Tag(t: text)\n    Wrap(c: Color)\n    On(b: bool)\n"
+val PAY = "enum Pay:\n    Ch(c: char)\n    Opt(o: i64?)\n    Arr(xs: [i64])\n    Txs(ts: [text])\n    Tup(t: (i64, i64))\n    Dct(d: Dict<text, i64>)\n"
+# Arrays whose stored elements rt_to_string decodes by itself (TODO 1007 b):
+# boxed narrow ints, a packed or boxed f64, a tagged bool, a byte array, and
+# nested arrays of those.
+val ARRS = "enum Arrs:\n    F(xs: [f64])\n    B(bs: [bool])\n    I(ns: [i32])\n    N(ns: [[i64]])\n    U(bs: [u8])\n"
+# Generic payload slots (TODO 1007 a): a `T` slot is stored raw per
+# instantiation, so each instantiation gets its own render function.
+val HOLD = "enum Hold<T>:\n    Full(v: T)\n    Empty\n"
+val PAIR = "enum Pair<A, B>:\n    P(a: A, b: B)\n"
+val WRAP = "enum Wrap<T>:\n    W(h: Hold<T>)\n"
+
+fn array_slot_self_describing(element: HirTypeKind) -> bool:
+    """enum_payload_array_self_describing_v1 of `[element]`, asked directly
+    (a 128-bit int has no source spelling: `i128` resolves to i64)."""
+    val parsed = parse_full_frontend("fn f() -> i64:\n    0\n", "testdata/arr_slot.spl", "arr_slot", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/arr_slot.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val elem = HirType(kind: element, span: Span.empty())
+    lowering.enum_payload_array_self_describing_v1(HirType(kind: HirTypeKind.Array(elem, None), span: Span.empty()))
+
+describe "native enum Optional interpolation (TODO 889)":
+    it "renders a Color? parameter bare as its variant":
+        expect(renders_enum_option(EN + "fn f(c: Color?) -> text:\n    \"x={{c}}\"\n", "<Color>", ["Color::Red", "Color::Green"], true)).to_equal(true)
+
+    it "renders a Color? parameter in the Option form with its variant":
+        expect(renders_enum_option(EN + "fn f(c: Color?) -> text:\n    \"x={{c:?}}\"\n", "<Color>", ["Color::Red", "Color::Green"], false)).to_equal(true)
+
+    it "renders a payload-carrying Shape? parameter with its payload":
+        val src = EN + "fn f(s: Shape?) -> text:\n    \"x={{s}}\"\n"
+        expect(renders_enum_option(src, "<Shape>", ["Shape::Circle(", "Shape::Dot", ")"], true)).to_equal(true)
+        val s = shape_of(src)
+        expect(count_of(s.helper_callees, "rt_enum_payload")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "renders a Some(Color.Green) local as its variant":
+        expect(renders_enum_option(EN + "fn f() -> text:\n    val c: Color? = Some(Color.Green)\n    \"x={{c}}\"\n", "<Color>", ["Color::Red", "Color::Green"], true)).to_equal(true)
+
+    it "renders a d.get(k) over an enum as its variant":
+        expect(renders_enum_option(EN + "fn f(k: text) -> text:\n    var d: Dict<text, Color> = {}\n    d[\"a\"] = Color.Green\n    \"x={{d.get(k):?}}\"\n", "<Color>", ["Color::Red", "Color::Green"], false)).to_equal(true)
+
+    it "renders a plain enum as its variant, like the interpreter":
+        val s = shape_of(EN + "fn f(c: Color) -> text:\n    \"x={{c}}\"\n")
+        expect(renders_enum_variants(s, "<Color>", ["Color::Red", "Color::Green"])).to_equal(true)
+
+    it "renders an enum .to_text() as its variant":
+        val s = shape_of(EN + "fn f(c: Color) -> text:\n    c.to_text()\n")
+        expect(renders_enum_variants(s, "<Color>", ["Color::Red", "Color::Green"])).to_equal(true)
+
+    it "renders f64 / multi-field / text / nested enum / bool payloads typed":
+        val s = shape_of(EN + FIG + "fn f(g: Fig) -> text:\n    \"x={{g}}\"\n")
+        expect(renders_enum_variants(s, "<Fig>", ["Fig::Disc(", "Fig::Box(", "Fig::Tag(", "Fig::Wrap(", "Fig::On(", ", ", "Color::Red", "Color::Green"])).to_equal(true)
+        expect(count_of(s.helper_callees, "rt_raw_f64_to_string")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_bool_to_string")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_tuple_get")).to_equal(2)
+        expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(2)
+        # The nested Color slot calls Color's own helper: two helpers, the
+        # Color arms emitted once (no inline copy under Fig::Wrap).
+        expect(s.helpers.len()).to_equal(2)
+        expect(count_of(s.helper_strings, "Color::Green")).to_equal(1)
+
+    it "emits one shared render function per enum for every site":
+        val s = shape_of(EN + "fn g(c: Color) -> text:\n    \"g={{c}}\"\nfn f(c: Color, d: Color?) -> text:\n    \"x={{c}} y={{c}} z={{d}} w={{c.to_text()}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(1)
+        expect(helper_calls(s.callees)).to_equal(4)
+        expect(helper_calls(s.other_callees)).to_equal(1)
+        expect(count_of(s.helper_strings, "Color::Red")).to_equal(1)
+        expect(count_of(s.labels, "interp_enum_variant")).to_equal(0)
+
+    it "renders a recursive enum through its own function, no depth cap":
+        val s = shape_of("enum Tree:\n    Leaf(v: i64)\n    Node(l: Tree, r: Tree)\nfn f(t: Tree) -> text:\n    \"x={{t}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(1)
+        expect(helper_calls(s.helper_callees)).to_equal(2)
+        expect(count_of(s.helper_strings, "<Tree>")).to_equal(1)
+
+    it "publishes the render function for an enum interpolated in a lambda":
+        val s = shape_of(EN + "fn ap(c: Color, k: fn(Color) -> text) -> text:\n    k(c)\nfn f(c: Color) -> text:\n    ap(c, \\x: \"{{x}}\")\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(1)
+        expect(helper_calls(s.other_callees)).to_equal(1)
+
+    it "prints an enum through its render function":
+        val s = shape_of(EN + "fn f(c: Color):\n    print c\n")
+        expect(s.errors).to_equal(0)
+        expect(helper_calls(s.callees)).to_equal(1)
+        expect(s.helpers.len()).to_equal(1)
+
+    it "renders char / Optional / array / tuple / dict payload slots":
+        val s = shape_of(PAY + "fn f(p: Pay) -> text:\n    \"x={{p}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_char_from_code")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_is_none")).to_equal(1)
+        expect(count_of(s.helper_strings, "Option::None")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_to_string")).to_equal(2)
+        expect(count_of(s.helper_strings, "<tuple>")).to_equal(1)
+        expect(count_of(s.helper_strings, "<dict>")).to_equal(1)
+
+    it "renders f64 / bool / narrow int / nested / byte array payload slots":
+        val s = shape_of(ARRS + "fn f(a: Arrs) -> text:\n    \"x={{a}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_to_string")).to_equal(5)
+
+    it "renders char / f32 / u64 / record / Optional array payload slots element by element (TODO 1007)":
+        # Boxed elements rt_to_string cannot decode (a char box is a tagged
+        # int, an f32 box is widened, a packed u64 lane is raw, a record has
+        # no runtime name, an Optional prints its Option form): the render
+        # function loops over the array and renders each element by its
+        # declared type, like the interpreter's value_to_string.
+        val s = shape_of(PT + "enum Held:\n    C(cs: [char])\n    G(gs: [f32])\n    U(us: [u64])\n    P(ps: [Pt])\n    O(os: [i64?])\nfn f(h: Held) -> text:\n    \"x={{h}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_to_string")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_array_len")).to_equal(5)
+        expect(count_of(s.helper_strings, "[")).to_equal(5)
+        expect(count_of(s.helper_strings, "]")).to_equal(5)
+        expect(count_of(s.helper_callees, "rt_char_from_code")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_f32_to_string")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_typed_words_u64_at")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_u64_to_string")).to_equal(1)
+        expect(count_of(s.helper_strings, "<Pt>")).to_equal(1)
+        expect(count_of(s.helper_strings, "Option::None")).to_equal(1)
+
+    it "renders a nested [[char]] slot through nested element loops":
+        val s = shape_of("enum Grid:\n    G(rows: [[char]])\nfn f(g: Grid) -> text:\n    \"{{g}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_array_len")).to_equal(2)
+        expect(count_of(s.helper_callees, "rt_char_from_code")).to_equal(1)
+
+    it "keeps a type-parameter array slot on <?> in the per-enum function":
+        val s = shape_of("enum Bin<T>:\n    Of(xs: [T])\nfn g<T>(b: Bin<T>) -> text:\n    \"{{b}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_array_len")).to_equal(0)
+
+    it "renders a Result payload slot as the interpreter's <result> label":
+        val s = shape_of("enum Rs:\n    R(r: Result<i64, text>)\nfn f(x: Rs) -> text:\n    \"{{x}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_strings, "<result>")).to_equal(1)
+
+    it "keeps a wider-than-64-bit int array slot on <?> (no lossless box)":
+        expect(array_slot_self_describing(HirTypeKind.Int(64, true))).to_equal(true)
+        expect(array_slot_self_describing(HirTypeKind.Int(32, false))).to_equal(true)
+        expect(array_slot_self_describing(HirTypeKind.Int(64, false))).to_equal(false)
+        expect(array_slot_self_describing(HirTypeKind.Int(128, true))).to_equal(false)
+        expect(array_slot_self_describing(HirTypeKind.Int(128, false))).to_equal(false)
+
+    it "renders a generic T payload slot through one render function per instantiation (TODO 1007 a)":
+        val s = shape_of(HOLD + "fn f(a: Hold<i64>, b: Hold<text>) -> text:\n    \"{{a}} {{b}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(2)
+        expect(helper_calls(s.callees)).to_equal(2)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_strings, "Hold::Full(")).to_equal(2)
+        expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "renders a two-slot generic payload by its instantiated slot types":
+        val s = shape_of(PAIR + "fn f(p: Pair<f64, bool>) -> text:\n    \"{{p}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_raw_f64_to_string")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_bool_to_string")).to_equal(1)
+
+    it "carries the instantiation into a nested generic enum slot":
+        val s = shape_of(HOLD + WRAP + "fn f(w: Wrap<i64>) -> text:\n    \"{{w}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(2)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "selects the instantiation's render function from .to_text(), print and an Optional":
+        val t = shape_of(HOLD + "fn f(a: Hold<i64>) -> text:\n    a.to_text()\n")
+        val p = shape_of(HOLD + "fn f(a: Hold<i64>) -> text:\n    print(a)\n    \"\"\n")
+        val o = shape_of(HOLD + "fn f(b: Hold<i64>?) -> text:\n    \"{{b}}\"\n")
+        for s in [t, p, o]:
+            expect(s.errors).to_equal(0)
+            expect(s.helpers.len()).to_equal(1)
+            expect(helper_calls(s.callees)).to_equal(1)
+            expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+            expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "keeps the per-enum render function (T slot <?>) inside a generic body":
+        val s = shape_of(HOLD + "fn g<T>(h: Hold<T>) -> text:\n    \"{{h}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(1)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(1)
+
+    it "registers payloadless variant names before rt_to_string renders an enum array (TODO 1007 c)":
+        val s = shape_of(EN + "fn f(xs: [Color]) -> text:\n    \"x={{xs}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.callees, "rt_to_string")).to_equal(1)
+        expect(count_of(s.callees, "rt_enum_register_name")).to_equal(2)
+        expect(has_all(s.strings, ["Color::Red", "Color::Green"])).to_equal(true)
+        val p = shape_of(EN + "fn f(xs: [Color]) -> text:\n    print(xs)\n    \"\"\n")
+        expect(p.errors).to_equal(0)
+        expect(count_of(p.callees, "rt_enum_register_name")).to_equal(2)
+
+    it "never registers a payload variant (its raw payload is not self-describing)":
+        val s = shape_of(EN + "fn f(xs: [Shape]) -> text:\n    \"x={{xs}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.callees, "rt_enum_register_name")).to_equal(1)
+        expect(count_of(s.strings, "Shape::Dot")).to_equal(1)
+        expect(count_of(s.strings, "Shape::Circle")).to_equal(0)
+
+    it "keeps enum construction free of name registration":
+        val s = shape_of(EN + "fn f() -> Color:\n    Color.Red\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.callees, "rt_enum_register_name")).to_equal(0)
+        expect(count_of(s.other_callees, "rt_enum_register_name")).to_equal(0)
+        expect(count_of(s.callees, "rt_enum_register_renderer")).to_equal(0)
+        expect(count_of(s.other_callees, "rt_enum_register_renderer")).to_equal(0)
+        expect(s.helpers.len()).to_equal(0)
+
+    it "registers the enum's render function before rt_to_string renders a payload-enum array (TODO 1007)":
+        val s = shape_of(EN + "fn f(xs: [Shape]) -> text:\n    \"x={{xs}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.callees, "rt_enum_register_renderer")).to_equal(1)
+        expect(s.helpers.len()).to_equal(1)
+        # The registered address names the shared render function; it is
+        # passed as a value, never called at the site.
+        expect(helper_calls(s.strings)).to_equal(1)
+        expect(helper_calls(s.callees)).to_equal(0)
+        expect(count_of(s.helper_strings, "Shape::Circle(")).to_equal(1)
+        val p = shape_of(EN + "fn f(xs: [Shape]) -> text:\n    print(xs)\n    \"\"\n")
+        expect(p.errors).to_equal(0)
+        expect(count_of(p.callees, "rt_enum_register_renderer")).to_equal(1)
+        val d = shape_of(EN + "fn f(d: Dict<text, Color>, t: (Shape, Color)) -> text:\n    \"{{d}}\"\n")
+        expect(d.errors).to_equal(0)
+        expect(count_of(d.callees, "rt_enum_register_renderer")).to_equal(1)
+
+    it "registers the instantiation-free render function for a generic enum array (T slot <?>)":
+        # The runtime sees only the enum id, shared by every instantiation:
+        # an instantiation's own render function would decode another
+        # instantiation's raw T slot, so only the per-enum one is registered.
+        val s = shape_of(HOLD + "fn f(xs: [Hold<i64>]) -> text:\n    \"{{xs}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.callees, "rt_enum_register_renderer")).to_equal(1)
+        expect(s.helpers.len()).to_equal(1)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(0)
+
+    it "registers element enums of an array payload slot inside a render function":
+        val s = shape_of(EN + "enum Poly:\n    Of(ss: [Shape])\nfn f(p: Poly) -> text:\n    \"{{p}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_enum_register_renderer")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_to_string")).to_equal(1)
+        expect(count_of(s.helper_strings, "Poly::Of(")).to_equal(1)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        # A record element has no runtime name: rendered element by element
+        # as its `<Pt>` label, nothing registered.
+        val r = shape_of(PT + "enum Bag:\n    Of(ps: [Pt])\nfn f(b: Bag) -> text:\n    \"{{b}}\"\n")
+        expect(r.errors).to_equal(0)
+        expect(count_of(r.helper_callees, "rt_enum_register_renderer")).to_equal(0)
+        expect(count_of(r.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(r.helper_strings, "<Pt>")).to_equal(1)
+
+    it "renders self-describing array, dict, and tuple T instantiations (TODO 1007 a)":
+        val arr_s = shape_of(HOLD + "fn f(h: Hold<[i64]>) -> text:\n    \"{{h}}\"\n")
+        expect(arr_s.errors).to_equal(0)
+        expect(arr_s.helpers.len()).to_equal(1)
+        expect(count_of(arr_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(arr_s.helper_callees, "rt_to_string")).to_equal(1)
+        val dict_s = shape_of(HOLD + "fn f(h: Hold<Dict<text, i64>>) -> text:\n    \"{{h}}\"\n")
+        expect(dict_s.errors).to_equal(0)
+        expect(count_of(dict_s.helper_strings, "<dict>")).to_equal(1)
+        expect(count_of(dict_s.helper_strings, "<?>")).to_equal(0)
+        val tup_s = shape_of(HOLD + "fn f(h: Hold<(i64, i64)>) -> text:\n    \"{{h}}\"\n")
+        expect(tup_s.errors).to_equal(0)
+        expect(count_of(tup_s.helper_strings, "<tuple>")).to_equal(1)
+        expect(count_of(tup_s.helper_strings, "<?>")).to_equal(0)
+        # A record-array instantiation renders element by element.
+        val rec_s = shape_of(HOLD + PT + "fn f(h: Hold<[Pt]>) -> text:\n    \"{{h}}\"\n")
+        expect(rec_s.errors).to_equal(0)
+        expect(count_of(rec_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(rec_s.helper_strings, "<Pt>")).to_equal(1)
+        expect(count_of(rec_s.helper_callees, "rt_array_len")).to_equal(1)
+
+    it "renders an i64? T instantiation in its Option form (TODO 1007 a)":
+        val opt_s = shape_of(HOLD + "fn f(h: Hold<i64?>) -> text:\n    \"{{h}}\"\n")
+        expect(opt_s.errors).to_equal(0)
+        expect(opt_s.helpers.len()).to_equal(1)
+        expect(count_of(opt_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(opt_s.helper_callees, "rt_is_none")).to_equal(1)
+        expect(count_of(opt_s.helper_strings, "Option::None")).to_equal(1)
+
+    it "renders a text? T instantiation in its Option form (TODO 1007 a)":
+        val txt_s = shape_of(HOLD + "fn f(h: Hold<text?>) -> text:\n    \"{{h}}\"\n")
+        expect(txt_s.errors).to_equal(0)
+        expect(count_of(txt_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(txt_s.helper_strings, "Option::None")).to_equal(1)
+
+    it "renders a Result T instantiation as the <result> label (TODO 1007 a)":
+        val res_s = shape_of(HOLD + "fn f(h: Hold<Result<i64, text>>) -> text:\n    \"{{h}}\"\n")
+        expect(res_s.errors).to_equal(0)
+        expect(count_of(res_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(res_s.helper_strings, "<result>")).to_equal(1)
+
+    it "renders a [char] T instantiation element by element (TODO 1007 a)":
+        val arr_s = shape_of(HOLD + "fn f(h: Hold<[char]>) -> text:\n    \"{{h}}\"\n")
+        expect(arr_s.errors).to_equal(0)
+        expect(count_of(arr_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(arr_s.helper_callees, "rt_char_from_code")).to_equal(1)
+
+    it "registers enum names/renderers and calls rt_to_string for aggregate .to_text() (TODO 1007 c)":
+        val arr_t = shape_of(EN + "fn f(xs: [Color]) -> text:\n    xs.to_text()\n")
+        expect(arr_t.errors).to_equal(0)
+        expect(count_of(arr_t.callees, "rt_enum_register_name")).to_equal(2)
+        expect(count_of(arr_t.callees, "rt_to_string")).to_equal(1)
+        val shape_t = shape_of(EN + "fn f(xs: [Shape]) -> text:\n    xs.to_text()\n")
+        expect(shape_t.errors).to_equal(0)
+        expect(count_of(shape_t.callees, "rt_enum_register_renderer")).to_equal(1)
+        expect(count_of(shape_t.callees, "rt_to_string")).to_equal(1)
+        val dict_t = shape_of(EN + "fn f(d: Dict<text, Color>) -> text:\n    d.to_text()\n")
+        expect(dict_t.errors).to_equal(0)
+        expect(count_of(dict_t.callees, "rt_enum_register_renderer")).to_equal(1)
+        expect(count_of(dict_t.callees, "rt_to_string")).to_equal(1)
+
+    it "leaves a spelled-out Option<i64> on the integer Option render":
+        val s = shape_of("fn f(x: Option<i64>) -> text:\n    \"x={{x}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.strings, "<Option>")).to_equal(0)
+        expect(count_of(s.strings, "<Result>")).to_equal(0)
+
+    it "leaves a Result Optional off the label render":
+        val s = shape_of("fn f(r: Result<i64, text>?) -> text:\n    \"x={{r}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.strings, "<Result>")).to_equal(0)
+
+    it "leaves a plain Result on its previous lowering":
+        val s = shape_of("fn f(r: Result<i64, text>) -> text:\n    \"x={{r}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.strings, "<Result>")).to_equal(0)
+        expect(s.callees.join(" ")).to_equal(TEXT_PLAIN)
+
+describe "non-Optional interpolation keeps its lowering":
+    it "an if-val binder renders as the plain int":
+        val s = shape_of("fn f(a: text) -> text:\n" + DICT + "    if val v = tags.get(a):\n        return \"x={{v}}\"\n    \"\"\n")
+        expect(count_of(s.labels, "interp_opt_some")).to_equal(0)
+        expect(count_of(s.callees, "rt_opt_value_to_string")).to_equal(0)
+        expect(count_of(s.callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "an if-val text binder renders as the plain text":
+        val s = shape_of("fn f(a: text) -> text:\n" + NAMES + "    if val v = names.get(a):\n        return \"x={{v}}\"\n    \"\"\n")
+        expect(count_of(s.labels, "interp_opt_some")).to_equal(0)
+        expect(count_of(s.callees, "rt_opt_value_to_string")).to_equal(0)
+
+    it "a coalesced value renders as the plain int":
+        val s = shape_of("fn f(a: text) -> text:\n" + DICT + "    val hit = tags.get(a)\n    \"x={{hit ?? 0}}\"\n")
+        expect(count_of(s.labels, "interp_opt_some")).to_equal(0)
+        expect(count_of(s.callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "an i64 operand is unchanged":
+        expect(shape_of("fn f(n: i64) -> text:\n    \"x={{n}}\"\n").callees.join(" ")).to_equal(I64_PLAIN)
+
+    it "an i64 operand under :? lowers exactly like the plain form":
+        val s = shape_of("fn f(n: i64) -> text:\n    \"x={{n:?}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.callees.join(" ")).to_equal(I64_PLAIN)
+
+    it "a text operand is unchanged":
+        expect(shape_of("fn f(a: text) -> text:\n    \"x={{a}}\"\n").callees.join(" ")).to_equal(TEXT_PLAIN)
+
+    it "a text operand under :? lowers exactly like the plain form":
+        expect(shape_of("fn f(a: text) -> text:\n    \"x={{a:?}}\"\n").callees.join(" ")).to_equal(TEXT_PLAIN)
+
+describe "interpreter value_to_string of an Option":
+    it "renders a present 3":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(Some(Value.Int(3))))).to_equal("Option::Some(3)")
+
+    it "renders a present 4":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(Some(Value.Int(4))))).to_equal("Option::Some(4)")
+
+    it "renders an absent value":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(None))).to_equal("Option::None")
+
+    it "renders a text payload bare":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(Some(Value.String("hi"))))).to_equal("Option::Some(hi)")
+
+fn interp_run(body: text) -> text:
+    """Run `fn main() -> text` on the pure-Simple HIR interpreter."""
+    interp_run_src("fn main() -> text:\n" + body)
+
+fn interp_run_src(src: text) -> text:
+    val file = "testdata/optional_interpolation_interp_spec.spl"
+    val parsed = parse_full_frontend(src, file, "optional_interpolation_interp_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+val I_DICT = "    var tags: Dict<text, i64> = {}\n    tags[\"three\"] = 3\n    var names: Dict<text, text> = {}\n    names[\"a\"] = \"hi\"\n"
+
+describe "interpreter interpolation of an Optional":
+    it "prints typed i64? bare under {{x}} and as Option under {{x:?}}":
+        expect(interp_run("    val p: i64? = Some(3)\n    val q: i64? = None\n    \"{{p}} {{q}} {{p:?}} {{q:?}}\"\n")).to_equal("3 nil Option::Some(3) Option::None")
+
+    it "prints typed text? bare under {{x}} and as Option under {{x:?}}":
+        expect(interp_run("    val p: text? = Some(\"hi\")\n    val q: text? = None\n    \"{{p}} {{q}} {{p:?}} {{q:?}}\"\n")).to_equal("hi nil Option::Some(hi) Option::None")
+
+    it "prints d.get int and text bare and in the Option form":
+        expect(interp_run(I_DICT + "    val k = \"three\"\n    val m = \"x\"\n    \"{{tags.get(k)}} {{tags.get(m)}} {{tags.get(k):?}} {{tags.get(m):?}}\"\n")).to_equal("3 nil Option::Some(3) Option::None")
+        expect(interp_run(I_DICT + "    val a = names.get(\"a\")\n    val z = names.get(\"z\")\n    \"{{a}} {{z}} {{a:?}} {{z:?}}\"\n")).to_equal("hi nil Option::Some(hi) Option::None")
+
+    it "prints .ok() and .err() bare and in the Option form":
+        expect(interp_run("    val r: Result<i64, text> = Ok(5)\n    \"{{r.ok()}} {{r.err()}} {{r.ok():?}} {{r.err():?}}\"\n")).to_equal("5 nil Option::Some(5) Option::None")
+
+    it "prints a struct and class Optional bare and in the Option form":
+        expect(interp_run_src(PT + "fn main() -> text:\n    val p = Pt(x: 1, y: 2)\n    val p1: Pt? = Some(p)\n    val p0: Pt? = None\n    \"{{p}} {{p1}} {{p0}} {{p1:?}} {{p0:?}}\"\n")).to_equal("<Pt> <Pt> nil Option::Some(<Pt>) Option::None")
+        expect(interp_run_src(PT + "fn main() -> text:\n    val c1: Bx? = Some(Bx(v: 9))\n    val c0: Bx? = None\n    \"{{c1}} {{c0}} {{c1:?}}\"\n")).to_equal("<object> nil Option::Some(<object>)")
+
+    it "prints a struct label even when it defines to_string, and a generic struct by name":
+        expect(interp_run_src("struct Sx:\n    v: i64\n    fn to_string() -> text:\n        \"sx\"\nstruct Gb<T>:\n    v: T\nfn main() -> text:\n    val s = Sx(v: 1)\n    val g = Gb(v: 2)\n    \"{{s}} {{g}}\"\n")).to_equal("<Sx> <Gb>")
+
+    it "prints an enum and an enum Optional as its variant":
+        expect(interp_run_src(EN + "fn main() -> text:\n    val p = Color.Red\n    val c: Color? = Some(Color.Green)\n    val n: Color? = None\n    val s: Shape? = Some(Shape.Circle(r: 3))\n    \"{{p}} {{c}} {{n}} {{c:?}} {{n:?}} {{s}} {{s:?}}\"\n")).to_equal("Color::Red Color::Green nil Option::Some(Color::Green) Option::None Shape::Circle(3) Option::Some(Shape::Circle(3))")
+
+    it "prints f64 / multi-field / text / nested / struct enum payloads like the seed":
+        expect(interp_run_src(EN + PT + FIG + "enum Hold:\n    Pin(p: Pt)\nfn main() -> text:\n    val d = Fig.Disc(2.0)\n    val b = Fig.Box(3, 4)\n    val t = Fig.Tag(\"ab\")\n    val w = Fig.Wrap(Color.Green)\n    val h = Hold.Pin(Pt(x: 1, y: 2))\n    \"{{d}} {{b}} {{t}} {{w}} {{h}} {{Shape.Dot}}\"\n")).to_equal("Fig::Disc(2.0) Fig::Box(3, 4) Fig::Tag(ab) Fig::Wrap(Color::Green) Hold::Pin(<Pt>) Shape::Dot")
+
+    it "prints a named-slot enum payload positionally in declaration order":
+        expect(interp_run_src(EN + FIG + "fn main() -> text:\n    val b = Fig.Box(w: 3, h: 4)\n    \"{{b}}\"\n")).to_equal("Fig::Box(3, 4)")
+
+    it "prints char / Optional / array / tuple / dict enum payloads (the native oracle)":
+        expect(interp_run_src(PAY + "fn main() -> text:\n    val a = Pay.Ch('z')\n    val b = Pay.Opt(Some(3))\n    val c = Pay.Opt(None)\n    val d = Pay.Arr([1, 2])\n    val e = Pay.Txs([\"p\", \"q\"])\n    \"{{a}} {{b}} {{c}} {{d}} {{e}}\"\n")).to_equal("Pay::Ch(z) Pay::Opt(Option::Some(3)) Pay::Opt(Option::None) Pay::Arr([1, 2]) Pay::Txs([p, q])")
+        expect(interp_run_src(PAY + "fn main() -> text:\n    var m: Dict<text, i64> = {}\n    m[\"k\"] = 1\n    val t = Pay.Tup((1, 2))\n    val d = Pay.Dct(m)\n    \"{{t}} {{d}}\"\n")).to_equal("Pay::Tup(<tuple>) Pay::Dct(<dict>)")
+
+    it "prints f64 / bool / narrow int / nested / byte array enum payloads (the native oracle)":
+        expect(interp_run_src(ARRS + "fn main() -> text:\n    val f = Arrs.F([1.5, 2.0])\n    val b = Arrs.B([true, false])\n    val i = Arrs.I([3, 4])\n    val n = Arrs.N([[1], [2, 3]])\n    val u = Arrs.U([7, 8])\n    \"{{f}} {{b}} {{i}} {{n}} {{u}}\"\n")).to_equal("Arrs::F([1.5, 2.0]) Arrs::B([true, false]) Arrs::I([3, 4]) Arrs::N([[1], [2, 3]]) Arrs::U([7, 8])")
+
+    it "prints an array of payloadless enum values by variant (the native oracle, TODO 1007 c)":
+        expect(interp_run_src(EN + "fn main() -> text:\n    val xs = [Color.Red, Color.Green]\n    \"{{xs}}\"\n")).to_equal("[Color::Red, Color::Green]")
+
+    it "prints an enum .to_text() as its variant":
+        expect(interp_run_src(EN + "fn main() -> text:\n    val c = Shape.Circle(r: 5)\n    c.to_text()\n")).to_equal("Shape::Circle(5)")
+
+    it "prints a d.get over f32 bare and in the Option form":
+        expect(interp_run("    var d: Dict<text, f32> = {}\n    d[\"a\"] = 0.1\n    val h = d.get(\"a\")\n    val m = d.get(\"z\")\n    \"{{h}} {{m}} {{h:?}} {{m:?}}\"\n")).to_equal("0.1 nil Option::Some(0.1) Option::None")
+
+    it "prints an f32? payload":
+        expect(interp_run("    val v: f32? = Some(0.1)\n    \"{{v}} {{v:?}}\"\n")).to_equal("0.1 Option::Some(0.1)")
+
+    it "prints a non-Optional the same under {{x}} and {{x:?}}":
+        expect(interp_run("    val n = 7\n    val t = \"s\"\n    \"{{n}} {{n:?}} {{t}} {{t:?}}\"\n")).to_equal("7 7 s s")
+
+    it "leaves value_to_string callers on the Option form":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(Some(Value.Int(3))))).to_equal("Option::Some(3)")

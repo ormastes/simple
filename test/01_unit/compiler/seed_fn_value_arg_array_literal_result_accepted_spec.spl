@@ -1,0 +1,115 @@
+# @bug seed_fn_value_arg_array_literal_result_false_e1003_2026-12-10
+"""
+## Purpose and audience
+Reproducer for `seed_fn_value_arg_array_literal_result_false_e1003_2026-12-10`
+(fixes `7da723d52f7`, `1d5714365a1`). For compiler maintainers.
+
+A lambda whose result is a tuple holding an array literal (`(rc, [], msg)`)
+must be accepted for a parameter declared `fn(..) -> (i64, [text], text)`.
+The seed typed `[]` as `[i32; 0]` and rejected the call with a false E1003,
+which stopped Stage 2 at `src/app/cli/native_build_worker_entry.spl:158`.
+
+## Operator workflow
+bin/simple test test/01_unit/compiler/seed_fn_value_arg_array_literal_result_accepted_spec.spl
+
+Each scenario writes a small program and runs it as its own process with the
+compiler binary that runs this spec. Set `SIMPLE_EVIDENCE_COMPILER_BIN` to
+test another binary, for example a seed build.
+
+## Compatibility and limitations
+The check lives in compiled lowering (`check_fn_value_call_args`). The spec
+runner's interpreter never runs it, so in-process `it` bodies cannot show it.
+The record is owned by the Rust seed, so the evidence is a run with a seed
+binary that carries the fix. When another binary runs this spec, set
+`SIMPLE_EVIDENCE_COMPILER_BIN` to that seed. The binary must run a `.spl`
+file given as its only argument and exit with `main`'s result. The
+self-hosted compiler's behaviour for these programs is not verified.
+
+## Verification guidance and troubleshooting
+RED is exit code 1 with `error[E1003] type mismatch: argument 3 of ...` in
+the program output, where the program's own result is expected.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+use std.env.variables.{env_get}
+
+val RUN_TIMEOUT_MS: i64 = 120000
+val RUN_MAX_OUT: i64 = 1048576
+val FIXTURE_DIR = get_temp_dir().replace("\\", "/") + "/simple_fn_value_arg_array_literal_accepted_fixture"
+
+struct ProgramRun:
+    code: i64
+    output: text
+
+fn compiler_bin() -> text:
+    val chosen = env_get("SIMPLE_EVIDENCE_COMPILER_BIN") ?? ""
+    if chosen.len() > 0:
+        return chosen
+    self_exe_path() ?? ""
+
+fn run_program(name: text, source: text) -> ProgramRun:
+    val path = FIXTURE_DIR + "/" + name + ".spl"
+    if not dir_create_all(FIXTURE_DIR):
+        return ProgramRun(code: -1001, output: "could not create " + FIXTURE_DIR)
+    if not file_create_exclusive(path, source):
+        return ProgramRun(code: -1002, output: "could not write " + path)
+    val (out, err, code) = process_run_bounded(compiler_bin(), [path], RUN_TIMEOUT_MS, RUN_MAX_OUT)
+    ProgramRun(code: code, output: out + err)
+
+# The failing shape of the record: struct parameters, a lambda literal whose
+# tail is a tuple with an empty array literal.
+val INLINE_LAMBDA = "struct Task:\n"
+    + "    id: i64\n"
+    + "\n"
+    + "struct Cache:\n"
+    + "    hits: i64\n"
+    + "\n"
+    + "fn drive(task: Task, cache: Cache, runner: fn(Task, Cache) -> (i64, [text], text)) -> i64:\n"
+    + "    val (rc, items, msg) = runner(task, cache)\n"
+    + "    rc + items.len() + msg.len()\n"
+    + "\n"
+    + "fn main() -> i64:\n"
+    + "    drive(Task(id: 7), Cache(hits: 1), \\task, cache: (task.id + cache.hits, [], \"ok\"))\n"
+
+# The same slot fed from closure locals: one empty literal, one sized literal.
+val LOCAL_LAMBDAS = "struct Task:\n"
+    + "    id: i64\n"
+    + "\n"
+    + "struct Cache:\n"
+    + "    hits: i64\n"
+    + "\n"
+    + "fn drive(task: Task, cache: Cache, runner: fn(Task, Cache) -> (i64, [text], text)) -> i64:\n"
+    + "    val (rc, items, msg) = runner(task, cache)\n"
+    + "    rc + items.len() + msg.len()\n"
+    + "\n"
+    + "fn main() -> i64:\n"
+    + "    val full = \\task, cache: (task.id + cache.hits, [\"a\", \"b\"], \"done\")\n"
+    + "    val empty = \\task, cache: (task.id + cache.hits, [], \"ok\")\n"
+    + "    drive(Task(id: 7), Cache(hits: 1), empty) + drive(Task(id: 20), Cache(hits: 0), full)\n"
+
+# @manual_section: primary
+describe "lambda argument whose tuple result holds an array literal":
+    it "accepts an empty array literal where the parameter declares an unsized array":
+        step("Resolve the compiler binary that runs the program")
+        expect(compiler_bin().len() > 0).to_equal(true)
+        val _removed = dir_remove_all(FIXTURE_DIR)
+        step("Run a program that passes `\\task, cache: (rc, [], \"ok\")` to the typed parameter")
+        val run = run_program("inline_lambda", INLINE_LAMBDA)
+        step("Check that no type mismatch is reported")
+        expect(run.output.contains("E1003")).to_equal(false)
+        step("Check the exit code: rc 8, 0 items, a 2-character message")
+        expect(run.code).to_equal(10)  # oracle: the step above states this value
+
+    it "accepts closure locals with an empty and a two-element array literal":
+        step("Run a program that passes two closure locals to the same parameter")
+        val run = run_program("local_lambdas", LOCAL_LAMBDAS)
+        step("Check that no type mismatch is reported")
+        expect(run.output.contains("E1003")).to_equal(false)
+        step("Check the exit code: 10 from the empty result, 26 from the two-element result")
+        expect(run.code).to_equal(36)  # oracle: the step above states this value
+        val _cleaned = dir_remove_all(FIXTURE_DIR)

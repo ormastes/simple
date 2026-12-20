@@ -1,0 +1,146 @@
+# Concurrent bounded worker pool contract and causal concurrency proof for light_daemon.
+# Bug: doc/08_tracking/bug/light_test_daemon_serializes_concurrent_test_invocations_2026-08-21.md
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, env_get, file_delete, file_exists,
+    file_write, getpid, read_file_text, thread_sleep, time_now_unix_micros
+}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
+use app.test_daemon.light_protocol.{
+    LIGHT_DAEMON_DEFAULT_WORKERS, LIGHT_DAEMON_MAX_WORKERS,
+    light_atomic_publish, light_daemon_collect_claimable,
+    light_daemon_resolve_worker_limit, light_lock_is_complete, light_lock_pid,
+    light_request_encode_v2, light_request_expiry_micros
+}
+use app.test_daemon.worker_cache.{
+    WORKER_CACHE_DIR, WORKER_SOURCE_PATH, worker_cache_default_deps,
+    worker_cache_poison, worker_cache_target
+}
+use app.test_runner_new.daemon_backlog.{daemon_platform_bypass}
+use std.nogc_sync_mut.io.env_ops.{host_os}
+
+val DAEMON_DIR: text = ".build/test_daemon_light"
+val REQ_DIR: text = ".build/test_daemon_light/requests"
+val RESP_DIR: text = ".build/test_daemon_light/responses"
+val LOCK_PATH: text = ".build/test_daemon_light/daemon.lock"
+val BINARY_PATH: text = ".build/test_daemon_light/daemon.binary"
+val WAKE_PATH: text = ".build/test_daemon_light/wakeup.seq"
+val STOP_PATH: text = ".build/test_daemon_light/stop"
+
+fn _daemon_binary() -> text:
+    val pinned = env_get("SIMPLE_BINARY") ?? ""
+    if pinned != "" and file_exists(pinned):
+        return pinned
+    "bin/simple"
+
+fn _barrier_spec_source(mine: text, peer: text) -> text:
+    "use std.spec.*\n" +
+    "use std.io_runtime.{{file_exists, file_write, thread_sleep}}\n" +
+    "describe \"daemon concurrency barrier\":\n" +
+    "    it \"observes sibling worker running concurrently\":\n" +
+    "        expect(file_write(\"{mine}\", \"1\")).to_equal(true)\n" +
+    "        var ticks = 0\n" +
+    "        while not file_exists(\"{peer}\") and ticks < 200:\n" +
+    "            thread_sleep(50)\n" +
+    "            ticks = ticks + 1\n" +
+    "        expect(file_exists(\"{peer}\")).to_equal(true)\n"
+
+describe "light_daemon bounded concurrent worker pool":
+    it "resolves and clamps worker pool capacity":
+        step("Verify default, clamped, and explicit worker limits")
+        expect(light_daemon_resolve_worker_limit("")).to_equal(LIGHT_DAEMON_DEFAULT_WORKERS)
+        expect(light_daemon_resolve_worker_limit("0")).to_equal(1)
+        expect(light_daemon_resolve_worker_limit("-3")).to_equal(1)
+        expect(light_daemon_resolve_worker_limit("2")).to_equal(2)
+        expect(light_daemon_resolve_worker_limit("4")).to_equal(4)
+        expect(light_daemon_resolve_worker_limit("99")).to_equal(LIGHT_DAEMON_MAX_WORKERS)
+
+    it "collects up to free_slots pollable requests and skips inflight/tmp entries":
+        step("Filter directory snapshot to claimable .req files up to free_slots")
+        val entries = ["a.req.inflight", "b.req.tmp", "c.req", "d.req", "e.req"]
+        val batch2 = light_daemon_collect_claimable(entries, 2)
+        expect(batch2).to_equal(["c.req", "d.req"])
+        expect(light_daemon_collect_claimable(entries, 0)).to_equal([])
+
+    it "wires non-blocking worker-pool launch and polling into light_daemon.spl":
+        step("Check light_daemon.spl uses the bounded pool helpers")
+        val src = read_file_text("src/app/test_daemon/light_daemon.spl")
+        expect(src).to_contain("light_daemon_resolve_worker_limit(")
+        expect(src).to_contain("light_daemon_collect_claimable(")
+        expect(src).to_contain("_launch_request(")
+        expect(src).to_contain("process_wait(w.pid, 1)")
+
+    it "executes two concurrent requests simultaneously via a barrier rendezvous":
+        if daemon_platform_bypass(host_os()):
+            pending("BLOCKED: light_daemon requires Linux /proc")
+            return
+        step("Start a fresh light_daemon on a clean lane directory")
+        dir_remove_all(DAEMON_DIR)
+        dir_create_all(REQ_DIR)
+        dir_create_all(RESP_DIR)
+        val work = "build/tmp/light_daemon_pool_{getpid()}"
+        dir_remove_all(work)
+        dir_create_all(work)
+
+        val marker_a = "{work}/a.started"
+        val marker_b = "{work}/b.started"
+        val spec_a = "{work}/barrier_a_spec.spl"
+        val spec_b = "{work}/barrier_b_spec.spl"
+        expect(file_write(spec_a, _barrier_spec_source(marker_a, marker_b))).to_equal(true)
+        expect(file_write(spec_b, _barrier_spec_source(marker_b, marker_a))).to_equal(true)
+
+        val binary = _daemon_binary()
+        val daemon_pid = process_spawn_async(binary, ["run", "src/app/test_daemon/light_daemon.spl"])
+        expect(daemon_pid > 0).to_equal(true)
+
+        var ready = 0
+        while (not file_exists(LOCK_PATH) or not file_exists(BINARY_PATH) or not light_lock_is_complete(read_file_text(LOCK_PATH))) and ready < 100:
+            thread_sleep(50)
+            ready = ready + 1
+        expect(file_exists(LOCK_PATH)).to_equal(true)
+        expect(file_exists(BINARY_PATH)).to_equal(true)
+
+        val lock_lines = read_file_text(LOCK_PATH).split("\n")
+        val generation = light_lock_pid(read_file_text(LOCK_PATH))
+        val daemon_digest = if lock_lines.len() >= 2: lock_lines[1].trim() else: ""
+        expect(daemon_digest.len()).to_equal(64)
+
+        # Skip cold SMF compile in this concurrency test (covered by light_daemon_worker_cache_spec.spl)
+        # so both workers launch immediately within the 50s test budget.
+        val simple_lib = env_get("SIMPLE_LIB") ?? ""
+        val cache_target = worker_cache_target(
+            WORKER_CACHE_DIR, binary, WORKER_SOURCE_PATH, daemon_digest, simple_lib, worker_cache_default_deps())
+        dir_create_all(WORKER_CACHE_DIR)
+        worker_cache_poison(cache_target, "pool-spec-source-mode")
+
+        step("Submit two requests simultaneously that each wait for the other to start")
+        val expiry = light_request_expiry_micros(time_now_unix_micros(), 30000)
+        val req1 = "pool-a-{getpid()}.req"
+        val req2 = "pool-b-{getpid()}.req"
+        val resp1 = "{RESP_DIR}/{req1}.resp"
+        val resp2 = "{RESP_DIR}/{req2}.resp"
+        expect(light_atomic_publish("{REQ_DIR}/{req1}", light_request_encode_v2(spec_a, expiry, daemon_digest, generation))).to_equal(true)
+        expect(light_atomic_publish("{REQ_DIR}/{req2}", light_request_encode_v2(spec_b, expiry, daemon_digest, generation))).to_equal(true)
+        val _w = light_atomic_publish(WAKE_PATH, req2)
+
+        var ticks = 0
+        while (not file_exists(resp1) or not file_exists(resp2)) and ticks < 300:
+            thread_sleep(100)
+            ticks = ticks + 1
+
+        expect(file_exists(resp1)).to_equal(true)
+        expect(file_exists(resp2)).to_equal(true)
+        val body1 = read_file_text(resp1)
+        val body2 = read_file_text(resp2)
+        expect(body1.starts_with("0\n")).to_equal(true)
+        expect(body2.starts_with("0\n")).to_equal(true)
+        expect(body1).to_contain("1 passed")
+        expect(body2).to_contain("1 passed")
+
+        step("Stop the daemon cleanly and remove temp workspace")
+        val _stop = file_write(STOP_PATH, "x")
+        val _rc = process_wait(daemon_pid, 5000)
+        dir_remove_all(DAEMON_DIR)
+        dir_remove_all(work)

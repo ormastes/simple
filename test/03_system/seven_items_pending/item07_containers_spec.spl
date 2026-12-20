@@ -1,0 +1,525 @@
+# @tag:in-development
+# @tag:system,seven-items,not-implemented
+# @status: NOT_IMPLEMENTED
+# Pending refers to these new bodies only; existing component evidence is preserved.
+# Criteria: doc/03_plan/sys_test/seven_items_pending/item07_containers.md
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.src.collections.adaptive_text_map.AdaptiveTextMap
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile,
+    AdaptiveTextSet, adaptive_set_clear_feedback
+}
+use app.optimize.collection_plan_cli.{CollectionPlanSourceSite, collection_plan_source_sites, collection_plan_explain_file}
+use app.io.collection_profile_run.{collection_run_options, collection_run_publish}
+use app.optimize.sprof_collection_profile.{
+    sprof_serialize_collection_profile, sprof_load_collection_profile_text,
+    sprof_collection_record_from_set, sprof_source_module_identity,
+    sprof_serialize_collection_profile_with_metrics, sprof_collection_metrics_from_set,
+    sprof_load_and_install_collection_feedback_text
+}
+use app.optimize.sprof_collection_publication.{
+    sprof_publication_prepare, sprof_publication_stage, sprof_publication_commit_staged,
+    sprof_publication_commit, sprof_publication_publish, sprof_publication_read_head,
+    sprof_publication_materialize
+}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_hash_sha256}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
+use std.io.{time_now_unix_micros}
+use std.io_runtime.{process_run, env_get, env_set}
+use std.env.platform.{get_temp_dir}
+
+# Independent reference model for AC06: parallel key/value arrays searched
+# linearly, sorted only when compared with the container's key snapshot.
+fn _ac06_find(keys: [i64], key: i64) -> i64:
+    for i in 0..keys.len():
+        if keys[i] == key:
+            return i
+    -1
+
+fn _ac06_sorted(keys: [i64]) -> [i64]:
+    var out: [i64] = []
+    for k in keys:
+        out.push(k)
+    out.sort()
+    out
+
+fn _ac06_check(map: AdaptiveMap<i64, i64>, keys: [i64], values: [i64]):
+    var probe = map
+    expect(probe.len()).to_equal(keys.len())
+    expect(probe.keys()).to_equal(_ac06_sorted(keys))
+    for i in 0..keys.len():
+        expect(probe.get(keys[i])).to_equal(Some(values[i]))
+    expect(probe.get(-777)).to_be_nil()
+
+fn _ac06_attribute(step: i64) -> AdaptiveSetAttribute:
+    val pick = step % 4
+    if pick == 0: return AdaptiveSetAttribute.Linear
+    if pick == 1: return AdaptiveSetAttribute.Hash
+    if pick == 2: return AdaptiveSetAttribute.Ordered
+    AdaptiveSetAttribute.Auto
+
+# Representation that AdaptiveMap.set_attribute must select under the default
+# profile (linear_size_limit 8, allow_hash true): explicit attributes pin their
+# own algorithm; Auto rebuilds into hash storage once size exceeds the linear
+# limit, and below it stays linear unless enough lookups promoted it, so only
+# "never ordered" is fixed there (no profile/live ordered preference exists).
+fn _ac06_check_selected(map: AdaptiveMap<i64, i64>, step: i64, size: i64):
+    var probe = map
+    val pick = step % 4
+    if pick == 0:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+    elif pick == 1:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+    elif pick == 2:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+    elif size > 8:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+    else:
+        expect(probe.selected_algorithm() == AdaptiveSetAlgorithm.Ordered).to_be(false)
+
+# One fixture = op codes (0 put, 1 remove, 2 clear) with keys and values. Every
+# op runs against the container and the model, then the container switches to
+# the next representation and the whole observable state is compared again.
+fn _ac06_replay(codes: [i64], op_keys: [i64], op_values: [i64], first: i64) -> i64:
+    var map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+    map.set_attribute(_ac06_attribute(first))
+    _ac06_check_selected(map, first, 0)
+    var keys: [i64] = []
+    var values: [i64] = []
+    _ac06_check(map, keys, values)
+    for i in 0..codes.len():
+        val owned = map
+        val owned_keys = _ac06_sorted(keys)
+        val at = _ac06_find(keys, op_keys[i])
+        if codes[i] == 0:
+            expect(map.put(op_keys[i], op_values[i])).to_equal(at < 0)
+            if at < 0:
+                keys.push(op_keys[i])
+                values.push(op_values[i])
+            else:
+                values[at] = op_values[i]
+        elif codes[i] == 1:
+            val removed = map.remove(op_keys[i])
+            if at < 0:
+                expect(removed).to_be_nil()
+            else:
+                expect(removed).to_equal(Some(values[at]))
+                var nk: [i64] = []
+                var nv: [i64] = []
+                for j in 0..keys.len():
+                    if j != at:
+                        nk.push(keys[j])
+                        nv.push(values[j])
+                keys = nk
+                values = nv
+        else:
+            map.clear()
+            keys = []
+            values = []
+        # Ownership: the value copied before the op is not changed by it.
+        var before = owned
+        expect(before.keys()).to_equal(owned_keys)
+        _ac06_check(map, keys, values)
+        map.set_attribute(_ac06_attribute(first + i + 1))
+        _ac06_check_selected(map, first + i + 1, keys.len())
+        _ac06_check(map, keys, values)
+    codes.len()
+
+# The planner view (site identity and declared attribute) of the single
+# attributed site in a program.
+fn _i07_plan(source_path: text) -> CollectionPlanSourceSite:
+    collection_plan_source_sites(file_read(source_path), source_path).unwrap()[0]
+
+fn _i07_site(source_path: text) -> text:
+    _i07_plan(source_path).site_id
+
+# The runtime form of a source-attributed declaration: the attribute is applied
+# at the site, and any installed prior workload for that site is consumed.
+fn _i07_set(site: text, attribute: text) -> AdaptiveTextSet:
+    AdaptiveTextSet.attributed_at_site(AdaptiveTextSet.with_site_and_target(
+        AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 4, allow_hash: true), "", "t"), attribute, site)
+
+struct I07Run:
+    set: AdaptiveTextSet
+    trace: text
+
+# One workload; the trace holds every observable logical result.
+fn _i07_workload(source: AdaptiveTextSet, items: i64, lookups: i64) -> I07Run:
+    var set = source
+    var trace = ""
+    for i in 0..items:
+        trace = trace + "{set.insert("k{i}")};"
+    for i in 0..lookups:
+        trace = trace + "{set.contains("k{i}")};"
+    var values = set.snapshot_values()
+    values.sort()
+    trace = trace + "{values.join(",")}|{set.observation().size}"
+    I07Run(set: set, trace: trace)
+
+# Profile rows without the header line, the form the publication owner takes.
+fn _i07_rows(body: text) -> text:
+    var rows: [text] = []
+    for line in body.split("\n"):
+        if not line.starts_with("header;"):
+            rows.push(line)
+    rows.join("\n")
+
+# A small instance that live lookups already promoted past Linear. Only an
+# admitted small-workload prior returns it to Linear, so this tells consumed
+# feedback apart from the default.
+fn _i07_warm() -> AdaptiveTextSet:
+    var set = AdaptiveTextSet.with_site_and_target(
+        AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 4, allow_hash: true), "", "t")
+    for i in 0..3:
+        set.insert("k{i}")
+    for i in 0..8:
+        set.contains("k{i}")
+    set
+
+# A refused profile installs nothing: the next instance starts Linear and the
+# logical results still match.
+fn _i07_expect_refused(body: text, identity: text, workload: text, target: text, site: text, trace: text):
+    adaptive_set_clear_feedback()
+    var installed = sprof_load_and_install_collection_feedback_text(body, identity, workload, target)
+    # A wrong target admits nothing for "t"; every other control installs nothing.
+    var set = _i07_set(site, "auto")
+    if target == "t":
+        expect(installed).to_be(false)
+    expect(set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+    expect(_i07_workload(set, 40, 100).trace).to_equal(trace)
+    adaptive_set_clear_feedback()
+
+describe "Umbrella container feedback execution":
+    # @req REQ-PSC-001 REQ-PSC-002
+    # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC01
+    it "should select independent generic container representations S7-I07-AC01":
+        step("Arrange: Two independently attributed generic instances share logical input but choose different supported algorithms; include a typed local and field factory.")
+        val previous_mode = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+        # Strict JIT: the probe runs compiled or fails, never silently interpreted.
+        expect(env_set("SIMPLE_EXECUTION_MODE", "jit")).to_be(true)
+        step("Act: Execute insert/remove/lookup/clear/iteration and change one instance's attribute through actual compiled representation selection.")
+        val (out, err, code) = process_run(env_get("SIMPLE_BINARY") ?? "bin/simple", ["run", "test/fixtures/profile_switchable/independent_generic_attribute_probe.spl"])
+        env_mode_pin_restore(previous_mode)
+        step("Check: Actual storage/algorithm observer reports each requested representation; the other instance remains independent; values, length, order contract and errors agree with reference execution.")
+        expect(code).to_equal(0)
+        val output = out + err
+        expect(output).to_contain("COMPILED:true")
+        expect(output).to_contain("CHOSEN_INITIAL:hash")
+        expect(output).to_contain("FIELD_INITIAL:ordered")
+        expect(output).to_contain("CHOSEN_CHANGED:linear")
+        expect(output).to_contain("FIELD_AFTER_CHANGE:ordered")
+        expect(output).to_contain("REFERENCE:true")
+
+    # @req REQ-PSC-003 REQ-PSC-004 REQ-PSC-005 REQ-PSC-006
+    # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC02
+    it "should consume two measured workload profiles in actual execution S7-I07-AC02":
+        step("Arrange: The same auto-attributed program and exact site identities have two measured workloads A/B with justified different choices; record real collection metrics.")
+        val source_path = "test/fixtures/profile_switchable/two_workload_probe.spl"
+        val site = _i07_site(source_path)
+        val attribute = _i07_plan(source_path).attribute
+        val identity = sprof_source_module_identity(source_path)
+        val root = get_temp_dir() + "/simple_item07_ac02_{time_now_unix_micros()}"
+        expect(dir_create(root, true)).to_be(true)
+        step("Act: Capture, persist/admit and execute a second run for A, then independently repeat for B.")
+        val workloads = ["a", "b"]
+        val item_counts = [3, 40]
+        val lookup_counts = [2, 100]
+        val wanted = ["linear", "hash"]
+        var second_initial: [AdaptiveSetAlgorithm] = []
+        for w in 0..workloads.len():
+            adaptive_set_clear_feedback()
+            var first = _i07_set(site, attribute)
+            val first_results = _i07_workload(first, item_counts[w], lookup_counts[w])
+            val profile_path = root + "/{workloads[w]}.sprof"
+            val options = collection_run_options(["app.spl", "--collection-profile-out={profile_path}", "--collection-workload={workloads[w]}", "--collection-target=t"])
+            val record = sprof_collection_record_from_set(first_results.set)
+            val snapshot = sprof_serialize_collection_profile_with_metrics(identity, workloads[w], [], [record], sprof_collection_metrics_from_set(first_results.set))
+            expect(collection_run_publish(options, identity, _i07_rows(snapshot))).to_be(true)
+            val body = file_read(profile_path)
+            expect(sprof_load_and_install_collection_feedback_text(body, identity, workloads[w], "t")).to_be(true)
+            var second = _i07_set(site, attribute)
+            second_initial.push(second.selected_algorithm())
+            val second_results = _i07_workload(second, item_counts[w], lookup_counts[w])
+            expect(second_results.trace).to_equal(first_results.trace)
+            if w == 0:
+                # Workload A selects the default Linear, so also show its prior is read.
+                val fed = AdaptiveTextSet.attributed_at_site(_i07_warm(), attribute, site)
+                expect(fed.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+                adaptive_set_clear_feedback()
+                val unfed = AdaptiveTextSet.attributed_at_site(_i07_warm(), attribute, site)
+                expect(unfed.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+            val report = collection_plan_explain_file(source_path, profile_path, workloads[w], "t", site)
+            expect(report).to_contain("site={site}\n")
+            expect(report).to_contain("target=t\n")
+            expect(report).to_contain("profile.workload={workloads[w]}\n")
+            expect(report).to_contain("profile.samples=1\n")
+            expect(report).to_contain("profile.size_p95={item_counts[w]}\n")
+            expect(report).to_contain("profile.lookups_p95={lookup_counts[w]}\n")
+            expect(report).to_contain("selected={wanted[w]}\n")
+            expect(report).to_contain("evidence=admitted-exact-site-profile\n")
+            expect(report).to_contain("rejected.hash=")
+        adaptive_set_clear_feedback()
+        step("Check: Actual chosen algorithms differ where measured policy justifies them; both runs preserve identical logical results; explain output binds sample/site/workload/target identities and selection reasons; function-hotspot counters cannot substitute for collection measurements.")
+        expect(second_initial[0]).to_equal(AdaptiveSetAlgorithm.Linear)
+        expect(second_initial[1]).to_equal(AdaptiveSetAlgorithm.Hash)
+        val hotspot_only = "header;schema=sprof-v2;module={identity};workload=hot\nfunction;key=main;count=100000"
+        expect(sprof_load_collection_profile_text(hotspot_only, identity, "hot").samples.len()).to_equal(0)
+        expect(sprof_load_and_install_collection_feedback_text(hotspot_only, identity, "hot", "t")).to_be(false)
+        var cold = _i07_set(site, attribute)
+        expect(cold.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+        val hotspot_path = root + "/hot.sprof"
+        expect(file_write(hotspot_path, hotspot_only)).to_be(true)
+        expect(collection_plan_explain_file(source_path, hotspot_path, "hot", "t", site)).to_contain("no samples for target")
+        expect(dir_remove_all(root)).to_be(true)
+
+    # @req REQ-PSC-001 REQ-PSC-004 REQ-PSC-005
+    # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC03
+    it "should enforce explicit attributes and stale feedback refusal S7-I07-AC03":
+        step("Arrange: A valid persisted profile is joined to the same site with changed explicit algorithm; controls alter non-attribute source, path, schema, workload or target.")
+        val root = get_temp_dir() + "/simple_item07_ac03_{time_now_unix_micros()}"
+        expect(dir_create(root, true)).to_be(true)
+        val source_path = root + "/app.spl"
+        val source = file_read("test/fixtures/profile_switchable/two_workload_probe.spl")
+        expect(file_write(source_path, source)).to_be(true)
+        val site = _i07_site(source_path)
+        val attribute = _i07_plan(source_path).attribute
+        val identity = sprof_source_module_identity(source_path)
+        adaptive_set_clear_feedback()
+        var measured = _i07_set(site, attribute)
+        val reference = _i07_workload(measured, 40, 100)
+        val profile_path = root + "/app.sprof"
+        val options = collection_run_options(["app.spl", "--collection-profile-out={profile_path}", "--collection-workload=w", "--collection-target=t"])
+        val snapshot = sprof_serialize_collection_profile(identity, "w", [], [sprof_collection_record_from_set(reference.set)])
+        expect(collection_run_publish(options, identity, _i07_rows(snapshot))).to_be(true)
+        val body = file_read(profile_path)
+        expect(collection_plan_explain_file(source_path, profile_path, "w", "t", site)).to_contain("selected=hash\n")
+        step("Act: Replay feedback through compiler and runtime selection for each independent mutation.")
+        # Changed explicit algorithm on the same site: identity and site survive.
+        expect(file_write(source_path, source.replace("\"auto\"", "\"ordered\""))).to_be(true)
+        expect(sprof_source_module_identity(source_path)).to_equal(identity)
+        expect(_i07_site(source_path)).to_equal(site)
+        val explicit_report = collection_plan_explain_file(source_path, profile_path, "w", "t", site)
+        expect(explicit_report).to_contain("selected=ordered\n")
+        expect(explicit_report).to_contain("evidence=source-attribute\n")
+        expect(sprof_load_and_install_collection_feedback_text(body, identity, "w", "t")).to_be(true)
+        var explicit_set = _i07_set(site, _i07_plan(source_path).attribute)
+        val explicit_run = _i07_workload(explicit_set, 40, 100)
+        expect(explicit_run.set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        expect(explicit_run.trace).to_equal(reference.trace)
+        step("Check: Explicit attribute wins for the valid same-site change; stale controls are refused and cannot select unsafe algorithms; auto fallback is deterministic and preserves semantic guards.")
+        # Non-attribute source edit.
+        expect(file_write(source_path, source.replace("\"k0\")\n    print", "\"k1\")\n    print"))).to_be(true)
+        expect(sprof_source_module_identity(source_path) == identity).to_be(false)
+        expect(collection_plan_explain_file(source_path, profile_path, "w", "t", "")).to_contain("was not admitted")
+        _i07_expect_refused(body, sprof_source_module_identity(source_path), "w", "t", site, reference.trace)
+        # Same bytes at another path.
+        val moved_path = root + "/moved.spl"
+        expect(file_write(moved_path, source)).to_be(true)
+        expect(collection_plan_explain_file(moved_path, profile_path, "w", "t", "")).to_contain("was not admitted")
+        _i07_expect_refused(body, sprof_source_module_identity(moved_path), "w", "t", _i07_site(moved_path), reference.trace)
+        expect(file_write(source_path, source)).to_be(true)
+        # Schema, workload, target.
+        val old_schema = body.replace("schema=sprof-v2", "schema=sprof-v1")
+        expect(old_schema == body).to_be(false)
+        _i07_expect_refused(old_schema, identity, "w", "t", site, reference.trace)
+        _i07_expect_refused(body, identity, "other", "t", site, reference.trace)
+        _i07_expect_refused(body, identity, "w", "other-target", site, reference.trace)
+        expect(collection_plan_explain_file(source_path, profile_path, "other", "t", site)).to_contain("was not admitted")
+        expect(collection_plan_explain_file(source_path, profile_path, "w", "other-target", site)).to_contain("no samples for target")
+        # Auto fallback without feedback is the same plan every time.
+        val fallback = collection_plan_explain_file(source_path, "", "", "t", site)
+        expect(fallback).to_contain("selected=linear\n")
+        expect(collection_plan_explain_file(source_path, "", "", "t", site)).to_equal(fallback)
+        expect(fallback).to_contain("guard.key_order=text-total-order\n")
+        adaptive_set_clear_feedback()
+        expect(dir_remove_all(root)).to_be(true)
+
+    # @req REQ-PSC-004
+    # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC04
+    it "should preserve profile bytes across failed concurrent publication S7-I07-AC04":
+        step("Arrange: Keep a valid profile's exact bytes; introduce corrupt/duplicate sample input and an interrupted append/publication boundary with concurrent capture owners.")
+        val root = get_temp_dir() + "/simple_item07_ac04_{time_now_unix_micros()}"
+        expect(dir_create(root, true)).to_be(true)
+        val path = root + "/profile.sprof"
+        val options = collection_run_options(["app.spl", "--collection-profile-out={path}", "--collection-workload=w", "--collection-target=t", "--collection-profile-append"])
+        val site = "ast://item07/ac04#1"
+        val base_row = "collection;sample=0;site={site};target=t;samples=1;size_p95=2;lookup_p95=1;hits_p95=1;misses_p95=0"
+        expect(collection_run_publish(options, "module", base_row)).to_be(true)
+        val valid_bytes = file_hash_sha256(path) ?? ""
+        expect(valid_bytes == "").to_be(false)
+        # Two concurrent capture owners measure the same site independently.
+        val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 4, allow_hash: true)
+        var owner_a = AdaptiveTextSet.with_site_and_target(policy, site, "t")
+        var owner_b = AdaptiveTextSet.with_site_and_target(policy, site, "t")
+        owner_a.insert("a")
+        expect(owner_a.contains("a")).to_be(true)
+        for i in 0..6:
+            owner_b.insert("b{i}")
+        val body_a = sprof_serialize_collection_profile("module", "w", [], [sprof_collection_record_from_set(owner_a)])
+        val body_b = sprof_serialize_collection_profile("module", "w", [], [sprof_collection_record_from_set(owner_b)])
+        step("Act: Append/recover/retry through the actual profile publication owner.")
+        # Corrupt and duplicate-identity captures are refused by the owner.
+        expect(collection_run_publish(options, "module", base_row + "\n" + base_row)).to_be(false)
+        expect(collection_run_publish(options, "module", "collection;sample=0;site={site};target=t;samples=1;size_p95=")).to_be(false)
+        expect(file_hash_sha256(path) ?? "").to_equal(valid_bytes)
+        # A and B both prepare on generation 1; A stages and is interrupted
+        # before its commit point while B commits.
+        val plan_a = sprof_publication_prepare(path, "module", "w", "owner-a", body_a, true)
+        val plan_b = sprof_publication_prepare(path, "module", "w", "owner-b", body_b, true)
+        val staged_a = sprof_publication_stage(plan_a)
+        expect(staged_a == "").to_be(false)
+        expect(sprof_publication_read_head(path).generation).to_equal(1)
+        expect(file_hash_sha256(path) ?? "").to_equal(valid_bytes)
+        expect(sprof_publication_commit(plan_b).status).to_equal("published")
+        expect(sprof_publication_materialize(path, plan_b.generation)).to_equal(2)
+        # A resumes at the commit point with its stale generation: refused.
+        expect(sprof_publication_commit_staged(plan_a, staged_a).status).to_equal("conflict")
+        # Retry of A's cohort lands once; a repeat of it lands nothing.
+        expect(sprof_publication_publish(path, "module", "w", "owner-a", body_a, true, 4).status).to_equal("published")
+        expect(sprof_publication_publish(path, "module", "w", "owner-a", body_a, true, 4).status).to_equal("already_published")
+        step("Check: Rejected append preserves previous bytes; no partial profile becomes admitted; capture ownership remains isolated; successful retry publishes one coherent sample cohort without duplicate identity.")
+        val head = sprof_publication_read_head(path)
+        expect(head.status).to_equal("admitted")
+        expect(head.generation).to_equal(3)
+        expect(head.cohorts.len()).to_equal(3)
+        expect(head.cohorts[1]).to_equal("owner-b")
+        expect(head.cohorts[2]).to_equal("owner-a")
+        expect(file_read(path)).to_equal(head.body)
+        val loaded = sprof_load_collection_profile_text(file_read(path), "module", "w")
+        expect(loaded.status).to_equal("loaded")
+        expect(loaded.samples.len()).to_equal(3)
+        var sizes: [i64] = []
+        for sample in loaded.samples:
+            sizes.push(sample.profile.size_p95)
+        sizes.sort()
+        expect(sizes).to_equal([1, 2, 6])
+        expect(owner_a.observation().size).to_equal(1)
+        expect(owner_b.observation().size).to_equal(6)
+        expect(owner_b.observation().lookups).to_equal(0)
+        expect(dir_remove_all(root)).to_be(true)
+
+    # @req REQ-PSC-005 REQ-PSC-006 REQ-PSC-007
+    # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC05
+    # Partial evidence (linear literal membership and its named key-contract refusals only):
+    # test/01_unit/compiler/mir_opt/collection_literal_membership_execution_spec.spl
+    # @status: NOT_IMPLEMENTED
+    it "should execute guarded typed optimizer lowering S7-I07-AC05":
+        step("Arrange: Typed generic set/map and collection/join fixtures include aggregate supported keys, guarded nested/hash/merge choices and a denied effect/order case.")
+        step("Act: Execute actual optimizer-to-MIR lowering with selected plans, then compare optimized and reference results/traces.")
+        step("Check: Produced execution uses the selected lowered algorithm, not only an advisory plan; results, duplicates, optional values, order and effects match; denied guards prevent substitution; unsupported key/equality/ordering contracts refuse clearly.")
+        fail("NOT_IMPLEMENTED S7-I07-AC05: execute guarded typed optimizer lowering")
+
+    # @req REQ-PSC-002 REQ-PSC-005 REQ-PSC-007
+    # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC06
+    it "should preserve semantics and bounds across transitions S7-I07-AC06":
+        step("Arrange: Empty/singleton/duplicate/mutating and adversarial-collision fixtures exercise representation transitions and a deterministic worst-case policy.")
+        step("Act: Execute transitions, iteration and geometric workloads at n, 2n, 4n and 8n with production counters.")
+        # Empty, singleton, duplicate and mutating fixtures, each started from
+        # every representation and switched Linear -> Hash -> Ordered -> Auto
+        # after every op; the model and value-copy ownership are checked each time.
+        for first in 0..4:
+            expect(_ac06_replay([], [], [], first)).to_equal(0)
+            expect(_ac06_replay([0], [5], [50], first)).to_equal(1)
+            expect(_ac06_replay([0, 0, 0, 1, 1], [3, 3, 3, 3, 3], [30, 31, 32, 0, 0], first)).to_equal(5)
+            var codes: [i64] = []
+            var op_keys: [i64] = []
+            var op_values: [i64] = []
+            # Keys arrive in a non-ascending permutation (7 and 5 are coprime
+            # to 12), so the sorted keys() contract is checked, not inherited.
+            for k in 0..12:
+                codes.push(0)
+                op_keys.push((k * 7) % 12)
+                op_values.push(k * 10)
+            for k in 0..12:
+                codes.push(if k % 2 == 0: 1 else: 0)
+                op_keys.push((k * 5) % 12)
+                op_values.push(k * 100)
+            codes.push(2)
+            op_keys.push(0)
+            op_values.push(0)
+            codes.push(0)
+            op_keys.push(7)
+            op_values.push(70)
+            expect(_ac06_replay(codes, op_keys, op_values, first)).to_equal(codes.len())
+        # Adversarial collisions: "alpha" and "e" share a bucket of the
+        # three-bucket text map, so the production probe/collision counters
+        # move the hash container to ordered storage with values intact.
+        val collide = AdaptiveSetProfile(linear_size_limit: 0, lookup_promotion_count: 1, allow_hash: true)
+        var text_map = AdaptiveTextMap.with_profile(collide)
+        expect(text_map.put("alpha", "value")).to_be(true)
+        expect(text_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        expect(text_map.get("e")).to_be_nil()
+        expect(text_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        expect(text_map.get("alpha")).to_equal(Some("value"))
+        expect(text_map.len()).to_equal(1)
+        step("Check: All supported transitions preserve values, ownership and iteration contracts; linear membership uses at most n comparisons; ordered costs meet the stated measured logarithmic/update bound; hash is never selected to satisfy a required deterministic worst-case bound.")
+        # Geometric sizes n=16..128. Ordered bounds as stated by
+        # test/05_perf/collections/profile_switchable_ordered_operation_count_spec.spl
+        # (lookup < 2h+2, insert < 4h+3, remove < 6h+3); its height table
+        # (128->13 ... 1024->19) is the 2*log2(n)-1 rule, extended here to 16..64.
+        val sizes = [16, 32, 64, 128]
+        val height_limits = [7, 9, 11, 13]
+        val no_hash = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 4, allow_hash: false)
+        for sample in 0..sizes.len():
+            val size = sizes[sample]
+            val h = height_limits[sample]
+            var linear: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+            linear.set_attribute(AdaptiveSetAttribute.Linear)
+            for key in 0..size:
+                linear.put(key as i64, key as i64)
+            expect(linear.contains_key((size - 1) as i64)).to_be(true)
+            expect(linear.linear_lookup_comparisons()).to_be_less_than(size + 1)
+            expect(linear.contains_key(size as i64)).to_be(false)
+            expect(linear.linear_lookup_comparisons()).to_equal(size)
+            # Deterministic worst-case policy: hash disallowed, a hot measured
+            # profile for this exact site/target selects ordered storage.
+            var det: AdaptiveMap<i64, i64> = AdaptiveMap.with_site_and_target(no_hash, "ac06://det#{size}", "ac06-target")
+            val prior = AdaptiveSetWorkloadProfile(
+                site_id: "ac06://det#{size}", target_profile_id: "ac06-target",
+                sample_count: 1, size_p95: size, lookup_count_p95: size * 4,
+                hit_count_p95: size * 4, miss_count_p95: 0
+            )
+            expect(det.apply_workload_profile(prior)).to_be(true)
+            var peak_insert: i64 = 0
+            for key in 0..size:
+                expect(det.put(key as i64, key as i64)).to_be(true)
+                expect(det.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+                if det.ordered_update_comparisons() > peak_insert:
+                    peak_insert = det.ordered_update_comparisons()
+            for key in 0..size:
+                expect(det.get(key as i64)).to_equal(Some(key as i64))
+                expect(det.selected_algorithm() == AdaptiveSetAlgorithm.Hash).to_be(false)
+            expect(det.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+            expect(det.ordered_tree_height()).to_be_less_than(h)
+            expect(peak_insert).to_be_greater_than(0)
+            expect(peak_insert).to_be_less_than(4 * h + 3)
+            expect(det.ordered_lookup_comparisons((size - 1) as i64)).to_be_less_than(2 * h + 2)
+            expect(det.ordered_lookup_comparisons(size as i64)).to_be_less_than(2 * h + 2)
+            expect(det.remove((size / 2) as i64)).to_equal(Some((size / 2) as i64))
+            expect(det.ordered_update_comparisons()).to_be_less_than(6 * h + 3)
+            expect(det.contains_key((size / 2) as i64)).to_be(false)
+            expect(det.len()).to_equal(size - 1)
+            expect(det.selected_algorithm() == AdaptiveSetAlgorithm.Hash).to_be(false)
+
+    # @req REQ-PSC-003 REQ-PSC-004
+    # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC07
+    # Partial evidence (sample bound, feedback-table searches for text set, typed and text maps only):
+    # test/01_unit/app/optimize/sprof_collection_admission_bound_spec.spl
+    # @status: NOT_IMPLEMENTED
+    it "should bound profile admission and hot path instrumentation S7-I07-AC07":
+        step("Arrange: Admit a bounded profile and record actual process/file instrumentation and compiler operation counts; control has 100001 samples.")
+        step("Act: Execute hot container operations and compile unaffected/affected typed sites after an identity/configuration change.")
+        step("Check: Hot operations perform zero file opens, shell calls, repo scans or global profile searches; 100001 samples are refused; analysis uses one local HIR traversal with bounded candidates and invalidates affected cached summaries/SCCs.")
+        fail("NOT_IMPLEMENTED S7-I07-AC07: bound profile admission and hot path instrumentation")
+
+    # @req REQ-PSC-008
+    # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC08
+    # @status: NOT_IMPLEMENTED
+    it "should join actual feedback execution and resources by host S7-I07-AC08":
+        step("Arrange: Source-matched admitted Windows-native and Linux/WSL runners plus each additionally claimed backend/target use the same fixture/profile identities and reviewed resource targets.")
+        step("Act: Join attribute, measurement, admission, guarded selection and actual execution receipts with allocation/copied-byte/RSS/warm-latency samples.")
+        step("Check: Every claimed host/backend demonstrates the whole chain and semantic equivalence; each representation/transition reports actual resource measurements against its reviewed target; missing target selection or host evidence prevents certification, never becomes a guessed threshold or PASS.")
+        fail("NOT_IMPLEMENTED S7-I07-AC08: join actual feedback execution and resources by host")

@@ -1,0 +1,114 @@
+"""
+## Purpose and audience
+Purpose: Pin `<select>` auto-width for multi-word `<option>` labels containing
+spaces against Chrome 159 at 1x and 4x.
+
+Blink's `LayoutMenuList` measures `<option>` text via `Font::Width` /
+`CachingWordShaper`, which shapes space-separated words independently and adds
+the unkerned space advance between them (so intra-word kerning like `AV` or
+`To` applies, while cross-space kerning like `(space, A)` in `Choice A` or
+`(A, space)` in `A B` does NOT apply). Measuring the whole option string in one
+call applied Liberation Sans's `-0.734 px` `(space, A)` kerning and made
+`<select><option>Choice A</option></select>` 1 CSS px narrow at 1x (76 vs 77)
+and 3 device px narrow at 4x (302 vs 305).
+
+Audience: web renderer form-control sizing (`simple_web_html_layout_renderer_layout_foundation.spl`).
+
+Chrome oracle (chromium-1255 / Chrome 159 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, k = 1 and 4, `font: 13.3333px Arial` ->
+Liberation Sans):
+
+| option label | spacing | Chrome 1x w | Chrome 4x w (dev px) |
+|---|---|---:|---:|
+| `Choice A` | none | 77 | 76.25 (305) |
+| `Choice A` | `letter-spacing:2px` | 93 | 92.25 (369) |
+| `Choice A` | `word-spacing:6px` | 83 | 82.25 (329) |
+| `Choice A` | `letter-spacing:-1px` | 69 | 68.25 (273) |
+| `A B` | none | 44 | 43.5 (174) |
+| `To A` | none | 49 | 48.75 (195) |
+| `Select one` | none | 85 | 85.25 (341) |
+| `Alpha` | none | 57 | 56.25 (225) |
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-FORMS-004 — multi-word <select> option labels measure space-separated words without cross-space kerning to match Chrome 159 at 1x and 4x.
+"""
+# @tag: unit, browser_engine, forms, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.nogc_sync_mut.sffi.io.{file_exists}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val LIB_SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+
+val PAGE_SELECT_1X: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.3333px Arial}} select{{padding:0;border:1px solid #767676}}</style></head><body><div><select id=\"s1\"><option>Choice A</option></select></div><div><select id=\"s2\" style=\"letter-spacing:2px\"><option>Choice A</option></select></div><div><select id=\"s3\" style=\"word-spacing:6px\"><option>Choice A</option></select></div><div><select id=\"s4\" style=\"letter-spacing:-1px\"><option>Choice A</option></select></div><div><select id=\"s5\"><option>A B</option></select></div><div><select id=\"s6\"><option>To A</option></select></div><div><select id=\"s7\"><option>Select one</option></select></div><div><select id=\"s8\"><option>Alpha</option></select></div></body></html>"
+
+val PAGE_SELECT_ABS: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.3333px Arial}} select{{position:absolute;left:10px;padding:0;border:1px solid #767676}}</style></head><body><select id=\"a1\" style=\"top:10px\"><option>Choice A</option></select><select id=\"a2\" style=\"top:40px\"><option>A B</option></select><select id=\"a3\" style=\"top:70px;letter-spacing:2px\"><option>Choice A</option></select><select id=\"a4\" style=\"top:100px;word-spacing:6px\"><option>Choice A</option></select><select id=\"a5\" style=\"top:130px;letter-spacing:-1px\"><option>Choice A</option></select><select id=\"a6\" style=\"top:160px\"><option>To A</option></select><select id=\"a7\" style=\"top:190px\"><option>Select one</option></select><select id=\"a8\" style=\"top:220px\"><option>Alpha</option></select></body></html>"
+
+fn _has_liberation() -> bool:
+    file_exists(LIB_SANS)
+
+fn _border_span_in_band(px: [u32], w: i32, y0: i32, y1: i32) -> text:
+    var min_x = w
+    var max_x = -1
+    var y = y0
+    while y < y1:
+        var x = 0
+        while x < w:
+            val p = px[y * w + x] & 0xFFFFFFu32
+            if p != 0xFFFFFFu32:
+                if x < min_x: min_x = x
+                if x > max_x: max_x = x
+            x = x + 1
+        y = y + 1
+    if max_x < 0:
+        return "none"
+    "{max_x - min_x + 1}"
+
+fn _abs_widths(k: i32) -> text:
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_SELECT_ABS, 300, 260, k, "cpu_simd")
+    val w = 300 * k
+    val w1 = _border_span_in_band(px, w, 10 * k, 35 * k)
+    val w2 = _border_span_in_band(px, w, 40 * k, 65 * k)
+    val w3 = _border_span_in_band(px, w, 70 * k, 95 * k)
+    val w4 = _border_span_in_band(px, w, 100 * k, 125 * k)
+    val w5 = _border_span_in_band(px, w, 130 * k, 155 * k)
+    val w6 = _border_span_in_band(px, w, 160 * k, 185 * k)
+    val w7 = _border_span_in_band(px, w, 190 * k, 215 * k)
+    val w8 = _border_span_in_band(px, w, 220 * k, 245 * k)
+    "{w1} {w2} {w3} {w4} {w5} {w6} {w7} {w8}"
+
+describe "Multi-word <select> option width matches Chrome 159 at 1x and 4x":
+    it "AC-1: 1x layout widths for spaced and unspaced multi-word options":
+        if not _has_liberation():
+            skip("select_space_word_width_chrome159_spec", "Liberation Sans font file not present")
+            return
+        val got = (
+            simple_web_layout_debug_layout_by_id(PAGE_SELECT_1X, 300, 300, "s1", "w") + " " +
+            simple_web_layout_debug_layout_by_id(PAGE_SELECT_1X, 300, 300, "s2", "w") + " " +
+            simple_web_layout_debug_layout_by_id(PAGE_SELECT_1X, 300, 300, "s3", "w") + " " +
+            simple_web_layout_debug_layout_by_id(PAGE_SELECT_1X, 300, 300, "s4", "w") + " " +
+            simple_web_layout_debug_layout_by_id(PAGE_SELECT_1X, 300, 300, "s5", "w") + " " +
+            simple_web_layout_debug_layout_by_id(PAGE_SELECT_1X, 300, 300, "s6", "w") + " " +
+            simple_web_layout_debug_layout_by_id(PAGE_SELECT_1X, 300, 300, "s7", "w") + " " +
+            simple_web_layout_debug_layout_by_id(PAGE_SELECT_1X, 300, 300, "s8", "w")
+        )
+        expect(got).to_equal("77 93 83 69 44 49 85 57")
+
+    it "AC-2: 1x painted <select> box widths match Chrome 159":
+        if not _has_liberation():
+            skip("select_space_word_width_chrome159_spec", "Liberation Sans font file not present")
+            return
+        expect(_abs_widths(1)).to_equal("77 44 93 83 69 49 85 57")
+
+    it "AC-3: 4x painted <select> device widths match Chrome 159":
+        if not _has_liberation():
+            skip("select_space_word_width_chrome159_spec", "Liberation Sans font file not present")
+            return
+        expect(_abs_widths(4)).to_equal("305 174 369 329 273 195 341 225")

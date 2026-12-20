@@ -1,0 +1,202 @@
+"""
+## Purpose and audience
+Purpose: Microbenchmark suite for core Simple interpreter hot paths (`value.spl`,
+`ops.spl`, `env.spl`, `eval_tables.spl`), capturing exact elapsed microseconds
+and value-arena slot growth across struct field lookup, chained hashmap probing,
+unboxed integer arithmetic loops, scope push/pop reuse, and owner/caller function
+table lookups.
+Audience: compiler and runtime engineers optimizing `src/compiler/10.frontend/core/interpreter/`.
+
+## Operator workflow
+Run `bin/simple test --no-db test/05_perf/interp/core_interp_hotpath_perf_spec.spl`
+from the repo root (or with `SIMPLE_BINARY` set when qualifying a seed).
+
+## Compatibility and limitations
+Benchmarks run in pure interpreter mode against the core interpreter modules
+directly and print `[hotpath-bench]` timing lines for before/after comparison.
+"""
+# @manual_section: core-interp-hotpath-perf
+# @req REQ-INTERP-PERF-001 struct field upsert and lookup scaling
+# @req REQ-INTERP-PERF-002 chained symbol hashmap probing
+# @req REQ-INTERP-PERF-003 core integer arithmetic loop and arena slot growth
+# @req REQ-INTERP-PERF-004 scope push/define/lookup/pop cycle cost
+# @req REQ-INTERP-PERF-005 owned/caller function table lookup scaling
+
+use std.spec.{describe, it, expect, step}
+use compiler.core.interpreter.value.{
+    val_reset, val_init_cache, val_count, val_make_struct, val_make_int,
+    val_get_int, val_get_bool, val_struct_upsert_field,
+    val_struct_find_field_idx, val_struct_get_field, val_struct_get_field_idx
+}
+use compiler.core.interpreter.ops.{val_add, val_sub, val_mul, val_lt}
+use compiler.core.interpreter.env.{
+    env_init, env_push_scope, env_pop_scope, env_define, env_lookup
+}
+use compiler.core.interpreter.eval_tables.{
+    func_table_reset, func_table_register_owned, func_table_lookup_owned,
+    func_import_binding_register, func_resolve_for_caller
+}
+use compiler.core.interpreter.hashmap.{HM_SIZE, SCOPE_HM_SIZE, hm_hash_text, hm_make_global_buckets}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+describe "Core Simple interpreter hot-path budgets":
+    """
+    Measures deterministic core-interpreter hot paths and verifies functional
+    oracles alongside timing and arena-growth telemetry.
+    """
+
+    it "benchmarks large struct field upsert and lookup scaling":
+        # @req REQ-INTERP-PERF-001
+        step("Upsert and look up 250 fields on a core interpreter struct value")
+        val_reset()
+        val_init_cache()
+        val sv = val_make_struct("BigRow", [], [])
+        val t1 = rt_time_now_unix_micros()
+        var k: i64 = 0
+        while k < 250:
+            val_struct_upsert_field(sv, "field_{k}", val_make_int(k * 3))
+            k = k + 1
+        var sum: i64 = 0
+        k = 0
+        while k < 250:
+            val idx = val_struct_find_field_idx(sv, "field_{k}")
+            expect(idx >= 0).to_equal(true)  # oracle: each inserted field must resolve by name
+            sum = sum + val_get_int(val_struct_get_field_idx(sv, idx))
+            k = k + 1
+        k = 0
+        while k < 250:
+            sum = sum + val_get_int(val_struct_get_field(sv, "field_{k}"))
+            k = k + 1
+        val dt_struct = rt_time_now_unix_micros() - t1
+        print "[hotpath-bench] val_struct_upsert_find_250: {dt_struct} us (sum={sum})"
+        expect(sum).to_equal(186750)  # oracle: 2 * sum_{k=0}^{249} (3*k) = 6 * 249 * 250 / 2 = 186750
+        expect(dt_struct >= 0).to_equal(true)  # oracle: monotonic timer delta must be non-negative
+
+    it "benchmarks chained symbol hashmap probe cost at 800 entries":
+        # @req REQ-INTERP-PERF-002
+        step("Populate an HM_SIZE-bucket chained table with 800 symbol keys and probe 4 rounds")
+        var keys: [text] = []
+        var i: i64 = 0
+        while i < 800:
+            keys.push("sym_module_fn_{i}")
+            i = i + 1
+        val t0 = rt_time_now_unix_micros()
+        var buckets = hm_make_global_buckets()
+        var nexts: [i64] = []
+        var entry_keys: [text] = []
+        i = 0
+        while i < keys.len():
+            val key = keys[i]
+            val b = hm_hash_text(key) % HM_SIZE
+            nexts.push(buckets[b])
+            buckets[b] = entry_keys.len()
+            entry_keys.push(key)
+            i = i + 1
+        var total_steps: i64 = 0
+        var hits: i64 = 0
+        var r: i64 = 0
+        while r < 4:
+            var j: i64 = 0
+            while j < keys.len():
+                val q = keys[j]
+                var cur = buckets[hm_hash_text(q) % HM_SIZE]
+                while cur >= 0:
+                    total_steps = total_steps + 1
+                    if entry_keys[cur] == q:
+                        hits = hits + 1
+                        break
+                    cur = nexts[cur]
+                j = j + 1
+            r = r + 1
+        val dt = rt_time_now_unix_micros() - t0
+        print "[hotpath-bench] hashmap_chain_probe_800: {dt} us (buckets={HM_SIZE}, scope_buckets={SCOPE_HM_SIZE}, steps={total_steps})"
+        expect(hits).to_equal(3200)  # oracle: 4 rounds * 800 keys = 3200 exact hits
+        expect(dt >= 0).to_equal(true)  # oracle: monotonic timer delta must be non-negative
+
+    it "benchmarks core integer arithmetic loop outside small-int cache and tracks arena growth":
+        # @req REQ-INTERP-PERF-003
+        step("Run 20,000 integer arithmetic/comparison ops (5000 x 4 ops) outside 0..255")
+        val_reset()
+        val_init_cache()
+        val c_add = val_make_int(1000)
+        val c_sub = val_make_int(997)
+        val c_mul_a = val_make_int(300)
+        val c_mul_b = val_make_int(301)
+        val c_lim = val_make_int(10000000)
+        var acc = val_make_int(1000)
+        val before_count = val_count()
+        val t0 = rt_time_now_unix_micros()
+        var i: i64 = 0
+        while i < 5000:
+            val s1 = val_add(acc, c_add)
+            val s2 = val_sub(s1, c_sub)
+            val prod = val_mul(c_mul_a, c_mul_b)
+            val ok = val_lt(s2, c_lim)
+            if val_get_bool(ok):
+                acc = s2
+            else:
+                acc = prod
+            i = i + 1
+        val dt = rt_time_now_unix_micros() - t0
+        val growth = val_count() - before_count
+        val final_val = val_get_int(acc)
+        print "[hotpath-bench] core_int_arith_loop_20k: {dt} us (acc={final_val}, arena_growth={growth})"
+        expect(final_val).to_equal(16000)  # oracle: 1000 + 5000 * (1000 - 997) = 16000
+        expect(growth >= 0).to_equal(true)  # oracle: arena slot growth must be non-negative
+        expect(dt >= 0).to_equal(true)  # oracle: monotonic timer delta must be non-negative
+
+    it "benchmarks scope push, define, lookup, and pop cycles":
+        # @req REQ-INTERP-PERF-004
+        step("Run 5,000 env_push_scope / env_define / env_lookup / env_pop_scope cycles")
+        val_reset()
+        val_init_cache()
+        env_init()
+        val v = val_make_int(500)
+        var sum: i64 = 0
+        val t0 = rt_time_now_unix_micros()
+        var i: i64 = 0
+        while i < 5000:
+            env_push_scope()
+            env_define("loop_x", v)
+            val got = env_lookup("loop_x")
+            sum = sum + val_get_int(got)
+            env_pop_scope()
+            i = i + 1
+        val dt = rt_time_now_unix_micros() - t0
+        print "[hotpath-bench] core_scope_push_pop_5k: {dt} us (sum={sum})"
+        expect(sum).to_equal(2500000)  # oracle: 5000 * 500 = 2500000
+        expect(dt >= 0).to_equal(true)  # oracle: monotonic timer delta must be non-negative
+
+    it "benchmarks owned and caller-routed function table lookups":
+        # @req REQ-INTERP-PERF-005
+        step("Register 64 owned functions with import routes and perform 2,000 lookups")
+        func_table_reset()
+        var owners: [text] = []
+        var names: [text] = []
+        var k: i64 = 0
+        while k < 64:
+            val owner = "src/mod_{k}.spl"
+            val name = "fn_{k}"
+            owners.push(owner)
+            names.push(name)
+            func_table_register_owned(owner, name, 1000 + k)
+            func_import_binding_register("src/caller.spl", name, owner)
+            k = k + 1
+        var hits: i64 = 0
+        var total_id: i64 = 0
+        val t0 = rt_time_now_unix_micros()
+        var i: i64 = 0
+        while i < 1000:
+            val idx = i % 64
+            val d1 = func_table_lookup_owned(owners[idx], names[idx])
+            val d2 = func_resolve_for_caller("src/caller.spl", names[idx])
+            if d1 >= 0 and d1 == d2:
+                hits = hits + 1
+                total_id = total_id + d1
+            i = i + 1
+        val dt = rt_time_now_unix_micros() - t0
+        print "[hotpath-bench] core_func_table_lookup_2k: {dt} us (hits={hits}, sum={total_id})"
+        expect(hits).to_equal(1000)  # oracle: all 1000 pairs of owned + caller lookups resolve identically
+        expect(total_id).to_equal(1031020)  # oracle: 15 * sum(1000..1063) + sum(1000..1039) = 1031020
+        expect(dt >= 0).to_equal(true)  # oracle: monotonic timer delta must be non-negative

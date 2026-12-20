@@ -1,0 +1,74 @@
+# Validate the complete set of archive destinations before any staging writes.
+use std.common.archive.ustar.{UstarFile}
+use std.common.cache_path_policy_v1.{cache_path_policy_v1}
+use std.common.string_core.{str_to_lower}
+
+fn validate_archive_path(path: text) -> Result<bool, text>:
+    val checked = cache_path_policy_v1(path)
+    if not checked.accepted:
+        return Err("Invalid package archive path: {checked.error_code}")
+    var index = 0
+    while index < path.byte_len():
+        val byte = path.byte_at(index)
+        if byte < 32 or byte == 127 or byte == 34 or byte == 42 or byte == 60 or byte == 62 or byte == 63 or byte == 124:
+            return Err("Disallowed byte in package archive path")
+        index = index + 1
+    for segment in path.split("/"):
+        val stem = str_to_lower(segment.split(".")[0].trim())
+        if stem == "con" or stem == "prn" or stem == "aux" or stem == "nul" or stem == "conin$" or stem == "conout$":
+            return Err("Reserved device name in package archive path")
+        if stem.starts_with("com") or stem.starts_with("lpt"):
+            val length = stem.byte_len()
+            if length == 4:
+                val digit = stem.byte_at(3)
+                if digit >= 49 and digit <= 57:
+                    return Err("Reserved device name in package archive path")
+            # Windows also treats U+00B9, U+00B2 and U+00B3 as device digits.
+            if length == 5 and stem.byte_at(3) == 194:
+                val digit = stem.byte_at(4)
+                if digit == 185 or digit == 178 or digit == 179:
+                    return Err("Reserved device name in package archive path")
+        if segment.byte_len() > 255:
+            return Err("Package archive path component is too long")
+    Ok(true)
+
+# Shared incremental destination inventory. Buffered and streaming consumers
+# use identical host-path collision rules without rescanning previous members.
+pub class PackageArchivePathSetV1:
+    var file_paths: Dict<text, bool>
+    var directories: Dict<text, text>
+
+    static fn create() -> PackageArchivePathSetV1:
+        PackageArchivePathSetV1(file_paths: {}, directories: {})
+
+    me accept(path: text) -> Result<(), text>:
+        validate_archive_path(path)?
+        val key = str_to_lower(path)
+        if self.file_paths.contains_key(key) or self.directories.contains_key(key):
+            return Err("Conflicting package archive path: {path}")
+        var parent = ""
+        val components = path.split("/")
+        var index = 0
+        while index < components.len() - 1:
+            val component = components[index]
+            if parent == "":
+                parent = component
+            else:
+                parent = parent + "/" + component
+            val folded_parent = str_to_lower(parent)
+            if self.file_paths.contains_key(folded_parent):
+                return Err("Package archive file conflicts with a directory: {parent}")
+            if self.directories.contains_key(folded_parent):
+                if self.directories[folded_parent] != parent:
+                    return Err("Conflicting package archive directory spelling: {parent}")
+            else:
+                self.directories[folded_parent] = parent
+            index = index + 1
+        self.file_paths[key] = true
+        Ok(())
+
+pub fn validate_package_archive_paths(files: [UstarFile]) -> Result<(), text>:
+    var paths = PackageArchivePathSetV1.create()
+    for file in files:
+        paths.accept(file.path)?
+    Ok(())

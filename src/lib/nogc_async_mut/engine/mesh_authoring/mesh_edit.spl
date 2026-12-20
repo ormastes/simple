@@ -1,0 +1,321 @@
+# Reversible mesh edit commands for the engine mesh owner (WP-21).
+#
+# Undo/redo reuses the scene editor's existing stack,
+# `std.common.command.history.CommandHistory` (EditorApp.command_history);
+# there is no second undo system. Each command is stored as its history
+# label, a self-contained text encoding (`mesh_edit_encode`) that carries the
+# exact before/after data: floats use the shortest round-trip decimal, so
+# undo restores positions bit-for-bit (never `position - delta`).
+#
+# A face is one triangle of `MeshData.indices` (face k = indices[3k..3k+3]).
+# Validation (fail closed, mesh unchanged on error):
+#   - vertex / face indices in range;
+#   - a new face has 3 distinct vertices and non-zero area (exact cross
+#     product of its edge vectors is not the zero vector);
+#   - deleting a face removes exactly its 3 indices, so no index ever refers
+#     past the vertex array (re-checked by `mesh_validate` after every apply);
+#   - applying a command checks the mesh still holds the command's "before"
+#     state (vertex position / face corners), so a stale history entry is
+#     refused instead of corrupting the mesh.
+
+use std.common.engine.math3d.{Vec3}
+use std.common.command.history.{CommandHistory}
+use std.nogc_async_mut.engine.component.mesh.{Vertex3D, MeshData, compute_aabb}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_obj.{obj_number_text, obj_parse_number}
+
+val MESH_EDIT_MOVE_VERTEX = 1
+val MESH_EDIT_INSERT_FACE = 2
+val MESH_EDIT_DELETE_FACE = 3
+
+class MeshEditCommand:
+    kind: i64
+    index: i64
+    a: i64
+    b: i64
+    c: i64
+    from_pos: Vec3
+    to_pos: Vec3
+
+# ----------------------------------------------------------------------------
+# Validation
+# ----------------------------------------------------------------------------
+
+fn mesh_face_count(mesh: MeshData) -> i64:
+    mesh.indices.len() / 3
+
+fn mesh_validate(mesh: MeshData) -> Result<Nil, text>:
+    if mesh.indices.len() % 3 != 0:
+        return Err("index count {mesh.indices.len()} is not a multiple of 3")
+    var i = 0
+    while i < mesh.indices.len():
+        val idx = mesh.indices[i]
+        if idx < 0 or idx >= mesh.vertices.len():
+            return Err("dangling index {idx} at slot {i} ({mesh.vertices.len()} vertices)")
+        i = i + 1
+    Ok(())
+
+fn _check_vertex(mesh: MeshData, v: i64) -> Result<Nil, text>:
+    if v < 0 or v >= mesh.vertices.len():
+        return Err("vertex {v} out of range ({mesh.vertices.len()} vertices)")
+    Ok(())
+
+fn _check_triangle(mesh: MeshData, a: i64, b: i64, c: i64) -> Result<Nil, text>:
+    _check_vertex(mesh, a)?
+    _check_vertex(mesh, b)?
+    _check_vertex(mesh, c)?
+    if a == b or b == c or a == c:
+        return Err("degenerate face ({a}, {b}, {c}): repeated vertex")
+    val pa = mesh.vertices[a].position
+    val e1 = mesh.vertices[b].position.sub(pa)
+    val e2 = mesh.vertices[c].position.sub(pa)
+    val n = e1.cross(e2)
+    if n.x == 0.0 and n.y == 0.0 and n.z == 0.0:
+        return Err("degenerate face ({a}, {b}, {c}): zero area")
+    Ok(())
+
+# ----------------------------------------------------------------------------
+# Command construction (validates against the current mesh)
+# ----------------------------------------------------------------------------
+
+fn mesh_edit_move_vertex(mesh: MeshData, vertex: i64, to_pos: Vec3) -> Result<MeshEditCommand, text>:
+    _check_vertex(mesh, vertex)?
+    if not (to_pos.x - to_pos.x == 0.0 and to_pos.y - to_pos.y == 0.0 and to_pos.z - to_pos.z == 0.0):
+        return Err("vertex {vertex} target position is not finite")
+    Ok(MeshEditCommand(kind: MESH_EDIT_MOVE_VERTEX, index: vertex, a: 0, b: 0, c: 0,
+        from_pos: mesh.vertices[vertex].position, to_pos: to_pos))
+
+fn mesh_edit_add_face(mesh: MeshData, a: i64, b: i64, c: i64) -> Result<MeshEditCommand, text>:
+    _check_triangle(mesh, a, b, c)?
+    Ok(MeshEditCommand(kind: MESH_EDIT_INSERT_FACE, index: mesh_face_count(mesh), a: a, b: b, c: c,
+        from_pos: Vec3.zero(), to_pos: Vec3.zero()))
+
+fn mesh_edit_delete_face(mesh: MeshData, face: i64) -> Result<MeshEditCommand, text>:
+    if face < 0 or face >= mesh_face_count(mesh):
+        return Err("face {face} out of range ({mesh_face_count(mesh)} faces)")
+    val base = face * 3
+    Ok(MeshEditCommand(kind: MESH_EDIT_DELETE_FACE, index: face,
+        a: mesh.indices[base], b: mesh.indices[base + 1], c: mesh.indices[base + 2],
+        from_pos: Vec3.zero(), to_pos: Vec3.zero()))
+
+fn mesh_edit_invert(cmd: MeshEditCommand) -> MeshEditCommand:
+    if cmd.kind == MESH_EDIT_MOVE_VERTEX:
+        return MeshEditCommand(kind: cmd.kind, index: cmd.index, a: 0, b: 0, c: 0,
+            from_pos: cmd.to_pos, to_pos: cmd.from_pos)
+    var kind = MESH_EDIT_INSERT_FACE
+    if cmd.kind == MESH_EDIT_INSERT_FACE:
+        kind = MESH_EDIT_DELETE_FACE
+    MeshEditCommand(kind: kind, index: cmd.index, a: cmd.a, b: cmd.b, c: cmd.c,
+        from_pos: cmd.from_pos, to_pos: cmd.to_pos)
+
+# ----------------------------------------------------------------------------
+# Apply (pure: returns a new MeshData; the input is never mutated)
+# ----------------------------------------------------------------------------
+
+fn _with(mesh: MeshData, verts: [Vertex3D], idxs: [i64]) -> MeshData:
+    compute_aabb(MeshData(vertices: verts, indices: idxs, aabb_min: Vec3.zero(), aabb_max: Vec3.zero()))
+
+fn _same(p: Vec3, q: Vec3) -> bool:
+    p.x == q.x and p.y == q.y and p.z == q.z
+
+fn mesh_edit_apply(mesh: MeshData, cmd: MeshEditCommand) -> Result<MeshData, text>:
+    var out = mesh
+    if cmd.kind == MESH_EDIT_MOVE_VERTEX:
+        _check_vertex(mesh, cmd.index)?
+        if not _same(mesh.vertices[cmd.index].position, cmd.from_pos):
+            return Err("stale move: vertex {cmd.index} is not at the recorded position")
+        var verts: [Vertex3D] = []
+        var i = 0
+        while i < mesh.vertices.len():
+            val v = mesh.vertices[i]
+            if i == cmd.index:
+                verts.push(Vertex3D.with_color(cmd.to_pos, v.normal, v.uv_x, v.uv_y, v.color))
+            else:
+                verts.push(v)
+            i = i + 1
+        var idxs: [i64] = []
+        for x in mesh.indices:
+            idxs.push(x)
+        out = _with(mesh, verts, idxs)
+    elif cmd.kind == MESH_EDIT_INSERT_FACE:
+        if cmd.index < 0 or cmd.index > mesh_face_count(mesh):
+            return Err("insert position {cmd.index} out of range ({mesh_face_count(mesh)} faces)")
+        _check_vertex(mesh, cmd.a)?
+        _check_vertex(mesh, cmd.b)?
+        _check_vertex(mesh, cmd.c)?
+        var idxs: [i64] = []
+        var i = 0
+        while i <= mesh.indices.len():
+            if i == cmd.index * 3:
+                idxs.push(cmd.a)
+                idxs.push(cmd.b)
+                idxs.push(cmd.c)
+            if i < mesh.indices.len():
+                idxs.push(mesh.indices[i])
+            i = i + 1
+        out = _with(mesh, mesh.vertices, idxs)
+    elif cmd.kind == MESH_EDIT_DELETE_FACE:
+        if cmd.index < 0 or cmd.index >= mesh_face_count(mesh):
+            return Err("face {cmd.index} out of range ({mesh_face_count(mesh)} faces)")
+        val base = cmd.index * 3
+        if mesh.indices[base] != cmd.a or mesh.indices[base + 1] != cmd.b or mesh.indices[base + 2] != cmd.c:
+            return Err("stale delete: face {cmd.index} is not ({cmd.a}, {cmd.b}, {cmd.c})")
+        var idxs: [i64] = []
+        var i = 0
+        while i < mesh.indices.len():
+            if i < base or i >= base + 3:
+                idxs.push(mesh.indices[i])
+            i = i + 1
+        out = _with(mesh, mesh.vertices, idxs)
+    else:
+        return Err("unknown mesh edit kind {cmd.kind}")
+    mesh_validate(out)?
+    Ok(out)
+
+# ----------------------------------------------------------------------------
+# History label encoding
+# ----------------------------------------------------------------------------
+
+fn _vec_text(p: Vec3) -> text:
+    "{obj_number_text(p.x)},{obj_number_text(p.y)},{obj_number_text(p.z)}"
+
+fn mesh_edit_encode(cmd: MeshEditCommand) -> text:
+    if cmd.kind == MESH_EDIT_MOVE_VERTEX:
+        return "mesh.move_vertex {cmd.index} {_vec_text(cmd.from_pos)} {_vec_text(cmd.to_pos)}"
+    var name = "mesh.insert_face"
+    if cmd.kind == MESH_EDIT_DELETE_FACE:
+        name = "mesh.delete_face"
+    "{name} {cmd.index} {cmd.a},{cmd.b},{cmd.c}"
+
+fn _int(t: text) -> Result<i64, text>:
+    val r = t.to_int()
+    if r.is_none():
+        return Err("bad integer '{t}' in mesh edit label")
+    Ok(r.unwrap())
+
+fn _vec(t: text) -> Result<Vec3, text>:
+    val parts = t.split(",")
+    if parts.len() != 3:
+        return Err("bad vector '{t}' in mesh edit label")
+    # Validated parse: `to_float` alone decodes junk like "a" as 0.0.
+    Ok(Vec3(x: obj_parse_number(parts[0])?, y: obj_parse_number(parts[1])?, z: obj_parse_number(parts[2])?))
+
+fn mesh_edit_decode(label: text) -> Result<MeshEditCommand, text>:
+    val toks = label.split(" ")
+    if toks.len() == 4 and toks[0] == "mesh.move_vertex":
+        return Ok(MeshEditCommand(kind: MESH_EDIT_MOVE_VERTEX, index: _int(toks[1])?, a: 0, b: 0, c: 0,
+            from_pos: _vec(toks[2])?, to_pos: _vec(toks[3])?))
+    if toks.len() == 3 and (toks[0] == "mesh.insert_face" or toks[0] == "mesh.delete_face"):
+        val tri = toks[2].split(",")
+        if tri.len() != 3:
+            return Err("bad face '{toks[2]}' in mesh edit label")
+        var kind = MESH_EDIT_INSERT_FACE
+        if toks[0] == "mesh.delete_face":
+            kind = MESH_EDIT_DELETE_FACE
+        return Ok(MeshEditCommand(kind: kind, index: _int(toks[1])?, a: _int(tri[0])?, b: _int(tri[1])?,
+            c: _int(tri[2])?, from_pos: Vec3.zero(), to_pos: Vec3.zero()))
+    Err("not a mesh edit label: '{label}'")
+
+# ----------------------------------------------------------------------------
+# Editor session: mesh + the shared CommandHistory
+# ----------------------------------------------------------------------------
+
+class MeshEditSession:
+    mesh: MeshData
+    history: CommandHistory
+
+impl MeshEditSession:
+    static fn new(mesh: MeshData) -> MeshEditSession:
+        MeshEditSession(mesh: mesh, history: CommandHistory.with_defaults())
+
+    static fn with_history(mesh: MeshData, history: CommandHistory) -> MeshEditSession:
+        MeshEditSession(mesh: mesh, history: history)
+
+    me perform(cmd: MeshEditCommand) -> Result<Nil, text>:
+        val next = mesh_edit_apply(me.mesh, cmd)?
+        me.mesh = next
+        me.history.push_command(mesh_edit_encode(cmd))
+        Ok(())
+
+    me undo() -> Result<Nil, text>:
+        val label = me.history.undo()
+        if label == "":
+            return Err("nothing to undo")
+        val decoded = mesh_edit_decode(label)
+        if decoded.is_err():
+            me.history.redo()
+            return Err(decoded.unwrap_err())
+        val applied = mesh_edit_apply(me.mesh, mesh_edit_invert(decoded.unwrap()))
+        if applied.is_err():
+            me.history.redo()
+            return Err(applied.unwrap_err())
+        me.mesh = applied.unwrap()
+        Ok(())
+
+    me redo() -> Result<Nil, text>:
+        val label = me.history.redo()
+        if label == "":
+            return Err("nothing to redo")
+        val decoded = mesh_edit_decode(label)
+        if decoded.is_err():
+            me.history.undo()
+            return Err(decoded.unwrap_err())
+        val applied = mesh_edit_apply(me.mesh, decoded.unwrap())
+        if applied.is_err():
+            me.history.undo()
+            return Err(applied.unwrap_err())
+        me.mesh = applied.unwrap()
+        Ok(())
+
+# ----------------------------------------------------------------------------
+# Multi-vertex translate with snapshot undo
+# ----------------------------------------------------------------------------
+
+class VertexEdit:
+    ids: [i64]
+    positions: [Vec3]
+
+fn capture_vertex_edit(mesh: MeshData, ids: [i64]) -> VertexEdit:
+    var ps: [Vec3] = []
+    for id in ids:
+        ps.push(mesh.vertices[id].position)
+    VertexEdit(ids: ids, positions: ps)
+
+fn _contains(ids: [i64], v: i64) -> i64:
+    var k = 0
+    while k < ids.len():
+        if ids[k] == v:
+            return k
+        k = k + 1
+    -1
+
+fn translate_vertices(mesh: MeshData, ids: [i64], delta: Vec3) -> MeshData:
+    var verts: [Vertex3D] = []
+    var i = 0
+    while i < mesh.vertices.len():
+        val v = mesh.vertices[i]
+        if _contains(ids, i) >= 0:
+            verts.push(Vertex3D.with_color(v.position.add(delta), v.normal, v.uv_x, v.uv_y, v.color))
+        else:
+            verts.push(v)
+        i = i + 1
+    _with(mesh, verts, mesh.indices)
+
+fn undo_vertex_edit(mesh: MeshData, edit: VertexEdit) -> MeshData:
+    """Restore the captured snapshot exactly (not `position - delta`)."""
+    var verts: [Vertex3D] = []
+    var i = 0
+    while i < mesh.vertices.len():
+        val v = mesh.vertices[i]
+        val k = _contains(edit.ids, i)
+        if k >= 0:
+            verts.push(Vertex3D.with_color(edit.positions[k], v.normal, v.uv_x, v.uv_y, v.color))
+        else:
+            verts.push(v)
+        i = i + 1
+    _with(mesh, verts, mesh.indices)
+
+export MESH_EDIT_MOVE_VERTEX, MESH_EDIT_INSERT_FACE, MESH_EDIT_DELETE_FACE
+export MeshEditCommand, MeshEditSession, VertexEdit
+export mesh_face_count, mesh_validate, mesh_edit_move_vertex, mesh_edit_add_face, mesh_edit_delete_face
+export mesh_edit_invert, mesh_edit_apply, mesh_edit_encode, mesh_edit_decode
+export capture_vertex_edit, translate_vertices, undo_vertex_edit

@@ -1,0 +1,48 @@
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.traceability.execution_config.{validate_trace_execution_configuration}
+
+fn _gate_source(path: text, content: text) -> TraceSpecSource:
+    TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+
+describe "Trace source gate disposition":
+    it "binds a complete ungated shard while retaining worker admission checks":
+        val opts = parse_test_args(["--timeout=90", "--no-cache"])
+        val paths = ["a_spec.spl", "b_spec.spl"]
+        val a = _gate_source(paths[0], "ordinary")
+        val b = _gate_source(paths[1], "# 한글")
+        val plain = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [a, b]).unwrap()
+        expect(plain.configuration.unresolved_fields.contains("feature_gate_disposition")).to_equal(false)
+        expect(plain.configuration.unresolved_fields).to_contain("worker_environment")
+        expect(validate_trace_execution_configuration(plain.configuration).is_err()).to_equal(true)
+        val missing = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1).unwrap()
+        expect(missing.configuration.unresolved_fields).to_contain("feature_gate_disposition")
+
+    it "retains the gate for a feature or platform on either member":
+        val opts = parse_test_args(["--timeout=90", "--no-cache"])
+        val paths = ["a_spec.spl", "b_spec.spl"]
+        val a = _gate_source(paths[0], "ordinary")
+        val b = _gate_source(paths[1], "ordinary")
+        val gated = _gate_source(paths[1], "# @" + "tag:requires-hwir")
+        val os = _gate_source(paths[0], "  # @" + "platform: linux")
+        val plain = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [a, b]).unwrap()
+        val feature = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [a, gated]).unwrap()
+        val platform = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [os, b]).unwrap()
+        expect(feature.configuration.unresolved_fields).to_contain("feature_gate_disposition")
+        expect(platform.configuration.unresolved_fields).to_contain("feature_gate_disposition")
+        expect(feature.configuration_id == plain.configuration_id).to_equal(false)
+        expect(platform.configuration_id == plain.configuration_id).to_equal(false)
+
+    it "keeps empty snapshots unresolved and rejects a stale gate digest":
+        val opts = parse_test_args(["--timeout=90"])
+        val paths = ["a_spec.spl"]
+        val empty = _gate_source(paths[0], "")
+        val result = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [empty]).unwrap()
+        expect(result.configuration.unresolved_fields).to_contain("feature_gate_disposition")
+        var stale = _gate_source(paths[0], "# @" + "tag:requires-hwir")
+        stale.content = "ordinary"
+        val changed = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [stale])
+        expect(changed.unwrap_err()).to_equal("trace source digest mismatch")

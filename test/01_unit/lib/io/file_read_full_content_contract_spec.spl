@@ -1,0 +1,107 @@
+# Purpose and audience: stdlib I/O owners; prevention spec for the JIT-only
+# file_read regression.
+# @req BUG-smux_owner_jit_file_read_empty_2026-11-04
+# Tracks: smux_owner_jit_file_read_empty_2026-11-04
+# @tag:unix
+"""
+# file_read returns the whole file in every lane
+
+Prevention spec for `smux_owner_jit_file_read_empty_2026-11-04`. The
+reproducer (`test/01_unit/lib/text/text_bytes_jit_concat_spec.spl`) pins the
+byte concat itself. This spec pins the contract the bug broke at the API
+the smux owner actually calls: `file_read_result` is `Ok` with the exact
+content for an empty, a small, a chunk-straddling UTF-8, a multi-chunk
+(>8 KiB, three read chunks) and a binary file, and an absent file is an
+`Err` (never an `Ok("")` that looks like an empty file).
+
+The original bug was JIT-only: every multi-chunk append in
+`FileTextSession.read()` went through `text_bytes_concat_checked` ->
+`rt_array_concat`, the JIT refused the correct result, and
+`file_read_result` returned `Err("file text input allocation failed")`, so
+`file_read` gave "". The spec therefore runs a probe in a strict-JIT child
+(`SIMPLE_JIT_STRICT=1`, so a silent interpreter fallback is a hard error, not
+a pass) and in an interpreter child, and requires identical exact lines.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io.{process_run, env_get}
+use std.io_runtime.{file_write, file_read, file_read_result, file_delete, time_now_unix_micros}
+
+val PROBE = "test/fixtures/io_runtime/file_read_full_content_probe.spl"
+
+val EXPECTED_LINES: [text] = [
+    "empty ok len=0 same=true",
+    "small ok len=16 same=true",
+    "small file_read=hello smux owner",
+    "straddle ok len=8292 same=true",
+    "large ok len=25600 same=true",
+    "large file_read_len=25600",
+    "binary ok len=20000 same=true",
+    "absent err",
+    "absent nullable_none=true",
+    "probe done"
+]
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn run_probe(env_prefix: text) -> text:
+    val command = env_prefix + " " + simple_binary() + " run " + PROBE
+    val (stdout, stderr, _code) = process_run("/bin/sh", ["-c", command])
+    stdout + stderr
+
+fn missing_lines(output: text) -> [text]:
+    var missing: [text] = []
+    for line in EXPECTED_LINES:
+        if not output.contains(line):
+            missing.push(line)
+    missing
+
+describe "file_read full-content contract in a strict-JIT child":
+    it "reads empty, small, straddling, multi-chunk and binary files exactly":
+        step("run the probe with SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1")
+        val out = run_probe("SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1")
+        expect(missing_lines(out)).to_equal([])
+        expect(out.contains("allocation failed")).to_equal(false)
+
+    it "stays in the JIT lane (no interpreter fallback hides the bug)":
+        step("strict JIT must not demote the probe")
+        val out = run_probe("SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1")
+        expect(out.contains("[jit-fallback]")).to_equal(false)
+        expect(out.contains("[engine-demotion]")).to_equal(false)
+
+describe "file_read full-content contract in an interpreter child":
+    it "prints the same exact lines as the JIT lane":
+        step("run the probe with SIMPLE_EXECUTION_MODE=interpret")
+        val out = run_probe("SIMPLE_EXECUTION_MODE=interpret")
+        expect(missing_lines(out)).to_equal([])
+
+describe "file_read full-content contract in the test lane":
+    it "returns Ok with every byte of a multi-chunk file":
+        step("write and read back 25600 bytes in-process")
+        val path = "build/file_read_full_content_contract_" + time_now_unix_micros().to_string() + ".txt"
+        var want = ""
+        while want.len() < 25600:
+            want = want + "0123456789abcdef"
+        file_write(path, want)
+        match file_read_result(path):
+            case Ok(got):
+                expect(got.len()).to_equal(25600)
+                expect(got == want).to_equal(true)
+            case Err(message):
+                expect(message).to_equal("")
+        expect(file_read(path).len()).to_equal(25600)
+        file_delete(path)
+
+    it "reports an absent file as Err, not an empty Ok":
+        step("read a path that was never written")
+        val path = "build/file_read_full_content_contract_absent_" + time_now_unix_micros().to_string() + ".txt"
+        var is_err = false
+        match file_read_result(path):
+            case Ok(_): is_err = false
+            case Err(_): is_err = true
+        expect(is_err).to_equal(true)

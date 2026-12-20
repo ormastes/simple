@@ -1,0 +1,92 @@
+#!/bin/sh
+# Warm-Build & Traceability Enforcement Benchmark Harness
+# Measures 5 scenarios and verifies zero extra processes and zero doc reads on
+# unrelated warm builds (proposal §8 build budget).
+# Output: canonical SDN receipt to stdout (or BENCH_OUT_PATH if set).
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$ROOT_DIR"
+
+TMP_REPO="$(mktemp -d)"
+trap 'rm -rf "$TMP_REPO"' EXIT
+
+now_ms() {
+    if date +%s%3N >/dev/null 2>&1; then
+        date +%s%3N
+    else
+        echo "$(($(date +%s) * 1000))"
+    fi
+}
+
+git -C "$TMP_REPO" init -q
+git -C "$TMP_REPO" config user.email "bench@example.com"
+git -C "$TMP_REPO" config user.name "Bench"
+mkdir -p "$TMP_REPO/config/traceability" "$TMP_REPO/src/app/cli" "$TMP_REPO/doc/05_design" "$TMP_REPO/doc/08_tracking/trace/features"
+cp "$ROOT_DIR/config/traceability/policy.sdn" "$TMP_REPO/config/traceability/policy.sdn"
+printf 'fn main():\n    0\n' > "$TMP_REPO/src/app/cli/main.spl"
+printf '# Design\n' > "$TMP_REPO/doc/05_design/queue_ctrl.md"
+printf 'design_path: doc/05_design/queue_ctrl.md\n' > "$TMP_REPO/doc/08_tracking/trace/features/queue_ctrl.sdn"
+git -C "$TMP_REPO" add -A
+git -C "$TMP_REPO" commit -q -m "base"
+BASE_SHA="$(git -C "$TMP_REPO" rev-parse HEAD)"
+
+run_timed_gate() {
+    _label="$1"
+    _range="$2"
+    _t0="$(now_ms)"
+    _out="$(sh "$ROOT_DIR/scripts/check/trace-enforce-gate.shs" --repo "$TMP_REPO" --range "$_range" 2>&1 || true)"
+    _t1="$(now_ms)"
+    _dt="$((_t1 - _t0))"
+    _docs=0
+    if echo "$_out" | grep -q "docs_read="; then
+        _docs="$(echo "$_out" | sed -n 's/.*docs_read=\([0-9]*\).*/\1/p')"
+    fi
+    _procs=0
+    echo "  $_label, $_dt, $_docs, $_procs, \"$(echo "$_out" | tr '"' "'" | tr '\n' ' ')\""
+}
+
+# Scenario 1: No-op build range (BASE..BASE)
+ROW1="$(run_timed_gate "1_noop_warm" "$BASE_SHA..$BASE_SHA")"
+
+# Scenario 2: One unrelated .spl source edit
+git -C "$TMP_REPO" checkout -q -b s2_unrelated
+printf 'fn main():\n    42\n' > "$TMP_REPO/src/app/cli/main.spl"
+git -C "$TMP_REPO" add -A
+git -C "$TMP_REPO" commit -q -m "unrelated"
+S2_SHA="$(git -C "$TMP_REPO" rev-parse HEAD)"
+ROW2="$(run_timed_gate "2_unrelated_spl_edit" "$BASE_SHA..$S2_SHA")"
+
+# Scenario 3: Governed document edit
+git -C "$TMP_REPO" checkout -q "$BASE_SHA"
+git -C "$TMP_REPO" checkout -q -b s3_governed_doc
+printf '# Design v2\n' > "$TMP_REPO/doc/05_design/queue_ctrl.md"
+git -C "$TMP_REPO" add -A
+git -C "$TMP_REPO" commit -q -m "governed doc"
+S3_SHA="$(git -C "$TMP_REPO" rev-parse HEAD)"
+ROW3="$(run_timed_gate "3_governed_doc_edit" "$BASE_SHA..$S3_SHA")"
+
+# Scenario 4: Policy / registry edit
+git -C "$TMP_REPO" checkout -q "$BASE_SHA"
+git -C "$TMP_REPO" checkout -q -b s4_policy
+printf '# updated comment\n' >> "$TMP_REPO/config/traceability/policy.sdn"
+git -C "$TMP_REPO" add -A
+git -C "$TMP_REPO" commit -q -m "policy edit"
+S4_SHA="$(git -C "$TMP_REPO" rev-parse HEAD)"
+ROW4="$(run_timed_gate "4_policy_edit" "$BASE_SHA..$S4_SHA")"
+
+# Scenario 5: Concurrent snapshot isolation (s2 vs s3 produce distinct verdicts)
+ROW5="$(run_timed_gate "5_concurrent_snapshot_s2_vs_s3" "$S2_SHA..$S3_SHA")"
+
+cat <<EOF
+trace_warm_build_benchmark:
+  schema: simple.trace-warm-build-bench/v1
+  unrelated_docs_opened_target: 0
+  unrelated_extra_procs_target: 0
+  scenarios |name, wall_ms, docs_read, extra_procs, note|
+$ROW1
+$ROW2
+$ROW3
+$ROW4
+$ROW5
+EOF

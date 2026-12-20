@@ -1,0 +1,66 @@
+# @req REQ-SSPEC-UNIT
+# bug: doc/08_tracking/bug/compiled_compound_add_assign_untyped_rhs_tagged_2026-12-09.md
+# bug: doc/08_tracking/bug/erased_receiver_class_get_routed_to_rt_get_2026-12-09.md
+# bug: doc/08_tracking/bug/erased_receiver_trait_and_class_method_vtable_crash_2026-12-09.md
+
+"""
+# Untyped values in `op=` and erased-receiver `get` answer like the interpreter
+
+**Status:** Implemented (Rust seed MIR lowering)
+
+## Overview
+
+- `i += k` (and `-=`, `*=`, `/=`, `%=`, on a local, a field and an array
+  element) with an untyped `k`: the tag-dispatched sum is decoded before it
+  is stored. It was stored tagged, so `var i = 1; i += 7` held 57.
+- `b.get(i)` with an untyped `b` holding a class that declares its own
+  `get`: the class's method answers (103), not the collection `rt_get`
+  (nil, read as 3). A struct was right because a struct argument
+  specializes the callee.
+- The same call with a trait declaring `get` in the unit: the class object
+  is called directly and the trait implementer keeps its vtable call. The
+  class object took the vtable call and crashed.
+- `match v: case ProbeBag(..)` on an untyped value matches natively.
+
+## Why the checks run in a probe
+
+A spec body never reaches the compiled lanes: `describe`/`it`/`expect` are
+interpreter intrinsics, so an in-process assertion would be green throughout
+the defect. The blocks below run a `fn main` probe under each NAMED engine
+and score its verdict line. The native lanes run the same probes as a
+matrix (see the bug records).
+
+## Proven to fail
+
+Against the pre-fix seed the JIT arm reports
+`PROBE VERDICT: FAIL add_assign,sub_assign,mul_assign,div_assign,mod_assign,loop_sum,field_add,elem_add,erased_class_get,erased_class_get_u`
+and, for the trait probe, a missing-vtable runtime error with no verdict,
+while the interpret arms report PASS.
+
+@tag:regression
+"""
+
+use std.spec
+use std.spec.engine_probe.{engine_stdout}
+
+val _PROBE = "src/app/test/untyped_assign_class_get_probe.spl"
+val _TRAIT_PROBE = "src/app/test/untyped_receiver_trait_class_get_probe.spl"
+val _PASS = "PROBE VERDICT: PASS"
+
+describe "untyped op= and erased-receiver get on both engines":
+    """
+    The interpreter arm is the control column: it was right throughout the
+    defect. The JIT arm is the one that was red.
+    """
+    it "answers like the interpreter under the interpreter":
+        expect(engine_stdout(_PROBE, "interpret")).to_contain(_PASS)
+
+    it "answers like the interpreter under the cranelift JIT":
+        expect(engine_stdout(_PROBE, "jit")).to_contain(_PASS)
+
+describe "erased receiver with a trait get and a class get on both engines":
+    it "picks the class method or the vtable under the interpreter":
+        expect(engine_stdout(_TRAIT_PROBE, "interpret")).to_contain(_PASS)
+
+    it "picks the class method or the vtable under the cranelift JIT":
+        expect(engine_stdout(_TRAIT_PROBE, "jit")).to_contain(_PASS)

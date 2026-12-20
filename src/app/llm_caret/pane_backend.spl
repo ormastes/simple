@@ -1,0 +1,876 @@
+# LLM Caret - pane backend for the `cs` caret-suite dashboard.
+#
+# Lists panes, switches the active pane, MAXIMIZES (zooms) the pane that is
+# currently taking a command, and captures what a pane's child printed (the
+# dashboard's right-hand agent screen). Two backends behind one surface:
+#
+#   smux  - Simple's own multiplexer (os.apps.smux.api): the DEFAULT on every
+#           host, including Windows, where each pane child runs on a real ConPTY.
+#   tmux  - opt-in with CS_PANE_BACKEND=tmux, on POSIX hosts where tmux
+#           answers a positive probe.
+#
+# tmux calls go through the sosix facade (std.nogc_async_mut.sosix) - tools
+# depend on sosix, never on process_run/tmux directly. smux is in-process, so
+# its panes live as long as the dashboard process does.
+
+@allow(extern_simple_name_collision) # reason: pre-existing extern/Simple print_raw collision in this unit, tracked as todo_db ids 600-606; drop when renamed
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_run, sosix_which}
+use std.nogc_async_mut.sosix.pty.{sosix_pty_native_exec_argv}
+use os.apps.smux.api.{smux_create_session, smux_list_sessions,
+    smux_list_windows, smux_list_panes, smux_split_pane, smux_focus_pane, smux_toggle_zoom, smux_zoomed_pane,
+    smux_focused_pane, smux_close_pane, smux_pane_close_pty, smux_pane_is_pty, smux_pane_spawn_pty, smux_pane_alive, smux_resize,
+    smux_send_text, smux_capture, smux_capture_styled,
+    smux_paste_text}
+use std.nogc_sync_mut.io.thread.{thread_sleep_ms}
+use app.io.mod.{env_get, env_set, file_write, file_remove, dir_remove, process_spawn_async, process_wait}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+
+# Gap between typing a message and pressing Enter, so the TUI sees two input
+# events. Measured enough for codex and kimi on ConPTY.
+const PANE_SUBMIT_DELAY_MS: i64 = 150
+
+struct Pane:
+    pane_id: text
+    title: text
+    pid: i64
+    active: bool
+    zoomed: bool
+    # Why the backend produced no pane; "" on every pane that exists.
+    error: text
+
+fn windows_quote_arg(arg: text) -> text:
+    """Quote one CreateProcess command-line argument using Windows CRT rules."""
+    if arg != "" and not arg.contains(" ") and not arg.contains("\t") and not arg.contains("\""):
+        return arg
+    var out = "\""
+    var slashes: i64 = 0
+    for ch in arg.chars():
+        if ch == "\\":
+            slashes = slashes + 1
+        else:
+            if ch == "\"":
+                var qi: i64 = 0
+                while qi < slashes * 2 + 1:
+                    out = out + "\\"
+                    qi = qi + 1
+                out = out + "\""
+            else:
+                var si: i64 = 0
+                while si < slashes:
+                    out = out + "\\"
+                    si = si + 1
+                out = out + ch
+            slashes = 0
+    var ti: i64 = 0
+    while ti < slashes * 2:
+        out = out + "\\"
+        ti = ti + 1
+    out + "\""
+
+fn windows_command_line(cmd: text, args: [text]) -> text:
+    var line = windows_quote_arg(cmd)
+    for arg in args:
+        line = line + " " + windows_quote_arg(arg)
+    line
+
+fn windows_spawn_command_line(cmd: text, args: [text]) -> text:
+    """Build a ConPTY command line, routing Windows batch shims via cmd.exe."""
+    val lower = cmd.lower()
+    if lower.ends_with(".cmd") or lower.ends_with(".bat"):
+        return windows_command_line("cmd.exe", ["/d", "/c", "call", cmd] + args)
+    windows_command_line(cmd, args)
+
+fn _win_batch_needs_quotes(s: text) -> bool:
+    for ch in s.chars():
+        if [" ", "\t", "&", "|", "<", ">", "^", "(", ")", "!", "=", ",", ";", "%"].contains(ch):
+            return true
+    false
+
+fn windows_batch_quote_arg(arg: text) -> text:
+    """Quote one argument for inclusion inside a Windows .cmd batch file."""
+    if arg == "":
+        return "\"\""
+    if not arg.contains("\"") and not _win_batch_needs_quotes(arg):
+        return arg
+    var out = ""
+    var in_quote = false
+    var slashes: i64 = 0
+    for ch in arg.chars():
+        if ch == "\\":
+            slashes = slashes + 1
+        elif ch == "\"":
+            if not in_quote:
+                var si: i64 = 0
+                while si < slashes:
+                    out = out + "\\"
+                    si = si + 1
+            else:
+                var qi: i64 = 0
+                while qi < slashes * 2:
+                    out = out + "\\"
+                    qi = qi + 1
+                out = out + "\""
+                in_quote = false
+            slashes = 0
+            out = out + "\\^\""
+        else:
+            if not in_quote:
+                out = out + "\""
+                in_quote = true
+            var si: i64 = 0
+            while si < slashes:
+                out = out + "\\"
+                si = si + 1
+            slashes = 0
+            if ch == "%":
+                out = out + "%%"
+            else:
+                out = out + ch
+    if in_quote:
+        var ti: i64 = 0
+        while ti < slashes * 2:
+            out = out + "\\"
+            ti = ti + 1
+        out = out + "\""
+    else:
+        var ui: i64 = 0
+        while ui < slashes:
+            out = out + "\\"
+            ui = ui + 1
+    out
+
+fn windows_batch_spawn_command_line(cmd: text, args: [text]) -> text:
+    """Build a command line inside a Windows .cmd file, calling batch shims safely."""
+    var line = windows_batch_quote_arg(cmd)
+    for arg in args:
+        line = line + " " + windows_batch_quote_arg(arg)
+    val lower = cmd.lower()
+    if lower.ends_with(".cmd") or lower.ends_with(".bat"):
+        return "call " + line
+    line
+
+# argv that starts the smux owner. Only the `simple` interpreter understands
+# `run <file.spl>`; a native caret binary (llm_caret) has no such verb, so it
+# must use the configured interpreter instead of executing itself.
+fn smux_owner_argv(exe: text, interpreter: text, client: text, owner_file: text) -> Result<[text], text>:
+    val parts = exe.replace("\\", "/").split("/")
+    val base = parts[parts.len() - 1].lower()
+    val tail = ["run", client, "--serve-owner-file", owner_file]
+    if base == "simple" or base == "simple.exe":
+        return Ok([exe] + tail)
+    if interpreter == "":
+        return Err("smux owner needs a simple interpreter: set SIMPLE_BINARY (running as " + base + ")")
+    Ok([interpreter] + tail)
+
+fn powershell_quote_arg(arg: text) -> text:
+    "'" + arg.replace("'", "''") + "'"
+
+# Starts argv hidden in `dir` on Windows so that it keeps running after this
+# call returns and after this process exits. Start-Process (ShellExecute)
+# hands the new process NO handles, so a caller reading this process through
+# a pipe still sees EOF while the started process lives.
+fn start_outliving_process(dir: text, argv: [text]) -> bool:
+    # Start-Process joins -ArgumentList with spaces, so each element is double-quoted.
+    var arglist: [text] = []
+    for a in argv[1:]:
+        arglist.push(powershell_quote_arg("\"" + a + "\""))
+    val start = "Start-Process -WindowStyle Hidden -WorkingDirectory " + powershell_quote_arg(dir) +
+        " -FilePath " + powershell_quote_arg(argv[0]) + " -ArgumentList " + arglist.join(",")
+    # Not process_run*: a natively built caret runs those children in a
+    # kill-on-close job, which would take the started process down as soon as
+    # this PowerShell hop returns. A spawned child is in no job.
+    val hop = process_spawn_async("powershell", ["-NoProfile", "-NonInteractive", "-Command", start])
+    hop > 0 and process_wait(hop, 30000) == 0
+
+# POSIX shell single-quoting: 'it'\''s'.
+fn posix_quote_arg(arg: text) -> text:
+    "'" + arg.replace("'", "'\\''") + "'"
+
+fn posix_command_line(cmd: text, args: [text]) -> text:
+    var line = posix_quote_arg(cmd)
+    for arg in args:
+        line = line + " " + posix_quote_arg(arg)
+    line
+
+# `exec` line for a pane shell. A non-empty `stderr_path` appends the child's
+# stderr there, so diagnostics stay on disk instead of flooding the screen.
+fn posix_exec_line(cmd: text, args: [text], stderr_path: text) -> text:
+    var line = "exec " + posix_command_line(cmd, args)
+    if stderr_path != "":
+        line = line + " 2>>" + posix_quote_arg(stderr_path)
+    line
+
+# Launch from a file, never from the PTY's input stream. An interactive
+# bootstrap shell may read ahead or flush queued input when it execs the
+# requested child (observed with FreeBSD sh), losing the first pane command.
+# The private directory is 0700; TMPDIR must permit executable files.
+fn posix_pane_launcher_remove(directory: text):
+    if directory != "":
+        val _file = file_remove(directory + "/launch")
+        val _dir = dir_remove(directory, false)
+
+fn posix_pane_launcher_create(cmd: text, args: [text], stderr_path: text) -> text:
+    var parent = env_get("TMPDIR") ?? ""
+    if parent == "":
+        parent = "/tmp"
+    if not parent.starts_with("/"):
+        return ""
+    val made = secure_temp_dir(parent, "cs-pane-")
+    if made.is_err():
+        return ""
+    val directory = made.unwrap()
+    val path = directory + "/launch"
+    # The shell has the script open before unlinking it. Cleanup does not
+    # consume stdin, which belongs exclusively to the requested child.
+    # Keep the private directory reserved until parent cleanup; releasing its
+    # name here lets another process substitute a path before pane close.
+    val shell = (sosix_pty_native_exec_argv("").unwrap_or([""]))[0]
+    if shell == "":
+        posix_pane_launcher_remove(directory)
+        return ""
+    val script = ("#!" + shell + "\n/bin/rm -f -- " + posix_quote_arg(path) + " || exit 126\n" +
+        posix_exec_line("env", ["-u", "TMUX", "-u", "TMUX_PANE",
+            "TERM=xterm-256color", cmd] + args, stderr_path) + "\n")
+    if not file_write(path, script) or not set_permissions(path, 0o700):
+        posix_pane_launcher_remove(directory)
+        return ""
+    directory
+
+fn env_pair_is_valid_key(key: text) -> bool:
+    """Return true when `key` matches `[A-Za-z_][A-Za-z0-9_]*`."""
+    if key == "":
+        return false
+    var first = true
+    for ch in key.chars():
+        val is_alpha = (ch >= "A" and ch <= "Z") or (ch >= "a" and ch <= "z")
+        val is_digit = ch >= "0" and ch <= "9"
+        val is_under = ch == "_"
+        if first:
+            if not (is_alpha or is_under):
+                return false
+            first = false
+        else:
+            if not (is_alpha or is_digit or is_under):
+                return false
+    true
+
+fn _validate_env_pairs(env_pairs: [text]) -> Result<[text], text>:
+    for pair in env_pairs:
+        if pair.contains("\0"):
+            return Err("env pair contains NUL byte")
+        val eq_parts = pair.split("=")
+        if eq_parts.len() < 2:
+            return Err("invalid env pair (expected KEY=VALUE): " + pair)
+        val key = eq_parts[0]
+        if not env_pair_is_valid_key(key):
+            return Err("invalid env key: " + key)
+    Ok(env_pairs)
+
+fn posix_pane_exec_env_line(cmd: text, args: [text], env_pairs: [text], stderr_path: text) -> Result<text, text>:
+    """Build a POSIX `exec env` command line with validated, single-quoted env pairs."""
+    if cmd == "":
+        return Err("posix pane launcher needs a command")
+    if cmd.contains("\0") or stderr_path.contains("\0"):
+        return Err("command or stderr path contains NUL byte")
+    for arg in args:
+        if arg.contains("\0"):
+            return Err("command argument contains NUL byte")
+    val checked = _validate_env_pairs(env_pairs)
+    if checked.is_err():
+        return Err(checked.unwrap_err())
+    var line = "exec env -u TMUX -u TMUX_PANE TERM=xterm-256color"
+    for pair in env_pairs:
+        line = line + " " + posix_quote_arg(pair)
+    line = line + " " + posix_command_line(cmd, args)
+    if stderr_path != "":
+        line = line + " 2>>" + posix_quote_arg(stderr_path)
+    Ok(line)
+
+fn posix_pane_launcher_create_env(cmd: text, args: [text], env_pairs: [text], stderr_path: text) -> Result<text, text>:
+    """Create a private 0700 POSIX launcher script with validated per-pane env pairs."""
+    val exec_line_res = posix_pane_exec_env_line(cmd, args, env_pairs, stderr_path)
+    if exec_line_res.is_err():
+        return Err(exec_line_res.unwrap_err())
+    var parent = env_get("TMPDIR") ?? ""
+    if parent == "":
+        parent = "/tmp"
+    if not parent.starts_with("/"):
+        return Err("TMPDIR must be an absolute POSIX path")
+    val made = secure_temp_dir(parent, "cs-pane-")
+    if made.is_err():
+        return Err("could not create secure launcher directory")
+    val directory = made.unwrap()
+    val path = directory + "/launch"
+    val shell = (sosix_pty_native_exec_argv("").unwrap_or([""]))[0]
+    if shell == "":
+        posix_pane_launcher_remove(directory)
+        return Err("could not resolve POSIX shell")
+    val script = ("#!" + shell + "\n/bin/rm -f -- " + posix_quote_arg(path) + " || exit 126\n" +
+        exec_line_res.unwrap() + "\n")
+    if not file_write(path, script) or not set_permissions(path, 0o700):
+        posix_pane_launcher_remove(directory)
+        return Err("could not write POSIX pane launcher script")
+    Ok(directory)
+
+# The command line that runs a launcher. The shell READS the script; it is
+# never exec'd directly, because exec of a file that any process still holds
+# open for writing fails with ETXTBSY ("Text file busy") -- observed on every
+# agent launch from the cs dashboard on Linux (2026-11-15).
+fn posix_pane_launcher_line(directory: text) -> text:
+    val shell = (sosix_pty_native_exec_argv("").unwrap_or([""]))[0]
+    if shell == "":
+        return ""
+    posix_command_line(shell, [directory + "/launch"])
+
+# tmux emits one line per pane. pane_title may contain spaces, so it is LAST and
+# the remaining columns are rejoined into it. `.split(sep, N)` ignores N on this
+# seed, so a limited split is not available.
+#
+# Zoom is a WINDOW property in tmux: window_zoomed_flag is 1 on every pane of a
+# zoomed window. The pane that is actually maximized is the active one, so the
+# zoom column is `window_zoomed_flag AND pane_active` - verified against tmux.
+val PANE_FORMAT = "#{{pane_id}} #{{pane_pid}} #{{pane_active}} #{{?window_zoomed_flag,#{{pane_active}},0}} #{{pane_title}}"
+
+fn _fields(line: text) -> [text]:
+    var out: [text] = []
+    for part in line.split(" "):
+        if part.trim() != "":
+            out = out + [part.trim()]
+    out
+
+fn _is_digits(raw: text) -> bool:
+    if raw == "":
+        return false
+    for ch in raw.chars():
+        if ch < "0" or ch > "9":
+            return false
+    true
+
+# Parses one `tmux list-panes` line. Fails CLOSED: a malformed line yields an
+# empty list, never a Pane carrying garbage fields.
+fn pane_parse_line(line: text) -> [Pane]:
+    val cols = _fields(line)
+    if cols.len() < 4:
+        return []
+    if not cols[0].starts_with("%"):
+        return []
+    if not _is_digits(cols[1]):
+        return []
+    if cols[2] != "0" and cols[2] != "1":
+        return []
+    if cols[3] != "0" and cols[3] != "1":
+        return []
+    var title = ""
+    var idx = 4
+    while idx < cols.len():
+        if title == "":
+            title = cols[idx]
+        else:
+            title = title + " " + cols[idx]
+        idx = idx + 1
+    [Pane(pane_id: cols[0], title: title, pid: cols[1].to_int() ?? 0,
+        active: cols[2] == "1", zoomed: cols[3] == "1", error: "")]
+
+fn pane_parse_lines(raw: text) -> [Pane]:
+    var out: [Pane] = []
+    for line in raw.split("\n"):
+        for pane in pane_parse_line(line):
+            out = out + [pane]
+    out
+
+# argv builders - pure, so the command shape is testable without tmux.
+# tmux pane ids (`%3`) are globally unique, so -t takes the pane id alone.
+fn pane_list_argv(session: text) -> [text]:
+    ["list-panes", "-t", session, "-F", PANE_FORMAT]
+
+fn pane_select_argv(pane_id: text) -> [text]:
+    ["select-pane", "-t", pane_id]
+
+fn pane_zoom_argv(pane_id: text) -> [text]:
+    ["resize-pane", "-Z", "-t", pane_id]
+
+fn pane_kill_argv(pane_id: text) -> [text]:
+    ["kill-pane", "-t", pane_id]
+
+fn pane_capture_argv(pane_id: text, lines: i64) -> [text]:
+    ["capture-pane", "-p", "-J", "-t", pane_id, "-S", "-" + lines.to_text()]
+
+# Two calls, deliberately: `-l` sends the text LITERALLY, so a message
+# containing tmux key names ("Enter", "C-c") is typed rather than interpreted.
+# The Enter that submits it is therefore a separate, explicit keystroke.
+fn pane_send_literal_argv(pane_id: text, body: text) -> [text]:
+    ["send-keys", "-t", pane_id, "-l", body]
+
+fn pane_send_enter_argv(pane_id: text) -> [text]:
+    ["send-keys", "-t", pane_id, "Enter"]
+
+fn _is_windows() -> bool:
+    sosix_platform() == "windows"
+
+# POSITIVE probe: tmux must be on PATH and must actually answer.
+fn _tmux_available() -> bool:
+    if _is_windows():
+        return false
+    if sosix_which("tmux") == "":
+        return false
+    sosix_run("tmux", ["-V"]).exit_code == 0
+
+# Default is Simple's own smux; tmux is opt-in via CS_PANE_BACKEND=tmux.
+fn _use_tmux() -> bool:
+    (env_get("CS_PANE_BACKEND") ?? "") == "tmux" and _tmux_available()
+
+fn pane_backend_name() -> text:
+    if _use_tmux():
+        return "tmux"
+    "smux"
+
+fn _tmux_ok(args: [text]) -> bool:
+    sosix_run("tmux", args).exit_code == 0
+
+# ---------------------------------------------------------------------------
+# smux backend. A cs session NAME maps to the smux session of that name, with
+# all agent panes in its first window.
+# ---------------------------------------------------------------------------
+
+struct SmuxScope:
+    session_id: text
+    window_id: text
+
+fn _smux_scope(session: text) -> SmuxScope:
+    for s in smux_list_sessions():
+        if s.name == session:
+            val ws = smux_list_windows(s.id)
+            if ws.len() > 0:
+                return SmuxScope(session_id: s.id, window_id: ws[0].id)
+    SmuxScope(session_id: "", window_id: "")
+
+fn _smux_list(session: text) -> [Pane]:
+    val scope = _smux_scope(session)
+    var out: [Pane] = []
+    if scope.session_id == "":
+        return out
+    val focused = smux_focused_pane(scope.session_id, scope.window_id)
+    val focused_id = if focused.is_ok(): focused.unwrap().id else: ""
+    var live_ids: [text] = []
+    for p in smux_list_panes(scope.session_id, scope.window_id):
+        val alive = smux_pane_alive(scope.session_id, scope.window_id, p.id)
+        # An empty slot (no child, or an exited one) is not an agent pane.
+        if alive.is_ok() and alive.unwrap():
+            live_ids.push(p.id)
+            out = out + [Pane(pane_id: p.id, title: _smux_title(session, p.id),
+                pid: _smux_pid(session, p.id), active: p.id == focused_id,
+                zoomed: p.id == smux_zoomed_pane(scope.session_id, scope.window_id), error: "")]
+    var kept_info: [SmuxPaneInfo] = []
+    for info in _smux_info:
+        if info.session != session:
+            kept_info = kept_info + [info]
+            continue
+        var still_live = false
+        for lid in live_ids:
+            if lid == info.pane_id:
+                still_live = true
+        if still_live:
+            kept_info = kept_info + [info]
+        else:
+            posix_pane_launcher_remove(info.launcher_dir)
+    _smux_info = kept_info
+    out
+
+# smux panes carry no title or pid field; the backend remembers both.
+struct SmuxPaneInfo:
+    session: text
+    pane_id: text
+    title: text
+    pid: i64
+    launcher_dir: text
+
+var _smux_info: [SmuxPaneInfo] = []
+
+fn _smux_title(session: text, pane_id: text) -> text:
+    for info in _smux_info:
+        if info.session == session and info.pane_id == pane_id:
+            return info.title
+    ""
+
+fn _smux_pid(session: text, pane_id: text) -> i64:
+    for info in _smux_info:
+        if info.session == session and info.pane_id == pane_id:
+            return info.pid
+    0
+
+# A free pane slot for a new child: the session's first pane while it is still
+# empty, otherwise a fresh split.
+fn _smux_free_pane(session: text, scope: SmuxScope) -> Result<text, text>:
+    val panes = smux_list_panes(scope.session_id, scope.window_id)
+    for p in panes:
+        val alive = smux_pane_alive(scope.session_id, scope.window_id, p.id)
+        if alive.is_ok() and not alive.unwrap() and _smux_pid(session, p.id) == 0:
+            val has_pty = smux_pane_is_pty(scope.session_id, scope.window_id, p.id)
+            if has_pty.is_ok() and has_pty.unwrap():
+                if not smux_pane_close_pty(scope.session_id, scope.window_id, p.id):
+                    continue
+            elif has_pty.is_err():
+                continue
+            return Ok(p.id)
+    if panes.len() == 0:
+        return Err("smux window has no pane to split")
+    val split = smux_split_pane(scope.session_id, scope.window_id, panes[0].id, "vertical")
+    if split.is_err():
+        return Err(split.unwrap_err())
+    Ok(split.unwrap().id)
+
+fn _no_pane(title: text, reason: text) -> Pane:
+    Pane(pane_id: "", title: title, pid: 0, active: false, zoomed: false, error: reason)
+
+fn _smux_spawn_core(session: text, title: text, cmd: text, args: [text],
+        env_pairs: [text], use_env_launcher: bool, cols: i64, rows: i64,
+        stderr_path: text) -> Result<Pane, text>:
+    var line = windows_spawn_command_line(cmd, args)
+    var launcher_dir = ""
+    if not _is_windows():
+        if use_env_launcher:
+            val made = posix_pane_launcher_create_env(cmd, args, env_pairs, stderr_path)
+            if made.is_err():
+                return Err(made.unwrap_err())
+            launcher_dir = made.unwrap()
+        else:
+            launcher_dir = posix_pane_launcher_create(cmd, args, stderr_path)
+            if launcher_dir == "":
+                return Err("could not create the POSIX pane launcher")
+        line = posix_pane_launcher_line(launcher_dir)
+    var scope = _smux_scope(session)
+    if scope.session_id == "":
+        if smux_create_session(session).id == "":
+            posix_pane_launcher_remove(launcher_dir)
+            return Err("smux could not create session: " + session)
+        scope = _smux_scope(session)
+    val free = _smux_free_pane(session, scope)
+    if free.is_err():
+        posix_pane_launcher_remove(launcher_dir)
+        return Err(free.unwrap_err())
+    val pane_id = free.unwrap()
+    # The ConPTY spawn inherits this process environment (pty_spawn takes no
+    # env parameter), and TUIs such as Codex refuse to start when TERM is
+    # "dumb" or unset. The POSIX launcher forces TERM=xterm-256color per pane;
+    # mirror that contract here so smux panes behave the same on Windows.
+    if _is_windows():
+        val term = env_get("TERM") ?? ""
+        if term == "" or term == "dumb":
+            val _set = env_set("TERM", "xterm-256color")
+    # The PTY is opened at the slot's geometry, so size the slot first.
+    if cols > 0 and rows > 0:
+        val _r = smux_resize(scope.session_id, scope.window_id, pane_id, cols, rows)
+    val spawned = smux_pane_spawn_pty(scope.session_id, scope.window_id, pane_id, line)
+    if spawned.is_err():
+        posix_pane_launcher_remove(launcher_dir)
+        return Err(spawned.unwrap_err())
+    _smux_info = _smux_info + [SmuxPaneInfo(session: session, pane_id: pane_id, title: title,
+        pid: spawned.unwrap(), launcher_dir: launcher_dir)]
+    val _f = smux_focus_pane(scope.session_id, scope.window_id, pane_id)
+    Ok(Pane(pane_id: pane_id, title: title, pid: spawned.unwrap(), active: true, zoomed: false, error: ""))
+
+fn _smux_spawn(session: text, title: text, cmd: text, args: [text], cols: i64,
+        rows: i64, stderr_path: text) -> Pane:
+    match _smux_spawn_core(session, title, cmd, args, [], false, cols, rows, stderr_path):
+        case Ok(pane): pane
+        case Err(reason): _no_pane(title, reason)
+
+# ---------------------------------------------------------------------------
+# Public surface
+# ---------------------------------------------------------------------------
+
+fn pane_list(session: text) -> [Pane]:
+    if not _use_tmux():
+        return _smux_list(session)
+    val result = sosix_run("tmux", pane_list_argv(session))
+    if result.exit_code != 0:
+        return []
+    pane_parse_lines(result.stdout)
+
+fn pane_select(session: text, pane_id: text) -> bool:
+    if session == "" or pane_id == "":
+        return false
+    if not _use_tmux():
+        val scope = _smux_scope(session)
+        return smux_focus_pane(scope.session_id, scope.window_id, pane_id)
+    _tmux_ok(pane_select_argv(pane_id))
+
+# Toggle maximize on the pane currently taking a command.
+fn pane_zoom(session: text, pane_id: text) -> bool:
+    if session == "" or pane_id == "":
+        return false
+    if not _use_tmux():
+        val scope = _smux_scope(session)
+        return smux_toggle_zoom(scope.session_id, scope.window_id, pane_id).is_ok()
+    _tmux_ok(pane_zoom_argv(pane_id))
+
+fn pane_kill(session: text, pane_id: text) -> bool:
+    if session == "" or pane_id == "":
+        return false
+    if not _use_tmux():
+        val scope = _smux_scope(session)
+        # Never remove the window's LAST pane: an empty window has nothing to
+        # split, so every later spawn would fail. End its child instead and
+        # keep the slot, which `_smux_free_pane` then reuses.
+        if smux_list_panes(scope.session_id, scope.window_id).len() <= 1:
+            if not smux_pane_close_pty(scope.session_id, scope.window_id, pane_id):
+                return false
+        elif not smux_close_pane(scope.session_id, scope.window_id, pane_id):
+            return false
+        var kept: [SmuxPaneInfo] = []
+        for info in _smux_info:
+            if info.session == session and info.pane_id == pane_id:
+                posix_pane_launcher_remove(info.launcher_dir)
+            else:
+                kept = kept + [info]
+        _smux_info = kept
+        return true
+    _tmux_ok(pane_kill_argv(pane_id))
+
+# Sets a pane's terminal to `cols` x `rows`, so its child lays out for the
+# region the dashboard actually shows.
+fn pane_resize(session: text, pane_id: text, cols: i64, rows: i64) -> bool:
+    if session == "" or pane_id == "" or cols <= 0 or rows <= 0:
+        return false
+    if not _use_tmux():
+        val scope = _smux_scope(session)
+        return smux_resize(scope.session_id, scope.window_id, pane_id, cols, rows).is_ok()
+    _tmux_ok(["resize-pane", "-t", pane_id, "-x", cols.to_text(), "-y", rows.to_text()])
+
+# Delivers `body` into a pane as if typed, then submits it. Returns false
+# rather than half-sending: if the literal write fails, Enter is not sent, so a
+# partial line is never submitted to an agent.
+fn pane_send(session: text, pane_id: text, body: text) -> bool:
+    if session == "" or pane_id == "" or body == "":
+        return false
+    if not _use_tmux():
+        # Type, pause, then press Enter as its own keystroke. Text and "\r" in
+        # one write reach a TUI as a single paste, and agent TUIs (codex, kimi)
+        # keep a pasted newline in the composer instead of submitting.
+        # Pasted (bracketed when the child enabled ?2004), so a CLI composer
+        # takes the body as one paste rather than as typed keystrokes.
+        val scope = _smux_scope(session)
+        if smux_paste_text(scope.session_id, scope.window_id, pane_id, body).is_err():
+            return false
+        thread_sleep_ms(PANE_SUBMIT_DELAY_MS)
+        return smux_send_text(scope.session_id, scope.window_id, pane_id, "\r").is_ok()
+    if not _tmux_ok(pane_send_literal_argv(pane_id, body)):
+        return false
+    _tmux_ok(pane_send_enter_argv(pane_id))
+
+# Types `body` into a pane exactly as given: no paste wrapping, no Enter. Used
+# for live terminal passthrough. The smux primitive takes text, so the caller
+# passes the key bytes decoded as UTF-8.
+fn pane_send_raw(session: text, pane_id: text, body: text) -> bool:
+    if session == "" or pane_id == "" or body == "":
+        return false
+    if not _use_tmux():
+        val scope = _smux_scope(session)
+        return smux_send_text(scope.session_id, scope.window_id, pane_id, body).is_ok()
+    _tmux_ok(pane_send_literal_argv(pane_id, body))
+
+# Named keys an agent's own dialogs need (accept, dismiss, move, interrupt),
+# as the bytes a terminal sends and as tmux key names. Unknown name -> "".
+fn pane_key_bytes(key: text) -> text:
+    if key == "enter":
+        return "\r"
+    if key == "esc":
+        return "\x1b"
+    if key == "tab":
+        return "\t"
+    if key == "space":
+        return " "
+    if key == "up":
+        return "\x1b[A"
+    if key == "down":
+        return "\x1b[B"
+    if key == "right":
+        return "\x1b[C"
+    if key == "left":
+        return "\x1b[D"
+    if key == "ctrl-c":
+        return "\x03"
+    ""
+
+fn pane_key_tmux_name(key: text) -> text:
+    if key == "enter":
+        return "Enter"
+    if key == "esc":
+        return "Escape"
+    if key == "tab":
+        return "Tab"
+    if key == "space":
+        return "Space"
+    if key == "up":
+        return "Up"
+    if key == "down":
+        return "Down"
+    if key == "right":
+        return "Right"
+    if key == "left":
+        return "Left"
+    if key == "ctrl-c":
+        return "C-c"
+    ""
+
+# Presses one named key in the pane, without typing any text.
+fn pane_send_key(session: text, pane_id: text, key: text) -> bool:
+    if session == "" or pane_id == "" or pane_key_bytes(key) == "":
+        return false
+    if not _use_tmux():
+        val scope = _smux_scope(session)
+        return smux_send_text(scope.session_id, scope.window_id, pane_id, pane_key_bytes(key)).is_ok()
+    _tmux_ok(["send-keys", "-t", pane_id, pane_key_tmux_name(key)])
+
+# The last `lines` lines the pane's child printed, oldest first. An unknown
+# pane is an empty list, never invented text.
+fn pane_capture(session: text, pane_id: text, lines: i64) -> [text]:
+    _pane_capture(session, pane_id, lines, false)
+
+# pane_capture with the child's colours and attributes kept as SGR runs, so the
+# dashboard can show an agent's own TUI as it drew it.
+fn pane_capture_styled(session: text, pane_id: text, lines: i64) -> [text]:
+    _pane_capture(session, pane_id, lines, true)
+
+fn _pane_capture(session: text, pane_id: text, lines: i64, styled: bool) -> [text]:
+    var out: [text] = []
+    if session == "" or pane_id == "":
+        return out
+    var raw = ""
+    if not _use_tmux():
+        val scope = _smux_scope(session)
+        if styled:
+            val cap = smux_capture_styled(scope.session_id, scope.window_id, pane_id, lines)
+            if cap.is_err():
+                return out
+            raw = cap.unwrap()
+        else:
+            val cap = smux_capture(scope.session_id, scope.window_id, pane_id, lines)
+            if cap.is_err():
+                return out
+            raw = cap.unwrap().content
+    else:
+        var argv = pane_capture_argv(pane_id, lines)
+        if styled:
+            argv = argv + ["-e"]
+        val result = sosix_run("tmux", argv)
+        if result.exit_code != 0:
+            return out
+        raw = result.stdout
+    if raw == "":
+        return out
+    for line in raw.split("\n"):
+        out = out + [line]
+    out
+
+# Returns a Pane with an empty pane_id and the reason in `error` when the backend cannot spawn - callers
+# check `pane_id != ""`. Nothing fabricated.
+fn pane_spawn(session: text, title: text, cmd: text, args: [text]) -> Pane:
+    pane_spawn_at(session, title, cmd, args, 0, 0, "")
+
+# pane_spawn with the child's terminal sized to `cols` x `rows` (0 = backend
+# default) and, when `stderr_path` is non-empty, its stderr appended to that
+# file. Windows children keep their stderr on the console.
+fn pane_spawn_at(session: text, title: text, cmd: text, args: [text], cols: i64,
+        rows: i64, stderr_path: text) -> Pane:
+    if session == "" or cmd == "":
+        return _no_pane(title, "pane spawn needs a session and a command")
+    if not _use_tmux():
+        return _smux_spawn(session, title, cmd, args, cols, rows, stderr_path)
+    var argv: [text] = []
+    if pane_list(session).len() == 0:
+        argv = ["new-session", "-d", "-s", session, "-P", "-F", "#{{pane_id}}"]
+    else:
+        argv = ["split-window", "-d", "-t", session, "-P", "-F", "#{{pane_id}}"]
+    if stderr_path != "":
+        val shell_argv: [text] = match sosix_pty_native_exec_argv(posix_exec_line(cmd, args, stderr_path)):
+            case Ok(checked): checked
+            case Err(reason): return _no_pane(title, reason)
+        argv = argv.concat(shell_argv)
+    else:
+        argv.push(cmd)
+        for arg in args:
+            argv.push(arg)
+    val result = sosix_run("tmux", argv)
+    if result.exit_code != 0:
+        return _no_pane(title, "tmux exited {result.exit_code}: {result.stderr.trim()}")
+    val pane_id = result.stdout.trim()
+    if not pane_id.starts_with("%"):
+        return _no_pane(title, "tmux returned no pane id: " + pane_id)
+    if title != "":
+        sosix_run("tmux", ["select-pane", "-t", pane_id, "-T", title])
+    if cols > 0 and rows > 0:
+        val _r = pane_resize(session, pane_id, cols, rows)
+    for pane in pane_list(session):
+        if pane.pane_id == pane_id:
+            return pane
+    _no_pane(title, "tmux does not list the new pane: " + pane_id)
+
+fn pane_spawn_at_env(session: text, title: text, cmd: text, args: [text],
+        env_pairs: [text], cols: i32, rows: i32, stderr_path: text) -> Result<Pane, text>:
+    """Spawn a pane with validated per-pane env pairs isolated from the host env."""
+    if session == "" or cmd == "":
+        return Err("pane spawn needs a session and a command")
+    val exec_line_res = posix_pane_exec_env_line(cmd, args, env_pairs, stderr_path)
+    if exec_line_res.is_err():
+        return Err(exec_line_res.unwrap_err())
+    if _is_windows():
+        if env_pairs.len() > 0:
+            return Err("per-pane env isolation is not supported on Windows ConPTY without mutating host environment")
+        return _smux_spawn_core(session, title, cmd, args, [], false, cols as i64, rows as i64, stderr_path)
+    if not _use_tmux():
+        return _smux_spawn_core(session, title, cmd, args, env_pairs, true, cols as i64, rows as i64, stderr_path)
+    var argv: [text] = []
+    if pane_list(session).len() == 0:
+        argv = ["new-session", "-d", "-s", session, "-P", "-F", "#{{pane_id}}"]
+    else:
+        argv = ["split-window", "-d", "-t", session, "-P", "-F", "#{{pane_id}}"]
+    val shell_argv: [text] = match sosix_pty_native_exec_argv(exec_line_res.unwrap()):
+        case Ok(checked): checked
+        case Err(reason): return Err(reason)
+    argv = argv.concat(shell_argv)
+    val result = sosix_run("tmux", argv)
+    if result.exit_code != 0:
+        return Err("tmux exited {result.exit_code}: {result.stderr.trim()}")
+    val pane_id = result.stdout.trim()
+    if not pane_id.starts_with("%"):
+        return Err("tmux returned no pane id: " + pane_id)
+    if title != "":
+        sosix_run("tmux", ["select-pane", "-t", pane_id, "-T", title])
+    if (cols as i64) > 0 and (rows as i64) > 0:
+        val _r = pane_resize(session, pane_id, cols as i64, rows as i64)
+    for pane in pane_list(session):
+        if pane.pane_id == pane_id:
+            return Ok(pane)
+    Err("tmux does not list the new pane: " + pane_id)
+
+fn pane_cleanup_session(session: text):
+    if session == "":
+        return
+    if not _use_tmux():
+        for pane in _smux_list(session):
+            val _k = pane_kill(session, pane.pane_id)
+        var kept: [SmuxPaneInfo] = []
+        for info in _smux_info:
+            if info.session == session:
+                posix_pane_launcher_remove(info.launcher_dir)
+            else:
+                kept = kept + [info]
+        _smux_info = kept
+        return
+    for pane in pane_list(session):
+        val _k = pane_kill(session, pane.pane_id)
+
+export Pane, PANE_FORMAT
+export pane_parse_line, pane_parse_lines
+export pane_list_argv, pane_select_argv, pane_zoom_argv, pane_kill_argv, pane_capture_argv
+export pane_send_literal_argv, pane_send_enter_argv
+export windows_quote_arg, windows_command_line, windows_spawn_command_line, windows_batch_quote_arg, windows_batch_spawn_command_line, smux_owner_argv
+export start_outliving_process
+export posix_quote_arg, posix_command_line, posix_exec_line, posix_pane_exec_env_line
+export env_pair_is_valid_key, posix_pane_launcher_create, posix_pane_launcher_create_env, posix_pane_launcher_remove, posix_pane_launcher_line
+export pane_backend_name
+export pane_list, pane_select, pane_zoom, pane_spawn, pane_spawn_at, pane_spawn_at_env, pane_resize
+export pane_kill, pane_cleanup_session, pane_send, pane_send_raw, pane_capture, pane_capture_styled
+export pane_send_key, pane_key_bytes, pane_key_tmux_name

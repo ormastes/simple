@@ -1,0 +1,191 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering: every consumer of a presence-bit int word reads its bit
+
+`d.get(k)` over `Dict<text, i64>` (and a `var` holding one, and an inline
+`.ok` / `.err`) yields a DECODED payload-or-nil word plus a presence bit. A
+stored 3 IS the nil word, so a consumer that looks only at the word reads a
+present 3 as absent, and a consumer that treats the word as a runtime value
+decodes it a second time.
+
+Each case below lowers one consumer for a `val` and a `var` binding of the
+word (the dict stores 3 and 4) and checks the MIR shape:
+- a consumer that keeps an Option VALUE (array element, push, index store,
+  dict value, tuple slot, generic `T` argument, closure capture) stores the
+  handle the bit describes (`presence_handle_some` block);
+- a consumer that only TESTS or COMPARES (`.?`, a bare condition, `== 3`,
+  `== Some(3)`, `!= 3`, arithmetic after narrowing) reads the bit and the
+  word and makes no runtime classifier call for that side.
+
+See doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct ConsumerShape:
+    callees: [text]
+    labels: [text]
+    errors: i64
+
+fn count_of(lst: [text], item: text) -> i64:
+    var n = 0
+    for x in lst:
+        if x == item:
+            n = n + 1
+    n
+
+fn shape_of(src: text) -> ConsumerShape:
+    val file = "testdata/presence_word_consumers_spec.spl"
+    val parsed = parse_full_frontend(src, file, "presence_word_consumers_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var callees: [text] = []
+    var labels: [text] = []
+    for function in mir.functions.values():
+        if not (function.name == "f" or function.name.ends_with(".f")):
+            continue
+        for block in function.blocks:
+            if val label = block.label:
+                labels = labels.push(label)
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees = callees.push(name)
+                            case _: pass
+                    case _: pass
+    ConsumerShape(callees: callees, labels: labels, errors: lowering.errors.len())
+
+val DICT = "    var tags: Dict<text, i64> = {}\n    tags[\"print\"] = 3\n    tags[\"println\"] = 4\n"
+
+fn val_src(pre: text, ret: text, body: text) -> text:
+    pre + "fn f(a: text) -> " + ret + ":\n" + DICT + "    val hit = tags.get(a)\n" + body
+
+fn var_src(pre: text, ret: text, body: text) -> text:
+    pre + "fn f(a: text) -> " + ret + ":\n" + DICT + "    var hit = tags.get(a)\n" + body
+
+fn boxed_once(src: text) -> bool:
+    """The consumer got exactly one handle built from the bit."""
+    val shape = shape_of(src)
+    shape.errors == 0 and count_of(shape.labels, "presence_handle_some") == 1
+
+fn no_handle(src: text) -> bool:
+    """No Option handle was built from a bit in `f`."""
+    val shape = shape_of(src)
+    shape.errors == 0 and count_of(shape.labels, "presence_handle_some") == 0
+
+fn classifier_calls(src: text) -> i64:
+    """Runtime presence classifiers / unwraps applied in `f` (-1 on a
+    lowering error)."""
+    val shape = shape_of(src)
+    if shape.errors != 0:
+        return -1
+    count_of(shape.callees, "rt_is_some") + count_of(shape.callees, "rt_is_none") + count_of(shape.callees, "rt_unwrap_or_self")
+
+describe "A presence-bit int word stored as a value becomes its Option handle":
+    it "array literal element":
+        expect(boxed_once(val_src("", "[i64?]", "    [hit]\n"))).to_equal(true)
+        expect(boxed_once(var_src("", "[i64?]", "    [hit]\n"))).to_equal(true)
+
+    it "array push (rebinding and in place)":
+        expect(boxed_once(val_src("", "[i64?]", "    var xs: [i64?] = []\n    xs = xs.push(hit)\n    xs\n"))).to_equal(true)
+        expect(boxed_once(var_src("", "[i64?]", "    var xs: [i64?] = []\n    xs.push(hit)\n    xs\n"))).to_equal(true)
+
+    it "array index store":
+        expect(boxed_once(val_src("", "[i64?]", "    var xs: [i64?] = [nil]\n    xs[0] = hit\n    xs\n"))).to_equal(true)
+        expect(boxed_once(var_src("", "[i64?]", "    var xs: [i64?] = [nil]\n    xs[0] = hit\n    xs\n"))).to_equal(true)
+
+    it "dict insert value":
+        expect(boxed_once(val_src("", "Dict<text, i64?>", "    var m: Dict<text, i64?> = {}\n    m[\"k\"] = hit\n    m\n"))).to_equal(true)
+        expect(boxed_once(var_src("", "Dict<text, i64?>", "    var m: Dict<text, i64?> = {}\n    m[\"k\"] = hit\n    m\n"))).to_equal(true)
+
+    it "tuple element":
+        expect(boxed_once(val_src("", "(i64?, i64)", "    (hit, 1)\n"))).to_equal(true)
+        expect(boxed_once(var_src("", "(i64?, i64)", "    (hit, 1)\n"))).to_equal(true)
+
+    it "generic T argument":
+        val pre = "fn g<T>(v: T) -> T:\n    v\n\n"
+        expect(boxed_once(val_src(pre, "i64?", "    g(hit)\n"))).to_equal(true)
+        expect(boxed_once(var_src(pre, "i64?", "    g(hit)\n"))).to_equal(true)
+
+    it "closure capture":
+        expect(boxed_once(val_src("", "i64", "    val c = \\: hit ?? 0\n    c()\n"))).to_equal(true)
+        expect(boxed_once(var_src("", "i64", "    val c = \\: hit ?? 0\n    c()\n"))).to_equal(true)
+
+    it "an inline .ok word in an array literal":
+        val src = "fn f(a: text) -> [i64?]:\n    val r: Result<i64, text> = Ok(3)\n    [r.ok]\n"
+        val shape = shape_of(src)
+        expect(shape.errors).to_equal(0)
+        expect(count_of(shape.labels, "presence_handle_some")).to_equal(1)
+        # It used to be boxed as a plain int, which is not an Option at all.
+        expect(count_of(shape.callees, "rt_value_int_wide")).to_equal(0)
+
+    it "typed i64? argument and struct field are already covered":
+        val pre = "struct Bx:\n    v: i64?\n\nfn g(v: i64?) -> bool:\n    v.is_some()\n\n"
+        expect(boxed_once(val_src(pre, "bool", "    g(hit)\n"))).to_equal(true)
+        expect(boxed_once(var_src(pre, "Bx", "    Bx(v: hit)\n"))).to_equal(true)
+
+    it "class constructor and field store are already covered":
+        val pre = "class Cx:\n    v: i64?\n\n"
+        expect(boxed_once(val_src(pre, "Cx", "    Cx(v: hit)\n"))).to_equal(true)
+        expect(boxed_once(var_src(pre, "Cx", "    var c = Cx(v: nil)\n    c.v = hit\n    c\n"))).to_equal(true)
+
+describe "The if-val binder keeps the plain payload":
+    # The binder carries the bit too, but it is typed by the payload and is
+    # present on that edge: a container, tuple or capture keeps the int.
+    it "push, array literal, tuple and closure capture of the binder":
+        expect(no_handle(val_src("", "[i64]", "    var xs: [i64] = []\n    if val v = hit:\n        xs.push(v)\n    xs\n"))).to_equal(true)
+        expect(no_handle(var_src("", "[i64]", "    if val v = hit:\n        return [v]\n    []\n"))).to_equal(true)
+        expect(no_handle(val_src("", "(i64, i64)", "    if val v = hit:\n        return (v, 1)\n    (0, 1)\n"))).to_equal(true)
+        expect(no_handle(var_src("", "i64", "    if val v = hit:\n        val c = \\: v + 1\n        return c()\n    0\n"))).to_equal(true)
+
+    it "the while-val binder pushed into an int array":
+        expect(no_handle(val_src("", "[i64]", "    var xs: [i64] = []\n    var cur = hit\n    while val v = cur:\n        xs.push(v)\n        cur = nil\n    xs\n"))).to_equal(true)
+
+describe "A presence-bit int word that is only tested or compared reads its bit":
+    it "== an int and != an int":
+        expect(classifier_calls(val_src("", "bool", "    hit == 3\n"))).to_equal(0)
+        expect(classifier_calls(var_src("", "bool", "    hit == 3\n"))).to_equal(0)
+        expect(classifier_calls(val_src("", "bool", "    hit != 3\n"))).to_equal(0)
+        expect(classifier_calls(var_src("", "bool", "    hit != 3\n"))).to_equal(0)
+
+    it "== Some(3) classifies only the Some side":
+        val shape = shape_of(val_src("", "bool", "    hit == Some(3)\n"))
+        expect(shape.errors).to_equal(0)
+        expect(count_of(shape.callees, "rt_is_none")).to_equal(1)
+        expect(count_of(shape.callees, "rt_unwrap_or_self")).to_equal(1)
+        val var_shape = shape_of(var_src("", "bool", "    hit == Some(3)\n"))
+        expect(count_of(var_shape.callees, "rt_is_none")).to_equal(1)
+
+    it "== another dict-get word compares bits and words":
+        expect(classifier_calls(val_src("", "bool", "    hit == tags.get(\"println\")\n"))).to_equal(0)
+        expect(classifier_calls(var_src("", "bool", "    hit == tags.get(\"println\")\n"))).to_equal(0)
+
+    it ".? in value and condition position, and a bare condition":
+        expect(classifier_calls(val_src("", "bool", "    hit.?\n"))).to_equal(0)
+        expect(classifier_calls(var_src("", "bool", "    hit.?\n"))).to_equal(0)
+        expect(classifier_calls(val_src("", "i64", "    if hit.?:\n        return 1\n    0\n"))).to_equal(0)
+        expect(classifier_calls(var_src("", "i64", "    if hit:\n        return 1\n    0\n"))).to_equal(0)
+
+    it "the narrowed word is its own payload (arithmetic, plain i64 argument)":
+        expect(classifier_calls(val_src("", "i64", "    if hit != nil:\n        return hit + 1\n    0\n"))).to_equal(0)
+        val pre = "fn g(v: i64) -> i64:\n    v\n\n"
+        expect(classifier_calls(var_src(pre, "i64", "    if hit != nil:\n        return g(hit)\n    -1\n"))).to_equal(0)
+
+    it "if val, match, != nil and ?? are already covered":
+        expect(classifier_calls(val_src("", "i64", "    if val v = hit:\n        return v\n    -1\n"))).to_equal(0)
+        expect(classifier_calls(var_src("", "bool", "    hit != nil\n"))).to_equal(0)
+        expect(classifier_calls(var_src("", "i64", "    hit ?? -1\n"))).to_equal(0)
+        expect(boxed_once(val_src("", "i64", "    match hit:\n        case Some(v): v\n        case None: -1\n"))).to_equal(true)

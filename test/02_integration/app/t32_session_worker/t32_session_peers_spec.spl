@@ -1,0 +1,81 @@
+# Purpose and audience: integration evidence, over synthetic T32 peers, that sessions stay isolated and a dead owner is never silently resubmitted to.
+# @req REQ-T32WORKER-002
+# @req REQ-T32WORKER-007
+# design: doc/05_design/app/t32_session_worker/design.md
+"""
+Synthetic-peer integration: session isolation and owner loss
+
+Runs against the landed identity module only (no worker needed). A synthetic peer
+is a call log; nothing here touches TRACE32 hardware, so no board claim is made.
+"""
+
+use std.spec
+use app.mcp_t32.session_identity.{
+    T32SessionIdCheck, t32_session_id_allocator_new, t32_session_id_alloc, t32_session_id_check
+}
+
+struct PeerLog:
+    calls: [text]
+
+# Route a command through the identity check; only a Live ID reaches the peer.
+fn route(id: text, owner_inc: i64, live: [text], cmd: text, log: PeerLog) -> (PeerLog, text):
+    match t32_session_id_check(id, owner_inc, live):
+        T32SessionIdCheck.Live:
+            (PeerLog(calls: log.calls + [id + " " + cmd]), id + ":" + cmd)
+        T32SessionIdCheck.Stale(o, i):
+            (log, "owner_lost")
+        T32SessionIdCheck.NotFound:
+            (log, "not_found")
+        T32SessionIdCheck.Malformed:
+            (log, "malformed")
+
+describe "T32 two sessions are isolated":
+    it "keeps each session's commands on its own peer":
+        step("Open two sessions on one owner")
+        var alloc = t32_session_id_allocator_new(11)
+        var a = ""
+        var b = ""
+        (alloc, a) = t32_session_id_alloc(alloc)
+        (alloc, b) = t32_session_id_alloc(alloc)
+        val live = [a, b]
+        var log = PeerLog(calls: [])
+        var ra = ""
+        var rb = ""
+        step("Interleave commands")
+        (log, ra) = route(a, 11, live, "Go", log)
+        (log, rb) = route(b, 11, live, "Break", log)
+        expect(ra).to_equal(a + ":Go")
+        expect(rb).to_equal(b + ":Break")
+        expect(log.calls.len()).to_equal(2)
+
+    it "does not let a closed session's handle reach another session":
+        step("Open A, B, C; close A")
+        var alloc = t32_session_id_allocator_new(11)
+        var a = ""
+        var b = ""
+        var c = ""
+        (alloc, a) = t32_session_id_alloc(alloc)
+        (alloc, b) = t32_session_id_alloc(alloc)
+        (alloc, c) = t32_session_id_alloc(alloc)
+        val live = [b, c]
+        var log = PeerLog(calls: [])
+        var r = ""
+        (log, r) = route(a, 11, live, "Go", log)
+        expect(r).to_equal("not_found")
+        expect(log.calls.len()).to_equal(0)
+
+describe "T32 daemon death":
+    it "answers owner_lost for the old handle and sends nothing to the new owner":
+        step("Old handle from incarnation 11; owner restarted as 12")
+        val old = "t32_11_1"
+        val live_after_restart = ["t32_12_1"]
+        var log = PeerLog(calls: [])
+        var r = ""
+        (log, r) = route(old, 12, live_after_restart, "Go", log)
+        expect(r).to_equal("owner_lost")
+        step("No resubmit: the new owner's peer saw zero calls")
+        expect(log.calls.len()).to_equal(0)
+        step("Retrying the same handle stays owner_lost")
+        (log, r) = route(old, 12, live_after_restart, "Go", log)
+        expect(r).to_equal("owner_lost")
+        expect(log.calls.len()).to_equal(0)

@@ -1,0 +1,515 @@
+#![allow(primitive_api)] # Exposes CAMetalLayer/MTKView policy selectors, CADisplayLink VSync pacing, and drawable resize FSM
+# Pure-Simple iOS CAMetalLayer / MTKView Drawable Policy & Resize FSM
+#
+# Provides pixel format selection (BGRA8Unorm / RGBA16Float), maximumDrawableCount
+# clamping (2 or 3), VSync CADisplayLink frame pacing (60Hz / 120Hz ProMotion),
+# GPU-only no-readback production flags (framebufferOnly), and an injectable
+# IosMetalDrawableSession state machine for rotation/resize drawable recreation,
+# suspend/resume, and memory-pressure trimming.
+#
+# Layering invariant: no gc_async_mut, compiler, or app imports.
+
+use common.ui.ios.types.{
+    IosDisplayMetrics,
+    IosMetalPresentationMode,
+    IosSurfaceDescriptor
+}
+use std.nogc_sync_mut.gpu.metal_ios.layer_abi.{
+    CA_DISPLAY_LINK_DEFAULT_HZ,
+    CA_DISPLAY_LINK_PROMOTION_HZ,
+    CA_LAYER_FLAG_ALLOWS_NEXT_DRAWABLE_TIMEOUT,
+    CA_LAYER_FLAG_DISPLAY_SYNC_VSYNC,
+    CA_LAYER_FLAG_FRAMEBUFFER_ONLY,
+    CA_LAYER_FLAG_GPU_ONLY_NO_READBACK,
+    CA_LAYER_FLAG_PRESENTS_WITH_TRANSACTION,
+    CA_MAXIMUM_DRAWABLE_COUNT_MAX,
+    CA_MAXIMUM_DRAWABLE_COUNT_MIN,
+    MTL_PIXEL_FORMAT_BGRA8_UNORM,
+    MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB,
+    MTL_PIXEL_FORMAT_RGBA16_FLOAT,
+    ca_metal_layer_descriptor_bytes
+}
+
+# ============================================================================
+# Configuration, Lifecycle FSM & Pacing Contracts
+# ============================================================================
+
+pub struct CaMetalLayerConfig:
+    pixel_format: i64
+    width_px: i64
+    height_px: i64
+    scale_factor: i64
+    maximum_drawable_count: i64
+    framebuffer_only: bool
+    no_readback_production: bool
+    presents_with_transaction: bool
+    allows_next_drawable_timeout: bool
+    vsync_display_link_enabled: bool
+    preferred_frames_per_second: i64
+    presentation_mode: IosMetalPresentationMode
+
+pub enum MtkViewDrawableLifecycleState:
+    Unattached
+    Ready
+    NeedsDrawableResize
+    DrawableAcquired
+    Suspended
+    MemoryTrimmed
+
+pub struct MtkViewDrawableState:
+    lifecycle: MtkViewDrawableLifecycleState
+    layer_handle: i64
+    drawable_width_px: i64
+    drawable_height_px: i64
+    scale_factor: i64
+    pixel_format: i64
+    maximum_drawable_count: i64
+    generation: i64
+    resize_count: i64
+    acquired_drawable_id: i64
+    presented_count: i64
+    dropped_frame_count: i64
+    last_vsync_timestamp_ns: i64
+    display_link_interval_ns: i64
+    gpu_only_no_readback: bool
+
+pub struct CaDisplayLinkPacing:
+    target_hz: i64
+    frame_interval_ns: i64
+    vsync_enabled: bool
+    paused: bool
+    last_tick_ns: i64
+    tick_count: i64
+    missed_vsync_count: i64
+
+pub enum IosDrawableAcquireResult:
+    Acquired(drawable_id: i64, width_px: i64, height_px: i64, pixel_format: i64)
+    NeedResize
+    Timeout
+    Suspended
+    InvalidSurface(reason: text)
+
+# ============================================================================
+# Policy Selection Helpers
+# ============================================================================
+
+fn _contains_i64(items: [i64], target: i64) -> bool:
+    var i: i64 = 0
+    while i < items.len():
+        if items[i] == target:
+            return true
+        i = i + 1
+    false
+
+pub fn select_ios_metal_pixel_format(prefer_hdr: bool, supported_formats: [i64]) -> i64:
+    """Select CAMetalLayer MTLPixelFormat: RGBA16Float when HDR preferred & supported, else BGRA8Unorm."""
+    if prefer_hdr and (supported_formats.len() == 0 or _contains_i64(supported_formats, MTL_PIXEL_FORMAT_RGBA16_FLOAT)):
+        return MTL_PIXEL_FORMAT_RGBA16_FLOAT
+    if _contains_i64(supported_formats, MTL_PIXEL_FORMAT_BGRA8_UNORM):
+        return MTL_PIXEL_FORMAT_BGRA8_UNORM
+    if _contains_i64(supported_formats, MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB):
+        return MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB
+    if supported_formats.len() > 0:
+        return supported_formats[0]
+    MTL_PIXEL_FORMAT_BGRA8_UNORM
+
+pub fn select_maximum_drawable_count(requested_count: i64, low_memory_mode: bool) -> i64:
+    """Clamp CAMetalLayer.maximumDrawableCount to Apple's supported [2, 3] bounds."""
+    if low_memory_mode:
+        return CA_MAXIMUM_DRAWABLE_COUNT_MIN
+    if requested_count <= CA_MAXIMUM_DRAWABLE_COUNT_MIN:
+        return CA_MAXIMUM_DRAWABLE_COUNT_MIN
+    if requested_count >= CA_MAXIMUM_DRAWABLE_COUNT_MAX:
+        return CA_MAXIMUM_DRAWABLE_COUNT_MAX
+    requested_count
+
+pub fn select_display_link_hz(metrics: IosDisplayMetrics, low_power_mode: bool) -> i64:
+    """Select CADisplayLink target refresh rate (120Hz ProMotion when supported and not low power, else 60Hz)."""
+    if low_power_mode:
+        return CA_DISPLAY_LINK_DEFAULT_HZ
+    if metrics.refresh_hz >= CA_DISPLAY_LINK_PROMOTION_HZ:
+        return CA_DISPLAY_LINK_PROMOTION_HZ
+    if metrics.refresh_hz > 0:
+        return metrics.refresh_hz
+    CA_DISPLAY_LINK_DEFAULT_HZ
+
+pub fn compute_display_link_interval_ns(target_hz: i64) -> i64:
+    """Compute CADisplayLink frame interval in nanoseconds."""
+    val effective_hz = if target_hz > 0: target_hz else: CA_DISPLAY_LINK_DEFAULT_HZ
+    1000000000 / effective_hz
+
+pub fn ca_metal_layer_flags(config: CaMetalLayerConfig) -> i64:
+    """Encode boolean CAMetalLayer/MTKView policy flags into CA_LAYER_FLAG_* bitmask."""
+    var flags: i64 = 0
+    if config.framebuffer_only:
+        flags = flags | CA_LAYER_FLAG_FRAMEBUFFER_ONLY
+    if config.presents_with_transaction:
+        flags = flags | CA_LAYER_FLAG_PRESENTS_WITH_TRANSACTION
+    if config.allows_next_drawable_timeout:
+        flags = flags | CA_LAYER_FLAG_ALLOWS_NEXT_DRAWABLE_TIMEOUT
+    if config.vsync_display_link_enabled:
+        flags = flags | CA_LAYER_FLAG_DISPLAY_SYNC_VSYNC
+    if config.no_readback_production:
+        flags = flags | CA_LAYER_FLAG_GPU_ONLY_NO_READBACK
+    flags
+
+pub fn select_ca_metal_layer_config(
+    descriptor: IosSurfaceDescriptor,
+    metrics: IosDisplayMetrics,
+    prefer_hdr: bool,
+    triple_buffer: bool,
+    production_no_readback: bool
+) -> CaMetalLayerConfig:
+    """Compute a CAMetalLayer/MTKView configuration from surface descriptor, metrics, and production policy."""
+    val supported = [MTL_PIXEL_FORMAT_BGRA8_UNORM, MTL_PIXEL_FORMAT_RGBA16_FLOAT]
+    val pixel_format = select_ios_metal_pixel_format(prefer_hdr, supported)
+    val requested_drawables = if triple_buffer: CA_MAXIMUM_DRAWABLE_COUNT_MAX else: CA_MAXIMUM_DRAWABLE_COUNT_MIN
+    val max_drawables = select_maximum_drawable_count(requested_drawables, false)
+    val fps = select_display_link_hz(metrics, false)
+    val width_px = if descriptor.width_px > 0: descriptor.width_px else: 1
+    val height_px = if descriptor.height_px > 0: descriptor.height_px else: 1
+    val scale_factor = if descriptor.scale_factor > 0: descriptor.scale_factor else: 1
+    CaMetalLayerConfig(
+        pixel_format: pixel_format,
+        width_px: width_px,
+        height_px: height_px,
+        scale_factor: scale_factor,
+        maximum_drawable_count: max_drawables,
+        framebuffer_only: production_no_readback,
+        no_readback_production: production_no_readback,
+        presents_with_transaction: false,
+        allows_next_drawable_timeout: true,
+        vsync_display_link_enabled: true,
+        preferred_frames_per_second: fps,
+        presentation_mode: descriptor.presentation_mode
+    )
+
+pub fn ca_metal_layer_config_to_bytes(descriptor: IosSurfaceDescriptor, config: CaMetalLayerConfig) -> [u8]:
+    """Encode CaMetalLayerConfig and descriptor into the 48-byte LP64 C ABI descriptor."""
+    ca_metal_layer_descriptor_bytes(
+        descriptor,
+        config.pixel_format,
+        config.maximum_drawable_count,
+        config.preferred_frames_per_second,
+        ca_metal_layer_flags(config)
+    )
+
+# ============================================================================
+# CADisplayLink VSync Frame Pacing
+# ============================================================================
+
+pub fn ca_display_link_pacing_new(target_hz: i64, vsync_enabled: bool) -> CaDisplayLinkPacing:
+    """Create a CADisplayLink VSync pacing tracker."""
+    val hz = if target_hz > 0: target_hz else: CA_DISPLAY_LINK_DEFAULT_HZ
+    CaDisplayLinkPacing(
+        target_hz: hz,
+        frame_interval_ns: compute_display_link_interval_ns(hz),
+        vsync_enabled: vsync_enabled,
+        paused: false,
+        last_tick_ns: 0,
+        tick_count: 0,
+        missed_vsync_count: 0
+    )
+
+pub fn ca_display_link_step(pacing: CaDisplayLinkPacing, host_timestamp_ns: i64) -> (CaDisplayLinkPacing, bool):
+    """Advance CADisplayLink state and return whether a VSync frame should be emitted."""
+    if pacing.paused:
+        return (pacing, false)
+    if not pacing.vsync_enabled or pacing.tick_count == 0 or host_timestamp_ns <= 0:
+        val next = CaDisplayLinkPacing(
+            target_hz: pacing.target_hz,
+            frame_interval_ns: pacing.frame_interval_ns,
+            vsync_enabled: pacing.vsync_enabled,
+            paused: pacing.paused,
+            last_tick_ns: if host_timestamp_ns > 0: host_timestamp_ns else: pacing.last_tick_ns + pacing.frame_interval_ns,
+            tick_count: pacing.tick_count + 1,
+            missed_vsync_count: pacing.missed_vsync_count
+        )
+        return (next, true)
+    val delta = host_timestamp_ns - pacing.last_tick_ns
+    if delta < pacing.frame_interval_ns:
+        return (pacing, false)
+    val intervals = delta / pacing.frame_interval_ns
+    val extra_missed = if intervals > 1: intervals - 1 else: 0
+    val next = CaDisplayLinkPacing(
+        target_hz: pacing.target_hz,
+        frame_interval_ns: pacing.frame_interval_ns,
+        vsync_enabled: pacing.vsync_enabled,
+        paused: pacing.paused,
+        last_tick_ns: host_timestamp_ns,
+        tick_count: pacing.tick_count + 1,
+        missed_vsync_count: pacing.missed_vsync_count + extra_missed
+    )
+    (next, true)
+
+# ============================================================================
+# Injectable CAMetalLayer / MTKView Ops & Drawable Lifecycle FSM
+# ============================================================================
+
+pub struct IosMetalLayerOps:
+    configure_layer_fn: fn(i64, CaMetalLayerConfig) -> Result<i64, text>
+    next_drawable_fn: fn(i64, i64) -> IosDrawableAcquireResult
+    present_drawable_fn: fn(i64, i64) -> Result<(), text>
+    release_drawables_fn: fn(i64) -> Result<(), text>
+
+fn _sim_configure_layer(handle: i64, config: CaMetalLayerConfig) -> Result<i64, text>:
+    if handle == 0:
+        return Err("null CAMetalLayer handle")
+    if config.width_px <= 0 or config.height_px <= 0:
+        return Err("invalid CAMetalLayer drawableSize")
+    Ok(handle)
+
+fn _sim_next_drawable(handle: i64, generation: i64) -> IosDrawableAcquireResult:
+    if handle == 0:
+        return IosDrawableAcquireResult.InvalidSurface(reason: "null CAMetalLayer handle")
+    val drawable_id = (generation * 100) + 1
+    IosDrawableAcquireResult.Acquired(
+        drawable_id: drawable_id,
+        width_px: 0,
+        height_px: 0,
+        pixel_format: MTL_PIXEL_FORMAT_BGRA8_UNORM
+    )
+
+fn _sim_present_drawable(handle: i64, drawable_id: i64) -> Result<(), text>:
+    if handle == 0 or drawable_id <= 0:
+        return Err("invalid CAMetalDrawable present args")
+    Ok(())
+
+fn _sim_release_drawables(handle: i64) -> Result<(), text>:
+    if handle == 0:
+        return Err("null CAMetalLayer handle")
+    Ok(())
+
+pub fn simulated_ios_metal_layer_ops() -> IosMetalLayerOps:
+    """Return deterministic simulated CAMetalLayer ops for Linux CI testing."""
+    IosMetalLayerOps(
+        configure_layer_fn: _sim_configure_layer,
+        next_drawable_fn: _sim_next_drawable,
+        present_drawable_fn: _sim_present_drawable,
+        release_drawables_fn: _sim_release_drawables
+    )
+
+pub fn ios_drawable_lifecycle_label(state: MtkViewDrawableLifecycleState) -> text:
+    """Return stable lowercase label for MtkViewDrawableLifecycleState."""
+    match state:
+        case MtkViewDrawableLifecycleState.Unattached: "unattached"
+        case MtkViewDrawableLifecycleState.Ready: "ready"
+        case MtkViewDrawableLifecycleState.NeedsDrawableResize: "needs-drawable-resize"
+        case MtkViewDrawableLifecycleState.DrawableAcquired: "drawable-acquired"
+        case MtkViewDrawableLifecycleState.Suspended: "suspended"
+        case MtkViewDrawableLifecycleState.MemoryTrimmed: "memory-trimmed"
+
+pub class IosMetalDrawableSession:
+    descriptor: IosSurfaceDescriptor
+    config: CaMetalLayerConfig
+    state: MtkViewDrawableState
+    pacing: CaDisplayLinkPacing
+    ops: IosMetalLayerOps
+
+impl IosMetalDrawableSession:
+    pub static fn create(
+        descriptor: IosSurfaceDescriptor,
+        config: CaMetalLayerConfig,
+        ops: IosMetalLayerOps
+    ) -> Result<IosMetalDrawableSession, text>:
+        """Attach a CAMetalLayer/MTKView descriptor and initialize the drawable lifecycle FSM."""
+        if not descriptor.valid:
+            return Err("invalid IosSurfaceDescriptor")
+        val configured_handle = match ops.configure_layer_fn(descriptor.native_layer_handle, config):
+            case Ok(h): h
+            case Err(e): return Err(e)
+        if configured_handle == 0:
+            return Err("configure_layer_fn returned null handle")
+        val pacing = ca_display_link_pacing_new(
+            config.preferred_frames_per_second,
+            config.vsync_display_link_enabled
+        )
+        val state = MtkViewDrawableState(
+            lifecycle: MtkViewDrawableLifecycleState.Ready,
+            layer_handle: configured_handle,
+            drawable_width_px: config.width_px,
+            drawable_height_px: config.height_px,
+            scale_factor: config.scale_factor,
+            pixel_format: config.pixel_format,
+            maximum_drawable_count: config.maximum_drawable_count,
+            generation: 1,
+            resize_count: 0,
+            acquired_drawable_id: 0,
+            presented_count: 0,
+            dropped_frame_count: 0,
+            last_vsync_timestamp_ns: 0,
+            display_link_interval_ns: pacing.frame_interval_ns,
+            gpu_only_no_readback: config.no_readback_production
+        )
+        Ok(IosMetalDrawableSession(
+            descriptor: descriptor,
+            config: config,
+            state: state,
+            pacing: pacing,
+            ops: ops
+        ))
+
+    pub me mark_needs_resize():
+        """Transition FSM to NeedsDrawableResize after UIKit bounds/orientation change."""
+        match self.state.lifecycle:
+            case MtkViewDrawableLifecycleState.Unattached:
+                pass_do_nothing
+            case _:
+                self.state.lifecycle = MtkViewDrawableLifecycleState.NeedsDrawableResize
+
+    pub me request_resize(new_descriptor: IosSurfaceDescriptor) -> Result<CaMetalLayerConfig, text>:
+        """Recreate drawable configuration for rotation/resize and return Ready."""
+        if not new_descriptor.valid:
+            return Err("cannot resize CAMetalLayer with invalid IosSurfaceDescriptor")
+        val next_cfg = CaMetalLayerConfig(
+            pixel_format: self.config.pixel_format,
+            width_px: new_descriptor.width_px,
+            height_px: new_descriptor.height_px,
+            scale_factor: new_descriptor.scale_factor,
+            maximum_drawable_count: self.config.maximum_drawable_count,
+            framebuffer_only: self.config.framebuffer_only,
+            no_readback_production: self.config.no_readback_production,
+            presents_with_transaction: self.config.presents_with_transaction,
+            allows_next_drawable_timeout: self.config.allows_next_drawable_timeout,
+            vsync_display_link_enabled: self.config.vsync_display_link_enabled,
+            preferred_frames_per_second: self.config.preferred_frames_per_second,
+            presentation_mode: new_descriptor.presentation_mode
+        )
+        val h = match self.ops.configure_layer_fn(new_descriptor.native_layer_handle, next_cfg):
+            case Ok(layer): layer
+            case Err(e): return Err(e)
+        self.descriptor = new_descriptor
+        self.config = next_cfg
+        self.state.layer_handle = h
+        self.state.drawable_width_px = next_cfg.width_px
+        self.state.drawable_height_px = next_cfg.height_px
+        self.state.scale_factor = next_cfg.scale_factor
+        self.state.generation = self.state.generation + 1
+        self.state.resize_count = self.state.resize_count + 1
+        self.state.acquired_drawable_id = 0
+        self.state.lifecycle = MtkViewDrawableLifecycleState.Ready
+        Ok(next_cfg)
+
+    pub me acquire_drawable(host_timestamp_ns: i64) -> IosDrawableAcquireResult:
+        """Acquire next CAMetalDrawable if Ready and CADisplayLink VSync pacing allows."""
+        match self.state.lifecycle:
+            case MtkViewDrawableLifecycleState.Unattached:
+                return IosDrawableAcquireResult.InvalidSurface(reason: "surface-unattached")
+            case MtkViewDrawableLifecycleState.Suspended:
+                return IosDrawableAcquireResult.Suspended
+            case MtkViewDrawableLifecycleState.MemoryTrimmed:
+                return IosDrawableAcquireResult.NeedResize
+            case MtkViewDrawableLifecycleState.NeedsDrawableResize:
+                return IosDrawableAcquireResult.NeedResize
+            case _:
+                pass_do_nothing
+
+        val step_res = ca_display_link_step(self.pacing, host_timestamp_ns)
+        self.pacing = step_res[0]
+        val should_emit = step_res[1]
+        if not should_emit:
+            self.state.dropped_frame_count = self.state.dropped_frame_count + 1
+            return IosDrawableAcquireResult.Timeout
+
+        val raw_res = self.ops.next_drawable_fn(self.state.layer_handle, self.state.generation)
+        match raw_res:
+            case IosDrawableAcquireResult.Acquired(drawable_id, raw_w, raw_h, raw_fmt):
+                val eff_w = if raw_w > 0: raw_w else: self.state.drawable_width_px
+                val eff_h = if raw_h > 0: raw_h else: self.state.drawable_height_px
+                val eff_fmt = if raw_fmt > 0: raw_fmt else: self.state.pixel_format
+                self.state.acquired_drawable_id = drawable_id
+                self.state.last_vsync_timestamp_ns = self.pacing.last_tick_ns
+                self.state.lifecycle = MtkViewDrawableLifecycleState.DrawableAcquired
+                IosDrawableAcquireResult.Acquired(
+                    drawable_id: drawable_id,
+                    width_px: eff_w,
+                    height_px: eff_h,
+                    pixel_format: eff_fmt
+                )
+            case IosDrawableAcquireResult.Timeout:
+                self.state.dropped_frame_count = self.state.dropped_frame_count + 1
+                IosDrawableAcquireResult.Timeout
+            case IosDrawableAcquireResult.NeedResize:
+                self.state.lifecycle = MtkViewDrawableLifecycleState.NeedsDrawableResize
+                IosDrawableAcquireResult.NeedResize
+            case IosDrawableAcquireResult.Suspended:
+                self.state.lifecycle = MtkViewDrawableLifecycleState.Suspended
+                IosDrawableAcquireResult.Suspended
+            case IosDrawableAcquireResult.InvalidSurface(reason):
+                IosDrawableAcquireResult.InvalidSurface(reason: reason)
+
+    pub me present_drawable(drawable_id: i64) -> Result<(), text>:
+        """Present an acquired CAMetalDrawable and transition back to Ready."""
+        match self.state.lifecycle:
+            case MtkViewDrawableLifecycleState.DrawableAcquired:
+                pass_do_nothing
+            case _:
+                return Err("no-acquired-drawable-to-present")
+        if drawable_id <= 0 or drawable_id != self.state.acquired_drawable_id:
+            return Err("mismatched-drawable-id")
+        match self.ops.present_drawable_fn(self.state.layer_handle, drawable_id):
+            case Ok(_):
+                self.state.acquired_drawable_id = 0
+                self.state.presented_count = self.state.presented_count + 1
+                self.state.lifecycle = MtkViewDrawableLifecycleState.Ready
+                Ok(())
+            case Err(e):
+                Err(e)
+
+    pub me suspend() -> Result<(), text>:
+        """Pause CADisplayLink and release transient drawable caches for background/inactive."""
+        self.pacing.paused = true
+        self.state.acquired_drawable_id = 0
+        self.state.lifecycle = MtkViewDrawableLifecycleState.Suspended
+        if self.state.layer_handle != 0:
+            return self.ops.release_drawables_fn(self.state.layer_handle)
+        Ok(())
+
+    pub me resume() -> Result<(), text>:
+        """Resume CADisplayLink from Suspended or MemoryTrimmed."""
+        self.pacing.paused = false
+        match self.state.lifecycle:
+            case MtkViewDrawableLifecycleState.MemoryTrimmed:
+                self.state.lifecycle = MtkViewDrawableLifecycleState.NeedsDrawableResize
+            case MtkViewDrawableLifecycleState.Suspended:
+                self.state.lifecycle = MtkViewDrawableLifecycleState.Ready
+            case _:
+                pass_do_nothing
+        Ok(())
+
+    pub me trim_memory() -> Result<(), text>:
+        """Respond to iOS UIApplicationDidReceiveMemoryWarning by dropping cached drawables and double-buffering."""
+        self.config.maximum_drawable_count = CA_MAXIMUM_DRAWABLE_COUNT_MIN
+        self.state.maximum_drawable_count = CA_MAXIMUM_DRAWABLE_COUNT_MIN
+        self.state.acquired_drawable_id = 0
+        self.state.lifecycle = MtkViewDrawableLifecycleState.MemoryTrimmed
+        if self.state.layer_handle != 0:
+            return self.ops.release_drawables_fn(self.state.layer_handle)
+        Ok(())
+
+    pub me set_production_no_readback(enabled: bool):
+        """Toggle GPU-only production mode (CAMetalLayer.framebufferOnly = true, zero host readback)."""
+        self.config.no_readback_production = enabled
+        self.config.framebuffer_only = enabled
+        self.state.gpu_only_no_readback = enabled
+
+    pub fn current_state() -> MtkViewDrawableState:
+        self.state
+
+    pub fn current_config() -> CaMetalLayerConfig:
+        self.config
+
+    pub me destroy() -> Result<(), text>:
+        """Release CAMetalLayer drawables and mark session Unattached."""
+        var err_msg = ""
+        if self.state.layer_handle != 0:
+            match self.ops.release_drawables_fn(self.state.layer_handle):
+                case Ok(_): pass_do_nothing
+                case Err(e): err_msg = e
+        self.pacing.paused = true
+        self.state.layer_handle = 0
+        self.state.acquired_drawable_id = 0
+        self.state.lifecycle = MtkViewDrawableLifecycleState.Unattached
+        if err_msg != "":
+            return Err(err_msg)
+        Ok(())

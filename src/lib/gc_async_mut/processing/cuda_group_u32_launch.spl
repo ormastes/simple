@@ -1,0 +1,77 @@
+"""Enqueue the admitted U32 grouped-count image on an existing CUDA context."""
+
+use std.common.processing.db_group_u32_word_abi.{
+    ProcessingDbGroupU32WordLayout, processing_db_group_u32_word_layout
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaProcessingCompanion, CudaSession}
+use std.gc_async_mut.processing.cuda_group_u32_kernel.{CUDA_GROUP_U32_PTX}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64}
+
+val _CUDA_GROUP_U32_MAX_ROWS: i64 = 4096
+val _CUDA_GROUP_U32_LANES: i64 = 128
+val _CUDA_GROUP_U32_PARAM_BYTES: i64 = 48
+val _CUDA_GROUP_U32_PHASE_OFFSET: i64 = 40
+
+enum ProcessingCudaGroupU32Enqueue:
+    Rejected(text)
+    Enqueued
+    Unknown(text)
+
+fn processing_cuda_group_u32_layout(rows: i64, max_groups: i64) -> Result<ProcessingDbGroupU32WordLayout, text>:
+    if rows > _CUDA_GROUP_U32_MAX_ROWS:
+        return Err("cuda-group-u32-capacity")
+    processing_db_group_u32_word_layout(rows, max_groups)
+
+fn processing_cuda_group_u32_prepare(session: CudaSession) -> text:
+    if not session.is_valid():
+        return "cuda-group-context-unavailable"
+    if session.group_module_cache == 0 and
+            not session.install_processing_module(CudaProcessingCompanion.GroupU32Count, CUDA_GROUP_U32_PTX):
+        return "cuda-group-module-load-failed"
+    ""
+
+# The prepared executor owns the current context and a device buffer lease of
+# layout.total_words words through synchronization or quarantine.
+# @allow(primitive_api)
+fn processing_cuda_group_u32_enqueue(session: CudaSession, device_words: i64,
+        rows: i64, include_missing: bool, max_groups: i64) -> ProcessingCudaGroupU32Enqueue:
+    if not session.is_valid() or session.group_module_cache <= 0:
+        return ProcessingCudaGroupU32Enqueue.Rejected("cuda-group-module-unavailable")
+    if device_words <= 0 or rows == 0:
+        return ProcessingCudaGroupU32Enqueue.Rejected("cuda-group-invalid-dispatch")
+    val layout = match processing_cuda_group_u32_layout(rows, max_groups):
+        case Ok(value): value
+        case Err(reason): return ProcessingCudaGroupU32Enqueue.Rejected(reason)
+    val parameters = raw_alloc(_CUDA_GROUP_U32_PARAM_BYTES)
+    if parameters <= 0:
+        return ProcessingCudaGroupU32Enqueue.Rejected("cuda-group-parameter-allocation-failed")
+    val arguments = raw_alloc(_CUDA_GROUP_U32_PARAM_BYTES)
+    if arguments <= 0:
+        raw_free(parameters, _CUDA_GROUP_U32_PARAM_BYTES)
+        return ProcessingCudaGroupU32Enqueue.Rejected("cuda-group-parameter-allocation-failed")
+    val include: i64 = if include_missing: 1 else: 0
+    val values = [device_words, rows, include, layout.output_capacity, layout.table_slots, 0]
+    for index in 0..values.len():
+        val offset = index * 8
+        raw_write_i64(parameters, offset, values[index])
+        raw_write_i64(arguments, offset, parameters + offset)
+    val record_blocks = (layout.table_slots + _CUDA_GROUP_U32_LANES) / _CUDA_GROUP_U32_LANES
+    val row_blocks = (rows + _CUDA_GROUP_U32_LANES - 1) / _CUDA_GROUP_U32_LANES
+    val phase_blocks = [record_blocks, row_blocks, record_blocks, 1]
+    var submitted_all = true
+    for phase in 0..phase_blocks.len():
+        raw_write_i64(parameters, _CUDA_GROUP_U32_PHASE_OFFSET, phase)
+        if session.launch_processing_module(CudaProcessingCompanion.GroupU32Count,
+                "group_u32_count", phase_blocks[phase], _CUDA_GROUP_U32_LANES, arguments) != CUDA_SUCCESS:
+            submitted_all = false
+            break
+    raw_free(arguments, _CUDA_GROUP_U32_PARAM_BYTES)
+    raw_free(parameters, _CUDA_GROUP_U32_PARAM_BYTES)
+    if not submitted_all:
+        session.quarantine_completion_unknown()
+        return ProcessingCudaGroupU32Enqueue.Unknown("cuda-group-completion-unknown")
+    ProcessingCudaGroupU32Enqueue.Enqueued
+
+export ProcessingCudaGroupU32Enqueue
+export processing_cuda_group_u32_layout, processing_cuda_group_u32_prepare, processing_cuda_group_u32_enqueue

@@ -1,0 +1,215 @@
+# Vulkan GUI Demo - Cross-Platform UI & 2D Surface Rendering
+#
+# Demonstrates:
+#   - Shared widget tree construction via `common.ui.builder`
+#   - Window configuration & fullscreen mode via `std.nogc_async_mut.game2d.backend.trait`
+#   - Normalized window event queue via `common.io.window_event`
+#   - 2D surface rendering via `std.gc_async_mut.gpu.engine2d.backend_software`
+#     (`sffi_vulkan` / `vulkan_session` are avoided under Stage-4 rc.71
+#     interpreter mode because `std.sffi.dynamic` pulls module-init
+#     `mutex_new_gate(0)` -> `E-SFFI-MUTEX-001` and `atomic_i64_new(0)` nil).
+#
+# Run from the repository root with:
+#   SIMPLE_LIB=src bin/release/<triple>/simple run src/compiler_rust/lib/std/examples/vulkan_gui_demo.spl
+
+use common.io.window_event.{
+    WindowEventLoop, WindowEventRecord,
+    WINDOW_EVENT_NONE, WINDOW_EVENT_CLOSE, WINDOW_EVENT_RESIZE,
+    WINDOW_EVENT_KEY, WINDOW_EVENT_POINTER_BUTTON, WINDOW_ACTION_PRESS
+}
+use common.ui.builder.{
+    column, row, panel, text_widget, button, build_tree_with_title
+}
+use common.ui.widget.{UITree}
+use std.nogc_async_mut.game2d.backend.trait.{FullscreenMode, WindowConfig}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gpu.engine2d.color.{rgba}
+
+# =============================================================================
+# Counter Application
+# =============================================================================
+
+class CounterGuiApp:
+    count: i64
+    width: i32
+    height: i32
+    fullscreen: FullscreenMode
+
+    static fn new(width: i32, height: i32) -> CounterGuiApp:
+        CounterGuiApp(
+            count: 0,
+            width: width,
+            height: height,
+            fullscreen: FullscreenMode.Windowed
+        )
+
+    fn build_ui() -> UITree:
+        val mode_label = if self.fullscreen == FullscreenMode.Fullscreen:
+            "Fullscreen"
+        else:
+            "Windowed"
+        val title = text_widget("vk-title", "Vulkan GUI Demo ({mode_label})")
+        val counter_panel = panel("vk-counter-panel", "Counter", [
+            text_widget("vk-count", "Count: {self.count}")
+        ])
+        val buttons = row("vk-buttons", [
+            button("vk-inc", "Increment", "increment"),
+            button("vk-dec", "Decrement", "decrement"),
+            button("vk-reset", "Reset", "reset")
+        ])
+        val root = column("vk-root", [title, counter_panel, buttons])
+        build_tree_with_title(root, "Vulkan GUI Demo", "dark")
+
+    me increment():
+        var next_count = self.count + 1
+        self.count = next_count
+
+    me decrement():
+        var next_count = self.count - 1
+        self.count = next_count
+
+    me reset():
+        self.count = 0
+
+    me apply_window_event(event: WindowEventRecord) -> bool:
+        if event.kind == WINDOW_EVENT_CLOSE:
+            return false
+        if event.kind == WINDOW_EVENT_RESIZE:
+            if event.width > 0 and event.height > 0:
+                self.width = event.width as i32
+                self.height = event.height as i32
+            return true
+        if event.kind == WINDOW_EVENT_KEY and event.action == WINDOW_ACTION_PRESS:
+            if event.key == 27:
+                return false
+            if event.key == 122:
+                self.fullscreen = if self.fullscreen == FullscreenMode.Windowed:
+                    FullscreenMode.Fullscreen
+                else:
+                    FullscreenMode.Windowed
+            elif event.key == 43 or event.key == 61:
+                val next_c = self.count + 1
+                self.count = next_c
+            elif event.key == 45:
+                val next_c = self.count - 1
+                self.count = next_c
+            elif event.key == 114:
+                self.count = 0
+            return true
+        if event.kind == WINDOW_EVENT_POINTER_BUTTON and event.action == WINDOW_ACTION_PRESS:
+            if event.key == 0:
+                val next_c = self.count + 1
+                self.count = next_c
+            elif event.key == 1:
+                val next_c = self.count - 1
+                self.count = next_c
+            return true
+        true
+
+struct VulkanDemoFrame:
+    backend_name: text
+    pixels: [u32]
+
+struct VulkanDemoResult:
+    final_count: i64
+    pixel_count: i64
+    non_zero_pixels: i64
+    backend_name: text
+
+struct VulkanEventProbeResult:
+    ok1: bool
+    ok2: bool
+    ok3: bool
+    ok4: bool
+    width: i64
+    height: i64
+    count: i64
+    is_fullscreen: bool
+
+fn render_app_frame(app: CounterGuiApp) -> VulkanDemoFrame:
+    var sw_backend = SoftwareBackend.create()
+    if not sw_backend.init(app.width, app.height):
+        return VulkanDemoFrame(backend_name: "unavailable", pixels: [])
+    sw_backend.clear(rgba(44, 62, 80, 255))
+    if app.width > 12 and app.height > 20:
+        sw_backend.draw_rect_filled(4, 4, app.width - 8, 14, rgba(52, 73, 94, 255))
+        sw_backend.draw_text(8, 7, "Count: {app.count}", rgba(236, 240, 241, 255), 8)
+        sw_backend.draw_rect_filled(4, 22, 24, 12, rgba(39, 174, 96, 255))
+        sw_backend.draw_rect_filled(32, 22, 24, 12, rgba(231, 76, 60, 255))
+    sw_backend.present()
+    val pixels = sw_backend.read_pixels()
+    val tag = sw_backend.name()
+    sw_backend.shutdown()
+    VulkanDemoFrame(backend_name: tag, pixels: pixels)
+
+fn run_vulkan_gui_demo(width: i32, height: i32) -> VulkanDemoResult:
+    val defaults = WindowConfig.default()
+    val cfg = WindowConfig(
+        title: "Vulkan GUI Demo",
+        width: width as i64,
+        height: height as i64,
+        fullscreen: FullscreenMode.Windowed,
+        vsync: defaults.vsync,
+        pixel_scale: 1
+    )
+    var app = CounterGuiApp.new(cfg.width as i32, cfg.height as i32)
+    var events = WindowEventLoop.create(16, 16)
+    val _e1 = events.enqueue_scalar(WINDOW_EVENT_POINTER_BUTTON, 1, 1, 1000, 0, 0, WINDOW_ACTION_PRESS, 0, 12000, 24000, 0, 0, 0, 0)
+    val _e2 = events.enqueue_scalar(WINDOW_EVENT_KEY, 1, 2, 2000, 43, 0, WINDOW_ACTION_PRESS, 0, 0, 0, 0, 0, 0, 0)
+    val _e3 = events.enqueue_scalar(WINDOW_EVENT_KEY, 1, 3, 3000, 122, 0, WINDOW_ACTION_PRESS, 0, 0, 0, 0, 0, 0, 0)
+    val _e4 = events.enqueue_scalar(WINDOW_EVENT_CLOSE, 1, 4, 4000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    while events.queued_count() > 0:
+        val ev = events.poll()
+        if not app.apply_window_event(ev):
+            break
+
+    val _tree = app.build_ui()
+    val frame = render_app_frame(app)
+    var non_zero: i64 = 0
+    for px in frame.pixels:
+        if px != 0u32:
+            non_zero = non_zero + 1
+    if frame.pixels.len() > 0 and frame.pixels[0] != rgba(44, 62, 80, 255):
+        non_zero = 0
+    VulkanDemoResult(
+        final_count: app.count,
+        pixel_count: frame.pixels.len() as i64,
+        non_zero_pixels: non_zero,
+        backend_name: frame.backend_name
+    )
+
+fn probe_vulkan_gui_events() -> VulkanEventProbeResult:
+    var app = CounterGuiApp.new(64, 48)
+    var ev_loop = WindowEventLoop.create(8, 8)
+    val _r1 = ev_loop.enqueue_scalar(WINDOW_EVENT_RESIZE, 1, 1, 100, 0, 0, 0, 0, 0, 0, 0, 0, 80, 50)
+    val _r2 = ev_loop.enqueue_scalar(WINDOW_EVENT_KEY, 1, 2, 200, 43, 0, WINDOW_ACTION_PRESS, 0, 0, 0, 0, 0, 0, 0)
+    val _r3 = ev_loop.enqueue_scalar(WINDOW_EVENT_KEY, 1, 3, 300, 122, 0, WINDOW_ACTION_PRESS, 0, 0, 0, 0, 0, 0, 0)
+    val _r4 = ev_loop.enqueue_scalar(WINDOW_EVENT_CLOSE, 1, 4, 400, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    val ev1 = ev_loop.poll()
+    val ok1 = app.apply_window_event(ev1)
+    val ev2 = ev_loop.poll()
+    val ok2 = app.apply_window_event(ev2)
+    val ev3 = ev_loop.poll()
+    val ok3 = app.apply_window_event(ev3)
+    val ev4 = ev_loop.poll()
+    val ok4 = app.apply_window_event(ev4)
+    VulkanEventProbeResult(
+        ok1: ok1,
+        ok2: ok2,
+        ok3: ok3,
+        ok4: ok4,
+        width: app.width as i64,
+        height: app.height as i64,
+        count: app.count,
+        is_fullscreen: app.fullscreen == FullscreenMode.Fullscreen
+    )
+
+fn main() -> i64:
+    val res = run_vulkan_gui_demo(64, 48)
+    if res.pixel_count <= 0:
+        print "Vulkan GUI demo failed to produce pixels"
+        return 1
+    print "Vulkan GUI demo complete: backend={res.backend_name}, count={res.final_count}, pixels={res.pixel_count}, non_zero={res.non_zero_pixels}"
+    0

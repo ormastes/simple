@@ -1,0 +1,78 @@
+# Windows environment snapshots omit explicitly empty values
+
+**Status:** wait-verify (2026-12-08 ARM64: Windows-only `GetEnvironmentStringsW` path; C selfchecks 20/0 + 8/0 passed on Windows MSVC/MinGW; native Simple probe awaits Windows native producer)
+
+P2. Fix implemented; full bootstrap verification pending.
+
+`rt_env_set` deliberately preserves an empty Win32 value after `_wputenv_s`
+removes the corresponding CRT entry. `rt_env_get` reads that Win32 value, but
+`rt_env_vars` enumerated `_environ`, so a snapshot omitted the variable. Direct
+`SetEnvironmentVariableW` writes were also absent from snapshots. This is
+separate from the Simple wrapper's tuple-layout normalization.
+
+The Windows branch now snapshots `GetEnvironmentStringsW`, converts names and
+values with the existing strict UTF-8 helper, and releases the OS block with
+`FreeEnvironmentStringsW`. It keeps empty values, splits at the first equals
+sign, excludes hidden drive entries beginning with `=`, and retains the existing
+array-of-two-tuples ABI. The POSIX branch is unchanged. Failed acquisition or
+conversion returns nil and releases constructed results rather than returning
+a partial snapshot. The OS block's lifetime and read-only contract follow
+[Microsoft's API documentation](https://learn.microsoft.com/windows/win32/api/processenv/nf-processenv-getenvironmentstringsw).
+
+## Executed Windows evidence
+
+Base source: `6d496f82c5acabc2fc52b2b78146272e664dc371`. LLVM clang 23.1.2,
+x86_64-pc-windows-msvc, MSVC 14.44.35207, Windows SDK 10.0.26100.0, owner1.
+The real 42-object C runtime composition was used; only `runtime_native.c`
+was replaced for the candidate. No product owner was stubbed.
+
+- Before: the real environment regression exited 1 with four failures among
+  20 parent checks: empty value, Win32-only write, and old/new snapshots of that
+  variable. ASCII/UTF-8, equals, removal, and the hidden-drive child passed.
+- After: the same behavior checks exited 0, 20/20 passed. The spawned child
+  additionally checks its real hidden-drive environment block and public view.
+- Separate failure-path run: 8/8 passed. An injected failed OS acquisition
+  returns nil and frees the result container. A real malformed UTF-16 value
+  returns nil, frees the acquired OS block, and restores the heap-registry count
+  after discarding partial tuples and strings.
+
+Regression sources:
+`src/runtime/test/rt_windows_env_snapshot_selfcheck.c` and
+`src/runtime/test/rt_windows_env_snapshot_faults.h`. The forced header affects
+only the failure-test runtime object; its successful calls delegate to the
+actual Windows APIs. Retained logs and binaries are under
+`C:/dev/wt/g100-win-env-snapshot/build/env-snapshot-evidence/`.
+
+The original native Simple normalization probe initially reported
+`writes=1 ascii_matches=1 utf8_matches=1 empty_matches=0` in the `cli_native`
+lane. Rebuilding that retained GNU runtime object, rerunning the normalized
+Simple probe, and qualifying the complete bootstrap/test runner remain separate
+integration gates. The C results above do not admit a compiler generation.
+
+## Windows GNU runtime verification, 2026-11-30
+
+The `llvm-mingw-20260922-ucrt-x86_64` build linked the existing fixture with
+all 44 configured core-C runtime objects. The runtime inputs match protected
+commit `36dab933161a298231cf39b2cc36bd8e38c725ec`. All 20 environment checks
+passed with exit 0. Executable SHA256
+`e1bffd0a33a34b94b112ae485e53652c22a78d62bc9417faf5ddc83c873e0384`.
+
+The failure-path build replaced only the native runtime object with one
+compiled using the existing fault header. It set the runtime's minimum
+Windows SDK version before the force-included header and reused the other
+43 objects. All eight acquisition and cleanup checks passed with exit 0.
+Executable SHA256
+`285ff588413456e080bab3295b6b5e0bb0811810eaf2544b1c9211d9ee5809a7`.
+
+The native Simple empty snapshot probe remains pending. The published
+Windows Phase 3 rc.68 producer, SHA256
+`35ca37211f484d4cc687e0f0242daced83627add92d88a89ffefdcb66cb7c26f`, admitted
+the diagnostic on source `29178d6bab75124b68f52dd440ce5711c55d5424`. Its MIR
+worker exited with status `0xC0000005` during frontend parsing before claiming
+a module or emitting the probe executable. The bounded compile log has SHA256
+`eab2fe2f08e4f4ca6a16ab595dcf1e5761661215897a2d390a5da942990d1901`.
+
+## 2026-12-18 Fresh MinGW Phase 1 Seed Verification (`41218f7ceb05`, `c843a8b7...`)
+
+- Executed `test/01_unit/runtime/env/windows_env_snapshot_explicit_empty_spec.spl` with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`): `4 total, 4 passed, 0 failed` (`exit 0`).
+- Kept `verification_pending` awaiting rebuilt native compiler probe (`todo:919`).

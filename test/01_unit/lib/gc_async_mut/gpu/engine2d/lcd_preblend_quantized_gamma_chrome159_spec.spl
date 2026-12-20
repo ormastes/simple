@@ -1,0 +1,99 @@
+# Purpose and audience: pin the LCD coverage preblend to the gamma and contrast
+# Skia actually uses, for the engine2d text maintainers. SkScalerContextRec keeps
+# the device gamma as a 2.6 fixed-point byte, truncated
+# (InternalGammaFromExternal: (uint8_t)(1.2f * 64) = 76, so 76/64 = 1.1875), and the
+# contrast as round(c * 255) / 255 (0.2 -> 51/255 = 0.2). Chrome 159 builds its
+# SkMaskGamma tables from those quantized values, not from 1.2 / 0.2.
+# Expected values are Chrome 159 raster (`--disable-gpu`) pixels measured on the
+# web catalog html page at 3840x2160: #172033 text on white. Chrome GPU reads
+# 143 where raster reads 146; Simple painted 153 (one LCD16 step light).
+# @req REQ-SSPEC-UNIT
+# @tag: unit, engine2d, font, lcd
+
+use std.spec.*
+use std.io_runtime.{file_exists}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_with_resolved_engine2d_backend}
+use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables}
+
+val TEXT: u32 = 0xFF172033u32
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+
+# White 16 px and 13 px Liberation Sans on black, 200x48. The whole frame is
+# byte-identical to Chrome 159 --disable-gpu (capture 2026-12-01, chromium-1255,
+# headless, 400x300 window cropped); the old 1.2 / 0.2125 tables left 394 px off
+# by up to 16. Luminance table 7 moves the most entries (23).
+val WHITE_ON_BLACK: text = "<html><head><style>html,body{margin:0;padding:0;background-color:#000000}.a{color:#ffffff;font-family:Liberation Sans;font-size:16px;line-height:20px;padding:2px 4px}.b{color:#ffffff;font-family:Liberation Sans;font-size:13px;line-height:18px;padding:0px 4px}</style></head><body><div class='a'>Illumination 0123 nm</div><div class='b'>white on black text</div></body></html>"
+
+# simple_web_renderer_spec "uses explicit line-height for wrapped text layout":
+# #0f172a text, the frame is byte-identical to Chrome 159 --disable-gpu.
+val NAVY_WRAP: text = "<html><head><style>html,body{margin:0;padding:0;width:96px;height:64px;overflow:hidden;background-color:#f8fafc}.shell{background-color:#e5e7eb;padding:4px;width:60px;height:56px}.copy{background-color:#dbeafe;color:#0f172a;font-size:8px;line-height:12px;width:22px}.after{background-color:#f59e0b;width:10px;height:6px;margin-top:2px}</style></head><body><section class='shell'><div class='copy'>ALPHA BETA GAMMA</div><div class='after'></div></section></body></html>"
+
+fn _px(px: [u32], w: i64, x: i64, y: i64) -> u32:
+    px[y * w + x] & 0xFFFFFFu32
+
+fn _count(px: [u32], want: u32) -> i64:
+    var n: i64 = 0
+    for p in px:
+        if p == want:
+            n = n + 1
+    n
+
+fn _blend(src: i64, dst: i64, s32: i64) -> i64:
+    dst + (((src - dst) * s32) >> 5)
+
+describe "LCD preblend uses Skia's quantized gamma 76/64 and contrast 51/255":
+    it "puts the #172033 red channel stem at Chrome's step (146 on white, was 153)":
+        val t = engine2d_lcd_s32_tables(TEXT)
+        expect(t[122]).to_equal(15)
+        expect(_blend(0x17, 255, t[122])).to_equal(146)
+
+    it "matches Chrome on every red-channel boundary the html page exposed":
+        val t = engine2d_lcd_s32_tables(TEXT)
+        expect(t[96]).to_equal(11)
+        expect(t[97]).to_equal(12)
+        expect(t[121]).to_equal(14)
+        expect(t[164]).to_equal(21)
+        expect(t[189]).to_equal(24)
+        expect(_blend(0x17, 255, t[97])).to_equal(168)
+        expect(_blend(0x17, 255, t[164])).to_equal(102)
+        expect(_blend(0x17, 255, t[189])).to_equal(81)
+
+    it "moves the luminance-1 green and blue channels one step down at coverage 102":
+        val t = engine2d_lcd_s32_tables(TEXT)
+        expect(t[256 + 102]).to_equal(12)
+        expect(t[512 + 102]).to_equal(12)
+        expect(t[512 + 103]).to_equal(13)
+        expect(_blend(0x20, 255, t[256 + 102])).to_equal(171)
+        expect(_blend(0x33, 255, t[512 + 102])).to_equal(178)
+
+    it "keeps full coverage at the text colour":
+        val t = engine2d_lcd_s32_tables(TEXT)
+        expect(t[255]).to_equal(32)
+        expect(t[511]).to_equal(32)
+        expect(t[767]).to_equal(32)
+
+# Explicit cpu_simd: "auto" can resolve to the qualcomm backend when CUDA
+# context creation fails (seen 2026-12-01 under concurrent runs), and that
+# backend has no LCD path. vulkan and cuda give the same frames here.
+describe "LCD preblend against Chrome 159 raster pixels":
+    it "paints white-on-black text with Chrome's light-text table steps":
+        if not file_exists(SANS):
+            skip("lcd_preblend_quantized_gamma_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(WHITE_ON_BLACK, 200, 48, "cpu_simd")
+        expect(px.len()).to_equal(200 * 48)
+        # Chrome raster value; the old tables gave the value in the comment
+        expect(_px(px, 200, 101, 7)).to_equal(0x774f47u32)   # was 0x874f47
+        expect(_px(px, 200, 137, 9)).to_equal(0x77370fu32)   # was 0x87370f
+        expect(_px(px, 200, 16, 14)).to_equal(0x3777c7u32)   # was 0x3787cf
+        expect(_px(px, 200, 104, 5)).to_equal(0x270700u32)   # was 0x2f0700
+        expect(_px(px, 200, 23, 30)).to_equal(0x254f97u32)   # was 0x344f97
+        expect(_px(px, 200, 67, 33)).to_equal(0x1f4f77u32)   # was 0x1f4f87
+
+    it "keeps #0f172a wrapped text's darkest ink pixel at Chrome's 0x4B3E5A":
+        if not file_exists(SANS):
+            skip("lcd_preblend_quantized_gamma_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(NAVY_WRAP, 96, 64, "cpu_simd")
+        expect(px.len()).to_equal(96 * 64)
+        expect(_count(px, 0xFF4B3E5Au32)).to_equal(1)

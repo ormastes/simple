@@ -1,0 +1,108 @@
+"""Adaptation hysteresis policy preventing thrashing under noisy/oscillating workloads (Wave 7, C10)."""
+
+enum HysteresisOutcomeV1:
+    Migrate
+    HoldSameRepresentation
+    BlockedMinSamples
+    BlockedCooldown
+    BlockedInsufficientGain
+    BlockedBudgetExhausted
+
+struct HysteresisPolicyV1:
+    min_samples: i64
+    min_gain_bps: i64
+    cooldown_epochs: i64
+    max_migrations_per_window: i64
+
+struct HysteresisStateV1:
+    current_representation: text
+    last_migration_epoch: i64
+    migrations_in_window: i64
+
+struct HysteresisDecisionV1:
+    outcome: HysteresisOutcomeV1
+    next_representation: text
+    reason: text
+
+fn hysteresis_default_policy_v1() -> HysteresisPolicyV1:
+    HysteresisPolicyV1(
+        min_samples: 8,
+        min_gain_bps: 1500,
+        cooldown_epochs: 3,
+        max_migrations_per_window: 2
+    )
+
+fn hysteresis_state_new_v1(initial_repr: text) -> HysteresisStateV1:
+    HysteresisStateV1(
+        current_representation: initial_repr,
+        last_migration_epoch: -1000,
+        migrations_in_window: 0
+    )
+
+fn hysteresis_evaluate_v1(
+    policy: HysteresisPolicyV1,
+    state: HysteresisStateV1,
+    candidate_repr: text,
+    sample_count: i64,
+    predicted_gain_bps: i64,
+    current_epoch: i64
+) -> HysteresisDecisionV1:
+    if candidate_repr == state.current_representation:
+        return HysteresisDecisionV1(
+            outcome: HysteresisOutcomeV1.HoldSameRepresentation,
+            next_representation: state.current_representation,
+            reason: "already-using-candidate"
+        )
+    if sample_count < policy.min_samples:
+        return HysteresisDecisionV1(
+            outcome: HysteresisOutcomeV1.BlockedMinSamples,
+            next_representation: state.current_representation,
+            reason: "insufficient-samples"
+        )
+    if current_epoch - state.last_migration_epoch < policy.cooldown_epochs:
+        return HysteresisDecisionV1(
+            outcome: HysteresisOutcomeV1.BlockedCooldown,
+            next_representation: state.current_representation,
+            reason: "cooldown-active"
+        )
+    if state.migrations_in_window >= policy.max_migrations_per_window:
+        return HysteresisDecisionV1(
+            outcome: HysteresisOutcomeV1.BlockedBudgetExhausted,
+            next_representation: state.current_representation,
+            reason: "window-migration-budget-exhausted"
+        )
+    if predicted_gain_bps < policy.min_gain_bps:
+        return HysteresisDecisionV1(
+            outcome: HysteresisOutcomeV1.BlockedInsufficientGain,
+            next_representation: state.current_representation,
+            reason: "predicted-gain-below-hysteresis-margin"
+        )
+    HysteresisDecisionV1(
+        outcome: HysteresisOutcomeV1.Migrate,
+        next_representation: candidate_repr,
+        reason: "admitted-with-hysteresis-margin"
+    )
+
+fn hysteresis_apply_v1(
+    state: HysteresisStateV1,
+    decision: HysteresisDecisionV1,
+    current_epoch: i64
+) -> HysteresisStateV1:
+    if decision.outcome != HysteresisOutcomeV1.Migrate:
+        return state
+    HysteresisStateV1(
+        current_representation: decision.next_representation,
+        last_migration_epoch: current_epoch,
+        migrations_in_window: state.migrations_in_window + 1
+    )
+
+fn hysteresis_reset_window_v1(state: HysteresisStateV1) -> HysteresisStateV1:
+    HysteresisStateV1(
+        current_representation: state.current_representation,
+        last_migration_epoch: state.last_migration_epoch,
+        migrations_in_window: 0
+    )
+
+export HysteresisOutcomeV1, HysteresisPolicyV1, HysteresisStateV1, HysteresisDecisionV1
+export hysteresis_default_policy_v1, hysteresis_state_new_v1
+export hysteresis_evaluate_v1, hysteresis_apply_v1, hysteresis_reset_window_v1

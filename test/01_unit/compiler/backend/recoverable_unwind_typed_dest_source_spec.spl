@@ -1,0 +1,58 @@
+# @req: REQ-COMP-RECOVERABLE-UNWIND-TYPED-DEST-001
+"""Source contract: Simple does not support exceptions; runtime and backends fail closed."""
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.fs.{file_read_text_unchecked}
+
+val RT_H = "src/runtime/runtime.h"
+val RT_C = "src/runtime/runtime_native.c"
+val LLVM = "src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl"
+val LLVM_DECLS = "src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl"
+val X86 = "src/compiler/70.backend/backend/native/isel_x86_64.spl"
+val A64 = "src/compiler/70.backend/backend/native/isel_aarch64.spl"
+val RV32 = "src/compiler/70.backend/backend/native/isel_riscv32.spl"
+val RV64 = "src/compiler/70.backend/backend/native/isel_riscv64.spl"
+val CRANELIFT = "src/compiler/70.backend/backend/cranelift_codegen_adapter.spl"
+val OPENCL_CORE = "src/compiler/70.backend/backend/opencl_backend.spl"
+val OPENCL_PLUGIN = "src/plugins/backend_opencl/opencl_backend.spl"
+val LEAN = "src/plugins/backend_lean/lean_mir_translate.spl"
+val LUA = "src/plugins/backend_lua/lua_backend.spl"
+
+fn read_checked(path: text) -> text:
+    val src = file_read_text_unchecked(path) ?? ""
+    expect(src.len()).to_be_greater_than(0)
+    src
+
+fn source_has(path: text, needle: text) -> bool:
+    read_checked(path).contains(needle)
+
+describe "Simple no-exceptions runtime and backend fail-closed contract":
+    it "runtime.h, runtime_native.c, and native/LLVM backends contain zero rt_exception_* or _setjmp ABI declarations or emits":
+        step("Verify exception frame runtime ABI is absent from headers, C runtime, and codegen")
+        for path in [RT_H, RT_C, LLVM, LLVM_DECLS, X86, A64, RV32, RV64]:
+            val src = read_checked(path)
+            expect(src.contains("rt_exception_frame_")).to_equal(false)
+            expect(src.contains("rt_exception_throw")).to_equal(false)
+            expect(src.contains("rt_exception_resume")).to_equal(false)
+            expect(src.contains("rt_exception_caught_type_tag")).to_equal(false)
+            expect(src.contains("RtExceptionCapture")).to_equal(false)
+            expect(src.contains("_setjmp")).to_equal(false)
+
+    it "MirToLlvm fails closed on exception terminators and scans CallTerminator and Abort":
+        step("Inspect MirToLlvm attribute scan and unsupported-exception diagnostics")
+        val llvm_src = read_checked(LLVM)
+        expect(llvm_src.contains("E-BACKEND-LLVM-UNSUPPORTED-EXCEPTION")).to_equal(true)
+        expect(llvm_src.contains("case CallTerminator(")).to_equal(true)
+        expect(llvm_src.contains("case Abort(_):")).to_equal(true)
+
+    it "native selectors, Cranelift, OpenCL, Lean, and Lua each carry explicit fail-closed exception diagnostics":
+        step("Inspect x86_64, AArch64, RV32, RV64, Cranelift, OpenCL, Lean, and Lua fail-closed diagnostics")
+        expect(source_has(X86, "E-BACKEND-X86_64-UNSUPPORTED-EXCEPTION")).to_equal(true)
+        expect(source_has(A64, "E-BACKEND-AARCH64-UNSUPPORTED-EXCEPTION")).to_equal(true)
+        expect(source_has(RV32, "E-BACKEND-RISCV32-UNSUPPORTED-EXCEPTION")).to_equal(true)
+        expect(source_has(RV64, "E-BACKEND-RISCV64-UNSUPPORTED-EXCEPTION")).to_equal(true)
+        expect(source_has(CRANELIFT, "E-BACKEND-CRANELIFT-UNSUPPORTED-EXCEPTION")).to_equal(true)
+        expect(source_has(OPENCL_CORE, "E-BACKEND-OPENCL-UNSUPPORTED-EXCEPTION")).to_equal(true)
+        expect(source_has(OPENCL_PLUGIN, "E-BACKEND-OPENCL-UNSUPPORTED-EXCEPTION")).to_equal(true)
+        expect(source_has(LUA, "E-BACKEND-LUA-UNSUPPORTED-EXCEPTION")).to_equal(true)
+        expect(source_has(LEAN, "Simple does not support exceptions")).to_equal(true)

@@ -1,0 +1,56 @@
+#!/bin/sh
+# Use only the self-test path, with temporary RTL and firmware inputs.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+guard=scripts/check/check-rv32-nvme-nand-recovery.shs
+mkdir -p "$tmp/scripts/check/lib" "$tmp/scripts/lib" "$tmp/bin"
+cp "$guard" "$tmp/$guard"
+cp scripts/check/lib/require-self-hosted.shs "$tmp/scripts/check/lib/"
+cp scripts/lib/host.shs "$tmp/scripts/lib/"
+cd "$tmp"
+rtl=examples/09_embedded/fpga_riscv/rtl
+fw=examples/09_embedded/simpleos_nvme_fw/fw_rv32
+mkdir -p "$rtl" "$fw" src/os/kernel/arch/riscv32
+echo _nandram_start >"$rtl/nvme_fw_rv32_bram.ld"
+echo _nandram_start >src/os/kernel/arch/riscv32/linker.ld
+echo entry >"$fw/entry.spl"
+printf 'rv32_nand_%s\n' sense_data retry_reference ecc_correctable refresh_allowed disturb_level >"$fw/logic_nand_read_level.spl"
+export REAL_FIND=$(command -v find) REAL_SORT=$(command -v sort)
+cat >bin/find <<'SH'
+#!/bin/sh
+case "$FAULT" in
+    empty) exit 0 ;;
+    partial) echo "$1/rv32_exec_core.vhd"; exit 9 ;;
+    vanished) echo "$1/gone.vhd" ;;
+esac
+exec "$REAL_FIND" "$@"
+SH
+cat >bin/sort <<'SH'
+#!/bin/sh
+"$REAL_SORT" "$@" || exit 7
+[ "$FAULT" != sort ]
+SH
+chmod +x bin/*
+cases=0
+check() {
+    rc=0
+    FAULT=$1 PATH="$tmp/bin:$PATH" sh "$guard" --self-test >log 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! tail -1 log | grep -F "$3" >/dev/null; then
+        cat log >&2
+        echo "FAIL $1 expected $2 $3 got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+check linker_only 2 'nothing was checked'
+echo core >"$rtl/rv32_exec_core.vhd"
+echo smoke >"$rtl/tb_rv32_nvme_fw_smoke.vhd"
+echo extra >"$rtl/extra input.vhd"
+check empty 2 'nothing was checked'
+check partial 2 'RTL traversal failed'
+check sort 2 'RTL sort failed'
+check vanished 2 'cannot hash'
+check good 0 'PASS rv32-nvme-nand-recovery self-test files=4 checked'
+echo "PASS — $cases NAND inventory controls checked"

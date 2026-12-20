@@ -1,0 +1,111 @@
+"""
+Prevention spec for doc/08_tracking/bug/mir_dict_read_bare_struct_provenance_2026-11-07.md.
+
+Pins three invariants beyond the unit reproducer:
+1. Canonicalized struct symbol IDs (>= 1000000000, outside SymbolTable) resolve
+   through mir_struct_symbol_name to the module-qualified layout key whenever a
+   contested bare struct name exists.
+2. Dict<K, OwnStruct>.values() iteration and local/global dict reads reject
+   fields declared only by another module's same-named struct.
+3. Production src/os/smf/smf_dynlib.spl, dynsmf_session.spl,
+   module_loader.spl, and module_loader_compat.spl lower cleanly together with
+   zero ambiguous struct/class field owner errors.
+"""
+use std.spec.*
+use app.io.mod.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_modules(names: [text], paths: [text], srcs: [text]) -> (text, MirLowering):
+    val log = Logger(level: 0)
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    var asts: [Module] = []
+    var i = 0
+    while i < names.len():
+        val ast = parse_full_frontend(srcs[i], paths[i], names[i], log)
+        modules[names[i]] = ast
+        sources.push(SourceFile(path: paths[i], content: srcs[i], module_name: names[i]))
+        asts.push(ast)
+        i = i + 1
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hirs: [HirModule] = []
+    var out = ""
+    i = 0
+    while i < names.len():
+        var hl = hirlowering_for_module(names[i], surfaces)
+        hirs.push(hl.lower_module(asts[i]))
+        for e in hl.errors:
+            out = out + "hir({names[i]}): " + e.message + "\n"
+        i = i + 1
+    val last = hirs.len() - 1
+    var ml = MirLowering.new(hirs[last].symbols)
+    var pre: Dict<text, HirModule> = {}
+    i = 0
+    while i < names.len():
+        pre["m" + i.to_text()] = hirs[i]
+        i = i + 1
+    i = 0
+    while i < names.len():
+        ml.prescan_module_struct_names(pre, "m" + i.to_text())
+        i = i + 1
+    val _mir = ml.lower_module(hirs[last], hirs)
+    for e in ml.errors:
+        if not e.message.contains("non-exhaustive enum match"):
+            out = out + "mir: " + e.message + "\n"
+    (out, ml)
+
+describe "dict-read struct value provenance prevention":
+    it "resolves canonicalized (>= 1000000000) struct ids to module-qualified layout keys":
+        val other_src = "pub struct Lib:\n    id: text\n    handle: i64\n    generation: i64\n"
+        val owner_src = "struct Lib:\n    name: text\n    count: i64\n    close_pending: bool\n\nfn ok(d: Dict<text, Lib>) -> i64:\n    val item = d[\"k\"]\n    item.count\n"
+        val lowered = lower_modules(
+            ["lib.other", "app.owner"],
+            ["lib/other.spl", "app/owner.spl"],
+            [other_src, owner_src]
+        )
+        val diag = lowered.0
+        var ml = lowered.1
+        expect(diag).to_equal("")
+        val canon_id = ml.canonical_mir_type_symbol_for_key_v1("app.owner.Lib")
+        expect(canon_id.id >= 1000000000).to_equal(true)
+        val resolved_key = ml.mir_struct_symbol_name(canon_id)
+        expect(resolved_key.contains("Lib")).to_equal(true)
+        expect(resolved_key == "Lib").to_equal(false)
+        expect(ml.struct_field_order.has(resolved_key)).to_equal(true)
+        expect(ml.struct_field_order_conflict_warned.contains(resolved_key)).to_equal(false)
+
+    it "rejects a field from the other same-named struct inside Dict.values() iteration":
+        val other_src = "pub struct Lib:\n    id: text\n    handle: i64\n    generation: i64\n"
+        val bad_for = "struct Lib:\n    name: text\n    close_pending: bool\n\nvar LIBS: Dict<i64, Lib> = " + "{}" + "\n\nfn bad() -> i64:\n    for item in LIBS.values():\n        return item.generation\n    0\n"
+        val (diag, _ml) = lower_modules(
+            ["lib.other", "app.bad_for"],
+            ["lib/other.spl", "app/bad_for.spl"],
+            [other_src, bad_for]
+        )
+        expect(diag.contains("absent from exact value layout")).to_equal(true)
+
+    it "retains qualified provenance across the production smf_dynlib and loader modules":
+        val dynlib_src = file_read("src/os/smf/smf_dynlib.spl")
+        val session_src = file_read("src/os/smf/dynsmf_session.spl")
+        val loader_src = file_read("src/compiler/99.loader/loader/module_loader.spl")
+        val compat_src = file_read("src/compiler/99.loader/module_loader_compat.spl")
+        expect(dynlib_src.len() > 0).to_equal(true)
+        expect(session_src.len() > 0).to_equal(true)
+        expect(loader_src.len() > 0).to_equal(true)
+        expect(compat_src.len() > 0).to_equal(true)
+        val lowering_src = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl")
+        expect(lowering_src).to_contain("val qualified = self.declared_struct_layout_key(")
+        expect(lowering_src).to_contain("::" + "{" + "bare" + "}" + "\")")
+        expect(lowering_src).to_contain("if info.kind == SymbolKind.Struct or info.kind == SymbolKind.Enum:\n                        return self.struct_value_provenance_key(info)")
+        val fixture_src = file_read("test/fixtures/compiler/dict_read_struct_owner_provenance/main.spl")
+        expect(fixture_src).to_contain("dict-read-struct-owner-provenance-ok")

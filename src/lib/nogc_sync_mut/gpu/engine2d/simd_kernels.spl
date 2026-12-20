@@ -1,0 +1,1096 @@
+"""SIMD-Accelerated Pixel Operations
+
+@tag:stdlib
+@tag:gpu
+
+Provides vectorized fill, blend, blit, copy, and scroll operations with
+runtime CPU feature detection. Falls back to scalar loops when no SIMD
+is available.
+
+This pure Simple layer detects the CPU's capability level and exposes the
+same kernel API regardless of host. The first pass keeps row operations in
+Simple so backend behavior is correct before native Rust/NEON kernels are
+introduced behind the same functions.
+
+Each span/rect kernel records the matching SimdHitCounts value through
+simd_provider.spl so the optimization plugin metadata hook can report
+accurate per-frame hit counts without importing provider globals directly.
+
+Usage:
+    val level = detect_simd_level()
+    fill_span(buffer, 0, 256, 0xFFFF0000)
+    alpha_blend_span(dst, src, 0, 128)
+    blit_rect(dst, 1920, 0, 0, src, 1920, 0, 0, 256, 256)
+    scroll_region(buf, 1920, 0, 0, 1920, 1080, -2)
+"""
+
+use std.nogc_sync_mut.gpu.engine2d.simd_provider.{SimdHitCounts, SimdProvider, record_simd_fill_hit, record_simd_copy_hit, record_simd_alpha_hit, record_simd_blit_hit, record_simd_scroll_hit, simd_hit_counts}
+export use std.nogc_sync_mut.gpu.engine2d.simd_native_rows.{engine2d_simd_fill_row_u32, engine2d_simd_fill_buffer_u32, engine2d_simd_fill_rows_u32, rt_engine2d_simd_fill_span_u32, rt_engine2d_simd_copy_span_u32, rt_engine2d_simd_blend_span_u32, rt_engine2d_simd_blend_const_span_u32, engine2d_simd_fill_span_u32, engine2d_simd_copy_row_u32, engine2d_simd_blend_row_u32, engine2d_simd_blend_span_u32, engine2d_simd_blend_const_span_u32}
+
+# ============================================================================
+# SIMD Level Enum
+# ============================================================================
+
+enum SimdLevel:
+    None_
+    Mmx
+    Sse
+    Sse42
+    Avx2
+    Avx512
+    Neon
+    Rvv
+
+impl SimdLevel:
+    fn to_text() -> text:
+        match self:
+            case None_: "None"
+            case Mmx: "MMX"
+            case Sse: "SSE"
+            case Sse42: "SSE4.2"
+            case Avx2: "AVX2"
+            case Avx512: "AVX-512"
+            case Neon: "NEON"
+            case Rvv: "RVV"
+
+    fn arch_text() -> text:
+        match self:
+            case None_: "unknown"
+            case Mmx: "x86_64"
+            case Sse: "x86_64"
+            case Sse42: "x86_64"
+            case Avx2: "x86_64"
+            case Avx512: "x86_64"
+            case Neon: "aarch64"
+            case Rvv: "riscv64"
+
+    fn feature_text() -> text:
+        match self:
+            case None_: "scalar"
+            case Mmx: "mmx"
+            case Sse: "sse"
+            case Sse42: "sse42"
+            case Avx2: "avx2"
+            case Avx512: "avx2"
+            case Neon: "neon"
+            case Rvv: "rvv"
+
+    fn name_text() -> text:
+        match self:
+            case None_: "scalar"
+            case Mmx: "mmx"
+            case Sse: "sse"
+            case Sse42: "sse42"
+            case Avx2: "avx2"
+            case Avx512: "avx512"
+            case Neon: "neon"
+            case Rvv: "rvv"
+
+    fn lane_pixels() -> i64:
+        match self:
+            case None_: 1
+            case Mmx: 2
+            case Sse: 4
+            case Sse42: 4
+            case Avx2: 8
+            case Avx512: 16
+            case Neon: 4
+            case Rvv: 4
+
+pub fn engine2d_simd_level_name(level: SimdLevel) -> text:
+    level.name_text()
+
+# @allow(primitive_api) reason: returns SIMD lane pixel width (1, 2, 4, 8, or 16) for a SimdLevel
+pub fn engine2d_simd_lane_pixels(level: SimdLevel) -> i64:
+    level.lane_pixels()
+
+# @allow(primitive_api) reason: returns SIMD lane pixel width (1, 2, 4, 8, or 16) for a canonical ISA name
+pub fn engine2d_simd_lane_width_for_name(name: text) -> i64:
+    if name == "mmx":
+        return 2
+    if name == "sse" or name == "sse2" or name == "sse42":
+        return 4
+    if name == "avx2":
+        return 8
+    if name == "avx512":
+        return 16
+    if name == "neon" or name == "rvv":
+        return 4
+    1
+
+# ============================================================================
+# Runtime externs for CPU feature detection
+# ============================================================================
+
+extern fn rt_simd_has_sse() -> bool
+extern fn rt_simd_has_avx2() -> bool
+extern fn rt_simd_has_neon() -> bool
+extern fn rt_simd_has_rvv() -> bool
+
+# ============================================================================
+# Native SIMD pixel-row kernels (NEON on aarch64 / SSE2/AVX2 on x86_64 / RVV on riscv64)
+#
+# These are the genuine vectorized span kernels: the Rust runtime executes
+# `vdupq_n_u32`/`vst1q_u32` on aarch64, SSE2/AVX2 stores/loads on x86_64, and
+# RVV stores/loads on riscv64 over a packed pixel buffer. Output is bit-identical
+# to the scalar reference. The historical neon-hit counter now counts native row
+# chunks on all native row architectures, so the evidence layer can prove real
+# SIMD executed instead of trusting a scalar path that merely reports a feature
+# bit.
+#
+# Implementation: src/compiler_rust/runtime/src/value/engine2d_simd_ops.rs;
+# interpreter dispatch: compiler/src/interpreter_extern/simd.rs.
+# ============================================================================
+
+# engine2d SIMD row kernels — C-backed in native builds (runtime_simd_dispatch.c,
+# aarch64 NEON / x86 AVX2 / scalar), with a Rust *seed* shim for interpreter mode
+# (the interpreter is the seed). Return-style so the same call works in both modes
+# (the interpreter passes an Arc clone, so in-place mutation can't propagate).
+extern fn rt_simd_engine2d_neon_hits() -> i64
+extern fn rt_simd_engine2d_neon_reset() -> i64
+
+fn engine2d_simd_has_sse() -> bool:
+    rt_simd_has_sse()
+
+fn engine2d_simd_has_avx2() -> bool:
+    rt_simd_has_avx2()
+
+fn engine2d_simd_has_neon() -> bool:
+    rt_simd_has_neon()
+
+fn engine2d_simd_has_rvv() -> bool:
+    rt_simd_has_rvv()
+
+fn engine2d_simd_neon_hits() -> i64:
+    rt_simd_engine2d_neon_hits()
+
+fn engine2d_simd_neon_reset() -> i64:
+    rt_simd_engine2d_neon_reset()
+
+# ============================================================================
+# Detection
+# ============================================================================
+
+var _cached_simd_level: SimdLevel = SimdLevel.None_
+var _simd_detected: bool = false
+
+fn _forced_simd_level(mode: text) -> SimdLevel:
+    # Explicit ISA names in SIMPLE_2D_SIMD force the reported level (D8).
+    # The C row kernels still dispatch on the real CPU (and Mmx uses the
+    # 64-bit SWAR/MMX packed span helpers), so forcing a foreign ISA name
+    # is safe: routing/telemetry follow the forced level, execution stays
+    # bit-exact for the host. "auto"/"off"/"scalar"/unknown return None_.
+    if mode == "mmx":
+        return SimdLevel.Mmx
+    if mode == "sse":
+        return SimdLevel.Sse
+    if mode == "sse2" or mode == "sse42":
+        return SimdLevel.Sse42
+    if mode == "avx2":
+        return SimdLevel.Avx2
+    if mode == "avx512":
+        return SimdLevel.Avx512
+    if mode == "neon":
+        return SimdLevel.Neon
+    if mode == "rvv":
+        return SimdLevel.Rvv
+    SimdLevel.None_
+
+pub fn reset_simd_level_cache():
+    _cached_simd_level = SimdLevel.None_
+    _simd_detected = false
+    _native_rows_cached = false
+    _native_rows_detected = false
+
+fn detect_simd_level() -> SimdLevel:
+    if _simd_detected:
+        return _cached_simd_level
+
+    val mode = simd_config_mode()
+    if mode == "scalar":
+        _cached_simd_level = SimdLevel.None_
+        _simd_detected = true
+        return SimdLevel.None_
+    if mode != "auto" and mode != "off":
+        val forced = _forced_simd_level(mode)
+        if forced != SimdLevel.None_:
+            _cached_simd_level = forced
+            _simd_detected = true
+            return forced
+
+    if engine2d_simd_has_avx2():
+        _cached_simd_level = SimdLevel.Avx2
+    elif engine2d_simd_has_sse():
+        _cached_simd_level = SimdLevel.Sse42
+    elif engine2d_simd_has_neon():
+        _cached_simd_level = SimdLevel.Neon
+    elif engine2d_simd_has_rvv():
+        _cached_simd_level = SimdLevel.Rvv
+    else:
+        _cached_simd_level = SimdLevel.None_
+
+    _simd_detected = true
+    _cached_simd_level
+
+pub fn host_simd_level() -> SimdLevel:
+    # The REAL host ISA, ignoring any SIMPLE_2D_SIMD forcing. Used to keep
+    # evidence honest when a foreign ISA name is forced on this host.
+    if engine2d_simd_has_avx2():
+        return SimdLevel.Avx2
+    if engine2d_simd_has_sse():
+        return SimdLevel.Sse42
+    if engine2d_simd_has_neon():
+        return SimdLevel.Neon
+    if engine2d_simd_has_rvv():
+        return SimdLevel.Rvv
+    SimdLevel.None_
+
+fn active_feature_text() -> text:
+    detect_simd_level().feature_text()
+
+fn active_arch_text() -> text:
+    detect_simd_level().arch_text()
+
+fn active_target_features() -> [text]:
+    val feat = detect_simd_level().feature_text()
+    [feat]
+
+class CpuSimdRuntimeEvidence:
+    arch: text
+    feature: text
+    level: text
+    x86_available: bool
+    arm_available: bool
+    riscv_available: bool
+    executed_fill: bool
+    executed_copy: bool
+    executed_alpha: bool
+    executed_scroll: bool
+    checksum: i64
+    hit_summary: text
+    reason: text
+    # Genuine native-SIMD proof (NEON on aarch64 / SSE2 on x86_64): set by
+    # running the native pixel-row kernels and comparing to a scalar reference.
+    native_simd_executed: bool   # a real SIMD chunk ran (hit counter advanced)
+    native_simd_bit_exact: bool  # native output == scalar reference, byte-exact
+    native_simd_hits: i64
+
+fn _bool_text(value: bool) -> text:
+    if value:
+        return "true"
+    "false"
+
+impl CpuSimdRuntimeEvidence:
+    fn executed_all() -> bool:
+        self.executed_fill and self.executed_copy and self.executed_alpha and self.executed_scroll
+
+    fn diagnostic_text() -> text:
+        "arch={self.arch};feature={self.feature};level={self.level};x86={_bool_text(self.x86_available)};arm={_bool_text(self.arm_available)};riscv={_bool_text(self.riscv_available)};executed={_bool_text(self.executed_all())};checksum={self.checksum};hits={self.hit_summary};native_simd_executed={_bool_text(self.native_simd_executed)};native_simd_bit_exact={_bool_text(self.native_simd_bit_exact)};native_simd_hits={self.native_simd_hits};reason={self.reason}"
+
+fn cpu_simd_required_evidence_valid(evidence: CpuSimdRuntimeEvidence, expected_arch: text, fallback_calls: i64) -> bool:
+    """Fail closed for a strict architecture-specific SIMD render lane."""
+    # Fail closed when the reported arch was FORCED via SIMPLE_2D_SIMD on a
+    # foreign host: the per-arch *_available flags reflect the REAL host, so
+    # require the flag matching the expected arch to be true.
+    var host_backed = false
+    if expected_arch == "x86_64":
+        host_backed = evidence.x86_available
+    if expected_arch == "aarch64":
+        host_backed = evidence.arm_available
+    if expected_arch == "riscv64":
+        host_backed = evidence.riscv_available
+    (evidence.arch == expected_arch and host_backed and evidence.executed_all() and
+        evidence.native_simd_executed and evidence.native_simd_bit_exact and
+        evidence.native_simd_hits > 0 and fallback_calls == 0)
+
+class NativeSimdPixelEvidence:
+    """Proof that the native vectorized pixel-row kernels actually ran on
+    real SIMD hardware (not the scalar fallback) and stayed bit-identical."""
+    executed: bool
+    bit_exact: bool
+    hits: i64
+    fill_checksum: i64
+
+fn native_simd_pixel_evidence() -> NativeSimdPixelEvidence:
+    """Run the native fill/copy row kernels and verify SIMD genuinely executed.
+
+    `executed` is true only when the runtime's NEON/SSE2 chunk path ran (the
+    hit counter advanced); a scalar host leaves it false. `bit_exact` compares
+    the native output against an independent scalar reference computed here.
+    """
+    val level = detect_simd_level()
+    if level == SimdLevel.None_:
+        return NativeSimdPixelEvidence(
+            executed: false,
+            bit_exact: true,
+            hits: 0,
+            fill_checksum: 0
+        )
+    engine2d_simd_neon_reset()
+    val color: u32 = 0xFF8040C0
+
+    # Bit-exactness must be sampled across the vector-width boundary, not at a
+    # single convenient multiple of it. count=64 alone is exactly N whole SIMD
+    # vectors on every level we accept here, so it exercises ONLY the aligned
+    # chunk path and can never observe a tail defect — an unfilled remainder or
+    # a write past the end. These counts cover: below one vector (3), a
+    # non-multiple straddling several vectors (17, 65, 67), and the original
+    # aligned case (64) so previous coverage is retained rather than replaced.
+    val counts: [i64] = [3, 17, 64, 65, 67]
+
+    var fill_exact = true
+    var copy_exact = true
+    var last_fill: [u32] = [0; 1]
+
+    for count in counts:
+        val native_fill = engine2d_simd_fill_row_u32(count, color)
+
+        if native_fill.len() != count:
+            fill_exact = false
+            continue
+
+        var i: i64 = 0
+        while i < count:
+            if native_fill[i.to_i32()] != color:
+                fill_exact = false
+            i = i + 1
+
+        val native_copy = engine2d_simd_copy_row_u32(native_fill)
+        if native_copy.len() != native_fill.len():
+            copy_exact = false
+        else:
+            i = 0
+            while i < native_fill.len():
+                if native_copy[i.to_i32()] != native_fill[i.to_i32()]:
+                    copy_exact = false
+                i = i + 1
+
+        last_fill = native_fill
+
+    val native_fill = last_fill
+    val hits = engine2d_simd_neon_hits()
+    NativeSimdPixelEvidence(
+        executed: hits > 0,
+        bit_exact: fill_exact and copy_exact,
+        hits: hits,
+        fill_checksum: _cpu_simd_checksum(native_fill)
+    )
+
+fn _cpu_simd_checksum(buf: [u32]) -> i64:
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < buf.len():
+        val pixel = buf[i.to_i32()]
+        val low = (pixel & 0xFFu32) as i64
+        val mid = ((pixel >> 8) & 0xFFu32) as i64
+        val high = ((pixel >> 16) & 0xFFu32) as i64
+        sum = sum + low + (mid * 3) + (high * 5)
+        i = i + 1
+    sum
+
+fn cpu_simd_runtime_evidence() -> CpuSimdRuntimeEvidence:
+    val level = detect_simd_level()
+    val arch = level.arch_text()
+    val feature = level.feature_text()
+    val before = simd_hit_counts()
+
+    var pixels: [u32] = [0; 16]
+    var copy_src: [u32] = [0xFF112233; 16]
+    var alpha_src: [u32] = [0x804488CC; 16]
+    fill_span(pixels, 0, 16, 0xFF102030)
+    copy_span(pixels, 4, copy_src, 0, 4)
+    alpha_blend_span(pixels, alpha_src, 8, 4)
+    simd_scroll_region(pixels, 4, 0, 0, 4, 4, 1)
+
+    val after = simd_hit_counts()
+    val fill_delta = after.fill_hits - before.fill_hits
+    val copy_delta = after.copy_hits - before.copy_hits
+    val alpha_delta = after.alpha_hits - before.alpha_hits
+    val scroll_delta = after.scroll_hits - before.scroll_hits
+    val executed_fill = fill_delta > 0
+    val executed_copy = copy_delta > 0
+    val executed_alpha = alpha_delta > 0
+    val executed_scroll = scroll_delta > 0
+    val native = native_simd_pixel_evidence()
+    # Honesty gate: a forced foreign ISA (SIMPLE_2D_SIMD=neon on x86 etc.)
+    # must never masquerade as that ISA actually executing. Compare the
+    # forced/reported level against the REAL host ISA and disclose.
+    val host = host_simd_level()
+    val forced_level = _forced_simd_level(simd_config_mode())
+    val forced_mismatch = level != host and forced_level != SimdLevel.None_
+    val host_arch = host.arch_text()
+    val host_feature = host.feature_text()
+    val level_name = engine2d_simd_level_name(level)
+    val base_reason = if feature == "scalar":
+        "runtime reported scalar fallback; SIMD feature unavailable"
+    else if native.executed and native.bit_exact:
+        "native SIMD kernels executed (hits={native.hits}) and matched scalar bit-for-bit"
+    else if native.executed:
+        "native SIMD kernels executed but diverged from scalar reference"
+    else:
+        "SIMD feature reported but native kernels did not take the vectorized path"
+    val reason = if level == SimdLevel.Mmx and forced_mismatch:
+        "{base_reason}; DISCLOSURE: SIMPLE_2D_SIMD forced '{level_name}' (64-bit 2-pixel SWAR/MMX span path active) while host native ISA is {host_feature} ({host_arch})"
+    else if forced_mismatch:
+        "{base_reason}; DISCLOSURE: SIMPLE_2D_SIMD forced '{level_name}' ({feature}) but this host executes {host_feature} ({host_arch}) — forced ISA did NOT run"
+    else:
+        base_reason
+    # *_available report the REAL host capability, never the forced label.
+    CpuSimdRuntimeEvidence(
+        arch: arch,
+        feature: feature,
+        level: level.to_text(),
+        x86_available: host_arch == "x86_64" and (host_feature == "mmx" or host_feature == "sse" or host_feature == "sse42" or host_feature == "avx2" or host_feature == "avx512"),
+        arm_available: host_arch == "aarch64" and host_feature == "neon",
+        riscv_available: host_arch == "riscv64" and host_feature == "rvv",
+        executed_fill: executed_fill,
+        executed_copy: executed_copy,
+        executed_alpha: executed_alpha,
+        executed_scroll: executed_scroll,
+        checksum: _cpu_simd_checksum(pixels),
+        hit_summary: "fill_delta={fill_delta},copy_delta={copy_delta},alpha_delta={alpha_delta},scroll_delta={scroll_delta}",
+        reason: reason,
+        native_simd_executed: native.executed,
+        native_simd_bit_exact: native.bit_exact,
+        native_simd_hits: native.hits
+    )
+
+# ============================================================================
+# Native-SIMD routing gate
+#
+# When the host has real SIMD (aarch64 NEON or x86 SSE2/AVX2-capable runtime),
+# the hot fill/blend rows route
+# through the C-backed `rt_engine2d_simd_*_row_u32` kernels (runtime_simd_dispatch.c,
+# NEON/AVX2/RVV/scalar today) so the live CPU-SIMD render path uses the native row
+# ABI only where the row ABI is proven safe. Output is bit-identical to the
+# scalar path (the C blend uses the same truncating /255 floor; verified
+# exhaustively).
+#
+# Interpreter note: a `[u32]` framebuffer is a boxed array here, so the native
+# row is built/blended with NEON and then copied into the framebuffer element-
+# by-element — the per-row marshalling is an interpreter artifact, not a win,
+# but it is the path that genuinely runs NEON. Under AOT the framebuffer is
+# packed i64 and the same kernels run over it. (blit/scroll stay pure-Simple
+# scalar: they are in-place sub-range copies that a return-style row kernel
+# can't express without extra marshalling, and they were never Rust-backed.)
+#
+# Native and scalar rows use the same straight-alpha source-over formula,
+# including transparent and translucent destinations.
+var _native_rows_cached: bool = false
+var _native_rows_detected: bool = false
+
+use std.io_runtime.{env_get}
+
+# SIMPLE_2D_SIMD selects the CPU span-kernel path. Values:
+#   auto (default) | off | sse2 | avx2 | neon | rvv
+# NOTE: Workstream A owns the `screen_simd` rc.conf key that surfaces this
+# setting on SimpleOS; the two value sets MUST stay identical. Do not add a
+# third vocabulary. (`rvv` added 2026-08-15 with the D8 wiring below —
+# mirror it into the rc.conf key's accepted set.)
+# D8 (done): explicit ISA names force the reported SimdLevel via
+# _forced_simd_level(); the C/Rust row kernel still does its own runtime
+# dispatch, so execution is always host-correct.
+pub fn simd_config_mode() -> text:
+    val raw = env_get("SIMPLE_2D_SIMD")
+    if raw == nil or raw == "":
+        return "auto"
+    raw
+
+pub fn native_pixel_rows_enabled() -> bool:
+    if _native_rows_detected:
+        return _native_rows_cached
+    val mode = simd_config_mode()
+    if mode == "off" or mode == "scalar":
+        _native_rows_cached = false
+        _native_rows_detected = true
+        return false
+    val level = detect_simd_level()
+    _native_rows_cached = level != SimdLevel.None_
+    _native_rows_detected = true
+    _native_rows_cached
+
+# ============================================================================
+# Fill Row — write solid color across a pixel row
+# ============================================================================
+
+# Interpreter bulk write-back channel (2026-08-15). The interpreter cannot
+# mutate an array through the extern ABI (Arc-clone args), and the old
+# per-element scatter loop dominated the row cost (~180-300x vs the C kernel —
+# doc/08_tracking/bug/engine2d_interpreter_span_kernel_marshalling_perf_gap_2026-08-14.md).
+# `arr.write_span(src, dst_off, src_off, count)` is the interpreter's bulk
+# in-place array primitive on the MUTATING-METHOD channel — the one channel
+# proven to propagate through nested `mut` params (like `push`).
+# write_span is now available on ALL lanes: interpreter (mutating-method
+# channel), seed-JIT (rt_array_write_span dispatch), and the pure-Simple AOT
+# backend (lower_unresolved_array_write_span in 50.mir ->
+# rt_array_write_span in src/runtime/runtime_native.c), so the former
+# interpreter-or-JIT gate is gone.
+fn _write_span_bulk(mut dst: [u32], src: [u32], dst_off: i64, src_off: i64, count: i64):
+    dst.write_span(src, dst_off, src_off, count)
+
+pub fn simd_fill_row(mut buf: [u32], offset: i64, count: i64, color: u32):
+    if count <= 0:
+        return
+    if native_pixel_rows_enabled() and detect_simd_level() == SimdLevel.Mmx:
+        swar_mmx_fill_span_u32(buf, offset, count, color)
+        return
+    # No native branch, deliberately (2026-08-20). A fill broadcasts a CONSTANT,
+    # so the native row round trip -- extern call, a fresh `count`-element malloc
+    # in C, `count` boxed stores, then a `count`-element write_span back -- is
+    # ~3x the memory traffic of the scalar store loop it replaces and can never
+    # win. Measured on the same harness (640-px span, 400 iters, 7 fresh procs):
+    # native p50 7 ms vs scalar p50 0 ms. See
+    # doc/08_tracking/bug/engine2d_simd_span_kernels_slower_and_fill_colour_corrupt_2026-08-06.md
+    # section 1. `engine2d_simd_fill_row_u32` stays exported and directly tested;
+    # it is only unfit as the row-fill strategy. copy/blit keep their native
+    # paths -- those are real wins (0 ms vs 13 ms).
+    _scalar_fill_row(buf, offset, count, color)
+
+# ============================================================================
+# 64-bit 2-pixel packed SWAR/MMX span helpers
+# ============================================================================
+
+@inline
+fn _swar_div255r_4x16(x: u64) -> u64:
+    """Exact (x + 127) / 255 across four unsigned 16-bit lanes in one 64-bit word."""
+    val mask: u64 = 0x00FF00FF00FF00FFu64
+    val biased = x + 0x0080008000800080u64
+    val shifted = (biased >> 8u64) & mask
+    ((biased + shifted) >> 8u64) & mask
+
+# @allow(primitive_api) reason: 64-bit 2-pixel packed SWAR/MMX blend helper matching scalar oracle ABI
+pub fn swar_mmx_blend_pair_opaque_u64(s0: u32, s1: u32, d0: u32, d1: u32) -> u64:
+    """Blend two opaque-destination ARGB pixels in parallel using 64-bit SWAR lanes."""
+    val sa0 = ((s0 >> 24u32) & 0xFFu32) as u64
+    val sa1 = ((s1 >> 24u32) & 0xFFu32) as u64
+    val s_rb: u64 = ((s0 as u64) & 0x00FF00FFu64) | (((s1 as u64) & 0x00FF00FFu64) << 32u64)
+    val d_rb: u64 = ((d0 as u64) & 0x00FF00FFu64) | (((d1 as u64) & 0x00FF00FFu64) << 32u64)
+    val s_g: u64 = (((s0 as u64) >> 8u64) & 0x000000FFu64) | ((((s1 as u64) >> 8u64) & 0x000000FFu64) << 32u64)
+    val d_g: u64 = (((d0 as u64) >> 8u64) & 0x000000FFu64) | ((((d1 as u64) >> 8u64) & 0x000000FFu64) << 32u64)
+    if sa0 == sa1:
+        val inv_a = 255u64 - sa0
+        val out_rb = _swar_div255r_4x16(s_rb * sa0) + _swar_div255r_4x16(d_rb * inv_a)
+        val out_g = _swar_div255r_4x16(s_g * sa0) + _swar_div255r_4x16(d_g * inv_a)
+        val p0 = 0xFF000000u64 | (out_rb & 0x00FF00FFu64) | ((out_g & 0xFFu64) << 8u64)
+        val p1 = 0xFF000000u64 | ((out_rb >> 32u64) & 0x00FF00FFu64) | (((out_g >> 32u64) & 0xFFu64) << 8u64)
+        return p0 | (p1 << 32u64)
+    val inv0 = 255u64 - sa0
+    val inv1 = 255u64 - sa1
+    val s_rb_prod = (((s_rb & 0x000000FFu64) * sa0) |
+                     ((((s_rb & 0x00FF0000u64) >> 16u64) * sa0) << 16u64) |
+                     ((((s_rb >> 32u64) & 0x000000FFu64) * sa1) << 32u64) |
+                     ((((s_rb >> 48u64) & 0xFFu64) * sa1) << 48u64))
+    val d_rb_prod = (((d_rb & 0x000000FFu64) * inv0) |
+                     ((((d_rb & 0x00FF0000u64) >> 16u64) * inv0) << 16u64) |
+                     ((((d_rb >> 32u64) & 0x000000FFu64) * inv1) << 32u64) |
+                     ((((d_rb >> 48u64) & 0xFFu64) * inv1) << 48u64))
+    val out_rb = _swar_div255r_4x16(s_rb_prod) + _swar_div255r_4x16(d_rb_prod)
+    val s_g_prod = ((s_g & 0xFFu64) * sa0) | ((((s_g >> 32u64) & 0xFFu64) * sa1) << 32u64)
+    val d_g_prod = ((d_g & 0xFFu64) * inv0) | ((((d_g >> 32u64) & 0xFFu64) * inv1) << 32u64)
+    val out_g = _swar_div255r_4x16(s_g_prod) + _swar_div255r_4x16(d_g_prod)
+    val p0 = 0xFF000000u64 | (out_rb & 0x00FF00FFu64) | ((out_g & 0xFFu64) << 8u64)
+    val p1 = 0xFF000000u64 | ((out_rb >> 32u64) & 0x00FF00FFu64) | (((out_g >> 32u64) & 0xFFu64) << 8u64)
+    p0 | (p1 << 32u64)
+
+@inline
+fn _swar_blend_translucent_pixel(s: u32, d: u32) -> u32:
+    val sa = ((s >> 24u32) & 0xFFu32) as i64
+    if sa == 255:
+        return s
+    if sa == 0:
+        return d
+    val da = ((d >> 24u32) & 0xFFu32) as i64
+    if da == 0:
+        return s
+    val inv_a = 255 - sa
+    val dr = ((d >> 16u32) & 0xFFu32) as i64
+    val dg = ((d >> 8u32) & 0xFFu32) as i64
+    val db = (d & 0xFFu32) as i64
+    val sr = ((s >> 16u32) & 0xFFu32) as i64
+    val sg = ((s >> 8u32) & 0xFFu32) as i64
+    val sb = (s & 0xFFu32) as i64
+    if da != 255:
+        val dst_weight = (da * inv_a + 127) / 255
+        val out_a = sa + dst_weight
+        val half = out_a / 2
+        val pr = (sr * sa + 127) / 255 + (((dr * da + 127) / 255) * inv_a + 127) / 255
+        val pg = (sg * sa + 127) / 255 + (((dg * da + 127) / 255) * inv_a + 127) / 255
+        val pb = (sb * sa + 127) / 255 + (((db * da + 127) / 255) * inv_a + 127) / 255
+        val r0 = (pr * 255 + half) / out_a
+        val g0 = (pg * 255 + half) / out_a
+        val b0 = (pb * 255 + half) / out_a
+        val r = if r0 > 255: 255 else: r0
+        val g = if g0 > 255: 255 else: g0
+        val b = if b0 > 255: 255 else: b0
+        return ((out_a << 24) | (r << 16) | (g << 8) | b) as u32
+    val vr = dr * inv_a + 128
+    val vg = dg * inv_a + 128
+    val vb = db * inv_a + 128
+    val r = (sr * sa + 127) / 255 + ((vr + (vr >> 8)) >> 8)
+    val g = (sg * sa + 127) / 255 + ((vg + (vg >> 8)) >> 8)
+    val b = (sb * sa + 127) / 255 + ((vb + (vb >> 8)) >> 8)
+    (0xFF000000 | (r << 16) | (g << 8) | b) as u32
+
+# @allow(primitive_api) reason: 64-bit 2-pixel SWAR/MMX fill span kernel matching fill_span ABI
+pub fn swar_mmx_fill_span_u32(mut buf: [u32], offset: i64, count: i64, color: u32):
+    if count <= 0 or offset < 0 or offset >= buf.len():
+        return
+    val avail = buf.len() - offset
+    val n = if count < avail: count else: avail
+    var i: i64 = 0
+    while i + 2 <= n:
+        val idx0 = (offset + i).to_i32()
+        buf[idx0] = color
+        buf[idx0 + 1] = color
+        i = i + 2
+    if i < n:
+        buf[(offset + i).to_i32()] = color
+
+# @allow(primitive_api) reason: 64-bit 2-pixel SWAR/MMX copy span kernel matching copy_span ABI
+pub fn swar_mmx_copy_span_u32(mut dst: [u32], dst_off: i64, src: [u32], src_off: i64, count: i64):
+    if count <= 0 or dst_off < 0 or src_off < 0:
+        return
+    val dst_avail = dst.len() - dst_off
+    val src_avail = src.len() - src_off
+    if dst_avail <= 0 or src_avail <= 0:
+        return
+    val n = if count < dst_avail: (if count < src_avail: count else: src_avail) else: (if dst_avail < src_avail: dst_avail else: src_avail)
+    if n <= 0:
+        return
+    dst.write_span(src, dst_off, src_off, n)
+
+# @allow(primitive_api) reason: 64-bit 2-pixel packed SWAR/MMX blend span kernel matching scalar oracle
+pub fn swar_mmx_blend_span_u32(mut dst: [u32], dst_off: i64, src: [u32], src_off: i64, count: i64):
+    if count <= 0 or dst_off < 0 or src_off < 0:
+        return
+    val dst_avail = dst.len() - dst_off
+    val src_avail = src.len() - src_off
+    if dst_avail <= 0 or src_avail <= 0:
+        return
+    val n = if count < dst_avail: (if count < src_avail: count else: src_avail) else: (if dst_avail < src_avail: dst_avail else: src_avail)
+    var i: i64 = 0
+    while i + 2 <= n:
+        val d_idx = (dst_off + i).to_i32()
+        val s_idx = (src_off + i).to_i32()
+        val s0 = src[s_idx]
+        val s1 = src[s_idx + 1]
+        val d0 = dst[d_idx] as u32
+        val d1 = dst[d_idx + 1] as u32
+        val sa0 = (s0 >> 24u32) & 0xFFu32
+        val sa1 = (s1 >> 24u32) & 0xFFu32
+        val da0 = (d0 >> 24u32) & 0xFFu32
+        val da1 = (d1 >> 24u32) & 0xFFu32
+        if sa0 == 255u32 and sa1 == 255u32:
+            dst[d_idx] = s0
+            dst[d_idx + 1] = s1
+        elif sa0 == 0u32 and sa1 == 0u32:
+            ()
+        elif da0 == 255u32 and da1 == 255u32 and sa0 > 0u32 and sa0 < 255u32 and sa1 > 0u32 and sa1 < 255u32:
+            if sa0 == sa1:
+                val sa_u = sa0 as u64
+                val inv_u = 255u64 - sa_u
+                val s_rb = ((s0 as u64) & 0x00FF00FFu64) | (((s1 as u64) & 0x00FF00FFu64) << 32u64)
+                val d_rb = ((d0 as u64) & 0x00FF00FFu64) | (((d1 as u64) & 0x00FF00FFu64) << 32u64)
+                val s_g = (((s0 as u64) >> 8u64) & 0xFFu64) | ((((s1 as u64) >> 8u64) & 0xFFu64) << 32u64)
+                val d_g = (((d0 as u64) >> 8u64) & 0xFFu64) | ((((d1 as u64) >> 8u64) & 0xFFu64) << 32u64)
+                val mask64: u64 = 0x00FF00FF00FF00FFu64
+                val sb_rb = s_rb * sa_u + 0x0080008000800080u64
+                val db_rb = d_rb * inv_u + 0x0080008000800080u64
+                val out_rb = (((sb_rb + ((sb_rb >> 8u64) & mask64)) >> 8u64) & mask64) + (((db_rb + ((db_rb >> 8u64) & mask64)) >> 8u64) & mask64)
+                val sb_g = s_g * sa_u + 0x0080008000800080u64
+                val db_g = d_g * inv_u + 0x0080008000800080u64
+                val out_g = (((sb_g + ((sb_g >> 8u64) & mask64)) >> 8u64) & mask64) + (((db_g + ((db_g >> 8u64) & mask64)) >> 8u64) & mask64)
+                dst[d_idx] = (0xFF000000u64 | (out_rb & 0x00FF00FFu64) | ((out_g & 0xFFu64) << 8u64)) as u32
+                dst[d_idx + 1] = (0xFF000000u64 | ((out_rb >> 32u64) & 0x00FF00FFu64) | (((out_g >> 32u64) & 0xFFu64) << 8u64)) as u32
+            else:
+                val packed = swar_mmx_blend_pair_opaque_u64(s0, s1, d0, d1)
+                dst[d_idx] = (packed & 0xFFFFFFFFu64) as u32
+                dst[d_idx + 1] = ((packed >> 32u64) & 0xFFFFFFFFu64) as u32
+        else:
+            dst[d_idx] = _swar_blend_translucent_pixel(s0, d0)
+            dst[d_idx + 1] = _swar_blend_translucent_pixel(s1, d1)
+        i = i + 2
+    if i < n:
+        val d_idx = (dst_off + i).to_i32()
+        val s_idx = (src_off + i).to_i32()
+        dst[d_idx] = _swar_blend_translucent_pixel(src[s_idx], dst[d_idx] as u32)
+
+# @allow(primitive_api) reason: 64-bit 2-pixel packed SWAR/MMX constant-color blend span kernel matching oracle_src_over_const
+pub fn swar_mmx_blend_const_span_u32(mut dst: [u32], offset: i64, count: i64, color: u32):
+    if count <= 0 or offset < 0 or offset >= dst.len():
+        return
+    val avail = dst.len() - offset
+    val n = if count < avail: count else: avail
+    val sa = ((color >> 24u32) & 0xFFu32) as u64
+    if sa == 0u64:
+        return
+    if sa == 255u64:
+        swar_mmx_fill_span_u32(dst, offset, n, color)
+        return
+    val sr = ((color >> 16u32) & 0xFFu32) as u64
+    val sg = ((color >> 8u32) & 0xFFu32) as u64
+    val sb = (color & 0xFFu32) as u64
+    val s_rb_term = (((sr * sa + 127u64) / 255u64) << 16u64) | ((sb * sa + 127u64) / 255u64)
+    val s_rb_2px = s_rb_term | (s_rb_term << 32u64)
+    val s_g_term = (sg * sa + 127u64) / 255u64
+    val s_g_2px = s_g_term | (s_g_term << 32u64)
+    val inv256 = 256u64 - sa
+    val sa_i = sa as i64
+    val inv_a_i = 255 - sa_i
+    val sr_i = sr as i64
+    val sg_i = sg as i64
+    val sb_i = sb as i64
+    val s_r_pre = (sr_i * sa_i + 127) / 255
+    val s_g_pre = (sg_i * sa_i + 127) / 255
+    val s_b_pre = (sb_i * sa_i + 127) / 255
+    var i: i64 = 0
+    while i + 2 <= n:
+        val d_idx = (offset + i).to_i32()
+        val d0 = dst[d_idx] as u32
+        val d1 = dst[d_idx + 1] as u32
+        val da0 = (d0 >> 24u32) & 0xFFu32
+        val da1 = (d1 >> 24u32) & 0xFFu32
+        if da0 == 255u32 and da1 == 255u32:
+            val d_rb: u64 = ((d0 as u64) & 0x00FF00FFu64) | (((d1 as u64) & 0x00FF00FFu64) << 32u64)
+            val d_g: u64 = (((d0 as u64) >> 8u64) & 0x000000FFu64) | ((((d1 as u64) >> 8u64) & 0x000000FFu64) << 32u64)
+            val d_rb_term = ((d_rb * inv256) >> 8u64) & 0x00FF00FF00FF00FFu64
+            val d_g_term = ((d_g * inv256) >> 8u64) & 0x000000FF000000FFu64
+            val out_rb = s_rb_2px + d_rb_term
+            val out_g = s_g_2px + d_g_term
+            dst[d_idx] = (0xFF000000u64 | (out_rb & 0x00FF00FFu64) | ((out_g & 0xFFu64) << 8u64)) as u32
+            dst[d_idx + 1] = (0xFF000000u64 | ((out_rb >> 32u64) & 0x00FF00FFu64) | (((out_g >> 32u64) & 0xFFu64) << 8u64)) as u32
+        else:
+            var k: i64 = 0
+            while k < 2:
+                val dk = if k == 0: d0 else: d1
+                val dak = ((dk >> 24u32) & 0xFFu32) as i64
+                if dak == 0:
+                    dst[d_idx + k.to_i32()] = color
+                elif dak == 255:
+                    val drk = ((dk >> 16u32) & 0xFFu32) as i64
+                    val dgk = ((dk >> 8u32) & 0xFFu32) as i64
+                    val dbk = (dk & 0xFFu32) as i64
+                    val rk = s_r_pre + (drk * (inv_a_i + 1)) / 256
+                    val gk = s_g_pre + (dgk * (inv_a_i + 1)) / 256
+                    val bk = s_b_pre + (dbk * (inv_a_i + 1)) / 256
+                    dst[d_idx + k.to_i32()] = (0xFF000000 | (rk << 16) | (gk << 8) | bk) as u32
+                else:
+                    dst[d_idx + k.to_i32()] = _swar_blend_translucent_pixel(color, dk)
+                k = k + 1
+        i = i + 2
+    if i < n:
+        val d_idx = (offset + i).to_i32()
+        val d = dst[d_idx] as u32
+        val da = ((d >> 24u32) & 0xFFu32) as i64
+        if da == 0:
+            dst[d_idx] = color
+        elif da == 255:
+            val dr = ((d >> 16u32) & 0xFFu32) as i64
+            val dg = ((d >> 8u32) & 0xFFu32) as i64
+            val db = (d & 0xFFu32) as i64
+            val r = s_r_pre + (dr * (inv_a_i + 1)) / 256
+            val g = s_g_pre + (dg * (inv_a_i + 1)) / 256
+            val b = s_b_pre + (db * (inv_a_i + 1)) / 256
+            dst[d_idx] = (0xFF000000 | (r << 16) | (g << 8) | b) as u32
+        else:
+            dst[d_idx] = _swar_blend_translucent_pixel(color, d)
+
+pub fn _scalar_fill_row(mut buf: [u32], offset: i64, count: i64, color: i64):
+    var i: i64 = 0
+    while i < count:
+        val idx = (offset + i).to_i32()
+        buf[idx] = color as u32
+        i = i + 1
+
+# ============================================================================
+# Blend Row — Porter-Duff src-over alpha blending
+# ============================================================================
+
+pub fn simd_blend_row(mut dst: [u32], src: [u32], offset: i64, count: i64):
+    if count <= 0:
+        return
+    if native_pixel_rows_enabled():
+        if detect_simd_level() == SimdLevel.Mmx:
+            swar_mmx_blend_span_u32(dst, offset, src, offset, count)
+            return
+        # Gather dst into an aligned row, blend IN PLACE via the span kernel,
+        # scatter back. Bit-identical to _scalar_blend_row (same floor /255):
+        # the span kernel's sa==255 / sa==0 / opaque-dst fast paths reduce to
+        # exactly the branches below, and its general case is the same
+        # engine2d_blend_pixel the row kernel used.
+        #
+        # 2026-08-20: was `engine2d_simd_blend_row_u32(dst_row, src_row)`, which
+        # needed a second `src_row` gather (blend_row takes no offsets) and made
+        # C malloc TWO scratch buffers and unbox/rebox every pixel into them.
+        # `blend_span` takes a src offset, so `src` is read in place -- one less
+        # allocation and one less write_span here, zero mallocs and no scratch
+        # round trip in C.
+        val n = count.to_i32()
+        var dst_row: [u32] = [0; n]
+        _write_span_bulk(dst_row, dst, 0, offset, count)
+        val blended_i = rt_engine2d_simd_blend_span_u32(dst_row, 0, src, offset, count)
+        _write_span_bulk(dst, blended_i, offset, 0, count)
+        return
+    _scalar_blend_row(dst, src, offset, count)
+
+pub fn _scalar_blend_row(mut dst: [u32], src: [u32], offset: i64, count: i64):
+    # Porter-Duff src-over on straight alpha, bit-identical to
+    # std.gpu.engine2d.color.blend (Chrome 159 image rule) and to the native
+    # rt_engine2d_simd_blend_span_u32. Opaque dst: round(s*a/255) +
+    # div255r(d*(255-a)). Translucent dst: premultiplied src-over
+    # unpremultiplied by the output alpha, every division rounded (da=0
+    # yields outA=sa/outRGB=srcRGB).
+    var i: i64 = 0
+    while i < count:
+        val idx = (offset + i).to_i32()
+        val s = src[idx]
+        val sa = (s >> 24) & 0xFF
+        if sa == 255:
+            dst[idx] = s
+        elif sa > 0:
+            # `dst` is `any`; the explicit u32 cast pins the element to a typed
+            # integer before the bit ops. Without it, the seed's MIR lane loses
+            # the box tag on nested bit-expressions over any-typed values
+            # (result of `d >> 24` comes back unboxed), silently corrupting
+            # da/dr/dg/db — see doc/08_tracking/bug/
+            # seed_mir_any_binop_result_unboxed_2026-08-15.md.
+            val d = dst[idx] as u32
+            val da = (d >> 24) & 0xFF
+            val inv_a = 255 - sa
+            val dr = (d >> 16) & 0xFF
+            val dg = (d >> 8) & 0xFF
+            val db = d & 0xFF
+            val sr = (s >> 16) & 0xFF
+            val sg = (s >> 8) & 0xFF
+            val sb = s & 0xFF
+            if da == 0:
+                dst[idx] = s
+            elif da != 255:
+                # Skia's premultiplied 8-bit layer value, stored straight
+                # (twin of color.spl _blend_premul_over).
+                val dst_weight = (da * inv_a + 127) / 255
+                val out_a = sa + dst_weight
+                val half = out_a / 2
+                val pr = (sr * sa + 127) / 255 + (((dr * da + 127) / 255) * inv_a + 127) / 255
+                val pg = (sg * sa + 127) / 255 + (((dg * da + 127) / 255) * inv_a + 127) / 255
+                val pb = (sb * sa + 127) / 255 + (((db * da + 127) / 255) * inv_a + 127) / 255
+                val r0 = (pr * 255 + half) / out_a
+                val g0 = (pg * 255 + half) / out_a
+                val b0 = (pb * 255 + half) / out_a
+                val r = if r0 > 255: 255 else: r0
+                val g = if g0 > 255: 255 else: g0
+                val b = if b0 > 255: 255 else: b0
+                dst[idx] = (out_a << 24) | (r << 16) | (g << 8) | b
+            else:
+                val vr = dr * inv_a + 128
+                val vg = dg * inv_a + 128
+                val vb = db * inv_a + 128
+                val r = (sr * sa + 127) / 255 + ((vr + (vr >> 8)) >> 8)
+                val g = (sg * sa + 127) / 255 + ((vg + (vg >> 8)) >> 8)
+                val b = (sb * sa + 127) / 255 + ((vb + (vb >> 8)) >> 8)
+                dst[idx] = 0xFF000000 | (r << 16) | (g << 8) | b
+        i = i + 1
+
+# ============================================================================
+# Blit Row — pixel copy
+# ============================================================================
+
+pub fn simd_blit_row(mut dst: [u32], dst_offset: i64, src: [u32], src_offset: i64, count: i64):
+    if count <= 0:
+        return
+    if native_pixel_rows_enabled():
+        # A blit is a pure copy: one bulk write_span replaces the per-element
+        # loop. Byte-identical to _scalar_blit_row by construction
+        # (memmove-style snapshot semantics cover dst==src overlap too).
+        _write_span_bulk(dst, src, dst_offset, src_offset, count)
+        return
+    _scalar_blit_row(dst, dst_offset, src, src_offset, count)
+
+pub fn _scalar_blit_row(mut dst: [u32], dst_offset: i64, src: [u32], src_offset: i64, count: i64):
+    var i: i64 = 0
+    while i < count:
+        val dst_idx = (dst_offset + i).to_i32()
+        val src_idx = (src_offset + i).to_i32()
+        dst[dst_idx] = src[src_idx]
+        i = i + 1
+
+# ============================================================================
+# fill_span — solid color fill across a span, with hit-count tracking
+# ============================================================================
+
+pub fn fill_span(mut buf: [u32], offset: i64, count: i64, color: u32):
+    """Fill buf[offset..offset+count] with color. Increments fill_hits."""
+    if count <= 0:
+        return
+    record_simd_fill_hit()
+    simd_fill_row(buf, offset, count, color)
+
+pub fn _scalar_fill_span(mut buf: [u32], offset: i64, count: i64, color: u32):
+    """Scalar reference path for parity testing (identical output to SIMD)."""
+    _scalar_fill_row(buf, offset, count, color)
+
+# ============================================================================
+# copy_span — pixel copy across a span, with hit-count tracking
+# ============================================================================
+
+pub fn copy_span(mut dst: [u32], dst_off: i64, src: [u32], src_off: i64, count: i64):
+    """Copy src[src_off..] into dst[dst_off..]. Increments copy_hits."""
+    if count <= 0:
+        return
+    record_simd_copy_hit()
+    simd_blit_row(dst, dst_off, src, src_off, count)
+
+pub fn _scalar_copy_span(mut dst: [u32], dst_off: i64, src: [u32], src_off: i64, count: i64):
+    """Scalar reference path for parity testing."""
+    _scalar_blit_row(dst, dst_off, src, src_off, count)
+
+# ============================================================================
+# alpha_blend_span — Porter-Duff src-over for a span, with hit-count tracking
+# ============================================================================
+
+pub fn alpha_blend_span(mut dst: [u32], src: [u32], offset: i64, count: i64):
+    """Blend src into dst using src-over. Increments alpha_hits."""
+    if count <= 0:
+        return
+    record_simd_alpha_hit()
+    simd_blend_row(dst, src, offset, count)
+
+pub fn _scalar_alpha_blend_span(mut dst: [u32], src: [u32], offset: i64, count: i64):
+    """Scalar reference path for parity testing."""
+    _scalar_blend_row(dst, src, offset, count)
+
+# ============================================================================
+# blit_rect — copy a rectangular region row-by-row, with hit-count tracking
+# ============================================================================
+
+pub fn simd_blit_rect(mut dst: [u32], dst_stride: i64, dst_x: i64, dst_y: i64,
+                      src: [u32], src_stride: i64, src_x: i64, src_y: i64,
+                      w: i64, h: i64):
+    """Blit src rect into dst rect. Increments blit_hits once per call."""
+    if w <= 0 or h <= 0:
+        return
+    record_simd_blit_hit()
+    var row: i64 = 0
+    while row < h:
+        val d_off = (dst_y + row) * dst_stride + dst_x
+        val s_off = (src_y + row) * src_stride + src_x
+        simd_blit_row(dst, d_off, src, s_off, w)
+        row = row + 1
+
+fn blit_rect(mut dst: [u32], dst_stride: i64, dst_x: i64, dst_y: i64,
+             src: [u32], src_stride: i64, src_x: i64, src_y: i64,
+             w: i64, h: i64):
+    simd_blit_rect(dst, dst_stride, dst_x, dst_y, src, src_stride, src_x, src_y, w, h)
+
+fn _scalar_blit_rect(mut dst: [u32], dst_stride: i64, dst_x: i64, dst_y: i64,
+                     src: [u32], src_stride: i64, src_x: i64, src_y: i64,
+                     w: i64, h: i64):
+    """Scalar reference path for parity testing."""
+    if w <= 0 or h <= 0:
+        return
+    var row: i64 = 0
+    while row < h:
+        val d_off = (dst_y + row) * dst_stride + dst_x
+        val s_off = (src_y + row) * src_stride + src_x
+        _scalar_blit_row(dst, d_off, src, s_off, w)
+        row = row + 1
+
+# ============================================================================
+# scroll_region — shift pixel rows within a region, with hit-count tracking
+#
+# Positive delta_y scrolls content DOWN (rows move toward higher y).
+# Negative delta_y scrolls content UP  (rows move toward lower y).
+# ============================================================================
+
+pub fn simd_scroll_region(mut buf: [u32], stride: i64, x: i64, y: i64, w: i64, h: i64, delta_y: i64):
+    """Scroll a rect within buf by delta_y rows. Increments scroll_hits."""
+    if w <= 0 or h <= 0 or delta_y == 0:
+        return
+    record_simd_scroll_hit()
+
+    val abs_dy = if delta_y < 0: -delta_y else: delta_y
+    val rows_to_copy = h - abs_dy
+    if rows_to_copy <= 0:
+        return
+
+    # Each row is moved with simd_blit_row, the same kernel simd_blit_rect uses.
+    # This function used to run its own per-pixel `col` loop, which made it the
+    # only kernel in this file that never reached SIMD despite its name.
+    # Overlap is safe on two counts: the row ORDER below keeps a row from being
+    # read after it is overwritten, and src/dst within one row are `abs_dy *
+    # stride` apart (>= stride > w for any valid region) so they never alias.
+    # simd_blit_row additionally documents memmove-style snapshot semantics for
+    # dst == src.
+    if delta_y < 0:
+        # Scroll up: copy rows upward (src row > dst row — iterate top to bottom)
+        var row: i64 = 0
+        while row < rows_to_copy:
+            val dst_off = (y + row) * stride + x
+            val src_off = (y + row + abs_dy) * stride + x
+            simd_blit_row(buf, dst_off, buf, src_off, w)
+            row = row + 1
+    else:
+        # Scroll down: copy rows downward (dst row > src row — iterate bottom to top)
+        var row: i64 = rows_to_copy - 1
+        while row >= 0:
+            val dst_off = (y + row + abs_dy) * stride + x
+            val src_off = (y + row) * stride + x
+            simd_blit_row(buf, dst_off, buf, src_off, w)
+            row = row - 1
+
+fn scroll_region(mut buf: [u32], stride: i64, x: i64, y: i64, w: i64, h: i64, delta_y: i64):
+    simd_scroll_region(buf, stride, x, y, w, h, delta_y)
+
+
+fn _scalar_scroll_region(mut buf: [u32], stride: i64, x: i64, y: i64, w: i64, h: i64, delta_y: i64):
+    """Scalar reference path for parity testing."""
+    if w <= 0 or h <= 0 or delta_y == 0:
+        return
+
+    val abs_dy = if delta_y < 0: -delta_y else: delta_y
+    val rows_to_copy = h - abs_dy
+    if rows_to_copy <= 0:
+        return
+
+    if delta_y < 0:
+        var row: i64 = 0
+        while row < rows_to_copy:
+            val dst_off = (y + row) * stride + x
+            val src_off = (y + row + abs_dy) * stride + x
+            var col: i64 = 0
+            while col < w:
+                buf[(dst_off + col).to_i32()] = buf[(src_off + col).to_i32()]
+                col = col + 1
+            row = row + 1
+    else:
+        var row: i64 = rows_to_copy - 1
+        while row >= 0:
+            val dst_off = (y + row + abs_dy) * stride + x
+            val src_off = (y + row) * stride + x
+            var col: i64 = 0
+            while col < w:
+                buf[(dst_off + col).to_i32()] = buf[(src_off + col).to_i32()]
+                col = col + 1
+            row = row - 1
+
+# ============================================================================
+# CpuSimdProvider — concrete SimdProvider backed by the kernel dispatch above
+# ============================================================================
+
+class CpuSimdProvider:
+    """Concrete SimdProvider backed by the CPU SIMD kernel dispatch layer.
+
+    Instantiate once per engine and register via register_simd_provider().
+    """
+    _dummy: i32   # classes must have at least one field
+
+fn make_cpu_simd_provider() -> CpuSimdProvider:
+    CpuSimdProvider(_dummy: 0)
+
+impl SimdProvider for CpuSimdProvider:
+
+    fn hit_counts() -> SimdHitCounts:
+        simd_hit_counts()
+
+    fn target_features() -> [text]:
+        active_target_features()

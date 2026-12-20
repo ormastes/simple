@@ -1,0 +1,84 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+#
+# A method declared `-> T?` hands the interpreter `Option::Some(obj)` (see
+# `Value::unwrap_option_payload`: a nullable has two runtime shapes). Field
+# READS and `== nil` already see through that wrapper; field WRITES did not:
+# `var s = table.get_symbol_raw(id); s.name = ...` was rejected with
+# `invalid assignment: cannot assign field on non-object value` even though
+# `s.name` read fine on the line before. This is the exact shape of
+# `relocate_provider_type_symbol` (src/compiler/50.mir/_MirLowering/
+# provider_metadata.spl:153-156), which the native-build worker interprets
+# while building `simple_lsp_mcp`, so the wrapper blocked that artifact. The
+# receiver is now peeled with `Value::into_option_payload` at every field
+# write site in interpreter/node_exec.rs.
+
+use std.spec.step
+
+use std.io_runtime.{file_delete, env_get, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe, marked_backend_source, backend_probe_matches}
+
+val FIXTURE = """struct Sym:
+    name: text
+    id: i64
+
+class Table:
+    symbols: Dict<i64, Sym>
+
+    fn get_symbol_raw(raw: i64) -> Sym?:
+        if self.symbols.has(raw):
+            return self.symbols[raw]
+        nil
+
+    me put(s: Sym):
+        self.symbols[s.id] = s
+
+class Lowerer:
+    symbols: Table
+
+    me relocate() -> text:
+        var copied = self.symbols.get_symbol_raw(1)
+        if copied == nil:
+            return "nil"
+        copied.name = "renamed"
+        self.symbols.symbols[1] = copied
+        self.symbols.symbols[1].name
+
+fn main():
+    var t = Table(symbols: {})
+    t.put(Sym(name: "a", id: 1))
+    var l = Lowerer(symbols: t)
+    print(l.relocate())
+"""
+
+# The compiler under test: `SIMPLE_SPEC_COMPILER` (a rebuilt seed or a stage
+# candidate), else `SIMPLE_BINARY`, else the deployed `bin/simple` — which may
+# be a stale seed that predates the fix and then fails this spec for the
+# wrong reason.
+fn compiler_binary() -> text:
+    val spec_compiler = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_compiler != "":
+        return spec_compiler
+    val configured = env_get("SIMPLE_BINARY")
+    if configured == "": "bin/simple" else: configured
+
+describe "Optional return field engine marker":
+    it "requires the interpreter marker before the field write output":
+        val marked = marked_backend_source(FIXTURE, "interpreter")
+        assert_true(marked.contains("if rt_is_interpreter_runtime(): print(\"backend=interpreter\")"))
+        assert_true(backend_probe_matches("backend=interpreter\nrenamed\n", "interpreter"))
+        assert_false(backend_probe_matches("backend=jit\nrenamed\n", "interpreter"))
+
+describe "a field write through a `-> T?` method result reaches the object":
+
+    """`var copied = table.get_symbol_raw(1); copied.name = "renamed"` must
+    mutate the struct exactly as the direct `table.symbols[1]` form does."""
+
+    it "interprets the fixture and prints the renamed field":
+        step("interpret the fixture through the compiler binary and verify the write")
+        val dir = get_temp_dir().replace("\\", "/")
+        val src = "{dir}/optional-return-field-{getpid()}-{time_now_unix_micros()}.spl"
+        val output = run_bounded_backend_probe(compiler_binary(), src, FIXTURE, "interpreter")
+        val _ = file_delete(src)
+        assert_equal(output.trim(), "renamed")

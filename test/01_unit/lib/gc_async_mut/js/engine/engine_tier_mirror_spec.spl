@@ -1,0 +1,42 @@
+"""
+# Async-tier JS engine mirrors (async unify R6)
+
+Purpose: Prove that the gc_async_mut and nogc_async_mut JS engine modules are
+mirrors of the canonical nogc_sync_mut engine, not stale copies that attach
+their own `impl JsInterpreter` bodies.
+"""
+extern fn rt_file_read_text(path: text) -> text?
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.types.js_types.{JsValue}
+use std.gc_async_mut.js.engine.interpreter as gc_js
+use std.nogc_async_mut.js.engine.interpreter as nogc_js
+
+val ENGINE_MODULES: [text] = ["interpreter", "interpreter_array_methods", "interpreter_async", "interpreter_eval", "interpreter_eval_member", "interpreter_exec", "interpreter_native", "interpreter_object", "interpreter_string_methods"]
+
+fn mirror_source(tier: text, module: text) -> text:
+    rt_file_read_text("src/lib/{tier}/js/engine/{module}.spl") ?? ""
+
+describe "Async-tier JS engine mirrors":
+    it "carries no engine bodies in either async tier":
+        for tier in ["gc_async_mut", "nogc_async_mut"]:
+            for module in ENGINE_MODULES:
+                val source = mirror_source(tier, module)
+                expect(source.len() > 0).to_equal(true)
+                expect(source.contains("impl JsInterpreter")).to_equal(false)
+                expect(source.contains("export use std.nogc_sync_mut.js.engine.{module}.")).to_equal(true)
+
+    it "stores object properties through both async-tier mirrors":
+        var gc_interp = gc_js.JsInterpreter.new(JsLogger.new("mirror-gc", LogLevel.Error))
+        var nogc_interp = nogc_js.JsInterpreter.new(JsLogger.new("mirror-nogc", LogLevel.Error))
+        val gc_id = gc_interp.create_object()
+        val nogc_id = nogc_interp.create_object()
+        gc_interp.set_object_property(gc_id, "k", JsValue.Number(v: 3.0))
+        nogc_interp.set_object_property(nogc_id, "k", JsValue.Number(v: 4.0))
+        match gc_interp.get_object_property(gc_id, "k"):
+            JsValue.Number(v): expect(v).to_equal(3.0)
+            _: fail("gc mirror lost k")
+        match nogc_interp.get_object_property(nogc_id, "k"):
+            JsValue.Number(v): expect(v).to_equal(4.0)
+            _: fail("nogc mirror lost k")

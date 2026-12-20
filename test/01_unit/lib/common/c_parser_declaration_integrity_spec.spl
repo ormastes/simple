@@ -1,0 +1,29 @@
+use std.spec.{describe, it, expect}
+use common.c_parser.{parse_c_header}
+
+describe "C header declaration integrity":
+    it "rejects duplicate names in comma fields and union fields":
+        for header in ["struct Packet {{ int tag, tag; }};", "union Word {{ int tag; unsigned tag; }};"]:
+            val parsed = parse_c_header(header)
+            expect(parsed.errors.join(",")).to_contain("duplicate field 'tag'")
+            expect(parsed.structs.len()).to_equal(0)
+
+    it "rejects repeated enumerator names":
+        val parsed = parse_c_header("enum E {{ A=1, A=2 }};")
+        expect(parsed.errors.join(",")).to_contain("duplicate enumerator 'A'")
+        expect(parsed.enums.len()).to_equal(0)
+
+    it "does not publish aliases or declarations from malformed aggregate typedefs":
+        val parsed = parse_c_header("typedef struct {{ int x[0]; }} Broken; typedef enum {{ A= }} Invalid; typedef union {{ int a; }} Unfinished")
+        expect(parsed.errors.len()).to_equal(3)
+        expect(parsed.typedefs.len()).to_equal(0)
+        expect(parsed.structs.len()).to_equal(0)
+        expect(parsed.enums.len()).to_equal(0)
+
+    it "keeps field names local to each definition and permits distinct equal-valued enumerators":
+        val parsed = parse_c_header("struct First {{ int tag; }}; typedef struct Second {{ int tag; }} Alias; typedef enum {{ A=1, B=1 }} Codes;")
+        expect(parsed.errors.len()).to_equal(0)
+        expect(parsed.structs.len()).to_equal(2)
+        expect(parsed.typedefs[0].target_type).to_equal("struct Second")
+        expect(parsed.typedefs[1].target_type).to_equal("enum Codes")
+        expect(parsed.enums[0].values[1].value).to_equal(1)

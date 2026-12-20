@@ -1,0 +1,146 @@
+# Aspect-Oriented Programming - Full Simple Extensions
+#
+# Runtime advice with lambdas, Any type, class-based aspects.
+# Core AOP (types, pointcuts, config, weaving, diagnostics) is in core.aop.
+#
+# Port of rust/compiler/src/weaving/ (1,382 lines) into shared module.
+
+use compiler.core.aop.{PointcutKind, CorePointcut, AdviceKind, AdviceForm}
+use compiler.core.aop.{DiagnosticLevel, JoinPointKind}
+use compiler.core.aop.{InstructionInfo, AdviceCallInfo, AdviceMatchResult}
+use compiler.core.aop.{JoinPointContext, JoinPoint, MatchedAdvice}
+use compiler.core.aop.{MirBlockInfo, WeavingRule, WeavingConfig}
+use compiler.core.aop.{WeavingDiagnostic, WeavingResult}
+use compiler.core.aop.{glob_match, matches_predicate, predicate_specificity}
+use compiler.core.aop.{weavingconfig_all_rules}
+use compiler.core.aop.{detect_join_points, match_advice_for_join_point, weave_function}
+
+use compiler.frontend.core.aop_debug_log.{debug_log_enter, debug_log_exit, debug_log_is_enabled}
+use compiler.backend.backend_types.{Value}
+
+# Temporary workaround: Define Logger locally since compiler.common.config.Logger isn't being transpiled
+struct Logger:
+    level: i64
+    fn log(level: i64, prefix: text, message: text):
+        if level <= self.level:
+            print "[{prefix}] {message}"
+
+# use compiler.config (Logger)
+
+
+# ============================================================================
+# Advice (Full Simple - uses function type with Any)
+# ============================================================================
+
+struct Advice:
+    kind: AdviceKind
+    pointcut: CorePointcut
+    handler: fn(text, [Value]) -> Value
+    order: i64
+
+# ============================================================================
+# Aspects (Runtime - Full Simple classes)
+#
+# The concrete advice bodies (LogAspect, TracingAspect, ContractAspect) moved
+# to src/plugins/aspects_builtin/{log,tracing,contract}_aspect.spl (WP-11,
+# kernel/plugin split plan Phase 7 first step): "the weaver is K0 and never
+# sees the advice body" (kernel_pluggable_partition.md §3). This module keeps
+# only the weaving mechanism (AopWeaver, the generic add_before/add_after/
+# add_around registration) plus the built-in debug-log advice, which wires a
+# K0-only facility (compiler.frontend.core.aop_debug_log) and stays here.
+# ============================================================================
+
+# ============================================================================
+# AOP Weaver (Full Simple - runtime advice + MIR delegation to core)
+# ============================================================================
+
+class AopWeaver:
+    advices: [Advice]
+    config: WeavingConfig
+    logger: Logger
+    runtime_enabled: bool
+    runtime_allowlist: [text]
+
+    # --- Runtime advice registration ---
+
+    me add_before(pointcut: CorePointcut, handler: fn(text, [Value]) -> Value, order: i64):
+        self.advices = self.advices.push(Advice(
+            kind: AdviceKind.Before, pointcut: pointcut,
+            handler: handler, order: order))
+
+    me add_after(pointcut: CorePointcut, handler: fn(text, [Value]) -> Value, order: i64):
+        self.advices = self.advices.push(Advice(
+            kind: AdviceKind.After, pointcut: pointcut,
+            handler: handler, order: order))
+
+    me add_around(pointcut: CorePointcut, handler: fn(text, [Value]) -> Value, order: i64):
+        self.advices = self.advices.push(Advice(
+            kind: AdviceKind.Around, pointcut: pointcut,
+            handler: handler, order: order))
+
+    # add_log_aspect / add_tracing_aspect moved to
+    # src/plugins/aspects_builtin/{log,tracing}_aspect.spl as free functions
+    # (install_log_aspect / install_tracing_aspect) — a method here taking a
+    # LogAspect/TracingAspect parameter would be a K0->P import, which the
+    # partition forbids. Both call this class's add_before/add_after exactly
+    # as this method used to.
+
+    me add_debug_log_aspect(pointcut: CorePointcut):
+        val before_handler: fn(text, [Value]) -> Value = \name, args:
+            if debug_log_is_enabled():
+                debug_log_enter(name, "", "", 0, "")
+            Value.Nil
+        self.add_before(pointcut, before_handler, 200)
+        val after_handler: fn(text, [Value]) -> Value = \name, args:
+            if debug_log_is_enabled():
+                debug_log_exit(name, "", 0, 0)
+            Value.Nil
+        self.add_after(pointcut, after_handler, 200)
+
+    fn advices_for(fn_name: text) -> [Advice]:
+        # Runtime gating: if runtime is disabled, return empty
+        if not self.runtime_enabled:
+            return []
+        # Allowlist check: if allowlist is non-empty, only allow listed functions
+        if self.runtime_allowlist.len() > 0:
+            var allowed = false
+            for pattern in self.runtime_allowlist:
+                if glob_match(pattern, fn_name):
+                    allowed = true
+            if not allowed:
+                return []
+        var matching: [Advice] = []
+        for advice in self.advices:
+            if advice.pointcut.matches_name(fn_name):
+                matching.push(advice)
+        sort_advices_by_order(matching)
+
+    # --- MIR-level weaving (delegates to core free functions) ---
+
+    me set_config(new_config: WeavingConfig):
+        self.config = new_config
+
+    fn weave_mir_function(func_name: text, module_path: text,
+                          attributes: [text], effects: [text],
+                          blocks: [MirBlockInfo]) -> WeavingResult:
+        weave_function(self.config, func_name, module_path, attributes, effects, blocks)
+
+fn sort_advices_by_order(items: [Advice]) -> [Advice]:
+    var remaining = items
+    var sorted: [Advice] = []
+    while remaining.len() > 0:
+        var best_idx = 0
+        var idx = 1
+        while idx < remaining.len():
+            if remaining[idx].order > remaining[best_idx].order:
+                best_idx = idx
+            idx = idx + 1
+        sorted.push(remaining[best_idx])
+        var next_remaining: [Advice] = []
+        idx = 0
+        while idx < remaining.len():
+            if idx != best_idx:
+                next_remaining.push(remaining[idx])
+            idx = idx + 1
+        remaining = next_remaining
+    sorted

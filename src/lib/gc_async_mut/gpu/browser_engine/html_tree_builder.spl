@@ -1,0 +1,1256 @@
+# HTML Tree Builder — WHATWG insertion-mode tree construction
+#
+# Builds a BeDomNode tree from tokenized HTML.
+# Key constraint: BeDomNode values are copied when stored in arrays.
+# The private stack owns preallocated storage and clears slots before child growth.
+
+use std.gc_async_mut.gpu.browser_engine.html_tokenizer.{
+    HtmlTokenizer, WebHtmlToken, HtmlTokenKind, HtmlAttr,
+    html_tokenizer_new, html_tokenizer_tokenize_with_limits,
+    HTML_MAX_TOKENS, HTML_MAX_ATTRIBUTES
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_get_tag, be_dom_get_children, be_dom_get_attr,
+    be_dom_add_child, be_dom_set_attr, be_dom_get_is_text,
+    be_dom_set_children
+}
+use std.gc_async_mut.gpu.browser_engine.css.{be_default_style}
+use std.gc_async_mut.gpu.browser_engine.dom_limits.{
+    HTML_MAX_TREE_DEPTH, HTML_MAX_NODES
+}
+use common.web.html_escape.{html_escape_core}
+
+# Preallocated owner keeps stack mutation O(1) without aliased array parameters.
+class _TreeStack:
+    nodes: [BeDomNode]
+    tag_names: [text]
+    parent_indices: [i32]
+    length: i32
+    open_p_count: i32
+    empty: BeDomNode
+
+    fn len() -> i32:
+        self.length
+
+    fn top() -> BeDomNode:
+        self.nodes[self.length - 1]
+
+    fn top_tag() -> text:
+        self.tag_names[self.length - 1]
+
+    fn root_or(fallback: BeDomNode) -> BeDomNode:
+        if self.length > 0: self.nodes[0] else: fallback
+
+    fn in_foreign_content() -> bool:
+        """True when the current node is SVG or MathML content: the nearest
+        open `svg`/`math` is reached before an open HTML integration point,
+        whose children are HTML again (HTML 13.2.6.5): svg `foreignObject`
+        and `desc`, the MathML text integration points, and `annotation-xml`
+        with an HTML encoding. svg `title` is absent: the tokenizer reads
+        every `title` as RCDATA, so it never has element children here."""
+        var i = self.length - 1
+        while i >= 0:
+            val tag = self.tag_names[i]
+            if (
+                tag == "foreignobject" or tag == "desc" or tag == "mi" or
+                tag == "mo" or tag == "mn" or tag == "ms" or tag == "mtext"
+            ):
+                return false
+            if tag == "annotation-xml":
+                val encoding = be_dom_get_attr(self.nodes[i], "encoding").trim().lower()
+                if encoding == "text/html" or encoding == "application/xhtml+xml":
+                    return false
+            if tag == "svg" or tag == "math":
+                return true
+            i = i - 1
+        false
+
+    fn find_tag(tag: text) -> i32:
+        var i = self.length - 1
+        while i >= 0:
+            if self.tag_names[i] == tag:
+                return i
+            i = i - 1
+        -1
+
+    fn find_tag_in_list_item_scope(tag: text) -> i32:
+        """`find_tag`, but stopping at the barrier the HTML5 "in body" li/dd/dt
+        start-tag algorithm stops at: walking down from the current node, a
+        SPECIAL element that is not `address`, `div` or `p` ends the search."""
+        var i = self.length - 1
+        while i >= 0:
+            val t = self.tag_names[i]
+            if t == tag:
+                return i
+            if _li_scope_barrier(t):
+                return -1
+            i = i - 1
+        -1
+
+    me push_open(node: BeDomNode):
+        if self.length >= self.nodes.len():
+            val completed_idx = self.length - 1
+            val parent_idx = self.parent_indices[completed_idx]
+            if self.tag_names[completed_idx] == "p":
+                self.open_p_count = self.open_p_count - 1
+            val completed = self.nodes[completed_idx]
+            var parent = self.nodes[parent_idx]
+            self.nodes[completed_idx] = self.empty
+            self.nodes[parent_idx] = self.empty
+            parent.children.push(completed)
+            self.nodes[parent_idx] = parent
+            self.tag_names[completed_idx] = ""
+            self.length = completed_idx
+        self.nodes[self.length] = node
+        self.tag_names[self.length] = node.tag_name
+        self.parent_indices[self.length] = self.length - 1
+        if node.tag_name == "p":
+            self.open_p_count = self.open_p_count + 1
+        self.length = self.length + 1
+
+    me foster_push_open(node: BeDomNode):
+        var table_idx = self.length - 1
+        while table_idx >= 0 and self.tag_names[table_idx] != "table":
+            table_idx = table_idx - 1
+        val parent_idx = if table_idx > 0: table_idx - 1 else: self.length - 1
+        if self.length >= self.nodes.len():
+            self.close_top()
+        self.nodes[self.length] = node
+        self.tag_names[self.length] = node.tag_name
+        self.parent_indices[self.length] = parent_idx
+        if node.tag_name == "p":
+            self.open_p_count = self.open_p_count + 1
+        self.length = self.length + 1
+
+    me replace_top(node: BeDomNode):
+        self.nodes[self.length - 1] = node
+        self.tag_names[self.length - 1] = node.tag_name
+
+    me append_child(child: BeDomNode):
+        if self.length == 0: return
+        val idx = self.length - 1
+        var parent = self.nodes[idx]
+        self.nodes[idx] = self.empty
+        parent.children.push(child)
+        self.nodes[idx] = parent
+
+    me close_top():
+        if self.length <= 1: return
+        val completed_idx = self.length - 1
+        val parent_idx = self.parent_indices[completed_idx]
+        if self.tag_names[completed_idx] == "p":
+            self.open_p_count = self.open_p_count - 1
+        val completed = self.nodes[completed_idx]
+        var parent = self.nodes[parent_idx]
+        self.nodes[completed_idx] = self.empty
+        self.nodes[parent_idx] = self.empty
+        parent.children.push(completed)
+        self.nodes[parent_idx] = parent
+        self.tag_names[completed_idx] = ""
+        self.length = completed_idx
+
+    me close_through(tag: text):
+        var limit = 200
+        while limit > 0 and self.length > 1:
+            limit = limit - 1
+            val completed_idx = self.length - 1
+            val parent_idx = self.parent_indices[completed_idx]
+            val top_tag = self.tag_names[completed_idx]
+            if top_tag == "p":
+                self.open_p_count = self.open_p_count - 1
+            val completed = self.nodes[completed_idx]
+            var parent = self.nodes[parent_idx]
+            self.nodes[completed_idx] = self.empty
+            self.nodes[parent_idx] = self.empty
+            parent.children.push(completed)
+            self.nodes[parent_idx] = parent
+            self.tag_names[completed_idx] = ""
+            self.length = completed_idx
+            if top_tag == tag:
+                limit = 0
+
+    me foster_append(child: BeDomNode):
+        var table_idx = self.length - 1
+        while table_idx >= 0 and self.tag_names[table_idx] != "table":
+            table_idx = table_idx - 1
+        val parent_idx = if table_idx > 0: table_idx - 1 else: self.length - 1
+        var parent = self.nodes[parent_idx]
+        self.nodes[parent_idx] = self.empty
+        parent.children.push(child)
+        self.nodes[parent_idx] = parent
+
+fn _is_void(tag: text) -> bool:
+    if tag == "area": return true
+    if tag == "base": return true
+    if tag == "br": return true
+    if tag == "col": return true
+    if tag == "embed": return true
+    if tag == "hr": return true
+    if tag == "img": return true
+    if tag == "input": return true
+    if tag == "link": return true
+    if tag == "meta": return true
+    if tag == "param": return true
+    if tag == "source": return true
+    if tag == "track": return true
+    if tag == "wbr": return true
+    false
+
+fn _is_table_context(tag: text) -> bool:
+    """True if this tag is a table structural element."""
+    tag == "table" or tag == "tbody" or tag == "thead" or tag == "tfoot" or tag == "tr"
+
+fn _is_table_content(tag: text) -> bool:
+    """True if this tag is valid inside a table."""
+    if _is_table_context(tag): return true
+    if tag == "td": return true
+    if tag == "th": return true
+    if tag == "col": return true
+    if tag == "colgroup": return true
+    if tag == "caption": return true
+    false
+
+fn _closes_p_elem(tag: text) -> bool:
+    if tag == "address": return true
+    if tag == "article": return true
+    if tag == "aside": return true
+    if tag == "blockquote": return true
+    if tag == "div": return true
+    if tag == "dl": return true
+    if tag == "details": return true
+    if tag == "fieldset": return true
+    if tag == "footer": return true
+    if tag == "h1": return true
+    if tag == "h2": return true
+    if tag == "h3": return true
+    if tag == "h4": return true
+    if tag == "h5": return true
+    if tag == "h6": return true
+    if tag == "header": return true
+    if tag == "hr": return true
+    if tag == "main": return true
+    if tag == "menu": return true
+    if tag == "nav": return true
+    if tag == "ol": return true
+    if tag == "p": return true
+    if tag == "pre": return true
+    if tag == "section": return true
+    if tag == "summary": return true
+    if tag == "table": return true
+    if tag == "ul": return true
+    false
+
+fn _html_special_elem(tag: text) -> bool:
+    """The HTML5 "special" element category, restricted to the tags this
+    tree builder can actually put on the open-element stack."""
+    if tag == "address": return true
+    if tag == "article": return true
+    if tag == "aside": return true
+    if tag == "blockquote": return true
+    if tag == "body": return true
+    if tag == "button": return true
+    if tag == "caption": return true
+    if tag == "center": return true
+    if tag == "col": return true
+    if tag == "colgroup": return true
+    if tag == "dd": return true
+    if tag == "details": return true
+    if tag == "dir": return true
+    if tag == "div": return true
+    if tag == "dl": return true
+    if tag == "dt": return true
+    if tag == "fieldset": return true
+    if tag == "figcaption": return true
+    if tag == "figure": return true
+    if tag == "footer": return true
+    if tag == "form": return true
+    if tag == "h1": return true
+    if tag == "h2": return true
+    if tag == "h3": return true
+    if tag == "h4": return true
+    if tag == "h5": return true
+    if tag == "h6": return true
+    if tag == "head": return true
+    if tag == "header": return true
+    if tag == "hgroup": return true
+    if tag == "hr": return true
+    if tag == "html": return true
+    if tag == "iframe": return true
+    if tag == "li": return true
+    if tag == "main": return true
+    if tag == "menu": return true
+    if tag == "nav": return true
+    if tag == "object": return true
+    if tag == "ol": return true
+    if tag == "p": return true
+    if tag == "pre": return true
+    if tag == "script": return true
+    if tag == "section": return true
+    if tag == "select": return true
+    if tag == "style": return true
+    if tag == "summary": return true
+    if tag == "table": return true
+    if tag == "tbody": return true
+    if tag == "td": return true
+    if tag == "template": return true
+    if tag == "textarea": return true
+    if tag == "tfoot": return true
+    if tag == "th": return true
+    if tag == "thead": return true
+    if tag == "title": return true
+    if tag == "tr": return true
+    if tag == "ul": return true
+    false
+
+fn _li_scope_barrier(tag: text) -> bool:
+    """Ends the li/dd/dt implicit-close search. HTML5 walks the open-element
+    stack downwards and aborts on a special element, EXCEPT `address`, `div`
+    and `p`, which it walks straight through."""
+    if tag == "address": return false
+    if tag == "div": return false
+    if tag == "p": return false
+    _html_special_elem(tag)
+
+fn _apply_attrs(node: BeDomNode, attrs: [HtmlAttr]) -> BeDomNode:
+    """Apply attributes to node and return the modified node."""
+    val count = attrs.len()
+    if count == 0:
+        return node
+    var n = node
+    if count == 1:
+        n.set_attr(attrs[0].name, attrs[0].value)
+        return n
+    var names: [text] = [""; count]
+    var values: [text] = [""; count]
+    var ai = 0
+    while ai < count:
+        names[ai] = attrs[ai].name
+        values[ai] = attrs[ai].value
+        ai = ai + 1
+    n.set_parsed_attr_arrays(names, values)
+    n
+
+fn _token_would_create_node(
+    tok: WebHtmlToken, in_body: bool, in_script: bool,
+    skipped_raw_text_tag: text
+) -> bool:
+    if tok.token_kind == HtmlTokenKind.StartTag:
+        val tag = tok.tag_name
+        if tag == "html" or tag == "head" or tag == "body":
+            return false
+        return tag != "noscript"
+    if tok.token_kind == HtmlTokenKind.EndTag:
+        return tok.tag_name == "script" and in_script
+    if tok.token_kind == HtmlTokenKind.Character:
+        if in_script or skipped_raw_text_tag != "":
+            return false
+        return in_body or tok.data.trim().len() > 0
+    false
+
+pub class TreeBuilderResult:
+    """Result from html_tree_builder_build_with_scripts.
+
+    Fields:
+        doc       - the built DOM tree (#document node)
+        scripts   - collected <script> bodies in document order
+        src_paths - collected <script src="..."> paths in document order
+        truncated - true when the requested or production node cap was reached
+    """
+    doc: BeDomNode
+    scripts: [text]
+    src_paths: [text]
+    truncated: bool
+
+pub class HtmlFlatNode:
+    """Canonical bounded HTML node projected in pre-order."""
+    tag: text
+    text_data: text
+    normalized_attrs: text
+    parent: i32
+    depth: i32
+
+pub class HtmlFlatProjection:
+    nodes: [HtmlFlatNode]
+    truncated: bool
+
+pub fn html_tree_builder_build(html_text: text) -> BeDomNode:
+    """Build a BeDomNode tree. Returns a #document node with an html child."""
+    val result = html_tree_builder_build_with_scripts(html_text)
+    result.doc
+
+fn _debug_walk_bedom(node: BeDomNode, depth: i32, out: [text]):
+    val style_val: text = node.get_attr("style")
+    out.push(
+        depth.to_text() + "|" + node.tag_name + "|attrlen=" +
+        style_val.len().to_text() + "|childcount=" + node.children.len().to_text()
+    )
+    var i = 0
+    while i < node.children.len():
+        _debug_walk_bedom(node.children[i], depth + 1, out)
+        i = i + 1
+
+pub fn html_tree_builder_debug_dump_bedom(html_text: text) -> text:
+    """Permanent debug entry point: recursive tag_name/get_attr("style")/
+    children-count dump of the raw BeDomNode tree, bypassing the flat
+    stack-pop projection and HNode entirely. Used to bisect the JIT
+    struct-field-read defect chased in doc/08_tracking/bug/
+    jit_run_file_pipeline_gaps_2026-07-30.md section 16."""
+    val doc = html_tree_builder_build(html_text)
+    var out: [text] = []
+    _debug_walk_bedom(doc, 0, out)
+    out.join("\n")
+
+pub fn html_tree_builder_build_with_scripts(html_text: text) -> TreeBuilderResult:
+    html_tree_builder_build_with_scripts_limit(html_text, HTML_MAX_NODES)
+
+pub fn html_tree_builder_build_with_scripts_limit(
+    html_text: text, requested_node_limit: i64
+) -> TreeBuilderResult:
+    html_tree_builder_build_with_parse_limits(
+        html_text, requested_node_limit,
+        HTML_MAX_TOKENS, HTML_MAX_ATTRIBUTES
+    )
+
+pub fn html_tree_builder_build_with_parse_limits(
+    html_text: text, requested_node_limit: i64,
+    requested_token_limit: i32, requested_attr_limit: i32
+) -> TreeBuilderResult:
+    """Build a BeDomNode tree and collect <script> content.
+
+    Returns a TreeBuilderResult with the DOM tree and any inline script
+    bodies or external script src paths found during parsing.
+    """
+    val node_limit = if requested_node_limit < 4:
+        4
+    elif requested_node_limit > HTML_MAX_NODES:
+        HTML_MAX_NODES
+    else:
+        requested_node_limit
+    val tokenizer = html_tokenizer_new(html_text)
+    val tokenized = html_tokenizer_tokenize_with_limits(
+        tokenizer, requested_token_limit, requested_attr_limit
+    )
+    val tokens = tokenized.tokens
+    val ntok = tokens.len()
+
+    # Collected script content
+    var script_bodies: [text] = []
+    var script_src_paths: [text] = []
+
+    # Stack: [#document, html, head] initially
+    # We'll switch from head-mode to body-mode on first body content
+    var next_node_id: i64 = 1
+    val doc_node = BeDomNode.element_with_id(next_node_id, "#document")
+    next_node_id = next_node_id + 1
+    val html_el = BeDomNode.element_with_id(next_node_id, "html")
+    next_node_id = next_node_id + 1
+    val head_el = BeDomNode.element_with_id(next_node_id, "head")
+    next_node_id = next_node_id + 1
+    val body_el = BeDomNode.element_with_id(next_node_id, "body")
+    next_node_id = next_node_id + 1
+
+    val empty_node = BeDomNode.element_with_id(0, "")
+    val stack = _TreeStack(
+        nodes: [empty_node; HTML_MAX_TREE_DEPTH],
+        tag_names: [""; HTML_MAX_TREE_DEPTH],
+        parent_indices: [-1; HTML_MAX_TREE_DEPTH],
+        length: 0, open_p_count: 0, empty: empty_node
+    )
+    stack.push_open(doc_node)
+    stack.push_open(html_el)
+    stack.push_open(head_el)
+
+    var in_body = false
+    var in_script = false
+    var script_in_template = false
+    var script_content = ""
+    var script_src = ""
+    var skipped_raw_text_tag = ""
+    var in_style = false
+    var style_content = ""
+    var truncated = tokenized.truncated
+
+    var ti = 0
+    while ti < ntok:
+        val tok = tokens[ti]
+        if (next_node_id > node_limit and _token_would_create_node(
+            tok, in_body, in_script, skipped_raw_text_tag
+        )):
+            truncated = true
+            ti = ntok
+            continue
+        ti = ti + 1
+
+        if tok.token_kind == HtmlTokenKind.Eof:
+            ti = ntok
+
+        elif tok.token_kind == HtmlTokenKind.Doctype:
+            pass_dn
+
+        elif tok.token_kind == HtmlTokenKind.Comment:
+            pass_dn
+
+        elif tok.token_kind == HtmlTokenKind.StartTag:
+            val t = tok.tag_name
+
+            if t == "html":
+                val html_idx = stack.find_tag("html")
+                if html_idx >= 0:
+                    stack.nodes[html_idx] = _apply_attrs(
+                        stack.nodes[html_idx], tok.attrs
+                    )
+
+            elif t == "head":
+                val head_idx = stack.find_tag("head")
+                if head_idx >= 0:
+                    stack.nodes[head_idx] = _apply_attrs(
+                        stack.nodes[head_idx], tok.attrs
+                    )
+
+            elif t == "body":
+                if not in_body:
+                    # Pop head, push body
+                    stack.close_top()
+                    stack.push_open(_apply_attrs(body_el, tok.attrs))
+                    in_body = true
+                else:
+                    val body_idx = stack.find_tag("body")
+                    if body_idx >= 0:
+                        stack.nodes[body_idx] = _apply_attrs(
+                            stack.nodes[body_idx], tok.attrs
+                        )
+
+            elif t == "title":
+                val title_raw = BeDomNode.element_with_id(next_node_id, t)
+                next_node_id = next_node_id + 1
+                stack.push_open(_apply_attrs(title_raw, tok.attrs))
+
+            elif t == "meta" or t == "link" or t == "base":
+                # head elements — add to top of stack as void children
+                val he_raw = BeDomNode.element_with_id(next_node_id, t)
+                next_node_id = next_node_id + 1
+                val he = _apply_attrs(he_raw, tok.attrs)
+                stack.append_child(he)
+
+            elif t == "script":
+                # M15: Collect script content for execution
+                if not in_body:
+                    stack.close_top()
+                    stack.push_open(body_el)
+                    in_body = true
+                in_script = true
+                script_in_template = stack.find_tag("template") >= 0
+                script_content = ""
+                # Check for src attribute
+                script_src = ""
+                var sa = 0
+                while sa < tok.attrs.len():
+                    val attr = tok.attrs[sa]
+                    if attr.name == "src":
+                        script_src = attr.value
+                    sa = sa + 1
+                # Push script element onto stack
+                val script_el = BeDomNode.element_with_id(next_node_id, "script")
+                next_node_id = next_node_id + 1
+                val script_node = _apply_attrs(script_el, tok.attrs)
+                stack.push_open(script_node)
+
+            elif t == "style":
+                # be_dom_event_path_family_arity_and_style_serialize_2026-08-19:
+                # <style> used to be entirely dropped (skipped_raw_text_tag),
+                # so it never became a DOM node and be_dom_serialize_html
+                # could not possibly emit it. Give it a real element node with
+                # its raw text content as a child, mirroring <script>/<title>.
+                val style_el_raw = BeDomNode.element_with_id(next_node_id, t)
+                next_node_id = next_node_id + 1
+                val style_node = _apply_attrs(style_el_raw, tok.attrs)
+                stack.push_open(style_node)
+                in_style = true
+                style_content = ""
+
+            elif t == "noscript":
+                skipped_raw_text_tag = t
+
+            else:
+                # Switch to body if not yet
+                if not in_body:
+                    stack.close_top()  # close head
+                    stack.push_open(body_el)
+                    in_body = true
+
+                # Implicit close of <p> before block elements
+                if stack.open_p_count > 0 and _closes_p_elem(t) and stack.find_tag("p") >= 0:
+                    stack.close_through("p")
+
+                # Implicit close of <li> before new <li> -- scope-limited, so
+                # a list nested inside a list item does not close its host.
+                if t == "li" and stack.find_tag_in_list_item_scope("li") >= 0:
+                    stack.close_through("li")
+
+                # A new definition term or description closes either open kind.
+                if t == "dt" or t == "dd":
+                    val open_dt = stack.find_tag_in_list_item_scope("dt")
+                    val open_dd = stack.find_tag_in_list_item_scope("dd")
+                    if open_dt > open_dd:
+                        stack.close_through("dt")
+                    elif open_dd >= 0:
+                        stack.close_through("dd")
+
+                # HTML5 "in table" insertion-mode subset (bug
+                # browser_engine_no_implicit_tbody_synthesis_2026-08-19):
+                # a row or cell that appears directly inside <table> gets an
+                # implicit <tbody>, matching Chrome's tree construction.
+                # thead/tfoot grouping of stray rows is out of scope — only
+                # the tbody synthesis branch every real page hits.
+                if (
+                    (t == "tr" or t == "td" or t == "th") and
+                    stack.top_tag() == "table"
+                ):
+                    val implicit_tbody = BeDomNode.element_with_id(
+                        next_node_id, "tbody"
+                    )
+                    next_node_id = next_node_id + 1
+                    stack.push_open(implicit_tbody)
+
+                # Check if we're in a table context with non-table content
+                val top_tag = stack.top_tag()
+                val in_table_ctx = _is_table_context(top_tag)
+                val is_table_content = _is_table_content(t)
+
+                # A self-closing start tag (`<rect/>`) ends its element at
+                # once in FOREIGN content, and on the `svg`/`math` root itself
+                # (HTML §13.2.6.5: "if the token has its self-closing flag
+                # set, pop the current node"). On an HTML element the flag is
+                # ignored -- `<div/>` stays open, as in Chrome.
+                val foreign_self_closing = if tok.self_closing and not _is_void(t):
+                    (t == "svg" or t == "math" or stack.in_foreign_content())
+                else:
+                    false
+                if _is_void(t) or foreign_self_closing:
+                    val vn_raw = BeDomNode.element_with_id(next_node_id, t)
+                    next_node_id = next_node_id + 1
+                    val vnode = _apply_attrs(vn_raw, tok.attrs)
+                    if in_table_ctx and not is_table_content:
+                        stack.foster_append(vnode)
+                    else:
+                        stack.append_child(vnode)
+                elif in_table_ctx and not is_table_content:
+                    # Foster-parent non-table elements that appear inside table context
+                    val fp_raw = BeDomNode.element_with_id(next_node_id, t)
+                    next_node_id = next_node_id + 1
+                    val fp_el = _apply_attrs(fp_raw, tok.attrs)
+                    stack.foster_push_open(fp_el)
+                else:
+                    val el_raw = BeDomNode.element_with_id(next_node_id, t)
+                    next_node_id = next_node_id + 1
+                    val new_el = _apply_attrs(el_raw, tok.attrs)
+                    stack.push_open(new_el)
+
+        elif tok.token_kind == HtmlTokenKind.EndTag:
+            val et = tok.tag_name
+            if et == "script" and in_script:
+                # M15: Close script tag — collect content
+                in_script = false
+                if not script_in_template:
+                    if script_src != "":
+                        script_src_paths.push(script_src)
+                    elif script_content.trim().len() > 0:
+                        script_bodies.push(script_content)
+                # Store content as a real DOM text child.
+                var top = stack.top()
+                top.children = [BeDomNode.text_node(next_node_id, script_content)]
+                next_node_id = next_node_id + 1
+                stack.replace_top(top)
+                # Pop script node and append to parent
+                if stack.find_tag("script") >= 0:
+                    stack.close_top()
+                script_content = ""
+                script_src = ""
+                script_in_template = false
+            elif et == "style" and in_style:
+                # Store content as a real DOM text child, same shape as script.
+                var style_top = stack.top()
+                style_top.children = [
+                    BeDomNode.text_node(next_node_id, style_content)
+                ]
+                next_node_id = next_node_id + 1
+                stack.replace_top(style_top)
+                if stack.find_tag("style") >= 0:
+                    stack.close_top()
+                in_style = false
+                style_content = ""
+            elif et == skipped_raw_text_tag:
+                skipped_raw_text_tag = ""
+            elif et == "html" or et == "body" or et == "head":
+                pass_dn  # handled in drain
+            elif et == stack.top_tag():
+                stack.close_top()
+            elif stack.find_tag(et) >= 0:
+                stack.close_through(et)
+
+        elif tok.token_kind == HtmlTokenKind.Character:
+            val data = tok.data
+            # M15: Accumulate text inside <script> tags
+            if in_script:
+                script_content = "{script_content}{data}"
+            elif in_style:
+                style_content = "{style_content}{data}"
+            elif skipped_raw_text_tag != "":
+                pass_dn
+            elif stack.top_tag() == "title":
+                val title_text = BeDomNode.text_node(next_node_id, data)
+                next_node_id = next_node_id + 1
+                stack.append_child(title_text)
+            elif not in_body:
+                if data.trim().len() > 0:
+                    # Non-whitespace before body — switch to body
+                    stack.close_top()  # close head
+                    stack.push_open(body_el)
+                    in_body = true
+                    val tn = BeDomNode.text_node(next_node_id, data)
+                    next_node_id = next_node_id + 1
+                    stack.append_child(tn)
+            else:
+                val tn2 = BeDomNode.text_node(next_node_id, data)
+                next_node_id = next_node_id + 1
+                if (
+                    _is_table_context(stack.top_tag()) and
+                    data.trim().len() > 0
+                ):
+                    stack.foster_append(tn2)
+                else:
+                    stack.append_child(tn2)
+
+    # Empty and head-only documents still own one independently synthesized
+    # body element.
+    if not in_body:
+        stack.close_top()
+        stack.push_open(body_el)
+    # Drain remaining open elements
+    while stack.len() > 1:
+        stack.close_top()
+
+    val final_doc = stack.root_or(doc_node)
+    TreeBuilderResult(
+        doc: final_doc, scripts: script_bodies,
+        src_paths: script_src_paths, truncated: truncated
+    )
+
+fn _flat_projection_attrs(node: BeDomNode) -> text:
+    if node.attr_mask == 0u32 and node.attributes.len() == 0:
+        return ""
+    var keys = node.attr_names()
+    keys.sort()
+    var normalized = ""
+    for key in keys:
+        if not key.starts_with("\u0000"):
+            normalized = normalized + " " + key + "=\"" +
+                html_escape_core(node.get_attr(key)) + "\""
+    normalized
+
+pub fn html_tree_builder_flat_projection(
+    html_text: text
+) -> HtmlFlatProjection:
+    html_tree_builder_flat_projection_with_limits(
+        html_text, HTML_MAX_NODES, HTML_MAX_TOKENS, HTML_MAX_ATTRIBUTES
+    )
+
+pub fn html_tree_builder_flat_projection_with_limits(
+    html_text: text, requested_node_limit: i64,
+    requested_token_limit: i32, requested_attr_limit: i32
+) -> HtmlFlatProjection:
+    """Build once canonically, then flatten in authoritative child order."""
+    val built = html_tree_builder_build_with_parse_limits(
+        html_text, requested_node_limit,
+        requested_token_limit, requested_attr_limit
+    )
+    val projection_limit = if requested_node_limit < 4:
+        4
+    elif requested_node_limit > HTML_MAX_NODES:
+        HTML_MAX_NODES
+    else:
+        requested_node_limit
+    var nodes: [HtmlFlatNode] = []
+    var node_stack: [BeDomNode] = [built.doc]
+    var parent_stack: [i32] = [-1]
+    var depth_stack: [i32] = [0]
+    var truncated = built.truncated
+    while node_stack.len() > 0:
+        val stack_idx = node_stack.len() - 1
+        val node = node_stack[stack_idx]
+        val parent = parent_stack[stack_idx]
+        val depth = depth_stack[stack_idx]
+        node_stack.pop()
+        parent_stack.pop()
+        depth_stack.pop()
+        if nodes.len() >= projection_limit:
+            truncated = true
+            node_stack = []
+            parent_stack = []
+            depth_stack = []
+            continue
+        val projected_index = nodes.len() as i32
+        nodes.push(HtmlFlatNode(
+            tag: node.tag_name,
+            text_data: node.data,
+            normalized_attrs: _flat_projection_attrs(node),
+            parent: parent,
+            depth: depth
+        ))
+        var child_i = node.children.len()
+        while child_i > 0:
+            child_i = child_i - 1
+            node_stack.push(node.children[child_i])
+            parent_stack.push(projected_index)
+            depth_stack.push(depth + 1)
+    HtmlFlatProjection(nodes: nodes, truncated: truncated)
+
+# reason: direct pre-order node parent/depth indices and limit/truncation fields for zero-BeDomNode projection
+@allow(primitive_api)
+pub class HtmlDirectNode:
+    """Flat pre-order HTML node retaining parsed attributes without text roundtrip."""
+    tag: text
+    text_data: text
+    attrs: [HtmlAttr]
+    parent: i32
+    depth: i32
+
+# reason: truncation status flag for direct flat HTML projection
+@allow(primitive_api)
+pub class HtmlDirectProjection:
+    """Pre-order flat node arena emitted without intermediate BeDomNode trees."""
+    nodes: [HtmlDirectNode]
+    truncated: bool
+
+# reason: numeric node/token/attribute cap fields for direct HTML tree projection
+@allow(primitive_api)
+pub class HtmlDirectRequest:
+    """Typed parameter bundle for direct flat HTML tree projection."""
+    html_text: text
+    node_limit: i64
+    token_limit: i32
+    attr_limit: i32
+
+fn _merge_direct_attrs(existing: [HtmlAttr], incoming: [HtmlAttr]) -> [HtmlAttr]:
+    if incoming.len() == 0:
+        return existing
+    if existing.len() == 0:
+        return incoming
+    var out = existing
+    var i = 0
+    while i < incoming.len():
+        val inc = incoming[i]
+        var found = false
+        var j = 0
+        while j < out.len():
+            if out[j].name == inc.name:
+                out[j] = inc
+                found = true
+                break
+            j = j + 1
+        if not found:
+            out.push(inc)
+        i = i + 1
+    out
+
+fn _find_direct_attr(attrs: [HtmlAttr], name: text) -> text:
+    var i = 0
+    while i < attrs.len():
+        if attrs[i].name == name:
+            return attrs[i].value
+        i = i + 1
+    ""
+
+class _DirectHtmlArena:
+    tags: [text]
+    texts: [text]
+    attrs: [[HtmlAttr]]
+    first_child: [i32]
+    last_child: [i32]
+    next_sib: [i32]
+    st_idx: [i32]
+    st_tag: [text]
+    st_parent: [i32]
+    st_len: i32
+    open_p_count: i32
+    empty_attrs: [HtmlAttr]
+
+    me alloc_node(tag: text, text_data: text, node_attrs: [HtmlAttr]) -> i32:
+        val id = self.tags.len() as i32
+        self.tags.push(tag)
+        self.texts.push(text_data)
+        self.attrs.push(node_attrs)
+        self.first_child.push(-1)
+        self.last_child.push(-1)
+        self.next_sib.push(-1)
+        id
+
+    me link_child(parent_id: i32, child_id: i32):
+        if parent_id < 0:
+            return
+        val prev_last = self.last_child[parent_id]
+        if prev_last < 0:
+            self.first_child[parent_id] = child_id
+        else:
+            self.next_sib[prev_last] = child_id
+        self.last_child[parent_id] = child_id
+
+    fn top_idx() -> i32:
+        self.st_idx[self.st_len - 1]
+
+    fn top_tag() -> text:
+        self.st_tag[self.st_len - 1]
+
+    fn find_tag(tag: text) -> i32:
+        var i = self.st_len - 1
+        while i >= 0:
+            if self.st_tag[i] == tag:
+                return i
+            i = i - 1
+        -1
+
+    fn find_tag_in_list_item_scope(tag: text) -> i32:
+        var i = self.st_len - 1
+        while i >= 0:
+            val t = self.st_tag[i]
+            if t == tag:
+                return i
+            if _li_scope_barrier(t):
+                return -1
+            i = i - 1
+        -1
+
+    fn in_foreign_content() -> bool:
+        var i = self.st_len - 1
+        while i >= 0:
+            val tag = self.st_tag[i]
+            if (
+                tag == "foreignobject" or tag == "desc" or tag == "mi" or
+                tag == "mo" or tag == "mn" or tag == "ms" or tag == "mtext"
+            ):
+                return false
+            if tag == "annotation-xml":
+                val enc = _find_direct_attr(self.attrs[self.st_idx[i]], "encoding").trim().lower()
+                if enc == "text/html" or enc == "application/xhtml+xml":
+                    return false
+            if tag == "svg" or tag == "math":
+                return true
+            i = i - 1
+        false
+
+    me close_top():
+        if self.st_len <= 1:
+            return
+        val completed_pos = self.st_len - 1
+        val completed_id = self.st_idx[completed_pos]
+        val parent_id = self.st_parent[completed_pos]
+        if self.st_tag[completed_pos] == "p":
+            self.open_p_count = self.open_p_count - 1
+        self.link_child(parent_id, completed_id)
+        self.st_tag[completed_pos] = ""
+        self.st_len = completed_pos
+
+    me close_through(tag: text):
+        var limit = 200
+        while limit > 0 and self.st_len > 1:
+            limit = limit - 1
+            val completed_pos = self.st_len - 1
+            val completed_id = self.st_idx[completed_pos]
+            val parent_id = self.st_parent[completed_pos]
+            val top_t = self.st_tag[completed_pos]
+            if top_t == "p":
+                self.open_p_count = self.open_p_count - 1
+            self.link_child(parent_id, completed_id)
+            self.st_tag[completed_pos] = ""
+            self.st_len = completed_pos
+            if top_t == tag:
+                limit = 0
+
+    me push_open(node_id: i32, tag: text):
+        if self.st_len >= self.st_idx.len():
+            self.close_top()
+        val p_id = if self.st_len > 0: self.st_idx[self.st_len - 1] else: -1
+        self.st_idx[self.st_len] = node_id
+        self.st_tag[self.st_len] = tag
+        self.st_parent[self.st_len] = p_id
+        if tag == "p":
+            self.open_p_count = self.open_p_count + 1
+        self.st_len = self.st_len + 1
+
+    me foster_push_open(node_id: i32, tag: text):
+        if self.st_len >= self.st_idx.len():
+            self.close_top()
+        var table_pos = self.st_len - 1
+        while table_pos >= 0 and self.st_tag[table_pos] != "table":
+            table_pos = table_pos - 1
+        val parent_pos = if table_pos > 0: table_pos - 1 else: self.st_len - 1
+        val p_id = if parent_pos >= 0: self.st_idx[parent_pos] else: -1
+        self.st_idx[self.st_len] = node_id
+        self.st_tag[self.st_len] = tag
+        self.st_parent[self.st_len] = p_id
+        if tag == "p":
+            self.open_p_count = self.open_p_count + 1
+        self.st_len = self.st_len + 1
+
+    me append_child(child_id: i32):
+        if self.st_len == 0:
+            return
+        self.link_child(self.st_idx[self.st_len - 1], child_id)
+
+    me foster_append(child_id: i32):
+        var table_pos = self.st_len - 1
+        while table_pos >= 0 and self.st_tag[table_pos] != "table":
+            table_pos = table_pos - 1
+        val parent_pos = if table_pos > 0: table_pos - 1 else: self.st_len - 1
+        if parent_pos >= 0:
+            self.link_child(self.st_idx[parent_pos], child_id)
+
+pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirectProjection:
+    """Build flat pre-order nodes with parsed attributes in one pass without BeDomNode trees."""
+    val node_limit = if req.node_limit < 4:
+        4
+    elif req.node_limit > HTML_MAX_NODES:
+        HTML_MAX_NODES
+    else:
+        req.node_limit
+    val tokenized = html_tokenizer_tokenize_with_limits(
+        html_tokenizer_new(req.html_text), req.token_limit, req.attr_limit
+    )
+    val tokens = tokenized.tokens
+    val ntok = tokens.len()
+    val empty_attrs: [HtmlAttr] = []
+    var arena = _DirectHtmlArena(
+        tags: [], texts: [], attrs: [],
+        first_child: [], last_child: [], next_sib: [],
+        st_idx: [-1; HTML_MAX_TREE_DEPTH],
+        st_tag: [""; HTML_MAX_TREE_DEPTH],
+        st_parent: [-1; HTML_MAX_TREE_DEPTH],
+        st_len: 0, open_p_count: 0, empty_attrs: empty_attrs
+    )
+    val doc_id = arena.alloc_node("#document", "", empty_attrs)
+    val html_id = arena.alloc_node("html", "", empty_attrs)
+    val head_id = arena.alloc_node("head", "", empty_attrs)
+    val body_id = arena.alloc_node("body", "", empty_attrs)
+    var next_node_id: i64 = 5
+    arena.push_open(doc_id, "#document")
+    arena.push_open(html_id, "html")
+    arena.push_open(head_id, "head")
+
+    var in_body = false
+    var in_script = false
+    var script_content = ""
+    var skipped_raw_text_tag = ""
+    var in_style = false
+    var style_content = ""
+    var truncated = tokenized.truncated
+
+    var ti = 0
+    while ti < ntok:
+        val tok = tokens[ti]
+        if (next_node_id > node_limit and _token_would_create_node(
+            tok, in_body, in_script, skipped_raw_text_tag
+        )):
+            truncated = true
+            ti = ntok
+            continue
+        ti = ti + 1
+        if tok.token_kind == HtmlTokenKind.Eof:
+            ti = ntok
+        elif tok.token_kind == HtmlTokenKind.Doctype or tok.token_kind == HtmlTokenKind.Comment:
+            pass_dn
+        elif tok.token_kind == HtmlTokenKind.StartTag:
+            val t = tok.tag_name
+            if t == "html":
+                if arena.find_tag("html") >= 0:
+                    arena.attrs[html_id] = _merge_direct_attrs(arena.attrs[html_id], tok.attrs)
+            elif t == "head":
+                if arena.find_tag("head") >= 0:
+                    arena.attrs[head_id] = _merge_direct_attrs(arena.attrs[head_id], tok.attrs)
+            elif t == "body":
+                if not in_body:
+                    arena.close_top()
+                    arena.attrs[body_id] = tok.attrs
+                    arena.push_open(body_id, "body")
+                    in_body = true
+                elif arena.find_tag("body") >= 0:
+                    arena.attrs[body_id] = _merge_direct_attrs(arena.attrs[body_id], tok.attrs)
+            elif t == "title":
+                next_node_id = next_node_id + 1
+                val tid = arena.alloc_node(t, "", tok.attrs)
+                arena.push_open(tid, t)
+            elif t == "meta" or t == "link" or t == "base":
+                next_node_id = next_node_id + 1
+                val hid = arena.alloc_node(t, "", tok.attrs)
+                arena.append_child(hid)
+            elif t == "script":
+                if not in_body:
+                    arena.close_top()
+                    arena.push_open(body_id, "body")
+                    in_body = true
+                in_script = true
+                script_content = ""
+                next_node_id = next_node_id + 1
+                val sid = arena.alloc_node("script", "", tok.attrs)
+                arena.push_open(sid, "script")
+            elif t == "style":
+                next_node_id = next_node_id + 1
+                val stid = arena.alloc_node(t, "", tok.attrs)
+                arena.push_open(stid, t)
+                in_style = true
+                style_content = ""
+            elif t == "noscript":
+                skipped_raw_text_tag = t
+            else:
+                if not in_body:
+                    arena.close_top()
+                    arena.push_open(body_id, "body")
+                    in_body = true
+                if arena.open_p_count > 0 and _closes_p_elem(t) and arena.find_tag("p") >= 0:
+                    arena.close_through("p")
+                if t == "li" and arena.find_tag_in_list_item_scope("li") >= 0:
+                    arena.close_through("li")
+                if t == "dt" or t == "dd":
+                    val open_dt = arena.find_tag_in_list_item_scope("dt")
+                    val open_dd = arena.find_tag_in_list_item_scope("dd")
+                    if open_dt > open_dd:
+                        arena.close_through("dt")
+                    elif open_dd >= 0:
+                        arena.close_through("dd")
+                if (t == "tr" or t == "td" or t == "th") and arena.top_tag() == "table":
+                    next_node_id = next_node_id + 1
+                    val tb_id = arena.alloc_node("tbody", "", empty_attrs)
+                    arena.push_open(tb_id, "tbody")
+                val top_tag = arena.top_tag()
+                val in_table_ctx = _is_table_context(top_tag)
+                val is_table_content = _is_table_content(t)
+                val foreign_self_closing = if tok.self_closing and not _is_void(t):
+                    (t == "svg" or t == "math" or arena.in_foreign_content())
+                else:
+                    false
+                if _is_void(t) or foreign_self_closing:
+                    next_node_id = next_node_id + 1
+                    val vid = arena.alloc_node(t, "", tok.attrs)
+                    if in_table_ctx and not is_table_content:
+                        arena.foster_append(vid)
+                    else:
+                        arena.append_child(vid)
+                elif in_table_ctx and not is_table_content:
+                    next_node_id = next_node_id + 1
+                    val fpid = arena.alloc_node(t, "", tok.attrs)
+                    arena.foster_push_open(fpid, t)
+                else:
+                    next_node_id = next_node_id + 1
+                    val eid = arena.alloc_node(t, "", tok.attrs)
+                    arena.push_open(eid, t)
+        elif tok.token_kind == HtmlTokenKind.EndTag:
+            val et = tok.tag_name
+            if et == "script" and in_script:
+                in_script = false
+                next_node_id = next_node_id + 1
+                val stn = arena.alloc_node("#text", script_content, empty_attrs)
+                arena.append_child(stn)
+                if arena.find_tag("script") >= 0:
+                    arena.close_top()
+                script_content = ""
+            elif et == "style" and in_style:
+                next_node_id = next_node_id + 1
+                val sty_tn = arena.alloc_node("#text", style_content, empty_attrs)
+                arena.append_child(sty_tn)
+                if arena.find_tag("style") >= 0:
+                    arena.close_top()
+                in_style = false
+                style_content = ""
+            elif et == skipped_raw_text_tag:
+                skipped_raw_text_tag = ""
+            elif et == "html" or et == "body" or et == "head":
+                pass_dn
+            elif et == arena.top_tag():
+                arena.close_top()
+            elif arena.find_tag(et) >= 0:
+                arena.close_through(et)
+        elif tok.token_kind == HtmlTokenKind.Character:
+            val data = tok.data
+            if in_script:
+                script_content = script_content + data
+            elif in_style:
+                style_content = style_content + data
+            elif skipped_raw_text_tag != "":
+                pass_dn
+            elif arena.top_tag() == "title":
+                next_node_id = next_node_id + 1
+                val ttn = arena.alloc_node("#text", data, empty_attrs)
+                arena.append_child(ttn)
+            elif not in_body:
+                if data.trim().len() > 0:
+                    arena.close_top()
+                    arena.push_open(body_id, "body")
+                    in_body = true
+                    next_node_id = next_node_id + 1
+                    val tn = arena.alloc_node("#text", data, empty_attrs)
+                    arena.append_child(tn)
+            else:
+                next_node_id = next_node_id + 1
+                val tn2 = arena.alloc_node("#text", data, empty_attrs)
+                if _is_table_context(arena.top_tag()) and data.trim().len() > 0:
+                    arena.foster_append(tn2)
+                else:
+                    arena.append_child(tn2)
+
+    if not in_body:
+        arena.close_top()
+        arena.push_open(body_id, "body")
+    while arena.st_len > 1:
+        arena.close_top()
+
+    val projection_limit = if req.node_limit < 4:
+        4
+    elif req.node_limit > HTML_MAX_NODES:
+        HTML_MAX_NODES
+    else:
+        req.node_limit
+    var out_nodes: [HtmlDirectNode] = []
+    var dfs_idx: [i32] = [doc_id]
+    var dfs_parent: [i32] = [-1]
+    var dfs_depth: [i32] = [0]
+    var sibs: [i32] = []
+    while dfs_idx.len() > 0:
+        val top = dfs_idx.len() - 1
+        val u = dfs_idx[top]
+        val par = dfs_parent[top]
+        val dep = dfs_depth[top]
+        dfs_idx.pop()
+        dfs_parent.pop()
+        dfs_depth.pop()
+        if out_nodes.len() >= projection_limit:
+            truncated = true
+            dfs_idx = []
+            continue
+        val p_idx = out_nodes.len() as i32
+        out_nodes.push(HtmlDirectNode(
+            tag: arena.tags[u],
+            text_data: arena.texts[u],
+            attrs: arena.attrs[u],
+            parent: par,
+            depth: dep
+        ))
+        val fc = arena.first_child[u]
+        if fc >= 0:
+            val nc_dep = dep + 1
+            if arena.next_sib[fc] < 0:
+                dfs_idx.push(fc)
+                dfs_parent.push(p_idx)
+                dfs_depth.push(nc_dep)
+            else:
+                sibs = []
+                var c = fc
+                while c >= 0:
+                    sibs.push(c)
+                    c = arena.next_sib[c]
+                var si = sibs.len() - 1
+                while si >= 0:
+                    dfs_idx.push(sibs[si])
+                    dfs_parent.push(p_idx)
+                    dfs_depth.push(nc_dep)
+                    si = si - 1
+    HtmlDirectProjection(nodes: out_nodes, truncated: truncated)

@@ -1,0 +1,410 @@
+# ITF CLI — Confluence REST adapter (curl transport, v1 content API)
+#
+# One resource shape for both deployments — the v1 content API:
+#   Cloud        {url}/rest/api/content...   (url = https://x.atlassian.net/wiki)
+#   Data Center  {url}/rest/api/content...   (url = https://host[:port][/confluence])
+# Data Center has no v2 `/pages` API, so the previous v2 paths 404'd there.
+# Auth comes from app.devhub.auth.confluence_auth_header: Basic
+# base64(user:token) by default (Cloud), `Bearer <PAT>` with
+# `confluence.auth: bearer` (Data Center). A configured token is used
+# directly — this adapter never starts a login.
+#
+# Transport: `curl` via process_run, like adapter_jira_curl. The previous
+# std.nogc_sync_mut.http_client transport overflowed the stack on the first
+# call: the root shim's `add_header` (src/lib/nogc_sync_mut/http_client.spl)
+# resolves its `request_add_header` alias back onto itself and recurses
+# forever — and even without that, http_client has no transport (it only
+# builds request tuples), so no request was ever sent.
+
+use std.sosix.host_facade.{sosix_process_run}
+use std.common.json.value.{JsonValue, json_value_parse_opt, json_value_type, json_value_has, json_value_field, json_value_len, json_value_at, json_value_serialize, json_value_text_or}
+use app.devhub.config.{ItfConfig}
+use app.devhub.auth.{confluence_auth_header, confluence_api_base}
+use app.devhub.request_headers.{configured_target_headers}
+use app.devhub.redaction.{redact_devhub_diagnostic}
+use app.devhub.atlassian_site.{atlassian_strip_slash}
+use std.common.text_advanced.{escape_json}
+
+
+# ============================================================================
+# Data Structures
+# ============================================================================
+
+class PageRef:
+    id: text
+    title: text
+    space_id: text
+    version: i64
+    status: text
+    url: text
+
+class PageContent:
+    ref: PageRef
+    body_storage: text
+
+val CONFLUENCE_MAX_PAGES: i64 = 100
+
+class PageListItem:
+    id: text
+    title: text
+    space_id: text
+    status: text
+    last_modified: text
+
+class ConfluenceSearchResult:
+    items: [PageListItem]
+    total: i64
+    has_more: bool
+    next_cursor: text
+
+
+# ============================================================================
+# URL + argv builders (pure, exposed for unit tests)
+# ============================================================================
+
+fn confluence_content_root(config: ItfConfig) -> text:
+    """`{url}/rest/api/content` for both Cloud (url carries /wiki) and Data
+    Center (url carries any context path). A gateway is the complete API
+    prefix and gets `/content` appended. "" when no URL is configured."""
+    if config.confluence_gateway_url != nil and config.confluence_gateway_url != "":
+        return "{confluence_api_base(config)}/content"
+    val base = atlassian_strip_slash(config.confluence_url)
+    if base == "":
+        return ""
+    "{base}/rest/api/content"
+
+
+fn _confluence_curl_argv(auth: text, method: text, url: text, payload: text, query: [text]) -> [text]:
+    """curl argv; `-w "\n%{http_code}"` puts the status on the last line.
+    `query` entries are `name=value` pairs sent URL-encoded with -G."""
+    var argv: [text] = ["-s", "-S", "-X", method, "-H", "Accept: application/json"]
+    if auth != "":
+        argv = argv + ["-H", "Authorization: {auth}"]
+    if payload != "":
+        argv = argv + ["-H", "Content-Type: application/json", "-d", payload]
+    if query.len() > 0:
+        argv = argv + ["-G"]
+        for q in query:
+            argv = argv + ["--data-urlencode", q]
+    argv + ["-g", "-w", "\n%\{http_code\}", url]
+
+
+fn _confluence_configured_argv(auth: text, method: text, url: text, payload: text, query: [text], headers: [text]) -> [text]:
+    """Attach each validated header as its own argv pair, retaining duplicates."""
+    var argv = _confluence_curl_argv(auth, method, url, payload, query)
+    for header in headers:
+        argv = argv + ["-H", header]
+    argv
+
+
+fn _confluence_split_response(stdout: text) -> (text, i64):
+    """Split curl stdout into (body, http_code); code 0 when unparseable."""
+    if stdout == "":
+        return ("", 0)
+    var idx = stdout.len() - 1
+    var found = -1
+    while idx >= 0:
+        if stdout[idx] == "\n":
+            found = idx
+            break
+        idx = idx - 1
+    val tail = if found < 0: stdout.trim() else: stdout[found + 1:stdout.len()].trim()
+    val body = if found < 0: "" else: stdout[0:found]
+    if tail.len() != 3:
+        return (stdout, 0)
+    var code: i64 = 0
+    for ch in tail:
+        if ch < "0" or ch > "9":
+            return (stdout, 0)
+        code = code * 10 + (ch.to_i64() - "0".to_i64())
+    (body, code)
+
+
+fn _confluence_request(config: ItfConfig, method: text, path: text, payload: text, query: [text]) -> (i64, text):
+    """Authenticated request; returns (http_status, body_or_error). Status 0
+    means transport failure (no URL, curl missing, connection refused)."""
+    val root = confluence_content_root(config)
+    if root == "":
+        return (0, "confluence.url not configured")
+    var headers: [text] = []
+    if config.confluence_gateway_url != nil and config.confluence_gateway_url != "":
+        match configured_target_headers(config, "confluence"):
+            Err(message):
+                return (0, message)
+            Ok(configured):
+                headers = configured
+    val url = if path.starts_with("http://") or path.starts_with("https://"): path else: "{root}{path}"
+    val argv = _confluence_configured_argv(confluence_auth_header(config), method, url, payload, query, headers)
+    val (stdout, stderr, exit_code) = sosix_process_run("curl", argv)
+    confluence_response_result(stdout, stderr, exit_code)
+
+
+fn confluence_response_result(stdout: text, stderr: text, exit_code: i64) -> (i64, text):
+    """Interpret one transport result. Failed responses are diagnostics and
+    must be redacted; successful page content stays byte-for-byte intact.
+    No automatic retries: write operations must never be replayed here."""
+    val (body, status) = _confluence_split_response(stdout)
+    if exit_code != 0 or status == 0:
+        val detail = if stderr.trim() != "": stderr.trim() else: "curl exit {exit_code}"
+        return (0, redact_devhub_diagnostic("transport error: {detail}"))
+    if not _ok(status):
+        return (status, redact_devhub_diagnostic(body))
+    (status, body)
+
+
+# ============================================================================
+# Page parsing helpers
+# ============================================================================
+
+fn _parse_page_ref(json_obj: JsonValue) -> PageRef:
+    """Parse a v1 content JSON object into PageRef."""
+    val id = _json_str(json_obj, "id")
+    val title = _json_str(json_obj, "title")
+    val status = _json_str(json_obj, "status")
+
+    var space_key = ""
+    val space_obj = json_value_field(json_obj, "space")
+    if json_value_has(json_obj, "space"):
+        space_key = _json_str(space_obj, "key")
+
+    var version = 0
+    val version_obj = json_value_field(json_obj, "version")
+    if json_value_has(json_obj, "version"):
+        version = _json_int(version_obj, "number")
+
+    # _links.base + _links.webui gives the absolute page URL.
+    var url = ""
+    val links = json_value_field(json_obj, "_links")
+    if json_value_has(json_obj, "_links"):
+        val webui = _json_str(links, "webui")
+        if webui != "":
+            url = _json_str(links, "base") + webui
+
+    PageRef(id: id, title: title, space_id: space_key, version: version, status: status, url: url)
+
+
+fn _parse_page_list_item(json_obj: JsonValue) -> PageListItem:
+    """Parse a v1 content JSON into PageListItem (lightweight)."""
+    val ref = _parse_page_ref(json_obj)
+    var modified = ""
+    val version_obj = json_value_field(json_obj, "version")
+    if json_value_has(json_obj, "version"):
+        modified = _json_str(version_obj, "when")
+    PageListItem(id: ref.id, title: ref.title, space_id: ref.space_id, status: ref.status, last_modified: modified)
+
+
+fn _parse_results(body: text) -> (bool, [PageListItem], text):
+    """Parse a `{results: [...]}` listing response."""
+    val parsed_opt = json_value_parse_opt(body)
+    if parsed_opt.is_none():
+        return (false, [], "invalid JSON response")
+    val parsed = parsed_opt.unwrap()
+    val results_arr = json_value_field(parsed, "results")
+    if json_value_type(results_arr) != "array":
+        return (false, [], "invalid Confluence response: results must be an array")
+    var items: [PageListItem] = []
+    val arr_len = json_value_len(results_arr)
+    var i = 0
+    while i < arr_len:
+        items = items + [_parse_page_list_item(json_value_at(results_arr, i))]
+        i = i + 1
+    (true, items, body)
+
+
+fn _json_str(obj: JsonValue, key: text) -> text:
+    """Safely extract a string field from JSON object."""
+    if not json_value_has(obj, key):
+        return ""
+    val value = json_value_field(obj, key)
+    val vtype = json_value_type(value)
+    if vtype == "string":
+        return json_value_text_or(value, "")
+    json_value_serialize(value)
+
+
+fn _json_int(obj: JsonValue, key: text) -> i64:
+    """Safely extract an integer field from JSON object."""
+    if not json_value_has(obj, key):
+        return 0
+    val s = json_value_serialize(json_value_field(obj, key))
+    var result = 0
+    for ch in s:
+        if ch >= "0" and ch <= "9":
+            result = result * 10 + (ch.to_i64() - "0".to_i64())
+    result
+
+
+fn _empty_ref() -> PageRef:
+    PageRef(id: "", title: "", space_id: "", version: 0, status: "", url: "")
+
+
+fn _ok(status: i64) -> bool:
+    status >= 200 and status < 300
+
+
+# ============================================================================
+# Public API
+# ============================================================================
+
+fn confluence_next_url(config: ItfConfig, next: text) -> (text, text):
+    """Resolve a `_links.next` value to (url, error). The credentialed request may
+    only go to this client's own REST content root, whatever the response says:
+    `_links.base` is server-supplied too, so it is never used. Relative links are
+    rooted at /rest/api/content; absolute ones must already be under the root."""
+    val root = confluence_content_root(config)
+    val outside = "Confluence pagination link is outside the configured endpoint"
+    if next.contains("\\") or next.contains("\r") or next.contains("\n") or next.contains("\t") or next.contains("#") or next.contains(".."):
+        return ("", outside)
+    val relative_root = "/rest/api/content"
+    if next.starts_with(relative_root):
+        val rest = next[relative_root.len():]
+        if rest.starts_with("/") or rest.starts_with("?"):
+            return (root + rest, "")
+        return ("", outside)
+    if next.starts_with(root + "/") or next.starts_with(root + "?"):
+        return (next, "")
+    ("", outside)
+
+
+fn _confluence_collect(config: ItfConfig, first_body: text, limit: i64) -> (bool, [PageListItem], text):
+    """Follow `_links.next` from a first page until absent or `limit` items, failing
+    loudly on a foreign link, a repeated link, or the page cap."""
+    val (first_ok, first_items, first_raw) = _parse_results(first_body)
+    if not first_ok:
+        return (false, [], first_raw)
+    var items = first_items
+    var body = first_body
+    var raw_rows: [text] = []
+    var visited: [text] = []
+    var pages = 1
+    while true:
+        val parsed = json_value_parse_opt(body).unwrap()
+        val rows = json_value_field(parsed, "results")
+        var i = 0
+        while i < json_value_len(rows):
+            raw_rows = raw_rows + [json_value_serialize(json_value_at(rows, i))]
+            i = i + 1
+        val links = json_value_field(parsed, "_links")
+        val next = if json_value_has(parsed, "_links"): _json_str(links, "next") else: ""
+        if next == "" or items.len() >= limit:
+            break
+        if pages >= CONFLUENCE_MAX_PAGES:
+            return (false, items, "confluence: stopped after {CONFLUENCE_MAX_PAGES} pages with results remaining; lower --limit")
+        val (url, refused) = confluence_next_url(config, next)
+        if refused != "":
+            return (false, items, refused)
+        if visited.contains(url):
+            return (false, items, "Confluence pagination link repeated; refusing to loop")
+        visited = visited + [url]
+        val (status, page_body) = _confluence_request(config, "GET", url, "", [])
+        if not _ok(status):
+            return (false, items, page_body)
+        val (page_ok, page_items, page_raw) = _parse_results(page_body)
+        if not page_ok:
+            return (false, items, page_raw)
+        items = items + page_items
+        body = page_body
+        pages = pages + 1
+    if items.len() > limit:
+        items = items[:limit]
+    if raw_rows.len() > limit:
+        raw_rows = raw_rows[:limit]
+    if pages == 1:
+        return (true, items, first_body)
+    (true, items, "\{\"results\": [" + raw_rows.join(", ") + "]\}")
+
+
+fn confluence_list_pages(config: ItfConfig, space_key: text, limit: i64) -> (bool, [PageListItem], text):
+    """List pages in a space. Returns: (success, items, raw_json_for_--json_mode)"""
+    var query = ["type=page", "limit={limit}", "expand=version,space"]
+    if space_key != "":
+        query = query + ["spaceKey={space_key}"]
+    val (status, body) = _confluence_request(config, "GET", "", "", query)
+    if not _ok(status):
+        return (false, [], body)
+    _confluence_collect(config, body, limit)
+
+
+fn confluence_get_page(config: ItfConfig, page_id: text) -> (bool, PageContent, text):
+    """Get a single page with storage body. Returns: (success, page_content, raw_json)"""
+    val (status, body) = _confluence_request(config, "GET", "/{page_id}", "", ["expand=body.storage,version,space"])
+    val empty = PageContent(ref: _empty_ref(), body_storage: "")
+    if not _ok(status):
+        return (false, empty, body)
+
+    val parsed_opt = json_value_parse_opt(body)
+    if parsed_opt.is_none():
+        return (false, empty, "invalid JSON response")
+    val parsed = parsed_opt.unwrap()
+
+    var storage_body = ""
+    val body_obj = json_value_field(parsed, "body")
+    if json_value_has(parsed, "body"):
+        val storage_obj = json_value_field(body_obj, "storage")
+        if json_value_has(body_obj, "storage"):
+            storage_body = _json_str(storage_obj, "value")
+
+    (true, PageContent(ref: _parse_page_ref(parsed), body_storage: storage_body), body)
+
+
+fn confluence_create_page(config: ItfConfig, space_key: text, title: text, body_storage: text, parent_id: text) -> (bool, PageRef, text):
+    """Create a new page. Returns: (success, page_ref, raw_json)"""
+    var payload = "\{\"type\": \"page\", \"title\": \"{escape_json(title)}\", \"space\": \{\"key\": \"{escape_json(space_key)}\"\}, \"body\": \{\"storage\": \{\"value\": \"{escape_json(body_storage)}\", \"representation\": \"storage\"\}\}"
+    if parent_id != "":
+        payload = payload + ", \"ancestors\": [\{\"id\": \"{escape_json(parent_id)}\"\}]"
+    payload = payload + "\}"
+
+    val (status, resp_body) = _confluence_request(config, "POST", "", payload, [])
+    if not _ok(status):
+        return (false, _empty_ref(), resp_body)
+    val parsed_opt = json_value_parse_opt(resp_body)
+    if parsed_opt.is_none():
+        return (false, _empty_ref(), "invalid JSON response")
+    val parsed = parsed_opt.unwrap()
+    (true, _parse_page_ref(parsed), resp_body)
+
+
+fn confluence_update_page(config: ItfConfig, page_id: text, title: text, body_storage: text, version: i64, message: text) -> (bool, PageRef, text):
+    """Update a page. Requires current version number. Returns: (success, updated_ref, raw_json)"""
+    val new_version = version + 1
+    var payload = "\{\"id\": \"{escape_json(page_id)}\", \"type\": \"page\", \"title\": \"{escape_json(title)}\", \"body\": \{\"storage\": \{\"value\": \"{escape_json(body_storage)}\", \"representation\": \"storage\"\}\}, \"version\": \{\"number\": {new_version}"
+    if message != "":
+        payload = payload + ", \"message\": \"{escape_json(message)}\""
+    payload = payload + "\}\}"
+
+    val (status, resp_body) = _confluence_request(config, "PUT", "/{page_id}", payload, [])
+    if not _ok(status):
+        return (false, _empty_ref(), resp_body)
+    val parsed_opt = json_value_parse_opt(resp_body)
+    if parsed_opt.is_none():
+        return (false, _empty_ref(), "invalid JSON response")
+    val parsed = parsed_opt.unwrap()
+    (true, _parse_page_ref(parsed), resp_body)
+
+
+fn confluence_delete_page(config: ItfConfig, page_id: text) -> (bool, text):
+    """Delete a page. Returns: (success, error_message)"""
+    val (status, body) = _confluence_request(config, "DELETE", "/{page_id}", "", [])
+    if _ok(status):
+        (true, "")
+    else:
+        (false, body)
+
+
+fn confluence_search_cql(query: text, space_key: text) -> text:
+    """CQL for a title search, optionally scoped to a space."""
+    val q = query.replace("\\", "\\\\").replace("\"", "\\\"")
+    var cql = "type=page and title~\"{q}\""
+    if space_key != "":
+        val space = space_key.replace("\\", "\\\\").replace("\"", "\\\"")
+        cql = cql + " and space=\"{space}\""
+    cql
+
+
+fn confluence_search_pages(config: ItfConfig, query: text, space_key: text, limit: i64) -> (bool, [PageListItem], text):
+    """Search pages by title via CQL. Returns: (success, items, raw_json)"""
+    val params = ["cql={confluence_search_cql(query, space_key)}", "limit={limit}", "expand=version,space"]
+    val (status, body) = _confluence_request(config, "GET", "/search", "", params)
+    if not _ok(status):
+        return (false, [], body)
+    _confluence_collect(config, body, limit)

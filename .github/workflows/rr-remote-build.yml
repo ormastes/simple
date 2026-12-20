@@ -1,0 +1,185 @@
+name: RR Remote Build
+# Remote leg of the round-robin CI (scripts/ci/rr/rr.shs, config/ci/round_robin.sdn).
+# The Linux scheduler dispatches one run per (commit, target, platform) that needs a
+# native runner: Windows MSVC (clang-cl, pinned LLVM 23.1.1 as windows-build.yml) and
+# macOS (arm64 / x86_64). The run builds or tests that ONE target via `rr.shs run-one`
+# and uploads `rr-<key>` with status, log and artifact; the scheduler downloads it
+# into the same per-commit ledger used for broken-range reporting.
+# Not triggered by push/PR: only by the round-robin scheduler (or by hand).
+run-name: rr ${{ inputs.key }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: build or test
+        required: true
+        type: choice
+        options: [build, test]
+      sha:
+        description: commit to build
+        required: true
+        type: string
+      target:
+        description: target name in config/ci/round_robin.sdn
+        required: true
+        type: string
+      platform:
+        description: target triple
+        required: true
+        type: string
+      key:
+        description: content key computed by the scheduler
+        required: true
+        type: string
+      gh_runner:
+        description: runner label
+        required: true
+        type: choice
+        options: [windows-latest, macos-15, macos-15-intel, ubuntu-latest]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rr-${{ inputs.key }}
+  cancel-in-progress: false
+
+env:
+  LLVM_VERSION: 23.1.1
+  LLVM_ARCHIVE_SHA256: c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+  LLVM_ROOT: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+
+jobs:
+  rr:
+    runs-on: ${{ inputs.gh_runner }}
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      RR_SHA: ${{ inputs.sha }}
+      RR_TARGET: ${{ inputs.target }}
+      RR_PLATFORM: ${{ inputs.platform }}
+      RR_KEY: ${{ inputs.key }}
+    steps:
+      - name: Validate inputs
+        run: |
+          printf '%s' "$RR_SHA" | grep -Eqx '[0-9a-f]{40}' || { echo "bad sha"; exit 2; }
+          printf '%s' "$RR_KEY" | grep -Eqx '[0-9a-f]{24}' || { echo "bad key"; exit 2; }
+          printf '%s%s' "$RR_TARGET" "$RR_PLATFORM" | grep -Eqx '[A-Za-z0-9_.@-]+' || { echo "bad target/platform"; exit 2; }
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 1
+
+      - name: Cache LLVM 23.1.1
+        if: runner.os == 'Windows'
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LLVM_ROOT }}
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VERSION }}-${{ env.LLVM_ARCHIVE_SHA256 }}
+
+      - name: Install LLVM 23.1.1
+        if: runner.os == 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archiveName = 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $env:LLVM_ARCHIVE_SHA256) {
+            throw "LLVM archive SHA-256 mismatch: $actualHash"
+          }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "failed to decompress LLVM archive: exit $LASTEXITCODE"
+          }
+          $tar = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar'
+          & 7z x $tar "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "failed to extract LLVM archive: exit $LASTEXITCODE"
+          }
+          $sourceRoot = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $env:LLVM_ROOT) | Out-Null
+          Move-Item -LiteralPath $sourceRoot -Destination $env:LLVM_ROOT
+
+      - name: Verify LLVM 23.1.1 authority
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checks = @(
+            @{ Tool = 'clang.exe'; Pattern = 'clang version 23\.1\.1(?:\s|$)' },
+            @{ Tool = 'clang-cl.exe'; Pattern = 'clang version 23\.1\.1(?:\s|$)' },
+            @{ Tool = 'llvm-ar.exe'; Pattern = 'LLVM version 23\.1\.1(?:\s|$)' },
+            @{ Tool = 'lld-link.exe'; Pattern = 'LLD 23\.1\.1(?:\s|$)' }
+          )
+          foreach ($check in $checks) {
+            $tool = Join-Path $env:LLVM_ROOT "bin\$($check.Tool)"
+            if (!(Test-Path -LiteralPath $tool -PathType Leaf)) {
+              throw "missing LLVM 23.1.1 tool: $tool"
+            }
+            $versionLines = @(& $tool --version 2>&1)
+            if ($LASTEXITCODE -ne 0) {
+              throw "$($check.Tool) --version failed: exit $LASTEXITCODE"
+            }
+            $version = $versionLines -join "`n"
+            if ($version -notmatch $check.Pattern) {
+              $summary = ($versionLines | Select-Object -First 3) -join ' | '
+              throw "$($check.Tool) is not LLVM 23.1.1: $summary"
+            }
+            $toolHash = (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash.ToLowerInvariant()
+            $summary = ($versionLines | Select-Object -First 3) -join ' | '
+            Write-Host "LLVM_TOOL_ATTESTATION tool=$($check.Tool) sha256=$toolHash version=$summary"
+          }
+          (Join-Path $env:LLVM_ROOT 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$env:LLVM_ROOT\bin\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Restore round-robin artifact store
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/rr-state
+          key: rr-${{ inputs.platform }}-${{ inputs.key }}
+          restore-keys: rr-${{ inputs.platform }}-
+
+      - name: Run target
+        id: run
+        env:
+          RR_STATE: ${{ runner.temp }}/rr-state
+          RR_OUT: ${{ runner.temp }}/rr-out
+          RR_PRUNE_STORE: '1'
+        run: |
+          # Prereqs (clang, lld, mold where applicable; never GCC) as on a dev host.
+          if [ "$RUNNER_OS" != Windows ]; then sh scripts/setup/bootstrap-prereqs.shs install || true; fi
+          rc=0
+          sh scripts/ci/rr/rr.shs run-one --target "$RR_TARGET" --platform "$RR_PLATFORM" \
+            --sha "$RR_SHA" --key "$RR_KEY" --out "$RR_OUT" || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: Save round-robin artifact store
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/rr-state
+          key: rr-${{ inputs.platform }}-${{ inputs.key }}
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: rr-${{ inputs.key }}
+          path: ${{ runner.temp }}/rr-out
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Fail when the target failed
+        if: steps.run.outputs.rc != '0'
+        run: exit 1

@@ -1,0 +1,56 @@
+# Regression spec for doc/08_tracking/bug/len_bounded_byte_scanners_non_ascii_2026_11_14.md
+# Batch 9 (release/1.0.0): std.common scanners bounded by char len() but cut
+# with byte substring() / byte_at(). Inputs carry 2-byte é/ö and 3-byte →
+# so char len() < byte_len() and a char-bounded byte scan drops the tail.
+#
+# Uses the built-in describe/it/expect (no `use std.spec.*`) so it runs on the
+# tracked seed.
+
+use std.common.jwt.jwks.{parse_jwks_json}
+use std.common.term.emulator.{term_new, term_feed, term_render_text}
+use std.common.format_utils.{wrap_text_hard}
+use std.common.rt_hal.migration.bootstrap_shs_contract_v1.{is_forbidden_post_phase1_command_v1}
+use std.common.rt_hal.migration.owner_policy_v1.{parse_runtime_owner_policy_sdn_v1}
+use std.common.cache_path_policy_v1.{cache_path_policy_v1}
+
+describe "non-ASCII UTF-8 safety in std.common scanners":
+    it "JWKS parsing reaches a key that follows non-ASCII text":
+        val json = "{\"note\": \"h\u{e9}llo\u{2192}w\u{f6}rld h\u{e9}llo\u{2192}w\u{f6}rld\", \"keys\": [{\"kid\": \"k1\", \"kty\": \"EC\"}]}"
+        val keys = parse_jwks_json(json)
+        expect(keys.is_ok()).to_equal(true)
+        expect(keys.unwrap().len()).to_equal(1)
+        expect(keys.unwrap()[0].kid).to_equal("k1")
+
+    it "terminal render keeps every character of a non-ASCII row":
+        val screen = term_feed(term_new(20, 1), "h\u{e9}llo\u{2192}w\u{f6}rld")
+        expect(term_render_text(screen)).to_equal("h\u{e9}llo\u{2192}w\u{f6}rld")
+
+    it "hard wrap cuts whole characters and keeps the tail":
+        val lines = wrap_text_hard("h\u{e9}llo\u{2192}w\u{f6}rld", 4)
+        expect(lines.len()).to_equal(3)
+        expect(lines[0]).to_equal("h\u{e9}ll")
+        expect(lines[1]).to_equal("o\u{2192}w\u{f6}")
+        expect(lines[2]).to_equal("rld")
+
+    it "post-phase1 command check sees the executable after a non-ASCII directory":
+        expect(is_forbidden_post_phase1_command_v1("/opt/w\u{f6}rk/bash -c true")).to_equal(true)
+        expect(is_forbidden_post_phase1_command_v1("/opt/w\u{f6}rk/simple run x")).to_equal(false)
+
+    it "owner-policy rows keep a whole non-ASCII quoted family id":
+        val sdn = "schema: \"simple-runtime-owner-policy/v1\"\nabi_gen: \"v1-legacy-rt\"\ndefault_owner: \"c\"\nfamilies |id, owner, abi, archive, receipt, ceded, group|\n    \"f\u{e4}mily\u{2192}x\", \"c\", \"v1-legacy-rt\", \"a\", \"r\", \"\", \"g\"\n"
+        val policy = parse_runtime_owner_policy_sdn_v1(sdn)
+        expect(policy.is_ok()).to_equal(true)
+        expect(policy.unwrap().families[0].family_id).to_equal("f\u{e4}mily\u{2192}x")
+
+# Pins for the remaining sites normalised to byte_len() in the same batch.
+# Their outcome on these inputs was already correct before the change (the
+# first non-ASCII byte lies inside the old char-count bound), so they pass
+# on both sides; they keep the byte-unit contract from regressing.
+describe "non-ASCII pins for byte-normalised std.common validators":
+    it "cache path policy accepts non-ASCII segments unchanged":
+        val r = cache_path_policy_v1("cach\u{e9}/d\u{e4}t\u{e4}")
+        expect(r.accepted).to_equal(true)
+        expect(r.logical_relative).to_equal("cach\u{e9}/d\u{e4}t\u{e4}")
+
+    it "cache path policy still rejects a drive prefix after the change":
+        expect(cache_path_policy_v1("c:/\u{e9}").accepted).to_equal(false)

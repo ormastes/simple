@@ -1,0 +1,203 @@
+# Package Generation Lifecycle: Idempotent Entrypoint Linking, Rollback & Uninstall
+#
+# - link_active_generation_entrypoints: idempotently links user commands to active generation
+# - rollback_package_generation: restores a prior intact generation only if policy permits
+# - uninstall_package_generation: removes owned entrypoints & unreferenced generations while
+#   preserving shared dependencies owned by other active products and user data.
+
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.path_pure.{path_basename}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{
+    file_exists, file_delete, file_read_regular_no_follow_bounded_bytes,
+    directory_fsync
+}
+use std.nogc_sync_mut.spk.file_io.{spk_chmod_executable}
+use std.nogc_sync_mut.sffi.file_bytes.{file_atomic_write_bytes_tagged_native}
+use app.pkg.digest_contract.{package_bytes_sha512}
+use app.pkg.registry_trust_v2.{RegistryTrustFloorV2}
+
+pub struct LifecycleOutcome:
+    status: text
+    package_name: text
+    active_generation: text
+    removed_entrypoints: [text]
+    preserved_shared: [text]
+
+fn _sdn_str_field(dict: Dict<text, SdnValue>, key: text) -> text:
+    if not dict.contains_key(key):
+        return ""
+    match dict[key]:
+        case SdnValue.String(s): s
+        case _: ""
+
+fn _sdn_int_field(dict: Dict<text, SdnValue>, key: text) -> i64:
+    if not dict.contains_key(key):
+        return -1
+    match dict[key]:
+        case SdnValue.Int(v): v
+        case _: -1
+
+fn _parse_sdn_dict(path: text, max_bytes: i64) -> Result<Dict<text, SdnValue>, text>:
+    val bytes = file_read_regular_no_follow_bounded_bytes(path, max_bytes)?
+    val lim = SdnStrictLimitsV1(max_source_bytes: max_bytes, max_depth: 6, max_nodes: 4096,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val doc = match sdn_parse_strict_bytes_v1(bytes, lim):
+        case Ok(d): d.value
+        case Err(issue): return Err("Invalid SDN in {path}: {issue.message}")
+    match doc:
+        case SdnValue.Dict(d): Ok(d)
+        case _: Err("Expected SDN dict in {path}")
+
+pub fn link_active_generation_entrypoints(
+    prefix_dir: text,
+    payload_root: text,
+    pkg_slug: text,
+    entrypoints: [text]
+) -> Result<[text], text>:
+    val bin_dir = "{prefix_dir}/bin"
+    dir_create_all(bin_dir)
+    var linked: [text] = []
+    for entry_rel in entrypoints:
+        if entry_rel == "" or entry_rel.starts_with("/") or entry_rel.contains(".."):
+            return Err("Unsafe entrypoint path: {entry_rel}")
+        val cmd_name = path_basename(entry_rel)
+        if cmd_name == "":
+            return Err("Invalid entrypoint command name: {entry_rel}")
+        val target_bin = "{payload_root}/{entry_rel}"
+        val link_path = "{bin_dir}/{cmd_name}"
+        val wrapper_sh = "#!/bin/sh\n# simple-pkg-owner:{pkg_slug}\nexec \"{target_bin}\" \"$@\"\n"
+        val wrapper_bytes = text_to_bytes_linear(wrapper_sh)
+        if not file_atomic_write_bytes_tagged_native(link_path, wrapper_bytes):
+            return Err("Failed linking entrypoint {link_path}")
+        val _rc = spk_chmod_executable(link_path)
+        if file_exists(target_bin):
+            val _target_rc = spk_chmod_executable(target_bin)
+        linked.push(link_path)
+    Ok(linked)
+
+pub fn rollback_package_generation(
+    prefix_dir: text,
+    package_name: text,
+    target_generation: text,
+    floor: RegistryTrustFloorV2
+) -> Result<LifecycleOutcome, text>:
+    val pkg_slug = package_name.replace("@", "").replace("/", "_")
+    val slot_dir = "{prefix_dir}/store/{pkg_slug}"
+    val receipt_path = "{slot_dir}/{target_generation}.sdn"
+    val active_path = "{slot_dir}/active.sdn"
+    if not file_exists(receipt_path):
+        return Err("Target rollback generation receipt not found: {receipt_path}")
+
+    val receipt = _parse_sdn_dict(receipt_path, 1048576)?
+    val schema = _sdn_str_field(receipt, "schema")
+    if schema != "simple-package-generation/2" and floor.min_schema_version >= 2:
+        return Err("policy_rollback_refused: target generation {target_generation} predates v2 trust floor")
+
+    val snap_gen = _sdn_int_field(receipt, "snapshot_generation")
+    val ep = _sdn_int_field(receipt, "rollback_epoch")
+    if snap_gen < floor.min_snapshot_generation or ep < floor.min_rollback_epoch:
+        return Err("policy_rollback_refused: generation {target_generation} violates current trust floor")
+
+    val payload_root = "{slot_dir}/{target_generation}"
+    # Verify every member recorded in the target generation receipt is still intact on disk
+    if not receipt.contains_key("members"):
+        return Err("Corrupt generation receipt missing members list")
+    match receipt["members"]:
+        case SdnValue.Array(items):
+            for item in items:
+                match item:
+                    case SdnValue.Dict(md):
+                        val m_path = _sdn_str_field(md, "path")
+                        val expected_512 = _sdn_str_field(md, "sha512")
+                        val full_path = "{payload_root}/{m_path}"
+                        if not file_exists(full_path):
+                            return Err("Rollback member missing on disk: {m_path}")
+                        val data = file_read_regular_no_follow_bounded_bytes(full_path, 268435456)?
+                        val actual_512 = package_bytes_sha512(data)?
+                        if not constant_time_compare(actual_512, expected_512):
+                            return Err("Rollback member integrity mismatch: {m_path}")
+                    case _: return Err("Invalid member entry in receipt")
+        case _: return Err("Invalid members field in receipt")
+
+    val receipt_raw = file_read_regular_no_follow_bounded_bytes(receipt_path, 1048576)?
+    val receipt_sha512 = package_bytes_sha512(receipt_raw)?
+    val active_sdn = sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String("simple-package-active/2"),
+        "registry": SdnValue.String(_sdn_str_field(receipt, "registry")),
+        "package": SdnValue.String(_sdn_str_field(receipt, "package")),
+        "version": SdnValue.String(_sdn_str_field(receipt, "version")),
+        "generation": SdnValue.String(target_generation),
+        "payload_root": SdnValue.String(payload_root),
+        "wrapper_sha512": SdnValue.String(_sdn_str_field(receipt, "wrapper_sha512")),
+        "inner_archive_sha512": SdnValue.String(_sdn_str_field(receipt, "inner_archive_sha512")),
+        "inner_archive_sha256": SdnValue.String(_sdn_str_field(receipt, "inner_archive_sha256")),
+        "receipt_sha512": SdnValue.String(receipt_sha512),
+        "snapshot_generation": SdnValue.Int(snap_gen),
+        "rollback_epoch": SdnValue.Int(ep)
+    }))
+    if not file_atomic_write_bytes_tagged_native(active_path, text_to_bytes_linear(active_sdn)):
+        return Err("Failed writing rolled-back active pointer")
+    val _synced = directory_fsync(slot_dir)
+
+    Ok(LifecycleOutcome(
+        status: "rolled_back",
+        package_name: package_name,
+        active_generation: target_generation,
+        removed_entrypoints: [],
+        preserved_shared: []
+    ))
+
+pub fn uninstall_package_generation(
+    prefix_dir: text,
+    package_name: text,
+    shared_dependencies: [text],
+    other_active_roots_deps: [text]
+) -> Result<LifecycleOutcome, text>:
+    val pkg_slug = package_name.replace("@", "").replace("/", "_")
+    val slot_dir = "{prefix_dir}/store/{pkg_slug}"
+    val active_path = "{slot_dir}/active.sdn"
+    if not file_exists(active_path):
+        return Err("Package {package_name} is not active under {prefix_dir}")
+
+    val active = _parse_sdn_dict(active_path, 16384)?
+    val gen_id = _sdn_str_field(active, "generation")
+    var removed_bins: [text] = []
+    if active.contains_key("entrypoints"):
+        match active["entrypoints"]:
+            case SdnValue.Array(items):
+                for item in items:
+                    match item:
+                        case SdnValue.String(link_p):
+                            if file_exists(link_p):
+                                if file_delete(link_p):
+                                    removed_bins.push(link_p)
+                        case _: ()
+            case _: ()
+
+    # Remove active pointer for this uninstalled product (never touches user data dirs)
+    val _del_active = file_delete(active_path)
+
+    # Preserve shared dependencies still referenced by other active products
+    var preserved: [text] = []
+    for dep in shared_dependencies:
+        if other_active_roots_deps.contains(dep):
+            preserved.push(dep)
+        else:
+            val dep_slug = dep.replace("@", "").replace("/", "_")
+            val dep_active = "{prefix_dir}/store/{dep_slug}/active.sdn"
+            if file_exists(dep_active):
+                val _del_dep = file_delete(dep_active)
+
+    Ok(LifecycleOutcome(
+        status: "uninstalled",
+        package_name: package_name,
+        active_generation: gen_id,
+        removed_entrypoints: removed_bins,
+        preserved_shared: preserved
+    ))

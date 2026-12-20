@@ -1,0 +1,314 @@
+# HIR Lowering - Context Lifecycle and Diagnostics
+#
+# Context initialization remains in types.spl; this sibling extension owns
+# transient reset, configuration accessors, and diagnostic projections.
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.*
+use compiler.common.config.{TypeInferenceConfig, TypeDefault}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.visibility.{effective_visibility}
+use compiler.common.dependency.visibility.{Visibility}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+
+impl HirLowering:
+    # Re-entrancy stack accessors for `imported_type_methods_in_progress`.
+    #
+    # These keep the guard's push/peek/pop behind the HirLowering extension
+    # boundary. Reading that field directly from `_Items/module_lowering.spl`
+    # made native-build's semantic pass abort the whole worker with
+    # "class `HirLowering` has no field named
+    # `imported_type_methods_in_progress`", even though the field is declared
+    # here and the seed interpreter resolved it fine — the same bare-name
+    # class-surface divergence recorded at 10.frontend/ast.spl:65 and
+    # _Items/module_lowering.spl:2029. Every other cross-module field on this
+    # class predates that surface, so only a newly added one trips it.
+    # Divergence filed: doc/08_tracking/bug/native_build_class_surface_misses_newly_added_field_2026-08-17.md
+    # Do NOT inline these back into module_lowering.spl.
+    me imported_type_methods_in_progress_has(key: text) -> bool:
+        for in_progress in self.imported_type_methods_in_progress:
+            if in_progress == key:
+                return true
+        false
+
+    me imported_type_methods_in_progress_push(key: text):
+        self.imported_type_methods_in_progress = self.imported_type_methods_in_progress.push(key)
+
+    me imported_type_methods_in_progress_pop(key: text):
+        var unwound: [text] = []
+        for in_progress in self.imported_type_methods_in_progress:
+            if in_progress != key:
+                unwound = unwound.push(in_progress)
+        self.imported_type_methods_in_progress = unwound
+
+    # Re-entrancy stack accessors for `materialized_payload_in_progress`.
+    #
+    # Declared and reached exactly like the three above, and for the same
+    # reason: a newly added field on this class must not be read bare from
+    # `_Items/*.spl` or native-build's semantic pass aborts the worker with
+    # "class `HirLowering` has no field named ...". Do NOT inline these.
+    #
+    # This guards the enum-payload closure cycle, which the Dict memo
+    # `materialized_payload_origins` fails to break -- see the essay on the
+    # field declaration in types.spl for the 13,415-vs-2,546 measurement.
+    me materialized_payload_in_progress_has(key: text) -> bool:
+        for in_progress in self.materialized_payload_in_progress:
+            if in_progress == key:
+                return true
+        false
+
+    me materialized_payload_in_progress_push(key: text):
+        self.materialized_payload_in_progress = self.materialized_payload_in_progress.push(key)
+
+    me materialized_payload_in_progress_pop(key: text):
+        var unwound: [text] = []
+        for in_progress in self.materialized_payload_in_progress:
+            if in_progress != key:
+                unwound = unwound.push(in_progress)
+        self.materialized_payload_in_progress = unwound
+
+    me clear_current_trait_assoc_names_in_place():
+        """Clear `current_trait_assoc_names` in place to keep its constructor-owned array handle."""
+        while self.current_trait_assoc_names.len() > 0:
+            val _dropped = self.current_trait_assoc_names.pop()
+
+    me begin_module(filename: text):
+        """Reset transient module state without replacing retained owners."""
+        # Diagnostics are stable no-GC owners. Clear them in place.
+        self.errors = []
+        self.diagnostic_messages = []
+        self.diagnostic_recovered = []
+        self.symbols.reset_module()
+        # This map is keyed by module-local SymbolId, which reset_module
+        # restarts at zero. Its HirType values also belong to the module's
+        # transient arena. Detach them before reclamation on every path,
+        # including ordinary cache shards without an archive input.
+        self.prescan_type_parameters = {}
+        self.local_optional_call_init = {}
+        self.local_annotation_provenance = {}
+        self.immutable_view_symbols = {}
+        self.immutable_view_inner_types = {}
+        self.mutable_method_symbols = {}
+        self.mutable_method_keys = {}
+        self.reset_receiver_copy_write_tracking()
+        self.field_handle_capabilities = {}
+        self.callable_return_handles = {}
+        self.callable_return_handles_by_name = {}
+        self.ordered_query_row_methods_v1 = {}
+        self.projection_records = {}
+        self.imported_const_inferred_ids = []
+        self.imported_const_inferred_types = []
+        self.undeclared_import_owner = filename
+        self.undeclared_import_locals = []
+        self.undeclared_import_origins = []
+        self.current_function = nil
+        self.contextual_integer_return_type = None
+        self.staged_lambda_integer_return_type = None
+        self.loop_depth = 0
+        self.written_any_unsafe_depth = 0
+        self.unsafe_block_depth = 0
+        self.module_filename = filename
+        self.module_resolver = None
+        self.loaded_modules = []
+        self.current_method_self_type = nil
+        self.current_method_self_symbol_id = -1
+        self.clear_current_trait_assoc_names_in_place()
+        self.type_alias_symbol_ids = []
+        self.type_alias_positions = []
+        self.type_alias_targets = []
+        self.type_alias_parameters = []
+        self.type_alias_owners = []
+        self.type_alias_scopes = []
+        self.type_alias_active_ids = []
+        self.type_alias_argument_names = []
+        self.type_alias_argument_types = []
+        self.type_alias_current_owner = ""
+        self.exported_alias_validation_v1 = ""
+        self.nominal_type_templates = {}
+        self.lowered_impl_functions = {}
+        # Trait defaults are consumed only by impls in the module currently
+        # being lowered. Retaining full HirTrait values here kept every prior
+        # module graph alive across the streaming phase.
+        self.lowered_traits = {}
+        # module_surfaces, type_inference_config, re-export root caches,
+        # generation, and counters are retained reference-bound state.
+        self.imported_traits = {}
+        self.imported_enums = {}
+        self.imported_enum_owners = {}
+        self.imported_enum_symbol_ids = {}
+        # This scalar-safe owner mirror is queried during the current
+        # module's import build only. It may contain scoped interpolation
+        # text, so carrying it into the next module would retain and
+        # misattribute the prior module's enum aliases.
+        self.imported_enum_owner_rows = []
+        self.materialized_payload_origins = {}
+        self.materialized_payload_bindings = {}
+        # Must already be empty here (the guard pops what it pushes, and the
+        # cycle cannot span a module boundary), so this is belt-and-braces: a
+        # stale entry would silently SKIP a needed method registration rather
+        # than recurse, which is the quieter and more dangerous failure.
+        self.imported_type_methods_in_progress = []
+        # Same belt-and-braces for the enum-payload closure breaker, for the
+        # same reason and with the same danger profile: a key leaked across a
+        # module boundary would silently SKIP a needed payload registration
+        # rather than recurse.
+        self.materialized_payload_in_progress = []
+        # RISDONE (2026-08-21): the completed-registration memo describes ONE
+        # importer's symbol table -- the table `reset_module` above just wiped
+        # -- so it must not outlive the module it was built for. (The wrapper
+        # in `register_imported_symbol` also drops it whenever
+        # `module_filename` changes; this is the explicit half of that pair.)
+        self.registered_import_memo = {}
+        self.registered_import_memo_owner = filename
+        self.registered_import_memo_generation_v1 = -1
+        self.transitive_bare_names = []
+        self.transitive_bare_owners = []
+        self.transitive_bare_ids = []
+        self.registering_field_dependency = false
+        # Scalar read authority resets with the Dict (BOOT-20 2026-09-18):
+        # begin_module pre-seeds the owner above, so the lazy owner-change
+        # check in register_imported_symbol alone would carry these chains
+        # across the importer boundary.
+        self.registered_import_memo_keys = []
+        self.registered_import_memo_categories_v1 = []
+        self.registered_import_memo_hash_buckets = []
+        self.registered_import_memo_hash_next = []
+        self.registered_import_memo_hash_mask = 0
+        # DEPTAIL (2026-08-24): the dependency-tail memo describes the same
+        # just-wiped importer table, for the same reason.
+        self.dep_tail_memo = {}
+        self.dep_tail_memo_owner = filename
+        # BOOT-20 (2026-09-18): scalar read authority resets with the Dict,
+        # for the same begin_module-pre-seeds-the-owner reason as RISDONE
+        # (the lazy owner-change check alone would carry the chains across
+        # the importer boundary).
+        self.dep_tail_memo_keys = []
+        self.dep_tail_memo_hash_buckets = []
+        self.dep_tail_memo_hash_next = []
+        self.dep_tail_memo_hash_mask = 0
+        self.struct_field_types_by_name = {}
+        # Siblings of struct_field_types_by_name, written by the same prescan
+        # from this module's declarations and imports; their HirType/text
+        # values live in this module's arena too.
+        self.struct_type_param_names_by_name = {}
+        self.class_method_return_types_by_name = {}
+        # Staged per method-call argument, so a plain-call lambda consumes
+        # whatever the PREVIOUS module left: after shard reclamation that was a
+        # dangling HirType, and an unannotated `fn(p: text) -> i64: 0`
+        # parameter took it as its type (E-HIR-VISIT-UNHANDLED, bootstrap run
+        # 29, hir_lambda_param_hint_outlives_module_scope_2026-11-14).
+        self.lambda_param_hint = HirType(kind: HirTypeKind.Error, span: Span.empty())
+        self.member_field_denied = {}
+        self.member_ctor_denied = {}
+        self.local_struct_types = {}
+        self.struct_field_order_by_name = {}
+        self.local_tuple_types = {}
+        self.enum_variant_names = {}
+        self.enum_unit_pattern_names = {}
+        self.scalar_const_pattern_symbols = []
+        self.scalar_const_pattern_values = []
+        self.reset_scalar_default_const_v1()
+        self.enum_payload_slot_rows = {}
+        # Declared payload types and interpolated owner keys belong to this
+        # module arena, not the retained phase memo roots. Detach them before
+        # shard cleanup reclaims the arena, including non-archive shards.
+        self.declared_pattern_enum_slots = {}
+        self.generic_enum_constructor_owners = {}
+        self.nongeneric_record_owners = {}
+        self.imported_layouts = {}
+        self.imported_required_init = {}
+        self.registering_import_symbols = false
+        self.registering_lexical_import = false
+        self.registering_sibling_symbols = false
+        self.fn_tuple_returns = {}
+        self.impl_textual_method_keys = []
+        self.call_arity_symbol_ids = []
+        self.call_arity_rows = []
+        self.nominal_impl_header_owner = false
+        self.lowered_trait_count_value = 0
+        self.glob_expand_memo = {}
+        # BOOT-20 (2026-09-18): scalar read authority resets with the Dict;
+        # begin_module is one of the three glob_expand_memo reset sites.
+        self.glob_expand_memo_keys = []
+        self.glob_expand_memo_values = []
+        self.glob_expand_memo_hash_buckets = []
+        self.glob_expand_memo_hash_next = []
+        self.glob_expand_memo_hash_mask = 0
+        self.reexport_visit_surface_indices = []
+        self.reexport_visit_wanted = []
+        self.reexport_visit_depths = []
+        self.reexport_walk_complete = true
+        self.reexport_walk_valid = true
+
+    static fn with_resolver(resolver: ModuleResolverPort, filename: text) -> HirLowering:
+        var lowering: HirLowering = hirlowering_new()
+        lowering.module_filename = filename
+        lowering.module_resolver = resolver
+        lowering
+
+    me set_type_inference_config(config: TypeInferenceConfig):
+        self.type_inference_config = Some(config)
+
+    me get_empty_array_default() -> HirType:
+        val default_type = if self.type_inference_config.?:
+            self.type_inference_config.unwrap().empty_array_default
+        else:
+            TypeDefault.I32
+
+        # Convert TypeDefault to HirType
+        val span = Span.empty()
+        match default_type:
+            case TypeDefault.Void: HirType(kind: HirTypeKind.Unit, span: span)
+            case TypeDefault.Bool: HirType(kind: HirTypeKind.Bool, span: span)
+            case TypeDefault.I8: HirType(kind: HirTypeKind.Int(8, true), span: span)
+            case TypeDefault.I16: HirType(kind: HirTypeKind.Int(16, true), span: span)
+            case TypeDefault.I32: HirType(kind: HirTypeKind.Int(32, true), span: span)
+            case TypeDefault.I64: HirType(kind: HirTypeKind.Int(64, true), span: span)
+            case TypeDefault.U8: HirType(kind: HirTypeKind.Int(8, false), span: span)
+            case TypeDefault.U16: HirType(kind: HirTypeKind.Int(16, false), span: span)
+            case TypeDefault.U32: HirType(kind: HirTypeKind.Int(32, false), span: span)
+            case TypeDefault.U64: HirType(kind: HirTypeKind.Int(64, false), span: span)
+            case TypeDefault.F32: HirType(kind: HirTypeKind.Float(32), span: span)
+            case TypeDefault.F64: HirType(kind: HirTypeKind.Float(64), span: span)
+            case TypeDefault.String: HirType(kind: HirTypeKind.Str, span: span)
+            case TypeDefault.Nil: HirType(kind: HirTypeKind.Unit, span: span)
+            case TypeDefault.Any: HirType(kind: HirTypeKind.Any, span: span)
+            case _: HirType(kind: HirTypeKind.Int(32, true), span: span)  # Default to i32
+
+    me is_strict_empty_collections() -> bool:
+        if self.type_inference_config.?:
+            self.type_inference_config.unwrap().strict_empty_collections
+        else:
+            false
+
+    # Keep the aggregate LoweringError array inside its HIR owner. Stage4 can
+    # Any-erase an array-of-struct field when it is read through a class field
+    # in another module under full-closure allocation pressure. Expose only
+    # scalar/text projections across that boundary.
+    me lowering_error_count() -> i64:
+        val focused_future_errors = self.module_filename == "src/lib/nogc_async_mut/async/future.spl"
+        if focused_future_errors:
+            eprint("[hir-errors] receiver valid")
+        val count: i64 = self.diagnostic_messages.len()
+        if focused_future_errors:
+            eprint("[hir-errors] array valid count={count}")
+        count
+
+    me lowering_error_is_recovered_at(index: i64) -> bool:
+        self.diagnostic_recovered[index]
+
+    me lowering_error_message_at(index: i64, module_name: text) -> text:
+        self.diagnostic_messages[index]
+
+    me compute_declared_visibility(type_name: text, declared_visibility: Visibility) -> Visibility:
+        """Resolve effective visibility from declared modifier and filename matching."""
+        if declared_visibility != Visibility.Private:
+            return declared_visibility
+        if effective_visibility(type_name, self.module_filename, false):
+            return Visibility.Public
+        Visibility.Private
+
+    me compute_visibility(type_name: text, declared_visibility: Visibility) -> Visibility:
+        if self.ambient_bootstrap_enabled():
+            return Visibility.Public
+        self.compute_declared_visibility(type_name, declared_visibility)

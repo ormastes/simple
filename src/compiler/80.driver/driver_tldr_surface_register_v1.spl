@@ -1,0 +1,113 @@
+# Register TLDR-summary-built surfaces into a driver context (PR2d), behind
+# SIMPLE_TLDR_IMPORTS=1. The surfaces come from module_surface_from_tldr_v1;
+# the context's existing surfaces are re-registered beside them and the
+# registry is frozen again so the importers' import targets resolve against
+# the summary-built surfaces; both the context and the driver's streaming
+# owner (what HIR lowering reads) are updated. Returns "" on success, else the error text.
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_tldr_import_route_v1.{tldr_guards_active_v1}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface_registry.{ModuleSurfaceBuilder}
+
+fn _current_surface_registry_v1(driver: CompilerDriver) -> ModuleSurfacesByName:
+    if driver.streaming_surface_owner_ready:
+        return driver.streaming_module_surfaces_owner
+    driver.ctx.module_surfaces ?? ModuleSurfacesByName.empty()
+
+pub fn driver_register_tldr_surfaces_v1(driver: CompilerDriver, extras: [ModuleSurface]) -> text:
+    if not tldr_guards_active_v1():
+        return "TLDR-IMPORTS-E-FLAG-OFF: summary surfaces are only registered with SIMPLE_TLDR_IMPORTS=1 or an active unit-lane TLDR switch"
+    # A driver parsed on the module-committing (non-streaming) lane commits
+    # its parsed modules to ctx.modules but no surface registry. Build their
+    # surfaces beside the summaries, as the retained HIR path does from
+    # ctx.modules, so registering the summaries never drops the picked files'
+    # own surfaces (bug unit_tldr_register_drops_parsed_surfaces_2026-12-14).
+    # They are added unfrozen: a frozen surface cannot be re-registered.
+    val current = _current_surface_registry_v1(driver)
+    val seeded_from_modules = not driver.streaming_surface_owner_ready and
+        driver.ctx.module_surfaces.is_none() and driver.ctx.sources.len() > 0
+    var builder = ModuleSurfaceBuilder.new(
+        if seeded_from_modules: driver.ctx.options.library_mode else: current.library_mode)
+    if seeded_from_modules:
+        val parsed = builder.add_parsed_modules(driver.ctx.modules, driver.ctx.sources)
+        if parsed.is_err():
+            return "Module surface extraction error: {parsed.unwrap_err()}"
+    else:
+        for existing in current.surfaces:
+            val added = builder.add_surface_canonical_identity(existing, existing.module_name, existing.canonical_path)
+            if added.is_err():
+                return added.unwrap_err()
+    for extra in extras:
+        val added = builder.add_surface_canonical_identity(extra, extra.module_name, extra.canonical_path)
+        if added.is_err():
+            return added.unwrap_err()
+    val registry = ModuleSurfacesByName.empty()
+    val frozen_error = builder.finish_into(registry)
+    if frozen_error != "":
+        return frozen_error
+    driver.streaming_module_surfaces_owner = registry
+    # A module-committing parse keeps the retained HIR lane: it lowers
+    # ctx.modules against this registry (ctx.module_surfaces is Some). The
+    # readiness flag would route HIR into the streaming lane, which lowers
+    # from streaming source owners this parse never filled.
+    if not seeded_from_modules:
+        driver.streaming_surface_owner_ready = true
+    driver.ctx.module_surfaces = Some(registry)
+    ""
+
+# reason: surface registration outcome record exposes boolean readiness and surface counts
+@allow(primitive_api)
+pub struct TldrSurfaceRegistrationFactsV1:
+    ok: bool
+    error: text
+    guards_active: bool
+    existing_surface_count: i64
+    registered_extra_count: i64
+    total_surface_count: i64
+    import_hir_lowered_zero_proven: bool
+
+pub fn driver_register_tldr_surfaces_with_facts_v1(driver: CompilerDriver, extras: [ModuleSurface]) -> TldrSurfaceRegistrationFactsV1:
+    val guards_active = tldr_guards_active_v1()
+    val current = _current_surface_registry_v1(driver)
+    val existing_count = current.surfaces.len()
+    val err = driver_register_tldr_surfaces_v1(driver, extras)
+    if err != "":
+        return TldrSurfaceRegistrationFactsV1(
+            ok: false,
+            error: err,
+            guards_active: guards_active,
+            existing_surface_count: existing_count,
+            registered_extra_count: 0,
+            total_surface_count: existing_count,
+            import_hir_lowered_zero_proven: false)
+    val updated = _current_surface_registry_v1(driver)
+    TldrSurfaceRegistrationFactsV1(
+        ok: true,
+        error: "",
+        guards_active: guards_active,
+        existing_surface_count: existing_count,
+        registered_extra_count: extras.len(),
+        total_surface_count: updated.surfaces.len(),
+        import_hir_lowered_zero_proven: guards_active and updated.frozen)
+
+# reason: boolean readiness predicate confirms all expected module surfaces are frozen in registry
+@allow(primitive_api)
+pub fn driver_tldr_surface_registry_ready_v1(driver: CompilerDriver, expected_module_ids: [text]) -> bool:
+    val current = _current_surface_registry_v1(driver)
+    if not current.frozen:
+        return false
+    for mod_id in expected_module_ids:
+        if mod_id == "":
+            continue
+        if not current.index_by_name.contains_key(mod_id):
+            var found = false
+            for s in current.surfaces:
+                if s.module_name == mod_id or s.logical_name == mod_id or s.canonical_name == mod_id:
+                    found = true
+                    break
+            if not found:
+                return false
+    true
+
+export driver_register_tldr_surfaces_v1, TldrSurfaceRegistrationFactsV1
+export driver_register_tldr_surfaces_with_facts_v1, driver_tldr_surface_registry_ready_v1

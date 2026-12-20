@@ -1,0 +1,126 @@
+"""Qualify strict CUDA Tile row prefix through a configured SOSIX ready scope."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu.tile.{ProcessingTileF16View, ProcessingTileF32RowPrefix, ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, row_prefix_ready}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn complete(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32, positions: u64,
+        expected_identity: i64) -> ProcessingTileF32RowPrefix:
+    assert(ticket.binding.session.slot == 55u32 and ticket.operation.slot == 3u32)
+    assert(ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt): assert(processing_tickets_match(ticket, receipt.ticket))
+        case _: panic("strict CUDA Tile prefix did not become terminal")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(ticket, result.completion.ticket))
+    assert(result.completion.completion.transferred == positions * 5u64)
+    assert(result.device_readback_bytes.unwrap() == positions * 4u64)
+    if positions == 0u64:
+        assert(result.origin == ProcessingBackendOrigin.NoWork)
+        match result.device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: panic("zero-area prefix acquired a device")
+    else:
+        assert(result.origin == ProcessingBackendOrigin.Cuda and expected_identity > 0)
+        match result.device:
+            case ProcessingDeviceEvidence.Cuda(identity): assert(identity == expected_identity)
+            case _: panic("positive-area prefix lacks CUDA device evidence")
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    match result.output:
+        case ProcessingCpuOutput.TileRowPrefix(prefix): prefix
+        case _: panic("strict CUDA Tile prefix returned the wrong output")
+
+fn check_prefix(actual: ProcessingTileF32RowPrefix, expected: ProcessingTileF32RowPrefix):
+    assert(actual.geometry.rows == expected.geometry.rows and actual.geometry.cols == expected.geometry.cols)
+    assert(actual.geometry.valid_rows == expected.geometry.valid_rows and actual.geometry.valid_cols == expected.geometry.valid_cols)
+    assert(actual.values.len() == expected.values.len())
+    for index in 0..expected.values.len():
+        match expected.values[index]:
+            case Some(value): assert(f32_to_bits(actual.values[index].unwrap()) == f32_to_bits(value))
+            case None: assert(actual.values[index].is_none())
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 55u32, generation: 1u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 3u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val source = ProcessingTileF16View(values: [
+        0x8000u16, 0xfc01u16, 0u16, 0x3c00u16, 0x7c00u16, 0xfc00u16],
+        rows: 2, cols: 3, offset: 0, row_stride: 3)
+    val empty_tile = source.load_tile_cpu(0, 0, 65537, 0, pad: 0u16).unwrap()
+    val empty = ProcessingTileRowPrefixIr(tile: empty_tile, participating: Some([]))
+    val no_work = complete(ready, row_prefix_ready(ready, empty).unwrap(), 1u32, 0u64, 0)
+    assert(no_work.geometry.rows == 65537 and no_work.geometry.cols == 0 and no_work.values.len() == 0)
+    if get_args().contains("--no-work-only"):
+        assert(control.revoke() and owner.shutdown())
+        return 0
+
+    var tile = source.load_tile_cpu(0, 0, 129, 4, pad: 0x7e55u16).unwrap()
+    val invalid = ProcessingTileRowPrefixIr(tile: tile, participating: Some([true]))
+    assert(row_prefix_ready(ready, invalid).unwrap_err() == "tile-row-prefix-invalid-participation")
+    var participation: [bool] = []
+    var no_participation: [bool] = []
+    for index in 0..516:
+        participation.push(index != 1)
+        no_participation.push(false)
+    val sparse = ProcessingTileRowPrefixIr(tile: tile, participating: Some(participation))
+    val sparse_oracle = tile.row_prefix_sum_cpu(sparse.participating).unwrap()
+    val sparse_plan = ready.prepare(ProcessingCpuOperation.TileRowPrefix(sparse)).unwrap()
+    val dense = ProcessingTileRowPrefixIr(tile: tile, participating: None)
+    val dense_oracle = tile.row_prefix_sum_cpu(None).unwrap()
+    val dense_plan = ready.prepare(ProcessingCpuOperation.TileRowPrefix(dense)).unwrap()
+    val masked = ProcessingTileRowPrefixIr(tile: tile, participating: Some(no_participation))
+    val masked_oracle = tile.row_prefix_sum_cpu(masked.participating).unwrap()
+    tile.values[0] = 0x3c00u16
+    participation[1] = true
+    val first = ready.submit(sparse_plan).unwrap()
+    assert(ready.submit(dense_plan).is_err())
+    val identity = cuda_device_identity(cuda_device_get(0))
+    val sparse_output = complete(ready, first, 2u32, 516u64, identity)
+    check_prefix(sparse_output, sparse_oracle)
+    assert(f32_to_bits(sparse_output.values[0].unwrap()) == 0x80000000u32 and sparse_output.values[1].is_none())
+    val dense_output = complete(ready, ready.submit(dense_plan).unwrap(), 3u32, 516u64, identity)
+    check_prefix(dense_output, dense_oracle)
+    assert(f32_to_bits(dense_output.values[1].unwrap()) == 0x7fc00000u32)
+    assert(f32_to_bits(dense_output.values[6].unwrap()) == 0x7fc00000u32)
+    val masked_output = complete(ready, row_prefix_ready(ready, masked).unwrap(), 4u32, 516u64, identity)
+    check_prefix(masked_output, masked_oracle)
+    for value in masked_output.values:
+        assert(value.is_none())
+    val minimum_tile = source.load_tile_cpu(0, 0, 129, 4, pad: 0x7e55u16).unwrap()
+    participation[1] = false
+    val minimum = ProcessingTileRowPrefixIr(tile: minimum_tile, participating: None,
+        kind: ProcessingTileRowPrefixKind.Minimum)
+    val minimum_output = complete(ready, row_prefix_ready(ready, minimum).unwrap(), 5u32, 516u64, identity)
+    check_prefix(minimum_output, minimum_tile.row_prefix_min_cpu().unwrap())
+    assert(f32_to_bits(minimum_output.values[1].unwrap()) == 0x7fc00000u32)
+    val sparse_minimum = ProcessingTileRowPrefixIr(tile: minimum_tile, participating: Some(participation),
+        kind: ProcessingTileRowPrefixKind.Minimum)
+    val sparse_minimum_output = complete(ready, row_prefix_ready(ready, sparse_minimum).unwrap(), 6u32, 516u64, identity)
+    check_prefix(sparse_minimum_output, minimum_tile.row_prefix_min_cpu(sparse_minimum.participating).unwrap())
+    assert(f32_to_bits(sparse_minimum_output.values[2].unwrap()) == 0x80000000u32)
+    val empty_minimum = ProcessingTileRowPrefixIr(tile: empty_tile, participating: Some([]),
+        kind: ProcessingTileRowPrefixKind.Minimum)
+    val empty_minimum_output = complete(ready, row_prefix_ready(ready, empty_minimum).unwrap(), 7u32, 0u64, 0)
+    assert(empty_minimum_output.geometry.rows == 65537 and empty_minimum_output.values.len() == 0)
+    var starts: [bool] = []
+    for index in 0..516:
+        starts.push(index == 1 or index == 3)
+    val segmented = ProcessingTileRowPrefixIr(tile: minimum_tile, participating: Some(participation),
+        kind: ProcessingTileRowPrefixKind.Minimum, segment_starts: Some(starts))
+    val segmented_out = complete(ready, row_prefix_ready(ready, segmented).unwrap(), 8u32, 516u64, identity)
+    check_prefix(segmented_out, minimum_tile.row_prefix_segmented_cpu(segmented.participating,
+        ProcessingTileRowPrefixKind.Minimum, segmented.segment_starts).unwrap())
+    assert(segmented_out.values[1].is_none())
+    assert(f32_to_bits(segmented_out.values[2].unwrap()) == 0u32)
+    assert(control.revoke() and owner.shutdown())
+    print("PASS strict CUDA Tile prefix oracle, packed readback, tickets and zero-area NoWork")
+    0

@@ -1,0 +1,289 @@
+# @req REQ-PERF-INTERP-JIT-REG
+# @tag: unit, compiler, interp, jit, regression
+# @timeout_secs 1800
+# @manual_section: Interp and JIT Hotpath, Compaction, and Storage Cleanup Regressions
+"""
+## Purpose and audience
+Purpose: Regression specification verifying semantic equivalence, memory compaction,
+and deterministic temp-file cleanup after interp/JIT hotpath optimizations across:
+1. `TieredJitManager` hot-call sync, lazy JIT creation, negative cache, and `native_ready`.
+2. `JitInterpreterBackend` multi-function lowering isolation (mutable vs read-only prescan tables), `jit_ret_kinds` cache, and `exec_manager` invalidation.
+3. `core/interpreter/jit.spl` bounded dead-slot compaction on `jit_sweep_stale` / `jit_cleanup_symbol` and single-lookup `jit_try_execute_checked` preserving `-1`.
+4. `jit_sffi` deterministic temp-file cleanup on compile errors and handle cleanup (0 residual files/bytes).
+Audience: compiler, interpreter, and JIT maintainers.
+
+## Workflow
+Run `.\bin\simple.cmd test --no-db test/01_unit/compiler/interp_jit_perf/jit_hotpath_mem_storage_regression_spec.spl`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_write, dir_create_all, dir_list_or_empty}
+use compiler.interp.execution.tiered_jit.{TieredJitConfig, JitTier}
+use compiler.interp.execution.tiered_jit_manager.{TieredJitManager}
+use compiler.interp.execution.mod.{LocalExecutionManager}
+use compiler.backend.jit_interpreter.{JitMode, JitInterpreterConfig, JitInterpreterBackend}
+use compiler.backend.backend_types.{Value, backend_value_int_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.core.interpreter.jit.{
+    jit_init,
+    jit_cleanup,
+    jit_record_call,
+    jit_get_call_count,
+    jit_register_native_return,
+    jit_mark_compiled,
+    jit_is_compiled,
+    jit_try_execute_checked,
+    jit_mark_symbol_used,
+    jit_advance_epoch,
+    jit_sweep_stale,
+    jit_cleanup_symbol,
+    jit_total_tracked,
+    jit_compiled_count,
+    jit_sweep_tracked_count,
+    jit_compiled_slot_count,
+    jit_native_slot_count
+}
+use app.io.jit_sffi.{
+    rt_exec_manager_create,
+    rt_exec_manager_compile_source,
+    rt_exec_manager_execute_checked,
+    rt_exec_manager_has_function,
+    rt_exec_manager_is_valid,
+    rt_exec_manager_cleanup
+}
+
+fn reg_lower_hir_module(src: text, mod_name: text) -> HirModule:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, vpath, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(vpath, surfaces)
+    hl.lower_module(ast)
+
+fn reg_find_fn(hir: HirModule, name: text) -> HirFunction:
+    var found: HirFunction? = None
+    for fn_item in hir.functions.values():
+        val f: HirFunction = fn_item
+        if f.name == name:
+            found = Some(f)
+    found.unwrap()
+
+describe "Interp and JIT hotpath, compaction, and storage regressions":
+    it "keeps TieredJitManager hot call counts synced, preserves lazy JIT, negative cache, and native_ready":
+        # @req REQ-PERF-INTERP-JIT-REG
+        step("Verify TieredJitManager hot-call sync, lazy JIT, negative cache, and native_ready accuracy")
+        val cfg = TieredJitConfig(tier1_threshold: 4, tier2_threshold: 1000, debug_mode: false)
+        var mgr = TieredJitManager.create(cfg)
+        mgr.register_function("reg_inc", "fn reg_inc(x: i64) -> i64:\n    x + 1\n")
+        mgr.register_function("reg_bad", "fn reg_bad(x: i64) -> i64:\n    @@@\n")
+
+        # Below threshold: lazy creation must hold
+        var i: i64 = 0
+        while i < 3:
+            val t = mgr.record_call("reg_inc")
+            expect(t).to_equal(JitTier.Interpreted)  # oracle: below threshold stays Interpreted
+            i = i + 1
+        expect(mgr.jit_created()).to_equal(false)  # oracle: JIT handle stays 0 below threshold
+        expect(mgr.is_native("reg_inc")).to_equal(false)  # oracle: cold function is not native
+        expect(mgr.get_call_count("reg_inc")).to_equal(3)  # oracle: hot_call_counts tracks cold calls
+
+        # 4th call promotes and populates native_ready
+        val promoted_tier = mgr.record_call("reg_inc")
+        expect(promoted_tier).to_equal(JitTier.Fast)  # oracle: promoted at threshold 4
+        expect(mgr.jit_created()).to_equal(true)
+        expect(mgr.jit_creation_count()).to_equal(1)
+        expect(mgr.is_native("reg_inc")).to_equal(true)
+        expect(mgr.native_ready.has("reg_inc")).to_equal(true)
+
+        # 146 more hot calls on Fast tier must keep count synced in profile readers
+        while i < 149:
+            val t2 = mgr.record_call("reg_inc")
+            expect(t2).to_equal(JitTier.Fast)
+            i = i + 1
+        expect(mgr.get_call_count("reg_inc")).to_equal(150)  # oracle: 3 + 1 + 146 = 150 calls
+        expect(mgr.get_hotspot_plan("reg_inc", true, true).call_count).to_equal(150)
+        # Baseline Fast execution is distinct from compiler-issued optimization proof.
+        val rebuild = mgr.get_hotspot_rebuild_choice("reg_inc", true, false, "medium")
+        expect(rebuild.eligible).to_equal(false)
+        expect(rebuild.reason).to_equal("missing compiler analysis handle")
+        val synced_prof = mgr.get_profile("reg_inc")
+        expect(synced_prof.is_some()).to_equal(true)
+        expect(synced_prof.unwrap().call_count).to_equal(150)
+        expect(mgr.call_i64("reg_inc", 41)).to_equal(42)
+        match mgr.call_i64_checked("reg_inc", -2):
+            case Ok(v): expect(v).to_equal(-1)  # oracle: valid -1 preserved
+            case Err(_): expect(false).to_equal(true)
+
+        # Negative cache on invalid source
+        var b: i64 = 0
+        while b < 50:
+            val bt = mgr.record_call("reg_bad")
+            expect(bt).to_equal(JitTier.Interpreted)
+            b = b + 1
+        expect(mgr.compile_failure_count()).to_equal(1)  # oracle: failed compile cached once across 50 calls
+        expect(mgr.is_native("reg_bad")).to_equal(false)
+        expect(mgr.native_ready.has("reg_bad")).to_equal(false)
+        expect(mgr.call_i64_checked("reg_bad", 1).is_err()).to_equal(true)
+
+        mgr.cleanup()
+        expect(mgr.jit_created()).to_equal(false)
+        expect(mgr.is_native("reg_inc")).to_equal(false)
+        expect(mgr.native_ready.len()).to_equal(0)
+
+    it "isolates multi-function MIR lowering in JitInterpreterBackend and invalidates cached return kinds":
+        # @req REQ-PERF-INTERP-JIT-REG
+        step("Verify JitInterpreterBackend multi-function lowering isolation, jit_ret_kinds cache, and EM invalidation")
+        val mod_src = (
+            "struct Alpha:\n    x: i64\n    y: i64\n\n" +
+            "struct Beta:\n    a: text\n    b: Alpha\n\n" +
+            "enum TagA:\n    One(Alpha)\n    Empty\n\n" +
+            "enum TagB:\n    Two(text)\n    NoneVal\n\n" +
+            "fn fn_use_alpha(x: i64) -> i64:\n" +
+            "    val a = Alpha(x: x, y: x + 1)\n" +
+            "    val t = TagA.One(a)\n" +
+            "    match t:\n" +
+            "        case TagA.One(inner): inner.y\n" +
+            "        case TagA.Empty: 0\n\n" +
+            "fn fn_use_beta(s: text) -> i64:\n" +
+            "    val b = Beta(a: s, b: Alpha(x: 3, y: 4))\n" +
+            "    val t = TagB.Two(b.a)\n" +
+            "    match t:\n" +
+            "        case TagB.Two(_): b.b.y\n" +
+            "        case TagB.NoneVal: 0\n\n" +
+            "fn fn_use_option(x: i64) -> i64:\n" +
+            "    val opt = Some(x)\n" +
+            "    match opt:\n" +
+            "        case Some(v): v + 10\n" +
+            "        case None: -1\n"
+        )
+        val hir_mod = reg_lower_hir_module(mod_src, "reg_jit_isolation_mod")
+        var backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        for fname in ["fn_use_alpha", "fn_use_beta", "fn_use_option"]:
+            backend.record_call(fname)
+            val res = backend.try_jit_compile(reg_find_fn(hir_mod, fname), hir_mod)
+            expect(res.is_ok()).to_equal(true)
+            val err_msg = backend.jit_failed[fname] ?? ""
+            expect(err_msg.contains("MIR lowering failed")).to_equal(false)  # oracle: no cross-function lowering failure
+            expect(err_msg.contains("unknown variant")).to_equal(false)
+        expect(backend.module_prescans).to_equal(1)  # oracle: single shared module prescan
+        expect(backend.compile_attempts).to_equal(3)
+
+        # Verify jit_ret_kinds cache + clean invalidation when LocalExecutionManager resets
+        var em = LocalExecutionManager.auto_select()
+        expect(em.compile_source("fn ret_bool(x: i64) -> bool:\n    x > 0\n").is_ok()).to_equal(true)
+        em.set_return_type("ret_bool", "bool")
+        backend.exec_manager = Some(em)
+        backend.jit_compiled = backend.jit_compiled.insert("ret_bool")
+
+        val exec1 = backend.try_jit_execute("ret_bool", [backend_value_int_v1(5)])
+        expect(exec1.is_some()).to_equal(true)
+        match exec1.unwrap():
+            case Ok(v):
+                match v:
+                    case Value.Bool(b): expect(b).to_equal(true)  # oracle: cached bool return kind decoded correctly
+                    case _: expect(false).to_equal(true)
+            case Err(_): expect(false).to_equal(true)
+        expect(backend.jit_ret_kinds["ret_bool"] ?? 0).to_equal(3)  # oracle: ret kind 3 = bool cached
+
+        em.cleanup()
+        val exec_after = backend.try_jit_execute("ret_bool", [backend_value_int_v1(5)])
+        expect(exec_after.is_none()).to_equal(true)  # oracle: invalid EM returns None and invalidates state
+        expect(backend.jit_compiled.contains("ret_bool")).to_equal(false)
+        expect(backend.jit_ret_kinds.has("ret_bool")).to_equal(false)
+
+    it "compacts dead slots on jit_sweep_stale and jit_cleanup_symbol while preserving single-lookup -1 returns":
+        # @req REQ-PERF-INTERP-JIT-REG
+        step("Verify core jit.spl dead-slot compaction and single-lookup jit_try_execute_checked with -1")
+        # Disabled O(1) guard
+        jit_init(999999, 0)
+        jit_record_call("cold_disabled")
+        expect(jit_total_tracked()).to_equal(0)
+        val dis_exec = jit_try_execute_checked("cold_disabled", [])
+        expect(dis_exec.0).to_equal(false)
+
+        # Enabled: 300 stale + 5 fresh
+        jit_init(1, 0)
+        var i: i64 = 0
+        while i < 300:
+            val sym = "stale_sym_{i}"
+            jit_record_call(sym)
+            jit_register_native_return(sym, -1)
+            jit_mark_compiled(sym)
+            i = i + 1
+        val _e1 = jit_advance_epoch()
+        val _e2 = jit_advance_epoch()
+        var j: i64 = 0
+        while j < 5:
+            val fsym = "fresh_sym_{j}"
+            jit_record_call(fsym)
+            jit_register_native_return(fsym, -1)
+            jit_mark_compiled(fsym)
+            j = j + 1
+
+        val swept = jit_sweep_stale(1)
+        expect(swept).to_equal(300)  # oracle: 300 stale entries swept
+        expect(jit_compiled_count()).to_equal(5)  # oracle: 5 fresh entries stay live
+        expect(jit_compiled_slot_count()).to_equal(5)  # oracle: dead=300 > 256 triggered compaction to 5 slots
+        expect(jit_total_tracked()).to_equal(305)  # oracle: call table preserved
+        expect(jit_sweep_tracked_count()).to_equal(305)  # oracle: epoch table preserved
+
+        # Single-lookup checked execute: swept -> (false, 0), fresh -> (true, -1)
+        val swept_res = jit_try_execute_checked("stale_sym_42", [])
+        expect(swept_res.0).to_equal(false)
+        expect(swept_res.1).to_equal(0)
+        val fresh_res = jit_try_execute_checked("fresh_sym_3", [])
+        expect(fresh_res.0).to_equal(true)
+        expect(fresh_res.1).to_equal(-1)  # oracle: negative return -1 preserved
+
+        # Clean up remaining 5 symbols -> live == 0 compacts to 0 slots
+        j = 0
+        while j < 5:
+            jit_cleanup_symbol("fresh_sym_{j}")
+            j = j + 1
+        expect(jit_compiled_count()).to_equal(0)
+        expect(jit_compiled_slot_count()).to_equal(0)  # oracle: live==0 compacted compiled slots to 0
+        expect(jit_is_compiled("fresh_sym_3")).to_equal(false)
+        expect(jit_try_execute_checked("fresh_sym_3", []).0).to_equal(false)
+        jit_cleanup()
+
+    it "deterministically cleans jit_sffi temp artifacts on compile errors and cleanup":
+        # @req REQ-PERF-INTERP-JIT-REG
+        step("Verify jit_sffi removes temp files on error paths and rt_exec_manager_cleanup")
+        dir_create_all("tmp/jit")
+        val h1 = rt_exec_manager_create("auto")
+        val h2 = rt_exec_manager_create("auto")
+        val p1 = "tmp/jit/simple_soft_jit_{h1}.spl"
+        val p2 = "tmp/jit/simple_soft_jit_{h2}.spl"
+
+        expect(file_write(p1, "# stale temp 1")).to_equal(true)
+        expect(file_exists(p1)).to_equal(true)
+        # Error path compile must clean up handle temp artifact
+        expect(rt_exec_manager_compile_source(h1, "") != "").to_equal(true)
+        expect(file_exists(p1)).to_equal(false)  # oracle: compile error path deletes handle temp file
+
+        expect(file_write(p2, "# stale temp 2")).to_equal(true)
+        expect(file_exists(p2)).to_equal(true)
+        val src = "fn reg_mul2(x: i64) -> i64:\n    x * 2\n"
+        expect(rt_exec_manager_compile_source(h2, src)).to_equal("")
+        expect(rt_exec_manager_compile_source(h2, src)).to_equal("")  # oracle: identical source fast-path succeeds
+        val exec_res = rt_exec_manager_execute_checked(h2, "reg_mul2", [21])
+        expect(exec_res.0).to_equal(true)
+        expect(exec_res.1).to_equal(42)
+
+        expect(rt_exec_manager_cleanup(h1)).to_equal(0)
+        expect(rt_exec_manager_cleanup(h2)).to_equal(0)
+        expect(file_exists(p1)).to_equal(false)
+        expect(file_exists(p2)).to_equal(false)  # oracle: cleanup guarantees 0 residual temp files
+        expect(rt_exec_manager_is_valid(h2)).to_equal(false)
+        expect(rt_exec_manager_has_function(h2, "reg_mul2")).to_equal(false)

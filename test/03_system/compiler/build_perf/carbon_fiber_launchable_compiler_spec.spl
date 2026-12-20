@@ -1,0 +1,283 @@
+"""System verification for Carbon Fiber-Launchable Compiler + CPU/IO/Wait Profiler &
+Fibers-Per-Process Sizer (`default=2` / `explicit N` / `auto`).
+"""
+# codex-system-test
+# @tag: system, compiler, build_perf, fiber_launcher
+# @manual_section: Carbon Fiber-Launchable Compiler & Fibers-Per-Process Sizer
+# @req REQ-FC-001 REQ-FC-002 REQ-FC-003 REQ-FC-004 REQ-FC-005 REQ-FC-006
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.task_runner.compiler_service.{
+    CompilerServiceUnitV1, CompilerServiceArtifactV1, CompilerServiceDiagnosticV1
+}
+use std.common.task_runner.fiber_scheduler.{
+    PIPELINE_STAGE_READ, PIPELINE_STAGE_PARSE_IFACE, PIPELINE_STAGE_SEMANTIC_SCC,
+    PIPELINE_STAGE_LOWER_CODEGEN, PIPELINE_STAGE_ASYNC_WRITE
+}
+use app.buildrunner.compiler_fiber_launcher_v1.{
+    DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1,
+    FIBER_SIZE_MODE_DEFAULT_V1, FIBER_SIZE_MODE_EXPLICIT_V1, FIBER_SIZE_MODE_AUTO_V1,
+    CompilerFiberProfileV1, FiberSizerInputV1, FiberSizerRecommendationV1,
+    CompilerFiberContextV1, CompilerFiberStageOutcomeV1,
+    CompilerFiberLaunchConfigV1, CompilerFiberLaunchResultV1, CompilerFiberLauncherV1,
+    compute_optimal_fibers_per_process_v1, resolve_fibers_per_process_v1,
+    fibers_arg_from_cli_v1, carbon_pool_config_for_recommendation_v1,
+    compiler_fiber_launch_v1
+}
+
+fn _fc_unit(id: text, bytes: i64, scc: text, deps: [text]) -> CompilerServiceUnitV1:
+    CompilerServiceUnitV1(
+        unit_id: id,
+        source_path: "src/" + id + ".spl",
+        source_digest: sha256_text("src:" + id),
+        iface_digest: sha256_text("iface:" + id),
+        est_bytes: bytes,
+        scc_id: scc,
+        has_macro_barrier: false,
+        has_aop_barrier: false,
+        dependencies: deps,
+        outputs: [id + ".o"])
+
+fn _fc_stage_sim(
+    ctx: CompilerFiberContextV1,
+    u: CompilerServiceUnitV1,
+    st: i64
+) -> Result<CompilerFiberStageOutcomeV1, text>:
+    if not ctx.transient_scope_paused or not ctx.parse_ctx_isolated:
+        return Err("fiber context not isolated")
+    if st == PIPELINE_STAGE_READ:
+        return Ok(CompilerFiberStageOutcomeV1(
+            artifacts: [], diagnostics: [],
+            cpu_us: 200, file_io_us: 1500, wait_us: 300,
+            arena_peak_bytes: 2048))
+    if st == PIPELINE_STAGE_PARSE_IFACE:
+        return Ok(CompilerFiberStageOutcomeV1(
+            artifacts: [], diagnostics: [],
+            cpu_us: 2500, file_io_us: 100, wait_us: 50,
+            arena_peak_bytes: 8192))
+    if st == PIPELINE_STAGE_SEMANTIC_SCC:
+        return Ok(CompilerFiberStageOutcomeV1(
+            artifacts: [], diagnostics: [],
+            cpu_us: 3000, file_io_us: 0, wait_us: 150,
+            arena_peak_bytes: 16384))
+    if st == PIPELINE_STAGE_LOWER_CODEGEN:
+        return Ok(CompilerFiberStageOutcomeV1(
+            artifacts: [], diagnostics: [],
+            cpu_us: 6000, file_io_us: 0, wait_us: 100,
+            arena_peak_bytes: 32768))
+    if st == PIPELINE_STAGE_ASYNC_WRITE:
+        val body = "obj:" + u.unit_id + "\n"
+        val art = CompilerServiceArtifactV1(
+            unit_id: u.unit_id,
+            output_path: u.unit_id + ".o",
+            output_digest: sha256_text(body),
+            byte_len: body.byte_len())
+        val diag = CompilerServiceDiagnosticV1(
+            unit_id: u.unit_id,
+            severity: "note",
+            code: "FC-OK",
+            message: "fiber-" + str(ctx.fiber_id))
+        return Ok(CompilerFiberStageOutcomeV1(
+            artifacts: [art], diagnostics: [diag],
+            cpu_us: 300, file_io_us: 900, wait_us: 200,
+            arena_peak_bytes: 4096))
+    Ok(CompilerFiberStageOutcomeV1(
+        artifacts: [], diagnostics: [],
+        cpu_us: 0, file_io_us: 0, wait_us: 0,
+        arena_peak_bytes: 0))
+
+fn _fc_stage_fail_on_u_b(
+    ctx: CompilerFiberContextV1,
+    u: CompilerServiceUnitV1,
+    st: i64
+) -> Result<CompilerFiberStageOutcomeV1, text>:
+    if u.unit_id == "u_b" and st == PIPELINE_STAGE_LOWER_CODEGEN:
+        return Err("simulated fiber failure on u_b")
+    _fc_stage_sim(ctx, u, st)
+
+describe "Carbon fiber-launchable compiler, profiler, and fibers-per-process sizer":
+    # @req REQ-FC-001
+    it "defaults fibers_per_process to conservative 2 when flag and env are omitted":
+        step("Verify DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1 == 2 and default resolution mode")
+        expect(DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1).to_equal(2)
+        val input = FiberSizerInputV1(
+            cores: 20,
+            avail_ram_bytes: 128 * 1024 * 1024 * 1024,
+            reserve_ram_bytes: 8 * 1024 * 1024 * 1024,
+            per_fiber_peak_bytes: 512 * 1024 * 1024,
+            cpu_us: 100000,
+            io_us: 50000,
+            wait_us: 50000)
+        val rec_omitted = resolve_fibers_per_process_v1("", "", input, false)
+        expect(rec_omitted.ok).to_equal(true)
+        expect(rec_omitted.mode).to_equal(FIBER_SIZE_MODE_DEFAULT_V1)
+        expect(rec_omitted.resolved_fibers).to_equal(2)
+        expect(rec_omitted.compile_fibers).to_equal(2)
+        expect(rec_omitted.reason_code).to_equal("conservative-default-2")
+
+        val rec_explicit_default = resolve_fibers_per_process_v1("default", "8", input, false)
+        expect(rec_explicit_default.ok).to_equal(true)
+        expect(rec_explicit_default.mode).to_equal(FIBER_SIZE_MODE_DEFAULT_V1)
+        expect(rec_explicit_default.resolved_fibers).to_equal(2)
+
+    # @req REQ-FC-002
+    it "honors explicit fibers_per_process, fails closed on invalid values, and clamps to RAM when enabled":
+        step("Verify explicit positive N, flag precedence over env, and fail-closed errors")
+        val input = FiberSizerInputV1(
+            cores: 8,
+            avail_ram_bytes: 4 * 1024 * 1024 * 1024,
+            reserve_ram_bytes: 1 * 1024 * 1024 * 1024,
+            per_fiber_peak_bytes: 1 * 1024 * 1024 * 1024,
+            cpu_us: 10000,
+            io_us: 2000,
+            wait_us: 1000)
+        expect(fibers_arg_from_cli_v1(["--threads=4", "--fibers-per-process=6"])).to_equal("6")
+        val rec_n = resolve_fibers_per_process_v1("6", "2", input, false)
+        expect(rec_n.ok).to_equal(true)
+        expect(rec_n.mode).to_equal(FIBER_SIZE_MODE_EXPLICIT_V1)
+        expect(rec_n.requested_fibers).to_equal(6)
+        expect(rec_n.resolved_fibers).to_equal(6)
+        expect(rec_n.ram_clamped).to_equal(false)
+
+        val rec_clamped = resolve_fibers_per_process_v1("", "6", input, true)
+        expect(rec_clamped.ok).to_equal(true)
+        expect(rec_clamped.mode).to_equal(FIBER_SIZE_MODE_EXPLICIT_V1)
+        expect(rec_clamped.requested_fibers).to_equal(6)
+        expect(rec_clamped.resolved_fibers).to_equal(3)
+        expect(rec_clamped.ram_clamped).to_equal(true)
+        expect(rec_clamped.reason_code).to_equal("explicit-ram-clamped")
+
+        val bad_zero = resolve_fibers_per_process_v1("0", "", input, false)
+        expect(bad_zero.ok).to_equal(false)
+        expect(bad_zero.error).to_contain("invalid explicit")
+
+        val bad_neg = resolve_fibers_per_process_v1("-4", "", input, false)
+        expect(bad_neg.ok).to_equal(false)
+
+        val bad_text = resolve_fibers_per_process_v1("abc", "", input, false)
+        expect(bad_text.ok).to_equal(false)
+
+    # @req REQ-FC-003
+    it "computes optimal auto fibers across CPU-bound, IO-bound, and RAM-constrained regimes":
+        step("Verify CPU-bound regime (r_io < 0.25)")
+        val cpu_in = FiberSizerInputV1(
+            cores: 8,
+            avail_ram_bytes: 64 * 1024 * 1024 * 1024,
+            reserve_ram_bytes: 4 * 1024 * 1024 * 1024,
+            per_fiber_peak_bytes: 512 * 1024 * 1024,
+            cpu_us: 100000,
+            io_us: 5000,
+            wait_us: 5000)
+        val cpu_rec = compute_optimal_fibers_per_process_v1(cpu_in)
+        expect(cpu_rec.ok).to_equal(true)
+        expect(cpu_rec.compile_fibers).to_equal(9)
+        expect(cpu_rec.io_fibers).to_equal(16)
+        expect(cpu_rec.ram_clamped).to_equal(false)
+
+        step("Verify IO/wait-bound regime caps compile_fibers at 2*C and scales io_fibers to 4*C")
+        val io_in = FiberSizerInputV1(
+            cores: 8,
+            avail_ram_bytes: 64 * 1024 * 1024 * 1024,
+            reserve_ram_bytes: 4 * 1024 * 1024 * 1024,
+            per_fiber_peak_bytes: 512 * 1024 * 1024,
+            cpu_us: 120000,
+            io_us: 35000,
+            wait_us: 461000)
+        val io_rec = resolve_fibers_per_process_v1("auto", "", io_in, false)
+        expect(io_rec.ok).to_equal(true)
+        expect(io_rec.mode).to_equal(FIBER_SIZE_MODE_AUTO_V1)
+        expect(io_rec.compile_fibers).to_equal(16)
+        expect(io_rec.io_fibers).to_equal(32)
+        expect(io_rec.ram_clamped).to_equal(false)
+
+        step("Verify RAM-constrained P3a regime clamps concurrency cleanly")
+        val ram_in = FiberSizerInputV1(
+            cores: 20,
+            avail_ram_bytes: 128 * 1024 * 1024 * 1024,
+            reserve_ram_bytes: 16 * 1024 * 1024 * 1024,
+            per_fiber_peak_bytes: 14 * 1024 * 1024 * 1024,
+            cpu_us: 10000000,
+            io_us: 500000,
+            wait_us: 500000)
+        val ram_rec = compute_optimal_fibers_per_process_v1(ram_in)
+        expect(ram_rec.ok).to_equal(true)
+        expect(ram_rec.compile_fibers).to_equal(8)
+        expect(ram_rec.mem_cap_fibers).to_equal(8)
+        expect(ram_rec.ram_clamped).to_equal(true)
+        expect(ram_rec.reason_code).to_equal("ram-clamped")
+        val pool_cfg = carbon_pool_config_for_recommendation_v1(2, ram_rec)
+        expect(pool_cfg.fibers_per_process).to_equal(8)
+
+    # @req REQ-FC-004 REQ-FC-005
+    it "launches multiple compiler fibers in 1 process with 0 unit subprocess spawns and aggregates CPU/IO/wait telemetry":
+        step("Execute 4 units in 1 process via CompilerFiberLauncherV1")
+        val units = [
+            _fc_unit("u_z", 2048, "scc0", []),
+            _fc_unit("u_a", 4096, "scc0", []),
+            _fc_unit("u_m", 3072, "scc1", ["u_a"]),
+            _fc_unit("u_b", 1024, "scc0", [])
+        ]
+        val cfg = CompilerFiberLaunchConfigV1(
+            fibers_mode_arg: "auto",
+            fibers_env_raw: "",
+            sizer_input: FiberSizerInputV1(
+                cores: 4,
+                avail_ram_bytes: 16 * 1024 * 1024 * 1024,
+                reserve_ram_bytes: 2 * 1024 * 1024 * 1024,
+                per_fiber_peak_bytes: 512 * 1024 * 1024,
+                cpu_us: 120000,
+                io_us: 35000,
+                wait_us: 461000),
+            clamp_explicit_to_ram: true,
+            mem_budget_bytes: 1048576,
+            max_byte_tokens: 65536)
+        var launcher = CompilerFiberLauncherV1.create(cfg)
+        val res = launcher.launch(units, _fc_stage_sim)
+        expect(res.ok).to_equal(true)
+        expect(res.unit_subprocess_spawns).to_equal(0)
+        expect(res.units_compiled).to_equal(4)
+        expect(res.fibers_launched).to_equal(4)
+        expect(res.active_fiber_peak).to_be_greater_than(1)
+        expect(res.artifacts.len()).to_equal(4)
+        expect(res.artifacts[0].unit_id).to_equal("u_a")
+        expect(res.artifacts[1].unit_id).to_equal("u_b")
+        expect(res.artifacts[2].unit_id).to_equal("u_m")
+        expect(res.artifacts[3].unit_id).to_equal("u_z")
+        expect(res.aggregate_profile.cpu_us).to_equal(48000)
+        expect(res.aggregate_profile.file_io_us).to_equal(10000)
+        expect(res.aggregate_profile.wait_us).to_equal(3200)
+        expect(res.aggregate_profile.arena_peak_bytes).to_equal(32768)
+
+    # @req REQ-FC-006
+    it "emits deterministic SDN receipts and cleans up cleanly on mid-flight fiber failure":
+        step("Verify SDN profile receipt schema and keys")
+        val units = [
+            _fc_unit("u_b", 2048, "scc0", []),
+            _fc_unit("u_a", 2048, "scc0", [])
+        ]
+        val cfg = CompilerFiberLaunchConfigV1(
+            fibers_mode_arg: "",
+            fibers_env_raw: "",
+            sizer_input: FiberSizerInputV1(
+                cores: 4, avail_ram_bytes: 8 * 1024 * 1024 * 1024,
+                reserve_ram_bytes: 1024 * 1024 * 1024, per_fiber_peak_bytes: 256 * 1024 * 1024,
+                cpu_us: 10000, io_us: 2000, wait_us: 1000),
+            clamp_explicit_to_ram: true,
+            mem_budget_bytes: 1048576,
+            max_byte_tokens: 65536)
+        val ok_res = compiler_fiber_launch_v1(cfg, units, _fc_stage_sim)
+        expect(ok_res.ok).to_equal(true)
+        expect(ok_res.recommendation.resolved_fibers).to_equal(2)
+        expect(ok_res.sdn_receipt).to_contain("schema: \"simple-compiler-fiber-launch-v1\"")
+        expect(ok_res.sdn_receipt).to_contain("mode: \"default\"")
+        expect(ok_res.sdn_receipt).to_contain("resolved_fibers: 2")
+        expect(ok_res.sdn_receipt).to_contain("unit_subprocess_spawns: 0")
+        expect(ok_res.sdn_receipt).to_contain("unit_profiles |unit_id, fiber_id, cpu_us, file_io_us, wait_us, arena_peak_bytes|")
+
+        step("Verify fail-closed cleanup on mid-flight error")
+        val fail_res = compiler_fiber_launch_v1(cfg, units, _fc_stage_fail_on_u_b)
+        expect(fail_res.ok).to_equal(false)
+        expect(fail_res.unit_subprocess_spawns).to_equal(0)
+        expect(fail_res.error).to_contain("simulated fiber failure on u_b")
+        expect(fail_res.sdn_receipt).to_contain("ok: false")

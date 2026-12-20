@@ -1,0 +1,1210 @@
+# Core Interpreter — Runtime Module Loader
+#
+# Enables runtime resolution of `use` statements without requiring symlinks.
+# Mirrors compile-time module loading but operates within interpreter context.
+#
+# Key responsibilities:
+# 1. Module tracking (loaded and deferred modules)
+# 2. Load and parse module source files
+# 3. Extract exported functions from module AST
+# 4. Register functions in interpreter's function table
+# 5. GC family boundary warnings
+#
+# Path resolution is in module_loader_resolve.spl.
+
+# Explicit owners for names the seed resolved through its flat namespace;
+# the pure-Simple HIR resolves per module and reported them as unresolved.
+use compiler.core.ast.{DECL_CLASS}
+use compiler.core.interpreter.eval_state.{eval_had_error, eval_toplevel_owner}
+use compiler.core.interpreter.eval.{eval_set_error}
+use compiler.core.frontend.{core_frontend_parse_isolated, core_frontend_parse_append}
+use compiler.core.ast.{
+    decl_fn,
+    decl_get_body,
+    decl_get_fields,
+    decl_get_imports,
+    decl_get_name,
+    decl_get_ret_type,
+    decl_get_tag,
+    module_get_decls,
+    module_get_path
+}
+use compiler.common.gc_config.{is_nogc_family, is_gc_family, is_noalloc_family, is_allocating_family}
+use compiler.core.interpreter.eval_state.{eval_warnings}
+use compiler.common.diagnostics.interpreter_policy_ids.{interpreter_policy_tag}
+use compiler.core.interpreter.eval_tables.{
+    func_register_return_type, func_table_lookup, func_table_register,
+    func_table_register_owned, func_import_binding_register, func_import_binding_lookup,
+    func_import_binding_names, func_resolve_for_caller,
+    func_module_namespace_register, func_module_namespace_lookup,
+    struct_table_lookup, struct_table_register, struct_table_register_owned,
+    decl_owner_file_set, func_register_ordered_query_method_v1
+}
+use compiler.core.interpreter.interp_resource_tracker.{
+    irt_begin_module,
+    irt_init,
+    irt_track_enum,
+    irt_track_func_owned,
+    irt_track_struct_owned,
+    irt_unload_module
+}
+use std.io_runtime.{env_get_opt, file_exists, file_read_result}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+
+var _gc_warning_trace_state: i64 = -1
+
+@always_inline
+fn gc_warning_trace_enabled() -> bool:
+    if _gc_warning_trace_state < 0:
+        _gc_warning_trace_state = if env_get_opt("SIMPLE_COMPILER_TRACE") == Some("1"): 1 else: 0
+    _gc_warning_trace_state == 1
+use compiler.core.interpreter.module_loader_resolve.{resolve_module_path, module_resolve_cache_reset}
+use compiler.core.interpreter.module_loader_lazy.{lazy_parse_enabled, lazy_in_fallback, load_module_lazy, lazy_release_module, lazy_env_cache_reset}
+use compiler.core.interpreter.eval_decls.{eval_decl}
+use compiler.core.interpreter.env.{env_lookup}
+
+# AST Declaration Tags (from ast.spl)
+pub val DECL_FN = 1
+val DECL_EXTERN_FN = 2
+pub val DECL_STRUCT = 3
+pub val DECL_VAL = 4
+pub val DECL_VAR = 5
+val DECL_USE = 6
+val DECL_EXPORT = 7
+pub val DECL_ENUM = 8
+val DECL_IMPL = 9
+val DECL_CLI = 13
+val DECL_AOP_ADVICE = 14
+val DECL_ARCH_RULE = 16
+val DECL_LAZY_VAL = 12     # lazy val name = expr (mirrors ast.spl DECL_LAZY_VAL)
+val DECL_TYPE_ALIAS = 17   # type X = Y (mirrors ast.spl DECL_TYPE_ALIAS)
+
+# Helper struct for building CoreDecl (defined in ast_types.spl)
+# Since we can't use generics at runtime, we construct these manually
+struct ModuleDeclInfo:
+    tag: i64
+    name: text
+    imports: [text]
+    ret_type: i64
+
+fn make_decl_info(tag: i64, name: text, imports: [text], ret_type: i64) -> ModuleDeclInfo:
+    ModuleDeclInfo(tag: tag, name: name, imports: imports, ret_type: ret_type)
+
+fn get_decl_info(did: i64) -> ModuleDeclInfo:
+    # Build ModuleDeclInfo from AST arena using accessor functions
+    val tag = decl_get_tag(did)
+    val name = decl_get_name(did)
+    val imports = decl_get_imports(did)
+    val ret_type = decl_get_ret_type(did)
+    make_decl_info(tag, name, imports, ret_type)
+
+# ===== Loaded Module Tracking =====
+
+# Parallel arrays to track loaded modules (no generics at runtime)
+var loaded_module_paths: [text] = []
+var loaded_module_file_paths: [text] = []
+
+fn loaded_module_paths_snapshot() -> [text]:
+    loaded_module_paths
+
+fn loaded_module_file_paths_snapshot() -> [text]:
+    loaded_module_file_paths
+var loaded_module_exports: [[text]] = []
+# Dict for O(1) module loaded check
+var loaded_module_set: Dict<text, bool> = {}
+# PERF (2026-08-21): file_path -> FIRST index in the parallel arrays, and
+# module_name -> file_path. Without these, `module_find_by_file_path` (reached
+# from `module_alias_loaded` on EVERY import) and `module_get_file_path` walked
+# `loaded_module_file_paths` linearly, so a run that loads N modules with M
+# imports cost O(N*M) interpreted iterations. Both fall back to the linear scan
+# when the memoized index names a module that has since been unloaded, so the
+# observable semantics (first *currently loaded* match wins) are unchanged.
+# Pinned by test/01_unit/compiler/frontend/module_registry_lookup_o1_spec.spl.
+var loaded_module_file_index: Dict<text, i64> = {}
+var loaded_module_name_to_file: Dict<text, text> = {}
+var loaded_name_to_idx: Dict<text, i64> = {}
+var loaded_file_to_idxs: Dict<text, [i64]> = {}
+# Counts elements visited by the linear fallback. A registry that is O(1) per
+# lookup leaves this at 0; the spec asserts on it rather than on wall time.
+var loaded_module_scan_steps: i64 = 0
+
+pub fn module_registry_scan_steps() -> i64:
+    """Elements visited by the linear registry fallback since init (perf probe)."""
+    loaded_module_scan_steps
+
+# ===== Deferred (Lazy) Module Tracking =====
+
+var deferred_module_names: [text] = []
+var deferred_module_files: [text] = []
+var deferred_module_imports: [[text]] = []
+var deferred_active: [bool] = []
+var deferred_module_set: Dict<text, bool> = {}
+var deferred_module_seen: Dict<text, bool> = {}
+var deferred_key_idx: Dict<text, i64> = {}
+var deferred_by_caller_sym: Dict<text, [i64]> = {}
+var deferred_wildcards_by_caller: Dict<text, [i64]> = {}
+var deferred_slots_by_name: Dict<text, [i64]> = {}
+var deferred_name_active_count: Dict<text, i64> = {}
+
+fn deferred_module_key(name: text, current_file: text) -> text:
+    name.byte_len().to_text() + ":" + name + "|" + current_file
+
+fn deferred_caller_sym_key(caller: text, sym: text) -> text:
+    caller.byte_len().to_text() + ":" + caller + "|" + sym
+
+fn _deferred_deactivate_slot(idx: i64, key: text, name: text):
+    if idx < 0 or idx >= deferred_active.len():
+        return
+    if not deferred_active[idx]:
+        return
+    deferred_active[idx] = false
+    deferred_module_set[key] = false
+    val prev = deferred_name_active_count[name] ?? 0
+    val next_count = if prev > 0: prev - 1 else: 0
+    deferred_name_active_count[name] = next_count
+    if next_count == 0:
+        deferred_module_seen[name] = false
+
+fn _deferred_deactivate_by_module(name: text):
+    if not deferred_slots_by_name.has(name):
+        return
+    for idx in deferred_slots_by_name[name]:
+        if idx >= 0 and idx < deferred_active.len() and deferred_active[idx]:
+            val key = deferred_module_key(name, deferred_module_files[idx])
+            _deferred_deactivate_slot(idx, key, name)
+    val empty_slots: [i64] = []
+    deferred_slots_by_name[name] = empty_slots
+
+pub fn register_deferred_module(name: text, current_file: text, imported_names: [text]):
+    val key = deferred_module_key(name, current_file)
+    if deferred_key_idx.has(key):
+        val existing = deferred_key_idx[key]
+        if existing >= 0 and existing < deferred_active.len() and deferred_active[existing]:
+            return
+    val idx = deferred_module_names.len()
+    deferred_module_names.push(name)
+    deferred_module_files.push(current_file)
+    deferred_module_imports.push(imported_names)
+    deferred_active.push(true)
+    deferred_key_idx[key] = idx
+    deferred_module_set[key] = true
+    deferred_module_seen[name] = true
+    deferred_name_active_count[name] = (deferred_name_active_count[name] ?? 0) + 1
+    var name_slots = if deferred_slots_by_name.has(name): deferred_slots_by_name[name] else: []
+    name_slots.push(idx)
+    deferred_slots_by_name[name] = name_slots
+    if imported_names.len() == 0:
+        var wlist = if deferred_wildcards_by_caller.has(current_file): deferred_wildcards_by_caller[current_file] else: []
+        wlist.push(idx)
+        deferred_wildcards_by_caller[current_file] = wlist
+    else:
+        for imported_name in imported_names:
+            val local_sym = func_import_binding_names(imported_name).1
+            if local_sym == "*":
+                var wlist = if deferred_wildcards_by_caller.has(current_file): deferred_wildcards_by_caller[current_file] else: []
+                wlist.push(idx)
+                deferred_wildcards_by_caller[current_file] = wlist
+            elif local_sym != "":
+                val sym_key = deferred_caller_sym_key(current_file, local_sym)
+                var slist = if deferred_by_caller_sym.has(sym_key): deferred_by_caller_sym[sym_key] else: []
+                slist.push(idx)
+                deferred_by_caller_sym[sym_key] = slist
+
+fn is_deferred_module(name: text) -> i64:
+    if deferred_module_seen.has(name) and deferred_module_seen[name] == true:
+        return 1
+    0
+
+fn force_deferred_module(name: text, caller_file: text) -> i64:
+    # Find the deferred module entry and load it in O(1)
+    val key = deferred_module_key(name, caller_file)
+    if not deferred_key_idx.has(key):
+        return 0
+    val idx = deferred_key_idx[key]
+    if idx < 0 or idx >= deferred_active.len() or not deferred_active[idx]:
+        return 0
+    val current_file = deferred_module_files[idx]
+    val imported_names = deferred_module_imports[idx]
+    var load_result: i64 = 0
+    if imported_names.len() == 0:
+        load_result = load_module(name, current_file)
+    else:
+        load_result = load_module_selective_with_unbraced_alias(
+            name, imported_names, current_file)
+    if load_result == 1 and imported_names.len() == 0:
+        module_bind_exports_for_caller(name, current_file)
+    # Remove from deferred set (mark inactive tombstone) and release any lazy slot
+    _deferred_deactivate_slot(idx, key, name)
+    lazy_release_module(name)
+    load_result
+
+fn _deferred_symbol_materialized(symbol_name: text, caller_file: text) -> bool:
+    val fn_decl = func_table_lookup(symbol_name)
+    val bound_decl = func_resolve_for_caller(caller_file, symbol_name)
+    val namespace_owner = func_module_namespace_lookup(caller_file, symbol_name)
+    val struct_decl = struct_table_lookup(symbol_name)
+    val global_vid = env_lookup(symbol_name)
+    fn_decl >= 0 or bound_decl >= 0 or namespace_owner != "" or struct_decl >= 0 or global_vid >= 0
+
+pub fn try_force_any_deferred_for(symbol_name: text, caller_file: text) -> i64:
+    # Probe O(1) reverse indices: exact (caller, symbol) first, then caller wildcards.
+    val sym_key = deferred_caller_sym_key(caller_file, symbol_name)
+    if deferred_by_caller_sym.has(sym_key):
+        val sym_slots = deferred_by_caller_sym[sym_key]
+        var has_dead = false
+        var hit = false
+        for idx in sym_slots:
+            if idx < 0 or idx >= deferred_active.len() or not deferred_active[idx]:
+                has_dead = true
+                continue
+            val mod_name = deferred_module_names[idx]
+            val ok = force_deferred_module(mod_name, caller_file)
+            has_dead = true
+            if ok == 1 and _deferred_symbol_materialized(symbol_name, caller_file):
+                hit = true
+                break
+        if has_dead:
+            var kept: [i64] = []
+            for idx in sym_slots:
+                if idx >= 0 and idx < deferred_active.len() and deferred_active[idx]:
+                    kept.push(idx)
+            deferred_by_caller_sym[sym_key] = kept
+        if hit:
+            return 1
+    if deferred_wildcards_by_caller.has(caller_file):
+        val wild_slots = deferred_wildcards_by_caller[caller_file]
+        var has_dead_wild = false
+        var hit_wild = false
+        for idx in wild_slots:
+            if idx < 0 or idx >= deferred_active.len() or not deferred_active[idx]:
+                has_dead_wild = true
+                continue
+            val mod_name = deferred_module_names[idx]
+            val ok = force_deferred_module(mod_name, caller_file)
+            has_dead_wild = true
+            if ok == 1 and _deferred_symbol_materialized(symbol_name, caller_file):
+                hit_wild = true
+                break
+        if has_dead_wild:
+            var kept_wild: [i64] = []
+            for idx in wild_slots:
+                if idx >= 0 and idx < deferred_active.len() and deferred_active[idx]:
+                    kept_wild.push(idx)
+            deferred_wildcards_by_caller[caller_file] = kept_wild
+        if hit_wild:
+            return 1
+    0
+
+pub fn module_loader_init():
+    loaded_module_paths = []
+    loaded_module_file_paths = []
+    loaded_module_exports = []
+    loaded_module_set = {}
+    loaded_module_file_index = {}
+    loaded_module_name_to_file = {}
+    loaded_name_to_idx = {}
+    loaded_file_to_idxs = {}
+    loaded_module_scan_steps = 0
+    deferred_module_names = []
+    deferred_module_files = []
+    deferred_module_imports = []
+    deferred_active = []
+    deferred_module_set = {}
+    deferred_module_seen = {}
+    deferred_key_idx = {}
+    deferred_by_caller_sym = {}
+    deferred_wildcards_by_caller = {}
+    deferred_slots_by_name = {}
+    deferred_name_active_count = {}
+    _gc_warn_emitted = {}
+    _gc_warning_trace_state = -1
+    _use_warning_emitted = {}
+    _module_surface_provided = {}
+    _module_surface_recorded = {}
+    _module_surface_opaque = {}
+    _module_surface_keys_by_file = {}
+    _in_flight_modules = {}
+    _in_flight_val_names = {}
+    module_resolve_cache_reset()
+    lazy_env_cache_reset()
+    irt_init()
+
+var _in_flight_modules: Dict<text, bool> = {}
+var _in_flight_val_names: Dict<text, bool> = {}
+
+pub fn module_mark_in_flight(resolved_path: text, decls: [i64]):
+    if resolved_path == "":
+        return
+    _in_flight_modules[resolved_path] = true
+    for did in decls:
+        val tag = decl_get_tag(did)
+        if tag == DECL_VAL or tag == DECL_VAR:
+            val name = decl_get_name(did)
+            if name != "" and not name.starts_with("_expr_"):
+                _in_flight_val_names[resolved_path + "|" + name] = true
+
+pub fn module_clear_in_flight(resolved_path: text):
+    if resolved_path == "":
+        return
+    _in_flight_modules[resolved_path] = false
+
+# reason: internal module-loader in-flight status predicate across interpreter split modules
+@allow(primitive_api)
+pub fn module_is_in_flight(resolved_path: text) -> bool:
+    resolved_path != "" and _in_flight_modules.has(resolved_path) and _in_flight_modules[resolved_path] == true
+
+# reason: internal circular top-level value import guard across module_loader_core/eval_decls
+@allow(primitive_api)
+pub fn module_check_circular_value_import(module_name: text, owner_file: text, imported_names: [text], caller_file: text) -> bool:
+    if imported_names.len() == 0 or not module_is_in_flight(owner_file):
+        return false
+    for item in imported_names:
+        val source_name = func_import_binding_names(item).0
+        if source_name != "" and _in_flight_val_names.has(owner_file + "|" + source_name) and _in_flight_val_names[owner_file + "|" + source_name] == true:
+            eval_set_error("circular import: '" + source_name + "' from module '" + module_name + "' is not yet initialized (cycle via " + caller_file + ")")
+            return true
+    false
+
+fn module_is_loaded(module_path: text) -> i64:
+    if not loaded_module_set.has(module_path):
+        return 0
+    if loaded_module_set[module_path] == true:
+        return 1
+    0
+
+pub fn module_mark_loaded(module_path: text, file_path: text, exports: [text]):
+    val idx = loaded_module_paths.len()
+    loaded_module_paths.push(module_path)
+    loaded_module_file_paths.push(file_path)
+    loaded_module_exports.push(exports)
+    loaded_module_set[module_path] = true
+    loaded_name_to_idx[module_path] = idx
+    loaded_module_name_to_file[module_path] = file_path
+    if file_path != "":
+        var flist = if loaded_file_to_idxs.has(file_path): loaded_file_to_idxs[file_path] else: []
+        flist.push(idx)
+        loaded_file_to_idxs[file_path] = flist
+        val prev_idx = loaded_module_file_index[file_path] ?? -1
+        if prev_idx < 0 or module_is_loaded(loaded_module_paths[prev_idx]) == 0:
+            loaded_module_file_index[file_path] = idx
+
+fn module_get_file_path(module_name: text) -> text:
+    if loaded_name_to_idx.has(module_name):
+        val idx = loaded_name_to_idx[module_name]
+        if idx >= 0:
+            return loaded_module_file_paths[idx]
+        return ""
+    if loaded_module_name_to_file.has(module_name):
+        return loaded_module_name_to_file[module_name]
+    var i: i64 = 0
+    for path in loaded_module_paths:
+        loaded_module_scan_steps = loaded_module_scan_steps + 1
+        if path == module_name:
+            return loaded_module_file_paths[i]
+        i = i + 1
+    ""
+
+fn module_find_by_file_path(file_path: text) -> i64:
+    if file_path == "":
+        return -1
+    # Fast path: O(1) index maintained cleanly across load and unload.
+    if loaded_module_file_index.has(file_path):
+        val hit = loaded_module_file_index[file_path]
+        if hit < 0:
+            return -1
+        if module_is_loaded(loaded_module_paths[hit]) == 1:
+            return hit
+        return -1
+    -1
+
+fn module_alias_loaded(alias_name: text, file_path: text) -> i64:
+    val existing_idx = module_find_by_file_path(file_path)
+    if existing_idx < 0:
+        return 0
+    if module_is_loaded(alias_name) == 1:
+        return 1
+    val exports = loaded_module_exports[existing_idx]
+    module_mark_loaded(alias_name, file_path, exports)
+    1
+
+pub fn module_bind_exports_for_caller(module_name: text, caller_file: text):
+    val owner_file = module_get_file_path(module_name)
+    val owner_index = module_find_by_file_path(owner_file)
+    if owner_index < 0:
+        return
+    # Full-module imports expose their source namespace as well as bare
+    # exports. Keep the selected physical owner: a facade can forward members
+    # through its own import bindings without borrowing the flat table's last
+    # definition or replacing the namespace with its final dependency.
+    val module_parts = module_name.split(".")
+    if module_parts.len() > 0:
+        func_module_namespace_register(
+            caller_file, module_parts[module_parts.len() - 1], owner_file)
+    for name in loaded_module_exports[owner_index]:
+        if name != "" and name != "*" and not name.ends_with(".*"):
+            # A broad import must not replace a caller's explicit item binding.
+            if func_import_binding_lookup(caller_file, name) == "":
+                func_import_binding_register(caller_file, name, owner_file)
+
+# ===== Module Load Depth Guard =====
+
+var _module_load_depth: i64 = 0
+val _MODULE_LOAD_MAX_DEPTH = 16
+
+# ===== Import-Admission Fail-Closed Switch (WP-10, aerospace hardening) =====
+#
+# doc/03_plan/language/assurance/aerospace_hardening_plan_2026-08-07.md WP-10,
+# plan premise 8: the lenient fallback below (an unresolvable module whose
+# every requested name is ALREADY registered elsewhere is accepted anyway) is
+# the actual leniency in the unresolved-identifier chain -- HIR own
+# identifier lowering hard-errors correctly (hir_lowering/expressions.spl:398)
+# but a module can still get IN through this import-admission path. Under the
+# critical assurance profile that fallback must not run: an unresolvable
+# import is a hard failure, matching the caller existing "failed to load
+# module" error path (eval_decls.spl DECL_USE handling). Default is false
+# (today lenient behaviour, unchanged for every other profile) so this is
+# opt-in exactly like match_fallthrough_abort next to it in eval_tables.spl.
+# Set via eval_apply_assurance_profile (eval_decls.spl), never read directly
+# from the env var here -- same latch fix as premise 5b.
+var _import_admission_deny: bool = false
+
+fn import_admission_set_deny(enabled: bool):
+    _import_admission_deny = enabled
+
+fn import_admission_get_deny() -> bool:
+    _import_admission_deny
+
+# ===== Module Loading =====
+
+fn load_module_source(file_path: text) -> Result<text, text>:
+    # Read module source file
+    file_read_result(file_path)
+
+fn parse_module_ast(source: text, path: text) -> i64:
+    # Parse module into AST using APPEND mode to preserve caller's AST.
+    # Returns 1 on success, 0 on failure.
+    if core_frontend_parse_append(source, path):
+        return 1
+    0
+
+fn extract_module_exports(decls: [i64]) -> [text]:
+    # Extract exported function names from parsed module
+    # Scans all declarations for DECL_EXPORT statements
+
+    var exports: [text] = []
+    var export_all = 0
+
+    # First pass: check for export statements
+    for did in decls:
+        val tag = decl_get_tag(did)
+
+        if tag == DECL_EXPORT:
+            # Get exported names from decl_imports field
+            val names = decl_get_imports(did)
+            for name in names:
+                exports.push(name)
+
+    # If no explicit exports found, export all functions
+    if exports.len() == 0:
+        export_all = 1
+
+    if export_all == 1:
+        for did in decls:
+            val tag = decl_get_tag(did)
+
+            if tag == DECL_FN:
+                val name = decl_get_name(did)
+                exports.push(name)
+            # Classes too: a glob/whole-module import binds each class name
+            # to this owner, so a same-named class of a later module cannot
+            # take the caller's bare name (owner decision 2026-11-27).
+            if tag == DECL_STRUCT:
+                exports.push(decl_get_name(did))
+
+    exports
+
+fn register_module_functions(decls: [i64], mod_path: text):
+    # Register all module functions in interpreter's function table
+    # This makes them available for calls
+
+    # Classes first: a module's `Type__method` registration must already see
+    # whether `Type` is a class name several modules declare (owner-keyed
+    # dispatch, see _ftr_is_shared_class_method), whatever the decl order.
+    for did in decls:
+        if decl_get_tag(did) == DECL_STRUCT:
+            val name = decl_get_name(did)
+            struct_table_register(name, did)
+            struct_table_register_owned(mod_path, name, did)
+            irt_track_struct_owned(mod_path, name, did)
+
+    for did in decls:
+        val tag = decl_get_tag(did)
+
+        if tag == DECL_FN:
+            val name = decl_get_name(did)
+            val ret_type = decl_get_ret_type(did)
+            func_table_register(name, did)
+            func_table_register_owned(mod_path, name, did)
+            func_register_return_type(name, ret_type)
+            # pure_interp_registry_2026-07-17: record the owning decl_id so a
+            # later bare-name collision from another module doesn't let this
+            # module's unload delete the OTHER module's live registration.
+            irt_track_func_owned(mod_path, name, did)
+            # coverage owner-attribution (pure-Simple counterpart of seed
+            # RC1/RC2): so decision/line probes fired while executing this
+            # function get filed under the module that DEFINED it, not the
+            # module that happens to be parsing right now.
+            decl_owner_file_set(did, mod_path)
+
+        if tag == DECL_EXTERN_FN:
+            val name = decl_get_name(did)
+            val ret_type = decl_get_ret_type(did)
+            func_register_return_type(name, ret_type)
+            irt_track_func_owned(mod_path, name, did)
+
+        if tag == DECL_IMPL:
+            val target = decl_get_name(did)
+            for method_id in decl_get_body(did):
+                val method_name = decl_get_name(method_id)
+                func_table_register(method_name, method_id)
+                func_table_register_owned(mod_path, method_name, method_id)
+                func_register_ordered_query_method_v1(target, method_name, method_id)
+                func_register_return_type(method_name, decl_get_ret_type(method_id))
+                irt_track_func_owned(mod_path, method_name, method_id)
+                # coverage owner-attribution — impl-block methods (RC1 equivalent).
+                decl_owner_file_set(method_id, mod_path)
+
+        if tag == DECL_ENUM:
+            val name = decl_get_name(did)
+            irt_track_enum(mod_path, name)
+
+# ===== Public API =====
+
+fn load_module_parse_only(module_name: text, current_file: text) -> i64:
+    # Parse a module by name without registering its symbols.
+    if _module_load_depth >= _MODULE_LOAD_MAX_DEPTH:
+        return 0
+    _module_load_depth = _module_load_depth + 1
+
+    val resolved_path = resolve_module_path(module_name, current_file)
+    if module_alias_loaded(module_name, resolved_path) == 1:
+        _module_load_depth = _module_load_depth - 1
+        return 1
+    check_gc_family_boundary(current_file, resolved_path, module_name)
+
+    val source = match load_module_source(resolved_path):
+        case Ok(content): content
+        case Err(_):
+            _module_load_depth = _module_load_depth - 1
+            return 0
+    if source == "":
+        _module_load_depth = _module_load_depth - 1
+        return 0
+
+    val parse_ok = parse_module_ast(source, resolved_path)
+    _module_load_depth = _module_load_depth - 1
+    parse_ok
+
+fn load_module_register_only(module_name: text, current_file: text) -> i64:
+    # Parse a module and register its symbols without evaluating a caller module.
+    if module_is_loaded(module_name) == 1:
+        return 1
+    if _module_load_depth >= _MODULE_LOAD_MAX_DEPTH:
+        return 0
+    _module_load_depth = _module_load_depth + 1
+
+    val resolved_path = resolve_module_path(module_name, current_file)
+    if module_alias_loaded(module_name, resolved_path) == 1:
+        _module_load_depth = _module_load_depth - 1
+        return 1
+    check_gc_family_boundary(current_file, resolved_path, module_name)
+
+    val source = match load_module_source(resolved_path):
+        case Ok(content): content
+        case Err(_):
+            _module_load_depth = _module_load_depth - 1
+            return 0
+    if source == "":
+        _module_load_depth = _module_load_depth - 1
+        return 0
+
+    val decl_start = module_get_decls().len()
+    val parse_ok = parse_module_ast(source, resolved_path)
+    if parse_ok == 0:
+        _module_load_depth = _module_load_depth - 1
+        return 0
+
+    irt_begin_module(module_name)
+    val appended_decls = module_get_decls()[decl_start:module_get_decls().len()]
+    for appended_did in appended_decls:
+        decl_owner_file_set(appended_did, resolved_path)
+    val exports = extract_module_exports(appended_decls)
+    register_module_functions(appended_decls, resolved_path)
+    module_mark_loaded(module_name, resolved_path, exports)
+    record_module_surface(resolved_path, appended_decls)
+
+    _module_load_depth = _module_load_depth - 1
+    1
+
+fn load_module(module_name: text, current_file: text) -> i64:
+    # Load a module by name and register its exports
+    # Returns 1 on success, 0 on failure
+
+    # Check if already loaded
+    if module_is_loaded(module_name) == 1:
+        return 1
+
+    # Lazy parsing mode (SIMPLE_LAZY_PARSE=1): outline-first deferred load.
+    # load_module_lazy re-enters here with its fallback flag set when it
+    # needs the real whole-file parse (materialization or scan failure).
+    if lazy_parse_enabled() == 1 and lazy_in_fallback() == 0:
+        return load_module_lazy(module_name, current_file)
+
+    # Depth guard: prevent runaway transitive loading
+    if _module_load_depth >= _MODULE_LOAD_MAX_DEPTH:
+        return 0
+    _module_load_depth = _module_load_depth + 1
+
+    # Resolve module path
+    val resolved_path = resolve_module_path(module_name, current_file)
+    if module_alias_loaded(module_name, resolved_path) == 1:
+        _module_load_depth = _module_load_depth - 1
+        return 1
+    if module_is_in_flight(resolved_path):
+        module_mark_loaded(module_name, resolved_path, [])
+        _module_load_depth = _module_load_depth - 1
+        return 1
+
+    # Check GC family boundary compatibility (warnings only)
+    check_gc_family_boundary(current_file, resolved_path, module_name)
+
+    # Load source
+    val source = match load_module_source(resolved_path):
+        case Ok(content): content
+        case Err(_):
+            _module_load_depth = _module_load_depth - 1
+            return 0
+    if source == "":
+        _module_load_depth = _module_load_depth - 1
+        return 0
+
+    # Parse module (append mode — preserves caller's AST)
+    val decl_start = module_get_decls().len()
+    val parse_ok = parse_module_ast(source, resolved_path)
+    if parse_ok == 0:
+        _module_load_depth = _module_load_depth - 1
+        return 0
+
+    # Begin tracking this module for selective unload
+    irt_begin_module(module_name)
+
+    # Snapshot dependency declarations before recursive loads append another
+    # module to the shared AST arena. Facade modules commonly consist only of
+    # `export use ...`; registering their local declarations without loading
+    # those owners leaves every re-export undefined at execution time.
+    var dependency_modules: [text] = []
+    var dependency_imports: [[text]] = []
+    val appended_decls = module_get_decls()[decl_start:module_get_decls().len()]
+    # Every declaration, including use/val/var declarations, needs immutable
+    # provenance. Function-only attribution is insufficient once recursive
+    # imports append several modules to the shared AST arena.
+    for appended_did in appended_decls:
+        decl_owner_file_set(appended_did, resolved_path)
+    for dependency_did in appended_decls:
+        if decl_get_tag(dependency_did) == DECL_USE:
+            dependency_modules.push(decl_get_name(dependency_did))
+            dependency_imports.push(decl_get_imports(dependency_did))
+
+    # Extract exports
+    val exports = extract_module_exports(appended_decls)
+
+    # Register functions (also hooks into irt_track_*)
+    register_module_functions(appended_decls, resolved_path)
+
+    # Mark as loaded
+    module_mark_loaded(module_name, resolved_path, exports)
+
+    # Record the provided-name surface for the [use-warning] oracle while the
+    # freshly appended decl range is still in hand.
+    record_module_surface(resolved_path, appended_decls)
+    module_mark_in_flight(resolved_path, appended_decls)
+
+    # Resolve the snapshotted dependencies after marking this owner so cyclic
+    # facades terminate, but before returning success to the importing module.
+    var dependency_index: i64 = 0
+    for dependency_module in dependency_modules:
+        val requested = dependency_imports[dependency_index]
+        var dependency_ok = if requested.len() == 0:
+            load_module(dependency_module, resolved_path)
+        else:
+            load_module_selective_with_unbraced_alias(
+                dependency_module, requested, resolved_path)
+        # The core AST represents `use owner.member` as a dotted module with
+        # no explicit item list. Apply the same parent-selective fallback here
+        # as entry-module use evaluation; recursive facade loading must not
+        # reinterpret a member as a child file.
+        if dependency_ok == 0 and requested.len() == 0:
+            val dependency_dot = dependency_module.last_index_of(".")
+            if dependency_dot > 0 and dependency_dot + 1 < dependency_module.len():
+                val dependency_owner = dependency_module[0:dependency_dot]
+                val dependency_member = dependency_module[dependency_dot + 1:dependency_module.len()]
+                dependency_ok = load_module_selective(dependency_owner, [dependency_member], resolved_path)
+        if dependency_ok == 1 and requested.len() == 0:
+            module_bind_exports_for_caller(dependency_module, resolved_path)
+        if dependency_ok == 0:
+            module_clear_in_flight(resolved_path)
+            if not eval_had_error:
+                val dependency_path = resolve_module_path(dependency_module, resolved_path)
+                print "error: module dependency failed: {module_name} -> {dependency_module} ({dependency_path})"
+            # Failed provisional loads must not be returned as cached successes.
+            val _ = interp_unload_module(module_name)
+            _module_load_depth = _module_load_depth - 1
+            return 0
+        dependency_index = dependency_index + 1
+
+    # Imported modules own their global declarations. Registering functions is
+    # insufficient: their functions immediately read val/var state (the SPipe
+    # owner begins with suite_stack/current_suite), so initialize those owners
+    # once the dependency graph is registered.
+    # Their initializers run as top-level code of THIS module (not of the
+    # importer, and not of whatever module loaded last).
+    val init_saved_owner = eval_toplevel_owner
+    eval_toplevel_owner = resolved_path
+    for init_did in appended_decls:
+        val init_tag = decl_get_tag(init_did)
+        if init_tag == DECL_VAL or init_tag == DECL_VAR or init_tag == DECL_ENUM or init_tag == DECL_IMPL or init_tag == DECL_CLI:
+            val _ = eval_decl(init_did)
+            if eval_had_error:
+                module_clear_in_flight(resolved_path)
+                eval_toplevel_owner = init_saved_owner
+                print "error: module initialization failed: {module_name} ({resolved_path})"
+                val _ = interp_unload_module(module_name)
+                _module_load_depth = _module_load_depth - 1
+                return 0
+    eval_toplevel_owner = init_saved_owner
+    module_clear_in_flight(resolved_path)
+
+    _module_load_depth = _module_load_depth - 1
+    1
+
+pub fn load_module_selective_with_unbraced_alias(
+    module_name: text, imported_names: [text], current_file: text
+) -> i64:
+    # A trailing `as local` on an unbraced path is encoded as one selective
+    # item `whole.module.path:local`. Prefer the complete module whenever it
+    # exists. Only a genuine file miss permits parent-item interpretation.
+    if imported_names.len() == 1:
+        val names = func_import_binding_names(imported_names[0])
+        if names.0 == module_name and names.1 != module_name:
+            val last_dot = module_name.last_index_of(".")
+            val complete_module_exists = module_is_loaded(module_name) == 1 or
+                file_exists(resolve_module_path(module_name, current_file))
+            if complete_module_exists:
+                if load_module(module_name, current_file) == 0:
+                    return 0
+                func_module_namespace_register(
+                    current_file, names.1, module_get_file_path(module_name))
+                return 1
+            if last_dot > 0 and last_dot + 1 < module_name.len():
+                val parent_name = module_name[0:last_dot]
+                val member_name = module_name[last_dot + 1:module_name.len()]
+                if load_module(parent_name, current_file) == 0:
+                    return 0
+                val parent_file = module_get_file_path(parent_name)
+                val source_key = parent_file + "|" + member_name
+                val parent_recorded = _module_surface_recorded.has(parent_file) and _module_surface_recorded[parent_file] == true
+                val parent_opaque = _module_surface_opaque.has(parent_file) and _module_surface_opaque[parent_file] == true
+                val parent_provides = _module_surface_provided.has(source_key) and _module_surface_provided[source_key] == true
+                if parent_recorded and not parent_opaque and not parent_provides:
+                    return 0
+                return load_module_selective(
+                    parent_name, [member_name + ":" + names.1], current_file)
+    load_module_selective(module_name, imported_names, current_file)
+
+fn load_module_selective(module_name: text, imported_names: [text], current_file: text) -> i64:
+    # Load module and register requested names
+    # Returns 1 on success, 0 on failure
+
+    # Check if already loaded
+    if module_is_loaded(module_name) == 1:
+        # Loading and binding are distinct. A facade may have loaded the owner
+        # earlier, but this caller still needs its explicit names mapped to
+        # that owner's file; otherwise the flat bare-name table selects an
+        # unrelated later definition (observed: std.io_runtime.file_write
+        # dispatched to io.file_ops and called rt_file_write_text_at).
+        val existing_owner_file = module_get_file_path(module_name)
+        if module_check_circular_value_import(module_name, existing_owner_file, imported_names, current_file):
+            return 0
+        if check_unprovided_use_names(module_name, existing_owner_file, imported_names, current_file, strict_use_enabled()):
+            return 0
+        for existing_imported_name in imported_names:
+            func_import_binding_register(current_file, existing_imported_name, existing_owner_file)
+        return 1
+
+    # Full load FIRST. The requested module's own definitions must win.
+    # The old order skipped the load whenever every requested name was
+    # already in the (flat, bare-name) function table — so an unrelated
+    # module's same-named fn silently satisfied the import (sibling-module
+    # leak: file_size/ds_set_active family), and module_mark_loaded with an
+    # empty path poisoned later imports of OTHER names from this module.
+    # See doc/08_tracking/bug/mod_stub_local_file_ops_all_dead_correction_2026-08-07.md.
+    val load_ok = load_module(module_name, current_file)
+    if load_ok == 1:
+        val owner_file = module_get_file_path(module_name)
+        if module_check_circular_value_import(module_name, owner_file, imported_names, current_file):
+            return 0
+        if check_unprovided_use_names(module_name, owner_file, imported_names, current_file, strict_use_enabled()):
+            return 0
+        for imported_name in imported_names:
+            func_import_binding_register(current_file, imported_name, owner_file)
+        return 1
+
+    # Fallback (module file unresolvable only): if every requested name is
+    # already registered, treat them as built-ins and accept the import.
+    # Under critical (import_admission_set_deny(true)) this fallback is
+    # forbidden.
+    if _import_admission_deny or file_exists(resolve_module_path(module_name, current_file)):
+        return 0
+    var all_available = true
+    for name in imported_names:
+        if func_table_lookup(name) < 0:
+            all_available = false
+            break
+    if all_available and imported_names.len() > 0:
+        module_mark_loaded(module_name, "", imported_names)
+        return 1
+
+    0
+
+# ===== GC Family Boundary Warnings =====
+#
+# Runtime family compatibility matrix (warnings only, never blocks execution):
+#   common        → always compatible with everything
+#   nogc_*        → importing gc_* warns "GC module imported in no-GC context"
+#   nogc_*_noalloc → importing allocating family warns "Allocating module in no-alloc context"
+#   gc_*          → importing nogc_* is OK (superset)
+
+# Tracks which GC boundary warnings have already been emitted to avoid duplicates.
+var _gc_warn_emitted: {text: bool} = {}
+
+fn extract_runtime_family(resolved_path: text) -> text:
+    """Extract the runtime family from a resolved file path.
+
+    Looks for known lib subdirectory names in the path.
+    Returns one of: "nogc_async_mut", "nogc_async_immut", "nogc_sync_immut",
+                    "nogc_sync_mut", "common", "gc_async_mut",
+                    "gc_async_immut", "gc_sync_mut", "gc_sync_immut",
+                    "nogc_async_mut_noalloc", or ""
+
+    sdoctest:
+        expect(extract_runtime_family("src/lib/nogc_sync_mut/fs.spl")).to_equal("nogc_sync_mut")
+        expect(extract_runtime_family("src/lib/gc_async_mut/task.spl")).to_equal("gc_async_mut")
+        expect(extract_runtime_family("src/lib/common/text.spl")).to_equal("common")
+    """
+    if resolved_path.contains("/nogc_async_mut_noalloc/"):
+        return "nogc_async_mut_noalloc"
+    if resolved_path.contains("/nogc_async_mut/"):
+        return "nogc_async_mut"
+    if resolved_path.contains("/nogc_async_immut/"):
+        return "nogc_async_immut"
+    if resolved_path.contains("/nogc_sync_immut/"):
+        return "nogc_sync_immut"
+    if resolved_path.contains("/nogc_sync_mut/"):
+        return "nogc_sync_mut"
+    if resolved_path.contains("/gc_async_mut/"):
+        return "gc_async_mut"
+    if resolved_path.contains("/gc_async_immut/"):
+        return "gc_async_immut"
+    if resolved_path.contains("/gc_sync_mut/"):
+        return "gc_sync_mut"
+    if resolved_path.contains("/gc_sync_immut/"):
+        return "gc_sync_immut"
+    if resolved_path.contains("/common/"):
+        return "common"
+    ""
+
+fn check_gc_family_boundary(importer_path: text, imported_path: text, module_name: text):
+    """Emit a warning if importing across incompatible runtime family boundaries.
+
+    This is warnings-only — never blocks execution. Used by the interpreter
+    to surface GC boundary issues that the compiled-mode checker would catch.
+
+    sdoctest:
+        val before = eval_warnings.len()
+        check_gc_family_boundary("src/lib/nogc_sync_mut/fs.spl", "src/lib/gc_async_mut/task.spl", "gc_async_mut.task")
+        expect(eval_warnings.len()).to_be_greater_than(before)
+    """
+    val importer_family = extract_runtime_family(importer_path)
+    val imported_family = extract_runtime_family(imported_path)
+
+    # Skip if either family is unknown or common (always compatible)
+    if importer_family == "" or imported_family == "":
+        return
+    if importer_family == "common" or imported_family == "common":
+        return
+    # Same family — always OK
+    if importer_family == imported_family:
+        return
+
+    # Deduplicate: only warn once per (importer_family, imported_family, module_name) triple
+    val warn_key = importer_family + ">" + imported_family + ":" + module_name
+    if _gc_warn_emitted.has(warn_key):
+        return
+    _gc_warn_emitted[warn_key] = true
+
+    # Rule 1: nogc_* importing gc_* → warn
+    if is_nogc_family(importer_family) and is_gc_family(imported_family):
+        val msg = interpreter_policy_tag("[gc-warning] GC module '{module_name}' (family: {imported_family}) imported in no-GC context (family: {importer_family})", "gc_family_import")
+        eval_warnings.push(msg)
+        if gc_warning_trace_enabled():
+            print msg
+        return
+
+    # Rule 2: noalloc importing from allocating family → warn
+    if is_noalloc_family(importer_family) and is_allocating_family(imported_family):
+        val msg = interpreter_policy_tag("[gc-warning] Allocating module '{module_name}' (family: {imported_family}) imported in no-alloc context (family: {importer_family})", "gc_family_import")
+        eval_warnings.push(msg)
+        if gc_warning_trace_enabled():
+            print msg
+        return
+
+# ===== [use-warning] Oracle: Braced `use` Names vs the Module's Real Surface =====
+#
+# Pure-Simple parity of the seed oracle `warn_unprovided_use_names`
+# (src/compiler_rust/compiler/src/interpreter_module/module_loader.rs). A braced
+# `use m.{A, B}` resolves m and registers its WHOLE surface; the braced names
+# were never checked against what m actually provides, so a nonexistent name —
+# used or unused — left the importing file green and silent (sabotage proof:
+# doc/08_tracking/bug/spec_imports_declared_nowhere_2026-08-04.md §5.2; mechanism:
+# doc/08_tracking/bug/use_list_names_never_checked_2026-08-04.md). Reporting
+# only, never fatal: the seed deliberately keeps this a warning ("making this
+# fatal ... would convert a silent hazard into a mass build break with no
+# migration path"). Silenced by ANY non-empty value of
+# SIMPLE_NO_DEPRECATED_WARNINGS, the same switch the seed honours; an empty
+# value reads as unset through env_get_opt.
+#
+# Visibility: the warning is written to fd 2 AT FIRE TIME and also pushed into
+# eval_warnings. A bare push into eval_warnings would be invisible — that sink
+# has no end-of-run flush (mechanism record, follow-up 2), which is why the
+# seed eprintln's instead of accumulating.
+#
+# The surface is recorded per resolved PATH at load time from the freshly
+# appended decl range, keyed by path like the seed's per-path ProvidedNames
+# cache, so module-cache alias hits (module_alias_loaded) share it. A module
+# whose surface is genuinely unknowable — glob re-exports (`export use m.*`,
+# `export *`, `export m.*`) or a bare `export use {A, B}` that pulls from
+# siblings — is recorded opaque and skipped, exactly like the seed, rather than
+# guessed at.
+
+var _module_surface_provided: {text: bool} = {}
+var _module_surface_recorded: {text: bool} = {}
+var _module_surface_opaque: {text: bool} = {}
+var _module_surface_keys_by_file: Dict<text, [text]> = {}
+var _use_warning_emitted: {text: bool} = {}
+
+fn _record_surface_provided(resolved_path: text, provided_name: text):
+    if provided_name == "":
+        return
+    val skey = resolved_path + "|" + provided_name
+    _module_surface_provided[skey] = true
+    var skeys = if _module_surface_keys_by_file.has(resolved_path): _module_surface_keys_by_file[resolved_path] else: []
+    skeys.push(skey)
+    _module_surface_keys_by_file[resolved_path] = skeys
+
+fn _clear_module_surface(path: text):
+    if path == "":
+        return
+    _module_surface_recorded[path] = false
+    _module_surface_opaque[path] = false
+    if _module_surface_keys_by_file.has(path):
+        for skey in _module_surface_keys_by_file[path]:
+            _module_surface_provided[skey] = false
+        val empty_skeys: [text] = []
+        _module_surface_keys_by_file[path] = empty_skeys
+
+fn use_list_warnings_enabled() -> bool:
+    """True unless SIMPLE_NO_DEPRECATED_WARNINGS is set to a non-empty value.
+
+    Mirrors the seed's `use_list_warnings_enabled` (presence of the variable
+    silences the oracle). env_get_opt reports nil for unset AND empty, so an
+    explicitly-empty value re-enables — a documented, deliberate relaxation of
+    the seed's var_os presence semantics.
+
+    sdoctest:
+        expect(use_list_warnings_enabled()).to_equal(true)
+    """
+    env_get_opt("SIMPLE_NO_DEPRECATED_WARNINGS").is_none()
+
+pub fn record_module_surface(resolved_path: text, decls: [i64]):
+    """Record every name a freshly loaded module provides to importers.
+
+    Surface = fns ∪ extern fns ∪ structs ∪ classes ∪ vals ∪ vars ∪ lazy vals ∪
+    type aliases ∪ cli blocks ∪ enums (plus their variants and in-body members)
+    ∪ impl-block methods ∪ explicit re-export lists (`export a, b`,
+    `export use m.{A, B as C}` — the alias is the importer-facing name). Glob
+    re-export entries (`*`, `m.*`) and bare `export use {..}` (a use-decl with
+    an empty module path) mark the whole module opaque: skipped by the warning
+    pass rather than guessed at. Called from load_module and
+    load_module_register_only while the module's decl range is in hand.
+
+    sdoctest:
+        val uw_path = "spec/doctest/uw_surface.spl"
+        record_module_surface(uw_path, [decl_fn("uw_doctest_real", [], [], 0, [], 0, [], 0)])
+        val uw_mark = eval_warnings.len()
+        warn_unprovided_use_names("uw_doctest_mod", uw_path, ["uw_doctest_real", "uw_doctest_bogus"], "doctest.spl")
+        expect(eval_warnings.len() - uw_mark).to_equal(1)
+        expect(eval_warnings[eval_warnings.len() - 1].contains("uw_doctest_bogus")).to_equal(true)
+    """
+    if resolved_path == "":
+        return
+    _clear_module_surface(resolved_path)
+    _module_surface_recorded[resolved_path] = true
+    var opaque = false
+    for did in decls:
+        val tag = decl_get_tag(did)
+        if tag == DECL_FN or tag == DECL_EXTERN_FN or tag == DECL_STRUCT or tag == DECL_CLASS or tag == DECL_VAL or tag == DECL_VAR or tag == DECL_LAZY_VAL or tag == DECL_TYPE_ALIAS or tag == DECL_CLI or tag == DECL_ENUM:
+            val provided_name = decl_get_name(did)
+            _record_surface_provided(resolved_path, provided_name)
+        if tag == DECL_ENUM:
+            # Variants are importable by bare name once the module is loaded.
+            for variant_name in decl_get_fields(did):
+                _record_surface_provided(resolved_path, variant_name)
+            for body_did in decl_get_body(did):
+                val body_name = decl_get_name(body_did)
+                _record_surface_provided(resolved_path, body_name)
+        if tag == DECL_IMPL:
+            for method_did in decl_get_body(did):
+                val method_name = decl_get_name(method_did)
+                _record_surface_provided(resolved_path, method_name)
+        if tag == DECL_EXPORT:
+            # `export a, b, c` lists and the export half of
+            # `export use m.{A, B as C}` — both recorded as DECL_EXPORT with
+            # items in "name[:alias]" encoding. Only a non-glob alias is an
+            # importer-facing provided name; a glob makes the surface opaque.
+            for item in decl_get_imports(did):
+                if item == "*" or item.ends_with(".*"):
+                    opaque = true
+                else:
+                    val alias_at = item.last_index_of(":")
+                    val provided_item = if alias_at > 0: item.substring(alias_at + 1) else: item
+                    if provided_item != "":
+                        _record_surface_provided(resolved_path, provided_item)
+                        # Braced `export use M.{a, b}` qualifies items as `M.a` in
+                        # _export_record_reexport_surface; importers name `a` bare,
+                        # so record the trailing identifier too.
+                        val dot_at = provided_item.last_index_of(".")
+                        if dot_at >= 0:
+                            val bare_item = provided_item.substring(dot_at + 1)
+                            _record_surface_provided(resolved_path, bare_item)
+        if tag == DECL_USE:
+            # Bare `export use {A, B}` parses as a use-decl with an empty module
+            # path; those names pull from siblings, so the surface is
+            # unknowable. Plain `use m.{A, B}` (non-empty path) is an internal
+            # import and contributes nothing to this module's own surface.
+            if decl_get_name(did) == "" and decl_get_imports(did).len() > 0:
+                opaque = true
+    _module_surface_opaque[resolved_path] = opaque
+
+fn strict_use_enabled() -> bool:
+    """True when SIMPLE_STRICT_USE=1: mirrors the seed's `strict_use_enabled`
+    (module_loader.rs), which makes an unprovided braced use name fatal."""
+    env_get_opt("SIMPLE_STRICT_USE") == Some("1")
+
+fn warn_unprovided_use_names(module_name: text, resolved_path: text, imported_names: [text], importer: text):
+    """Warn lane of check_unprovided_use_names (never fails the import)."""
+    val _failed = check_unprovided_use_names(module_name, resolved_path, imported_names, importer, false)
+
+# reason: internal loader oracle, exposed so the strict/warn lanes are specable without env mutation
+@allow(primitive_api)
+pub fn check_unprovided_use_names(module_name: text, resolved_path: text, imported_names: [text], importer: text, strict: bool) -> bool:
+    """Report each braced `use` name the resolved module does not provide.
+
+    Parity with the seed oracle (module_loader.rs `unprovided_use_outcome`):
+    without `strict` a hit is a warning only (the module's whole surface stays
+    registered and execution continues), deduped per (module path, name,
+    importer), and silenced when SIMPLE_NO_DEPRECATED_WARNINGS is set. Every
+    warning is written to fd 2 and pushed into eval_warnings. With `strict`
+    (SIMPLE_STRICT_USE=1) the first hit is set as the eval error and the
+    function returns true, so the importing load fails. Opaque or unrecorded
+    surfaces are skipped in both lanes. Returns false when the import may
+    proceed.
+
+    sdoctest:
+        val uw_path2 = "spec/doctest/uw_surface2.spl"
+        record_module_surface(uw_path2, [decl_fn("uw_doctest_real2", [], [], 0, [], 0, [], 0)])
+        val uw_mark2 = eval_warnings.len()
+        warn_unprovided_use_names("uw_doctest_mod2", uw_path2, ["uw_doctest_missing2"], "doctest.spl")
+        warn_unprovided_use_names("uw_doctest_mod2", uw_path2, ["uw_doctest_missing2"], "doctest.spl")
+        expect(eval_warnings.len() - uw_mark2).to_equal(1)
+    """
+    if imported_names.len() == 0:
+        return false
+    if resolved_path == "":
+        return false
+    if not strict and not use_list_warnings_enabled():
+        return false
+    if not (_module_surface_recorded.has(resolved_path) and _module_surface_recorded[resolved_path] == true):
+        return false
+    if _module_surface_opaque.has(resolved_path) and _module_surface_opaque[resolved_path] == true:
+        return false
+    for name in imported_names:
+        if name == "":
+            continue
+        val source_name = func_import_binding_names(name).0
+        val source_key = resolved_path + "|" + source_name
+        if _module_surface_provided.has(source_key) and _module_surface_provided[source_key] == true:
+            continue
+        val body = "'" + source_name + "' is named in `use " + module_name + ".{{...}}` but module '" + resolved_path + "' does not provide it (imported from " + importer + ")"
+        if strict:
+            eval_set_error(body)
+            return true
+        val warn_key = resolved_path + "|" + source_name + "|" + importer
+        if _use_warning_emitted.has(warn_key):
+            continue
+        _use_warning_emitted[warn_key] = true
+        val msg = interpreter_policy_tag("[use-warning] " + body, "use_unprovided_name")
+        eval_warnings.push(msg)
+        eprint(msg)
+    false
+
+fn interp_unload_module(module_name: text) -> i64:
+    """Selectively unload a module: remove its names from tables.
+
+    Removes all functions, structs, enums, and globals that were
+    registered when this module was loaded. Also removes the module
+    from the loaded-module tracking set and cleans indices in O(1).
+
+    Returns the number of names removed, or 0 if module was not loaded.
+    """
+    if module_is_loaded(module_name) == 0:
+        _deferred_deactivate_by_module(module_name)
+        lazy_release_module(module_name)
+        return 0
+
+    val target_idx = loaded_name_to_idx[module_name] ?? -1
+    val file_path = if target_idx >= 0: loaded_module_file_paths[target_idx] else: module_get_file_path(module_name)
+    var removed = 0
+    if file_path != "" and loaded_file_to_idxs.has(file_path):
+        for sidx in loaded_file_to_idxs[file_path]:
+            val loaded_name = loaded_module_paths[sidx]
+            if module_is_loaded(loaded_name) == 1:
+                removed = removed + irt_unload_module(loaded_name)
+                loaded_module_set[loaded_name] = false
+                loaded_name_to_idx[loaded_name] = -1
+                loaded_module_name_to_file[loaded_name] = ""
+                _deferred_deactivate_by_module(loaded_name)
+                lazy_release_module(loaded_name)
+                _clear_module_surface(loaded_name)
+        loaded_module_file_index[file_path] = -1
+        val empty_idxs: [i64] = []
+        loaded_file_to_idxs[file_path] = empty_idxs
+        _clear_module_surface(file_path)
+    if module_is_loaded(module_name) == 1:
+        removed = removed + irt_unload_module(module_name)
+        loaded_module_set[module_name] = false
+        loaded_name_to_idx[module_name] = -1
+        loaded_module_name_to_file[module_name] = ""
+        _deferred_deactivate_by_module(module_name)
+        lazy_release_module(module_name)
+        _clear_module_surface(module_name)
+    removed

@@ -1,0 +1,93 @@
+"""
+## Purpose and audience
+Purpose: Pin the text pen of a right-anchored, shrink-to-fit, absolutely
+positioned `<span>` to Chrome 159. The span is blockified (CSS 2.2 9.7), so
+its line starts at the box's own exact left edge. Its exact width is
+76.5 px (`absolute` is 60.5 px plus 16 px padding), so with `right:10px` in
+a 200 px box the box starts at 113.5 and the text at 121.5. The box paints
+at 114 (pixel-snapped). The engine recorded the -0.5 px remainder for the
+box but the span's line took its pen error from the parent line instead,
+because the span's style still says `display: inline`. The text was painted
+0.5 px right of Chrome. This is catalog `css-layout`'s `.badge` (518 px at
+900x760).
+Audience: browser-engine abspos / inline-pen maintainers.
+
+Chrome oracle: Chrome 159 `--disable-gpu`, 1x, page below, rows 24 and 28 of
+the `ab` glyphs (#ffffff LCD text on #047857). Chrome GPU (ANGLE Vulkan)
+gives the same pixels here.
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-INLINE-PEN-PHASE-001 — a blockified abspos inline box starts its line at its own exact left edge.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.io_runtime.{file_exists}
+# Explicit cpu_simd: "auto" can resolve to the qualcomm backend, which has no
+# LCD path, and these ACs pin Chrome LCD pixels. vulkan gives the same frames.
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_with_resolved_engine2d_backend}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val TOL: i64 = 8
+val VW: i32 = 200
+val VH: i32 = 60
+
+fn _page(tag: text) -> text:
+    "<html><head><style>*{box-sizing:border-box}body{margin:0;font:16px/1.5 sans-serif;color:#172033;background:#ffffff}" +
+    ".p{position:relative;width:200px;height:50px;background:#e0f2fe}" +
+    ".b{position:absolute;right:10px;top:10px;padding:4px 8px;color:white;background:#047857}</style></head>" +
+    "<body><div class=\"p\">x<" + tag + " class=\"b\">absolute</" + tag + "></div></body></html>"
+
+fn _chan(v: u32, shift: u32) -> i64:
+    ((v >> shift) & 0xFFu32).to_i64()
+
+# Every channel of pixel (x, y) is within TOL of Chrome's `want`.
+fn _near(px: [u32], x: i32, y: i32, want: u32) -> bool:
+    val got = px[y * VW + x] & 0xFFFFFFu32
+    var ok = true
+    var shift: u32 = 0u32
+    while shift <= 16u32:
+        var d = _chan(got, shift) - _chan(want, shift)
+        if d < 0: d = 0 - d
+        if d > TOL: ok = false
+        shift = shift + 8u32
+    ok
+
+fn _render(tag: text) -> [u32]:
+    simple_web_render_html_to_pixels_with_resolved_engine2d_backend(_page(tag), VW, VH, "cpu_simd")
+
+describe "right-anchored abspos badge text pen against Chrome 159":
+    it "AC-1: control — the badge box paints from x 114 (113.5 snapped)":
+        if not file_exists(SANS):
+            skip("abspos_inline_badge_pen_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render("span")
+        expect(px.len()).to_equal(VW * VH)
+        step("(113,30) e0f2fe container, (114,30) 047857 badge")
+        expect(_near(px, 113, 30, 0xe0f2feu32)).to_equal(true)
+        expect(_near(px, 114, 30, 0x047857u32)).to_equal(true)
+
+    it "AC-2: an abspos span's text starts at 121.5":
+        if not file_exists(SANS):
+            skip("abspos_inline_badge_pen_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render("span")
+        step("row 24: (127) 2baecf, (128) effadf, (131) 3abfdf, (132) fffff4")
+        expect(_near(px, 127, 24, 0x2baecfu32)).to_equal(true)
+        expect(_near(px, 128, 24, 0xeffadfu32)).to_equal(true)
+        expect(_near(px, 131, 24, 0x3abfdfu32)).to_equal(true)
+        expect(_near(px, 132, 24, 0xfffff4u32)).to_equal(true)
+        step("row 28: (122) 91e9f9, (123) efdd9b")
+        expect(_near(px, 122, 28, 0x91e9f9u32)).to_equal(true)
+        expect(_near(px, 123, 28, 0xefdd9bu32)).to_equal(true)
+
+    it "AC-3: control — an abspos div's text takes the same pen":
+        if not file_exists(SANS):
+            skip("abspos_inline_badge_pen_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render("div")
+        step("same Chrome pixels as AC-2")
+        expect(_near(px, 127, 24, 0x2baecfu32)).to_equal(true)
+        expect(_near(px, 128, 24, 0xeffadfu32)).to_equal(true)
+        expect(_near(px, 122, 28, 0x91e9f9u32)).to_equal(true)
+        expect(_near(px, 123, 28, 0xefdd9bu32)).to_equal(true)

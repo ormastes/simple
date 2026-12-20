@@ -1,0 +1,1138 @@
+use compiler.driver.cache.cache_validator.{source_to_cache_path}
+use compiler.driver.driver_api_compile_single.{smf_expected_compile_options_hash}
+use compiler.driver.driver_api_interpret.{smf_cached_unit_identity_admit}
+use compiler.driver.watcher.watcher_client.{check_smf_freshness, get_or_generate_smf}
+use compiler.driver.watcher.watcher_types.{watcher_config_default}
+use compiler.driver.cache.cache_types.{CACHE_FRESH}
+
+
+# Module Loader - Runtime SMF loading with type inference.
+#
+# This module provides runtime module loading capabilities:
+# - Load SMF files at runtime
+# - JIT instantiation of generics via ObjTaker
+# - Module caching and hot-reload support
+# - Symbol resolution with type inference
+#
+# Uses compiler SFFI (compiler_sffi module) for:
+# - Type inference (compiler_ctx.infer_types)
+# - Template instantiation (compiler_ctx.instantiate)
+# Benefits: No circular dependency, clean separation
+#
+# Cohesion split (2026-08-18): lazy service machinery (ensure_*/created/exec
+# allocation) lives in .module_loader_services; semantic-cache bookkeeping in
+# .module_loader_semantic. Both are re-exported here so this file remains the
+# public surface — zero consumer import changes.
+
+use ..loader.compiler_sffi.*
+use compiler.backend.linker.obj_taker.*
+use compiler.backend.linker.smf_reader.*
+use compiler.loader.object_provider.{ObjectProvider, ObjectProviderConfig}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory, SmfRelocEntry}
+use .object_mapper.{LoaderMapper, LoaderMapperConfig, ResolvedSymbol, apply_smf_relocations}
+use compiler.loader.segment_mapper.{SegmentMapper}
+use compiler.loader.smf_segment_load.{SmfSectionExtent, smf_section_extent, smf_section_bytes}
+use .smf_cache.{CacheStats, MappedSmf, validated_smf_load}
+use .smf_mmap_native.{native_mmap_read_bytes, native_call_function_0, native_free_exec_memory}
+use std.io_runtime.{file_exists, file_read_bytes}
+# Inner twin: doubled spelling by design (module_path_naming tier-inner twin).
+use compiler.loader.loader.jit_instantiator.*
+use ..metadata_symbols.{loaded_metadata_instantiation_symbol_names, loaded_metadata_remove_path}
+use ..unload_ownership.{partition_global_symbols_by_owner, global_symbols_without_names}
+use .resource_lifecycle.{
+    ResourceLifecycleManager, LifecycleConfig,
+    lifecycle_new, lifecycle_with_defaults,
+    lifecycle_on_module_load, lifecycle_on_symbol_mapped,
+    lifecycle_on_jit_triggered, lifecycle_on_metadata_loaded,
+    lifecycle_unload_module, lifecycle_mark_used, lifecycle_destroy
+}
+use .smf_cache_manager.{
+    SmfCacheManager, smfcachemanager_with_new_cache, smfcachemanager_force_clear
+}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry}
+use compiler.loader.hot_swap_pin.{HotSwapSlot, HotSwapRead, hot_swap_slot_load, hot_swap_try, hot_swap_read_begin, hot_swap_reclaim, hot_swap_slot_release}
+
+export use .module_loader_services.{
+    moduleloader_ensure_compiler_ctx, moduleloader_ensure_obj_taker,
+    moduleloader_ensure_provider, moduleloader_ensure_jit,
+    moduleloader_ensure_loader_mapper, moduleloader_ensure_lifecycle,
+    moduleloader_compiler_ctx_created, moduleloader_obj_taker_created,
+    moduleloader_provider_created, moduleloader_jit_service_created,
+    moduleloader_loader_mapper_created, moduleloader_lifecycle_created,
+    moduleloader_any_heavy_service_created,
+    moduleloader_allocate_exec_module, moduleloader_allocate_exec_jit,
+    moduleloader_unmap_internal_symbols
+}
+export use .module_loader_semantic.{
+    moduleloader_record_semantic_export, moduleloader_record_semantic_dependency,
+    moduleloader_semantic_dependents, moduleloader_record_semantic_fingerprint,
+    moduleloader_record_dependency_semantic_fingerprint,
+    moduleloader_semantic_cache_is_fresh, moduleloader_semantic_dependents_of,
+    moduleloader_drop_semantic_cache_record,
+    text_array_push_unique
+}
+
+# ============================================================================
+# Loaded Module
+# ============================================================================
+
+struct LazyLoadedModule:
+    """A loaded SMF module."""
+    path: text
+    reader: SmfReaderImpl
+    symbols: Dict<text, LoadedSymbol>
+    load_time: i64
+    version: i32
+
+struct LoadedSymbol:
+    """A symbol loaded into memory."""
+    name: text
+    address: i64
+    size: i64
+    ty: SymbolType
+    is_jit: bool
+    # Offset within the SMF (for possible reload/relocs)
+    file_offset: i64
+
+struct LoadedDataSection:
+    section_index: i64
+    address: i64
+    size: i64
+    readonly: bool
+    got_address: i64
+    got_size: i64
+
+
+# ============================================================================
+# LazyLoadedModule Methods (was: impl LazyLoadedModule:)
+# ============================================================================
+
+# ============================================================================
+# Load Result
+# ============================================================================
+
+enum LoadResult:
+    Success(module: LazyLoadedModule)
+    AlreadyLoaded(module: LazyLoadedModule)
+    Error(message: text)
+
+enum SymbolResult:
+    Found(symbol: LoadedSymbol, code: [u8])
+    JitCompiled(symbol: LoadedSymbol, code: [u8])
+    NotFound(name: text)
+    Error(message: text)
+
+# ============================================================================
+# Module Loader Configuration
+# ============================================================================
+
+struct LazyModuleLoaderConfig:
+    """Configuration for module loading."""
+    enable_jit: bool
+    enable_cache: bool
+    max_cache_size: i32
+    verbose: bool
+    hot_reload: bool
+
+
+# ============================================================================
+# LazyModuleLoaderConfig Methods (was: impl LazyModuleLoaderConfig:)
+# ============================================================================
+
+fn lazymoduleloaderconfig_default() -> LazyModuleLoaderConfig:
+        LazyModuleLoaderConfig(
+            enable_jit: true,
+            enable_cache: true,
+            max_cache_size: 100,
+            verbose: false,
+            hot_reload: false
+        )
+
+
+# ============================================================================
+# Module Loader
+# ============================================================================
+
+struct LazyModuleLoader:
+    """Runtime module loader with JIT instantiation support."""
+    # Lazy service cells (startup perf plan Phase D, 2026-08-17): heavy
+    # services are NOT created at construction. Each lives at slot 0 of a
+    # single-entry Dict cell, created on first use by its ensure_* helper
+    # (see .module_loader_services). Dict cells are used (not Option fields)
+    # because dict-element writes through a `self` parameter alias correctly
+    # in the interpreter, while scalar/Option field writes on a struct
+    # parameter are lost.
+    # Shared compiler context (SFFI handle)
+    compiler_ctx_cell: Dict<i64, CompilerContext>
+    # ObjTaker for extraction and instantiation
+    obj_taker_cell: Dict<i64, ObjTaker>
+    # Shared object provider (finder + instantiator)
+    provider_cell: Dict<i64, ObjectProvider>
+    # JIT instantiator (also hosts the shared exec mapper)
+    jit_cell: Dict<i64, JitInstantiator>
+    # Loader policy wrapper over shared exec mapper
+    loader_mapper_cell: Dict<i64, LoaderMapper>
+    # Resource lifecycle manager cell (owns the SMF cache manager)
+    lifecycle_cell: Dict<i64, ResourceLifecycleManager>
+    # Segment-granular executable mapper cell (created lazily on first SMF load)
+    segment_mapper_cell: Dict<i64, SegmentMapper>
+    # Per-module GOT allocations for segment-mapped modules: path -> [base, size, ...]
+    segment_gots: Dict<text, [i64]>
+    # Loaded modules cache: path -> module
+    modules: Dict<text, LazyLoadedModule>
+    # Semantic/public-ABI/accessor fingerprint for each loaded artifact.
+    semantic_fingerprints: Dict<text, text>
+    # Per-module dependency fingerprints: dependent path -> dependency path -> fingerprint.
+    dependency_semantic_fingerprints: Dict<text, Dict<text, text>>
+    # Global symbol table: name -> (module_path, symbol)
+    global_symbols: Dict<text, (text, LoadedSymbol)>
+    global_symbol_addresses: Dict<text, i64>
+    # Batch-native Data/RoData allocations, owned by module path. Code and
+    # per-function GOTs remain owned by SharedExecMapper.
+    native_group_data_sections: Dict<text, [LoadedDataSection]>
+    # Configuration
+    config: LazyModuleLoaderConfig
+    # Public ABI/accessor semantic keys exported by each loaded module.
+    semantic_exports: Dict<text, [text]>
+    # Public ABI/accessor semantic keys each module compiled against.
+    semantic_dependencies: Dict<text, [text]>
+    # RB-LOAD-02: hot-swap slots of pinned modules (path -> slot). A pinned
+    # path is live-replaced only through hot_swap_try at the commit point.
+    hot_swap_slots: Dict<text, HotSwapSlot>
+
+
+# ============================================================================
+# LazyModuleLoader Methods (was: impl LazyModuleLoader:)
+# ============================================================================
+
+fn lazymoduleloader_new(config: LazyModuleLoaderConfig) -> LazyModuleLoader:
+        """Create a new module loader.
+
+        Heavy services (compiler context, ObjTaker, object provider, JIT
+        instantiator, loader mapper, lifecycle/cache manager) are created
+        lazily on first use — construction only records configuration.
+        The enable_jit/enable_cache flags decide whether a service is
+        ALLOWED, not when it is built.
+        """
+        LazyModuleLoader(
+            compiler_ctx_cell: {},
+            obj_taker_cell: {},
+            provider_cell: {},
+            jit_cell: {},
+            loader_mapper_cell: {},
+            lifecycle_cell: {},
+            segment_mapper_cell: {},
+            segment_gots: {},
+            modules: {},
+            semantic_fingerprints: {},
+            dependency_semantic_fingerprints: {},
+            global_symbols: {},
+            global_symbol_addresses: {},
+            native_group_data_sections: {},
+            config: config,
+            semantic_exports: {},
+            semantic_dependencies: {},
+            hot_swap_slots: {}
+        )
+
+
+fn lazymoduleloader_with_defaults() -> LazyModuleLoader:
+        """Create loader with default configuration."""
+        lazymoduleloader_new(lazymoduleloaderconfig_default())
+
+
+fn moduleloader_ensure_segment_mapper(self: LazyModuleLoader) -> SegmentMapper:
+        if not self.segment_mapper_cell.has(0):
+            self.segment_mapper_cell[0] = SegmentMapper.new()
+        self.segment_mapper_cell[0]
+
+
+fn moduleloader_release_segment_gots(self: LazyModuleLoader, path: text) -> bool:
+        if moduleloader_jit_service_created(self) and self.jit_cell[0].exec_mapper.owner_is_retained(path):
+            return false
+        if not self.segment_gots.has(path):
+            return true
+        val gots = self.segment_gots[path]
+        var i = 0
+        var all_freed = true
+        while i + 1 < gots.len():
+            val freed = unsafe(capabilities: [raw_ptr]):
+                native_free_exec_memory(gots[i], gots[i + 1])
+            if not freed:
+                all_freed = false
+            i = i + 2
+        var kept: Dict<text, [i64]> = {}
+        for k in self.segment_gots.keys():
+            if k != path:
+                kept[k] = self.segment_gots[k]
+        self.segment_gots = kept
+        all_freed
+
+
+fn moduleloader_load(self: LazyModuleLoader, path: text) -> LoadResult:
+        """Load an SMF module.
+
+        If already loaded and hot_reload is disabled, returns existing module.
+        If hot_reload is enabled, reloads the module.
+        """
+        # Check if already loaded
+        if self.modules.has(path):
+            if not self.config.hot_reload:
+                return LoadResult.AlreadyLoaded(module: self.modules[path])
+            else:
+                return moduleloader_replace_live(self, path)
+
+        if self.config.verbose:
+            print "[loader] Loading: {path}"
+
+        # Register with lifecycle manager for resource tracking.
+        val lifecycle = moduleloader_ensure_lifecycle(self)
+        val jit = moduleloader_ensure_jit(self)
+        lifecycle_on_module_load(lifecycle, path, jit.exec_mapper.generation, current_time())
+
+        # Prefer shared object provider so we work for .smf and .lsm inputs.
+        var provider = moduleloader_ensure_provider(self)
+        # Prefer MappedSmf (native_mmap_file + MADV_SEQUENTIAL) for direct files,
+        # falling back cleanly to provider / file_read_bytes / SmfReaderImpl on error.
+        var mmap_bytes_result: Result<[u8], text> = Err("not mapped")
+        if file_exists(path):
+            match MappedSmf.open(path):
+                case Ok(mapped):
+                    val mapped_bytes = native_mmap_read_bytes(mapped.address, 0, mapped.size)
+                    val _ = mapped.close()
+                    if mapped_bytes.len() > 0:
+                        mmap_bytes_result = Ok(mapped_bytes)
+                case Err(_):
+                    pass
+        val module_bytes_result = if mmap_bytes_result.is_ok():
+            mmap_bytes_result
+        else:
+            val prov_res = provider.get_module_bytes(path)
+            # `provider` is a value copy of the shared cell: publish its cache
+            # and count (size cap) back, or the interpreter drops them.
+            self.provider_cell[0] = provider
+            if prov_res.is_ok():
+                prov_res
+            elif file_exists(path):
+                val fallback_bytes = file_read_bytes(path)
+                if fallback_bytes.len() > 0:
+                    Ok(fallback_bytes)
+                else:
+                    prov_res
+            else:
+                prov_res
+
+        if module_bytes_result.is_err():
+            # No admitted bytes means no relocatable candidate. The previous
+            # legacy path mapped/published symbols and then returned this same
+            # error, leaving a failed construction observable on the next load.
+            lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+            return LoadResult.Error(message: module_bytes_result.unwrap_err())
+        val smf_data = module_bytes_result.unwrap()
+        val mem_reader_result = SmfReaderMemory.from_data(smf_data)
+        if mem_reader_result.is_err():
+            lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+            return LoadResult.Error(message: mem_reader_result.unwrap_err())
+        val reader = mem_reader_result.unwrap()
+
+        # The ordinary loader maps Code functions only. v1.2 relocation
+        # sources may be Data/RoData, so reject before publishing mappings
+        # when Data/RoData/Bss sections exist; Code + Note loads here.
+        val (_, minor) = reader.header.version
+        if minor >= 2:
+            val data_res = reader.find_section_by_type(2)
+            if data_res.is_err():
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: data_res.unwrap_err())
+            val rodata_res = reader.find_section_by_type(3)
+            if rodata_res.is_err():
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: rodata_res.unwrap_err())
+            val bss_res = reader.find_section_by_type(4)
+            if bss_res.is_err():
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: bss_res.unwrap_err())
+            if data_res.unwrap() >= 0 or rodata_res.unwrap() >= 0 or bss_res.unwrap() >= 0:
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message:
+                    "SMF v1.2 requires native batch section loading")
+
+        val reader_exports = reader.exported_symbols()
+        val ordered_result = reader.symbols_in_table_order()
+        if ordered_result.is_err():
+            lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+            return LoadResult.Error(message: ordered_result.unwrap_err())
+        val ordered_symbols = ordered_result.unwrap()
+
+        val relocs_result = reader.read_relocations()
+        if relocs_result.is_err():
+            lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+            return LoadResult.Error(message: relocs_result.unwrap_err())
+        val relocs = relocs_result.unwrap()
+        for reloc in relocs:
+            if reloc.source_section_index != 0:
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: "ordinary loader cannot patch non-Code relocation source")
+
+        # Collect local section-0 Function/Data symbols for relocations.
+        # Locals are keyed by SYMBOL-TABLE INDEX, never by name: two Locals
+        # may share a name, and a relocation names its target by index.
+        var local_code_syms: [SmfSymbol] = []
+        var local_code_indexes: [i64] = []
+        var local_index_set: Dict<i64, bool> = {}
+        var local_binding_names: Dict<text, bool> = {}
+        var export_names: Dict<text, bool> = {}
+        for smf_sym in reader_exports:
+            export_names[smf_sym.name] = true
+        # Local Data is mapped only when a relocation names it; Local
+        # Functions are mapped as before.
+        var reloc_target_indexes: Dict<i64, bool> = {}
+        for reloc in relocs:
+            reloc_target_indexes[reloc.symbol_index as i64] = true
+        var table_index = 0i64
+        for smf_sym in ordered_symbols:
+            val sym_index = table_index
+            table_index = table_index + 1
+            if smf_sym.binding == SymbolBinding.Local:
+                local_binding_names[smf_sym.name] = true
+            val mappable_type = smf_sym.ty == SymbolType.Function or
+                (smf_sym.ty == SymbolType.Data and reloc_target_indexes.has(sym_index))
+            if smf_sym.binding != SymbolBinding.Local or
+                    smf_sym.section_index != 0 or
+                    not mappable_type or
+                    smf_sym.size <= 0:
+                continue
+            if smf_sym.name == "" or export_names.has(smf_sym.name):
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message:
+                    "Native SMF local symbol name is empty or duplicated")
+            local_code_syms.push(smf_sym)
+            local_code_indexes.push(sym_index)
+            local_index_set[sym_index] = true
+
+        # Fail closed before mapping: a Local target that is not mapped here
+        # must never fall back to `global_symbols` by name, and a non-Local
+        # target whose name a Local also carries may have been hidden from
+        # the reader's name-keyed exported set.
+        for reloc in relocs:
+            val target_index = reloc.symbol_index as i64
+            if target_index < 0 or target_index >= ordered_symbols.len():
+                continue
+            val target = ordered_symbols[target_index]
+            if target.binding == SymbolBinding.Local:
+                if not local_index_set.has(target_index):
+                    lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                    return LoadResult.Error(message:
+                        "Unresolved Local relocation target {target.name} at index {target_index} in {path}")
+            elif local_binding_names.has(target.name):
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message:
+                    "Relocation target {target.name} at index {target_index} shares a name with a Local symbol in {path}")
+
+        # Preflight Code sections once via SegmentMapper (O(sections) mappings).
+        var section_indexes: [i32] = []
+        var seen_sections: Dict<i64, bool> = {}
+        for smf_sym in reader_exports:
+            if smf_sym.size <= 0:
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: "SMF symbol {smf_sym.name} has no code")
+            val sec_key = smf_sym.section_index as i64
+            if not seen_sections.has(sec_key):
+                seen_sections[sec_key] = true
+                section_indexes.push(smf_sym.section_index)
+        for smf_sym in local_code_syms:
+            val sec_key = smf_sym.section_index as i64
+            if not seen_sections.has(sec_key):
+                seen_sections[sec_key] = true
+                section_indexes.push(smf_sym.section_index)
+
+        var section_extents: [SmfSectionExtent] = []
+        var section_payloads: [[u8]] = []
+        for sec_idx in section_indexes:
+            val ext_res = smf_section_extent(reader, sec_idx)
+            if ext_res.is_err():
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: ext_res.unwrap_err())
+            val ext = ext_res.unwrap()
+            val bytes_res = smf_section_bytes(reader, ext)
+            if bytes_res.is_err():
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: bytes_res.unwrap_err())
+            section_extents.push(ext)
+            section_payloads.push(bytes_res.unwrap())
+
+        if relocs.len() > 0 and section_indexes.len() > 1:
+            lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+            return LoadResult.Error(message: "Relocation target section is ambiguous across multiple Code sections in {path}")
+
+        var seg_mapper = moduleloader_ensure_segment_mapper(self)
+        val has_relocs = relocs.len() > 0
+        var sec_pos = 0
+        while sec_pos < section_indexes.len():
+            val sec_idx = section_indexes[sec_pos]
+            val ext = section_extents[sec_pos]
+            val sec_bytes = section_payloads[sec_pos]
+            val map_res = if has_relocs:
+                seg_mapper.map_segment_writable(path, sec_idx, sec_bytes, ext.alignment)
+            else:
+                seg_mapper.map_segment(path, sec_idx, sec_bytes, ext.alignment)
+            if map_res.is_err():
+                _ = seg_mapper.unmap_owner(path)
+                self.segment_mapper_cell[0] = seg_mapper
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: map_res.unwrap_err())
+            sec_pos = sec_pos + 1
+
+        var symbols: Dict<text, LoadedSymbol> = {}
+        for smf_sym in reader_exports:
+            val bind_res = seg_mapper.bind_symbol(path, smf_sym.section_index, smf_sym.name, smf_sym.offset, smf_sym.size)
+            if bind_res.is_err():
+                _ = seg_mapper.unmap_owner(path)
+                self.segment_mapper_cell[0] = seg_mapper
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: bind_res.unwrap_err())
+            val exec_addr = bind_res.unwrap()
+            val loaded_sym = LoadedSymbol(
+                name: smf_sym.name,
+                address: exec_addr,
+                size: smf_sym.size,
+                ty: smf_sym.ty,
+                is_jit: false,
+                file_offset: smf_sym.offset as i64
+            )
+            symbols[smf_sym.name] = loaded_sym
+            self.global_symbols[smf_sym.name] = (path, loaded_sym)
+            self.global_symbol_addresses[smf_sym.name] = loaded_sym.address
+            lifecycle_on_symbol_mapped(lifecycle, path, smf_sym.name)
+
+        var local_addrs: Dict<i64, i64> = {}
+        var local_pos = 0
+        while local_pos < local_code_syms.len():
+            val smf_sym = local_code_syms[local_pos]
+            val sym_index = local_code_indexes[local_pos]
+            local_pos = local_pos + 1
+            val local_key = "{path}#local:{sym_index}:{smf_sym.name}"
+            val bind_res = seg_mapper.bind_symbol(path, smf_sym.section_index, local_key, smf_sym.offset, smf_sym.size)
+            if bind_res.is_err():
+                _ = seg_mapper.unmap_owner(path)
+                self.segment_mapper_cell[0] = seg_mapper
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: bind_res.unwrap_err())
+            val local_addr = bind_res.unwrap()
+            local_addrs[sym_index] = local_addr
+            # `symbols` is the module's name-keyed view; the first Local of a
+            # name stays visible there. Relocations use `local_addrs`.
+            if not symbols.has(smf_sym.name):
+                symbols[smf_sym.name] = LoadedSymbol(
+                    name: smf_sym.name, address: local_addr,
+                    size: smf_sym.size, ty: smf_sym.ty, is_jit: false,
+                    file_offset: smf_sym.offset as i64)
+            lifecycle_on_symbol_mapped(lifecycle, path, local_key)
+
+        self.segment_mapper_cell[0] = seg_mapper
+
+        val module = LazyLoadedModule(
+            path: path,
+            reader: reader,
+            symbols: symbols,
+            load_time: current_time(),
+            version: 1
+        )
+
+        self.modules[path] = module
+
+        if has_relocs:
+            if self.config.verbose:
+                print "[loader] Applying {relocs.len()} relocations for {path}"
+            # Index-ordered: a Local resolves by its table index only, any
+            # other symbol through this module's exports by name.
+            var resolved: [ResolvedSymbol] = []
+            var resolve_index = 0i64
+            for smf_sym in ordered_symbols:
+                val sym_name = smf_sym.name
+                var addr = 0i64
+                if smf_sym.binding == SymbolBinding.Local:
+                    if local_addrs.has(resolve_index):
+                        addr = local_addrs[resolve_index]
+                elif export_names.has(sym_name) and symbols.has(sym_name):
+                    addr = symbols[sym_name].address
+                resolve_index = resolve_index + 1
+                resolved = resolved.push(ResolvedSymbol(name: sym_name, address: addr))
+            val seg_base = seg_mapper.segment_base(path, 0)
+            val seg_size = seg_mapper.segment_size(path, 0)
+            val apply_result = apply_smf_relocations(seg_base, seg_size, relocs, resolved, self.global_symbol_addresses)
+            if apply_result.is_err():
+                val reloc_error = apply_result.unwrap_err()
+                if self.config.verbose:
+                    print "[loader] relocation failed for {path}: {reloc_error}"
+                moduleloader_unload(self, path)
+                return LoadResult.Error(message: reloc_error)
+            val got = apply_result.unwrap()
+            if got.base != 0:
+                var gots = self.segment_gots[path] ?? []
+                gots.push(got.base)
+                gots.push(got.size)
+                self.segment_gots[path] = gots
+            val seal_res = seg_mapper.seal_owner(path)
+            self.segment_mapper_cell[0] = seg_mapper
+            if seal_res.is_err():
+                val seal_error = seal_res.unwrap_err()
+                moduleloader_unload(self, path)
+                return LoadResult.Error(message: seal_error)
+
+        if self.config.verbose:
+            print "[loader] Loaded {symbols.len()} symbols from {path}"
+
+        jit.exec_mapper.retain_owner(path)
+        LoadResult.Success(module: module)
+
+
+fn moduleloader_reload(self: LazyModuleLoader, path: text) -> LoadResult:
+        """Reload a module (hot reload)."""
+        if self.modules.has(path):
+            return moduleloader_replace_live(self, path)
+        moduleloader_load(self, path)
+
+
+fn moduleloader_replace_live(self: LazyModuleLoader, path: text) -> LoadResult:
+        """Refuse replacement until executable lifetime draining is qualified.
+
+        Image-byte pins do not retain mappings, GOTs, unwind metadata or native
+        callers. Keep the old module callable and allocate no candidate while
+        that ownership contract is unavailable. A missing path is a cold load.
+        """
+        if not self.modules.has(path):
+            return moduleloader_load(self, path)
+        # Preserve the existing identity refusal contract without touching the
+        # slot, executable mappings, or provider caches. Identity admission is
+        # necessary even though lifetime admission still refuses a valid image.
+        if self.hot_swap_slots.has(path):
+            val bytes = file_read_bytes(path)
+            val admitted = smf_cached_unit_identity_admit(self.hot_swap_slots[path].pinned, bytes)
+            if admitted.is_err():
+                return LoadResult.Error(message: admitted.unwrap_err())
+            if not admitted.unwrap():
+                return LoadResult.Error(message:
+                    "SMF-E-UNIT-IDENTITY-MISSING: hot swap refused, replacement carries no unit identity record")
+        LoadResult.Error(message:
+            "SMF-E-LIFETIME-UNQUALIFIED: live replacement requires executable call/export/dependency draining: {path}")
+
+# RB-LOAD-02 loader entry: pin a loaded SMF module to `row`; its current
+# artifact bytes become slot generation 0 (identity-admitted, no fallback).
+# Ok = the pinned generation; Err = the loader diagnostic text.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn moduleloader_pin_hot_swap(self: LazyModuleLoader, path: text, row: SmfManifestEntry) -> Result<i64, text>:
+    if not self.modules.has(path):
+        return Err("SMF-E-HOTSWAP-NOT-LOADED: {path}")
+    if self.hot_swap_slots.has(path):
+        return moduleloader_hot_swap_repin(self, path, row)
+    var provider = moduleloader_ensure_provider(self)
+    val bytes_res = provider.get_module_bytes(path)
+    self.provider_cell[0] = provider
+    val bytes = bytes_res?
+    moduleloader_pin_hot_swap_image(self, path, row, bytes)
+
+# Pin `path` to `row` with the exact bytes that were mapped (no re-read, so
+# generation 0 is the image the code came from). A live slot is never
+# replaced: readers may hold it.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn moduleloader_pin_hot_swap_image(self: LazyModuleLoader, path: text, row: SmfManifestEntry, bytes: [u8]) -> Result<i64, text>:
+    if self.hot_swap_slots.has(path):
+        return moduleloader_hot_swap_repin(self, path, row)
+    val slot = hot_swap_slot_load(row, bytes)?
+    self.hot_swap_slots[path] = slot
+    Ok(slot.current_generation())
+
+# Re-pin of an already pinned module: the same identity is a no-op (Ok =
+# current generation); a different identity is refused and the slot kept.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn moduleloader_hot_swap_repin(self: LazyModuleLoader, path: text, row: SmfManifestEntry) -> Result<i64, text>:
+    val slot = self.hot_swap_slots[path]
+    val p = slot.pinned
+    if p.iface_digest != row.iface_digest or p.abi_digest != row.abi_digest or
+            p.native_target != row.native_target or p.profile != row.profile or
+            p.allowed_families != row.allowed_families:
+        return Err("SMF-E-HOTSWAP-ALREADY-PINNED: {path} is pinned to a different unit identity")
+    Ok(slot.current_generation())
+
+# Per-call reader pin on a pinned module's current image.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn moduleloader_hot_swap_read_begin(self: LazyModuleLoader, path: text) -> Result<HotSwapRead, text>:
+    if not self.hot_swap_slots.has(path):
+        return Err("SMF-E-HOTSWAP-NOT-PINNED: {path}")
+    hot_swap_read_begin(self.hot_swap_slots[path])
+
+# RB-LOAD-02: retire a path's slot (one CAS, see hot_swap_slot_release) and
+# drop it from the table by rebuilding the dict without the key. An unknown
+# or already-released path fails closed.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn moduleloader_release_hot_swap(self: LazyModuleLoader, path: text) -> Result<i64, text>:
+    if not self.hot_swap_slots.has(path):
+        return Err("SMF-E-HOTSWAP-NOT-PINNED: {path}")
+    val freed = hot_swap_slot_release(self.hot_swap_slots[path])?
+    var kept: Dict<text, HotSwapSlot> = {}
+    for k in self.hot_swap_slots.keys():
+        if k != path:
+            kept[k] = self.hot_swap_slots[k]
+    self.hot_swap_slots = kept
+    Ok(freed)
+
+fn moduleloader_resolve_symbol(self: LazyModuleLoader, name: text) -> SymbolResult:
+        """Resolve a symbol, JIT-compiling if necessary."""
+        # Mark symbol as used for generation sweep (LRU tracking).
+        lifecycle_mark_used(moduleloader_ensure_lifecycle(self), name)
+
+        # Check global symbol table
+        if self.global_symbols.has(name):
+            val _destruct_0 = self.global_symbols[name]
+            val symbol = _destruct_0[1]
+
+            # Return already-installed executable symbol
+            return SymbolResult.Found(symbol: symbol, code: [])
+
+        # Try JIT instantiation. The enable_jit flag gates whether the JIT
+        # service may be created at all — disabled config never builds it here.
+        if self.config.enable_jit:
+            val jit = moduleloader_ensure_jit(self)
+            val jit_result = jit.try_jit_instantiate(name)
+            match jit_result:
+                case Success(code, sym_name, address):
+                    var owner_id = "__jit__"
+                    val mapped_rec = jit.exec_mapper.get_record(sym_name)
+                    if val mapped_value = mapped_rec:
+                        if mapped_value != nil:
+                            owner_id = mapped_value.owner_id
+
+                    val exec_addr = if address.?:
+                        address.unwrap()
+                    else:
+                        moduleloader_allocate_exec_jit(self, owner_id: owner_id, symbol: sym_name, code: code)
+                    if exec_addr == 0:
+                        return SymbolResult.Error(message: "Failed to allocate executable memory for {sym_name}")
+                    val loaded_sym = LoadedSymbol(
+                        name: sym_name,
+                        address: exec_addr,
+                        size: code.len() as i64,
+                        ty: SymbolType.Function,
+                        is_jit: true,
+                        file_offset: 0
+                    )
+                    self.global_symbols[sym_name] = (owner_id, loaded_sym)
+                    self.global_symbol_addresses[sym_name] = loaded_sym.address
+                    # Track JIT symbol origin for lifecycle-aware unload.
+                    lifecycle_on_jit_triggered(moduleloader_ensure_lifecycle(self), owner_id, sym_name)
+                    return SymbolResult.JitCompiled(symbol: loaded_sym, code: code)
+
+                case NotFound(n):
+                    return SymbolResult.NotFound(name: n)
+
+                case CompilationError(msg):
+                    return SymbolResult.Error(message: msg)
+
+                case _("loader returned unknown SymbolResult variant -> fall through to NotFound"):
+                    pass
+
+        SymbolResult.NotFound(name: name)
+
+
+fn moduleloader_execute_smf(path: text) -> Result<i64, text>:
+        """Load an SMF and invoke its exported no-argument main function."""
+        val loader = lazymoduleloader_with_defaults()
+        val result = match moduleloader_load(loader, path):
+            case Success(_):
+                moduleloader_execute_loaded_main(loader, path)
+            case AlreadyLoaded(_):
+                moduleloader_execute_loaded_main(loader, path)
+            case Error(message):
+                Err("SMF load failed for {path}: {message}")
+        moduleloader_destroy(loader)
+        result
+
+
+fn moduleloader_execute_loaded_main(loader: LazyModuleLoader, path: text) -> Result<i64, text>:
+        match moduleloader_resolve_symbol(loader, "main"):
+            case Found(symbol, _):
+                unsafe(capabilities: [raw_ptr]):
+                    native_call_function_0(symbol.address)
+            case JitCompiled(symbol, _):
+                unsafe(capabilities: [raw_ptr]):
+                    native_call_function_0(symbol.address)
+            case NotFound(_):
+                Err("SMF entry point 'main' not found in {path}")
+            case Error(message):
+                Err("SMF entry point 'main' resolution failed: {message}")
+
+
+fn moduleloader_resolve_generic(self: LazyModuleLoader, name: text, type_args: [TypeInfo]) -> SymbolResult:
+        """Resolve a generic symbol with explicit type arguments."""
+        val mangled = mangle_name(name, type_args)
+
+        # Check if already instantiated
+        if self.global_symbols.has(mangled):
+            return moduleloader_resolve_symbol(self, mangled)
+
+        # The global table already owns exact base-name -> module ownership.
+        # Avoid scanning every module and symbol for each generic request.
+        if not self.global_symbols.has(name):
+            return SymbolResult.NotFound(name: mangled)
+        val template_entry = self.global_symbols[name]
+        val path = template_entry[0]
+        if not self.modules.has(path):
+            return SymbolResult.NotFound(name: mangled)
+        val module = self.modules[path]
+        val result = objtaker_take_with_types(moduleloader_ensure_obj_taker(self),
+            module.reader,
+            name,
+            type_args
+        )
+        match result:
+            case Code(bytes, sym, _):
+                val typed_sym: SmfSymbol = sym
+                val exec_addr = moduleloader_allocate_exec_module(self, owner_id: path, symbol: mangled, code: bytes, allow_replace: false)
+                if exec_addr == 0:
+                    return SymbolResult.Error(message: "Failed to allocate executable memory for {mangled}")
+                val loaded_sym = LoadedSymbol(
+                    name: mangled,
+                    address: exec_addr,
+                    size: bytes.len() as i64,
+                    ty: typed_sym.ty,
+                    is_jit: true,
+                    file_offset: 0
+                )
+                self.global_symbols[mangled] = (path, loaded_sym)
+                self.global_symbol_addresses[mangled] = loaded_sym.address
+                # Track generic instantiation for lifecycle-aware unload.
+                val lifecycle = moduleloader_ensure_lifecycle(self)
+                lifecycle_on_symbol_mapped(lifecycle, path, mangled)
+                lifecycle_on_jit_triggered(lifecycle, path, mangled)
+                moduleloader_ensure_jit(self).exec_mapper.retain_owner(path)
+                return SymbolResult.JitCompiled(symbol: loaded_sym, code: bytes)
+
+            case Error(msg):
+                return SymbolResult.Error(message: msg)
+
+            case _("instantiate returned unknown ObjTaker variant -> fall through to NotFound"):
+                pass
+
+        SymbolResult.NotFound(name: mangled)
+
+
+struct LoaderStats:
+    """Loader statistics."""
+    module_count: i32
+    symbol_count: i32
+    jit_stats: JitStats
+    cache_stats: CacheStats
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+fn mangle_name(base: text, type_args: [TypeInfo]) -> text:
+    """Mangle a generic name with type arguments."""
+    if type_args.len() == 0:
+        return base
+
+    val args_str = type_args.map(type_to_string(_)).join("_")
+    "{base}${args_str}"
+
+extern fn rt_time_now_unix_micros() -> i64
+
+fn current_time() -> i64:
+    """Get current timestamp in microseconds."""
+    rt_time_now_unix_micros()
+
+# ============================================================================
+# Semantic invalidation + unload lifecycle
+# ============================================================================
+
+fn moduleloader_invalidate_semantic_change(self: LazyModuleLoader, changed_key: text) -> [text]:
+    """Unload a changed semantic artifact and every transitive dependent.
+
+    `changed_key` may be a loaded module path or an exported semantic key such
+    as a public ABI/accessor/field-wrapper fingerprint key. In both cases the
+    loader must drop SMF metadata and JIT code that was compiled against the
+    old meaning.
+    """
+    var affected: [text] = []
+    affected = text_array_push_unique(affected, changed_key)
+
+    for path in moduleloader_semantic_dependents(self, changed_key):
+        affected = text_array_push_unique(affected, path)
+
+    for path in moduleloader_semantic_dependents_of(self, changed_key):
+        affected = text_array_push_unique(affected, path)
+
+    # Only touch the JIT service if it was ever created — invalidating an
+    # empty cache is a no-op, and creating a JIT just to invalidate it would
+    # defeat lazy construction.
+    if moduleloader_jit_service_created(self):
+        _ = moduleloader_ensure_jit(self).invalidate_by_semantic_key(changed_key)
+    for path in affected:
+        if self.modules.has(path):
+            moduleloader_unload(self, path)
+        else:
+            moduleloader_drop_semantic_cache_record(self, path)
+    affected
+
+fn moduleloader_release_native_group_data(self: LazyModuleLoader,
+        path: text) -> bool:
+    if moduleloader_jit_service_created(self) and self.jit_cell[0].exec_mapper.owner_is_retained(path):
+        return false
+    if not self.native_group_data_sections.has(path):
+        return true
+    var kept: [LoadedDataSection] = []
+    var all_released = true
+    for section in self.native_group_data_sections[path]:
+        var address = section.address
+        var got_address = section.got_address
+        if got_address != 0:
+            val freed_got = unsafe(capabilities: [raw_ptr]):
+                native_free_exec_memory(got_address, section.got_size)
+            if freed_got:
+                got_address = 0
+            else:
+                all_released = false
+        if address != 0:
+            val freed_data = unsafe(capabilities: [raw_ptr]):
+                native_free_exec_memory(address, section.size)
+            if freed_data:
+                address = 0
+            else:
+                all_released = false
+        if address != 0 or got_address != 0:
+            kept.push(LoadedDataSection(section_index: section.section_index,
+                address: address, size: section.size,
+                readonly: section.readonly, got_address: got_address,
+                got_size: section.got_size))
+    var updated: Dict<text, [LoadedDataSection]> = {}
+    for key in self.native_group_data_sections.keys():
+        if key != path:
+            updated[key] = self.native_group_data_sections[key]
+    if kept.len() > 0:
+        updated[path] = kept
+    self.native_group_data_sections = updated
+    all_released
+
+# Drop the shared provider's cached SMF/object bytes for `path` so a later
+# load or pin reads the file again instead of a stale image (the provider is a
+# value copy of provider_cell[0]: store it back). No-op before the provider
+# exists.
+fn moduleloader_invalidate_provider_bytes(self: LazyModuleLoader, path: text):
+    if self.provider_cell.has(0):
+        var provider = self.provider_cell[0]
+        provider.invalidate_module(path)
+        self.provider_cell[0] = provider
+
+fn moduleloader_unload(self: LazyModuleLoader, path: text):
+    # Compatibility facade: a refused release preserves every owner resource.
+    _ = moduleloader_try_unload_v1(self, path)
+
+fn moduleloader_try_unload_v1(self: LazyModuleLoader, path: text) -> Result<bool, text>:
+    """Unload module and free all associated resources.
+
+    Delegates exec page and SMF cache cleanup to ResourceLifecycleManager,
+    then cleans up higher-level bookkeeping:
+    1. Exec pages (JIT + loader-mapped) — via lifecycle
+    2. SMF cache ref counts — via lifecycle
+    3. Global symbol table entries owned by this module
+    4. JIT bookkeeping (jit_cache, symbol_table)
+    5. JIT symbols mapped under '__jit__' that originated from this module
+    6. Template metadata (loaded_metadata) for this module path
+    7. Module cache entry
+    """
+    if not self.modules.has(path):
+        moduleloader_invalidate_provider_bytes(self, path)
+        return Ok(false)
+    if moduleloader_jit_service_created(self) and self.jit_cell[0].exec_mapper.owner_is_retained(path):
+        return Err("SMF-E-LIFETIME-UNQUALIFIED: unload requires executable call/export/dependency draining: {path}")
+    moduleloader_invalidate_provider_bytes(self, path)
+
+    # A loaded module implies the lifecycle and JIT (exec-mapper host)
+    # services already exist; ensure_* here is a cheap fetch.
+    val lifecycle = moduleloader_ensure_lifecycle(self)
+    val jit = moduleloader_ensure_jit(self)
+
+    # 0. RB-LOAD-02: release the path's hot-swap slot so a later load/pin of
+    #    the same path is not refused and slots never accumulate.
+    if self.hot_swap_slots.has(path):
+        val _released = moduleloader_release_hot_swap(self, path)
+
+    # 1. Delegate exec page and SMF cache cleanup to lifecycle manager.
+    #    Frees JIT-triggered symbols, loader-mapped pages, SMF ref counts.
+    lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+    if self.segment_mapper_cell.has(0):
+        var seg_mapper = self.segment_mapper_cell[0]
+        _ = seg_mapper.unmap_owner(path)
+        self.segment_mapper_cell[0] = seg_mapper
+    _ = moduleloader_release_segment_gots(self, path)
+    _ = moduleloader_release_native_group_data(self, path)
+
+    # 2. Collect symbols owned by this module in the global table.
+    val (owned_symbols, globals_without_owned) =
+        partition_global_symbols_by_owner(self.global_symbols, path)
+
+    # 3. Collect JIT symbols triggered by this module but mapped under "__jit__".
+    var jit_symbols_to_free: [text] = []
+    for mangled in loaded_metadata_instantiation_symbol_names(jit.loaded_metadata, path):
+        if jit.jit_cache.has(mangled):
+            jit_symbols_to_free = jit_symbols_to_free.push(mangled)
+
+    # 4. Remove global table entries and JIT bookkeeping for owned + module-triggered JIT symbols
+    #    in a single O(G + S) pass instead of rebuilding the full map per symbol.
+    self.global_symbols = globals_without_owned
+    self.global_symbols = global_symbols_without_names(self.global_symbols, jit_symbols_to_free)
+    var dead_addrs: Dict<text, bool> = {}
+    for sym_name in owned_symbols:
+        dead_addrs[sym_name] = true
+        jit.drop_cached_symbol(sym_name)
+    for jit_sym in jit_symbols_to_free:
+        dead_addrs[jit_sym] = true
+        jit.drop_cached_symbol(jit_sym)
+    if dead_addrs.len() > 0:
+        var _kept_self_global_symbol_addresses: Dict<text, i64> = {}
+        for _k in self.global_symbol_addresses.keys():
+            if not dead_addrs.has(_k):
+                _kept_self_global_symbol_addresses[_k] = self.global_symbol_addresses[_k]
+        self.global_symbol_addresses = _kept_self_global_symbol_addresses
+
+    # 6. Clear template metadata for this module.
+    jit.loaded_metadata = loaded_metadata_remove_path(jit.loaded_metadata, path)
+    if self.semantic_exports.has(path):
+        var _kept_self_semantic_exports: Dict<text, [text]> = {}
+        for _k in self.semantic_exports.keys():
+            if _k != path:
+                _kept_self_semantic_exports[_k] = self.semantic_exports[_k]
+        self.semantic_exports = _kept_self_semantic_exports
+    if self.semantic_dependencies.has(path):
+        var _kept_self_semantic_dependencies: Dict<text, [text]> = {}
+        for _k in self.semantic_dependencies.keys():
+            if _k != path:
+                _kept_self_semantic_dependencies[_k] = self.semantic_dependencies[_k]
+        self.semantic_dependencies = _kept_self_semantic_dependencies
+    # 7. Remove module from cache.
+    moduleloader_drop_semantic_cache_record(self, path)
+    # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+    # natively (rt_dict_remove); assigning it back destroys the map on the
+    # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+    # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+    var _kept_self_modules: Dict<text, LazyLoadedModule> = {}
+    for _k in self.modules.keys():
+        if _k != path:
+            _kept_self_modules[_k] = self.modules[_k]
+    self.modules = _kept_self_modules
+    Ok(true)
+
+fn moduleloader_destroy(self: LazyModuleLoader):
+    _ = moduleloader_try_destroy_v1(self)
+
+fn moduleloader_try_destroy_v1(self: LazyModuleLoader) -> Result<bool, text>:
+    """Release unpublished services; retained executable owners stay resident."""
+    if moduleloader_jit_service_created(self) and self.jit_cell[0].exec_mapper.has_retained_owners():
+        return Err("SMF-E-LIFETIME-UNQUALIFIED: destroy requires executable call/export/dependency draining")
+    # Release data sections and segment GOTs in one O(M) pass (no per-path dict
+    # rebuilds since retention was already checked above and maps reset below).
+    for path in self.native_group_data_sections.keys():
+        for section in self.native_group_data_sections[path]:
+            if section.got_address != 0:
+                unsafe(capabilities: [raw_ptr]):
+                    _ = native_free_exec_memory(section.got_address, section.got_size)
+            if section.address != 0:
+                unsafe(capabilities: [raw_ptr]):
+                    _ = native_free_exec_memory(section.address, section.size)
+    for path in self.segment_gots.keys():
+        val gots = self.segment_gots[path]
+        var gi = 0
+        while gi + 1 < gots.len():
+            unsafe(capabilities: [raw_ptr]):
+                _ = native_free_exec_memory(gots[gi], gots[gi + 1])
+            gi = gi + 2
+    if self.segment_mapper_cell.has(0):
+        var seg_mapper = self.segment_mapper_cell[0]
+        seg_mapper.clear()
+        self.segment_mapper_cell = {}
+    if moduleloader_lifecycle_created(self):
+        val lifecycle = self.lifecycle_cell[0]
+        if moduleloader_jit_service_created(self):
+            lifecycle_destroy(lifecycle, self.jit_cell[0].exec_mapper)
+        else:
+            smfcachemanager_force_clear(lifecycle.smf_cache_mgr)
+
+    if moduleloader_jit_service_created(self):
+        self.jit_cell[0].destroy()
+
+    # ObjTaker and ObjectProvider share this loader-owned context.
+    if moduleloader_compiler_ctx_created(self):
+        compiler_destroy_context(self.compiler_ctx_cell[0].handle)
+
+    self.compiler_ctx_cell = {}
+    self.obj_taker_cell = {}
+    self.provider_cell = {}
+    self.jit_cell = {}
+    self.loader_mapper_cell = {}
+    self.lifecycle_cell = {}
+    self.segment_mapper_cell = {}
+    self.segment_gots = {}
+    self.modules = {}
+    self.global_symbols = {}
+    self.global_symbol_addresses = {}
+    self.native_group_data_sections = {}
+    self.semantic_fingerprints = {}
+    self.dependency_semantic_fingerprints = {}
+    self.semantic_exports = {}
+    self.semantic_dependencies = {}
+    Ok(true)
+
+# ============================================================================
+# Validated Loading (checks backend/options match)
+# ============================================================================
+
+fn moduleloader_load_validated(self: LazyModuleLoader, path: text, backend: text, opt_level: i64, release: bool, debug_info: bool, gc_off: bool, profile: text, allowed_families: [text], native_target: text = "") -> LoadResult:
+    """Load an SMF module with compile options validation.
+
+    Checks that the cached SMF was compiled with matching backend/options.
+    On mismatch, attempts to recompile via watcher client, then retries.
+    """
+    # A path-keyed mapped record has no retained target identity. Matching disk
+    # bytes cannot authorize reusing it, even when the caller repeats a target.
+    if native_target != "" and self.modules.has(path):
+        return LoadResult.Error(message: "SMF mapped target provenance unavailable; use a fresh loader")
+
+    val expected = smf_expected_compile_options_hash(backend, opt_level, release, debug_info,
+        gc_off, profile, allowed_families, native_target)
+    if expected.is_err():
+        return LoadResult.Error(message: expected.unwrap_err())
+    val options_hash = expected.unwrap()
+    val config = watcher_config_default()
+    val cached_path = source_to_cache_path(path, config.smf_dir, ".smf")
+    if native_target != "" and self.modules.has(cached_path):
+        return LoadResult.Error(message: "SMF mapped target provenance unavailable; use a fresh loader")
+
+    # Check freshness
+    val freshness = check_smf_freshness(path, config.smf_dir, options_hash)
+    if freshness.status == CACHE_FRESH:
+        # Freshness describes the cached SMF, not the input source path.
+        return moduleloader_load(self, cached_path)
+
+    # Stale or missing — try to regenerate
+    if self.config.verbose:
+        print "[loader] SMF stale/missing for {path}: {freshness.detail}"
+
+    val regen_result = get_or_generate_smf(path, cached_path, backend, opt_level, release, debug_info, gc_off, profile, allowed_families, native_target)
+    if regen_result.is_err():
+        return LoadResult.Error(message: "Failed to regenerate SMF: {regen_result.unwrap_err()}")
+
+    # Load the freshly generated SMF
+    val generated_path = regen_result.unwrap()
+    if native_target != "" and self.modules.has(generated_path):
+        return LoadResult.Error(message: "SMF mapped target provenance unavailable; use a fresh loader")
+    moduleloader_load(self, generated_path)
+
+# ============================================================================
+# Exports
+# ============================================================================

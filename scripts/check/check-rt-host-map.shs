@@ -1,0 +1,100 @@
+#!/bin/sh
+# check-rt-host-map.shs: SRT001 per-host rt_ provider map, MAPPING evidence only.
+# POSIX sh + one awk (scripts/check/lib/rt-scan.awk); replaces check-rt-host-map.py.
+# Usage: check-rt-host-map.shs [--root DIR] [--regen-baseline] [--selftest]
+# Last stdout line is the verdict: PASS (0), FAIL (1), ERROR nothing checked (2).
+# Deliberate deviations from the Python original: see the header of lib/rt-scan.awk.
+LC_ALL=C; export LC_ALL
+error() { echo "ERROR — nothing was checked ($1)"; exit 2; }
+here=$(cd "$(dirname "$0")" && pwd) || error "cannot locate scanner"
+root=$(cd "$here/../.." && pwd) || error "cannot locate scanner"
+selftest=0; regen=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --selftest) selftest=1 ;;
+    --regen-baseline) regen=1 ;;
+    --root) shift; root=${1:-}; [ -n "$root" ] || error "--root needs a value" ;;
+    *) ;;
+  esac
+  shift
+done
+work=$(mktemp -d) || error "mktemp failed"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+
+# Validate the final scanner verdict, not just awk's exit status. A missing
+# or zero-count verdict must never grant a clean scan.
+scan() {
+  expected=$1
+  shift
+  rc=0
+  awk -v MODE=host "$@" -f "$here/lib/rt-scan.awk" >"$work/report" || rc=$?
+  verdict=$(tail -n 1 "$work/report") || error "cannot read verdict"
+  case "$rc:$verdict" in
+    0:*) printf '%s\n' "$verdict" | grep -Eq "^PASS — $expected" || error "missing positive scanner count" ;;
+    1:FAIL*) ;;
+    2:ERROR*"nothing was checked"*) ;;
+    *) cat "$work/report" >&2; error "scanner failed with status $rc" ;;
+  esac
+  cat "$work/report" || error "cannot read report"
+  return "$rc"
+}
+if [ "$selftest" = 1 ]; then
+  RT_ROOT= scan 'selftest [1-9][0-9]* existing ' -v SELFTEST=1 </dev/null || exit $?
+  fx=$(mktemp -d) || error "fixture creation failed"
+  [ -n "${RT_KEEP:-}" ] || trap 'rm -rf "$work" "$fx"' EXIT
+  mkdir -p "$fx/src/runtime/nested" "$fx/src/runtime/vendor" || exit 2
+  r=$fx/src/runtime
+  printf '#include "guarded.h"
+' > "$r/root_linux.c"
+  printf '%s
+' '#include "shared.h"' '#include "diamond.h"' '#if defined(__linux__)' '#include "linux_only.h"' '#endif'     '#if defined(FEATURE_X)' '#include "unknown.h"' '#endif' '#if 0' '#include "disabled.h"' '#endif'     '#include "vendor/foreign.h"' '#include "escape.h"' '#include "../../outside.h"' '#include <unrelated.h>'     '#include COMPUTED_HEADER' '/* #include "unrelated.h" */' 'const char *s = "long rt_fake(void) { return 0; }";' > "$r/main.c"
+  printf '%s
+' '#include "nested/leaf.h"' '#include "cycle.h"' 'long rt_shared(void) { return 1; }' 'long rt_prototype(void);'     '    static long rt_static(void) { return 1; }' 'inline static long rt_static_inline(void) { return 1; }'     'static' 'int64_t rt_multiline_static(void) { return 1; }' 'inline' 'static' 'long rt_inline_static(void) { return 1; }'     'static' 'inline' 'long rt_static_reordered(void) { return 1; }' 'inline' 'long rt_public_inline(void) { return 1; }' > "$r/shared.h"
+  printf '#include "nested/leaf.h"
+' > "$r/diamond.h"
+  printf '#include "shared.h"
+' > "$r/cycle.h"
+  printf 'long rt_leaf(void) { return 1; }
+' > "$r/nested/leaf.h"
+  printf 'long rt_root_host(void) { return 1; }
+' > "$r/guarded.h"
+  printf 'long rt_include_host(void) { return 1; }
+' > "$r/linux_only.h"
+  printf 'long rt_unknown(void) { return 1; }
+' > "$r/unknown.h"
+  printf 'long rt_disabled(void) { return 1; }
+' > "$r/disabled.h"
+  printf 'long rt_unrelated(void) { return 1; }
+' > "$r/unrelated.h"
+  printf 'long rt_vendor(void) { return 1; }
+' > "$r/vendor/foreign.h"
+  printf 'long rt_escape(void) { return 1; }
+' > "$fx/outside.h"
+  # a real symlink or nothing: Git Bash on Windows copies for `ln -s`, which is not a symlink
+  if ln -s "$fx/outside.h" "$r/escape.h" 2>/dev/null && [ -L "$r/escape.h" ]; then
+    echo "PASS — symlink-escape fixture: real symlink outside owned runtime"
+  else
+    rm -f "$r/escape.h"
+    echo "UNTESTED — symlink-escape fixture: Windows symlink privilege unavailable"
+  fi
+  find "$fx" -type f >"$work/files" || error "fixture enumeration failed"
+  RT_ROOT=$fx scan 'include fixtures:' -v INCSELF=1 <"$work/files" || exit $?
+  echo "PASS — 2 selftest groups checked"
+  exit 0
+fi
+RT_ROOT=$root
+export RT_ROOT
+set --
+for d in src/runtime src/compiler_rust/runtime/src src/compiler src/lib src/app src/os; do
+  [ -d "$root/$d" ] && set -- "$@" "$root/$d"
+done
+[ "$#" -gt 0 ] || error "no source roots"
+# Finish enumeration before scanning so a failed find cannot publish a
+# partial result or regenerate a baseline from a truncated inventory.
+find "$@" -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.m' -o -name '*.mm' -o -name '*.h' -o -name '*.rs' -o -name '*.spl' \) >"$work/files" || error "source enumeration failed"
+[ -s "$work/files" ] || error "empty source inventory"
+while IFS= read -r path; do
+  [ -f "$path" ] && [ -r "$path" ] || error "unreadable source: $path"
+done <"$work/files"
+scan '[1-9][0-9]* edge[(]s[)] ' -v REGEN="$regen" <"$work/files"

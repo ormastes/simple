@@ -1,0 +1,212 @@
+# Exact deduplication for allocatable ELF SHF_MERGE sections. String sections
+# are split at NUL terminators (an sh_entsize-wide zero unit, so .rodata.str4.4
+# UTF-32 strings work); other sections are split into
+# fixed sh_entsize records. The plan owns aligned pooled bytes and maps every
+# original entity byte to its pooled offset, so relocation addends remain exact.
+
+use compiler.backend.linker.elf_inspect.{ElfSectionHeader}
+use compiler.backend.linker.elf_parser.{
+    ElfObject, elf_section_addralign, elf_section_entsize, elf_section_name
+}
+
+val SHF_ALLOC_MERGE: i64 = 0x2
+val SHF_MERGE_MERGE: i64 = 0x10
+val SHF_STRINGS_MERGE: i64 = 0x20
+
+struct ElfMergeEntry:
+    obj_idx: i64
+    section_idx: i64
+    input_offset: i64
+    size: i64
+    output_offset: i64
+
+struct ElfMergePlan:
+    data: [u8]          # pooled bytes, packed (8x smaller than [i64])
+    entries: [ElfMergeEntry]
+    has_sections: bool
+    align: i64
+    entsize: i64
+    strings: bool
+    metadata_compatible: bool
+    section_entries: {text: [i64]} = {}   # "obj:sec" -> entry indices, input order
+
+fn _same_bytes(pool: [u8], at: i64, raw: [u8], src_start: i64, length: i64) -> bool:
+    if at < 0 or at + length > pool.len():
+        return false
+    var i: i64 = 0
+    while i < length:
+        if (pool[at + i] as i64) != ((raw[src_start + i] as i64) & 0xff):
+            return false
+        i = i + 1
+    true
+
+fn _fragment_hash(raw: [u8], src_start: i64, length: i64, entsize: i64, strings: bool) -> i64:
+    var hash: i64 = (5381 * 33 + entsize) & 0xffffffff
+    if strings:
+        hash = (hash * 33 + 1) & 0xffffffff
+    var i: i64 = 0
+    while i < length:
+        hash = (hash * 33 + ((raw[src_start + i] as i64) & 0xff)) & 0xffffffff
+        i = i + 1
+    hash
+
+fn _find_fragment(pool: [u8], starts: [i64], raw: [u8], src_start: i64, length: i64, alignment: i64) -> i64:
+    for at in starts:
+        if at % alignment == 0 and _same_bytes(pool, at, raw, src_start, length):
+            return at
+    -1
+
+fn _merge_string_unit_ends(raw: [u8], base: i64, cursor: i64, entsize: i64) -> bool:
+    """True when `cursor` is the last byte of an all-zero, entsize-aligned unit."""
+    if (cursor + 1) % entsize != 0: return false
+    var i = cursor - entsize + 1
+    while i <= cursor:
+        if (raw[base + i] as i64) != 0: return false
+        i = i + 1
+    true
+
+fn _align_up(value: i64, alignment: i64) -> i64:
+    if alignment <= 1:
+        return value
+    ((value + alignment - 1) / alignment) * alignment
+
+fn elf_merge_flags(flags: i64) -> bool:
+    """True for an allocated SHF_MERGE section's sh_flags."""
+    flags & SHF_ALLOC_MERGE != 0 and flags & SHF_MERGE_MERGE != 0
+
+fn elf_unmerge_relocated(obj: ElfObject) -> ElfObject:
+    """Clear SHF_MERGE on any section that is itself relocated (e.g. glibc armhf
+    setjmp.o .rodata.cst4 literal pools carrying R_ARM_GOT_BREL): its bytes are
+    not final until relocation, so it is placed as an ordinary section."""
+    var relocated: {i64: bool} = {}
+    for r in obj.relocations:
+        val t = r.target_section_idx
+        if t > 0 and t < obj.sections.len() and elf_merge_flags(obj.sections[t].sh_flags):
+            relocated[t] = true
+    if relocated.len() == 0: return obj
+    var sections: [ElfSectionHeader] = []
+    var i: i64 = 0
+    for s in obj.sections:
+        if relocated.has(i):
+            sections.push(ElfSectionHeader(sh_name: s.sh_name, sh_type: s.sh_type,
+                sh_flags: s.sh_flags - (s.sh_flags & (SHF_MERGE_MERGE | SHF_STRINGS_MERGE)),
+                sh_addr: s.sh_addr, sh_size: s.sh_size, sh_info: s.sh_info))
+        else:
+            sections.push(s)
+        i = i + 1
+    ElfObject(header: obj.header, sections: sections, symbols: obj.symbols,
+        relocations: obj.relocations, strtab: obj.strtab, shstrtab: obj.shstrtab, raw: obj.raw)
+
+fn elf_merge_section(obj: ElfObject, section_idx: i64) -> bool:
+    elf_merge_flags(obj.sections[section_idx].sh_flags)
+
+fn elf_merge_sections(objects: [ElfObject], live: [[bool]]) -> Result<ElfMergePlan, text>:
+    """Pool identical merge entities in deterministic object/section order."""
+    var data: [u8] = []
+    var buckets: {i64: [i64]} = {}
+    var entries: [ElfMergeEntry] = []
+    var section_entries: {text: [i64]} = {}
+    var has_sections = false
+    var plan_align: i64 = 1
+    var plan_entsize: i64 = 0
+    var plan_strings = false
+    var metadata_compatible = true
+    var oi: i64 = 0
+    while oi < objects.len():
+        val obj = objects[oi]
+        var si: i64 = 0
+        while si < obj.sections.len():
+            if live[oi][si] and elf_merge_section(obj, si):
+                has_sections = true
+                val entsize = elf_section_entsize(obj, si)
+                val strings = obj.sections[si].sh_flags & SHF_STRINGS_MERGE != 0
+                if entsize <= 0:
+                    return Err("object {oi}: merge section {elf_section_name(obj, si)} has zero sh_entsize")
+                val sec = obj.sections[si]
+                if sec.sh_size % entsize != 0:
+                    return Err("object {oi}: merge section {elf_section_name(obj, si)} size is not a multiple of sh_entsize {entsize}")
+                var alignment = elf_section_addralign(obj, si)
+                if alignment < 1:
+                    alignment = 1
+                if alignment > plan_align:
+                    plan_align = alignment
+                # Like lld, every piece (string or fixed record) keeps the
+                # section's sh_addralign; .rodata.str1.8 relies on it.
+                val entity_alignment = alignment
+                if plan_entsize == 0:
+                    plan_entsize = entsize
+                    plan_strings = strings
+                else if plan_entsize != entsize or plan_strings != strings:
+                    metadata_compatible = false
+                var listed: [i64] = []
+                var begin: i64 = 0
+                var cursor: i64 = 0
+                while cursor < sec.sh_size:
+                    val at_end = if strings:
+                        if entsize == 1:
+                            (obj.raw[sec.sh_addr + cursor] as i64) == 0
+                        else:
+                            _merge_string_unit_ends(obj.raw, sec.sh_addr, cursor, entsize)
+                    else:
+                        cursor - begin + 1 == entsize
+                    if at_end:
+                        val src_start = sec.sh_addr + begin
+                        val entity_len = cursor - begin + 1
+                        val hash = _fragment_hash(obj.raw, src_start, entity_len, entsize, strings)
+                        var output: i64 = -1
+                        if buckets.has(hash):
+                            output = _find_fragment(data, buckets[hash], obj.raw, src_start, entity_len, entity_alignment)
+                        if output < 0:
+                            output = _align_up(data.len(), entity_alignment)
+                            while data.len() < output:
+                                data.push(0u8)
+                            if buckets.has(hash):
+                                var candidates = buckets[hash]
+                                candidates.push(output)
+                                buckets[hash] = candidates
+                            else:
+                                buckets[hash] = [output]
+                            # Narrow byte by byte on miss: elf_boot_link parses [i64] object
+                            # bytes, and a raw slice of those extends into the [u8]
+                            # pool as a silent no-op under `simple run`.
+                            var vb = src_start
+                            val vend = src_start + entity_len
+                            while vb < vend:
+                                data.push(obj.raw[vb] as u8)
+                                vb = vb + 1
+                        listed.push(entries.len())
+                        entries.push(ElfMergeEntry(obj_idx: oi, section_idx: si,
+                            input_offset: begin, size: entity_len, output_offset: output))
+                        begin = cursor + 1
+                    cursor = cursor + 1
+                if strings and begin != sec.sh_size:
+                    return Err("object {oi}: merge-string section {elf_section_name(obj, si)} is not NUL terminated")
+                if listed.len() > 0:
+                    section_entries["{oi}:{si}"] = listed
+            si = si + 1
+        oi = oi + 1
+    Ok(ElfMergePlan(data: data, entries: entries, has_sections: has_sections,
+        align: plan_align, entsize: plan_entsize, strings: plan_strings,
+        metadata_compatible: metadata_compatible, section_entries: section_entries))
+
+fn elf_merge_offset(plan: ElfMergePlan, obj_idx: i64, section_idx: i64,
+        input_offset: i64) -> Result<i64, text>:
+    """Binary search the section's entities (they ascend by input offset)."""
+    val key = "{obj_idx}:{section_idx}"
+    if plan.section_entries.has(key):
+        val listed = plan.section_entries[key]
+        var lo: i64 = 0
+        var hi: i64 = listed.len() - 1
+        while lo <= hi:
+            val mid = (lo + hi) / 2
+            val entry = plan.entries[listed[mid]]
+            if input_offset < entry.input_offset:
+                hi = mid - 1
+            elif input_offset >= entry.input_offset + entry.size:
+                lo = mid + 1
+            else:
+                return Ok(entry.output_offset + input_offset - entry.input_offset)
+    Err("merge offset {input_offset} is outside an entity in object {obj_idx} section {section_idx}")
+
+export ElfMergeEntry, ElfMergePlan
+export elf_merge_flags, elf_merge_section, elf_merge_sections, elf_merge_offset, elf_unmerge_relocated

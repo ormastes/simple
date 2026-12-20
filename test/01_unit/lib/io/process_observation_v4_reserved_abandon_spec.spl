@@ -1,0 +1,39 @@
+# Reproducer & regression unit spec for:
+# doc/08_tracking/bug/process_observation_v4_unowned_start_decode_2026-09-27.md
+
+use std.spec.*
+use app.io.mod.{file_read_text}
+use app.build.scheduler.parallel_transport_process_session_v1.{
+    ParallelTransportProcessStartFailureV1
+}
+use app.build.scheduler.parallel_transport_handoff_stage_v1.{StagedParallelTransportHandoffV1}
+use std.nogc_sync_mut.io.process_ops.{
+    ProcessObservationLimitsV4, process_observation_owner_start_pinned_v4
+}
+
+describe "Process observation V4 reserved abandon boundary":
+    it "records native abandonment and allows staged cleanup when decode fails after launch":
+        val staged = StagedParallelTransportHandoffV1(true, "", "/state/private",
+            "/state/private/handoff.wire", "digest")
+        var failure = ParallelTransportProcessStartFailureV1(
+            reason: "post-launch decode failed; native cleanup verified (no orphan)",
+            staged: staged, launch_uncertain: false, executable: None, cwd: None)
+        expect(failure.cleanup().is_ok()).to_equal(true)
+
+    it "keeps launch_uncertain quarantine active when abandonment fails closed":
+        val staged = StagedParallelTransportHandoffV1(true, "", "/state/private",
+            "/state/private/handoff.wire", "digest")
+        var failure = ParallelTransportProcessStartFailureV1(
+            reason: "native-abandon-failed",
+            staged: staged, launch_uncertain: true, executable: None, cwd: None)
+        expect(failure.cleanup().is_err()).to_equal(true)
+
+    it "wires rt_process_observation_v4_reserved_abandon_value across C runtime and process_ops":
+        val h_src = file_read_text("src/runtime/runtime_process_observation_reserved_v4_impl.h")
+        expect(h_src).to_contain("rt_process_observation_v4_reserved_abandon_value")
+        expect(h_src).to_contain("pov4_abandon_slot_reaped")
+        val ops_src = file_read_text("src/lib/nogc_sync_mut/io/process_ops.spl")
+        expect(ops_src).to_contain("rt_process_observation_v4_reserved_abandon_value")
+        expect(ops_src).to_contain("process_observation_owner_start_pinned_v4")
+        val c_selfcheck = file_read_text("src/runtime/test/runtime_process_observation_v4_selfcheck.c")
+        expect(c_selfcheck).to_contain("rt_process_observation_v4_reserved_abandon_value")

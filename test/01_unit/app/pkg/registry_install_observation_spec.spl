@@ -1,0 +1,35 @@
+use std.spec.*
+use app.pkg.registry_install_observation.{RegistryInstallObservation, registry_install_observation, registry_install_summary}
+
+describe "Opt-in registry install stage observations (PERF-01)":
+    it "reports ordered monotonic durations without confusing them with operation counts":
+        step("Measure planning and apply boundary samples independently")
+        val stage = registry_install_observation(100, 150, 210).unwrap()
+        expect(stage.planning_ns).to_equal(50)
+        expect(stage.apply_ns).to_equal(60)
+        step("Project the measured durations beside the actual activation outcome")
+        val output = registry_install_summary("activated", "abc", true, true, Some(stage))
+        expect(output).to_contain("\"planning_ns\":50")
+        expect(output).to_contain("\"apply_ns\":60")
+        expect(output).to_contain("\"status\":\"activated\"")
+
+    it "never reports failed or backward clock samples as zero work":
+        step("Reject every invalid sample sequence without inventing a measurement")
+        expect(registry_install_observation(-1, 100, 200).is_none()).to_be(true)
+        expect(registry_install_observation(100, 99, 200).is_none()).to_be(true)
+        expect(registry_install_observation(100, 200, 199).is_none()).to_be(true)
+        val output = registry_install_summary("already_active", "abc", true, true, None)
+        expect(output).to_contain("\"stage_observation\":null")
+        expect(output).to_contain("\"status\":\"already_active\"")
+
+    it "preserves the default summary and distinguishes true zero elapsed from unavailable":
+        step("Retain the existing result shape when observation is not requested")
+        val output = registry_install_summary("already_active", "abc", true, false, None)
+        expect(output).to_equal("{\"status\":\"already_active\",\"archive_sha256\":\"abc\"}")
+        step("Emit an available measurement in both output formats even on equal clock ticks")
+        val stage = registry_install_observation(100, 100, 100).unwrap()
+        expect(stage.planning_ns).to_equal(0)
+        expect(stage.apply_ns).to_equal(0)
+        val sdn = registry_install_summary("already_active", "abc", false, true, Some(stage))
+        expect(sdn).to_contain("planning_ns: 0")
+        expect(sdn).to_contain("apply_ns: 0")

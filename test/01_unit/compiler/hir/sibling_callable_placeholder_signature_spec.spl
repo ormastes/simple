@@ -1,0 +1,44 @@
+# Sibling callable whose signature names a type behind a placeholder surface.
+#
+# Repro for doc/08_tracking/bug/hir_reexport_signature_type_unresolved_2026-12-12.md:
+# Stage 3 died with `unresolved type: SdnValue` in src/lib/io_runtime.spl, a
+# facade that never names SdnValue. Package-sibling registration of
+# lib.sdn.__init__ (`use std.common.sdn.value.{SdnValue}` +
+# `fn parse_file(path: text) -> Result<SdnValue, text>`) chased SdnValue into
+# an empty worker placeholder surface (a module outside the worker closure).
+
+use std.spec.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.config.{Logger}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+describe "package-sibling callable signature behind a placeholder surface":
+    it "does not fail the importer when a sibling callable returns a type from an unbuilt module":
+        val log = Logger(level: 0)
+        val leaf_src = "pub fn leaf_fn() -> i64:\n    1\n"
+        val sdn_src = "use ext.value.{{SdnValue}}\nfn parse_file(path: text) -> Result<SdnValue, text>:\n    Err(path)\nfn render_value(value: SdnValue) -> text:\n    \"\"\nfn plain_fn() -> i64:\n    2\nexport SdnValue\nexport parse_file, render_value, plain_fn\n"
+        val placeholder_src = "\n"
+        val leaf_mod = parse_full_frontend(leaf_src, "src/lib/io_rt.spl", "lib.io_rt", log)
+        val sdn_mod = parse_full_frontend(sdn_src, "src/lib/sdnpkg.spl", "lib.sdnpkg", log)
+        val unbuilt_mod = parse_full_frontend(placeholder_src, "src/ext/value.spl", "ext.value", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["lib.io_rt"] = leaf_mod
+        modules["lib.sdnpkg"] = sdn_mod
+        modules["ext.value"] = unbuilt_mod
+        val sources = [
+            SourceFile(path: "src/lib/io_rt.spl", content: leaf_src, module_name: "lib.io_rt"),
+            SourceFile(path: "src/lib/sdnpkg.spl", content: sdn_src, module_name: "lib.sdnpkg"),
+            SourceFile(path: "src/ext/value.spl", content: placeholder_src, module_name: "ext.value")
+        ]
+        val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("src/lib/io_rt.spl", surfaces)
+        lowering.resolve_package_sibling_symbols(leaf_mod)
+        # Pre-fix: `unresolved type: SdnValue` against the innocent importer.
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.symbols.lookup_or_invalid("plain_fn").is_valid()).to_be(true)
+        expect(lowering.symbols.lookup_or_invalid("parse_file").is_valid()).to_be(false)
+        expect(lowering.symbols.lookup_or_invalid("render_value").is_valid()).to_be(false)

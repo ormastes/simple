@@ -1,0 +1,960 @@
+#!/bin/sh
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+export ROOT_DIR
+cd "$ROOT_DIR"
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT_DIR/scripts/lib/host.shs"
+
+SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
+BUILD_DIR="${BUILD_DIR:-build/simple-core-smoke}"
+CORE_DIR="${SIMPLE_CORE_BUILD_DIR:-build/simple-core}"
+CORE_ARCHIVE="$CORE_DIR/libsimple_runtime.a"
+CORE_SOURCE_DIR="${SIMPLE_CORE_SOURCE_DIR:-src/runtime/simple_core}"
+CORE_ARCHIVE_PART_DIR="$BUILD_DIR/simple_core_archive_parts"
+ARCHIVE_ONLY="${ARCHIVE_ONLY:-0}"
+TARGET="${TARGET:-}"
+BACKEND="${SIMPLE_CORE_BACKEND:-llvm}"
+HELLO_BIN="$BUILD_DIR/hello_simple_core"
+CHR_BIN="$BUILD_DIR/char_from_code_simple_core"
+STRING_OWNER_BIN="$BUILD_DIR/string_fresh_owner_simple_core"
+FRESH_SLICE_BIN="$BUILD_DIR/fresh_slice_simple_core"
+TEXT_COUNT_BIN="$BUILD_DIR/text_count_simple_core"
+MUTEX_BIN="$BUILD_DIR/mutex_gate_simple_core"
+MANAGED_CLOSURE_BIN="$BUILD_DIR/managed_closure_simple_core"
+SCOPE_REUSE_BIN="$BUILD_DIR/scope_reuse_simple_core"
+SNAPSHOT_INTEGERS_BIN="$BUILD_DIR/snapshot_integers_simple_core"
+ARRAY_SNAPSHOT_BIN="$BUILD_DIR/array_snapshot_simple_core"
+SNAPSHOT_OWNER_BIN="$BUILD_DIR/snapshot_owner_simple_core"
+SNAPSHOT_RETURN_BIN="$BUILD_DIR/snapshot_return_simple_core"
+ARITHMETIC_BIN="$BUILD_DIR/arithmetic_guard_simple_core"
+FLOAT_EQUALITY_BIN="$BUILD_DIR/float_equality_simple_core"
+TYPED_CLOSURE_BIN="$BUILD_DIR/typed_closure_simple_core"
+PRINTLN_BIN="$BUILD_DIR/raw_println_simple_core"
+STDIN_LINE_BIN="$BUILD_DIR/stdin_line_simple_core"
+TUI_ENTRY="$BUILD_DIR/minimal_tui_smoke_entry.spl"
+TUI_BIN="$BUILD_DIR/minimal_tui_smoke_simple_core"
+TUI_APP_ENTRY="$BUILD_DIR/minimal_tui_app_entry.spl"
+TUI_APP_BIN="$BUILD_DIR/minimal_tui_app_simple_core"
+
+# The closure-cleanliness scan used to be four inline lines ending in
+# `|| true` plus `${VAR:-0}` defaults. That laundered *tool failure* into a
+# clean verdict: with `strings`/`nm` unavailable both counts defaulted to 0 and
+# the gate reported `simple_core_closure_clean=true`, exit 0, on a file that
+# visibly contained BOTH forbidden markers (measured 2026-08-17 --- see
+# `doc/08_tracking/bug/simple_core_pure_simple_archive_builder.md`). `nm`
+# failing for any other reason (not a valid object file) laundered identically.
+# Absence of evidence is not evidence of absence: a missing or failing tool is
+# now ERROR exit 2, never a pass, and every exit status is read on the line
+# AFTER the command that produced it, never through a pipe.
+HOSTED_MARKER_RE='libsimple_native_all|rust-hosted'
+UNWIND_MARKER_RE='_Unwind|unwind'
+
+closure_marker_scan() {
+    cms_hosted=0
+    cms_unwind=0
+    cms_checked=0
+    for cms_tool in strings nm rg; do
+        if ! command -v "$cms_tool" >/dev/null 2>&1; then
+            echo "simple_core_closure_clean=unknown"
+            echo "error=closure_scan_tool_unavailable:$cms_tool"
+            echo "ERROR — nothing was checked"
+            return 2
+        fi
+    done
+    for cms_bin in "$@"; do
+        if [ ! -r "$cms_bin" ]; then
+            echo "simple_core_closure_clean=unknown"
+            echo "error=closure_scan_binary_unreadable:$cms_bin"
+            echo "ERROR — nothing was checked"
+            return 2
+        fi
+
+        # `set -e` would abort on a failing command substitution before the
+        # status could be inspected, so disable it around the capture and read
+        # the status on the line AFTER the command -- never through a pipe.
+        set +e
+        cms_strings="$(strings "$cms_bin" 2>/dev/null)"
+        cms_rc=$?
+        set -e
+        if [ "$cms_rc" -ne 0 ]; then
+            echo "simple_core_closure_clean=unknown"
+            echo "error=closure_scan_strings_failed:$cms_bin rc=$cms_rc"
+            echo "ERROR — nothing was checked"
+            return 2
+        fi
+        cms_n="$(printf '%s\n' "$cms_strings" | rg -c "$HOSTED_MARKER_RE" || true)"
+        cms_hosted=$((cms_hosted + ${cms_n:-0}))
+
+        set +e
+        cms_syms="$(nm -a "$cms_bin" 2>/dev/null)"
+        cms_rc=$?
+        set -e
+        if [ "$cms_rc" -ne 0 ]; then
+            echo "simple_core_closure_clean=unknown"
+            echo "error=closure_scan_nm_failed:$cms_bin rc=$cms_rc"
+            echo "ERROR — nothing was checked"
+            return 2
+        fi
+        cms_n="$(printf '%s\n' "$cms_syms" | rg -c "$UNWIND_MARKER_RE" || true)"
+        cms_unwind=$((cms_unwind + ${cms_n:-0}))
+
+        cms_checked=$((cms_checked + 1))
+    done
+    if [ "$cms_checked" -eq 0 ]; then
+        echo "ERROR — nothing was checked"
+        return 2
+    fi
+    if [ "$cms_hosted" -ne 0 ] || [ "$cms_unwind" -ne 0 ]; then
+        echo "simple_core_closure_clean=false"
+        echo "hosted_markers=$cms_hosted"
+        echo "unwind_markers=$cms_unwind"
+        echo "FAIL — $cms_checked binary(ies) scanned, hosted=$cms_hosted unwind=$cms_unwind"
+        return 1
+    fi
+    echo "simple_core_closure_scanned=$cms_checked"
+    return 0
+}
+
+# Print "<symbol>: <part> <part>..." for every global leaf symbol defined by more
+# than one part directory under $1. COFF COMDAT literal-pool constants that the
+# MSVC-ABI LLVM backend emits for float/vector literals (__real@<hex>,
+# __xmm@<hex>, __ymm@<hex>, __zmm@<hex>) are named by their bit pattern, live in
+# IMAGE_SCN_LNK_COMDAT sections and are merged by the linker, so two parts that
+# both use 1.0 legitimately define the same name. They are not collisions.
+# See doc/08_tracking/bug/simple_core_archive_dup_check_flags_coff_comdat_constants_2026-11-22.md
+duplicate_leaf_symbols() {
+    for part_dir in "$1"/*/; do
+        part_name="$(basename "$part_dir")"
+        nm -g "$part_dir"*.o 2>/dev/null |
+            awk 'NF >= 3 && $(NF-1) ~ /^[TDBRS]$/ && $NF !~ /^__(real|xmm|ymm|zmm)@[0-9a-f]+$/ {print $NF}' |
+            sed 's/^_//' | sort -u | sed "s|\$| $part_name|"
+    done | awk '{count[$1]++; owners[$1] = owners[$1] " " $2}
+        END {for (s in count) if (count[s] > 1) print s ":" owners[s]}' | sort
+}
+
+# A zero status proves the liveness checks passed, but an allocator can
+# satisfy them without ever exercising address reuse. Native print can join
+# adjacent records. Require the same observations as the prevention SSpec.
+scope_reuse_observed() {
+    LC_ALL=C awk '
+        { sub(/\r$/, ""); if (length && ($0 !~ /^(promoted|paused|growth) / || $0 !~ / scoped=0$/)) invalid=1; output = output $0 }
+        END {
+            promoted = "promoted reuse=1 first=1 repeated=0 live=1 scoped=0"
+            paused = "paused reuses=([1-9]|[12][0-9]|3[0-2]) live=32 scoped=0"
+            growth = "growth allocations=129 first_nodes=1 last_nodes=1 first_live=1 last_live=1 scoped=0"
+            exit invalid || !(output ~ ("^" promoted paused growth promoted "$"))
+        }
+    ' "$1"
+}
+
+# A successful compiler exit alone cannot establish that this run linked anything.
+build_smoke_executable() (
+    output=$1
+    shift
+    if [ -e "$output" ] || [ -L "$output" ]; then
+        unlink "$output" || exit 1
+    fi
+    "$SIMPLE_BINARY" native-build "$@" --output "$output" || exit 1
+    if [ ! -f "$output" ] || [ ! -s "$output" ] || [ ! -x "$output" ] || [ -L "$output" ]; then
+        echo "error=missing_fresh_executable output=$output" >&2
+        exit 1
+    fi
+)
+
+scope_reuse_digest() (
+    digest=$(host_sha256_file "$2") || exit 1
+    case "$digest" in *[!0-9a-f]*) exit 1 ;; esac
+    [ "${#digest}" -eq 64 ] || exit 1
+    printf 'simple_core_scope_reuse_%s_sha256=%s\n' "$1" "$digest"
+)
+
+# Read once and check the tool exit status before filtering. Undefined
+# references do not supply an ABI owner. Preserve source underscores on
+# ELF and COFF, dropping only the additional Mach-O external prefix.
+read_archive_definitions() (
+    if command -v llvm-nm >/dev/null 2>&1; then
+        listing=$(llvm-nm -g --defined-only "$1") || exit 2
+    else
+        listing=$(nm -g "$1") || exit 2
+    fi
+    host=$(host_os) || exit 2
+    printf '%s\n' "$listing" | awk -v host="$host" '
+        NF >= 3 && $(NF-2) ~ /^[[:xdigit:]]+$/ && $(NF-1) != "U" {
+            if (host == "macos") sub(/^_/, "", $NF)
+            print $NF
+        }'
+)
+
+read_archive_index() (
+    listing=$(llvm-nm --print-armap "$1") || exit 2
+    host=$(host_os) || exit 2
+    printf '%s\n' "$listing" | awk -v host="$host" '
+        /^Archive map/ { in_map=1; next }
+        !NF { in_map=0 }
+        in_map && $2 == "in" {
+            if (host == "macos") sub(/^_/, "", $1)
+            print $1
+        }'
+)
+
+archive_has_symbol() {
+    printf '%s\n' "$archive_definitions" | grep -Fqx -- "$1"
+}
+
+scrs_selftest() {
+    st_dir="$(mktemp -d)"
+    trap 'rm -rf "$st_dir"' EXIT HUP INT TERM
+    st_fail=0
+    st_checked=0
+    st_case() { # name expected_rc; runs closure_marker_scan on remaining args
+        st_name="$1"; st_want="$2"; shift 2
+        st_checked=$((st_checked + 1))
+        st_out="$(closure_marker_scan "$@" 2>&1)" && st_got=0 || st_got=$?
+        if [ "$st_got" = "$st_want" ]; then
+            echo "selftest ok: $st_name (rc=$st_got)"
+        else
+            echo "selftest FAIL: $st_name want_rc=$st_want got_rc=$st_got"
+            printf '%s\n' "$st_out" | sed 's/^/    /'
+            st_fail=$((st_fail + 1))
+        fi
+    }
+
+    # A real, clean ELF object with no forbidden markers -- must PASS.
+    printf 'int spl_selftest_clean(void){return 0;}\n' >"$st_dir/clean.c"
+    st_cc=""
+    for st_c in clang cc; do
+        if command -v "$st_c" >/dev/null 2>&1; then st_cc="$st_c"; break; fi
+    done
+    if [ -z "$st_cc" ]; then
+        # No compiler => we cannot build the must-PASS fixture. That is
+        # ERROR, not a pass: the same rule the scan itself now obeys.
+        echo "ERROR — nothing was checked (no C compiler for selftest fixtures)"
+        rm -rf "$st_dir"
+        exit 2
+    fi
+    "$st_cc" -c -o "$st_dir/clean.o" "$st_dir/clean.c" >/dev/null 2>&1
+    st_case "clean-object-passes" 0 "$st_dir/clean.o"
+
+    # An unresolved atomic call is not a definition. The forbidden entry
+    # aggregator has two real leading underscores in its ABI name.
+    cat >"$st_dir/atomic.c" <<'EOF'
+extern int rt_atomic_int_load(void);
+int __simple_call_module_inits(void) { return rt_atomic_int_load(); }
+EOF
+    "$st_cc" -c "$st_dir/atomic.c" -o "$st_dir/atomic.o"
+    ar rcs "$st_dir/atomic.a" "$st_dir/atomic.o"
+    archive_definitions=$(read_archive_definitions "$st_dir/atomic.a")
+    st_checked=$((st_checked + 1))
+    if archive_has_symbol __simple_call_module_inits &&
+       ! archive_has_symbol rt_atomic_int_load &&
+       ! archive_has_symbol simple_call_module_inits; then
+        echo "selftest ok: archive-owners-and-entry-init"
+    else
+        echo "selftest FAIL: archive-owners-and-entry-init"
+        st_fail=$((st_fail + 1))
+    fi
+
+    # (1) Reproducing fixture for the defect class: tools unavailable. The old
+    #     code returned a CLEAN verdict here on marker-bearing input.
+    mkdir -p "$st_dir/stub"
+    for st_t in strings nm; do
+        printf '#!/bin/sh\nexit 127\n' >"$st_dir/stub/$st_t"
+        chmod +x "$st_dir/stub/$st_t"
+    done
+    printf 'libsimple_native_all\n_Unwind_Resume\n' >"$st_dir/dirty"
+    # Subshell, not an assignment prefix: a var prefix on a shell FUNCTION is
+    # not portably scoped to it, and the stubbed PATH must be in effect for
+    # every command the function runs.
+    st_out="$( (PATH="$st_dir/stub:$PATH"; closure_marker_scan "$st_dir/dirty") 2>&1 )" \
+        && st_got=0 || st_got=$?
+    st_checked=$((st_checked + 1))
+    if [ "$st_got" = 2 ]; then
+        echo "selftest ok: missing-tool-is-ERROR-not-pass (rc=2)"
+    else
+        echo "selftest FAIL: missing-tool-is-ERROR-not-pass want_rc=2 got_rc=$st_got"
+        st_fail=$((st_fail + 1))
+    fi
+
+    # (2) Generalizing fixtures.
+    # A forbidden marker present in a real object must FAIL, not pass.
+    printf 'const char *spl_selftest_marker = "libsimple_native_all";\n' >"$st_dir/dirty.c"
+    "$st_cc" -c -o "$st_dir/dirty.o" "$st_dir/dirty.c" >/dev/null 2>&1
+    st_case "hosted-marker-in-object-fails" 1 "$st_dir/dirty.o"
+
+    # A non-object file makes `nm` fail; that must be ERROR, not a clean pass.
+    # Deliberately marker-FREE, so the only thing that can produce a non-zero
+    # verdict is the tool failure itself -- a marker-bearing file would FAIL
+    # for the other reason and the fixture would prove nothing.
+    printf 'just plain text, no forbidden markers here\n' >"$st_dir/notanobject"
+    st_case "nm-failure-is-ERROR-not-pass" 2 "$st_dir/notanobject"
+
+    # An unreadable / absent binary must be ERROR, never a vacuous pass.
+    st_case "absent-binary-is-ERROR" 2 "$st_dir/does-not-exist"
+
+    # Zero binaries scanned must be ERROR, never a pass -- the core
+    # non-vacuity rule.
+    st_case "empty-input-is-ERROR" 2
+
+    # (3) Cross-part duplicate leaf symbols.
+    st_dup_case() { # name expected(dup|none) objects_dir
+        st_checked=$((st_checked + 1))
+        st_dups="$(duplicate_leaf_symbols "$3")"
+        if { [ "$2" = dup ] && [ -n "$st_dups" ]; } || { [ "$2" = none ] && [ -z "$st_dups" ]; }; then
+            echo "selftest ok: $1"
+        else
+            echo "selftest FAIL: $1 want=$2 got='$st_dups'"
+            st_fail=$((st_fail + 1))
+        fi
+    }
+    # Reproducing: two parts sharing a COFF COMDAT float constant (as
+    # core_any_ops and core_string do under the MSVC ABI) are NOT a collision.
+    for st_p in a b; do
+        mkdir -p "$st_dir/comdat/$st_p"
+        printf 'const double spl_k_%s __asm__("__real@3ff0000000000000") = 1.0;\nint spl_part_%s(void){return 0;}\n' "$st_p" "$st_p" >"$st_dir/comdat/$st_p/p.c"
+        "$st_cc" -c -o "$st_dir/comdat/$st_p/p.o" "$st_dir/comdat/$st_p/p.c" >/dev/null 2>&1
+    done
+    st_dup_case "coff-comdat-float-constant-is-not-a-collision" none "$st_dir/comdat"
+    # Generalizing: a real function defined by two parts must still FAIL.
+    for st_p in a b; do
+        mkdir -p "$st_dir/realdup/$st_p"
+        printf 'int spl_selftest_dup(void){return 0;}\n' >"$st_dir/realdup/$st_p/p.c"
+        "$st_cc" -c -o "$st_dir/realdup/$st_p/p.o" "$st_dir/realdup/$st_p/p.c" >/dev/null 2>&1
+    done
+    st_dup_case "real-leaf-collision-still-fails" dup "$st_dir/realdup"
+
+    st_link_case() {
+        st_checked=$((st_checked + 1))
+        st_out="$st_dir/old smoke $1"
+        cp "$st_dir/producer" "$st_out"
+        if SIMPLE_BINARY="$st_dir/producer" \
+            build_smoke_executable "$st_out" "$1" 2>"$st_dir/link.err"; then
+            st_got=pass
+        else
+            st_got=fail
+        fi
+        if [ "$1" = symlink ] && [ ! -L "$st_out" ]; then st_got=invalid-fixture; fi
+        if [ "$st_got" = "$2" ]; then
+            echo "selftest ok: link-$1"
+        else
+            echo "selftest FAIL: link-$1 expected=$2 got=$st_got"
+            st_fail=$((st_fail + 1))
+        fi
+    }
+    cat >"$st_dir/producer" <<'PRODUCER'
+#!/bin/sh
+set -eu
+. "$ROOT_DIR/scripts/lib/host.shs"
+[ "$1" = native-build ] && [ "$3" = --output ] || exit 2
+case "$2" in
+    stale) exit 0 ;;
+    empty) : >"$4"; chmod +x "$4" ;;
+    text) echo invalid >"$4" ;;
+    symlink) host_symlink "$0" "$4" ;;
+    failed) cp "$0" "$4"; exit 1 ;;
+    fresh) cp "$0" "$4" ;;
+esac
+PRODUCER
+    chmod +x "$st_dir/producer"
+    for st_kind in stale empty text failed symlink fresh; do
+        if [ "$st_kind" = fresh ]; then st_link_case "$st_kind" pass; else st_link_case "$st_kind" fail; fi
+    done
+
+    st_checked=$((st_checked + 1))
+    printf abc >"$st_dir/digest-input"
+    if [ "$(scope_reuse_digest source "$st_dir/digest-input")" = "simple_core_scope_reuse_source_sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ] &&
+        ! (host_sha256_file() { echo broken; }; scope_reuse_digest bad "$st_dir/digest-input") &&
+        ! (host_sha256_file() { echo failed; return 1; }; scope_reuse_digest failed "$st_dir/digest-input"); then
+        echo "selftest ok: scope-reuse-digest"
+    else
+        echo "selftest FAIL: scope-reuse-digest"
+        st_fail=$((st_fail + 1))
+    fi
+
+    st_reuse_case() {
+        st_checked=$((st_checked + 1))
+        printf '%b' "$3" > "$st_dir/reuse.log"
+        if scope_reuse_observed "$st_dir/reuse.log"; then st_got=pass; else st_got=fail; fi
+        if [ "$st_got" = "$2" ]; then
+            echo "selftest ok: $1"
+        else
+            echo "selftest FAIL: $1 expected=$2 got=$st_got"
+            st_fail=$((st_fail + 1))
+        fi
+    }
+    promoted='promoted reuse=1 first=1 repeated=0 live=1 scoped=0'
+    paused='paused reuses=1 live=32 scoped=0'
+    growth='growth allocations=129 first_nodes=1 last_nodes=1 first_live=1 last_live=1 scoped=0'
+    st_reuse_case reuse-lines pass "$promoted\r\n$paused\r\n$growth\r\n$promoted\r\n"
+    st_reuse_case reuse-joined pass "${promoted}paused reuses=32 live=32 scoped=0$growth$promoted"
+    st_reuse_case reuse-spliced fail "${promoted}paused reuses=3\n2 live=32 scoped=0$growth$promoted"
+    st_reuse_case reuse-extra-digit fail "${promoted}1$paused$growth$promoted"
+    st_reuse_case reuse-trailing fail "$promoted$paused$growth${promoted}junk"
+    st_reuse_case reuse-empty fail ""
+    st_reuse_case reuse-never-paused fail "${promoted}paused reuses=0 live=32 scoped=0$growth$promoted"
+    st_reuse_case reuse-impossible-count fail "${promoted}paused reuses=33 live=32 scoped=0$growth$promoted"
+    st_reuse_case reuse-missing-growth fail "$promoted$paused$promoted"
+    st_reuse_case reuse-no-promotion fail "promoted reuse=0 first=1 repeated=0 live=1 scoped=0$paused$growth$promoted"
+    st_reuse_case reuse-lost-replacement fail "${promoted}paused reuses=1 live=31 scoped=0$growth$promoted"
+    st_reuse_case reuse-growth-sibling-live fail "$promoted$paused${growth%0}1$promoted"
+    st_reuse_case reuse-growth-out-of-order fail "$promoted$paused$promoted$growth"
+
+    rm -rf "$st_dir"
+    if [ "$st_checked" -eq 0 ]; then
+        echo "ERROR — nothing was checked"
+        exit 2
+    fi
+    if [ "$st_fail" -ne 0 ]; then
+        echo "FAIL — $st_checked selftest fixture(s) checked, $st_fail failed"
+        exit 1
+    fi
+    echo "PASS — $st_checked selftest fixture(s) checked, 0 failed"
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+    scrs_selftest
+    exit 0
+fi
+
+mkdir -p "$BUILD_DIR" "$CORE_DIR"
+
+build_archive_part() {
+    entry="$1"
+    output="$2"
+    set -- "$SIMPLE_BINARY" native-build \
+        --backend "$BACKEND" \
+        --source "$CORE_SOURCE_DIR" \
+        --entry-closure \
+        --entry "$entry" \
+        --no-mangle \
+        --emit-archive \
+        --output "$output" \
+        --threads 1
+    # --threads 1: a part's closure is one file, so build it in-process (cc1
+    # shape). No --clean: on the default per-file worker pool it makes the
+    # shard prepass return no ledger and the strict per-file route refuses it
+    # ("no sealed ledger"), masking every part's real compile error; and
+    # in-process it fails when the cache scope dir does not exist yet
+    # ("failed to remove clean cache scope"). Cached objects are admitted only
+    # by their per-module witness, and the part dir is wiped below.
+    if [ -n "$TARGET" ]; then
+        set -- "$@" --target "$TARGET"
+    fi
+    "$@"
+}
+
+# grep, not rg: with ripgrep absent the pipeline status was rg's 127 and the
+# gate blamed the compiler (`selected_simple_binary_lacks_emit_archive`).
+if "$SIMPLE_BINARY" native-build --help 2>/dev/null | grep -q -- '--emit-archive'; then
+    rm -rf "$CORE_ARCHIVE_PART_DIR"
+    mkdir -p "$CORE_ARCHIVE_PART_DIR/objects"
+    for core_entry in "$CORE_SOURCE_DIR"/*.spl; do
+        part_name="$(basename "$core_entry" .spl)"
+        part_archive="$CORE_ARCHIVE_PART_DIR/$part_name.a"
+        part_log="$CORE_ARCHIVE_PART_DIR/$part_name.log"
+        if ! build_archive_part "$core_entry" "$part_archive" >"$part_log" 2>&1 ||
+           grep -q 'FAILED FILES' "$part_log" ||
+           [ ! -f "$part_archive" ]; then
+            echo "simple_core_archive_complete=false"
+            echo "error=archive_part_failed:$part_name log=$part_log"
+            exit 1
+        fi
+        mkdir -p "$CORE_ARCHIVE_PART_DIR/objects/$part_name"
+        (cd "$CORE_ARCHIVE_PART_DIR/objects/$part_name" && ar x "../../$part_name.a")
+        # Each standalone archive contains an entry-specific module-init
+        # aggregator. The final user executable generates its own aggregator;
+        # retaining one copy per runtime source creates duplicate
+        # __simple_call_module_inits owners at link time.
+        rm -f "$CORE_ARCHIVE_PART_DIR/objects/$part_name/_init_all.o"
+    done
+    # --no-mangle parts export bare leaf names. `ar` silently keeps both
+    # copies of a symbol defined by two parts (first-wins at link), so a
+    # cross-part leaf collision must fail closed here.
+    # See doc/08_tracking/bug/no_mangle_emits_module_qualified_symbols_2026-11-16.md
+    duplicate_symbols="$(duplicate_leaf_symbols "$CORE_ARCHIVE_PART_DIR/objects")"
+    if [ -n "$duplicate_symbols" ]; then
+        echo "simple_core_archive_complete=false"
+        echo "$duplicate_symbols" | sed 's/^/error=duplicate_leaf_symbol:/'
+        exit 1
+    fi
+    rm -f "$CORE_ARCHIVE"
+    # The parts define their runtime symbols as weak externals. On COFF, GNU ar
+    # leaves weak externals out of the archive symbol index, so lld-link pulled
+    # no member and reported every rt_* as undefined; llvm-ar indexes them.
+    # See doc/08_tracking/bug/simple_core_archive_gnu_ar_drops_coff_weak_symbols_2026-11-22.md
+    if command -v llvm-ar >/dev/null 2>&1; then
+        CORE_AR=llvm-ar
+    else
+        CORE_AR=ar
+    fi
+    "$CORE_AR" rcs "$CORE_ARCHIVE" "$CORE_ARCHIVE_PART_DIR"/objects/*/*.o
+else
+    echo "simple_core_archive_capable=false"
+    echo "error=selected_simple_binary_lacks_emit_archive:$SIMPLE_BINARY"
+    exit 1
+fi
+
+archive_definitions=$(read_archive_definitions "$CORE_ARCHIVE") || {
+    echo "simple_core_archive_complete=unknown"
+    echo "error=archive_symbol_scan_failed:$CORE_ARCHIVE"
+    exit 2
+}
+
+archive_required_symbols="\
+    rt_string_replace rt_to_string rt_array_new rt_array_extend_i64 rt_math_sqrt stdin_read_char \
+    rt_atexit_check rt_signal_check rt_thread_sleep \
+    rt_atomic_int_new rt_atomic_int_load rt_atomic_int_compare_exchange \
+    rt_process_spawn_async rt_process_spawn_guarded rt_process_wait rt_process_is_running rt_process_kill \
+    spl_thread_cpu_count text_dot_from_char_code rt_char_from_code rt_u32s_from_raw"
+for required_symbol in $archive_required_symbols; do
+    if ! archive_has_symbol "$required_symbol"; then
+        echo "simple_core_archive_complete=false"
+        echo "error=missing_required_symbol:$required_symbol"
+        exit 1
+    fi
+done
+
+# The seed's simple-core lane accepts an archive only if it defines every
+# CORE_REQUIRED_RUNTIME_SYMBOLS entry (find_abi_complete_simple_core_runtime_library);
+# otherwise native-build reports "no simple-core runtime archive was found". Gate the
+# same list here so a missing twin fails at archive time, not in every app build.
+# See doc/08_tracking/bug/simple_core_archive_missing_rt_slice_text_bytes_2026-11-22.md
+CORE_REQUIRED_SOURCE="$ROOT_DIR/src/compiler_rust/common/src/runtime_symbols.rs"
+core_required_symbols="$(awk '/pub const CORE_REQUIRED_RUNTIME_SYMBOLS/{f=1;next} f&&/^\];/{exit} f' "$CORE_REQUIRED_SOURCE" 2>/dev/null |
+    grep -oE '"[A-Za-z0-9_]+"' | tr -d '"' | sort -u)"
+if [ -z "$core_required_symbols" ]; then
+    echo "simple_core_archive_complete=unknown"
+    echo "error=core_required_symbol_list_unreadable:$CORE_REQUIRED_SOURCE"
+    exit 2
+fi
+core_required_symbols="$core_required_symbols rt_mutex_new rt_mutex_lock rt_mutex_try_lock rt_mutex_unlock"
+# Check the exact names a linker can pull, including weak COFF owners.
+core_indexed_symbols=""
+if command -v llvm-nm >/dev/null 2>&1; then
+    if ! core_indexed_symbols=$(read_archive_index "$CORE_ARCHIVE") || [ -z "$core_indexed_symbols" ]; then
+        echo "simple_core_archive_complete=unknown"
+        echo "error=archive_index_unreadable:$CORE_ARCHIVE"
+        exit 2
+    fi
+fi
+for required_symbol in $archive_required_symbols $core_required_symbols rt_string_unscoped rt_string_release_fresh rt_interp_cstr rt_string_char_count rt_text_eq_any rt_println rt_strlen rt_stdin_read_line rt_trap_div_zero; do
+    if ! archive_has_symbol "$required_symbol"; then
+        echo "simple_core_archive_complete=false"
+        echo "error=missing_core_required_symbol:$required_symbol"
+        exit 1
+    fi
+    if [ -n "$core_indexed_symbols" ] && ! printf '%s\n' "$core_indexed_symbols" | grep -qx -- "$required_symbol"; then
+        echo "simple_core_archive_complete=false"
+        echo "error=core_required_symbol_not_in_archive_index:$required_symbol"
+        exit 1
+    fi
+done
+
+if archive_has_symbol "__simple_call_module_inits"; then
+    echo "simple_core_archive_complete=false"
+    echo "error=unexpected_entry_init_aggregator"
+    exit 1
+fi
+
+case "$CORE_ARCHIVE" in
+    /*) SIMPLE_CORE_RUNTIME_PATH="$CORE_ARCHIVE" ;;
+    *) SIMPLE_CORE_RUNTIME_PATH="$ROOT_DIR/$CORE_ARCHIVE" ;;
+esac
+export SIMPLE_CORE_RUNTIME_PATH
+export SIMPLE_SIMPLE_CORE_PATH="$SIMPLE_CORE_RUNTIME_PATH"
+
+if [ "$ARCHIVE_ONLY" = "1" ]; then
+    echo "simple_core_archive=$CORE_ARCHIVE"
+    echo "simple_core_archive_complete=true"
+    exit 0
+fi
+
+cat >"$TUI_ENTRY" <<'EOF'
+use app.ui.tui.standalone.{run_standalone_tui}
+
+fn main() -> i64:
+    return run_standalone_tui("examples/06_io/ui/minimal.ui.sdn")
+EOF
+
+cat >"$TUI_APP_ENTRY" <<'EOF'
+use app.ui.tui.app.{run_tui_stub}
+
+fn main() -> i64:
+    return run_tui_stub("examples/06_io/ui/minimal.ui.sdn")
+EOF
+
+build_smoke_executable "$HELLO_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source examples \
+    --entry-closure \
+    --entry examples/01_getting_started/hello_native.spl \
+    --strip \
+    --clean >/tmp/simple_core_hello_build.$$ 2>&1
+
+HELLO_OUTPUT="$("$HELLO_BIN")"
+if [ "$HELLO_OUTPUT" != "Hello World" ]; then
+    echo "simple_core_hello=false"
+    echo "hello_output=$HELLO_OUTPUT"
+    exit 1
+fi
+
+build_smoke_executable "$PRINTLN_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source test/04_smoke \
+    --entry-closure \
+    --entry test/04_smoke/native_simple_core_raw_println.spl \
+    --clean >"$BUILD_DIR/raw_println.log" 2>&1
+"$PRINTLN_BIN" >"$BUILD_DIR/raw_println.out"
+printf 'PA\n\303\251\n\n' >"$BUILD_DIR/raw_println.expected"
+cmp "$BUILD_DIR/raw_println.expected" "$BUILD_DIR/raw_println.out"
+
+build_smoke_executable "$STDIN_LINE_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source test/04_smoke \
+    --entry-closure \
+    --entry test/04_smoke/native_simple_core_stdin_line.spl \
+    --clean >"$BUILD_DIR/stdin_line.log" 2>&1
+printf '\nA\000B\r\nlast\r' >"$BUILD_DIR/stdin_line.input"
+"$STDIN_LINE_BIN" <"$BUILD_DIR/stdin_line.input"
+
+build_smoke_executable "$CHR_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source test/03_system/native \
+    --entry-closure \
+    --entry test/03_system/native/c5_char_from_code.spl \
+    --strip \
+    --clean >/tmp/simple_core_chr_build.$$ 2>&1
+
+CHR_STATUS=0
+"$CHR_BIN" || CHR_STATUS=$?
+if [ "$CHR_STATUS" -ne 42 ]; then
+    echo "simple_core_char_from_code=false"
+    echo "char_from_code_status=$CHR_STATUS"
+    exit 1
+fi
+
+if ! build_smoke_executable "$STRING_OWNER_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source test/04_smoke \
+    --entry-closure \
+    --entry test/04_smoke/native_simple_core_string_fresh_owner.spl >"$BUILD_DIR/string_fresh_owner.log" 2>&1; then
+    echo "simple_core_string_fresh_owner=false log=$BUILD_DIR/string_fresh_owner.log"
+    exit 1
+fi
+STRING_OWNER_STATUS=0
+"$STRING_OWNER_BIN" || STRING_OWNER_STATUS=$?
+if [ "$STRING_OWNER_STATUS" -ne 0 ]; then
+    echo "simple_core_string_fresh_owner=false status=$STRING_OWNER_STATUS"
+    exit 1
+fi
+
+FRESH_SLICE_FIXTURE=test/02_integration/compiler/hosted_simple_core_fresh_slice
+if ! build_smoke_executable "$FRESH_SLICE_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$FRESH_SLICE_FIXTURE" \
+    --entry-closure \
+    --entry "$FRESH_SLICE_FIXTURE/main.spl" >"$BUILD_DIR/fresh_slice.log" 2>&1; then
+    echo "simple_core_fresh_slice=false log=$BUILD_DIR/fresh_slice.log"
+    exit 1
+fi
+FRESH_SLICE_STATUS=0
+"$FRESH_SLICE_BIN" || FRESH_SLICE_STATUS=$?
+if [ "$FRESH_SLICE_STATUS" -ne 0 ]; then
+    echo "simple_core_fresh_slice=false status=$FRESH_SLICE_STATUS"
+    exit 1
+fi
+
+TEXT_COUNT_FIXTURE=test/02_integration/compiler/hosted_simple_core_text_count
+if ! build_smoke_executable "$TEXT_COUNT_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$TEXT_COUNT_FIXTURE" \
+    --entry-closure \
+    --entry "$TEXT_COUNT_FIXTURE/main.spl" >"$BUILD_DIR/text_count.log" 2>&1; then
+    echo "simple_core_text_count=false log=$BUILD_DIR/text_count.log"
+    exit 1
+fi
+TEXT_COUNT_STATUS=0
+"$TEXT_COUNT_BIN" || TEXT_COUNT_STATUS=$?
+if [ "$TEXT_COUNT_STATUS" -ne 0 ]; then
+    echo "simple_core_text_count=false status=$TEXT_COUNT_STATUS"
+    exit 1
+fi
+
+if ! build_smoke_executable "$MUTEX_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source test/04_smoke \
+    --entry-closure \
+    --entry test/04_smoke/native_simple_core_mutex_gate.spl >"$BUILD_DIR/mutex_gate.log" 2>&1; then
+    echo "simple_core_mutex_gate=false log=$BUILD_DIR/mutex_gate.log"
+    exit 1
+fi
+MUTEX_STATUS=0
+"$MUTEX_BIN" || MUTEX_STATUS=$?
+if [ "$MUTEX_STATUS" -ne 0 ]; then
+    echo "simple_core_mutex_gate=false status=$MUTEX_STATUS"
+    exit 1
+fi
+
+MANAGED_CLOSURE_FIXTURE=test/02_integration/compiler/hosted_simple_core_managed_closure
+if ! build_smoke_executable "$MANAGED_CLOSURE_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$MANAGED_CLOSURE_FIXTURE" \
+    --entry-closure \
+    --entry "$MANAGED_CLOSURE_FIXTURE/main.spl" >"$BUILD_DIR/managed_closure.log" 2>&1; then
+    echo "simple_core_managed_closure=false log=$BUILD_DIR/managed_closure.log"
+    exit 1
+fi
+MANAGED_CLOSURE_STATUS=0
+"$MANAGED_CLOSURE_BIN" || MANAGED_CLOSURE_STATUS=$?
+if [ "$MANAGED_CLOSURE_STATUS" -ne 0 ]; then
+    echo "simple_core_managed_closure=false status=$MANAGED_CLOSURE_STATUS"
+    exit 1
+fi
+
+SCOPE_REUSE_FIXTURE=test/02_integration/compiler/hosted_simple_core_scope_reuse
+if ! build_smoke_executable "$SCOPE_REUSE_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$SCOPE_REUSE_FIXTURE" \
+    --entry-closure \
+    --entry "$SCOPE_REUSE_FIXTURE/main.spl" >"$BUILD_DIR/scope_reuse_build.log" 2>&1; then
+    echo "simple_core_scope_reuse=false log=$BUILD_DIR/scope_reuse_build.log"
+    exit 1
+fi
+SCOPE_REUSE_STATUS=0
+"$SCOPE_REUSE_BIN" >"$BUILD_DIR/scope_reuse_run.log" 2>"$BUILD_DIR/scope_reuse_run.err" || SCOPE_REUSE_STATUS=$?
+if [ "$SCOPE_REUSE_STATUS" -ne 0 ]; then
+    echo "simple_core_scope_reuse=false status=$SCOPE_REUSE_STATUS log=$BUILD_DIR/scope_reuse_run.log stderr=$BUILD_DIR/scope_reuse_run.err"
+    exit 1
+fi
+
+if ! scope_reuse_observed "$BUILD_DIR/scope_reuse_run.log"; then
+    echo "simple_core_scope_reuse=false error=missing_reuse_evidence log=$BUILD_DIR/scope_reuse_run.log stderr=$BUILD_DIR/scope_reuse_run.err"
+    exit 1
+fi
+
+scope_reuse_digest source "$SCOPE_REUSE_FIXTURE/main.spl"
+scope_reuse_digest compiler "$(command -v "$SIMPLE_BINARY")"
+scope_reuse_digest archive "$CORE_ARCHIVE"
+scope_reuse_digest binary "$SCOPE_REUSE_BIN"
+scope_reuse_digest stdout "$BUILD_DIR/scope_reuse_run.log"
+
+SNAPSHOT_INTEGERS_FIXTURE=test/02_integration/compiler/hosted_simple_core_snapshot_integers
+if ! build_smoke_executable "$SNAPSHOT_INTEGERS_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$SNAPSHOT_INTEGERS_FIXTURE" \
+    --entry-closure \
+    --entry "$SNAPSHOT_INTEGERS_FIXTURE/main.spl" >"$BUILD_DIR/snapshot_integers_build.log" 2>&1; then
+    echo "simple_core_snapshot_integers=false log=$BUILD_DIR/snapshot_integers_build.log"
+    exit 1
+fi
+SNAPSHOT_INTEGERS_STATUS=0
+"$SNAPSHOT_INTEGERS_BIN" || SNAPSHOT_INTEGERS_STATUS=$?
+if [ "$SNAPSHOT_INTEGERS_STATUS" -ne 0 ]; then
+    echo "simple_core_snapshot_integers=false status=$SNAPSHOT_INTEGERS_STATUS"
+    exit 1
+fi
+
+ARRAY_SNAPSHOT_FIXTURE=test/02_integration/compiler/hosted_simple_core_array_snapshot
+if ! build_smoke_executable "$ARRAY_SNAPSHOT_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$ARRAY_SNAPSHOT_FIXTURE" \
+    --entry-closure \
+    --entry "$ARRAY_SNAPSHOT_FIXTURE/main.spl" >"$BUILD_DIR/array_snapshot_build.log" 2>&1; then
+    echo "simple_core_array_snapshot=false log=$BUILD_DIR/array_snapshot_build.log"
+    exit 1
+fi
+ARRAY_SNAPSHOT_STATUS=0
+"$ARRAY_SNAPSHOT_BIN" || ARRAY_SNAPSHOT_STATUS=$?
+if [ "$ARRAY_SNAPSHOT_STATUS" -ne 0 ]; then
+    echo "simple_core_array_snapshot=false status=$ARRAY_SNAPSHOT_STATUS"
+    exit 1
+fi
+closure_marker_scan "$ARRAY_SNAPSHOT_BIN" || exit $?
+
+SNAPSHOT_OWNER_FIXTURE=test/02_integration/compiler/hosted_simple_core_snapshot_owner
+if ! build_smoke_executable "$SNAPSHOT_OWNER_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$SNAPSHOT_OWNER_FIXTURE" \
+    --entry-closure \
+    --entry "$SNAPSHOT_OWNER_FIXTURE/main.spl" >"$BUILD_DIR/snapshot_owner_build.log" 2>&1; then
+    echo "simple_core_snapshot_owner=false log=$BUILD_DIR/snapshot_owner_build.log"
+    exit 1
+fi
+SNAPSHOT_OWNER_STATUS=0
+"$SNAPSHOT_OWNER_BIN" >"$BUILD_DIR/snapshot_owner_run.log" 2>&1 || SNAPSHOT_OWNER_STATUS=$?
+if [ "$SNAPSHOT_OWNER_STATUS" -ne 0 ]; then
+    echo "simple_core_snapshot_owner=false status=$SNAPSHOT_OWNER_STATUS log=$BUILD_DIR/snapshot_owner_run.log"
+    exit 1
+fi
+closure_marker_scan "$SNAPSHOT_OWNER_BIN" || exit $?
+
+SNAPSHOT_RETURN_FIXTURE=test/02_integration/compiler/hosted_simple_core_snapshot_return
+if ! build_smoke_executable "$SNAPSHOT_RETURN_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$SNAPSHOT_RETURN_FIXTURE" \
+    --entry-closure \
+    --entry "$SNAPSHOT_RETURN_FIXTURE/main.spl" >"$BUILD_DIR/snapshot_return_build.log" 2>&1; then
+    echo "simple_core_snapshot_return=false log=$BUILD_DIR/snapshot_return_build.log"
+    exit 1
+fi
+SNAPSHOT_RETURN_STATUS=0
+"$SNAPSHOT_RETURN_BIN" || SNAPSHOT_RETURN_STATUS=$?
+if [ "$SNAPSHOT_RETURN_STATUS" -ne 0 ]; then
+    echo "simple_core_snapshot_return=false status=$SNAPSHOT_RETURN_STATUS"
+    exit 1
+fi
+closure_marker_scan "$SNAPSHOT_RETURN_BIN" || exit $?
+
+ARITHMETIC_FIXTURE=test/02_integration/compiler/hosted_simple_core_arithmetic
+if ! build_smoke_executable "$ARITHMETIC_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$ARITHMETIC_FIXTURE" \
+    --entry-closure \
+    --entry "$ARITHMETIC_FIXTURE/main.spl" >"$BUILD_DIR/arithmetic_guard.log" 2>&1; then
+    echo "simple_core_arithmetic_guard=false log=$BUILD_DIR/arithmetic_guard.log"
+    exit 1
+fi
+sh "$ARITHMETIC_FIXTURE/check.shs" "$ARITHMETIC_BIN"
+
+FLOAT_EQUALITY_FIXTURE=test/02_integration/compiler/hosted_simple_core_float_equality
+if ! build_smoke_executable "$FLOAT_EQUALITY_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$FLOAT_EQUALITY_FIXTURE" \
+    --entry-closure \
+    --entry "$FLOAT_EQUALITY_FIXTURE/main.spl" >"$BUILD_DIR/float_equality.log" 2>&1; then
+    echo "simple_core_float_equality=false log=$BUILD_DIR/float_equality.log"
+    exit 1
+fi
+FLOAT_EQUALITY_STATUS=0
+"$FLOAT_EQUALITY_BIN" || FLOAT_EQUALITY_STATUS=$?
+if [ "$FLOAT_EQUALITY_STATUS" -ne 0 ]; then
+    echo "simple_core_float_equality=false status=$FLOAT_EQUALITY_STATUS"
+    exit 1
+fi
+
+PACKED_F64_FIXTURE=test/02_integration/compiler/hosted_simple_core_packed_f64
+PACKED_F64_BIN="$BUILD_DIR/packed_f64_simple_core"
+if ! build_smoke_executable "$PACKED_F64_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$PACKED_F64_FIXTURE" \
+    --entry-closure \
+    --entry "$PACKED_F64_FIXTURE/main.spl" >"$BUILD_DIR/packed_f64.log" 2>&1; then
+    echo "simple_core_packed_f64=false log=$BUILD_DIR/packed_f64.log"
+    exit 1
+fi
+sh "$PACKED_F64_FIXTURE/check.shs" "$PACKED_F64_BIN"
+
+FLOAT_LOOKUP_BIN="$BUILD_DIR/contextual_float_lookup_simple_core"
+if ! build_smoke_executable "$FLOAT_LOOKUP_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source test/04_smoke \
+    --entry-closure \
+    --entry test/04_smoke/native_simple_core_contextual_float_lookup.spl >"$BUILD_DIR/contextual_float_lookup.log" 2>&1; then
+    echo "simple_core_contextual_float_lookup=false log=$BUILD_DIR/contextual_float_lookup.log"
+    exit 1
+fi
+"$FLOAT_LOOKUP_BIN"
+
+INTEGER_SLOT_GUARD_FIXTURE=test/02_integration/compiler/hosted_simple_core_integer_slot_guard
+INTEGER_SLOT_GUARD_BIN="$BUILD_DIR/integer_slot_guard_simple_core"
+if ! build_smoke_executable "$INTEGER_SLOT_GUARD_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$INTEGER_SLOT_GUARD_FIXTURE" \
+    --entry-closure \
+    --entry "$INTEGER_SLOT_GUARD_FIXTURE/main.spl" >"$BUILD_DIR/integer_slot_guard_build.log" 2>&1; then
+    echo "simple_core_integer_slot_guard=false log=$BUILD_DIR/integer_slot_guard_build.log"
+    exit 1
+fi
+sh "$INTEGER_SLOT_GUARD_FIXTURE/check.shs" "$INTEGER_SLOT_GUARD_BIN"
+
+TYPED_CLOSURE_FIXTURE=test/02_integration/compiler/hosted_simple_core_typed_closure
+if ! build_smoke_executable "$TYPED_CLOSURE_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$TYPED_CLOSURE_FIXTURE" \
+    --entry-closure \
+    --entry "$TYPED_CLOSURE_FIXTURE/main.spl" >"$BUILD_DIR/typed_closure.log" 2>&1; then
+    echo "simple_core_typed_closure=false log=$BUILD_DIR/typed_closure.log"
+    exit 1
+fi
+TYPED_CLOSURE_STATUS=0
+"$TYPED_CLOSURE_BIN" || TYPED_CLOSURE_STATUS=$?
+if [ "$TYPED_CLOSURE_STATUS" -ne 42 ]; then
+    echo "simple_core_typed_closure=false status=$TYPED_CLOSURE_STATUS"
+    exit 1
+fi
+
+build_smoke_executable "$TUI_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source src \
+    --entry-closure \
+    --entry "$TUI_ENTRY" \
+    --strip \
+    --clean >/tmp/simple_core_tui_build.$$ 2>&1
+
+TUI_OUTPUT="$("$TUI_BIN")"
+if ! printf '%s\n' "$TUI_OUTPUT" | rg -q "UI closed."; then
+    echo "simple_core_tui=false"
+    exit 1
+fi
+
+build_smoke_executable "$TUI_APP_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source src \
+    --entry-closure \
+    --entry "$TUI_APP_ENTRY" \
+    --strip \
+    --clean >/tmp/simple_core_tui_app_build.$$ 2>&1
+
+TUI_APP_OUTPUT="$(printf 'quit\n' | "$TUI_APP_BIN")"
+if ! printf '%s\n' "$TUI_APP_OUTPUT" | rg -q "UI closed."; then
+    echo "simple_core_tui_app=false"
+    exit 1
+fi
+
+closure_marker_scan "$HELLO_BIN" "$CHR_BIN" "$FRESH_SLICE_BIN" "$TEXT_COUNT_BIN" "$MUTEX_BIN" \
+    "$MANAGED_CLOSURE_BIN" "$SCOPE_REUSE_BIN" "$SNAPSHOT_INTEGERS_BIN" "$ARITHMETIC_BIN" \
+    "$FLOAT_EQUALITY_BIN" "$INTEGER_SLOT_GUARD_BIN" "$TYPED_CLOSURE_BIN" "$TUI_BIN" "$TUI_APP_BIN" || exit $?
+
+echo "simple_core_archive=$CORE_ARCHIVE"
+echo "simple_core_hello=true"
+echo "simple_core_char_from_code=true"
+echo "simple_core_fresh_slice=true"
+echo "simple_core_text_count=true"
+echo "simple_core_mutex_gate=true"
+echo "simple_core_managed_closure=true"
+echo "simple_core_scope_reuse=true"
+echo "simple_core_snapshot_integers=true"
+echo "simple_core_array_snapshot=true"
+echo "simple_core_snapshot_owner=true"
+echo "simple_core_snapshot_return=true"
+echo "simple_core_arithmetic_guard=true"
+echo "simple_core_float_equality=true"
+echo "simple_core_typed_closure=true"
+echo "simple_core_raw_println=true"
+echo "simple_core_integer_slot_guard=true"
+echo "simple_core_stdin_line=true"
+echo "simple_core_standalone_tui=true"
+echo "simple_core_tui_app=true"
+echo "simple_core_closure_clean=true"

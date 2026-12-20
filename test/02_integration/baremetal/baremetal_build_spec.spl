@@ -1,0 +1,55 @@
+# Integration checks for the checked-in bare-metal support files and their
+# current LLVM native-link and QEMU test-runner counterparts.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists}
+use compiler.backend.baremetal_native_link.{
+    baremetal_default_linker_script_v1, baremetal_freestanding_plan_v1, baremetal_link_arch_v1}
+use app.test_runner.nogc_sync_mut.test_executor_composite.{qemu_binary_for_arch}
+use app.test_runner.nogc_sync_mut.test_executor_parsing.{make_result_from_output}
+
+fn expect_checked_in_support(arch: text, entry: text):
+    val base = "src/compiler/70.backend/baremetal/" + arch
+    expect(file_read(base + "/linker.ld")).to_contain("ENTRY(" + entry + ")")
+    expect(file_read(base + "/crt0.s")).to_contain(entry + ":")
+
+describe "bare-metal build support":
+    it "pairs the checked-in linker entry with the assembly startup label":
+        expect_checked_in_support("arm", "reset_handler")
+        expect_checked_in_support("x86_64", "_start")
+        expect_checked_in_support("riscv", "_start")
+
+    it "selects existing native link startup and runtime sources for each target":
+        val arm = baremetal_freestanding_plan_v1("arm")
+        val x86 = baremetal_freestanding_plan_v1("x86_64")
+        val riscv = baremetal_freestanding_plan_v1("riscv64")
+        expect(arm.crt0_source).to_contain("/crt0_arm32.S")
+        expect(x86.crt0_source).to_contain("/crt0_x86_64.S")
+        expect(riscv.crt0_source).to_contain("/crt0_riscv64.S")
+        expect(arm.compile_target).to_equal("armv7-unknown-none")
+        expect(x86.compile_target).to_equal("x86_64-unknown-none")
+        expect(riscv.compile_target).to_equal("riscv64-unknown-none")
+        for plan in [arm, x86, riscv]:
+            expect(file_exists(plan.crt0_source)).to_equal(true)
+            expect(file_exists(plan.rt_source)).to_equal(true)
+            expect(file_read(plan.crt0_source)).to_contain("_start:")
+            expect(baremetal_link_arch_v1(plan.compile_target, "unknown")).to_equal(plan.arch)
+            expect(baremetal_default_linker_script_v1(plan.arch)).to_contain("ENTRY(_start)")
+        expect(baremetal_default_linker_script_v1("arm")).to_contain("0x40008000")
+        expect(baremetal_default_linker_script_v1("x86_64")).to_contain("0x100000")
+        expect(baremetal_default_linker_script_v1("riscv64")).to_contain("0x80200000")
+
+    it "routes QEMU by architecture and reports both semihosted test outcomes":
+        expect(qemu_binary_for_arch("arm32")).to_equal("qemu-system-arm")
+        expect(qemu_binary_for_arch("x86_64")).to_equal("qemu-system-x86_64")
+        expect(qemu_binary_for_arch("riscv64")).to_equal("qemu-system-riscv64")
+        expect(qemu_binary_for_arch("unsupported")).to_equal("")
+        val path = "baremetal-guest.spl"
+        val passed = make_result_from_output(path, "Results: 2 total, 2 passed, 0 failed", "", 0, 1, 30)
+        expect(passed.passed).to_equal(2)
+        expect(passed.failed).to_equal(0)
+        val failed = make_result_from_output(path, "Results: 2 total, 1 passed, 1 failed", "", 1, 1, 30)
+        expect(failed.passed).to_equal(1)
+        expect(failed.failed).to_equal(1)
+        val broken_exit = make_result_from_output(path, "Results: 2 total, 2 passed, 0 failed", "", 1, 1, 30)
+        expect(broken_exit.failed).to_be_greater_than(0)

@@ -1,0 +1,237 @@
+#!/bin/sh
+# Install platform-specific MCP configs for Claude Code and Codex CLI.
+# Usage: sh config/mcp/install.shs
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+OS="$(uname -s)"
+
+shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+case "$OS" in
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+        SRC="$SCRIPT_DIR/win/.mcp.json"
+        EXT=".cmd"
+        ;;
+    *)
+        SRC="$SCRIPT_DIR/common/.mcp.json"
+        EXT=""
+        ;;
+esac
+
+# --- Claude Code (.mcp.json) ---
+if [ "$EXT" = "" ]; then
+    SIMPLE_MCP_CMD="$PROJECT_ROOT/bin/simple"
+    SIMPLE_MCP_ENTRY="$PROJECT_ROOT/src/app/mcp/main.spl"
+    SIMPLE_LSP_MCP_CMD="$PROJECT_ROOT/bin/simple_lsp_mcp_server"
+    # NOTE: these embed a LITERAL double quote around `$PWD` so the launched
+    # shell re-quotes the runtime cwd. `\\\"` (not `\"`) is required: the
+    # value is interpolated into a JSON string in the heredoc below, so the
+    # quote itself must already be backslash-escaped for JSON, or the
+    # written .mcp.json is invalid (an unescaped `"` mid-string terminates
+    # the JSON string early — confirmed with `JSON.parse` on the prior,
+    # unescaped form: `SyntaxError: Expected ',' or ']' after array element`).
+    SIMPLE_MCP_LAUNCH="exec \\\"\$PWD/bin/simple_mcp_server\\\""
+    SIMPLE_LSP_MCP_LAUNCH="exec \\\"\$PWD/bin/simple_lsp_mcp_server\\\""
+    SIMPLE_T32_MCP_LAUNCH="exec \\\"\$PWD/bin/t32_mcp_server\\\""
+    SIMPLE_T32_LSP_MCP_LAUNCH="exec \\\"\$PWD/bin/t32_lsp_mcp_server\\\""
+    SPIPE_MCP_LAUNCH="exec \\\"\$PWD/.spipe/spipe/bin/spipe-mcp\\\""
+    # This heredoc is what actually WRITES .mcp.json on Linux/macOS (EXT==""):
+    # it must carry every server the root-checked-in .mcp.json carries — t32,
+    # t32-lsp and spipe included — or running this installer overwrites the
+    # root file and silently drops them. `$SRC` (config/mcp/common/.mcp.json)
+    # is kept aligned as a reference copy but is NOT read on this path.
+    if [ ! -f "$PROJECT_ROOT/.mcp.json" ]; then
+    cat > "$PROJECT_ROOT/.mcp.json" <<EOF
+{
+  "_comment": "MCP Servers Configuration (local absolute paths for Claude Code)",
+
+  "mcpServers": {
+    "simple-pipe-mcp": {
+      "_info": "Source-hosted Simple MCP script, exposed under the SPipe-linked name.",
+      "command": "/bin/sh",
+      "args": ["-lc", "$SIMPLE_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    },
+    "simple-mcp": {
+      "_info": "Source-hosted Simple MCP script.",
+      "command": "/bin/sh",
+      "args": ["-lc", "$SIMPLE_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    },
+    "simple-lsp-mcp": {
+      "_info": "Simple LSP MCP server launched from this checkout",
+      "command": "/bin/sh",
+      "args": ["-lc", "$SIMPLE_LSP_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    },
+    "t32-mcp": {
+      "_info": "TRACE32 runtime MCP tools for live session control, launched from this checkout.",
+      "command": "/bin/sh",
+      "args": ["-lc", "$SIMPLE_T32_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    },
+    "t32-lsp-mcp": {
+      "_info": "TRACE32 CMM analysis MCP tools (parse, diagnostics, completions, hover, symbols, definition, validation), launched from this checkout.",
+      "command": "/bin/sh",
+      "args": ["-lc", "$SIMPLE_T32_LSP_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    },
+    "spipe": {
+      "_info": "SPipe MCP — process/expert surfaces for the executable SSpec workflow, via the .spipe/spipe submodule's pure-Simple stage-1 server (not the retired Node/stitch server).",
+      "command": "/bin/sh",
+      "args": ["-lc", "$SPIPE_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    }
+  }
+}
+EOF
+    fi
+else
+    cp "$SRC" "$PROJECT_ROOT/.mcp.json"
+    # Kimi Code Windows-only layer; see the _comment in the copied file.
+    mkdir -p "$PROJECT_ROOT/.kimi-code"
+    cp "$SCRIPT_DIR/win/.kimi-code/mcp.json" "$PROJECT_ROOT/.kimi-code/mcp.json"
+fi
+echo "Preserved or installed .mcp.json for $OS"
+
+# --- Gemini CLI project settings ---
+# Same preserve-if-present rule as .mcp.json above: the tracked settings.json
+# is portable (relative commands); rewriting it left every checkout dirty with
+# machine-absolute paths.
+if [ "$EXT" = "" ] && [ -d "$PROJECT_ROOT/.gemini" ] && [ ! -f "$PROJECT_ROOT/.gemini/settings.json" ]; then
+    cat > "$PROJECT_ROOT/.gemini/settings.json" <<EOF
+{
+  "context": {
+    "fileName": ["GEMINI.md", "CLAUDE.md"]
+  },
+  "hooks": {
+  },
+  "mcpServers": {
+    "simple-pipe-mcp": {
+      "command": "/bin/sh",
+      "args": ["-lc", "$SIMPLE_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    },
+    "simple-mcp": {
+      "command": "/bin/sh",
+      "args": ["-lc", "$SIMPLE_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    },
+    "simple-lsp-mcp": {
+      "command": "/bin/sh",
+      "args": ["-lc", "$SIMPLE_LSP_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    },
+    "spipe": {
+      "command": "/bin/sh",
+      "args": ["-lc", "$SPIPE_MCP_LAUNCH"],
+      "env": {
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_LIB": "$PROJECT_ROOT/src",
+        "SIMPLE_EXECUTION_MODE": "interpreter"
+      }
+    }
+  }
+}
+EOF
+    echo "Installed Gemini MCP settings for $OS"
+fi
+
+# --- Codex CLI (global ~/.codex/config.toml) ---
+if command -v codex >/dev/null 2>&1; then
+    SERVERS="simple-mcp simple-lsp-mcp spipe"
+    for NAME in $SERVERS; do
+        # Convert server name to wrapper name (simple-mcp -> simple_mcp_server)
+        WRAPPER=$(echo "$NAME" | sed 's/-/_/g')_server
+        CMD="$PROJECT_ROOT/bin/${WRAPPER}${EXT}"
+        if [ "$NAME" = "spipe" ]; then
+            CMD="$PROJECT_ROOT/.spipe/spipe/bin/spipe-mcp${EXT}"
+        fi
+        LAUNCH="cd $(shell_quote "$PROJECT_ROOT") && exec $(shell_quote "$CMD")"
+        if [ -e "$CMD" ] || [ -L "$CMD" ]; then
+            codex mcp remove "$NAME" 2>/dev/null || true
+            codex mcp add "$NAME" --env SIMPLE_LOG=error --env RUST_LOG=error --env SIMPLE_LIB="$PROJECT_ROOT/src" -- /bin/sh -lc "$LAUNCH"
+        else
+            echo "Warning: $CMD not found, skipping $NAME"
+        fi
+    done
+    echo "Installed Codex MCP servers for $OS"
+else
+    echo "Codex CLI not found, skipping Codex MCP setup"
+fi
+
+# --- Antigravity CLI (global ~/.gemini/config/) ---
+if command -v agy >/dev/null 2>&1; then
+    for NAME in simple-mcp simple-lsp-mcp spipe; do
+        WRAPPER=$(echo "$NAME" | sed 's/-/_/g')_server
+        CMD="$PROJECT_ROOT/bin/${WRAPPER}${EXT}"
+        if [ "$NAME" = "spipe" ]; then
+            CMD="$PROJECT_ROOT/.spipe/spipe/bin/spipe-mcp${EXT}"
+        fi
+        LAUNCH="cd $(shell_quote "$PROJECT_ROOT") && exec $(shell_quote "$CMD")"
+        if [ -e "$CMD" ] || [ -L "$CMD" ]; then
+            agy mcp remove "$NAME" >/dev/null 2>&1 || true
+            agy mcp add -e SIMPLE_LOG=error -e RUST_LOG=error -e SIMPLE_LIB="$PROJECT_ROOT/src" -e SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=1 -e SIMPLE_MEMORY_LIMIT_MB=2048 "$NAME" /bin/sh -lc "$LAUNCH"
+        else
+            echo "Warning: $CMD not found, skipping $NAME for agy"
+        fi
+    done
+    if [ -d "$PROJECT_ROOT/plugins/spipe" ]; then
+        agy plugin install "$PROJECT_ROOT/plugins/spipe" --force
+    fi
+    echo "Installed Antigravity MCP servers and spipe plugin for $OS"
+else
+    echo "Antigravity CLI (agy) not found, skipping agy MCP/plugin setup"
+fi

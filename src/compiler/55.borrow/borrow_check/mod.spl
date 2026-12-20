@@ -1,0 +1,961 @@
+# Borrow Checking
+#
+# Complete borrow checking system for memory safety:
+# - Lifetime tracking and inference
+# - Borrow tracking and conflict detection
+# - Non-Lexical Lifetimes (NLL) for precise analysis
+#
+# Architecture:
+# - lifetime.spl: Lifetime representation and constraints
+# - borrow_graph.spl: Borrow tracking and conflicts
+# - nll.spl: NLL borrow checker with liveness
+# - mod.spl: Integration and main API
+#
+# Usage:
+#   val checker = BorrowChecker.create()
+#   checker.check_function(mir_function)
+#   val errors = checker.get_errors()
+
+use compiler.borrow.borrow_check.lifetime.*
+use compiler.borrow.borrow_check.borrow_graph.*
+use compiler.borrow.borrow_check.nll.*
+use compiler.borrow.borrow_check.nll.{NLLError}  # explicit: enum payload owner must name the payload type (hir-payload-origin-unresolved)
+use compiler.mir.mir_data.*
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_instruction_support.{MirTerminator, MirOperandKind, MirOperand, MirCallOrigin, BlockId}
+use compiler.mir.mir_types.{LocalId, MirType, MirTypeKind, MirSignature, MirLocal, MirConstValue}  # explicit: a glob is not an import-origin for surface projection
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.common.diagnostics.span.{Span}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
+    transient_scope_end, transient_promote}
+
+# ============================================================================
+# Borrow Check Result
+# ============================================================================
+
+enum BorrowCheckResult:
+    """Result of borrow checking."""
+    Ok
+    Errors(errors: [NLLError])
+
+# 0: independent scalar value; 1: may retain a loan; 2: layout unknown.
+# Never infer a scalar merely from an absent type or an opaque runtime handle.
+fn mir_type_loan_payload_class(type_: MirType) -> i64:
+    if type_ == nil: return 2
+    match type_.kind:
+        case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64:
+            0
+        case MirTypeKind.F32 | MirTypeKind.F64 | MirTypeKind.Bool | MirTypeKind.Char | MirTypeKind.Unit | MirTypeKind.Never:
+            0
+        case MirTypeKind.Vec4f | MirTypeKind.Vec8f | MirTypeKind.Vec4d | MirTypeKind.Vec4i | MirTypeKind.Vec8i | MirTypeKind.Vec16f | MirTypeKind.Vec8d | MirTypeKind.Vec16i | MirTypeKind.Bits(_, _):
+            0
+        case MirTypeKind.Ptr(_, _) | MirTypeKind.Ref(_, _) | MirTypeKind.FuncPtr(_) | MirTypeKind.Slice(_) | MirTypeKind.Array(_, _) | MirTypeKind.Dict(_, _) | MirTypeKind.Promise(_) | MirTypeKind.Generator(_, _) | MirTypeKind.ActorType(_):
+            1
+        case MirTypeKind.Tuple(elements) | MirTypeKind.Union(elements):
+            var classification = 0
+            for element in elements:
+                val current = mir_type_loan_payload_class(element)
+                if current == 2: return 2
+                if current == 1: classification = 1
+            classification
+        case MirTypeKind.Result(ok, err):
+            val ok_class = mir_type_loan_payload_class(ok)
+            val err_class = mir_type_loan_payload_class(err)
+            if ok_class == 2 or err_class == 2: return 2
+            if ok_class == 1 or err_class == 1: return 1
+            0
+        case MirTypeKind.ScalableVec(element, _):
+            mir_type_loan_payload_class(element)
+        case _:
+            2
+
+# An indirect call is admitted only when its full fixed signature and return
+# type are scalar. This is the narrow signature shape for which arguments and
+# results cannot carry loan payloads.
+fn mir_indirect_signature_is_scalar_v1(signature: MirSignature?, argument_count: i64) -> bool:
+    if val sig = signature:
+        if not sig.params_known or sig.is_variadic or sig.params.len() != argument_count:
+            return false
+        for parameter in sig.params:
+            if mir_type_loan_payload_class(parameter) != 0: return false
+        return mir_type_loan_payload_class(sig.return_type) == 0
+    false
+
+# Preserve text types across the short-call summary dictionary lookup. Attempt
+# 5 disassembly showed the pattern-bound key passed through rt_value_int_wide
+# for contains/get, yielding empty effects (native_short_call_mode_array_text_conversion).
+fn short_call_effects_at(contracts: Dict<text, [text]>, name: text) -> [text]:
+    if contracts.contains_key(name): return contracts[name]
+    []
+
+fn short_call_mode_at(effects: [text], index: i64) -> text:
+    if index < 0 or index >= effects.len(): return ""
+    effects[index]
+
+fn short_call_modes_append(modes: [text], mode: text) -> [text]:
+    modes.push(mode)
+
+
+# ============================================================================
+# BorrowCheckResult Methods (was: impl BorrowCheckResult:)
+# ============================================================================
+
+# ============================================================================
+# Borrow Checker
+# ============================================================================
+
+class BorrowChecker:
+    """Main borrow checking interface.
+
+    Provides high-level API for checking MIR functions.
+    """
+    errors: [NLLError]
+    checked_functions: [text]
+    local_declarations: Dict<i64, MirLocal>
+    short_call_contracts: Dict<text, [text]>
+    nogc_strict: bool
+
+    static fn create() -> BorrowChecker:
+        BorrowChecker(
+            errors: [],
+            checked_functions: [],
+            local_declarations: {},
+            short_call_contracts: {},
+            nogc_strict: false
+        )
+
+    me check_function(func: MirBody, entry_block_id: i64 = 0) -> BorrowCheckResult:
+        """Check a MIR function for borrow violations.
+
+        Builds CFG, runs NLL checker, and collects errors.
+        """
+        # Build CFG from MIR
+        val cfg_error = self.cfg_identity_error(func, entry_block_id)
+        if cfg_error != "":
+            val error = NLLError(message: cfg_error, primary_span: None,
+                secondary_spans: [], help: None)
+            self.errors = self.errors.push(error)
+            return BorrowCheckResult.Errors([error])
+        val cfg = self.build_cfg(func, entry_block_id)
+
+        # Create and run NLL checker
+        var nll = NLLChecker.create(cfg)
+        nll.loans_possible = mir_body_has_loan_sources_v1(func)
+        nll.fast_skip_zero_moves = true
+        self.short_call_contracts = func.short_call_contracts
+        self.nogc_strict = func.nogc_strict
+
+        # Only declared MIR locals establish destination value semantics.
+        # Missing metadata must not turn an erased reference into a scalar.
+        self.local_declarations = {}
+        for local in func.locals:
+            if self.local_declarations.contains_key(local.id.id):
+                nll.errors = nll.errors.push(NLLError(message: "ownership MIR has duplicate local type declarations", primary_span: None, secondary_spans: [], help: None))
+            self.local_declarations[local.id.id] = local
+            if local.short_borrow:
+                val kind = if local.short_mutable: BorrowKind.Mutable else: BorrowKind.Shared
+                nll.record_short_parameter(local.id.id, kind, local.short_boundary)
+
+        # Retirement is limited to fully scanned straight-line reference facts.
+        nll.borrow_graph.reference_retirement_safe = func.blocks.len() == 1
+
+        # Analyze borrows in the function
+        self.analyze_mir_borrows(func, nll)
+
+        # Run the checker
+        # Direct field read + explicit returns: stage4-lane workarounds
+        # (bug doc 2026-07-23).
+        if nll.check():
+            self.checked_functions = self.checked_functions.push(func.name)
+            return BorrowCheckResult.Ok
+        else:
+            val errors = nll.errors
+            for err in errors:
+                self.errors = self.errors.push(err)
+            return BorrowCheckResult.Errors(errors)
+
+    fn cfg_identity_error(func: MirBody, entry_block_id: i64) -> text:
+        """Reject malformed identities before dictionary insertion can hide them."""
+        if entry_block_id < 0:
+            return "ownership MIR CFG has an invalid entry block ID"
+        var ids: Dict<i64, bool> = {}
+        for mir_block in func.blocks:
+            val block_id = mir_block.bootstrap_block_id_value()
+            if block_id < 0:
+                return "ownership MIR CFG has a negative block ID"
+            if ids.contains_key(block_id):
+                return "ownership MIR CFG has a duplicate block ID"
+            ids[block_id] = true
+        if not ids.contains_key(entry_block_id):
+            return "ownership MIR CFG has no entry block"
+        for mir_block in func.blocks:
+            val mir_term: MirTerminator = mir_block.terminator
+            val term = self.convert_terminator(mir_term, mir_block.bootstrap_block_id_value())
+            for successor in self.terminator_successors(term):
+                if not ids.contains_key(successor):
+                    return "ownership MIR CFG edge targets a missing block"
+        ""
+
+    me build_cfg(func: MirBody, entry_block_id: i64 = 0) -> ControlFlowGraph:
+        """Build CFG from MIR function."""
+        var cfg = ControlFlowGraph.create()
+        # Keep direct build_cfg callers fail-closed too. The main entrypoint
+        # reports the specific validation error before reaching this boundary.
+        if self.cfg_identity_error(func, entry_block_id) != "":
+            cfg.set_entry(-1)
+            return cfg
+        var point = 0
+
+        # MIR storage order determines point numbering, never block identity.
+        for mir_block in func.blocks:
+            val block_id = mir_block.bootstrap_block_id_value()
+            var block = BasicBlock.create(block_id)
+
+            # Add statements
+            for inst in mir_block.instructions:
+                block.statements = block.statements.push(point)
+                point = point + 1
+
+            # Set terminator based on MIR terminator
+            val mir_term: MirTerminator = mir_block.terminator
+            block.terminator = self.convert_terminator(mir_term, block_id)
+            block.terminator_point = point
+            point = point + 1
+            block.successors = self.terminator_successors(block.terminator)
+
+            cfg.add_block(block)
+
+        # Set entry and compute predecessors
+        cfg.set_entry(entry_block_id)
+        cfg.compute_predecessors()
+
+        cfg
+
+    fn terminator_successors(term: Terminator) -> [i64]:
+        match term:
+            case Goto(target): [target]
+            case SwitchInt(targets, otherwise):
+                var result = targets
+                if not result.contains(otherwise):
+                    result = result.push(otherwise)
+                result
+            case Call(target):
+                [target]
+            case _: []
+
+    fn convert_terminator(mir_term: MirTerminator, block_id: i64) -> Terminator:
+        """Convert MIR terminator to CFG terminator."""
+        # `Return` is not a MirTerminator variant — the return terminator
+        # is `Ret(value)`. As `Return(_)` the arm never matched, so a MIR
+        # return was never converted to `Terminator.Return` in the CFG.
+        # See doc/08_tracking/bug/case_bare_ident_is_irrefutable_binding_2026-08-01.md
+        match mir_term:
+            case MirTerminator.Ret(_):
+                Terminator.Return
+            case MirTerminator.Goto(target):
+                val typed_target: BlockId = target
+                Terminator.Goto(typed_target.id)
+            case MirTerminator.Switch(_, targets, default):
+                var target_ids: [i64] = []
+                for case_ in targets:
+                    val typed_case_: SwitchCase = case_
+                    val typed_case_target: BlockId = typed_case_.target
+                    target_ids = target_ids.push(typed_case_target.id)
+                val typed_default: BlockId = default
+                Terminator.SwitchInt(target_ids, typed_default.id)
+            case MirTerminator.If(_, then_br, else_br):
+                val typed_then: BlockId = then_br
+                val typed_else: BlockId = else_br
+                Terminator.SwitchInt([typed_then.id], typed_else.id)
+            case MirTerminator.CallTerminator(_, _, _, normal, _, _, _):
+                val typed_normal: BlockId = normal
+                Terminator.Call(typed_normal.id)
+            case MirTerminator.Unreachable:
+                Terminator.Unreachable
+            case MirTerminator.Abort(_):
+                Terminator.Unreachable
+            case _:
+                Terminator.Unreachable
+
+    me analyze_mir_borrows(func: MirBody, nll: NLLChecker):
+        """Analyze borrows in MIR instructions."""
+        var point = 0
+        val reachable = nll.cfg.reverse_postorder()
+        var reachable_set: Dict<i64, bool> = {}
+        for block_id in reachable:
+            reachable_set[block_id] = true
+
+        for mir_block in func.blocks:
+            val executes = reachable_set.contains_key(mir_block.bootstrap_block_id_value())
+            for inst in mir_block.instructions:
+                if executes:
+                    self.analyze_instruction(inst, nll, point)
+                point = point + 1
+
+            # The terminator (`Ret`, `If`, `Switch`, `CallTerminator`) can
+            # consume/use a place too — e.g. `return x` after `x` was moved
+            # went unreported because the block-instruction loop above never
+            # looks past the last `MirInst`. Give the terminator its OWN
+            # point (continuing the same running sequence, one past the
+            # block's last instruction) rather than reusing the last
+            # instruction's point: reusing it would make a terminator use
+            # look concurrent with the last statement instead of strictly
+            # after it, which matters for point-ordered liveness/move facts.
+            val mir_term: MirTerminator = mir_block.terminator
+            if executes:
+                self.analyze_terminator(mir_term, nll, point)
+            point = point + 1
+
+    me analyze_instruction(inst: MirInst, nll: NLLChecker, point: i64):
+        """Analyze a single MIR instruction for borrows."""
+        # Retirement is limited to fully scanned straight-line reference facts.
+        # A value-returning call can return an alias; unknown/aggregate operations
+        # can retain one. Neither permits guessed reference lifetime shortening.
+        match inst.kind:
+            case Ref(_, _, _) | Copy(_, _) | Move(_, _) | Drop(_) | Const(_, _, _):
+                pass
+            case Call(dest, _, _):
+                if dest.?:
+                    nll.borrow_graph.reference_retirement_safe = false
+            case _:
+                nll.borrow_graph.reference_retirement_safe = false
+        match inst.kind:
+            case Ref(dest, borrow_kind, place):
+                # This creates a borrow
+                val mir_place = self.convert_place(place)
+                val kind = if borrow_kind == MirBorrowKind.Shared:
+                    BorrowKind.Shared
+                else:
+                    BorrowKind.Mutable
+                # `dest` is the reference temp this borrow lands in. It used
+                # to be dropped here, which left the Return check with no way
+                # to distinguish an escaping borrow from one that dies in the
+                # body.
+                val ref_dest: LocalId = dest
+                nll.record_borrow(point, mir_place, kind, ref_dest.id)
+
+            case Copy(dest, src):
+                # Copy uses the source and (re)initializes the destination
+                val src_local: LocalId = src
+                nll.record_use(point, Place.local(src_local.id))
+                val dest_local: LocalId = dest
+                nll.record_assign(point, Place.local(dest_local.id))
+                nll.borrow_graph.note_reference_alias(dest_local.id, src_local.id)
+                nll.record_loan_copy(point, Place.local(src_local.id), Place.local(dest_local.id))
+
+            case Move(dest, src):
+                # Move consumes the source and (re)initializes the destination
+                val src_local: LocalId = src
+                nll.record_move(point, Place.local(src_local.id))
+                val dest_local: LocalId = dest
+                nll.record_assign(point, Place.local(dest_local.id))
+                nll.borrow_graph.note_reference_alias(dest_local.id, src_local.id)
+                nll.record_loan_copy(point, Place.local(src_local.id), Place.local(dest_local.id))
+
+            case TransferOut(dest, source, _, mode, _, _):
+                if mir_transfer_mode_consumes_source(mode):
+                    nll.record_move(point, Place.local(source.id))
+                else:
+                    nll.record_use(point, Place.local(source.id))
+                nll.record_assign(point, Place.local(dest.id))
+                nll.record_loan_escape(point, Place.local(source.id), "cross-domain transfer")
+
+            case TransferIn(dest, _, _, _):
+                nll.record_assign(point, Place.local(dest.id))
+
+            case FreezeRegion(local):
+                nll.record_use(point, Place.local(local.id))
+
+            case AcquireSnapshot(dest, source):
+                nll.record_use(point, Place.local(source.id))
+                nll.record_assign(point, Place.local(dest.id))
+                nll.record_loan_copy(point, Place.local(source.id), Place.local(dest.id))
+
+            case CommitUpdates(dest, base, updates):
+                nll.record_use(point, Place.local(base.id))
+                nll.record_move(point, Place.local(updates.id))
+                if val result = dest:
+                    nll.record_assign(point, Place.local(result.id))
+
+            case Drop(local):
+                # WP-G (resource ownership invariants 1/6, doc/04_architecture/
+                # language/resource/resource_declaration_architecture_2026-08-06.md
+                # §8): a resource-owned local's consuming release. WP-E emits
+                # this at scope exit, `return`, `?` early-return, AND at an
+                # explicit `.close()` call site (method_calls_literals.spl) --
+                # but until this arm, `MirInstKind.Drop` fell through to the
+                # catch-all `case _: pass_do_nothing` below and produced NO
+                # move/consume fact at all, so a resource dropped/closed twice
+                # (invariant 1, exactly-once release) or used after `.close()`
+                # (invariant 6, `close()` consumes) went completely
+                # undetected. Treating a Drop as a Move of its place reuses
+                # `record_move`'s existing double-move detection (LANE ISO1,
+                # borrow_graph.spl) for free -- a second Drop of an
+                # already-dropped place IS a use-after-move by the same
+                # reasoning a second Move is.
+                # doc/03_plan/language/resource/resource_parallel_agent_plan_2026-08-06.md
+                # (WP-G). OwnershipFlow evaluates these ordered facts over
+                # real CFG edges, so mutually exclusive drops do not become
+                # an artificial second drop from block storage order.
+                val drop_local: LocalId = local
+                nll.record_move(point, Place.local(drop_local.id))
+
+            case Const(dest, _, _):
+                # Constant write re-initializes the destination: this KILLS
+                # any moved-out state (re-init revives the local) — it is
+                # NOT a use, so it must never trigger use-after-move.
+                val dest_local: LocalId = dest
+                nll.record_assign(point, Place.local(dest_local.id))
+
+            # A `case Assign(dest, _)` arm stood here. `Assign` is not a
+            # MirInstKind variant — re-initialization is already covered by
+            # the `Copy`, `Move` and `Const` arms above, which record the
+            # same `record_assign`. The arm never matched and was dead.
+            # See doc/08_tracking/bug/case_bare_ident_is_irrefutable_binding_2026-08-01.md
+
+            case Call(dest, func, args):
+                # Passing a moved-out local as a call ARGUMENT is a real use,
+                # but arguments ride as bare operands on the Call instruction
+                # and never become separate Copy/Move instructions. Without
+                # this arm `f(x)` after a move of `x` recorded no use-fact at
+                # all, so use-after-move through a call went unreported while
+                # the same misuse via a let-binding was caught.
+                # doc/08_tracking/bug/iso_use_after_move_invisible_as_call_argument_2026-08-07.md
+                self.record_operand_use(func, nll, point)
+                for arg in args:
+                    self.record_operand_use(arg, nll, point)
+                if self.is_direct_named_call_v1(func):
+                    self.record_direct_call_contract_v1(func, args, nll, point)
+                else:
+                    self.record_indirect_call_contract_v1(func, args, None, nll, point)
+                # A non-unit call (re)initializes its destination, which kills
+                # any moved-out state on that local, exactly as Copy/Const do.
+                if val dest_local = dest:
+                    nll.record_assign(point, Place.local(dest_local.id))
+                    # MIR lacks a return-loan summary. Conservatively retain
+                    # argument provenance until typed call summaries reach MIR.
+                    self.record_call_result_loans(args, dest_local, nll, point, self.is_direct_named_call_v1(func))
+
+            case MirInstKind.BinOp(dest, _, left, right) | MirInstKind.CheckedBinOp(dest, _, left, right):
+                self.record_operand_use(left, nll, point)
+                self.record_operand_use(right, nll, point)
+                nll.record_assign(point, Place.local(dest.id))
+
+            case MirInstKind.UnaryOp(dest, _, operand):
+                self.record_operand_use(operand, nll, point)
+                nll.record_assign(point, Place.local(dest.id))
+
+            case MirInstKind.Cast(dest, operand, _) | MirInstKind.Bitcast(dest, operand, _):
+                self.record_operand_use(operand, nll, point)
+                nll.record_assign(point, Place.local(dest.id))
+                self.record_operand_loan_copy(operand, Place.local(dest.id), nll, point)
+
+            case MirInstKind.Alloc(dest, _):
+                nll.record_assign(point, Place.local(dest.id))
+
+            case MirInstKind.Aggregate(dest, _, operands):
+                # Each field keeps its loan origin: returning the containing
+                # tuple/record must not hide a short borrow inside it.
+                for operand in operands:
+                    self.record_operand_use(operand, nll, point)
+                nll.record_assign(point, Place.local(dest.id))
+                var field = 0
+                for operand in operands:
+                    self.record_operand_loan_copy(operand, place_field(Place.local(dest.id), field), nll, point)
+                    field = field + 1
+
+            case MirInstKind.GetField(dest, base, field):
+                val retains_loans = self.result_retains_loans(dest, nll, point)
+                match base.kind:
+                    case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                        val source = place_field(Place.local(local.id), field)
+                        match base.kind:
+                            case MirOperandKind.Move(_): nll.record_move(point, source)
+                            case _: nll.record_use(point, source)
+                        nll.record_assign(point, Place.local(dest.id))
+                        if retains_loans:
+                            nll.record_loan_copy(point, source, Place.local(dest.id))
+                    case MirOperandKind.Const(_, _):
+                        nll.record_assign(point, Place.local(dest.id))
+
+            case MirInstKind.SetField(base, field, value):
+                self.record_operand_use(value, nll, point)
+                self.record_operand_loan_escape(value, "stored in an aggregate field", nll, point)
+                match base.kind:
+                    case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                        val destination = place_field(Place.local(local.id), field)
+                        nll.record_assign(point, destination)
+                        self.record_operand_loan_copy(value, destination, nll, point)
+                    case _: pass
+
+            case MirInstKind.GetElementPtr(dest, base, indices):
+                self.record_operand_use(base, nll, point)
+                for index in indices:
+                    self.record_operand_use(index, nll, point)
+                nll.record_assign(point, Place.local(dest.id))
+                # The address remains rooted at the original owner even when
+                # the index is symbolic; do not erase provenance via a GEP.
+                self.record_operand_loan_copy(base, Place.local(dest.id), nll, point)
+
+            case MirInstKind.Load(dest, pointer):
+                val retains_loans = self.result_retains_loans(dest, nll, point)
+                self.record_operand_use(pointer, nll, point)
+                nll.record_assign(point, Place.local(dest.id))
+                if retains_loans:
+                    self.record_operand_loan_copy(pointer, Place.local(dest.id), nll, point)
+                    match pointer.kind:
+                        case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                            nll.record_loan_copy(point, place_deref(Place.local(local.id)), Place.local(dest.id))
+                        case _: pass
+
+            case MirInstKind.Store(pointer, value):
+                self.record_operand_use(pointer, nll, point)
+                self.record_operand_use(value, nll, point)
+                self.record_operand_loan_escape(value, "stored through a pointer", nll, point)
+                match pointer.kind:
+                    case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                        val destination = place_deref(Place.local(local.id))
+                        nll.record_assign(point, destination)
+                        self.record_operand_loan_copy(value, destination, nll, point)
+                    case _: pass
+
+            case MirInstKind.LoadGlobal(dest, symbol):
+                val source = place_static_var("mir-global-{symbol.id}")
+                nll.record_use(point, source)
+                nll.record_assign(point, Place.local(dest.id))
+                nll.record_loan_copy(point, source, Place.local(dest.id))
+
+            case MirInstKind.StoreGlobal(symbol, value):
+                self.record_operand_use(value, nll, point)
+                self.record_operand_loan_escape(value, "stored in module global", nll, point)
+                val destination = place_static_var("mir-global-{symbol.id}")
+                nll.record_assign(point, destination)
+                self.record_operand_loan_copy(value, destination, nll, point)
+
+            case MirInstKind.CallIndirect(dest, pointer, args, signature):
+                self.record_operand_use(pointer, nll, point)
+                for argument in args:
+                    self.record_operand_use(argument, nll, point)
+                self.record_indirect_call_contract_v1(pointer, args, Some(signature), nll, point)
+                if val result = dest:
+                    nll.record_assign(point, Place.local(result.id))
+
+            case MirInstKind.Intrinsic(dest, _, args):
+                for argument in args:
+                    self.record_operand_use(argument, nll, point)
+                    self.record_operand_loan_escape(argument, "passed to an intrinsic without a non-retaining contract", nll, point)
+                if val result = dest:
+                    nll.record_assign(point, Place.local(result.id))
+
+            case MirInstKind.Await(dest, promise):
+                self.record_operand_use(promise, nll, point)
+                nll.record_suspend(point, "await suspension")
+                nll.record_assign(point, Place.local(dest.id))
+                self.record_operand_loan_copy(promise, Place.local(dest.id), nll, point)
+
+            case MirInstKind.Yield(value):
+                if val yielded = value:
+                    self.record_operand_use(yielded, nll, point)
+                    self.record_operand_loan_escape(yielded, "yielded out of the short-borrow boundary", nll, point)
+                nll.record_suspend(point, "generator yield suspension")
+
+            case MirInstKind.Spawn(dest, handler, args):
+                self.record_operand_use(handler, nll, point)
+                self.record_operand_loan_escape(handler, "captured by a spawned task", nll, point)
+                for argument in args:
+                    self.record_operand_use(argument, nll, point)
+                    self.record_operand_loan_escape(argument, "sent to a spawned task", nll, point)
+                nll.record_assign(point, Place.local(dest.id))
+
+            case MirInstKind.CreatePromise(dest, body, _):
+                nll.record_use(point, Place.local(body.id))
+                nll.record_loan_escape(point, Place.local(body.id), "retained in a promise body")
+                nll.record_assign(point, Place.local(dest.id))
+
+            case MirInstKind.Send(dest, target, message):
+                self.record_operand_use(target, nll, point)
+                self.record_operand_use(message, nll, point)
+                self.record_operand_loan_escape(message, "sent to an actor mailbox", nll, point)
+                nll.record_assign(point, Place.local(dest.id))
+
+            case MirInstKind.Receive(dest, timeout):
+                if val duration = timeout:
+                    self.record_operand_use(duration, nll, point)
+                nll.record_suspend(point, "mailbox receive may suspend")
+                nll.record_assign(point, Place.local(dest.id))
+
+            case MirInstKind.DebugValue(local, _):
+                nll.record_use(point, Place.local(local.id))
+
+            case MirInstKind.Nop:
+                pass
+
+            case _:
+                # Unsupported operand-bearing opcodes must not silently erase
+                # move/loan facts. Add an adapter before admitting the opcode.
+                if self.nogc_strict:
+                    nll.errors = nll.errors.push(NLLError(message: "ownership MIR adapter does not support this instruction in a strict module", primary_span: Some(point), secondary_spans: [], help: None))
+
+    me analyze_terminator(term: MirTerminator, nll: NLLChecker, point: i64):
+        """Analyze a block terminator for the use/move facts its operands carry.
+
+        `Ret`, `If`, `Switch` and `CallTerminator` all name operands directly
+        on the terminator (mirroring how `Call` names its args as bare
+        operands, per `record_operand_use` above) — none of these ever
+        surface as a separate Copy/Move instruction, so without this arm a
+        moved-out value returned, branched on, or switched on produced no
+        use-fact at all.
+        doc/08_tracking/bug/iso_transfer_sites_missing_move_return_assign_field_2026-08-06.md
+        """
+        match term:
+            case MirTerminator.Ret(value):
+                if val v = value:
+                    self.record_operand_use(v, nll, point)
+                    self.record_operand_loan_escape(v, "returned out of the short-borrow boundary", nll, point)
+                    # The returned operand is the only escape route a `Ref`
+                    # temp has; record it so the Return borrow check can tell
+                    # an escaping borrow from a body-local one.
+                    match v.kind:
+                        case MirOperandKind.Copy(ret_local):
+                            nll.record_returned_local(ret_local.id)
+                        case MirOperandKind.Move(ret_local):
+                            nll.record_returned_local(ret_local.id)
+                        case _:
+                            pass_do_nothing("a constant return operand names no local")
+
+            case MirTerminator.If(cond, _, _):
+                self.record_operand_use(cond, nll, point)
+
+            case MirTerminator.Switch(value, _, _):
+                self.record_operand_use(value, nll, point)
+
+            case MirTerminator.CallTerminator(dest, func, args, _, unwind, unwind_payload_dest, unwind_type_tag_dest):
+                if unwind.is_some() or unwind_payload_dest.is_some() or unwind_type_tag_dest.is_some():
+                    nll.errors = nll.errors.push(NLLError(message: "Simple does not support exceptions (MirTerminator.CallTerminator.unwind); use Result/Option", primary_span: Some(point), secondary_spans: [], help: None))
+                else:
+                    self.record_operand_use(func, nll, point)
+                    for arg in args:
+                        self.record_operand_use(arg, nll, point)
+                    if self.is_direct_named_call_v1(func):
+                        self.record_direct_call_contract_v1(func, args, nll, point)
+                    else:
+                        self.record_indirect_call_contract_v1(func, args, None, nll, point)
+                    if val dest_local = dest:
+                        nll.record_assign(point, Place.local(dest_local.id))
+                        self.record_call_result_loans(args, dest_local, nll, point, self.is_direct_named_call_v1(func))
+
+            case MirTerminator.Throw(_, _) | MirTerminator.Resume(_, _):
+                nll.errors = nll.errors.push(NLLError(message: "Simple does not support exceptions (MirTerminator.Throw/Resume); use Result/Option", primary_span: Some(point), secondary_spans: [], help: None))
+
+            case MirTerminator.Goto(_):
+                pass_do_nothing("unconditional jump names no operand")
+
+            case MirTerminator.Unreachable:
+                pass_do_nothing("no operand to analyze")
+
+            case MirTerminator.Abort(_):
+                pass_do_nothing("carries only a diagnostic message, no MIR operand")
+
+    # Legacy (non-`@no_gc(strict)`) modules never receive checked call
+    # contracts: `publish_short_call_contracts` fills the map only for strict
+    # modules, and the driver's param-effect admission skips inference for
+    # them ("Legacy modules retain their existing policy"). Demanding a checked
+    # contract there rejected every `f(&mut x)`, even a plain local callee.
+    # Strict modules keep the full check. Indirect calls are unaffected: they
+    # stay conservative outside strict mode by explicit design.
+    # doc/08_tracking/bug/legacy_direct_call_short_contract_unsatisfiable_2026-10-24.md
+    me record_direct_call_contract_v1(callee: MirOperand, args: [MirOperand], nll: NLLChecker, point: i64):
+        # Legacy local calls retain their policy, but a declared extern (or a
+        # target without declaration authority) cannot assume that a borrow is
+        # released when the call returns. This covers Call and CallTerminator.
+        if self.nogc_strict or callee.call_origin == MirCallOrigin.Foreign or callee.call_origin == MirCallOrigin.Unknown:
+            self.record_short_call_contract(callee, args, nll, point)
+
+    me record_call_result_loans(args: [MirOperand], destination: LocalId, nll: NLLChecker, point: i64, direct: bool = false):
+        # Same legacy policy for result provenance: an unknown-layout result
+        # (class 2, e.g. `Result<(), Enum>` or a struct) of a direct legacy
+        # call does not inherit argument loans. Explicitly reference-bearing
+        # results (class 1) and short-marked destinations still do.
+        if direct and not self.nogc_strict and self.local_declarations.contains_key(destination.id):
+            val legacy_declaration: MirLocal = self.local_declarations[destination.id]
+            if not legacy_declaration.short_borrow and mir_type_loan_payload_class(legacy_declaration.type_) == 2: return
+        if not self.result_retains_loans(destination, nll, point): return
+        var sources: [Place] = []
+        for argument in args:
+            match argument.kind:
+                case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                    sources = sources.push(Place.local(local.id))
+                case MirOperandKind.Const(_, _): pass
+        # Union all inputs in one definition; successive overwrite-copies
+        # would let a final scalar argument erase an earlier loan origin.
+        nll.record_loan_union(point, sources, Place.local(destination.id))
+
+    me record_short_call_contract(callee: MirOperand, args: [MirOperand], nll: NLLChecker, point: i64):
+        var effects: [text] = []
+        # Published short summaries prove local Simple bodies only. Foreign,
+        # generated-runtime and unknown callees may share their spelling, but
+        # that never transfers a local declaration's non-retaining proof.
+        if callee.call_origin == MirCallOrigin.Source:
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                    effects = short_call_effects_at(self.short_call_contracts, name)
+                case _: pass
+        # Positional summaries are authoritative only at their checked arity.
+        # A stale row must not bless a prefix of a different call signature.
+        if effects.len() != args.len(): effects = []
+        var places: [Place] = []
+        var modes: [text] = []
+        var index = 0
+        for argument in args:
+            match argument.kind:
+                case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                    places = places.push(Place.local(local.id))
+                    val mode: text = short_call_mode_at(effects, index)
+                    modes = short_call_modes_append(modes, mode)
+                case MirOperandKind.Const(_, _): pass
+            index = index + 1
+        # The NLL solver resolves aliases and live origins at this event. A
+        # source-order active set would conflate branches and loan lifetimes.
+        nll.record_short_call(point, places, modes)
+
+    me is_direct_named_call_v1(callee: MirOperand) -> bool:
+        match callee.kind:
+            case MirOperandKind.Const(MirConstValue.Str(_), _): true
+            case _: false
+
+    me indirect_argument_is_scalar_v1(argument: MirOperand) -> bool:
+        match argument.kind:
+            case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                if not self.local_declarations.contains_key(local.id): return false
+                val declaration: MirLocal = self.local_declarations[local.id]
+                if declaration.short_borrow: return false
+                mir_type_loan_payload_class(declaration.type_) == 0
+            case MirOperandKind.Const(MirConstValue.Str(_), _): false
+            case MirOperandKind.Const(_, type_):
+                mir_type_loan_payload_class(type_) == 0
+
+    me record_indirect_call_contract_v1(callee: MirOperand, args: [MirOperand], signature: MirSignature?, nll: NLLChecker, point: i64):
+        # Scalar ABI metadata must not suppress existing alias checks.
+        self.record_short_call_contract(callee, args, nll, point)
+        var resolved_signature = signature
+        if resolved_signature.is_none():
+            match callee.kind:
+                case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                    if self.local_declarations.contains_key(local.id):
+                        val declaration: MirLocal = self.local_declarations[local.id]
+                        match declaration.type_.kind:
+                            case MirTypeKind.FuncPtr(found_signature):
+                                resolved_signature = Some(found_signature)
+                            case _: pass_do_nothing("indirect callee local is not declared as a function pointer")
+                case _: pass_do_nothing("indirect call has no typed local callee")
+
+        var admitted = mir_indirect_signature_is_scalar_v1(resolved_signature, args.len())
+        for argument in args:
+            if not self.indirect_argument_is_scalar_v1(argument): admitted = false
+        if admitted: return
+
+        if self.nogc_strict:
+            nll.errors = nll.errors.push(NLLError(message: "strict indirect call requires an admitted non-retaining invocation contract", primary_span: Some(point), secondary_spans: [], help: None))
+        # An unadmitted call may retain every input. Record that conservatively
+        # even outside strict mode so an unknown call cannot hide an escape.
+        for argument in args:
+            self.record_operand_loan_escape(argument, "passed to an indirect call without an admitted non-retaining invocation contract", nll, point)
+
+    me result_retains_loans(destination: LocalId, nll: NLLChecker, point: i64) -> bool:
+        if self.local_declarations.contains_key(destination.id):
+            val declaration: MirLocal = self.local_declarations[destination.id]
+            # An explicitly marked short reference can use an erased scalar
+            # ABI representation. Its provenance overrides that scalar shape.
+            if declaration.short_borrow: return true
+            val type_: MirType = declaration.type_
+            val classification = mir_type_loan_payload_class(type_)
+            if classification == 0: return false
+            if classification == 1: return true
+        if self.nogc_strict:
+            nll.errors = nll.errors.push(NLLError(message: "ownership MIR result requires an authoritative reference-bearing or scalar destination type", primary_span: Some(point), secondary_spans: [], help: None))
+        return true
+
+    me record_operand_loan_copy(op: MirOperand, destination: Place, nll: NLLChecker, point: i64):
+        match op.kind:
+            case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                nll.record_loan_copy(point, Place.local(local.id), destination)
+            case MirOperandKind.Const(_, _): pass
+
+    me record_operand_loan_escape(op: MirOperand, reason: text, nll: NLLChecker, point: i64):
+        match op.kind:
+            case MirOperandKind.Copy(local) | MirOperandKind.Move(local):
+                nll.record_loan_escape(point, Place.local(local.id), reason)
+            case MirOperandKind.Const(_, _): pass
+
+    me record_operand_use(op: MirOperand, nll: NLLChecker, point: i64):
+        """Record the use/move fact an operand carries.
+
+        Operands are the only place a Call names its inputs. A `Const`
+        operand references no place, so it records nothing."""
+        match op.kind:
+            case MirOperandKind.Copy(local):
+                nll.record_use(point, Place.local(local.id))
+            case MirOperandKind.Move(local):
+                nll.record_move(point, Place.local(local.id))
+            case MirOperandKind.Const(_, _):
+                pass_do_nothing("a constant operand names no place, so it carries neither a use nor a move fact")
+            case _("MirOperandKind has only Copy/Move/Const; a new variant must decide its own use/move fact rather than defaulting to silence"):
+                pass_do_nothing("unreachable today; see the arm rationale above")
+
+    fn convert_place(mir_place: MirPlace) -> Place:
+        """Convert MIR place to borrow checker place."""
+        val root_local: LocalId = mir_place.local
+        var place = Place.local(root_local.id)
+
+        for proj in mir_place.projection:
+            match proj:
+                case Deref:
+                    place = place_deref(place)
+                case Field(idx):
+                    place = place_field(place, idx)
+                case Index(local):
+                    val index_local: LocalId = local
+                    place = place_index(place, index_local.id)
+                case Downcast(_):
+                    pass
+
+        place
+
+    fn get_all_errors() -> [NLLError]:
+        """Get all accumulated errors."""
+        self.errors
+
+    fn format_all_errors() -> [text]:
+        """Format all errors for display."""
+        var result: [text] = []
+        for err in self.errors:
+            var msg = "error[E0502]: {err.message}"
+            if val primary = err.primary_span:
+                msg = "{msg}\n  --> location:{primary}"
+            for span_label in err.secondary_spans:
+                msg = "{msg}\n  | {span_label.label} at {span_label.span}"
+            if val help_text = err.help:
+                msg = "{msg}\n  = help: {help_text}"
+            result = result.push(msg)
+        result
+
+# ============================================================================
+# Convenience Functions
+# ============================================================================
+
+fn create_borrow_checker() -> BorrowChecker:
+    """Construct a checker within its owning module.
+
+    Entry-closure consumers should use this factory instead of resolving the
+    `BorrowChecker` class as a runtime value through a re-exported facade.
+    """
+    BorrowChecker.create()
+
+fn check_mir_function(func: MirBody) -> BorrowCheckResult:
+    """Check a single MIR function for borrow violations."""
+    var checker = BorrowChecker.create()
+    checker.check_function(func)
+
+# Resolve a function-relative MIR point to its instruction span, using the
+# exact numbering of analyze_mir_borrows (every instruction, then the block
+# terminator, in body block order). Terminators carry no span: fall back to
+# the function span so the diagnostic still names a real source line.
+fn nll_error_with_source_v1(err: NLLError, body: MirBody, function_name: text, function_span: Span) -> NLLError:
+    var located = err
+    located.function_name = function_name
+    var line = function_span.line
+    var col = function_span.col
+    if val target_point = err.primary_span:
+        var cursor = 0
+        var found = false
+        for block in body.blocks:
+            for inst in block.instructions:
+                if not found and cursor == target_point:
+                    found = true
+                    if val inst_span = inst.span:
+                        if inst_span.line > 0:
+                            line = inst_span.line
+                            col = inst_span.col
+                cursor = cursor + 1
+            cursor = cursor + 1
+    located.source_line = line
+    located.source_col = col
+    located
+
+fn mir_body_has_loan_sources_v1(func: MirBody) -> bool:
+    """True when the function can create any loan (a short_borrow parameter or a Ref instruction)."""
+    for local in func.locals:
+        if local.short_borrow:
+            return true
+    for mir_block in func.blocks:
+        for inst in mir_block.instructions:
+            match inst.kind:
+                case Ref(_, _, _):
+                    return true
+                case _:
+                    pass
+    false
+
+fn check_mir_function_unscoped_v1(mir_fn: MirFunction) -> [NLLError]:
+    val body = MirBody.from_function(mir_fn)
+    val entry_block: BlockId = mir_fn.entry_block
+    var checker = BorrowChecker.create()
+    match checker.check_function(body, entry_block.id):
+        case Errors(errors):
+            var located_errors: [NLLError] = []
+            for err in errors:
+                located_errors = located_errors.push(nll_error_with_source_v1(err, body, mir_fn.name, mir_fn.span))
+            return located_errors
+        case _:
+            return []
+
+fn check_mir_function_scoped_into_v1(mir_fn: MirFunction, all_errors: [NLLError]) -> [NLLError]:
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        var out = all_errors
+        for err in check_mir_function_unscoped_v1(mir_fn):
+            out = out.push(err)
+        return out
+    val scoped_errors = check_mir_function_unscoped_v1(mir_fn)
+    if scoped_errors.len() == 0:
+        val _ended = transient_scope_end()
+        return all_errors
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(scoped_errors)
+    val ended = transient_scope_end()
+    if paused and owned and ended:
+        var out = all_errors
+        for err in scoped_errors:
+            out = out.push(err)
+        return out
+    var fallback = all_errors
+    for err in check_mir_function_unscoped_v1(mir_fn):
+        fallback = fallback.push(err)
+    fallback
+
+pub fn check_mir_module(module: MirModule) -> [NLLError]:
+    """Check all functions in a MIR module, scoping transient scratch per MirFunction."""
+    var all_errors: [NLLError] = []
+
+    # Index with the keys() element itself: a `for symbol in ...keys()` binding
+    # of a SymbolId is a native struct COPY under the frozen Phase 2 pin, and
+    # struct dict keys hash by address in the C runtime, so the lookup missed
+    # and MirBody.from_function read a nil MirFunction (0xC0000005).
+    val function_keys: [SymbolId] = module.functions.keys()
+    var function_i = 0
+    while function_i < function_keys.len():
+        val mir_fn: MirFunction = module.functions[function_keys[function_i]]
+        function_i = function_i + 1
+        all_errors = check_mir_function_scoped_into_v1(mir_fn, all_errors)
+
+    all_errors
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+# Re-export from submodules
+
+
+
+# Export this module's types

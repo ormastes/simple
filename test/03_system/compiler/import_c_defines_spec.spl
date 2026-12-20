@@ -1,0 +1,153 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# import_c_defines_spec
+#
+# Phase 6: Preprocessor define forwarding.
+# Verifies system config forwarding, user-specified defines,
+# and preprocessor conditional handling in import_c pipeline.
+
+use common.c_parser.c_preprocessor.{c_preprocess}
+use std.nogc_sync_mut.c_parser.{c_preprocess_with_include_root}
+use std.spec.step
+
+use std.spec
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_text(path: text) -> text:
+    val content = rt_file_read_text(path)
+    if content.is_none():
+        fail("Missing source file {path}")
+    content.unwrap()
+
+describe "import_c defines — system config forwarding":
+    # @manual scenario evidence
+
+    it "preprocessor accepts initial_defines parameter":
+        # @req REQ-SSPEC-SYSTEM
+        step("preprocessor accepts initial_defines parameter")
+        expect(c_preprocess("COUNT", {"COUNT": "12"}).0).to_equal("12")
+
+    it "initial defines are copied into active define table":
+        # @req REQ-SSPEC-SYSTEM
+        step("initial defines are copied into active define table")
+        val initial = {"A": "9"}
+        val result = c_preprocess("A\n#undef A\nA", initial)
+        expect(result.0).to_equal("9\nA")
+        expect(initial["A"]).to_equal("9")
+
+    it "CImportDefine carries name and value for forwarding":
+        # @req REQ-SSPEC-SYSTEM
+        step("CImportDefine carries name and value for forwarding")
+        val src = read_text("src/compiler/10.frontend/c_import/__init__.spl")
+        expect(src.contains("struct CImportDefine:")).to_equal(true)
+        expect(src.contains("name: text")).to_equal(true)
+        expect(src.contains("value: text")).to_equal(true)
+
+    it "build_define_map converts CImportDefine list to map":
+        # @req REQ-SSPEC-SYSTEM
+        step("build_define_map converts CImportDefine list to map")
+        val src = read_text("src/compiler/10.frontend/c_import/__init__.spl")
+        expect(src.contains("fn build_define_map(forwards: [CImportDefine]) -> {text: text}")).to_equal(true)
+        expect(src.contains("result[fwd.name] = fwd.value")).to_equal(true)
+
+describe "import_c defines — preprocessor conditionals":
+
+    it "handles #ifdef with define table lookup":
+        # @req REQ-SSPEC-SYSTEM
+        step("handles #ifdef with define table lookup")
+        val result = c_preprocess("#ifdef MODE\non\n#else\noff\n#endif", {"MODE": "0"})
+        expect(result.0).to_equal("on")
+
+    it "handles #ifndef as inverse of #ifdef":
+        # @req REQ-SSPEC-SYSTEM
+        step("handles #ifndef as inverse of #ifdef")
+        expect(c_preprocess("#ifndef OMIT\nok\n#endif", {}).0).to_equal("ok")
+
+    it "keeps nested skipped branches inactive":
+        # @req REQ-SSPEC-SYSTEM
+        step("keeps nested skipped branches inactive")
+        val result = c_preprocess("#if 0\n#if 1\nbad\n#endif\nbad\n#else\nok\n#endif", {})
+        expect(result.0).to_equal("ok")
+        expect(result.2.len()).to_equal(0)
+
+    it "evaluates defined() in #if conditions":
+        # @req REQ-SSPEC-SYSTEM
+        step("evaluates defined() in #if conditions")
+        expect(c_preprocess("#if defined(FLAG)\nok\n#endif", {"FLAG": "1"}).0).to_equal("ok")
+
+describe "import_c defines — #define collection":
+
+    it "collects defines during preprocessing":
+        # @req REQ-SSPEC-SYSTEM
+        step("collects defines during preprocessing")
+        expect(c_preprocess("#define A 1\n#define B 2", {}).1.len()).to_equal(2)
+
+    it "detects integer values in defines":
+        # @req REQ-SSPEC-SYSTEM
+        step("detects integer values in defines")
+        val items = c_preprocess("#define LIMIT 0x2aU", {}).1
+        expect(items[0].is_integer).to_equal(true)
+        expect(items[0].int_value).to_equal(42)
+
+    it "extracts macro names and values":
+        # @req REQ-SSPEC-SYSTEM
+        step("extracts macro names and values")
+        val items = c_preprocess("#define COLOR blue", {}).1
+        expect(items[0].name).to_equal("COLOR")
+        expect(items[0].value).to_equal("blue")
+
+    it "flags unsupported function-like macros without substituting their bodies":
+        # @req REQ-SSPEC-SYSTEM
+        step("flags unsupported function-like macros without substituting their bodies")
+        val result = c_preprocess("#define FN(x) (x)\nFN(5)", {})
+        expect(result.1.len()).to_equal(0)
+        expect(result.0).to_equal("FN(5)")
+        expect(result.2[0]).to_contain("unsupported function-like macro")
+
+describe "import_c defines — macro expansion":
+
+    it "expands defines as whole-word identifiers":
+        # @req REQ-SSPEC-SYSTEM
+        step("expands defines as whole-word identifiers")
+        expect(c_preprocess("#define N 1\nN + N", {}).0).to_equal("1 + 1")
+
+    it "checks word boundaries before and after match":
+        # @req REQ-SSPEC-SYSTEM
+        step("checks word boundaries before and after match")
+        expect(c_preprocess("preN N Npost", {"N": "1"}).0).to_equal("preN 1 Npost")
+
+    it "recognizes digits and underscores inside identifiers":
+        # @req REQ-SSPEC-SYSTEM
+        step("recognizes digits and underscores inside identifiers")
+        expect(c_preprocess("N_ N2 _N", {"N": "1"}).0).to_equal("N_ N2 _N")
+
+describe "import_c defines — include processing":
+
+    it "handles #include with file resolution":
+        # @req REQ-SSPEC-SYSTEM
+        step("handles #include with file resolution")
+        val result = c_preprocess_with_include_root("#include \"packet.h\"", {"SERIAL": "1"}, "test/fixtures/c_parser")
+        expect(result.2.len()).to_equal(0)
+        expect(result.0).to_contain("uint8_t data[4]")
+
+    it "recursively preprocesses included files":
+        # @req REQ-SSPEC-SYSTEM
+        step("recursively preprocesses included files")
+        val result = c_preprocess_with_include_root("#include \"outer.h\"", {}, "test/fixtures/c_parser")
+        expect(result.2.len()).to_equal(0)
+        expect(result.0).to_contain("typedef struct Packet")
+
+    it "reports error for missing includes":
+        # @req REQ-SSPEC-SYSTEM
+        step("reports error for missing includes")
+        val result = c_preprocess_with_include_root("#include \"absent.h\"", {}, "test/fixtures/c_parser")
+        expect(result.2.len()).to_equal(1)
+
+    it "handles line continuation with backslash":
+        # @req REQ-SSPEC-SYSTEM
+        step("handles line continuation with backslash")
+        val result = c_preprocess("#define MSG hel\\\nlo\nMSG", {})
+        expect(result.0).to_equal("hello")

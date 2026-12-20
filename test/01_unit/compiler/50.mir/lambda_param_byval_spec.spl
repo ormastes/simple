@@ -1,0 +1,186 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+"""
+# Lambda by-value struct parameter snapshot and exit release (todo 900)
+
+Inline-lowered lambdas (`try_inline_lambda_call` / `lower_inline_lambda_with_locals`)
+with value-struct parameters keep value semantics without penalizing read-only lambdas:
+
+- A read-only leaf lambda (`\x: x.length`) emits 0 param copies (`rt_alloc`)
+  and 0 `rt_free` calls.
+- A non-read-only lambda (`\x: x.length = 9; x.length` or `(\x: helper(x.length))(b)`)
+  snapshots the struct param at entry and releases the non-escaping snapshot
+  (outer + deep inner blocks for scalar-only mentions) on inline exit.
+- An escaping / returning lambda (`\x: x`, global push) snapshots at entry and keeps the
+  snapshot (0 inline-exit frees).
+- A `class` parameter (`class Box`) retains reference semantics with 0 copies/frees.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_instruction_kinds.{MirInstKind, AggregateKind}
+
+val LAMBDA_BYVAL_SOURCE = """
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+class Box:
+    v: i64
+
+var STASH: [Memo] = []
+
+fn mk(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n))
+
+fn helper(n: i64) -> i64:
+    n + 1
+
+fn ro_inline() -> i64:
+    var b = mk(3)
+    val f = \x: x.length
+    f(b)
+
+fn ro_iife() -> i64:
+    var b = mk(3)
+    (\x: x.length + x.inner.v)(b)
+
+fn mut_inline() -> i64:
+    var b = mk(3)
+    val f = \x:
+        x.length = 9
+        x.length
+    f(b)
+
+fn nonleaf_iife() -> i64:
+    var b = mk(3)
+    (\x: helper(x.length))(b)
+
+fn id_inline() -> Memo:
+    var b = mk(3)
+    val f = \x: x
+    f(b)
+
+fn escape_stash() -> i64:
+    var b = mk(3)
+    val f = \x: STASH.push(x)
+    f(b)
+    0
+
+fn mut_class(b: Box) -> i64:
+    val f = \x:
+        x.v = 9
+        x.v
+    f(b)
+"""
+
+fn lambda_mir_with(free_enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(LAMBDA_BYVAL_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: LAMBDA_BYVAL_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = free_enabled
+    mir_lowering.free_returned_structs = free_enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _LAMBDA_MIR_ON: MirModule? = None
+var _LAMBDA_MIR_OFF: MirModule? = None
+
+fn lambda_mir_on() -> MirModule:
+    if not _LAMBDA_MIR_ON.?:
+        _LAMBDA_MIR_ON = Some(lambda_mir_with(true))
+    _LAMBDA_MIR_ON.unwrap()
+
+fn lambda_mir_off() -> MirModule:
+    if not _LAMBDA_MIR_OFF.?:
+        _LAMBDA_MIR_OFF = Some(lambda_mir_with(false))
+    _LAMBDA_MIR_OFF.unwrap()
+
+fn struct_copy_aggregates_in(mir: MirModule, mir_function_name: text) -> i64:
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, kind, _):
+                            match kind:
+                                case AggregateKind.Struct(_):
+                                    count = count + 1
+                                case _: ()
+                        case _: ()
+            return count
+    count
+
+fn runtime_calls_in(mir: MirModule, mir_function_name: text, rt_name: text) -> i64:
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == rt_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+            return count
+    count
+
+describe "lambda value-struct parameter by-value semantics (todo 900)":
+    it "skips param copies and frees on read-only inline and IIFE lambdas":
+        val mir = lambda_mir_on()
+        expect(struct_copy_aggregates_in(mir, "ro_inline")).to_equal(0)
+        expect(runtime_calls_in(mir, "ro_inline", "rt_free")).to_equal(0)
+        expect(struct_copy_aggregates_in(mir, "ro_iife")).to_equal(0)
+        expect(runtime_calls_in(mir, "ro_iife", "rt_free")).to_equal(0)
+
+    it "snapshots and frees non-escaping mutating and non-leaf inline/IIFE lambdas":
+        val mir = lambda_mir_on()
+        expect(struct_copy_aggregates_in(mir, "mut_inline")).to_equal(2)
+        expect(runtime_calls_in(mir, "mut_inline", "rt_free")).to_equal(2)
+        expect(struct_copy_aggregates_in(mir, "nonleaf_iife")).to_equal(2)
+        expect(runtime_calls_in(mir, "nonleaf_iife", "rt_free")).to_equal(2)
+
+    it "snapshots without freeing when the lambda returns or escapes its parameter":
+        val mir = lambda_mir_on()
+        expect(struct_copy_aggregates_in(mir, "id_inline")).to_equal(2)
+        expect(runtime_calls_in(mir, "id_inline", "rt_free")).to_equal(0)
+        expect(struct_copy_aggregates_in(mir, "escape_stash")).to_equal(2)
+        expect(runtime_calls_in(mir, "escape_stash", "rt_free")).to_equal(0)
+
+    it "never copies or frees class parameters in mutating lambdas":
+        val mir = lambda_mir_on()
+        expect(struct_copy_aggregates_in(mir, "mut_class")).to_equal(0)
+        expect(runtime_calls_in(mir, "mut_class", "rt_free")).to_equal(0)
+
+    it "does not emit lambda exit frees when free_param_struct_copies is disabled":
+        val mir = lambda_mir_off()
+        expect(struct_copy_aggregates_in(mir, "mut_inline")).to_equal(2)
+        expect(runtime_calls_in(mir, "mut_inline", "rt_free")).to_equal(0)

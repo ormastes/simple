@@ -1,0 +1,181 @@
+"""Private word transport for a stable U32 selection feeding a K=1 Tile."""
+
+use std.common.binary_io.{f32_from_bits}
+use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
+use std.common.processing.selection_tile_ir.{
+    ProcessingSelectionTileOutput, ProcessingSelectionTilePresenceIrV2, processing_selection_tile_validate_inputs,
+    processing_selection_tile_presence_scan_v2, processing_selection_tile_presence_snapshot_v2
+}
+use std.common.processing.tile_ir.{ProcessingTileF16View, processing_tile_pack_f16_view_words}
+
+pub const PROCESSING_SELECTION_TILE_MAX_ROWS: i64 = 65536
+pub const PROCESSING_SELECTION_TILE_MAX_COLS: i64 = 256
+pub const PROCESSING_SELECTION_TILE_MAX_WORDS: i64 = 16777216
+# An unwritten slot cannot pass as a NaN from the rounded product and sum.
+pub const PROCESSING_SELECTION_TILE_POISON_WORD: u32 = 0x7f800001u32
+
+# Physical bytes belong to the optional route, independently of logical output.
+pub struct ProcessingSelectionTileTransfers:
+    # @allow(primitive_api) reason: Accounts for exact bytes uploaded for the selection scan.
+    scan_upload_bytes: u64
+    # @allow(primitive_api) reason: Accounts for exact bytes uploaded for the Tile operands.
+    tile_operand_upload_bytes: u64
+    # @allow(primitive_api) reason: Accounts for exact initialization bytes uploaded from the host.
+    host_initialization_upload_bytes: u64
+    # @allow(primitive_api) reason: Accounts for exact initialization bytes produced on the device.
+    device_initialization_bytes: u64
+    # @allow(primitive_api) reason: Accounts for exact bytes read back between selection and Tile.
+    intermediate_readback_bytes: u64
+    # @allow(primitive_api) reason: Accounts for exact bytes uploaded between selection and Tile.
+    intermediate_upload_bytes: u64
+    # @allow(primitive_api) reason: Accounts for exact bytes read back for the final source ordinals.
+    final_scan_readback_bytes: u64
+    # @allow(primitive_api) reason: Accounts for exact bytes read back for the final Tile values.
+    final_tile_readback_bytes: u64
+
+pub struct ProcessingSelectionTileWordLayout:
+    # @allow(primitive_api) reason: Carries the logical source-row extent for validating compact ordinals.
+    source_rows: i64
+    # @allow(primitive_api) reason: Carries the logical Tile column extent for decoding compact output.
+    output_cols: i64
+    # @allow(primitive_api) reason: Bounds the packed binary16 operands in U32 words.
+    operand_words: i64
+    # @allow(primitive_api) reason: Bounds the output readback in U32 words.
+    output_words: i64
+
+pub struct ProcessingSelectionTileWordOperands:
+    layout: ProcessingSelectionTileWordLayout
+    words: [u32]
+
+pub fn processing_selection_tile_word_layout(scan: ProcessingDbFilterU32Ir,
+        left: [u16], right: [u16]) -> Result<ProcessingSelectionTileWordLayout, text>:
+    processing_selection_tile_validate_inputs(scan, left)?
+    _selection_tile_word_shape(scan.values.len().to_i64(), right.len().to_i64())
+
+fn _selection_tile_word_shape(rows: i64, cols: i64) -> Result<ProcessingSelectionTileWordLayout, text>:
+    if rows < 0 or cols < 0 or rows > PROCESSING_SELECTION_TILE_MAX_ROWS or cols > PROCESSING_SELECTION_TILE_MAX_COLS:
+        return Err("selection-tile-device-shape-limit")
+    val output_words = rows * cols
+    val operand_words: i64 = if output_words == 0: 0 else: (rows + cols + 1) / 2
+    if operand_words + output_words > PROCESSING_SELECTION_TILE_MAX_WORDS:
+        return Err("selection-tile-device-word-limit")
+    Ok(ProcessingSelectionTileWordLayout(source_rows: rows, output_cols: cols,
+        operand_words: operand_words, output_words: output_words))
+
+pub fn processing_selection_tile_pack_operands(scan: ProcessingDbFilterU32Ir,
+        left: [u16], right: [u16]) -> Result<ProcessingSelectionTileWordOperands, text>:
+    val layout = processing_selection_tile_word_layout(scan, left, right)?
+    if layout.output_words == 0:
+        return Ok(ProcessingSelectionTileWordOperands(layout: layout, words: []))
+    var operands: [u16] = []
+    for value in left:
+        operands.push(value)
+    for value in right:
+        operands.push(value)
+    val operand_count = layout.source_rows + layout.output_cols
+    val view = ProcessingTileF16View(values: operands, rows: 1, cols: operand_count,
+        offset: 0, row_stride: operand_count)
+    val words = processing_tile_pack_f16_view_words(view)?
+    Ok(ProcessingSelectionTileWordOperands(layout: layout, words: words))
+
+# @allow(primitive_api) reason: The selected row count bounds decoding of the compact native tile output.
+pub fn processing_selection_tile_decode_output(layout: ProcessingSelectionTileWordLayout,
+        count: u32, ordinals: [u32], output: [u32]) -> Result<ProcessingSelectionTileOutput, text>:
+    val matches = count.to_i64()
+    if layout.source_rows < 0 or layout.source_rows > PROCESSING_SELECTION_TILE_MAX_ROWS or
+       layout.output_cols < 0 or layout.output_cols > PROCESSING_SELECTION_TILE_MAX_COLS:
+        return Err("selection-tile-invalid-readback-layout")
+    if matches > layout.source_rows or matches != ordinals.len().to_i64() or
+       matches * layout.output_cols != output.len().to_i64():
+        return Err("selection-tile-invalid-readback-length")
+    var row_ids: [i64] = []
+    var previous: i64 = -1
+    for ordinal in ordinals:
+        val row = ordinal.to_i64()
+        if row <= previous or row >= layout.source_rows:
+            return Err("selection-tile-invalid-readback-ordinal")
+        row_ids.push(row)
+        previous = row
+    var values: [f32] = []
+    for word in output:
+        if word == PROCESSING_SELECTION_TILE_POISON_WORD:
+            return Err("selection-tile-unwritten-output")
+        values.push(f32_from_bits(word))
+    Ok(ProcessingSelectionTileOutput(row_ids: row_ids, cols: layout.output_cols, values: values))
+
+pub const PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2: u32 = 2u32
+
+pub struct ProcessingSelectionTilePresenceWordOperandsV2:
+    # @allow(primitive_api) reason: Carries the exact SelectionTile presence ABI tag.
+    abi_version: u32
+    scan_values: [u32]
+    presence_words: [u32]
+    operands: ProcessingSelectionTileWordOperands
+    # @allow(primitive_api) reason: Carries the inclusive lower U32 predicate value in the presence packet.
+    minimum: u32
+    # @allow(primitive_api) reason: Carries the inclusive upper U32 predicate value in the presence packet.
+    maximum: u32
+    # @allow(primitive_api) reason: Carries the requested epilogue bit into the native SelectionTile packet.
+    relu: bool
+
+pub fn processing_selection_tile_pack_presence_v2(present: [bool]) -> Result<[u32], text>:
+    """Encode local row i as bit i modulo 32 of word i divided by 32."""
+    val rows = present.len().to_i64()
+    if rows > PROCESSING_SELECTION_TILE_MAX_ROWS:
+        return Err("selection-tile-device-shape-limit")
+    var words: [u32] = []
+    for index in 0..((rows + 31) / 32):
+        words.push(0u32)
+    for row in 0..rows:
+        if present[row]:
+            val word = row / 32
+            words[word] = words[word] | (1u32 << (row % 32))
+    Ok(words)
+
+# @allow(primitive_api) reason: The original row count validates the packed mask extent and tail bits.
+pub fn processing_selection_tile_validate_presence_words_v2(source_rows: i64, words: [u32]) -> Result<(), text>:
+    if source_rows < 0 or source_rows > PROCESSING_SELECTION_TILE_MAX_ROWS:
+        return Err("selection-tile-device-shape-limit")
+    val count = (source_rows + 31) / 32
+    if words.len().to_i64() != count:
+        return Err("selection-tile-presence-word-length")
+    val tail = source_rows % 32
+    if tail != 0 and (words[count - 1] >> tail) != 0u32:
+        return Err("selection-tile-presence-word-tail")
+    Ok(())
+
+fn _selection_tile_validate_v2_capacity(layout: ProcessingSelectionTileWordLayout) -> Result<(), text>:
+    val rows = layout.source_rows
+    val presence = (rows + 31) / 32
+    if rows + presence + layout.operand_words + layout.output_words > PROCESSING_SELECTION_TILE_MAX_WORDS:
+        return Err("selection-tile-device-word-limit")
+    Ok(())
+
+pub fn processing_selection_tile_validate_presence_operands_v2(packet: ProcessingSelectionTilePresenceWordOperandsV2) -> Result<(), text>:
+    if packet.abi_version != PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2:
+        return Err("selection-tile-presence-abi-version")
+    if packet.minimum > packet.maximum:
+        return Err("db-filter-range-invalid")
+    val layout = packet.operands.layout
+    val expected = _selection_tile_word_shape(layout.source_rows, layout.output_cols)?
+    if layout.operand_words != expected.operand_words or layout.output_words != expected.output_words or
+            packet.scan_values.len().to_i64() != layout.source_rows or packet.operands.words.len().to_i64() != layout.operand_words:
+        return Err("selection-tile-presence-operand-layout")
+    _selection_tile_validate_v2_capacity(layout)?
+    processing_selection_tile_validate_presence_words_v2(layout.source_rows, packet.presence_words)
+
+pub fn processing_selection_tile_presence_word_layout_v2(ir: ProcessingSelectionTilePresenceIrV2) -> Result<ProcessingSelectionTileWordLayout, text>:
+    val layout = processing_selection_tile_word_layout(processing_selection_tile_presence_scan_v2(ir), ir.left, ir.right)?
+    _selection_tile_validate_v2_capacity(layout)?
+    Ok(layout)
+
+pub fn processing_selection_tile_pack_presence_operands_v2(ir: ProcessingSelectionTilePresenceIrV2) -> Result<ProcessingSelectionTilePresenceWordOperandsV2, text>:
+    """Snapshot validated rows and emit a distinct V2 packet. The V1 packet is unchanged."""
+    _ = processing_selection_tile_presence_word_layout_v2(ir)?
+    val frozen = processing_selection_tile_presence_snapshot_v2(ir)?
+    val scan = processing_selection_tile_presence_scan_v2(frozen)
+    val presence = processing_selection_tile_pack_presence_v2(frozen.keys.present)?
+    val operands = processing_selection_tile_pack_operands(scan, frozen.left, frozen.right)?
+    Ok(ProcessingSelectionTilePresenceWordOperandsV2(abi_version: PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2,
+        scan_values: scan.values, presence_words: presence, operands: operands,
+        minimum: scan.minimum, maximum: scan.maximum, relu: frozen.relu))

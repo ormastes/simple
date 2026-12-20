@@ -1,0 +1,548 @@
+"""
+# `cs` Entry Loop
+
+**Requirements:** doc/02_requirements/feature/cs_caret_suite.md FR-1, FR-5
+**Plan:** N/A
+**Design:** N/A
+**Research:** N/A
+
+## Overview
+
+`cs` with no arguments opens the caret-suite dashboard and reads commands from
+the input line pinned to the bottom of the frame. This spec drives that loop
+through the `CaretIo` seam — a struct of plain functions — so the whole thing
+runs with no terminal, no tmux and no live agent. That seam is the reason the
+entry point is testable at all; a loop that reached the terminal directly could
+only be tested by hand.
+
+## Behavior
+
+- The loop renders a frame before reading, so an operator sees the dashboard
+  before being asked for input.
+- `/quit` ends the session and reports `quit`; end-of-input ends it as `eof`.
+  These are distinguished because one is an operator decision and the other is
+  a closed pipe.
+- A command's outcome is emitted, and the next frame reflects the re-polled
+  state rather than the optimistic one.
+- A non-tty reports a 0x0 terminal; the frame is clamped to a readable minimum
+  instead of collapsing to zero rows.
+- The session name comes from the first non-flag argument, defaulting to
+  `caret`; a flag is never mistaken for a session name.
+"""
+
+# @feature cs_caret_suite
+# tag: unit
+
+use std.spec
+use app.llm_caret.tui_io.{CaretIo, CaretTerminalResult, caret_terminal_ok}
+use app.llm_caret.cs_main.{cs_live_input_supported, cs_run, cs_session_from_args, cs_effective_size, CS_DEFAULT_SESSION,
+    cs_wants_help, cs_cli_help_text, cs_native_keys_via}
+use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_handle_command, cs_roster_indices,
+    cs_frame_rows, cs_fit, cs_header_buttons, cs_header_status_w, cs_agent_area}
+use app.llm_caret.cs_main.{_cs_live_layout_snapshot, _cs_mouse_action_modal, _cs_modal_open}
+use app.llm_caret.workbench.mouse_router.{CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1,
+    new_mouse_router_state_v1, route_mouse_event_v1}
+use app.llm_caret.cs_launch_modal.{cs_launch_modal_new_v1, cs_launch_modal_open_launcher_v1, cs_launch_modal_open_picker_v1,
+    cs_launch_modal_overlay_v1}
+use app.llm_caret.a2ui.cs_live_host.{cs_gui_roster_indices}
+use app.llm_caret.workbench.leader_keys.{new_leader_state}
+use app.llm_caret.workbench.key_resolver.{KeyFocus}
+use app.llm_caret.workbench.key_chunker.{split_complete_keys}
+use std.common.layout.text_metrics.{text_cell_width}
+use std.io_runtime.{env_get, env_set}
+use std.nogc_sync_mut.tui.terminal.{TerminalSize}
+
+# --- deterministic CaretIo -------------------------------------------------
+# Scripted stdin plus a captured transcript. Module-level because the CaretIo
+# fields are plain fn values with no place to carry state.
+var SCRIPT: [text] = []
+var SCRIPT_AT: i64 = 0
+# EMITTED grows monotonically and is never re-bound: each example records a
+# MARK index instead of clearing it.
+#
+# Why: an earlier formulation cleared EMITTED inside the per-example helper and
+# then read it back empty, while the same run proved the frames really were
+# produced. The mark-based form is reliable and is what this spec uses.
+# The exact cause was NOT isolated -- a minimal probe that re-binds an array
+# module var from a helper and pushes to it passes -- so treat this as a
+# workaround whose trigger is still unknown, not as a diagnosed defect. Do not
+# cite it as evidence for a language bug.
+var EMITTED: [text] = []
+var MARK: i64 = 0
+
+fn _script_read_line() -> (bool, text):
+    if SCRIPT_AT >= SCRIPT.len():
+        return (false, "")
+    val line = SCRIPT[SCRIPT_AT]
+    SCRIPT_AT = SCRIPT_AT + 1
+    (true, line)
+
+fn _capture_emit(s: text):
+    EMITTED.push(s)
+
+fn _fixed_size() -> TerminalSize:
+    TerminalSize(cols: 80, rows: 24)
+
+fn _zero_size() -> TerminalSize:
+    TerminalSize(cols: 0, rows: 0)
+
+fn _not_tty() -> bool:
+    false
+
+fn _begin() -> CaretTerminalResult:
+    caret_terminal_ok("begin")
+
+fn _end() -> CaretTerminalResult:
+    caret_terminal_ok("end")
+
+fn _noop():
+    pass
+
+fn _draw(row: i64, col: i64, content: text):
+    pass
+
+fn _no_input() -> bool:
+    false
+
+fn _read_byte() -> i64:
+    -1
+
+fn _io(size_fn: fn() -> TerminalSize) -> CaretIo:
+    CaretIo(
+        is_tty: _not_tty,
+        terminal_size: size_fn,
+        begin_tui: _begin,
+        end_tui: _end,
+        clear_screen: _noop,
+        draw_at: _draw,
+        flush: _noop,
+        read_byte: _read_byte,
+        input_pending: _no_input,
+        read_line: _script_read_line,
+        emit: _capture_emit
+    )
+
+fn _arm(lines: [text]):
+    SCRIPT = lines
+    SCRIPT_AT = 0
+    MARK = EMITTED.len()
+
+fn _emitted_since_mark() -> i64:
+    EMITTED.len() - MARK
+
+fn _transcript() -> text:
+    var out = ""
+    var i = MARK
+    while i < EMITTED.len():
+        out = out + EMITTED[i] + "\n"
+        i = i + 1
+    out
+
+describe "cs entry loop":
+
+    it "shows the dashboard before asking the operator for anything":
+        """
+        A prompt with no frame above it would be unusable: the operator cannot
+        choose an agent they cannot see.
+        """
+        step("Run the loop against input that closes immediately")
+        _arm([])
+        val result = cs_run(_io(_fixed_size), "cs-spec")
+
+        step("A frame was emitted even though no command was ever entered")
+        expect(_emitted_since_mark()).to_be_greater_than(0)
+        expect(result.exit_reason).to_equal("eof")
+
+    it "ends on /quit and reports it as an operator decision, not a closed pipe":
+        step("Script a single /quit")
+        _arm(["/quit"])
+        val result = cs_run(_io(_fixed_size), "cs-spec")
+
+        step("The loop stops and distinguishes quit from eof")
+        expect(result.exit_reason).to_equal("quit")
+        expect(result.ok).to_equal(true)
+
+    it "reserves bare quit for chat and exits only on the documented /quit command":
+        step("Send bare quit, then the slash command")
+        _arm(["quit", "/quit"])
+        val result = cs_run(_io(_fixed_size), "cs-spec")
+
+        step("Bare text follows the chat path; /quit ends the dashboard")
+        expect(_transcript()).to_contain("no agent selected")
+        expect(result.exit_reason).to_equal("quit")
+
+    it "emits the outcome of a command so the operator sees what happened":
+        step("Launch an agent, then quit")
+        _arm(["/launch caret:glm", "/quit"])
+        val result = cs_run(_io(_fixed_size), "cs-spec")
+
+        step("The transcript carries the launch outcome")
+        expect(result.exit_reason).to_equal("quit")
+        expect(_transcript()).to_contain("a1")
+
+    it "surfaces the parser's own error for an unusable launch spec":
+        """
+        An unparseable spec must not launch anything, and the operator must be
+        told why in the parser's words rather than a generic failure.
+        """
+        step("Attempt a CLI harness with a provider, which the grammar forbids")
+        _arm(["/launch claude:glm", "/quit"])
+        val result = cs_run(_io(_fixed_size), "cs-spec")
+
+        step("The refusal names the rule that was broken")
+        expect(_transcript()).to_contain("provider")
+
+    it "keeps the frame readable when stdin is a pipe and the terminal is 0x0":
+        step("Run the entry loop with a zero-sized terminal")
+        _arm(["/quit"])
+        val result = cs_run(_io(_zero_size), "cs-spec")
+
+        step("The first frame uses the minimum width and height")
+        expect(result.exit_reason).to_equal("quit")
+        expect(_emitted_since_mark()).to_be_greater_than(0)
+        val frame_rows = EMITTED[MARK].split("\n")
+        expect(frame_rows.len()).to_equal(10)
+        expect(text_cell_width(frame_rows[0])).to_equal(40)
+
+        step("The exported size helper still preserves a real terminal size")
+        val (c2, r2) = cs_effective_size(120, 40)
+        expect(c2).to_equal(120)
+        expect(r2).to_equal(40)
+
+describe "cs session selection":
+
+    it "defaults to the caret session when no argument is given":
+        expect(cs_session_from_args([])).to_equal(CS_DEFAULT_SESSION)
+        expect(CS_DEFAULT_SESSION).to_equal("caret")
+
+    it "takes the first non-flag argument as the session name":
+        expect(cs_session_from_args(["my-session"])).to_equal("my-session")
+
+    it "never mistakes a flag for a session name":
+        """
+        Flags are reserved for later options. Treating `--verbose` as a tmux
+        session would silently attach the operator to the wrong place.
+        """
+        expect(cs_session_from_args(["--verbose"])).to_equal(CS_DEFAULT_SESSION)
+        expect(cs_session_from_args(["--verbose", "real"])).to_equal("real")
+
+describe "cs live input capability routing":
+    it "keeps Windows console input on the line route even when both ends are terminals":
+        expect(cs_live_input_supported("windows", true, true)).to_equal(false)
+        expect(cs_live_input_supported("unknown", true, true)).to_equal(false)
+
+    it "retains timed fd input on POSIX terminals and rejects redirected streams":
+        expect(cs_live_input_supported("posix", true, true)).to_equal(true)
+        expect(cs_live_input_supported("posix", false, true)).to_equal(false)
+        expect(cs_live_input_supported("posix", true, false)).to_equal(false)
+
+fn _fake_exec(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    val (next, act) = cs_handle_command(d, line)
+    if act == "quit":
+        return (next, "", true)
+    (next, act, false)
+
+describe "cs live input, leader roster order, and CLI flags":
+    it "recognizes --help and -h flags without entering the dashboard":
+        expect(cs_wants_help(["--help"])).to_equal(true)
+        expect(cs_wants_help(["-h"])).to_equal(true)
+        expect(cs_wants_help(["caret"])).to_equal(false)
+        expect(cs_cli_help_text()).to_contain("/launch")
+
+    it "tokenizes coalesced NativeView ESC bursts without dropping keys or wiping input":
+        val d0 = cs_dashboard_new("caret")
+        val (k1, r1) = split_complete_keys([], "abc\x1b[D".bytes())
+        expect(r1.len()).to_equal(0)
+        val s1 = cs_native_keys_via(d0, new_leader_state(), KeyFocus.NativeView, k1, false, _fake_exec)
+        expect(s1.dashboard.input).to_equal("abc")
+
+        val (k2, _r2) = split_complete_keys([], "\x1b[A\r".bytes())
+        val s2 = cs_native_keys_via(s1.dashboard, s1.state, s1.focus, k2, false, _fake_exec)
+        expect(s2.dashboard.input).to_equal("")
+        expect(s2.refreshed).to_equal(true)
+
+        val prev_leader = env_get("CARET_LEADER_KEY") ?? ""
+        env_set("CARET_LEADER_KEY", "f10")
+        val (k3, _r3) = split_complete_keys([], "\x1b[21~m".bytes())
+        val s3 = cs_native_keys_via(d0, new_leader_state(), KeyFocus.NativeView, k3, false, _fake_exec)
+        env_set("CARET_LEADER_KEY", prev_leader)
+        expect(s3.focus).to_equal(KeyFocus.TerminalSurface)
+
+    it "resolves leader PinnedSlot, NextAgent, and PrevAgent against roster order":
+        val a1 = CsAgent(agent_id: "a1", spec: "claude", status: "running", pid: 1, pane_id: "%1", cpu_pct: -1.0, rss_mb: -1, detail: "")
+        val a2 = CsAgent(agent_id: "a2", spec: "codex", status: "running", pid: 2, pane_id: "%2", cpu_pct: -1.0, rss_mb: -1, detail: "")
+        val d0 = CsDashboard(session: "caret", manager_status: "connected", agents: [a1, a2],
+            selected: 0, input: "", log: [], screen: [], pins: ["a2"], mru: [])
+        # Roster order is [a2 (pos 0), a1 (pos 1)]; selected is a1 (index 0, pos 1).
+        val (k_pin1, _) = split_complete_keys([], "\x071".bytes())
+        val s_pin1 = cs_native_keys_via(d0, new_leader_state(), KeyFocus.NativeView, k_pin1, false, _fake_exec)
+        expect(s_pin1.dashboard.selected).to_equal(1)  # a2
+
+        val (k_next, _) = split_complete_keys([], "\x07n".bytes())
+        val s_next = cs_native_keys_via(s_pin1.dashboard, new_leader_state(), KeyFocus.NativeView, k_next, false, _fake_exec)
+        expect(s_next.dashboard.selected).to_equal(0)  # a1
+
+        val (k_prev, _) = split_complete_keys([], "\x07p".bytes())
+        val s_prev = cs_native_keys_via(s_next.dashboard, new_leader_state(), KeyFocus.NativeView, k_prev, false, _fake_exec)
+        expect(s_prev.dashboard.selected).to_equal(1)  # a2
+
+    it "keeps Ctrl+G n/p in stable launch order after Ctrl+G 1..4 reorders MRU":
+        var ags: [CsAgent] = []
+        for i in [1, 2, 3, 4]:
+            ags = ags + [CsAgent(agent_id: "m" + i.to_text(), spec: "claude", status: "running", pid: i, pane_id: "%" + i.to_text(), cpu_pct: -1.0, rss_mb: -1, detail: "")]
+        var d = CsDashboard(session: "caret", manager_status: "connected", agents: ags,
+            selected: 0, input: "", log: [], screen: [], pins: [], mru: [])
+        var st = new_leader_state()
+        for slot in ["1", "2", "3", "4"]:
+            val (ks, _) = split_complete_keys([], ("\x07" + slot).bytes())
+            val r = cs_native_keys_via(d, st, KeyFocus.NativeView, ks, false, _fake_exec)
+            d = r.dashboard
+            st = r.state
+        expect(d.selected).to_equal(3)
+        val (kn, _) = split_complete_keys([], "\x07n".bytes())
+        val rn = cs_native_keys_via(d, st, KeyFocus.NativeView, kn, false, _fake_exec)
+        expect(rn.dashboard.selected).to_equal(0)  # wraps 3 -> 0
+        val (kp, _) = split_complete_keys([], "\x07p".bytes())
+        val rp = cs_native_keys_via(rn.dashboard, rn.state, KeyFocus.NativeView, kp, false, _fake_exec)
+        expect(rp.dashboard.selected).to_equal(3)  # wraps 0 -> 3
+
+    it "keeps Ctrl+G <slot> on the same agent when pressed twice":
+        var ags: [CsAgent] = []
+        for i in [1, 2, 3, 4]:
+            ags = ags + [CsAgent(agent_id: "s" + i.to_text(), spec: "claude", status: "running", pid: i, pane_id: "%" + i.to_text(), cpu_pct: -1.0, rss_mb: -1, detail: "")]
+        var d = CsDashboard(session: "caret", manager_status: "connected", agents: ags,
+            selected: 0, input: "", log: [], screen: [], pins: [], mru: [])
+        var st = new_leader_state()
+        for slot in ["1", "2", "2"]:
+            val (ks, _) = split_complete_keys([], ("\x07" + slot).bytes())
+            val r = cs_native_keys_via(d, st, KeyFocus.NativeView, ks, false, _fake_exec)
+            d = r.dashboard
+            st = r.state
+        expect(d.selected).to_equal(1)  # slot 2 twice stays on s2
+
+    it "draws rows in stable nav order after /switch bumps MRU (TUI and GUI)":
+        var ags: [CsAgent] = []
+        for i in [1, 2, 3, 4]:
+            ags = ags + [CsAgent(agent_id: "r" + i.to_text(), spec: "claude", status: "running", pid: i, pane_id: "%" + i.to_text(), cpu_pct: -1.0, rss_mb: -1, detail: "")]
+        val d0 = CsDashboard(session: "caret", manager_status: "connected", agents: ags,
+            selected: 0, input: "", log: [], screen: [], pins: [], mru: [])
+        val (d1, _a) = cs_handle_command(d0, "/switch r3")
+        expect(cs_roster_indices(d1)).to_equal([0, 1, 2, 3])
+        expect(cs_gui_roster_indices(d1)).to_equal([0, 1, 2, 3])
+
+    it "measures live cursor column in display cells for wide input":
+        expect(3 + text_cell_width("日本語")).to_equal(9)
+
+# --- header click affordance ------------------------------------------------
+fn _hdr_dash() -> CsDashboard:
+    CsDashboard(session: "caret", manager_status: "connected", agents: [],
+        selected: -1, input: "", log: [], screen: [], pins: [], mru: [])
+
+fn _hdr_mouse(kind: CaretMouseKindV1, col: i64, row: i64) -> CaretMouseEventV1:
+    CaretMouseEventV1(kind: kind, button: CaretMouseButtonV1.Left, col: col, row: row,
+        shift: false, alt: false, ctrl: false, timestamp_ms: 1000)
+
+# Press then release at (col, row) through the real live snapshot.
+fn _hdr_click(cols: i64, rows: i64, col: i64, row: i64) -> CaretUiActionV1:
+    _mode_click(cols, rows, "split", false, col, row)
+
+# Same click, with the frame's pane mode and whether a remote screen is drawn.
+fn _mode_click(cols: i64, rows: i64, mode: text, remote: bool, col: i64, row: i64) -> CaretUiActionV1:
+    val layout = _cs_live_layout_snapshot(cols, rows, 7, mode, remote)
+    val p = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, row), false, false)
+    val r = route_mouse_event_v1(p.state, layout, _hdr_mouse(CaretMouseKindV1.Release, col, row), false, false)
+    r.action
+
+fn _hdr_blank(n: i64) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < n:
+        out.push(" ".repeat(100))
+        i = i + 1
+    out
+
+describe "cs header click affordance":
+    it "draws [+new] [hosts] right-anchored on the header row at 100 cols":
+        val rows = cs_frame_rows(_hdr_dash(), 100, 30, "", false)
+        expect(rows[0].ends_with("[+new] [hosts]")).to_equal(true)
+        expect(text_cell_width(rows[0])).to_equal(100)
+
+    it "routes a header click through the live snapshot to the launch actions":
+        val btns = cs_header_buttons(100, "split")
+        expect(btns.len()).to_equal(2)
+        expect(btns[0].id).to_equal("topbar:new_session")
+        expect(btns[1].id).to_equal("topbar:host_picker")
+        val layout = _cs_live_layout_snapshot(100, 30, 7, "split", false)
+        expect(layout.controls.len()).to_equal(2)
+        val a_new = _hdr_click(100, 30, btns[0].x, 0)
+        val a_new_end = _hdr_click(100, 30, btns[0].x + btns[0].w - 1, 0)
+        val a_hosts = _hdr_click(100, 30, btns[1].x, 0)
+        expect(_cs_mouse_action_modal(a_new)).to_equal("launcher")
+        expect(_cs_mouse_action_modal(a_new_end)).to_equal("launcher")
+        expect(_cs_mouse_action_modal(a_hosts)).to_equal("picker")
+        expect(_cs_mouse_action_modal(_hdr_click(100, 30, 1, 0))).to_equal("")
+        expect(_cs_mouse_action_modal(CaretUiActionV1.FocusComposer)).to_equal("")
+
+    it "opens the same modal a click produces as the launcher and picker helpers":
+        val d = _hdr_dash()
+        val m0 = cs_launch_modal_new_v1("dev-a", "")
+        val btns = cs_header_buttons(100, "split")
+        val via_new = _cs_modal_open(d, m0, _cs_mouse_action_modal(_hdr_click(100, 30, btns[0].x, 0)), _fake_exec)
+        val via_hosts = _cs_modal_open(d, m0, _cs_mouse_action_modal(_hdr_click(100, 30, btns[1].x, 0)), _fake_exec)
+        val (_hd, hosts_reply, _hq) = _fake_exec(d, "/hosts")
+        expect(via_new.launcher.dialog_open).to_equal(true)
+        expect(cs_launch_modal_overlay_v1(via_new, _hdr_blank(30), 100, 30)).to_equal(
+            cs_launch_modal_overlay_v1(cs_launch_modal_open_launcher_v1(m0), _hdr_blank(30), 100, 30))
+        expect(via_hosts.picker.dialog_open).to_equal(true)
+        expect(cs_launch_modal_overlay_v1(via_hosts, _hdr_blank(30), 100, 30)).to_equal(
+            cs_launch_modal_overlay_v1(cs_launch_modal_open_picker_v1(m0, hosts_reply), _hdr_blank(30), 100, 30))
+
+    it "keeps only [+new] at 52 cols and no control below 30 cols":
+        val l40 = _cs_live_layout_snapshot(52, 20, 1, "split", false, cs_header_status_w(_hdr_dash()))
+        expect(l40.controls.len()).to_equal(1)
+        expect(cs_frame_rows(_hdr_dash(), 52, 20, "", false)[0].ends_with("[+new]")).to_equal(true)
+        val l24 = _cs_live_layout_snapshot(24, 20, 1, "split", false)
+        expect(l24.controls.len()).to_equal(0)
+        val r24 = cs_frame_rows(_hdr_dash(), 24, 20, "", false)[0]
+        expect(r24).to_equal(cs_fit(" cs caret · connected · 0 agents · 0 running", 24))
+
+# --- roster row click -------------------------------------------------------
+fn _roster_dash() -> CsDashboard:
+    var ags: [CsAgent] = []
+    for i in [1, 2, 3]:
+        ags = ags + [CsAgent(agent_id: "a" + i.to_text(), spec: "claude", status: "running", pid: i, pane_id: "%" + i.to_text(), cpu_pct: -1.0, rss_mb: -1, detail: "")]
+    CsDashboard(session: "caret", manager_status: "connected", agents: ags,
+        selected: 2, input: "", log: [], screen: [], pins: [], mru: [])
+
+describe "cs roster row click":
+    it "places the roster and terminal rects on the rendered split":
+        val layout = _cs_live_layout_snapshot(120, 30, 7, "split", false)
+        val frame = cs_frame_rows(_roster_dash(), 120, 30, "", false)
+        val divider_col = layout.roster_rect.w
+        expect(divider_col).to_equal(48)
+        expect(frame[3].index_of("│")).to_equal(divider_col)
+        expect(layout.terminal_rect.x).to_equal(divider_col + 1)
+        expect(layout.terminal_rect.x + layout.terminal_rect.w).to_equal(120)
+
+    it "selects the agent on the clicked roster row via the leader switch path":
+        val d = _roster_dash()
+        val frame = cs_frame_rows(d, 120, 30, "", false)
+        expect(frame[2].contains("1 a1")).to_equal(true)
+        val act = _hdr_click(120, 30, 5, 2)
+        expect(act == CaretUiActionV1.SelectRosterRow(0)).to_equal(true)
+        val picked = _cs_mouse_select(d, act, _fake_exec)
+        expect(picked.selected).to_equal(0)
+        val second = _cs_mouse_select(d, _hdr_click(120, 30, 5, 3), _fake_exec)
+        expect(second.selected).to_equal(1)
+
+    it "ignores a roster click below the last agent and keeps narrow frames clickable":
+        val d = _roster_dash()
+        val below = _cs_mouse_select(d, _hdr_click(120, 30, 5, 9), _fake_exec)
+        expect(below.selected).to_equal(2)
+        val narrow = _cs_mouse_select(d, _hdr_click(40, 20, 30, 2), _fake_exec)
+        expect(narrow.selected).to_equal(0)
+
+    it "drops the roster hit area wherever no roster is drawn":
+        step("Maximized: the pane is full width, so its left side is not a roster row")
+        val lmax = _cs_live_layout_snapshot(120, 30, 7, "maximized", false)
+        expect(lmax.roster_rect.w).to_equal(0)
+        expect(lmax.terminal_rect.x).to_equal(0)
+        expect(lmax.terminal_rect.w).to_equal(120)
+        expect(_mode_click(120, 30, "maximized", false, 5, 3) == CaretUiActionV1.SelectRosterRow(1)).to_equal(false)
+        expect(_cs_mouse_select(_roster_dash(), _mode_click(120, 30, "maximized", false, 5, 3), _fake_exec).selected).to_equal(2)
+
+        step("Narrow with a remote screen: the rows show the remote pane, not the roster")
+        val lrem = _cs_live_layout_snapshot(40, 20, 7, "split", true)
+        expect(lrem.roster_rect.w).to_equal(0)
+        expect(_mode_click(40, 20, "split", true, 5, 2) == CaretUiActionV1.SelectRosterRow(0)).to_equal(false)
+
+        step("Minimized: the roster is full width and still selects")
+        expect(_mode_click(120, 30, "minimized", false, 70, 2) == CaretUiActionV1.SelectRosterRow(0)).to_equal(true)
+
+    it "drops the header buttons while maximized so the mode stays visible":
+        val d = _roster_dash()
+        val dmax = CsDashboard(session: d.session, manager_status: d.manager_status, agents: d.agents,
+            selected: d.selected, input: d.input, log: d.log, screen: d.screen, pins: d.pins, mru: d.mru, pane_mode: "maximized")
+        expect(cs_header_buttons(60, "maximized").len()).to_equal(0)
+        expect(_cs_live_layout_snapshot(60, 20, 7, "maximized", false).controls.len()).to_equal(0)
+        val row0 = cs_frame_rows(dmax, 60, 20, "12:00", false)[0]
+        expect(row0.contains("[MAXIMIZED]")).to_equal(true)
+        expect(row0.contains("[+new]")).to_equal(false)
+
+
+# --- header status never cut by buttons; remote rows hit-test ----------------
+fn _hdr_short_dash() -> CsDashboard:
+    CsDashboard(session: "c", manager_status: "connected", agents: [],
+        selected: -1, input: "", log: [], screen: [], pins: [], mru: [])
+
+describe "cs header status vs buttons":
+    it "keeps '0 running' whole and clear of the buttons at widths 30..60":
+        val d = _hdr_short_dash()
+        val status_w = cs_header_status_w(d)
+        var w = 30
+        while w <= 60:
+            val row0 = cs_frame_rows(d, w, 20, "", false)[0]
+            if w >= status_w:
+                expect(row0.contains("0 running")).to_equal(true)
+            for btn in cs_header_buttons(w, "split", status_w):
+                expect(btn.x >= status_w + 1).to_equal(true)
+            w = w + 1
+
+describe "cs remote screen mouse rows":
+    it "hits and forwards the first painted remote row in split and maximized":
+        for mode in ["split", "maximized"]:
+            val layout = _cs_live_layout_snapshot(120, 30, 7, mode, true)
+            val row_painted = cs_frame_rows(_hdr_short_dash(), 120, 30, "", false, ["REMOTE-A", "REMOTE-B"])
+            expect(row_painted[1].contains("REMOTE-A")).to_equal(true)
+            val col = layout.terminal_rect.x + 1
+            val p = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, 1), true, true)
+            expect(p.forward_seq).to_equal("\x1b[<0;2;1M")
+            val last = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, 26), true, true)
+            expect(last.forward_seq != "").to_equal(true)
+            expect(layout.terminal_rect.h).to_equal(cs_agent_area(120, 30).1)
+            val past = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, 29), true, true)
+            expect(past.forward_seq).to_equal("")
+
+describe "cs header buttons agree with the painted dashboard":
+    it "snapshot controls sit on the painted button labels at widths 30..70":
+        val d = CsDashboard(session: "c", manager_status: "connected \u00b7 focus: terminal \u00b7 a2ui live", agents: [],
+            selected: -1, input: "", log: [], screen: [], pins: [], mru: [])
+        val sw = cs_header_status_w(d)
+        var w = 30
+        while w <= 70:
+            val row0 = cs_frame_rows(d, w, 20, "", false)[0]
+            val layout = _cs_live_layout_snapshot(w, 20, 1, "split", false, sw)
+            for c in layout.controls:
+                val label = if c.control_id == "topbar:host_picker": "[hosts]" else: "[+new]"
+                expect(row0.slice(c.rect.x, c.rect.x + c.rect.w)).to_equal(label)
+            w = w + 1
+
+
+describe "cs composer rect equals the painted composer rows":
+    it "keeps the last pane row clear of the composer in every layout":
+        val cases: [(i64, i64, text, bool)] = [
+            (120, 30, "split", false), (120, 30, "split", true),
+            (120, 30, "maximized", false), (120, 30, "maximized", true),
+            (120, 30, "minimized", false), (40, 20, "split", false), (40, 20, "split", true)]
+        for c in cases:
+            val (cols, rows, mode, remote) = c
+            val layout = _cs_live_layout_snapshot(cols, rows, 7, mode, remote)
+            val dash = CsDashboard(session: "c", manager_status: "connected", agents: [],
+                selected: -1, input: "", log: [], screen: [], pins: [], mru: [], pane_mode: mode)
+            val frame = cs_frame_rows(dash, cols, rows, "", false, if remote: ["R"] else: [])
+            val painted = if frame[frame.len() - 2].contains("/launch"): 2 else: 1
+            expect(frame.len()).to_equal(rows)
+            expect(layout.composer_rect.h).to_equal(painted)
+            expect(layout.composer_rect.y).to_equal(rows - painted)
+            val pane = if layout.terminal_rect.w > 0: layout.terminal_rect else: layout.roster_rect
+            expect(pane.y + pane.h <= layout.composer_rect.y).to_equal(true)
+            val col = pane.x + 1
+            if layout.terminal_rect.w > 0:
+                val last_row = pane.y + pane.h - 1
+                val hit = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, last_row), true, true)
+                expect(hit.forward_seq != "").to_equal(true)
+            var r = layout.composer_rect.y
+            while r < rows:
+                val on_composer = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, 1, r), true, true)
+                expect(on_composer.forward_seq).to_equal("")
+                r = r + 1

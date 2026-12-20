@@ -1,0 +1,75 @@
+"""
+## Purpose and audience
+Purpose: Pin that the Vulkan font composite paints the same pixels as the
+cpu_simd lane, byte for byte, on a cold frame and on a warm repeat of it, while
+the warm frame re-serialises no LCD colour table. The per-colour LCD s32 table
+bytes of the packed font params are cached across batches and frames
+(`_vulkan_font_lcd_table_bytes` in `backend_vulkan_font.spl`); this row proves
+the cached trailer draws exactly what a freshly serialised one did.
+Audience: Engine2D font / Vulkan backend maintainers.
+"""
+
+"""
+Traceability: REQ-ENGINE2D-VULKAN-FONT-LCD-TRAILER-CACHE-001 — a warm frame reuses the cached LCD tables and stays byte-identical to cpu_simd.
+"""
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_font.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_with_engine2d_backend, simple_web_resolved_engine2d_backend_name_with_reason}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{vulkan_font_lcd_table_serialization_count}
+use std.io_runtime.{file_exists}
+
+val W: i32 = 240
+val H: i32 = 96
+val LVP_ICD: text = "/usr/share/vulkan/icd.d/lvp_icd.json"
+
+# A host without the llvmpipe ICD has no Vulkan device to compare against.
+# Such a row is NOT exercised there: it says so on stdout instead of passing
+# silently, so a green run on such a host is not read as Vulkan evidence.
+fn no_vulkan_device(row: text) -> bool:
+    if file_exists(LVP_ICD):
+        return false
+    print("[skip] {row}: no llvmpipe ICD at {LVP_ICD}; this Vulkan row was not exercised")
+    true
+
+fn diff_count(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len().to_i64():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+# Three text colours, so the LCD trailer carries more than one table; the
+# colours are used by no other row, so the cold frame serialises them. Drawn
+# through the web renderer, which rasterises the system face with LCD cells.
+val PAGE: text = "<html><body style=\"margin:4px;background:#fff;font-size:16px\"><p style=\"color:#1f2a3b\">Hjpqg Kites</p><p style=\"color:#b0201c\">Wavey mOxtq</p><p style=\"color:#2e7d32\">Simple 1.0</p></body></html>"
+
+fn paint(backend: text) -> [u32]:
+    simple_web_render_html_to_pixels_with_engine2d_backend(PAGE, W, H, backend)
+
+describe "Vulkan font LCD trailer cache pixel parity":
+    it "draws a cold and a warm frame byte-identical to cpu_simd, re-packing no table when warm":
+        if no_vulkan_device("lcd-trailer-cache-parity"):
+            return
+        # vkCreateDevice can fall back to the software lane on a busy host;
+        # such a run compares nothing, so it says so rather than passing.
+        val (reported, reason) = simple_web_resolved_engine2d_backend_name_with_reason(W, H, "vulkan")
+        if reported != "vulkan":
+            print("[skip] lcd-trailer-cache-parity: Vulkan resolved to {reported} ({reason}); this Vulkan row was not exercised")
+            return
+        val cpu = paint("cpu_simd")
+        val before_cold = vulkan_font_lcd_table_serialization_count()
+        val cold = paint("vulkan")
+        step("the cold frame took the LCD trailer path")
+        expect(vulkan_font_lcd_table_serialization_count() - before_cold > 0).to_equal(true)
+        step("the cold frame equals cpu_simd byte for byte")
+        expect(cold.len()).to_equal(cpu.len())
+        expect(diff_count(cold, cpu)).to_equal(0)
+        step("the warm frame serialises no table and still equals cpu_simd")
+        val before_warm = vulkan_font_lcd_table_serialization_count()
+        val warm = paint("vulkan")
+        expect(vulkan_font_lcd_table_serialization_count() - before_warm).to_equal(0)
+        expect(diff_count(warm, cpu)).to_equal(0)

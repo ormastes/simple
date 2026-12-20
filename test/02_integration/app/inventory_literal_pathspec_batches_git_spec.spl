@@ -1,0 +1,105 @@
+# @req REQ-SCV-LITERAL-BATCH-001
+use std.spec.{describe, it, expect, step, fail}
+use std.io_runtime.{dir_create_all, file_write, process_run, env_get_nullable}
+use app.io.file_ops.{secure_temp_dir}
+use app.compiler_entrypoint.inventory_events.{compiler_inventory_untracked_deletions_v1}
+use app.compiler_entrypoint.inventory_git_batches.{compiler_inventory_git_pathspec_batches_v1}
+
+# Ask the installed Git for its own repository-local selector inventory before
+# creating anything. Never mutate a parent's process environment. Refuse even
+# empty explicit selectors rather than guessing whether this Git ignores them.
+fn inventory_batch_environment_safe_v1() -> bool:
+    # This spec requires the identified current-source nullable environment
+    # provider. A retained interpreter with an unbound getter can report nil
+    # for every key; require a positive lookup before trusting negative ones.
+    # The harness must also bind the exact source/provider identity: this
+    # positive control alone does not qualify empty-versus-unset semantics.
+    val path_control = env_get_nullable("PATH")
+    if path_control.is_none():
+        fail("Git fixture requires a qualified nullable environment provider")
+        return false
+    if path_control!.len() <= 0:
+        fail("Git fixture requires a nonempty PATH positive control")
+        return false
+    val (names, _, status) = process_run("git", ["rev-parse", "--local-env-vars"])
+    if status != 0:
+        fail("cannot establish Git fixture environment safety")
+        return false
+    if names.trim() == "":
+        fail("Git returned no local environment selector inventory")
+        return false
+    for name in names.split("\n"):
+        if name == "": continue
+        if name.contains("\r") or not name.starts_with("GIT_"):
+            fail("invalid Git local environment selector inventory")
+            return false
+        if env_get_nullable(name).is_some():
+            fail("Git fixture refuses inherited repository-local selectors")
+            return false
+    # Git init also consumes this selector outside --local-env-vars.
+    if env_get_nullable("GIT_TEMPLATE_DIR").is_some():
+        fail("Git fixture refuses an inherited template directory")
+        return false
+    true
+
+fn inventory_batch_fixture_v1(root: text) -> [text]?:
+    # The caller supplies the fresh directory from secure_temp_dir. Keep it
+    # as evidence; never recursively remove a computed path.
+    if not dir_create_all(root + "/src"):
+        fail("inventory batch fixture source directory creation failed")
+        return None
+    val (_, _, init_status) = process_run("git", ["-C", root, "init", "-q"])
+    expect(init_status).to_equal(0)
+    if init_status != 0: return None
+    var paths: [text] = []
+    for index in 0..80:
+        val path = "src/batch {index} [literal] abcdefghijklmnopqrstuvwxyz0123456789.spl"
+        val written = file_write(root + "/" + path, "# staged fixture\n")
+        expect(written).to_equal(true)
+        if not written: return None
+        paths.push(path)
+    if not file_write(root + "/src/not-removed.spl", "# unrelated staged file\n"):
+        fail("inventory batch unrelated fixture write failed")
+        return None
+    val (_, _, add_status) = process_run("git", ["-C", root, "add", "--", "src"])
+    expect(add_status).to_equal(0)
+    if add_status != 0: return None
+    Some(paths)
+
+fn assert_inventory_batch_query_v1(root: text, staged: [text]):
+    var previous: [text] = ["src/deleted first.spl"]
+    for path in staged:
+        previous.push(path)
+    previous.push("src/deleted last.spl")
+    expect(compiler_inventory_git_pathspec_batches_v1(root, previous).len() > 1).to_equal(true)
+    val events = compiler_inventory_untracked_deletions_v1(root, previous, [], ["src"])
+    expect(events.is_some()).to_equal(true)
+    if events.is_some():
+        expect(events!.len()).to_equal(2)
+        if events!.len() == 2:
+            expect(events![0].operation).to_equal("delete")
+            expect(events![0].source_identity).to_equal("src/deleted first.spl")
+            expect(events![1].source_identity).to_equal("src/deleted last.spl")
+
+describe "inventory literal pathspec batches real Git":
+    it "inventory_literal_pathspec_batches_query_staged_names_and_order_deletions":
+        if not inventory_batch_environment_safe_v1(): return
+        if not dir_create_all("build/test-artifacts"):
+            fail("inventory batch fixture parent unavailable")
+            return
+        var root = ""
+        match secure_temp_dir("build/test-artifacts", "inventory-literal-batches"):
+            case Ok(path): root = path
+            case Err(message):
+                fail(message)
+                return
+        step("Create actual staged files with spaces and literal glob brackets")
+        val staged = inventory_batch_fixture_v1(root)
+        if staged.is_none():
+            fail("inventory batch fixture setup aborted")
+            return
+        step("Query one family index view and filter exact requested names")
+        assert_inventory_batch_query_v1(root, staged!)
+        step("Fail closed when the real Git owner cannot open its repository")
+        expect(compiler_inventory_untracked_deletions_v1(
+            root + "/missing", staged!, [], ["src"]).is_none()).to_equal(true)

@@ -1,0 +1,191 @@
+# @cover src/lib/nogc_sync_mut/io/windows_process_owner.spl 80%
+# @req: REQ-B6-05-WIN-HIR-V4-JOB-OBJECT
+"""
+## Purpose and audience
+Purpose: Verify Windows Process Observation V4 Job Object contract markers,
+pure-Simple suspended-creation/JobObject/memory-limit-decode owners, and gate
+live Windows suspended exec + JOB_OBJECT_RETIRE + memory-limit decode checks
+on a deployed Windows host binary (`WINDOWS_HIR_V4_HOST_BINARY`).
+Audience: Platform, compiler, and bootstrap engineers resuming Windows HIR V4
+Job Object ownership (`B6-05`).
+
+# Windows HIR V4 Job Object acceptance
+
+Static contract checks run unconditionally to pin:
+- Process Observation V4 capability and `JobObject` enforcement schema markers.
+- HIR worker owner and shard memory clamp boundaries.
+- Pure-Simple Windows JobObject suspended-creation (`CREATE_SUSPENDED`),
+  `AssignProcessToJobObject`, `TerminateJobObject`, `QueryInformationJobObject`,
+  and memory-limit decode (`JOB_OBJECT_LIMIT_JOB_MEMORY`) owners.
+- Fail-closed candidate validation when `WINDOWS_HIR_V4_HOST_BINARY` is unset
+  or points to a nonexistent path.
+
+Live verification cases bind through environment variables:
+- `WINDOWS_HIR_V4_HOST_BINARY`: path to a deployed Windows host `simple.exe`
+  binary capable of executing Windows JobObject and V4 process observation tests.
+- `WINDOWS_HIR_V4_MEMORY_SPEC` (optional): override path to the Windows memory
+  limit decode / cap probe spec.
+
+When `WINDOWS_HIR_V4_HOST_BINARY` is unset, live cases report
+`pending("BLOCKED: ...")`. When set to a nonexistent path, validation fails closed.
+"""
+# @tag: system, windows, process, job_object, acceptance
+use std.io_runtime.{process_run, env_get, file_exists, file_read}
+use std.spec.*
+
+fn validate_candidate_binary(candidate: text) -> text:
+    if candidate == "":
+        return "BLOCKED: WINDOWS_HIR_V4_HOST_BINARY is unset (requires real Windows x86_64/aarch64 host binary)"
+    if not file_exists(candidate):
+        return "INVALID: candidate binary does not exist: " + candidate
+    ""
+
+fn require_live_candidate() -> (text, text):
+    val candidate = env_get("WINDOWS_HIR_V4_HOST_BINARY")
+    val check_msg = validate_candidate_binary(candidate)
+    if check_msg != "":
+        return ("", check_msg)
+    (candidate, "")
+
+fn check_candidate_or_gate() -> text:
+    val (candidate, gate_msg) = require_live_candidate()
+    if gate_msg != "":
+        if gate_msg.starts_with("BLOCKED:"):
+            pending(gate_msg)
+            return ""
+        fail(gate_msg)
+        return ""
+    candidate
+
+describe "Windows HIR V4 Job Object acceptance (B6-05)":
+    it "pins Process Observation V4 capability and JobObject schema markers":
+        step("Read Process Observation V4 schema and owner facade")
+        val obs_schema = "src/lib/common/process/observation_v4.spl"
+        val obs_facade = "src/lib/nogc_sync_mut/io/process_observation_v4.spl"
+        val hir_owner = "src/app/cli/worker_hir_owner_v1.spl"
+        val mem_clamp = "src/app/cli/shard_mem_clamp.spl"
+        expect(file_exists(obs_schema)).to_equal(true)
+        expect(file_exists(obs_facade)).to_equal(true)
+        expect(file_exists(hir_owner)).to_equal(true)
+        expect(file_exists(mem_clamp)).to_equal(true)
+
+        val obs_text = file_read(obs_schema)
+        expect(obs_text).to_contain("POV4_CAP_PINNED_EXEC")
+        expect(obs_text).to_contain("POV4_CAP_PINNED_CWD")
+        expect(obs_text).to_contain("POV4_CAP_EXACT_ENV")
+        expect(obs_text).to_contain("POV4_CAP_ABSOLUTE_DEADLINE")
+        expect(obs_text).to_contain("POV4_CAP_WAIT4")
+        expect(obs_text).to_contain("POV4_CAP_TWO_PHASE_COLLECT")
+        expect(obs_text).to_contain("POV4_CAP_PROCESS_GROUP_RETIRE")
+        expect(obs_text).to_contain("JobObject = 4")
+        expect(obs_text).to_contain("process_observation_monitor_group_gap_v4")
+
+        val facade_text = file_read(obs_facade)
+        expect(facade_text).to_contain("process_observation_capabilities_v4")
+        expect(facade_text).to_contain("process_observation_start_v4")
+        expect(facade_text).to_contain("process_observation_start_pinned_v4")
+
+        val hir_text = file_read(hir_owner)
+        expect(hir_text).to_contain("process_observation_capabilities_v4")
+        expect(hir_text).to_contain("worker_hir_remaining_budget_v1")
+        expect(hir_text).to_contain("worker_hir_cancel_reason_v1")
+
+        val clamp_text = file_read(mem_clamp)
+        expect(clamp_text).to_contain("shard_windows_headroom_kb_v1")
+        expect(clamp_text).to_contain("windows_available_memory_headroom_v1")
+        expect(clamp_text).to_contain("shard_cgroup_memory_max_kb")
+
+    it "pins pure-Simple Windows JobObject suspended-exec and memory-limit decode owners":
+        step("Inspect Windows JobObject owner, ABI, memory probe, and dual-impl baseline")
+        val win_owner = "src/lib/nogc_sync_mut/io/windows_process_owner.spl"
+        val win_abi = "src/lib/nogc_sync_mut/io/windows_process_owner_abi.spl"
+        val mem_probe = "src/lib/nogc_sync_mut/io/windows_memory_cap_probe_v1.spl"
+        val redirected = "src/lib/nogc_sync_mut/io/windows_redirected_process.spl"
+        val domain_v4 = "src/lib/nogc_sync_mut/io/windows_command_domain_v4.spl"
+        val dual_baseline = "scripts/check/rt_dual_implementation_baseline.txt"
+        expect(file_exists(win_owner)).to_equal(true)
+        expect(file_exists(win_abi)).to_equal(true)
+        expect(file_exists(mem_probe)).to_equal(true)
+        expect(file_exists(redirected)).to_equal(true)
+        expect(file_exists(domain_v4)).to_equal(true)
+        expect(file_exists(dual_baseline)).to_equal(true)
+
+        val owner_text = file_read(win_owner)
+        expect(owner_text).to_contain("CreateJobObjectW")
+        expect(owner_text).to_contain("SetInformationJobObject")
+        expect(owner_text).to_contain("AssignProcessToJobObject")
+        expect(owner_text).to_contain("TerminateJobObject")
+        expect(owner_text).to_contain("QueryInformationJobObject")
+        expect(owner_text).to_contain("CREATE_SUSPENDED")
+        expect(owner_text).to_contain("JOB_OBJECT_LIMIT_JOB_MEMORY")
+        expect(owner_text).to_contain("windows_process_start_with_memory_v1")
+        expect(owner_text).to_contain("windows_process_memory_limit_v1")
+        expect(owner_text).to_contain("windows_process_peak_memory_v1")
+        expect(owner_text).to_contain("windows_process_collected_proof_v1")
+
+        val abi_text = file_read(win_abi)
+        expect(abi_text).to_contain("JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE")
+
+        val probe_text = file_read(mem_probe)
+        expect(probe_text).to_contain("windows_memory_cap_probe_run_v1")
+        expect(probe_text).to_contain("windows_process_start_with_memory_v1")
+        expect(probe_text).to_contain("unsupported-host")
+
+        val redirected_text = file_read(redirected)
+        expect(redirected_text).to_contain("windows_process_start_with_memory_v1")
+
+        val domain_text = file_read(domain_v4)
+        expect(domain_text).to_contain("windows_command_origin_matches_v4")
+        expect(domain_text).to_contain("windows_command_registry_thread_v4")
+
+    it "fails closed when WINDOWS_HIR_V4_HOST_BINARY is empty or missing":
+        step("Validate empty candidate returns BLOCKED")
+        expect(validate_candidate_binary("")).to_start_with("BLOCKED:")
+        step("Validate nonexistent candidate returns INVALID")
+        expect(validate_candidate_binary("build/nonexistent/windows_simple.exe")).to_start_with("INVALID:")
+
+    it "type-checks V4 JobObject and HIR owner modules on live Windows host candidate":
+        step("Resolve deployed Windows host candidate from WINDOWS_HIR_V4_HOST_BINARY")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        val (ver_out, ver_err, ver_code) = process_run(candidate, ["--version"])
+        expect(ver_code).to_equal(0)
+        expect(ver_out.len()).to_be_greater_than(0)
+        expect(ver_err).to_equal("")
+        val targets = [
+            "src/lib/common/process/observation_v4.spl",
+            "src/lib/nogc_sync_mut/io/windows_process_owner.spl",
+            "src/lib/nogc_sync_mut/io/windows_memory_cap_probe_v1.spl",
+            "src/app/cli/worker_hir_owner_v1.spl"
+        ]
+        var failures: [text] = []
+        for target in targets:
+            val (out, err, code) = process_run(candidate, ["check", target])
+            if code != 0:
+                failures.push(target + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)
+
+    it "verifies live Windows suspended exec, JOB_OBJECT_RETIRE, and memory-limit decode":
+        step("Resolve deployed Windows host candidate from WINDOWS_HIR_V4_HOST_BINARY")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        var specs: [text] = [
+            "test/01_unit/app/cli/shard_mem_clamp_spec.spl",
+            "test/01_unit/app/bootstrap_builder/windows_capacity_headroom_spec.spl",
+            "test/03_system/app/container/feature/pure_job_container_v1_spec.spl"
+        ]
+        val extra_spec = env_get("WINDOWS_HIR_V4_MEMORY_SPEC")
+        if extra_spec != "":
+            specs.push(extra_spec)
+        var failures: [text] = []
+        for sp in specs:
+            val (out, err, code) = process_run(candidate, ["test", sp])
+            if code != 0:
+                failures.push(sp + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)

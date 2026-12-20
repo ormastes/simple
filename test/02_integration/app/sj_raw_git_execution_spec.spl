@@ -1,0 +1,101 @@
+# Actual SJ runtime-owner integration, not an inlined translation model.
+# Requires installed Git and a qualified interpreter-capable Simple compiler.
+use std.spec.*
+use app.sj_daemon.request_handler.{sj_request_handler_new, handle_cli_args}
+use app.sj_daemon.git_mimic.{translate}
+use app.io.process_ops.{process_run_timeout}
+use app.io.file_ops.{secure_temp_dir, file_write}
+use app.io.dir_ops.{dir_create_all}
+use app.io.sysinfo_ops.{getpid}
+use std.service.lease_manager.{active_lease_count, try_acquire_exclusive, release_lease}
+
+fn sj_raw_git_fixture_v1() -> text:
+    val root = secure_temp_dir("build", "sj-raw-git-execution").unwrap()
+    val repository = root + "/repo with spaces"
+    expect(dir_create_all(repository)).to_equal(true)
+    val (_stdout, _stderr, code) = process_run_timeout("git",
+        ["-C", repository, "--git-dir=.git", "--work-tree=.", "init", "--quiet"], 10000)
+    expect(code).to_equal(0)
+    repository
+
+describe "SJ explicit raw Git execution":
+    it "executes the installed dependency and releases the request lease":
+        step("Compare raw Git version with the actual installed Git command")
+        val (expected, expected_error, expected_code) = process_run_timeout("git", ["--version"], 10000)
+        expect(expected_code).to_equal(0)
+        expect(expected).to_start_with("git version ")
+        val handler = sj_request_handler_new(".", 10000)
+        val result = handle_cli_args(handler, ["raw", "git", "--version"], getpid())
+        expect(result.exit_code).to_equal(expected_code as i64)
+        expect(result.stdout).to_equal(expected)
+        expect(result.stderr).to_equal(expected_error)
+        expect(active_lease_count(handler.lease_manager)).to_equal(0)
+
+    it "preserves literal arguments and uses the handler repository":
+        step("Create an isolated repository whose path and untracked filename contain spaces")
+        val repository = sj_raw_git_fixture_v1()
+        val name = "filename with space;literal.txt"
+        expect(file_write(repository + "/" + name, "raw Git fixture\n")).to_equal(true)
+        val handler = sj_request_handler_new(repository, 10000)
+        val (expected, expected_error, expected_code) = process_run_timeout("git",
+            ["-C", repository, "status", "--porcelain=v1", "--untracked-files=all", "--", name], 10000)
+        expect(expected_code).to_equal(0)
+        expect(expected).to_contain("filename with space;")
+        val result = handle_cli_args(handler,
+            ["raw", "git", "status", "--porcelain=v1", "--untracked-files=all", "--", name], getpid())
+        expect(result.exit_code).to_equal(expected_code as i64)
+        expect(result.stdout).to_equal(expected)
+        expect(result.stderr).to_equal(expected_error)
+        expect(active_lease_count(handler.lease_manager)).to_equal(0)
+
+    it "preserves actual Git failure output and exit status":
+        step("Ask the installed Git and SJ for a nonexistent reference")
+        val repository = sj_raw_git_fixture_v1()
+        val (expected, expected_error, expected_code) = process_run_timeout("git",
+            ["-C", repository, "rev-parse", "--verify", "refs/heads/phase4-missing-ref"], 10000)
+        expect(expected_code == 0).to_equal(false)
+        expect(expected_error == "").to_equal(false)
+        val handler = sj_request_handler_new(repository, 10000)
+        val result = handle_cli_args(handler,
+            ["raw", "git", "rev-parse", "--verify", "refs/heads/phase4-missing-ref"], getpid())
+        expect(result.exit_code).to_equal(expected_code as i64)
+        expect(result.stdout).to_equal(expected)
+        expect(result.stderr).to_equal(expected_error)
+        expect(active_lease_count(handler.lease_manager)).to_equal(0)
+
+    it "retains forbidden-reference and held-lease refusals before execution":
+        step("Refuse a raw reference mutation before acquiring a request lease")
+        val handler = sj_request_handler_new(".", 10000)
+        val denied = handle_cli_args(handler,
+            ["raw", "git", "update-ref", "refs/heads/phase4-never-created", "bad"], getpid())
+        expect(denied.exit_code == 0).to_equal(false)
+        expect(denied.classification).to_equal("forbidden")
+        expect(active_lease_count(handler.lease_manager)).to_equal(0)
+        val pushed = handle_cli_args(handler, ["raw", "git", "push"], getpid())
+        expect(pushed.classification).to_equal("forbidden")
+        expect(pushed.exit_code == 0).to_equal(false)
+        expect(active_lease_count(handler.lease_manager)).to_equal(0)
+        step("Reject a global prefix and shell alias instead of executing an unclassified operation")
+        val prefixed = handle_cli_args(handler,
+            ["raw", "git", "-c", "alias.foo=!echo must-not-run", "push"], getpid())
+        expect(prefixed.exit_code).to_equal(2)
+        expect(prefixed.classification).to_equal("unsupported_raw_git")
+        expect(prefixed.stdout).to_equal("")
+        expect(prefixed.stderr).to_contain("ERROR[UNSUPPORTED]")
+        expect(active_lease_count(handler.lease_manager)).to_equal(0)
+        step("A held exclusive lease prevents even a read-only Git version request")
+        val held = try_acquire_exclusive(handler.lease_manager, getpid(), 10000)
+        expect(held.ok).to_equal(true)
+        val busy = handle_cli_args(handler, ["raw", "git", "--version"], getpid())
+        expect(busy.exit_code).to_equal(75)
+        expect(busy.stdout).to_equal("")
+        release_lease(handler.lease_manager, held.lease_id)
+
+    it "keeps translation and unrelated raw plans build-only":
+        step("Inspect a translation plan without executing it")
+        val plan = translate(["raw", "git", "--version"])
+        expect(plan.commands[0]).to_equal("git --version")
+        val handler = sj_request_handler_new(".", 10000)
+        val result = handle_cli_args(handler, ["raw", "echo", "phase4-not-executed"], getpid())
+        expect(result.stdout).to_equal("echo phase4-not-executed")
+        expect(result.exit_code).to_equal(0)

@@ -1,0 +1,113 @@
+# Prevention spec for block_enum_use_before_declaration_half_hoisted_2026-12-05.
+#
+# Ensures an inner block's enum TDZ does not fall through to an outer block's
+# enum, and that match patterns and `it` blocks referencing a block-local enum
+# before its declaration fail cleanly with the TDZ error.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_exists}
+
+fn _runner_bin() -> text:
+    for env_name in ["SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_SPEC_COMPILER"]:
+        val v = shell("printenv {env_name} 2>/dev/null || true").stdout.trim()
+        if v != "" and file_exists(v):
+            return v
+    for rel in ["bin/local/simple", "bin/simple", "src/compiler_rust/target/bootstrap/simple"]:
+        if file_exists(rel):
+            return rel
+    shell("command -v simple 2>/dev/null || true").stdout.trim()
+
+fn _run_interp(runner: text, body: text) -> (i64, text):
+    val cmd = (
+        "d=$(mktemp -d) && cat > $d/case.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
+        "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=interpret '" + runner + "' run $d/case.spl 2>&1; rc=$?; rm -rf $d; exit $rc"
+    )
+    val res = shell(cmd)
+    (res.exit_code, res.stdout + res.stderr)
+
+describe "block enum TDZ prevention":
+    it "prevents inner block enum TDZ from falling through to outer block enum":
+        val runner = _runner_bin()
+        expect(runner != "").to_equal(true)
+
+        val inner_tdz = r"""fn local() -> i64:
+    enum Opt:
+        Yes
+        static fn make() -> i64:
+            1
+    if true:
+        val early = Opt.make()
+        enum Opt:
+            No
+            static fn make() -> i64:
+                2
+        return early
+    0
+
+fn main():
+    print local()
+"""
+        val (rc, out) = _run_interp(runner, inner_tdz)
+        expect(rc != 0).to_equal(true)
+        expect(out).to_contain("block-local enum `Opt` used before its declaration")
+
+        val inner_after = r"""fn local() -> i64:
+    enum Opt:
+        Yes
+        static fn make() -> i64:
+            1
+    var r = Opt.make()
+    if true:
+        enum Opt:
+            No
+            static fn make() -> i64:
+                2
+        r = r * 10 + Opt.make()
+    r * 10 + Opt.make()
+
+fn main():
+    print "RES:{local()}"
+"""
+        val (ok_rc, ok_out) = _run_interp(runner, inner_after)
+        expect(ok_rc).to_equal(0)
+        expect(ok_out).to_contain("RES:121")
+
+    it "fails cleanly when a match arm pattern or it block uses a block enum before declaration":
+        val runner = _runner_bin()
+        expect(runner != "").to_equal(true)
+
+        val match_before = r"""enum Opt:
+    Yes
+    No
+
+fn local(x: Opt) -> i64:
+    val r = match x:
+        case Opt.Yes: 1
+        case _: 0
+    enum Opt:
+        Yes
+        No
+    r
+
+fn main():
+    print local(Opt.Yes)
+"""
+        val (m_rc, m_out) = _run_interp(runner, match_before)
+        expect(m_rc != 0).to_equal(true)
+        expect(m_out).to_contain("block-local enum `Opt` used before its declaration")
+
+        val it_before = r"""use std.spec.{describe, it, expect}
+
+describe "tdz inside it":
+    it "fails before reaching expectation":
+        val v = Opt.Yes
+        enum Opt:
+            Yes
+            Local
+            static fn c() -> Opt:
+                Opt.Local
+        expect(1).to_equal(1)
+"""
+        val (it_rc, it_out) = _run_interp(runner, it_before)
+        expect(it_rc != 0).to_equal(true)
+        expect(it_out).to_contain("block-local enum `Opt` used before its declaration")

@@ -1,0 +1,91 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# Prevention spec for bug stale_spec_cluster_premise_false_148_live_specs_2026-08-23:
+# Guards symbol-presence and import-surface classification over live src/ files
+# so live compiler/plugin APIs are never misclassified as absent from src/.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+fn source_contains_any(paths: [text], needles: [text]) -> bool:
+    for path in paths:
+        val content = file_read(path)
+        for needle in needles:
+            if content.contains(needle):
+                return true
+    false
+
+fn classify_symbol_presence(paths: [text], needles: [text]) -> text:
+    if source_contains_any(paths, needles):
+        return "present_in_src"
+    "absent_from_src"
+
+fn classify_symbol_with_surface(owner_paths: [text], owner_needles: [text], facade_path: text, facade_needles: [text]) -> text:
+    if not source_contains_any(owner_paths, owner_needles):
+        return "absent_from_src"
+    val facade_content = file_read(facade_path)
+    for needle in facade_needles:
+        if facade_content.contains(needle):
+            return "present_and_exported"
+    "present_unexported_surface_drift"
+
+describe "stale cluster symbol presence prevention":
+    it "classifies lower_module as present in HIR and MIR lowering sources":
+        expect(classify_symbol_presence(
+            ["src/compiler/20.hir/hir_lowering/_Items/module_build.spl"],
+            ["me lower_module("]
+        )).to_equal("present_in_src")
+        expect(classify_symbol_presence(
+            ["src/compiler/50.mir/_MirLowering/module_lowering.spl"],
+            ["me lower_module("]
+        )).to_equal("present_in_src")
+
+    it "classifies TreeSitter and outline entrypoints as present in src":
+        expect(classify_symbol_presence(
+            ["src/compiler/10.frontend/treesitter/outline_lexer.spl"],
+            ["struct TreeSitter:"]
+        )).to_equal("present_in_src")
+        expect(classify_symbol_presence(
+            ["src/compiler/10.frontend/treesitter/outline.spl"],
+            ["me parse_outline()"]
+        )).to_equal("present_in_src")
+
+    it "distinguishes present-but-unexported MirLowering from absent symbols":
+        expect(classify_symbol_with_surface(
+            ["src/compiler/50.mir/mir_lowering_types.spl"],
+            ["struct MirLowering:"],
+            "src/compiler/50.mir/mir_lowering.spl",
+            ["export use compiler.mir.mir_lowering_types.{MirLowering", "export use compiler.mir.mir_lowering_types.*"]
+        )).to_equal("present_unexported_surface_drift")
+
+    it "classifies backend and CUDA symbols as present in src":
+        expect(classify_symbol_presence(
+            ["src/compiler/70.backend/backend/_MirToLlvm/class_def.spl"],
+            ["class MirToLlvm:"]
+        )).to_equal("present_in_src")
+        expect(classify_symbol_presence(
+            ["src/plugins/backend_wasm/wasm/wat_codegen.spl"],
+            ["class MirToWat:"]
+        )).to_equal("present_in_src")
+        expect(classify_symbol_presence(
+            ["src/plugins/backend_cuda/cuda_backend.spl"],
+            ["class CudaBackend:"]
+        )).to_equal("present_in_src")
+        expect(classify_symbol_presence(
+            ["src/plugins/backend_cuda/cuda/ptx_builder.spl"],
+            ["fn ptx_mir_kind_to_primitive("]
+        )).to_equal("present_in_src")
+
+    it "separates live resolve_methods from unimplemented resolve_flat_methods":
+        expect(classify_symbol_presence(
+            ["src/compiler/35.semantics/resolve.spl"],
+            ["fn resolve_methods("]
+        )).to_equal("present_in_src")
+        expect(classify_symbol_presence(
+            ["src/compiler/35.semantics/resolve.spl"],
+            ["fn resolve_flat_methods("]
+        )).to_equal("absent_from_src")
+        expect(classify_symbol_presence(
+            ["src/compiler/35.semantics/resolve.spl", "src/compiler/10.frontend/treesitter/outline_lexer.spl"],
+            ["fn nonexistent_stale_probe_symbol_2026("]
+        )).to_equal("absent_from_src")

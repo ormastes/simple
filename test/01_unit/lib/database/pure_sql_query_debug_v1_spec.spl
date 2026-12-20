@@ -1,0 +1,43 @@
+use std.spec.{describe, it, expect}
+use std.database.sql.types.{DbValue}
+use std.database.pure_sql.debug_query_v1.{
+    sanitize_pure_sql_template_v1, pure_sql_bind_shape_v1,
+}
+
+describe "pure-Simple SQL query debug privacy":
+    it "sanitizes literals and records only bind types":
+        val template = sanitize_pure_sql_template_v1(
+            "SELECT * FROM users WHERE name = 'secret-user' AND age = 42")
+        expect(template.contains("secret-user")).to_equal(false)
+        expect(template.contains("42")).to_equal(false)
+        expect(template).to_contain("name = ?")
+        expect(pure_sql_bind_shape_v1([
+            DbValue.Text("not-retained"), DbValue.Integer(42), DbValue.Null,
+        ])).to_equal("text,integer,null")
+
+    it "keeps the same template for escaped, empty and multibyte text and decimals":
+        val template = sanitize_pure_sql_template_v1("SELECT a2 FROM t WHERE name = 'O''Brien' AND amount = 12.75 -- private")
+        expect(template).to_equal("SELECT a2 FROM t WHERE name = ? AND amount = ?")
+        expect(sanitize_pure_sql_template_v1("SELECT a2 FROM t WHERE name = '' AND amount = ?")).to_equal(template)
+        expect(sanitize_pure_sql_template_v1("SELECT a2 FROM t WHERE name = '東京' AND amount = 8")).to_equal(template)
+
+    it "withholds unsupported block comments and numeric suffixes":
+        expect(sanitize_pure_sql_template_v1("SELECT /* private */ 1")).to_equal("?")
+        expect(sanitize_pure_sql_template_v1("SELECT 0xABCDEF")).to_equal("?")
+
+    it "records remaining bind types without values":
+        expect(pure_sql_bind_shape_v1([DbValue.Real(1.25), DbValue.Blob([65u8]), DbValue.Bool(true)])).to_equal("real,blob,bool")
+        expect(pure_sql_bind_shape_v1([])).to_equal("")
+
+    it "keeps unsupported quoting out of query evidence":
+        expect(sanitize_pure_sql_template_v1("SELECT \"private\"")).to_equal("?")
+        expect(sanitize_pure_sql_template_v1("SELECT 'unterminated")).to_equal("SELECT ?")
+
+    it "withholds the entire query when a backslash could escape a quote":
+        val evidence = sanitize_pure_sql_template_v1("SELECT 'prefix\\'private_suffix' FROM t")
+        expect(evidence.contains("private_suffix")).to_equal(false)
+        expect(evidence).to_equal("?")
+
+    it "redacts NULL literals without rewriting identifiers":
+        expect(sanitize_pure_sql_template_v1("SELECT NULL")).to_equal("SELECT ?")
+        expect(sanitize_pure_sql_template_v1("SELECT nullable FROM t WHERE item = nUlL")).to_equal("SELECT nullable FROM t WHERE item = ?")

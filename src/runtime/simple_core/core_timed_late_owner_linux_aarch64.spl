@@ -1,0 +1,194 @@
+# Private Linux AArch64 handoff from the synchronous capture caller to a
+# process-lifetime collector. Thread cancellation during a reserved turn
+# requires a cleanup hook. There are no public callers yet.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate a fixed process-owned slot table before timed launches", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release an unpublished slot table after startup failure", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "read slot words under its exclusive native mutex", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "publish slot words under its exclusive native mutex", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+@unsafe(reason: "initialize each aligned Linux AArch64 mutex independently", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_init(lock: *mut u8, attr: *const u8) -> i32
+@unsafe(reason: "destroy only initialized startup mutexes before publication", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_destroy(lock: *mut u8) -> i32
+@unsafe(reason: "acquire a slot without blocking a request or collector turn", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_trylock(lock: *mut u8) -> i32
+@unsafe(reason: "transfer exclusive slot ownership only from its locking thread", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_unlock(lock: *mut u8) -> i32
+@unsafe(reason: "start the process-lifetime collector before publishing a usable slot", capabilities: [ffi, raw_ptr])
+extern fn pthread_create(thread: *mut u64, attr: *const u8, entry: fn(*mut u8) -> *mut u8, data: *mut u8) -> i32
+@unsafe(reason: "check the original process before touching any inherited slots", capabilities: [ffi])
+extern fn getpid() -> i32
+@unsafe(reason: "wait between background scans without owning any slot", capabilities: [ffi, raw_ptr])
+extern fn poll(fds: *mut u8, count: u64, timeout: i32) -> i32
+@unsafe(reason: "initialize capture fork serialization on the single-threaded startup path", capabilities: [ffi, raw_ptr])
+extern fn core_timed_owner_capture_gate_start_v1() -> bool
+
+extern fn core_timed_controller_reserve_v1() -> i64
+extern fn core_timed_controller_collect_v1(frame: i64) -> i64
+extern fn core_timed_controller_cancel_v1(frame: i64) -> bool
+extern fn core_timed_controller_retire_late_metrics_v1(frame: i64) -> bool
+extern fn core_timed_controller_drop_v1(frame: i64) -> bool
+
+val LATE_TABLE_HEADER = 24
+val LATE_SLOT_BYTES = 64
+val LATE_SLOT_FRAME = 48
+val LATE_SLOT_PHASE = 56
+val LATE_SLOT_RESERVED = 1
+val LATE_SLOT_TRANSFERRED = 2
+var late_table: i64 = 0
+
+fn late_get(address: i64, offset: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_load_i64(address, offset)
+
+fn late_set(address: i64, offset: i64, value: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_i64(address, offset, value)
+
+fn late_slot(table: i64, index: i64) -> i64:
+    table + LATE_TABLE_HEADER + index * LATE_SLOT_BYTES
+
+fn late_local_table() -> i64:
+    if late_table == 0: return 0
+    unsafe(capabilities: [ffi]):
+        if late_get(late_table, 0) != (getpid() as i64): return 0
+    late_table
+
+fn late_owned_slot(slot: i64) -> bool:
+    val table = late_local_table()
+    if table == 0 or slot < late_slot(table, 0): return false
+    val offset = slot - late_slot(table, 0)
+    if offset % LATE_SLOT_BYTES != 0 or offset / LATE_SLOT_BYTES >= late_get(table, 8):
+        return false
+    late_get(slot, LATE_SLOT_PHASE) == LATE_SLOT_RESERVED
+
+fn late_clear_slot(slot: i64):
+    late_set(slot, LATE_SLOT_FRAME, 0)
+    late_set(slot, LATE_SLOT_PHASE, 0)
+
+# A single round provides one nonblocking collection attempt per late
+# slot. An error or unclaimed-reader result is never a release decision.
+fn late_sweep(table: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val capacity = late_get(table, 8)
+        var index: i64 = 0
+        while index < capacity:
+            val slot = late_slot(table, index)
+            if pthread_mutex_trylock(slot as *mut u8) == 0:
+                if late_get(slot, LATE_SLOT_PHASE) == LATE_SLOT_TRANSFERRED:
+                    val frame = late_get(slot, LATE_SLOT_FRAME)
+                    if core_timed_controller_collect_v1(frame) == 1 and core_timed_controller_drop_v1(frame):
+                        late_clear_slot(slot)
+                val _ = pthread_mutex_unlock(slot as *mut u8)
+            index = index + 1
+
+fn late_collector(data: *mut u8) -> *mut u8:
+    val table = data as i64
+    while true:
+        late_sweep(table)
+        unsafe(capabilities: [ffi, raw_ptr]):
+            val _ = poll(0 as *mut u8, 0u64, 10)
+    0 as *mut u8
+
+fn late_unwind_start(table: i64, initialized: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var index = initialized
+        while index > 0:
+            index = index - 1
+            val _ = pthread_mutex_destroy(late_slot(table, index) as *mut u8)
+        free(table as *mut u8)
+
+# Single-threaded initialization. The collector may start immediately,
+# but no caller can obtain a slot before pthread_create succeeds.
+@unsafe(reason: "install one process-local timed collector before other callers start", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_late_slots_start_v1(capacity: i64) -> bool:
+    if late_table != 0:
+        val existing = late_local_table()
+        return existing != 0 and late_get(existing, 8) == capacity
+    if capacity <= 0 or capacity > (9223372036854775807 - LATE_TABLE_HEADER) / LATE_SLOT_BYTES:
+        return false
+    if not core_timed_owner_capture_gate_start_v1(): return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val table = calloc(1u64, (LATE_TABLE_HEADER + capacity * LATE_SLOT_BYTES) as u64) as i64
+        if table == 0: return false
+        late_set(table, 0, getpid() as i64)
+        late_set(table, 8, capacity)
+        var initialized: i64 = 0
+        while initialized < capacity:
+            val slot = late_slot(table, initialized)
+            if pthread_mutex_init(slot as *mut u8, 0 as *const u8) != 0:
+                late_unwind_start(table, initialized)
+                return false
+            initialized = initialized + 1
+        if pthread_create((table + 16) as *mut u64, 0 as *const u8, late_collector, table as *mut u8) != 0:
+            late_unwind_start(table, initialized)
+            return false
+        late_table = table
+        true
+
+# The returned slot mutex remains held by this caller until finish or
+# handoff. Subsequent operations require that same thread and reservation.
+@unsafe(reason: "reserve one exclusive slot and controller before any owned child is started", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_late_slot_reserve_v1() -> i64:
+    val table = late_local_table()
+    if table == 0: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val capacity = late_get(table, 8)
+        var index: i64 = 0
+        while index < capacity:
+            val slot = late_slot(table, index)
+            if pthread_mutex_trylock(slot as *mut u8) == 0:
+                if late_get(slot, LATE_SLOT_PHASE) == 0:
+                    val frame = core_timed_controller_reserve_v1()
+                    if frame > 0:
+                        late_set(slot, LATE_SLOT_FRAME, frame)
+                        late_set(slot, LATE_SLOT_PHASE, LATE_SLOT_RESERVED)
+                        return slot
+                    val _ = pthread_mutex_unlock(slot as *mut u8)
+                    return 0
+                val _ = pthread_mutex_unlock(slot as *mut u8)
+            index = index + 1
+        0
+
+@unsafe(reason: "borrow the frame under this caller's still-live reservation", capabilities: [raw_ptr])
+pub fn core_timed_late_slot_frame_v1(slot: i64) -> i64:
+    if not late_owned_slot(slot): return 0
+    late_get(slot, LATE_SLOT_FRAME)
+
+@unsafe(reason: "release this caller's reservation only after controller disposal succeeds", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_late_slot_finish_v1(slot: i64) -> bool:
+    if not late_owned_slot(slot): return false
+    if not core_timed_controller_drop_v1(late_get(slot, LATE_SLOT_FRAME)): return false
+    late_clear_slot(slot)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        pthread_mutex_unlock(slot as *mut u8) == 0
+
+@unsafe(reason: "retire caller-owned metrics before transferring the exclusive frame", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_late_slot_handoff_v1(slot: i64) -> bool:
+    if not late_owned_slot(slot): return false
+    val frame = late_get(slot, LATE_SLOT_FRAME)
+    if not core_timed_controller_retire_late_metrics_v1(frame): return false
+    if core_timed_controller_drop_v1(frame):
+        late_clear_slot(slot)
+    else:
+        val _ = core_timed_controller_cancel_v1(frame)
+        late_set(slot, LATE_SLOT_PHASE, LATE_SLOT_TRANSFERRED)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        pthread_mutex_unlock(slot as *mut u8) == 0
+
+@end
+@end

@@ -1,0 +1,519 @@
+# MCP Lazy Server - JSON helpers
+# Extracted from main_lazy.spl
+
+use std.io_runtime.{env_get, process_run_bounded, file_read, file_write}
+use std.common.json.tokenizer.{json_unescape_string}
+
+const _MCP_SHELL_DEFAULT_TIMEOUT_MS: i64 = 30000
+const _MCP_SHELL_MAX_OUTPUT_BYTES: i64 = 1048576
+
+# --- Safe string helpers (workaround for 2-arg substring bug) ---
+
+fn _slice_text(s: text, start: i64, end: i64) -> text:
+    # Use native 2-arg substring (O(1) pointer math in Rust) instead of
+    # the previous O(n^2) per-char concat loop.
+    s.substring(start, end)
+
+fn first_n_chars(s: text, n: i64) -> text:
+    if n <= 0:
+        return ""
+    val blen = s.byte_len()
+    var limit = if n < blen: n else: blen
+    while limit > 0 and limit < blen and s.byte_at(limit) >= 128 and s.byte_at(limit) < 192:
+        limit = limit - 1
+    s.substring(0, limit)
+
+fn char_at_index(s: text, target: i64) -> text:
+    var i = 0
+    for ch in s:
+        if i == target:
+            return ch
+        i = i + 1
+    ""
+
+fn _char_at(s: text, i: i64) -> text:
+    if i < 0 or i >= s.byte_len():
+        return ""
+    char_at_index(s, i)
+
+# --- JSON helpers (inlined for zero-import startup) ---
+
+fn Q() -> text:
+    "\""
+
+fn LB() -> text:
+    "{"
+
+fn RB() -> text:
+    "}"
+
+fn SB_L() -> text:
+    "["
+
+fn SB_R() -> text:
+    "]"
+
+fn _json_ctrl_escape_byte(b: i64) -> text:
+    if b == 10:
+        return r"\n"
+    if b == 13:
+        return r"\r"
+    if b == 9:
+        return r"\t"
+    val hex = "0123456789ABCDEF"
+    val hi = b / 16
+    val lo = b % 16
+    r"\u00" + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1)
+
+# Single-pass JSON string escaper. Deliberately does NOT chain `.replace()`:
+# the chained form left raw control characters in the payload and, on the
+# deployed 2026-08-10 native server, shifted the `\n` escape two bytes
+# ("WARNING" -> "W\nRNING"). Scans bytes in place and slices unescaped runs
+# so multi-KB outputs avoid per-character string allocations.
+fn escape_json(s: text) -> text:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            break
+        i = i + 1
+    if i == n:
+        return s
+    var parts: [text] = []
+    if i > 0:
+        parts.push(s.substring(0, i))
+    var span_start = i
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34 or b == 92 or (b >= 0 and b < 32):
+            if i > span_start:
+                parts.push(s.substring(span_start, i))
+            if b == 34:
+                parts.push("\\\"")
+            elif b == 92:
+                parts.push("\\\\")
+            else:
+                parts.push(_json_ctrl_escape_byte(b))
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(s.substring(span_start, n))
+    parts.join("")
+
+# Public alias: the escaper body without quotes (used by api_tools).
+fn escape_json_text(s: text) -> text:
+    escape_json(s)
+
+fn js(s: text) -> text:
+    Q() + escape_json(s) + Q()
+
+fn jp(key: text, value: text) -> text:
+    Q() + key + Q() + ":" + value
+
+fn jo1(p1: text) -> text:
+    LB() + p1 + RB()
+
+fn jo2(p1: text, p2: text) -> text:
+    LB() + p1 + "," + p2 + RB()
+
+fn jo3(p1: text, p2: text, p3: text) -> text:
+    LB() + p1 + "," + p2 + "," + p3 + RB()
+
+fn jo4(p1: text, p2: text, p3: text, p4: text) -> text:
+    LB() + p1 + "," + p2 + "," + p3 + "," + p4 + RB()
+
+# Manual JSON value scanner.
+#
+# NOTE: Avoid `match Some(i)` on `index_of()` results here; that pattern has
+# crashed native Cranelift binaries. Use `?? -1` instead.
+
+fn _is_ws_byte(b: i64) -> bool:
+    b == 32 or b == 10 or b == 13 or b == 9
+
+fn _find_json_value_start(json: text, key: text) -> i64:
+    val search = Q() + key + Q()
+    val search_blen = search.byte_len()
+    val blen = json.byte_len()
+    var offset = 0
+    while offset < blen:
+        val found = json.index_of(search, offset) ?? -1
+        if found < 0:
+            return -1
+        offset = found
+        var value_start = offset + search_blen
+        while value_start < blen and _is_ws_byte(json.byte_at(value_start)):
+            value_start = value_start + 1
+        if value_start < blen and json.byte_at(value_start) == 58:
+            value_start = value_start + 1
+            while value_start < blen and _is_ws_byte(json.byte_at(value_start)):
+                value_start = value_start + 1
+            return value_start
+        offset = offset + search_blen
+    return -1
+
+fn extract_field(json: text, key: text) -> text:
+    val start = _find_json_value_start(json: json, key: key)
+    val blen = json.byte_len()
+    if start < 0 or start >= blen:
+        return ""
+    val first = json.byte_at(start)
+    if first == 34:
+        var i = start + 1
+        var escaped = false
+        while i < blen:
+            val b = json.byte_at(i)
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                return json_unescape_string(_slice_text(json, start + 1, i))
+            i = i + 1
+        return ""
+    var end = start
+    while end < blen:
+        val b = json.byte_at(end)
+        if b == 44 or b == 125 or b == 93 or _is_ws_byte(b):
+            break
+        end = end + 1
+    return _slice_text(json, start, end)
+
+fn extract_field_raw(json: text, key: text) -> text:
+    val start = _find_json_value_start(json: json, key: key)
+    val blen = json.byte_len()
+    if start < 0 or start >= blen:
+        return "null"
+    val first = json.byte_at(start)
+    if first == 34:
+        var i2 = start + 1
+        var escaped = false
+        while i2 < blen:
+            val b = json.byte_at(i2)
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                return _slice_text(json, start, i2 + 1)
+            i2 = i2 + 1
+        return "null"
+    if first == 123 or first == 91:
+        var depth = 0
+        var i3 = start
+        var in_str = false
+        var esc = false
+        while i3 < blen:
+            val b = json.byte_at(i3)
+            if in_str:
+                if esc:
+                    esc = false
+                elif b == 92:
+                    esc = true
+                elif b == 34:
+                    in_str = false
+            else:
+                if b == 34:
+                    in_str = true
+                elif b == 123 or b == 91:
+                    depth = depth + 1
+                elif b == 125 or b == 93:
+                    depth = depth - 1
+                    if depth == 0:
+                        return _slice_text(json, start, i3 + 1)
+            i3 = i3 + 1
+        return "null"
+    var end = start
+    while end < blen:
+        val b = json.byte_at(end)
+        if b == 44 or b == 125 or b == 93 or _is_ws_byte(b):
+            break
+        end = end + 1
+    val raw = _slice_text(json, start, end)
+    if raw == "":
+        return "null"
+    return raw
+
+fn extract_id(json: text) -> text:
+    extract_field_raw(json: json, key: "id")
+
+fn extract_nested(json: text, key: text) -> text:
+    val params = extract_field_raw(json: json, key: "params")
+    if params == "null":
+        return ""
+    extract_field(json: params, key: key)
+
+fn make_json_result(id: text, result: text) -> text:
+    jo3(
+        p1: jp(key: "jsonrpc", value: js("2.0")),
+        p2: jp(key: "id", value: id),
+        p3: jp(key: "result", value: result)
+    )
+
+fn make_error(id: text, code: i64, message: text) -> text:
+    val err = jo2(p1: jp(key: "code", value: str(code)), p2: jp(key: "message", value: js(message)))
+    jo3(
+        p1: jp(key: "jsonrpc", value: js("2.0")),
+        p2: jp(key: "id", value: id),
+        p3: jp(key: "error", value: err)
+    )
+
+# --- MCP Tool Result helpers ---
+
+fn top_level_item_count(raw: text) -> i64:
+    val t = raw.trim()
+    if t == "":
+        return 0
+    if not t.starts_with("[") and not t.starts_with("{"):
+        return 1
+    var depth = 0
+    var in_string = false
+    var escaped = false
+    var count = 0
+    var saw_value = false
+    for ch in t:
+        if in_string:
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == Q():
+                in_string = false
+            continue
+        if ch == Q():
+            in_string = true
+            if depth == 1:
+                saw_value = true
+        elif ch == "[" or ch == "{":
+            depth = depth + 1
+            if depth == 2:
+                saw_value = true
+        elif ch == "]" or ch == "}":
+            if depth == 1 and saw_value:
+                count = count + 1
+                saw_value = false
+            depth = depth - 1
+        elif ch == "," and depth == 1:
+            count = count + 1
+            saw_value = false
+        elif depth == 1 and ch != " " and ch != "\n" and ch != "\r" and ch != "\t":
+            saw_value = true
+    if t.starts_with("[") or t.starts_with("{"):
+        if count < 0:
+            return 0
+    count
+
+fn make_tool_result(id: text, output: text) -> text:
+    make_tool_result_status(id, output, false)
+
+# Tool result with an explicit MCP `isError` flag. A failed tool call is still
+# a successful JSON-RPC response (the protocol reserves `error` for transport
+# faults), so the failure travels in `result.isError`, never as prose inside a
+# success payload.
+fn make_tool_result_status(id: text, output: text, is_error: bool) -> text:
+    val escaped = escape_json(output)
+    val quoted = Q() + escaped + Q()
+    val content = SB_L() + jo2(p1: jp(key: "type", value: js("text")), p2: jp(key: "text", value: quoted)) + SB_R()
+    val err_flag = if is_error: "true" else: "false"
+    val result = jo2(
+        p1: jp(key: "content", value: content),
+        p2: jp(key: "isError", value: err_flag)
+    )
+    make_json_result(id: id, result: result)
+
+fn make_tool_error(id: text, code: i64, msg: text) -> text:
+    val content = SB_L() + jo2(p1: jp(key: "type", value: js("text")), p2: jp(key: "text", value: js("ERROR " + str(code) + ": " + msg))) + SB_R()
+    val structured = jo2(p1: jp(key: "code", value: str(code)), p2: jp(key: "message", value: js(msg)))
+    val err_result = jo3(jp(key: "content", value: content), jp(key: "isError", value: "true"), jp(key: "structuredContent", value: structured))
+    make_json_result(id: id, result: err_result)
+
+# --- Public aliases (for cross-module import by specs and dependents) ---
+
+fn extract_json_string(json: text, key: text) -> text:
+    extract_field(json: json, key: key)
+
+fn extract_json_value(json: text, key: text) -> text:
+    extract_field_raw(json: json, key: key)
+
+fn make_error_response(id: text, code: i64, message: text) -> text:
+    make_error(id: id, code: code, message: message)
+
+fn log_level_to_int(level: text) -> i64:
+    if level == "debug": 0
+    elif level == "info": 1
+    elif level == "notice": 2
+    elif level == "warning": 3
+    elif level == "error": 4
+    elif level == "critical": 5
+    elif level == "alert": 6
+    elif level == "emergency": 7
+    else: -1
+
+export LB, RB, Q, jp, js, jo1, jo2, jo3, jo4, make_tool_result, make_tool_result_status, make_tool_error
+export escape_json_text
+export extract_json_string, extract_json_value, make_error_response, log_level_to_int
+export first_n_chars, strip_ansi, shell_cmd, mcp_run_argv, mcp_cleanup_dap_sessions, mcp_parse_int_or
+
+fn mcp_cleanup_dap_sessions():
+    use app.mcp.dap_bridge.{dap_cleanup_all_sessions}
+    dap_cleanup_all_sessions()
+
+# --- Shell helper ---
+# Uses process_run_bounded (returns tuple). Note: val (a,b) = expr is broken
+# in interpreter, so we use var + assignment destructuring instead.
+
+fn _mcp_detect_shell() -> text:
+    # On Windows, /bin/sh doesn't resolve for native PE binaries.
+    # Use "sh" (found on PATH via Git Bash/MSYS2) or fall back to "cmd".
+    val os_env = env_get("OS") ?? ""
+    if os_env.contains("Windows"):
+        # Check for sh on PATH (Git Bash / MSYS2)
+        var sh_out = ""
+        var sh_err = ""
+        var sh_rc: i64 = 0
+        (sh_out, sh_err, sh_rc) = process_run_bounded("sh", ["-c", "echo ok"], 5000, 4096)
+        if sh_rc == 0 and sh_out.trim() == "ok":
+            return "sh"
+        return "cmd"
+    "/bin/sh"
+
+fn _get_shell() -> text:
+    _mcp_detect_shell()
+
+# Remove ANSI CSI sequences (ESC '[' params final-byte) and bare ESC bytes.
+# No subprocess: the old version spawned `printf '\033'` on every tool call
+# and then only deleted the ESC byte, leaving `[33m` fragments in the text.
+fn strip_ansi(s: text) -> text:
+    val esc = "\u001B"
+    if not s.contains(esc):
+        return s
+    val blen = s.byte_len()
+    var parts: [text] = []
+    var in_csi = false
+    var after_esc = false
+    var run_start = 0
+    var i = 0
+    while i < blen:
+        val b = s.byte_at(i)
+        if b == 27:
+            if not in_csi and not after_esc and i > run_start:
+                parts.push(s.substring(run_start, i))
+            in_csi = false
+            after_esc = true
+            run_start = i + 1
+        elif in_csi:
+            # CSI ends at the first byte in 0x40..0x7E ('@'..'~')
+            if b >= 64 and b <= 126:
+                in_csi = false
+            run_start = i + 1
+        elif after_esc:
+            after_esc = false
+            if b == 91:
+                in_csi = true
+                run_start = i + 1
+            elif b >= 32 and b <= 126:
+                run_start = i + 1
+            else:
+                # Preserve C0 bytes and multi-byte UTF-8 lead bytes intact
+                run_start = i
+        i = i + 1
+    if not in_csi and not after_esc and run_start < blen:
+        parts.push(s.substring(run_start, blen))
+    parts.join("")
+
+fn _strip_timeout_prefix(command: text) -> text:
+    """Strip Unix 'timeout N' prefix for cmd.exe compatibility.
+    Git Bash has coreutils timeout, so only strip for cmd."""
+    if not command.starts_with("timeout "):
+        return command
+    # Skip "timeout " then skip the number and trailing space
+    var i = 8
+    var found_digit = false
+    for ch in command[8:]:
+        if ch >= "0" and ch <= "9":
+            i = i + 1
+            found_digit = true
+        elif ch == " " and found_digit:
+            i = i + 1
+            return command[i:]
+        else:
+            return command
+    command
+
+fn shell_cmd(command: text) -> (text, i64):
+    var stdout = ""
+    var stderr = ""
+    var code: i64 = 0
+    val shell = _get_shell()
+    if shell == "cmd":
+        # Strip Unix timeout prefix — cmd.exe doesn't have coreutils timeout
+        val cmd = _strip_timeout_prefix(command)
+        (stdout, stderr, code) = process_run_bounded(
+            "cmd", ["/C", cmd], _MCP_SHELL_DEFAULT_TIMEOUT_MS, _MCP_SHELL_MAX_OUTPUT_BYTES)
+    elif shell == "sh":
+        # Windows Git Bash: < /dev/null breaks piped commands, so omit it
+        (stdout, stderr, code) = process_run_bounded(
+            shell, ["-c", "export NO_COLOR=1 TERM=dumb; " + command],
+            _MCP_SHELL_DEFAULT_TIMEOUT_MS, _MCP_SHELL_MAX_OUTPUT_BYTES)
+    else:
+        (stdout, stderr, code) = process_run_bounded(
+            shell, ["-c", "export NO_COLOR=1 TERM=dumb; " + command + " < /dev/null"],
+            _MCP_SHELL_DEFAULT_TIMEOUT_MS, _MCP_SHELL_MAX_OUTPUT_BYTES)
+    if stdout != "":
+        stdout = strip_ansi(stdout)
+    (stdout, _mcp_normalize_process_exit(code, stderr))
+
+# Execute literal argv with bounded time and captured output. Public MCP fields
+# must never be reconstructed into a shell command.
+fn mcp_run_argv(
+    binary: text, args: [text], timeout_ms: i64, max_output_bytes: i64
+) -> (text, i64):
+    val (stdout, stderr, code) = process_run_bounded(
+        binary, args, timeout_ms, max_output_bytes)
+    var output = stdout + stderr
+    if output != "":
+        output = strip_ansi(output)
+    (output, _mcp_normalize_process_exit(code, stderr))
+
+# A client-supplied value placed into a child argv must not be read as an
+# option (leading '-') or truncated at a NUL byte.
+# @allow(primitive_api)
+# reason: public MCP argv safety predicate used by VCS tool handlers
+pub fn mcp_is_safe_operand(value: text) -> bool:
+    if value.contains("\u{0}"):
+        return false
+    val t = value.trim()
+    if t.starts_with("-"):
+        return false
+    true
+
+fn _mcp_normalize_process_exit(code: i64, stderr: text) -> i64:
+    if code == -1:
+        if stderr.ends_with("\nTIMEOUT\n"):
+            return 124
+        if stderr.ends_with("Process timed out"):
+            return 124
+        if stderr.ends_with("ms]") and stderr.contains(
+            "[TIMEOUT: Process killed after "):
+            return 124
+    code
+
+fn text_byte_len(s: text) -> i64:
+    s.byte_len()
+
+# @allow(primitive_api)
+# reason: shared integer flag/header parser across lazy MCP handlers (avoids stdlib import)
+pub fn mcp_parse_int_or(s: text, default_val: i64) -> i64:
+    val t = s.trim()
+    if t == "" or t == "-":
+        return default_val
+    var i = 0
+    for ch in t:
+        if ch >= "0" and ch <= "9":
+            i = i + 1
+            continue
+        if i == 0 and ch == "-":
+            i = i + 1
+            continue
+        return default_val
+    int(t)

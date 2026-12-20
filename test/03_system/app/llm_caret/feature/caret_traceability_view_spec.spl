@@ -1,0 +1,131 @@
+# @req REQ-CARET-TRC-V2-001 REQ-CARET-TRC-V2-002 REQ-TRC-V2-003
+# @cover src/app/editor/trace_view_host.spl
+# @cover src/app/llm_caret/workbench/tui_trace_view.spl
+# @cover src/app/llm_caret/workbench/gui_trace_view.spl
+# @cover src/app/slop/trace_bridge_v1.spl
+"""
+# Caret Traceability View End-to-End Journeys
+
+Verifies shared selection, upstream/downstream navigation, per-backend public-surface
+denominators, MDSOC overlays with canonical module deduplication, FSM state/pair
+coverage, late-attempt isolation, and BugDB regression recurrence across Caret TUI,
+GUI, Slop, and IDE host.
+
+**Requirements:** doc/04_architecture/caret_suite_traceability_proposal_2026-12-05.md
+**Plan:** doc/03_plan/sys_test/caret_traceability_enforce_and_view.md
+**Design:** doc/05_design/app/llm_caret/caret_traceability_view_v2.md
+**Research:** doc/04_architecture/caret_suite_traceability_proposal_2026-12-05.md
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.traceability.model.*
+use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+use std.common.traceability.selection_v1.{
+    TraceRevisionPinModeV1, trace_selection_new_v1, trace_selection_push_frame_v1,
+    trace_selection_pop_frame_v1, trace_selection_switch_agent_v1
+}
+use std.common.traceability.coverage_v1.{
+    TraceCoverageStatusV1, trace_coverage_status_v1, trace_fsm_coverage_v1, trace_public_surface_coverage_v1
+}
+use std.common.traceability.model_v2.{TraceCaptureCompletenessV2}
+use std.common.traceability.case_events.{TraceCaptureCompletenessV1}
+use std.common.diagnostics.comment_finding_history_v1.{FindingDispositionV1}
+use app.traceability.query_scenario_matrix_v1.{
+    ScenarioMatrixProjectionV1, FeatureLayerCellV1, MatrixModuleEntryV1, CellHitStatusV1
+}
+use app.slop.defect_lifecycle_v1.{DefectLifecycleLedgerV1, DefectClassV1}
+use app.slop.trace_bridge_v1.{
+    slop_trace_dedup_executed_modules_v1, slop_trace_filter_attempts_for_selection_v1,
+    slop_defect_entries_to_trace_summaries_v1
+}
+use app.editor.trace_view_host.{view_host_input_for_selection_v2, view_host_render_evidence_lines_v2}
+use app.llm_caret.workbench.tui_layout.{CompactView, WorkbenchLeftTab, WorkbenchRightTab, compute_layout}
+use app.llm_caret.workbench.tui_trace_view.{TuiTraceInputV2, render_tui_trace_workbench_v2}
+use app.llm_caret.workbench.gui_trace_view.{render_gui_trace_sidebar_v2, render_gui_evidence_panel_v2}
+
+fn _view_graph(snap: text) -> TraceGraph:
+    TraceGraph(
+        subject: SnapshotSubject(repository_id: "simple", snapshot_id: snap, kind: "worktree", revision_id: snap, tree_id: "t1", object_format: "sha256"),
+        input_manifest_id: "m1",
+        nodes: [
+            TraceNode(id: "D1", kind: TraceNodeKind.Requirement, title: "Draft reset"),
+            TraceNode(id: "R1", kind: TraceNodeKind.Research, title: "Pending cmd risk"),
+            TraceNode(id: "REQ-QUEUE-0042", kind: TraceNodeKind.Requirement, title: "Reset idle")
+        ],
+        test_definitions: [], claims: [], edges: [], edge_origins: [],
+        origins: [], locators: [], diagnostics: [], generation_id: "g-019", complete: TraceCompletenessV1.Complete
+    )
+
+describe "Caret Traceability View system journeys":
+    it "navigates REQ -> Draft/Research and preserves selection stack across TUI & GUI (J05, J08)":
+        step("select requirement in caret and trace back to draft and research")
+        var sel = trace_selection_new_v1("simple", "rev:f289", "g-019", "REQ-QUEUE-0042", TraceNodeKind.Requirement, "agt-1")
+        sel = trace_selection_push_frame_v1(sel, "D1", TraceNodeKind.Research, None, None)
+        expect(sel.entity_id).to_equal("D1")
+        sel = trace_selection_pop_frame_v1(sel)
+        expect(sel.entity_id).to_equal("REQ-QUEUE-0042")
+
+        val linux_cov = trace_public_surface_coverage_v1("linux", ["submit", "reset", "err_drain"], ["submit", "reset"], "rev:f289", TraceCaptureCompletenessV2.Complete)
+        val freebsd_cov = trace_public_surface_coverage_v1("freebsd", ["submit", "reset"], ["submit", "reset"], "rev:f289", TraceCaptureCompletenessV2.Complete)
+        expect(linux_cov.eligible_denominator).to_equal(3)
+        expect(freebsd_cov.eligible_denominator).to_equal(2)
+        expect(trace_coverage_status_v1(linux_cov)).to_equal(TraceCoverageStatusV1.Gap)
+        expect(trace_coverage_status_v1(freebsd_cov)).to_equal(TraceCoverageStatusV1.Met)
+
+        val fsm = trace_fsm_coverage_v1(2, 4, 3, 1, 4, "rev:f289", TraceCaptureCompletenessV2.Complete, "")
+        val bundle = view_host_input_for_selection_v2(
+            sel, _view_graph("rev:f289"), [], [linux_cov, fsm.values_record, fsm.states_record, fsm.pairs_record],
+            [], [], [], "", TracePageCompletenessV1.Complete, "", "."
+        )
+        val tui = render_tui_trace_workbench_v2(
+            compute_layout(120, 24, CompactView.Trace, 1),
+            TuiTraceInputV2(left_tab: WorkbenchLeftTab.Trace, right_tab: WorkbenchRightTab.Evidence, bundle: bundle, tree_rows: ["D1", "R1", "REQ-QUEUE-0042"], selected_row_idx: 2)
+        ).join("\n")
+        val gui = render_gui_evidence_panel_v2(bundle)
+        expect(tui).to_contain("4/12")
+        expect(gui).to_contain("4/12")
+        expect(gui).to_contain("2/3")
+
+    it "displays MDSOC overlays, capture completeness, canonical dedup, late-run isolation, and BugDB recurrence (J06, J07, J10, J11)":
+        step("inspect mdsoc matrix overlays and capture completeness in caret")
+        var sel = trace_selection_new_v1("simple", "rev:f289", "g-019", "S2", TraceNodeKind.TestCase, "agt-1")
+        sel.pin_mode = TraceRevisionPinModeV1.PinnedSnapshot
+        sel = trace_selection_switch_agent_v1(sel, "agt-2", "rev:stale")
+        expect(sel.snapshot_id).to_equal("rev:f289")
+
+        val shared = MatrixModuleEntryV1(canonical_id: "mod:ring_v1", title: "ring", declared: true, changed: true, executed: true, arch_violation: false, failed_check: false, source_locator: "ring.spl")
+        val mat_cur = ScenarioMatrixProjectionV1(
+            scenario_id: "S2", attempt_id: "att-41", revision_id: "rev:f289",
+            backend: "interp", target: "linux", capture_completeness: TraceCaptureCompletenessV1.NotCollected,
+            test_outcome: "pass", formal_status: "passed",
+            features: ["queue_ctrl", "cmd_sched"], layers: ["00.common"],
+            cells: [
+                FeatureLayerCellV1(feature_id: "queue_ctrl", layer_id: "00.common", hit_status: CellHitStatusV1.NotCollected, modules: [shared]),
+                FeatureLayerCellV1(feature_id: "cmd_sched", layer_id: "00.common", hit_status: CellHitStatusV1.NotCollected, modules: [shared])
+            ],
+            unique_executed_ids: ["mod:ring_v1"], transitions: [], page_complete: false, diagnostics: []
+        )
+        val mat_old = ScenarioMatrixProjectionV1(..mat_cur, attempt_id: "att-09", revision_id: "rev:old")
+        val kept = slop_trace_filter_attempts_for_selection_v1(sel, [mat_old, mat_cur], "agt-2")
+        expect(kept.len()).to_equal(1)
+        expect(slop_trace_dedup_executed_modules_v1(kept).len()).to_equal(1)
+
+        var ledger = DefectLifecycleLedgerV1.new()
+        ledger = ledger.record_finding("BUG-Q1", "R-INV", DefectClassV1.FormalGap, "mod:ring_v1", "queue-ctrl", "ctrl.spl:72", "uncovered reset", [])
+        ledger = ledger.resolve_with_disposition("BUG-Q1", FindingDispositionV1.BehaviorCorrection, "sha256:fix1", "att-20", "pass", "S2", true, true)
+        ledger = ledger.record_finding("BUG-Q1", "R-INV", DefectClassV1.FormalGap, "mod:ring_v1", "queue-ctrl", "ctrl.spl:72", "reopened regression", [])
+
+        val bundle = view_host_input_for_selection_v2(
+            sel, _view_graph("rev:f289"), [], [], kept,
+            slop_defect_entries_to_trace_summaries_v1(ledger.entries), [],
+            "", TracePageCompletenessV1.Partial, "offset:50", "."
+        )
+        val host_out = view_host_render_evidence_lines_v2(bundle).join("\n")
+        val sidebar = render_gui_trace_sidebar_v2(bundle, ["S2"])
+        val panel = render_gui_evidence_panel_v2(bundle)
+        expect(host_out).to_contain("PARTIAL_PAGE cursor=offset:50")
+        expect(host_out).to_contain("defects_reopened: 1 (recurrences=1)")
+        expect(sidebar).to_contain("Partial (offset:50)")
+        expect(panel).to_contain("not_collected")
+        expect(panel).to_contain("data-unique-modules='1'")

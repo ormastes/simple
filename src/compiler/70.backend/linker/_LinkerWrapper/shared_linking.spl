@@ -1,0 +1,1037 @@
+# Shared-library linking — link_to_shared and unix/windows/msvc/mingw backends.
+use compiler.backend.linker.linker_wrapper.*
+# Linker Wrapper - Unified Linking API
+#
+# This module provides a single entry point for all linking operations,
+# replacing the hardcoded `cc` calls in driver.spl with platform-aware
+# linker selection and adding self-contained executable SMF support.
+#
+# Three linking modes:
+#   link_to_native()         - Platform-detected native binary (mold/lld/ld)
+#   link_to_smf()            - SMF module file
+#   link_to_self_contained() - Runtime + SMF data in one executable
+#
+# Self-contained binary format (trailer-based):
+#   [Runtime Binary] [SMF Data] [32-byte Trailer]
+#   Trailer: "SMFE"(4) + smf_offset(8) + smf_size(8) + checksum(8) + version(4)
+#
+# Interpreter-safe: no generics (<>) used.
+#
+# Split into modules:
+#   linker_wrapper_helpers.spl — SMF linking, self-contained linking, binary helpers
+
+use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_rename, file_size_raw, file_read_bytes, file_write, env_get, host_os, host_arch, getpid, dir_create_all, dir_remove_all, process_run, process_run_bounded, cwd, time_now_unix_micros}
+use compiler.common.build_mode_resolver.{BuildModeCapabilityV1}
+use std.log.{debug, info}
+use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command}
+use compiler.backend.linker.link_recipe_cache.{
+    LINKER_KIND_NATIVE_V1, link_resolve_strategy_v1, link_replay_manifest_write_if_requested_v1
+}
+use compiler.backend.linker.msvc_response_file.{msvc_response_body}
+use std.string_builder.{StringBuilder}
+use compiler.backend.linker.managed_native_args_v1.{managed_native_extra_args_error_v1, managed_native_input_args_error_v1}
+use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
+use compiler.backend.runtime_compiler.{find_c_compiler, find_c_compiler_for_target, hosted_c_compiler_plan, hosted_cross_c_target_args, hosted_mingw_clang_target}
+
+use compiler.backend.linker.lld_sffi.{LldResult, lld_elf_link}
+use compiler.backend.linker.mold.{MoldBackend, MoldConfig, find_linker_path, linker_type_for_path, LinkerType, execute_linker, create_temp_dir, cleanup_temp_dir, linker_file_size}
+use compiler.backend.linker.object_provider.{ObjectProvider, ObjectProviderConfig}
+use compiler.backend.linker.object_code_unit.{ObjectCodeUnit}
+use compiler.backend.linker.object_emitter.{assemble_code_units}
+use compiler.backend.linker.smf_getter.{SmfGetter}
+use compiler.backend.linker.smf_enums.{Platform, Arch}
+use compiler.backend.linker.obj_taker.{ObjTaker, ObjTakeResult, objtaker_with_defaults, objtaker_take_object}
+
+# Re-export CRT discovery (extracted to crt_discovery.spl)
+use compiler.backend.linker.crt_discovery.*
+
+# Import helpers (SMF linking, self-contained, binary utils)
+use compiler.backend.linker.linker_wrapper_helpers.{SelfContainedConfig}
+use compiler.backend.linker.msvc.{MsvcConfig, MsvcLinker, find_visual_studio, find_link_exe, find_msvc_crt_paths, find_msvc_crt_paths_for_arch, msvc_lib_arch_dir, msvc_strip_unix_rpath_args, msvc_opt_noref_flags}
+use compiler.backend.linker.linker_wrapper_helpers.{SMFE_MAGIC, SMFE_TRAILER_SIZE, SMFE_VERSION}
+use compiler.backend.linker.linker_wrapper_helpers.{link_to_smf, link_to_self_contained}
+use compiler.backend.linker.linker_wrapper_helpers.{detect_self_contained, find_runtime_binary, find_runtime_lib_dir}
+use compiler.backend.linker.linker_wrapper_helpers.{build_trailer, fnv1a_hash_i64}
+use compiler.backend.linker.linker_wrapper_helpers.{write_bytes_to_file, write_elf_bytes_to_file}
+
+# ============================================================================
+# Configuration Structs
+# ============================================================================
+
+pub fn mingw_driver_path(path: text) -> text:
+    """Render a filesystem path for clang's MinGW driver and GNU ld.
+
+    Win32 file APIs accept the verbatim ``\\\\?\\C:\\...`` spelling returned by
+    ``rt_path_absolute``.  GNU ld does not: clang forwards it after treating the
+    question mark/drive prefix as a driver path, collapsing it to a root-relative
+    ``\\name.o``.  Forward slashes plus removal of the verbatim prefix preserve
+    drive and UNC identities across the clang -> ld boundary."""
+    val normalized = path.replace("\\", "/")
+    if not normalized.starts_with("//?/"):
+        return normalized
+    val rest = normalized.substring(4)
+    if rest.starts_with("UNC/"):
+        return "/" + rest.substring(3)
+    if rest.byte_len() >= 3 and rest.char_code_at(1) == 58 and rest.char_code_at(2) == 47:
+        return rest
+    normalized
+
+fn mingw_driver_input_arg(arg: text) -> text:
+    if arg.starts_with("-"):
+        return arg
+    mingw_driver_path(arg)
+
+fn _mingw_run_response_v1(cc: text, args: [text], output: text) -> (text, text, i64):
+    # Clang expands the same Windows argv encoding used by the COFF tokenizer.
+    # Keep the response file on success and failure for exact link diagnosis.
+    val response_path = output + ".link.rsp"
+    for arg in args:
+        if arg.contains("\0"):
+            return ("", "GNU link argument contains NUL", -1)
+    if not file_write(response_path, msvc_response_body(args)):
+        return ("", "cannot write GNU linker response file: {response_path}", -1)
+    process_run(cc, ["--rsp-quoting=windows", "@" + mingw_driver_path(response_path)])
+
+fn _mingw_is_versioned_clang_name(name: text) -> bool:
+    val lower = name.to_lower()
+    if not lower.starts_with("clang-"):
+        return false
+    val stem = if lower.ends_with(".exe"): lower[0:lower.len() - 4] else: lower
+    if stem.len() <= 6:
+        return false
+    val suffix = stem[6:]
+    for ch in suffix:
+        if not "0123456789".contains(ch):
+            return false
+    true
+
+fn _mingw_driver_is_clang(cc: text) -> bool:
+    val norm = cc.replace("\\", "/").to_lower()
+    val sep = norm.rfind("/")
+    val base = if sep >= 0: norm.substring(sep + 1) else: norm
+    base == "clang" or base == "clang.exe" or
+        base.ends_with("-clang") or base.ends_with("-clang.exe") or
+        _mingw_is_versioned_clang_name(base)
+
+pub fn mingw_link_driver_select(env_cc: text, discovered_cc: text) -> text:
+    """Pick the clang driver for a Windows GNU link. Pure.
+
+    `CC` wins when it names a clang path. When `CC` is unset, the link uses the
+    SAME verified clang that compiled the runtime and entry objects
+    (find_c_compiler), so an ordinary `native-build` outside the bootstrap
+    scripts -- which export CC -- links with the toolchain it compiled with.
+    A non-clang `CC` is never replaced. Returns "" when nothing qualifies."""
+    if env_cc != "":
+        return if _mingw_driver_is_clang(env_cc): env_cc else: ""
+    if _mingw_driver_is_clang(discovered_cc):
+        return discovered_cc
+    ""
+
+pub fn mingw_link_driver_error(env_cc: text, discovered_cc: text) -> text:
+    "Windows GNU linking requires a clang driver path: CC='{env_cc}', " +
+        "discovered C compiler='{discovered_cc}' (set CC to llvm-mingw clang.exe " +
+        "or put llvm-mingw's bin directory on PATH)"
+
+pub fn mingw_default_windows_libs_v1() -> [text]:
+    """Default Win32 system libraries for Windows GNU (MinGW) links.
+
+    Matches MSVC default library coverage (`msvc.spl` / `native_linking.spl`)
+    plus `gdi32` (required by `hosted_win32.c` for `CreateDIBSection`,
+    `BitBlt`, `DeleteObject`) without optional third-party SDKs (SDL2 is
+    runtime-loaded via `runtime_sdl2.c`)."""
+    ["kernel32", "user32", "gdi32", "ws2_32", "winhttp", "mswsock", "bcrypt", "advapi32", "userenv", "ntdll", "shell32", "psapi", "ole32", "synchronization", "d3d11", "dxgi"]
+
+pub fn mingw_strip_unix_rpath_args(extra_flags: [text]) -> [text]:
+    """Drop Unix rpath options before they reach a Windows GNU (MinGW) clang/lld argv.
+
+    Mirrors `msvc_strip_unix_rpath_args` (`msvc.spl`): `-rpath` is an ELF/Mach-O
+    runtime-search-path mechanism rejected by PE/COFF lld. Drops bare
+    `"-rpath"` plus its following argument and `"-Wl,-rpath,..."` tokens."""
+    var result: [text] = []
+    var index = 0
+    while index < extra_flags.len():
+        val flag = extra_flags[index]
+        if flag == "-rpath":
+            index = index + 1
+            if index < extra_flags.len():
+                index = index + 1
+        elif flag.starts_with("-Wl,-rpath,"):
+            index = index + 1
+        else:
+            result.push(flag)
+            index = index + 1
+    result
+
+fn _link_native_mingw(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    """Link using the bootstrap-owned Windows GNU Clang driver.
+
+    Invoked as a direct argv process, NOT through shell(): shell() hardcodes
+    "/bin/sh -c", which can never spawn on native Windows (CreateProcess has
+    no /bin/sh), so every link died with exit -1 and no output. Direct argv
+    also removes shell-quoting hazards in object paths."""
+    val argument_error = native_windows_strict_extra_args_error(config.extra_flags, config.allow_duplicate_definitions)
+    if argument_error != "": return Err(argument_error)
+    var cc: text = ""
+    if native_tool_strict_requested_v1():
+        cc = native_tool_strict_resolve_v1("cc")?
+        if not _mingw_driver_is_clang(cc):
+            return Err("Windows GNU linking requires bootstrap-owned clang through CC")
+    else:
+        val env_cc = env_get("CC") ?? ""
+        val discovered_cc = if env_cc == "": find_c_compiler() else: ""
+        cc = mingw_link_driver_select(env_cc, discovered_cc)
+        if cc == "":
+            return Err(mingw_link_driver_error(env_cc, discovered_cc))
+    var args: [text] = []
+    if native_tool_strict_requested_v1():
+        args.push("-fuse-ld=" + native_tool_strict_resolve_v1("linker")?)
+        val argument_error = managed_native_extra_args_error_v1(config.extra_flags)
+        if argument_error != "": return Err(argument_error)
+        val path_argument_error = managed_native_input_args_error_v1(object_files + [output] + config.library_paths + config.libraries)
+        if path_argument_error != "": return Err(path_argument_error)
+    args = args.push("--target=" + hosted_mingw_clang_target(config.target_triple))
+    # Keep relinks of immutable inputs reproducible. Caller flags follow this default.
+    args = args.push("-Wl,--no-insert-timestamp")
+    for flag in native_retained_symbol_cc_args_for_target(config.retained_symbols, "windows-mingw", config.target_triple):
+        args = args.push(flag)
+    for obj in object_files:
+        args = args.push(mingw_driver_path(obj))
+
+    # Library paths
+    for lp in config.library_paths:
+        args = args.push("-L" + mingw_driver_path(lp))
+
+    # Auto-detect runtime library
+    var runtime_dir = config.runtime_path
+    var support_inputs = object_files
+    if runtime_dir == "":
+        runtime_dir = find_runtime_lib_dir()
+    if runtime_dir != "" and runtime_dir != "none":
+        val runtime_archives = native_runtime_archive_inputs(runtime_dir, config.runtime_bundle)
+        for arg in native_runtime_archive_link_args(
+                runtime_dir, config.runtime_bundle, runtime_archives, true, true, false):
+            args = args.push(mingw_driver_input_arg(arg))
+            support_inputs.push(arg)
+
+    # Windows system libraries (MinGW names)
+    # SDL is runtime-loaded through runtime_sdl2.c; requiring its import library
+    # makes every otherwise self-contained compiler link depend on an optional SDK.
+    for lib in mingw_default_windows_libs_v1():
+        args = args.push("-l{lib}")
+    for flag in native_mingw_clang_link_args(support_inputs):
+        args = args.push(flag)
+
+    # Libraries from config
+    for lib in config.libraries:
+        if lib.contains("/") or lib.contains("\\") or lib.lower().ends_with(".a") or lib.lower().ends_with(".lib"):
+            args = args.push(mingw_driver_path(lib))
+        else:
+            args = args.push("-l{lib}")
+
+    # Dead code elimination is always safe unless the caller opted out;
+    # ICF stays off on debug builds to preserve distinct function addresses;
+    # symbol stripping follows the public native-build --strip contract.
+    val mingw_no_gc = config.extra_flags.contains("-Wl,--no-gc-sections") or config.extra_flags.contains("--no-gc-sections")
+    if not mingw_no_gc:
+        args = args.push("-Wl,--gc-sections")
+        if not config.debug:
+            args = args.push("-Wl,--icf=safe")
+    for flag in native_mingw_stack_reserve_args(config.extra_flags):
+        args = args.push(flag)
+    if config.strip_output:
+        args = args.push("-Wl,-s")
+
+    # Duplicate forgiveness is an explicit caller policy, including on GNU
+    # Windows. Strict hosted links must diagnose conflicting definitions.
+    if config.allow_duplicate_definitions:
+        args = args.push("-Wl,--allow-multiple-definition")
+
+    # Extra flags (drop ELF/Mach-O -rpath options before MinGW/COFF lld)
+    for flag in mingw_strip_unix_rpath_args(config.extra_flags):
+        args = args.push(flag)
+
+    args = args.push("-o")
+    args = args.push(mingw_driver_path(output))
+
+    val mingw_strategy = link_resolve_strategy_v1(
+        config.link_strategy, env_get("SIMPLE_LINK_STRATEGY") ?? "", object_files.len())
+    val cmd_text = record_link_command(output, cc, args, config.verbose)
+
+    val link_t0_us = time_now_unix_micros()
+    val (link_out, link_err, link_code) = _mingw_run_response_v1(cc, args, output)
+    val link_elapsed_us = time_now_unix_micros() - link_t0_us
+    if link_code == 0:
+        val _manifest = link_replay_manifest_write_if_requested_v1(
+            env_get("SIMPLE_LINK_REPLAY_MANIFEST_OUT") ?? "", LINKER_KIND_NATIVE_V1, cc,
+            config.target_triple, config.linker_abi, mingw_strategy, output,
+            if link_elapsed_us >= 0: link_elapsed_us else: 0, object_files, config.libraries, args)
+        Ok(output)
+    else:
+        # Always name the exit code and command on failure: a silent nonzero
+        # exit (crashed/unspawnable linker) with a bare "Unknown linking
+        # error" hides everything a fixer needs.
+        var err_msg = "{link_err}{link_out}"
+        if err_msg.trim() == "":
+            err_msg = "(no linker output; exit code {link_code})"
+        Err("Windows GNU Clang linking failed: {err_msg}\ncommand: {cmd_text}")
+
+# ============================================================================
+# Shared Library Linking
+# ============================================================================
+
+pub fn link_to_shared(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    """Link object files into a shared library (.so/.dylib/.dll).
+
+    Uses platform-appropriate flags keyed on the effective link target OS:
+    - Linux / FreeBSD: -shared -fPIC -> .so
+    - macOS: -dynamiclib -> .dylib
+    - Windows MSVC: /DLL -> .dll + .lib
+    - Windows MinGW: -shared -> .dll
+    """
+    print "[LINKER] link_to_shared: {object_files.len()} files, output={output}"
+    if object_files.len() == 0:
+        return Err("No object files to link into shared library")
+
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if config.target_triple != "": config.target_triple else: env_target
+    val effective_os = native_effective_link_os(host_os(), target, config.linker_abi)
+
+    # Shared/DLL links obey the same named runtime authority as executables.
+    # Validate before platform dispatch so MSVC, MinGW, and Unix cannot silently
+    # omit or replace an explicit provider bundle.
+    val msvc_runtime = effective_os == "windows-msvc" or
+        (effective_os == "windows" and windows_link_flavor_for_config(config) == "msvc")
+    val provider_error = native_runtime_provider_selection_error_for_config_platform(
+        config, msvc_runtime)
+    if provider_error != "":
+        return Err(provider_error)
+
+    if effective_os == "windows-mingw":
+        return _link_shared_mingw(object_files, output, config)
+    if effective_os == "windows-msvc" or effective_os == "windows":
+        return _link_shared_windows(object_files, output, config)
+
+    # Unix-like: Linux, macOS, FreeBSD (native or cross)
+    _link_shared_unix(object_files, output, config)
+
+pub fn shared_unix_link_args(object_files: [text], output: text, config: NativeLinkConfig, os: text, brew_prefix: text) -> [text]:
+    """Assemble compiler-driver arguments for a Unix-like shared library."""
+    var args: [text] = []
+
+    # Position-independent code (required for shared libs)
+    args = args.push("-fPIC")
+
+    # Shared library flag
+    if os == "macos" or os == "darwin":
+        args = args.push("-dynamiclib")
+    else:
+        args = args.push("-shared")
+
+    # Define SPL_SHARED_LIBRARY macro
+    args = args.push("-DSPL_SHARED_LIBRARY")
+
+    # Retained/exported roots from static archives or dynamic symbol table
+    for flag in native_retained_symbol_cc_args_for_target(config.retained_symbols, os, config.target_triple):
+        args = args.push(flag)
+
+    # Object files
+    for obj in object_files:
+        args = args.push(obj)
+
+    # Library paths from config
+    for lp in config.library_paths:
+        args = args.push("-L" + lp)
+
+    # Auto-detect runtime library
+    var runtime_dir = config.runtime_path
+    var support_inputs = object_files
+    if runtime_dir == "":
+        runtime_dir = find_runtime_lib_dir()
+    if runtime_dir != "" and runtime_dir != "none":
+        val runtime_archives = native_runtime_archive_inputs(
+            runtime_dir, config.runtime_bundle)
+        for arg in native_runtime_archive_link_args(
+                runtime_dir, config.runtime_bundle, runtime_archives, true, true, true):
+            args = args.push(arg)
+            support_inputs.push(arg)
+
+    # Standard libraries
+    # Target-keyed: macOS has no libc/libm/libpthread to link against — libSystem
+    # is all three. See native_all_support.spl and
+    # doc/08_tracking/bug/stage2_sanity_darwin_link_passes_lc_2026-09-13.md.
+    for lib in native_link_shared_std_libs(os):
+        args = args.push(lib)
+    for flag in native_all_gnu_support_args(support_inputs, os, brew_prefix):
+        args = args.push(flag)
+
+    # Libraries from config
+    for lib in config.libraries:
+        args = args.push("-l" + lib)
+
+    # NOTE: No -dead_strip / --gc-sections for shared libraries.
+    # Exported ABI symbols may not be referenced internally but must survive
+    # for consumers. Dead-stripping would remove them.
+    if config.strip_output:
+        if os == "macos" or os == "darwin":
+            args = args.push("-Wl,-S,-x")
+        else:
+            args = args.push("-Wl,-s")
+
+    # Extra flags
+    for flag in config.extra_flags:
+        args = args.push(flag)
+
+    args = args.push("-o")
+    args = args.push(output)
+    args
+
+fn _shared_has_fuse_ld(flags: [text]) -> bool:
+    for flag in flags:
+        if flag.starts_with("-fuse-ld="):
+            return true
+    false
+
+fn _link_shared_unix(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    """Link a shared library on Unix-like systems using the target's C compiler driver."""
+    val host = host_os()
+    val arch = host_arch()
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if config.target_triple != "": config.target_triple else: env_target
+    val link_os = native_effective_link_os(host, target, config.linker_abi)
+    val brew_prefix = if link_os == "macos" or link_os == "darwin":
+        macos_homebrew_prefix(env_get("HOMEBREW_PREFIX") ?? "", arch)
+    else:
+        ""
+    val compiler_plan = hosted_c_compiler_plan(target, host, arch)
+    if not compiler_plan.supported:
+        return Err("Shared library target '" + target + "' is unsupported on '" + arch + "-" + host + "'")
+
+    var cc = ""
+    if native_tool_strict_requested_v1():
+        cc = native_tool_strict_resolve_v1("cc")?
+    else:
+        cc = env_get("SIMPLE_CC") ?? ""
+        if cc == "" and compiler_plan.requires_cross:
+            cc = env_get("CC") ?? ""
+        if cc == "":
+            cc = find_c_compiler_for_target(target)
+        if cc == "":
+            return Err("Shared library linking requires a clang C driver (no compiler found for target '" + target + "')")
+
+    var args: [text] = []
+    for target_arg in hosted_cross_c_target_args(target, host, arch):
+        args = args.push(target_arg)
+    if link_os != "macos" and link_os != "darwin" and cc.lower().contains("clang") and not _shared_has_fuse_ld(config.extra_flags):
+        args = args.push("-fuse-ld=lld")
+    for a in shared_unix_link_args(object_files, output, config, link_os, brew_prefix):
+        args = args.push(a)
+
+    val cmd_text = record_link_command(output, cc, args, config.verbose)
+    if config.verbose:
+        print "[linker-wrapper] shared library command: {cmd_text}"
+
+    val (stdout, stderr, code) = process_run_bounded(cc, args, 0, 67108864)
+    if code == 0:
+        if config.verbose:
+            val size = linker_file_size(output)
+            print "[linker-wrapper] Shared library: {output} ({size} bytes)"
+        Ok(output)
+    else:
+        var err_msg = "{stderr}{stdout}"
+        if err_msg.trim() == "":
+            err_msg = "(no linker output; exit code {code})"
+        Err("Shared library linking failed: {err_msg}\ncommand: {cmd_text}")
+
+fn _link_shared_windows(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    """Link a shared library on Windows. The GNU/MSVC arm is decided from the
+    target (windows_link_flavor_for_config), never from MSYSTEM."""
+    if windows_link_flavor_for_config(config) == "gnu":
+        return _link_shared_mingw(object_files, output, config)
+    _link_shared_msvc(object_files, output, config)
+
+pub fn shared_msvc_link_config(object_files: [text], config: NativeLinkConfig) -> MsvcConfig:
+    """Build the MSVC/lld-link configuration for a Windows DLL."""
+    var msvc_config: MsvcConfig = MsvcConfig.default()
+    msvc_config.debug = config.debug
+    # DLLs do not use the EXE mainCRTStartup entry point.
+    msvc_config.entry_point = ""
+
+    val link_arch = _windows_link_arch(config)
+    if link_arch == "aarch64":
+        msvc_config.machine = "ARM64"
+        # MsvcConfig.default() pre-populates the x64 CRT/SDK directories.
+        msvc_config.lib_paths = []
+    elif link_arch == "i686":
+        msvc_config.machine = "X86"
+        msvc_config.lib_paths = []
+
+    # Add /DLL flag and retained/exported symbols
+    msvc_config.extra_args.push("/DLL")
+    val msvc_target = if config.target_triple != "": config.target_triple else: link_arch
+    for flag in native_retained_symbol_msvc_args_for_target(config.retained_symbols, msvc_target):
+        msvc_config.extra_args.push(flag)
+
+    # CRT library paths
+    val crt_paths = find_msvc_crt_paths_for_arch(msvc_lib_arch_dir(link_arch))
+    var crt_seen: {text: bool} = {}
+    for ep in msvc_config.lib_paths:
+        crt_seen[ep] = true
+    for p in crt_paths:
+        if not crt_seen.has(p):
+            crt_seen[p] = true
+            msvc_config.lib_paths.push(p)
+
+    # User library paths
+    for lp in config.library_paths:
+        msvc_config.lib_paths.push(lp)
+
+    # User libraries share native-link suffix normalization and basename dedup.
+    msvc_config.libs = native_msvc_configured_libraries(
+        msvc_config.libs, config.libraries)
+
+    # Windows system libraries (aligned with mingw_default_windows_libs_v1)
+    val win_libs: [text] = [
+        "kernel32.lib", "user32.lib", "ws2_32.lib", "winhttp.lib",
+        "mswsock.lib", "bcrypt.lib", "advapi32.lib", "userenv.lib",
+        "ntdll.lib", "shell32.lib", "psapi.lib", "ole32.lib",
+        "synchronization.lib", "d3d11.lib", "dxgi.lib"
+    ]
+    var lib_seen: {text: bool} = {}
+    for el in msvc_config.libs:
+        lib_seen[el] = true
+    for wlib in win_libs:
+        if not lib_seen.has(wlib):
+            lib_seen[wlib] = true
+            msvc_config.libs.push(wlib)
+    for wlib in native_all_msvc_support_libraries(object_files):
+        if not lib_seen.has(wlib):
+            lib_seen[wlib] = true
+            msvc_config.libs.push(wlib)
+
+    # Runtime library
+    var runtime_dir = config.runtime_path
+    if runtime_dir == "":
+        runtime_dir = find_runtime_lib_dir()
+    if runtime_dir != "" and runtime_dir != "none":
+        val runtime_archives = native_runtime_archive_inputs_for_platform(
+            runtime_dir, config.runtime_bundle, true)
+        msvc_config.lib_paths.push(runtime_dir)
+        val selected_runtime_libs = native_msvc_runtime_selection(
+            config.runtime_bundle, runtime_archives)
+        msvc_config.libs = native_msvc_runtime_libraries(
+            msvc_config.libs, selected_runtime_libs)
+        for el in msvc_config.libs:
+            lib_seen[el] = true
+        for wlib in native_all_msvc_support_libraries(msvc_config.libs):
+            if not lib_seen.has(wlib):
+                lib_seen[wlib] = true
+                msvc_config.libs.push(wlib)
+
+    # Extra flags. Filtered at the source too, not only in build_args()
+    # below -- see msvc_strip_unix_rpath_args's docstring (msvc.spl).
+    val filtered_extra = msvc_strip_unix_rpath_args(config.extra_flags)
+    for flag in filtered_extra:
+        msvc_config.extra_args.push(flag)
+
+    # Size optimization: remove unreferenced data + fold identical COMDATs
+    if not config.debug and msvc_opt_noref_flags(filtered_extra).len() == 0:
+        msvc_config.extra_args.push("/OPT:REF,ICF")
+    if config.strip_output:
+        msvc_config.extra_args.push("/DEBUG:NONE")
+    msvc_config
+
+fn _link_shared_msvc(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    """Link a DLL using MSVC toolchain."""
+    val argument_error = native_windows_strict_extra_args_error(config.extra_flags, config.allow_duplicate_definitions)
+    if argument_error != "": return Err(argument_error)
+    var msvc_config: MsvcConfig = shared_msvc_link_config(object_files, config)
+    if native_tool_strict_requested_v1():
+        msvc_config.link_exe = native_tool_strict_resolve_v1("linker")?
+
+    if config.verbose:
+        print "[linker-wrapper] MSVC DLL linking: {object_files.len()} objects -> {output}"
+
+    val linker = MsvcLinker.new(msvc_config)
+    val result = linker.link(output, object_files)
+    match result:
+        case Ok(_):
+            Ok(output)
+        case Err(e):
+            Err("Windows MSVC DLL linking failed: {e.message}")
+
+fn _build_shared_mingw_args(object_files: [text], output: text, config: NativeLinkConfig, strict_linker: text) -> [text]:
+    var args: [text] = []
+    args = args.push("--target=" + hosted_mingw_clang_target(config.target_triple))
+    if strict_linker != "":
+        args = args.push("-fuse-ld=" + strict_linker)
+    else:
+        args = args.push("-fuse-ld=lld")
+    args = args.push("-shared")
+    for flag in native_retained_symbol_cc_args_for_target(config.retained_symbols, "windows-mingw", config.target_triple):
+        args = args.push(flag)
+
+    for obj in object_files:
+        args = args.push(mingw_driver_path(obj))
+
+    # Library paths
+    for lp in config.library_paths:
+        args = args.push("-L" + mingw_driver_path(lp))
+
+    # Runtime library
+    var runtime_dir = config.runtime_path
+    var support_inputs = object_files
+    if runtime_dir == "":
+        runtime_dir = find_runtime_lib_dir()
+    if runtime_dir != "" and runtime_dir != "none":
+        val runtime_archives = native_runtime_archive_inputs(
+            runtime_dir, config.runtime_bundle)
+        for arg in native_runtime_archive_link_args(
+                runtime_dir, config.runtime_bundle, runtime_archives, true, true, false):
+            args = args.push(mingw_driver_input_arg(arg))
+            support_inputs.push(arg)
+
+    # Windows system libraries
+    for lib in mingw_default_windows_libs_v1():
+        args = args.push("-l{lib}")
+    for flag in native_mingw_clang_link_args(support_inputs):
+        args = args.push(flag)
+
+    # User libraries
+    for lib in config.libraries:
+        if lib.contains("/") or lib.contains("\\") or lib.lower().ends_with(".a") or lib.lower().ends_with(".lib"):
+            args = args.push(mingw_driver_path(lib))
+        else:
+            args = args.push("-l{lib}")
+
+    # NOTE: No --gc-sections for shared libraries (matches _link_shared_unix).
+    # Exported ABI symbols may not be referenced internally and must survive for
+    # consumers. Preserve COFF .symtab unless config.strip_output is requested.
+    if not _has_mingw_explicit_export_policy(config.extra_flags):
+        args = args.push("-Wl,--export-all-symbols")
+    if config.strip_output:
+        args = args.push("-Wl,-s")
+
+    # Extra flags (drop ELF/Mach-O -rpath options before MinGW/COFF lld)
+    for flag in mingw_strip_unix_rpath_args(config.extra_flags):
+        args = args.push(flag)
+
+    args = args.push("-o")
+    args = args.push(mingw_driver_path(output))
+    args
+
+fn _has_mingw_explicit_export_policy(flags: [text]) -> bool:
+    for flag in flags:
+        val lower = flag.lower()
+        if lower == "--exclude-all-symbols" or lower.ends_with(".def"):
+            return true
+        if lower.starts_with("-wl,"):
+            for part in lower.substring(4).split(","):
+                if part == "--exclude-all-symbols" or part.ends_with(".def"):
+                    return true
+    false
+
+pub fn shared_mingw_link_args(object_files: [text], output: text, config: NativeLinkConfig) -> [text]:
+    """Assemble clang/lld driver arguments for a Windows GNU (MinGW) DLL."""
+    _build_shared_mingw_args(object_files, output, config, strict_linker: "")
+
+fn _link_shared_mingw(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    """Link a DLL using the bootstrap-owned Windows GNU Clang C driver."""
+    val argument_error = native_windows_strict_extra_args_error(config.extra_flags, config.allow_duplicate_definitions)
+    if argument_error != "": return Err(argument_error)
+    var link_cc: text = ""
+    if native_tool_strict_requested_v1():
+        link_cc = native_tool_strict_resolve_v1("cc")?
+        if not _mingw_driver_is_clang(link_cc):
+            return Err("Windows GNU shared linking requires bootstrap-owned clang through CC")
+    else:
+        val cc = env_get("CC")
+        val simple_cc = env_get("SIMPLE_CC") ?? ""
+        val discovered_cc = if cc == "": (if simple_cc != "": simple_cc else: find_c_compiler_for_target(config.target_triple)) else: ""
+        link_cc = mingw_link_driver_select(cc, discovered_cc)
+        if link_cc == "":
+            return Err(mingw_link_driver_error(cc, discovered_cc))
+    var strict_linker = ""
+    if native_tool_strict_requested_v1():
+        strict_linker = native_tool_strict_resolve_v1("linker")?
+        val strict_extra_err = managed_native_extra_args_error_v1(config.extra_flags)
+        if strict_extra_err != "": return Err(strict_extra_err)
+        val strict_path_err = managed_native_input_args_error_v1(object_files + [output] + config.library_paths + config.libraries)
+        if strict_path_err != "": return Err(strict_path_err)
+    val args = _build_shared_mingw_args(object_files, output, config, strict_linker)
+    val cmd_text = record_link_command(output, link_cc, args, config.verbose)
+
+    val (link_out, link_err, link_code) = _mingw_run_response_v1(link_cc, args, output)
+    if link_code == 0:
+        Ok(output)
+    else:
+        var err_msg = "{link_err}{link_out}"
+        if err_msg.trim() == "":
+            err_msg = "(no linker output; exit code {link_code})"
+        Err("Windows GNU Clang shared linking failed: {err_msg}\ncommand: {cmd_text}")
+
+# ============================================================================
+# Hardened Carbon Pack DSO Linking (CBS-W2)
+# ============================================================================
+
+# reason: hardened DSO config carries ABI version integers and RELR/rt_core policy flags
+@allow(primitive_api)
+pub struct SharedDsoHardenedConfigV1:
+    """Platform-hardened Carbon pack DSO link settings."""
+    pack_name: text
+    triple: text = ""
+    semver: text = "1.0.0"
+    abi_major: i64 = 1
+    abi_minor: i64 = 0
+    export_file_path: text = ""
+    import_lib_path: text = ""
+    rt_core_import_lib: text = ""
+    dt_relr_supported: bool = true
+    is_rt_core: bool = false
+
+fn _shared_hardened_patch_version(semver: text) -> text:
+    val parts = semver.trim().split(".")
+    if parts.len() >= 3:
+        val p = parts[2].split("-")[0]
+        if p != "":
+            return p
+    "0"
+
+fn _shared_hardened_default_triple(os: text) -> text:
+    val arch_raw = host_arch().trim().lower()
+    val arch = if arch_raw == "arm64":
+        "aarch64"
+    elif arch_raw == "amd64" or arch_raw == "x64":
+        "x86_64"
+    else:
+        arch_raw
+    val low_os = os.trim().lower()
+    if low_os == "macos" or low_os == "darwin":
+        return arch + "-apple-darwin"
+    if low_os == "freebsd":
+        return arch + "-unknown-freebsd"
+    arch + "-unknown-linux-gnu"
+
+pub fn shared_unix_hardened_dso_args_v1(
+    object_files: [text],
+    output: text,
+    config: NativeLinkConfig,
+    dso_cfg: SharedDsoHardenedConfigV1,
+    os: text
+) -> [text]:
+    """Assemble hardened ELF/Mach-O shared-library arguments (visibility=hidden, RELRO+BIND_NOW, RELR, fixup_chains)."""
+    val eff_triple = if dso_cfg.triple != "":
+        dso_cfg.triple
+    elif config.target_triple != "":
+        config.target_triple
+    else:
+        _shared_hardened_default_triple(os)
+    val cap = BuildModeCapabilityV1.for_target(eff_triple, host_os())
+    val use_relr = dso_cfg.dt_relr_supported and cap.dt_relr_supported == "true"
+    val is_darwin = os == "macos" or os == "darwin"
+    var args: [text] = []
+    if is_darwin:
+        val soname = "lib{dso_cfg.pack_name}.{dso_cfg.abi_major}.dylib"
+        val exp_path = if dso_cfg.export_file_path != "": dso_cfg.export_file_path else: "{dso_cfg.pack_name}.exp"
+        val patch = _shared_hardened_patch_version(dso_cfg.semver)
+        args = [
+            "-dynamiclib",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-DSPL_SHARED_LIBRARY",
+            "-Wl,-exported_symbols_list," + exp_path,
+            "-Wl,-install_name,@rpath/" + soname,
+            "-Wl,-compatibility_version,{dso_cfg.abi_major}.{dso_cfg.abi_minor}.0",
+            "-Wl,-current_version,{dso_cfg.abi_major}.{dso_cfg.abi_minor}.{patch}",
+            "-Wl,-fixup_chains",
+            "-Wl,-rpath,@loader_path",
+            "-Wl,-rpath,@executable_path/../lib/simple/" + eff_triple
+        ]
+    else:
+        val soname = "lib{dso_cfg.pack_name}.so.{dso_cfg.abi_major}"
+        val ver_path = if dso_cfg.export_file_path != "": dso_cfg.export_file_path else: "{dso_cfg.pack_name}.ver"
+        args = [
+            "-shared",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-DSPL_SHARED_LIBRARY",
+            "-Wl,--version-script," + ver_path,
+            "-Wl,-Bsymbolic-functions",
+            "-Wl,-z,relro",
+            "-Wl,-z,now"
+        ]
+        if os == "freebsd":
+            args.push("-Wl,-z,origin")
+        if use_relr:
+            if os == "freebsd":
+                args.push("-Wl,--pack-dyn-relocs=relr")
+            else:
+                args.push("-Wl,-z,pack-relative-relocs")
+        args.push("-Wl,-soname," + soname)
+        args.push("-Wl,-rpath,$ORIGIN:$ORIGIN/../lib/simple/" + eff_triple)
+        args.push("-Wl,--enable-new-dtags")
+
+    for obj in object_files:
+        args.push(obj)
+    for lp in config.library_paths:
+        args.push("-L" + lp)
+    for lib in native_link_shared_std_libs(os):
+        args.push(lib)
+    for lib in config.libraries:
+        if lib.ends_with(".so") or lib.ends_with(".dylib") or lib.contains(".so.") or lib.contains("/"):
+            args.push(lib)
+        else:
+            args.push("-l" + lib)
+    if config.strip_output:
+        if is_darwin:
+            args.push("-Wl,-S,-x")
+        else:
+            args.push("-Wl,-s")
+    for flag in config.extra_flags:
+        args.push(flag)
+    args.push("-o")
+    args.push(output)
+    args
+
+pub fn shared_mingw_hardened_dso_args_v1(
+    object_files: [text],
+    output: text,
+    config: NativeLinkConfig,
+    dso_cfg: SharedDsoHardenedConfigV1
+) -> [text]:
+    """Assemble hardened Windows MinGW DLL arguments with explicit `.def` + `.dll.a` import lib."""
+    val def_path = if dso_cfg.export_file_path != "": dso_cfg.export_file_path else: "{dso_cfg.pack_name}.def"
+    val implib = if dso_cfg.import_lib_path != "": dso_cfg.import_lib_path else: "lib{dso_cfg.pack_name}.dll.a"
+    val eff_triple = if dso_cfg.triple != "": dso_cfg.triple else: config.target_triple
+    var args: [text] = [
+        "--target=" + hosted_mingw_clang_target(eff_triple),
+        "-fuse-ld=lld",
+        "-shared",
+        "-fvisibility=hidden",
+        "-Wl,--no-insert-timestamp",
+        "-Wl,--out-implib," + mingw_driver_path(implib),
+        "-Wl,--exclude-all-symbols",
+        mingw_driver_path(def_path),
+        "-Wl,--nxcompat",
+        "-Wl,--dynamicbase"
+    ]
+    for obj in object_files:
+        args.push(mingw_driver_path(obj))
+    if dso_cfg.rt_core_import_lib != "":
+        args.push(mingw_driver_path(dso_cfg.rt_core_import_lib))
+    for lp in config.library_paths:
+        args.push("-L" + mingw_driver_path(lp))
+    for lib in mingw_default_windows_libs_v1():
+        args.push("-l" + lib)
+    for lib in config.libraries:
+        if lib.contains("/") or lib.contains("\\") or lib.lower().ends_with(".a") or lib.lower().ends_with(".lib"):
+            args.push(mingw_driver_path(lib))
+        else:
+            args.push("-l" + lib)
+    if config.strip_output:
+        args.push("-Wl,-s")
+    for flag in mingw_strip_unix_rpath_args(config.extra_flags):
+        args.push(flag)
+    args.push("-o")
+    args.push(mingw_driver_path(output))
+    args
+
+pub fn shared_msvc_hardened_dso_config_v1(
+    object_files: [text],
+    config: NativeLinkConfig,
+    dso_cfg: SharedDsoHardenedConfigV1
+) -> MsvcConfig:
+    """Assemble hardened Windows MSVC `/DLL` configuration with `/IMPLIB:` and `/DEF:`."""
+    val eff_runtime_path = if dso_cfg.is_rt_core or dso_cfg.rt_core_import_lib != "":
+        "none"
+    else:
+        config.runtime_path
+    var cfg_libs: [text] = []
+    for lib in config.libraries:
+        cfg_libs.push(lib)
+    var cfg_lib_paths: [text] = []
+    for lp in config.library_paths:
+        cfg_lib_paths.push(lp)
+    var cfg_retained: [text] = []
+    for rs in config.retained_symbols:
+        cfg_retained.push(rs)
+    var cfg_extra: [text] = []
+    for ef in config.extra_flags:
+        cfg_extra.push(ef)
+    val effective_cfg = NativeLinkConfig(
+        libraries: cfg_libs,
+        library_paths: cfg_lib_paths,
+        runtime_path: eff_runtime_path,
+        target_triple: if dso_cfg.triple != "": dso_cfg.triple else: config.target_triple,
+        linker_abi: config.linker_abi,
+        pie: config.pie,
+        debug: config.debug,
+        strip_output: config.strip_output,
+        verbose: config.verbose,
+        allow_duplicate_definitions: config.allow_duplicate_definitions,
+        allow_cc_fallback: config.allow_cc_fallback,
+        retained_symbols: cfg_retained,
+        extra_flags: cfg_extra,
+        runtime_bundle: config.runtime_bundle
+    )
+    var msvc_cfg = shared_msvc_link_config(object_files, effective_cfg)
+    val def_path = if dso_cfg.export_file_path != "": dso_cfg.export_file_path else: "{dso_cfg.pack_name}.def"
+    val implib = if dso_cfg.import_lib_path != "": dso_cfg.import_lib_path else: "{dso_cfg.pack_name}.lib"
+    msvc_cfg.extra_args.push("/IMPLIB:" + implib)
+    msvc_cfg.extra_args.push("/DEF:" + def_path)
+    msvc_cfg.extra_args.push("/NXCOMPAT")
+    msvc_cfg.extra_args.push("/DYNAMICBASE")
+    val has_opt_pair = msvc_cfg.extra_args.contains("/OPT:REF,ICF")
+    if not has_opt_pair and not msvc_cfg.extra_args.contains("/OPT:REF"):
+        msvc_cfg.extra_args.push("/OPT:REF")
+    if not has_opt_pair and not msvc_cfg.extra_args.contains("/OPT:ICF"):
+        msvc_cfg.extra_args.push("/OPT:ICF")
+    if dso_cfg.rt_core_import_lib != "" and not msvc_cfg.libs.contains(dso_cfg.rt_core_import_lib):
+        msvc_cfg.libs.push(dso_cfg.rt_core_import_lib)
+    msvc_cfg
+
+pub fn link_to_shared_hardened_v1(
+    object_files: [text],
+    output: text,
+    config: NativeLinkConfig,
+    dso_cfg: SharedDsoHardenedConfigV1
+) -> Result<text, text>:
+    """Link a hardened Carbon DSO atomically (with Darwin ad-hoc codesign + rename, single rt_core heap on Windows)."""
+    if object_files.len() == 0:
+        return Err("No object files to link into hardened DSO")
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if dso_cfg.triple != "": dso_cfg.triple elif config.target_triple != "": config.target_triple else: env_target
+    val effective_os = native_effective_link_os(host_os(), target, config.linker_abi)
+    val is_win = effective_os == "windows-mingw" or effective_os == "windows-msvc" or effective_os == "windows"
+    if is_win and dso_cfg.is_rt_core and dso_cfg.rt_core_import_lib != "":
+        return Err("Windows pack '{dso_cfg.pack_name}' enforces single simple_rt_core heap and cannot link another rt_core import library")
+    if is_win and not dso_cfg.is_rt_core and dso_cfg.rt_core_import_lib == "":
+        return Err("Windows pack '{dso_cfg.pack_name}' must link against simple_rt_core import library to enforce single heap")
+    if is_win and dso_cfg.rt_core_import_lib != "":
+        if dso_cfg.rt_core_import_lib.lower().ends_with(".dll"):
+            return Err("Windows rt_core_import_lib '{dso_cfg.rt_core_import_lib}' must be a .lib or .dll.a import library, not a raw .dll")
+        if not file_exists(dso_cfg.rt_core_import_lib):
+            return Err("Windows rt_core import library '{dso_cfg.rt_core_import_lib}' does not exist")
+
+    val slash = output.rfind("/")
+    val out_dir = if slash > 0: output.substring(0, slash) else: "."
+    val base_name = if slash >= 0: output.substring(slash + 1) else: output
+    val tmp_dir = "{out_dir}/.dso-tmp-{getpid()}"
+    if not dir_create_all(tmp_dir):
+        return Err("cannot create temp directory {tmp_dir}")
+    val tmp_output = "{tmp_dir}/{base_name}"
+    var tmp_dso_cfg = dso_cfg
+    var tmp_implib = ""
+    if dso_cfg.import_lib_path != "":
+        val islash = dso_cfg.import_lib_path.rfind("/")
+        val ibase = if islash >= 0: dso_cfg.import_lib_path.substring(islash + 1) else: dso_cfg.import_lib_path
+        tmp_implib = "{tmp_dir}/{ibase}"
+        tmp_dso_cfg.import_lib_path = tmp_implib
+
+    if effective_os == "windows-mingw" or (effective_os == "windows" and windows_link_flavor_for_config(config) == "gnu"):
+        var link_cc = ""
+        if native_tool_strict_requested_v1():
+            link_cc = match native_tool_strict_resolve_v1("cc"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err(e)
+            if not _mingw_driver_is_clang(link_cc):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("Windows GNU linking requires bootstrap-owned clang through CC")
+            val strict_extra_err = managed_native_extra_args_error_v1(config.extra_flags)
+            if strict_extra_err != "":
+                val _rm = dir_remove_all(tmp_dir)
+                return Err(strict_extra_err)
+        else:
+            val env_cc = env_get("CC") ?? ""
+            val simple_cc = env_get("SIMPLE_CC") ?? ""
+            val discovered_cc = if env_cc == "": (if simple_cc != "": simple_cc else: find_c_compiler_for_target(target)) else: ""
+            link_cc = mingw_link_driver_select(env_cc, discovered_cc)
+            if link_cc == "":
+                val _rm = dir_remove_all(tmp_dir)
+                return Err(mingw_link_driver_error(env_cc, discovered_cc))
+        var args = shared_mingw_hardened_dso_args_v1(object_files, tmp_output, config, tmp_dso_cfg)
+        if native_tool_strict_requested_v1():
+            val strict_linker = match native_tool_strict_resolve_v1("linker"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err(e)
+            args.push("-fuse-ld=" + strict_linker)
+        val (lo, le, rc) = _mingw_run_response_v1(link_cc, args, tmp_output)
+        if rc != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("MinGW hardened DSO link failed (exit {rc}): {le}{lo}")
+    elif effective_os == "windows-msvc" or effective_os == "windows":
+        var msvc_cfg = shared_msvc_hardened_dso_config_v1(object_files, config, tmp_dso_cfg)
+        if native_tool_strict_requested_v1():
+            msvc_cfg.link_exe = match native_tool_strict_resolve_v1("linker"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err(e)
+        val linker = MsvcLinker.new(msvc_cfg)
+        match linker.link(tmp_output, object_files):
+            case Ok(_): pass
+            case Err(e):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("MSVC hardened DSO link failed: {e.message}")
+    else:
+        var cc = ""
+        if native_tool_strict_requested_v1():
+            cc = match native_tool_strict_resolve_v1("cc"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err(e)
+            val strict_extra_err = managed_native_extra_args_error_v1(config.extra_flags)
+            if strict_extra_err != "":
+                val _rm = dir_remove_all(tmp_dir)
+                return Err(strict_extra_err)
+        else:
+            val env_cc = env_get("SIMPLE_CC") ?? ""
+            cc = if env_cc != "": env_cc else: find_c_compiler_for_target(target)
+        if cc == "":
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("Hardened Unix DSO linking requires clang")
+        val args = shared_unix_hardened_dso_args_v1(object_files, tmp_output, config, tmp_dso_cfg, effective_os)
+        val (lo, le, rc) = process_run_bounded(cc, args, 0, 67108864)
+        if rc != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("Unix hardened DSO link failed (exit {rc}): {le}{lo}")
+        if effective_os == "macos" or effective_os == "darwin":
+            val cs_tool = if file_exists("/usr/bin/codesign"): "/usr/bin/codesign" else: "codesign"
+            val (cso, cse, cs_rc) = process_run(cs_tool, ["-s", "-", "--force", tmp_output])
+            if cs_rc != 0:
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("Hardened Mach-O codesign failed (exit {cs_rc}): {cse}{cso}")
+
+    if tmp_implib != "":
+        if not file_exists(tmp_implib):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("hardened DSO linker did not produce import library {tmp_implib}")
+        if not file_rename(tmp_implib, dso_cfg.import_lib_path):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("cannot publish import library {dso_cfg.import_lib_path}")
+    if not file_rename(tmp_output, output):
+        val _rm = dir_remove_all(tmp_dir)
+        return Err("cannot publish hardened DSO {output}")
+    if not is_win:
+        val is_darwin = effective_os == "macos" or effective_os == "darwin"
+        val soname = if is_darwin:
+            "lib{dso_cfg.pack_name}.{dso_cfg.abi_major}.dylib"
+        else:
+            "lib{dso_cfg.pack_name}.so.{dso_cfg.abi_major}"
+        if soname != base_name:
+            val soname_path = "{out_dir}/{soname}"
+            val (_lo, _le, ln_rc) = process_run("ln", ["-sf", base_name, soname_path])
+            if ln_rc != 0:
+                if not file_copy(output, soname_path):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err("cannot publish DT_SONAME symlink/copy {soname_path}")
+    val _rm = dir_remove_all(tmp_dir)
+    Ok(output)
+
+# ============================================================================
+# Exports
+# ============================================================================

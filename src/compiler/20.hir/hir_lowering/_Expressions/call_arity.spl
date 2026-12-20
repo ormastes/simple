@@ -1,0 +1,322 @@
+# Call-site arity check for direct calls to this module's free/extern functions.
+#
+# Bug call_site_arity_never_checked_2026-08-04: `f3(7, 8)` against a 3-param
+# `fn f3` compiled silently and read a garbage third argument at run time.
+# The resolve-pass check (35.semantics fill_call_defaults) only matched `Var`
+# callees and that pass does not run on the real compile path; HIR lowering
+# always runs and its errors fail the build, so the check lives here.
+#
+# Scope: a callee that lowers to `NamedVar`/`Var` whose symbol id is a function
+# declared in THIS module. Locals that shadow a function name resolve to a
+# different symbol id and are not checked. Cross-module callees, closures and
+# fn values have no row here and stay unchecked.
+
+use compiler.frontend.parser_types.{ParserFunction, Param, ParserTypeParam}
+use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_kind_named_name, parser_type_kind_is_optional}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
+use compiler.hir.hir_lowering.types.HirLowering
+
+# Row spec per parameter: `?` prefix = has a default; `!` suffix = declared
+# with a non-Option, non-erased type (safe code may not pass `None` there).
+fn call_arity_spec_name(spec: text) -> text:
+    spec.replace("?", "").replace("!", "")
+
+# True when a parameter's declared type can never hold `None` in safe code:
+# explicit, not `T?`, not `any`, not one of the function's type parameters.
+fn call_arity_type_is_non_option(has_type_: bool, type_: Type, type_name_fallback: text, type_params: [ParserTypeParam]) -> bool:
+    if not has_type_:
+        return false
+    # Discriminant probe, not `case TypeKind.Optional(_)`: see the SEED PATTERN
+    # HAZARD note in expression_core.spl (variant-vs-struct name collision).
+    if parser_type_kind_is_optional(type_.kind) or parser_type_kind_named_name(type_.kind) == "Option" or type_name_fallback == "Option":
+        return false
+    val parsed_named = parser_type_kind_named_name(type_.kind)
+    val named = if parsed_named != "": parsed_named else: type_name_fallback
+    if named == "any":
+        return false
+    for tp in type_params:
+        val tp_t: ParserTypeParam = tp
+        if tp_t.name == named:
+            return false
+    true
+
+fn call_arity_param_non_option(param: Param, type_params: [ParserTypeParam]) -> bool:
+    call_arity_type_is_non_option(param.has_type_, param.type_, "", type_params)
+
+fn call_arity_append_param(row: text, name: text, has_default: bool, non_option: bool, comma: bool) -> text:
+    var result = row
+    if comma:
+        result = result + ","
+    if has_default:
+        result = result + "?"
+    result = result + name
+    if non_option:
+        result = result + "!"
+    result
+
+fn call_arity_row_for_function(fn_: ParserFunction, is_instance_method: bool) -> text:
+    var row = fn_.name + "|"
+    var comma = false
+    var param_index = 0
+    while param_index < fn_.params.len():
+        val param: Param = fn_.params[param_index]
+        val non_option = call_arity_type_is_non_option(param.has_type_, param.type_, "", fn_.type_params)
+        if param_index != 0 or not is_instance_method or (param.name != "self" and param.name != "me"):
+            row = call_arity_append_param(row, param.name, param.has_default, non_option, comma)
+            comma = true
+        param_index = param_index + 1
+    row
+
+fn call_arity_row_for_surface_callable(callable: ModuleSurfaceCallable, is_instance_method: bool) -> text:
+    var row = callable.name + "|"
+    var comma = false
+    var param_index = 0
+    while param_index < callable.params.len():
+        val param: ModuleSurfaceParam = callable.params[param_index]
+        val non_option = call_arity_type_is_non_option(param.has_type_, param.type_, param.type_name, callable.type_params)
+        if param_index != 0 or not is_instance_method or (param.name != "self" and param.name != "me"):
+            row = call_arity_append_param(row, param.name, param.has_default, non_option, comma)
+            comma = true
+        param_index = param_index + 1
+    row
+
+fn hir_arg_is_none_literal(value: HirExpr) -> bool:
+    match value.kind:
+        case HirExprKind.NamedVar(_, n): n == "None"
+        case _: false
+
+impl HirLowering:
+    me upsert_call_arity_row(symbol_id: i64, row: text):
+        if symbol_id < 0 or row == "":
+            return
+        var scan = 0
+        while scan < self.call_arity_symbol_ids.len():
+            if self.call_arity_symbol_ids[scan] == symbol_id:
+                self.call_arity_rows[scan] = row
+                return
+            scan = scan + 1
+        self.call_arity_symbol_ids.push(symbol_id)
+        self.call_arity_rows.push(row)
+
+    fn _call_arity_type_is_mut_ref(has_type: bool, kind: TypeKind) -> bool:
+        if not has_type:
+            return false
+        match kind:
+            case TypeKind.Reference(_, mutable): return mutable
+            case _: ()
+        false
+
+    me record_fn_receiver_copy_metadata(symbol_id: i64, fn_: ParserFunction, is_instance_method: bool):
+        if symbol_id < 0:
+            return
+        if fn_.is_mutable and not is_instance_method and not fn_.is_method and not fn_.is_static:
+            self.free_me_function_symbols[symbol_id] = true
+        if fn_.is_mutable and is_instance_method:
+            self.receiver_copy_mutable_method_symbols[symbol_id] = true
+        var names: [text] = []
+        var muts: [bool] = []
+        for raw_p in fn_.params:
+            val p: Param = raw_p
+            names = names.push(p.name)
+            muts = muts.push(p.is_mutable or self._call_arity_type_is_mut_ref(p.has_type_, p.type_.kind))
+        self.record_callable_mut_param_flags(symbol_id, names, muts, is_instance_method)
+
+    me record_surface_receiver_copy_metadata(symbol_id: i64, callable: ModuleSurfaceCallable, is_instance_method: bool):
+        if symbol_id < 0:
+            return
+        if callable.is_mutable and not is_instance_method and not callable.is_method and not callable.is_static:
+            self.free_me_function_symbols[symbol_id] = true
+        if callable.is_mutable and is_instance_method:
+            self.receiver_copy_mutable_method_symbols[symbol_id] = true
+        var names: [text] = []
+        var muts: [bool] = []
+        for raw_p in callable.params:
+            val p: ModuleSurfaceParam = raw_p
+            names = names.push(p.name)
+            muts = muts.push(p.is_mutable or p.is_mut_ref)
+        self.record_callable_mut_param_flags(symbol_id, names, muts, is_instance_method)
+
+    me record_call_arity_row(symbol_id: i64, fn_: ParserFunction, is_instance_method: bool):
+        if symbol_id < 0:
+            return
+        val row = call_arity_row_for_function(fn_, is_instance_method)
+        if fn_.name == "ordered_query_rows_v1":
+            self.ordered_query_row_methods_v1[symbol_id] = is_instance_method and fn_.is_public and fn_.visibility == Visibility.Public and
+                not fn_.is_mutable and not fn_.is_async and not fn_.is_extern and fn_.type_params.len() == 0 and
+                fn_.has_return_type and row == "ordered_query_rows_v1|"
+        self.upsert_call_arity_row(symbol_id, row)
+        self.record_fn_receiver_copy_metadata(symbol_id, fn_, is_instance_method)
+
+    me record_surface_call_arity_row(symbol_id: i64, callable: ModuleSurfaceCallable, is_instance_method: bool):
+        if symbol_id < 0:
+            return
+        val row = call_arity_row_for_surface_callable(callable, is_instance_method)
+        if callable.name == "ordered_query_rows_v1":
+            self.ordered_query_row_methods_v1[symbol_id] = is_instance_method and callable.is_public and callable.visibility == Visibility.Public and
+                not callable.is_mutable and not callable.is_async and not callable.is_extern and callable.type_params.len() == 0 and
+                callable.has_return_type and row == "ordered_query_rows_v1|"
+        self.upsert_call_arity_row(symbol_id, row)
+        self.record_surface_receiver_copy_metadata(symbol_id, callable, is_instance_method)
+
+    me record_surface_tile_call_arity_row(symbol_id: i64, callable: ModuleSurfaceCallable):
+        val row = call_arity_row_for_surface_callable(callable, false)
+        self.upsert_call_arity_row(symbol_id,
+            row + cooperative_tile_literal_defaults_separator_v1() + callable.cooperative_tile_literal_defaults_v1)
+
+    me copy_call_arity_row(source_symbol_id: i64, target_symbol_id: i64):
+        if source_symbol_id < 0 or target_symbol_id < 0:
+            return
+        var scan = 0
+        while scan < self.call_arity_symbol_ids.len():
+            if self.call_arity_symbol_ids[scan] == source_symbol_id:
+                self.upsert_call_arity_row(target_symbol_id, self.call_arity_rows[scan])
+                self.copy_callable_mut_param_flags(source_symbol_id, target_symbol_id)
+                return
+            scan = scan + 1
+
+    me record_call_arity_rows(functions: Dict<text, ParserFunction>):
+        val keys = functions.keys()
+        var key_index = 0
+        while key_index < keys.len():
+            val fn_: ParserFunction = functions[keys[key_index]]
+            if val found_symbol = self.symbols.lookup(fn_.name):
+                if found_symbol.is_valid():
+                    self.upsert_call_arity_row(found_symbol.id, call_arity_row_for_function(fn_, false))
+            key_index = key_index + 1
+
+    me check_call_arity(callee: HirExpr, args: [HirCallArg], span: Span):
+        val callee_kind: HirExprKind = callee.kind
+        var symbol_id = -1
+        match callee_kind:
+            case HirExprKind.NamedVar(sym, _): symbol_id = sym.id
+            case HirExprKind.Var(sym): symbol_id = sym.id
+            case _: return
+        self.check_call_arity_by_symbol_id(symbol_id, args, span, false)
+
+    me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span, has_bound_receiver: bool = false):
+        if symbol_id < 0:
+            return
+        var row_index = -1
+        var scan = 0
+        while scan < self.call_arity_symbol_ids.len():
+            if self.call_arity_symbol_ids[scan] == symbol_id:
+                row_index = scan
+                break
+            scan = scan + 1
+        if row_index < 0:
+            return
+        val row: text = self.call_arity_rows[row_index]
+        val bar = row.index_of("|")
+        if bar < 0:
+            return
+        val fn_name = row.substring(0, bar)
+        val metadata = if fn_name == "tiles" or fn_name == "gemm_region" or fn_name == "gemm_region_ready" or
+                fn_name == "gemm_region_two_slot_ready" or fn_name == "gemm_region_two_slot_ready_cpu":
+            row.index_of(cooperative_tile_literal_defaults_separator_v1())
+        else: -1
+        val param_end = if metadata >= 0: metadata else: row.byte_len()
+        val param_text = row.substring(bar + 1, param_end)
+        val param_specs: [text] = if param_text == "": [] else: param_text.split(",")
+        val total = param_specs.len()
+        if args.len() > total:
+            self.error("function '{fn_name}' accepts at most {total} argument(s), but {args.len()} were provided", span)
+            return
+        var positional = 0
+        var named: [text] = []
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name:
+                named.push(arg.name)
+            else:
+                positional = positional + 1
+        # Positional args fill the params NOT bound by name, in order. MIR
+        # call lowering passes free-call arguments in SOURCE order (it does
+        # not reorder by name), so a positional whose bound param differs
+        # from its source slot would silently misbind: reject it.
+        var misbind = ""
+        # Without named arguments each source slot is its bound parameter.
+        val has_named = named.len() > 0
+        if has_named:
+            var next_param = 0
+            var source_index = 0
+            for raw_arg in args:
+                val arg: HirCallArg = raw_arg
+                if not arg.has_name:
+                    while next_param < total and named.contains(call_arity_spec_name(param_specs[next_param])):
+                        next_param = next_param + 1
+                    if next_param < total and next_param != source_index:
+                        val bound_spec: text = param_specs[next_param]
+                        misbind = "function '{fn_name}': positional argument {source_index + 1} would bind parameter {call_arity_spec_name(bound_spec)} but is passed in slot {source_index + 1}; name it or reorder the call"
+                        break
+                    next_param = next_param + 1
+                source_index = source_index + 1
+        # A resolved instance method signature can include the leading
+        # receiver, which the arity row omits. Keep the bound user-argument
+        # index in row coordinates and offset only the type lookup.
+        var signature_params: [HirType] = []
+        if val signature = self.symbols.get_symbol_type_raw(symbol_id):
+            match signature.kind:
+                case HirTypeKind.Function(params, _, _):
+                    signature_params = params
+                case _: ()
+        if signature_params.len() == 0:
+            if val callable_sym = self.symbols.get_symbol_raw(symbol_id):
+                if val declared_params = callable_sym.declared_param_types_v1:
+                    signature_params = declared_params
+        var param_offset = 0
+        if has_bound_receiver and signature_params.len() == total + 1:
+            if val callable = self.symbols.get_symbol_raw(symbol_id):
+                if callable.kind == SymbolKind.Method:
+                    param_offset = 1
+        val has_exact_slots = signature_params.len() == total + param_offset
+        val validates_presence = self.unsafe_block_depth == 0
+        # Safe code never passes a literal `None` to a parameter that is not
+        # declared `T?` (nil only inside unsafe; the empty value is an Option).
+        # Same binding walk as above; `!`-marked specs are the non-Option slots.
+        if validates_presence or has_exact_slots:
+            var bind_param = 0
+            var arg_pos = 0
+            for raw_arg in args:
+                val arg: HirCallArg = raw_arg
+                var bound = -1
+                if arg.has_name:
+                    var k = 0
+                    while k < total:
+                        if call_arity_spec_name(param_specs[k]) == arg.name:
+                            bound = k
+                            break
+                        k = k + 1
+                else:
+                    while has_named and bind_param < total and named.contains(call_arity_spec_name(param_specs[bind_param])):
+                        bind_param = bind_param + 1
+                    if bind_param < total:
+                        bound = bind_param
+                    bind_param = bind_param + 1
+                if bound >= 0 and validates_presence and param_specs[bound].ends_with("!") and hir_arg_is_none_literal(arg.value):
+                    self.error("function '{fn_name}': argument {arg_pos + 1} passes None to parameter {call_arity_spec_name(param_specs[bound])}, which is not declared optional (`T?`); nil/None only inside unsafe", span)
+                    return
+                if bound >= 0 and has_exact_slots and misbind == "":
+                    self.validate_contextual_integer_slot(arg.value, signature_params[bound + param_offset])
+                arg_pos = arg_pos + 1
+        var missing: [text] = []
+        var positional_left = if has_named: positional else: 0
+        var param_index = if has_named: 0 else: positional
+        while param_index < total:
+            val spec: text = param_specs[param_index]
+            val optional = spec.starts_with("?")
+            val param_name: text = call_arity_spec_name(spec)
+            if not has_named or not named.contains(param_name):
+                if positional_left > 0:
+                    positional_left = positional_left - 1
+                elif not optional:
+                    missing.push(param_name)
+            param_index = param_index + 1
+        if missing.len() > 0:
+            self.error("function '{fn_name}' requires argument(s) {missing.join(", ")}, but {args.len()} were provided", span)
+            return
+        if misbind != "":
+            self.error(misbind, span)

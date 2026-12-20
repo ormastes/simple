@@ -1,0 +1,247 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/generic_struct_spec_v1.spl
+"""
+# Generic free fn specialized per value-struct T (seed #14298 twin, owner decision 2026-12-05)
+
+`fn pair<T>(x: T) -> [T]: [x, x]` keeps ONE erased body for every T except a value struct: a plain call
+whose argument's static type is a value struct bound to a non-`mut` parameter declared `T` calls a
+`name$__spec_N` clone keyed (fn, struct). The clone types the parameter, its reads, the `[x]` literals and
+the return type with the struct, so the entry copy and the array-literal snapshot apply (two element
+blocks for `[x, x]`), and the call site skips its own copy so the entry copy is the only one.
+`i64`, class and other T keep the erased body; the same struct twice shares one specialization.
+
+Counts are struct `Aggregate` instructions in a `pair$__spec_` MIR function.
+See doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val SPEC_HEAD = "struct Memo:\n    length: i64\n\nstruct Other:\n    n: i64\n\nclass Node:\n    v: i64\n\nfn pair<T>(x: T) -> [T]:\n    [x, x]\n\n"
+val SPEC_ONE_STRUCT = SPEC_HEAD + "fn use_a(m: Memo) -> i64:\n    val r = pair(m)\n    r.len()\n\nfn use_b(m: Memo) -> i64:\n    val r = pair(m)\n    r.len()\n"
+val SPEC_TWO_STRUCTS = SPEC_HEAD + "fn use_a(m: Memo) -> i64:\n    val r = pair(m)\n    r.len()\n\nfn use_o(o: Other) -> i64:\n    val r = pair(o)\n    r.len()\n"
+val SPEC_ERASED = SPEC_HEAD + "fn use_i(i: i64) -> i64:\n    val r = pair(i)\n    r.len()\n\nfn use_n(n: Node) -> i64:\n    val r = pair(n)\n    r.len()\n"
+
+fn spec_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+fn spec_functions(mir: MirModule) -> [MirFunction]:
+    var out: [MirFunction] = []
+    for function in mir.functions.values():
+        if function.name.contains("pair$__spec_"):
+            out = out.push(function)
+    out
+
+fn struct_aggs_of(function: MirFunction) -> i64:
+    var n = 0
+    for block in function.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _):
+                    n = n + 1
+                case _: ()
+    n
+
+describe "generic free fn specialized per value-struct T (#14298 twin)":
+    it "emits one $__spec_ function for a struct passed twice":
+        expect(spec_functions(spec_mir(SPEC_ONE_STRUCT)).len()).to_equal(1)
+
+    it "emits one $__spec_ function per distinct struct":
+        expect(spec_functions(spec_mir(SPEC_TWO_STRUCTS)).len()).to_equal(2)
+
+    it "gives the specialization two element blocks for [x, x]":
+        # entry copy + one snapshot (the last mention moves the entry copy)
+        val specs = spec_functions(spec_mir(SPEC_ONE_STRUCT))
+        expect(specs.len()).to_equal(1)
+        for function in specs:
+            expect(struct_aggs_of(function)).to_equal(2)
+
+    it "keeps i64 and class T on the erased body":
+        expect(spec_functions(spec_mir(SPEC_ERASED)).len()).to_equal(0)
+
+    it "leaves the entry copy as the only copy: the caller makes no argument copy of its own":
+        # use_a: its own entry copy of `m` only; the erased call used to add a call-site copy of the argument
+        val mir = spec_mir(SPEC_ONE_STRUCT)
+        var caller_aggs = -1
+        for function in mir.functions.values():
+            if function.name.ends_with(".use_a"):
+                caller_aggs = struct_aggs_of(function)
+        expect(caller_aggs).to_equal(1)
+
+val SPEC_REL_SOURCE = """
+struct Memo:
+    length: i64
+
+class Node:
+    v: i64
+
+var KEEP: [Memo] = []
+var KEEP_ONE: Memo = Memo(length: 0)
+
+fn pair<T>(x: T) -> [T]:
+    [x, x]
+
+fn one<T>(x: T) -> [T]:
+    [x]
+
+fn ident<T>(x: T) -> T:
+    x
+
+fn drop_pair(m: Memo) -> i64:
+    val r = pair(m)
+    r.len()
+
+fn drop_pair_discarded(m: Memo) -> i64:
+    pair(m)
+    0
+
+fn drop_ident(m: Memo) -> i64:
+    val r = ident(m)
+    r.length
+
+fn keep_pair_global(m: Memo) -> i64:
+    val r = pair(m)
+    KEEP = r
+    KEEP.len()
+
+fn keep_ident_global(m: Memo) -> i64:
+    val r = ident(m)
+    KEEP_ONE = r
+    KEEP_ONE.length
+
+fn keep_pair_returned(m: Memo) -> [Memo]:
+    val r = pair(m)
+    r
+
+fn keep_one_single_mention(m: Memo) -> i64:
+    val r = one(m)
+    r.len()
+
+fn erased_pair_i64(i: i64) -> i64:
+    val r = pair(i)
+    r.len()
+
+fn erased_pair_class(n: Node) -> i64:
+    val r = pair(n)
+    r.len()
+
+fn erased_ident_class(n: Node) -> i64:
+    val r = ident(n)
+    r.v
+"""
+
+fn spec_rel_mir_with(enabled: bool) -> MirModule:
+    val source = SPEC_REL_SOURCE
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = enabled
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _SPEC_REL_ON: MirModule? = None
+var _SPEC_REL_OFF: MirModule? = None
+
+fn spec_rel_on() -> MirModule:
+    if not _SPEC_REL_ON.?:
+        _SPEC_REL_ON = Some(spec_rel_mir_with(true))
+    _SPEC_REL_ON.unwrap()
+
+fn spec_rel_off() -> MirModule:
+    if not _SPEC_REL_OFF.?:
+        _SPEC_REL_OFF = Some(spec_rel_mir_with(false))
+    _SPEC_REL_OFF.unwrap()
+
+fn spec_rel_counts(mir: MirModule, fn_name: text) -> [i64]:
+    """[rt_array_free calls, element-release loops, rt_free calls] of the named function; [-1, -1, -1] when missing."""
+    for function in mir.functions.values():
+        if function.name.ends_with(".{fn_name}"):
+            var array_free = 0
+            var loops = 0
+            var frees = 0
+            for block in function.blocks:
+                if (block.label ?? "") == "arrrel_cond":
+                    loops = loops + 1
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_array_free":
+                                        array_free = array_free + 1
+                                    if name == "rt_free":
+                                        frees = frees + 1
+                                case _: ()
+                        case _: ()
+            return [array_free, loops, frees]
+    [-1, -1, -1]
+
+fn spec_rel_pair(fn_name: text) -> [i64]:
+    val c = spec_rel_counts(spec_rel_on(), fn_name)
+    [c[0], c[1]]
+
+describe "caller releases a result of a redirected generic spec (#14298 twin, caller side)":
+    it "frees a fresh [S] result of pair$__spec_N with its elements":
+        expect(spec_rel_pair("drop_pair")).to_equal([1, 1])
+
+    it "frees a discarded spec call":
+        expect(spec_rel_pair("drop_pair_discarded")).to_equal([1, 1])
+
+    it "frees the entry-copied struct returned by ident$__spec_N":
+        # one more guarded rt_free than the same caller with the release off
+        val on = spec_rel_counts(spec_rel_on(), "drop_ident")
+        val off = spec_rel_counts(spec_rel_off(), "drop_ident")
+        expect(on[2] > off[2]).to_equal(true)
+
+    it "emits nothing without free_returned_structs":
+        expect(spec_rel_counts(spec_rel_off(), "drop_pair")).to_equal([0, 0, 0])
+
+describe "caller keeps a generic spec result that escapes or stayed erased":
+    it "keeps a result stored to a global or returned":
+        expect(spec_rel_pair("keep_pair_global")).to_equal([0, 0])
+        expect(spec_rel_pair("keep_pair_returned")).to_equal([0, 0])
+        val on = spec_rel_counts(spec_rel_on(), "keep_ident_global")
+        val off = spec_rel_counts(spec_rel_off(), "keep_ident_global")
+        expect(on[2] > off[2]).to_equal(false)
+
+    it "does not call a single-mention clone fresh (the element aliases the entry copy)":
+        # `[x]` is one mention: the element is not owned by the array alone
+        expect(spec_rel_counts(spec_rel_on(), "keep_one_single_mention")[1]).to_equal(0)
+
+    it "never frees an erased call: i64 and class T alias their argument":
+        expect(spec_rel_pair("erased_pair_i64")).to_equal([0, 0])
+        expect(spec_rel_pair("erased_pair_class")).to_equal([0, 0])
+        val on = spec_rel_counts(spec_rel_on(), "erased_ident_class")
+        val off = spec_rel_counts(spec_rel_off(), "erased_ident_class")
+        expect(on[2]).to_equal(off[2])

@@ -1,0 +1,271 @@
+# IMAP Command Builder
+# RFC 3501 — produces wire-ready text lines (CRLF-terminated)
+
+use std.nogc_sync_mut.imap.types.{
+    ImapCommand, ImapTag,
+    IMAP_CMD_CAPABILITY, IMAP_CMD_LOGIN, IMAP_CMD_SELECT,
+    IMAP_CMD_FETCH, IMAP_CMD_LOGOUT, IMAP_CMD_NOOP,
+    IMAP_CMD_STARTTLS, IMAP_CMD_LIST, IMAP_CMD_STORE, IMAP_CMD_SEARCH,
+    imap_tag_to_text
+}
+use std.common.base_encoding.utilities.{base_encoding_text_to_bytes, base_encoding_bytes_to_text}
+use std.common.base_encoding.base64.{base64_encode_bytes}
+use std.common.encoding.utf8.{text_codepoints}
+
+# =============================================================================
+# Low-level verb → wire-text mapping
+# =============================================================================
+
+pub fn imap_verb_name(verb: i64) -> text:
+    if verb == IMAP_CMD_CAPABILITY: return "CAPABILITY"
+    if verb == IMAP_CMD_LOGIN:      return "LOGIN"
+    if verb == IMAP_CMD_SELECT:     return "SELECT"
+    if verb == IMAP_CMD_FETCH:      return "FETCH"
+    if verb == IMAP_CMD_LOGOUT:     return "LOGOUT"
+    if verb == IMAP_CMD_NOOP:       return "NOOP"
+    if verb == IMAP_CMD_STARTTLS:   return "STARTTLS"
+    if verb == IMAP_CMD_LIST:       return "LIST"
+    if verb == IMAP_CMD_STORE:      return "STORE"
+    if verb == IMAP_CMD_SEARCH:     return "SEARCH"
+    return "NOOP"
+
+# Build the wire line for any ImapCommand.
+# Format: "<tag> <VERB> [<arg1> <arg2> ...]\r\n"
+# Arguments are sent as given (the caller owns their syntax), but one that
+# holds CR, LF or NUL is rejected: the result is "" instead of a second line.
+pub fn imap_build_command(cmd: ImapCommand) -> text:
+    val tag_text = imap_tag_to_text(cmd.tag)
+    val verb = imap_verb_name(cmd.verb)
+    val args = cmd.args
+    val nargs = args.len()
+    for arg in args:
+        if not imap_astring_is_sendable(arg):
+            return ""
+    if nargs == 0:
+        return "{tag_text} {verb}\r\n"
+    # Join args with spaces
+    var arg_str = args[0]
+    var i = 1
+    while i < nargs:
+        arg_str = "{arg_str} {args[i]}"
+        i = i + 1
+    return "{tag_text} {verb} {arg_str}\r\n"
+
+# =============================================================================
+# RFC 3501 §4.3 astring quoting
+#
+# A LOGIN password or a mailbox name is an `astring`: sent bare only when it is
+# a non-empty atom, otherwise as a quoted string with `\` and `"` escaped.
+# Interpolating it raw made "Sent Items" two arguments and let a password with
+# a space, quote or CRLF change the command.
+#
+# Rejection contract: CR, LF and NUL cannot be carried by an atom or a quoted
+# string (they need a `{n}` literal, which this builder does not emit). Such a
+# value is REJECTED, never rewritten: a password with a byte removed is a
+# different password. `imap_quote_astring` then returns "" and every
+# `imap_build_*` below returns "" (no wire line) when an argument is rejected;
+# "" is never a valid command, and the empty astring is the two bytes `""`.
+# Every value is quoted here: text the caller already wrapped in quotes is
+# data like any other (`"x"` is sent as `"\"x\""`), never passed through.
+# =============================================================================
+
+# True when `value` can be sent as an atom or a quoted string (no CR/LF/NUL).
+@allow(primitive_api) # reason: bool reports whether an IMAP astring can be sent without literal framing
+pub fn imap_astring_is_sendable(value: text) -> bool:
+    for raw in base_encoding_text_to_bytes(value):
+        val b = raw as i64
+        if b == 0 or b == 10 or b == 13:
+            return false
+    true
+
+fn _imap_is_atom(value: text, allow_wildcards: bool) -> bool:
+    val bytes = base_encoding_text_to_bytes(value)
+    if bytes.len() == 0:
+        return false
+    for raw in bytes:
+        val b = raw as i64
+        if b < 33 or b > 126:
+            return false
+        # ( ) { " \ ]
+        if b == 40 or b == 41 or b == 123 or b == 34 or b == 92 or b == 93:
+            return false
+        if (b == 37 or b == 42) and not allow_wildcards:
+            return false
+    true
+
+fn _imap_astring(value: text, allow_wildcards: bool) -> text:
+    if not imap_astring_is_sendable(value):
+        return ""
+    if _imap_is_atom(value, allow_wildcards):
+        return value
+    val esc_bs = value.replace("\\", "\\\\")
+    val esc_q = esc_bs.replace("\"", "\\\"")
+    "\"" + esc_q + "\""
+
+# The wire form of one astring argument, or "" when it is rejected.
+pub fn imap_quote_astring(value: text) -> text:
+    _imap_astring(value, false)
+
+fn _imap_flush_utf7(out: [u8], run: [u8]) -> [u8]:
+    var res = out
+    if run.len() == 0:
+        return res
+    res.push(38u8)
+    for b in base_encoding_text_to_bytes(base64_encode_bytes(run).replace("=", "").replace("/", ",")):
+        res.push(b)
+    res.push(45u8)
+    res
+
+# RFC 3501 §5.1.3 modified UTF-7 form of a Unicode mailbox name, for a name a
+# user typed (a name from a LIST reply is already in this form). US-ASCII is
+# kept, "&" becomes "&-", and every run of other characters becomes "&", the
+# modified BASE64 ("," for "/", no "=") of its UTF-16BE code units, then "-":
+# "INBOX" and "Sent Items" are unchanged, "Entwürfe" is "Entw&APw-rfe". ASCII
+# controls are kept as they are, so CR / LF / NUL are still rejected by
+# imap_quote_astring instead of being hidden inside BASE64.
+pub fn imap_mailbox_utf7(name: text) -> text:
+    var out: [u8] = []
+    var run: [u8] = []
+    for cp in text_codepoints(name):
+        if cp < 128:
+            out = _imap_flush_utf7(out, run)
+            run = []
+            out.push(cp as u8)
+            if cp == 38:
+                out.push(45u8)
+            continue
+        if cp >= 65536:
+            val v = cp - 65536
+            val hi = 55296 + (v >> 10)
+            val lo = 56320 + (v & 1023)
+            run.push((hi >> 8) as u8)
+            run.push((hi & 255) as u8)
+            run.push((lo >> 8) as u8)
+            run.push((lo & 255) as u8)
+        else:
+            run.push((cp >> 8) as u8)
+            run.push((cp & 255) as u8)
+    base_encoding_bytes_to_text(_imap_flush_utf7(out, run))
+
+# =============================================================================
+# RFC 3501 §9 sequence-set and FETCH item validation
+#
+# sequence-set = (seq-number / seq-range) *("," ...), seq-number = nz-number / "*".
+# FETCH items are checked to be one printable-ASCII line with balanced "()" and
+# "[]" and without string syntax (`"`, `\`, `{`, `}`), which covers every
+# fetch-att this stack sends; anything else is rejected, not repaired.
+# =============================================================================
+
+fn _imap_is_seq_number(token: text) -> bool:
+    if token == "*":
+        return true
+    val bytes = base_encoding_text_to_bytes(token)
+    val n = bytes.len()
+    if n == 0 or n > 10:
+        return false
+    if (bytes[0] as i64) == 48:
+        return false
+    for raw in bytes:
+        val b = raw as i64
+        if b < 48 or b > 57:
+            return false
+    true
+
+@allow(primitive_api) # reason: bool reports whether text matches the IMAP sequence-set grammar
+pub fn imap_sequence_set_is_valid(sequence_set: text) -> bool:
+    if sequence_set == "":
+        return false
+    for element in sequence_set.split(","):
+        val ends = element.split(":")
+        if ends.len() < 1 or ends.len() > 2:
+            return false
+        for one in ends:
+            if not _imap_is_seq_number(one):
+                return false
+    true
+
+@allow(primitive_api) # reason: bool reports whether text is a bounded, balanced IMAP FETCH item list
+pub fn imap_fetch_items_is_valid(items: text) -> bool:
+    val bytes = base_encoding_text_to_bytes(items)
+    val n = bytes.len()
+    if n == 0:
+        return false
+    if (bytes[0] as i64) == 32 or (bytes[n - 1] as i64) == 32:
+        return false
+    var parens = 0
+    var brackets = 0
+    for raw in bytes:
+        val b = raw as i64
+        if b < 32 or b > 126:
+            return false
+        if b == 34 or b == 92 or b == 123 or b == 125:
+            return false
+        if b == 40:
+            parens = parens + 1
+        if b == 41:
+            parens = parens - 1
+        if b == 91:
+            brackets = brackets + 1
+        if b == 93:
+            brackets = brackets - 1
+        if parens < 0 or brackets < 0 or brackets > 1:
+            return false
+    parens == 0 and brackets == 0
+
+# =============================================================================
+# Convenience builders
+# =============================================================================
+
+pub fn imap_build_capability(tag: ImapTag) -> text:
+    val tag_text = imap_tag_to_text(tag)
+    return "{tag_text} CAPABILITY\r\n"
+
+pub fn imap_build_login(tag: ImapTag, username: text, password: text) -> text:
+    val tag_text = imap_tag_to_text(tag)
+    val user_arg = imap_quote_astring(username)
+    val pass_arg = imap_quote_astring(password)
+    if user_arg == "" or pass_arg == "":
+        return ""
+    return "{tag_text} LOGIN {user_arg} {pass_arg}\r\n"
+
+pub fn imap_build_select(tag: ImapTag, mailbox: text) -> text:
+    val tag_text = imap_tag_to_text(tag)
+    val mailbox_arg = imap_quote_astring(mailbox)
+    if mailbox_arg == "":
+        return ""
+    return "{tag_text} SELECT {mailbox_arg}\r\n"
+
+pub fn imap_build_fetch(tag: ImapTag, sequence_set: text, items: text) -> text:
+    if not imap_sequence_set_is_valid(sequence_set) or not imap_fetch_items_is_valid(items):
+        return ""
+    val tag_text = imap_tag_to_text(tag)
+    return "{tag_text} FETCH {sequence_set} {items}\r\n"
+
+pub fn imap_build_logout(tag: ImapTag) -> text:
+    val tag_text = imap_tag_to_text(tag)
+    return "{tag_text} LOGOUT\r\n"
+
+pub fn imap_build_noop(tag: ImapTag) -> text:
+    val tag_text = imap_tag_to_text(tag)
+    return "{tag_text} NOOP\r\n"
+
+pub fn imap_build_starttls(tag: ImapTag) -> text:
+    val tag_text = imap_tag_to_text(tag)
+    return "{tag_text} STARTTLS\r\n"
+
+# LIST: both arguments go through the astring quoting; only the `%` / `*`
+# wildcards of an otherwise atom-safe argument stay bare.
+pub fn imap_build_list(tag: ImapTag, reference: text, mailbox_pattern: text) -> text:
+    val tag_text = imap_tag_to_text(tag)
+    val ref_arg = _imap_astring(reference, true)
+    val pattern_arg = _imap_astring(mailbox_pattern, true)
+    if ref_arg == "" or pattern_arg == "":
+        return ""
+    return "{tag_text} LIST {ref_arg} {pattern_arg}\r\n"
+
+# RFC 3501 §6.4.8: "UID FETCH <uid-set> <items>" — the sequence set is a UID set.
+pub fn imap_build_uid_fetch(tag: ImapTag, uid_set: text, items: text) -> text:
+    if not imap_sequence_set_is_valid(uid_set) or not imap_fetch_items_is_valid(items):
+        return ""
+    val tag_text = imap_tag_to_text(tag)
+    return "{tag_text} UID FETCH {uid_set} {items}\r\n"

@@ -1,0 +1,141 @@
+# @req REQ-PERF-ENTRY-OBJECT-731
+# @cover src/compiler/50.mir/text_extern_abi.spl
+# @cover src/app/cli/native_build_output_plan.spl
+# @cover src/lib/common/cache_host_authority_v1.spl
+# @tag: unit, compiler, driver, entry-object
+"""
+Portable unit regression tests for TODO #731 (native entry-object publication):
+1. `[u8]` data-pointer ABI registry covers `rt_cache_host_pread_receipt_v1` and `rt_cache_host_write_temp_v1`
+2. `--emit-entry-object` / `SIMPLE_NATIVE_BUILD_EMIT_OBJECT=entry` scheduling exclusion predicate
+3. `cache_host_pread_receipt_v1` and `cache_host_pread_sealed_v2` fail closed (`-1`) on invalid handles/offsets and under the interpreter during the rc.76 bootstrap-compat window
+4. Positive-handle published and sealed objects verify real handle creation and either fail closed (`-1`) under the interpreter or read verified bytes in place into `&mut [u8]` on compiled Stage-3b+ native runtimes
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use app.io.file_ops.{path_absolute}
+use compiler.mir.text_extern_abi.{byte_array_data_ptr_arg_indices, text_arg_indices}
+use app.cli.native_build_output_plan.{native_build_emit_entry_object_requested_v1}
+use std.common.cache_host_authority_v1.{
+    CacheObjectAuthorityV1,
+    CacheHostSealedObjectV2,
+    cache_host_open_root_v1,
+    cache_host_root_valid_v1,
+    cache_host_secure_temp_v1,
+    cache_host_temp_valid_v1,
+    cache_host_write_temp_v1,
+    cache_host_publish_noreplace_v1,
+    cache_host_open_read_v1,
+    cache_host_object_valid_v1,
+    cache_host_size_v1,
+    cache_host_pread_receipt_v1,
+    cache_host_close_object_v1,
+    cache_host_close_root_v1,
+    cache_host_publish_retained_noreplace_v2,
+    cache_host_sealed_status_v2,
+    cache_host_pread_sealed_v2,
+    cache_host_close_sealed_v2
+}
+
+@unsafe(reason: "raw runtime ABI for rt_is_interpreter_runtime", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+
+fn _spec_is_interpreter() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+
+describe "P1 #731 native entry-object publication ABI and pool exclusion":
+    it "registers byte-array data-pointer ABI lowering for cache host read/write externs":
+        step("Verify pread and write_temp register index [2] while non-buffer externs return None")
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_pread_receipt_v1").unwrap()).to_equal([2])
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_write_temp_v1").unwrap()).to_equal([2])
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_open_root_v1").?).to_equal(false)
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_size_v1").?).to_equal(false)
+        expect(byte_array_data_ptr_arg_indices("rt_file_write_bytes").?).to_equal(false)
+        # Ensure text (ptr, len) table remains disjoint from byte-array data-ptr entries
+        expect(text_arg_indices("rt_cache_host_pread_receipt_v1").?).to_equal(false)
+        expect(text_arg_indices("rt_cache_host_write_temp_v1").?).to_equal(false)
+
+    it "detects --emit-entry-object flag and SIMPLE_NATIVE_BUILD_EMIT_OBJECT=entry for pool exclusion":
+        step("Check positive and negative scheduling predicates for entry-object emit lane")
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "--emit-entry-object", "src/main.spl"], "")).to_equal(true)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "src/main.spl"], "entry")).to_equal(true)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "--emit-object", "src/main.spl"], "")).to_equal(false)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "src/main.spl"], "1")).to_equal(false)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "src/main.spl"], "archive")).to_equal(false)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "src/main.spl"], "")).to_equal(false)
+
+    it "fails closed on invalid handles and negative offsets for cache_host_pread wrappers":
+        step("Call pread wrappers with &mut [u8] on invalid handles and negative offset and verify -1 status")
+        var buf: [u8] = [0u8, 0u8, 0u8, 0u8]
+        val bad_obj = CacheObjectAuthorityV1(opaque_handle: -1)
+        val zero_obj = CacheObjectAuthorityV1(opaque_handle: 0)
+        val bad_sealed = CacheHostSealedObjectV2(opaque_handle: -1)
+        expect(cache_host_pread_receipt_v1(bad_obj, 0, &mut buf)).to_equal(-1)
+        expect(cache_host_pread_receipt_v1(zero_obj, 0, &mut buf)).to_equal(-1)
+        expect(cache_host_pread_receipt_v1(CacheObjectAuthorityV1(opaque_handle: 1), -1, &mut buf)).to_equal(-1)
+        expect(cache_host_pread_sealed_v2(bad_sealed, 0, &mut buf)).to_equal(-1)
+        expect(buf.len()).to_equal(4)
+
+    it "handles positive-handle published and sealed pread cleanly across interpreter and native lanes":
+        step("Verify positive-handle pread never throws an interpreter borrow error and reads verified bytes when host root authority is available")
+        var pos_buf: [u8] = [0u8, 0u8, 0u8, 0u8]
+        var pos_sealed_buf: [u8] = [0u8, 0u8, 0u8, 0u8]
+        val unalloc_obj = CacheObjectAuthorityV1(opaque_handle: 999999)
+        val unalloc_sealed = CacheHostSealedObjectV2(opaque_handle: 999999)
+        expect(cache_host_pread_receipt_v1(unalloc_obj, 0, &mut pos_buf)).to_equal(-1)
+        expect(cache_host_pread_sealed_v2(unalloc_sealed, 0, &mut pos_sealed_buf)).to_equal(-1)
+        expect(pos_buf.len()).to_equal(4)
+        expect(pos_sealed_buf.len()).to_equal(4)
+
+        val rel_dir = "build/test/entry_obj_pread_spec"
+        _ = dir_remove_all(rel_dir)
+        expect(dir_create_all(rel_dir)).to_equal(true)
+        var root_dir = path_absolute(rel_dir).replace("\\", "/")
+        while root_dir.ends_with("/"):
+            root_dir = root_dir.substring(0, root_dir.byte_len() - 1)
+        val root = cache_host_open_root_v1(root_dir)
+        if cache_host_root_valid_v1(root):
+            val payload: [u8] = [65u8, 66u8, 67u8, 68u8]
+            val tmp_pub = cache_host_secure_temp_v1(root)
+            expect(cache_host_temp_valid_v1(tmp_pub)).to_equal(true)
+            expect(cache_host_write_temp_v1(tmp_pub, 0, payload)).to_equal(4)
+            expect(cache_host_publish_noreplace_v1(tmp_pub, "pub.bin")).to_equal(1)
+
+            val obj = cache_host_open_read_v1(root, "pub.bin")
+            expect(cache_host_object_valid_v1(obj)).to_equal(true)
+            expect(obj.opaque_handle > 0).to_equal(true)
+            expect(cache_host_size_v1(obj, 64)).to_equal(4)
+
+            val tmp_sealed = cache_host_secure_temp_v1(root)
+            expect(cache_host_temp_valid_v1(tmp_sealed)).to_equal(true)
+            expect(cache_host_write_temp_v1(tmp_sealed, 0, payload)).to_equal(4)
+            val sealed = cache_host_publish_retained_noreplace_v2(tmp_sealed, "sealed.bin")
+            expect(cache_host_sealed_status_v2(sealed) > 0).to_equal(true)
+
+            var buf: [u8] = [0u8, 0u8, 0u8, 0u8]
+            var sealed_buf: [u8] = [0u8, 0u8, 0u8, 0u8]
+            if _spec_is_interpreter():
+                expect(cache_host_pread_receipt_v1(obj, 0, &mut buf)).to_equal(-1)
+                expect(cache_host_pread_sealed_v2(sealed, 0, &mut sealed_buf)).to_equal(-1)
+            else:
+                expect(cache_host_pread_receipt_v1(obj, 0, &mut buf)).to_equal(4)
+                expect(buf).to_equal(payload)
+                var small: [u8] = [0u8, 0u8]
+                expect(cache_host_pread_receipt_v1(obj, 0, &mut small)).to_equal(-1)
+                expect(cache_host_pread_receipt_v1(obj, 1, &mut buf)).to_equal(-1)
+                expect(cache_host_pread_sealed_v2(sealed, 0, &mut sealed_buf)).to_equal(4)
+                expect(sealed_buf).to_equal(payload)
+
+            _ = cache_host_close_object_v1(obj)
+            _ = cache_host_close_sealed_v2(sealed)
+            _ = cache_host_close_root_v1(root)
+        else:
+            expect(root.opaque_handle).to_equal(-1)
+        _ = dir_remove_all(rel_dir)

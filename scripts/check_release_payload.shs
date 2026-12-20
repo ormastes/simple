@@ -1,0 +1,462 @@
+#!/bin/sh
+# Validate release licenses, exclusions, and byte-identical bundled fonts.
+
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+FONT_SOURCE=${RELEASE_PAYLOAD_FONT_SOURCE_DIR:-$REPO_ROOT/assets/fonts}
+MODE=""
+TARGET=""
+TMP=""
+REQUIRE_BOOTSTRAP_RUNTIME_SYMBOLS=0
+REQUIRE_CRANELIFT_AOT_PROVIDER=0
+SKIP_BOOTSTRAP_RUNTIME_SYMBOLS=0
+
+fail() {
+    echo "[FAIL] $*" >&2
+    exit 1
+}
+
+usage() {
+    echo "usage: $0 --dir <directory> | --tar <archive> [--require-bootstrap-runtime-symbols | --require-cranelift-aot-provider | --skip-bootstrap-runtime-symbols]" >&2
+    exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --dir|--tar)
+            [ "$#" -ge 2 ] || usage
+            [ -z "$MODE" ] || usage
+            MODE=${1#--}
+            TARGET=$2
+            shift 2
+            ;;
+        --require-bootstrap-runtime-symbols)
+            REQUIRE_BOOTSTRAP_RUNTIME_SYMBOLS=1
+            shift
+            ;;
+        --require-cranelift-aot-provider)
+            REQUIRE_CRANELIFT_AOT_PROVIDER=1
+            REQUIRE_BOOTSTRAP_RUNTIME_SYMBOLS=1
+            shift
+            ;;
+        --skip-bootstrap-runtime-symbols)
+            SKIP_BOOTSTRAP_RUNTIME_SYMBOLS=1
+            shift
+            ;;
+        --help|-h) usage ;;
+        *) usage ;;
+    esac
+done
+[ -n "$MODE" ] && [ -n "$TARGET" ] || usage
+if [ "$REQUIRE_BOOTSTRAP_RUNTIME_SYMBOLS" -eq 1 ] && [ "$SKIP_BOOTSTRAP_RUNTIME_SYMBOLS" -eq 1 ]; then
+    usage
+fi
+
+cleanup() {
+    [ -z "$TMP" ] || rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+if [ "$MODE" = "dir" ]; then
+    [ -d "$TARGET" ] || fail "directory not found: $TARGET"
+    PAYLOAD_ROOT=$TARGET
+else
+    [ -f "$TARGET" ] || fail "archive not found: $TARGET"
+    # /c/... form: GNU tar under Git Bash reads a C:/... archive name as a remote host.
+    TARGET="$(CDPATH= cd -- "$(dirname -- "$TARGET")" && pwd -P)/$(basename -- "$TARGET")"
+    TMP=$(mktemp -d "${TMPDIR:-/tmp}/simple-release-payload.XXXXXX")
+    tar -tf "$TARGET" > "$TMP/entries"
+    sed 's#\\#/#g; s#^\./##' "$TMP/entries" > "$TMP/normalized-entries"
+    flat_root=0
+    if grep -F -x LICENSE "$TMP/normalized-entries" >/dev/null; then
+        flat_root=1
+    fi
+    top_root=""
+    while IFS= read -r normalized; do
+        case "$normalized" in
+            '' ) continue ;;
+            ..|/*|../*|*/../*|*/..) fail "unsafe archive path: $normalized" ;;
+        esac
+        top=${normalized%%/*}
+        if [ -z "$top_root" ]; then
+            top_root=$top
+        elif [ "$flat_root" -eq 0 ] && [ "$top_root" != "$top" ]; then
+            fail "archive has multiple top-level payload roots"
+        fi
+    done < "$TMP/normalized-entries"
+
+    tar -tvf "$TARGET" > "$TMP/verbose-entries"
+    while IFS= read -r record; do
+        case "$record" in
+            h*) fail "archive hardlink entries are not allowed" ;;
+            l*)
+                case "$record" in *' -> '*) ;; *) fail "unparseable archive symlink" ;; esac
+                target=${record##* -> }
+                member_record=${record% -> *}
+                member=${member_record##* }
+                member=$(printf '%s\n' "$member" | sed 's#\\#/#g; s#^\./##')
+                case "$target" in /*|*\\*) fail "unsafe archive symlink: $member -> $target" ;; esac
+                min_depth=0
+                [ "$flat_root" -eq 1 ] || min_depth=1
+                directory=${member%/*}
+                [ "$directory" != "$member" ] || directory=""
+                if ! awk -v path="$directory/$target" -v minimum="$min_depth" 'BEGIN {
+                    count = split(path, part, "/")
+                    depth = 0
+                    for (i = 1; i <= count; i++) {
+                        if (part[i] == "" || part[i] == ".") continue
+                        if (part[i] == "..") {
+                            if (depth <= minimum) exit 1
+                            depth--
+                        } else {
+                            depth++
+                        }
+                    }
+                }'; then
+                    fail "archive symlink escapes payload root: $member -> $target"
+                fi
+                ;;
+        esac
+    done < "$TMP/verbose-entries"
+
+    mkdir "$TMP/root"
+    tar -xf "$TARGET" -C "$TMP/root"
+    if [ "$flat_root" -eq 1 ]; then
+        PAYLOAD_ROOT=$TMP/root
+    else
+        [ -n "$top_root" ] || fail "archive payload root not found"
+        PAYLOAD_ROOT=$TMP/root/$top_root
+    fi
+fi
+
+[ -f "$PAYLOAD_ROOT/LICENSE" ] || fail "missing root LICENSE"
+[ -f "$PAYLOAD_ROOT/THIRD_PARTY_NOTICES.md" ] || fail "missing root THIRD_PARTY_NOTICES.md"
+cmp -s "$REPO_ROOT/LICENSE" "$PAYLOAD_ROOT/LICENSE" || fail "root LICENSE differs from repository"
+cmp -s "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$PAYLOAD_ROOT/THIRD_PARTY_NOTICES.md" || fail "root THIRD_PARTY_NOTICES.md differs from repository"
+
+if ! (cd "$PAYLOAD_ROOT" && find . -print) | while IFS= read -r entry; do
+    entry=${entry#./}
+    case "/$entry/" in
+        */src/app/vscode_extension/node_modules/*|*/src/app/vscode_extension/.vscode-test/*|*/src/compiler_rust/target/*|*/config/t32/libXp.so.6/*|*/config/t32/libjpeg.so.62.0.0/*)
+            echo "forbidden payload entry: $entry" >&2
+            exit 1
+            ;;
+    esac
+done; then
+    fail "release payload contains development-only files"
+fi
+
+require_fonts=0
+case "$(basename "$TARGET")" in
+    simple-bootstrap-*|simple-full-*) require_fonts=1 ;;
+esac
+if [ -d "$PAYLOAD_ROOT/assets/fonts" ]; then
+    require_fonts=1
+fi
+
+if [ "$require_fonts" -eq 1 ]; then
+    [ -d "$FONT_SOURCE" ] || fail "font source not found: $FONT_SOURCE"
+    [ -d "$PAYLOAD_ROOT/assets/fonts" ] || fail "missing bundled assets/fonts"
+    [ -z "$(find "$PAYLOAD_ROOT/assets/fonts" -type l -print -quit)" ] || fail "bundled font tree contains symlinks"
+
+    LIST_DIR=${TMP:-$(mktemp -d "${TMPDIR:-/tmp}/simple-release-payload.XXXXXX")}
+    if [ -z "$TMP" ]; then TMP=$LIST_DIR; fi
+    (cd "$FONT_SOURCE" && find . -type f -print | sed 's#^\./##' | LC_ALL=C sort) > "$LIST_DIR/source-fonts"
+    (cd "$PAYLOAD_ROOT/assets/fonts" && find . -type f -print | sed 's#^\./##' | LC_ALL=C sort) > "$LIST_DIR/payload-fonts"
+    cmp -s "$LIST_DIR/source-fonts" "$LIST_DIR/payload-fonts" || fail "bundled font path set differs from repository"
+    while IFS= read -r relative; do
+        cmp -s "$FONT_SOURCE/$relative" "$PAYLOAD_ROOT/assets/fonts/$relative" || fail "bundled font bytes differ: $relative"
+    done < "$LIST_DIR/source-fonts"
+fi
+
+payload_phase=""
+if [ -f "$PAYLOAD_ROOT/PHASE" ]; then
+    payload_phase=$(tr -d '[:space:]' < "$PAYLOAD_ROOT/PHASE" 2>/dev/null || true)
+fi
+
+payload_variant=""
+if [ -f "$PAYLOAD_ROOT/BUILD_VARIANT" ]; then
+    payload_variant=$(tr -d '[:space:]' < "$PAYLOAD_ROOT/BUILD_VARIANT" 2>/dev/null || true)
+fi
+
+runtime_bin=""
+if [ -f "$PAYLOAD_ROOT/bin/simple-runtime" ]; then
+    runtime_bin="$PAYLOAD_ROOT/bin/simple-runtime"
+elif [ -f "$PAYLOAD_ROOT/bin/simple.exe" ]; then
+    runtime_bin="$PAYLOAD_ROOT/bin/simple.exe"
+fi
+
+check_bootstrap_symbols=0
+if [ "$SKIP_BOOTSTRAP_RUNTIME_SYMBOLS" -eq 1 ]; then
+    check_bootstrap_symbols=0
+elif [ "$REQUIRE_BOOTSTRAP_RUNTIME_SYMBOLS" -eq 1 ]; then
+    check_bootstrap_symbols=1
+else
+    case "$payload_phase" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ "$payload_phase" -ge 2 ] && [ "$payload_variant" != "debug" ] && [ -n "$runtime_bin" ]; then
+                check_bootstrap_symbols=1
+            fi
+            ;;
+    esac
+fi
+
+resolve_symbol_reader() {
+    if [ -n "${RELEASE_PAYLOAD_NM:-}" ]; then
+        if command -v "$RELEASE_PAYLOAD_NM" >/dev/null 2>&1 || [ -x "$RELEASE_PAYLOAD_NM" ]; then
+            printf '%s\n' "$RELEASE_PAYLOAD_NM"
+            return 0
+        fi
+        return 1
+    fi
+    if [ -r "$REPO_ROOT/scripts/lib/resolve-llvm-nm.shs" ]; then
+        # shellcheck source=lib/resolve-llvm-nm.shs
+        . "$REPO_ROOT/scripts/lib/resolve-llvm-nm.shs"
+        _sr_nm=$(LLVM_NM_HOST_ENV="${LLVM_NM_HOST_ENV:-$REPO_ROOT/scripts/setup/host-env.shs}" resolve_llvm_nm 2>/dev/null || true)
+        if [ -n "$_sr_nm" ]; then
+            printf '%s\n' "$_sr_nm"
+            return 0
+        fi
+    fi
+    for _sr_cand in llvm-nm nm readelf llvm-readobj; do
+        if command -v "$_sr_cand" >/dev/null 2>&1; then
+            if "$_sr_cand" --version >/dev/null 2>&1 || "$_sr_cand" -V >/dev/null 2>&1; then
+                printf '%s\n' "$_sr_cand"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+if [ "$check_bootstrap_symbols" -eq 1 ]; then
+    [ -n "$runtime_bin" ] && [ -f "$runtime_bin" ] || fail "missing bootstrap release runtime binary (expected bin/simple-runtime or bin/simple.exe)"
+
+    if [ -z "$TMP" ]; then
+        TMP=$(mktemp -d "${TMPDIR:-/tmp}/simple-release-payload.XXXXXX")
+    fi
+    SYM_TMP="$TMP/symcheck"
+    mkdir -p "$SYM_TMP"
+
+    reader_bin=""
+    if ! reader_bin=$(resolve_symbol_reader); then
+        if [ "$REQUIRE_BOOTSTRAP_RUNTIME_SYMBOLS" -eq 1 ]; then
+            echo "[ERROR] no symbol reader available for bootstrap runtime symbol verification (tried RELEASE_PAYLOAD_NM, resolve_llvm_nm, llvm-nm, nm, readelf, llvm-readobj)" >&2
+            exit 2
+        fi
+        reader_bin=""
+    fi
+
+    if [ -n "$reader_bin" ]; then
+        reader_base=$(basename -- "$reader_bin")
+        reader_kind="nm"
+        case "$reader_base" in
+            *readelf*) reader_kind="readelf" ;;
+            *llvm-readobj*|*readobj*) reader_kind="llvm-readobj" ;;
+        esac
+
+        extra_readobj=""
+        if [ -z "${RELEASE_PAYLOAD_NM:-}" ]; then
+            reader_dir=$(dirname -- "$reader_bin")
+            for _ro in "$reader_dir/llvm-readobj" "$reader_dir/llvm-readobj.exe" "llvm-readobj"; do
+                if command -v "$_ro" >/dev/null 2>&1 || [ -x "$_ro" ]; then
+                    extra_readobj=$_ro
+                    break
+                fi
+            done
+        fi
+
+        reader_ok=0
+        : > "$SYM_TMP/raw-syms"
+        case "$reader_kind" in
+            readelf)
+                if "$reader_bin" -Ws "$runtime_bin" > "$SYM_TMP/raw-syms" 2>"$SYM_TMP/reader.err"; then
+                    reader_ok=1
+                fi
+                ;;
+            llvm-readobj)
+                if "$reader_bin" --coff-exports "$runtime_bin" > "$SYM_TMP/raw-syms" 2>"$SYM_TMP/reader.err"; then
+                    reader_ok=1
+                fi
+                if "$reader_bin" --symbols "$runtime_bin" >> "$SYM_TMP/raw-syms" 2>/dev/null; then
+                    reader_ok=1
+                fi
+                ;;
+            *)
+                if "$reader_bin" "$runtime_bin" > "$SYM_TMP/raw-syms" 2>"$SYM_TMP/reader.err"; then
+                    reader_ok=1
+                fi
+                if [ -z "${RELEASE_PAYLOAD_NM:-}" ]; then
+                    "$reader_bin" -D "$runtime_bin" >> "$SYM_TMP/raw-syms" 2>/dev/null || true
+                    if [ -n "$extra_readobj" ]; then
+                        if "$extra_readobj" --coff-exports "$runtime_bin" >> "$SYM_TMP/raw-syms" 2>/dev/null; then
+                            reader_ok=1
+                        fi
+                        "$extra_readobj" --symbols "$runtime_bin" >> "$SYM_TMP/raw-syms" 2>/dev/null || true
+                    fi
+                fi
+                ;;
+        esac
+
+        if [ "$reader_ok" -ne 1 ]; then
+            if [ "$REQUIRE_BOOTSTRAP_RUNTIME_SYMBOLS" -eq 1 ]; then
+                fail "symbol reader ($reader_bin) failed to inspect $runtime_bin"
+            fi
+            : > "$SYM_TMP/defined-syms"
+        else
+            awk '
+                function emit(raw,    name) {
+                    name = raw
+                    sub(/@.*$/, "", name)
+                    print name
+                    if (name ~ /^_(spl|rt)_/) {
+                        sub(/^_/, "", name)
+                        print name
+                    }
+                }
+                {
+                    line = $0
+                    sub(/\r$/, "", line)
+                }
+                /^[[:space:]]*Export[[:space:]]*\{[[:space:]]*$/ {
+                    in_export = 1
+                    in_symbol = 0
+                    sym_name = ""
+                    sym_undef = 0
+                    next
+                }
+                /^[[:space:]]*Symbol[[:space:]]*\{[[:space:]]*$/ {
+                    in_symbol = 1
+                    in_export = 0
+                    sym_name = ""
+                    sym_undef = 0
+                    next
+                }
+                in_export || in_symbol {
+                    if (line ~ /^[[:space:]]*Name:[[:space:]]*/) {
+                        tmp = line
+                        sub(/^[[:space:]]*Name:[[:space:]]*/, "", tmp)
+                        sub(/[[:space:]]+$/, "", tmp)
+                        sym_name = tmp
+                        next
+                    }
+                    if (in_symbol && line ~ /^[[:space:]]*Section:[[:space:]]*(IMAGE_SYM_UNDEFINED|IMAGE_SYM_DEBUG)/) {
+                        sym_undef = 1
+                        next
+                    }
+                    if (line ~ /^[[:space:]]*\}[[:space:]]*$/) {
+                        if (in_export && sym_name != "") {
+                            emit(sym_name)
+                        } else if (in_symbol && sym_name != "" && !sym_undef) {
+                            emit(sym_name)
+                        }
+                        in_export = 0
+                        in_symbol = 0
+                        sym_name = ""
+                        sym_undef = 0
+                        next
+                    }
+                    next
+                }
+                {
+                    $0 = line
+                    if (NF == 0) next
+                    if ($1 ~ /^[0-9]+:$/ && NF >= 8) {
+                        if ($4 ~ /^(FUNC|OBJECT|IFUNC|NOTYPE)$/) {
+                            is_und = 0
+                            for (i = 5; i < NF; i++) {
+                                if ($i == "UND") {
+                                    is_und = 1
+                                    break
+                                }
+                            }
+                            if (!is_und) emit($NF)
+                        }
+                        next
+                    }
+                    if ($0 ~ /(FUNC|OBJECT|IFUNC)[[:space:]]+(GLOBAL|LOCAL|WEAK)/ && $0 !~ /[[:space:]]UND([[:space:]]|$)/) {
+                        emit($NF)
+                        next
+                    }
+                    if (NF >= 3 && $2 ~ /^[TtDdBbRrWwVvGgSsIiAa]$/) {
+                        emit($3)
+                        next
+                    }
+                    if (NF == 2 && $1 ~ /^[TtDdBbRrWwVvGgSsIiAa]$/) {
+                        emit($2)
+                        next
+                    }
+                }
+            ' "$SYM_TMP/raw-syms" > "$SYM_TMP/defined-syms"
+        fi
+
+        defined_count=$(wc -l < "$SYM_TMP/defined-syms" | tr -d '[:space:]')
+        if [ "$REQUIRE_BOOTSTRAP_RUNTIME_SYMBOLS" -eq 1 ] && [ "$defined_count" -eq 0 ]; then
+            fail "runtime binary $(basename -- "$runtime_bin") has no symbol table (stripped or PE without exports/symbols)"
+        fi
+
+        enforce_symbols=0
+        if [ "$REQUIRE_BOOTSTRAP_RUNTIME_SYMBOLS" -eq 1 ]; then
+            enforce_symbols=1
+        elif [ "$defined_count" -ge 16 ]; then
+            enforce_symbols=1
+        fi
+
+        if [ "$enforce_symbols" -eq 1 ]; then
+            required_syms=""
+            set --
+            for _sd in "$PAYLOAD_ROOT/src/compiler" "$PAYLOAD_ROOT/src/lib" "$PAYLOAD_ROOT/src/app"; do
+                [ -d "$_sd" ] && set -- "$@" "$_sd"
+            done
+            if [ "$#" -eq 0 ] && [ -d "$PAYLOAD_ROOT/src" ]; then
+                set -- "$PAYLOAD_ROOT/src"
+            fi
+            if [ "$#" -gt 0 ]; then
+                find "$@" -type f -name '*.spl' -exec grep -E -h 'spl_cranelift_new_aot_module_config_v2|rt_string_from_byte_array|rt_process_exists' {} + > "$SYM_TMP/src-hits" 2>/dev/null || true
+                for _sym in spl_cranelift_new_aot_module_config_v2 rt_string_from_byte_array rt_process_exists; do
+                    if grep -F -q -- "$_sym" "$SYM_TMP/src-hits" 2>/dev/null; then
+                        required_syms="$required_syms $_sym"
+                    fi
+                done
+            fi
+
+            if [ "$REQUIRE_CRANELIFT_AOT_PROVIDER" -eq 1 ]; then
+                case " $required_syms " in
+                    *" spl_cranelift_new_aot_module_config_v2 "*) ;;
+                    *) required_syms="$required_syms spl_cranelift_new_aot_module_config_v2" ;;
+                esac
+            fi
+
+            missing_syms=""
+            for _sym in $required_syms; do
+                if ! grep -F -x -- "$_sym" "$SYM_TMP/defined-syms" >/dev/null 2>&1; then
+                    missing_syms="$missing_syms $_sym"
+                fi
+            done
+
+            if [ -n "$missing_syms" ]; then
+                fail "bootstrap runtime binary $(basename -- "$runtime_bin") missing required defined symbol(s) referenced by payload sources:$missing_syms"
+            fi
+
+            if [ "$REQUIRE_CRANELIFT_AOT_PROVIDER" -eq 1 ]; then
+                has_cranelift_backend=0
+                if [ -d "$PAYLOAD_ROOT/lib/backends" ]; then
+                    for _cb in "$PAYLOAD_ROOT"/lib/backends/*cranelift*; do
+                        if [ -f "$_cb" ]; then
+                            has_cranelift_backend=1
+                            break
+                        fi
+                    done
+                fi
+                if [ "$has_cranelift_backend" -eq 0 ] && grep -F -x -- "rt_trap_unimplemented" "$SYM_TMP/defined-syms" >/dev/null 2>&1; then
+                    fail "bootstrap runtime binary $(basename -- "$runtime_bin") defines core-c-bootstrap trap stub rt_trap_unimplemented without a Cranelift backend plugin under lib/backends/*cranelift*"
+                fi
+            fi
+        fi
+    fi
+fi
+
+echo "[OK] release payload validation passed for $TARGET"

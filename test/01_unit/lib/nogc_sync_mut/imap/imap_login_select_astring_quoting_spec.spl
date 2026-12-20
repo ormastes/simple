@@ -1,0 +1,67 @@
+# @bug imap_login_select_unquoted_astring_2026-12-11
+"""
+## Purpose and audience
+Reproducer for `doc/08_tracking/bug/imap_login_select_unquoted_astring_2026-12-11.md`
+(fixes `a293c75210c`, `b32a5143279`, `9495b0d9db2`). For stdlib maintainers.
+
+`imap_build_login` and `imap_build_select` once put their arguments on the
+command line as given. RFC 3501 §4.3 makes them astrings: a password with a
+space or a quote was split by the server, and a folder such as `Sent Items`
+could not be opened. Each argument must now arrive as exactly one astring.
+
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/imap/imap_login_select_astring_quoting_spec.spl
+
+## Compatibility and limitations
+Pure command builders, no network. Non-ASCII values are quoted as given;
+RFC 3501 does not promise that servers accept them.
+
+## Verification guidance and troubleshooting
+RED shows the wire text that was built. A bare `LOGIN user my pass` means the
+quoting step was lost.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.imap.{ImapTag, imap_build_login, imap_build_select, imap_quote_astring}
+
+# @manual_section: primary
+describe "IMAP LOGIN and SELECT arguments":
+    it "sends a password with a space as one quoted string":
+        step("Build LOGIN for user `ada` with the password `my pass`")
+        val line = imap_build_login(ImapTag(seq: 1), "ada", "my pass")
+        step("Check the wire text")
+        expect(line).to_equal("A1 LOGIN ada \"my pass\"\r\n")
+
+    it "escapes a quote and a backslash inside the password":
+        step("Build LOGIN with the password `s3 cr\"et\\x`")
+        val line = imap_build_login(ImapTag(seq: 2), "ada", "s3 cr\"et\\x")
+        step("Check that both characters are backslash-escaped inside the quotes")
+        expect(line).to_equal("A2 LOGIN ada \"s3 cr\\\"et\\\\x\"\r\n")
+
+    it "quotes a user name that has a space":
+        step("Build LOGIN for the user `ada lovelace`")
+        val line = imap_build_login(ImapTag(seq: 3), "ada lovelace", "pw")
+        step("Check the wire text")
+        expect(line).to_equal("A3 LOGIN \"ada lovelace\" pw\r\n")
+
+    it "opens a folder whose name has a space":
+        step("Build SELECT for the folder `Sent Items`")
+        val line = imap_build_select(ImapTag(seq: 4), "Sent Items")
+        step("Check that the name is one quoted argument")
+        expect(line).to_equal("A4 SELECT \"Sent Items\"\r\n")
+
+    it "quotes every character that would end or split an atom":
+        step("Quote one value for each of: ( ) \{ % * ] and space")
+        expect(imap_quote_astring("a(b")).to_equal("\"a(b\"")
+        expect(imap_quote_astring("a)b")).to_equal("\"a)b\"")
+        expect(imap_quote_astring("a\{b")).to_equal("\"a\{b\"")
+        expect(imap_quote_astring("a%b")).to_equal("\"a%b\"")
+        expect(imap_quote_astring("a*b")).to_equal("\"a*b\"")
+        expect(imap_quote_astring("a]b")).to_equal("\"a]b\"")
+        expect(imap_quote_astring("a b")).to_equal("\"a b\"")
+
+    it "sends an empty password as an empty quoted string":
+        step("Build LOGIN with an empty password")
+        val line = imap_build_login(ImapTag(seq: 5), "ada", "")
+        step("Check that the argument is still present")
+        expect(line).to_equal("A5 LOGIN ada \"\"\r\n")

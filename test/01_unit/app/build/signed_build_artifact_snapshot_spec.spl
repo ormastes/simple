@@ -1,0 +1,55 @@
+use app.build.signed_build_artifact_snapshot.{
+    snapshot_signed_build_artifact_v2, signed_build_snapshot_release_v1}
+use app.io.mod.{cwd, dir_create_all, file_atomic_write, file_read,
+    file_hash_sha256, file_write_bytes, getpid, host_os, time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+
+describe "private signed-build artifact snapshot":
+    it "hands downstream consumers the verified copied bytes after source changes":
+        val root = cwd() + "/build/test/signed-build-snapshot-" +
+            getpid().to_text() + "-" + time_now_unix_micros().to_text()
+        expect(dir_create_all(root)).to_be(true)
+        val source = root + "/downloaded"
+        expect(file_atomic_write(source, "candidate bytes\n")).to_be(true)
+        val copied = snapshot_signed_build_artifact_v2(source, root, 1024)
+        expect(copied.ready).to_be(true)
+        expect(copied.length).to_equal(16)
+        expect(copied.digest).to_equal(sha256_text("candidate bytes\n"))
+        expect(file_hash_sha256(copied.snapshot_path).unwrap()).to_equal(copied.digest)
+        expect(file_atomic_write(source, "changed source\n")).to_be(true)
+        expect(file_read(copied.snapshot_path)).to_equal("candidate bytes\n")
+        expect(signed_build_snapshot_release_v1(copied.handle.unwrap())).to_be(true)
+
+    it "rejects a missing or oversized source before granting a snapshot":
+        val root = cwd() + "/build/test/signed-build-snapshot-reject-" +
+            getpid().to_text() + "-" + time_now_unix_micros().to_text()
+        expect(dir_create_all(root)).to_be(true)
+        expect(snapshot_signed_build_artifact_v2(root + "/missing",
+            root, 1024).ready).to_be(false)
+        val source = root + "/downloaded"
+        expect(file_atomic_write(source, "larger than four")).to_be(true)
+        expect(snapshot_signed_build_artifact_v2(source,
+            root, 4).reason).to_equal("source-size-invalid")
+
+    it "digests a 4 MiB + 5 byte artifact natively on linux/windows/macos and refuses it fail-closed elsewhere":
+        val root = cwd() + "/build/test/signed-build-snapshot-big-" +
+            getpid().to_text() + "-" + time_now_unix_micros().to_text()
+        expect(dir_create_all(root)).to_be(true)
+        var bytes: [u8] = [90u8; 4194309]
+        bytes[0] = 0u8
+        bytes[1048576] = 255u8
+        bytes[4194308] = 7u8
+        val source = root + "/downloaded"
+        expect(file_write_bytes(source, bytes)).to_be(true)
+        val copied = snapshot_signed_build_artifact_v2(source, root, 8388608)
+        # Linux, Windows, and macOS hash natively; elsewhere the 1 MiB chunk cap
+        # applies, so assert the refusal and make no digest claim.
+        val native_hash = host_os() == "linux" or host_os() == "windows" or host_os() == "macos"
+        if not native_hash:
+            expect(copied.ready).to_be(false)
+            expect(copied.reason).to_equal("snapshot-hash-unavailable")
+            return
+        expect(copied.ready).to_be(true)
+        expect(copied.length).to_equal(4194309)
+        expect(copied.digest).to_equal(file_hash_sha256(source).unwrap())
+        expect(signed_build_snapshot_release_v1(copied.handle.unwrap())).to_be(true)

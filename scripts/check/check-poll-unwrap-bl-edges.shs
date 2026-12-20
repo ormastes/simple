@@ -1,0 +1,80 @@
+#!/bin/sh
+# Verification for unwrap_still_rebinds_to_poll_unwrap_at_closure_scale_2026-09-13.
+# Counts call/bl edges to `Poll.unwrap` in a disassembly (Stage 2/3 candidate)
+# made from OUTSIDE the Poll.unwrap function itself. The tree has zero
+# legitimate external Poll.unwrap callers, so any edge is a `.unwrap()` that was
+# rebound to the wrong method (run 17 measured 208). PASS only at 0 edges.
+#
+#   sh scripts/check/check-poll-unwrap-bl-edges.shs --bin <stage-binary>   # needs llvm-objdump (or OBJDUMP=...)
+#   sh scripts/check/check-poll-unwrap-bl-edges.shs --disasm <file.txt>    # pre-made `objdump -d` text
+#   sh scripts/check/check-poll-unwrap-bl-edges.shs --selftest
+# Verdict (last stdout line): PASS|FAIL|ERROR; exit 0|1|2.
+set -u
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+count_edges() { # $1 = disassembly file; prints "<functions> <edges> <edge-callers>"
+  awk '
+    /^[0-9a-fA-F]+ <.*>:/ { fn=$0; sub(/^[0-9a-fA-F]+ </,"",fn); sub(/>:.*$/,"",fn); funcs++; next }
+    /(^|[ \t])(bl|call|callq|blr?)[ \t]/ && /Poll[._]*unwrap|Poll__unwrap/ {
+      if (fn !~ /Poll[._]*unwrap|Poll__unwrap/) { edges++; if (!(fn in seen)) { seen[fn]=1; callers++ } }
+    }
+    END { printf "%d %d %d\n", funcs+0, edges+0, callers+0 }' "$1"
+}
+
+check_file() {
+  [ -f "$1" ] && [ -r "$1" ] || verdict "ERROR — nothing was checked: unreadable disassembly file '$1'" 2
+  counts=$(count_edges "$1")
+  arc=$?
+  [ "$arc" -eq 0 ] || verdict "ERROR — nothing was checked: awk failed reading disassembly '$1' (rc=$arc)" 2
+  set -- $counts
+  [ "$#" -eq 3 ] || verdict "ERROR — nothing was checked: unexpected disassembly counter output" 2
+  funcs=$1 edges=$2 callers=$3
+  case "$funcs:$edges:$callers" in
+    *[!0-9:]*) verdict "ERROR — nothing was checked: non-numeric disassembly counts" 2 ;;
+  esac
+  [ "$funcs" -gt 0 ] || verdict "ERROR — nothing was checked: no function labels in disassembly" 2
+  [ "$edges" -eq 0 ] || verdict "FAIL — $funcs function(s) scanned, $edges call edge(s) to Poll.unwrap from $callers other function(s)" 1
+  verdict "PASS — $funcs function(s) scanned, 0 call edges to Poll.unwrap from outside its own frame" 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  [ "$#" -eq 1 ] || verdict "ERROR — nothing was checked: --selftest takes no extra arguments" 2
+  tmp=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+  cat >"$tmp/bad.txt" <<'D'
+0000000000001000 <_lib__x__find_linker_path>:
+    1004: 94000010     bl      0x1040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>
+0000000000002000 <_lib__y__other>:
+    2004: 94000010     bl      0x1040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>
+    2008: 94000011     bl      0x1100 <_rt_unwrap_or_trap>
+D
+  cat >"$tmp/good.txt" <<'D'
+0000000000001000 <_lib__x__find_linker_path>:
+    1004: 94000010     bl      0x1100 <_rt_unwrap_or_trap>
+0000000000001040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>:
+    1044: 94000012     bl      0x1040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>
+D
+  : >"$tmp/empty.txt"
+  r=$(sh "$0" --disasm "$tmp/bad.txt"); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 1 ] && case "$last" in "FAIL — 2 function(s) scanned, 2 call edge(s)"*) true ;; *) false ;; esac || verdict "FAIL — selftest bad (rc=$rc): $last" 1
+  r=$(sh "$0" --disasm "$tmp/good.txt"); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 0 ] && case "$last" in "PASS — "*) true ;; *) false ;; esac || verdict "FAIL — selftest good (rc=$rc): $last" 1
+  r=$(sh "$0" --disasm "$tmp/empty.txt"); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 2 ] && case "$last" in "ERROR — nothing was checked:"*) true ;; *) false ;; esac || verdict "FAIL — selftest empty (rc=$rc): $last" 1
+  verdict "PASS — 3 selftest fixture(s) checked" 0
+fi
+
+case "${1:-}" in
+  --disasm)
+    [ "$#" -eq 2 ] && [ -n "$2" ] && [ -f "$2" ] && [ -r "$2" ] || verdict "ERROR — nothing was checked: missing or unreadable disassembly file '${2:-}'" 2
+    check_file "$2" ;;
+  --bin)
+    [ "$#" -eq 2 ] && [ -n "$2" ] && [ -f "$2" ] && [ -r "$2" ] || verdict "ERROR — nothing was checked: missing or unreadable binary '${2:-}'" 2
+    od=${OBJDUMP:-llvm-objdump}
+    command -v "$od" >/dev/null 2>&1 || verdict "ERROR — nothing was checked: $od not found (set OBJDUMP)" 2
+    tmp=$(mktemp) || verdict "ERROR — nothing was checked: mktemp failed" 2
+    trap 'rm -f "$tmp"' EXIT HUP INT TERM
+    "$od" -d --no-show-raw-insn "$2" >"$tmp" 2>/dev/null || verdict "ERROR — nothing was checked: $od failed on $2" 2
+    check_file "$tmp" ;;
+  *) verdict "ERROR — nothing was checked: usage: --bin <binary> | --disasm <file> | --selftest" 2 ;;
+esac

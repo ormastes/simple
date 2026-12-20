@@ -1,0 +1,535 @@
+#![allow(primitive_api)] # CLI helpers expose process exit codes, boolean flags, and item/claim lookups.
+# Shared helpers and unified loader for `simple tracking` v2 subcommands.
+
+use std.cli.cli_util.{parse_csv_fields}
+use std.io_runtime.{file_exists, is_dir}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, timestamp_year, timestamp_month, timestamp_day}
+use common.time_utils.{days_in_month}
+use std.database.bug.{
+    BugDatabase, BugStatus, load_bug_database_checked, bug_shard_dir,
+    parse_status as bug_parse_status
+}
+use std.nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
+use std.nogc_sync_mut.database.todo.{TodoDatabase}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingApplicability, TrackingScopeConfidence,
+    TrackingScopeSelector, TrackingComponent, TrackingWorkKind,
+    TrackingEstimateMetric, TrackingEffortEstimate, TrackingClassification,
+    tracking_kind_to_text, tracking_estimate_state_to_text
+}
+use std.common.database.tracking_policy_v2.{
+    TrackingAcceptanceCriterion, TrackingAcceptanceReceipt,
+    TrackingDispositionRecord, TrackingBlockerRecord
+}
+use std.nogc_sync_mut.database.tracking_v2_tables.{
+    v2_id_col, v2_table_name,
+    read_selectors_in_db, read_affected_components_in_db,
+    read_acceptance_in_db, read_latest_estimates_in_db,
+    read_receipts_in_db, read_disposition_in_db
+}
+use std.nogc_sync_mut.database.tracking_classification.{
+    project_bug_v2_candidate, project_todo_v2_candidate,
+    project_feature_v2_candidate, project_task_v2_candidate
+}
+
+pub struct TrkPaths:
+    bug_db: text
+    todo_db: text
+    feature_db: text
+    task_db: text
+
+pub struct TrkItem:
+    kind: TrackingKind
+    id: text
+    priority: text
+    raw_priority: text
+    status: text
+    title: text
+    file: text
+    line: text
+    extra: text
+    classification: TrackingClassification
+    selectors: [TrackingScopeSelector]
+    affected: [TrackingComponent]
+    acceptance: [TrackingAcceptanceCriterion]
+    estimates: [TrackingEffortEstimate]
+    receipts: [TrackingAcceptanceReceipt]
+    disposition: TrackingDispositionRecord?
+    blockers: [TrackingBlockerRecord]
+    has_active_claim: bool
+    claim_session: text
+    claim_state: text
+
+pub struct TrkLoadedTracker:
+    kind: TrackingKind
+    db_path: text
+    sdn_db: SdnDatabase
+    bug_db: BugDatabase?
+    items: [TrkItem]
+
+pub fn trk_lbrace() -> text:
+    r"{"
+
+pub fn trk_rbrace() -> text:
+    r"}"
+
+pub fn trk_json_escape(value: text) -> text:
+    val slashes = value.replace("\\", "\\\\")
+    val quotes = slashes.replace("\"", "\\\"")
+    val crs = quotes.replace("\r", "\\r")
+    crs.replace("\n", "\\n")
+
+pub fn trk_json_str(value: text) -> text:
+    "\"" + trk_json_escape(value) + "\""
+
+pub fn trk_sdn_quote(value: text) -> text:
+    val safe = value.replace("\"", "'").replace("\n", " ").replace("\r", " ")
+    if safe == "" or safe.contains(",") or safe.contains(" ") or safe.contains(":") or safe.contains("|"):
+        return "\"" + safe + "\""
+    safe
+
+pub fn trk_is_log_option(arg: text) -> bool:
+    arg == "--human" or arg == "--llm" or arg == "--json" or
+        arg == "--tui" or arg == "--stdout" or arg == "--quiet" or
+        arg == "--verbose" or arg == "--dots" or arg == "--count" or
+        arg == "--no-progress" or arg == "--log-mode" or arg == "--surface" or
+        arg == "--progress" or arg.starts_with("--log-mode=") or
+        arg.starts_with("--surface=") or arg.starts_with("--progress=")
+
+fn _trk_flag_takes_value(arg: text) -> bool:
+    val valued = [
+        "--root", "--db", "--tracker", "--target", "--kind", "--format",
+        "--id", "--group", "--component", "--title", "--description",
+        "--priority", "--source", "--plan", "--architecture", "--design",
+        "--system-spec", "--spec-doc", "--guide", "--scope", "--work-kind",
+        "--confidence", "--review", "--owner", "--selector", "--affected",
+        "--by", "--date", "--phase", "--metric", "--reason", "--minutes",
+        "--basis", "--criterion", "--test", "--route", "--policy", "--req",
+        "--receipt", "--result", "--executed", "--env", "--mode", "--backend",
+        "--stage", "--source-sha", "--artifact", "--evidence", "--disposition",
+        "--decision", "--status", "--estimate", "--by-dim", "--report-out",
+        "--host-os", "--log-mode", "--surface", "--progress", "--batch", "--table"
+    ]
+    valued.contains(arg)
+
+pub fn trk_parse_flag(args: [text], name: text, fallback: text) -> text:
+    val prefix = "--{name}="
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg.starts_with(prefix):
+            return arg[prefix.len():]
+        if arg == "--{name}" and i + 1 < args.len():
+            return args[i + 1]
+        i = i + 1
+    fallback
+
+pub fn trk_has_flag(args: [text], name: text) -> bool:
+    val target = "--{name}"
+    for arg in args:
+        if arg == target:
+            return true
+    false
+
+pub fn trk_parse_multi_flag(args: [text], name: text) -> [text]:
+    val prefix = "--{name}="
+    var out: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg.starts_with(prefix):
+            out.push(arg[prefix.len():])
+        elif arg == "--{name}" and i + 1 < args.len():
+            out.push(args[i + 1])
+            i = i + 1
+        i = i + 1
+    out
+
+pub fn trk_positional_args(args: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "-h" or arg == "--help":
+            i = i + 1
+            continue
+        if _trk_flag_takes_value(arg):
+            i = i + 2
+            continue
+        if arg.starts_with("--") or trk_is_log_option(arg):
+            i = i + 1
+            continue
+        out.push(arg)
+        i = i + 1
+    out
+
+pub fn trk_resolve_paths(args: [text], tracker_hint: text) -> TrkPaths:
+    var root = trk_parse_flag(args, "root", "")
+    while root.ends_with("/"):
+        root = root[0:root.len() - 1]
+    val prefix = if root != "": "{root}/doc/08_tracking" else: "doc/08_tracking"
+    var bug_db = "{prefix}/bug/bug_db.sdn"
+    var todo_db = "{prefix}/todo/todo_db.sdn"
+    var feature_db = "{prefix}/feature/feature_db.sdn"
+    var task_db = "{prefix}/task/task_db.sdn"
+    val db_override = trk_parse_flag(args, "db", "")
+    if db_override != "":
+        if tracker_hint == "todo":
+            todo_db = db_override
+        elif tracker_hint == "feature":
+            feature_db = db_override
+        elif tracker_hint == "task":
+            task_db = db_override
+        else:
+            bug_db = db_override
+    TrkPaths(bug_db: bug_db, todo_db: todo_db, feature_db: feature_db, task_db: task_db)
+
+pub fn trk_path_for_kind(paths: TrkPaths, kind: TrackingKind) -> text:
+    match kind:
+        TrackingKind.Bug: paths.bug_db
+        TrackingKind.Todo: paths.todo_db
+        TrackingKind.Feature: paths.feature_db
+        TrackingKind.Task: paths.task_db
+
+pub fn trk_primary_tables(kind: TrackingKind) -> [text]:
+    match kind:
+        TrackingKind.Bug: ["bugs_active", "bugs"]
+        TrackingKind.Todo: ["todos"]
+        TrackingKind.Feature: ["features"]
+        TrackingKind.Task: ["tasks"]
+
+fn _trk_pad2(v: i64) -> text:
+    if v < 10: "0{v}" else: "{v}"
+
+pub fn trk_valid_date(raw: text) -> bool:
+    if raw.len() != 10 or raw[4:5] != "-" or raw[7:8] != "-":
+        return false
+    val y = raw[0:4].parse_int()
+    val m = raw[5:7].parse_int()
+    val d = raw[8:10].parse_int()
+    if not y.? or not m.? or not d.?:
+        return false
+    y! >= 1970 and m! >= 1 and m! <= 12 and d! >= 1 and d! <= days_in_month(y!, m!)
+
+pub fn trk_today_or_arg(raw: text) -> Result<text, text>:
+    if raw != "":
+        if not trk_valid_date(raw):
+            return Err("invalid date '{raw}'; expected YYYY-MM-DD")
+        return Ok(raw)
+    val micros = time_now_unix_micros()
+    if micros <= 0:
+        return Ok("2026-12-13")
+    val y = timestamp_year(micros)
+    val m = timestamp_month(micros)
+    val d = timestamp_day(micros)
+    val date = "{y}-{_trk_pad2(m)}-{_trk_pad2(d)}"
+    if trk_valid_date(date):
+        return Ok(date)
+    Ok("2026-12-13")
+
+pub fn trk_normalize_priority(raw: text) -> text:
+    val low = raw.trim().lower()
+    if low == "p0" or low == "critical":
+        return "P0"
+    if low == "p1" or low == "high":
+        return "P1"
+    if low == "p2" or low == "medium":
+        return "P2"
+    if low == "p3" or low == "low":
+        return "P3"
+    if low == "p4" or low == "important":
+        return "P4"
+    "P4"
+
+pub fn trk_canonical_lifecycle(raw: text) -> text:
+    val low = raw.trim().lower()
+    if low == "fixing" or low == "in_progress" or low == "working":
+        return "in_progress"
+    if low == "blocked" or low == "deferred":
+        return "blocked"
+    if low == "verification_pending" or low == "fix-implemented-verification-pending" or low == "wait-verify" or low == "awaiting_verifier":
+        return "verification_pending"
+    if low == "fixed" or low == "closed" or low == "done" or low == "complete" or low == "wontfix" or low == "invalid" or low == "cannot_reproduce" or low == "documented_limitation" or low == "documented" or low == "obsolete" or low == "duplicate" or low == "superseded" or low == "rejected" or low == "ignored":
+        return "closed"
+    "open"
+
+pub fn trk_read_blockers_in_db(db: SdnDatabase, kind: TrackingKind, item_id: text) -> [TrackingBlockerRecord]:
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "blockers")
+    val table = match db.get_table(tname):
+        Some(t): t
+        None: return []
+    var out: [TrackingBlockerRecord] = []
+    for row in table.valid_rows():
+        val rid = (row.get(id_col) ?? "").trim()
+        if item_id != "" and rid != item_id:
+            continue
+        out.push(TrackingBlockerRecord(
+            item_id: rid,
+            blocker_id: row.get("blocker_id") ?? "",
+            kind: row.get("kind") ?? "",
+            target_ref: row.get("target_ref") ?? "",
+            resume_condition: row.get("resume_condition") ?? "",
+            recorded_at: row.get("recorded_at") ?? ""
+        ))
+    out
+
+fn _trk_bug_active_claims_map(db: SdnDatabase) -> Dict<text, (text, text)>:
+    var out: Dict<text, (text, text)> = {}
+    val table = match db.get_table("bug_fix_claims"):
+        Some(t): t
+        None: return out
+    var by_id: Dict<text, [(text, text, text)]> = {}
+    for row in table.rows:
+        val bid = (row.get("bug_id") ?? "").trim()
+        if bid == "":
+            continue
+        val st = (row.get("state") ?? "").trim().lower()
+        val sess = row.get("session_id") ?? ""
+        val cat = row.get("claimed_at") ?? ""
+        var lst = if by_id.contains_key(bid): by_id[bid] else: []
+        lst.push((st, sess, cat))
+        by_id[bid] = lst
+    for (bid, rows) in by_id:
+        var cut = ""
+        for item in rows:
+            if item.0 != "fixing" and item.2 > cut:
+                cut = item.2
+        var active = false
+        var sess = ""
+        var state = ""
+        for item in rows:
+            if item.0 == "fixing" and item.2 > cut:
+                active = true
+                sess = item.1
+                state = item.0
+                break
+        if not active and rows.len() > 0:
+            var newest = rows[0]
+            for item in rows:
+                if item.2 >= newest.2:
+                    newest = item
+            if newest.0 == "fixing" or newest.0 == "waiting_verify" or newest.0 == "claimed":
+                active = true
+                sess = newest.1
+                state = newest.0
+        if active:
+            out[bid] = (state, sess)
+    out
+
+fn _trk_todo_active_claims_map(db: SdnDatabase) -> Dict<text, (text, text)>:
+    var out: Dict<text, (text, text)> = {}
+    val table = match db.get_table("todo_work_claims"):
+        Some(t): t
+        None: return out
+    var by_id: Dict<text, [(text, text, text)]> = {}
+    for row in table.rows:
+        val tid = (row.get("todo_id") ?? "").trim()
+        if tid == "":
+            continue
+        val st = (row.get("state") ?? "").trim().lower()
+        val sess = row.get("session_id") ?? ""
+        val cat = row.get("claimed_at") ?? ""
+        var lst = if by_id.contains_key(tid): by_id[tid] else: []
+        lst.push((st, sess, cat))
+        by_id[tid] = lst
+    for (tid, rows) in by_id:
+        var cut = ""
+        for item in rows:
+            if item.0 != "working" and item.2 > cut:
+                cut = item.2
+        var active = false
+        var sess = ""
+        var state = ""
+        for item in rows:
+            if item.0 == "working" and item.2 > cut:
+                active = true
+                sess = item.1
+                state = item.0
+                break
+        if not active and rows.len() > 0:
+            var newest = rows[0]
+            for item in rows:
+                if item.2 >= newest.2:
+                    newest = item
+            if newest.0 == "working" or newest.0 == "waiting_verify" or newest.0 == "claimed":
+                active = true
+                sess = newest.1
+                state = newest.0
+        if active:
+            out[tid] = (state, sess)
+    out
+
+fn _trk_build_item(
+    kind: TrackingKind,
+    db: SdnDatabase,
+    id: text,
+    raw_priority: text,
+    status: text,
+    title: text,
+    file: text,
+    line: text,
+    extra: text,
+    cls: TrackingClassification,
+    cand_selectors: [TrackingScopeSelector],
+    claims: Dict<text, (text, text)>
+) -> TrkItem:
+    val stored_sels = read_selectors_in_db(db, kind, id)
+    val selectors = if stored_sels.len() > 0: stored_sels else: cand_selectors
+    val affected = read_affected_components_in_db(db, kind, id)
+    val acceptance = read_acceptance_in_db(db, kind, id)
+    val estimates = read_latest_estimates_in_db(db, kind, id)
+    val receipts = read_receipts_in_db(db, kind, id)
+    val disp = read_disposition_in_db(db, kind, id)
+    val blockers = trk_read_blockers_in_db(db, kind, id)
+    val has_claim = claims.contains_key(id)
+    val claim_info = if has_claim: claims[id] else: ("", "")
+    TrkItem(
+        kind: kind,
+        id: id,
+        priority: trk_normalize_priority(raw_priority),
+        raw_priority: raw_priority,
+        status: status,
+        title: title,
+        file: file,
+        line: line,
+        extra: extra,
+        classification: cls,
+        selectors: selectors,
+        affected: affected,
+        acceptance: acceptance,
+        estimates: estimates,
+        receipts: receipts,
+        disposition: disp,
+        blockers: blockers,
+        has_active_claim: has_claim,
+        claim_state: claim_info.0,
+        claim_session: claim_info.1
+    )
+
+pub fn trk_db_exists_for_kind(kind: TrackingKind, path: text) -> bool:
+    match kind:
+        TrackingKind.Bug: file_exists(path) or is_dir(bug_shard_dir(path))
+        _: file_exists(path)
+
+pub fn trk_load_tracker(kind: TrackingKind, db_path: text, only_id: text = "") -> Result<TrkLoadedTracker, text>:
+    # Single-item commands need the full database for updates but should
+    # only project classification, selectors and evidence for their target.
+    match kind:
+        TrackingKind.Bug:
+            val bugdb = load_bug_database_checked(db_path)?
+            val sdn_db = bugdb.db
+            val claims = _trk_bug_active_claims_map(sdn_db)
+            var items: [TrkItem] = []
+            var seen: Dict<text, bool> = {}
+            for tname in bugdb.available_bug_tables():
+                val table = match sdn_db.get_table(tname):
+                    Some(t): t
+                    None: continue
+                for row in table.valid_rows():
+                    val id = (row.get("id") ?? "").trim()
+                    if id == "" or (only_id != "" and id != only_id) or seen.contains_key(id):
+                        continue
+                    seen[id] = true
+                    val sev = row.get("severity") ?? "P3"
+                    val st = row.get("status") ?? "open"
+                    val ttl = row.get("title") ?? ""
+                    val f = row.get("file") ?? ""
+                    val ln = row.get("line") ?? "0"
+                    val repro = row.get("reproducible_by") ?? ""
+                    val (cls, cand_sels) = project_bug_v2_candidate(sdn_db, id, st, f, ttl)
+                    items.push(_trk_build_item(TrackingKind.Bug, sdn_db, id, sev, st, ttl, f, ln, repro, cls, cand_sels, claims))
+            Ok(TrkLoadedTracker(kind: kind, db_path: db_path, sdn_db: sdn_db, bug_db: Some(bugdb), items: items))
+        TrackingKind.Todo:
+            if not file_exists(db_path):
+                return Err("todo database not found: {db_path}")
+            val sdn_db = match SdnDatabase.load(db_path):
+                Some(d): d
+                None: return Err("cannot load todo database: {db_path}")
+            val claims = _trk_todo_active_claims_map(sdn_db)
+            var items: [TrkItem] = []
+            if val Some(table) = sdn_db.get_table("todos"):
+                for row in table.valid_rows():
+                    val id = (row.get("id") ?? "").trim()
+                    if id == "" or (only_id != "" and id != only_id):
+                        continue
+                    val kw = row.get("keyword") ?? "TODO"
+                    val area = row.get("area") ?? "general"
+                    val pri = row.get("priority") ?? "P3"
+                    val desc = row.get("description") ?? row.get("message") ?? ""
+                    val f = row.get("file") ?? ""
+                    val ln = row.get("line") ?? "0"
+                    val st = row.get("status") ?? "open"
+                    val cls = project_todo_v2_candidate(sdn_db, id, kw, area, f, desc, st)
+                    items.push(_trk_build_item(TrackingKind.Todo, sdn_db, id, pri, st, desc, f, ln, area, cls, [], claims))
+            Ok(TrkLoadedTracker(kind: kind, db_path: db_path, sdn_db: sdn_db, bug_db: None, items: items))
+        TrackingKind.Feature:
+            if not file_exists(db_path):
+                return Err("feature database not found: {db_path}")
+            val sdn_db = match SdnDatabase.load(db_path):
+                Some(d): d
+                None: return Err("cannot load feature database: {db_path}")
+            var items: [TrkItem] = []
+            val claims: Dict<text, (text, text)> = {}
+            if val Some(table) = sdn_db.get_table("features"):
+                for row in table.valid_rows():
+                    val id = (row.get("id") ?? "").trim()
+                    if id == "" or (only_id != "" and id != only_id):
+                        continue
+                    val grp = row.get("group") ?? ""
+                    val comp = row.get("component") ?? ""
+                    val pri = row.get("priority") ?? "P2"
+                    val st = row.get("status") ?? "open"
+                    val ttl = row.get("title") ?? ""
+                    val src = row.get("source_file") ?? ""
+                    val imp = row.get("implementation") ?? ""
+                    val cls = project_feature_v2_candidate(sdn_db, id, grp, comp, ttl, src, imp)
+                    items.push(_trk_build_item(TrackingKind.Feature, sdn_db, id, pri, st, ttl, src, "0", grp, cls, [], claims))
+            Ok(TrkLoadedTracker(kind: kind, db_path: db_path, sdn_db: sdn_db, bug_db: None, items: items))
+        TrackingKind.Task:
+            if not file_exists(db_path):
+                return Err("task database not found: {db_path}")
+            val sdn_db = match SdnDatabase.load(db_path):
+                Some(d): d
+                None: return Err("cannot load task database: {db_path}")
+            var items: [TrkItem] = []
+            val claims: Dict<text, (text, text)> = {}
+            if val Some(table) = sdn_db.get_table("tasks"):
+                for row in table.valid_rows():
+                    val id = (row.get("id") ?? "").trim()
+                    if id == "" or (only_id != "" and id != only_id):
+                        continue
+                    val cat = row.get("category") ?? ""
+                    val name = row.get("name") ?? ""
+                    val pri = row.get("priority") ?? "medium"
+                    val st = row.get("status") ?? "planned"
+                    val cls = project_task_v2_candidate(sdn_db, id, cat, name)
+                    items.push(_trk_build_item(TrackingKind.Task, sdn_db, id, pri, st, name, "", "0", cat, cls, [], claims))
+            Ok(TrkLoadedTracker(kind: kind, db_path: db_path, sdn_db: sdn_db, bug_db: None, items: items))
+
+pub fn trk_parse_tracker_list(raw: text) -> Result<[TrackingKind], text>:
+    val low = raw.trim().lower()
+    if low == "" or low == "all":
+        return Ok([TrackingKind.Bug, TrackingKind.Todo, TrackingKind.Feature, TrackingKind.Task])
+    match low:
+        "bug": Ok([TrackingKind.Bug])
+        "bugs": Ok([TrackingKind.Bug])
+        "todo": Ok([TrackingKind.Todo])
+        "todos": Ok([TrackingKind.Todo])
+        "feature": Ok([TrackingKind.Feature])
+        "features": Ok([TrackingKind.Feature])
+        "task": Ok([TrackingKind.Task])
+        "tasks": Ok([TrackingKind.Task])
+        _: Err("invalid --tracker '{raw}'; expected bug|todo|feature|task|all")
+
+pub fn trk_estimate_bucket(estimates: [TrackingEffortEstimate]) -> text:
+    var active_est: TrackingEffortEstimate? = None
+    for e in estimates:
+        if e.metric == TrackingEstimateMetric.Active:
+            active_est = Some(e)
+    if val Some(ae) = active_est:
+        return tracking_estimate_state_to_text(ae.state)
+    if estimates.len() == 0:
+        return "unknown"
+    val last = estimates[estimates.len() - 1]
+    tracking_estimate_state_to_text(last.state)

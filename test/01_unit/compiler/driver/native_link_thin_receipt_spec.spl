@@ -1,0 +1,49 @@
+# Linux toolchain fixture for the hosted weak-definition check.
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.io.env_ops.{host_os}
+use std.io_runtime.{process_run, file_hash_sha256_or_empty, file_exists}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_atomic_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use compiler.driver.driver_build.native_link_receipt_v1.{native_link_with_receipt_v2, native_link_input_digest_v1, native_link_library_rows_v1}
+use compiler.backend.llvm_native_link.{NativeLinkOptions, hosted_check_no_fabricated_extern_definitions}
+
+describe "hosted link receipts for external archive members":
+    it "requires a fresh scan after replacing an external member without rewriting the archive":
+        val root = secure_temp_dir(".", "thin-receipt").unwrap()
+        if host_os() != "linux":
+            val fixture = root + "/arbitrary.input"
+            expect(file_atomic_write(fixture, "!<thin>\n")).to_equal(true)
+            expect(native_link_input_digest_v1(fixture)).to_equal("")
+            expect(file_atomic_write(fixture, "!<arch>\n")).to_equal(true)
+            expect(native_link_input_digest_v1(fixture).len()).to_equal(64)
+            dir_remove_all(root)
+            return
+        val source = root + "/member.s"
+        val member = root + "/member.o"
+        val thin = root + "/libexternal.a"
+        val embedded = root + "/libembedded.a"
+        expect(file_atomic_write(source, ".text\n.globl present\npresent:\n.byte 0\n")).to_equal(true)
+        expect(process_run("cc", ["-c", source, "-o", member]).2).to_equal(0)
+        expect(process_run("ar", ["crsT", thin, member]).2).to_equal(0)
+        expect(process_run("ar", ["crs", embedded, member]).2).to_equal(0)
+        val outer = file_hash_sha256_or_empty(thin)
+        val original = file_hash_sha256_or_empty(member)
+        expect(outer.len()).to_equal(64)
+        expect(native_link_input_digest_v1(thin)).to_equal("")
+        expect(native_link_input_digest_v1(embedded)).to_equal(file_hash_sha256_or_empty(embedded))
+        expect(native_link_library_rows_v1(["embedded"], [], [root]).is_some()).to_equal(true)
+        expect(native_link_library_rows_v1(["external"], [], [root]).is_none()).to_equal(true)
+        expect(native_link_library_rows_v1([], ["external"], [root]).is_none()).to_equal(true)
+        expect(hosted_check_no_fabricated_extern_definitions([thin], "cold").is_ok()).to_equal(true)
+        expect(file_atomic_write(source, ".text\n.weak missing_api\n.type missing_api, %function\nmissing_api:\n.size missing_api, 0\n")).to_equal(true)
+        expect(process_run("cc", ["-c", source, "-o", member]).2).to_equal(0)
+        expect(file_hash_sha256_or_empty(member) != original).to_equal(true)
+        expect(file_hash_sha256_or_empty(thin)).to_equal(outer)
+        expect(native_link_input_digest_v1(thin)).to_equal("")
+        val output = root + "/linked"
+        val result = native_link_with_receipt_v2([thin], output, NativeLinkOptions.default())
+        expect(result.unwrap_err()).to_contain("missing_api")
+        expect(file_exists(output)).to_equal(false)
+        expect(file_exists(output + ".link-receipt")).to_equal(false)
+        expect(hosted_check_no_fabricated_extern_definitions([embedded], "control").is_ok()).to_equal(true)
+        dir_remove_all(root)

@@ -1,0 +1,186 @@
+"""CPU and CUDA Hybrid Ready join parity, frozen inputs, and typed record ownership."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTicket, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinPair, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_join.{processing_submit_u32_join_by_ready}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+struct LeftRecord:
+    key: u32?
+    label: text
+
+struct RightRecord:
+    key: u32?
+    count: i64
+
+fn left_key(row: LeftRecord) -> u32?:
+    row.key
+
+fn right_key(row: RightRecord) -> u32?:
+    row.key
+
+fn request(left: ProcessingDbJoinU32Column, right: ProcessingDbJoinU32Column,
+        kind: ProcessingDbJoinKind, match_missing: bool, limit: i64 = 20) -> ProcessingCpuOperation:
+    ProcessingCpuOperation.JoinU32(ProcessingDbJoinU32Ir(left: left, right: right,
+        kind: kind, match_missing: match_missing, max_pairs: limit))
+
+fn stable_pairs(kind: ProcessingDbJoinKind, missing: bool) -> [(i64, i64)]:
+    match kind:
+        case ProcessingDbJoinKind.Inner:
+            if missing: [(0, 0), (0, 3), (1, 2), (1, 5), (2, 0), (2, 3), (3, 1)]
+            else: [(0, 0), (0, 3), (2, 0), (2, 3), (3, 1)]
+        case ProcessingDbJoinKind.Left:
+            if missing: [(0, 0), (0, 3), (1, 2), (1, 5), (2, 0), (2, 3), (3, 1), (4, -1)]
+            else: [(0, 0), (0, 3), (1, -1), (2, 0), (2, 3), (3, 1), (4, -1)]
+        case ProcessingDbJoinKind.Right:
+            if missing: [(0, 0), (2, 0), (3, 1), (1, 2), (0, 3), (2, 3), (-1, 4), (1, 5)]
+            else: [(0, 0), (2, 0), (3, 1), (-1, 2), (0, 3), (2, 3), (-1, 4), (-1, 5)]
+        case ProcessingDbJoinKind.Full:
+            if missing: [(0, 0), (0, 3), (1, 2), (1, 5), (2, 0), (2, 3), (3, 1), (4, -1), (-1, 4)]
+            else: [(0, 0), (0, 3), (1, -1), (2, 0), (2, 3), (3, 1), (4, -1), (-1, 2), (-1, 4), (-1, 5)]
+        case ProcessingDbJoinKind.Semi:
+            if missing: [(0, -1), (1, -1), (2, -1), (3, -1)]
+            else: [(0, -1), (2, -1), (3, -1)]
+        case ProcessingDbJoinKind.Anti:
+            if missing: [(4, -1)]
+            else: [(1, -1), (4, -1)]
+
+fn assert_pairs(pairs: [ProcessingDbJoinPair], expected: [(i64, i64)]):
+    assert(pairs.len() == expected.len())
+    for index in 0..expected.len():
+        val (left, right) = expected[index]
+        val actual = pairs[index]
+        if left < 0:
+            assert(actual.left.is_none())
+        else:
+            assert(actual.left.unwrap() == left)
+        if right < 0:
+            assert(actual.right.is_none())
+        else:
+            assert(actual.right.unwrap() == right)
+
+fn take_pairs(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket,
+        generation: u32, expected: [(i64, i64)]):
+    val logical_bytes = expected.len().to_u64() * 16u64
+    assert(ticket.operation.slot == 5u32 and ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(done):
+            assert(processing_tickets_match(done.ticket, ticket))
+            assert(done.completion.status == 0i32 and done.completion.transferred == logical_bytes)
+        case _: panic("prepared host join did not complete")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(result.origin == ProcessingBackendOrigin.Host and result.device_readback_bytes.unwrap() == 0u64)
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("host join reported device evidence")
+    match result.output:
+        case ProcessingCpuOutput.JoinU32(pairs): assert_pairs(pairs, expected)
+        case _: panic("missing typed join pairs")
+    assert(ready.take_result(ticket).is_err() and ready.observe(ticket).is_err())
+
+fn exercise_cuda_hybrid(session: SosixCapabilityRef, left: ProcessingDbJoinU32Column,
+        right: ProcessingDbJoinU32Column, kinds: [ProcessingDbJoinKind]):
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaHybrid, 5u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    val ready = scope.operations
+    val constrained = ready.prepare(request(left, right, ProcessingDbJoinKind.Full, false, 9)).unwrap()
+    assert(ready.submit(constrained).unwrap_err() == "db-join-output-limit")
+    var generation: u32 = 1u32
+    for missing in [false, true]:
+        for kind in kinds:
+            val expected = stable_pairs(kind, missing)
+            val operation = request(left, right, kind, missing, expected.len().to_i64())
+            val ticket = ready.submit(ready.prepare(operation).unwrap()).unwrap()
+            take_pairs(ready, ticket, generation, expected)
+            generation = generation + 1u32
+    exercise_records(ready, generation)
+    assert(scope.revoke() and owner.shutdown())
+
+fn exercise_records(ready: ProcessingReadyOperationsV1, generation: u32):
+    var left = [LeftRecord(key: Some(7u32), label: "retained left"), LeftRecord(key: None, label: "missing left")]
+    var right = [RightRecord(key: Some(7u32), count: 1200), RightRecord(key: Some(9u32), count: 2400)]
+    var joined = processing_submit_u32_join_by_ready(ready, left, right, left_key, right_key,
+        ProcessingDbJoinKind.Full, false, 3).unwrap()
+    left[0] = LeftRecord(key: Some(99u32), label: "changed input")
+    right[1] = RightRecord(key: None, count: -1)
+    assert(not joined.shutdown() and joined.ticket().operation.generation == generation)
+    assert(joined.observe().is_ok())
+    val output = joined.take_records().unwrap()
+    assert(output.origin == ProcessingBackendOrigin.Host and output.device_readback_bytes.unwrap() == 0u64)
+    assert(output.completion.completion.transferred == 48u64 and output.rows.len() == 3)
+    assert(output.rows[0].left.unwrap().label == "retained left" and output.rows[0].right.unwrap().count == 1200)
+    assert(output.rows[1].left.unwrap().label == "missing left" and output.rows[1].right.is_none())
+    assert(output.rows[2].left.is_none() and output.rows[2].right.unwrap().count == 2400)
+    assert(joined.shutdown() and joined.take_records().is_err() and joined.observe().is_err())
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 53u32, generation: 2u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 5u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    val ready = scope.operations
+    val other = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 5u32).unwrap()
+    val other_scope = processing_ready_direct_v1(other).unwrap()
+    val foreign = other_scope.operations
+
+    var left_keys = [7u32, 7u32, 7u32, 9u32, 11u32]
+    var left_present = [true, false, true, true, true]
+    var right_keys = [7u32, 9u32, 7u32, 7u32, 8u32, 9u32]
+    var right_present = [true, true, false, true, true, false]
+    val left = ProcessingDbJoinU32Column(values: left_keys, present: left_present)
+    val right = ProcessingDbJoinU32Column(values: right_keys, present: right_present)
+    val empty = ProcessingDbJoinU32Column(values: [], present: [])
+    val full = request(left, right, ProcessingDbJoinKind.Full, false)
+    val invalid = ProcessingDbJoinU32Column(values: [7u32], present: [])
+    assert(ready.prepare(request(invalid, right, ProcessingDbJoinKind.Inner, false)).unwrap_err() ==
+        "db-join-validity-length-mismatch")
+    assert(ready.prepare(request(left, right, ProcessingDbJoinKind.Inner, false, -1)).unwrap_err() ==
+        "db-join-invalid-output-limit")
+    val constrained = ready.prepare(request(left, right, ProcessingDbJoinKind.Full, false, 9)).unwrap()
+    assert(ready.submit(constrained).unwrap_err() == "db-join-output-limit")
+    val frozen = ready.prepare(full).unwrap()
+    assert(foreign.submit(frozen).unwrap_err() == "processing-ready-plan-scope-mismatch")
+    left_keys[0] = 65535u32
+    left_present[1] = true
+    right_keys[3] = 999u32
+    right_present[2] = true
+    val ticket = ready.submit(frozen).unwrap()
+    assert(foreign.observe(ticket).is_err() and foreign.take_result(ticket).is_err())
+    assert(ready.submit(frozen).unwrap_err() == "processing-sosix-result-outstanding")
+    take_pairs(ready, ticket, 1u32, stable_pairs(ProcessingDbJoinKind.Full, false))
+    assert(other_scope.revoke() and other.shutdown())
+
+    val original_left = ProcessingDbJoinU32Column(values: [7u32, 7u32, 7u32, 9u32, 11u32],
+        present: [true, false, true, true, true])
+    val original_right = ProcessingDbJoinU32Column(values: [7u32, 9u32, 7u32, 7u32, 8u32, 9u32],
+        present: [true, true, false, true, true, false])
+    val kinds = [ProcessingDbJoinKind.Inner, ProcessingDbJoinKind.Left, ProcessingDbJoinKind.Right,
+        ProcessingDbJoinKind.Full, ProcessingDbJoinKind.Semi, ProcessingDbJoinKind.Anti]
+    var generation = 2u32
+    for missing in [false, true]:
+        for kind in kinds:
+            val expected = stable_pairs(kind, missing)
+            val operation = request(original_left, original_right, kind, missing, expected.len().to_i64())
+            val accepted = ready.submit(ready.prepare(operation).unwrap()).unwrap()
+            take_pairs(ready, accepted, generation, expected)
+            generation = generation + 1u32
+    val zero = request(empty, empty, ProcessingDbJoinKind.Inner, true, 0)
+    take_pairs(ready, ready.submit(ready.prepare(zero).unwrap()).unwrap(), generation, [])
+    val only_right = request(empty, original_right, ProcessingDbJoinKind.Full, false, 6)
+    take_pairs(ready, ready.submit(ready.prepare(only_right).unwrap()).unwrap(), generation + 1u32,
+        [(-1, 0), (-1, 1), (-1, 2), (-1, 3), (-1, 4), (-1, 5)])
+    exercise_records(ready, generation + 2u32)
+    assert(scope.revoke() and owner.shutdown())
+
+    exercise_cuda_hybrid(session, original_left, original_right, kinds)
+    print("PASS CPU and CUDA Hybrid Ready U32 joins with stable pairs, frozen records, bytes and refusal ownership")
+    0

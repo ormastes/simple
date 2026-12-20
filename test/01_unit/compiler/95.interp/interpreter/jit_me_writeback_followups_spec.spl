@@ -1,0 +1,437 @@
+# @jit_spec_entry
+# Rust seed JIT: `me` write-back follow-ups to PR #17466. Twin of
+# test/01_unit/compiler/backend/seed_me_writeback_followups_spec.spl
+# (same cases on the seed interpreter); the two must agree.
+# doc/08_tracking/bug/seed_ufcs_free_me_receiver_write_dropped_2026-12-15.md
+# doc/08_tracking/bug/seed_me_method_non_receiver_arg_written_back_2026-12-15.md
+# doc/08_tracking/bug/seed_plain_fn_receiver_hop_propagates_to_caller_2026-12-15.md
+# doc/08_tracking/bug/free_me_receiver_reassignment_propagates_2026-12-15.md
+
+use std.spec.{describe, it, expect}
+
+struct FuBox:
+    n: i64
+    items: [i64]
+
+fn fu_box(n: i64) -> FuBox:
+    FuBox(n: n, items: [])
+
+struct FuOuter:
+    inner: FuBox
+
+fn fu_outer() -> FuOuter:
+    FuOuter(inner: fu_box(0))
+
+# Bug 1: UFCS of a free `me` function.
+me fu_bump(w: FuBox, v: i64) -> i64:
+    w.n = w.n + v
+    w.n
+
+fn fu_plain_set(w: FuBox, v: i64) -> i64:
+    v
+
+me fu_bump_noret(w: FuBox, v: i64):
+    w.n = w.n + v
+
+fn fu_count(b: FuBox) -> i64:
+    2
+
+fn fu_shadowed_count(b: FuBox, fu_count: fn(FuBox) -> i64) -> i64:
+    b.fu_count()
+
+fn fu_add(b: FuBox, v: i64):
+    b.items.push(v)
+    b.n = v
+
+# Bug 2: non-receiver arguments of a `me` method.
+impl FuBox:
+    me absorb(other: FuBox) -> i64:
+        other.n = 99
+        self.n = self.n + 1
+        self.n
+    me absorb_mut(mut other: FuBox):
+        other.n = 42
+    me absorb_push(other: FuBox):
+        other.items.push(9)
+    me reset():
+        self = FuBox(n: 55, items: [1])
+    me mbump(v: i64):
+        self.n = self.n + v
+
+trait FuAbsorber:
+    me tabsorb(other: FuBox) -> i64
+
+struct FuTBox:
+    n: i64
+
+impl FuAbsorber for FuTBox:
+    me tabsorb(other: FuBox) -> i64:
+        other.n = 98
+        self.n = self.n + 1
+        self.n
+
+# Bug 3: a plain `fn` method's receiver is a value copy.
+me fu_push(w: FuBox, v: i64):
+    w.items.push(v)
+    w.n = w.n + v
+
+me fu_outer_bump(w: FuOuter, v: i64):
+    w.inner.n = w.inner.n + v
+
+fn fu_mut_bump(mut w: FuBox, v: i64):
+    w.n = w.n + v
+
+impl FuOuter:
+    fn hop_method(v: i64):
+        self.inner.mbump(v)
+    fn hop_free_inner(v: i64) -> i64:
+        fu_push(self.inner, v)
+        self.inner.n
+    fn hop_free_self(v: i64):
+        fu_outer_bump(self, v)
+    fn hop_mut(v: i64):
+        fu_mut_bump(self.inner, v)
+    me me_hop_free_inner(v: i64):
+        fu_push(self.inner, v)
+
+struct FuBag:
+    n: i64
+    items: [i64]
+    inner: FuBox
+
+impl FuBag:
+    fn add(v: i64):
+        self.items.push(v)
+    fn add_and_hop(v: i64):
+        self.items.push(v)
+        fu_push(self.inner, v)
+    fn set_n(v: i64):
+        self.n = v
+
+struct FuMid:
+    inner: FuBox
+
+struct FuDeep:
+    mid: FuMid
+    boxes: [FuBox]
+
+impl FuDeep:
+    fn hop_deep(v: i64):
+        fu_push(self.mid.inner, v)
+    fn hop_index(v: i64):
+        fu_mut_bump(self.boxes[0], v)
+
+struct FuCb:
+    cb: fn(i64) -> i64
+
+fn cb(s: FuCb, v: i64) -> i64:
+    100 + v
+
+class FuCls:
+    n: i64
+    fn setn(v: i64):
+        self.n = v
+
+struct FuHasCls:
+    k: FuCls
+
+impl FuHasCls:
+    fn set_k(v: i64):
+        self.k.n = v
+
+# Bug 4: whole-receiver reassignment propagates.
+me fu_reassign(w: FuBox):
+    w = FuBox(n: 77, items: [1])
+
+fn fu_mut_reassign(mut w: FuBox):
+    w = FuBox(n: 66, items: [1])
+
+me fu_copy_from(w: FuBox, other: FuBox):
+    w = other
+    w.n = 1
+
+me fu_reassign_reads_self(w: FuBox):
+    w = FuBox(n: w.n + 10, items: w.items)
+
+me fu_reassign_if(w: FuBox, flag: bool) -> i64:
+    if flag:
+        w = FuBox(n: 7, items: [])
+        return 1
+    w.n = 3
+    0
+
+describe "UFCS call of a free me function":
+    it "writes the receiver back like the direct call":
+        var a = fu_box(0)
+        expect(a.fu_bump(4)).to_equal(4)
+        expect(a.n).to_equal(4)
+        var d = fu_box(0)
+        fu_bump(d, 4)
+        expect(d.n).to_equal(4)
+
+    it "writes back a field receiver":
+        var o = fu_outer()
+        o.inner.fu_bump(5)
+        expect(o.inner.n).to_equal(5)
+
+    it "writes back a free me with no declared return":
+        var a = fu_box(0)
+        a.fu_bump_noret(6)
+        expect(a.n).to_equal(6)
+
+    it "calls a callable field, not a same-named free function":
+        val s = FuCb(cb: \x: x + 1)
+        expect(s.cb(5)).to_equal(6)
+
+    it "calls the module function even when a local has its name":
+        expect(fu_shadowed_count(fu_box(0), \x: 100)).to_equal(2)
+
+    it "carries a plain fn's container push like the direct call":
+        var a = fu_box(0)
+        a.fu_add(2)
+        a.fu_add(3)
+        expect(a.items.len()).to_equal(2)
+        expect(a.n).to_equal(0)
+        var d = fu_box(0)
+        fu_add(d, 2)
+        expect(d.items.len()).to_equal(1)
+        expect(d.n).to_equal(0)
+
+    it "leaves the receiver of a plain fn alone":
+        var a = fu_box(0)
+        expect(a.fu_plain_set(9)).to_equal(9)
+        expect(a.n).to_equal(0)
+
+describe "me method non-receiver arguments":
+    it "does not write a by-value struct argument back":
+        var a = fu_box(0)
+        var c = fu_box(0)
+        expect(a.absorb(c)).to_equal(1)
+        expect(a.n).to_equal(1)
+        expect(c.n).to_equal(0)
+
+    it "does not write back through a trait-impl me method":
+        var t = FuTBox(n: 0)
+        var c = fu_box(0)
+        expect(t.tabsorb(c)).to_equal(1)
+        expect(t.n).to_equal(1)
+        expect(c.n).to_equal(0)
+
+    it "writes a mut argument back":
+        var a = fu_box(0)
+        var c = fu_box(0)
+        a.absorb_mut(c)
+        expect(c.n).to_equal(42)
+
+    it "keeps the shared container handle of a by-value argument":
+        var a = fu_box(0)
+        var c = fu_box(0)
+        a.absorb_push(c)
+        expect(c.items.len()).to_equal(1)
+
+describe "plain fn method receiver hop":
+    it "does not publish a me method call on self.inner":
+        var h = fu_outer()
+        h.hop_method(3)
+        expect(h.inner.n).to_equal(0)
+
+    it "does not publish a free me call on self.inner":
+        var h = fu_outer()
+        expect(h.hop_free_inner(3)).to_equal(3)
+        expect(h.inner.n).to_equal(0)
+        expect(h.inner.items.len()).to_equal(1)
+
+    it "does not publish a free me call on self":
+        var h = fu_outer()
+        h.hop_free_self(3)
+        expect(h.inner.n).to_equal(0)
+
+    it "does not publish a mut fn call on self.inner":
+        var h = fu_outer()
+        h.hop_mut(3)
+        expect(h.inner.n).to_equal(0)
+
+    it "does not publish a free me call on a two-level self field":
+        var d = FuDeep(mid: FuMid(inner: fu_box(0)), boxes: [fu_box(0)])
+        d.hop_deep(3)
+        expect(d.mid.inner.n).to_equal(0)
+
+    it "keeps the shared element of a self array field":
+        var d = FuDeep(mid: FuMid(inner: fu_box(0)), boxes: [fu_box(0)])
+        d.hop_index(4)
+        expect(d.boxes[0].n).to_equal(4)
+
+    it "still publishes the hop from a me method":
+        var h = fu_outer()
+        h.me_hop_free_inner(3)
+        expect(h.inner.n).to_equal(3)
+        expect(h.inner.items.len()).to_equal(1)
+
+    it "keeps reference semantics for a class receiver":
+        var k = FuCls(n: 0)
+        k.setn(5)
+        expect(k.n).to_equal(5)
+
+    it "keeps reference semantics for a class field of a struct receiver":
+        var h = FuHasCls(k: FuCls(n: 0))
+        h.set_k(5)
+        expect(h.k.n).to_equal(5)
+
+    it "does not publish a direct scalar field write":
+        var b = FuBag(n: 0, items: [], inner: fu_box(0))
+        b.set_n(4)
+        expect(b.n).to_equal(0)
+
+    it "carries an in-place container push":
+        var b = FuBag(n: 0, items: [], inner: fu_box(0))
+        b.add(1)
+        b.add(2)
+        expect(b.items.len()).to_equal(2)
+
+    it "carries the push but not the hop in one method":
+        var b = FuBag(n: 0, items: [], inner: fu_box(0))
+        b.add_and_hop(3)
+        expect(b.items.len()).to_equal(1)
+        expect(b.inner.n).to_equal(0)
+        expect(b.inner.items.len()).to_equal(1)
+
+describe "whole-receiver reassignment":
+    it "propagates from a free me receiver":
+        var a = fu_box(0)
+        fu_reassign(a)
+        expect(a.n).to_equal(77)
+        expect(a.items.len()).to_equal(1)
+
+    it "propagates from a mut parameter":
+        var a = fu_box(0)
+        fu_mut_reassign(a)
+        expect(a.n).to_equal(66)
+
+    it "propagates self = ... from a me method":
+        var a = fu_box(0)
+        a.reset()
+        expect(a.n).to_equal(55)
+
+    it "copies, not aliases, the assigned value":
+        var w = fu_box(0)
+        var o = fu_box(5)
+        fu_copy_from(w, o)
+        expect(w.n).to_equal(1)
+        expect(o.n).to_equal(5)
+
+    it "reads the receiver on the right-hand side":
+        var a = fu_box(2)
+        fu_reassign_reads_self(a)
+        expect(a.n).to_equal(12)
+
+    it "propagates a conditional reassignment before an early return":
+        var a = fu_box(0)
+        expect(fu_reassign_if(a, true)).to_equal(1)
+        expect(a.n).to_equal(7)
+        var b = fu_box(0)
+        expect(fu_reassign_if(b, false)).to_equal(0)
+        expect(b.n).to_equal(3)
+
+# Plain fn method container REPLACEMENT (not an in-place write).
+# doc/08_tracking/bug/seed_plain_fn_receiver_container_replacement_reaches_caller_2026-12-15.md
+struct FuRepIn:
+    n: i64
+    xs: [i64]
+
+struct FuRep:
+    items: [i64]
+    inner: FuRepIn
+
+fn fu_rep() -> FuRep:
+    FuRep(items: [1, 2], inner: FuRepIn(n: 1, xs: [1, 2]))
+
+impl FuRep:
+    fn clear():
+        self.items = []
+    fn swap():
+        self.inner = FuRepIn(n: 50, xs: [5, 5, 5])
+    fn deep():
+        self.inner.xs = [9, 9, 9]
+    fn push_then_replace(v: i64):
+        self.items.push(v)
+        self.items = [v]
+    fn cond_replace(b: bool):
+        if b:
+            self.items = []
+    fn loop_replace():
+        for i in 0..2:
+            self.items = [i, i, i, i]
+    fn whole():
+        self = FuRep(items: [], inner: FuRepIn(n: 9, xs: []))
+    fn replace_and_read() -> i64:
+        self.items = [7, 7, 7]
+        self.items.len()
+    fn scalar_then_replace():
+        self.inner.n = 5
+        self.inner = FuRepIn(n: 50, xs: [5])
+    fn push_rhs(v: i64):
+        self.items = self.items.push(v)
+    fn append(v: i64):
+        self.items += [v]
+    fn by_match(on: bool):
+        match on:
+            case true:
+                self.items = []
+            case false:
+                pass
+
+describe "plain fn method container replacement":
+    it "does not publish a replaced container field":
+        var r = fu_rep()
+        r.clear()
+        expect(r.items.len()).to_equal(2)
+
+    it "does not publish a replaced nested struct":
+        var r = fu_rep()
+        r.swap()
+        expect(r.inner.n).to_equal(1)
+        expect(r.inner.xs.len()).to_equal(2)
+
+    it "does not publish a container replaced inside a nested struct":
+        var r = fu_rep()
+        r.deep()
+        expect(r.inner.xs.len()).to_equal(2)
+
+    it "carries the in-place push made before the replacement":
+        var r = fu_rep()
+        r.push_then_replace(9)
+        expect(r.items.len()).to_equal(3)
+
+    it "does not publish a conditional or looped replacement":
+        var r = fu_rep()
+        r.cond_replace(true)
+        r.loop_replace()
+        expect(r.items.len()).to_equal(2)
+
+    it "does not publish a whole-receiver reassignment":
+        var r = fu_rep()
+        r.whole()
+        expect(r.items.len()).to_equal(2)
+        expect(r.inner.n).to_equal(1)
+
+    it "sees the replacement inside the method":
+        var r = fu_rep()
+        expect(r.replace_and_read()).to_equal(3)
+        expect(r.items.len()).to_equal(2)
+
+    it "restores a scalar written before its struct was replaced":
+        var r = fu_rep()
+        r.scalar_then_replace()
+        expect(r.inner.n).to_equal(1)
+        expect(r.inner.xs.len()).to_equal(2)
+
+    it "carries an in-place push whose result is stored back":
+        var r = fu_rep()
+        r.push_rhs(3)
+        expect(r.items.len()).to_equal(3)
+
+    it "does not publish a += replacement or a match-arm replacement":
+        var r = fu_rep()
+        r.append(4)
+        r.by_match(true)
+        expect(r.items.len()).to_equal(2)

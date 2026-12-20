@@ -1,0 +1,191 @@
+"""
+## Purpose and audience
+Purpose: Pin `flex:1` / `flex-grow` sub-pixel LayoutUnit distribution and edge
+snapping at device scale 1 and 4 across row nowrap (including auto-basis
+`flex-grow`, fractional container widths, and nested/filling children),
+row `flex-wrap: wrap`, and `flex-direction: column` / `column-reverse` against
+Chrome 159.
+Audience: browser-engine flex layout maintainers.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--no-sandbox --disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k --window-size=340,340`, k = 1 and 4, solid-color
+boxes). Colour runs (`pos:key`, R=#f00, G=#0f0, B=#00f, Y=#ff0, C=#0ff, M=#f0f,
+K=#808080, W=#fff) along each row's or column's probe line:
+
+Row cases (x=0..104*k):
+- 3x flex:1 in 100px > auto child:  1x `0:R 33:G 67:B 100:W` | 4x `0:R 133:G 267:B 400:W`
+- 3x flex:1 in 100px > w:100% child: 1x `0:R 33:G 67:B 100:W` | 4x `0:R 133:G 267:B 400:W`
+- nested 2x flex:1 in middle of 3x flex:1 (100px): 1x `0:R 33:G 50:B 67:Y 100:W` | 4x `0:R 133:G 200:B 267:Y 400:W`
+- flex:1 + flex-grow:1 + flex:1 in 100px: 1x `0:R 33:G 67:B 100:W` | 4x `0:R 133:G 267:B 400:W`
+- 3x flex-grow:1 (auto empty) in 100px: 1x `0:R 33:G 67:B 100:W` | 4x `0:R 133:G 267:B 400:W`
+- 2x flex:1 in 100.5px: 1x `0:R 50:G 101:W` | 4x `0:R 201:G 402:W`
+- wrap 100px, 3x flex:1: 1x `0:R 33:G 67:B 100:W` | 4x `0:R 133:G 267:B 400:W`
+- wrap 101px, 2x flex:1: 1x `0:R 51:G 101:W` | 4x `0:R 202:G 404:W`
+
+Column cases (y=0..104*k):
+- col 100px, 3x flex:1: 1x `0:R 33:G 67:B 100:W` | 4x `0:R 133:G 267:B 400:W`
+- col 101px, 2x flex:1: 1x `0:R 51:G 101:W` | 4x `0:R 202:G 404:W`
+- col 100px, 7x flex:1: 1x `0:R 14:G 29:B 43:Y 57:C 71:M 86:K 100:W` | 4x `0:R 57:G 114:B 171:Y 229:C 286:M 343:K 400:W`
+- col 100px, flex:1 + flex:2: 1x `0:R 33:G 100:W` | 4x `0:R 133:G 400:W`
+- col min-height:101px, 2x flex:1: 1x `0:R 51:G 101:W` | 4x `0:R 202:G 404:W`
+- col-reverse 101px, 2x flex:1: 1x `0:G 51:R 101:W` | 4x `0:G 202:R 404:W`
+- col 100px, 3x flex:1 > h:100% child: 1x `0:R 33:G 67:B 100:W` | 4x `0:R 133:G 267:B 400:W`
+- col 100px, nested 2x flex:1 in middle of 3x flex:1: 1x `0:R 33:G 50:B 67:Y 100:W` | 4x `0:R 133:G 200:B 267:Y 400:W`
+- col 100px, 3x flex-grow:1 (auto empty): 1x `0:R 33:G 67:B 100:W` | 4x `0:R 133:G 267:B 400:W`
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FLEX-GROW-4X-001 — flex:1 / flex-grow distributes sub-pixel LayoutUnits and snaps edges at 1x and 4x across row, wrap, and column flex containers.
+"""
+# @tag: unit, browser_engine, layout, flex, device_scale, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 340
+val CSS_H: i32 = 340
+
+val PAGE_FLEX1_4X: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>" +
+    "body{{margin:0;background:#fff}}" +
+    ".r{{height:20px;margin-bottom:2px;background:#eee}}" +
+    ".a{{background:#f00}}.b{{background:#0f0}}.c{{background:#00f}}" +
+    ".d{{background:#ff0}}.e{{background:#0ff}}.f{{background:#f0f}}.g{{background:#808080}}" +
+    "</style></head><body>" +
+    "<div class=r style=\"display:flex;width:100px\"><div style=\"flex:1\"><div class=a style=\"height:20px\"></div></div><div style=\"flex:1\"><div class=b style=\"height:20px\"></div></div><div style=\"flex:1\"><div class=c style=\"height:20px\"></div></div></div>" +
+    "<div class=r style=\"display:flex;width:100px\"><div style=\"flex:1\"><div class=a style=\"width:100%;height:20px\"></div></div><div style=\"flex:1\"><div class=b style=\"width:100%;height:20px\"></div></div><div style=\"flex:1\"><div class=c style=\"width:100%;height:20px\"></div></div></div>" +
+    "<div class=r style=\"display:flex;width:100px\"><div class=a style=\"flex:1\"></div><div style=\"flex:1;display:flex\"><div class=b style=\"flex:1\"></div><div class=c style=\"flex:1\"></div></div><div class=d style=\"flex:1\"></div></div>" +
+    "<div class=r style=\"display:flex;width:100px\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex-grow:1\"></div><div class=c style=\"flex:1\"></div></div>" +
+    "<div class=r style=\"display:flex;width:100px\"><div class=a style=\"flex-grow:1\"></div><div class=b style=\"flex-grow:1\"></div><div class=c style=\"flex-grow:1\"></div></div>" +
+    "<div class=r style=\"display:flex;width:100.5px\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div></div>" +
+    "<div class=r style=\"display:flex;flex-wrap:wrap;width:100px\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div><div class=c style=\"flex:1\"></div></div>" +
+    "<div class=r style=\"display:flex;flex-wrap:wrap;width:101px\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div></div>" +
+    "<div style=\"position:absolute;top:0;left:120px;display:flex;flex-direction:column;width:20px;height:100px;background:#eee\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div><div class=c style=\"flex:1\"></div></div>" +
+    "<div style=\"position:absolute;top:0;left:150px;display:flex;flex-direction:column;width:20px;height:101px;background:#eee\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div></div>" +
+    "<div style=\"position:absolute;top:0;left:180px;display:flex;flex-direction:column;width:20px;height:100px;background:#eee\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div><div class=c style=\"flex:1\"></div><div class=d style=\"flex:1\"></div><div class=e style=\"flex:1\"></div><div class=f style=\"flex:1\"></div><div class=g style=\"flex:1\"></div></div>" +
+    "<div style=\"position:absolute;top:0;left:210px;display:flex;flex-direction:column;width:20px;height:100px;background:#eee\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:2\"></div></div>" +
+    "<div style=\"position:absolute;top:0;left:240px;display:flex;flex-direction:column;width:20px;min-height:101px;background:#eee\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div></div>" +
+    "<div style=\"position:absolute;top:0;left:270px;display:flex;flex-direction:column-reverse;width:20px;height:101px;background:#eee\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div></div>" +
+    "<div style=\"position:absolute;top:0;left:300px;display:flex;flex-direction:column;width:20px;height:100px;background:#eee\"><div style=\"flex:1\"><div class=a style=\"height:100%\"></div></div><div style=\"flex:1\"><div class=b style=\"height:100%\"></div></div><div style=\"flex:1\"><div class=c style=\"height:100%\"></div></div></div>" +
+    "<div style=\"position:absolute;top:120px;left:120px;display:flex;flex-direction:column;width:20px;height:100px;background:#eee\"><div class=a style=\"flex:1\"></div><div style=\"flex:1;display:flex;flex-direction:column\"><div class=b style=\"flex:1\"></div><div class=c style=\"flex:1\"></div></div><div class=d style=\"flex:1\"></div></div>" +
+    "<div style=\"position:absolute;top:120px;left:150px;display:flex;flex-direction:column;width:20px;height:100px;background:#eee\"><div class=a style=\"flex-grow:1\"></div><div class=b style=\"flex-grow:1\"></div><div class=c style=\"flex-grow:1\"></div></div>" +
+    "</body></html>"
+
+fn _color_key(p: u32) -> text:
+    val r = ((p >> 16) & 255u32) as i32
+    val g = ((p >> 8) & 255u32) as i32
+    val b = (p & 255u32) as i32
+    if r > 200 and g > 200 and b > 200: return "W"
+    if r > 200 and g < 50 and b < 50: return "R"
+    if r < 50 and g > 200 and b < 50: return "G"
+    if r < 50 and g < 50 and b > 200: return "B"
+    if r > 200 and g > 200 and b < 50: return "Y"
+    if r < 50 and g > 200 and b > 200: return "C"
+    if r > 200 and g < 50 and b > 200: return "M"
+    if r > 108 and r < 148 and g > 108 and g < 148 and b > 108 and b < 148: return "K"
+    if r > 220 and g > 220 and b > 220: return "E"
+    "({r},{g},{b})"
+
+fn _runs_x(px: [u32], dw: i32, y: i32, x0: i32, x1: i32) -> text:
+    var out = ""
+    var prev = ""
+    var x = x0
+    while x < x1:
+        val k = _color_key(px[y * dw + x])
+        if k != prev:
+            out = out + (if out == "": "" else: " ") + "{x}:{k}"
+            prev = k
+        x = x + 1
+    out
+
+fn _runs_y(px: [u32], dw: i32, x: i32, y0: i32, y1: i32) -> text:
+    var out = ""
+    var prev = ""
+    var y = y0
+    while y < y1:
+        val k = _color_key(px[y * dw + x])
+        if k != prev:
+            out = out + (if out == "": "" else: " ") + "{y - y0}:{k}"
+            prev = k
+        y = y + 1
+    out
+
+fn _render(k: i32) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_FLEX1_4X, CSS_W, CSS_H, k, "cpu_simd")
+
+fn _check_row(px: [u32], k: i32, label: text, css_y: i32, want: text) -> i32:
+    val got = _runs_x(px, CSS_W * k, css_y * k, 0, 105 * k)
+    if got == want:
+        return 0
+    print "k={k} {label}: got={got} want={want}"
+    1
+
+fn _check_col(px: [u32], k: i32, label: text, css_x: i32, css_y0: i32, want: text) -> i32:
+    val got = _runs_y(px, CSS_W * k, css_x * k, css_y0 * k, (css_y0 + 105) * k)
+    if got == want:
+        return 0
+    print "k={k} {label}: got={got} want={want}"
+    1
+
+describe "flex:1 / flex-grow sub-pixel LayoutUnit rounding at 1x and 4x (Chrome 159)":
+    it "AC-1: row nowrap flex:1 with filling/nested children, flex-grow:1, and fractional container width at k=1":
+        val px = _render(1)
+        var bad = 0
+        bad = bad + _check_row(px, 1, "row 3x flex:1 > auto child", 10, "0:R 33:G 67:B 100:W")
+        bad = bad + _check_row(px, 1, "row 3x flex:1 > w:100% child", 32, "0:R 33:G 67:B 100:W")
+        bad = bad + _check_row(px, 1, "row nested flex:1", 54, "0:R 33:G 50:B 67:Y 100:W")
+        bad = bad + _check_row(px, 1, "row flex:1 + flex-grow:1 + flex:1", 76, "0:R 33:G 67:B 100:W")
+        bad = bad + _check_row(px, 1, "row 3x flex-grow:1", 98, "0:R 33:G 67:B 100:W")
+        bad = bad + _check_row(px, 1, "row 100.5px 2x flex:1", 120, "0:R 50:G 101:W")
+        expect(bad).to_equal(0)
+
+    it "AC-2: row nowrap flex:1 with filling/nested children, flex-grow:1, and fractional container width at k=4":
+        val px = _render(4)
+        var bad = 0
+        bad = bad + _check_row(px, 4, "row 3x flex:1 > auto child", 10, "0:R 133:G 267:B 400:W")
+        bad = bad + _check_row(px, 4, "row 3x flex:1 > w:100% child", 32, "0:R 133:G 267:B 400:W")
+        bad = bad + _check_row(px, 4, "row nested flex:1", 54, "0:R 133:G 200:B 267:Y 400:W")
+        bad = bad + _check_row(px, 4, "row flex:1 + flex-grow:1 + flex:1", 76, "0:R 133:G 267:B 400:W")
+        bad = bad + _check_row(px, 4, "row 3x flex-grow:1", 98, "0:R 133:G 267:B 400:W")
+        bad = bad + _check_row(px, 4, "row 100.5px 2x flex:1", 120, "0:R 201:G 402:W")
+        expect(bad).to_equal(0)
+
+    it "AC-3: row flex-wrap:wrap flex:1 distributes LayoutUnit free space at k=1 and k=4":
+        val px1 = _render(1)
+        val px4 = _render(4)
+        var bad = 0
+        bad = bad + _check_row(px1, 1, "wrap 100px 3x flex:1", 142, "0:R 33:G 67:B 100:W")
+        bad = bad + _check_row(px1, 1, "wrap 101px 2x flex:1", 164, "0:R 51:G 101:W")
+        bad = bad + _check_row(px4, 4, "wrap 100px 3x flex:1", 142, "0:R 133:G 267:B 400:W")
+        bad = bad + _check_row(px4, 4, "wrap 101px 2x flex:1", 164, "0:R 202:G 404:W")
+        expect(bad).to_equal(0)
+
+    it "AC-4: column and column-reverse flex:1 / flex-grow:1 at k=1":
+        val px = _render(1)
+        var bad = 0
+        bad = bad + _check_col(px, 1, "col 100px 3x flex:1", 130, 0, "0:R 33:G 67:B 100:W")
+        bad = bad + _check_col(px, 1, "col 101px 2x flex:1", 160, 0, "0:R 51:G 101:W")
+        bad = bad + _check_col(px, 1, "col 100px 7x flex:1", 190, 0, "0:R 14:G 29:B 43:Y 57:C 71:M 86:K 100:W")
+        bad = bad + _check_col(px, 1, "col 100px flex:1+flex:2", 220, 0, "0:R 33:G 100:W")
+        bad = bad + _check_col(px, 1, "col min-h:101 2x flex:1", 250, 0, "0:R 51:G 101:W")
+        bad = bad + _check_col(px, 1, "col-rev 101px 2x flex:1", 280, 0, "0:G 51:R 101:W")
+        bad = bad + _check_col(px, 1, "col 100px 3x flex:1 > h:100%", 310, 0, "0:R 33:G 67:B 100:W")
+        bad = bad + _check_col(px, 1, "col 100px nested flex:1", 130, 120, "0:R 33:G 50:B 67:Y 100:W")
+        bad = bad + _check_col(px, 1, "col 100px 3x flex-grow:1", 160, 120, "0:R 33:G 67:B 100:W")
+        expect(bad).to_equal(0)
+
+    it "AC-5: column and column-reverse flex:1 / flex-grow:1 at k=4":
+        val px = _render(4)
+        var bad = 0
+        bad = bad + _check_col(px, 4, "col 100px 3x flex:1", 130, 0, "0:R 133:G 267:B 400:W")
+        bad = bad + _check_col(px, 4, "col 101px 2x flex:1", 160, 0, "0:R 202:G 404:W")
+        bad = bad + _check_col(px, 4, "col 100px 7x flex:1", 190, 0, "0:R 57:G 114:B 171:Y 229:C 286:M 343:K 400:W")
+        bad = bad + _check_col(px, 4, "col 100px flex:1+flex:2", 220, 0, "0:R 133:G 400:W")
+        bad = bad + _check_col(px, 4, "col min-h:101 2x flex:1", 250, 0, "0:R 202:G 404:W")
+        bad = bad + _check_col(px, 4, "col-rev 101px 2x flex:1", 280, 0, "0:G 202:R 404:W")
+        bad = bad + _check_col(px, 4, "col 100px 3x flex:1 > h:100%", 310, 0, "0:R 133:G 267:B 400:W")
+        bad = bad + _check_col(px, 4, "col 100px nested flex:1", 130, 120, "0:R 133:G 200:B 267:Y 400:W")
+        bad = bad + _check_col(px, 4, "col 100px 3x flex-grow:1", 160, 120, "0:R 133:G 267:B 400:W")
+        expect(bad).to_equal(0)

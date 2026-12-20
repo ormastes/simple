@@ -1,0 +1,244 @@
+# Package Manager - Semantic Version Handling
+#
+# Parses and compares semver-like versions (major.minor.patch).
+# Supports version constraints: exact, ^, ~, >=, <=, >, <, *.
+
+# reason: this is a strict package-version wire-format predicate; callers branch on conformance without coercing version identity
+@allow(primitive_api)
+pub fn is_exact_package_semver(value: text) -> bool:
+    val builds = value.split("+")
+    if builds.len() == 0 or builds.len() > 2:
+        return false
+    if builds.len() == 2:
+        if not _package_semver_identifiers(builds[1], false):
+            return false
+    val release = builds[0]
+    val dash = release.index_of("-")
+    val core = if dash < 0: release else: release.substring(0, dash)
+    if dash >= 0:
+        if not _package_semver_identifiers(release.substring(dash + 1), true):
+            return false
+    val parts = core.split(".")
+    if parts.len() != 3:
+        return false
+    for part in parts:
+        if not _package_semver_digits(part) or (part.len() > 1 and part.starts_with("0")):
+            return false
+    true
+
+fn _package_semver_digits(value: text) -> bool:
+    if value == "":
+        return false
+    for index in 0..value.byte_len():
+        val ch = value.byte_at(index)
+        if ch < 48 or ch > 57:
+            return false
+    true
+
+fn _package_semver_identifiers(value: text, prerelease: bool) -> bool:
+    for part in value.split("."):
+        if part == "":
+            return false
+        for index in 0..part.byte_len():
+            val ch = part.byte_at(index)
+            if not ((ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 45):
+                return false
+        if prerelease and part.len() > 1 and part.starts_with("0") and _package_semver_digits(part):
+            return false
+    true
+
+fn _parse_uint_opt(value: text) -> i64?:
+    if not _package_semver_digits(value):
+        return None
+    var acc = 0
+    for index in 0..value.byte_len():
+        val digit = (value.byte_at(index) - 48) as i64
+        acc = acc * 10 + digit
+    Some(acc)
+
+# Semantic version
+struct SemVer:
+    major: i64
+    minor: i64
+    patch: i64
+
+impl SemVer:
+    static fn parse(s: text) -> SemVer?:
+        """Parse version string like '1.2.3', '1.2', or '1'."""
+        val trimmed = s.trim()
+        if trimmed == "" or trimmed == "*":
+            return Some(SemVer(major: 0, minor: 0, patch: 0))
+
+        # Strip leading 'v' if present
+        var ver_str = trimmed
+        if ver_str.starts_with("v"):
+            ver_str = ver_str[1:]
+
+        val parts = ver_str.split(".")
+        if parts.len() == 0:
+            return nil
+
+        var major = 0
+        var minor = 0
+        var patch = 0
+
+        val major_opt = _parse_uint_opt(parts[0])
+        if val Some(value) = major_opt:
+            major = value
+        else:
+            return nil
+
+        if parts.len() >= 2:
+            val minor_opt = _parse_uint_opt(parts[1])
+            if val Some(value) = minor_opt:
+                minor = value
+            else:
+                return nil
+
+        if parts.len() >= 3:
+            val patch_opt = _parse_uint_opt(parts[2])
+            if val Some(value) = patch_opt:
+                patch = value
+            else:
+                return nil
+
+        Some(SemVer(major: major, minor: minor, patch: patch))
+
+    fn to_text() -> text:
+        "{self.major}.{self.minor}.{self.patch}"
+
+    fn compare(other: SemVer) -> i64:
+        """Returns -1, 0, or 1 for less, equal, greater."""
+        if self.major != other.major:
+            return if self.major < other.major: -1 else: 1
+        if self.minor != other.minor:
+            return if self.minor < other.minor: -1 else: 1
+        if self.patch != other.patch:
+            return if self.patch < other.patch: -1 else: 1
+        0
+
+    fn equals(other: SemVer) -> bool:
+        self.compare(other) == 0
+
+    fn less_than(other: SemVer) -> bool:
+        self.compare(other) < 0
+
+    fn greater_than(other: SemVer) -> bool:
+        self.compare(other) > 0
+
+    fn less_or_equal(other: SemVer) -> bool:
+        self.compare(other) <= 0
+
+    fn greater_or_equal(other: SemVer) -> bool:
+        self.compare(other) >= 0
+
+
+# Version constraint
+enum VersionConstraint:
+    Any                                     # *
+    Exact(SemVer)                           # =1.2.3
+    Caret(SemVer)                           # ^1.2.3 (compatible with)
+    Tilde(SemVer)                           # ~1.2.3 (patch-level)
+    GreaterThan(SemVer)                     # >1.2.3
+    GreaterOrEqual(SemVer)                  # >=1.2.3
+    LessThan(SemVer)                        # <1.2.3
+    LessOrEqual(SemVer)                     # <=1.2.3
+
+impl VersionConstraint:
+    static fn parse(s: text) -> VersionConstraint?:
+        """Parse version constraint string."""
+        val trimmed = s.trim()
+        if trimmed == "" or trimmed == "*":
+            return Some(VersionConstraint.Any)
+
+        if trimmed.starts_with("^"):
+            val ver = SemVer.parse(trimmed[1:])
+            if val Some(value) = ver:
+                return Some(VersionConstraint.Caret(value))
+            return nil
+
+        if trimmed.starts_with("~"):
+            val ver = SemVer.parse(trimmed[1:])
+            if val Some(value) = ver:
+                return Some(VersionConstraint.Tilde(value))
+            return nil
+
+        if trimmed.starts_with(">="):
+            val ver = SemVer.parse(trimmed[2:])
+            if val Some(value) = ver:
+                return Some(VersionConstraint.GreaterOrEqual(value))
+            return nil
+
+        if trimmed.starts_with("<="):
+            val ver = SemVer.parse(trimmed[2:])
+            if val Some(value) = ver:
+                return Some(VersionConstraint.LessOrEqual(value))
+            return nil
+
+        if trimmed.starts_with(">"):
+            val ver = SemVer.parse(trimmed[1:])
+            if val Some(value) = ver:
+                return Some(VersionConstraint.GreaterThan(value))
+            return nil
+
+        if trimmed.starts_with("<"):
+            val ver = SemVer.parse(trimmed[1:])
+            if val Some(value) = ver:
+                return Some(VersionConstraint.LessThan(value))
+            return nil
+
+        if trimmed.starts_with("="):
+            val ver = SemVer.parse(trimmed[1:])
+            if val Some(value) = ver:
+                return Some(VersionConstraint.Exact(value))
+            return nil
+
+        # Bare version string treated as caret constraint
+        val ver = SemVer.parse(trimmed)
+        if val Some(value) = ver:
+            return Some(VersionConstraint.Caret(value))
+        nil
+
+    fn satisfies(version: SemVer) -> bool:
+        """Check if a version satisfies this constraint."""
+        match self:
+            case VersionConstraint.Any:
+                true
+            case VersionConstraint.Exact(v):
+                version.equals(v)
+            case VersionConstraint.Caret(v):
+                # ^1.2.3 means >=1.2.3, <2.0.0
+                # ^0.2.3 means >=0.2.3, <0.3.0
+                # ^0.0.3 means >=0.0.3, <0.0.4
+                if not version.greater_or_equal(v):
+                    return false
+                if v.major > 0:
+                    version.major == v.major
+                elif v.minor > 0:
+                    version.major == 0 and version.minor == v.minor
+                else:
+                    version.major == 0 and version.minor == 0 and version.patch == v.patch
+            case VersionConstraint.Tilde(v):
+                # ~1.2.3 means >=1.2.3, <1.3.0
+                if not version.greater_or_equal(v):
+                    return false
+                version.major == v.major and version.minor == v.minor
+            case VersionConstraint.GreaterThan(v):
+                version.greater_than(v)
+            case VersionConstraint.GreaterOrEqual(v):
+                version.greater_or_equal(v)
+            case VersionConstraint.LessThan(v):
+                version.less_than(v)
+            case VersionConstraint.LessOrEqual(v):
+                version.less_or_equal(v)
+
+    fn to_text() -> text:
+        match self:
+            case VersionConstraint.Any: "*"
+            case VersionConstraint.Exact(v): "={v.to_text()}"
+            case VersionConstraint.Caret(v): "^{v.to_text()}"
+            case VersionConstraint.Tilde(v): "~{v.to_text()}"
+            case VersionConstraint.GreaterThan(v): ">{v.to_text()}"
+            case VersionConstraint.GreaterOrEqual(v): ">={v.to_text()}"
+            case VersionConstraint.LessThan(v): "<{v.to_text()}"
+            case VersionConstraint.LessOrEqual(v): "<={v.to_text()}"

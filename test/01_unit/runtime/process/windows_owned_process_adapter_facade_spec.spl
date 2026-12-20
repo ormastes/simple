@@ -1,0 +1,87 @@
+# @platform: windows
+# Purpose and audience: runtime maintainers verify the Windows owned-process
+# adapter through the Simple V3 facade, not only through its C self-check.
+# @req REQ-WIN-OWN-FACADE-001 REQ-WIN-OWN-FACADE-002
+# @manual_section: Windows owned-process facade
+# Bug: trace_owned_process_windows_adapter_no_c_unit_test_2026-11-06 (coverage gap:
+# these scenarios add facade coverage; they are not a pre-fix reproducer)
+"""Callers start a child through `process_owned_start_v3`, receive an opaque
+lease, and collect an exact result. These scenarios drive the real Windows
+adapter in src/runtime/runtime_process_owned.c from Simple code.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{process_owned_start_v3}
+use std.nogc_sync_mut.io.process_ops.{OwnedProcessLease}
+
+const CMD_EXE: text = "C:/Windows/System32/cmd.exe"
+
+# The owned-process contract is poll-driven: `poll` advances the adapter
+# (drains pipes, observes exit, enforces the deadline) and delivers retained
+# output; `collect` only consumes a lease that is terminal with every kept
+# byte delivered (otherwise EAGAIN 11 / EBUSY 16, reaped=false). Returns the
+# stdout bytes delivered, or an error text.
+fn drive_to_terminal(lease: OwnedProcessLease) -> Result<i64, text>:
+    var delivered = 0
+    var tries = 0
+    while tries < 600:
+        match lease.poll(50, 65536, 65536):
+            case Err(reason): return Err("poll failed: {reason}")
+            case Ok(p):
+                delivered = delivered + p.stdout.len()
+                if p.terminal and p.stdout_delivered == p.stdout_kept and p.stderr_delivered == p.stderr_kept:
+                    return Ok(delivered)
+        tries = tries + 1
+    Err("lease never became terminal")
+
+describe "Windows owned-process facade runs a real child":
+    it "should collect the exact exit code and output counts of an owned child":
+        # @req REQ-WIN-OWN-FACADE-001
+        step("Start cmd.exe that prints a line and exits with code 7")
+        match process_owned_start_v3(CMD_EXE, ["/c", "echo owned-hello& exit 7"], [], 30000, 1000, 65536):
+            case Err(reason): fail("owned start failed: {reason}")
+            case Ok(receipt):
+                expect(receipt.accepted).to_equal(true)
+                expect(receipt.version).to_equal(1)
+                var lease = receipt.lease()
+                step("Poll until terminal, draining stdout")
+                match drive_to_terminal(lease):
+                    case Err(reason): fail(reason)
+                    case Ok(delivered): expect(delivered).to_be_greater_than(0)
+                step("Collect the reaped child")
+                match lease.collect():
+                    case Err(reason): fail("collect failed: {reason}")
+                    case Ok(result):
+                        step("Verify exit 7 and that stdout bytes were observed")
+                        expect(result.reaped).to_equal(true)
+                        expect(result.timed_out).to_equal(false)
+                        expect(result.runtime_error).to_equal(0)
+                        expect(result.exit_code).to_equal(7)
+                        expect(result.stdout_seen).to_be_greater_than(0)
+
+describe "Windows owned-process facade rejects bad admission":
+    it "should reject a missing executable without granting a lease":
+        # @req REQ-WIN-OWN-FACADE-002
+        step("Start a program path that does not exist")
+        match process_owned_start_v3("C:/no/such/dir/simple_missing_child.exe", [], [], 5000, 1000, 4096):
+            case Ok(_): fail("missing executable produced an owned lease")
+            case Err(reason): expect(reason).to_contain("rejected")
+
+    it "should report a timed-out child instead of a normal exit":
+        # @req REQ-WIN-OWN-FACADE-002
+        step("Start a child that outlives a 500 ms deadline")
+        match process_owned_start_v3(CMD_EXE, ["/c", "ping -n 30 127.0.0.1 >nul"], [], 500, 500, 4096):
+            case Err(reason): fail("owned start failed: {reason}")
+            case Ok(receipt):
+                var lease = receipt.lease()
+                step("Poll until the deadline is enforced and the child is terminal")
+                match drive_to_terminal(lease):
+                    case Err(reason): fail(reason)
+                    case Ok(_): pass
+                match lease.collect():
+                    case Err(reason): fail("collect failed: {reason}")
+                    case Ok(result):
+                        step("Verify the deadline was enforced")
+                        expect(result.reaped).to_equal(true)
+                        expect(result.timed_out).to_equal(true)

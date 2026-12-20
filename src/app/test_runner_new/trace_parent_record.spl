@@ -1,0 +1,66 @@
+# Stage a verified worker result for the existing prepared TestDB run.
+use app.test_runner_new.trace_preparation.{run_pinned_trace_db_lane}
+use app.test_runner.nogc_sync_mut.test_db_record.{test_db_run_record_from_result, test_db_run_record_encode}
+use app.test_runner.nogc_sync_mut.test_db_trace_record.{TestDbTraceFile, TestDbTraceRecord, test_db_trace_record_encode}
+use app.test_runner.nogc_sync_mut.trace_summary.{validate_trace_summary}
+use std.common.traceability.case_events.{decode_trace_case_events}
+use std.common.traceability.run_plan.{TraceRunPlan, TraceCaseEventFile}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+use std.nogc_sync_mut.io.process_ops.{OwnedExecutablePin}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+
+# root belongs to the caller. It owns cleanup even after partial staging.
+@allow(primitive_api)  # reason: preserve the existing TestDB record timestamp boundary
+pub fn stage_trace_parent_record(root: text, plan: TraceRunPlan, result: TestRunResult,
+        run_start: i64, run_end: i64) -> Result<[text], text>:
+    if root == "" or root.contains("\0") or root.contains("\n") or root.contains("\r"):
+        return Err("invalid trace record staging directory")
+    if plan.run_id == "" or plan.run_id.contains("\0") or plan.run_id.contains("\n") or plan.run_id.contains("\r"):
+        return Err("invalid prepared trace run ID")
+    if run_start < 0 or run_end < run_start:
+        return Err("invalid trace execution timestamps")
+    if not plan.binary_id.starts_with("worker-sha256:"):
+        return Err("trace record requires an attributed worker")
+    for planned in plan.cases:
+        if planned.source_sha256 == "":
+            return Err("trace record requires attributed source bytes")
+    if result.carried_from_checkpoint or result.total_cached != 0 or result.total_timed_out != 0 or
+            result.total_skipped != 0 or result.total_pending != 0:
+        return Err("trace record requires a complete current execution")
+    var actual_files: [TraceCaseEventFile] = []
+    var trace_files: [TestDbTraceFile] = []
+    for file in result.files:
+        if file.cached or file.timed_out or file.error != "" or file.pending != 0 or file.skipped != 0:
+            return Err("trace record requires a complete current file result: " + file.path)
+        val events = decode_trace_case_events(file.trace_case_events_sdn)?
+        var passed = 0
+        var failed = 0
+        for event in events:
+            if event.phase == "finished":
+                if event.outcome == "passed": passed += 1
+                elif event.outcome == "failed": failed += 1
+        if passed != file.passed or failed != file.failed:
+            return Err("trace file counts contradict observed cases: " + file.path)
+        actual_files.push(TraceCaseEventFile(test_path: file.path, events: events))
+        trace_files.push(TestDbTraceFile(path: file.path, events_sdn: file.trace_case_events_sdn))
+    val summary = test_db_run_record_from_result(result, run_start, run_end)
+    validate_trace_summary(summary, plan, actual_files)?
+    val summary_text = test_db_run_record_encode(summary)
+    val trace_text = test_db_trace_record_encode(TestDbTraceRecord(files: trace_files))?
+    if summary_text.byte_len() > 16777216 or trace_text.byte_len() > 16777216:
+        return Err("trace record payload exceeds 16 MiB")
+    val summary_path = root + "/record.txt"
+    val trace_path = root + "/trace.sdn"
+    if not file_create_exclusive(summary_path, summary_text):
+        return Err("could not exclusively stage trace run summary")
+    if not file_create_exclusive(trace_path, trace_text):
+        return Err("could not exclusively stage trace case observations")
+    Ok(["run", "src/app/test_runner_new/test_db_lane_main.spl", "--record=" + summary_path,
+        "--trace-record=" + trace_path, "--trace-run=" + plan.run_id])
+
+@allow(primitive_api)  # reason: preserve the existing TestDB record timestamp boundary
+pub fn persist_trace_parent_record(helper: OwnedExecutablePin, root: text, plan: TraceRunPlan,
+        result: TestRunResult, run_start: i64, run_end: i64) -> Result<(), text>:
+    val args = stage_trace_parent_record(root, plan, result, run_start, run_end)?
+    val _ = run_pinned_trace_db_lane(helper, args)?
+    Ok(())

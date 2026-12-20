@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+gate="$root/scripts/check/check-release-version-consistency.shs"
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/release-version-literal.XXXXXX")
+trap 'rm -r -- "$fixture"' EXIT HUP INT TERM
+version=1.0.0-rc.1
+different=1.0.0-rc-1
+
+printf '%s\n' "$version" > "$fixture/VERSION"
+for path in config/bootstrap.sdn src/app/simple.sdn src/compiler/simple.sdn \
+    src/lib/simple.sdn src/compiler_rust/simple.sdn; do
+    mkdir -p "$fixture/$(dirname "$path")"
+    printf '\tversion:\t%s  \r\n' "$version" > "$fixture/$path"
+done
+for path in src/app/cli/bootstrap_identity.spl src/app/cli/cli_helpers.spl \
+    src/app/cli/_CliMain/args_and_os_commands.spl; do
+    mkdir -p "$fixture/$(dirname "$path")"
+    printf 'val version = "%s"\n' "$version" > "$fixture/$path"
+done
+mkdir -p "$fixture/src/app/simpleos_tool"
+printf 'print "Simple v%s"\n' "$version" > "$fixture/src/app/simpleos_tool/main.spl"
+printf '[package]\nname = "fixture"\nversion = "%s"\n' "$version" \
+    > "$fixture/src/compiler_rust/Cargo.toml"
+
+write_lock() {
+    printf 'version = 4\n'
+    package=1
+    while [ "$package" -le 11 ]; do
+        printf '\n[[package]]\nname = "fixture-%s"\nversion = "%s"\n' "$package" "$version"
+        package=$((package + 1))
+    done
+    printf '\n[[package]]\nname = "fixture-last"\nversion = "%s"\n' "$1"
+}
+
+run_gate() {
+    expected="$1"
+    message="$2"
+    status=0
+    sh "$gate" "$fixture" > "$fixture/observed.log" 2>&1 || status=$?
+    if [ "$status" -ne "$expected" ] || ! grep -Fq "$message" "$fixture/observed.log"; then
+        cat "$fixture/observed.log" >&2
+        echo "expected gate exit $expected and message '$message', got exit $status" >&2
+        exit 1
+    fi
+}
+
+write_lock "$version" > "$fixture/src/compiler_rust/Cargo.lock"
+run_gate 0 "release_version_consistency=pass version=$version"
+
+printf '\tversion:\t%s  \r\n' "$different" > "$fixture/config/bootstrap.sdn"
+run_gate 1 'stale release version: config/bootstrap.sdn'
+printf '\tversion:\t%s  \r\n' "$version" > "$fixture/config/bootstrap.sdn"
+
+printf '[package]\nname = "fixture"\nversion = "%s"\n' "$different" \
+    > "$fixture/src/compiler_rust/Cargo.toml"
+run_gate 1 'stale release version: src/compiler_rust/Cargo.toml'
+printf '[package]\nname = "fixture"\nversion = "%s"\n' "$version" \
+    > "$fixture/src/compiler_rust/Cargo.toml"
+
+write_lock "$different" > "$fixture/src/compiler_rust/Cargo.lock"
+run_gate 1 'stale local package versions: src/compiler_rust/Cargo.lock'
+echo 'PASS — four literal release version checks'

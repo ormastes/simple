@@ -1,0 +1,137 @@
+"""
+## Purpose and audience
+Purpose: Pin the native push-button frame at device scale 2 and 3 against
+Chrome 159 pixels. `button_abs_width_and_frame_chrome159_spec` covers it at
+4x only. Chrome's frame is NativeThemeBase::PaintButton: a fill and an
+SkStroke of the rrect inset k/2 with radius 2k, k px wide, filled by AAA;
+`chrome_frame_spans` walks that stroke with
+`engine2d_stroked_rrect_corner_blocks` at every k > 1. At k = 3 the inset is
+a half pixel (1.5), so the corner cells below would move under an integer
+inset, and the top and bottom corners are not mirror images (Chrome's AAA
+walk: 162 vs 177 one row in from the top / bottom of the left edge).
+
+Covered: an `<button>` with a label, an `<input type="submit">` and an empty
+`<button>` (32 device px wide at 2x, which takes the whole-mask blitter
+branch of `engine2d_stroked_rrect_corner_blocks`). All four corners and the
+straight runs. Measured at seed 4782e31b6ea: every frame pixel of the three
+controls is within 8 of Chrome at k = 1, 2, 3 and 4 (max delta 2 at 2x and
+3x).
+
+Not covered here: the LABEL glyphs at 2x and 3x. They are off Chrome (Alpha
+255 px at 2x, 515 px at 3x) because the LCD glyph outline is light-hinted at
+every device scale while Chrome drops hinting above DSF 1; see
+`doc/08_tracking/bug/lcd_text_hinted_at_dpr2_dpr3_2026-12-05.md`.
+Audience: the native form-control frame (`form_control_chrome.spl`).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text`,
+`--force-device-scale-factor` 2 and 3, window 300x400). Values are the
+device red channel (the frame is gray). Device bounding boxes (x0..x1,
+y0..y1): 2x Alpha 198..297, 40..82; Go 300..367, 120..162; empty 440..471,
+40..51. 3x Alpha 297..446, 60..122; Go 450..550, 180..242; empty 660..707,
+60..77.
+
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-BUTTON-FRAME-DPR23-001 — a push-button frame at device scale 2 and 3 is Chrome's AAA stroked rrect (inset k/2, radius 2k, width k).
+"""
+# @tag: unit, browser_engine, form_controls, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/form_control_chrome.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 160
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><button class=\"a\" style=\"left:99px;top:20px\">Alpha</button><button class=\"a\" style=\"left:20px;top:60px\">B</button><input type=\"submit\" value=\"Go\" class=\"a\" style=\"left:150px;top:60px\"><button class=\"a\" style=\"left:220px;top:20px\"></button><div class=\"a\" style=\"top:120px;left:5px\">x</div></body></html>"
+
+# "(x,y)=r" per cell: Chrome's value when every channel is within 8, else ours.
+fn _cells(px: [u32], w: i32, xs: [i32], ys: [i32], chrome: [i32]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        val p = px[ys[i] * w + xs[i]]
+        val r = ((p >> 16u32) & 0xFFu32) as i32
+        val g = ((p >> 8u32) & 0xFFu32) as i32
+        val b = (p & 0xFFu32) as i32
+        val close = (r - chrome[i]).abs() <= 8 and (g - chrome[i]).abs() <= 8 and (b - chrome[i]).abs() <= 8
+        val shown = if close: chrome[i] else: r
+        s = s + "({xs[i]},{ys[i]})={shown} "
+        i = i + 1
+    s
+
+fn _want(xs: [i32], ys: [i32], chrome: [i32]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        s = s + "({xs[i]},{ys[i]})={chrome[i]} "
+        i = i + 1
+    s
+
+# k = 2 cells of one control's box: per corner (TL, TR, BR, BL) the cells
+# (k, 0), (0, k) and (1, 1) in from that corner, then the four mid-edge cells
+# and one fill cell under the top run.
+fn _k2_xs(x0: i32, x1: i32) -> [i32]:
+    val mx = (x0 + x1) / 2
+    [x0 + 2, x0, x0 + 1, x1 - 2, x1, x1 - 1, x1 - 2, x1, x1 - 1, x0 + 2, x0, x0 + 1, mx, x0, mx, x1, mx]
+
+fn _k2_ys(y0: i32, y1: i32) -> [i32]:
+    val my = (y0 + y1) / 2
+    [y0, y0 + 2, y0 + 1, y0, y0 + 2, y0 + 1, y1, y1 - 2, y1 - 1, y1, y1 - 2, y1 - 1, y0, my, y1, my, y0 + 2]
+
+# Chrome's values for `_k2_xs` / `_k2_ys`: identical for all three controls.
+val K2_CHROME: [i32] = [213, 217, 191, 215, 219, 193, 234, 219, 195, 234, 217, 194, 118, 118, 118, 118, 239]
+
+# k = 3 cells: per offset (4, 0), (3, 1), (1, 3), (0, 4), (4, 3) the four
+# corners TL, TR, BR, BL.
+fn _k3_xs(x0: i32, x1: i32) -> [i32]:
+    [x0 + 4, x1 - 4, x1 - 4, x0 + 4, x0 + 3, x1 - 3, x1 - 3, x0 + 3, x0 + 1, x1 - 1, x1 - 1, x0 + 1, x0, x1, x1, x0, x0 + 4, x1 - 4, x1 - 4, x0 + 4]
+
+fn _k3_ys(y0: i32, y1: i32) -> [i32]:
+    [y0, y0, y1, y1, y0 + 1, y0 + 1, y1 - 1, y1 - 1, y0 + 3, y0 + 3, y1 - 3, y1 - 3, y0 + 4, y0 + 4, y1 - 4, y1 - 4, y0 + 3, y0 + 3, y1 - 3, y1 - 3]
+
+val K3_CHROME: [i32] = [202, 204, 203, 202, 158, 158, 159, 158, 162, 166, 177, 175, 209, 212, 227, 225, 118, 118, 118, 118]
+
+describe "A push-button frame at 2x is Chrome's AAA stroked rrect (Chrome 159)":
+    it "AC-1: `<button>Alpha</button>` corners and runs":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 2, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 2 * CSS_H * 2) as i64)
+        val xs = _k2_xs(198, 297)
+        val ys = _k2_ys(40, 82)
+        expect(_cells(px, CSS_W * 2, xs, ys, K2_CHROME)).to_equal(_want(xs, ys, K2_CHROME))
+
+    it "AC-2: `<input type=submit>` corners and runs":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 2, "cpu_simd")
+        val xs = _k2_xs(300, 367)
+        val ys = _k2_ys(120, 162)
+        expect(_cells(px, CSS_W * 2, xs, ys, K2_CHROME)).to_equal(_want(xs, ys, K2_CHROME))
+
+    it "AC-3: an empty `<button>` (whole-mask blitter) corners and runs":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 2, "cpu_simd")
+        val xs = _k2_xs(440, 471)
+        val ys = _k2_ys(40, 51)
+        expect(_cells(px, CSS_W * 2, xs, ys, K2_CHROME)).to_equal(_want(xs, ys, K2_CHROME))
+
+describe "A push-button frame at 3x is Chrome's AAA stroked rrect, inset 1.5 (Chrome 159)":
+    it "AC-4: `<button>Alpha</button>` corners":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 3, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 3 * CSS_H * 3) as i64)
+        val xs = _k3_xs(297, 446)
+        val ys = _k3_ys(60, 122)
+        expect(_cells(px, CSS_W * 3, xs, ys, K3_CHROME)).to_equal(_want(xs, ys, K3_CHROME))
+
+    it "AC-5: `<input type=submit>` corners":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 3, "cpu_simd")
+        val xs = _k3_xs(450, 550)
+        val ys = _k3_ys(180, 242)
+        expect(_cells(px, CSS_W * 3, xs, ys, K3_CHROME)).to_equal(_want(xs, ys, K3_CHROME))
+
+    it "AC-6: an empty `<button>` corners":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 3, "cpu_simd")
+        val xs = _k3_xs(660, 707)
+        val ys = _k3_ys(60, 77)
+        expect(_cells(px, CSS_W * 3, xs, ys, K3_CHROME)).to_equal(_want(xs, ys, K3_CHROME))

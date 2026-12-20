@@ -1,0 +1,64 @@
+Hosted simple-core archive cache-identity formal source review (2026-12-13)
+
+Reviewed source changes (release/1.0.0):
+- dbc17eea8b9 "Bind hosted LLVM simple-core links and cache admission to
+  selected archive bytes"
+- 8aedafee49b "Respect the active pure family owner and reject mixed bundle
+  conflicts"
+
+Declaration deltas since the last pins (env-fields hash pinned at 30643a614f8,
+tree-rule hash at 03ecca08f75; both unchanged through 2ee0182436c):
+1. `native_build_environment_identity.spl#NATIVE_BUILD_SEMANTIC_ENVIRONMENT_FIELDS_V1`
+   adds one field, `SIMPLE_HOSTED_CORE_ARCHIVE_SHA256` (sorted position after
+   `SIMPLE_CORE_RUNTIME_PATH`).
+2. `incremental.spl#native_build_identity_for_tree_rule_v1` changes only the
+   `runtime_fp` term. When the hosted simple-core bundle is selected
+   (`hosted_simple_core_bundle_v1(SIMPLE_NATIVE_RUNTIME_BUNDLE)`), the runtime
+   owner is not the pure family (`hosted_simple_core_family_owner_v1()`, i.e.
+   `SIMPLE_RUNTIME_OWNER != simple`) and `SIMPLE_BOOTSTRAP_STAGE4 != 1`, the term
+   is the uncached content fingerprint of the archive chosen by
+   `hosted_simple_core_archive_v1()` (`file-sha256:<64 hex>`); otherwise it is
+   the unchanged `native_build_runtime_provider_fingerprint(SIMPLE_RUNTIME_PATH)`.
+
+Model faithfulness:
+1. Completeness: the routing predicate is the same one the final link uses
+   (`llvm_native_link_orchestrator.spl`: `use_core = not stage4 and bundle`,
+   archive taken only when `not hosted_simple_core_family_owner_v1()`) and the
+   one `compile_targets.spl` uses to admit `SIMPLE_HOSTED_CORE_ARCHIVE_SHA256`.
+   Before this change the key bound SIMPLE_RUNTIME_PATH's providers even when
+   the link consumed a different archive (env pin or cwd `build/simple-core`);
+   now it binds the bytes actually linked. Every routing input is already a
+   keyed environment field (`SIMPLE_NATIVE_RUNTIME_BUNDLE`,
+   `SIMPLE_BOOTSTRAP_STAGE4`, `SIMPLE_SIMPLE_CORE_PATH`,
+   `SIMPLE_CORE_RUNTIME_PATH`, `SIMPLE_RUNTIME_PATH`, `SIMPLE_RUNTIME_OWNER`),
+   and the cwd-relative fallback root is bound by content, not path.
+2. Determinism: the term is a pure function of archive bytes. An unselectable
+   or unreadable archive yields `unavailable-simple-core-<pid>-<usec>` and an
+   unhashable one `unfingerprintable-<pid>-<usec>`: per-process, never
+   shared (fail closed, same as the existing uncacheable identities).
+3. No aliasing with old entries: `file-sha256:` is not a new prefix -- the
+   existing direct-file branch of the runtime fingerprint already emits it
+   for a SIMPLE_RUNTIME_PATH that names a file. An old entry can therefore
+   match only when it bound byte-identical runtime content, which is
+   semantically the same input; `dir-sha256:` / `embedded` / `missing` /
+   `empty` remain distinct. The added environment field only adds a framed
+   component, so it separates rather than merges identities. It is an
+   admission digest that the snapshot step (`hosted_simple_core_snapshot_v1`)
+   re-verifies at link time; that re-check fires only on the CLI path
+   (`compile_targets.spl`, the sole setter of the variable), so other link
+   entry points keep the key-time vs link-time window open (no regression
+   versus before). No version bump needed.
+4. Scope of Lean model: `Generated/LiveKey.lean` (T-K1) models the runtime
+   term and the environment identity as opaque framed digests; adding one
+   environment field and changing which bytes feed the runtime digest keeps
+   the framing and digest assumptions. No theorem or proof change required.
+
+Residual (not a soundness defect): the archive branch calls the uncached
+fingerprint, so the archive is re-hashed on each identity computation; and
+the identity reads the bundle from the environment while the linker prefers
+`options.runtime_bundle`, a pre-existing asymmetry not introduced here.
+
+Re-pinned declarations:
+- `src/compiler/80.driver/cache/native_build_environment_identity.spl#NATIVE_BUILD_SEMANTIC_ENVIRONMENT_FIELDS_V1`
+- `src/compiler/80.driver/driver_build/incremental.spl#native_build_identity_for_tree_rule_v1`
+All other bindings in `source_bindings.txt` remain unchanged.

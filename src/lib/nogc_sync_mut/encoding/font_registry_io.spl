@@ -1,0 +1,92 @@
+# Host-tier filesystem and environment adapter for the selected free-font registry.
+#
+# Core-tier manifest data, validation, and coverage policy live in
+# `std.common.encoding.font_registry` without filesystem or environment I/O.
+# This host module resolves `SIMPLE_ASSET_ROOT` / `SIMPLE_RUNTIME_MODE` and
+# performs existence-gated, digest-sandwiched reads via `load_selected_font_file`.
+
+use std.common.encoding.font_registry.{
+    FontAssetCandidate,
+    FontAssetRuntimeValidation,
+    selected_font_asset_candidate_for_path_with_root,
+    selected_font_asset_physical_path_with_root,
+    selected_font_bundle_asset_physical_path_with_root,
+    selected_font_asset_identity_for_path_with_root,
+    validate_selected_font_asset_with_env,
+    register_selected_font_fixture_with_env,
+    font_registry_debug_expected_names_with_root
+}
+use std.io_runtime.{env_get, file_exists, file_read_bytes_result}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256}
+
+pub fn selected_font_asset_candidate_for_path(path: text) -> FontAssetCandidate?:
+    """Resolve a selected font candidate for `path` beneath `SIMPLE_ASSET_ROOT`."""
+    selected_font_asset_candidate_for_path_with_root(path, env_get("SIMPLE_ASSET_ROOT"))
+
+pub fn selected_font_asset_physical_path(path: text) -> text:
+    """Resolve a selected asset beneath the installed Simple share root."""
+    selected_font_asset_physical_path_with_root(path, env_get("SIMPLE_ASSET_ROOT"))
+
+pub fn selected_font_bundle_asset_physical_path(path: text) -> text:
+    """Resolve an immutable font resource or root notice below the package root."""
+    selected_font_bundle_asset_physical_path_with_root(path, env_get("SIMPLE_ASSET_ROOT"))
+
+pub fn selected_font_asset_identity_for_path(path: text) -> text:
+    """Identity string for the candidate matching `path` under `SIMPLE_ASSET_ROOT`, or "" when unmanaged."""
+    selected_font_asset_identity_for_path_with_root(path, env_get("SIMPLE_ASSET_ROOT"))
+
+pub fn register_selected_font_fixture(local_path: text, family: text, blob: [u8]) -> FontAssetRuntimeValidation:
+    """Register deterministic test-fixture bytes against the host asset root and runtime mode."""
+    register_selected_font_fixture_with_env(
+        local_path, family, blob, env_get("SIMPLE_ASSET_ROOT"), env_get("SIMPLE_RUNTIME_MODE"))
+
+pub fn validate_selected_font_asset_host(path: text, blob: [u8]) -> FontAssetRuntimeValidation:
+    """Validate supplied bytes for a selected asset using host `SIMPLE_ASSET_ROOT` and `SIMPLE_RUNTIME_MODE`."""
+    validate_selected_font_asset_with_env(
+        path, blob, env_get("SIMPLE_ASSET_ROOT"), env_get("SIMPLE_RUNTIME_MODE"), "")
+
+pub fn font_registry_debug_expected_names_host(path: text) -> text:
+    """Diagnostic: expected '|'-joined embedded-name line for the candidate matching `path` under `SIMPLE_ASSET_ROOT`."""
+    font_registry_debug_expected_names_with_root(path, env_get("SIMPLE_ASSET_ROOT"))
+
+pub fn load_selected_font_file(path: text) -> ([u8], FontAssetRuntimeValidation):
+    """Read and validate the exact bytes returned to the caller.
+
+    Existence-gate the raw read: on freestanding/baremetal targets
+    rt_file_read_bytes is a hosted-only trap stub that HALTS the kernel,
+    while rt_file_exists is either VFS-backed (kernel export) or a plain
+    hosted check. A missing font must fail SOFT into the bitmap fallback,
+    not take down the first desktop compose (proven live 2026-07-16:
+    first-frame render halted in [TRAP] rt_file_read_bytes)."""
+    val asset_root = env_get("SIMPLE_ASSET_ROOT")
+    val runtime_mode = env_get("SIMPLE_RUNTIME_MODE")
+    val physical_path = selected_font_asset_physical_path_with_root(path, asset_root)
+    if not file_exists(physical_path):
+        val missing_validation = validate_selected_font_asset_with_env(
+            path, [], asset_root, runtime_mode, "")
+        return ([], missing_validation)
+    # Native digest sandwich around the read (see the PERF note in
+    # validate_selected_font_asset_with_env). Hashing the file rather than
+    # the in-memory blob would otherwise open a read-vs-hash race, so the file
+    # is digested BEFORE and AFTER the read and the two must agree: the bytes
+    # returned then came from a file that did not change across the read. A
+    # disagreement, or any non-hex return (missing/failed extern yields ""),
+    # yields "" and validation falls back to hashing the blob itself.
+    val digest_before = file_hash_sha256(physical_path)
+    val blob = match file_read_bytes_result(physical_path):
+        Ok(bytes): bytes
+        Err(_):
+            val unreadable_validation = validate_selected_font_asset_with_env(
+                path, [], asset_root, runtime_mode, "")
+            return ([], unreadable_validation)
+    val digest_after = file_hash_sha256(physical_path)
+    var file_digest = ""
+    if val before = digest_before:
+        if val after = digest_after:
+            if before == after:
+                file_digest = before
+    val validation = validate_selected_font_asset_with_env(
+        path, blob, asset_root, runtime_mode, file_digest)
+    (blob, validation)
+
+export selected_font_asset_candidate_for_path, selected_font_asset_physical_path, selected_font_bundle_asset_physical_path, selected_font_asset_identity_for_path, register_selected_font_fixture, validate_selected_font_asset_host, font_registry_debug_expected_names_host, load_selected_font_file

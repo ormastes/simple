@@ -1,0 +1,36 @@
+# Prevention unit spec for:
+# doc/08_tracking/bug/bug_add_overwrites_unreadable_existing_database_2026-10-27.md
+
+use std.spec.*
+use std.nogc_sync_mut.database.bug.{create_bug_database, load_bug_database, load_bug_database_checked}
+use app.io.mod.{file_write, file_read_text, file_delete, getpid, time_now_unix_micros, dir_create_all}
+
+fn _temp_bugdb_path(tag: text) -> text:
+    val dir = "build/test/bug-add-unit"
+    dir_create_all(dir)
+    "{dir}/{tag}-{getpid()}-{time_now_unix_micros()}.sdn"
+
+describe "BugDatabase unreadable existing database preservation":
+    it "refuses save_exclusive over an existing unreadable database without modifying bytes":
+        val path = _temp_bugdb_path("corrupt-existing")
+        val corrupt = "bugs | id, severity, status |\nonly_one_col\n"
+        expect(file_write(path, corrupt)).to_be(true)
+
+        expect(load_bug_database(path).is_none()).to_be(true)
+        expect(load_bug_database_checked(path).is_err()).to_be(true)
+
+        var fresh = create_bug_database(path)
+        expect(fresh.save_exclusive()).to_be(false)
+        expect(file_read_text(path)).to_equal(corrupt)
+        expect(file_delete(path)).to_be(true)
+
+    it "allows save_exclusive only when creating a missing database and fails a second create":
+        val path = _temp_bugdb_path("create-once")
+        var first = create_bug_database(path)
+        expect(first.save_exclusive()).to_be(true)
+        val first_bytes = file_read_text(path)
+
+        var second = create_bug_database(path)
+        expect(second.save_exclusive()).to_be(false)
+        expect(file_read_text(path)).to_equal(first_bytes)
+        expect(file_delete(path)).to_be(true)

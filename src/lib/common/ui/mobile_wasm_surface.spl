@@ -1,0 +1,715 @@
+#![allow(primitive_api)] # Pure WASM mobile surface contract uses integer pixels, pointers, timestamps, and budgets
+# Portable Sandboxed WASM Mobile Surface Contract & Frame Dispatcher
+#
+# Bridges EmbeddedApplication, DrawIR, touch/IME/lifecycle events, and store
+# execution policy checks for sandboxed mobile WASM surfaces (no-JS runtime).
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.embedded_runtime.{
+    EMBEDDED_RUNTIME_ABI_VERSION,
+    EmbeddedExecutionMode,
+    MobilePlatformTarget,
+    MobileGuiBackendKind,
+    AppConfig,
+    AppSession,
+    AppEvent,
+    EventResult,
+    FrameRequest,
+    FrameResult,
+    SuspendResult,
+    ResumeResult,
+    StateSnapshot,
+    EmbeddedApplication,
+    app_config_new,
+    app_session_new,
+    app_event_new,
+    event_result_new,
+    frame_result_ok,
+    frame_result_err,
+    suspend_result_new,
+    resume_result_new,
+    state_snapshot_new,
+    embedded_execution_allowed_for_store
+}
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_GPU,
+    DRAW_IR_SCHEMA_VERSION,
+    DrawIrCommand,
+    DrawIrBatch,
+    DrawIrComposition,
+    draw_ir_rect,
+    draw_ir_text,
+    draw_ir_embedding_config,
+    draw_ir_source_gui_ast,
+    draw_ir_batch_with_source,
+    draw_ir_composition
+}
+use common.ui.widget.{WidgetNode, UITree}
+use common.ui.ios.types.{
+    IosTouchPhase,
+    IosTouchPoint,
+    IosImeEvent,
+    IosScenePhase
+}
+use common.ui.android.types.{
+    AndroidMotionAction,
+    AndroidTouchPoint,
+    AndroidImeEvent,
+    AndroidLifecycleEvent
+}
+use common.ui.mobile_services.{
+    MobileBackStack,
+    MobilePerformanceBudget,
+    MobileFrameTelemetry,
+    MobileBudgetEvaluation,
+    mobile_performance_budget_for_hz,
+    mobile_evaluate_performance_budget
+}
+
+pub val MOBILE_WASM_ABI_VERSION: i64 = 1
+pub val MOBILE_WASM_SURFACE_SCHEMA: text = "simple-mobile-wasm-surface-v1"
+
+# ============================================================================
+# Sandbox Import / Export & Store Policy Contract
+# ============================================================================
+
+pub struct MobileWasmSandboxManifest:
+    abi_version: i64
+    schema: text
+    platform: MobilePlatformTarget
+    allowed_imports: [text]
+    denied_imports: [text]
+    required_exports: [text]
+    no_javascript: bool
+
+pub struct MobileWasmValidationResult:
+    valid: bool
+    store_allowed: bool
+    bad_import: text
+    missing_export: text
+    diagnostic: text
+
+pub fn mobile_wasm_allowed_imports() -> [text]:
+    """Return the canonical sandboxed import allow-list for WASM mobile surfaces."""
+    [
+        "env.memory",
+        "simple_ui.present",
+        "simple_ui.input",
+        "simple_ui.image",
+        "simple_ui.text",
+        "simple_ui.time_now_ms",
+        "simple_ui.draw_ir"
+    ]
+
+pub fn mobile_wasm_denied_imports() -> [text]:
+    """Return host/OS-escaping imports forbidden inside sandboxed WASM modules."""
+    [
+        "fs.readFile",
+        "fs.writeFile",
+        "net.fetch",
+        "net.socket",
+        "os.spawn",
+        "os.exec",
+        "process.exit",
+        "dlopen",
+        "jit.alloc"
+    ]
+
+pub fn mobile_wasm_required_exports() -> [text]:
+    """Return required EmbeddedApplication ABI exports for a WASM surface module."""
+    [
+        "simple_app_init",
+        "simple_app_dispatch",
+        "simple_app_render",
+        "simple_app_suspend",
+        "simple_app_resume",
+        "simple_app_save_state",
+        "simple_app_shutdown"
+    ]
+
+pub fn mobile_wasm_default_manifest(platform: MobilePlatformTarget) -> MobileWasmSandboxManifest:
+    """Build the default sandboxed no-JS WASM manifest for the target platform."""
+    MobileWasmSandboxManifest(
+        abi_version: MOBILE_WASM_ABI_VERSION,
+        schema: MOBILE_WASM_SURFACE_SCHEMA,
+        platform: platform,
+        allowed_imports: mobile_wasm_allowed_imports(),
+        denied_imports: mobile_wasm_denied_imports(),
+        required_exports: mobile_wasm_required_exports(),
+        no_javascript: true
+    )
+
+fn _list_contains_text(items: [text], target: text) -> bool:
+    var i = 0
+    while i < items.len():
+        if items[i] == target:
+            return true
+        i = i + 1
+    false
+
+pub fn mobile_wasm_validate_module(
+    platform: MobilePlatformTarget,
+    mode: EmbeddedExecutionMode,
+    imports: [text],
+    exports: [text]
+) -> MobileWasmValidationResult:
+    """Validate WASM module imports, required exports, and store-distribution policy."""
+    val store_ok = embedded_execution_allowed_for_store(platform, mode)
+    if not store_ok:
+        return MobileWasmValidationResult(
+            valid: false,
+            store_allowed: false,
+            bad_import: "",
+            missing_export: "",
+            diagnostic: "store_policy_disallows_execution_mode"
+        )
+
+    val manifest = mobile_wasm_default_manifest(platform)
+    var i = 0
+    while i < imports.len():
+        val imp = imports[i]
+        if _list_contains_text(manifest.denied_imports, imp) or not _list_contains_text(manifest.allowed_imports, imp):
+            return MobileWasmValidationResult(
+                valid: false,
+                store_allowed: true,
+                bad_import: imp,
+                missing_export: "",
+                diagnostic: "disallowed_wasm_import:" + imp
+            )
+        i = i + 1
+
+    var ei = 0
+    while ei < manifest.required_exports.len():
+        val req_exp = manifest.required_exports[ei]
+        if not _list_contains_text(exports, req_exp):
+            return MobileWasmValidationResult(
+                valid: false,
+                store_allowed: true,
+                bad_import: "",
+                missing_export: req_exp,
+                diagnostic: "missing_wasm_export:" + req_exp
+            )
+        ei = ei + 1
+
+    MobileWasmValidationResult(
+        valid: true,
+        store_allowed: true,
+        bad_import: "",
+        missing_export: "",
+        diagnostic: "ok"
+    )
+
+# ============================================================================
+# Touch / IME / Lifecycle Bridge Contracts
+# ============================================================================
+
+pub enum MobileWasmTouchPhase:
+    Began
+    Moved
+    Ended
+    Cancelled
+
+pub struct MobileWasmTouchEvent:
+    pointer_id: i64
+    x_px: i64
+    y_px: i64
+    phase: MobileWasmTouchPhase
+    pressure_permille: i64
+    timestamp_ms: i64
+
+pub enum MobileWasmImeAction:
+    Show
+    Hide
+    Preedit
+    Commit
+    DeleteBackward
+
+pub struct MobileWasmImeEvent:
+    action: MobileWasmImeAction
+    target_id: text
+    text_val: text
+    before_len: i64
+    after_len: i64
+    timestamp_ms: i64
+
+pub enum MobileWasmLifecyclePhase:
+    Foreground
+    Inactive
+    Background
+    Terminated
+
+pub fn mobile_wasm_touch_phase_label(phase: MobileWasmTouchPhase) -> text:
+    """Return stable lowercase label for MobileWasmTouchPhase."""
+    match phase:
+        case MobileWasmTouchPhase.Began: "began"
+        case MobileWasmTouchPhase.Moved: "moved"
+        case MobileWasmTouchPhase.Ended: "ended"
+        case MobileWasmTouchPhase.Cancelled: "cancelled"
+
+pub fn mobile_wasm_lifecycle_label(phase: MobileWasmLifecyclePhase) -> text:
+    """Return stable lowercase label for MobileWasmLifecyclePhase."""
+    match phase:
+        case MobileWasmLifecyclePhase.Foreground: "foreground"
+        case MobileWasmLifecyclePhase.Inactive: "inactive"
+        case MobileWasmLifecyclePhase.Background: "background"
+        case MobileWasmLifecyclePhase.Terminated: "terminated"
+
+pub fn mobile_wasm_touch_from_ios(sample: IosTouchPoint, scale_factor: i64, timestamp_ms: i64) -> MobileWasmTouchEvent:
+    """Convert an iOS point-space UITouch sample into a pixel-space WASM touch event."""
+    val safe_scale = if scale_factor > 0: scale_factor else: 1
+    val phase = match sample.phase:
+        case IosTouchPhase.Began: MobileWasmTouchPhase.Began
+        case IosTouchPhase.Moved: MobileWasmTouchPhase.Moved
+        case IosTouchPhase.Stationary: MobileWasmTouchPhase.Moved
+        case IosTouchPhase.Ended: MobileWasmTouchPhase.Ended
+        case IosTouchPhase.Cancelled: MobileWasmTouchPhase.Cancelled
+    MobileWasmTouchEvent(
+        pointer_id: sample.touch_id,
+        x_px: sample.x_pt * safe_scale,
+        y_px: sample.y_pt * safe_scale,
+        phase: phase,
+        pressure_permille: sample.force_permille,
+        timestamp_ms: timestamp_ms
+    )
+
+pub fn mobile_wasm_touch_from_android(sample: AndroidTouchPoint, action: AndroidMotionAction, timestamp_ms: i64) -> MobileWasmTouchEvent:
+    """Convert an Android MotionEvent sample into a portable WASM touch event."""
+    val phase = match action:
+        case AndroidMotionAction.Down: MobileWasmTouchPhase.Began
+        case AndroidMotionAction.PointerDown: MobileWasmTouchPhase.Began
+        case AndroidMotionAction.Move: MobileWasmTouchPhase.Moved
+        case AndroidMotionAction.Up: MobileWasmTouchPhase.Ended
+        case AndroidMotionAction.PointerUp: MobileWasmTouchPhase.Ended
+        case AndroidMotionAction.Cancel: MobileWasmTouchPhase.Cancelled
+    MobileWasmTouchEvent(
+        pointer_id: sample.pointer_id,
+        x_px: sample.x,
+        y_px: sample.y,
+        phase: phase,
+        pressure_permille: sample.pressure_permille,
+        timestamp_ms: timestamp_ms
+    )
+
+pub fn mobile_wasm_ime_from_ios(ev: IosImeEvent, target_id: text, timestamp_ms: i64) -> MobileWasmImeEvent:
+    """Convert an iOS UITextInput event into a portable WASM IME event."""
+    match ev:
+        case IosImeEvent.Show:
+            MobileWasmImeEvent(action: MobileWasmImeAction.Show, target_id: target_id, text_val: "", before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+        case IosImeEvent.Hide:
+            MobileWasmImeEvent(action: MobileWasmImeAction.Hide, target_id: target_id, text_val: "", before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+        case IosImeEvent.InsertText(text_val):
+            MobileWasmImeEvent(action: MobileWasmImeAction.Commit, target_id: target_id, text_val: text_val, before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+        case IosImeEvent.SetMarkedText(text_val, _, _):
+            MobileWasmImeEvent(action: MobileWasmImeAction.Preedit, target_id: target_id, text_val: text_val, before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+        case IosImeEvent.UnmarkText:
+            MobileWasmImeEvent(action: MobileWasmImeAction.Preedit, target_id: target_id, text_val: "", before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+        case IosImeEvent.DeleteBackward:
+            MobileWasmImeEvent(action: MobileWasmImeAction.DeleteBackward, target_id: target_id, text_val: "", before_len: 1, after_len: 0, timestamp_ms: timestamp_ms)
+
+pub fn mobile_wasm_ime_from_android(ev: AndroidImeEvent, target_id: text, timestamp_ms: i64) -> MobileWasmImeEvent:
+    """Convert an Android InputConnection event into a portable WASM IME event."""
+    match ev:
+        case AndroidImeEvent.Show:
+            MobileWasmImeEvent(action: MobileWasmImeAction.Show, target_id: target_id, text_val: "", before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+        case AndroidImeEvent.Hide:
+            MobileWasmImeEvent(action: MobileWasmImeAction.Hide, target_id: target_id, text_val: "", before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+        case AndroidImeEvent.Preedit(text_val):
+            MobileWasmImeEvent(action: MobileWasmImeAction.Preedit, target_id: target_id, text_val: text_val, before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+        case AndroidImeEvent.Commit(text_val):
+            MobileWasmImeEvent(action: MobileWasmImeAction.Commit, target_id: target_id, text_val: text_val, before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+        case AndroidImeEvent.DeleteSurrounding(before, after):
+            MobileWasmImeEvent(action: MobileWasmImeAction.DeleteBackward, target_id: target_id, text_val: "", before_len: before, after_len: after, timestamp_ms: timestamp_ms)
+        case AndroidImeEvent.EditorAction(action_code):
+            MobileWasmImeEvent(action: MobileWasmImeAction.Commit, target_id: target_id, text_val: "action:" + action_code.to_string(), before_len: 0, after_len: 0, timestamp_ms: timestamp_ms)
+
+pub fn mobile_wasm_lifecycle_from_ios(phase: IosScenePhase) -> MobileWasmLifecyclePhase:
+    """Map UIKit/SwiftUI IosScenePhase to portable MobileWasmLifecyclePhase."""
+    match phase:
+        case IosScenePhase.Active: MobileWasmLifecyclePhase.Foreground
+        case IosScenePhase.Inactive: MobileWasmLifecyclePhase.Inactive
+        case IosScenePhase.Background: MobileWasmLifecyclePhase.Background
+
+pub fn mobile_wasm_lifecycle_from_android(ev: AndroidLifecycleEvent) -> MobileWasmLifecyclePhase:
+    """Map Android lifecycle event to portable MobileWasmLifecyclePhase."""
+    match ev:
+        case AndroidLifecycleEvent.OnResume: MobileWasmLifecyclePhase.Foreground
+        case AndroidLifecycleEvent.OnPause: MobileWasmLifecyclePhase.Inactive
+        case AndroidLifecycleEvent.OnStop: MobileWasmLifecyclePhase.Background
+        case AndroidLifecycleEvent.OnDestroy: MobileWasmLifecyclePhase.Terminated
+        case AndroidLifecycleEvent.OnCreate: MobileWasmLifecyclePhase.Inactive
+        case AndroidLifecycleEvent.OnStart: MobileWasmLifecyclePhase.Inactive
+        case AndroidLifecycleEvent.OnSurfaceCreated(_, _, _): MobileWasmLifecyclePhase.Inactive
+        case AndroidLifecycleEvent.OnSurfaceChanged(_, _, _): MobileWasmLifecyclePhase.Inactive
+        case AndroidLifecycleEvent.OnSurfaceDestroyed: MobileWasmLifecyclePhase.Inactive
+        case AndroidLifecycleEvent.OnTrimMemory(_): MobileWasmLifecyclePhase.Inactive
+        case AndroidLifecycleEvent.OnBackPressed: MobileWasmLifecyclePhase.Inactive
+        case AndroidLifecycleEvent.OnConfigurationChanged(_): MobileWasmLifecyclePhase.Inactive
+
+pub fn mobile_wasm_touch_to_app_event(touch: MobileWasmTouchEvent, target_id: text) -> AppEvent:
+    """Lower a portable touch event into an EmbeddedApplication AppEvent."""
+    val kind = "touch_" + mobile_wasm_touch_phase_label(touch.phase)
+    val payload = "pointer=" + touch.pointer_id.to_string() + ",pressure=" + touch.pressure_permille.to_string()
+    app_event_new(kind, target_id, payload, touch.x_px, touch.y_px, touch.timestamp_ms)
+
+pub fn mobile_wasm_ime_to_app_event(ime: MobileWasmImeEvent) -> AppEvent:
+    """Lower a portable IME event into an EmbeddedApplication AppEvent."""
+    val kind = match ime.action:
+        case MobileWasmImeAction.Show: "ime_show"
+        case MobileWasmImeAction.Hide: "ime_hide"
+        case MobileWasmImeAction.Preedit: "ime_preedit"
+        case MobileWasmImeAction.Commit: "ime_commit"
+        case MobileWasmImeAction.DeleteBackward: "ime_delete"
+    app_event_new(kind, ime.target_id, ime.text_val, ime.before_len, ime.after_len, ime.timestamp_ms)
+
+pub fn mobile_wasm_lifecycle_to_app_event(phase: MobileWasmLifecyclePhase, timestamp_ms: i64) -> AppEvent:
+    """Lower a lifecycle transition into an EmbeddedApplication AppEvent."""
+    app_event_new("lifecycle", "surface", mobile_wasm_lifecycle_label(phase), 0, 0, timestamp_ms)
+
+# ============================================================================
+# DrawIR Surface Frame Packet & Host Dispatcher
+# ============================================================================
+
+pub struct MobileWasmSurfaceConfig:
+    app_id: text
+    surface_id: text
+    platform: MobilePlatformTarget
+    execution_mode: EmbeddedExecutionMode
+    width_px: i64
+    height_px: i64
+    scale_permille: i64
+    target_hz: i64
+    no_javascript: bool
+
+pub struct MobileWasmFramePacket:
+    frame_index: i64
+    surface_id: text
+    schema: text
+    composition: DrawIrComposition
+    command_count: i64
+    dirty_rects: i64
+    budget_eval: MobileBudgetEvaluation
+    frame_result: FrameResult
+
+pub fn mobile_wasm_surface_config_new(
+    app_id: text,
+    surface_id: text,
+    platform: MobilePlatformTarget,
+    execution_mode: EmbeddedExecutionMode,
+    width_px: i64,
+    height_px: i64,
+    scale_permille: i64
+) -> MobileWasmSurfaceConfig:
+    """Construct a sandboxed no-JS WASM mobile surface configuration (60 Hz default)."""
+    val safe_w = if width_px > 0: width_px else: 1
+    val safe_h = if height_px > 0: height_px else: 1
+    val safe_scale = if scale_permille > 0: scale_permille else: 1000
+    MobileWasmSurfaceConfig(
+        app_id: app_id,
+        surface_id: surface_id,
+        platform: platform,
+        execution_mode: execution_mode,
+        width_px: safe_w,
+        height_px: safe_h,
+        scale_permille: safe_scale,
+        target_hz: 60,
+        no_javascript: true
+    )
+
+pub fn mobile_wasm_surface_config_with_hz(cfg: MobileWasmSurfaceConfig, target_hz: i64) -> MobileWasmSurfaceConfig:
+    """Return a copy of MobileWasmSurfaceConfig with an explicit positive refresh rate target."""
+    val safe_hz = if target_hz > 0: target_hz else: 60
+    MobileWasmSurfaceConfig(
+        app_id: cfg.app_id,
+        surface_id: cfg.surface_id,
+        platform: cfg.platform,
+        execution_mode: cfg.execution_mode,
+        width_px: cfg.width_px,
+        height_px: cfg.height_px,
+        scale_permille: cfg.scale_permille,
+        target_hz: safe_hz,
+        no_javascript: cfg.no_javascript
+    )
+
+struct _WasmDrawEmitState:
+    commands: [DrawIrCommand]
+    next_y: i32
+
+fn _emit_widget_node_draw_ir(node: WidgetNode, parent_id: text, state: _WasmDrawEmitState, width: i32) -> _WasmDrawEmitState:
+    var cmds = state.commands
+    var next_y = state.next_y
+    val kind = node.kind_name()
+    val label_txt = node.get_prop("content")
+    val btn_lbl = node.get_prop("label")
+    val display_txt = if label_txt != "": label_txt else: btn_lbl
+
+    if kind == "button" or kind == "textfield" or kind == "checkbox":
+        cmds.push(draw_ir_rect(node.id, 16, next_y, width - 32, 44, 0xFF1E293Bu32, parent_id))
+        if display_txt != "":
+            cmds.push(draw_ir_text(node.id + "_txt", 24, next_y + 14, display_txt, 0xFFF8FAFCu32, node.id))
+        next_y = next_y + 52
+    elif display_txt != "":
+        cmds.push(draw_ir_text(node.id, 16, next_y + 8, display_txt, 0xFFE2E8F0u32, parent_id))
+        next_y = next_y + 32
+
+    var acc = _WasmDrawEmitState(commands: cmds, next_y: next_y)
+    var i = 0
+    val children = node.children()
+    while i < children.len():
+        acc = _emit_widget_node_draw_ir(children[i], node.id, acc, width)
+        i = i + 1
+    acc
+
+pub fn mobile_wasm_widget_tree_to_draw_ir(
+    surface_id: text,
+    tree: UITree,
+    width_px: i64,
+    height_px: i64,
+    revision: i64
+) -> DrawIrComposition:
+    """Lower a SimpleUI UITree into a portable DrawIrComposition for WASM surface presentation."""
+    val w = if width_px > 0: width_px as i32 else: 390
+    val h = if height_px > 0: height_px as i32 else: 844
+    val initial_cmds: [DrawIrCommand] = [
+        draw_ir_rect("surface_bg", 0, 0, w, h, 0xFF0A0E1Au32, "")
+    ]
+    val emitted = _emit_widget_node_draw_ir(
+        tree.root_node(),
+        "surface_bg",
+        _WasmDrawEmitState(commands: initial_cmds, next_y: 16),
+        w
+    )
+    val emb = draw_ir_embedding_config(surface_id, tree.root_id, 0, 0, w, h, 0, 1000, true)
+    val src = draw_ir_source_gui_ast(surface_id, "mobile-wasm", revision.to_string())
+    val batch = draw_ir_batch_with_source("wasm_batch_" + revision.to_string(), DRAW_IR_BACKEND_GPU, emb, emitted.commands, src)
+    draw_ir_composition("wasm_comp_" + surface_id, surface_id, DRAW_IR_BACKEND_GPU, [batch])
+
+pub class MobileWasmSurfaceHost:
+    surface_config: MobileWasmSurfaceConfig
+    app_config: AppConfig
+    session: AppSession
+    manifest: MobileWasmSandboxManifest
+    budget: MobilePerformanceBudget
+    lifecycle: MobileWasmLifecyclePhase
+    back_stack: MobileBackStack
+    frame_index: i64
+    consecutive_idle_frames: i64
+    active_touches: i64
+    ime_visible: bool
+    ime_preedit: text
+    ime_committed: text
+    revision: i64
+    last_snapshot_token: text
+    suspended: bool
+
+    static fn new(surface_cfg: MobileWasmSurfaceConfig) -> MobileWasmSurfaceHost:
+        """Construct a sandboxed WASM mobile surface dispatcher bound to EmbeddedApplication."""
+        val app_cfg = app_config_new(
+            surface_cfg.app_id,
+            "src/lib/common/ui/mobile_wasm_surface.spl",
+            surface_cfg.platform,
+            MobileGuiBackendKind.PureSimpleWasm,
+            surface_cfg.execution_mode,
+            surface_cfg.width_px,
+            surface_cfg.height_px,
+            surface_cfg.scale_permille
+        )
+        val allowed = embedded_execution_allowed_for_store(surface_cfg.platform, surface_cfg.execution_mode)
+        var stack = MobileBackStack.new()
+        stack.push(surface_cfg.surface_id, "Root", "rev-0", false)
+        MobileWasmSurfaceHost(
+            surface_config: surface_cfg,
+            app_config: app_cfg,
+            session: app_session_new(1, app_cfg, allowed),
+            manifest: mobile_wasm_default_manifest(surface_cfg.platform),
+            budget: mobile_performance_budget_for_hz(surface_cfg.target_hz),
+            lifecycle: MobileWasmLifecyclePhase.Foreground,
+            back_stack: stack,
+            frame_index: 0,
+            consecutive_idle_frames: 0,
+            active_touches: 0,
+            ime_visible: false,
+            ime_preedit: "",
+            ime_committed: "",
+            revision: 0,
+            last_snapshot_token: "",
+            suspended: false
+        )
+
+    fn is_store_compliant() -> bool:
+        """Return true when the configured execution mode satisfies App Store / Play Store rules."""
+        embedded_execution_allowed_for_store(self.surface_config.platform, self.surface_config.execution_mode)
+
+    fn validate_sandbox(imports: [text], exports: [text]) -> MobileWasmValidationResult:
+        """Validate a guest WASM module against this host's sandbox and store policy."""
+        mobile_wasm_validate_module(
+            self.surface_config.platform,
+            self.surface_config.execution_mode,
+            imports,
+            exports
+        )
+
+    me dispatch_touch(touch: MobileWasmTouchEvent, target_id: text) -> EventResult:
+        """Dispatch a touch sample and track active pointer count."""
+        match touch.phase:
+            case MobileWasmTouchPhase.Began:
+                self.active_touches = self.active_touches + 1
+            case MobileWasmTouchPhase.Ended | MobileWasmTouchPhase.Cancelled:
+                if self.active_touches > 0:
+                    self.active_touches = self.active_touches - 1
+            case _:
+                ()
+        self.revision = self.revision + 1
+        self.consecutive_idle_frames = 0
+        val app_ev = mobile_wasm_touch_to_app_event(touch, target_id)
+        event_result_new(true, true, "touches=" + self.active_touches.to_string(), app_ev.event_kind)
+
+    me dispatch_ime(ime: MobileWasmImeEvent) -> EventResult:
+        """Dispatch a portable IME event and update preedit / committed composition state."""
+        match ime.action:
+            case MobileWasmImeAction.Show:
+                self.ime_visible = true
+            case MobileWasmImeAction.Hide:
+                self.ime_visible = false
+                self.ime_preedit = ""
+            case MobileWasmImeAction.Preedit:
+                self.ime_visible = true
+                self.ime_preedit = ime.text_val
+            case MobileWasmImeAction.Commit:
+                self.ime_preedit = ""
+                self.ime_committed = self.ime_committed + ime.text_val
+            case MobileWasmImeAction.DeleteBackward:
+                val chars = self.ime_committed.chars()
+                if chars.len() > 0:
+                    var rebuilt = ""
+                    var ci = 0
+                    while ci < chars.len() - 1:
+                        rebuilt = rebuilt + chars[ci]
+                        ci = ci + 1
+                    self.ime_committed = rebuilt
+        self.revision = self.revision + 1
+        self.consecutive_idle_frames = 0
+        val app_ev = mobile_wasm_ime_to_app_event(ime)
+        event_result_new(true, true, "ime=" + self.ime_committed, app_ev.event_kind)
+
+    me dispatch_lifecycle(phase: MobileWasmLifecyclePhase, timestamp_ms: i64) -> EventResult:
+        """Transition surface lifecycle state and flag suspension when backgrounded."""
+        self.lifecycle = phase
+        match phase:
+            case MobileWasmLifecyclePhase.Background | MobileWasmLifecyclePhase.Terminated:
+                self.suspended = true
+            case MobileWasmLifecyclePhase.Foreground:
+                self.suspended = false
+                self.consecutive_idle_frames = 0
+            case MobileWasmLifecyclePhase.Inactive:
+                ()
+        self.revision = self.revision + 1
+        val app_ev = mobile_wasm_lifecycle_to_app_event(phase, timestamp_ms)
+        event_result_new(true, true, "lifecycle=" + mobile_wasm_lifecycle_label(phase), app_ev.payload)
+
+    me dispatch_draw_ir_frame(
+        commands: [DrawIrCommand],
+        dirty_rects: i64,
+        frame_time_us: i64,
+        cpu_readback_bytes: i64,
+        memory_mb: i64
+    ) -> MobileWasmFramePacket:
+        """Dispatch a DrawIR command batch through budget checks and idle frame suspension."""
+        val emb = draw_ir_embedding_config(
+            self.surface_config.surface_id,
+            "root",
+            0,
+            0,
+            self.surface_config.width_px as i32,
+            self.surface_config.height_px as i32,
+            0,
+            1000,
+            true
+        )
+        val src = draw_ir_source_gui_ast(self.surface_config.surface_id, "mobile-wasm", self.revision.to_string())
+        val batch = draw_ir_batch_with_source("wasm_frame_" + self.frame_index.to_string(), DRAW_IR_BACKEND_GPU, emb, commands, src)
+        val comp = draw_ir_composition("wasm_comp_" + self.surface_config.surface_id, self.surface_config.surface_id, DRAW_IR_BACKEND_GPU, [batch])
+
+        if dirty_rects == 0:
+            self.consecutive_idle_frames = self.consecutive_idle_frames + 1
+        else:
+            self.consecutive_idle_frames = 0
+
+        val telemetry = MobileFrameTelemetry(
+            frame_time_us: frame_time_us,
+            cpu_readback_bytes: cpu_readback_bytes,
+            memory_mb: memory_mb,
+            dirty_rects: dirty_rects,
+            consecutive_idle_frames: self.consecutive_idle_frames
+        )
+        val eval_res = mobile_evaluate_performance_budget(self.budget, telemetry)
+        val cmd_count = commands.len() as i64
+        val frame_res = if self.suspended or eval_res.should_suspend_idle:
+            frame_result_ok(self.frame_index, 0, 0)
+        elif not self.is_store_compliant():
+            frame_result_err(self.frame_index, "store_policy_disallowed")
+        else:
+            frame_result_ok(self.frame_index, dirty_rects, cmd_count)
+
+        val current_idx = self.frame_index
+        self.frame_index = self.frame_index + 1
+        MobileWasmFramePacket(
+            frame_index: current_idx,
+            surface_id: self.surface_config.surface_id,
+            schema: DRAW_IR_SCHEMA_VERSION,
+            composition: comp,
+            command_count: cmd_count,
+            dirty_rects: dirty_rects,
+            budget_eval: eval_res,
+            frame_result: frame_res
+        )
+
+    me dispatch_widget_tree_frame(
+        tree: UITree,
+        dirty_rects: i64,
+        frame_time_us: i64,
+        cpu_readback_bytes: i64,
+        memory_mb: i64
+    ) -> MobileWasmFramePacket:
+        """Lower a SimpleUI UITree to DrawIR and dispatch it as a WASM mobile frame."""
+        val comp = mobile_wasm_widget_tree_to_draw_ir(
+            self.surface_config.surface_id,
+            tree,
+            self.surface_config.width_px,
+            self.surface_config.height_px,
+            self.revision
+        )
+        val cmds = if comp.batches.len() > 0: comp.batches[0].commands else: []
+        self.dispatch_draw_ir_frame(cmds, dirty_rects, frame_time_us, cpu_readback_bytes, memory_mb)
+
+impl EmbeddedApplication for MobileWasmSurfaceHost:
+    fn initialize(config: AppConfig) -> AppSession:
+        val allowed = embedded_execution_allowed_for_store(config.platform, config.execution_mode)
+        app_session_new(1, config, allowed)
+
+    fn dispatch(event: AppEvent) -> EventResult:
+        if event.event_kind == "lifecycle":
+            return event_result_new(true, true, "lifecycle=" + event.payload, event.event_kind)
+        if event.event_kind.starts_with("touch_") or event.event_kind.starts_with("ime_"):
+            return event_result_new(true, true, "wasm_dispatched", event.event_kind)
+        event_result_new(false, false, "wasm_ignored", "")
+
+    fn render(request: FrameRequest) -> FrameResult:
+        if self.suspended:
+            return frame_result_ok(request.frame_index, 0, 0)
+        if not self.is_store_compliant():
+            return frame_result_err(request.frame_index, "store_policy_disallowed")
+        frame_result_ok(request.frame_index, 1, 1)
+
+    fn suspend() -> SuspendResult:
+        val token = self.surface_config.app_id + ":" + self.surface_config.surface_id + ":rev=" + self.revision.to_string()
+        suspend_result_new(true, true, token)
+
+    fn resume() -> ResumeResult:
+        resume_result_new(true, true, self.last_snapshot_token)
+
+    fn save_state() -> StateSnapshot:
+        state_snapshot_new(self.surface_config.app_id, self.revision, self.ime_committed)
+
+    fn shutdown():
+        pass_do_nothing

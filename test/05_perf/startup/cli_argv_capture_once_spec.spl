@@ -1,0 +1,51 @@
+"""Source-order performance acceptance for the shared CLI entry.
+
+The native route must capture normalized argv once and pass that snapshot to
+its dispatch. Only marked native workers may request a second, raw snapshot.
+Native process timing and allocator evidence remain separate release gates.
+"""
+use std.io_runtime.{file_read}
+use std.spec.step
+
+val CLI_ROOT = "src/app/cli/main.spl"
+val CLI_DISPATCH = "src/app/cli/_CliMain/main_and_help.spl"
+
+describe "CLI startup argument materialization":
+    it "passes the exact already-normalized argument array to native dispatch":
+        step("capture argv before JSON version classification and reuse it on fallthrough")
+        val source = file_read(CLI_ROOT) ?? ""
+        val capture_at = source.index_of("val cli_args = get_cli_args()")
+        val json_at = source.index_of("if cli_is_version_json_args(cli_args):")
+        val dispatch_at = source.index_of("cli_main_with_prepared_args(false, cli_args)")
+        expect(capture_at).to_be_greater_than(0)
+        expect(json_at).to_be_greater_than(capture_at)
+        expect(dispatch_at).to_be_greater_than(json_at)
+        expect(source.index_of("cli_is_version_json_args(get_cli_args())")).to_equal(-1)
+
+    it "preserves the existing wrapper and distinguishes empty captured argv from absent capture":
+        step("verify explicit snapshot availability instead of using array length as sentinel")
+        val source = file_read(CLI_DISPATCH) ?? ""
+        val wrapper_at = source.index_of("_cli_main_with_args(force_interpreter, false, [])")
+        val prepared_at = source.index_of("_cli_main_with_args(force_interpreter, true, prepared_args)")
+        val policy_at = source.index_of("requested_k1_policy != selected_k1_policy")
+        val reuse_at = source.index_of("val raw_args = if has_prepared_args: prepared_args else: get_cli_args()")
+        val static_at = source.index_of("val static_fast_path = cli_static_fast_path_kind(raw_args,")
+        expect(wrapper_at).to_be_greater_than(0)
+        expect(prepared_at).to_be_greater_than(wrapper_at)
+        expect(policy_at).to_be_greater_than(prepared_at)
+        expect(reuse_at).to_be_greater_than(policy_at)
+        expect(static_at).to_be_greater_than(reuse_at)
+
+    it "materializes raw worker argv only under the native worker marker and retains admission":
+        step("verify mode and marker precede raw argv, allowlist and source admission")
+        val source = file_read(CLI_DISPATCH) ?? ""
+        val mode_at = source.index_of("if not force_interpreter:\n        val worker_marker")
+        val marker_at = source.index_of("if worker_marker == \"1\":\n            val process_args = get_args()")
+        val route_at = source.index_of("if bootstrap_internal_worker_run_v1(process_args, worker_marker):")
+        val admission_at = source.index_of("val admission = compiler_entrypoint_admit_v1([\"src\"])")
+        val worker_at = source.index_of("return run_native_build_worker_entry(worker_payload)")
+        expect(mode_at).to_be_greater_than(0)
+        expect(marker_at).to_be_greater_than(mode_at)
+        expect(route_at).to_be_greater_than(marker_at)
+        expect(admission_at).to_be_greater_than(route_at)
+        expect(worker_at).to_be_greater_than(admission_at)

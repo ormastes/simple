@@ -1,0 +1,162 @@
+# Driver API Compile Single [Tier 2] - Single-file compilation helpers.
+#
+# Dependency rules:
+#   - May import from: driver_api_types (Tier 0), driver_api_interpret (Tier 1),
+#     driver_core_types and the leaf cache compile-options hash owner
+#   - Must NOT import from Tier 3+ files
+#   - Uses `use lazy` for CompilerDriver
+
+use compiler.common.driver_core_types (CompileOptions, CompileMode, CompileResult, driver_core_compile_options_default, compileoptions_normalize_mir_optimization, driver_output_format_smf)
+use compiler.driver.cache.compile_options_hash.{CompileOptionsHash, smf_compile_options_identity_hash_v1}
+use lazy compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
+use compiler.common.assurance.representation_context_v1.{representation_context_from_project_v1, representation_source_context_v1}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_read}
+
+# Actual compile/check entry for an explicitly selected project configuration.
+# Only this exact input is admitted to that owner; imports require their own
+# source-resolution context rather than inheriting the root namespace.
+pub fn compile_file_with_representation_project_v1(path: text,
+        selected_manifest_path: text, manifest_source: text,
+        mode: CompileMode = CompileMode.Check) -> CompileResult:
+    val project = representation_context_from_project_v1(manifest_source, selected_manifest_path)
+    var options = driver_core_compile_options_default()
+    options.input_files = [path]
+    options.mode = mode
+    options.representation_sources = [representation_source_context_v1(project,
+        module_logical_name_from_path(path), sha256_text(file_read(path)))]
+    val driver = compiler_driver_create(options)
+    compiler_driver_run_compile(driver)
+
+pub fn compile_file(path: text) -> CompileResult:
+    var options = driver_core_compile_options_default()
+    options.input_files = [path]
+    val driver = compiler_driver_create(options)
+    compiler_driver_run_compile(driver)
+
+pub fn compile_files(paths: [text], mode: CompileMode) -> CompileResult:
+    var options = driver_core_compile_options_default()
+    options.input_files = paths
+    options.mode = mode
+    val driver = compiler_driver_create(options)
+    compiler_driver_run_compile(driver)
+
+# reason: source path and optional command entry restriction extend the existing driver API
+@allow(primitive_api)
+pub fn jit_file(path: text, require_single_module_entry: bool = false) -> CompileResult:
+    var options = driver_core_compile_options_default()
+    options.input_files = [path]
+    options.mode = CompileMode.Jit
+    options.cli_mode_text = "jit"
+    options.require_single_module_jit_entry = require_single_module_entry
+    compiler_driver_run_compile(compiler_driver_create(options))
+
+pub fn check_file(path: text) -> CompileResult:
+    compile_files([path], CompileMode.Check)
+
+pub fn parse_sdn_file(path: text) -> CompileResult:
+    compile_files([path], CompileMode.Sdn)
+
+pub fn compile_to_smf(path: text, output: text) -> Result<text, text>:
+    var options = driver_core_compile_options_default()
+    options.input_files = [path]
+    options.output_file = output
+    options.mode = CompileMode.Aot
+    options.output_format = driver_output_format_smf()
+
+    val driver = compiler_driver_create(options)
+    val result = compiler_driver_run_compile(driver)
+
+    match result:
+        case CompileResult.Success(_):
+            Ok(output)
+        case _:
+            val errors = result.get_errors()
+            val error_msg = if errors.len() > 0:
+                errors.join("\n")
+            else:
+                "Compilation failed"
+            Err(error_msg)
+
+# Existing daemon fields are line-based. Reject lossy values, never trim or
+# infer a host target. Backend target recognition remains the backend's job.
+pub fn smf_native_target_wire_valid(target: text) -> bool:
+    target == target.trim() and not target.contains("\n") and not target.contains("\r")
+
+pub fn smf_compile_options(
+    path: text,
+    output: text,
+    backend: text,
+    opt_level: i64,
+    release: bool,
+    debug_info: bool,
+    gc_off: bool,
+    profile: text,
+    allowed_families: [text],
+    native_target: text = ""
+) -> Result<CompileOptions, text>:
+    if not smf_native_target_wire_valid(native_target):
+        return Err("SMF native target cannot contain line breaks or surrounding whitespace")
+    var options = driver_core_compile_options_default()
+    options.input_files = [path]
+    options.output_file = output
+    options.mode = CompileMode.Aot
+    options.output_format = driver_output_format_smf()
+    options.backend = backend
+    options.opt_level = opt_level
+    options.release = release
+    options.debug_info = debug_info
+    options.gc_off = gc_off
+    options.profile = profile
+    options.allowed_families = allowed_families
+    options.native_target = native_target
+    Ok(compileoptions_normalize_mir_optimization(options))
+
+
+# Validation and compilation must derive identity from the same normalized
+# options. Optimization never selects release. Paths do not participate in
+# this hash; no source or output is accessed.
+pub fn smf_expected_compile_options_hash(
+    backend: text,
+    opt_level: i64,
+    release: bool,
+    debug_info: bool,
+    gc_off: bool,
+    profile: text,
+    allowed_families: [text],
+    native_target: text = ""
+) -> Result<CompileOptionsHash, text>:
+    val opts = smf_compile_options("", "", backend, opt_level, release,
+        debug_info, gc_off, profile, allowed_families, native_target)?
+    Ok(smf_compile_options_identity_hash_v1(opts))
+
+
+pub fn compile_to_smf_with_options(
+    path: text,
+    output: text,
+    backend: text,
+    opt_level: i64,
+    release: bool,
+    debug_info: bool,
+    gc_off: bool,
+    profile: text,
+    allowed_families: [text],
+    native_target: text = ""
+) -> Result<text, text>:
+    val options = smf_compile_options(path, output, backend, opt_level, release,
+        debug_info, gc_off, profile, allowed_families, native_target)?
+
+    val driver = compiler_driver_create(options)
+    val result = compiler_driver_run_compile(driver)
+
+    match result:
+        case CompileResult.Success(_):
+            Ok(output)
+        case _:
+            val errors = result.get_errors()
+            val error_msg = if errors.len() > 0:
+                errors.join("\n")
+            else:
+                "Compilation failed"
+            Err(error_msg)

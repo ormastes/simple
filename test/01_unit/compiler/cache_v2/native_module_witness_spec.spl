@@ -1,0 +1,211 @@
+# @req REQ-001 REQ-002 REQ-004 REQ-007
+use std.spec.{describe, it, expect, step}
+use compiler.driver.cache.action_key.{ActionDep, ResolutionProbe}
+use compiler.driver.cache.native_module_witness.{
+    NativeModuleResolutionFactV1, NativeModuleLayoutFactV1, NativeModuleConfigFactV1,
+    native_module_cache_witness_v1, NativePostMirLeafBlockerV2, native_module_post_mir_leaf_config_v2,
+    native_module_post_mir_initializer_blockers_v2, native_module_post_mir_aspect_option_blockers_v2
+}
+use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerPlanV1, MirInitializerStepV1}
+use common.plugin.aspect_params.{AspectParamsV1}
+use common.plugin.iface_id.{ParamExt}
+
+fn witness_config() -> NativeModuleConfigFactV1:
+    NativeModuleConfigFactV1(compiler_identity: "compiler-a",
+        target_identity: "x86_64-linux", options_identity: "opt=2",
+        provider_identity: "llvm-a", emitter_scheme: "pure-simple-dotted-v1")
+
+fn witness_resolution(import_id: text) -> NativeModuleResolutionFactV1:
+    NativeModuleResolutionFactV1(
+        import_id: import_id,
+        probes: [
+            ResolutionProbe(path: "/first/{import_id}.spl", found: false),
+            ResolutionProbe(path: "/selected/{import_id}.spl", found: true),
+        ],
+        selected: "/selected/{import_id}.spl", selected_count: 1,
+        dir_generation: "generation-1", resolver_version: "resolver-v1")
+
+fn witness_layout(owner: text, type_id: text) -> NativeModuleLayoutFactV1:
+    NativeModuleLayoutFactV1(
+        owner_module_id: owner, type_id: type_id,
+        layout_digest: "layout-{owner}-{type_id}", owner_count: 1)
+
+describe "NativeModuleCacheWitnessV1":
+    it "canonicalizes dependency resolution and layout sets deterministically":
+        val first = native_module_cache_witness_v1("app.main", "mir-1", [
+            ActionDep(module_id: "dep.a", iface_digest: "iface-a"),
+            ActionDep(module_id: "dep.b", iface_digest: "iface-b"),
+        ], [witness_resolution("a"), witness_resolution("b")], [
+            witness_layout("dep.a", "A"), witness_layout("dep.b", "B")], witness_config())
+        val reordered = native_module_cache_witness_v1("app.main", "mir-1", [
+            ActionDep(module_id: "dep.b", iface_digest: "iface-b"),
+            ActionDep(module_id: "dep.a", iface_digest: "iface-a"),
+        ], [witness_resolution("b"), witness_resolution("a")], [
+            witness_layout("dep.b", "B"), witness_layout("dep.a", "A")], witness_config())
+        expect(first.valid).to_equal(true)
+        expect(first.digest()).to_equal(reordered.digest())
+
+    it "retains ordered resolver probes in the digest":
+        val normal = witness_resolution("a")
+        var reversed = witness_resolution("a")
+        reversed.probes = [
+            ResolutionProbe(path: "/selected/a.spl", found: true),
+            ResolutionProbe(path: "/first/a.spl", found: false),
+        ]
+        val first = native_module_cache_witness_v1(
+            "app.main", "mir-1", [], [normal], [], witness_config())
+        val second = native_module_cache_witness_v1(
+            "app.main", "mir-1", [], [reversed], [], witness_config())
+        expect(first.digest() == second.digest()).to_equal(false)
+
+    it "fails closed for missing facts":
+        val missing = native_module_cache_witness_v1("", "", [
+            ActionDep(module_id: "", iface_digest: "")], [], [], witness_config())
+        expect(missing.valid).to_equal(false)
+        expect(missing.digest()).to_equal("")
+
+    it "fails closed for ambiguous dependency or resolution facts":
+        val duplicate_dep = native_module_cache_witness_v1("app.main", "mir", [
+            ActionDep(module_id: "dep", iface_digest: "one"),
+            ActionDep(module_id: "dep", iface_digest: "two"),
+        ], [], [], witness_config())
+        var ambiguous_resolution = witness_resolution("a")
+        ambiguous_resolution.selected_count = 2
+        val duplicate_selection = native_module_cache_witness_v1(
+            "app.main", "mir", [], [ambiguous_resolution], [], witness_config())
+        expect(duplicate_dep.valid).to_equal(false)
+        expect(duplicate_selection.valid).to_equal(false)
+
+    it "folds an identically resolved repeated import once and rejects a conflicting repeat":
+        # `use m.{a}` + `use m.{b}` gives two traces with one import id.
+        val single = native_module_cache_witness_v1(
+            "app.main", "mir-1", [], [witness_resolution("a"), witness_resolution("b")],
+            [], witness_config())
+        val repeated = native_module_cache_witness_v1(
+            "app.main", "mir-1", [],
+            [witness_resolution("a"), witness_resolution("b"), witness_resolution("a")],
+            [], witness_config())
+        expect(single.valid).to_equal(true)
+        expect(repeated.valid).to_equal(true)
+        expect(repeated.digest()).to_equal(single.digest())
+        # The repeat is compared, never dropped: a different selection for the
+        # same import id is still ambiguous.
+        var conflicting = witness_resolution("a")
+        conflicting.selected = "/other/a.spl"
+        val conflict = native_module_cache_witness_v1(
+            "app.main", "mir-1", [], [witness_resolution("a"), conflicting],
+            [], witness_config())
+        expect(conflict.valid).to_equal(false)
+        expect(conflict.reason).to_equal("ambiguous-resolution-fact")
+        var stale_generation = witness_resolution("a")
+        stale_generation.dir_generation = "generation-2"
+        val generation_conflict = native_module_cache_witness_v1(
+            "app.main", "mir-1", [], [witness_resolution("a"), stale_generation],
+            [], witness_config())
+        expect(generation_conflict.valid).to_equal(false)
+        # Still an input: moving both repeats to a new resolution changes the
+        # witness, and a repeat with selected_count != 1 stays invalid.
+        var moved_first = witness_resolution("a")
+        moved_first.selected = "/other/a.spl"
+        var moved_second = witness_resolution("a")
+        moved_second.selected = "/other/a.spl"
+        val moved = native_module_cache_witness_v1(
+            "app.main", "mir-1", [], [moved_first, witness_resolution("b"), moved_second],
+            [], witness_config())
+        expect(moved.valid).to_equal(true)
+        expect(moved.digest() == single.digest()).to_equal(false)
+        var uncounted = witness_resolution("a")
+        uncounted.selected_count = 2
+        val uncounted_repeat = native_module_cache_witness_v1(
+            "app.main", "mir-1", [], [witness_resolution("a"), uncounted],
+            [], witness_config())
+        expect(uncounted_repeat.valid).to_equal(false)
+
+    it "fails closed for missing or ambiguous layout ownership":
+        var ambiguous = witness_layout("dep", "Thing")
+        ambiguous.owner_count = 2
+        val duplicate = native_module_cache_witness_v1("app.main", "mir", [], [], [
+            witness_layout("dep", "Thing"), witness_layout("dep", "Thing")], witness_config())
+        val multiple_owners = native_module_cache_witness_v1(
+            "app.main", "mir", [], [], [ambiguous], witness_config())
+        expect(duplicate.valid).to_equal(false)
+        expect(multiple_owners.valid).to_equal(false)
+
+    it "fails closed without configuration and invalidates config changes":
+        # @req REQ-001 REQ-002 REQ-007
+        val missing = native_module_cache_witness_v1("app.main", "mir", [], [], [])
+        val first = native_module_cache_witness_v1(
+            "app.main", "mir", [], [], [], witness_config())
+        val changed = native_module_cache_witness_v1(
+            "app.main", "mir", [], [], [], NativeModuleConfigFactV1(
+                compiler_identity: "compiler-a", target_identity: "aarch64-linux",
+                options_identity: "opt=2", provider_identity: "llvm-a", emitter_scheme: "pure-simple-dotted-v1"))
+        expect(missing.reason).to_equal("missing-config-fact")
+        expect(first.digest() == changed.digest()).to_equal(false)
+
+
+describe "versioned final plain-leaf witness selection":
+    it "keeps an unchanged leaf distinct from old v1 and refuses each opaque emitted feature":
+        step("select semantic config only for an explicitly proved plain leaf")
+        val base = witness_config()
+        val prime = NativeModuleConfigFactV1(..base, options_identity: "environment=prime")
+        val fresh = NativeModuleConfigFactV1(..base, options_identity: "environment=fresh")
+        val semantic = "post-mir-leaf-v2|environment=same-semantic"
+        val a = native_module_post_mir_leaf_config_v2(prime, semantic, [])
+        val b = native_module_post_mir_leaf_config_v2(fresh, semantic, [])
+        val old = native_module_cache_witness_v1("greeting", "mir-leaf", [], [], [], prime)
+        val first = native_module_cache_witness_v1("greeting", "mir-leaf", [], [], [], a)
+        val second = native_module_cache_witness_v1("greeting", "mir-leaf", [], [], [], b)
+        expect(first.valid).to_equal(true)
+        expect(second.digest()).to_equal(first.digest())
+        expect(old.digest() == first.digest()).to_equal(false)
+        step("changed emitted MIR never matches, regardless of unchanged semantic environment")
+        val edited = native_module_cache_witness_v1("greeting", "mir-edited", [], [], [], b)
+        expect(edited.digest() == first.digest()).to_equal(false)
+        step("all unsupported authoritative emitted features retain full v1 transport config")
+        val blockers: [NativePostMirLeafBlockerV2] = [NativePostMirLeafBlockerV2.Dependency,
+            NativePostMirLeafBlockerV2.Resolution, NativePostMirLeafBlockerV2.ExternalLayout,
+            NativePostMirLeafBlockerV2.Static, NativePostMirLeafBlockerV2.Type,
+            NativePostMirLeafBlockerV2.Initializer, NativePostMirLeafBlockerV2.Attribute,
+            NativePostMirLeafBlockerV2.EnumMetadata, NativePostMirLeafBlockerV2.XRay,
+            NativePostMirLeafBlockerV2.Macro, NativePostMirLeafBlockerV2.Aspect]
+        for blocker in blockers:
+            val old_config = native_module_post_mir_leaf_config_v2(prime, semantic, [blocker])
+            val new_config = native_module_post_mir_leaf_config_v2(fresh, semantic, [blocker])
+            expect(old_config.options_identity).to_equal(prime.options_identity)
+            expect(new_config.options_identity).to_equal(fresh.options_identity)
+        expect(native_module_post_mir_leaf_config_v2(prime, "", []).options_identity).to_equal(prime.options_identity)
+        expect(native_module_post_mir_leaf_config_v2(prime, "unversioned", []).options_identity).to_equal(prime.options_identity)
+
+
+    it "requires the MIR lowering owner's explicit empty initializer evidence":
+        step("reject unavailable, wrong-owner and effectful initializer plans")
+        val absent: MirInitializerPlanV1? = None
+        val empty = MirInitializerPlanV1(module_identity: "greeting", bootstrap_module_index: 0,
+            ordered_steps: [], emitted_init_symbol: "")
+        val wrong = MirInitializerPlanV1(..empty, module_identity: "other")
+        val steps = MirInitializerPlanV1(..empty,
+            ordered_steps: [MirInitializerStepV1(symbol_id: 1, name: "init")])
+        val symbol = MirInitializerPlanV1(..empty, emitted_init_symbol: "__init_greeting")
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", absent).len()).to_equal(1)
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", Some(wrong)).len()).to_equal(1)
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", Some(steps)).len()).to_equal(1)
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", Some(symbol)).len()).to_equal(1)
+        step("the present authoritative empty plan supplies positive plain-leaf evidence")
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", Some(empty)).len()).to_equal(0)
+
+
+    it "refuses ambient AOP work even when no declared advice exists":
+        step("use the actual canonical aspect profile and alter each ambient effect")
+        val baseline = AspectParamsV1.defaults()
+        expect(native_module_post_mir_aspect_option_blockers_v2(baseline).len()).to_equal(0)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, log_calls: true)).len()).to_equal(1)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, log_assignments: true)).len()).to_equal(1)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, mcdc_mode: 1)).len()).to_equal(1)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, runtime_log_level: 2)).len()).to_equal(1)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, ext: [ParamExt("unknown-extension", 1, [], "unknown-schema")])).len()).to_equal(1)

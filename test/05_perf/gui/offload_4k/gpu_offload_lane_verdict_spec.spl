@@ -1,0 +1,43 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover test/helpers/gpu_offload_perf_ratchet.spl 20%
+# @tag: perf, gpu_offload, provenance
+"""A cell that names a GPU lane but was rendered on the CPU is not a result
+for that lane.
+
+`gpu_4k_sweep_probe.spl` prints one line per (scene, lane) cell. On a shared
+device `vkCreateDevice` and the CUDA context can fail after their retries, the
+engine falls back, and the cell used to print an ordinary line with
+`rendered=cpu`: 4 of 109 cells of the 2026-12-03 sweep. `gpu_perf_lane_verdict`
+is the one classifier the probe prints, so such a cell reads
+`not exercised (<reason>)` and is never tabulated as the lane.
+
+Run: `bin/simple test test/05_perf/gui/offload_4k/gpu_offload_lane_verdict_spec.spl`
+"""
+use std.spec.{describe, it, expect}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_lane_verdict}
+
+describe "GPU-offload lane verdict":
+    it "counts a named GPU lane only when every timed frame came from that device":
+        expect(gpu_perf_lane_verdict("vulkan", "vulkan", "device_readback", 20, 20)).to_equal("exercised")
+        expect(gpu_perf_lane_verdict("cuda_vulkan", "cuda_vulkan", "device_readback", 6, 6)).to_equal("exercised")
+
+    it "reports a named GPU lane rendered on another backend as not exercised":
+        expect(gpu_perf_lane_verdict("vulkan", "cpu", "cpu_mirror", 0, 20)).to_equal(
+            "not exercised (vulkan requested, rendered on cpu)")
+        expect(gpu_perf_lane_verdict("cuda", "software", "cpu_mirror", 0, 20)).to_equal(
+            "not exercised (cuda requested, rendered on software)")
+
+    it "reports a lane with any timed frame off the device as not exercised":
+        expect(gpu_perf_lane_verdict("vulkan", "vulkan", "device_readback", 19, 20)).to_equal(
+            "not exercised (vulkan: 19 of 20 timed frames read back from the device)")
+        expect(gpu_perf_lane_verdict("cuda", "cuda", "device_readback", 0, 0)).to_equal(
+            "not exercised (cuda: 0 of 0 timed frames read back from the device)")
+
+    it "flags a first frame served by the CPU mirror, whose time is not the lane's":
+        expect(gpu_perf_lane_verdict("vulkan", "vulkan", "cpu_mirror", 20, 20)).to_equal(
+            "exercised (first frame cpu_mirror: first_ms is not a vulkan first frame)")
+
+    it "never judges software or auto, which name no device":
+        expect(gpu_perf_lane_verdict("software", "software", "cpu_mirror", 0, 20)).to_equal("exercised")
+        expect(gpu_perf_lane_verdict("auto", "cpu", "cpu_mirror", 0, 20)).to_equal("exercised")
+        expect(gpu_perf_lane_verdict("auto", "vulkan", "device_readback", 20, 20)).to_equal("exercised")

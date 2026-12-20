@@ -1,0 +1,107 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that the HIR cache key separates the strict import and member
+visibility switches read during HIR lowering (`SIMPLE_STRICT_PRIVATE_IMPORTS`,
+`SIMPLE_STRICT_IMPORTS`, `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY`) when set to
+`1`, while leaving the default key unchanged for unset, empty, or non-`1`
+values. Audience: compiler engineers maintaining
+`src/compiler/80.driver/driver_hir_cache.spl`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/driver/hir_cache_hir_strict_visibility_mode_key_spec.spl`.
+2. Every scenario must pass; a failure means a warm default-mode HIR cache
+   entry can silently suppress strict import or member visibility diagnostics.
+
+## Compatibility and limitations
+
+Key-level check only. Complements
+`hir_cache_staged_diagnostic_mode_key_spec.spl` and
+`hir_cache_staged_diagnostic_default_key_spec.spl`.
+"""
+
+# doc-path: doc/08_tracking/bug/db/char_condition_type_check_staged_2026-11-03.sdn
+# @manual: primary
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set, env_remove_process}
+use compiler.driver.driver_hir_cache.{hir_cache_key}
+
+val KEY_SRC: text = "test/fixtures/compiler/hir_cache_source_identity/left.spl"
+val KEY_CLOSURE: text = "hir-strict-visibility-mode-frozen-closure"
+val STRICT_FLAGS: [text] = [
+    "SIMPLE_STRICT_PRIVATE_IMPORTS",
+    "SIMPLE_STRICT_IMPORTS",
+    "SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY"
+]
+
+fn key_with_overrides(overrides: [(text, text)]) -> text:
+    var saved: [(text, text?)] = []
+    for flag in STRICT_FLAGS:
+        saved.push((flag, env_get(flag)))
+        env_remove_process(flag)
+    for pair in overrides:
+        if pair.1 == "":
+            env_remove_process(pair.0)
+        else:
+            env_set(pair.0, pair.1)
+    val key = hir_cache_key(KEY_SRC, KEY_CLOSURE, false)
+    for entry in saved:
+        if entry.1.?:
+            env_set(entry.0, entry.1 ?? "")
+        else:
+            env_remove_process(entry.0)
+    key
+
+describe "HIR cache key and strict import/visibility switches":
+    # @manual scenario evidence
+
+    it "separates SIMPLE_STRICT_PRIVATE_IMPORTS=1 from the default":
+        # @req: REQ-SSPEC-UNIT
+        step("strict private imports mode gets its own key")
+        val default_key = key_with_overrides([])
+        expect(key_with_overrides([("SIMPLE_STRICT_PRIVATE_IMPORTS", "1")]) == default_key).to_equal(false)
+
+    it "separates SIMPLE_STRICT_IMPORTS=1 from the default":
+        # @req: REQ-SSPEC-UNIT
+        step("strict imports mode gets its own key")
+        val default_key = key_with_overrides([])
+        expect(key_with_overrides([("SIMPLE_STRICT_IMPORTS", "1")]) == default_key).to_equal(false)
+
+    it "separates SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY=1 from the default":
+        # @req: REQ-SSPEC-UNIT
+        step("member visibility enforcement mode gets its own key")
+        val default_key = key_with_overrides([])
+        expect(key_with_overrides([("SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY", "1")]) == default_key).to_equal(false)
+
+    it "distinguishes each strict flag combination from the others":
+        # @req: REQ-SSPEC-UNIT
+        step("each non-default strict flag and combination produces a distinct key")
+        val k_priv = key_with_overrides([("SIMPLE_STRICT_PRIVATE_IMPORTS", "1")])
+        val k_imp = key_with_overrides([("SIMPLE_STRICT_IMPORTS", "1")])
+        val k_vis = key_with_overrides([("SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY", "1")])
+        val k_all = key_with_overrides([
+            ("SIMPLE_STRICT_PRIVATE_IMPORTS", "1"),
+            ("SIMPLE_STRICT_IMPORTS", "1"),
+            ("SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY", "1")
+        ])
+        expect(k_priv == k_imp).to_equal(false)
+        expect(k_priv == k_vis).to_equal(false)
+        expect(k_imp == k_vis).to_equal(false)
+        expect(k_all == k_priv).to_equal(false)
+        expect(k_all == k_imp).to_equal(false)
+        expect(k_all == k_vis).to_equal(false)
+
+    it "keeps the default key unchanged for unset, empty, zero, or unrecognized values":
+        # @req: REQ-SSPEC-UNIT
+        step("non-1 spellings share the exact default key")
+        val default_key = key_with_overrides([])
+        for flag in STRICT_FLAGS:
+            expect(key_with_overrides([(flag, "")])).to_equal(default_key)
+            expect(key_with_overrides([(flag, "0")])).to_equal(default_key)
+            expect(key_with_overrides([(flag, "false")])).to_equal(default_key)
+            expect(key_with_overrides([(flag, "warn")])).to_equal(default_key)

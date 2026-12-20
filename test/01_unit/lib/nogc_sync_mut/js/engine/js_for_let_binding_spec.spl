@@ -1,0 +1,58 @@
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_exec.spl
+# @cover src/lib/nogc_sync_mut/js/engine/bytecode_tier.spl
+#
+# Per-iteration lexical binding in `for (let ...)` loops (todo 615) across
+# both the tree-walking sync executor and the bytecode tier, checked against
+# node 22.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn run_for_mode(source: text, use_bc: bool) -> text:
+    val logger = JsLogger.new("js-for-let-spec", LogLevel.Error)
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            var interp = JsInterpreter.new(logger)
+            interp.setup_globals()
+            var cache = interp.bytecode
+            cache.enabled = use_bc
+            interp.bytecode = cache
+            match interp.execute(statements):
+                Ok(_):
+                    match interp.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(e): "ERR: {e.message}"
+        Err(e): "PARSE-ERR: {e.message}"
+
+fn run_both(source: text) -> text:
+    val w = run_for_mode(source, false)
+    val b = run_for_mode(source, true)
+    if w == b:
+        return w
+    "DIFF walker={w} bytecode={b}"
+
+describe "JS per-iteration lexical binding in for loops":
+    it "gives each iteration its own let binding for closures inside functions":
+        expect(run_both(r"function f() { var fns = []; for (let i = 0; i < 3; i++) { fns.push(() => i); } return fns.map(fn => fn()).join(','); } var r = f();")).to_equal("0,1,2")
+
+    it "gives each iteration its own let binding at script top level":
+        expect(run_both(r"var fns = []; for (let i = 0; i < 3; i++) { fns.push(function() { return i; }); } var r = fns.map(function(fn) { return fn(); }).join(',');")).to_equal("0,1,2")
+
+    it "handles multiple declarators, continue, and body mutation of loop variable":
+        expect(run_both(r"function f() { var fns = []; for (let i = 0, j = 10; i < 3; i++, j--) { if (i === 1) continue; fns.push(() => i + ':' + j); } return fns.map(fn => fn()).join(','); } var r = f();")).to_equal("0:10,2:8")
+        expect(run_both(r"function f() { var fns = []; for (let i = 0; i < 4; i++) { fns.push(() => i); i = i + 1; } return fns.map(fn => fn()).join(','); } var r = f();")).to_equal("1,3")
+
+    it "keeps outer bindings shadowed and captures inner block let alongside loop let":
+        expect(run_both(r"function f() { var i = 99; var fns = []; for (let i = 0; i < 3; i++) { let k = i * 10; fns.push(() => i + ':' + k); } return i + '|' + fns.map(fn => fn()).join(','); } var r = f();")).to_equal("99|0:0,1:10,2:20")
+
+    it "keeps var loop bindings shared across iterations":
+        expect(run_both(r"function f() { var fns = []; for (var i = 0; i < 3; i++) { fns.push(() => i); } return fns.map(fn => fn()).join(','); } var r = f();")).to_equal("3,3,3")
+
+    it "gives per-iteration let bindings in for-in and for-of loops":
+        expect(run_for_mode(r"function f() { var o = {a: 1, b: 2, c: 3}; var fns = []; for (let k in o) { fns.push(() => k); } return fns.map(fn => fn()).join(','); } var r = f();", false)).to_equal("a,b,c")
+        expect(run_for_mode(r"function f() { var fns = []; for (let x of [10, 20, 30]) { fns.push(() => x); } return fns.map(fn => fn()).join(','); } var r = f();", false)).to_equal("10,20,30")

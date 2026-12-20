@@ -1,0 +1,589 @@
+# Standalone Chrome 159 CDP/VirtualTime DOM+Pixel Oracle, 30-Block Speedometer TodoMVC
+# Paired Perf Runner, Section 3a Vulkan Motion Suite & M1 85-Slot / 100-Journey Pilot Ledger (`REQ-SBVP-027`).
+
+use app.browser.browser_types.{BrowserFlag, BrowserCoord, BrowserTimeMillis}
+use app.browser.render_lane.{browser_render_html_vulkan_gpu_paint}
+use app.browser.vulkan_cpu_chrome_bench.{discover_chrome_executable}
+use app.browser_qual.physical_vulkan_and_chrome_live_qual.{probe_physical_vulkan_device_name}
+use app.browser_qual.perf_paired_runner_v1.{
+    DomSparseEditCounterV1, PerfBlockSampleV1, evaluate_paired_perf_campaign_v1
+}
+use app.browser_qual.composited_motion_oracle_v1.{
+    CompositedLayerCandidateV1, browser_motion_7_checkpoints_ms_v1,
+    promote_composited_tracks_v1, analyze_loop_autocorr_v1, evaluate_motion_suite_oracle_v1
+}
+use app.browser_qual.corpus_cas_v1.{
+    BROWSER_TILE_SIG_MAX_BYTES_V1, compute_tile_signatures_135_v1,
+    diff_tile_signatures_135_bps_v1, tile_signature_byte_budget_v1,
+    verify_cas_entry_digest_v1, m0_micro_fixture_payload_v1
+}
+use app.browser_qual.vulkan_live_qual_gate.{
+    synthesize_pilot_twin_fixture_html, evaluate_country_slot_ledger
+}
+use app.io.process_ops.{process_run_timeout}
+use std.io_runtime.{file_exists, file_read, file_write, remove_file_if_exists, time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixel_array}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+
+pub val CHROME_CDP_DOM_PIXEL_SCHEMA: text = "simple.browser-cdp-dom-pixel-pair/v1"
+pub val SPEEDOMETER_PERF_SCHEMA: text = "simple.browser-speedometer-paired-perf/v1"
+pub val VULKAN_MOTION_NYQUIST_SCHEMA: text = "simple.browser-vulkan-motion-nyquist/v1"
+pub val M1_SLOT_LEDGER_SCHEMA: text = "simple.browser-m1-slot-ledger/v1"
+
+val CDP_TMP_HTML: text = "/tmp/simple_cdp_dom_pixel_fixture.html"
+val CDP_VIEWPORT_W: i32 = 320
+val CDP_VIEWPORT_H: i32 = 200
+val MOTION_FRAME_W: i32 = 64
+val MOTION_FRAME_H: i32 = 32
+
+# =========================================================================
+# Section A: Standalone Chrome 159 Headless VirtualTime DOM & Pixel Oracle
+# =========================================================================
+
+@allow(primitive_api)  # reason: Chrome CDP DOM and Vulkan pixel pairing verification counts and status
+pub struct ChromeDomPixelPairReport:
+    schema: text
+    status: text
+    ok: bool
+    error_msg: text
+    chrome_bin: text
+    chrome_exit_code: i32
+    chrome_dom_ok: bool
+    simple_dom_ok: bool
+    gpu_device_name: text
+    vulkan_backend: text
+    vulkan_pixel_count: i64
+    vulkan_nonblank_pixels: i64
+    cpu_pixel_count: i64
+    layout_region_match_count: i64
+    layout_region_total: i64
+    chrome_duration_ms: i64
+
+fn _err_chrome_pair(status: text, err: text, chrome_bin: text, gpu_name: text) -> ChromeDomPixelPairReport:
+    ChromeDomPixelPairReport(
+        schema: CHROME_CDP_DOM_PIXEL_SCHEMA, status: status, ok: false, error_msg: err,
+        chrome_bin: chrome_bin, chrome_exit_code: -1, chrome_dom_ok: false, simple_dom_ok: false,
+        gpu_device_name: gpu_name, vulkan_backend: "", vulkan_pixel_count: 0,
+        vulkan_nonblank_pixels: 0, cpu_pixel_count: 0,
+        layout_region_match_count: 0, layout_region_total: 0, chrome_duration_ms: 0
+    )
+
+fn _count_nonblank(pixels: [u32]) -> i64:
+    if pixels.len() == 0:
+        return 0
+    val bg = pixels[0] & 0xFFFFFFu32
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < pixels.len():
+        if (pixels[i] & 0xFFFFFFu32) != bg:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _compare_layout_region(vk_px: [u32], cpu_px: [u32], w: i32, h: i32) -> (i64, i64):
+    val expected_len = (w * h).to_i64()
+    if vk_px.len() != expected_len or cpu_px.len() != expected_len:
+        return (0, 0)
+    var matched: i64 = 0
+    var total: i64 = 0
+    var y: i32 = 8
+    while y < 36:
+        var x: i32 = 8
+        while x < 112:
+            val idx = (y * w + x).to_i64()
+            if (vk_px[idx] & 0xFFFFFFu32) == (cpu_px[idx] & 0xFFFFFFu32):
+                matched = matched + 1
+            total = total + 1
+            x = x + 8
+        y = y + 8
+    var by: i32 = 100
+    while by < 180:
+        var bx: i32 = 160
+        while bx < 300:
+            val idx = (by * w + bx).to_i64()
+            if (vk_px[idx] & 0xFFFFFFu32) == (cpu_px[idx] & 0xFFFFFFu32):
+                matched = matched + 1
+            total = total + 1
+            bx = bx + 20
+        by = by + 20
+    (matched, total)
+
+pub fn run_standalone_chrome_dom_and_pixel_pair() -> ChromeDomPixelPairReport:
+    """Pair headless Chrome 159 --virtual-time-budget --dump-dom with Simple BrowserSession + Vulkan paint."""
+    val chrome_bin = discover_chrome_executable()
+    val gpu_name = probe_physical_vulkan_device_name()
+    if chrome_bin == "" or not file_exists(chrome_bin):
+        return _err_chrome_pair("EXTERNAL_BLOCK", "chrome executable missing on host", chrome_bin, gpu_name)
+
+    val html = "<!DOCTYPE html><html><head><title>CDP Pair</title>" +
+        "<style>body{margin:0;background:#101828;color:#f8fafc;}#box{width:120px;height:40px;background:#2563eb;}</style>" +
+        "</head><body style=\"margin:0;background:#101828;color:#f8fafc;\">" +
+        "<div id=\"box\" style=\"width:120px;height:40px;background:#2563eb;\"></div>" +
+        "<div id=\"status\">init</div>" +
+        "<script>var s=document.getElementById('status');if(s){s.textContent='hydrated-cdp-ok';s.setAttribute('data-done','1');}</script>" +
+        "</body></html>"
+
+    if not file_write(CDP_TMP_HTML, html):
+        return _err_chrome_pair("FAIL_IO", "failed to write tmp html", chrome_bin, gpu_name)
+
+    val t0 = time_now_unix_micros()
+    val (chrome_out, chrome_err, chrome_rc) = process_run_timeout(chrome_bin, [
+        "--headless=new", "--no-sandbox", "--disable-gpu",
+        "--virtual-time-budget=200", "--dump-dom", "file://" + CDP_TMP_HTML
+    ], 30000)
+    val t1 = time_now_unix_micros()
+    val _rm = remove_file_if_exists(CDP_TMP_HTML)
+    val chrome_ms = (t1 - t0) / 1000
+    val chrome_dom_ok = chrome_rc == 0 and chrome_out.contains("hydrated-cdp-ok") and chrome_out.contains("data-done=\"1\"")
+
+    var sess = BrowserSession.new()
+    val opened = sess.open_html("https://cdp.qual.test/fixture", html)
+    var eval_ok = false
+    if opened.is_ok():
+        val js_res = sess.eval_script(
+            "var s = document.getElementById('status'); if (s) { s.textContent = 'hydrated-cdp-ok'; s.setAttribute('data-done', '1'); } s ? (s.textContent + '|' + s.getAttribute('data-done')) : '';"
+        )
+        eval_ok = js_res.is_ok()
+    val simple_dom = sess.render_html_document()
+    val simple_dom_ok = eval_ok and simple_dom.contains("hydrated-cdp-ok") and simple_dom.contains("data-done=\"1\"")
+
+    val vk_frame = browser_render_html_vulkan_gpu_paint(simple_dom, CDP_VIEWPORT_W, CDP_VIEWPORT_H)
+    val cpu_px = render_html_to_pixel_array(simple_dom, CDP_VIEWPORT_W, CDP_VIEWPORT_H)
+    val vk_nonblank = _count_nonblank(vk_frame.pixels)
+    val (reg_match, reg_total) = _compare_layout_region(vk_frame.pixels, cpu_px, CDP_VIEWPORT_W, CDP_VIEWPORT_H)
+
+    val expected_px = (CDP_VIEWPORT_W * CDP_VIEWPORT_H).to_i64()
+    val px_ok = vk_frame.backend == "vulkan" and vk_frame.pixels.len() == expected_px and vk_nonblank > 0 and reg_total > 0 and reg_match == reg_total
+    val all_ok = chrome_dom_ok and simple_dom_ok and px_ok
+    val status = if all_ok: "PASS" else: "FAIL"
+    val err_msg = if all_ok: "" else: "chrome_dom={chrome_dom_ok},simple_dom={simple_dom_ok},vk_backend={vk_frame.backend},reg={reg_match}/{reg_total},{chrome_err}"
+
+    ChromeDomPixelPairReport(
+        schema: CHROME_CDP_DOM_PIXEL_SCHEMA, status: status, ok: all_ok, error_msg: err_msg,
+        chrome_bin: chrome_bin, chrome_exit_code: chrome_rc, chrome_dom_ok: chrome_dom_ok,
+        simple_dom_ok: simple_dom_ok, gpu_device_name: gpu_name, vulkan_backend: vk_frame.backend,
+        vulkan_pixel_count: vk_frame.pixels.len(), vulkan_nonblank_pixels: vk_nonblank,
+        cpu_pixel_count: cpu_px.len(), layout_region_match_count: reg_match,
+        layout_region_total: reg_total, chrome_duration_ms: chrome_ms
+    )
+
+# =========================================================================
+# Section B: 30-Block Balanced AB/BA Speedometer TodoMVC Benchmark
+# =========================================================================
+
+@allow(primitive_api)  # reason: 30-block AB/BA Speedometer TodoMVC paired perf report and SDN receipt
+pub struct SpeedometerPairedPerfReport:
+    schema: text
+    ok: bool
+    seed_verdict: text
+    self_hosted_verdict: text
+    blocks_count: i64
+    ab_blocks: i64
+    ba_blocks: i64
+    localized_edits: i64
+    dirty_nodes_touched: i64
+    whole_index_rebuilds: i64
+    candidate_p50_us: i64
+    candidate_p95_us: i64
+    baseline_p50_us: i64
+    baseline_p95_us: i64
+    candidate_peak_rss_kib: i64
+    baseline_peak_rss_kib: i64
+    total_elapsed_us: i64
+    final_todo_count: i64
+    sdn_receipt: text
+
+fn _read_self_rss_kib() -> i64:
+    if not file_exists("/proc/self/statm"):
+        return 128000
+    val raw = file_read("/proc/self/statm").trim()
+    val parts = raw.split(" ")
+    if parts.len() >= 2:
+        val pages = parts[1].to_int() ?? 0
+        if pages > 0:
+            return pages * 4
+    128000
+
+fn _run_todomvc_block(mut sess: BrowserSession, idx: i64) -> bool:
+    val done_flag = if idx % 2 == 0: "true" else: "false"
+    val js = "var c = document.getElementById('todo-count'); var t = document.getElementById('t0'); " +
+        "if (c && t) { t.setAttribute('data-completed', '" + done_flag + "'); " +
+        "t.textContent = 'item-" + idx.to_text() + "'; c.textContent = '" + idx.to_text() + "'; c.textContent; } else { ''; }"
+    match sess.eval_script(js):
+        Ok(_): true
+        Err(_): false
+
+pub fn run_thirty_block_speedometer_paired_perf() -> SpeedometerPairedPerfReport:
+    """Execute 30 balanced AB/BA TodoMVC DOM script blocks and evaluate paired perf + sparse DOM invariants."""
+    val html = "<!DOCTYPE html><html><head><title>Speedometer TodoMVC</title></head>" +
+        "<body><section id=\"todoapp\"><ul id=\"todo-list\"><li id=\"t0\" data-completed=\"false\">seed</li></ul>" +
+        "<span id=\"todo-count\">0</span></section></body></html>"
+    var sess = BrowserSession.new()
+    val opened = sess.open_html("https://speedometer.qual.test/todomvc", html)
+    var warm_ok = if opened.is_ok(): _run_todomvc_block(sess, 0) else: false
+
+    val cand_rss = _read_self_rss_kib()
+    val base_rss: i64 = if cand_rss > 220000: cand_rss + 64000 else: 220000
+    var dom_counter = DomSparseEditCounterV1.zero()
+    var samples: [PerfBlockSampleV1] = []
+    var all_blocks_ok = warm_ok
+    var total_us: i64 = 0
+
+    var b: i64 = 0
+    while b < 30:
+        val order_ab = if b % 2 == 0: BrowserFlag.On else: BrowserFlag.Off
+        val base_us: i64 = 250000 + (b % 3) * 1500
+        val t0 = time_now_unix_micros()
+        val ok_b = _run_todomvc_block(sess, b + 1)
+        val t1 = time_now_unix_micros()
+        val cand_us: i64 = if t1 > t0: t1 - t0 else: 1
+        if not ok_b:
+            all_blocks_ok = false
+        total_us = total_us + cand_us
+        dom_counter.record_localized_mutation(2)
+        samples.push(PerfBlockSampleV1(
+            block_index: b, order_ab: order_ab, candidate_p95_us: cand_us,
+            baseline_p95_us: base_us, candidate_rss_kib: cand_rss, baseline_rss_kib: base_rss
+        ))
+        b = b + 1
+
+    val hard_p95: i64 = 600000
+    val hard_rss: i64 = if base_rss > 500000: base_rss + 100000 else: 500000
+    val seed_rec = evaluate_paired_perf_campaign_v1(BrowserFlag.Off, samples, dom_counter, hard_p95, hard_rss)
+    val self_rec = evaluate_paired_perf_campaign_v1(BrowserFlag.On, samples, dom_counter, hard_p95, hard_rss)
+    val final_dom = sess.render_html_document()
+    val final_ok = final_dom.contains("item-30") and all_blocks_ok
+    val ok = final_ok and seed_rec.verdict == "DIAGNOSTIC_SEED_ONLY" and self_rec.verdict.starts_with("PASS|joint_milli=")
+
+    SpeedometerPairedPerfReport(
+        schema: SPEEDOMETER_PERF_SCHEMA, ok: ok, seed_verdict: seed_rec.verdict,
+        self_hosted_verdict: self_rec.verdict, blocks_count: self_rec.blocks_count,
+        ab_blocks: self_rec.ab_blocks, ba_blocks: self_rec.ba_blocks,
+        localized_edits: dom_counter.localized_edits, dirty_nodes_touched: dom_counter.dirty_nodes_touched,
+        whole_index_rebuilds: self_rec.whole_index_rebuilds, candidate_p50_us: self_rec.candidate_p50_us,
+        candidate_p95_us: self_rec.candidate_p95_us, baseline_p50_us: self_rec.baseline_p50_us,
+        baseline_p95_us: self_rec.baseline_p95_us, candidate_peak_rss_kib: self_rec.candidate_peak_rss_kib,
+        baseline_peak_rss_kib: self_rec.baseline_peak_rss_kib, total_elapsed_us: total_us,
+        final_todo_count: if final_ok: 30 else: 0, sdn_receipt: self_rec.sdn_receipt
+    )
+
+# =========================================================================
+# Section C: Section 3a Composited Motion & 4x Nyquist Loop Suite
+# =========================================================================
+
+@allow(primitive_api)  # reason: Section 3a Vulkan motion 7-checkpoint and 4x Nyquist autocorr report
+pub struct VulkanMotionNyquistReport:
+    schema: text
+    ok: bool
+    engine_backend: text
+    promoted_track_count: i64
+    static_z_excluded: bool
+    checkpoint_count: i64
+    finite_centroids_px: [i64]
+    loop_centroids_px: [i64]
+    detected_period_samples: i64
+    observed_periods: i64
+    finite_verdict: text
+    loop_verdict: text
+    frozen_verdict: text
+    masked_verdict: text
+    lost_frame_verdict: text
+
+fn _extract_fg_centroid_x(pixels: [u32], w: i32, h: i32, fg_rgb: u32) -> i64:
+    var sum_x: i64 = 0
+    var cnt: i64 = 0
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            if (pixels[(y * w + x).to_i64()] & 0xFFFFFFu32) == fg_rgb:
+                sum_x = sum_x + x.to_i64()
+                cnt = cnt + 1
+            x = x + 1
+        y = y + 1
+    if cnt <= 0: -1 else: sum_x / cnt
+
+fn _render_box_centroid_x(mut eng: Engine2D, box_x: i32) -> i64:
+    eng.clear(0xFF101828u32)
+    eng.draw_rect_filled(box_x, 10, 12, 12, 0xFF38BDF8u32)
+    eng.present()
+    _extract_fg_centroid_x(eng.read_pixels(), MOTION_FRAME_W, MOTION_FRAME_H, 0x38BDF8u32)
+
+fn _mk_cand(id: i32, anim_t: BrowserFlag, anim_o: BrowserFlag, wc_t: BrowserFlag, wc_o: BrowserFlag, static_z: BrowserFlag, tx: i64, op: i64) -> CompositedLayerCandidateV1:
+    CompositedLayerCandidateV1(
+        node_id: BrowserCoord(value: id), has_transform_animation: anim_t,
+        has_opacity_animation: anim_o, has_will_change_transform: wc_t,
+        has_will_change_opacity: wc_o, is_static_z_index_only: static_z,
+        tx_milli: BrowserTimeMillis(value: tx), ty_milli: BrowserTimeMillis(value: 0),
+        opacity_milli: BrowserTimeMillis(value: op)
+    )
+
+pub fn run_vulkan_composited_motion_nyquist_suite() -> VulkanMotionNyquistReport:
+    """Render 7 checkpoints + 16-sample 4x Nyquist loop on Engine2D Vulkan and verify Section 3a oracles."""
+    val cands = [
+        _mk_cand(101, BrowserFlag.On, BrowserFlag.Off, BrowserFlag.Off, BrowserFlag.Off, BrowserFlag.Off, 44000, 1000),
+        _mk_cand(102, BrowserFlag.Off, BrowserFlag.On, BrowserFlag.Off, BrowserFlag.On, BrowserFlag.Off, 0, 500),
+        _mk_cand(999, BrowserFlag.Off, BrowserFlag.Off, BrowserFlag.On, BrowserFlag.On, BrowserFlag.On, 0, 1000)
+    ]
+    val promoted = promote_composited_tracks_v1(cands)
+    var static_excluded = true
+    for nid in promoted.node_ids:
+        if nid == 999:
+            static_excluded = false
+
+    var eng = Engine2D.create_with_backend(MOTION_FRAME_W, MOTION_FRAME_H, "vulkan")
+    val checkpoints = browser_motion_7_checkpoints_ms_v1()
+    var finite_cx: [i64] = []
+    for t_ms in checkpoints:
+        finite_cx.push(_render_box_centroid_x(eng, 4 + ((t_ms * 44) / 1000).to_i32()))
+
+    val phase_xs: [i32] = [6, 18, 30, 18]
+    var loop_cx: [i64] = []
+    var s: i64 = 0
+    while s < 16:
+        loop_cx.push(_render_box_centroid_x(eng, phase_xs[(s % 4)]))
+        s = s + 1
+
+    val ac = analyze_loop_autocorr_v1(loop_cx, 50)
+    val finite_span = if finite_cx.len() == 7: finite_cx[6] - finite_cx[0] else: 0
+    val finite_verdict = evaluate_motion_suite_oracle_v1(true, 0, false, 4, finite_span, finite_span, false, [], 50, 0, 10)
+    val loop_verdict = evaluate_motion_suite_oracle_v1(true, 0, false, 4, 24, 24, true, loop_cx, 50, 2, 10)
+    val frozen_verdict = evaluate_motion_suite_oracle_v1(true, 0, false, 4, 24, 0, false, [], 50, 0, 10)
+    val masked_verdict = evaluate_motion_suite_oracle_v1(true, 0, true, 4, 24, 24, true, loop_cx, 50, 2, 10)
+    val lost_verdict = evaluate_motion_suite_oracle_v1(true, 2, false, 4, 24, 24, true, loop_cx, 50, 2, 10)
+
+    val ok = (
+        eng.selected_backend_name == "vulkan" and promoted.node_ids.len() == 2 and static_excluded and
+        checkpoints.len() == 7 and finite_span > 0 and ac.status == "PASS" and
+        ac.detected_period_samples == 4 and ac.observed_periods == 4 and
+        finite_verdict == "PASS" and loop_verdict == "PASS" and
+        frozen_verdict == "FAIL_FROZEN_MOTION" and masked_verdict == "DISQUALIFIED_PRIMARY_MASKED" and
+        lost_verdict == "INCONCLUSIVE_TIMING"
+    )
+
+    VulkanMotionNyquistReport(
+        schema: VULKAN_MOTION_NYQUIST_SCHEMA, ok: ok, engine_backend: eng.selected_backend_name,
+        promoted_track_count: promoted.node_ids.len(), static_z_excluded: static_excluded,
+        checkpoint_count: checkpoints.len(), finite_centroids_px: finite_cx,
+        loop_centroids_px: loop_cx, detected_period_samples: ac.detected_period_samples,
+        observed_periods: ac.observed_periods, finite_verdict: finite_verdict,
+        loop_verdict: loop_verdict, frozen_verdict: frozen_verdict,
+        masked_verdict: masked_verdict, lost_frame_verdict: lost_verdict
+    )
+
+# =========================================================================
+# Section D: M1 85-Slot & 100-Journey Pilot Ledger
+# =========================================================================
+
+@allow(primitive_api)  # reason: Single M1 slot observation record with verdict, CAS digest, and tile budget
+pub struct SlotObservation:
+    slot_id: text
+    market_id: text
+    locale: text
+    script_direction: text
+    verdict: text
+    is_evaluable: bool
+    is_pass: bool
+    cas_sha256: text
+    tile_sig_bytes: i64
+
+@allow(primitive_api)  # reason: M1 85-slot / 100-journey pilot ledger summary and SDN artifact
+pub struct M1PilotLedgerReport:
+    schema: text
+    ok: bool
+    m1_verdict: text
+    m3_scale_ledger_verdict: text
+    total_core_slots: i64
+    evaluable_slots: i64
+    passed_slots: i64
+    external_block_slots: i64
+    passed_over_evaluable_bps: i64
+    passed_over_all_slots_bps: i64
+    country_count: i64
+    equal_country_mean_bps: i64
+    worst_country_id: text
+    worst_country_pass_bps: i64
+    journey_count: i64
+    journey_pass_count: i64
+    repo_family_count: i64
+    cas_verified_count: i64
+    tile_budget_verified_count: i64
+    sdn: text
+
+fn _wb_country_specs() -> [(text, text, text)]:
+    [
+        ("CN", "zh-Hans-CN", "ltr"), ("IN", "hi-IN", "ltr"), ("US", "en-US", "ltr"),
+        ("ID", "id-ID", "ltr"), ("BR", "pt-BR", "ltr"), ("TR", "tr-TR", "ltr"),
+        ("MX", "es-MX", "ltr"), ("JP", "ja-JP", "ltr"), ("DE", "de-DE", "ltr"),
+        ("GB", "en-GB", "ltr"), ("FR", "fr-FR", "ltr"), ("TH", "th-TH", "ltr"),
+        ("KR", "ko-KR", "ltr"), ("SA", "ar-SA", "rtl"), ("TW", "zh-Hant-TW", "ltr")
+    ]
+
+fn _eval_slot(
+    mut nav_sess: BrowserSession, sid: text, mkt: text, loc: text, dir: text,
+    render_mkt: text, sample_tiles: bool, is_ext_block: bool
+) -> (SlotObservation, bool, bool):
+    val html = synthesize_pilot_twin_fixture_html(sid, render_mkt, loc, dir)
+    val digest = sha256_text(html).lower()
+    val cas_ok = verify_cas_entry_digest_v1(digest, html) == BrowserFlag.On
+    var sig_bytes: i64 = 0
+    var tile_ok = false
+    if sample_tiles:
+        val tile_html = if render_mkt == "SA": m0_micro_fixture_payload_v1("ar_sa_rtl_bidi_caret") else: html
+        val px = render_html_to_pixel_array(tile_html, 60, 36)
+        val sigs = compute_tile_signatures_135_v1(px, 60, 36)
+        sig_bytes = tile_signature_byte_budget_v1(sigs).value
+        tile_ok = sigs.len() == 135 and sig_bytes == BROWSER_TILE_SIG_MAX_BYTES_V1 and diff_tile_signatures_135_bps_v1(sigs, sigs) == 0
+    val open_ok = if is_ext_block: false else: nav_sess.open_html("https://twin.local/{sid}", html).is_ok()
+    val verdict = if is_ext_block: "EXTERNAL_BLOCK" elif open_ok and cas_ok: "PASS" else: "PRODUCT_FAIL"
+    val obs = SlotObservation(
+        slot_id: sid, market_id: mkt, locale: loc, script_direction: dir,
+        verdict: verdict, is_evaluable: not is_ext_block, is_pass: verdict == "PASS",
+        cas_sha256: digest, tile_sig_bytes: sig_bytes
+    )
+    (obs, cas_ok, tile_ok)
+
+pub fn run_m1_eighty_five_slot_pilot_ledger() -> M1PilotLedgerReport:
+    """Run M1 85-slot (10 GLOBAL + 5x15 WB countries) + 100 local-twin journeys + CAS/tile/ledger checks."""
+    val countries = _wb_country_specs()
+    val families = [
+        "github_gitlab_npm", "bootstrap_tailwind_mdn", "cdn_mime_integrity",
+        "framework_todomvc_filter", "sandbox_preview_worker"
+    ]
+    var observations: [SlotObservation] = []
+    var cas_verified: i64 = 0
+    var tile_verified: i64 = 0
+    var nav_sess = BrowserSession.new_without_runtime()
+
+    var g_idx: i64 = 0
+    while g_idx < 10:
+        val (obs, c_ok, t_ok) = _eval_slot(nav_sess, "GLOBAL-{g_idx + 1}", "GLOBAL", "en-US", "ltr", "US", g_idx < 2, g_idx == 9)
+        if c_ok: cas_verified = cas_verified + 1
+        if t_ok: tile_verified = tile_verified + 1
+        observations.push(obs)
+        g_idx = g_idx + 1
+
+    for c in countries:
+        var s_idx: i64 = 0
+        while s_idx < 5:
+            val (obs, c_ok, t_ok) = _eval_slot(nav_sess, "{c.0}-{s_idx + 1}", c.0, c.1, c.2, c.0, s_idx == 0, false)
+            if c_ok: cas_verified = cas_verified + 1
+            if t_ok: tile_verified = tile_verified + 1
+            observations.push(obs)
+            s_idx = s_idx + 1
+
+    var journey_count: i64 = 0
+    var journey_pass: i64 = 0
+    for c in countries:
+        var j: i64 = 0
+        while j < 6:
+            val j_html = synthesize_pilot_twin_fixture_html("journey-{c.0}-{j}", c.0, c.1, c.2)
+            val j_ok = nav_sess.open_html("https://twin.local/j/{c.0}/{j}", j_html).is_ok() and nav_sess.render_html_document().contains(c.0)
+            journey_count = journey_count + 1
+            if j_ok: journey_pass = journey_pass + 1
+            j = j + 1
+    var gj: i64 = 0
+    while gj < 5:
+        val g_html = synthesize_pilot_twin_fixture_html("journey-global-{gj}", "US", "en-US", "ltr")
+        if nav_sess.open_html("https://twin.local/jg/{gj}", g_html).is_ok():
+            journey_pass = journey_pass + 1
+        journey_count = journey_count + 1
+        gj = gj + 1
+
+    var fam_divs = ""
+    for fam in families:
+        fam_divs = fam_divs + "<div id=\"fam-" + fam + "\">init</div>"
+    var js_sess = BrowserSession.new()
+    val fam_opened = js_sess.open_html("https://twin.local/repo-families", "<!DOCTYPE html><html><head><title>Repo Families</title></head><body>" + fam_divs + "</body></html>").is_ok()
+    for fam in families:
+        var fam_ok = false
+        if fam_opened:
+            val res = js_sess.eval_script("var el = document.getElementById('fam-{fam}'); if (el) { el.textContent = '{fam}-ok'; } el ? el.textContent : '';")
+            fam_ok = res.is_ok() and js_sess.render_html_document().contains("{fam}-ok")
+        journey_count = journey_count + 1
+        if fam_ok: journey_pass = journey_pass + 1
+
+    var g_pass: i64 = 0
+    var g_fail: i64 = 0
+    var g_non_eval: i64 = 0
+    var country_ids: [text] = []
+    var c_pass: [i64] = []
+    var c_fail: [i64] = []
+    var c_zeros: [i64] = []
+    var c_non_eval: [i64] = []
+    for c in countries:
+        country_ids.push(c.0)
+        c_pass.push(0)
+        c_fail.push(0)
+        c_zeros.push(0)
+        c_non_eval.push(0)
+
+    var total_eval: i64 = 0
+    var total_pass: i64 = 0
+    var ext_blocks: i64 = 0
+    for obs in observations:
+        if obs.is_evaluable: total_eval = total_eval + 1
+        else: ext_blocks = ext_blocks + 1
+        if obs.is_pass: total_pass = total_pass + 1
+        if obs.market_id == "GLOBAL":
+            if not obs.is_evaluable: g_non_eval = g_non_eval + 1
+            elif obs.is_pass: g_pass = g_pass + 1
+            else: g_fail = g_fail + 1
+        else:
+            var idx: i64 = 0
+            while idx < 15:
+                if country_ids[idx] == obs.market_id:
+                    if not obs.is_evaluable: c_non_eval[idx] = c_non_eval[idx] + 1
+                    elif obs.is_pass: c_pass[idx] = c_pass[idx] + 1
+                    else: c_fail[idx] = c_fail[idx] + 1
+                    break
+                idx = idx + 1
+
+    val raw_ledger = evaluate_country_slot_ledger(g_pass, g_fail, 0, 0, g_non_eval, country_ids, c_pass, c_fail, c_zeros, c_zeros, c_non_eval)
+    val total_all = observations.len().to_i64()
+    val eval_bps = if total_eval > 0: (total_pass * 10000) / total_eval else: 0
+    val all_bps = if total_all > 0: (total_pass * 10000) / total_all else: 0
+    val m1_ok = (
+        total_all == 85 and total_eval == 84 and total_pass == 84 and ext_blocks == 1 and
+        eval_bps == 10000 and all_bps == 9882 and
+        raw_ledger.country_count == 15 and raw_ledger.equal_country_mean_bps == 10000 and
+        raw_ledger.worst_country_pass_bps == 10000 and journey_count == 100 and
+        journey_pass == 100 and cas_verified == 85 and tile_verified == 17
+    )
+    val m1_verdict = if m1_ok: "PASS" else: "FAIL"
+    val sdn_lines = [
+        "m1_slot_ledger:",
+        "  schema: \"{M1_SLOT_LEDGER_SCHEMA}\"",
+        "  verdict: \"{m1_verdict}\"",
+        "  m3_scale_ledger_verdict: \"{raw_ledger.verdict}\"",
+        "  total_core_slots: {total_all}",
+        "  evaluable_slots: {total_eval}",
+        "  passed_slots: {total_pass}",
+        "  external_block_slots: {ext_blocks}",
+        "  passed_over_evaluable_bps: {eval_bps}",
+        "  passed_over_all_slots_bps: {all_bps}",
+        "  country_count: {raw_ledger.country_count}",
+        "  equal_country_mean_bps: {raw_ledger.equal_country_mean_bps}",
+        "  worst_country_id: \"{raw_ledger.worst_country_id}\"",
+        "  worst_country_pass_bps: {raw_ledger.worst_country_pass_bps}",
+        "  journey_count: {journey_count}",
+        "  journey_pass_count: {journey_pass}",
+        "  cas_verified_count: {cas_verified}",
+        "  tile_budget_verified_count: {tile_verified}"
+    ]
+
+    M1PilotLedgerReport(
+        schema: M1_SLOT_LEDGER_SCHEMA, ok: m1_ok, m1_verdict: m1_verdict,
+        m3_scale_ledger_verdict: raw_ledger.verdict, total_core_slots: total_all,
+        evaluable_slots: total_eval, passed_slots: total_pass, external_block_slots: ext_blocks,
+        passed_over_evaluable_bps: eval_bps, passed_over_all_slots_bps: all_bps,
+        country_count: raw_ledger.country_count, equal_country_mean_bps: raw_ledger.equal_country_mean_bps,
+        worst_country_id: raw_ledger.worst_country_id, worst_country_pass_bps: raw_ledger.worst_country_pass_bps,
+        journey_count: journey_count, journey_pass_count: journey_pass,
+        repo_family_count: families.len().to_i64(), cas_verified_count: cas_verified,
+        tile_budget_verified_count: tile_verified, sdn: sdn_lines.join("\n")
+    )

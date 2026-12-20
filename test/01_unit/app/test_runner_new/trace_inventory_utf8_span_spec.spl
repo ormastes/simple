@@ -1,0 +1,60 @@
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration}
+use app.test_runner_new.trace_preparation.{TraceSspecInputs, encode_trace_sspec_inputs}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.run_plan.{TracePlannedCase}
+use std.common.traceability.run_request.{TraceRunRequest}
+use std.common.traceability.sspec_inventory.{TraceSspecCase, TraceSspecPlannedDefinition, TraceSspecPlannedRequest,
+    trace_sspec_definition_id, trace_sspec_planned_case_id, trace_sspec_inventory_digest}
+use std.common.traceability.sspec_inventory_codec.{encode_trace_sspec_planned_request}
+
+fn _inputs(body: text) -> TraceSspecInputs:
+    val path = "test/frozen_spec.spl"
+    val content = "use std.spec.*\ndescribe \"suite\":\n    it \"case\":\n        " + body + "\n"
+    val snapshot = TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+    TraceSspecInputs(options: parse_test_args(["--mode=interpreter", "--timeout=90", "--no-cache"]),
+        selected_paths: [path], sources: [snapshot], lane_id: "lane", shard_id: "shard",
+        shard_index: TraceShardIndexV1(value: 0), shard_count: TraceShardCountV1(value: 1))
+
+fn _planned(inputs: TraceSspecInputs, first: i64, last: i64) -> TraceSspecPlannedRequest:
+    val snapshot = inputs.sources[0]
+    val config = capture_trace_execution_configuration(inputs.options, inputs.selected_paths,
+        inputs.lane_id, inputs.shard_id, 0, 1, inputs.sources).unwrap()
+    val item = TraceSspecCase(test_path: snapshot.path, case_name: "suite > case", leaf_name: "case",
+        kind: "normal", suite_path: ["suite"], context_path: [], start_byte: TraceByteOffsetV1(value: first),
+        end_byte: TraceByteOffsetV1(value: last), line: TraceLineNumberV1(value: 3),
+        column: TraceColumnNumberV1(value: 5))
+    val version = "simple.sspec.literal-ast/v1"
+    val definition = trace_sspec_definition_id(snapshot.source_sha256, version, item)
+    val id = trace_sspec_planned_case_id("subject", config.configuration_id, "expectation", "bin", inputs.lane_id, definition)
+    val planned = TracePlannedCase(case_id: id, test_path: snapshot.path, case_name: item.case_name,
+        test_definition_id: definition, lane_id: inputs.lane_id)
+    val request = TraceRunRequest(subject_id: "subject", configuration_id: config.configuration_id,
+        expectation_id: "expectation", binary_id: "bin", cases: [planned])
+    val records = [TraceSspecPlannedDefinition(case_id: id, test_definition_id: definition,
+        source_sha256: snapshot.source_sha256, extractor_version: version, definition: item)]
+    TraceSspecPlannedRequest(request: request, definitions: records,
+        inventory_digest: trace_sspec_inventory_digest(request, records).unwrap(), evidence_validity: "unverified")
+
+describe "Trace inventory UTF-8 definition spans":
+    it "rejects a start inside a two-byte character":
+        val inputs = _inputs("expect(1).to_equal(1) # é😀")
+        val size = inputs.sources[0].content.byte_len()
+        val metadata = _planned(inputs, size - 6, size)
+        expect(encode_trace_sspec_inputs(metadata, inputs).is_err()).to_equal(true)
+
+    it "rejects an end inside a four-byte character":
+        val inputs = _inputs("expect(1).to_equal(1) # é😀")
+        val size = inputs.sources[0].content.byte_len()
+        val metadata = _planned(inputs, 37, size - 3)
+        expect(encode_trace_sspec_inputs(metadata, inputs).is_err()).to_equal(true)
+
+    it "preserves aligned UTF-8 spans and the exclusive end of the snapshot":
+        val inputs = _inputs("expect(1).to_equal(1) # é😀")
+        val size = inputs.sources[0].content.byte_len()
+        val aligned = _planned(inputs, size - 7, size - 5)
+        val through_eof = _planned(inputs, 37, size)
+        expect(encode_trace_sspec_inputs(aligned, inputs).unwrap()).to_equal(encode_trace_sspec_planned_request(aligned).unwrap())
+        expect(encode_trace_sspec_inputs(through_eof, inputs).unwrap()).to_equal(encode_trace_sspec_planned_request(through_eof).unwrap())

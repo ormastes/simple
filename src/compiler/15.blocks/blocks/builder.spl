@@ -1,0 +1,642 @@
+# Block Builder API - Fluent Builder Pattern
+#
+# Declarative, fluent API for creating custom blocks with features.
+# Progressive disclosure: start simple, add features as needed.
+
+use compiler.blocks.definition.{BlockDefinition, ConstValue, HighlightToken, Completion, HoverInfo, BlockExample}
+use compiler.blocks.value.{BlockValue}
+use compiler.blocks.context.{BlockContext, BlockError}
+use compiler.blocks.modes.{LexerMode, SyntaxFeatures}
+use compiler.blocks.builtin_blocks_math.{math_syntax_features}
+
+# ============================================================================
+# Block Builder
+# ============================================================================
+
+struct BlockBuilder:
+    """Fluent builder for custom blocks.
+
+    Provides a declarative, chainable API for block configuration:
+
+    Example:
+    ```text
+    val sql = BlockBuilder.new("sql").raw_text()
+        .simple_parser(parse_sql).simple_validator(fn(value: BlockValue) -> [text]: validate_sql(value, "generic"))
+        .build()
+    ```
+
+    Features:
+    - Fluent method chaining
+    - Smart defaults
+    - Feature presets (enable_all_math, enable_pipelines)
+    - Simple parser/validator signatures
+    - IDE support (highlight, completions, hover)
+    """
+
+    # Core configuration
+    _kind: text
+    _mode: LexerMode
+    _features: SyntaxFeatures
+
+    # Parser (required)
+    _parser: fn(text, BlockContext) -> Result<BlockValue, BlockError>
+
+    # Optional hooks
+    _validator: Option<fn(BlockValue, BlockContext) -> [BlockError]>
+    _const_eval: Option<fn(BlockValue) -> ConstValue?>
+
+    # IDE support hooks
+    _highlighter: Option<fn(text) -> [HighlightToken]>
+    _completer: Option<fn(text, i64) -> [Completion]>
+    _hover: Option<fn(text, i64) -> HoverInfo?>
+
+    # Documentation
+    _description: text
+    _examples: [BlockExample]
+
+
+# ============================================================================
+# BlockBuilder Methods (was: impl BlockBuilder:)
+# ============================================================================
+
+fn blockbuilder_new(kind: text) -> BlockBuilder:
+        """Create a new builder for a block type.
+
+        Args:
+            kind: Block keyword (e.g., "sql", "json", "tensor")
+
+        Returns:
+            Builder with smart defaults
+        """
+        BlockBuilder(
+            _kind: kind,
+            _mode: LexerMode.Raw,  # Safest default
+            _features: SyntaxFeatures.default(),  # No features by default
+            _parser: \payload, _ctx: Ok(BlockValue.Raw(payload)),
+            _validator: None,
+            _const_eval: None,
+            _highlighter: None,
+            _completer: None,
+            _hover: None,
+            _description: "",
+            _examples: []
+        )
+
+
+fn blockbuilder_lexer_mode(self: BlockBuilder, mode: LexerMode) -> BlockBuilder:
+        """Set the lexer mode explicitly.
+
+        Args:
+            mode: LexerMode (Raw, Math, Normal, or Custom)
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._mode = mode
+        next
+
+
+fn blockbuilder_raw_text(self: BlockBuilder) -> BlockBuilder:
+        """Use raw text mode (no tokenization).
+
+        Shortcut for `.lexer_mode(LexerMode.Raw)`.
+        Best for DSLs, JSON, SQL, shell commands.
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._mode = LexerMode.Raw
+        next
+
+
+fn blockbuilder_math_mode(self: BlockBuilder) -> BlockBuilder:
+        """Use math mode (enable math operators).
+
+        Shortcut for `.lexer_mode(LexerMode.Math)`.
+        Enables: ^, ', implicit multiplication.
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._mode = LexerMode.Math
+        next
+
+
+fn blockbuilder_normal_mode(self: BlockBuilder) -> BlockBuilder:
+        """Use normal Simple tokenization.
+
+        Shortcut for `.lexer_mode(LexerMode.Normal)`.
+        Use for blocks with Simple syntax + custom features.
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._mode = LexerMode.Normal
+        next
+
+
+fn blockbuilder_enable_feature(self: BlockBuilder, name: text) -> BlockBuilder:
+        """Enable a syntax feature by name.
+
+        Available features:
+        - Math: "power_caret", "transpose_quote", "implicit_multiplication", "broadcast_ops", "matrix_mul"
+        - Pipeline: "pipe_forward", "composition"
+        - ML: "auto_backward", "disable_grad"
+
+        Args:
+            name: Feature name
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        match name:
+            # Math features
+            case "power_caret":
+                next._features.power_caret = true
+            case "transpose_quote":
+                next._features.transpose_quote = true
+            case "implicit_multiplication":
+                next._features.implicit_multiplication = true
+            case "broadcast_ops":
+                next._features.broadcast_ops = true
+            case "matrix_mul":
+                next._features.matrix_mul = true
+
+            # ML features
+            case "auto_backward":
+                next._features.auto_backward = true
+            case "disable_grad":
+                next._features.disable_grad = true
+
+            # Pipeline features
+            case "pipe_forward":
+                next._features.pipe_forward = true
+            case "composition":
+                next._features.composition = true
+
+            case _:
+                # Unknown feature - could log warning
+                pass
+
+        next
+
+
+fn blockbuilder_disable_feature(self: BlockBuilder, name: text) -> BlockBuilder:
+        """Disable a syntax feature by name.
+
+        Args:
+            name: Feature name
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        match name:
+            case "power_caret":
+                next._features.power_caret = false
+            case "transpose_quote":
+                next._features.transpose_quote = false
+            case "implicit_multiplication":
+                next._features.implicit_multiplication = false
+            case "broadcast_ops":
+                next._features.broadcast_ops = false
+            case "matrix_mul":
+                next._features.matrix_mul = false
+            case "auto_backward":
+                next._features.auto_backward = false
+            case "disable_grad":
+                next._features.disable_grad = false
+            case "pipe_forward":
+                next._features.pipe_forward = false
+            case "composition":
+                next._features.composition = false
+            case _:
+                pass
+
+        next
+
+
+fn blockbuilder_enable_all_math(self: BlockBuilder) -> BlockBuilder:
+        """Enable all math features at once.
+
+        Enables: power_caret, transpose_quote, implicit_multiplication, broadcast_ops, matrix_mul
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._features = math_syntax_features()
+        next
+
+
+fn blockbuilder_enable_pipelines(self: BlockBuilder) -> BlockBuilder:
+        """Enable all pipeline operators.
+
+        Enables: pipe_forward, composition
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._features.pipe_forward = true
+        next._features.composition = true
+        next
+
+
+fn blockbuilder_enable_deep_learning(self: BlockBuilder) -> BlockBuilder:
+        """Enable deep learning features.
+
+        Enables: auto_backward (for loss blocks)
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._features.auto_backward = true
+        next
+
+
+fn blockbuilder_simple_parser(self: BlockBuilder, parser_fn: fn(text) -> Result<BlockValue, text>) -> BlockBuilder:
+        """Set parser with simple signature.
+
+        Args:
+            fn: Parser function (text -> text)
+
+        Returns:
+            Self for chaining
+
+        Example:
+        ```text
+        BlockBuilder.new("json").simple_parser(\text:
+            parse_json(text)
+        )
+        ```
+        """
+        # Wrap simple parser to match full signature
+        val wrapped = \payload, ctx:
+            match parser_fn(payload):
+                case Ok(value): Ok(value)
+                case Err(message): Err(BlockError.parse(message))
+        var next = self
+        next._parser = wrapped
+        next
+
+
+fn blockbuilder_parser(self: BlockBuilder, parser_fn: fn(text, BlockContext) -> Result<BlockValue, BlockError>) -> BlockBuilder:
+        """Set parser with full signature.
+
+        Args:
+            parser_fn: Parser function with full context
+
+        Returns:
+            Self for chaining
+
+        Example:
+        ```text
+        BlockBuilder.new("sql").parser(\payload, ctx:
+            parse_sql(payload, ctx.file_path)
+        )
+        ```
+        """
+        var next = self
+        next._parser = parser_fn
+        next
+
+
+fn blockbuilder_simple_validator(self: BlockBuilder, validator_fn: fn(BlockValue) -> [text]) -> BlockBuilder:
+        """Set validator with simple signature.
+
+        Args:
+            fn: Validator function (BlockValue -> [text])
+
+        Returns:
+            Self for chaining
+
+        Example:
+        ```text
+        BlockBuilder.new("sql").simple_validator(\value:
+            match value:
+                case Sql(query): validate_sql_syntax(query)
+                case _: ["Expected SQL query"]
+        )
+        ```
+        """
+        # Wrap simple validator to match full signature
+        val wrapped = \value, ctx:
+            var out: [BlockError] = []
+            for msg in validator_fn(value):
+                out = out.push(BlockError.validation(msg))
+            out
+        var next = self
+        next._validator = Some(wrapped)
+        next
+
+
+fn blockbuilder_validator(self: BlockBuilder, validator_fn: fn(BlockValue, BlockContext) -> [BlockError]) -> BlockBuilder:
+        """Set validator with full signature.
+
+        Args:
+            fn: Validator function with full context
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._validator = Some(validator_fn)
+        next
+
+
+fn blockbuilder_const_eval(self: BlockBuilder, eval_fn: fn(BlockValue) -> ConstValue?) -> BlockBuilder:
+        """Set compile-time evaluation function.
+
+        Args:
+            fn: Function to evaluate block at compile time
+
+        Returns:
+            Self for chaining
+
+        Example:
+        ```text
+        BlockBuilder.new("re").const_eval(\value:
+            match value:
+                case Regex(p): Some(ConstValue.String(p.raw))
+                case _: None
+        )
+        ```
+        """
+        var next = self
+        next._const_eval = Some(eval_fn)
+        next
+
+
+fn blockbuilder_highlighter(self: BlockBuilder, highlighter_fn: fn(text) -> [HighlightToken]) -> BlockBuilder:
+        """Set syntax highlighting function.
+
+        Args:
+            fn: Function to produce highlight tokens
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._highlighter = Some(highlighter_fn)
+        next
+
+
+fn blockbuilder_completer(self: BlockBuilder, completer_fn: fn(text, i64) -> [Completion]) -> BlockBuilder:
+        """Set completion function.
+
+        Args:
+            fn: Function to provide completions at cursor
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._completer = Some(completer_fn)
+        next
+
+
+fn blockbuilder_hover_provider(self: BlockBuilder, hover_fn: fn(text, i64) -> HoverInfo?) -> BlockBuilder:
+        """Set hover information provider.
+
+        Args:
+            fn: Function to provide hover info at cursor
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._hover = Some(hover_fn)
+        next
+
+
+fn blockbuilder_doc(self: BlockBuilder, description: text) -> BlockBuilder:
+        """Set block description.
+
+        Args:
+            description: Human-readable description
+
+        Returns:
+            Self for chaining
+        """
+        var next = self
+        next._description = description
+        next
+
+
+fn blockbuilder_example(self: BlockBuilder, code: text, description: text, output: text?) -> BlockBuilder:
+        """Add an example.
+
+        Args:
+            code: Example code
+            description: What it demonstrates
+            output: Expected output (optional)
+
+        Returns:
+            Self for chaining
+        """
+        val ex = BlockExample(
+            code: code,
+            description: description,
+            output: output
+        )
+        var next = self
+        next._examples = next._examples.push(ex)
+        next
+
+
+fn blockbuilder_build(self: BlockBuilder) -> BuiltBlockDef:
+        """Build an immutable BuiltBlockDef from the configured builder."""
+        val desc: text? = if self._description != "": Some(self._description) else: None
+        BuiltBlockDef(
+            _kind: self._kind,
+            _mode: self._mode,
+            _features: self._features,
+            _parser: self._parser,
+            _validator: self._validator,
+            _const_eval: self._const_eval,
+            _highlighter: self._highlighter,
+            _completer: self._completer,
+            _hover: self._hover,
+            _description: desc,
+            _examples: self._examples
+        )
+
+
+impl BlockBuilder:
+    static fn new(kind: text) -> BlockBuilder:
+        blockbuilder_new(kind)
+
+    fn lexer_mode(mode: LexerMode) -> BlockBuilder:
+        blockbuilder_lexer_mode(self, mode)
+
+    fn raw_text() -> BlockBuilder:
+        blockbuilder_raw_text(self)
+
+    fn math_mode() -> BlockBuilder:
+        blockbuilder_math_mode(self)
+
+    fn normal_mode() -> BlockBuilder:
+        blockbuilder_normal_mode(self)
+
+    fn enable_feature(name: text) -> BlockBuilder:
+        blockbuilder_enable_feature(self, name)
+
+    fn disable_feature(name: text) -> BlockBuilder:
+        blockbuilder_disable_feature(self, name)
+
+    fn enable_all_math() -> BlockBuilder:
+        blockbuilder_enable_all_math(self)
+
+    fn enable_pipelines() -> BlockBuilder:
+        blockbuilder_enable_pipelines(self)
+
+    fn enable_deep_learning() -> BlockBuilder:
+        blockbuilder_enable_deep_learning(self)
+
+    fn simple_parser(parser_fn: fn(text) -> Result<BlockValue, text>) -> BlockBuilder:
+        blockbuilder_simple_parser(self, parser_fn)
+
+    fn parser(parser_fn: fn(text, BlockContext) -> Result<BlockValue, BlockError>) -> BlockBuilder:
+        blockbuilder_parser(self, parser_fn)
+
+    fn simple_validator(validator_fn: fn(BlockValue) -> [text]) -> BlockBuilder:
+        blockbuilder_simple_validator(self, validator_fn)
+
+    fn validator(validator_fn: fn(BlockValue, BlockContext) -> [BlockError]) -> BlockBuilder:
+        blockbuilder_validator(self, validator_fn)
+
+    fn const_eval(eval_fn: fn(BlockValue) -> ConstValue?) -> BlockBuilder:
+        blockbuilder_const_eval(self, eval_fn)
+
+    fn highlighter(highlighter_fn: fn(text) -> [HighlightToken]) -> BlockBuilder:
+        blockbuilder_highlighter(self, highlighter_fn)
+
+    fn completer(completer_fn: fn(text, i64) -> [Completion]) -> BlockBuilder:
+        blockbuilder_completer(self, completer_fn)
+
+    fn hover_provider(hover_fn: fn(text, i64) -> HoverInfo?) -> BlockBuilder:
+        blockbuilder_hover_provider(self, hover_fn)
+
+    fn doc(description: text) -> BlockBuilder:
+        blockbuilder_doc(self, description)
+
+    fn example(code: text, description: text, output: text? = None) -> BlockBuilder:
+        blockbuilder_example(self, code, description, output)
+
+    fn build() -> BuiltBlockDef:
+        blockbuilder_build(self)
+
+    fn try_build() -> Result<BuiltBlockDef, text>:
+        if self._kind.trim() == "":
+            return Err("Block kind cannot be empty")
+        Ok(blockbuilder_build(self))
+
+
+# ============================================================================
+# Implementation: Built Block Definition
+# ============================================================================
+
+struct BuiltBlockDef:
+    """BlockDefinition built from BlockBuilder.
+
+    Implements all methods using captured builder state.
+    """
+
+    # Configuration from builder
+    _kind: text
+    _mode: LexerMode
+    _features: SyntaxFeatures
+
+    # Required
+    _parser: fn(text, BlockContext) -> Result<BlockValue, BlockError>
+
+    # Optional
+    _validator: Option<fn(BlockValue, BlockContext) -> [BlockError]>
+    _const_eval: Option<fn(BlockValue) -> ConstValue?>
+    _highlighter: Option<fn(text) -> [HighlightToken]>
+    _completer: Option<fn(text, i64) -> [Completion]>
+    _hover: Option<fn(text, i64) -> HoverInfo?>
+
+    # Documentation
+    _description: text?
+    _examples: [BlockExample]
+
+    # --- Required Methods ---
+
+impl BlockDefinition for BuiltBlockDef:
+    fn kind() -> text:
+        self._kind
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        val parser_fn = self._parser
+        parser_fn(payload, ctx)
+
+    # --- Optional Methods ---
+
+    fn lexer_mode() -> LexerMode:
+        self._mode
+
+    fn syntax_features() -> SyntaxFeatures:
+        self._features
+
+    fn validate(value: BlockValue, ctx: BlockContext) -> [BlockError]:
+        match self._validator:
+            case Some(validator):
+                validator(value, ctx)
+            case None:
+                []
+
+    fn eval_const(value: BlockValue) -> ConstValue?:
+        match self._const_eval:
+            case Some(eval):
+                eval(value)
+            case None:
+                None
+
+    fn highlight(payload: text) -> [HighlightToken]:
+        match self._highlighter:
+            case Some(highlighter):
+                highlighter(payload)
+            case None:
+                []
+
+    fn completions(payload: text, cursor: i64) -> [Completion]:
+        match self._completer:
+            case Some(completer):
+                completer(payload, cursor)
+            case None:
+                []
+
+    fn hover(payload: text, cursor: i64) -> HoverInfo?:
+        match self._hover:
+            case Some(hover_fn):
+                hover_fn(payload, cursor)
+            case None:
+                None
+
+    fn description() -> text:
+        self._description ?? "Custom block: {self._kind}"
+
+    fn examples() -> [BlockExample]:
+        self._examples
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+export BlockBuilder, BuiltBlockDef
+export blockbuilder_new, blockbuilder_build
+export blockbuilder_lexer_mode, blockbuilder_raw_text, blockbuilder_math_mode, blockbuilder_normal_mode
+export blockbuilder_enable_feature, blockbuilder_disable_feature
+export blockbuilder_enable_all_math, blockbuilder_enable_pipelines, blockbuilder_enable_deep_learning
+export blockbuilder_simple_parser, blockbuilder_parser
+export blockbuilder_simple_validator, blockbuilder_validator
+export blockbuilder_const_eval, blockbuilder_highlighter, blockbuilder_completer, blockbuilder_hover_provider
+export blockbuilder_doc, blockbuilder_example

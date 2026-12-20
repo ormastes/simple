@@ -1,0 +1,114 @@
+"""Admit a real Arrow ASC1 snapshot to one nullable SelectionTile Ready ticket."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket, processing_tickets_match
+}
+use std.common.processing.arrow_record_batch.{processing_arrow_selection_tile_presence_ir_v2}
+use std.common.processing.arrow_snapshot_packet.{processing_arrow_decode_snapshot}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.prepared_cpu.{
+    PreparedProcessingCpuPlan, ProcessingCpuOperation, ProcessingCpuOutput, processing_tile_cpu_only_reason
+}
+use std.common.processing.selection_tile_ir.{ProcessingSelectionTilePresenceIrV2, ProcessingSelectionTileOutput}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, PreparedSosixPlan, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.prepared_backend.{PreparedProcessingPlan, ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{
+    PROCESSING_READY_ACCESS_REVOKED_V1, ProcessingReadyOperationsV1, processing_ready_direct_v1
+}
+
+use test.helpers.processing_arrow_masked_presence_fixture.{processing_fixture_masked_arrow_packet}
+
+fn take(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, transferred: u64,
+        origin: ProcessingBackendOrigin) -> ProcessingSelectionTileOutput:
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt):
+            assert(processing_tickets_match(receipt.ticket, ticket))
+            assert(receipt.completion.transferred == transferred)
+        case _: panic("expected a terminal SelectionTile V2 observation")
+    val result = match ready.take_result_with_disposition(ticket):
+        case ProcessingTakeDisposition.Consumed(value): value.unwrap()
+        case _: panic("expected a consumed SelectionTile V2 receipt")
+    assert(result.origin == origin and result.device_readback_bytes.unwrap() == 0u64)
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("CPU SelectionTile V2 reported device evidence")
+    match ready.take_result_with_disposition(ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: panic("a terminal SelectionTile V2 result was consumed twice")
+    match result.output:
+        case ProcessingCpuOutput.SelectionTilePresenceV2(output): output
+        case _: panic("expected the typed SelectionTile V2 output")
+
+fn synchronous(plan: PreparedSosixPlan) -> PreparedProcessingPlan:
+    match plan:
+        case PreparedSosixPlan.Synchronous(value): value
+        case _: panic("expected a CPU-owned synchronous plan")
+
+fn check_hybrid_refusal(operation: ProcessingCpuOperation, template: PreparedProcessingPlan):
+    val reason = "processing-selection-tile-presence-v2-cpu-reference-required"
+    assert(processing_tile_cpu_only_reason(operation) == reason)
+    val profile = ProcessingBackendProfile.CudaHybrid
+    val native = ConfiguredSosixProcessingExecutor.open(
+        SosixCapabilityRef(slot: 3u32, generation: 1u32), profile, 4u32).unwrap()
+    val scope = processing_ready_direct_v1(native).unwrap()
+    assert(scope.operations.prepare(operation).unwrap_err() == reason)
+    val forged = PreparedProcessingPlan(profile: profile, validated: template.validated,
+        device_context: 0, device_generation: 0, device_owner: 0)
+    assert(native.submit(PreparedSosixPlan.Synchronous(forged)).unwrap_err() == reason)
+    assert(scope.revoke() and native.shutdown())
+
+fn main() -> i64:
+    val snapshot = processing_arrow_decode_snapshot(processing_fixture_masked_arrow_packet()).unwrap()
+    var ir = processing_arrow_selection_tile_presence_ir_v2(
+        snapshot, "key", "weight", 0u32, 1u32, [0x4000u16, 0xbc00u16], false).unwrap()
+    assert(ir.keys.values == [1u32, 0u32, 1u32] and ir.keys.present == [true, false, true])
+    val operation = ProcessingCpuOperation.SelectionTilePresenceV2(ir)
+    val session = SosixCapabilityRef(slot: 2u32, generation: 1u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val unrelated = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val malformed = ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+        keys: ProcessingDbJoinU32Column(values: [1u32, 0u32, 1u32], present: [true]),
+        minimum: ir.minimum, maximum: ir.maximum, left: ir.left, right: ir.right, relu: ir.relu))
+    val mismatch = "selection-tile-key-presence-length-mismatch"
+    assert(ready.prepare(malformed).unwrap_err() == mismatch)
+    val template = synchronous(owner.prepare(operation).unwrap())
+    val forged = PreparedProcessingPlan(profile: ProcessingBackendProfile.CpuReference,
+        validated: PreparedProcessingCpuPlan(binding: template.validated.binding, operation: malformed),
+        device_context: 0, device_generation: 0, device_owner: 0)
+    assert(owner.submit(PreparedSosixPlan.Synchronous(forged)).unwrap_err() == mismatch)
+
+    val wrong_binding = ProcessingBinding(session: SosixCapabilityRef(slot: 9u32, generation: 1u32),
+        provider_generation: template.validated.binding.provider_generation)
+    assert(ready.submit_on_binding(operation, wrong_binding).unwrap_err() == "processing-ready-binding-changed")
+    check_hybrid_refusal(operation, template)
+
+    val plan = ready.prepare(operation).unwrap()
+    assert(unrelated.operations.submit(plan).unwrap_err() == "processing-ready-plan-scope-mismatch")
+    ir.keys.values[0] = 2u32
+    ir.keys.present[2] = false
+    ir.left[0] = 0x7e55u16
+    ir.right[0] = 0u16
+    val ticket = ready.submit(plan).unwrap()
+    assert(ticket.operation.generation == 1u32 and ticket.operation.slot == 4u32)
+    assert(ready.submit(plan).unwrap_err() == "processing-sosix-result-outstanding")
+    val result = take(ready, ticket, 32u64, ProcessingBackendOrigin.Host)
+    assert(result.row_ids == [0, 2] and result.cols == 2)
+    assert(result.values == [4.0f32, -2.0f32, 6.0f32, -3.0f32])
+
+    val empty = ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+        keys: ProcessingDbJoinU32Column(values: [], present: []), minimum: 0u32, maximum: 1u32,
+        left: [], right: [0x3c00u16], relu: false))
+    val next = ready.submit(ready.prepare(empty).unwrap()).unwrap()
+    assert(next.operation.generation == 2u32 and ready.observe(ticket).is_err())
+    val nothing = take(ready, next, 0u64, ProcessingBackendOrigin.NoWork)
+    assert(nothing.row_ids == [] and nothing.cols == 1 and nothing.values == [])
+    assert(unrelated.revoke() and control.revoke())
+    assert(ready.submit(plan).unwrap_err() == PROCESSING_READY_ACCESS_REVOKED_V1)
+    assert(owner.shutdown())
+    print("PASS Arrow nullable SelectionTile V2 has one scoped CPU ticket and stable original rows")
+    0

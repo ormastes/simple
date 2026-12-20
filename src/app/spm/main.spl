@@ -1,0 +1,229 @@
+# spm — Simple Package Manager (npm-like)
+# Full-featured package manager for Simple language projects.
+#
+# Usage:
+#   simple spm init                  — Create package.sdn
+#   simple spm create <name>         — Create a new profile-tailored project
+#   simple spm new <name>            — Alias for create
+#   simple spm install [pkg]         — Install dependencies
+#   simple spm uninstall <pkg>       — Remove package
+#   simple spm update <alias>        — Transactionally update a branch-tracking Git dependency
+#   simple spm publish               — Publish to registry
+#   simple spm run <script>          — Run project script
+#   simple spm test                  — Run test script
+#   simple spm pack                  — Create .spk tarball
+#   simple spm link                  — Symlink local package
+#   simple spm list                  — Show dependency tree
+#   simple spm outdated              — Check for updates
+#   simple spm search <query>        — Search registry
+#   simple spm info <pkg>            — Package info
+#   simple spm login                 — Registry auth
+#   simple spm version [bump]        — Bump version
+
+use std.io_runtime.{get_args}
+use std.nogc_sync_mut.sffi.system.{args_get}
+
+use app.pkg.cli_args_util.{extract_spm_cli_args}
+use app.pkg.tools_gh_cli.{run_pkg_tools_command, run_pkg_install_tools_command}
+use app.spm.config.{SpmConfig, default_config}
+use app.spm.cmd_init.{cmd_init, cmd_init_run, cmd_create_run}
+use app.spm.cmd_install.{cmd_install}
+use app.spm.cmd_uninstall.{cmd_uninstall}
+use app.spm.cmd_run.{cmd_run}
+use app.spm.cmd_publish.{cmd_publish}
+use app.spm.cmd_list.{cmd_list}
+use app.spm.cmd_search.{cmd_search}
+use app.spm.cmd_pack.{cmd_pack}
+use app.spm.cmd_version.{cmd_version}
+use app.spm.cmd_auth.{cmd_auth}
+use app.spm.cmd_link.{cmd_link}
+use app.spm.cmd_update.{cmd_update}
+use app.spm.cmd_adopt.{adopt_run, doctor_run}
+use app.spm.prerelease_policy_store.{run_spm_prerelease_command_v1}
+use std.cli.log_modes.{parse_log_options, log_options_help, render_progress, log_option_argument_width}
+use std.log.{error}
+
+fn main() -> i64:
+    val raw_args = _get_args()
+    val log_opts = parse_log_options(raw_args)
+    if not log_opts.valid:
+        error("spm", log_opts.error)
+        return 1
+
+    val args = _clean_args(raw_args)
+    if args.len() == 0:
+        if log_opts.log_mode == "json":
+            print "{\"command\":\"spm\",\"status\":\"usage\"}"
+            return 0
+        val progress = render_progress(log_opts.progress, 0, 1, "usage")
+        if progress != "":
+            print progress
+        _print_help()
+        return 0
+
+    val config = default_config()
+    val command = args[0]
+    var cmd_args: [text] = []
+    var i = 1
+    while i < args.len():
+        cmd_args.push(args[i])
+        i = i + 1
+
+    match command:
+        "init": return cmd_init_run(config, cmd_args)
+        "adopt": return adopt_run(cmd_args)
+        "doctor": return doctor_run(cmd_args)
+        "create": return cmd_create_run(config, cmd_args)
+        "new": return cmd_create_run(config, cmd_args)
+        "install": return cmd_install(config, cmd_args, log_opts.log_mode == "json")
+        "i": return cmd_install(config, cmd_args, log_opts.log_mode == "json")
+        "add": return cmd_install(config, cmd_args, log_opts.log_mode == "json")
+        "uninstall":
+            cmd_uninstall(config, cmd_args)
+            0
+        "remove":
+            cmd_uninstall(config, cmd_args)
+            0
+        "rm":
+            cmd_uninstall(config, cmd_args)
+            0
+        "update": return cmd_update(cmd_args, log_opts.log_mode == "json")
+        "up": return cmd_update(cmd_args, log_opts.log_mode == "json")
+        "publish": return cmd_publish(cmd_args, log_opts.log_mode == "json")
+        "run": return cmd_run(config, cmd_args)
+        "test": return cmd_run(config, ["test"])
+        "start": return cmd_run(config, ["start"])
+        "pack": return cmd_pack(cmd_args, log_opts.log_mode == "json")
+        "link":
+            cmd_link(config, cmd_args)
+            0
+        "list": return cmd_list(config, cmd_args, log_opts.log_mode == "json")
+        "ls": return cmd_list(config, cmd_args, log_opts.log_mode == "json")
+        "outdated": return cmd_list(config, ["--outdated"] + cmd_args, log_opts.log_mode == "json")
+        "search":
+            cmd_search(config, cmd_args)
+            0
+        "info":
+            cmd_search(config, ["--info"] + cmd_args)
+            0
+        "login":
+            cmd_auth(config, ["login"])
+            0
+        "logout":
+            cmd_auth(config, ["logout"])
+            0
+        "whoami":
+            cmd_auth(config, ["whoami"])
+            0
+        "version":
+            cmd_version(config, cmd_args)
+            0
+        "tools": return run_pkg_tools_command(cmd_args, log_opts.log_mode == "json")
+        "install-tools": return run_pkg_install_tools_command(cmd_args, log_opts.log_mode == "json")
+        "simple": return run_pkg_tools_command(_inject_bundle(cmd_args, "simple"), log_opts.log_mode == "json")
+        "compiler": return run_pkg_tools_command(_inject_bundle(cmd_args, "simple"), log_opts.log_mode == "json")
+        "libs": return run_pkg_tools_command(_inject_bundle(cmd_args, "libs"), log_opts.log_mode == "json")
+        "lib": return run_pkg_tools_command(_inject_bundle(cmd_args, "libs"), log_opts.log_mode == "json")
+        "stdlib": return run_pkg_tools_command(_inject_bundle(cmd_args, "libs"), log_opts.log_mode == "json")
+        "plugin": return run_pkg_tools_command(_inject_bundle(cmd_args, "backends"), log_opts.log_mode == "json")
+        "plugins": return run_pkg_tools_command(_inject_bundle(cmd_args, "backends"), log_opts.log_mode == "json")
+        "prerelease": return run_spm_prerelease_command_v1(cmd_args, log_opts.log_mode)
+        "channel": return run_spm_prerelease_command_v1(cmd_args, log_opts.log_mode)
+        "config":
+            if cmd_args.len() > 0 and (cmd_args[0] == "prerelease" or cmd_args[0] == "channel" or cmd_args[0] == "beta"):
+                val sub = _tail_text_args(cmd_args)
+                return run_spm_prerelease_command_v1(sub, log_opts.log_mode)
+            error("spm", "Unknown config target (try 'spm config prerelease status')")
+            1
+        "--version":
+            print "spm v0.9.5"
+            0
+        "-v":
+            print "spm v0.9.5"
+            0
+        "--help":
+            _print_help()
+            0
+        "-h":
+            _print_help()
+            0
+        _:
+            print "spm: unknown command '{command}'"
+            print "Run 'spm --help' for usage."
+            1
+
+fn _print_help():
+    print "spm — Simple Package Manager"
+    print ""
+    print "Usage: simple spm <command> [args]"
+    print ""
+    print "Commands:"
+    print "  init [--profile <kind>] [--dir <path>] [-y]  Create package.sdn and project scaffold"
+    print "  adopt --dir <path> [--apply]  Preview/add missing SPipe infra (never overwrites)"
+    print "  doctor [--dir <path>]         Report compiler, manifest, SPipe revision, test command"
+    print "  create <name> [--profile <kind>]             Create a new project directory"
+    print "  new <name> [--profile <kind>]                Alias for create"
+    print "  install [@scope/pkg|simple|tools|libs|TOOL...]  Install deps, compiler, tools, libs, or plugins"
+    print "  simple <list|install|status> [--profile=bootstrap|sdk]  Manage Simple compiler (bootstrap) or manifest-driven transactional SDK"
+    print "  tools <list|install|status>   Manage Simple tools/MCP/plugin releases from GitHub"
+    print "  libs <list|install|status>    Download and install Simple stdlib & static libs from GitHub"
+    print "  install-tools [TOOL...]       Download and install Simple tools/MCP/plugins from GitHub"
+    print "  plugin <list|install|status>  Manage Simple compiler backend plugins from GitHub"
+    print "  uninstall <pkg>       Remove package"
+    print "  update <alias>        Update a branch-tracking Git dependency (--dev, --recover)"
+    print "  publish --dry-run    Validate an existing archive and sidecar"
+    print "  run <script>          Run project script"
+    print "  test                  Run test script"
+    print "  pack --plan=FILE      Pack a declared .spk payload"
+    print "  link                  Symlink local package"
+    print "  list [--apps|--tools] [--rc|--beta|--prerelease]  Show deps or GitHub app/tool releases"
+    print "  outdated              Check for updates"
+    print "  search <query> [--beta|--rc|--prerelease]  Search registry (beta/rc excluded by default)"
+    print "  config prerelease <status|set|reset|menu>   Manage beta/rc search & download policy"
+    print "  info <pkg>            Package info"
+    print "  login / logout        Registry authentication"
+    print "  version [bump]        Bump version"
+    print ""
+    print "Aliases: i=install, rm=uninstall, up=update, ls=list"
+    print ""
+    print "Shared log options:"
+    for line in log_options_help():
+        print "  {line}"
+
+fn _tail_text_args(xs: [text]) -> [text]:
+    var out: [text] = []
+    var idx = 1
+    while idx < xs.len():
+        out.push(xs[idx])
+        idx = idx + 1
+    out
+
+fn _inject_bundle(cmd_args: [text], bundle: text) -> [text]:
+    if cmd_args.len() == 0:
+        return []
+    val first = cmd_args[0]
+    if first == "help" or first == "-h" or first == "--help":
+        return cmd_args
+    if first.starts_with("-"):
+        return ["install", "--bundle={bundle}"] + cmd_args
+    val rest = _tail_text_args(cmd_args)
+    [first, "--bundle={bundle}"] + rest
+
+fn _clean_args(args: [text]) -> [text]:
+    var cleaned: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        val width = log_option_argument_width(arg)
+        if width == 0:
+            cleaned.push(arg)
+            i = i + 1
+        else:
+            i = i + width
+    cleaned
+
+fn _get_args() -> [text]:
+    var all_args = args_get()
+    if all_args.len() == 0:
+        all_args = get_args()
+    extract_spm_cli_args(all_args)

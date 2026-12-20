@@ -1,0 +1,141 @@
+"""
+# Plan 8 Verification Inventory Specification
+
+**Feature IDs:** #PLAN8-W0
+**Category:** Tooling
+**Status:** Active
+**Requirements:** doc/03_plan/release/1.0.0/plan8_compiler_interpreter_verification_completion_2026-12-14.md
+**Plan:** doc/03_plan/release/1.0.0/plan8_compiler_interpreter_verification_carbon_review_replan_2026-12-14.md
+**Design:** doc/05_design/compiler/compiler_interpreter_verification_completion_carbon_2026-12-14.md
+**Research:** N/A
+
+## Overview
+Verifies that the Plan 8 M0 inventory SDN (`plan8_verification_inventory_2026-12-14.sdn`)
+is well-formed, free of duplicate contract/Lean/TLA IDs, references real in-tree source
+owners, Lean verification directories, and existing specs, and distinguishes P3/P1/P4
+producer capabilities truthfully.
+
+## Examples
+```simple
+val content = file_read("doc/03_plan/release/1.0.0/plan8_verification_inventory_2026-12-14.sdn")
+val producers = _parse_table_rows(content, "producers")
+expect(producers[0][5]).to_equal("P3-llvm-aot")
+```
+"""
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+
+fn _strip_quotes(raw: text) -> text:
+    val t = raw.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.substring(1, t.len() - 1)
+    t
+
+fn _split_csv_row(line: text) -> [text]:
+    var cells: [text] = []
+    var current = ""
+    var in_quotes = false
+    var i = 0
+    while i < line.len():
+        val ch = line.substring(i, i + 1)
+        if ch == "\"":
+            in_quotes = not in_quotes
+            current = current + ch
+        elif ch == "," and not in_quotes:
+            cells.push(_strip_quotes(current))
+            current = ""
+        else:
+            current = current + ch
+        i = i + 1
+    cells.push(_strip_quotes(current))
+    cells
+
+fn _parse_table_rows(sdn_text: text, table_name: text) -> [[text]]:
+    var rows: [[text]] = []
+    var in_table = false
+    for raw_line in sdn_text.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            if in_table and line == "":
+                in_table = false
+            continue
+        if line.starts_with(table_name + " |"):
+            in_table = true
+            continue
+        if in_table:
+            if not raw_line.starts_with("    "):
+                in_table = false
+                continue
+            rows.push(_split_csv_row(line))
+    rows
+
+describe "Plan 8 M0 Verification Inventory":
+    """## M0 Inventory & No-Duplication Audit"""
+
+    it "parses producers, contract families, Lean packages, TLA models, and priority defects without duplicates":
+        step("Load plan8_verification_inventory_2026-12-14.sdn")
+        val path = "doc/03_plan/release/1.0.0/plan8_verification_inventory_2026-12-14.sdn"
+        expect(file_exists(path)).to_equal(true)
+        val content = file_read(path)
+        expect(content).to_contain("schema: \"simple.plan8.inventory/v1\"")
+
+        step("Verify producer truthfulness labels and distinctness")
+        val producers = _parse_table_rows(content, "producers")
+        expect(producers.len()).to_equal(3)
+        expect(producers[0][5]).to_equal("P3-llvm-aot")
+        expect(producers[1][5]).to_equal("P1-seed-interpreter")
+        expect(producers[2][5]).to_equal("P4-artifact-pending")
+
+        step("Verify contract families have unique keys and existing owners")
+        val contracts = _parse_table_rows(content, "contract_matrix")
+        expect(contracts.len()).to_equal(11)
+        var seen_families: [text] = []
+        for row in contracts:
+            val fam = row[0]
+            expect(seen_families.contains(fam)).to_equal(false)
+            seen_families.push(fam)
+            val owner_path = row[2]
+            expect(file_exists(owner_path)).to_equal(true)
+            val existing_spec = row[4]
+            expect(file_exists(existing_spec)).to_equal(true)
+
+        step("Verify all Lean packages map to existing directories under src/verification/")
+        val lean_rows = _parse_table_rows(content, "lean_mapping")
+        expect(lean_rows.len()).to_equal(11)
+        var seen_lean: [text] = []
+        for row in lean_rows:
+            expect(seen_lean.contains(row[0])).to_equal(false)
+            seen_lean.push(row[0])
+            expect(file_exists(row[2])).to_equal(true)
+
+        step("Verify all 12 TLA models have unique IDs and existing baseline files where already present")
+        val tla_rows = _parse_table_rows(content, "tla_mapping")
+        expect(tla_rows.len()).to_equal(12)
+        var seen_tla: [text] = []
+        for row in tla_rows:
+            expect(seen_tla.contains(row[0])).to_equal(false)
+            seen_tla.push(row[0])
+            expect(seen_tla.contains(row[1])).to_equal(false)
+            seen_tla.push(row[1])
+        expect(file_exists("spec/tla/ProviderLoader.tla")).to_equal(true)
+        expect(file_exists("spec/tla/BuildRunnerProd.tla")).to_equal(true)
+
+        step("Verify priority defect records point to real tracking artifacts")
+        val defects = _parse_table_rows(content, "priority_defects")
+        expect(defects.len()).to_equal(10)
+        for row in defects:
+            expect(file_exists(row[3])).to_equal(true)
+
+    it "fails closed when detecting duplicate contract IDs in a synthetic negative sample":
+        step("Verify duplicate detector catches duplicate keys")
+        val sample = "contract_matrix |family, id|\n    \"FE\", \"1\"\n    \"FE\", \"2\"\n"
+        val rows = _parse_table_rows(sample, "contract_matrix")
+        var seen: [text] = []
+        var dup_found = false
+        for row in rows:
+            if seen.contains(row[0]):
+                dup_found = true
+            seen.push(row[0])
+        expect(dup_found).to_equal(true)

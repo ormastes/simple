@@ -1,0 +1,228 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+# @req REQ-SSPEC-LIB
+"""
+# `harden` Capability-Matrix Row vs Observed Quarantine Behaviour
+
+## Overview
+
+`mem_infra_matrix()` in `src/lib/common/mem_infra/config.spl` advertises, per
+backend, whether `--mem-infra=harden` gives you write-after-free detection. A
+capability matrix is a safety claim: someone reads `harden: true`, enables it,
+runs a clean check, and concludes their heap is not being corrupted.
+
+Until 2026-08-02 that row read `interpreter: true, cranelift: true, llvm: true`
+and it had never been verified on any backend. One of the three was false. This
+spec is the sibling of `guard_backend_parity_spec.spl`, which corrected the same
+class of unverified claim on the `guard` row.
+
+## What is actually measured
+
+`harden` is a quarantine allocator: `rt_free` poisons the user bytes with 0xDE
+and parks the block in a ring instead of releasing it; a check call reports how
+many parked blocks are no longer all-poison.
+
+The probe makes that count **differential** — three blocks are freed, then
+tampered one at a time:
+
+| observed sequence | meaning |
+|-------------------|---------|
+| `t0=0 t1=1 t2=2 t3=3` | the count tracks OUR writes exactly — harden is real |
+| `t0=0 t1=0 t2=0 t3=0` | nothing was quarantined — harden is inert |
+
+This distinction matters more than it looks. A check that returns a flat 0 is
+indistinguishable from a check whose symbol failed to resolve, and under
+cranelift an unresolved extern silently returns 0 rather than erroring. A flat
+`3,3,3,3` would mean the ring is populated but never poisoned. Only the
+monotonic 0,1,2,3 is positive evidence of working detection.
+
+## Per-backend result (measured 2026-08-02, Rust seed)
+
+- **interpreter — true.** `rt_mem_harden_check()` reports 1 after a
+  write-after-free and 0 before it; the freed bytes read back as
+  0xDEDEDEDEDEDEDEDE.
+- **in-process JIT lane — true.** The tamper count tracks exactly (0,1,2,3).
+
+  CORRECTED 2026-08-09. An earlier version of this note claimed "the seed
+  process links the C quarantine from `src/runtime/runtime_memory.c`". It does
+  not. `bin/simple run` under `SIMPLE_EXECUTION_MODE=jit` resolves externs
+  through the `rt_interp_call` trampoline into the same Rust dispatch table the
+  interpreter uses, so the quarantine exercised here is `memory.rs`, not the C
+  one. Until 2026-08-09 the `_native` spelling was simply **not registered** in
+  that table: every call logged "unknown extern function" and yielded 0, so
+  this arm read `t0=0 t1=0 t2=0 t3=0` — bit-identical to the knob-off sabotage
+  control below, which was therefore vacuous exactly when it mattered. Fixed by
+  registering `rt_mem_harden_check_native` alongside `rt_mem_harden_check` in
+  `interpreter_extern/mod.rs`; this also resolves
+  `doc/08_tracking/bug/mem_infra_harden_check_symbol_divergence_2026-08-02.md`
+  for both lanes that consult that table.
+
+  This arm is NOT evidence about a natively-linked cranelift artifact — that
+  needs a full `native-build` and has no automated coverage. See
+  `doc/08_tracking/bug/mem_infra_parity_specs_cranelift_arm_demotes_to_interpreter_2026-08-09.md`.
+- **llvm — FALSE, corrected.** `native-build` links the `simple-core` runtime
+  lane, whose `rt_alloc` comes from `runtime_native.c`: plain `malloc`, no
+  quarantine, no poison, not even a `getenv` gate. `runtime_memory.o` is not in
+  that lane, so a probe calling the check does not link at all
+  (`ld.lld: error: undefined symbol: rt_mem_harden_check_native`) and
+  `SIMPLE_MEM_HARDEN=1` is inert in a finished native artifact.
+
+The two `rt_alloc` definitions are NOT resolved by `-z muldefs`
+first-definition-wins: each runtime archive contains exactly one of them, so no
+duplicate-symbol choice is ever made. It is lane selection, not symbol
+shadowing.
+
+## Sabotage control
+
+Every backend arm is run twice: once with `SIMPLE_MEM_HARDEN=1` and once with
+the knob unset. The knob-off run must report a flat zero everywhere. That is
+what makes the detection meaningful — it shows the counts are caused by harden
+being switched on, not by the fixture reporting numbers regardless.
+
+## Backend coverage
+
+`interpreter` and the in-process JIT lane (matrix column `cranelift`) are exercised here directly. `llvm` needs a full
+`native-build` (minutes, not seconds) so it is asserted statically here and was
+measured by hand; the transcript is in the bug doc above. Its row is still
+checked so the matrix cannot drift back.
+
+## Related Specifications
+
+- test/01_unit/lib/mem_infra/guard_backend_parity_spec.spl — the sibling row
+- test/01_unit/lib/mem_infra/config_spec.spl — matrix/resolution unit contract
+- doc/05_design/runtime/memory_analysis/m2_guard_and_harden_design.md
+"""
+
+# @tag: unit, runtime, memory, mem-harden, m2
+
+use std.spec.step
+
+use std.spec.*
+use std.common.mem_infra.config.{mem_infra_row_supported, mem_infra_auto_rows, resolve_mem_infra}
+use std.common.mem_infra.parity.{
+    MemInfraBackendLane, MemInfraGateMode, MemInfraExitOutcome,
+    MemInfraProbeEvaluation, mem_infra_status_label,
+    mem_infra_evaluate_harden_poison_probe, mem_infra_evaluate_harden_tamper_probe
+}
+use std.io_runtime.{env_get, env_set, env_remove_process}
+use std.spec.engine_probe.{run_under_engine}
+
+val TAMPER_FIXTURE = "test/fixture/mem_infra/harden_tamper_probe.spl"
+val POISON_FIXTURE = "test/fixture/mem_infra/harden_poison_workload.spl"
+
+fn _restore_env(key: text, prev: text?):
+    match prev:
+        case Some(value):
+            val _ = env_set(key, value)
+        case None:
+            val _ = env_remove_process(key)
+
+fn eval_harden_fixture(engine: text, fixture: text, harden_on: bool, is_tamper: bool) -> MemInfraProbeEvaluation:
+    val prev_harden = env_get("SIMPLE_MEM_HARDEN")
+    val prev_strict = env_get("SIMPLE_JIT_STRICT")
+    if harden_on:
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+    else:
+        val _ = env_remove_process("SIMPLE_MEM_HARDEN")
+    if engine == "jit":
+        val _ = env_set("SIMPLE_JIT_STRICT", "1")
+    val (out, err, code) = run_under_engine(fixture, engine)
+    _restore_env("SIMPLE_JIT_STRICT", prev_strict)
+    _restore_env("SIMPLE_MEM_HARDEN", prev_harden)
+    val lane = if engine == "jit": MemInfraBackendLane.Jit else: MemInfraBackendLane.Interpreter
+    val gate = if harden_on: MemInfraGateMode.On else: MemInfraGateMode.Off
+    val exit_outcome = if code == 0: MemInfraExitOutcome.Zero else: MemInfraExitOutcome.NonZero
+    val combined = out + "\n" + err
+    if is_tamper:
+        return mem_infra_evaluate_harden_tamper_probe(lane, gate, combined, exit_outcome)
+    mem_infra_evaluate_harden_poison_probe(lane, gate, combined, exit_outcome)
+
+describe "harden capability-matrix row matches observed quarantine behaviour":
+    # @manual scenario evidence
+
+    it "detects write-after-free on the interpreter, which claims harden: true":
+        # @req REQ-SSPEC-LIB
+        step("detects write-after-free on the interpreter, which claims harden: true")
+        step("Confirm the matrix claims harden support on the interpreter")
+        assert_equal(mem_infra_row_supported("harden", "interpreter"), true)
+
+        step("With SIMPLE_MEM_HARDEN=1 the tampered block is reported")
+        val harden_on = eval_harden_fixture("interpreter", POISON_FIXTURE, true, false)
+        assert_equal(mem_infra_status_label(harden_on.status), "passed")
+
+        step("Sabotage control: with the knob unset nothing is quarantined")
+        val harden_off = eval_harden_fixture("interpreter", POISON_FIXTURE, false, false)
+        assert_equal(mem_infra_status_label(harden_off.status), "passed")
+
+    it "detects write-after-free on the in-process JIT lane, which claims harden: true":
+        # @req REQ-SSPEC-LIB
+        step("detects write-after-free on the in-process JIT lane, which claims harden: true")
+        step("Confirm the matrix claims harden support for the cranelift column (exercised via the in-process JIT lane)")
+        assert_equal(mem_infra_row_supported("harden", "cranelift"), true)
+
+        step("With SIMPLE_MEM_HARDEN=1 the tamper count tracks our writes exactly without interpreter demotion")
+        val harden_on = eval_harden_fixture("jit", TAMPER_FIXTURE, true, true)
+        assert_equal(mem_infra_status_label(harden_on.status), "passed")
+
+        step("Sabotage control: with the knob unset every count stays zero without interpreter demotion")
+        val harden_off = eval_harden_fixture("jit", TAMPER_FIXTURE, false, true)
+        assert_equal(mem_infra_status_label(harden_off.status), "passed")
+
+    it "rejects silent interpreter demotion even when tamper tokens appear in output":
+        # @req REQ-SSPEC-LIB
+        step("JIT child demoting via [jit-fallback] or [engine-demotion] must fail parity instead of counting as cranelift/JIT")
+        val demoted_fb = mem_infra_evaluate_harden_tamper_probe(
+            MemInfraBackendLane.Jit,
+            MemInfraGateMode.On,
+            "[jit-fallback] lowered via interpreter\nharden_tamper_probe: t0=0 t1=1 t2=2 t3=3\n",
+            MemInfraExitOutcome.Zero
+        )
+        assert_equal(mem_infra_status_label(demoted_fb.status), "demoted-to-interpreter")
+
+        val demoted_eng = mem_infra_evaluate_harden_tamper_probe(
+            MemInfraBackendLane.Jit,
+            MemInfraGateMode.On,
+            "[engine-demotion] reason=hybrid-interp-splice\nharden_tamper_probe: t0=0 t1=1 t2=2 t3=3\n",
+            MemInfraExitOutcome.Zero
+        )
+        assert_equal(mem_infra_status_label(demoted_eng.status), "demoted-to-interpreter")
+
+    it "claims harden: false on llvm, whose core runtime lane has no quarantine":
+        # @req REQ-SSPEC-LIB
+        step("claims harden: false on llvm, whose core runtime lane has no quarantine")
+        step("The matrix must NOT claim harden support on llvm")
+        assert_equal(mem_infra_row_supported("harden", "llvm"), false)
+
+    it "never expands auto into harden on a backend that cannot honour it":
+        # @req REQ-SSPEC-LIB
+        step("never expands auto into harden on a backend that cannot honour it")
+        step("auto must omit harden on llvm rather than silently claim it")
+        assert_equal(_contains(mem_infra_auto_rows("llvm"), "harden"), false)
+
+    it "never degrades another row into harden on llvm, where harden is inert":
+        # @req REQ-SSPEC-LIB
+        step("never degrades another row into harden on llvm, where harden is inert")
+        step("strict on cranelift may degrade to harden - it is real there")
+        val cl = resolve_mem_infra(["strict"], "cranelift", false)
+        assert_equal(_contains(cl.enabled, "harden"), true)
+        assert_equal(cl.errors.len(), 0)
+
+        step("strict on llvm must error instead of enabling an inert harden")
+        val llvm = resolve_mem_infra(["strict"], "llvm", false)
+        assert_equal(_contains(llvm.enabled, "harden"), false)
+        assert_equal(llvm.errors.len(), 1)
+
+        step("asan on llvm is natively supported, so it never reaches a fallback")
+        val asan = resolve_mem_infra(["asan"], "llvm", false)
+        assert_equal(_contains(asan.enabled, "asan"), true)
+        assert_equal(asan.errors.len(), 0)
+
+fn _contains(items: [text], value: text) -> bool:
+    for item in items:
+        if item == value:
+            return true
+    false

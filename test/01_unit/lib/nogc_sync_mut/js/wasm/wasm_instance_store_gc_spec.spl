@@ -1,0 +1,217 @@
+# WASM per-instance WasmEngineStore + captured import isolation and GC cleanup (TODO 722).
+#
+# Verifies:
+# 1. Two WebAssembly.Instance objects instantiated from the same WebAssembly.Module
+#    maintain independent host function imports, mutable WebAssembly.Global cells,
+#    linear memory buffers, and internal mutable globals without clobbering each other.
+# 2. Unreachable WebAssembly.Instance objects (whose Module may still be alive) are
+#    reclaimed by JsInterpreter.collect_garbage(), sweeping both WasmEngineStore
+#    slots/rejections and wasm_export_* dispatch registries while retaining still-live
+#    instances, exports objects, and detached export closures.
+
+use std.spec.*
+
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.js.types.js_types.{JsValue}
+use std.js.engine.runtime.{
+    NATIVE_WEBASSEMBLY_VALIDATE, NATIVE_WEBASSEMBLY_INSTANTIATE,
+    NATIVE_WEBASSEMBLY_COMPILE, NATIVE_WEBASSEMBLY_MODULE_CONSTRUCTOR,
+    NATIVE_WEBASSEMBLY_INSTANCE_CONSTRUCTOR, NATIVE_WEBASSEMBLY_MEMORY_CONSTRUCTOR,
+    NATIVE_WEBASSEMBLY_TABLE_CONSTRUCTOR, NATIVE_WEBASSEMBLY_GLOBAL_CONSTRUCTOR
+}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.interpreter_native.*
+use std.nogc_sync_mut.js.engine.interpreter_object.*
+
+fn _new_wasm_interp(tag: text) -> JsInterpreter:
+    var interp = JsInterpreter.new(JsLogger.new(tag, LogLevel.Error))
+    interp.setup_globals()
+    val wasm_id = interp.create_object()
+    interp._define_method_on(wasm_id, "validate", NATIVE_WEBASSEMBLY_VALIDATE)
+    interp._define_method_on(wasm_id, "instantiate", NATIVE_WEBASSEMBLY_INSTANTIATE)
+    interp._define_method_on(wasm_id, "compile", NATIVE_WEBASSEMBLY_COMPILE)
+    interp._define_method_on(wasm_id, "Module", NATIVE_WEBASSEMBLY_MODULE_CONSTRUCTOR)
+    interp._define_method_on(wasm_id, "Instance", NATIVE_WEBASSEMBLY_INSTANCE_CONSTRUCTOR)
+    interp._define_method_on(wasm_id, "Memory", NATIVE_WEBASSEMBLY_MEMORY_CONSTRUCTOR)
+    interp._define_method_on(wasm_id, "Table", NATIVE_WEBASSEMBLY_TABLE_CONSTRUCTOR)
+    interp._define_method_on(wasm_id, "Global", NATIVE_WEBASSEMBLY_GLOBAL_CONSTRUCTOR)
+    interp.define_global_value("WebAssembly", JsValue.Object(id: wasm_id))
+    interp
+
+fn _exec_in(interp: JsInterpreter, source: text) -> text:
+    val logger = JsLogger.new("wasm-instance-store-gc", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            match interp.execute(statements):
+                Ok(_):
+                    match interp.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "WASM per-instance store and GC reclamation (TODO 722)":
+    it "isolates host imports and mutable globals across instances of one module":
+        var interp = _new_wasm_interp("wasm-inst-iso-imports")
+        val script = """
+var m = new WebAssembly.Module(new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 5, 1, 96, 0, 1, 127,
+    2, 19, 2, 3, 101, 110, 118, 2, 102, 110, 0, 0, 3, 101, 110, 118, 1, 103, 3, 127, 1,
+    3, 2, 1, 0,
+    7, 7, 1, 3, 114, 117, 110, 0, 1,
+    10, 16, 1, 14, 0, 35, 0, 65, 1, 106, 36, 0, 35, 0, 16, 0, 106, 11
+]));
+var g1 = new WebAssembly.Global({ value: 'i32', mutable: true }, 1);
+var g2 = new WebAssembly.Global({ value: 'i32', mutable: true }, 10);
+var i1 = new WebAssembly.Instance(m, { env: { fn: function() { return 100; }, g: g1 } });
+var i2 = new WebAssembly.Instance(m, { env: { fn: function() { return 200; }, g: g2 } });
+var a = i1.exports.run();
+var b = i2.exports.run();
+var c = i1.exports.run();
+var r = a + ':' + b + ':' + c + ':' + g1.value + ':' + g2.value;
+"""
+        expect(_exec_in(interp, script)).to_equal("102:211:103:3:11")
+        expect(interp.wasm_engine.instance_ids.len()).to_equal(2)
+
+    it "isolates linear memory and internal mutable globals across sibling instances":
+        var interp = _new_wasm_interp("wasm-inst-iso-mem")
+        val script = """
+var m = new WebAssembly.Module(new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 6, 1, 96, 1, 127, 1, 127,
+    3, 2, 1, 0,
+    5, 3, 1, 0, 1,
+    6, 6, 1, 127, 1, 65, 0, 11,
+    7, 17, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0, 4, 98, 117, 109, 112, 0, 0,
+    10, 26, 1, 24, 0, 65, 0, 32, 0, 54, 2, 0, 35, 0, 65, 1, 106, 36, 0, 65, 0, 40, 2, 0, 35, 0, 106, 11
+]));
+var i1 = new WebAssembly.Instance(m);
+var i2 = new WebAssembly.Instance(m);
+var x1 = i1.exports.bump(40);
+var x2 = i2.exports.bump(100);
+var x3 = i1.exports.bump(40);
+var b1 = new Uint8Array(i1.exports.memory.buffer);
+var b2 = new Uint8Array(i2.exports.memory.buffer);
+var expKeys = Object.keys(i1.exports).join(',');
+var r = x1 + ':' + x2 + ':' + x3 + ':' + b1[0] + ':' + b2[0] + ':' + m.runtimeGlobalValue0 + ':' + expKeys;
+"""
+        expect(_exec_in(interp, script)).to_equal("41:101:42:40:100:2:memory,bump")
+        expect(interp.wasm_engine.instance_ids.len()).to_equal(2)
+
+    it "reclaims unreachable WASM instances on GC while retaining live instances, exports, and bound closures":
+        var interp = _new_wasm_interp("wasm-inst-gc")
+        val setup = """
+var m = new WebAssembly.Module(new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 6, 1, 96, 1, 127, 1, 127,
+    3, 2, 1, 0,
+    5, 3, 1, 0, 1,
+    6, 6, 1, 127, 1, 65, 0, 11,
+    7, 17, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0, 4, 98, 117, 109, 112, 0, 0,
+    10, 26, 1, 24, 0, 65, 0, 32, 0, 54, 2, 0, 35, 0, 65, 1, 106, 36, 0, 65, 0, 40, 2, 0, 35, 0, 106, 11
+]));
+var kept = new WebAssembly.Instance(m);
+var dropped = new WebAssembly.Instance(m);
+var k1 = kept.exports.bump(10);
+var d1 = dropped.exports.bump(20);
+for (var k = 0; k < 8; k++) {
+    var tmp = new WebAssembly.Instance(m);
+    tmp.exports.bump(k);
+}
+tmp = null;
+var keptEx = new WebAssembly.Instance(m).exports;
+var ex1 = keptEx.bump(5);
+var keptFn = new WebAssembly.Instance(m).exports.bump;
+var fn1 = keptFn(9);
+var boundHolder = { fn: new WebAssembly.Instance(m).exports.bump.bind(null, 30) };
+var b1 = boundHolder.fn();
+dropped = null;
+var r = k1 + ':' + d1 + ':' + ex1 + ':' + fn1 + ':' + b1;
+"""
+        expect(_exec_in(interp, setup)).to_equal("11:21:6:10:31")
+        expect(interp.wasm_engine.instance_ids.len()).to_equal(13)
+
+        val reclaimed_1 = interp.collect_garbage()
+        expect(reclaimed_1 > 0).to_equal(true)
+        # kept + keptEx + keptFn + boundHolder.fn survive; dropped + 8 loop temporaries are swept
+        expect(interp.wasm_engine.instance_ids.len()).to_equal(4)
+        expect(interp.wasm_export_body_fn_ids.len()).to_equal(4)
+
+        val after_gc1 = """
+var probe1 = { tag: 1 };
+var probe2 = { tag: 2 };
+var probe3 = { tag: 3 };
+var r = kept.exports.bump(10) + ':' + keptEx.bump(5) + ':' + keptFn(9) + ':' + boundHolder.fn() + ':' + probe1['0'] + ':' + probe2['0'] + ':' + probe3['0'];
+"""
+        expect(_exec_in(interp, after_gc1)).to_equal("12:7:11:32:undefined:undefined:undefined")
+
+        # Drop remaining exports/functions/bound wrapper, keeping only Module `m`
+        expect(_exec_in(interp, "kept = null; keptEx = null; keptFn = null; boundHolder = null; var r = 'ok';")).to_equal("ok")
+        val reclaimed_2 = interp.collect_garbage()
+        expect(reclaimed_2 > 0).to_equal(true)
+        expect(interp.wasm_engine.instance_ids.len()).to_equal(0)
+        expect(interp.wasm_export_body_fn_ids.len()).to_equal(0)
+        expect(interp.wasm_export_fn_ids.len()).to_equal(0)
+        expect(interp.wasm_export_const_fn_ids.len()).to_equal(0)
+
+        # Module `m` remained alive and can still be instantiated cleanly after GC
+        expect(_exec_in(interp, "var fresh = new WebAssembly.Instance(m); var r = '' + fresh.exports.bump(50);")).to_equal("51")
+        expect(interp.wasm_engine.instance_ids.len()).to_equal(1)
+
+        # Dropping the last instance and module cleans everything back to 0
+        expect(_exec_in(interp, "fresh = null; m = null; var r = 'done';")).to_equal("done")
+        val reclaimed_3 = interp.collect_garbage()
+        expect(reclaimed_3 > 0).to_equal(true)
+        expect(interp.wasm_engine.instance_ids.len()).to_equal(0)
+        expect(interp.wasm_export_body_fn_ids.len()).to_equal(0)
+
+    it "retains pending promise/timer WASM exports across GC and invokes them in async/microtasks":
+        var interp = _new_wasm_interp("wasm-inst-async-gc")
+        val setup = """
+var m = new WebAssembly.Module(new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 6, 1, 96, 1, 127, 1, 127,
+    3, 2, 1, 0,
+    5, 3, 1, 0, 1,
+    6, 6, 1, 127, 1, 65, 0, 11,
+    7, 17, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0, 4, 98, 117, 109, 112, 0, 0,
+    10, 26, 1, 24, 0, 65, 0, 32, 0, 54, 2, 0, 35, 0, 65, 1, 106, 36, 0, 65, 0, 40, 2, 0, 35, 0, 106, 11
+]));
+var pOut = -1;
+var aOut = -1;
+var p = Promise.resolve(5).then(new WebAssembly.Instance(m).exports.bump).then(function(v) { pOut = v; });
+setTimeout(new WebAssembly.Instance(m).exports.bump, 1, 9);
+async function callWasm(fn, x) {
+    await null;
+    aOut = fn(x);
+    fn = null;
+    return aOut;
+}
+var aInst = new WebAssembly.Instance(m);
+var ap = callWasm(aInst.exports.bump, 12);
+aInst = null;
+var r = 'armed';
+"""
+        expect(_exec_in(interp, setup)).to_equal("armed")
+        expect(interp.wasm_export_body_fn_ids.len()).to_equal(3)
+
+        val _gc1 = interp.collect_garbage()
+        expect(interp.wasm_export_body_fn_ids.len()).to_equal(3)
+
+        match interp.run_until_idle(10000):
+            Ok(_): pass_dn
+            Err(e): fail("event loop error: {e}")
+
+        expect(_exec_in(interp, "var r = pOut + ':' + aOut;")).to_equal("6:13")
+        expect(interp.wasm_engine.instance_ids.len()).to_equal(3)
+
+        expect(_exec_in(interp, "p = null; ap = null; m = null; var r = 'done';")).to_equal("done")
+        val reclaimed_2 = interp.collect_garbage()
+        expect(reclaimed_2 > 0).to_equal(true)
+        expect(interp.wasm_engine.instance_ids.len()).to_equal(0)
+        expect(interp.wasm_export_body_fn_ids.len()).to_equal(0)

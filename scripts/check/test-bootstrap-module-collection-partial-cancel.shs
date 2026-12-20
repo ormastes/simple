@@ -1,0 +1,43 @@
+#!/bin/sh
+# Regression for a final batch smaller than the worker count.
+set -eu
+repo_root=${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)}
+lib="$repo_root/scripts/bootstrap/bootstrap-module-collection.shs"
+[ "$#" -eq 1 ] || { echo "ERROR — nothing was checked (expected 1 destination path argument)"; exit 2; }
+root=$1
+case "$root" in /*) ;; *) echo "ERROR — nothing was checked (destination must be an absolute path: $root)"; exit 2;; esac
+[ -r "$lib" ] || { echo "ERROR — nothing was checked (missing $lib)"; exit 2; }
+mkdir "$root" 2>/dev/null || { echo "ERROR — nothing was checked (cannot create fresh root $root)"; exit 2; }
+. "$lib"
+hash_stream() { sha256sum | cut -d ' ' -f 1; }
+fake_validate() { :; }
+fail_case() { echo "FAIL — $*"; exit 1; }
+cases=0
+fake_run() {
+  printf '%s\n' "$1" >>"$TEST_RUNS"
+  printf '\144\206\001\000' >"$3"
+  dd if=/dev/zero bs=1 count=16 2>/dev/null >>"$3"
+  if [ "$TEST_MODE" = cancel ]; then : >"$SIMPLE_MODULE_COLLECTION_STOP_REQUEST_FILE"
+  else : >"$SIMPLE_MODULE_SYSTEMIC_STOP_FILE"; fi
+}
+for mode in cancel systemic; do
+  dir=$root/$mode
+  mkdir -p "$dir/work" "$dir/cache"
+  printf 'first\n' >"$dir/manifest"
+  : >"$dir/summary"
+  export TEST_MODE=$mode TEST_RUNS=$dir/runs
+  export SIMPLE_MODULE_COLLECTION_STOP_REQUEST_FILE=$dir/stop-requested
+  export SIMPLE_MODULE_SYSTEMIC_STOP_FILE=$dir/systemic-stop
+  if [ "$mode" = cancel ]; then expected=143; else expected=74; fi
+  set +e
+  run_module_compile_inventory "$dir/manifest" "$dir/work" "$dir/cache" 2 1 fake_run fake_validate "$dir/summary"
+  actual=$?
+  set -e
+  [ "$actual" -eq "$expected" ] || fail_case "$mode rc=$actual expected=$expected"
+  [ "$(wc -l <"$TEST_RUNS")" -eq 1 ] && [ "$(wc -l <"$dir/summary")" -eq 1 ] || fail_case "$mode expected 1 call and 1 summary row"
+  grep -q 'task=module_compile_1|entry=first|result=PASS|status=0' "$dir/summary" || fail_case "$mode missing pass row"
+  cases=$((cases + 1))
+done
+[ "$cases" -gt 0 ] || { echo "ERROR — nothing was checked (0 cases executed)"; exit 2; }
+printf 'format=SIMPLE-MODULE-COLLECTION-PARTIAL-CANCEL-TEST-1\nstatus=pass\n' >"$root/result.env"
+echo "PASS — $cases module-collection partial-cancel case(s) checked, 0 failures"

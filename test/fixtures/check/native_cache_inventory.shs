@@ -1,0 +1,74 @@
+#!/bin/sh
+# Exercise the production wrappers in a scratch tree. No compiler is launched.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unset SIMPLE_BINARY SELF_HOSTED_CANDIDATES GITHUB_ACTIONS GITHUB_STEP_SUMMARY
+cache=scripts/check/check-native-object-cache-granularity.shs
+parity=scripts/check/check-native-parity-if-selfhosted.shs
+mkdir -p "$tmp/scripts/check/lib" "$tmp/test/fixtures" "$tmp/shims"
+cp "$cache" "$parity" "$tmp/scripts/check/"
+cp scripts/check/lib/require-self-hosted.shs "$tmp/scripts/check/lib/"
+cp -R test/fixtures/native_object_cache_granularity "$tmp/test/fixtures/"
+cd "$tmp"
+echo 'guard_require_native_build_binary() { :; }' >scripts/check/lib/guard-binary-provenance.shs
+cat > scripts/check/check-native-seed-parity.shs <<'SH'
+[ "$PARITY_MODE" = seed-vs-native ] && [ "$SIMPLE_BINARY" = "$EXPECTED" ] || exit 1
+exit "${PARITY_RC:-0}"
+SH
+cat >shims/find <<'SH'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit $?
+case "$FAULT" in
+    partial) exit 7 ;;
+    late) if [ -f "$WORK_DIR/edited" ]; then exit 7; fi ;;
+esac
+exit 0
+SH
+cat >"fixture builder" <<'SH'
+#!/bin/sh
+if [ "$FAULT" != empty ]; then
+    mkdir -p "$WORK_DIR/cache/a scope
+with newline"
+fi
+case "$*" in
+    */bin3) touch "$WORK_DIR/edited"; hits=2 ;;
+    *) hits=3 ;;
+esac
+echo "[NATIVE] cache: $hits hits"
+SH
+chmod +x shims/find "fixture builder"
+export REAL_FIND="$(command -v find)" WORK_DIR="$tmp/work dir"
+PATH="$tmp/shims:$PATH"
+checks=0
+check() {
+    rc=0
+    FAULT="$1" sh "$4" >result 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -Fq "$3" result; then
+        echo "unexpected result for $1 (rc=$rc)" >&2
+        cat result >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+export SIMPLE_BINARY="$tmp/fixture builder"
+check complete 0 '1 scopes checked' "$cache"
+grep -Fq 'reused exactly 2/3' result
+check empty 2 'no cache scopes' "$cache"
+check partial 2 'incomplete cache scope traversal' "$cache"
+check late 2 'incomplete cache scope traversal' "$cache"
+unset SIMPLE_BINARY
+check absent 0 'seed-vs-native parity did NOT run' "$parity"
+export EXPECTED='build/release/with spaces/simple'
+mkdir -p bin "$(dirname "$EXPECTED")"
+printf '#!/bin/sh\necho "Rust-built Simple binary"\n' >bin/simple
+printf '#!/bin/sh\necho "self-hosted fixture"\n' >"$EXPECTED"
+chmod +x bin/simple "$EXPECTED"
+check discovered 0 '2 candidates examined' "$parity"
+check partial 2 'incomplete candidate inventory' "$parity"
+export SIMPLE_BINARY="$EXPECTED"
+check explicit 0 '1 candidates examined' "$parity"
+export PARITY_RC=1
+check mismatch 1 'parity gate: FAIL' "$parity"
+echo "PASS $checks native inventory controls"

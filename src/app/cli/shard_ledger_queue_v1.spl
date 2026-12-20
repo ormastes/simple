@@ -1,0 +1,56 @@
+# Invocation-private shard ledger directory selection with writable fallback.
+#
+# When a caller points SIMPLE_HIR_CACHE_DIR or SIMPLE_FRONTEND_CACHE_DIR at a
+# sealed read-only cache (e.g. an admitted Stage-2 native cache after
+# `chmod -R a-w`), creating transient `queue-<pid>-<n>` / `mir-queue-<pid>-<n>`
+# directories inside that sealed cache fails with permission denied. Fall back
+# to a writable temp ledger root so cache reuse stays unblocked while keeping
+# in-cache placement for writable caches.
+
+use app.io.env_ops.{env_get}
+use std.io_runtime.{dir_create_all, dir_exists, getpid}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_keep_newest_prefix_dirs}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
+
+pub fn shard_ledger_temp_root_v1() -> text:
+    val tmpdir_env = env_get("TMPDIR") ?? ""
+    val temp_env = env_get("TEMP") ?? ""
+    val tmp_env = env_get("TMP") ?? ""
+    var base = "/tmp"
+    if tmpdir_env != "":
+        base = tmpdir_env
+    elif temp_env != "":
+        base = temp_env
+    elif tmp_env != "":
+        base = tmp_env
+    "{base}/simple-shard-ledger"
+
+fn _create_unique_queue_dir(root: text, prefix: text) -> text:
+    if root == "":
+        return ""
+    var serial: i64 = 0
+    var dir = "{root}/{prefix}-{getpid()}-{serial}"
+    while dir_exists(dir):
+        serial = serial + 1
+        dir = "{root}/{prefix}-{getpid()}-{serial}"
+    if not dir_create_all(dir):
+        return ""
+    val _pruned = disk_bound_keep_newest_prefix_dirs(root, "{prefix}-", 4, 21600)
+    dir
+
+pub fn shard_ledger_queue_dir_with_fallback_v1(root: text, cache_selection: text,
+        prefix: text, label: text) -> text:
+    val direct = _create_unique_queue_dir(root, prefix)
+    if direct != "":
+        return direct
+    val fallback_root = shard_ledger_temp_root_v1()
+    val fallback = _create_unique_queue_dir(fallback_root, prefix)
+    if fallback != "":
+        if label != "":
+            stderr_write("[{label}] cache ledger root '{root}' is not writable ({cache_selection}); using '{fallback}'\n")
+        return fallback
+    if label != "":
+        stderr_write("[{label}] ERROR: cannot create invocation ledger directory in '{root}' ({cache_selection}) or fallback '{fallback_root}'\n")
+    ""
+
+export shard_ledger_temp_root_v1, shard_ledger_queue_dir_with_fallback_v1

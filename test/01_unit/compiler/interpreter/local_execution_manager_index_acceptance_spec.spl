@@ -1,0 +1,103 @@
+# @req REQ-PERF-INTERP-INDEX-760
+# @cover src/compiler/95.interp/execution/mod.spl
+# @cover src/app/io/jit_sffi.spl
+# @tag: unit, compiler, interpreter, jit, function-index
+"""
+End-to-end differentiating acceptance spec for P1 #760 (`LocalExecutionManager`):
+1. Exact candidate function-index replacement through real frontend compilation
+2. Failed frontend recompilation (parse error, empty source, no-function source)
+   retaining the previous canonical mapping and execution result untouched
+3. Subsequent valid recompilation succeeding after a prior parse failure
+4. Valid negative return values (-1, -42) distinct from missing-function lookup Err
+5. Handle-isolated alternating handles and cleanup() isolation
+6. Native backend refusal (cranelift, llvm) failing closed without fake native flags
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.interp.execution.mod.{LocalExecutionManager}
+
+describe "P1 #760 LocalExecutionManager canonical function index acceptance":
+    it "replaces function membership cleanly and preserves prior mapping across failed frontend recompiles":
+        step("Compile initial source with valid negative returns (-1, -42)")
+        var em = LocalExecutionManager.interpreter()
+        expect(em.is_valid()).to_equal(true)
+        expect(em.backend_name()).to_equal("interpreter")
+
+        val src_v1 = "fn neg_one() -> i64:\n    -1\n\nfn neg_forty_two() -> i64:\n    -42\n"
+        expect(em.compile_source(src_v1).is_ok()).to_equal(true)
+        expect(em.has_function("neg_one")).to_equal(true)
+        expect(em.has_function("neg_forty_two")).to_equal(true)
+        expect(em.has_function("does_not_exist")).to_equal(false)
+        expect(em.list_functions()).to_contain("neg_one")
+        expect(em.list_functions()).to_contain("neg_forty_two")
+
+        val r_neg1 = em.execute("neg_one", [])
+        expect(r_neg1.is_ok()).to_equal(true)
+        expect(r_neg1.unwrap()).to_equal(-1)
+
+        val r_neg42 = em.execute("neg_forty_two", [])
+        expect(r_neg42.is_ok()).to_equal(true)
+        expect(r_neg42.unwrap()).to_equal(-42)
+
+        val r_missing = em.execute("does_not_exist", [])
+        expect(r_missing.is_err()).to_equal(true)
+
+        step("Reject failed frontend recompiles while retaining previous canonical mapping")
+        expect(em.compile_source("").is_err()).to_equal(true)
+        expect(em.compile_source("val x = 1\n").is_err()).to_equal(true)
+        expect(em.compile_source("fn broken( -> i64:\n    ???\n").is_err()).to_equal(true)
+        expect(em.has_function("neg_one")).to_equal(true)
+        expect(em.has_function("broken")).to_equal(false)
+        expect(em.execute("neg_one", []).unwrap()).to_equal(-1)
+        expect(em.execute("neg_forty_two", []).unwrap()).to_equal(-42)
+
+        step("Replace mapping cleanly with a valid recompile after parse failure")
+        val src_v2 = "fn replacement(x: i64) -> i64:\n    x + 100\n"
+        expect(em.compile_source(src_v2).is_ok()).to_equal(true)
+        expect(em.has_function("neg_one")).to_equal(false)
+        expect(em.has_function("replacement")).to_equal(true)
+        expect(em.execute("neg_one", []).is_err()).to_equal(true)
+        expect(em.execute("replacement", [7]).unwrap()).to_equal(107)
+
+        em.cleanup()
+        expect(em.is_valid()).to_equal(false)
+
+    it "isolates alternating interpreter handles across overlapping names and cleanup":
+        step("Create two handles defining identically named functions with distinct behavior")
+        var h1 = LocalExecutionManager.interpreter()
+        var h2 = LocalExecutionManager.interpreter()
+        expect(h1.is_valid()).to_equal(true)
+        expect(h2.is_valid()).to_equal(true)
+
+        expect(h1.compile_source("fn compute(v: i64) -> i64:\n    v + 1\n").is_ok()).to_equal(true)
+        expect(h2.compile_source("fn compute(v: i64) -> i64:\n    v + 10\n").is_ok()).to_equal(true)
+
+        expect(h1.execute("compute", [5]).unwrap()).to_equal(6)
+        expect(h2.execute("compute", [5]).unwrap()).to_equal(15)
+        expect(h1.execute("compute", [5]).unwrap()).to_equal(6)
+
+        step("Clean up first handle and verify second remains live and unaffected")
+        h1.cleanup()
+        expect(h1.is_valid()).to_equal(false)
+        expect(h1.has_function("compute")).to_equal(false)
+        expect(h1.list_functions()).to_equal([])
+        expect(h1.execute("compute", [5]).is_err()).to_equal(true)
+
+        expect(h2.is_valid()).to_equal(true)
+        expect(h2.has_function("compute")).to_equal(true)
+        expect(h2.execute("compute", [5]).unwrap()).to_equal(15)
+
+        h2.cleanup()
+        expect(h2.is_valid()).to_equal(false)
+
+    it "refuses unavailable native JIT backends fail-closed":
+        step("Construct cranelift and llvm handles on soft-interpreter tier and verify refusal")
+        var cl = LocalExecutionManager.cranelift()
+        expect(cl.is_valid()).to_equal(false)
+        expect(cl.compile_source("fn f() -> i64:\n    1\n").is_err()).to_equal(true)
+        expect(cl.execute("f", []).is_err()).to_equal(true)
+
+        var ll = LocalExecutionManager.llvm()
+        expect(ll.is_valid()).to_equal(false)
+        expect(ll.compile_source("fn f() -> i64:\n    1\n").is_err()).to_equal(true)
+        expect(ll.execute("f", []).is_err()).to_equal(true)

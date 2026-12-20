@@ -1,0 +1,108 @@
+"""
+GPU device creation under memory exhaustion fails closed (todo 512).
+
+When the host has no memory left for a driver context, no retry can produce a
+device. The contract is then: a named create returns Err with a reason that
+names the driver status, within the 10 s retry ceiling (the process-wide budget
+makes a second call fast), the priority/auto path lands on the software
+backend, and repeated failures leak no file descriptors (a proxy for driver
+handles).
+
+Real exhaustion is reproduced out of process with `ulimit -v 8388608` (cuInit
+returns CUDA_ERROR_OUT_OF_MEMORY); in process, a persistent cuCtxCreate OOM is
+injected with `cuda_ctx_inject_oom_for_spec`. Runs in its own process so the
+shared CUDA session starts empty.
+Audience: engineers maintaining the Engine2D GPU lanes.
+"""
+
+use std.spec.step
+use std.gc_async_mut.cuda.{cuda_available, cuda_init}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{cuda_ctx_inject_oom_for_spec, CUDA_CTX_CREATE_RETRY_CEILING_MS}
+use std.gc_async_mut.gpu.engine2d.backend_cuda.{cuda_runtime_unavailable_reason}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{vulkan_shared_session}
+use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
+use std.nogc_sync_mut.io_runtime.{dir_list_or_empty}
+
+fn _open_fds() -> i64:
+    dir_list_or_empty("/proc/self/fd").len()
+
+fn _err_text(r: Result<Engine2D, text>) -> text:
+    match r:
+        Ok(e):
+            "ok:" + e.backend_name()
+        Err(msg):
+            msg
+
+describe "GPU device creation under memory exhaustion":
+
+    it "names the cuInit status when the CUDA runtime cannot initialize":
+        # @req: REQ-ENGINE2D-CudaSessionContract-001
+        step("Verify: a failed cuInit is named; an absent driver keeps the plain text")
+        expect(cuda_runtime_unavailable_reason(2)).to_equal("CUDA runtime unavailable (cuInit: CUDA_ERROR_OUT_OF_MEMORY (2))")
+        expect(cuda_runtime_unavailable_reason(304)).to_equal("CUDA runtime unavailable (cuInit: CUDA_ERROR_OPERATING_SYSTEM (304))")
+        expect(cuda_runtime_unavailable_reason(3)).to_equal("CUDA runtime unavailable")
+        expect(cuda_runtime_unavailable_reason(0)).to_equal("CUDA runtime unavailable")
+
+    it "a failed cuInit is reported by the named cuda and cuda_vulkan creates":
+        # @req: REQ-ENGINE2D-CudaSessionContract-001
+        step("Verify: under ulimit -v the reason names cuInit, not interop or a bare 'unavailable'")
+        val status = cuda_init()
+        if status == 0 or status == 3:
+            print "[gpu-oom] cuInit: not exercised (cuInit status {status}; run under ulimit -v 8388608)"
+            return
+        val cuda = _err_text(Engine2D.create_requested_backend(64, 64, "cuda"))
+        val cv = _err_text(Engine2D.create_requested_backend(64, 64, "cuda_vulkan"))
+        print "[gpu-oom] cuInit {status}: cuda={cuda} cuda_vulkan={cv}"
+        expect(cuda).to_contain("cuInit: ")
+        expect(cv.starts_with("ok:")).to_equal(false)
+        if not cv.contains("Vulkan"):
+            expect(cv).to_contain("cuInit: ")
+        val fallback = Engine2D.create_with_priority(64, 64, ["cuda", "cuda_vulkan"])
+        expect(fallback.backend_name()).to_equal("cpu")
+
+    it "a persistent context OOM fails named creates closed, bounded, without leaking, and falls back to cpu":
+        # @req: REQ-ENGINE2D-CudaSessionContract-001
+        step("Verify: no hang, a named reason, flat fds, software fallback")
+        if not cuda_available():
+            print "[gpu-oom] ctx OOM: not exercised (no CUDA runtime on this host)"
+            return
+        val clock = default_frame_clock()
+        cuda_ctx_inject_oom_for_spec(100000)
+        val t0 = clock.now_micros()
+        val first = _err_text(Engine2D.create_requested_backend(64, 64, "cuda"))
+        val t_first = clock.now_micros()
+        # The first cuda_vulkan create opens the shared Vulkan session once
+        # (about 29 fds, kept for the process) and may itself retry a real
+        # vkCreateDevice -3; the timer and fd baseline start after it.
+        val warm = _err_text(Engine2D.create_requested_backend(64, 64, "cuda_vulkan"))
+        expect(warm.starts_with("ok:")).to_equal(false)
+        val with_vulkan = vulkan_shared_session().is_valid()
+        if not with_vulkan:
+            print "[gpu-oom] ctx OOM: cuda_vulkan half not exercised (no shared Vulkan session)"
+        val fd_base = _open_fds()
+        val t1 = clock.now_micros()
+        var i = 0
+        var reasons: [text] = []
+        while i < 5:
+            reasons.push(_err_text(Engine2D.create_requested_backend(64, 64, "cuda")))
+            if with_vulkan:
+                reasons.push(_err_text(Engine2D.create_requested_backend(64, 64, "cuda_vulkan")))
+            i = i + 1
+        val t2 = clock.now_micros()
+        val rest_ms = (t2 - t1) / 1000
+        val fd_after = _open_fds()
+        val fallback = Engine2D.create_with_priority(64, 64, ["cuda", "cuda_vulkan"])
+        cuda_ctx_inject_oom_for_spec(0)
+        val first_ms = (t_first - t0) / 1000
+        print "[gpu-oom] ctx OOM: first={first_ms}ms steady creates={reasons.len()} in {rest_ms}ms fds {fd_base}->{fd_after} fallback={fallback.backend_name()}"
+        print "[gpu-oom] first reason: {first}"
+        print "[gpu-oom] last reason: {reasons[reasons.len() - 1]}"
+        expect(first).to_contain("CUDA_ERROR_OUT_OF_MEMORY (2) after ")
+        expect(first).to_contain("cuCtxCreate attempt(s)")
+        expect(first_ms <= CUDA_CTX_CREATE_RETRY_CEILING_MS + 2000).to_equal(true)
+        expect(rest_ms <= 5000).to_equal(true)
+        for r in reasons:
+            expect(r.starts_with("ok:")).to_equal(false)
+        expect(fd_after).to_equal(fd_base)
+        expect(fallback.backend_name()).to_equal("cpu")

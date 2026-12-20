@@ -1,0 +1,342 @@
+#![allow(primitive_api)] # Versioned trust floor schemas, epochs, Unix timestamps, and byte lengths
+# Versioned Registry & SPK v2 Trust Contract (SHA-512 + ML-DSA-87 / Dual)
+#
+# Enforces pinned v2 trust floors (refusing v1 downgrade on offline/cache/network),
+# prevents caller-supplied algorithm downgrade, validates streaming SHA-512 and
+# detached Ed25519 / ML-DSA-87 / dual signatures via std.common.crypto.purpose,
+# verifies dual-root rotations, and supports sha512/v2 member receipts.
+
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.crypto.ml_dsa.{ml_dsa_verify_external_87}
+use std.common.crypto.purpose.{
+    TaggedDigest, tagged_digest_valid, tagged_digest_format,
+    ReleaseDigest512, ReleaseManifestV1, VerifyReleaseResult,
+    verify_release_manifest_ed25519_digest,
+    verify_release_manifest_ml_dsa_87_digest,
+    verify_release_manifest_dual_ed25519_mldsa87_digest
+}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use app.pkg.digest_contract.{
+    DualPackageDigestV2, package_file_dual_digest_streaming
+}
+
+pub val PACKAGE_GENERATION_MEMBER_INTEGRITY_V2: text = "sha512/v2"
+pub val PKG_TRUST_FLOOR_SCHEMA_V2: text = "simple-pkg-trust-floor/2"
+
+pub struct RegistryTrustFloorV2:
+    min_schema_version: i64
+    required_sig_suite: text   # "ed25519" | "ml-dsa-87" | "ed25519+ml-dsa-87"
+    min_snapshot_generation: i64
+    min_rollback_epoch: i64
+
+pub struct SpkReleaseMetadataV2:
+    schema_version: i64
+    registry: text
+    package_name: text
+    version: text
+    kind: text
+    role: text
+    entry_point: text
+    target: text
+    profile: text
+    expires_unix_seconds: i64
+    snapshot_generation: i64
+    rollback_epoch: i64
+    outer_digest: TaggedDigest
+    outer_length: i64
+    inner_digest: TaggedDigest
+    inner_length: i64
+    inner_sha256_alias: text?
+    closure_digests: [TaggedDigest]
+    signer_role: text
+    sig_algo: text
+    key_id: text
+    revoked_key_ids: [text]
+
+pub struct SpkTrustKeysV2:
+    expected_key_id: text
+    ed25519_pk: [u8]
+    ml_dsa_87_pk: [u8]
+
+pub struct VerifiedSpkReleaseV2:
+    metadata: SpkReleaseMetadataV2
+    measured_sha512: text
+    measured_sha256: text
+    measured_length: i64
+
+pub fn default_v2_trust_floor(min_snapshot_gen: i64, min_epoch: i64) -> RegistryTrustFloorV2:
+    RegistryTrustFloorV2(
+        min_schema_version: 2,
+        required_sig_suite: "ml-dsa-87",
+        min_snapshot_generation: min_snapshot_gen,
+        min_rollback_epoch: min_epoch
+    )
+
+pub fn trust_floor_v2_advance(
+    current: RegistryTrustFloorV2,
+    new_schema: i64,
+    new_snapshot_gen: i64,
+    new_epoch: i64
+) -> Result<RegistryTrustFloorV2, text>:
+    if new_schema < current.min_schema_version:
+        return Err("Refusing schema downgrade below pinned floor")
+    if new_snapshot_gen < current.min_snapshot_generation:
+        return Err("Refusing snapshot generation regression")
+    if new_epoch < current.min_rollback_epoch:
+        return Err("Refusing rollback epoch regression")
+    Ok(RegistryTrustFloorV2(
+        min_schema_version: new_schema,
+        required_sig_suite: current.required_sig_suite,
+        min_snapshot_generation: new_snapshot_gen,
+        min_rollback_epoch: new_epoch
+    ))
+
+pub fn trust_floor_v2_to_sdn(floor: RegistryTrustFloorV2) -> text:
+    sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String(PKG_TRUST_FLOOR_SCHEMA_V2),
+        "min_schema_version": SdnValue.Int(floor.min_schema_version),
+        "required_sig_suite": SdnValue.String(floor.required_sig_suite),
+        "min_snapshot_generation": SdnValue.Int(floor.min_snapshot_generation),
+        "min_rollback_epoch": SdnValue.Int(floor.min_rollback_epoch)
+    }))
+
+pub fn trust_floor_v2_from_sdn(bytes: [u8]) -> Result<RegistryTrustFloorV2, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 3, max_nodes: 256,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(d): d.value
+        case Err(issue): return Err("Invalid trust floor SDN: {issue.message}")
+    val d = match doc:
+        case SdnValue.Dict(m): m
+        case _: return Err("Trust floor root must be a dict")
+    var schema = ""
+    if d.contains_key("schema"):
+        match d["schema"]:
+            case SdnValue.String(s): schema = s
+            case _: ()
+    if schema != PKG_TRUST_FLOOR_SCHEMA_V2:
+        return Err("Unsupported trust floor schema: {schema}")
+    if not d.contains_key("min_schema_version"):
+        return Err("Missing min_schema_version")
+    val min_schema = match d["min_schema_version"]:
+        case SdnValue.Int(v): v
+        case _: return Err("Missing min_schema_version")
+    if not d.contains_key("required_sig_suite"):
+        return Err("Missing required_sig_suite")
+    val suite = match d["required_sig_suite"]:
+        case SdnValue.String(s): s
+        case _: return Err("Missing required_sig_suite")
+    if not d.contains_key("min_snapshot_generation"):
+        return Err("Missing min_snapshot_generation")
+    val min_snap = match d["min_snapshot_generation"]:
+        case SdnValue.Int(v): v
+        case _: return Err("Missing min_snapshot_generation")
+    if not d.contains_key("min_rollback_epoch"):
+        return Err("Missing min_rollback_epoch")
+    val min_ep = match d["min_rollback_epoch"]:
+        case SdnValue.Int(v): v
+        case _: return Err("Missing min_rollback_epoch")
+    Ok(RegistryTrustFloorV2(
+        min_schema_version: min_schema,
+        required_sig_suite: suite,
+        min_snapshot_generation: min_snap,
+        min_rollback_epoch: min_ep
+    ))
+
+fn _suite_satisfies(offered: text, required: text) -> bool:
+    if required == "ed25519+ml-dsa-87":
+        return offered == "ed25519+ml-dsa-87"
+    if required == "ml-dsa-87":
+        return offered == "ml-dsa-87" or offered == "ed25519+ml-dsa-87"
+    if required == "ed25519":
+        return offered == "ed25519" or offered == "ml-dsa-87" or offered == "ed25519+ml-dsa-87"
+    false
+
+pub fn spk_metadata_v2_to_release_manifest(meta: SpkReleaseMetadataV2) -> ReleaseManifestV1:
+    val product_id = "{meta.registry}/{meta.package_name}:{meta.kind}:{meta.role}:{meta.target}:{meta.profile}:{meta.entry_point}"
+    ReleaseManifestV1(
+        schema_version: meta.schema_version,
+        product: product_id,
+        release_version: meta.version,
+        rollback_epoch: meta.rollback_epoch,
+        digest_algo: meta.outer_digest.algo,
+        digest_hex: meta.outer_digest.hex,
+        byte_length: meta.outer_length,
+        signer_role: meta.signer_role,
+        sig_algo: meta.sig_algo,
+        key_id: meta.key_id
+    )
+
+pub fn verify_spk_release_v2_from_digest(
+    meta: SpkReleaseMetadataV2,
+    floor: RegistryTrustFloorV2,
+    keys: SpkTrustKeysV2,
+    expected_registry: text,
+    expected_package: text,
+    expected_role: text,
+    expected_target: text,
+    now_unix_seconds: i64,
+    ed_sig: [u8],
+    mldsa_sig: [u8],
+    actual_dual: DualPackageDigestV2
+) -> Result<VerifiedSpkReleaseV2, text>:
+    if meta.schema_version < floor.min_schema_version:
+        return Err("policy_downgrade_schema: offered v{meta.schema_version} below floor v{floor.min_schema_version}")
+    if meta.schema_version != 2:
+        return Err("policy_unknown_schema: expected schema v2")
+    if meta.registry != expected_registry or meta.package_name != expected_package:
+        return Err("policy_identity_mismatch")
+    if meta.role != expected_role:
+        return Err("policy_role_mismatch: expected {expected_role}, got {meta.role}")
+    if meta.target != expected_target:
+        return Err("policy_target_substitution: expected {expected_target}, got {meta.target}")
+    if now_unix_seconds > meta.expires_unix_seconds:
+        return Err("policy_expired_metadata")
+    if meta.snapshot_generation < floor.min_snapshot_generation:
+        return Err("policy_stale_snapshot")
+    if meta.rollback_epoch < floor.min_rollback_epoch:
+        return Err("policy_rollback_epoch")
+    for rev in meta.revoked_key_ids:
+        if rev == meta.key_id:
+            return Err("policy_revoked_signer: {meta.key_id}")
+    if not _suite_satisfies(meta.sig_algo, floor.required_sig_suite):
+        return Err("policy_downgrade_signature_suite: offered {meta.sig_algo} fails required {floor.required_sig_suite}")
+    if meta.outer_digest.algo != "sha512" or not tagged_digest_valid(meta.outer_digest):
+        return Err("policy_invalid_outer_digest")
+    if meta.inner_digest.algo != "sha512" or not tagged_digest_valid(meta.inner_digest):
+        return Err("policy_invalid_inner_digest")
+    for dep_d in meta.closure_digests:
+        if dep_d.algo != "sha512" or not tagged_digest_valid(dep_d):
+            return Err("policy_invalid_closure_digest")
+    if val alias = meta.inner_sha256_alias:
+        if not sha256_lower_hex_valid(alias):
+            return Err("policy_invalid_sha256_alias")
+        if constant_time_compare(meta.outer_digest.hex, meta.inner_digest.hex):
+            if not constant_time_compare(alias, actual_dual.sha256_hex):
+                return Err("policy_sha256_alias_mismatch")
+
+    val manifest = spk_metadata_v2_to_release_manifest(meta)
+    val digest512 = ReleaseDigest512(algo: "sha512", digest: [], hex: actual_dual.sha512_hex)
+    val verify_res = match meta.sig_algo:
+        case "ml-dsa-87":
+            verify_release_manifest_ml_dsa_87_digest(
+                keys.ml_dsa_87_pk, keys.expected_key_id, floor.min_rollback_epoch,
+                manifest, mldsa_sig, digest512, actual_dual.byte_length
+            )
+        case "ed25519+ml-dsa-87":
+            verify_release_manifest_dual_ed25519_mldsa87_digest(
+                keys.ed25519_pk, keys.ml_dsa_87_pk, keys.expected_key_id, floor.min_rollback_epoch,
+                manifest, ed_sig, mldsa_sig, digest512, actual_dual.byte_length
+            )
+        case "ed25519":
+            verify_release_manifest_ed25519_digest(
+                keys.ed25519_pk, keys.expected_key_id, floor.min_rollback_epoch,
+                manifest, ed_sig, digest512, actual_dual.byte_length
+            )
+        case _:
+            return Err("policy_unknown_sig_suite: {meta.sig_algo}")
+
+    match verify_res:
+        case VerifyReleaseResult.Err(reason): return Err("policy_verification_failed: {reason}")
+        case VerifyReleaseResult.Ok(_): ()
+
+    Ok(VerifiedSpkReleaseV2(
+        metadata: meta,
+        measured_sha512: actual_dual.sha512_hex,
+        measured_sha256: actual_dual.sha256_hex,
+        measured_length: actual_dual.byte_length
+    ))
+
+pub fn verify_spk_release_v2_streaming(
+    artifact_path: text,
+    max_bytes: i64,
+    meta: SpkReleaseMetadataV2,
+    floor: RegistryTrustFloorV2,
+    keys: SpkTrustKeysV2,
+    expected_registry: text,
+    expected_package: text,
+    expected_role: text,
+    expected_target: text,
+    now_unix_seconds: i64,
+    ed_sig: [u8],
+    mldsa_sig: [u8]
+) -> Result<VerifiedSpkReleaseV2, text>:
+    val dual = package_file_dual_digest_streaming(artifact_path, max_bytes)?
+    return verify_spk_release_v2_from_digest(
+        meta, floor, keys, expected_registry, expected_package, expected_role,
+        expected_target, now_unix_seconds, ed_sig, mldsa_sig, dual
+    )
+
+pub fn registry_root_rotation_transcript_v2(
+    registry: text,
+    new_epoch: i64,
+    old_ed_pk: [u8],
+    new_mldsa_pk: [u8]
+) -> [u8]:
+    val header = "simple-pkg-registry-v2-root-rotation:{registry}:{new_epoch}:"
+    var out = crypto_text_to_bytes(header)
+    val old_ed_n = old_ed_pk.len() as i64
+    var i: i64 = 0
+    while i < old_ed_n:
+        out.push(old_ed_pk[i])
+        i = i + 1
+    out.push(0x3Au8)
+    val new_ml_n = new_mldsa_pk.len() as i64
+    var j: i64 = 0
+    while j < new_ml_n:
+        out.push(new_mldsa_pk[j])
+        j = j + 1
+    out
+
+pub fn verify_registry_root_rotation_v2(
+    registry: text,
+    current_epoch: i64,
+    new_epoch: i64,
+    old_ed_pk: [u8],
+    new_mldsa_pk: [u8],
+    old_ed_sig: [u8],
+    new_mldsa_sig: [u8]
+) -> Result<i64, text>:
+    if new_epoch <= current_epoch:
+        return Err("policy_root_rotation_epoch_must_advance")
+    if (old_ed_pk.len() as i64) != 32 or (old_ed_sig.len() as i64) != 64:
+        return Err("policy_root_rotation_invalid_old_ed25519")
+    if (new_mldsa_pk.len() as i64) != 2592 or (new_mldsa_sig.len() as i64) != 4627:
+        return Err("policy_root_rotation_invalid_new_mldsa87")
+    val transcript = registry_root_rotation_transcript_v2(registry, new_epoch, old_ed_pk, new_mldsa_pk)
+    if not pure_ed25519_verify(old_ed_pk, transcript, old_ed_sig):
+        return Err("policy_root_rotation_old_ed25519_sig_failed")
+    var msg_list = []
+    val tr_n = transcript.len() as i64
+    var i: i64 = 0
+    while i < tr_n:
+        msg_list.push(transcript[i].to_i64() & 0xFF)
+        i = i + 1
+    val ctx_bytes = crypto_text_to_bytes("simple-pkg-registry-v2-root-rotation")
+    var ctx_list = []
+    val ctx_n = ctx_bytes.len() as i64
+    var c: i64 = 0
+    while c < ctx_n:
+        ctx_list.push(ctx_bytes[c].to_i64() & 0xFF)
+        c = c + 1
+    var pk_list = []
+    val pk_n = new_mldsa_pk.len() as i64
+    var p: i64 = 0
+    while p < pk_n:
+        pk_list.push(new_mldsa_pk[p].to_i64() & 0xFF)
+        p = p + 1
+    var sig_list = []
+    val sig_n = new_mldsa_sig.len() as i64
+    var s: i64 = 0
+    while s < sig_n:
+        sig_list.push(new_mldsa_sig[s].to_i64() & 0xFF)
+        s = s + 1
+    if not ml_dsa_verify_external_87(pk_list, msg_list, ctx_list, sig_list):
+        return Err("policy_root_rotation_new_mldsa87_sig_failed")
+    Ok(new_epoch)

@@ -1,0 +1,489 @@
+# Named-target action execution.
+#
+# Each validated target becomes exactly one native-build action. The resolver's
+# deterministic dependency-first order is preserved, outputs and cache
+# namespaces are target-local, and no action falls through to a broad build or
+# clears shared caches.
+
+use app.build.targets.build_targets.{BuildTarget, TargetSet, find_target, validate_targets}
+use app.build.targets.target_resolve.{ResolvePlan, resolve_target, format_target_plan}
+use app.build.targets.backend_contracts.{vector_length_tier_error}
+use std.common.cpu_tier.tier_id.{tier_spec_simd_class, simd_class_is_scalable}
+use app.build.targets.provider_gate.{provider_gate, provider_host_triple}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.mod.{file_exists, file_read, file_hash_sha256}
+use app.build.targets.artifact_receipt.{
+    DependencyArtifactInputV1, digest_is_sha256,
+    publish_dependency_manifest_layer_v1,
+    publish_ordered_dependency_manifest_layer_v2
+}
+use compiler.driver.libver.{
+    CACHE_LAYER_PARSE_CAS,
+    CarbonLibPackDefV1, PrebuiltHostCompatV1, PrebuiltPackAdmitV1,
+    libver_parse_sidecar, libver_parse_prebuilt_sidecar_v1,
+    prebuilt_parse_carbon_packs_sdn_v1, prebuilt_transitive_pack_closure_v1,
+    prebuilt_expected_archive_name_v1, prebuilt_admit_archive_v1
+}
+
+@allow(primitive_api)  # pre-existing app.build.targets public API
+pub struct TargetAction:
+    target: text
+    entry: text
+    output: text
+    cache_dir: text
+    emit_archive: bool
+    emit_shared: bool
+    action_digest: text
+    triple: text
+    cpu_policy: text
+
+@allow(primitive_api)  # pre-existing app.build.targets public API
+pub struct TargetExecutionSummary:
+    selected_count: i64
+    executed_count: i64
+    rebuilt_count: i64
+    reused_count: i64
+    unknown_digest_count: i64
+    failed_target: text
+    error: text
+
+fn _legacy_target_name_valid(name: text) -> bool:
+    if name.len() == 0 or name == "." or name == "..":
+        return false
+    var i = 0
+    while i < name.len():
+        val c = name[i:i + 1]
+        if not ((c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or
+                (c >= "0" and c <= "9") or c == "_" or c == "-" or c == "."):
+            return false
+        i = i + 1
+    true
+
+fn _canonical_target_label_valid(name: text) -> bool:
+    """Validate `//package[/sub]:target` without accepting path traversal."""
+    if not name.starts_with("//") or name.len() < 5:
+        return false
+    val body = name[2:]
+    val parts = body.split(":")
+    if parts.len() != 2 or parts[0].len() == 0 or parts[1].len() == 0:
+        return false
+    if parts[0].starts_with("/") or parts[0].ends_with("/") or parts[0].contains("//"):
+        return false
+    val segments = parts[0].split("/")
+    var i = 0
+    while i < segments.len():
+        if not _legacy_target_name_valid(segments[i]):
+            return false
+        i = i + 1
+    _legacy_target_name_valid(parts[1])
+
+@allow(primitive_api)  # pre-existing app.build.targets public API
+pub fn target_name_valid(name: text) -> bool:
+    _legacy_target_name_valid(name) or _canonical_target_label_valid(name)
+
+pub fn target_storage_component(name: text) -> text:
+    """Collision-resistant filesystem-safe identity; legacy names stay readable."""
+    if _legacy_target_name_valid(name):
+        return name
+    if _canonical_target_label_valid(name):
+        return "label-" + sha256_text(name)
+    ""
+
+pub fn target_output_path(repo_root: text, target: BuildTarget) -> text:
+    if target.output.len() > 0:
+        return repo_root + "/" + target.output
+    val component = target_storage_component(target.name)
+    val suffix = if target.kind == "library": ".a" else: ""
+    repo_root + "/build/targets/" + component + "/" + component + suffix
+
+pub fn target_cache_dir(repo_root: text, target: BuildTarget) -> text:
+    """Target-local cache namespace, split by SIMD class when a cpu_tier is set
+    so objects built for different vector ISAs (e.g. NEON vs SVE2) never share entries."""
+    val base = repo_root + "/build/target_cache/" + target_storage_component(target.name)
+    val simd_class = tier_spec_simd_class(target.cpu_tier)
+    if simd_class.len() > 0:
+        return base + "/simd-" + simd_class
+    base
+
+@allow(primitive_api)  # pre-existing app.build.targets public API
+pub fn target_candidate_output_path(output: text, process_id: i64) -> text:
+    """Process-qualified unpublished output used for fail-closed publication."""
+    output + ".candidate-" + process_id.to_text()
+
+fn _target_action_digest(repo_root: text, ts: TargetSet, target: BuildTarget) -> text:
+    """Unknown until the compiler exposes an authoritative imported-closure digest.
+
+    Entry/tool/dependency-artifact hashes are insufficient: a private imported
+    source can change without changing any of those identities before action
+    execution. Fail closed by returning Unknown (empty), never a guessed key."""
+    ""
+
+pub fn target_action(repo_root: text, ts: TargetSet, target: BuildTarget) -> TargetAction:
+    TargetAction(
+        target.name,
+        if target.entry.starts_with("/"): target.entry else: repo_root + "/" + target.entry,
+        target_output_path(repo_root, target),
+        target_cache_dir(repo_root, target),
+        target.kind == "library",
+        target.kind == "shared",
+        _target_action_digest(repo_root, ts, target),
+        target.triple,
+        target_cpu_policy(target.cpu_tier)
+    )
+
+pub fn target_cpu_policy(tier: text) -> text:
+    """native-build `--cpu` policy for a cpu_tier; empty = none/unsupported.
+
+    native-build honours `--cpu` (SIMPLE_NATIVE_CPU -> codegen target cpu) only
+    for `default`, `native` and `x86-64-v1..v4`; `x86-64` is the v1 baseline."""
+    if tier == "x86-64" or tier == "x86-64-v1":
+        return "x86-64-v1"
+    if tier == "x86-64-v2" or tier == "x86-64-v3" or tier == "x86-64-v4":
+        return tier
+    ""
+
+pub fn target_action_error(target: BuildTarget) -> text:
+    """Refuse a tier native-build cannot honour rather than build it at baseline."""
+    val vl_error = vector_length_tier_error(target.cpu_tier)
+    if vl_error.len() > 0:
+        return vl_error + " (" + target.name + ")"
+    val simd_class = tier_spec_simd_class(target.cpu_tier)
+    if simd_class_is_scalable(simd_class):
+        return "target-error: scalable-vector-unsupported: " + target.name + ": " + target.cpu_tier + " (" + simd_class + "): native-build has no SVE/RVV codegen; drop cpu_tier for a scalar build"
+    if target.cpu_tier.len() > 0 and target_cpu_policy(target.cpu_tier).len() == 0:
+        return "target-error: unsupported-cpu_tier: " + target.name + ": " + target.cpu_tier
+    ""
+
+pub fn target_action_args(repo_root: text, action: TargetAction) -> [text]:
+    var args: [text] = [
+        "native-build", "--entry", action.entry, "--entry-closure",
+        "--source", repo_root + "/src", "--output", action.output,
+        "--cache-dir", action.cache_dir
+    ]
+    if action.emit_archive:
+        args.push("--emit-archive")
+        args.push("--no-mangle")
+    if action.emit_shared:
+        args.push("--emit-shared")
+        args.push("--no-mangle")
+    if action.triple.len() > 0:
+        args.push("--target")
+        args.push(action.triple)
+    if action.cpu_policy.len() > 0:
+        args.push("--cpu")
+        args.push(action.cpu_policy)
+    args
+
+pub fn target_action_args_with_manifest(
+    repo_root: text, action: TargetAction, manifest_path: text
+) -> [text]:
+    var args = target_action_args(repo_root, action)
+    if manifest_path != "":
+        args.push("--input-manifest")
+        args.push(manifest_path)
+    args
+
+pub fn target_dependency_manifest_path(
+    repo_root: text, ts: TargetSet, target: BuildTarget,
+    cache_dir: text
+) -> text:
+    """Publish exact dependency bytes in reverse topological link order.
+
+    A single dependency emits v1; multiple dependencies emit ordered v2
+    (consumers before providers) so static archive linkers resolve symbols
+    in exact dependency order."""
+    if target.deps.len() == 0:
+        return ""
+    val plan = resolve_target(ts, target.name)
+    if plan.error.len() > 0:
+        return plan.error
+    var inputs: [DependencyArtifactInputV1] = []
+    # Reverse topological order places dependent libraries before their providers.
+    var k = plan.order.len() - 1
+    while k >= 0:
+        val dep_name = plan.order[k]
+        if dep_name != target.name:
+            val index = find_target(ts, dep_name)
+            if index < 0:
+                return "target-error: unknown-dep: " + target.name + " -> " + dep_name
+            val dep = ts.targets[index]
+            if dep.kind != "library":
+                return "target-error: dependency-kind-unsupported: " + dep_name
+            val output = target_output_path(repo_root, dep)
+            val prefix = repo_root + "/"
+            if not output.starts_with(prefix):
+                return "target-error: dependency-output-outside-repo: " + dep_name
+            val digest_opt = file_hash_sha256(output)
+            if digest_opt.is_none():
+                return "target-error: dependency-output-missing: " + dep_name
+            val digest = digest_opt.unwrap()
+            if not digest_is_sha256(digest):
+                return "target-error: dependency-output-missing: " + dep_name
+            var link_digest = digest
+            var abi_digest = digest
+            val sidecar_path = output + ".lib.sdn"
+            if file_exists(sidecar_path):
+                val sc_text = file_read(sidecar_path)
+                val pre_opt = libver_parse_prebuilt_sidecar_v1(sc_text)
+                if pre_opt.is_some():
+                    val pre = pre_opt.unwrap()
+                    if pre.cache_layer == CACHE_LAYER_PARSE_CAS:
+                        return "target-error: layer-violation: parse-cas-cannot-substitute-archive: " + dep_name
+                    if pre.id.sha256 != digest:
+                        return "target-error: prebuilt-sidecar-sha256-mismatch: " + dep_name
+                    link_digest = sha256_text(
+                        "simple/prebuilt-link-export/v1|" + pre.id.iface_digest + "|" + pre.spec_facts_digest
+                    )
+                    abi_digest = sha256_text(
+                        "simple/prebuilt-abi/v1|" + "{pre.id.abi_major}.{pre.id.abi_minor}|" +
+                        pre.id.triple + "|" + pre.id.cpu_tier + "|" +
+                        pre.semantic_mode + "|" + pre.build_profile
+                    )
+                else:
+                    val base_opt = libver_parse_sidecar(sc_text)
+                    if base_opt.is_none():
+                        return "target-error: prebuilt-sidecar-malformed: " + dep_name
+                    val base = base_opt.unwrap()
+                    if base.sha256 != digest:
+                        return "target-error: prebuilt-sidecar-sha256-mismatch: " + dep_name
+                    if digest_is_sha256(base.iface_digest):
+                        link_digest = base.iface_digest
+                    abi_digest = sha256_text(
+                        "simple/prebuilt-abi/v1|" + "{base.abi_major}.{base.abi_minor}|" +
+                        base.triple + "|" + base.cpu_tier
+                    )
+            inputs.push(DependencyArtifactInputV1(
+                dep_name, "link", output[prefix.len():], "archive",
+                digest, link_digest, abi_digest
+            ))
+        k = k - 1
+    val entry = if target.entry.starts_with(repo_root + "/"):
+        target.entry[(repo_root + "/").len():]
+    else:
+        target.entry
+    val digest = if inputs.len() > 1:
+        publish_ordered_dependency_manifest_layer_v2(
+            repo_root, cache_dir, entry, inputs)
+    else:
+        publish_dependency_manifest_layer_v1(
+            repo_root, cache_dir, entry, inputs)
+    if not digest_is_sha256(digest):
+        return digest
+    cache_dir + "/manifests/" + digest + ".manifest"
+
+@allow(primitive_api)  # pre-existing app.build.targets public API
+pub fn target_action_reusable(repo_root: text, target: BuildTarget, action: TargetAction) -> bool:
+    """Executor-level reuse is disabled until closure digest evidence exists."""
+    false
+
+pub fn planned_target_actions(repo_root: text, ts: TargetSet, name: text) -> [TargetAction]:
+    """Declared actions for exactly the resolved closure, dependency-first."""
+    var actions: [TargetAction] = []
+    val plan = resolve_target(ts, name)
+    if plan.error.len() > 0:
+        return actions
+    var i = 0
+    while i < plan.order.len():
+        val index = find_target(ts, plan.order[i])
+        if index < 0:
+            var empty: [TargetAction] = []
+            return empty
+        actions.push(target_action(repo_root, ts, ts.targets[index]))
+        i = i + 1
+    actions
+
+pub fn target_output_collision(repo_root: text, ts: TargetSet) -> text:
+    """First pair publishing the same effective artifact path, or empty."""
+    var i = 0
+    while i < ts.targets.len():
+        val left = target_output_path(repo_root, ts.targets[i])
+        var j = i + 1
+        while j < ts.targets.len():
+            if left == target_output_path(repo_root, ts.targets[j]):
+                return "target-error: output-collision: " + ts.targets[i].name +
+                    " <-> " + ts.targets[j].name + ": " + left
+            j = j + 1
+        i = i + 1
+    ""
+
+pub fn target_provider_admission(ts: TargetSet, target: BuildTarget, candidate_path: text, declared_output: text, repo_root: text) -> text:
+    """Empty text = admitted or ungated; else a refusal. Reads the sidecar, never writes it."""
+    provider_gate(ts, target, candidate_path, declared_output, provider_host_triple(target), repo_root + "/build/backends/receipts")
+
+pub fn format_target_execution(name: text, plan: ResolvePlan, summary: TargetExecutionSummary) -> text:
+    format_target_plan(name, plan) + "\n" +
+        "target-actions: selected=" + summary.selected_count.to_text() +
+        " executed=" + summary.executed_count.to_text() +
+        " rebuilt=" + summary.rebuilt_count.to_text() +
+        " reused=" + summary.reused_count.to_text() +
+        " unknown-digests=" + summary.unknown_digest_count.to_text() +
+        " closure-digest=unknown executor-reuse=disabled bootstrap=none"
+
+@allow(primitive_api)  # prebuilt resolution receipt reports stage work counters matching TargetExecutionSummary
+pub struct PrebuiltTargetDependencyResolutionV1:
+    ok: bool
+    error: text
+    failed_pack: text
+    manifest_path: text
+    reused_pack_count: i64
+    admitted_packs: [text]
+    archive_paths: [text]
+    exports_index: [text]
+    parsed_count: i64
+    typed_count: i64
+    lowered_count: i64
+    emitted_count: i64
+
+fn _prebuilt_lookup_pack_pin(names: [text], values: [text], pack_name: text) -> text:
+    var i = 0
+    while i < names.len() and i < values.len():
+        if names[i] == pack_name:
+            return values[i]
+        i = i + 1
+    ""
+
+pub fn target_resolve_prebuilt_carbon_libs_v1(
+    repo_root: text,
+    prebuilt_dir: text,
+    cache_dir: text,
+    consumer_entry: text,
+    pack_names: [text],
+    host: PrebuiltHostCompatV1,
+    expected_pack_names: [text] = [],
+    expected_iface_digests: [text] = [],
+    expected_spec_digests: [text] = []
+) -> PrebuiltTargetDependencyResolutionV1:
+    """Resolve prebuilt Carbon library packs and indexed exports read-only from
+    `config/build/carbon_lib_packs.sdn` and `<prebuilt_dir>/*.lib.sdn`.
+    Unchanged compatible packs reuse prebuilt archives directly with
+    `parsed=0, typed=0, lowered=0, emitted=0`."""
+    if pack_names.len() == 0:
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: true, error: "", failed_pack: "", manifest_path: "",
+            reused_pack_count: 0, admitted_packs: [], archive_paths: [],
+            exports_index: [], parsed_count: 0, typed_count: 0,
+            lowered_count: 0, emitted_count: 0
+        )
+    val cfg_path = repo_root + "/config/build/carbon_lib_packs.sdn"
+    if not file_exists(cfg_path):
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: "prebuilt-error: missing-carbon-lib-packs-config",
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+    val packs_res = prebuilt_parse_carbon_packs_sdn_v1(file_read(cfg_path))
+    if packs_res.is_err():
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: "prebuilt-error: " + packs_res.unwrap_err(),
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+    val closure_res = prebuilt_transitive_pack_closure_v1(packs_res.unwrap(), pack_names)
+    if closure_res.is_err():
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: "prebuilt-error: " + closure_res.unwrap_err(),
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+    val ordered_packs = closure_res.unwrap()
+    val repo_prefix = repo_root + "/"
+    if not prebuilt_dir.starts_with(repo_prefix):
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: "prebuilt-error: prebuilt-dir-outside-repo",
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+
+    var inputs: [DependencyArtifactInputV1] = []
+    var admitted_names: [text] = []
+    var archive_paths: [text] = []
+    var exports_index: [text] = []
+
+    for pack in ordered_packs:
+        if pack.kind != "library":
+            continue
+        val archive_name = prebuilt_expected_archive_name_v1(pack, host)
+        val archive_abs = prebuilt_dir + "/" + archive_name
+        val sidecar_abs = archive_abs + ".lib.sdn"
+        if not file_exists(archive_abs):
+            return PrebuiltTargetDependencyResolutionV1(
+                ok: false, error: "prebuilt-error: ArchiveMissing: " + pack.name,
+                failed_pack: pack.name, manifest_path: "", reused_pack_count: 0,
+                admitted_packs: [], archive_paths: [], exports_index: [],
+                parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+            )
+        val sha_opt = file_hash_sha256(archive_abs)
+        if sha_opt.is_none():
+            return PrebuiltTargetDependencyResolutionV1(
+                ok: false, error: "prebuilt-error: ArchiveUnhashable: " + pack.name,
+                failed_pack: pack.name, manifest_path: "", reused_pack_count: 0,
+                admitted_packs: [], archive_paths: [], exports_index: [],
+                parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+            )
+        val archive_sha = sha_opt.unwrap()
+        val sc_text = if file_exists(sidecar_abs): file_read(sidecar_abs) else: ""
+        val exp_iface = _prebuilt_lookup_pack_pin(expected_pack_names, expected_iface_digests, pack.name)
+        val exp_spec = _prebuilt_lookup_pack_pin(expected_pack_names, expected_spec_digests, pack.name)
+        val verdict = prebuilt_admit_archive_v1(
+            archive_name, archive_sha, sc_text, pack, host, exp_iface, exp_spec
+        )
+        if not verdict.ok:
+            return PrebuiltTargetDependencyResolutionV1(
+                ok: false, error: "prebuilt-error: " + verdict.refusal_code + ": " + pack.name,
+                failed_pack: pack.name, manifest_path: "", reused_pack_count: 0,
+                admitted_packs: [], archive_paths: [], exports_index: [],
+                parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+            )
+        val rel_archive = archive_abs[repo_prefix.len():]
+        inputs.push(DependencyArtifactInputV1(
+            pack.name, "link", rel_archive, "archive",
+            archive_sha, verdict.link_export_digest, verdict.abi_digest
+        ))
+        admitted_names.push(pack.name)
+        archive_paths.push(archive_abs)
+        for exp_sym in verdict.exports_index:
+            exports_index.push(pack.name + ":" + exp_sym)
+
+    val entry_rel = if consumer_entry.starts_with(repo_prefix):
+        consumer_entry[repo_prefix.len():]
+    else:
+        consumer_entry
+    val manifest_digest = if inputs.len() > 1:
+        publish_ordered_dependency_manifest_layer_v2(
+            repo_root, cache_dir, entry_rel, inputs)
+    else:
+        publish_dependency_manifest_layer_v1(
+            repo_root, cache_dir, entry_rel, inputs)
+    if not digest_is_sha256(manifest_digest):
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: manifest_digest,
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+    PrebuiltTargetDependencyResolutionV1(
+        ok: true,
+        error: "",
+        failed_pack: "",
+        manifest_path: cache_dir + "/manifests/" + manifest_digest + ".manifest",
+        reused_pack_count: admitted_names.len(),
+        admitted_packs: admitted_names,
+        archive_paths: archive_paths,
+        exports_index: exports_index,
+        parsed_count: 0,
+        typed_count: 0,
+        lowered_count: 0,
+        emitted_count: 0
+    )
+
+pub fn target_format_prebuilt_work_receipt_v1(res: PrebuiltTargetDependencyResolutionV1) -> text:
+    "prebuilt-libs: ok=" + (if res.ok: "true" else: "false") +
+        " reused=" + res.reused_pack_count.to_text() +
+        " parsed=" + res.parsed_count.to_text() +
+        " typed=" + res.typed_count.to_text() +
+        " lowered=" + res.lowered_count.to_text() +
+        " emitted=" + res.emitted_count.to_text()

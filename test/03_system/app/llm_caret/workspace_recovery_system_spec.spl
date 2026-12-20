@@ -1,0 +1,506 @@
+# @timeout_secs 900 (each scenario starts its own smux owner process on Windows)
+# @cover src/app/llm_caret/agent_workspace.spl 80%
+# @tag: system, llm_caret, tmux, worktree, recovery
+"""
+## Purpose and audience
+
+Operator re-runs and mis-types workspace commands without breaking the team.
+Real operators repeat commands (a second `attach` for an agent that is already
+attached, `session_ensure` from two shells), leave stale directories behind, and
+address agents that do not exist. Each scenario here drives the real
+infrastructure -- a private tmux socket and a throwaway git repository -- and
+asserts what the operator can observe afterwards: how many windows and
+worktrees exist, whether the session survived, and what the CLI's exit status
+and message were. Audience: llm_caret workspace maintainers and release
+verification.
+
+## Operator workflow
+
+Run `simple run test/03_system/app/llm_caret/workspace_recovery_system_spec.spl`
+on a host with `tmux` and `git` on PATH. Every scenario builds its own fixture
+repository under `build/test-artifacts/llm_caret/` and tears it down again.
+
+## Compatibility and limitations
+
+Requires a Unix host with tmux installed; the scenarios drive a real private
+socket, so a tmux-less host fails the environment assertion at the top of the
+affected scenarios rather than silently passing. The CLI scenario shells out
+through `bin/simple run`, so it needs the repo checkout it lives in.
+
+## Verification guidance and troubleshooting
+
+A failure names the observable that moved (window count, worktree list, CLI
+exit status or message). Rerun the single file; leftover sockets or fixture
+directories from a crashed earlier run are removed by each scenario's
+`dir_remove_all` prologue. A red `error no_panes` scenario documents the
+real broadcast-on-dead-session contract gap — keep it red until fixed.
+"""
+# Lifecycle: research doc/01_research/domain/llm_caret_agent_teams.md ;
+# plan doc/03_plan/agent_tasks/llm_caret_agent_teams.md ;
+# architecture doc/04_architecture/app/tools/llm_caret_agent_teams.md ;
+# design doc/05_design/app/llm_caret_embedded_tmux.md
+
+use std.spec.{describe, it, expect, step, pending}
+use app.io.mod.{process_run, dir_create_all, dir_remove_all, dir_exists,
+    file_write, file_exists, file_delete, file_read, cwd, current_time_ms, sleep_ms}
+use app.llm_caret.agent_workspace.{AgentWorkspace, agent_workspace, workspace_available, workspace_backend,
+    session_alive, session_ensure, session_kill, list_panes, capture_pane, send_to_each_pane, pane_split, window_exists, send_to_pane, wait_for_pane_text,
+    worktree_path, worktree_add, worktree_list, agent_attach, agent_detach,
+    workspace_server_alive, workspace_server_address, workspace_server_token_path}
+use os.apps.smux.server.{smux_server_request}
+use std.io.tcp.{TcpListener}
+use std.common.string_core.{bytes_to_text}
+
+use test.support.llm_caret_cli.{caret_cli_program, caret_cli_args}
+
+fn _scratch(name: text) -> text:
+    cwd() + "/build/test-artifacts/llm_caret/workspace_recovery_" + name
+
+fn _fixture_repo(root: text) -> text:
+    val repo = root + "/repo"
+    dir_create_all(repo)
+    process_run("git", ["-C", repo, "init", "-q"])
+    process_run("git", ["-C", repo, "config", "user.email", "caret@test"])
+    process_run("git", ["-C", repo, "config", "user.name", "caret"])
+    file_write(repo + "/README.md", "fixture\n")
+    process_run("git", ["-C", repo, "add", "README.md"])
+    process_run("git", ["-C", repo, "commit", "-q", "-m", "init"])
+    repo
+
+fn _contains(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+# Windows in the session whose name is `name` (tmux allows duplicate names).
+# smux has no window per agent: its equivalent is the panes titled `name`.
+fn _windows_named(ws: AgentWorkspace, name: text) -> i64:
+    var n = 0
+    if workspace_backend() == "smux":
+        for target in list_panes(ws):
+            if target.starts_with(ws.session + ":" + name + "."):
+                n = n + 1
+        return n
+    val fmt = "#" + "{" + "window_name" + "}"
+    val (out, _e, _c) = process_run("tmux", ["-L", ws.socket, "list-windows", "-t", ws.session, "-F", fmt])
+    for line in out.split("\n"):
+        if line.trim() == name:
+            n = n + 1
+    n
+
+describe "LLM Caret workspace recovery and idempotency":
+    # @manual_section: llm-caret-workspace-recovery
+
+    it "session_ensure twice yields one session and no second window":
+        # @req REQ-LLM-CARET-WS-001
+        # @capture(statistics): pane counts after first ensure, second ensure and kill
+        step("Confirm a real pane backend drives the scenarios; an absent one is an environment failure")
+        expect(workspace_available()).to_equal(true)  # oracle: the workspace layer needs a real pane backend (tmux or smux), so an unavailable one is a host defect, not a skip
+        val root = _scratch("ensure")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("rec-ensure-" + current_time_ms().to_text(), repo, root + "/trees")
+        session_kill(ws)
+
+        step("First ensure creates the session with a single bootstrap pane")
+        expect(session_ensure(ws, repo).status).to_equal("ok")
+        expect(session_alive(ws)).to_be(true)
+        expect(list_panes(ws).len()).to_equal(1)  # oracle: one bootstrap pane is the documented shape of a fresh session
+
+        step("Second ensure reports the existing session and adds nothing")
+        val again = session_ensure(ws, repo)
+        expect(again.status).to_equal("ok")
+        expect(again.output).to_equal("exists")
+        expect(list_panes(ws).len()).to_equal(1)  # oracle: idempotency means the second ensure must not open a second pane
+
+        session_kill(ws)
+        expect(session_alive(ws)).to_be(false)
+        dir_remove_all(root)
+
+    it "attaching the same agent twice keeps one worktree and one window":
+        # @req REQ-LLM-CARET-WS-002
+        # @capture(statistics): worktree/window/pane counts across double attach and double detach
+        step("Confirm a real pane backend drives the scenarios; an absent one is an environment failure")
+        expect(workspace_available()).to_equal(true)  # oracle: the workspace layer needs a real pane backend (tmux or smux), so an unavailable one is a host defect, not a skip
+        val root = _scratch("double")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("rec-double-" + current_time_ms().to_text(), repo, root + "/trees")
+        session_kill(ws)
+
+        step("First attach: one worktree registered, one agent window (+ bootstrap window 0)")
+        expect(agent_attach(ws, "agent-a", "").status).to_equal("ok")
+        expect(_contains(worktree_list(ws), worktree_path(ws, "agent-a"))).to_be(true)
+        expect(worktree_list(ws).len()).to_equal(2)  # oracle: main repo plus the one agent worktree is the full list
+        expect(_windows_named(ws, "agent-a")).to_equal(1)  # oracle: one attach opens exactly one named agent window
+        expect(list_panes(ws).len()).to_equal(2)  # oracle: bootstrap pane plus the agent pane
+
+        step("Second attach of the same agent is idempotent: still one worktree, still one window")
+        val again = agent_attach(ws, "agent-a", "")
+        expect(again.status).to_equal("ok")
+        expect(again.output).to_equal("exists")
+        expect(worktree_list(ws).len()).to_equal(2)  # oracle: the duplicate attach must not register a second worktree
+        expect(_windows_named(ws, "agent-a")).to_equal(1)  # oracle: the duplicate attach must not open a second window
+        expect(list_panes(ws).len()).to_equal(2)  # oracle: pane count is unchanged by the duplicate attach
+
+        step("One detach after two attaches leaves zero windows and no worktree for that agent")
+        expect(agent_detach(ws, "agent-a").status).to_equal("ok")
+        expect(_windows_named(ws, "agent-a")).to_equal(0)  # oracle: detach removes the agent's window entirely
+        expect(list_panes(ws).len()).to_equal(1)  # oracle: only the bootstrap pane remains
+        expect(_contains(worktree_list(ws), worktree_path(ws, "agent-a"))).to_be(false)
+        expect(dir_exists(worktree_path(ws, "agent-a"))).to_be(false)
+
+        step("A second detach is now the unknown-agent error, and the session survives")
+        expect(agent_detach(ws, "agent-a").reason).to_equal("kill_window_failed")
+        expect(session_alive(ws)).to_be(true)
+
+        session_kill(ws)
+        dir_remove_all(root)
+
+    it "reports a hand-made directory at the worktree path honestly: it is not a git worktree":
+        # @req REQ-LLM-CARET-WS-003
+        # @capture(statistics): path_occupied refusal plus untouched intruder-directory contents
+        step("An operator (or a crashed run) left a plain directory where agent-p's worktree would go")
+        val root = _scratch("plaindir")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("rec-plaindir-" + current_time_ms().to_text(), repo, root + "/trees")
+        val path = worktree_path(ws, "agent-p")
+        dir_create_all(path)
+        file_write(path + "/stale.txt", "not a worktree\n")
+        expect(dir_exists(path)).to_be(true)
+        expect(_contains(worktree_list(ws), path)).to_be(false)
+
+        step("worktree_add refuses with error path_occupied: a directory git does not list is not a worktree")
+        val r = worktree_add(ws, "agent-p")
+        expect(r.status).to_equal("error")
+        expect(r.reason).to_equal("path_occupied")
+
+        step("git still does not know it, and the operator's directory was neither claimed nor deleted")
+        expect(_contains(worktree_list(ws), path)).to_be(false)
+        expect(worktree_list(ws).len()).to_equal(1)  # oracle: only the fixture repo is registered; the intruder was never claimed
+        expect(file_exists(path + "/README.md")).to_be(false)
+        expect(file_exists(path + "/stale.txt")).to_be(true)
+        dir_remove_all(root)
+
+    it "reports a plain file at the worktree path as path_occupied and leaves the file alone":
+        # @req REQ-LLM-CARET-WS-004
+        # @capture(statistics): path_occupied refusal plus the surviving plain file
+        step("A regular file sits exactly where agent-f's worktree would be created")
+        val root = _scratch("plainfile")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("rec-plainfile-" + current_time_ms().to_text(), repo, root + "/trees")
+        val path = worktree_path(ws, "agent-f")
+        dir_create_all(root + "/trees")
+        file_write(path, "not a directory\n")
+        expect(file_exists(path)).to_be(true)
+
+        step("worktree_add refuses with error path_occupied instead of claiming or replacing it")
+        val r = worktree_add(ws, "agent-f")
+        expect(r.status).to_equal("error")
+        expect(r.reason).to_equal("path_occupied")
+        expect(file_exists(path)).to_be(true)
+        expect(_contains(worktree_list(ws), path)).to_be(false)
+        expect(worktree_list(ws).len()).to_equal(1)  # oracle: only the fixture repo is registered; the file was never claimed
+        dir_remove_all(root)
+
+    it "a second worktree_add for a REAL worktree is still reported as exists":
+        # @req REQ-LLM-CARET-WS-005
+        # @capture(statistics): ok/exists idempotency for a genuinely git-registered worktree
+        step("First add registers the worktree with git")
+        val root = _scratch("realtwice")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("rec-realtwice-" + current_time_ms().to_text(), repo, root + "/trees")
+        expect(worktree_add(ws, "agent-r").status).to_equal("ok")
+        expect(_contains(worktree_list(ws), worktree_path(ws, "agent-r"))).to_be(true)
+
+        step("Second add is idempotent: ok/'exists', still one registered worktree")
+        val again = worktree_add(ws, "agent-r")
+        expect(again.status).to_equal("ok")
+        expect(again.output).to_equal("exists")
+        expect(worktree_list(ws).len()).to_equal(2)  # oracle: main repo plus the one real agent worktree
+        dir_remove_all(root)
+
+    it "detaching an unknown agent is an error and leaves the session and its agents intact":
+        # @req REQ-LLM-CARET-WS-006
+        # @capture(statistics): ghost and prefix detach verdicts plus untouched survivor counts
+        step("Confirm a real pane backend drives the scenarios; an absent one is an environment failure")
+        expect(workspace_available()).to_equal(true)  # oracle: the workspace layer needs a real pane backend (tmux or smux), so an unavailable one is a host defect, not a skip
+        val root = _scratch("unknown")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("rec-unknown-" + current_time_ms().to_text(), repo, root + "/trees")
+        session_kill(ws)
+
+        step("One real agent is attached")
+        expect(agent_attach(ws, "agent-real", "").status).to_equal("ok")
+        expect(list_panes(ws).len()).to_equal(2)  # oracle: bootstrap pane plus the real agent's pane
+
+        step("Detaching an agent that was never attached reports an error, not success")
+        val r = agent_detach(ws, "agent-ghost")
+        expect(r.status).to_equal("error")
+        expect(r.reason).to_equal("kill_window_failed")
+
+        step("A name that is only a PREFIX of the real agent is also unknown (tmux -t matches prefixes)")
+        expect(agent_detach(ws, "agent").status).to_equal("error")
+
+        step("The session and the real agent's window and worktree are untouched")
+        expect(session_alive(ws)).to_be(true)
+        expect(_windows_named(ws, "agent-real")).to_equal(1)  # oracle: the ghost detach must not close the real agent's window
+        expect(list_panes(ws).len()).to_equal(2)  # oracle: both original panes survive the failed detaches
+        expect(_contains(worktree_list(ws), worktree_path(ws, "agent-real"))).to_be(true)
+        expect(dir_exists(worktree_path(ws, "agent-real"))).to_be(true)
+
+        agent_detach(ws, "agent-real")
+        session_kill(ws)
+        dir_remove_all(root)
+
+    it "broadcast on a dead session reaches no pane and the CLI exits 1 with error no_panes":
+        # @req REQ-LLM-CARET-WS-007
+        # @capture(statistics): zero-delivery library result plus the CLI's exit code and message
+        step("Confirm a real pane backend drives the scenarios; an absent one is an environment failure")
+        expect(workspace_available()).to_equal(true)  # oracle: the workspace layer needs a real pane backend (tmux or smux), so an unavailable one is a host defect, not a skip
+        val root = _scratch("dead")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val id = "rec-dead-" + current_time_ms().to_text()
+        val ws = agent_workspace(id, repo, root + "/trees")
+        session_kill(ws)
+        expect(session_alive(ws)).to_be(false)
+
+        step("Library: send_to_each_pane on a session that does not exist reaches zero panes")
+        expect(send_to_each_pane(ws, "echo never").len()).to_equal(0)  # oracle: a dead session has no panes, so zero deliveries is the honest result
+
+        step("CLI: `workspace <id> broadcast ...` exits 1 and prints `error no_panes`")
+        val (out, err, code) = process_run(caret_cli_program("bin/simple"),
+            caret_cli_args(["workspace", id, "broadcast", "echo", "never", "--repo", repo]))
+        expect(code).to_equal(1)  # oracle: the CLI contract is exit status 1 on a no-pane broadcast
+        expect(out + err).to_contain("error no_panes")
+
+        step("The failed broadcast did not create a session as a side effect")
+        expect(session_alive(ws)).to_be(false)
+        dir_remove_all(root)
+
+    it "starts the attach command, rejects ghost windows and addresses panes exactly":
+        # @req REQ-LLM-CARET-WS-008
+        # @capture(statistics): command start proof, ghost split verdict, exact-target verdicts
+        step("Confirm a real pane backend drives the scenarios; an absent one is an environment failure")
+        expect(workspace_available()).to_equal(true)  # oracle: a missing backend is a host defect, not a skip
+        val root = _scratch("exact")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        # Fixed id: the smux owner port derives from it, so a rerun reclaims a leaked owner.
+        val id = "rec-exact"
+        val ws = agent_workspace(id, repo, root + "/trees")
+        session_kill(ws)
+
+        step("attach starts its command: the child writes a file inside the agent worktree")
+        expect(agent_attach(ws, "cmd-a", "echo ran > ran.txt; exec sh -i").status).to_equal("ok")
+        val ran = worktree_path(ws, "cmd-a") + "/ran.txt"
+        val deadline = current_time_ms() + 60000
+        while current_time_ms() < deadline and not file_exists(ran):
+            sleep_ms(250)
+        if not file_exists(ran):
+            print("[evidence] ran.txt missing; cmd-a pane: " + capture_pane(ws, id + ":cmd-a") + " panes: " + list_panes(ws).join(","))
+        expect(file_exists(ran)).to_be(true)  # oracle: the attach command really ran in the agent shell
+
+        step("A split of a window that does not exist is refused and creates no window")
+        expect(pane_split(ws, "ghost", repo).status).to_equal("error")
+        expect(window_exists(ws, "ghost")).to_be(false)
+
+        step("A target is exact: cmd-a.0 reaches cmd-a, cmd-a.7 and a missing agent reach nothing")
+        expect(send_to_pane(ws, id + ":cmd-a.0", "echo EXACT_$((40+2))").status).to_equal("ok")
+        val exact_seen = wait_for_pane_text(ws, id + ":cmd-a", "EXACT_42", 30000)
+        if not exact_seen:
+            print("[evidence] EXACT_42 missing; cmd-a pane: " + capture_pane(ws, id + ":cmd-a") + " panes: " + list_panes(ws).join(","))
+        expect(exact_seen).to_be(true)  # oracle: the shell executed it; the typed text has no EXACT_42
+        expect(send_to_pane(ws, id + ":cmd-a.7", "echo never").status).to_equal("error")
+        expect(send_to_pane(ws, id + ":nobody", "echo never").status).to_equal("error")
+
+        step("A 300-column output line is captured whole, not hard-wrapped")
+        var wide = ""
+        while wide.len() < 300:
+            wide = wide + "W"
+        # The 300 columns are produced by the shell, not typed: readline in a
+        # ConPTY pane echoes typed input at ~0.25 s per character (bug
+        # smux_pane_readline_typed_input_per_char_latency_2026-11-12), so a
+        # 300-char typed command alone exceeds the 30 s window. This step is
+        # about capture, so the typed text stays short and holds no marker.
+        expect(send_to_pane(ws, id + ":cmd-a", "printf %0300d 0|tr 0 W;echo _$((1+1))").status).to_equal("ok")
+        val wide_seen = wait_for_pane_text(ws, id + ":cmd-a", wide + "_2", 30000)
+        if not wide_seen:
+            print("[evidence] wide line missing; cmd-a pane: " + capture_pane(ws, id + ":cmd-a"))
+        expect(wide_seen).to_be(true)  # oracle: 302 printed chars on one captured line
+
+        if workspace_backend() == "smux":
+            step("smux rejects names that would corrupt targets or the owner protocol, and creates nothing")
+            expect(agent_attach(ws, "my agent", "").reason).to_equal("invalid_name")
+            expect(agent_attach(ws, "a.0", "").reason).to_equal("invalid_name")
+            expect(agent_attach(ws, "main", "").reason).to_equal("invalid_name")  # oracle: the owner bootstrap window name is reserved, so it is never reported as an attached agent
+            expect(dir_exists(worktree_path(ws, "my agent"))).to_be(false)
+            expect(dir_exists(worktree_path(ws, "main"))).to_be(false)
+
+        agent_detach(ws, "cmd-a")
+        session_kill(ws)
+        dir_remove_all(root)
+
+    it "a broadcast runs in each pane's own directory, never the caller's or the repo root":
+        # @req REQ-LLM-CARET-WS-009
+        # @capture(statistics): side-effect file locations after one broadcast
+        step("Confirm a real pane backend drives the scenarios; an absent one is an environment failure")
+        expect(workspace_available()).to_equal(true)  # oracle: a missing backend is a host defect, not a skip
+        val root = _scratch("where")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("rec-where", repo, root + "/trees")
+        session_kill(ws)
+        expect(agent_attach(ws, "wa", "").status).to_equal("ok")
+        expect(agent_attach(ws, "wb", "").status).to_equal("ok")
+
+        # A leftover from an earlier failing run would make the oracle below stale.
+        val _stale = file_delete(cwd() + "/bc_probe.txt")
+
+        step("Every pane, the session's first pane included, writes a file where it stands")
+        val reached = send_to_each_pane(ws, "echo BC_OK > bc_probe.txt")
+        expect(reached.len()).to_equal(3)  # oracle: first pane plus two agents
+        val deadline = current_time_ms() + 30000
+        while current_time_ms() < deadline and not (file_exists(worktree_path(ws, "wa") + "/bc_probe.txt") and file_exists(worktree_path(ws, "wb") + "/bc_probe.txt")):
+            sleep_ms(250)
+        sleep_ms(2000)
+        expect(file_exists(worktree_path(ws, "wa") + "/bc_probe.txt")).to_be(true)
+        expect(file_exists(worktree_path(ws, "wb") + "/bc_probe.txt")).to_be(true)
+        expect(file_exists(repo + "/bc_probe.txt")).to_be(false)  # oracle: no pane runs in the repo root
+        expect(file_exists(cwd() + "/bc_probe.txt")).to_be(false)  # oracle: no pane runs in the caller's directory
+
+        session_kill(ws)
+        dir_remove_all(root)
+
+# @manual_section: llm-caret-workspace-owner-auth
+describe "LLM Caret smux owner admits only its own workspace":
+    it "refuses a client without the owner's token and runs nothing":
+        # @req REQ-LLM-CARET-WS-010
+        # @capture(statistics): intruder replies and the absent side-effect file
+        if workspace_backend() != "smux":
+            pending("smux only: tmux serves on a per-user private unix socket (-L), there is no TCP token")
+            return
+        val root = _scratch("intruder")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("rec-intruder", repo, root + "/trees")
+        session_kill(ws)
+        expect(agent_attach(ws, "victim", "").status).to_equal("ok")
+        val addr = workspace_server_address(ws) ?? ""
+        expect(addr.starts_with("127.0.0.1:")).to_be(true)
+
+        step("Guessed, wrong and missing tokens are all refused")
+        val pwned = (root + "/pwned.txt").replace("/", "\\")
+        val payload = "spawn-window " + ws.session + " intruder 80 24 cmd.exe /c echo PWNED> " + pwned
+        for token in ["caret", "0123456789abcdef0123456789abcdef"]:
+            val r = smux_server_request(addr, token, payload)
+            expect(if r.is_ok(): r.unwrap() else: r.unwrap_err()).to_equal("smux: unauthorized")
+        # A frame that starts with the verb carries no token at all.
+        val bare = smux_server_request(addr, "spawn-window", payload.substring(13))
+        expect(if bare.is_ok(): bare.unwrap() else: bare.unwrap_err()).to_equal("smux: unauthorized")
+
+        step("Nothing ran: no file, no intruder window; the owner still serves its workspace")
+        sleep_ms(3000)
+        expect(file_exists(root + "/pwned.txt")).to_be(false)
+        expect(window_exists(ws, "intruder")).to_be(false)
+        expect(window_exists(ws, "victim")).to_be(true)
+
+        step("The token file is readable by the current user only")
+        val tok = workspace_server_token_path(ws) ?? ""
+        expect(file_exists(tok)).to_be(true)
+        val (acl, _e, _c) = process_run("icacls", [tok])
+        expect(acl).not_to_contain("Everyone")
+        expect(acl).not_to_contain("BUILTIN\Users")
+        expect(acl).not_to_contain("Authenticated Users")
+
+        session_kill(ws)
+        dir_remove_all(root)
+
+    it "two workspaces whose ids hash alike never drive or stop each other":
+        # @req REQ-LLM-CARET-WS-011
+        # @capture(statistics): cross-workspace liveness after the other one's kill
+        if workspace_backend() != "smux":
+            pending("smux only: tmux names each workspace's private socket by id, there is no shared port")
+            return
+        val root = _scratch("collide")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        # coll-7 and coll-2890 shared one owner port under the id-only port hash.
+        val a = agent_workspace("coll-7", repo, root + "/trees-a")
+        val b = agent_workspace("coll-2890", repo, root + "/trees-b")
+        session_kill(a)
+        session_kill(b)
+        expect(agent_attach(a, "agent-a", "").status).to_equal("ok")
+
+        step("b sees no session, cannot address a's panes, and its kill leaves a running")
+        expect(session_alive(b)).to_be(false)
+        expect(list_panes(b).len()).to_equal(0)
+        val _k = session_kill(b)
+        expect(session_alive(a)).to_be(true)
+        expect(workspace_server_alive(a)).to_be(true)
+
+        step("b gets its own owner; both run side by side")
+        expect(agent_attach(b, "agent-b", "").status).to_equal("ok")
+        expect(window_exists(a, "agent-b")).to_be(false)
+        expect(window_exists(b, "agent-a")).to_be(false)
+        expect(session_kill(a).status).to_equal("ok")
+        expect(session_alive(b)).to_be(true)
+        expect(session_kill(b).status).to_equal("ok")
+        expect(workspace_server_alive(a)).to_be(false)
+        expect(workspace_server_alive(b)).to_be(false)
+        dir_remove_all(root)
+
+    it "a squatter on the recorded owner port never receives the token":
+        # @req REQ-LLM-CARET-WS-012
+        # @capture(statistics): bytes the squatter received and the CLI verdicts
+        if workspace_backend() != "smux":
+            pending("smux only: tmux serves on a per-user private unix socket (-L), there is no TCP token")
+            return
+        val root = _scratch("squat")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("rec-squat", repo, root + "/trees")
+        session_kill(ws)
+        expect(agent_attach(ws, "victim", "").status).to_equal("ok")
+        val addr = workspace_server_address(ws) ?? ""
+        var token = ""
+        for field in file_read(workspace_server_token_path(ws) ?? "").trim().split(" "):
+            if field.len() == 32:
+                token = field
+
+        step("The owner goes away but its file still names its port; a squatter binds that port")
+        val stopped = smux_server_request(addr, token, "stop-server")
+        expect(stopped.is_ok()).to_be(true)
+        sleep_ms(1500)
+        val bound = TcpListener.bind(addr)
+        expect(bound.is_ok()).to_be(true)
+        var squatter = bound.unwrap()
+
+        step("Every CLI call refuses the squatter instead of authenticating to it")
+        expect(session_alive(ws)).to_be(false)
+        expect(send_to_pane(ws, ws.session + ":victim", "echo hi").status).to_equal("error")
+        expect(workspace_server_alive(ws)).to_be(false)
+
+        step("The squatter got no connection, hence no byte of the token")
+        var received = ""
+        var tries = 0
+        while tries < 20:
+            val got = squatter.accept_timeout(50)
+            if got.is_ok():
+                var s = got.unwrap()
+                val chunk = s.read(4096)
+                if chunk.is_ok():
+                    received = received + bytes_to_text(chunk.unwrap())
+                val _c = s.close()
+            tries = tries + 1
+        expect(received.contains(token)).to_be(false)
+        expect(received).to_equal("")
+        val _l = squatter.close()
+        val _k = session_kill(ws)
+        dir_remove_all(root)

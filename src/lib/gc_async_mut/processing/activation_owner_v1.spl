@@ -1,0 +1,658 @@
+"""Caller-serialized activation for one synchronous SOSIX processing capability."""
+
+use common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket,
+    processing_take_as_result, processing_ticket_snapshot, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile, processing_backend_uses_vulkan_ring}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, PreparedSosixPlan, ProcessingSosixResult,
+    ProcessingVulkanPhysicalDevice, ProcessingVulkanStandbyAdmissionV1, ProcessingVulkanStandbyBindingV1,
+    ProcessingVulkanStandbyCleanupV1,
+    processing_open_vulkan_standby_checked_v1, processing_vulkan_check_reserved_static_standby_v1
+}
+use std.gc_async_mut.processing.tile_aot_activation_v1.{
+    ProcessingTileAotStandbyAttemptV1, processing_open_standby_tile_aot_v1
+}
+use std.gc_async_mut.processing.tile_aot_binding_v1.{
+    ProcessingTileAotDeploymentV1, ProcessingTileAotCleanupV1, processing_retire_tile_aot_cleanup_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.publication_admission_v1.{
+    EnvironmentPublicationAdmissionV1, ENV_PUBLICATION_ADMISSION_SCHEMA_V1
+}
+use std.nogc_sync_mut.composition.environment_variants.signed_native_publication_v1.{
+    environment_validate_signed_native_publication_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.artifact_admission_v1.{
+    artifact_exact_bytes_match_v1, artifact_measured_sha256_matches_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.{
+    BINDING_RUNTIME_OK_V1, BindingRuntimeSessionV1, BindingRuntimeV1,
+    binding_runtime_commit_staged_plan_v1, binding_runtime_validate_session_v1, binding_runtime_release_session_v1,
+    binding_runtime_rollback_staged_plan_v1, binding_runtime_preflight_staged_plan_v1, binding_runtime_session_snapshot_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{PROCESSING_VULKAN_STRICT_STATIC_PROVIDER_ID_V1}
+use std.nogc_sync_mut.composition.provider_generation.{
+    ProviderGenerationManagerV1, provider_generation_active_artifact_sha256_v1, provider_generation_static_service_matches_v1
+}
+use std.nogc_sync_mut.composition.provider_generation_static_image_v1.{provider_generation_static_image_matches_v1}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1, SignatureVerifiedSffiAdmissionV1}
+use std.processing.backend_selection.{processing_selected_backend}
+use std.processing.tile_provider_selection.{processing_selected_tile_aot_required}
+use std.gc_async_mut.processing.live_service_policy_v1.{processing_compiled_signed_live_service_v1}
+use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
+
+struct ActivationProcessingPlanV1:
+    environment_session_id: u64
+    operation: PreparedSosixPlan
+
+struct ProcessingSignedTileActivationV1:
+    deployment: ProcessingTileAotDeploymentV1
+    trust_roots: [SffiAdmissionTrustRootV1]
+    provider_id: KpfId128
+    composition_digest: KpfDigest256
+    registry_revision: u64
+    expected_cuda_identity: i64
+
+class _OwnedProcessingActivationV1:
+    executor: ConfiguredSosixProcessingExecutor
+    lease: BindingRuntimeSessionV1
+    var ticket: ProcessingTicket?
+    var retiring: bool
+    var executor_retired: bool
+
+    static fn create(executor: ConfiguredSosixProcessingExecutor,
+            lease: BindingRuntimeSessionV1) -> _OwnedProcessingActivationV1:
+        _OwnedProcessingActivationV1(executor: executor, lease: lease,
+            ticket: None, retiring: false, executor_retired: false)
+
+    fn owns(candidate: ProcessingTicket) -> bool:
+        match self.ticket:
+            case Some(accepted): processing_tickets_match(accepted, candidate)
+            case None: false
+
+    me take(ticket: ProcessingTicket) -> ProcessingTakeDisposition<ProcessingSosixResult>:
+        match self.executor.take_result_with_disposition(ticket):
+            case ProcessingTakeDisposition.Retained(reason): ProcessingTakeDisposition.Retained(reason)
+            case ProcessingTakeDisposition.Consumed(result):
+                self.ticket = None
+                ProcessingTakeDisposition.Consumed(result)
+
+    me retire(runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1) -> bool:
+        if self.ticket.is_some():
+            return false
+        self.retiring = true
+        if not self.executor_retired:
+            if not self.executor.shutdown():
+                return false
+            self.executor_retired = true
+        binding_runtime_release_session_v1(runtime, manager, self.lease).status == BINDING_RUNTIME_OK_V1
+
+    # Only a departing owner can reach this path. Once its physical close
+    # succeeds, retries only release the retained environment session.
+    me retire_unknown(ticket: ProcessingTicket, runtime: BindingRuntimeV1,
+            manager: ProviderGenerationManagerV1) -> Result<bool, text>:
+        if not self.owns(ticket):
+            return Err("processing-activation-stale-ticket")
+        if not self.executor_retired:
+            match self.executor.quiesce_unknown_ticket_v1(ticket):
+                case Err(reason): return Err(reason)
+                case Ok(_):
+                    self.retiring = true
+                    self.executor_retired = true
+        val released = binding_runtime_release_session_v1(runtime, manager, self.lease)
+        if released.status != BINDING_RUNTIME_OK_V1:
+            return Err("processing-activation-environment-retirement-pending")
+        Ok(true)
+
+# Refused leaves the session with its caller. Both retained outcomes transfer
+# the exact staged session to the activation owner until discard succeeds.
+enum ProcessingVulkanActivationStageV1:
+    Verified
+    Refused(text)
+    CleanupRetained(text)
+
+class _QualifiedVulkanVerificationV1:
+    profile: ProcessingBackendProfile
+    executor: ConfiguredSosixProcessingExecutor
+    binding: ProcessingVulkanStandbyBindingV1
+    validate_reserved: fn() -> Result<(), text>
+
+enum _VulkanVerificationReservationV1:
+    Qualified(_QualifiedVulkanVerificationV1)
+    Failed(ProcessingVulkanStandbyCleanupV1)
+
+class _OwnedVulkanVerificationV1:
+    reservation: _VulkanVerificationReservationV1
+    lease: BindingRuntimeSessionV1
+    var physical_retired: bool
+
+    me retire(runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1) -> bool:
+        if not self.physical_retired:
+            val retired = match self.reservation:
+                case _VulkanVerificationReservationV1.Qualified(verified): verified.executor.shutdown()
+                case _VulkanVerificationReservationV1.Failed(cleanup): cleanup.retire()
+            if not retired:
+                return false
+            self.physical_retired = true
+        binding_runtime_rollback_staged_plan_v1(runtime, manager, self.lease).status == BINDING_RUNTIME_OK_V1
+
+class _OwnedTileAotCleanupV1:
+    lease: BindingRuntimeSessionV1
+    cleanup: ProcessingTileAotCleanupV1
+    var physically_retired: bool
+
+    me retire(runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1) -> bool:
+        if not self.physically_retired:
+            if not processing_retire_tile_aot_cleanup_v1(self.cleanup): return false
+            self.physically_retired = true
+        # Releases this exact session and, when staged, cancels only its
+        # reservation. The current publication and old tickets stay live.
+        binding_runtime_release_session_v1(runtime, manager, self.lease).status == BINDING_RUNTIME_OK_V1
+
+# Retained by the administrative deployer. Ready operations expose only
+# operation closures and never this claim or the activation owner.
+struct ProcessingReadyDeployerClaimV1:
+    identity: i64
+
+class ProcessingActivationOwnerV1:
+    session: SosixCapabilityRef
+    slot_index: u32
+    runtime: BindingRuntimeV1
+    manager: ProviderGenerationManagerV1
+    var standby: _OwnedProcessingActivationV1?
+    var verifying_vulkan: _OwnedVulkanVerificationV1?
+    var cleaning_tile_aot: _OwnedTileAotCleanupV1?
+    var active: _OwnedProcessingActivationV1?
+    var departing: _OwnedProcessingActivationV1?
+    var recovered_unknown: ProcessingTicket?
+    var submissions_closed: bool = false
+    var _ready_deployer_claim_identity: i64 = 0
+
+    # Protocol state has the same single serialized owner as the SOSIX slot.
+    static fn create(session: SosixCapabilityRef, slot_index: u32,
+            runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1) -> ProcessingActivationOwnerV1:
+        val identity = SosixCapabilityRef(slot: session.slot, generation: session.generation)
+        ProcessingActivationOwnerV1(session: identity, slot_index: slot_index,
+            runtime: runtime, manager: manager, standby: None, verifying_vulkan: None, cleaning_tile_aot: None,
+            active: None, departing: None, recovered_unknown: None)
+
+    fn ready_deployer_is_claimed_v1() -> bool:
+        self._ready_deployer_claim_identity > 0
+
+    me claim_ready_deployer_v1() -> Result<ProcessingReadyDeployerClaimV1, text>:
+        if self.ready_deployer_is_claimed_v1() or self.submissions_closed or self.recovered_unknown.is_some():
+            return Err("processing-deployer-requires-fresh-owner")
+        if self.active.is_some() or self.standby.is_some() or self.verifying_vulkan.is_some() or self.cleaning_tile_aot.is_some() or self.departing.is_some():
+            return Err("processing-deployer-requires-fresh-owner")
+        if self.runtime.has_active_plan or self.runtime.staged.is_some():
+            return Err("processing-deployer-requires-fresh-owner")
+        val identity = processing_allocate_owner_generation()
+        if identity <= 0:
+            return Err("processing-deployer-claim-exhausted")
+        self._ready_deployer_claim_identity = identity
+        Ok(ProcessingReadyDeployerClaimV1(identity: identity))
+
+    fn ready_deployer_claim_matches_v1(claim: ProcessingReadyDeployerClaimV1?) -> bool:
+        match claim:
+            case Some(value): value.identity > 0 and value.identity == self._ready_deployer_claim_identity
+            case None: not self.ready_deployer_is_claimed_v1()
+
+    fn _stage_refusal(profile: ProcessingBackendProfile, lease: BindingRuntimeSessionV1) -> text:
+        if processing_backend_uses_vulkan_ring(profile):
+            return "processing-activation-requires-synchronous-profile"
+        self._standby_lease_refusal(lease)
+
+    fn _standby_lease_refusal(lease: BindingRuntimeSessionV1) -> text:
+        if self.submissions_closed:
+            return "processing-activation-admission-closed"
+        if self.standby.is_some() or self.verifying_vulkan.is_some() or self.cleaning_tile_aot.is_some() or self.departing.is_some():
+            return "processing-activation-transition-busy"
+        if val current = self.active:
+            if current.lease.session_id == lease.session_id:
+                return "processing-activation-session-already-owned"
+        if binding_runtime_validate_session_v1(self.runtime, self.manager, lease) != BINDING_RUNTIME_OK_V1:
+            return "processing-activation-environment-session-invalid"
+        ""
+
+    # Acquire with this owner's SOSIX identity. The callback from the compiler
+    # publication owner validates the exact certified row under the ring lease.
+    @unsafe(reason: "retains exclusively staged Vulkan verification resources without publication authority", capabilities: [ffi])
+    me stage_vulkan_verification(profile: ProcessingBackendProfile, lease: BindingRuntimeSessionV1,
+            expected: ProcessingVulkanStandbyBindingV1, validate_reserved: fn() -> Result<(), text>,
+            claim: ProcessingReadyDeployerClaimV1? = None) -> ProcessingVulkanActivationStageV1:
+        if not processing_backend_uses_vulkan_ring(profile):
+            return ProcessingVulkanActivationStageV1.Refused("processing-activation-vulkan-profile-required")
+        if self.submissions_closed:
+            return ProcessingVulkanActivationStageV1.Refused("processing-activation-submissions-closed")
+        if not self.ready_deployer_claim_matches_v1(claim):
+            return ProcessingVulkanActivationStageV1.Refused("processing-activation-deployer-already-owned")
+        val refusal = self._standby_lease_refusal(lease)
+        if refusal != "":
+            return ProcessingVulkanActivationStageV1.Refused(refusal)
+        val staged = match self.runtime.staged:
+            case Some(value): value
+            case None: return ProcessingVulkanActivationStageV1.Refused("processing-activation-environment-not-staged")
+        if staged.session_id != lease.session_id:
+            return ProcessingVulkanActivationStageV1.Refused("processing-activation-environment-not-staged")
+        val retained_lease = binding_runtime_session_snapshot_v1(lease)
+        val physical = ProcessingVulkanPhysicalDevice(
+            device_uuid: expected.identity.device_uuid, driver_uuid: expected.identity.driver_uuid)
+        val binding = ProcessingVulkanStandbyBindingV1(device_token: expected.device_token, identity: physical)
+        val reserved = unsafe(capabilities: [ffi]):
+            processing_open_vulkan_standby_checked_v1(self.session, profile, self.slot_index, binding, validate_reserved, true)
+        match reserved:
+            case ProcessingVulkanStandbyAdmissionV1.Refused(reason):
+                ProcessingVulkanActivationStageV1.Refused(reason)
+            case ProcessingVulkanStandbyAdmissionV1.Admitted(executor):
+                val verified = _QualifiedVulkanVerificationV1(
+                    profile: profile, executor: executor, binding: binding, validate_reserved: validate_reserved)
+                self.verifying_vulkan = Some(_OwnedVulkanVerificationV1(
+                    reservation: _VulkanVerificationReservationV1.Qualified(verified), lease: retained_lease, physical_retired: false))
+                ProcessingVulkanActivationStageV1.Verified
+            case ProcessingVulkanStandbyAdmissionV1.CleanupRequired(cleanup):
+                self.verifying_vulkan = Some(_OwnedVulkanVerificationV1(
+                    reservation: _VulkanVerificationReservationV1.Failed(cleanup), lease: retained_lease, physical_retired: false))
+                ProcessingVulkanActivationStageV1.CleanupRetained(cleanup.reason)
+
+    # Observe promotion preconditions without installing the staged plan or
+    # yielding the executor. The signed verifier is the one retained at open.
+    @unsafe(reason: "rereads the exact signed environment and native ring proofs without committing them", capabilities: [ffi])
+    me preflight_verified_vulkan_standby_v1(claim: ProcessingReadyDeployerClaimV1? = None) -> Result<(), text>:
+        if self.submissions_closed or not self.ready_deployer_claim_matches_v1(claim) or self.standby.is_some() or self.departing.is_some():
+            return Err("processing-activation-vulkan-preflight-transition-unavailable")
+        val held = match self.verifying_vulkan:
+            case Some(value): value
+            case None: return Err("processing-activation-no-vulkan-verification")
+        if held.physical_retired:
+            return Err("processing-activation-vulkan-verification-cleanup-only")
+        val verified = match held.reservation:
+            case _VulkanVerificationReservationV1.Qualified(value): value
+            case _VulkanVerificationReservationV1.Failed(_):
+                return Err("processing-activation-vulkan-verification-cleanup-only")
+        val before = binding_runtime_preflight_staged_plan_v1(self.runtime, self.manager, held.lease)
+        if before.status != BINDING_RUNTIME_OK_V1:
+            return Err(before.reason)
+        val verify = verified.validate_reserved
+        verify()?
+        processing_vulkan_check_reserved_static_standby_v1(verified.executor, verified.binding)?
+        val after = binding_runtime_preflight_staged_plan_v1(self.runtime, self.manager, held.lease)
+        if after.status != BINDING_RUNTIME_OK_V1:
+            return Err(after.reason)
+        Ok(())
+
+    # Caller is the compiler publication owner. The second verifier comes
+    # from its current signed plan, independently of the callable at reserve.
+    @unsafe(reason: "internal cutover of one strict Vulkan reservation using independent signed publication authority", capabilities: [ffi])
+    me promote_verified_vulkan_standby_v1(lease: BindingRuntimeSessionV1,
+            expected: ProcessingVulkanStandbyBindingV1, signed: SignatureVerifiedSffiAdmissionV1,
+            validate_promotion: fn() -> Result<(), text>, claim: ProcessingReadyDeployerClaimV1? = None) -> Result<(), text>:
+        if not processing_compiled_signed_live_service_v1(ProcessingBackendProfile.VulkanStrict):
+            return Err("processing-activation-vulkan-promotion-compiled-route-mismatch")
+        if signed.provider_identity() != PROCESSING_VULKAN_STRICT_STATIC_PROVIDER_ID_V1:
+            return Err("processing-activation-vulkan-signed-provider-mismatch")
+        val held = match self.verifying_vulkan:
+            case Some(value): value
+            case None: return Err("processing-activation-no-vulkan-verification")
+        if held.physical_retired:
+            return Err("processing-activation-vulkan-verification-cleanup-only")
+        val verified = match held.reservation:
+            case _VulkanVerificationReservationV1.Qualified(value): value
+            case _VulkanVerificationReservationV1.Failed(_):
+                return Err("processing-activation-vulkan-verification-cleanup-only")
+        if verified.profile != ProcessingBackendProfile.VulkanStrict or
+           verified.binding.device_token != expected.device_token or
+           verified.binding.identity.device_uuid != expected.identity.device_uuid or
+           verified.binding.identity.driver_uuid != expected.identity.driver_uuid:
+            return Err("processing-activation-vulkan-promotion-reservation-mismatch")
+        if lease.session_id != held.lease.session_id or
+           binding_runtime_validate_session_v1(self.runtime, self.manager, lease) != BINDING_RUNTIME_OK_V1 or
+           lease.facet_bindings.len() != 1 or lease.provider_handles.len() != 1:
+            return Err("processing-activation-vulkan-promotion-session-mismatch")
+        val row = lease.facet_bindings[0]
+        val handle = lease.provider_handles[0]
+        val pinned = provider_generation_active_artifact_sha256_v1(
+            self.manager, handle, row.provider_generation, row.provider_identity.w0)
+        if pinned.is_none() or pinned.unwrap() != signed.artifact_digest():
+            return Err("processing-activation-vulkan-promotion-artifact-mismatch")
+        val image_matches = provider_generation_static_image_matches_v1(
+            self.manager, handle, row.provider_generation, row.provider_identity.w0)?
+        val digest = lease.plan_digest
+        val plan_key = "{digest.w0}/{digest.w1}/{digest.w2}/{digest.w3}"
+        if not image_matches or not provider_generation_static_service_matches_v1(
+                self.manager, handle, row.provider_generation, SOSIX_ID_PROCESSING_EXECUTE, plan_key):
+            return Err("processing-activation-vulkan-promotion-service-mismatch")
+        validate_promotion()?
+        self.preflight_verified_vulkan_standby_v1(claim)?
+
+        # A failed binding commit leaves the original reservation and old
+        # active owner intact. After success there are only local assignments.
+        val candidate = _OwnedProcessingActivationV1.create(verified.executor, held.lease)
+        val committed = binding_runtime_commit_staged_plan_v1(self.runtime, self.manager, held.lease)
+        if committed.status != BINDING_RUNTIME_OK_V1:
+            return Err(committed.reason)
+        self._install_activated_owner_v1(candidate)
+        self.verifying_vulkan = None
+        Ok(())
+
+    # A live environment session is transferred exactly once on success.
+    # The outer deployer verifies the profile/device association and must not
+    # release or mutate a transferred lease. An error leaves it with the caller.
+    @unsafe(reason: "accepts an exclusively transferred environment session for the admitted device route", capabilities: [ffi])
+    me stage_direct(profile: ProcessingBackendProfile, lease: BindingRuntimeSessionV1, claim: ProcessingReadyDeployerClaimV1? = None) -> Result<bool, text>:
+        if not self.ready_deployer_claim_matches_v1(claim): return Err("processing-activation-deployer-already-owned")
+        val refusal = self._stage_refusal(profile, lease)
+        if refusal != "":
+            return Err(refusal)
+        match ConfiguredSosixProcessingExecutor.open(self.session, profile, self.slot_index):
+            case Err(error): Err(error)
+            case Ok(owner):
+                self.standby = Some(_OwnedProcessingActivationV1.create(owner, lease))
+                Ok(true)
+
+    fn _signed_tile_publication_matches_v1(lease: BindingRuntimeSessionV1,
+            outer: EnvironmentPublicationAdmissionV1, deployment: ProcessingTileAotDeploymentV1) -> bool:
+        val plan = outer.plan
+        if outer.schema_version != ENV_PUBLICATION_ADMISSION_SCHEMA_V1 or
+           not artifact_exact_bytes_match_v1(lease.plan_digest, plan.plan_digest) or
+           lease.publication_generation != plan.publication_generation or
+           lease.facet_bindings.len() != lease.provider_handles.len():
+            return false
+        # The outer host generation is a measured session resource. The
+        # inner signed image may be an admitted dependency and need no facet.
+        var root_index = -1
+        for index in 0..lease.facet_bindings.len():
+            val row = lease.facet_bindings[index]
+            if artifact_exact_bytes_match_v1(row.provider_identity, outer.root_provider_identity) and
+               artifact_exact_bytes_match_v1(row.variant_identity, outer.root_variant_identity):
+                if root_index >= 0: return false
+                root_index = index
+        if root_index < 0: return false
+        val root = lease.facet_bindings[root_index]
+        val pinned = provider_generation_active_artifact_sha256_v1(self.manager,
+            lease.provider_handles[root_index], root.provider_generation, root.provider_identity.w0)
+        val pinned_sha256 = match pinned:
+            case Some(value): value
+            case None: return false
+        val identity = deployment.identity
+        val root_is_signed_image = artifact_exact_bytes_match_v1(root.provider_identity, identity.provider_identity) and
+            artifact_exact_bytes_match_v1(root.variant_identity, identity.variant_identity)
+        var root_found = false
+        var image_found = false
+        for evidence in outer.admitted_artifacts:
+            if artifact_exact_bytes_match_v1(evidence.provider_identity, root.provider_identity) and
+               artifact_exact_bytes_match_v1(evidence.variant_identity, root.variant_identity):
+                val digest = evidence.artifact_digest
+                if root_found or evidence.provider_generation != root.provider_generation or
+                   not artifact_exact_bytes_match_v1(evidence.observed_artifact_digest, digest):
+                    return false
+                if root_is_signed_image:
+                    # The image row below and signed publication validation
+                    # join these exact ABI words to the expected image SHA.
+                    if pinned_sha256 != deployment.image.expected.artifact_sha256:
+                        return false
+                elif not artifact_measured_sha256_matches_v1(digest, pinned_sha256):
+                    return false
+                root_found = true
+            if artifact_exact_bytes_match_v1(evidence.provider_identity, identity.provider_identity) and
+               artifact_exact_bytes_match_v1(evidence.variant_identity, identity.variant_identity):
+                if image_found or evidence.provider_generation != identity.provider_generation or
+                   not artifact_exact_bytes_match_v1(evidence.artifact_digest, identity.artifact_digest) or
+                   not artifact_exact_bytes_match_v1(evidence.observed_artifact_digest, identity.artifact_digest):
+                    return false
+                image_found = true
+        root_found and image_found
+
+    @unsafe(reason: "accepts the admitted device route and transfers an exclusive signed activation", capabilities: [ffi, raw_ptr])
+    me stage_required_tile_aot(profile: ProcessingBackendProfile, lease: BindingRuntimeSessionV1,
+            deployment: ProcessingTileAotDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+            provider_id: KpfId128, composition_digest: KpfDigest256, registry_revision: u64,
+            expected_cuda_identity: i64, claim: ProcessingReadyDeployerClaimV1? = None,
+            outer_publication: EnvironmentPublicationAdmissionV1? = None) -> Result<bool, text>:
+        if not self.ready_deployer_claim_matches_v1(claim): return Err("processing-activation-deployer-already-owned")
+        val refusal = self._stage_refusal(profile, lease)
+        if refusal != "":
+            return Err(refusal)
+        if claim.is_some() or outer_publication.is_some():
+            val staged = binding_runtime_preflight_staged_plan_v1(self.runtime, self.manager, lease)
+            if staged.status != BINDING_RUNTIME_OK_V1: return Err(staged.reason)
+        val outer: EnvironmentPublicationAdmissionV1 = outer_publication ?? deployment.publication
+        if not self._signed_tile_publication_matches_v1(lease, outer, deployment):
+            return Err("processing-activation-signed-publication-mismatch")
+        match environment_validate_signed_native_publication_v1(
+                deployment.receipt, deployment.identity, deployment.publication, deployment.image.expected):
+            case Err(error): return Err(error)
+            case Ok(_): pass
+        val opened = unsafe(capabilities: [ffi, raw_ptr]):
+            processing_open_standby_tile_aot_v1(self.session, profile, self.slot_index,
+                deployment, trust_roots, provider_id, composition_digest, registry_revision, expected_cuda_identity)
+        match opened:
+            case ProcessingTileAotStandbyAttemptV1.Refused(error): Err(error)
+            case ProcessingTileAotStandbyAttemptV1.Staged(owner):
+                self.standby = Some(_OwnedProcessingActivationV1.create(owner, binding_runtime_session_snapshot_v1(lease)))
+                Ok(true)
+            case ProcessingTileAotStandbyAttemptV1.Retained(cleanup, error):
+                self.cleaning_tile_aot = Some(_OwnedTileAotCleanupV1(
+                    lease: binding_runtime_session_snapshot_v1(lease), cleanup: cleanup, physically_retired: false))
+                Err(error)
+
+    # A failed stage can transfer the session only for pending cleanup.
+    # Such a session must be drained through discard_standby.
+    fn signed_tile_cleanup_pending_v1(lease: BindingRuntimeSessionV1,
+            claim: ProcessingReadyDeployerClaimV1? = None) -> bool:
+        if not self.ready_deployer_claim_matches_v1(claim): return false
+        if val held = self.cleaning_tile_aot:
+            return held.lease.session_id == lease.session_id and
+                held.lease.publication_generation == lease.publication_generation and
+                artifact_exact_bytes_match_v1(held.lease.plan_digest, lease.plan_digest)
+        false
+
+    # The deployer supplies the exact admitted session and optional signed
+    # publication. Only the configured axes choose which owner to prepare.
+    @unsafe(reason: "transfers the admitted environment and device route to the configured processing owner", capabilities: [ffi, raw_ptr])
+    me stage_selected(lease: BindingRuntimeSessionV1, signed: ProcessingSignedTileActivationV1?,
+            outer_publication: EnvironmentPublicationAdmissionV1? = None) -> Result<bool, text>:
+        if processing_selected_tile_aot_required():
+            if signed.is_none():
+                return Err("tile-aot-required-deployment-unavailable")
+        elif signed.is_some():
+            return Err("tile-aot-deployment-requires-selected-provider")
+        unsafe(capabilities: [ffi, raw_ptr]):
+            self.stage_admitted_profile(processing_selected_backend(), lease, signed, outer_publication)
+
+    # This path is called only by a deployer with an admitted live policy
+    # for this exact environment publication and device route.
+    @unsafe(reason: "transfers the exact live deployment route and exclusive environment session", capabilities: [ffi, raw_ptr])
+    me stage_admitted_profile(profile: ProcessingBackendProfile, lease: BindingRuntimeSessionV1,
+            signed: ProcessingSignedTileActivationV1?, outer_publication: EnvironmentPublicationAdmissionV1? = None) -> Result<bool, text>:
+        match signed:
+            case Some(binding):
+                unsafe(capabilities: [ffi, raw_ptr]):
+                    self.stage_required_tile_aot(profile, lease, binding.deployment, binding.trust_roots,
+                        binding.provider_id, binding.composition_digest, binding.registry_revision,
+                        binding.expected_cuda_identity, None, outer_publication)
+            case None:
+                unsafe(capabilities: [ffi]):
+                    self.stage_direct(profile, lease)
+
+    me _activate(commit_environment: bool) -> Result<bool, text>:
+        if self.submissions_closed:
+            return Err("processing-activation-admission-closed")
+        if self.cleaning_tile_aot.is_some():
+            return Err("processing-activation-tile-cleanup-pending")
+        if self.verifying_vulkan.is_some():
+            return Err("processing-activation-vulkan-verification-only")
+        val candidate = match self.standby:
+            case Some(value): value
+            case None: return Err("processing-activation-no-standby")
+        if candidate.retiring or binding_runtime_validate_session_v1(
+                self.runtime, self.manager, candidate.lease) != BINDING_RUNTIME_OK_V1:
+            return Err("processing-activation-standby-unavailable")
+        if commit_environment:
+            val committed = binding_runtime_commit_staged_plan_v1(self.runtime, self.manager, candidate.lease)
+            if committed.status != BINDING_RUNTIME_OK_V1:
+                return Err(committed.reason)
+        elif candidate.lease.publication_generation != self.runtime.active_publication_generation:
+            return Err("processing-activation-standby-environment-not-current")
+        self._install_activated_owner_v1(candidate)
+        Ok(true)
+
+    me _install_activated_owner_v1(candidate: _OwnedProcessingActivationV1):
+        self.departing = self.active
+        self.active = Some(candidate)
+        self.standby = None
+
+    me activate() -> Result<bool, text>:
+        if self.ready_deployer_is_claimed_v1(): return Err("processing-activation-deployer-already-owned")
+        self._activate(false)
+
+    me activate_staged_environment(claim: ProcessingReadyDeployerClaimV1? = None) -> Result<bool, text>:
+        if not self.ready_deployer_claim_matches_v1(claim): return Err("processing-activation-deployer-already-owned")
+        self._activate(true)
+
+    me discard_standby(claim: ProcessingReadyDeployerClaimV1? = None) -> bool:
+        if not self.ready_deployer_claim_matches_v1(claim): return false
+        if val cleanup = self.cleaning_tile_aot:
+            if not cleanup.retire(self.runtime, self.manager): return false
+            self.cleaning_tile_aot = None
+        if val verification = self.verifying_vulkan:
+            if not verification.retire(self.runtime, self.manager):
+                return false
+            self.verifying_vulkan = None
+        if val owner = self.standby:
+            if not owner.retire(self.runtime, self.manager):
+                return false
+            self.standby = None
+        true
+
+    me drain_departing(claim: ProcessingReadyDeployerClaimV1? = None) -> bool:
+        if not self.ready_deployer_claim_matches_v1(claim): return false
+        if self.cleaning_tile_aot.is_some(): return false
+        if val owner = self.departing:
+            if not owner.retire(self.runtime, self.manager):
+                return false
+            self.departing = None
+        true
+
+    # One retained tombstone per owner. A full tombstone never gets
+    # overwritten or causes a second recovery attempt automatically.
+    me recover_departing_unknown(ticket: ProcessingTicket, claim: ProcessingReadyDeployerClaimV1? = None) -> Result<bool, text>:
+        if not self.ready_deployer_claim_matches_v1(claim): return Err("processing-activation-deployer-already-owned")
+        if self.recovered_unknown.is_some():
+            return Err("processing-activation-unknown-acknowledgement-required")
+        val owner = match self.departing:
+            case Some(value): value
+            case None: return Err("processing-activation-no-departing-owner")
+        _ = self._retain_recovered_unknown(owner, ticket)?
+        self.departing = None
+        Ok(true)
+
+    # An explicit supervisor can retire the last active Unknown during shutdown.
+    # This path never moves the owner through a new publication.
+    me recover_active_unknown_for_shutdown(ticket: ProcessingTicket,
+            claim: ProcessingReadyDeployerClaimV1? = None) -> Result<bool, text>:
+        if not self.ready_deployer_claim_matches_v1(claim): return Err("processing-activation-deployer-already-owned")
+        if not self.submissions_closed: return Err("processing-activation-recovery-requires-closed-admission")
+        if self.recovered_unknown.is_some(): return Err("processing-activation-unknown-acknowledgement-required")
+        val owner = match self.active:
+            case Some(value): value
+            case None: return Err("processing-activation-no-active-owner")
+        _ = self._retain_recovered_unknown(owner, ticket)?
+        self.active = None
+        Ok(true)
+
+    me _retain_recovered_unknown(owner: _OwnedProcessingActivationV1, ticket: ProcessingTicket) -> Result<(), text>:
+        _ = owner.retire_unknown(ticket, self.runtime, self.manager)?
+        self.recovered_unknown = Some(processing_ticket_snapshot(ticket))
+        Ok(())
+
+    fn _is_recovered_unknown(ticket: ProcessingTicket) -> bool:
+        match self.recovered_unknown:
+            case Some(recovered): processing_tickets_match(recovered, ticket)
+            case None: false
+
+    me acknowledge_recovered_unknown(ticket: ProcessingTicket, claim: ProcessingReadyDeployerClaimV1? = None) -> bool:
+        if not self.ready_deployer_claim_matches_v1(claim): return false
+        if not self._is_recovered_unknown(ticket):
+            return false
+        self.recovered_unknown = None
+        true
+
+    # Quiesce both ready entry points, including plans prepared before shutdown.
+    # Accepted tickets still use the ordinary observation and consumption paths.
+    me stop_submissions(claim: ProcessingReadyDeployerClaimV1? = None):
+        if self.ready_deployer_claim_matches_v1(claim):
+            self.submissions_closed = true
+
+    # @allow(primitive_api) Reports exact equality against the active operation preparation binding.
+    pub(package) fn matches_preparation_binding(expected: ProcessingBinding) -> bool:
+        match self.active:
+            case Some(owner): owner.executor.matches_preparation_binding(expected)
+            case None: false
+
+    me prepare(operation: ProcessingCpuOperation) -> Result<ActivationProcessingPlanV1, text>:
+        if self.submissions_closed: return Err("processing-activation-admission-closed")
+        if val owner = self.active:
+            if not owner.retiring:
+                match owner.executor.prepare(operation):
+                    case Err(error): return Err(error)
+                    case Ok(plan):
+                        return Ok(ActivationProcessingPlanV1(
+                            environment_session_id: owner.lease.session_id, operation: plan))
+        Err("processing-activation-no-active-owner")
+
+    me submit(plan: ActivationProcessingPlanV1) -> Result<ProcessingTicket, text>:
+        if self.submissions_closed: return Err("processing-activation-admission-closed")
+        if val owner = self.active:
+            if not owner.retiring and plan.environment_session_id == owner.lease.session_id:
+                match owner.executor.submit(plan.operation):
+                    case Err(error): return Err(error)
+                    case Ok(ticket):
+                        owner.ticket = Some(processing_ticket_snapshot(ticket))
+                        return Ok(ticket)
+        Err("processing-activation-stale-plan")
+
+    fn _ticket_owner(ticket: ProcessingTicket) -> _OwnedProcessingActivationV1?:
+        if val owner = self.active:
+            if owner.owns(ticket):
+                return Some(owner)
+        if val owner = self.departing:
+            if owner.owns(ticket):
+                return Some(owner)
+        None
+
+    me observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
+        if self._is_recovered_unknown(ticket):
+            return Ok(ProcessingObservation.Unknown)
+        match self._ticket_owner(ticket):
+            case Some(owner): owner.executor.observe(ticket)
+            case None: Err("processing-activation-stale-ticket")
+
+    me take_result_with_disposition(ticket: ProcessingTicket) -> ProcessingTakeDisposition<ProcessingSosixResult>:
+        if self._is_recovered_unknown(ticket):
+            return ProcessingTakeDisposition.Retained("processing-activation-unknown-completion")
+        match self._ticket_owner(ticket):
+            case Some(owner): owner.take(ticket)
+            case None: ProcessingTakeDisposition.Retained("processing-activation-stale-ticket")
+
+    me take_result(ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+        processing_take_as_result(self.take_result_with_disposition(ticket))
+
+    me shutdown(claim: ProcessingReadyDeployerClaimV1? = None) -> bool:
+        if not self.ready_deployer_claim_matches_v1(claim): return false
+        if self.recovered_unknown.is_some():
+            return false
+        if not self.discard_standby(claim) or not self.drain_departing(claim):
+            return false
+        if val owner = self.active:
+            if not owner.retire(self.runtime, self.manager):
+                return false
+            self.active = None
+        true
+
+export ProcessingActivationOwnerV1, ActivationProcessingPlanV1, ProcessingSignedTileActivationV1
+export ProcessingVulkanActivationStageV1, ProcessingReadyDeployerClaimV1

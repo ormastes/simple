@@ -1,0 +1,116 @@
+# Vulkan/SPIR-V pluggable-backend refactor (backend_pluggable_arch_audit_2026-12-01):
+# admission routing, structured unavailability, and target-agnostic lowering capabilities.
+
+use std.spec
+use std.spec.step
+use compiler.common.backend_plugin.model.*
+use compiler.common.gpu_target_metadata.{
+    gpu_kernel_lowering_caps, gpu_kernel_lowering_caps_none
+}
+use compiler.semantics.gpu_checker.{
+    GpuKernelTarget, gpu_kernel_target_name, parse_gpu_kernel_target
+}
+use compiler.backend.backend_plugin.loader.{admit_builtin_gpu_backend_v1}
+use compiler.backend.backend.codegen_factory.{CodegenFactory}
+use compiler.backend.backend.backend_types.{BackendKind, compileoptions_default_options}
+use compiler.driver.driver_backend_plugin_selection.{
+    driver_vulkan_admission_request_v1, driver_vulkan_plugin_request_error_v1
+}
+
+fn admitted_vulkan_provider(request: BackendPluginRequestV1) -> text:
+    match admit_builtin_gpu_backend_v1(request):
+        case Ok(receipt): receipt.provider_identity
+        case Err(error): error.code()
+
+describe "vulkan provider admission":
+    it "admits vulkan/spirv through the registry descriptor contract":
+        step("project the driver request and admit it")
+        val request = driver_vulkan_admission_request_v1()
+        expect(request.backend_name).to_equal("vulkan")
+        expect(request.target).to_equal("vulkan-spirv")
+        expect(admitted_vulkan_provider(request)).to_equal("vulkan")
+
+        val portable_target = BackendPluginRequestV1(request.role, request.backend_name,
+            "vulkan", request.cpu, request.features, request.optimization,
+            request.mir_abi_digest, request.required_capabilities,
+            request.plugin_path, request.has_plugin_path)
+        expect(admitted_vulkan_provider(portable_target)).to_equal("vulkan")
+
+    it "rejects an unsupported target through admission, not a driver bypass":
+        step("same request with a host target")
+        val base = driver_vulkan_admission_request_v1()
+        val host = BackendPluginRequestV1(base.role, base.backend_name, "x86_64", base.cpu,
+            base.features, base.optimization, base.mir_abi_digest,
+            base.required_capabilities, base.plugin_path, base.has_plugin_path)
+        expect(admitted_vulkan_provider(host)).to_equal("BACKEND_PLUGIN_TARGET")
+
+    it "rejects an unknown gpu provider name through admission":
+        step("request a non-registered gpu provider")
+        val base = driver_vulkan_admission_request_v1()
+        val unknown = BackendPluginRequestV1(base.role, "unknown-gpu", base.target, base.cpu,
+            base.features, base.optimization, base.mir_abi_digest,
+            base.required_capabilities, base.plugin_path, base.has_plugin_path)
+        expect(admitted_vulkan_provider(unknown)).to_equal("BACKEND_PLUGIN_NOT_FOUND")
+
+    it "driver vulkan/spirv check routes through admission without a bypass":
+        step("builtin vulkan and spirv pass admission; dynamic path stays admissible")
+        expect(driver_vulkan_plugin_request_error_v1("vulkan", "")).to_equal("")
+        expect(driver_vulkan_plugin_request_error_v1("spirv", "")).to_equal("")
+        expect(driver_vulkan_plugin_request_error_v1("vulkan", "/tmp/libsimple_backend_vulkan.so")).to_equal("")
+        expect(driver_vulkan_plugin_request_error_v1("llvm", "")).to_equal("")
+
+describe "vulkan provider unavailable":
+    it "returns a structured early error instead of panicking":
+        step("empty static table")
+        val result = CodegenFactory.try_create_with_table(
+            BackendKind.Vulkan, compileoptions_default_options(), [])
+        match result:
+            case Ok(_): fail("expected structured error")
+            case Err(message): expect(message).to_start_with("PLUG-E-NOTFOUND: backend=vulkan")
+
+describe "target-agnostic gpu lowering capability predicate":
+    it "has zero gpu lowering flags active when not lowering a gpu kernel":
+        step("non-gpu baseline caps")
+        val none_caps = gpu_kernel_lowering_caps_none()
+        val empty_caps = gpu_kernel_lowering_caps("")
+        expect(none_caps.is_gpu_kernel).to_equal(false)
+        expect(none_caps.uses_raw_buffer_params).to_equal(false)
+        expect(none_caps.requires_u32_buffer_abi).to_equal(false)
+        expect(none_caps.prefers_u32_indexing).to_equal(false)
+        expect(none_caps.preserves_narrow_unsigned_binops).to_equal(true)
+        expect(none_caps.immutable_buffer_write_message).to_equal("")
+        expect(empty_caps.is_gpu_kernel).to_equal(false)
+        expect(empty_caps.prefers_u32_indexing).to_equal(false)
+
+    it "projects vulkan and spirv aliases into uniform lowering capabilities":
+        step("vulkan vs spirv vs cuda capability predicates")
+        val vk = gpu_kernel_lowering_caps("vulkan")
+        val spv = gpu_kernel_lowering_caps("spirv")
+        val vk_spv = gpu_kernel_lowering_caps("vulkan-spirv")
+        val cuda = gpu_kernel_lowering_caps("cuda")
+
+        expect(vk.is_gpu_kernel).to_equal(true)
+        expect(vk.uses_raw_buffer_params).to_equal(true)
+        expect(vk.requires_u32_buffer_abi).to_equal(true)
+        expect(vk.prefers_u32_indexing).to_equal(true)
+        expect(vk.preserves_narrow_unsigned_binops).to_equal(false)
+        expect(vk.immutable_buffer_write_message).to_contain("immutable Vulkan storage buffer")
+
+        expect(spv.requires_u32_buffer_abi).to_equal(true)
+        expect(spv.prefers_u32_indexing).to_equal(true)
+        expect(vk_spv.requires_u32_buffer_abi).to_equal(true)
+        expect(vk_spv.prefers_u32_indexing).to_equal(true)
+
+        expect(cuda.is_gpu_kernel).to_equal(true)
+        expect(cuda.uses_raw_buffer_params).to_equal(true)
+        expect(cuda.requires_u32_buffer_abi).to_equal(false)
+        expect(cuda.prefers_u32_indexing).to_equal(false)
+        expect(cuda.preserves_narrow_unsigned_binops).to_equal(true)
+
+    it "preserves gpu_checker target parsing via metadata rows":
+        step("gpu_checker lookup without hardcoded match cases")
+        expect(gpu_kernel_target_name(GpuKernelTarget.Vulkan)).to_equal("vulkan")
+        val parsed = parse_gpu_kernel_target("spirv")
+        expect(parsed.valid).to_equal(true)
+        expect(parsed.normalized_target).to_equal("vulkan")
+        expect(parsed.reason).to_equal("ready")

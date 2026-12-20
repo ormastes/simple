@@ -1,0 +1,323 @@
+# DOM Bridge — UI Widgets to Browser DOM
+#
+# Converts the UI widget tree's HTML output into browser engine DOM nodes.
+# Maps UI events back to widget events and syncs state changes to the DOM.
+
+use std.common.web.node_types.{DomNode, NodeKind, Element, TextNode}
+use std.common.render_scene.css_types.{CSSRule, RsCssDeclaration, RsCssValue, Selector, SelectorPart}
+use std.common.web.event_types.{DomEvent, EventPhase}
+use common.ui.widget.{UIEvent, WidgetNode, WidgetKind}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{css_strip_comments}
+
+# =========================================================================
+# DOM Tree — lightweight wrapper for the bridge output
+# =========================================================================
+
+class DomTree:
+    root: DomNode
+    elements: [Element]
+    text_nodes: [TextNode]
+    css_rules: [CSSRule]
+    next_id: i64
+
+    static fn empty() -> DomTree:
+        val root = DomNode.create(0, NodeKind.Document, -1, "")
+        DomTree(
+            root: root,
+            elements: [],
+            text_nodes: [],
+            css_rules: [],
+            next_id: 1
+        )
+
+# =========================================================================
+# DOM Bridge
+# =========================================================================
+
+class DomBridge:
+    next_id: i64
+
+    static fn new() -> DomBridge:
+        DomBridge(next_id: 1)
+
+    me html_to_dom(html: text, css_text: text) -> DomTree:
+        """Parse HTML string and CSS into a DomTree for the browser renderer.
+
+        Uses a lightweight tag-walk: splits on '<' / '>' to produce
+        DomNode + Element entries.  Full HTML parsing lives in the browser
+        example's parser; this bridge only needs enough fidelity to turn
+        the render_html_tree() output into paintable nodes.
+        """
+        var tree = DomTree.empty()
+        tree.css_rules = self.parse_css_rules(css_text)
+
+        # Build DOM from HTML — walk tag boundaries
+        var elems: [Element] = []
+        var texts: [TextNode] = []
+        var stack: [i64] = [0]  # tag-nesting stack, root = 0
+
+        var pos = 0
+        val html_len = html.byte_len()
+
+        while pos < html_len:
+            val lt = html.index_of("<", pos)
+            if lt < 0:
+                # Remaining text node
+                val remaining = html.substring(pos, html_len)
+                val trimmed = remaining.trim()
+                if trimmed.len() > 0:
+                    val tid = self.next_id
+                    self.next_id = self.next_id + 1
+                    texts.push(TextNode.create(tid, trimmed))
+                break
+
+            # Text before '<'
+            if lt > pos:
+                val text_chunk = html.substring(pos, lt)
+                val trimmed_chunk = text_chunk.trim()
+                if trimmed_chunk.len() > 0:
+                    val tid = self.next_id
+                    self.next_id = self.next_id + 1
+                    texts.push(TextNode.create(tid, trimmed_chunk))
+
+            val gt = html.index_of(">", lt)
+            if gt < 0:
+                break
+
+            val tag_content = html.substring(lt + 1, gt)
+            pos = gt + 1
+
+            if tag_content.starts_with("/"):
+                # Closing tag — pop stack in place (O(1))
+                if stack.len() > 1:
+                    val _ = stack.pop()
+            else:
+                # Opening tag (or self-closing)
+                val is_self_closing = tag_content.ends_with("/")
+                val clean_tag = if is_self_closing:
+                    tag_content.substring(0, tag_content.byte_len() - 1).trim()
+                else:
+                    tag_content.trim()
+
+                val tag_name = extract_tag_name(clean_tag)
+                val nid = self.next_id
+                self.next_id = self.next_id + 1
+
+                val attrs = extract_attributes(clean_tag)
+                val elem = Element(node_id: nid, tag_name: tag_name, attributes: attrs, namespace: "")
+                elems.push(elem)
+
+                if not is_self_closing and not is_void_element(tag_name):
+                    stack.push(nid)
+
+        tree.elements = elems
+        tree.text_nodes = texts
+        tree.next_id = self.next_id
+        return tree
+
+    fn parse_css_rules(css_text: text) -> [CSSRule]:
+        """Lightweight CSS rule extraction.
+
+        Splits on '{' / '}' pairs to produce CSSRule entries with
+        property/value declarations.  Enough for the browser engine's
+        style resolver to compute styles.
+        """
+        val clean_css = css_strip_comments(css_text)
+        var rules: [CSSRule] = []
+        var pos = 0
+        val css_len = clean_css.len()
+
+        while pos < css_len:
+            val brace_open = clean_css.index_of("{", pos)
+            if brace_open < 0:
+                break
+
+            val brace_close = clean_css.index_of("}", brace_open)
+            if brace_close < 0:
+                break
+
+            val selector_text = clean_css[pos:brace_open].trim()
+            val decls_text = clean_css[brace_open + 1:brace_close].trim()
+            pos = brace_close + 1
+
+            if selector_text.len() == 0:
+                continue
+
+            val selector = parse_selector(selector_text)
+            val declarations = parse_declarations(decls_text)
+            val rule = CSSRule(selectors: [selector], declarations: declarations)
+            rules = rules.push(rule)
+
+        return rules
+
+    # --- Event mapping ---
+
+    fn dom_event_to_ui_event(event: DomEvent) -> UIEvent?:
+        """Convert a browser DOM event to a UI widget event."""
+        match event.event_type:
+            "click" | "mousedown":
+                return UIEvent.MouseEvent(x: 0.0, y: 0.0, button: "left", kind: "down")
+            "mouseup":
+                return UIEvent.MouseEvent(x: 0.0, y: 0.0, button: "left", kind: "up")
+            "mousemove" | "mouseover" | "mouseenter" | "mouseleave" | "dragover":
+                return UIEvent.MouseEvent(x: 0.0, y: 0.0, button: "", kind: "move")
+            "dragstart":
+                return UIEvent.MouseEvent(x: 0.0, y: 0.0, button: "left", kind: "down")
+            "drop":
+                return UIEvent.MouseEvent(x: 0.0, y: 0.0, button: "left", kind: "up")
+            "wheel":
+                return UIEvent.ScrollEvent(x: 0.0, y: 0.0, dx: 0.0, dy: 0.0)
+            "keydown" | "keyup":
+                return UIEvent.KeyPress(key: event.event_type)
+            "focus":
+                return UIEvent.FocusEvent(target_id: event.target_id, kind: "focus")
+            "blur":
+                return UIEvent.FocusEvent(target_id: event.target_id, kind: "blur")
+            "input" | "change":
+                return UIEvent.InputChange(target_id: event.target_id, value: "")
+            "submit":
+                return UIEvent.Action(name: "submit")
+            _:
+                return nil
+
+# =========================================================================
+# Helpers
+# =========================================================================
+
+fn extract_tag_name(tag_content: text) -> text:
+    """Extract the tag name from tag content like 'div class=\"foo\"'."""
+    val space_idx = tag_content.index_of(" ", 0)
+    if space_idx < 0:
+        return tag_content.lower()
+    return tag_content.substring(0, space_idx).lower()
+
+fn extract_attributes(tag_content: text) -> Dict<text, text>:
+    """Extract attributes from tag content, preserving spaces inside quoted values."""
+    var attrs: Dict<text, text> = {}
+    val space_idx = tag_content.index_of(" ", 0)
+    if space_idx < 0:
+        return attrs
+
+    val n = tag_content.byte_len()
+    var i = space_idx + 1
+    while i < n:
+        while i < n:
+            val b = tag_content.byte_at(i)
+            if b != 32 and b != 9 and b != 10:
+                break
+            i = i + 1
+        if i >= n:
+            break
+        val name_start = i
+        while i < n:
+            val b = tag_content.byte_at(i)
+            if b == 61 or b == 32 or b == 9:
+                break
+            i = i + 1
+        val name = tag_content.substring(name_start, i).trim()
+        while i < n:
+            val b = tag_content.byte_at(i)
+            if b != 32 and b != 9:
+                break
+            i = i + 1
+        if i < n and tag_content.byte_at(i) == 61:
+            i = i + 1
+            while i < n:
+                val b = tag_content.byte_at(i)
+                if b != 32 and b != 9:
+                    break
+                i = i + 1
+            if i < n and (tag_content.byte_at(i) == 34 or tag_content.byte_at(i) == 39):
+                val quote = tag_content.byte_at(i)
+                i = i + 1
+                val val_start = i
+                while i < n and tag_content.byte_at(i) != quote:
+                    i = i + 1
+                attrs[name] = tag_content.substring(val_start, i)
+                if i < n:
+                    i = i + 1
+            else:
+                val val_start = i
+                while i < n:
+                    val b = tag_content.byte_at(i)
+                    if b == 32 or b == 9:
+                        break
+                    i = i + 1
+                attrs[name] = tag_content.substring(val_start, i)
+        elif name != "":
+            attrs[name] = ""
+    return attrs
+
+fn is_void_element(tag_name: text) -> bool:
+    """Check if an HTML element is void (self-closing by spec)."""
+    match tag_name:
+        "br" | "hr" | "img" | "input" | "meta" | "link" | "area" | "base" | "col" | "embed" | "source" | "track" | "wbr":
+            return true
+        _:
+            return false
+
+fn parse_selector(selector_text: text) -> Selector:
+    """Parse a simple CSS selector string into a Selector."""
+    var parts: [SelectorPart] = []
+    val trimmed = selector_text.trim()
+
+    if trimmed.starts_with("#"):
+        parts = parts.push(SelectorPart.Id(name: trimmed[1:]))
+    elif trimmed.starts_with("."):
+        parts = parts.push(SelectorPart.Class(name: trimmed[1:]))
+    elif trimmed == "*":
+        parts = parts.push(SelectorPart.Universal)
+    else:
+        parts = parts.push(SelectorPart.Type(name: trimmed))
+
+    return Selector(parts: parts)
+
+fn parse_declarations(decls_text: text) -> [RsCssDeclaration]:
+    """Parse CSS declarations like 'color: red; font-size: 14px'."""
+    var decls: [RsCssDeclaration] = []
+    val clean_decls = css_strip_comments(decls_text)
+    val parts = clean_decls.split(";")
+    for part in parts:
+        val trimmed = part.trim()
+        if trimmed.len() == 0:
+            continue
+        val colon_idx = trimmed.index_of(":", 0)
+        if colon_idx < 0:
+            continue
+        val prop = trimmed[0:colon_idx].trim()
+        val val_text = trimmed[colon_idx + 1:].trim()
+
+        val css_val = parse_css_value(val_text)
+        decls = decls.push(RsCssDeclaration(property: prop, value: css_val))
+    return decls
+
+fn parse_css_value(val_text: text) -> RsCssValue:
+    """Parse a CSS value string into a RsCssValue."""
+    # Check for length units
+    if val_text.ends_with("px"):
+        val num_str = val_text[0:val_text.len() - 2]
+        return RsCssValue.Length(v: num_str.to_f64(), unit: "px")
+    if val_text.ends_with("em"):
+        val num_str = val_text[0:val_text.len() - 2]
+        return RsCssValue.Length(v: num_str.to_f64(), unit: "em")
+    if val_text.ends_with("rem"):
+        val num_str = val_text[0:val_text.len() - 3]
+        return RsCssValue.Length(v: num_str.to_f64(), unit: "rem")
+    if val_text.ends_with("%"):
+        val num_str = val_text[0:val_text.len() - 1]
+        return RsCssValue.Percent(v: num_str.to_f64())
+
+    # Check for inherit/initial/unset
+    if val_text == "inherit":
+        return RsCssValue.Keyword(v: val_text)
+    if val_text == "initial":
+        return RsCssValue.Keyword(v: val_text)
+    if val_text == "unset":
+        return RsCssValue.Keyword(v: val_text)
+
+    # Check for hex color
+    if val_text.starts_with("#"):
+        return RsCssValue.Keyword(v: val_text)
+
+    # Default: treat as keyword
+    return RsCssValue.Keyword(v: val_text)

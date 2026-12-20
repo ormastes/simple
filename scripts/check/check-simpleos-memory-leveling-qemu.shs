@@ -1,0 +1,168 @@
+#!/bin/sh
+set -u
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ROOT_DIR="${ROOT_DIR:-$_hs_root}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+[ -f "$ROOT_DIR/scripts/lib/host.shs" ] || { echo "ERROR — nothing was checked (missing host.shs)"; exit 2; }
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT_DIR/scripts/lib/host.shs"
+
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
+
+SIMPLE_BIN="${SIMPLE_BIN:-$ROOT_DIR/bin/simple}"
+QEMU_BIN="${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"
+ENTRY="examples/09_embedded/simple_os/arch/x86_64/memory_leveling_qemu_entry.spl"
+LINKER_SCRIPT="examples/09_embedded/simple_os/arch/x86_64/memory_leveling_qemu.ld"
+OUT_DIR="build/test-artifacts/simpleos-memory-leveling-qemu"
+KERNEL="$OUT_DIR/memory_leveling_qemu.elf"
+SERIAL_LOG="$OUT_DIR/serial.log"
+BUILD_LOG="$OUT_DIR/build.log"
+SWAP_DISK="$OUT_DIR/swap.raw"
+STAGE="$OUT_DIR/source"
+CACHE_DIR="$OUT_DIR/native-cache"
+
+command -v "$QEMU_BIN" >/dev/null 2>&1 || { echo "memory_leveling_qemu_status=blocked reason=qemu-missing"; echo "ERROR — nothing was checked (missing QEMU tool: $QEMU_BIN)"; exit 2; }
+test -x "$SIMPLE_BIN" || { echo "memory_leveling_qemu_status=blocked reason=simple-binary-missing"; echo "ERROR — nothing was checked (missing executable binary: $SIMPLE_BIN)"; exit 2; }
+command -v sha256sum >/dev/null 2>&1 || { echo "memory_leveling_qemu_status=blocked reason=sha256sum-missing"; echo "ERROR — nothing was checked (missing sha256sum)"; exit 2; }
+command -v truncate >/dev/null 2>&1 || { echo "memory_leveling_qemu_status=blocked reason=truncate-missing"; echo "ERROR — nothing was checked (missing truncate)"; exit 2; }
+command -v timeout >/dev/null 2>&1 || { echo "memory_leveling_qemu_status=blocked reason=timeout-missing"; echo "ERROR — nothing was checked (missing timeout)"; exit 2; }
+[ -f "$ENTRY" ] || { echo "memory_leveling_qemu_status=blocked reason=entry-missing"; echo "ERROR — nothing was checked (missing entry: $ENTRY)"; exit 2; }
+[ -f "$LINKER_SCRIPT" ] || { echo "memory_leveling_qemu_status=blocked reason=linker-script-missing"; echo "ERROR — nothing was checked (missing linker script: $LINKER_SCRIPT)"; exit 2; }
+
+COMPILER_KIND="override"
+if [ "$(host_readlink_f "$SIMPLE_BIN")" = "$(host_readlink_f "$ROOT_DIR/bin/simple")" ]; then
+    COMPILER_KIND="canonical"
+fi
+COMPILER_SHA256="$(sha256sum "$SIMPLE_BIN" | cut -d' ' -f1)"
+
+mkdir -p "$OUT_DIR" || { echo "ERROR — nothing was checked (cannot create $OUT_DIR)"; exit 2; }
+truncate -s 8M "$SWAP_DISK" || { echo "ERROR — nothing was checked (truncate swap disk failed)"; exit 2; }
+
+rm -rf "$STAGE" "$CACHE_DIR"
+mkdir -p \
+    "$STAGE/src/lib/nogc_sync_mut" \
+    "$STAGE/src/os/kernel/memory" \
+    "$STAGE/src/os/kernel/arch/x86_64" \
+    "$STAGE/src/os/kernel/interrupts" \
+    "$STAGE/src/os/kernel/types" \
+    "$STAGE/src/os/kernel/scheduler" \
+    "$STAGE/src/os/kernel/ipc" \
+    "$STAGE/src/os/kernel/log" \
+    "$STAGE/examples/09_embedded/simple_os/arch/x86_64/boot" \
+    "$STAGE/examples/09_embedded/simple_os/arch/common/boot"
+cp src/lib/nogc_sync_mut/memory_leveling.spl "$STAGE/src/lib/nogc_sync_mut/"
+for module in memory_leveling_manager memory_leveling_device_adapters memory_leveling_capabilities memory_swap; do
+    cp "src/os/kernel/memory/$module.spl" "$STAGE/src/os/kernel/memory/"
+done
+# Stage interrupt.spl and its dependencies for @export("C") spl_x86_on_kernel_ud2_fault
+cp "src/os/kernel/arch/x86_64/interrupt.spl" "$STAGE/src/os/kernel/arch/x86_64/"
+for module in cpu trap_runtime user_entry; do
+    cp "src/os/kernel/arch/x86_64/$module.spl" "$STAGE/src/os/kernel/arch/x86_64/"
+done
+for module in idt apic pic gdt irq_routing ports; do
+    cp "src/os/kernel/interrupts/$module.spl" "$STAGE/src/os/kernel/interrupts/"
+done
+for module in task_types syscall_types; do
+    cp "src/os/kernel/types/$module.spl" "$STAGE/src/os/kernel/types/"
+done
+cp "src/os/kernel/scheduler/scheduler.spl" "$STAGE/src/os/kernel/scheduler/"
+cp "src/os/kernel/ipc/ipc.spl" "$STAGE/src/os/kernel/ipc/"
+cp "src/os/kernel/ipc/syscall.spl" "$STAGE/src/os/kernel/ipc/"
+cp "src/os/kernel/log/klog.spl" "$STAGE/src/os/kernel/log/"
+cp "$ENTRY" "$STAGE/$ENTRY"
+cp examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c \
+    examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c \
+    examples/09_embedded/simple_os/arch/x86_64/boot/embedded_ssh_host_rsa.h \
+    examples/09_embedded/simple_os/arch/x86_64/boot/embedded_ssh_host_rsa_crt.h \
+    "$STAGE/examples/09_embedded/simple_os/arch/x86_64/boot/"
+cp examples/09_embedded/simple_os/arch/x86_64/boot/crt0.s \
+    examples/09_embedded/simple_os/arch/x86_64/boot/ap_trampoline.s \
+    examples/09_embedded/simple_os/arch/x86_64/boot/enter_user_first.s \
+    examples/09_embedded/simple_os/arch/x86_64/boot/syscall_entry.s \
+    "$STAGE/examples/09_embedded/simple_os/arch/x86_64/boot/"
+cp examples/09_embedded/simple_os/arch/x86_64/boot/curve25519_ring_helper.c \
+    "$STAGE/examples/09_embedded/simple_os/arch/x86_64/boot/"
+mkdir -p "$STAGE/src/compiler_rust/vendor"
+cp -R src/compiler_rust/vendor/ring "$STAGE/src/compiler_rust/vendor/"
+cp examples/09_embedded/simple_os/arch/common/baremetal_runtime.h \
+    examples/09_embedded/simple_os/arch/common/baremetal_min_stdout.h \
+    "$STAGE/examples/09_embedded/simple_os/arch/common/"
+cp examples/09_embedded/simple_os/arch/common/boot/text_codepoint_runtime.h \
+    "$STAGE/examples/09_embedded/simple_os/arch/common/boot/"
+
+STAGED_ENTRY="$STAGE/$ENTRY"
+build_rc=0
+SIMPLE_BOOTSTRAP=1 SIMPLE_LIB="$STAGE/src/lib" \
+    "$SIMPLE_BIN" native-build \
+    --source "$STAGE/src/os" --source "$STAGE/src/lib" \
+    --source "$STAGE/examples/09_embedded/simple_os/arch/x86_64" \
+    --backend cranelift --cpu x86-64-v1 --opt-level=aggressive --log off \
+    --cache-dir "$CACHE_DIR" --threads 1 \
+    --entry-closure --entry "$STAGED_ENTRY" --target x86_64-unknown-none \
+    --output "$KERNEL" --linker-script "$LINKER_SCRIPT" >"$BUILD_LOG" 2>&1 || build_rc=$?
+if [ "$build_rc" -ne 0 ]; then
+    tail -40 "$BUILD_LOG"
+    echo "memory_leveling_qemu_status=fail reason=kernel-build"
+    echo "FAIL — SimpleOS memory-leveling QEMU kernel build failed (rc=$build_rc)"
+    exit 1
+fi
+
+if [ ! -s "$KERNEL" ]; then
+    echo "memory_leveling_qemu_status=fail reason=empty-kernel"
+    echo "FAIL — SimpleOS memory-leveling QEMU kernel artifact is empty: $KERNEL"
+    exit 1
+fi
+sync "$KERNEL"
+sync "$SWAP_DISK"
+
+qemu_rc=0
+timeout 30 "$QEMU_BIN" \
+    -machine q35 -cpu qemu64 -m 256M -kernel "$KERNEL" \
+    -serial file:"$SERIAL_LOG" -monitor none -display none -no-reboot \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on \
+    -drive file="$SWAP_DISK",if=none,format=raw,id=swap0 \
+    -device virtio-blk-pci,drive=swap0,disable-modern=on,disable-legacy=off \
+    -device virtio-gpu-pci >/dev/null 2>&1 || qemu_rc=$?
+
+if [ ! -s "$SERIAL_LOG" ]; then
+    echo "memory_leveling_qemu_status=fail reason=empty-serial-log"
+    echo "FAIL — SimpleOS memory-leveling QEMU produced no serial log (qemu_rc=$qemu_rc)"
+    exit 1
+fi
+
+# QEMU exits non-zero on timeout; we rely on marker detection instead of exit code
+markers_checked=0
+for marker in \
+    "[memory-leveling] config-separation=pass" \
+    "[memory-leveling] swap-roundtrip=pass" \
+    "[memory-leveling] virtio-blk-write-read=complete bytes=512" \
+    "[memory-leveling] gpu-lifecycle=pass backend=virtio-gpu" \
+    "[memory-leveling] virtio-gpu-transfer-flush=complete" \
+    "[memory-leveling] nic-dma-lifecycle=pass" \
+    "[memory-leveling] qemu-capabilities=pass virtio-block=true dma-map-unmap=true physical-migration=unavailable" \
+    "TEST PASSED"
+do
+    if ! grep -Fq "$marker" "$SERIAL_LOG"; then
+        tail -60 "$SERIAL_LOG"
+        echo "memory_leveling_qemu_status=fail reason=missing-marker"
+        echo "FAIL — missing SimpleOS memory-leveling serial marker: $marker"
+        exit 1
+    fi
+    markers_checked=$((markers_checked + 1))
+done
+
+echo "memory_leveling_qemu_compiler=$COMPILER_KIND sha256=$COMPILER_SHA256 path=$SIMPLE_BIN"
+echo "memory_leveling_qemu_status=pass compiler=$COMPILER_KIND"
+echo "PASS — $markers_checked SimpleOS memory-leveling QEMU serial marker(s) verified (compiler=$COMPILER_KIND)"

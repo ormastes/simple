@@ -1,0 +1,92 @@
+extern fn rt_heap_registry_count() -> i64
+extern fn rt_value_as_float(value: any) -> f64
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+var retained: any = 0
+
+fn make_reader() -> fn(any) -> any:
+    val twice: fn(any) -> any = \x:
+        val y = x
+        return y + y
+    twice
+
+fn make_multiplier() -> fn(any) -> any:
+    val times: fn(any) -> any = \x: x * x
+    times
+
+fn choose(keep: bool, multiply: bool) -> fn(any) -> any:
+    if keep:
+        val identity: fn(any) -> any = \x:
+            retained = x
+            return x
+        return identity
+    if multiply:
+        return make_multiplier()
+    make_reader()
+
+fn exercise(keep: bool, multiply: bool, n: i64) -> f64:
+    val f = choose(keep, multiply)
+    val before = rt_heap_registry_count()
+    var i = 0
+    var result = 0.0
+    while i < n:
+        val answer = f(1.5)
+        result = result + rt_value_as_float(answer)
+        i = i + 1
+    val growth = rt_heap_registry_count() - before
+    print("growth={growth} sum={result}")
+    result
+
+fn immediate(keep: bool, multiply: bool, n: i64, scoped: bool) -> f64:
+    val f = choose(keep, multiply)
+    val before = rt_heap_registry_count()
+    if scoped:
+        rt_transient_array_scope_begin()
+    var i = 0
+    var sum = 0.0
+    while i < n:
+        sum = sum + rt_value_as_float(f(1.5))
+        i = i + 1
+    val during = rt_heap_registry_count() - before
+    if scoped:
+        rt_transient_array_scope_end()
+    val after = rt_heap_registry_count() - before
+    print("immediate={sum} during={during} after={after}")
+    sum
+
+fn choose_direct(keep: bool) -> fn(any) -> any:
+    if keep:
+        return choose(true, false)
+    val direct: fn(any) -> any = \x: x + x
+    direct
+
+fn direct_growth(keep: bool) -> i64:
+    val direct = choose_direct(keep)
+    val before = rt_heap_registry_count()
+    val answer = direct(2.5)
+    val delta = rt_heap_registry_count() - before
+    val value = rt_value_as_float(answer)
+    print("direct={value} growth={delta}")
+    delta
+
+fn main() -> i64:
+    immediate(false, false, 64, false)
+    immediate(false, true, 8, false)
+    immediate(true, false, 2, false)
+    immediate(false, false, 3, true)
+    direct_growth(false)
+    exercise(false, false, 64)
+    exercise(false, true, 8)
+    exercise(true, false, 2)
+    val keeper_value = rt_value_as_float(retained)
+    val reader = choose(false, false)
+    val aliased: any = 2.5
+    val answer = reader(aliased)
+    val original = rt_value_as_float(aliased)
+    val doubled = rt_value_as_float(answer)
+    print("kept={keeper_value} original={original} doubled={doubled}")
+    if keeper_value != 1.5 or original != 2.5 or doubled != 5.0:
+        return 1
+    0

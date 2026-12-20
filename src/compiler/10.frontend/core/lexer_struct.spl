@@ -1,0 +1,2445 @@
+# Core Simple — Struct-Based Lexer
+#
+# Struct-based lexer for bootstrap-compatible frontend code.
+# Converts source text into a stream of tokens using a CoreLexer struct
+# with methods, instead of module-level mutable state.
+#
+# Handles indentation tracking, literals, identifiers, keywords,
+# operators, delimiters, and comments.
+#
+# Design: All state in CoreLexer struct fields. Methods modify self.
+# Compatible with the minimal bootstrap subset: no generics, no closures, no lambdas.
+
+use compiler.core.tokens.{keyword_lookup, token_requires_rhs, token_can_end_expr}
+use compiler.core.lexer_chars.{is_digit, is_hex_digit, is_alpha, is_ident_char, is_space}
+use std.string_core.{char_code, char_from_code}
+use std.nogc_async_mut.io.env_ops.{env_set, env_get_nullable}
+use std.nogc_sync_mut.sffi.allocation_owner.{allocation_owner_key_v1, allocation_owner_key_valid_v1}
+
+# Token text is immutable. Reuse common identifier/literal spellings before
+# join allocates another permanently registered no-GC string.
+var core_token_text_intern: {i64: text} = {}
+
+# The dictionary and its strings belong to whichever owner allocated them: a
+# running transient scope, else the live build session (outside a running
+# scope track_transient_heap gives every allocation to the session), else the
+# process. Ending that scope or session frees them, so a dictionary is only
+# usable while its owner is still the one allocating.
+#
+# The owner is recorded as the allocator's signed owner key
+# (allocation_owner_key_v1, the scalar form of allocation_owner_identity_v1):
+# 0 process, +id transient scope, -id build session; ids are never reissued.
+# Every interned lookup in CoreLexer.char_slice compares it with the current
+# key first and takes a fresh dictionary on a mismatch. That covers every
+# lexer entry, lex_init_with_path and direct make_core_lexer users alike
+# (core_reference_tokens_v1, the outline lexer, run_commands, sprof), and an
+# owner change in the middle of one lexer's life. A process-owned (key 0)
+# dictionary is the only one that outlives every scope and session.
+#
+# Filling one dictionary across files' scopes grew its table outside the
+# scopes' accounting: one table per parsed file, 32 MiB over a 4,292-file
+# build (doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md). A lexer
+# inside a running scope therefore takes a dictionary born in that scope,
+# which dies with it. Whoever ends a parse scope still calls
+# core_token_text_intern_reset() after ending it, so the global stops naming
+# freed storage before anything else runs.
+#
+# The owner is kept as a tag, key + 8589934592 (2^33). Every
+# valid key gives a tag in [2^32 + 1, 3 * 2^32 - 1], so tag 0 means "no
+# owner": the initial value, and also what an uninitialised (zeroed) global
+# reads as, so the first lookup always claims a fresh dictionary instead of
+# trusting whatever was allocating at module init. A key outside the valid
+# range never maps onto a recorded tag either. The offset is a literal at
+# every use, not a module val: where module init never runs a val reads 0,
+# and key 0 + 0 would then match tag 0 with no dictionary.
+#
+# Hot path (CoreLexer.char_slice): one owner read plus one compare against the
+# tag. The range check runs only on a mismatch, in claim, which always takes
+# a fresh dictionary (a matching tag was recorded by claim or reset, which
+# both store a dictionary first, so no nil check is needed).
+#
+# Known leak: a replaced dictionary is not freed. A process-owned (key 0) one
+# dropped when a scope or session starts lexing is never reclaimed, one table
+# per paused-scope lexing episode; see
+# doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md.
+var core_token_text_intern_owner_tag: i64 = 0
+
+# Replace the dictionary under the current owner. Call after ending a scope or
+# session whose allocations it may hold. Mutating the old dictionary would
+# itself dereference released storage, so it is replaced, never cleared.
+fn core_token_text_intern_reset() -> ():
+    core_token_text_intern = {}
+    val owner = allocation_owner_key_v1()
+    if allocation_owner_key_valid_v1(owner):
+        core_token_text_intern_owner_tag = owner + 8589934592
+    else:
+        core_token_text_intern_owner_tag = 0
+
+# Slow path, after char_slice found the tag differs from the current owner:
+# take a fresh dictionary under the current owner and return true, or return
+# false with nothing touched when the allocator reports no valid owner (the
+# caller then skips interning).
+fn core_token_text_intern_claim_v1() -> bool:
+    val owner = allocation_owner_key_v1()
+    if not allocation_owner_key_valid_v1(owner):
+        return false
+    core_token_text_intern = {}
+    core_token_text_intern_owner_tag = owner + 8589934592
+    true
+
+# Observation for specs: the recorded owner key (an out-of-range key when no
+# owner is recorded) and the entry count. The count is 0 when the recorded
+# owner is no longer the allocating one: that dictionary is not usable, and
+# is not read.
+fn core_token_text_intern_owner_scope_v1() -> i64:
+    core_token_text_intern_owner_tag - 8589934592
+
+fn core_token_text_intern_size_v1() -> i64:
+    if allocation_owner_key_v1() + 8589934592 != core_token_text_intern_owner_tag:
+        return 0
+    core_token_text_intern.len()
+
+# NOTE: intentionally NOT a free function taking `chars: [text]`. Under the seed
+# interpreter every array argument is scanned element-by-element at bind time
+# (value-type copy check), so passing the whole `source_chars` array here cost
+# O(file) per TOKEN -- quadratic per file. As a method `CoreLexer.chars_match`
+# reads `self.source_chars` in place: O(span). Restored 2026-08-28; pinned by
+# test/01_unit/compiler/frontend/lexer_source_chars_not_passed_per_token_spec.spl
+# and check-perf-regression-tests.shs ("lexer source_chars not an argument").
+# doc/08_tracking/bug/lexer_source_chars_arg_scan_per_token_2026-08-22.md
+
+# Digit-value helpers for string escape decoding (\NNN octal, \xNN hex,
+# \u{...} unicode). Return -1 for non-digits so callers can stop consuming.
+fn lex_escape_hex_value(c: text) -> i64:
+    val lower: text = "0123456789abcdef"
+    val upper: text = "0123456789ABCDEF"
+    for k in 0..16:
+        if lower[k:k+1] == c:
+            return k
+        if upper[k:k+1] == c:
+            return k
+    return -1
+
+fn lex_escape_octal_value(c: text) -> i64:
+    val digits: text = "01234567"
+    for k in 0..8:
+        if digits[k:k+1] == c:
+            return k
+    return -1
+
+var core_last_token_text_slot: [text] = [""]
+var core_last_token_line_slot: [i64] = [0]
+var core_last_token_col_slot: [i64] = [0]
+var core_last_token_suffix_slot: [text] = [""]
+var core_token_env_save_slot: [bool] = [false]
+var core_lexer_brace_warnings: [text] = []
+var core_lexer_brace_warnings_dirty: bool = false
+
+fn core_lexer_note_brace_warning(reason: text, line: i64, col: i64) -> ():
+    # Spelled via char codes: inside a double-quoted string literal `{{` / `}}`
+    # are themselves escapes. Matches Rust seed BRACE_WARNING_CODE.
+    val ob = char_from_code(123)
+    val cb = char_from_code(125)
+    core_lexer_brace_warnings.push(
+        "W-STR-BRACE-001: `" + ob + "` " + reason + " in string literal at line " + str(line) + " column " + str(col) +
+        " is kept as literal text; use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb
+    )
+    core_lexer_brace_warnings_dirty = true
+
+# W-STR-BRACE-002 (seed parity: strings.rs BRACE_ESCAPE_WARNING_CODE): a
+# `{{` / `}}` escape in a plain "..." literal collapses to one brace — the
+# documented escape, but a silent brace loss for JSON/CSS payloads. `brace` is
+# the single brace character; the message names the doubled escape.
+fn core_lexer_note_brace_escape_warning(brace: text, line: i64, col: i64) -> ():
+    val q = char_from_code(34)
+    core_lexer_brace_warnings.push(
+        "W-STR-BRACE-002: `" + brace + brace + "` brace escape in string literal at line " + str(line) + " column " + str(col) +
+        " collapses to a single `" + brace + "`; for literal brace text (JSON/CSS) use a raw string r" + q + "..." + q +
+        " or a triple-quoted " + q + q + q + "..." + q + q + q + " string"
+    )
+    core_lexer_brace_warnings_dirty = true
+
+pub fn core_lexer_brace_warnings_reset() -> ():
+    core_lexer_brace_warnings = []
+    core_lexer_brace_warnings_dirty = false
+
+pub fn core_lexer_brace_warnings_drain() -> [text]:
+    if core_lexer_brace_warnings.len() == 0:
+        core_lexer_brace_warnings_dirty = false
+        return []
+    val out = core_lexer_brace_warnings
+    core_lexer_brace_warnings = []
+    core_lexer_brace_warnings_dirty = true
+    out
+
+@unsafe(reason: "raw transient-owner promotion; false is provider failure", capabilities: [ffi])
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _core_lexer_promote_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _core_lexer_promote_raw<T>(value: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote(value)
+
+# @allow(primitive_api) - returns transient-promotion status bool
+@allow(primitive_api)  # reason: transient-owner promotion returns bool provider status
+pub fn core_lexer_brace_warnings_promote_transient_owner() -> bool:
+    if not core_lexer_brace_warnings_dirty:
+        return true
+    val ok = _core_lexer_promote_raw(core_lexer_brace_warnings)
+    if ok:
+        core_lexer_brace_warnings_dirty = false
+    ok
+
+fn core_token_env_save_set(enabled: bool) -> ():
+    if core_token_env_save_slot.len() == 0:
+        core_token_env_save_slot = [false]
+    core_token_env_save_slot[0] = enabled
+
+fn core_token_env_save_enabled() -> bool:
+    if core_token_env_save_slot.len() == 0:
+        return false
+    core_token_env_save_slot[0]
+
+# True if `value` holds no embedded NUL byte. rt_env_set (Rust env::set_var)
+# panics on an interior NUL (CString::new failure), so a poisoned value must
+# SKIP the env write instead of aborting the compiler — module arrays/slots
+# written unconditionally are the real store, readers are env-first/array-
+# fallback, so skipping is semantics-preserving. Char-by-char via char_code(),
+# not `.contains()`: a NUL-bearing haystack breaks `.contains()` (C-string
+# truncation) — proven by rt_env_set panics on "\033" files (see scan_string
+# below).
+fn env_value_nul_free(value: text) -> bool:
+    # PERF (2026-08-28): scan raw bytes. A NUL codepoint is exactly a NUL byte
+    # in UTF-8, so `byte_at` (O(1) buffer read) is equivalent to the old
+    # `char_code(value[i:i + 1])`, which allocated and registered one
+    # single-byte heap string PER SOURCE BYTE on every lex_init_with_path
+    # (13 M allocations across the 717-file bootstrap closure).
+    var i: i64 = 0
+    val n: i64 = value.byte_len()
+    while i < n:
+        if (value.byte_at(i) as i64) == 0:
+            return false
+        i = i + 1
+    true
+
+fn core_token_text_save(value: text) -> ():
+    if core_token_env_save_enabled() and env_value_nul_free(value):
+        env_set("SIMPLE_BOOTSTRAP_CORE_TOKEN_TEXT", value)
+
+fn core_token_suffix_save(value: text) -> ():
+    if core_last_token_suffix_slot.len() == 0:
+        core_last_token_suffix_slot = [""]
+    core_last_token_suffix_slot[0] = value
+    if core_token_env_save_enabled() and env_value_nul_free(value):
+        env_set("SIMPLE_BOOTSTRAP_CORE_TOKEN_SUFFIX", value)
+
+fn core_token_capture(tok_text: text, line: i64, col: i64) -> ():
+    if core_last_token_text_slot.len() == 0:
+        core_last_token_text_slot = [""]
+    if core_last_token_line_slot.len() == 0:
+        core_last_token_line_slot = [0]
+    if core_last_token_col_slot.len() == 0:
+        core_last_token_col_slot = [0]
+    if core_last_token_suffix_slot.len() == 0:
+        core_last_token_suffix_slot = [""]
+    core_last_token_text_slot[0] = tok_text
+    core_last_token_line_slot[0] = line
+    core_last_token_col_slot[0] = col
+    core_last_token_suffix_slot[0] = ""
+
+fn core_lexer_last_text_get() -> text:
+    if core_last_token_text_slot.len() == 0:
+        return ""
+    core_last_token_text_slot[0]
+
+fn core_lexer_last_line_get() -> i64:
+    if core_last_token_line_slot.len() == 0:
+        return 0
+    core_last_token_line_slot[0]
+
+fn core_lexer_last_col_get() -> i64:
+    if core_last_token_col_slot.len() == 0:
+        return 0
+    core_last_token_col_slot[0]
+
+fn core_lexer_last_suffix_get() -> text:
+    if core_last_token_suffix_slot.len() == 0:
+        return ""
+    core_last_token_suffix_slot[0]
+
+# ===== CoreLexer Struct =====
+
+struct CoreLexer:
+    source: text
+    # Char-indexed view of `source`, built once (O(N)). Every scan reads chars
+    # via this array in O(1), instead of `source[pos:pos+1]` which rebuilds a
+    # full Vec<char> per call (O(N)) -> O(N^2)/file. Per-instance, so nested/
+    # re-entrant lexing is isolated (no shared-cache staleness). Char-indexed
+    # also removes the pos(char)-vs-len(byte) mismatch that stalled the scanner.
+    source_chars: [text]
+    slice_parts: [text]
+    pos: i64
+    line: i64
+    col: i64
+    indent_stack: [i64]
+    pending_dedents: i64
+    at_line_start: bool
+    paren_depth: i64
+    cur_kind: i64
+    cur_text: text
+    cur_line: i64
+    cur_col: i64
+    cur_start: i64
+    # Source provenance for string tokens. Position reconstruction is only a
+    # fallback: staged-native source slicing can lose the raw `r` prefix.
+    cur_no_interp: bool
+    # Stack of paren_depth values recorded by enable_forced_indentation(): a
+    # block-bodied construct (e.g. a `\x:` block lambda) that appears inside a
+    # call's parentheses needs real NEWLINE/INDENT/DEDENT tokens for its own
+    # body even though paren_depth > 0 there. See is_forced_indentation_active.
+    force_indent_bracket_depths: [i64]
+    # Stack of match-arm columns (indent_stack top when a `match` block
+    # opens), pushed/popped by parse_match_arms_common. A line starting with
+    # `|` at or left of the innermost column begins a `| Pat -> expr` arm, so
+    # its Newline/Indent survive; see pipe_line_continues.
+    match_arm_columns: [i64]
+    # ADR-005 char-literal lexer gate (SIMPLE_CHAR_LITERAL_LEXER=1; default OFF).
+    # OFF: `'...'` keeps its legacy string meaning. ON: `'x'` is a char literal.
+    char_literal_mode: bool
+
+# ===== Constructor (free function) =====
+
+fn char_literal_lexer_enabled() -> bool:
+    val v: text = env_get_nullable("SIMPLE_CHAR_LITERAL_LEXER") ?? ""
+    v == "1" or v == "true" or v == "on"
+
+# Explicit gate override for specs and callers that must not depend on the env.
+fn make_core_lexer_char_mode(source: text, on: bool) -> CoreLexer:
+    var lexer = make_core_lexer(source)
+    lexer.char_literal_mode = on
+    lexer
+
+fn make_core_lexer(source: text) -> CoreLexer:
+    CoreLexer(
+        source: source,
+        source_chars: source.chars(),
+        slice_parts: [],
+        pos: 0,
+        line: 1,
+        col: 1,
+        indent_stack: [0],
+        pending_dedents: 0,
+        at_line_start: true,
+        paren_depth: 0,
+        cur_kind: 0,
+        cur_text: "",
+        cur_line: 0,
+        cur_col: 0,
+        cur_start: 0,
+        cur_no_interp: false,
+        force_indent_bracket_depths: [],
+        match_arm_columns: [],
+        char_literal_mode: char_literal_lexer_enabled()
+    )
+
+# ===== CoreLexer Methods =====
+
+impl CoreLexer:
+
+    # ----- Read-only accessors -----
+
+    fn at_end() -> bool:
+        # Char-indexed: pos and length are both in chars, so this is exact
+        # (no byte-vs-char mismatch that previously stalled the scanner).
+        self.pos >= self.source_chars.len()
+
+    fn peek() -> text:
+        if self.pos >= self.source_chars.len():
+            return ""
+        self.source_chars[self.pos]
+
+    fn peek_next() -> text:
+        val next_pos: i64 = self.pos + 1
+        if next_pos >= self.source_chars.len():
+            return ""
+        self.source_chars[next_pos]
+
+    fn peek_at(offset: i64) -> text:
+        val target: i64 = self.pos + offset
+        if target >= self.source_chars.len():
+            return ""
+        self.source_chars[target]
+
+    # ----- G27b: leading-operator line continuation -----
+    #
+    # Mirror of token_requires_rhs (the TRAILING form, G27) and of the
+    # leading-`.`/`|` method-chain rule: a line whose first non-blank
+    # characters spell a binary operator continues the previous logical line,
+    # so its Newline and Indent must both be suppressed.
+    #
+    #     val er = 1.0
+    #         + r
+    #         + r2 / 2.0
+    #
+    # `.` and `|` are deliberately absent — they are handled by the older
+    # leading-dot rule, which has no indent guard. Bare `not` is absent too:
+    # it is a prefix operator as often as it is the head of `not in`.
+
+    fn char_at_pos(p: i64) -> text:
+        if p < 0:
+            return ""
+        if p >= self.source_chars.len():
+            return ""
+        self.source_chars[p]
+
+    # A word operator only continues the line when it is a whole word: `or`
+    # continues, `order` is an ordinary identifier.
+    fn word_boundary_at(p: i64) -> bool:
+        val after: text = self.char_at_pos(p)
+        if after == "":
+            return false
+        if is_alpha(after):
+            return false
+        if is_digit(after):
+            return false
+        if after == "_":
+            return false
+        true
+
+    # Indentation width of the line beginning at `p`, using the same weights
+    # handle_indentation uses (space 1, tab 4, CR zero-width).
+    fn measure_indent_from(p: i64) -> i64:
+        var indent: i64 = 0
+        var i: i64 = p
+        while true:
+            val c: text = self.char_at_pos(i)
+            if c == " ":
+                indent = indent + 1
+                i = i + 1
+            elif c == "\t":
+                indent = indent + 4
+                i = i + 1
+            elif c == "\r":
+                i = i + 1
+            else:
+                break
+        indent
+
+    # Position of the first non-blank char of the line beginning at `p`.
+    fn skip_indent_from(p: i64) -> i64:
+        var i: i64 = p
+        while true:
+            val c: text = self.char_at_pos(i)
+            if c == " " or c == "\t" or c == "\r":
+                i = i + 1
+            else:
+                break
+        i
+
+    # Position of the start of the next non-blank, non-comment line beginning
+    # at `p` (so Newline lookahead matches handle_indentation's blank/comment
+    # skipping).
+    fn next_nonblank_line_from(p: i64) -> i64:
+        var cur: i64 = p
+        val total: i64 = self.source_chars.len()
+        while cur < total:
+            val first: i64 = self.skip_indent_from(cur)
+            val ch: text = self.char_at_pos(first)
+            if ch == "\n":
+                cur = first + 1
+            elif ch == "#":
+                var end_c: i64 = first
+                while end_c < total:
+                    if self.char_at_pos(end_c) == "\n":
+                        end_c = end_c + 1
+                        break
+                    end_c = end_c + 1
+                cur = end_c
+            else:
+                return cur
+        cur
+
+    fn line_starts_binary_op(p: i64) -> bool:
+        val c0: text = self.char_at_pos(p)
+        if c0 == "":
+            return false
+        val c1: text = self.char_at_pos(p + 1)
+        # Two-character forms that a single-character test would misread.
+        if c0 == "=":
+            return c1 == "="
+        if c0 == "!":
+            return c1 == "="
+        if c0 == "?":
+            return c1 == "?"
+        if c0 == "|":
+            return c1 == ">" or c1 == "|"
+        # Same-indent unary ambiguity is diagnosed at the operator after
+        # handle_indentation has advanced past comments and whitespace.
+        if c0 == "+" or c0 == "-" or c0 == "*" or c0 == "/" or c0 == "%":
+            return true
+        if c0 == "<" or c0 == ">" or c0 == "&" or c0 == "^":
+            return true
+        # Word operators.
+        val c2: text = self.char_at_pos(p + 2)
+        if c0 == "a" and c1 == "n" and c2 == "d" and self.word_boundary_at(p + 3):
+            return true
+        if c0 == "o" and c1 == "r" and self.word_boundary_at(p + 2):
+            return true
+        if c0 == "i" and c1 == "n" and self.word_boundary_at(p + 2):
+            return true
+        if c0 == "i" and c1 == "s" and self.word_boundary_at(p + 2):
+            return true
+        if c0 == "a" and c1 == "s" and self.word_boundary_at(p + 2):
+            return true
+        false
+
+    # Guards, in the order they matter (owner decision 2026-11-29,
+    # parser_same_indent_leading_operator_continuation_2026-08-17):
+    #   1. the previous token must be able to END an expression. This is what
+    #      stops `if c:` NEWLINE INDENT `-1` from folding the block body into
+    #      the header.
+    #   2. the continuation line must be at the SAME indent or DEEPER than
+    #      the current logical line (`indent_level >= current_indent`). This
+    #      is what stops an implicit-return `-1` that DEDENTS out of a loop
+    #      body from being folded into the last statement of that body.
+    #   3. the line must actually start with a binary operator.
+    fn leading_op_continues(indent_level: i64, p: i64) -> bool:
+        if not token_can_end_expr(self.cur_kind):
+            return false
+        val stack_len: i64 = self.indent_stack.len()
+        val current_indent: i64 = self.indent_stack[stack_len - 1]
+        if indent_level < current_indent:
+            return false
+        # A negative pattern at the match-arm column starts the next arm.
+        # Both the newline and indentation lookahead must keep this boundary.
+        val arms = self.match_arm_columns.len()
+        if arms > 0 and indent_level == self.match_arm_columns[arms - 1] and self.char_at_pos(p) == "-":
+            return false
+        self.line_starts_binary_op(p)
+
+    # Called only for an otherwise valid leading binary continuation.
+    me ambiguous_unary_line(indent_level: i64, p: i64) -> bool:
+        if indent_level != self.indent_stack[self.indent_stack.len() - 1]:
+            return false
+        if self.paren_depth > 0 and not self.is_forced_indentation_active():
+            return false
+        val op = self.char_at_pos(p)
+        if op != "-" and op != "+" and op != "*" and op != "&":
+            return false
+        val rhs = self.char_at_pos(p + 1)
+        # Keep compound operators such as ** and && intact.
+        if rhs == "" or rhs == "=" or rhs == "#" or rhs == "\n" or rhs == "\r" or is_space(rhs):
+            return false
+        if (op == "*" and rhs == "*") or (op == "&" and rhs == "&") or (op == "-" and rhs == ">"):
+            return false
+        # A cli short flag has a separate field name before the assignment.
+        if op == "-" and is_alpha(rhs) and is_space(self.char_at_pos(p + 2)):
+            var field = self.skip_indent_from(p + 2)
+            if is_alpha(self.char_at_pos(field)) or self.char_at_pos(field) == "_":
+                while is_ident_char(self.char_at_pos(field)):
+                    field = field + 1
+                val eq = self.skip_indent_from(field)
+                if self.char_at_pos(eq) == "=" and self.char_at_pos(eq + 1) != "=":
+                    return false
+        true
+
+    # A line whose first non-blank char is `|` continues the previous logical
+    # line (pattern alternative `case 1 | 2` NEWLINE `| 3:`, or a leading
+    # BitOr operand) unless it begins a `| Pat -> expr` match arm: inside a
+    # `match` block that is a `|` at or left of the arm column. Outside match
+    # blocks the historical rule (prev token can end an expression) holds, so
+    # same-indent BitOr continuation lines keep parsing.
+    fn pipe_line_continues(indent_level: i64) -> bool:
+        if not token_can_end_expr(self.cur_kind):
+            return false
+        val n: i64 = self.match_arm_columns.len()
+        if n > 0 and indent_level <= self.match_arm_columns[n - 1]:
+            return false
+        true
+
+    me push_match_arm_column():
+        val stack_len: i64 = self.indent_stack.len()
+        self.match_arm_columns.push(self.indent_stack[stack_len - 1])
+
+    me pop_match_arm_column():
+        if self.match_arm_columns.len() > 0:
+            self.match_arm_columns.pop()
+
+
+    # Token-text extraction over a [start,end) char range: O(span) via indexed
+    # collection + one join, replacing `source[start:end]` which was O(N) per call.
+    # In-place token-span compare: does source_chars[start:end] spell `value`?
+    # Reads self.source_chars directly (never passed as an argument: under the
+    # tree-walk interpreter an array argument is deep-copied per call, which
+    # made this O(source) per token). PERF (2026-08-28): byte compare instead
+    # of allocating a one-byte slice of `value` per character. Units
+    # (2026-11-07, design text_len_counts_characters): source_chars holds one
+    # CODE POINT per slot while `value` is walked by BYTE offset, so the
+    # token length is `value.byte_len()` consumed one code point's width at a
+    # time; the old `len() != end - start` / `ch.len() != 1` form rejected
+    # every multi-byte token.
+    fn chars_match(start: i64, end: i64, value: text) -> bool:
+        val vlen: i64 = value.byte_len()
+        var off: i64 = 0
+        var i = start
+        while i < end:
+            val ch: text = self.source_chars[i]
+            val w: i64 = ch.byte_len()
+            if off + w > vlen:
+                return false
+            if w == 1:
+                if (ch.byte_at(0) as i64) != (value.byte_at(off) as i64):
+                    return false
+            elif value.substring(off, off + w) != ch:
+                return false
+            off = off + w
+            i = i + 1
+        off == vlen
+
+    fn char_slice(start: i64, end: i64) -> text:
+        # Reusing slice_parts is safe: that caller has already made the value copy.
+        # The fn receiver's local snapshot cannot alias the caller's scratch buffer.
+        var s: i64 = start
+        if s < 0:
+            s = 0
+        var e: i64 = end
+        val n: i64 = self.source_chars.len()
+        if e > n:
+            e = n
+        if e <= s:
+            return ""
+        val span_len = e - s
+        # ponytail: intern short tokens only; widen if profiles show repeated
+        # long lexemes are material to Stage4 memory.
+        # The owner check runs on every interned lookup, so no lexer entry can
+        # reach a dictionary that an ended scope or session freed. Fast path:
+        # one owner read and one compare; claim runs only on a mismatch.
+        if span_len <= 128 and (allocation_owner_key_v1() + 8589934592 == core_token_text_intern_owner_tag or core_token_text_intern_claim_v1()):
+            var hash = span_len + 17
+            var hash_i = s
+            while hash_i < e:
+                hash = (hash * 131 + char_code(self.source_chars[hash_i])) % 2147483647
+                hash_i = hash_i + 1
+            val key = hash * 1000003 + span_len
+            # contains_key + index read, never `.get()`.
+            # See doc/07_guide/language/dict_native_pitfalls.md
+            if core_token_text_intern.contains_key(key):
+                val cached = core_token_text_intern[key]
+                if self.chars_match(s, e, cached):
+                    return cached
+
+            # lint:allow(fn_self_mutator) scratch buffer, consumed by join in this call
+            self.slice_parts.clear()
+            var intern_i = s
+            while intern_i < e:
+                # lint:allow(fn_self_mutator) scratch buffer, consumed by join in this call
+                self.slice_parts.push(self.source_chars[intern_i])
+                intern_i = intern_i + 1
+            val interned = self.slice_parts.join("")
+            core_token_text_intern[key] = interned
+            return interned
+
+        # Keep indexed access for SimpleOS guest compatibility, but join once.
+        # lint:allow(fn_self_mutator) scratch buffer, consumed by join in this call
+        self.slice_parts.clear()
+        var i: i64 = s
+        while i < e:
+            # lint:allow(fn_self_mutator) scratch buffer, consumed by join in this call
+            self.slice_parts.push(self.source_chars[i])
+            i = i + 1
+        self.slice_parts.join("")
+
+    fn token_kind() -> i64:
+        self.cur_kind
+
+    fn token_text() -> text:
+        self.cur_text
+
+    fn token_line() -> i64:
+        self.cur_line
+
+    fn token_col() -> i64:
+        self.cur_col
+
+    # ----- Mutating methods -----
+
+    me advance() -> text:
+        if self.pos >= self.source_chars.len():
+            return ""
+        val c: text = self.source_chars[self.pos]
+        self.pos = self.pos + 1
+        if c == "\n":
+            self.line = self.line + 1
+            self.col = 1
+            self.at_line_start = true
+        else:
+            self.col = self.col + 1
+        c
+
+    me match_char(expected: text) -> bool:
+        if self.pos >= self.source_chars.len():
+            return false
+        if self.source_chars[self.pos] != expected:
+            return false
+        self.pos = self.pos + 1
+        self.col = self.col + 1
+        true
+
+    # ----- Token Construction -----
+
+    me make_token(kind: i64, tok_text: text, start_line: i64, start_col: i64):
+        self.cur_kind = kind
+        self.cur_text = tok_text
+        self.cur_line = start_line
+        self.cur_col = start_col
+        core_token_capture(tok_text, start_line, start_col)
+        # PERF (2026-08-28): the env mirror is the only consumer of the NUL
+        # check, and core_token_text_save is a no-op unless env-save is on,
+        # so the per-token `char_from_code(0)` + `contains` scan is hoisted
+        # behind the same gate. Behaviour with env-save on is unchanged.
+        if core_token_env_save_enabled():
+            val nul = char_from_code(0)
+            if tok_text.contains(nul):
+                core_token_text_save("")
+            else:
+                core_token_text_save(tok_text)
+            env_set("SIMPLE_BOOTSTRAP_CORE_TOKEN_LINE", "{start_line}")
+            env_set("SIMPLE_BOOTSTRAP_CORE_TOKEN_COL", "{start_col}")
+
+    me make_simple(kind: i64, tok_text: text):
+        val sl: i64 = self.line
+        val sc: i64 = self.col
+        self.make_token(kind, tok_text, sl, sc)
+
+    # ----- Skip Whitespace (not newlines) -----
+
+    me skip_spaces():
+        while true:
+            val c: text = self.peek()
+            if c == " ":
+                self.advance()
+            elif c == "\t":
+                self.advance()
+            elif c == "\r":
+                # CRLF tolerance (#145): consume the carriage return so the
+                # following "\n" is lexed as a normal newline.
+                self.advance()
+            else:
+                break
+
+    # ----- Number Scanning -----
+
+    me scan_number():
+        val start: i64 = self.pos
+        val start_line: i64 = self.line
+        val start_col: i64 = self.col
+        self.cur_start = start
+        var is_float: bool = false
+        val src_len: i64 = self.source_chars.len()
+        var pos: i64 = self.pos
+
+        # Check for hex, binary, octal prefix
+        val first: text = if pos < src_len then self.source_chars[pos] else ""
+        if first == "0":
+            val second: text = if pos + 1 < src_len then self.source_chars[pos + 1] else ""
+            if second == "x":
+                # Hex literal
+                pos = pos + 2
+                # `while true`, not `for i in 0..64`: a 64-bit literal written
+                # with underscore separators is longer than 64 chars, and the
+                # bounded loop truncated it mid-digit-run, splitting one
+                # literal into two INT tokens.
+                while true:
+                    if pos >= src_len:
+                        break
+                    val hc: text = self.source_chars[pos]
+                    if hc == "_":
+                        pos = pos + 1
+                    elif is_hex_digit(hc):
+                        pos = pos + 1
+                    else:
+                        break
+                var num_text: text = self.char_slice(start, pos)
+                # Type suffix: 0x10000000u64 / 0x1234_u64 (decimal parity;
+                # the hex-digit loop already stopped at the non-hex alpha).
+                var hex_suffix: text = ""
+                val hxlen: i64 = num_text.len()
+                val after_hex: text = if pos < src_len then self.source_chars[pos] else ""
+                if is_alpha(after_hex):
+                    if hxlen > 0 and num_text[hxlen - 1:hxlen] == "_":
+                        num_text = num_text[0:hxlen - 1]
+                    var hsuf_start: i64 = pos
+                    while true:
+                        if pos >= src_len:
+                            break
+                        if is_ident_char(self.source_chars[pos]):
+                            pos = pos + 1
+                        else:
+                            break
+                    hex_suffix = self.char_slice(hsuf_start, pos)
+                # ROOT FIX (bug mixed_unsigned_float_comparison_llvm_2026-07-16):
+                # make_token() -> core_token_capture() unconditionally resets
+                # core_last_token_suffix_slot to "" (see core_token_capture
+                # below). The decimal-literal suffix path already saves the
+                # suffix AFTER calling make_token() for exactly this reason;
+                # this hex branch previously saved it BEFORE make_token(),
+                # so make_token's internal reset wiped out the real suffix
+                # immediately and every hex literal with a unit suffix
+                # (0x8000000000000000u64) lexed as if it had NO suffix at
+                # all, even though `kind` was still correctly 7.
+                if hex_suffix != "":
+                    self.pos = pos
+                    self.col = self.col + (pos - start)
+                    self.make_token(7, num_text, start_line, start_col)
+                else:
+                    self.pos = pos
+                    self.col = self.col + (pos - start)
+                    self.make_token(1, num_text, start_line, start_col)
+                core_token_suffix_save(hex_suffix)
+                self.cur_text = num_text
+                core_token_text_save(num_text)
+                return
+            if second == "b":
+                # Binary literal
+                pos = pos + 2
+                # Consume the FULL decimal-digit run (not just 0/1), tracking
+                # the first out-of-range digit. Stopping the run at the first
+                # invalid digit (old behavior) split one literal into two
+                # adjacent INT tokens (`0b123` -> INT("0b1") + INT("23")) with
+                # no diagnostic anywhere -- see bug
+                # octal_literal_accepts_digits_8_9_silent_wrong_value_2026-08-08
+                # (binary sibling). Consuming the whole run lets us emit one
+                # real lex error instead.
+                var bad_bin_digit: text = ""
+                var bad_bin_seen: bool = false
+                while true:
+                    if pos >= src_len:
+                        break
+                    val bc: text = self.source_chars[pos]
+                    val is_dec: bool = is_digit(bc)
+                    val is_under: bool = bc == "_"
+                    if is_dec:
+                        val in_range: bool = bc == "0" or bc == "1"
+                        if (not in_range) and (not bad_bin_seen):
+                            bad_bin_digit = bc
+                            bad_bin_seen = true
+                        pos = pos + 1
+                    elif is_under:
+                        pos = pos + 1
+                    else:
+                        break
+                if bad_bin_seen:
+                    val bad_text: text = self.char_slice(start, pos)
+                    self.pos = pos
+                    self.col = self.col + (pos - start)
+                    self.make_token(191, "invalid digit " + bad_bin_digit + " in binary literal " + bad_text, start_line, start_col)
+                    return
+                var num_text: text = self.char_slice(start, pos)
+                # Type suffix: 0b1010u64 / 0b1010_u64. Without this the alpha
+                # run split off as a separate IDENT token and the suffix was
+                # lost entirely — `0b1010u64` lexed as INT + IDENT. Mirrors
+                # the hex branch above; see the make_token/suffix-save ordering
+                # note there (core_token_capture resets the suffix slot, so the
+                # save must come AFTER make_token).
+                var bin_suffix: text = ""
+                val bnlen: i64 = num_text.len()
+                val after_bin: text = if pos < src_len then self.source_chars[pos] else ""
+                if is_alpha(after_bin):
+                    if bnlen > 0 and num_text[bnlen - 1:bnlen] == "_":
+                        num_text = num_text[0:bnlen - 1]
+                    var bsuf_start: i64 = pos
+                    while true:
+                        if pos >= src_len:
+                            break
+                        if is_ident_char(self.source_chars[pos]):
+                            pos = pos + 1
+                        else:
+                            break
+                    bin_suffix = self.char_slice(bsuf_start, pos)
+                self.pos = pos
+                self.col = self.col + (pos - start)
+                if bin_suffix != "":
+                    self.make_token(7, num_text, start_line, start_col)
+                else:
+                    self.make_token(1, num_text, start_line, start_col)
+                core_token_suffix_save(bin_suffix)
+                self.cur_text = num_text
+                core_token_text_save(num_text)
+                return
+            if second == "o":
+                # Octal literal
+                pos = pos + 2
+                # Consume the FULL decimal-digit run (not just 0-7), tracking
+                # the first out-of-range digit. The old `is_digit` check
+                # accepted 8/9 into the run and `parse_int_literal_text` then
+                # accumulated `oct_val*8 + int(oc)` over them, so `0o789`
+                # silently evaluated to 521 with no diagnostic anywhere. See
+                # bug octal_literal_accepts_digits_8_9_silent_wrong_value_2026-08-08.
+                # Narrowing the digit predicate alone would instead SPLIT the
+                # literal into two adjacent INT tokens (untested parser path,
+                # and the same defect class b0f5308993 just eliminated for
+                # suffixes) -- so consume the whole run and emit one real lex
+                # error instead of either silently misparsing or splitting.
+                var bad_oct_digit: text = ""
+                var bad_oct_seen: bool = false
+                while true:
+                    if pos >= src_len:
+                        break
+                    val oc: text = self.source_chars[pos]
+                    val is_dec: bool = is_digit(oc)
+                    val is_under: bool = oc == "_"
+                    if is_dec:
+                        val in_range: bool = oc == "0" or oc == "1" or oc == "2" or oc == "3" or oc == "4" or oc == "5" or oc == "6" or oc == "7"
+                        if (not in_range) and (not bad_oct_seen):
+                            bad_oct_digit = oc
+                            bad_oct_seen = true
+                        pos = pos + 1
+                    elif is_under:
+                        pos = pos + 1
+                    else:
+                        break
+                if bad_oct_seen:
+                    val bad_text: text = self.char_slice(start, pos)
+                    self.pos = pos
+                    self.col = self.col + (pos - start)
+                    self.make_token(191, "invalid digit " + bad_oct_digit + " in octal literal " + bad_text, start_line, start_col)
+                    return
+                var num_text: text = self.char_slice(start, pos)
+                # Type suffix: 0o644u32 / 0o755_u32 — same hole as binary
+                # above. `src/os/apps/coreutils/cp.spl:15` uses `0o644u32`.
+                var oct_suffix: text = ""
+                val onlen: i64 = num_text.len()
+                val after_oct: text = if pos < src_len then self.source_chars[pos] else ""
+                if is_alpha(after_oct):
+                    if onlen > 0 and num_text[onlen - 1:onlen] == "_":
+                        num_text = num_text[0:onlen - 1]
+                    var osuf_start: i64 = pos
+                    while true:
+                        if pos >= src_len:
+                            break
+                        if is_ident_char(self.source_chars[pos]):
+                            pos = pos + 1
+                        else:
+                            break
+                    oct_suffix = self.char_slice(osuf_start, pos)
+                self.pos = pos
+                self.col = self.col + (pos - start)
+                if oct_suffix != "":
+                    self.make_token(7, num_text, start_line, start_col)
+                else:
+                    self.make_token(1, num_text, start_line, start_col)
+                core_token_suffix_save(oct_suffix)
+                self.cur_text = num_text
+                core_token_text_save(num_text)
+                return
+
+        # Decimal number
+        while true:
+            if pos >= src_len:
+                break
+            val dc: text = self.source_chars[pos]
+            val is_d: bool = is_digit(dc)
+            val is_u: bool = dc == "_"
+            val valid: bool = is_d or is_u
+            if valid:
+                pos = pos + 1
+            else:
+                break
+
+        # Check for float
+        val maybe_dot: text = if pos < src_len then self.source_chars[pos] else ""
+        val after_dot: text = if pos + 1 < src_len then self.source_chars[pos + 1] else ""
+        val dot_then_digit: bool = maybe_dot == "."
+        if dot_then_digit:
+            val is_next_dig: bool = is_digit(after_dot)
+            if is_next_dig:
+                is_float = true
+                pos = pos + 1
+                while true:
+                    if pos >= src_len:
+                        break
+                    val fc: text = self.source_chars[pos]
+                    val is_fd: bool = is_digit(fc)
+                    val is_fu: bool = fc == "_"
+                    val fvalid: bool = is_fd or is_fu
+                    if fvalid:
+                        pos = pos + 1
+                    else:
+                        break
+
+        # Check for exponent
+        val exp_c: text = if pos < src_len then self.source_chars[pos] else ""
+        val is_exp_e: bool = exp_c == "e"
+        val is_exp_E: bool = exp_c == "E"
+        val has_exp: bool = is_exp_e or is_exp_E
+        if has_exp:
+            is_float = true
+            pos = pos + 1
+            val sign: text = if pos < src_len then self.source_chars[pos] else ""
+            val is_plus: bool = sign == "+"
+            val is_minus: bool = sign == "-"
+            val has_sign: bool = is_plus or is_minus
+            if has_sign:
+                pos = pos + 1
+            while true:
+                if pos >= src_len:
+                    break
+                val ec: text = self.source_chars[pos]
+                if is_digit(ec):
+                    pos = pos + 1
+                else:
+                    break
+
+        var num_text: text = self.char_slice(start, pos)
+
+        # Unit/type suffix: `10_u8` (underscore form) or `10u8`/`5ms` (direct
+        # alpha, seed lexer parity — an alpha run glued to a number can only
+        # be a suffix, since identifiers cannot start with a digit). Exponent
+        # forms (`1e5`) were consumed above and never reach here with an
+        # alpha follower. Suffix travels via the CORE_TOKEN_SUFFIX env channel.
+        var suffix: text = ""
+        val nlen: i64 = num_text.len()
+        val next_ch: text = if pos < src_len then self.source_chars[pos] else ""
+        if is_alpha(next_ch):
+            if nlen > 0 and num_text[nlen - 1:nlen] == "_":
+                num_text = num_text[0:nlen - 1]
+            var suf_start: i64 = pos
+            while true:
+                if pos >= src_len:
+                    break
+                if is_ident_char(self.source_chars[pos]):
+                    pos = pos + 1
+                else:
+                    break
+            suffix = self.char_slice(suf_start, pos)
+        self.pos = pos
+        self.col = self.col + (pos - start)
+        if suffix != "":
+            if is_float:
+                self.make_token(8, num_text, start_line, start_col)
+            else:
+                self.make_token(7, num_text, start_line, start_col)
+        elif is_float:
+            self.make_token(2, num_text, start_line, start_col)
+        else:
+            self.make_token(1, num_text, start_line, start_col)
+        core_token_suffix_save(suffix)
+        self.cur_text = num_text
+        core_token_text_save(num_text)
+
+    # ----- String Scanning -----
+
+    # Consume remaining characters of a malformed char literal up to the closing
+    # quote on this line (never crossing newline) so token recovery stays clean.
+    me skip_char_literal_rest_on_line() -> bool:
+        while not self.at_end() and self.peek() != "\n":
+            val c: text = self.advance()
+            if c == "'":
+                return true
+        false
+
+    # ----- ADR-005 char literal (gate: SIMPLE_CHAR_LITERAL_LEXER, default OFF) -----
+    # Called with the opening `'` still unconsumed. Emits kind 9 (CharLit) whose
+    # text is the decoded scalar, or kind 191 with a message naming r"...".
+    # Mirrors seed scan_char_literal (src/compiler_rust/parser/src/lexer/strings.rs).
+    me scan_char_literal():
+        val start_line: i64 = self.line
+        val start_col: i64 = self.col
+        self.cur_start = self.pos
+        self.cur_no_interp = true
+        self.advance()
+        val hint: text = "; use r\"...\" for raw text"
+        if self.at_end() or self.peek() == "\n":
+            self.make_token(191, "unterminated char literal" + hint, start_line, start_col)
+            return
+        var value: text = ""
+        val first: text = self.advance()
+        if first == "'":
+            self.make_token(191, "empty char literal ''" + hint, start_line, start_col)
+            return
+        if first == "\\":
+            if self.at_end() or self.peek() == "\n":
+                self.make_token(191, "unterminated char literal" + hint, start_line, start_col)
+                return
+            val esc: text = self.advance()
+            if esc == "n":
+                value = "\n"
+            elif esc == "t":
+                value = "\t"
+            elif esc == "r":
+                value = "\r"
+            elif esc == "\\" or esc == "'" or esc == "\"":
+                value = esc
+            elif esc == "x":
+                # \xNN: one or two hex digits, as scan_string and the seed's
+                # process_hex_escape accept.
+                var hv: i64 = 0
+                var hn: i64 = 0
+                while hn < 2 and lex_escape_hex_value(self.peek()) >= 0:
+                    hv = hv * 16 + lex_escape_hex_value(self.advance())
+                    hn = hn + 1
+                if hn == 0:
+                    self.skip_char_literal_rest_on_line()
+                    self.make_token(191, "invalid escape \\x in char literal" + hint, start_line, start_col)
+                    return
+                value = char_from_code(hv)
+            elif lex_escape_octal_value(esc) >= 0:
+                # \N, \NN, \NNN octal (covers \0). A digit joins only while the
+                # value stays <= 255, as the seed's process_escape does, so
+                # '\777' is two scalars in both front ends.
+                var ov: i64 = lex_escape_octal_value(esc)
+                var on: i64 = 0
+                while on < 2 and lex_escape_octal_value(self.peek()) >= 0 and ov * 8 + lex_escape_octal_value(self.peek()) <= 255:
+                    ov = ov * 8 + lex_escape_octal_value(self.advance())
+                    on = on + 1
+                value = char_from_code(ov)
+            elif esc == "u" and self.peek() == "{{":
+                # ADR-005 spells a char unicode escape only as \u{1-6 hex}; a
+                # bare \uXXXX falls to the invalid-escape arm below, as in the
+                # seed's scan_char_literal.
+                val cp: i64 = self.scan_double_quoted_unicode_escape_v1()
+                if cp < 0:
+                    self.skip_char_literal_rest_on_line()
+                    self.make_token(191, "invalid unicode escape in char literal" + hint, start_line, start_col)
+                    return
+                value = char_from_code(cp)
+            else:
+                self.skip_char_literal_rest_on_line()
+                self.make_token(191, "invalid escape \\" + esc + " in char literal" + hint, start_line, start_col)
+                return
+        else:
+            value = first
+        if self.peek() == "'":
+            self.advance()
+            self.make_token(9, value, start_line, start_col)
+            self.cur_text = value
+            core_token_text_save(value)
+            return
+        # More than one scalar: consume to the closing quote on this line.
+        val closed: bool = self.skip_char_literal_rest_on_line()
+        if closed:
+            self.make_token(191, "char literal holds more than one Unicode scalar" + hint, start_line, start_col)
+        else:
+            self.make_token(191, "unterminated char literal" + hint, start_line, start_col)
+
+    # True when `'` at pos starts a label-like `'ident` with no closing tick on
+    # this line. Those keep the legacy scan path in both gate modes.
+    fn squote_is_label_like() -> bool:
+        val n: i64 = self.source_chars.len()
+        var p: i64 = self.pos + 1
+        if p >= n:
+            return false
+        val c0: text = self.source_chars[p]
+        if not (is_alpha(c0) or c0 == "_"):
+            return false
+        while p < n:
+            val c: text = self.source_chars[p]
+            if c == "\n":
+                return true
+            if c == "'":
+                return false
+            p = p + 1
+        true
+
+    # Called just after the u in a double-quoted string escape. Negative means
+    # malformed syntax or a non-scalar; zero is a valid embedded NUL. Consume
+    # bounded hex digits, never a surrogate pair or a following source token.
+    me scan_double_quoted_unicode_escape_v1() -> i64:
+        val braced = self.peek() == "{{"
+        if braced: self.advance()
+        val limit = if braced: 6 else: 4
+        var count: i64 = 0
+        var value: i64 = 0
+        while count < limit:
+            val digit = lex_escape_hex_value(self.peek())
+            if digit < 0: break
+            value = value * 16 + digit
+            self.advance()
+            count = count + 1
+        if braced:
+            if count == 0 or self.peek() != "}": return -1
+            self.advance()
+        elif count != 4:
+            return -1
+        if value > 0x10FFFF or (value >= 0xD800 and value <= 0xDFFF): return -1
+        value
+
+    me scan_string_suffix() -> text:
+        if self.peek() != "_" or not is_alpha(self.peek_next()):
+            return ""
+        self.advance()
+        val suffix_start = self.pos
+        while not self.at_end() and is_ident_char(self.peek()):
+            self.advance()
+        self.char_slice(suffix_start, self.pos)
+
+    me scan_string():
+        val start_line: i64 = self.line
+        val start_col: i64 = self.col
+        self.cur_start = self.pos
+        val quote: text = self.advance()
+        self.cur_no_interp = quote == "'"
+
+        # Triple-quoted string: """ or ''' — content may span newlines.
+        # Mirrors lex_scan_string in lexer_scanners.spl; without this branch
+        # docstrings lex as `""` + unterminated string (parse errors on every
+        # module with a multi-line docstring).
+        val tq1: text = self.peek()
+        val tq2: text = self.peek_next()
+        val is_tq1: bool = tq1 == quote
+        val is_tq2: bool = tq2 == quote
+        if is_tq1 and is_tq2:
+            self.cur_no_interp = true
+            self.advance()
+            self.advance()
+            val seg_start: i64 = self.pos
+            while true:
+                if self.at_end():
+                    break
+                val c0: text = self.peek()
+                val c1: text = self.peek_next()
+                val c2: text = self.peek_at(2)
+                val close01: bool = c0 == quote and c1 == quote
+                val close_all: bool = close01 and c2 == quote
+                if close_all:
+                    break
+                self.advance()
+            val content: text = self.char_slice(seg_start, self.pos)
+            if not self.at_end():
+                self.advance()
+                self.advance()
+                self.advance()
+            # We are mid-line right after the closing quotes; clear any stale
+            # line-start flag set by newlines consumed inside the string.
+            self.at_line_start = false
+            val string_suffix = self.scan_string_suffix()
+            self.make_token(3, content, start_line, start_col)
+            core_token_suffix_save(string_suffix)
+            self.cur_text = content
+            val nul3 = char_from_code(0)
+            if content.contains(nul3):
+                core_token_text_save("")
+            else:
+                core_token_text_save(content)
+            return
+
+        var parts: [text] = []
+        var done: bool = false
+        var has_nul: bool = false
+        # W-STR-BRACE-002 is reported once per literal (first escape only).
+        var brace_escape_warned: bool = false
+
+        while true:
+            if done:
+                break
+            if self.at_end():
+                self.make_token(191, "unterminated string", start_line, start_col)
+                return
+            val c: text = self.peek()
+            if c == "\n":
+                self.make_token(191, "unterminated string", start_line, start_col)
+                return
+            if c == quote:
+                self.advance()
+                done = true
+            elif c == "\\":
+                val escape_start = self.pos
+                val escape_line = self.line
+                val escape_col = self.col
+                self.advance()
+                val esc: text = self.advance()
+                if esc == "n":
+                    parts.push("\n")
+                elif esc == "t":
+                    parts.push("\t")
+                elif esc == "r":
+                    parts.push("\r")
+                elif esc == "\\":
+                    parts.push("\\")
+                elif esc == "\"":
+                    parts.push("\"")
+                elif esc == "'":
+                    parts.push("'")
+                elif (esc == "{{" or esc == "}}") and not self.cur_no_interp:
+                    # `\{` / `\}` is a bare brace (seed parity). Emit the
+                    # doubled `{{` / `}}` escape so the interpolation pass
+                    # keeps it literal (native_string_backslash_brace_escape_kept_2026-11-26).
+                    parts.push(esc)
+                    parts.push(esc)
+                elif esc == "x":
+                    var hv: i64 = 0
+                    var hn: i64 = 0
+                    for j in 0..2:
+                        val hd: i64 = lex_escape_hex_value(self.peek())
+                        if hd >= 0:
+                            hv = hv * 16 + hd
+                            self.advance()
+                            hn = hn + 1
+                    if hn > 0:
+                        if hv == 0:
+                            has_nul = true
+                        parts.push(char_from_code(hv))
+                    else:
+                        parts.push("\\")
+                        parts.push("x")
+                elif esc == "u":
+                    if quote == "\"":
+                        val scalar = self.scan_double_quoted_unicode_escape_v1()
+                        if scalar < 0:
+                            self.cur_start = escape_start
+                            self.make_token(191, "invalid unicode escape in string literal", escape_line, escape_col)
+                            return
+                        if scalar == 0: has_nul = true
+                        parts.push(char_from_code(scalar))
+                    elif self.peek() == "{{":
+                        self.advance()
+                        var uv: i64 = 0
+                        for j in 0..8:
+                            val ud: i64 = lex_escape_hex_value(self.peek())
+                            if ud >= 0:
+                                uv = uv * 16 + ud
+                                self.advance()
+                        if self.peek() == "}":
+                            self.advance()
+                        if uv == 0:
+                            has_nul = true
+                        parts.push(char_from_code(uv))
+                    else:
+                        parts.push("\\")
+                        parts.push("u")
+                elif lex_escape_octal_value(esc) >= 0:
+                    var ov: i64 = lex_escape_octal_value(esc)
+                    for j in 0..2:
+                        val od: i64 = lex_escape_octal_value(self.peek())
+                        if od < 0 or ov * 8 + od > 255:
+                            break
+                        ov = ov * 8 + od
+                        self.advance()
+                    if ov == 0:
+                        has_nul = true
+                    parts.push(char_from_code(ov))
+                else:
+                    parts.push("\\")
+                    parts.push(esc)
+            elif c == "{{":
+                # G38: "{expr}" interpolation may contain nested strings whose
+                # quotes must not terminate the outer string (seed
+                # scan_fstring_impl parity). `{` immediately followed by a
+                # quote is a literal brace (seed special case). Otherwise
+                # lookahead for the matching `}` tracking brace depth and
+                # nested-string state; if none before end-of-line, the `{`
+                # is a literal brace (CSS/JSON patterns). On success the
+                # whole `{...}` is copied verbatim (inner escapes kept raw
+                # for the downstream interpolation re-parse).
+                val la_next: text = self.peek_next()
+                val la_is_quote: bool = la_next == "\"" or la_next == "'"
+                # `{{`, `{` followed by an escape, and `{` followed by a quote
+                # are literal braces (seed parity: strings.rs, "`{` followed by
+                # an escape" / "`{` followed by a quote"). Emit the `{{` escape
+                # and keep scanning, so the escapes that follow are decoded and
+                # `{` + quote cannot re-open an interpolation hole. Copying the
+                # region verbatim left escapes raw: a native `"a) {\n}"`
+                # carried `\` `n` (native_text_literal_brace_escape_unprocessed_
+                # 2026-11-26).
+                val la_literal_brace: bool = (la_next == "{{" or la_next == "\\" or la_is_quote) and not self.cur_no_interp
+                var la_found: i64 = -1
+                if la_literal_brace:
+                    val brace_line: i64 = self.line
+                    val brace_col: i64 = self.col
+                    self.advance()
+                    if la_next == "{{":
+                        self.advance()
+                        if not brace_escape_warned:
+                            core_lexer_note_brace_escape_warning(char_from_code(123), brace_line, brace_col)
+                            brace_escape_warned = true
+                    elif la_next == "\\":
+                        core_lexer_note_brace_warning("followed by an escape", brace_line, brace_col)
+                    elif la_is_quote:
+                        core_lexer_note_brace_warning("followed by a quote", brace_line, brace_col)
+                    parts.push("{{")
+                    parts.push("{{")
+                elif not la_is_quote:
+                    var la: i64 = self.pos + 1
+                    val src_len: i64 = self.source_chars.len()
+                    var la_depth: i64 = 1
+                    var la_str: text = ""
+                    var la_esc: bool = false
+                    var la_paren: i64 = 0
+                    while true:
+                        if la >= src_len:
+                            break
+                        val lc: text = self.source_chars[la]
+                        if lc == "\n":
+                            break
+                        if la_str != "":
+                            if la_esc:
+                                la_esc = false
+                            elif lc == "\\":
+                                la_esc = true
+                            elif lc == la_str:
+                                la_str = ""
+                        else:
+                            if lc == "\"":
+                                # Bug string_literal_brace_breaks_concat_2026-06-29
+                                # (seed parity: compiler_rust/parser/src/lexer/
+                                # strings.rs `nested_string_may_open`). A nested
+                                # string may only OPEN where an operand is
+                                # expected. Otherwise this quote closes the OUTER
+                                # string — the `{` was a literal brace — and
+                                # continuing would swallow the `+` operators of
+                                # `"p { " + x + " }"` and emit them verbatim.
+                                if not self.fs_nested_string_may_open(self.pos + 1, la, la_paren):
+                                    break
+                                la_str = lc
+                            elif lc == "'":
+                                la_str = lc
+                            elif lc == "{{":
+                                la_depth = la_depth + 1
+                            elif lc == "(" or lc == "[":
+                                la_paren = la_paren + 1
+                            elif lc == ")" or lc == "]":
+                                la_paren = la_paren - 1
+                            elif lc == "}":
+                                la_depth = la_depth - 1
+                                if la_depth == 0:
+                                    la_found = la
+                                    break
+                        la = la + 1
+                if la_found >= 0:
+                    while true:
+                        if self.pos > la_found:
+                            break
+                        parts.push(self.advance())
+                elif not la_literal_brace:
+                    parts.push(self.advance())
+            elif c == "}}" and self.peek_next() == "}}" and not self.cur_no_interp:
+                # `}}` escape: kept doubled for the interpolation pass, which
+                # collapses it to one `}` (documented escape). Advise r"..."
+                # / """...""" for literal brace payloads (W-STR-BRACE-002).
+                if not brace_escape_warned:
+                    core_lexer_note_brace_escape_warning(c, self.line, self.col)
+                    brace_escape_warned = true
+                parts.push(self.advance())
+                parts.push(self.advance())
+            else:
+                parts.push(self.advance())
+        val result: text = parts.join("")
+
+        val string_suffix = self.scan_string_suffix()
+        self.make_token(3, result, start_line, start_col)
+        core_token_suffix_save(string_suffix)
+        self.cur_text = result
+        # has_nul flag, not contains(): NUL-bearing text breaks contains()
+        # (C-string truncation) — proven by rt_env_set panics on "\033" files.
+        if has_nul:
+            core_token_text_save("")
+        else:
+            core_token_text_save(result)
+
+    # ----- Interpolation: may a nested string open here? -----
+
+    # Bug string_literal_brace_breaks_concat_2026-06-29 — seed parity with
+    # compiler_rust/parser/src/lexer/strings.rs `nested_string_may_open`.
+    #
+    # Given the interpolation expression text scanned so far —
+    # source_chars[expr_start, quote_pos) — may this unescaped `"` OPEN a
+    # nested string? Only where an operand is genuinely expected: inside a
+    # call/index (paren_depth > 0, e.g. `{xs.join("-")}`), immediately after a
+    # binary/logical operator (`{k != ""}`), or inside an inline conditional
+    # (`{if c: "y" else: "n"}`).
+    #
+    # Anywhere else the quote is the OUTER string's closing quote and the `{`
+    # was a literal brace, so `"p { " + x + " }"` keeps its `+` operators
+    # instead of swallowing them into the token text. Note the narrower
+    # historical guard — "any top-level quote closes the outer string" —
+    # miscompiles `{xs.join("-")}`; the operand-position test is what makes
+    # both directions correct. The caller's newline guard still contains
+    # multi-line runaway braces and is deliberately left in place.
+    # Triple-quoted strings never reach here (scan_string returns early).
+    fn fs_nested_string_may_open(expr_start: i64, quote_pos: i64, paren_depth: i64) -> bool:
+        if paren_depth > 0:
+            return true
+        # Inline conditional / match arms legitimately hold bare literals.
+        if self.fs_expr_has_word(expr_start, quote_pos, "if"):
+            return true
+        if self.fs_expr_has_word(expr_start, quote_pos, "else"):
+            return true
+        if self.fs_expr_has_word(expr_start, quote_pos, "match"):
+            return true
+        # Trim trailing spaces/tabs: `end` is one past the last significant char.
+        var end: i64 = quote_pos
+        while true:
+            if end <= expr_start:
+                break
+            val pc: text = self.source_chars[end - 1]
+            if pc == " " or pc == "\t":
+                end = end - 1
+            else:
+                break
+        if end <= expr_start:
+            # `{ "` — there is nothing for a string to be an operand OF.
+            return false
+        val last: text = self.source_chars[end - 1]
+        # Two-character operators: == != <= >= and null-coalescing `??`
+        # (its RHS is an operand position: `{x ?? ""}`; seed parity).
+        if end - expr_start >= 2:
+            val prev: text = self.source_chars[end - 2]
+            val two: bool = prev == "=" or prev == "!" or prev == "<" or prev == ">"
+            if last == "=" and two:
+                return true
+            if last == "?" and prev == "?":
+                return true
+        # Single-character binary / opening operators => an operand must follow.
+        if last == "<" or last == ">" or last == "+" or last == "-":
+            return true
+        if last == "*" or last == "/" or last == "%" or last == ",":
+            return true
+        if last == "(" or last == "[":
+            return true
+        # Word operators.
+        if self.fs_expr_ends_with_word(expr_start, end, "and"):
+            return true
+        if self.fs_expr_ends_with_word(expr_start, end, "or"):
+            return true
+        if self.fs_expr_ends_with_word(expr_start, end, "not"):
+            return true
+        if self.fs_expr_ends_with_word(expr_start, end, "in"):
+            return true
+        return false
+
+    # Whole-word search for `word` within source_chars[from_pos, to_pos).
+    fn fs_expr_has_word(from_pos: i64, to_pos: i64, word: text) -> bool:
+        val wlen: i64 = word.len()
+        if wlen == 0:
+            return false
+        var i: i64 = from_pos
+        while true:
+            if i + wlen > to_pos:
+                break
+            if self.chars_match(i, i + wlen, word):
+                var before_ok: bool = true
+                if i > from_pos:
+                    before_ok = not is_ident_char(self.source_chars[i - 1])
+                var after_ok: bool = true
+                if i + wlen < to_pos:
+                    after_ok = not is_ident_char(self.source_chars[i + wlen])
+                if before_ok and after_ok:
+                    return true
+            i = i + 1
+        return false
+
+    # Does source_chars[from_pos, to_pos) end with the word operator `word`,
+    # preceded by a non-identifier char so `band` does not match `and`?
+    fn fs_expr_ends_with_word(from_pos: i64, to_pos: i64, word: text) -> bool:
+        val wlen: i64 = word.len()
+        if to_pos - from_pos < wlen:
+            return false
+        if not self.chars_match(to_pos - wlen, to_pos, word):
+            return false
+        if to_pos - wlen <= from_pos:
+            return true
+        return not is_ident_char(self.source_chars[to_pos - wlen - 1])
+
+    # ----- Raw String Scanning (r"...") -----
+
+    me scan_raw_string(start_line: i64, start_col: i64):
+        self.cur_no_interp = true
+        # Consume the opening double-quote (the `r` was already consumed by scan_ident).
+        self.advance()  # consume opening "
+        # Raw triple strings preserve backslashes/interpolation markers and may
+        # span lines, matching the Rust seed's r"""...""" grammar.
+        if self.peek() == "\"" and self.peek_next() == "\"":
+            self.advance()
+            self.advance()
+            val raw_start: i64 = self.pos
+            while true:
+                if self.at_end():
+                    self.make_token(191, "unterminated string", start_line, start_col)
+                    return
+                if self.peek() == "\"" and self.peek_next() == "\"" and self.peek_at(2) == "\"":
+                    val raw_triple = self.char_slice(raw_start, self.pos)
+                    self.advance()
+                    self.advance()
+                    self.advance()
+                    self.at_line_start = false
+                    val raw_triple_suffix = self.scan_string_suffix()
+                    self.make_token(3, raw_triple, start_line, start_col)
+                    core_token_suffix_save(raw_triple_suffix)
+                    self.cur_text = raw_triple
+                    core_token_text_save(raw_triple)
+                    return
+                self.advance()
+
+        # No escape processing: backslashes and all chars are literal.
+        # Terminated by the first `"`.  Cannot span newlines.
+        var raw_parts: [text] = []
+        var raw_done: bool = false
+        while true:
+            if raw_done:
+                break
+            if self.at_end():
+                self.make_token(191, "unterminated string", start_line, start_col)
+                return
+            val rc: text = self.peek()
+            if rc == "\n":
+                self.make_token(191, "unterminated string", start_line, start_col)
+                return
+            if rc == "\"":
+                self.advance()
+                raw_done = true
+            else:
+                raw_parts.push(self.advance())
+        val raw_result: text = raw_parts.join("")
+        val raw_suffix = self.scan_string_suffix()
+        self.make_token(3, raw_result, start_line, start_col)
+        core_token_suffix_save(raw_suffix)
+        self.cur_text = raw_result
+        core_token_text_save(raw_result)
+
+    # ----- Identifier/Keyword Scanning -----
+
+    me scan_ident():
+        val start: i64 = self.pos
+        val start_line: i64 = self.line
+        val start_col: i64 = self.col
+        self.cur_start = start
+        val src_len: i64 = self.source_chars.len()
+        var pos: i64 = self.pos
+
+        while true:
+            if pos >= src_len:
+                break
+            val c: text = self.source_chars[pos]
+            if is_ident_char(c):
+                pos = pos + 1
+            else:
+                break
+
+        self.pos = pos
+        # identifiers never contain newlines
+        self.col = self.col + (pos - start)
+        # `source_chars[start:pos].join("")` returns "" in the SimpleOS guest (native
+        # value-type array-slice bug); char_slice builds it via an index loop.
+        val ident_text: text = self.char_slice(start, pos)
+
+        # G36: r"..." raw string — backslashes are literal, no escape processing.
+        # Matches Rust seed scan_raw_double_string semantics: read until closing "
+        # (cannot span newlines). Emits kind 3 (StringLit) with raw content.
+        if ident_text == "r":
+            val next_ch: text = if pos < src_len then self.source_chars[pos] else ""
+            if next_ch == "\"":
+                self.scan_raw_string(start_line, start_col)
+                return
+
+        # `s{` set literal opener (TOK_SET_LIT_START). Only an `s` IMMEDIATELY
+        # followed by `{`; `s {`, `sx{` and a plain `s` lex as before. The `{`
+        # is consumed here, so track it like scan_token does for a bare `{`
+        # (the matching `}` decrements paren_depth).
+        if ident_text == "s":
+            val set_next: text = if pos < src_len then self.source_chars[pos] else ""
+            if set_next == "{{":
+                self.advance()
+                self.paren_depth = self.paren_depth + 1
+                self.make_token(174, "s{{", start_line, start_col)
+                return
+
+        # Check for keyword
+        val kw_kind: i64 = keyword_lookup(ident_text)
+        if kw_kind != 6:
+            # Special: true/false -> bool literal, nil -> nil literal
+            if kw_kind == 58:
+                self.make_token(4, "true", start_line, start_col)
+                self.cur_text = "true"
+                core_token_text_save("true")
+            elif kw_kind == 59:
+                self.make_token(4, "false", start_line, start_col)
+                self.cur_text = "false"
+                core_token_text_save("false")
+            elif kw_kind == 5:
+                self.make_token(5, "nil", start_line, start_col)
+                self.cur_text = "nil"
+                core_token_text_save("nil")
+            else:
+                self.make_token(kw_kind, ident_text, start_line, start_col)
+                self.cur_text = ident_text
+                core_token_text_save(ident_text)
+        else:
+            # Check for underscore-only as special token
+            if ident_text == "_":
+                self.make_token(169, "_", start_line, start_col)
+                self.cur_text = "_"
+                core_token_text_save("_")
+            else:
+                self.make_token(6, ident_text, start_line, start_col)
+                self.cur_text = ident_text
+                core_token_text_save(ident_text)
+
+    # ----- Indentation Handling -----
+
+    me handle_indentation():
+        # A run of skippable lines is consumed ITERATIVELY, not recursively.
+        #
+        # The two skip branches below used to finish with `self.scan_token();
+        # return`, and scan_token() re-enters handle_indentation() for the
+        # next line -- so N consecutive comment-only (or whitespace-only)
+        # lines cost N nested interpreter frames. The seed interpreter's
+        # recursion guard rejects call 1000, so a ~450-line comment banner
+        # aborted the whole PROCESS with
+        #   error: stack overflow: recursion depth 1000 exceeded limit 1000 in function 'peek'
+        # -- naming `peek` only because it is the innermost call the guard
+        # happened to reject; peek() is not itself recursive, which is what
+        # misdirected the first investigations. The test runner lexes every
+        # spec's SOURCE in its own process, so one banner-heavy spec took
+        # `bin/simple test <dir>` down mid-sweep and silently dropped every
+        # later spec in that directory.
+        #
+        # Exactly the two cases scan_token() would have handled ITSELF before
+        # delegating back here -- end of input, and a line whose first
+        # character is the newline -- still go through scan_token_rescan(),
+        # so the token stream is unchanged. Those branches always emit a token
+        # (or run their own bounded continuation handling) and return, so they
+        # cost one frame that does not accumulate across lines.
+        # See doc/08_tracking/bug/lexer_comment_run_recursion_overflow_2026-09-13.md
+        var indent_level: i64 = 0
+        var skipping_lines: bool = true
+        # scan_token() sets `cur_start = pos` for EVERY line it dispatches, so
+        # under the old recursion the token that finally gets emitted carried
+        # the start of the LAST line of the run, not the first. Track the same
+        # position here and restore it below, or `core_lexer_token_start` (read
+        # after every token, lexer.spl:599) would report a stale offset.
+        var line_start_pos: i64 = self.pos
+        while skipping_lines:
+            line_start_pos = self.pos
+            # Count leading whitespace
+            indent_level = 0
+            while true:
+                val c: text = self.peek()
+                if c == " ":
+                    indent_level = indent_level + 1
+                    self.advance()
+                elif c == "\t":
+                    indent_level = indent_level + 4
+                    self.advance()
+                elif c == "\r":
+                    # CRLF tolerance (#145): zero-width — "\r" only precedes "\n".
+                    self.advance()
+                else:
+                    break
+
+            # Skip blank lines and comment-only lines
+            val next_c: text = self.peek()
+            val is_blank: bool = next_c == "\n"
+            val is_comment: bool = next_c == "#"
+            if is_blank:
+                self.advance()
+                self.at_line_start = true
+                val after_blank: text = self.peek()
+                if after_blank == "" or after_blank == "\n":
+                    self.scan_token_rescan()
+                    return
+                continue
+            if is_comment:
+                # Skip comment, then the newline
+                while true:
+                    val cc: text = self.peek()
+                    val is_nl: bool = cc == "\n"
+                    val is_eof: bool = cc == ""
+                    val done: bool = is_nl or is_eof
+                    if done:
+                        break
+                    self.advance()
+                val peek_nl: text = self.peek()
+                if peek_nl == "\n":
+                    self.advance()
+                self.at_line_start = true
+                val after_comment: text = self.peek()
+                if after_comment == "" or after_comment == "\n":
+                    self.scan_token_rescan()
+                    return
+                continue
+            skipping_lines = false
+
+        self.cur_start = line_start_pos
+
+        # End of input reached while skipping this run of lines.
+        val at_input_end: bool = self.peek() == ""
+        if at_input_end:
+            # EOF reached while consuming this line's indentation. Returning
+            # here emitted NO token at all, so `self.cur_kind` kept whatever it
+            # held -- and on the FIRST token of a file that is the CoreLexer
+            # constructor default 0. next_token() then returned 0, which is
+            # never a valid token kind, so the parser never saw EOF (190) and
+            # parse_module_body looped forever on "Unknown(0) ''". This was the
+            # ONLY no-token return path in the whole scanner. Clear
+            # at_line_start and re-dispatch: scan_token()'s at_end() branch
+            # then emits the pending dedents and the real EOF token. See
+            # doc/08_tracking/bug/stage2_binary_lexer_reads_every_source_as_empty_infinite_parser_loop_2026-08-09.md
+            self.at_line_start = false
+            self.scan_token_rescan()
+            return
+
+        val line_first: text = self.peek()
+        self.at_line_start = false
+
+        # Leading-dot method-chain continuation: a line starting with `.`
+        # continues the previous expression — suppress Indent/Dedent.
+        if line_first == ".":
+            self.scan_token()
+            return
+
+        # Leading-pipe: `|>` / `||` follow leading_op_continues (same-indent
+        # or deeper, never a match arm); bare `|` is a pattern-alternative or
+        # BitOr continuation unless at/left of a match arm column.
+        if line_first == "|":
+            val line_second: text = self.char_at_pos(self.pos + 1)
+            if line_second == ">" or line_second == "|":
+                if self.leading_op_continues(indent_level, self.pos):
+                    self.scan_token()
+                    return
+            elif self.pipe_line_continues(indent_level):
+                self.scan_token()
+                return
+
+        # G27b: leading-operator continuation — suppress the Indent the same
+        # way. self.pos is already at the first non-blank char of this line,
+        # and indent_level is its measured indentation.
+        if self.leading_op_continues(indent_level, self.pos):
+            if self.ambiguous_unary_line(indent_level, self.pos):
+                self.cur_start = self.pos
+                val op_line = self.line
+                val op_col = self.col
+                val op = self.advance()
+                self.make_token(191, "ambiguous leading " + op + ": use an explicit return for a new statement or put a space after the operator to continue", op_line, op_col)
+                return
+            self.scan_token()
+            return
+
+        # Inside parentheses/brackets: suppress Indent/Dedent tokens entirely.
+        # The indent stack is left unchanged so it remains valid after the closing bracket.
+        # Exception: a block-bodied construct (e.g. `\x:` block lambda) that
+        # called enable_forced_indentation() needs real Indent/Dedent for its
+        # own body — see is_forced_indentation_active.
+        if self.paren_depth > 0 and not self.is_forced_indentation_active():
+            self.scan_token()
+            return
+
+        # G27: a trailing RHS-requiring token continues the logical line.
+        if token_requires_rhs(self.cur_kind):
+            self.scan_token()
+            return
+
+        # Compare with current indent level
+        val stack_len: i64 = self.indent_stack.len()
+        val current_indent: i64 = self.indent_stack[stack_len - 1]
+
+        if indent_level > current_indent:
+            self.indent_stack.push(indent_level)
+            val tl: i64 = self.line
+            self.make_token(181, "", tl, 1)
+        elif indent_level < current_indent:
+            # Pop indent stack and count dedents
+            var dedent_count: i64 = 0
+            while true:
+                val slen: i64 = self.indent_stack.len()
+                if slen <= 1:
+                    break
+                val top: i64 = self.indent_stack[slen - 1]
+                if top <= indent_level:
+                    break
+                self.indent_stack.pop()
+                dedent_count = dedent_count + 1
+
+            # First dedent is returned immediately, rest are pending
+            if dedent_count > 0:
+                self.pending_dedents = dedent_count - 1
+                val tl: i64 = self.line
+                self.make_token(182, "", tl, 1)
+            else:
+                # Indent level doesn't match any in stack - error
+                val tl: i64 = self.line
+                self.make_token(191, "inconsistent indentation", tl, 1)
+        else:
+            # Same indentation - no token needed, continue scanning
+            self.scan_token()
+
+    # ----- Main Token Scanner -----
+
+    # ponytail: trampoline — the Rust seed interpreter cannot dispatch a
+    # self-recursive `me` call (Function 'CoreLexer.scan_token' not found);
+    # routing the rescan through this second method makes every hop a
+    # cross-method call, which the seed resolves fine.
+    # Advance one token in place and return its kind. lex_next() calls this
+    # on a local copy of the slot and stores it back (copy-out / mutate /
+    # store-back), so no CoreLexer crosses a function boundary per token: the
+    # by-value tuple handoff made the seed copy every array field per token
+    # (stage2_lexer_per_token_lexer_copy_quadratic_parse_rss_2026-12-16).
+    me next_token_kind() -> i64:
+        if self.pending_dedents > 0:
+            self.pending_dedents = self.pending_dedents - 1
+            self.cur_kind = 182
+            self.cur_text = ""
+            return 182
+        self.scan_token()
+        self.cur_kind
+
+    me scan_token_rescan():
+        self.scan_token()
+
+    me scan_token():
+        self.cur_no_interp = false
+        # Skip spaces (not newlines) - but NOT at line start (indentation needs them)
+        if not self.at_line_start:
+            self.skip_spaces()
+
+        if self.at_end():
+            # EOF and dedent tokens consume no source, but their recorded
+            # start must still name the true consume point: span owners read
+            # cur_start for declaration ends, and a stale value (the previous
+            # token's start) shortened a trailing declaration's span on
+            # UTF-8 sources (module_expression_source_span spec).
+            self.cur_start = self.pos
+            # Emit pending dedents for remaining indentation. Drain the whole
+            # stack here: one dedent is emitted now and the remaining slen-2
+            # via pending_dedents (slen-1 total, matching the slen-1 indents).
+            # Draining upfront is required because the pending_dedents path in
+            # next_token() does not pop; a single pop left slen>1 on re-entry
+            # and at_end() emitted one spurious extra dedent (3 for 2 indents).
+            val slen: i64 = self.indent_stack.len()
+            if slen > 1:
+                while self.indent_stack.len() > 1:
+                    self.indent_stack.pop()
+                self.pending_dedents = slen - 2
+                val tl: i64 = self.line
+                val tc: i64 = self.col
+                self.make_token(182, "", tl, tc)
+                return
+            val tl: i64 = self.line
+            val tc: i64 = self.col
+            self.make_token(190, "", tl, tc)
+            return
+
+        val start_line: i64 = self.line
+        val start_col: i64 = self.col
+        val c: text = self.peek()
+        self.cur_start = self.pos
+
+        # Newline
+        if c == "\n":
+            self.advance()
+            self.at_line_start = true
+            if self.paren_depth > 0 and not self.is_forced_indentation_active():
+                # Inside parens: suppress newline, scan next token
+                self.scan_token_rescan()
+                return
+            # G27: a trailing RHS-requiring token continues the logical line.
+            if token_requires_rhs(self.cur_kind):
+                self.scan_token_rescan()
+                return
+            # Leading-dot / leading-pipe / leading-operator continuation:
+            # skip blank and comment lines to match handle_indentation().
+            val la_line: i64 = self.next_nonblank_line_from(self.pos)
+            val la_indent: i64 = self.measure_indent_from(la_line)
+            val la_first: i64 = self.skip_indent_from(la_line)
+            val la_c: text = self.char_at_pos(la_first)
+            if la_c == ".":
+                self.scan_token_rescan()
+                return
+            # Leading `|`: `|>` / `||` use leading_op_continues; bare `|`
+            # uses pipe_line_continues (a `| Pat -> expr` arm keeps Newline).
+            if la_c == "|":
+                val la_c1: text = self.char_at_pos(la_first + 1)
+                if la_c1 == ">" or la_c1 == "|":
+                    if self.leading_op_continues(la_indent, la_first):
+                        self.scan_token_rescan()
+                        return
+                elif self.pipe_line_continues(la_indent):
+                    self.scan_token_rescan()
+                    return
+            # G27b: leading-operator continuation — suppress the Newline. The
+            # matching Indent suppression lives in handle_indentation; both
+            # sites must agree, or the parser sees a half-continued line.
+            if self.leading_op_continues(la_indent, la_first):
+                self.scan_token_rescan()
+                return
+            self.make_token(180, "\n", start_line, start_col)
+            return
+
+        # Handle indentation at line start
+        if self.at_line_start:
+            self.handle_indentation()
+            return
+
+        # Comment
+        if c == "#":
+            # Skip comment to end of line
+            while true:
+                val cc: text = self.peek()
+                val is_nl: bool = cc == "\n"
+                val is_eof: bool = cc == ""
+                val done: bool = is_nl or is_eof
+                if done:
+                    break
+                self.advance()
+            # Recurse to get next real token
+            self.scan_token_rescan()
+            return
+
+        # String literal
+        val is_dquote: bool = c == "\""
+        val is_squote: bool = c == "'"
+        if is_dquote:
+            self.scan_string()
+            return
+        if is_squote:
+            if self.char_literal_mode and not self.squote_is_label_like():
+                self.scan_char_literal()
+            else:
+                self.scan_string()
+            return
+
+        # Number literal
+        if is_digit(c):
+            self.scan_number()
+            return
+
+        # Identifier or keyword
+        val is_al: bool = is_alpha(c)
+        val is_un: bool = c == "_"
+        val starts_ident: bool = is_al or is_un
+        if starts_ident:
+            self.scan_ident()
+            return
+
+        # Operators and delimiters (single char consumed via advance)
+        self.advance()
+
+        # Two+ character operators
+        if c == "=":
+            if self.match_char("="):
+                self.make_token(80, "==", start_line, start_col)
+            elif self.match_char(">"):
+                self.make_token(168, "=>", start_line, start_col)
+            else:
+                self.make_token(100, "=", start_line, start_col)
+            return
+
+        if c == "!":
+            if self.match_char("="):
+                self.make_token(81, "!=", start_line, start_col)
+            else:
+                self.make_token(57, "!", start_line, start_col)
+            return
+
+        if c == "<":
+            if self.match_char("="):
+                self.make_token(84, "<=", start_line, start_col)
+            else:
+                self.make_token(82, "<", start_line, start_col)
+            return
+
+        if c == ">":
+            if self.match_char("="):
+                self.make_token(85, ">=", start_line, start_col)
+            else:
+                self.make_token(83, ">", start_line, start_col)
+            return
+
+        if c == "+":
+            if self.match_char("="):
+                self.make_token(101, "+=", start_line, start_col)
+            else:
+                self.make_token(60, "+", start_line, start_col)
+            return
+
+        if c == "-":
+            if self.match_char(">"):
+                self.make_token(167, "->", start_line, start_col)
+            elif self.match_char("="):
+                self.make_token(102, "-=", start_line, start_col)
+            else:
+                self.make_token(61, "-", start_line, start_col)
+            return
+
+        if c == "*":
+            if self.match_char("*"):
+                self.make_token(65, "**", start_line, start_col)
+            elif self.match_char("="):
+                self.make_token(103, "*=", start_line, start_col)
+            else:
+                self.make_token(62, "*", start_line, start_col)
+            return
+
+        if c == "/":
+            if self.match_char("/"):
+                self.make_token(191, "`//` is not a comment in Simple (and `///` is not a doc comment): use # for comments and doc comments", start_line, start_col)
+            elif self.match_char("="):
+                self.make_token(104, "/=", start_line, start_col)
+            else:
+                self.make_token(63, "/", start_line, start_col)
+            return
+
+        if c == "%":
+            if self.match_char("="):
+                self.make_token(105, "%=", start_line, start_col)
+            else:
+                self.make_token(64, "%", start_line, start_col)
+            return
+
+        if c == ".":
+            val d1: text = self.peek()
+            if d1 == ".":
+                self.advance()
+                val d2: text = self.peek()
+                if d2 == ".":
+                    self.advance()
+                    self.make_token(173, "...", start_line, start_col)
+                elif d2 == "=":
+                    self.advance()
+                    self.make_token(166, "..=", start_line, start_col)
+                else:
+                    self.make_token(165, "..", start_line, start_col)
+            elif d1 == "?":
+                self.advance()
+                self.make_token(133, ".?", start_line, start_col)
+            else:
+                self.make_token(164, ".", start_line, start_col)
+            return
+
+        if c == "?":
+            val q1: text = self.peek()
+            if q1 == "?":
+                self.advance()
+                self.make_token(132, "??", start_line, start_col)
+            elif q1 == ".":
+                self.advance()
+                self.make_token(131, "?.", start_line, start_col)
+            else:
+                self.make_token(130, "?", start_line, start_col)
+            return
+
+        if c == "|":
+            if self.match_char(">"):
+                self.make_token(175, "|>", start_line, start_col)
+            elif self.match_char("|"):
+                # G32: `||` is logical-or — same kind as keyword `or`
+                self.make_token(56, "||", start_line, start_col)
+            else:
+                self.make_token(121, "|", start_line, start_col)
+            return
+
+        if c == "&":
+            if self.match_char("&"):
+                # G32: `&&` is logical-and — same kind as keyword `and`
+                self.make_token(55, "&&", start_line, start_col)
+            elif self.match_char(":"):
+                # `&:method` method-reference sigil (AmpColon, seed parity)
+                self.make_token(210, "&:", start_line, start_col)
+            else:
+                self.make_token(120, "&", start_line, start_col)
+            return
+
+        if c == "^":
+            self.make_token(122, "^", start_line, start_col)
+            return
+
+        if c == "~":
+            self.make_token(123, "~", start_line, start_col)
+            return
+
+        if c == "@":
+            self.make_token(171, "@", start_line, start_col)
+            return
+
+        if c == ";":
+            self.make_token(163, ";", start_line, start_col)
+            return
+
+        # Delimiters (track paren depth)
+        if c == "(":
+            self.paren_depth = self.paren_depth + 1
+            self.make_token(140, "(", start_line, start_col)
+            return
+
+        if c == ")":
+            if self.paren_depth > 0:
+                self.paren_depth = self.paren_depth - 1
+            self.make_token(141, ")", start_line, start_col)
+            return
+
+        if c == "[":
+            self.paren_depth = self.paren_depth + 1
+            self.make_token(144, "[", start_line, start_col)
+            return
+
+        if c == "]":
+            if self.paren_depth > 0:
+                self.paren_depth = self.paren_depth - 1
+            self.make_token(145, "]", start_line, start_col)
+            return
+
+        if c == "{{":
+            self.paren_depth = self.paren_depth + 1
+            self.make_token(142, "{{", start_line, start_col)
+            return
+
+        if c == "}":
+            if self.paren_depth > 0:
+                self.paren_depth = self.paren_depth - 1
+            self.make_token(143, "}", start_line, start_col)
+            return
+
+        if c == ":":
+            # G34: fuse `::` into TOK_COLON_COLON (kind 162) for path separators
+            if self.match_char(":"):
+                self.make_token(162, "::", start_line, start_col)
+            elif self.match_char("="):
+                # `:=` walrus binding operator (TOK_WALRUS, kind 106); without
+                # this fuse the parser sees `:` and demands an indented block.
+                self.make_token(106, ":=", start_line, start_col)
+            else:
+                self.make_token(161, ":", start_line, start_col)
+            return
+
+        if c == ",":
+            self.make_token(160, ",", start_line, start_col)
+            return
+
+        if c == "\\":
+            self.make_token(220, "\\", start_line, start_col)
+            return
+
+        if c == "`":
+            val atom_start: i64 = self.pos
+            while not self.at_end():
+                val ac: text = self.peek()
+                if ac == "`":
+                    val atom_text: text = self.char_slice(atom_start, self.pos)
+                    self.advance()
+                    if atom_text == "":
+                        self.make_token(191, "Empty backtick atom literal", start_line, start_col)
+                        return
+                    self.make_token(193, atom_text, start_line, start_col)
+                    self.cur_text = atom_text
+                    core_token_text_save(atom_text)
+                    return
+                elif is_ident_char(ac):
+                    self.advance()
+                else:
+                    break
+            val partial_atom: text = self.char_slice(atom_start, self.pos)
+            if partial_atom == "":
+                self.make_token(191, "Empty backtick atom literal", start_line, start_col)
+            else:
+                self.make_token(191, "Unclosed backtick atom literal (missing closing '`')", start_line, start_col)
+            return
+
+        # Unknown character
+        val err_msg: text = "unexpected character: {c}"
+        self.make_token(191, err_msg, start_line, start_col)
+
+    # ----- Public API -----
+
+    me next_token() -> i64:
+        # Check for pending dedents
+        if self.pending_dedents > 0:
+            self.pending_dedents = self.pending_dedents - 1
+            self.cur_kind = 182
+            self.cur_text = ""
+            return 182
+
+        self.scan_token()
+        return self.cur_kind
+
+    # Parser-owned generic type closing uses the same `>` token as binary
+    # greater-than. Clear the prior token inside the CoreLexer owner so newline
+    # scanning does not apply binary RHS continuation and swallow a dedent.
+    me next_token_after_generic_close() -> i64:
+        self.cur_kind = 0
+        self.next_token()
+
+    # ----- Forced indentation (block bodies inside call parens) -----
+    #
+    # Normally paren_depth > 0 suppresses NEWLINE/INDENT/DEDENT entirely (see
+    # handle_indentation/scan_token above), because a parenthesized expression
+    # is one logical line. A block-bodied construct that itself appears inside
+    # a call's parens (e.g. `xs.filter(\x:\n    ...\n)`) still needs real
+    # structural tokens for its own body. enable_forced_indentation records
+    # the paren_depth at the point the block starts; indentation tracking
+    # resumes as long as paren_depth stays at or below that recorded depth (an
+    # inner `(...)` opened inside the block still suppresses normally, and
+    # popping back out of it restores forced tracking). Mirrors the Rust
+    # seed's Lexer::enable_forced_indentation / force_indent_bracket_depths.
+    me enable_forced_indentation():
+        self.force_indent_bracket_depths.push(self.paren_depth)
+
+    me disable_forced_indentation():
+        if self.force_indent_bracket_depths.len() > 0:
+            self.force_indent_bracket_depths.pop()
+
+    me is_forced_indentation_active() -> bool:
+        if self.force_indent_bracket_depths.len() == 0:
+            return false
+        var active = false
+        for depth in self.force_indent_bracket_depths:
+            if self.paren_depth <= depth:
+                active = true
+                break
+        active
+
+    # Keep indent_stack in sync when a forced-indentation block ends at a
+    # closing bracket/comma with no matching DEDENT token (e.g. the block's
+    # last statement is on the same line as the call's closing `)`).
+    me pop_indent():
+        if self.indent_stack.len() > 1:
+            self.indent_stack.pop()
+
+# Free-function CoreLexer facade mirroring `core_lexer_next_token`, preserving
+# the explicit value-copy/writeback contract across the lexer module boundary.
+fn core_lexer_char_at_pos(lexer: CoreLexer, pos: i64) -> text:
+    lexer.char_at_pos(pos)
+
+fn core_lexer_char_slice(lexer: CoreLexer, start: i64, end: i64) -> text:
+    lexer.char_slice(start, end)
+
+fn core_lexer_push_match_arm_column(lexer: CoreLexer) -> CoreLexer:
+    var updated: CoreLexer = lexer
+    updated.push_match_arm_column()
+    updated
+
+fn core_lexer_pop_match_arm_column(lexer: CoreLexer) -> CoreLexer:
+    var updated: CoreLexer = lexer
+    updated.pop_match_arm_column()
+    updated
+
+fn core_lexer_enable_forced_indentation(lexer: CoreLexer) -> CoreLexer:
+    var updated: CoreLexer = lexer
+    updated.enable_forced_indentation()
+    updated
+
+fn core_lexer_disable_forced_indentation(lexer: CoreLexer) -> CoreLexer:
+    var updated: CoreLexer = lexer
+    updated.disable_forced_indentation()
+    updated
+
+fn core_lexer_pop_indent(lexer: CoreLexer) -> CoreLexer:
+    var updated: CoreLexer = lexer
+    updated.pop_indent()
+    updated
+
+fn core_lexer_next_token(lexer: CoreLexer) -> (CoreLexer, i64):
+    var next_lexer = lexer
+    val kind = next_lexer.next_token_kind()
+    (next_lexer, kind)
+
+fn core_lexer_token_text(lexer: CoreLexer) -> text:
+    lexer.token_text()
+
+pub fn core_lexer_token_line(lexer: CoreLexer) -> i64:
+    lexer.token_line()
+
+pub fn core_lexer_token_col(lexer: CoreLexer) -> i64:
+    lexer.token_col()
+
+fn core_lexer_token_start(lexer: CoreLexer) -> i64:
+    lexer.cur_start
+
+fn core_lexer_token_end(lexer: CoreLexer) -> i64:
+    lexer.pos
+
+export core_lexer_last_text_get, core_lexer_last_line_get, core_lexer_last_col_get, core_lexer_last_suffix_get, core_token_env_save_set
+export core_lexer_token_start, core_lexer_token_end
+export core_token_text_intern_reset
+export core_token_text_intern_owner_scope_v1, core_token_text_intern_size_v1
+
+# Request-owned primitive token receipt. Keep the mutable CoreLexer method
+# call inside its declaration module: imported instance-method transport is
+# intentionally not qualified by this API. No lexer owner escapes.
+struct CoreReferenceTokenV1:
+    codepoint_start: i64
+    codepoint_end: i64
+    byte_start: i64
+    byte_end: i64
+    line: i64
+    column: i64
+    kind: i64
+    spelling: text
+
+fn core_reference_tokens_v1(source: text, max_tokens: i64) -> Result<[CoreReferenceTokenV1], text>:
+    if max_tokens <= 0:
+        return Err("capacity: nonpositive token budget")
+    var lexer = make_core_lexer(source)
+    var offsets: [i64] = [0]
+    var byte_position = 0
+    for character in lexer.source_chars:
+        byte_position = byte_position + character.byte_len()
+        offsets.push(byte_position)
+    if byte_position != source.byte_len():
+        return Err("invalid_span: original UTF8 coordinate map disagrees with source")
+    var tokens: [CoreReferenceTokenV1] = []
+    var scanned = 0
+    while true:
+        if scanned >= max_tokens:
+            return Err("capacity: original-source token budget exhausted")
+        # Same pending-dedent and scan behavior as the unchanged value facade,
+        # with no whole-lexer parameter/result transport on this token loop.
+        val kind = lexer.next_token()
+        scanned = scanned + 1
+        if kind == 190:
+            if lexer.pos != lexer.source_chars.len():
+                return Err("invalid_span: lexer ended before original source")
+            return Ok(tokens)
+        if kind == 0 or kind == 191:
+            return Err("unsupported_syntax: original-source lexer failure")
+        if kind == 180 or kind == 181 or kind == 182:
+            continue
+        val start = lexer.cur_start
+        val end = lexer.pos
+        if start < 0 or end <= start or end >= offsets.len():
+            return Err("invalid_span: lexer emitted an unmapped token")
+        val byte_start = offsets[start]
+        val byte_end = offsets[end]
+        val spelling = source.substring(byte_start, byte_end)
+        if spelling == "":
+            return Err("invalid_span: empty original-source token")
+        tokens.push(CoreReferenceTokenV1(codepoint_start: start, codepoint_end: end,
+            byte_start: byte_start, byte_end: byte_end, line: lexer.cur_line,
+            column: lexer.cur_col, kind: kind, spelling: spelling))
+
+# ===== CoreTokenSlotState snapshot (ParseContext stage 1) =====
+# See doc/05_design/compiler/frontend/parse_context_per_context_state.md.
+# take moves this file's parse state out and installs fresh initial
+# owners; install makes a taken snapshot active again.
+pub struct CoreTokenSlotState:
+    core_last_token_text_slot: [text]
+    core_last_token_line_slot: [i64]
+    core_last_token_col_slot: [i64]
+    core_last_token_suffix_slot: [text]
+    core_lexer_brace_warnings: [text]
+
+pub fn core_token_slot_state_take() -> CoreTokenSlotState:
+    val s = CoreTokenSlotState(
+        core_last_token_text_slot: core_last_token_text_slot,
+        core_last_token_line_slot: core_last_token_line_slot,
+        core_last_token_col_slot: core_last_token_col_slot,
+        core_last_token_suffix_slot: core_last_token_suffix_slot,
+        core_lexer_brace_warnings: core_lexer_brace_warnings
+    )
+    core_last_token_text_slot = [""]
+    core_last_token_line_slot = [0]
+    core_last_token_col_slot = [0]
+    core_last_token_suffix_slot = [""]
+    if core_lexer_brace_warnings.len() > 0:
+        core_lexer_brace_warnings = []
+        core_lexer_brace_warnings_dirty = true
+    s
+
+pub fn core_token_slot_state_install(s: CoreTokenSlotState) -> ():
+    core_last_token_text_slot = s.core_last_token_text_slot
+    core_last_token_line_slot = s.core_last_token_line_slot
+    core_last_token_col_slot = s.core_last_token_col_slot
+    core_last_token_suffix_slot = s.core_last_token_suffix_slot
+    core_lexer_brace_warnings = s.core_lexer_brace_warnings
+    if s.core_lexer_brace_warnings.len() > 0:
+        core_lexer_brace_warnings_dirty = true
+
+export CoreTokenSlotState, core_token_slot_state_take, core_token_slot_state_install, core_lexer_brace_warnings_reset, core_lexer_brace_warnings_drain, core_lexer_brace_warnings_promote_transient_owner

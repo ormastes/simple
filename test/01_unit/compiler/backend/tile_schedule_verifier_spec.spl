@@ -1,0 +1,108 @@
+"""Canonical STile pipeline verifier tests (TL1-F)."""
+
+use std.spec.*
+use compiler.backend.processing.tile_schedule.{
+    TileSlotOp, TileSlotEvent, TileSlotPlan,
+    verify_canonical_pipeline, tile_slot_plan_canonical
+}
+
+fn _step_events(slot: i64, generation: i64) -> [TileSlotEvent]:
+    [
+        TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.Acquire),
+        TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.Issue),
+        TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.WaitReady),
+        TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.Consume),
+        TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.CompleteConsume),
+        TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.Release)
+    ]
+
+describe "canonical STile pipeline verifier":
+    it "accepts a valid 3-slot rotating pipeline":
+        val built = tile_slot_plan_canonical(0, 192, 32, 3)
+        expect(built.is_ok()).to_equal(true)
+        val plan = built.unwrap()
+        expect(verify_canonical_pipeline(plan).valid).to_equal(true)
+
+    it "accepts an explicit 3-slot pipeline with overlapping prologue and epilogue":
+        val events = [
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Acquire),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Issue),
+            TileSlotEvent(slot: 1, generation: 0, op: TileSlotOp.Acquire),
+            TileSlotEvent(slot: 1, generation: 0, op: TileSlotOp.Issue),
+            TileSlotEvent(slot: 2, generation: 0, op: TileSlotOp.Acquire),
+            TileSlotEvent(slot: 2, generation: 0, op: TileSlotOp.Issue),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.WaitReady),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Consume),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.CompleteConsume),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Release),
+            TileSlotEvent(slot: 0, generation: 1, op: TileSlotOp.Acquire),
+            TileSlotEvent(slot: 0, generation: 1, op: TileSlotOp.Issue),
+            TileSlotEvent(slot: 1, generation: 0, op: TileSlotOp.WaitReady),
+            TileSlotEvent(slot: 1, generation: 0, op: TileSlotOp.Consume),
+            TileSlotEvent(slot: 1, generation: 0, op: TileSlotOp.CompleteConsume),
+            TileSlotEvent(slot: 1, generation: 0, op: TileSlotOp.Release),
+            TileSlotEvent(slot: 2, generation: 0, op: TileSlotOp.WaitReady),
+            TileSlotEvent(slot: 2, generation: 0, op: TileSlotOp.Consume),
+            TileSlotEvent(slot: 2, generation: 0, op: TileSlotOp.CompleteConsume),
+            TileSlotEvent(slot: 2, generation: 0, op: TileSlotOp.Release),
+            TileSlotEvent(slot: 0, generation: 1, op: TileSlotOp.WaitReady),
+            TileSlotEvent(slot: 0, generation: 1, op: TileSlotOp.Consume),
+            TileSlotEvent(slot: 0, generation: 1, op: TileSlotOp.CompleteConsume),
+            TileSlotEvent(slot: 0, generation: 1, op: TileSlotOp.Release)
+        ]
+        val plan = TileSlotPlan(begin: 0, end: 128, step: 32, stages: 3, events: events)
+        expect(verify_canonical_pipeline(plan).valid).to_equal(true)
+
+    it "rejects read-before-ready":
+        val events = [
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Acquire),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Issue),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Consume)
+        ]
+        val plan = TileSlotPlan(begin: 0, end: 32, step: 32, stages: 3, events: events)
+        val result = verify_canonical_pipeline(plan)
+        expect(result.valid).to_equal(false)
+        expect(result.reason).to_equal("tile-schedule-read-before-ready")
+
+    it "rejects stale slot generation":
+        var events = _step_events(0, 0)
+        events.push(TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Acquire))
+        val plan = TileSlotPlan(begin: 0, end: 64, step: 32, stages: 3, events: events)
+        val result = verify_canonical_pipeline(plan)
+        expect(result.valid).to_equal(false)
+        expect(result.reason).to_equal("tile-schedule-stale-slot-generation")
+
+    it "rejects early exit with pending work":
+        val events = [
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Acquire),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Issue),
+            TileSlotEvent(slot: 1, generation: 0, op: TileSlotOp.Acquire),
+            TileSlotEvent(slot: 1, generation: 0, op: TileSlotOp.Issue),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.WaitReady),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Consume),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.CompleteConsume),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Release)
+        ]
+        val plan = TileSlotPlan(begin: 0, end: 64, step: 32, stages: 3, events: events)
+        val result = verify_canonical_pipeline(plan)
+        expect(result.valid).to_equal(false)
+        expect(result.reason).to_equal("tile-schedule-early-exit-pending-work")
+
+    it "rejects slot reuse before consumer completion":
+        val events = [
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Acquire),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Issue),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.WaitReady),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Consume),
+            TileSlotEvent(slot: 0, generation: 0, op: TileSlotOp.Release)
+        ]
+        val plan = TileSlotPlan(begin: 0, end: 32, step: 32, stages: 3, events: events)
+        val result = verify_canonical_pipeline(plan)
+        expect(result.valid).to_equal(false)
+        expect(result.reason).to_equal("tile-schedule-release-with-active-consumer")
+
+    it "rejects invalid pipeline step and stage counts":
+        val bad_stages = TileSlotPlan(begin: 0, end: 32, step: 32, stages: 0, events: [])
+        expect(verify_canonical_pipeline(bad_stages).valid).to_equal(false)
+        val bad_step = TileSlotPlan(begin: 0, end: 32, step: 0, stages: 3, events: [])
+        expect(verify_canonical_pipeline(bad_step).valid).to_equal(false)

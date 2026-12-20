@@ -1,0 +1,576 @@
+#![allow(primitive_api)] # FreeBSD container V2 adapter wraps host probe flags, exit codes, and jid primitives
+# FreeBSD Simple Container V2 adapter over FreebsdJailRuntimeProviderV1.
+#
+# Matches the public adapter shape of WindowsSimpleContainerAdapterV2 and
+# PureSimpleContainerAdapterV1 so `SimpleContainerOwnerV2.Freebsd` can be
+# wired cleanly in api_v2. Exposes V2 lifecycle (`create`, `start`, `inspect`,
+# `wait`, `logs`, `stop`, `destroy`, `capabilities`, `close`) as well as the
+# V2 facade dispatch methods (`observation`, `validate`, `project`,
+# `action_project`, `read`, `apply`, `control`, `intent`, `recover`, `absence`,
+# `execution_user`, `unproven_cleanup_reason`).
+
+use std.common.contracts.container.execution_v2.{
+    ContainerHostScopeV2, ContainerHostObservationV2,
+    ContainerExecutionRequestV2, ContainerRequestProjectionV2,
+    ContainerActionProjectionV2, container_scope_fence_id_v2}
+use std.common.contracts.container.effect_deadline_v1.{
+    ContainerEffectDeadlineV1, container_effect_remaining_ms_v1}
+use std.common.contracts.container.control_deadline_v1.{
+    ContainerControlDeadlineV1, container_control_remaining_ms_v1}
+use std.common.contracts.container.runtime_v1.{
+    RuntimeIdentityV1, RuntimeIntentV1, RuntimeOperationV1, RuntimeStateV1,
+    RuntimeExitStatusV1, runtime_command_empty, runtime_state_empty,
+    RUNTIME_STATUS_OK, RUNTIME_STATUS_REJECTED, RUNTIME_STATUS_BLOCKED,
+    RUNTIME_PHASE_PREPARED, RUNTIME_PHASE_CREATED, RUNTIME_PHASE_RUNNING,
+    RUNTIME_PHASE_EXITED, RUNTIME_PHASE_STOPPED, RUNTIME_PHASE_DESTROYED,
+    RUNTIME_PHASE_UNKNOWN}
+use std.common.contracts.container.host_capability_v1.{ContainerHostCapabilityV1}
+use std.common.contracts.container.execution_evidence_v2.{
+    ContainerAbsenceReceiptV2, ContainerExecutionUserReceiptV2}
+use std.common.build_manager.contracts.{
+    builder_identifier_valid_v1, builder_digest_valid_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_unix_micros}
+use std.nogc_async_mut.container.providers.freebsd.jail_runtime_v1.{
+    FreebsdJailRuntimeProviderV1, FreebsdJailRctlStatsV1,
+    FREEBSD_JAIL_ENGINE_V1, FREEBSD_OCI_RUNTIME_DEFAULT_V1,
+    FREEBSD_JAIL_MODE_NATIVE_JAIL_V1, FREEBSD_DEFAULT_TIMEOUT_MS,
+    freebsd_jail_capability_from_probe_v1}
+use std.nogc_async_mut.container.providers.freebsd.host_observation_v2.{
+    FREEBSD_SIMPLE_CONTAINER_BACKEND_V2, freebsd_container_host_observe_v2}
+
+pub const FREEBSD_CONTAINER_POLICY_MAGIC_V1 = "freebsd-jail-policy-v1"
+pub const FREEBSD_CONTAINER_REQUEST_MAGIC_V1 = "freebsd-jail-request-v1"
+const _FREEBSD_MAX_BYTES: i64 = 1048576
+
+pub struct FreebsdJailPolicyV2:
+    oci_runtime: text
+    state_dir: text
+    default_timeout_ms: i64
+    rctl_enabled: bool
+
+pub struct FreebsdJailRequestV2:
+    pod_uid: text
+    attempt: i64
+    operation_id: text
+    jail_name: text
+    image_ref: text
+    argv: [text]
+    working_directory: text
+    memory_bytes: i64
+    cpu_millis: i64
+    max_procs: i64
+    timeout_ms: i64
+
+struct FreebsdRetainedV2:
+    pod_uid: text
+    attempt: i64
+    operation_id: text
+    jail_name: text
+    image_ref: text
+    state: RuntimeStateV1
+    rctl_applied: bool
+
+fn _line_safe_v2(value: text) -> bool:
+    not value.contains("\n") and not value.contains("\r") and not value.contains("\0")
+
+fn _after_v2(line: text, key: text) -> Option<text>:
+    if line.starts_with(key + "="):
+        return Some(line.substring(key.byte_len() + 1, line.byte_len()))
+    None
+
+pub fn freebsd_jail_policy_encode_v2(policy: FreebsdJailPolicyV2) -> Result<text, text>:
+    val runtime = if policy.oci_runtime == "": FREEBSD_OCI_RUNTIME_DEFAULT_V1 else: policy.oci_runtime
+    if runtime != FREEBSD_OCI_RUNTIME_DEFAULT_V1 and runtime != FREEBSD_JAIL_MODE_NATIVE_JAIL_V1:
+        return Err("freebsd-policy-runtime-unsupported")
+    if policy.state_dir == "" or not _line_safe_v2(policy.state_dir) or policy.state_dir.contains(".."):
+        return Err("freebsd-policy-state-dir-invalid")
+    if policy.default_timeout_ms <= 0:
+        return Err("freebsd-policy-timeout-invalid")
+    val rctl_str = if policy.rctl_enabled: "true" else: "false"
+    val lines: [text] = [
+        FREEBSD_CONTAINER_POLICY_MAGIC_V1,
+        "runtime=" + runtime,
+        "state_dir=" + policy.state_dir,
+        "timeout_ms=" + policy.default_timeout_ms.to_text(),
+        "rctl=" + rctl_str
+    ]
+    Ok(lines.join("\n") + "\n")
+
+pub fn freebsd_jail_policy_decode_v2(bytes: text) -> Result<FreebsdJailPolicyV2, text>:
+    if bytes.byte_len() == 0 or bytes.byte_len() > _FREEBSD_MAX_BYTES or
+            bytes.contains("\0") or bytes.contains("\r") or not bytes.ends_with("\n"):
+        return Err("freebsd-policy-format-invalid")
+    val lines = bytes.substring(0, bytes.byte_len() - 1).split("\n")
+    if lines.len() != 5 or lines[0] != FREEBSD_CONTAINER_POLICY_MAGIC_V1:
+        return Err("freebsd-policy-magic-invalid")
+    val runtime = _after_v2(lines[1], "runtime")
+    val state_dir = _after_v2(lines[2], "state_dir")
+    val timeout_raw = _after_v2(lines[3], "timeout_ms")
+    val rctl_raw = _after_v2(lines[4], "rctl")
+    if runtime.is_none() or state_dir.is_none() or timeout_raw.is_none() or rctl_raw.is_none():
+        return Err("freebsd-policy-field-order")
+    val timeout_val: i64? = timeout_raw.unwrap().to_int()
+    if timeout_val.is_none():
+        return Err("freebsd-policy-timeout-invalid")
+    val rctl_text = rctl_raw.unwrap()
+    if rctl_text != "true" and rctl_text != "false":
+        return Err("freebsd-policy-rctl-invalid")
+    val policy = FreebsdJailPolicyV2(
+        oci_runtime: runtime.unwrap(),
+        state_dir: state_dir.unwrap(),
+        default_timeout_ms: timeout_val.unwrap(),
+        rctl_enabled: rctl_text == "true")
+    val canonical = freebsd_jail_policy_encode_v2(policy)?
+    if canonical != bytes:
+        return Err("freebsd-policy-noncanonical")
+    Ok(policy)
+
+pub fn freebsd_jail_request_encode_v2(request: FreebsdJailRequestV2) -> Result<text, text>:
+    if not builder_identifier_valid_v1(request.pod_uid) or
+            not builder_identifier_valid_v1(request.operation_id) or
+            request.attempt <= 0:
+        return Err("freebsd-request-identity-invalid")
+    if request.jail_name == "" or not _line_safe_v2(request.jail_name):
+        return Err("freebsd-request-jail-name-invalid")
+    if request.image_ref == "" or not _line_safe_v2(request.image_ref):
+        return Err("freebsd-request-image-ref-invalid")
+    if request.working_directory == "" or not _line_safe_v2(request.working_directory):
+        return Err("freebsd-request-workdir-invalid")
+    if request.memory_bytes < 0 or request.cpu_millis < 0 or request.max_procs < 0 or request.timeout_ms <= 0:
+        return Err("freebsd-request-limits-invalid")
+    if request.argv.len() == 0 or request.argv[0] == "":
+        return Err("freebsd-request-argv-empty")
+    var lines: [text] = [
+        FREEBSD_CONTAINER_REQUEST_MAGIC_V1,
+        "pod=" + request.pod_uid,
+        "attempt=" + request.attempt.to_text(),
+        "operation=" + request.operation_id,
+        "jail=" + request.jail_name,
+        "image=" + request.image_ref,
+        "workdir=" + request.working_directory,
+        "memory=" + request.memory_bytes.to_text(),
+        "cpu=" + request.cpu_millis.to_text(),
+        "max_procs=" + request.max_procs.to_text(),
+        "timeout_ms=" + request.timeout_ms.to_text()
+    ]
+    for arg in request.argv:
+        if not _line_safe_v2(arg):
+            return Err("freebsd-request-arg-invalid")
+        lines.push("arg=" + arg)
+    val encoded = lines.join("\n") + "\n"
+    if encoded.byte_len() > _FREEBSD_MAX_BYTES:
+        return Err("freebsd-request-too-large")
+    Ok(encoded)
+
+pub fn freebsd_jail_request_decode_v2(bytes: text) -> Result<FreebsdJailRequestV2, text>:
+    if bytes.byte_len() == 0 or bytes.byte_len() > _FREEBSD_MAX_BYTES or
+            bytes.contains("\0") or bytes.contains("\r") or not bytes.ends_with("\n"):
+        return Err("freebsd-request-size")
+    val lines = bytes.substring(0, bytes.byte_len() - 1).split("\n")
+    if lines.len() < 12 or lines[0] != FREEBSD_CONTAINER_REQUEST_MAGIC_V1:
+        return Err("freebsd-request-magic")
+    val keys: [text] = ["pod", "attempt", "operation", "jail", "image", "workdir",
+        "memory", "cpu", "max_procs", "timeout_ms"]
+    var fixed: [text] = []
+    var idx = 1
+    for key in keys:
+        val v = _after_v2(lines[idx], key)
+        if v.is_none():
+            return Err("freebsd-request-field-order:" + key)
+        fixed.push(v.unwrap())
+        idx = idx + 1
+    var argv: [text] = []
+    while idx < lines.len():
+        val a = _after_v2(lines[idx], "arg")
+        if a.is_none():
+            return Err("freebsd-request-line-unknown")
+        argv.push(a.unwrap())
+        idx = idx + 1
+    val attempt_opt: i64? = fixed[1].to_int()
+    val mem_opt: i64? = fixed[6].to_int()
+    val cpu_opt: i64? = fixed[7].to_int()
+    val procs_opt: i64? = fixed[8].to_int()
+    val timeout_opt: i64? = fixed[9].to_int()
+    if attempt_opt.is_none() or mem_opt.is_none() or cpu_opt.is_none() or
+            procs_opt.is_none() or timeout_opt.is_none():
+        return Err("freebsd-request-integer-invalid")
+    val req = FreebsdJailRequestV2(
+        pod_uid: fixed[0],
+        attempt: attempt_opt.unwrap(),
+        operation_id: fixed[2],
+        jail_name: fixed[3],
+        image_ref: fixed[4],
+        argv: argv,
+        working_directory: fixed[5],
+        memory_bytes: mem_opt.unwrap(),
+        cpu_millis: cpu_opt.unwrap(),
+        max_procs: procs_opt.unwrap(),
+        timeout_ms: timeout_opt.unwrap())
+    val again = freebsd_jail_request_encode_v2(req)?
+    if again != bytes:
+        return Err("freebsd-request-noncanonical")
+    Ok(req)
+
+pub fn freebsd_jail_request_digest_v2(bytes: text) -> text:
+    sha256_text(bytes)
+
+pub fn freebsd_container_provider_pin_v2(policy_bytes: text,
+        observed: ContainerHostObservationV2) -> text:
+    sha256_text("freebsd-container-provider-v2\n" +
+        sha256_text(policy_bytes) + "\n" +
+        sha256_text(observed.native_machine_id) + "\n" +
+        sha256_text(observed.architecture))
+
+fn _refused_op_v2(action: text, reason: text,
+        status: text = RUNTIME_STATUS_BLOCKED) -> RuntimeOperationV1:
+    RuntimeOperationV1(status: status, operation: action,
+        command: runtime_command_empty(), state: runtime_state_empty(),
+        exit_code: -1, stdout: "", stderr: "", reason: reason)
+
+pub class FreebsdSimpleContainerAdapterV2:
+    policy: FreebsdJailPolicyV2
+    policy_bytes: text
+    state_root: text
+    scope: ContainerHostScopeV2
+    observed: ContainerHostObservationV2
+    timeout_ms: i64
+    provider: FreebsdJailRuntimeProviderV1
+    live_source: bool
+    var closed: bool
+    var records: Dict<text, FreebsdRetainedV2>
+
+impl FreebsdSimpleContainerAdapterV2:
+    pub static fn observe(policy_bytes: text) -> Result<ContainerHostObservationV2, text>:
+        val _policy = freebsd_jail_policy_decode_v2(policy_bytes)?
+        freebsd_container_host_observe_v2(policy_bytes)
+
+    pub static fn open(policy_bytes: text, state_root: text,
+            scope: ContainerHostScopeV2, expected_provider_identity_digest: text,
+            timeout_ms: i64) -> Result<FreebsdSimpleContainerAdapterV2, text>:
+        val policy = freebsd_jail_policy_decode_v2(policy_bytes)?
+        if state_root == "" or state_root.byte_len() > 512 or not _line_safe_v2(state_root) or
+                state_root.contains(".."):
+            return Err("freebsd-container-state-root-invalid")
+        if timeout_ms <= 0 or not builder_digest_valid_v1(expected_provider_identity_digest):
+            return Err("freebsd-container-open-invalid")
+        val _fence = container_scope_fence_id_v2(scope)?
+        val observed = freebsd_container_host_observe_v2(policy_bytes)?
+        if observed.provider_identity_digest != expected_provider_identity_digest:
+            return Err("freebsd-container-provider-identity-mismatch")
+        val provider = FreebsdJailRuntimeProviderV1.new("freebsd",
+            policy.oci_runtime, policy.state_dir, observed.native_boot_id,
+            scope.provider_generation, true, timeout_ms)
+        val probe = provider.probe()
+        if not probe.launch_capable:
+            return Err("freebsd-container-probe-unavailable:" + probe.reason)
+        Ok(FreebsdSimpleContainerAdapterV2(policy: policy, policy_bytes: policy_bytes,
+            state_root: state_root, scope: scope, observed: observed,
+            timeout_ms: timeout_ms, provider: provider, live_source: true,
+            closed: false, records: {}))
+
+    # Deterministic fixture constructor for unit tests on non-FreeBSD hosts.
+    pub static fn scripted_fixture_v2(policy_bytes: text, state_root: text,
+            scope: ContainerHostScopeV2, observed: ContainerHostObservationV2,
+            provider: FreebsdJailRuntimeProviderV1,
+            timeout_ms: i64 = FREEBSD_DEFAULT_TIMEOUT_MS) -> Result<FreebsdSimpleContainerAdapterV2, text>:
+        val policy = freebsd_jail_policy_decode_v2(policy_bytes)?
+        if state_root == "" or not _line_safe_v2(state_root) or state_root.contains(".."):
+            return Err("freebsd-container-state-root-invalid")
+        if timeout_ms <= 0:
+            return Err("freebsd-container-open-invalid")
+        val _fence = container_scope_fence_id_v2(scope)?
+        Ok(FreebsdSimpleContainerAdapterV2(policy: policy, policy_bytes: policy_bytes,
+            state_root: state_root, scope: scope, observed: observed,
+            timeout_ms: timeout_ms, provider: provider, live_source: false,
+            closed: false, records: {}))
+
+    pub fn observation(self) -> ContainerHostObservationV2:
+        self.observed
+
+    pub fn capabilities(self) -> ContainerHostCapabilityV1:
+        freebsd_jail_capability_from_probe_v1(self.provider.probe(), self.live_source)
+
+    pub fn unproven_cleanup_reason(self) -> text:
+        for record in self.records.values():
+            if record.state.phase == RUNTIME_PHASE_UNKNOWN:
+                return "freebsd-container-cleanup-unproven"
+        for record in self.records.values():
+            if record.state.phase == RUNTIME_PHASE_RUNNING or record.state.phase == RUNTIME_PHASE_CREATED:
+                return "freebsd-container-resources-held"
+        ""
+
+    pub me fn close(self) -> Result<bool, text>:
+        if self.closed:
+            return Ok(true)
+        val pending = self.unproven_cleanup_reason()
+        if pending != "":
+            return Err(pending)
+        self.closed = true
+        Ok(true)
+
+    fn _decode(self, request: ContainerExecutionRequestV2) -> Result<FreebsdJailRequestV2, text>:
+        val plan = request.plan
+        if plan.backend != FREEBSD_SIMPLE_CONTAINER_BACKEND_V2 or
+                plan.physical_host_id != self.scope.physical_host_id or
+                plan.service_scope_id != self.scope.service_scope_id or
+                plan.boot_id != self.scope.boot_id or
+                plan.provider_generation != self.scope.provider_generation or
+                plan.native_machine_id != self.scope.native_machine_id or
+                plan.continuity_mode != self.scope.continuity_mode or
+                plan.continuity_id != self.scope.continuity_id:
+            return Err("freebsd-container-request-scope-mismatch")
+        val decoded = freebsd_jail_request_decode_v2(request.request_bytes)?
+        if plan.workload_uid != decoded.pod_uid or plan.attempt != decoded.attempt or
+                plan.operation_id != decoded.operation_id or
+                plan.request_digest != freebsd_jail_request_digest_v2(request.request_bytes):
+            return Err("freebsd-container-request-binding-mismatch")
+        Ok(decoded)
+
+    fn _key(self, decoded: FreebsdJailRequestV2) -> text:
+        decoded.pod_uid + "|" + decoded.attempt.to_text() + "|" + decoded.operation_id
+
+    fn _prepared_state(self, decoded: FreebsdJailRequestV2) -> RuntimeStateV1:
+        val fence = match container_scope_fence_id_v2(self.scope):
+            case Ok(f): f
+            case Err(_): self.observed.native_boot_id
+        RuntimeStateV1(
+            phase: RUNTIME_PHASE_PREPARED,
+            identity: RuntimeIdentityV1(
+                pod_uid: decoded.pod_uid,
+                attempt: decoded.attempt,
+                provider_generation: self.scope.provider_generation,
+                operation_id: decoded.operation_id,
+                engine: FREEBSD_JAIL_ENGINE_V1,
+                native_id: "",
+                node_boot_id: fence),
+            exit_code: -1,
+            reason: "prepared")
+
+    pub fn validate(self, request: ContainerExecutionRequestV2) -> Result<bool, text>:
+        val _decoded = self._decode(request)?
+        Ok(true)
+
+    pub fn project(self, request: ContainerExecutionRequestV2) -> Result<ContainerRequestProjectionV2, text>:
+        val decoded = self._decode(request)?
+        Ok(ContainerRequestProjectionV2(
+            workload_uid: decoded.pod_uid,
+            attempt: decoded.attempt,
+            operation_id: decoded.operation_id,
+            request_digest: request.plan.request_digest,
+            cpu_millis: decoded.cpu_millis,
+            memory_bytes: decoded.memory_bytes,
+            timeout_ms: decoded.timeout_ms,
+            has_devices: false,
+            has_workspace: false))
+
+    pub fn action_project(self, request: ContainerExecutionRequestV2) -> Result<ContainerActionProjectionV2, text>:
+        val decoded = self._decode(request)?
+        Ok(ContainerActionProjectionV2(
+            argv: decoded.argv,
+            working_directory: decoded.working_directory,
+            mounts: []))
+
+    fn _check_launch_deadline(self, action: text, request: ContainerExecutionRequestV2,
+            decoded: FreebsdJailRequestV2, deadline: ContainerEffectDeadlineV1) -> text:
+        val rem = container_effect_remaining_ms_v1(deadline, request.plan.request_digest,
+            decoded.operation_id, action, sosix_time_now_unix_micros() / 1000)
+        if rem.is_err(): rem.unwrap_err() else: ""
+
+    fn _check_control_deadline(self, action: text, request: ContainerExecutionRequestV2,
+            decoded: FreebsdJailRequestV2, deadline: ContainerControlDeadlineV1) -> text:
+        val rem = container_control_remaining_ms_v1(deadline, request.plan.request_digest,
+            decoded.operation_id, action, sosix_time_now_unix_micros() / 1000)
+        if rem.is_err(): rem.unwrap_err() else: ""
+
+    pub me fn read(self, action: text, request: ContainerExecutionRequestV2) -> RuntimeOperationV1:
+        if self.closed:
+            return _refused_op_v2(action, "freebsd-container-adapter-closed", RUNTIME_STATUS_BLOCKED)
+        if action != "inspect" and action != "logs" and action != "wait" and
+                action != "configuration" and action != "input-configuration":
+            return _refused_op_v2(action, "freebsd-container-read-action-unsupported", RUNTIME_STATUS_REJECTED)
+        val decoded = match self._decode(request):
+            case Ok(v): v
+            case Err(reason): return _refused_op_v2(action, reason, RUNTIME_STATUS_REJECTED)
+        if action == "configuration" or action == "input-configuration":
+            return _refused_op_v2(action, "freebsd-container-" + action + "-unsupported", RUNTIME_STATUS_REJECTED)
+        val key = self._key(decoded)
+        if not self.records.contains_key(key):
+            return _refused_op_v2(action, "freebsd-container-not-retained", RUNTIME_STATUS_BLOCKED)
+        var record = self.records[key]
+        val op = if action == "inspect":
+            self.provider.inspect(record.state, record.jail_name)
+        elif action == "wait":
+            self.provider.wait(record.state, record.jail_name)
+        else:
+            self.provider.logs(record.state, record.jail_name, "")
+        if op.status == RUNTIME_STATUS_OK:
+            record.state = op.state
+            self.records[key] = record
+        op
+
+    pub me fn apply(self, action: text, request: ContainerExecutionRequestV2,
+            deadline: ContainerEffectDeadlineV1) -> RuntimeOperationV1:
+        if self.closed:
+            return _refused_op_v2(action, "freebsd-container-adapter-closed", RUNTIME_STATUS_BLOCKED)
+        if not ["prepare", "create", "start", "inspect", "logs", "wait",
+                "configuration", "input-configuration", "stop", "destroy"].contains(action):
+            return _refused_op_v2(action, "freebsd-container-action-unsupported", RUNTIME_STATUS_REJECTED)
+        if action == "inspect" or action == "logs" or action == "wait" or
+                action == "configuration" or action == "input-configuration":
+            return self.read(action, request)
+        val decoded = match self._decode(request):
+            case Ok(v): v
+            case Err(reason): return _refused_op_v2(action, reason, RUNTIME_STATUS_REJECTED)
+        val key = self._key(decoded)
+        if action == "prepare":
+            if self.records.contains_key(key):
+                return _refused_op_v2(action, "freebsd-container-already-retained", RUNTIME_STATUS_BLOCKED)
+            val prepared = self._prepared_state(decoded)
+            self.records[key] = FreebsdRetainedV2(pod_uid: decoded.pod_uid, attempt: decoded.attempt,
+                operation_id: decoded.operation_id, jail_name: decoded.jail_name,
+                image_ref: decoded.image_ref, state: prepared, rctl_applied: false)
+            return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: "prepare",
+                command: runtime_command_empty(), state: prepared, exit_code: 0,
+                stdout: "", stderr: "", reason: "prepared")
+        if action == "create":
+            val window = self._check_launch_deadline("create", request, decoded, deadline)
+            if window != "":
+                return _refused_op_v2(action, window, RUNTIME_STATUS_BLOCKED)
+            val base_state = if self.records.contains_key(key):
+                val existing = self.records[key]
+                if existing.state.phase != RUNTIME_PHASE_PREPARED:
+                    return _refused_op_v2(action, "freebsd-container-already-retained", RUNTIME_STATUS_BLOCKED)
+                existing.state
+            else:
+                self._prepared_state(decoded)
+            val created = self.provider.create(base_state, decoded.jail_name, decoded.image_ref)
+            if created.status != RUNTIME_STATUS_OK:
+                return created
+            var rctl_ok = false
+            if self.policy.rctl_enabled:
+                if decoded.memory_bytes > 0:
+                    val _m = self.provider.apply_rctl_rule(decoded.jail_name,
+                        "memoryuse:deny=" + decoded.memory_bytes.to_text())
+                    rctl_ok = true
+                if decoded.max_procs > 0:
+                    val _p = self.provider.apply_rctl_rule(decoded.jail_name,
+                        "maxproc:deny=" + decoded.max_procs.to_text())
+                    rctl_ok = true
+            self.records[key] = FreebsdRetainedV2(pod_uid: decoded.pod_uid, attempt: decoded.attempt,
+                operation_id: decoded.operation_id, jail_name: decoded.jail_name,
+                image_ref: decoded.image_ref, state: created.state, rctl_applied: rctl_ok)
+            return created
+        if not self.records.contains_key(key):
+            return _refused_op_v2(action, "freebsd-container-not-retained", RUNTIME_STATUS_BLOCKED)
+        var record = self.records[key]
+        if action == "start":
+            val window = self._check_launch_deadline("start", request, decoded, deadline)
+            if window != "":
+                return _refused_op_v2(action, window, RUNTIME_STATUS_BLOCKED)
+            val started = self.provider.start(record.state, record.jail_name, decoded.argv)
+            if started.status == RUNTIME_STATUS_OK:
+                record.state = started.state
+                self.records[key] = record
+            return started
+        self._apply_stop_or_destroy(action, key, record)
+
+    me fn _apply_stop_or_destroy(self, action: text, key: text,
+            record: FreebsdRetainedV2) -> RuntimeOperationV1:
+        var next = record
+        if action == "stop":
+            val stopped = self.provider.stop(next.state, next.jail_name)
+            if stopped.status == RUNTIME_STATUS_OK:
+                next.state = stopped.state
+                self.records[key] = next
+            return stopped
+        if next.rctl_applied:
+            val _rm = self.provider.remove_rctl_rules(next.jail_name)
+            next.rctl_applied = false
+        val destroyed = self.provider.destroy(next.state, next.jail_name, true)
+        if destroyed.status == RUNTIME_STATUS_OK:
+            next.state = destroyed.state
+            self.records[key] = next
+        destroyed
+
+    pub me fn control(self, action: text, request: ContainerExecutionRequestV2,
+            deadline: ContainerControlDeadlineV1) -> RuntimeOperationV1:
+        if self.closed:
+            return _refused_op_v2(action, "freebsd-container-adapter-closed", RUNTIME_STATUS_BLOCKED)
+        if action != "stop" and action != "destroy":
+            return _refused_op_v2(action, "freebsd-container-control-action-unsupported", RUNTIME_STATUS_REJECTED)
+        val decoded = match self._decode(request):
+            case Ok(v): v
+            case Err(reason): return _refused_op_v2(action, reason, RUNTIME_STATUS_REJECTED)
+        val key = self._key(decoded)
+        if not self.records.contains_key(key):
+            return _refused_op_v2(action, "freebsd-container-not-retained", RUNTIME_STATUS_BLOCKED)
+        val window = self._check_control_deadline(action, request, decoded, deadline)
+        if window != "":
+            return _refused_op_v2(action, window, RUNTIME_STATUS_BLOCKED)
+        self._apply_stop_or_destroy(action, key, self.records[key])
+
+    # Direct V2 lifecycle convenience methods delegating to apply/read/control.
+    pub me fn create(self, request: ContainerExecutionRequestV2,
+            deadline: ContainerEffectDeadlineV1) -> RuntimeOperationV1:
+        self.apply("create", request, deadline)
+
+    pub me fn start(self, request: ContainerExecutionRequestV2,
+            deadline: ContainerEffectDeadlineV1) -> RuntimeOperationV1:
+        self.apply("start", request, deadline)
+
+    pub me fn inspect(self, request: ContainerExecutionRequestV2) -> RuntimeOperationV1:
+        self.read("inspect", request)
+
+    pub me fn wait(self, request: ContainerExecutionRequestV2) -> RuntimeOperationV1:
+        self.read("wait", request)
+
+    pub me fn logs(self, request: ContainerExecutionRequestV2) -> RuntimeOperationV1:
+        self.read("logs", request)
+
+    pub me fn stop(self, request: ContainerExecutionRequestV2,
+            deadline: ContainerControlDeadlineV1) -> RuntimeOperationV1:
+        self.control("stop", request, deadline)
+
+    pub me fn destroy(self, request: ContainerExecutionRequestV2,
+            deadline: ContainerControlDeadlineV1) -> RuntimeOperationV1:
+        self.control("destroy", request, deadline)
+
+    pub fn stats_rctl(self, request: ContainerExecutionRequestV2) -> Result<FreebsdJailRctlStatsV1, text>:
+        if self.closed:
+            return Err("freebsd-container-adapter-closed")
+        val decoded = self._decode(request)?
+        val key = self._key(decoded)
+        if not self.records.contains_key(key):
+            return Err("freebsd-container-not-retained")
+        self.provider.stats_rctl(self.records[key].jail_name)
+
+    pub fn intent(self, request: ContainerExecutionRequestV2) -> Result<RuntimeIntentV1, text>:
+        val decoded = self._decode(request)?
+        val key = self._key(decoded)
+        if not self.records.contains_key(key):
+            return Err("freebsd-container-not-retained")
+        val state = self.records[key].state
+        val id = state.identity
+        Ok(RuntimeIntentV1(pod_uid: id.pod_uid, attempt: id.attempt,
+            provider_generation: id.provider_generation, operation_id: id.operation_id,
+            engine: id.engine, native_id: id.native_id, node_boot_id: id.node_boot_id,
+            phase: state.phase))
+
+    pub me fn recover(self, request: ContainerExecutionRequestV2,
+            intent: RuntimeIntentV1) -> RuntimeOperationV1:
+        _refused_op_v2("recover", "freebsd-container-recovery-unsupported", RUNTIME_STATUS_REJECTED)
+
+    pub me fn absence(self, request: ContainerExecutionRequestV2,
+            expected: RuntimeIdentityV1) -> Result<ContainerAbsenceReceiptV2, text>:
+        Err("freebsd-container-absence-unsupported")
+
+    pub me fn execution_user(self, request: ContainerExecutionRequestV2,
+            expected: RuntimeIdentityV1) -> Result<ContainerExecutionUserReceiptV2, text>:
+        Err("freebsd-container-execution-user-unsupported")
+
+export FREEBSD_CONTAINER_POLICY_MAGIC_V1, FREEBSD_CONTAINER_REQUEST_MAGIC_V1
+export FreebsdJailPolicyV2, FreebsdJailRequestV2, FreebsdSimpleContainerAdapterV2
+export freebsd_jail_policy_encode_v2, freebsd_jail_policy_decode_v2
+export freebsd_jail_request_encode_v2, freebsd_jail_request_decode_v2
+export freebsd_jail_request_digest_v2, freebsd_container_provider_pin_v2

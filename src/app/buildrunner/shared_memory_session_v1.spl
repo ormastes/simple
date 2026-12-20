@@ -1,0 +1,262 @@
+# BuildRunner shared-memory & bounded-resource execution session (Carbon Cut 1-3).
+#
+# Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+#
+# Coordinates shared frozen provider tables (`FrozenProviderStoreV1`), file-backed
+# object handoff (`ObjectHandoffQueueV1`), and residual batch reclamation counters
+# (`BatchMemoryCountersV1`) across pipelined `BuildRunner` executions:
+#   - Pins shared provider generations once per build ID in the parent session
+#     without copying HIR symbol tables per worker or build unit.
+#   - Rolls back partial pin acquisitions fail-closed if any provider is missing.
+#   - Always retires every pin owned by `build_id` and runs unpinned eviction on
+#     both normal completion and cancellation (`cancel_after_steps >= 0`).
+#   - Emits canonical SDN resource receipts (`BuildRunnerSharedMemoryReceiptV1`).
+
+use compiler.hir.frozen_provider_table_v1.{
+    FrozenProviderArtifactV1, FrozenProviderStoreV1, ProviderPinLeaseV1,
+    frozen_provider_store_new_v1, frozen_provider_publish_v1,
+    frozen_provider_pin_latest_v1, frozen_provider_retire_pin_v1,
+    frozen_provider_evict_unpinned_v1}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    ObjectHandoffPolicyV1, ObjectHandoffQueueV1, object_handoff_queue_new_v1}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    BatchMemoryCountersV1, batch_memory_counters_empty_v1}
+use std.common.task_runner.compiler_service.{
+    CompilerServiceRequestV1, CompilerServiceUnitV1,
+    CompilerServiceArtifactV1, CompilerServiceDiagnosticV1,
+    CompilerServiceResponseV1}
+use std.common.task_runner.analysis_single_flight.{
+    AnalysisSingleFlightV1, analysis_single_flight_new_v1}
+use app.buildrunner.compiler_service_adapter.{
+    CompilerServicePipelineOutcomeV1, compiler_service_execute_pipelined_v1}
+
+# reason: SDN telemetry receipt carries boolean status and scalar memory/pin counters
+@allow(primitive_api)
+pub struct BuildRunnerSharedMemoryReceiptV1:
+    build_id: text
+    ok: bool
+    cancelled: bool
+    providers_pinned: i64
+    provider_generations_resident: i64
+    provider_active_pins_after_run: i64
+    provider_resident_bytes: i64
+    provider_evictions: i64
+    object_cache_hit_zero_copy: i64
+    object_payload_writes_on_hit: i64
+    object_active_pins_after_run: i64
+    object_peak_ram_bytes: i64
+    batch_live_mir_modules_after_run: i64
+    batch_reclaimed_modules: i64
+    batch_reclaimed_bytes_est: i64
+    pipeline_reserved_mem_bytes: i64
+    pipeline_peak_byte_tokens: i64
+    pipeline_backpressure_stalls: i64
+
+pub struct BuildRunnerSharedMemorySessionV1:
+    provider_store: FrozenProviderStoreV1
+    handoff_queue: ObjectHandoffQueueV1
+    batch_counters: BatchMemoryCountersV1
+    active_build_pins: Dict<text, [ProviderPinLeaseV1]>
+    single_flight: AnalysisSingleFlightV1
+
+# reason: atomic build pin result carries ok boolean alongside updated session and leases
+@allow(primitive_api)
+pub struct BuildRunnerSharedMemoryPinResultV1:
+    ok: bool
+    error: text
+    session: BuildRunnerSharedMemorySessionV1
+    leases: [ProviderPinLeaseV1]
+
+pub struct BuildRunnerSharedMemoryOutcomeV1:
+    session: BuildRunnerSharedMemorySessionV1
+    pipeline_outcome: CompilerServicePipelineOutcomeV1
+    receipt: BuildRunnerSharedMemoryReceiptV1
+
+fn _brs_active_pin_total(store: FrozenProviderStoreV1) -> i64:
+    var total = 0
+    for k in store.pin_counts.keys():
+        total = total + store.pin_counts[k]
+    total
+
+# reason: scalar capacity budgets and process instance / storage paths
+@allow(primitive_api)
+pub fn buildrunner_shared_mem_session_new_v1(
+    provider_max_bytes: i64,
+    provider_max_entries: i64,
+    instance_id: text,
+    storage_root: text,
+    handoff_policy: ObjectHandoffPolicyV1,
+    spool_root: text,
+    cas_root: text
+) -> BuildRunnerSharedMemorySessionV1:
+    BuildRunnerSharedMemorySessionV1(
+        provider_store: frozen_provider_store_new_v1(
+            provider_max_bytes, provider_max_entries, instance_id, storage_root),
+        handoff_queue: object_handoff_queue_new_v1(handoff_policy, spool_root, cas_root),
+        batch_counters: batch_memory_counters_empty_v1(),
+        active_build_pins: {},
+        single_flight: analysis_single_flight_new_v1()
+    )
+
+pub fn buildrunner_shared_mem_publish_provider_v1(
+    session: BuildRunnerSharedMemorySessionV1,
+    artifact: FrozenProviderArtifactV1
+) -> Result<BuildRunnerSharedMemorySessionV1, text>:
+    val pub_res = frozen_provider_publish_v1(session.provider_store, artifact)
+    if pub_res.is_err():
+        return Err(pub_res.unwrap_err())
+    Ok(BuildRunnerSharedMemorySessionV1(
+        provider_store: pub_res.unwrap(),
+        handoff_queue: session.handoff_queue,
+        batch_counters: session.batch_counters,
+        active_build_pins: session.active_build_pins,
+        single_flight: session.single_flight
+    ))
+
+# Atomically pin the latest generation of every requested provider for `build_id`.
+# On any missing provider, rolls back prior pins acquired in this call so zero pins leak.
+pub fn buildrunner_shared_mem_pin_build_v1(
+    session: BuildRunnerSharedMemorySessionV1,
+    build_id: text,
+    provider_ids: [text]
+) -> BuildRunnerSharedMemoryPinResultV1:
+    if build_id == "":
+        return BuildRunnerSharedMemoryPinResultV1(ok: false, error: "build-id-empty",
+            session: session, leases: [])
+    if session.active_build_pins.contains_key(build_id):
+        return BuildRunnerSharedMemoryPinResultV1(ok: false, error: "build-id-already-pinned",
+            session: session, leases: [])
+    var store = session.provider_store
+    var acquired: [ProviderPinLeaseV1] = []
+    for pid in provider_ids:
+        val pres = frozen_provider_pin_latest_v1(store, pid)
+        if not pres.ok:
+            for prev_lease in acquired:
+                store = frozen_provider_retire_pin_v1(store, prev_lease).store
+            val rolled_session = BuildRunnerSharedMemorySessionV1(
+                provider_store: store,
+                handoff_queue: session.handoff_queue,
+                batch_counters: session.batch_counters,
+                active_build_pins: session.active_build_pins,
+                single_flight: session.single_flight
+            )
+            return BuildRunnerSharedMemoryPinResultV1(ok: false,
+                error: "provider-pin-failed:{pid}:{pres.error}",
+                session: rolled_session, leases: [])
+        store = pres.store
+        acquired.push(pres.lease)
+    var next_map = session.active_build_pins
+    next_map[build_id] = acquired
+    val next_session = BuildRunnerSharedMemorySessionV1(
+        provider_store: store,
+        handoff_queue: session.handoff_queue,
+        batch_counters: session.batch_counters,
+        active_build_pins: next_map,
+        single_flight: session.single_flight
+    )
+    BuildRunnerSharedMemoryPinResultV1(ok: true, error: "",
+        session: next_session, leases: acquired)
+
+# Retire every provider pin held by `build_id` and evict unpinned entries.
+# reason: keep_latest_only is a boolean retention knob
+@allow(primitive_api)
+pub fn buildrunner_shared_mem_retire_build_v1(
+    session: BuildRunnerSharedMemorySessionV1,
+    build_id: text,
+    keep_latest_only: bool
+) -> BuildRunnerSharedMemorySessionV1:
+    if not session.active_build_pins.contains_key(build_id):
+        return session
+    var store = session.provider_store
+    val leases = session.active_build_pins[build_id]
+    for lease in leases:
+        store = frozen_provider_retire_pin_v1(store, lease).store
+    store = frozen_provider_evict_unpinned_v1(store, keep_latest_only)
+    var next_map = session.active_build_pins
+    next_map.remove(build_id)
+    BuildRunnerSharedMemorySessionV1(
+        provider_store: store,
+        handoff_queue: session.handoff_queue,
+        batch_counters: session.batch_counters,
+        active_build_pins: next_map,
+        single_flight: session.single_flight
+    )
+
+# Execute a bounded pipelined build under BuildRunner shared-memory governance.
+# Pins requested provider generations before execution and unconditionally
+# retires those pins + reclaims unpinned stale generations on completion or cancel.
+# reason: mem_budget, max_byte_tokens, and cancel_after_steps bound pipeline resources
+@allow(primitive_api)
+pub fn buildrunner_shared_mem_execute_pipelined_v1(
+    session: BuildRunnerSharedMemorySessionV1,
+    build_id: text,
+    provider_ids: [text],
+    req: CompilerServiceRequestV1,
+    mem_budget: i64,
+    max_byte_tokens: i64,
+    cancel_after_steps: i64,
+    keep_latest_only: bool,
+    stage_fn: fn(CompilerServiceUnitV1, i64) -> Result<([CompilerServiceArtifactV1], [CompilerServiceDiagnosticV1]), text>
+) -> BuildRunnerSharedMemoryOutcomeV1:
+    val pin_res = buildrunner_shared_mem_pin_build_v1(session, build_id, provider_ids)
+    var cur = pin_res.session
+    val pinned_count = pin_res.leases.len()
+    val outcome = compiler_service_execute_pipelined_v1(
+        req, mem_budget, max_byte_tokens, cancel_after_steps, stage_fn)
+    if pin_res.ok:
+        cur = buildrunner_shared_mem_retire_build_v1(cur, build_id, keep_latest_only)
+    val receipt = BuildRunnerSharedMemoryReceiptV1(
+        build_id: build_id,
+        ok: pin_res.ok and outcome.response.ok,
+        cancelled: outcome.pipeline.cancelled,
+        providers_pinned: pinned_count,
+        provider_generations_resident: cur.provider_store.artifacts.keys().len(),
+        provider_active_pins_after_run: _brs_active_pin_total(cur.provider_store),
+        provider_resident_bytes: cur.provider_store.resident_bytes,
+        provider_evictions: cur.provider_store.evictions,
+        object_cache_hit_zero_copy: cur.handoff_queue.cache_hit_direct_count,
+        object_payload_writes_on_hit: cur.handoff_queue.payload_writes_on_hit,
+        object_active_pins_after_run: cur.handoff_queue.active_pins,
+        object_peak_ram_bytes: cur.handoff_queue.peak_ram_queued_bytes,
+        batch_live_mir_modules_after_run: cur.batch_counters.live_mir_modules,
+        batch_reclaimed_modules: cur.batch_counters.modules_reclaimed,
+        batch_reclaimed_bytes_est: cur.batch_counters.reclaimed_mir_bytes_est,
+        pipeline_reserved_mem_bytes: outcome.pipeline.sched.reserved,
+        pipeline_peak_byte_tokens: outcome.pipeline.peak_total_tokens,
+        pipeline_backpressure_stalls: outcome.pipeline.backpressure_stalls
+    )
+    BuildRunnerSharedMemoryOutcomeV1(
+        session: cur,
+        pipeline_outcome: outcome,
+        receipt: receipt
+    )
+
+pub fn buildrunner_shared_mem_receipt_sdn_v1(r: BuildRunnerSharedMemoryReceiptV1) -> text:
+    var lines: [text] = [
+        "buildrunner_shared_memory_receipt_v1:",
+        "  build_id: {r.build_id}",
+        "  ok: {r.ok}",
+        "  cancelled: {r.cancelled}",
+        "  providers_pinned: {r.providers_pinned}",
+        "  provider_generations_resident: {r.provider_generations_resident}",
+        "  provider_active_pins_after_run: {r.provider_active_pins_after_run}",
+        "  provider_resident_bytes: {r.provider_resident_bytes}",
+        "  provider_evictions: {r.provider_evictions}",
+        "  object_cache_hit_zero_copy: {r.object_cache_hit_zero_copy}",
+        "  object_payload_writes_on_hit: {r.object_payload_writes_on_hit}",
+        "  object_active_pins_after_run: {r.object_active_pins_after_run}",
+        "  object_peak_ram_bytes: {r.object_peak_ram_bytes}",
+        "  batch_live_mir_modules_after_run: {r.batch_live_mir_modules_after_run}",
+        "  batch_reclaimed_modules: {r.batch_reclaimed_modules}",
+        "  batch_reclaimed_bytes_est: {r.batch_reclaimed_bytes_est}",
+        "  pipeline_reserved_mem_bytes: {r.pipeline_reserved_mem_bytes}",
+        "  pipeline_peak_byte_tokens: {r.pipeline_peak_byte_tokens}",
+        "  pipeline_backpressure_stalls: {r.pipeline_backpressure_stalls}"
+    ]
+    lines.join("\n")
+
+export BuildRunnerSharedMemoryReceiptV1, BuildRunnerSharedMemorySessionV1
+export BuildRunnerSharedMemoryPinResultV1, BuildRunnerSharedMemoryOutcomeV1
+export buildrunner_shared_mem_session_new_v1, buildrunner_shared_mem_publish_provider_v1
+export buildrunner_shared_mem_pin_build_v1, buildrunner_shared_mem_retire_build_v1
+export buildrunner_shared_mem_execute_pipelined_v1, buildrunner_shared_mem_receipt_sdn_v1

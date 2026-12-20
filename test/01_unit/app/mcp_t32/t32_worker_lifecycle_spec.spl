@@ -1,0 +1,57 @@
+# @req REQ-SSPEC-UNIT
+"""
+T32 worker lifecycle ops (W3): select / continue / close / detach / reset are
+distinct; reset needs --yes and is refused in agent mode unless policy allows;
+default close releases the lease only.
+"""
+
+use std.spec
+use app.mcp_t32.session_worker.{T32WorkerOp, t32_lifecycle_verb, t32_lifecycle_run}
+
+describe "T32 worker lifecycle (W3)":
+    it "maps ops to distinct verbs":
+        val verbs = [
+            t32_lifecycle_verb(T32WorkerOp.Select),
+            t32_lifecycle_verb(T32WorkerOp.Continue),
+            t32_lifecycle_verb(T32WorkerOp.Close),
+            t32_lifecycle_verb(T32WorkerOp.Detach),
+            t32_lifecycle_verb(T32WorkerOp.Reset)
+        ]
+        expect(verbs[0]).to_equal("core.select")
+        expect(verbs[1]).to_equal("go")
+        expect(verbs[2]).to_equal("session.close")
+        expect(verbs[3]).to_equal("session.detach")
+        expect(verbs[4]).to_equal("system.reset")
+
+    it "close releases the lease and sends no target command":
+        val exec = \cmd: ("target command must not run: " + cmd, 1)
+        val r = t32_lifecycle_run(T32WorkerOp.Close, false, false, false, exec)
+        expect(r.is_ok()).to_equal(true)
+        expect(r.unwrap()).to_contain("lease released")
+
+    it "detach sends SYStem.Mode NoDebug":
+        val exec = \cmd: (cmd, 0)
+        val r = t32_lifecycle_run(T32WorkerOp.Detach, false, false, false, exec)
+        expect(r.unwrap()).to_contain("SYStem.Mode NoDebug")
+
+    it "reset without --yes is refused":
+        val exec = \cmd: (cmd, 0)
+        val r = t32_lifecycle_run(T32WorkerOp.Reset, false, false, false, exec)
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err()).to_contain("--yes")
+
+    it "reset with --yes in human mode runs SYStem.Up":
+        val exec = \cmd: (cmd, 0)
+        val r = t32_lifecycle_run(T32WorkerOp.Reset, true, false, false, exec)
+        expect(r.unwrap()).to_contain("SYStem.Up")
+
+    it "reset with --yes in agent mode is refused without policy":
+        val exec = \cmd: (cmd, 0)
+        val r = t32_lifecycle_run(T32WorkerOp.Reset, true, true, false, exec)
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err()).to_contain("agent mode")
+
+    it "reset with --yes in agent mode runs when policy allows":
+        val exec = \cmd: (cmd, 0)
+        val r = t32_lifecycle_run(T32WorkerOp.Reset, true, true, true, exec)
+        expect(r.unwrap()).to_contain("SYStem.Up")

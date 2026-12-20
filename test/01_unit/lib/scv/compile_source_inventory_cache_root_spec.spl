@@ -1,0 +1,96 @@
+"""SCV inventory readers follow checkout-owned snapshot authority."""
+use std.spec.{describe, it, expect}
+use compiler.driver.scv.compile_source_inventory_core.{
+    compile_source_inventory_checkout_cache_root_v1,
+    compile_source_inventory_snapshot_cache_root_v1,
+    compile_source_inventory_cache_root_valid_v1
+}
+use compiler.driver.scv.compile_source_inventory_core.{CompileSourceInventoryBindingV1,
+    compile_source_inventory_binding_reason_v1}
+use std.io_runtime.{file_read}
+
+val ROOT_TEST_REVISION = "scv-revision-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+describe "SCV inventory root agreement":
+    it "resolves the published checkout inventory instead of a host machine cache":
+        val root = compile_source_inventory_checkout_cache_root_v1("/work/project")
+        expect(root).to_equal("/work/project/build/scv")
+        expect(compile_source_inventory_cache_root_valid_v1("/home/user/.cache/simple/v1/projects/project")).to_equal(false)
+        expect(compile_source_inventory_snapshot_cache_root_v1("/work/project",
+            root + "/snapshots/" + ROOT_TEST_REVISION, ROOT_TEST_REVISION)).to_equal(root)
+
+    it "accepts both admitted checkout storage layouts and Windows canonical paths":
+        for root in ["/work/project/build/scv", "/work/project/.simple/scv"]:
+            expect(compile_source_inventory_snapshot_cache_root_v1("/work/project",
+                root + "/snapshots/" + ROOT_TEST_REVISION, ROOT_TEST_REVISION)).to_equal(root)
+        expect(compile_source_inventory_snapshot_cache_root_v1("C:\\work\\project",
+            "C:/work/project/build/scv/snapshots/" + ROOT_TEST_REVISION, ROOT_TEST_REVISION)).to_equal("C:/work/project/build/scv")
+        expect(compile_source_inventory_snapshot_cache_root_v1("\\\\?\\UNC\\server\\share\\project",
+            "//server/share/project/build/scv/snapshots/" + ROOT_TEST_REVISION, ROOT_TEST_REVISION)).to_equal("//server/share/project/build/scv")
+        expect(compile_source_inventory_snapshot_cache_root_v1("/work/a\\b",
+            "/work/a\\b/build/scv/snapshots/" + ROOT_TEST_REVISION, ROOT_TEST_REVISION)).to_equal("/work/a\\b/build/scv")
+
+    it "fails closed for foreign roots, traversal and mismatched or malformed revisions":
+        val good = "/work/project/build/scv/snapshots/" + ROOT_TEST_REVISION
+        for bad in ["/other/build/scv/snapshots/" + ROOT_TEST_REVISION,
+                    "/work/project/../other/build/scv/snapshots/" + ROOT_TEST_REVISION,
+                    "/work/project/build/scv/snapshots/other",
+                    good + "/extra", "relative/build/scv/snapshots/" + ROOT_TEST_REVISION]:
+            expect(compile_source_inventory_snapshot_cache_root_v1("/work/project", bad, ROOT_TEST_REVISION)).to_equal("")
+        expect(compile_source_inventory_snapshot_cache_root_v1("/work/project", good, "")).to_equal("")
+        expect(compile_source_inventory_snapshot_cache_root_v1("/work/project", good, ROOT_TEST_REVISION + "f")).to_equal("")
+        expect(compile_source_inventory_snapshot_cache_root_v1("/work/project/child", good, ROOT_TEST_REVISION)).to_equal("")
+
+    it "keeps publication, snapshot open and cold HIR on the shared resolver":
+        val publisher = file_read("src/app/compiler_entrypoint/admission.spl")
+        val reader = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        val opener = file_read("src/compiler/80.driver/scv/compile_snapshot.spl")
+        expect(publisher).to_contain("val cache_root = compile_source_inventory_checkout_cache_root_v1(root)")
+        # Cold HIR resolves the snapshot's checkout cache through the shared
+        # resolver and reads the exact generation the parent admitted (by
+        # digest), never the moving CURRENT pointer and never a machine cache.
+        expect(reader).to_contain("val inventory_cache_root = compile_source_inventory_snapshot_cache_root_v1(")
+        expect(reader).to_contain("inventory_cache_root, inventory_binding.source_inventory_digest)")
+        expect(reader.contains("compile_source_inventory_read_current_v1(")).to_equal(false)
+        expect(reader).to_contain("inventory_binding, admitted.digest")
+        expect(opener).to_contain("compile_source_inventory_snapshot_cache_root_v1(")
+
+    it "compares canonical inventory digests within their domain":
+        val canonical = "a".repeat(64)
+        val manifest = "b".repeat(64)
+        val binding = CompileSourceInventoryBindingV1(manifest, canonical)
+        expect(compile_source_inventory_binding_reason_v1(binding, canonical)).to_equal("ok")
+        expect(compile_source_inventory_binding_reason_v1(binding, manifest)).to_equal("source-inventory-digest-mismatch")
+        expect(compile_source_inventory_binding_reason_v1(
+            CompileSourceInventoryBindingV1(canonical, manifest), canonical)).to_equal("source-inventory-digest-mismatch")
+        expect(compile_source_inventory_binding_reason_v1(
+            CompileSourceInventoryBindingV1(manifest, ""), canonical)).to_equal("source-inventory-digest-invalid")
+
+    it "rejects CURRENT moving between refresh and snapshot publication":
+        val refreshed = "a".repeat(64)
+        val current_after_snapshot = "c".repeat(64)
+        val admitted_snapshot_manifest = "b".repeat(64)
+        val binding = CompileSourceInventoryBindingV1(admitted_snapshot_manifest, refreshed)
+        expect(compile_source_inventory_binding_reason_v1(binding, current_after_snapshot)).to_equal("source-inventory-digest-mismatch")
+        # Acquisition refreshes the inventory, freezes the snapshot, and only
+        # then validates the snapshot against the immutable generation the
+        # refresh admitted (read by digest, so a later CURRENT move cannot
+        # substitute another generation). Publication follows acquisition.
+        val authority = file_read("src/app/compiler_entrypoint/source_authority.spl")
+        val acquire_start = authority.index_of("fn compiler_source_authority_acquire_v1(")
+        expect(acquire_start).to_be_greater_than(-1)
+        val acquire = authority.substring(acquire_start)
+        val refresh_pos = acquire.index_of("compiler_inventory_refresh_traced_cost_v1(")
+        val snapshot_pos = acquire.index_of("scv_compile_snapshot_acquire_cost_v1(root, cache_root, selectors, cost)")
+        val validate_pos = acquire.index_of("val result = compiler_source_authority_validate_v1(root, cache_root, snapshot,")
+        expect(refresh_pos).to_be_greater_than(-1)
+        expect(snapshot_pos).to_be_greater_than(refresh_pos)
+        expect(validate_pos).to_be_greater_than(snapshot_pos)
+        expect(acquire).to_contain("refresh.inventory_digest, refresh.inventory_generation, false)")
+        expect(authority).to_contain("val actual = compile_source_inventory_read_admitted_digest_v1(cache_root, expected_digest)")
+        expect(authority.contains("compile_source_inventory_read_current_v1(")).to_equal(false)
+        val publisher = file_read("src/app/compiler_entrypoint/admission.spl")
+        val acquired_pos = publisher.index_of("compiler_source_authority_acquire_v1(")
+        val publish_pos = publisher.index_of("compiler_source_authority_publish_v1(authority)")
+        expect(acquired_pos).to_be_greater_than(-1)
+        expect(publish_pos).to_be_greater_than(acquired_pos)

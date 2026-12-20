@@ -1,0 +1,122 @@
+# Portable MIR control-flow edges, including typed exception destinations.
+use compiler.mir.mir_instruction_support.{BlockId, MirOperand, MirTerminator, SwitchCase}
+use compiler.mir.mir_types.{LocalId}
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_fields_v1}
+use compiler.mir.portable_mir_operands_codec_v1.{portable_mir_operand_decode_v1, portable_mir_operand_encode_v1}
+use compiler.mir.portable_mir_type_codec_v1.{
+    portable_mir_array_v1, portable_mir_int_v1, portable_mir_text_v1}
+use std.common.sdn.value.{SdnValue}
+
+fn portable_mir_local_ref_encode_v1(local: LocalId?) -> SdnValue:
+    match local:
+        case Some(id): SdnValue.Int(id.id)
+        case None: SdnValue.Null
+
+fn portable_mir_local_ref_decode_v1(value: SdnValue) -> Result<LocalId?, text>:
+    match value:
+        case SdnValue.Null: Ok(None)
+        case SdnValue.Int(id): Ok(Some(LocalId(id: id)))
+        case _: Err("invalid portable MIR local reference")
+
+fn portable_mir_block_ref_decode_v1(value: SdnValue) -> Result<BlockId?, text>:
+    match value:
+        case SdnValue.Null: Ok(None)
+        case SdnValue.Int(id): Ok(Some(BlockId(id: id)))
+        case _: Err("invalid portable MIR block reference")
+
+fn portable_mir_switch_cases_decode_v1(value: SdnValue) -> Result<[SwitchCase], text>:
+    val rows = portable_mir_array_v1(value)?
+    var cases: [SwitchCase] = []
+    for row in rows:
+        val fields = portable_mir_fields_v1(row, 2, "switch case")?
+        cases.push(SwitchCase(value: portable_mir_int_v1(fields[0])?,
+            target: BlockId(id: portable_mir_int_v1(fields[1])?)))
+    Ok(cases)
+
+pub fn portable_mir_terminator_encode_v1(term: MirTerminator) -> Result<SdnValue, text>:
+    match term:
+        case MirTerminator.Goto(target):
+            Ok(SdnValue.Array([SdnValue.String("goto"), SdnValue.Int(target.id)]))
+        case MirTerminator.Ret(operand):
+            val value = match operand:
+                case Some(item): portable_mir_operand_encode_v1(item)?
+                case None: SdnValue.Null
+            Ok(SdnValue.Array([SdnValue.String("return"), value]))
+        case MirTerminator.If(condition, consequent, alternative):
+            Ok(SdnValue.Array([SdnValue.String("if"), portable_mir_operand_encode_v1(condition)?,
+                SdnValue.Int(consequent.id), SdnValue.Int(alternative.id)]))
+        case MirTerminator.Switch(operand, targets, fallback):
+            var cases: [SdnValue] = []
+            for target in targets:
+                cases.push(SdnValue.Array([SdnValue.Int(target.value), SdnValue.Int(target.target.id)]))
+            Ok(SdnValue.Array([SdnValue.String("switch"), portable_mir_operand_encode_v1(operand)?,
+                SdnValue.Array(cases), SdnValue.Int(fallback.id)]))
+        case MirTerminator.Unreachable: Ok(SdnValue.Array([SdnValue.String("unreachable")]))
+        case MirTerminator.Abort(message):
+            Ok(SdnValue.Array([SdnValue.String("abort"), SdnValue.String(message)]))
+        case MirTerminator.Throw(payload, type_tag):
+            Ok(SdnValue.Array([SdnValue.String("throw"), portable_mir_operand_encode_v1(payload)?,
+                portable_mir_operand_encode_v1(type_tag)?]))
+        case MirTerminator.Resume(payload, type_tag):
+            Ok(SdnValue.Array([SdnValue.String("resume"), portable_mir_operand_encode_v1(payload)?,
+                portable_mir_operand_encode_v1(type_tag)?]))
+        case MirTerminator.CallTerminator(dest, callee, args, normal, unwind, payload_dest, type_dest):
+            var arguments: [SdnValue] = []
+            for arg in args:
+                arguments.push(portable_mir_operand_encode_v1(arg)?)
+            val unwind_target = match unwind:
+                case Some(block): SdnValue.Int(block.id)
+                case None: SdnValue.Null
+            Ok(SdnValue.Array([SdnValue.String("call_unwind"), portable_mir_local_ref_encode_v1(dest),
+                portable_mir_operand_encode_v1(callee)?, SdnValue.Array(arguments),
+                SdnValue.Int(normal.id), unwind_target, portable_mir_local_ref_encode_v1(payload_dest),
+                portable_mir_local_ref_encode_v1(type_dest)]))
+
+pub fn portable_mir_terminator_decode_v1(value: SdnValue) -> Result<MirTerminator, text>:
+    val fields = portable_mir_array_v1(value)?
+    if fields.len() == 0:
+        return Err("missing portable MIR terminator tag")
+    val tag = portable_mir_text_v1(fields[0])?
+    match tag:
+        case "goto":
+            if fields.len() != 2: return Err("invalid portable MIR goto terminator")
+            Ok(MirTerminator.Goto(BlockId(id: portable_mir_int_v1(fields[1])?)))
+        case "return":
+            if fields.len() != 2: return Err("invalid portable MIR return terminator")
+            val operand: MirOperand? = match fields[1]:
+                case SdnValue.Null: None
+                case _: Some(portable_mir_operand_decode_v1(fields[1])?)
+            Ok(MirTerminator.Ret(operand))
+        case "if":
+            if fields.len() != 4: return Err("invalid portable MIR if terminator")
+            Ok(MirTerminator.If(portable_mir_operand_decode_v1(fields[1])?,
+                BlockId(id: portable_mir_int_v1(fields[2])?), BlockId(id: portable_mir_int_v1(fields[3])?)))
+        case "switch":
+            if fields.len() != 4: return Err("invalid portable MIR switch terminator")
+            Ok(MirTerminator.Switch(portable_mir_operand_decode_v1(fields[1])?,
+                portable_mir_switch_cases_decode_v1(fields[2])?, BlockId(id: portable_mir_int_v1(fields[3])?)))
+        case "unreachable":
+            if fields.len() != 1: return Err("invalid portable MIR unreachable terminator")
+            Ok(MirTerminator.Unreachable)
+        case "abort":
+            if fields.len() != 2: return Err("invalid portable MIR abort terminator")
+            Ok(MirTerminator.Abort(portable_mir_text_v1(fields[1])?))
+        case "throw":
+            if fields.len() != 3: return Err("invalid portable MIR throw terminator")
+            Ok(MirTerminator.Throw(portable_mir_operand_decode_v1(fields[1])?,
+                portable_mir_operand_decode_v1(fields[2])?))
+        case "resume":
+            if fields.len() != 3: return Err("invalid portable MIR resume terminator")
+            Ok(MirTerminator.Resume(portable_mir_operand_decode_v1(fields[1])?,
+                portable_mir_operand_decode_v1(fields[2])?))
+        case "call_unwind":
+            if fields.len() != 8: return Err("invalid portable MIR unwind call terminator")
+            val records = portable_mir_array_v1(fields[3])?
+            var args: [MirOperand] = []
+            for record in records:
+                args.push(portable_mir_operand_decode_v1(record)?)
+            Ok(MirTerminator.CallTerminator(portable_mir_local_ref_decode_v1(fields[1])?,
+                portable_mir_operand_decode_v1(fields[2])?, args,
+                BlockId(id: portable_mir_int_v1(fields[4])?), portable_mir_block_ref_decode_v1(fields[5])?,
+                portable_mir_local_ref_decode_v1(fields[6])?, portable_mir_local_ref_decode_v1(fields[7])?))
+        case _: Err("unknown portable MIR terminator tag")

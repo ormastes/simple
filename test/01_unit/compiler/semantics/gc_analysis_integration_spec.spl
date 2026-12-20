@@ -1,0 +1,105 @@
+# @cover src/compiler/55.borrow/gc_analysis/mod.spl
+use std.spec.{describe, it, expect}
+use compiler.borrow.gc_analysis.mod.{GcSafetyAnalyzer, GcSafetyConfig, GcSafetyReport, analyze_mir_module}
+use compiler.borrow.gc_analysis.roots.{rooterror_unrooted}
+use compiler.borrow.gc_analysis.barriers.{BarrierKind, barriererror_missing, writesite_field_write}
+use compiler.borrow.gc_analysis.escape.{EscapeState}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_instruction_graph.{MirBody, MirBlock, MirFunction, MirInst, MirModule}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{BlockId, MirTerminator, mir_operand_copy}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirLocal, MirSignature, MirType, MirTypeKind}
+
+fn gc_fixture_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "fixture/gc.spl", length: 0)
+
+fn gc_i64_type() -> MirType:
+    MirType(kind: MirTypeKind.I64)
+
+fn gc_fixture_block(instructions: [MirInst], terminator: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId(id: 0), label: None, instructions: instructions, terminator: terminator)
+
+fn gc_fixture_function(id: i64, name: text, block: MirBlock) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: id), name: name,
+        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false, params_known: true),
+        locals: [], blocks: [block], entry_block: BlockId(id: 0), span: gc_fixture_span(),
+        generic_params: [], is_generic_template: false, specialization_of: None, type_bindings: {},
+        layout_phase: None, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "", has_fast_math: false,
+        unroll_factor: 0, pipeline_ii: 0, memory_banks: 0
+    )
+
+describe "GC safety analyzer integration":
+    it "records rooted allocations and preserves a return escape for local zero":
+        val local = LocalId(id: 0)
+        val alloc = MirInst(kind: MirInstKind.Alloc(local, gc_i64_type()), span: gc_fixture_span())
+        val body = MirBody.from_bootstrap_parts("returns_alloc",
+            [gc_fixture_block([alloc], MirTerminator.Ret(Some(mir_operand_copy(local))))], [], 0)
+        var analyzer = GcSafetyAnalyzer.create(GcSafetyConfig.default_config())
+        analyzer.register_gc_type(1)
+
+        val report = analyzer.analyze_function(body)
+        expect(report.total_allocations).to_equal(1)
+        expect(report.gc_points.len()).to_equal(1)
+        expect(analyzer.root_analysis.get_roots_at(0).len()).to_equal(1)
+        expect(analyzer.escape_analysis.get_escape_state(0)).to_equal(EscapeState.ReturnEscape)
+        expect(report.stack_eligible_allocations).to_equal(0)
+        expect(report.is_safe()).to_equal(true)
+        expect(report.format_summary()).to_contain("Status: SAFE")
+
+        val empty = MirBody.from_bootstrap_parts("empty", [], [], 0)
+        val next = analyzer.analyze_function(empty)
+        expect(next.function_name).to_equal("empty")
+        expect(next.total_allocations).to_equal(0)
+        expect(next.gc_points.len()).to_equal(0)
+
+    it "uses the actual local types to require a generational field barrier":
+        val base = LocalId(id: 0)
+        val value = LocalId(id: 1)
+        val pointer = MirType.ptr(gc_i64_type(), true)
+        val locals = [
+            MirLocal(id: base, name: None, type_: pointer, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: value, name: None, type_: gc_i64_type(), kind: LocalKind.Temp, is_ghost: false)
+        ]
+        val write = MirInst(kind: MirInstKind.SetField(mir_operand_copy(base), 0, mir_operand_copy(value)),
+            span: gc_fixture_span())
+        val body = MirBody.from_bootstrap_parts("writes_field",
+            [gc_fixture_block([write], MirTerminator.Ret(None))], locals, 0)
+        var analyzer = GcSafetyAnalyzer.create(GcSafetyConfig.generational())
+        analyzer.register_gc_type(100)
+        analyzer.register_gc_type(1)
+
+        val report = analyzer.analyze_function(body)
+        expect(report.barrier_requirements.len()).to_equal(1)
+        expect(report.barrier_requirements[0].barrier_kind).to_equal(BarrierKind.Generational)
+        expect(report.barrier_requirements[0].write_site.target_type).to_equal(100)
+        expect(report.barrier_requirements[0].write_site.source_type).to_equal(1)
+
+    it "reports the total and both classes of safety errors":
+        val root_error = rooterror_unrooted(3, "missing root")
+        val barrier_error = barriererror_missing(writesite_field_write(3, 100, 0, 1), BarrierKind.PostWrite)
+        val report = GcSafetyReport(function_name: "unsafe_body", root_errors: [root_error],
+            barrier_errors: [barrier_error], gc_points: [], barrier_requirements: [],
+            stack_eligible_allocations: 0, total_allocations: 0, escape_ratio: 0.0)
+
+        expect(report.is_safe()).to_equal(false)
+        expect(report.error_count()).to_equal(2)
+        expect(report.format_summary()).to_contain("Root Errors: 1")
+        expect(report.format_summary()).to_contain("Barrier Errors: 1")
+        expect(report.format_summary()).to_contain("Status: UNSAFE (2 errors)")
+
+    it "analyzes function bodies from the module in stable order":
+        val block = gc_fixture_block([], MirTerminator.Ret(None))
+        val second = gc_fixture_function(1, "second", block)
+        val first = gc_fixture_function(2, "first", block)
+        var functions: Dict<SymbolId, MirFunction> = {}
+        functions[second.symbol] = second
+        functions[first.symbol] = first
+        val module = MirModule(name: "fixture.gc", functions: functions, statics: {}, constants: {}, types: {})
+        val reports = analyze_mir_module(module, GcSafetyConfig.minimal())
+
+        expect(reports.len()).to_equal(2)
+        expect(reports[0].function_name).to_equal("first")
+        expect(reports[1].function_name).to_equal("second")

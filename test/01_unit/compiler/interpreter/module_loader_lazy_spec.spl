@@ -1,0 +1,268 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+"""
+## Purpose and audience
+
+Purpose: the behavior asserted in this spec  Audience: engineers reading this spec to confirm the behavior still holds.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/interpreter/module_loader_lazy_spec.spl`.
+2. Every scenario must pass; a failure is a regression in the behavior under test.
+
+## Compatibility and limitations
+
+Covers the behavior asserted here; platform-specific behavior is out of scope.
+"""
+
+# doc-path: doc/01_research/local/module_loader_lazy_spec.md
+# doc-path: doc/03_plan/sys_test/module_loader_lazy_spec.md
+# doc-path: doc/04_architecture/module_loader_lazy_spec.md
+# doc-path: doc/05_design/module_loader_lazy_spec_oracles.md
+# @manual: primary
+
+"""
+# Lazy Module Loader Bridge (W2-A2, AC-4 smoke)
+
+Drives src/compiler/10.frontend/core/interpreter/module_loader_lazy.spl
+directly (no load_module wiring needed):
+- outline scan of real modules records the declaration surface only,
+- the module is registered through the existing deferred mechanism
+  (so the first symbol use materializes it via try_force_any_deferred_for),
+- per-function body spans slice back to the exact function source text that
+  the materializer parses on first call.
+
+Each scenario runs inside a module-level helper returning "" on success or
+an error description; the it blocks assert on that single value. (In
+interpreter mode, `it` closures observe stale module state and expects on
+non-local expressions can be hollow, so all stateful work happens in
+ordinary functions.)
+
+NOTE: actually running the self-hosted parser/eval (force -> load_module ->
+parse) is not possible from interpreter-mode specs (same limitation as
+test/02_integration/compiler/core_interpreter_intensive_spec.spl); the full
+load-equivalence and benchmark coverage is task W2-A1 in compiled mode.
+"""
+use std.spec.step
+
+use std.spec.step
+
+use compiler.core.interpreter.eval_tables.{func_table_reset, func_table_register}
+use compiler.core.interpreter.module_loader_core.{
+    force_deferred_module,
+    interp_unload_module,
+    is_deferred_module,
+    module_is_loaded,
+    module_loader_init,
+    module_mark_loaded
+}
+use compiler.core.interpreter.module_loader_lazy.{
+    lazy_fn_slice,
+    lazy_fn_span_end,
+    lazy_fn_span_start,
+    lazy_force_function,
+    lazy_in_fallback,
+    lazy_loader_reset,
+    lazy_module_count,
+    lazy_module_decl_names,
+    lazy_module_fn_count,
+    lazy_module_known,
+    lazy_parse_enabled,
+    lazy_release_module,
+    load_module_lazy
+}
+
+fn spec_current_file() -> text:
+    "test/01_unit/compiler/interpreter/module_loader_lazy_spec.spl"
+
+fn names_contain(names: [text], wanted: text) -> i64:
+    var found = 0
+    for name in names:
+        if name == wanted:
+            found = 1
+    found
+
+fn check_defers_ctype() -> text:
+    module_loader_init()
+    lazy_loader_reset()
+
+    val ok = load_module_lazy("std.ctype", spec_current_file())
+    if ok != 1:
+        return "load_module_lazy(std.ctype) returned " + ok.to_text()
+
+    val deferred = is_deferred_module("std.ctype")
+    if deferred != 1:
+        return "std.ctype not deferred"
+    val loaded = module_is_loaded("std.ctype")
+    if loaded != 0:
+        return "std.ctype unexpectedly fully loaded"
+    val known = lazy_module_known("std.ctype")
+    if known != 1:
+        return "std.ctype missing from lazy registry"
+
+    # std.ctype has exactly 16 top-level functions.
+    val fn_count = lazy_module_fn_count("std.ctype")
+    if fn_count != 16:
+        return "fn_count=" + fn_count.to_text() + " (want 16)"
+    val decl_names = lazy_module_decl_names("std.ctype")
+    if names_contain(decl_names, "to_upper") != 1:
+        return "to_upper missing from declaration surface"
+    if names_contain(decl_names, "is_digit") != 1:
+        return "is_digit missing from declaration surface"
+
+    val span_start = lazy_fn_span_start("std.ctype", "to_upper")
+    val span_end = lazy_fn_span_end("std.ctype", "to_upper")
+    if span_start <= 0:
+        return "span_start=" + span_start.to_text()
+    if span_end <= span_start:
+        return "span_end=" + span_end.to_text()
+    ""
+
+fn check_slice_to_upper() -> text:
+    val slice = lazy_fn_slice("std.ctype", "to_upper")
+    if not slice.starts_with("fn to_upper(ch: i64) -> i64:"):
+        return "slice missing signature: [" + slice + "]"
+    if not slice.contains("ch - 32"):
+        return "slice missing body"
+    if slice.contains("fn to_lower"):
+        return "slice leaked fn to_lower"
+    if slice.contains("fn is_space"):
+        return "slice leaked fn is_space"
+    ""
+
+fn check_stable_fixture() -> text:
+    # Dedicated fixture: its declaration count and bodies are owned by this
+    # contract instead of drifting with a production stdlib module.
+    val module_name = "test.fixtures.module_loader_lazy.stable_surface"
+    val ok = load_module_lazy(module_name, spec_current_file())
+    if ok != 1:
+        return "load_module_lazy(stable fixture) returned " + ok.to_text()
+    val deferred = is_deferred_module(module_name)
+    if deferred != 1:
+        return "stable fixture not deferred"
+    val loaded = module_is_loaded(module_name)
+    if loaded != 0:
+        return "stable fixture unexpectedly fully loaded"
+
+    val fn_count = lazy_module_fn_count(module_name)
+    if fn_count != 2:
+        return "fn_count=" + fn_count.to_text() + " (want 2)"
+    val decl_names = lazy_module_decl_names(module_name)
+    if names_contain(decl_names, "stable_escape") != 1:
+        return "stable_escape missing from declaration surface"
+
+    val slice = lazy_fn_slice(module_name, "stable_escape")
+    if not slice.starts_with("fn stable_escape(s: text) -> text:"):
+        return "stable_escape slice missing signature: [" + slice + "]"
+    if not slice.contains("s.replace"):
+        return "stable_escape slice missing body"
+    if not slice.contains("Stable scanner fixture"):
+        return "stable_escape slice missing docstring"
+    ""
+
+fn check_mode_gates() -> text:
+    val enabled = lazy_parse_enabled()
+    if enabled != 0:
+        return "lazy_parse_enabled=" + enabled.to_text() + " (want 0; SIMPLE_LAZY_PARSE unset)"
+    val in_fallback = lazy_in_fallback()
+    if in_fallback != 0:
+        return "lazy_in_fallback=" + in_fallback.to_text()
+    val mod_count = lazy_module_count()
+    if mod_count != 2:
+        return "lazy_module_count=" + mod_count.to_text() + " (want 2)"
+    ""
+
+fn check_release_and_unload() -> text:
+    module_loader_init()
+    lazy_loader_reset()
+    val mod_a = "std.ctype"
+    val mod_b = "test.fixtures.module_loader_lazy.stable_surface"
+    if load_module_lazy(mod_a, spec_current_file()) != 1:
+        return "load_module_lazy(mod_a) failed"
+    if load_module_lazy(mod_b, spec_current_file()) != 1:
+        return "load_module_lazy(mod_b) failed"
+    if lazy_module_count() != 2:
+        return "expected 2 lazy modules before release"
+
+    # Safe no-op for unknown module
+    lazy_release_module("does.not.exist")
+    if lazy_module_count() != 2:
+        return "releasing unknown module changed lazy_module_count"
+
+    # Release mod_a directly and verify all retained maps/spans are cleared
+    lazy_release_module(mod_a)
+    if lazy_module_known(mod_a) != 0:
+        return "mod_a still known after lazy_release_module"
+    if lazy_fn_slice(mod_a, "to_upper") != "":
+        return "mod_a slice still retained after lazy_release_module"
+    if lazy_fn_span_start(mod_a, "to_upper") != -1 or lazy_fn_span_end(mod_a, "to_upper") != -1:
+        return "mod_a spans still retained after lazy_release_module"
+    if lazy_module_fn_count(mod_a) != 0 or lazy_module_decl_names(mod_a).len() != 0:
+        return "mod_a fn/decl lists still retained after lazy_release_module"
+    if lazy_module_count() != 1 or lazy_module_known(mod_b) != 1:
+        return "releasing mod_a affected unrelated mod_b"
+    if not lazy_fn_slice(mod_b, "stable_escape").ends_with("\n"):
+        return "mod_b slice did not preserve trailing newline"
+
+    # interp_unload_module must also release lazy state for the unloaded module
+    module_mark_loaded(mod_b, "test/fixtures/module_loader_lazy/stable_surface.spl", ["stable_escape"])
+    val _unloaded = interp_unload_module(mod_b)
+    if lazy_module_known(mod_b) != 0:
+        return "mod_b still known after interp_unload_module"
+    if lazy_fn_slice(mod_b, "stable_escape") != "":
+        return "mod_b slice still retained after interp_unload_module"
+    if lazy_module_count() != 0:
+        return "lazy_module_count non-zero after unloading remaining module"
+
+    # force_deferred_module releases lazy metadata, yet lazy_force_function must
+    # still return 1 for functions already registered in func_table.
+    func_table_reset()
+    module_loader_init()
+    lazy_loader_reset()
+    if load_module_lazy(mod_a, spec_current_file()) != 1:
+        return "load_module_lazy(mod_a) failed on force_deferred_module check"
+    func_table_register("to_upper", 42)
+    module_mark_loaded(mod_a, "src/lib/common/ctype.spl", ["to_upper"])
+    if force_deferred_module(mod_a, spec_current_file()) != 1:
+        return "force_deferred_module(mod_a) failed"
+    if lazy_module_known(mod_a) != 0:
+        return "force_deferred_module did not release lazy metadata for mod_a"
+    if lazy_force_function(mod_a, "to_upper") != 1:
+        return "lazy_force_function returned 0 after force_deferred_module released mod_a"
+    ""
+
+describe "lazy module loader bridge":
+    # @manual scenario evidence
+    it "outline-scans a real module and defers it with its declaration surface":
+        # @req REQ-SSPEC-UNIT
+        step("outline-scans a real module and defers it with its declaration surface")
+        val err = check_defers_ctype()
+        expect(err).to_equal("")
+
+    it "records body spans that slice to the exact function source":
+        # @req REQ-SSPEC-UNIT
+        step("records body spans that slice to the exact function source")
+        val err = check_slice_to_upper()
+        expect(err).to_equal("")
+
+    it "scans a module with docstrings and quote-heavy literal bodies":
+        # @req REQ-SSPEC-UNIT
+        step("scans a module with docstrings and quote-heavy literal bodies")
+        val err = check_stable_fixture()
+        expect(err).to_equal("")
+
+    it "keeps the default mode gates off":
+        # @req REQ-SSPEC-UNIT
+        step("keeps the default mode gates off")
+        val err = check_mode_gates()
+        expect(err).to_equal("")
+
+    it "releases lazy source and span metadata on release and module unload":
+        # @req REQ-SSPEC-UNIT
+        step("releases lazy source and span metadata on release and module unload")
+        val err = check_release_and_unload()
+        expect(err).to_equal("")

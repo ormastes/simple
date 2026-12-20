@@ -1,0 +1,217 @@
+# Internal ELF linker: GOT relocations in static links — lane A7 slice 2 step 1
+#
+# clang -fPIC objects (test/fixtures/linker/elf/pic_*.o, recipe in RECIPE.md)
+# reach extern data through the GOT: aarch64 ADR_GOT_PAGE + LD64_GOT_LO12_NC,
+# x86_64 REX_GOTPCRELX. A static ET_EXEC link must synthesize .got (aarch64,
+# kept like ld.lld does for non-adjacent pairs) or relax mov -> lea (x86_64,
+# as ld.lld does), and the result runs (exit 42; evidence in the lane report).
+#
+# @cover src/compiler/70.backend/linker/reloc_engine.spl
+# @cover src/compiler/70.backend/linker/elf/reloc_scan.spl
+# @cover src/compiler/70.backend/linker/elf/elf_static_link.spl
+
+use compiler.backend.linker.elf.elf_static_link.{elf_static_link, elf_got_base_sec}
+use compiler.backend.linker.reloc_engine.{
+    RelocArch, reloc_apply, reloc_patch_bytes,
+    R_AARCH64_ADR_GOT_PAGE, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_PREL32,
+    R_X86_64_REX_GOTPCRELX
+}
+use std.io_runtime.{file_read_bytes}
+use std.string_core.{char_from_code}
+
+val FIX: text = "test/fixtures/linker/elf"
+
+fn load_fixture(name: text) -> [i64]:
+    val raw = file_read_bytes("{FIX}/{name}")
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < raw.len():
+        out = out.push(raw[i] as i64)
+        i = i + 1
+    out
+
+fn rd16(b: [i64], o: i64) -> i64:
+    (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8)
+
+fn rd32(b: [i64], o: i64) -> i64:
+    rd16(b, o) | (rd16(b, o + 2) << 16)
+
+fn rd64(b: [i64], o: i64) -> i64:
+    rd32(b, o) | (rd32(b, o + 4) << 32)
+
+fn cstr(b: [i64], o: i64) -> text:
+    var s = ""
+    var i = o
+    while b[i] != 0:
+        s = s + char_from_code(b[i])
+        i = i + 1
+    s
+
+# Section header of the named output section: [offset_of_shdr] or -1.
+fn shdr_by_name(b: [i64], name: text) -> i64:
+    val shoff = rd64(b, 0x28)
+    val shnum = rd16(b, 0x3c)
+    val shstr = shoff + rd16(b, 0x3e) * 64
+    val stroff = rd64(b, shstr + 24)
+    var i: i64 = 0
+    while i < shnum:
+        val h = shoff + i * 64
+        if cstr(b, stroff + rd32(b, h)) == name:
+            return h
+        i = i + 1
+    -1
+
+fn sec_addr(b: [i64], name: text) -> i64:
+    rd64(b, shdr_by_name(b, name) + 16)
+
+fn sec_off(b: [i64], name: text) -> i64:
+    rd64(b, shdr_by_name(b, name) + 24)
+
+fn sec_size(b: [i64], name: text) -> i64:
+    rd64(b, shdr_by_name(b, name) + 32)
+
+fn link_or_empty(objs: [[i64]], target: RelocArch) -> [i64]:
+    val r = elf_static_link(objs, [], "_start", target)
+    if r.is_err():
+        print "link error: {r.unwrap_err()}"
+        return []
+    r.unwrap()
+
+describe "reloc_engine - GOT and PREL rows":
+    it "ADR_GOT_PAGE encodes the GOT entry's page delta like ADRP":
+        val r = reloc_apply(RelocArch.AArch64, [0x01, 0x00, 0x00, 0x90], 0, R_AARCH64_ADR_GOT_PAGE, 0x412345, 0, 0x401004)
+        expect(r.success).to_equal(true)
+        expect(r.value).to_equal(0x11)
+        val b = reloc_patch_bytes(RelocArch.AArch64, [0x01, 0x00, 0x00, 0x90], 0, R_AARCH64_ADR_GOT_PAGE, 0x412345, 0, 0x401004)
+        # immlo = 1 -> bit 29; immhi = 4 -> bits 23:5 ; Rd x1 kept
+        expect(rd32(b, 0)).to_equal(0x90000001 | (1 << 29) | (4 << 5))
+
+    it "LD64_GOT_LO12_NC scales the GOT entry's low 12 bits by 8":
+        val r = reloc_apply(RelocArch.AArch64, [0x21, 0x00, 0x40, 0xf9], 0, R_AARCH64_LD64_GOT_LO12_NC, 0x412348, 0, 0x401010)
+        expect(r.success).to_equal(true)
+        expect(r.value).to_equal(0x69)
+        val bad = reloc_apply(RelocArch.AArch64, [0x21, 0x00, 0x40, 0xf9], 0, R_AARCH64_LD64_GOT_LO12_NC, 0x412344, 0, 0x401010)
+        expect(bad.success).to_equal(false)
+
+    it "PREL32 is S + A - P in 32 bits and rejects out-of-range deltas":
+        val r = reloc_apply(RelocArch.AArch64, [0, 0, 0, 0], 0, R_AARCH64_PREL32, 0x1000, 0, 0x2000)
+        expect(r.success).to_equal(true)
+        expect(r.value).to_equal(0xfffff000)
+        val bad = reloc_apply(RelocArch.AArch64, [0, 0, 0, 0], 0, R_AARCH64_PREL32, 0x200000000, 0, 0)
+        expect(bad.success).to_equal(false)
+
+    it "REX_GOTPCRELX uses the GOTPCREL formula G + A - P":
+        val r = reloc_apply(RelocArch.X86_64, [0, 0, 0, 0], 0, R_X86_64_REX_GOTPCRELX, 0x403000, -4, 0x401004)
+        expect(r.success).to_equal(true)
+        expect(r.value).to_equal(0x1ff8)
+
+describe "elf_static_link - static GOT for clang -fPIC objects":
+    it "aarch64 link synthesizes .got with one slot per GOT-referenced symbol":
+        val b = link_or_empty([load_fixture("pic_start_a64.o"), load_fixture("pic_lib_a64.o")], RelocArch.AArch64)
+        expect(b.len() > 64).to_equal(true)
+        expect(shdr_by_name(b, ".got") >= 0).to_equal(true)
+        # msg, base, scratch
+        expect(sec_size(b, ".got")).to_equal(24)
+
+    it "aarch64 ADRP/LDR at _start+4/+0x10 address msg's GOT slot, which holds &msg":
+        val b = link_or_empty([load_fixture("pic_start_a64.o"), load_fixture("pic_lib_a64.o")], RelocArch.AArch64)
+        val text_v = sec_addr(b, ".text")
+        val text_o = sec_off(b, ".text")
+        val got_v = sec_addr(b, ".got")
+        val got_o = sec_off(b, ".got")
+        # msg is the first GOT user (start object) -> slot 0; it holds .rodata's address
+        expect(rd64(b, got_o)).to_equal(sec_addr(b, ".rodata"))
+        val adrp = rd32(b, text_o + 4)
+        val pages = ((adrp >> 29) & 3) | (((adrp >> 5) & 0x7ffff) << 2)
+        val place_page = (text_v + 4) - ((text_v + 4) & 0xfff)
+        expect(place_page + pages * 4096).to_equal(got_v - (got_v & 0xfff))
+        val ldr = rd32(b, text_o + 0x10)
+        expect(((ldr >> 10) & 0xfff) * 8).to_equal(got_v & 0xfff)
+
+    it "x86_64 mov foo@GOTPCREL is relaxed to lea foo(%rip) with no .got":
+        val b = link_or_empty([load_fixture("pic_start_x64.o"), load_fixture("pic_lib_x64.o")], RelocArch.X86_64)
+        expect(b.len() > 64).to_equal(true)
+        expect(shdr_by_name(b, ".got")).to_equal(-1)
+        val text_v = sec_addr(b, ".text")
+        val text_o = sec_off(b, ".text")
+        # push %rax ; mov msg@GOTPCREL(%rip),%rsi -> opcode byte at +2 becomes lea (0x8d)
+        expect(b[text_o + 2]).to_equal(0x8d)
+        var rel = rd32(b, text_o + 4)
+        if rel >= 0x80000000:
+            rel = rel - 0x100000000
+        expect(text_v + 8 + rel).to_equal(sec_addr(b, ".rodata"))
+
+# ELF32 section lookup (shdr 40 bytes; addr/offset at +12/+16).
+fn shdr32_by_name(b: [i64], name: text) -> i64:
+    val shoff = rd32(b, 0x20)
+    val shnum = rd16(b, 0x30)
+    val stroff = rd32(b, shoff + rd16(b, 0x32) * 40 + 16)
+    var i: i64 = 0
+    while i < shnum:
+        val h = shoff + i * 40
+        if cstr(b, stroff + rd32(b, h)) == name:
+            return h
+        i = i + 1
+    -1
+
+describe "ELF32 static TLS initial-exec GOT":
+    it "armv7 TLS_IE32 slot holds tprel(S), not tprel(S + A)":
+        # repro: armv7 static glibc __ctype_init read _nl_current_LC_CTYPE's
+        # slot as tprel(S + literal-pool bias) and crashed. ld.lld writes 0xc.
+        val out = link_or_empty([load_fixture("tls_ie_arm.o"), load_fixture("tls_ie_def_arm.o")], RelocArch.Arm32)
+        expect(out.len() > 0).to_equal(true)
+        val got = shdr32_by_name(out, ".got")
+        expect(got >= 0).to_equal(true)
+        expect(rd32(out, rd32(out, got + 16))).to_equal(0xc)
+
+    it "ARM _GLOBAL_OFFSET_TABLE_ marks .got, the origin GOT_BREL/BASE_PREL use":
+        # repro: glibc setjmp.o added a GOT_BREL offset (from .got) to
+        # _GLOBAL_OFFSET_TABLE_ (.got.plt) and loaded _dl_hwcap from .bss
+        expect(elf_got_base_sec(RelocArch.Arm32)).to_equal(".got")
+        expect(elf_got_base_sec(RelocArch.X86_64)).to_equal(".got.plt")
+        expect(elf_got_base_sec(RelocArch.I386)).to_equal(".got.plt")
+
+# ELF64 .symtab lookup: [st_info, st_value] of the named symbol, or [].
+fn sym64(b: [i64], name: text) -> [i64]:
+    val st = shdr_by_name(b, ".symtab")
+    val strtab_off = sec_off(b, ".strtab")
+    val off = rd64(b, st + 24)
+    val n = rd64(b, st + 32) / 24
+    var i: i64 = 1
+    while i < n:
+        val e = off + i * 24
+        if cstr(b, strtab_off + rd32(b, e)) == name:
+            return [b[e + 4], rd64(b, e + 8)]
+        i = i + 1
+    []
+
+describe "static IFUNC .symtab":
+    it "an address-taken IFUNC becomes STT_FUNC at its IPLT entry (ld.lld)":
+        # review note on #10254: .symtab kept the resolver value, so &add_val
+        # (via .data) and the symbol table disagreed
+        val out = link_or_empty([load_fixture("ifunc_sym_x64.o")], RelocArch.X86_64)
+        expect(out.len() > 0).to_equal(true)
+        val s = sym64(out, "add_val")
+        expect(s.len()).to_equal(2)
+        expect(s[0] & 15).to_equal(2)
+        expect(s[1]).to_equal(sec_addr(out, ".iplt"))
+
+describe "ARM Thumb BL interworking":
+    it "keeps BL for R_ARM_THM_CALL to a non-STT_FUNC target (ld.lld)":
+        # review note on #10258: BLX was chosen from S alone; a NOTYPE Thumb
+        # label has an even value and must not become BLX into Thumb code
+        val out = link_or_empty([load_fixture("thm_call_notype_arm.o"), load_fixture("thm_call_notype_def_arm.o")], RelocArch.Arm32)
+        expect(out.len() > 0).to_equal(true)
+        val text = rd32(out, shdr32_by_name(out, ".text") + 16)
+        # low half of the BL at _start: bit 12 set = BL, clear = BLX
+        expect(rd16(out, text + 2) & 0x1000).to_equal(0x1000)
+
+describe "x86_64 static TLS initial-exec GOT":
+    it "GOTTPOFF slot holds tprel(S); the -4 bias stays in the G + A - P field":
+        # review note on #10258: the slot used to hold tprel(S + A) = tprel(S - 4)
+        val out = link_or_empty([load_fixture("gottpoff_addend_x64.o")], RelocArch.X86_64)
+        expect(out.len() > 0).to_equal(true)
+        val got = sec_addr(out, ".got")
+        val text = sec_addr(out, ".text")
+        expect(rd64(out, sec_off(out, ".got"))).to_equal(-8)
+        expect(rd32(out, sec_off(out, ".text"))).to_equal(got - 4 - text)

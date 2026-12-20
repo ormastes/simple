@@ -1,0 +1,92 @@
+# SMPTE timecode and audio/video sync in exact integer rationals.
+#
+# A frame rate is fps_num / fps_den frames per second (29.97 = 30000/1001).
+# All arithmetic is integer, so there is no drift over any duration.
+# Drop-frame follows SMPTE ST 12-1: at 30000/1001 the labels ;00 and ;01
+# (at 60000/1001: ;00..;03) are skipped at the start of every minute whose
+# number is not divisible by 10. Drop-frame is refused at any other rate.
+
+use std.common.media.core.{CodecError}
+
+# reason: exact integer SMPTE ST 12-1 timecode/rational media API (owner-reviewed #15672)
+@allow(primitive_api)
+pub struct Timecode:
+    hours: i64
+    minutes: i64
+    seconds: i64
+    frames: i64
+    drop_frame: bool
+
+fn _nominal_fps(fps_num: i64, fps_den: i64) -> Result<i64, CodecError>:
+    if fps_num <= 0 or fps_den <= 0:
+        return Err(CodecError.InvalidHeader("timecode: fps num and den must be > 0"))
+    val nominal = (fps_num + fps_den / 2) / fps_den
+    if nominal <= 0:
+        return Err(CodecError.InvalidHeader("timecode: frame rate below 1 fps"))
+    Ok(nominal)
+
+fn _drop_count(nominal: i64, fps_den: i64, drop_frame: bool) -> Result<i64, CodecError>:
+    if not drop_frame:
+        return Ok(0)
+    if fps_den != 1001 or nominal % 30 != 0:
+        return Err(CodecError.UnsupportedFormat("timecode: drop-frame needs 30000/1001 or 60000/1001"))
+    Ok(nominal / 15)
+
+# reason: exact integer SMPTE ST 12-1 timecode/rational media API (owner-reviewed #15672)
+@allow(primitive_api)
+pub fn timecode_from_frame(frame: i64, fps_num: i64, fps_den: i64, drop_frame: bool) -> Result<Timecode, CodecError>:
+    """Label a zero-based frame index with its SMPTE timecode."""
+    if frame < 0:
+        return Err(CodecError.InvalidHeader("timecode: negative frame"))
+    val nominal = _nominal_fps(fps_num, fps_den)?
+    val drop = _drop_count(nominal, fps_den, drop_frame)?
+    var labelled = frame
+    if drop > 0:
+        val per_min = nominal * 60 - drop
+        val per_10min = nominal * 600 - drop * 9
+        val tens = frame / per_10min
+        val rem = frame % per_10min
+        labelled = frame + drop * 9 * tens
+        if rem >= drop:
+            labelled = labelled + drop * ((rem - drop) / per_min)
+    val per_hour = nominal * 3600
+    Ok(Timecode(
+        hours: labelled / per_hour,
+        minutes: (labelled / (nominal * 60)) % 60,
+        seconds: (labelled / nominal) % 60,
+        frames: labelled % nominal,
+        drop_frame: drop_frame
+    ))
+
+# reason: exact integer SMPTE ST 12-1 timecode/rational media API (owner-reviewed #15672)
+@allow(primitive_api)
+pub fn timecode_to_frame(tc: Timecode, fps_num: i64, fps_den: i64) -> Result<i64, CodecError>:
+    """Zero-based frame index of a timecode; skipped drop-frame labels are refused."""
+    val nominal = _nominal_fps(fps_num, fps_den)?
+    val drop = _drop_count(nominal, fps_den, tc.drop_frame)?
+    if tc.hours < 0 or tc.minutes < 0 or tc.minutes > 59 or tc.seconds < 0 or tc.seconds > 59 or tc.frames < 0 or tc.frames >= nominal:
+        return Err(CodecError.InvalidHeader("timecode: field out of range"))
+    val total_minutes = tc.hours * 60 + tc.minutes
+    if drop > 0 and tc.seconds == 0 and tc.frames < drop and tc.minutes % 10 != 0:
+        return Err(CodecError.InvalidHeader("timecode: label skipped by drop-frame"))
+    Ok(nominal * (total_minutes * 60 + tc.seconds) + tc.frames - drop * (total_minutes - total_minutes / 10))
+
+fn _two(v: i64) -> text:
+    if v < 10:
+        return "0{v}"
+    "{v}"
+
+pub fn timecode_text(tc: Timecode) -> text:
+    """HH:MM:SS:FF, or HH:MM:SS;FF for drop-frame."""
+    val sep = if tc.drop_frame: ";" else: ":"
+    "{_two(tc.hours)}:{_two(tc.minutes)}:{_two(tc.seconds)}{sep}{_two(tc.frames)}"
+
+# reason: exact integer SMPTE ST 12-1 timecode/rational media API (owner-reviewed #15672)
+@allow(primitive_api)
+pub fn frame_to_audio_sample(frame: i64, fps_num: i64, fps_den: i64, sample_rate: i64) -> Result<i64, CodecError>:
+    """First audio sample at or before the start of `frame`: floor(frame * den * rate / num)."""
+    if fps_num <= 0 or fps_den <= 0 or sample_rate <= 0:
+        return Err(CodecError.InvalidHeader("sync: fps and sample rate must be > 0"))
+    if frame < 0:
+        return Err(CodecError.InvalidHeader("sync: negative frame"))
+    Ok((frame * fps_den * sample_rate) / fps_num)

@@ -1,0 +1,129 @@
+# Canonical requested feature-row writer.
+#
+# This owner-module path avoids manual edits to feature_db.sdn while keeping the
+# write narrow enough for request rows that do not need the full SDN query stack.
+
+use std.io_runtime.{file_exists, file_read, file_write}
+use std.common.database.tracking_taxonomy.{TrackingClassification}
+use std.nogc_sync_mut.database.tracking_classification.{
+    FEATURE_CLASSIFICATION_TABLE, upsert_side_classification_preserving_bytes
+}
+
+struct FeatureRequestRow:
+    id: text
+    group: text
+    component: text
+    title: text
+    description: text
+    priority: text
+    source_file: text
+    plan: text
+    architecture: text
+    design: text
+    system_spec: text
+    spec_doc: text
+    guide: text
+    created_at: text
+    updated_at: text
+
+fn _feature_csv(value: text) -> text:
+    "\"" + value.replace("\"", "\"\"") + "\""
+
+fn feature_request_row_line(feature: FeatureRequestRow) -> text:
+    var fields: [text] = []
+    fields.push(_feature_csv(feature.id))
+    fields.push(_feature_csv(feature.group))
+    fields.push(_feature_csv(feature.group))
+    fields.push(_feature_csv(feature.component))
+    fields.push(_feature_csv(feature.title))
+    fields.push(_feature_csv(feature.description))
+    fields.push(_feature_csv("open"))
+    fields.push(_feature_csv(feature.priority))
+    fields.push(_feature_csv(feature.source_file))
+    fields.push(_feature_csv(""))
+    fields.push(_feature_csv(""))
+    fields.push(_feature_csv(feature.plan))
+    fields.push(_feature_csv(feature.architecture))
+    fields.push(_feature_csv(feature.design))
+    fields.push(_feature_csv(feature.system_spec))
+    fields.push(_feature_csv(feature.spec_doc))
+    fields.push(_feature_csv(""))
+    fields.push(_feature_csv(""))
+    fields.push(_feature_csv(""))
+    fields.push(_feature_csv(feature.guide))
+    fields.push(_feature_csv(""))
+    fields.push(_feature_csv(""))
+    fields.push(_feature_csv(""))
+    fields.push(_feature_csv(feature.updated_at))
+    fields.push(_feature_csv(feature.created_at))
+    fields.push(_feature_csv(feature.updated_at))
+    fields.push("true")
+    "    " + fields.join(", ")
+
+fn feature_request_exists(content: text, id: text) -> bool:
+    var in_features = false
+    val quoted_prefix = _feature_csv(id) + ","
+    for line in content.split("\n"):
+        if not line.starts_with(" ") and line.contains(" |"):
+            in_features = line.starts_with("features |")
+        if in_features and line.starts_with("    "):
+            val row = line.trim()
+            if row.starts_with(quoted_prefix) or row.starts_with(id + ","):
+                return true
+    false
+
+fn feature_request_content(content: text, feature: FeatureRequestRow) -> text?:
+    """Insert the workflow row and its proposed intake in their named tables.
+    The caller publishes both together, including when side tables already exist."""
+    if feature_request_exists(content, feature.id):
+        return Some(content)
+    val features_header = "features |id, group, device, component, title, description, status, priority, source_file, requirement, research, plan, architecture, design, system_spec, spec_doc, implementation, unit_tests, integration_tests, guide, external_system, external_id, external_url, last_synced_at, created_at, updated_at, valid|"
+    val intake_header = "feature_intake |feature_id, intake_state, raw_status, recorded_at|"
+    val intake_row = "    " + [_feature_csv(feature.id), _feature_csv("proposed"), _feature_csv("open"), _feature_csv(feature.created_at)].join(", ")
+    var lines: [text] = []
+    var has_features = false
+    var has_intake = false
+    for line in content.split("\n"):
+        lines.push(line)
+        if line.starts_with("features |"):
+            if has_features or line.trim() != features_header:
+                return None
+            has_features = true
+            lines.push(feature_request_row_line(feature))
+        elif line.starts_with("feature_intake |"):
+            if has_intake or line.trim() != intake_header:
+                return None
+            has_intake = true
+            lines.push(intake_row)
+    if not has_features:
+        return None
+    var updated = lines.join("\n")
+    if not has_intake:
+        val sep = if updated.ends_with("\n"): "\n" else: "\n\n"
+        updated = updated + sep + intake_header + "\n" + intake_row + "\n"
+    Some(updated)
+
+fn add_feature_request_row(path: text, feature: FeatureRequestRow) -> bool:
+    if not file_exists(path):
+        return false
+    val content = file_read(path)
+    val updated = feature_request_content(content, feature)
+    match updated:
+        Some(value):
+            if value == content:
+                return true
+            file_write(path, value)
+        None: false
+
+fn add_feature_request_with_classification(path: text, feature: FeatureRequestRow, classification: TrackingClassification?) -> bool:
+    if not add_feature_request_row(path, feature):
+        return false
+    match classification:
+        Some(c):
+            match upsert_side_classification_preserving_bytes(path, FEATURE_CLASSIFICATION_TABLE, "feature_id", ["features"], c):
+                case Ok(_): true
+                case Err(_): false
+        None:
+            true
+
+export FeatureRequestRow, feature_request_row_line, feature_request_exists, feature_request_content, add_feature_request_row, add_feature_request_with_classification

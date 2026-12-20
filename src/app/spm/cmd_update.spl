@@ -1,0 +1,198 @@
+# Transactional single-alias Git dependency update and recovery for `spm update`.
+use app.io.env_ops.{cwd}
+use app.pkg.git_update_plan.{GitUpdateDevSelection, GitUpdateMode}
+use app.pkg.git_update_transaction.{
+    GitUpdateRecoveryResult,
+    GitUpdateTransactionResult,
+    recover_workspace_git_update,
+    update_workspace_git_alias
+}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.log.{error}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+
+fn _print_update_usage():
+    print "Usage:"
+    print "  simple spm update <alias> [--dev] [--json]   Update a branch-tracking Git dependency"
+    print "  simple spm update --recover [--json]         Recover an interrupted Git update transaction"
+    print ""
+    print "Options:"
+    print "  --dev       Include dev_dependencies from package.sdn (must match package.lock.sdn snapshot)"
+    print "  --recover   Complete or roll back an interrupted Git update using package.lock.sdn"
+    print "  --json      Output structured JSON"
+    print "  -h, --help  Show this help message"
+
+fn _emit_update_error(reason: text, action: text, alias: text, include_dev: bool, as_json: bool) -> i64:
+    if as_json:
+        var fields: [(text, JsonValue)] = [
+            ("command", JsonValue.Str("spm update")),
+            ("status", JsonValue.Str("error")),
+            ("reason", JsonValue.Str(reason))
+        ]
+        if action != "":
+            fields.push(("action", JsonValue.Str(action)))
+        if alias != "":
+            fields.push(("alias", JsonValue.Str(alias)))
+            fields.push(("dev", JsonValue.Bool(include_dev)))
+        print json_value_serialize(json_value_object_from(fields))
+    else:
+        error("spm update", reason)
+    1
+
+fn _canonical_project_root(project_dir: text) -> Result<text, text>:
+    val clean = project_dir.trim()
+    if clean == "":
+        return Err("Cannot determine current workspace directory")
+    val resolved = file_canonicalize(clean) ?? clean
+    if resolved == "":
+        return Err("Cannot canonicalize workspace directory '{clean}'")
+    Ok(resolved)
+
+@allow(primitive_api) # reason: CLI exit status code (i64) and --json output flag (bool) match app.spm command contract
+pub fn cmd_update_in_dir(project_dir: text, args: [text], as_json: bool = false) -> i64:
+    var eff_json = as_json
+    var has_help = false
+    var has_recover = false
+    var include_dev = false
+    var has_unsupported_mode = false
+    var aliases: [text] = []
+    var non_help_count: i64 = 0
+
+    for arg in args:
+        if arg == "--help" or arg == "-h":
+            has_help = true
+        elif arg == "--json":
+            eff_json = true
+        elif arg == "--recover":
+            has_recover = true
+            non_help_count = non_help_count + 1
+        elif arg == "--dev":
+            include_dev = true
+            non_help_count = non_help_count + 1
+        elif arg == "--frozen" or arg == "--offline":
+            has_unsupported_mode = true
+            non_help_count = non_help_count + 1
+        elif arg.starts_with("-"):
+            return _emit_update_error(
+                "Unsupported spm update flag '{arg}'. Run 'simple spm update --help' for usage.",
+                "", "", include_dev, eff_json
+            )
+        else:
+            aliases.push(arg)
+            non_help_count = non_help_count + 1
+
+    if has_help:
+        if non_help_count > 0:
+            return _emit_update_error(
+                "Cannot combine --help with update arguments",
+                "", "", include_dev, eff_json
+            )
+        if eff_json:
+            print json_value_serialize(json_value_object_from([
+                ("command", JsonValue.Str("spm update")),
+                ("status", JsonValue.Str("usage")),
+                ("available", JsonValue.Bool(true)),
+                ("usage", JsonValue.Str("simple spm update <alias> [--dev] [--json] | --recover [--json]"))
+            ]))
+        else:
+            _print_update_usage()
+        return 0
+
+    if has_unsupported_mode:
+        return _emit_update_error(
+            "spm update does not support --frozen or --offline; branch updates require online resolution",
+            "", "", include_dev, eff_json
+        )
+
+    if has_recover:
+        if aliases.len() > 0 or include_dev:
+            return _emit_update_error(
+                "--recover cannot be combined with a package alias or --dev",
+                "recover", "", include_dev, eff_json
+            )
+        val project = match _canonical_project_root(project_dir):
+            case Ok(p): p
+            case Err(reason):
+                return _emit_update_error(reason, "recover", "", include_dev, eff_json)
+        match recover_workspace_git_update(project):
+            case Ok(outcome):
+                val status = match outcome:
+                    case GitUpdateRecoveryResult.NoPendingUpdate: "no_pending_update"
+                    case GitUpdateRecoveryResult.RestoredOldView: "restored_old_view"
+                    case GitUpdateRecoveryResult.CompletedNewView: "completed_new_view"
+                if eff_json:
+                    print json_value_serialize(json_value_object_from([
+                        ("command", JsonValue.Str("spm update")),
+                        ("action", JsonValue.Str("recover")),
+                        ("status", JsonValue.Str(status))
+                    ]))
+                else:
+                    print "spm update recover: {status}"
+                return 0
+            case Err(reason):
+                return _emit_update_error(reason, "recover", "", include_dev, eff_json)
+
+    if aliases.len() == 0:
+        return _emit_update_error(
+            "Missing package alias. Usage: simple spm update <alias> [--dev] [--json] (or --recover [--json])",
+            "update", "", include_dev, eff_json
+        )
+
+    if aliases.len() > 1:
+        return _emit_update_error(
+            "spm update updates one alias at a time; expected 1 alias, got {aliases.len()}",
+            "update", "", include_dev, eff_json
+        )
+
+    val alias = aliases[0]
+    val project = match _canonical_project_root(project_dir):
+        case Ok(p): p
+        case Err(reason):
+            return _emit_update_error(reason, "update", alias, include_dev, eff_json)
+
+    val dev_selection = if include_dev:
+        GitUpdateDevSelection.Include
+    else:
+        GitUpdateDevSelection.Exclude
+
+    match update_workspace_git_alias(project, alias, dev_selection, GitUpdateMode.FollowBranches):
+        case Ok(GitUpdateTransactionResult.Unchanged):
+            if eff_json:
+                print json_value_serialize(json_value_object_from([
+                    ("command", JsonValue.Str("spm update")),
+                    ("status", JsonValue.Str("unchanged")),
+                    ("alias", JsonValue.Str(alias)),
+                    ("dev", JsonValue.Bool(include_dev))
+                ]))
+            else:
+                print "spm update: '{alias}' is already up to date"
+            0
+        case Ok(GitUpdateTransactionResult.Updated):
+            if eff_json:
+                print json_value_serialize(json_value_object_from([
+                    ("command", JsonValue.Str("spm update")),
+                    ("status", JsonValue.Str("updated")),
+                    ("alias", JsonValue.Str(alias)),
+                    ("dev", JsonValue.Bool(include_dev))
+                ]))
+            else:
+                print "spm update: updated '{alias}'"
+            0
+        case Ok(GitUpdateTransactionResult.CommittedNeedsRecovery(reason)):
+            if eff_json:
+                print json_value_serialize(json_value_object_from([
+                    ("command", JsonValue.Str("spm update")),
+                    ("status", JsonValue.Str("committed_needs_recovery")),
+                    ("alias", JsonValue.Str(alias)),
+                    ("dev", JsonValue.Bool(include_dev)),
+                    ("reason", JsonValue.Str(reason))
+                ]))
+            else:
+                error("spm update", "'{alias}' committed but needs recovery: {reason}")
+            1
+        case Err(reason):
+            _emit_update_error(reason, "update", alias, include_dev, eff_json)
+
+@allow(primitive_api) # reason: CLI exit status code (i64) and --json output flag (bool) match app.spm command contract
+pub fn cmd_update(args: [text], as_json: bool = false) -> i64:
+    cmd_update_in_dir(cwd(), args, as_json)

@@ -1,0 +1,54 @@
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration}
+use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.traceability.execution_config.{validate_trace_execution_configuration}
+
+fn _snapshot(path: text, content: text) -> TraceSpecSource:
+    TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+
+describe "Trace source timeout":
+    it "keeps the requested floor and applies the larger directive":
+        val budget = SpecTimeoutSecs(value: 90)
+        expect(spec_timeout_from_source("# @timeout_secs 10", budget).value).to_equal(90)
+        expect(spec_timeout_from_source("slow_" + "it x", budget).value).to_equal(600)
+        expect(spec_timeout_from_source("abc# @timeout_secs 701", budget).value).to_equal(701)
+
+    it "binds the snapshot timeout without admitting unresolved worker inputs":
+        val opts = parse_test_args(["--mode=interpreter", "--timeout=90", "--no-cache"])
+        val paths = ["a_spec.spl"]
+        val legacy = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1).unwrap()
+        val source = _snapshot(paths[0], "# @timeout_secs 720")
+        val bound = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [source]).unwrap()
+        expect(legacy.configuration.timeout_binding).to_equal("per_file_unresolved")
+        expect(bound.configuration.timeout_binding).to_equal("fixed")
+        expect(bound.configuration.timeout_secs.value).to_equal(720)
+        expect(bound.configuration_id == legacy.configuration_id).to_equal(false)
+        expect(bound.configuration.unresolved_fields).to_contain("worker_environment")
+        expect(validate_trace_execution_configuration(bound.configuration).is_err()).to_equal(true)
+
+    it "refuses mismatched bytes and paths":
+        val opts = parse_test_args(["--timeout=90"])
+        var source = _snapshot("a_spec.spl", "old")
+        source.content = "new"
+        expect(capture_trace_execution_configuration(opts, ["a_spec.spl"], "lane", "shard", 0, 1, [source]).is_err()).to_equal(true)
+        val other = _snapshot("b_spec.spl", "new")
+        expect(capture_trace_execution_configuration(opts, ["a_spec.spl"], "lane", "shard", 0, 1, [other]).is_err()).to_equal(true)
+
+    it "refuses incomplete membership and mixed timeout budgets":
+        val opts = parse_test_args(["--timeout=90"])
+        val paths = ["a_spec.spl", "b_spec.spl"]
+        val a = _snapshot(paths[0], "# @timeout_secs 1800")
+        val b = _snapshot(paths[1], "ordinary")
+        expect(capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [a]).is_err()).to_equal(true)
+        expect(capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [a, b]).is_err()).to_equal(true)
+
+    it "binds both members when UTF-8 headers specify the same timeout":
+        val opts = parse_test_args(["--timeout=90"])
+        val paths = ["a_spec.spl", "b_spec.spl"]
+        val a = _snapshot(paths[0], "# 한글\n# @timeout_secs 730")
+        val b = _snapshot(paths[1], "# @timeout_secs 730")
+        val result = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [a, b]).unwrap()
+        expect(result.configuration.timeout_secs.value).to_equal(730)

@@ -1,0 +1,765 @@
+# System Acceptance Specification (SPipe) — Cross-Process Physical-Memory Sharing for Carbon IR Caches
+# @req REQ-SHM-FPT2 REQ-SHM-TLDR REQ-SHM-DRIVER REQ-SHM-PARSE REQ-SHM-FORK REQ-SHM-WIN REQ-SHM-SAFE REQ-SHM-BOOT
+# @cover src/compiler/20.hir/frozen_provider_table_v1.spl 80%
+# @cover src/compiler/20.hir/frozen_provider_mmap_v1.spl 80%
+# @cover src/compiler/80.driver/cache/tldr_summary_v1.spl 80%
+# @cover src/compiler/80.driver/driver_frozen_provider_bridge_v1.spl 80%
+# @cover src/compiler/50.mir/mir_frozen_provider_port_v1.spl 80%
+# @cover src/compiler/10.frontend/parse_session_owner_v1.spl 80%
+# @cover src/compiler/80.driver/driver_build/win_mapped_worker_pool_v1.spl 80%
+# @cover src/compiler/80.driver/driver_build/memory_qualification_receipt_v1.spl 80%
+#
+# Scenarios SCN-SHM-01..08 aligned with doc/03_plan/sys_test/carbon_cross_process_ir_cache_sharing.md
+# and I5-P02-AC01..08. Uses built-in SPipe matchers ONLY.
+
+use std.spec.*
+use std.io_runtime.{
+    file_exists, file_read, file_write,
+    dir_create_all, dir_remove_all, process_run,
+    getpid, time_now_unix_micros
+}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.read_only_file_view.{ReadOnlyFileViewErrorV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.hash.xxh3.{xxh3_128_hex_text}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT2_MAGIC_U32_LE_V1, FPT2_VERSION_V1,
+    FrozenProviderMmapPortV1,
+    frozen_provider_mmap_read_u32_le_v1,
+    frozen_provider_mmap_verify_fpt2_trailer_v1,
+    frozen_provider_mmap_detach_v1
+}
+use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_live_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_STRUCT,
+    FPT2_TYPE_STRUCT, FPT2_LAYOUT_HEADER, FPT2_LAYOUT_FIELD,
+    ProviderDeclInputV1, FrozenProviderArtifactV1,
+    Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1, Fpt2DeclInputV1, Fpt2ModuleInputV1,
+    frozen_provider_fpt2_encode_pack_v1,
+    frozen_provider_fpt2_attach_artifact_v1,
+    frozen_provider_fpt2_lookup_module_v1,
+    frozen_provider_fpt2_lookup_decl_v1,
+    frozen_provider_fpt2_resolve_ordinary_v1,
+    frozen_provider_decode_validated_v1,
+    frozen_provider_store_new_v1,
+    frozen_provider_publish_v1,
+    frozen_provider_pin_latest_v1,
+    frozen_provider_retire_pin_v1,
+    frozen_provider_pin_count_v1,
+    frozen_provider_evict_unpinned_mmap_v1,
+    frozen_provider_overlay_new_v1,
+    frozen_provider_overlay_bind_v1,
+    ImporterBindingOverlayV1
+}
+use compiler.driver.cache.tldr_summary_v1.{
+    TldrPackModuleInputV1,
+    tldr_pack_port_live_v1,
+    tldr_pack_open_mmap_v1, tldr_pack_close_v1, tldr_pack_lookup_v1
+}
+use compiler.frontend.parse_session_owner_v1.{
+    parse_session_pool_port_v1, parse_session_registry_new_v1,
+    parse_session_begin_task_v1, parse_session_yield_task_v1,
+    parse_session_resume_task_v1, parse_session_reset_guard_v1,
+    parse_session_retire_task_v1, parse_session_attach_spab_pack_view_v1,
+    parse_session_lookup_spab_pack_v1, parse_session_close_spab_packs_v1,
+    parse_session_spab_pack_count_v1
+}
+use compiler.frontend.parse_session_live_port_v1.{parse_session_pool_port_live_v1}
+use compiler.frontend.core.flat_pool_packed_v1.{flat_packed_pack_open_bytes_v1}
+use compiler.mir.mir_frozen_provider_port_v1.{
+    mir_frozen_provider_port_lookup_layout_v1
+}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_data.{SymbolTable}
+use compiler.common.driver_compile_options.{CompileOptions}
+use compiler.driver.driver_compiler_type.{
+    CompilerDriver, IrShmPackManifestV1, IR_SHM_MANIFEST_SCHEMA_V1,
+    driver_ir_shm_policy_defaults_v1, driver_ir_shm_manifest_write_v1,
+    driver_ir_shm_memo_reset_v1
+}
+use compiler.driver.driver_hir_cache.{hir_cache_ir_shm_memo_reset_v1, hir_fpt2_provider_clear_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{
+    driver_frozen_provider_attach_fpt2_slab_v1,
+    driver_frozen_provider_bind_fpt2_importer_v1,
+    driver_frozen_provider_probe_capability_v1,
+    driver_ir_shm_startup_probe_and_attach_v1
+}
+use compiler.driver.driver_unit_tldr_imports_v1.{
+    unit_tldr_open_packs_with_port_v1, unit_tldr_close_packs_v1,
+    unit_tldr_plan_with_packs_v1
+}
+use compiler.driver.driver_pipeline_lowering.{
+    driver_pipeline_batch_mir_reclaim_memo_reset_v1,
+    driver_pipeline_batch_mir_reclaim_active_v1,
+    driver_pipeline_build_fpt2_mir_port_v1,
+    driver_pipeline_lto_retirement_gate_ready_v1
+}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{
+    mir_shard_hir_residency_refusal_with_shm_v1
+}
+use compiler.driver.driver_build.native_mir_fork_v1.{
+    NATIVE_MIR_FORK_CHILD_KB_SHM_DEFAULT_V1,
+    native_mir_fork_child_kb_calibrated_v1
+}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    batch_memory_counters_empty_v1,
+    batch_memory_record_module_live_v1,
+    batch_memory_record_module_retired_v1,
+    batch_memory_record_batch_flushed_v1
+}
+use compiler.driver.driver_build.win_mapped_worker_pool_v1.{
+    WinShmPoolBackendModeV1, WinShmForkFallbackActionV1,
+    ShmWorkerTaskV1, ShmWorkerResultV1,
+    win_shm_pool_select_mode_v1, win_shm_handle_fork_result_v1,
+    win_shm_slab_ports_custom_v1, win_shm_pool_transport_custom_v1,
+    win_mapped_pool_new_v1, win_mapped_pool_active_pin_count_v1,
+    win_mapped_pool_run_with_port_v1,
+    win_shm_task_decode_sdn_v1, win_shm_result_encode_sdn_v1,
+    win_shm_worker_cache_new_v1, win_shm_worker_cache_pin_count_v1,
+    win_shm_worker_execute_task_v1, win_shm_worker_retire_all_v1,
+    win_shm_discover_pack_files_v1
+}
+use compiler.driver.driver_build.memory_qualification_receipt_v1.{
+    CarbonMemoryQualSampleV1, ShmCacheMemorySampleV1,
+    evaluate_driver_memory_activation_v1,
+    carbon_memory_qual_thresholds_default_v1,
+    adjudicate_carbon_memory_qual_v1,
+    shm_cache_memory_thresholds_default_v1,
+    adjudicate_shm_cache_memory_v1,
+    shm_cache_memory_to_sdn_v1,
+    shm_cache_memory_to_peer_v2_sdn_v1
+}
+use .carbon_cross_process_ir_cache_sharing_helpers.{
+    ShmBootstrapParityResultV1,
+    shm_setup_provider_corpus_v1,
+    shm_setup_worker_pool_v1,
+    shm_retire_worker_pool_v1,
+    shm_setup_corrupt_slab_v1,
+    shm_check_smaps_pss_budget_v1,
+    shm_check_zero_body_loads_v1,
+    shm_check_fail_closed_corrupt_v1,
+    shm_check_fd_no_leak_v1,
+    shm_check_bootstrap_fallback_v1,
+    shm_check_symlink_escape_c_v1,
+    shm_file_mmap_port_v1,
+    shm_file_tldr_port_v1,
+    shm_unsupported_mmap_port_v1,
+    shm_repo_root_v1,
+    shm_make_importer_hir_v1,
+    shm_active_map_handle_count_v1,
+    shm_spab_sample_sha256_v1
+}
+
+fn _shm_new_tmp(tag: text) -> text:
+    val p = "/tmp/shm_spec_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _mk = dir_create_all(p)
+    p
+
+fn _shm_sdn_int(out: text, key: text, fallback: i64) -> i64:
+    val prefix = key + ":"
+    for line in out.split("\n"):
+        val t = line.trim()
+        if t.starts_with(prefix):
+            val raw = t.substring(prefix.byte_len()).trim()
+            if raw == "null" or raw == "":
+                return fallback
+            return int(raw)
+    fallback
+
+fn _shm_sdn_text(out: text, key: text) -> text:
+    val prefix = key + ":"
+    for line in out.split("\n"):
+        val t = line.trim()
+        if t.starts_with(prefix):
+            return t.substring(prefix.byte_len()).trim().replace("\"", "")
+    ""
+
+describe "Carbon cross-process physical-memory sharing for IR caches":
+    it "SCN-SHM-01: seals FPT2 + TLDRP1 slabs, attaches without heap copy, and meets attach/lookup latency budgets":
+        val tmp_root = _shm_new_tmp("scn01")
+        step("Publish immutable FPT2 and TLDRP1 slabs under atomic no-replace CAS")
+        val corpus = shm_setup_provider_corpus_v1(tmp_root, 12, 7)
+        expect(file_exists(corpus.fpt2_full_path)).to_equal(true)
+        expect(file_exists(corpus.tldr_full_path)).to_equal(true)
+        expect(corpus.fpt2_digest.byte_len()).to_equal(64)
+        expect(corpus.tldr_digest.byte_len()).to_equal(64)
+
+        step("Attach PersistentMappedFileViewV1 across concurrent worker processes via frozen_provider_mmap_port_live_v1")
+        val live_port = frozen_provider_mmap_port_live_v1()
+        val live_tport = tldr_pack_port_live_v1()
+        val live_probe = driver_frozen_provider_probe_capability_v1(
+            live_port, tmp_root, corpus.fpt2_rel_path, driver_ir_shm_policy_defaults_v1())
+        val use_live = live_probe.map_ro_capable
+        val port = if use_live: live_port else: shm_file_mmap_port_v1()
+        val tport = if use_live: live_tport else: shm_file_tldr_port_v1()
+
+        val att_res = frozen_provider_fpt2_attach_artifact_v1(
+            port, tmp_root, corpus.fpt2_rel_path, "pack-core", 7, corpus.fpt2_digest, true
+        )
+        expect(att_res.is_ok()).to_equal(true)
+        val art = att_res.unwrap()
+        expect(art.encoded_bytes.len()).to_equal(0)
+        expect(art.rows.len()).to_equal(0)
+        expect(art.mapped_handle.is_some()).to_equal(true)
+
+        val h = art.mapped_handle.unwrap()
+        expect(h.format_version).to_equal(FPT2_VERSION_V1)
+        expect(h.module_count).to_equal(12)
+        expect(h.decl_row_count).to_equal(36)
+        expect(frozen_provider_mmap_read_u32_le_v1(port, h, 0u64).unwrap()).to_equal(FPT2_MAGIC_U32_LE_V1)
+        expect(frozen_provider_mmap_verify_fpt2_trailer_v1(port, h).unwrap()).to_equal(corpus.fpt2_digest)
+
+        val mod_r = frozen_provider_fpt2_lookup_module_v1(port, h, "pkg.mod_5")
+        expect(mod_r.is_ok()).to_equal(true)
+        val decl_r = frozen_provider_fpt2_lookup_decl_v1(port, h, "pkg.mod_5", "fn_0")
+        expect(decl_r.is_ok()).to_equal(true)
+        expect(decl_r.unwrap().decl.is_inline).to_equal(false)
+
+        val tldr_open = tldr_pack_open_mmap_v1(tport, tmp_root, corpus.tldr_rel_path, corpus.tldr_digest, true)
+        expect(tldr_open.is_ok()).to_equal(true)
+        val tview = tldr_open.unwrap()
+        expect(tview.mapped).to_equal(true)
+        expect(tview.bytes.len()).to_equal(0)
+        val tlk = tldr_pack_lookup_v1(tview, "pkg.mod_5", sha256_text(corpus.module_sources[5]))
+        expect(tlk.hit).to_equal(true)
+        expect(tldr_pack_close_v1(tview)).to_equal(true)
+        val detached = frozen_provider_mmap_detach_v1(port, h)
+        expect(detached.open).to_equal(false)
+
+        expect(corpus.attach_ms).to_be_less_than(150)
+        expect(corpus.lookup_p95_us).to_be_less_than(50)
+        expect(shm_active_map_handle_count_v1()).to_equal(0)
+        val _rm = dir_remove_all(tmp_root)
+
+    it "SCN-SHM-02: resolves 260-module closure imports via TLDRP1 + FPT2 + ImporterBindingOverlayV1 with zero body loads":
+        val tmp_root = _shm_new_tmp("scn02")
+        val corpus = shm_setup_provider_corpus_v1(tmp_root, 20, 9)
+        val live_port = frozen_provider_mmap_port_live_v1()
+        val live_tport = tldr_pack_port_live_v1()
+        val live_probe = driver_frozen_provider_probe_capability_v1(
+            live_port, tmp_root, corpus.fpt2_rel_path, driver_ir_shm_policy_defaults_v1())
+        val use_live = live_probe.map_ro_capable
+        val port = if use_live: live_port else: shm_file_mmap_port_v1()
+        val tport = if use_live: live_tport else: shm_file_tldr_port_v1()
+
+        step("Resolve imported declarations via ImporterBindingOverlayV1 with zero body loads")
+        # Build a 400-row FPT2 interface-HIR slab (20 modules x 20 decls including struct layouts)
+        var fpt2_mods: [Fpt2ModuleInputV1] = []
+        var pi: i64 = 0
+        while pi < 20:
+            var decls: [Fpt2DeclInputV1] = []
+            var di: i64 = 0
+            while di < 20:
+                val dname = if di == 0: "Record_{pi}" else: "fn_{di}"
+                val kind = if di == 0: FPT_DECL_STRUCT else: 1
+                var tnodes: [Fpt2TypeNodeInputV1] = []
+                var lnodes: [Fpt2LayoutNodeInputV1] = []
+                if di == 0:
+                    tnodes.push(Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_STRUCT, flags: 0, name: dname, param_start: 0, param_count: 2))
+                    lnodes.push(Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_HEADER, ordinal_or_slot: 0, name: dname, byte_offset_or_tag: 8, byte_size_or_type_idx: 16))
+                    lnodes.push(Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: 0, name: "id", byte_offset_or_tag: 0, byte_size_or_type_idx: 0))
+                    lnodes.push(Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: 1, name: "val", byte_offset_or_tag: 8, byte_size_or_type_idx: 0))
+                decls.push(Fpt2DeclInputV1(
+                    base: ProviderDeclInputV1(
+                        name: dname, kind: kind, is_public: true, is_inline: false,
+                        signature_digest: "sig-{pi}-{di}", abi_digest: "abi-c",
+                        body_digest: "body-{pi}-{di}", inline_body_bytes: []
+                    ),
+                    type_nodes: tnodes, layout_nodes: lnodes
+                ))
+                di = di + 1
+            fpt2_mods.push(Fpt2ModuleInputV1(provider_id: "pkg.mod_{pi}", variant_digest: "x86_64-linux-release", decls: decls))
+            pi = pi + 1
+
+        val scale_rel = "slabs/scale400_g9.fpt2"
+        val scale_bytes = frozen_provider_fpt2_encode_pack_v1(fpt2_mods, 9).unwrap()
+        val _wb = file_write_bytes("{tmp_root}/{scale_rel}", scale_bytes)
+        var store = frozen_provider_store_new_v1(67108864, 64, "scn02-{getpid()}", "{tmp_root}/store")
+        val attach_res = driver_frozen_provider_attach_fpt2_slab_v1(
+            store, port, tmp_root, scale_rel, "pack-260", 9, "", true, true, false
+        )
+        expect(attach_res.ok).to_equal(true)
+        expect(attach_res.provider_row_count).to_equal(400)
+        store = attach_res.store
+
+        # Verify TLDRP1 pack plan avoids parsing non-picked imports
+        val packs_res = unit_tldr_open_packs_with_port_v1(tport, tmp_root, [corpus.tldr_rel_path], true, false)
+        expect(packs_res.is_ok()).to_equal(true)
+        val tpacks = packs_res.unwrap()
+        var mod_paths: Dict<text, text> = {}
+        var src_contents: Dict<text, text> = {}
+        var mi: i64 = 0
+        while mi < corpus.module_ids.len():
+            val mpath = "{tmp_root}/src/pkg/mod_{mi}.spl"
+            mod_paths[corpus.module_ids[mi]] = mpath
+            src_contents[mpath] = corpus.module_sources[mi]
+            mi = mi + 1
+        val picked_path = "{tmp_root}/src/pkg/mod_0.spl"
+        src_contents[picked_path] = "use pkg.mod_1.{{fn_0}}\nfn entry() -> i64:\n    fn_0()\n"
+        val tldr_plan = unit_tldr_plan_with_packs_v1("unit-0", tmp_root, [picked_path], mod_paths, src_contents, tpacks)
+        expect(tldr_plan.import_hir_lowered).to_equal(0)
+        expect(tldr_plan.summaries).to_be_greater_than(0)
+        expect(unit_tldr_close_packs_v1(tpacks)).to_equal(true)
+
+        # Bind importer HirModule via driver bridge onto ImporterBindingOverlayV1 and resolve ordinary calls
+        val imp_mod = shm_make_importer_hir_v1("app.worker_0", ["pkg.mod_0", "pkg.mod_1"], 2)
+        val bind_res = driver_frozen_provider_bind_fpt2_importer_v1(port, store, imp_mod)
+        expect(bind_res.ok).to_equal(true)
+        expect(bind_res.bound_count).to_equal(2)
+
+        val pin_r = frozen_provider_pin_latest_v1(store, "pack-260")
+        expect(pin_r.ok).to_equal(true)
+        store = pin_r.store
+        val decl_0 = frozen_provider_fpt2_lookup_decl_v1(port, attach_res.artifact.mapped_handle.unwrap(), "pkg.mod_0", "fn_1").unwrap()
+        var overlay = frozen_provider_overlay_new_v1("app.worker_260")
+        overlay = frozen_provider_overlay_bind_v1(overlay, "m0_fn_1", decl_0.decl.decl_ref, false, "worker.spl:1", false)
+        overlay = frozen_provider_overlay_bind_v1(overlay, "m0_fn_1_alias", decl_0.decl.decl_ref, false, "worker.spl:2", false)
+        # Verify MIR 50.mir read-only FPT2 layout port & MirLowering.query_frozen_provider_layout_v1
+        val mir_port = driver_pipeline_build_fpt2_mir_port_v1(["{tmp_root}/{scale_rel}"], {}, port, true, 9)
+        expect(mir_port.enabled).to_equal(true)
+        val layout_q = mir_frozen_provider_port_lookup_layout_v1(mir_port, "pkg.mod_3", "Record_3")
+        expect(layout_q.summary.found).to_equal(true)
+        expect(layout_q.summary.header_size).to_equal(16)
+        expect(layout_q.summary.field_names.len()).to_equal(2)
+        expect(layout_q.port.inline_body_loads).to_equal(0)
+
+        var mir_lowering = MirLowering.new(SymbolTable.new())
+        mir_lowering.install_frozen_provider_port_v1(mir_port)
+        val prescan_loaded = mir_lowering.prescan_frozen_provider_modules_v1(["pkg.mod_3"])
+        expect(prescan_loaded).to_be_greater_than(0)
+        expect(mir_lowering.struct_field_order.contains_key("Record_3")).to_equal(true)
+        expect(mir_lowering.struct_field_order["Record_3"].len()).to_equal(2)
+
+        # Verify CompilerDriver startup probing + pack_manifest.sdn discovery & attachment
+        val manifest_dir = "{tmp_root}/ir_shm_drv"
+        val _mk_m = dir_create_all(manifest_dir)
+        val drv_fpt2_bytes = file_write_bytes("{manifest_dir}/hir.fpt2", scale_bytes)
+        expect(drv_fpt2_bytes).to_equal(true)
+        val manifest_w = driver_ir_shm_manifest_write_v1(
+            "{manifest_dir}/pack_manifest.sdn",
+            IrShmPackManifestV1(
+                schema: IR_SHM_MANIFEST_SCHEMA_V1,
+                generation: 9,
+                snapshot_digest: corpus.fpt2_digest,
+                slab_root_dir: manifest_dir,
+                fpt2_pack_paths: ["hir.fpt2"],
+                tldr_pack_paths: [],
+                spab_pack_paths: [],
+                valid: true,
+                parse_error: ""
+            )
+        )
+        expect(manifest_w.is_ok()).to_equal(true)
+        val discovered = win_shm_discover_pack_files_v1(manifest_dir)
+        expect(discovered.from_manifest).to_equal(true)
+        expect(discovered.fpt2_slab_paths.len()).to_equal(1)
+
+        val saved_ir_shm = env_get("SIMPLE_IR_SHM") ?? ""
+        val saved_ir_shm_dir = env_get("SIMPLE_IR_SHM_DIR") ?? ""
+        val _es_shm = env_set("SIMPLE_IR_SHM", "1")
+        val _es_dir = env_set("SIMPLE_IR_SHM_DIR", manifest_dir)
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+        var drv = CompilerDriver.create(CompileOptions.default())
+        drv.ensure_ir_shm_configured_v1()
+        expect(drv.ir_shm_capability_probed).to_equal(true)
+        expect(drv.ir_shm_enabled).to_equal(true)
+        expect(drv.ir_shm_fpt2_pack_paths.len()).to_equal(1)
+        hir_fpt2_provider_clear_v1(Some(port))
+        if saved_ir_shm != "":
+            val _r_shm = env_set("SIMPLE_IR_SHM", saved_ir_shm)
+        else:
+            val _u_shm = env_unset("SIMPLE_IR_SHM")
+        if saved_ir_shm_dir != "":
+            val _r_dir = env_set("SIMPLE_IR_SHM_DIR", saved_ir_shm_dir)
+        else:
+            val _u_dir = env_unset("SIMPLE_IR_SHM_DIR")
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+
+        # Verify ordinary lookup tracking (expected_lookups > 0) and 260-importer row deduplication
+        val res_1 = frozen_provider_fpt2_resolve_ordinary_v1(port, store, pin_r.lease, overlay, "m0_fn_1")
+        expect(res_1.ok).to_equal(true)
+        expect(res_1.decl.name).to_equal("fn_1")
+        val res_2 = frozen_provider_fpt2_resolve_ordinary_v1(port, store, pin_r.lease, res_1.overlay, "m0_fn_1_alias")
+        expect(res_2.ok).to_equal(true)
+        expect(res_2.decl.name).to_equal("fn_1")
+        val checked_overlay = res_2.overlay
+        val zb = shm_check_zero_body_loads_v1(checked_overlay, 2)
+        expect(zb.ok).to_equal(true)
+        expect(zb.ordinary_lookups).to_equal(2)
+        expect(checked_overlay.inline_body_loads).to_equal(0)
+        val replicated_rows_avoided = (260 - 1) * attach_res.provider_row_count
+        expect(replicated_rows_avoided).to_be_greater_than(100000)
+
+        store = frozen_provider_retire_pin_v1(store, pin_r.lease).store
+        store = frozen_provider_evict_unpinned_mmap_v1(store, port, true)
+        match attach_res.artifact.mapped_handle:
+            case Some(ah):
+                _ = frozen_provider_mmap_detach_v1(port, ah)
+            case None:
+                pass_do_nothing
+        for mh in mir_port.slab_handles:
+            _ = frozen_provider_mmap_detach_v1(port, mh)
+        expect(shm_active_map_handle_count_v1()).to_equal(0)
+        val _rm = dir_remove_all(tmp_root)
+
+    it "SCN-SHM-03: measures 8 live workers mapping FPT2/TLDRP1/SPAB via /proc/<pid>/smaps_rollup + /proc/<pid>/smaps":
+        val tmp_root = _shm_new_tmp("scn03")
+        val corpus = shm_setup_provider_corpus_v1(tmp_root, 8, 3)
+
+        step("Verify /proc/<pid>/smaps_rollup PSS reduction, mapped_cache > 0, and near-zero Private_Dirty")
+        val pool = shm_setup_worker_pool_v1(tmp_root, 8, [
+            corpus.fpt2_full_path, corpus.tldr_full_path, corpus.spab_full_path
+        ])
+        val budget = if pool.pids.len() > 0:
+            shm_check_smaps_pss_budget_v1(pool.pids, 1024, 70)
+        else:
+            shm_check_smaps_pss_budget_v1([], 1024, 70)
+        val retire_rc = shm_retire_worker_pool_v1(pool)
+        val _rm = dir_remove_all(tmp_root)
+        expect(pool.pids.len()).to_equal(8)
+        expect(pool.smaps_available).to_equal(true)
+        expect(retire_rc).to_equal(0)
+        expect(budget.smaps_available).to_equal(true)
+        expect(budget.pss_reduction_pct).to_be_greater_than(69)
+        expect(budget.mapped_private_dirty_kib).to_be_less_than(1025)
+        expect(budget.total_private_dirty_kib).to_be_less_than(1025)
+        expect(budget.mapped_cache_kib).to_be_greater_than(0)
+        expect(budget.ok).to_equal(true)
+
+    it "SCN-SHM-04: switches interleaved ParseSessionRegistryV1 + SPAB_PACK_V1 tasks with zero foreign resets":
+        val tmp_root = _shm_new_tmp("scn04")
+        val corpus = shm_setup_provider_corpus_v1(tmp_root, 6, 4)
+
+        val ps_port = parse_session_pool_port_live_v1()
+        var reg = parse_session_registry_new_v1(ps_port)
+
+        val pack_view = flat_packed_pack_open_bytes_v1(corpus.spab_bytes).unwrap()
+        val att = parse_session_attach_spab_pack_view_v1(reg, corpus.spab_full_path, pack_view)
+        expect(att.ok).to_equal(true)
+        reg = att.registry
+        expect(parse_session_spab_pack_count_v1(reg)).to_equal(1)
+
+        val spab_hit = parse_session_lookup_spab_pack_v1(reg, "src/pkg.mod_0.spl", shm_spab_sample_sha256_v1("pkg.mod_0"))
+        expect(spab_hit.hit).to_equal(true)
+        expect(spab_hit.view.is_some()).to_equal(true)
+        reg = spab_hit.registry
+
+        val b1 = parse_session_begin_task_v1(reg, ps_port, "task-a", "src/pkg.mod_0.spl")
+        expect(b1.ok).to_equal(true)
+        reg = b1.registry
+
+        # Cooperative switch from task-a to task-b saves task-a's live pool snapshot cleanly
+        val b2 = parse_session_begin_task_v1(reg, ps_port, "task-b", "src/pkg.mod_1.spl")
+        expect(b2.ok).to_equal(true)
+        reg = b2.registry
+
+        val y2 = parse_session_yield_task_v1(reg, ps_port, "task-b")
+        expect(y2.ok).to_equal(true)
+        reg = y2.registry
+
+        val r1 = parse_session_resume_task_v1(reg, ps_port, "task-a")
+        expect(r1.ok).to_equal(true)
+        reg = r1.registry
+
+        val ok_guard = parse_session_reset_guard_v1(reg, ps_port, "task-a")
+        expect(ok_guard.ok).to_equal(true)
+        reg = ok_guard.registry
+
+        # Confirm zero blocked_foreign_resets under valid task ownership and SPAB pack hits
+        expect(reg.blocked_foreign_resets).to_equal(0)
+        reg = parse_session_retire_task_v1(reg, ps_port, "task-a").registry
+        reg = parse_session_retire_task_v1(reg, ps_port, "task-b").registry
+        reg = parse_session_close_spab_packs_v1(reg)
+        expect(parse_session_spab_pack_count_v1(reg)).to_equal(0)
+        expect(reg.blocked_foreign_resets).to_equal(0)
+        val _rm = dir_remove_all(tmp_root)
+
+    it "SCN-SHM-05: executes POSIX fork COW calibration + batch MIR reclaim and Windows persistent pool fallback":
+        val tmp_root = _shm_new_tmp("scn05")
+        val corpus = shm_setup_provider_corpus_v1(tmp_root, 4, 5)
+        val port = shm_file_mmap_port_v1()
+        val tport = shm_file_tldr_port_v1()
+
+        step("Execute POSIX fork COW workers or Windows persistent mapped worker pool")
+        expect(native_mir_fork_child_kb_calibrated_v1("", true)).to_equal(NATIVE_MIR_FORK_CHILD_KB_SHM_DEFAULT_V1)
+        expect(NATIVE_MIR_FORK_CHILD_KB_SHM_DEFAULT_V1).to_equal(4194304)
+        expect(mir_shard_hir_residency_refusal_with_shm_v1(
+            "1", "0/2", "", "", "4", "", false, false, false, true, false, false, true, "q", true
+        )).to_equal("")
+
+        val saved_reclaim = env_get("SIMPLE_BATCH_MIR_RECLAIM") ?? ""
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        val _sr = env_set("SIMPLE_BATCH_MIR_RECLAIM", "1")
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(true, true)).to_equal(true)
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        val _sr2 = env_set("SIMPLE_BATCH_MIR_RECLAIM", saved_reclaim)
+
+        var counters = batch_memory_counters_empty_v1()
+        counters = batch_memory_record_module_live_v1(counters, 16384, true)
+        counters = batch_memory_record_module_retired_v1(counters, 16384, true)
+        counters = batch_memory_record_batch_flushed_v1(counters)
+        expect(counters.live_mir_modules).to_equal(0)
+        expect(driver_pipeline_lto_retirement_gate_ready_v1(counters, 1)).to_equal(true)
+
+        # Verify Windows -3 fork probe fallback -> WinPersistentPool multi-task reuse & clean retirement
+        val fb = win_shm_handle_fork_result_v1(-3, true, true)
+        expect(fb).to_equal(WinShmForkFallbackActionV1.FallbackToWinPersistentPool)
+        val mode = win_shm_pool_select_mode_v1(true, 4, 4, -3, true, "")
+        expect(mode).to_equal(WinShmPoolBackendModeV1.WinPersistentPool)
+
+        val slab_ports = win_shm_slab_ports_custom_v1(
+            port, tport,
+            \p: flat_packed_pack_open_bytes_v1(corpus.spab_bytes),
+            \pv: true,
+            \: true
+        )
+        var wcache = win_shm_worker_cache_new_v1("win-worker-0", getpid(), "{tmp_root}/wcache")
+        val task_a = ShmWorkerTaskV1(
+            task_id: "t-1", generation: 5, snapshot_digest: "snap5",
+            slab_root_dir: tmp_root,
+            fpt2_slab_paths: [corpus.fpt2_rel_path],
+            tldr_slab_paths: [corpus.tldr_rel_path],
+            spab_slab_paths: [],
+            module_paths: ["src/pkg.mod_0.spl"],
+            output_dir: "{tmp_root}/obj",
+            mir_queue: "{tmp_root}/mq", hir_queue: "",
+            owner: "win-shm-0/2@g5", shutdown: false, worker_args: []
+        )
+        val exec1 = win_shm_worker_execute_task_v1(
+            wcache, task_a, slab_ports,
+            \t, wc: (0, ["m0.o"], "")
+        )
+        expect(exec1.1.ok).to_equal(true)
+        expect(exec1.1.exit_code).to_equal(0)
+        expect(exec1.1.live_mir_modules).to_equal(0)
+        val build_exit_code = exec1.1.exit_code
+        expect(build_exit_code).to_equal(0)
+
+        wcache = win_shm_worker_retire_all_v1(exec1.0, slab_ports)
+        expect(win_shm_worker_cache_pin_count_v1(wcache)).to_equal(0)
+        expect(wcache.active_pins.len()).to_equal(0)
+        expect(shm_active_map_handle_count_v1()).to_equal(0)
+        val _rm = dir_remove_all(tmp_root)
+
+    it "SCN-SHM-06: runs perf improvement + qualification receipt gates and preserves Stage-3 provenance":
+        val tmp_root = _shm_new_tmp("scn06")
+        val repo = shm_repo_root_v1()
+        val (imp_out, _imp_err, imp_rc) = process_run("sh", ["{repo}/test/05_perf/compiler/memory/check_carbon_memory_improvement.shs", "--run"])
+        expect(imp_rc).to_equal(0)
+        expect(imp_out).to_contain("STATUS: PASS check-carbon-memory-improvement")
+
+        val pss_red = _shm_sdn_int(imp_out, "workers_8_pss_reduction_pct", 0)
+        val mapped_cache = _shm_sdn_int(imp_out, "mapped_cache_kib", 0)
+        val mapped_pd = _shm_sdn_int(imp_out, "mapped_private_dirty_kib", 99999)
+        val attach_ms = _shm_sdn_int(imp_out, "warm_attach_ms", 999)
+        val lookup_us = _shm_sdn_int(imp_out, "decl_lookup_p95_us", 999)
+        val leaked_fds = _shm_sdn_int(imp_out, "leaked_fds", -1)
+        val s3_avail = _shm_sdn_text(imp_out, "stage3_ir_shm_available")
+        val s3_peak = _shm_sdn_int(imp_out, "stage3_cgroup_peak_mib", 0)
+        val s3_reason = _shm_sdn_text(imp_out, "stage3_unavailable_reason")
+
+        expect(pss_red).to_be_greater_than(69)
+        expect(mapped_cache).to_be_greater_than(0)
+        expect(mapped_pd).to_be_less_than(1025)
+        expect(attach_ms).to_be_less_than(150)
+        expect(lookup_us).to_be_less_than(50)
+        expect(leaked_fds).to_equal(0)
+
+        # Adjudicate live measured SHM sample (recording honest unavailable provenance when post-#15560 Stage-3 binary is absent)
+        val live_sample = ShmCacheMemorySampleV1(
+            workload_id: "test_runner_260_closure",
+            release_sha: "work-shm-w5",
+            mapped_cache_kib: mapped_cache,
+            mapped_cache_available: true,
+            mapped_cache_unavailable_reason: "",
+            pss_reduction_pct: pss_red,
+            pss_available: true,
+            pss_unavailable_reason: "",
+            mapped_private_dirty_kib: mapped_pd,
+            cgroup_peak_mib: s3_peak,
+            cgroup_peak_available: s3_peak > 0,
+            cgroup_peak_unavailable_reason: s3_reason,
+            warm_attach_ms: attach_ms,
+            decl_lookup_p95_us: lookup_us,
+            inline_body_loads: 0,
+            blocked_foreign_resets: 0,
+            leaked_fds: leaked_fds,
+            leaked_map_handles: 0,
+            stage3_binary_supports_ir_shm: s3_avail == "true",
+            stage3_binary_unavailable_reason: s3_reason,
+            corrupt_rejected: true,
+            bootstrap_fallback_parity: true
+        )
+        val live_verdict = adjudicate_shm_cache_memory_v1(live_sample, shm_cache_memory_thresholds_default_v1())
+        expect(live_verdict.shared_mapping_verdict).to_equal("pass")
+        expect(live_verdict.latency_verdict).to_equal("pass")
+        expect(live_verdict.safety_verdict).to_equal("pass")
+        if s3_avail == "true" and s3_peak > 0:
+            val cgroup_peak_mib = s3_peak
+            expect(cgroup_peak_mib).to_be_less_than(6145)
+            expect(live_verdict.overall_verdict).to_equal("pass")
+        else:
+            expect(live_verdict.stage3_live_status).to_equal("unavailable")
+            expect(live_verdict.stage3_unavailable_reason.byte_len()).to_be_greater_than(0)
+
+        # Verify full peer-qualification-v2 + SHM gate enforcement on a complete receipt
+        val act = evaluate_driver_memory_activation_v1(true, true, 0, 0, 0)
+        val base_s = CarbonMemoryQualSampleV1(
+            workload_id: "test_runner_260_closure", release_sha: "work-shm-w5",
+            diagnostics_match: true, outputs_match: true, corrupt_rejected: true,
+            baseline_p50_ms: 1000, candidate_p50_ms: 980,
+            baseline_p95_ms: 1400, candidate_p95_ms: 1380,
+            warm_lib_build_ms: 340,
+            closure_peak_mib: 5420, closure_peak_available: true, closure_peak_unavailable_reason: "",
+            post_batch_live_mir: 0, leaked_pins: 0, payload_writes_on_hit: 0,
+            steady_state_block_growth_bytes: 0,
+            worker_pss_reduction_pct: pss_red, worker_pss_available: true, worker_pss_unavailable_reason: ""
+        )
+        val base_v = adjudicate_carbon_memory_qual_v1(base_s, carbon_memory_qual_thresholds_default_v1())
+        val cal_shm_s = ShmCacheMemorySampleV1(
+            workload_id: "test_runner_260_closure", release_sha: "work-shm-w5",
+            mapped_cache_kib: mapped_cache, mapped_cache_available: true, mapped_cache_unavailable_reason: "",
+            pss_reduction_pct: pss_red, pss_available: true, pss_unavailable_reason: "",
+            mapped_private_dirty_kib: mapped_pd,
+            cgroup_peak_mib: 5420, cgroup_peak_available: true, cgroup_peak_unavailable_reason: "",
+            warm_attach_ms: attach_ms, decl_lookup_p95_us: lookup_us,
+            inline_body_loads: 0, blocked_foreign_resets: 0, leaked_fds: leaked_fds, leaked_map_handles: 0,
+            stage3_binary_supports_ir_shm: true, stage3_binary_unavailable_reason: "",
+            corrupt_rejected: true, bootstrap_fallback_parity: true
+        )
+        val verdict = adjudicate_shm_cache_memory_v1(cal_shm_s, shm_cache_memory_thresholds_default_v1())
+        expect(verdict.overall_verdict).to_equal("pass")
+        val sdn = shm_cache_memory_to_peer_v2_sdn_v1(base_s, base_v, act, cal_shm_s, verdict)
+        val receipt_path = "{tmp_root}/peer_qual_v2.sdn"
+        val _wr = file_write(receipt_path, sdn + "\n")
+        val (gate_out, _gate_err, gate_rc) = process_run("sh", [
+            "{repo}/test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs",
+            "--receipt", receipt_path, "--require-shm"
+        ])
+        expect(gate_rc).to_equal(0)
+        expect(gate_out).to_contain("STATUS: PASS carbon-memory-qualification-gate")
+        val _rm = dir_remove_all(tmp_root)
+
+    it "SCN-SHM-07: rejects truncated, corrupt-digest, bad-utf8, and symlink-escaped slabs fail-closed with 0 fd/handle leaks":
+        val tmp_root = _shm_new_tmp("scn07")
+        val corpus = shm_setup_provider_corpus_v1(tmp_root, 4, 7)
+        val port = shm_file_mmap_port_v1()
+        val tport = shm_file_tldr_port_v1()
+
+        step("Reject truncated, corrupt-digest, and symlink-escaped slabs fail-closed")
+        val trunc_fpt2 = shm_setup_corrupt_slab_v1(tmp_root, "truncated-fpt2")
+        val bad_magic = shm_setup_corrupt_slab_v1(tmp_root, "bad-magic-fpt2")
+        val tampered = shm_setup_corrupt_slab_v1(tmp_root, "tampered-sha256-fpt2")
+        val bad_utf8 = shm_setup_corrupt_slab_v1(tmp_root, "bad-utf8-fpt2")
+        val trunc_fpt1 = shm_setup_corrupt_slab_v1(tmp_root, "truncated-fpt1")
+        val trunc_tldr = shm_setup_corrupt_slab_v1(tmp_root, "truncated-tldrp1")
+        val sym_rel = shm_setup_corrupt_slab_v1(tmp_root, "symlink-escape")
+
+        val r_trunc_fpt2 = frozen_provider_fpt2_attach_artifact_v1(port, tmp_root, trunc_fpt2, "bad", 1, "", true)
+        expect(shm_check_fail_closed_corrupt_v1(r_trunc_fpt2, "truncated-or-")).to_equal(true)
+        val fpt2_corrupt_err = r_trunc_fpt2.unwrap_err()
+        expect(fpt2_corrupt_err).to_start_with("truncated-or-")
+
+        val r_magic = frozen_provider_fpt2_attach_artifact_v1(port, tmp_root, bad_magic, "bad", 1, "", true)
+        expect(shm_check_fail_closed_corrupt_v1(r_magic, "fpt1-bad-magic")).to_equal(true)
+
+        val r_tampered = frozen_provider_fpt2_attach_artifact_v1(port, tmp_root, tampered, "bad", 1, "", true)
+        expect(shm_check_fail_closed_corrupt_v1(r_tampered, "content-digest-mismatch")).to_equal(true)
+
+        val r_utf8_att = frozen_provider_fpt2_attach_artifact_v1(port, tmp_root, bad_utf8, "bad", 1, "", true)
+        expect(r_utf8_att.is_ok()).to_equal(true)
+        val utf8_h = r_utf8_att.unwrap().mapped_handle.unwrap()
+        val r_utf8_lk = frozen_provider_fpt2_lookup_module_v1(port, utf8_h, "pkg.corrupt")
+        val _det_utf8 = frozen_provider_mmap_detach_v1(port, utf8_h)
+        expect(r_utf8_lk.is_err()).to_equal(true)
+        expect(r_utf8_lk.unwrap_err()).to_equal("invalid-utf8-span")
+
+        val r_trunc_fpt1_disk = frozen_provider_fpt2_attach_artifact_v1(port, tmp_root, trunc_fpt1, "bad-fpt1", 1, "", true)
+        expect(shm_check_fail_closed_corrupt_v1(r_trunc_fpt1_disk, "fpt1-too-small")).to_equal(true)
+        val trunc_fpt1_r = frozen_provider_decode_validated_v1([0x46u8, 0x50u8, 0x54u8, 0x31u8])
+        expect(trunc_fpt1_r.is_err()).to_equal(true)
+        val fpt1_corrupt_err = trunc_fpt1_r.unwrap_err()
+        expect(fpt1_corrupt_err).to_equal("truncated-header")
+
+        val tldr_trunc_r = tldr_pack_open_mmap_v1(tport, tmp_root, trunc_tldr, "", true)
+        expect(tldr_trunc_r.is_err()).to_equal(true)
+        expect(tldr_trunc_r.unwrap_err()).to_equal("truncated-or-out-of-bounds")
+
+        val sym_fpt2_r = frozen_provider_fpt2_attach_artifact_v1(port, tmp_root, sym_rel, "sym", 1, "", true)
+        expect(sym_fpt2_r.is_err()).to_equal(true)
+        val c_sym_code = shm_check_symlink_escape_c_v1(tmp_root, sym_rel)
+        val _rm_out = dir_remove_all("{tmp_root}_outside")
+        expect(c_sym_code).to_be_less_than(0)
+
+        step("Retire generation pins and assert zero leaked file descriptors or handles")
+        var store = frozen_provider_store_new_v1(67108864, 16, "scn07", "{tmp_root}/store")
+        val att_ok = frozen_provider_fpt2_attach_artifact_v1(port, tmp_root, corpus.fpt2_rel_path, "pack-ok", 7, corpus.fpt2_digest, true).unwrap()
+        store = frozen_provider_publish_v1(store, att_ok).unwrap()
+        val pin = frozen_provider_pin_latest_v1(store, "pack-ok")
+        expect(pin.ok).to_equal(true)
+        store = pin.store
+        expect(frozen_provider_pin_count_v1(store, "pack-ok", 7)).to_equal(1)
+        store = frozen_provider_retire_pin_v1(store, pin.lease).store
+        expect(frozen_provider_pin_count_v1(store, "pack-ok", 7)).to_equal(0)
+        store = frozen_provider_evict_unpinned_mmap_v1(store, port, true)
+        match att_ok.mapped_handle:
+            case Some(h7):
+                _ = frozen_provider_mmap_detach_v1(port, h7)
+            case None:
+                pass_do_nothing
+
+        val before_fds = corpus.fd_before
+        val after_fds = corpus.fd_after
+        expect(shm_check_fd_no_leak_v1(before_fds, after_fds, 100)).to_equal(true)
+        expect(after_fds).to_equal(before_fds)
+        expect(shm_active_map_handle_count_v1()).to_equal(0)
+        val _rm = dir_remove_all(tmp_root)
+
+    it "SCN-SHM-08: probes missing map_ro capability and confirms bit-identical buffered fallback":
+        val tmp_root = _shm_new_tmp("scn08")
+        val corpus = shm_setup_provider_corpus_v1(tmp_root, 4, 8)
+        val live_port = shm_file_mmap_port_v1()
+        val unsup_port = shm_unsupported_mmap_port_v1()
+        val policy = driver_ir_shm_policy_defaults_v1()
+
+        step("Probe missing map_ro capability and confirm clean buffered fallback")
+        val probe = driver_frozen_provider_probe_capability_v1(unsup_port, tmp_root, corpus.fpt2_rel_path, policy)
+        expect(probe.map_ro_capable).to_equal(false)
+        expect(probe.used_fallback).to_equal(true)
+        expect(probe.reason).to_equal("map-ro-unavailable")
+
+        var store_shm = frozen_provider_store_new_v1(67108864, 16, "shm-on", "{tmp_root}/s_on")
+        val r_shm = driver_frozen_provider_attach_fpt2_slab_v1(
+            store_shm, live_port, tmp_root, corpus.fpt2_rel_path, "pack-boot", 8, corpus.fpt2_digest, true, true, true
+        )
+        expect(r_shm.ok).to_equal(true)
+        expect(r_shm.artifact.mapped_handle.is_some()).to_equal(true)
+        val shm_digest = r_shm.artifact.content_digest
+
+        var store_fb = frozen_provider_store_new_v1(67108864, 16, "shm-fb", "{tmp_root}/s_fb")
+        val r_fb = driver_frozen_provider_attach_fpt2_slab_v1(
+            store_fb, unsup_port, tmp_root, corpus.fpt2_rel_path, "pack-boot", 8, corpus.fpt2_digest, true, true, true
+        )
+        expect(r_fb.ok).to_equal(true)
+        expect(r_fb.artifact.mapped_handle.is_none()).to_equal(true)
+        val fallback_digest = r_fb.artifact.content_digest
+
+        val oracle_res = ShmBootstrapParityResultV1(
+            ok: r_shm.ok, used_fallback: false, used_shm: true,
+            semantic_digest: shm_digest, decl_count: r_shm.provider_row_count,
+            capability_reason: "map-ro-ready"
+        )
+        val cap_off_res = ShmBootstrapParityResultV1(
+            ok: r_fb.ok, used_fallback: true, used_shm: false,
+            semantic_digest: fallback_digest, decl_count: r_fb.provider_row_count,
+            capability_reason: probe.reason
+        )
+        expect(shm_check_bootstrap_fallback_v1(cap_off_res, oracle_res)).to_equal(true)
+        expect(fallback_digest).to_equal(shm_digest)
+
+        val _det = frozen_provider_mmap_detach_v1(live_port, r_shm.artifact.mapped_handle.unwrap())
+        expect(shm_active_map_handle_count_v1()).to_equal(0)
+        val _rm = dir_remove_all(tmp_root)

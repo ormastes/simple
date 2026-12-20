@@ -1,0 +1,50 @@
+use std.spec.*
+use app.pkg.registry_install_observation.{registry_apply_work_empty, registry_apply_record_stage,
+    registry_apply_record_leaf_activation, registry_apply_record_graph_preparation,
+    registry_apply_record_graph_activation, registry_apply_record_active_replay,
+    registry_install_summary_with_work}
+
+describe "Registry apply boundary counters (PERF-01)":
+    it "records each completed stage and graph preparation without counting the final activation twice":
+        step("Record two successful archive stages and their actual member counts")
+        var work = registry_apply_work_empty()
+        work = registry_apply_record_stage(work, 3)
+        work = registry_apply_record_graph_preparation(work)
+        work = registry_apply_record_stage(work, 5)
+        work = registry_apply_record_graph_preparation(work)
+        work = registry_apply_record_graph_activation(work)
+        expect(work.archive_stages).to_equal(2)
+        expect(work.staged_members).to_equal(8)
+        expect(work.graph_preparations).to_equal(2)
+        expect(work.graph_activations).to_equal(1)
+        expect(work.leaf_activations).to_equal(0)
+        expect(work.active_replays).to_equal(0)
+
+    it "distinguishes a leaf activation from the no-op path":
+        step("Record a leaf stage and completed activation")
+        val cold = registry_apply_record_leaf_activation(registry_apply_record_stage(registry_apply_work_empty(), 4))
+        expect(cold.archive_stages).to_equal(1)
+        expect(cold.staged_members).to_equal(4)
+        expect(cold.leaf_activations).to_equal(1)
+        step("Record an already-active replay without staging or activation")
+        val warm = registry_apply_record_active_replay(registry_apply_work_empty())
+        expect(warm.archive_stages).to_equal(0)
+        expect(warm.staged_members).to_equal(0)
+        expect(warm.leaf_activations).to_equal(0)
+        expect(warm.graph_preparations).to_equal(0)
+        expect(warm.graph_activations).to_equal(0)
+        expect(warm.active_replays).to_equal(1)
+
+    it "includes work only when explicitly supplied, independently of timing data":
+        step("Preserve the legacy JSON shape with neither observation enabled")
+        val legacy = registry_install_summary_with_work("already_active", "abc", true, false, None, None)
+        expect(legacy).to_equal("{\"status\":\"already_active\",\"archive_sha256\":\"abc\"}")
+        step("Encode actual counters even when the independent clock observation is unavailable")
+        val warm = registry_apply_record_active_replay(registry_apply_work_empty())
+        val observed = registry_install_summary_with_work("already_active", "abc", true, true, None, Some(warm))
+        expect(observed).to_contain("\"stage_observation\":null")
+        expect(observed).to_contain("\"archive_stages\":0")
+        expect(observed).to_contain("\"active_replays\":1")
+        val sdn = registry_install_summary_with_work("already_active", "abc", false, false, None, Some(warm))
+        expect(sdn).to_contain("archive_stages: 0")
+        expect(sdn).to_contain("active_replays: 1")

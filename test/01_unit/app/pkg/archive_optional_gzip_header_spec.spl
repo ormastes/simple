@@ -1,0 +1,120 @@
+# AUTHORED_UNRUN: independent gzip wire fixture and actual structural archive path.
+"""
+Bounded optional gzip metadata for explicit interoperability
+
+## Overview
+
+Canonical package streams remain strict. An explicitly selected bounded
+interoperability reader accepts optional metadata, never destination paths.
+
+## Examples
+
+Run this acceptance spec with an admitted FullCLI and
+`--mode=interpreter --assert-ran`. The result is structural, not registry admission.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/package_stream_integrity_v1.md
+**Research:** N/A
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.compression.gzip.package_stream_v1.{GzipPackageStreamV1, GzipStreamStepV1, GzipStreamErrorV1}
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep, PackageArchiveStreamError}
+use std.common.archive.ustar.{UstarFile, ustar_write}
+use std.common.archive.ustar_stream.{UstarStreamEvent}
+use std.common.compress.gzip.{gzip_compress}
+
+# Independent zlib CRC-32 footer and FHCRC, verified with Python gzip.decompress.
+fn _optional_header_wire() -> [u8]:
+    [31u8,139u8,8u8,31u8,0u8,0u8,0u8,0u8,0u8,3u8,5u8,0u8,65u8,66u8,1u8,0u8,255u8,120u8,0u8,121u8,0u8,122u8,76u8,75u8,76u8,74u8,6u8,0u8,194u8,65u8,36u8,53u8,3u8,0u8,0u8,0u8]
+
+fn _decode_optional(wire: [u8], limit: i64) -> Result<[u8], GzipStreamErrorV1>:
+    var decoder = GzipPackageStreamV1.create_with_optional_headers(3, limit)?
+    var output: [u8] = []
+    var position = 0
+    var ended = false
+    while true:
+        match decoder.pull(1)?:
+            case GzipStreamStepV1.NeedInput:
+                if position < wire.len():
+                    decoder.feed([wire[position]])?
+                    position = position + 1
+                elif not ended:
+                    decoder.finish_input()?
+                    ended = true
+                else: panic("Decoder requested input after EOF")
+            case GzipStreamStepV1.Output(bytes):
+                for byte in bytes: output.push(byte)
+            case GzipStreamStepV1.Finished(receipt):
+                expect(ended).to_be(true)
+                expect(receipt.compressed_bytes).to_equal(wire.len())
+                expect(receipt.expanded_bytes).to_equal(3)
+                return Ok(output)
+
+fn _gzip_named_tar() -> [u8]:
+    val tar = ustar_write([UstarFile(path: "lib/payload", mode: 420, data: [0u8,255u8])], 4096).unwrap()
+    val canonical = gzip_compress(tar)
+    var wire: [u8] = []
+    for index in 0..10: wire.push(canonical[index])
+    wire[3] = 8u8
+    for byte in [46u8,46u8,47u8,120u8,0u8]: wire.push(byte)
+    for index in 10..canonical.len(): wire.push(canonical[index])
+    wire
+
+describe "Explicit bounded gzip header interoperability":
+    it "admits every optional header field at the exact cap while keeping canonical defaults strict":
+        step("Read an independent gzip member with all optional fields, one input byte at a time")
+        expect(_decode_optional(_optional_header_wire(), 23).unwrap()).to_equal([97u8,98u8,99u8])
+        step("Use the unchanged canonical decoder instead of selecting interoperability")
+        var strict = GzipPackageStreamV1.create(3).unwrap()
+        strict.feed(_optional_header_wire()).unwrap()
+        expect(strict.pull(1).unwrap_err()).to_equal(GzipStreamErrorV1.UnsupportedProfile)
+
+    it "enforces the header budget and refuses malformed or incomplete metadata":
+        step("Set the header budget one byte below the independent member header")
+        expect(_decode_optional(_optional_header_wire(), 22).unwrap_err()).to_equal(GzipStreamErrorV1.HeaderLimit)
+        step("Corrupt the independent header checksum without changing the payload or footer")
+        var wrong_crc = _optional_header_wire()
+        wrong_crc[21] = 0u8
+        expect(_decode_optional(wrong_crc, 23).unwrap_err()).to_equal(GzipStreamErrorV1.MalformedHeader)
+        step("End input inside an optional extra field")
+        val incomplete = [31u8,139u8,8u8,4u8,0u8,0u8,0u8,0u8,0u8,3u8,5u8,0u8,65u8]
+        expect(_decode_optional(incomplete, 23).unwrap_err()).to_equal(GzipStreamErrorV1.Truncated)
+        step("Refuse an unterminated optional filename at the exact header budget")
+        val name = [31u8,139u8,8u8,8u8,0u8,0u8,0u8,0u8,0u8,3u8,65u8,66u8,67u8]
+        expect(_decode_optional(name, 13).unwrap_err()).to_equal(GzipStreamErrorV1.HeaderLimit)
+
+    it "uses only USTAR member names and retains exact archive bytes and EOF receipt":
+        val limits = PackageArchiveLimits(compressed_bytes: 8192, expanded_bytes: 4096, files: 1)
+        val wire = _gzip_named_tar()
+        step("Select a bounded structural compatibility reader for gzip with a path-like original filename")
+        var archive = PackageArchiveStream.create_with_optional_headers(limits, 1024, 15).unwrap()
+        archive.feed(wire).unwrap()
+        archive.finish_input().unwrap()
+        var paths: [text] = []
+        var payload: [u8] = []
+        var finished = false
+        var ends = 0
+        step("Inspect actual USTAR member events; the gzip filename must not become a destination")
+        while not finished:
+            match archive.pull().unwrap():
+                case PackageArchiveStreamStep.NeedInput: panic("Reader requested more input after EOF")
+                case PackageArchiveStreamStep.Events(events):
+                    for event in events:
+                        match event:
+                            case UstarStreamEvent.Start(header): paths.push(header.path)
+                            case UstarStreamEvent.Data(bytes):
+                                for byte in bytes: payload.push(byte)
+                            case UstarStreamEvent.End: ends = ends + 1
+                case PackageArchiveStreamStep.Finished(receipt):
+                    expect(receipt.compressed_bytes).to_equal(wire.len())
+                    expect(receipt.files).to_equal(1)
+                    finished = true
+        expect(paths).to_equal(["lib/payload"])
+        expect(payload).to_equal([0u8,255u8])
+        expect(ends).to_equal(1)
+        step("Verify the canonical structural reader still refuses the same compatibility-profile bytes")
+        var strict = PackageArchiveStream.create(limits, 1024).unwrap()
+        strict.feed(wire).unwrap()
+        expect(strict.pull().unwrap_err()).to_equal(PackageArchiveStreamError.Gzip(GzipStreamErrorV1.UnsupportedProfile))

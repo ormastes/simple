@@ -1,0 +1,57 @@
+#!/bin/sh
+# Phase 6 (optional, advisory): cranelift backend check against the phase-4
+# release compiler, via scripts/check/check-cranelift-aot-aggregates.shs.
+# Exit 0 = PASS; exit 75 = SKIP with the reason as the LAST stdout line
+# (bootstrap.shs reports it as PHASE_RESULT|status=SKIP); other = FAIL.
+# Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
+. "$repo_root/scripts/lib/host.shs"
+. "$script_dir/lib/phase-host.shs"
+
+arg_error() { echo "error: $*" >&2; exit 2; }
+skip() { echo "SKIP: $*"; exit 75; }
+
+output='' build_root='' p4_bin='' dry_run=0 path_check=0 simulate_host='' win_config=${SIMPLE_WIN_CONFIG:-mingw}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --help|-h) echo "Usage: sh scripts/bootstrap/phase6.shs [--p4-bin=<file>] [--output=<dir>] [--build-root=<dir>] [--dry-run|--path-check]"; exit 0 ;;
+    --output=*) output=${1#*=} ;;
+    --build-root=*) build_root=${1#*=} ;;
+    --p4-bin=*) p4_bin=${1#*=} ;;
+    --dry-run) dry_run=1 ;;
+    --path-check) path_check=1 ;;
+    --simulate-host=*) simulate_host=${1#*=} ;;
+    --msvc|/msvc) win_config=msvc ;;
+    --mingw|/mingw) win_config=mingw ;;
+    --win-config=*) win_config=${1#*=} ;;
+    --backend=*|--jobs=*|--threads=*|--verbose|--keep-going|--fail-fast|--keep-artifacts|\
+    --clean|--fresh-cache|--no-cache|--clean-rebuild|--progress|--progress=*|\
+    --progress-interval=*|--progress-log=*|--strategy=*|--max-rss-kib=*|--rss-cap-mode=*|\
+    --jobs-memory-policy=*|--timeout-seconds=*|--arch=*|--target=*) ;;
+    *) arg_error "unknown argument for phase6: '$1'" ;;
+  esac
+  shift
+done
+
+phase_host_resolve "$simulate_host" "$win_config"
+if [ "$path_check" -eq 1 ]; then
+  phase_host_action phase6.shs p6 cranelift-aot-aggregates file one-binary 0 1
+  phase_host_summary phase6.shs 1
+  exit 0
+fi
+[ -n "$build_root" ] || build_root="${output:-$repo_root/build}/phased-selfhost"
+[ -n "$p4_bin" ] || p4_bin="$build_root/p4-from-p3b/bin/simple$ph_exe"
+check="$repo_root/scripts/check/check-cranelift-aot-aggregates.shs"
+
+if [ "$dry_run" -eq 1 ]; then
+  printf 'PHASE6_CMD|SIMPLE_BIN=%s sh %s\n' "$p4_bin" "$check"
+  exit 0
+fi
+
+case "$ph_arch" in x86_64|aarch64) ;; *) skip "cranelift host arch unsupported ($ph_arch)" ;; esac
+[ -f "$check" ] || skip "cranelift check script missing"
+[ -x "$p4_bin" ] || skip "phase-4 release compiler not built ($p4_bin)"
+(cd "$repo_root" && SIMPLE_BIN="$p4_bin" sh "$check")

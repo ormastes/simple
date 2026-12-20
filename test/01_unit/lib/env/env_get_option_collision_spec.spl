@@ -1,0 +1,61 @@
+# Regression: the `env_get` name collision class fixed for compiler.common.config
+# in PR #15370. std.env.variables.env_get returns `text` ("" when unset); three
+# more modules defined their own `fn env_get(key) -> text?`. Co-compiled
+# definitions with the same bare name and a different signature can resolve by
+# module load order on the interpreter lane, so a caller written against the
+# `text` form silently received Option::None (and vice versa).
+#
+# Behavioural half: with every former colliding module loaded, a caller that
+# imports the std form gets "" for an unset variable, and the gc-tier
+# `std.gc_async_mut.env.variables.env_get` (used by oauth2's `secret == ""`
+# guard) also returns "" instead of None.
+# Source half: none of the three modules defines a bare `env_get` returning
+# `text?` any more (the Option form stays, under a module-unique private name).
+use std.spec.*
+use std.nogc_sync_mut.src.config.*
+use compiler.tools.header_gen.shared_lib_flags.*
+use std.env.variables.{env_get}
+use std.gc_async_mut.env.variables (env_get as gc_env_get)
+
+extern fn rt_file_read_text(path: text) -> text?
+
+val UNSET_KEY = "SIMPLE_ENV_GET_COLLISION_SPEC_UNSET_9F3A"
+
+val FORMER_COLLIDERS = [
+    "src/lib/gc_async_mut/env/variables.spl",
+    "src/lib/nogc_sync_mut/src/config.spl",
+    "src/compiler/90.tools/header_gen/shared_lib_flags.spl"
+]
+
+fn _read(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+# Lines that define a bare `env_get` (any visibility) returning `text?`.
+fn option_env_get_defs(src: text) -> i64:
+    var n = 0
+    for line in src.split("\n"):
+        val t = line.trim()
+        val is_def = t.starts_with("fn env_get(") or t.starts_with("pub fn env_get(")
+        if is_def and t.contains("-> text?"):
+            n = n + 1
+    n
+
+fn takes_text(raw: text) -> text:
+    raw.to_lower()
+
+describe "env_get collision class (follow-up to #15370)":
+    it "std.env env_get returns text \"\" for an unset variable with former colliders loaded":
+        val v = env_get(UNSET_KEY)
+        expect(v == "").to_equal(true)
+        expect(takes_text(v)).to_equal("")
+
+    it "gc-tier env_get keeps the std text form (oauth2 guards with == \"\")":
+        val v = gc_env_get(UNSET_KEY)
+        expect(v == "").to_equal(true)
+        expect(takes_text(v)).to_equal("")
+
+    it "no former collider defines a bare env_get returning text?":
+        for path in FORMER_COLLIDERS:
+            val src = _read(path)
+            expect(src.len() > 0).to_equal(true)
+            expect(option_env_get_defs(src)).to_equal(0)

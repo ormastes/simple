@@ -1,0 +1,960 @@
+# Editor Diagnostics
+#
+# Diagnostic collection and display for the problems panel.
+
+use std.editor.services.lsp_transport.*
+use std.nogc_sync_mut.test_runner.test_runner_files.{strip_ansi}
+
+struct EditorDiagnostic:
+    path: text
+    line: i64
+    col: i64
+    end_line: i64
+    end_col: i64
+    severity: text
+    message: text
+    source: text
+
+struct EditorCodeAction:
+    title: text
+    kind: text
+    edit_json: text
+    command: text
+
+struct DiagnosticPublishVersion:
+    path: text
+    version: i64
+
+# Last text a path's build-problem markers were mapped onto (see note_edit).
+struct DiagnosticEditText:
+    path: text
+    content: text
+
+class DiagnosticStore:
+    diagnostics: [EditorDiagnostic]
+    publish_versions: [DiagnosticPublishVersion]
+    edit_texts: [DiagnosticEditText]
+
+impl DiagnosticStore:
+
+    static fn new() -> DiagnosticStore:
+        DiagnosticStore(diagnostics: [], publish_versions: [], edit_texts: [])
+
+    # Record the text the path's build problems refer to (what the build
+    # compiled); later note_edit calls shift the markers from it.
+    me track_build_text(path: text, content: text):
+        me.edit_texts = _diag_edit_texts_with(me.edit_texts, path, content)
+
+    # The ONE edit notification, called from the editor's edit hook after
+    # every buffer change with the buffer's full new text. Live (LSP/lint)
+    # diagnostics are dropped (republished after the change); build problems
+    # are shifted from the last known text to `content` (line/col, columns in
+    # code points). A build problem whose whole line was deleted is DROPPED —
+    # its text is gone, so a jump would land on unrelated code. One whose
+    # characters were replaced but whose line survives moves to the start of
+    # the edit. Without a tracked text (no build loaded) nothing is shifted.
+    me note_edit(path: text, content: text):
+        me.clear_live_diagnostics(path)
+        var old = ""
+        var known = false
+        for t in me.edit_texts:
+            if t.path == path:
+                old = t.content
+                known = true
+        if not known or old == content:
+            return
+        var has_markers = false
+        for d in me.diagnostics:
+            if d.path == path and d.source == "build":
+                has_markers = true
+        if not has_markers:
+            # Nothing left to shift: stop holding the path's text.
+            var rest: [DiagnosticEditText] = []
+            for t in me.edit_texts:
+                if t.path != path:
+                    rest.push(t)
+            me.edit_texts = rest
+            return
+        val diff = _diag_line_diff(old.split("\n"), content.split("\n"))
+        var next: [EditorDiagnostic] = []
+        for d in me.diagnostics:
+            if d.path == path and d.source == "build":
+                val start = _diag_shift_position(diff, d.line, d.col)
+                if start.kept:
+                    var moved = d
+                    moved.line = start.line
+                    moved.col = start.col
+                    val end = _diag_shift_position(diff, d.end_line, d.end_col)
+                    if end.kept and (end.line > start.line or (end.line == start.line and end.col >= start.col)):
+                        moved.end_line = end.line
+                        moved.end_col = end.col
+                    else:
+                        moved.end_line = start.line
+                        moved.end_col = start.col
+                    next.push(moved)
+            else:
+                next.push(d)
+        me.diagnostics = next
+        me.edit_texts = _diag_edit_texts_with(me.edit_texts, path, content)
+
+    # Replace the path's live (LSP / lint) diagnostics; build problems and
+    # editor-owned sources stay (see _diag_replace_where).
+    me set_diagnostics(path: text, diags: [EditorDiagnostic]):
+        me.diagnostics = _diag_replace_where(me.diagnostics, path, "", diags)
+
+    # Replace only the path's diagnostics of one editor-owned `source`
+    # (e.g. "markdown-properties", "build"); every other source is kept.
+    me set_source_diagnostics(path: text, source: text, diags: [EditorDiagnostic]):
+        me.diagnostics = _diag_replace_where(me.diagnostics, path, source, diags)
+
+    # Full clear of the path, build problems included.
+    me clear_diagnostics(path: text):
+        var new_list: [EditorDiagnostic] = []
+        for d in me.diagnostics:
+            if d.path != path:
+                new_list.push(d)
+        me.diagnostics = new_list
+
+    # Edit-time clear — the ONE helper every edit path calls: drops the path's
+    # live (LSP/lint) diagnostics, which are republished after the change, but
+    # keeps build problems until the next build.
+    me clear_live_diagnostics(path: text):
+        me.diagnostics = _diag_replace_where(me.diagnostics, path, "", [])
+
+    fn diagnostics_for(path: text) -> [EditorDiagnostic]:
+        var result: [EditorDiagnostic] = []
+        for d in me.diagnostics:
+            if d.path == path:
+                result.push(d)
+        result
+
+    fn error_count() -> i64:
+        var count = 0
+        for d in me.diagnostics:
+            if d.severity == "error":
+                count = count + 1
+        count
+
+    fn warning_count() -> i64:
+        var count = 0
+        for d in me.diagnostics:
+            if d.severity == "warning":
+                count = count + 1
+        count
+
+    fn total_count() -> i64:
+        me.diagnostics.len()
+
+    fn all_paths() -> [text]:
+        var paths: [text] = []
+        for d in me.diagnostics:
+            var found = false
+            for p in paths:
+                if p == d.path:
+                    found = true
+                    break
+            if not found:
+                paths.push(d.path)
+        paths
+
+    me replace_from_publish(params_json: text) -> text:
+        val path = diagnostics_publish_path(params_json)
+        val version = diagnostics_publish_version(params_json)
+        if not _diag_publish_should_apply(me, path, version):
+            return path
+        val diags = _diag_parse_diagnostics(params_json, path)
+        me.diagnostics = _diag_replace_where(me.diagnostics, path, "", diags)
+        me.publish_versions = _diag_publish_versions_with(me.publish_versions, path, version)
+        path
+
+# The one replace rule of the store. `source == ""` replaces the path's live
+# diagnostics (every source except "build": LSP publishes, lint, editor
+# checks); a named source replaces exactly that source. Build problems are
+# only ever replaced by a named "build" update (ctrl_load_build_output).
+fn _diag_replace_where(current: [EditorDiagnostic], path: text, source: text, diags: [EditorDiagnostic]) -> [EditorDiagnostic]:
+    var new_list: [EditorDiagnostic] = []
+    for d in current:
+        var drop = false
+        if d.path == path:
+            if source == "":
+                drop = d.source != "build"
+            else:
+                drop = d.source == source
+        if not drop:
+            new_list.push(d)
+    for d in diags:
+        new_list.push(d)
+    new_list
+
+fn _diag_edit_texts_with(texts: [DiagnosticEditText], path: text, content: text) -> [DiagnosticEditText]:
+    var next: [DiagnosticEditText] = []
+    for t in texts:
+        if t.path != path:
+            next.push(t)
+    next.push(DiagnosticEditText(path: path, content: content))
+    next
+
+# Line alignment between two texts: old_to_new[i] is the new line index of
+# old line i when the line survived unchanged, else -1. Unchanged prefix and
+# suffix lines are matched directly; the lines between are aligned by a
+# line-level LCS, so an edit touching several far-apart places (one
+# notification covering line 1 and line 100) leaves untouched lines between
+# them on their own text.
+struct DiagLineDiff:
+    old_lines: [text]
+    new_lines: [text]
+    old_to_new: [i64]
+
+struct DiagShiftedPos:
+    kept: bool
+    line: i64
+    col: i64
+
+# Above this many LCS cells (region old lines x new lines) the middle is
+# aligned greedily in order instead (first identical line at or after the
+# previous match) — bounded cost for huge rewrites, still never maps a line
+# onto different text.
+val DIAG_LCS_MAX_CELLS = 250000
+
+fn _diag_line_diff(old_lines: [text], new_lines: [text]) -> DiagLineDiff:
+    val n_old = old_lines.len()
+    val n_new = new_lines.len()
+    var map: [i64] = []
+    var i = 0
+    while i < n_old:
+        map.push(-1)
+        i = i + 1
+    var p = 0
+    while p < n_old and p < n_new and old_lines[p] == new_lines[p]:
+        map[p] = p
+        p = p + 1
+    var s = 0
+    while s < n_old - p and s < n_new - p and old_lines[n_old - 1 - s] == new_lines[n_new - 1 - s]:
+        map[n_old - 1 - s] = n_new - 1 - s
+        s = s + 1
+    val n = n_old - p - s
+    val m = n_new - p - s
+    if n > 0 and m > 0:
+        if n * m <= DIAG_LCS_MAX_CELLS:
+            map = _diag_lcs_align(old_lines, new_lines, p, n, m, map)
+        else:
+            var j = 0
+            var k = 0
+            while k < n:
+                var t = j
+                while t < m and old_lines[p + k] != new_lines[p + t]:
+                    t = t + 1
+                if t < m:
+                    map[p + k] = p + t
+                    j = t + 1
+                k = k + 1
+    DiagLineDiff(old_lines: old_lines, new_lines: new_lines, old_to_new: map)
+
+# LCS over old[p, p+n) x new[p, p+m); table[a*(m+1)+b] = LCS of the suffixes.
+fn _diag_lcs_align(old_lines: [text], new_lines: [text], p: i64, n: i64, m: i64, base: [i64]) -> [i64]:
+    var map = base
+    val w = m + 1
+    var table: [i64] = []
+    var c = 0
+    while c < (n + 1) * w:
+        table.push(0)
+        c = c + 1
+    var a = n - 1
+    while a >= 0:
+        var b = m - 1
+        while b >= 0:
+            if old_lines[p + a] == new_lines[p + b]:
+                table[a * w + b] = table[(a + 1) * w + b + 1] + 1
+            else:
+                val down = table[(a + 1) * w + b]
+                val right = table[a * w + b + 1]
+                table[a * w + b] = if down >= right then down else right
+            b = b - 1
+        a = a - 1
+    var x = 0
+    var y = 0
+    while x < n and y < m:
+        if old_lines[p + x] == new_lines[p + y]:
+            map[p + x] = p + y
+            x = x + 1
+            y = y + 1
+        elif table[(x + 1) * w + y] >= table[x * w + y + 1]:
+            x = x + 1
+        else:
+            y = y + 1
+    map
+
+fn _diag_region_chars(lines: [text], from: i64, to: i64) -> [char]:
+    var out: [char] = []
+    var k = from
+    while k < to:
+        if k > from:
+            out.push('\n')
+        for c in lines[k].chars():
+            out.push(c)
+        k = k + 1
+    out
+
+# Map a 0-based (line, col) of the old text onto the new text. A line that
+# survived unchanged keeps its column on its new line. A changed line is
+# mapped inside its hunk (the unmatched old/new lines between the nearest
+# surviving lines): code points before/after the edit are matched, so a
+# same-line insert before the column moves the column and a line split moves
+# the marker to the new line.
+fn _diag_shift_position(diff: DiagLineDiff, line: i64, col: i64) -> DiagShiftedPos:
+    val n_old = diff.old_lines.len()
+    val n_new = diff.new_lines.len()
+    if line >= n_old:
+        return DiagShiftedPos(kept: true, line: line + n_new - n_old, col: col)
+    if diff.old_to_new[line] >= 0:
+        return DiagShiftedPos(kept: true, line: diff.old_to_new[line], col: col)
+    var old_from = line
+    while old_from > 0 and diff.old_to_new[old_from - 1] < 0:
+        old_from = old_from - 1
+    val new_from = if old_from > 0 then diff.old_to_new[old_from - 1] + 1 else 0
+    var old_to = line + 1
+    while old_to < n_old and diff.old_to_new[old_to] < 0:
+        old_to = old_to + 1
+    val new_to = if old_to < n_old then diff.old_to_new[old_to] else n_new
+    # Every old line of the hunk was removed.
+    if new_to <= new_from:
+        return DiagShiftedPos(kept: false, line: line, col: col)
+    val oc = _diag_region_chars(diff.old_lines, old_from, old_to)
+    val nc = _diag_region_chars(diff.new_lines, new_from, new_to)
+    var p = 0
+    while p < oc.len() and p < nc.len() and oc[p] == nc[p]:
+        p = p + 1
+    var s = 0
+    while s < oc.len() - p and s < nc.len() - p and oc[oc.len() - 1 - s] == nc[nc.len() - 1 - s]:
+        s = s + 1
+    var line_start = 0
+    var k = old_from
+    while k < line:
+        line_start = line_start + diff.old_lines[k].len() + 1
+        k = k + 1
+    val line_end = line_start + diff.old_lines[line].len()
+    val o = line_start + col
+    var no = o
+    if o < p:
+        no = o
+    elif o >= oc.len() - s:
+        no = o + nc.len() - oc.len()
+    else:
+        # The marker's characters were replaced. Its whole line removed
+        # (and the hunk lost lines) -> drop; otherwise the start of the edit.
+        if p <= line_start and oc.len() - s >= line_end and new_to - new_from < old_to - old_from:
+            return DiagShiftedPos(kept: false, line: line, col: col)
+        no = p
+    var r = new_from
+    var rem = no
+    while r < new_to - 1 and rem > diff.new_lines[r].len():
+        rem = rem - diff.new_lines[r].len() - 1
+        r = r + 1
+    DiagShiftedPos(kept: true, line: r, col: rem)
+
+
+fn diagnostic_severity_icon(severity: text) -> text:
+    if severity == "error":
+        return "E"
+    if severity == "warning":
+        return "W"
+    if severity == "info":
+        return "I"
+    "H"
+
+pub fn diagnostics_gutter_icon(diagnostics: [EditorDiagnostic], path: text, row: i64) -> text:
+    var best = " "
+    for diagnostic in diagnostics:
+        if diagnostic.path == path and diagnostic.line == row:
+            val icon = diagnostic_severity_icon(diagnostic.severity)
+            if icon == "E":
+                return icon
+            if best == " " or icon == "W":
+                best = icon
+    best
+
+fn diagnostics_handle_publish(store: DiagnosticStore, params_json: text):
+    store.replace_from_publish(params_json)
+
+fn diagnostics_handle_publish_path(store: DiagnosticStore, params_json: text) -> text:
+    store.replace_from_publish(params_json)
+
+fn diagnostics_store_with_publish(store: DiagnosticStore, params_json: text) -> DiagnosticStore:
+    val path = diagnostics_publish_path(params_json)
+    val version = diagnostics_publish_version(params_json)
+    if not _diag_publish_should_apply(store, path, version):
+        return store
+    val diags = _diag_parse_diagnostics(params_json, path)
+    val new_list = _diag_replace_where(store.diagnostics, path, "", diags)
+    DiagnosticStore(diagnostics: new_list, publish_versions: _diag_publish_versions_with(store.publish_versions, path, version), edit_texts: store.edit_texts)
+
+fn diagnostics_publish_path(params_json: text) -> text:
+    val uri = _diag_extract_uri(params_json)
+    lsp_uri_to_path(uri)
+
+fn diagnostics_publish_version(params_json: text) -> i64:
+    _diag_extract_optional_int(params_json, "\"version\"", -1)
+
+fn diagnostics_handle_code_actions(store: DiagnosticStore, path: text, result_json: text) -> [EditorCodeAction]:
+    code_actions_handle_response(result_json)
+
+fn code_actions_handle_response(result_json: text) -> [EditorCodeAction]:
+    var actions: [EditorCodeAction] = []
+    val arr_start = _diag_find_array_start(result_json)
+    if arr_start < 0:
+        return actions
+    val entries = _diag_split_array_entries(result_json, arr_start)
+    for entry in entries:
+        actions.push(EditorCodeAction(
+            title: _diag_extract_string(entry, "\"title\""),
+            kind: _diag_extract_string(entry, "\"kind\""),
+            edit_json: _diag_extract_value_for_field(entry, "\"edit\""),
+            command: _diag_extract_value_for_field(entry, "\"command\"")
+        ))
+    actions
+
+# True when `marker` occurs at code-point offset `i` of `json`. Every JSON
+# scanner below counts in code points (`len()`, `json[a:b]`); `slice()` is a
+# BYTE slice and must not be mixed in (a non-ASCII path before "diagnostics"
+# used to shift the two units apart and drop the whole publish).
+fn _diag_at(json: text, i: i64, marker: text) -> bool:
+    json[i:i + marker.len()] == marker
+
+fn _diag_extract_uri(json: text) -> text:
+    val marker = "\"uri\":"
+    var i = 0
+    while i < json.len():
+        if _diag_at(json, i, marker):
+            var j = i + marker.len()
+            while j < json.len() and json[j:j + 1] == " ":
+                j = j + 1
+            if j < json.len() and json[j:j + 1] == "\"":
+                # Whole-SPAN extraction (single-byte appends corrupt
+                # multi-byte values under the interpreter — U+FFFD per
+                # byte; see the run_start comment in completion.spl).
+                j = j + 1
+                val run_start = j
+                while j < json.len() and json[j:j + 1] != "\"":
+                    j = j + 1
+                return json[run_start:j]
+        i = i + 1
+    ""
+
+fn _diag_parse_diagnostics(json: text, path: text) -> [EditorDiagnostic]:
+    var diags: [EditorDiagnostic] = []
+    val diags_start = _diag_find_diagnostics_array(json)
+    if diags_start < 0:
+        return diags
+    var entries = _diag_split_array_entries(json, diags_start)
+    for entry in entries:
+        val diag = _diag_parse_single(entry, path)
+        diags.push(diag)
+    diags
+
+fn _diag_find_diagnostics_array(json: text) -> i64:
+    val marker = "\"diagnostics\":"
+    var i = 0
+    while i < json.len():
+        if _diag_at(json, i, marker):
+            var j = i + marker.len()
+            while j < json.len() and json[j:j + 1] == " ":
+                j = j + 1
+            if j < json.len() and json[j:j + 1] == "[":
+                return j
+        i = i + 1
+    -1
+
+fn _diag_find_array_start(json: text) -> i64:
+    var i = 0
+    while i < json.len():
+        if json[i:i + 1] == "[":
+            return i
+        i = i + 1
+    -1
+
+fn _diag_split_array_entries(json: text, arr_start: i64) -> [text]:
+    var entries: [text] = []
+    val arr_end = _diag_find_array_end(json, arr_start)
+    if arr_end <= arr_start:
+        return entries
+    var i = arr_start + 1
+    var in_str = false
+    while i < arr_end:
+        val ch = json[i:i + 1]
+        if in_str:
+            if ch == "\\":
+                i = i + 1
+            elif ch == "\"":
+                in_str = false
+        else:
+            if ch == "\"":
+                in_str = true
+            elif ch == "{":
+                val entry_end = _diag_extract_balanced_end(json, i, "{")
+                if entry_end > i:
+                    entries.push(json[i:entry_end + 1])
+                    i = entry_end
+        i = i + 1
+    entries
+
+fn _diag_find_array_end(json: text, arr_start: i64) -> i64:
+    _diag_extract_balanced_end(json, arr_start, "[")
+
+fn _diag_extract_balanced_end(json: text, start: i64, open_ch: text) -> i64:
+    val close_ch = if open_ch == "{" then "}" else "]"
+    var depth = 0
+    var i = start
+    var in_str = false
+    while i < json.len():
+        val ch = json[i:i + 1]
+        if in_str:
+            if ch == "\\":
+                i = i + 1
+            elif ch == "\"":
+                in_str = false
+        else:
+            if ch == "\"":
+                in_str = true
+            elif ch == open_ch:
+                depth = depth + 1
+            elif ch == close_ch:
+                depth = depth - 1
+                if depth == 0:
+                    return i
+        i = i + 1
+    -1
+
+fn _diag_parse_single(entry: text, path: text) -> EditorDiagnostic:
+    val line = _diag_extract_int(entry, "\"line\"")
+    val col = _diag_extract_int(entry, "\"character\"")
+    val sev_num = _diag_extract_int(entry, "\"severity\"")
+    val severity = _diag_severity_from_lsp(sev_num)
+    val message = _diag_extract_string(entry, "\"message\"")
+    val source = _diag_extract_string(entry, "\"source\"")
+    EditorDiagnostic(
+        path: path,
+        line: line,
+        col: col,
+        end_line: line,
+        end_col: col,
+        severity: severity,
+        message: message,
+        source: source
+    )
+
+fn _diag_severity_from_lsp(code: i64) -> text:
+    if code == 1:
+        return "error"
+    if code == 2:
+        return "warning"
+    if code == 3:
+        return "info"
+    "hint"
+
+fn _diag_extract_int(json: text, field: text) -> i64:
+    _diag_extract_optional_int(json, field, 0)
+
+fn _diag_extract_optional_int(json: text, field: text, missing: i64) -> i64:
+    var i = 0
+    while i < json.len():
+        if _diag_at(json, i, field):
+            var j = i + field.len()
+            while j < json.len() and (json[j:j + 1] == " " or json[j:j + 1] == ":"):
+                j = j + 1
+            var num = ""
+            while j < json.len():
+                val ch = json[j:j + 1]
+                if ch == "0" or ch == "1" or ch == "2" or ch == "3" or ch == "4" or ch == "5" or ch == "6" or ch == "7" or ch == "8" or ch == "9":
+                    num = num + ch
+                else:
+                    break
+                j = j + 1
+            return num.to_int() ?? missing
+        i = i + 1
+    missing
+
+fn _diag_publish_should_apply(store: DiagnosticStore, path: text, version: i64) -> bool:
+    if version < 0:
+        return true
+    for known in store.publish_versions:
+        if known.path == path:
+            return version >= known.version
+    true
+
+fn _diag_publish_versions_with(versions: [DiagnosticPublishVersion], path: text, version: i64) -> [DiagnosticPublishVersion]:
+    if version < 0:
+        return versions
+    var next: [DiagnosticPublishVersion] = []
+    var replaced = false
+    for known in versions:
+        if known.path == path:
+            next.push(DiagnosticPublishVersion(path: path, version: version))
+            replaced = true
+        else:
+            next.push(known)
+    if not replaced:
+        next.push(DiagnosticPublishVersion(path: path, version: version))
+    next
+
+fn _diag_extract_string(json: text, field: text) -> text:
+    var i = 0
+    while i < json.len():
+        if _diag_at(json, i, field):
+            var j = i + field.len()
+            while j < json.len() and (json[j:j + 1] == " " or json[j:j + 1] == ":"):
+                j = j + 1
+            if j < json.len() and json[j:j + 1] == "\"":
+                var result = ""
+                j = j + 1
+                # Span-append between escapes (see completion.spl run_start
+                # comment: per-byte appends corrupt multi-byte values under
+                # the interpreter).
+                var run_start = j
+                while j < json.len() and json[j:j + 1] != "\"":
+                    if json[j:j + 1] == "\\":
+                        result = result + json[run_start:j]
+                        j = j + 1
+                        if j < json.len():
+                            result = result + json[j:j + 1]
+                        j = j + 1
+                        run_start = j
+                    else:
+                        j = j + 1
+                result = result + json[run_start:j]
+                return result
+        i = i + 1
+    ""
+
+fn _diag_extract_value_for_field(json: text, field: text) -> text:
+    var i = 0
+    while i < json.len():
+        if _diag_at(json, i, field):
+            var j = i + field.len()
+            while j < json.len() and (json[j:j + 1] == " " or json[j:j + 1] == ":"):
+                j = j + 1
+            if j >= json.len():
+                return ""
+            val ch = json[j:j + 1]
+            if ch == "{" or ch == "[":
+                return _diag_extract_balanced(json, j, ch)
+            if ch == "\"":
+                return "\"" + _diag_extract_string(json, field) + "\""
+            # Whole-SPAN scalar extraction (same interpreter per-byte
+            # U+FFFD hazard as the string cases above).
+            val run_start = j
+            while j < json.len():
+                val c = json[j:j + 1]
+                if c == "," or c == "}":
+                    return json[run_start:j].trim()
+                j = j + 1
+            return json[run_start:j].trim()
+        i = i + 1
+    ""
+
+fn _diag_extract_balanced(json: text, start: i64, open_ch: text) -> text:
+    val close_ch = if open_ch == "{" then "}" else "]"
+    var depth = 0
+    var i = start
+    var in_str = false
+    while i < json.len():
+        val ch = json[i:i + 1]
+        if in_str:
+            if ch == "\\":
+                i = i + 1
+            elif ch == "\"":
+                in_str = false
+        else:
+            if ch == "\"":
+                in_str = true
+            elif ch == open_ch:
+                depth = depth + 1
+            elif ch == close_ch:
+                depth = depth - 1
+                if depth == 0:
+                    return json[start:i + 1]
+        i = i + 1
+    json[start:json.len()]
+
+# ---------------------------------------------------------------------------
+# Build / test output -> Problems (WP-09)
+#
+# Formats the compiler really emits (measured 2026-12-09 on the Rust seed;
+# F1 is also src/compiler/35.semantics/error_formatter.spl `error_header`):
+#   F1  "<severity>[CODE]: <message>"  then  "  --> <path>:<line>:<col>"
+#   F2  "... <message> at <path>:<line>:<col>"     (seed `check` HIR errors)
+#   F3  "[<prefix>: ]<path>:<line>:<col>: <message>" (seed semantic errors)
+# Lines and columns are 1-based; columns count Unicode code points (measured:
+# an identifier after `"éé"` is reported at col 20; its byte column is 22).
+# Stored problems are 0-based line and code-point col, the EditorBuffer
+# cursor unit. A line with no location is not a jump target and is skipped.
+# Parsing splits on ":" / " at " / " " only, so no byte offset is mixed with
+# a code-point length. An F3 path containing a space is kept whole when it
+# follows a ": " prefix or is absolute (_diag_f3_path); known limit: an
+# unprefixed RELATIVE F3 path containing a space keeps only its last word.
+# ---------------------------------------------------------------------------
+
+struct DiagBuildLocation:
+    found: bool
+    head: text
+    line: i64
+    col: i64
+    tail: text
+    # true when the column digits run straight into the sentence
+    # ("...:4:9; methods ..." / "...:7:3 (undeclared ...)").
+    glued: bool
+
+# Disk content of one problem file when the build output was loaded; a jump
+# into a buffer whose text differs is stale (dirty or not).
+struct BuildContentSnapshot:
+    path: text
+    content: text
+
+# Next-problem state: where the last jump put the cursor (placed_*) and the
+# problem's own position (ref_*). When the cursor still sits where the jump
+# put it, the next search starts after the problem itself, so a problem whose
+# line/col was clamped to the buffer end cannot be re-selected forever.
+struct ProblemNavState:
+    placed_path: text
+    placed_row: i64
+    placed_col: i64
+    ref_line: i64
+    ref_col: i64
+    snapshots: [BuildContentSnapshot]
+
+pub fn problem_nav_new(snapshots: [BuildContentSnapshot]) -> ProblemNavState:
+    ProblemNavState(placed_path: "", placed_row: -1, placed_col: -1, ref_line: -1, ref_col: -1, snapshots: snapshots)
+
+# reason: Public staleness query compares a file path and buffer text and returns a yes/no answer
+@allow(primitive_api)
+pub fn problem_nav_snapshot_differs(nav: ProblemNavState, path: text, content: text) -> bool:
+    for s in nav.snapshots:
+        if s.path == path:
+            return s.content != content
+    false
+
+pub fn diagnostics_parse_compiler_output(output: text) -> [EditorDiagnostic]:
+    var result: [EditorDiagnostic] = []
+    var pending_sev = ""
+    var pending_msg = ""
+    for raw in output.split("\n"):
+        val line = strip_ansi(raw).replace("\r", "")
+        val loc = _diag_find_location(line)
+        if not loc.found:
+            val header = _diag_header_severity(line.trim())
+            if header != "":
+                pending_sev = header
+                pending_msg = _diag_after_first(line.trim(), ": ")
+            continue
+        val head = loc.head.trim()
+        if head.starts_with("--> "):
+            if pending_sev != "":
+                result.push(_diag_build(_diag_after_first(head, "--> "), loc, pending_sev, pending_msg))
+            pending_sev = ""
+            pending_msg = ""
+            continue
+        pending_sev = ""
+        pending_msg = ""
+        if (loc.tail.trim() == "" or loc.glued) and head.contains(" at "):
+            val path = _diag_after_last(head, " at ")
+            val before = _diag_before_last(head, " at ")
+            var msg = before
+            val marker = "error in " + path + ": "
+            if before.contains(marker):
+                msg = _diag_after_last(before, marker)
+            elif before.contains("error: "):
+                msg = _diag_after_last(before, "error: ")
+            elif before.trim().starts_with("warning: "):
+                msg = _diag_after_first(before.trim(), "warning: ")
+            msg = msg.trim()
+            if loc.glued:
+                if loc.tail.starts_with(";"):
+                    msg = msg + loc.tail.trim()
+                else:
+                    msg = msg + " " + loc.tail.trim()
+            var sev = "error"
+            if before.trim().starts_with("warning") or msg.starts_with("[W-"):
+                sev = "warning"
+            result.push(_diag_build(path, loc, sev, msg))
+        elif loc.tail.starts_with(" "):
+            val path = _diag_f3_path(head)
+            val prefix = _diag_f3_prefix(head)
+            var msg = loc.tail.trim()
+            var sev = "error"
+            if prefix.contains("warning") or msg.starts_with("warning: "):
+                sev = "warning"
+            if msg.starts_with("error: ") or msg.starts_with("warning: "):
+                msg = _diag_after_first(msg, ": ")
+            result.push(_diag_build(path, loc, sev, msg))
+    result
+
+# F3 head "[<prefix>: ]<path>": the path is what follows the last ": " (a
+# prefix always ends in ": "), so a path containing spaces stays whole. With
+# no ": ", an absolute path is the whole trimmed head; otherwise the last
+# space-separated word (a relative path with spaces is ambiguous there).
+fn _diag_f3_path(head: text) -> text:
+    if head.contains(": "):
+        return _diag_after_last(head, ": ")
+    val trimmed = head.trim()
+    if trimmed.starts_with("/"):
+        return trimmed
+    _diag_after_last(head, " ")
+
+fn _diag_f3_prefix(head: text) -> text:
+    if head.contains(": "):
+        return _diag_before_last(head, ": ")
+    if head.trim().starts_with("/"):
+        return ""
+    _diag_before_last(head, " ")
+
+fn _diag_build(path: text, loc: DiagBuildLocation, severity: text, message: text) -> EditorDiagnostic:
+    EditorDiagnostic(path: path, line: loc.line - 1, col: loc.col - 1, end_line: loc.line - 1, end_col: loc.col - 1, severity: severity, message: message, source: "build")
+
+fn _diag_header_severity(trimmed: text) -> text:
+    for sev in ["error", "warning"]:
+        if trimmed.starts_with(sev + ": "):
+            return sev
+        if trimmed.starts_with(sev + "[") and trimmed.contains("]: "):
+            return sev
+    ""
+
+# First ":<n>:<n>" pair (all decimal) followed by end of line or ": ".
+fn _diag_find_location(line: text) -> DiagBuildLocation:
+    val parts = line.split(":")
+    var k = 1
+    while k + 1 < parts.len():
+        val head = _diag_join(parts, 0, k, ":")
+        if _diag_all_decimal(parts[k]) and _diag_all_decimal(parts[k + 1]):
+            val is_end = k + 2 == parts.len()
+            if is_end or parts[k + 2].starts_with(" "):
+                return DiagBuildLocation(found: true, head: head, line: _diag_decimal_value(parts[k]), col: _diag_decimal_value(parts[k + 1]), tail: _diag_join(parts, k + 2, parts.len(), ":"), glued: false)
+        # " at <path>:<line>:<col>; ..." / "... <col> (...)" / "... <col> resolves ..."
+        # (HIR lowering, expression_support.spl). Only after " at ", so a
+        # plain "path:1:2x" is never taken as a location.
+        if head.contains(" at ") and _diag_all_decimal(parts[k]):
+            val digits = _diag_leading_decimal(parts[k + 1])
+            if digits != "":
+                val rest = _diag_after_prefix(parts[k + 1], digits)
+                if rest.starts_with(";") or rest.starts_with(" "):
+                    var tail = rest
+                    if k + 2 < parts.len():
+                        tail = tail + ":" + _diag_join(parts, k + 2, parts.len(), ":")
+                    return DiagBuildLocation(found: true, head: head, line: _diag_decimal_value(parts[k]), col: _diag_decimal_value(digits), tail: tail, glued: true)
+        k = k + 1
+    DiagBuildLocation(found: false, head: "", line: 0, col: 0, tail: "", glued: false)
+
+fn _diag_leading_decimal(s: text) -> text:
+    var out = ""
+    for ch in s.chars():
+        val v = ch.to_text()
+        if "0123456789".index_of(v) < 0:
+            return out
+        out = out + v
+    out
+
+# `s` without its leading `prefix` (split-based: no byte/code-point mixing).
+fn _diag_after_prefix(s: text, prefix: text) -> text:
+    _diag_after_first("\u{1}" + s, "\u{1}" + prefix)
+
+fn _diag_all_decimal(s: text) -> bool:
+    if s == "":
+        return false
+    for ch in s.chars():
+        val v = ch.to_text()
+        if "0123456789".index_of(v) < 0:
+            return false
+    true
+
+fn _diag_decimal_value(s: text) -> i64:
+    var n = 0
+    for ch in s.chars():
+        n = n * 10 + "0123456789".index_of(ch.to_text())
+    n
+
+fn _diag_join(parts: [text], from: i64, to: i64, sep: text) -> text:
+    var out = ""
+    var i = from
+    while i < to:
+        if i > from:
+            out = out + sep
+        out = out + parts[i]
+        i = i + 1
+    out
+
+fn _diag_after_first(s: text, sep: text) -> text:
+    val parts = s.split(sep)
+    if parts.len() < 2:
+        return s
+    _diag_join(parts, 1, parts.len(), sep)
+
+fn _diag_after_last(s: text, sep: text) -> text:
+    val parts = s.split(sep)
+    parts[parts.len() - 1]
+
+fn _diag_before_last(s: text, sep: text) -> text:
+    val parts = s.split(sep)
+    _diag_join(parts, 0, parts.len() - 1, sep)
+
+# Problem index "next problem" visits from (path, line, col): problems are
+# ordered by file first-appearance, then line, then col; the first one strictly
+# after the cursor wins, else it wraps to the first. -1 when there are none.
+# reason: Public diagnostic index query takes 0-based line/col coordinates and returns list index
+@allow(primitive_api)
+pub fn diagnostics_next_index(diags: [EditorDiagnostic], path: text, line: i64, col: i64) -> i64:
+    if diags.len() == 0:
+        return -1
+    val files = _diag_file_order(diags)
+    val cur_rank = _diag_rank_of(files, path)
+    var best = -1
+    var first = -1
+    var i = 0
+    while i < diags.len():
+        val d = diags[i]
+        val r = _diag_rank_of(files, d.path)
+        if first < 0 or _diag_before(r, d.line, d.col, _diag_rank_of(files, diags[first].path), diags[first].line, diags[first].col):
+            first = i
+        if _diag_before(cur_rank, line, col, r, d.line, d.col):
+            if best < 0 or _diag_before(r, d.line, d.col, _diag_rank_of(files, diags[best].path), diags[best].line, diags[best].col):
+                best = i
+        i = i + 1
+    if best < 0:
+        return first
+    best
+
+# 1-based position of index `idx` in the visiting order (for "k/n" status).
+# reason: Public 1-based position query takes array index and returns display count
+@allow(primitive_api)
+pub fn diagnostics_order_position(diags: [EditorDiagnostic], idx: i64) -> i64:
+    val files = _diag_file_order(diags)
+    val t = diags[idx]
+    val tr = _diag_rank_of(files, t.path)
+    var pos = 1
+    for d in diags:
+        if _diag_before(_diag_rank_of(files, d.path), d.line, d.col, tr, t.line, t.col):
+            pos = pos + 1
+    pos
+
+fn _diag_file_order(diags: [EditorDiagnostic]) -> [text]:
+    var files: [text] = []
+    for d in diags:
+        var seen = false
+        for f in files:
+            if f == d.path:
+                seen = true
+        if not seen:
+            files.push(d.path)
+    files
+
+fn _diag_rank_of(files: [text], path: text) -> i64:
+    var i = 0
+    while i < files.len():
+        if files[i] == path:
+            return i
+        i = i + 1
+    -1
+
+fn _diag_before(r1: i64, l1: i64, c1: i64, r2: i64, l2: i64, c2: i64) -> bool:
+    if r1 != r2:
+        return r1 < r2
+    if l1 != l2:
+        return l1 < l2
+    c1 < c2

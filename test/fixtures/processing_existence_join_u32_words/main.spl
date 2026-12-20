@@ -1,0 +1,72 @@
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir, processing_db_join_u32_cpu}
+use std.common.processing.db_existence_join_u32_word_abi.{
+    processing_db_existence_join_u32_freeze_and_preflight, processing_db_existence_join_u32_layout,
+    processing_db_existence_join_u32_push, processing_db_existence_join_u32_groups,
+    processing_db_existence_join_u32_decode_words, processing_db_existence_join_u32_readback_count
+}
+
+fn main() -> i64:
+    val x = 0xffffffffu32
+    val empty = ProcessingDbJoinU32Column(values: [], present: [])
+    for anti in [false,true]:
+        val kind = if anti: ProcessingDbJoinKind.Anti else: ProcessingDbJoinKind.Semi
+        for missing in [false,true]:
+            var values: [u32] = [x,8u32,1u32,x]
+            var present: [bool] = [true,true,false,true]
+            var right_values: [u32] = [x,5u32,x]
+            var right_present: [bool] = [true,false,true]
+            val left = ProcessingDbJoinU32Column(values: values, present: present)
+            val right = ProcessingDbJoinU32Column(values: right_values, present: right_present)
+            val ir = ProcessingDbJoinU32Ir(left: left,right: right,kind: kind,match_missing: missing,max_pairs: 4)
+            val oracle = processing_db_join_u32_cpu(ir).unwrap()
+            val s = processing_db_existence_join_u32_freeze_and_preflight(ir).unwrap()
+            val expected = if anti:
+                if missing: [1u32] else: [1u32,2u32]
+            else:
+                if missing: [0u32,2u32,3u32] else: [0u32,3u32]
+            val limited = ProcessingDbJoinU32Ir(left: left,right: right,kind: kind,match_missing: missing,max_pairs: expected.len()-1)
+            assert(processing_db_existence_join_u32_freeze_and_preflight(limited).unwrap_err() == "db-join-output-limit")
+            values[0] = 8u32
+            present[2] = true
+            right_values[0] = 8u32
+            right_present[1] = true
+            assert(s.probe.values[0] == x and not s.probe.present[2] and s.build.values[0] == x and not s.build.present[1])
+            var words: [u32] = []
+            for row in expected:
+                words.push(row)
+                words.push(x)
+            val pairs = processing_db_existence_join_u32_decode_words(words,s).unwrap()
+            assert(pairs.len() == oracle.len() and pairs.len() == expected.len())
+            for i in 0..pairs.len():
+                assert(pairs[i].left.unwrap() == oracle[i].left.unwrap() and pairs[i].right.is_none() and oracle[i].right.is_none())
+            assert(processing_db_existence_join_u32_readback_count([expected.len().to_u32()],s).unwrap() == expected.len())
+            assert(processing_db_existence_join_u32_readback_count([0u32],s).is_err())
+            words[1] = 0u32
+            assert(processing_db_existence_join_u32_decode_words(words,s).is_err())
+            words[1] = x
+            words[0] = if anti: 0u32 else: 1u32
+            assert(processing_db_existence_join_u32_decode_words(words,s).is_err())
+            val layout = processing_db_existence_join_u32_layout(s).unwrap()
+            val phase = if anti: 4 else: 3
+            val flags = if missing: 1u32 else: 0u32
+            assert(processing_db_existence_join_u32_push(layout,phase) ==
+                [phase.to_u32(),4u32,3u32,flags,4u32,10u32,14u32,15u32,19u32,23u32,24u32,25u32,expected.len().to_u32()])
+            assert(processing_db_existence_join_u32_push(layout,7-phase).len() == 0)
+            assert(processing_db_existence_join_u32_push(layout,5)[0] == 5u32 and processing_db_existence_join_u32_push(layout,6)[0] == 6u32)
+            assert((layout.words.total_words-layout.words.header_offset)*4 == 4+8*expected.len())
+
+        val one = ProcessingDbJoinU32Column(values: [3u32],present: [true])
+        for has_probe in [false,true]:
+            val ir = ProcessingDbJoinU32Ir(left: if has_probe: one else: empty, right: if has_probe: empty else: one,
+                kind: kind, match_missing: false, max_pairs: 1)
+            val s = processing_db_existence_join_u32_freeze_and_preflight(ir).unwrap()
+            val layout = processing_db_existence_join_u32_layout(s).unwrap()
+            assert(s.no_work() == (not has_probe) and layout.words.rank.passes == 0)
+            val groups = if has_probe: 1 else: 0
+            assert(processing_db_existence_join_u32_groups(layout,layout.match_phase) == groups)
+            assert(processing_db_existence_join_u32_groups(layout,5) == groups)
+            val n = if has_probe and anti: 1 else: 0
+            assert(s.pair_count == n and processing_db_existence_join_u32_groups(layout,6) == n)
+            assert((layout.words.total_words-layout.words.header_offset)*4 == groups*4+8*n)
+    print("PASS bounded Semi/Anti source ordinal proof, fractions of matching probes and exact device phases")
+    0

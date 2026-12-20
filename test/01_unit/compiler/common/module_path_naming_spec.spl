@@ -1,0 +1,208 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+use std.spec.step
+
+use std.spec.{describe, it, expect}
+use compiler.common.module_path_naming.{module_logical_name_from_path, module_source_relative_path, module_relative_name_from_path, _module_path_naming_text_index_of}
+use std.io_runtime.{time_now_monotonic_ms}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+
+
+describe "module_logical_name_from_path":
+    # @manual scenario evidence
+    """Regression guard for the single shared path->logical-module-name
+    derivation (src/compiler/00.common/module_path_naming.spl).
+
+    This derivation used to be four hand-kept byte-identical copies across
+    80.driver / 70.backend / 50.mir / 20.hir; a drift between two of them
+    (70a29867bc2) made `entry_main_symbol` false for every out-of-tree entry,
+    so no `__simple_main` was emitted and the whole native-smoke-matrix went
+    0/19. The copies are now one function, but nothing pinned its actual
+    input->output behaviour, so a future edit to the shared copy could break
+    all four call sites at once with no test failing. These cases pin each
+    branch of the derivation with concrete inputs.
+    """
+
+    it "strips a leading src/ and the .spl extension":
+        # @req REQ-SSPEC-UNIT
+        step("strips a leading src/ and the .spl extension")
+        expect(module_logical_name_from_path("src/_wallB_mod_a.spl")).to_equal("_wallB_mod_a")
+
+    it "dots nested directory separators":
+        # @req REQ-SSPEC-UNIT
+        step("dots nested directory separators")
+        expect(module_logical_name_from_path("src/compiler/foo/bar.spl")).to_equal("compiler.foo.bar")
+
+    it "keeps the Stage 3 entry and driver module names nonempty and distinct":
+        val entry = module_logical_name_from_path("src/app/cli/main.spl")
+        val driver = module_logical_name_from_path("src/compiler/driver/driver.spl")
+        expect(entry).to_equal("app.cli.main")
+        expect(driver).to_equal("compiler.driver.driver")
+        expect(entry.len()).to_be_greater_than(0)
+        expect(driver.len()).to_be_greater_than(0)
+        expect(entry == driver).to_be(false)
+    it "keeps an absolute path repo-relative by cutting at /src/":
+        # @req REQ-SSPEC-UNIT
+        step("keeps an absolute path repo-relative by cutting at /src/")
+        expect(module_logical_name_from_path("/home/u/work/simple/src/app/cli/main.spl")).to_equal("app.cli.main")
+
+    it "cuts an absolute path after a non-ASCII workspace prefix":
+        expect(module_logical_name_from_path("/tmp/café/simple/src/app/cli/main.spl")).to_equal("app.cli.main")
+
+    it "normalizes backslashes before cutting at /src/":
+        # @req REQ-SSPEC-UNIT
+        step("normalizes backslashes before cutting at /src/")
+        expect(module_logical_name_from_path("C:\\work\\simple\\src\\app\\cli\\main.spl")).to_equal("app.cli.main")
+
+    it "strips leading ./ and ../ segments":
+        # @req REQ-SSPEC-UNIT
+        step("strips leading ./ and ../ segments")
+        expect(module_logical_name_from_path("../../src/lib/text.spl")).to_equal("lib.text")
+        expect(module_logical_name_from_path("./src/lib/text.spl")).to_equal("lib.text")
+
+    it "keeps the examples/ segment when there is no /src/":
+        # @req REQ-SSPEC-UNIT
+        step("keeps the examples/ segment when there is no /src/")
+        expect(module_logical_name_from_path("/home/u/simple/examples/demo.spl")).to_equal("examples.demo")
+
+    it "sanitizes host-path punctuation into underscores":
+        # @req REQ-SSPEC-UNIT
+        step("sanitizes host-path punctuation into underscores")
+        # A path with neither /src/ nor /examples/ keeps its leading "/",
+        # which the "/" -> "." rewrite turns into a leading dot. Pinned as-is:
+        # this is the shape the entry_main_symbol comparison actually sees for
+        # out-of-tree entries, so it must not change silently.
+        expect(module_logical_name_from_path("/tmp/probe-dir/entry.spl")).to_equal(".tmp.probe_dir.entry")
+
+    it "strips the .sdn extension too":
+        # @req REQ-SSPEC-UNIT
+        step("strips the .sdn extension too")
+        expect(module_logical_name_from_path("src/config/app.sdn")).to_equal("config.app")
+        expect(module_logical_name_from_path("app.sdn")).to_equal("app")
+
+    it "keeps an `sdn` leaf of an already-dotted logical module name":
+        # @req REQ-SSPEC-UNIT
+        step("keeps an `sdn` leaf of an already-dotted logical module name")
+        # waf-5: `compiler.backend.backend.sdn` is 70.backend/backend/sdn.spl.
+        expect(module_logical_name_from_path("compiler.backend.backend.sdn")).to_equal("compiler.backend.backend.sdn")
+        expect(module_logical_name_from_path("app.defs.sdn")).to_equal("app.defs.sdn")
+
+    it "keeps the logical name host-independent under an SCV snapshot root":
+        # @req REQ-SSPEC-UNIT
+        step("keeps the logical name host-independent under an SCV snapshot root")
+        val frozen = "/home/u/simple/build/scv_snapshots/scv_revision_v1_372ff06fa9d9/src/os/kernel/arch/cortex_m33/scalar_parser_fs_policy.spl"
+        expect(module_logical_name_from_path(frozen)).to_equal("os.kernel.arch.cortex_m33.scalar_parser_fs_policy")
+
+describe "physical relative import identity":
+    it "preserves a sibling twin after a collapsed importer":
+        expect(module_relative_name_from_path(
+            "src/compiler/99.loader/loader/generation_sweeper.spl", ".object_mapper")).to_equal(
+            "compiler.loader.loader.object_mapper")
+        expect(module_relative_name_from_path(
+            "src/compiler/99.loader/loader/smf_cache_manager.spl", ".smf_cache")).to_equal(
+            "compiler.loader.loader.smf_cache")
+
+    it "collapses a non-twin sibling of an uncollapsed importer":
+        expect(module_relative_name_from_path(
+            "src/compiler/99.loader/loader/object_mapper.spl", ".generation_sweeper")).to_equal(
+            "compiler.loader.generation_sweeper")
+
+    it "honors physical parent depth and snapshot path spelling":
+        expect(module_relative_name_from_path(
+            "/frozen/src/compiler/99.loader/loader/generation_sweeper.spl", "..object_mapper")).to_equal(
+            "compiler.loader.object_mapper")
+        expect(module_relative_name_from_path(
+            "C:\\snapshot\\src\\compiler\\99.loader\\loader\\__init__.spl", ".smf_cache")).to_equal(
+            "compiler.loader.loader.smf_cache")
+
+    it "leaves absolute imports and logical-only owners to their resolver":
+        expect(module_relative_name_from_path("src/app/main.spl", "lib.io")).to_equal("")
+        expect(module_relative_name_from_path("app.main", ".helper")).to_equal("")
+        expect(module_relative_name_from_path("src/app/main.spl", ".")).to_equal("")
+
+describe "module_source_relative_path":
+    # @manual scenario evidence
+    """The repo-relative path identity that native symbols are derived from.
+    Regression guard for bug simpleos_cm33_policy_symbols_mangled_2026-09-26:
+    under SIMPLE_SCV_FREEZE_FALLBACK=1 the entry is parsed from an absolute
+    `build/scv_snapshots/<revision>/src/...` path, and `__module_init_*` was
+    derived from that raw path, so it embedded the host directory and a
+    content hash and could never match the fixed name cm33_shim.c declares."""
+
+    it "strips an absolute SCV snapshot prefix down to src/":
+        # @req REQ-SSPEC-UNIT
+        step("strips an absolute SCV snapshot prefix down to src/")
+        val frozen = "/home/u/simple/build/scv_snapshots/scv_revision_v1_372ff06fa9d9/src/os/kernel/arch/cortex_m33/scalar_parser_fs_policy.spl"
+        expect(module_source_relative_path(frozen)).to_equal("src/os/kernel/arch/cortex_m33/scalar_parser_fs_policy.spl")
+
+    it "leaves a repo-relative path and a dotted logical name untouched":
+        # @req REQ-SSPEC-UNIT
+        step("leaves a repo-relative path and a dotted logical name untouched")
+        expect(module_source_relative_path("src/os/kernel/arch/cortex_m33/scalar_parser_fs_policy.spl")).to_equal("src/os/kernel/arch/cortex_m33/scalar_parser_fs_policy.spl")
+        expect(module_source_relative_path("./src/app/cli/main.spl")).to_equal("src/app/cli/main.spl")
+        expect(module_source_relative_path("os.kernel.arch.cortex_m33.access_policy")).to_equal("os.kernel.arch.cortex_m33.access_policy")
+
+    it "keeps an absolute examples/ path repo-relative":
+        # @req REQ-SSPEC-UNIT
+        step("keeps an absolute examples/ path repo-relative")
+        expect(module_source_relative_path("/w/simple/examples/hello/main.spl")).to_equal("examples/hello/main.spl")
+
+    it "does not cut a repo-relative path at an inner src/ directory":
+        # @req REQ-SSPEC-UNIT
+        step("does not cut a repo-relative path at an inner src/ directory")
+        expect(module_source_relative_path("src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl")).to_equal("src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl")
+        expect(module_logical_name_from_path("src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl")).to_equal("lib.nogc_sync_mut.src.collections.adaptive_text_set")
+        expect(module_logical_name_from_path("/w/simple/src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl")).to_equal("lib.nogc_sync_mut.src.collections.adaptive_text_set")
+
+describe "module_logical_name_from_path across src/, examples/ and test/ roots":
+    it "names src/, examples/ and (relative) test/ entries consistently":
+        # @req REQ-SSPEC-UNIT
+        step("names src/, examples/ and (relative) test/ entries consistently")
+        expect(module_logical_name_from_path("src/app/fable_smokes/hello.spl")).to_equal("app.fable_smokes.hello")
+        expect(module_logical_name_from_path("/w/simple/examples/hello/main.spl")).to_equal("examples.hello.main")
+        expect(module_logical_name_from_path("examples/hello/main.spl")).to_equal("examples.hello.main")
+        expect(module_logical_name_from_path("test/04_smoke/bootstrap_hello_world.spl")).to_equal("test.04_smoke.bootstrap_hello_world")
+
+    it "never yields an empty name and distinguishes the three roots":
+        # @req REQ-SSPEC-UNIT
+        step("never yields an empty name and distinguishes the three roots")
+        val a = module_logical_name_from_path("src/x/main.spl")
+        val b = module_logical_name_from_path("examples/x/main.spl")
+        val c = module_logical_name_from_path("test/x/main.spl")
+        expect(a != b and b != c and a != c).to_equal(true)
+        expect(a.len() > 0 and b.len() > 0 and c.len() > 0).to_equal(true)
+
+    it "terminates for a bare filename with no repo anchor (hang regression, bug hir_unit_specs_hang_over_300s_2026-11-06)":
+        # @req REQ-SSPEC-UNIT
+        step("bare filename resolves within a 5 s budget")
+        val started = time_now_monotonic_ms()
+        val rel = module_source_relative_path("semantic_surface.spl")
+        val name = module_logical_name_from_path("semantic_surface.spl")
+        val elapsed = time_now_monotonic_ms() - started
+        expect(rel).to_equal("semantic_surface.spl")
+        expect(name).to_equal("semantic_surface")
+        expect(elapsed < 5000).to_equal(true)
+
+    it "text index scan returns -1 for an absent needle within budget (bug seed_untyped_byte_len_binding_raw_i64_misdecoded_2026_11_09)":
+        # @req REQ-SSPEC-UNIT
+        step("scan of a bare filename for /examples/ terminates")
+        val started = time_now_monotonic_ms()
+        val idx = _module_path_naming_text_index_of("a.spl", "/examples/")
+        val idx2 = _module_path_naming_text_index_of("semantic_surface.spl", "/")
+        val elapsed = time_now_monotonic_ms() - started
+        expect(idx).to_equal(-1)
+        expect(idx2).to_equal(-1)
+        expect(elapsed < 5000).to_equal(true)
+
+    it "pins byte_len bindings to i64 in the scan helper (static pin; seed_untyped_byte_len_binding_raw_i64_misdecoded_2026_11_09)":
+        # @req REQ-SSPEC-UNIT
+        step("module_path_naming.spl keeps typed byte_len bindings")
+        val src = rt_file_read_text("src/compiler/00.common/module_path_naming.spl") ?? ""
+        expect(src.contains("val value_len: i64 = value.byte_len()")).to_equal(true)
+        expect(src.contains("val needle_len: i64 = needle.byte_len()")).to_equal(true)

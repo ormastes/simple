@@ -1,0 +1,349 @@
+#![allow(primitive_api)] # AndroidVulkanApp exposes surface dimensions, frame counts, and pixel checksums
+# Android Pure-Simple Vulkan Application Shell & Event Loop
+#
+# Drives AndroidVulkanBackend + AndroidNativeBridge + UISession, pumping
+# NativeActivity/GameActivity lifecycle, ANativeWindow* surface, WindowInsets,
+# multi-touch/gesture, AKEYCODE_* key, IME composition, and Choreographer
+# ticks while building responsive phone/tablet/desktop UI via
+# adaptive_nav_scaffold.
+
+use common.ui.widget.{UITree, UIState, UIEvent, WidgetNode}
+use common.ui.builder.{column, label, button, panel, text_input, with_flex}
+use common.ui.form_factor.{DeviceClass, FormFactorProfile, compute_form_factor}
+use common.ui.viewport.{new_viewport}
+use common.ui.adaptive_scaffold.{NavItem, adaptive_nav_scaffold}
+use common.ui.android.types.{
+    AndroidDisplayMetrics,
+    AndroidImeEvent,
+    AndroidLifecycleEvent,
+    AndroidLifecycleState,
+    AndroidSurfaceProvenance,
+    AndroidWindowInsets,
+    android_display_metrics_default,
+    android_provenance_label,
+    android_window_insets_zero
+}
+use common.ui.android.insets.{
+    AndroidSafeViewport,
+    android_form_factor,
+    compute_safe_viewport
+}
+use common.ui.android.input.{AndroidGestureKind}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.gpu.engine2d.android_vulkan_surface.{AndroidVulkanFrameReceipt}
+use app.ui.android_vulkan.backend.{AndroidVulkanBackend}
+use app.ui.android_vulkan.native_bridge.{
+    AndroidNativeBridge,
+    AndroidNativeEvent,
+    android_default_demo_script
+}
+
+# ============================================================================
+# Responsive UI Tree Builder (Phone / Tablet / Desktop via adaptive_nav_scaffold)
+# ============================================================================
+
+pub fn android_default_nav_items() -> [NavItem]:
+    """Return canonical top-level navigation items for the Android Vulkan app shell."""
+    [
+        NavItem(id: "nav-home", label: "Home", icon: "home", action: "tab:home"),
+        NavItem(id: "nav-gpu", label: "Vulkan", icon: "layers", action: "tab:gpu"),
+        NavItem(id: "nav-input", label: "Input", icon: "edit", action: "tab:input")
+    ]
+
+pub fn build_responsive_tree_with_form_factor(
+    title: text,
+    status: text,
+    active_tab: text,
+    input_text: text,
+    ime_preedit: text,
+    safe_vp: AndroidSafeViewport,
+    ff: FormFactorProfile,
+    theme: text = "glass_dark"
+) -> UITree:
+    """Build a responsive WidgetNode tree using adaptive_nav_scaffold for Phone/Tablet/Desktop."""
+    val ime_label_txt = if ime_preedit != "":
+        "IME preedit: {ime_preedit}"
+    elif safe_vp.ime_active:
+        "IME active"
+    else:
+        "IME idle"
+
+    val content_body = panel("android-content-panel", title, [
+        label("android-status-lbl", status),
+        label("android-tab-lbl", "Tab: {active_tab}"),
+        label("android-safe-lbl", "Safe: {safe_vp.x},{safe_vp.y} {safe_vp.width}x{safe_vp.height} scale={safe_vp.device_scale_int}x"),
+        label("android-ime-lbl", ime_label_txt),
+        text_input("android-text-input", input_text),
+        button("android-action-btn", "Dispatch", "action_dispatch")
+    ])
+    val scaffold = adaptive_nav_scaffold(
+        "android-scaffold",
+        android_default_nav_items(),
+        with_flex(content_body, 1),
+        ff
+    )
+    UITree.new(scaffold).with_title(title).with_theme(theme)
+
+pub fn build_android_responsive_tree(
+    title: text,
+    status: text,
+    metrics: AndroidDisplayMetrics,
+    insets: AndroidWindowInsets,
+    active_tab: text,
+    input_text: text,
+    ime_preedit: text,
+    theme: text = "glass_dark"
+) -> UITree:
+    """Build a responsive UITree for Android display metrics and safe-area insets."""
+    val ff = android_form_factor(metrics)
+    val safe_vp = compute_safe_viewport(metrics, insets)
+    build_responsive_tree_with_form_factor(
+        title, status, active_tab, input_text, ime_preedit, safe_vp, ff, theme
+    )
+
+pub fn build_desktop_responsive_tree(
+    width_px: i32,
+    height_px: i32,
+    title: text,
+    status: text
+) -> UITree:
+    """Build a responsive Desktop sidebar layout tree via adaptive_nav_scaffold."""
+    val vp = new_viewport(width_px, height_px, "linux")
+    val ff = compute_form_factor(vp, "linux", false, 1000)
+    val metrics = AndroidDisplayMetrics(
+        width_px: width_px.to_i64(),
+        height_px: height_px.to_i64(),
+        density_dpi: 160,
+        refresh_hz: 60
+    )
+    val safe_vp = compute_safe_viewport(metrics, android_window_insets_zero())
+    build_responsive_tree_with_form_factor(
+        title, status, "home", "", "", safe_vp, ff, "glass_dark"
+    )
+
+# ============================================================================
+# Run Report
+# ============================================================================
+
+pub struct AndroidVulkanRunReport:
+    frames_rendered: i64
+    frames_skipped: i64
+    events_processed: i64
+    provenance: AndroidSurfaceProvenance
+    provenance_label: text
+    nav_pattern: text
+    device_class: DeviceClass
+    checksum: u64
+    input_text: text
+    ime_preedit: text
+    back_press_count: i64
+    destroyed: bool
+
+# ============================================================================
+# AndroidVulkanApp — Main Event Loop Shell
+# ============================================================================
+
+pub class AndroidVulkanApp:
+    backend: AndroidVulkanBackend
+    bridge: AndroidNativeBridge
+    session: UISession
+    title: text
+    active_tab: text
+    input_text: text
+    ime_preedit: text
+    ime_visible: bool
+    running: bool
+    last_nav_pattern: text
+    last_device_class: DeviceClass
+    last_gesture: AndroidGestureKind
+    last_receipt: AndroidVulkanFrameReceipt?
+    tick_frames_rendered: i64
+    tick_frames_skipped: i64
+    events_processed: i64
+
+    static fn create(
+        width: i32,
+        height: i32,
+        allow_software_fallback: bool = true,
+        title: text = "Simple Android Vulkan App"
+    ) -> Result<AndroidVulkanApp, text>:
+        """Create an AndroidVulkanApp wired with AndroidVulkanBackend and AndroidNativeBridge."""
+        val backend = AndroidVulkanBackend.create(width, height, 1, allow_software_fallback, 0)?
+        val metrics = AndroidDisplayMetrics(
+            width_px: width.to_i64(),
+            height_px: height.to_i64(),
+            density_dpi: 160,
+            refresh_hz: 60
+        )
+        val insets = android_window_insets_zero()
+        val tree = build_android_responsive_tree(title, "initialized", metrics, insets, "home", "", "")
+        var sess = UISession.new(tree)
+        sess.set_viewport(width, height, "android_vulkan")
+        val ff = android_form_factor(metrics)
+        val nav_pat = tree.root_node().get_prop("nav_pattern")
+        var bridge = AndroidNativeBridge.new()
+        bridge.last_metrics = metrics
+        Ok(AndroidVulkanApp(
+            backend: backend,
+            bridge: bridge,
+            session: sess,
+            title: title,
+            active_tab: "home",
+            input_text: "",
+            ime_preedit: "",
+            ime_visible: false,
+            running: true,
+            last_nav_pattern: nav_pat,
+            last_device_class: ff.device,
+            last_gesture: AndroidGestureKind.None,
+            last_receipt: None,
+            tick_frames_rendered: 0,
+            tick_frames_skipped: 0,
+            events_processed: 0
+        ))
+
+    static fn create_headless_demo(width: i32 = 360, height: i32 = 640) -> Result<AndroidVulkanApp, text>:
+        """Create a headless-friendly AndroidVulkanApp for Linux CI self-checks."""
+        AndroidVulkanApp.create(width, height, true, "Simple Android Vulkan Demo")
+
+    me rebuild_responsive_tree(status: text = "active"):
+        """Rebuild the widget tree via adaptive_nav_scaffold for current metrics and insets."""
+        val tree = build_android_responsive_tree(
+            self.title,
+            status,
+            self.bridge.last_metrics,
+            self.bridge.last_insets,
+            self.active_tab,
+            self.input_text,
+            self.ime_preedit
+        )
+        self.last_nav_pattern = tree.root_node().get_prop("nav_pattern")
+        self.last_device_class = android_form_factor(self.bridge.last_metrics).device
+        self.session.update_tree(tree)
+        self.backend.gui_host.mark_full_damage()
+
+    me _apply_ime_state(ime_ev: AndroidImeEvent):
+        match ime_ev:
+            case AndroidImeEvent.Show:
+                self.ime_visible = true
+            case AndroidImeEvent.Hide:
+                self.ime_visible = false
+                self.ime_preedit = ""
+            case AndroidImeEvent.Preedit(text_val):
+                self.ime_preedit = text_val
+            case AndroidImeEvent.Commit(text_val):
+                self.ime_preedit = ""
+                self.input_text = self.input_text + text_val
+            case AndroidImeEvent.DeleteSurrounding(before, _):
+                if before > 0 and self.input_text.len() > 0:
+                    val keep = self.input_text.len().to_i64() - before
+                    if keep <= 0:
+                        self.input_text = ""
+                    else:
+                        self.input_text = self.input_text[0:keep]
+            case AndroidImeEvent.EditorAction(_):
+                pass_do_nothing
+
+    me process_native_event(ev: AndroidNativeEvent) -> Result<bool, text>:
+        """Process one AndroidNativeEvent across bridge, backend, session, and Choreographer."""
+        val dispatch = self.bridge.dispatch_event(ev)
+        self.events_processed = self.events_processed + 1
+        if dispatch.gestures.len() > 0:
+            self.last_gesture = dispatch.gestures[dispatch.gestures.len() - 1]
+
+        match ev:
+            case AndroidNativeEvent.Lifecycle(lc_ev):
+                val host_res = self.backend.handle_lifecycle_event(lc_ev)
+                if host_res.is_err():
+                    return Err(host_res.unwrap_err())
+                match lc_ev:
+                    case AndroidLifecycleEvent.OnConfigurationChanged(metrics):
+                        self.bridge.last_metrics = metrics
+                        self.rebuild_responsive_tree("config-changed")
+                    case AndroidLifecycleEvent.OnSurfaceChanged(w, h, _):
+                        self.bridge.last_metrics = AndroidDisplayMetrics(
+                            width_px: w,
+                            height_px: h,
+                            density_dpi: self.bridge.last_metrics.density_dpi,
+                            refresh_hz: self.bridge.last_metrics.refresh_hz
+                        )
+                        self.rebuild_responsive_tree("surface-resized")
+                    case AndroidLifecycleEvent.OnDestroy:
+                        self.running = false
+                    case _:
+                        pass_do_nothing
+            case AndroidNativeEvent.Insets(insets):
+                self.backend.set_insets(insets)
+                self.rebuild_responsive_tree("insets-updated")
+            case AndroidNativeEvent.Ime(ime_ev):
+                self._apply_ime_state(ime_ev)
+                self.rebuild_responsive_tree("ime-updated")
+            case AndroidNativeEvent.ChoreographerTick(_):
+                if not self.bridge.lifecycle.can_render() or not self.backend.gui_host.surface_host.is_ready():
+                    self.tick_frames_skipped = self.tick_frames_skipped + 1
+                    return Ok(false)
+                val render_res = self.backend.gui_host.render_if_dirty(self.session)
+                match render_res:
+                    Ok(Some(receipt)):
+                        self.last_receipt = Some(receipt)
+                        self.backend.last_receipt = Some(receipt)
+                        self.backend.render_count_total = self.backend.render_count_total + 1
+                        self.tick_frames_rendered = self.tick_frames_rendered + 1
+                    Ok(None):
+                        pass_do_nothing
+                    Err(e):
+                        return Err(e)
+            case _:
+                pass_do_nothing
+
+        for ui_ev in dispatch.ui_events:
+            self.session.dispatch(ui_ev)
+            self.backend.gui_host.mark_full_damage()
+
+        Ok(true)
+
+    me pump_pending() -> Result<i64, text>:
+        """Drain all queued AndroidNativeEvent items from the bridge and process them."""
+        val events = self.bridge.drain_events()
+        var processed: i64 = 0
+        for ev in events:
+            self.process_native_event(ev)?
+            processed = processed + 1
+        Ok(processed)
+
+    me run_script(events: [AndroidNativeEvent]) -> Result<AndroidVulkanRunReport, text>:
+        """Run a deterministic sequence of AndroidNativeEvents and return an execution report."""
+        for ev in events:
+            self.bridge.enqueue(ev)
+        self.pump_pending()?
+        Ok(self.report())
+
+    fn report() -> AndroidVulkanRunReport:
+        """Capture an honest execution report of rendered/skipped frames, provenance, and layout."""
+        val prov = self.backend.provenance()
+        val cs: u64 = if val Some(r) = self.last_receipt:
+            r.checksum
+        else:
+            0u64
+        AndroidVulkanRunReport(
+            frames_rendered: self.tick_frames_rendered,
+            frames_skipped: self.tick_frames_skipped,
+            events_processed: self.events_processed,
+            provenance: prov,
+            provenance_label: android_provenance_label(prov),
+            nav_pattern: self.last_nav_pattern,
+            device_class: self.last_device_class,
+            checksum: cs,
+            input_text: self.input_text,
+            ime_preedit: self.ime_preedit,
+            back_press_count: self.bridge.lifecycle.back_press_count,
+            destroyed: self.bridge.lifecycle.destroyed
+        )
+
+    me shutdown():
+        self.running = false
+        self.backend.shutdown()
+
+export AndroidVulkanApp, AndroidVulkanRunReport
+export android_default_nav_items, build_responsive_tree_with_form_factor
+export build_android_responsive_tree, build_desktop_responsive_tree

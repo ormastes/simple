@@ -1,0 +1,95 @@
+# Pure HTTP worker wire and response helpers.
+#
+# This module contains no worker lifecycle or mutable connection owner. It is
+# imported by the canonical Worker owner for bounded protocol transformations.
+
+use std.io.net_backend.{NetBackendCapabilities, net_backend_static_file_route}
+use std.http_server.types.{HttpResponseData}
+use std.nogc_async_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_async_mut.io.tls12_gcm_record.{
+    tls12_gcm_open_record, tls12_gcm_seal_record,
+    build_gcm_explicit_nonce_hex, build_aead_aad_hex
+}
+use std.common.string_core.{bytes_to_text, text_to_bytes}
+
+pub(package) struct TlsSessionState:
+    """Per-connection TLS session keys and sequence counters.
+
+    Stored in Worker.tls_sessions keyed by fd. Enables decryption of
+    incoming TLS records and encryption of outgoing application data
+    after the TLS handshake completes.
+    """
+    pub(package) keys: TlsSessionKeys
+    pub(package) cipher_suite: i64
+    pub(package) client_seq: i64
+    pub(package) server_seq: i64
+
+# is_dynamic_handler decides whether a matched location dispatches through the
+# handler registry (under a server-established security context) or the inline
+# static fast path. Pure — unit-tested by async_dynamic_dispatch_spec (AC-4).
+pub(package) fn is_dynamic_handler(handler_type: text) -> bool:
+    handler_type != "static" and handler_type != ""
+
+pub(package) fn worker_static_file_route(caps: NetBackendCapabilities, resp: HttpResponseData) -> text:
+    """Return the worker route for a response body."""
+    net_backend_static_file_route(caps, resp.body_file.len() > 0)
+
+pub(package) fn worker_static_file_fallback_response(resp: HttpResponseData) -> HttpResponseData:
+    """Convert a body_file hint into a portable in-memory response."""
+    val body = file_read_text(resp.body_file)
+    HttpResponseData(
+        status: resp.status,
+        reason: resp.reason,
+        headers: resp.headers,
+        body: body,
+        body_bytes: [],
+        body_file: "",
+        body_offset: 0,
+        body_length: 0,
+        chunked: resp.chunked
+    )
+
+pub(package) fn worker_sendfile_open_path_for_pending(pending: Dict<i64, (text, i64, i64)>, fd: i64) -> text:
+    """Return the path to open after headers are sent without consuming state."""
+    # Native codegen: Dict.get() on tuple values is unsafe. Index-read instead.
+    if pending.contains_key(fd):
+        val entry = pending[fd]
+        entry.0
+    else:
+        ""
+
+pub(package) fn tls_bytes_to_wire(bytes: [u8]) -> text:
+    """Convert response bytes to the byte-preserving TLS wire text form."""
+    bytes_to_text(bytes)
+
+pub(package) fn tls_wire_to_bytes(wire: text) -> [u8]:
+    """Convert byte-preserving TLS wire text back to transport bytes."""
+    text_to_bytes(wire)
+
+pub(package) fn tls_decrypt_record(raw_bytes: [u8], session: TlsSessionState) -> text?:
+    """Decrypt a TLS 1.2 AES-128-GCM application data record (RFC 5288).
+
+    Delegates to the shared std.nogc_async_mut.io.tls12_gcm_record framing
+    (explicit nonce in the clear, AAD over the PLAINTEXT length) with the
+    client write keys. Returns the plaintext, or nil on any failure.
+    """
+    val plain = tls12_gcm_open_record(raw_bytes, session.keys.client_write_key, session.keys.client_write_iv, session.client_seq)
+    if plain.is_none():
+        return nil
+    bytes_to_text(plain ?? [])
+
+pub(package) fn tls_encrypt_record(plaintext: text, session: TlsSessionState) -> [u8]:
+    """Encrypt plaintext into a TLS 1.2 AES-128-GCM application data record.
+
+    Delegates to the shared tls12_gcm_record framing with the server write
+    keys; the caller advances server_seq after every record.
+    """
+    tls12_gcm_seal_record(text_to_bytes(plaintext), session.keys.server_write_key, session.keys.server_write_iv, session.server_seq)
+
+# Strict same-package surface consumed by worker_owner and its extension.
+export TlsSessionState
+export is_dynamic_handler, worker_static_file_route
+export worker_static_file_fallback_response, worker_sendfile_open_path_for_pending
+export tls_bytes_to_wire, tls_wire_to_bytes, tls_decrypt_record, tls_encrypt_record
+export build_gcm_explicit_nonce_hex, build_aead_aad_hex

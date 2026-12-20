@@ -1,0 +1,49 @@
+# @covers src/compiler/70.backend/backend/jit_extern_resolution.spl
+# The entry admission owner is pure and does not import the optional provider.
+# The combined-composition execution spec separately verifies native calls.
+use std.spec.{describe, it, expect}
+use std.spec.step.{step}
+use compiler.backend.jit_extern_resolution.{jit_i64_entry_error}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+fn entry_test_function(id: i64, name: text, signature: MirSignature) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: id), name: name, signature: signature,
+        locals: [], blocks: [], entry_block: BlockId(id: 0), span: Span.default(),
+        generic_params: [], is_generic_template: false, specialization_of: nil,
+        type_bindings: {}, layout_phase: nil, is_kernel: false, is_export_c: false,
+        export_name: "", has_fast_math: false)
+
+fn entry_test_module(functions: Dict<SymbolId, MirFunction>) -> MirModule:
+    MirModule(name: "entry_admission", functions: functions,
+        statics: {}, constants: {}, types: {})
+
+fn entry_test_signature(params: [MirType], result: MirType, variadic: bool) -> MirSignature:
+    MirSignature(params: params, return_type: result, is_variadic: variadic)
+
+describe "JIT fixed zero-argument i64 entry admission":
+    it "admits exactly one correctly typed main and ignores unrelated functions":
+        step("Check the actual MIR declaration before optional provider creation")
+        val main_fn = entry_test_function(1, "main", entry_test_signature([], MirType.i64(), false))
+        val helper = entry_test_function(2, "helper", entry_test_signature([MirType.i64()], MirType.f64(), false))
+        expect(jit_i64_entry_error(entry_test_module({SymbolId(id: 1): main_fn, SymbolId(id: 2): helper}))).to_equal("")
+
+    it "refuses missing and ambiguous entry names":
+        step("Require precisely one main rather than selecting an arbitrary overload")
+        expect(jit_i64_entry_error(entry_test_module({}))).to_equal("E-JIT-ENTRY: module entry_admission defines no main")
+        val first = entry_test_function(1, "main", entry_test_signature([], MirType.i64(), false))
+        val second = entry_test_function(2, "main", entry_test_signature([], MirType.i64(), false))
+        expect(jit_i64_entry_error(entry_test_module({SymbolId(id: 1): first, SymbolId(id: 2): second}))).to_contain("defines more than one main")
+
+    it "refuses argument, variadic and return ABIs not supported by the call boundary":
+        step("Check the actual declaration, not the native provider label")
+        val argument = entry_test_function(1, "main", entry_test_signature([MirType.i64()], MirType.i64(), false))
+        expect(jit_i64_entry_error(entry_test_module({SymbolId(id: 1): argument}))).to_contain("takes 1 parameter(s)")
+        val variadic = entry_test_function(1, "main", entry_test_signature([], MirType.i64(), true))
+        expect(jit_i64_entry_error(entry_test_module({SymbolId(id: 1): variadic}))).to_contain("must not be variadic")
+        val float_result = entry_test_function(1, "main", entry_test_signature([], MirType.f64(), false))
+        expect(jit_i64_entry_error(entry_test_module({SymbolId(id: 1): float_result}))).to_contain("must return i64")
+        val narrow_result = entry_test_function(1, "main", entry_test_signature([], MirType.i32(), false))
+        expect(jit_i64_entry_error(entry_test_module({SymbolId(id: 1): narrow_result}))).to_contain("must return i64")

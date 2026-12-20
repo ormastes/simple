@@ -1,0 +1,36 @@
+# @req REQ-SSPEC-UNIT
+# Prevention spec for native_generic_future_await_refused_2026-11-29:
+# verifies stage_await_lane_decide_v1 decisions, await_now<T> / await_polls<T>
+# preservation of ready Future<T> values, and @representation_boundary /
+# Future<T> native compilation readiness.
+use std.spec.{describe, it, expect}
+use std.async.future.{Future}
+use std.async.poll.{Poll}
+use compiler.driver.cache.stage_async_v1.{
+    await_now,
+    await_polls,
+    StageAwaitDecisionV1,
+    StageRuntimeKindV1,
+    stage_await_lane_decide_v1
+}
+
+describe "native generic Future await prevention":
+    it "preserves ready i64 and text values through await_polls and await_now":
+        val f_int = Future<i64>.from_value(41)
+        match await_polls(f_int, 4):
+            case Poll.Ready(v): expect(v).to_equal(41)
+            case Poll.Pending: expect("Poll.Pending").to_equal("Poll.Ready")
+        expect(await_now(Future<i64>.from_value(41))).to_equal(41)
+        expect(await_now(Future<text>.from_value("ok"))).to_equal("ok")
+
+    it "keeps pending Future<i64> bounded without hanging":
+        val pending_f = Future<i64>.pending()
+        match await_polls(pending_f, 3):
+            case Poll.Pending: expect(true).to_be(true)
+            case Poll.Ready(_): expect("Poll.Ready").to_equal("Poll.Pending")
+
+    it "selects stage await lane deterministically across native and hosted runtimes":
+        expect(stage_await_lane_decide_v1("", "", StageRuntimeKindV1.Hosted) == StageAwaitDecisionV1.Awaited).to_be(true)
+        expect(stage_await_lane_decide_v1("", "", StageRuntimeKindV1.AotNative) == StageAwaitDecisionV1.Direct).to_be(true)
+        expect(stage_await_lane_decide_v1("1", "", StageRuntimeKindV1.AotNative) == StageAwaitDecisionV1.DirectRefused).to_be(true)
+        expect(stage_await_lane_decide_v1("1", "1", StageRuntimeKindV1.AotNative) == StageAwaitDecisionV1.Awaited).to_be(true)

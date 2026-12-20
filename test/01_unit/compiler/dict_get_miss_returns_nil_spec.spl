@@ -1,0 +1,256 @@
+"""
+## Purpose and audience
+
+Executable evidence that `d.get(k)` yields `nil` for a missing key while a
+stored zero / `false` / empty text stays distinguishable from that miss.
+Written for the compiler engineers who own the MIR dict decode arms and for
+reviewers deciding whether a dict change may land without a compiled-lane
+run.
+
+## Operator workflow
+
+Run this spec and confirm the Results line reports 0 failed. The first two
+describes drive real dicts through the interpreter lane; the third describe
+spawns `dict_get_miss_returns_nil_jit_probe.spl` -- a runnable program, so
+it is not subject to the layers that force a spec body onto the
+interpreter -- under each NAMED engine and scores its verdict line.
+
+## Compatibility and limitations
+
+The defect this file is named for is compiled-lane only: the tree-walking
+interpreter has always been correct here, so interpreter-lane examples are
+green both before and after any MIR fix and cannot gate the native lane by
+themselves. The former f64 gap is fixed in the seed (2026-08-18): `d.get(k)` on a MISS for
+`V = f64` yields nil under the JIT as on the interpreter; the last-but-one
+scenario pins both arms as an engine-reach canary. The pure-Simple MIR path
+(`src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`, guardable_value_type)
+still excludes F64 and is unverified until a self-hosted binary runs this probe.
+
+Mechanism: `src/lib/nogc_sync_mut/spec/engine_probe.spl`
+Pattern:   `doc/07_guide/infra/testing/spec_engine_reach.md`
+Guard:     `scripts/check/check-engine-claiming-specs-use-probe.shs`
+
+## Verification guidance and troubleshooting
+
+If the interpreter control arm fails, the probe or harness broke, not
+codegen. If the JIT arm fails, a decode-arm regression landed. If the
+f64 canary goes red on either arm, the nil-vs-float guard regressed.
+"""
+# Lifecycle: research: doc/01_research/language/type_inference/type_inference_architecture.md ; plan: doc/03_plan/language/assurance/aerospace_hardening_plan_2026-08-07.md ; architecture: doc/04_architecture/adr/ADR-004-indexed-access-value-semantics.md ; design: doc/05_design/language/collections/fixed_size_arrays.md
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @manual_section: dict miss vs stored zero
+
+use std.spec.step
+
+use std.spec
+use std.spec.engine_probe.{engine_stdout, is_known_engine}
+
+
+struct Pt:
+    x: i64
+    y: i64
+
+
+describe "Dict.get() miss vs stored zero":
+    # @manual scenario evidence
+    """
+    ## Miss must not look like a stored zero
+
+    `rt_dict_get` signals a miss with the flat-Option nil sentinel. Every
+    decode arm that transforms the raw word used to destroy it natively.
+    """
+
+    it "returns nil for a missing i64 key":
+        # @req REQ-DICT-GET-MISS-001
+        # @capture(protocol_json): get() result for the absent key
+        step("read an absent key from a populated i64 dict")
+        var d: Dict<text, i64> = {}
+        d["a"] = 7
+        expect(d.get("zz") == nil).to_equal(true)
+
+    it "keeps a stored zero distinguishable from a miss":
+        # @req REQ-DICT-GET-MISS-001
+        # @capture(protocol_json): get() results for the stored-zero and absent keys
+        step("read a stored zero and an absent key from the same dict")
+        var d: Dict<text, i64> = {}
+        d["zero"] = 0
+        expect(d.get("zero") == nil).to_equal(false)
+        expect(d.get("absent") == nil).to_equal(true)
+
+    it "applies ?? default only on a miss":
+        # @req REQ-DICT-GET-MISS-001
+        # @capture(protocol_json): ?? results for the stored-zero and absent keys
+        step("read a stored zero and an absent key through the ?? operator")
+        var d: Dict<text, i64> = {}
+        d["zero"] = 0
+        expect(d.get("absent") ?? -77).to_equal(-77)  # oracle: a miss yields the caller default, so the sentinel shows up verbatim
+        expect(d.get("zero") ?? -77).to_equal(0)  # oracle: a stored zero is a hit, so the default must NOT replace it
+
+    it "returns nil for a missing text key":
+        # @req REQ-DICT-GET-MISS-001
+        # @capture(protocol_json): get() results for the text-valued dict
+        step("read an absent key from a populated text dict")
+        var t: Dict<text, text> = {}
+        t["k"] = "yes"
+        expect(t.get("zz") == nil).to_equal(true)
+        expect(t.get("k") == nil).to_equal(false)
+
+    it "applies ?? default only on a miss for text values":
+        # @req REQ-DICT-GET-MISS-001
+        # @capture(protocol_json): ?? results for the text-valued dict
+        step("Verify: applies ?? default only on a miss for text values")
+        var t: Dict<text, text> = {}
+        t["k"] = "yes"
+        expect(t.get("zz") ?? "DEFAULT").to_equal("DEFAULT")
+        expect(t.get("k") ?? "DEFAULT").to_equal("yes")
+
+    it "keeps a stored true distinguishable from a miss":
+        # @req REQ-DICT-GET-MISS-001
+        # @capture(protocol_json): get() results for the bool-valued dict
+        step("read stored true, stored false and an absent key from a bool dict")
+        var b: Dict<text, bool> = {}
+        b["t"] = true
+        b["f"] = false
+        expect(b.get("t") == nil).to_equal(false)
+        expect(b.get("f") == nil).to_equal(false)
+        expect(b.get("zz") == nil).to_equal(true)
+
+    it "returns the correct hit for a struct-valued dict":
+        # @req REQ-DICT-GET-MISS-001
+        # @capture(protocol_json): decoded struct payload from the hit
+        step("Verify: returns the correct hit for a struct-valued dict")
+        var s: Dict<i64, Pt> = {}
+        s[1] = Pt(x: 3, y: 4)
+        val hit = s.get(1)
+        if val hv = hit:
+            expect(hv.x).to_equal(3)  # oracle: the stored payload's x field, uncorrupted by the flat-Option decode
+            expect(hv.y).to_equal(4)  # oracle: the stored payload's y field, uncorrupted by the flat-Option decode
+        else:
+            assert_true(false, "expected a hit, got nil")
+
+    it "returns nil for an f64-valued miss (interpreter lane)":
+        # @req REQ-DICT-GET-MISS-001
+        # @capture(protocol_json): f64 miss/hit decode results on the interpreter lane
+        step("Verify: returns nil for an f64-valued miss (interpreter lane)")
+        """
+        `d.get(k)` on a MISS for `V = f64` is a documented, still-open gap
+        (dict_native_pitfalls.md's truth table, and the deliberate exclusion
+        comment at
+        src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl:987-990):
+        `rt_value_as_float` cannot round-trip the flat-Option nil sentinel
+        `RT_NIL == 3` through a float bit pattern, so `dict_get_preserve_flat_nil`
+        (expr_dispatch.spl:991) deliberately does NOT guard the F64 decode arm.
+        Verified live 2026-08-07 with `bin/simple run` (Cranelift JIT, the
+        native-codegen lane -- see .claude/rules/testing.md "run and test are
+        DIFFERENT ENGINES"): a miss decodes to a real float bit pattern instead
+        of nil, so `== nil` is false. This assertion documents the CORRECT
+        interpreter-lane contract (which has always worked) -- it is NOT a gate
+        for the native lane, exactly like the miss-lane note above.
+        """
+        var f: Dict<text, f64> = {}
+        f["pi"] = 3.5
+        expect(f.get("zz") == nil).to_equal(true)
+        expect(f.get("pi") == nil).to_equal(false)
+
+
+describe "Dict.len() on the native lane":
+    """
+    ## Count must be the real entry count
+
+    `.len()` returned -1 natively for a while (see
+    doc/08_tracking/bug/native_dict_len_returns_minus_one_2026-07-27.md).
+    """
+
+    it "counts a local dict":
+        # @req REQ-DICT-GET-MISS-002
+        # @capture(protocol_json): len() for the two-entry local dict
+        step("count a two-entry local dict")
+        var d: Dict<text, i64> = {}
+        d["a"] = 7
+        d["b"] = 0
+        expect(d.len()).to_equal(2)  # oracle: the dict holds exactly the a and b entries
+
+    it "counts a dict passed as a parameter":
+        # @req REQ-DICT-GET-MISS-002
+        # @capture(protocol_json): len() observed across a call boundary
+        step("count the same two-entry dict through a parameter pass")
+        var d: Dict<text, i64> = {}
+        d["a"] = 7
+        d["b"] = 0
+        expect(dict_len_of(d)).to_equal(2)  # oracle: the count must survive a call boundary, not just local access
+
+
+fn dict_len_of(d: Dict<text, i64>) -> i64:
+    d.len()
+
+
+# ============================================================================
+# Compiled-lane assertion (out of process) -- added 2026-08-09
+# ============================================================================
+#
+# Everything ABOVE this line runs on the tree-walking interpreter and always
+# did. `describe` / `it` / `expect` are Rust interpreter intrinsics with no
+# codegen lowering, and a spec file has no `fn main`, so the driver routes it
+# to `evaluate_module` no matter what SIMPLE_EXECUTION_MODE says. The defect
+# this file is named for is compiled-lane only, so the examples above could
+# not have caught it -- and did not.
+#
+# The block below asserts the SAME contracts against a NAMED engine by
+# spawning a runnable probe out of process and scoring its verdict LINE (not
+# its exit code -- a codegen panic and a clean failure both exit non-zero).
+
+val _PROBE = "test/01_unit/compiler/dict_get_miss_returns_nil_jit_probe.spl"
+val _PASS = "PROBE VERDICT: PASS"
+
+describe "Dict.get() miss decoding holds on the JIT lane (out of process)":
+    """
+    As a compiler maintainer, I need the dict miss/hit decode contract pinned
+    to a NAMED engine, so that a compiled-lane-only regression cannot pass
+    review behind a spec that only ever ran on the interpreter.
+
+    Mechanism: src/lib/nogc_sync_mut/spec/engine_probe.spl
+    Pattern:   doc/07_guide/infra/testing/spec_engine_reach.md
+    """
+
+    it "passes the probe under the interpreter":
+        # @req REQ-DICT-GET-MISS-003
+        # @capture(protocol_json): interpreter-arm probe verdict line
+        step("Verify: passes the probe under the interpreter")
+        # Control column. The interpreter was correct throughout, so this arm
+        # failing means the probe or the harness broke, not codegen.
+        expect(engine_stdout(_PROBE, "interpret")).to_contain(_PASS)
+
+    it "passes the probe under the cranelift JIT":
+        # @req REQ-DICT-GET-MISS-003
+        # @capture(protocol_json): JIT-arm probe verdict line
+        step("Verify: passes the probe under the cranelift JIT")
+        # The arm that carries the weight: stored-zero / stored-false /
+        # stored-empty-text must stay distinguishable from a miss, and
+        # keys().len() must not report -1, when the decode arms are actually
+        # compiled rather than interpreted.
+        expect(engine_stdout(_PROBE, "jit")).to_contain(_PASS)
+
+    it "returns nil for an f64-valued miss on both the interpreter and the JIT":
+        # @req REQ-DICT-GET-MISS-003
+        # @capture(protocol_json): F64MISS verdict lines from both engine arms
+        step("Verify: returns nil for an f64-valued miss on both the interpreter and the JIT")
+        # RESOLVED 2026-08-18 in the seed (lowering_expr_ops.rs float-vs-nil arm,
+        # compares against the f64 whose BITS are the nil word). Both arms must
+        # answer true; asserting BOTH proves each arm reached the engine it names.
+        # The pure-Simple MIR path (expr_dispatch.spl guardable_value_type) still
+        # excludes F64 -- not reachable from this probe until a self-hosted binary
+        # runs it; see dict_native_pitfalls.md.
+        expect(engine_stdout(_PROBE, "interpret")).to_contain("PROBE F64MISS: true")
+        expect(engine_stdout(_PROBE, "jit")).to_contain("PROBE F64MISS: true")
+
+    it "rejects an unrecognised engine name instead of silently using the JIT":
+        # @req REQ-DICT-GET-MISS-003
+        # @capture(protocol_json): engine-name admission results
+        step("Verify: rejects an unrecognised engine name instead of silently using the JIT")
+        # SIMPLE_EXECUTION_MODE falls back to the JIT on any unknown value, so
+        # a typo like "interp" would make an A/B comparison look like
+        # agreement between two identical JIT runs.
+        assert_false(is_known_engine("interp"))
+        assert_false(is_known_engine("native"))
+        assert_true(is_known_engine("jit"))
+        assert_true(is_known_engine("interpret"))

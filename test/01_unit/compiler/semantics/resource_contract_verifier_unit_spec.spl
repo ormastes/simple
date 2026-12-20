@@ -1,0 +1,444 @@
+"""
+## Purpose and audience
+Unit specification of the pure helpers and the three-valued decision procedure
+in `resource_contract_verifier_v1.spl`, for the owners of the static cost
+analysis who must keep "unproved" from ever being reported as "violated".
+The helpers (degree, log power, constant folding, rendering, class labels,
+regime lattices, severity) are pinned one expression shape at a time; the
+verifier is then driven through every guard that separates Refuted, Verified
+and Unproved.
+
+## Operator workflow
+Run `<seed> test test/01_unit/compiler/semantics/resource_contract_verifier_unit_spec.spl`.
+Complements `resource_contract_and_baseline_spec.spl`, which tells the
+end-to-end story; this file pins each branch so a failure names the guard.
+
+## Compatibility and limitations
+Expressions and evidence are hand-built; no HIR is analysed. Rule codes are
+PERF-CONTRACT-001 (refuted) and PERF-CONTRACT-002 (unproved).
+
+## Verification guidance and troubleshooting
+A helper scenario failing means a cost-class computation changed. A verdict
+scenario failing names the evidence field (origin, status, relation, regime,
+resource) whose guard stopped or started blocking a verdict.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: resource-contract-verifier
+
+use std.spec.*
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    PerfResourceDimension, BoundRelation, BoundRegime, AnalysisResultStatus,
+    BoundOrigin, SizeMeasureKind, CostExprV1, BoundEvidenceV1,
+    FunctionCostSummaryV1, ContractVerificationVerdict, ResourceContractCheckV1
+}
+use compiler.semantics.perf.resource_contract_verifier_v1.{
+    DeclaredResourceContractV1, OperationCounterSampleV1,
+    cost_expr_has_unknown_v1, cost_expr_degree_v1, cost_expr_log_power_v1,
+    cost_expr_const_value_v1, render_cost_expr_v1, asymptotic_class_label_v1,
+    regime_satisfies_upper_contract_v1, regime_refutes_lower_contract_v1,
+    contract_check_severity_v1, verify_resource_contract_v1,
+    verify_function_resource_contract_v1
+}
+
+fn rv_n() -> CostExprV1:
+    CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length)
+
+fn rv_m() -> CostExprV1:
+    CostExprV1.Size(param_name: "m", measure: SizeMeasureKind.ByteLength)
+
+fn rv_c(value: i64) -> CostExprV1:
+    CostExprV1.Const(value: value)
+
+fn rv_unknown() -> CostExprV1:
+    CostExprV1.UnknownTerm(reason: "opaque call")
+
+fn rv_log(inner: CostExprV1) -> CostExprV1:
+    CostExprV1.LogBound(inner: inner)
+
+fn rv_mul(factors: [CostExprV1]) -> CostExprV1:
+    CostExprV1.Multiply(factors: factors)
+
+fn rv_add(terms: [CostExprV1]) -> CostExprV1:
+    CostExprV1.Add(terms: terms)
+
+fn rv_max(branches: [CostExprV1]) -> CostExprV1:
+    CostExprV1.Maximum(branches: branches)
+
+fn rv_contract(max_bound: CostExprV1, degree: i64, limit: Option<i64>, regime: BoundRegime, strict: bool) -> DeclaredResourceContractV1:
+    DeclaredResourceContractV1(
+        function_id: "pkg.f", resource: PerfResourceDimension.Work,
+        max_bound: max_bound, max_degree: degree, concrete_op_limit: limit,
+        required_regime: regime, strict_verification: strict)
+
+fn rv_linear_contract() -> DeclaredResourceContractV1:
+    rv_contract(rv_n(), 1, Option.None, BoundRegime.WorstCase, false)
+
+fn rv_ev(expr: CostExprV1, relation: BoundRelation, regime: BoundRegime, status: AnalysisResultStatus, origin: BoundOrigin) -> BoundEvidenceV1:
+    BoundEvidenceV1(
+        resource: PerfResourceDimension.Work, expression: expr,
+        rendered_expression: "shown", relation: relation, regime: regime,
+        model_id: "m", assumptions: [], status: status, origin: origin,
+        provenance_id: "prov-1")
+
+fn rv_good(expr: CostExprV1, relation: BoundRelation) -> BoundEvidenceV1:
+    rv_ev(expr, relation, BoundRegime.WorstCase, AnalysisResultStatus.Complete, BoundOrigin.Inferred)
+
+fn rv_sample(ops: i64) -> OperationCounterSampleV1:
+    OperationCounterSampleV1(
+        function_id: "pkg.f", resource: PerfResourceDimension.Work,
+        counter_name: "steps", workload_label: "big", observed_ops: ops,
+        origin: BoundOrigin.Measured, opt_in_enabled: true)
+
+fn rv_verdict(contract: DeclaredResourceContractV1, bounds: [BoundEvidenceV1], samples: [OperationCounterSampleV1]) -> text:
+    verify_resource_contract_v1(contract, bounds, samples).verdict.name()
+
+fn rv_reason(contract: DeclaredResourceContractV1, bounds: [BoundEvidenceV1]) -> text:
+    verify_resource_contract_v1(contract, bounds, []).witness_or_reason
+
+fn rv_const(expr: CostExprV1) -> i64:
+    match cost_expr_const_value_v1(expr):
+        case Option.Some(v): v
+        case Option.None: -999
+
+fn rv_summary(function_id: text, bounds: [BoundEvidenceV1]) -> FunctionCostSummaryV1:
+    FunctionCostSummaryV1(
+        function_id: function_id, function_symbol_id: 1, semantic_revision: "r1",
+        size_parameters: [], size_relations: [], resource_bounds: bounds,
+        output_cardinality: rv_c(1), callback_cost_parameters: [],
+        effects_summary_id: "e", assumptions: [], unresolved_terms: [],
+        dependency_summary_hashes: [], implementation_digest: "d",
+        provenance_root: "p", provenance_nodes: [], analyzer_version: "a",
+        model_version: "m", configuration_fingerprint: "c")
+
+describe "cost expression shape helpers":
+    it "detects an unknown term anywhere in an expression tree":
+        # @req REQ-012
+        # @capture(statistics): unknown-term verdict per expression shape
+        step("Ask each expression shape whether it contains an unknown term")
+        expect(cost_expr_has_unknown_v1(rv_c(3))).to_equal(false)
+        expect(cost_expr_has_unknown_v1(rv_n())).to_equal(false)
+        expect(cost_expr_has_unknown_v1(rv_unknown())).to_equal(true)
+        expect(cost_expr_has_unknown_v1(rv_add([rv_n(), rv_unknown()]))).to_equal(true)  # oracle: an unknown addend poisons the sum
+        expect(cost_expr_has_unknown_v1(rv_add([rv_n(), rv_c(1)]))).to_equal(false)
+        expect(cost_expr_has_unknown_v1(rv_mul([rv_n(), rv_unknown()]))).to_equal(true)  # oracle: an unknown factor poisons the product
+        expect(cost_expr_has_unknown_v1(rv_mul([rv_n(), rv_m()]))).to_equal(false)
+        expect(cost_expr_has_unknown_v1(rv_max([rv_n(), rv_unknown()]))).to_equal(true)  # oracle: an unknown branch poisons the maximum
+        expect(cost_expr_has_unknown_v1(rv_max([rv_n()]))).to_equal(false)
+        expect(cost_expr_has_unknown_v1(rv_log(rv_unknown()))).to_equal(true)
+        expect(cost_expr_has_unknown_v1(CostExprV1.TriangularSum(outer: rv_unknown()))).to_equal(true)
+        expect(cost_expr_has_unknown_v1(CostExprV1.AggregateSize(group_count: rv_n(), total_elements: rv_unknown()))).to_equal(true)  # oracle: either aggregate side can be unknown
+        expect(cost_expr_has_unknown_v1(CostExprV1.AggregateSize(group_count: rv_unknown(), total_elements: rv_n()))).to_equal(true)
+        expect(cost_expr_has_unknown_v1(CostExprV1.AggregateSize(group_count: rv_n(), total_elements: rv_m()))).to_equal(false)
+        expect(cost_expr_has_unknown_v1(CostExprV1.KnownCalleeCost(callee_id: "g", substituted: rv_unknown()))).to_equal(true)
+        expect(cost_expr_has_unknown_v1(CostExprV1.CallbackTerm(callback_param: "cb", invocations: rv_unknown(), body_cost: rv_n()))).to_equal(true)
+        expect(cost_expr_has_unknown_v1(CostExprV1.CallbackTerm(callback_param: "cb", invocations: rv_n(), body_cost: rv_unknown()))).to_equal(true)
+        expect(cost_expr_has_unknown_v1(CostExprV1.CallbackTerm(callback_param: "cb", invocations: rv_n(), body_cost: rv_c(1)))).to_equal(false)
+
+    it "computes the polynomial degree of every expression shape":
+        # @req REQ-012
+        # @capture(statistics): degree per expression shape
+        step("Compute degree for leaves, sums, products and wrappers")
+        expect(cost_expr_degree_v1(rv_c(9))).to_equal(0)  # oracle: a constant has degree zero
+        expect(cost_expr_degree_v1(rv_n())).to_equal(1)  # oracle: one size parameter is degree one
+        expect(cost_expr_degree_v1(rv_add([rv_n(), rv_mul([rv_n(), rv_m()])]))).to_equal(2)  # oracle: a sum takes the larger term, n*m is degree 2
+        expect(cost_expr_degree_v1(rv_add([rv_mul([rv_n(), rv_m()]), rv_n()]))).to_equal(2)  # oracle: term order does not change the maximum
+        expect(cost_expr_degree_v1(rv_mul([rv_n(), rv_n(), rv_n()]))).to_equal(3)  # oracle: degrees add under multiplication
+        expect(cost_expr_degree_v1(rv_max([rv_c(1), rv_mul([rv_n(), rv_n()]), rv_n()]))).to_equal(2)  # oracle: a maximum takes the highest branch degree
+        expect(cost_expr_degree_v1(rv_max([rv_mul([rv_n(), rv_n()]), rv_n()]))).to_equal(2)  # oracle: the n*n branch is degree two whichever branch comes first
+        expect(cost_expr_degree_v1(rv_log(rv_n()))).to_equal(0)  # oracle: a logarithm is below any polynomial degree
+        expect(cost_expr_degree_v1(CostExprV1.TriangularSum(outer: rv_n()))).to_equal(2)  # oracle: sum of 1..n is quadratic
+        expect(cost_expr_degree_v1(CostExprV1.TriangularSum(outer: rv_c(5)))).to_equal(0)  # oracle: a constant outer bound stays constant
+        expect(cost_expr_degree_v1(CostExprV1.AggregateSize(group_count: rv_n(), total_elements: rv_mul([rv_n(), rv_m()])))).to_equal(2)  # oracle: aggregate takes the larger of its two sides
+        expect(cost_expr_degree_v1(CostExprV1.AggregateSize(group_count: rv_mul([rv_n(), rv_m()]), total_elements: rv_n()))).to_equal(2)  # oracle: the larger side is the group count here, degree two
+        expect(cost_expr_degree_v1(CostExprV1.KnownCalleeCost(callee_id: "g", substituted: rv_n()))).to_equal(1)  # oracle: a known callee costs what its substituted expression costs
+        expect(cost_expr_degree_v1(CostExprV1.CallbackTerm(callback_param: "cb", invocations: rv_n(), body_cost: rv_n()))).to_equal(2)  # oracle: invocations times body cost multiplies degrees
+        expect(cost_expr_degree_v1(rv_unknown())).to_equal(0)  # oracle: an unknown term contributes no degree
+
+    it "computes the logarithm power of every expression shape":
+        # @req REQ-012
+        # @capture(statistics): log power per expression shape
+        step("Compute log power for leaves, wrappers and combinations")
+        expect(cost_expr_log_power_v1(rv_c(2))).to_equal(0)  # oracle: constants carry no log factor
+        expect(cost_expr_log_power_v1(rv_n())).to_equal(0)  # oracle: a bare size carries no log factor
+        expect(cost_expr_log_power_v1(rv_log(rv_n()))).to_equal(1)  # oracle: log of a size is one log factor
+        expect(cost_expr_log_power_v1(rv_log(rv_log(rv_c(2))))).to_equal(0)  # oracle: log of a constant adds no factor
+        expect(cost_expr_log_power_v1(rv_log(rv_log(rv_n())))).to_equal(1)  # oracle: the inner log has degree 0 but log power 1, so the outer still counts one
+        expect(cost_expr_log_power_v1(rv_mul([rv_n(), rv_log(rv_n())]))).to_equal(1)  # oracle: n log n has one log factor
+        expect(cost_expr_log_power_v1(rv_mul([rv_log(rv_n()), rv_log(rv_m())]))).to_equal(2)  # oracle: log powers add under multiplication
+        step("Compute log power of sums and maxima, which only count the leading degree")
+        val leading_log = rv_mul([rv_n(), rv_log(rv_n())])
+        expect(cost_expr_log_power_v1(rv_add([rv_n(), leading_log]))).to_equal(1)  # oracle: both terms have degree 1; the one with a log wins
+        expect(cost_expr_log_power_v1(rv_add([leading_log, rv_n()]))).to_equal(1)  # oracle: a later term with a lower log does not lower the result
+        expect(cost_expr_log_power_v1(rv_add([rv_log(rv_n()), rv_mul([rv_n(), rv_n()])]))).to_equal(0)  # oracle: the log term is below the leading degree 2 term
+        expect(cost_expr_log_power_v1(rv_max([rv_n(), leading_log]))).to_equal(1)  # oracle: the n log n branch ties on degree and brings one log factor
+        expect(cost_expr_log_power_v1(rv_max([leading_log, rv_n()]))).to_equal(1)  # oracle: branch order does not matter
+        expect(cost_expr_log_power_v1(rv_max([rv_log(rv_n()), rv_mul([rv_n(), rv_n()])]))).to_equal(0)  # oracle: the log-only branch has lower degree than n*n so only n*n counts, with no log
+        step("Compute log power of triangular, aggregate, callee, callback and unknown terms")
+        expect(cost_expr_log_power_v1(CostExprV1.TriangularSum(outer: rv_log(rv_n())))).to_equal(2)  # oracle: the triangular sum doubles the outer log power
+        expect(cost_expr_log_power_v1(CostExprV1.AggregateSize(group_count: rv_log(rv_n()), total_elements: rv_n()))).to_equal(1)  # oracle: the group-count side carries the single log factor
+        expect(cost_expr_log_power_v1(CostExprV1.AggregateSize(group_count: rv_n(), total_elements: rv_log(rv_n())))).to_equal(1)  # oracle: aggregate takes the larger log power of its sides
+        expect(cost_expr_log_power_v1(CostExprV1.KnownCalleeCost(callee_id: "g", substituted: rv_log(rv_n())))).to_equal(1)  # oracle: a known callee carries its substituted log power
+        expect(cost_expr_log_power_v1(CostExprV1.CallbackTerm(callback_param: "cb", invocations: rv_log(rv_n()), body_cost: rv_log(rv_m())))).to_equal(2)  # oracle: invocations and body each carry one log factor, and powers add
+        expect(cost_expr_log_power_v1(rv_unknown())).to_equal(0)  # oracle: an unknown term contributes no log factor
+
+    it "folds constant expressions and refuses anything symbolic":
+        # @req REQ-012
+        # @capture(statistics): folded value or the -999 sentinel per shape
+        step("Fold sums, products and maxima of constants")
+        expect(rv_const(rv_c(7))).to_equal(7)  # oracle: a constant folds to itself
+        expect(rv_const(rv_add([rv_c(2), rv_c(3)]))).to_equal(5)  # oracle: 2 + 3
+        expect(rv_const(rv_mul([rv_c(2), rv_c(3), rv_c(4)]))).to_equal(24)  # oracle: 2 * 3 * 4
+        expect(rv_const(rv_max([rv_c(2), rv_c(9), rv_c(5)]))).to_equal(9)  # oracle: the largest branch
+        expect(rv_const(rv_max([rv_c(9), rv_c(2)]))).to_equal(9)  # oracle: a later smaller branch does not replace the best
+        expect(rv_const(rv_max([rv_c(-4), rv_c(-9)]))).to_equal(-4)  # oracle: the first branch seeds the maximum even when negative
+        expect(rv_const(rv_max([]))).to_equal(0)  # oracle: an empty maximum folds to zero
+        expect(rv_const(CostExprV1.KnownCalleeCost(callee_id: "g", substituted: rv_c(6)))).to_equal(6)  # oracle: a known callee folds to its substituted constant
+        step("Refuse symbolic operands in every combinator")
+        expect(rv_const(rv_n())).to_equal(-999)  # oracle: -999 is this spec's sentinel for "does not fold"
+        expect(rv_const(rv_add([rv_c(1), rv_n()]))).to_equal(-999)  # oracle: sentinel, a symbolic term blocks folding
+        expect(rv_const(rv_mul([rv_c(1), rv_n()]))).to_equal(-999)  # oracle: sentinel, a symbolic factor blocks folding
+        expect(rv_const(rv_max([rv_c(1), rv_n()]))).to_equal(-999)  # oracle: sentinel, a symbolic branch blocks folding
+        expect(rv_const(rv_log(rv_c(2)))).to_equal(-999)  # oracle: a logarithm is not folded
+
+    it "renders every expression shape deterministically":
+        # @req REQ-012
+        # @capture(statistics): rendered text per expression shape
+        step("Render leaves, combinators and wrappers")
+        expect(render_cost_expr_v1(rv_c(4))).to_equal("4")
+        expect(render_cost_expr_v1(rv_n())).to_equal("length(n)")
+        expect(render_cost_expr_v1(rv_add([]))).to_equal("0")  # oracle: an empty sum renders as its identity
+        expect(render_cost_expr_v1(rv_add([rv_n(), rv_c(1)]))).to_equal("length(n) + 1")
+        expect(render_cost_expr_v1(rv_mul([]))).to_equal("1")  # oracle: an empty product renders as its identity
+        expect(render_cost_expr_v1(rv_mul([rv_n(), rv_m()]))).to_equal("length(n) * bytes(m)")
+        expect(render_cost_expr_v1(rv_max([rv_n(), rv_c(2)]))).to_equal("max(length(n), 2)")
+        expect(render_cost_expr_v1(rv_log(rv_n()))).to_equal("log(length(n))")
+        expect(render_cost_expr_v1(CostExprV1.TriangularSum(outer: rv_n()))).to_equal("triangular_sum(length(n))")
+        expect(render_cost_expr_v1(CostExprV1.AggregateSize(group_count: rv_n(), total_elements: rv_m()))).to_equal("length(n) + bytes(m)")
+        expect(render_cost_expr_v1(CostExprV1.KnownCalleeCost(callee_id: "g", substituted: rv_n()))).to_equal("g[length(n)]")
+        expect(render_cost_expr_v1(CostExprV1.CallbackTerm(callback_param: "cb", invocations: rv_n(), body_cost: rv_c(1)))).to_equal("length(n) * callback(cb: 1)")
+        expect(render_cost_expr_v1(rv_unknown())).to_equal("unknown(opaque call)")
+
+    it "labels asymptotic classes":
+        # @req REQ-012
+        # @capture(statistics): label per (degree, log power)
+        step("Label each named class and the polynomial fallbacks")
+        expect(asymptotic_class_label_v1(0, 0)).to_equal("constant")
+        expect(asymptotic_class_label_v1(-1, 0)).to_equal("constant")  # oracle: a non-positive degree with no log is still constant
+        expect(asymptotic_class_label_v1(0, 1)).to_equal("logarithmic")
+        expect(asymptotic_class_label_v1(1, 0)).to_equal("linear")
+        expect(asymptotic_class_label_v1(1, 1)).to_equal("linearithmic")
+        expect(asymptotic_class_label_v1(2, 0)).to_equal("quadratic")
+        expect(asymptotic_class_label_v1(3, 0)).to_equal("cubic")
+        expect(asymptotic_class_label_v1(4, 0)).to_equal("polynomial(degree=4)")  # oracle: degree 4 has no special name
+        expect(asymptotic_class_label_v1(2, 1)).to_equal("polynomial(degree=2,log=1)")  # oracle: quadratic with a log factor is not named
+        expect(asymptotic_class_label_v1(0, 2)).to_equal("polynomial(degree=0,log=2)")
+        expect(asymptotic_class_label_v1(1, 2)).to_equal("polynomial(degree=1,log=2)")  # oracle: linear with two log factors is not a named class
+        expect(asymptotic_class_label_v1(3, 1)).to_equal("polynomial(degree=3,log=1)")  # oracle: cubic with a log factor is not the named cubic
+
+describe "regime lattices and severity":
+    it "lets stronger regimes satisfy weaker upper-bound requirements only":
+        # @req REQ-012
+        # @capture(statistics): satisfaction matrix of evidence regime against required regime
+        step("Check evidence regimes against each required regime")
+        expect(regime_satisfies_upper_contract_v1(BoundRegime.WorstCase, BoundRegime.WorstCase)).to_equal(true)
+        expect(regime_satisfies_upper_contract_v1(BoundRegime.Expected, BoundRegime.WorstCase)).to_equal(false)  # oracle: an expected bound says nothing about the worst case
+        expect(regime_satisfies_upper_contract_v1(BoundRegime.WorstCase, BoundRegime.Amortized)).to_equal(true)
+        expect(regime_satisfies_upper_contract_v1(BoundRegime.Amortized, BoundRegime.Amortized)).to_equal(true)
+        expect(regime_satisfies_upper_contract_v1(BoundRegime.Expected, BoundRegime.Amortized)).to_equal(false)
+        expect(regime_satisfies_upper_contract_v1(BoundRegime.WorstCase, BoundRegime.Expected)).to_equal(true)
+        expect(regime_satisfies_upper_contract_v1(BoundRegime.Expected, BoundRegime.Expected)).to_equal(true)
+        expect(regime_satisfies_upper_contract_v1(BoundRegime.Amortized, BoundRegime.Expected)).to_equal(false)
+        expect(regime_satisfies_upper_contract_v1(BoundRegime.Amortized, BoundRegime.ExpectedAmortized)).to_equal(true)  # oracle: the weakest requirement accepts any regime
+
+    it "refutes only with a lower bound that holds in the required regime":
+        # @req REQ-012
+        # @capture(statistics): refutation matrix
+        step("Check lower-bound evidence regimes against each required regime")
+        expect(regime_refutes_lower_contract_v1(BoundRegime.Expected, BoundRegime.WorstCase)).to_equal(true)  # oracle: any lower bound is a worst-case witness
+        expect(regime_refutes_lower_contract_v1(BoundRegime.Expected, BoundRegime.Expected)).to_equal(true)
+        expect(regime_refutes_lower_contract_v1(BoundRegime.ExpectedAmortized, BoundRegime.Expected)).to_equal(true)
+        expect(regime_refutes_lower_contract_v1(BoundRegime.WorstCase, BoundRegime.Expected)).to_equal(false)
+        expect(regime_refutes_lower_contract_v1(BoundRegime.Amortized, BoundRegime.Amortized)).to_equal(true)
+        expect(regime_refutes_lower_contract_v1(BoundRegime.ExpectedAmortized, BoundRegime.Amortized)).to_equal(true)
+        expect(regime_refutes_lower_contract_v1(BoundRegime.Expected, BoundRegime.Amortized)).to_equal(false)
+        expect(regime_refutes_lower_contract_v1(BoundRegime.ExpectedAmortized, BoundRegime.ExpectedAmortized)).to_equal(true)
+        expect(regime_refutes_lower_contract_v1(BoundRegime.WorstCase, BoundRegime.ExpectedAmortized)).to_equal(false)
+
+    it "maps verdicts to severities, escalating unproved only under strict verification":
+        # @req REQ-012
+        # @capture(statistics): severity per verdict and strictness
+        step("Map each verdict")
+        val base = verify_resource_contract_v1(rv_linear_contract(), [rv_good(rv_n(), BoundRelation.UpperBound)], [])
+        expect(contract_check_severity_v1(base)).to_equal("ok")
+        val refuted = verify_resource_contract_v1(rv_linear_contract(), [rv_good(rv_mul([rv_n(), rv_n()]), BoundRelation.LowerBound)], [])
+        expect(contract_check_severity_v1(refuted)).to_equal("error")
+        val lax = verify_resource_contract_v1(rv_linear_contract(), [], [])
+        expect(contract_check_severity_v1(lax)).to_equal("warning")  # oracle: unproved is a warning when not strict
+        val strict = verify_resource_contract_v1(rv_contract(rv_n(), 1, Option.None, BoundRegime.WorstCase, true), [], [])
+        expect(contract_check_severity_v1(strict)).to_equal("error")  # oracle: strict verification turns unproved into an error
+
+describe "contract verification: refutation":
+    it "refutes with a measured counter only when every sample guard holds":
+        # @req REQ-012
+        # @capture(statistics): verdict per sample defect
+        step("Declare a concrete limit of 100 operations and feed samples that each break one guard")
+        val limited = rv_contract(rv_n(), 1, Option.Some(100), BoundRegime.WorstCase, false)
+        expect(rv_verdict(limited, [], [rv_sample(101)])).to_equal("Refuted")  # oracle: 101 operations exceed the 100 limit
+        expect(rv_verdict(limited, [], [rv_sample(100)])).to_equal("Unproved")  # oracle: exactly the limit is not an excess
+        var off = rv_sample(500)
+        off.opt_in_enabled = false
+        expect(rv_verdict(limited, [], [off])).to_equal("Unproved")  # oracle: samples count only when opted in
+        var heuristic = rv_sample(500)
+        heuristic.origin = BoundOrigin.Heuristic
+        expect(rv_verdict(limited, [], [heuristic])).to_equal("Unproved")  # oracle: only Measured samples may refute
+        var other_fn = rv_sample(500)
+        other_fn.function_id = "pkg.other"
+        expect(rv_verdict(limited, [], [other_fn])).to_equal("Unproved")  # oracle: a sample of another function is irrelevant
+        var other_resource = rv_sample(500)
+        other_resource.resource = PerfResourceDimension.IoCalls
+        expect(rv_verdict(limited, [], [other_resource])).to_equal("Unproved")  # oracle: a sample of another resource is irrelevant
+        step("Check the refutation text and a non-worst-case regime that ignores samples")
+        val check = verify_resource_contract_v1(limited, [], [rv_sample(101)])
+        expect(check.rule_code).to_equal("PERF-CONTRACT-001")
+        expect(check.explanation).to_contain("steps")
+        expect(check.witness_or_reason).to_contain("workload=big")
+        val amortized = rv_contract(rv_n(), 1, Option.Some(100), BoundRegime.Amortized, false)
+        expect(rv_verdict(amortized, [], [rv_sample(101)])).to_equal("Unproved")  # oracle: one run cannot witness an amortized budget
+        step("Give no concrete limit at all")
+        expect(rv_verdict(rv_linear_contract(), [], [rv_sample(101)])).to_equal("Unproved")  # oracle: without a limit samples have nothing to exceed
+
+    it "refutes with trusted complete lower bounds that exceed the declared class":
+        # @req REQ-012
+        # @capture(statistics): verdict per static evidence defect
+        step("Offer a quadratic lower bound against a linear contract, then break one guard at a time")
+        val quad = rv_mul([rv_n(), rv_n()])
+        expect(rv_verdict(rv_linear_contract(), [rv_good(quad, BoundRelation.LowerBound)], [])).to_equal("Refuted")  # oracle: degree 2 exceeds declared degree 1
+        expect(rv_verdict(rv_linear_contract(), [rv_good(quad, BoundRelation.Exact)], [])).to_equal("Refuted")
+        expect(rv_verdict(rv_linear_contract(), [rv_good(quad, BoundRelation.TightBound)], [])).to_equal("Refuted")
+        expect(rv_verdict(rv_linear_contract(), [rv_good(quad, BoundRelation.UpperBound)], [])).to_equal("Unproved")  # oracle: an upper bound never witnesses a violation
+        expect(rv_verdict(rv_linear_contract(), [rv_good(quad, BoundRelation.Estimate)], [])).to_equal("Unproved")
+        val partial = rv_ev(quad, BoundRelation.LowerBound, BoundRegime.WorstCase, AnalysisResultStatus.Partial, BoundOrigin.Inferred)
+        expect(rv_verdict(rv_linear_contract(), [partial], [])).to_equal("Unproved")  # oracle: incomplete analysis cannot refute
+        val unknown_inside = rv_good(rv_add([quad, rv_unknown()]), BoundRelation.LowerBound)
+        expect(rv_verdict(rv_linear_contract(), [unknown_inside], [])).to_equal("Unproved")  # oracle: an unknown term cannot refute
+        val heuristic = rv_ev(quad, BoundRelation.LowerBound, BoundRegime.WorstCase, AnalysisResultStatus.Complete, BoundOrigin.Heuristic)
+        expect(rv_verdict(rv_linear_contract(), [heuristic], [])).to_equal("Unproved")  # oracle: heuristic origin is not trusted
+        val imported = rv_ev(quad, BoundRelation.LowerBound, BoundRegime.WorstCase, AnalysisResultStatus.Complete, BoundOrigin.ImportedContract)
+        expect(rv_verdict(rv_linear_contract(), [imported], [])).to_equal("Refuted")  # oracle: an imported contract is a trusted origin
+        val expected_regime = rv_ev(quad, BoundRelation.LowerBound, BoundRegime.WorstCase, AnalysisResultStatus.Complete, BoundOrigin.Inferred)
+        val expected_contract = rv_contract(rv_n(), 1, Option.None, BoundRegime.Expected, false)
+        expect(rv_verdict(expected_contract, [expected_regime], [])).to_equal("Unproved")  # oracle: a worst-case lower bound does not refute an expected-time contract
+        step("Refute by log power at equal degree and stay quiet when the bound fits")
+        val nlogn = rv_mul([rv_n(), rv_log(rv_n())])
+        expect(rv_verdict(rv_linear_contract(), [rv_good(nlogn, BoundRelation.LowerBound)], [])).to_equal("Refuted")  # oracle: n log n exceeds linear at equal degree
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_n(), BoundRelation.LowerBound)], [])).to_equal("Unproved")  # oracle: a linear lower bound does not exceed a linear contract, and a lower bound cannot verify
+        step("Other resource evidence is ignored")
+        var io = rv_good(quad, BoundRelation.LowerBound)
+        io.resource = PerfResourceDimension.IoCalls
+        expect(rv_verdict(rv_linear_contract(), [io], [])).to_equal("Unproved")  # oracle: only Work evidence concerns a Work contract
+
+    it "refutes constants that exceed the concrete limit and shows the expression text":
+        # @req REQ-012
+        # @capture(statistics): refutation text and constant comparison
+        step("Offer a constant lower bound of 150 against a limit of 100, 150 and a symbolic bound")
+        val limited = rv_contract(rv_n(), 1, Option.Some(100), BoundRegime.WorstCase, false)
+        val over = verify_resource_contract_v1(limited, [rv_good(rv_c(150), BoundRelation.Exact)], [])
+        expect(over.verdict.name()).to_equal("Refuted")  # oracle: 150 operations exceed the limit 100
+        expect(over.explanation).to_contain("150")
+        expect(over.witness_or_reason).to_contain("limit=100")
+        val at = rv_contract(rv_n(), 1, Option.Some(150), BoundRegime.WorstCase, false)
+        expect(rv_verdict(at, [rv_good(rv_c(150), BoundRelation.LowerBound)], [])).to_equal("Unproved")  # oracle: equal to the limit is not an excess
+        expect(rv_verdict(limited, [rv_good(rv_n(), BoundRelation.LowerBound)], [])).to_equal("Unproved")  # oracle: a symbolic bound has no constant to compare
+        step("Render the expression when the evidence carries no rendered text")
+        var blank = rv_good(rv_mul([rv_n(), rv_n()]), BoundRelation.LowerBound)
+        blank.rendered_expression = ""
+        val shown = verify_resource_contract_v1(rv_linear_contract(), [blank], [])
+        expect(shown.explanation).to_contain("length(n) * length(n)")
+        val named = verify_resource_contract_v1(rv_linear_contract(), [rv_good(rv_mul([rv_n(), rv_n()]), BoundRelation.LowerBound)], [])
+        expect(named.explanation).to_contain("shown")
+
+describe "contract verification: verification and unproved reasons":
+    it "verifies upper bounds that fit the declared class and concrete limit":
+        # @req REQ-012
+        # @capture(statistics): verdict per upper-bound shape
+        step("Offer upper bounds below, at and above the declared linear class")
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_c(5), BoundRelation.UpperBound)], [])).to_equal("Verified")  # oracle: constant is below linear
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_n(), BoundRelation.UpperBound)], [])).to_equal("Verified")
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_n(), BoundRelation.Exact)], [])).to_equal("Verified")
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_n(), BoundRelation.TightBound)], [])).to_equal("Verified")
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_mul([rv_n(), rv_n()]), BoundRelation.UpperBound)], [])).to_equal("Unproved")  # oracle: quadratic does not fit linear
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_mul([rv_n(), rv_log(rv_n())]), BoundRelation.UpperBound)], [])).to_equal("Unproved")  # oracle: equal degree with a larger log power does not fit
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_log(rv_n()), BoundRelation.UpperBound)], [])).to_equal("Verified")  # oracle: log n is below linear
+        step("Verify a linearithmic contract against n log n")
+        val nlogn_contract = rv_contract(rv_mul([rv_n(), rv_log(rv_n())]), 1, Option.None, BoundRegime.WorstCase, false)
+        expect(rv_verdict(nlogn_contract, [rv_good(rv_mul([rv_n(), rv_log(rv_n())]), BoundRelation.UpperBound)], [])).to_equal("Verified")  # oracle: equal degree and equal log power fit
+        step("Verify against a concrete limit")
+        val limited = rv_contract(rv_n(), 1, Option.Some(100), BoundRegime.WorstCase, false)
+        expect(rv_verdict(limited, [rv_good(rv_c(100), BoundRelation.UpperBound)], [])).to_equal("Verified")  # oracle: a constant at the limit fits
+        expect(rv_verdict(limited, [rv_good(rv_c(101), BoundRelation.UpperBound)], [])).to_equal("Unproved")  # oracle: a constant above the limit does not fit and an upper bound cannot refute
+        expect(rv_verdict(limited, [rv_good(rv_n(), BoundRelation.UpperBound)], [])).to_equal("Unproved")  # oracle: a symbolic bound cannot be shown to respect a concrete limit
+        step("Read the verification text")
+        val check = verify_resource_contract_v1(rv_linear_contract(), [rv_good(rv_n(), BoundRelation.UpperBound)], [])
+        expect(check.rule_code).to_equal("")
+        expect(check.explanation).to_contain("Verified linear")
+        expect(check.witness_or_reason).to_contain("provenance=prov-1")
+        var blank = rv_good(rv_n(), BoundRelation.UpperBound)
+        blank.rendered_expression = ""
+        expect(verify_resource_contract_v1(rv_linear_contract(), [blank], []).explanation).to_contain("length(n)")  # oracle: the expression is rendered when no text was recorded
+
+    it "refuses to verify with untrusted, incomplete, unknown or wrong-regime evidence":
+        # @req REQ-012
+        # @capture(statistics): verdict per evidence defect
+        step("Break one verification guard at a time on an otherwise valid upper bound")
+        val partial = rv_ev(rv_n(), BoundRelation.UpperBound, BoundRegime.WorstCase, AnalysisResultStatus.Partial, BoundOrigin.Inferred)
+        expect(rv_verdict(rv_linear_contract(), [partial], [])).to_equal("Unproved")
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_add([rv_n(), rv_unknown()]), BoundRelation.UpperBound)], [])).to_equal("Unproved")
+        val measured = rv_ev(rv_n(), BoundRelation.UpperBound, BoundRegime.WorstCase, AnalysisResultStatus.Complete, BoundOrigin.Measured)
+        expect(rv_verdict(rv_linear_contract(), [measured], [])).to_equal("Unproved")  # oracle: measured evidence is not a static proof
+        val expected = rv_ev(rv_n(), BoundRelation.UpperBound, BoundRegime.Expected, AnalysisResultStatus.Complete, BoundOrigin.Inferred)
+        expect(rv_verdict(rv_linear_contract(), [expected], [])).to_equal("Unproved")  # oracle: an expected bound does not establish a worst-case contract
+        expect(rv_verdict(rv_contract(rv_n(), 1, Option.None, BoundRegime.Expected, false), [expected], [])).to_equal("Verified")  # oracle: the same bound establishes an expected-time contract
+        expect(rv_verdict(rv_linear_contract(), [rv_good(rv_n(), BoundRelation.Estimate)], [])).to_equal("Unproved")  # oracle: an estimate proves nothing
+        step("Take the first matching evidence that verifies, skipping earlier non-matching rows")
+        expect(rv_verdict(rv_linear_contract(), [partial, rv_good(rv_n(), BoundRelation.UpperBound)], [])).to_equal("Verified")  # oracle: one valid row among invalid ones is enough
+
+    it "explains each kind of unproved outcome with honest wording":
+        # @req REQ-012
+        # @capture(statistics): reason text per failure kind
+        step("Provide no evidence for the resource")
+        expect(rv_reason(rv_linear_contract(), [])).to_contain("no modeled work bound evidence")
+        step("Provide incomplete, unknown, wrong-regime, plain-upper and other evidence")
+        val partial = rv_ev(rv_n(), BoundRelation.UpperBound, BoundRegime.WorstCase, AnalysisResultStatus.Partial, BoundOrigin.Inferred)
+        expect(rv_reason(rv_linear_contract(), [partial])).to_contain("incomplete or unknown term")
+        expect(rv_reason(rv_linear_contract(), [partial])).to_contain("status=Partial")
+        expect(rv_reason(rv_linear_contract(), [rv_good(rv_unknown(), BoundRelation.UpperBound)])).to_contain("incomplete or unknown term")
+        val expected = rv_ev(rv_n(), BoundRelation.UpperBound, BoundRegime.Expected, AnalysisResultStatus.Complete, BoundOrigin.Inferred)
+        expect(rv_reason(rv_linear_contract(), [expected])).to_contain("does not establish WorstCase")
+        val loose = rv_good(rv_mul([rv_n(), rv_n()]), BoundRelation.UpperBound)
+        expect(rv_reason(rv_linear_contract(), [loose])).to_contain("looser than required bound")
+        val estimate = rv_good(rv_n(), BoundRelation.Estimate)
+        expect(rv_reason(rv_linear_contract(), [estimate])).to_contain("is insufficient")
+        step("Join the reasons of two evidence rows")
+        expect(rv_reason(rv_linear_contract(), [loose, estimate])).to_contain("; ")  # oracle: one reason per matching row, separated by semicolons
+        step("Check the verdict text never says violated")
+        val check = verify_resource_contract_v1(rv_linear_contract(), [loose], [])
+        expect(check.rule_code).to_equal("PERF-CONTRACT-002")
+        expect(check.explanation).to_contain("unproved under current model")
+        expect(check.explanation.contains("violated")).to_equal(false)  # oracle: C15 forbids claiming a violation without a witness
+
+    it "checks a function summary against its contract and rejects a mismatched function":
+        # @req REQ-012
+        # @capture(statistics): verdict for matching and mismatched summaries
+        step("Verify a summary of the same function")
+        val good = rv_summary("pkg.f", [rv_good(rv_n(), BoundRelation.UpperBound)])
+        expect(verify_function_resource_contract_v1(rv_linear_contract(), good, []).verdict.name()).to_equal("Verified")
+        step("Verify a summary that belongs to another function")
+        val other = rv_summary("pkg.other", [rv_good(rv_n(), BoundRelation.UpperBound)])
+        val check = verify_function_resource_contract_v1(rv_linear_contract(), other, [])
+        expect(check.verdict.name()).to_equal("Unproved")  # oracle: evidence for another function proves nothing here
+        expect(check.rule_code).to_equal("PERF-CONTRACT-002")
+        expect(check.witness_or_reason).to_contain("pkg.other")

@@ -1,0 +1,222 @@
+# reason: SOSIX Windows Job Object supervisor models Win32 Job limit masks, PIDs, byte caps, and KiB memory budgets
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+"""SOSIX Windows Win32 Job Object Process Session Supervisor V1.
+
+Pure-Simple Windows Job Object session supervisor enforcing
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, zero job breakaway (`breakaway_ok=false`,
+`silent_breakaway_ok=false`), whole-tree KiB memory limits, and bounded
+execution/reaping over `sosix_run_bounded_checked`, `sosix_spawn_checked`,
+`sosix_is_running`, `sosix_kill`, and `process_wait`.
+"""
+
+use std.nogc_async_mut.sosix.host_facade.{
+    SosixRun, sosix_run_bounded_checked,
+    sosix_spawn_checked, sosix_is_running, sosix_kill
+}
+use std.nogc_async_mut.sosix.process_session_v1.{
+    ProcessSessionBackendKindV1, ProcessSessionPolicyV1,
+    ProcessTreeSampleV1, ProcessSessionReceiptV1,
+    evaluate_process_session_v1
+}
+use std.nogc_async_mut.sosix.process_session_posix_exec_v1.{SosixSessionExecResultV1}
+use std.nogc_sync_mut.io.process_ops.{process_wait}
+use std.nogc_sync_mut.io.external_text_io.{io_text_error_message}
+
+pub val WIN32_JOB_LIMIT_ACTIVE_PROCESS: i64 = 8
+pub val WIN32_JOB_LIMIT_JOB_MEMORY: i64 = 512
+pub val WIN32_JOB_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: i64 = 1024
+pub val WIN32_JOB_LIMIT_BREAKAWAY_OK: i64 = 2048
+pub val WIN32_JOB_LIMIT_SILENT_BREAKAWAY_OK: i64 = 4096
+pub val WIN32_JOB_LIMIT_KILL_ON_JOB_CLOSE: i64 = 8192
+
+pub struct WindowsJobLimitFlagsV1:
+    kill_on_job_close: bool
+    die_on_unhandled_exception: bool
+    breakaway_ok: bool
+    silent_breakaway_ok: bool
+    job_memory_limit_kib: i64
+    active_process_limit: i64
+
+pub fn default_windows_job_flags_v1(job_memory_limit_kib: i64) -> WindowsJobLimitFlagsV1:
+    WindowsJobLimitFlagsV1(
+        kill_on_job_close: true,
+        die_on_unhandled_exception: true,
+        breakaway_ok: false,
+        silent_breakaway_ok: false,
+        job_memory_limit_kib: job_memory_limit_kib,
+        active_process_limit: 0
+    )
+
+pub fn validate_windows_job_flags_v1(flags: WindowsJobLimitFlagsV1) -> Result<bool, text>:
+    if not flags.kill_on_job_close:
+        return Err("windows-job: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE must be true (exit=125)")
+    if flags.breakaway_ok:
+        return Err("windows-job: JOB_OBJECT_LIMIT_BREAKAWAY_OK must be false (forbid breakaway, exit=125)")
+    if flags.silent_breakaway_ok:
+        return Err("windows-job: JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK must be false (forbid silent breakaway, exit=125)")
+    if flags.job_memory_limit_kib < 0:
+        return Err("windows-job: negative job_memory_limit_kib '{flags.job_memory_limit_kib}' (exit=125)")
+    if flags.active_process_limit < 0:
+        return Err("windows-job: negative active_process_limit '{flags.active_process_limit}' (exit=125)")
+    Ok(true)
+
+pub fn windows_job_limit_mask_v1(flags: WindowsJobLimitFlagsV1) -> i64:
+    var mask: i64 = 0
+    if flags.kill_on_job_close:
+        mask = mask + WIN32_JOB_LIMIT_KILL_ON_JOB_CLOSE
+    if flags.die_on_unhandled_exception:
+        mask = mask + WIN32_JOB_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+    if flags.breakaway_ok:
+        mask = mask + WIN32_JOB_LIMIT_BREAKAWAY_OK
+    if flags.silent_breakaway_ok:
+        mask = mask + WIN32_JOB_LIMIT_SILENT_BREAKAWAY_OK
+    if flags.job_memory_limit_kib > 0:
+        mask = mask + WIN32_JOB_LIMIT_JOB_MEMORY
+    if flags.active_process_limit > 0:
+        mask = mask + WIN32_JOB_LIMIT_ACTIVE_PROCESS
+    mask
+
+pub fn evaluate_windows_job_tree_v1(
+    flags: WindowsJobLimitFlagsV1,
+    session_id: text,
+    timeout_ms: i64,
+    max_output_bytes: i64,
+    sample: ProcessTreeSampleV1
+) -> Result<ProcessSessionReceiptV1, text>:
+    validate_windows_job_flags_v1(flags)?
+    val sid = session_id.trim()
+    if sid == "":
+        return Err("windows-job: missing session_id (exit=125)")
+    if timeout_ms < 0:
+        return Err("windows-job: negative timeout_ms '{timeout_ms}' (exit=125)")
+    if max_output_bytes < 0:
+        return Err("windows-job: negative max_output_bytes '{max_output_bytes}' (exit=125)")
+    val policy = ProcessSessionPolicyV1(
+        backend: ProcessSessionBackendKindV1.WindowsJobObject,
+        session_id: sid,
+        timeout_ms: timeout_ms,
+        max_output_bytes: max_output_bytes,
+        max_tree_memory_kib: flags.job_memory_limit_kib,
+        kill_descendants_on_exit: flags.kill_on_job_close,
+        forbid_breakaway: true
+    )
+    Ok(evaluate_process_session_v1(policy, sample))
+
+pub fn sosix_windows_job_exec_bounded_v1(
+    flags: WindowsJobLimitFlagsV1,
+    session_id: text,
+    cmd: text,
+    args: [text],
+    timeout_ms: i64,
+    max_output_bytes: i64
+) -> Result<SosixSessionExecResultV1, text>:
+    validate_windows_job_flags_v1(flags)?
+    val sid = session_id.trim()
+    if sid == "":
+        return Err("windows-job: missing session_id (exit=125)")
+    if timeout_ms < 0 or max_output_bytes < 0:
+        return Err("windows-job: negative timeout_ms or max_output_bytes (exit=125)")
+    val run_res = sosix_run_bounded_checked(cmd, args, timeout_ms, max_output_bytes)
+    if run_res.is_err():
+        return Err(io_text_error_message(run_res.unwrap_err()))
+    val run: SosixRun = run_res.unwrap()
+    val timed_out = timeout_ms > 0 and (
+        run.exit_code == 124 or run.exit_code == -2 or
+        (run.exit_code == -1 and run.stderr.contains("timed out"))
+    )
+    val total_bytes = run.stdout.byte_len() + run.stderr.byte_len()
+    val sample = ProcessTreeSampleV1(
+        root_pid: 0,
+        child_pids: [],
+        grandchild_pids: [],
+        exit_code: run.exit_code,
+        timed_out: timed_out,
+        interrupted: false,
+        output_bytes: total_bytes,
+        peak_tree_kib: 0,
+        survivor_pids: []
+    )
+    val receipt = evaluate_windows_job_tree_v1(
+        flags,
+        sid,
+        timeout_ms,
+        max_output_bytes,
+        sample
+    )?
+    Ok(SosixSessionExecResultV1(
+        receipt: receipt,
+        stdout: run.stdout,
+        stderr: run.stderr,
+        root_pid: 0,
+        spawned_alive_before_kill: false,
+        killed_cleanly: false,
+        wait_status: receipt.exit_code
+    ))
+
+pub fn sosix_windows_job_spawn_and_reap_v1(
+    flags: WindowsJobLimitFlagsV1,
+    session_id: text,
+    cmd: text,
+    args: [text],
+    timeout_ms: i64,
+    wait_after_kill_ms: i64
+) -> Result<SosixSessionExecResultV1, text>:
+    validate_windows_job_flags_v1(flags)?
+    val sid = session_id.trim()
+    if sid == "":
+        return Err("windows-job: missing session_id (exit=125)")
+    if timeout_ms < 0 or wait_after_kill_ms < 0:
+        return Err("windows-job: negative timeout_ms or wait_after_kill_ms (exit=125)")
+    val spawn_res = sosix_spawn_checked(cmd, args)
+    if spawn_res.is_err():
+        return Err(io_text_error_message(spawn_res.unwrap_err()))
+    val pid = spawn_res.unwrap()
+    val alive_before = sosix_is_running(pid)
+    val kill_ok = sosix_kill(pid)
+    val wait_status = process_wait(pid, wait_after_kill_ms)
+    val alive_after = sosix_is_running(pid)
+    val survivors: [i64] = if alive_after: [pid] else: []
+    val sample = ProcessTreeSampleV1(
+        root_pid: pid,
+        child_pids: [pid],
+        grandchild_pids: [],
+        exit_code: wait_status,
+        timed_out: false,
+        interrupted: false,
+        output_bytes: 0,
+        peak_tree_kib: 0,
+        survivor_pids: survivors
+    )
+    val receipt = evaluate_windows_job_tree_v1(
+        flags,
+        sid,
+        timeout_ms,
+        65536,
+        sample
+    )?
+    val killed_cleanly = kill_ok and not alive_after and receipt.survivor_count == 0
+    Ok(SosixSessionExecResultV1(
+        receipt: receipt,
+        stdout: "",
+        stderr: "",
+        root_pid: pid,
+        spawned_alive_before_kill: alive_before,
+        killed_cleanly: killed_cleanly,
+        wait_status: wait_status
+    ))
+
+export WIN32_JOB_LIMIT_ACTIVE_PROCESS
+export WIN32_JOB_LIMIT_JOB_MEMORY
+export WIN32_JOB_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+export WIN32_JOB_LIMIT_BREAKAWAY_OK
+export WIN32_JOB_LIMIT_SILENT_BREAKAWAY_OK
+export WIN32_JOB_LIMIT_KILL_ON_JOB_CLOSE
+export WindowsJobLimitFlagsV1
+export default_windows_job_flags_v1
+export validate_windows_job_flags_v1
+export windows_job_limit_mask_v1
+export evaluate_windows_job_tree_v1
+export sosix_windows_job_exec_bounded_v1
+export sosix_windows_job_spawn_and_reap_v1

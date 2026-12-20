@@ -1,0 +1,312 @@
+# Package Manager - Dependency Resolver
+#
+# Reads package.sdn, resolves each dependency.
+# For git deps: clones/fetches to centralized user package storage.
+# Detects version conflicts (two deps requiring incompatible versions).
+
+use app.pkg.manifest.{PackageManifest, Dependency, parse_manifest_file, parse_manifest}
+use app.pkg.version.{SemVer, VersionConstraint}
+use app.pkg.lock.{LockEntry, LockFile, parse_lock_file, write_lock_file}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use app.pkg.storage.{PackageStorageSelection, resolve_package_storage, resolve_package_storage_root}
+use std.common.storage_roots.{StorageReceipt}
+
+use std.io_runtime.{file_exists, read_file_text_result}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+
+# Resolved dependency with exact version/commit info
+struct ResolvedDep:
+    name: text
+    version: text               # Resolved version string
+    git_url: text               # Git URL (if git dep)
+    git_commit: text            # Exact commit hash (if git dep)
+    path: text                  # Local path (if path dep)
+    cache_path: text            # Path in global cache
+    source_type: text           # "git", "path", or "registry"
+    storage_receipts: [StorageReceipt]
+
+impl ResolvedDep:
+    fn to_text() -> text:
+        if self.source_type == "git":
+            "{self.name} ({self.version}, git: {self.git_url}#{self.git_commit})"
+        elif self.source_type == "path":
+            "{self.name} ({self.version}, path: {self.path})"
+        else:
+            "{self.name} ({self.version})"
+
+
+# Resolution result
+struct ResolutionResult:
+    resolved: [ResolvedDep]
+    errors: [text]
+
+impl ResolutionResult:
+    fn has_errors() -> bool:
+        self.errors.len() > 0
+
+
+fn git_commit_at(directory: text, revision: text) -> Result<text, text>:
+    val (stdout, stderr, status) = process_run("git", ["-C", directory,
+        "rev-parse", "--verify", "--end-of-options", revision + "^{{commit}}"])
+    val commit = stdout.trim()
+    if status != 0 or not is_git_commit_id(commit):
+        return Err("Cannot resolve Git commit for '{revision}': {stderr}")
+    Ok(commit)
+
+fn is_git_commit_id(commit: text) -> bool:
+    if commit.len() != 40 and commit.len() != 64:
+        return false
+    for character in commit.chars():
+        if not "0123456789abcdef".contains(character):
+            return false
+    true
+
+fn confirm_git_origin(directory: text, url: text) -> Result<bool, text>:
+    val (origin, _, status) = process_run("git", ["-C", directory,
+        "config", "--local", "--get", "remote.origin.url"])
+    if status == 0:
+        if origin.trim() == url:
+            return Ok(true)
+        # Git records absolute paths for local clones. Allow equivalent local
+        # spellings without treating different network authorities as aliases.
+        if dir_is_real_no_follow(url) and dir_is_real_no_follow(origin.trim()):
+            val requested = file_canonicalize(url) ?? ""
+            val recorded = file_canonicalize(origin.trim()) ?? ""
+            if requested != "" and requested == recorded:
+                return Ok(true)
+    Err("Cached Git checkout has a different origin: {directory}")
+
+fn confirm_clean_git_checkout(directory: text) -> Result<bool, text>:
+    val (changes, stderr, status) = process_run("git", ["-C", directory,
+        "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"])
+    if status != 0:
+        return Err("Cannot verify cached Git checkout: {stderr}")
+    if changes != "":
+        return Err("Cached Git checkout contains local changes: {directory}")
+    Ok(true)
+
+
+fn _dependency_manifest_version(path: text) -> Result<text, text>:
+    if not file_exists(path):
+        return Ok("0.0.0")
+    val source = read_file_text_result(path)?
+    if source == "":
+        return Err("Dependency manifest is empty: {path}")
+    val manifest = parse_manifest(source)?
+    if manifest.version == "":
+        Ok("0.0.0")
+    else:
+        Ok(manifest.version)
+
+
+# Clone or fetch a git repository to the cache
+fn git_clone_or_fetch(dep: Dependency, cache_dir: text, quiet: bool = false) -> Result<ResolvedDep, text>:
+    val cache_key = dep.cache_key()
+    val destination = resolve_package_storage(cache_key)?
+    val dest = destination.path.value
+
+    if file_exists("{dest}/.git"):
+        confirm_git_origin(dest, dep.git_url)?
+        # Already cloned, fetch latest
+        if not quiet:
+            print "  Fetching {dep.name}..."
+        val (_, fetch_err, fetch_code) = process_run("git", ["-C", dest, "fetch", "--quiet", "origin"])
+        if fetch_code != 0:
+            return Err("Failed to fetch {dep.name}: {fetch_err}")
+
+    else:
+        # Clone fresh
+        if not quiet:
+            print "  Cloning {dep.name}..."
+
+        val (_, clone_err, clone_code) = process_run("git", ["clone", "--quiet",
+            "--no-checkout", "--", dep.git_url, dest])
+        if clone_code != 0:
+            return Err("Failed to clone {dep.name}: {clone_err}")
+
+    val checkout_ref = if dep.git_tag != "":
+        "refs/tags/{dep.git_tag}"
+    elif dep.git_rev != "":
+        dep.git_rev
+    elif dep.git_branch != "":
+        "refs/remotes/origin/{dep.git_branch}"
+    else:
+        "refs/remotes/origin/HEAD"
+    val expected = git_commit_at(dest, checkout_ref)?
+    val (_, checkout_error, checkout_status) = process_run("git", ["-C", dest,
+        "checkout", "--quiet", "--detach", expected, "--"])
+    if checkout_status != 0:
+        return Err("Failed to checkout {checkout_ref} for {dep.name}: {checkout_error}")
+    val commit = git_commit_at(dest, "HEAD")?
+    if commit != expected:
+        return Err("Git HEAD differs from the resolved commit for '{dep.name}'")
+    confirm_clean_git_checkout(dest)?
+
+    # Try to read version from the dep's own package.sdn
+    val dep_manifest_path = "{dest}/package.sdn"
+    val version = _dependency_manifest_version(dep_manifest_path)?
+
+    Ok(ResolvedDep(
+        name: dep.name,
+        version: version,
+        git_url: dep.git_url,
+        git_commit: commit,
+        path: "",
+        cache_path: dest,
+        source_type: "git",
+        storage_receipts: destination.receipts,
+    ))
+
+
+# Resolve a path dependency
+fn resolve_path_dep(dep: Dependency) -> Result<ResolvedDep, text>:
+    val target = file_canonicalize(dep.path) ?? ""
+    if target == "" or not dir_is_real_no_follow(target):
+        return Err("Path dependency '{dep.name}' requires a real directory: {dep.path}")
+
+    val dep_manifest_path = "{target}/package.sdn"
+    val version = _dependency_manifest_version(dep_manifest_path)?
+
+    Ok(ResolvedDep(
+        name: dep.name,
+        version: version,
+        git_url: "",
+        git_commit: "",
+        path: dep.path,
+        cache_path: target,
+        source_type: "path",
+        storage_receipts: [],
+    ))
+
+
+# Resolve a single dependency, using lock file entry if available
+fn locked_git_dependency(dep: Dependency, entry: LockEntry) -> Result<Dependency, text>:
+    if entry.source_type != "git" or entry.git_url != dep.git_url:
+        return Err("Locked source does not match dependency '{dep.name}'")
+    if not is_git_commit_id(entry.git_commit):
+        return Err("Invalid locked Git commit for '{dep.name}'")
+    if dep.git_rev != "" and not entry.git_commit.starts_with(dep.git_rev):
+        return Err("Locked Git commit does not match requested revision for '{dep.name}'")
+    Ok(Dependency(name: dep.name, version_constraint: dep.version_constraint,
+        git_url: dep.git_url, git_branch: "", git_tag: "",
+        git_rev: entry.git_commit, path: ""))
+
+fn _locked_git_cache(dep: Dependency) -> Result<PackageStorageSelection, text>:
+    val destination = resolve_package_storage(dep.cache_key())?
+    if file_exists("{destination.path.value}/.git"):
+        return Ok(destination)
+    match resolve_package_storage(dep.legacy_git_cache_key()):
+        case Ok(legacy):
+            if file_exists("{legacy.path.value}/.git"):
+                match confirm_git_origin(legacy.path.value, dep.git_url):
+                    case Ok(_): return Ok(legacy)
+                    case Err(_): ()
+        case Err(_): ()
+    Ok(destination)
+
+fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?, quiet: bool = false) -> Result<ResolvedDep, text>:
+    if dep.is_path():
+        return resolve_path_dep(dep)
+
+    if dep.is_git():
+        # If we have a lock entry with a commit, use it
+        if val Some(entry) = lock_entry:
+            if entry.source_type != "git" or entry.git_url != dep.git_url:
+                return git_clone_or_fetch(dep, cache_dir, quiet)
+            val pinned = locked_git_dependency(dep, entry)?
+            if entry.git_commit != "":
+                # Check if already cached at this commit
+                val destination = _locked_git_cache(pinned)?
+                val dest = destination.path.value
+                if file_exists("{dest}/.git"):
+                    # Verify commit matches
+                    confirm_git_origin(dest, dep.git_url)?
+                    val current_commit = git_commit_at(dest, "HEAD")?
+                    if current_commit == entry.git_commit:
+                        confirm_clean_git_checkout(dest)?
+                        return Ok(ResolvedDep(
+                            name: dep.name,
+                            version: entry.version,
+                            git_url: dep.git_url,
+                            git_commit: entry.git_commit,
+                            path: "",
+                            cache_path: dest,
+                            source_type: "git",
+                            storage_receipts: destination.receipts,
+                        ))
+            val resolved = git_clone_or_fetch(pinned, cache_dir, quiet)?
+            if resolved.git_commit != entry.git_commit:
+                return Err("Git checkout differs from locked commit for '{dep.name}'")
+            return Ok(resolved)
+        return git_clone_or_fetch(dep, cache_dir, quiet)
+
+    # Registry dependency (Phase 2 -- for now, error)
+    Err("Registry dependencies not yet supported (Phase 2). Use --git for '{dep.name}'.")
+
+
+# Check for version conflicts between resolved dependencies
+fn check_conflicts(resolved: [ResolvedDep]) -> [text]:
+    var conflicts: [text] = []
+    var seen: Dict<text, text> = {}
+
+    for dep in resolved:
+        # NOTE: Dict.get() is unsafe under native codegen —
+        # see doc/07_guide/language/dict_native_pitfalls.md
+        if seen.contains_key(dep.name):
+            val prev_version = seen[dep.name]
+            if prev_version != dep.version:
+                conflicts.push("Conflict: {dep.name} required as {prev_version} and {dep.version}")
+        else:
+            seen[dep.name] = dep.version
+
+    conflicts
+
+
+# Resolve all dependencies from a manifest
+fn resolve_all(manifest: PackageManifest, lock: LockFile?, include_dev: bool, quiet: bool = false) -> ResolutionResult:
+    val cache_dir = match resolve_package_storage_root():
+        case Ok(selection): selection.path.value
+        case Err(reason): return ResolutionResult(resolved: [], errors: [reason])
+    var resolved: [ResolvedDep] = []
+    var errors: [text] = []
+
+    # Ensure package storage directory exists
+    if not dir_is_real_no_follow(cache_dir) and not dir_create_all(cache_dir):
+        errors.push("Failed to create cache directory {cache_dir}")
+        return ResolutionResult(resolved: resolved, errors: errors)
+    if not dir_is_real_no_follow(cache_dir):
+        errors.push("Cache path must be a real directory: {cache_dir}")
+        return ResolutionResult(resolved: resolved, errors: errors)
+
+    # Resolve regular dependencies
+    for dep in manifest.dependencies:
+        var lock_entry: LockEntry? = nil
+        if val Some(lock_file) = lock:
+            lock_entry = lock_file.find_entry(dep.name)
+        val result = resolve_dep(dep, cache_dir, lock_entry, quiet)
+        match result:
+            case Ok(r):
+                resolved.push(r)
+            case Err(e):
+                errors.push(e)
+
+    # Resolve dev dependencies if requested
+    if include_dev:
+        for dep in manifest.dev_dependencies:
+            var lock_entry: LockEntry? = nil
+            if val Some(lock_file) = lock:
+                lock_entry = lock_file.find_entry(dep.name)
+            val result = resolve_dep(dep, cache_dir, lock_entry, quiet)
+            match result:
+                case Ok(r):
+                    resolved.push(r)
+                case Err(e):
+                    errors.push(e)
+
+    # Check for conflicts
+    val conflicts = check_conflicts(resolved)
+    for c in conflicts:
+        errors.push(c)
+
+    ResolutionResult(resolved: resolved, errors: errors)

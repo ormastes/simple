@@ -1,0 +1,34 @@
+# @req REQ-SSPEC-COMPILER
+use std.spec.{describe, it, expect}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, secure_temp_dir}
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+val owner = "std.nogc_sync_mut.io.file_ops"
+val positioned_write = "rt_file_write_text_at"
+
+describe "Interpreted positioned text file ABI":
+    it "returns byte counts, appends at the requested offset, and preserves the existing tail":
+        val parent = "build/test-artifacts/interpreter-text-write-at-abi"
+        expect(dir_create_all(parent)).to_equal(true)
+        val root = secure_temp_dir(parent, "probe-").unwrap()
+        val path = root + "/log"
+        val empty = interpreter_run_abi(positioned_write, owner, true, [Value.String(path), Value.Int(0), Value.String("")], [])
+        expect(empty).to_equal(Some(Ok(Value.Int(0))))
+        expect(file_exists(path)).to_equal(false)
+        val first = interpreter_run_abi(positioned_write, owner, true, [Value.String(path), Value.Int(0), Value.String("abc")], [])
+        expect(first).to_equal(Some(Ok(Value.Int(3))))
+        val appended = interpreter_run_abi(positioned_write, owner, true, [Value.String(path), Value.Int(3), Value.String("é")], [])
+        expect(appended).to_equal(Some(Ok(Value.Int(2))))
+        val overwritten = interpreter_run_abi(positioned_write, owner, true, [Value.String(path), Value.Int(1), Value.String("X")], [])
+        expect(overwritten).to_equal(Some(Ok(Value.Int(1))))
+        expect(file_read(path)).to_equal("aXcé")
+        val _ = dir_remove_all(root)
+
+    it "rejects malformed ABI invocations and unrelated owners":
+        val args = [Value.String("not-written"), Value.Bool(false), Value.String("text")]
+        expect(interpreter_run_abi(positioned_write, owner, true, args, []).unwrap().is_err()).to_equal(true)
+        expect(interpreter_run_abi(positioned_write, owner, true, [], []).unwrap().is_err()).to_equal(true)
+        expect(interpreter_run_abi(positioned_write, "app.unrelated", true, args, []).is_none()).to_equal(true)

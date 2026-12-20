@@ -1,0 +1,28 @@
+# Traceability: no C-level unit test for the Windows owned-process handle adapter
+
+- **Filed:** 2026-11-06
+- **Status:** wait-verify (Windows native facade/owner contract pending)
+- **Area:** `src/runtime/runtime_process_owned.c`, `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c`
+
+## Summary
+
+Tracked in `bug_db.sdn` for C-level unit test coverage of the Windows owned-process opaque handle adapter (`RT_OWNED_WIN32_V3_ADAPTER`).
+PR #7637 (`1a287d23aee0bc2a10e93900f4287b9ca1734908`) landed `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c`, which exercises the production Windows opaque V3 adapter with a small array/text value host (182 native assertions on Windows). Remaining gate: exact admitted source-matched Simple process facade integration/native owner contract on Windows.
+
+## Update 2026-11-29
+
+Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
+- `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c` is present in-tree and guards `RT_OWNED_WIN32_V3_ADAPTER` in `src/runtime/runtime_process_owned.c`.
+- `cc -Wall -Wextra -I src/runtime src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c -o /tmp/win_adapter_selfcheck && /tmp/win_adapter_selfcheck` compiled with 0 warnings and exited `77` (`UNSUPPORTED: native Windows required`).
+- Remaining gate is Windows-only (native Windows Simple process facade integration/owner contract); status stays `fix-implemented-verification-pending`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- Re-verified `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c` compiles cleanly with `cc -Wall -Wextra` (0 warnings) and exits `77` (`UNSUPPORTED: native Windows required`).
+- Pending: Windows-only native Simple process facade integration and owner contract.
+
+## 2026-12-18 Fresh MinGW Phase 1 Seed Verification (`41218f7ceb05`, `c843a8b7...`)
+
+- Executed `test/01_unit/runtime/process/windows_owned_process_adapter_facade_spec.spl` with fresh Phase 1 MinGW seed `simple.exe` (`c843a8b703e797c4af63b286a184b8029b98dd27db87f0fa11c0f51286cdcd9a`): `3 total, 3 passed, 0 failed` (`exit 0`, interpreter mode).
+- Kept `verification_pending` awaiting native pure-Simple integration/owner contract (`todo:919`).

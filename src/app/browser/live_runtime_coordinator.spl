@@ -1,0 +1,327 @@
+# Live Browser Runtime Coordinator — REQ-SBVP-013.
+#
+# Wires together:
+#   - `BrowserHistoryLedger`, `BrowserDownloadManager`, `suggest_address_completions`,
+#     `classify_browser_error_surface`, `format_tab_recovery_sdn` (`browser_shell_panels`)
+#   - `DirtyTileDamageGrid`, `VulkanSurfaceRecoveryMachine`, `VulkanFrameTelemetryRecord`
+#     (`vulkan_delivery_telemetry`)
+#   - `BrowserHttpCache`, `OriginStorageVault`, `DocumentResourceGraph`
+#     (`resource_loading_and_storage`)
+#
+# Zero `rt_env_*` or `rt_process_*` calls; zero plain-parameter mutations.
+
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+use app.browser.browser_types.{
+    BrowserBookmarkItem, BrowserFlag
+}
+use app.browser.browser_shell_panels.{
+    BrowserDownloadManager, BrowserDownloadState, BrowserErrorSurface,
+    BrowserHistoryLedger, BrowserRecoveryTab,
+    classify_browser_error_surface, format_history_ledger_sdn,
+    format_tab_recovery_sdn, is_safe_browser_url,
+    suggest_address_completions
+}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_SOFTWARE
+}
+use app.browser.resource_loading_and_storage.{
+    BrowserHttpCache, CookieStoreStatus, DocumentResourceGraph,
+    OriginStorageVault, ResourceCompletionOutcome, ResourceKind,
+    StorageWriteStatus
+}
+use app.browser.vulkan_delivery_telemetry.{
+    DirtyTileDamageGrid, VulkanFrameAdmitResult,
+    VulkanFrameTelemetryRecord, VulkanSurfaceRecoveryMachine
+}
+
+pub val LIVE_RUNTIME_BUNDLE_SCHEMA: text = "simple-browser-session-bundle-v1"
+pub val LIVE_RUNTIME_BUNDLE_VERSION: i64 = 1
+
+@allow(primitive_api)  # Holds active navigation epoch and coordinates subsystems using i64 dimensions, epochs, and timestamps
+pub class LiveBrowserRuntimeCoordinator:
+    history: BrowserHistoryLedger
+    downloads: BrowserDownloadManager
+    damage_grid: DirtyTileDamageGrid
+    recovery: VulkanSurfaceRecoveryMachine
+    http_cache: BrowserHttpCache
+    storage: OriginStorageVault
+    resource_graph: DocumentResourceGraph
+    active_nav_epoch: i64
+    last_top_suggestion: text
+    last_error_surface: BrowserErrorSurface?
+
+    @allow(primitive_api)  # Initializes coordinator with viewport width and height in pixels
+    pub static fn create(width: i64, height: i64) -> LiveBrowserRuntimeCoordinator:
+        """Create a LiveBrowserRuntimeCoordinator for a viewport of `width` x `height`."""
+        val grid = DirtyTileDamageGrid.create(width, height, 1000)
+        val rec = VulkanSurfaceRecoveryMachine.create(width, height)
+        val cache = BrowserHttpCache.create()
+        LiveBrowserRuntimeCoordinator(
+            history: BrowserHistoryLedger.empty(),
+            downloads: BrowserDownloadManager.empty(),
+            damage_grid: grid,
+            recovery: rec,
+            http_cache: cache,
+            storage: OriginStorageVault.create(),
+            resource_graph: DocumentResourceGraph.create("simple://home"),
+            active_nav_epoch: cache.epoch(),
+            last_top_suggestion: "",
+            last_error_surface: None
+        )
+
+    @allow(primitive_api)  # Returns Result containing monotonic i64 navigation epoch on safe navigation
+    pub me begin_coordinated_navigation(
+        raw_url: text,
+        clear_form_edits: BrowserFlag
+    ) -> Result<i64, BrowserErrorSurface>:
+        """Validate URL safety, advance HTTP cache & Vulkan recovery epochs, reset resource graph, and mark full damage."""
+        if is_safe_browser_url(raw_url) == BrowserFlag.Off:
+            val surface = classify_browser_error_surface("scheme_blocked", raw_url, "unsafe scheme", 0)
+            self.last_error_surface = Some(surface)
+            return Err(surface)
+        val next_epoch = self.http_cache.begin_navigation_epoch()
+        self.recovery.advance_navigation_epoch(next_epoch, clear_form_edits)
+        self.active_nav_epoch = next_epoch
+        self.resource_graph = DocumentResourceGraph.create(raw_url)
+        self.damage_grid.mark_all_dirty()
+        self.last_error_surface = None
+        Ok(next_epoch)
+
+    @allow(primitive_api)  # Accepts HTTP status code and Unix timestamp seconds for cache storage
+    pub me commit_subresource(
+        resource_id: text,
+        kind: ResourceKind,
+        url: text,
+        integrity: text,
+        nosniff: BrowserFlag,
+        status_code: i64,
+        headers: text,
+        body: text,
+        now_sec: i64
+    ) -> ResourceCompletionOutcome:
+        """Store cacheable response in HTTP cache, then register and complete on DocumentResourceGraph enforcing nosniff and sha256 SRI."""
+        val _ = self.http_cache.store_response(url, status_code, headers, body, now_sec)
+        val _ = self.resource_graph.register_resource(resource_id, kind, url, integrity, nosniff)
+        if status_code >= 400:
+            return self.resource_graph.fail_resource(resource_id, "http status {status_code}")
+        self.resource_graph.complete_resource(resource_id, headers, "", body)
+
+    @allow(primitive_api)  # Accepts i64 visit timestamp in epoch milliseconds
+    pub me finish_navigation_and_record_visit(
+        url: text,
+        title: text,
+        visited_at_ms: i64
+    ) -> [text]:
+        """Finish HTML parsing, record safe visit in history ledger, and return executed script IDs."""
+        val _ = self.resource_graph.finish_parsing()
+        if is_safe_browser_url(url) == BrowserFlag.On:
+            val _ = self.history.record_visit(url, title, visited_at_ms)
+        self.resource_graph.executed_script_ids()
+
+    @allow(primitive_api)  # Accepts pixel damage rect, epochs, frame sequence, and frame time in microseconds
+    pub me admit_damage_and_frame(
+        dx: i64,
+        dy: i64,
+        dw: i64,
+        dh: i64,
+        nav_epoch: i64,
+        layout_epoch: i64,
+        frame_seq: i64,
+        gpu_device_name: text,
+        paint_tier: text,
+        frame_time_us: i64
+    ) -> (VulkanFrameAdmitResult, VulkanFrameTelemetryRecord):
+        """Mark dirty rect, admit frame via recovery machine, capture upload telemetry, and clear damage if accepted."""
+        val _ = self.damage_grid.mark_damage_rect(dx, dy, dw, dh)
+        val damaged_tiles = self.damage_grid.dirty_count
+        val total_tiles = self.damage_grid.total_tiles
+        val upload_bytes = self.damage_grid.damaged_upload_bytes()
+        val admit = self.recovery.admit_frame(nav_epoch, layout_epoch, frame_seq)
+        val accepted = admit.accepted == BrowserFlag.On
+        val doc_draws: i64 = if accepted and paint_tier != BROWSER_GPU_TIER_SOFTWARE: 1 else: 0
+        val ir_cmds: i64 = if accepted: 1 else: 0
+        val telemetry = VulkanFrameTelemetryRecord(
+            gpu_device_name: gpu_device_name,
+            driver_label: "vulkan-live",
+            paint_tier: paint_tier,
+            draw_ir_commands: ir_cmds,
+            document_gpu_draws: doc_draws,
+            chrome_gpu_draws: ir_cmds,
+            bytes_uploaded: upload_bytes,
+            bytes_readback: 0,
+            damaged_tiles: damaged_tiles,
+            total_tiles: total_tiles,
+            fallback_area_px: 0,
+            frame_time_us: frame_time_us,
+            nav_epoch: nav_epoch,
+            layout_epoch: layout_epoch,
+            gpu_submission_seq: frame_seq
+        )
+        if accepted:
+            self.damage_grid.clear_after_present()
+        (admit, telemetry)
+
+    pub fn export_session_bundle_sdn(tabs: [BrowserRecoveryTab]) -> Result<text, text>:
+        """Export tabs, history ledger, and origin storage vault as canonical SDN."""
+        val tabs_sdn = format_tab_recovery_sdn(tabs)?
+        val history_sdn = format_history_ledger_sdn(self.history)?
+        val storage_sdn = self.storage.export_sdn()
+        val tabs_val = match parse(tabs_sdn):
+            case Ok(v): v
+            case Err(e): return Err("tab recovery SDN parse error: {e}")
+        val history_val = match parse(history_sdn):
+            case Ok(v): v
+            case Err(e): return Err("history SDN parse error: {e}")
+        val storage_val = match parse(storage_sdn):
+            case Ok(v): v
+            case Err(e): return Err("storage SDN parse error: {e}")
+        var root: Dict<text, SdnValue> = {}
+        root["schema"] = SdnValue.String(LIVE_RUNTIME_BUNDLE_SCHEMA)
+        root["version"] = SdnValue.Int(LIVE_RUNTIME_BUNDLE_VERSION)
+        root["active_nav_epoch"] = SdnValue.Int(self.active_nav_epoch)
+        root["tabs"] = tabs_val
+        root["history"] = history_val
+        root["storage"] = storage_val
+        Ok(sdn_encode_canonical(SdnValue.Dict(root)) + "\n")
+
+    @allow(primitive_api)  # Returns number of cleared origin storage partitions
+    pub me reset_clean_signed_out_profile() -> i64:
+        """Reset storage, history, HTTP cache, downloads, and active state for a clean signed-out profile."""
+        val cleared = self.storage.reset_signed_out_profile().value
+        self.history = BrowserHistoryLedger.empty()
+        self.http_cache = BrowserHttpCache.create()
+        self.downloads = BrowserDownloadManager.empty()
+        self.resource_graph = DocumentResourceGraph.create("simple://home")
+        self.active_nav_epoch = self.http_cache.epoch()
+        self.recovery = VulkanSurfaceRecoveryMachine.create(self.damage_grid.width, self.damage_grid.height)
+        self.last_top_suggestion = ""
+        self.last_error_surface = None
+        cleared
+
+    me _handle_autocomplete(query: text, max_results: i64, bookmarks: [BrowserBookmarkItem]) -> Result<text, text>:
+        val cap = if max_results > 0: max_results else: 10
+        val items = suggest_address_completions(query, bookmarks, self.history.list_entries(), cap)
+        if items.len() > 0:
+            self.last_top_suggestion = items[0].url
+        else:
+            self.last_top_suggestion = ""
+        Ok("suggestions={items.len()} top={self.last_top_suggestion}")
+
+    me _handle_history_record(url: text, title: text, visited_at_ms: i64) -> Result<text, text>:
+        if self.history.record_visit(url, title, visited_at_ms) == BrowserFlag.Off:
+            return Err("unsafe history URL rejected")
+        Ok("recorded count={self.history.count()}")
+
+    me _handle_history_clear(start_ms: i64, end_ms: i64) -> Result<text, text>:
+        val removed = self.history.clear_range(start_ms, end_ms)
+        Ok("removed={removed} remaining={self.history.count()}")
+
+    me _handle_download_verify(url: text, filename_spec: text, payload_spec: text) -> Result<text, text>:
+        var filename = filename_spec
+        var expected_sha256 = ""
+        val pipe_idx = filename_spec.index_of("|") ?? -1
+        if pipe_idx >= 0:
+            filename = filename_spec.slice(0, pipe_idx)
+            expected_sha256 = filename_spec.slice(pipe_idx + 1, filename_spec.byte_len())
+        var payload = payload_spec
+        if expected_sha256 == "" and payload_spec.starts_with("sha256="):
+            val nl_idx = payload_spec.index_of("\n") ?? -1
+            if nl_idx > 7:
+                expected_sha256 = payload_spec.slice(7, nl_idx).trim()
+                payload = payload_spec.slice(nl_idx + 1, payload_spec.byte_len())
+        val dl_id = self.downloads.enqueue(url, filename, payload.byte_len().to_i64(), expected_sha256)?
+        val _ = self.downloads.start(dl_id)?
+        val item = self.downloads.complete_with_text(dl_id, payload)?
+        if item.state == BrowserDownloadState.Failed:
+            return Err("download_verify failed: {item.error_reason}")
+        Ok("download_id={item.download_id} filename={item.filename} state=completed sha256={item.actual_sha256}")
+
+    me _handle_storage_set(url: text, key: text, value: text, area_code: i64) -> Result<text, text>:
+        val status = if area_code == 1:
+            self.storage.session_set(url, key, value)
+        else:
+            self.storage.local_set(url, key, value)
+        val area_label = if area_code == 1: "session" else: "local"
+        match status:
+            case StorageWriteStatus.Stored:
+                val usage = self.storage.origin_byte_usage(url).value
+                Ok("stored area={area_label} origins={self.storage.origin_count().value} bytes={usage}")
+            case StorageWriteStatus.QuotaExceeded:
+                Err("storage quota exceeded")
+            case StorageWriteStatus.RejectedOpaqueOrigin:
+                Err("storage rejected opaque origin")
+            case StorageWriteStatus.RejectedInvalidKey:
+                Err("storage rejected invalid key")
+
+    me _handle_cookie_set(url: text, arg2: text, arg3: text) -> Result<text, text>:
+        val header_val = if arg3 != "" and not arg2.contains("="):
+            "{arg2}={arg3}"
+        elif arg3 != "" and arg2.contains("="):
+            "{arg2}; {arg3}"
+        else:
+            arg2
+        match self.storage.set_cookie_header(url, header_val):
+            case CookieStoreStatus.Stored:
+                Ok("cookie_stored origins={self.storage.origin_count().value}")
+            case CookieStoreStatus.Deleted:
+                Ok("cookie_deleted origins={self.storage.origin_count().value}")
+            case CookieStoreStatus.QuotaExceeded:
+                Err("cookie quota exceeded")
+            case CookieStoreStatus.RejectedOpaqueOrigin:
+                Err("cookie rejected opaque origin")
+            case CookieStoreStatus.RejectedInsecureTransport:
+                Err("cookie rejected insecure transport for Secure cookie")
+            case CookieStoreStatus.RejectedInvalidCookie:
+                Err("cookie rejected invalid header")
+
+    me _handle_device_loss_recover(reason: text, frame_seq: i64, frame_time_us: i64) -> Result<text, text>:
+        val loss_reason = if reason.trim() != "": reason.trim() else: "vulkan_device_lost"
+        val _ = self.recovery.notify_device_lost(loss_reason)?
+        self.damage_grid.on_device_loss()
+        val _ = self.recovery.complete_restore()?
+        val seq = if frame_seq > self.recovery.last_valid_frame_seq:
+            frame_seq
+        else:
+            self.recovery.last_valid_frame_seq + 1
+        val ft_us = if frame_time_us > 0: frame_time_us else: 4000
+        val (admit, telemetry) = self.admit_damage_and_frame(
+            0, 0, self.damage_grid.width, self.damage_grid.height,
+            self.recovery.active_nav_epoch, self.recovery.active_layout_epoch,
+            seq, "software_recovery", BROWSER_GPU_TIER_SOFTWARE, ft_us
+        )
+        if admit.accepted == BrowserFlag.Off:
+            return Err("device_loss_recover frame rejected: {admit.reason}")
+        Ok("recovered count={self.recovery.recovery_count} frame_seq={admit.retained_frame_seq} bytes_uploaded={telemetry.bytes_uploaded}")
+
+    @allow(primitive_api)  # Dispatches runtime agent verbs with i64 numeric arguments
+    pub me dispatch_agent_runtime_verb(
+        verb: text,
+        arg1: text,
+        arg2: text,
+        arg3: text,
+        num1: i64,
+        num2: i64,
+        bookmarks: [BrowserBookmarkItem]
+    ) -> Result<text, text>:
+        """Dispatch a live runtime agent verb against coordinator state."""
+        val key = verb.trim().lower()
+        if key == "autocomplete":
+            return self._handle_autocomplete(arg1, num1, bookmarks)
+        if key == "history_record":
+            return self._handle_history_record(arg1, arg2, num1)
+        if key == "history_clear":
+            return self._handle_history_clear(num1, num2)
+        if key == "download_verify":
+            return self._handle_download_verify(arg1, arg2, arg3)
+        if key == "storage_set":
+            return self._handle_storage_set(arg1, arg2, arg3, num1)
+        if key == "cookie_set":
+            return self._handle_cookie_set(arg1, arg2, arg3)
+        if key == "profile_reset":
+            val cleared = self.reset_clean_signed_out_profile()
+            return Ok("reset cleared_partitions={cleared}")
+        if key == "device_loss_recover":
+            return self._handle_device_loss_recover(arg1, num1, num2)
+        Err("unknown runtime verb: {verb}")

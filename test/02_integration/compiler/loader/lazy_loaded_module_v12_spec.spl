@@ -1,0 +1,135 @@
+# @cover src/compiler/99.loader/loader/module_loader.spl 80%
+"""
+## Purpose and audience
+Integration verification that `ModuleLoader` (`module_loader_compat.spl`'s
+`LoadedModule` with `exec_mappings`) and `LazyModuleLoader` (`loader/module_loader.spl`'s
+`LazyLoadedModule`) coexist in the same compilation graph without type-shape
+shadowing, and that ordinary `moduleloader_load` accepts Code-only v1.2 SMFs
+while rejecting Data-section v1.2 SMFs.
+Audience: compiler and loader maintainers.
+## Operator workflow
+bin/simple test test/02_integration/compiler/loader/lazy_loaded_module_v12_spec.spl
+"""
+# @req: REQ-BUILD-SRC-001
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_write_bytes, dir_create_all, file_delete}
+use std.platform.{get_host_os}
+
+use compiler.backend.linker.smf_enums.{Platform, Arch}
+use compiler.backend.linker.smf_writer.{SmfWriter, SmfWriterSymbol,
+    SmfWriterSymbolBinding, SmfWriterSymbolType, DataSectionKind}
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
+use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_new_with_identity}
+use compiler.loader.module_loader_compat.{
+    ModuleLoader, LoadResult as CompatLoadResult,
+    moduleloader_with_defaults as compat_loader_new,
+    moduleloader_load as compat_loader_load,
+    moduleloader_pin_hot_swap as compat_loader_pin,
+    moduleloader_hot_swap_read_begin as compat_read_begin,
+    moduleloader_unload as compat_loader_unload
+}
+use compiler.loader.hot_swap_pin.{hot_swap_read_end}
+use compiler.loader.module_loader.{
+    LazyModuleLoader, LoadResult as LazyLoadResult,
+    lazymoduleloader_with_defaults,
+    moduleloader_load as lazy_loader_load,
+    moduleloader_unload as lazy_loader_unload
+}
+
+fn _to_u8(xs: [i64]) -> [u8]:
+    var out: [u8] = []
+    for b in xs:
+        out.push(b as u8)
+    out
+
+fn _compat_id() -> UnitIdentity:
+    UnitIdentity(
+        iface_digest: "iface-v1-compat-integ",
+        abi_digest: "abi-v1-compat-integ",
+        target_triple: "x86_64-unknown-linux-gnu",
+        policy: "release",
+        capabilities: ["io"])
+
+fn _compat_image() -> [u8]:
+    var opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+    opts.unit_identity_bytes = unit_identity_encode(_compat_id()).bytes()
+    generate_smf_with_options([0x90, 0xC3], opts)
+
+fn _compat_row(path: text) -> SmfManifestEntry:
+    val id = _compat_id()
+    smf_manifest_entry_new_with_identity(
+        "compat_integ.spl", path, 1, "cranelift", 0, true, false, false,
+        id.policy, id.capabilities, id.iface_digest, id.abi_digest, [], [], id.target_triple)
+
+fn _compat_ok(r: CompatLoadResult) -> bool:
+    match r:
+        case CompatLoadResult.Success(_): true
+        case _: false
+
+fn _fn_sym(name: text) -> SmfWriterSymbol:
+    SmfWriterSymbol(name: name, binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Function, section_index: 0,
+        value: 0, size: 8, layout_phase: 2,
+        is_event_loop_anchor: false, layout_pinned: false)
+
+describe "Compat LoadedModule and LazyLoadedModule coexistence with v1.2 SMFs":
+    it "loads compat module with exec_mappings and code-only v1.2 lazy module together":
+        # @req REQ-BUILD-SRC-001
+        val _ = dir_create_all("build/test_tmp")
+        val compat_path = "build/test_tmp/integ_compat_coexist.smf"
+        val lazy_path = "build/test_tmp/integ_lazy_code_v12.smf"
+        expect(file_write_bytes(compat_path, _compat_image())).to_equal(true)
+
+        val platform = if get_host_os() == "windows": Platform.Windows else: Platform.Linux
+        var writer = SmfWriter.create_target(platform, Arch.X86_64)
+        writer.add_code_section(".text", [195, 0, 0, 0, 0, 0, 0, 0])
+        writer.add_symbol(_fn_sym("integ_lazy_code_fn"))
+        val code_img = writer.write()
+        expect(code_img.is_ok()).to_equal(true)
+        expect(file_write_bytes(lazy_path, _to_u8(code_img.unwrap()))).to_equal(true)
+
+        step("Load and pin compat module using LoadedModule with exec_mappings")
+        var compat = compat_loader_new()
+        expect(_compat_ok(compat_loader_load(compat, compat_path))).to_equal(true)
+        expect(compat_loader_pin(compat, compat_path, _compat_row(compat_path)).is_ok()).to_equal(true)
+        val held = compat_read_begin(compat, compat_path).unwrap()
+        expect(held.generation()).to_equal(0)
+        hot_swap_read_end(held)
+        compat_loader_unload(compat, compat_path)
+
+        step("Load code-only v1.2 SMF using LazyModuleLoader")
+        var lazy = lazymoduleloader_with_defaults()
+        match lazy_loader_load(lazy, lazy_path):
+            case LazyLoadResult.Success(m):
+                expect(m.symbols.has("integ_lazy_code_fn")).to_equal(true)
+            case LazyLoadResult.Error(msg):
+                fail("unexpected code-only v1.2 failure: {msg}")
+            case _:
+                fail("unexpected lazy load status")
+        lazy_loader_unload(lazy, lazy_path)
+        file_delete(compat_path)
+        file_delete(lazy_path)
+
+    it "rejects v1.2 SMF with Data section in ordinary lazy load":
+        # @req REQ-COMPILER-LINKER-001
+        val _ = dir_create_all("build/test_tmp")
+        val data_path = "build/test_tmp/integ_lazy_data_v12.smf"
+        val platform = if get_host_os() == "windows": Platform.Windows else: Platform.Linux
+        var writer = SmfWriter.create_target(platform, Arch.X86_64)
+        writer.add_code_section(".text", [195, 0, 0, 0, 0, 0, 0, 0])
+        writer.add_data_section(".data", [42, 0, 0, 0], DataSectionKind.Mutable)
+        writer.add_symbol(_fn_sym("integ_lazy_data_fn"))
+        val data_img = writer.write()
+        expect(data_img.is_ok()).to_equal(true)
+        expect(file_write_bytes(data_path, _to_u8(data_img.unwrap()))).to_equal(true)
+
+        var lazy = lazymoduleloader_with_defaults()
+        match lazy_loader_load(lazy, data_path):
+            case LazyLoadResult.Error(msg):
+                expect(msg).to_contain("SMF v1.2 requires native batch section loading")
+            case _:
+                fail("expected Data-section v1.2 refusal")
+        file_delete(data_path)

@@ -1,0 +1,233 @@
+# OpenCL, HIP, and Metal pluggable-backend refactor (Item 5):
+# admission routing, structured unavailability, shared metadata/capabilities,
+# and removal of hardcoded frontend/lowering/checker backend branches.
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.common.attributes.{OptimizationBackend, optimization_backend_wire_name}
+use compiler.common.backend_plugin.model.*
+use compiler.common.gpu_target_metadata.{
+    gpu_kernel_lowering_caps,
+    gpu_target_metadata_is_gpu_compute_backend,
+    gpu_target_metadata_is_ready_backend
+}
+use compiler.common.mir_target_context.{mir_target_context_from_explicit}
+use compiler.semantics.gpu_checker.{
+    GpuKernelTarget, gpu_kernel_target_name, parse_gpu_kernel_target
+}
+use compiler.mir_opt.auto_vectorize_receipt.{
+    SimdReqVerdict, simd_req_evidence_none, check_simd_requirement
+}
+use compiler.backend.backend_plugin.loader.{admit_builtin_gpu_backend_v1}
+use compiler.backend.backend.codegen_factory.{CodegenFactory}
+use compiler.backend.backend.backend_types.{BackendKind, compileoptions_default_options}
+use compiler.backend.backend_helpers.{get_effective_backend_name}
+use compiler.driver.driver_backend_plugin_selection.{
+    driver_opencl_admission_request_v1, driver_opencl_plugin_request_error_v1,
+    driver_hip_admission_request_v1, driver_hip_plugin_request_error_v1,
+    driver_metal_admission_request_v1, driver_metal_plugin_request_error_v1,
+    driver_portable_mir_backend_request_v1, driver_portable_mir_backend_v1,
+    driver_portable_mir_output_extension_v1, driver_aot_uses_versioned_backend_with_plugin_v1,
+    driver_aot_non_host_canonical_plugin_name_v1
+}
+
+fn admitted_gpu_provider(request: BackendPluginRequestV1) -> text:
+    match admit_builtin_gpu_backend_v1(request):
+        case Ok(receipt): receipt.provider_identity
+        case Err(error): error.code()
+
+describe "opencl provider admission":
+    it "admits opencl targets through the registry descriptor contract":
+        step("project the driver request and admit opencl-c, opencl-spirv, and opencl")
+        val request = driver_opencl_admission_request_v1()
+        expect(request.backend_name).to_equal("opencl")
+        expect(request.target).to_equal("opencl-c")
+        expect(admitted_gpu_provider(request)).to_equal("opencl")
+
+        val spirv_target = BackendPluginRequestV1(request.role, request.backend_name,
+            "opencl-spirv", request.cpu, request.features, request.optimization,
+            request.mir_abi_digest, request.required_capabilities,
+            request.plugin_path, request.has_plugin_path)
+        expect(admitted_gpu_provider(spirv_target)).to_equal("opencl")
+
+        val portable_target = BackendPluginRequestV1(request.role, request.backend_name,
+            "opencl", request.cpu, request.features, request.optimization,
+            request.mir_abi_digest, request.required_capabilities,
+            request.plugin_path, request.has_plugin_path)
+        expect(admitted_gpu_provider(portable_target)).to_equal("opencl")
+
+    it "rejects an unsupported target for opencl through admission":
+        step("same request with a host target")
+        val base = driver_opencl_admission_request_v1()
+        val host = BackendPluginRequestV1(base.role, base.backend_name, "x86_64", base.cpu,
+            base.features, base.optimization, base.mir_abi_digest,
+            base.required_capabilities, base.plugin_path, base.has_plugin_path)
+        expect(admitted_gpu_provider(host)).to_equal("BACKEND_PLUGIN_TARGET")
+
+    it "driver opencl check routes aliases through admission without a bypass":
+        step("builtin opencl aliases admit; dynamic portable MIR stays admissible except opencl-spirv")
+        expect(driver_opencl_plugin_request_error_v1("opencl", "")).to_equal("")
+        expect(driver_opencl_plugin_request_error_v1("opencl-c", "")).to_equal("")
+        expect(driver_opencl_plugin_request_error_v1("opencl-spirv", "")).to_equal("")
+        expect(driver_opencl_plugin_request_error_v1("cl", "")).to_equal("")
+        expect(driver_opencl_plugin_request_error_v1("opencl", "/tmp/libsimple_backend_opencl.so")).to_equal("")
+        expect(driver_opencl_plugin_request_error_v1("cl", "/tmp/libsimple_backend_opencl.so")).to_equal("")
+        expect(driver_opencl_plugin_request_error_v1("opencl-spirv", "/tmp/libsimple_backend_opencl.so")).to_start_with(
+            "BACKEND_PLUGIN_PROVIDER_REJECTED:")
+        expect(driver_opencl_plugin_request_error_v1("llvm", "")).to_equal("")
+
+describe "hip provider admission":
+    it "admits hip targets through the registry descriptor contract":
+        step("project the driver request and admit hip-hsaco and portable hip")
+        val request = driver_hip_admission_request_v1()
+        expect(request.backend_name).to_equal("hip")
+        expect(request.target).to_equal("hip-hsaco")
+        expect(admitted_gpu_provider(request)).to_equal("hip")
+
+        val portable_target = BackendPluginRequestV1(request.role, request.backend_name,
+            "hip", request.cpu, request.features, request.optimization,
+            request.mir_abi_digest, request.required_capabilities,
+            request.plugin_path, request.has_plugin_path)
+        expect(admitted_gpu_provider(portable_target)).to_equal("hip")
+
+    it "rejects an unsupported target for hip through admission":
+        step("same request with a host target")
+        val base = driver_hip_admission_request_v1()
+        val host = BackendPluginRequestV1(base.role, base.backend_name, "x86_64", base.cpu,
+            base.features, base.optimization, base.mir_abi_digest,
+            base.required_capabilities, base.plugin_path, base.has_plugin_path)
+        expect(admitted_gpu_provider(host)).to_equal("BACKEND_PLUGIN_TARGET")
+
+    it "driver hip check routes aliases through admission without a bypass":
+        step("builtin hip/rocm aliases admit; dynamic portable MIR stays admissible except hsaco")
+        expect(driver_hip_plugin_request_error_v1("hip", "")).to_equal("")
+        expect(driver_hip_plugin_request_error_v1("hip-cpp", "")).to_equal("")
+        expect(driver_hip_plugin_request_error_v1("hsaco", "")).to_equal("")
+        expect(driver_hip_plugin_request_error_v1("rocm", "")).to_equal("")
+        expect(driver_hip_plugin_request_error_v1("hip", "/tmp/libsimple_backend_hip.so")).to_equal("")
+        expect(driver_hip_plugin_request_error_v1("rocm", "/tmp/libsimple_backend_hip.so")).to_equal("")
+        expect(driver_hip_plugin_request_error_v1("hsaco", "/tmp/libsimple_backend_hip.so")).to_start_with(
+            "BACKEND_PLUGIN_PROVIDER_REJECTED:")
+        expect(driver_hip_plugin_request_error_v1("llvm", "")).to_equal("")
+
+describe "metal provider admission":
+    it "fails closed for builtin metal while permitting portable dynamic plugin requests":
+        step("verify builtin metal fails via admission and portable plugin projects GpuEmit")
+        val builtin_req = driver_metal_admission_request_v1()
+        expect(builtin_req.backend_name).to_equal("metal")
+        expect(admitted_gpu_provider(builtin_req)).to_equal("BACKEND_PLUGIN_NOT_FOUND")
+        expect(driver_metal_plugin_request_error_v1("metal", "")).to_start_with("BACKEND_PLUGIN_NOT_FOUND:")
+        expect(driver_metal_plugin_request_error_v1("msl", "")).to_start_with("BACKEND_PLUGIN_NOT_FOUND:")
+        expect(driver_metal_plugin_request_error_v1("metal", "/tmp/libsimple_backend_metal.so")).to_equal("")
+        expect(driver_metal_plugin_request_error_v1("llvm", "")).to_equal("")
+
+        val portable = driver_portable_mir_backend_request_v1("metal", "", 0, "/tmp/libsimple_backend_metal.so")
+        expect(portable.backend_name).to_equal("metal")
+        expect(portable.target).to_equal("metal")
+        expect(portable.required_capabilities).to_equal([BackendCapability.GpuEmit])
+
+    it "routes metal, msl, and metal-shading-language through portable-MIR and effective-name helpers":
+        step("verify metal aliases map cleanly in portable-MIR, versioned gate, pipeline canonicalizer, and backend_helpers")
+        for alias in ["metal", "msl", "metal-shading-language"]:
+            expect(driver_portable_mir_backend_v1(alias)).to_equal("metal")
+            expect(driver_aot_uses_versioned_backend_with_plugin_v1(alias, "")).to_equal(true)
+            expect(driver_aot_uses_versioned_backend_with_plugin_v1(alias, "/tmp/libsimple_backend_metal.so")).to_equal(true)
+            expect(driver_aot_non_host_canonical_plugin_name_v1(alias)).to_equal("metal")
+            expect(get_effective_backend_name(alias, false)).to_equal("metal")
+        expect(driver_portable_mir_output_extension_v1("metal")).to_equal(".metal")
+
+        val pipeline_src = file_read("src/compiler/80.driver/driver_aot_pipeline.spl") ?? ""
+        expect(pipeline_src).to_contain("backend_name == \"metal\" or backend_name == \"msl\" or backend_name == \"metal-shading-language\"")
+
+    it "guards opencl-spirv against dynamic portable-MIR loading and maps hsaco canonically to hip":
+        step("verify opencl-spirv has no dynamic plugin discovery and hsaco routes through hip static/fail-closed gate")
+        expect(driver_portable_mir_backend_v1("opencl-spirv")).to_equal("")
+        expect(driver_aot_non_host_canonical_plugin_name_v1("opencl-spirv")).to_equal("")
+        expect(driver_aot_non_host_canonical_plugin_name_v1("opencl-c")).to_equal("opencl")
+        expect(driver_aot_non_host_canonical_plugin_name_v1("cl")).to_equal("opencl")
+
+        expect(driver_portable_mir_backend_v1("hsaco")).to_equal("")
+        expect(driver_aot_non_host_canonical_plugin_name_v1("hsaco")).to_equal("hip")
+        expect(driver_aot_non_host_canonical_plugin_name_v1("rocm")).to_equal("hip")
+
+        val pipeline_src = file_read("src/compiler/80.driver/driver_aot_pipeline.spl") ?? ""
+        expect(pipeline_src).to_contain("driver_portable_mir_backend_v1(backend_name) == \"\"")
+        val codegen_outputs_src = file_read("src/compiler/80.driver/driver_aot_codegen_outputs.spl") ?? ""
+        expect(codegen_outputs_src).to_contain("driver_opencl_plugin_request_error_v1(configured_backend, plugin_path)")
+        expect(codegen_outputs_src).to_contain("driver_hip_plugin_request_error_v1(configured_backend, plugin_path)")
+        expect(codegen_outputs_src).to_contain("self.compile_portable_mir_backend_v1(\"opencl\", output)")
+        expect(codegen_outputs_src).to_contain("self.compile_portable_mir_backend_v1(\"hip\", output)")
+
+describe "opencl and hip provider unavailable":
+    it "returns structured early errors instead of panicking":
+        step("empty static table")
+        match CodegenFactory.try_create_with_table(BackendKind.OpenCl, compileoptions_default_options(), []):
+            case Ok(_): fail("expected structured error for OpenCl")
+            case Err(message): expect(message).to_start_with("PLUG-E-NOTFOUND: backend=opencl")
+        match CodegenFactory.try_create_with_table(BackendKind.Hip, compileoptions_default_options(), []):
+            case Ok(_): fail("expected structured error for Hip")
+            case Err(message): expect(message).to_start_with("PLUG-E-NOTFOUND: backend=hip")
+
+describe "shared capability and metadata routing":
+    it "projects opencl, hip, and metal capabilities and typed simd support from central metadata":
+        step("query gpu_kernel_lowering_caps and verify storage_simd_codegen delegates to it")
+        val ocl_caps = gpu_kernel_lowering_caps("opencl")
+        val ocl_c_caps = gpu_kernel_lowering_caps("opencl-c")
+        val hip_caps = gpu_kernel_lowering_caps("hip")
+        val metal_caps = gpu_kernel_lowering_caps("metal")
+        val empty_caps = gpu_kernel_lowering_caps("")
+        expect(ocl_caps.is_gpu_kernel).to_equal(true)
+        expect(ocl_caps.supports_typed_simd_lowering).to_equal(true)
+        expect(ocl_c_caps.supports_typed_simd_lowering).to_equal(true)
+        expect(hip_caps.is_gpu_kernel).to_equal(true)
+        expect(hip_caps.supports_typed_simd_lowering).to_equal(false)
+        expect(metal_caps.is_gpu_kernel).to_equal(true)
+        expect(metal_caps.supports_typed_simd_lowering).to_equal(false)
+        expect(empty_caps.is_gpu_kernel).to_equal(false)
+        expect(empty_caps.supports_typed_simd_lowering).to_equal(false)
+        val simd_src = file_read("src/compiler/60.mir_opt/mir_opt/storage_simd_codegen.spl") ?? ""
+        expect(simd_src).to_contain("gpu_kernel_lowering_caps(target_backend).supports_typed_simd_lowering")
+        expect(simd_src.contains("\"opencl\"")).to_equal(false)
+
+    it "classifies gpu backends uniformly in auto_vectorize_receipt and mir_target_context":
+        step("check_simd_requirement and mir_target_context_from_explicit")
+        expect(gpu_target_metadata_is_gpu_compute_backend("opencl")).to_equal(true)
+        expect(gpu_target_metadata_is_gpu_compute_backend("hip")).to_equal(true)
+        expect(gpu_target_metadata_is_gpu_compute_backend("metal")).to_equal(true)
+        expect(gpu_target_metadata_is_gpu_compute_backend("avx2")).to_equal(false)
+
+        expect(check_simd_requirement("must", "opencl", simd_req_evidence_none()).verdict).to_equal(SimdReqVerdict.NotRequested)
+        expect(check_simd_requirement("must", "hip", simd_req_evidence_none()).verdict).to_equal(SimdReqVerdict.NotRequested)
+        expect(check_simd_requirement("must", "metal", simd_req_evidence_none()).verdict).to_equal(SimdReqVerdict.NotRequested)
+        expect(check_simd_requirement("must", "avx2", simd_req_evidence_none()).verdict).to_equal(SimdReqVerdict.Error)
+
+        expect(gpu_target_metadata_is_ready_backend("opencl")).to_equal(true)
+        expect(gpu_target_metadata_is_ready_backend("hip")).to_equal(true)
+        expect(gpu_target_metadata_is_ready_backend("metal")).to_equal(false)
+        expect(mir_target_context_from_explicit("x86_64-unknown-linux-gnu", "opencl", 1).is_ok()).to_equal(true)
+        expect(mir_target_context_from_explicit("x86_64-unknown-linux-gnu", "hip", 1).is_ok()).to_equal(true)
+        expect(mir_target_context_from_explicit("x86_64-unknown-linux-gnu", "metal", 1).is_err()).to_equal(true)
+
+    it "preserves gpu_checker and decl_attrs wire names via shared metadata without hardcoded literal tables":
+        step("verify runtime mapping and source decoupling")
+        expect(gpu_kernel_target_name(GpuKernelTarget.OpenCl)).to_equal("opencl")
+        expect(gpu_kernel_target_name(GpuKernelTarget.Hip)).to_equal("hip")
+        expect(gpu_kernel_target_name(GpuKernelTarget.Metal)).to_equal("metal")
+        expect(parse_gpu_kernel_target("cl").normalized_target).to_equal("opencl")
+        expect(parse_gpu_kernel_target("rocm").normalized_target).to_equal("hip")
+        expect(parse_gpu_kernel_target("msl").normalized_target).to_equal("metal")
+
+        expect(optimization_backend_wire_name(OptimizationBackend.Cuda)).to_equal("cuda")
+        expect(optimization_backend_wire_name(OptimizationBackend.OpenCL)).to_equal("opencl")
+        expect(optimization_backend_wire_name(OptimizationBackend.Metal)).to_equal("metal")
+
+        val checker_src = file_read("src/compiler/35.semantics/gpu_checker.spl") ?? ""
+        val attrs_src = file_read("src/compiler/00.common/_Attributes/decl_attrs.spl") ?? ""
+        val fn_lower_src = file_read("src/compiler/50.mir/_MirLowering/function_lowering.spl") ?? ""
+        val receipt_src = file_read("src/compiler/60.mir_opt/mir_opt/auto_vectorize_receipt.spl") ?? ""
+        expect(checker_src.contains("_gpu_kernel_target_rows")).to_equal(false)
+        expect(attrs_src.contains("(OptimizationBackend.OpenCL, \"opencl\")")).to_equal(false)
+        expect(attrs_src.contains("(OptimizationBackend.Metal, \"metal\")")).to_equal(false)
+        expect(fn_lower_src.contains("compiler.semantics.gpu_checker")).to_equal(false)
+        expect(receipt_src.contains("\"opencl\"")).to_equal(false)

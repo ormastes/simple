@@ -1,0 +1,73 @@
+"""
+## Purpose and audience
+Purpose: Pin the `<audio controls>` volume icon to Chrome 159's raster of the
+Material `volume_up` SVG path through Skia's analytic AA scan converter. The
+icon is a path, not circles: its two sound waves are cubics
+(`c2.89.86 5 3.54 5 6.71s...`, `c0-1.77-1.02-3.29-2.5-4.03`) that Skia
+walks as 16.16 forward-differenced chords (SkAnalyticCubicEdge), which is why
+Chrome's icon is not top/bottom symmetric (4.03 vs 4.02, chord snapping).
+Simple drew an exact-area disc of radius 4.5 and a 7..9 ring: 4 px over tol 8
+at 1x (the animation page's only 1x mismatch) and ~30 px at 4x.
+Audience: media controls paint (`media_control_chrome.spl`) and the shared
+AAA path filler (`sfnt_aaa_fill_path_coverage`, cubic edges).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6, `--headless=new --disable-gpu
+--hide-scrollbars --force-device-scale-factor=K --window-size=400,300
+--screenshot`, 2026-12-04), RGB at device px; Simple before the fix in the
+comment of each row.
+"""
+
+"""
+Traceability: REQ-WEB-MEDIA-VOLUME-ICON-AAA-001 - the audio volume icon is the volume_up SVG path filled by Skia analytic AA (cubic edges).
+"""
+# @tag: unit, browser_engine, media, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_1X: text = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#fff\"><div>A</div><audio controls></audio></body></html>"
+val PAGE_4X: text = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#fff\"><audio controls></audio></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# Each sample as "(x,y)=(r,g,b)", printing Chrome's value when every channel
+# is within `tol`, else the measured one (a readable failure).
+fn _sample_text(px: [u32], w: i32, pts: [[i32]], chrome: [[i32]], tol: i32) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val got = _rgb(px[pts[i][1] * w + pts[i][0]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > tol or d < 0 - tol:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({pts[i][0]},{pts[i][1]})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+describe "Audio volume icon as Skia AAA cubic path (Chrome 159)":
+    it "AC-1: 1x wave pixels (before: 195,197,198 / 186,187,188 / 196,198,199 / 186,187,188)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_1X, 400, 100, 1, "cpu_simd")
+        val pts: [[i32]] = [[245, 38], [244, 39], [248, 41], [244, 50]]
+        val chrome: [[i32]] = [[207, 210, 210], [176, 178, 178], [206, 208, 208], [176, 178, 178]]
+        expect(_sample_text(px, 400, pts, chrome, 3)).to_equal(_want_text(pts, chrome))
+
+    it "AC-2: 4x outer wave pixels (before: 199,201,202 / 218,220,221 / 196,198,199 / 220,222,223)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_4X, 400, 80, 4, "cpu_simd")
+        val pts: [[i32]] = [[985, 92], [987, 95], [991, 126], [976, 129]]
+        val chrome: [[i32]] = [[185, 186, 187], [203, 204, 205], [207, 208, 209], [210, 211, 212]]
+        expect(_sample_text(px, 1600, pts, chrome, 3)).to_equal(_want_text(pts, chrome))

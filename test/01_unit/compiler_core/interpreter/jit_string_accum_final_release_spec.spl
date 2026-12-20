@@ -1,0 +1,169 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (Option A, slice S1)
+# bug: doc/08_tracking/bug/seed_jit_annotated_array_let_never_freed_2026-12-05.md (todo 878)
+#
+# A text accumulator whose every write is a literal or a fresh string frees
+# each replaced value (`string_overwrite_locals`). Two gaps stayed open:
+#   - the final value leaked when the function does not return it;
+#   - an accumulator declared in a nested block (an `if` arm, a loop body)
+#     was not admitted at all, so every replaced value leaked.
+# The declaring list's fallthrough end now frees the final value, and a
+# nested `Let` qualifies like a top-level one.
+#
+# Positive examples: 1,000 calls keep the live-string count flat.
+# Negative examples: a returned accumulator, one aliased by another holder
+# and one kept in an array all still read their bytes after churn.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_STRING: i64 = 1
+
+fn live_strings() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_STRING)
+
+# Reuses freed blocks with other strings, so a read of a wrongly freed
+# accumulator shows different bytes.
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = "zz" + "{k}"
+        acc = acc + junk.len()
+        k = k + 1
+    acc
+
+# ---- positive ------------------------------------------------------------------
+
+fn p_top_level(n: i64) -> i64:
+    var t = "<"
+    var i = 0
+    while i < n:
+        t = t + "é"
+        i = i + 1
+    t.len()
+
+fn p_nested_if(n: i64) -> i64:
+    var total = 0
+    if n > 0:
+        var t = "<"
+        var i = 0
+        while i < n:
+            t = t + "é"
+            total = total + t.len()
+            i = i + 1
+    total
+
+fn p_loop_body(n: i64) -> i64:
+    var total = 0
+    var i = 0
+    while i < n:
+        var t = "<"
+        t = t + "é"
+        total = total + t.len()
+        i = i + 1
+    total
+
+# ---- negative ------------------------------------------------------------------
+
+fn n_returned(n: i64) -> text:
+    var t = "<"
+    var i = 0
+    while i < n:
+        t = t + "é"
+        i = i + 1
+    t
+
+fn n_returned_nested(n: i64) -> text:
+    if n > 0:
+        var t = "<"
+        t = t + "é"
+        return t
+    ""
+
+fn n_aliased(n: i64) -> text:
+    var keep = ""
+    if n > 0:
+        var t = "<"
+        t = t + "é"
+        keep = t
+    keep
+
+fn n_kept(out: [text]) -> i64:
+    var t = "<"
+    t = t + "é"
+    out.push(t)
+    out.len()
+
+describe "seed JIT frees a text accumulator's final value":
+    it "top-level accumulator not returned":
+        step("Verify: 1,000 calls leave the live-string count flat")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_top_level(4)
+            i = i + 1
+        expect(acc).to_equal(5000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "accumulator declared in an if arm and read mid-loop":
+        step("Verify: replaced and final values are freed")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_nested_if(4)
+            i = i + 1
+        expect(acc).to_equal(14000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "accumulator declared in a loop body":
+        step("Verify: each iteration's value is freed")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_loop_body(4)
+            i = i + 1
+        expect(acc).to_equal(8000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: returned accumulators keep their bytes":
+        step("Verify: every returned value reads back after churn")
+        var got: [text] = []
+        var i = 0
+        while i < 200:
+            got.push(n_returned(3))
+            got.push(n_returned_nested(1))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 200:
+            if got[2 * j] != "<ééé" or got[2 * j + 1] != "<é":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: aliased or pushed accumulators keep their bytes":
+        step("Verify: every other holder reads its value after churn")
+        var got: [text] = []
+        var rows: [text] = []
+        var i = 0
+        while i < 200:
+            got.push(n_aliased(1))
+            n_kept(rows)
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 200:
+            if got[j] != "<é" or rows[j] != "<é":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)

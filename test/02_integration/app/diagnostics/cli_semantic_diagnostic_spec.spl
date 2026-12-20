@@ -1,0 +1,58 @@
+use std.spec
+use compiler.tools.lint.check_diagnostic.{check_semantic_failure_json, check_semantic_failure_text}
+
+describe "Public check semantic failure transport":
+    it "retains import warnings and emits each driver failure":
+        val warnings = ["{\"code\": \"W0410\"}"]
+        val errors = ["[typecheck] fixture: 3:5: type mismatch: expected i64, found text", "failed \"test\""]
+        val fragment = check_semantic_failure_json("typed.spl", errors, warnings)
+        expect(warnings.len()).to_equal(1)
+        expect(fragment).to_start_with(warnings[0] + ",")
+        expect(fragment).to_contain("\"code\": \"E1003\"")
+        expect(fragment).to_contain("\"line\": 3, \"column\": 5")
+        expect(fragment).to_contain("\"expected\": \"i64\", \"found\": \"text\"")
+        expect(fragment).to_contain("failed \\\"test\\\"")
+
+    it "includes an explanatory error even when the driver supplied none":
+        val fragment = check_semantic_failure_json("typed.spl", [], [])
+        expect(fragment).to_contain("\"file\": \"typed.spl\"")
+        expect(fragment).to_contain("semantic check incomplete")
+
+    it "re-codes a flattened HIR lowering unresolved type as E1011 with help":
+        val errors = ["HIR lowering error in typed: unresolved type: Nope"]
+        val fragment = check_semantic_failure_json("typed.spl", errors, [])
+        expect(fragment).to_contain("\"code\": \"E1011\"")
+        expect(fragment).to_contain("\"message\": \"unresolved type: Nope\"")
+        expect(fragment).to_contain("\"help\": \"check that the type is defined or imported in this scope\"")
+
+    it "re-codes a flattened HIR lowering unresolved name with its location":
+        val errors = ["HIR lowering error in typed: unresolved name: zz_v at typed.spl:2:13"]
+        val fragment = check_semantic_failure_json("typed.spl", errors, [])
+        expect(fragment).to_contain("\"code\": \"E1001\"")
+        expect(fragment).to_contain("\"line\": 2, \"column\": 13")
+
+    it "keeps an unrecognised HIR lowering failure as code semantic with its text":
+        val errors = ["HIR lowering error in typed: zz unrecognised lowering failure"]
+        val fragment = check_semantic_failure_json("typed.spl", errors, [])
+        expect(fragment).to_contain("\"code\": \"semantic\"")
+        expect(fragment).to_contain("\"message\": \"HIR lowering error in typed: zz unrecognised lowering failure\"")
+
+    it "preserves related locations without folding them into the found type":
+        val errors = ["[typecheck] f: 2:9: type mismatch: expected i64, found text|||RELATED:1:3:expected type defined here"]
+        val fragment = check_semantic_failure_json("typed.spl", errors, [])
+        expect(fragment).to_contain("\"found\": \"text\"")
+        expect(fragment).to_contain("RELATED:1:3:expected type defined here")
+
+    it "formats recognized E1003 and E1011 semantic failures for text check output":
+        val errors = [
+            "[typecheck] fixture: 3:5: type mismatch: expected i64, found text",
+            "HIR lowering error in typed: unresolved type: Nope"
+        ]
+        val lines = check_semantic_failure_text("typed.spl", errors)
+        expect(lines.len()).to_equal(2)
+        expect(lines[0]).to_contain("typed.spl:3:5: error[E1003]:")
+        expect(lines[0]).to_contain("expected: i64")
+        expect(lines[0]).to_contain("found:    text")
+        expect(lines[0]).to_contain("= help:")
+        expect(lines[1]).to_contain("typed.spl:0:0: error[E1011]: unresolved type: Nope")
+        expect(lines[1]).to_contain("= help:")

@@ -1,0 +1,85 @@
+# @cover src/compiler/10.frontend/core/interpreter/eval_access.spl 20%
+# @cover src/compiler/10.frontend/core/interpreter/_EvalOps/access_literal_assign_eval.spl 20%
+# @cover src/compiler/10.frontend/core/interpreter/_EvalOps/call_method_eval.spl 15%
+"""
+## Purpose and audience
+Tests Pure-Simple core interpreter accessor-forwarding parity (`get_<f>`, `is_<f>`,
+no-paren `<f>()`, `set_<f>(rhs)`, RHS-first single-eval compound assignment,
+skipping `_`-prefixed members, and failing closed on missing fields).
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+(REQ-ATTR-16..18). Category: Compiler Core Interpreter.
+"""
+use std.spec.*
+use compiler.core.interpreter.mod.{core_interpret}
+use compiler.core.interpreter.eval.{eval_has_error, eval_get_error}
+use compiler.core.interpreter.value.{val_to_text}
+
+fn interp_eval(src: text, tag: text) -> text:
+    val result = core_interpret(src, "interp_acc_" + tag + ".spl")
+    if eval_has_error():
+        return "ERR:" + eval_get_error()
+    val_to_text(result)
+
+describe "Core interpreter accessor forwarding parity (REQ-ATTR-16..18)":
+    it "forwards get_, is_, and zero-arg no-paren methods on struct reads":
+        val src = "class Boxed:\n" +
+            "    raw: i64\n" +
+            "    fn get_doubled() -> i64:\n" +
+            "        self.raw * 2\n" +
+            "    fn is_positive() -> bool:\n" +
+            "        self.raw > 0\n" +
+            "    fn count() -> i64:\n" +
+            "        self.raw + 1\n" +
+            "\n" +
+            "fn main() -> i64:\n" +
+            "    val b = Boxed(raw: 5)\n" +
+            "    val bonus = if b.positive: 1 else: 0\n" +
+            "    b.doubled + b.count + bonus\n"
+        expect(interp_eval(src, "getters")).to_equal("17")
+
+    it "forwards property setter and RHS-first single-eval compound assign":
+        val src = "class Acc:\n" +
+            "    inner: i64\n" +
+            "    log: i64\n" +
+            "    me get_val() -> i64:\n" +
+            "        self.log = self.log * 10 + 1\n" +
+            "        self.inner\n" +
+            "    me set_val(next: i64):\n" +
+            "        self.log = self.log * 10 + 2\n" +
+            "        self.inner = next\n" +
+            "\n" +
+            "var rhs_calls: i64 = 0\n" +
+            "var recv_calls: i64 = 0\n" +
+            "fn next_rhs() -> i64:\n" +
+            "    rhs_calls = rhs_calls + 1\n" +
+            "    5\n" +
+            "fn pick(a: Acc) -> Acc:\n" +
+            "    recv_calls = recv_calls + 1\n" +
+            "    a\n" +
+            "\n" +
+            "fn main() -> i64:\n" +
+            "    var a = Acc(inner: 10, log: 0)\n" +
+            "    a.val = 20\n" +
+            "    pick(a).val += next_rhs()\n" +
+            "    a.inner * 100000 + a.log * 100 + rhs_calls * 10 + recv_calls\n"
+        expect(interp_eval(src, "compound")).to_equal("2521211")
+
+    it "skips underscore accessors and rejects missing fields cleanly":
+        val src_hidden = "class Secret:\n" +
+            "    raw: i64\n" +
+            "    fn get__hidden() -> i64:\n" +
+            "        99\n" +
+            "\n" +
+            "fn main() -> i64:\n" +
+            "    val s = Secret(raw: 1)\n" +
+            "    s._hidden\n"
+        expect(interp_eval(src_hidden, "hidden")).to_contain("ERR:no field '_hidden'")
+
+        val src_write_miss = "class Plain:\n" +
+            "    raw: i64\n" +
+            "\n" +
+            "fn main() -> i64:\n" +
+            "    var p = Plain(raw: 1)\n" +
+            "    p.missing = 2\n" +
+            "    p.raw\n"
+        expect(interp_eval(src_write_miss, "miss_w")).to_contain("ERR:no field 'missing'")

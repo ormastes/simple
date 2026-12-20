@@ -1,0 +1,260 @@
+# @tag:in-development
+# Reason: Requires pre-generated build/test-artifacts/05_perf/cross_language_suite/receipt.sdn.
+# @cover src/lib/common/spec/evidence/format/peer_receipt.spl 60%
+"""
+## Purpose and audience
+Ratchet gate for Simple native code speed and memory against seven peer
+languages (c, rust, go, node, bun, python, java) on the 17-workload
+cross-language suite. It reads the receipt written by `run_suite.shs` and
+fails when Simple gets slower relative to its peers, uses more memory relative
+to C, or starts losing to CPython on a workload not already recorded as a loss.
+Category: Testing. Audience: runtime and codegen maintainers, release
+qualification.
+
+## Operator workflow
+1. Produce a receipt (about 2-4 minutes on a loaded box):
+   `sh test/05_perf/cross_language_suite/run_suite.shs --runs 3 --warmups 1 --simple-bin <simple>`
+2. Run this spec from the repo root:
+   `SIMPLE_LIB=$PWD/src <simple> test test/05_perf/cross_language_suite/native_peer_ratio_spec.spl`
+   `PERF_SUITE_RECEIPT=<path>` reads another receipt.
+3. Ratchet values live in `test/05_perf/cross_language_suite/peer_ratio_budgets.sdn`.
+
+## Compatibility and limitations
+- Needs a receipt from the current harness: older receipts carry no `cc_kind`
+  / `simple_sha256` header and fail the provenance scenario by name.
+- Ratios are per-mille of p50 wall time and peak RSS; the C RSS floor on this
+  host is about 1.5 MB, so small-RSS ratios are coarse.
+- Workload targets that are red today live in
+  `native_peer_wave_targets_spec.spl`, not here.
+
+## Verification guidance and troubleshooting
+- `missing-receipt:` — run the command in operator step 1.
+- `time-ratio-over-budget:<w>=<actual>><budget>` — Simple got slower against
+  the fastest of c/rust/go; profile before touching the budget.
+- `slower-than-cpython:<w>` — a new loss to CPython; it is not added to the
+  exception list to make this pass.
+- `checksum-mismatch:` — a peer and Simple disagree on the output; correctness
+  bug, not a perf one.
+"""
+# @manual_section: Native peer ratio gate
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, env_get}
+use std.common.spec.evidence.format.peer_receipt.{
+    PeerReceipt, PeerRatio, peer_receipt_parse, peer_receipt_header,
+    peer_ratio_p50, peer_ratio_rss, peer_best_ratio, peer_table_rows,
+    peer_provenance_error, peer_rows_for, peer_parse_i64
+}
+
+val DEFAULT_RECEIPT = "build/test-artifacts/05_perf/cross_language_suite/receipt.sdn"
+val BUDGETS_PATH = "test/05_perf/cross_language_suite/peer_ratio_budgets.sdn"
+val PRODUCE_CMD = "sh test/05_perf/cross_language_suite/run_suite.shs --runs 3 --warmups 1 --simple-bin <simple>"
+
+val WORKLOADS = ["nbody", "spectral_norm", "fannkuch", "binary_trees",
+    "json_parse_serialize", "matmul", "word_freq_hash", "sort_int64",
+    "dijkstra_graph", "sha256_throughput", "sieve", "queens",
+    "smf_mmap_vs_java8_jre", "file_mmap_vs_read", "async_file_io",
+    "tcp_echo_loopback", "terminal_ansi_throughput"]
+val PEERS = ["c", "rust", "go", "node", "bun", "python", "java"]
+val FAST_PEERS = ["c", "rust", "go"]
+# peer_ratio_budgets.sdn was measured on this admission class only.
+val BUDGET_CLASS = "bootstrap-seed"
+
+fn receipt_path() -> text:
+    val override = env_get("PERF_SUITE_RECEIPT")
+    if override != "":
+        return override
+    DEFAULT_RECEIPT
+
+fn receipt_problem() -> text:
+    val path = receipt_path()
+    if not file_exists(path):
+        return "missing-receipt:" + path + " — produce it with: " + PRODUCE_CMD + " (or set PERF_SUITE_RECEIPT)"
+    val r = peer_receipt_parse(file_read(path))
+    if r.error != "":
+        return "bad-receipt:" + r.error
+    if r.schema != "cross-language-suite-v1":
+        return "wrong-schema:" + r.schema
+    ""
+
+fn load_receipt() -> PeerReceipt:
+    peer_receipt_parse(file_read(receipt_path()))
+
+fn load_budgets() -> text:
+    file_read(BUDGETS_PATH)
+
+fn budget_of(budgets: text, table: text, workload: text) -> i64:
+    for row in peer_table_rows(budgets, table):
+        if row.len() >= 2 and row[0] == workload:
+            return peer_parse_i64(row[1])
+    -1
+
+# smf_mmap_vs_java8_jre measures Java through a generated Java 8 class run on
+# the JRE (`java8_jre`); run_suite.shs writes no plain `java` row for it.
+fn peer_lang_for(workload: text, peer: text) -> text:
+    if workload == "smf_mmap_vs_java8_jre" and peer == "java":
+        return "java8_jre"
+    peer
+
+# A peer is available when any workload has a complete row for it.
+fn peer_available(r: PeerReceipt, peer: text) -> bool:
+    for row in r.rows:
+        if row.lang == peer and row.status == "complete":
+            return true
+    false
+
+fn completeness_errors(r: PeerReceipt, workloads: [text], peers: [text]) -> [text]:
+    var errors: [text] = []
+    for w in workloads:
+        val mine = peer_rows_for(r, w, "simple_native", "")
+        if mine.len() == 0:
+            errors.push("missing-row:" + w + "/simple_native")
+            continue
+        if mine[0].status != "complete":
+            errors.push("row-not-complete:" + w + "/simple_native=" + mine[0].status)
+            continue
+        for peer in peers:
+            if not peer_available(r, peer):
+                continue
+            val lang = peer_lang_for(w, peer)
+            val theirs = peer_rows_for(r, w, lang, "")
+            if theirs.len() == 0:
+                errors.push("missing-peer:" + w + "/" + lang)
+            elif theirs[0].status != "complete":
+                errors.push("row-not-complete:" + w + "/" + lang + "=" + theirs[0].status)
+            elif theirs[0].checksum != mine[0].checksum:
+                errors.push("checksum-mismatch:" + w + "/" + lang)
+    errors
+
+fn provenance_errors(r: PeerReceipt) -> [text]:
+    var errors: [text] = []
+    val p = peer_provenance_error(r)
+    if p != "":
+        errors.push(p)
+    val admission = peer_receipt_header(r, "simple_admission")
+    if admission != BUDGET_CLASS:
+        errors.push("admission-mismatch:" + admission + " expected " + BUDGET_CLASS)
+    val sha = peer_receipt_header(r, "simple_sha256")
+    if sha.len() != 64:
+        errors.push("bad-simple-sha256:" + sha)
+    errors
+
+fn time_errors(r: PeerReceipt, budgets: text, workloads: [text]) -> [text]:
+    var errors: [text] = []
+    for w in workloads:
+        val budget = budget_of(budgets, "time_ratio", w)
+        if budget <= 0:
+            errors.push("missing-budget:time_ratio/" + w)
+            continue
+        val best = peer_best_ratio(r, w, "simple_native", FAST_PEERS, "")
+        if best.error != "":
+            errors.push(best.error)
+        elif best.permille > budget:
+            errors.push("time-ratio-over-budget:" + w + "=" + best.permille.to_string() + ">" + budget.to_string() + " vs " + best.peer)
+    errors
+
+fn rss_errors(r: PeerReceipt, budgets: text, workloads: [text]) -> [text]:
+    var errors: [text] = []
+    for w in workloads:
+        val budget = budget_of(budgets, "rss_ratio", w)
+        if budget <= 0:
+            errors.push("missing-budget:rss_ratio/" + w)
+            continue
+        val ratio = peer_ratio_rss(r, w, "simple_native", "c", "")
+        if ratio.error != "":
+            errors.push(ratio.error)
+        elif ratio.permille > budget:
+            errors.push("rss-ratio-over-budget:" + w + "=" + ratio.permille.to_string() + ">" + budget.to_string())
+    errors
+
+fn cpython_errors(r: PeerReceipt, budgets: text, workloads: [text]) -> [text]:
+    var errors: [text] = []
+    for w in workloads:
+        val ratio = peer_ratio_p50(r, w, "simple_native", "python", "")
+        if ratio.error != "":
+            errors.push(ratio.error)
+            continue
+        if ratio.permille <= 1000:
+            continue
+        val cap = budget_of(budgets, "cpython_exceptions", w)
+        val parity = budget_of(budgets, "cpython_parity", w)
+        if cap > 0:
+            if ratio.permille > cap:
+                errors.push("cpython-exception-over-cap:" + w + "=" + ratio.permille.to_string() + ">" + cap.to_string())
+        elif parity > 0:
+            if ratio.permille > parity:
+                errors.push("cpython-parity-over-cap:" + w + "=" + ratio.permille.to_string() + ">" + parity.to_string())
+        else:
+            errors.push("slower-than-cpython:" + w + "=" + ratio.permille.to_string())
+    errors
+
+fn all_gate_errors(r: PeerReceipt, budgets: text, workloads: [text]) -> text:
+    var errors: [text] = []
+    for e in provenance_errors(r):
+        errors.push(e)
+    for e in completeness_errors(r, workloads, PEERS):
+        errors.push(e)
+    for e in time_errors(r, budgets, workloads):
+        errors.push(e)
+    for e in cpython_errors(r, budgets, workloads):
+        errors.push(e)
+    errors.join("; ")
+
+# Adverse fixtures: one workload, two peers, edited one fault at a time.
+val ADVERSE_BASE = "schema: cross-language-suite-v1\ncc_path: \"/usr/bin/clang\"\ncc_kind: \"clang\"\nsimple_sha256: \"f5e6d28ee6bb6585074b52a0df7f78b71a8f5f56245076a87e1403166aad822a\"\nsimple_admission: \"bootstrap-seed\"\n\nmetrics |workload, lang, status, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, checksum, reason|\n    nbody, simple_native, complete, 1, 2000, 1, 1500, 9, \"nbody=1\", \"bootstrap-seed\"\n    nbody, c, complete, 1, 1000, 1, 1500, 9, \"nbody=1\", \"measured\"\n    nbody, python, complete, 1, 4000, 1, 1500, 9, \"nbody=1\", \"measured\"\n"
+val ADVERSE_BUDGETS = "time_ratio |workload, max_permille, noisy|\n    nbody, 3000, false\n"
+
+fn adverse(edit_from: text, edit_to: text) -> text:
+    adverse_with(edit_from, edit_to, "")
+
+fn adverse_with(edit_from: text, edit_to: text, extra_budgets: text) -> text:
+    var content = ADVERSE_BASE
+    if edit_from != "":
+        content = ADVERSE_BASE.replace(edit_from, edit_to)
+    val r = peer_receipt_parse(content)
+    if r.error != "":
+        return r.error
+    all_gate_errors(r, ADVERSE_BUDGETS + extra_budgets, ["nbody"])
+
+describe "Native code speed and memory against peer languages":
+    it "has a complete, checksum-identical row for every workload and available peer":
+        step("Read the suite receipt")
+        expect(receipt_problem()).to_equal("")
+        val r = load_receipt()
+        step("Check every workload has a complete Simple row and matching peer rows")
+        expect(completeness_errors(r, WORKLOADS, PEERS).join("; ")).to_equal("")
+
+    it "records which Simple binary and C compiler produced the rows, and the C compiler is clang":
+        expect(receipt_problem()).to_equal("")
+        val r = load_receipt()
+        expect(provenance_errors(r).join("; ")).to_equal("")
+        expect(peer_receipt_header(r, "cc_kind")).to_equal("clang")
+
+    it "keeps simple_native within the ratchet ratio of the fastest of c/rust/go, per workload":
+        expect(receipt_problem()).to_equal("")
+        expect(time_errors(load_receipt(), load_budgets(), WORKLOADS).join("; ")).to_equal("")
+
+    it "keeps simple_native peak RSS within the ratchet ratio of C":
+        expect(receipt_problem()).to_equal("")
+        expect(rss_errors(load_receipt(), load_budgets(), WORKLOADS).join("; ")).to_equal("")
+
+    it "is not slower than CPython outside the recorded exceptions":
+        expect(receipt_problem()).to_equal("")
+        expect(cpython_errors(load_receipt(), load_budgets(), WORKLOADS).join("; ")).to_equal("")
+
+    it "rejects an adverse receipt":
+        step("The unedited fixture passes, so each fault below is the only fault")
+        expect(adverse("", "")).to_equal("")
+        step("A 2x slowdown of Simple breaks the time ratchet")
+        expect(adverse("nbody, simple_native, complete, 1, 2000", "nbody, simple_native, complete, 1, 4000")).to_equal("time-ratio-over-budget:nbody=4000>3000 vs c")
+        step("A peer that printed a different checksum is a correctness failure")
+        expect(adverse("nbody, c, complete, 1, 1000, 1, 1500, 9, \"nbody=1\"", "nbody, c, complete, 1, 1000, 1, 1500, 9, \"nbody=2\"")).to_equal("checksum-mismatch:nbody/c; checksum-mismatch:nbody/c")
+        step("A gcc C peer is refused")
+        expect(adverse("cc_kind: \"clang\"", "cc_kind: \"gcc\"")).to_equal("gcc-c-peer")
+        step("A missing peer row is named")
+        expect(adverse("    nbody, c, complete, 1, 1000, 1, 1500, 9, \"nbody=1\", \"measured\"\n", "    sieve, c, complete, 1, 1000, 1, 1500, 9, \"nbody=1\", \"measured\"\n")).to_equal("missing-peer:nbody/c; no-peer-available:nbody")
+        step("A near-parity row may lose to CPython only up to its cap")
+        expect(adverse_with("nbody, python, complete, 1, 4000", "nbody, python, complete, 1, 1500", "cpython_parity |workload, max_permille, noisy|\n    nbody, 1300, false\n")).to_equal("cpython-parity-over-cap:nbody=1333>1300")
+        expect(adverse_with("nbody, python, complete, 1, 4000", "nbody, python, complete, 1, 1600", "cpython_parity |workload, max_permille, noisy|\n    nbody, 1300, false\n")).to_equal("")
+        step("Losing to CPython without an exception row fails")
+        expect(adverse("nbody, python, complete, 1, 4000", "nbody, python, complete, 1, 1500")).to_equal("slower-than-cpython:nbody=1333")

@@ -1,0 +1,101 @@
+# @tag: unit, cli, bootstrap
+# Regression contract for the compiled fixed-worker route.
+use std.spec.{describe, it, expect, step}
+use app.cli.bootstrap_internal_worker_routing.{
+    bootstrap_internal_worker_run_v1, bootstrap_internal_worker_is_parse_v1,
+    bootstrap_internal_worker_args_v1}
+
+use app.cli.native_build_inherited_worker_authority_v1.{
+    native_build_inherited_worker_protocol_v1, native_build_inherited_worker_payload_requires_v1,
+    native_build_fanout_needs_published_closure_v1}
+
+describe "fixed compiler worker payload routing":
+    it "requires the coordinator to publish a closure for authority-demanding fan-out children":
+        step("HIR shard children always demand inherited authority, even on the TLDR route")
+        expect(native_build_fanout_needs_published_closure_v1(true, 1, false)).to_equal(true)
+        expect(native_build_fanout_needs_published_closure_v1(false, 2, false)).to_equal(true)
+        step("Positional per-file or MIR emit-object children demand a published closure when TLDR is off")
+        expect(native_build_fanout_needs_published_closure_v1(false, 0, true)).to_equal(true)
+        step("TLDR bulk children without HIR shards keep the unpublished fast path")
+        expect(native_build_fanout_needs_published_closure_v1(true, 0, true)).to_equal(false)
+        expect(native_build_fanout_needs_published_closure_v1(false, 0, false)).to_equal(false)
+
+    it "does not downgrade an incomplete inherited closure protocol to legacy admission":
+        step("Only a marked nonrequired route with both request fields absent may admit independently")
+        expect(native_build_inherited_worker_protocol_v1("1", "", "", false)).to_equal("legacy")
+        expect(native_build_inherited_worker_protocol_v1("", "request", "digest", true)).to_equal(
+            "inherited-worker-marker-missing")
+        expect(native_build_inherited_worker_protocol_v1("1", "", "", true)).to_equal(
+            "inherited-closure-request-incomplete")
+        expect(native_build_inherited_worker_protocol_v1("1", "request", "", false)).to_equal(
+            "inherited-closure-request-incomplete")
+        expect(native_build_inherited_worker_protocol_v1("1", "", "digest", false)).to_equal(
+            "inherited-closure-request-incomplete")
+        expect(native_build_inherited_worker_protocol_v1("1", "request", "digest", true)).to_equal("inherited")
+
+    it "classifies actual closure and shard argv before optional marker admission":
+        step("A real closure worker with no markers or request cannot become legacy")
+        val closure = ["--entry-closure", "--entry", "src/main.spl", "--parse-shard=0/2"]
+        val required = native_build_inherited_worker_payload_requires_v1(closure, false)
+        expect(required).to_equal(true)
+        expect(native_build_inherited_worker_protocol_v1("1", "", "", required)).to_equal(
+            "inherited-closure-request-incomplete")
+        expect(native_build_inherited_worker_payload_requires_v1(
+            ["--hir-shard=0/2", "--entry", "src/main.spl"], false)).to_equal(true)
+        expect(native_build_inherited_worker_payload_requires_v1(
+            ["--mir-shard=0/2", "--entry-closure", "--entry", "src/main.spl"], false)).to_equal(true)
+        expect(native_build_inherited_worker_payload_requires_v1(
+            ["--emit-entry-object", "--entry", "src/main.spl"], false)).to_equal(true)
+        step("Independent bulk and explicit TLDR routes retain their existing contract")
+        expect(native_build_inherited_worker_payload_requires_v1(
+            ["--source", "src", "--parse-shard=0/2"], false)).to_equal(false)
+        expect(native_build_inherited_worker_payload_requires_v1(
+            ["--output", "--entry-closure", "--source", "src"], false)).to_equal(false)
+        expect(native_build_inherited_worker_payload_requires_v1(closure, true)).to_equal(false)
+        expect(native_build_inherited_worker_payload_requires_v1(
+            ["--hir-shard=0/2"], true)).to_equal(true)
+
+    it "requires the inherited worker marker":
+        step("Keep ordinary source runs on the ordinary CLI route")
+        val args = ["simple", "run", "src/app/cli/native_build_worker.spl", "--threads", "1"]
+        expect(bootstrap_internal_worker_run_v1(args, "")).to_equal(false)
+        expect(bootstrap_internal_worker_args_v1(args, "")).to_equal([])
+
+    it "does not promote another script to a compiler worker":
+        step("Reject a marked run whose entrypoint is outside the fixed allowlist")
+        val args = ["simple", "run", "user/main.spl", "--threads", "1"]
+        expect(bootstrap_internal_worker_run_v1(args, "1")).to_equal(false)
+        expect(bootstrap_internal_worker_args_v1(args, "1")).to_equal([])
+
+    it "keeps native worker flags and handoff bytes unchanged":
+        step("Pass worker-specific flags before generic CLI filtering can consume them")
+        val payload = ["--backend", "llvm", "--progress", "none", "--internal-environment-variant-policy-v1=opaque"]
+        val args = ["simple", "run", "src/app/cli/native_build_worker.spl"] + payload
+        expect(bootstrap_internal_worker_run_v1(args, "1")).to_equal(true)
+        expect(bootstrap_internal_worker_is_parse_v1(args, "1")).to_equal(false)
+        expect(bootstrap_internal_worker_args_v1(args, "1")).to_equal(payload)
+
+    it "keeps parse shard payloads on their own route":
+        step("Preserve shard ownership flags and source roots in order")
+        val payload = ["--parse-shard=0/1", "--source", "src", "--entry", "src/app/cli/main.spl"]
+        val args = ["simple", "run", "C:/project/src/app/cli/parse_shard_main.spl"] + payload
+        expect(bootstrap_internal_worker_is_parse_v1(args, "1")).to_equal(true)
+        expect(bootstrap_internal_worker_args_v1(args, "1")).to_equal(payload)
+
+    it "distinguishes admitted empty payload from an unknown request":
+        step("Let the policy validator reject missing handoff instead of inventing one")
+        val args = ["simple", "run", "src/app/cli/native_build_worker.spl"]
+        expect(bootstrap_internal_worker_run_v1(args, "1")).to_equal(true)
+        expect(bootstrap_internal_worker_args_v1(args, "1")).to_equal([])
+
+    it "rejects incomplete process argument vectors":
+        step("Avoid indexing a missing command or entrypoint")
+        expect(bootstrap_internal_worker_run_v1([], "1")).to_equal(false)
+        expect(bootstrap_internal_worker_run_v1(["simple", "run"], "1")).to_equal(false)
+        expect(bootstrap_internal_worker_args_v1(["simple", "run"], "1")).to_equal([])
+
+    it "does not intercept another command using a worker filename":
+        step("Require the coordinator's run verb in addition to marker and fixed entrypoint")
+        val args = ["simple", "test", "src/app/cli/native_build_worker.spl", "--backend", "llvm"]
+        expect(bootstrap_internal_worker_run_v1(args, "1")).to_equal(false)
+        expect(bootstrap_internal_worker_args_v1(args, "1")).to_equal([])

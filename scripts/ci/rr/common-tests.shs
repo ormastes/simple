@@ -1,0 +1,108 @@
+#!/bin/sh
+# common-tests.shs — checks run on every build artifact, for every platform.
+#
+# Usage: sh scripts/ci/rr/common-tests.shs <artifact-dir> <triple> [--run "<wrapper>"|--run none]
+#                                          [--smoke name[,name...]]
+#
+#   1. the artifact directory is non-empty
+#   2. every executable/library has the binary format and CPU of <triple>
+#      (ELF / PE / Mach-O header check; catches host binaries leaking into cross builds)
+#   3. a SHA-256 manifest (MANIFEST.sha256) is written next to the files
+#   4. --smoke: each named binary runs `--version` (natively or through the
+#      wrapper, e.g. qemu-aarch64); skipped when the platform cannot run here
+# Exit: 0 pass, 1 fail, 2 usage.
+set -u
+_ct_here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_ct_here/../../lib/host.shs"
+
+dir=${1:-}; triple=${2:-}
+[ -n "$dir" ] && [ -n "$triple" ] || { echo "usage: $0 <artifact-dir> <triple> [--run W] [--smoke a,b]" >&2; exit 2; }
+shift 2
+run="" smoke=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --run) run=$2; shift ;;
+        --smoke) smoke=$2; shift ;;
+        *) echo "common-tests: unknown option $1" >&2; exit 2 ;;
+    esac; shift
+done
+
+fail=0
+bad() { echo "FAIL $*"; fail=1; }
+ok() { echo "ok   $*"; }
+
+[ -d "$dir" ] || { bad "artifact dir missing: $dir"; exit 1; }
+[ -n "$(ls -A "$dir")" ] || { bad "artifact dir is empty: $dir"; exit 1; }
+
+case "$triple" in
+    x86_64-*)  want_arch=x86_64 ;;
+    aarch64-*|arm64-*) want_arch=aarch64 ;;
+    riscv64-*) want_arch=riscv64 ;;
+    i686-*)    want_arch=i686 ;;
+    *)         want_arch=unknown ;;
+esac
+case "$triple" in
+    *-windows-*) want_fmt=pe ;;
+    *-apple-*|*-darwin*) want_fmt=macho ;;
+    *) want_fmt=elf ;;
+esac
+
+bytes() { od -An -tu1 -j "$2" -N "$3" "$1" 2>/dev/null | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'; }
+le16() { set -- $1; echo $(( $1 + $2 * 256 )); }
+le32() { set -- $1; echo $(( $1 + $2 * 256 + $3 * 65536 + $4 * 16777216 )); }
+
+# prints "<fmt> <arch>" or "other"
+identify() {
+    m=$(bytes "$1" 0 4)
+    case "$m" in
+        "127 69 76 70")
+            case $(le16 "$(bytes "$1" 18 2)") in
+                62) echo "elf x86_64" ;; 183) echo "elf aarch64" ;; 243) echo "elf riscv64" ;;
+                3) echo "elf i686" ;; *) echo "elf other" ;;
+            esac ;;
+        "77 90"*)
+            pe=$(le32 "$(bytes "$1" 60 4)")
+            case $(le16 "$(bytes "$1" $((pe + 4)) 2)") in
+                34404) echo "pe x86_64" ;; 43620) echo "pe aarch64" ;; 332) echo "pe i686" ;;
+                *) echo "pe other" ;;
+            esac ;;
+        "207 250 237 254")
+            case $(le32 "$(bytes "$1" 4 4)") in
+                16777223) echo "macho x86_64" ;; 16777228) echo "macho aarch64" ;; *) echo "macho other" ;;
+            esac ;;
+        "202 254 186 190") echo "macho universal" ;;
+        *) echo other ;;
+    esac
+}
+
+nbin=0
+for f in $(find "$dir" -type f ! -name MANIFEST.sha256 | sort); do
+    id=$(identify "$f")
+    [ "$id" = other ] && continue
+    nbin=$((nbin + 1))
+    set -- $id
+    if [ "$1" != "$want_fmt" ]; then bad "$f: format $1, want $want_fmt for $triple"
+    elif [ "$2" != universal ] && [ "$want_arch" != unknown ] && [ "$2" != "$want_arch" ]; then
+        bad "$f: cpu $2, want $want_arch for $triple"
+    else ok "$f: $id"; fi
+done
+[ "$nbin" -gt 0 ] || bad "no executables or libraries found in $dir"
+
+( cd "$dir" && find . -type f ! -name MANIFEST.sha256 | sort | while read -r f; do
+    printf '%s  %s\n' "$(host_sha256_file "$f")" "$f"
+  done ) > "$dir/MANIFEST.sha256"
+ok "manifest $(wc -l < "$dir/MANIFEST.sha256") files"
+
+if [ -n "$smoke" ]; then
+    if [ "$run" = none ]; then
+        echo "skip smoke: $triple binaries cannot run on this host"
+    else
+        for b in $(echo "$smoke" | tr ',' ' '); do
+            p="$dir/$b"; [ -f "$p" ] || p="$dir/$b.exe"
+            [ -f "$p" ] || { bad "smoke binary missing: $b"; continue; }
+            if out=$($run "$p" --version 2>&1); then ok "smoke $b --version: $(echo "$out" | head -n 1)"
+            else bad "smoke $b --version exited non-zero: $(echo "$out" | head -n 3)"; fi
+        done
+    fi
+fi
+exit $fail

@@ -1,0 +1,170 @@
+# Block Registry
+#
+# Central registry for block definitions.
+
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.blocks.session_catalog.{SessionBlockCatalog, SessionCatalogBuilder}
+
+# ============================================================================
+# Block Registry
+# ============================================================================
+
+struct BlockRegistry:
+    """Central registry for block definitions.
+
+    The registry maps block keywords to their definitions.
+    Use `default_block_registry()` (default_composition.spl) for built-in blocks.
+
+    Example:
+    ```text
+    val registry = default_block_registry()
+
+    # Check if a keyword is a block
+    if registry.is_block_keyword("sql"):
+        if val Some(blk) = registry.lookup("sql"):
+            val mode = blk_lexer_mode(blk)
+    ```
+    """
+    blocks: Dict<text, BlockDefinition>
+
+
+# ============================================================================
+# BlockRegistry Methods
+# ============================================================================
+
+impl BlockRegistry:
+    static fn new() -> BlockRegistry:
+        """Create an empty registry."""
+        BlockRegistry(blocks: {})
+
+    me register(self, block_def: BlockDefinition):
+        val kind = block_def.kind()
+        self.blocks[kind] = block_def
+
+    me unregister(self, kind: text) -> bool:
+        if self.is_block_keyword(kind):
+            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+            # natively (rt_dict_remove); assigning it back destroys the map on the
+            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+            var _kept_self_blocks: Dict<text, BlockDefinition> = {}
+            for _k in self.blocks.keys():
+                if _k != kind:
+                    _kept_self_blocks[_k] = self.blocks[_k]
+            self.blocks = _kept_self_blocks
+            return true
+        false
+
+    fn is_block_keyword(self, kind: text) -> bool:
+        for key in self.blocks.keys():
+            if key == kind:
+                return true
+        false
+
+    fn lookup(self, kind: text) -> BlockDefinition?:
+        if self.is_block_keyword(kind):
+            return self.blocks[kind]
+        None
+
+    fn all_keywords(self) -> [text]:
+        self.blocks.keys()
+
+fn blockregistry_new() -> BlockRegistry:
+        """Create an empty registry."""
+        BlockRegistry.new()
+
+
+fn blockregistry_unregister(self: BlockRegistry, kind: text) -> bool:
+        """Unregister a block by keyword.
+
+        Returns true if the block was found and removed.
+        """
+        self.unregister(kind)
+
+
+fn reg_register(reg: BlockRegistry, block_def: BlockDefinition):
+    reg.register(block_def)
+
+fn reg_unregister(reg: BlockRegistry, kind: text) -> bool:
+    reg.unregister(kind)
+
+# ============================================================================
+# Registry Builder (for configuration)
+# ============================================================================
+
+struct RegistryBuilder:
+    """Builder for creating a custom BlockRegistry.
+
+    Example:
+    ```text
+    val registry = RegistryBuilder.new().with_builtin()
+        .register(MyBlockDef()).without("nograd")
+        .build()
+    ```
+    """
+    registry: BlockRegistry
+    include_builtin: bool
+
+
+# ============================================================================
+# RegistryBuilder Methods
+# ============================================================================
+
+impl RegistryBuilder:
+    static fn new() -> RegistryBuilder:
+        RegistryBuilder(
+            registry: BlockRegistry.new(),
+            include_builtin: false
+        )
+
+fn registrybuilder_new() -> RegistryBuilder:
+        RegistryBuilder.new()
+
+
+fn registrybuilder_with_builtin(self: RegistryBuilder) -> RegistryBuilder:
+        """Include built-in blocks (m, loss, nograd, sh, sql, re, json, md)."""
+        var next = self
+        next.include_builtin = true
+        next
+
+
+fn registrybuilder_register(self: RegistryBuilder, block_def: BlockDefinition) -> RegistryBuilder:
+        """Register a block definition."""
+        var next = self
+        reg_register(next.registry, block_def)
+        next
+
+
+fn registrybuilder_without(self: RegistryBuilder, kind: text) -> RegistryBuilder:
+        """Exclude a block (useful after with_builtin)."""
+        var next = self
+        reg_unregister(next.registry, kind)
+        next
+
+
+pub fn register_builtin_blocks(registry: BlockRegistry) -> BlockRegistry:
+    """Register all built-in block definitions. Owned here (not in
+    builtin_blocks_helpers) so the helpers module stays a leaf: importing
+    registry from helpers completed an import cycle
+    (registry -> builtin_blocks_shell -> helpers -> registry) that the seed
+    loader rejects."""
+    registry
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+export block_registry_to_session_catalog
+
+fn block_registry_to_session_catalog(registry: BlockRegistry, session_epoch: i64) -> SessionBlockCatalog:
+    """Snapshot built-in keywords and block definitions from BlockRegistry into an immutable SessionBlockCatalog."""
+    var builder = SessionCatalogBuilder.new(session_epoch)
+    for kw in registry.all_keywords():
+        match registry.lookup(kw):
+            case Some(block_def):
+                builder.register_builtin_block(block_def)
+            case None:
+                builder.register_builtin_keyword(kw)
+    match builder.build():
+        case Ok(cat): cat
+        case Err(_): SessionBlockCatalog.empty(session_epoch)

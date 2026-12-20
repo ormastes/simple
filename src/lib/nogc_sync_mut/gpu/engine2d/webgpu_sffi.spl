@@ -1,0 +1,103 @@
+# WebGPU runtime hook owner for 2D engine backends.
+
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_release, rt_write_u32s_to_raw}
+
+@unsafe(reason: "raw WebGPU availability capability ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_webgpu_is_available() -> bool
+@unsafe(reason: "raw WebGPU initialization capability ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_webgpu_init() -> bool
+@unsafe(reason: "raw WebGPU shutdown capability ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_webgpu_shutdown() -> bool
+@unsafe(reason: "raw WebGPU opaque surface-handle ABI; -1 is invalid; contract: 0 means the operation failed", capabilities: [ffi])
+extern fn rt_webgpu_create_surface(width: i32, height: i32) -> i64
+@unsafe(reason: "raw WebGPU surface-destruction status ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_webgpu_destroy_surface(handle: i64) -> bool
+@unsafe(reason: "WebGPU upload reads pixel_count contiguous u32 words from pixels_ptr during the call", capabilities: [ffi, raw_ptr])
+extern fn rt_webgpu_upload_pixels(handle: i64, pixels_ptr: *const u32, pixel_count: usize, w: i32, h: i32) -> bool
+@unsafe(reason: "raw WebGPU presentation status ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_webgpu_present(handle: i64) -> bool
+@unsafe(reason: "raw WebGPU draw scalar ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_webgpu_compute_draw(handle: i64, op_kind: i32, x: i32, y: i32, w: i32, h: i32, color: u32) -> bool
+@unsafe(reason: "raw WebGPU adapter-count capability ABI", capabilities: [ffi])
+extern fn rt_webgpu_adapter_count() -> i64
+@unsafe(reason: "raw WebGPU runtime-owned adapter-name text ABI; contract: the requested text, empty when unavailable", capabilities: [ffi])
+extern fn rt_webgpu_adapter_name(index: i64) -> text
+@unsafe(reason: "raw WebGPU adapter classification ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_webgpu_adapter_is_cpu(index: i64) -> bool
+
+fn webgpu_sffi_is_available() -> bool:
+    rt_webgpu_is_available()
+
+fn webgpu_sffi_init() -> bool:
+    rt_webgpu_init()
+
+fn webgpu_sffi_shutdown() -> bool:
+    rt_webgpu_shutdown()
+
+# The documented invalid-surface sentinel of this boundary
+# (src/runtime/hosted/webgpu.rs:52 `WEBGPU_INVALID_HANDLE`). Zero is a
+# plausible-looking handle, so it must never stand in for failure.
+val WEBGPU_INVALID_HANDLE: i64 = -1
+
+# Fail closed on a non-positive extent or an unavailable provider, and
+# normalise any non-positive provider result to the documented sentinel: some
+# lanes (the seed interpreter stub) answer 0 for "no surface", which is
+# indistinguishable from a real handle at the call site.
+fn webgpu_sffi_create_surface(width: i32, height: i32) -> i64:
+    if width <= 0 or height <= 0 or not webgpu_sffi_is_available():
+        return WEBGPU_INVALID_HANDLE
+    val handle = rt_webgpu_create_surface(width, height)
+    if handle <= 0:
+        return WEBGPU_INVALID_HANDLE
+    handle
+
+fn webgpu_sffi_destroy_surface(handle: i64) -> bool:
+    rt_webgpu_destroy_surface(handle)
+
+# The caller owns the packed buffer on success.
+fn _webgpu_stage_upload_pixels(pixels: [u32], w: i32, h: i32) -> (i64, usize):
+    if w <= 0 or h <= 0:
+        return (0, 0)
+    val count = pixels.len()
+    val required = (w as i64) * (h as i64)
+    if count < required or count > 2305843009213693951:
+        return (0, 0)
+    val byte_count = count * 4
+    val native_byte_count = byte_count as isize
+    if (native_byte_count as i64) != byte_count:
+        return (0, 0)
+    val address = raw_alloc(byte_count)
+    if address <= 0:
+        return (0, 0)
+    val written = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_write_u32s_to_raw(address, pixels)
+    if written != count:
+        raw_release(address)
+        return (0, 0)
+    (address, count as usize)
+
+fn webgpu_sffi_upload_pixels(handle: i64, pixels: [u32], w: i32, h: i32) -> bool:
+    if handle <= 0:
+        return false
+    val (address, count) = _webgpu_stage_upload_pixels(pixels, w, h)
+    if address == 0:
+        return false
+    val uploaded = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_webgpu_upload_pixels(handle, address as *const u32, count, w, h)
+    raw_release(address)
+    uploaded
+
+fn webgpu_sffi_present(handle: i64) -> bool:
+    rt_webgpu_present(handle)
+
+fn webgpu_sffi_compute_draw(handle: i64, op_kind: i32, x: i32, y: i32, w: i32, h: i32, color: u32) -> bool:
+    rt_webgpu_compute_draw(handle, op_kind, x, y, w, h, color)
+
+fn webgpu_sffi_adapter_count() -> i64:
+    rt_webgpu_adapter_count()
+
+fn webgpu_sffi_adapter_name(index: i64) -> text:
+    rt_webgpu_adapter_name(index)
+
+fn webgpu_sffi_adapter_is_cpu(index: i64) -> bool:
+    rt_webgpu_adapter_is_cpu(index)

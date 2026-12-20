@@ -1,0 +1,129 @@
+# @tag:unix
+"""
+# Field index on an ERASED receiver must never be guessed (reproducing)
+
+**Category:** HIR lowering / field-index resolution
+**Root cause:** `src/compiler_rust/compiler/src/hir/lower/expr/access.rs`
+— the `CannotInferFieldType` fallback ended field-index resolution in
+`.unwrap_or(0)`, so when the receiver's TypeId was erased to ANY every field
+read lowered to field **0**: a struct handed back BY VALUE reads its first
+field's value for `.a`, `.b` and `.c` alike.
+
+`0` is the worst possible guess: it is a VALID index for every non-empty
+struct, so the wrong read is silent — right shape, right type, wrong value.
+
+The fix adds a third attempt (the HIR type registry, whose declaration order
+IS the field index — the same table the field TYPE was just resolved from) and
+then FAILS CLOSED with a diagnostic naming the struct and the field.
+
+## Why the values are distinct primes
+
+Every field carries a distinct constant and none is `0`, so a field-0
+substitution cannot coincide with a correct read.
+
+## Engine
+
+The defect is in lowering, which a spec body never reaches for a native
+build — the example therefore shells out to a subprocess `native-build`.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_write, process_run_bounded, env_get, cwd_process}
+
+val ERASED_SOURCE: text = ("struct Triple:\n" +
+    "    a: i64\n" +
+    "    b: i64\n" +
+    "    c: i64\n" +
+    "\n" +
+    "fn make() -> Triple:\n" +
+    "    Triple(a: 11, b: 13, c: 17)\n" +
+    "\n" +
+    "fn forward() -> Triple:\n" +
+    "    make()\n" +
+    "\n" +
+    "fn main():\n" +
+    "    val direct = make()\n" +
+    "    print(\"DIRECT\")\n" +
+    "    print(direct.a)\n" +
+    "    print(direct.b)\n" +
+    "    print(direct.c)\n" +
+    "    print(\"CALL\")\n" +
+    "    print(make().a)\n" +
+    "    print(make().b)\n" +
+    "    print(make().c)\n" +
+    "    val fwd = forward()\n" +
+    "    print(\"FWD\")\n" +
+    "    print(fwd.a)\n" +
+    "    print(fwd.b)\n" +
+    "    print(fwd.c)\n")
+
+# NOTE: no `{...}` in the embedded source — the SPEC's lexer would resolve it
+# and the file would die with zero-examples before any example ran.
+
+fn native_build_and_run(dir: text, src_text: text) -> text:
+    # The coordinator pins this absolute full CLI and owns the outer tree
+    # watchdog. A returned child timeout does not prove descendant retirement.
+    val bin = env_get("SIMPLE_BIN")
+    expect(bin.starts_with("/")).to_equal(true)
+    if not bin.starts_with("/"):
+        return "BUILD-FAILED: absolute runtime/workspace required"
+    val root = cwd_process()
+    expect(root.starts_with("/")).to_equal(true)
+    if not root.starts_with("/"):
+        return "BUILD-FAILED: absolute runtime/workspace required"
+    val absolute_dir = root + "/" + dir
+    val src = absolute_dir + "/repro.spl"
+    val bin_out = absolute_dir + "/repro.bin"
+    val setup = process_run_bounded("/bin/mkdir", ["-p", absolute_dir], 5000, 65536)
+    expect(setup.2).to_equal(0)
+    if setup.2 != 0:
+        return "BUILD-FAILED: setup exit {setup.2}"
+    val clean = process_run_bounded("/bin/rm", ["-f", bin_out], 5000, 65536)
+    expect(clean.2).to_equal(0)
+    if clean.2 != 0:
+        return "BUILD-FAILED: clean exit {clean.2}"
+    val source_written = file_write(src, src_text)
+    expect(source_written).to_equal(true)
+    if not source_written:
+        return "BUILD-FAILED: fixture source write failed"
+    # Direct argv preserves paths and bootstrap setup without mutating parent
+    # environment. --threads is accepted by the native-build argument owner.
+    val build = process_run_bounded("/usr/bin/env", ["SIMPLE_BOOTSTRAP=1", bin,
+        "native-build", "--source", absolute_dir, "--entry", src,
+        "--entry-closure", "--threads", "1", "-o", bin_out], 120000, 4194304)
+    file_write(absolute_dir + "/build.stdout.log", build.0)
+    file_write(absolute_dir + "/build.stderr.log", build.1)
+    expect(build.2).to_equal(0)
+    if build.2 != 0:
+        return "BUILD-FAILED: build exit {build.2}"
+    val run = process_run_bounded(bin_out, [], 10000, 65536)
+    file_write(absolute_dir + "/run.stdout.log", run.0)
+    file_write(absolute_dir + "/run.stderr.log", run.1)
+    expect(run.2).to_equal(0)
+    if run.2 != 0:
+        return "BUILD-FAILED: run exit {run.2}"
+    run.0
+
+describe "a by-value struct read through an erased receiver keeps its own field indices":
+
+    it "reads a, b and c as three different values in every receiver shape":
+        step("Build once and run the resulting binary")
+        val raw = native_build_and_run("build/test-artifacts/field_index_erased", ERASED_SOURCE)
+        # print() emits no newline on some engines — compare newline-stripped text
+        val out = raw.replace("\n", "")
+
+        step("Refuse to pass on a build that produced nothing")
+        expect(raw.contains("BUILD-FAILED")).to_equal(false)
+        expect(out).to_contain("DIRECT")
+
+        step("A local binding of a by-value return")
+        expect(out).to_contain("DIRECT111317")
+
+        step("A field read straight off the call expression — the erased receiver")
+        expect(out).to_contain("CALL111317")
+
+        step("A forwarded return, one hop further from the declaration")
+        expect(out).to_contain("FWD111317")
+
+        step("The field-0 substitution fingerprint appears nowhere")
+        expect(out.contains("111111")).to_equal(false)

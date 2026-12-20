@@ -1,0 +1,101 @@
+# UNEXECUTED: native and SSpec qualification are separate requirements.
+# design: doc/05_design/language/text/text_len_counts_characters_2026-11-07.md
+# Feeds real migrated compiler/stdlib sources (byte_len() callers) through the
+# pure-Simple frontend + MIR lowering. A single-file harness cannot resolve a
+# module's cross-module imports, so files with imports keep their pre-existing
+# import errors (measured identical before and after the migration); what this
+# spec pins is that NO lowering error is about byte_len / char_count, i.e. the
+# migrated calls reach the new MIR arms instead of "unresolved method call".
+use std.spec.*
+use std.nogc_sync_mut.io.file.{read_file}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_instruction_graph.{MirModule}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+
+fn extract_first_byte_len_fn(source: text) -> text:
+    val lines = source.split("\n")
+    var collecting = false
+    var buf: [text] = []
+    var has_unit_call = false
+    for line in lines:
+        val is_top_fn = line.starts_with("fn ") or line.starts_with("pub fn ")
+        val is_top_other = (not line.starts_with(" ") and not line.starts_with("\t") and
+            not line.starts_with("#") and line.trim() != "" and not is_top_fn)
+        if is_top_fn:
+            if collecting and has_unit_call:
+                return buf.join("\n")
+            collecting = true
+            buf = [line]
+            has_unit_call = line.contains(".byte_len()") or line.contains(".char_count()")
+        elif collecting:
+            if is_top_other:
+                if has_unit_call:
+                    return buf.join("\n")
+                collecting = false
+                buf = []
+                has_unit_call = false
+            else:
+                buf.push(line)
+                if line.contains(".byte_len()") or line.contains(".char_count()"):
+                    has_unit_call = true
+    if collecting and has_unit_call:
+        return buf.join("\n")
+    ""
+
+fn mir_calls_symbol(mir: MirModule, target: text) -> bool:
+    for func in mir.functions.values():
+        for block in func.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(value, _):
+                                match value:
+                                    case MirConstValue.Str(name):
+                                        if name == target:
+                                            return true
+                                    case _: ()
+                            case _: ()
+                    case MirInstKind.Const(_, value, _):
+                        match value:
+                            case MirConstValue.Str(name):
+                                if name == target:
+                                    return true
+                            case _: ()
+                    case _: ()
+    false
+
+fn len_unit_error_count(path: text) -> i64:
+    val full_source = read_file(path) ?? ""
+    expect(full_source.byte_len() > 0).to_equal(true)
+    val source = extract_first_byte_len_fn(full_source)
+    expect(source.byte_len() > 0).to_equal(true)
+    val parsed = parse_full_frontend(source, path, path, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(path)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    expect(mir_calls_symbol(mir, "rt_string_len")).to_equal(true)
+    var hits = 0
+    for e in hir_lowering.errors:
+        if "{e}".contains("byte_len") or "{e}".contains("char_count"):
+            hits = hits + 1
+    for e in mir_lowering.errors:
+        if "{e}".contains("byte_len") or "{e}".contains("char_count"):
+            hits = hits + 1
+    hits
+
+describe "migrated byte_len() compiler sources lower through MIR":
+    it "lexer: no byte_len/char_count lowering error":
+        expect(len_unit_error_count("src/compiler/10.frontend/core/lexer_struct.spl")).to_equal(0)
+
+    it "string_core: no byte_len/char_count lowering error":
+        expect(len_unit_error_count("src/lib/common/string_core.spl")).to_equal(0)
+
+    it "json tokenizer: no byte_len/char_count lowering error":
+        expect(len_unit_error_count("src/lib/common/json/tokenizer.spl")).to_equal(0)

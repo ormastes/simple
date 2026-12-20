@@ -1,0 +1,306 @@
+# Pure append-only batched durable WAL codec and replay for TaskRunnerV1.
+# Replaces O(N^2) per-dispatch full journal rewrites with checksummed delta
+# event batches + bounded checkpoint compaction while preserving crash recovery
+# and idempotent retry semantics.
+# Layer: simple_common (zero OS/filesystem dependencies).
+use std.common.crypto.sha256.{sha256_text}
+use std.common.build_manager.contracts.{BuildTaskV1, builder_digest_valid_v1, builder_task_identity_v1}
+
+pub val TASK_JOURNAL_DEFAULT_CHECKPOINT_INTERVAL: i64 = 64
+
+@allow(primitive_api) # reason: append-only WAL event wire row carrying sequence, task index, and attempt scalars
+pub struct TaskJournalEventV1:
+    seq: i64
+    op: text
+    task_index: i64
+    task_id: text
+    attempt: i64
+    host_id: text
+    status: text
+    identity_digest: text
+    event_digest: text
+
+@allow(primitive_api) # reason: batched WAL buffer tracking monotonic sequence and checkpoint compaction counters
+pub struct TaskJournalBatchV1:
+    manifest_digest: text
+    next_seq: i64
+    events_since_checkpoint: i64
+    checkpoint_interval: i64
+    pending_events: [TaskJournalEventV1]
+
+@allow(primitive_api) # reason: WAL replay summary reporting committed batch counts, discarded tail lines, and last seq
+pub struct TaskJournalWalReplayV1:
+    events: [TaskJournalEventV1]
+    committed_batches: i64
+    discarded_tail_lines: i64
+    last_seq: i64
+    error: text
+
+fn _tj_event_body(seq: i64, op: text, task_index: i64, task_id: text,
+        attempt: i64, host_id: text, status: text, identity_digest: text) -> text:
+    "EV\t{seq}\t{op}\t{task_index}\t{task_id}\t{attempt}\t{host_id}\t{status}\t{identity_digest}"
+
+fn _tj_valid_op(op: text) -> bool:
+    (op == "DISPATCH" or op == "REAP" or op == "ACCEPT_OK" or
+     op == "ACCEPT_FAIL" or op == "RETRY" or op == "UNRESOLVED" or
+     op == "RESUME" or op == "BLOCK")
+
+fn _tj_valid_status(status: text) -> bool:
+    (status == "PENDING" or status == "RUNNING" or status == "REAPED" or
+     status == "SUCCEEDED" or status == "FAILED" or status == "UNRESOLVED" or
+     status == "BLOCKED")
+
+@allow(primitive_api) # reason: constructs checksummed WAL event from sequence number and task manifest index
+pub fn task_journal_event_make_v1(
+    seq: i64,
+    op: text,
+    task: BuildTaskV1,
+    task_index: i64,
+    host_id: text,
+    status: text
+) -> TaskJournalEventV1:
+    val identity = builder_task_identity_v1(task)
+    val body = _tj_event_body(seq, op, task_index, task.id, task.attempt, host_id, status, identity)
+    TaskJournalEventV1(
+        seq: seq,
+        op: op,
+        task_index: task_index,
+        task_id: task.id,
+        attempt: task.attempt,
+        host_id: host_id,
+        status: status,
+        identity_digest: identity,
+        event_digest: sha256_text(body))
+
+pub fn task_journal_event_encode_v1(ev: TaskJournalEventV1) -> text:
+    if ev.seq < 1 or not _tj_valid_op(ev.op) or not _tj_valid_status(ev.status):
+        return ""
+    if ev.task_id == "" or ev.task_id.contains("\t") or ev.task_id.contains("\n"):
+        return ""
+    if ev.host_id.contains("\t") or ev.host_id.contains("\n"):
+        return ""
+    if not builder_digest_valid_v1(ev.identity_digest) or not builder_digest_valid_v1(ev.event_digest):
+        return ""
+    val body = _tj_event_body(ev.seq, ev.op, ev.task_index, ev.task_id, ev.attempt,
+        ev.host_id, ev.status, ev.identity_digest)
+    if sha256_text(body) != ev.event_digest:
+        return ""
+    body + "\t" + ev.event_digest
+
+pub fn task_journal_event_decode_v1(line: text) -> Result<TaskJournalEventV1, text>:
+    val f = line.split("\t")
+    if f.len() != 10 or f[0] != "EV":
+        return Err("invalid WAL event framing")
+    val seq = f[1].to_int() ?? -1
+    val op = f[2]
+    val task_index = f[3].to_int() ?? -1
+    val task_id = f[4]
+    val attempt = f[5].to_int() ?? -1
+    val host_id = f[6]
+    val status = f[7]
+    val identity_digest = f[8]
+    val event_digest = f[9]
+    if seq < 1 or task_index < 0 or attempt < 1 or str(seq) != f[1] or str(task_index) != f[3] or str(attempt) != f[5]:
+        return Err("invalid WAL event numeric fields")
+    if not _tj_valid_op(op) or not _tj_valid_status(status):
+        return Err("invalid WAL event op or status")
+    if not builder_digest_valid_v1(identity_digest) or not builder_digest_valid_v1(event_digest):
+        return Err("invalid WAL event digests")
+    val body = _tj_event_body(seq, op, task_index, task_id, attempt, host_id, status, identity_digest)
+    if sha256_text(body) != event_digest:
+        return Err("WAL event checksum mismatch")
+    Ok(TaskJournalEventV1(
+        seq: seq,
+        op: op,
+        task_index: task_index,
+        task_id: task_id,
+        attempt: attempt,
+        host_id: host_id,
+        status: status,
+        identity_digest: identity_digest,
+        event_digest: event_digest))
+
+@allow(primitive_api) # reason: initializes WAL batch buffer with starting sequence and checkpoint compaction interval
+pub fn task_journal_batch_new_v1(
+    manifest_digest: text,
+    start_seq: i64 = 1,
+    checkpoint_interval: i64 = TASK_JOURNAL_DEFAULT_CHECKPOINT_INTERVAL
+) -> TaskJournalBatchV1:
+    val seq = if start_seq > 0: start_seq else: 1
+    val interval = if checkpoint_interval > 0: checkpoint_interval else: TASK_JOURNAL_DEFAULT_CHECKPOINT_INTERVAL
+    TaskJournalBatchV1(
+        manifest_digest: manifest_digest,
+        next_seq: seq,
+        events_since_checkpoint: 0,
+        checkpoint_interval: interval,
+        pending_events: [])
+
+@allow(primitive_api) # reason: appends one task state transition event at task_index into the WAL batch
+pub fn task_journal_batch_push_v1(
+    batch: TaskJournalBatchV1,
+    op: text,
+    task: BuildTaskV1,
+    task_index: i64,
+    host_id: text,
+    status: text
+) -> TaskJournalBatchV1:
+    val ev = task_journal_event_make_v1(batch.next_seq, op, task, task_index, host_id, status)
+    var next_events = batch.pending_events
+    next_events = next_events.push(ev)
+    TaskJournalBatchV1(
+        manifest_digest: batch.manifest_digest,
+        next_seq: batch.next_seq + 1,
+        events_since_checkpoint: batch.events_since_checkpoint + 1,
+        checkpoint_interval: batch.checkpoint_interval,
+        pending_events: next_events)
+
+@allow(primitive_api) # reason: boolean compaction predicate comparing pending event count against threshold
+pub fn task_journal_batch_needs_checkpoint_v1(batch: TaskJournalBatchV1) -> bool:
+    batch.events_since_checkpoint >= batch.checkpoint_interval
+
+pub fn task_journal_batch_mark_flushed_v1(batch: TaskJournalBatchV1) -> TaskJournalBatchV1:
+    TaskJournalBatchV1(
+        manifest_digest: batch.manifest_digest,
+        next_seq: batch.next_seq,
+        events_since_checkpoint: batch.events_since_checkpoint,
+        checkpoint_interval: batch.checkpoint_interval,
+        pending_events: [])
+
+pub fn task_journal_batch_mark_checkpointed_v1(batch: TaskJournalBatchV1) -> TaskJournalBatchV1:
+    TaskJournalBatchV1(
+        manifest_digest: batch.manifest_digest,
+        next_seq: batch.next_seq,
+        events_since_checkpoint: 0,
+        checkpoint_interval: batch.checkpoint_interval,
+        pending_events: [])
+
+pub fn task_journal_wal_header_v1(manifest_digest: text) -> text:
+    if not builder_digest_valid_v1(manifest_digest):
+        return ""
+    "BUILDER_WAL_V1\t{manifest_digest}\n"
+
+pub fn task_journal_batch_encode_v1(
+    manifest_digest: text,
+    events: [TaskJournalEventV1]
+) -> text:
+    """Encode a checksummed append-only WAL batch ending in a COMMIT_BATCH marker."""
+    if not builder_digest_valid_v1(manifest_digest) or events.len() == 0:
+        return ""
+    var lines: [text] = []
+    for ev in events:
+        val encoded = task_journal_event_encode_v1(ev)
+        if encoded == "":
+            return ""
+        lines = lines.push(encoded)
+    val joined = lines.join("\n")
+    val batch_digest = sha256_text(manifest_digest + "\n" + joined)
+    val first_seq = events[0].seq
+    val last_seq = events[events.len() - 1].seq
+    val commit_line = "COMMIT_BATCH\t{manifest_digest}\t{first_seq}\t{last_seq}\t{events.len()}\t{batch_digest}"
+    joined + "\n" + commit_line + "\n"
+
+pub fn task_journal_replay_wal_v1(
+    manifest_digest: text,
+    wal_content: text
+) -> TaskJournalWalReplayV1:
+    """Parse committed WAL batches safely. Any torn/uncommitted trailing lines
+    after the last valid COMMIT_BATCH (crash mid-append) are discarded rather
+    than poisoning previously committed durability."""
+    if not builder_digest_valid_v1(manifest_digest):
+        return TaskJournalWalReplayV1(
+            events: [], committed_batches: 0, discarded_tail_lines: 0,
+            last_seq: 0, error: "invalid manifest digest")
+    if wal_content == "":
+        return TaskJournalWalReplayV1(
+            events: [], committed_batches: 0, discarded_tail_lines: 0,
+            last_seq: 0, error: "")
+    val raw_lines = wal_content.split("\n")
+    var committed: [TaskJournalEventV1] = []
+    var staged: [TaskJournalEventV1] = []
+    var staged_lines: [text] = []
+    var batches: i64 = 0
+    var last_seq: i64 = 0
+    var line_idx: i64 = 0
+    var torn_tail_count: i64 = 0
+    var seen_header = false
+    while line_idx < raw_lines.len():
+        val line = raw_lines[line_idx]
+        line_idx = line_idx + 1
+        if line == "":
+            continue
+        if line.starts_with("BUILDER_WAL_V1\t"):
+            val hf = line.split("\t")
+            if hf.len() != 2 or hf[1] != manifest_digest:
+                return TaskJournalWalReplayV1(
+                    events: [], committed_batches: 0, discarded_tail_lines: 0,
+                    last_seq: 0, error: "WAL manifest identity differs")
+            if seen_header:
+                # Subsequent reset marker clears earlier staged lines if any
+                staged = []
+                staged_lines = []
+            seen_header = true
+            continue
+        if line.starts_with("EV\t"):
+            match task_journal_event_decode_v1(line):
+                case Ok(ev):
+                    if ev.seq <= last_seq:
+                        # Duplicate sequence from an idempotent replay; keep staged check consistent
+                        staged = staged.push(ev)
+                        staged_lines = staged_lines.push(line)
+                    else:
+                        staged = staged.push(ev)
+                        staged_lines = staged_lines.push(line)
+                case Err(_):
+                    # Torn or corrupted tail event -> discard uncommitted tail
+                    torn_tail_count = staged_lines.len() + 1 + (raw_lines.len() - line_idx)
+                    staged = []
+                    staged_lines = []
+                    break
+            continue
+        if line.starts_with("COMMIT_BATCH\t"):
+            val cf = line.split("\t")
+            if cf.len() != 6 or cf[1] != manifest_digest:
+                torn_tail_count = staged_lines.len() + 1 + (raw_lines.len() - line_idx)
+                staged = []
+                staged_lines = []
+                break
+            val first_seq = cf[2].to_int() ?? -1
+            val end_seq = cf[3].to_int() ?? -1
+            val count = cf[4].to_int() ?? -1
+            val expected_digest = sha256_text(manifest_digest + "\n" + staged_lines.join("\n"))
+            if (staged.len() == 0 or count != staged.len() or
+                    first_seq != staged[0].seq or end_seq != staged[staged.len() - 1].seq or
+                    cf[5] != expected_digest):
+                torn_tail_count = staged_lines.len() + 1 + (raw_lines.len() - line_idx)
+                staged = []
+                staged_lines = []
+                break
+            for ev in staged:
+                if ev.seq > last_seq:
+                    committed = committed.push(ev)
+                    last_seq = ev.seq
+            batches = batches + 1
+            staged = []
+            staged_lines = []
+            continue
+        # Unknown/partial trailing line from crash mid-write
+        torn_tail_count = staged_lines.len() + 1 + (raw_lines.len() - line_idx)
+        staged = []
+        staged_lines = []
+        break
+    if staged.len() > 0:
+        torn_tail_count = torn_tail_count + staged.len()
+    TaskJournalWalReplayV1(
+        events: committed,
+        committed_batches: batches,
+        discarded_tail_lines: torn_tail_count,
+        last_seq: last_seq,
+        error: "")
+
+export TASK_JOURNAL_DEFAULT_CHECKPOINT_INTERVAL
+export TaskJournalEventV1, TaskJournalBatchV1, TaskJournalWalReplayV1
+export task_journal_event_make_v1, task_journal_event_encode_v1, task_journal_event_decode_v1
+export task_journal_batch_new_v1, task_journal_batch_push_v1
+export task_journal_batch_needs_checkpoint_v1, task_journal_batch_mark_flushed_v1
+export task_journal_batch_mark_checkpointed_v1, task_journal_wal_header_v1
+export task_journal_batch_encode_v1, task_journal_replay_wal_v1

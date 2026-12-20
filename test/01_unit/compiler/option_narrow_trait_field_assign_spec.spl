@@ -1,0 +1,72 @@
+"""
+Regression: a flow-narrowed `Concrete?` local assigned to a NON-optional
+trait-typed field.
+
+    val active = self.vk            # VkB?
+    if active.is_none(): return -1
+    var parent = active             # still typed VkB? in HIR
+    self.backend = parent           # backend: Backend (trait)
+
+Native MIR lowering failed with
+`missing native trait implementation: Backend for ` (EMPTY concrete owner):
+coerce_native_trait_object searched an implementation for the Optional
+source type itself. Both `val` and `var` bindings failed; the engine2d
+sibling that "worked" with `val` simply never assigned the trait field.
+Fixed in src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+(coerce_native_trait_narrowed_option). Native-build fixtures:
+test/01_unit/compiler/codegen/fixtures/option_narrow_var_trait_field_{var,val}.spl.
+Bug: doc/08_tracking/bug/option_narrow_trait_field_assign_empty_owner_2026-11-29.md
+"""
+
+use std.spec.{describe, it, expect}
+
+trait NarrowTag:
+    fn tag() -> i64
+
+class NarrowVk:
+    n: i64
+
+impl NarrowTag for NarrowVk:
+    fn tag() -> i64:
+        self.n
+
+class NarrowEng:
+    backend: NarrowTag
+    vk: NarrowVk?
+
+    me swap_var() -> i64:
+        val active = self.vk
+        if active.is_none():
+            return -1
+        var parent = active
+        self.vk = Some(parent)
+        self.backend = parent
+        self.backend.tag()
+
+    me swap_val() -> i64:
+        val active = self.vk
+        if active.is_none():
+            return -1
+        val parent = active
+        self.backend = parent
+        self.backend.tag()
+
+fn make_eng(n: i64, present: bool) -> NarrowEng:
+    val base = NarrowVk(n: 1)
+    if present:
+        return NarrowEng(backend: base, vk: Some(NarrowVk(n: n)))
+    NarrowEng(backend: base, vk: None)
+
+describe "flow-narrowed Option into a trait-typed field":
+    it "var binding converts the narrowed payload":
+        var e = make_eng(7, true)
+        expect(e.swap_var()).to_equal(7)
+
+    it "val binding converts the narrowed payload":
+        var e = make_eng(9, true)
+        expect(e.swap_val()).to_equal(9)
+
+    it "None takes the early return and keeps the old backend":
+        var e = make_eng(5, false)
+        expect(e.swap_var()).to_equal(-1)
+        expect(e.backend.tag()).to_equal(1)

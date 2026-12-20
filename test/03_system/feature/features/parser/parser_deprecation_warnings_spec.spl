@@ -1,0 +1,365 @@
+# @cover src/compiler/10.frontend/core/_ParserDecls/fn_struct_decls.spl 60%
+# @cover src/compiler/10.frontend/core/parser.spl 40%
+"""
+# Parser Deprecation Warnings Specification
+
+**Feature IDs:** #PARSER-DEPREC-001 to #PARSER-DEPREC-031
+**Category:** Infrastructure | Parser
+**Status:** Implemented
+
+Tests that the self-hosted parser keeps ACCEPTING the legacy `[]` generic
+syntax while it is being migrated away (see the "Keep accepting the legacy
+square form" comment in `parse_type_params_with_trait_bounds`), and that it
+reports each legacy usage as a deprecation warning, as the Rust seed does
+("Deprecated syntax for generic parameters", `parser_helpers.rs`).
+
+Project rule: generics use `<>` only. `[]` is array syntax.
+
+## Key Deprecations
+
+- Generic syntax: `[]` deprecated in favor of `<>`
+- Affects: functions, structs, classes, enums, traits, impl blocks, type
+  annotations and return types
+- Array types `[i32]`, fixed arrays `[i32; 10]`, array literals and `[]` text
+  inside strings or comments must NOT warn, and must still parse
+
+## Coverage notes
+
+- Declaration lists (`parse_type_params_with_trait_bounds`) and type-argument
+  lists (`parser_parse_type_impl`, impl targets) warn once per source position
+  via `parser_warn_bracket_generic`.
+- `const N: usize` generic parameters parse in both `<>` and `[]` forms (only
+  `[]` warns); HIR lowering rejects them closed until const generics are
+  specialized (see `test/01_unit/compiler/frontend/generic_bound_transport_spec.spl`).
+
+## API
+
+```simple
+use compiler.frontend.core.{parse_module_silent, parser_warnings_get, parser_warnings_clear}
+use compiler.frontend.core.parser.{par_had_error_mirror_clear}
+
+parser_warnings_clear()
+par_had_error_mirror_clear()
+val failed = parse_module_silent(source, path)   # true when the parse failed
+val warnings = parser_warnings_get()             # ["line L:C: message", ...]
+```
+"""
+
+use std.spec.step
+use compiler.frontend.core.{parse_module_silent, parser_warnings_get, parser_warnings_clear}
+use compiler.frontend.core.parser.{par_had_error_mirror_clear}
+
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+fn parse_failed(source: text) -> bool:
+    """Parse `source` quietly from a clean warning list; true when it failed."""
+    parser_warnings_clear()
+    par_had_error_mirror_clear()
+    val failed: bool = parse_module_silent(source, "parser_deprecation_input.spl")
+    failed
+
+fn is_generic_deprecation(warning: text) -> bool:
+    val deprecated = warning.contains("Deprecated") or warning.contains("deprecated")
+    deprecated and warning.contains("generic")
+
+fn generic_deprecation_count() -> i64:
+    """Deprecated-generic warnings emitted by the most recent parse."""
+    var count = 0
+    for w in parser_warnings_get():
+        if is_generic_deprecation(w):
+            count = count + 1
+    count
+
+fn expect_accepted_with_deprecation(source: text, min_warnings: i64):
+    # Legacy [] generics are still ACCEPTED during the migration ...
+    expect(parse_failed(source)).to_equal(false)
+    # ... but every legacy usage must be reported as deprecated.
+    expect(generic_deprecation_count() >= min_warnings).to_equal(true)
+
+fn expect_accepted_without_deprecation(source: text):
+    expect(parse_failed(source)).to_equal(false)
+    expect(generic_deprecation_count()).to_equal(0)
+
+
+# ============================================================================
+# Test Group 1: Function Generic Parameters
+# ============================================================================
+
+describe "Function Generic Deprecation Warnings":
+    # @manual scenario evidence
+    """
+    ## Generic Function Syntax
+
+    `fn name[T]` is accepted but warned; `fn name<T>` parses with no warning.
+    """
+
+    it "warns about deprecated [] syntax in function generics":
+        expect_accepted_with_deprecation("fn test[T](x: T) -> T:\n    x", 1)
+
+    it "warns about deprecated [] syntax with multiple params":
+        expect_accepted_with_deprecation("fn map[T, U](f: fn(T) -> U) -> U:\n    pass", 1)
+
+    it "does NOT warn about <> syntax in function generics":
+        expect_accepted_without_deprecation("fn test<T>(x: T) -> T:\n    x")
+
+
+# ============================================================================
+# Test Group 2: Struct Generic Parameters
+# ============================================================================
+
+describe "Struct Generic Deprecation Warnings":
+    """
+    ## Generic Struct Syntax
+
+    `struct Name[T]` is accepted but warned; `struct Name<T>` is clean.
+    """
+
+    it "warns about deprecated [] syntax in struct":
+        expect_accepted_with_deprecation("struct Container[T]:\n    value: T", 1)
+
+    it "does NOT warn about <> syntax in struct":
+        expect_accepted_without_deprecation("struct Container<T>:\n    value: T")
+
+
+# ============================================================================
+# Test Group 3: Type Annotations
+# ============================================================================
+
+describe "Type Annotation Deprecation Warnings":
+    """
+    ## Generic Type Annotation Syntax
+
+    `Option[Int]` in an annotation is accepted but warned; `Option<Int>` is clean.
+    """
+
+    it "warns about deprecated [] syntax in Option type":
+        expect_accepted_with_deprecation("val x: Option[Int] = None", 1)
+
+    it "warns about deprecated [] syntax in Result type":
+        expect_accepted_with_deprecation("val x: Result[Int, String] = Ok(42)", 1)
+
+    it "warns about deprecated [] syntax in List type":
+        expect_accepted_with_deprecation("val nums: List[Int] = []", 1)
+
+    it "does NOT warn about <> syntax in type annotation":
+        expect_accepted_without_deprecation("val x: Option<Int> = None")
+
+
+# ============================================================================
+# Test Group 4: Nested Generics
+# ============================================================================
+
+describe "Nested Generic Deprecation Warnings":
+    """
+    ## Nested Generic Syntax
+
+    Each nested `[]` generic usage is reported separately.
+    """
+
+    it "warns about both nested [] usages":
+        expect_accepted_with_deprecation("val x: List[Option[String]] = []", 2)
+
+    it "does NOT warn about nested <> syntax":
+        expect_accepted_without_deprecation("val x: List<Option<String>> = []")
+
+
+# ============================================================================
+# Test Group 5: Array Types (Should NOT Warn)
+# ============================================================================
+
+describe "Array Type No Deprecation Warnings":
+    """
+    ## Array Type Syntax
+
+    Array types parse and do NOT trigger deprecation warnings.
+    """
+
+    it "does NOT warn about array type [i32]":
+        expect_accepted_without_deprecation("val arr: [i32] = [1, 2, 3]")
+
+    it "does NOT warn about fixed-size array [i32; 10]":
+        expect_accepted_without_deprecation("val arr: [i32; 10] = []")
+
+
+# ============================================================================
+# Test Group 6: Array Literals (Should NOT Warn)
+# ============================================================================
+
+describe "Array Literal No Deprecation Warnings":
+    """
+    ## Array Literal Syntax
+
+    Array literals parse and do NOT trigger deprecation warnings.
+    """
+
+    it "does NOT warn about array literal":
+        expect_accepted_without_deprecation("val arr = [1, 2, 3, 4, 5]")
+
+    it "does NOT warn about empty array literal":
+        expect_accepted_without_deprecation("val arr = []")
+
+
+# ============================================================================
+# Test Group 7: String and Comment (Should NOT Warn)
+# ============================================================================
+
+describe "String and Comment No Deprecation Warnings":
+    """
+    ## Bracket Syntax in Strings/Comments
+
+    `[]` inside strings and comments parses and does NOT trigger warnings.
+    """
+
+    it "does NOT warn about [] in string literal":
+        expect_accepted_without_deprecation("val s = \"This is List[T] in a string\"")
+
+    it "does NOT warn about [] in comment":
+        expect_accepted_without_deprecation("# This is Option[T] in a comment\nval x = 42")
+
+
+# ============================================================================
+# Test Group 8: Multiple Warnings
+# ============================================================================
+
+describe "Multiple Deprecation Warnings":
+    """
+    ## Multiple Deprecated Usages
+
+    Every deprecated usage in one file is reported.
+    """
+
+    it "warns about multiple deprecations in same file":
+        val source = "fn map[T, U](list: List[T], f: fn(T) -> U) -> List[U]:\n    []\n\nstruct Container[T]:\n    value: T\n\nval opt: Option[String] = None\n"
+        expect_accepted_with_deprecation(source, 5)
+
+
+# ============================================================================
+# Test Group 9: Class Generic Parameters
+# ============================================================================
+
+describe "Class Generic Deprecation Warnings":
+    """
+    ## Generic Class Syntax
+
+    `class Name[T]` is accepted but warned; `class Name<T>` is clean.
+    """
+
+    it "warns about deprecated [] syntax in class":
+        expect_accepted_with_deprecation("class MyClass[T]:\n    val data: T", 1)
+
+    it "does NOT warn about <> syntax in class":
+        expect_accepted_without_deprecation("class MyClass<T>:\n    val data: T")
+
+
+# ============================================================================
+# Test Group 10: Enum Generic Parameters
+# ============================================================================
+
+describe "Enum Generic Deprecation Warnings":
+    """
+    ## Generic Enum Syntax
+
+    `enum Name[T, E]` is accepted but warned; `enum Name<T, E>` is clean.
+    """
+
+    it "warns about deprecated [] syntax in enum":
+        expect_accepted_with_deprecation("enum Result[T, E]:\n    Ok(T)\n    Err(E)", 1)
+
+    it "does NOT warn about <> syntax in enum":
+        expect_accepted_without_deprecation("enum Result<T, E>:\n    Ok(T)\n    Err(E)")
+
+
+# ============================================================================
+# Test Group 11: Trait Generic Parameters
+# ============================================================================
+
+describe "Trait Generic Deprecation Warnings":
+    """
+    ## Generic Trait Syntax
+
+    `trait Name[T]` is accepted but warned; `trait Name<T>` is clean.
+    """
+
+    it "warns about deprecated [] syntax in trait":
+        expect_accepted_with_deprecation("trait Iterator[T]:\n    fn next() -> Option[T]", 1)
+
+    it "does NOT warn about <> syntax in trait":
+        expect_accepted_without_deprecation("trait Iterator<T>:\n    fn next() -> Option<T>")
+
+
+# ============================================================================
+# Test Group 12: Function Return Types
+# ============================================================================
+
+describe "Return Type Deprecation Warnings":
+    """
+    ## Generic Return Type Syntax
+
+    `-> Option[Int]` is accepted but warned; `-> Option<Int>` is clean.
+    """
+
+    it "warns about deprecated [] syntax in return type":
+        expect_accepted_with_deprecation("fn get() -> Option[Int]:\n    None", 1)
+
+    it "does NOT warn about <> syntax in return type":
+        expect_accepted_without_deprecation("fn get() -> Option<Int>:\n    None")
+
+
+# ============================================================================
+# Test Group 13: Const Generic Parameters
+# ============================================================================
+
+describe "Const Generic Deprecation Warnings":
+    """
+    ## Const Generic Syntax
+
+    `const N: usize` generic parameters parse in both bracket forms (the Rust
+    seed accepts them); only the `[]` form warns.
+    """
+
+    it "warns about deprecated [] syntax with const generics":
+        expect_accepted_with_deprecation("struct Array[T, const N: usize]:\n    data: [T; N]", 1)
+
+    it "does NOT warn about <> syntax with const generics":
+        expect_accepted_without_deprecation("struct Array<T, const N: usize>:\n    data: [T; N]")
+
+
+# ============================================================================
+# Test Group 14: Impl Block Generics
+# ============================================================================
+
+describe "Impl Block Deprecation Warnings":
+    """
+    ## Generic Impl Block Syntax
+
+    `impl[T] Name[T]` is accepted but each `[]` is warned; `impl<T>` is clean.
+    """
+
+    it "warns about [] in impl block":
+        expect_accepted_with_deprecation("impl[T] Container[T]:\n    fn new(val: T) -> Container[T]:\n        pass", 2)
+
+    it "does NOT warn about <> in impl block":
+        expect_accepted_without_deprecation("impl<T> Container<T>:\n    fn new(val: T) -> Container<T>:\n        pass")
+
+
+# ============================================================================
+# Test Group 15: Edge Cases
+# ============================================================================
+
+describe "Deprecation Warning Edge Cases":
+    """
+    ## Mixed and Edge Case Syntax
+
+    Warnings do not leak from one parse into the next.
+    """
+
+    it "old syntax warns, new syntax does not":
+        expect(parse_failed("fn legacy[T](x: T) -> T:\n    x")).to_equal(false)
+        val old_warns = generic_deprecation_count()
+        expect(parse_failed("fn modern<U>(y: U) -> U:\n    y")).to_equal(false)
+        val new_warns = generic_deprecation_count()
+        expect(old_warns >= 1).to_equal(true)
+        expect(new_warns).to_equal(0)

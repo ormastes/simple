@@ -1,0 +1,63 @@
+# @cover src/os/kernel/replay/checkpoint/checkpoint_types.spl 80%
+use std.spec
+use os.kernel.replay.checkpoint.checkpoint_types.{ContainerCheckpoint, ProcessSnapshot, IpcSnapshot, FdKind, FdEntry, MemoryPage}
+
+describe "FdKind to_i32":
+    it "File to_i32 returns 0":
+        val f = FdKind.File
+        expect(f.to_i32()).to_equal(0)
+
+    it "Pipe to_i32 returns 1":
+        val p = FdKind.Pipe
+        expect(p.to_i32()).to_equal(1)
+
+    it "Socket to_i32 returns 2":
+        val p = FdKind.Socket
+        expect(p.to_i32()).to_equal(2)
+
+describe "ProcessSnapshot create":
+    it "create sets task_id":
+        val ps = ProcessSnapshot.create(10, 0)
+        expect(ps.task_id).to_equal(10)
+
+    it "create sets parent_id":
+        val ps = ProcessSnapshot.create(10, 5)
+        expect(ps.parent_id).to_equal(5)
+
+    it "create starts with empty fd_table":
+        val ps = ProcessSnapshot.create(1, 0)
+        expect(ps.fd_table.len()).to_equal(0)
+
+describe "ContainerCheckpoint create":
+    it "create stores container_id":
+        val cp = ContainerCheckpoint.create("ctr-001", 1)
+        expect(cp.container_id).to_equal("ctr-001")
+
+    it "create stores checkpoint_id":
+        val cp = ContainerCheckpoint.create("ctr-001", 7)
+        expect(cp.checkpoint_id).to_equal(7)
+
+    it "process_count starts at 0":
+        val cp = ContainerCheckpoint.create("ctr-x", 0)
+        expect(cp.process_count()).to_equal(0)
+
+    it "add_process increments process_count":
+        var cp = ContainerCheckpoint.create("ctr-y", 2)
+        val ps = ProcessSnapshot.create(99, 0)
+        cp.add_process(ps)
+        expect(cp.process_count()).to_equal(1)
+
+    it "retains register pairs, memory and descriptors in the captured process":
+        var ps = ProcessSnapshot.create(42, 1)
+        ps.add_register("pc", 4096)
+        ps.add_register("sp", 8192)
+        ps.add_page(MemoryPage(virt_addr: 4096, phys_addr: 0, flags: 1, data: [7]))
+        ps.add_fd(FdEntry(fd: 3, kind: FdKind.File, offset: 12, flags: 0, path: "/log"))
+        var cp = ContainerCheckpoint.create("worker", 3)
+        cp.add_process(ps)
+        expect(cp.total_pages()).to_equal(1)
+        val saved = cp.processes[0]
+        expect(saved.register_names[1]).to_equal("sp")
+        expect(saved.register_values[1]).to_equal(8192)
+        expect(saved.memory_pages[0].data[0]).to_equal(7)
+        expect(saved.fd_table[0].path).to_equal("/log")

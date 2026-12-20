@@ -1,0 +1,381 @@
+# PNG Encode — Minimal ARGB [u32] to PNG bytes encoder
+#
+# Counterpart to png_decode.spl. Supports 8-bit RGB (color type 2) and
+# RGBA (color type 6), plus 16-bit gray (type 0) and RGBA (type 6) from [u16]
+# samples; single IDAT chunk, all scanlines filter type 0 (None).
+# Single-pass encoder: streams stored DEFLATE (BTYPE=00) blocks, pixels, and
+# Adler-32 directly into the pre-sized output buffer, then computes IHDR/IDAT
+# CRC-32 checksums in-place via an 8-byte-at-a-time IEEE lookup table.
+
+extern fn rt_typed_bytes_u64_le_unchecked(buf: [u8], off: u64) -> u64
+
+# ============================================================================
+# Public API
+# ============================================================================
+
+pub fn encode_argb_to_png(pixels: [u32], width: i32, height: i32) -> [u8]:
+    """Encode ARGB [u32] pixels as an 8-bit RGBA PNG (color type 6).
+
+    Pixel layout: A in bits 24-31, R in 16-23, G in 8-15, B in 0-7 —
+    the exact format decode_png_to_argb produces, so encode/decode round-trip.
+    """
+    _encode_png_fast(pixels, width, height, false)
+
+pub fn encode_argb_to_png_rgb(pixels: [u32], width: i32, height: i32) -> [u8]:
+    """Encode ARGB [u32] pixels as an 8-bit RGB PNG (color type 2).
+
+    Alpha bits are dropped; decode_png_to_argb restores them as 255.
+    """
+    _encode_png_fast(pixels, width, height, true)
+
+@allow(primitive_api) # reason: pixel dimensions (width, height) match sibling encode_argb_to_png API
+pub fn encode_rgba16_to_png(samples: [u16], width: i32, height: i32) -> [u8]:
+    """Encode 16-bit RGBA samples as a depth-16 RGBA PNG (color type 6).
+
+    `samples` is interleaved R, G, B, A per pixel in raster order — the
+    `PngImage16.samples` layout decode_png_to_rgba16 produces. Each sample
+    is written big-endian (ISO/IEC 15948 §7.1), so all 16 bits survive.
+    Missing samples (short input) are written as 0.
+    """
+    _encode_png16(samples, width, height, 4, 6u8)
+
+@allow(primitive_api) # reason: pixel dimensions (width, height) match sibling encode_argb_to_png API
+pub fn encode_gray16_to_png(samples: [u16], width: i32, height: i32) -> [u8]:
+    """Encode one 16-bit gray sample per pixel as a depth-16 grayscale PNG
+    (color type 0), big-endian per ISO/IEC 15948 §7.1."""
+    _encode_png16(samples, width, height, 1, 0u8)
+
+# ============================================================================
+# Internals
+# ============================================================================
+
+fn _png_crc32_table() -> [i64]:
+    # Local LUT avoids module-level global arrays (native codegen FR hazard).
+    var tbl: [i64] = [0; 256]
+    var i = 0
+    while i < 256:
+        var c: i64 = i
+        var k = 0
+        while k < 8:
+            if (c & 1) != 0:
+                c = 0xEDB88320 ^ ((c >> 1) & 0x7FFFFFFF)
+            else:
+                c = (c >> 1) & 0x7FFFFFFF
+            k = k + 1
+        tbl[i] = c
+        i = i + 1
+    tbl
+
+fn _png_crc32_range(buf: [u8], start: i64, end_pos: i64, tbl: [i64]) -> i64:
+    var crc: i64 = 0xFFFFFFFF
+    var i: i64 = start
+    while i + 8 <= end_pos:
+        val word = rt_typed_bytes_u64_le_unchecked(buf, i as u64) as i64
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ word) & 255]
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (word >> 8)) & 255]
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (word >> 16)) & 255]
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (word >> 24)) & 255]
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (word >> 32)) & 255]
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (word >> 40)) & 255]
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (word >> 48)) & 255]
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (word >> 56)) & 255]
+        i = i + 8
+    while i < end_pos:
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (buf[i as i32] as i64)) & 255]
+        i = i + 1
+    (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+fn _png16_push_be32(out: [u8], v: i64) -> [u8]:
+    var o = out
+    o.push(((v >> 24) & 255) as u8)
+    o.push(((v >> 16) & 255) as u8)
+    o.push(((v >> 8) & 255) as u8)
+    o.push((v & 255) as u8)
+    o
+
+fn _png16_push_chunk(out: [u8], kind: [u8], body: [u8], tbl: [i64]) -> [u8]:
+    var typed: [u8] = []
+    for b in kind: typed.push(b)
+    for b in body: typed.push(b)
+    var o = _png16_push_be32(out, body.len() as i64)
+    for b in typed: o.push(b)
+    _png16_push_be32(o, _png_crc32_range(typed, 0, typed.len() as i64, tbl))
+
+fn _encode_png16(samples: [u16], width: i32, height: i32, channels: i32, color_type: u8) -> [u8]:
+    # Depth-16 path: filter 0 scanlines, stored DEFLATE blocks, Adler-32,
+    # sharing the CRC-32 helpers above with the 8-bit encoder.
+    val w = if width > 0: width else: 0
+    val h = if height > 0: height else: 0
+    var raw: [u8] = []
+    val n = samples.len() as i64
+    var y: i32 = 0
+    while y < h:
+        raw.push(0u8)
+        var i: i64 = (y as i64) * (w as i64) * (channels as i64)
+        val row_end = i + (w as i64) * (channels as i64)
+        while i < row_end:
+            val s: i64 = if i < n: samples[i as i32] as i64 else: 0
+            raw.push(((s >> 8) & 255) as u8)
+            raw.push((s & 255) as u8)
+            i = i + 1
+        y = y + 1
+
+    var z: [u8] = [0x78u8, 0x01u8]
+    val raw_len = raw.len() as i64
+    var off: i64 = 0
+    if raw_len == 0:
+        z.push(1u8)
+        z.push(0u8)
+        z.push(0u8)
+        z.push(255u8)
+        z.push(255u8)
+    while off < raw_len:
+        val bl = if raw_len - off > 65535: 65535 else: raw_len - off
+        z.push(if off + bl == raw_len: 1u8 else: 0u8)
+        z.push((bl & 255) as u8)
+        z.push(((bl >> 8) & 255) as u8)
+        z.push(((bl ^ 65535) & 255) as u8)
+        z.push((((bl ^ 65535) >> 8) & 255) as u8)
+        var k: i64 = off
+        while k < off + bl:
+            z.push(raw[k as i32])
+            k = k + 1
+        off = off + bl
+    var ad_a: i64 = 1
+    var ad_b: i64 = 0
+    for b in raw:
+        ad_a = (ad_a + (b as i64)) % 65521
+        ad_b = (ad_b + ad_a) % 65521
+    z = _png16_push_be32(z, (ad_b << 16) | ad_a)
+
+    val tbl = _png_crc32_table()
+    val empty: [u8] = []
+    var ihdr = _png16_push_be32(empty, width as i64)
+    ihdr = _png16_push_be32(ihdr, height as i64)
+    ihdr.push(16u8)
+    ihdr.push(color_type)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    var out: [u8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out = _png16_push_chunk(out, [73u8, 72u8, 68u8, 82u8], ihdr, tbl)
+    out = _png16_push_chunk(out, [73u8, 68u8, 65u8, 84u8], z, tbl)
+    _png16_push_chunk(out, [73u8, 69u8, 78u8, 68u8], empty, tbl)
+
+fn _encode_png_fast(pixels: [u32], width: i32, height: i32, rgb_only: bool) -> [u8]:
+    val w = if width > 0: width else: 0
+    val h = if height > 0: height else: 0
+    val bpp: i32 = if rgb_only: 3 else: 4
+    val row_bytes: i64 = 1 + (w as i64) * (bpp as i64)
+    val raw_len: i64 = if w <= 0 or h <= 0: 0 else: (h as i64) * row_bytes
+    val n_blocks: i64 = if raw_len == 0: 1 else: (raw_len + 65534) / 65535
+    val zlib_len: i64 = 2 + n_blocks * 5 + raw_len + 4
+    # 8 (sig) + 25 (IHDR) + 8 (IDAT hdr) + zlib_len + 4 (IDAT crc) + 12 (IEND)
+    val total_len: i64 = 57 + zlib_len
+    var out: [u8] = [0u8; total_len as i32]
+
+    # PNG 8-byte signature
+    out[0] = 137u8
+    out[1] = 80u8
+    out[2] = 78u8
+    out[3] = 71u8
+    out[4] = 13u8
+    out[5] = 10u8
+    out[6] = 26u8
+    out[7] = 10u8
+
+    # IHDR chunk (length = 13; bytes 8..10, 26..28 already 0u8)
+    out[11] = 13u8
+    out[12] = 73u8
+    out[13] = 72u8
+    out[14] = 68u8
+    out[15] = 82u8
+    out[16] = ((width >> 24) & 255) as u8
+    out[17] = ((width >> 16) & 255) as u8
+    out[18] = ((width >> 8) & 255) as u8
+    out[19] = (width & 255) as u8
+    out[20] = ((height >> 24) & 255) as u8
+    out[21] = ((height >> 16) & 255) as u8
+    out[22] = ((height >> 8) & 255) as u8
+    out[23] = (height & 255) as u8
+    out[24] = 8u8
+    out[25] = if rgb_only: 2u8 else: 6u8
+
+    # IDAT chunk header + zlib CMF/FLG (0x78, 0x01)
+    out[33] = ((zlib_len >> 24) & 255) as u8
+    out[34] = ((zlib_len >> 16) & 255) as u8
+    out[35] = ((zlib_len >> 8) & 255) as u8
+    out[36] = (zlib_len & 255) as u8
+    out[37] = 73u8
+    out[38] = 68u8
+    out[39] = 65u8
+    out[40] = 84u8
+    out[41] = 0x78u8
+    out[42] = 0x01u8
+
+    var p: i32 = 43
+    var block_rem: i64 = 0
+    var raw_rem: i64 = raw_len
+    if raw_len == 0:
+        out[p] = 1u8
+        out[p + 3] = 255u8
+        out[p + 4] = 255u8
+        p = p + 5
+
+    var ad_a: i64 = 1
+    var ad_b: i64 = 0
+    var nmax_rem: i64 = 5552
+    val px_len: i32 = pixels.len() as i32
+    val has_full_px = (pixels.len() >= (w as i64) * (h as i64))
+
+    var y: i32 = 0
+    while raw_len > 0 and y < h:
+        if block_rem == 0:
+            val bl = if raw_rem > 65535: 65535 else: raw_rem
+            out[p] = if bl == raw_rem: 1u8 else: 0u8
+            out[p + 1] = (bl & 255) as u8
+            out[p + 2] = ((bl >> 8) & 255) as u8
+            val nlen = bl ^ 65535
+            out[p + 3] = (nlen & 255) as u8
+            out[p + 4] = ((nlen >> 8) & 255) as u8
+            p = p + 5
+            block_rem = bl
+            raw_rem = raw_rem - bl
+        # Filter type 0 (None); out[p] is already 0u8
+        p = p + 1
+        block_rem = block_rem - 1
+        ad_b = ad_b + ad_a
+        nmax_rem = nmax_rem - 1
+        if nmax_rem == 0:
+            ad_a = ad_a % 65521
+            ad_b = ad_b % 65521
+            nmax_rem = 5552
+
+        var x: i32 = 0
+        val row_off: i32 = y * w
+        while x < w:
+            var seg_px = w - x
+            val block_px = (block_rem as i32) / bpp
+            val adler_px = (nmax_rem as i32) / bpp
+            if block_px < seg_px:
+                seg_px = block_px
+            if adler_px < seg_px:
+                seg_px = adler_px
+            if seg_px > 0 and has_full_px:
+                val seg_end = x + seg_px
+                if rgb_only:
+                    while x < seg_end:
+                        val c = pixels[row_off + x] as i64
+                        val r = (c >> 16) & 255
+                        val g = (c >> 8) & 255
+                        val b = c & 255
+                        out[p] = r as u8
+                        out[p + 1] = g as u8
+                        out[p + 2] = b as u8
+                        p = p + 3
+                        val a1 = ad_a + r
+                        val a2 = a1 + g
+                        val a3 = a2 + b
+                        ad_b = ad_b + a1 + a2 + a3
+                        ad_a = a3
+                        x = x + 1
+                else:
+                    while x < seg_end:
+                        val c = pixels[row_off + x] as i64
+                        val r = (c >> 16) & 255
+                        val g = (c >> 8) & 255
+                        val b = c & 255
+                        val a = (c >> 24) & 255
+                        out[p] = r as u8
+                        out[p + 1] = g as u8
+                        out[p + 2] = b as u8
+                        out[p + 3] = a as u8
+                        p = p + 4
+                        val a1 = ad_a + r
+                        val a2 = a1 + g
+                        val a3 = a2 + b
+                        val a4 = a3 + a
+                        ad_b = ad_b + a1 + a2 + a3 + a4
+                        ad_a = a4
+                        x = x + 1
+                val consumed = (seg_px * bpp) as i64
+                block_rem = block_rem - consumed
+                nmax_rem = nmax_rem - consumed
+            else:
+                # Boundary pixel across a 65535-byte stored block or Adler fold, or short input
+                val pi_idx = row_off + x
+                val c: i64 = if pi_idx < px_len: pixels[pi_idx] as i64 else: 0
+                var bi = 0
+                while bi < bpp:
+                    val bv = if bi == 0:
+                        (c >> 16) & 255
+                    elif bi == 1:
+                        (c >> 8) & 255
+                    elif bi == 2:
+                        c & 255
+                    else:
+                        (c >> 24) & 255
+                    if block_rem == 0:
+                        val bl = if raw_rem > 65535: 65535 else: raw_rem
+                        out[p] = if bl == raw_rem: 1u8 else: 0u8
+                        out[p + 1] = (bl & 255) as u8
+                        out[p + 2] = ((bl >> 8) & 255) as u8
+                        val nlen = bl ^ 65535
+                        out[p + 3] = (nlen & 255) as u8
+                        out[p + 4] = ((nlen >> 8) & 255) as u8
+                        p = p + 5
+                        block_rem = bl
+                        raw_rem = raw_rem - bl
+                    out[p] = bv as u8
+                    p = p + 1
+                    block_rem = block_rem - 1
+                    ad_a = ad_a + bv
+                    ad_b = ad_b + ad_a
+                    nmax_rem = nmax_rem - 1
+                    if nmax_rem == 0:
+                        ad_a = ad_a % 65521
+                        ad_b = ad_b % 65521
+                        nmax_rem = 5552
+                    bi = bi + 1
+                x = x + 1
+            if nmax_rem <= 0:
+                ad_a = ad_a % 65521
+                ad_b = ad_b % 65521
+                nmax_rem = 5552
+        y = y + 1
+
+    # Adler-32 big-endian trailer
+    ad_a = ad_a % 65521
+    ad_b = ad_b % 65521
+    val adler = ((ad_b & 65535) << 16) | (ad_a & 65535)
+    out[p] = ((adler >> 24) & 255) as u8
+    out[p + 1] = ((adler >> 16) & 255) as u8
+    out[p + 2] = ((adler >> 8) & 255) as u8
+    out[p + 3] = (adler & 255) as u8
+
+    # In-place IEEE CRC-32 for IHDR and IDAT
+    val tbl = _png_crc32_table()
+    val ihdr_crc = _png_crc32_range(out, 12, 29, tbl)
+    out[29] = ((ihdr_crc >> 24) & 255) as u8
+    out[30] = ((ihdr_crc >> 16) & 255) as u8
+    out[31] = ((ihdr_crc >> 8) & 255) as u8
+    out[32] = (ihdr_crc & 255) as u8
+
+    val idat_crc_pos = (41 + zlib_len) as i32
+    val idat_crc = _png_crc32_range(out, 37, 41 + zlib_len, tbl)
+    out[idat_crc_pos] = ((idat_crc >> 24) & 255) as u8
+    out[idat_crc_pos + 1] = ((idat_crc >> 16) & 255) as u8
+    out[idat_crc_pos + 2] = ((idat_crc >> 8) & 255) as u8
+    out[idat_crc_pos + 3] = (idat_crc & 255) as u8
+
+    # IEND chunk (length = 0, pre-computed CRC 0xAE426082)
+    val iend_pos = idat_crc_pos + 4
+    out[iend_pos + 4] = 73u8
+    out[iend_pos + 5] = 69u8
+    out[iend_pos + 6] = 78u8
+    out[iend_pos + 7] = 68u8
+    out[iend_pos + 8] = 0xAEu8
+    out[iend_pos + 9] = 0x42u8
+    out[iend_pos + 10] = 0x60u8
+    out[iend_pos + 11] = 0x82u8
+    out

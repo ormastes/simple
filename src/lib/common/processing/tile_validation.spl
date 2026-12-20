@@ -1,0 +1,46 @@
+"""STile (Simple Tile) shared extent validation: views, clipping, aliasing.
+
+Primitive-argument helpers so tile_ir and later STile modules share one
+overflow-safe implementation without an import cycle.
+"""
+
+use std.common.processing.processing_ir.{ProcessingIrValidation}
+
+# A strided rows x cols view starting at offset must fit inside length elements.
+# Never multiplies untrusted extents, so it cannot overflow i64.
+fn tile_view_extent_valid(length: i64, rows: i64, cols: i64, offset: i64, row_stride: i64) -> bool:
+    if rows < 0 or cols < 0 or offset < 0 or offset > length:
+        return false
+    if row_stride < cols:
+        return false
+    if rows == 0 or cols == 0:
+        return true
+    val remaining = length - offset
+    # Check the last valid row without multiplying untrusted extents.
+    remaining >= cols and rows - 1 <= (remaining - cols) / row_stride
+
+fn clipped_end(begin: i64, size: i64, limit: i64) -> i64:
+    if size >= limit - begin:
+        return limit
+    begin + size
+
+# Half-open element ranges [a_begin, a_begin + a_len) and [b_begin, b_begin + b_len) overlap.
+# Empty ranges never alias. Subtraction form avoids overflow for non-negative inputs.
+fn tile_ranges_alias(a_begin: i64, a_len: i64, b_begin: i64, b_len: i64) -> bool:
+    if a_len <= 0 or b_len <= 0:
+        return false
+    if a_begin <= b_begin:
+        return b_begin - a_begin < a_len
+    a_begin - b_begin < b_len
+
+# GEMM shape check: C[m,n] = A[m,k] * B[k,n]; tile sizes must be positive.
+# M, N or K equal to zero is valid (empty result or empty reduction).
+fn tile_gemm_dims_validation(m: i64, n: i64, k: i64, tile_rows: i64, tile_cols: i64,
+                             inner_step: i64) -> ProcessingIrValidation:
+    if tile_rows <= 0 or tile_cols <= 0 or inner_step <= 0:
+        return ProcessingIrValidation(valid: false, reason: "tile-gemm-invalid-tile")
+    if m < 0 or n < 0 or k < 0:
+        return ProcessingIrValidation(valid: false, reason: "tile-gemm-negative-extent")
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+export tile_view_extent_valid, clipped_end, tile_ranges_alias, tile_gemm_dims_validation

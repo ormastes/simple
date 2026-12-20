@@ -1,0 +1,148 @@
+# Unit + contract spec for MIR prescan/setup cleanup, tail MIR reclaim,
+# SMF manifest release, and preclosed alias walk scratch minimization.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_build.native_staged_codegen.{NativeStagedCodegenStateV1}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    batch_mir_estimate_bytes_v1, batch_memory_record_module_live_v1,
+    batch_memory_record_module_retired_v1, batch_mir_claim_module_v1,
+    batch_mir_reclaim_module_v1}
+use compiler.driver.driver_surface_call_origin_rows_v1.{
+    SurfaceCallOriginRowsV1, SurfaceParamRowsV1,
+    surface_call_origin_rows_empty_v1, surface_param_rows_empty_v1}
+use compiler.driver.driver_preclosed_source_aliases.{
+    driver_preclosed_source_aliases_v1, driver_preclosed_alias_resolution_count_v1}
+use compiler.mir.mir_instruction_graph.{MirModule}
+
+fn _empty_mir_module(name: text) -> MirModule:
+    MirModule(name, {}, {}, {}, {}, [], [], [], [], None, false)
+
+fn _slice_between(src: text, start_marker: text, end_marker: text) -> text:
+    val start = src.index_of(start_marker) ?? -1
+    if start < 0:
+        return ""
+    val rest = src.slice(start, src.len())
+    if end_marker == "":
+        return rest
+    val stop = rest.index_of(end_marker) ?? -1
+    if stop <= 0:
+        return ""
+    rest.slice(0, stop)
+
+describe "tail MIR reclaim and SMF manifest cleanup":
+    it "evicts tail MirModules and retires batch memory accounting cleanly":
+        val driver = CompilerDriver.create(driver_core_compile_options_default())
+        driver.native_staged_codegen = NativeStagedCodegenStateV1.begin(8)
+        val mod_a = _empty_mir_module("tail.mod_a")
+        val mod_b = _empty_mir_module("tail.mod_b")
+        driver.ctx.mir_modules["tail.mod_a"] = mod_a
+        driver.ctx.mir_modules["tail.mod_b"] = mod_b
+
+        val est_a = batch_mir_estimate_bytes_v1(2, 1, 0)
+        val est_b = batch_mir_estimate_bytes_v1(3, 0, 0)
+        driver.native_staged_codegen.module_mir_bytes_est["tail.mod_a"] = est_a
+        driver.native_staged_codegen.module_mir_bytes_est["tail.mod_b"] = est_b
+        val claimed_a = batch_mir_claim_module_v1(mod_a, false)
+        val claimed_b = batch_mir_claim_module_v1(mod_b, false)
+        driver.native_staged_codegen.memory_counters = batch_memory_record_module_live_v1(
+            driver.native_staged_codegen.memory_counters, est_a, claimed_a)
+        driver.native_staged_codegen.memory_counters = batch_memory_record_module_live_v1(
+            driver.native_staged_codegen.memory_counters, est_b, claimed_b)
+        expect(driver.native_staged_codegen.memory_counters.live_mir_modules).to_equal(2)
+        expect(driver.native_staged_codegen.memory_counters.live_mir_bytes_est).to_equal(est_a + est_b)
+
+        val tail_names = driver.ctx.mir_modules.keys()
+        driver.ctx.evict_mir_modules(tail_names)
+        expect(driver.ctx.mir_modules.len()).to_equal(0)
+
+        val rel_a = batch_mir_reclaim_module_v1(mod_a, claimed_a)
+        val rel_b = batch_mir_reclaim_module_v1(mod_b, claimed_b)
+        driver.native_staged_codegen.module_mir_bytes_est.remove("tail.mod_a")
+        driver.native_staged_codegen.module_mir_bytes_est.remove("tail.mod_b")
+        driver.native_staged_codegen.memory_counters = batch_memory_record_module_retired_v1(
+            driver.native_staged_codegen.memory_counters, est_a, rel_a)
+        driver.native_staged_codegen.memory_counters = batch_memory_record_module_retired_v1(
+            driver.native_staged_codegen.memory_counters, est_b, rel_b)
+        expect(driver.native_staged_codegen.memory_counters.live_mir_modules).to_equal(0)
+        expect(driver.native_staged_codegen.memory_counters.live_mir_bytes_est).to_equal(0)
+        expect(driver.native_staged_codegen.module_mir_bytes_est.len()).to_equal(0)
+
+    it "uses private _driver_reclaim_mir_modules_v1 for both batch flush and shard tail and clears smf_part_manifests":
+        val src = file_read("src/compiler/80.driver/driver_aot_pipeline.spl")
+        expect(src).to_contain("fn _driver_reclaim_mir_modules_v1(")
+        expect(src.contains("pub fn _driver_reclaim_mir_modules_v1(")).to_equal(false)
+
+        val flush_body = _slice_between(src, "me native_staged_codegen_flush_v1(", "me shard_publish_flushed_batch_v1(")
+        expect(flush_body).to_contain("_driver_reclaim_mir_modules_v1(self, batch_names)")
+        expect(flush_body.contains("self.ctx.evict_mir_modules(batch_names)")).to_equal(false)
+
+        val shard_body = _slice_between(src, "me aot_compile_mir_shard_v1(", "me aot_write_mir_shard_exports_v1(")
+        expect(shard_body).to_contain("_driver_reclaim_mir_modules_v1(self, tail_mir_names)")
+        expect(shard_body.contains("self.ctx.evict_mir_modules(tail_mir_names)")).to_equal(false)
+        expect(shard_body).to_contain("self.native_staged_codegen.smf_part_manifests = {{}}")
+
+        val emit_both_body = _slice_between(src, "me emit_both_smf_half_v1(", "me go_to_end_finish_v1(")
+        expect(emit_both_body).to_contain("self.native_staged_codegen.smf_part_manifests = {{}}")
+
+        val dispatch_body = _slice_between(src, "if driver_output_format_is_smf(format):", "me emit_both_smf_half_v1(")
+        expect(dispatch_body).to_contain("self.native_staged_codegen.smf_part_manifests = {{}}")
+
+describe "MIR prescan and setup cleanup":
+    it "clears surface rows and mir_feed_modules cleanly on CompileContext and CompilerDriver":
+        val driver = CompilerDriver.create(driver_core_compile_options_default())
+        driver.surface_call_origin_rows_v1 = SurfaceCallOriginRowsV1(
+            owners: ["m"], names: ["f"], externs: [false],
+            methods: [false], statics: [false], unmangled_abis: [false])
+        driver.surface_param_rows_v1 = SurfaceParamRowsV1(
+            owners: ["m"], names: ["f"], param_counts: [1],
+            param_names_flat: ["x"], param_defaults_flat: [false])
+        expect(driver.surface_call_origin_rows_v1.names.len()).to_equal(1)
+        expect(driver.surface_param_rows_v1.names.len()).to_equal(1)
+
+        driver.surface_call_origin_rows_v1 = surface_call_origin_rows_empty_v1()
+        driver.surface_param_rows_v1 = surface_param_rows_empty_v1()
+        driver.ctx.evict_hir()
+        expect(driver.surface_call_origin_rows_v1.names.len()).to_equal(0)
+        expect(driver.surface_param_rows_v1.names.len()).to_equal(0)
+        expect(driver.ctx.mir_feed_modules.len()).to_equal(0)
+
+    it "releases enum_inventory_modules, surface rows, and mir_feed_modules right after consumption":
+        val src = file_read("src/compiler/80.driver/driver_pipeline_lowering.spl")
+        expect(src).to_contain("fn _driver_release_mir_surface_rows_v1(")
+        expect(src).to_contain("fn _driver_release_mir_feed_v1(")
+        expect(src.contains("pub fn _driver_release_mir_surface_rows_v1(")).to_equal(false)
+        expect(src.contains("pub fn _driver_release_mir_feed_v1(")).to_equal(false)
+
+        val setup_body = _slice_between(src, "aot:mir_setup:struct_prescan:start", "aot:mir_setup:composite_inventory:done")
+        expect(setup_body).to_contain("_driver_release_mir_surface_rows_v1(self)")
+
+        val post_comp = _slice_between(src, "aot:mir_setup:composite_inventory:done", "var staged_pending = 0")
+        expect(post_comp).to_contain("enum_inventory_modules = []")
+
+        val post_loop = _slice_between(src, "staged_batch_mir_failed = false", "native_staged_codegen_recovery_flush_due_v1")
+        expect(post_loop).to_contain("_driver_release_mir_feed_v1(self.ctx)")
+        expect(post_loop).to_contain("mir_unit_providers = []")
+        expect(post_loop).to_contain("mir_source_indices = []")
+
+describe "preclosed source alias walk scratch cleanup":
+    it "fails closed on invalid snapshot and preserves private helper boundary":
+        val res = driver_preclosed_source_aliases_v1(
+            [SourceFile(path: "a.spl", content: "fn f(): pass", module_name: "a")],
+            [], "")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_equal("PRECLOSED_ALIAS_SNAPSHOT_INVALID")
+
+        val before_count = driver_preclosed_alias_resolution_count_v1()
+        expect(before_count >= 0).to_equal(true)
+
+        val src = file_read("src/compiler/80.driver/driver_preclosed_source_aliases.spl")
+        expect(src).to_contain("fn _driver_preclosed_import_specs_scoped_v1(")
+        expect(src).to_contain("fn _driver_preclosed_alias_resolve_miss_scoped_v1(")
+        expect(src.contains("pub fn _driver_preclosed_import_specs_scoped_v1(")).to_equal(false)
+        expect(src.contains("pub fn _driver_preclosed_alias_resolve_miss_scoped_v1(")).to_equal(false)
+        expect(src.contains("seen_imports")).to_equal(false)
+        expect(src).to_contain("val snapshot_prefix = snapshot + \"/\"")
+        expect(src).to_contain("val allow_scope =")
+        expect(src).to_contain("resolved_physical_by_key = {{}}")

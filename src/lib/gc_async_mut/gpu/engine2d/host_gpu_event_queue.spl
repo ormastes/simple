@@ -1,0 +1,296 @@
+"""Host/GPU event queue evidence for Engine2D.
+
+This module is intentionally pure Simple. It records the scheduling decision
+that a production queue/backend must preserve: host-owned semantic work stays
+on the host, while coarse GPU batches can be submitted as explicit queue
+packets with receipt evidence. `payload_text` is delivered through runtime
+drain receipts, while `payload_summary` is attached after submit for callers
+that need the same command text before draining.
+"""
+
+use std.common.engine.interaction.hit_test.{hit_stack}
+use std.common.engine.interaction.draw_ir_hit_bridge.{DrawIrHitForest}
+use std.common.engine.interaction.hit_grid_u32.{HitGridU32, SIMPLE_2D_HIT_GRID_MISS, simple_2d_hit_grid_query}
+
+export use std.nogc_async_mut.gpu.engine2d.host_gpu_event_queue.{
+    Engine2dHostGpuEvent,
+    Engine2dHostGpuHandlerDecision,
+    Engine2dHostGpuQueueSubmitEvidence,
+    Engine2dHostGpuQueueReceiptEvidence,
+    Engine2dHostGpuRuntimeQueue,
+    Engine2dHostGpuRuntimeSubmitResult,
+    Engine2dHostGpuRuntimeDrainResult,
+    Engine2dHostGpuRuntimePhaseResult,
+    Engine2dHostGpuRuntimeDispatchResult,
+    Engine2dHostGpuPureQueueState,
+    Engine2dHostGpuPureQueueDrainStep,
+    ENGINE2D_HOST_GPU_RUNTIME_LANE_HOST,
+    ENGINE2D_HOST_GPU_RUNTIME_LANE_GPU,
+    ENGINE2D_HOST_GPU_RUNTIME_PHASE_BEGIN,
+    ENGINE2D_HOST_GPU_RUNTIME_PHASE_END,
+    ENGINE2D_HOST_GPU_RUNTIME_KIND_DRAW_IR,
+    ENGINE2D_HOST_GPU_RUNTIME_STATUS_EMPTY,
+    ENGINE2D_HOST_GPU_RUNTIME_STATUS_QUEUED,
+    ENGINE2D_HOST_GPU_RUNTIME_STATUS_SUBMITTED,
+    ENGINE2D_HOST_GPU_RUNTIME_STATUS_COMPLETED,
+    ENGINE2D_HOST_GPU_RUNTIME_STATUS_TYPED_UNAVAILABLE,
+    engine2d_host_gpu_event,
+    engine2d_host_gpu_event_handler_decision,
+    engine2d_host_gpu_event_submit,
+    engine2d_host_gpu_submit_summary,
+    engine2d_host_gpu_event_receipt,
+    engine2d_host_gpu_receipt_summary,
+    engine2d_host_gpu_runtime_queue,
+    engine2d_host_gpu_runtime_queue_with_backend_handle,
+    engine2d_host_gpu_runtime_reset,
+    engine2d_host_gpu_runtime_emit_packet,
+    engine2d_host_gpu_pure_queue_state,
+    engine2d_host_gpu_pure_queue_emit_payload_text,
+    engine2d_host_gpu_pure_queue_submit_pending,
+    engine2d_host_gpu_pure_queue_complete_pending,
+    engine2d_host_gpu_pure_queue_drain,
+    engine2d_host_gpu_pure_queue_summary,
+    engine2d_host_gpu_event_submit_to_runtime,
+    engine2d_host_gpu_event_submit_to_runtime_payload_hash,
+    engine2d_host_gpu_event_submit_to_runtime_payload_text,
+    engine2d_host_gpu_runtime_submit_with_payload,
+    engine2d_host_gpu_runtime_submit_summary,
+    engine2d_host_gpu_runtime_status_name,
+    engine2d_host_gpu_runtime_submit_pending,
+    engine2d_host_gpu_runtime_complete_pending,
+    engine2d_host_gpu_runtime_drain,
+    engine2d_host_gpu_runtime_drain_summary,
+    engine2d_host_gpu_runtime_dispatch_draw_ir,
+    engine2d_host_gpu_runtime_dispatch_summary,
+    engine2d_host_gpu_diag_summary
+}
+
+# Stage A GPU-offloaded hit query (D6): a new packet kind alongside
+# KIND_DRAW_IR. Stage A is CPU-authoritative -- the queue only proves the
+# packet/readback transport end to end; Stage B (a separate lane) is the
+# GPU ID-buffer kernel that would answer these on-device.
+val ENGINE2D_HOST_GPU_RUNTIME_KIND_HIT_QUERY: i64 = 2
+val ENGINE2D_HOST_GPU_HIT_QUERY_MISS: i64 = -1
+val ENGINE2D_HOST_GPU_HIT_QUERY_SCHEMA: text = "simple-hit-query-v1"
+
+# ============================================================================
+# Stage A hit query: packet + scalar readback (D6, unified_2d_event_panel_
+# offload_2026-07-30.md). CPU-authoritative, GPU-verified transport -- no
+# GPU kernel runs here. The packet carries a point and a generation counter;
+# the readback carries one node id (i64), never a framebuffer, so it lives
+# beside Engine2DReadback (pixels+checksum) rather than replacing it.
+# ============================================================================
+
+struct Engine2dHostGpuHitQueryPacket:
+    event_id: text
+    x: i64
+    y: i64
+    generation: i64
+
+struct Engine2dHostGpuHitQueryReadback:
+    event_id: text
+    generation: i64
+    node_id: i64
+    hit: bool
+    diagnostic: text
+
+fn engine2d_host_gpu_hit_query_packet(event_id: text, x: i64, y: i64, generation: i64) -> Engine2dHostGpuHitQueryPacket:
+    Engine2dHostGpuHitQueryPacket(event_id: event_id, x: x, y: y, generation: generation)
+
+fn engine2d_host_gpu_hit_query_payload_text(packet: Engine2dHostGpuHitQueryPacket) -> text:
+    """Wire encoding for a hit-query packet. Schema-tagged the same way
+    Draw IR payloads are schema-tagged (v2 or v3) so a receiver can
+    tell packet kinds apart from payload_text alone."""
+    "schema=" + ENGINE2D_HOST_GPU_HIT_QUERY_SCHEMA + ";event_id={packet.event_id};x={packet.x};y={packet.y};generation={packet.generation}"
+
+fn _engine2d_hit_query_field_value(part: text) -> text:
+    val kv = part.split("=")
+    if kv.len() < 2:
+        return ""
+    kv[1]
+
+fn engine2d_host_gpu_hit_query_packet_from_payload_text(payload_text: text) -> Engine2dHostGpuHitQueryPacket:
+    """Decode a hit-query packet from its wire payload text (round-trip
+    counterpart of engine2d_host_gpu_hit_query_payload_text). A missing
+    schema tag decodes to an empty-event_id packet -- callers check
+    event_id before trusting the fields."""
+    if not payload_text.contains("schema=" + ENGINE2D_HOST_GPU_HIT_QUERY_SCHEMA):
+        return Engine2dHostGpuHitQueryPacket(event_id: "", x: 0, y: 0, generation: 0)
+    val parts = payload_text.split(";")
+    var event_id = ""
+    var x: i64 = 0
+    var y: i64 = 0
+    var generation: i64 = 0
+    for part in parts:
+        if part.starts_with("event_id="):
+            event_id = _engine2d_hit_query_field_value(part)
+        else if part.starts_with("x="):
+            x = (_engine2d_hit_query_field_value(part).to_int() ?? 0) as i64
+        else if part.starts_with("y="):
+            y = (_engine2d_hit_query_field_value(part).to_int() ?? 0) as i64
+        else if part.starts_with("generation="):
+            generation = (_engine2d_hit_query_field_value(part).to_int() ?? 0) as i64
+    Engine2dHostGpuHitQueryPacket(event_id: event_id, x: x, y: y, generation: generation)
+
+fn engine2d_host_gpu_hit_query_readback_hit(event_id: text, generation: i64, node_id: i64) -> Engine2dHostGpuHitQueryReadback:
+    Engine2dHostGpuHitQueryReadback(event_id: event_id, generation: generation, node_id: node_id, hit: true, diagnostic: "hit")
+
+fn engine2d_host_gpu_hit_query_readback_miss(event_id: text, generation: i64) -> Engine2dHostGpuHitQueryReadback:
+    Engine2dHostGpuHitQueryReadback(event_id: event_id, generation: generation, node_id: ENGINE2D_HOST_GPU_HIT_QUERY_MISS, hit: false, diagnostic: "miss")
+
+fn engine2d_host_gpu_hit_query_apply_readback(current_generation: i64, readback: Engine2dHostGpuHitQueryReadback) -> Engine2dHostGpuHitQueryReadback:
+    """Generation guard: a readback answering a frame other than the
+    current one is discarded rather than surfaced as a hit. Stage B's GPU
+    kernel resolves asynchronously relative to host frame advance, so a
+    late readback for frame N-1 must never land on frame N."""
+    if readback.generation != current_generation:
+        return Engine2dHostGpuHitQueryReadback(event_id: readback.event_id, generation: readback.generation, node_id: ENGINE2D_HOST_GPU_HIT_QUERY_MISS, hit: false, diagnostic: "stale generation discarded")
+    readback
+
+fn engine2d_host_gpu_hit_query_resolve_cpu(packet: Engine2dHostGpuHitQueryPacket, forest: DrawIrHitForest) -> Engine2dHostGpuHitQueryReadback:
+    """Stage A behavior: answer the packet on the CPU using the existing
+    hit_test.hit_stack + draw_ir_hit_bridge forest, routed through the
+    packet/readback transport above. Stage B (separate lane) replaces this
+    body with a GPU ID-buffer texel read; the packet/readback shapes and
+    the generation guard do not change."""
+    val result = hit_stack(forest.proxies, forest.parents, packet.x as i32, packet.y as i32)
+    if result.primary == -1:
+        return engine2d_host_gpu_hit_query_readback_miss(packet.event_id, packet.generation)
+    engine2d_host_gpu_hit_query_readback_hit(packet.event_id, packet.generation, result.primary)
+
+fn engine2d_host_gpu_hit_query_resolve_grid(packet: Engine2dHostGpuHitQueryPacket, grid: HitGridU32) -> Engine2dHostGpuHitQueryReadback:
+    """Stage B behavior: answer the packet with a single grid texel read
+    (`simple_2d_hit_grid_query`) instead of `hit_stack`'s proxy walk. The
+    CPU software backend for the GPU ID-buffer kernel `simple_2d_hit_grid_u32`
+    -- callers rasterize the same DrawIrHitForest's proxies once per frame
+    with `simple_2d_hit_grid_rasterize` and then resolve every hit query
+    against that grid. Same packet/readback shapes and miss sentinel as
+    `engine2d_host_gpu_hit_query_resolve_cpu`; the parity spec
+    (host_gpu_hit_query_grid_parity_spec.spl) proves the two agree."""
+    val node_id = simple_2d_hit_grid_query(grid, packet.x as i32, packet.y as i32)
+    if node_id == SIMPLE_2D_HIT_GRID_MISS:
+        return engine2d_host_gpu_hit_query_readback_miss(packet.event_id, packet.generation)
+    engine2d_host_gpu_hit_query_readback_hit(packet.event_id, packet.generation, node_id)
+
+extern fn rt_host_gpu_queue_emit_payload_text(lane_code: i64, kind_code: i64, payload_size: i64, backend_handle: i64, payload_hash: i64, payload_text: text) -> i64
+extern fn rt_host_gpu_queue_drain(max_packets: i64) -> i64
+extern fn rt_host_gpu_queue_submit(max_packets: i64) -> i64
+extern fn rt_host_gpu_queue_complete(max_packets: i64) -> i64
+extern fn rt_host_gpu_queue_submitted_count() -> i64
+extern fn rt_host_gpu_queue_completed_count() -> i64
+extern fn rt_host_gpu_queue_in_flight_count() -> i64
+extern fn rt_host_gpu_queue_last_status() -> i64
+extern fn rt_host_gpu_queue_last_backend_handle() -> i64
+extern fn rt_host_gpu_queue_last_payload_size() -> i64
+extern fn rt_host_gpu_queue_last_payload_hash() -> i64
+extern fn rt_host_gpu_queue_last_payload_text() -> text
+
+fn engine2d_host_gpu_host_submitted_count() -> i64:
+    rt_host_gpu_queue_submitted_count()
+
+fn engine2d_host_gpu_host_completed_count() -> i64:
+    rt_host_gpu_queue_completed_count()
+
+fn engine2d_host_gpu_host_in_flight_count() -> i64:
+    rt_host_gpu_queue_in_flight_count()
+
+fn engine2d_host_gpu_host_last_status() -> i64:
+    rt_host_gpu_queue_last_status()
+
+fn engine2d_host_gpu_host_last_backend_handle() -> i64:
+    rt_host_gpu_queue_last_backend_handle()
+
+fn engine2d_host_gpu_host_last_payload_size() -> i64:
+    rt_host_gpu_queue_last_payload_size()
+
+fn engine2d_host_gpu_host_last_payload_hash() -> i64:
+    rt_host_gpu_queue_last_payload_hash()
+
+fn engine2d_host_gpu_host_last_payload_text() -> text:
+    rt_host_gpu_queue_last_payload_text()
+
+fn engine2d_host_gpu_host_emit_payload_text(lane_code: i64, kind_code: i64, payload_size: i64, backend_handle: i64, payload_hash: i64, payload_text: text) -> i64:
+    rt_host_gpu_queue_emit_payload_text(lane_code, kind_code, payload_size, backend_handle, payload_hash, payload_text)
+
+fn engine2d_host_gpu_host_submit(max_packets: i64) -> i64:
+    rt_host_gpu_queue_submit(max_packets)
+
+fn engine2d_host_gpu_host_complete(max_packets: i64) -> i64:
+    rt_host_gpu_queue_complete(max_packets)
+
+fn engine2d_host_gpu_host_drain_packets(max_packets: i64) -> i64:
+    rt_host_gpu_queue_drain(max_packets)
+
+fn engine2d_host_gpu_runtime_submitted_count() -> i64:
+    engine2d_host_gpu_host_submitted_count()
+
+fn engine2d_host_gpu_runtime_completed_count() -> i64:
+    engine2d_host_gpu_host_completed_count()
+
+fn engine2d_host_gpu_runtime_in_flight_count() -> i64:
+    engine2d_host_gpu_host_in_flight_count()
+
+fn engine2d_host_gpu_runtime_last_status() -> i64:
+    engine2d_host_gpu_host_last_status()
+
+fn engine2d_host_gpu_runtime_last_backend_handle() -> i64:
+    engine2d_host_gpu_host_last_backend_handle()
+
+fn engine2d_host_gpu_runtime_last_payload_size() -> i64:
+    engine2d_host_gpu_host_last_payload_size()
+
+fn engine2d_host_gpu_runtime_last_payload_hash() -> i64:
+    engine2d_host_gpu_host_last_payload_hash()
+
+fn engine2d_host_gpu_runtime_last_payload_text() -> text:
+    engine2d_host_gpu_host_last_payload_text()
+
+fn engine2d_host_gpu_runtime_emit_payload_text(lane_code: i64, kind_code: i64, payload_size: i64, backend_handle: i64, payload_hash: i64, payload_text: text) -> i64:
+    engine2d_host_gpu_host_emit_payload_text(lane_code, kind_code, payload_size, backend_handle, payload_hash, payload_text)
+
+fn engine2d_host_gpu_runtime_submit(max_packets: i64) -> i64:
+    engine2d_host_gpu_host_submit(max_packets)
+
+fn engine2d_host_gpu_runtime_complete(max_packets: i64) -> i64:
+    engine2d_host_gpu_host_complete(max_packets)
+
+fn engine2d_host_gpu_runtime_drain_packets(max_packets: i64) -> i64:
+    engine2d_host_gpu_host_drain_packets(max_packets)
+
+export ENGINE2D_HOST_GPU_RUNTIME_KIND_HIT_QUERY
+export ENGINE2D_HOST_GPU_HIT_QUERY_MISS
+export ENGINE2D_HOST_GPU_HIT_QUERY_SCHEMA
+export engine2d_host_gpu_host_submitted_count
+export engine2d_host_gpu_host_completed_count
+export engine2d_host_gpu_host_in_flight_count
+export engine2d_host_gpu_host_last_status
+export engine2d_host_gpu_host_last_backend_handle
+export engine2d_host_gpu_host_last_payload_size
+export engine2d_host_gpu_host_last_payload_hash
+export engine2d_host_gpu_host_last_payload_text
+export engine2d_host_gpu_host_emit_payload_text
+export engine2d_host_gpu_host_submit
+export engine2d_host_gpu_host_complete
+export engine2d_host_gpu_host_drain_packets
+export engine2d_host_gpu_runtime_submitted_count
+export engine2d_host_gpu_runtime_completed_count
+export engine2d_host_gpu_runtime_in_flight_count
+export engine2d_host_gpu_runtime_last_status
+export engine2d_host_gpu_runtime_last_backend_handle
+export engine2d_host_gpu_runtime_last_payload_size
+export engine2d_host_gpu_runtime_last_payload_hash
+export engine2d_host_gpu_runtime_last_payload_text
+export engine2d_host_gpu_runtime_emit_payload_text
+export engine2d_host_gpu_runtime_submit
+export engine2d_host_gpu_runtime_complete
+export engine2d_host_gpu_runtime_drain_packets
+export Engine2dHostGpuHitQueryPacket
+export Engine2dHostGpuHitQueryReadback
+export engine2d_host_gpu_hit_query_packet
+export engine2d_host_gpu_hit_query_payload_text
+export engine2d_host_gpu_hit_query_packet_from_payload_text
+export engine2d_host_gpu_hit_query_readback_hit
+export engine2d_host_gpu_hit_query_readback_miss
+export engine2d_host_gpu_hit_query_apply_readback
+export engine2d_host_gpu_hit_query_resolve_cpu
+export engine2d_host_gpu_hit_query_resolve_grid

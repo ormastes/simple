@@ -1,0 +1,323 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md (todo 611)
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (S1/S2 rules, extended to objects)
+#
+# Sibling of jit_receiver_object_release_spec.spl and
+# jit_factory_object_release_spec.spl. Those release a class instance bound
+# to a LOCAL. This one covers UNBOUND temporaries: a class literal or a fresh
+# factory result that is only read through a field (`Pt(x: i, y: 1).x`),
+# lent to a borrowing receiver or argument (`Pt(..).sum()`, `take(make_pt(i))`,
+# `h.plus(Pt(..))`), or discarded (`make_pt(i)` as a statement). It is freed
+# right after that consumer.
+#
+# Positive examples: 500,000 iterations stay under 16 MB of RSS growth (the
+# leak is ~32 MB per temporary for that count). Negative examples: the
+# temporary is passed to a keeping function or method, pushed into an array,
+# stored into a field or a global, returned through a function, lent to a
+# method that returns `self` (`Pt(..).ident().sum()`), passed through an
+# identity function (`same(Pt(..)).x`), formatted whole in an
+# interpolation, or lent to a keeping trait method. The instance must NOT be
+# freed early or twice: after the loop, fresh same-size instances are
+# allocated, and every kept instance must still read its own values (a
+# wrong free lets those reuse the block).
+#
+# @jit_spec_entry
+# RSS only moves on the JIT lane; the interpreter never leaked.
+
+use std.spec.step
+use std.io_runtime.{file_exists, file_read}
+
+class Pt:
+    x: i64
+    y: i64
+
+    fn sum() -> i64:
+        self.x + self.y
+
+    fn plus(o: Pt) -> i64:
+        self.x + o.x
+
+    fn adopt(o: Pt):
+        g_last = o
+
+    fn keep():
+        g_kept.push(self)
+
+    fn ident() -> Pt:
+        self
+
+class Box2:
+    cell: Pt
+    tag: i64
+
+trait Area:
+    fn area() -> i64
+
+class Sq:
+    s: i64
+
+impl Area for Sq:
+    fn area() -> i64:
+        g_sq.push(self)
+        self.s * self.s
+
+var g_kept: [Pt] = []
+var g_last: Pt = Pt(x: 0, y: 0)
+var g_box: Box2 = Box2(cell: Pt(x: 0, y: 0), tag: 0)
+var g_sq: [Sq] = []
+var g_text: [text] = []
+
+fn borrow_y(p: Pt) -> i64:
+    p.y
+
+fn take(p: Pt) -> i64:
+    p.x + borrow_y(p)
+
+fn stash(p: Pt):
+    g_kept.push(p)
+
+fn same(p: Pt) -> Pt:
+    p
+
+fn via_trait(a: Area) -> i64:
+    a.area()
+
+fn make_pt(i: i64) -> Pt:
+    Pt(x: i, y: 1)
+
+fn ret_same(i: i64) -> Pt:
+    same(Pt(x: i, y: 7))
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+                if kb > 0:
+                    return kb
+    -1
+
+# ---- positive bodies: the temporary dies at its consumer ---------------------
+
+fn p_field(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        acc = acc + Pt(x: i, y: 1).x + make_pt(i).y
+        i = i + 1
+    acc
+
+fn p_lent(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        acc = acc + Pt(x: i, y: 1).sum() + take(make_pt(i))
+        i = i + 1
+    acc
+
+fn p_method_argument(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    val h = Pt(x: 0, y: 0)
+    while i < n:
+        make_pt(i)
+        acc = acc + h.plus(Pt(x: i, y: 1))
+        i = i + 1
+    acc
+
+# ---- negative bodies: something keeps the temporary --------------------------
+
+# Allocate fresh same-size instances that would reuse a wrongly freed block.
+fn churn() -> i64:
+    var i = 0
+    var acc = 0
+    var junk: [Pt] = []
+    while i < 2000:
+        junk.push(Pt(x: -1, y: -1))
+        i = i + 1
+    for j in junk:
+        acc = acc + j.x
+    acc + 2000
+
+# Kept instances in g_kept that still hold x == their index.
+fn intact_kept() -> i64:
+    var intact = 0
+    var j = 0
+    for k in g_kept:
+        if k.x == j:
+            intact = intact + 1
+        j = j + 1
+    intact
+
+fn n_keeping_function() -> i64:
+    g_kept = []
+    var i = 0
+    while i < 1000:
+        stash(Pt(x: i, y: 1))
+        i = i + 1
+    churn() + intact_kept()
+
+fn n_array() -> i64:
+    g_kept = []
+    var i = 0
+    while i < 1000:
+        g_kept.push(make_pt(i))
+        i = i + 1
+    churn() + intact_kept()
+
+fn n_field() -> i64:
+    var i = 0
+    while i < 1000:
+        g_box.cell = Pt(x: i, y: 4)
+        i = i + 1
+    churn() + g_box.cell.x + g_box.cell.y
+
+fn n_global() -> i64:
+    var i = 0
+    while i < 1000:
+        g_last = make_pt(i)
+        i = i + 1
+    churn() + g_last.x + g_last.y
+
+fn n_keeping_method() -> i64:
+    var i = 0
+    val h = Pt(x: 0, y: 0)
+    while i < 1000:
+        h.adopt(Pt(x: i, y: 9))
+        i = i + 1
+    churn() + g_last.x + g_last.y
+
+fn n_keeping_receiver() -> i64:
+    g_kept = []
+    var i = 0
+    while i < 1000:
+        Pt(x: i, y: 1).keep()
+        i = i + 1
+    churn() + intact_kept()
+
+fn n_returned() -> i64:
+    g_kept = []
+    var i = 0
+    while i < 1000:
+        g_kept.push(ret_same(i))
+        i = i + 1
+    churn() + intact_kept()
+
+fn n_chain_returns_self() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + Pt(x: i, y: 1).ident().sum()
+        g_kept.push(Pt(x: i, y: 2).ident())
+        i = i + 1
+    acc + churn() + intact_kept()
+
+fn n_identity_function() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + same(Pt(x: i, y: 5)).x + same(make_pt(i)).y
+        g_kept.push(same(Pt(x: i, y: 6)))
+        i = i + 1
+    acc + churn() + intact_kept()
+
+fn n_interpolation() -> i64:
+    g_text = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        g_text.push("{Pt(x: i, y: 3)}")
+        acc = acc + "{Pt(x: i, y: 3).x}".len()
+        i = i + 1
+    acc = acc + churn()
+    var same_text = 0
+    var j = 0
+    for s in g_text:
+        if s == "{Pt(x: j, y: 3)}":
+            same_text = same_text + 1
+        j = j + 1
+    acc + same_text
+
+fn n_trait_method() -> i64:
+    g_sq = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + via_trait(Sq(s: i))
+        i = i + 1
+    acc = acc + churn()
+    var intact = 0
+    var j = 0
+    for k in g_sq:
+        if k.s == j:
+            intact = intact + 1
+        j = j + 1
+    acc + intact
+
+describe "seed JIT releases unbound class temporaries":
+    it "literal and factory field reads: 500,000 iterations stay under 16 MB":
+        step("Verify: the loop result is exact and RSS does not grow per temporary")
+        var acc = p_field(1000)
+        val before = _rss_kb()
+        acc = acc + p_field(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(499500 + 1000 + 124999750000 + 500000)
+        expect(before > 0).to_equal(true)
+        print "[rss] temporary field x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+    it "temporaries lent to a borrowing receiver and a borrowing argument":
+        step("Verify: exact result and no per-temporary RSS growth")
+        var acc = p_lent(1000)
+        val before = _rss_kb()
+        acc = acc + p_lent(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(999000 + 2000 + 249999500000 + 1000000)
+        print "[rss] temporary lent x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+    it "a discarded factory call and a temporary method argument":
+        step("Verify: exact result and no per-temporary RSS growth")
+        var acc = p_method_argument(1000)
+        val before = _rss_kb()
+        acc = acc + p_method_argument(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(499500 + 124999750000)
+        print "[rss] temporary method argument x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+describe "seed JIT keeps a temporary that escapes":
+    it "a keeping function":
+        expect(n_keeping_function()).to_equal(0 + 1000)
+
+    it "an array push":
+        expect(n_array()).to_equal(0 + 1000)
+
+    it "a field store":
+        expect(n_field()).to_equal(0 + 999 + 4)
+
+    it "a global store":
+        expect(n_global()).to_equal(0 + 999 + 1)
+
+    it "a method that keeps its argument":
+        expect(n_keeping_method()).to_equal(0 + 999 + 9)
+
+    it "a receiver method that keeps self":
+        expect(n_keeping_receiver()).to_equal(0 + 1000)
+
+    it "a temporary returned through a function":
+        expect(n_returned()).to_equal(0 + 1000)
+
+    it "a chain through a method that returns self":
+        expect(n_chain_returns_self()).to_equal(499500 + 1000 + 0 + 1000)
+
+    it "an identity function":
+        expect(n_identity_function()).to_equal(499500 + 1000 + 0 + 1000)
+
+    it "a whole temporary formatted in an interpolation":
+        expect(n_interpolation()).to_equal(2890 + 0 + 1000)
+
+    it "a keeping trait method":
+        expect(n_trait_method()).to_equal(332833500 + 0 + 1000)

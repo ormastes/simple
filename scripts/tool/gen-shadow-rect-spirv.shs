@@ -1,0 +1,142 @@
+#!/bin/sh
+# gen-shadow-rect-spirv.shs -- regenerate backend_vulkan_shadow_rect_spirv.spl.
+#
+#   sh scripts/tool/gen-shadow-rect-spirv.shs
+#
+# Compiles shaders/shadow_rect.comp with glslangValidator and rewrites the
+# generated Simple module in place. The .spv is a build intermediate and is NOT
+# checked in; the word array plus its pinned sha256 are the artifact.
+# `scripts/check/check-rect-batch-spirv-pinned.shs` verifies the two agree.
+set -eu
+
+repo_root=$(cd "$(dirname "$0")/../.." && pwd)
+comp="$repo_root/src/lib/gc_async_mut/gpu/engine2d/shaders/shadow_rect.comp"
+out="$repo_root/src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_shadow_rect_spirv.spl"
+tmp="${TMPDIR:-/tmp}/shadow_rect_gen.$$"
+mkdir -p "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+
+glslang="${GLSLANG:-}"
+if [ -z "$glslang" ]; then
+    for cand in /opt/homebrew/bin/glslangValidator /usr/local/bin/glslangValidator \
+                /usr/bin/glslangValidator; do
+        [ -x "$cand" ] && glslang="$cand" && break
+    done
+fi
+if [ -z "$glslang" ]; then
+    glslang=$(command -v glslangValidator 2>/dev/null || true)
+fi
+if [ -z "$glslang" ]; then
+    echo "ERROR: glslangValidator not found (set GLSLANG=/path/to/glslangValidator)" >&2
+    exit 2
+fi
+
+"$glslang" -V --target-env vulkan1.1 -o "$tmp/shadow_rect.spv" "$comp" >"$tmp/log" 2>&1 || {
+    echo "ERROR: glslangValidator failed:" >&2
+    cat "$tmp/log" >&2
+    exit 2
+}
+
+sh "$repo_root/scripts/tool/spirv-to-spl-words.shs" "$tmp/shadow_rect.spv" 8 > "$tmp/words"
+sha_line=$(head -1 "$tmp/words")
+
+{
+cat <<'HDR'
+# 2D Engine — Vulkan box-shadow SPIR-V blob
+#
+# GENERATED — do not hand-edit. Regenerate with:
+#   sh scripts/tool/gen-shadow-rect-spirv.shs
+# which runs
+#   glslangValidator -V --target-env vulkan1.1 \
+#       -o shadow_rect.spv src/lib/gc_async_mut/gpu/engine2d/shaders/shadow_rect.comp
+#   sh scripts/tool/spirv-to-spl-words.shs shadow_rect.spv 8
+#
+# The .spv is a build intermediate and is NOT checked in; the words below plus
+# the pinned sha256 ARE the artifact.
+# `sh scripts/check/check-shadow-rect-spirv-pinned.shs` recompiles the .comp and
+# fails closed if these bytes no longer match it, so a shader edit that is not
+# regenerated here cannot pass unnoticed.
+#
+# Source of truth for the layout:
+#   src/lib/gc_async_mut/gpu/engine2d/shaders/shadow_rect.comp
+# Frozen contract, restated so a reader of this file need not open the GLSL:
+#   binding 0 = framebuffer uint[], index = y * fb_w + x (read only)
+#   binding 1 = output uint[], mw * mh words at offset 0 (py * mw + px),
+#               then prof_x (mw words) and prof_y (mh words) at prof_off --
+#               the host-computed separable coverage profiles. Disjoint from
+#               the written region, so no barrier is required.
+#   push constants (44 bytes): mx, my, mw, mh, fb_w, fb_h, sr, sg, sb,
+#                              shadow_a, prof_off
+#   dispatch: 2D, ceil(mw/16) x ceil(mh/16) workgroups of 16x16
+#   parity: the exact integer twin of emu_draw_shadow_rect() in
+#           backend_emu_adv.spl -- same separable coverage, same left-to-right
+#           truncating divisions, same src-over (opaque formula + translucent premul), same dst passthrough
+#           where coverage is 0.
+HDR
+echo "$sha_line"
+cat <<'FN'
+
+extern fn rt_array_concat(a: [u8], b: [u8]) -> [u8]?
+
+fn _concat_spirv_parts(parts: [[u8]], name: text) -> [u8]:
+    if parts.len() == 0:
+        return []
+    var acc: [u8] = parts[0]
+    var i = 1
+    while i < parts.len():
+        if val joined = rt_array_concat(acc, parts[i]):
+            acc = joined
+        else:
+            panic("{name}: native rt_array_concat refused part (nil)")
+        i = i + 1
+    acc
+FN
+
+awk '
+BEGIN {
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    max_lines = 240
+    n = 0
+}
+{
+    lines[n++] = $0
+}
+END {
+    p = 0
+    for (start = 0; start < n; start += max_lines) {
+        p++
+        letter = substr(letters, p, 1)
+        printf "\nfn _spirv_shadow_rect_part_%s() -> [u8]:\n    [\n", letter
+        end = start + max_lines
+        if (end > n) end = n
+        for (i = start; i < end; i++) {
+            line = lines[i]
+            if (i == end - 1) sub(/,[[:space:]]*$/, "", line)
+            print line
+        }
+        print "    ]"
+    }
+    print ""
+    print "fn spirv_shadow_rect() -> [u8]:"
+    print "    \"\"\"Validated SPIR-V bytecode for the box-shadow kernel."
+    print ""
+    print "    One dispatch composites the whole shadow region into the binding-1 output"
+    print "    buffer, which `_finish_image_composite` then copies into the framebuffer --"
+    print "    no readback and no host pixel loop. See the module header for the frozen"
+    print "    buffer and push-constant layout."
+    print "    \"\"\""
+    print "    _concat_spirv_parts(["
+    for (k = 1; k <= p; k++) {
+        letter = substr(letters, k, 1)
+        comma = (k < p) ? "," : ""
+        printf "        _spirv_shadow_rect_part_%s()%s\n", letter, comma
+    }
+    print "    ], \"spirv_shadow_rect\")"
+}
+' <<WORDS_EOF
+$(tail -n +2 "$tmp/words")
+WORDS_EOF
+} > "$out"
+
+echo "wrote $out"
+echo "$sha_line"

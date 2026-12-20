@@ -1,0 +1,105 @@
+#![allow(primitive_api)]
+# Shared Hotspot Service + TieredJitManager Convergence Specification:
+# Verifies that both `std.jit.tiered_jit.TieredJitManager` and
+# `compiler.interp.execution.tiered_jit_manager.TieredJitManager` share the
+# `exec_contract` HotspotService policy (ProfileKey counters for Calls + Backedges,
+# Interpreted -> Bytecode -> SandboxedJit, RecoveryCapability eligibility without
+# `safe_deopt`, negative cache, and fuelled `SandboxedJitModule.compile_jir`).
+
+use std.spec.*
+use std.common.exec_contract.abi.{AbiDescriptor, AbiValueKind, AbiEnvironmentKind, AbiTrapBehavior}
+use std.common.exec_contract.function_unit.{
+    ExecLanguage, ExecTier, GcContract, CompileBudget, IrHandle, FunctionUnit, RecoveryCapability
+}
+use std.common.exec_contract.profile_key.{
+    ProfileKey, ProfileInstrumentation, profile_key_for_unit
+}
+use std.common.exec_contract.hotspot_service.{SharedExecTier, shared_exec_tier_code}
+use std.common.exec_contract.jir_v1.{
+    JirSignature, JirImport, JirBlock, JirFunction, JirModule,
+    JIR_TYPE_I64, JIR_TYPE_I32, JIR_TYPE_F64, JIR_TYPE_BOOL,
+    JIR_OP_ADD, JIR_OP_FADD, JIR_OP_SELECT, JIR_OP_HOST_CALL,
+    jir_limits_hard, jir_const_i64, jir_op, jir_select, jir_host_call,
+    jir_import, jir_ret, jir_call_descriptor
+}
+use std.jit.tiered_jit.{TieredJitManager as LibTieredJitManager, std_tiered_jit_manager_create}
+use compiler.interp.execution.tiered_jit.{default_config, jit_hotspot_unit_eligibility}
+use compiler.interp.execution.tiered_jit_manager.{TieredJitManager as InterpTieredJitManager}
+
+fn sample_js_unit(mod_id: u64, deps: [u64]) -> FunctionUnit:
+    FunctionUnit(
+        module_id: mod_id,
+        language: ExecLanguage.Js,
+        semantic_version: 1u32,
+        function_index: 0u32,
+        site_count: 1u32,
+        ir: IrHandle(id: mod_id, validated: true),
+        abi: AbiDescriptor(
+            params: [AbiValueKind.I64, AbiValueKind.I64, AbiValueKind.I64],
+            result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.TrapCode
+        ),
+        gc: GcContract.NoManagedRefs,
+        required_features: 0u64,
+        host_imports: [],
+        dependencies: deps,
+        budget_hint: CompileBudget(compile_ns: 10_000_000, code_bytes: 65_536, transient_bytes: 524_288),
+        debug_name: "js_hot_loop",
+        source_map: 0u64
+    )
+
+describe "Converged Shared TieredJitManager":
+    it "routes std.jit.tiered_jit JIR units through fuelled SandboxedJitModule without Simple source text":
+        var mgr = std_tiered_jit_manager_create()
+        val unit = sample_js_unit(42u64, [])
+        val key = profile_key_for_unit(unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, 1u64)
+
+        val sig = JirSignature(params: [JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_I64], result: JIR_TYPE_I64)
+        val f = JirFunction(signature: 0, locals: [JIR_TYPE_I64], blocks: [
+            JirBlock(insts: [jir_op(JIR_OP_ADD, 3, 0, 1), jir_op(JIR_OP_ADD, 3, 3, 2)], term: jir_ret(3))
+        ], entry_counter: true)
+        val jir_mod = JirModule(language: 3, semantic_version: 1, target_id: 5, host_abi_id: 6,
+            signatures: [sig], functions: [f])
+
+        val compiled = mgr.compile_jir_for_unit(
+            unit, key, RecoveryCapability.LocalSlowPath, "", [], [], jir_mod, jir_limits_hard(), 10000, 0, 0
+        )
+        expect(compiled.is_ok()).to_equal(true)
+        val slot = compiled.unwrap()
+        expect(shared_exec_tier_code(mgr.get_shared_tier(key))).to_equal(shared_exec_tier_code(SharedExecTier.SandboxedJit))
+        expect(mgr.call_jir(slot, 42, 0, jir_call_descriptor(sig), [10, 20, 12])).to_equal([0, 42])
+
+        # Dependency without recovery stays Interpreter-capped without any safe_deopt field.
+        val dep_unit = sample_js_unit(43u64, [7u64])
+        val dep_key = profile_key_for_unit(dep_unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, 1u64)
+        val refused = mgr.compile_jir_for_unit(
+            dep_unit, dep_key, RecoveryCapability.NoRecovery, "", [], [], jir_mod, jir_limits_hard(), 10000, 0, 0
+        )
+        expect(refused.is_err()).to_equal(true)
+        expect(refused.unwrap_err()).to_equal("dependency-needs-recovery")
+        mgr.cleanup()
+
+    it "converges compiler TieredJitManager onto SharedExecTier and RecoveryCapability eligibility":
+        var cfg = default_config()
+        cfg.tier1_threshold = 4
+        cfg.debug_mode = false
+        var mgr = InterpTieredJitManager.create(cfg)
+        expect(mgr.jit_created()).to_equal(false)
+
+        val js_unit = sample_js_unit(77u64, [])
+        val js_key = profile_key_for_unit(js_unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, 1u64)
+        expect(mgr.register_exec_unit(js_unit, js_key, RecoveryCapability.FrameState, [])).to_equal("")
+        expect(shared_exec_tier_code(mgr.get_shared_tier_for_key(js_key))).to_equal(shared_exec_tier_code(SharedExecTier.Interpreted))
+
+        # 2 calls + 2 backedges -> hits jit_threshold 4 and requests compilation, staying lazy!
+        mgr.record_key_call(js_key)
+        mgr.record_key_call(js_key)
+        val d = mgr.record_key_backedge(js_key, 2)
+        expect(d.total_hotness).to_equal(4)
+        expect(d.should_compile).to_equal(true)
+        expect(mgr.jit_created()).to_equal(false)
+
+        val elig = jit_hotspot_unit_eligibility(js_unit, RecoveryCapability.FrameState)
+        expect(elig.reason).to_equal("no-optimizing-compiler")
+        mgr.cleanup()

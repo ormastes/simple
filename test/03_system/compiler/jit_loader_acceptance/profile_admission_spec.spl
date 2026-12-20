@@ -1,0 +1,248 @@
+# @req REQ-04 REQ-09
+# AUTHORED_UNRUN: real production policy calls, not native qualification.
+# These scenarios never install a fake provider or claim that selecting original
+# source has compiled it. Native execution acceptance belongs to its own lane.
+
+use std.spec.{describe, context, it, expect, step, fail}
+use compiler.interp.execution.sprof_hotspot_bridge.{
+    SprofHotspot, sprof_hotspot_new, sprof_hotspot_with_source,
+    sprof_hotspot_to_profile, sprof_hotspot_plan, sprof_hotspot_is_eligible,
+    sprof_hotspot_facts, sprof_hotspots_above_threshold}
+use compiler.interp.execution.tiered_jit.{
+    TieredJitConfig, JitTier, jit_hotspot_plan_from_profile,
+    jit_var_optimization_facts}
+use compiler.interp.execution.tiered_jit_manager.{
+    TieredJitManager, tiered_jit_baseline_compile_source}
+
+fn profile_admission_config_v1() -> TieredJitConfig:
+    TieredJitConfig(tier1_threshold: 8, tier2_threshold: 32, debug_mode: false)
+
+describe "REQ-04 and REQ-09: shared hotspot policy and advisory profiles":
+    context "Happy paths: useful observations without invented analysis":
+        it "should preserve hot observations for layout while requiring compiler evidence":
+            # @req REQ-04
+            # @req REQ-09
+            step("Create a hot source-bearing observation")
+            val config = profile_admission_config_v1()
+            val source = "fn observed() -> i64: 7"
+            val observation = sprof_hotspot_with_source("observed", 21, source)
+            val profile = sprof_hotspot_to_profile(observation)
+
+            step("Retain the observation and select its original source for later validation")
+            expect(profile.name).to_equal("observed")
+            expect(profile.call_count).to_equal(21)
+            expect(tiered_jit_baseline_compile_source(profile)).to_equal(source)
+            val facts = sprof_hotspot_facts(observation, config)
+            expect(facts.len()).to_equal(1)
+            expect(facts).to_contain("profile.hot_count")
+
+            step("Require analysis independently of source availability and frequency")
+            expect(profile.typed_mir).to_equal(false)
+            expect(profile.safe_deopt).to_equal(false)
+            expect(profile.hotspot_semantic_proof).to_equal(false)
+            expect(sprof_hotspot_plan(observation, config)).to_equal("missing typed_mir")
+            expect(sprof_hotspot_is_eligible(observation, config)).to_equal(false)
+
+        it "should keep baseline source selection separate from optional optimization":
+            # @req REQ-04
+            # @req REQ-09
+            step("Register the original function body with the execution manager")
+            val config = profile_admission_config_v1()
+            var manager = TieredJitManager.create(config)
+            val source = "fn baseline() -> i64: 42"
+            manager.register_function("baseline", source)
+            val registered = manager.get_profile("baseline")
+            if registered.is_none():
+                fail("The production manager did not retain the registered function")
+                return
+            val profile = registered.unwrap()
+
+            step("Prepare the original source without claiming a compiled or optimized function")
+            expect(tiered_jit_baseline_compile_source(profile)).to_equal(source)
+            expect(profile.hotspot_specialized_source).to_equal("")
+            expect(manager.get_tier("baseline")).to_equal(JitTier.Interpreted)
+            expect(manager.jit_created()).to_equal(false)
+            expect(manager.is_native("baseline")).to_equal(false)
+
+            step("Refuse optional optimization without a compiler-issued analysis handle")
+            val rebuild = manager.get_hotspot_rebuild_choice("baseline", true, true, "high")
+            expect(rebuild.eligible).to_equal(false)
+            expect(rebuild.reason).to_equal("missing compiler analysis handle")
+
+        it "should use the same cold-call policy for observations and manager queries":
+            # @req REQ-04
+            # @req REQ-09
+            step("Observe seven calls while leaving native compilation below its threshold")
+            val config = profile_admission_config_v1()
+            val source = "fn cold() -> i64: 1"
+            var manager = TieredJitManager.create(config)
+            manager.register_function("cold", source)
+            for index in 0..7:
+                expect(manager.record_call("cold")).to_equal(JitTier.Interpreted)
+            val observation = sprof_hotspot_with_source("cold", 7, source)
+            val profile = sprof_hotspot_to_profile(observation)
+
+            step("Compare the bridge and manager with the production shared policy")
+            val shared = jit_hotspot_plan_from_profile(
+                profile, config, profile.typed_mir, profile.safe_deopt)
+            val managed = manager.get_hotspot_plan("cold", true, true)
+            expect(shared.reason).to_equal("missing profile.hot_count")
+            expect(sprof_hotspot_plan(observation, config)).to_equal(shared.reason)
+            expect(managed.reason).to_equal(shared.reason)
+            expect(managed.call_count).to_equal(shared.call_count)
+            expect(managed.threshold).to_equal(shared.threshold)
+            expect(manager.get_call_count("cold")).to_equal(7)
+            expect(manager.jit_created()).to_equal(false)
+
+    context "Edge paths: thresholds, empty source and unknown functions":
+        it "should apply the exact hot-count boundary without promoting observations to proof":
+            # @req REQ-04
+            # @req REQ-09
+            step("Provide observations immediately below and at the threshold")
+            val config = profile_admission_config_v1()
+            val cold = sprof_hotspot_new("below", 7)
+            val boundary = sprof_hotspot_with_source("boundary", 8, "fn boundary(): 1")
+            val hotter = sprof_hotspot_new("hotter", 9)
+            val observations: [SprofHotspot] = [cold, boundary, hotter]
+
+            step("Select hot layout candidates in their original order")
+            val selected = sprof_hotspots_above_threshold(observations, config)
+            expect(selected.len()).to_equal(2)
+            if selected.len() != 2:
+                return
+            expect(selected[0].function_name).to_equal("boundary")
+            expect(selected[1].function_name).to_equal("hotter")
+
+            step("Keep the selected candidates advisory")
+            expect(sprof_hotspot_is_eligible(selected[0], config)).to_equal(false)
+            expect(sprof_hotspot_plan(selected[0], config)).to_equal("missing typed_mir")
+            expect(sprof_hotspot_plan(selected[1], config)).to_equal("missing source")
+
+        it "should retain hot layout information when source is empty":
+            # @req REQ-04
+            # @req REQ-09
+            step("Import a hot observation without a source body")
+            val config = profile_admission_config_v1()
+            val observation = sprof_hotspot_new("layout_only", 1000)
+            val profile = sprof_hotspot_to_profile(observation)
+
+            step("Keep its identity and frequency available without an executable body")
+            expect(profile.name).to_equal("layout_only")
+            expect(profile.call_count).to_equal(1000)
+            expect(tiered_jit_baseline_compile_source(profile)).to_equal("")
+            expect(sprof_hotspots_above_threshold([observation], config).len()).to_equal(1)
+
+            step("Reject optimization admission with the concrete missing-source reason")
+            expect(sprof_hotspot_is_eligible(observation, config)).to_equal(false)
+            expect(sprof_hotspot_plan(observation, config)).to_equal("missing source")
+            expect(profile.typed_mir).to_equal(false)
+            expect(profile.safe_deopt).to_equal(false)
+
+        it "should keep discovered and unknown functions without default analysis proof":
+            # @req REQ-04
+            # @req REQ-09
+            step("Record the first call to a function whose source has not been registered")
+            var manager = TieredJitManager.create(profile_admission_config_v1())
+            expect(manager.record_call("discovered")).to_equal(JitTier.Interpreted)
+            val discovered = manager.get_profile("discovered")
+            if discovered.is_none():
+                fail("The production manager did not retain the discovered observation")
+                return
+            val profile = discovered.unwrap()
+            expect(profile.call_count).to_equal(1)
+            expect(profile.source).to_equal("")
+            expect(profile.typed_mir).to_equal(false)
+            expect(profile.safe_deopt).to_equal(false)
+            expect(manager.jit_created()).to_equal(false)
+
+            step("Reject an unknown function even when heat thresholds are zero")
+            val immediate = TieredJitConfig(tier1_threshold: 0, tier2_threshold: 0, debug_mode: false)
+            val empty_manager = TieredJitManager.create(immediate)
+            val rebuild = empty_manager.get_hotspot_rebuild_choice("unknown", true, true, "high")
+            val optimization = empty_manager.get_hotspot_optimization_plan("unknown", true, true, "high")
+            expect(rebuild.eligible).to_equal(false)
+            expect(rebuild.reason).to_equal("unknown function")
+            expect(optimization.eligible).to_equal(false)
+            expect(optimization.reason).to_equal("unknown function")
+            expect(optimization.passes.len()).to_equal(0)
+
+    context "Error paths: forged claims and replayed advisory content":
+        it "should reject caller proof flags and claimed variable analyses":
+            # @req REQ-04
+            # @req REQ-09
+            step("Supply true Boolean claims through both legacy registration surfaces")
+            var manager = TieredJitManager.create(profile_admission_config_v1())
+            manager.register_function_with_hotspot_facts("claimed", "fn claimed(): 1", true, true)
+            val claimed_vars = jit_var_optimization_facts(true, 1, true, true, true, true)
+            manager.register_function_with_var_hotspot_facts(
+                "claimed_vars", "fn claimed_vars(): 2", true, true, claimed_vars)
+
+            step("Require each registration and query to keep compiler evidence unknown")
+            for name in ["claimed", "claimed_vars"]:
+                val registered = manager.get_profile(name)
+                if registered.is_none():
+                    fail("The production manager lost advisory registration for {name}")
+                    return
+                val profile = registered.unwrap()
+                expect(profile.typed_mir).to_equal(false)
+                expect(profile.safe_deopt).to_equal(false)
+                val plan = manager.get_hotspot_plan(name, true, true)
+                expect(plan.facts.contains("typed_mir")).to_equal(false)
+                expect(plan.facts.contains("safe_deopt")).to_equal(false)
+                val optimization = manager.get_hotspot_optimization_plan(name, true, true, "high")
+                expect(optimization.eligible).to_equal(false)
+                expect(optimization.reason).to_equal("missing compiler analysis handle")
+                expect(optimization.passes.len()).to_equal(0)
+            expect(manager.jit_created()).to_equal(false)
+
+        it "should refuse a claimed specialization that changes the original result":
+            # @req REQ-04
+            # @req REQ-09
+            step("Register a different body as a supposedly proven specialization")
+            var manager = TieredJitManager.create(profile_admission_config_v1())
+            val original = "fn selected() -> i64: 7"
+            val rewritten = "fn selected() -> i64: 99"
+            manager.register_function_with_hotspot_specialization(
+                "selected", original, true, true, rewritten, true)
+            val registered = manager.get_profile("selected")
+            if registered.is_none():
+                fail("The production manager did not retain the selected function")
+                return
+            val profile = registered.unwrap()
+
+            step("Retain the hint for inspection while selecting only the original baseline source")
+            expect(profile.hotspot_specialized_source).to_equal(rewritten)
+            expect(profile.hotspot_semantic_proof).to_equal(false)
+            expect(tiered_jit_baseline_compile_source(profile)).to_equal(original)
+            expect(manager.get_hotspot_rebuild_choice("selected", true, true, "high").eligible).to_equal(false)
+            expect(manager.get_stats().hotspot_plans).to_equal(0)
+            expect(manager.jit_created()).to_equal(false)
+
+        it "should keep current registered source when stale advisory content is replayed":
+            # @req REQ-04
+            # @req REQ-09
+            step("Register the current body before replaying an old source-bearing observation")
+            val config = profile_admission_config_v1()
+            var manager = TieredJitManager.create(config)
+            val current_source = "fn current() -> i64: 42"
+            manager.register_function("current", current_source)
+            # This is old advisory source, not an invented generation certificate.
+            val stale = sprof_hotspot_with_source("current", 1000000, "fn current() -> i64: 7")
+            manager.register_function_with_hotspot_specialization(
+                stale.function_name, stale.source, true, true, stale.source, true)
+            val registered = manager.get_profile("current")
+            if registered.is_none():
+                fail("The production manager lost the current source registration")
+                return
+
+            step("Preserve current source and refuse to turn replayed observations into proof")
+            val profile = registered.unwrap()
+            expect(tiered_jit_baseline_compile_source(profile)).to_equal(current_source)
+            expect(profile.call_count).to_equal(0)
+            expect(profile.typed_mir).to_equal(false)
+            expect(profile.safe_deopt).to_equal(false)
+            expect(sprof_hotspot_plan(stale, config)).to_equal("missing typed_mir")
+            val rebuild = manager.get_hotspot_rebuild_choice("current", true, true, "high")
+            expect(rebuild.eligible).to_equal(false)
+            expect(rebuild.reason).to_equal("missing compiler analysis handle")
+            expect(manager.jit_created()).to_equal(false)

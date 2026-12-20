@@ -1,0 +1,579 @@
+# Test Runner Configuration and CLI Helpers
+#
+# CLI argument handling, environment variable propagation,
+# mode conversion, run management, and memory reporting.
+
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes}
+use std.sffi.cli_args.{cli_get_args}
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestExecutionMode, TestOptions}
+use compiler.common.assurance.policy_names.{normalize_profile_name}
+
+# =========================================================================
+# CLI Args Helper (inlined to avoid extra module load)
+# =========================================================================
+
+fn get_cli_args() -> [text]:
+    val all_args = cli_get_args()
+    var args: [text] = []
+    var start_idx = 1
+    var scan_idx = 0
+    while scan_idx < all_args.len():
+        if all_args[scan_idx].ends_with("/app/test_runner_new/main.spl") or all_args[scan_idx] == "src/app/test_runner_new/main.spl":
+            start_idx = scan_idx + 1
+        scan_idx = scan_idx + 1
+    var i = start_idx
+    while i < all_args.len():
+        args.push(all_args[i])
+        i = i + 1
+    args
+
+# =========================================================================
+# Environment Variable Propagation
+# =========================================================================
+
+# =========================================================================
+# REQ-MC-012 profile-aware execution: resolve simple.sdn lints.profile
+# =========================================================================
+#
+# Minimal, self-contained reader for the CANONICAL simple.sdn form
+#
+#     lints:
+#       profile: critical
+#
+# (doc/06_spec/system/compiler/modules/tooling/formatting_lints.md:345,:438).
+# The former TOML-ish `[lints]` / `profile = "x"` shape was removed in WP-4 of
+# the aerospace hardening plan — premise 4 established that no manifest in the
+# tree ever carried it, so there is no legacy form to preserve.
+#
+# Still hand-rolled rather than calling
+# compiler.driver.project.ProjectContext.load_from_sdn (the canonical typed
+# mapping, which does use std.common.sdn.parser): src/lib must not depend
+# upward on the compiler driver, and *executing* extra module init in the
+# session that also drives `run`/`test`'s frontend parsing deterministically
+# corrupts the later frontend call — see
+# doc/08_tracking/bug/interp_lint_main_then_frontend_dict_to_int_2026-07-28.md.
+# Collapsing this copy into the typed loader is WP-3's job, not WP-4's.
+#
+# Takes an explicit path so it is testable; resolve_effective_profile supplies
+# the cwd-relative default.
+fn _strip_sdn_comment(line: text) -> text:
+    var quote = ""
+    var kept = ""
+    for ch in line.chars():
+        val c = ch.to_text()
+        if quote != "":
+            if c == quote:
+                quote = ""
+        elif c == "\"" or c == "'":
+            quote = c
+        elif c == "#":
+            return kept.trim()
+        kept = kept + c
+    kept.trim()
+
+pub fn read_sdn_lints_profile(sdn_path: text) -> text:
+    val content = file_read(sdn_path) ?? ""
+    if content == "":
+        return ""
+    var in_lints = false
+    for line in content.split("\n"):
+        val trimmed = _strip_sdn_comment(line)
+        if trimmed == "":
+            continue
+        val indented = line.starts_with(" ") or line.starts_with("\t")
+        if not indented:
+            in_lints = trimmed == "lints:"
+            continue
+        if in_lints and trimmed.starts_with("profile") and trimmed.contains(":"):
+            val sep = trimmed.index_of(":") ?? -1
+            if sep > 0 and trimmed.substring(0, sep).trim() == "profile":
+                var val_str = trimmed.substring(sep + 1).trim()
+                val_str = val_str.replace("\"", "")
+                val_str = val_str.replace("'", "")
+                val_str = val_str.trim()
+                return normalize_profile_name(val_str)
+    ""
+
+# Resolution order (REQ-MC-012, highest first): explicit --profile= CLI flag
+# (already normalized onto options.profile by parse_test_args) > simple.sdn
+# lints.profile in the current working directory > engine default (unset
+# here -- driver_safety_severity.safety_pass_severity() already treats an
+# unset SIMPLE_SAFETY_PROFILE as Advisory, i.e. today's behavior).
+fn resolve_effective_profile(options: TestOptions) -> text:
+    if options.profile != "":
+        return options.profile
+    read_sdn_lints_profile("simple.sdn")
+
+fn _mcdc_waiver_atom_valid(value: text, max_bytes: i64) -> bool:
+    value.trim() != "" and value.len() <= max_bytes and
+        not value.contains("|") and not value.contains("\n") and
+        not value.contains("\r")
+
+fn resolve_mcdc_mode_for_profile(
+    requested_mode: text,
+    profile: text,
+    waiver_reason: text,
+    waiver_reviewer: text,
+    waiver_review_id: text,
+    waiver_version: text
+) -> text:
+    # The current assurance ladder starts at Moderate, which is the canonical
+    # normal tier. An unresolved/default profile is also normal, never a way
+    # to bypass exact MC/DC.
+    # Only two explicit development spellings sit below normal. Unknown
+    # profiles fail toward enforcement rather than becoming a bypass.
+    val below_normal = profile == "dev" or profile == "advisory"
+    val normal_or_stricter = not below_normal
+    val normalized_mode = requested_mode.trim().to_lower()
+    if normalized_mode == "dynamic" or normalized_mode == "dynamic-aspect":
+        return "dynamic"
+    if normalized_mode == "on" or normalized_mode == "static-on":
+        return "on"
+    if normalized_mode == "off" or normalized_mode == "static-off":
+        if not normal_or_stricter: return "off"
+        if (_mcdc_waiver_atom_valid(waiver_reason, 2048) and
+            _mcdc_waiver_atom_valid(waiver_reviewer, 256) and
+            _mcdc_waiver_atom_valid(waiver_review_id, 256) and
+            _mcdc_waiver_atom_valid(waiver_version, 128)):
+            return "off"
+        return "invalid-off"
+    if normalized_mode != "": return "invalid-mode"
+    if normal_or_stricter: return "on"
+    "off"
+
+# =========================================================================
+# Editions plumbing -- decision-free manifest slice (lane ED1). See scoping
+# doc doc/01_research/language/editions_mechanism_scoping_2026-07-29.md for
+# what a real edition mechanism would gate and why it isn't gated yet.
+# =========================================================================
+#
+# Owner decision 5C (plan doc/03_plan/release/1.0.0/
+# robust_boundaries_library_units_sffi_backends_plan_2026-11-15.md §7) defines
+# editions 2026.11 (warn) and 2027.2 (error_since_lang_version); its one
+# consumer is driver_unit_profile.spl, which promotes SPL-UNIT-004 by
+# edition + profile. Do not wire other behavior to this accessor without a
+# design decision recorded in the scoping doc first.
+
+# Default edition bumped 2026 -> 2027.2 (owner-requested follow-up to decision
+# 4B; needs owner sign-off): projects without project.edition now get the
+# 2027.2 SPL-UNIT-004 promotion. "2026" stays accepted as a legacy explicit
+# edition (EDITION_LEGACY), resolving unchanged.
+val EDITION_DEFAULT = "2027.2"
+val EDITION_LEGACY = "2026"
+
+# Recognized editions = EDITION_DEFAULT, EDITION_LEGACY, plus every edition-promotion value
+# (warn_since_lang_version / error_since_lang_version) the diagnostic policy
+# schedules. Other *_lang_version keys (e.g. remove_since_lang_version) are
+# not editions. The policy file is the single source; no second list.
+val EDITION_POLICY_PATH = "config/policy/diagnostic_policy.sdn"
+val EDITION_POLICY_KEYS = ["warn_since_lang_version", "error_since_lang_version"]
+
+fn edition_values_from_policy(content: text) -> [text]:
+    var out: [text] = [EDITION_DEFAULT, EDITION_LEGACY]
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("#"):
+            continue
+        val sep = trimmed.index_of(":") ?? -1
+        if sep <= 0 or not EDITION_POLICY_KEYS.contains(trimmed.substring(0, sep).trim()):
+            continue
+        val v = trimmed.substring(sep + 1).replace("\"", "").trim()
+        if v != "" and not out.contains(v):
+            out.push(v)
+    out
+
+fn _policy_editions() -> [text]:
+    edition_values_from_policy(file_read(EDITION_POLICY_PATH) ?? "")
+
+# Tracks which unknown simple.sdn project: edition values have already
+# warned this process. Mirrors _warn_deprecated_profile_alias_once
+# (src/compiler/90.tools/lint/_LintMain/config_and_model.spl:60-74):
+# module-level state, not a struct field (structs are value types), keyed by
+# the exact bad spelling so it warns once no matter how many times
+# resolve_edition() runs in one process.
+var _EDITION_UNKNOWN_WARN_COUNTS: Dict<text, i64> = {}
+
+fn _warn_unknown_edition_once(raw: text):
+    if _EDITION_UNKNOWN_WARN_COUNTS.contains_key(raw):
+        return
+    _EDITION_UNKNOWN_WARN_COUNTS[raw] = 1
+    if (file_read(EDITION_POLICY_PATH) ?? "") == "":
+        print "warning: simple.sdn project.edition \"{raw}\" cannot be validated: edition policy {EDITION_POLICY_PATH} is unreadable or empty; using the default edition \"{EDITION_DEFAULT}\" instead of the requested one."
+        return
+    val valid = _policy_editions().join(", ")
+    print "warning: simple.sdn project.edition \"{raw}\" is not a recognized edition; using the default edition \"{EDITION_DEFAULT}\". Valid: {valid}."
+
+# Test-support accessor: how many times has the unknown-edition warning
+# actually fired for this raw value (0 or 1, never more)? Mirrors
+# deprecated_profile_alias_warn_count in config_and_model.spl -- exists so
+# specs can prove the warn-once contract directly, not used by production
+# logic.
+fn edition_unknown_warn_count(raw: text) -> i64:
+    if _EDITION_UNKNOWN_WARN_COUNTS.contains_key(raw):
+        return 1
+    0
+
+# Reads `edition:` from the SDN `project:` block (same block simple.sdn uses
+# for name/version). Minimal, self-contained scan -- mirrors
+# _read_sdn_lints_profile above for the same reason: a self-contained
+# scanner avoids importing a heavier sdn loader into this interpreter
+# session. See doc/01_research/language/editions_mechanism_scoping_2026-07-29.md
+# section 2 for the caveat that no simple.sdn checked into this repo
+# currently has a project: edition either -- this reader is precedent-
+# matching, decision-free plumbing, not proof the format is in active use.
+fn _read_sdn_package_edition(sdn_path: text) -> text:
+    val content = file_read(sdn_path) ?? ""
+    if content == "":
+        return ""
+    var in_project = false
+    for line in content.split("\n"):
+        val trimmed = _strip_sdn_comment(line)
+        if trimmed == "":
+            continue
+        val indented = line.starts_with(" ") or line.starts_with("\t")
+        if not indented:
+            in_project = trimmed == "project:"
+            continue
+        val sep = trimmed.index_of(":") ?? -1
+        if in_project and sep > 0 and trimmed.substring(0, sep).trim() == "edition":
+            var val_str = trimmed.substring(sep + 1).trim()
+            val_str = val_str.replace("\"", "")
+            val_str = val_str.replace("'", "")
+            return val_str.trim()
+    ""
+
+# Pure resolution step (mirrors normalize_profile_name's shape: takes a raw
+# value, not a path, so specs can drive the unknown-value -> warn-once ->
+# fallback path directly without needing a real simple.sdn on disk -- this
+# repo has none with a project: edition, see scoping doc section 2). Not
+# underscore-prefixed since, like normalize_profile_name, it is meant to be
+# spec'd directly.
+fn resolve_edition_from_value(raw: text) -> text:
+    if raw == "":
+        return EDITION_DEFAULT
+    if _policy_editions().contains(raw):
+        return raw
+    _warn_unknown_edition_once(raw)
+    EDITION_DEFAULT
+
+# Resolution order (scoping doc section 3): simple.sdn project: edition >
+# engine default (EDITION_DEFAULT, 2027.2). No CLI flag exists yet: the only
+# edition consumer is driver_unit_profile.spl, so there is nothing to override --
+# see the scoping doc for why adding one is a design decision, not plumbing.
+# Unknown values warn once and fall back to EDITION_DEFAULT rather than
+# failing -- an edition value error should never itself break `test`/`run`.
+pub fn resolve_edition() -> text:
+    resolve_edition_from_sdn("simple.sdn")
+
+pub fn resolve_edition_from_sdn(sdn_path: text) -> text:
+    resolve_edition_from_value(_read_sdn_package_edition(sdn_path))
+
+# Resolve the effective MC/DC mode from the environment for `resolved_profile`
+# and publish it for child processes. Every runner lane (full runner, the
+# `--no-session-daemon` single lane, and the daemon's per-file children, which
+# use the single lane) goes through this one function, so they cannot disagree.
+# Returns "on", "dynamic", "off", "invalid-off" or "invalid-mode"; on an
+# invalid result SIMPLE_MCDC_MODE is forced to "on" (fail closed) and
+# SIMPLE_MCDC_MODE_ERROR names the reason -- the caller must refuse to run
+# (mcdc_mode_error_message) using this call's result: a second call in the same
+# process resolves the forced "on" and clears the error flag.
+fn apply_mcdc_mode_env(resolved_profile: text) -> text:
+    val effective_mcdc_mode = resolve_mcdc_mode_for_profile(
+        env_get("SIMPLE_MCDC_MODE") ?? "",
+        resolved_profile,
+        env_get("SIMPLE_MCDC_OFF_WAIVER_REASON") ?? "",
+        env_get("SIMPLE_MCDC_OFF_WAIVER_REVIEWER") ?? "",
+        env_get("SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID") ?? "",
+        env_get("SIMPLE_MCDC_OFF_WAIVER_VERSION") ?? "")
+    if effective_mcdc_mode == "invalid-off" or effective_mcdc_mode == "invalid-mode":
+        env_set("SIMPLE_MCDC_MODE_ERROR", effective_mcdc_mode)
+        # Fail closed: never leave "off" or a bogus value for children, even
+        # if a caller ignores the refusal.
+        env_set("SIMPLE_MCDC_MODE", "on")
+    else:
+        env_set("SIMPLE_MCDC_MODE_ERROR", "")
+        env_set("SIMPLE_MCDC_MODE", effective_mcdc_mode)
+    effective_mcdc_mode
+
+# The refusal text for an invalid resolved MC/DC mode, or "" when the mode is
+# runnable. Shared by every lane so the diagnostic is identical.
+fn mcdc_mode_error_message(effective_mode: text) -> text:
+    if effective_mode == "invalid-off":
+        return "error: test-runner: SIMPLE_MCDC_MODE=off is refused for a normal-or-stricter profile without a complete waiver (SIMPLE_MCDC_OFF_WAIVER_REASON, _REVIEWER, _REVIEW_ID, _VERSION)"
+    if effective_mode == "invalid-mode":
+        return "error: test-runner: SIMPLE_MCDC_MODE has an unrecognised value (expected on, dynamic or off)"
+    ""
+
+fn propagate_env_vars(options: TestOptions):
+    # Set SIMPLE_TEST_MODE for child processes
+    val mode_str = mode_to_str(options.mode)
+    env_set("SIMPLE_TEST_MODE", mode_str)
+
+    # REQ-MC-012: export the resolved profile to the one consumer that
+    # already exists -- driver_safety_severity's safety-pass severity gate
+    # (src/compiler/80.driver/driver_safety_severity.spl reads this exact
+    # env var). Left unset when no CLI flag and no simple.sdn lints.
+    # profile= are present, preserving prior (Advisory) behavior.
+    val resolved_profile = resolve_effective_profile(options)
+    if resolved_profile != "":
+        env_set("SIMPLE_SAFETY_PROFILE", resolved_profile)
+
+    val _ = apply_mcdc_mode_env(resolved_profile)
+
+    if options.only_slow:
+        env_set("SIMPLE_TEST_FILTER", "slow")
+    elif options.only_skipped:
+        env_set("SIMPLE_TEST_FILTER", "skipped")
+
+    if options.show_tags:
+        env_set("SIMPLE_TEST_SHOW_TAGS", "1")
+
+    # Enable coverage tracking for child processes
+    if options.coverage:
+        env_set("SIMPLE_COVERAGE", "1")
+
+    # Propagate advanced testing mode env vars
+    if options.fuzz_mode:
+        env_set("SIMPLE_FUZZ_MODE", "true")
+        env_set("SIMPLE_FUZZ_TIME", "{options.fuzz_time_secs}")
+        env_set("SIMPLE_FUZZ_CORPUS", options.fuzz_corpus_dir)
+        if options.fuzz_differential:
+            env_set("SIMPLE_FUZZ_DIFFERENTIAL", "true")
+        if not options.fuzz_shrink:
+            env_set("SIMPLE_FUZZ_SHRINK", "false")
+    if options.chaos_mode:
+        env_set("SIMPLE_CHAOS_MODE", "true")
+        env_set("SIMPLE_CHAOS_TRIALS", "{options.chaos_trials}")
+        env_set("SIMPLE_CHAOS_FAULT_RATE", "{options.chaos_fault_rate}")
+    if options.deploy_mode:
+        env_set("SIMPLE_DEPLOY_MODE", "true")
+        if options.deploy_platform != "":
+            env_set("SIMPLE_DEPLOY_PLATFORM", options.deploy_platform)
+        if options.deploy_upgrade:
+            env_set("SIMPLE_DEPLOY_UPGRADE", "true")
+    if options.security_mode:
+        env_set("SIMPLE_SECURITY_MODE", "true")
+        if options.security_scan:
+            env_set("SIMPLE_SECURITY_SCAN", "true")
+        if options.security_supply_chain:
+            env_set("SIMPLE_SECURITY_SUPPLY_CHAIN", "true")
+
+    # Propagate JIT settings (default: JIT enabled with threshold=10)
+    env_set("SIMPLE_JIT_ENABLED", "1")
+
+# =========================================================================
+# Mode Conversion
+# =========================================================================
+
+fn mode_to_str(mode: TestExecutionMode) -> text:
+    match mode:
+        case TestExecutionMode.Interpreter:
+            "interpreter"
+        case TestExecutionMode.Smf:
+            "smf"
+        case TestExecutionMode.Native:
+            "native"
+        case TestExecutionMode.Compile:
+            "compile"
+        case TestExecutionMode.Composite(spec):
+            spec
+
+# =========================================================================
+# Flag Parsing Helpers
+# =========================================================================
+
+fn get_flag_value(args: [text], flag: text) -> text?:
+    var i = 0
+    while i < args.len():
+        if args[i] == flag and i + 1 < args.len():
+            return Some(args[i + 1])
+        if args[i].starts_with(flag + "="):
+            return Some(args[i][flag.len() + 1:])
+        i = i + 1
+    nil
+
+fn has_run_management_flag(args: [text]) -> bool:
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--list-runs" or arg == "--cleanup-runs" or arg == "--prune-runs" or arg.starts_with("--prune-runs="):
+            return true
+        i = i + 1
+    false
+
+# MEMORY DEBUG: entire body commented out (uses GROUP 4)
+fn handle_run_management(args: [text]) -> i64:
+    print "DISABLED: handle_run_management (memory debug)"
+    return 1
+    # val db_result = load_test_db_compat()
+    # match db_result:
+    #     case Err(err):
+    #         print "Error: Could not load test database: {err}"
+    #         return 1
+    #     case Ok(db):
+    #         pass
+    #
+    # for arg in args:
+    #     if arg == "--list-runs":
+    #         val status_filter = get_flag_value(args, "--runs-status") ?? "all"
+    #         val runs = db.list_runs(status_filter)
+    #         print "Test Runs ({runs.len()}):"
+    #         print ""
+    #         print "| Run ID | Status | Tests | Passed | Failed | Start Time |"
+    #         print "|--------|--------|-------|--------|--------|------------|"
+    #         for r in runs:
+    #             print "| {r.run_id} | {r.status} | {r.test_count} | {r.passed} | {r.failed} | {r.start_time} |"
+    #         return 0
+    #
+    #     if arg == "--cleanup-runs":
+    #         db.cleanup_stale_runs(2)
+    #         val save_result = db.save()
+    #         match save_result:
+    #             case Err(err):
+    #                 print "Error saving: {err}"
+    #                 return 1
+    #             case Ok(_):
+    #                 pass
+    #         print "Stale runs cleaned up."
+    #         return 0
+    #
+    #     if arg.starts_with("--prune-runs="):
+    #         val count_str = arg[13:]
+    #         val keep = count_str.to_int_or(50)
+    #         db.prune_runs(keep)
+    #         val save_result = db.save()
+    #         match save_result:
+    #             case Err(err):
+    #                 print "Error saving: {err}"
+    #                 return 1
+    #             case Ok(_):
+    #                 pass
+    #         print "Runs pruned (keeping {keep})."
+    #         return 0
+    #
+    # 0
+
+# =========================================================================
+# MEMORY DEBUG: report free memory
+# =========================================================================
+
+extern fn rt_host_memory_headroom_bytes_v1() -> i64
+
+fn _vm_stat_line_pages(line: text, prefix: text) -> i64:
+    if not line.starts_with(prefix):
+        return -1
+    val colon_idx = line.index_of(":") ?? -1
+    if colon_idx < 0:
+        return -1
+    var value = line.substring(colon_idx + 1, line.byte_len()).trim()
+    if value.ends_with("."):
+        value = value.substring(0, value.byte_len() - 1).trim()
+    value.to_int() ?? 0
+
+fn parse_darwin_vm_stat_headroom_bytes(vm_stat_output: text) -> i64:
+    var page_size: i64 = 4096
+    var free_pages: i64 = 0
+    var inactive_pages: i64 = 0
+    var speculative_pages: i64 = 0
+    var purgeable_pages: i64 = 0
+    var saw_pages = false
+    val lines = vm_stat_output.split("\n")
+    var i = 0
+    while i < lines.len():
+        val line = lines[i].trim()
+        val marker = "page size of "
+        val marker_idx = line.index_of(marker) ?? -1
+        if marker_idx >= 0:
+            val rest = line.substring(marker_idx + marker.byte_len(), line.byte_len())
+            val space_idx = rest.index_of(" ") ?? -1
+            val num_str = if space_idx > 0: rest.substring(0, space_idx) else: rest
+            val parsed_ps = num_str.to_int() ?? 0
+            if parsed_ps > 0:
+                page_size = parsed_ps
+        val p_free = _vm_stat_line_pages(line, "Pages free:")
+        if p_free >= 0:
+            free_pages = p_free
+            saw_pages = true
+        val p_inact = _vm_stat_line_pages(line, "Pages inactive:")
+        if p_inact >= 0:
+            inactive_pages = p_inact
+            saw_pages = true
+        val p_spec = _vm_stat_line_pages(line, "Pages speculative:")
+        if p_spec >= 0:
+            speculative_pages = p_spec
+            saw_pages = true
+        val p_purge = _vm_stat_line_pages(line, "Pages purgeable:")
+        if p_purge >= 0:
+            purgeable_pages = p_purge
+            saw_pages = true
+        i = i + 1
+    if not saw_pages or page_size <= 0:
+        return 0
+    val total_pages = free_pages + inactive_pages + speculative_pages + purgeable_pages
+    if total_pages <= 0:
+        return 0
+    total_pages * page_size
+
+# Pure formatter: Linux MemAvailable line when /proc/meminfo has one, else the
+# host headroom (Windows/macOS via rt_host_memory_headroom_bytes_v1 or vm_stat),
+# else an "unavailable" note. Never an error: this is a debug report.
+fn free_mem_report_line(label: text, meminfo: text, headroom_bytes: i64) -> text:
+    val lines = meminfo.split("\n")
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        if line.starts_with("MemAvailable"):
+            return "[MEM] {label}: {line}"
+        i = i + 1
+    if headroom_bytes > 0:
+        val mb = headroom_bytes / 1048576
+        return "[MEM] {label}: headroom {mb} MB"
+    "[MEM] {label}: (memory info unavailable)"
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in report_free_mem", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn report_free_mem(label: text):
+    val meminfo = file_read("/proc/meminfo") ?? ""
+    var headroom: i64 = 0
+    if meminfo == "":
+        unsafe(capabilities: [ffi]):
+            headroom = rt_host_memory_headroom_bytes_v1()
+        if headroom <= 0 and file_exists("/System/Library/CoreServices/SystemVersion.plist"):
+            val (vm_bytes, _vm_err, vm_code) = process_run_bounded_bytes("/usr/bin/vm_stat", [], 2000, 16384)
+            if vm_code == 0 and vm_bytes.len() > 0:
+                match bytes_to_text_checked(vm_bytes):
+                    case Ok(vm_out):
+                        headroom = parse_darwin_vm_stat_headroom_bytes(vm_out)
+                    case Err(_):
+                        pass
+    print free_mem_report_line(label, meminfo, headroom)
+
+# =========================================================================
+# Exports
+# =========================================================================
+
+# An interpreter run stays on the interpreter. Only explicit coverage (MIR
+# owned probes the HIR interpreter never executes) selects the native lane;
+# a default-on MC/DC mode must NOT divert it
+# (doc/08_tracking/bug/mcdc_default_on_diverts_interpreter_runs_to_native_2026-09-05.md).
+fn interpreter_run_diverts_to_native(coverage: bool) -> bool:
+    coverage
+
+# Visible notice printed when MC/DC is on but the interpreter path cannot
+# instrument it; "" when MC/DC is off.
+fn interpreter_mcdc_not_instrumented_notice(mcdc_mode: text) -> text:
+    if mcdc_mode == "on" or mcdc_mode == "dynamic":
+        return "[mcdc] SIMPLE_MCDC_MODE={mcdc_mode}: interpreter run is not MC/DC-instrumented; running on the interpreter (use --coverage or native for MC/DC evidence)"
+    ""
+
+export interpreter_run_diverts_to_native, interpreter_mcdc_not_instrumented_notice
+# Explicit export list: every non-`pub` fn not named here is module-private, so
+# every name consumed by test_runner_new and the facades must be listed.
+export get_cli_args, resolve_effective_profile, resolve_mcdc_mode_for_profile
+export edition_values_from_policy, edition_unknown_warn_count, resolve_edition_from_value
+export apply_mcdc_mode_env, mcdc_mode_error_message, propagate_env_vars, mode_to_str
+export get_flag_value, has_run_management_flag, handle_run_management
+export free_mem_report_line, report_free_mem, parse_darwin_vm_stat_headroom_bytes, EDITION_DEFAULT

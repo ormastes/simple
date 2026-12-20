@@ -1,0 +1,253 @@
+# CSO-10: Resilience under uncertain launch, restart recovery, bounded ring gap, link partition, lease expiry, and zero input replay.
+# @cover src/app/orchestrator/caret_pane_mux_v1.spl
+# @cover src/app/llm_caret/workbench/remote_pane_writer_v1.spl
+# @req REQ-CSO-10
+"""
+## Purpose and audience
+Purpose: Integration resilience specification verifying service restart generation bumps
+(`recovery_required`), bounded output ring overflow triggering `Snapshot` resync without stalling
+fast viewers, immediate `DegradedReadOnly` + frame age label on link loss, bounded reconnect
+backoff (`250..8000 ms`), expired writer lease handoff and epoch fencing, and strictly zero
+replay of uncertain/dropped keystrokes across reconnect.
+Audience: Caret Suite orchestrator, remote pane writer, and resilience verification engineers.
+"""
+
+use std.spec.*
+use std.spec.step
+use app.orchestrator.caret_pane_mux_v1.{
+    CaretPanePermissionV1,
+    CaretWriterLeaseV1,
+    CaretPaneOutputFrameV1,
+    CaretPaneClientQueueV1,
+    CaretPaneSessionMuxV1,
+    CaretPaneMuxRegistryV1,
+    pane_mux_registry_new_v1,
+    pane_mux_active_writer_count_v1,
+    pane_mux_attach_v1,
+    pane_mux_take_control_v1,
+    pane_mux_release_control_v1,
+    pane_mux_push_output_v1,
+    pane_mux_read_output_v1,
+    pane_mux_apply_input_v1,
+    pane_mux_apply_resize_v1,
+    pane_mux_detach_v1,
+    pane_mux_restart_recover_v1,
+    pane_mux_reconcile_recovered_v1
+}
+use app.llm_caret.workbench.remote_pane_writer_v1.{
+    CaretRemoteLinkStateV1,
+    CaretRemoteClientSessionV1,
+    remote_client_session_new_v1,
+    remote_client_on_link_loss_v1,
+    remote_client_on_disconnect_v1,
+    remote_client_on_restart_generation_v1,
+    remote_client_age_label_v1,
+    remote_client_next_backoff_ms_v1,
+    remote_client_begin_reconnect_v1,
+    remote_client_apply_snapshot_v1,
+    remote_client_grant_writer_v1,
+    remote_client_can_write_v1,
+    remote_client_queue_raw_bytes_v1,
+    remote_client_prepare_input_v1
+}
+
+describe "CSO-10 Resilience, link partition, restart recovery, and zero input replay":
+
+    it "REQ-CSO-10: reconciles restarted services with generation bump, RecoveryRequired, and stale-gen fencing":
+        step("Attach writer client on generation 1 and apply initial output and input")
+        var reg = pane_mux_registry_new_v1()
+        reg = pane_mux_attach_v1(reg, "worker-b", "sess-r1", "pane-1", 1, "u1", "cs-a1", 120, 40).unwrap()
+        val take1 = pane_mux_take_control_v1(reg, "sess-r1", 1, "u1", "cs-a1", "lease-g1", 1000, 10000, false).unwrap()
+        reg = take1.0
+        val lease1 = take1.1
+        reg = pane_mux_push_output_v1(reg, "sess-r1", "boot ok\n", "screen:boot ok").unwrap()
+        val in1 = pane_mux_apply_input_v1(reg, "sess-r1", 1, "cs-a1", lease1.lease_id, lease1.epoch, 1, "ls\n", 1100).unwrap()
+        reg = in1.0
+        expect(in1.1).to_equal("applied")
+
+        var client = remote_client_session_new_v1("sess-r1", "worker-b", "cs-a1", 1, 1000)
+        client = remote_client_apply_snapshot_v1(client, 1, "screen:boot ok", 1100)
+        client = remote_client_grant_writer_v1(client, lease1.lease_id, lease1.epoch).unwrap()
+        expect(remote_client_can_write_v1(client)).to_equal(true)
+
+        step("Trigger service restart recovery to generation 2 and verify stale lease/gen rejection")
+        reg = pane_mux_restart_recover_v1(reg, "sess-r1", 2).unwrap()
+        val rec_sess = reg.sessions["sess-r1"]
+        expect(rec_sess.generation).to_equal(2)
+        expect(rec_sess.recovery_required).to_equal(true)
+        expect(rec_sess.writer_lease.is_none()).to_equal(true)
+        expect(rec_sess.last_snapshot).to_equal("screen:boot ok")
+
+        val stale_in = pane_mux_apply_input_v1(reg, "sess-r1", 1, "cs-a1", lease1.lease_id, lease1.epoch, 2, "stale\n", 1200)
+        expect(stale_in.is_err()).to_equal(true)
+        expect(stale_in.unwrap_err()).to_equal("pane-generation-stale")
+
+        client = remote_client_on_restart_generation_v1(client, 2)
+        expect(client.generation).to_equal(2)
+        expect(client.link_state).to_equal(CaretRemoteLinkStateV1.DegradedReadOnly)
+        expect(remote_client_can_write_v1(client)).to_equal(false)
+
+        step("Complete snapshot resync, reconciliation, and fresh generation-2 writer lease")
+        val read_after_rec = pane_mux_read_output_v1(reg, "sess-r1", "cs-a1")
+        reg = read_after_rec.0
+        expect(read_after_rec.2.is_some()).to_equal(true)
+        val snap_frame = read_after_rec.2.unwrap()
+        expect(snap_frame.generation).to_equal(2)
+        expect(snap_frame.data).to_equal("screen:boot ok")
+
+        reg = pane_mux_reconcile_recovered_v1(reg, "sess-r1").unwrap()
+        expect(reg.sessions["sess-r1"].recovery_required).to_equal(false)
+
+        val take2 = pane_mux_take_control_v1(reg, "sess-r1", 2, "u1", "cs-a1", "lease-g2", 1300, 10000, false).unwrap()
+        reg = take2.0
+        val lease2 = take2.1
+        expect(lease2.epoch).to_be_greater_than(lease1.epoch)
+        client = remote_client_apply_snapshot_v1(client, snap_frame.seq, snap_frame.data, 1300)
+        client = remote_client_grant_writer_v1(client, lease2.lease_id, lease2.epoch).unwrap()
+        expect(remote_client_can_write_v1(client)).to_equal(true)
+
+    it "REQ-CSO-10: caps slow viewer ring at 64 frames / 256 KiB and resyncs via snapshot without stalling fast viewers":
+        step("Attach fast viewer and slow viewer to the same session")
+        var reg = pane_mux_registry_new_v1()
+        reg = pane_mux_attach_v1(reg, "sim-a", "sess-gap", "pane-1", 1, "u1", "fast-v", 160, 48).unwrap()
+        reg = pane_mux_attach_v1(reg, "sim-a", "sess-gap", "pane-1", 1, "u2", "slow-v", 160, 48).unwrap()
+
+        step("Push 80 frames while fast viewer drains every 10 frames and slow viewer lags")
+        var i: i64 = 1
+        while i <= 80:
+            val chunk = "line-" + i.to_text() + "\n"
+            val snap = "full-snapshot-at-" + i.to_text()
+            reg = pane_mux_push_output_v1(reg, "sess-gap", chunk, snap).unwrap()
+            if i % 10 == 0:
+                val fast_read = pane_mux_read_output_v1(reg, "sess-gap", "fast-v")
+                reg = fast_read.0
+                expect(fast_read.2.is_none()).to_equal(true)
+                expect(fast_read.1.len()).to_equal(10)
+            i = i + 1
+
+        step("Verify slow viewer ring was capped, gap_detected triggered Snapshot resync, and cleared afterward")
+        val slow_q = reg.sessions["sess-gap"].clients["slow-v"]
+        expect(slow_q.ring.len()).to_equal(64)
+        expect(slow_q.gap_detected).to_equal(true)
+
+        val slow_read = pane_mux_read_output_v1(reg, "sess-gap", "slow-v")
+        reg = slow_read.0
+        expect(slow_read.2.is_some()).to_equal(true)
+        val snap = slow_read.2.unwrap()
+        expect(snap.is_snapshot).to_equal(true)
+        expect(snap.seq).to_equal(80)
+        expect(snap.cols).to_equal(160)
+        expect(snap.rows).to_equal(48)
+        expect(snap.data).to_equal("full-snapshot-at-80")
+        expect(reg.sessions["sess-gap"].clients["slow-v"].gap_detected).to_equal(false)
+
+        step("Verify oversized byte burst (> 262144 bytes) also triggers gap snapshot without stalling fast viewer")
+        val big_chunk = "X".repeat(300000)
+        reg = pane_mux_push_output_v1(reg, "sess-gap", big_chunk, "oversize-snap-81").unwrap()
+        val fast_over = pane_mux_read_output_v1(reg, "sess-gap", "fast-v")
+        reg = fast_over.0
+        expect(fast_over.2.is_some()).to_equal(true)
+        expect(fast_over.2.unwrap().data).to_equal("oversize-snap-81")
+
+    it "REQ-CSO-10: degrades immediately on link partition with age label, bounded backoff, and ZERO input replay":
+        step("Start connected writer with retained frame and pending raw partial bytes")
+        var c = remote_client_session_new_v1("sess-link", "worker-b", "cs-a1", 1, 1000)
+        c = remote_client_apply_snapshot_v1(c, 10, "prompt> ", 1000)
+        c = remote_client_grant_writer_v1(c, "lease-1", 1).unwrap()
+        c = remote_client_queue_raw_bytes_v1(c, [27u8, 91u8])
+        expect(c.pending_raw_carry.len()).to_equal(2)
+        expect(remote_client_can_write_v1(c)).to_equal(true)
+
+        step("Simulate link loss at t=1500 and verify immediate DegradedReadOnly and zero replay drop")
+        c = remote_client_on_link_loss_v1(c, 1500, "ssh-channel-eof")
+        expect(c.link_state).to_equal(CaretRemoteLinkStateV1.DegradedReadOnly)
+        expect(c.holds_write).to_equal(false)
+        expect(c.display_synced).to_equal(false)
+        expect(c.pending_raw_carry.len()).to_equal(0)
+        expect(c.last_frame).to_equal("prompt> ")
+        expect(c.last_frame_at_ms).to_equal(1000)
+        expect(remote_client_can_write_v1(c)).to_equal(false)
+        expect(remote_client_age_label_v1(c, 5000)).to_equal("READ-ONLY · link lost 4s ago")
+
+        step("Verify raw bytes and input attempts during partition are dropped without queuing for replay")
+        c = remote_client_queue_raw_bytes_v1(c, [114u8, 109u8, 10u8])
+        expect(c.pending_raw_carry.len()).to_equal(0)
+        val blocked_in = remote_client_prepare_input_v1(c)
+        expect(blocked_in.is_err()).to_equal(true)
+        expect(blocked_in.unwrap_err()).to_equal("remote-client-read-only")
+
+        step("Verify bounded reconnect backoff progression 250..8000ms and refusal to write before snapshot sync")
+        var observed_backoffs: [i64] = []
+        var step_b: i64 = 0
+        while step_b < 7:
+            observed_backoffs.push(remote_client_next_backoff_ms_v1(c))
+            c = remote_client_begin_reconnect_v1(c)
+            step_b = step_b + 1
+        expect(observed_backoffs).to_equal([250, 500, 1000, 2000, 4000, 8000, 8000])
+
+        val premature_grant = remote_client_grant_writer_v1(c, "lease-2", 2)
+        expect(premature_grant.is_err()).to_equal(true)
+        expect(premature_grant.unwrap_err()).to_equal("remote-client-snapshot-sync-required")
+
+        step("Resync snapshot then grant fresh writer lease, verifying dropped bytes never replay")
+        c = remote_client_apply_snapshot_v1(c, 15, "prompt> recovered", 12000)
+        expect(remote_client_can_write_v1(c)).to_equal(false)
+        c = remote_client_grant_writer_v1(c, "lease-2", 2).unwrap()
+        expect(remote_client_can_write_v1(c)).to_equal(true)
+        expect(c.pending_raw_carry.len()).to_equal(0)
+
+    it "REQ-CSO-10: handles expired writer lease handoff, control transfer epoch fencing, and input_seq deduplication":
+        step("Grant writer lease to cs-a1 at t=1000 with ttl=5000ms")
+        var reg = pane_mux_registry_new_v1()
+        reg = pane_mux_attach_v1(reg, "worker-b", "sess-lease", "pane-1", 1, "u1", "cs-a1", 120, 40).unwrap()
+        reg = pane_mux_attach_v1(reg, "worker-b", "sess-lease", "pane-1", 1, "u2", "cs-a2", 120, 40).unwrap()
+
+        val g1 = pane_mux_take_control_v1(reg, "sess-lease", 1, "u1", "cs-a1", "lease-a1", 1000, 5000, false).unwrap()
+        reg = g1.0
+        val l1 = g1.1
+        expect(l1.epoch).to_equal(1)
+
+        step("Verify cs-a2 cannot steal active non-expired lease without force_approved_transfer")
+        val early_steal = pane_mux_take_control_v1(reg, "sess-lease", 1, "u2", "cs-a2", "lease-a2", 3000, 5000, false)
+        expect(early_steal.is_err()).to_equal(true)
+        expect(early_steal.unwrap_err()).to_equal("writer-lease-held-by-another-client")
+
+        step("Verify expired lease at t=6000 allows handoff to cs-a2 and fences cs-a1 epoch 1")
+        val expired_handoff = pane_mux_take_control_v1(reg, "sess-lease", 1, "u2", "cs-a2", "lease-a2", 6000, 5000, false).unwrap()
+        reg = expired_handoff.0
+        val l2 = expired_handoff.1
+        expect(l2.epoch).to_equal(2)
+        expect(pane_mux_active_writer_count_v1(reg.sessions["sess-lease"])).to_equal(1)
+
+        val fenced_in = pane_mux_apply_input_v1(reg, "sess-lease", 1, "cs-a1", l1.lease_id, l1.epoch, 1, "late\n", 6050)
+        expect(fenced_in.is_err()).to_equal(true)
+        expect(fenced_in.unwrap_err()).to_equal("pane-input-unauthorized")
+
+        val viewer_resize = pane_mux_apply_resize_v1(reg, "sess-lease", 1, "cs-a1", l1.lease_id, l1.epoch, 80, 24, 6050)
+        expect(viewer_resize.is_err()).to_equal(true)
+        expect(viewer_resize.unwrap_err()).to_equal("pane-resize-viewer-forbidden")
+
+        step("Verify force_approved_transfer advances epoch to 3 and deduplicates input_seq")
+        val transfer = pane_mux_take_control_v1(reg, "sess-lease", 1, "u1", "cs-a1", "lease-a1-t3", 6100, 5000, true).unwrap()
+        reg = transfer.0
+        val l3 = transfer.1
+        expect(l3.epoch).to_equal(3)
+
+        val stale_l2 = pane_mux_apply_input_v1(reg, "sess-lease", 1, "cs-a2", l2.lease_id, l2.epoch, 1, "old-owner\n", 6200)
+        expect(stale_l2.is_err()).to_equal(true)
+
+        val first_in = pane_mux_apply_input_v1(reg, "sess-lease", 1, "cs-a1", l3.lease_id, l3.epoch, 1, "echo once\n", 6200).unwrap()
+        reg = first_in.0
+        expect(first_in.1).to_equal("applied")
+
+        val dup_in = pane_mux_apply_input_v1(reg, "sess-lease", 1, "cs-a1", l3.lease_id, l3.epoch, 1, "echo once\n", 6250).unwrap()
+        reg = dup_in.0
+        expect(dup_in.1).to_equal("duplicate-ignored")
+        expect(reg.sessions["sess-lease"].applied_inputs).to_equal(["echo once\n"])
+
+        step("Verify detach preserves underlying session/PTY and last_snapshot")
+        reg = pane_mux_push_output_v1(reg, "sess-lease", "echo once\n", "snap-before-detach").unwrap()
+        reg = pane_mux_detach_v1(reg, "sess-lease", "cs-a1").unwrap()
+        expect(reg.sessions["sess-lease"].last_snapshot).to_equal("snap-before-detach")
+        expect(reg.sessions["sess-lease"].pty_cols).to_equal(120)
+        expect(reg.sessions["sess-lease"].pty_rows).to_equal(40)

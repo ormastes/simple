@@ -1,0 +1,113 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, driver, typecheck
+#
+# Regression for doc/08_tracking/bug/typecheck_accepts_fn_value_for_text_param_2026-11-06.md:
+# Verifies that default (Advisory) compile paths no longer bypass E-TYPE-FN-VALUE
+# enforcement while keeping unrelated Advisory warnings/E-OPTION-ARG non-fatal.
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileMode, SourceFile, driver_core_compile_options_default}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.driver.driver_hir_pipeline_passes.{run_fn_value_typecheck_gate_pass, collect_streaming_module_typecheck_receipt_v1, fn_value_gate_layered_receipts_v1}
+
+fn _lower_src(src: text, path: text, mod_name: text) -> HirModule:
+    val parsed = parse_full_frontend(src, path, mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(parsed)
+
+val BAD_SRC = "fn helper() -> text:\n    \"ok\"\n\nfn greet(name: text) -> text:\n    name\n\nfn main() -> text:\n    greet(helper)\n"
+val GOOD_SRC = "fn helper() -> text:\n    \"ok\"\n\nfn greet(name: text) -> text:\n    name\n\nfn main() -> text:\n    greet(helper())\n"
+val OPT_ONLY_SRC = "fn takes_text(s: text) -> text:\n    s\n\nfn call_opt(x: text?) -> text:\n    takes_text(x)\n"
+
+describe "default Advisory compile E-TYPE-FN-VALUE gate":
+    it "collect_module_fn_value_receipt_v1 and run_fn_value_typecheck_gate_pass reject fn value into data slot":
+        val bad_mod = _lower_src(BAD_SRC, "src/fn_val_bad.spl", "fn_val_bad")
+        val r_bad = collect_module_fn_value_receipt_v1("fn_val_bad", bad_mod)
+        expect(r_bad.errors.len()).to_equal(1)
+        expect(r_bad.errors[0]).to_contain("E-TYPE-FN-VALUE")
+
+        var mods: Dict<text, HirModule> = {}
+        mods["fn_val_bad"] = bad_mod
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Aot
+        val ctx = CompileContext.create(opts)
+        val diags = run_fn_value_typecheck_gate_pass(ctx, mods)
+        expect(diags.len()).to_equal(1)
+        expect(ctx.error_count_value).to_equal(1)
+        expect(ctx.errors[0]).to_contain("E-TYPE-FN-VALUE")
+
+    it "accepts valid call greet(helper()) and leaves unrelated Option args non-fatal in Advisory":
+        val good_mod = _lower_src(GOOD_SRC, "src/fn_val_good.spl", "fn_val_good")
+        val opt_mod = _lower_src(OPT_ONLY_SRC, "src/fn_val_opt.spl", "fn_val_opt")
+        var mods: Dict<text, HirModule> = {}
+        mods["fn_val_good"] = good_mod
+        mods["fn_val_opt"] = opt_mod
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Aot
+        val ctx = CompileContext.create(opts)
+        val diags = run_fn_value_typecheck_gate_pass(ctx, mods)
+        expect(diags).to_equal([])
+        expect(ctx.error_count_value).to_equal(0)
+
+        val stream_good = collect_streaming_module_typecheck_receipt_v1(ctx, "fn_val_good", good_mod, mods)
+        expect(stream_good.errors).to_equal([])
+        val bad_mod = _lower_src(BAD_SRC, "src/fn_val_bad2.spl", "fn_val_bad2")
+        val stream_bad = collect_streaming_module_typecheck_receipt_v1(ctx, "fn_val_bad2", bad_mod, {})
+        expect(stream_bad.errors.len()).to_equal(1)
+        expect(stream_bad.errors[0]).to_contain("E-TYPE-FN-VALUE")
+
+    it "CompilerDriver lower_and_check_impl rejects greet(helper) and accepts greet(helper()) under default Advisory":
+        var opts_bad = driver_core_compile_options_default()
+        opts_bad.mode = CompileMode.Aot
+        var drv_bad = compiler_driver_create(opts_bad)
+        val ast_bad = parse_full_frontend(BAD_SRC, "drv_fn_bad.spl", "drv_fn_bad", Logger(level: 0))
+        drv_bad.ctx.sources = [SourceFile(path: "drv_fn_bad.spl", content: BAD_SRC, module_name: "drv_fn_bad")]
+        var mods_bad: Dict<text, Module> = {}
+        mods_bad["drv_fn_bad"] = ast_bad
+        drv_bad.ctx.modules = mods_bad
+        val (ctx_bad, ok_bad) = drv_bad.lower_and_check_impl()
+        expect(ok_bad).to_equal(false)
+        expect(ctx_bad.error_count_value).to_be_greater_than(0)
+        expect(ctx_bad.errors[0]).to_contain("E-TYPE-FN-VALUE")
+
+        var opts_good = driver_core_compile_options_default()
+        opts_good.mode = CompileMode.Aot
+        var drv_good = compiler_driver_create(opts_good)
+        val ast_good = parse_full_frontend(GOOD_SRC, "drv_fn_good.spl", "drv_fn_good", Logger(level: 0))
+        drv_good.ctx.sources = [SourceFile(path: "drv_fn_good.spl", content: GOOD_SRC, module_name: "drv_fn_good")]
+        var mods_good: Dict<text, Module> = {}
+        mods_good["drv_fn_good"] = ast_good
+        drv_good.ctx.modules = mods_good
+        val (ctx_good, ok_good) = drv_good.lower_and_check_impl()
+        expect(ok_good).to_equal(true)
+        expect(ctx_good.error_count_value).to_equal(0)
+
+# The gate ran one HM receipt per module, and each receipt registered the type
+# methods of every module in the project again: O(modules x project). It now
+# syncs one HmProjectTypeIndexV1 (#17998) and every receipt reads its layer.
+describe "default Advisory fn-value gate reads one project type index":
+    it "layers every receipt and keeps the verdicts":
+        val bad_mod = _lower_src(BAD_SRC, "src/fn_val_bad3.spl", "fn_val_bad3")
+        val good_mod = _lower_src(GOOD_SRC, "src/fn_val_good3.spl", "fn_val_good3")
+        val opt_mod = _lower_src(OPT_ONLY_SRC, "src/fn_val_opt3.spl", "fn_val_opt3")
+        var mods: Dict<text, HirModule> = {}
+        mods["fn_val_good3"] = good_mod
+        mods["fn_val_bad3"] = bad_mod
+        mods["fn_val_opt3"] = opt_mod
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Aot
+        val ctx = CompileContext.create(opts)
+        val layered0 = fn_value_gate_layered_receipts_v1()
+        val diags = run_fn_value_typecheck_gate_pass(ctx, mods)
+        expect(fn_value_gate_layered_receipts_v1() - layered0).to_equal(3)
+        expect(diags.len()).to_equal(1)
+        expect(diags[0]).to_contain("E-TYPE-FN-VALUE")
+        expect(ctx.error_count_value).to_equal(1)

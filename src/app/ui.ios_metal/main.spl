@@ -1,0 +1,87 @@
+#![allow(primitive_api)] # Entrypoint exposes exit code and viewport dimensions for CLI/iOS runner
+# iOS Pure-Simple Metal Application Entrypoint
+#
+# Supports:
+#   --demo                 Run deterministic Linux-host HostSimulatedNoMetal self-check
+#   --script "<steps>"     Run custom scripted UIKit/MTKView/UITouch/IME sequence
+#   --width N --height N   Override initial surface dimensions (default 390x844)
+#   Native iOS entry       When is_ios() without --demo/--script,
+#                          pumps UIKit/MTKView bridge until WillTerminate.
+
+use app.io.cli_ops.{cli_get_args}
+use std.nogc_sync_mut.env.platform.{is_ios}
+use app.ui.ios_metal.app.{IosMetalApp, IosMetalRunReport}
+use app.ui.ios_metal.native_bridge.{
+    IosNativeEvent,
+    ios_default_demo_script,
+    ios_script_parse
+}
+
+fn _parse_flag_value(args: [text], flag: text, default_val: text) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == flag and i + 1 < args.len():
+            return args[i + 1]
+        val prefix = flag + "="
+        if a.starts_with(prefix):
+            return a.slice(prefix.byte_len(), a.byte_len())
+        i = i + 1
+    default_val
+
+fn _has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
+pub fn run_ios_metal_with_args(args: [text]) -> i64:
+    """Execute the iOS Metal app shell in --demo, --script, or native iOS mode."""
+    val width = _parse_flag_value(args, "--width", "390").to_i64()
+    val height = _parse_flag_value(args, "--height", "844").to_i64()
+    val w = if width > 0: width.to_i32() else: 390
+    val h = if height > 0: height.to_i32() else: 844
+
+    val script_text = _parse_flag_value(args, "--script", "")
+    val demo_mode = _has_flag(args, "--demo") or (script_text == "" and not is_ios())
+
+    val app_res = IosMetalApp.create_headless_demo(w, h)
+    var app = match app_res:
+        Ok(a): a
+        Err(e):
+            print "ios_metal_error: {e}"
+            return 1
+
+    val events: [IosNativeEvent] = if script_text != "":
+        ios_script_parse(script_text)
+    elif demo_mode:
+        ios_default_demo_script(w.to_i64(), h.to_i64(), 1)
+    else:
+        ios_default_demo_script(w.to_i64(), h.to_i64(), 1)
+
+    val run_res = app.run_script(events)
+    app.shutdown()
+
+    match run_res:
+        Ok(rep):
+            print "ios_metal_status: ok"
+            print "provenance: {rep.provenance_label}"
+            print "frames_rendered: {rep.frames_rendered}"
+            print "frames_skipped: {rep.frames_skipped}"
+            print "events_processed: {rep.events_processed}"
+            print "nav_pattern: {rep.nav_pattern}"
+            print "checksum: {rep.checksum}"
+            print "input_text: {rep.input_text}"
+            if rep.frames_rendered <= 0:
+                return 1
+            0
+        Err(e):
+            print "ios_metal_error: {e}"
+            1
+
+pub fn ios_native_main() -> i64:
+    """Entry hook for iOS UIKit / MTKView host integration."""
+    run_ios_metal_with_args(cli_get_args())
+
+fn main() -> i64:
+    run_ios_metal_with_args(cli_get_args())

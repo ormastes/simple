@@ -1,0 +1,298 @@
+"""
+## Purpose and audience
+Executable specification of the source-anchored half of the loop-idiom
+recognizer in `src/compiler/35.semantics/perf/loop_idiom_recognizer_v1.spl`.
+A source loop region tree describes loops the editor can rewrite; the recognizer
+walks it once and offers a `PERF-STYLE-001` candidate for each loop that matches
+one of the six conservative families (map, filter, filter-map, ordered fold,
+any/all search, find) and refuses everything else with a stated reason.
+Audience: owners of `src/compiler/35.semantics/perf/` and of the lint and LSP
+code actions that present these candidates.
+
+## Operator workflow
+Run `<seed> test test/01_unit/compiler/semantics/loop_idiom_recognizer_source_spec.spl`.
+Scenarios build `SourceLoopRegionNodeV1` trees by hand, so no parser, type
+checker or HIR is needed. Each scenario varies one field of one node and reads
+the report's `candidates`, `raw_idioms` and `rejected_reasons`.
+
+## Compatibility and limitations
+The collection registry is a unit fixture that admits one `Array.append`
+operation. Spelling alone never admits a method: the resolved symbol id must be
+in the registry (S13). The typed-HIR half is specified in
+`loop_idiom_recognizer_hir_spec.spl`.
+
+## Verification guidance and troubleshooting
+A candidate where a rejection is expected means a registry guard stopped
+checking the symbol identity. A rejection where a candidate is expected usually
+means an empty iterator source or induction variable reached the recognizer.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: loop-idiom-recognizer-source
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.semantics.perf_facts.types.{
+    CollectionOperationRegistry, CollectionOperationSummary,
+    HirPerfReceiverKind, HirPerfOperationKind, HirPerfCostClass,
+    HirPerfCardinality, HirPerfEnumerationClass, HirPerfAllocationClass,
+    HirPerfEffectFacts
+}
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    LoopIdiomFamily, SafetyObligationKind, PerfFixKind, PerfFixApplicability
+}
+use compiler.semantics.perf.loop_idiom_recognizer_v1.{
+    SourceLoopBodyShapeV1, SourceLoopRegionNodeV1, LoopRecognitionReportV1,
+    eager_equivalent_tradeoff_note_v1, perf_style_default_severity_v1,
+    recognize_source_loop_tree_v1
+}
+
+val SRC_APPEND_ID: i64 = 501
+
+fn sr_summary(symbol_id: i64, operation: HirPerfOperationKind, receiver: HirPerfReceiverKind, arg_count: i64, ordered: bool, receipt: text) -> CollectionOperationSummary:
+    CollectionOperationSummary(
+        symbol_id: symbol_id, stable_name: "Array.append", operation: operation,
+        cost: HirPerfCostClass.AmortizedConstant,
+        output_cardinality: HirPerfCardinality.SameAsReceiver,
+        enumeration: HirPerfEnumerationClass.None, expected_receiver: receiver,
+        signature_fingerprint: "Array<T>.append(T)->Unit", explicit_argument_count: arg_count,
+        effects: HirPerfEffectFacts(reads: true, writes: true, allocates: true, throws: false, suspends: false, observable: false, unknown: false),
+        allocation: HirPerfAllocationClass.BoundedPool, preserves_order: ordered,
+        materializes: false, metadata_version: "stdlib-perf-v1",
+        provenance: "stdlib verified contract", evidence_receipt: receipt
+    )
+
+fn sr_registry() -> CollectionOperationRegistry:
+    var reg = CollectionOperationRegistry.new("stdlib-perf-v1")
+    reg.register(sr_summary(SRC_APPEND_ID, HirPerfOperationKind.Append, HirPerfReceiverKind.Array, 1, true, "receipt-append-v1"))
+    reg
+
+fn sr_node(shape: SourceLoopBodyShapeV1, src: text, ind: text, method: text, sym: Option<i64>, recv: HirPerfReceiverKind) -> SourceLoopRegionNodeV1:
+    SourceLoopRegionNodeV1(
+        region_id: "r1", function_id: "f1", semantic_revision: "rev-1",
+        dependency_fingerprint: "dep-1", file: "src/spec_fixture.spl",
+        source_span: Span.new(10, 18, 1, 1), expected_old_text: "for " + ind + " in " + src,
+        iterator_source_expr: src, induction_var: ind, receiver_kind: recv,
+        operation_method_name: method, resolved_operation_symbol_id: sym,
+        is_loop_region: true, body_shape: shape, children: []
+    )
+
+fn sr_append_node(shape: SourceLoopBodyShapeV1) -> SourceLoopRegionNodeV1:
+    sr_node(shape, "items", "x", "append", Some(SRC_APPEND_ID), HirPerfReceiverKind.Array)
+
+fn sr_plain_node(shape: SourceLoopBodyShapeV1) -> SourceLoopRegionNodeV1:
+    sr_node(shape, "items", "x", "", None, HirPerfReceiverKind.Array)
+
+fn sr_reasons(report: LoopRecognitionReportV1) -> text:
+    report.rejected_reasons.join(" | ")
+
+describe "source loop recognizer: the six families":
+    it "recognizes a map and offers an eager collect with the neutral tradeoff note":
+        # @req REQ-017
+        # @capture(statistics): family, preview, rule, severity, note and obligations of the candidate
+        step("Recognize a builder loop that appends a transformed item")
+        val node = sr_append_node(SourceLoopBodyShapeV1.BuilderAppend(builder_var: "out", transform_expr: "x * 2", is_identity_item: false))
+        val report = recognize_source_loop_tree_v1(node, sr_registry())
+        expect(report.candidates.len()).to_equal(1)  # oracle: one admitted loop region yields exactly one candidate
+        val idiom = report.raw_idioms[0]
+        expect(idiom.family).to_equal(LoopIdiomFamily.Map)  # oracle: an append of a non-identity transform is a map
+        expect(idiom.replacement_preview).to_equal("out = items.iter().map(x -> x * 2).collect()")  # oracle: the preview is the target = source.iter().map(var -> transform).collect() template
+        expect(idiom.requires_eager_collect).to_equal(true)  # oracle: a builder loop runs eagerly, so the replacement must end in collect
+        expect(idiom.resolved_operation_symbol_id).to_equal(Some(SRC_APPEND_ID))  # oracle: the admitted append symbol is carried for later verification
+        expect(idiom.has_terminal_consumer).to_equal(true)  # oracle: every recognized idiom is built with a terminal consumer
+        expect(idiom.body_references_target_binding).to_equal(false)  # oracle: the transform x * 2 does not mention the builder out
+        expect(idiom.source_aliases_target_binding).to_equal(false)  # oracle: the builder out is not the iterated source items
+        val cand = report.candidates[0]
+        expect(cand.rule_id).to_equal("PERF-STYLE-001")  # oracle: recognition always reports the style rule
+        expect(cand.action_id).to_equal("perf.loop_idiom.map:f1:r1")  # oracle: action id is perf.loop_idiom.<family>:<function>:<region>
+        expect(cand.applicability).to_equal(PerfFixApplicability.ReviewRequired)  # oracle: recognition alone never proves safety, so a human must review
+        expect(cand.fix_kind).to_equal(PerfFixKind.Refactor)  # oracle: a loop-to-iterator rewrite is a refactor
+        expect(cand.resource_tradeoff_note).to_equal(eager_equivalent_tradeoff_note_v1())  # oracle: the note is the single neutral tradeoff sentence
+        expect(cand.disabled_reason.?).to_equal(false)  # oracle: a review-required candidate is not disabled
+        expect(cand.obligations.len()).to_equal(13)  # oracle: one pending status per safety obligation kind
+        var any_discharged = false
+        for ob in cand.obligations:
+            if ob.discharged:
+                any_discharged = true
+        expect(any_discharged).to_equal(false)  # oracle: recognition discharges nothing; every obligation awaits evaluation
+        expect(report.findings[0].stable_occurrence_id).to_equal("PERF-STYLE-001:f1:r1")  # oracle: occurrence id is rule:function:region
+        expect(report.findings[0].message).to_equal(eager_equivalent_tradeoff_note_v1())  # oracle: the finding repeats the neutral note
+        expect(perf_style_default_severity_v1()).to_equal("hint")  # oracle: the plan assigns style findings the hint severity
+
+    it "marks a body that reads its own builder and a builder that is the iterated source":
+        # @req REQ-017
+        # @capture(statistics): alias and body-reference flags
+        step("Append a transform that mentions the builder, and iterate the builder itself")
+        val node = sr_append_node(SourceLoopBodyShapeV1.BuilderAppend(builder_var: "out", transform_expr: "out.len() + x", is_identity_item: false))
+        expect(recognize_source_loop_tree_v1(node, sr_registry()).raw_idioms[0].body_references_target_binding).to_equal(true)  # oracle: the transform text contains the builder name
+        val aliased = sr_node(SourceLoopBodyShapeV1.BuilderAppend(builder_var: "items", transform_expr: "x", is_identity_item: true), "items", "x", "append", Some(SRC_APPEND_ID), HirPerfReceiverKind.Array)
+        expect(recognize_source_loop_tree_v1(aliased, sr_registry()).raw_idioms[0].source_aliases_target_binding).to_equal(true)  # oracle: builder and iterated source are the same name
+
+    it "tells a filter from a filter-map by the identity flag or by the transform text":
+        # @req REQ-017
+        # @capture(statistics): family and preview per conditional append
+        step("Append the item itself under a predicate, flagged identity")
+        val reg = sr_registry()
+        val flagged = recognize_source_loop_tree_v1(sr_append_node(SourceLoopBodyShapeV1.ConditionalBuilderAppend(builder_var: "out", predicate_expr: "x > 0", transform_expr: "x", is_identity_item: true)), reg).raw_idioms[0]
+        expect(flagged.family).to_equal(LoopIdiomFamily.Filter)  # oracle: the identity flag selects the filter family
+        expect(flagged.replacement_preview).to_equal("out = items.iter().filter(x -> x > 0).collect()")  # oracle: a filter has no map stage
+        expect(flagged.transform_preview.?).to_equal(false)  # oracle: a filter carries no transform
+        step("Append the item itself without the flag, so only the transform text says it is the induction variable")
+        val by_text = recognize_source_loop_tree_v1(sr_append_node(SourceLoopBodyShapeV1.ConditionalBuilderAppend(builder_var: "out", predicate_expr: "x > 0", transform_expr: " x ", is_identity_item: false)), reg).raw_idioms[0]
+        expect(by_text.family).to_equal(LoopIdiomFamily.Filter)  # oracle: a transform equal to the trimmed induction variable is the identity
+        step("Append a different value under a predicate that mentions the builder")
+        val mapped = recognize_source_loop_tree_v1(sr_append_node(SourceLoopBodyShapeV1.ConditionalBuilderAppend(builder_var: "out", predicate_expr: "x > out.len()", transform_expr: "x + 1", is_identity_item: false)), reg).raw_idioms[0]
+        expect(mapped.family).to_equal(LoopIdiomFamily.FilterMap)  # oracle: a real transform makes it a filter-map
+        expect(mapped.replacement_preview).to_equal("out = items.iter().filter(x -> x > out.len()).map(x -> x + 1).collect()")  # oracle: filter then map, in that order
+        expect(mapped.body_references_target_binding).to_equal(true)  # oracle: the predicate mentions the builder
+        val transform_ref = recognize_source_loop_tree_v1(sr_append_node(SourceLoopBodyShapeV1.ConditionalBuilderAppend(builder_var: "out", predicate_expr: "x > 0", transform_expr: "out.len()", is_identity_item: false)), reg).raw_idioms[0]
+        expect(transform_ref.body_references_target_binding).to_equal(true)  # oracle: the transform mentions the builder
+        val plain = recognize_source_loop_tree_v1(sr_append_node(SourceLoopBodyShapeV1.ConditionalBuilderAppend(builder_var: "out", predicate_expr: "x > 0", transform_expr: "x + 1", is_identity_item: false)), reg).raw_idioms[0]
+        expect(plain.body_references_target_binding).to_equal(false)  # oracle: neither predicate nor transform mentions the builder
+
+    it "recognizes ordered folds, with and without a named accumulator method, and conditional counts":
+        # @req REQ-017
+        # @capture(statistics): family, seed, step and preview per fold shape
+        step("Recognize a plain accumulator step with no method name")
+        val reg = sr_registry()
+        val plain = recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.AccumulatorStep(acc_var: "acc", seed_expr: "0", step_expr: "acc + x")), reg)
+        expect(plain.raw_idioms[0].family).to_equal(LoopIdiomFamily.OrderedFold)  # oracle: a seeded accumulator update is an ordered fold
+        expect(plain.raw_idioms[0].replacement_preview).to_equal("acc = items.iter().fold(0, (acc, x) -> acc + x)")  # oracle: fold(seed, (acc, var) -> step)
+        expect(plain.raw_idioms[0].requires_eager_collect).to_equal(false)  # oracle: a fold produces a value, not a collection
+        expect(plain.raw_idioms[0].body_references_target_binding).to_equal(true)  # oracle: a fold reads its accumulator by definition
+        step("Recognize a step that names an admitted method")
+        val admitted = recognize_source_loop_tree_v1(sr_append_node(SourceLoopBodyShapeV1.AccumulatorStep(acc_var: "acc", seed_expr: "0", step_expr: "acc + x")), reg)
+        expect(admitted.candidates.len()).to_equal(1)  # oracle: a method whose resolved symbol is registered is accepted
+        expect(admitted.raw_idioms[0].resolved_operation_symbol_id).to_equal(Some(SRC_APPEND_ID))  # oracle: the resolved symbol is carried through
+        step("Recognize a step whose method has no symbol or an unregistered symbol")
+        val unresolved = recognize_source_loop_tree_v1(sr_node(SourceLoopBodyShapeV1.AccumulatorStep(acc_var: "acc", seed_expr: "0", step_expr: "acc.sum(x)"), "items", "x", "sum", None, HirPerfReceiverKind.Array), reg)
+        expect(unresolved.candidates.len()).to_equal(0)  # oracle: a method with no resolved symbol is never admitted (S13)
+        expect(sr_reasons(unresolved)).to_contain("lacks resolved SymbolId")  # oracle: the reason names the missing symbol
+        val unregistered = recognize_source_loop_tree_v1(sr_node(SourceLoopBodyShapeV1.AccumulatorStep(acc_var: "acc", seed_expr: "0", step_expr: "acc.sum(x)"), "items", "x", "sum", Some(998), HirPerfReceiverKind.Array), reg)
+        expect(unregistered.candidates.len()).to_equal(0)  # oracle: a user method that merely shares the spelling is refused
+        expect(sr_reasons(unregistered)).to_contain("SymbolId 998 is not admitted")  # oracle: the reason names the unregistered symbol id
+        step("Recognize a conditional count")
+        val counted = recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.ConditionalCountStep(acc_var: "n", seed_expr: "0", predicate_expr: "x > 0", increment_expr: "1")), reg).raw_idioms[0]
+        expect(counted.family).to_equal(LoopIdiomFamily.OrderedFold)  # oracle: a conditional count is a fold with an if step
+        expect(counted.replacement_preview).to_equal("n = items.iter().fold(0, (n, x) -> if x > 0: n + 1 else: n)")  # oracle: the step keeps the accumulator on a miss
+        expect(counted.predicate_preview).to_equal(Some("x > 0"))  # oracle: the predicate is surfaced separately from the step
+        val aliased_fold = recognize_source_loop_tree_v1(sr_node(SourceLoopBodyShapeV1.AccumulatorStep(acc_var: "items", seed_expr: "0", step_expr: "items + x"), "items", "x", "", None, HirPerfReceiverKind.Array), reg).raw_idioms[0]
+        expect(aliased_fold.source_aliases_target_binding).to_equal(true)  # oracle: the accumulator is the iterated source
+        val aliased_count = recognize_source_loop_tree_v1(sr_node(SourceLoopBodyShapeV1.ConditionalCountStep(acc_var: "items", seed_expr: "0", predicate_expr: "x > 0", increment_expr: "1"), "items", "x", "", None, HirPerfReceiverKind.Array), reg).raw_idioms[0]
+        expect(aliased_count.source_aliases_target_binding).to_equal(true)  # oracle: the same aliasing rule applies to counts
+
+    it "recognizes any, all and find searches and refuses non-complementary returns":
+        # @req REQ-017
+        # @capture(statistics): family, preview and reason per early-return shape
+        step("Return true on a hit with a false fallback, plain and negated")
+        val reg = sr_registry()
+        val any_plain = recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.EarlyReturnBool(predicate_expr: "x < 0", early_return_value: true, fallback_value: false, predicate_is_negated: false)), reg).raw_idioms[0]
+        expect(any_plain.family).to_equal(LoopIdiomFamily.AnySearch)  # oracle: early true with fallback false is any()
+        expect(any_plain.replacement_preview).to_equal("return items.iter().any(x -> x < 0)")  # oracle: the predicate is used as written
+        expect(any_plain.fallback_preview).to_equal(Some("false"))  # oracle: the miss value is false
+        expect(any_plain.has_inner_return).to_equal(true)  # oracle: a search loop returns from inside the loop
+        val any_negated = recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.EarlyReturnBool(predicate_expr: "x > 0", early_return_value: true, fallback_value: false, predicate_is_negated: true)), reg).raw_idioms[0]
+        expect(any_negated.replacement_preview).to_equal("return items.iter().any(x -> not (x > 0))")  # oracle: a negated source predicate is re-negated for any()
+        step("Return false on a hit with a true fallback, plain and negated")
+        val all_plain = recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.EarlyReturnBool(predicate_expr: "x > 0", early_return_value: false, fallback_value: true, predicate_is_negated: false)), reg).raw_idioms[0]
+        expect(all_plain.family).to_equal(LoopIdiomFamily.AllSearch)  # oracle: early false with fallback true is all()
+        expect(all_plain.replacement_preview).to_equal("return items.iter().all(x -> not (x > 0))")  # oracle: all() needs the complement of the exit condition
+        expect(all_plain.fallback_preview).to_equal(Some("true"))  # oracle: the miss value is true
+        val all_negated = recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.EarlyReturnBool(predicate_expr: "x > 0", early_return_value: false, fallback_value: true, predicate_is_negated: true)), reg).raw_idioms[0]
+        expect(all_negated.replacement_preview).to_equal("return items.iter().all(x -> x > 0)")  # oracle: a negated exit condition is already the all() predicate
+        step("Return the same boolean on both paths")
+        val same_true = recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.EarlyReturnBool(predicate_expr: "x > 0", early_return_value: true, fallback_value: true, predicate_is_negated: false)), reg)
+        expect(same_true.candidates.len()).to_equal(0)  # oracle: returning true both ways is not a search
+        expect(sr_reasons(same_true)).to_contain("non-complementary")  # oracle: the reason names the problem
+        val same_false = recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.EarlyReturnBool(predicate_expr: "x > 0", early_return_value: false, fallback_value: false, predicate_is_negated: false)), reg)
+        expect(same_false.candidates.len()).to_equal(0)  # oracle: returning false both ways is not a search either
+        step("Return an element with a fallback")
+        val found = recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.EarlyReturnFind(predicate_expr: "x > 100", hit_expr: "x", fallback_expr: "-1")), reg).raw_idioms[0]
+        expect(found.family).to_equal(LoopIdiomFamily.FindSearch)  # oracle: an early return of the element with a fallback is find()
+        expect(found.replacement_preview).to_equal("match items.iter().find(x -> x > 100): case Some(x): x case None: -1")  # oracle: the match keeps the miss fallback
+        expect(found.transform_preview).to_equal(Some("x"))  # oracle: the hit expression is surfaced as the transform
+
+describe "source loop recognizer: admission and refusal":
+    it "admits an append only through a resolved, registered, well-formed append summary":
+        # @req REQ-017
+        # @capture(statistics): refusal reason per registry fault
+        step("Try an append with no resolved symbol, an unregistered symbol, and a symbol that is not an append")
+        val shape = SourceLoopBodyShapeV1.BuilderAppend(builder_var: "out", transform_expr: "x", is_identity_item: true)
+        val reg = sr_registry()
+        val none_sym = recognize_source_loop_tree_v1(sr_node(shape, "items", "x", "append", None, HirPerfReceiverKind.Array), reg)
+        expect(sr_reasons(none_sym)).to_contain("operation 'append' lacks a resolved SymbolId (S13)")  # oracle: spelling alone is never enough
+        val unknown_sym = recognize_source_loop_tree_v1(sr_node(shape, "items", "x", "append", Some(999), HirPerfReceiverKind.Array), reg)
+        expect(sr_reasons(unknown_sym)).to_contain("resolved SymbolId 999 for 'append' is not admitted")  # oracle: a user-defined append has a different symbol id
+        var wrong_op = CollectionOperationRegistry.new("stdlib-perf-v1")
+        wrong_op.register(sr_summary(SRC_APPEND_ID, HirPerfOperationKind.Map, HirPerfReceiverKind.Array, 1, true, "receipt-map-v1"))
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_append_node(shape), wrong_op))).to_contain("is not HirPerfOperationKind.Append")  # oracle: a registered map is not an append
+        step("Try a receiver of another kind, and a contract with two arguments, no ordering, or an empty receipt")
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_node(shape, "items", "x", "append", Some(SRC_APPEND_ID), HirPerfReceiverKind.Dict), reg))).to_contain("receiver kind mismatch")  # oracle: a dict is not the registered array receiver
+        var two_args = CollectionOperationRegistry.new("stdlib-perf-v1")
+        two_args.register(sr_summary(SRC_APPEND_ID, HirPerfOperationKind.Append, HirPerfReceiverKind.Array, 2, true, "receipt-append-v1"))
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_append_node(shape), two_args))).to_contain("contract incomplete")  # oracle: append takes exactly one explicit argument
+        var unordered = CollectionOperationRegistry.new("stdlib-perf-v1")
+        unordered.register(sr_summary(SRC_APPEND_ID, HirPerfOperationKind.Append, HirPerfReceiverKind.Array, 1, false, "receipt-append-v1"))
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_append_node(shape), unordered))).to_contain("contract incomplete")  # oracle: a rewrite must preserve element order
+        var no_receipt = CollectionOperationRegistry.new("stdlib-perf-v1")
+        no_receipt.summaries[SRC_APPEND_ID] = sr_summary(SRC_APPEND_ID, HirPerfOperationKind.Append, HirPerfReceiverKind.Array, 1, true, "")
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_append_node(shape), no_receipt))).to_contain("contract incomplete")  # oracle: a summary with no evidence receipt cannot be trusted even if inserted past admission
+        step("Use a registry that recorded an admission error")
+        var invalid = sr_registry()
+        invalid.register(sr_summary(-1, HirPerfOperationKind.Append, HirPerfReceiverKind.Array, 1, true, "receipt-append-v1"))
+        expect(invalid.is_structurally_valid()).to_equal(false)  # oracle: a negative symbol id is an admission error
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_append_node(shape), invalid))).to_contain("registry is invalid")  # oracle: an invalid registry refuses every spelling match
+        expect(recognize_source_loop_tree_v1(sr_append_node(shape), invalid).candidates.len()).to_equal(0)  # oracle: no candidate comes out of an invalid registry
+        step("Refuse a conditional append the same way")
+        val cond_shape = SourceLoopBodyShapeV1.ConditionalBuilderAppend(builder_var: "out", predicate_expr: "x > 0", transform_expr: "x", is_identity_item: true)
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_node(cond_shape, "items", "x", "append", None, HirPerfReceiverKind.Array), reg))).to_contain("lacks a resolved SymbolId")  # oracle: the filter shape uses the same admission check
+
+    it "refuses regions with no iterator source or induction variable and reports unsupported shapes":
+        # @req REQ-017
+        # @capture(statistics): refusal reasons
+        step("Blank the iterator source, then the induction variable, using whitespace only")
+        val reg = sr_registry()
+        val shape = SourceLoopBodyShapeV1.BuilderAppend(builder_var: "out", transform_expr: "x", is_identity_item: true)
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_node(shape, "  ", "x", "append", Some(SRC_APPEND_ID), HirPerfReceiverKind.Array), reg))).to_equal("loop region missing iterator source or induction variable")  # oracle: a blank source cannot be iterated
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_node(shape, "items", " ", "append", Some(SRC_APPEND_ID), HirPerfReceiverKind.Array), reg))).to_equal("loop region missing iterator source or induction variable")  # oracle: a blank induction variable cannot be bound
+        step("Report an unsupported body shape with its own reason")
+        expect(sr_reasons(recognize_source_loop_tree_v1(sr_plain_node(SourceLoopBodyShapeV1.Unsupported("body has two statements")), reg))).to_equal("body has two statements")  # oracle: the recognizer repeats the reason the extractor gave
+
+    it "walks a region tree once, summarizes loops only, and stops at the node budget":
+        # @req REQ-017
+        # @capture(statistics): visited and summarized counts, order of findings, budget message
+        step("Walk a tree whose root and one child are not loops")
+        val reg = sr_registry()
+        var leaf_a = sr_append_node(SourceLoopBodyShapeV1.BuilderAppend(builder_var: "a", transform_expr: "x", is_identity_item: true))
+        leaf_a.region_id = "leaf-a"
+        var leaf_b = sr_append_node(SourceLoopBodyShapeV1.BuilderAppend(builder_var: "b", transform_expr: "x + 1", is_identity_item: false))
+        leaf_b.region_id = "leaf-b"
+        var wrapper = sr_plain_node(SourceLoopBodyShapeV1.Unsupported("wrapper"))
+        wrapper.is_loop_region = false
+        wrapper.children = [leaf_a]
+        var root = sr_plain_node(SourceLoopBodyShapeV1.Unsupported("outer driver"))
+        root.children = [wrapper, leaf_b]
+        val report = recognize_source_loop_tree_v1(root, reg)
+        expect(report.nodes_visited).to_equal(4)  # oracle: root, wrapper and two leaves are each visited once
+        expect(report.loop_regions_summarized).to_equal(3)  # oracle: the wrapper is not a loop region, the other three are
+        expect(report.candidates.len()).to_equal(2)  # oracle: both leaves match and the unsupported outer driver does not
+        expect(report.candidates[0].action_id).to_equal("perf.loop_idiom.map:f1:leaf-a")  # oracle: an unconditional append is always a map; post-order visits the first child's subtree before its sibling
+        expect(report.candidates[1].action_id).to_equal("perf.loop_idiom.map:f1:leaf-b")  # oracle: the second child follows the first
+        expect(sr_reasons(report)).to_equal("outer driver")  # oracle: only the unsupported root is rejected, after both children (post-order)
+        step("Walk a tree with 16385 nodes")
+        var wide: [SourceLoopRegionNodeV1] = []
+        var made = 0
+        while made < 16384:
+            var leaf = sr_plain_node(SourceLoopBodyShapeV1.Unsupported("leaf"))
+            leaf.is_loop_region = false
+            wide.push(leaf)
+            made = made + 1
+        var big_root = sr_plain_node(SourceLoopBodyShapeV1.Unsupported("big root"))
+        big_root.is_loop_region = false
+        big_root.children = wide
+        val big = recognize_source_loop_tree_v1(big_root, reg)
+        expect(big.nodes_visited).to_equal(16384)  # oracle: the budget stops the walk once 16384 nodes were visited
+        expect(sr_reasons(big)).to_equal("recognition traversal node budget exceeded")  # oracle: the truncation is reported, not silent

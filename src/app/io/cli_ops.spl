@@ -1,0 +1,518 @@
+# CLI Functions - Pure Simple I/O
+# Extracted from mod.spl for modularity
+
+use app.io.env_ops.{cwd}
+use app.io.execution_intent_env.{cli_execution_intent_error_v1}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
+use std.nogc_sync_mut.io.windows_image_owner.{windows_image_path}
+use std.nogc_sync_mut.io.darwin_image_owner.{darwin_image_path}
+use app.io.process_ops.{process_run_direct, process_run_inherit, process_run_bounded}
+
+# Extern fn declarations (runtime resolves at file level)
+
+extern fn sys_get_args() -> [text]
+# Call the runtime argv/exit primitives directly. Importing `get_args`/`exit`
+# from std.io_runtime here collided with the local `get_args`/`exit` wrappers
+# below: the wrapper bodies bound the call to themselves, not the import, so they
+# recursed infinitely (Stage 4 SIGSEGV at startup —
+# bootstrap_stage4_get_args_infinite_recursion_coredump_2026-06-21).
+extern fn rt_cli_get_args() -> [text]
+extern fn rt_exit(code: i64)
+use std.io_runtime.{env_get, file_read_result}
+extern fn rt_env_set(key: text, value: text) -> bool
+use std.io_runtime.{getpid}
+use std.nogc_async_mut.io.file_meta.{file_exists}
+use std.io_runtime.{mkdir_p}
+use std.io_runtime.{file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_write_text_at}
+use std.nogc_sync_mut.sffi.io.{path_absolute}
+use std.nogc_sync_mut.sffi.transient.{transient_promote}
+use std.sffi.platform.{platform_name_raw}
+use std.common.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.fault_detection.{
+    set_stack_overflow_detection_enabled,
+    set_max_recursion_depth,
+    set_timeout_limit_secs,
+    set_fault_execution_limit
+}
+extern fn print_raw(value: text) -> i64
+
+# --- Shell/file helpers (local copies to avoid circular imports) ---
+
+# CLI argv/exit/env/file-probe surface is owned by std.io_runtime and
+# std.nogc_sync_mut.sffi.cli_args; the local duplicate definitions were removed
+# 2026-09-19 (co-compiled Class B silent-win collisions; see
+# doc/08_tracking/bug/duplicate_public_symbols_differing_return_types_jit_misdispatch_2026-08-09.md).
+# Bodies are behaviourally identical on every engine: rt_cli_exit == rt_exit
+# (runtime_native.c), sys_get_args == rt_cli_get_args (weak alias + seed),
+# and the _cli_file_*_impl helpers match the rt_cli_* provider contracts
+# (exists probe; "" on unreadable).
+export use std.io_runtime.{get_args, exit, env_set}
+# Imported from the narrow cli_args owner, NOT std.sffi.cli: that module also
+# carries the Rust-seed-only rt_cli_run_*/handle_* dispatch externs, which the
+# core-C runtime does not define, so pulling it in made the stage3 compiler
+# (bootstrap_main) fail to link on 34 rt_cli_* symbols. cli_handle_compile is
+# exported by app.io from app.io.cli_commands.
+export use std.nogc_sync_mut.sffi.cli_args.{
+    cli_get_args, cli_exit, cli_file_exists, cli_read_file
+}
+
+fn cli_env_get(key: text) -> text:
+    env_get(key)
+
+fn _cli_is_windows_platform() -> bool:
+    host_is_windows_host()
+
+pub struct _CliProcessResult:
+    stdout: text
+    stderr: text
+    exit_code: i64
+
+pub fn _cli_result_stdout(r: _CliProcessResult) -> text:
+    r.stdout
+
+pub fn _cli_result_stderr(r: _CliProcessResult) -> text:
+    r.stderr
+
+pub fn _cli_result_exit_code(r: _CliProcessResult) -> i64:
+    r.exit_code
+
+pub fn _cli_shell(command: text) -> _CliProcessResult:
+    val (shell_path, shell_args) = if _cli_is_windows_platform():
+        ("cmd.exe", ["/c", command])
+    else:
+        ("/bin/sh", ["-c", command])
+    val (stdout, stderr, code) = process_run_direct(shell_path, shell_args)
+    _CliProcessResult(stdout: stdout, stderr: stderr, exit_code: code)
+
+# reason: shell command boolean adapter shared with src/app/io CLI submodules
+@allow(primitive_api)
+pub fn _cli_shell_bool(command: text) -> bool:
+    val result = _cli_shell(command)
+    result.exit_code == 0
+
+# reason: file-existence path helper shared with src/app/io CLI submodules
+@allow(primitive_api)
+pub fn _cli_file_exists_impl(path: text) -> bool:
+    file_exists(path)
+
+# Direct runtime primitives below — no shell-out: the raw runtime runner
+# drops the args array under the deployed binary's Cranelift JIT SFFI arg
+# marshalling (seed calls.rs:2550), so every _cli_shell user silently fails
+# under JIT.
+
+# reason: file-read path helper shared with src/app/io CLI submodules
+@allow(primitive_api)
+pub fn _cli_file_read_impl(path: text) -> text:
+    # Returns "" on failure like the old `cat` path.
+    match file_read_result(path):
+        case Ok(content): content
+        case Err(_): ""
+
+# reason: file-write path/content helper shared with src/app/io CLI submodules
+@allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _cli_file_write_impl", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn _cli_file_write_impl(path: text, content: text) -> bool:
+    # rt_file_write_text is also mis-marshalled under the deployed JIT (4-arg
+    # spec vs 2-arg C impl, seed runtime_sffi.rs:1548): delete + write-at-0.
+    val deleted = file_delete(path)
+    if content.len() == 0:
+        deleted or true
+    else:
+        val written = unsafe(capabilities: [ffi]):
+            file_write_text_at(path, 0, content)
+        written >= 0
+
+# reason: file-copy path helper shared with src/app/io CLI submodules
+@allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _cli_file_copy_impl", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn _cli_file_copy_impl(src: text, dst: text) -> bool:
+    # rt_file_copy is mis-marshalled under the deployed JIT
+    # (seed runtime_sffi.rs:1557): stage via read + delete + write-at-0.
+    if not file_exists(src):
+        false
+    else:
+        val content = _cli_file_read_impl(src)
+        val deleted = file_delete(dst)
+        if content.len() == 0:
+            deleted or true
+        else:
+            val written = unsafe(capabilities: [ffi]):
+                file_write_text_at(dst, 0, content)
+            written >= 0
+
+# reason: dir-create path helper shared with src/app/io CLI submodules
+@allow(primitive_api)
+pub fn _cli_dir_create_impl(path: text, recursive: bool) -> bool:
+    # Canonical mkdir-p semantics for both branches; rt_file_exists
+    # fallback accepts a pre-existing directory (verified working under the
+    # deployed JIT while the mkdir shell-out reports failure).
+    mkdir_p(path) or file_exists(path)
+
+fn _cli_eprint(msg: text):
+    stderr_write(msg)
+    if not msg.ends_with("\n"):
+        stderr_write("\n")
+
+# reason: The CLI branches on whether this call printed a refusal and must stop before source execution.
+@allow(primitive_api)
+pub fn cli_execution_intent_rejected_v1() -> bool:
+    val reason = cli_execution_intent_error_v1()
+    if reason == "": return false
+    _cli_eprint(reason)
+    true
+
+pub fn _cli_print_raw(msg: text):
+    val _written = print_raw(msg)
+    ()
+
+pub fn _cli_resolve_argv0(cwd_path: text, argv0: text) -> text:
+    val drive_absolute = argv0.byte_len() >= 3 and (argv0.substring(1, 3) == ":/" or argv0.substring(1, 3) == ":\\")
+    val unc_absolute = argv0.starts_with("//") or argv0.starts_with("\\\\")
+    if argv0.starts_with("/") or drive_absolute or unc_absolute:
+        return argv0
+    if ((argv0.last_index_of("/")) >= 0 or (argv0.last_index_of("\\")) >= 0) and cwd_path.len() > 0:
+        return cwd_path + "/" + argv0
+    ""
+
+fn _cli_find_on_path(argv0: text) -> text:
+    val command = if _cli_is_windows_platform(): "where" else: "which"
+    val (stdout, _stderr, code) = process_run_direct(command, [argv0])
+    if code != 0:
+        return ""
+    stdout.split("\n")[0].trim()
+
+pub fn _cli_source_entry_executable(resolved_argv0: text, simple_binary: text, binary_exists: bool) -> text:
+    if resolved_argv0.ends_with(".spl") and simple_binary != "" and binary_exists:
+        return simple_binary
+    resolved_argv0
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _cli_resolve_symlink", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _cli_resolve_symlink(path: text) -> text:
+    # rt_path_absolute is std::fs::canonicalize: it resolves symlink chains and
+    # makes the path absolute IN-PROCESS, and falls back to a cwd-joined
+    # absolute path rather than ever returning empty. Single scalar `text` arg,
+    # so it dodges the rt_process_run args-array JIT marshalling bug noted
+    # above — which is exactly why a `readlink -f` shell-out is the wrong tool
+    # here (see 2026-07-11 + 2026-07-25 entries in
+    # doc/08_tracking/bug/cli_symlink_argv0_seed_sibling_lookup_2026-07-24.md).
+    if path == "":
+        return ""
+    val resolved = unsafe(capabilities: [ffi]):
+        path_absolute(path)
+    resolved ?? ""
+
+# Ask the kernel which executable OUR OWN pid is running, for platforms that
+# have no /proc (macOS, FreeBSD).
+#
+# Why this is needed at all: before any `.spl` code runs, the driver REPLACES
+# the Simple-visible argv with the script's own args (`rt_set_args`,
+# src/compiler_rust/runtime/src/value/args.rs), so `sys_get_args()[0]` is the
+# `.spl` SOURCE FILE, never the executable. On Linux the /proc branch above
+# returns first and this is never reached; on macOS it used to fall through to
+# that `.spl` path, which callers then tried to SPAWN — the spawn failed with
+# no exit status in ~3ms and `simple test` reported "spawn or reap failure at
+# the process layer" for every spec on the host. See
+# doc/08_tracking/bug/macos_test_child_spawn_or_reap_failure_no_exit_status_2026-09-12.md.
+#
+# `ps -o comm= -p <our pid>` is safe here in a way `readlink -f /proc/self/exe`
+# is not: the trap those comments warn about is a spawned helper describing
+# ITSELF, and `ps` is asked about a PID we name, not about its own process.
+fn _cli_validated_image_path(result: Result<text, text>) -> text:
+    match result:
+        case Ok(path):
+            if path == "" or path.ends_with(".spl") or not _cli_file_exists_impl(path):
+                return ""
+            val resolved = _cli_resolve_symlink(path)
+            if resolved == "" or resolved.ends_with(".spl") or not _cli_file_exists_impl(resolved):
+                return ""
+            resolved
+        case Err(_):
+            ""
+
+fn _cli_self_exe_via_pid_query(require_absolute: bool = false) -> text:
+    val windows = _cli_is_windows_platform()
+    val raw_platform = platform_name_raw()
+    if windows:
+        # Windows has neither /proc nor `ps`. Returning "" here left argv[0]
+        # (the `.spl` entry) as the "executable": `simple test` spawned the
+        # source file (child died ~80ms, exit -1) and the single-file runner
+        # refused it. Ask PowerShell for OUR pid's image path. Bounded run:
+        # The unbounded direct process call segfaults here on the seed.
+        val (win_out, _win_err, win_code) = process_run_bounded("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id {getpid()}).Path"], 20000, 65536)
+        val win_path = win_out.trim()
+        if win_code != 0 or win_path == "" or win_path.ends_with(".spl") or not _cli_file_exists_impl(win_path):
+            return ""
+        return win_path
+    if raw_platform == "macos":
+        # Prefer in-process dyld `_NSGetExecutablePath`: setuid `/bin/ps` is
+        # denied under macOS Seatbelt sandboxes. Fall through only on Err for
+        # older un-updated seed interpreters.
+        val darwin_path = _cli_validated_image_path(darwin_image_path())
+        if darwin_path != "":
+            return darwin_path
+    if raw_platform == "freebsd":
+        # FreeBSD has no /proc/self/exe and `ps -o comm=` is the bare name;
+        # `procstat -b <pid>` prints "PID COMM OSREL PATH" with the full path.
+        val (ps_out, _ps_err, ps_code) = process_run_bounded("procstat", ["-h", "-b", "{getpid()}"], 2000, 65536)
+        if ps_code == 0:
+            var last = ""
+            for field in ps_out.trim().split(" "):
+                if field != "":
+                    last = field
+            if last.starts_with("/"):
+                return last
+    val (stdout, _stderr, code) = if require_absolute:
+        process_run_bounded("ps", ["-o", "comm=", "-p", "{getpid()}"], 2000, 65536)
+    else:
+        process_run_direct("ps", ["-o", "comm=", "-p", "{getpid()}"])
+    if code != 0:
+        return ""
+    val lines = stdout.split("\n")
+    if lines.len() == 0:
+        return ""
+    val reported = lines[0].trim()
+    if reported == "" or reported.ends_with(".spl"):
+        return ""
+    if require_absolute and not reported.starts_with("/"):
+        return ""
+    var resolved = _cli_resolve_argv0(cwd(), reported)
+    if resolved == "":
+        resolved = _cli_find_on_path(reported)
+    if resolved == "" or not _cli_file_exists_impl(resolved):
+        return ""
+    _cli_resolve_symlink(resolved)
+
+pub fn cli_kernel_executable_path() -> text:
+    # Strict bootstrap lineage: query our own process image, never argv or env.
+    if _cli_is_windows_platform():
+        return _cli_validated_image_path(windows_image_path())
+    if platform_name_raw() == "macos":
+        return _cli_validated_image_path(darwin_image_path())
+    if not _cli_is_windows_platform():
+        val proc_path = _cli_resolve_symlink("/proc/self/exe")
+        if proc_path != "" and proc_path != "/proc/self/exe" and _cli_file_exists_impl(proc_path):
+            return proc_path
+    val reported = _cli_self_exe_via_pid_query(true)
+    if reported == "" or not _cli_file_exists_impl(reported):
+        return ""
+    _cli_resolve_symlink(reported)
+
+fn _cli_current_exe_path() -> text:
+    # The running image belongs to the kernel, independently of OS, argv0 or
+    # SIMPLE_BINARY. In particular, Windows _fullpath("/proc/self/exe") is
+    # lexical and can return a nonexistent path when OS is absent.
+    if _cli_is_windows_platform():
+        return cli_kernel_executable_path()
+    if platform_name_raw() == "macos":
+        val macos_path = cli_kernel_executable_path()
+        if macos_path != "":
+            return macos_path
+    # Prefer the kernel's record of the real executable: argv0-based
+    # resolution breaks under the bin/simple symlink (relative argv0 +
+    # empty cwd in spawned runners yields an empty seed-sibling path, so
+    # `bin/simple test` never delegates). See
+    # doc/08_tracking/bug/cli_symlink_argv0_seed_sibling_lookup_2026-07-24.md.
+    if not _cli_is_windows_platform():
+        # Canonicalize /proc/self/exe IN-PROCESS. Do NOT shell out: any
+        # /proc/self read performed by a spawned helper describes the HELPER
+        # (`readlink -f /proc/self/exe` returned /usr/bin/readlink, whose seed
+        # sibling /usr/bin/simple_seed never exists -> fall through to
+        # `bin/simple` -> unbounded self-delegation, 2026-07-25).
+        val self_path = _cli_resolve_symlink("/proc/self/exe")
+        if self_path.len() > 0 and self_path != "/proc/self/exe":
+            return self_path
+    # rt_cli_arg_count/rt_cli_arg_at are unregistered on the currently
+    # deployed seed binary (#159); route through sys_get_args(), which the
+    # deployed binary already registers, instead.
+    val all_args = sys_get_args()
+    if all_args.len() > 0:
+        val argv0 = all_args[0]
+        var resolved = _cli_resolve_argv0(cwd(), argv0)
+        if resolved == "":
+            resolved = _cli_find_on_path(argv0)
+        val configured_binary = cli_env_get("SIMPLE_BINARY") ?? ""
+        val entry = _cli_source_entry_executable(
+            resolved,
+            configured_binary,
+            _cli_file_exists_impl(configured_binary)
+        )
+        # A `.spl` here means the driver-replaced argv leaked through and
+        # SIMPLE_BINARY did not rescue it. Never hand a source file back as an
+        # executable — ask the kernel about our own pid instead.
+        if entry != "" and not entry.ends_with(".spl"):
+            return entry
+        val self_exe = _cli_self_exe_via_pid_query()
+        if self_exe != "":
+            return self_exe
+        return entry
+    _cli_self_exe_via_pid_query()
+
+# Process-lifetime cache: the executable never changes. Retain the validated
+# kernel image path so repeated Windows lookups need no query or allocation.
+var _cli_current_exe_cache = ""
+
+pub fn cli_current_exe_path() -> text:
+    if _cli_current_exe_cache != "":
+        return _cli_current_exe_cache
+    val found = _cli_current_exe_path()
+    if found != "" and not found.ends_with(".spl"):
+        val _p = transient_promote(found)
+        _cli_current_exe_cache = found
+    found
+
+pub fn cli_current_exe_path_promote():
+    val _p = transient_promote(_cli_current_exe_cache)
+
+fn _cli_is_current_exe(path: text) -> bool:
+    if path == "" or _cli_is_windows_platform():
+        return false
+    val current = _cli_current_exe_path()
+    if current.len() == 0:
+        # If identity cannot be established, delegation is unsafe: the
+        # candidate may be this process and recurse without bound.
+        return true
+    # Resolve the CANDIDATE's symlinks too, or this guard misses the case it
+    # exists for: `bin/simple` is a symlink to bin/release/<triple>/simple, so
+    # comparing the unresolved candidate against our real exe never matches and
+    # the fork-bomb guard waves through a delegation to ourselves. Restored
+    # 2026-07-25 — dropped when the argv0 path was replaced on 2026-07-24.
+    val resolved = _cli_resolve_symlink(path)
+    current == resolved or current == path or current.ends_with("/" + path) or path.ends_with("/" + current)
+
+pub fn _cli_process_run(cmd: text, args: [text]) -> (text, text, i64):
+    var resolved_cmd = cmd
+    if _cli_is_windows_platform():
+        if not cmd.ends_with(".exe") and not cmd.ends_with(".cmd") and not cmd.ends_with(".bat"):
+            val (_stdout, _stderr, code) = process_run_direct("where", [cmd + ".exe"])
+            if code == 0:
+                resolved_cmd = cmd + ".exe"
+    else:
+        if not cmd.contains("/"):
+            val (stdout, _stderr, code) = process_run_direct("which", [cmd])
+            if code == 0 and stdout.trim().len() > 0:
+                resolved_cmd = stdout.trim()
+    process_run_direct(resolved_cmd, args)
+
+pub fn _cli_run_workspace_root_guard() -> i64:
+    val (stdout, stderr, code) = _cli_process_run("sh", ["scripts/check-workspace-root-guard.shs", "audit", "--staged"])
+    if stdout.len() > 0:
+        print(stdout)
+    if stderr.len() > 0:
+        _cli_eprint(stderr)
+    code
+
+pub fn cli_release_runtime_must_not_use_repo_wrapper(candidate: text, current_exe: text) -> bool:
+    if candidate == "" or current_exe == "":
+        return false
+    val is_repo_wrapper = candidate == "bin/simple" or candidate.ends_with("/bin/simple")
+    is_repo_wrapper and current_exe.contains("/bin/release/")
+
+pub fn _cli_driver_binary() -> text:
+    # Ordinary tooling stays in the current pure-Simple runtime. Bootstrap
+    # callers may explicitly select a driver; installed seed siblings and
+    # cwd-relative wrappers are never implicit execution authorities.
+    # The existing admission flag also suppresses explicit bootstrap overrides.
+    val no_bootstrap_delegate = (
+        cli_env_get("SIMPLE_NO_BOOTSTRAP_DELEGATE") ?? "")
+    if no_bootstrap_delegate == "1":
+        return ""
+
+    val override = cli_env_get("SIMPLE_BOOTSTRAP_DRIVER") ?? ""
+    if override.len() > 0:
+        if cli_release_runtime_must_not_use_repo_wrapper(override, _cli_current_exe_path()):
+            return ""
+        # Self-exec guard: an inherited override that points at THIS binary
+        # would delegate to ourselves recursively without bound (simple.bak
+        # fork bomb OOM-killed the user session, 2026-06-12).
+        if _cli_is_current_exe(override):
+            return ""
+        return override
+
+    ""
+
+pub fn _cli_frontend_delegate_binary() -> text:
+    if (cli_env_get("SIMPLE_NO_BOOTSTRAP_DELEGATE") ?? "") == "1":
+        return ""
+
+    # Loop guard: if we ARE the delegate child, return "" to avoid re-delegating.
+    val loop_flag = cli_env_get("SIMPLE_FRONTEND_DELEGATED") ?? ""
+    if loop_flag.len() == 1 and loop_flag.starts_with("1"):
+        return ""
+
+    # Env override: explicit delegate path.
+    val override = cli_env_get("SIMPLE_FRONTEND_DELEGATE") ?? ""
+    if override.len() > 0:
+        if _cli_file_exists_impl(override):
+            if _cli_is_windows_platform() or not _cli_is_current_exe(override):
+                return override
+        return ""
+
+    # Bootstrap entrypoints may explicitly reuse their driver for the frontend.
+    # No sibling-seed fallback: ordinary frontend work is pure Simple as well.
+    _cli_driver_binary()
+
+pub fn _cli_run_frontend_delegate(delegate: text, args: [text]) -> i64:
+    # Set loop guard so the delegate child does not re-delegate.
+    rt_env_set("SIMPLE_FRONTEND_DELEGATED", "1")
+    process_run_inherit(delegate, args)
+
+
+# ============================================================================
+# CLI Core Functions
+# ============================================================================
+# get_args / exit / env_set / cli_get_args / cli_exit / cli_file_exists /
+# cli_read_file are re-exported above from std.io_runtime and
+# std.nogc_sync_mut.sffi.cli_args (single owner per name; see the note at the top).
+
+# ============================================================================
+# Stubs & Utilities
+# ============================================================================
+
+# `context_ops` is deliberately NOT re-exported here. It is the sole importer of
+# `app/io/sqlite_sffi.spl`, so this one line dragged the whole sqlite extern
+# surface into the bootstrap closure -- 24 unresolved `rt_sqlite_*` externals at
+# the Stage 2 link, for a re-export chain with no terminal consumer. Every real
+# consumer (app/context/main.spl, llm_dashboard's tooling_artifact_collector,
+# app/spipe_mcp/main.spl) already imports `app.io.context_ops` DIRECTLY.
+# `app/mcp/main_lazy_query_tools.spl:10` documents the same hazard from the other
+# side: "do NOT import context_generate from app.io.mod -- that pulls the whole ...".
+
+fn settlement_main() -> i64:
+    0
+
+fn fault_set_stack_overflow_detection(enabled: bool):
+    set_stack_overflow_detection_enabled(enabled)
+
+fn fault_set_max_recursion_depth(depth: i64):
+    set_max_recursion_depth(depth)
+
+fn fault_set_timeout(secs: i64):
+    set_timeout_limit_secs(secs)
+
+fn fault_set_execution_limit(limit: i64):
+    set_fault_execution_limit(limit)
+
+# ============================================================================
+# Exports — plain I/O/CLI helpers only.
+# ============================================================================
+#
+# NOTE: `_CliCommands.run_commands`/`_CliCommands.handler_commands`/
+# `_CliCompile.*` (cli_run_lint, cli_compile, cli_native_build, etc.) used to
+# be re-exported here too, duplicating `app.io.cli_commands` / `app.io.cli_compile`
+# (both already split out of this file for the 800-line limit, per their own
+# header comments). Those re-exports were leftover from before that split and
+# were never used for anything `app.io.cli_commands`/`app.io.cli_compile`
+# couldn't already provide directly — but because this file's own header says
+# "Pure Simple I/O" and light consumers like `app.io.mod` import only a
+# handful of local names from it (e.g. `shell`, `settlement_main`), the Rust
+# loader's `export use` flattening pulled in the *entire* compiler (driver,
+# lexer, HIR, MIR, every backend) as a transitive dependency of any file that
+# imports anything at all from `app.io.mod`/`app.io.cli_ops` — regardless of
+# which names were actually requested. That's what made `simple test`/`simple
+# run` on specs like `arch_check_spec.spl` relint ~250 compiler-internal files
+# every invocation. See
+# doc/08_tracking/bug/stage4_test_runner_daemon_fallback_relint_nonmemoized_2026-07-20.md.
+# Callers that need the CLI-dispatch/compiler-heavy surface must import it
+# directly from `app.io.cli_commands` / `app.io.cli_compile` instead.
+export cli_env_get, env_set

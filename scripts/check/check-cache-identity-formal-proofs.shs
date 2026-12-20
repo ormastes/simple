@@ -1,0 +1,127 @@
+#!/bin/sh
+# Gate: cache_identity Lean proofs — the Option-C global-cache identity layer.
+# Builds src/verification/cache_identity and asserts every safety theorem exists.
+# See doc/03_plan/compiler/cache/global_cas_interpreter_cache_option_c_plan_2026-07-24.md
+set -u
+
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script root)"
+    exit 2
+}
+ROOT_DIR=${ROOT_DIR:-$SCRIPT_ROOT}
+SELF_TEST=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2
+            shift 2
+            ;;
+        --self-test)
+            SELF_TEST=1
+            shift
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2
+            ;;
+    esac
+done
+
+CHECK_LEAN="$ROOT_DIR/scripts/check/check-lean-proofs.shs"
+THMS="src/verification/cache_identity/src/CacheIdentity/Theorems.lean"
+
+require_theorem() {
+    _file="$1"
+    _name="$2"
+    [ -f "$ROOT_DIR/$_file" ] && [ -r "$ROOT_DIR/$_file" ] || {
+        echo "ERROR — nothing was checked (missing or unreadable theorem file: $_file)"
+        exit 2
+    }
+    _rc=0
+    grep -Eq "^[[:space:]]*theorem[[:space:]]+$_name([[:space:]]|:|\\(|$)" "$ROOT_DIR/$_file" || _rc=$?
+    if [ "$_rc" -eq 1 ]; then
+        echo "FAIL — missing theorem $_name in $_file"
+        exit 1
+    elif [ "$_rc" -gt 1 ]; then
+        echo "ERROR — nothing was checked (grep failed scanning $_file)"
+        exit 2
+    fi
+}
+
+# Self-test: require_theorem must reject a stripped theorem (no repo files touched).
+if [ "$SELF_TEST" -eq 1 ]; then
+    [ -f "$ROOT_DIR/$THMS" ] && [ -r "$ROOT_DIR/$THMS" ] || {
+        echo "ERROR — nothing was checked (missing or unreadable $THMS)"
+        exit 2
+    }
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/cache-identity-selftest.XXXXXX" 2>/dev/null) || {
+        echo "ERROR — nothing was checked (mktemp failed)"
+        exit 2
+    }
+    trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
+    mutated="$tmp_dir/Theorems.lean"
+    _grep_rc=0
+    grep -v "^theorem no_false_hit" "$ROOT_DIR/$THMS" >"$mutated" || _grep_rc=$?
+    [ "$_grep_rc" -le 1 ] || {
+        echo "ERROR — nothing was checked (grep failed preparing mutated Theorems.lean)"
+        exit 2
+    }
+    _sub_rc=0
+    (ROOT_DIR="$tmp_dir" require_theorem "Theorems.lean" "no_false_hit" >/dev/null 2>&1) || _sub_rc=$?
+    if [ "$_sub_rc" -eq 0 ]; then
+        echo "FAIL — cache-identity-formal-proofs self-test: require_theorem did not fail after stripping no_false_hit"
+        exit 1
+    elif [ "$_sub_rc" -ne 1 ]; then
+        echo "ERROR — nothing was checked (self-test probe returned error rc=$_sub_rc)"
+        exit 2
+    fi
+    echo "PASS — 1 cache-identity-formal-proofs self-test fixture checked"
+    exit 0
+fi
+
+[ -f "$CHECK_LEAN" ] || {
+    echo "ERROR — nothing was checked (missing Lean checker: $CHECK_LEAN)"
+    exit 2
+}
+[ -d "$ROOT_DIR/src/verification/cache_identity" ] || {
+    echo "ERROR — nothing was checked (missing project dir: $ROOT_DIR/src/verification/cache_identity)"
+    exit 2
+}
+
+lean_rc=0
+sh "$CHECK_LEAN" --project "$ROOT_DIR/src/verification/cache_identity" "verification/cache_identity" || lean_rc=$?
+if [ "$lean_rc" -eq 1 ]; then
+    echo "FAIL — Lean proof check failed for verification/cache_identity"
+    exit 1
+elif [ "$lean_rc" -ne 0 ]; then
+    echo "ERROR — nothing was checked (Lean proof runner error rc=$lean_rc)"
+    exit 2
+fi
+
+checked=0
+for thm in \
+    encode_determines_canon \
+    canon_determines_encode \
+    encode_eq_iff_canon \
+    source_change_visible \
+    deps_change_visible \
+    aop_change_visible \
+    macro_change_visible \
+    resolution_change_visible \
+    compiler_change_visible \
+    no_false_hit \
+    stamp_fast_eq_strict \
+    deps_reorder_hits \
+    cfg_reorder_hits \
+    source_differs_misses
+do
+    require_theorem "$THMS" "$thm"
+    checked=$((checked + 1))
+done
+
+[ "$checked" -gt 0 ] || {
+    echo "ERROR — nothing was checked (0 theorems verified)"
+    exit 2
+}
+echo "PASS — $checked cache-identity formal theorem(s) + Lean proof build checked"

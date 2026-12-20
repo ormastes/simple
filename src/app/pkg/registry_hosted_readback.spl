@@ -1,0 +1,150 @@
+# Read-only preactivation check for an operator-selected public registry.
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_binding.{PackageRegistryBinding, PackageSnapshotSignatureRoute}
+use app.pkg.registry_snapshot_export.{PackageUnsignedSnapshotExport}
+use app.pkg.registry_snapshot_publication.{PackageRegistryObjectPresenceV1, PackageRegistryPublicationMediaV1,
+    PackageRegistryPublicationStateV1, PackageRegistrySnapshotPublicationPlanV1, PackageSnapshotPublicationApprovalV1,
+    plan_package_snapshot_publication_v1}
+use app.pkg.registry_snapshot_signing.{PackageSnapshotDetachedSignatures, _signing_bytes_equal}
+use app.pkg.registry_transport.{fetch_registry_metadata_signature, fetch_registry_policy, registry_metadata_object_target,
+    registry_snapshot_target}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
+use std.nogc_sync_mut.io.time_ops.{time_sample_monotonic_nanos_or_failure}
+
+@allow(primitive_api) # reason: total readback timeout uses the HTTP transport's millisecond unit
+pub fn verify_hosted_package_snapshot_dependencies_v1(unsigned: PackageUnsignedSnapshotExport,
+        signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
+        current: PackageRegistryPublicationStateV1, binding: PackageRegistryBinding,
+        timeout_ms: i64) -> Result<PackageRegistrySnapshotPublicationPlanV1, text>:
+    _hosted_publication_binding(approval, binding)?
+    val start_ns = _hosted_publication_start(timeout_ms)?
+    val plan = plan_package_snapshot_publication_v1(unsigned, signed, approval, current)?
+    for required in plan.require_verified_present:
+        val target = _hosted_publication_object_target(binding.metadata, required)?
+        val per_request_ms = _hosted_publication_request_ms(start_ns, timeout_ms)?
+        val bytes = match required.media:
+            case PackageRegistryPublicationMediaV1.Sdn: fetch_registry_policy(target, required.length, per_request_ms)?
+            case PackageRegistryPublicationMediaV1.DetachedEd25519: fetch_registry_metadata_signature(target, per_request_ms)?
+        _verify_hosted_publication_object(required, bytes)?
+    _hosted_publication_request_ms(start_ns, timeout_ms)?
+    Ok(plan)
+
+# Confirm externally served bytes after a protected writer has committed. This
+# is a read-only observation, not authorization to publish or roll back.
+@allow(primitive_api) # reason: total readback timeout uses the HTTP transport's millisecond unit
+pub fn verify_hosted_package_snapshot_pointer_v1(unsigned: PackageUnsignedSnapshotExport,
+        signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
+        current: PackageRegistryPublicationStateV1, binding: PackageRegistryBinding,
+        timeout_ms: i64) -> Result<(), text>:
+    _hosted_publication_binding(approval, binding)?
+    val start_ns = _hosted_publication_start(timeout_ms)?
+    val plan = plan_package_snapshot_publication_v1(unsigned, signed, approval, current)?
+    val pointer = PackageRegistryObjectPresenceV1(relative_path: "snapshot.sdn",
+        sha256: unsigned.snapshot.sha256, media: PackageRegistryPublicationMediaV1.Sdn,
+        length: unsigned.snapshot.bytes.len())
+    val signature = _hosted_snapshot_signature_reference(plan.require_verified_present, pointer.sha256)?
+    val pointer_target = registry_snapshot_target(binding.metadata, false)?
+    val bytes = fetch_registry_policy(pointer_target, pointer.length,
+        _hosted_publication_request_ms(start_ns, timeout_ms)?)?
+    _verify_hosted_publication_object(pointer, bytes)?
+    val signature_target = _hosted_publication_object_target(binding.metadata, signature)?
+    val signature_bytes = fetch_registry_metadata_signature(signature_target,
+        _hosted_publication_request_ms(start_ns, timeout_ms)?)?
+    _verify_hosted_publication_object(signature, signature_bytes)?
+    # Detect an activation that overtook the pointer read while fetching its
+    # immutable signature. As with any remote observation, freshness is bounded
+    # by the final read and does not substitute for the writer's CAS.
+    val final_bytes = fetch_registry_policy(pointer_target, pointer.length,
+        _hosted_publication_request_ms(start_ns, timeout_ms)?)?
+    _verify_hosted_publication_object(pointer, final_bytes)?
+    _hosted_publication_request_ms(start_ns, timeout_ms)?
+    Ok(())
+
+fn _hosted_snapshot_signature_reference(references: [PackageRegistryObjectPresenceV1],
+        snapshot_sha256: text) -> Result<PackageRegistryObjectPresenceV1, text>:
+    if not sha256_lower_hex_valid(snapshot_sha256): return Err("hosted_publication_object_digest_invalid")
+    val path = "objects/sha256/" + snapshot_sha256 + ".ed25519"
+    var found: PackageRegistryObjectPresenceV1? = None
+    for reference in references:
+        if reference.relative_path != path: continue
+        match found:
+            case Some(_): return Err("hosted_publication_snapshot_signature_invalid")
+            case None: ()
+        if reference.media != PackageRegistryPublicationMediaV1.DetachedEd25519 or
+                reference.length != 64 or not sha256_lower_hex_valid(reference.sha256):
+            return Err("hosted_publication_snapshot_signature_invalid")
+        found = Some(reference)
+    match found:
+        case Some(reference): Ok(reference)
+        case None: Err("hosted_publication_snapshot_signature_missing")
+
+fn _hosted_publication_binding(approval: PackageSnapshotPublicationApprovalV1,
+        binding: PackageRegistryBinding) -> Result<(), text>:
+    val scope = approval.signing_scope
+    if not binding.metadata.tls or binding.registry != scope.registry or
+            binding.snapshot_signature_route != PackageSnapshotSignatureRoute.ContentAddressed or
+            not _signing_bytes_equal(binding.snapshot_key, scope.snapshot_public_key) or
+            not _signing_bytes_equal(binding.release_shard_key, scope.release_shard_public_key):
+        return Err("hosted_publication_binding_mismatch")
+    _hosted_publication_base(binding.metadata)
+
+# The protected local writer uses the same preflight while encoding the
+# independent operator approval, before writing immutable objects. Validate
+# all route shapes here rather than discovering an unusable serving base only
+# after writing to disk. No network I/O occurs in this check.
+fn _hosted_publication_base(target: BoundedHttpTargetV1) -> Result<(), text>:
+    if target.path.contains("//"):
+        return Err("hosted_publication_route_invalid")
+    registry_snapshot_target(target, false)?
+    # A detached signature has the longest canonical suffix. Validate the
+    # entire content-addressed path using an inert schema-only digest.
+    registry_metadata_object_target(target,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)?
+    Ok(())
+
+fn _hosted_publication_start(timeout_ms: i64) -> Result<i64, text>:
+    if timeout_ms < 1 or timeout_ms > 600000:
+        return Err("hosted_publication_timeout_invalid")
+    val start_ns = time_sample_monotonic_nanos_or_failure()
+    if start_ns < 0:
+        return Err("hosted_publication_clock_failed")
+    Ok(start_ns)
+
+fn _hosted_publication_request_ms(start_ns: i64, timeout_ms: i64) -> Result<i64, text>:
+    val elapsed_ms = _hosted_publication_elapsed_ms(start_ns)?
+    if elapsed_ms >= timeout_ms:
+        return Err("hosted_publication_deadline_exceeded")
+    val remaining = timeout_ms - elapsed_ms
+    Ok(if remaining < 60000: remaining else: 60000)
+
+fn _hosted_publication_elapsed_ms(start_ns: i64) -> Result<i64, text>:
+    val now = time_sample_monotonic_nanos_or_failure()
+    if now < start_ns:
+        return Err("hosted_publication_clock_failed")
+    Ok((now - start_ns) / 1000000)
+
+fn _hosted_publication_object_target(base: BoundedHttpTargetV1,
+        required: PackageRegistryObjectPresenceV1) -> Result<BoundedHttpTargetV1, text>:
+    val signature = required.media == PackageRegistryPublicationMediaV1.DetachedEd25519
+    val suffix = if signature: ".ed25519" else: ".sdn"
+    val prefix = "objects/sha256/"
+    val path = required.relative_path
+    if not path.starts_with(prefix) or not path.ends_with(suffix) or
+            path.byte_len() != prefix.byte_len() + 64 + suffix.byte_len():
+        return Err("hosted_publication_object_path_invalid")
+    val path_digest = path.substring(prefix.byte_len(), prefix.byte_len() + 64)
+    # A detached signature's path names the document digest, while its own
+    # digest binds the 64 signature bytes served from that path.
+    if not sha256_lower_hex_valid(required.sha256) or (not signature and path_digest != required.sha256):
+        return Err("hosted_publication_object_digest_invalid")
+    if (signature and required.length != 64) or required.length < 1 or required.length > 1048576:
+        return Err("hosted_publication_object_length_invalid")
+    registry_metadata_object_target(base, path_digest, signature)
+
+fn _verify_hosted_publication_object(required: PackageRegistryObjectPresenceV1, bytes: [u8]) -> Result<(), text>:
+    if bytes.len() != required.length:
+        return Err("hosted_publication_object_length_mismatch: " + required.relative_path)
+    if package_bytes_sha256(bytes)? != required.sha256:
+        return Err("hosted_publication_object_digest_mismatch: " + required.relative_path)
+    Ok(())

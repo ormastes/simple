@@ -1,0 +1,39 @@
+use std.spec
+use std.spec.step
+use std.common.linker.link_receipt_v1.{LinkAccountingClassV1}
+use std.common.perf.execution_metrics.{ResourceUsage, MetricDurationMs, MetricByteCount, MetricProcessCount, MetricSignalNumber, MetricExitCode, ResourceEvidenceQuality, TerminationCause}
+use compiler.backend.linker.link_accounting.{link_accounting_observation_v1}
+
+fn item4_resource_evidence_usage(peak: i64, quality: ResourceEvidenceQuality) -> ResourceUsage:
+    ResourceUsage(
+        wall_ms: MetricDurationMs(value: 1), user_cpu_ms: MetricDurationMs(value: 1), system_cpu_ms: MetricDurationMs(value: 0),
+        peak_tree_charge_bytes: MetricByteCount(value: peak), peak_direct_child_rss_bytes: MetricByteCount(value: 0),
+        heap_live_end_bytes: MetricByteCount(value: 0), heap_peak_bytes: MetricByteCount(value: 0),
+        io_read_bytes: MetricByteCount(value: 0), io_write_bytes: MetricByteCount(value: 0), pids_peak: MetricProcessCount(value: 1),
+        evidence_quality: quality, termination: TerminationCause.Exited,
+        signal: MetricSignalNumber(value: 0), exit_code: MetricExitCode(value: 0),
+    )
+
+describe "linker accounting evidence":
+    it "ITEM4-REQ-009 never certifies enforcement from measurements and a caller supplied limit":
+        step("Classify every available observation quality below at and above a claimed limit")
+        for quality in [ResourceEvidenceQuality.ExactTree, ResourceEvidenceQuality.ExactDirectChild, ResourceEvidenceQuality.SampledTree, ResourceEvidenceQuality.ProcessOnly]:
+            for peak in [0i64, 5999999999i64, 6000000000i64, 6000000001i64]:
+                for limit in [0u64, 6000000000u64]:
+                    val observed = link_accounting_observation_v1(item4_resource_evidence_usage(peak, quality), limit)
+                    expect(observed.accounting_class).to_equal(LinkAccountingClassV1.MeasuredOnly)
+                    expect(observed.measured_peak_bytes).to_equal(peak as u64)
+                    expect(observed.admitted_limit_bytes).to_equal(limit)
+                    expect(observed.certified_under_limit).to_equal(false)
+
+    it "ITEM4-REQ-009 rejects invalid and unavailable measurements regardless of claimed limit":
+        step("Reject negative peaks for every quality and all unavailable observations")
+        for quality in [ResourceEvidenceQuality.ExactTree, ResourceEvidenceQuality.ExactDirectChild, ResourceEvidenceQuality.SampledTree, ResourceEvidenceQuality.ProcessOnly, ResourceEvidenceQuality.Unavailable]:
+            for peak in [-1i64, 0i64, 42i64]:
+                if peak >= 0 and quality != ResourceEvidenceQuality.Unavailable: continue
+                for limit in [0u64, 6000000000u64]:
+                    val observed = link_accounting_observation_v1(item4_resource_evidence_usage(peak, quality), limit)
+                    expect(observed.accounting_class).to_equal(LinkAccountingClassV1.NotCertified)
+                    expect(observed.measured_peak_bytes).to_equal(0u64)
+                    expect(observed.admitted_limit_bytes).to_equal(limit)
+                    expect(observed.certified_under_limit).to_equal(false)

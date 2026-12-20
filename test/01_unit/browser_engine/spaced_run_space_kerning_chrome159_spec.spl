@@ -1,0 +1,51 @@
+"""
+## Purpose and audience
+Purpose: Pin space kerning inside `letter-spacing` and `word-spacing` runs
+against Chrome 159 (15px Arial, `position:absolute; left:10px; background:#ddd`,
+1x and 4x). Chrome shapes the run and its collapsible edge space so `(space, A)`
+kerns by -0.827 px (-3.3 dev px at 4x) even when `letter-spacing` or
+`word-spacing` is active, whereas `(space, V)` has 0 kern.
+Audience: web renderer inline text measurement and layout maintainers.
+"""
+
+"""
+Traceability: REQ-WEB-SPACED-RUN-SPACE-KERN-001 — collapsible edge spaces in spaced runs keep their glyph-pair kerning at 1x and 4x.
+"""
+# @tag: unit, browser_engine, text, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_KERN: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:15px Arial}} .a{{position:absolute;left:10px;background:#ddd}}</style></head><body><div class=a style=\"top:0;letter-spacing:1.3px\">foo <span>A</span></div><div class=a style=\"top:30px;letter-spacing:1.3px\">foo <span>V</span></div><div class=a style=\"top:120px;letter-spacing:1.3px\">Under gypsy <span>At</span></div><div class=a style=\"top:150px;word-spacing:2px\">foo <span>A</span></div><div class=a style=\"top:210px;word-spacing:2px\">Under gypsy <span>At</span></div></body></html>"
+
+fn _box_span(px: [u32], w: i32, y: i32) -> text:
+    var min_x = w
+    var max_x = -1
+    var x = 0
+    while x < w:
+        val p = px[y * w + x]
+        val r = (p >> 16u32) & 0xFFu32
+        val g = (p >> 8u32) & 0xFFu32
+        val b = p & 0xFFu32
+        if r < 250u32 or g < 250u32 or b < 250u32:
+            if x < min_x: min_x = x
+            max_x = x
+        x = x + 1
+    "{min_x}..{max_x}"
+
+fn _spans(px: [u32], w: i32, ys: [i32]) -> text:
+    var s = ""
+    for y in ys:
+        s = s + "{y}:{_box_span(px, w, y)} "
+    s
+
+describe "Spaced runs keep space-glyph kerning across elements (Chrome 159)":
+    it "AC-1: 1x, letter- and word-spaced shrink-to-fit boxes match Chrome 159":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_KERN, 400, 250, 1, "cpu_simd")
+        expect(_spans(px, 400, [8, 38, 128, 158, 218])).to_equal("8:10..50 38:10..51 128:10..129 158:10..45 218:10..115 ")
+
+    it "AC-2: 4x, the same boxes match Chrome 159":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_KERN, 400, 250, 4, "cpu_simd")
+        expect(_spans(px, 1600, [32, 152, 512, 632, 872])).to_equal("32:40..202 152:40..205 512:40..519 632:40..184 872:40..462 ")

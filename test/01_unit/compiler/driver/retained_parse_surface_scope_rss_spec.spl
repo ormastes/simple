@@ -1,0 +1,121 @@
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+fn selected_bool_ref(v: bool) -> text:
+    if v: "true" else: "false"
+
+fn selected_small_i64_ref(v: i64) -> text:
+    match v:
+        case -1: "-1"
+        case 0: "0"
+        case 1: "1"
+        case 2: "2"
+        case 3: "3"
+        case 4: "4"
+        case 5: "5"
+        case 6: "6"
+        case 7: "7"
+        case _: "{v}"
+
+fn tail_after_first(s: text, marker: text) -> text:
+    val parts = s.split(marker)
+    if parts.len() < 2:
+        return ""
+    var rest = parts[1]
+    var i = 2
+    while i < parts.len():
+        rest = rest + marker + parts[i]
+        i = i + 1
+    rest
+
+fn section_between(s: text, start_marker: text, end_marker: text) -> text:
+    val after = tail_after_first(s, start_marker)
+    if after == "":
+        return ""
+    val end_parts = after.split(end_marker)
+    if end_parts.len() < 2:
+        return ""
+    end_parts[0]
+
+describe "Track 2 retained parse, surface freeze, and HIR shard RSS safeguards":
+    it "enables per-file transient parse scope across all compile modes with safe scratch cleanup fallback":
+        val src = file_read("src/compiler/80.driver/driver_source_parse_selected.spl")
+        val exact_body = section_between(
+            src,
+            "pub me parse_exact_frontend_selected_v1(",
+            "me parse_full_frontend_unscoped_selected_v1(")
+        expect(exact_body.contains("if not aot and transient_array_scope_state_v1() != 0:")).to_equal(true)
+        expect(exact_body.contains("driver_parse_transient_scope_begin_v1()")).to_equal(true)
+        expect(exact_body.contains("driver_end_transient_parse_scope()")).to_equal(true)
+        expect(exact_body.contains("if not aot:\n            return self.parse_full_frontend_unscoped_selected_v1(")).to_equal(false)
+
+        val unscoped_tail = section_between(
+            src,
+            "me parse_full_frontend_unscoped_selected_v1(",
+            "me parse_full_frontend_in_borrowed_scope_selected_v1(")
+        expect(unscoped_tail.contains("if transient_array_scope_state_v1() == 0:")).to_equal(true)
+        expect(unscoped_tail.contains("lexer_release_parse_source_globals()")).to_equal(true)
+        expect(unscoped_tail.contains("core_token_text_intern_reset()")).to_equal(true)
+        expect(unscoped_tail.contains("ast_reset()")).to_equal(true)
+
+    it "releases lex_all profile buffers in lexer_release_parse_source_globals":
+        val src = file_read("src/compiler/10.frontend/core/lexer.spl")
+        val body = section_between(
+            src,
+            "pub fn lexer_release_parse_source_globals():",
+            "fn lex_cur_kind_get_slot() -> i64:")
+        expect(body.contains("lex_all_kinds = []")).to_equal(true)
+        expect(body.contains("lex_all_texts = []")).to_equal(true)
+        expect(body.contains("lex_all_lines = []")).to_equal(true)
+        expect(body.contains("lex_all_cols = []")).to_equal(true)
+
+    it "wraps retained entry-closure surface_freeze in a transient scope with full promotion":
+        val src = file_read("src/compiler/80.driver/driver_source_parse_retained.spl")
+        val body = section_between(
+            src,
+            "log_build_progress(\"surface_freeze\", \"surfaces\", 0, -1,",
+            "self.ctx.modules = entry_modules")
+        expect(body.contains("val freeze_scoped = if transient_array_scope_state_v1() == 0:")).to_equal(true)
+        expect(body.contains("val entry_surfaces_error = entry_surface_builder.finish_into(entry_surfaces)")).to_equal(true)
+        expect(body.contains("driver_parse_transient_scope_pause_v1()")).to_equal(true)
+        expect(body.contains("module_surfaces_promote_reason(entry_surfaces)")).to_equal(true)
+        expect(body.contains("driver_parse_transient_scope_end_v1()")).to_equal(true)
+        expect(src.contains("self.ctx.sources = unique_entry_sources")).to_equal(true)
+        expect(src.contains("self.ctx.module_surfaces = Some(entry_surfaces)")).to_equal(true)
+
+    it "skips phase_hir_modules retention in hir_shard_mode while preserving shard validation ordering":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        val retained = tail_after_first(src, "me lower_and_check_impl()")
+        val after_store = tail_after_first(retained, "hir_cache_store(hir_cache_key_value,")
+        val receipts = section_between(
+            after_store,
+            "not hir_shard_finish(",
+            "\n                    if not hir_shard_mode:\n")
+        expect(receipts.contains("if not hir_shard_mode:\n                phase_hir_modules[name] = hir_module")).to_equal(true)
+        expect(receipts.contains("var validation_surface_index:")).to_equal(true)
+        expect(receipts.contains("validation_module_keys = validation_module_keys.push(")).to_equal(true)
+        expect(receipts.contains("validation_module_values = validation_module_values.push(")).to_equal(true)
+        expect(receipts.contains("value_struct_layout_declarations_v1(")).to_equal(true)
+
+    it "reuses candidate scratch, frees temporary arrays, and avoids scalar string churn in selected_exports_v1":
+        val src = file_read("src/compiler/20.hir/hir_lowering/module_surface_selected_exports_v1.spl")
+        expect(src.contains("extern fn rt_array_free<T>(array: [T])")).to_equal(true)
+        expect(src.contains("fn selected_candidates_reset_v1(candidates: SelectedExportCandidatesV1):")).to_equal(true)
+        expect(src.contains("candidates.kinds.clear()")).to_equal(true)
+        expect(src.contains("fn selected_candidates_into_v1(")).to_equal(true)
+        expect(src.contains("val candidates = SelectedExportCandidatesV1()")).to_equal(true)
+        expect(src.contains("if owns_result:\n            rt_array_free(result)")).to_equal(true)
+        expect(src.contains("if keys.names.len() > 1:\n        rt_array_free(keys.names)")).to_equal(true)
+        expect(src.contains("rt_array_free(glob_next_row)")).to_equal(true)
+        expect(src.contains("if snapshot_rows.len() > 1:\n        rt_array_free(sorted_snapshot_rows)")).to_equal(true)
+        expect(src.contains("rt_array_free(surface_complete)")).to_equal(true)
+        expect(src.contains("selected_bool_text_v1(")).to_equal(true)
+        expect(src.contains("selected_small_i64_text_v1(")).to_equal(true)
+
+    it "matches exact decimal and boolean formatting bytes for scalar field projections":
+        expect(selected_bool_ref(true)).to_equal("{true}")
+        expect(selected_bool_ref(false)).to_equal("{false}")
+        var n = -1
+        while n <= 12:
+            expect(selected_small_i64_ref(n)).to_equal("{n}")
+            n = n + 1

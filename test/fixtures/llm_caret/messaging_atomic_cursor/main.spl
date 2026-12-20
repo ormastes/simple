@@ -1,0 +1,55 @@
+# Direct native diagnostic for the owning store transaction, not hosted chat.
+use app.llm_caret.messaging.adapter.store.pure_sql_store.*
+use app.llm_caret.messaging.domain.model.*
+use app.llm_caret.messaging.domain.receipt.{ReceiptState, ReceiptEvidence}
+
+fn sample_room() -> Room:
+    Room(room_id: messaging_id("room", "atomic-cursor"), workspace_id: messaging_id("workspace", "w1"),
+        kind: RoomKind.Channel, name: "atomic-cursor", topic: "fixture", visibility: "private",
+        mode: "mention", update_policy: "milestones", context_policy: "previous:2",
+        created_by: messaging_id("identity", "owner"), created_at: 10)
+
+fn sample_message(id: text, body: text) -> RoomMessage:
+    RoomMessage(message_id: messaging_id("message", id), workspace_id: messaging_id("workspace", "w1"),
+        room_id: messaging_id("room", "atomic-cursor"), room_seq: 0, thread_root_id: "", reply_to_id: "",
+        sender_identity_id: messaging_id("identity", "sender"), sender_agent_id: "",
+        origin: MessageOrigin.Human, body: body, mentions: [], command: "", audience: [],
+        external_ref: "", correlation_id: "", causation_id: "", hop_count: 0, created_at: 20, edited_at: 0)
+
+fn main() -> i64:
+    val opened = PureSqlMessagingStore.open_memory()
+    if opened.is_err(): return 10
+    var store = opened.unwrap()
+    if not store.create_room(sample_room()).ok: return 11
+    for index in 1..4:
+        val id = "cursor-" + index.to_text()
+        val appended = store.append_message(sample_message(id, id), "request-" + id)
+        if not appended.ok or appended.room_seq != index: return 12
+    if not store.advance_cursor("atomic-cursor", "reader", 1, 40).ok: return 13
+    if not store.advance_cursor("atomic-cursor", "reader", 2, 41).ok: return 14
+    val old = store.receipts("cursor-1")
+    if old.is_err(): return 15
+    var read_count = 0
+    for receipt in old.unwrap():
+        if receipt.identity_id == "reader":
+            if receipt.occurred_at != 40: return 16
+            if receipt.state != ReceiptState.Read or receipt.evidence != ReceiptEvidence.LocalCursor: return 17
+            read_count = read_count + 1
+    if read_count != 1: return 18
+    if store.exec("DROP TABLE message_receipts").is_err(): return 19
+    val failed = store.advance_cursor("atomic-cursor", "reader", 3, 42)
+    if failed.ok or failed.error != "read_receipt_write_failed": return 20
+    if store.cursor("atomic-cursor", "reader").unwrap() != 2: return 21
+    if not store.initialize(): return 22
+    if not store.advance_cursor("atomic-cursor", "reader", 3, 43).ok: return 23
+    if store.cursor("atomic-cursor", "reader").unwrap() != 3: return 24
+    val receipts = store.receipts("cursor-3").unwrap()
+    if receipts.len() != 1: return 25
+    if receipts[0].identity_id != "reader" or receipts[0].occurred_at != 43: return 26
+    if receipts[0].state != ReceiptState.Read or receipts[0].evidence != ReceiptEvidence.LocalCursor: return 27
+    if not store.advance_cursor("atomic-cursor", "reader", 3, 44).ok: return 28
+    if store.receipts("cursor-3").unwrap()[0].occurred_at != 43: return 29
+    if store.receipts("cursor-1").unwrap().len() != 0: return 30
+    if not store.close(): return 31
+    print "PASS cursor and receipts transaction: prior evidence unchanged, rollback, retry, no-op and no backfill"
+    0

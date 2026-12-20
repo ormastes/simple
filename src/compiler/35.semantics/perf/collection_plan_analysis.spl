@@ -1,0 +1,287 @@
+# Compilation-owned collection analysis. Facts and logical regions are evidence,
+# not permission to replace HIR/MIR or to claim callback/alias proofs.
+use compiler.semantics.perf_facts.u32_range_field_identity.{U32DeclarationIndex}
+use compiler.hir.hir_types.{SymbolTable, HirModule, SymbolId, MethodResolution, CollectionBuiltinOperation}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirStruct, HirBlock, HirFunction}
+use compiler.hir.generated.hir_children.{
+    HirChildFrame, HirChildFrameSink, hir_expand_child_frames_reverse}
+use compiler.semantics.perf_facts.types.{
+    CollectionOperationRegistry, HirPerfFacts, TypedCollectionFinding}
+use compiler.semantics.perf_facts.collector.{
+    collect_hir_perf_facts_observed, typed_coll002_linear_lookup_findings,
+    HirPerfFrameObserver, HirPerfRegionTags,
+    hir_perf_resolved_method_symbol}
+use compiler.semantics.perf.collection_plan.{CollectionPlan, CollectionPlanKind, admit_collection_u32_range_indexed, admit_collection_bracket_chain}
+use compiler.semantics.perf.collection_plan_extractor.{extract_unary_collection_plan}
+use compiler.semantics.perf.collection_u32_column.{collection_declared_u32_range_indexed}
+use std.common.processing.declared_u32_column.{ProcessingDeclaredU32Range}
+use compiler.semantics.perf.collection_plan_field_uses.{CollectionFieldUse, collection_module_source_reads}
+use compiler.semantics.perf.collection_plan_loop.{extract_canonical_collection_loop}
+
+struct CollectionRegionAnalysisV1:
+    plans: [CollectionPlan]
+    blockers: [text]
+
+struct CollectionModuleAnalysisV1:
+    facts: HirPerfFacts
+    findings: [TypedCollectionFinding]
+    plans: [CollectionPlan]
+    blockers: [text]
+    declaration_body_digest: text = ""
+    # Indexes refer to plans in this analysis snapshot.
+    declared_u32_ranges: Dict<i64, ProcessingDeclaredU32Range> = {}
+    source_field_reads: Dict<i64, CollectionFieldUse> = {}
+    # HIR work-stack pops spent by the whole analysis (AC07 traversal bound).
+    hir_frames_visited: i64 = 0
+    # U32DeclarationIndex constructions (owners of the per-struct summary cache)
+    # spent by the analysis: one per module, reused by descriptor scoping.
+    declaration_index_builds: i64 = 0
+
+# Construction site of the declaration index for `analyze_collection_module_v1`
+# and `collection_scope_u32_ranges` (the standalone region collector below still
+# builds its own raw index); `builds` is what `declaration_index_builds` reports.
+class CollectionDeclarationIndexOwnerV1:
+    index: U32DeclarationIndex
+    builds: i64
+
+fn collection_build_declaration_index_v1(structs: Dict<SymbolId, HirStruct>) -> CollectionDeclarationIndexOwnerV1:
+    CollectionDeclarationIndexOwnerV1(index: U32DeclarationIndex.new(structs), builds: 1)
+
+class CollectionRegionCollectorV1:
+    work: [HirChildFrame]
+    plans: [CollectionPlan]
+    blockers: [text]
+    frames_visited: i64 = 0
+
+impl HirChildFrameSink for CollectionRegionCollectorV1:
+    me push_hir_child_frame(frame: HirChildFrame):
+        self.work.push(frame)
+
+impl CollectionRegionCollectorV1:
+    static fn new() -> CollectionRegionCollectorV1:
+        CollectionRegionCollectorV1(work: [], plans: [], blockers: [], frames_visited: 0)
+
+    me scan(function_symbol_id: i64, registry: CollectionOperationRegistry,
+            index: U32DeclarationIndex, symbols: SymbolTable? = None):
+        val structs = index.declarations
+        if not registry.is_structurally_valid():
+            self.blockers.push("collection operation registry is invalid")
+            self.work = []
+            return
+        if function_symbol_id < 0:
+            self.blockers.push("collection analysis has no valid function symbol")
+            self.work = []
+            return
+        if registry.summaries.len() == 0 and structs.len() == 0:
+            self.work = []
+            return
+        while self.work.len() > 0:
+            # This collector exclusively owns the stack, and the nonempty
+            # guard precedes pop without an intervening mutation. Project the
+            # present payload before matching or expanding its enum owner.
+            val frame: HirChildFrame = self.work.pop().unwrap()
+            self.frames_visited = self.frames_visited + 1
+            var expand = true
+            match frame:
+                case HirChildFrame.Block(block):
+                    if val plan = self.admit_loop_region(block, function_symbol_id, registry):
+                        # Preserve visits to original operands, not the append shell.
+                        val origin = plan.nodes[1].loop_origin.unwrap()
+                        self.work.push(HirChildFrame.Expr(origin.mapped_expr))
+                        self.work.push(HirChildFrame.Expr(plan.nodes[0].source_expr.unwrap()))
+                        expand = false
+                case HirChildFrame.Expr(expr):
+                    if val plan = self.admit_call_region(expr, function_symbol_id, registry, index, symbols):
+                        # Visit the source and each argument exactly once.
+                        # Expanding the original receiver chain would also
+                        # publish every suffix as a duplicate region.
+                        var pending: [HirChildFrame] = []
+                        for node in plan.nodes:
+                            if val source = node.source_expr:
+                                pending.push(HirChildFrame.Expr(source))
+                            for arg in node.call_arguments:
+                                pending.push(HirChildFrame.Expr(arg.value))
+                        var i = pending.len() - 1
+                        while i >= 0:
+                            self.work.push(pending[i])
+                            i = i - 1
+                        expand = false
+                case _:
+                    pass
+            if expand:
+                hir_expand_child_frames_reverse(frame, self)
+
+    me admit_loop_region(block: HirBlock, function_symbol_id: i64,
+            registry: CollectionOperationRegistry) -> CollectionPlan?:
+        match extract_canonical_collection_loop(block, function_symbol_id, registry):
+            case Ok(plan):
+                self.plans.push(plan)
+                Some(plan)
+            case Err(_): None
+
+    me admit_call_region(expr: HirExpr, function_symbol_id: i64, registry: CollectionOperationRegistry,
+            index: U32DeclarationIndex, symbols: SymbolTable?) -> CollectionPlan?:
+        """Publish the maximal admitted region rooted at `expr`, if any.
+
+        An admitted plan of k nodes spans the k-1 calls of `expr`'s receiver
+        spine: node 0 is the spine root and every call node keeps all of its
+        call's arguments (unary, bracket and u32-recipe admissions alike)."""
+        val structs = index.declarations
+        match expr.kind:
+            case HirExprKind.MethodCall(_, _, _, resolution):
+                val symbol = hir_perf_resolved_method_symbol(resolution)
+                val builtin_bracket = match resolution:
+                    case MethodResolution.BuiltinCollection(_): structs.len() > 0
+                    case _: false
+                if not (builtin_bracket or (symbol.? and registry.contains(symbol.unwrap()))):
+                    return None
+                val admitted: Result<CollectionPlan, text> = if builtin_bracket:
+                    val owner = SymbolId(id: function_symbol_id)
+                    val chain = admit_collection_bracket_chain(expr, owner, registry.metadata_version, structs, symbols)
+                    match chain:
+                        case Ok(logical):
+                            # Preserve the existing independently projectable recipe for each
+                            # exact filter. The complete logical chain has one separate region.
+                            var original = expr
+                            var i = logical.nodes.len() - 1
+                            var leaf: CollectionPlan? = None
+                            while i > 0:
+                                match original.kind:
+                                    case HirExprKind.MethodCall(source, _, _, _):
+                                        if logical.nodes[i].kind == CollectionPlanKind.Filter:
+                                            match admit_collection_u32_range_indexed(original, owner, registry.metadata_version, index):
+                                                case Ok(recipe):
+                                                    if logical.nodes.len() == 2: leaf = Some(recipe)
+                                                    else: self.plans.push(recipe)
+                                                case Err(_): ()
+                                        original = source
+                                    case _: break
+                                i = i - 1
+                            if leaf.?: Ok(leaf.unwrap())
+                            else: Ok(logical)
+                        case Err(_): admit_collection_u32_range_indexed(expr, owner, registry.metadata_version, index)
+                else:
+                    extract_unary_collection_plan(expr, function_symbol_id, registry)
+                match admitted:
+                    case Ok(plan):
+                        self.plans.push(plan)
+                        Some(plan)
+                    case Err(reason):
+                        if not builtin_bracket:
+                            self.blockers.push(
+                                "function={function_symbol_id} line={expr.span.line} column={expr.span.col}: {reason}")
+                        None
+            case _: None
+
+    fn snapshot() -> CollectionRegionAnalysisV1:
+        CollectionRegionAnalysisV1(plans: self.plans, blockers: self.blockers)
+
+fn collect_collection_expr_plans_v1(
+    expr: HirExpr, function_symbol_id: i64, registry: CollectionOperationRegistry,
+    structs: Dict<SymbolId, HirStruct> = {}
+) -> CollectionRegionAnalysisV1:
+    """Discover maximal admitted chains without changing the input expression."""
+    var collector = CollectionRegionCollectorV1.new()
+    collector.push_hir_child_frame(HirChildFrame.Expr(expr))
+    collector.scan(function_symbol_id, registry, U32DeclarationIndex.new(structs))
+    collector.snapshot()
+
+# Region discovery riding the facts walk. Frame tags: 0 = region-live,
+# -1 = no region can start in this subtree (gated function, or inside an
+# admitted canonical loop whose only region-visible operands are leaves),
+# n > 0 = receiver-spine call n levels above the root of an admitted chain
+# (its arguments are live, its receiver is n-1). This reproduces the
+# standalone CollectionRegionCollectorV1.scan pruning without a second walk.
+class CollectionRegionObserverV1:
+    collector: CollectionRegionCollectorV1
+    registry: CollectionOperationRegistry
+    index: U32DeclarationIndex
+    symbols: SymbolTable
+
+impl HirPerfFrameObserver for CollectionRegionObserverV1:
+    me begin_hir_perf_function(function: HirFunction) -> i64:
+        if not self.registry.is_structurally_valid():
+            return -1
+        if function.symbol.id < 0:
+            self.collector.blockers.push("collection analysis has no valid function symbol")
+            return -1
+        if self.registry.summaries.len() == 0 and self.index.declarations.len() == 0:
+            return -1
+        0
+
+    me observe_hir_perf_frame(function: HirFunction, frame: HirChildFrame, tag: i64) -> HirPerfRegionTags:
+        if tag < 0:
+            return HirPerfRegionTags(children: -1, receiver: -1)
+        if tag > 0:
+            return HirPerfRegionTags(children: 0, receiver: tag - 1)
+        match frame:
+            case HirChildFrame.Block(block):
+                if self.collector.admit_loop_region(block, function.symbol.id, self.registry).is_some():
+                    return HirPerfRegionTags(children: -1, receiver: -1)
+            case HirChildFrame.Expr(expr):
+                if val plan = self.collector.admit_call_region(
+                        expr, function.symbol.id, self.registry, self.index, Some(self.symbols)):
+                    return HirPerfRegionTags(children: 0, receiver: plan.nodes.len() - 2)
+            case _:
+                pass_do_nothing
+        HirPerfRegionTags(children: 0, receiver: 0)
+
+fn analyze_collection_module_v1(
+    module: HirModule, registry: CollectionOperationRegistry, body_digest: text = ""
+) -> CollectionModuleAnalysisV1:
+    """Share the admitted registry between typed diagnostics and plan extraction."""
+    # One bounded HIR traversal: region discovery observes the loop-domain
+    # facts walk. It loads no metadata and performs no filesystem I/O.
+    var collector = CollectionRegionCollectorV1.new()
+    if not registry.is_structurally_valid():
+        collector.blockers.push("collection operation registry is invalid")
+    val owner = collection_build_declaration_index_v1(module.structs)
+    var observer = CollectionRegionObserverV1(collector: collector, registry: registry,
+        index: owner.index, symbols: module.symbols)
+    val facts = collect_hir_perf_facts_observed(module, registry, observer)
+    val findings = typed_coll002_linear_lookup_findings(facts)
+    val analysis = CollectionModuleAnalysisV1(facts: facts, findings: findings,
+        plans: observer.collector.plans, blockers: observer.collector.blockers,
+        source_field_reads: collection_module_source_reads(observer.collector.plans, module.structs),
+        hir_frames_visited: facts.frames_visited + observer.collector.frames_visited,
+        declaration_index_builds: owner.builds)
+    if body_digest == "": return analysis
+    collection_scope_u32_ranges_with(module, analysis, body_digest, observer.index)
+
+# @allow(primitive_api) Reports whether lowering must process declared U32 range descriptors.
+pub fn collection_has_declared_u32_ranges(analysis: CollectionModuleAnalysisV1) -> bool:
+    for plan in analysis.plans:
+        if plan.nodes.len() == 2 and plan.nodes[1].u32_range.?: return true
+    false
+
+pub fn collection_scope_u32_ranges(module: HirModule, analysis: CollectionModuleAnalysisV1,
+        body_digest: text) -> CollectionModuleAnalysisV1:
+    # Standalone caller: no index to reuse, so it pays for one more.
+    val owner = collection_build_declaration_index_v1(module.structs)
+    val scoped = collection_scope_u32_ranges_with(module, analysis, body_digest, owner.index)
+    CollectionModuleAnalysisV1(facts: scoped.facts, findings: scoped.findings,
+        plans: scoped.plans, blockers: scoped.blockers,
+        declaration_body_digest: scoped.declaration_body_digest,
+        declared_u32_ranges: scoped.declared_u32_ranges,
+        source_field_reads: scoped.source_field_reads,
+        hir_frames_visited: scoped.hir_frames_visited,
+        declaration_index_builds: analysis.declaration_index_builds + owner.builds)
+
+fn collection_scope_u32_ranges_with(module: HirModule, analysis: CollectionModuleAnalysisV1,
+        body_digest: text, declarations: U32DeclarationIndex) -> CollectionModuleAnalysisV1:
+    var descriptors: Dict<i64, ProcessingDeclaredU32Range> = {}
+    var blockers = analysis.blockers
+    for index in 0..analysis.plans.len():
+        val plan = analysis.plans[index]
+        if plan.nodes.len() == 2 and plan.nodes[1].u32_range.?:
+            match collection_declared_u32_range_indexed(plan, module.path, body_digest, declarations):
+                case Ok(descriptor): descriptors[index] = descriptor
+                case Err(reason): blockers.push(reason)
+    CollectionModuleAnalysisV1(facts: analysis.facts, findings: analysis.findings,
+        plans: analysis.plans, blockers: blockers, declaration_body_digest: body_digest,
+        declared_u32_ranges: descriptors, source_field_reads: analysis.source_field_reads,
+        hir_frames_visited: analysis.hir_frames_visited,
+        declaration_index_builds: analysis.declaration_index_builds)
+
+export CollectionRegionAnalysisV1, CollectionModuleAnalysisV1, CollectionRegionCollectorV1
+export collect_collection_expr_plans_v1, analyze_collection_module_v1

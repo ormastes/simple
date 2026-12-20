@@ -1,0 +1,69 @@
+#!/bin/sh
+# Run one fixture against the configured C objects and the selected Rust observer.
+set -eu
+work=$1
+cc=$2
+nm=$3
+target=$4
+flags=$5
+
+die() { printf 'piped observer: %s\n' "$1" >&2; exit 2; }
+case "$target" in
+    x86_64-unknown-linux-gnu)
+        suffix=
+        libs='-ldl -lpthread -lm'
+        ;;
+    x86_64-pc-windows-gnu)
+        suffix=.exe
+        libs='-lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp'
+        ;;
+    *) die "unsupported fixture target $target" ;;
+esac
+
+c_owner="$work/obj/runtime_process.o"
+rust_owner="$work/runtime_process_rust.o"
+archive="$work/piped-rust/libsimple_piped_observer.a"
+fixture=src/runtime/test/rt_piped_observer_selfcheck.c
+
+# Compile the fixed fixture once. The configured objects stay shared, except
+# for the one owner whose production selector disables the C observer exports.
+"$cc" -std=gnu11 -Isrc/runtime -c "$fixture" -o "$work/piped-fixture.o"
+AR=${AR:-llvm-ar} sh scripts/check/build-piped-rust-observer-provider.shs \
+    --output "$work/piped-rust" --target "$target"
+"$cc" $flags -DSIMPLE_RUNTIME_RUST_PIPED_OBSERVER_V1=1 src/runtime/runtime_process.c -o "$rust_owner"
+
+"$nm" --defined-only "$c_owner" >"$work/piped-c-symbols"
+"$nm" --defined-only "$rust_owner" >"$work/piped-rust-bridge-symbols"
+"$nm" --defined-only "$archive" >"$work/piped-rust-archive-symbols"
+for symbol in rt_process_stdout_state rt_process_piped_exit_status_value rt_process_wait_readable_v1; do
+    grep -Eq "[[:space:]]T[[:space:]]$symbol$" "$work/piped-c-symbols" ||
+        die "configured C observer does not define $symbol"
+    if grep -Eq "[[:space:]]$symbol$" "$work/piped-rust-bridge-symbols"; then
+        die "Rust-selected C bridge still defines $symbol"
+    fi
+    grep -Eq "[[:space:]]T[[:space:]]$symbol$" "$work/piped-rust-archive-symbols" ||
+        die "Rust observer archive does not define $symbol"
+done
+
+run_fixture() {
+    provider=$1
+    shift
+    executable="$work/piped-observer-$provider$suffix"
+    "$cc" "$work/piped-fixture.o" "$@" -Wl,--gc-sections $libs -o "$executable" ||
+        die "$provider fixture failed to link for $target"
+    if ! "$executable" >"$work/piped-$provider.log" 2>&1; then
+        cat "$work/piped-$provider.log" >&2
+        die "$provider fixture failed for $target"
+    fi
+    tr -d '\r' <"$work/piped-$provider.log" >"$work/piped-$provider.normalized"
+    grep -Fxq 'SELFCHECK PASSED (0 failures)' "$work/piped-$provider.normalized" ||
+        die "$provider fixture did not report its completed selfcheck"
+    printf 'PASS piped observer provider=%s target=%s (0 failures)\n' "$provider" "$target"
+}
+
+run_fixture C "$work"/obj/*.o
+set --
+for object in "$work"/obj/*.o; do
+    if [ "$object" != "$c_owner" ]; then set -- "$@" "$object"; fi
+done
+run_fixture Rust "$@" "$rust_owner" "$archive"

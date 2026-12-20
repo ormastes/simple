@@ -1,0 +1,34 @@
+# tags: unit, contract, draw_ir, engine2d, vulkan, damage, retained
+
+use std.spec
+use std.io_runtime.{file_read}
+use common.ui.render_opt.damage_tiles.DirtyTilePyramid
+use common.ui.render_opt.damage_plan.{build_damage_plan, DamagePlanPolicy, DAMAGE_PLAN_NONE, DAMAGE_PLAN_LOCAL}
+
+describe "DrawIR retained damage presentation route":
+    it "routes exact local plans through Engine2D instead of full present":
+        val source = file_read("src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl")
+        expect(source).to_contain("engine.stage_present_damage(damage_rects)")
+        expect(source).to_contain("eng.stage_present_damage(damage_rects)")
+        expect(source).to_contain("engine.stage_present_damage(prepared.damage_rects)")
+        expect(source).to_contain("if not eng.finalize_compute_frame_no_readback(): eng.present()")
+
+    it "routes Vulkan plans to the native strided damage presenter":
+        val source = file_read("src/lib/gc_async_mut/gpu/engine2d/engine.spl")
+        expect(source).to_contain("me stage_present_damage(rects: [i64]) -> bool:")
+        expect(source).to_contain("me present_retained_schedule(schedule: RetainedFrameSchedule) -> bool:")
+        expect(source).to_contain("if schedule.plan_mode != DAMAGE_PLAN_LOCAL and schedule.plan_mode != DAMAGE_PLAN_FULL:")
+        expect(source).to_contain("if plan.mode == DAMAGE_PLAN_LOCAL:")
+        expect(source).to_contain("vulkan.stage_present_damage(plan.rects)")
+        expect(source).to_contain("vulkan._clear_present_damage()")
+        val vulkan_source = file_read("src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl")
+        expect(vulkan_source).to_contain("vulkan_sffi_present_buffer_regions(")
+        expect(vulkan_source).to_contain("vulkan_sffi_read_buffer_regions_bytes(")
+
+    it "compiles and preserves idle and software present behavior":
+        val tiles = DirtyTilePyramid.create(64, 64, [8], [8])
+        val idle = build_damage_plan(tiles, 0, DamagePlanPolicy.create(8, 100))
+        expect(idle.mode).to_equal(DAMAGE_PLAN_NONE)
+        tiles.mark_rect(0, 0, 1, 1)
+        val local = build_damage_plan(tiles, 0, DamagePlanPolicy.create(8, 100))
+        expect(local.mode).to_equal(DAMAGE_PLAN_LOCAL)

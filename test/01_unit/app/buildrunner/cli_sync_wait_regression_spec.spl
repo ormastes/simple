@@ -1,0 +1,136 @@
+"""Regression specs for BuildRunner synchronous wait and sequential cancel bugs.
+
+Verifies:
+1. Fast sequential dependency waves complete without an unconditional 100 ms
+   sleep stall after dispatch or reap (`cli.spl`).
+2. Multi-attempt cancellation fans out `cancel.request` to every local
+   running attempt before blocking sequentially on the first attempt's exit
+   wait (`builder_cli_cancel_v1`).
+"""
+
+use std.spec.{describe, it, expect}
+use app.buildrunner.cli.{builder_cli_run_locked_v1}
+use app.bootstrap_builder.cli_args.{BuilderCliV1}
+use app.bootstrap_builder.contracts.{BuildTaskV1, BuildHostV1, BuildRunV1, BuildResultV1,
+    BuildInputV1, builder_task_identity_v1}
+use app.bootstrap_builder.codec.{builder_read_task_v1, builder_write_result_v1}
+use app.bootstrap_builder.process_port.{BuilderProcessPortV1}
+use app.io.file_ops.{file_atomic_write, file_exists, file_hash_sha256}
+use app.io.dir_ops.{dir_create_all}
+use app.io.env_ops.{cwd}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.io_runtime.{time_now_monotonic_ms}
+use std.common.build_manager.capacity_request.{BuilderCapacitySettlementV1, builder_capacity_settlement_encode_v1}
+
+var br_sync_mode: text = "fast-ok"
+var br_sync_spawns: i64 = 0
+var br_sync_roots: [text] = []
+var br_sync_cancel_peer_present: bool = false
+var br_sync_last_spawn_ms: i64 = 0
+var br_sync_min_gap_ms: i64 = 999999
+var br_sync_max_gap_ms: i64 = -1
+
+fn br_sync_spawn(program: text, digest: text, args: [text], directory: text) -> Result<i64, text>:
+    br_sync_spawns = br_sync_spawns + 1
+    val req_path = args[2]
+    val attempt_root = args[4]
+    val host_id = args[6]
+    br_sync_roots = br_sync_roots.push(attempt_root)
+    if br_sync_mode == "fast-ok":
+        val task = builder_read_task_v1(req_path)?
+        val identity = builder_task_identity_v1(task)
+        if not dir_create_all(attempt_root + "/work"):
+            return Err("cannot create mock work dir")
+        var outs: [BuildInputV1] = []
+        for out_rel in task.outputs:
+            val out_full = attempt_root + "/work/" + out_rel
+            if not file_atomic_write(out_full, "ok-" + task.id + "\n"):
+                return Err("cannot write mock output")
+            val out_sha = file_hash_sha256(out_full) ?? ""
+            outs = outs.push(BuildInputV1(path: out_rel, digest: out_sha))
+        expect(file_atomic_write(attempt_root + "/compiler.reaped", identity + "\n" + host_id)).to_equal(true)
+        expect(file_atomic_write(attempt_root + "/capacity.settled", builder_capacity_settlement_encode_v1(
+            BuilderCapacitySettlementV1(identity, host_id, "windows-job-settled")))).to_equal(true)
+        val receipt = BuildResultV1(task_id: task.id, attempt: task.attempt,
+            identity_digest: identity, host_id: host_id,
+            status: "OK", exit_code: 0, outputs: outs,
+            cache_hits: 0, cache_misses: 0, cache_stores: 0)
+        expect(builder_write_result_v1(attempt_root + "/result.sdn", receipt)).to_equal(true)
+    br_sync_last_spawn_ms = time_now_monotonic_ms()
+    Ok(200 + br_sync_spawns)
+
+fn br_sync_wait(token: i64, timeout_ms: i64) -> Result<i64, text>:
+    if br_sync_mode == "fast-ok":
+        val gap = time_now_monotonic_ms() - br_sync_last_spawn_ms
+        if gap < br_sync_min_gap_ms:
+            br_sync_min_gap_ms = gap
+        if gap > br_sync_max_gap_ms:
+            br_sync_max_gap_ms = gap
+        return Ok(0)
+    if timeout_ms == 30000 and token == 201 and br_sync_roots.len() >= 2:
+        br_sync_cancel_peer_present = file_exists(br_sync_roots[1] + "/cancel.request")
+    Err("injected observation failure")
+
+fn br_sync_terminate(token: i64) -> Result<bool, text>:
+    Err("injected unknown")
+
+fn br_sync_directory(path: text) -> bool:
+    path != ""
+
+fn br_sync_port() -> BuilderProcessPortV1:
+    BuilderProcessPortV1(br_sync_spawn, br_sync_wait, br_sync_terminate, br_sync_directory)
+
+fn br_sync_fixture(name: text, count: i64, chained: bool, slots: i64) -> (BuildRunV1, BuilderCliV1):
+    val root = cwd().replace("\\", "/") + "/build/tmp/br-sync-wait-" + str(getpid()) + "-" + name
+    val source = root + "/source"
+    val state_root = root + "/state"
+    expect(dir_create_all(source)).to_equal(true)
+    expect(dir_create_all(state_root + "/receipts")).to_equal(true)
+    expect(dir_create_all(root + "/output")).to_equal(true)
+    val image = source + "/producer"
+    expect(file_atomic_write(image, "sync-wait-test-producer\n")).to_equal(true)
+    val digest = file_hash_sha256(image).unwrap()
+    var tasks: [BuildTaskV1] = []
+    var idx = 0
+    while idx < count:
+        val id = "t" + str(idx)
+        val deps: [text] = if chained and idx > 0: ["t" + str(idx - 1)] else: []
+        tasks = tasks.push(BuildTaskV1(id: id, attempt: 1, phase: "module",
+            producer_digest: digest, source_digest: digest, toolchain_digest: digest,
+            dependencies: deps, program: image, args: [], inputs: [], outputs: [id + ".bin"],
+            cache_key: digest, timeout_ms: 1000, memory_limit_bytes: 1048576, links: []))
+        idx = idx + 1
+    val run = BuildRunV1(tasks: tasks, hosts: [BuildHostV1(id: "local", transport: "local",
+        endpoint: "", workspace: root, worker_program: image, worker_digest: digest, slots: slots)],
+        keep_going: true, max_attempts: 1)
+    val config = BuilderCliV1(command: "run", manifest: "", state: state_root,
+        source_root: source, output_root: root + "/output", request: "", attempt_root: "", host: "", error: "")
+    (run, config)
+
+describe "BuildRunner non-blocking dispatch and cancel fan-out":
+    it "advances a 6-task chain without 100 ms per-round sleep stalls":
+        br_sync_mode = "fast-ok"
+        br_sync_spawns = 0
+        br_sync_roots = []
+        br_sync_last_spawn_ms = 0
+        br_sync_min_gap_ms = 999999
+        br_sync_max_gap_ms = -1
+        val (run, config) = br_sync_fixture("chain6", 6, true, 2)
+        val code = builder_cli_run_locked_v1(run, config, br_sync_port(), nil)
+        expect(code).to_equal(0)
+        expect(br_sync_spawns).to_equal(6)
+        # Old code slept unconditionally 100 ms on every active round (>= 100 ms min gap).
+        expect(br_sync_min_gap_ms >= 0).to_be_true()
+        expect(br_sync_min_gap_ms).to_be_less_than(90)
+        expect(br_sync_max_gap_ms).to_be_less_than(160)
+
+    it "writes cancel.request to every active local attempt before waiting on the first":
+        br_sync_mode = "cancel-check"
+        br_sync_spawns = 0
+        br_sync_roots = []
+        br_sync_cancel_peer_present = false
+        val (run, config) = br_sync_fixture("cancel2", 2, false, 2)
+        val code = builder_cli_run_locked_v1(run, config, br_sync_port(), nil)
+        expect(code).to_equal(2)
+        expect(br_sync_spawns).to_equal(2)
+        expect(br_sync_cancel_peer_present).to_equal(true)

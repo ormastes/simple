@@ -1,0 +1,72 @@
+"""
+## Purpose and audience
+Purpose: Integration verification of cross-module `fn_ret` and `param:<i>`
+origin propagation across SIF (`origin_import_graph`) and `hir_origin_table`.
+Audience: compiler engineers maintaining robust-boundary origin facts.
+## Operator workflow
+Run this spec with `bin/simple test test/02_integration/compiler/robust_hir_cross_module_spec.spl`.
+## Compatibility and limitations
+Uses the `origin_sif_chain/nest_*.spl` fixtures on disk for multi-file SIF
+discovery and isolated HIR lowering per module.
+"""
+# @req: REQ-DIAG-POLICY-001
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.semantics.lint.hir_origin_table.{hir_origin_table_for_module_with_imports, hir_origin_table_fn_returns, hir_origin_table_facts, HirOriginTable, ValueSemanticOrigin}
+use compiler.tools.lint.rules.origin_import_graph.{OriginModuleSummary, origin_import_summaries}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/origin_sif_chain"
+
+fn _imported_map(sums: [OriginModuleSummary]) -> Dict<text, text>:
+    var out: Dict<text, text> = {}
+    for m in sums:
+        for f in m.fns:
+            if f.return_origin != "":
+                out[f.fn_name] = f.return_origin
+    out
+
+fn _lower_and_fill(source: text, path: text, imported_ret: Dict<text, text>) -> HirOriginTable:
+    val parsed = parse_full_frontend(source, path, "xmod_integ", Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var lowering = HirLowering.with_filename(path)
+    val hir = lowering.lower_module(parsed)
+    hir_origin_table_for_module_with_imports(hir, source, imported_ret)
+
+fn _root_of(table: HirOriginTable, subject: text) -> text:
+    for r in hir_origin_table_facts(table):
+        if r.subject == subject:
+            return r.root_origin
+    "<missing>"
+
+# @manual_section: robust_hir_cross_module_integ
+describe "Cross-module HIR + SIF origin propagation integration":
+    """SIF summaries feed hir_origin_table_for_module_with_imports end-to-end."""
+
+    it "propagates extern_return across 3 modules with nested returns and casts":
+        # @req: REQ-DIAG-POLICY-001
+        step("Discover SIF summaries for nest_c and feed them into a downstream consumer")
+        val c_path = FIX_DIR + "/nest_c.spl"
+        val sums_c = origin_import_summaries(file_read(c_path), c_path)
+        val imp_c = _imported_map(sums_c)
+        val tc = _lower_and_fill(file_read(c_path), c_path, imp_c)
+        val rets_c = hir_origin_table_fn_returns(tc)
+        expect(rets_c.get("c_from_if") ?? "").to_equal("extern_return")
+        expect(rets_c.get("c_from_match") ?? "").to_equal("extern_return")
+        expect(rets_c.contains_key("c_from_adapter")).to_equal(false)
+
+        val d_src = "use nest_c.{{c_from_if, c_from_match, c_from_adapter, c_pass_cast}}\nfn app() -> i64:\n    val a = c_from_if(1)\n    val b = c_from_match(1)\n    val safe_v = c_from_adapter()\n    val pass_foreign = c_pass_cast(a)\n    val pass_plain = c_pass_cast(42)\n    a\n"
+        var imp_d = rets_c
+        imp_d["c_pass_cast"] = "param:0"
+        val td = _lower_and_fill(d_src, FIX_DIR + "/nest_d.spl", imp_d)
+        expect(_root_of(td, "a")).to_equal("extern_return")
+        expect(_root_of(td, "b")).to_equal("extern_return")
+        expect(_root_of(td, "safe_v")).to_equal("call")
+        expect(_root_of(td, "pass_foreign")).to_equal("extern_return")
+        expect(_root_of(td, "pass_plain")).to_equal("call")

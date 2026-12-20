@@ -1,0 +1,84 @@
+# @jit_spec_entry
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 1%
+# @tag: perf, gui, engine2d, text, memory
+"""SFNT run cache: a cache hit allocates nothing that stays.
+
+Every IDE frame draws about a hundred text runs, and each one goes through
+`engine2d_sfnt_rasterize_run`, which hashes the text and the font path to
+look up its run cache. Hashing walked `text.chars()`, and the seed JIT never
+frees that character array: (path + text characters) x 8 bytes stayed per
+draw, 648 B for an 11-character run with the 70-character Noto Sans Mono
+path, cache hit or not.
+
+Asserts, under the JIT:
+
+- a repeated run is a cache hit: same image key, same pixels;
+- array capacity per cache-hit call stays under 64 B;
+- runs that differ only in one character, including a non-ASCII one, or
+  only in font size, are distinct entries with distinct keys (a cache-correctness check).
+
+Run: `bin/simple test test/05_perf/gui/sfnt_run_cache_hit_memory_spec.spl`
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_resolve_path, engine2d_sfnt_rasterize_run, engine2d_sfnt_last_run_image_key}
+use std.gc_async_mut.gpu.engine2d.color.{rgb}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val HITS: i64 = 400
+val MAX_BYTES_PER_HIT: i64 = 64
+
+fn run_key(s: text, size: f64, path: text) -> i64:
+    val rb = engine2d_sfnt_rasterize_run(10.0, 20.0, s, rgb(200, 200, 200), size, path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    expect(rb.width > 0).to_equal(true)
+    engine2d_sfnt_last_run_image_key()
+
+describe "SFNT run cache hit memory":
+    it "reuses a cached run without leaving an allocation per hit":
+        val path = engine2d_sfnt_resolve_path("")
+        if path == "":
+            # The repo tracks Noto Sans Mono, so an unresolved font is a failure.
+            expect("SFNT font").to_equal("resolved")
+        else:
+            step("First draw rasterizes; the repeat is a hit with the same key and pixels")
+            val first = engine2d_sfnt_rasterize_run(10.0, 20.0, "hello world", rgb(200, 200, 200), 12.0, path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            val first_key = engine2d_sfnt_last_run_image_key()
+            expect(first.width > 0).to_equal(true)
+            expect(first_key != 0).to_equal(true)
+            val again = engine2d_sfnt_rasterize_run(10.0, 20.0, "hello world", rgb(200, 200, 200), 12.0, path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            expect(engine2d_sfnt_last_run_image_key()).to_equal(first_key)
+            expect(again.width).to_equal(first.width)
+            expect(again.height).to_equal(first.height)
+            expect(again.pixels == first.pixels).to_equal(true)
+
+            step("Cache hits leave no array behind")
+            val cap0 = heap_array_capacity_bytes()
+            var i: i64 = 0
+            while i < HITS:
+                val hit = engine2d_sfnt_rasterize_run(10.0, 20.0, "hello world", rgb(200, 200, 200), 12.0, path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+                expect(hit.width).to_equal(first.width)
+                i = i + 1
+            expect(engine2d_sfnt_last_run_image_key()).to_equal(first_key)
+            val per_hit = (heap_array_capacity_bytes() - cap0) / HITS
+            val is_jit = rt_is_jit_runtime()
+            print "[sfnt-run-hit] jit={is_jit} hits={HITS} cap_bytes_per_hit={per_hit} max={MAX_BYTES_PER_HIT} (648 when hashing walked chars())"
+            if is_jit:
+                expect(per_hit < MAX_BYTES_PER_HIT).to_equal(true)
+            else:
+                print "[sfnt-run-hit] capacity not asserted: no array capacity counter off the JIT"
+
+            # Cache correctness: the slot compares the texts themselves, so these
+            # hold whatever the hash does; they guard the byte-hash rewrite
+            # against a lookup that matched on the hash alone.
+            step("Runs that differ in one character or in size are distinct entries")
+            val k_plain = run_key("cafe", 12.0, path)
+            val k_accent = run_key("café", 12.0, path)
+            val k_other = run_key("cafd", 12.0, path)
+            val k_size = run_key("cafe", 13.0, path)
+            expect(k_plain != k_accent).to_equal(true)
+            expect(k_plain != k_other).to_equal(true)
+            expect(k_plain != k_size).to_equal(true)
+            expect(run_key("cafe", 12.0, path)).to_equal(k_plain)
+            expect(run_key("café", 12.0, path)).to_equal(k_accent)

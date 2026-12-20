@@ -1,0 +1,446 @@
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_activation.{_package_active_pointer_source, _require_monotonic_package_pointer}
+use app.pkg.archive_active_state.{ActivePackageGeneration, _read_active_package_pointer_fields, _require_active_package_receipt_fields,
+    active_package_matches_plan}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
+use app.pkg.archive_generation.{PreparedPackageGeneration, _package_generation_receipt, _package_stage_generation}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, PackageArchiveSelection, PackageReleaseArtifacts, select_package_archive}
+use app.pkg.archive_stage.{StagedPackageArchive, StagedPackageMember, stage_registry_install_plan}
+use app.pkg.registry_apply.{_registry_generation_slot, _require_registry_apply_preflight}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_install_cli.{is_registry_install_request, parse_registry_install_arguments}
+use app.pkg.registry_policy.{PackageInstallDenial, PackageInstallPolicyContext, PackageRegistryPolicy, require_registry_install_policy}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference, package_release_archive_endpoint}
+use app.pkg.registry_state.{_bind_registry_snapshot_floor, _require_registry_floor_match, _require_registry_snapshot_advance}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
+use app.pkg.version.{is_exact_package_semver}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    if not _probe_registry_cli_selection():
+        return 1
+    val host = PackageArchiveHost(triple: "x86_64-pc-windows-msvc", cpu_baselines: ["x86-64-v2", "x86-64"],
+        libc: None, libc_version: None, package_epoch: 3, compiler_abi: Some(7), runtime_abi: None, plugin_abi: None)
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@simple/compiler", version: "1.0.0-rc.1", kind: "compiler")
+    val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: Some(_probe_phase(4)))
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    if not _probe_registry_floor(identity.registry, digest):
+        return 1
+    val generic = _probe_artifact(host.triple, None, 4, digest)
+    val incompatible = _probe_artifact("x86_64-pc-windows-gnu", Some("x86-64-v2"), 4, digest)
+    val earlier_phase = _probe_artifact(host.triple, Some("x86-64-v2"), 3, digest)
+    val preferred = _probe_artifact(host.triple, Some("x86-64-v2"), 4, digest)
+    val release = PackageReleaseArtifacts(identity: identity, sidecar_sha256: digest, candidates: [generic, earlier_phase, incompatible, preferred],
+        dependency_free: true)
+    val picked = match select_package_archive(release, request, host):
+        case Ok(selection): selection
+        case Err(reason):
+            print "FAIL expected a selected archive: {reason}"
+            return 1
+    if (picked.artifact.variant.cpu_baseline ?? "") != "x86-64-v2" or picked.artifact.sha256 != digest or picked.artifact.length != 128:
+        print "FAIL selected archive differs from its release record"
+        return 1
+    if not _expect_selection_refusal(identity, [generic, preferred, preferred], request, host, "Multiple compatible"):
+        return 1
+    if not _expect_selection_refusal(identity, [incompatible, earlier_phase], request, host, "No compatible"):
+        return 1
+    if not _expect_selection_refusal(identity, [_probe_artifact(host.triple, None, 4, "")], request, host, "valid digest"):
+        return 1
+    print "PASS variant selection filters host and phase, prefers a supported CPU baseline, and rejects ties"
+    if not _probe_artifact_location(picked):
+        return 1
+    val limits = PackageArchiveLimits(compressed_bytes: 4096, expanded_bytes: 4096, files: 10)
+    val allowed = _probe_policy_context(picked, [], 100)
+    val plan = PackageRegistryInstallPlan(selection: picked, policy_context: allowed)
+    match stage_registry_install_plan([0u8], plan, limits, host, 100, ""):
+        case Ok(_):
+            print "FAIL staging accepted a body shorter than the selected artifact"
+            return 1
+        case Err(reason):
+            if not reason.contains("length differs"):
+                print "FAIL staging should reject archive length before hashing: {reason}"
+                return 1
+    print "PASS staging enforces selected artifact length before hashing"
+    match require_registry_install_policy(picked, allowed):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL refused matching current policy: {reason}"
+            return 1
+    val deny = PackageInstallDenial(kind: "digest", subject: digest, version: None, reason: "fixture-deny")
+    val forbidden = _probe_policy_context(picked, [deny], 100)
+    val denied_plan = PackageRegistryInstallPlan(selection: picked, policy_context: forbidden)
+    match stage_registry_install_plan([0u8; 128], denied_plan, limits, host, 100, ""):
+        case Ok(_):
+            print "FAIL staging accepted denied package bytes"
+            return 1
+        case Err(reason):
+            if not reason.contains("denies this digest"):
+                print "FAIL staging should reject the digest denial before hashing: {reason}"
+                return 1
+    val ban = PackageInstallDenial(kind: "publisher", subject: "publisher-42", version: None, reason: "fixture-ban")
+    match require_registry_install_policy(picked, _probe_policy_context(picked, [ban], 100)):
+        case Ok(_):
+            print "FAIL accepted banned publisher"
+            return 1
+        case Err(reason):
+            if not reason.contains("denies this publisher"):
+                print "FAIL unexpected publisher verdict: {reason}"
+                return 1
+    match require_registry_install_policy(picked, _probe_policy_context(picked, [], 120)):
+        case Ok(_):
+            print "FAIL accepted expired policy"
+            return 1
+        case Err(reason):
+            if not reason.contains("expired"):
+                print "FAIL unexpected policy expiry verdict: {reason}"
+                return 1
+    print "PASS current policy accepts the bound release and refuses digest, publisher and expired authorization"
+    match stage_registry_install_plan([0u8; 128], plan, limits, host, 99, ""):
+        case Ok(_):
+            print "FAIL accepted a clock older than the install plan"
+            return 1
+        case Err(reason):
+            if not reason.contains("clock moved backwards"):
+                print "FAIL unexpected install plan clock verdict: {reason}"
+                return 1
+    print "PASS install plan rejects a clock rollback at staging"
+    if not _probe_generation_receipt(plan):
+        return 1
+    if not _probe_activation_pointer(plan):
+        return 1
+    if not _probe_active_generation(plan):
+        return 1
+    if not _probe_registry_application(plan, host):
+        return 1
+    0
+
+fn _probe_registry_application(plan: PackageRegistryInstallPlan, host: PackageArchiveHost) -> bool:
+    match _require_registry_apply_preflight(plan, host, 100):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL current host and policy were refused before registry apply: {reason}"
+            return false
+    match _require_registry_apply_preflight(plan, host, 120):
+        case Ok(_):
+            print "FAIL registry apply would begin a download with expired policy"
+            return false
+        case Err(reason):
+            if not reason.contains("expired"):
+                print "FAIL unexpected registry apply refusal: {reason}"
+                return false
+    val selection = plan.selection
+    val identity = selection.identity
+    val updated = PackageDescriptorIdentity(registry: identity.registry, name: identity.name, version: "1.0.0-rc.2", kind: identity.kind)
+    val next = PackageArchiveSelection(identity: updated, sidecar_sha256: selection.sidecar_sha256, artifact: selection.artifact)
+    val slot = _registry_generation_slot(selection)
+    if slot != _registry_generation_slot(next) or not slot.contains(host.triple) or not slot.contains("simple-bootstrap-phase/1"):
+        print "FAIL installed generation slot is unstable or loses its platform and phase"
+        return false
+    print "PASS registry application checks policy and uses a generation slot stable across updates"
+    true
+
+fn _probe_active_generation(plan: PackageRegistryInstallPlan) -> bool:
+    val digest = plan.selection.artifact.sha256
+    val identity = plan.selection.identity
+    val generation = ".simple-package-stage-fixture"
+    val pointer_fields = SdnValue.Dict({"schema": SdnValue.String("simple-package-active/1"),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "generation": SdnValue.String(generation), "version": SdnValue.String(identity.version),
+        "archive_sha256": SdnValue.String(digest), "receipt_sha256": SdnValue.String(digest),
+        "snapshot_sha256": SdnValue.String(digest), "snapshot_generation": SdnValue.Int(8), "policy_revision": SdnValue.Int(3)})
+    val pointer = match _read_active_package_pointer_fields(pointer_fields, "D:/owned/", identity.registry, identity.name):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL could not bind an active pointer: {reason}"
+            return false
+    val metadata = [SdnValue.Dict({"path": SdnValue.String("metadata/package.sdn")}),
+        SdnValue.Dict({"path": SdnValue.String("metadata/integrity.sdn")})]
+    val receipt = _probe_active_generation_receipt(plan, generation, metadata)
+    match _require_active_package_receipt_fields(receipt, pointer):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL could not bind an active generation receipt: {reason}"
+            return false
+    match _require_active_package_receipt_fields(_probe_active_generation_receipt(plan, ".simple-package-stage-other", metadata), pointer):
+        case Ok(_):
+            print "FAIL accepted a receipt for a different generation"
+            return false
+        case Err(_): ()
+    val active = ActivePackageGeneration(pointer: pointer, payload_root: "D:/owned/" + generation, pointer_sha256: digest)
+    match active_package_matches_plan(active, plan, 100):
+        case Ok(matches):
+            if not matches:
+                print "FAIL a matching active generation would be reinstalled"
+                return false
+        case Err(reason):
+            print "FAIL current active generation was refused: {reason}"
+            return false
+    match active_package_matches_plan(active, plan, 120):
+        case Ok(_):
+            print "FAIL the no-op path accepted expired policy"
+            return false
+        case Err(_): ()
+    print "PASS active generation receipt binding and policy-aware no-op matching"
+    true
+
+fn _probe_active_generation_receipt(plan: PackageRegistryInstallPlan, generation: text, members: [SdnValue]) -> SdnValue:
+    val identity = plan.selection.identity
+    SdnValue.Dict({"schema": SdnValue.String("simple-package-generation/1"), "generation": SdnValue.String(generation),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name), "version": SdnValue.String(identity.version),
+        "archive_sha256": SdnValue.String(plan.selection.artifact.sha256), "members": SdnValue.Array(members)})
+
+fn _probe_activation_pointer(plan: PackageRegistryInstallPlan) -> bool:
+    val digest = plan.selection.artifact.sha256
+    val prepared = PreparedPackageGeneration(generation: ".simple-package-stage-fixture", payload_root: "D:/owned/fixture",
+        receipt_path: "D:/owned/fixture.sdn", archive_sha256: digest, receipt_sha256: digest)
+    val pointer = match _package_active_pointer_source(prepared, plan, 100):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL could not encode active package pointer: {reason}"
+            return false
+    if not pointer.contains("simple-package-active/1") or not pointer.contains("receipt_sha256") or not pointer.contains(prepared.generation):
+        print "FAIL active package pointer lost its generation receipt binding"
+        return false
+    if not _probe_pointer_refusal(plan, 9, 3, digest, "roll back"):
+        return false
+    if not _probe_pointer_refusal(plan, 8, 4, digest, "roll back"):
+        return false
+    val changed = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    if not _probe_pointer_refusal(plan, 8, 3, changed, "same generation"):
+        return false
+    print "PASS active pointer binds generation receipt and refuses registry rollback or equivocation"
+    true
+
+fn _probe_pointer_refusal(plan: PackageRegistryInstallPlan, generation: i64, revision: i64, snapshot_digest: text,
+        diagnostic: text) -> bool:
+    val identity = plan.selection.identity
+    val pointer = SdnValue.Dict({"schema": SdnValue.String("simple-package-active/1"),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "snapshot_generation": SdnValue.Int(generation), "policy_revision": SdnValue.Int(revision),
+        "snapshot_sha256": SdnValue.String(snapshot_digest)})
+    match _require_monotonic_package_pointer(pointer, plan):
+        case Ok(_): print "FAIL accepted invalid active pointer: {diagnostic}"
+        case Err(reason):
+            if reason.contains(diagnostic):
+                return true
+            print "FAIL unexpected pointer verdict: {reason}"
+    false
+
+fn _probe_generation_receipt(plan: PackageRegistryInstallPlan) -> bool:
+    val parent = "D:/owned"
+    val stage_path = "D:\\owned\\.simple-package-stage-a01"
+    val generation = match _package_stage_generation(parent, stage_path, "windows"):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL refused the direct staging child: {reason}"
+            return false
+    match _package_stage_generation(parent, "D:/owned/.simple-package-stage-a01/nested", "windows"):
+        case Ok(_):
+            print "FAIL accepted a nested staging directory"
+            return false
+        case Err(_): ()
+    val extended = "//?/D:/owned/.simple-package-stage-a01"
+    match _package_stage_generation(parent, extended, "windows"):
+        case Ok(value):
+            if value != generation:
+                print "FAIL extended Windows path changed the generation name"
+                return false
+        case Err(reason):
+            print "FAIL extended Windows staging child: {reason}"
+            return false
+    match _package_stage_generation(parent, "//?/D:/other/.simple-package-stage-a01", "windows"):
+        case Ok(_):
+            print "FAIL accepted an extended Windows path outside the owned parent"
+            return false
+        case Err(_): ()
+    val members = [StagedPackageMember(path: "metadata/package.sdn", requested_mode: 420, applied_mode: StagedFileMode.PosixVerified, size: 10),
+        StagedPackageMember(path: "metadata/integrity.sdn", requested_mode: 420, applied_mode: StagedFileMode.PosixVerified, size: 10)]
+    val stage = StagedPackageArchive(root: stage_path, archive_sha256: plan.selection.artifact.sha256, members: members)
+    val text = match _package_generation_receipt(stage, plan, generation, 100):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL refused the authorized generation receipt: {reason}"
+            return false
+    if not text.contains("simple-package-generation/1") or not text.contains("posix_verified") or not text.contains(stage.archive_sha256):
+        print "FAIL generation receipt lost its schema, applied mode or selected digest"
+        return false
+    match _package_generation_receipt(stage, plan, generation, 120):
+        case Ok(_):
+            print "FAIL accepted generation publication with expired policy"
+            return false
+        case Err(reason):
+            if not reason.contains("expired"):
+                print "FAIL unexpected generation policy verdict: {reason}"
+                return false
+    print "PASS generation receipt binds stage, mode model, selected digest and valid policy"
+    true
+
+fn _probe_registry_cli_selection() -> bool:
+    if not is_exact_package_semver("1.2.3-alpha-beta.0+build.09") or is_exact_package_semver("1.2.3-01") or is_exact_package_semver("^1.2.3"):
+        print "FAIL exact package selector accepts a range or misreads SemVer identifiers"
+        return false
+    val args = ["@simple/compiler@1.0.0-rc.71", "--registry=simple.fixture",
+        "--registry-binding=D:/fixtures/binding.sdn", "--toolchain-version=D:/fixtures/version.sdn", "--kind=compiler", "--phase=4"]
+    match parse_registry_install_arguments(args):
+        case Ok(options):
+            if options.identity.name != "@simple/compiler" or options.identity.version != "1.0.0-rc.71" or
+                    options.identity.registry != "simple.fixture" or options.request.profile != "release" or
+                    options.binding_path != "D:/fixtures/binding.sdn" or options.toolchain_version_path != "D:/fixtures/version.sdn":
+                print "FAIL registry CLI changed package identity or authority"
+                return false
+            match options.request.phase:
+                case Some(phase):
+                    if phase.number != 4:
+                        print "FAIL registry CLI changed the compiler phase"
+                        return false
+                case None:
+                    print "FAIL registry CLI discarded the compiler phase"
+                    return false
+        case Err(reason):
+            print "FAIL valid exact registry install: {reason}"
+            return false
+    if not is_registry_install_request(["@simple/compiler@1.0.0-rc.71"]) or is_registry_install_request(["--frozen"]):
+        print "FAIL scoped and workspace installs are not distinguished"
+        return false
+    val library_args = ["@ormastes/greeting@1.0.0", "--registry=simple.fixture",
+        "--registry-binding=D:/fixtures/binding.sdn", "--toolchain-version=D:/fixtures/version.sdn", "--kind=library"]
+    match parse_registry_install_arguments(library_args):
+        case Ok(library):
+            if library.identity.kind != "library":
+                print "FAIL registry CLI changed the library kind"
+                return false
+            match library.request.phase:
+                case Some(_):
+                    print "FAIL registry CLI invented a compiler phase for a library"
+                    return false
+                case None: ()
+        case Err(reason):
+            print "FAIL registry CLI refused a library without a phase: {reason}"
+            return false
+    match parse_registry_install_arguments(library_args + ["--phase=4"]):
+        case Ok(_):
+            print "FAIL registry CLI accepted a compiler phase for a library"
+            return false
+        case Err(_): ()
+    match parse_registry_install_arguments(args + ["--frozen"]):
+        case Ok(_):
+            print "FAIL registry CLI accepted frozen install without a lock"
+            return false
+        case Err(reason):
+            if not reason.contains("--registry-lock=FILE"):
+                print "FAIL registry CLI did not report the missing lock input: {reason}"
+                return false
+    match parse_registry_install_arguments(args + ["--frozen", "--registry-lock=D:/fixtures/package.lock.sdn"]):
+        case Ok(locked):
+            if not locked.frozen or (locked.lock_path ?? "") != "D:/fixtures/package.lock.sdn":
+                print "FAIL registry CLI did not retain the frozen lock input"
+                return false
+        case Err(reason):
+            print "FAIL valid frozen registry install: {reason}"
+            return false
+    print "PASS package CLI parses exact registry identity, authority, compiler phase and frozen lock input"
+    true
+
+fn _probe_registry_floor(registry: text, digest: text) -> bool:
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-state/1"), "registry": SdnValue.String(registry),
+        "generation": SdnValue.Int(12), "policy_revision": SdnValue.Int(6), "snapshot_sha256": SdnValue.String(digest)})
+    val floor = match _bind_registry_snapshot_floor(record, registry):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL a valid registry floor was refused: {reason}"
+            return false
+    val changed = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    match _require_registry_snapshot_advance(floor, 13, 7, changed):
+        case Ok(advance):
+            if not advance:
+                print "FAIL new signed revision did not advance the registry floor"
+                return false
+        case Err(reason):
+            print "FAIL advanced registry floor: {reason}"
+            return false
+    match _require_registry_floor_match(floor, 12, 6, digest):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL accepted snapshot cannot activate: {reason}"
+            return false
+    for verdict in [_require_registry_floor_match(floor, 11, 6, digest), _require_registry_floor_match(floor, 13, 6, digest),
+            _require_registry_floor_match(floor, 12, 6, changed), _require_registry_floor_match(floor, 13, 5, changed)]:
+        match verdict:
+            case Ok(_):
+                print "FAIL a stale, unaccepted or conflicting registry snapshot could activate"
+                return false
+            case Err(_): ()
+    print "PASS registry floor rejects metadata and policy rollback, same-generation conflict, and unaccepted activation"
+    true
+
+fn _probe_artifact_location(selection: PackageArchiveSelection) -> bool:
+    val endpoint = "https://packages.example.org/artifact.spk"
+    val digest = selection.artifact.sha256
+    val release = _probe_policy_context(selection, [], 100).release
+    val located = PackageReleaseShardReference(generation: release.generation, shard_sha256: release.shard_sha256,
+        snapshot_sha256: release.snapshot_sha256, publisher_id: release.publisher_id, policy_revision: release.policy_revision,
+        expires_unix_seconds: release.expires_unix_seconds, sidecar: release.sidecar,
+        locations: Some(SdnValue.Dict({digest: SdnValue.Dict({"length": SdnValue.Int(128), "https": SdnValue.String(endpoint)})})))
+    match package_release_archive_endpoint(located, selection):
+        case Ok(url):
+            match bounded_http_target_v1(url, "192.0.2.5", false):
+                case Ok(target):
+                    if target.host != "packages.example.org" or target.path != "/artifact.spk" or target.address != "192.0.2.5":
+                        print "FAIL signed artifact origin changed when supplying the resolved IP"
+                        return false
+                case Err(reason):
+                    print "FAIL rejected signed artifact endpoint: {reason}"
+                    return false
+        case Err(reason):
+            print "FAIL rejected matching artifact location: {reason}"
+            return false
+    val changed = PackageArchiveSelection(identity: selection.identity, sidecar_sha256: selection.sidecar_sha256,
+        artifact: PackageArchiveCandidate(variant: selection.artifact.variant, sha256: digest, length: 129))
+    match package_release_archive_endpoint(located, changed):
+        case Ok(_):
+            print "FAIL accepted signed location for a different archive length"
+            return false
+        case Err(reason):
+            if not reason.contains("length differs"):
+                print "FAIL unexpected location verdict: {reason}"
+                return false
+    match package_release_archive_endpoint(release, selection):
+        case Ok(_):
+            print "FAIL accepted a release without a signed location"
+            return false
+        case Err(_): ()
+    print "PASS signed artifact location binds the TLS host, request path, and archive length"
+    true
+
+fn _probe_policy_context(selection: PackageArchiveSelection, denials: [PackageInstallDenial], now: i64) -> PackageInstallPolicyContext:
+    val policy = PackageRegistryPolicy(registry: selection.identity.registry, snapshot_sha256: selection.sidecar_sha256,
+        generation: 8, revision: 3, expires_unix_seconds: 120, denials: denials)
+    val sidecar = PackageReleaseSidecarBinding(identity: selection.identity, sha256: selection.sidecar_sha256, length: 500)
+    val release = PackageReleaseShardReference(generation: 8, shard_sha256: selection.sidecar_sha256,
+        snapshot_sha256: selection.sidecar_sha256, publisher_id: "publisher-42", policy_revision: 3,
+        expires_unix_seconds: 121, sidecar: sidecar, locations: None)
+    PackageInstallPolicyContext(policy: policy, release: release, now_unix_seconds: now)
+
+fn _probe_phase(number: i64) -> PackageDescriptorPhase:
+    PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: number)
+
+fn _probe_artifact(triple: text, baseline: text?, phase: i64, digest: text) -> PackageArchiveCandidate:
+    val variant = PackageDescriptorVariant(role: "distribution", host: triple, profile: "release", package_epoch: 3,
+        cpu_baseline: baseline, libc: None, minimum_libc: None, compiler_abi: Some(7), runtime_abi: None, plugin_abi: None,
+        phase: Some(_probe_phase(phase)))
+    PackageArchiveCandidate(variant: variant, sha256: digest, length: 128)
+
+fn _expect_selection_refusal(identity: PackageDescriptorIdentity, candidates: [PackageArchiveCandidate],
+        request: PackageArchiveRequest, host: PackageArchiveHost, diagnostic: text) -> bool:
+    val release = PackageReleaseArtifacts(identity: identity, candidates: candidates,
+        sidecar_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", dependency_free: true)
+    match select_package_archive(release, request, host):
+        case Ok(_): print "FAIL expected rejected selection: {diagnostic}"
+        case Err(reason):
+            if reason.contains(diagnostic):
+                return true
+            print "FAIL unexpected selection verdict: {reason}"
+    false

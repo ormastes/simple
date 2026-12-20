@@ -1,0 +1,53 @@
+# Immediate local Wiki document read over the existing scope/authority owners.
+# The mount revision is an owner observation, not proof of immutable Git bytes;
+# the content digest identifies exactly the bytes read from the retained descriptor.
+use app.devhub.project_authority_v1.DevHubProjectScopeV1
+use app.devhub.wiki_scope_authority_v1.devhub_wiki_project_scope_lookup_v1
+use app.spipe.knowledge_scope_resolver_v1.{KnowledgeScopeKeyV1, KnowledgeScopePolicyRevisionV1, KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.nogc_sync_mut.io.read_only_file_view.read_only_file_view_read_beneath_bounded_v1
+use std.common.encoding.external_text.bytes_to_text_checked
+use std.common.crypto.sha256.sha256_bytes
+use std.common.binary_inspect.bytes_to_hex_canonical
+
+pub struct DevHubWikiDocumentV1:
+    scope: DevHubProjectScopeV1
+    owner_id: text
+    mount_revision: text
+    relative_path: text
+    content_sha256: text
+    markdown: text
+
+fn _wiki_document_path_valid_v1(path: text) -> bool:
+    if path.byte_len() < 4 or path.byte_len() > 1024 or not path.ends_with(".md") or path.starts_with("/"): return false
+    for segment in path.split("/"):
+        if segment == "" or segment == "." or segment == "..": return false
+        for i in 0..segment.byte_len():
+            val b = segment.byte_at(i)
+            if b < 32 or b == 127 or b == 92 or b == 58: return false
+    true
+
+@allow(primitive_api)  # The authority owner's exact millisecond clock scalar.
+pub fn devhub_wiki_document_read_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+        scope: DevHubProjectScopeV1, key: KnowledgeScopeKeyV1, revision: KnowledgeScopePolicyRevisionV1,
+        permit: ExecutionPermitV1, now_ms: i64, expected_mount_revision: text, relative_path: text,
+        lookup: fn(DevHubProjectScopeV1, KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>) -> Result<DevHubWikiDocumentV1, text>:
+    if expected_mount_revision == "" or expected_mount_revision.byte_len() > 256 or not _wiki_document_path_valid_v1(relative_path):
+        return Err("wiki_document_invalid_request")
+    val mounted = devhub_wiki_project_scope_lookup_v1(store, caller, scope, key, revision, permit, now_ms, lookup)
+    if mounted.is_err(): return Err("wiki_document_unavailable")
+    val mount = mounted.unwrap()
+    if mount.revision != expected_mount_revision: return Err("wiki_document_revision_conflict")
+    # Reuse the descriptor-relative owner. No string-concatenation read and
+    # no symlink traversal, including intermediate path components.
+    val loaded = read_only_file_view_read_beneath_bounded_v1(mount.wiki_root, relative_path, 1048576)
+    if loaded.is_err(): return Err("wiki_document_unavailable")
+    val bytes = loaded.unwrap()
+    val decoded = bytes_to_text_checked(bytes)
+    if decoded.is_err(): return Err("wiki_document_invalid_utf8")
+    val digest = sha256_bytes(bytes)
+    var words: [i64] = []
+    for b in digest: words.push(b.to_i64())
+    Ok(DevHubWikiDocumentV1(scope: scope, owner_id: mount.owner_id, mount_revision: mount.revision,
+        relative_path: relative_path, content_sha256: bytes_to_hex_canonical(words), markdown: decoded.unwrap()))

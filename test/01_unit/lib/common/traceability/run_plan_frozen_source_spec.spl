@@ -1,0 +1,36 @@
+use std.spec.{describe, it, expect}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBinaryDigest, TestDefinitionDigest}
+use std.common.traceability.run_plan.{TraceRunPlan, TracePlannedCase, TraceCaseEventFile, validate_trace_run_plan, reconcile_trace_case_events}
+use std.common.traceability.run_request.{TraceRunRequest, validate_trace_run_request}
+
+fn frozen_source_case(name: text, digest: text) -> TracePlannedCase:
+    TracePlannedCase(case_id: name, case_name: name, test_path: "a.spl",
+        lane_id: "unit", test_definition_id: "definition", source_sha256: digest)
+
+fn frozen_source_plan(cases: [TracePlannedCase]) -> TraceRunPlan:
+    TraceRunPlan(run_id: "r", subject_id: "s", configuration_id: "c", expectation_id: "e",
+        binary_id: "worker-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", cases: cases)
+
+describe "Frozen trace source identities":
+    it "rejects missing or inconsistent source pins within one planned file":
+        val first = frozen_source_case("first", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        expect(validate_trace_run_plan(frozen_source_plan([first, frozen_source_case("second", "")])).is_err()).to_equal(true)
+        expect(validate_trace_run_plan(frozen_source_plan([first, frozen_source_case("second", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")])).is_err()).to_equal(true)
+        expect(validate_trace_run_plan(frozen_source_plan([frozen_source_case("bad", "123")])).is_err()).to_equal(true)
+        expect(validate_trace_run_plan(frozen_source_plan([first, frozen_source_case("second", first.source_sha256)])).is_ok()).to_equal(true)
+
+    it "rejects a consistent worker event pair from a different source revision":
+        val planned = frozen_source_case("work", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        val plan = frozen_source_plan([planned])
+        val facts = TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+            definition_digest: Some(TestDefinitionDigest(value: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")))
+        val started = TraceCaseEvent(case_name: "work", phase: "started", outcome: "not_finished", facts: Some(facts))
+        val finished = TraceCaseEvent(case_name: "work", phase: "finished", outcome: "passed", facts: Some(facts))
+        val file = TraceCaseEventFile(test_path: "a.spl", events: [started, finished])
+        expect(reconcile_trace_case_events(plan, [file]).unwrap_err()).to_contain("source digest differs")
+
+    it "refuses prefilled hashes in the request transport":
+        val item = frozen_source_case("work", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        val request = TraceRunRequest(subject_id: "s", configuration_id: "c", expectation_id: "e",
+            binary_id: frozen_source_plan([item]).binary_id, cases: [item])
+        expect(validate_trace_run_request(request).unwrap_err()).to_contain("captured at preparation")

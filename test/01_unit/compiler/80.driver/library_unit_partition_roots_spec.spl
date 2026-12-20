@@ -1,0 +1,63 @@
+use std.spec
+use std.io_runtime.{file_read}
+use compiler.driver.driver_build.library_unit_manifest_v1.{library_unit_manifest_parse_v1}
+use compiler.driver.driver_build.library_unit_partition_v1.{library_unit_listed_partition_v1}
+
+val ROOT_FIXTURE = "test/fixtures/compiler/library_unit/resolve_units"
+
+describe "Listed source ownership across generated manifest roots":
+    it "keeps workspace paths relative for explicit files and directory entries":
+        val unit = library_unit_manifest_parse_v1("units/sa", file_read(ROOT_FIXTURE + "/units/sa/simple.sdn")).unwrap()
+        val dep = library_unit_manifest_parse_v1("units/dep", file_read(ROOT_FIXTURE + "/units/dep/simple.sdn")).unwrap()
+        val part = library_unit_listed_partition_v1(ROOT_FIXTURE, [unit, dep]).unwrap()
+        expect(part.files_by_unit[unit.name]).to_equal(["lib/common/shared/a.spl"])
+        expect(part.owner_by_file["lib/common/probe/dep_only.spl"]).to_equal(dep.name)
+        expect(part.owner_by_file["lib/common/probe/unit_probe.spl"]).to_equal(dep.name)
+
+    it "preserves the workspace prefix when the manifest includes its fixture path":
+        val dir = ROOT_FIXTURE + "/units/sa"
+        val unit = library_unit_manifest_parse_v1(dir, file_read(dir + "/simple.sdn")).unwrap()
+        val part = library_unit_listed_partition_v1(".", [unit]).unwrap()
+        expect(part.files_by_unit[unit.name]).to_equal([ROOT_FIXTURE + "/lib/common/shared/a.spl"])
+
+    it "partitions the supplied manifest even when disk lists a different file":
+        val dir = ROOT_FIXTURE + "/units/sa"
+        val source = file_read(dir + "/simple.sdn").replace("shared/a.spl", "shared/b.spl")
+        val unit = library_unit_manifest_parse_v1(dir, source).unwrap()
+        val part = library_unit_listed_partition_v1(".", [unit]).unwrap()
+        expect(part.files_by_unit[unit.name]).to_equal([ROOT_FIXTURE + "/lib/common/shared/b.spl"])
+        expect(part.owner_by_file.contains_key(ROOT_FIXTURE + "/lib/common/shared/a.spl")).to_equal(false)
+
+    it "rejects missing files and nested manifest roots in supplied entries":
+        val dir = ROOT_FIXTURE + "/units/sa"
+        val disk = file_read(dir + "/simple.sdn")
+        for target in ["../../lib/common/shared/missing.spl", "../dep"]:
+            val source = disk.replace("../../lib/common/shared/a.spl", target)
+            val unit = library_unit_manifest_parse_v1(dir, source).unwrap()
+            match library_unit_listed_partition_v1(".", [unit]):
+                case Ok(_): fail("invalid supplied entry accepted")
+                case Err(reason):
+                    val expected = if target == "../dep": "another unit" else: "does not exist"
+                    expect(reason).to_contain(expected)
+
+    it "sorts and deduplicates overlapping entries after resolving workspace paths":
+        val disk = file_read(ROOT_FIXTURE + "/units/sa/simple.sdn")
+        val source = disk.replace("../../lib/common/shared/a.spl", "../shared/a.spl\", \"../probe/dep_only.spl\", \".")
+        val unit = library_unit_manifest_parse_v1("lib/common/probe", source).unwrap()
+        val part = library_unit_listed_partition_v1(ROOT_FIXTURE, [unit]).unwrap()
+        expect(part.files_by_unit[unit.name]).to_equal([
+            "lib/common/probe/dep_only.spl",
+            "lib/common/probe/unit_probe.spl",
+            "lib/common/shared/a.spl"
+        ])
+
+    it "rejects two manifests whose unit names would overwrite the file list":
+        val unit = library_unit_manifest_parse_v1("units/sa", file_read(ROOT_FIXTURE + "/units/sa/simple.sdn")).unwrap()
+        val other = file_read(ROOT_FIXTURE + "/units/dep/simple.sdn").replace("fx-dep", "fx-sa")
+        val dep = library_unit_manifest_parse_v1("units/dep", other).unwrap()
+        match library_unit_listed_partition_v1(ROOT_FIXTURE, [unit, dep]):
+            case Ok(_): fail("duplicate listed name accepted")
+            case Err(reason):
+                expect(reason).to_contain("fx-sa")
+                expect(reason).to_contain("units/sa")
+                expect(reason).to_contain("units/dep")

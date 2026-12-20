@@ -1,0 +1,88 @@
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+use std.spec.{describe, it, expect}
+use std.sffi.platform.{platform_name_raw}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi, interpreter_run_abi_typed}
+use compiler.backend.interpreter_mapped_memory.{interp_map_rw, interp_unmap_rw}
+
+fn _is_lower_hex(s: text) -> bool:
+    if s.len() == 0:
+        return true
+    val digits = "0123456789abcdef"
+    var i: i64 = 0
+    while i < s.len():
+        if not digits.contains(s[i:i + 1]):
+            return false
+        i = i + 1
+    true
+
+describe "interpreter_run_abi rt_random_hex":
+    it "returns bounded CSPRNG hex strings and nil on negative lengths":
+        val zero = interpreter_run_abi("rt_random_hex", "std.nogc_sync_mut.io.crypto_sffi", true, [Value.Int(0)], []).unwrap().unwrap()
+        expect(zero == Value.String("")).to_equal(true)
+        val neg = interpreter_run_abi("rt_random_hex", "std.nogc_sync_mut.io.crypto_sffi", true, [Value.Int(-1)], []).unwrap().unwrap()
+        expect(neg == Value.Nil).to_equal(true)
+        val first_val = interpreter_run_abi("rt_random_hex", "std.nogc_sync_mut.io.crypto_sffi", true, [Value.Int(16)], []).unwrap().unwrap()
+        val second_val = interpreter_run_abi("rt_random_hex", "std.nogc_sync_mut.io.crypto_sffi", true, [Value.Int(16)], []).unwrap().unwrap()
+        var first_hex = ""
+        var second_hex = ""
+        match first_val:
+            case Value.String(s): first_hex = s
+            case _: ()
+        match second_val:
+            case Value.String(s): second_hex = s
+            case _: ()
+        expect(first_hex.len()).to_equal(32)
+        expect(second_hex.len()).to_equal(32)
+        expect(_is_lower_hex(first_hex)).to_equal(true)
+        expect(_is_lower_hex(second_hex)).to_equal(true)
+        expect(first_hex != second_hex).to_equal(true)
+
+    it "wraps rt_random_hex in Option when optional_return is true and validates args":
+        val some_opt = interpreter_run_abi_typed("rt_random_hex", "std.nogc_sync_mut.io.crypto_sffi", true, [Value.Int(8)], [], true).unwrap().unwrap()
+        var inner_len: i64 = -1
+        match some_opt:
+            case Value.Option(Some(Value.String(s))): inner_len = s.len()
+            case _: ()
+        expect(inner_len).to_equal(16)
+        val none_opt = interpreter_run_abi_typed("rt_random_hex", "std.nogc_sync_mut.io.crypto_sffi", true, [Value.Int(-5)], [], true).unwrap().unwrap()
+        var is_none = false
+        match none_opt:
+            case Value.Option(None): is_none = true
+            case _: ()
+        expect(is_none).to_equal(true)
+        expect(interpreter_run_abi_typed("rt_random_hex", "std.nogc_sync_mut.io.crypto_sffi", true, [], [], true).unwrap().is_err()).to_equal(true)
+
+describe "interpreter_run_abi POSIX and volatile ABI":
+    it "allocates and frees POSIX malloc handles while rejecting double-free and unowned realpath":
+        if platform_name_raw() != "windows":
+            val ptr_val = interpreter_run_abi("malloc", "std.nogc_sync_mut.io.path_identity_abi", true, [Value.Int(32)], []).unwrap().unwrap()
+            var ptr: i64 = 0
+            match ptr_val:
+                case Value.Int(v): ptr = v
+                case _: ()
+            expect(ptr > 0).to_equal(true)
+            expect(interpreter_run_abi("free", "std.nogc_sync_mut.io.path_identity_abi", true, [Value.Int(ptr)], []).unwrap().is_ok()).to_equal(true)
+            expect(interpreter_run_abi("free", "std.nogc_sync_mut.io.path_identity_abi", true, [Value.Int(ptr)], []).unwrap().is_err()).to_equal(true)
+            expect(interpreter_run_abi("free", "std.nogc_sync_mut.io.path_identity_abi", true, [Value.Int(0)], []).unwrap().is_ok()).to_equal(true)
+            expect(interpreter_run_abi("realpath", "std.nogc_sync_mut.io.path_identity_abi", true, [Value.Int(ptr), Value.Int(0)], []).unwrap().is_err()).to_equal(true)
+            if platform_name_raw() == "macos" or platform_name_raw() == "freebsd":
+                val err_ptr_val = interpreter_run_abi("__error", "std.nogc_sync_mut.io._PathIdentityPosix.errno_abi", true, [], []).unwrap().unwrap()
+                var err_ptr: i64 = 0
+                match err_ptr_val:
+                    case Value.Int(v): err_ptr = v
+                    case _: ()
+                expect(err_ptr > 0).to_equal(true)
+
+    it "supports bounded volatile reads/writes over mapped pages and rejects wild pointers":
+        val flags = if platform_name_raw() == "macos" or platform_name_raw() == "freebsd": 4098 else: 34
+        val page = interp_map_rw(0, 4096, 3, flags, -1, 0)
+        expect(page > 0).to_equal(true)
+        expect(interpreter_run_abi("rt_volatile_write_u32", "std.nogc_sync_mut.io.volatile_ops", true, [Value.Int(page), Value.Int(0x12345678)], []).unwrap().is_ok()).to_equal(true)
+        expect(interpreter_run_abi("rt_volatile_read_u32", "std.nogc_sync_mut.io.volatile_ops", true, [Value.Int(page)], []).unwrap().unwrap() == Value.Int(0x12345678)).to_equal(true)
+        expect(interpreter_run_abi("rt_volatile_write_u16", "std.nogc_sync_mut.io.volatile_ops", true, [Value.Int(page + 8), Value.Int(0xBEEF)], []).unwrap().is_ok()).to_equal(true)
+        expect(interpreter_run_abi("rt_volatile_read_u16", "std.nogc_sync_mut.io.volatile_ops", true, [Value.Int(page + 8)], []).unwrap().unwrap() == Value.Int(0xBEEF)).to_equal(true)
+        expect(interpreter_run_abi("rt_volatile_read_u8", "std.nogc_sync_mut.io.volatile_ops", true, [Value.Int(page + 8)], []).unwrap().unwrap() == Value.Int(0xEF)).to_equal(true)
+        expect(interp_unmap_rw(page, 4096)).to_equal(0)
+        expect(interpreter_run_abi("rt_volatile_read_u32", "std.nogc_sync_mut.io.volatile_ops", true, [Value.Int(0)], []).unwrap().is_err()).to_equal(true)
+        expect(interpreter_run_abi("rt_volatile_read_u32", "std.nogc_sync_mut.io.volatile_ops", true, [Value.Int(page)], []).unwrap().is_err()).to_equal(true)

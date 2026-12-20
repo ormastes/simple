@@ -1,0 +1,37 @@
+# Bridge from the existing DevHub authority owner to SPipe project scope reads.
+# The workspace resolver supplies the canonical realm/project binding; callers
+# must never accept scope, session or permit values from a serialized request.
+use app.devhub.project_authority_v1.{DevHubProjectScopeV1, DevHubProjectOperationV1, devhub_project_authorize_v1}
+use app.spipe.knowledge_scope_resolver_v1.{KnowledgeScopeKeyV1, KnowledgeScopeKindV1, KnowledgeScopePolicyRevisionV1,
+    KnowledgeScopeAccessDecisionV1, KnowledgeScopeAccessV1, KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1, knowledge_scope_mount_valid_v1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+# Project keys use the canonical project ID within the already resolved realm.
+# No implicit project alias, wildcard, or non-project scope is admitted here.
+@allow(primitive_api)  # Authority owner uses an exact millisecond clock scalar.
+pub fn devhub_wiki_project_scope_access_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+        scope: DevHubProjectScopeV1, key: KnowledgeScopeKeyV1, revision: KnowledgeScopePolicyRevisionV1,
+        permit: ExecutionPermitV1, now_ms: i64) -> KnowledgeScopeAccessDecisionV1:
+    var verdict = KnowledgeScopeAccessV1.Unavailable
+    if key.kind == KnowledgeScopeKindV1.Project and key.id != "" and key.id == scope.project_id and
+            revision.value > 0 and revision.value == scope.policy_revision and revision.value == store.policy_revision:
+        val admitted = devhub_project_authorize_v1(store, caller, scope, DevHubProjectOperationV1.Read, permit, now_ms)
+        verdict = if admitted.is_ok(): KnowledgeScopeAccessV1.Allowed else: KnowledgeScopeAccessV1.Denied
+    KnowledgeScopeAccessDecisionV1(key: key, revision: revision, verdict: verdict)
+
+# A separate immediate lookup recheck prevents a cached scope observation
+# from authorizing later access. The callback is a trusted project registry
+# read, not a path supplied or derived from an untrusted scope identifier.
+@allow(primitive_api)  # Authority owner uses an exact millisecond clock scalar.
+pub fn devhub_wiki_project_scope_lookup_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+        scope: DevHubProjectScopeV1, key: KnowledgeScopeKeyV1, revision: KnowledgeScopePolicyRevisionV1,
+        permit: ExecutionPermitV1, now_ms: i64,
+        lookup: fn(DevHubProjectScopeV1, KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
+    val decision = devhub_wiki_project_scope_access_v1(store, caller, scope, key, revision, permit, now_ms)
+    if decision.verdict != KnowledgeScopeAccessV1.Allowed:
+        return Err(KnowledgeScopeMountErrorV1.Unavailable)
+    val loaded = lookup(scope, key)?
+    if not knowledge_scope_mount_valid_v1(key, loaded):
+        return Err(KnowledgeScopeMountErrorV1.Invalid)
+    Ok(loaded)

@@ -1,0 +1,87 @@
+#!/bin/sh
+# File/host identity for the stage runnability guard.
+# Thin delegator shim over scripts/lib/host.shs.
+
+if ! command -v host_os >/dev/null 2>&1; then
+  for _sbp_cand in \
+    "${SIMPLE_HOST_SHS_PATH:-}" \
+    "${0%/*}/../../lib/host.shs" \
+    "${0%/*}/../lib/host.shs" \
+    "${root:-}/scripts/lib/host.shs" \
+    "${ROOT:-}/scripts/lib/host.shs" \
+    "${REPO_ROOT:-}/scripts/lib/host.shs" \
+    "./scripts/lib/host.shs"; do
+    if [ -n "${_sbp_cand}" ] && [ -r "${_sbp_cand}" ]; then
+      . "${_sbp_cand}"
+      break
+    fi
+  done
+  unset _sbp_cand
+fi
+
+artifact_format() {
+    _magic=$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')
+    case "$_magic" in
+        7f454c46)
+            _mach=$(od -An -tx1 -j18 -N2 "$1" 2>/dev/null | tr -d ' \n')
+            case "$_mach" in
+                3e00|003e) printf 'elf-x86_64' ;;
+                b700|00b7) printf 'elf-aarch64' ;;
+                *)         printf 'elf-other' ;;
+            esac ;;
+        cffaedfe|cefaedfe|feedface|feedfacf|cafebabe|bebafeca) printf 'macho' ;;
+        4d5a*)
+            _pe_path=$1
+            # Decode the little-endian DOS e_lfanew without depending on the
+            # observer's endianness or treating COFF bytes as a symbol table.
+            set -- $(od -An -tu1 -j60 -N4 "$_pe_path" 2>/dev/null)
+            if [ "$#" -ne 4 ]; then printf 'pe-invalid'; return; fi
+            _pe_offset=$(($1 + $2 * 256 + $3 * 65536 + $4 * 16777216))
+            if [ "$_pe_offset" -lt 64 ]; then printf 'pe-invalid'; return; fi
+            _pe_header=$(od -An -v -tx1 -j"$_pe_offset" -N24 "$_pe_path" 2>/dev/null | tr -d ' \n')
+            if [ "${#_pe_header}" -ne 48 ]; then printf 'pe-invalid'; return; fi
+            case "$_pe_header" in
+                504500006486*) printf 'pe-x86_64' ;;
+                5045000064aa*) printf 'pe-aarch64' ;;
+                504500004c01*) printf 'pe-i386' ;;
+                50450000*)     printf 'pe-other' ;;
+                *)             printf 'pe-invalid' ;;
+            esac ;;
+        2321*) printf 'script' ;;
+        *)     printf 'unknown' ;;
+    esac
+}
+
+host_native_format() {
+    _sbp_os=$(host_os 2>/dev/null || printf unknown)
+    _sbp_arch=$(host_arch 2>/dev/null || printf unknown)
+    case "${_sbp_os}-${_sbp_arch}" in
+        linux-x86_64)    printf 'elf-x86_64' ;;
+        linux-aarch64)   printf 'elf-aarch64' ;;
+        macos-*)         printf 'macho' ;;
+        freebsd-x86_64)  printf 'elf-x86_64' ;;
+        windows-x86_64)  printf 'pe-x86_64' ;;
+        windows-aarch64) printf 'pe-aarch64' ;;
+        windows-i686)    printf 'pe-i386' ;;
+        *)               printf 'unknown' ;;
+    esac
+}
+
+host_triple() {
+    _sbp_os=$(host_os 2>/dev/null || printf unknown)
+    _sbp_arch=$(host_arch 2>/dev/null || printf unknown)
+    case "${_sbp_os}-${_sbp_arch}" in
+        linux-x86_64)    printf 'x86_64-unknown-linux-gnu' ;;
+        linux-aarch64)   printf 'aarch64-unknown-linux-gnu' ;;
+        macos-aarch64)   printf 'aarch64-apple-darwin-macho' ;;
+        macos-x86_64)    printf 'x86_64-apple-darwin-macho' ;;
+        freebsd-x86_64)  printf 'x86_64-unknown-freebsd' ;;
+        windows-x86_64|windows-aarch64|windows-i686)
+            _sbp_abi=${SIMPLE_WINDOWS_ABI:-gnu}
+            case "${_sbp_abi}" in
+                gnu|msvc) printf '%s-pc-windows-%s' "${_sbp_arch}" "${_sbp_abi}" ;;
+                *) printf '' ;;
+            esac ;;
+        *) printf '' ;;
+    esac
+}

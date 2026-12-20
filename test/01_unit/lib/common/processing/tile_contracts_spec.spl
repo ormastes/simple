@@ -1,0 +1,91 @@
+"""Tail, alias, access and numeric contracts for the tile DSL."""
+
+use std.common.processing.tile_contracts.*
+use std.spec.*
+
+describe "tile tail rule":
+    it "owns exactly the valid extent of an odd edge tile":
+        # @req TILE-04
+        val rule = TileTailRule(total: 5, tile: 2)
+        expect(tile_tail_valid_extent(rule, 0)).to_equal(2)
+        expect(tile_tail_valid_extent(rule, 1)).to_equal(2)
+        expect(tile_tail_valid_extent(rule, 2)).to_equal(1)
+        expect(tile_tail_owns(rule, 2, 0)).to_equal(true)
+        expect(tile_tail_owns(rule, 2, 1)).to_equal(false)
+        expect(tile_tail_owns(rule, 1, 1)).to_equal(true)
+        expect(tile_tail_owns(rule, 1, 2)).to_equal(false)
+        expect(tile_tail_owns(rule, 1, -1)).to_equal(false)
+
+    it "owns nothing outside the tile grid or for an empty domain":
+        # @req TILE-04
+        val rule = TileTailRule(total: 5, tile: 2)
+        expect(tile_tail_valid_extent(rule, 3)).to_equal(0)
+        expect(tile_tail_valid_extent(rule, -1)).to_equal(0)
+        expect(tile_tail_valid_extent(TileTailRule(total: 0, tile: 2), 0)).to_equal(0)
+        expect(tile_tail_valid_extent(TileTailRule(total: 5, tile: 0), 0)).to_equal(0)
+        expect(tile_tail_rule_valid(TileTailRule(total: 5, tile: 0))).to_equal(false)
+        expect(tile_tail_rule_valid(TileTailRule(total: -1, tile: 2))).to_equal(false)
+        expect(tile_tail_rule_valid(TileTailRule(total: 0, tile: 2))).to_equal(true)
+
+    it "does not overflow near the i64 maximum":
+        # @req TILE-04
+        val rule = TileTailRule(total: 9223372036854775807, tile: 4)
+        expect(tile_tail_valid_extent(rule, 2305843009213693951)).to_equal(3)
+        expect(tile_tail_valid_extent(rule, 2305843009213693952)).to_equal(0)
+
+describe "tile alias rule":
+    it "rejects an output that overlaps any input":
+        # @req TILE-05
+        val out = TileSpan(allocation: 1, start: 10, end: 20, access: TILE_ACCESS_WRITE)
+        val a = TileSpan(allocation: 2, start: 0, end: 100, access: TILE_ACCESS_READ)
+        val b = TileSpan(allocation: 1, start: 19, end: 30, access: TILE_ACCESS_READ)
+        val v = tile_alias_validate(out, [a, b])
+        expect(v.valid).to_equal(false)
+        expect(v.reason).to_equal("tile-alias-output-overlaps-input")
+
+    it "admits disjoint, adjacent and different-allocation spans":
+        # @req TILE-05
+        val out = TileSpan(allocation: 1, start: 10, end: 20, access: TILE_ACCESS_WRITE)
+        val adjacent = TileSpan(allocation: 1, start: 20, end: 30, access: TILE_ACCESS_READ)
+        val before = TileSpan(allocation: 1, start: 0, end: 10, access: TILE_ACCESS_READ)
+        val other = TileSpan(allocation: 2, start: 10, end: 20, access: TILE_ACCESS_READ)
+        expect(tile_alias_validate(out, [adjacent, before, other]).valid).to_equal(true)
+
+    it "rejects malformed spans and a non-writable output":
+        # @req TILE-05
+        val ro = TileSpan(allocation: 1, start: 0, end: 4, access: TILE_ACCESS_READ)
+        expect(tile_alias_validate(ro, []).reason).to_equal("tile-alias-output-not-writable")
+        val bad = TileSpan(allocation: 1, start: 5, end: 4, access: TILE_ACCESS_WRITE)
+        expect(tile_alias_validate(bad, []).reason).to_equal("tile-alias-invalid-span")
+        val out = TileSpan(allocation: 1, start: 0, end: 4, access: TILE_ACCESS_WRITE)
+        val badin = TileSpan(allocation: 2, start: -1, end: 4, access: TILE_ACCESS_READ)
+        expect(tile_alias_validate(out, [badin]).reason).to_equal("tile-alias-invalid-span")
+
+    it "treats an empty span as overlapping nothing":
+        # @req TILE-05
+        val out = TileSpan(allocation: 1, start: 5, end: 5, access: TILE_ACCESS_WRITE)
+        val a = TileSpan(allocation: 1, start: 0, end: 10, access: TILE_ACCESS_READ)
+        expect(tile_alias_validate(out, [a]).valid).to_equal(true)
+
+describe "tile numeric policy":
+    it "admits standard and strict and requires an accuracy contract for approximate":
+        # @req TILE-06
+        expect(tile_numeric_policy_validate(TileNumericPolicy(kind: TILE_NUMERIC_STANDARD, accuracy: "")).valid).to_equal(true)
+        expect(tile_numeric_policy_validate(TileNumericPolicy(kind: TILE_NUMERIC_STRICT, accuracy: "")).valid).to_equal(true)
+        val approx = TileNumericPolicy(kind: TILE_NUMERIC_APPROXIMATE, accuracy: "")
+        expect(tile_numeric_policy_validate(approx).reason).to_equal("tile-numeric-approximate-needs-accuracy")
+        val named = TileNumericPolicy(kind: TILE_NUMERIC_APPROXIMATE, accuracy: "max-ulp-4")
+        expect(tile_numeric_policy_validate(named).valid).to_equal(true)
+        expect(tile_numeric_policy_validate(TileNumericPolicy(kind: 99, accuracy: "")).reason).to_equal("tile-numeric-unknown-policy")
+
+    it "never lets a backend weaken an explicit policy":
+        # @req TILE-06
+        val strict = TileNumericPolicy(kind: TILE_NUMERIC_STRICT, accuracy: "")
+        val standard = TileNumericPolicy(kind: TILE_NUMERIC_STANDARD, accuracy: "")
+        val approx = TileNumericPolicy(kind: TILE_NUMERIC_APPROXIMATE, accuracy: "max-ulp-4")
+        expect(tile_numeric_policy_satisfies(strict, strict)).to_equal(true)
+        expect(tile_numeric_policy_satisfies(strict, standard)).to_equal(true)
+        expect(tile_numeric_policy_satisfies(standard, strict)).to_equal(false)
+        expect(tile_numeric_policy_satisfies(approx, standard)).to_equal(false)
+        expect(tile_numeric_policy_satisfies(approx, approx)).to_equal(true)
+        expect(tile_numeric_policy_satisfies(standard, approx)).to_equal(true)

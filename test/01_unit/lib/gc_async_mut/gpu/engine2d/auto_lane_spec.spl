@@ -1,0 +1,168 @@
+# @req REQ-2D-OFFLOAD-002
+# @tag: unit, gpu, engine2d, gpu_offload
+"""Unpinned ("auto") Engine2D lane rule — unit spec.
+
+`engine2d_auto_lane(workload, width, height)` answers which lane an
+unpinned request gets. It names a GPU lane only for a workload and size where
+the JIT measurements put that lane at or below software
+(`doc/10_metrics/ui/gpu_offload/`), and never names `cuda`. An explicit backend
+name is returned unchanged by `engine2d_backend_request_lane`.
+
+@cover src/lib/gc_async_mut/gpu/engine2d/auto_lane.spl 100%
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.auto_lane.{
+    ENGINE2D_AUTO_WORKLOAD_DRAW2D, ENGINE2D_AUTO_WORKLOAD_WEB,
+    ENGINE2D_AUTO_WORKLOAD_GUI, ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS, ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS,
+    engine2d_gui_window_auto_lane, engine2d_gui_window_auto_gpu_min_pixels,
+    engine2d_auto_lane, engine2d_auto_gpu_lane_for_platform, engine2d_auto_lane_platform_measured,
+    engine2d_backend_request_is_unpinned, engine2d_backend_request_lane
+}
+
+describe "engine2d_auto_lane: 2D draw workload":
+    it "stays on software below 512x512":
+        step("Sizes where no steady win was measured stay on CPU")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 320, 200)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 256, 256)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 511, 512)).to_equal("software")
+
+    it "picks vulkan from 512x512 to 3840x2160":
+        step("The measured win band, 4K included (gui_4k_software_glass_2026-12-01.md)")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 512, 512)).to_equal("vulkan")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 1280, 720)).to_equal("vulkan")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 1920, 1080)).to_equal("vulkan")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 1921, 1080)).to_equal("vulkan")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 3840, 2160)).to_equal("vulkan")
+
+    it "returns to software above 3840x2160":
+        step("No 2D measurement above 4K")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 3841, 2160)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 7680, 4320)).to_equal("software")
+
+describe "engine2d_auto_lane: web page workload":
+    it "keeps an unpinned web page on software at every size":
+        step("Owner decision 2026-12-04 (todo 860): no web auto band, unpinned pages stay on CPU")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_WEB, 320, 200)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_WEB, 800, 600)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_WEB, 1280, 720)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_WEB, 1920, 1080)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_WEB, 3840, 2160)).to_equal("software")
+
+    it "honors a pinned vulkan web request at every size":
+        step("An explicit backend is never changed by the rule")
+        expect(engine2d_backend_request_lane("vulkan", ENGINE2D_AUTO_WORKLOAD_WEB, 1280, 720)).to_equal("vulkan")
+        expect(engine2d_backend_request_lane("vulkan", ENGINE2D_AUTO_WORKLOAD_WEB, 1920, 1080)).to_equal("vulkan")
+        expect(engine2d_backend_request_lane("vulkan", ENGINE2D_AUTO_WORKLOAD_WEB, 3840, 2160)).to_equal("vulkan")
+        expect(engine2d_backend_request_lane("auto", ENGINE2D_AUTO_WORKLOAD_WEB, 1920, 1080)).to_equal("software")
+
+describe "engine2d_auto_lane: GUI workload and guards":
+    it "keeps GUI forms on software at every size":
+        step("The only measured GUI form ties; no GUI win was measured")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_GUI, 152, 84)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_GUI, 1024, 720)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_GUI, 1920, 1080)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_GUI, 3840, 2160)).to_equal("software")
+
+    it "keeps an unknown workload and an empty target on software":
+        step("No measurement, no GPU")
+        expect(engine2d_auto_lane("video", 1280, 720)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_DRAW2D, 0, 720)).to_equal("software")
+        expect(engine2d_auto_lane(ENGINE2D_AUTO_WORKLOAD_WEB, 1280, -1)).to_equal("software")
+
+    it "never names a cuda lane":
+        step("Sweep every workload across the measured sizes")
+        var cuda_picks: i64 = 0
+        for workload in [ENGINE2D_AUTO_WORKLOAD_DRAW2D, ENGINE2D_AUTO_WORKLOAD_WEB, ENGINE2D_AUTO_WORKLOAD_GUI]:
+            for side in [200, 256, 512, 720, 1080, 2160, 4320]:
+                val lane = engine2d_auto_lane(workload, side * 16 / 9, side)
+                if lane != "software" and lane != "vulkan":
+                    cuda_picks = cuda_picks + 1
+        expect(cuda_picks).to_equal(0)
+
+describe "engine2d_backend_request_lane: explicit choices":
+    it "treats unset and auto as unpinned":
+        step("Unset and auto are one request")
+        expect(engine2d_backend_request_is_unpinned("")).to_equal(true)
+        expect(engine2d_backend_request_is_unpinned("auto")).to_equal(true)
+        expect(engine2d_backend_request_is_unpinned("  AUTO ")).to_equal(true)
+        expect(engine2d_backend_request_is_unpinned("software")).to_equal(false)
+        expect(engine2d_backend_request_is_unpinned("vulkan")).to_equal(false)
+
+    it "resolves an unpinned request by the rule":
+        step("Same answer as engine2d_auto_lane")
+        expect(engine2d_backend_request_lane("", ENGINE2D_AUTO_WORKLOAD_WEB, 320, 200)).to_equal("software")
+        expect(engine2d_backend_request_lane("auto", ENGINE2D_AUTO_WORKLOAD_WEB, 1280, 720)).to_equal("software")
+        expect(engine2d_backend_request_lane("auto", ENGINE2D_AUTO_WORKLOAD_DRAW2D, 1280, 720)).to_equal("vulkan")
+        expect(engine2d_backend_request_lane("auto", ENGINE2D_AUTO_WORKLOAD_GUI, 1280, 720)).to_equal("software")
+
+    it "never overrides an explicit backend":
+        step("A pinned name comes back unchanged at any size")
+        expect(engine2d_backend_request_lane("software", ENGINE2D_AUTO_WORKLOAD_DRAW2D, 1280, 720)).to_equal("software")
+        expect(engine2d_backend_request_lane("cuda", ENGINE2D_AUTO_WORKLOAD_DRAW2D, 320, 200)).to_equal("cuda")
+        expect(engine2d_backend_request_lane("vulkan", ENGINE2D_AUTO_WORKLOAD_GUI, 152, 84)).to_equal("vulkan")
+        expect(engine2d_backend_request_lane("cuda_vulkan", ENGINE2D_AUTO_WORKLOAD_WEB, 3840, 2160)).to_equal("cuda_vulkan")
+
+describe "engine2d_auto_lane_platform_measured":
+    it "applies the rule only where it was measured":
+        step("Linux and Windows hosts were measured; other platforms keep their probe order")
+        expect(engine2d_auto_lane_platform_measured("linux")).to_equal(true)
+        expect(engine2d_auto_lane_platform_measured(" Linux ")).to_equal(true)
+        expect(engine2d_auto_lane_platform_measured("windows")).to_equal(true)
+        expect(engine2d_auto_lane_platform_measured(" Windows ")).to_equal(true)
+        expect(engine2d_auto_lane_platform_measured("macos")).to_equal(false)
+        expect(engine2d_auto_lane_platform_measured("x86_64-baremetal-simpleos")).to_equal(false)
+        expect(engine2d_auto_gpu_lane_for_platform("windows")).to_equal("directx")
+
+describe "engine2d_gui_window_auto_lane: GUI windows on a 4K output (decision D1)":
+    it "picks vulkan for a large window on an output of 3840x2160 pixels or more":
+        step("D1: vulkan only, keyed on the compositor output; never a cuda lane")
+        val out = ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS
+        val win = ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS
+        expect(out).to_equal(8294400)
+        expect(win).to_equal(7372800)
+        step("A maximized hosted window on 3840x2160 has 3832x2020 content")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3832, 2020, out, win)).to_equal("vulkan")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 2160, out, win)).to_equal("vulkan")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 1920, out, win)).to_equal("vulkan")
+        expect(engine2d_gui_window_auto_lane(7680, 4320, 3840, 2160, out, win)).to_equal("vulkan")
+
+    it "keeps small windows, sub-4K outputs, empty targets and a disabled band on software":
+        val out = ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS
+        val win = ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 1919, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 1920, 1080, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 152, 84, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3839, 2160, 3832, 2020, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(2560, 1440, 2552, 1300, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(0, 0, 3840, 2160, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 0, 2020, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 2160, 0, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 2160, -1, win)).to_equal("software")
+
+    it "is on by default from a 3840x2160 output; SIMPLE_GUI_AUTO_GPU=off turns it off":
+        step("Unset ships the 4K band (D1 bar met on the IDE frame 2026-12-04, todo 863)")
+        expect(band_of("")).to_equal(8294400)
+        expect(band_of("  ")).to_equal(8294400)
+        step("\"4k\" names the shipped band explicitly")
+        expect(band_of("4k")).to_equal(8294400)
+        expect(band_of("4K")).to_equal(8294400)
+        step("\"off\" keeps every GUI window on software")
+        expect(band_of("off")).to_equal(0)
+        expect(band_of(" OFF ")).to_equal(0)
+
+    it "rejects an unknown SIMPLE_GUI_AUTO_GPU value instead of guessing":
+        for bad in ["on", "8k", "vulkan", "cuda", "1"]:
+            expect(band_of(bad)).to_equal(-1)
+            expect(band_error_of(bad)).to_contain("SIMPLE_GUI_AUTO_GPU=" + bad)
+
+fn band_of(setting: text) -> i64:
+    match engine2d_gui_window_auto_gpu_min_pixels(setting):
+        Ok(pixels): pixels
+        Err(_): -1
+
+fn band_error_of(setting: text) -> text:
+    match engine2d_gui_window_auto_gpu_min_pixels(setting):
+        Ok(_): ""
+        Err(reason): reason

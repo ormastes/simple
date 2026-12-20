@@ -1,0 +1,34 @@
+# The parent creates this value only after verified TestDB completion.
+use app.test_runner_new.trace_parent_commit.{TraceParentAdmission, finish_trace_parent_frame}
+use app.test_runner_new.trace_worker_session.{PreparedTraceWorkerSession}
+use app.test_runner_new.sdn_failure_frame.{TestSdnFrame}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult, classify_test_run_result, test_run_outcome_exit_code}
+
+pub struct TracePersistedRun:
+    run_id: text
+    source_head: text
+    configuration_id: text
+    result: TestRunResult
+
+pub fn trace_qualification_receipt(saved: TracePersistedRun) -> (text, i64):
+    val exit_code = test_run_outcome_exit_code(classify_test_run_result(saved.result, false))
+    var fields: Dict<text, SdnValue> = {}
+    fields["schema"] = SdnValue.String("simple.trace.qualification-receipt/v1")
+    fields["run_id"] = SdnValue.String(saved.run_id)
+    fields["source_head"] = SdnValue.String(saved.source_head)
+    fields["configuration_id"] = SdnValue.String(saved.configuration_id)
+    fields["exit_code"] = SdnValue.Int(exit_code)
+    (sdn_encode_canonical(SdnValue.Dict(fields)), exit_code)
+
+# Only a verified parent commit can produce the completion that becomes stdout.
+@allow(primitive_api)  # reason: TestDB run boundaries use microsecond timestamps
+pub fn complete_trace_qualification(admission: TraceParentAdmission, prepared: PreparedTraceWorkerSession,
+        frame: TestSdnFrame, start: i64, end: i64,
+        base: text = "doc/08_tracking/test/test_db") -> Result<(TracePersistedRun, RunnerTestDb), text>:
+    val (result, database) = finish_trace_parent_frame(admission, prepared, frame, start, end, base)?
+    val saved = TracePersistedRun(run_id: prepared.plan.run_id, source_head: admission.checkout.commit_id,
+        configuration_id: prepared.plan.configuration_id, result: result)
+    Ok((saved, database))

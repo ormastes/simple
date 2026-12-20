@@ -1,0 +1,78 @@
+"""
+# BLOCKED ON DEPLOY — requires compiler >= a606976737f
+
+This spec is NOT committed. `bin/simple` (Rust seed at
+bin/release/x86_64-unknown-linux-gnu/simple, built 2026-08-18T01:08:42Z)
+predates commit a606976737f "fix(hir): bare-assignment locals minted as
+function locals, not lenient globals" (committed 2026-08-18T01:24:06Z), so
+every case below currently FAILS with:
+    [CODEGEN BODY] Function 'main' body compilation failed: GlobalLoad:
+    unresolved identifier '<name>' (not a global, function, const-data name,
+    or import)
+under SIMPLE_EXECUTION_MODE=jit — verified by manual run before writing this
+file. Do not weaken the assertions to make it pass early; re-run under a
+rebuilt binary that includes a606976737f and commit as-is once green.
+
+Regression guard for doc/08_tracking/bug/jit_cannot_compile_print_int_2026-08-18.md.
+
+@manual_section cli/run_exit_codes
+"""
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{env_set, file_exists, file_write, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+
+fn run_probe(body: text) -> (text, i64):
+    val parent = host_path_canonical(get_temp_dir())
+    val work = secure_temp_dir(parent, "probe_jit_bare_assign").unwrap()
+    val probe = work + "/probe.spl"
+    expect(file_write(probe, body)).to_equal(true)
+    val old_timeout = env_get("SIMPLE_TIMEOUT_SECONDS") ?? ""
+    val old_mode = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+    val old_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+    val _s1 = env_set("SIMPLE_TIMEOUT_SECONDS", "0")
+    val _s2 = env_set("SIMPLE_EXECUTION_MODE", "jit")
+    val _s3 = env_set("SIMPLE_JIT_STRICT", "1")
+    val res = process_run_timeout(simple_binary(), ["run", probe], 60000)
+    val _r1 = env_set("SIMPLE_TIMEOUT_SECONDS", old_timeout)
+    env_mode_pin_restore(old_mode)
+    val _r3 = env_set("SIMPLE_JIT_STRICT", old_strict)
+    val _cleanup = dir_remove_all(work)
+    (res.0 + res.1, res.2)
+
+describe "bare-assignment locals mint as function-scoped mutable locals, not globals":
+    it "reproduce: bare-assign an int then print it":
+        # @req REQ-CLI-EXIT-005
+        val (out, rc) = run_probe("fn main():\n    n = 5\n    print(n)\n")
+        assert_equal(rc, 0)
+        assert_contains(out, "5")
+
+    it "similar: bare-assign then mutate before use":
+        val (out, rc) = run_probe("fn main():\n    n = 5\n    n = n + 1\n    print(n)\n")
+        assert_equal(rc, 0)
+        assert_contains(out, "6")
+
+    it "similar: bare-assign inside an if branch":
+        val (out, rc) = run_probe("fn main():\n    if true:\n        n = 5\n        print(n)\n")
+        assert_equal(rc, 0)
+        assert_contains(out, "5")
+
+    it "similar: bare-assign inside a while loop":
+        val (out, rc) = run_probe("fn main():\n    i = 0\n    while i < 3:\n        i = i + 1\n    print(i)\n")
+        assert_equal(rc, 0)
+        assert_contains(out, "3")
+
+    it "similar: bare-assign of a text value":
+        val (out, rc) = run_probe("fn main():\n    s = \"hi\"\n    print(s)\n")
+        assert_equal(rc, 0)
+        assert_contains(out, "hi")
+
+    it "similar: bare-assign of an array value":
+        val (out, rc) = run_probe("fn main():\n    a = [1, 2, 3]\n    print(a.len())\n")
+        assert_equal(rc, 0)
+        assert_contains(out, "3")

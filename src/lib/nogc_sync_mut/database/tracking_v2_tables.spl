@@ -1,0 +1,529 @@
+#![allow(primitive_api)] # Side-table upserts return bool / Result<bool, text> matching sibling SDN database modules.
+"""SDN codecs, readers, append/upsert helpers, and validators for Tracking v2 side tables."""
+
+use nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
+use nogc_sync_mut.database.checker.{DbIssue, check_required_fields, check_empty_required}
+use std.convert.{try_parse_int}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingSelectorDim, TrackingScopeSelector,
+    TrackingComponent, TrackingEstimateMetric, TrackingEstimateState,
+    TrackingEstimateConfidence, TrackingUnknownReason, TrackingEffortEstimate,
+    tracking_kind_to_text,
+    tracking_selector_dim_to_text, tracking_selector_dim_parse, tracking_selector_normalize_value,
+    tracking_component_to_text, tracking_component_parse,
+    tracking_estimate_metric_to_text, tracking_estimate_metric_parse,
+    tracking_estimate_state_to_text, tracking_estimate_state_parse,
+    tracking_estimate_confidence_to_text, tracking_estimate_confidence_parse,
+    tracking_unknown_reason_to_text, tracking_unknown_reason_parse,
+    tracking_validate_estimate,
+    tracking_scope_selector_columns, tracking_affected_component_columns,
+    tracking_acceptance_columns, tracking_effort_columns,
+    tracking_receipt_columns, tracking_disposition_columns, tracking_blocker_columns
+}
+use std.common.database.tracking_policy_v2.{
+    TrackingAcceptancePolicy, TrackingReceiptOutcome, TrackingDispositionKind,
+    TrackingAcceptanceCriterion, TrackingAcceptanceReceipt,
+    TrackingDispositionRecord, TrackingBlockerRecord,
+    tracking_acceptance_policy_to_text, tracking_acceptance_policy_parse,
+    tracking_receipt_outcome_to_text, tracking_receipt_outcome_parse,
+    tracking_disposition_to_text, tracking_disposition_parse
+}
+
+pub fn v2_prefix(kind: TrackingKind) -> text:
+    tracking_kind_to_text(kind)
+
+pub fn v2_id_col(kind: TrackingKind) -> text:
+    v2_prefix(kind) + "_id"
+
+pub fn v2_table_name(kind: TrackingKind, suffix: text) -> text:
+    v2_prefix(kind) + "_" + suffix
+
+pub fn v2_side_table_names(kind: TrackingKind) -> [text]:
+    val p = v2_prefix(kind)
+    var names: [text] = [
+        p + "_classification",
+        p + "_scope_selectors",
+        p + "_affected_components",
+        p + "_acceptance",
+        p + "_effort",
+        p + "_acceptance_receipts",
+        p + "_disposition",
+        p + "_blockers"
+    ]
+    match kind:
+        TrackingKind.Bug: names.push("bug_environments")
+        TrackingKind.Todo: names.push("todo_environments")
+        _: pass
+    names
+
+fn _tv2t_safe(v: text) -> bool:
+    not v.contains("\n") and not v.contains("\r") and not v.contains("\0")
+
+fn _tv2t_parse_opt_i64(raw: text) -> Result<i64?, text>:
+    val t = raw.trim()
+    if t == "":
+        return Ok(None)
+    match try_parse_int(t):
+        Some(n): Ok(Some(n))
+        None: Err("invalid integer '{raw}'")
+
+pub fn selector_to_row(id_col: text, s: TrackingScopeSelector) -> SdnRow:
+    val row = SdnRow.empty()
+    row.set(id_col, s.item_id)
+    row.set("group_id", s.group_id)
+    row.set("dimension", tracking_selector_dim_to_text(s.dimension))
+    row.set("value", s.value)
+    row
+
+pub fn selector_from_row(id_col: text, row: SdnRow) -> Result<TrackingScopeSelector, text>:
+    val rid = (row.get(id_col) ?? "").trim()
+    val gid = (row.get("group_id") ?? "").trim()
+    val dim_raw = row.get("dimension") ?? ""
+    val val_raw = row.get("value") ?? ""
+    if rid == "" or gid == "":
+        return Err("selector missing {id_col} or group_id")
+    val dim = match tracking_selector_dim_parse(dim_raw):
+        Some(d): d
+        None: return Err("invalid selector dimension '{dim_raw}'")
+    val norm_val = match tracking_selector_normalize_value(dim, val_raw):
+        Some(v): v
+        None: return Err("invalid selector value '{val_raw}' for {dim_raw}")
+    Ok(TrackingScopeSelector(item_id: rid, group_id: gid, dimension: dim, value: norm_val))
+
+pub fn acceptance_to_row(id_col: text, a: TrackingAcceptanceCriterion) -> SdnRow:
+    val row = SdnRow.empty()
+    row.set(id_col, a.item_id)
+    row.set("criterion_id", a.criterion_id)
+    row.set("test_ref", a.test_ref)
+    row.set("route_ref", a.route_ref)
+    row.set("policy", tracking_acceptance_policy_to_text(a.policy))
+    row.set("requirement_ref", a.requirement_ref)
+    row
+
+pub fn acceptance_from_row(id_col: text, row: SdnRow) -> Result<TrackingAcceptanceCriterion, text>:
+    val rid = (row.get(id_col) ?? "").trim()
+    val cid = (row.get("criterion_id") ?? "").trim()
+    val pol_raw = row.get("policy") ?? ""
+    if rid == "" or cid == "":
+        return Err("acceptance missing {id_col} or criterion_id")
+    val pol = match tracking_acceptance_policy_parse(pol_raw):
+        Some(p): p
+        None: return Err("invalid acceptance policy '{pol_raw}'")
+    Ok(TrackingAcceptanceCriterion(
+        item_id: rid,
+        criterion_id: cid,
+        test_ref: row.get("test_ref") ?? "",
+        route_ref: row.get("route_ref") ?? "",
+        policy: pol,
+        requirement_ref: row.get("requirement_ref") ?? ""
+    ))
+
+fn _tv2t_opt_int_text(v: i64?) -> text:
+    if val Some(n) = v:
+        return "{n}"
+    ""
+
+pub fn effort_to_row(id_col: text, e: TrackingEffortEstimate) -> SdnRow:
+    val row = SdnRow.empty()
+    row.set(id_col, e.item_id)
+    row.set("estimate_id", e.estimate_id)
+    row.set("phase", e.phase)
+    row.set("metric", tracking_estimate_metric_to_text(e.metric))
+    row.set("state", tracking_estimate_state_to_text(e.state))
+    row.set("low_min", _tv2t_opt_int_text(e.low_min))
+    row.set("likely_min", _tv2t_opt_int_text(e.likely_min))
+    row.set("high_min", _tv2t_opt_int_text(e.high_min))
+    row.set("confidence", tracking_estimate_confidence_to_text(e.confidence))
+    row.set("unknown_reason", tracking_unknown_reason_to_text(e.unknown_reason))
+    row.set("basis_ref", e.basis_ref)
+    row.set("assessed_at", e.assessed_at)
+    row.set("assessed_by", e.assessed_by)
+    row
+
+pub fn effort_from_row(id_col: text, row: SdnRow) -> Result<TrackingEffortEstimate, text>:
+    val rid = (row.get(id_col) ?? "").trim()
+    val eid = (row.get("estimate_id") ?? "").trim()
+    val phase = (row.get("phase") ?? "").trim()
+    val met = match tracking_estimate_metric_parse(row.get("metric") ?? ""):
+        Some(m): m
+        None: return Err("invalid estimate metric")
+    val st = match tracking_estimate_state_parse(row.get("state") ?? ""):
+        Some(s): s
+        None: return Err("invalid estimate state")
+    val low = _tv2t_parse_opt_i64(row.get("low_min") ?? "")?
+    val likely = _tv2t_parse_opt_i64(row.get("likely_min") ?? "")?
+    val high = _tv2t_parse_opt_i64(row.get("high_min") ?? "")?
+    val conf = match tracking_estimate_confidence_parse(row.get("confidence") ?? "unknown"):
+        Some(c): c
+        None: return Err("invalid estimate confidence")
+    val ureason = match tracking_unknown_reason_parse(row.get("unknown_reason") ?? ""):
+        Some(r): r
+        None: return Err("invalid unknown_reason")
+    val est = TrackingEffortEstimate(
+        item_id: rid,
+        estimate_id: eid,
+        phase: phase,
+        metric: met,
+        state: st,
+        low_min: low,
+        likely_min: likely,
+        high_min: high,
+        confidence: conf,
+        unknown_reason: ureason,
+        basis_ref: row.get("basis_ref") ?? "",
+        assessed_at: row.get("assessed_at") ?? "",
+        assessed_by: row.get("assessed_by") ?? ""
+    )
+    tracking_validate_estimate(est)?
+    Ok(est)
+
+pub fn receipt_to_row(id_col: text, r: TrackingAcceptanceReceipt) -> SdnRow:
+    val row = SdnRow.empty()
+    row.set(id_col, r.item_id)
+    row.set("criterion_id", r.criterion_id)
+    row.set("receipt_id", r.receipt_id)
+    row.set("result", tracking_receipt_outcome_to_text(r.result))
+    row.set("executed_count", "{r.executed_count}")
+    row.set("environment_id", r.environment_id)
+    row.set("execution_mode", r.execution_mode)
+    row.set("backend", r.backend)
+    row.set("stage", r.stage)
+    row.set("source_sha", r.source_sha)
+    row.set("artifact_digest", r.artifact_digest)
+    row.set("evidence_ref", r.evidence_ref)
+    row.set("recorded_at", r.recorded_at)
+    row
+
+pub fn receipt_from_row(id_col: text, row: SdnRow) -> Result<TrackingAcceptanceReceipt, text>:
+    val rid = (row.get(id_col) ?? "").trim()
+    val cid = (row.get("criterion_id") ?? "").trim()
+    val rec_id = (row.get("receipt_id") ?? "").trim()
+    if rid == "" or cid == "" or rec_id == "":
+        return Err("receipt missing {id_col}, criterion_id, or receipt_id")
+    val outcome = match tracking_receipt_outcome_parse(row.get("result") ?? ""):
+        Some(o): o
+        None: return Err("invalid receipt result")
+    val exec_n = match try_parse_int((row.get("executed_count") ?? "0").trim()):
+        Some(n): n
+        None: return Err("invalid executed_count")
+    Ok(TrackingAcceptanceReceipt(
+        item_id: rid,
+        criterion_id: cid,
+        receipt_id: rec_id,
+        result: outcome,
+        executed_count: exec_n,
+        environment_id: row.get("environment_id") ?? "",
+        execution_mode: row.get("execution_mode") ?? "",
+        backend: row.get("backend") ?? "",
+        stage: row.get("stage") ?? "",
+        source_sha: row.get("source_sha") ?? "",
+        artifact_digest: row.get("artifact_digest") ?? "",
+        evidence_ref: row.get("evidence_ref") ?? "",
+        recorded_at: row.get("recorded_at") ?? ""
+    ))
+
+pub fn disposition_to_row(id_col: text, d: TrackingDispositionRecord) -> SdnRow:
+    val row = SdnRow.empty()
+    row.set(id_col, d.item_id)
+    row.set("disposition", tracking_disposition_to_text(d.disposition))
+    row.set("accepted_receipt_set", d.accepted_receipt_set)
+    row.set("decision_ref", d.decision_ref)
+    row.set("decided_at", d.decided_at)
+    row.set("decided_by", d.decided_by)
+    row
+
+pub fn disposition_from_row(id_col: text, row: SdnRow) -> Result<TrackingDispositionRecord, text>:
+    val rid = (row.get(id_col) ?? "").trim()
+    if rid == "":
+        return Err("disposition missing {id_col}")
+    val disp = match tracking_disposition_parse(row.get("disposition") ?? ""):
+        Some(d): d
+        None: return Err("invalid disposition")
+    Ok(TrackingDispositionRecord(
+        item_id: rid,
+        disposition: disp,
+        accepted_receipt_set: row.get("accepted_receipt_set") ?? "",
+        decision_ref: row.get("decision_ref") ?? "",
+        decided_at: row.get("decided_at") ?? "",
+        decided_by: row.get("decided_by") ?? ""
+    ))
+
+pub fn blocker_to_row(id_col: text, b: TrackingBlockerRecord) -> SdnRow:
+    val row = SdnRow.empty()
+    row.set(id_col, b.item_id)
+    row.set("blocker_id", b.blocker_id)
+    row.set("kind", b.kind)
+    row.set("target_ref", b.target_ref)
+    row.set("resume_condition", b.resume_condition)
+    row.set("recorded_at", b.recorded_at)
+    row
+
+pub fn read_selectors_in_db(db: SdnDatabase, kind: TrackingKind, item_id: text) -> [TrackingScopeSelector]:
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "scope_selectors")
+    val table = match db.get_table(tname):
+        Some(t): t
+        None: return []
+    var out: [TrackingScopeSelector] = []
+    for row in table.valid_rows():
+        if (row.get(id_col) ?? "").trim() != item_id:
+            continue
+        if val Ok(s) = selector_from_row(id_col, row):
+            out.push(s)
+    out
+
+pub fn read_affected_components_in_db(db: SdnDatabase, kind: TrackingKind, item_id: text) -> [TrackingComponent]:
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "affected_components")
+    val table = match db.get_table(tname):
+        Some(t): t
+        None: return []
+    var out: [TrackingComponent] = []
+    for row in table.valid_rows():
+        if (row.get(id_col) ?? "").trim() != item_id:
+            continue
+        if val Some(comp) = tracking_component_parse(row.get("component_id") ?? ""):
+            out.push(comp)
+    out
+
+pub fn read_acceptance_in_db(db: SdnDatabase, kind: TrackingKind, item_id: text) -> [TrackingAcceptanceCriterion]:
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "acceptance")
+    val table = match db.get_table(tname):
+        Some(t): t
+        None: return []
+    var out: [TrackingAcceptanceCriterion] = []
+    for row in table.valid_rows():
+        if (row.get(id_col) ?? "").trim() != item_id:
+            continue
+        if val Ok(c) = acceptance_from_row(id_col, row):
+            out.push(c)
+    out
+
+pub fn read_latest_estimates_in_db(db: SdnDatabase, kind: TrackingKind, item_id: text) -> [TrackingEffortEstimate]:
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "effort")
+    val table = match db.get_table(tname):
+        Some(t): t
+        None: return []
+    var by_key: Dict<text, TrackingEffortEstimate> = {}
+    var keys: [text] = []
+    for row in table.valid_rows():
+        if item_id != "" and (row.get(id_col) ?? "").trim() != item_id:
+            continue
+        if val Ok(est) = effort_from_row(id_col, row):
+            val key = est.item_id + "\t" + est.phase + "\t" + tracking_estimate_metric_to_text(est.metric)
+            if not by_key.contains_key(key):
+                keys.push(key)
+            by_key[key] = est
+    var out: [TrackingEffortEstimate] = []
+    for k in keys:
+        out.push(by_key[k])
+    out
+
+pub fn read_receipts_in_db(db: SdnDatabase, kind: TrackingKind, item_id: text) -> [TrackingAcceptanceReceipt]:
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "acceptance_receipts")
+    val table = match db.get_table(tname):
+        Some(t): t
+        None: return []
+    var out: [TrackingAcceptanceReceipt] = []
+    for row in table.valid_rows():
+        if (row.get(id_col) ?? "").trim() != item_id:
+            continue
+        if val Ok(r) = receipt_from_row(id_col, row):
+            out.push(r)
+    out
+
+pub fn read_disposition_in_db(db: SdnDatabase, kind: TrackingKind, item_id: text) -> TrackingDispositionRecord?:
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "disposition")
+    val table = match db.get_table(tname):
+        Some(t): t
+        None: return None
+    var found: TrackingDispositionRecord? = None
+    for row in table.valid_rows():
+        if (row.get(id_col) ?? "").trim() != item_id:
+            continue
+        if val Ok(d) = disposition_from_row(id_col, row):
+            found = Some(d)
+    found
+
+fn _tv2t_replace_rows_for_id(mut db: SdnDatabase, tname: text, cols: [text], id_col: text, item_id: text, new_rows: [SdnRow]) -> bool:
+    if item_id.trim() == "":
+        return false
+    var table = match db.get_table_mut(tname):
+        Some(existing): existing
+        None: SdnTable.new(tname, cols)
+    if table.columns != cols:
+        return false
+    var kept: [SdnRow] = []
+    for row in table.rows:
+        if (row.get(id_col) ?? "").trim() != item_id:
+            kept.push(row)
+    for nr in new_rows:
+        kept.push(nr)
+    table.rows = kept
+    table.rebuild_index()
+    db.set_table(tname, table)
+    true
+
+pub fn upsert_selectors_in_sdn(mut db: SdnDatabase, kind: TrackingKind, item_id: text, selectors: [TrackingScopeSelector]) -> bool:
+    val id_col = v2_id_col(kind)
+    var rows: [SdnRow] = []
+    for s in selectors:
+        if not _tv2t_safe(s.group_id) or not _tv2t_safe(s.value):
+            return false
+        rows.push(selector_to_row(id_col, s))
+    _tv2t_replace_rows_for_id(db, v2_table_name(kind, "scope_selectors"), tracking_scope_selector_columns(id_col), id_col, item_id, rows)
+
+pub fn upsert_affected_components_in_sdn(mut db: SdnDatabase, kind: TrackingKind, item_id: text, comps: [TrackingComponent]) -> bool:
+    val id_col = v2_id_col(kind)
+    var rows: [SdnRow] = []
+    for c in comps:
+        val row = SdnRow.empty()
+        row.set(id_col, item_id)
+        row.set("component_id", tracking_component_to_text(c))
+        rows.push(row)
+    _tv2t_replace_rows_for_id(db, v2_table_name(kind, "affected_components"), tracking_affected_component_columns(id_col), id_col, item_id, rows)
+
+pub fn upsert_acceptance_in_sdn(mut db: SdnDatabase, kind: TrackingKind, a: TrackingAcceptanceCriterion) -> bool:
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "acceptance")
+    val cols = tracking_acceptance_columns(id_col)
+    if not _tv2t_safe(a.test_ref) or not _tv2t_safe(a.route_ref) or not _tv2t_safe(a.requirement_ref):
+        return false
+    var table = match db.get_table_mut(tname):
+        Some(existing): existing
+        None: SdnTable.new(tname, cols)
+    if table.columns != cols:
+        return false
+    var kept: [SdnRow] = []
+    for row in table.rows:
+        if (row.get(id_col) ?? "").trim() == a.item_id and (row.get("criterion_id") ?? "").trim() == a.criterion_id:
+            continue
+        kept.push(row)
+    kept.push(acceptance_to_row(id_col, a))
+    table.rows = kept
+    table.rebuild_index()
+    db.set_table(tname, table)
+    true
+
+pub fn append_effort_in_sdn(mut db: SdnDatabase, kind: TrackingKind, e: TrackingEffortEstimate) -> Result<bool, text>:
+    tracking_validate_estimate(e)?
+    if not _tv2t_safe(e.basis_ref) or not _tv2t_safe(e.assessed_at) or not _tv2t_safe(e.assessed_by):
+        return Err("estimate fields must be single-line safe")
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "effort")
+    val cols = tracking_effort_columns(id_col)
+    var table = match db.get_table_mut(tname):
+        Some(existing): existing
+        None: SdnTable.new(tname, cols)
+    if table.columns != cols:
+        return Err("schema mismatch for {tname}")
+    table.add_row(effort_to_row(id_col, e))
+    db.set_table(tname, table)
+    Ok(true)
+
+pub fn append_receipt_in_sdn(mut db: SdnDatabase, kind: TrackingKind, r: TrackingAcceptanceReceipt) -> bool:
+    if r.item_id.trim() == "" or r.criterion_id.trim() == "" or r.receipt_id.trim() == "":
+        return false
+    val id_col = v2_id_col(kind)
+    val tname = v2_table_name(kind, "acceptance_receipts")
+    val cols = tracking_receipt_columns(id_col)
+    var table = match db.get_table_mut(tname):
+        Some(existing): existing
+        None: SdnTable.new(tname, cols)
+    if table.columns != cols:
+        return false
+    table.add_row(receipt_to_row(id_col, r))
+    db.set_table(tname, table)
+    true
+
+pub fn upsert_disposition_in_sdn(mut db: SdnDatabase, kind: TrackingKind, d: TrackingDispositionRecord) -> bool:
+    val id_col = v2_id_col(kind)
+    _tv2t_replace_rows_for_id(db, v2_table_name(kind, "disposition"), tracking_disposition_columns(id_col), id_col, d.item_id, [disposition_to_row(id_col, d)])
+
+fn _tv2t_check_table_base(db: SdnDatabase, tname: text, cols: [text], id_col: text, primary_ids: Dict<text, bool>, db_name: text) -> (SdnTable?, [DbIssue]):
+    var issues: [DbIssue] = []
+    val table = match db.get_table(tname):
+        Some(t): t
+        None: return (None, issues)
+    for issue in check_required_fields(table, cols, db_name):
+        issues.push(issue)
+    if table.columns != cols:
+        issues.push(DbIssue(db_name: db_name, severity: "error", issue_type: "schema_mismatch", message: "Table '{tname}' columns mismatch v2 schema", auto_fixable: false))
+        return (None, issues)
+    for issue in check_empty_required(table, id_col, db_name):
+        issues.push(issue)
+    for row in table.valid_rows():
+        val rid = (row.get(id_col) ?? "").trim()
+        if rid != "" and not primary_ids.contains_key(rid):
+            issues.push(DbIssue(db_name: db_name, severity: "error", issue_type: "orphan_ref", message: "Table '{tname}': '{id_col}' references unknown id '{rid}'", auto_fixable: false))
+    (Some(table), issues)
+
+pub fn validate_v2_aux_tables(db: SdnDatabase, kind: TrackingKind, primary_ids: Dict<text, bool>, db_name: text) -> [DbIssue]:
+    var issues: [DbIssue] = []
+    val id_col = v2_id_col(kind)
+
+    val (sel_t, sel_base) = _tv2t_check_table_base(db, v2_table_name(kind, "scope_selectors"), tracking_scope_selector_columns(id_col), id_col, primary_ids, db_name)
+    for i in sel_base: issues.push(i)
+    if val Some(t) = sel_t:
+        for row in t.valid_rows():
+            if val Err(why) = selector_from_row(id_col, row):
+                issues.push(DbIssue(db_name: db_name, severity: "error", issue_type: "invalid_enum", message: "{t.name}: {why}", auto_fixable: false))
+
+    val (aff_t, aff_base) = _tv2t_check_table_base(db, v2_table_name(kind, "affected_components"), tracking_affected_component_columns(id_col), id_col, primary_ids, db_name)
+    for i in aff_base: issues.push(i)
+    if val Some(t) = aff_t:
+        for row in t.valid_rows():
+            val cid = row.get("component_id") ?? ""
+            if not tracking_component_parse(cid).?:
+                issues.push(DbIssue(db_name: db_name, severity: "error", issue_type: "invalid_enum", message: "{t.name}: invalid component_id '{cid}'", auto_fixable: false))
+
+    val (acc_t, acc_base) = _tv2t_check_table_base(db, v2_table_name(kind, "acceptance"), tracking_acceptance_columns(id_col), id_col, primary_ids, db_name)
+    for i in acc_base: issues.push(i)
+    if val Some(t) = acc_t:
+        for row in t.valid_rows():
+            if val Err(why) = acceptance_from_row(id_col, row):
+                issues.push(DbIssue(db_name: db_name, severity: "error", issue_type: "invalid_enum", message: "{t.name}: {why}", auto_fixable: false))
+
+    val (eff_t, eff_base) = _tv2t_check_table_base(db, v2_table_name(kind, "effort"), tracking_effort_columns(id_col), id_col, primary_ids, db_name)
+    for i in eff_base: issues.push(i)
+    if val Some(t) = eff_t:
+        for row in t.valid_rows():
+            if val Err(why) = effort_from_row(id_col, row):
+                issues.push(DbIssue(db_name: db_name, severity: "error", issue_type: "invalid_enum", message: "{t.name}: {why}", auto_fixable: false))
+
+    val (rec_t, rec_base) = _tv2t_check_table_base(db, v2_table_name(kind, "acceptance_receipts"), tracking_receipt_columns(id_col), id_col, primary_ids, db_name)
+    for i in rec_base: issues.push(i)
+    if val Some(t) = rec_t:
+        for row in t.valid_rows():
+            if val Err(why) = receipt_from_row(id_col, row):
+                issues.push(DbIssue(db_name: db_name, severity: "error", issue_type: "invalid_enum", message: "{t.name}: {why}", auto_fixable: false))
+
+    val (disp_t, disp_base) = _tv2t_check_table_base(db, v2_table_name(kind, "disposition"), tracking_disposition_columns(id_col), id_col, primary_ids, db_name)
+    for i in disp_base: issues.push(i)
+    if val Some(t) = disp_t:
+        for row in t.valid_rows():
+            if val Err(why) = disposition_from_row(id_col, row):
+                issues.push(DbIssue(db_name: db_name, severity: "error", issue_type: "invalid_enum", message: "{t.name}: {why}", auto_fixable: false))
+
+    val (_blk_t, blk_base) = _tv2t_check_table_base(db, v2_table_name(kind, "blockers"), tracking_blocker_columns(id_col), id_col, primary_ids, db_name)
+    for i in blk_base: issues.push(i)
+
+    issues
+
+export v2_prefix, v2_id_col, v2_table_name, v2_side_table_names
+export selector_to_row, selector_from_row
+export acceptance_to_row, acceptance_from_row
+export effort_to_row, effort_from_row
+export receipt_to_row, receipt_from_row
+export disposition_to_row, disposition_from_row, blocker_to_row
+export read_selectors_in_db, read_affected_components_in_db
+export read_acceptance_in_db, read_latest_estimates_in_db
+export read_receipts_in_db, read_disposition_in_db
+export upsert_selectors_in_sdn, upsert_affected_components_in_sdn
+export upsert_acceptance_in_sdn, append_effort_in_sdn
+export append_receipt_in_sdn, upsert_disposition_in_sdn
+export validate_v2_aux_tables

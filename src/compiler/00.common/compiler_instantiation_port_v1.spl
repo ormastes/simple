@@ -1,0 +1,187 @@
+# Compiler Instantiation Port v1 (Pure Interface in 00.common / compiler_front)
+#
+# Decouples 70.backend/linker/obj_taker.spl (compiler_codegen) from
+# 99.loader/loader/compiler_sffi.spl (compiler_driver), breaking the upward
+# cross-pack edge so the 6 compiler DSOs form a strict acyclic DAG.
+#
+# Pure interface module: zero imports outside 00.common / simple_common,
+# zero `Any`, zero `nil`, zero direct `rt_*` calls.
+
+pub const COMPILER_INSTANTIATION_PORT_SCHEMA_V1: text = "simple.compiler-instantiation-port/v1"
+
+# reason: Port DTO mirrors wire TypeInfo metadata flags across DSO pack boundary
+@allow(primitive_api)
+pub struct InstantiationTypeInfoV1:
+    """Pure type-metadata descriptor passed across the instantiation port."""
+    kind: text
+    name: text
+    has_bits: bool
+    bits: i64
+    has_signed: bool
+    signed: bool
+    has_lanes: bool
+    lanes: i64
+    args: [InstantiationTypeInfoV1]
+    has_elem: bool
+    elem: [InstantiationTypeInfoV1]
+
+# reason: Port DTO carries numeric parameter index flag across DSO pack boundary
+@allow(primitive_api)
+pub struct InstantiationTypeHintV1:
+    """Type inference hint supplied at a generic template instantiation site."""
+    source: text
+    has_param_index: bool
+    param_index: i64
+    ty: InstantiationTypeInfoV1
+
+# reason: Port DTO carries boolean return-type presence across DSO pack boundary
+@allow(primitive_api)
+pub struct InstantiationTemplateMetaV1:
+    """Template signature metadata for inference and instantiation."""
+    name: text
+    type_params: [text]
+    param_types: [InstantiationTypeInfoV1]
+    has_return_type: bool
+    return_type: InstantiationTypeInfoV1
+
+# reason: Port DTO returns compilation success flag across DSO pack boundary
+@allow(primitive_api)
+pub struct InstantiationResultV1:
+    """Result of instantiating a generic template into bytecode."""
+    success: bool
+    code: [u8]
+    has_error: bool
+    error: text
+
+# reason: Port handle wrapper pairs opaque i64 handle with liveness flag
+@allow(primitive_api)
+pub struct InstantiationContextHandleV1:
+    """Opaque handle to a provider-owned instantiation context."""
+    handle: i64
+    alive: bool
+
+pub struct CompilerInstantiationPortV1:
+    """Typed port contract implemented by 99.loader/loader/compiler_sffi.spl
+    and consumed by 70.backend/linker/obj_taker.spl without upward imports."""
+    name: text
+    create_context_fn: fn() -> i64
+    destroy_context_fn: fn(i64)
+    infer_types_fn: fn(i64, text, text) -> text
+    instantiate_template_fn: fn(i64, text, text) -> text
+    instantiate_template_typed_fn: fn(i64, text, [text], [InstantiationTypeInfoV1]) -> InstantiationResultV1
+    check_types_fn: fn(i64, [u8]) -> bool
+
+pub fn instantiation_default_type_info_v1() -> InstantiationTypeInfoV1:
+    InstantiationTypeInfoV1(
+        kind: "int",
+        name: "i64",
+        has_bits: true,
+        bits: 64,
+        has_signed: true,
+        signed: true,
+        has_lanes: false,
+        lanes: 0,
+        args: [],
+        has_elem: false,
+        elem: []
+    )
+
+fn _noop_create_context() -> i64:
+    0
+
+fn _noop_destroy_context(handle: i64):
+    ()
+
+fn _noop_infer_types(handle: i64, template_json: text, hints_json: text) -> text:
+    '{"error": "CompilerInstantiationPortV1 provider not bound"}'
+
+fn _noop_instantiate_template(handle: i64, template_json: text, types_json: text) -> text:
+    '{"success": false, "error": "CompilerInstantiationPortV1 provider not bound"}'
+
+fn _noop_instantiate_template_typed(
+    handle: i64,
+    template_name: text,
+    type_params: [text],
+    types: [InstantiationTypeInfoV1]
+) -> InstantiationResultV1:
+    InstantiationResultV1(
+        success: false,
+        code: [],
+        has_error: true,
+        error: "CompilerInstantiationPortV1 provider not bound"
+    )
+
+fn _noop_check_types(handle: i64, code: [u8]) -> bool:
+    false
+
+pub fn compiler_instantiation_port_noop_v1() -> CompilerInstantiationPortV1:
+    """Return a fail-closed unbound port instance."""
+    CompilerInstantiationPortV1(
+        name: "noop",
+        create_context_fn: _noop_create_context,
+        destroy_context_fn: _noop_destroy_context,
+        infer_types_fn: _noop_infer_types,
+        instantiate_template_fn: _noop_instantiate_template,
+        instantiate_template_typed_fn: _noop_instantiate_template_typed,
+        check_types_fn: _noop_check_types
+    )
+
+# reason: Opaque handle constructor matching existing i64 context handle ABI
+@allow(primitive_api)
+pub fn compiler_instantiation_create_context_v1(port: CompilerInstantiationPortV1) -> InstantiationContextHandleV1:
+    val h = port.create_context_fn()
+    InstantiationContextHandleV1(handle: h, alive: h > 0)
+
+# reason: Opaque handle destructor matching existing i64 context handle ABI
+@allow(primitive_api)
+pub fn compiler_instantiation_destroy_context_v1(port: CompilerInstantiationPortV1, handle: i64):
+    port.destroy_context_fn(handle)
+
+# reason: Wire JSON type-inference entrypoint over opaque i64 context handle
+@allow(primitive_api)
+pub fn compiler_instantiation_infer_types_v1(
+    port: CompilerInstantiationPortV1,
+    handle: i64,
+    template_json: text,
+    hints_json: text
+) -> text:
+    port.infer_types_fn(handle, template_json, hints_json)
+
+# reason: Wire JSON template instantiation entrypoint over opaque i64 context handle
+@allow(primitive_api)
+pub fn compiler_instantiation_instantiate_template_v1(
+    port: CompilerInstantiationPortV1,
+    handle: i64,
+    template_json: text,
+    types_json: text
+) -> text:
+    port.instantiate_template_fn(handle, template_json, types_json)
+
+# reason: Typed in-process template instantiation entrypoint over opaque i64 handle
+@allow(primitive_api)
+pub fn compiler_instantiation_instantiate_typed_v1(
+    port: CompilerInstantiationPortV1,
+    handle: i64,
+    template_name: text,
+    type_params: [text],
+    types: [InstantiationTypeInfoV1]
+) -> InstantiationResultV1:
+    port.instantiate_template_typed_fn(handle, template_name, type_params, types)
+
+# reason: Bytecode verifier predicate matching existing bool return ABI
+@allow(primitive_api)
+pub fn compiler_instantiation_check_types_v1(
+    port: CompilerInstantiationPortV1,
+    handle: i64,
+    code: [u8]
+) -> bool:
+    port.check_types_fn(handle, code)
+
+export COMPILER_INSTANTIATION_PORT_SCHEMA_V1
+export InstantiationTypeInfoV1, InstantiationTypeHintV1
+export InstantiationTemplateMetaV1, InstantiationResultV1, InstantiationContextHandleV1
+export CompilerInstantiationPortV1
+export instantiation_default_type_info_v1, compiler_instantiation_port_noop_v1
+export compiler_instantiation_create_context_v1, compiler_instantiation_destroy_context_v1
+export compiler_instantiation_infer_types_v1, compiler_instantiation_instantiate_template_v1
+export compiler_instantiation_instantiate_typed_v1, compiler_instantiation_check_types_v1

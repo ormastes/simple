@@ -1,0 +1,74 @@
+#!/bin/sh
+# check-docker-memory-cap.shs — guard against uncapped container launches.
+#
+# Root cause of the 2026-06-14 host OOM: a `docker create … sleep infinity`
+# in container_adapter.spl had no --memory limit, so a leaking `simple`
+# (no GC) grew to ~117 GB and triggered repeated global OOM kills, taking
+# down the agent session. See doc/08_tracking/bug/simple_runaway_oom_host_crash_2026-06-14.md
+#
+# Scan literal shell launches (including continuations) and Simple command
+# strings. Keep the cap on the launcher itself, not a later builder line.
+# Exit 0 = capped, 1 = missing limit, 2 = incomplete or empty scan.
+set -eu
+cd "$(dirname "$0")/../.." || exit 2
+export LC_ALL=C
+
+launcher='(docker|podman|[{]rt[}]|[$][{]?(rt|RUNTIME|runtime)[}]?)[[:space:]]+(run|create)[[:space:]]'
+candidates=$(grep -rIlE --include='*.shs' --include='*.sh' --include='*.spl' \
+    --exclude-dir=vendor --exclude-dir=build --exclude-dir=.claude \
+    "$launcher" scripts src/app src/lib) || {
+    echo "ERROR: scan failed or nothing was checked" >&2
+    exit 2
+}
+
+checked=0
+failed=0
+while IFS= read -r file; do
+    result=$(awk -v launcher="$launcher" '
+    function inspect(cmd, line,    cap) {
+        # Ignore prose, comments and diagnostic strings.
+        if (cmd ~ /^[[:space:]]*(#|echo[[:space:]]|printf[[:space:]])/) return
+        if (!match(cmd, launcher)) return
+        if (RSTART > 1 && substr(cmd, RSTART-1, 1) !~ /[[:space:]("=]/) return
+        if (substr(cmd, 1, RSTART-1) ~ /="[A-Z]+: /) return
+        checked++
+        cmd = substr(cmd, RSTART+RLENGTH)
+        sub(/[[:space:]]+#.*/, "", cmd)
+        if (cmd ~ /[{]self[.]resource_flags[}]/) return
+        if (match(cmd, /(^|[[:space:]])--memory(=|[[:space:]]+)[^[:space:]]+/)) {
+            cap = substr(cmd, RSTART, RLENGTH)
+            sub(/^.*--memory(=|[[:space:]]+)/, "", cap)
+            gsub(/"/, "", cap)
+            if (cap ~ /^[1-9][0-9]*[bBkKmMgG]?$/ || cap ~ /^[$][A-Za-z_][A-Za-z_0-9]*$/ || cap ~ /^[$][{][A-Za-z_][A-Za-z_0-9]*(:-[1-9][0-9]*[bBkKmMgG]?)?[}]$/) return
+        }
+        print FILENAME ":" line
+    }
+    {
+        if (buf == "") first = NR
+        buf = buf $0
+        if (sub(/\\$/, "", buf)) next
+        n = split(buf, parts, /;|&&|[|]/)
+        for (i=1; i<=n; i++) inspect(parts[i], first)
+        buf = ""
+    }
+    END { if (buf != "") exit 2; print checked+0 }
+    ' "$file") || { echo "ERROR: cannot inspect $file" >&2; exit 2; }
+    count=$(printf '%s\n' "$result" | tail -1)
+    checked=$((checked + count))
+    if [ "$result" != "$count" ]; then
+        printf '%s\n' "$result" | sed '$d' >&2
+        failed=1
+    fi
+done <<LIST
+$candidates
+LIST
+
+if [ "$checked" -eq 0 ]; then
+    echo "ERROR: nothing was checked" >&2
+    exit 2
+fi
+if [ "$failed" -ne 0 ]; then
+    echo "FAIL: missing container --memory limit in launcher(s) above" >&2
+    exit 1
+fi
+echo "PASS: $checked container launchers checked for memory limits"

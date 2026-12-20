@@ -1,0 +1,92 @@
+# SimpleScript VM: recursion is exact up to the depth limit and an exceeded
+# limit is a visible error, never a silently wrong value; `%` on floats keeps
+# the fraction (sign of the dividend, like JS).
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_text_content}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+fn _ss_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><div id='out'>init</div></body></html>"), true)
+    vm
+
+fn _ss_fib_logs(n: i64) -> [text]:
+    var vm = _ss_vm()
+    val ok = vm.execute("fn fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\nprint(fib({n}))")
+    if not ok:
+        return ["error:" + vm.error]
+    vm.logs
+
+describe "SimpleScript VM recursion":
+    it "computes fib(8) and fib(10) exactly":
+        expect(_ss_fib_logs(8)).to_equal(["21"])
+        expect(_ss_fib_logs(10)).to_equal(["55"])
+
+    it "computes fib(15) exactly":
+        expect(_ss_fib_logs(15)).to_equal(["610"])
+
+    it "reports runaway recursion as an error instead of a wrong value":
+        var vm = _ss_vm()
+        val ok = vm.execute("fn down(n):\n    return down(n + 1) + 1\nval out = document.getElementById(\"out\")\nout.textContent = \"r={{down(0)}}\"")
+        expect(ok).to_equal(false)
+        expect(vm.error.contains("depth")).to_equal(true)
+        expect(be_dom_get_text_content(be_dom_find_by_id(vm.dom, "out").unwrap())).to_equal("init")
+
+describe "SimpleScript VM float modulo":
+    it "keeps the fraction and the dividend sign":
+        var vm = _ss_vm()
+        val _ = vm.execute("print(5.5 % 2.0)\nprint(-5.5 % 2.0)\nprint(7.5 % 2)\nprint(7 % 3)\nvar x = 5.5\nx %= 2.0\nprint(x)")
+        expect(vm.logs).to_equal(["1.5", "-1.5", "1.5", "1", "1.5"])
+
+    it "computes a float remainder whose quotient exceeds i64":
+        var vm = _ss_vm()
+        val _ = vm.execute("print(100000000000000000000.0 % 7.0)")
+        expect(vm.logs).to_equal(["2"])
+
+    it "returns NaN for finite % NaN and preserves the dividend for finite % +/-Inf":
+        var vm = _ss_vm()
+        val _ = vm.execute("val inf = Math.pow(10.0, 400.0)\nval nan = inf - inf\nval r_nan = 5.5 % nan\nval r_pos_inf = 5.5 % inf\nval r_neg_inf = -5.5 % (0.0 - inf)\nprint(r_nan != r_nan)\nprint(r_pos_inf)\nprint(r_neg_inf)")
+        expect(vm.logs).to_equal(["true", "5.5", "-5.5"])
+
+describe "SimpleScript VM writes nothing after a depth overflow":
+    it "leaves a list element unchanged when its index expression overflows":
+        var vm = _ss_vm()
+        val ok = vm.execute("fn down(n):\n    return down(n + 1) + 1\nvar a = [1, 2]\na[down(0)] = 9")
+        expect(ok).to_equal(false)
+        expect(vm.var_values[vm.var_index["a"]].items[0].as_int()).to_equal(1)
+
+    it "adds no map key when its key expression overflows":
+        var vm = _ss_vm()
+        val ok = vm.execute("fn down(n):\n    return down(n + 1) + 1\nvar m = {\"k\": 1}\nm[down(0)] = 9")
+        expect(ok).to_equal(false)
+        expect(vm.map_keys_store[vm.var_values[vm.var_index["m"]].node_id]).to_equal(["k"])
+
+    it "sets no property when the receiver expression overflows":
+        var vm = _ss_vm()
+        val ok = vm.execute("fn down(n):\n    return down(n + 1) + 1\nvar els = [document.getElementById(\"out\")]\nels[down(0)].textContent = \"x\"")
+        expect(ok).to_equal(false)
+        expect(be_dom_get_text_content(be_dom_find_by_id(vm.dom, "out").unwrap())).to_equal("init")
+
+    it "registers no listener when the event name overflows":
+        var vm = _ss_vm()
+        val ok = vm.execute("fn down(n):\n    return down(n + 1) + 1\nval out = document.getElementById(\"out\")\nout.addEventListener(down(0), fn(ev):\n    print(1)\n)")
+        expect(ok).to_equal(false)
+        expect(vm.listeners.len()).to_equal(0)
+
+    it "reports an overflow per dispatch and clears it on the next clean one":
+        var vm = _ss_vm()
+        val _ = vm.execute("fn down(n):\n    return down(n + 1) + 1\nval out = document.getElementById(\"out\")\nout.addEventListener(\"click\", fn(ev):\n    print(down(0))\n)\nout.addEventListener(\"keyup\", fn(ev):\n    print(\"ok\")\n)")
+        val oid = be_dom_find_by_id(vm.dom, "out").unwrap().node_id
+        val _ = vm.dispatch_event("click", oid, [oid], true, 0, 0, 0, 0, "", "", "", false, false)
+        expect(vm.error.contains("depth")).to_equal(true)
+        expect(vm.logs).to_equal([])
+        val _ = vm.dispatch_event("keyup", oid, [oid], true, 0, 0, 0, 0, "", "", "", false, false)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["ok"])
+
+describe "SimpleScript VM text units are bytes":
+    it "measures and indexes non-ASCII text in bytes":
+        var vm = _ss_vm()
+        val _ = vm.execute("val s = \"héllo\"\nprint(s.length)\nprint(s.len())\nprint(s[0])\nprint(s[5])")
+        expect(vm.logs).to_equal(["6", "6", "h", "o"])

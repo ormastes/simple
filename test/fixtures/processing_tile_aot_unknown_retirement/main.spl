@@ -1,0 +1,64 @@
+"""Exercise ambiguous legacy AOT submission through a real mapped host-only child."""
+
+use common.kernel_plugin.ids.{KpfDigest256, KpfId128}
+use std.common.processing.tile_aot_admission_v1.*
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.processing.tile_aot_call_v1.{ProcessingTileAotInvocationV1, ProcessingTileAotCallOutcomeV1}
+use std.nogc_sync_mut.kernel_plugin.generation.{KpfGenerationTable}
+use std.nogc_sync_mut.kernel_plugin.status.{KpfSyncStatus}
+use std.nogc_sync_mut.sffi.dynamic.{DynLib}
+use std.nogc_sync_mut.sffi.dynlib_generation_v1.{DynlibGenerationHostV1}
+
+fn main() -> i32:
+    # Run from the directory containing the fixture's liblegacy_tile_child.so.
+    val lib = unsafe(capabilities: [ffi]):
+        DynLib.open("./liblegacy_tile_child.so")
+    val host = DynlibGenerationHostV1.create(KpfGenerationTable.create(4u32, 4u32))
+    val provider = KpfId128(hi: 1u64, lo: 2u64)
+    val composition = KpfDigest256(w0: 1u64, w1: 2u64, w2: 3u64, w3: 4u64)
+    val published = host.publish(lib, provider, composition, 1u64)
+    assert(published.status == KpfSyncStatus.Ok)
+    val lease = host.begin_generation_call_v1(published.current).unwrap()
+
+    val capability = ProcessingTileAotCapabilityV1(schema_version: 1u32,
+        producer_identity: "test.mock-tile-legacy", target_identity: "host-only",
+        operation: ProcessingTileAotOperationV1.F16F16F32Gemm,
+        layout: ProcessingTileAotLayoutV1.CompactRowMajor,
+        numerics: ProcessingTileAotNumericsV1.IntegralF32AnyOrder,
+        zero: ProcessingTileAotZeroV1.CanonicalPositive, tile_rows: 1, tile_cols: 1,
+        inner_step: 1, max_rows: 1, max_cols: 1, max_depth: 1)
+    val inspect = unsafe(capabilities: [ffi, raw_ptr]):
+        lib.sym("simple_cutlass_gemm_inspect_v1")
+    val submit = unsafe(capabilities: [ffi, raw_ptr]):
+        lib.sym("simple_cutlass_gemm_submit_v1")
+    assert(inspect > 0 and submit > 0)
+    var invocation = unsafe(capabilities: [ffi, raw_ptr]):
+        ProcessingTileAotInvocationV1.adopt(host, lease, capability, inspect, submit, 0, 0)
+
+    val input = ProcessingTileF16View(values: [0x3c00u16], rows: 1, cols: 1,
+        offset: 0, row_stride: 1)
+    val ir = ProcessingTileGemmIr(left: input, right: input,
+        tile_rows: 1, tile_cols: 1, inner_step: 1, relu: false)
+    val attempted = unsafe(capabilities: [ffi, raw_ptr]):
+        invocation.submit(ir, 1, 2, 3, 4, 1)
+    match attempted:
+        case ProcessingTileAotCallOutcomeV1.Unknown: pass
+        case _: panic("ambiguous native launch did not return Unknown")
+
+    val retried = unsafe(capabilities: [ffi, raw_ptr]):
+        invocation.submit(ir, 1, 2, 3, 4, 1)
+    match retried:
+        case ProcessingTileAotCallOutcomeV1.Rejected(reason):
+            assert(reason == "tile-aot-launch-completion-unknown")
+        case _: panic("ambiguous launch was retried")
+    assert(invocation.needs_native_retirement())
+    assert(not invocation.retire())
+    val retained = host.table.view(published.current)
+    assert(retained.status == KpfSyncStatus.Ok and retained.active and retained.pin_count == 1u32)
+    val inspections = unsafe(capabilities: [ffi, raw_ptr]):
+        lib.call0("fixture_tile_inspections")
+    val submissions = unsafe(capabilities: [ffi, raw_ptr]):
+        lib.call0("fixture_tile_submissions")
+    assert(inspections == 1 and submissions == 1)
+    print("PASS ambiguous Tile AOT submission suppresses retry and retains the image pin")
+    0

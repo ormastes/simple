@@ -1,0 +1,55 @@
+# @cover src/app/container_packaging/build.spl 80%
+use std.spec.*
+use app.container_packaging.{cli_container_build}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_exists, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use app.io.file_ops.{path_absolute}
+
+fn _make_temp_dir(tag: text) -> text:
+    dir_create_all("build/test-artifacts")
+    val owned = secure_temp_dir_raw("build/test-artifacts", "cbuild-" + tag + "-")
+    expect(owned == "").to_equal(false)
+    path_absolute(owned).replace("\\", "/")
+
+describe "app.container_packaging.build cli_container_build":
+    it "returns 0 for --help without writing a Dockerfile":
+        val dir = _make_temp_dir("help")
+        val target = dir + "/Dockerfile.unused"
+        val rc = cli_container_build(["--output", target, "--help"])
+        expect(rc).to_equal(0)
+        expect(file_exists(target)).to_equal(false)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "generates a web Dockerfile with custom port and output path":
+        val dir = _make_temp_dir("web")
+        val target = dir + "/Dockerfile.web"
+        val rc = cli_container_build(["--output", target, "--port", "3000", "--type", "web"])
+        expect(rc).to_equal(0)
+        expect(file_exists(target)).to_equal(true)
+        val content = file_read(target)
+        expect(content).to_contain("RUN simple web build")
+        expect(content).to_contain("EXPOSE 3000")
+        expect(content).to_contain("CMD [\"simple\", \"web\", \"serve\", \"app.swa\", \"--port\", \"3000\"]")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "generates a service Dockerfile using --key=value flags":
+        val dir = _make_temp_dir("svc")
+        val target = dir + "/Dockerfile.svc"
+        val rc = cli_container_build(["--output=" + target, "--port=9090", "--type=service"])
+        expect(rc).to_equal(0)
+        expect(file_exists(target)).to_equal(true)
+        val content = file_read(target)
+        expect(content).to_contain("RUN simple build --release")
+        expect(content).to_contain("EXPOSE 9090")
+        expect(content).to_contain("CMD [\"/app/simple\", \"run\"]")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "generates a cli Dockerfile with ENTRYPOINT":
+        val dir = _make_temp_dir("cli")
+        val target = dir + "/Dockerfile.cli"
+        val rc = cli_container_build(["-o", target, "--type", "cli"])
+        expect(rc).to_equal(0)
+        expect(file_exists(target)).to_equal(true)
+        val content = file_read(target)
+        expect(content).to_contain("ENTRYPOINT [\"/app/simple\"]")
+        expect(dir_remove_all(dir)).to_equal(true)

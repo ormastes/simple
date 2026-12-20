@@ -1,0 +1,135 @@
+# reason: SOSIX process session POSIX executor models PIDs, timeouts, exit codes, and byte limits
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+"""SOSIX POSIX Process Session Executor V1.
+
+Wires the pure `evaluate_process_session_v1` policy evaluator to real host
+process execution (`sosix_run_bounded_checked`) and async spawn/kill/reap
+(`sosix_spawn_checked`, `sosix_is_running`, `sosix_kill`, `process_wait`)
+without calling `rt_env_get`, `rt_process_run`, or `rt_process_run_timeout`.
+"""
+
+use std.nogc_async_mut.sosix.host_facade.{
+    SosixRun, sosix_host_os, sosix_run_bounded_checked,
+    sosix_spawn_checked, sosix_is_running, sosix_kill
+}
+use std.nogc_async_mut.sosix.process_session_v1.{
+    ProcessSessionBackendKindV1, ProcessSessionPolicyV1,
+    ProcessTreeSampleV1, ProcessSessionReceiptV1,
+    select_session_backend_for_os_v1, evaluate_process_session_v1
+}
+use std.nogc_sync_mut.io.process_ops.{process_wait}
+use std.nogc_sync_mut.io.external_text_io.{io_text_error_message}
+
+pub struct SosixSessionExecResultV1:
+    receipt: ProcessSessionReceiptV1
+    stdout: text
+    stderr: text
+    root_pid: i64
+    spawned_alive_before_kill: bool
+    killed_cleanly: bool
+    wait_status: i64
+
+fn _select_host_session_backend() -> Result<ProcessSessionBackendKindV1, text>:
+    select_session_backend_for_os_v1(sosix_host_os())
+
+pub fn sosix_exec_bounded_session_v1(
+    session_id: text,
+    cmd: text,
+    args: [text],
+    timeout_ms: i64,
+    max_output_bytes: i64
+) -> Result<SosixSessionExecResultV1, text>:
+    val backend = _select_host_session_backend()?
+    val policy = ProcessSessionPolicyV1(
+        backend: backend,
+        session_id: session_id,
+        timeout_ms: timeout_ms,
+        max_output_bytes: max_output_bytes,
+        max_tree_memory_kib: 0,
+        kill_descendants_on_exit: true,
+        forbid_breakaway: true
+    )
+    val run_res = sosix_run_bounded_checked(cmd, args, timeout_ms, max_output_bytes)
+    if run_res.is_err():
+        return Err(io_text_error_message(run_res.unwrap_err()))
+    val run: SosixRun = run_res.unwrap()
+    val timed_out = timeout_ms > 0 and (
+        run.exit_code == 124 or run.exit_code == -2 or
+        (run.exit_code == -1 and run.stderr.contains("timed out"))
+    )
+    val total_bytes = run.stdout.byte_len() + run.stderr.byte_len()
+    val sample = ProcessTreeSampleV1(
+        root_pid: 0,
+        child_pids: [],
+        grandchild_pids: [],
+        exit_code: run.exit_code,
+        timed_out: timed_out,
+        interrupted: false,
+        output_bytes: total_bytes,
+        peak_tree_kib: 0,
+        survivor_pids: []
+    )
+    val receipt = evaluate_process_session_v1(policy, sample)
+    Ok(SosixSessionExecResultV1(
+        receipt: receipt,
+        stdout: run.stdout,
+        stderr: run.stderr,
+        root_pid: 0,
+        spawned_alive_before_kill: false,
+        killed_cleanly: false,
+        wait_status: receipt.exit_code
+    ))
+
+pub fn sosix_spawn_and_reap_session_v1(
+    session_id: text,
+    cmd: text,
+    args: [text],
+    timeout_ms: i64,
+    wait_after_kill_ms: i64
+) -> Result<SosixSessionExecResultV1, text>:
+    val backend = _select_host_session_backend()?
+    val policy = ProcessSessionPolicyV1(
+        backend: backend,
+        session_id: session_id,
+        timeout_ms: timeout_ms,
+        max_output_bytes: 65536,
+        max_tree_memory_kib: 0,
+        kill_descendants_on_exit: true,
+        forbid_breakaway: true
+    )
+    val spawn_res = sosix_spawn_checked(cmd, args)
+    if spawn_res.is_err():
+        return Err(io_text_error_message(spawn_res.unwrap_err()))
+    val pid = spawn_res.unwrap()
+    val alive_before = sosix_is_running(pid)
+    val kill_ok = sosix_kill(pid)
+    val wait_status = process_wait(pid, wait_after_kill_ms)
+    val alive_after = sosix_is_running(pid)
+    val survivors: [i64] = if alive_after: [pid] else: []
+    val sample = ProcessTreeSampleV1(
+        root_pid: pid,
+        child_pids: [pid],
+        grandchild_pids: [],
+        exit_code: wait_status,
+        timed_out: false,
+        interrupted: false,
+        output_bytes: 0,
+        peak_tree_kib: 0,
+        survivor_pids: survivors
+    )
+    val receipt = evaluate_process_session_v1(policy, sample)
+    val killed_cleanly = kill_ok and not alive_after and receipt.survivor_count == 0
+    Ok(SosixSessionExecResultV1(
+        receipt: receipt,
+        stdout: "",
+        stderr: "",
+        root_pid: pid,
+        spawned_alive_before_kill: alive_before,
+        killed_cleanly: killed_cleanly,
+        wait_status: wait_status
+    ))
+
+export SosixSessionExecResultV1
+export sosix_exec_bounded_session_v1, sosix_spawn_and_reap_session_v1

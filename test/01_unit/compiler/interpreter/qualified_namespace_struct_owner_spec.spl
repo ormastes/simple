@@ -1,0 +1,69 @@
+"""
+Prevention spec for `p1_qualified_check_result_constructor_selects_lean_owner_2026_11_30`:
+qualified namespace constructor lookup (`checker.CheckResult(...)`) must select
+the imported namespace module's own `CheckResult` struct, even when a same-named
+Lean `verification_checker.CheckResult` is registered later in the flat table.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.core.ast.{ast_reset, decl_struct_def}
+use compiler.core.interpreter.eval_tables.{
+    func_import_binding_register,
+    func_import_binding_reset,
+    func_module_namespace_register,
+    struct_decl_is_shared_name,
+    struct_resolve_module_member_for_caller,
+    struct_table_lookup,
+    struct_table_register,
+    struct_table_register_owned,
+    struct_table_reset
+}
+
+val CHECKER_OWNER: text = "src/compiler/90.tools/verify/checker.spl"
+val LEAN_OWNER: text = "src/compiler_rust/lib/std/src/verification/lean/verification_checker.spl"
+val FACADE_OWNER: text = "src/compiler/90.tools/verify/__init__.spl"
+val CALLER_OWNER: text = "test/00_formal_verification/compiler/tool_checker_spec.spl"
+
+fn _setup_two_check_results() -> (i64, i64):
+    ast_reset()
+    struct_table_reset()
+    func_import_binding_reset()
+    val compiler_id = decl_struct_def("CheckResult", [], [], [], [], 0)
+    val lean_id = decl_struct_def("CheckResult", [], [], [], [], 0)
+    struct_table_register("CheckResult", compiler_id)
+    struct_table_register_owned(CHECKER_OWNER, "CheckResult", compiler_id)
+    struct_table_register("CheckResult", lean_id)
+    struct_table_register_owned(LEAN_OWNER, "CheckResult", lean_id)
+    (compiler_id, lean_id)
+
+describe "qualified namespace struct constructor owner resolution":
+    it "resolves checker.CheckResult to compiler checker even when Lean CheckResult overwrites the flat table":
+        step("register compiler CheckResult then Lean CheckResult, and bind checker namespace")
+        val ids = _setup_two_check_results()
+        val compiler_id = ids.0
+        val lean_id = ids.1
+        # Flat table holds last-registered (Lean) definition
+        expect(struct_table_lookup("CheckResult")).to_equal(lean_id)
+        expect(struct_decl_is_shared_name(compiler_id)).to_equal(true)
+        expect(struct_decl_is_shared_name(lean_id)).to_equal(true)
+
+        func_module_namespace_register(CALLER_OWNER, "checker", CHECKER_OWNER)
+        expect(struct_resolve_module_member_for_caller(CALLER_OWNER, "checker", "CheckResult")).to_equal(compiler_id)
+
+    it "follows re-export facade namespace bindings to the true owner":
+        step("bind verify facade re-exporting CheckResult from checker.spl")
+        val ids = _setup_two_check_results()
+        val compiler_id = ids.0
+        func_import_binding_register(FACADE_OWNER, "CheckResult", CHECKER_OWNER)
+        func_module_namespace_register(CALLER_OWNER, "verify", FACADE_OWNER)
+        expect(struct_resolve_module_member_for_caller(CALLER_OWNER, "verify", "CheckResult")).to_equal(compiler_id)
+
+    it "fails closed when namespace misses a shared struct name instead of picking the flat table":
+        step("bind an unrelated namespace and verify call_method_eval guards shared flat fallback")
+        _setup_two_check_results()
+        func_module_namespace_register(CALLER_OWNER, "empty_ns", "src/fixture/empty.spl")
+        expect(struct_resolve_module_member_for_caller(CALLER_OWNER, "empty_ns", "CheckResult")).to_equal(-1)
+        val eval_src = file_read("src/compiler/10.frontend/core/interpreter/_EvalOps/call_method_eval.spl")
+        expect(eval_src).to_contain("not struct_decl_is_shared_name(flat_struct)")

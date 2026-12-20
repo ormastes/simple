@@ -1,0 +1,428 @@
+# RV64 and verified-release product collectors for FV2 Gates 6-7.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use compiler.common.assurance.formal_delivery_gates.{FormalDeliveryGateV1,
+    FormalDeliveryGateStatusV1, FormalDeliveryGateEvidenceV1,
+    FormalDeliveryReceiptFileV1}
+use compiler.common.assurance.verified_release_gate.{VerifiedReleaseEvidenceV1,
+    evaluate_verified_release_v1, release_evidence_hash_v1}
+use compiler.tools.verify.formal_gate_collectors.{FormalGateCollectionV1,
+    ExecutedCheckOutcomeV1, finalize_formal_gate_collection_v2}
+
+fn product_gate_frame_v1(value: text) -> text:
+    value.len().to_string() + ":" + value
+
+fn product_gate_sorted_v1(values: [text]) -> [text]:
+    var remaining: [text] = []
+    for value in values:
+        remaining.push(value)
+    var sorted: [text] = []
+    while not remaining.is_empty():
+        var min_idx = 0
+        var i = 1
+        while i < remaining.len():
+            if remaining[i] < remaining[min_idx]:
+                min_idx = i
+            i = i + 1
+        sorted.push(remaining[min_idx])
+        var next_remaining: [text] = []
+        var k = 0
+        while k < remaining.len():
+            if k != min_idx:
+                next_remaining.push(remaining[k])
+            k = k + 1
+        remaining = next_remaining
+    sorted
+
+fn product_gate_frames_v1(values: [text]) -> text:
+    val sorted = product_gate_sorted_v1(values)
+    var framed: [text] = []
+    for value in sorted: framed.push(product_gate_frame_v1(value))
+    sorted.len().to_string() + ":[" + framed.join("") + "]"
+
+fn product_execution_diagnostic_v1(
+    schema: text,
+    expected_schema: text,
+    tool_identity_hash: text,
+    command_policy_hash: text,
+    retained_output: text,
+    outcome: ExecutedCheckOutcomeV1,
+    diagnostic: text
+) -> text:
+    if schema != expected_schema:
+        return "FV2-E-PRODUCT-SCHEMA: executed evidence schema differs from the frozen interface"
+    if not sha256_lower_hex_valid(tool_identity_hash) or
+            not sha256_lower_hex_valid(command_policy_hash):
+        return "FV2-E-PRODUCT-TOOL: exact SHA-256 tool and command-policy identities are required"
+    if retained_output == "":
+        return "FV2-E-PRODUCT-OUTPUT: retained executed output is required"
+    if outcome != ExecutedCheckOutcomeV1.Passed or diagnostic != "":
+        return "FV2-E-PRODUCT-OUTCOME: failed timeout unknown missing-tool and output-free results cannot pass"
+    ""
+
+fn product_append_unique_hashes_v1(target: [text], values: [text]) -> [text]:
+    var result = target
+    for value in values:
+        if not result.contains(value): result.push(value)
+    result
+
+pub struct Rv64ProductIdentityV1:
+    hwir_hash: text
+    rtl_hash: text
+    netlist_hash: text
+    os_image_hash: text
+    platform_profile_hash: text
+    assumption_manifest_hash: text
+
+    fn canonical_text() -> text:
+        "Rv64ProductIdentity-v1" + product_gate_frame_v1(self.hwir_hash) +
+            product_gate_frame_v1(self.rtl_hash) +
+            product_gate_frame_v1(self.netlist_hash) +
+            product_gate_frame_v1(self.os_image_hash) +
+            product_gate_frame_v1(self.platform_profile_hash) +
+            product_gate_frame_v1(self.assumption_manifest_hash)
+
+    fn hash() -> text:
+        sha256_text(self.canonical_text())
+
+pub enum Rv64ProductCheckKindV1:
+    SharedXlenRefinement
+    PrivilegeCsrProof
+    MmuPageWalkProof
+    PreciseTrapInterruptProof
+    PostSynthesisEquivalence
+    LinuxBootValidation
+    ArchitecturalCompatibilityValidation
+
+    fn name() -> text:
+        match self:
+            case SharedXlenRefinement: "shared_xlen_refinement"
+            case PrivilegeCsrProof: "privilege_csr_proof"
+            case MmuPageWalkProof: "mmu_page_walk_proof"
+            case PreciseTrapInterruptProof: "precise_trap_interrupt_proof"
+            case PostSynthesisEquivalence: "post_synthesis_equivalence"
+            case LinuxBootValidation: "linux_boot_validation"
+            case ArchitecturalCompatibilityValidation:
+                "architectural_compatibility_validation"
+
+pub enum Rv64EvidenceClassV1:
+    KernelReplayedProof
+    IndependentlyCheckedRefinement
+    ExecutedValidation
+
+    fn name() -> text:
+        match self:
+            case KernelReplayedProof: "kernel_replayed_proof"
+            case IndependentlyCheckedRefinement:
+                "independently_checked_refinement"
+            case ExecutedValidation: "executed_validation"
+
+pub struct ExecutedRv64ProductCheckV1:
+    schema: text
+    kind: Rv64ProductCheckKindV1
+    evidence_class: Rv64EvidenceClassV1
+    product_identity_hash: text
+    proof_or_certificate_hash: text
+    tool_identity_hash: text
+    command_policy_hash: text
+    retained_output: text
+    outcome: ExecutedCheckOutcomeV1
+    diagnostic: text
+fn failed_rv64_collection_v1(diagnostic: text) -> FormalGateCollectionV1:
+    FormalGateCollectionV1(FormalDeliveryGateEvidenceV1(
+        FormalDeliveryGateV1.Rv64PrivilegeMmuLinux,
+        FormalDeliveryGateStatusV1.Failed, [], "", diagnostic), [])
+
+fn rv64_kind_at_v1(index: i64) -> Rv64ProductCheckKindV1:
+    match index:
+        case 0: Rv64ProductCheckKindV1.SharedXlenRefinement
+        case 1: Rv64ProductCheckKindV1.PrivilegeCsrProof
+        case 2: Rv64ProductCheckKindV1.MmuPageWalkProof
+        case 3: Rv64ProductCheckKindV1.PreciseTrapInterruptProof
+        case 4: Rv64ProductCheckKindV1.PostSynthesisEquivalence
+        case 5: Rv64ProductCheckKindV1.LinuxBootValidation
+        case _: Rv64ProductCheckKindV1.ArchitecturalCompatibilityValidation
+
+fn rv64_class_at_v1(index: i64) -> Rv64EvidenceClassV1:
+    if index == 4: return Rv64EvidenceClassV1.IndependentlyCheckedRefinement
+    if index >= 5: return Rv64EvidenceClassV1.ExecutedValidation
+    Rv64EvidenceClassV1.KernelReplayedProof
+
+pub fn collect_rv64_privilege_mmu_linux_gate_v1(
+    identity: Rv64ProductIdentityV1,
+    checks: [ExecutedRv64ProductCheckV1],
+    proof_and_certificate_material: [FormalDeliveryReceiptFileV1]
+) -> FormalGateCollectionV1:
+    collect_structurally_validated_rv64_gate_v1(identity, checks,
+        proof_and_certificate_material,
+        "FV2-E-RV64-EXECUTION-AUTHORITY: caller-built product checks cannot pass Gate 6")
+
+# Structural Gate 6 validation shared by the typed and executed collectors.
+# It retains every identity, ordering, output, and material diagnostic, but
+# the caller-supplied records cannot establish that the reviewed repository
+# runner executed the rows, so a closed lane still fails with the supplied
+# execution-authority diagnostic.
+fn collect_structurally_validated_rv64_gate_v1(
+    identity: Rv64ProductIdentityV1,
+    checks: [ExecutedRv64ProductCheckV1],
+    proof_and_certificate_material: [FormalDeliveryReceiptFileV1],
+    authority_diagnostic: text
+) -> FormalGateCollectionV1:
+    val identity_hash = identity.hash()
+    if not sha256_lower_hex_valid(identity.hwir_hash) or
+            not sha256_lower_hex_valid(identity.rtl_hash) or
+            not sha256_lower_hex_valid(identity.netlist_hash) or
+            not sha256_lower_hex_valid(identity.os_image_hash) or
+            not sha256_lower_hex_valid(identity.platform_profile_hash) or
+            not sha256_lower_hex_valid(identity.assumption_manifest_hash) or
+            not sha256_lower_hex_valid(identity_hash):
+        return failed_rv64_collection_v1(
+            "FV2-E-RV64-IDENTITY: complete SHA-256 product netlist image platform and assumption identities are required")
+    if checks.len() != 7:
+        return failed_rv64_collection_v1(
+            "FV2-E-RV64-COUNT: the frozen RV64 product lane requires exactly seven checks")
+    var required_proof_hashes: [text] = []
+    var output_hashes: [text] = []
+    for index in 0..checks.len():
+        val check = checks[index]
+        if check.schema != "ExecutedRv64ProductCheck-v1" or
+                check.kind != rv64_kind_at_v1(index) or
+                check.evidence_class != rv64_class_at_v1(index):
+            return failed_rv64_collection_v1(
+                "FV2-E-RV64-ORDER: check kind or evidence class is missing reordered or substituted")
+        if check.product_identity_hash != identity_hash:
+            return failed_rv64_collection_v1(
+                "FV2-E-RV64-BINDING: executed check targets another product identity")
+        val execution_diagnostic = product_execution_diagnostic_v1(
+            check.schema, "ExecutedRv64ProductCheck-v1",
+            check.tool_identity_hash, check.command_policy_hash,
+            check.retained_output, check.outcome, check.diagnostic)
+        if execution_diagnostic != "": return failed_rv64_collection_v1(
+            execution_diagnostic)
+        val output_hash = sha256_text(check.retained_output)
+        if output_hashes.contains(output_hash):
+            return failed_rv64_collection_v1(
+                "FV2-E-RV64-OUTPUT-DUPLICATE: each product check requires distinct retained output")
+        output_hashes.push(output_hash)
+        if check.evidence_class == Rv64EvidenceClassV1.ExecutedValidation:
+            if check.proof_or_certificate_hash != "":
+                return failed_rv64_collection_v1(
+                    "FV2-E-RV64-VALIDATION-CLASS: validation witness cannot impersonate a proof certificate")
+        else:
+            if not sha256_lower_hex_valid(check.proof_or_certificate_hash) or
+                    required_proof_hashes.contains(
+                        check.proof_or_certificate_hash):
+                return failed_rv64_collection_v1(
+                    "FV2-E-RV64-PROOF: proof/certificate identity is absent weak or duplicated")
+            required_proof_hashes.push(check.proof_or_certificate_hash)
+    if proof_and_certificate_material.len() != required_proof_hashes.len():
+        return failed_rv64_collection_v1(
+            "FV2-E-RV64-PROOF-COUNT: every and only referenced proof/certificate must be materialized")
+    for required_hash in required_proof_hashes:
+        var matches = 0
+        for file in proof_and_certificate_material:
+            if file.receipt_hash == required_hash and
+                    sha256_text(file.content) == required_hash:
+                matches = matches + 1
+        if matches != 1:
+            return failed_rv64_collection_v1(
+                "FV2-E-RV64-PROOF-MATERIAL: proof/certificate material is missing duplicated or stale")
+    failed_rv64_collection_v1(authority_diagnostic)
+
+# Frozen executed-receipt row protocol.  Keep in sync with
+# src/app/verify/rv64_product_evidence_runner.spl, which owns production.
+fn rv64_receipt_schema_at_v1(index: i64) -> text:
+    match index:
+        case 0: "fv2-rv64-shared-xlen-refinement-receipt-v1"
+        case 1: "fv2-rv64-privilege-csr-proof-receipt-v1"
+        case 2: "fv2-rv64-mmu-page-walk-proof-receipt-v1"
+        case 3: "fv2-rv64-precise-trap-interrupt-proof-receipt-v1"
+        case 4: "fv2-rv64-post-synthesis-equivalence-receipt-v1"
+        case 5: "fv2-rv64-linux-boot-validation-receipt-v1"
+        case _: "fv2-rv64-architectural-compatibility-validation-receipt-v1"
+
+fn rv64_receipt_authority_at_v1(index: i64) -> text:
+    match index:
+        case 0: "kernel-replayed-shared-xlen"
+        case 1: "kernel-replayed-privilege-csr"
+        case 2: "kernel-replayed-mmu-page-walk"
+        case 3: "kernel-replayed-precise-trap-interrupt"
+        case 4: "independent-rtl-netlist-equivalence"
+        case 5: "bounded-linux-boot-execution"
+        case _: "independent-isa-oracle-execution"
+
+fn rv64_receipt_field_v1(receipt: text, key: text) -> text:
+    var value = ""
+    var count = 0
+    for raw in receipt.split("\n"):
+        val parts = raw.trim().split(" ")
+        if parts.len() == 2 and parts[0] == key:
+            count = count + 1
+            value = parts[1]
+    if count == 1: value else: ""
+
+fn failed_executed_rv64_check_v1(index: i64) -> ExecutedRv64ProductCheckV1:
+    failed_executed_rv64_check_with_diagnostic_v1(index,
+        "FV2-E-RV64-RECEIPT: executed receipt is incomplete or stale")
+
+fn failed_executed_rv64_check_with_diagnostic_v1(
+    index: i64,
+    diagnostic: text
+) -> ExecutedRv64ProductCheckV1:
+    ExecutedRv64ProductCheckV1("", rv64_kind_at_v1(index),
+        rv64_class_at_v1(index), "", "", "", "", "",
+        ExecutedCheckOutcomeV1.Failed, diagnostic)
+
+# Reduce one retained external execution receipt. Kinds and evidence classes
+# are derived from the frozen row index rather than trusted from caller text.
+fn reduce_executed_rv64_product_check_v1(
+    identity: Rv64ProductIdentityV1,
+    index: i64,
+    receipt: text
+) -> ExecutedRv64ProductCheckV1:
+    if index < 0 or index >= 7: return failed_executed_rv64_check_v1(6)
+    val schema = rv64_receipt_field_v1(receipt, "schema")
+    val authority = rv64_receipt_field_v1(receipt, "authority")
+    val product_hash = rv64_receipt_field_v1(
+        receipt, "product_identity_sha256")
+    val proof_hash = rv64_receipt_field_v1(
+        receipt, "proof_or_certificate_sha256")
+    val tool_hash = rv64_receipt_field_v1(receipt, "tool_identity_sha256")
+    val policy_hash = rv64_receipt_field_v1(
+        receipt, "command_policy_sha256")
+    val output_hash = rv64_receipt_field_v1(receipt, "output_sha256")
+    val output_evidence = rv64_receipt_field_v1(receipt, "output_evidence")
+    val status = rv64_receipt_field_v1(receipt, "status")
+    val evidence_class = rv64_class_at_v1(index)
+    val proof_matches = if evidence_class == Rv64EvidenceClassV1.ExecutedValidation:
+        proof_hash == "none"
+    else:
+        sha256_lower_hex_valid(proof_hash)
+    val closed = schema == rv64_receipt_schema_at_v1(index) and
+        authority == rv64_receipt_authority_at_v1(index) and
+        product_hash == identity.hash() and proof_matches and
+        sha256_lower_hex_valid(tool_hash) and
+        sha256_lower_hex_valid(policy_hash) and
+        output_evidence != "" and sha256_text(output_evidence) == output_hash and
+        status == "passed"
+    if not closed: return failed_executed_rv64_check_v1(index)
+    ExecutedRv64ProductCheckV1("ExecutedRv64ProductCheck-v1",
+        rv64_kind_at_v1(index), evidence_class, product_hash,
+        if evidence_class == Rv64EvidenceClassV1.ExecutedValidation:
+            ""
+        else: proof_hash,
+        tool_hash, policy_hash, receipt, ExecutedCheckOutcomeV1.Passed, "")
+
+# Public text reduction is diagnostic-only.  Receipt text is caller material;
+# it cannot establish that the reviewed repository runner executed the row.
+pub fn produce_executed_rv64_product_check_v1(
+    identity: Rv64ProductIdentityV1,
+    index: i64,
+    receipt: text
+) -> ExecutedRv64ProductCheckV1:
+    val reduced = reduce_executed_rv64_product_check_v1(identity, index,
+        receipt)
+    if reduced.outcome != ExecutedCheckOutcomeV1.Passed: return reduced
+    failed_executed_rv64_check_with_diagnostic_v1(index,
+        "FV2-E-RV64-EXECUTION-AUTHORITY: caller-built receipt text cannot pass Gate 6")
+
+# Public Gate 6 text bridge.  It retains structural diagnostics, but caller-
+# supplied receipt assembly cannot establish runner execution authority.
+pub fn collect_executed_rv64_privilege_mmu_linux_gate_v1(
+    identity: Rv64ProductIdentityV1,
+    executed_receipts: [text],
+    proof_and_certificate_material: [FormalDeliveryReceiptFileV1]
+) -> FormalGateCollectionV1:
+    if executed_receipts.len() != 7:
+        return failed_rv64_collection_v1(
+            "FV2-E-RV64-RECEIPT-COUNT: exactly seven executed receipts are required")
+    var checks: [ExecutedRv64ProductCheckV1] = []
+    for index in 0..executed_receipts.len():
+        checks.push(reduce_executed_rv64_product_check_v1(
+            identity, index, executed_receipts[index]))
+    collect_structurally_validated_rv64_gate_v1(identity, checks,
+        proof_and_certificate_material,
+        "FV2-E-RV64-EXECUTION-AUTHORITY: caller-supplied receipt assembly cannot pass Gate 6")
+
+fn failed_verified_release_collection_v1(
+    diagnostic: text
+) -> FormalGateCollectionV1:
+    FormalGateCollectionV1(FormalDeliveryGateEvidenceV1(
+        FormalDeliveryGateV1.VerifiedRelease,
+        FormalDeliveryGateStatusV1.Failed, [], "", diagnostic), [])
+
+pub fn collect_verified_release_gate_v1(
+    pre_manifest_evidence: VerifiedReleaseEvidenceV1,
+    predecessor_receipts: [FormalDeliveryReceiptFileV1],
+    new_release_material: [FormalDeliveryReceiptFileV1]
+) -> FormalGateCollectionV1:
+    if pre_manifest_evidence.delivery_gate_manifest_hash != "":
+        return failed_verified_release_collection_v1(
+            "FV2-E-GATE7-PREMANIFEST: collection requires evidence before the eight-gate manifest is sealed")
+    var provisional = pre_manifest_evidence
+    provisional.delivery_gate_manifest_hash = sha256_text(
+        "fv2-eight-gate-manifest-pending-seal")
+    val decision = evaluate_verified_release_v1(provisional)
+    if not decision.passed():
+        return failed_verified_release_collection_v1(
+            "FV2-E-GATE7-EVIDENCE: release closure is not artifact_verified and fail-closed")
+    var required_hashes: [text] = []
+    required_hashes = product_append_unique_hashes_v1(required_hashes,
+        pre_manifest_evidence.proof_receipt_hashes)
+    required_hashes = product_append_unique_hashes_v1(required_hashes,
+        pre_manifest_evidence.compiler_certificate_hashes)
+    required_hashes = product_append_unique_hashes_v1(required_hashes,
+        [pre_manifest_evidence.trust_manifest_hash,
+            pre_manifest_evidence.independent_replay_hash,
+            pre_manifest_evidence.mutation_receipt_hash,
+            pre_manifest_evidence.non_vacuity_receipt_hash])
+    if pre_manifest_evidence.bounded_tcb_manifest_hash != "":
+        required_hashes = product_append_unique_hashes_v1(required_hashes,
+            [pre_manifest_evidence.bounded_tcb_manifest_hash])
+    val expected_count = pre_manifest_evidence.proof_receipt_hashes.len() +
+        pre_manifest_evidence.compiler_certificate_hashes.len() + 4 +
+        (if pre_manifest_evidence.bounded_tcb_manifest_hash == "": 0 else: 1)
+    if required_hashes.len() != expected_count:
+        return failed_verified_release_collection_v1(
+            "FV2-E-GATE7-TYPE-CONFUSION: release evidence identities must be unique across proof certificate trust replay mutation and non-vacuity classes")
+    if predecessor_receipts.len() + new_release_material.len() !=
+            required_hashes.len():
+        return failed_verified_release_collection_v1(
+            "FV2-E-GATE7-MATERIAL-COUNT: every and only release-closure receipt must be materialized")
+    var all_material = predecessor_receipts
+    for file in new_release_material: all_material.push(file)
+    for required_hash in required_hashes:
+        var matches = 0
+        for file in all_material:
+            if file.receipt_hash == required_hash and
+                    sha256_text(file.content) == required_hash:
+                matches = matches + 1
+        if matches != 1:
+            return failed_verified_release_collection_v1(
+                "FV2-E-GATE7-MATERIAL: release-closure receipt is missing duplicated or stale")
+    # Gate 7 must retain every closure receipt in the release-facing material,
+    # including predecessor-gate proof/certificate/trust evidence.  A hash in
+    # the summary closure is not a substitute for the exact bytes the V2
+    # loader rehashes and audits at final admission.
+    var files: [FormalDeliveryReceiptFileV1] = []
+    var receipt_hashes: [text] = []
+    for file in predecessor_receipts:
+        files.push(file)
+        receipt_hashes.push(file.receipt_hash)
+    for file in new_release_material:
+        files.push(file)
+        receipt_hashes.push(file.receipt_hash)
+    val pre_manifest_hash = release_evidence_hash_v1(pre_manifest_evidence)
+    val closure_content = "VerifiedReleasePreManifestReceipt-v1" +
+        product_gate_frame_v1(pre_manifest_hash) +
+        product_gate_frame_v1(pre_manifest_evidence.artifact_hash) +
+        product_gate_frames_v1(required_hashes)
+    val closure_hash = sha256_text(closure_content)
+    files.push(FormalDeliveryReceiptFileV1(closure_hash, closure_content))
+    receipt_hashes.push(closure_hash)
+    val evidence_hash = sha256_text("VerifiedReleaseGate-v1" +
+        product_gate_frame_v1(pre_manifest_hash) +
+        product_gate_frames_v1(receipt_hashes))
+    finalize_formal_gate_collection_v2(
+        FormalDeliveryGateV1.VerifiedRelease, evidence_hash, files)

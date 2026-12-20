@@ -1,0 +1,325 @@
+# @cover src/lib/common/compress/lz4_hc.spl 90%
+# @cover src/lib/common/compress/zfp.spl 90%
+# @cover src/lib/common/compress/simd_kernels.spl 90%
+# @tag: compress, lz4_hc, zfp, simd
+#
+# LZ4 HC, ZFP Scientific Floating-Point Codec & SIMD Compression Kernel Specs
+
+use std.spec.{describe, context, it, expect}
+use std.common.compress.types.{CompressionSimdTier}
+use std.common.compress.lz4.{
+    lz4_compress_block, lz4_decompress_block, lz4_decompress_frame
+}
+use std.common.compress.lz4_hc.{
+    lz4_hc_search_depth, lz4_hc_compress_block, lz4_hc_compress_frame
+}
+use std.common.compress.zfp.{
+    ZfpMode,
+    zfp_compress_f32, zfp_decompress_f32,
+    zfp_compress_exact_u32_bits, zfp_decompress_exact_u32_bits
+}
+use std.common.compress.simd_kernels.{
+    match_length_dispatch, overlap_copy_dispatch,
+    crc32_ieee_dispatch, crc32c_castagnoli_dispatch,
+    adler32_dispatch, verify_simd_differential
+}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    s.bytes()
+
+fn _push_str(buf: [u8], s: text) -> [u8]:
+    var out = buf
+    val b = s.bytes()
+    var i: i64 = 0
+    while i < b.len():
+        out.push(b[i])
+        i = i + 1
+    out
+
+fn _abs_diff(a: f64, b: f64) -> f64:
+    val d = a - b
+    if d < 0.0: 0.0 - d else: d
+
+describe "LZ4 HC high-compression block and frame codec":
+    context "search depth and standard LZ4 block interop":
+        it "scales hash-chain search depth monotonically across levels 4..12":
+            val d_low = lz4_hc_search_depth(1)
+            val d4 = lz4_hc_search_depth(4)
+            val d9 = lz4_hc_search_depth(9)
+            val d12 = lz4_hc_search_depth(12)
+            val d_hi = lz4_hc_search_depth(99)
+            expect(d_low == d4 and d4 < d9 and d9 < d12 and d12 == d_hi).to_equal(true)
+
+        it "interoperates cleanly with lz4_decompress_block on empty, 1-byte, short, and repetitive inputs":
+            val empty: [u8] = []
+            val one: [u8] = [0x42u8]
+            val short_in = _ascii_bytes("hello world!")
+            var rep: [u8] = []
+            var i: i64 = 0
+            while i < 240:
+                rep.push(((i % 12) + 65) as u8)
+                i = i + 1
+
+            var ok = true
+            if val Ok(d) = lz4_decompress_block(lz4_hc_compress_block(empty, 9)):
+                ok = ok and d == empty
+            else:
+                ok = false
+            if val Ok(d) = lz4_decompress_block(lz4_hc_compress_block(one, 9)):
+                ok = ok and d == one
+            else:
+                ok = false
+            if val Ok(d) = lz4_decompress_block(lz4_hc_compress_block(short_in, 9)):
+                ok = ok and d == short_in
+            else:
+                ok = false
+            val hc_rep = lz4_hc_compress_block(rep, 9)
+            if val Ok(d) = lz4_decompress_block(hc_rep):
+                ok = ok and d == rep and hc_rep.len() < rep.len()
+            else:
+                ok = false
+            expect(ok).to_equal(true)
+
+        it "beats fast lz4_compress_block on multi-candidate hash-chain and lazy-match input":
+            # Construct a payload where a newer 4-byte prefix overwrites fast LZ4's
+            # single hash slot, hiding an earlier long match, plus a lazy match at pos+1.
+            var payload: [u8] = []
+            var k: i64 = 0
+            while k < 4:
+                payload = _push_str(payload, "ABCD_LONG_STRUCTURED_RECORD_PAYLOAD_0123456789_")
+                payload = _push_str(payload, "ABCD_tiny_noise_slot_evictor_")
+                payload = _push_str(payload, "Z_LAZY_TARGET_SEQUENCE_ABCDEFGHIJKLMNOPQR_")
+                payload = _push_str(payload, "Q_LAZY")
+                payload = _push_str(payload, "_prefix_")
+                payload = _push_str(payload, "Q_LAZY_TARGET_SEQUENCE_ABCDEFGHIJKLMNOPQR_")
+                k = k + 1
+            val fast_blk = lz4_compress_block(payload)
+            val hc4_blk = lz4_hc_compress_block(payload, 4)
+            val hc12_blk = lz4_hc_compress_block(payload, 12)
+            var ok = false
+            if val Ok(d4) = lz4_decompress_block(hc4_blk):
+                if val Ok(d12) = lz4_decompress_block(hc12_blk):
+                    ok = d4 == payload and d12 == payload and hc12_blk.len() < fast_blk.len()
+            expect(ok).to_equal(true)
+
+    context "standard LZ4 frame interop":
+        it "produces standard LZ4 frames decoded cleanly by lz4_decompress_frame":
+            val empty: [u8] = []
+            val one: [u8] = [0x7Au8]
+            var structured: [u8] = []
+            var i: i64 = 0
+            while i < 16:
+                structured = _push_str(structured, "frame_record_alpha_00112233445566778899_")
+                structured = _push_str(structured, "frame_noise_")
+                i = i + 1
+            var ok = true
+            if val Ok(d) = lz4_decompress_frame(lz4_hc_compress_frame(empty, 8)):
+                ok = ok and d == empty
+            else:
+                ok = false
+            if val Ok(d) = lz4_decompress_frame(lz4_hc_compress_frame(one, 8)):
+                ok = ok and d == one
+            else:
+                ok = false
+            val f_comp = lz4_hc_compress_frame(structured, 10)
+            if val Ok(d) = lz4_decompress_frame(f_comp):
+                ok = ok and d == structured and f_comp.len() < structured.len()
+            else:
+                ok = false
+            expect(ok).to_equal(true)
+
+describe "ZFP 1D 4-value scientific floating-point codec":
+    context "ExactLossless IEEE-754 binary32 preservation":
+        it "preserves exact bit patterns including -0.0, subnormals, infinities, and distinct NaN payloads":
+            var bits: [u32] = [
+                0x00000000u32,  # +0.0
+                0x80000000u32,  # -0.0
+                0x00000001u32,  # smallest subnormal
+                0x3F800000u32,  # 1.0
+                0x3F800001u32,  # nextafter(1.0)
+                0xBF800000u32,  # -1.0
+                0x7F800000u32,  # +inf
+                0xFF800000u32,  # -inf
+                0x7FC01234u32,  # quiet NaN payload A
+                0xFFC0ABCDu32,  # negative quiet NaN payload B
+                0x42280000u32   # 42.0 (non-multiple-of-4 tail)
+            ]
+            var i: i64 = 0
+            while i < 20:
+                bits.push((0x40000000 + i * 8) as u32)
+                i = i + 1
+            val comp = zfp_compress_exact_u32_bits(bits)
+            val magic_ok = comp.len() >= 12 and comp[0] == 0x5Au8 and comp[1] == 0x46u8 and comp[2] == 0x50u8 and comp[3] == 0x53u8 and comp[5] == 0u8
+            var ok = false
+            if val Ok(dec) = zfp_decompress_exact_u32_bits(comp, 1024):
+                ok = magic_ok and dec == bits
+            expect(ok).to_equal(true)
+
+        it "round-trips exact f32 values including -0.0 via zfp_compress_f32 ExactLossless":
+            val vals: [f64] = [0.0, -0.0, 1.5, -3.25, 100.5, -0.125, 7.0]
+            val enc_r = zfp_compress_f32(vals, ZfpMode.ExactLossless)
+            var ok = false
+            if val Ok(enc) = enc_r:
+                if val Ok(dec) = zfp_decompress_f32(enc, 128):
+                    if dec.len() == vals.len():
+                        val neg_zero_ok = dec[1] == 0.0 and (1.0 / dec[1]) < 0.0
+                        val pos_zero_ok = dec[0] == 0.0 and (1.0 / dec[0]) > 0.0
+                        ok = pos_zero_ok and neg_zero_ok and dec[2] == 1.5 and dec[3] == -3.25 and dec[4] == 100.5 and dec[5] == -0.125 and dec[6] == 7.0
+            expect(ok).to_equal(true)
+
+    context "FixedPrecision and FixedAccuracy lossy modes":
+        it "achieves tighter error with higher FixedPrecision bit budget and compresses smooth ramps":
+            var ramp: [f64] = []
+            var i: i64 = 0
+            while i < 32:
+                ramp.push(10.0 + (i as f64) * 0.25)
+                i = i + 1
+            val low_r = zfp_compress_f32(ramp, ZfpMode.FixedPrecision(bits: 8))
+            val hi_r = zfp_compress_f32(ramp, ZfpMode.FixedPrecision(bits: 20))
+            var ok = false
+            if val Ok(low_b) = low_r:
+                if val Ok(hi_b) = hi_r:
+                    val tag_ok = low_b[5] == 1u8 and hi_b[5] == 1u8
+                    if val Ok(dec_lo) = zfp_decompress_f32(low_b, 128):
+                        if val Ok(dec_hi) = zfp_decompress_f32(hi_b, 128):
+                            var max_lo = 0.0
+                            var max_hi = 0.0
+                            var k: i64 = 0
+                            while k < ramp.len():
+                                val el = _abs_diff(dec_lo[k], ramp[k])
+                                val eh = _abs_diff(dec_hi[k], ramp[k])
+                                if el > max_lo: max_lo = el
+                                if eh > max_hi: max_hi = eh
+                                k = k + 1
+                            ok = tag_ok and low_b.len() < ramp.len() * 4 and max_hi < 0.001 and max_hi <= max_lo
+            expect(ok).to_equal(true)
+
+        it "enforces strict max_error <= tolerance in FixedAccuracy mode":
+            val tol = 0.01
+            val signal: [f64] = [
+                0.0001, -0.0002, 0.0003, -0.0001,
+                1.25, 1.50, 1.75, 2.00,
+                -42.125, -41.5, -40.75, -40.0,
+                100.33, 99.87, 98.41
+            ]
+            val enc_r = zfp_compress_f32(signal, ZfpMode.FixedAccuracy(max_error: tol))
+            var ok = false
+            if val Ok(enc) = enc_r:
+                val tag_ok = enc[5] == 2u8
+                if val Ok(dec) = zfp_decompress_f32(enc, 128):
+                    if dec.len() == signal.len():
+                        var within_tol = true
+                        var k: i64 = 0
+                        while k < signal.len():
+                            if _abs_diff(dec[k], signal[k]) > tol:
+                                within_tol = false
+                            k = k + 1
+                        ok = tag_ok and within_tol
+            expect(ok).to_equal(true)
+
+        it "strictly separates lossy streams from ExactLossless decoder and enforces max_count":
+            val vals: [f64] = [1.0, 2.0, 3.0, 4.0, 5.0]
+            var ok = false
+            if val Ok(prec_stream) = zfp_compress_f32(vals, ZfpMode.FixedPrecision(bits: 12)):
+                if val Ok(acc_stream) = zfp_compress_f32(vals, ZfpMode.FixedAccuracy(max_error: 0.05)):
+                    val r1 = zfp_decompress_exact_u32_bits(prec_stream, 128)
+                    val r2 = zfp_decompress_exact_u32_bits(acc_stream, 128)
+                    val r3 = zfp_decompress_f32(prec_stream, 2)
+                    val r4 = zfp_decompress_f32([0x4Eu8, 0x44u8, 0x5Au8, 0x50u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 128)
+                    ok = r1.is_err() and r2.is_err() and r3.is_err() and r4.is_err()
+            expect(ok).to_equal(true)
+
+describe "SIMD-001 profile-dispatched compression kernels":
+    context "known-answer checksum tests across all tiers":
+        it "computes exact IEEE 802.3 CRC-32 KAT (0xCBF43926) across scalar, sse2, avx2, and neon":
+            val kat = _ascii_bytes("123456789")
+            val c_sc = crc32_ieee_dispatch(kat, CompressionSimdTier.scalar)
+            val c_s2 = crc32_ieee_dispatch(kat, CompressionSimdTier.sse2)
+            val c_a2 = crc32_ieee_dispatch(kat, CompressionSimdTier.avx2)
+            val c_ne = crc32_ieee_dispatch(kat, CompressionSimdTier.neon)
+            expect(c_sc == 0xCBF43926u32 and c_s2 == c_sc and c_a2 == c_sc and c_ne == c_sc).to_equal(true)
+
+        it "computes exact Castagnoli CRC-32C KAT (0xE3069283) distinct from IEEE CRC-32 across all tiers":
+            val kat = _ascii_bytes("123456789")
+            val c_sc = crc32c_castagnoli_dispatch(kat, CompressionSimdTier.scalar)
+            val c_s2 = crc32c_castagnoli_dispatch(kat, CompressionSimdTier.sse2)
+            val c_a2 = crc32c_castagnoli_dispatch(kat, CompressionSimdTier.avx2)
+            val c_ne = crc32c_castagnoli_dispatch(kat, CompressionSimdTier.neon)
+            val ieee = crc32_ieee_dispatch(kat, CompressionSimdTier.scalar)
+            expect(c_sc == 0xE3069283u32 and c_sc != ieee and c_s2 == c_sc and c_a2 == c_sc and c_ne == c_sc).to_equal(true)
+
+        it "computes exact RFC 1950 Adler-32 KAT (0x11E60398) and matches across NMAX boundary":
+            val kat = _ascii_bytes("Wikipedia")
+            val a_sc = adler32_dispatch(kat, CompressionSimdTier.scalar)
+            val a_s2 = adler32_dispatch(kat, CompressionSimdTier.sse2)
+            val a_a2 = adler32_dispatch(kat, CompressionSimdTier.avx2)
+            val a_ne = adler32_dispatch(kat, CompressionSimdTier.neon)
+            var long_buf: [u8] = []
+            var i: i64 = 0
+            while i < 5600:
+                long_buf.push(((i * 31 + 7) & 0xFF) as u8)
+                i = i + 1
+            val l_sc = adler32_dispatch(long_buf, CompressionSimdTier.scalar)
+            val l_s2 = adler32_dispatch(long_buf, CompressionSimdTier.sse2)
+            val l_a2 = adler32_dispatch(long_buf, CompressionSimdTier.avx2)
+            val l_ne = adler32_dispatch(long_buf, CompressionSimdTier.neon)
+            expect(a_sc == 0x11E60398u32 and a_s2 == a_sc and a_a2 == a_sc and a_ne == a_sc and l_s2 == l_sc and l_a2 == l_sc and l_ne == l_sc).to_equal(true)
+
+    context "match-length, overlap-copy, and full SIMD differential harness":
+        it "matches scalar match_length_dispatch across lane boundaries without OOB overread":
+            var buf: [u8] = []
+            var i: i64 = 0
+            while i < 40:
+                buf.push(((i * 5 + 11) & 0xFF) as u8)
+                i = i + 1
+            i = 0
+            while i < 37:
+                buf.push(((i * 5 + 11) & 0xFF) as u8)
+                i = i + 1
+            buf.push(0xFFu8)
+            val m_sc = match_length_dispatch(buf, 0, 40, 200, CompressionSimdTier.scalar)
+            val m_s2 = match_length_dispatch(buf, 0, 40, 200, CompressionSimdTier.sse2)
+            val m_a2 = match_length_dispatch(buf, 0, 40, 200, CompressionSimdTier.avx2)
+            val m_ne = match_length_dispatch(buf, 0, 40, 200, CompressionSimdTier.neon)
+            val oob_sc = match_length_dispatch(buf, 0, 40, 5000, CompressionSimdTier.avx2)
+            expect(m_sc == 37 and m_s2 == 37 and m_a2 == 37 and m_ne == 37 and oob_sc == 37).to_equal(true)
+
+        it "matches scalar overlap_copy_dispatch for distances 1, 2, 3, 4, 8, 17 and rejects bad bounds":
+            var seed: [u8] = []
+            var i: i64 = 0
+            while i < 20:
+                seed.push((65 + i) as u8)
+                i = i + 1
+            val dists: [i64] = [1, 2, 3, 4, 8, 17]
+            var ok = true
+            var di: i64 = 0
+            while di < dists.len():
+                val d = dists[di]
+                val r_sc = overlap_copy_dispatch(seed, d, 35, CompressionSimdTier.scalar)
+                val r_s2 = overlap_copy_dispatch(seed, d, 35, CompressionSimdTier.sse2)
+                val r_a2 = overlap_copy_dispatch(seed, d, 35, CompressionSimdTier.avx2)
+                val r_ne = overlap_copy_dispatch(seed, d, 35, CompressionSimdTier.neon)
+                if val Ok(a) = r_sc:
+                    if val Ok(b) = r_s2:
+                        if val Ok(c) = r_a2:
+                            if val Ok(e) = r_ne:
+                                ok = ok and a == b and a == c and a == e and a.len() == 55
+                            else: ok = false
+                        else: ok = false
+                    else: ok = false
+                else: ok = false
+                di = di + 1
+            val bad_d0 = overlap_copy_dispatch(seed, 0, 5, CompressionSimdTier.avx2).is_err()
+            val bad_db = overlap_copy_dispatch(seed, 99, 5, CompressionSimdTier.avx2).is_err()
+            val bad_ln = overlap_copy_dispatch(seed, 1, -3, CompressionSimdTier.avx2).is_err()
+            expect(ok and bad_d0 and bad_db and bad_ln).to_equal(true)
+
+        it "passes verify_simd_differential on empty, unaligned, and multi-lane payloads":
+            val empty: [u8] = []
+            val unaligned = _ascii_bytes("The quick brown fox jumps over the lazy dog!")
+            var large: [u8] = []
+            var i: i64 = 0
+            while i < 131:
+                large.push(((i * 73 + 19) & 0xFF) as u8)
+                i = i + 1
+            expect(verify_simd_differential(empty) and verify_simd_differential(unaligned) and verify_simd_differential(large)).to_equal(true)

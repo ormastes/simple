@@ -1,0 +1,176 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 5%
+# @tag: perf, engine2d, vulkan, cuda, gpu_offload
+"""A frame whose consumer is on the same device stays on the device.
+
+Replan item 5 (`doc/03_plan/ui/gpu_offload/gpu_offload_replan_for_fable_2026-12-01.md`,
+design `doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`).
+
+A producer engine renders a translucent layer; a consumer engine on the same
+Vulkan device composites it over an opaque background. Two ways to hand the
+layer over are run on the same pair of retained engines:
+
+- host round trip (what a GUI content window does today): full-frame
+  `read_pixels_with_source()` on the producer, `draw_image_blend` re-upload on
+  the consumer;
+- device resident: `draw_ir_composite_device_milli` reads the producer's
+  framebuffer on the device, and the consumer finishes with
+  `finalize_compute_frame_no_readback()`.
+
+For every lane the host can run it asserts
+
+- the device-resident frame's receipt says `device-retained`, `no_readback`,
+  completion known, and names a real device;
+- quality is not lowered: an on-demand `read_pixels_with_source()` of the
+  device-resident consumer is `device_readback` and 0 px against the software
+  round trip, at every size;
+- from 1920x1080 up, the device-resident handover is faster than the host
+  round trip in the same process (medians of 5, arms alternated).
+
+Both arms stop the clock when `finalize_compute_frame_no_readback()` returns:
+it submits the consumer's batch and waits for its fence, so the device work
+has completed in both. Sizes: 256x256 under any engine; 1920x1080
+and 3840x2160 only under the JIT (`SIMPLE_JIT_SPEC_ENTRY=1 simple run <spec>`),
+where the software oracle is affordable. A lane the host cannot run prints
+`not exercised`.
+
+The on-screen half (a swapchain consumer) is
+`test/03_system/gpu/vulkan_headless_present_device_layer_spec.spl`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_count_mismatches, gpu_perf_engine
+}
+
+val BACKGROUND: u32 = 0xFF204060u32
+val STEADY_FRAMES: i64 = 5
+
+fn draw_layer(eng: Engine2D, w: i32, h: i32):
+    """A layer with transparent, translucent and opaque pixels."""
+    var e = eng
+    e.clear(0x00000000u32)
+    e.draw_rect_filled(12 * w / 256, 12 * h / 256, 100 * w / 256, 64 * h / 256, 0xFF3B82F6u32)
+    e.draw_rect_filled(60 * w / 256, 40 * h / 256, 120 * w / 256, 72 * h / 256, 0x80EF4444u32)
+    e.draw_rounded_rect(20 * w / 256, 130 * h / 256, 110 * w / 256, 56 * h / 256, 12, 0xC010B981u32)
+    e.draw_gradient_rect(180 * w / 256, 170 * h / 256, 64 * w / 256, 64 * h / 256, 0xFF1D4ED8u32, 0xFF9333EAu32)
+    e.submit_batch()
+
+fn software_round_trip(w: i32, h: i32) -> [u32]:
+    var layer = Engine2D.create_with_backend(w, h, "software")
+    draw_layer(layer, w, h)
+    val layer_pixels = layer.read_pixels()
+    layer.shutdown()
+    var target = Engine2D.create_with_backend(w, h, "software")
+    target.clear(BACKGROUND)
+    target.draw_image_blend(0, 0, w, h, layer_pixels)
+    val out = target.read_pixels()
+    target.shutdown()
+    out
+
+fn sizes_for_engine() -> [i32]:
+    if gpu_perf_engine() == "jit":
+        return [256, 256, 1920, 1080, 3840, 2160]
+    [256, 256]
+
+describe "Engine2D on-device handover between two engines on one device":
+    it "keeps a same-device frame on the device at software parity":
+        # @req REQ-2D-OFFLOAD-002
+        val sizes = sizes_for_engine()
+        for lane in ["vulkan", "cuda_vulkan"]:
+            if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
+                print "[perf] ondevice {lane}: not exercised (probe not initialized)"
+            else:
+                var si: i64 = 0
+                while si + 1 < sizes.len():
+                    val w = sizes[si]
+                    val h = sizes[si + 1]
+                    step("Software round trip is the pixel oracle")
+                    val oracle = software_round_trip(w, h)
+                    expect(oracle.len()).to_equal(w.to_i64() * h.to_i64())
+                    val made_layer = Engine2D.create_requested_backend(w, h, lane)
+                    val made_target = Engine2D.create_requested_backend(w, h, lane)
+                    expect(made_layer.is_ok()).to_equal(true)
+                    expect(made_target.is_ok()).to_equal(true)
+                    if val Ok(live_layer) = made_layer:
+                        if val Ok(live_target) = made_target:
+                            var layer = live_layer
+                            var target = live_target
+                            var host_samples: [i64] = []
+                            var device_samples: [i64] = []
+                            var host_mismatches: i64 = 0
+                            var device_mismatches: i64 = 0
+                            var n: i64 = 0
+                            # One warm frame per arm, then alternate which arm
+                            # runs first so run order cannot favour one.
+                            while n < STEADY_FRAMES + 1:
+                                var arm: i64 = 0
+                                while arm < 2:
+                                    val device_arm = ((n + arm) % 2) == 1
+                                    if device_arm:
+                                        step("Device resident: composite on the device, no readback")
+                                        val t0 = gpu_perf_now_us()
+                                        draw_layer(layer, w, h)
+                                        target.clear(BACKGROUND)
+                                        val composited = target.draw_ir_composite_device_milli(
+                                            layer, 0, 0, w, h, 1000)
+                                        target.submit_batch()
+                                        val finalized = target.finalize_compute_frame_no_readback()
+                                        val elapsed = gpu_perf_now_us() - t0
+                                        val receipt = target.latest_vulkan_frame_receipt()
+                                        expect(composited).to_equal(true)
+                                        expect(finalized).to_equal(true)
+                                        if val Some(frame) = receipt:
+                                            expect(frame.present_mode).to_equal("device-retained")
+                                            expect(frame.no_readback).to_equal(true)
+                                            expect(frame.readback_bytes).to_equal(0)
+                                            expect(frame.completion_known).to_equal(true)
+                                            expect(frame.cpu_fallback_used).to_equal(false)
+                                            expect(frame.device_identity > 0).to_equal(true)
+                                            expect(frame.backend_handle > 0).to_equal(true)
+                                        elif lane == "vulkan":
+                                            expect("vulkan receipt").to_equal("present")
+                                        step("Readback on demand proves the device frame")
+                                        val proof = target.read_pixels_with_source()
+                                        expect(proof.source).to_equal("device_readback")
+                                        device_mismatches = (
+                                            device_mismatches +
+                                            gpu_perf_count_mismatches(proof.pixels, oracle))
+                                        if n > 0:
+                                            device_samples.push(elapsed)
+                                    else:
+                                        step("Host round trip: full readback, then re-upload")
+                                        val t1 = gpu_perf_now_us()
+                                        draw_layer(layer, w, h)
+                                        val rb = layer.read_pixels_with_source()
+                                        target.clear(BACKGROUND)
+                                        target.draw_image_blend(0, 0, w, h, rb.pixels)
+                                        target.submit_batch()
+                                        val finalized = target.finalize_compute_frame_no_readback()
+                                        val elapsed = gpu_perf_now_us() - t1
+                                        expect(rb.source).to_equal("device_readback")
+                                        expect(finalized).to_equal(true)
+                                        val proof = target.read_pixels_with_source()
+                                        expect(proof.source).to_equal("device_readback")
+                                        host_mismatches = (
+                                            host_mismatches +
+                                            gpu_perf_count_mismatches(proof.pixels, oracle))
+                                        if n > 0:
+                                            host_samples.push(elapsed)
+                                    arm = arm + 1
+                                n = n + 1
+                            layer.shutdown()
+                            target.shutdown()
+                            val host_us = gpu_perf_median(host_samples)
+                            val device_us = gpu_perf_median(device_samples)
+                            print "[perf] ondevice {lane} {w}x{h}: exercised engine={gpu_perf_engine()} host_round_trip_median={host_us}us device_resident_median={device_us}us host_mismatches={host_mismatches} device_mismatches={device_mismatches}"
+                            expect(host_mismatches).to_equal(0)
+                            expect(device_mismatches).to_equal(0)
+                            # At 256x256 both arms are sub-millisecond; the
+                            # time claim is made where readback is the frame.
+                            if w >= 1920:
+                                expect(device_us < host_us).to_equal(true)
+                    si = si + 2

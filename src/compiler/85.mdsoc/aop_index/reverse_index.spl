@@ -1,0 +1,155 @@
+# AOP reverse dependency tables (design §16.4).
+#
+# Four tables over today's real inputs:
+#   1. selector (WeavingRule stand-in for a pointcut) -> candidate partitions read
+#   2. descriptor field -> selectors whose read-set uses that field
+#   3. target entity -> selected advice (ordered)
+#   4. advice interface (advice_function) -> targets referencing it
+#
+# Selector identity and read-set come from the one selector AST (aspect plan
+# AW-3, 10.frontend/core/aop_selector_identity_v1.spl): the predicate is
+# lowered into `PointcutSelectorV1` and its atoms name the descriptor fields
+# read. An unsupported predicate is given the FULL read-set - conservative:
+# it can only over-invalidate.
+
+use compiler.mdsoc.weaving.weaving_rule.{WeavingRule}
+use compiler.frontend.core.aop_selector_identity_v1.{aop_predicate_lower_v1}
+use compiler.common.cache.reverse_reference_facts.{
+    reverse_reference_owner_mark_known_v1, reverse_reference_register_aop_v1
+}
+
+pub fn reverse_index_publish_aop_consumer_v1(subject: text, consumer: text,
+        evidence: text):
+    reverse_reference_owner_mark_known_v1("aop-consumer")
+    reverse_reference_register_aop_v1(subject, consumer, evidence)
+
+val AOP_DESCRIPTOR_FIELDS: [text] = ["function_name", "module_path", "signature", "attributes", "effects"]
+
+struct AopSelectorReadSet:
+    selector_id: text          # PointcutSelectorId of the lowered predicate
+    fields: [text]             # subset of AOP_DESCRIPTOR_FIELDS
+    conservative: bool         # true when the full set was assumed
+
+struct AopSelectorPartitions:
+    selector_id: text
+    partition_key_digests: [text]
+
+struct AopTargetSelection:
+    target_entity: text        # module_path::function_name
+    ordered_advice: [text]     # advice_function names, weave order (semantic)
+
+struct AopAdviceTargets:
+    advice_function: text
+    target_entities: [text]
+
+struct AopReverseIndex:
+    selector_partitions: [AopSelectorPartitions]     # table 1
+    selector_read_sets: [AopSelectorReadSet]         # table 2 (inverted on query)
+    target_selections: [AopTargetSelection]          # table 3
+    advice_targets: [AopAdviceTargets]               # table 4
+
+fn aop_selector_read_set(rule: WeavingRule) -> AopSelectorReadSet:
+    val sel = aop_predicate_lower_v1(rule.predicate_text)
+    if not sel.supported:
+        return AopSelectorReadSet(selector_id: sel.selector_digest,
+            fields: AOP_DESCRIPTOR_FIELDS, conservative: true)
+    # A lowered mir-family predicate has name atoms and attribute atoms only.
+    var reads_name = false
+    var reads_attributes = false
+    for node in sel.nodes:
+        if node.form == "attr":
+            reads_attributes = true
+        elif node.op == "atom":
+            reads_name = true
+    var fields: [text] = []
+    if reads_name: fields.push("function_name")
+    if reads_attributes: fields.push("attributes")
+    AopSelectorReadSet(selector_id: sel.selector_digest, fields: fields, conservative: false)
+
+# Table 2 query: which selectors must be reevaluated when `field` changes
+# on some candidate descriptor.
+fn aop_selectors_reading_field(index: AopReverseIndex, field: text) -> [text]:
+    var out: [text] = []
+    for rs in index.selector_read_sets:
+        var reads = false
+        for f in rs.fields:
+            if f == field:
+                reads = true
+        if reads:
+            out.push(rs.selector_id)
+    out
+
+# Table 1 query.
+fn aop_partitions_of_selector(index: AopReverseIndex, selector_id: text) -> [text]:
+    for sp in index.selector_partitions:
+        if sp.selector_id == selector_id:
+            return sp.partition_key_digests
+    []
+
+# Table 3 query.
+fn aop_selection_of_target(index: AopReverseIndex, target_entity: text) -> [text]:
+    for ts in index.target_selections:
+        if ts.target_entity == target_entity:
+            return ts.ordered_advice
+    []
+
+# Table 4 query.
+fn aop_targets_of_advice(index: AopReverseIndex, advice_function: text) -> [text]:
+    for at in index.advice_targets:
+        if at.advice_function == advice_function:
+            return at.target_entities
+    []
+
+# Build all four tables from rules + their partition reads + per-target
+# ordered selections. selections drive both table 3 and (inverted) table 4.
+fn aop_reverse_index_build(rules: [WeavingRule], rule_partitions: [[text]], selections: [AopTargetSelection]) -> AopReverseIndex:
+    reverse_reference_owner_mark_known_v1("aop-consumer")
+    var sel_parts: [AopSelectorPartitions] = []
+    var read_sets: [AopSelectorReadSet] = []
+    var i = 0
+    while i < rules.len():
+        val read_set = aop_selector_read_set(rules[i])
+        val sid = read_set.selector_id
+        sel_parts.push(AopSelectorPartitions(selector_id: sid, partition_key_digests: rule_partitions[i]))
+        read_sets.push(read_set)
+        val partition_evidence = rule_partitions[i].join(",")
+        val field_evidence = read_set.fields.join(",")
+        reverse_index_publish_aop_consumer_v1(
+            rules[i].advice_function, rules[i].advice_function,
+            "selector:{sid}:partitions:{partition_evidence}:fields:{field_evidence}:conservative:{read_set.conservative}")
+        i = i + 1
+    # Invert selections into advice -> targets.
+    var advice_names: [text] = []
+    for ts in selections:
+        for a in ts.ordered_advice:
+            var seen = false
+            for n in advice_names:
+                if n == a:
+                    seen = true
+            if not seen:
+                advice_names.push(a)
+    var advice_targets: [AopAdviceTargets] = []
+    for name in advice_names:
+        var targets: [text] = []
+        for ts in selections:
+            var uses = false
+            for a in ts.ordered_advice:
+                if a == name:
+                    uses = true
+            if uses:
+                targets.push(ts.target_entity)
+        advice_targets.push(AopAdviceTargets(advice_function: name, target_entities: targets))
+        for target in targets:
+            reverse_index_publish_aop_consumer_v1(
+                name, target, targets.join(","))
+    for selection in selections:
+        for advice in selection.ordered_advice:
+            reverse_index_publish_aop_consumer_v1(
+                selection.target_entity, advice, selection.ordered_advice.join(","))
+    AopReverseIndex(
+        selector_partitions: sel_parts,
+        selector_read_sets: read_sets,
+        target_selections: selections,
+        advice_targets: advice_targets)
+
+export aop_selectors_reading_field, aop_partitions_of_selector, aop_targets_of_advice

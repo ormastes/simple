@@ -1,0 +1,88 @@
+#!/bin/sh
+# check-slim-cli-link-map.shs — which objects/sections survive in the linked slim CLI
+# (DSL plugin plan M0/M8 "link maps of the slim CLI"; section_gc attribution of #13744).
+# Input is a REAL linker map of the native-linked full CLI (`-Wl,-Map,<file>`, lld/ELF format:
+# `VMA LMA Size Align Out/In`) and optionally the `--print-gc-sections` log of the same link.
+# It emits TSVs in the shape scripts/check/check-native-link-attribution.shs consumes
+# (link-map.tsv: `retained-section<TAB><bytes><TAB><section>`, removed.tsv: `removed-section<TAB>0<TAB><section>`)
+# plus objects.tsv (retained bytes per input object), and FAILs when an object that must not be
+# in the slim CLI (optional/GPU backend providers) has a retained section.
+#
+# Usage: check-slim-cli-link-map.shs --map <link.map> [--gc-log <log>] [--forbid <ERE>] [--out-dir <dir>]
+#        check-slim-cli-link-map.shs --selftest
+# Verdict (last stdout line): PASS — <n> retained section(s) checked, 0 forbidden object(s) / FAIL — ... /
+#   ERROR — nothing was checked (<reason>)   (no map, no retained section, or a gc-log that shows GC never ran)
+set -u
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+SELF=$ROOT/scripts/check/check-slim-cli-link-map.shs
+err_exit() { printf 'ERROR — nothing was checked (%s)\n' "$1"; exit 2; }
+FORBID='(backend_(cuda|rocm|hip|vulkan|opencl|lean|tla|vhdl|wasm|lua)|cuda_backend|vulkan_backend)'
+
+selftest() {
+    t=$(mktemp -d) || err_exit "mktemp failed"; trap 'rm -rf "$t"' EXIT HUP INT TERM
+    cat > "$t/ok.map" <<'M'
+             VMA              LMA     Size Align Out     In      Symbol
+          201000           201000      100    16 .text
+          201000           201000       40    16         /b/cli_main.o:(.text.main)
+          201040           201040       c0    16         /b/runtime.a(rt.o):(.text.rt_init)
+          202000           202000        0     1 .data
+M
+    sed 's|/b/runtime.a(rt.o)|/b/backend_cuda_entry.o|' "$t/ok.map" > "$t/gpu.map"
+    printf 'ld.lld: removing unused section /b/x.o:(.text.dead)\nld.lld: removing unused section /b/y.o:(.data.dead)\n' > "$t/gc.log"
+    : > "$t/empty.log"
+    expect() { # <rc> <label> args...
+        want=$1; label=$2; shift 2
+        out=$(sh "$SELF" "$@" 2>&1); rc=$?
+        [ "$rc" = "$want" ] || { printf 'selftest FAIL: %s (rc=%s want %s): %s\n' "$label" "$rc" "$want" "$(printf '%s' "$out" | tail -1)"; exit 1; }
+    }
+    expect 0 "clean map must PASS" --map "$t/ok.map" --gc-log "$t/gc.log" --out-dir "$t/o"
+    grep -q "^retained-section	64	.text.main" "$t/o/link-map.tsv" && grep -q "^removed-section	0	.text.dead" "$t/o/removed.tsv" || { echo "selftest FAIL: TSV emission"; exit 1; }
+    expect 1 "retained GPU provider object must FAIL" --map "$t/gpu.map"
+    expect 2 "gc-log that removed nothing must be ERROR" --map "$t/ok.map" --gc-log "$t/empty.log"
+    printf 'nothing here\n' > "$t/bad.map"
+    expect 2 "map with no input section must be ERROR" --map "$t/bad.map"
+    expect 2 "missing map must be ERROR" --map "$t/none.map"
+    echo "selftest ok (6 fixtures)"
+}
+
+MAP=''; GCLOG=''; OUTDIR=''
+while [ $# -gt 0 ]; do
+    case $1 in
+        --map) MAP=${2:-}; shift ;;
+        --gc-log) GCLOG=${2:-}; shift ;;
+        --forbid) FORBID=${2:-}; shift ;;
+        --out-dir) OUTDIR=${2:-}; shift ;;
+        --selftest) selftest || exit 1; printf 'PASS — selftest only, no map checked\n'; exit 0 ;;
+        *) err_exit "unknown option $1" ;;
+    esac
+    shift
+done
+[ -f "$MAP" ] || err_exit "link map '$MAP' not found (link the full CLI with -Wl,-Map,<file>)"
+w=${OUTDIR:-$(mktemp -d)} || err_exit "mktemp failed"; mkdir -p "$w" || err_exit "cannot create $w"
+[ -n "$OUTDIR" ] || trap 'rm -rf "$w"' EXIT HUP INT TERM
+# Input-section lines: `VMA LMA Size Align <obj>:(<section>)`; size is hex, 0-size lines are not retained bytes.
+awk '
+    match($0, /^[ \t]+[0-9a-f]+[ \t]+[0-9a-f]+[ \t]+[0-9a-f]+[ \t]+[0-9]+[ \t]+.+:\(.+\)[ \t]*$/) {
+        n = split($0, f, /[ \t]+/); sz = strtonum_hex(f[4])
+        rest = $0; sub(/^[ \t]+[0-9a-f]+[ \t]+[0-9a-f]+[ \t]+[0-9a-f]+[ \t]+[0-9]+[ \t]+/, "", rest); sub(/[ \t]+$/, "", rest)
+        i = index(rest, ":("); obj = substr(rest, 1, i - 1); sec = substr(rest, i + 2); sub(/\)$/, "", sec)
+        if (sz > 0) printf "%s\t%d\t%s\t%s\n", "retained-section", sz, sec, obj
+    }
+    function strtonum_hex(h,   i, c, v) { v = 0; h = tolower(h); for (i = 1; i <= length(h); i++) { c = index("0123456789abcdef", substr(h, i, 1)) - 1; v = v * 16 + c } return v }
+' "$MAP" > "$w/retained.raw"
+[ -s "$w/retained.raw" ] || err_exit "no retained input section parsed from $MAP (lld ELF map format expected)"
+cut -f1-3 "$w/retained.raw" > "$w/link-map.tsv"
+awk -F'\t' '{ b[$4] += $2 } END { for (o in b) printf "object\t%d\t%s\n", b[o], o }' "$w/retained.raw" | sort -t "$(printf '\t')" -k2,2nr > "$w/objects.tsv"
+n=$(wc -l < "$w/retained.raw" | tr -d ' ')
+if [ -n "$GCLOG" ]; then
+    [ -f "$GCLOG" ] || err_exit "gc log $GCLOG not found"
+    sed -n 's/.*removing unused section .*:(\(.*\))$/\1/p' "$GCLOG" | awk '{ printf "removed-section\t0\t%s\n", $0 }' > "$w/removed.tsv"
+    [ -s "$w/removed.tsv" ] || err_exit "gc log $GCLOG shows no removed section — --gc-sections/--print-gc-sections was not in effect"
+fi
+bad=$(awk -F'\t' -v re="$FORBID" '$4 ~ re { print $4 }' "$w/retained.raw" | sort -u | tr '\n' ' ')
+total=$(awk -F'\t' '{ s += $2 } END { print s + 0 }' "$w/retained.raw")
+removed=0; [ -z "$GCLOG" ] || removed=$(wc -l < "$w/removed.tsv" | tr -d ' ')
+if [ -n "$bad" ]; then
+    printf 'FAIL — %s retained section(s) checked, forbidden object(s) survive: %s\n' "$n" "${bad% }"; exit 1
+fi
+printf 'PASS — %s retained section(s) checked, 0 forbidden object(s) (%s retained bytes, %s section(s) gc-removed)\n' "$n" "$total" "$removed"

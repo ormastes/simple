@@ -1,0 +1,133 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/lib/common/parser/lexer.spl 80%
+# @cover src/lib/common/parser/parser_expr.spl 80%
+"""
+# std.common.parser Nil and Char Literals
+
+**Bug:** parser_pure_gap_literals_2026_12_11
+**Category:** Library
+**Status:** Implemented
+
+## Overview
+
+Covers `nil` as a keyword literal (`Literal.Nil`) and single-quoted character
+literals (`Literal.Char`) with ADR-005 escapes, fail-closed malformed char
+diagnostics, and conversion into the interpreter AST.
+"""
+use std.spec.step
+use std.spipe.*
+use std.common.parser.ast.{Expr, Stmt, Pattern, Literal, LetKind}
+use std.common.parser.parser.{parse, parse_expr}
+use std.common.char_from_code_pure.{char_from_code}
+use test.01_unit.app.interpreter.support.ast_convert_expr.{convert_expression}
+use test.01_unit.app.interpreter.support.ast_convert_pattern.{convert_pattern}
+use test.01_unit.app.interpreter.support.ast_types.{Expr as IExpr, Literal as ILiteral, Pattern as IPattern}
+
+fn show_lit(l: Literal) -> text:
+    match l:
+        case Literal.Int(v): "Int({v})"
+        case Literal.Float(s): "Float({s})"
+        case Literal.String(s): "Str({s})"
+        case Literal.Bool(b): "Bool({b})"
+        case Literal.Nil: "Nil"
+        case Literal.Char(c): "Char({c})"
+        case Literal.Unit: "Unit"
+
+fn show_expr(e: Expr) -> text:
+    match e:
+        case Expr.Literal(l): show_lit(l)
+        case Expr.Identifier(n): "Id({n})"
+        case Expr.List(items):
+            var parts: [text] = []
+            for item in items:
+                parts.push(show_expr(item))
+            "[{parts.join(\", \")}]"
+        case _: "OtherExpr"
+
+fn show_module(src: text) -> text:
+    match parse(src):
+        case Ok(m):
+            var parts: [text] = []
+            for s in m.statements:
+                match s:
+                    case Stmt.Expr(e): parts.push(show_expr(e))
+                    case Stmt.Let(_, name, _, init): parts.push("Let({name}, {show_expr(init)})")
+                    case _: parts.push("OtherStmt")
+            parts.join("; ")
+        case Err(e):
+            "Err({e.message})"
+
+describe "std.common.parser nil literal":
+    it "parses nil as Literal.Nil, not an identifier":
+        # @req REQ-SSPEC-LIB
+        step("nil produces Literal.Nil in expressions, lets and arrays")
+        expect(show_module("nil")).to_equal("Nil")
+        expect(show_module("val x = nil")).to_equal("Let(x, Nil)")
+        expect(show_module("[nil, 1]")).to_equal("[Nil, Int(1)]")
+
+    it "converts nil expressions and patterns to the interpreter AST":
+        # @req REQ-SSPEC-LIB
+        step("convert_expression and convert_pattern map Nil to interpreter Nil")
+        match convert_expression(Expr.Literal(Literal.Nil)):
+            case Ok(e): expect("{e}").to_equal("Expr::Literal(Literal::Nil)")
+            case Err(msg): fail("conversion failed: {msg}")
+        match convert_pattern(Pattern.Literal(Literal.Nil)):
+            case Ok(p): expect("{p}").to_equal("Pattern::Literal(Literal::Nil)")
+            case Err(msg): fail("conversion failed: {msg}")
+
+describe "std.common.parser char literals":
+    it "parses ASCII character literals":
+        # @req REQ-SSPEC-LIB
+        step("single-quoted scalars produce Literal.Char")
+        expect(show_module("'a'")).to_equal("Char(a)")
+        expect(show_module("'Z'")).to_equal("Char(Z)")
+        expect(show_module("'0'")).to_equal("Char(0)")
+        expect(show_module("' '")).to_equal("Char( )")
+
+    it "decodes standard, hex and unicode char escapes":
+        # @req REQ-SSPEC-LIB
+        step("ADR-005 escapes decode to their single scalar")
+        val lb = char_from_code(123)
+        val rb = char_from_code(125)
+        expect(show_module("'\\n'")).to_equal("Char(\n)")
+        expect(show_module("'\\t'")).to_equal("Char(\t)")
+        expect(show_module("'\\r'")).to_equal("Char(\r)")
+        expect(show_module("'\\0'")).to_equal("Char({char_from_code(0)})")
+        expect(show_module("'\\\\'")).to_equal("Char(\\)")
+        expect(show_module("'\\''")).to_equal("Char(')")
+        expect(show_module("'\\\"'")).to_equal("Char(\")")
+        expect(show_module("'\\x41'")).to_equal("Char(A)")
+        expect(show_module("'\\u" + lb + "42" + rb + "'")).to_equal("Char(B)")
+        expect(show_module("'\\u" + lb + "1F600" + rb + "'")).to_equal("Char({char_from_code(128512)})")
+
+    it "rejects malformed character literals with explicit errors":
+        # @req REQ-SSPEC-LIB
+        step("empty, multi-scalar, unterminated and bad escapes fail closed")
+        val lb = char_from_code(123)
+        val rb = char_from_code(125)
+        expect(show_module("''")).to_equal("Err(empty char literal '')")
+        expect(show_module("'ab'")).to_equal("Err(char literal holds more than one Unicode scalar)")
+        expect(show_module("'a")).to_equal("Err(unterminated char literal)")
+        expect(show_module("'\\q'")).to_equal("Err(invalid escape \\q in char literal)")
+        expect(show_module("'\\x'")).to_equal("Err(invalid escape \\x in char literal)")
+        expect(show_module("'\\u" + lb + rb + "'")).to_equal("Err(invalid unicode escape in char literal)")
+        expect(show_module("'\\u" + lb + "D800" + rb + "'")).to_equal("Err(invalid unicode escape in char literal)")
+
+    it "converts char literals to interpreter Char literals":
+        # @req REQ-SSPEC-LIB
+        step("convert_expression and convert_pattern map Char to interpreter Char")
+        match convert_expression(Expr.Literal(Literal.Char("x"))):
+            case Ok(e): expect("{e}").to_equal("Expr::Literal(Literal::Char(x))")
+            case Err(msg): fail("conversion failed: {msg}")
+        match convert_pattern(Pattern.Literal(Literal.Char("y"))):
+            case Ok(p): expect("{p}").to_equal("Pattern::Literal(Literal::Char(y))")
+            case Err(msg): fail("conversion failed: {msg}")
+
+describe "std.common.parser escaped quotes in strings":
+    it "keeps escaped quotes inside a string literal":
+        # @req REQ-SSPEC-LIB
+        step("a backslash-escaped quote does not terminate the string token")
+        expect(show_module("\"a\\\"b\"")).to_equal("Str(\"a\\\"b\")")

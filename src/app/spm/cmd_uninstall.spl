@@ -1,0 +1,60 @@
+# spm uninstall — Remove packages
+
+use app.spm.config.{SpmConfig}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.nogc_sync_mut.io_runtime.{file_read, file_write}
+
+extern fn rt_file_exists(path: text) -> bool
+extern fn rt_file_delete(path: text) -> bool
+
+fn remove_manifest_dependency(source: text, name: text) -> text:
+    """Drop `name` (and its nested Git/path fields) from the dependency
+    sections; every other manifest byte is kept. Returns `source` unchanged
+    when the dependency is absent."""
+    var kept: [text] = []
+    var in_deps = false
+    var dep_indent = -1
+    var dropping = false
+    for line in source.split("\n"):
+        val body = line.trim()
+        val indent = line.len() - line.trim_start().len()
+        if body == "":
+            dropping = false
+        elif indent == 0:
+            in_deps = body == "dependencies:" or body == "dev_dependencies:"
+            dep_indent = -1
+            dropping = false
+        elif in_deps and (dep_indent < 0 or indent <= dep_indent):
+            dep_indent = indent
+            dropping = body.starts_with(name + ":") or body.starts_with("\"" + name + "\":")
+        if not dropping:
+            kept.push(line)
+    kept.join("\n")
+
+fn cmd_uninstall(config: SpmConfig, args: [text]):
+    """Remove a package from dependencies and spl_modules/."""
+    if args.len() == 0 or args[0].starts_with("-"):
+        print "Usage: spm uninstall <pkg>"
+        return
+
+    val name = args[0]
+    print "spm: removing {name}..."
+
+    if rt_file_exists(config.manifest_name):
+        val source = file_read(config.manifest_name)
+        val updated = remove_manifest_dependency(source, name)
+        if updated == source:
+            print "spm: {name} not found in dependencies"
+        elif file_write(config.manifest_name, updated):
+            print "spm: removed {name} from dependencies"
+        else:
+            print "spm: failed to write {config.manifest_name}"
+            return
+
+    # The view entry is a link or junction: remove the entry itself, never its target.
+    val pkg_dir = "{cwd()}/{config.modules_dir}/{name}"
+    if dir_remove(pkg_dir, false) or rt_file_delete(pkg_dir):
+        print "spm: deleted {config.modules_dir}/{name}/"
+    elif rt_file_exists(pkg_dir):
+        print "spm: could not delete {config.modules_dir}/{name}/"

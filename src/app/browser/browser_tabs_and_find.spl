@@ -1,0 +1,337 @@
+# Browser Multi-Tab & BMH Find-in-Page State Owner.
+#
+# Uses strictly nominal types from `app.browser.browser_types` and delegates
+# UTF-8 substring matching to `std.common.text_search_bmh.bmh_search_text`.
+# Has zero `browser_engine` or `web` imports so JIT isolation holds cleanly.
+
+use std.common.encoding.utf8.{text_without_last_codepoint}
+use std.common.text_search_bmh.{
+    TextSearchLimit, TextSearchMatchIndex, TextSearchCasePolicy, TextSearchDirection,
+    bmh_search_text, bmh_step_active_match
+}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserCoord, BrowserScrollOffset,
+    BrowserTabIndex, BrowserMatchCount,
+    BrowserTabItem, BrowserFindBarState
+}
+
+fn _strip_html_tags_for_find(html: text) -> text:
+    if html == "":
+        return ""
+    var out: [text] = []
+    var in_tag = false
+    var in_hidden_block = false
+    val lower = html.lower()
+    var i: i64 = 0
+    val n = html.byte_len()
+    while i < n:
+        val b = html.byte_at(i)
+        if b == 60:  # '<'
+            if ((i + 7 <= n and lower.slice(i, i + 7) == "<script") or
+                (i + 6 <= n and lower.slice(i, i + 6) == "<style") or
+                (i + 5 <= n and lower.slice(i, i + 5) == "<head") or
+                (i + 6 <= n and lower.slice(i, i + 6) == "<title")):
+                in_hidden_block = true
+            elif ((i + 9 <= n and lower.slice(i, i + 9) == "</script>") or
+                  (i + 8 <= n and lower.slice(i, i + 8) == "</style>") or
+                  (i + 7 <= n and lower.slice(i, i + 7) == "</head>") or
+                  (i + 8 <= n and lower.slice(i, i + 8) == "</title>")):
+                in_hidden_block = false
+            in_tag = true
+        elif b == 62:  # '>'
+            in_tag = false
+            if not in_hidden_block:
+                out.push(" ")
+        elif not in_tag and not in_hidden_block:
+            val next_lt = html.index_of("<", i) ?? n
+            val chunk_end = if next_lt > i and next_lt <= n: next_lt else: n
+            out.push(html.slice(i, chunk_end))
+            i = chunk_end
+            continue
+        i = i + 1
+    out.join("")
+
+pub class BrowserTabAndFindState:
+    tabs: [BrowserTabItem]
+    tab_scrolls: [BrowserScrollOffset]
+    active_index: BrowserTabIndex
+    next_tab_seq: BrowserMatchCount
+    find_bar: BrowserFindBarState
+    find_match_offsets: [BrowserCoord]
+
+impl BrowserTabAndFindState:
+    static fn create_initial(url: text, title: text) -> BrowserTabAndFindState:
+        val initial_title = if title != "": title elif url != "": url else: "Simple Browser"
+        val first_tab = BrowserTabItem(
+            tab_id: "tab-1",
+            title: initial_title,
+            url: if url != "": url else: "simple://home",
+            pinned: BrowserFlag.Off,
+            active: BrowserFlag.On
+        )
+        BrowserTabAndFindState(
+            tabs: [first_tab],
+            tab_scrolls: [BrowserScrollOffset(value: 0)],
+            active_index: BrowserTabIndex(value: 0),
+            next_tab_seq: BrowserMatchCount(value: 2),
+            find_bar: BrowserFindBarState.hidden(),
+            find_match_offsets: []
+        )
+
+    me sync_active_tab(url: text, title: text, scroll_y: BrowserScrollOffset):
+        val idx = self.active_index.value
+        if idx < 0 or idx >= self.tabs.len().to_i32():
+            return
+        val cur = self.tabs[idx]
+        val resolved_title = if title != "": title elif url != "": url else: cur.title
+        self.tabs[idx] = BrowserTabItem(
+            tab_id: cur.tab_id,
+            title: resolved_title,
+            url: url,
+            pinned: cur.pinned,
+            active: BrowserFlag.On
+        )
+        self.tab_scrolls[idx] = scroll_y
+
+    me open_new_tab(url: text, title: text) -> BrowserTabIndex:
+        val seq = self.next_tab_seq.value
+        self.next_tab_seq = BrowserMatchCount(value: seq + 1)
+        val new_url = if url != "": url else: "simple://home"
+        val new_title = if title != "": title else: "New Tab"
+        var cleared: [BrowserTabItem] = []
+        for t in self.tabs:
+            cleared.push(BrowserTabItem(
+                tab_id: t.tab_id,
+                title: t.title,
+                url: t.url,
+                pinned: t.pinned,
+                active: BrowserFlag.Off
+            ))
+        cleared.push(BrowserTabItem(
+            tab_id: "tab-{seq}",
+            title: new_title,
+            url: new_url,
+            pinned: BrowserFlag.Off,
+            active: BrowserFlag.On
+        ))
+        self.tabs = cleared
+        self.tab_scrolls.push(BrowserScrollOffset(value: 0))
+        self.active_index = BrowserTabIndex(value: (self.tabs.len() - 1).to_i32())
+        self.active_index
+
+    me close_tab_at(idx: BrowserTabIndex) -> BrowserTabIndex:
+        val n = self.tabs.len().to_i32()
+        if idx.value < 0 or idx.value >= n:
+            return self.active_index
+        if n == 1:
+            self.tabs = [BrowserTabItem(
+                tab_id: "tab-1",
+                title: "Simple Browser",
+                url: "simple://home",
+                pinned: BrowserFlag.Off,
+                active: BrowserFlag.On
+            )]
+            self.tab_scrolls = [BrowserScrollOffset(value: 0)]
+            self.active_index = BrowserTabIndex(value: 0)
+            return self.active_index
+        var next_tabs: [BrowserTabItem] = []
+        var next_scrolls: [BrowserScrollOffset] = []
+        var i: i32 = 0
+        while i < n:
+            if i != idx.value:
+                next_tabs.push(self.tabs[i])
+                next_scrolls.push(self.tab_scrolls[i])
+            i = i + 1
+        var next_active = self.active_index.value
+        if idx.value < next_active:
+            next_active = next_active - 1
+        elif next_active >= next_tabs.len().to_i32():
+            next_active = next_tabs.len().to_i32() - 1
+        var final_tabs: [BrowserTabItem] = []
+        var j: i32 = 0
+        while j < next_tabs.len().to_i32():
+            val t = next_tabs[j]
+            final_tabs.push(BrowserTabItem(
+                tab_id: t.tab_id,
+                title: t.title,
+                url: t.url,
+                pinned: t.pinned,
+                active: if j == next_active: BrowserFlag.On else: BrowserFlag.Off
+            ))
+            j = j + 1
+        self.tabs = final_tabs
+        self.tab_scrolls = next_scrolls
+        self.active_index = BrowserTabIndex(value: next_active)
+        self.active_index
+
+    me select_tab(idx: BrowserTabIndex) -> BrowserFlag:
+        val n = self.tabs.len().to_i32()
+        if idx.value < 0 or idx.value >= n:
+            return BrowserFlag.Off
+        if idx.value == self.active_index.value:
+            return BrowserFlag.Off
+        var updated: [BrowserTabItem] = []
+        var i: i32 = 0
+        while i < n:
+            val t = self.tabs[i]
+            updated.push(BrowserTabItem(
+                tab_id: t.tab_id,
+                title: t.title,
+                url: t.url,
+                pinned: t.pinned,
+                active: if i == idx.value: BrowserFlag.On else: BrowserFlag.Off
+            ))
+            i = i + 1
+        self.tabs = updated
+        self.active_index = idx
+        BrowserFlag.On
+
+    me toggle_pin_active():
+        val idx = self.active_index.value
+        if idx < 0 or idx >= self.tabs.len().to_i32():
+            return
+        val cur = self.tabs[idx]
+        val next_pin = if cur.pinned == BrowserFlag.On: BrowserFlag.Off else: BrowserFlag.On
+        self.tabs[idx] = BrowserTabItem(
+            tab_id: cur.tab_id,
+            title: cur.title,
+            url: cur.url,
+            pinned: next_pin,
+            active: cur.active
+        )
+
+    fn active_tab_url() -> text:
+        val idx = self.active_index.value
+        if idx < 0 or idx >= self.tabs.len().to_i32():
+            return "simple://home"
+        self.tabs[idx].url
+
+    fn active_tab_scroll() -> BrowserScrollOffset:
+        val idx = self.active_index.value
+        if idx < 0 or idx >= self.tab_scrolls.len().to_i32():
+            return BrowserScrollOffset(value: 0)
+        self.tab_scrolls[idx]
+
+    me open_find_bar():
+        self.find_bar = BrowserFindBarState(
+            visible: BrowserFlag.On,
+            focused: BrowserFlag.On,
+            query: self.find_bar.query,
+            active_match: self.find_bar.active_match,
+            total_matches: self.find_bar.total_matches
+        )
+
+    me set_find_query(query: text, page_html: text):
+        self.find_bar = BrowserFindBarState(
+            visible: BrowserFlag.On,
+            focused: BrowserFlag.On,
+            query: query,
+            active_match: self.find_bar.active_match,
+            total_matches: self.find_bar.total_matches
+        )
+        self.recompute_matches(page_html)
+
+    me focus_find_bar():
+        self.find_bar = BrowserFindBarState(
+            visible: BrowserFlag.On,
+            focused: BrowserFlag.On,
+            query: self.find_bar.query,
+            active_match: self.find_bar.active_match,
+            total_matches: self.find_bar.total_matches
+        )
+
+    me blur_find_bar():
+        self.find_bar = BrowserFindBarState(
+            visible: self.find_bar.visible,
+            focused: BrowserFlag.Off,
+            query: self.find_bar.query,
+            active_match: self.find_bar.active_match,
+            total_matches: self.find_bar.total_matches
+        )
+
+    me close_find_bar():
+        self.find_bar = BrowserFindBarState(
+            visible: BrowserFlag.Off,
+            focused: BrowserFlag.Off,
+            query: self.find_bar.query,
+            active_match: BrowserMatchCount(value: -1),
+            total_matches: BrowserMatchCount(value: 0)
+        )
+        self.find_match_offsets = []
+
+    me recompute_matches(page_html: text):
+        if self.find_bar.query == "":
+            self.find_match_offsets = []
+            self.find_bar = BrowserFindBarState(
+                visible: self.find_bar.visible,
+                focused: self.find_bar.focused,
+                query: "",
+                active_match: BrowserMatchCount(value: -1),
+                total_matches: BrowserMatchCount(value: 0)
+            )
+            return
+        val visible_text = _strip_html_tags_for_find(page_html)
+        val search_res = bmh_search_text(
+            visible_text,
+            self.find_bar.query,
+            TextSearchCasePolicy.AsciiCaseFold,
+            TextSearchLimit(value: 512)
+        )
+        var offsets: [BrowserCoord] = []
+        for sp in search_res.spans:
+            offsets.push(BrowserCoord(value: sp.byte_start.value.to_i32()))
+        self.find_match_offsets = offsets
+        self.find_bar = BrowserFindBarState(
+            visible: self.find_bar.visible,
+            focused: self.find_bar.focused,
+            query: self.find_bar.query,
+            active_match: BrowserMatchCount(value: search_res.active_index.value.to_i32()),
+            total_matches: BrowserMatchCount(value: search_res.total_matches.value.to_i32())
+        )
+
+    me type_find_text(ch: text, page_html: text) -> BrowserFlag:
+        if ch == "":
+            return BrowserFlag.Off
+        self.find_bar = BrowserFindBarState(
+            visible: BrowserFlag.On,
+            focused: BrowserFlag.On,
+            query: self.find_bar.query + ch,
+            active_match: self.find_bar.active_match,
+            total_matches: self.find_bar.total_matches
+        )
+        self.recompute_matches(page_html)
+        BrowserFlag.On
+
+    me backspace_find_text(page_html: text) -> BrowserFlag:
+        if self.find_bar.query == "":
+            return BrowserFlag.Off
+        self.find_bar = BrowserFindBarState(
+            visible: BrowserFlag.On,
+            focused: BrowserFlag.On,
+            query: text_without_last_codepoint(self.find_bar.query),
+            active_match: self.find_bar.active_match,
+            total_matches: self.find_bar.total_matches
+        )
+        self.recompute_matches(page_html)
+        BrowserFlag.On
+
+    me step_match(forward: BrowserFlag) -> BrowserCoord:
+        val total = self.find_bar.total_matches.value.to_i64()
+        val cur = self.find_bar.active_match.value.to_i64()
+        val dir = if forward == BrowserFlag.On: TextSearchDirection.Next else: TextSearchDirection.Prev
+        val next_idx = bmh_step_active_match(
+            TextSearchMatchIndex(value: total),
+            TextSearchMatchIndex(value: cur),
+            dir
+        )
+        self.find_bar = BrowserFindBarState(
+            visible: self.find_bar.visible,
+            focused: self.find_bar.focused,
+            query: self.find_bar.query,
+            active_match: BrowserMatchCount(value: next_idx.value.to_i32()),
+            total_matches: self.find_bar.total_matches
+        )
+        val idx32 = next_idx.value.to_i32()
+        if idx32 >= 0 and idx32 < self.find_match_offsets.len().to_i32():
+            return self.find_match_offsets[idx32]
+        BrowserCoord(value: -1)

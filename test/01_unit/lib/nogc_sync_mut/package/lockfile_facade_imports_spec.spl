@@ -1,0 +1,57 @@
+# Every name the package modules import through the tier-less `std.io_runtime`
+# facade must be exported by src/lib/io_runtime.spl. An unexported name is an
+# HIR `unresolved name` at native-build time although the interpreter runs.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+
+fn facade_exports() -> [text]:
+    var names: [text] = []
+    for line in file_read("src/lib/io_runtime.spl").split("\n"):
+        val row = line.trim()
+        if row.starts_with("export "):
+            val listed = row.substring(7).split(" from ")[0]
+            for name in listed.split(","): names.push(name.trim())
+    names
+
+fn imported_through_facade(path: text) -> [text]:
+    var names: [text] = []
+    var open = false
+    for line in file_read(path).split("\n"):
+        var row = line.trim()
+        if not open:
+            if not row.starts_with("use std.io_runtime."): continue
+            open = true
+            row = row.substring(19).replace("{", "")
+        if row.contains("}") or not (line.contains("{") or line.starts_with(" ") or line.starts_with("\t")):
+            open = false
+        for name in row.replace("}", "").split(","):
+            val bare = name.trim().split(" ")[0]
+            if bare != "" and bare != "*": names.push(bare)
+    names
+
+fn unexported(path: text) -> [text]:
+    val exports = facade_exports()
+    var missing: [text] = []
+    for name in imported_through_facade(path):
+        if not exports.contains(name): missing.push("{path}:{name}")
+    missing
+
+describe "package modules import only exported std.io_runtime names":
+    it "reproducer: lockfile.spl imports nothing the facade does not export":
+        val path = "src/lib/nogc_sync_mut/package/lockfile.spl"
+        expect(imported_through_facade(path).len()).to_be_greater_than(0)
+        expect(unexported(path).join(" ")).to_equal("")
+
+    it "prevention: no module in the package directory imports an unexported name":
+        val dir = "src/lib/nogc_sync_mut/package"
+        var checked = 0
+        var missing: [text] = []
+        for entry in dir_list(dir):
+            if not entry.ends_with(".spl"): continue
+            val path = "{dir}/{entry}"
+            checked = checked + imported_through_facade(path).len()
+            for row in unexported(path): missing.push(row)
+        expect(checked).to_be_greater_than(0)
+        expect(missing.join(" ")).to_equal("")

@@ -1,0 +1,322 @@
+# @timeout_secs 900 (each scenario starts its own smux owner process on Windows)
+# @tag: llm_caret, tmux, worktree, agent_workspace
+"""
+## Purpose and audience
+
+An operator running several coding agents wants each agent isolated in its
+own detached git worktree and visible in its own tmux pane, and wants to
+broadcast one command to every agent pane at once. This specification pins
+that operator surface for LLM Caret maintainers: worktree lifecycle, tmux
+session lifecycle, broadcast fan-out, recursion protection, and own-pane
+exclusion. Everything runs on a private tmux socket and a throwaway git
+repository so the operator's own tmux server and the shared repository are
+never touched.
+
+## Operator workflow
+
+Run `bin/simple test --no-session-daemon test/01_unit/app/llm_caret/agent_workspace_spec.spl`
+and read the Results line. Tmux-dependent scenarios skip themselves with a
+recorded reason when no tmux binary is present; the worktree and recursion
+scenarios run everywhere git and a writable scratch root exist.
+
+## Compatibility and limitations
+
+Requires the `tmux` and `git` executables on PATH for the live scenarios;
+scratch state lives under `SIMPLE_TEST_SCRATCH` (default
+`build/test-artifacts/llm_caret`) and every scenario removes what it
+creates. The suite never attaches to the operator's own tmux server.
+
+## Verification guidance and troubleshooting
+
+If a worktree scenario fails, inspect the leftover tree under the scratch
+root before re-running; if a tmux scenario fails, capture `tmux -L <socket>
+list-panes` output for the failing session. A skip is recorded with its
+reason — an absent tmux binary is an environment limitation, not a pass.
+"""
+# Lifecycle: research doc/01_research/domain/sspec_documentization_maintenance.md ;
+# plan doc/03_plan/sspec_modernization_plan.md ;
+# architecture doc/04_architecture/sspec_documentization_maintenance.md ;
+# design doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec.{describe, it, expect, step, pending}
+use app.io.mod.{process_run, dir_create_all, dir_remove_all, dir_exists, file_write, env_get, env_set, cwd, current_time_ms}
+use app.llm_caret.agent_workspace.{agent_workspace, tmux_available, workspace_available, workspace_backend, capture_pane,
+    session_alive, session_ensure, session_kill, window_open, pane_split,
+    list_panes, send_to_each_pane, wait_for_pane_text, worktree_add,
+    worktree_remove, worktree_list, worktree_path, agent_attach, agent_detach,
+    workspace_depth, depth_exceeded, with_depth, launch_caret_suite, list_panes_except}
+
+fn _scratch(name: text) -> text:
+    var base = env_get("SIMPLE_TEST_SCRATCH")
+    if base == "":
+        base = cwd() + "/build/test-artifacts/llm_caret"
+    base + "/agent_workspace_" + name
+
+fn _fixture_repo(root: text) -> text:
+    val repo = root + "/repo"
+    dir_create_all(repo)
+    process_run("git", ["-C", repo, "init", "-q"])
+    process_run("git", ["-C", repo, "config", "user.email", "caret@test"])
+    process_run("git", ["-C", repo, "config", "user.name", "caret"])
+    file_write(repo + "/README.md", "fixture\n")
+    process_run("git", ["-C", repo, "add", "README.md"])
+    process_run("git", ["-C", repo, "commit", "-q", "-m", "init"])
+    repo
+
+# @manual_section: agent-worktrees
+describe "LLM Caret agent worktrees":
+    it "gives each agent a detached worktree and removes it on detach":
+        # @req REQ-APP-LLM-CARET-WORKSPACE-001
+        # @capture(statistics): worktree add/list/remove status rows for agent-a
+        step("Prepare a throwaway fixture repository and workspace")
+        val root = _scratch("wt")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("caret-wt-" + root.len().to_text(), repo, root + "/trees")
+
+        step("Add a worktree for agent-a")
+        val added = worktree_add(ws, "agent-a")
+        expect(added.status).to_equal("ok")
+        expect(dir_exists(worktree_path(ws, "agent-a"))).to_be(true)
+
+        step("git lists the new tree; a second add is idempotent")
+        expect(worktree_list(ws)).to_contain(worktree_path(ws, "agent-a"))
+        expect(worktree_add(ws, "agent-a").output).to_equal("exists")
+
+        step("Remove it; git no longer lists it")
+        expect(worktree_remove(ws, "agent-a").status).to_equal("ok")
+        expect(dir_exists(worktree_path(ws, "agent-a"))).to_be(false)
+        expect(worktree_remove(ws, "agent-a").output).to_equal("absent")
+        dir_remove_all(root)
+
+    it "reports a worktree add that git rejected":
+        # @req REQ-APP-LLM-CARET-WORKSPACE-001
+        # @capture(statistics): git-rejected worktree_add error row
+        step("Point a workspace at a repository that does not exist")
+        val ws = agent_workspace("caret-wt-bad", "/nonexistent/repo", _scratch("bad"))
+        val r = worktree_add(ws, "agent-x")
+        expect(r.status).to_equal("error")
+        expect(r.reason).to_equal("worktree_add_failed")
+
+    it "names a tree the way git does when the not-yet-created root sits behind a symlink":
+        # @req REQ-APP-LLM-CARET-WORKSPACE-001
+        # Regression: doc/08_tracking/bug/caret_workspace_canonical_root_gnu_realpath_m_macos_2026-11-14.md
+        step("Reach the scratch root through a symlink; the worktree root below it does not exist yet")
+        val root = _scratch("symlink")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        dir_create_all(root + "/real")
+        process_run("ln", ["-s", root + "/real", root + "/link"])
+        val ws = agent_workspace("caret-wt-link", repo, root + "/link/trees")
+
+        step("The agent's tree is listed by git under exactly the path the workspace reports")
+        expect(worktree_add(ws, "agent-a").status).to_equal("ok")
+        expect(worktree_list(ws)).to_contain(worktree_path(ws, "agent-a"))
+        expect(worktree_remove(ws, "agent-a").status).to_equal("ok")
+        dir_remove_all(root)
+
+    it "resolves the deepest existing ancestor and keeps the missing tail of a worktree root":
+        # @req REQ-APP-LLM-CARET-WORKSPACE-001
+        step("A root several missing levels below a symlink resolves to the real directory plus the tail")
+        val root = _scratch("canonical")
+        dir_remove_all(root)
+        dir_create_all(root + "/real")
+        process_run("ln", ["-s", root + "/real", root + "/link"])
+        val (real, _e, _c) = process_run("realpath", [root + "/real"])
+        expect(agent_workspace("c1", "/r", root + "/link/a/b/trees").worktree_root).to_equal(
+            real.trim() + "/a/b/trees")
+
+        step("An existing root resolves to itself; a relative missing root is anchored at the cwd")
+        expect(agent_workspace("c2", "/r", root + "/link").worktree_root).to_equal(real.trim())
+        val (here, _e2, _c2) = process_run("realpath", [cwd()])
+        expect(agent_workspace("c3", "/r", "caret-missing-root-x/trees").worktree_root).to_equal(
+            here.trim() + "/caret-missing-root-x/trees")
+        dir_remove_all(root)
+
+# @manual_section: agent-tmux-sessions
+describe "LLM Caret agent tmux sessions":
+    it "broadcasts one command to every pane and each pane shows it":
+        # @req REQ-APP-LLM-CARET-WORKSPACE-001
+        # @capture(statistics): broadcast fan-out and per-pane marker rows
+        if not workspace_available():
+            step("Environmental guard: no pane backend (tmux or smux), live session work cannot run here")
+            return
+        val root = _scratch("tmux")
+        dir_remove_all(root)
+        dir_create_all(root)
+        val ws = agent_workspace("caret-bcast", root, root + "/trees")
+        session_kill(ws)
+
+        step("Start a private session and split it into two panes")
+        expect(session_ensure(ws, root).status).to_equal("ok")
+        expect(session_alive(ws)).to_be(true)
+        expect(pane_split(ws, "0", root).status).to_equal("ok")
+        val panes = list_panes(ws)
+        expect(panes.len()).to_equal(2)  # oracle: one split of the initial pane yields exactly two panes
+
+        step("Send one marker command to each pane")
+        val marker = "CARET_BCAST_" + root.len().to_text()
+        val reached = send_to_each_pane(ws, "echo " + marker + "_DONE")
+        expect(reached.len()).to_equal(2)  # oracle: the broadcast must reach both panes
+
+        step("Every pane independently prints the marker")
+        for target in panes:
+            expect(wait_for_pane_text(ws, target, marker + "_DONE", 5000)).to_be(true)
+
+        step("Killing the private server leaves no session")
+        expect(session_kill(ws).status).to_equal("ok")
+        expect(session_alive(ws)).to_be(false)
+        dir_remove_all(root)
+
+    it "attaches an agent as worktree plus window and detaches both":
+        # @req REQ-APP-LLM-CARET-WORKSPACE-001
+        # @capture(statistics): attach/detach window and worktree presence rows
+        if not workspace_available():
+            step("Environmental guard: no pane backend (tmux or smux), live window attach cannot run here")
+            return
+        val root = _scratch("attach")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        val ws = agent_workspace("caret-attach", repo, root + "/trees")
+        session_kill(ws)
+
+        step("Attach agent-b: worktree created, window named after the agent")
+        expect(agent_attach(ws, "agent-b", "").status).to_equal("ok")
+        expect(dir_exists(worktree_path(ws, "agent-b"))).to_be(true)
+        val panes = list_panes(ws)
+        expect(panes).to_contain("caret-attach:agent-b.0")
+
+        step("Detach agent-b: window gone, worktree gone")
+        expect(agent_detach(ws, "agent-b").status).to_equal("ok")
+        var still_there = false
+        for p in list_panes(ws):
+            if p == "caret-attach:agent-b.0":
+                still_there = true
+        expect(still_there).to_be(false)
+        expect(dir_exists(worktree_path(ws, "agent-b"))).to_be(false)
+        session_kill(ws)
+        dir_remove_all(root)
+
+# @manual_section: workspace-recursion-protection
+describe "LLM Caret workspace recursion protection":
+    it "refuses to launch a suite from inside a workspace-launched child":
+        # @req REQ-APP-LLM-CARET-WORKSPACE-001
+        # @capture(statistics): depth stamping and recursion refusal rows
+        step("A fresh process is at depth 0 and stamps depth 1 on what it spawns")
+        env_set("LLM_CARET_WORKSPACE_DEPTH", "")
+        expect(workspace_depth()).to_equal(0)  # oracle: with no depth variable set, this process is the outermost launcher
+        expect(depth_exceeded()).to_be(false)
+        expect(with_depth("echo hi")).to_equal("LLM_CARET_WORKSPACE_DEPTH=1 echo hi")
+        expect(with_depth("")).to_equal("")
+
+        step("At depth 1 the suite launch is refused before tmux is touched")
+        env_set("LLM_CARET_WORKSPACE_DEPTH", "1")
+        expect(depth_exceeded()).to_be(true)
+        val ws = agent_workspace("caret-depth", cwd(), _scratch("depth"))
+        val r = launch_caret_suite(ws, cwd(), "test/x_spec.spl")
+        expect(r.status).to_equal("error")
+        expect(r.reason).to_equal("recursion_limit")
+        expect(session_alive(ws)).to_be(false)
+        env_set("LLM_CARET_WORKSPACE_DEPTH", "")
+
+    it "never broadcasts into the pane it is running from":
+        # @req REQ-APP-LLM-CARET-WORKSPACE-001
+        # @capture(statistics): own-pane exclusion broadcast rows
+        if not workspace_available():
+            step("Environmental guard: no pane backend (tmux or smux), own-pane exclusion cannot run here")
+            return
+        val root = _scratch("ownpane")
+        dir_remove_all(root)
+        dir_create_all(root)
+        val ws = agent_workspace("caret-own", root, root + "/trees")
+        session_kill(ws)
+        expect(session_ensure(ws, root).status).to_equal("ok")
+        expect(pane_split(ws, "0", root).status).to_equal("ok")
+
+        # tmux sets TMUX_PANE (`%N`); smux sets SMUX_PANE (`session:name.i`) at spawn.
+        var own_env = "TMUX_PANE"
+        var own = ""
+        if workspace_backend() == "smux":
+            step("Pretend this process lives in the first pane (smux sets SMUX_PANE)")
+            own_env = "SMUX_PANE"
+            own = list_panes(ws)[0]
+            expect(own).to_equal("caret-own:main.0")
+        else:
+            step("Pretend this process lives in the first pane (tmux sets TMUX_PANE)")
+            val (ids, _e, _c) = process_run("tmux", ["-L", ws.socket, "list-panes", "-s",
+                "-t", ws.session, "-F", "#" + "{" + "pane_id" + "}"])
+            own = ids.split("\n")[0].trim()
+            expect(own.starts_with("%")).to_be(true)
+            # tmux sets TMUX (`<socket path>,<pid>,<session>`) beside TMUX_PANE; the
+            # pane id only means something on the server that socket names.
+            env_set("TMUX", "/tmp/tmux-spec/" + ws.socket + ",1,0")
+        env_set(own_env, own)
+
+        step("A broadcast reaches every OTHER pane only")
+        val reached = send_to_each_pane(ws, "echo OWN_PANE_SKIPPED")
+        expect(reached.len()).to_equal(1)  # oracle: of two panes, only the other one may receive the broadcast
+        expect(reached).not_to_contain(own)
+        expect(list_panes(ws).len()).to_equal(2)  # oracle: the session still holds exactly two panes
+        expect(list_panes_except(ws, own).len()).to_equal(1)  # oracle: excluding the own pane leaves exactly one recipient
+
+        if workspace_backend() == "tmux":
+            step("The same pane id on ANOTHER tmux server names no pane of this workspace")
+            # Bug smux_caret_broadcast_skips_private_pane_from_outer_tmux_2026-11-14:
+            # pane ids are per server, so an outer `%0` must not drop this server `%0`.
+            env_set("TMUX", "/tmp/tmux-spec/some-other-server,1,0")
+            expect(send_to_each_pane(ws, "echo FOREIGN_TMUX_PANE").len()).to_equal(2)  # oracle: both panes of a two-pane session
+            env_set("TMUX", "")
+        env_set(own_env, "")
+        session_kill(ws)
+        dir_remove_all(root)
+
+    it "smux: a pane never receives the broadcast issued by the CLI running inside it":
+        # @req REQ-APP-LLM-CARET-WORKSPACE-001
+        # @capture(statistics): own-pane exclusion across real processes on smux
+        if workspace_backend() != "smux":
+            pending("smux only: on tmux, tmux itself sets TMUX_PANE in every pane; the scenario above covers it")
+            return
+        if not workspace_available():
+            pending("BLOCKED: smux pane shell `sh` not on PATH")
+            return
+        val root = _scratch("ownpane_smux")
+        dir_remove_all(root)
+        val repo = _fixture_repo(root)
+        # Fixed id: the owner port derives from it, so a rerun reclaims a leaked owner.
+        val id = "own-smux"
+        val ws = agent_workspace(id, repo, root + "/trees")
+        session_kill(ws)
+
+        step("A bystander pane, and a pane whose own child process runs the CLI broadcast")
+        expect(agent_attach(ws, "other", "").status).to_equal("ok")
+        # Single-quoted so the pane shell passes `$(...)` through: the typed text
+        # differs from what the receiving shell prints.
+        val simple_exe = env_get("SIMPLE_BINARY")
+        val cli_bin = if simple_exe != "": simple_exe.replace("\\", "/") else: "bin/simple.exe"
+        val cli = "cd '" + cwd().replace("\\", "/") + "' && '" + cli_bin + "' run src/app/llm_caret/main.spl workspace " + id +
+            " broadcast 'echo OWN_$(echo SKIPPED)' --repo '" + repo.replace("\\", "/") + "'"
+        expect(agent_attach(ws, "owner", cli + "; exec sleep 300").status).to_equal("ok")
+
+        step("The bystander shows the executed output (typed text differs from output)")
+        val other_saw = wait_for_pane_text(ws, id + ":other", "OWN_SKIPPED", 180000)
+        if not other_saw:
+            # Evidence for the red run: both transcripts, which the teardown below erases.
+            print("[evidence] other pane: " + capture_pane(ws, id + ":other"))
+            print("[evidence] owner pane: " + capture_pane(ws, id + ":owner"))
+        expect(other_saw).to_be(true)
+
+        step("The pane the CLI ran in never received it: SMUX_PANE named it as the pane to skip")
+        # Poll for the CLI's send-report instead of a fixed sleep + one capture:
+        # the pane child is a full interpretation under load, so a single
+        # snapshot can race its output (observed: empty capture at +3s).
+        val owner_reported = wait_for_pane_text(ws, id + ":owner", "sent " + id + ":other.0", 120000)
+        if not owner_reported:
+            print("[evidence] owner pane: " + capture_pane(ws, id + ":owner"))
+        expect(owner_reported).to_be(true)
+        expect(capture_pane(ws, id + ":owner").contains("OWN_SKIPPED")).to_be(false)
+        # The owner pane's child is `sleep`, which never echoes typed input, so
+        # the CLI's own report is the only witness of a send into its own pane.
+        expect(capture_pane(ws, id + ":owner")).not_to_contain("sent " + id + ":owner.0")
+
+        session_kill(ws)
+        dir_remove_all(root)

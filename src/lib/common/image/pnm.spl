@@ -1,0 +1,184 @@
+# PNM (Netpbm P2/P3/P5/P6) Encoder & Decoder — Pure Simple
+#
+# Supports ASCII grayscale (P2), ASCII RGB (P3), binary grayscale (P5),
+# and binary RGB (P6) with comment skipping, maxval scaling (1..255),
+# and upfront `max_pixels` budget enforcement.
+
+pub struct PnmImage:
+    width: i32
+    height: i32
+    magic: text        # "P2", "P3", "P5", "P6"
+    pixels: [u32]      # row-major 0xFFRRGGBB
+
+fn _is_ws(b: u8) -> bool:
+    b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8
+
+fn _skip_ws_comments(data: [u8], pos: i64) -> i64:
+    var p = pos
+    val n = data.len()
+    while p < n:
+        val b = data[p]
+        if _is_ws(b):
+            p = p + 1
+        elif b == 35u8:  # '#'
+            while p < n and data[p] != 10u8:
+                p = p + 1
+        else:
+            return p
+    p
+
+fn _read_dec(data: [u8], pos: i64) -> (i64, i64, bool):
+    var p = _skip_ws_comments(data, pos)
+    val n = data.len()
+    if p >= n:
+        return (0, p, false)
+    var v: i64 = 0
+    var digits: i64 = 0
+    while p < n:
+        val b = data[p] as i64
+        if b >= 48 and b <= 57:
+            v = v * 10 + (b - 48)
+            digits = digits + 1
+            p = p + 1
+        else:
+            break
+    (v, p, digits > 0)
+
+fn _append_ascii_int(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    if value == 0:
+        out.push(48u8)
+        return out
+    var digits: [u8] = []
+    var v = value
+    while v > 0:
+        digits.push((48 + (v % 10)) as u8)
+        v = v / 10
+    var i = digits.len() - 1
+    while i >= 0:
+        out.push(digits[i])
+        i = i - 1
+    out
+
+pub fn pnm_signature_valid(bytes: [u8]) -> bool:
+    bytes.len() >= 2 and bytes[0] == 80u8 and
+        (bytes[1] == 50u8 or bytes[1] == 51u8 or bytes[1] == 53u8 or bytes[1] == 54u8)
+
+pub fn encode_ppm_p6(pixels: [u32], width: i32, height: i32) -> Result<[u8], text>:
+    """Encode ARGB pixels into binary P6 PPM (RGB 8-bit)."""
+    val w = width as i64
+    val h = height as i64
+    if w <= 0 or h <= 0:
+        return Err("pnm: invalid dimensions {w}x{h}")
+    if pixels.len() != w * h:
+        return Err("pnm: pixel buffer length {pixels.len()} != {w * h}")
+    var out: [u8] = [80u8, 54u8, 10u8]  # "P6\n"
+    out = _append_ascii_int(out, w)
+    out.push(32u8)
+    out = _append_ascii_int(out, h)
+    out.push(10u8)
+    out = _append_ascii_int(out, 255)
+    out.push(10u8)
+    var i: i64 = 0
+    while i < pixels.len():
+        val px = (pixels[i] as i64) & 0xFFFFFFFF
+        out.push(((px >> 16) & 0xFF) as u8)
+        out.push(((px >> 8) & 0xFF) as u8)
+        out.push((px & 0xFF) as u8)
+        i = i + 1
+    Ok(out)
+
+pub fn encode_pgm_p5(pixels: [u32], width: i32, height: i32) -> Result<[u8], text>:
+    """Encode ARGB pixels into binary P5 PGM (8-bit luma)."""
+    val w = width as i64
+    val h = height as i64
+    if w <= 0 or h <= 0:
+        return Err("pnm: invalid dimensions {w}x{h}")
+    if pixels.len() != w * h:
+        return Err("pnm: pixel buffer length {pixels.len()} != {w * h}")
+    var out: [u8] = [80u8, 53u8, 10u8]  # "P5\n"
+    out = _append_ascii_int(out, w)
+    out.push(32u8)
+    out = _append_ascii_int(out, h)
+    out.push(10u8)
+    out = _append_ascii_int(out, 255)
+    out.push(10u8)
+    var i: i64 = 0
+    while i < pixels.len():
+        val px = (pixels[i] as i64) & 0xFFFFFFFF
+        val r = (px >> 16) & 0xFF
+        val g = (px >> 8) & 0xFF
+        val b = px & 0xFF
+        val luma = (r * 77 + g * 150 + b * 29 + 128) >> 8
+        out.push(luma as u8)
+        i = i + 1
+    Ok(out)
+
+pub fn decode_pnm_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<PnmImage, text>:
+    """Decode P2, P3, P5, or P6 Netpbm image into ARGB within `max_pixels`."""
+    if not pnm_signature_valid(data):
+        return Err("pnm: invalid magic (expected P2, P3, P5, or P6)")
+    val kind = data[1]
+    val magic = if kind == 50u8: "P2" else: if kind == 51u8: "P3" else: if kind == 53u8: "P5" else: "P6"
+
+    val (w, p1, ok1) = _read_dec(data, 2)
+    val (h, p2, ok2) = _read_dec(data, p1)
+    val (maxval, p3, ok3) = _read_dec(data, p2)
+    if not ok1 or not ok2 or not ok3:
+        return Err("pnm: truncated header")
+    if w <= 0 or h <= 0:
+        return Err("pnm: invalid dimensions {w}x{h}")
+    if max_pixels <= 0 or w > max_pixels or h > max_pixels or w > max_pixels / h:
+        return Err("pnm: dimensions {w}x{h} exceed pixel budget {max_pixels}")
+    if maxval <= 0 or maxval > 255:
+        return Err("pnm: unsupported maxval {maxval} (only 1..255 supported)")
+
+    val pixel_count = w * h
+    var pixels: [u32] = [0u32; pixel_count]
+    var pos = p3
+
+    if kind == 53u8 or kind == 54u8:
+        # Binary P5 / P6: consume exactly one whitespace separator
+        if pos >= data.len() or not _is_ws(data[pos]):
+            return Err("pnm: missing separator whitespace before binary payload")
+        pos = pos + 1
+        val bpp = if kind == 53u8: 1 else: 3
+        if pos + pixel_count * bpp > data.len():
+            return Err("pnm: binary pixel payload truncated")
+        var i: i64 = 0
+        while i < pixel_count:
+            if bpp == 1:
+                val v = ((data[pos + i] as i64) * 255) / maxval
+                pixels[i] = (0xFF000000 | (v << 16) | (v << 8) | v) as u32
+            else:
+                val base = pos + i * 3
+                val r = ((data[base] as i64) * 255) / maxval
+                val g = ((data[base + 1] as i64) * 255) / maxval
+                val b = ((data[base + 2] as i64) * 255) / maxval
+                pixels[i] = (0xFF000000 | (r << 16) | (g << 8) | b) as u32
+            i = i + 1
+    else:
+        # ASCII P2 / P3
+        var i: i64 = 0
+        while i < pixel_count:
+            if kind == 50u8:
+                val (v0, np, ok) = _read_dec(data, pos)
+                if not ok:
+                    return Err("pnm: truncated P2 sample at {i}")
+                pos = np
+                val v = (v0 * 255) / maxval
+                pixels[i] = (0xFF000000 | (v << 16) | (v << 8) | v) as u32
+            else:
+                val (r0, np1, okr) = _read_dec(data, pos)
+                val (g0, np2, okg) = _read_dec(data, np1)
+                val (b0, np3, okb) = _read_dec(data, np2)
+                if not okr or not okg or not okb:
+                    return Err("pnm: truncated P3 sample at {i}")
+                pos = np3
+                val r = (r0 * 255) / maxval
+                val g = (g0 * 255) / maxval
+                val b = (b0 * 255) / maxval
+                pixels[i] = (0xFF000000 | (r << 16) | (g << 8) | b) as u32
+            i = i + 1
+
+    Ok(PnmImage(width: w as i32, height: h as i32, magic: magic, pixels: pixels))

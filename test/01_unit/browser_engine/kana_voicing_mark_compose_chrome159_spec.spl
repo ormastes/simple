@@ -1,0 +1,102 @@
+"""
+## Purpose and audience
+Purpose: Pin how Chrome 159 renders the combining kana sound marks U+3099
+(voiced, dakuten) and U+309A (semi-voiced, handakuten). HarfBuzz composes a
+kana base with its mark to the precomposed character, so `か&#x3099;` inks
+and advances exactly like `が` and `ハ&#x309A;` like `パ`. A mark with no
+composition (`ん&#x3099;`) takes no advance and keeps the CJK face's own
+placement (drawn left of its origin, over the upper right of the base); it is
+not centred like a Latin combining mark. This engine drew the mark as a
+spacing glyph: `キ` after `か&#x3099;` started 36 device px right of where it
+starts after `が`.
+Audience: web renderer text shaping and paint maintainers.
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --force-device-scale-factor=4`, window
+400x400, `font: 40px 'Noto Sans CJK JP'`, `lang=ja`, one line per 60 px band.
+Ink column runs (red < 160) per band:
+
+| band | text | Chrome | base 151b7911bc9 |
+|------|------|--------|------------------|
+| 0 | か&#x3099;キ | 50-145 151-195 217-343 | 56-145 157-191 255-377 |
+| 1 | がキ | 50-145 151-195 217-343 | 53-142 154-194 219-341 |
+| 2 | ハ&#x309A;き | 51-104 131-193 226-336 | 56-101 136-195 263-370 |
+| 3 | パき | 51-104 131-193 226-336 | 55-99 135-190 228-335 |
+| 4 | ん&#x3099;キ | 52-195 217-343 | 56-191 255-377 |
+| 5 | んキ | 52-190 217-343 | 56-188 219-341 |
+
+Chrome's bands 0/1 and 2/3 are identical and band 4's `キ` starts where band
+1's does. This engine's precomposed glyphs sit 2-3 device px off Chrome's
+(a separate CJK raster offset, unchanged here), so the ACs compare a composed
+band with its precomposed twin on the same engine and pin the zero advance.
+"""
+
+"""
+Traceability: REQ-WEB-TEXT-KANA-VOICING-001 — a kana base + U+3099/U+309A renders as its precomposed kana; an uncomposable sound mark takes no advance.
+"""
+# @tag: unit, browser_engine, text, shaping, cjk, chrome159
+# @cover src/lib/common/encoding/utf8.spl 1%
+use std.spec.*
+use std.common.encoding.utf8.{kana_voicing_compose, text_compose_kana_voicing, text_codepoints, char_from_codepoint}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val KANA_PAGE: text = "<!doctype html><html lang=\"ja\"><body style=\"margin:0;background:#fff;font:40px 'Noto Sans CJK JP';color:#000\"><div style=\"position:absolute;left:10px;top:0;line-height:60px\"><div>か&#x3099;キ</div><div>がキ</div><div>ハ&#x309A;き</div><div>パき</div><div>ん&#x3099;キ</div><div>んキ</div></div></body></html>"
+
+# Ink column runs "a-b c-d" (red < 160) of the rows of band b (240 device px).
+fn _band_runs(px: [u32], b: i32) -> text:
+    val w = 1600
+    var out = ""
+    var start = -1
+    var x = 0
+    while x <= w:
+        var ink = false
+        if x < w:
+            var y = b * 240
+            while y < (b + 1) * 240 and not ink:
+                ink = ((px[y * w + x] >> 16u32) & 0xFFu32) < 160u32
+                y = y + 1
+        if ink and start < 0:
+            start = x
+        if not ink and start >= 0:
+            out = if out == "": "{start}-{x - 1}" else: out + " {start}-{x - 1}"
+            start = -1
+        x = x + 1
+    out
+
+fn _last_run(runs: text) -> text:
+    val parts = runs.split(" ")
+    parts[parts.len() - 1]
+
+describe "Kana sound marks U+3099 / U+309A (Chrome 159)":
+    it "AC-1: each kana base composes with its sound mark; uncomposable pairs answer 0":
+        expect(kana_voicing_compose(0x304B, 0x3099)).to_equal(0x304C)
+        expect(kana_voicing_compose(0x30CF, 0x309A)).to_equal(0x30D1)
+        expect(kana_voicing_compose(0x306F, 0x3099)).to_equal(0x3070)
+        expect(kana_voicing_compose(0x30A6, 0x3099)).to_equal(0x30F4)
+        expect(kana_voicing_compose(0x30EF, 0x3099)).to_equal(0x30F7)
+        expect(kana_voicing_compose(0x309D, 0x3099)).to_equal(0x309E)
+        expect(kana_voicing_compose(0x3093, 0x3099)).to_equal(0)
+        expect(kana_voicing_compose(0x304B, 0x309A)).to_equal(0)
+        expect(kana_voicing_compose(0x78, 0x3099)).to_equal(0)
+        expect(text_codepoints(text_compose_kana_voicing("か" + char_from_codepoint(0x3099) + "x"))).to_equal([0x304C, 0x78])
+
+    it "AC-2: at device scale 4 a composed pair inks and advances as its precomposed kana, as in Chrome":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(KANA_PAGE, 400, 400, 4, "cpu_simd")
+        expect(px.len()).to_equal(1600 * 1600)
+        expect(_band_runs(px, 0)).to_equal(_band_runs(px, 1))
+        expect(_band_runs(px, 2)).to_equal(_band_runs(px, 3))
+
+    it "AC-3: an uncomposable sound mark takes no advance: the next kana starts where it does after a precomposed one":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(KANA_PAGE, 400, 400, 4, "cpu_simd")
+        expect(_last_run(_band_runs(px, 4))).to_equal(_last_run(_band_runs(px, 1)))
+
+    it "AC-4: the uncomposable mark inks at the face's own place, right of its base's ink, not centred on it":
+        step("Chrome: ん alone inks 52-190, ん + U+3099 inks 52-195 (the mark's right end), キ at 217 in both")
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(KANA_PAGE, 400, 400, 4, "cpu_simd")
+        val with_mark = _band_runs(px, 4).split(" ")[0].split("-")
+        val bare = _band_runs(px, 5).split(" ")[0].split("-")
+        expect(with_mark[0]).to_equal(bare[0])
+        expect(with_mark[1].to_i64() > bare[1].to_i64()).to_equal(true)
+        expect(_last_run(_band_runs(px, 4))).to_equal(_last_run(_band_runs(px, 5)))

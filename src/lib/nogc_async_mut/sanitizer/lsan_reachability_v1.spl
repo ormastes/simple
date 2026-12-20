@@ -1,0 +1,110 @@
+# Bounded checkpoint-delta and root-mark reachability LSan scanner in nogc_async_mut.
+# Separates PreciselyReachable, ConservativelyReachable, UnmarkedUnreachable,
+# and DowngradedIncomplete (never misreporting queue overflow as unreachable!).
+
+#![allow(primitive_api)]
+# reason: Object node graph reachability BFS operating over allocation IDs and queue bounds.
+
+pub enum LsanInteriorPolicyV1:
+    StrictBaseOnly
+    ConservativeInterior
+
+pub enum LsanReachStatusV1:
+    PreciselyReachable
+    ConservativelyReachable
+    UnmarkedUnreachable
+    DowngradedIncomplete
+
+pub struct LsanNodeEdgeV1:
+    from_id: u64
+    to_id: u64
+    is_interior: bool
+
+pub struct LsanNodeClassV1:
+    alloc_id: u64
+    status: LsanReachStatusV1
+
+pub struct LsanScanOutcomeV1:
+    scan_complete: bool
+    downgraded_incomplete: bool
+    foreign_threads_incomplete: bool
+    queue_overflow: bool
+    unreachable_ids: [u64]
+    conservative_ids: [u64]
+    reachable_ids: [u64]
+
+fn _contains_id(list: [u64], id: u64) -> bool:
+    for item in list:
+        if item == id:
+            return true
+    false
+
+pub fn lsan_scan_reachability_v1(
+    live_ids: [u64],
+    root_ids: [u64],
+    edges: [LsanNodeEdgeV1],
+    interior_policy: LsanInteriorPolicyV1,
+    mark_queue_limit: i64,
+    foreign_threads_missing_roots: bool
+) -> LsanScanOutcomeV1:
+    var precise: [u64] = []
+    var conservative: [u64] = []
+    var queue: [u64] = []
+    var q_conservative: [bool] = []
+    var overflow = false
+
+    for r in root_ids:
+        if not _contains_id(precise, r):
+            if queue.len() >= mark_queue_limit:
+                overflow = true
+                break
+            precise.push(r)
+            queue.push(r)
+            q_conservative.push(false)
+
+    var head: i64 = 0
+    while head < queue.len():
+        val cur = queue[head]
+        val cur_cons = q_conservative[head]
+        head = head + 1
+        for edge in edges:
+            if edge.from_id != cur:
+                continue
+            if edge.is_interior:
+                val allow_int = match interior_policy:
+                    case LsanInteriorPolicyV1.ConservativeInterior: true
+                    case LsanInteriorPolicyV1.StrictBaseOnly: false
+                if not allow_int:
+                    continue
+            val next_is_cons = cur_cons or edge.is_interior
+            val already = _contains_id(precise, edge.to_id) or _contains_id(conservative, edge.to_id)
+            if already:
+                continue
+            if queue.len() >= mark_queue_limit:
+                overflow = true
+                break
+            if next_is_cons:
+                conservative.push(edge.to_id)
+            else:
+                precise.push(edge.to_id)
+            queue.push(edge.to_id)
+            q_conservative.push(next_is_cons)
+        if overflow:
+            break
+
+    val downgraded = overflow or foreign_threads_missing_roots
+    var unreachable: [u64] = []
+    if not downgraded:
+        for id in live_ids:
+            if not _contains_id(precise, id) and not _contains_id(conservative, id):
+                unreachable.push(id)
+
+    LsanScanOutcomeV1(
+        scan_complete: not downgraded,
+        downgraded_incomplete: downgraded,
+        foreign_threads_incomplete: foreign_threads_missing_roots,
+        queue_overflow: overflow,
+        unreachable_ids: unreachable,
+        conservative_ids: conservative,
+        reachable_ids: precise
+    )

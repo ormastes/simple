@@ -1,0 +1,68 @@
+# Creates controlled, source-bound SSpec ledger rows in an isolated TestDB.
+use std.spec.{fail}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.database.test_extended.types.{TestRunCount}
+use std.common.traceability.run_plan.{TracePlannedCase}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBackendName, TestBinaryDigest, TestDefinitionDigest}
+use std.common.traceability.run_request.{TraceRunRequest, materialize_trace_run_plan}
+use std.common.traceability.envelope_types_v1.{TraceByteOffsetV1, TraceLineNumberV1, TraceColumnNumberV1}
+use std.common.traceability.sspec_inventory.{TraceSspecCase, TraceSspecPlannedDefinition, TraceSspecPlannedRequest,
+    trace_sspec_definition_id, trace_sspec_planned_case_id, trace_sspec_inventory_digest}
+
+val WORKER = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val SOURCE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+# Rows supply path, leaf name, outcome and backend in declaration order,
+# contiguous by file. Prefix the leaf with the fixture's literal suite name.
+pub fn record_closure_worker_fixture(owner: RunnerTestDb, run_id: text, rows: [(text, text, text, text)]):
+    val binary = "worker-sha256:" + WORKER
+    val source = "sha256:" + SOURCE
+    val version = "simple.sspec.literal-ast/v1"
+    var cases: [TracePlannedCase] = []
+    var definitions: [TraceSspecPlannedDefinition] = []
+    var paths: [text] = []
+    var streams: Dict<text, [TraceCaseEvent]> = {}
+    var passed = 0
+    var failed = 0
+    for row in rows:
+        val (path, leaf, outcome, backend) = row
+        val item = TraceSspecCase(test_path: path, case_name: "suite > " + leaf, leaf_name: leaf,
+            kind: "normal", suite_path: ["suite"], context_path: [],
+            start_byte: TraceByteOffsetV1(value: 3 + definitions.len() * 7),
+            end_byte: TraceByteOffsetV1(value: 8 + definitions.len() * 7),
+            line: TraceLineNumberV1(value: 3 + definitions.len()), column: TraceColumnNumberV1(value: 5))
+        val definition = trace_sspec_definition_id(source, version, item)
+        val id = trace_sspec_planned_case_id("subject", "config", "expect", binary, "lane", definition)
+        cases.push(TracePlannedCase(case_id: id, test_path: path, case_name: item.case_name, test_definition_id: definition, lane_id: "lane"))
+        definitions.push(TraceSspecPlannedDefinition(case_id: id, test_definition_id: definition,
+            source_sha256: source, extractor_version: version, definition: item))
+        val facts = Some(TraceCaseFacts(backend: Some(TestBackendName(value: backend)),
+            binary_digest: Some(TestBinaryDigest(value: WORKER)), definition_digest: Some(TestDefinitionDigest(value: SOURCE))))
+        if not streams.contains_key(path):
+            paths.push(path)
+        var events = streams.get(path) ?? []
+        events.push(TraceCaseEvent(case_name: item.case_name, phase: "started", outcome: "not_finished", facts: facts))
+        events.push(TraceCaseEvent(case_name: item.case_name, phase: "finished", outcome: outcome, facts: facts))
+        streams[path] = events
+        if outcome == "passed": passed = passed + 1
+        if outcome == "failed": failed = failed + 1
+    val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect",
+        binary_id: binary, cases: cases)
+    val metadata = TraceSspecPlannedRequest(request: request, definitions: definitions,
+        inventory_digest: trace_sspec_inventory_digest(request, definitions).unwrap(), evidence_validity: "unverified")
+    val plan = materialize_trace_run_plan(request, run_id).unwrap()
+    val planned = owner.db.record_trace_run_plan(plan)
+    if planned.is_err():
+        fail(planned.unwrap_err())
+        return
+    val sealed = owner.db.record_trace_sspec_metadata(run_id, metadata)
+    if sealed.is_err():
+        fail(sealed.unwrap_err())
+        return
+    for path in paths:
+        val recorded = owner.db.record_trace_case_events(run_id, path, streams[path])
+        if recorded.is_err():
+            fail(recorded.unwrap_err())
+            return
+    owner.db.complete_run(run_id, TestRunCount(value: paths.len()), TestRunCount(value: passed),
+        TestRunCount(value: failed), TestRunCount(value: 0))

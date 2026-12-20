@@ -1,0 +1,109 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# doc/08_tracking/bug/interp_frontend_gap_chain_2026-12-14.md
+
+use std.spec.{describe, expect, it}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir.*
+
+fn registry_method(symbol: SymbolId, key: text, static_method: bool, span: Span, ty: HirType, value: i64 = 42) -> HirFunction:
+    val result = HirExpr(kind: HirExprKind.IntLit(value, None), has_type_: false, type_: ty, span: span)
+    HirFunction(symbol: symbol, name: key, type_params: [], params: [], return_type: ty,
+        body: HirBlock(stmts: [], has: true, value: result, span: span), effects: [],
+        visibility: Visibility.Public, is_async: false, is_static: static_method, is_public: true,
+        is_method: true, is_mutable: false, is_const: false, is_extern: false,
+        func_attr: FunctionAttr.default(), has_suspension: false, has_doc_comment: false,
+        doc_comment: "", span: span, is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false)
+
+fn run_unresolved_imported_method(method: text, use_function_symbol: bool) -> text:
+    val span = Span.empty()
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    var entry_symbols = SymbolTable.new()
+    val imported = entry_symbols.define("Registry", SymbolKind.Class, None, span, Visibility.Public, false, "registry_type")
+    val shadow = entry_symbols.define("shadow", SymbolKind.Function, None, span, Visibility.Private, false, "registry_entry")
+    val entry = HirModule(name: "registry_entry", path: "registry_entry.spl", symbols: entry_symbols, functions: {}, structs: {}, classes: {}, enums: {}, aop_advices: [])
+    var impl_symbols = SymbolTable.new()
+    val impl_type = impl_symbols.define("Registry", SymbolKind.Class, None, span, Visibility.Public, false, "registry_type")
+    val empty_symbol = impl_symbols.define("Registry::empty", SymbolKind.Method, None, span, Visibility.Public, false, "registry_impl")
+    val instance_symbol = impl_symbols.define("Registry::instance_value", SymbolKind.Method, None, span, Visibility.Public, false, "registry_impl")
+    val methods: Dict<text, HirFunction> = {
+        "Registry::empty": registry_method(empty_symbol, "Registry::empty", true, span, ty),
+        "Registry::instance_value": registry_method(instance_symbol, "Registry::instance_value", false, span, ty)
+    }
+    val functions: Dict<SymbolId, HirFunction> = {empty_symbol: methods["Registry::empty"], instance_symbol: methods["Registry::instance_value"]}
+    val provider = HirModule(name: "registry_impl", path: "registry_impl.spl", symbols: impl_symbols, functions: functions, structs: {}, classes: {}, enums: {}, aop_advices: [])
+    val owners: Dict<text, HirModule> = {"Registry::empty": provider, "Registry::instance_value": provider}
+    val backend = InterpreterBackendImpl.new()
+    val env = Environment.new()
+    env.register_module(provider)
+    val ctx = EvalContext(env: env, module: entry, backend: backend,
+        fn_owner: owners, has_fn_owner: true, provider_method_by_key: methods,
+        provider_method_owner: owners, has_provider_method_index: true)
+    # Drive the unresolved-method handler directly. A source call in a
+    # deliberately small two-module fixture may be resolved before evaluation.
+    val symbol = if use_function_symbol: shadow else: imported
+    val receiver = HirExpr(kind: HirExprKind.NamedVar(symbol, "Registry"), has_type_: false, type_: ty, span: span)
+    match backend.eval_builtin_method(receiver, method, [], ctx, span):
+        case Ok(Value.Int(value)): "int:" + value.to_text()
+        case Ok(_): "unexpected value"
+        case Err(error): error.message
+
+describe "HIR interpreter unresolved imported static methods":
+    it "dispatches the static method defined in the imported type's separate impl module":
+        expect(run_unresolved_imported_method("empty", false)).to_equal("int:42")
+
+    it "rejects an instance method called through a type without a receiver":
+        expect(run_unresolved_imported_method("instance_value", false)).to_start_with("unresolved method call: instance_value (receiver kind function)")
+
+    it "rejects a function binding even when its receiver spelling matches a type":
+        expect(run_unresolved_imported_method("empty", true)).to_start_with("unresolved method call: empty (receiver kind function)")
+
+fn registry_static_provider(provider_name: text, type_owner: text, result: i64, span: Span, ty: HirType) -> HirModule:
+    var symbols = SymbolTable.new()
+    symbols.define("Registry", SymbolKind.Class, None, span, Visibility.Public, false, type_owner)
+    val method = symbols.define("Registry::empty", SymbolKind.Method, None, span, Visibility.Public, false, provider_name)
+    HirModule(name: provider_name, path: provider_name + ".spl", symbols: symbols,
+        functions: {method: registry_method(method, "Registry::empty", true, span, ty, result)},
+        structs: {}, classes: {}, enums: {}, constants: {}, imports: [], exports: [],
+        domain_blocks: [], gpu_function_targets: {}, gpu_function_backend_orders: {},
+        bitfields: {}, traits: {}, impls: [], static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+
+fn run_colliding_imported_method(first_matches: bool, second_matches: bool) -> text:
+    val span = Span.empty()
+    val ty = HirType(kind: HirTypeKind.Int(64, true), span: span)
+    var symbols = SymbolTable.new()
+    val imported = symbols.define("Registry", SymbolKind.Class, None, span, Visibility.Public, false, "registry_type")
+    val main_id = symbols.define("main", SymbolKind.Function, None, span, Visibility.Public, false, "registry_entry")
+    val receiver = HirExpr(kind: HirExprKind.NamedVar(imported, "Registry"), has_type_: false, type_: ty, span: span)
+    val body = HirExpr(kind: HirExprKind.MethodCall(receiver, "empty", [], MethodResolution.Unresolved),
+        has_type_: true, type_: ty, span: span)
+    val main = HirFunction(..registry_method(main_id, "main", false, span, ty),
+        is_method: false, body: HirBlock(stmts: [], has: true, value: body, span: span))
+    val entry = HirModule(name: "registry_entry", path: "registry_entry.spl", symbols: symbols,
+        functions: {main_id: main}, structs: {}, classes: {}, enums: {}, constants: {}, imports: [], exports: [],
+        domain_blocks: [], gpu_function_targets: {}, gpu_function_backend_orders: {},
+        bitfields: {}, traits: {}, impls: [], static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+    val first = registry_static_provider("first_impl", if first_matches: "registry_type" else: "wrong_first", 41, span, ty)
+    val second = registry_static_provider("second_impl", if second_matches: "registry_type" else: "wrong_second", 42, span, ty)
+    val providers: Dict<text, HirModule> = {"first_impl": first, "second_impl": second}
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_verified_hir_module_with_live_providers(entry, providers):
+        case Ok(BackendResult.Value(Value.Int(value))): "int:" + value.to_text()
+        case Ok(_): "unexpected value"
+        case Err(error): error.message
+
+describe "HIR interpreter colliding imported static providers":
+    it "uses the provider bound to the actual imported receiver type":
+        expect(run_colliding_imported_method(false, true)).to_equal("int:42")
+        expect(run_colliding_imported_method(true, false)).to_equal("int:41")
+
+    it "rejects competing providers for the same imported receiver type":
+        expect(run_colliding_imported_method(true, true)).to_start_with("unresolved method call: empty")
+
+    it "rejects providers whose receiver declarations are both unrelated":
+        expect(run_colliding_imported_method(false, false)).to_start_with("unresolved method call: empty")

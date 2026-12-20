@@ -1,0 +1,76 @@
+#!/bin/sh
+# Advance one branch after fetch or during a push to a local fixture remote.
+set -eu
+export SDN_SEAL_ALGO=crc32
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/bin" "$scratch/repo"
+cd "$scratch/repo"
+git init -q
+git config user.name fixture
+git config user.email fixture@example.invalid
+git config core.hooksPath /dev/null
+git config commit.gpgSign false
+git remote add fixture .
+mkdir -p config/check
+printf 'seal_policy |glob, algo|\n    *.sdn, crc32\n' >config/check/sdn_seal_policy.sdn
+printf '#sdn-crc32:0\nitems |id, state|\n    one, open\n' >todo_db.sdn
+sh "$root/scripts/check/reseal-sdn-crc32.shs" --no-selftest todo_db.sdn >/dev/null
+git add -A
+git commit -qm common
+common=$(git rev-parse HEAD)
+echo changed >base.txt
+git add base.txt
+git commit -qm base
+base=$(git rev-parse HEAD)
+git checkout -q --detach "$common"
+echo changed >topic.txt
+git add topic.txt
+git commit -qm topic
+topic=$(git rev-parse HEAD)
+git commit --allow-empty -qm concurrent
+export LATER=$(git rev-parse HEAD)
+export REAL_GIT=$(command -v git) SDN_SYNC_REMOTE=fixture
+cat >"$scratch/bin/gh" <<'SH'
+#!/bin/sh
+echo '{"headRefName":"work/probe","baseRefName":"release/test","isCrossRepository":false,"state":"OPEN"}'
+SH
+cat >"$scratch/bin/git" <<'SH'
+#!/bin/sh
+"$REAL_GIT" "$@" || exit $?
+case "$1:$FAULT" in
+    fetch:base|push:post) "$REAL_GIT" update-ref refs/heads/release/test "$LATER" ;;
+    fetch:head) "$REAL_GIT" update-ref refs/heads/work/probe "$LATER" ;;
+    ls-remote:partial) exit 2 ;;
+esac
+SH
+chmod +x "$scratch/bin/"*
+check() {
+    git update-ref refs/heads/release/test "$1"
+    git update-ref refs/heads/work/probe "$topic"
+    rc=0
+    PATH="$scratch/bin:$PATH" FAULT="$2" sh "$root/scripts/vcs/gh-pr-sdn-sync.shs" 42 ${4:-} >"$scratch/log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$3" ]; then
+        cat "$scratch/log"
+        echo "unexpected rc=$rc for $2"
+        exit 1
+    fi
+    case "$2" in
+        ok) grep -q '^PASS' "$scratch/log" ;;
+        *) grep -q 'remote refs' "$scratch/log" || { cat "$scratch/log"; exit 1; } ;;
+    esac
+}
+check "$common" base 1 --dry-run
+check "$common" head 1 --dry-run
+check "$common" partial 1 --dry-run
+check "$base" base 1 --dry-run
+check "$base" base 1
+test "$(git rev-parse work/probe)" = "$topic"
+check "$base" post 1
+test "$(git rev-parse work/probe)" != "$topic"
+check "$base" ok 0
+git merge-base --is-ancestor "$base" work/probe
+git merge-base --is-ancestor "$topic" work/probe
+echo "PASS 7 remote revision controls"

@@ -1,0 +1,94 @@
+#!/bin/sh
+set -eu
+
+file_matrix="doc/03_plan/trace/llm_caret_claude_cli_full_parity_file_matrix.tsv"
+symbol_matrix="doc/03_plan/trace/llm_caret_claude_cli_full_parity_symbol_matrix.tsv"
+
+if [ ! -f "$file_matrix" ] || [ ! -f "$symbol_matrix" ]; then
+  echo "missing_matrix=true"
+  echo "STATUS: FAIL llm-caret-full-parity-implementation"
+  exit 1
+fi
+
+file_status=0
+class_status=0
+
+awk -F '\t' '
+  NR == 1 { next }
+  {
+    total++
+    target = $5
+    min_loc = $6 + 0
+    source_loc = $2 + 0
+    target_loc = 0
+    if ($2 !~ /^[0-9]+$/ || $6 !~ /^[0-9]+$/ || target !~ /[.]spl$/) exit 1
+    while ((read_status = getline line < target) > 0) target_loc++
+    close(target)
+    if (read_status == 0 && target_loc > 0) {
+      exists++
+    } else {
+      missing++
+      if (missing <= 10) {
+        print "missing_file=" $1 " target=" target " source_loc=" source_loc
+      }
+    }
+    if (target_loc + 0 >= min_loc) ge100++
+    if ((target_loc + 0) * 100 >= source_loc * 80) ge80++
+  }
+  END {
+    print "file_rows=" total + 0
+    print "target_files_exist=" exists + 0
+    print "target_files_missing=" missing + 0
+    print "target_loc_ge_required=" ge100 + 0
+    print "target_loc_ge_80pct_source=" ge80 + 0
+    print "target_loc_lt_80pct_source=" (total - ge80)
+    if (!total || missing || ge100 < total || ge80 < total) exit 1
+  }
+' "$file_matrix" || file_status=$?
+
+awk -F '\t' '
+  NR == 1 { next }
+  $3 == "class" {
+    total++
+    target = $6
+    if ((getline line < target) > 0) {
+      close(target)
+      exists++
+    } else {
+      missing++
+      if (missing <= 10) print "missing_class=" $1 ":" $2 " " $4 " target=" target
+    }
+  }
+  END {
+    print "class_rows=" total + 0
+    print "class_target_files_exist=" exists + 0
+    print "class_target_files_missing=" missing + 0
+    if (!total || missing) exit 1
+  }
+' "$symbol_matrix" || class_status=$?
+
+hyphen_status=0
+# Repo convention: .spl paths use underscores. A hyphenated .spl target in either
+# matrix, or a hyphenated .spl file under src/app/llm_caret, fails the gate.
+hyphen_rows=$(awk -F '\t' 'NR > 1 { for (i = 1; i <= NF; i++) if ($i ~ /^src\/.*-.*\.spl$/) n++ } END { print n + 0 }' "$file_matrix" "$symbol_matrix")
+inventory=$(mktemp)
+trap 'rm -f "$inventory"' EXIT
+find src/app/llm_caret -type f -name '*.spl' -exec sh -c '
+  for path do
+    case "${path##*/}" in *-*) echo hyphen ;; *) echo normal ;; esac || exit 1
+  done
+' sh {} + >"$inventory" || { echo "ERROR — nothing was checked reliably (source discovery failed)" >&2; exit 2; }
+source_count=$(wc -l <"$inventory")
+[ "$source_count" -gt 0 ] || { echo "ERROR — nothing was checked (empty source tree)" >&2; exit 2; }
+hyphen_files=$(awk '$0 == "hyphen" {n++} END {print n+0}' "$inventory")
+echo "hyphenated_matrix_targets=$hyphen_rows"
+echo "hyphenated_spl_files=$hyphen_files"
+if [ "$hyphen_rows" -ne 0 ] || [ "$hyphen_files" -ne 0 ]; then hyphen_status=1; fi
+
+if [ "$file_status" -ne 0 ] || [ "$class_status" -ne 0 ] || [ "$hyphen_status" -ne 0 ]; then
+  echo "STATUS: FAIL llm-caret-full-parity-implementation"
+  exit 1
+fi
+
+echo "PASS — $source_count source files checked"
+echo "STATUS: PASS llm-caret-full-parity-implementation"

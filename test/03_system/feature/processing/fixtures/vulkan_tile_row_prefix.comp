@@ -1,0 +1,112 @@
+// Compact binary16 words, optional compact participation bits, and dense FP32 output.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer TilePrefixWords { uint words[]; } tile;
+layout(push_constant, std430) uniform TilePrefixParameters {
+    uint rows;
+    uint columns;
+    uint validRows;
+    uint validColumns;
+    uint flags;
+    uint packedWords;
+    uint outputWord;
+} params;
+
+const uint HAS_MASK = 1u;
+const uint HAS_SEGMENTS = 4u;
+const uint ABSENT = 0xffffffffu;
+const uint CANONICAL_NAN = 0x7fc00000u;
+const uint STORAGE_WORD_LIMIT = 16777216u;
+
+uint bitmapWords(uint elements, uint flag) {
+    return (params.flags & flag) != 0u ? (elements + 31u) / 32u : 0u;
+}
+
+bool bitmapBit(uint base, uint index) {
+    uint word = tile.words[base + index / 32u];
+    return ((word >> (index % 32u)) & 1u) != 0u;
+}
+
+uint readHalfBits(uint index) {
+    uint word = tile.words[index / 2u];
+    return (word >> (16u * (index % 2u))) & 0xffffu;
+}
+
+// Exact conversion using integer fields, including half subnormals and zeros.
+float widenHalf(uint bits) {
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exponent = (bits >> 10u) & 31u;
+    uint fraction = bits & 1023u;
+    if (exponent == 0u) {
+        if (fraction == 0u) {
+            return uintBitsToFloat(sign);
+        }
+        int topBit = findMSB(fraction);
+        uint normalized = fraction << uint(10 - topBit);
+        return uintBitsToFloat(sign | (uint(topBit + 103) << 23u) |
+            ((normalized & 1023u) << 13u));
+    }
+    if (exponent == 31u) {
+        return uintBitsToFloat(sign | 0x7f800000u);
+    }
+    return uintBitsToFloat(sign | ((exponent + 112u) << 23u) | (fraction << 13u));
+}
+
+bool validPacket() {
+    if (params.rows == 0u || params.columns == 0u || params.rows > 65536u || params.columns > 4096u ||
+        params.validRows > params.rows || params.validColumns > params.columns ||
+        (params.flags & ~(HAS_MASK | HAS_SEGMENTS)) != 0u) {
+        return false;
+    }
+    uint valid = params.validRows * params.validColumns;
+    uint halfWords = (valid + 1u) / 2u;
+    uint bitmapTotal = bitmapWords(valid, HAS_MASK) + bitmapWords(valid, HAS_SEGMENTS);
+    return params.packedWords == halfWords && params.outputWord == halfWords + bitmapTotal &&
+        params.outputWord <= STORAGE_WORD_LIMIT &&
+        params.rows * params.columns <= STORAGE_WORD_LIMIT - params.outputWord &&
+        params.outputWord + params.rows * params.columns <= uint(tile.words.length());
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= params.rows || !validPacket()) {
+        return;
+    }
+    uint outputRow = params.outputWord + row * params.columns;
+    uint validRow = row * params.validColumns;
+    uint segmentWord = params.packedWords + bitmapWords(params.validRows * params.validColumns, HAS_MASK);
+    precise float carry = 0.0;
+    bool seeded = false;
+    bool nanCarry = false;
+    for (uint col = 0u; col < params.columns; ++col) {
+        uint outputIndex = outputRow + col;
+        if (row >= params.validRows || col >= params.validColumns) {
+            tile.words[outputIndex] = ABSENT;
+            continue;
+        }
+        uint index = validRow + col;
+        if ((params.flags & HAS_SEGMENTS) != 0u && bitmapBit(segmentWord, index)) {
+            seeded = false;
+            nanCarry = false;
+        }
+        if ((params.flags & HAS_MASK) != 0u && !bitmapBit(params.packedWords, index)) {
+            tile.words[outputIndex] = ABSENT;
+            continue;
+        }
+        if (!nanCarry) {
+            uint bits = readHalfBits(index);
+            if ((bits & 0x7fffu) > 0x7c00u) {
+                nanCarry = true;
+            } else if (seeded) {
+                // Round each step in source column order.
+                carry = carry + widenHalf(bits);
+                nanCarry = (floatBitsToUint(carry) & 0x7fffffffu) > 0x7f800000u;
+            } else {
+                carry = widenHalf(bits);
+                seeded = true;
+            }
+        }
+        tile.words[outputIndex] = nanCarry ? CANONICAL_NAN : floatBitsToUint(carry);
+    }
+}

@@ -1,0 +1,80 @@
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinPair, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir, processing_db_join_u32_cpu
+}
+use std.common.processing.db_outer_join_u32_word_abi.{
+    PROCESSING_DB_OUTER_JOIN_U32_ABSENT, processing_db_outer_join_u32_freeze_and_preflight,
+    processing_db_outer_join_u32_decode_words, processing_db_outer_join_u32_readback_count,
+    processing_db_outer_join_u32_layout, processing_db_outer_join_u32_groups, processing_db_outer_join_u32_push
+}
+
+fn request(probe: ProcessingDbJoinU32Column, build: ProcessingDbJoinU32Column, mirror: bool,
+        missing: bool, limit: i64) -> ProcessingDbJoinU32Ir:
+    ProcessingDbJoinU32Ir(left: if mirror: build else: probe, right: if mirror: probe else: build,
+        kind: if mirror: ProcessingDbJoinKind.Right else: ProcessingDbJoinKind.Left, match_missing: missing, max_pairs: limit)
+
+fn wire(value: i64?) -> u32:
+    match value:
+        case Some(row): row.to_u32()
+        case None: PROCESSING_DB_OUTER_JOIN_U32_ABSENT
+
+fn check_rank_free_ordinal_decode():
+    val keys = ProcessingDbJoinU32Column(values: [8u32, 0xffffffffu32, 0u32], present: [true, false, true])
+    val empty = ProcessingDbJoinU32Column(values: [], present: [])
+    val absent = PROCESSING_DB_OUTER_JOIN_U32_ABSENT
+    val left = processing_db_outer_join_u32_freeze_and_preflight(request(keys, empty, false, false, 3)).unwrap()
+    val right = processing_db_outer_join_u32_freeze_and_preflight(request(keys, empty, true, true, 3)).unwrap()
+    val left_words: [u32] = [0u32, absent, 1u32, absent, 2u32, absent]
+    val right_words: [u32] = [absent, 0u32, absent, 1u32, absent, 2u32]
+    val left_rows = processing_db_outer_join_u32_decode_words(left_words, left).unwrap()
+    val right_rows = processing_db_outer_join_u32_decode_words(right_words, right).unwrap()
+    assert(left_rows.len() == 3 and right_rows.len() == 3)
+    for row in 0..3:
+        assert(left_rows[row].left.unwrap() == row and left_rows[row].right.is_none())
+        assert(right_rows[row].right.unwrap() == row and right_rows[row].left.is_none())
+
+fn main() -> i64:
+    check_rank_free_ordinal_decode()
+    val x = PROCESSING_DB_OUTER_JOIN_U32_ABSENT
+    val probe = ProcessingDbJoinU32Column(values: [x,7u32,0u32,x], present: [true,true,false,true])
+    val build = ProcessingDbJoinU32Column(values: [x,23u32,x,0u32], present: [true,false,true,true])
+    val empty = ProcessingDbJoinU32Column(values: [], present: [])
+    for mirror in [false,true]:
+        for missing in [false,true]:
+            val ir = request(probe,build,mirror,missing,6)
+            val plan = processing_db_outer_join_u32_freeze_and_preflight(ir).unwrap()
+            val layout = processing_db_outer_join_u32_layout(plan).unwrap()
+            assert(plan.pair_count == 6 and not plan.no_work() and layout.rank.passes == 1)
+            val flags = 4u32 | (if mirror: 2u32 else: 0u32) | (if missing: 1u32 else: 0u32)
+            assert(processing_db_outer_join_u32_push(layout,2) == [2u32,4u32,4u32,flags,5u32,13u32,17u32,18u32,22u32,26u32,27u32,28u32,6u32])
+            assert(layout.total_words - layout.header_offset == 13)
+            val missing_match = if missing: 1u32 else: x
+            var words: [u32] = [0u32,0u32,0u32,2u32,1u32,x,2u32,missing_match,3u32,0u32,3u32,2u32]
+            if mirror:
+                for i in 0..6:
+                    val left = words[2*i]
+                    words[2*i] = words[2*i+1]
+                    words[2*i+1] = left
+            val pairs = processing_db_outer_join_u32_decode_words(words,plan).unwrap()
+            val oracle = processing_db_join_u32_cpu(ir).unwrap()
+            assert(oracle.len() == pairs.len() and pairs.len() == processing_db_outer_join_u32_readback_count([6u32],plan).unwrap())
+            for i in 0..pairs.len():
+                assert(wire(pairs[i].left) == wire(oracle[i].left) and wire(pairs[i].right) == wire(oracle[i].right))
+            val build_lane = if mirror: 0 else: 1
+            words[build_lane] = x
+            assert(processing_db_outer_join_u32_decode_words(words,plan).is_err())
+            words[build_lane] = 2u32
+            assert(processing_db_outer_join_u32_decode_words(words,plan).is_err())
+            words[2+build_lane] = 0u32
+            assert(processing_db_outer_join_u32_decode_words(words,plan).is_err())
+            assert(processing_db_outer_join_u32_readback_count([5u32],plan).is_err())
+            assert(processing_db_outer_join_u32_freeze_and_preflight(request(probe,build,mirror,missing,5)).unwrap_err() == "db-join-output-limit")
+        val unmatched = processing_db_outer_join_u32_freeze_and_preflight(request(probe,empty,mirror,false,4)).unwrap()
+        val one_side = processing_db_outer_join_u32_layout(unmatched).unwrap()
+        assert(not unmatched.no_work() and one_side.rank.passes == 0 and one_side.expected_pairs == 4)
+        for phase in 0..3: assert(processing_db_outer_join_u32_groups(one_side,phase) == 1)
+        val absent = processing_db_outer_join_u32_freeze_and_preflight(request(empty,build,mirror,true,0)).unwrap()
+        val none = processing_db_outer_join_u32_layout(absent).unwrap()
+        assert(absent.no_work() and none.total_words == 0 and none.rank.passes == 0)
+        for phase in 0..3: assert(processing_db_outer_join_u32_groups(none,phase) == 0)
+    print("PASS bounded outer join CPU parity, mirrored ordinals, unmatched and rank dispatch contract")
+    0

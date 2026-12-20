@@ -1,0 +1,57 @@
+use std.spec.{describe, it, expect}
+use common.c_parser.{parse_c_header}
+
+describe "C header layout diagnostics":
+    it "refuses an unsupported packing pragma":
+        val result = parse_c_header("#pragma pack(push,1)\nstruct S {{ char c; int n; }};\n#pragma pack(pop)")
+        expect(result.errors[0]).to_contain("pragma pack")
+        expect(result.structs.len()).to_equal(0)
+    it "does not select an alternative layout for an unsupported function macro":
+        val result = parse_c_header("#define ON(x) (x)\n#ifdef ON\nstruct A {{ int x; }};\n#else\nstruct B {{ char x; }};\n#endif")
+        expect(result.errors[0]).to_contain("function-like macro")
+        expect(result.structs.len()).to_equal(0)
+    it "reports invalid directive identifiers":
+        val result = parse_c_header("#ifdef BAD EXTRA\n#endif\n#ifndef 3X\n#endif\n#if defined(9)\n#endif")
+        expect(result.errors.len()).to_equal(3)
+    it "does not expand ASCII suffixes of Unicode identifiers":
+        val result = parse_c_header("#define N 1\nstruct S {{ int 名N; }};")
+        expect(result.structs[0].fields[0].name).to_equal("名N")
+
+describe "C conditional directive boundaries":
+    it "rejects an else condition instead of exposing an unintended layout":
+        val result = parse_c_header("#if 0\n#else if FEATURE\nstruct Wrong {{ int x; }};\n#endif")
+        expect(result.errors.join(",")).to_contain("unexpected tokens after #else")
+        expect(result.structs.len()).to_equal(0)
+
+    it "rejects a trailing token after endif including a nested inactive block":
+        val result = parse_c_header("#if 0\n#if 1\n#endif EXTRA\n#endif\nstruct Wrong {{ int x; }};")
+        expect(result.errors.join(",")).to_contain("unexpected tokens after #endif")
+        expect(result.structs.len()).to_equal(0)
+
+    it "allows trailing comments and keeps the selected alternative":
+        val result = parse_c_header("#if 0\n#else /* fallback */\nstruct Kept {{ int x; }};\n#endif // FEATURE")
+        expect(result.errors.len()).to_equal(0)
+        expect(result.structs[0].name).to_equal("Kept")
+
+    it "retains the end of a comment when a define follows it":
+        val header = "/* layout\n*/ #define WIDTH 4\nstruct Buffer {{ int/**/data[WIDTH]; }};"
+        val parsed = parse_c_header(header)
+        expect(parsed.errors.len()).to_equal(0)
+        expect(parsed.structs.len()).to_equal(1)
+        val field = parsed.structs[0].fields[0]
+        expect(field.name).to_equal("data")
+        expect(field.array_size).to_equal(4)
+
+    it "keeps declarations inside a directive comment hidden":
+        val header = "#define WIDTH 3 /* layout\nstruct Hidden {{ int bad; }};\n*/ struct Kept {{ int data[WIDTH]; }};"
+        val parsed = parse_c_header(header)
+        expect(parsed.errors.len()).to_equal(0)
+        expect(parsed.structs.len()).to_equal(1)
+        expect(parsed.structs[0].name).to_equal("Kept")
+        expect(parsed.structs[0].fields[0].array_size).to_equal(3)
+
+    it "balances both comment boundaries around a conditional":
+        val header = "/* first\n*/ #if 1 /* second\n#define N 99\n*/ #define N 2\n#endif\nstruct Packet {{ int bytes[N]; }};"
+        val parsed = parse_c_header(header)
+        expect(parsed.errors.len()).to_equal(0)
+        expect(parsed.structs[0].fields[0].array_size).to_equal(2)

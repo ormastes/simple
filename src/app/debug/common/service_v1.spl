@@ -1,0 +1,671 @@
+# Central owner for V1 debug sessions, target graphs, policy, and receipts.
+
+use std.common.debug.contracts_v1.{
+    DebugSessionId, DebugCapabilityV1, DebugTargetNodeV1, DebugTargetEdgeV1, DebugTargetGraphV1,
+    DebugPolicyV1, DebugReceiptV1, DebugRootOperationV1,
+    DebugPerturbationV1, DebugProbeKindV1, DebugProbeStateV1, DebugProbeV1,
+    DebugEvidenceArtifactV1, DebugEvidenceManifestV1, DebugAuthorizationContextV1,
+    debug_policy_observe_only_v1, debug_policy_development_v1,
+}
+
+pub struct DebugSessionRecordV1:
+    session_id: DebugSessionId
+    build_id: text
+    targets: [DebugTargetNodeV1]
+    edges: [DebugTargetEdgeV1]
+    capabilities: [DebugCapabilityV1]
+    policy: DebugPolicyV1
+    opened_at_ns: i64
+    action_count: i64
+    open: bool
+
+struct DebugActionStampV1:
+    session_id: DebugSessionId
+    timestamp_ns: i64
+
+pub struct DebugServiceLimitsV1:
+    max_sessions: i64
+    max_receipts: i64
+    max_probes: i64
+    max_action_stamps: i64
+    max_evidence_artifacts: i64
+    max_evidence_metadata_bytes: i64
+
+pub struct DebugServiceResourceMetricsV1:
+    session_rejections: i64
+    session_evictions: i64
+    receipt_drops: i64
+    receipt_evictions: i64
+    probe_rejections: i64
+    probe_evictions: i64
+    action_stamp_rejections: i64
+    evidence_rejections: i64
+
+pub fn debug_service_default_limits_v1() -> DebugServiceLimitsV1:
+    DebugServiceLimitsV1(
+        max_sessions: 64, max_receipts: 4096, max_probes: 256,
+        max_action_stamps: 4096, max_evidence_artifacts: 64,
+        max_evidence_metadata_bytes: 65536,
+    )
+
+pub class DebugServiceV1:
+    sessions: [DebugSessionRecordV1]
+    session_index_by_id: Dict<text, i64>
+    receipts: [DebugReceiptV1]
+    _receipt_head: i64
+    probes: [DebugProbeV1]
+    action_stamps: [DebugActionStampV1]
+    _action_stamp_head: i64
+    session_active_stamps: Dict<text, i64>
+    _last_action_stamp_ns: i64
+    _action_stamps_monotonic: bool
+    next_session: i64
+    next_receipt: i64
+    next_probe: i64
+    limits: DebugServiceLimitsV1
+    metrics: DebugServiceResourceMetricsV1
+
+    static fn create() -> DebugServiceV1:
+        DebugServiceV1.create_with_limits(debug_service_default_limits_v1())
+
+    static fn create_with_limits(limits: DebugServiceLimitsV1) -> DebugServiceV1:
+        DebugServiceV1(
+            sessions: [], session_index_by_id: {}, receipts: [], _receipt_head: 0,
+            probes: [], action_stamps: [], _action_stamp_head: 0,
+            session_active_stamps: {}, _last_action_stamp_ns: -1, _action_stamps_monotonic: true,
+            next_session: 1, next_receipt: 1, next_probe: 1, limits: limits,
+            metrics: DebugServiceResourceMetricsV1(0, 0, 0, 0, 0, 0, 0, 0),
+        )
+
+    fn resource_metrics() -> DebugServiceResourceMetricsV1:
+        self.metrics
+
+    fn session_count() -> i64:
+        var count: i64 = 0
+        var i = 0
+        while i < self.sessions.len():
+            if self.sessions[i].open:
+                count = count + 1
+            i = i + 1
+        count
+
+    fn receipt_count() -> i64:
+        self.receipts.len() - self._receipt_head
+
+    fn session(session_id: DebugSessionId) -> Option<DebugSessionRecordV1>:
+        val idx = self._session_index(session_id)
+        if idx >= 0:
+            return Some(self.sessions[idx])
+        None
+
+    fn graph(session_id: DebugSessionId) -> Option<DebugTargetGraphV1>:
+        match self.session(session_id):
+            case Some(record):
+                Some(DebugTargetGraphV1(
+                    session_id: record.session_id,
+                    build_id: record.build_id,
+                    nodes: record.targets,
+                    edges: record.edges,
+                    capabilities: record.capabilities,
+                ))
+            case None: None
+
+    # Workaround, bug: doc/08_tracking/bug/enumerate_tuple_element_typed_unit_native_2026-11-13.md
+    # (the `.filter(\x: ...)` lambda parameter is typed unit in the native lane
+    # the same way; llc rejected `rt_native_eq(void ...)` in the lifted lambda).
+    # Restore the `.filter` forms once the owner fix lands.
+    fn receipts_for(session_id: DebugSessionId) -> [DebugReceiptV1]:
+        var out: [DebugReceiptV1] = []
+        var i = self._receipt_head
+        while i < self.receipts.len():
+            if self.receipts[i].session_id == session_id.value:
+                out.push(self.receipts[i])
+            i = i + 1
+        out
+
+    fn probes_for(session_id: DebugSessionId) -> [DebugProbeV1]:
+        var out: [DebugProbeV1] = []
+        var i = 0
+        while i < self.probes.len():
+            if self.probes[i].session_id == session_id.value and self.probes[i].state == DebugProbeStateV1.Applied:
+                out.push(self.probes[i])
+            i = i + 1
+        out
+
+    me probes_for_at(session_id: DebugSessionId, now_ns: i64) -> [DebugProbeV1]:
+        self._expire_probes(session_id, now_ns)
+        self.probes_for(session_id)
+
+    me open_session(build_id: text, policy: DebugPolicyV1) -> Result<DebugSessionId, text>:
+        self.open_session_at(build_id, policy, -1)
+
+    me open_session_at(build_id: text, policy: DebugPolicyV1, opened_at_ns: i64) -> Result<DebugSessionId, text>:
+        if build_id.trim() == "":
+            return Err("debug session requires an exact build id")
+        self._reclaim_closed_session()
+        if self.limits.max_sessions <= 0 or self.sessions.len() >= self.limits.max_sessions:
+            self.metrics.session_rejections = self.metrics.session_rejections + 1
+            self.record_receipt(DebugSessionId(value: ""), DebugRootOperationV1.Observe, DebugPerturbationV1.Passive, "session.open", false, false, "debug session capacity reached")
+            return Err("debug session capacity reached")
+        val session_id = DebugSessionId(value: "debug-{self.next_session}")
+        self.next_session = self.next_session + 1
+        val new_idx = self.sessions.len()
+        self.sessions.push(DebugSessionRecordV1(
+            session_id: session_id,
+            build_id: build_id,
+            targets: [],
+            edges: [],
+            capabilities: [],
+            policy: policy,
+            opened_at_ns: opened_at_ns,
+            action_count: 0,
+            open: true,
+        ))
+        self.session_index_by_id[session_id.value] = new_idx
+        self._push_receipt_with_build(session_id, build_id, DebugRootOperationV1.Observe, DebugPerturbationV1.Passive, "session.open", true, true, false, "accepted", "", -1)
+        Ok(session_id)
+
+    me open_observe_session(build_id: text) -> Result<DebugSessionId, text>:
+        self.open_session(build_id, debug_policy_observe_only_v1())
+
+    me add_target(session_id: DebugSessionId, node: DebugTargetNodeV1, capability: DebugCapabilityV1) -> Result<Nil, text>:
+        val idx = self._session_index(session_id)
+        if idx < 0:
+            return Err("central debug service v1: unknown or closed session")
+        if not self.sessions[idx].open:
+            return Err("central debug service v1: unknown or closed session")
+        if node.target_id.trim() == "":
+            return Err("debug target requires an id")
+        if capability.target_id != node.target_id:
+            return Err("debug capability target id must match its target node")
+        for existing in self.sessions[idx].targets:
+            if existing.target_id == node.target_id:
+                return Err("debug target id already exists")
+        var record = self.sessions[idx]
+        record.targets.push(node)
+        record.capabilities.push(capability)
+        self.sessions[idx] = record
+        self.record_receipt(session_id, DebugRootOperationV1.Observe, DebugPerturbationV1.Passive, "target.add", true, false, "")
+        Ok(nil)
+
+    me add_edge(session_id: DebugSessionId, edge: DebugTargetEdgeV1) -> Result<Nil, text>:
+        val idx = self._session_index(session_id)
+        if idx < 0:
+            return Err("central debug service v1: unknown or closed session")
+        if not self.sessions[idx].open:
+            return Err("central debug service v1: unknown or closed session")
+        if not self._target_exists(idx, edge.from_target_id) or not self._target_exists(idx, edge.to_target_id):
+            return Err("debug edge endpoints must exist")
+        var record = self.sessions[idx]
+        record.edges.push(edge)
+        self.sessions[idx] = record
+        self.record_receipt(session_id, DebugRootOperationV1.Observe, DebugPerturbationV1.Passive, "target.edge.add", true, false, "")
+        Ok(nil)
+
+    me update_target_capability(session_id: DebugSessionId, capability: DebugCapabilityV1) -> Result<Nil, text>:
+        self.update_target_capability_at(session_id, capability, -1)
+
+    me update_target_capability_at(session_id: DebugSessionId, capability: DebugCapabilityV1, now_ns: i64) -> Result<Nil, text>:
+        val idx = self._session_index(session_id)
+        if idx < 0 or not self.sessions[idx].open:
+            return Err("central debug service v1: unknown or closed session")
+        var capability_idx: i64 = -1
+        val capabilities: [DebugCapabilityV1] = self.sessions[idx].capabilities
+        var candidate_idx: i64 = 0
+        while candidate_idx < capabilities.len():
+            if capabilities[candidate_idx].target_id == capability.target_id:
+                capability_idx = candidate_idx
+                break
+            candidate_idx = candidate_idx + 1
+        if capability_idx < 0:
+            return Err("central debug service v1: unregistered target " + capability.target_id)
+        var record = self.sessions[idx]
+        record.capabilities[capability_idx] = capability
+        self.sessions[idx] = record
+        self.record_receipt_at(session_id, DebugRootOperationV1.Observe, DebugPerturbationV1.Passive, "target.capability.update", true, false, capability.reason, now_ns)
+        Ok(nil)
+
+    me authorize(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text) -> DebugReceiptV1:
+        val idx = self._session_index(session_id)
+        if idx < 0:
+            return self.record_receipt(session_id, operation, perturbation, action, false, false, "central debug service v1: unknown or closed session")
+        val policy = self.sessions[idx].policy
+        self.authorize_with_context(session_id, operation, perturbation, action, DebugAuthorizationContextV1(
+            now_ns: -1,
+            environment: policy.environment,
+            privilege: policy.required_privilege,
+        ))
+
+    me authorize_at(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, now_ns: i64) -> DebugReceiptV1:
+        val idx = self._session_index(session_id)
+        if idx < 0:
+            return self.record_receipt_at(session_id, operation, perturbation, action, false, false, "central debug service v1: unknown or closed session", now_ns)
+        val policy = self.sessions[idx].policy
+        self.authorize_with_context(session_id, operation, perturbation, action, DebugAuthorizationContextV1(
+            now_ns: now_ns,
+            environment: policy.environment,
+            privilege: policy.required_privilege,
+        ))
+
+    me authorize_with_context(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, context: DebugAuthorizationContextV1) -> DebugReceiptV1:
+        val idx = self._session_index(session_id)
+        if idx < 0:
+            return self.record_receipt_at(session_id, operation, perturbation, action, false, false, "central debug service v1: unknown or closed session", context.now_ns)
+        if not self.sessions[idx].open:
+            return self.record_receipt_at(session_id, operation, perturbation, action, false, false, "central debug service v1: unknown or closed session", context.now_ns)
+        val policy = self.sessions[idx].policy
+        var allowed = true
+        var reason = ""
+        match operation:
+            case DebugRootOperationV1.Observe:
+                allowed = policy.allow_observe
+                reason = if allowed: "" else: "observe denied by policy"
+            case DebugRootOperationV1.Inspect:
+                allowed = policy.allow_inspect
+                reason = if allowed: "" else: "inspect denied by policy"
+            case DebugRootOperationV1.Control:
+                allowed = policy.allow_control
+                reason = if allowed: "" else: "policy '" + policy.name + "' denies Control operations"
+            case DebugRootOperationV1.Probe:
+                allowed = policy.allow_probe
+                reason = if allowed: "" else: "policy '" + policy.name + "' denies Probe operations"
+            case DebugRootOperationV1.Profile:
+                allowed = policy.allow_profile
+                reason = if allowed: "" else: "profile denied by policy"
+            case DebugRootOperationV1.Evidence:
+                allowed = policy.allow_evidence
+                reason = if allowed: "" else: "evidence denied by policy"
+            case DebugRootOperationV1.Domain:
+                allowed = policy.allow_domain
+                reason = if allowed: "" else: "domain operation denied by policy"
+        if perturbation == DebugPerturbationV1.Mutating and not policy.allow_mutation:
+            allowed = false
+            reason = "mutation denied by policy"
+        if allowed and policy.environment != "any" and context.environment != policy.environment:
+            allowed = false
+            reason = "environment denied by policy"
+        if allowed and context.privilege != policy.required_privilege:
+            allowed = false
+            reason = "privilege denied by policy"
+        val record = self.sessions[idx]
+        if allowed and self._policy_expired(record.opened_at_ns, policy.ttl_ms, context.now_ns):
+            allowed = false
+            reason = "debug session policy expired"
+        if allowed and context.now_ns >= 0:
+            self._prune_action_stamps(context.now_ns)
+        if allowed and context.now_ns >= 0 and policy.rate_limit_per_minute >= 0 and self._recent_action_count(session_id, context.now_ns) >= policy.rate_limit_per_minute:
+            allowed = false
+            reason = "debug session rate limit exceeded"
+        if allowed and context.now_ns >= 0:
+            val active_stamps = self.action_stamps.len() - self._action_stamp_head
+            if self.limits.max_action_stamps <= 0 or active_stamps >= self.limits.max_action_stamps:
+                allowed = false
+                reason = "debug action stamp capacity reached"
+                self.metrics.action_stamp_rejections = self.metrics.action_stamp_rejections + 1
+        if allowed:
+            var updated = record
+            updated.action_count = updated.action_count + 1
+            self.sessions[idx] = updated
+            if context.now_ns >= 0:
+                if self._last_action_stamp_ns >= 0 and context.now_ns < self._last_action_stamp_ns:
+                    self._action_stamps_monotonic = false
+                else:
+                    self._last_action_stamp_ns = context.now_ns
+                self.action_stamps.push(DebugActionStampV1(session_id: session_id, timestamp_ns: context.now_ns))
+                val cur_count = if self.session_active_stamps.contains_key(session_id.value): self.session_active_stamps[session_id.value] else: 0
+                self.session_active_stamps[session_id.value] = cur_count + 1
+        self._push_receipt_with_build(session_id, record.build_id, operation, perturbation, action, allowed, false, false, if allowed: "accepted" else: "denied", reason, context.now_ns)
+
+    me apply_probe(session_id: DebugSessionId, kind: DebugProbeKindV1, target_id: text, source_anchor: text, perturbation: DebugPerturbationV1, expires_at_ns: i64) -> Result<DebugProbeV1, text>:
+        val idx = self._session_index(session_id)
+        val policy = if idx >= 0: self.sessions[idx].policy else: debug_policy_observe_only_v1()
+        self.apply_probe_with_context(session_id, kind, target_id, source_anchor, perturbation, expires_at_ns, DebugAuthorizationContextV1(now_ns: -1, environment: policy.environment, privilege: policy.required_privilege))
+
+    me apply_probe_with_context(session_id: DebugSessionId, kind: DebugProbeKindV1, target_id: text, source_anchor: text, perturbation: DebugPerturbationV1, expires_at_ns: i64, context: DebugAuthorizationContextV1) -> Result<DebugProbeV1, text>:
+        val idx = self._session_index(session_id)
+        if idx < 0 or not self.sessions[idx].open:
+            return Err("central debug service v1: unknown or closed session")
+        if source_anchor.trim() == "":
+            return Err("central debug service v1: probe requires a source anchor")
+        if not self._target_exists(idx, target_id):
+            return Err("central debug service v1: unregistered probe target " + target_id)
+        if context.now_ns >= 0 and expires_at_ns >= 0 and expires_at_ns <= context.now_ns:
+            self.record_receipt_at(session_id, DebugRootOperationV1.Probe, perturbation, "probe.apply", false, false, "debug probe expiry must be in the future", context.now_ns)
+            return Err("debug probe expiry must be in the future")
+        self._reclaim_terminal_probe()
+        if self.limits.max_probes <= 0 or self.probes.len() >= self.limits.max_probes:
+            self.metrics.probe_rejections = self.metrics.probe_rejections + 1
+            self.record_receipt_at(session_id, DebugRootOperationV1.Probe, perturbation, "probe.apply", false, false, "debug probe capacity reached", context.now_ns)
+            return Err("debug probe capacity reached")
+        val receipt = self.authorize_with_context(session_id, DebugRootOperationV1.Probe, perturbation, "probe.apply", context)
+        if not receipt.allowed:
+            return Err(receipt.reason)
+        val probe = DebugProbeV1(
+            probe_id: "probe-{session_id.value}-{self.next_probe}",
+            session_id: session_id.value,
+            kind: kind,
+            target_id: target_id,
+            source_anchor: source_anchor,
+            perturbation: perturbation,
+            state: DebugProbeStateV1.Applied,
+            expires_at_ns: expires_at_ns,
+        )
+        self.next_probe = self.next_probe + 1
+        self.probes.push(probe)
+        Ok(probe)
+
+    me remove_probe(session_id: DebugSessionId, probe_id: text) -> Result<Nil, text>:
+        val receipt = self.authorize(session_id, DebugRootOperationV1.Probe, DebugPerturbationV1.Cooperative, "probe.remove")
+        if not receipt.allowed:
+            return Err(receipt.reason)
+        var idx = 0
+        while idx < self.probes.len():
+            if self.probes[idx].session_id == session_id.value and self.probes[idx].probe_id == probe_id:
+                var probe = self.probes[idx]
+                probe.state = DebugProbeStateV1.Removed
+                self.probes[idx] = probe
+                return Ok(nil)
+            idx = idx + 1
+        Err("debug probe not found")
+
+    me export_evidence(session_id: DebugSessionId, captured_at_ns: i64, artifacts: [DebugEvidenceArtifactV1]) -> Result<DebugEvidenceManifestV1, text>:
+        val idx = self._session_index(session_id)
+        val policy = if idx >= 0: self.sessions[idx].policy else: debug_policy_observe_only_v1()
+        self.export_evidence_with_context(session_id, captured_at_ns, artifacts, DebugAuthorizationContextV1(now_ns: -1, environment: policy.environment, privilege: policy.required_privilege))
+
+    me export_evidence_with_context(session_id: DebugSessionId, captured_at_ns: i64, artifacts: [DebugEvidenceArtifactV1], context: DebugAuthorizationContextV1) -> Result<DebugEvidenceManifestV1, text>:
+        val idx = self._session_index(session_id)
+        if self.limits.max_evidence_artifacts < 0 or artifacts.len() > self.limits.max_evidence_artifacts:
+            self.metrics.evidence_rejections = self.metrics.evidence_rejections + 1
+            self.record_receipt_at(session_id, DebugRootOperationV1.Evidence, DebugPerturbationV1.Passive, "evidence.export", false, false, "evidence artifact capacity exceeded", context.now_ns)
+            return Err("evidence artifact capacity exceeded")
+        var metadata_bytes: i64 = 0
+        for artifact in artifacts:
+            metadata_bytes = metadata_bytes + artifact.path.len() + artifact.media_type.len() + artifact.digest.len() + artifact.privacy_label.len()
+        if self.limits.max_evidence_metadata_bytes < 0 or metadata_bytes > self.limits.max_evidence_metadata_bytes:
+            self.metrics.evidence_rejections = self.metrics.evidence_rejections + 1
+            self.record_receipt_at(session_id, DebugRootOperationV1.Evidence, DebugPerturbationV1.Passive, "evidence.export", false, false, "evidence metadata capacity exceeded", context.now_ns)
+            return Err("evidence metadata capacity exceeded")
+        for artifact in artifacts:
+            if artifact.path.trim() == "" or artifact.digest.trim() == "":
+                self.record_receipt_at(session_id, DebugRootOperationV1.Evidence, DebugPerturbationV1.Passive, "evidence.export", false, false, "evidence artifacts require path and digest", context.now_ns)
+                return Err("evidence artifacts require path and digest")
+            if artifact.privacy_label.trim() == "":
+                self.record_receipt_at(session_id, DebugRootOperationV1.Evidence, DebugPerturbationV1.Passive, "evidence.export", false, false, "evidence artifacts require a privacy label", context.now_ns)
+                return Err("evidence artifacts require a privacy label")
+            if idx >= 0 and self.sessions[idx].policy.redact_payloads and artifact.privacy_label == "unredacted":
+                self.record_receipt_at(session_id, DebugRootOperationV1.Evidence, DebugPerturbationV1.Passive, "evidence.export", false, false, "unredacted evidence denied by policy", context.now_ns)
+                return Err("unredacted evidence denied by policy")
+        if idx >= 0 and context.now_ns >= 0 and captured_at_ns >= 0 and self._retention_expired(captured_at_ns, self.sessions[idx].policy.retention_ms, context.now_ns):
+            self.record_receipt_at(session_id, DebugRootOperationV1.Evidence, DebugPerturbationV1.Passive, "evidence.export", false, false, "evidence exceeds retention policy", context.now_ns)
+            return Err("evidence exceeds retention policy")
+        val receipt = self.authorize_with_context(session_id, DebugRootOperationV1.Evidence, DebugPerturbationV1.Passive, "evidence.export", context)
+        if not receipt.allowed:
+            return Err(receipt.reason)
+        val record = self.session(session_id)
+        match record:
+            case Some(value):
+                Ok(DebugEvidenceManifestV1(
+                    schema: "debug-evidence-v1",
+                    session_id: session_id,
+                    build_id: value.build_id,
+                    captured_at_ns: captured_at_ns,
+                    artifacts: artifacts,
+                ))
+            case None: Err("central debug service v1: unknown or closed session")
+
+    me close_session(session_id: DebugSessionId) -> Result<Nil, text>:
+        val idx = self._session_index(session_id)
+        if idx < 0:
+            return Err("central debug service v1: unknown or closed session")
+        if self.sessions[idx].open:
+            var record = self.sessions[idx]
+            record.open = false
+            self.sessions[idx] = record
+            var probe_idx = 0
+            while probe_idx < self.probes.len():
+                if self.probes[probe_idx].session_id == session_id.value and self.probes[probe_idx].state == DebugProbeStateV1.Applied:
+                    var probe = self.probes[probe_idx]
+                    probe.state = DebugProbeStateV1.Removed
+                    self.probes[probe_idx] = probe
+                probe_idx = probe_idx + 1
+            # Closing registry state is not evidence that target execution
+            # changed. Concrete detach/probe cleanup records its own outcome.
+            self.record_receipt(session_id, DebugRootOperationV1.Control, DebugPerturbationV1.Cooperative, "session.close", true, false, "")
+        Ok(nil)
+
+    fn _session_index(session_id: DebugSessionId) -> i64:
+        self.session_index_by_id.get(session_id.value) ?? -1
+
+    me _reclaim_closed_session():
+        var idx = 0
+        while idx < self.sessions.len():
+            if not self.sessions[idx].open:
+                self.sessions.remove(idx)
+                var rebuilt: Dict<text, i64> = {}
+                var k = 0
+                while k < self.sessions.len():
+                    rebuilt[self.sessions[k].session_id.value] = k
+                    k = k + 1
+                self.session_index_by_id = rebuilt
+                self.metrics.session_evictions = self.metrics.session_evictions + 1
+                return
+            idx = idx + 1
+
+    me _reclaim_terminal_probe():
+        # Workaround, bug: doc/08_tracking/bug/enumerate_tuple_element_typed_unit_native_2026-11-13.md
+        # (`for (idx, probe) in xs.enumerate()` types `probe` as unit in the
+        # pure-Simple native lane; llc rejects `rt_native_eq(void ...)`).
+        # Restore the enumerate form once the owner fix lands.
+        var idx = 0
+        while idx < self.probes.len():
+            if self.probes[idx].state != DebugProbeStateV1.Applied:
+                self.probes.remove(idx)
+                self.metrics.probe_evictions = self.metrics.probe_evictions + 1
+                return
+            idx = idx + 1
+
+    fn _target_exists(session_index: i64, target_id: text) -> bool:
+        for target in self.sessions[session_index].targets:
+            if target.target_id == target_id:
+                return true
+        false
+
+    fn _policy_expired(opened_at_ns: i64, ttl_ms: i64, now_ns: i64) -> bool:
+        if opened_at_ns < 0 or ttl_ms < 0 or now_ns < opened_at_ns:
+            return false
+        (now_ns - opened_at_ns) / 1000000 >= ttl_ms
+
+    fn _retention_expired(captured_at_ns: i64, retention_ms: i64, now_ns: i64) -> bool:
+        if retention_ms < 0 or now_ns < captured_at_ns:
+            return false
+        (now_ns - captured_at_ns) / 1000000 > retention_ms
+
+    fn _recent_action_count(session_id: DebugSessionId, now_ns: i64) -> i64:
+        if self._action_stamps_monotonic and (self._last_action_stamp_ns < 0 or now_ns >= self._last_action_stamp_ns):
+            if self.session_active_stamps.contains_key(session_id.value):
+                return self.session_active_stamps[session_id.value]
+            return 0
+        var count: i64 = 0
+        var idx = self._action_stamp_head
+        while idx < self.action_stamps.len():
+            val stamp = self.action_stamps[idx]
+            if stamp.session_id.value == session_id.value and stamp.timestamp_ns <= now_ns and now_ns - stamp.timestamp_ns < 60000000000:
+                count = count + 1
+            idx = idx + 1
+        count
+
+    me _prune_action_stamps(now_ns: i64):
+        while self._action_stamp_head < self.action_stamps.len():
+            val stamp = self.action_stamps[self._action_stamp_head]
+            if stamp.timestamp_ns <= now_ns and now_ns - stamp.timestamp_ns >= 60000000000:
+                val sid = stamp.session_id.value
+                if self.session_active_stamps.contains_key(sid):
+                    val next_count = self.session_active_stamps[sid] - 1
+                    self.session_active_stamps[sid] = if next_count > 0: next_count else: 0
+                self._action_stamp_head = self._action_stamp_head + 1
+            else:
+                break
+        if self._action_stamp_head > 0 and self._action_stamp_head >= self.action_stamps.len():
+            self.action_stamps = []
+            self._action_stamp_head = 0
+            self.session_active_stamps = {}
+            self._last_action_stamp_ns = -1
+            self._action_stamps_monotonic = true
+        elif self._action_stamp_head > 1024 and self._action_stamp_head * 2 >= self.action_stamps.len():
+            var kept: [DebugActionStampV1] = []
+            var next_counts: Dict<text, i64> = {}
+            var idx = self._action_stamp_head
+            while idx < self.action_stamps.len():
+                val stamp = self.action_stamps[idx]
+                if not (stamp.timestamp_ns <= now_ns and now_ns - stamp.timestamp_ns >= 60000000000):
+                    kept.push(stamp)
+                    val sid = stamp.session_id.value
+                    val prev = if next_counts.contains_key(sid): next_counts[sid] else: 0
+                    next_counts[sid] = prev + 1
+                idx = idx + 1
+            self.action_stamps = kept
+            self._action_stamp_head = 0
+            self.session_active_stamps = next_counts
+
+    me _expire_probes(session_id: DebugSessionId, now_ns: i64):
+        if now_ns < 0:
+            return
+        var idx = 0
+        while idx < self.probes.len():
+            if self.probes[idx].session_id == session_id.value and self.probes[idx].state == DebugProbeStateV1.Applied and self.probes[idx].expires_at_ns >= 0 and self.probes[idx].expires_at_ns <= now_ns:
+                var probe = self.probes[idx]
+                probe.state = DebugProbeStateV1.Expired
+                self.probes[idx] = probe
+                self.record_receipt_at(session_id, DebugRootOperationV1.Probe, DebugPerturbationV1.Passive, "probe.expire", true, false, "probe TTL expired", now_ns)
+            idx = idx + 1
+
+    me record_receipt(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, allowed: bool, execution_changed: bool, reason: text) -> DebugReceiptV1:
+        self.record_receipt_at(session_id, operation, perturbation, action, allowed, execution_changed, reason, -1)
+
+    # Registry event (session/target/probe bookkeeping): admitted and carried out
+    # in one step, so `succeeded` follows `allowed`.
+    me record_receipt_at(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, allowed: bool, execution_changed: bool, reason: text, timestamp_ns: i64) -> DebugReceiptV1:
+        self._push_receipt(session_id, operation, perturbation, action, allowed, allowed, execution_changed, if allowed: "accepted" else: "denied", reason, timestamp_ns)
+
+    # Policy decision only: nothing has executed yet, so `succeeded` is false.
+    me record_authorization_at(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, allowed: bool, reason: text, timestamp_ns: i64) -> DebugReceiptV1:
+        self._push_receipt(session_id, operation, perturbation, action, allowed, false, false, if allowed: "accepted" else: "denied", reason, timestamp_ns)
+
+    # Record the result of an action that was already authorized. This keeps
+    # policy admission (`allowed`) independent from execution outcome.
+    me record_outcome_receipt(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, succeeded: bool, execution_changed: bool, reason: text) -> DebugReceiptV1:
+        self.record_outcome_receipt_at(session_id, operation, perturbation, action, succeeded, execution_changed, reason, -1)
+
+    me record_outcome_receipt_at(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, succeeded: bool, execution_changed: bool, reason: text, timestamp_ns: i64) -> DebugReceiptV1:
+        self._push_receipt(session_id, operation, perturbation, action, true, succeeded, execution_changed, if succeeded: "succeeded" else: "failed", reason, timestamp_ns)
+
+    me _push_receipt(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, allowed: bool, succeeded: bool, execution_changed: bool, outcome: text, reason: text, timestamp_ns: i64) -> DebugReceiptV1:
+        var build_id = ""
+        val idx = self._session_index(session_id)
+        if idx >= 0:
+            build_id = self.sessions[idx].build_id
+        self._push_receipt_with_build(session_id, build_id, operation, perturbation, action, allowed, succeeded, execution_changed, outcome, reason, timestamp_ns)
+
+    me _push_receipt_with_build(session_id: DebugSessionId, build_id: text, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, allowed: bool, succeeded: bool, execution_changed: bool, outcome: text, reason: text, timestamp_ns: i64) -> DebugReceiptV1:
+        val receipt = DebugReceiptV1(
+            receipt_id: "receipt-{session_id.value}-{self.next_receipt}",
+            session_id: session_id.value,
+            build_id: build_id,
+            operation: operation,
+            action: action,
+            actor: "debug-service-v1",
+            captured_at_ns: timestamp_ns,
+            perturbation: perturbation,
+            allowed: allowed,
+            succeeded: succeeded,
+            execution_changed: execution_changed,
+            outcome: outcome,
+            reason: reason,
+        )
+        self.next_receipt = self.next_receipt + 1
+        if self.limits.max_receipts <= 0:
+            self.metrics.receipt_drops = self.metrics.receipt_drops + 1
+            return receipt
+        if self.receipts.len() - self._receipt_head >= self.limits.max_receipts:
+            self._receipt_head = self._receipt_head + 1
+            self.metrics.receipt_evictions = self.metrics.receipt_evictions + 1
+            if self._receipt_head >= self.limits.max_receipts:
+                var compacted: [DebugReceiptV1] = []
+                var ci = self._receipt_head
+                while ci < self.receipts.len():
+                    compacted.push(self.receipts[ci])
+                    ci = ci + 1
+                self.receipts = compacted
+                self._receipt_head = 0
+        self.receipts.push(receipt)
+        receipt
+
+# Production migration adapters share this one module-owned service. Clients
+# receive only DebugSessionId; adapters never construct private registries.
+var CENTRAL_DEBUG_SERVICE_V1 = DebugServiceV1.create()
+
+pub fn central_debug_service_v1_open(build_id: text, policy: DebugPolicyV1) -> Result<DebugSessionId, text>:
+    CENTRAL_DEBUG_SERVICE_V1.open_session(build_id, policy)
+
+pub fn central_debug_service_v1_authorize(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text) -> DebugReceiptV1:
+    CENTRAL_DEBUG_SERVICE_V1.authorize(session_id, operation, perturbation, action)
+
+pub fn central_debug_service_v1_authorize_at(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, now_ns: i64) -> DebugReceiptV1:
+    CENTRAL_DEBUG_SERVICE_V1.authorize_at(session_id, operation, perturbation, action, now_ns)
+
+pub fn central_debug_service_v1_authorize_with_context(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, context: DebugAuthorizationContextV1) -> DebugReceiptV1:
+    CENTRAL_DEBUG_SERVICE_V1.authorize_with_context(session_id, operation, perturbation, action, context)
+
+pub fn central_debug_service_v1_record(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, succeeded: bool, execution_changed: bool, reason: text) -> DebugReceiptV1:
+    CENTRAL_DEBUG_SERVICE_V1.record_outcome_receipt(session_id, operation, perturbation, action, succeeded, execution_changed, reason)
+
+pub fn central_debug_service_v1_record_at(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, succeeded: bool, execution_changed: bool, reason: text, timestamp_ns: i64) -> DebugReceiptV1:
+    CENTRAL_DEBUG_SERVICE_V1.record_outcome_receipt_at(session_id, operation, perturbation, action, succeeded, execution_changed, reason, timestamp_ns)
+
+pub fn central_debug_service_v1_record_outcome(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, succeeded: bool, execution_changed: bool, reason: text) -> DebugReceiptV1:
+    CENTRAL_DEBUG_SERVICE_V1.record_outcome_receipt(session_id, operation, perturbation, action, succeeded, execution_changed, reason)
+
+pub fn central_debug_service_v1_close(session_id: DebugSessionId) -> Result<Nil, text>:
+    CENTRAL_DEBUG_SERVICE_V1.close_session(session_id)
+
+pub fn central_debug_service_v1_session_count() -> i64:
+    CENTRAL_DEBUG_SERVICE_V1.session_count()
+
+pub fn central_debug_service_v1_receipts(session_id: DebugSessionId) -> [DebugReceiptV1]:
+    CENTRAL_DEBUG_SERVICE_V1.receipts_for(session_id)
+
+pub fn central_debug_service_v1_session(session_id: DebugSessionId) -> Option<DebugSessionRecordV1>:
+    CENTRAL_DEBUG_SERVICE_V1.session(session_id)
+
+pub fn central_debug_service_v1_graph(session_id: DebugSessionId) -> Option<DebugTargetGraphV1>:
+    CENTRAL_DEBUG_SERVICE_V1.graph(session_id)
+
+pub fn central_debug_service_v1_add_target(session_id: DebugSessionId, node: DebugTargetNodeV1, capability: DebugCapabilityV1) -> Result<Nil, text>:
+    CENTRAL_DEBUG_SERVICE_V1.add_target(session_id, node, capability)
+
+pub fn central_debug_service_v1_update_target_capability(session_id: DebugSessionId, capability: DebugCapabilityV1) -> Result<Nil, text>:
+    CENTRAL_DEBUG_SERVICE_V1.update_target_capability(session_id, capability)
+
+pub fn central_debug_service_v1_update_target_capability_at(session_id: DebugSessionId, capability: DebugCapabilityV1, now_ns: i64) -> Result<Nil, text>:
+    CENTRAL_DEBUG_SERVICE_V1.update_target_capability_at(session_id, capability, now_ns)
+
+pub fn central_debug_service_v1_probes(session_id: DebugSessionId) -> [DebugProbeV1]:
+    CENTRAL_DEBUG_SERVICE_V1.probes_for(session_id)
+
+pub fn central_debug_service_v1_apply_probe(session_id: DebugSessionId, kind: DebugProbeKindV1, target_id: text, source_anchor: text, perturbation: DebugPerturbationV1, expires_at_ns: i64) -> Result<DebugProbeV1, text>:
+    CENTRAL_DEBUG_SERVICE_V1.apply_probe(session_id, kind, target_id, source_anchor, perturbation, expires_at_ns)
+
+pub fn central_debug_service_v1_remove_probe(session_id: DebugSessionId, probe_id: text) -> Result<Nil, text>:
+    CENTRAL_DEBUG_SERVICE_V1.remove_probe(session_id, probe_id)
+
+pub fn central_debug_service_v1_export_evidence(session_id: DebugSessionId, captured_at_ns: i64, artifacts: [DebugEvidenceArtifactV1]) -> Result<DebugEvidenceManifestV1, text>:
+    CENTRAL_DEBUG_SERVICE_V1.export_evidence(session_id, captured_at_ns, artifacts)
+
+pub fn central_debug_service_v1_record_denied(session_id: DebugSessionId, operation: DebugRootOperationV1, perturbation: DebugPerturbationV1, action: text, reason: text) -> DebugReceiptV1:
+    """Receipts an operation the central owner refused to admit (`allowed` and
+    `succeeded` both false). Distinct from `_record`, which receipts the outcome
+    of an already-admitted operation."""
+    CENTRAL_DEBUG_SERVICE_V1.record_receipt(session_id, operation, perturbation, action, false, false, reason)
+
+export debug_policy_development_v1, debug_policy_observe_only_v1

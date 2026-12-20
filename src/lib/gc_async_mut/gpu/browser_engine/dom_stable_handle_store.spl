@@ -1,0 +1,1797 @@
+# ============================================================================
+# gc_async_mut/gpu/browser_engine/dom_stable_handle_store.spl
+#
+# Mutable DOM subtree store backed by StableHandleV1 logical handles and three
+# atomically switchable physical storage profiles:
+#   - Compact: packed contiguous SoA/CSR node and attribute arrays
+#   - Mutable: per-slot growable child vectors and inline attribute lists
+#   - Sparse:  open-addressed hash-sidecar directory with load-factor rehash
+#
+# Adapts std.common.structural.identity.stable_handle_v1 contracts:
+#   - StableHandleV1 omits representation_epoch so handle equality and 64-bit
+#     FNV-1a hashes remain invariant across child-vector growth, sparse-sidecar
+#     rehashes, profile switches, detach, and reinsert.
+#   - Three-version separation (owner_incarnation, slot_generation,
+#     representation_epoch) prevents ABA aliasing without wraparound.
+#   - Slot reclamation is deferred while any SnapshotLeaseV1 or
+#     ScopedPhysicalPinV1 is active, reclaiming and incrementing slot
+#     generation only once active leases and pins drop to zero.
+#   - Active ScopedPhysicalPinV1 blocks incompatible profile switches,
+#     relocations, rehashes, and owner resets with StableHandleStatusV1.PinnedBlocked.
+#   - SnapshotLeaseV1 preserves isolated generation views across live edits
+#     and profile switches.
+# ============================================================================
+
+use std.common.structural.identity.stable_handle_v1.{
+    STABLE_HANDLE_CONTRACT_V1,
+    STABLE_U32_MAX,
+    STABLE_U64_MAX,
+    OwnerVersionTripletV1,
+    ScopedPhysicalPinV1,
+    SnapshotLeaseV1,
+    StableHandleStatusV1,
+    StableHandleV1,
+    owner_version_triplet_v1,
+    physical_pin_check_relocation_v1,
+    physical_pin_release_v1,
+    scoped_physical_pin_v1,
+    snapshot_lease_allows_handle_v1,
+    snapshot_lease_release_v1,
+    snapshot_lease_v1,
+    snapshot_lease_validate_v1,
+    stable_handle_equal_v1,
+    stable_handle_hash_v1,
+    stable_handle_is_valid_v1,
+    stable_handle_status_name_v1,
+    stable_handle_v1,
+    stable_handle_validate_v1,
+    version_triplet_can_advance_epoch_v1,
+    version_triplet_can_advance_incarnation_v1,
+    version_triplet_on_backing_switch_v1,
+    version_triplet_on_owner_reset_v1
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+
+# Module-local monotonic owner id allocator so distinct store instances never
+# share owner_id and cross-store handles always fail with WrongOwner.
+var _DOM_STORE_NEXT_OWNER_ID: [i64] = [1]
+
+fn _alloc_dom_store_owner_id() -> u64:
+    unsafe:
+        if _DOM_STORE_NEXT_OWNER_ID == nil:
+            _DOM_STORE_NEXT_OWNER_ID = [1]
+    if _DOM_STORE_NEXT_OWNER_ID.len() == 0:
+        _DOM_STORE_NEXT_OWNER_ID = [1]
+    var next_id = _DOM_STORE_NEXT_OWNER_ID[0]
+    if next_id <= 0:
+        next_id = 1
+    _DOM_STORE_NEXT_OWNER_ID[0] = next_id + 1
+    next_id as u64
+
+fn _dom_u32_to_i64(v: u32) -> i64:
+    (v as i64) & 0xFFFFFFFF
+
+fn _dom_u32_saturating_inc(v: u32) -> u32:
+    val n = _dom_u32_to_i64(v)
+    if n >= 4294967295:
+        return STABLE_U32_MAX
+    (n + 1) as u32
+
+fn _dom_next_pow2_at_least(min_cap: i64) -> i64:
+    var cap = 8
+    while cap < min_cap:
+        cap = cap * 2
+    cap
+
+# ----------------------------------------------------------------------------
+# Public domain types
+# ----------------------------------------------------------------------------
+
+pub enum DomStorageProfile:
+    """Physical storage representation profile for DomStableHandleStore."""
+    Compact
+    Mutable
+    Sparse
+
+pub enum DomNodeKind:
+    """Logical DOM node category stored in DomStableHandleStore."""
+    Document
+    Element
+    Text
+
+pub struct DomStableNodeView:
+    """Domain-typed projection of a DOM node without exposing raw primitives."""
+    handle: StableHandleV1
+    kind: DomNodeKind
+    tag: text
+    text_data: text
+    parent: StableHandleV1?
+    children: [StableHandleV1]
+    attr_keys: [text]
+    attr_vals: [text]
+
+# reason: Instrumentation counters expose numeric totals for allocations, lookups, profile switches, pinned rejections, and physical copies.
+@allow(primitive_api)
+pub struct DomStableHandleCounters:
+    """Instrumentation counters for DOM stable handle operations and migrations."""
+    allocations: i64
+    reuses: i64
+    reclamations: i64
+    retired_slots: i64
+    lookups: i64
+    stale_rejections: i64
+    profile_switches: i64
+    pinned_rejections: i64
+    copies: i64
+    rehashes: i64
+    child_vector_growths: i64
+    snapshots_captured: i64
+
+# reason: Physical pin descriptor uses alignment and byte_len matching ScopedPhysicalPinV1.
+@allow(primitive_api)
+pub struct DomPhysicalPinSpec:
+    """Descriptor for acquiring a ScopedPhysicalPinV1 against the DOM backing."""
+    address_space: text
+    alignment: i64
+    byte_len: i64
+
+pub fn dom_storage_profile_name(profile: DomStorageProfile) -> text:
+    match profile:
+        case DomStorageProfile.Compact:
+            "compact"
+        case DomStorageProfile.Mutable:
+            "mutable"
+        case DomStorageProfile.Sparse:
+            "sparse"
+
+pub fn dom_node_kind_name(kind: DomNodeKind) -> text:
+    match kind:
+        case DomNodeKind.Document:
+            "document"
+        case DomNodeKind.Element:
+            "element"
+        case DomNodeKind.Text:
+            "text"
+
+pub fn dom_physical_pin_default_spec() -> DomPhysicalPinSpec:
+    DomPhysicalPinSpec(
+        address_space: "cpu_dom_arena",
+        alignment: 64,
+        byte_len: 4096
+    )
+
+# ----------------------------------------------------------------------------
+# Internal payload & retained snapshot records
+# ----------------------------------------------------------------------------
+
+struct _DomNodePayload:
+    kind: DomNodeKind
+    tag: text
+    text_data: text
+    parent_slot: i64
+    children_slots: [u32]
+    attr_keys: [text]
+    attr_vals: [text]
+
+struct _DomSnapshotNode:
+    slot_index: u32
+    slot_generation: u32
+    kind: DomNodeKind
+    tag: text
+    text_data: text
+    parent_slot: i64
+    children_slots: [u32]
+    attr_keys: [text]
+    attr_vals: [text]
+
+struct _DomRetainedSnapshot:
+    lease_id: u64
+    owner_incarnation: u64
+    representation_epoch: u32
+    profile: DomStorageProfile
+    root_slot: i64
+    slot_capacity: u32
+    nodes_by_slot: [_DomSnapshotNode?]
+
+fn _clone_u32_list(src: [u32]) -> [u32]:
+    var out: [u32] = []
+    var i = 0
+    while i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _clone_text_list(src: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _clone_payload(p: _DomNodePayload) -> _DomNodePayload:
+    _DomNodePayload(
+        kind: p.kind,
+        tag: p.tag,
+        text_data: p.text_data,
+        parent_slot: p.parent_slot,
+        children_slots: _clone_u32_list(p.children_slots),
+        attr_keys: _clone_text_list(p.attr_keys),
+        attr_vals: _clone_text_list(p.attr_vals)
+    )
+
+fn _empty_counters() -> DomStableHandleCounters:
+    DomStableHandleCounters(
+        allocations: 0,
+        reuses: 0,
+        reclamations: 0,
+        retired_slots: 0,
+        lookups: 0,
+        stale_rejections: 0,
+        profile_switches: 0,
+        pinned_rejections: 0,
+        copies: 0,
+        rehashes: 0,
+        child_vector_growths: 0,
+        snapshots_captured: 0
+    )
+
+# ----------------------------------------------------------------------------
+# DomStableHandleStore
+# ----------------------------------------------------------------------------
+
+# reason: Store tracks generation limits, slot capacities, and boolean probes alongside domain-typed StableHandleV1 APIs.
+@allow(primitive_api)
+pub class DomStableHandleStore:
+    """Mutable DOM subtree store with generation-qualified stable handles and
+    atomic switching across Compact, Mutable, and Sparse storage profiles."""
+    owner_id: u64
+    version_triplet: OwnerVersionTripletV1
+    profile: DomStorageProfile
+    max_generation: u32
+    root_slot: i64
+    live_node_count: i64
+
+    # Invariant logical slot directory
+    slot_generations: [u32]
+    slot_live: [bool]
+    slot_attached: [bool]
+    slot_retired: [bool]
+    slot_pending_reclaim: [bool]
+    free_list: [u32]
+
+    # Mutable profile backing (per-slot growable child vectors + inline attrs)
+    mut_nodes: [_DomNodePayload?]
+    mut_child_caps: [i64]
+
+    # Compact profile backing (packed contiguous SoA/CSR columns)
+    slot_to_compact: [i64]
+    compact_slots: [u32]
+    compact_kinds: [DomNodeKind]
+    compact_tags: [text]
+    compact_texts: [text]
+    compact_parents: [i64]
+    compact_child_starts: [i64]
+    compact_child_counts: [i64]
+    compact_flat_children: [u32]
+    compact_attr_starts: [i64]
+    compact_attr_counts: [i64]
+    compact_attr_keys: [text]
+    compact_attr_vals: [text]
+
+    # Sparse profile backing (open-addressed hash sidecar keyed by handle hash)
+    sparse_capacity: i64
+    sparse_count: i64
+    sparse_tombstones: i64
+    sparse_hashes: [u64]
+    sparse_bucket_slots: [i64]
+    sparse_bucket_records: [i64]
+    sparse_bucket_states: [i64]
+    sparse_records: [_DomNodePayload]
+    sparse_record_slots: [u32]
+
+    # Snapshot leases & scoped physical pins
+    active_leases: [SnapshotLeaseV1]
+    retained_snapshots: [_DomRetainedSnapshot]
+    next_lease_id: u64
+    active_pins: [ScopedPhysicalPinV1]
+    next_pin_id: u64
+
+    # Instrumentation counters
+    counters: DomStableHandleCounters
+
+    static fn create(initial_profile: DomStorageProfile) -> DomStableHandleStore:
+        """Create an empty DOM handle store with the given initial storage profile."""
+        DomStableHandleStore.create_with_max_gen(initial_profile, STABLE_U32_MAX)
+
+    static fn create_with_max_gen(
+        initial_profile: DomStorageProfile,
+        max_generation: u32
+    ) -> DomStableHandleStore:
+        """Create a store with an explicit slot-generation upper bound (>= 1)."""
+        var eff_max = max_generation
+        if _dom_u32_to_i64(eff_max) < 1:
+            eff_max = 1u32
+        DomStableHandleStore(
+            owner_id: _alloc_dom_store_owner_id(),
+            version_triplet: owner_version_triplet_v1(1u64, 1u32, 0u32),
+            profile: initial_profile,
+            max_generation: eff_max,
+            root_slot: -1,
+            live_node_count: 0,
+            slot_generations: [],
+            slot_live: [],
+            slot_attached: [],
+            slot_retired: [],
+            slot_pending_reclaim: [],
+            free_list: [],
+            mut_nodes: [],
+            mut_child_caps: [],
+            slot_to_compact: [],
+            compact_slots: [],
+            compact_kinds: [],
+            compact_tags: [],
+            compact_texts: [],
+            compact_parents: [],
+            compact_child_starts: [],
+            compact_child_counts: [],
+            compact_flat_children: [],
+            compact_attr_starts: [],
+            compact_attr_counts: [],
+            compact_attr_keys: [],
+            compact_attr_vals: [],
+            sparse_capacity: 8,
+            sparse_count: 0,
+            sparse_tombstones: 0,
+            sparse_hashes: [],
+            sparse_bucket_slots: [],
+            sparse_bucket_records: [],
+            sparse_bucket_states: [],
+            sparse_records: [],
+            sparse_record_slots: [],
+            active_leases: [],
+            retained_snapshots: [],
+            next_lease_id: 1u64,
+            active_pins: [],
+            next_pin_id: 1u64,
+            counters: _empty_counters()
+        )
+
+    # ------------------------------------------------------------------------
+    # Pure inspection helpers (zero mutation)
+    # ------------------------------------------------------------------------
+
+    fn current_profile() -> DomStorageProfile:
+        self.profile
+
+    fn current_version_triplet() -> OwnerVersionTripletV1:
+        self.version_triplet
+
+    fn current_counters() -> DomStableHandleCounters:
+        self.counters
+
+    fn live_count() -> i64:
+        self.live_node_count
+
+    fn slot_capacity() -> u32:
+        self.slot_generations.len() as u32
+
+    fn free_slot_count() -> i64:
+        self.free_list.len()
+
+    fn pending_reclaim_count() -> i64:
+        var count: i64 = 0
+        var i = 0
+        while i < self.slot_pending_reclaim.len():
+            if self.slot_pending_reclaim[i]:
+                count = count + 1
+            i = i + 1
+        count
+
+    fn active_lease_count() -> i64:
+        self.active_leases.len()
+
+    fn active_pin_count() -> i64:
+        self.active_pins.len()
+
+    fn has_active_pin() -> bool:
+        self.active_pins.len() > 0
+
+    fn handle_for_slot(slot_idx: u32) -> StableHandleV1?:
+        val idx = _dom_u32_to_i64(slot_idx)
+        if idx < 0 or idx >= self.slot_live.len():
+            return None
+        if not self.slot_live[idx]:
+            return None
+        Some(stable_handle_v1(
+            self.owner_id,
+            self.version_triplet.owner_incarnation,
+            slot_idx,
+            self.slot_generations[idx]
+        ))
+
+    fn root_handle() -> StableHandleV1?:
+        if self.root_slot < 0:
+            return None
+        self.handle_for_slot(self.root_slot as u32)
+
+    fn validate_handle(h: StableHandleV1) -> StableHandleStatusV1:
+        """Pure handle validator backed by stable_handle_validate_v1."""
+        val cap = self.slot_generations.len() as u32
+        val idx = _dom_u32_to_i64(h.slot_index)
+        var live = false
+        var stored_gen = 0u32
+        var retired = false
+        if (h.slot_index as i64) >= 0 and idx >= 0 and idx < self.slot_generations.len():
+            live = self.slot_live[idx]
+            stored_gen = self.slot_generations[idx]
+            retired = self.slot_retired[idx]
+        stable_handle_validate_v1(
+            h,
+            self.owner_id,
+            self.version_triplet.owner_incarnation,
+            cap,
+            live,
+            stored_gen,
+            retired
+        )
+
+    fn is_valid_handle(h: StableHandleV1) -> bool:
+        stable_handle_is_valid_v1(self.validate_handle(h))
+
+    fn is_attached(h: StableHandleV1) -> bool:
+        if not self.is_valid_handle(h):
+            return false
+        val idx = _dom_u32_to_i64(h.slot_index)
+        self.slot_attached[idx]
+
+    # ------------------------------------------------------------------------
+    # Internal Sparse open-addressed sidecar helpers
+    # ------------------------------------------------------------------------
+
+    me _init_sparse_table(cap: i64):
+        val safe_cap = _dom_next_pow2_at_least(cap)
+        self.sparse_capacity = safe_cap
+        self.sparse_count = 0
+        self.sparse_tombstones = 0
+        self.sparse_hashes = []
+        self.sparse_bucket_slots = []
+        self.sparse_bucket_records = []
+        self.sparse_bucket_states = []
+        var i = 0
+        while i < safe_cap:
+            self.sparse_hashes.push(0u64)
+            self.sparse_bucket_slots.push(-1)
+            self.sparse_bucket_records.push(-1)
+            self.sparse_bucket_states.push(0)
+            i = i + 1
+
+    fn _sparse_find_bucket(slot_idx: i64) -> i64:
+        if self.sparse_capacity <= 0 or self.sparse_bucket_states.len() != self.sparse_capacity:
+            return -1
+        if slot_idx < 0 or slot_idx >= self.slot_generations.len():
+            return -1
+        val h = stable_handle_v1(
+            self.owner_id,
+            self.version_triplet.owner_incarnation,
+            slot_idx as u32,
+            self.slot_generations[slot_idx]
+        )
+        val hh = stable_handle_hash_v1(h)
+        val mask = self.sparse_capacity - 1
+        var pos = (hh as i64) & mask
+        var probed = 0
+        while probed < self.sparse_capacity:
+            val st = self.sparse_bucket_states[pos]
+            if st == 0:
+                return -1
+            if st == 1 and self.sparse_bucket_slots[pos] == slot_idx and self.sparse_hashes[pos] == hh:
+                return pos
+            pos = (pos + 1) & mask
+            probed = probed + 1
+        -1
+
+    me _sparse_insert_bucket(hh: u64, slot_idx: i64, rec_idx: i64) -> bool:
+        if self.sparse_bucket_states.len() != self.sparse_capacity:
+            self._init_sparse_table(self.sparse_capacity)
+        val mask = self.sparse_capacity - 1
+        var pos = (hh as i64) & mask
+        var first_tombstone: i64 = -1
+        var probed = 0
+        while probed < self.sparse_capacity:
+            val st = self.sparse_bucket_states[pos]
+            if st == 0:
+                val target = if first_tombstone >= 0: first_tombstone else: pos
+                if first_tombstone >= 0:
+                    self.sparse_tombstones = self.sparse_tombstones - 1
+                self.sparse_hashes[target] = hh
+                self.sparse_bucket_slots[target] = slot_idx
+                self.sparse_bucket_records[target] = rec_idx
+                self.sparse_bucket_states[target] = 1
+                self.sparse_count = self.sparse_count + 1
+                return true
+            if st == 1 and self.sparse_bucket_slots[pos] == slot_idx:
+                self.sparse_hashes[pos] = hh
+                self.sparse_bucket_records[pos] = rec_idx
+                return true
+            if st == 2 and first_tombstone < 0:
+                first_tombstone = pos
+            pos = (pos + 1) & mask
+            probed = probed + 1
+        if first_tombstone >= 0:
+            self.sparse_tombstones = self.sparse_tombstones - 1
+            self.sparse_hashes[first_tombstone] = hh
+            self.sparse_bucket_slots[first_tombstone] = slot_idx
+            self.sparse_bucket_records[first_tombstone] = rec_idx
+            self.sparse_bucket_states[first_tombstone] = 1
+            self.sparse_count = self.sparse_count + 1
+            return true
+        false
+
+    me _sparse_rehash_internal(new_cap: i64):
+        val old_records = self.sparse_records
+        val old_rec_slots = self.sparse_record_slots
+        self._init_sparse_table(new_cap)
+        var ri = 0
+        while ri < old_records.len():
+            val s_idx = _dom_u32_to_i64(old_rec_slots[ri])
+            val h = stable_handle_v1(
+                self.owner_id,
+                self.version_triplet.owner_incarnation,
+                old_rec_slots[ri],
+                self.slot_generations[s_idx]
+            )
+            val hh = stable_handle_hash_v1(h)
+            val _ok = self._sparse_insert_bucket(hh, s_idx, ri)
+            self.counters.copies = self.counters.copies + 1
+            ri = ri + 1
+        self.counters.rehashes = self.counters.rehashes + 1
+        if version_triplet_can_advance_epoch_v1(self.version_triplet):
+            self.version_triplet = version_triplet_on_backing_switch_v1(self.version_triplet)
+
+    me _sparse_maybe_rehash():
+        if self.has_active_pin():
+            return
+        if self.sparse_capacity <= 0:
+            self._init_sparse_table(8)
+            return
+        if (self.sparse_count + self.sparse_tombstones) * 4 >= self.sparse_capacity * 3:
+            val next_cap = if self.sparse_count * 2 >= self.sparse_capacity: self.sparse_capacity * 2 else: self.sparse_capacity
+            self._sparse_rehash_internal(next_cap)
+
+    me _sparse_put_payload(slot_idx: i64, payload: _DomNodePayload) -> Result<bool, StableHandleStatusV1>:
+        if self.sparse_bucket_states.len() != self.sparse_capacity:
+            self._init_sparse_table(self.sparse_capacity)
+        val existing_b = self._sparse_find_bucket(slot_idx)
+        if existing_b >= 0:
+            val rec_idx = self.sparse_bucket_records[existing_b]
+            self.sparse_records[rec_idx] = payload
+            return Ok(true)
+        if (self.sparse_count + self.sparse_tombstones + 1) * 4 >= self.sparse_capacity * 3:
+            if not self.has_active_pin():
+                val next_cap = if (self.sparse_count + 1) * 2 >= self.sparse_capacity: self.sparse_capacity * 2 else: self.sparse_capacity
+                self._sparse_rehash_internal(next_cap)
+            elif self.sparse_count + self.sparse_tombstones >= self.sparse_capacity:
+                self.counters.pinned_rejections = self.counters.pinned_rejections + 1
+                return Err(StableHandleStatusV1.PinnedBlocked)
+        val rec_idx = self.sparse_records.len()
+        self.sparse_records.push(payload)
+        self.sparse_record_slots.push(slot_idx as u32)
+        val h = stable_handle_v1(
+            self.owner_id,
+            self.version_triplet.owner_incarnation,
+            slot_idx as u32,
+            self.slot_generations[slot_idx]
+        )
+        val hh = stable_handle_hash_v1(h)
+        val ok = self._sparse_insert_bucket(hh, slot_idx, rec_idx)
+        if not ok:
+            val _p1 = self.sparse_records.pop()
+            val _p2 = self.sparse_record_slots.pop()
+            self.counters.pinned_rejections = self.counters.pinned_rejections + 1
+            return Err(StableHandleStatusV1.PinnedBlocked)
+        Ok(true)
+
+    me _sparse_remove_slot(slot_idx: i64):
+        val b = self._sparse_find_bucket(slot_idx)
+        if b < 0:
+            return
+        val rec_idx = self.sparse_bucket_records[b]
+        self.sparse_bucket_states[b] = 2
+        self.sparse_bucket_slots[b] = -1
+        self.sparse_bucket_records[b] = -1
+        self.sparse_hashes[b] = 0u64
+        self.sparse_count = self.sparse_count - 1
+        self.sparse_tombstones = self.sparse_tombstones + 1
+        val last_rec = self.sparse_records.len() - 1
+        if rec_idx >= 0 and rec_idx <= last_rec:
+            if rec_idx < last_rec:
+                val moved_payload = self.sparse_records[last_rec]
+                val moved_slot_u32 = self.sparse_record_slots[last_rec]
+                self.sparse_records[rec_idx] = moved_payload
+                self.sparse_record_slots[rec_idx] = moved_slot_u32
+                val moved_b = self._sparse_find_bucket(_dom_u32_to_i64(moved_slot_u32))
+                if moved_b >= 0:
+                    self.sparse_bucket_records[moved_b] = rec_idx
+            val _pr = self.sparse_records.pop()
+            val _ps = self.sparse_record_slots.pop()
+
+    # ------------------------------------------------------------------------
+    # Internal Compact SoA/CSR backing helpers
+    # ------------------------------------------------------------------------
+
+    me _clear_compact_backing():
+        self.slot_to_compact = []
+        self.compact_slots = []
+        self.compact_kinds = []
+        self.compact_tags = []
+        self.compact_texts = []
+        self.compact_parents = []
+        self.compact_child_starts = []
+        self.compact_child_counts = []
+        self.compact_flat_children = []
+        self.compact_attr_starts = []
+        self.compact_attr_counts = []
+        self.compact_attr_keys = []
+        self.compact_attr_vals = []
+
+    me _clear_mutable_backing():
+        self.mut_nodes = []
+        self.mut_child_caps = []
+
+    me _clear_sparse_backing():
+        self.sparse_capacity = 8
+        self.sparse_count = 0
+        self.sparse_tombstones = 0
+        self.sparse_hashes = []
+        self.sparse_bucket_slots = []
+        self.sparse_bucket_records = []
+        self.sparse_bucket_states = []
+        self.sparse_records = []
+        self.sparse_record_slots = []
+
+    fn _read_compact_payload(slot_idx: i64) -> _DomNodePayload?:
+        if slot_idx < 0 or slot_idx >= self.slot_to_compact.len():
+            return None
+        val dense = self.slot_to_compact[slot_idx]
+        if dense < 0 or dense >= self.compact_slots.len():
+            return None
+        var kids: [u32] = []
+        val c_start = self.compact_child_starts[dense]
+        val c_cnt = self.compact_child_counts[dense]
+        var ci = 0
+        while ci < c_cnt:
+            kids.push(self.compact_flat_children[c_start + ci])
+            ci = ci + 1
+        var akeys: [text] = []
+        var avals: [text] = []
+        val a_start = self.compact_attr_starts[dense]
+        val a_cnt = self.compact_attr_counts[dense]
+        var ai = 0
+        while ai < a_cnt:
+            akeys.push(self.compact_attr_keys[a_start + ai])
+            avals.push(self.compact_attr_vals[a_start + ai])
+            ai = ai + 1
+        Some(_DomNodePayload(
+            kind: self.compact_kinds[dense],
+            tag: self.compact_tags[dense],
+            text_data: self.compact_texts[dense],
+            parent_slot: self.compact_parents[dense],
+            children_slots: kids,
+            attr_keys: akeys,
+            attr_vals: avals
+        ))
+
+    me _rebuild_compact_from_payloads(payloads: [_DomNodePayload?], count_copies: bool):
+        self._clear_compact_backing()
+        val cap = self.slot_generations.len()
+        var s = 0
+        while s < cap:
+            self.slot_to_compact.push(-1)
+            s = s + 1
+        var slot_i = 0
+        while slot_i < cap:
+            if slot_i < self.slot_live.len() and self.slot_live[slot_i] and slot_i < payloads.len():
+                if val Some(p) = payloads[slot_i]:
+                    val dense = self.compact_slots.len()
+                    self.slot_to_compact[slot_i] = dense
+                    self.compact_slots.push(slot_i as u32)
+                    self.compact_kinds.push(p.kind)
+                    self.compact_tags.push(p.tag)
+                    self.compact_texts.push(p.text_data)
+                    self.compact_parents.push(p.parent_slot)
+                    val c_start = self.compact_flat_children.len()
+                    val c_cnt = p.children_slots.len()
+                    self.compact_child_starts.push(c_start)
+                    self.compact_child_counts.push(c_cnt)
+                    var ci = 0
+                    while ci < c_cnt:
+                        self.compact_flat_children.push(p.children_slots[ci])
+                        ci = ci + 1
+                    val a_start = self.compact_attr_starts.len()
+                    val a_start_idx = self.compact_attr_keys.len()
+                    self.compact_attr_starts.push(a_start_idx)
+                    val a_cnt = p.attr_keys.len()
+                    self.compact_attr_counts.push(a_cnt)
+                    var ai = 0
+                    while ai < a_cnt:
+                        self.compact_attr_keys.push(p.attr_keys[ai])
+                        self.compact_attr_vals.push(p.attr_vals[ai])
+                        ai = ai + 1
+                    if count_copies:
+                        self.counters.copies = self.counters.copies + 1 + c_cnt + a_cnt
+            slot_i = slot_i + 1
+
+    fn _extract_all_payloads() -> [_DomNodePayload?]:
+        val cap = self.slot_generations.len()
+        var out: [_DomNodePayload?] = []
+        var s = 0
+        while s < cap:
+            if s < self.slot_live.len() and self.slot_live[s]:
+                out.push(self._read_payload_raw(s))
+            else:
+                out.push(None)
+            s = s + 1
+        out
+
+    # ------------------------------------------------------------------------
+    # Unified backing payload read/write
+    # ------------------------------------------------------------------------
+
+    fn _read_payload_raw(slot_idx: i64) -> _DomNodePayload?:
+        if slot_idx < 0 or slot_idx >= self.slot_live.len() or not self.slot_live[slot_idx]:
+            return None
+        match self.profile:
+            case DomStorageProfile.Mutable:
+                if slot_idx < self.mut_nodes.len():
+                    return self.mut_nodes[slot_idx]
+                None
+            case DomStorageProfile.Compact:
+                self._read_compact_payload(slot_idx)
+            case DomStorageProfile.Sparse:
+                val b = self._sparse_find_bucket(slot_idx)
+                if b < 0:
+                    return None
+                val rec_idx = self.sparse_bucket_records[b]
+                if rec_idx < 0 or rec_idx >= self.sparse_records.len():
+                    return None
+                Some(self.sparse_records[rec_idx])
+
+    me _write_payload_raw(slot_idx: i64, payload: _DomNodePayload) -> Result<bool, StableHandleStatusV1>:
+        match self.profile:
+            case DomStorageProfile.Mutable:
+                while self.mut_nodes.len() <= slot_idx:
+                    self.mut_nodes.push(None)
+                    self.mut_child_caps.push(2)
+                val old_cap = self.mut_child_caps[slot_idx]
+                val need_len = payload.children_slots.len()
+                if need_len > old_cap:
+                    var new_cap = if old_cap < 2: 2 else: old_cap
+                    while new_cap < need_len:
+                        new_cap = new_cap * 2
+                    self.mut_child_caps[slot_idx] = new_cap
+                    self.counters.child_vector_growths = self.counters.child_vector_growths + 1
+                    self.counters.copies = self.counters.copies + need_len
+                self.mut_nodes[slot_idx] = Some(payload)
+                Ok(true)
+            case DomStorageProfile.Compact:
+                var all_p = self._extract_all_payloads()
+                while all_p.len() <= slot_idx:
+                    all_p.push(None)
+                all_p[slot_idx] = Some(payload)
+                self._rebuild_compact_from_payloads(all_p, false)
+                Ok(true)
+            case DomStorageProfile.Sparse:
+                self._sparse_put_payload(slot_idx, payload)
+
+    me _clear_payload_raw(slot_idx: i64):
+        match self.profile:
+            case DomStorageProfile.Mutable:
+                if slot_idx >= 0 and slot_idx < self.mut_nodes.len():
+                    self.mut_nodes[slot_idx] = None
+                    self.mut_child_caps[slot_idx] = 2
+            case DomStorageProfile.Compact:
+                var all_p = self._extract_all_payloads()
+                if slot_idx >= 0 and slot_idx < all_p.len():
+                    all_p[slot_idx] = None
+                self._rebuild_compact_from_payloads(all_p, false)
+            case DomStorageProfile.Sparse:
+                self._sparse_remove_slot(slot_idx)
+
+    # ------------------------------------------------------------------------
+    # Slot allocation and deferred reclamation
+    # ------------------------------------------------------------------------
+
+    me _reclaim_single_slot(slot_idx: i64):
+        if slot_idx < 0 or slot_idx >= self.slot_generations.len():
+            return
+        self._clear_payload_raw(slot_idx)
+        self.slot_live[slot_idx] = false
+        self.slot_attached[slot_idx] = false
+        self.slot_pending_reclaim[slot_idx] = false
+        val cur_gen = self.slot_generations[slot_idx]
+        if _dom_u32_to_i64(cur_gen) >= _dom_u32_to_i64(self.max_generation) or _dom_u32_to_i64(cur_gen) >= 4294967295:
+            self.slot_retired[slot_idx] = true
+            self.counters.retired_slots = self.counters.retired_slots + 1
+            return
+        self.slot_generations[slot_idx] = _dom_u32_saturating_inc(cur_gen)
+        self.free_list.push(slot_idx as u32)
+        self.counters.reclamations = self.counters.reclamations + 1
+
+    me _reclaim_pending_slots():
+        if self.active_leases.len() > 0 or self.active_pins.len() > 0:
+            return
+        var s = 0
+        while s < self.slot_pending_reclaim.len():
+            if self.slot_pending_reclaim[s]:
+                self._reclaim_single_slot(s)
+            s = s + 1
+        match self.profile:
+            case DomStorageProfile.Sparse:
+                self._sparse_maybe_rehash()
+            case _:
+                val _noop = 0
+
+    me _alloc_slot_with_payload(payload: _DomNodePayload) -> Result<StableHandleV1, StableHandleStatusV1>:
+        var slot_idx: i64 = -1
+        var reused = false
+        if self.free_list.len() > 0:
+            val popped = self.free_list.pop()
+            slot_idx = _dom_u32_to_i64(popped)
+            reused = true
+        else:
+            slot_idx = self.slot_generations.len()
+            self.slot_generations.push(1u32)
+            self.slot_live.push(false)
+            self.slot_attached.push(false)
+            self.slot_retired.push(false)
+            self.slot_pending_reclaim.push(false)
+        self.slot_live[slot_idx] = true
+        self.slot_attached[slot_idx] = false
+        self.slot_pending_reclaim[slot_idx] = false
+        val write_res = self._write_payload_raw(slot_idx, payload)
+        match write_res:
+            case Err(st):
+                self.slot_live[slot_idx] = false
+                if reused:
+                    self.free_list.push(slot_idx as u32)
+                return Err(st)
+            case Ok(_):
+                val _ok = 0
+        self.live_node_count = self.live_node_count + 1
+        self.counters.allocations = self.counters.allocations + 1
+        if reused:
+            self.counters.reuses = self.counters.reuses + 1
+        Ok(stable_handle_v1(
+            self.owner_id,
+            self.version_triplet.owner_incarnation,
+            slot_idx as u32,
+            self.slot_generations[slot_idx]
+        ))
+
+    # ------------------------------------------------------------------------
+    # Public Allocation API
+    # ------------------------------------------------------------------------
+
+    me alloc_document() -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Allocate a #document node; sets it as root if no root exists."""
+        val payload = _DomNodePayload(
+            kind: DomNodeKind.Document,
+            tag: "#document",
+            text_data: "",
+            parent_slot: -1,
+            children_slots: [],
+            attr_keys: [],
+            attr_vals: []
+        )
+        val h = self._alloc_slot_with_payload(payload)?
+        val idx = _dom_u32_to_i64(h.slot_index)
+        if self.root_slot < 0:
+            self.root_slot = idx
+            self.slot_attached[idx] = true
+        Ok(h)
+
+    me alloc_element(tag: text) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Allocate an element node with the given tag name."""
+        val payload = _DomNodePayload(
+            kind: DomNodeKind.Element,
+            tag: tag,
+            text_data: "",
+            parent_slot: -1,
+            children_slots: [],
+            attr_keys: [],
+            attr_vals: []
+        )
+        val h = self._alloc_slot_with_payload(payload)?
+        val idx = _dom_u32_to_i64(h.slot_index)
+        if self.root_slot < 0:
+            self.root_slot = idx
+            self.slot_attached[idx] = true
+        Ok(h)
+
+    me alloc_text(text_data: text) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Allocate a #text node with the given text content."""
+        val payload = _DomNodePayload(
+            kind: DomNodeKind.Text,
+            tag: "#text",
+            text_data: text_data,
+            parent_slot: -1,
+            children_slots: [],
+            attr_keys: [],
+            attr_vals: []
+        )
+        self._alloc_slot_with_payload(payload)
+
+    me set_root(h: StableHandleV1) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Explicitly designate a live node as the store root."""
+        val st = self.validate_handle(h)
+        if not stable_handle_is_valid_v1(st):
+            self.counters.stale_rejections = self.counters.stale_rejections + 1
+            return Err(st)
+        val idx = _dom_u32_to_i64(h.slot_index)
+        self.root_slot = idx
+        self._mark_subtree_attached(idx, true)
+        Ok(h)
+
+    # ------------------------------------------------------------------------
+    # Public Lookup & Read API (updates lookups counter)
+    # ------------------------------------------------------------------------
+
+    fn _build_node_view(slot_idx: i64, p: _DomNodePayload) -> DomStableNodeView:
+        val h = stable_handle_v1(
+            self.owner_id,
+            self.version_triplet.owner_incarnation,
+            slot_idx as u32,
+            self.slot_generations[slot_idx]
+        )
+        var parent_opt: StableHandleV1? = None
+        if p.parent_slot >= 0:
+            parent_opt = self.handle_for_slot(p.parent_slot as u32)
+        var child_handles: [StableHandleV1] = []
+        var ci = 0
+        while ci < p.children_slots.len():
+            if val Some(ch) = self.handle_for_slot(p.children_slots[ci]):
+                child_handles.push(ch)
+            ci = ci + 1
+        DomStableNodeView(
+            handle: h,
+            kind: p.kind,
+            tag: p.tag,
+            text_data: p.text_data,
+            parent: parent_opt,
+            children: child_handles,
+            attr_keys: _clone_text_list(p.attr_keys),
+            attr_vals: _clone_text_list(p.attr_vals)
+        )
+
+    me _validate_for_lookup(h: StableHandleV1) -> Result<i64, StableHandleStatusV1>:
+        self.counters.lookups = self.counters.lookups + 1
+        val st = self.validate_handle(h)
+        if not stable_handle_is_valid_v1(st):
+            self.counters.stale_rejections = self.counters.stale_rejections + 1
+            return Err(st)
+        Ok(_dom_u32_to_i64(h.slot_index))
+
+    me get_node_view(h: StableHandleV1) -> Result<DomStableNodeView, StableHandleStatusV1>:
+        """Look up a live node by StableHandleV1, updating instrumentation counters."""
+        val idx = self._validate_for_lookup(h)?
+        match self._read_payload_raw(idx):
+            case Some(p):
+                Ok(self._build_node_view(idx, p))
+            case None:
+                Err(StableHandleStatusV1.SlotFree)
+
+    me get_tag(h: StableHandleV1) -> Result<text, StableHandleStatusV1>:
+        val idx = self._validate_for_lookup(h)?
+        match self._read_payload_raw(idx):
+            case Some(p): Ok(p.tag)
+            case None: Err(StableHandleStatusV1.SlotFree)
+
+    me get_text(h: StableHandleV1) -> Result<text, StableHandleStatusV1>:
+        val idx = self._validate_for_lookup(h)?
+        match self._read_payload_raw(idx):
+            case Some(p): Ok(p.text_data)
+            case None: Err(StableHandleStatusV1.SlotFree)
+
+    me get_attr(h: StableHandleV1, name: text) -> Result<text, StableHandleStatusV1>:
+        val idx = self._validate_for_lookup(h)?
+        match self._read_payload_raw(idx):
+            case Some(p):
+                var i = 0
+                while i < p.attr_keys.len():
+                    if p.attr_keys[i] == name:
+                        return Ok(p.attr_vals[i])
+                    i = i + 1
+                Ok("")
+            case None:
+                Err(StableHandleStatusV1.SlotFree)
+
+    me has_attr(h: StableHandleV1, name: text) -> bool:
+        val idx_res = self._validate_for_lookup(h)
+        match idx_res:
+            case Err(_): return false
+            case Ok(idx):
+                match self._read_payload_raw(idx):
+                    case Some(p):
+                        var i = 0
+                        while i < p.attr_keys.len():
+                            if p.attr_keys[i] == name:
+                                return true
+                            i = i + 1
+                        false
+                    case None: false
+
+    me get_children(h: StableHandleV1) -> Result<[StableHandleV1], StableHandleStatusV1>:
+        val idx = self._validate_for_lookup(h)?
+        match self._read_payload_raw(idx):
+            case Some(p):
+                var out: [StableHandleV1] = []
+                var ci = 0
+                while ci < p.children_slots.len():
+                    if val Some(ch) = self.handle_for_slot(p.children_slots[ci]):
+                        out.push(ch)
+                    ci = ci + 1
+                Ok(out)
+            case None:
+                Err(StableHandleStatusV1.SlotFree)
+
+    me get_parent(h: StableHandleV1) -> Result<StableHandleV1?, StableHandleStatusV1>:
+        val idx = self._validate_for_lookup(h)?
+        match self._read_payload_raw(idx):
+            case Some(p):
+                if p.parent_slot < 0:
+                    return Ok(None)
+                Ok(self.handle_for_slot(p.parent_slot as u32))
+            case None:
+                Err(StableHandleStatusV1.SlotFree)
+
+    # Pure read-only peek helpers (zero counter mutation)
+    fn peek_node_view(h: StableHandleV1) -> DomStableNodeView?:
+        if not self.is_valid_handle(h):
+            return None
+        val idx = _dom_u32_to_i64(h.slot_index)
+        match self._read_payload_raw(idx):
+            case Some(p): Some(self._build_node_view(idx, p))
+            case None: None
+
+    # ------------------------------------------------------------------------
+    # Attribute & Text Mutation API
+    # ------------------------------------------------------------------------
+
+    me set_attr(h: StableHandleV1, name: text, value: text) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Set or overwrite an attribute on a live node."""
+        val idx = self._validate_for_lookup(h)?
+        var p = match self._read_payload_raw(idx):
+            case Some(v): _clone_payload(v)
+            case None: return Err(StableHandleStatusV1.SlotFree)
+        var replaced = false
+        var i = 0
+        while i < p.attr_keys.len():
+            if p.attr_keys[i] == name:
+                p.attr_vals[i] = value
+                replaced = true
+                break
+            i = i + 1
+        if not replaced:
+            p.attr_keys.push(name)
+            p.attr_vals.push(value)
+        val _w = self._write_payload_raw(idx, p)?
+        Ok(h)
+
+    me remove_attr(h: StableHandleV1, name: text) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Remove an attribute from a live node if present."""
+        val idx = self._validate_for_lookup(h)?
+        var p = match self._read_payload_raw(idx):
+            case Some(v): _clone_payload(v)
+            case None: return Err(StableHandleStatusV1.SlotFree)
+        var new_keys: [text] = []
+        var new_vals: [text] = []
+        var i = 0
+        while i < p.attr_keys.len():
+            if p.attr_keys[i] != name:
+                new_keys.push(p.attr_keys[i])
+                new_vals.push(p.attr_vals[i])
+            i = i + 1
+        p.attr_keys = new_keys
+        p.attr_vals = new_vals
+        val _w = self._write_payload_raw(idx, p)?
+        Ok(h)
+
+    me set_text(h: StableHandleV1, text_data: text) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Update text content on a live node."""
+        val idx = self._validate_for_lookup(h)?
+        var p = match self._read_payload_raw(idx):
+            case Some(v): _clone_payload(v)
+            case None: return Err(StableHandleStatusV1.SlotFree)
+        p.text_data = text_data
+        val _w = self._write_payload_raw(idx, p)?
+        Ok(h)
+
+    # ------------------------------------------------------------------------
+    # Tree Topology Mutation: Append, InsertBefore, Detach, Reinsert, Free
+    # ------------------------------------------------------------------------
+
+    fn _is_ancestor_or_self(candidate_ancestor_slot: i64, node_slot: i64) -> bool:
+        var cur = node_slot
+        var guard = self.slot_generations.len() + 2
+        while cur >= 0 and guard > 0:
+            if cur == candidate_ancestor_slot:
+                return true
+            match self._read_payload_raw(cur):
+                case Some(p):
+                    cur = p.parent_slot
+                case None:
+                    return false
+            guard = guard - 1
+        false
+
+    me _mark_subtree_attached(root_s: i64, attached: bool):
+        var stack: [i64] = [root_s]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            if cur < 0 or cur >= self.slot_attached.len():
+                continue
+            if not self.slot_live[cur]:
+                continue
+            self.slot_attached[cur] = attached
+            if val Some(p) = self._read_payload_raw(cur):
+                var ci = p.children_slots.len() - 1
+                while ci >= 0:
+                    stack.push(_dom_u32_to_i64(p.children_slots[ci]))
+                    ci = ci - 1
+
+    me _unlink_from_parent(child_idx: i64) -> i64:
+        var cp = match self._read_payload_raw(child_idx):
+            case Some(v): _clone_payload(v)
+            case None: return -1
+        val old_parent = cp.parent_slot
+        if old_parent < 0:
+            return -1
+        if val Some(pp_raw) = self._read_payload_raw(old_parent):
+            var pp = _clone_payload(pp_raw)
+            var kept: [u32] = []
+            var ci = 0
+            while ci < pp.children_slots.len():
+                if _dom_u32_to_i64(pp.children_slots[ci]) != child_idx:
+                    kept.push(pp.children_slots[ci])
+                ci = ci + 1
+            pp.children_slots = kept
+            val _wp = self._write_payload_raw(old_parent, pp)
+        cp.parent_slot = -1
+        val _wc = self._write_payload_raw(child_idx, cp)
+        old_parent
+
+    me detach(h: StableHandleV1) -> Result<StableHandleV1?, StableHandleStatusV1>:
+        """Detach a node (and its intact subtree) from its parent while keeping
+        all handles in the detached subtree valid and live."""
+        val idx = self._validate_for_lookup(h)?
+        val old_parent = self._unlink_from_parent(idx)
+        self._mark_subtree_attached(idx, false)
+        if self.root_slot == idx:
+            self.root_slot = -1
+        if old_parent < 0:
+            return Ok(None)
+        Ok(self.handle_for_slot(old_parent as u32))
+
+    me reinsert(
+        parent_h: StableHandleV1,
+        child_h: StableHandleV1,
+        before_h: StableHandleV1?
+    ) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Attach or move child_h (with its subtree) under parent_h, optionally
+        before before_h. Preserves all StableHandleV1 identities."""
+        val p_idx = self._validate_for_lookup(parent_h)?
+        val c_idx = self._validate_for_lookup(child_h)?
+        if self._is_ancestor_or_self(c_idx, p_idx):
+            return Err(StableHandleStatusV1.PinnedBlocked)
+        var ref_idx: i64 = -1
+        if val Some(bh) = before_h:
+            ref_idx = self._validate_for_lookup(bh)?
+            if ref_idx == c_idx:
+                return Err(StableHandleStatusV1.OutOfRange)
+            val rp = match self._read_payload_raw(ref_idx):
+                case Some(v): v
+                case None: return Err(StableHandleStatusV1.SlotFree)
+            if rp.parent_slot != p_idx:
+                return Err(StableHandleStatusV1.OutOfRange)
+
+        # Detach from previous parent if currently attached elsewhere
+        val _old_p = self._unlink_from_parent(c_idx)
+        if self.root_slot == c_idx:
+            self.root_slot = -1
+
+        var pp = match self._read_payload_raw(p_idx):
+            case Some(v): _clone_payload(v)
+            case None: return Err(StableHandleStatusV1.SlotFree)
+        var cp = match self._read_payload_raw(c_idx):
+            case Some(v): _clone_payload(v)
+            case None: return Err(StableHandleStatusV1.SlotFree)
+
+        if ref_idx < 0:
+            pp.children_slots.push(c_idx as u32)
+        else:
+            var new_kids: [u32] = []
+            var inserted = false
+            var ci = 0
+            while ci < pp.children_slots.len():
+                val k_slot = pp.children_slots[ci]
+                if _dom_u32_to_i64(k_slot) == ref_idx:
+                    new_kids.push(c_idx as u32)
+                    inserted = true
+                new_kids.push(k_slot)
+                ci = ci + 1
+            if not inserted:
+                new_kids.push(c_idx as u32)
+            pp.children_slots = new_kids
+
+        cp.parent_slot = p_idx
+        val _wp = self._write_payload_raw(p_idx, pp)?
+        val _wc = self._write_payload_raw(c_idx, cp)?
+        val parent_att = (p_idx == self.root_slot) or self.slot_attached[p_idx]
+        self._mark_subtree_attached(c_idx, parent_att)
+        Ok(child_h)
+
+    me append_child(parent_h: StableHandleV1, child_h: StableHandleV1) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Append child_h as the last child of parent_h."""
+        self.reinsert(parent_h, child_h, None)
+
+    me insert_before(
+        parent_h: StableHandleV1,
+        child_h: StableHandleV1,
+        ref_h: StableHandleV1
+    ) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Insert child_h immediately before ref_h under parent_h."""
+        self.reinsert(parent_h, child_h, Some(ref_h))
+
+    me _dispose_slot(slot_idx: i64):
+        if slot_idx < 0 or slot_idx >= self.slot_live.len() or not self.slot_live[slot_idx]:
+            return
+        self.slot_live[slot_idx] = false
+        self.slot_attached[slot_idx] = false
+        self.live_node_count = self.live_node_count - 1
+        if self.root_slot == slot_idx:
+            self.root_slot = -1
+        if self.active_leases.len() > 0 or self.active_pins.len() > 0:
+            self.slot_pending_reclaim[slot_idx] = true
+        else:
+            self._reclaim_single_slot(slot_idx)
+
+    me free_node(h: StableHandleV1) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Detach h from its parent and any children (leaving children live),
+        and free h (reclaiming slot immediately only if zero leases/pins exist)."""
+        val idx = self._validate_for_lookup(h)?
+        val _old_p = self._unlink_from_parent(idx)
+        if val Some(p) = self._read_payload_raw(idx):
+            var ci = 0
+            while ci < p.children_slots.len():
+                val child_idx = _dom_u32_to_i64(p.children_slots[ci])
+                if val Some(cp_raw) = self._read_payload_raw(child_idx):
+                    var cp = _clone_payload(cp_raw)
+                    cp.parent_slot = -1
+                    val _wc = self._write_payload_raw(child_idx, cp)
+                self._mark_subtree_attached(child_idx, false)
+                ci = ci + 1
+        self._dispose_slot(idx)
+        Ok(h)
+
+    me free_subtree(h: StableHandleV1) -> Result<[StableHandleV1], StableHandleStatusV1>:
+        """Detach h from its parent and free h along with all descendants."""
+        val root_idx = self._validate_for_lookup(h)?
+        val _old_p = self._unlink_from_parent(root_idx)
+        var order: [i64] = []
+        var stack: [i64] = [root_idx]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            if cur < 0 or cur >= self.slot_live.len() or not self.slot_live[cur]:
+                continue
+            order.push(cur)
+            if val Some(p) = self._read_payload_raw(cur):
+                var ci = p.children_slots.len() - 1
+                while ci >= 0:
+                    stack.push(_dom_u32_to_i64(p.children_slots[ci]))
+                    ci = ci - 1
+        var freed: [StableHandleV1] = []
+        var oi = order.len() - 1
+        while oi >= 0:
+            val s_idx = order[oi]
+            if val Some(fh) = self.handle_for_slot(s_idx as u32):
+                freed.push(fh)
+            self._dispose_slot(s_idx)
+            oi = oi - 1
+        Ok(freed)
+
+    # ------------------------------------------------------------------------
+    # Atomic Profile Switching, Sparse Rehash, and Owner Reset
+    # ------------------------------------------------------------------------
+
+    fn _check_relocation_pins() -> StableHandleStatusV1:
+        var i = 0
+        while i < self.active_pins.len():
+            val st = physical_pin_check_relocation_v1(self.active_pins[i], self.owner_id)
+            if not stable_handle_is_valid_v1(st):
+                return st
+            i = i + 1
+        StableHandleStatusV1.Valid
+
+    me switch_profile(target: DomStorageProfile) -> Result<OwnerVersionTripletV1, StableHandleStatusV1>:
+        """Atomically switch physical storage profile (Compact / Mutable / Sparse)
+        while preserving all live StableHandleV1 identities and hashes.
+        Blocked with PinnedBlocked if any ScopedPhysicalPinV1 is active."""
+        val pin_st = self._check_relocation_pins()
+        if not stable_handle_is_valid_v1(pin_st):
+            self.counters.pinned_rejections = self.counters.pinned_rejections + 1
+            return Err(pin_st)
+        if self.profile == target:
+            return Ok(self.version_triplet)
+        if not version_triplet_can_advance_epoch_v1(self.version_triplet):
+            return Err(StableHandleStatusV1.GenerationExhausted)
+
+        val payloads = self._extract_all_payloads()
+
+        match target:
+            case DomStorageProfile.Mutable:
+                self._clear_mutable_backing()
+                var s = 0
+                while s < payloads.len():
+                    if val Some(p) = payloads[s]:
+                        while self.mut_nodes.len() <= s:
+                            self.mut_nodes.push(None)
+                            self.mut_child_caps.push(2)
+                        val c_len = p.children_slots.len()
+                        var cap = 2
+                        while cap < c_len:
+                            cap = cap * 2
+                        self.mut_child_caps[s] = cap
+                        self.mut_nodes[s] = Some(_clone_payload(p))
+                        self.counters.copies = self.counters.copies + 1 + c_len + p.attr_keys.len()
+                    s = s + 1
+                self._clear_compact_backing()
+                self._clear_sparse_backing()
+
+            case DomStorageProfile.Compact:
+                self._rebuild_compact_from_payloads(payloads, true)
+                self._clear_mutable_backing()
+                self._clear_sparse_backing()
+
+            case DomStorageProfile.Sparse:
+                self._clear_sparse_backing()
+                val need = if self.live_node_count < 4: 8 else: self.live_node_count * 2
+                self._init_sparse_table(need)
+                var s = 0
+                while s < payloads.len():
+                    if val Some(p) = payloads[s]:
+                        val cloned = _clone_payload(p)
+                        val rec_idx = self.sparse_records.len()
+                        self.sparse_records.push(cloned)
+                        self.sparse_record_slots.push(s as u32)
+                        val h = stable_handle_v1(
+                            self.owner_id,
+                            self.version_triplet.owner_incarnation,
+                            s as u32,
+                            self.slot_generations[s]
+                        )
+                        val hh = stable_handle_hash_v1(h)
+                        val _ins = self._sparse_insert_bucket(hh, s, rec_idx)
+                        self.counters.copies = self.counters.copies + 1 + cloned.children_slots.len() + cloned.attr_keys.len()
+                    s = s + 1
+                self._clear_mutable_backing()
+                self._clear_compact_backing()
+
+        self.profile = target
+        self.version_triplet = version_triplet_on_backing_switch_v1(self.version_triplet)
+        self.counters.profile_switches = self.counters.profile_switches + 1
+        Ok(self.version_triplet)
+
+    me rehash_sparse_sidecar() -> Result<OwnerVersionTripletV1, StableHandleStatusV1>:
+        """Force a physical rehash of the Sparse sidecar directory (bumps
+        representation_epoch without altering any StableHandleV1). Blocked if pinned."""
+        val pin_st = self._check_relocation_pins()
+        if not stable_handle_is_valid_v1(pin_st):
+            self.counters.pinned_rejections = self.counters.pinned_rejections + 1
+            return Err(pin_st)
+        match self.profile:
+            case DomStorageProfile.Sparse:
+                if not version_triplet_can_advance_epoch_v1(self.version_triplet):
+                    return Err(StableHandleStatusV1.GenerationExhausted)
+                val target_cap = if self.sparse_capacity < 8: 8 else: self.sparse_capacity * 2
+                self._sparse_rehash_internal(target_cap)
+                Ok(self.version_triplet)
+            case _:
+                Ok(self.version_triplet)
+
+    me reset() -> Result<OwnerVersionTripletV1, StableHandleStatusV1>:
+        """Reset the entire store, incrementing owner_incarnation so all prior
+        handles and snapshot leases fail with RetiredOwner. Blocked if pinned."""
+        val pin_st = self._check_relocation_pins()
+        if not stable_handle_is_valid_v1(pin_st):
+            self.counters.pinned_rejections = self.counters.pinned_rejections + 1
+            return Err(pin_st)
+        if not version_triplet_can_advance_incarnation_v1(self.version_triplet):
+            return Err(StableHandleStatusV1.GenerationExhausted)
+        self.version_triplet = version_triplet_on_owner_reset_v1(self.version_triplet)
+        self.root_slot = -1
+        self.live_node_count = 0
+        self.slot_generations = []
+        self.slot_live = []
+        self.slot_attached = []
+        self.slot_retired = []
+        self.slot_pending_reclaim = []
+        self.free_list = []
+        self._clear_mutable_backing()
+        self._clear_compact_backing()
+        self._clear_sparse_backing()
+        self.active_leases = []
+        self.retained_snapshots = []
+        Ok(self.version_triplet)
+
+    # ------------------------------------------------------------------------
+    # Physical Pins & Snapshot Leases
+    # ------------------------------------------------------------------------
+
+    me acquire_physical_pin(spec: DomPhysicalPinSpec) -> Result<ScopedPhysicalPinV1, StableHandleStatusV1>:
+        """Acquire a ScopedPhysicalPinV1 blocking relocation and profile switches."""
+        val pid = self.next_pin_id
+        self.next_pin_id = self.next_pin_id + 1u64
+        val pin = scoped_physical_pin_v1(
+            self.owner_id,
+            self.version_triplet.representation_epoch,
+            spec.address_space,
+            spec.alignment,
+            spec.byte_len,
+            pid,
+            true
+        )
+        self.active_pins.push(pin)
+        Ok(pin)
+
+    me release_physical_pin(pin: ScopedPhysicalPinV1) -> Result<ScopedPhysicalPinV1, StableHandleStatusV1>:
+        """Release an active ScopedPhysicalPinV1 and reclaim pending slots if
+        zero active leases and pins remain."""
+        if pin.owner_id != self.owner_id:
+            return Err(StableHandleStatusV1.WrongOwner)
+        if not pin.active:
+            return Err(StableHandleStatusV1.ExpiredLease)
+        var kept: [ScopedPhysicalPinV1] = []
+        var found = false
+        var i = 0
+        while i < self.active_pins.len():
+            val cur = self.active_pins[i]
+            if cur.pin_id == pin.pin_id and not found:
+                found = true
+            else:
+                kept.push(cur)
+            i = i + 1
+        if not found:
+            return Err(StableHandleStatusV1.ExpiredLease)
+        self.active_pins = kept
+        self._reclaim_pending_slots()
+        Ok(physical_pin_release_v1(pin))
+
+    me acquire_snapshot_lease() -> Result<SnapshotLeaseV1, StableHandleStatusV1>:
+        """Acquire a SnapshotLeaseV1 preserving an isolated view of the DOM at
+        the current (owner_incarnation, representation_epoch)."""
+        val lid = self.next_lease_id
+        self.next_lease_id = self.next_lease_id + 1u64
+        val lease = snapshot_lease_v1(
+            self.owner_id,
+            self.version_triplet.owner_incarnation,
+            self.version_triplet.representation_epoch,
+            lid,
+            true
+        )
+        val cap = self.slot_generations.len()
+        var snap_nodes: [_DomSnapshotNode?] = []
+        var s = 0
+        while s < cap:
+            if self.slot_live[s]:
+                if val Some(p) = self._read_payload_raw(s):
+                    snap_nodes.push(Some(_DomSnapshotNode(
+                        slot_index: s as u32,
+                        slot_generation: self.slot_generations[s],
+                        kind: p.kind,
+                        tag: p.tag,
+                        text_data: p.text_data,
+                        parent_slot: p.parent_slot,
+                        children_slots: _clone_u32_list(p.children_slots),
+                        attr_keys: _clone_text_list(p.attr_keys),
+                        attr_vals: _clone_text_list(p.attr_vals)
+                    )))
+                    self.counters.copies = self.counters.copies + 1 + p.children_slots.len() + p.attr_keys.len()
+                else:
+                    snap_nodes.push(None)
+            else:
+                snap_nodes.push(None)
+            s = s + 1
+        self.active_leases.push(lease)
+        self.retained_snapshots.push(_DomRetainedSnapshot(
+            lease_id: lid,
+            owner_incarnation: self.version_triplet.owner_incarnation,
+            representation_epoch: self.version_triplet.representation_epoch,
+            profile: self.profile,
+            root_slot: self.root_slot,
+            slot_capacity: cap as u32,
+            nodes_by_slot: snap_nodes
+        ))
+        self.counters.snapshots_captured = self.counters.snapshots_captured + 1
+        Ok(lease)
+
+    me release_snapshot_lease(lease: SnapshotLeaseV1) -> Result<SnapshotLeaseV1, StableHandleStatusV1>:
+        """Release an active SnapshotLeaseV1 and reclaim any pending slots once
+        zero active leases and zero active pins remain."""
+        if lease.owner_id != self.owner_id:
+            return Err(StableHandleStatusV1.WrongOwner)
+        if lease.owner_incarnation != self.version_triplet.owner_incarnation:
+            return Err(StableHandleStatusV1.RetiredOwner)
+        if not lease.active:
+            return Err(StableHandleStatusV1.ExpiredLease)
+        var kept_leases: [SnapshotLeaseV1] = []
+        var found = false
+        var i = 0
+        while i < self.active_leases.len():
+            val cur = self.active_leases[i]
+            if cur.lease_id == lease.lease_id and not found:
+                found = true
+            else:
+                kept_leases.push(cur)
+            i = i + 1
+        if not found:
+            return Err(StableHandleStatusV1.ExpiredLease)
+        self.active_leases = kept_leases
+
+        var kept_snaps: [_DomRetainedSnapshot] = []
+        var si = 0
+        while si < self.retained_snapshots.len():
+            if self.retained_snapshots[si].lease_id != lease.lease_id:
+                kept_snaps.push(self.retained_snapshots[si])
+            si = si + 1
+        self.retained_snapshots = kept_snaps
+        self._reclaim_pending_slots()
+        Ok(snapshot_lease_release_v1(lease))
+
+    fn snapshot_validate(lease: SnapshotLeaseV1) -> StableHandleStatusV1:
+        snapshot_lease_validate_v1(
+            lease,
+            self.owner_id,
+            self.version_triplet.owner_incarnation,
+            self.version_triplet.representation_epoch
+        )
+
+    fn _find_active_retained_snapshot(lease: SnapshotLeaseV1) -> Result<_DomRetainedSnapshot, StableHandleStatusV1>:
+        if lease.owner_id != self.owner_id:
+            return Err(StableHandleStatusV1.WrongOwner)
+        if lease.owner_incarnation != self.version_triplet.owner_incarnation:
+            return Err(StableHandleStatusV1.RetiredOwner)
+        if not lease.active:
+            return Err(StableHandleStatusV1.ExpiredLease)
+        var lease_live = false
+        var i = 0
+        while i < self.active_leases.len():
+            if self.active_leases[i].lease_id == lease.lease_id:
+                lease_live = true
+                break
+            i = i + 1
+        if not lease_live:
+            return Err(StableHandleStatusV1.ExpiredLease)
+        var si = 0
+        while si < self.retained_snapshots.len():
+            if self.retained_snapshots[si].lease_id == lease.lease_id:
+                return Ok(self.retained_snapshots[si])
+            si = si + 1
+        Err(StableHandleStatusV1.ExpiredLease)
+
+    me snapshot_get_node_view(
+        lease: SnapshotLeaseV1,
+        h: StableHandleV1
+    ) -> Result<DomStableNodeView, StableHandleStatusV1>:
+        """Read a node view from an isolated snapshot lease generation view."""
+        self.counters.lookups = self.counters.lookups + 1
+        val snap = self._find_active_retained_snapshot(lease)?
+        val allow_st = snapshot_lease_allows_handle_v1(lease, h)
+        if not stable_handle_is_valid_v1(allow_st):
+            self.counters.stale_rejections = self.counters.stale_rejections + 1
+            return Err(allow_st)
+        val idx = _dom_u32_to_i64(h.slot_index)
+        val cap_i64 = _dom_u32_to_i64(snap.slot_capacity)
+        if (h.slot_index as i64) < 0 or idx >= cap_i64 or idx >= snap.nodes_by_slot.len():
+            self.counters.stale_rejections = self.counters.stale_rejections + 1
+            return Err(StableHandleStatusV1.OutOfRange)
+        val snode = match snap.nodes_by_slot[idx]:
+            case Some(v): v
+            case None:
+                self.counters.stale_rejections = self.counters.stale_rejections + 1
+                return Err(StableHandleStatusV1.SlotFree)
+        if snode.slot_generation != h.slot_generation:
+            self.counters.stale_rejections = self.counters.stale_rejections + 1
+            return Err(StableHandleStatusV1.StaleGeneration)
+        var parent_opt: StableHandleV1? = None
+        if snode.parent_slot >= 0 and snode.parent_slot < snap.nodes_by_slot.len():
+            if val Some(pnode) = snap.nodes_by_slot[snode.parent_slot]:
+                parent_opt = Some(stable_handle_v1(
+                    self.owner_id,
+                    snap.owner_incarnation,
+                    pnode.slot_index,
+                    pnode.slot_generation
+                ))
+        var child_handles: [StableHandleV1] = []
+        var ci = 0
+        while ci < snode.children_slots.len():
+            val c_idx = _dom_u32_to_i64(snode.children_slots[ci])
+            if c_idx >= 0 and c_idx < snap.nodes_by_slot.len():
+                if val Some(cnode) = snap.nodes_by_slot[c_idx]:
+                    child_handles.push(stable_handle_v1(
+                        self.owner_id,
+                        snap.owner_incarnation,
+                        cnode.slot_index,
+                        cnode.slot_generation
+                    ))
+            ci = ci + 1
+        Ok(DomStableNodeView(
+            handle: h,
+            kind: snode.kind,
+            tag: snode.tag,
+            text_data: snode.text_data,
+            parent: parent_opt,
+            children: child_handles,
+            attr_keys: _clone_text_list(snode.attr_keys),
+            attr_vals: _clone_text_list(snode.attr_vals)
+        ))
+
+    me snapshot_get_attr(
+        lease: SnapshotLeaseV1,
+        h: StableHandleV1,
+        name: text
+    ) -> Result<text, StableHandleStatusV1>:
+        val view = self.snapshot_get_node_view(lease, h)?
+        var i = 0
+        while i < view.attr_keys.len():
+            if view.attr_keys[i] == name:
+                return Ok(view.attr_vals[i])
+            i = i + 1
+        Ok("")
+
+    me snapshot_preorder_handles(lease: SnapshotLeaseV1) -> Result<[StableHandleV1], StableHandleStatusV1>:
+        val snap = self._find_active_retained_snapshot(lease)?
+        if snap.root_slot < 0:
+            return Ok([])
+        var out: [StableHandleV1] = []
+        var stack: [i64] = [snap.root_slot]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            if cur < 0 or cur >= snap.nodes_by_slot.len():
+                continue
+            if val Some(snode) = snap.nodes_by_slot[cur]:
+                out.push(stable_handle_v1(
+                    self.owner_id,
+                    snap.owner_incarnation,
+                    snode.slot_index,
+                    snode.slot_generation
+                ))
+                var ci = snode.children_slots.len() - 1
+                while ci >= 0:
+                    stack.push(_dom_u32_to_i64(snode.children_slots[ci]))
+                    ci = ci - 1
+        Ok(out)
+
+    # ------------------------------------------------------------------------
+    # Tree Queries, Preorder Traversal, and BeDomNode Bridge
+    # ------------------------------------------------------------------------
+
+    me preorder_handles() -> [StableHandleV1]:
+        """Return live attached handles from root in document preorder."""
+        if self.root_slot < 0:
+            return []
+        var out: [StableHandleV1] = []
+        var stack: [i64] = [self.root_slot]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            if cur < 0 or cur >= self.slot_live.len() or not self.slot_live[cur]:
+                continue
+            self.counters.lookups = self.counters.lookups + 1
+            if val Some(h) = self.handle_for_slot(cur as u32):
+                out.push(h)
+            if val Some(p) = self._read_payload_raw(cur):
+                var ci = p.children_slots.len() - 1
+                while ci >= 0:
+                    stack.push(_dom_u32_to_i64(p.children_slots[ci]))
+                    ci = ci - 1
+        out
+
+    me subtree_preorder_handles(h: StableHandleV1) -> Result<[StableHandleV1], StableHandleStatusV1>:
+        val root_idx = self._validate_for_lookup(h)?
+        var out: [StableHandleV1] = []
+        var stack: [i64] = [root_idx]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            if cur < 0 or cur >= self.slot_live.len() or not self.slot_live[cur]:
+                continue
+            if cur != root_idx:
+                self.counters.lookups = self.counters.lookups + 1
+            if val Some(ch) = self.handle_for_slot(cur as u32):
+                out.push(ch)
+            if val Some(p) = self._read_payload_raw(cur):
+                var ci = p.children_slots.len() - 1
+                while ci >= 0:
+                    stack.push(_dom_u32_to_i64(p.children_slots[ci]))
+                    ci = ci - 1
+        Ok(out)
+
+    me find_by_id(id_value: text) -> StableHandleV1?:
+        """Find the first element in document preorder with id == id_value."""
+        if id_value == "" or self.root_slot < 0:
+            return None
+        var stack: [i64] = [self.root_slot]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            if cur < 0 or cur >= self.slot_live.len() or not self.slot_live[cur]:
+                continue
+            self.counters.lookups = self.counters.lookups + 1
+            if val Some(p) = self._read_payload_raw(cur):
+                var ai = 0
+                while ai < p.attr_keys.len():
+                    if p.attr_keys[ai] == "id" and p.attr_vals[ai] == id_value:
+                        return self.handle_for_slot(cur as u32)
+                    ai = ai + 1
+                var ci = p.children_slots.len() - 1
+                while ci >= 0:
+                    stack.push(_dom_u32_to_i64(p.children_slots[ci]))
+                    ci = ci - 1
+        None
+
+    me to_be_dom_node(h: StableHandleV1) -> Result<BeDomNode, StableHandleStatusV1>:
+        """Project a live subtree into a BeDomNode tree for DOM/selector interop."""
+        val root_idx = self._validate_for_lookup(h)?
+        self._build_be_dom_node_at(root_idx)
+
+    me _build_be_dom_node_at(slot_idx: i64) -> Result<BeDomNode, StableHandleStatusV1>:
+        val p = match self._read_payload_raw(slot_idx):
+            case Some(v): v
+            case None: return Err(StableHandleStatusV1.SlotFree)
+        val nid = slot_idx + 1
+        var node = match p.kind:
+            case DomNodeKind.Document:
+                BeDomNode.document()
+            case DomNodeKind.Text:
+                BeDomNode.text_node(nid, p.text_data)
+            case DomNodeKind.Element:
+                BeDomNode.element_with_id(nid, p.tag)
+        node.node_id = nid
+        node.parent_id = if p.parent_slot >= 0: p.parent_slot + 1 else: -1
+        var ai = 0
+        while ai < p.attr_keys.len():
+            node.set_attr(p.attr_keys[ai], p.attr_vals[ai])
+            ai = ai + 1
+        var kids: [BeDomNode] = []
+        var ci = 0
+        while ci < p.children_slots.len():
+            val c_idx = _dom_u32_to_i64(p.children_slots[ci])
+            val child_be = self._build_be_dom_node_at(c_idx)?
+            kids.push(child_be)
+            ci = ci + 1
+        node.children = kids
+        Ok(node)
+
+    me import_be_dom_subtree(node: BeDomNode) -> Result<StableHandleV1, StableHandleStatusV1>:
+        """Import a BeDomNode tree into the store and return its root StableHandleV1."""
+        val h = if node.tag_name == "#document":
+            self.alloc_document()?
+        elif node.tag_name == "#text":
+            self.alloc_text(node.data)?
+        else:
+            self.alloc_element(node.tag_name)?
+        val names = node.attr_names()
+        var ai = 0
+        while ai < names.len():
+            val k = names[ai]
+            val _sa = self.set_attr(h, k, node.get_attr(k))?
+            ai = ai + 1
+        var ci = 0
+        while ci < node.children.len():
+            val ch = self.import_be_dom_subtree(node.children[ci])?
+            val _ap = self.append_child(h, ch)?
+            ci = ci + 1
+        Ok(h)
+
+export DomStorageProfile, DomNodeKind, DomStableNodeView
+export DomStableHandleCounters, DomPhysicalPinSpec
+export DomStableHandleStore
+export dom_storage_profile_name, dom_node_kind_name, dom_physical_pin_default_spec

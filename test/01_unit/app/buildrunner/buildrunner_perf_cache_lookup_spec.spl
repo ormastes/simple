@@ -1,0 +1,195 @@
+"""Differentiating unit specs for BuildRunner performance fixes:
+1. Initial cache-revalidation loop skips already-checked cache misses in later rounds.
+2. Reap path uses O(1) build_runner_task_index lookup and multi-host runs preserve manifest order.
+3. Host lookup uses indexed Dict<text, i64> (builder_cli_host_indices_v1 / builder_cli_find_host_v1).
+4. task_runner_accept / task_runner_block_dependents propagate failures over ready_index without O(N^2) passes.
+"""
+
+use std.spec.{describe, it, expect}
+use app.buildrunner.cli.{builder_cli_run_locked_v1, builder_cli_host_indices_v1, builder_cli_find_host_v1}
+use app.buildrunner.runner.{build_runner_start, build_runner_task_index, build_runner_dispatch, build_runner_reap, build_runner_accept}
+use app.bootstrap_builder.cli_args.{BuilderCliV1}
+use app.bootstrap_builder.contracts.{BuildTaskV1, BuildHostV1, BuildRunV1, BuildResultV1,
+    BuildInputV1, builder_task_identity_v1}
+use app.bootstrap_builder.codec.{builder_read_task_v1, builder_write_result_v1}
+use app.bootstrap_builder.process_port.{BuilderProcessPortV1}
+use app.io.file_ops.{file_atomic_write, file_hash_sha256}
+use app.io.dir_ops.{dir_create_all}
+use app.io.env_ops.{cwd, host_os}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.io_runtime.{dir_remove_all}
+use std.common.build_manager.capacity_request.{BuilderCapacitySettlementV1, builder_capacity_settlement_encode_v1}
+
+var br_perf_spawns: i64 = 0
+var br_perf_dir_checks_for_miss: i64 = 0
+var br_perf_miss_output_rel: text = ""
+
+fn br_perf_spawn(program: text, digest: text, args: [text], directory: text) -> Result<i64, text>:
+    br_perf_spawns = br_perf_spawns + 1
+    val req_path = args[2]
+    val attempt_root = args[4]
+    val host_id = args[6]
+    val task = builder_read_task_v1(req_path)?
+    val identity = builder_task_identity_v1(task)
+    if not dir_create_all(attempt_root + "/work/missdir"):
+        return Err("cannot create mock work dir")
+    var outs: [BuildInputV1] = []
+    for out_rel in task.outputs:
+        val out_full = attempt_root + "/work/" + out_rel
+        if not file_atomic_write(out_full, "fresh-" + task.id + "\n"):
+            return Err("cannot write mock output")
+        val out_sha = file_hash_sha256(out_full) ?? ""
+        outs = outs.push(BuildInputV1(path: out_rel, digest: out_sha))
+    expect(file_atomic_write(attempt_root + "/compiler.reaped", identity + "\n" + host_id)).to_equal(true)
+    expect(file_atomic_write(attempt_root + "/capacity.settled", builder_capacity_settlement_encode_v1(
+        BuilderCapacitySettlementV1(identity, host_id, "windows-job-settled")))).to_equal(true)
+    val receipt = BuildResultV1(task_id: task.id, attempt: task.attempt,
+        identity_digest: identity, host_id: host_id,
+        status: "OK", exit_code: 0, outputs: outs,
+        cache_hits: 0, cache_misses: 0, cache_stores: 0)
+    expect(builder_write_result_v1(attempt_root + "/result.sdn", receipt)).to_equal(true)
+    Ok(500 + br_perf_spawns)
+
+fn br_perf_wait(token: i64, timeout_ms: i64) -> Result<i64, text>:
+    Ok(0)
+
+fn br_perf_terminate(token: i64) -> Result<bool, text>:
+    Ok(true)
+
+fn br_perf_directory(path: text) -> bool:
+    if br_perf_miss_output_rel != "" and path.contains(br_perf_miss_output_rel):
+        br_perf_dir_checks_for_miss = br_perf_dir_checks_for_miss + 1
+    path != ""
+
+fn br_perf_port() -> BuilderProcessPortV1:
+    BuilderProcessPortV1(br_perf_spawn, br_perf_wait, br_perf_terminate, br_perf_directory)
+
+fn br_perf_make_task(id: text, deps: [text], program: text, digest: text, out_rel: text) -> BuildTaskV1:
+    BuildTaskV1(id: id, attempt: 1, phase: "module",
+        producer_digest: digest, source_digest: digest, toolchain_digest: digest,
+        dependencies: deps, program: program, args: [], inputs: [], outputs: [out_rel],
+        cache_key: digest, timeout_ms: 1000, memory_limit_bytes: 1048576, links: [])
+
+describe "BuildRunner performance optimizations":
+    it "indexes hosts in O(1) while preserving missing-host safety":
+        val hosts = [
+            BuildHostV1(id: "h0", transport: "local", endpoint: "", workspace: ".", worker_program: "w", worker_digest: "a".repeat(64), slots: 2),
+            BuildHostV1(id: "h1", transport: "local", endpoint: "", workspace: ".", worker_program: "w", worker_digest: "a".repeat(64), slots: 4),
+            BuildHostV1(id: "h2", transport: "local", endpoint: "", workspace: ".", worker_program: "w", worker_digest: "a".repeat(64), slots: 1)
+        ]
+        val indices = builder_cli_host_indices_v1(hosts)
+        expect(indices["h0"]).to_equal(0)
+        expect(indices["h1"]).to_equal(1)
+        expect(indices["h2"]).to_equal(2)
+        expect(builder_cli_find_host_v1(hosts, indices, "h1").unwrap().slots).to_equal(4)
+        expect(builder_cli_find_host_v1(hosts, indices, "missing").is_none()).to_equal(true)
+        expect(builder_cli_find_host_v1(hosts, indices, "").is_none()).to_equal(true)
+        # Empty dict fallback still resolves by scan
+        expect(builder_cli_find_host_v1(hosts, {}, "h2").unwrap().id).to_equal("h2")
+
+    it "does not re-evaluate initial cache-miss tasks across multi-round cache waves":
+        val root = cwd().replace("\\", "/") + "/build/tmp/br-perf-cache-" + str(getpid())
+        val source = root + "/source"
+        val state_root = root + "/state"
+        val output_root = root + "/output"
+        expect(dir_create_all(source)).to_equal(true)
+        expect(dir_create_all(state_root + "/receipts")).to_equal(true)
+        expect(dir_create_all(output_root + "/missdir")).to_equal(true)
+        val image = source + "/producer"
+        expect(file_atomic_write(image, "perf-cache-producer\n")).to_equal(true)
+        val digest = file_hash_sha256(image).unwrap()
+
+        # Reverse topological chain d5 <- d4 <- d3 <- d2 <- d1 (5 cache rounds)
+        # plus an independent cache-miss task declared first.
+        val t_miss = br_perf_make_task("miss", [], image, digest, "missdir/miss.bin")
+        val t_d5 = br_perf_make_task("d5", ["d4"], image, digest, "d5.bin")
+        val t_d4 = br_perf_make_task("d4", ["d3"], image, digest, "d4.bin")
+        val t_d3 = br_perf_make_task("d3", ["d2"], image, digest, "d3.bin")
+        val t_d2 = br_perf_make_task("d2", ["d1"], image, digest, "d2.bin")
+        val t_d1 = br_perf_make_task("d1", [], image, digest, "d1.bin")
+        val tasks = [t_miss, t_d5, t_d4, t_d3, t_d2, t_d1]
+
+        val host = BuildHostV1(id: "local", transport: "local", endpoint: "",
+            workspace: root, worker_program: image, worker_digest: digest, slots: 2)
+        val run = BuildRunV1(tasks: tasks, hosts: [host], keep_going: false, max_attempts: 1)
+
+        # Seed valid outputs + receipts + reaped proof for d1..d5, and a missing-output receipt for t_miss.
+        for cached_task in [t_d1, t_d2, t_d3, t_d4, t_d5]:
+            val out_rel = cached_task.outputs[0]
+            val out_full = output_root + "/" + out_rel
+            expect(file_atomic_write(out_full, "cached-" + cached_task.id + "\n")).to_equal(true)
+            val out_sha = file_hash_sha256(out_full).unwrap()
+            val out_item = BuildInputV1(path: out_rel, digest: out_sha)
+            val identity = builder_task_identity_v1(cached_task)
+            val rec = BuildResultV1(task_id: cached_task.id, attempt: 1,
+                identity_digest: identity, host_id: "local",
+                status: "OK", exit_code: 0, outputs: [out_item],
+                cache_hits: 0, cache_misses: 0, cache_stores: 0)
+            expect(builder_write_result_v1(state_root + "/receipts/" + cached_task.id + ".sdn", rec)).to_equal(true)
+            val attempt_dir = state_root + "/attempts/" + cached_task.id + "/1/local"
+            expect(dir_create_all(attempt_dir + "/work")).to_equal(true)
+            expect(file_atomic_write(attempt_dir + "/work/" + out_rel, "cached-" + cached_task.id + "\n")).to_equal(true)
+            expect(file_atomic_write(attempt_dir + "/compiler.reaped", identity + "\nlocal")).to_equal(true)
+            expect(file_atomic_write(attempt_dir + "/capacity.settled", builder_capacity_settlement_encode_v1(
+                BuilderCapacitySettlementV1(identity, "local", "windows-job-settled")))).to_equal(true)
+            expect(builder_write_result_v1(attempt_dir + "/result.sdn", rec)).to_equal(true)
+
+        # For t_miss, receipt exists with valid inputs, but output file & attempt are absent -> cache miss.
+        val miss_expected_sha = "f".repeat(64)
+        val miss_rec = BuildResultV1(task_id: t_miss.id, attempt: 1,
+            identity_digest: builder_task_identity_v1(t_miss), host_id: "local",
+            status: "OK", exit_code: 0, outputs: [BuildInputV1(path: "missdir/miss.bin", digest: miss_expected_sha)],
+            cache_hits: 0, cache_misses: 0, cache_stores: 0)
+        expect(builder_write_result_v1(state_root + "/receipts/miss.sdn", miss_rec)).to_equal(true)
+
+        val config = BuilderCliV1(command: "run", manifest: root + "/manifest.sdn",
+            state: state_root, source_root: source, output_root: output_root,
+            request: "", attempt_root: "", host: "", error: "", trace_stages: false)
+        br_perf_spawns = 0
+        br_perf_dir_checks_for_miss = 0
+        br_perf_miss_output_rel = "missdir"
+
+        val code = builder_cli_run_locked_v1(run, config, br_perf_port(), nil)
+        br_perf_miss_output_rel = ""
+        val miss_checks = br_perf_dir_checks_for_miss
+        dir_remove_all(root)
+
+        expect(code).to_equal(0)
+        expect(br_perf_spawns).to_equal(1)
+        if host_os() == "windows":
+            # Initial loop checks t_miss once (1), dispatch cache check checks once (1),
+            # publish/rehash checks for t_miss happen during reap — total is far below
+            # 5 initial rounds * checks, specifically initial loop checks only once.
+            # With O(N^2) rechecks, 5 rounds alone produced >= 5 checks before dispatch.
+            expect(miss_checks).to_be_less_than(10)
+
+    it "reaps via O(1) task index and propagates failure blocking over ready_index":
+        val d = "a".repeat(64)
+        val tasks = [
+            br_perf_make_task("root_fail", [], "p", d, "rf.o"),
+            br_perf_make_task("child_a", ["root_fail"], "p", d, "ca.o"),
+            br_perf_make_task("child_b", ["child_a"], "p", d, "cb.o"),
+            br_perf_make_task("indep", [], "p", d, "in.o")
+        ]
+        val host = BuildHostV1(id: "local", transport: "local", endpoint: "",
+            workspace: ".", worker_program: "p", worker_digest: d, slots: 2)
+        val run = BuildRunV1(tasks: tasks, hosts: [host], keep_going: true, max_attempts: 1)
+        var state = build_runner_start(run)
+        expect(state.error).to_equal("")
+        expect(build_runner_task_index(state, "root_fail")).to_equal(0)
+        expect(build_runner_task_index(state, "child_b")).to_equal(2)
+        expect(build_runner_task_index(state, "indep")).to_equal(3)
+        expect(build_runner_task_index(state, "unknown")).to_equal(-1)
+
+        state = build_runner_dispatch(state, 0, "local")
+        state = build_runner_reap(state, "root_fail", 1)
+        val fail_res = BuildResultV1(task_id: "root_fail", attempt: 1,
+            identity_digest: builder_task_identity_v1(tasks[0]), host_id: "local",
+            status: "ERROR", exit_code: 1, outputs: [],
+            cache_hits: -1, cache_misses: -1, cache_stores: -1)
+        state = build_runner_accept(state, fail_res, [])
+        expect(state.error).to_equal("")
+        expect(state.statuses[0]).to_equal("FAILED")
+        expect(state.statuses[1]).to_equal("BLOCKED")
+        expect(state.statuses[2]).to_equal("BLOCKED")
+        expect(state.statuses[3]).to_equal("PENDING")

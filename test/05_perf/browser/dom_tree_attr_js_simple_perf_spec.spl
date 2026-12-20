@@ -1,0 +1,342 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/dom.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/dom_accessors.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/dom_identity_index.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/js/dom_bridge.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/dom_api.spl
+# @cover src/lib/blink/dom/node.spl
+# @cover src/lib/common/web/attribute_types.spl
+# @tag: perf, dom, blink, browser_engine, js, simple_script
+"""DOM tree, 3-tier attribute, JS & Page-Simple query/mutation benchmark (2,000+ nodes)."""
+
+use std.spec.*
+use std.io_runtime.{file_read, time_now_unix_micros}
+use std.gc_async_mut.gpu.browser_engine.dom.{
+    BeDomNode, be_dom_find_by_id, be_dom_query_selector, be_dom_query_selector_all
+}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_add_child, be_dom_remove_child, be_dom_insert_before,
+    be_dom_get_attr, be_dom_has_attr,
+    be_dom_find_by_id_indexed, be_dom_query_selector_indexed,
+    be_dom_query_selector_all_indexed
+}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, DomIdentityIndex, dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.js.dom_bridge.{JsDomBridge}
+use std.gc_async_mut.gpu.browser_engine.script.dom_api.{
+    document_get_element_by_id, document_query_selector, document_query_selector_all,
+    document_get_element_by_id_indexed, document_query_selector_indexed,
+    document_query_selector_all_indexed,
+    node_set_attribute, node_get_attribute,
+    node_class_list_add, node_class_list_remove, node_class_list_contains,
+    node_append_child, node_remove_child, node_insert_before
+}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+use std.gc_async_mut.gpu.browser_engine.script.script_runner.{run_page_scripts_with_dom}
+use std.blink.dom.node.{DomTree, dom_tree_new}
+use std.common.web.attribute_types.{
+    Attr, AttrStore, attr_new, attrs_get, attrs_has, attrs_set, attrs_remove
+}
+use std.common.web.dom.{WebDomTree}
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn _build_large_be_dom(sections: i64, items_per_section: i64) -> BeDomNode:
+    var doc = BeDomNode.document()
+    doc.node_id = 1
+    var body = BeDomNode.element_with_id(2, "body")
+    var next_id: i64 = 3
+    var s: i64 = 0
+    while s < sections:
+        var sec = BeDomNode.element_with_id(next_id, "section")
+        next_id = next_id + 1
+        sec.set_attr("id", "sec-" + s.to_text())
+        sec.set_attr("class", "panel group")
+        var i: i64 = 0
+        while i < items_per_section:
+            val global_idx = s * items_per_section + i
+            var item = BeDomNode.element_with_id(next_id, if (i % 3) == 0: "a" elif (i % 3) == 1: "input" else: "div")
+            next_id = next_id + 1
+            item.set_attr("id", "item-" + global_idx.to_text())
+            if (global_idx % 20) == 0:
+                if s == sections - 1 and i >= items_per_section - 4:
+                    item.set_attr("class", "row highlight special tail-only")
+                else:
+                    item.set_attr("class", "row highlight special")
+            elif s == sections - 1 and i == items_per_section - 1:
+                item.set_attr("class", "row tail-marker")
+            else:
+                item.set_attr("class", "row")
+            if (i % 3) == 0:
+                item.set_attr("href", "https://example.org/p/" + global_idx.to_text())
+            elif (i % 3) == 1:
+                item.set_attr("type", "text")
+                item.set_attr("name", "field_" + global_idx.to_text())
+                item.set_attr("value", "v" + global_idx.to_text())
+                if (global_idx % 10) == 1:
+                    item.set_attr("disabled", "")
+            else:
+                item.set_attr("role", "listitem")
+                item.set_attr("data-idx", global_idx.to_text())
+            var txt = BeDomNode.text_node(next_id, "txt-" + global_idx.to_text())
+            next_id = next_id + 1
+            item.add_child(txt)
+            sec.add_child(item)
+            i = i + 1
+        body.add_child(sec)
+        s = s + 1
+    var tail_footer = BeDomNode.element_with_id(next_id, "footer")
+    tail_footer.set_attr("id", "page-footer")
+    tail_footer.set_attr("class", "site-footer tail-only")
+    tail_footer.set_attr("aria-label", "Footer")
+    body.add_child(tail_footer)
+    doc.add_child(body)
+    doc
+
+describe "DOM tree & attribute performance baseline/after (2000+ nodes)":
+    it "measures 2000+ node DOM build, attrs, queries, mutations, Blink, CommonWeb, JS & Page-Simple":
+        val rss_before = _rss_kb()
+        val t_build0 = time_now_unix_micros()
+        # 32 * 32 * 2 + 34 + 1(footer) = 2,083 nodes
+        val dom = _build_large_be_dom(32, 32)
+        val build_us = time_now_unix_micros() - t_build0
+        val rss_after_dom = _rss_kb()
+
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val t_idx0 = time_now_unix_micros()
+        val index = dom_identity_index_build(dom, gen).unwrap()
+        val idx_us = time_now_unix_micros() - t_idx0
+        expect(index.counters.node_count).to_equal(2083)
+
+        # 1. Attribute hot/cold/absent microbenchmark on BeDomNode
+        var probe = BeDomNode.element_with_id(9000, "input")
+        probe.set_attr("id", "p1")
+        probe.set_attr("class", "btn primary")
+        probe.set_attr("href", "https://simple-lang.org")
+        probe.set_attr("type", "text")
+        probe.set_attr("name", "user")
+        probe.set_attr("value", "alice")
+        probe.set_attr("disabled", "")
+        probe.set_attr("data-role", "auth")
+        val txt_probe = BeDomNode.text_node(9001, "plain")
+
+        val t_attr0 = time_now_unix_micros()
+        var ai: i64 = 0
+        var attr_hits: i64 = 0
+        while ai < 1000:
+            if probe.get_attr("id") == "p1": attr_hits = attr_hits + 1
+            if probe.get_attr("href") != "": attr_hits = attr_hits + 1
+            if probe.get_attr("type") == "text": attr_hits = attr_hits + 1
+            if probe.get_attr("name") == "user": attr_hits = attr_hits + 1
+            if probe.get_attr("value") == "alice": attr_hits = attr_hits + 1
+            if probe.has_attr("disabled"): attr_hits = attr_hits + 1
+            if not probe.has_attr("aria-label"): attr_hits = attr_hits + 1
+            if not txt_probe.has_attr("class"): attr_hits = attr_hits + 1
+            ai = ai + 1
+        val attr_us = time_now_unix_micros() - t_attr0
+        expect(attr_hits).to_equal(8000)
+
+        # 2. Query benchmark on 2083-node DOM: #id, .class, tag, [attr] (worst-case tail targets)
+        var bridge = JsDomBridge.new(dom, index)
+        val t_q_be0 = time_now_unix_micros()
+        var qi: i64 = 0
+        var q_hits: i64 = 0
+        while qi < 20:
+            if be_dom_query_selector(dom, "#item-1020").is_some(): q_hits = q_hits + 1
+            if be_dom_query_selector(dom, ".tail-marker").is_some(): q_hits = q_hits + 1
+            if be_dom_query_selector_all(dom, ".special").len() == 52: q_hits = q_hits + 1
+            if be_dom_query_selector_all(dom, "input").len() == 352: q_hits = q_hits + 1
+            if be_dom_query_selector_all(dom, "[disabled]").len() == 39: q_hits = q_hits + 1
+            qi = qi + 1
+        val q_be_us = time_now_unix_micros() - t_q_be0
+        expect(q_hits).to_equal(100)
+
+        val t_q_br0 = time_now_unix_micros()
+        var bi: i64 = 0
+        var b_hits: i64 = 0
+        while bi < 20:
+            if bridge.route_for_author_id("item-1020").is_some(): b_hits = b_hits + 1
+            if bridge.query_selector(".tail-marker").is_some(): b_hits = b_hits + 1
+            if bridge.query_selector("footer").is_some(): b_hits = b_hits + 1
+            if bridge.query_selector("[aria-label]").is_some(): b_hits = b_hits + 1
+            bi = bi + 1
+        val q_br_us = time_now_unix_micros() - t_q_br0
+        expect(b_hits).to_equal(80)
+
+        val t_q_api0 = time_now_unix_micros()
+        var si: i64 = 0
+        var s_hits: i64 = 0
+        while si < 20:
+            if document_get_element_by_id(dom, "item-1020").is_some(): s_hits = s_hits + 1
+            if document_query_selector(dom, ".tail-marker").is_some(): s_hits = s_hits + 1
+            if document_query_selector_all(dom, ".special").len() == 52: s_hits = s_hits + 1
+            if document_query_selector_all(dom, "input").len() == 352: s_hits = s_hits + 1
+            si = si + 1
+        val q_api_us = time_now_unix_micros() - t_q_api0
+        expect(s_hits).to_equal(80)
+
+        # 3. Child & classList & attribute mutation benchmark
+        var parent_box = BeDomNode.element_with_id(5000, "ul")
+        var ci: i64 = 0
+        while ci < 100:
+            parent_box.add_child(BeDomNode.element_with_id(5100 + ci, "li"))
+            ci = ci + 1
+        val t_mut0 = time_now_unix_micros()
+        var mi: i64 = 0
+        while mi < 100:
+            val ins_node = BeDomNode.element_with_id(6000 + mi, "li")
+            be_dom_insert_before(parent_box, ins_node, 5150)
+            be_dom_remove_child(parent_box, 6000 + mi)
+            parent_box = node_set_attribute(parent_box, "data-step", mi.to_text())
+            parent_box = node_class_list_add(parent_box, "active")
+            val _has = node_class_list_contains(parent_box, "active")
+            parent_box = node_class_list_remove(parent_box, "active")
+            mi = mi + 1
+        val mut_us = time_now_unix_micros() - t_mut0
+
+        # 4. Blink DomTree 2000-node attribute benchmark
+        var blink_tree = dom_tree_new()
+        var bk: i64 = 0
+        var blink_ids: [i64] = []
+        while bk < 500:
+            val eid = blink_tree.create_element("div")
+            blink_tree.set_attribute(eid, "id", "b-" + bk.to_text())
+            blink_tree.set_attribute(eid, "class", "b-row")
+            blink_tree.set_attribute(eid, "data-a", "1")
+            blink_tree.set_attribute(eid, "data-b", "2")
+            blink_tree.set_attribute(eid, "data-c", "3")
+            blink_tree.append_child(0, eid)
+            blink_ids.push(eid)
+            bk = bk + 1
+        val t_blink0 = time_now_unix_micros()
+        var bli: i64 = 0
+        var bl_hits: i64 = 0
+        while bli < 500:
+            val eid = blink_ids[bli]
+            blink_tree.set_attribute(eid, "class", "b-row active")
+            if (blink_tree.get_attribute(eid, "id") ?? "") != "": bl_hits = bl_hits + 1
+            if (blink_tree.get_attribute(eid, "data-c") ?? "") == "3": bl_hits = bl_hits + 1
+            if blink_tree.get_attribute(eid, "disabled").is_none(): bl_hits = bl_hits + 1
+            bli = bli + 1
+        val blink_us = time_now_unix_micros() - t_blink0
+        expect(bl_hits).to_equal(1500)
+
+        # 5. Common/web Attr list benchmark
+        var cw_attrs: [Attr] = []
+        var cwi: i64 = 0
+        while cwi < 12:
+            cw_attrs = attrs_set(cw_attrs, "data-k" + cwi.to_text(), "v" + cwi.to_text())
+            cwi = cwi + 1
+        val t_cw0 = time_now_unix_micros()
+        var cwl: i64 = 0
+        var cw_hits: i64 = 0
+        while cwl < 200:
+            if attrs_has(cw_attrs, "data-k11"): cw_hits = cw_hits + 1
+            if attrs_get(cw_attrs, "data-k9") == "v9": cw_hits = cw_hits + 1
+            cw_attrs = attrs_set(cw_attrs, "data-k5", "x")
+            cw_attrs = attrs_remove(cw_attrs, "data-k10")
+            cw_attrs = attrs_set(cw_attrs, "data-k10", "v10")
+            cwl = cwl + 1
+        val cw_us = time_now_unix_micros() - t_cw0
+        expect(cw_hits).to_equal(400)
+
+        # 6. Page-Simple VM DOM loop
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(_build_large_be_dom(8, 16), true)
+        val t_ss0 = time_now_unix_micros()
+        val ss_script = "var k = 0\nval el = document.getElementById(\"item-100\")\nwhile k < 30:\n    el.setAttribute(\"data-step\", \"{{k}}\")\n    val got = el.getAttribute(\"data-step\")\n    el.classList.add(\"hot\")\n    el.classList.remove(\"hot\")\n    val child = document.createElement(\"span\")\n    el.appendChild(child)\n    el.removeChild(child)\n    k += 1\nprint(el.getAttribute(\"data-step\"))"
+        val _ = vm.execute(ss_script)
+        val ss_us = time_now_unix_micros() - t_ss0
+        expect(vm.logs).to_equal(["29"])
+
+        # 7. JS Runtime DOM loop
+        val js_dom = _build_large_be_dom(4, 8)
+        val t_js0 = time_now_unix_micros()
+        val js_res = run_page_scripts_with_dom(js_dom, [
+            "var el = document.getElementById('item-20'); for (var k = 0; k < 20; k = k + 1) {{ el.setAttribute('data-k', String(k)); el.classList.add('hot'); el.classList.remove('hot'); var c = document.createElement('span'); el.appendChild(c); el.removeChild(c); }} el.getAttribute('data-k')"
+        ])
+        val js_us = time_now_unix_micros() - t_js0
+        expect(js_res[0]).to_equal("19")
+
+        val rss_end = _rss_kb()
+        print "[DOM-PERF] build_us={build_us} idx_us={idx_us} attr_us={attr_us} q_be_us={q_be_us} q_br_us={q_br_us} q_api_us={q_api_us} mut_us={mut_us} blink_us={blink_us} cw_us={cw_us} ss_us={ss_us} js_us={js_us} rss_before_kb={rss_before} rss_dom_kb={rss_after_dom} rss_end_kb={rss_end}"
+
+    it "measures indexed script/dom_api, Blink queries, CommonWeb AttrStore/WebDomTree, and incremental JsDomBridge":
+        val dom = _build_large_be_dom(32, 32)
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val index = dom_identity_index_build(dom, gen).unwrap()
+
+        val t_idx_api0 = time_now_unix_micros()
+        var si: i64 = 0
+        var s_hits: i64 = 0
+        while si < 20:
+            if document_get_element_by_id_indexed(dom, index, "item-1020").is_some(): s_hits = s_hits + 1
+            if document_query_selector_indexed(dom, index, ".tail-marker").is_some(): s_hits = s_hits + 1
+            if document_query_selector_all_indexed(dom, index, ".special").len() == 52: s_hits = s_hits + 1
+            if be_dom_query_selector_all_indexed(dom, index, "[disabled]").len() == 39: s_hits = s_hits + 1
+            si = si + 1
+        val q_api_idx_us = time_now_unix_micros() - t_idx_api0
+        expect(s_hits).to_equal(80)
+
+        var bridge = JsDomBridge.new(dom, index)
+        val target_route = bridge.route_for_author_id("item-1020").unwrap()
+        val sec_route = bridge.route_for_author_id("sec-31").unwrap()
+        val t_inc0 = time_now_unix_micros()
+        var mi: i64 = 0
+        while mi < 20:
+            val _a = bridge.set_attribute(target_route, "data-k", mi.to_text())
+            val _b = bridge.add_class(target_route, "hot")
+            val _c = bridge.remove_class(target_route, "hot")
+            var child = BeDomNode.element_with_id(90000 + mi, "span")
+            child.set_attr("id", "inc-" + mi.to_text())
+            val _d = bridge.append_child(sec_route, child)
+            val c_route = bridge.route_for_author_id("inc-" + mi.to_text()).unwrap()
+            val _e = bridge.remove_child(sec_route, c_route)
+            mi = mi + 1
+        val bridge_inc_us = time_now_unix_micros() - t_inc0
+        expect(bridge.get_attribute(target_route, "data-k")).to_equal("19")
+
+        var btree = dom_tree_new()
+        var bi: i64 = 0
+        while bi < 500:
+            val eid = btree.create_element("div")
+            btree.set_attribute(eid, "id", "b-" + bi.to_text())
+            btree.set_attribute(eid, "class", "row")
+            btree.append_child(0, eid)
+            bi = bi + 1
+        val t_bq0 = time_now_unix_micros()
+        var bqi: i64 = 0
+        var bq_hits: i64 = 0
+        while bqi < 500:
+            if btree.get_element_by_id("b-" + bqi.to_text()) > 0: bq_hits = bq_hits + 1
+            if (btree.get_attribute(bqi + 1, "id") ?? "") != "": bq_hits = bq_hits + 1
+            bqi = bqi + 1
+        val blink_q_us = time_now_unix_micros() - t_bq0
+        expect(bq_hits).to_equal(1000)
+
+        var store = AttrStore.empty()
+        store.set("id", "s1")
+        store.set("class", "btn")
+        store.set("disabled", "")
+        var ai: i64 = 0
+        while ai < 10:
+            store.set("data-s" + ai.to_text(), "v" + ai.to_text())
+            ai = ai + 1
+        val t_cw30 = time_now_unix_micros()
+        var ci: i64 = 0
+        var cw3_hits: i64 = 0
+        while ci < 500:
+            if store.has("disabled"): cw3_hits = cw3_hits + 1
+            if store.get("id") == "s1": cw3_hits = cw3_hits + 1
+            if store.get("data-s9") == "v9": cw3_hits = cw3_hits + 1
+            if not store.has("aria-label"): cw3_hits = cw3_hits + 1
+            ci = ci + 1
+        val cw_store_us = time_now_unix_micros() - t_cw30
+        expect(cw3_hits).to_equal(2000)
+
+        print "[DOM-PERF-INDEXED] q_api_idx_us={q_api_idx_us} bridge_inc_us={bridge_inc_us} blink_q_us={blink_q_us} cw_store_us={cw_store_us}"

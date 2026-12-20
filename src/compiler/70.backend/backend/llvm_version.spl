@@ -1,0 +1,426 @@
+# LLVM Version Compatibility
+#
+# Centralized version parsing, supported range policy, and diagnostics.
+# Single source of truth for LLVM version handling across all backends.
+#
+# Supported range: LLVM 16-19
+# Policy: warn on too-new, error on too-old, error on mismatch
+
+use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_runtime_is_aot_native_v1}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_modified_time}
+use std.io_runtime.{host_os, env_get_nullable, file_exists, file_read_nullable, file_write, file_delete, file_rename, file_size_raw, dir_create_all, getpid, time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
+
+# ============================================================================
+# Version Constants
+# ============================================================================
+
+val LLVM_VERSION_MIN: i64 = 16
+val LLVM_VERSION_MAX: i64 = 19
+val LLVM_VERSION_PRIMARY: i64 = 18
+
+# ============================================================================
+# Version Info
+# ============================================================================
+
+struct LlvmVersionInfo:
+    """Parsed LLVM version information."""
+    major: i64
+    minor: i64
+    patch: i64
+    raw: text
+
+impl LlvmVersionInfo:
+    static fn unknown() -> LlvmVersionInfo:
+        LlvmVersionInfo(major: 0, minor: 0, patch: 0, raw: "unknown")
+
+    fn is_known() -> bool:
+        self.major > 0
+
+    fn to_text() -> text:
+        if self.major == 0:
+            return "unknown"
+        "{self.major}.{self.minor}.{self.patch}"
+
+# ============================================================================
+# Version Parsing
+# ============================================================================
+
+fn parse_llvm_version(version_text: text) -> LlvmVersionInfo:
+    """Parse LLVM version string from tool output.
+
+    Handles formats like:
+    - "18.1.3"
+    - "LLVM version 18.1.3"
+    - "Ubuntu LLVM version 18.1.3-1ubuntu1"
+    - "clang version 18.1.3 (Ubuntu 18.1.3-1ubuntu1)"
+
+    sdoctest:
+        val ver = parse_llvm_version("18.1.3")
+        expect(ver.major).to_equal(18)
+        expect(ver.minor).to_equal(1)
+        expect(ver.patch).to_equal(3)
+    """
+    val trimmed = version_text.trim()
+    if trimmed == "":
+        return LlvmVersionInfo.unknown()
+
+    # Find the version number pattern (digits.digits.digits)
+    var version_str = ""
+    val lines = trimmed.split("\n")
+    for line in lines:
+        val parts = line.split(" ")
+        for part in parts:
+            val cleaned = part.trim()
+            if cleaned == "":
+                continue
+            # Check if this part looks like a version number
+            if cleaned.contains(".") and cleaned.byte_len() >= 3:
+                val first_char = cleaned.substring(0, 1)
+                if (first_char == "0" or first_char == "1" or first_char == "2" or
+                    first_char == "3" or first_char == "4" or first_char == "5" or
+                    first_char == "6" or first_char == "7" or first_char == "8" or
+                    first_char == "9"):
+                    version_str = cleaned
+                    break
+        if version_str != "":
+            break
+
+    if version_str == "":
+        return LlvmVersionInfo.unknown()
+
+    # Split on dots and parse
+    val segments = version_str.split(".")
+    if segments.len() < 2:
+        return LlvmVersionInfo.unknown()
+
+    # Parse major — strip any trailing non-digit chars
+    val major_str = strip_non_digits(segments[0])
+    val minor_str = strip_non_digits(segments[1])
+    var patch_str = "0"
+    if segments.len() >= 3:
+        patch_str = strip_non_digits(segments[2])
+
+    val major = parse_int_safe(major_str)
+    val minor = parse_int_safe(minor_str)
+    val patch = parse_int_safe(patch_str)
+
+    LlvmVersionInfo(major: major, minor: minor, patch: patch, raw: version_str)
+
+fn strip_non_digits(s: text) -> text:
+    """Strip trailing non-digit characters from a string."""
+    var result = ""
+    for ch in s:
+        val is_digit = ch >= '0' and ch <= '9'
+        if is_digit:
+            result = result + ch
+        else: break
+    result
+
+fn parse_int_safe(s: text) -> i64:
+    """Parse an integer, returning 0 on failure."""
+    if s == "":
+        return 0
+    var result: i64 = 0
+    for ch in s:
+        val d = _digit_value(ch)
+        if d < 0:
+            break
+        result = result * 10 + d
+    result
+
+fn _digit_value(ch: text) -> i64:
+    """Return digit value 0-9, or -1 if not a digit."""
+    if ch == "0": return 0
+    if ch == "1": return 1
+    if ch == "2": return 2
+    if ch == "3": return 3
+    if ch == "4": return 4
+    if ch == "5": return 5
+    if ch == "6": return 6
+    if ch == "7": return 7
+    if ch == "8": return 8
+    if ch == "9": return 9
+    return -1
+
+# ============================================================================
+# Version Detection
+# ============================================================================
+
+fn _parse_tool_version_output(out: text, err: text, code: i64) -> LlvmVersionInfo:
+    if code != 0:
+        return LlvmVersionInfo.unknown()
+    val ver = parse_llvm_version(out)
+    if ver.is_known():
+        return ver
+    if err != "":
+        return parse_llvm_version(err)
+    LlvmVersionInfo.unknown()
+
+val _TOOL_VERSION_MEMO_SCHEMA = "simple-tool-ver-memo-v1"
+val _TOOL_VERSION_RACY_MARGIN_NS: i64 = 2000000000
+
+fn _tool_ver_cache_base_v1() -> text:
+    val local_app = (env_get_nullable("LOCALAPPDATA") ?? "").trim()
+    if local_app != "":
+        return local_app.replace("\\", "/") + "/Simple/cache/tool-version-v1"
+    val tmp = (env_get_nullable("TMPDIR") ?? env_get_nullable("TMP") ?? env_get_nullable("TEMP") ?? "").trim()
+    if tmp != "":
+        return tmp.replace("\\", "/") + "/simple-tool-version-v1"
+    "/tmp/simple-tool-version-v1"
+
+fn _tool_ver_cache_disabled_v1() -> bool:
+    (env_get_nullable("SIMPLE_RT_OBJ_CACHE") ?? "") == "0" or
+        (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1"
+
+fn _tool_ver_stat_v1(path: text) -> [i64]:
+    if host_os() == "windows" or not process_runtime_is_aot_native_v1():
+        if not file_is_regular_no_follow(path):
+            return []
+        val sz = file_size_raw(path)
+        val mt_s = file_modified_time(path)
+        if sz <= 0 or mt_s <= 0:
+            return []
+        val mt_ns = mt_s * 1000000000
+        return [0, 0, 0, sz, mt_ns, mt_ns]
+    val fd = file_open(path, 0)
+    if fd < 0:
+        return []
+    val buf = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
+    if buf == 0:
+        file_close(fd)
+        return []
+    val st = unsafe(capabilities: [ffi, raw_ptr]):
+        descriptor_stat_snapshot_into_v1(fd as i64, buf)
+    file_close(fd)
+    if st != 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_free(buf)
+        return []
+    val kind = unsafe(capabilities: [ffi, raw_ptr]):
+        descriptor_stat_word_v1(buf, 9) as i64
+    if kind != 1:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_free(buf)
+        return []
+    val dev = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 0) as i64
+    val ino_lo = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 1) as i64
+    val ino_hi = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 2) as i64
+    val sz = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 3) as i64
+    val mtime = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 7) as i64
+    val ctime = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 8) as i64
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_free(buf)
+    [dev, ino_lo, ino_hi, sz, mtime, ctime]
+
+fn _tool_ver_stat_line_v1(stat_words: [i64]) -> text:
+    "{stat_words[0]}\t{stat_words[1]}\t{stat_words[2]}\t{stat_words[3]}\t{stat_words[4]}\t{stat_words[5]}"
+
+fn _tool_ver_memo_load_v1(path: text, stat_words: [i64]) -> LlvmVersionInfo:
+    if stat_words.len() != 6 or _tool_ver_cache_disabled_v1():
+        return LlvmVersionInfo.unknown()
+    val norm = path.replace("\\", "/")
+    val norm_key = sha256_text(norm)
+    if norm_key.len() != 64:
+        return LlvmVersionInfo.unknown()
+    val base = _tool_ver_cache_base_v1()
+    val memo_path = "{base}/{norm_key}.v1"
+    val seal_path = "{memo_path}.sha256"
+    val body = file_read_nullable(memo_path) ?? ""
+    val seal = file_read_nullable(seal_path) ?? ""
+    if body == "" or seal.len() != 64:
+        return LlvmVersionInfo.unknown()
+    if sha256_text(body) != seal:
+        return LlvmVersionInfo.unknown()
+    val lines = body.split("\n")
+    if lines.len() < 8:
+        return LlvmVersionInfo.unknown()
+    if lines[0] != _TOOL_VERSION_MEMO_SCHEMA or lines[1] != norm:
+        return LlvmVersionInfo.unknown()
+    val ref_ns = parse_int_safe(lines[2])
+    if ref_ns <= 0:
+        return LlvmVersionInfo.unknown()
+    val horizon = ref_ns - _TOOL_VERSION_RACY_MARGIN_NS
+    if stat_words[4] >= horizon or stat_words[5] >= horizon:
+        return LlvmVersionInfo.unknown()
+    if lines[3] != _tool_ver_stat_line_v1(stat_words):
+        return LlvmVersionInfo.unknown()
+    val major = parse_int_safe(lines[4])
+    val minor = parse_int_safe(lines[5])
+    val patch = parse_int_safe(lines[6])
+    val raw = lines[7]
+    if major <= 0:
+        return LlvmVersionInfo.unknown()
+    LlvmVersionInfo(major: major, minor: minor, patch: patch, raw: raw)
+
+fn _tool_ver_memo_store_v1(path: text, ref_ns: i64, stat_words: [i64], ver: LlvmVersionInfo):
+    if stat_words.len() != 6 or not ver.is_known():
+        return
+    if _tool_ver_cache_disabled_v1():
+        return
+    val norm = path.replace("\\", "/")
+    val norm_key = sha256_text(norm)
+    if norm_key.len() != 64:
+        return
+    val stat_line = _tool_ver_stat_line_v1(stat_words)
+    val body = "{_TOOL_VERSION_MEMO_SCHEMA}\n{norm}\n{ref_ns}\n{stat_line}\n{ver.major}\n{ver.minor}\n{ver.patch}\n{ver.raw}\n"
+    val seal = sha256_text(body)
+    if seal.len() != 64:
+        return
+    val base = _tool_ver_cache_base_v1()
+    if not dir_create_all(base):
+        return
+    val memo_path = "{base}/{norm_key}.v1"
+    val seal_path = "{memo_path}.sha256"
+    val pid = getpid()
+    val tmp = "{memo_path}.{pid}.tmp"
+    val seal_tmp = "{seal_path}.{pid}.tmp"
+    if not file_write(tmp, body):
+        val _d = file_delete(tmp)
+        return
+    if not file_write(seal_tmp, seal):
+        val _d1 = file_delete(tmp)
+        val _d2 = file_delete(seal_tmp)
+        return
+    if not file_rename(tmp, memo_path):
+        val _d1 = file_delete(tmp)
+        val _d2 = file_delete(seal_tmp)
+        return
+    if not file_rename(seal_tmp, seal_path):
+        val _d2 = file_delete(seal_tmp)
+
+fn detect_tool_version_at(path: text) -> LlvmVersionInfo:
+    """Detect LLVM/Clang version directly from an already-resolved tool path."""
+    if path == "":
+        return LlvmVersionInfo.unknown()
+    val cache_disabled = _tool_ver_cache_disabled_v1()
+    val ref_ns = time_now_unix_micros() * 1000
+    val stat_words = if not cache_disabled: _tool_ver_stat_v1(path) else: []
+    if not cache_disabled:
+        val cached = _tool_ver_memo_load_v1(path, stat_words)
+        if cached.is_known():
+            return cached
+    var ver = LlvmVersionInfo.unknown()
+    if host_os() == "windows":
+        val low = path.to_lower()
+        if low.ends_with(".bat") or low.ends_with(".cmd"):
+            val (out, err, code) = backend_shell_tuple("\"{path}\" --version 2>&1")
+            ver = _parse_tool_version_output(out, err, code)
+        else:
+            val (out, err, code) = process_run(path, ["--version"])
+            ver = _parse_tool_version_output(out, err, code)
+    else:
+        val (out, err, code) = process_run(path, ["--version"])
+        ver = _parse_tool_version_output(out, err, code)
+    if not cache_disabled and ver.is_known():
+        _tool_ver_memo_store_v1(path, ref_ns, stat_words, ver)
+    ver
+
+fn _detect_version_for_candidates(candidates: [text]) -> LlvmVersionInfo:
+    for candidate in candidates:
+        val resolved = backend_tool_on_path([candidate])
+        if resolved != "":
+            val ver = detect_tool_version_at(resolved)
+            if ver.is_known():
+                return ver
+    LlvmVersionInfo.unknown()
+
+fn detect_llc_version() -> LlvmVersionInfo:
+    """Detect LLVM version from llc --version output."""
+    _detect_version_for_candidates(["llc-19", "llc-18", "llc-17", "llc-16", "llc"])
+
+fn detect_opt_version() -> LlvmVersionInfo:
+    """Detect LLVM version from opt --version output."""
+    _detect_version_for_candidates(["opt-19", "opt-18", "opt-17", "opt-16", "opt"])
+
+fn detect_clang_version() -> LlvmVersionInfo:
+    """Detect clang version from clang --version output."""
+    _detect_version_for_candidates(["clang-23", "clang-22", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17", "clang-16", "clang"])
+
+fn detect_libllvm_version() -> LlvmVersionInfo:
+    """Detect libLLVM version if available.
+
+    Uses llvm-config or probes shared library naming.
+    """
+    _detect_version_for_candidates(["llvm-config-19", "llvm-config-18", "llvm-config-17", "llvm-config-16", "llvm-config"])
+
+# ============================================================================
+# Version Compatibility Checks
+# ============================================================================
+
+enum LlvmVersionStatus:
+    """Compatibility status for a detected LLVM version."""
+    Supported        # Within supported range (16-19)
+    TooOld           # Below minimum (< 16)
+    TooNew           # Above maximum (> 19), best-effort
+    Unknown          # Could not detect version
+
+fn check_version_compatibility(version: LlvmVersionInfo) -> LlvmVersionStatus:
+    """Check if a detected LLVM version is within the supported range.
+
+    sdoctest:
+        val ver = LlvmVersionInfo(major: 18, minor: 0, patch: 0, raw: "18.0.0")
+        expect(check_version_compatibility(ver)).to_equal(LlvmVersionStatus.Supported)
+    """
+    if not version.is_known():
+        return LlvmVersionStatus.Unknown
+    if version.major < LLVM_VERSION_MIN:
+        return LlvmVersionStatus.TooOld
+    if version.major > LLVM_VERSION_MAX:
+        return LlvmVersionStatus.TooNew
+    LlvmVersionStatus.Supported
+
+fn version_diagnostic(version: LlvmVersionInfo, tool_name: text) -> text:
+    """Generate a human-readable diagnostic for version compatibility.
+
+    sdoctest:
+        val ver = LlvmVersionInfo(major: 18, minor: 1, patch: 0, raw: "18.1.0")
+        expect(version_diagnostic(ver, "llc")).to_contain("supported")
+    """
+    val status = check_version_compatibility(version)
+    match status:
+        case Supported:
+            "{tool_name} {version.to_text()}: supported"
+        case TooOld:
+            "{tool_name} {version.to_text()}: too old (minimum LLVM {LLVM_VERSION_MIN} required). " +
+            "Upgrade: apt install llvm-{LLVM_VERSION_PRIMARY} (Ubuntu) or brew install llvm (macOS)"
+        case TooNew:
+            "{tool_name} {version.to_text()}: newer than tested range (LLVM {LLVM_VERSION_MIN}-{LLVM_VERSION_MAX}). " +
+            "May work but not officially supported. Report issues if you encounter problems."
+        case Unknown:
+            "{tool_name}: version unknown"
+
+fn check_version_mismatch(llc_ver: LlvmVersionInfo, lib_ver: LlvmVersionInfo) -> text?:
+    """Check for mismatched versions between CLI tools and libLLVM.
+
+    Returns a warning message if versions differ, nil if they match or
+    one is unknown.
+    """
+    if not llc_ver.is_known() or not lib_ver.is_known():
+        return None
+    if llc_ver.major != lib_ver.major:
+        return Some(
+            "WARNING: LLVM version mismatch detected!\n" +
+            "  llc version:     {llc_ver.to_text()}\n" +
+            "  libLLVM version: {lib_ver.to_text()}\n" +
+            "  This may cause inconsistent behavior between llvm and llvm-lib backends.\n" +
+            "  Recommendation: install matching versions (e.g., both LLVM {LLVM_VERSION_PRIMARY})"
+        )
+    None
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+export LLVM_VERSION_MIN, LLVM_VERSION_MAX, LLVM_VERSION_PRIMARY
+export LlvmVersionInfo, LlvmVersionStatus
+export parse_llvm_version, detect_tool_version_at, detect_llc_version, detect_opt_version
+export detect_clang_version, detect_libllvm_version
+export check_version_compatibility, version_diagnostic
+# ============================================================================

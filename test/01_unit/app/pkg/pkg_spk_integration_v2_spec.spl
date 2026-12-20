@@ -1,0 +1,153 @@
+# @req REQ-SPK-007 REQ-SPK-008 REQ-SPK-009 REQ-SPK-010 REQ-SPK-011 REQ-SPK-013
+# @manual_section Package manager v2 trust policy, SPK bundle install, rollback & uninstall
+
+use std.spec.*
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.common.crypto.ml_dsa.{ml_dsa_keygen_87, ml_dsa_sign_external_87}
+use std.common.crypto.purpose.{
+    TaggedDigest, ReleaseManifestV1,
+    sign_release_manifest_ml_dsa_87
+}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use app.pkg.digest_contract.{
+    PackageDigestRef, package_object_path_v2, dual_archive_hasher_v2_new
+}
+use app.pkg.registry_trust_v2.{
+    RegistryTrustFloorV2, SpkReleaseMetadataV2, SpkTrustKeysV2,
+    default_v2_trust_floor, trust_floor_v2_to_sdn, trust_floor_v2_from_sdn,
+    spk_metadata_v2_to_release_manifest,
+    verify_spk_release_v2_from_digest, verify_registry_root_rotation_v2,
+    registry_root_rotation_transcript_v2
+}
+
+fn _lst_to_u8(lst: list) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < (lst.len() as i64):
+        out.push(((lst[i] as i64) & 0xFF).to_u8())
+        i = i + 1
+    out
+
+fn _u8_to_lst(data: [u8]) -> list:
+    var out = []
+    var i: u64 = 0
+    while i < data.len():
+        out.push(data[i].to_i64() & 0xFF)
+        i = i + 1
+    out
+
+describe "Package manager v2 digest contract, trust floor, and dual-root rotation":
+    it "derives sha256 and sha512 in one pass and refuses v1 downgrade after v2 floor":
+        val payload = text_to_bytes_linear("canonical-spk-archive-bytes")
+        var hasher = dual_archive_hasher_v2_new()
+        hasher.update(payload).unwrap()
+        val dual = hasher.finalize().unwrap()
+
+        val p512 = package_object_path_v2(PackageDigestRef(algo: "sha512", hex: dual.sha512_hex), ".spk").unwrap()
+        expect(p512).to_start_with("objects/sha512/")
+
+        val floor = default_v2_trust_floor(5, 10)
+        val floor_sdn = trust_floor_v2_to_sdn(floor)
+        val roundtrip_floor = trust_floor_v2_from_sdn(text_to_bytes_linear(floor_sdn)).unwrap()
+        expect(roundtrip_floor.min_schema_version).to_equal(2)
+        expect(roundtrip_floor.required_sig_suite).to_equal("ml-dsa-87")
+
+        var xi = []
+        var i = 0
+        while i < 32:
+            xi.push(i + 11)
+            i = i + 1
+        val kp = ml_dsa_keygen_87(xi)
+        val pk = _lst_to_u8(kp.0)
+        val sk = _lst_to_u8(kp.1)
+        val keys = SpkTrustKeysV2(expected_key_id: "key-v2", ed25519_pk: [], ml_dsa_87_pk: pk)
+
+        val meta = SpkReleaseMetadataV2(
+            schema_version: 2,
+            registry: "simple.official",
+            package_name: "@alice/sdk",
+            version: "1.0.0",
+            kind: "app",
+            role: "installer",
+            entry_point: "bin/simple",
+            target: "aarch64-unknown-linux-gnu",
+            profile: "release",
+            expires_unix_seconds: 2000000000,
+            snapshot_generation: 5,
+            rollback_epoch: 10,
+            outer_digest: TaggedDigest(algo: "sha512", hex: dual.sha512_hex),
+            outer_length: dual.byte_length,
+            inner_digest: TaggedDigest(algo: "sha512", hex: dual.sha512_hex),
+            inner_length: dual.byte_length,
+            inner_sha256_alias: Some(dual.sha256_hex),
+            closure_digests: [],
+            signer_role: "release-signer",
+            sig_algo: "ml-dsa-87",
+            key_id: "key-v2",
+            revoked_key_ids: []
+        )
+        val rel_m = spk_metadata_v2_to_release_manifest(meta)
+        val sig = sign_release_manifest_ml_dsa_87(sk, rel_m, [4u8; 32]).unwrap()
+
+        val ok_v = verify_spk_release_v2_from_digest(
+            meta, floor, keys, "simple.official", "@alice/sdk", "installer",
+            "aarch64-unknown-linux-gnu", 1800000000, [], sig, dual
+        ).unwrap()
+        expect(ok_v.measured_sha512).to_equal(dual.sha512_hex)
+
+        # Downgrade checks: schema v1, ed25519 suite under ml-dsa-87 floor, revoked key, stale snapshot
+        var meta_v1 = meta
+        meta_v1.schema_version = 1
+        expect(verify_spk_release_v2_from_digest(
+            meta_v1, floor, keys, "simple.official", "@alice/sdk", "installer",
+            "aarch64-unknown-linux-gnu", 1800000000, [], sig, dual
+        ).is_err()).to_equal(true)
+
+        var meta_ed = meta
+        meta_ed.sig_algo = "ed25519"
+        expect(verify_spk_release_v2_from_digest(
+            meta_ed, floor, keys, "simple.official", "@alice/sdk", "installer",
+            "aarch64-unknown-linux-gnu", 1800000000, [], sig, dual
+        ).is_err()).to_equal(true)
+
+        var meta_rev = meta
+        meta_rev.revoked_key_ids = ["key-v2"]
+        expect(verify_spk_release_v2_from_digest(
+            meta_rev, floor, keys, "simple.official", "@alice/sdk", "installer",
+            "aarch64-unknown-linux-gnu", 1800000000, [], sig, dual
+        ).is_err()).to_equal(true)
+
+        var meta_stale = meta
+        meta_stale.snapshot_generation = 4
+        expect(verify_spk_release_v2_from_digest(
+            meta_stale, floor, keys, "simple.official", "@alice/sdk", "installer",
+            "aarch64-unknown-linux-gnu", 1800000000, [], sig, dual
+        ).is_err()).to_equal(true)
+
+    it "verifies dual Ed25519 + ML-DSA-87 registry root rotation":
+        val old_seed = [8u8; 32]
+        val old_pair = pure_ed25519_keypair_from_seed(old_seed)
+        val old_pk = old_pair.1
+
+        var xi = []
+        var i = 0
+        while i < 32:
+            xi.push(i + 17)
+            i = i + 1
+        val new_kp = ml_dsa_keygen_87(xi)
+        val new_pk = _lst_to_u8(new_kp.0)
+        val new_sk = _lst_to_u8(new_kp.1)
+
+        val transcript = registry_root_rotation_transcript_v2("simple.official", 2, old_pk, new_pk)
+        val old_sig = pure_ed25519_sign(old_seed, old_pk, transcript)
+        val ctx = _u8_to_lst(crypto_text_to_bytes("simple-pkg-registry-v2-root-rotation"))
+        val new_sig = _lst_to_u8(ml_dsa_sign_external_87(_u8_to_lst(new_sk), _u8_to_lst(transcript), ctx, _u8_to_lst([6u8; 32])))
+
+        val rotated_epoch = verify_registry_root_rotation_v2(
+            "simple.official", 1, 2, old_pk, new_pk, old_sig, new_sig
+        ).unwrap()
+        expect(rotated_epoch).to_equal(2)
+        expect(verify_registry_root_rotation_v2(
+            "simple.official", 2, 2, old_pk, new_pk, old_sig, new_sig
+        ).is_err()).to_equal(true)

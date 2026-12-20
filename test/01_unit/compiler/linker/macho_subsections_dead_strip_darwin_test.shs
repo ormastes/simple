@@ -1,0 +1,79 @@
+#!/bin/sh
+# Native macOS Mach-O .subsections_via_symbols + -Wl,-dead_strip verification for
+# compatibility_aliases_retained_unreachable_targets_2026-07-19.
+set -eu
+
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    Darwin) ;;
+    *)
+        echo "SKIP: Mach-O -Wl,-dead_strip test runs only on Darwin (got $(uname -s 2>/dev/null || echo unknown))"
+        exit 0
+        ;;
+esac
+
+command -v clang >/dev/null 2>&1 || { echo "ERROR: clang required" >&2; exit 2; }
+command -v nm >/dev/null 2>&1 || { echo "ERROR: nm required" >&2; exit 2; }
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/macho_dead_strip.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+cat >"$TMP/aliases.S" <<'EOF'
+.text
+.p2align 2
+.globl _real_target
+_real_target:
+#if defined(__aarch64__)
+    mov w0, #0
+    ret
+#elif defined(__x86_64__)
+    xorl %eax, %eax
+    ret
+#else
+#error "unsupported Darwin architecture"
+#endif
+
+.p2align 2
+.globl _compat_alias_live
+_compat_alias_live:
+#if defined(__aarch64__)
+    b _real_target
+#elif defined(__x86_64__)
+    jmp _real_target
+#endif
+
+.p2align 2
+.globl _compat_alias_dead
+_compat_alias_dead:
+#if defined(__aarch64__)
+    bl _nonexistent_missing_target
+    ret
+#elif defined(__x86_64__)
+    callq _nonexistent_missing_target
+    ret
+#endif
+
+.subsections_via_symbols
+EOF
+
+cat >"$TMP/main.c" <<'EOF'
+extern int compat_alias_live(void);
+int main(void) {
+    return compat_alias_live();
+}
+EOF
+
+clang -c "$TMP/aliases.S" -o "$TMP/aliases.o"
+clang -c "$TMP/main.c" -o "$TMP/main.o"
+clang "$TMP/main.o" "$TMP/aliases.o" -Wl,-dead_strip -o "$TMP/test_bin"
+
+if nm "$TMP/test_bin" | grep -E "(_compat_alias_dead|_nonexistent_missing_target)" >/dev/null 2>&1; then
+    echo "FAIL: dead alias or missing target symbol retained in linked Mach-O binary" >&2
+    nm "$TMP/test_bin" >&2
+    exit 1
+fi
+
+rc=0
+"$TMP/test_bin" || rc=$?
+[ "$rc" -eq 0 ] || { echo "FAIL: linked Mach-O binary exited $rc" >&2; exit 1; }
+
+echo "PASS: Mach-O .subsections_via_symbols + -Wl,-dead_strip stripped dead compatibility alias (_compat_alias_dead) and executed cleanly (rc=0)"

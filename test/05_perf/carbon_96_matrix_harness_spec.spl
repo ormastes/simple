@@ -1,0 +1,158 @@
+"""
+# Carbon 96-Item Automated SDN/JSON Benchmark Matrix Harness Spec
+
+**Feature IDs:** #PERF-CARBON-96-HARNESS
+**Category:** Performance / Benchmark Harness
+**Status:** Active
+**Plan:** doc/03_plan/compiler/perf/native_interp_jit_loader_performance_optimization_2026-12-05.md
+
+## Overview
+
+Verifies the CLI contract, producer-identity separation, checksum verification,
+SDN-by-default output, explicit JSON export (`--format json`), and axis filtering
+of `scripts/perf/run-carbon-96-matrix.shs`.
+"""
+
+# @manual_section: Carbon 96-item automated SDN/JSON benchmark harness
+# @tag: perf, benchmark, cross-language, carbon, sdn, json
+
+use std.spec.{describe, context, it, step, expect}
+use std.io_runtime.{process_run, file_exists, file_read, file_delete}
+use std.common.json.parser.{json_parse}
+use std.common.json.serializer.{json_serialize}
+
+val HARNESS = "scripts/perf/run-carbon-96-matrix.shs"
+val SPEC_SDN_OUT = "build/test-artifacts/05_perf/carbon_96_matrix/spec_smoke_default.sdn"
+val SPEC_JSON_OUT = "build/test-artifacts/05_perf/carbon_96_matrix/spec_smoke_export.json"
+val SPEC_AXIS_OUT = "build/test-artifacts/05_perf/carbon_96_matrix/spec_smoke_libs.sdn"
+
+describe "Carbon 96-Item Benchmark Matrix Harness":
+    context "CLI contract and input validation":
+        it "prints usage with all options, axes, and producer identities on --help":
+            step("Invoke the benchmark harness with --help")
+            val (stdout, stderr, code) = process_run("sh", [HARNESS, "--help"])
+            expect(code).to_equal(0)
+            expect(stdout).to_contain("--axis all|interp|compiler|loader|libs")
+            expect(stdout).to_contain("--smoke")
+            expect(stdout).to_contain("--format sdn|json")
+            expect(stdout).to_contain("--out PATH")
+            expect(stdout).to_contain("simple-c-rt")
+            expect(stdout).to_contain("simple-selfhost-native")
+            expect(stdout).to_contain("simple-seed-interp")
+            expect(stdout).to_contain("c-gcc-o3")
+            expect(stdout).to_contain("rust-o")
+            expect(stdout).to_contain("java21-cold")
+            expect(stdout).to_contain("java21-warm")
+            expect(stdout).to_contain("python3")
+            expect(stdout).to_contain("bun")
+
+        it "rejects invalid --axis and --format values with exit code 2":
+            step("Reject an unknown benchmark axis")
+            val (ax_out, ax_err, ax_code) = process_run("sh", [HARNESS, "--axis", "bogus"])
+            expect(ax_code).to_equal(2)
+            expect(ax_err).to_contain("error=invalid_axis")
+
+            step("Reject an unsupported output format")
+            val (fmt_out, fmt_err, fmt_code) = process_run("sh", [HARNESS, "--format", "yaml"])
+            expect(fmt_code).to_equal(2)
+            expect(fmt_err).to_contain("error=invalid_format")
+
+    context "SDN default and explicit JSON smoke receipts":
+        it "produces a valid SDN receipt by default in --smoke mode with all 4 axes and 10 producer tags":
+            step("Run --smoke without --format to confirm SDN is the default")
+            val (stdout, stderr, code) = process_run("sh", [
+                HARNESS, "--smoke", "--runs", "1", "--warmups", "0", "--out", SPEC_SDN_OUT
+            ])
+            expect(code).to_equal(0)
+            expect(stdout).to_contain("carbon-96-matrix: status=ok format=sdn axis=all mode=smoke")
+            expect(stdout).to_contain("failed=0")
+            expect(file_exists(SPEC_SDN_OUT)).to_equal(true)
+
+            step("Inspect SDN receipt headers, producer table, and 4-axis checksum-verified metrics")
+            val body = file_read(SPEC_SDN_OUT)
+            expect(body).to_contain("schema: \"carbon-96-matrix-v1\"")
+            expect(body).to_contain("format: \"sdn\"")
+            expect(body).to_contain("catalog_items: 96")
+            expect(body).to_contain("mode: \"smoke\"")
+            expect(body).to_contain("producers |producer, status, admission, binary_path, sha256, version, reason|")
+            expect(body).to_contain("metrics |item_id, workload, axis, producer, boundary, status, samples, p50_ms, p95_ms, peak_rss_kib, checksum_expected, checksum_actual, checksum_ok, reason|")
+
+            # Verify all 10 explicit producer identities appear in the receipt
+            expect(body).to_contain("    simple-c-rt, ")
+            expect(body).to_contain("    simple-selfhost-native, ")
+            expect(body).to_contain("    simple-seed-interp, ")
+            expect(body).to_contain("    c-gcc-o3, ")
+            expect(body).to_contain("    rust-o, ")
+            expect(body).to_contain("    go, ")
+            expect(body).to_contain("    java21-cold, ")
+            expect(body).to_contain("    java21-warm, ")
+            expect(body).to_contain("    python3, ")
+            expect(body).to_contain("    bun, ")
+
+            # Verify representative items from all 4 axes executed and passed checksums
+            expect(body).to_contain("    CMP-INT-01, interp_noop, interp, ")
+            expect(body).to_contain("    CMP-INT-03, interp_int_loop, interp, ")
+            expect(body).to_contain("    CMP-CMP-05, native_sort_i64_rev, compiler, ")
+            expect(body).to_contain("    CMP-CMP-07, native_array_push_sum, compiler, ")
+            expect(body).to_contain("    CMP-LDR-19, loader_cli_version, loader, ")
+            expect(body).to_contain("    CMP-LDR-02, loader_smf_semantic_hash, loader, ")
+            expect(body).to_contain("    CMP-LIB-11, libs_algo_dedup_sort, libs, ")
+            expect(body).to_contain("    CMP-LIB-14, libs_sha256_bytes, libs, ")
+            expect(body).to_contain(", complete, ")
+            expect(body).to_contain(", true, \"measured\"")
+
+            # Unavailable rows must not fabricate numeric metrics
+            if body.contains("    bun, unavailable,"):
+                expect(body).to_contain("bun, fresh-process, unavailable, 0, unavailable, unavailable, unavailable,")
+
+            val _ = file_delete(SPEC_SDN_OUT)
+
+        it "exports valid structured JSON only when --format json is explicitly requested":
+            step("Run --smoke with explicit --format json")
+            val (stdout, stderr, code) = process_run("sh", [
+                HARNESS, "--smoke", "--format", "json", "--runs", "1", "--warmups", "0", "--out", SPEC_JSON_OUT
+            ])
+            expect(code).to_equal(0)
+            expect(stdout).to_contain("carbon-96-matrix: status=ok format=json axis=all mode=smoke")
+            expect(stdout).to_contain("failed=0")
+            expect(file_exists(SPEC_JSON_OUT)).to_equal(true)
+
+            step("Parse exported JSON and verify schema, producer identities, and null-on-unavailable discipline")
+            val raw = file_read(SPEC_JSON_OUT)
+            expect(raw).to_contain("\"schema\": \"carbon-96-matrix-v1\"")
+            expect(raw).to_contain("\"format\": \"json\"")
+            expect(raw).to_contain("\"catalog_items\": 96")
+            expect(raw).to_contain("\"producers\": [")
+            expect(raw).to_contain("\"metrics\": [")
+            expect(raw).to_contain("\"producer\": \"simple-c-rt\"")
+            expect(raw).to_contain("\"producer\": \"simple-selfhost-native\"")
+            expect(raw).to_contain("\"producer\": \"simple-seed-interp\"")
+            expect(raw).to_contain("\"producer\": \"java21-warm\"")
+            expect(raw).to_contain("\"checksum_ok\": true")
+            if raw.contains("\"producer\": \"bun\", \"status\": \"unavailable\""):
+                expect(raw).to_contain("\"p50_ms\": null, \"p95_ms\": null, \"peak_rss_kib\": null")
+
+            val parsed = json_parse(raw)
+            val roundtrip = json_serialize(parsed)
+            expect(roundtrip).to_contain("\"schema\":\"carbon-96-matrix-v1\"")
+            expect(roundtrip).to_contain("\"format\":\"json\"")
+            expect(roundtrip).to_contain("\"catalog_items\":96")
+
+            val _ = file_delete(SPEC_JSON_OUT)
+
+        it "filters execution strictly to the requested --axis":
+            step("Run --axis libs --smoke and confirm only Axis 4 metrics are emitted")
+            val (stdout, stderr, code) = process_run("sh", [
+                HARNESS, "--axis", "libs", "--smoke", "--runs", "1", "--warmups", "0", "--out", SPEC_AXIS_OUT
+            ])
+            expect(code).to_equal(0)
+            expect(stdout).to_contain("format=sdn axis=libs mode=smoke")
+            val body = file_read(SPEC_AXIS_OUT)
+            expect(body).to_contain("axis: \"libs\"")
+            expect(body).to_contain("    CMP-LIB-11, libs_algo_dedup_sort, libs, ")
+            expect(body).to_contain("    CMP-LIB-14, libs_sha256_bytes, libs, ")
+            expect(body.contains("CMP-INT-01")).to_equal(false)
+            expect(body.contains("CMP-CMP-05")).to_equal(false)
+            expect(body.contains("CMP-LDR-19")).to_equal(false)
+
+            val _ = file_delete(SPEC_AXIS_OUT)

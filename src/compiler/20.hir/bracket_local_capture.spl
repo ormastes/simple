@@ -1,0 +1,242 @@
+"""Typed bracket predicates with ordered lexical primitive capture evidence."""
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirParam}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolTable, SymbolKind, ScopeKind}
+use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+
+pub struct BracketLocalCapture:
+    symbol: SymbolId
+    type_: HirType
+
+fn operand_symbol(value: HirExpr) -> SymbolId:
+    match value.kind:
+        case HirExprKind.Var(id) | HirExprKind.NamedVar(id, _): id
+        case _: SymbolId(id: -1)
+
+# @allow(primitive_api) Tests whether a comparison preserves the portable typed-query contract.
+pub fn bracket_comparison_types(op: HirBinOp, left: HirTypeKind, right: HirTypeKind) -> bool:
+    val equality = op == HirBinOp.Eq or op == HirBinOp.NotEq
+    if not equality and op != HirBinOp.Lt and op != HirBinOp.LtEq and op != HirBinOp.Gt and op != HirBinOp.GtEq: return false
+    match (left, right):
+        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): true
+        case (HirTypeKind.Float(_), HirTypeKind.Float(_)): true
+        case (HirTypeKind.Bool, HirTypeKind.Bool) | (HirTypeKind.Str, HirTypeKind.Str) |
+                (HirTypeKind.Char, HirTypeKind.Char): equality
+        case _: false
+
+pub fn bracket_capture_operand(body: HirExpr, row: HirParam) -> BracketLocalCapture?:
+    if row.is_mutable or not row.name.starts_with(":collection-row:"): return None
+    match body.kind:
+        case HirExprKind.Binary(op, left, right):
+            var field = left
+            var variable = right
+            if operand_symbol(left).is_valid():
+                field = right
+                variable = left
+            val id = operand_symbol(variable)
+            if not id.is_valid() or id.id == row.symbol.id or not field.has_type_: return None
+            match field.kind:
+                case HirExprKind.Field(_, _, _):
+                    if bracket_operand_kind(field, row.symbol) == HirTypeKind.Error: return None
+                case _: return None
+            if not bracket_comparison_types(op, field.type_.kind, field.type_.kind): return None
+            if variable.has_type_ and not hir_types_equal(variable.type_, field.type_): return None
+            Some(BracketLocalCapture(symbol: id, type_: field.type_))
+        case _: None
+
+fn bracket_optional_primitive(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Optional(inner):
+            match inner.kind:
+                case HirTypeKind.Str | HirTypeKind.Bool | HirTypeKind.Char: true
+                case HirTypeKind.Int(width, _): width == 8 or width == 16 or width == 32 or width == 64
+                case HirTypeKind.Float(width): width == 32 or width == 64
+                case _: false
+        case _: false
+
+fn bracket_field_root(base: HirExpr, row: SymbolId) -> bool:
+    var cursor = base
+    while true:
+        match cursor.kind:
+            case HirExprKind.Field(parent, _, _): cursor = parent
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _): return sym.id == row.id
+            case _: return false
+    false
+
+fn bracket_text_literal(value: HirExpr) -> bool:
+    match value.kind:
+        case HirExprKind.StringLit(_, parts):
+            if val items = parts: return items.len() == 0
+            true
+        case _: false
+
+# @allow(primitive_api) Preserves the HIR integer payload while validating explicit U32 bounds.
+pub fn bracket_explicit_u32_literal(expression: HirExpr) -> i64?:
+    val number: i64 = match expression.kind:
+        case HirExprKind.IntLit(value, suffix):
+            if (suffix ?? "") != "u32": return None
+            value
+        case HirExprKind.Cast(operand, target):
+            # The flat AST bridge represents a suffixed source literal as a
+            # primitive cast. Admit only a directly representable integer.
+            match target.kind:
+                case HirTypeKind.Int(32, false): ()
+                case _: return None
+            match operand.kind:
+                case HirExprKind.IntLit(value, suffix):
+                    if suffix.?: return None
+                    value
+                case _: return None
+        case _: return None
+    if number < 0 or number > 4294967295: return None
+    Some(number)
+
+pub fn bracket_default_kind(field: HirExpr, fallback: HirExpr, row: SymbolId) -> HirTypeKind:
+    if not field.has_type_: return HirTypeKind.Error
+    match (field.kind, field.type_.kind):
+        case (HirExprKind.Field(base, _, _), HirTypeKind.Optional(payload)):
+            if not bracket_field_root(base, row): return HirTypeKind.Error
+            match (payload.kind, fallback.kind):
+                case (HirTypeKind.Int(32, false), _):
+                    if bracket_explicit_u32_literal(fallback).is_some(): payload.kind else: HirTypeKind.Error
+                case (HirTypeKind.Bool, HirExprKind.BoolLit(_)): HirTypeKind.Bool
+                case (HirTypeKind.Str, HirExprKind.StringLit(_, _)):
+                    if bracket_text_literal(fallback): HirTypeKind.Str else: HirTypeKind.Error
+                case _: HirTypeKind.Error
+        case _: HirTypeKind.Error
+
+# @allow(primitive_api) Tests whether this predicate is an admitted row-field presence comparison.
+pub fn bracket_presence_comparison(op: HirBinOp, left: HirExpr, right: HirExpr, row: SymbolId) -> bool:
+    if op != HirBinOp.Eq and op != HirBinOp.NotEq: return false
+    val field = match (left.kind, right.kind):
+        case (HirExprKind.Field(_, _, _), HirExprKind.NilLit): left
+        case (HirExprKind.NilLit, HirExprKind.Field(_, _, _)): right
+        case _: return false
+    if not field.has_type_ or not bracket_optional_primitive(field.type_): return false
+    match field.kind:
+        case HirExprKind.Field(base, _, _): bracket_field_root(base, row)
+        case _: false
+
+# The flat AST represents a primitive suffix as a cast around the literal.
+# Leave the original Neg and cast in HIR so normal width/rounding rules apply.
+pub fn bracket_negated_literal_kind(value: HirExpr) -> HirTypeKind:
+    match value.kind:
+        case HirExprKind.IntLit(_, None): HirTypeKind.Int(64, true)
+        case HirExprKind.FloatLit(_, None) | HirExprKind.FloatLexeme(_, None): HirTypeKind.Float(64)
+        case HirExprKind.Cast(literal, target):
+            match literal.kind:
+                case HirExprKind.IntLit(_, None):
+                    if target.kind == HirTypeKind.Int(8, true) or target.kind == HirTypeKind.Int(16, true) or
+                            target.kind == HirTypeKind.Int(32, true) or target.kind == HirTypeKind.Int(64, true):
+                        return target.kind
+                case HirExprKind.FloatLit(_, None) | HirExprKind.FloatLexeme(_, None):
+                    if target.kind == HirTypeKind.Float(32) or target.kind == HirTypeKind.Float(64): return target.kind
+                case _: ()
+            HirTypeKind.Error
+        case _: HirTypeKind.Error
+
+fn bracket_operand_kind(expr: HirExpr, row: SymbolId) -> HirTypeKind:
+    match expr.kind:
+        case HirExprKind.Unary(HirUnaryOp.Neg, value): bracket_negated_literal_kind(value)
+        case HirExprKind.Field(base, _, _):
+            if not expr.has_type_ or not bracket_field_root(base, row): return HirTypeKind.Error
+            expr.type_.kind
+        case HirExprKind.BoolLit(_): HirTypeKind.Bool
+        case HirExprKind.StringLit(_, _):
+            if bracket_text_literal(expr): HirTypeKind.Str else: HirTypeKind.Error
+        case HirExprKind.CharLit(_): HirTypeKind.Char
+        case HirExprKind.IntLit(_, _): HirTypeKind.Int(64, true)
+        case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): HirTypeKind.Float(64)
+        case HirExprKind.Cast(value, target):
+            match (value.kind, target.kind):
+                case (HirExprKind.IntLit(_, _), HirTypeKind.Int(_, _)): target.kind
+                case (HirExprKind.FloatLit(_, _), HirTypeKind.Float(_)): target.kind
+                case (HirExprKind.FloatLexeme(_, _), HirTypeKind.Float(width)):
+                    if width == 32 or width == 64: target.kind else: HirTypeKind.Error
+                case _: HirTypeKind.Error
+        case HirExprKind.NullCoalesce(field, fallback):
+            val payload = bracket_default_kind(field, fallback, row)
+            if expr.has_type_ and expr.type_.kind == payload: return payload
+            HirTypeKind.Error
+        case _: HirTypeKind.Error
+
+fn bracket_literal_leaf(expr: HirExpr, row: SymbolId) -> bool:
+    match expr.kind:
+        case HirExprKind.NullCoalesce(field, fallback):
+            bracket_operand_kind(expr, row) == HirTypeKind.Bool
+        case HirExprKind.Binary(op, left, right):
+            if bracket_presence_comparison(op, left, right, row): return true
+            bracket_comparison_types(op, bracket_operand_kind(left, row), bracket_operand_kind(right, row))
+        case HirExprKind.BoolLit(_): true
+        case HirExprKind.Field(_, _, _):
+            bracket_operand_kind(expr, row) == HirTypeKind.Bool
+        case _: false
+
+fn captures_are_lexical(row: HirParam, captured: [BracketLocalCapture], symbols: SymbolTable) -> bool:
+    val binder = symbols.get_symbol_raw(row.symbol.id)
+    if not binder.?: return false
+    val row_symbol = binder.unwrap()
+    if row_symbol.kind != SymbolKind.Parameter or row_symbol.name != row.name or row_symbol.is_mutable or not row_symbol.type_.?: return false
+    if not hir_types_equal(row_symbol.type_.unwrap(), row.type_): return false
+    val scope_id = row_symbol.scope.id
+    if not symbols.scopes.has(scope_id): return false
+    val lambda_scope = symbols.scopes[scope_id]
+    if lambda_scope.kind != ScopeKind.Function: return false
+    var ancestors: Dict<i64, bool> = {}
+    var enclosing = lambda_scope.parent
+    var child = scope_id
+    while enclosing.?:
+        val index = enclosing.unwrap().id
+        if index < 0 or index >= child or not symbols.scopes.has(index): return false
+        child = index
+        val scope = symbols.scopes[index]
+        if scope.kind == ScopeKind.Module: break
+        ancestors[index] = scope.kind == ScopeKind.Function
+        if scope.kind == ScopeKind.Function: break
+        enclosing = scope.parent
+    for capture in captured:
+        val local = symbols.get_symbol_raw(capture.symbol.id)
+        if not local.?: return false
+        val declared = local.unwrap()
+        if declared.kind != SymbolKind.Variable and declared.kind != SymbolKind.Parameter: return false
+        if declared.is_mutable or not declared.type_.? or not ancestors.has(declared.scope.id): return false
+        if declared.kind == SymbolKind.Parameter and not ancestors[declared.scope.id]: return false
+        if not hir_types_equal(declared.type_.unwrap(), capture.type_): return false
+    true
+
+pub fn bracket_predicate_captures(body: HirExpr, row: HirParam, symbols: SymbolTable? = None) -> [BracketLocalCapture]?:
+    if row.is_mutable or row.symbol.id < 0 or not row.name.starts_with(":collection-row:"): return None
+    var work = [body]
+    var result: [BracketLocalCapture] = []
+    var seen: Dict<i64, HirType> = {}
+    while work.len() > 0:
+        val term = work.pop().unwrap()
+        match term.kind:
+            case HirExprKind.Binary(HirBinOp.And, left, right) | HirExprKind.Binary(HirBinOp.Or, left, right):
+                work.push(right)
+                work.push(left)
+            case HirExprKind.Unary(HirUnaryOp.Not, operand): work.push(operand)
+            case _:
+                if val capture = bracket_capture_operand(term, row):
+                    if seen.has(capture.symbol.id):
+                        if not hir_types_equal(seen[capture.symbol.id], capture.type_): return None
+                    else:
+                        seen[capture.symbol.id] = capture.type_
+                        result.push(capture)
+                elif not bracket_literal_leaf(term, row.symbol): return None
+    if result.len() > 0 and symbols.?:
+        if not captures_are_lexical(row, result, symbols.unwrap()): return None
+    Some(result)
+
+# @allow(primitive_api) Tests whether the HIR captures match the proven symbols in order.
+pub fn bracket_capture_ids_match(parameters: [BracketLocalCapture], ids: [SymbolId]) -> bool:
+    if parameters.len() != ids.len(): return false
+    for i in 0..ids.len():
+        if parameters[i].symbol.id != ids[i].id: return false
+    true
+
+pub fn bracket_declared_capture(body: HirExpr, row: HirParam, symbols: SymbolTable) -> BracketLocalCapture?:
+    val captured = bracket_predicate_captures(body, row, Some(symbols))
+    if captured.is_none(): return None
+    val values = captured.unwrap()
+    if values.len() == 1: Some(values[0]) else: None

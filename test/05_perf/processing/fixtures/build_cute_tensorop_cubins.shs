@@ -1,0 +1,73 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 3 ]; then
+    echo "usage: sh $0 NEW_OUTPUT_DIRECTORY PINNED_CUTLASS_TREE PINNED_WHEELHOUSE" >&2
+    exit 64
+fi
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+cutlass=$(CDPATH= cd -- "$2" && pwd)
+wheelhouse=$(CDPATH= cd -- "$3" && pwd)
+python_path=${CUTE_TENSOROP_PYTHON:?set the path of Python 3.12 in the pinned private CuTe venv}
+python=$(command -v "$python_path")
+cuda=$(CDPATH= cd -- "${CUDA_TOOLKIT_PATH:-/usr/local/cuda}" && pwd)
+driver=$cuda/targets/sbsa-linux/lib/stubs/libcuda.so
+cuobjdump=$cuda/bin/cuobjdump
+example=$cutlass/examples/python/CuTeDSL/ampere/tensorop_gemm.py
+generator=$here/cute_tensorop_generate.py
+lock=$here/cute_tensorop_wheels.sha256
+
+test "$(uname -m)" = aarch64
+"$python" -IB -c 'import sys; assert sys.version_info[:2] == (3, 12) and sys.prefix != sys.base_prefix'
+test "$(git -C "$cutlass" rev-parse HEAD)" = 4faf1a1568cf1e4ad8ff71846a13e16f2a6a6f6b
+printf '%s  %s\n' 519293cabca35ff39def86c77315390fb78f7ba24471e44dbc00a7075511bb18 "$example" |
+    sha256sum --strict --quiet -c -
+printf '%s  %s\n' 515b18d41fb46642778b8fca3536d411e120d4a593f744eb331d90b7560e289b "$driver" |
+    sha256sum --strict --quiet -c -
+
+mkdir -- "$1"
+output=$(CDPATH= cd -- "$1" && pwd)
+mkdir "$output/source" "$output/stub"
+ln -s -- "$driver" "$output/stub/libcuda.so.1"
+(cd "$wheelhouse" && sha256sum --strict -c "$lock") >"$output/wheels.verified"
+env -u LD_PRELOAD -u LD_AUDIT timeout --kill-after=5s 60s \
+    "$python" -IB "$generator" verify "$wheelhouse" "$lock"
+"$python" -IB "$generator" prepare "$example" "$output/source/tensorop_gemm.py"
+"$cuda/bin/nvcc" --version >"$output/nvcc.version"
+grep -q 'release 13\.0, V13\.0\.88' "$output/nvcc.version"
+git -C "$repo" rev-parse HEAD >"$output/source-head"
+
+for mode in plain relu; do
+    stage=$output/$mode
+    mkdir "$stage"
+    # The producer can resolve only the pinned toolkit driver stub. Trace
+    # device-node accesses independently of the cubin identity check.
+    env -i PATH="$PATH" CUDA_VISIBLE_DEVICES= LD_LIBRARY_PATH="$output/stub" \
+        CUTE_DSL_KEEP_IR=1 CUTE_DSL_DUMP_DIR="$stage" CUTE_DSL_CACHE_DIR="$stage/cache" \
+        timeout --kill-after=5s 60s strace -f -e trace=open,openat,openat2 \
+            -o "$stage/open.trace" "$python" -IB "$generator" generate "$output/source" "$stage" "$mode" \
+            >"$stage/producer.log" 2>&1
+    awk -v stub="$output/stub/libcuda.so.1" '
+        /"[^"]*libcuda\.so[^"]*".* = [0-9]+$/ {
+            if (index($0, "\"" stub "\"")) loaded++; else foreign++;
+        }
+        END { if (!loaded || foreign) exit 1 }
+    ' "$stage/open.trace"
+    if grep -Eq '"/dev/(nvidia|dri/)' "$stage/open.trace"; then
+        echo "CuTe compile-only producer attempted a GPU device-node open" >&2
+        exit 1
+    fi
+    set -- "$stage"/*.cubin
+    test "$#" -eq 1 && test -f "$1"
+    image=$output/cute_tensorop_$mode.cubin
+    cp -- "$1" "$image"
+    expected=a7b5748c6dfa9bc6a5460ff8e82c368acd18f697e515d38c5afa5f7b3be8bf00
+    if [ "$mode" = relu ]; then expected=50efd4d89cbe8ee149a271f39c9ee47f5555700055aa2ea677182db6c397029b; fi
+    printf '%s  %s\n' "$expected" "$image" | sha256sum --strict -c -
+    "$cuobjdump" --dump-elf "$image" >"$stage/device-elf.log" 2>&1
+done
+
+sha256sum "$0" "$generator" "$lock" "$example" "$driver" "$python" "$cuobjdump" \
+    "$output/source/tensorop_gemm.py" "$output"/cute_tensorop_*.cubin >"$output/inputs.sha256"

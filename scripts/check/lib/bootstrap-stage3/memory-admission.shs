@@ -1,0 +1,1635 @@
+#!/bin/sh
+# Portable, observational Stage 3 memory admission.
+#
+# Providers return ready, blocked, or unknown.  Unknown is deliberately
+# non-blocking: an unavailable platform probe must never be converted into a
+# fabricated zero-memory reading.  The gate never signals another process.
+
+bootstrap_stage3_memory_is_uint() {
+    case "${1-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+# Read the kernel's NUL-delimited argv, not ps's flattened display string.
+# Return starttime (PID-reuse identity) and one plain -m RAM limit in KiB.
+# Complex memory backends/configuration are deliberately unsupported here.
+bootstrap_stage3_memory_qemu_identity() {
+    [ "$#" -eq 2 ] || return 1
+    bootstrap_stage3_memory_is_uint "$2" || return 1
+    perl -e '
+        use strict; use warnings;
+        my ($root, $pid) = @ARGV;
+        open my $stat, "<", "$root/$pid/stat" or exit 1;
+        my $line = <$stat>; close $stat;
+        defined($line) && $line =~ /^\Q$pid\E \(.+\) (.+)$/ or exit 1;
+        my @fields = split /\s+/, $1;
+        my $start = $fields[19];
+        defined($start) && $start =~ /^\d+$/ or exit 1;
+        open my $cmd, "<:raw", "$root/$pid/cmdline" or exit 1;
+        local $/; my $bytes = <$cmd>; close $cmd;
+        defined($bytes) && $bytes =~ /\0\z/ or exit 1;
+        my @args = split /\0/, $bytes;
+        @args && $args[0] =~ m{(?:^|/)qemu-system-[A-Za-z0-9_+-]+\z} or exit 1;
+        my $memory;
+        for (my $i = 1; $i < @args; $i++) {
+            my $arg = $args[$i];
+            $arg =~ s/^--/-/;
+            if ($arg eq "-m") {
+                !defined($memory) && $i + 1 < @args or exit 1;
+                $memory = $args[++$i];
+            } elsif ($arg =~ /^-(?:readconfig|object|numa|mem-path|mem-prealloc|qmp|monitor)(?:=|$)/ ||
+                     $arg =~ /^-m(?:=|emory)/ ||
+                     ($arg =~ /^-(?:machine|M)(?:=|$)/ &&
+                      ($arg =~ /memory-backend/ ||
+                       ($i + 1 < @args && $args[$i + 1] =~ /memory-backend/)))) {
+                exit 1;
+            }
+        }
+        defined($memory) && $memory =~ /\A([1-9][0-9]*)([mMgG]?)\z/ or exit 1;
+        my $mib = $1 * (lc($2) eq "g" ? 1024 : 1);
+        $mib > 0 && $mib <= 1048576 or exit 1;
+        print "$start|", $mib * 1024, "\n";
+    ' "$1" "$2"
+}
+
+# ps flattens argv into one string. A long-lived `sh -c` command can contain
+# the text of a native-build or bootstrap command without running either one.
+# Classify the kernel-owned executable and argument vector instead. The ps
+# display remains in the receipt for diagnosis, never as Linux authority.
+bootstrap_stage3_memory_linux_actual_kind() {
+    [ "$#" -eq 2 ] || return 1
+    bootstrap_stage3_memory_is_uint "$2" || return 1
+    perl -e '
+        use strict; use warnings;
+        my ($root, $pid) = @ARGV;
+        my $exe = readlink "$root/$pid/exe";
+        defined($exe) or exit 1;
+        $exe =~ s/ \(deleted\)\z//;
+        $exe =~ s{.*/}{};
+        open my $cmd, "<:raw", "$root/$pid/cmdline" or exit 1;
+        local $/; my $bytes = <$cmd>; close $cmd;
+        defined($bytes) && $bytes =~ /\0\z/ or exit 1;
+        my @args = split /\0/, $bytes;
+        @args or exit 1;
+        if ($exe =~ /^qemu-system-[A-Za-z0-9_+-]+$/ &&
+            $args[0] =~ m{(?:^|/)qemu-system-[A-Za-z0-9_+-]+\z}) {
+            print "qemu\n";
+        } elsif ($exe !~ /^(?:sh|bash|dash|qemu-system-[A-Za-z0-9_+-]+)$/ &&
+                 @args > 1 && $args[1] eq "native-build") {
+            print "native-build\n";
+        } elsif ($exe eq "simple" && @args > 2 && $args[1] eq "replay" &&
+                 $args[2] eq "missing-build-log.json") {
+            print "replay-chain\n";
+        } elsif ($exe =~ /^(?:sh|bash|dash)$/) {
+            my $i = 1;
+            while ($i < @args && $args[$i] =~ /^[+-]/) {
+                if ($args[$i] eq "--") {
+                    $i++; last;
+                } elsif ($args[$i] =~ /^-[A-Za-z]*c[A-Za-z]*$/ ||
+                         $args[$i] eq "--command") {
+                    print "none\n"; exit 0;
+                } elsif ($args[$i] =~ /^-[eluxn]+$/ ||
+                         $args[$i] =~ /^--(?:login|noprofile|norc|posix)$/) {
+                    $i++;
+                } elsif ($args[$i] eq "-o" || $args[$i] eq "+o") {
+                    $i += 2;
+                } else {
+                    print "uncertain\n"; exit 0;
+                }
+            }
+            if ($i < @args &&
+                $args[$i] =~ m{(?:^|/)scripts/bootstrap/bootstrap-from-scratch\.sh\z}) {
+                print "bootstrap\n";
+            } else {
+                print "none\n";
+            }
+        } else {
+            print "none\n";
+        }
+    ' "$1" "$2"
+}
+
+# Darwin cannot enforce the virtual-memory limit with ulimit -v. Keep its RSS
+# watchdog at or below both the validated Stage 3 process cap and the existing
+# process-tree cap. Reject an invalid tree cap instead of masking it with min().
+bootstrap_stage3_memory_darwin_default_cap_kib() {
+    bootstrap_stage3_darwin_floor_kib=11534336
+    bootstrap_stage3_darwin_ceil_kib=20971520
+    bootstrap_stage3_darwin_bytes=${1:-}
+    if [ -z "$bootstrap_stage3_darwin_bytes" ]; then
+        bootstrap_stage3_darwin_bytes=$(sysctl -n hw.memsize 2>/dev/null || printf '0\n')
+    fi
+    if bootstrap_stage3_memory_is_uint "$bootstrap_stage3_darwin_bytes"; then
+        while :; do
+            case "$bootstrap_stage3_darwin_bytes" in
+                0?*) bootstrap_stage3_darwin_bytes=${bootstrap_stage3_darwin_bytes#0} ;;
+                *) break ;;
+            esac
+        done
+        case "$bootstrap_stage3_darwin_bytes" in
+            0)
+                printf '%s\n' "$bootstrap_stage3_darwin_floor_kib"
+                return 0
+                ;;
+            ???????????????????*)
+                printf '%s\n' "$bootstrap_stage3_darwin_ceil_kib"
+                return 0
+                ;;
+        esac
+        if [ "$bootstrap_stage3_darwin_bytes" -gt 0 ]; then
+            bootstrap_stage3_darwin_scaled_kib=$((bootstrap_stage3_darwin_bytes / 1024 / 3))
+            if [ "$bootstrap_stage3_darwin_scaled_kib" -lt "$bootstrap_stage3_darwin_floor_kib" ]; then
+                bootstrap_stage3_darwin_scaled_kib=$bootstrap_stage3_darwin_floor_kib
+            elif [ "$bootstrap_stage3_darwin_scaled_kib" -gt "$bootstrap_stage3_darwin_ceil_kib" ]; then
+                bootstrap_stage3_darwin_scaled_kib=$bootstrap_stage3_darwin_ceil_kib
+            fi
+            printf '%s\n' "$bootstrap_stage3_darwin_scaled_kib"
+            return 0
+        fi
+    fi
+    printf '%s\n' "$bootstrap_stage3_darwin_floor_kib"
+}
+
+# Classify a non-Linux flattened ps args line by exact argv[0]/argv[1],
+# mirroring bootstrap_stage3_memory_linux_actual_kind: quote-aware tokenization,
+# login-shell (`-bash`/`-sh`/`-zsh`) safety via `--`, `env`/VAR=VAL unwrapping,
+# shell option-arg skipping (`-o`/`+o`/`-O`/`+O`/`--rcfile`/`--init-file`),
+# and `-c`/`--command`/non-shell (`grep`, etc.) exclusion.
+bootstrap_stage3_memory_posix_args_kind() {
+    [ "$#" -eq 1 ] || { printf 'none\n'; return 0; }
+    case "$1" in
+        *qemu-system-*|*native-build*|*bootstrap-from-scratch.sh*|*missing-build-log.json*) ;;
+        *) printf 'none\n'; return 0 ;;
+    esac
+    perl -e '
+        use strict; use warnings;
+        my ($cmd) = @ARGV;
+        $cmd =~ s/\A\s+//;
+        $cmd =~ s/\s+\z//;
+        my @args;
+        pos($cmd) = 0;
+        while (pos($cmd) < length($cmd)) {
+            $cmd =~ /\G\s+/gc;
+            last if pos($cmd) >= length($cmd);
+            my $tok = "";
+            while (pos($cmd) < length($cmd)) {
+                if ($cmd =~ /\G\s+/gc) {
+                    last;
+                } elsif ($cmd =~ /\G"([^"]*)"?/gc) {
+                    $tok .= $1;
+                } elsif ($cmd =~ /\G\x27([^\x27]*)\x27?/gc) {
+                    $tok .= $1;
+                } elsif ($cmd =~ /\G([^\s"\x27]+)/gc) {
+                    $tok .= $1;
+                } else {
+                    last;
+                }
+            }
+            push @args, $tok;
+        }
+        @args or do { print "none\n"; exit 0; };
+        my $arg0 = $args[0];
+        my $exe = $arg0;
+        $exe =~ s{.*/}{};
+        $exe =~ s/\A-//;
+        if ($exe eq "env") {
+            my $i = 1;
+            while ($i < @args) {
+                if ($args[$i] eq "--") {
+                    $i++; last;
+                } elsif ($args[$i] eq "-u" || $args[$i] eq "-C" ||
+                         $args[$i] eq "--unset" || $args[$i] eq "--chdir" ||
+                         $args[$i] =~ /\A-[i0S]+[uC]\z/) {
+                    $i += 2;
+                } elsif ($args[$i] =~ /\A-[i0S]+\z/ ||
+                         $args[$i] =~ /\A-[i0S]*[uC].+/ ||
+                         $args[$i] =~ /\A--(?:unset|chdir)=/ ||
+                         $args[$i] =~ /\A[A-Za-z_][A-Za-z0-9_]*=/) {
+                    $i++;
+                } else {
+                    last;
+                }
+            }
+            @args = $i < @args ? @args[$i .. $#args] : ();
+            @args or do { print "none\n"; exit 0; };
+            $arg0 = $args[0];
+            $exe = $arg0;
+            $exe =~ s{.*/}{};
+            $exe =~ s/\A-//;
+        }
+        if ($exe =~ /\Aqemu-system-[A-Za-z0-9_+-]+\z/) {
+            print "qemu\n";
+        } elsif ($exe =~ /\Asimple(?:[_-][A-Za-z0-9.+-]+)?(?:\.exe)?\z/ &&
+                 @args > 1 && $args[1] eq "native-build") {
+            print "native-build\n";
+        } elsif ($exe =~ /\Asimple(?:[_-][A-Za-z0-9.+-]+)?(?:\.exe)?\z/ &&
+                 @args > 2 && $args[1] eq "replay" &&
+                 $args[2] eq "missing-build-log.json") {
+            print "replay-chain\n";
+        } elsif ($arg0 =~ m{(?:^|/)scripts/bootstrap/bootstrap-from-scratch\.sh\z}) {
+            print "bootstrap\n";
+        } elsif ($exe =~ /\A(?:sh|bash|dash|zsh|ksh)\z/) {
+            my $i = 1;
+            while ($i < @args && $args[$i] =~ /\A[+-]/) {
+                if ($args[$i] eq "--") {
+                    $i++; last;
+                } elsif ($args[$i] =~ /\A-[A-Za-z]*c[A-Za-z]*\z/ ||
+                         $args[$i] eq "--command") {
+                    print "none\n"; exit 0;
+                } elsif ($args[$i] eq "-o" || $args[$i] eq "+o" ||
+                         $args[$i] eq "-O" || $args[$i] eq "+O" ||
+                         $args[$i] eq "--rcfile" || $args[$i] eq "--init-file") {
+                    $i += 2;
+                } elsif ($args[$i] =~ /\A-[eluxn]+\z/ ||
+                         $args[$i] =~ /\A--(?:login|noprofile|norc|posix)\z/) {
+                    $i++;
+                } else {
+                    $i++;
+                }
+            }
+            if ($i < @args &&
+                $args[$i] =~ m{(?:^|/)scripts/bootstrap/bootstrap-from-scratch\.sh\z}) {
+                print "bootstrap\n";
+            } else {
+                print "none\n";
+            }
+        } else {
+            print "none\n";
+        }
+    ' -- "$1"
+}
+
+bootstrap_stage3_memory_darwin_rss_cap_kib() {
+    [ "$#" -eq 2 ] || return 1
+    bootstrap_stage3_memory_is_uint "$1" && [ "$1" -gt 0 ] || return 1
+    # WORKAROUND (measured 2026-10-16, M4 24 GiB): stage3's single-process
+    # HIR phase peaked at 6,862,736 KiB against the old 6,835,937 hard cap
+    # and was killed mid-build. Raised to 8,388,608 KiB (8 GiB, one third of
+    # host RAM) with the measured peak as evidence; proper host-priced cap
+    # pricing follows the stage2-tests model (PR #3510 family).
+    bootstrap_stage3_memory_is_uint "$2" && [ "$2" -gt 0 ] &&
+        [ "$2" -le 20971520 ] || return 1
+    if [ "$1" -le "$2" ]; then
+        printf '%s\n' "$1"
+    else
+        printf '%s\n' "$2"
+    fi
+}
+
+# Match the other bootstrap watchdog callers. A partial inherited contract
+# selects inherit too, so the watchdog rejects it instead of minting a new one.
+bootstrap_stage3_memory_darwin_session_mode() {
+    if [ "${SIMPLE_BOOTSTRAP_SESSION_ID+x}${SIMPLE_BOOTSTRAP_SESSION_EXEC+x}" != "" ]; then
+        printf '%s\n' inherit
+    else
+        printf '%s\n' new
+    fi
+}
+
+bootstrap_stage3_memory_safe_evidence_path() {
+    [ "$#" -eq 1 ] || return 1
+    bootstrap_stage3_memory_safe_path=$1
+    bootstrap_stage3_memory_safe_parent=$(dirname -- "$bootstrap_stage3_memory_safe_path")
+    [ -d "$bootstrap_stage3_memory_safe_parent" ] &&
+        [ ! -L "$bootstrap_stage3_memory_safe_parent" ] &&
+        [ "$(bootstrap_stage3_canonical_path "$bootstrap_stage3_memory_safe_parent")" = \
+            "$bootstrap_stage3_memory_safe_parent" ] &&
+        [ ! -L "$bootstrap_stage3_memory_safe_path" ] &&
+        [ "$(bootstrap_stage3_canonical_path "$bootstrap_stage3_memory_safe_path")" = \
+            "$bootstrap_stage3_memory_safe_path" ]
+}
+
+bootstrap_stage3_memory_sanitize_text() {
+    printf '%s' "$1" | tr '\n\r' '__'
+}
+
+bootstrap_stage3_memory_epoch() {
+    date +%s 2>/dev/null
+}
+
+bootstrap_stage3_memory_earlyoom_percent_from_args() {
+    printf '%s\n' "$1" | sed -n \
+        -e 's/.*[[:space:]]-m[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+        -e 's/.*[[:space:]]-m\([0-9][0-9]*\).*/\1/p' | tail -n 1
+}
+
+bootstrap_stage3_memory_linux_earlyoom() {
+    bootstrap_stage3_memory_earlyoom_status=inactive
+    bootstrap_stage3_memory_earlyoom_percent=
+    bootstrap_stage3_memory_earlyoom_source=none
+    bootstrap_stage3_memory_earlyoom_args=${SIMPLE_BOOTSTRAP_EARLYOOM_ARGS:-}
+    bootstrap_stage3_memory_earlyoom_config=\
+${SIMPLE_BOOTSTRAP_EARLYOOM_CONFIG_PATH:-/etc/default/earlyoom}
+
+    if [ -n "${SIMPLE_BOOTSTRAP_EARLYOOM_STATUS:-}" ]; then
+        bootstrap_stage3_memory_earlyoom_status=$SIMPLE_BOOTSTRAP_EARLYOOM_STATUS
+    elif command -v pgrep >/dev/null 2>&1 && pgrep -x earlyoom >/dev/null 2>&1; then
+        bootstrap_stage3_memory_earlyoom_status=active
+    fi
+    case "$bootstrap_stage3_memory_earlyoom_status" in
+        active|inactive) ;;
+        *) return 1 ;;
+    esac
+
+    if [ -n "${SIMPLE_BOOTSTRAP_EARLYOOM_MEM_PERCENT:-}" ]; then
+        bootstrap_stage3_memory_earlyoom_percent=$SIMPLE_BOOTSTRAP_EARLYOOM_MEM_PERCENT
+        bootstrap_stage3_memory_earlyoom_source=environment
+    elif [ "$bootstrap_stage3_memory_earlyoom_status" = active ]; then
+        if [ -z "$bootstrap_stage3_memory_earlyoom_args" ] &&
+            [ -r "$bootstrap_stage3_memory_earlyoom_config" ]; then
+            bootstrap_stage3_memory_earlyoom_args=$(sed -n \
+                's/^[[:space:]]*EARLYOOM_ARGS[[:space:]]*=[[:space:]]*//p' \
+                "$bootstrap_stage3_memory_earlyoom_config" | tail -n 1)
+        fi
+        bootstrap_stage3_memory_earlyoom_percent=$( \
+            bootstrap_stage3_memory_earlyoom_percent_from_args \
+                "$bootstrap_stage3_memory_earlyoom_args")
+        if [ -n "$bootstrap_stage3_memory_earlyoom_percent" ]; then
+            bootstrap_stage3_memory_earlyoom_source=config
+        else
+            bootstrap_stage3_memory_earlyoom_percent=10
+            bootstrap_stage3_memory_earlyoom_source=earlyoom-default
+        fi
+    fi
+    if [ -n "$bootstrap_stage3_memory_earlyoom_percent" ]; then
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_earlyoom_percent" &&
+            [ "$bootstrap_stage3_memory_earlyoom_percent" -ge 1 ] &&
+            [ "$bootstrap_stage3_memory_earlyoom_percent" -le 99 ] || return 1
+    fi
+}
+
+bootstrap_stage3_memory_fixture_sample() {
+    bootstrap_stage3_memory_fixture=$1
+    bootstrap_stage3_memory_fixture_index=$2
+    [ -f "$bootstrap_stage3_memory_fixture" ] &&
+        [ ! -L "$bootstrap_stage3_memory_fixture" ] || return 1
+    bootstrap_stage3_memory_fixture_line=$(sed -n \
+        "${bootstrap_stage3_memory_fixture_index}p" "$bootstrap_stage3_memory_fixture")
+    [ -n "$bootstrap_stage3_memory_fixture_line" ] || return 1
+    IFS='|' read -r bootstrap_stage3_memory_fixture_kind \
+        bootstrap_stage3_memory_fixture_a bootstrap_stage3_memory_fixture_b \
+        bootstrap_stage3_memory_fixture_c bootstrap_stage3_memory_fixture_d \
+        bootstrap_stage3_memory_fixture_e bootstrap_stage3_memory_fixture_f <<EOF
+$bootstrap_stage3_memory_fixture_line
+EOF
+    case "$bootstrap_stage3_memory_fixture_kind" in
+        linux)
+            bootstrap_stage3_memory_provider=linux-proc-meminfo-cgroup-v2
+            bootstrap_stage3_memory_total_kib=$bootstrap_stage3_memory_fixture_a
+            bootstrap_stage3_memory_available_kib=$bootstrap_stage3_memory_fixture_b
+            bootstrap_stage3_memory_cgroup_current=$bootstrap_stage3_memory_fixture_c
+            bootstrap_stage3_memory_cgroup_max=$bootstrap_stage3_memory_fixture_d
+            bootstrap_stage3_memory_earlyoom_percent=$bootstrap_stage3_memory_fixture_e
+            bootstrap_stage3_memory_earlyoom_source=$bootstrap_stage3_memory_fixture_f
+            bootstrap_stage3_memory_earlyoom_status=active
+            ;;
+        darwin-pressure)
+            bootstrap_stage3_memory_provider=darwin-memory-pressure
+            bootstrap_stage3_memory_pressure_percent=$bootstrap_stage3_memory_fixture_a
+            ;;
+        darwin-vmstat)
+            bootstrap_stage3_memory_provider=darwin-vm-stat
+            bootstrap_stage3_memory_total_bytes=$bootstrap_stage3_memory_fixture_a
+            bootstrap_stage3_memory_page_size=$bootstrap_stage3_memory_fixture_b
+            bootstrap_stage3_memory_free_pages=$bootstrap_stage3_memory_fixture_c
+            bootstrap_stage3_memory_inactive_pages=$bootstrap_stage3_memory_fixture_d
+            bootstrap_stage3_memory_speculative_pages=$bootstrap_stage3_memory_fixture_e
+            ;;
+        freebsd)
+            bootstrap_stage3_memory_provider=freebsd-sysctl-advisory
+            bootstrap_stage3_memory_total_bytes=$bootstrap_stage3_memory_fixture_a
+            bootstrap_stage3_memory_page_size=$bootstrap_stage3_memory_fixture_b
+            bootstrap_stage3_memory_free_pages=$bootstrap_stage3_memory_fixture_c
+            bootstrap_stage3_memory_inactive_pages=$bootstrap_stage3_memory_fixture_d
+            bootstrap_stage3_memory_cache_pages=$bootstrap_stage3_memory_fixture_e
+            ;;
+        unknown)
+            bootstrap_stage3_memory_provider=unsupported
+            bootstrap_stage3_memory_reason=$(bootstrap_stage3_memory_sanitize_text \
+                "$bootstrap_stage3_memory_fixture_a")
+            bootstrap_stage3_memory_status=unknown
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+bootstrap_stage3_memory_linux_sample() {
+    bootstrap_stage3_memory_meminfo=${SIMPLE_BOOTSTRAP_MEMINFO_PATH:-/proc/meminfo}
+    [ -r "$bootstrap_stage3_memory_meminfo" ] || return 1
+    bootstrap_stage3_memory_provider=linux-proc-meminfo-cgroup-v2
+    bootstrap_stage3_memory_total_kib=$(awk '/^MemTotal:/ { print $2; exit }' \
+        "$bootstrap_stage3_memory_meminfo")
+    bootstrap_stage3_memory_available_kib=$(awk '/^MemAvailable:/ { print $2; exit }' \
+        "$bootstrap_stage3_memory_meminfo")
+    bootstrap_stage3_memory_cgroup_current=unavailable
+    bootstrap_stage3_memory_cgroup_max=max
+    bootstrap_stage3_memory_cgroup_current_path=\
+${SIMPLE_BOOTSTRAP_CGROUP_MEMORY_CURRENT_PATH:-/sys/fs/cgroup/memory.current}
+    bootstrap_stage3_memory_cgroup_max_path=\
+${SIMPLE_BOOTSTRAP_CGROUP_MEMORY_MAX_PATH:-/sys/fs/cgroup/memory.max}
+    if [ -r "$bootstrap_stage3_memory_cgroup_current_path" ] &&
+        [ -r "$bootstrap_stage3_memory_cgroup_max_path" ]; then
+        bootstrap_stage3_memory_cgroup_current=$(sed -n '1p' \
+            "$bootstrap_stage3_memory_cgroup_current_path")
+        bootstrap_stage3_memory_cgroup_max=$(sed -n '1p' \
+            "$bootstrap_stage3_memory_cgroup_max_path")
+    fi
+    bootstrap_stage3_memory_linux_earlyoom || return 1
+}
+
+bootstrap_stage3_memory_darwin_sample() {
+    bootstrap_stage3_memory_pressure_output=
+    if [ -n "${SIMPLE_BOOTSTRAP_DARWIN_MEMORY_PRESSURE_PATH:-}" ]; then
+        [ -r "$SIMPLE_BOOTSTRAP_DARWIN_MEMORY_PRESSURE_PATH" ] || return 1
+        bootstrap_stage3_memory_pressure_output=$(cat \
+            "$SIMPLE_BOOTSTRAP_DARWIN_MEMORY_PRESSURE_PATH")
+    elif command -v memory_pressure >/dev/null 2>&1; then
+        bootstrap_stage3_memory_pressure_output=$(LC_ALL=C memory_pressure -Q 2>/dev/null || true)
+    fi
+    bootstrap_stage3_memory_pressure_percent=$(printf '%s\n' \
+        "$bootstrap_stage3_memory_pressure_output" | sed -n \
+        's/.*[Ff]ree percentage:[[:space:]]*\([0-9][0-9]*\)%.*/\1/p' | tail -n 1)
+    if bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_pressure_percent"; then
+        bootstrap_stage3_memory_provider=darwin-memory-pressure
+        return 0
+    fi
+
+    command -v vm_stat >/dev/null 2>&1 && command -v sysctl >/dev/null 2>&1 || return 1
+    bootstrap_stage3_memory_vmstat=$(LC_ALL=C vm_stat 2>/dev/null) || return 1
+    bootstrap_stage3_memory_provider=darwin-vm-stat
+    bootstrap_stage3_memory_total_bytes=$(sysctl -n hw.memsize 2>/dev/null) || return 1
+    bootstrap_stage3_memory_page_size=$(printf '%s\n' "$bootstrap_stage3_memory_vmstat" |
+        sed -n '1s/.*page size of \([0-9][0-9]*\) bytes.*/\1/p')
+    bootstrap_stage3_memory_free_pages=$(printf '%s\n' "$bootstrap_stage3_memory_vmstat" |
+        awk -F: '/Pages free/ { gsub(/[^0-9]/, "", $2); print $2; exit }')
+    bootstrap_stage3_memory_inactive_pages=$(printf '%s\n' "$bootstrap_stage3_memory_vmstat" |
+        awk -F: '/Pages inactive/ { gsub(/[^0-9]/, "", $2); print $2; exit }')
+    bootstrap_stage3_memory_speculative_pages=$(printf '%s\n' "$bootstrap_stage3_memory_vmstat" |
+        awk -F: '/Pages speculative/ { gsub(/[^0-9]/, "", $2); print $2; exit }')
+}
+
+bootstrap_stage3_memory_freebsd_sample() {
+    command -v sysctl >/dev/null 2>&1 || return 1
+    bootstrap_stage3_memory_provider=freebsd-sysctl-advisory
+    bootstrap_stage3_memory_total_bytes=$(sysctl -n hw.physmem 2>/dev/null) || return 1
+    bootstrap_stage3_memory_page_size=$(sysctl -n hw.pagesize 2>/dev/null) || return 1
+    bootstrap_stage3_memory_free_pages=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null) || return 1
+    bootstrap_stage3_memory_inactive_pages=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null) || return 1
+    bootstrap_stage3_memory_cache_pages=$(sysctl -n vm.stats.vm.v_cache_count 2>/dev/null || echo 0)
+}
+
+bootstrap_stage3_memory_evaluate_linux() {
+    for bootstrap_stage3_memory_value in "$bootstrap_stage3_memory_total_kib" \
+        "$bootstrap_stage3_memory_available_kib"; do
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_value" || return 1
+    done
+    [ "$bootstrap_stage3_memory_total_kib" -gt 0 ] || return 1
+    bootstrap_stage3_memory_reserve_kib=0
+    if [ "$bootstrap_stage3_memory_earlyoom_status" = active ]; then
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_earlyoom_percent" || return 1
+        bootstrap_stage3_memory_reserve_kib=$((
+            bootstrap_stage3_memory_total_kib * bootstrap_stage3_memory_earlyoom_percent / 100))
+    fi
+    bootstrap_stage3_memory_required_kib=$((
+        bootstrap_stage3_memory_reserve_kib + bootstrap_stage3_memory_headroom_kib))
+    bootstrap_stage3_memory_threshold=\
+"host>${bootstrap_stage3_memory_required_kib}KiB;cgroup>${bootstrap_stage3_memory_headroom_kib}KiB"
+    bootstrap_stage3_memory_cgroup_available=unlimited
+    if [ "$bootstrap_stage3_memory_cgroup_max" != max ] &&
+        [ "$bootstrap_stage3_memory_cgroup_max" != unavailable ]; then
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cgroup_max" &&
+            bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cgroup_current" || return 1
+        [ "$bootstrap_stage3_memory_cgroup_max" -ge \
+            "$bootstrap_stage3_memory_cgroup_current" ] || return 1
+        bootstrap_stage3_memory_cgroup_available=$((
+            (bootstrap_stage3_memory_cgroup_max - bootstrap_stage3_memory_cgroup_current) / 1024))
+    fi
+    bootstrap_stage3_memory_raw=\
+"MemTotal_kib:$bootstrap_stage3_memory_total_kib;MemAvailable_kib:$bootstrap_stage3_memory_available_kib;memory.current_bytes:$bootstrap_stage3_memory_cgroup_current;memory.max_bytes:$bootstrap_stage3_memory_cgroup_max;earlyoom:$bootstrap_stage3_memory_earlyoom_status/$bootstrap_stage3_memory_earlyoom_percent/$bootstrap_stage3_memory_earlyoom_source"
+    if [ "$bootstrap_stage3_memory_available_kib" -le \
+        "$bootstrap_stage3_memory_required_kib" ]; then
+        bootstrap_stage3_memory_status=blocked
+        bootstrap_stage3_memory_reason=linux-host-below-reserve-plus-headroom
+    elif [ "$bootstrap_stage3_memory_cgroup_max" = unavailable ]; then
+        bootstrap_stage3_memory_status=unknown
+        bootstrap_stage3_memory_reason=linux-cgroup-v2-unavailable
+    elif [ "$bootstrap_stage3_memory_cgroup_available" != unlimited ] &&
+        [ "$bootstrap_stage3_memory_cgroup_available" -le \
+            "$bootstrap_stage3_memory_headroom_kib" ]; then
+        bootstrap_stage3_memory_status=blocked
+        bootstrap_stage3_memory_reason=linux-cgroup-below-headroom
+    else
+        bootstrap_stage3_memory_status=ready
+        bootstrap_stage3_memory_reason=linux-headroom-ready
+    fi
+}
+
+bootstrap_stage3_memory_evaluate_darwin() {
+    if [ "$bootstrap_stage3_memory_provider" = darwin-memory-pressure ]; then
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_pressure_percent" || return 1
+        bootstrap_stage3_memory_threshold="free-percent>${bootstrap_stage3_memory_darwin_min_percent}"
+        bootstrap_stage3_memory_raw=\
+"memory_pressure_free_percent:$bootstrap_stage3_memory_pressure_percent"
+        if [ "$bootstrap_stage3_memory_pressure_percent" -le \
+            "$bootstrap_stage3_memory_darwin_min_percent" ]; then
+            bootstrap_stage3_memory_status=blocked
+            bootstrap_stage3_memory_reason=darwin-memory-pressure-low
+        else
+            bootstrap_stage3_memory_status=ready
+            bootstrap_stage3_memory_reason=darwin-memory-pressure-ready
+        fi
+        return 0
+    fi
+    for bootstrap_stage3_memory_value in "$bootstrap_stage3_memory_total_bytes" \
+        "$bootstrap_stage3_memory_page_size" "$bootstrap_stage3_memory_free_pages" \
+        "$bootstrap_stage3_memory_inactive_pages" \
+        "$bootstrap_stage3_memory_speculative_pages"; do
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_value" || return 1
+    done
+    bootstrap_stage3_memory_available_kib=$((
+        (bootstrap_stage3_memory_free_pages + bootstrap_stage3_memory_inactive_pages +
+         bootstrap_stage3_memory_speculative_pages) * bootstrap_stage3_memory_page_size / 1024))
+    bootstrap_stage3_memory_total_kib=$((bootstrap_stage3_memory_total_bytes / 1024))
+    bootstrap_stage3_memory_raw=\
+"hw.memsize_bytes:$bootstrap_stage3_memory_total_bytes;page_size_bytes:$bootstrap_stage3_memory_page_size;free_pages:$bootstrap_stage3_memory_free_pages;inactive_pages:$bootstrap_stage3_memory_inactive_pages;speculative_pages:$bootstrap_stage3_memory_speculative_pages"
+    bootstrap_stage3_memory_threshold="available>${bootstrap_stage3_memory_headroom_kib}KiB"
+    if [ "$bootstrap_stage3_memory_available_kib" -le \
+        "$bootstrap_stage3_memory_headroom_kib" ]; then
+        bootstrap_stage3_memory_status=blocked
+        bootstrap_stage3_memory_reason=darwin-vm-stat-below-headroom
+    else
+        bootstrap_stage3_memory_status=ready
+        bootstrap_stage3_memory_reason=darwin-vm-stat-ready
+    fi
+}
+
+bootstrap_stage3_memory_evaluate_freebsd() {
+    for bootstrap_stage3_memory_value in "$bootstrap_stage3_memory_total_bytes" \
+        "$bootstrap_stage3_memory_page_size" "$bootstrap_stage3_memory_free_pages" \
+        "$bootstrap_stage3_memory_inactive_pages" "$bootstrap_stage3_memory_cache_pages"; do
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_value" || return 1
+    done
+    bootstrap_stage3_memory_available_kib=$((
+        (bootstrap_stage3_memory_free_pages + bootstrap_stage3_memory_inactive_pages +
+         bootstrap_stage3_memory_cache_pages) * bootstrap_stage3_memory_page_size / 1024))
+    bootstrap_stage3_memory_total_kib=$((bootstrap_stage3_memory_total_bytes / 1024))
+    bootstrap_stage3_memory_raw=\
+"hw.physmem_bytes:$bootstrap_stage3_memory_total_bytes;hw.pagesize_bytes:$bootstrap_stage3_memory_page_size;free_pages:$bootstrap_stage3_memory_free_pages;inactive_pages:$bootstrap_stage3_memory_inactive_pages;cache_pages:$bootstrap_stage3_memory_cache_pages"
+    bootstrap_stage3_memory_threshold="advisory-available>${bootstrap_stage3_memory_headroom_kib}KiB"
+    bootstrap_stage3_memory_status=unknown
+    if [ "$bootstrap_stage3_memory_available_kib" -le \
+        "$bootstrap_stage3_memory_headroom_kib" ]; then
+        bootstrap_stage3_memory_reason=freebsd-advisory-low-unvalidated
+    else
+        bootstrap_stage3_memory_reason=freebsd-advisory-ready-unvalidated
+    fi
+}
+
+bootstrap_stage3_memory_sample() {
+    bootstrap_stage3_memory_sample_index=$1
+    bootstrap_stage3_memory_status=unknown
+    bootstrap_stage3_memory_reason=probe-unavailable
+    bootstrap_stage3_memory_threshold=unavailable
+    bootstrap_stage3_memory_total_kib=unavailable
+    bootstrap_stage3_memory_available_kib=unavailable
+    bootstrap_stage3_memory_cgroup_current=unavailable
+    bootstrap_stage3_memory_cgroup_max=unavailable
+    bootstrap_stage3_memory_cgroup_available=unavailable
+    bootstrap_stage3_memory_earlyoom_status=unavailable
+    bootstrap_stage3_memory_earlyoom_percent=unavailable
+    bootstrap_stage3_memory_earlyoom_source=unavailable
+    bootstrap_stage3_memory_pressure_percent=unavailable
+    bootstrap_stage3_memory_raw=unavailable
+
+    bootstrap_stage3_memory_platform=${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_PLATFORM:-$(uname -s 2>/dev/null || echo unknown)}
+    if [ -n "${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_SAMPLE_FIXTURE:-}" ]; then
+        bootstrap_stage3_memory_fixture_sample \
+            "$SIMPLE_BOOTSTRAP_STAGE3_MEMORY_SAMPLE_FIXTURE" \
+            "$bootstrap_stage3_memory_sample_index" || return 1
+    else
+        case "$bootstrap_stage3_memory_platform" in
+            Linux) bootstrap_stage3_memory_linux_sample || return 1 ;;
+            Darwin) bootstrap_stage3_memory_darwin_sample || return 1 ;;
+            FreeBSD) bootstrap_stage3_memory_freebsd_sample || return 1 ;;
+            *)
+                bootstrap_stage3_memory_provider=unsupported
+                bootstrap_stage3_memory_status=unknown
+                bootstrap_stage3_memory_reason=unsupported-platform
+                return 0
+                ;;
+        esac
+    fi
+    case "$bootstrap_stage3_memory_provider" in
+        linux-*) bootstrap_stage3_memory_evaluate_linux || return 1 ;;
+        darwin-*) bootstrap_stage3_memory_evaluate_darwin || return 1 ;;
+        freebsd-*) bootstrap_stage3_memory_evaluate_freebsd || return 1 ;;
+        unsupported) ;;
+        *) return 1 ;;
+    esac
+}
+
+# Capture the Windows executable helper from the commit owning the actual
+# sourced facade. A current hash of arbitrary working bytes is not authority.
+bootstrap_stage3_memory_capture_windows_provider() {
+    [ "$#" -eq 1 ] || return 1
+    bootstrap_stage3_memory_windows_capture=$1
+    bootstrap_stage3_memory_windows_facade_dir=$(
+        CDPATH= cd -- "$(dirname -- "$BOOTSTRAP_STAGE3_FACADE_PATH")" && pwd -P
+    ) || return 1
+    [ "$bootstrap_stage3_memory_windows_facade_dir" = \
+        "${bootstrap_stage3_facade_dir:-}" ] &&
+        [ "$BOOTSTRAP_STAGE3_FACADE_PATH" = \
+        "$bootstrap_stage3_memory_windows_facade_dir/bootstrap-stage3-provenance.shs" ] || return 1
+    bootstrap_stage3_memory_windows_root=$(
+        CDPATH= cd -- "$bootstrap_stage3_memory_windows_facade_dir/../../.." && pwd -P
+    ) || return 1
+    bootstrap_stage3_memory_windows_git_root=$(git -C \
+        "$bootstrap_stage3_memory_windows_root" rev-parse --show-toplevel) || return 1
+    bootstrap_stage3_memory_windows_git_root=$(
+        CDPATH= cd -- "$bootstrap_stage3_memory_windows_git_root" && pwd -P
+    ) || return 1
+    [ "$bootstrap_stage3_memory_windows_root" = \
+        "$bootstrap_stage3_memory_windows_git_root" ] || return 1
+    bootstrap_stage3_memory_windows_commit=$(git -C \
+        "$bootstrap_stage3_memory_windows_root" rev-parse --verify 'HEAD^{commit}') || return 1
+    bootstrap_stage3_memory_windows_rel=scripts/check/lib/bootstrap-stage3/windows-process-inventory.ps1
+    bootstrap_stage3_memory_windows_blob=$(git -C \
+        "$bootstrap_stage3_memory_windows_root" rev-parse --verify \
+        "$bootstrap_stage3_memory_windows_commit:$bootstrap_stage3_memory_windows_rel") || return 1
+    git -C "$bootstrap_stage3_memory_windows_root" cat-file blob \
+        "$bootstrap_stage3_memory_windows_blob" >"$bootstrap_stage3_memory_windows_capture" || return 1
+    bootstrap_stage3_memory_validate_windows_provider
+}
+
+bootstrap_stage3_memory_validate_windows_provider() {
+    [ "$(git -C "$bootstrap_stage3_memory_windows_root" rev-parse --verify \
+        'HEAD^{commit}')" = "$bootstrap_stage3_memory_windows_commit" ] &&
+        [ "$(git -C "$bootstrap_stage3_memory_windows_root" hash-object \
+        --path="$bootstrap_stage3_memory_windows_rel" \
+        "$bootstrap_stage3_memory_windows_root/$bootstrap_stage3_memory_windows_rel")" = \
+        "$bootstrap_stage3_memory_windows_blob" ] &&
+        [ "$(git -C "$bootstrap_stage3_memory_windows_root" hash-object \
+        "$bootstrap_stage3_memory_windows_capture")" = \
+        "$bootstrap_stage3_memory_windows_blob" ]
+}
+
+bootstrap_stage3_memory_append_processes() {
+    bootstrap_stage3_memory_process_output=$1
+    bootstrap_stage3_memory_process_fixture=\
+${SIMPLE_BOOTSTRAP_STAGE3_PROCESS_SNAPSHOT:-}
+    bootstrap_stage3_memory_process_tmp=$(mktemp \
+        "${TMPDIR:-/tmp}/stage3-memory-processes.XXXXXX") || return 1
+    if [ -n "$bootstrap_stage3_memory_process_fixture" ]; then
+        [ -f "$bootstrap_stage3_memory_process_fixture" ] &&
+            [ ! -L "$bootstrap_stage3_memory_process_fixture" ] || {
+            rm -f "$bootstrap_stage3_memory_process_tmp"; return 1; }
+        cp "$bootstrap_stage3_memory_process_fixture" \
+            "$bootstrap_stage3_memory_process_tmp" || {
+            rm -f "$bootstrap_stage3_memory_process_tmp"; return 1; }
+        bootstrap_stage3_memory_process_source=fixture
+    elif case "$(uname -s 2>/dev/null || echo unknown)" in
+        MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
+        # MSYS ps does not implement the BSD -ax/-o inventory contract. Query
+        # native Windows once; never classify an empty/partial result as idle.
+        bootstrap_stage3_memory_windows_provider=$(mktemp --suffix=.ps1 \
+            "${TMPDIR:-/tmp}/stage3-process-provider.XXXXXX") || {
+            rm -f "$bootstrap_stage3_memory_process_tmp"; return 1; }
+        bootstrap_stage3_memory_capture_windows_provider \
+            "$bootstrap_stage3_memory_windows_provider" || {
+            rm -f "$bootstrap_stage3_memory_process_tmp" \
+                "$bootstrap_stage3_memory_windows_provider"; return 1; }
+        bootstrap_stage3_memory_windows_output=$(cygpath -w \
+            "$bootstrap_stage3_memory_process_tmp") || {
+            rm -f "$bootstrap_stage3_memory_process_tmp" \
+                "$bootstrap_stage3_memory_windows_provider"; return 1; }
+        bootstrap_stage3_memory_windows_provider_native=$(cygpath -w \
+            "$bootstrap_stage3_memory_windows_provider") || {
+            rm -f "$bootstrap_stage3_memory_process_tmp" \
+                "$bootstrap_stage3_memory_windows_provider"; return 1; }
+        powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+            -File "$bootstrap_stage3_memory_windows_provider_native" \
+            -OutputPath "$bootstrap_stage3_memory_windows_output" || {
+            rm -f "$bootstrap_stage3_memory_process_tmp" \
+                "$bootstrap_stage3_memory_windows_provider"; return 1; }
+        bootstrap_stage3_memory_validate_windows_provider || {
+            rm -f "$bootstrap_stage3_memory_process_tmp" \
+                "$bootstrap_stage3_memory_windows_provider"; return 1; }
+        rm -f "$bootstrap_stage3_memory_windows_provider"
+        bootstrap_stage3_memory_process_source=windows-cim
+        {
+            printf 'process_scan_source_root=%s\n' "$bootstrap_stage3_memory_windows_root"
+            printf 'process_scan_git_head=%s\n' "$bootstrap_stage3_memory_windows_commit"
+            printf 'process_scan_provider_blob=%s\n' "$bootstrap_stage3_memory_windows_blob"
+        } >>"$bootstrap_stage3_memory_process_output" || {
+            rm -f "$bootstrap_stage3_memory_process_tmp"; return 1; }
+    elif command -v ps >/dev/null 2>&1; then
+        # -ax and one -o per column: FreeBSD ps -e means 'show environment',
+        # and it reads 'pid=,ppid=,...' as a single pid column + header row.
+        ps -ax -o pid= -o ppid= -o rss= -o args= 2>/dev/null >"$bootstrap_stage3_memory_process_tmp.raw" || {
+            rm -f "$bootstrap_stage3_memory_process_tmp" \
+                "$bootstrap_stage3_memory_process_tmp.raw"; return 1; }
+        awk '
+            { pid=$1; ppid=$2; rss=$3; $1=""; $2=""; $3=""; sub(/^  */, "");
+              print pid "|" ppid "|" rss "|" $0 }
+        ' "$bootstrap_stage3_memory_process_tmp.raw" >"$bootstrap_stage3_memory_process_tmp" || {
+            rm -f "$bootstrap_stage3_memory_process_tmp" \
+                "$bootstrap_stage3_memory_process_tmp.raw"; return 1; }
+        rm -f "$bootstrap_stage3_memory_process_tmp.raw"
+        bootstrap_stage3_memory_process_source=ps
+    else
+        rm -f "$bootstrap_stage3_memory_process_tmp"
+        return 1
+    fi
+    bootstrap_stage3_memory_ancestors=$(awk -F'|' \
+        -v self_pid="$$" \
+        -v parent_pid="${PPID:-}" \
+        -v process_source="$bootstrap_stage3_memory_process_source" '
+        {
+            p = $1; pp = $2
+            if (p ~ /^[0-9]+$/ && pp ~ /^[0-9]+$/) {
+                ppid[p] = pp
+                seen[p] = 1
+            }
+        }
+        END {
+            out = "|"
+            allow_self = (process_source == "ps") || !(self_pid in seen) || \
+                (self_pid + 0 > 200) || (parent_pid != "" && ppid[self_pid] == parent_pid)
+            if (allow_self && self_pid ~ /^[0-9]+$/) {
+                out = out self_pid "|"
+                cur = self_pid
+                for (i = 0; i < 256; i++) {
+                    if (!(cur in seen)) break
+                    nxt = ppid[cur]
+                    if (nxt == "" || nxt == "0" || nxt == "1") break
+                    if (index(out, "|" nxt "|") > 0) break
+                    out = out nxt "|"
+                    cur = nxt
+                }
+            }
+            if (parent_pid ~ /^[0-9]+$/ && parent_pid != "0" && parent_pid != "1" && !(self_pid in seen)) {
+                if (index(out, "|" parent_pid "|") == 0) out = out parent_pid "|"
+                cur = parent_pid
+                for (i = 0; i < 256; i++) {
+                    if (!(cur in seen)) break
+                    nxt = ppid[cur]
+                    if (nxt == "" || nxt == "0" || nxt == "1") break
+                    if (index(out, "|" nxt "|") > 0) break
+                    out = out nxt "|"
+                    cur = nxt
+                }
+            }
+            print out
+        }
+    ' "$bootstrap_stage3_memory_process_tmp") || {
+        rm -f "$bootstrap_stage3_memory_process_tmp"; return 1; }
+    bootstrap_stage3_memory_process_count=0
+    bootstrap_stage3_memory_bootstrap_count=0
+    bootstrap_stage3_memory_native_count=0
+    bootstrap_stage3_memory_replay_count=0
+    bootstrap_stage3_memory_qemu_count=0
+    while IFS='|' read -r bootstrap_stage3_memory_pid \
+        bootstrap_stage3_memory_ppid bootstrap_stage3_memory_rss \
+        bootstrap_stage3_memory_cmd; do
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_pid" &&
+            bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_ppid" &&
+            bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_rss" || continue
+        if [ "$bootstrap_stage3_memory_process_source" = ps ] &&
+            [ "$(uname -s 2>/dev/null || echo unknown)" = Linux ]; then
+            case "$bootstrap_stage3_memory_cmd" in
+                *qemu-system-*|*native-build*|*bootstrap-from-scratch.sh*|*missing-build-log.json*) ;;
+                *) continue ;;
+            esac
+            if [ ! -d "/proc/$bootstrap_stage3_memory_pid" ]; then
+                # A vanished PID is harmless; a still-listed but hidden /proc
+                # entry must fail closed instead of being treated as idle.
+                if bootstrap_stage3_memory_peer_recheck=$( \
+                    ps -p "$bootstrap_stage3_memory_pid" -o pid= 2>&1); then
+                    rm -f "$bootstrap_stage3_memory_process_tmp"; return 1
+                fi
+                [ -z "$bootstrap_stage3_memory_peer_recheck" ] || {
+                    rm -f "$bootstrap_stage3_memory_process_tmp"; return 1; }
+                continue
+            fi
+            bootstrap_stage3_memory_kind=$( \
+                bootstrap_stage3_memory_linux_actual_kind /proc \
+                    "$bootstrap_stage3_memory_pid") || {
+                rm -f "$bootstrap_stage3_memory_process_tmp"; return 1; }
+            [ "$bootstrap_stage3_memory_kind" != none ] || continue
+        elif [ "$bootstrap_stage3_memory_process_source" = windows-cim ]; then
+            case "$bootstrap_stage3_memory_ancestors" in
+                *"|$bootstrap_stage3_memory_pid|"*) continue ;;
+            esac
+            case "$bootstrap_stage3_memory_cmd" in
+            *qemu-system-*)
+                bootstrap_stage3_memory_kind=qemu ;;
+            *'/simple replay missing-build-log.json'*)
+                bootstrap_stage3_memory_kind=replay-chain ;;
+            *scripts/bootstrap/bootstrap-from-scratch.sh*)
+                bootstrap_stage3_memory_kind=bootstrap ;;
+            *'/simple native-build '*|*'/simple native-build')
+                bootstrap_stage3_memory_kind=native-build ;;
+            *) continue ;;
+            esac
+        else
+            case "$bootstrap_stage3_memory_cmd" in
+                *qemu-system-*|*native-build*|*bootstrap-from-scratch.sh*|*missing-build-log.json*) ;;
+                *) continue ;;
+            esac
+            case "$bootstrap_stage3_memory_ancestors" in
+                *"|$bootstrap_stage3_memory_pid|"*) continue ;;
+            esac
+            bootstrap_stage3_memory_kind=$(bootstrap_stage3_memory_posix_args_kind \
+                "$bootstrap_stage3_memory_cmd") || {
+                rm -f "$bootstrap_stage3_memory_process_tmp"; return 1; }
+            [ "$bootstrap_stage3_memory_kind" != none ] || continue
+        fi
+        case "$bootstrap_stage3_memory_kind" in
+            qemu) bootstrap_stage3_memory_qemu_count=$((bootstrap_stage3_memory_qemu_count + 1)) ;;
+            replay-chain) bootstrap_stage3_memory_replay_count=$((bootstrap_stage3_memory_replay_count + 1)) ;;
+            bootstrap) bootstrap_stage3_memory_bootstrap_count=$((bootstrap_stage3_memory_bootstrap_count + 1)) ;;
+            native-build) bootstrap_stage3_memory_native_count=$((bootstrap_stage3_memory_native_count + 1)) ;;
+            *) rm -f "$bootstrap_stage3_memory_process_tmp"; return 1 ;;
+        esac
+        bootstrap_stage3_memory_process_count=$((bootstrap_stage3_memory_process_count + 1))
+        bootstrap_stage3_memory_cmd_safe=$(bootstrap_stage3_memory_sanitize_text \
+            "$bootstrap_stage3_memory_cmd")
+        {
+            printf 'process_%s_kind=%s\n' "$bootstrap_stage3_memory_process_count" \
+                "$bootstrap_stage3_memory_kind"
+            printf 'process_%s_pid=%s\n' "$bootstrap_stage3_memory_process_count" \
+                "$bootstrap_stage3_memory_pid"
+            printf 'process_%s_ppid=%s\n' "$bootstrap_stage3_memory_process_count" \
+                "$bootstrap_stage3_memory_ppid"
+            printf 'process_%s_rss_kib=%s\n' "$bootstrap_stage3_memory_process_count" \
+                "$bootstrap_stage3_memory_rss"
+            printf 'process_%s_cmd=%s\n' "$bootstrap_stage3_memory_process_count" \
+                "$bootstrap_stage3_memory_cmd_safe"
+            if [ "$bootstrap_stage3_memory_kind" = qemu ]; then
+                bootstrap_stage3_memory_proc_root=/proc
+                if [ "$bootstrap_stage3_memory_process_source" = fixture ]; then
+                    bootstrap_stage3_memory_proc_root=\
+${SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT:-/proc}
+                fi
+                bootstrap_stage3_memory_qemu_observed=$( \
+                    bootstrap_stage3_memory_qemu_identity \
+                        "$bootstrap_stage3_memory_proc_root" \
+                        "$bootstrap_stage3_memory_pid" 2>/dev/null) ||
+                    bootstrap_stage3_memory_qemu_observed=unavailable
+                printf 'process_%s_qemu_identity=%s\n' \
+                    "$bootstrap_stage3_memory_process_count" \
+                    "$bootstrap_stage3_memory_qemu_observed"
+            fi
+        } >>"$bootstrap_stage3_memory_process_output" || {
+            rm -f "$bootstrap_stage3_memory_process_tmp"; return 1; }
+    done <"$bootstrap_stage3_memory_process_tmp"
+    rm -f "$bootstrap_stage3_memory_process_tmp"
+    {
+        echo 'process_scan_status=available'
+        printf 'process_scan_source=%s\n' "$bootstrap_stage3_memory_process_source"
+        echo 'process_scan_effect=admission-gate'
+        printf 'concurrent_process_count=%s\n' "$bootstrap_stage3_memory_process_count"
+        printf 'concurrent_bootstrap_count=%s\n' "$bootstrap_stage3_memory_bootstrap_count"
+        printf 'concurrent_native_build_count=%s\n' "$bootstrap_stage3_memory_native_count"
+        printf 'runaway_replay_chain_count=%s\n' "$bootstrap_stage3_memory_replay_count"
+        printf 'concurrent_qemu_count=%s\n' "$bootstrap_stage3_memory_qemu_count"
+    } >>"$bootstrap_stage3_memory_process_output"
+}
+
+# The 2026-09-22 failed Stage 3 retained 37.3 GiB after streaming parse had
+# released 841 surfaces; that retention is still an unresolved compiler defect,
+# not an expected registry cost. A point-in-time MemAvailable check alone cannot
+# protect the host when another native build or QEMU guest starts growing.
+# Native-build peers still require exclusive ownership. A QEMU guest may
+# coexist only when the final Linux sample covers the Stage 3 cgroup maximum
+# and all configured guest RAM. Whole-process RSS includes QEMU overhead, so
+# subtracting it would understate possible guest growth. One outer bootstrap
+# coordinator is allowed because it may exec this resume helper. Windows CIM
+# reports that coordinator's shell and exec wrapper as two entries.
+bootstrap_stage3_memory_require_no_build_peers() {
+    [ "$#" -eq 1 ] || return 2
+    bootstrap_stage3_memory_exclusive_evidence=$1
+    [ -f "$bootstrap_stage3_memory_exclusive_evidence" ] &&
+        [ ! -L "$bootstrap_stage3_memory_exclusive_evidence" ] || return 2
+    [ "$(bootstrap_stage3_manifest_value process_scan_status \
+        "$bootstrap_stage3_memory_exclusive_evidence")" = available ] || return 75
+    bootstrap_stage3_memory_exclusive_native=$(bootstrap_stage3_manifest_value \
+        concurrent_native_build_count "$bootstrap_stage3_memory_exclusive_evidence") || return 2
+    bootstrap_stage3_memory_exclusive_bootstrap=$(bootstrap_stage3_manifest_value \
+        concurrent_bootstrap_count "$bootstrap_stage3_memory_exclusive_evidence") || return 2
+    bootstrap_stage3_memory_exclusive_source=$(bootstrap_stage3_manifest_value \
+        process_scan_source "$bootstrap_stage3_memory_exclusive_evidence") || return 2
+    bootstrap_stage3_memory_exclusive_qemu=$(bootstrap_stage3_manifest_value \
+        concurrent_qemu_count "$bootstrap_stage3_memory_exclusive_evidence" 2>/dev/null || echo 0)
+    for bootstrap_stage3_memory_exclusive_value in \
+        "$bootstrap_stage3_memory_exclusive_native" \
+        "$bootstrap_stage3_memory_exclusive_bootstrap" \
+        "$bootstrap_stage3_memory_exclusive_qemu"; do
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_exclusive_value" || return 2
+    done
+    if [ "$bootstrap_stage3_memory_exclusive_native" -gt 0 ] ||
+       { [ "$bootstrap_stage3_memory_exclusive_source" != windows-cim ] &&
+         [ "$bootstrap_stage3_memory_exclusive_bootstrap" -gt 1 ]; } ||
+       { [ "$bootstrap_stage3_memory_exclusive_source" = windows-cim ] &&
+         [ "$bootstrap_stage3_memory_exclusive_bootstrap" -gt 2 ]; }; then
+        echo "Stage 3 memory admission blocked: concurrent heavy work (native=$bootstrap_stage3_memory_exclusive_native bootstrap=$bootstrap_stage3_memory_exclusive_bootstrap qemu=$bootstrap_stage3_memory_exclusive_qemu)" >&2
+        return 75
+    fi
+}
+
+bootstrap_stage3_memory_require_exclusive_heavy() {
+    [ "$#" -eq 2 ] || return 2
+    bootstrap_stage3_memory_exclusive_stage3_max_kib=$2
+    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_exclusive_stage3_max_kib" &&
+        [ "$bootstrap_stage3_memory_exclusive_stage3_max_kib" -gt 0 ] || return 2
+    bootstrap_stage3_memory_require_no_build_peers "$1" || return $?
+    [ "$bootstrap_stage3_memory_exclusive_qemu" -gt 0 ] || return 0
+    [ "$(bootstrap_stage3_manifest_value status \
+        "$bootstrap_stage3_memory_exclusive_evidence")" = ready ] &&
+    [ "$(bootstrap_stage3_manifest_value provider \
+        "$bootstrap_stage3_memory_exclusive_evidence")" = linux-proc-meminfo-cgroup-v2 ] &&
+    [ "$(bootstrap_stage3_manifest_value sample_3_status \
+        "$bootstrap_stage3_memory_exclusive_evidence")" = ready ] || return 75
+    bootstrap_stage3_memory_exclusive_total=$(bootstrap_stage3_manifest_value \
+        sample_3_total_kib "$bootstrap_stage3_memory_exclusive_evidence") || return 75
+    bootstrap_stage3_memory_exclusive_available=$(bootstrap_stage3_manifest_value \
+        sample_3_available_kib "$bootstrap_stage3_memory_exclusive_evidence") || return 75
+    bootstrap_stage3_memory_exclusive_headroom=$(bootstrap_stage3_manifest_value \
+        headroom_mib "$bootstrap_stage3_memory_exclusive_evidence") || return 75
+    bootstrap_stage3_memory_exclusive_earlyoom=$(bootstrap_stage3_manifest_value \
+        sample_3_earlyoom_status "$bootstrap_stage3_memory_exclusive_evidence") || return 75
+    bootstrap_stage3_memory_exclusive_earlyoom_percent=$(bootstrap_stage3_manifest_value \
+        sample_3_earlyoom_percent "$bootstrap_stage3_memory_exclusive_evidence") || return 75
+    bootstrap_stage3_memory_exclusive_count=$(bootstrap_stage3_manifest_value \
+        concurrent_process_count "$bootstrap_stage3_memory_exclusive_evidence") || return 75
+    for bootstrap_stage3_memory_exclusive_value in \
+        "$bootstrap_stage3_memory_exclusive_total" \
+        "$bootstrap_stage3_memory_exclusive_available" \
+        "$bootstrap_stage3_memory_exclusive_headroom" \
+        "$bootstrap_stage3_memory_exclusive_count"; do
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_exclusive_value" || return 75
+    done
+    [ "$bootstrap_stage3_memory_exclusive_total" -gt 0 ] &&
+        [ "$bootstrap_stage3_memory_exclusive_count" -le 1024 ] || return 75
+    bootstrap_stage3_memory_exclusive_reserve_kib=0
+    case "$bootstrap_stage3_memory_exclusive_earlyoom" in
+        active)
+            bootstrap_stage3_memory_is_uint \
+                "$bootstrap_stage3_memory_exclusive_earlyoom_percent" &&
+                [ "$bootstrap_stage3_memory_exclusive_earlyoom_percent" -ge 1 ] &&
+                [ "$bootstrap_stage3_memory_exclusive_earlyoom_percent" -le 99 ] || return 75
+            bootstrap_stage3_memory_exclusive_reserve_kib=$((
+                bootstrap_stage3_memory_exclusive_total *
+                bootstrap_stage3_memory_exclusive_earlyoom_percent / 100)) ;;
+        inactive) ;;
+        *) return 75 ;;
+    esac
+    bootstrap_stage3_memory_exclusive_guest_budget_kib=0
+    bootstrap_stage3_memory_exclusive_seen=0
+    bootstrap_stage3_memory_exclusive_index=1
+    while [ "$bootstrap_stage3_memory_exclusive_index" -le \
+        "$bootstrap_stage3_memory_exclusive_count" ]; do
+        bootstrap_stage3_memory_exclusive_kind=$(bootstrap_stage3_manifest_value \
+            "process_${bootstrap_stage3_memory_exclusive_index}_kind" \
+            "$bootstrap_stage3_memory_exclusive_evidence") || return 75
+        if [ "$bootstrap_stage3_memory_exclusive_kind" = qemu ]; then
+            bootstrap_stage3_memory_exclusive_seen=$((bootstrap_stage3_memory_exclusive_seen + 1))
+            bootstrap_stage3_memory_exclusive_pid=$(bootstrap_stage3_manifest_value \
+                "process_${bootstrap_stage3_memory_exclusive_index}_pid" \
+                "$bootstrap_stage3_memory_exclusive_evidence") || return 75
+            bootstrap_stage3_memory_exclusive_saved_identity=$(bootstrap_stage3_manifest_value \
+                "process_${bootstrap_stage3_memory_exclusive_index}_qemu_identity" \
+                "$bootstrap_stage3_memory_exclusive_evidence") || return 75
+            bootstrap_stage3_memory_exclusive_proc_root=/proc
+            if [ "$(bootstrap_stage3_manifest_value process_scan_source \
+                "$bootstrap_stage3_memory_exclusive_evidence")" = fixture ]; then
+                bootstrap_stage3_memory_exclusive_proc_root=\
+${SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT:-/proc}
+            fi
+            bootstrap_stage3_memory_exclusive_live_identity=$( \
+                bootstrap_stage3_memory_qemu_identity \
+                    "$bootstrap_stage3_memory_exclusive_proc_root" \
+                    "$bootstrap_stage3_memory_exclusive_pid" 2>/dev/null) || return 75
+            [ "$bootstrap_stage3_memory_exclusive_live_identity" = \
+                "$bootstrap_stage3_memory_exclusive_saved_identity" ] || return 75
+            bootstrap_stage3_memory_exclusive_max_kib=${bootstrap_stage3_memory_exclusive_live_identity#*|}
+            bootstrap_stage3_memory_is_uint \
+                "$bootstrap_stage3_memory_exclusive_max_kib" || return 75
+            [ "$bootstrap_stage3_memory_exclusive_max_kib" -le \
+                "$bootstrap_stage3_memory_exclusive_total" ] || return 75
+            bootstrap_stage3_memory_exclusive_guest_budget_kib=$((
+                bootstrap_stage3_memory_exclusive_guest_budget_kib +
+                bootstrap_stage3_memory_exclusive_max_kib))
+        fi
+        bootstrap_stage3_memory_exclusive_index=$((bootstrap_stage3_memory_exclusive_index + 1))
+    done
+    [ "$bootstrap_stage3_memory_exclusive_seen" -eq \
+        "$bootstrap_stage3_memory_exclusive_qemu" ] || return 75
+    bootstrap_stage3_memory_exclusive_required_kib=$((
+        bootstrap_stage3_memory_exclusive_reserve_kib +
+        bootstrap_stage3_memory_exclusive_headroom * 1024 +
+        bootstrap_stage3_memory_exclusive_stage3_max_kib +
+        bootstrap_stage3_memory_exclusive_guest_budget_kib))
+    if [ "$bootstrap_stage3_memory_exclusive_available" -le \
+        "$bootstrap_stage3_memory_exclusive_required_kib" ]; then
+        echo "Stage 3 memory admission blocked: QEMU overlap needs ${bootstrap_stage3_memory_exclusive_required_kib}KiB available, measured ${bootstrap_stage3_memory_exclusive_available}KiB" >&2
+        return 75
+    fi
+    return 0
+}
+
+# Reject oversized integers that could wrap signed 64-bit shell arithmetic.
+# 12 decimal digits in KiB (~931 TiB) exceeds physical host memory while
+# staying several orders of magnitude below INT64_MAX when summed.
+bootstrap_stage3_memory_is_bounded_kib() {
+    bootstrap_stage3_memory_is_uint "${1-}" && [ "${#1}" -le 12 ]
+}
+
+# Cross-phase daemon-controlled memory admission: when
+# SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1, different-phase concurrent builds are
+# admitted if live memory headroom exceeds reserve + headroom + active_jobs +
+# new_job (plus finite cgroup headroom). Otherwise falls back to strict
+# bootstrap_stage3_memory_require_exclusive_heavy().
+bootstrap_stage3_memory_admit_cross_phase_workload() {
+    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || return 2
+    bootstrap_stage3_memory_cross_evidence=$1
+    bootstrap_stage3_memory_cross_new_kib=$2
+    bootstrap_stage3_memory_cross_active_kib=${3:-${SIMPLE_BOOTSTRAP_DAEMON_ACTIVE_JOBS_KIB:-0}}
+    bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_new_kib" &&
+        [ "$bootstrap_stage3_memory_cross_new_kib" -gt 0 ] || return 2
+    bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_active_kib" || return 2
+    if [ "${SIMPLE_BOOTSTRAP_DAEMON_CONTROL:-0}" != "1" ]; then
+        bootstrap_stage3_memory_require_exclusive_heavy \
+            "$bootstrap_stage3_memory_cross_evidence" \
+            "$bootstrap_stage3_memory_cross_new_kib"
+        return $?
+    fi
+    [ -f "$bootstrap_stage3_memory_cross_evidence" ] &&
+        [ ! -L "$bootstrap_stage3_memory_cross_evidence" ] || return 2
+    bootstrap_stage3_memory_cross_status=$(bootstrap_stage3_manifest_value \
+        status "$bootstrap_stage3_memory_cross_evidence") || return 75
+    case "$bootstrap_stage3_memory_cross_status" in
+        unknown) return 75 ;;
+        blocked) return 75 ;;
+        ready) ;;
+        *) return 75 ;;
+    esac
+    bootstrap_stage3_memory_cross_provider=$(bootstrap_stage3_manifest_value \
+        provider "$bootstrap_stage3_memory_cross_evidence") || return 75
+    [ "$(bootstrap_stage3_manifest_value sample_3_status \
+        "$bootstrap_stage3_memory_cross_evidence")" = ready ] || return 75
+    [ "$(bootstrap_stage3_manifest_value process_scan_status \
+        "$bootstrap_stage3_memory_cross_evidence")" = available ] || return 75
+    bootstrap_stage3_memory_cross_source=$(bootstrap_stage3_manifest_value \
+        process_scan_source "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_cross_native=$(bootstrap_stage3_manifest_value \
+        concurrent_native_build_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_cross_bootstrap=$(bootstrap_stage3_manifest_value \
+        concurrent_bootstrap_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_cross_replay=$(bootstrap_stage3_manifest_value \
+        runaway_replay_chain_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_cross_qemu=$(bootstrap_stage3_manifest_value \
+        concurrent_qemu_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+    for bootstrap_stage3_memory_cross_val in \
+        "$bootstrap_stage3_memory_cross_native" \
+        "$bootstrap_stage3_memory_cross_bootstrap" \
+        "$bootstrap_stage3_memory_cross_replay" \
+        "$bootstrap_stage3_memory_cross_qemu"; do
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_val" &&
+            [ "${#bootstrap_stage3_memory_cross_val}" -le 9 ] || return 75
+    done
+    if [ "$bootstrap_stage3_memory_cross_replay" -gt 0 ]; then
+        echo "Stage 3 cross-phase memory admission blocked: runaway_replay_chain_count=$bootstrap_stage3_memory_cross_replay" >&2
+        return 75
+    fi
+    if [ "$bootstrap_stage3_memory_cross_active_kib" -eq 0 ] &&
+       { [ "$bootstrap_stage3_memory_cross_native" -gt 0 ] ||
+         { [ "$bootstrap_stage3_memory_cross_source" != windows-cim ] &&
+           [ "$bootstrap_stage3_memory_cross_bootstrap" -gt 1 ]; } ||
+         { [ "$bootstrap_stage3_memory_cross_source" = windows-cim ] &&
+           [ "$bootstrap_stage3_memory_cross_bootstrap" -gt 2 ]; }; }; then
+        echo "Stage 3 cross-phase memory admission blocked: unbudgeted active peer builds (native=$bootstrap_stage3_memory_cross_native bootstrap=$bootstrap_stage3_memory_cross_bootstrap) with active_kib=0" >&2
+        return 75
+    fi
+    bootstrap_stage3_memory_cross_headroom=$(bootstrap_stage3_manifest_value \
+        headroom_mib "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_headroom" &&
+        [ "${#bootstrap_stage3_memory_cross_headroom}" -le 9 ] || return 75
+    bootstrap_stage3_memory_cross_headroom_kib=$((bootstrap_stage3_memory_cross_headroom * 1024))
+    bootstrap_stage3_memory_cross_avail=$(bootstrap_stage3_manifest_value \
+        sample_3_available_kib "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_avail" || return 75
+    bootstrap_stage3_memory_cross_guest_budget_kib=0
+    if [ "$bootstrap_stage3_memory_cross_qemu" -gt 0 ]; then
+        bootstrap_stage3_memory_cross_count=$(bootstrap_stage3_manifest_value \
+            concurrent_process_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_count" &&
+            [ "$bootstrap_stage3_memory_cross_count" -le 1024 ] || return 75
+        bootstrap_stage3_memory_cross_seen=0
+        bootstrap_stage3_memory_cross_index=1
+        while [ "$bootstrap_stage3_memory_cross_index" -le \
+            "$bootstrap_stage3_memory_cross_count" ]; do
+            bootstrap_stage3_memory_cross_kind=$(bootstrap_stage3_manifest_value \
+                "process_${bootstrap_stage3_memory_cross_index}_kind" \
+                "$bootstrap_stage3_memory_cross_evidence") || return 75
+            if [ "$bootstrap_stage3_memory_cross_kind" = qemu ]; then
+                bootstrap_stage3_memory_cross_seen=$((bootstrap_stage3_memory_cross_seen + 1))
+                bootstrap_stage3_memory_cross_pid=$(bootstrap_stage3_manifest_value \
+                    "process_${bootstrap_stage3_memory_cross_index}_pid" \
+                    "$bootstrap_stage3_memory_cross_evidence") || return 75
+                bootstrap_stage3_memory_cross_saved_id=$(bootstrap_stage3_manifest_value \
+                    "process_${bootstrap_stage3_memory_cross_index}_qemu_identity" \
+                    "$bootstrap_stage3_memory_cross_evidence") || return 75
+                bootstrap_stage3_memory_cross_proc_root=/proc
+                if [ "$bootstrap_stage3_memory_cross_source" = fixture ]; then
+                    bootstrap_stage3_memory_cross_proc_root=${SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT:-/proc}
+                fi
+                bootstrap_stage3_memory_cross_live_id=$( \
+                    bootstrap_stage3_memory_qemu_identity \
+                        "$bootstrap_stage3_memory_cross_proc_root" \
+                        "$bootstrap_stage3_memory_cross_pid" 2>/dev/null) || return 75
+                [ "$bootstrap_stage3_memory_cross_live_id" = \
+                    "$bootstrap_stage3_memory_cross_saved_id" ] || return 75
+                bootstrap_stage3_memory_cross_max_kib=${bootstrap_stage3_memory_cross_live_id#*|}
+                bootstrap_stage3_memory_is_bounded_kib \
+                    "$bootstrap_stage3_memory_cross_max_kib" || return 75
+                bootstrap_stage3_memory_cross_guest_budget_kib=$((
+                    bootstrap_stage3_memory_cross_guest_budget_kib +
+                    bootstrap_stage3_memory_cross_max_kib))
+                bootstrap_stage3_memory_is_bounded_kib \
+                    "$bootstrap_stage3_memory_cross_guest_budget_kib" || return 75
+            fi
+            bootstrap_stage3_memory_cross_index=$((bootstrap_stage3_memory_cross_index + 1))
+        done
+        [ "$bootstrap_stage3_memory_cross_seen" -eq \
+            "$bootstrap_stage3_memory_cross_qemu" ] || return 75
+    fi
+    bootstrap_stage3_memory_cross_reserve_kib=0
+    if [ "$bootstrap_stage3_memory_cross_provider" = linux-proc-meminfo-cgroup-v2 ]; then
+        bootstrap_stage3_memory_cross_total=$(bootstrap_stage3_manifest_value \
+            sample_3_total_kib "$bootstrap_stage3_memory_cross_evidence") || return 75
+        bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_total" &&
+            [ "$bootstrap_stage3_memory_cross_total" -gt 0 ] || return 75
+        [ "$bootstrap_stage3_memory_cross_guest_budget_kib" -le \
+            "$bootstrap_stage3_memory_cross_total" ] || return 75
+        bootstrap_stage3_memory_cross_eo=$(bootstrap_stage3_manifest_value \
+            sample_3_earlyoom_status "$bootstrap_stage3_memory_cross_evidence") || return 75
+        bootstrap_stage3_memory_cross_eo_pct=$(bootstrap_stage3_manifest_value \
+            sample_3_earlyoom_percent "$bootstrap_stage3_memory_cross_evidence") || return 75
+        case "$bootstrap_stage3_memory_cross_eo" in
+            active)
+                bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_eo_pct" &&
+                    [ "$bootstrap_stage3_memory_cross_eo_pct" -ge 1 ] &&
+                    [ "$bootstrap_stage3_memory_cross_eo_pct" -le 99 ] || return 75
+                bootstrap_stage3_memory_cross_reserve_kib=$((
+                    bootstrap_stage3_memory_cross_total *
+                    bootstrap_stage3_memory_cross_eo_pct / 100)) ;;
+            inactive) ;;
+            *) return 75 ;;
+        esac
+        bootstrap_stage3_memory_cross_req_kib=$((
+            bootstrap_stage3_memory_cross_reserve_kib +
+            bootstrap_stage3_memory_cross_headroom_kib +
+            bootstrap_stage3_memory_cross_active_kib +
+            bootstrap_stage3_memory_cross_new_kib +
+            bootstrap_stage3_memory_cross_guest_budget_kib))
+        if [ "$bootstrap_stage3_memory_cross_avail" -le \
+            "$bootstrap_stage3_memory_cross_req_kib" ]; then
+            echo "Stage 3 cross-phase memory admission blocked: needs >${bootstrap_stage3_memory_cross_req_kib}KiB available, measured ${bootstrap_stage3_memory_cross_avail}KiB" >&2
+            return 75
+        fi
+        bootstrap_stage3_memory_cross_cg=$(bootstrap_stage3_manifest_value \
+            sample_3_cgroup_available_kib "$bootstrap_stage3_memory_cross_evidence") || return 75
+        if [ "$bootstrap_stage3_memory_cross_cg" = unavailable ]; then
+            echo "Stage 3 cross-phase cgroup admission blocked: cgroup memory limit unavailable" >&2
+            return 75
+        elif [ "$bootstrap_stage3_memory_cross_cg" != unlimited ]; then
+            bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_cg" || return 75
+            bootstrap_stage3_memory_cross_cg_req=$((
+                bootstrap_stage3_memory_cross_headroom_kib +
+                bootstrap_stage3_memory_cross_active_kib +
+                bootstrap_stage3_memory_cross_new_kib +
+                bootstrap_stage3_memory_cross_guest_budget_kib))
+            if [ "$bootstrap_stage3_memory_cross_cg" -le \
+                "$bootstrap_stage3_memory_cross_cg_req" ]; then
+                echo "Stage 3 cross-phase cgroup admission blocked: needs >${bootstrap_stage3_memory_cross_cg_req}KiB cgroup available, measured ${bootstrap_stage3_memory_cross_cg}KiB" >&2
+                return 75
+            fi
+        fi
+        return 0
+    fi
+    bootstrap_stage3_memory_cross_req_kib=$((
+        bootstrap_stage3_memory_cross_headroom_kib +
+        bootstrap_stage3_memory_cross_active_kib +
+        bootstrap_stage3_memory_cross_new_kib +
+        bootstrap_stage3_memory_cross_guest_budget_kib))
+    if [ "$bootstrap_stage3_memory_cross_avail" -le \
+        "$bootstrap_stage3_memory_cross_req_kib" ]; then
+        echo "Stage 3 cross-phase memory admission blocked: needs >${bootstrap_stage3_memory_cross_req_kib}KiB available, measured ${bootstrap_stage3_memory_cross_avail}KiB" >&2
+        return 75
+    fi
+    return 0
+}
+
+# Stop a kernel-owned Stage 3 cgroup with bounded TERM/KILL escalation.  The
+# user service has KillMode=control-group, so reparenting and nested forks do
+# not escape ownership.  Success means systemd reports no active unit.
+bootstrap_stage3_memory_unit_inactive() {
+    [ "$#" -eq 1 ] || return 2
+    bootstrap_stage3_unit_check=$1
+    bootstrap_stage3_unit_load=$(timeout -k 1 3 systemctl --user show "$bootstrap_stage3_unit_check" \
+        --property=LoadState --value 2>/dev/null) || return 2
+    [ "$bootstrap_stage3_unit_load" != not-found ] || return 0
+    bootstrap_stage3_unit_active=$(timeout -k 1 3 systemctl --user show "$bootstrap_stage3_unit_check" \
+        --property=ActiveState --value 2>/dev/null) || return 2
+    case "$bootstrap_stage3_unit_active" in inactive|failed) ;; *) return 1 ;; esac
+    bootstrap_stage3_unit_cgroup=$(timeout -k 1 3 systemctl --user show "$bootstrap_stage3_unit_check" \
+        --property=ControlGroup --value 2>/dev/null) || return 2
+    [ -n "$bootstrap_stage3_unit_cgroup" ] || return 0
+    bootstrap_stage3_unit_events="/sys/fs/cgroup${bootstrap_stage3_unit_cgroup}/cgroup.events"
+    [ -r "$bootstrap_stage3_unit_events" ] || return 2
+    bootstrap_stage3_unit_populated=$(awk '$1 == "populated" { print $2; exit }' \
+        "$bootstrap_stage3_unit_events") || return 2
+    [ "$bootstrap_stage3_unit_populated" = 0 ]
+}
+
+bootstrap_stage3_memory_terminate_unit() {
+    [ "$#" -eq 2 ] || return 2
+    bootstrap_stage3_unit=$1
+    bootstrap_stage3_unit_evidence=$2
+    case "$bootstrap_stage3_unit" in
+        simple-bootstrap-stage3-[A-Za-z0-9_.-]*) ;;
+        *) return 2 ;;
+    esac
+    command -v systemctl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || return 2
+    timeout -k 1 3 systemctl --user kill --kill-whom=all --signal=TERM "$bootstrap_stage3_unit" \
+        >/dev/null 2>&1 || return 2
+    bootstrap_stage3_unit_wait=0
+    while [ "$bootstrap_stage3_unit_wait" -lt 3 ]; do
+        if bootstrap_stage3_memory_unit_inactive "$bootstrap_stage3_unit"; then
+            echo 'shutdown_signal=TERM' >>"$bootstrap_stage3_unit_evidence"
+            return 0
+        fi
+        sleep 1
+        bootstrap_stage3_unit_wait=$((bootstrap_stage3_unit_wait + 1))
+    done
+    timeout -k 1 3 systemctl --user kill --kill-whom=all --signal=KILL "$bootstrap_stage3_unit" \
+        >/dev/null 2>&1 || return 2
+    bootstrap_stage3_unit_wait=0
+    while [ "$bootstrap_stage3_unit_wait" -lt 3 ]; do
+        if bootstrap_stage3_memory_unit_inactive "$bootstrap_stage3_unit"; then
+            echo 'shutdown_signal=KILL' >>"$bootstrap_stage3_unit_evidence"
+            return 0
+        fi
+        sleep 1
+        bootstrap_stage3_unit_wait=$((bootstrap_stage3_unit_wait + 1))
+    done
+    return 1
+}
+
+# Signal-path ownership handoff: only remove the exact output lock after the
+# kernel-owned cgroup is proven empty. Failure deliberately leaves it behind.
+bootstrap_stage3_memory_signal_cleanup() {
+    [ "$#" -eq 3 ] || return 2
+    bootstrap_stage3_signal_unit=$1
+    bootstrap_stage3_signal_evidence=$2
+    bootstrap_stage3_signal_lock=$3
+    [ -d "$bootstrap_stage3_signal_lock" ] &&
+        [ ! -L "$bootstrap_stage3_signal_lock" ] || return 2
+    bootstrap_stage3_memory_terminate_unit "$bootstrap_stage3_signal_unit" \
+        "$bootstrap_stage3_signal_evidence" || return 1
+    rm -rf "$bootstrap_stage3_signal_lock"
+}
+
+bootstrap_stage3_memory_emit_sample() {
+    bootstrap_stage3_memory_emit_file=$1
+    bootstrap_stage3_memory_emit_index=$2
+    {
+        printf 'sample_%s_provider=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_provider"
+        printf 'sample_%s_status=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_status"
+        printf 'sample_%s_reason=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_reason"
+        printf 'sample_%s_threshold=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_threshold"
+        printf 'sample_%s_raw=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$(bootstrap_stage3_memory_sanitize_text "$bootstrap_stage3_memory_raw")"
+        printf 'sample_%s_epoch=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$(bootstrap_stage3_memory_epoch)"
+        printf 'sample_%s_total_kib=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_total_kib"
+        printf 'sample_%s_available_kib=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_available_kib"
+        printf 'sample_%s_cgroup_current_bytes=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_cgroup_current"
+        printf 'sample_%s_cgroup_max_bytes=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_cgroup_max"
+        printf 'sample_%s_cgroup_available_kib=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_cgroup_available"
+        printf 'sample_%s_earlyoom_status=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_earlyoom_status"
+        printf 'sample_%s_earlyoom_percent=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_earlyoom_percent"
+        printf 'sample_%s_earlyoom_source=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_earlyoom_source"
+        printf 'sample_%s_pressure_percent=%s\n' "$bootstrap_stage3_memory_emit_index" \
+            "$bootstrap_stage3_memory_pressure_percent"
+    } >>"$bootstrap_stage3_memory_emit_file"
+}
+
+# SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB is the launch floor (free host memory
+# required before Stage 3 starts) and the default for two settings that used
+# to be the same number: the unit cgroup MemoryHigh and the live free-memory
+# reserve. Tying them together made every value wrong for a large closure:
+# a reserve the host can keep was a MemoryHigh that throttled the compiler
+# (aarch64 2026-10-20: MemoryHigh 16G starved the RSS watchdog at 16.6G).
+# Unset, each still equals HEADROOM, so behaviour is unchanged.
+bootstrap_stage3_memory_split_headroom() {
+    : "${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB:=$SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB}"
+    : "${SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB:=$SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB}"
+    for bootstrap_stage3_memory_split_value in "$SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB" \
+            "$SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB" \
+            "$SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB"; do
+        case "$bootstrap_stage3_memory_split_value" in
+            ''|*[!0-9]*|0*) return 1 ;;
+        esac
+    done
+    # A reserve above the launch floor would admit a run and then stop it on
+    # its first live sample.
+    [ "$SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB" -le "$SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB" ] || return 1
+    export SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB SIMPLE_BOOTSTRAP_STAGE3_RUNTIME_RESERVE_MIB
+}
+
+bootstrap_stage3_memory_admission_preflight() {
+    [ "$#" -eq 1 ] || return 2
+    bootstrap_stage3_memory_evidence=$1
+    bootstrap_stage3_memory_safe_evidence_path "$bootstrap_stage3_memory_evidence" || return 2
+    bootstrap_stage3_memory_interval=\
+${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_SAMPLE_INTERVAL_SECONDS:-2}
+    bootstrap_stage3_memory_headroom_mib=\
+${SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB:-12288}
+    bootstrap_stage3_memory_darwin_min_percent=\
+${SIMPLE_BOOTSTRAP_DARWIN_MEMORY_MIN_PERCENT:-15}
+    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_interval" &&
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_headroom_mib" &&
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_darwin_min_percent" || return 2
+    [ "$bootstrap_stage3_memory_interval" -le 60 ] &&
+        [ "$bootstrap_stage3_memory_headroom_mib" -gt 0 ] &&
+        [ "$bootstrap_stage3_memory_darwin_min_percent" -le 99 ] || return 2
+    bootstrap_stage3_memory_headroom_kib=$((bootstrap_stage3_memory_headroom_mib * 1024))
+    bootstrap_stage3_memory_tmp="${bootstrap_stage3_memory_evidence}.tmp.$$"
+    [ ! -e "$bootstrap_stage3_memory_tmp" ] &&
+        [ ! -L "$bootstrap_stage3_memory_tmp" ] || return 2
+    umask 077
+    {
+        echo 'schema=simple-bootstrap-stage3-memory-admission-v2'
+        echo 'stage=stage3'
+        echo 'sample_count=3'
+        printf 'headroom_mib=%s\n' "$bootstrap_stage3_memory_headroom_mib"
+        printf 'sample_interval_seconds=%s\n' "$bootstrap_stage3_memory_interval"
+    } >"$bootstrap_stage3_memory_tmp" || return 2
+
+    bootstrap_stage3_memory_final_status=ready
+    bootstrap_stage3_memory_final_reason=all-samples-ready
+    bootstrap_stage3_memory_final_provider=
+    bootstrap_stage3_memory_i=1
+    while [ "$bootstrap_stage3_memory_i" -le 3 ]; do
+        if bootstrap_stage3_memory_sample "$bootstrap_stage3_memory_i"; then :; else
+            bootstrap_stage3_memory_provider=unparseable
+            bootstrap_stage3_memory_status=unknown
+            bootstrap_stage3_memory_reason=provider-unparseable
+            bootstrap_stage3_memory_threshold=unavailable
+        fi
+        bootstrap_stage3_memory_emit_sample "$bootstrap_stage3_memory_tmp" \
+            "$bootstrap_stage3_memory_i" || { rm -f "$bootstrap_stage3_memory_tmp"; return 2; }
+        if [ -z "$bootstrap_stage3_memory_final_provider" ]; then
+            bootstrap_stage3_memory_final_provider=$bootstrap_stage3_memory_provider
+        elif [ "$bootstrap_stage3_memory_final_provider" != \
+            "$bootstrap_stage3_memory_provider" ]; then
+            bootstrap_stage3_memory_final_provider=mixed
+        fi
+        if [ "$bootstrap_stage3_memory_status" = blocked ]; then
+            bootstrap_stage3_memory_final_status=blocked
+            bootstrap_stage3_memory_final_reason=$bootstrap_stage3_memory_reason
+        elif [ "$bootstrap_stage3_memory_status" = unknown ] &&
+            [ "$bootstrap_stage3_memory_final_status" = ready ]; then
+            bootstrap_stage3_memory_final_status=unknown
+            bootstrap_stage3_memory_final_reason=$bootstrap_stage3_memory_reason
+        fi
+        if [ "$bootstrap_stage3_memory_i" -eq 2 ]; then
+            bootstrap_stage3_memory_append_processes \
+                "$bootstrap_stage3_memory_tmp" || {
+                {
+                    echo 'process_scan_status=unavailable'
+                    echo 'process_scan_source=unavailable'
+                    echo 'process_scan_effect=admission-gate'
+                    echo 'concurrent_process_count=0'
+                    echo 'concurrent_bootstrap_count=0'
+                    echo 'concurrent_native_build_count=0'
+                    echo 'runaway_replay_chain_count=0'
+                    echo 'concurrent_qemu_count=0'
+                } >>"$bootstrap_stage3_memory_tmp"
+            }
+        fi
+        if [ "$bootstrap_stage3_memory_i" -lt 3 ] &&
+            [ "$bootstrap_stage3_memory_interval" -gt 0 ]; then
+            sleep "$bootstrap_stage3_memory_interval"
+        fi
+        bootstrap_stage3_memory_i=$((bootstrap_stage3_memory_i + 1))
+    done
+    {
+        printf 'provider=%s\n' "$bootstrap_stage3_memory_final_provider"
+        printf 'status=%s\n' "$bootstrap_stage3_memory_final_status"
+        printf 'reason=%s\n' "$bootstrap_stage3_memory_final_reason"
+        echo 'prelaunch_recheck=sample-3'
+        echo 'runner_recorded=no'
+    } >>"$bootstrap_stage3_memory_tmp" || {
+        rm -f "$bootstrap_stage3_memory_tmp"; return 2; }
+    mv "$bootstrap_stage3_memory_tmp" "$bootstrap_stage3_memory_evidence" || return 2
+    case "$bootstrap_stage3_memory_final_status" in
+        ready) return 0 ;;
+        unknown)
+            echo "warning: Stage 3 memory admission unknown ($bootstrap_stage3_memory_final_reason); proceeding with evidence" >&2
+            return 0
+            ;;
+        blocked) return 75 ;;
+        *) return 2 ;;
+    esac
+}
+
+bootstrap_stage3_memory_runner_identity() {
+    [ "$#" -eq 2 ] || return 1
+    bootstrap_stage3_memory_identity_pid=$1
+    bootstrap_stage3_memory_identity_expected=$2
+    [ -x "$bootstrap_stage3_memory_identity_expected" ] &&
+        [ ! -L "$bootstrap_stage3_memory_identity_expected" ] || return 1
+    bootstrap_stage3_memory_identity_expected=$(bootstrap_stage3_canonical_file \
+        "$bootstrap_stage3_memory_identity_expected") || return 1
+    bootstrap_stage3_memory_identity_args=$(ps -p "$bootstrap_stage3_memory_identity_pid" \
+        -o args= 2>/dev/null || true)
+    case "$bootstrap_stage3_memory_identity_args" in
+        "$bootstrap_stage3_memory_identity_expected native-build "*|\
+        "$bootstrap_stage3_memory_identity_expected native-build") ;;
+        *) return 1 ;;
+    esac
+    if [ -e "/proc/$bootstrap_stage3_memory_identity_pid/exe" ]; then
+        bootstrap_stage3_memory_identity_actual=$(readlink \
+            "/proc/$bootstrap_stage3_memory_identity_pid/exe" 2>/dev/null) || return 1
+        [ "$bootstrap_stage3_memory_identity_actual" = \
+            "$bootstrap_stage3_memory_identity_expected" ] || return 1
+    else
+        bootstrap_stage3_memory_identity_comm=$(ps -p \
+            "$bootstrap_stage3_memory_identity_pid" -o comm= 2>/dev/null || true)
+        case "$bootstrap_stage3_memory_identity_comm" in
+            "$bootstrap_stage3_memory_identity_expected"|\
+            "$(basename -- "$bootstrap_stage3_memory_identity_expected")") ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+bootstrap_stage3_memory_record_runner() {
+    [ "$#" -eq 3 ] || return 1
+    bootstrap_stage3_memory_evidence=$1
+    bootstrap_stage3_memory_runner_pid=$2
+    bootstrap_stage3_memory_runner_expected=$3
+    bootstrap_stage3_memory_safe_evidence_path "$bootstrap_stage3_memory_evidence" &&
+        [ -f "$bootstrap_stage3_memory_evidence" ] || return 1
+    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_runner_pid" || return 1
+    [ "$bootstrap_stage3_memory_runner_pid" -gt 0 ] || return 1
+    bootstrap_stage3_memory_runner_identity "$bootstrap_stage3_memory_runner_pid" \
+        "$bootstrap_stage3_memory_runner_expected" || return 1
+    bootstrap_stage3_memory_runner_expected=$(bootstrap_stage3_canonical_file \
+        "$bootstrap_stage3_memory_runner_expected") || return 1
+    [ "$(bootstrap_stage3_manifest_value runner_recorded \
+        "$bootstrap_stage3_memory_evidence")" = no ] || return 1
+    bootstrap_stage3_memory_runner_record=$(ps -p "$bootstrap_stage3_memory_runner_pid" \
+        -o rss= -o args= 2>/dev/null || true)
+    bootstrap_stage3_memory_runner_rss=$(printf '%s\n' \
+        "$bootstrap_stage3_memory_runner_record" | awk '{print $1; exit}')
+    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_runner_rss" ||
+        bootstrap_stage3_memory_runner_rss=unavailable
+    bootstrap_stage3_memory_runner_cmd=$(printf '%s\n' \
+        "$bootstrap_stage3_memory_runner_record" | sed 's/^[[:space:]]*[0-9][0-9]*[[:space:]]*//')
+    [ -n "$bootstrap_stage3_memory_runner_cmd" ] ||
+        bootstrap_stage3_memory_runner_cmd=unavailable
+    bootstrap_stage3_memory_runner_cmd=$(bootstrap_stage3_memory_sanitize_text \
+        "$bootstrap_stage3_memory_runner_cmd")
+    bootstrap_stage3_memory_runner_tmp="${bootstrap_stage3_memory_evidence}.runner.$$"
+    [ ! -e "$bootstrap_stage3_memory_runner_tmp" ] &&
+        [ ! -L "$bootstrap_stage3_memory_runner_tmp" ] || return 1
+    sed 's/^runner_recorded=no$/runner_recorded=yes/' \
+        "$bootstrap_stage3_memory_evidence" >"$bootstrap_stage3_memory_runner_tmp" || return 1
+    {
+        printf 'stage3_runner_pid=%s\n' "$bootstrap_stage3_memory_runner_pid"
+        printf 'stage3_runner_rss_kib=%s\n' "$bootstrap_stage3_memory_runner_rss"
+        printf 'stage3_runner_cmd=%s\n' "$bootstrap_stage3_memory_runner_cmd"
+        printf 'stage3_runner_executable=%s\n' \
+            "$bootstrap_stage3_memory_runner_expected"
+        printf 'stage3_runner_executable_sha256=%s\n' \
+            "$(bootstrap_stage3_hash_file "$bootstrap_stage3_memory_runner_expected")"
+        printf 'stage3_runner_observed_epoch=%s\n' \
+            "$(bootstrap_stage3_memory_epoch)"
+        echo 'evidence_finalized=yes'
+    } >>"$bootstrap_stage3_memory_runner_tmp" || {
+        rm -f "$bootstrap_stage3_memory_runner_tmp"; return 1; }
+    mv "$bootstrap_stage3_memory_runner_tmp" "$bootstrap_stage3_memory_evidence"
+}
+
+bootstrap_stage3_memory_verify_evidence() {
+    [ "$#" -eq 1 ] || return 1
+    bootstrap_stage3_memory_verify=$1
+    [ -f "$bootstrap_stage3_memory_verify" ] &&
+        [ ! -L "$bootstrap_stage3_memory_verify" ] &&
+        [ "$(bootstrap_stage3_canonical_file "$bootstrap_stage3_memory_verify")" = \
+            "$bootstrap_stage3_memory_verify" ] || return 1
+    for bootstrap_stage3_memory_key in schema stage sample_count provider status \
+        reason runner_recorded stage3_runner_pid stage3_runner_rss_kib \
+        stage3_runner_cmd stage3_runner_executable \
+        stage3_runner_executable_sha256 stage3_runner_observed_epoch \
+        evidence_finalized process_scan_status process_scan_effect \
+        process_scan_source concurrent_process_count concurrent_bootstrap_count \
+        concurrent_native_build_count runaway_replay_chain_count; do
+        bootstrap_stage3_manifest_value "$bootstrap_stage3_memory_key" \
+            "$bootstrap_stage3_memory_verify" >/dev/null || return 1
+    done
+    [ "$(bootstrap_stage3_manifest_value schema "$bootstrap_stage3_memory_verify")" = \
+        simple-bootstrap-stage3-memory-admission-v2 ] &&
+        [ "$(bootstrap_stage3_manifest_value stage "$bootstrap_stage3_memory_verify")" = stage3 ] &&
+        [ "$(bootstrap_stage3_manifest_value sample_count "$bootstrap_stage3_memory_verify")" = 3 ] &&
+        [ "$(bootstrap_stage3_manifest_value runner_recorded "$bootstrap_stage3_memory_verify")" = yes ] &&
+        [ "$(bootstrap_stage3_manifest_value evidence_finalized "$bootstrap_stage3_memory_verify")" = yes ] || return 1
+    bootstrap_stage3_memory_verify_final=$(bootstrap_stage3_manifest_value \
+        status "$bootstrap_stage3_memory_verify") || return 1
+    bootstrap_stage3_memory_verify_derived=ready
+    for bootstrap_stage3_memory_index in 1 2 3; do
+        for bootstrap_stage3_memory_suffix in provider status reason threshold raw epoch; do
+            bootstrap_stage3_manifest_value \
+                "sample_${bootstrap_stage3_memory_index}_${bootstrap_stage3_memory_suffix}" \
+                "$bootstrap_stage3_memory_verify" >/dev/null || return 1
+        done
+        bootstrap_stage3_memory_sample_status=$(bootstrap_stage3_manifest_value \
+            "sample_${bootstrap_stage3_memory_index}_status" \
+            "$bootstrap_stage3_memory_verify") || return 1
+        case "$bootstrap_stage3_memory_sample_status" in
+            ready) ;;
+            unknown) bootstrap_stage3_memory_verify_derived=unknown ;;
+            blocked|*) return 1 ;;
+        esac
+    done
+    [ "$bootstrap_stage3_memory_verify_final" = \
+        "$bootstrap_stage3_memory_verify_derived" ] || return 1
+    [ "$(bootstrap_stage3_manifest_value prelaunch_recheck \
+        "$bootstrap_stage3_memory_verify")" = sample-3 ] || return 1
+    bootstrap_stage3_memory_verify_interval=$(bootstrap_stage3_manifest_value \
+        sample_interval_seconds "$bootstrap_stage3_memory_verify") || return 1
+    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_verify_interval" || return 1
+    bootstrap_stage3_memory_previous_epoch=
+    for bootstrap_stage3_memory_index in 1 2 3; do
+        bootstrap_stage3_memory_sample_epoch=$(bootstrap_stage3_manifest_value \
+            "sample_${bootstrap_stage3_memory_index}_epoch" \
+            "$bootstrap_stage3_memory_verify") || return 1
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_sample_epoch" || return 1
+        if [ -n "$bootstrap_stage3_memory_previous_epoch" ]; then
+            [ $((bootstrap_stage3_memory_sample_epoch - \
+                bootstrap_stage3_memory_previous_epoch)) -ge \
+                "$bootstrap_stage3_memory_verify_interval" ] || return 1
+        fi
+        bootstrap_stage3_memory_previous_epoch=$bootstrap_stage3_memory_sample_epoch
+    done
+    bootstrap_stage3_memory_runner_epoch=$(bootstrap_stage3_manifest_value \
+        stage3_runner_observed_epoch "$bootstrap_stage3_memory_verify") || return 1
+    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_runner_epoch" &&
+        [ "$bootstrap_stage3_memory_runner_epoch" -ge \
+            "$bootstrap_stage3_memory_previous_epoch" ] &&
+        [ $((bootstrap_stage3_memory_runner_epoch - \
+            bootstrap_stage3_memory_previous_epoch)) -le 10 ] || return 1
+    case "$(bootstrap_stage3_manifest_value status "$bootstrap_stage3_memory_verify")" in
+        ready|unknown) ;;
+        *) return 1 ;;
+    esac
+    bootstrap_stage3_memory_recorded_executable=$(bootstrap_stage3_manifest_value \
+        stage3_runner_executable "$bootstrap_stage3_memory_verify") || return 1
+    [ -x "$bootstrap_stage3_memory_recorded_executable" ] &&
+        [ ! -L "$bootstrap_stage3_memory_recorded_executable" ] &&
+        [ "$(bootstrap_stage3_canonical_file \
+            "$bootstrap_stage3_memory_recorded_executable")" = \
+            "$bootstrap_stage3_memory_recorded_executable" ] &&
+        [ "$(bootstrap_stage3_hash_file \
+            "$bootstrap_stage3_memory_recorded_executable")" = \
+            "$(bootstrap_stage3_manifest_value stage3_runner_executable_sha256 \
+                "$bootstrap_stage3_memory_verify")" ] || return 1
+    bootstrap_stage3_memory_recorded_cmd=$(bootstrap_stage3_manifest_value \
+        stage3_runner_cmd "$bootstrap_stage3_memory_verify") || return 1
+    case "$bootstrap_stage3_memory_recorded_cmd" in
+        "$bootstrap_stage3_memory_recorded_executable native-build "*|\
+        "$bootstrap_stage3_memory_recorded_executable native-build") ;;
+        *) return 1 ;;
+    esac
+    bootstrap_stage3_memory_is_uint "$(bootstrap_stage3_manifest_value \
+        stage3_runner_pid "$bootstrap_stage3_memory_verify")" &&
+        [ "$(bootstrap_stage3_manifest_value stage3_runner_pid \
+            "$bootstrap_stage3_memory_verify")" -gt 0 ]
+}

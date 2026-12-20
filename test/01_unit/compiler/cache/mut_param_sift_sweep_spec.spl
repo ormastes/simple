@@ -1,0 +1,111 @@
+# @req REQ-SSPEC-UNIT
+"""
+## Cache/seal heap sorts do not depend on `mut [T]` parameter write-back
+
+Every heap sort below used to sift through a helper taking `mut items: [T]`.
+The self-hosted backend interpreter drops indexed stores into a `mut` array
+parameter (bug backend_interp_mut_array_param_index_store_lost_2026-12-12), so
+on a stage2 binary each sort returned a partially reordered input and the cache
+keys / seals built from it became input-order dependent. Each family sorts a
+reversed five-element input (two elements would be sorted by the extraction
+swap alone) and must return ascending order on both the seed and stage2.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.source_change.reconcile_v1.{source_reconcile_sorted_v1}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+use compiler.driver.cache.action_key.{ActionDep, action_key_sort_deps}
+use compiler.driver.driver_build.unit_action_key_v1.{UnitActionDepV1, unit_action_sort_deps_v1}
+use compiler.driver.driver_build.incremental.{incremental_sorted_text}
+use compiler.driver.scv.snapshot_v2.{ScvFrozenFileV2, scv_snapshot_sorted_v2,
+    scv_snapshot_file_v2, scv_snapshot_freeze_v2}
+use compiler.driver.scv.build_capture_v1.{BuildInputEntryV1, build_entries_copy_sorted_v1}
+use compiler.driver.scv.compile_snapshot_values_v1.{scv_compile_snapshot_sorted_unique_v1}
+use compiler.loader.completeness_seal.seal.{_sorted}
+use compiler.loader.completeness_seal.manifest.{_sorted_keys}
+use compiler.semantics.forbidden_io_validation.{forbidden_io_sort}
+
+fn reversed_input() -> [text]:
+    ["e", "d", "c", "b", "a"]
+
+fn report(family: text, got: text) -> text:
+    print("mut-sift {family}={got}")
+    got
+
+describe "cache and seal heap sorts on reversed input":
+    it "control: canonical_identity_sort_texts sorts":
+        step("sort reversed text input through the already-fixed canonical sort")
+        expect(report("control", canonical_identity_sort_texts(reversed_input()).join(","))).to_equal("a,b,c,d,e")
+
+    it "action_key_sort_deps sorts ActionDep by (module_id, iface_digest)":
+        step("sort reversed ActionDep tuples")
+        var deps: [ActionDep] = []
+        for id in reversed_input():
+            deps.push(ActionDep(module_id: id, iface_digest: "i"))
+        var got: [text] = []
+        for dep in action_key_sort_deps(deps):
+            got.push(dep.module_id)
+        expect(report("action_key", got.join(","))).to_equal("a,b,c,d,e")
+
+    it "unit_action_sort_deps_v1 sorts UnitActionDepV1":
+        step("sort reversed UnitActionDepV1 tuples")
+        var deps: [UnitActionDepV1] = []
+        for id in reversed_input():
+            deps.push(UnitActionDepV1(module_id: id, iface_digest: "i", spec_facts_digest: "s"))
+        var got: [text] = []
+        for dep in unit_action_sort_deps_v1(deps):
+            got.push(dep.module_id)
+        expect(report("unit_action_key_v1", got.join(","))).to_equal("a,b,c,d,e")
+
+    it "incremental_sorted_text sorts":
+        step("sort reversed text through the incremental driver sort")
+        expect(report("incremental", incremental_sorted_text(reversed_input()).join(","))).to_equal("a,b,c,d,e")
+
+    it "scv_snapshot_sorted_v2 sorts text":
+        step("sort reversed text through the SCV snapshot sort")
+        expect(report("snapshot_v2_text", scv_snapshot_sorted_v2(reversed_input()).join(","))).to_equal("a,b,c,d,e")
+
+    it "scv_snapshot_freeze_v2 orders frozen files by path":
+        step("freeze reversed files and read the retained order")
+        var files: [ScvFrozenFileV2] = []
+        for path in reversed_input():
+            files.push(scv_snapshot_file_v2(path, []))
+        var got = "freeze-failed"
+        match scv_snapshot_freeze_v2("compile-inventory-v1", files, [], 0, 0, "unknown", []):
+            case Ok(snapshot):
+                var paths: [text] = []
+                for file in snapshot.files:
+                    paths.push(file.path)
+                got = paths.join(",")
+            case Err(reason):
+                got = "err:" + reason
+        expect(report("snapshot_v2_file", got)).to_equal("a,b,c,d,e")
+
+    it "build_entries_copy_sorted_v1 orders entries by path":
+        step("sort reversed build input entries")
+        var entries: [BuildInputEntryV1] = []
+        for path in reversed_input():
+            entries.push(BuildInputEntryV1(path: path, kind: "regular", mode: 420, bytes: [],
+                origin: "committed", producer_digest: "d"))
+        var got: [text] = []
+        for entry in build_entries_copy_sorted_v1(entries):
+            got.push(entry.path)
+        expect(report("build_capture_v1", got.join(","))).to_equal("a,b,c,d,e")
+
+    it "completeness seal and manifest sorts":
+        step("sort reversed text through the seal and manifest sorts")
+        expect(report("seal", _sorted(reversed_input()).join(","))).to_equal("a,b,c,d,e")
+        expect(report("manifest", _sorted_keys(reversed_input()).join(","))).to_equal("a,b,c,d,e")
+
+    it "forbidden_io_sort sorts":
+        step("sort reversed diagnostics")
+        expect(report("forbidden_io", forbidden_io_sort(reversed_input()).join(","))).to_equal("a,b,c,d,e")
+
+    it "source_reconcile_sorted_v1 sorts":
+        step("sort reversed paths through the source-change reconcile sort")
+        expect(report("reconcile_v1", source_reconcile_sorted_v1(reversed_input()).join(","))).to_equal("a,b,c,d,e")
+
+    it "scv_compile_snapshot_sorted_unique_v1 sorts and dedups":
+        step("sort reversed snapshot names with a duplicate")
+        val got = scv_compile_snapshot_sorted_unique_v1(["e", "d", "c", "e", "b", "a"]).join(",")
+        expect(report("compile_snapshot_values_v1", got)).to_equal("a,b,c,d,e")

@@ -1,0 +1,43 @@
+"""
+## Purpose and audience
+Purpose: Prevention for bug phase1_test_monitor_session_escape_2026_10_05: the monitor-skip
+must only trust a REAL guard authority, otherwise any env var could silently disable OOM
+monitoring. Pins the validation chain (current SID, live root in same session, same-owner
+0400 admission with exact schema/status/id/helper, no-follow pinned helper, SHA-256 helper
+digest) and the Rust unit tests that cover absent/malformed authority and helper tampering.
+Audience: Bootstrap engineers maintaining session containment.
+"""
+# @cover src/compiler_rust/driver/src/bootstrap_session.rs
+
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source_text(path: text) -> text:
+    match rt_file_read_text(path):
+        case Some(content): content
+        case None: ""
+
+describe "managed bootstrap session admission is fail-closed":
+    it "requires current SID and a root pid in the same session":
+        val s = read_source_text("src/compiler_rust/driver/src/bootstrap_session.rs")
+        expect(s).to_contain("if unsafe {{ libc::getsid(0) }} != sid || !Path::new(helper).is_absolute() {{")
+        expect(s).to_contain("if unsafe {{ libc::getsid(root) }} != sid {{")
+
+    it "requires a same-owner read-only admission with exact fields":
+        val s = read_source_text("src/compiler_rust/driver/src/bootstrap_session.rs")
+        expect(s).to_contain(".custom_flags(libc::O_NOFOLLOW)")
+        expect(s).to_contain("metadata.uid() == unsafe {{ libc::geteuid() }}")
+        expect(s).to_contain("if admission.metadata().ok()?.mode() & 0o777 != 0o400 {{")
+        expect(s).to_contain("fields.get(\"schema\") != Some(&\"simple-bootstrap-session-v1\")")
+        expect(s).to_contain("|| fields.insert(key, value).is_some()")
+
+    it "pins the helper by SHA-256 digest":
+        val s = read_source_text("src/compiler_rust/driver/src/bootstrap_session.rs")
+        expect(s).to_contain("if digest(&mut executable)?.as_str() != *fields.get(\"session_helper_sha\")? {{")
+
+    it "keeps the Rust unit tests for absent, malformed and tampered authority":
+        val s = read_source_text("src/compiler_rust/driver/src/bootstrap_session.rs")
+        expect(s).to_contain("fn managed_monitor_requires_real_admission_and_helper()")
+        expect(s).to_contain("fn rejects_invalid_authority_fields_and_helper_files()")
+        expect(s).to_contain("fn absent_partial_and_invalid_contract_keep_normal_monitor()")

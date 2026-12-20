@@ -1,0 +1,371 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio Shared Chrome Primitives (Engine2D)
+#
+# Clean-room Pure-Simple UI primitives implementing `doc/07_guide/ui/gui_guide.md`
+# and `doc/07_guide/ui/icon_guide.md` across `aqua_*` (satin) and `liquid_*` (glass):
+#   - Chrome surface bands with hairline borders and 1px top specular catchlight
+#   - Patent-clean right-aligned geometric window capsules (minimize/maximize/close)
+#   - 36px tab pills with pinned mode, multi-script titles, and close targets
+#   - 36px icon buttons holding 20px integer-snapped `draw_studio_action_icon` glyphs
+#   - Unified address field with security/origin badge and Find-in-Page inline bar
+
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgba}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_multiscript_text_width_px,
+    studio_draw_multiscript_text,
+    studio_draw_multiscript_text_centered
+}
+
+fn studio_elide_multiscript_text(txt: text, fonts: StudioMultiScriptFonts, size_px: i64, max_w: i64) -> text:
+    _elide_utf8_to_width(txt, fonts, size_px, max_w)
+
+fn _elide_utf8_to_width(txt: text, fonts: StudioMultiScriptFonts, size_px: i64, max_w: i64) -> text:
+    if txt == "" or max_w <= 8:
+        return ""
+    if studio_multiscript_text_width_px(txt, fonts, size_px) <= max_w:
+        return txt
+    val ell_w = studio_multiscript_text_width_px("...", fonts, size_px)
+    val budget = max_w - ell_w
+    if budget <= 0:
+        return ""
+    val n_bytes = txt.byte_len()
+    var all_ascii = true
+    var bi: i64 = 0
+    while bi < n_bytes:
+        if txt.byte_at(bi) >= 128:
+            all_ascii = false
+            break
+        bi = bi + 1
+    if all_ascii:
+        var lo: i64 = 1
+        var hi: i64 = n_bytes
+        var best: i64 = 0
+        while lo <= hi:
+            val mid = (lo + hi) / 2
+            if studio_multiscript_text_width_px(txt.slice(0, mid), fonts, size_px) <= budget:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best <= 0:
+            return txt.slice(0, 1)
+        return txt.slice(0, best) + "..."
+    val cps = text_codepoints(txt)
+    if cps.len() == 0:
+        return ""
+    var chs: [text] = []
+    var ci: i64 = 0
+    while ci < cps.len():
+        chs.push(char_from_codepoint(cps[ci]))
+        ci = ci + 1
+    var lo: i64 = 1
+    var hi: i64 = chs.len()
+    var best: i64 = 0
+    while lo <= hi:
+        val mid = (lo + hi) / 2
+        var pref_parts: [text] = []
+        var j: i64 = 0
+        while j < mid:
+            pref_parts.push(chs[j])
+            j = j + 1
+        if studio_multiscript_text_width_px(pref_parts.join(""), fonts, size_px) <= budget:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best <= 0:
+        return chs[0]
+    var out_parts: [text] = []
+    var oi: i64 = 0
+    while oi < best:
+        out_parts.push(chs[oi])
+        oi = oi + 1
+    out_parts.join("") + "..."
+
+fn studio_draw_chrome_surface(
+    mut eng: Engine2D,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    is_liquid: bool,
+    is_light: bool,
+    bg_top: u32,
+    bg_bot: u32,
+    border_col: u32
+):
+    if w <= 0 or h <= 0:
+        return
+    eng.draw_gradient_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), bg_top, bg_bot)
+    val rim_a: i32 = if is_liquid:
+        if is_light: 180 else: 24
+    else:
+        if is_light: 120 else: 14
+    val rim_c = rgba(255, 255, 255, rim_a)
+    eng.draw_rect_blend(x.to_i32(), y.to_i32(), w.to_i32(), 1, rim_c)
+    eng.draw_rect_filled(x.to_i32(), (y + h - 1).to_i32(), w.to_i32(), 1, border_col)
+
+fn studio_draw_window_capsules(
+    mut eng: Engine2D,
+    min_x: i64,
+    min_y: i64,
+    min_w: i64,
+    min_h: i64,
+    max_x: i64,
+    max_y: i64,
+    max_w: i64,
+    max_h: i64,
+    cls_x: i64,
+    cls_y: i64,
+    cls_w: i64,
+    cls_h: i64,
+    is_liquid: bool,
+    is_light: bool,
+    fg_col: u32,
+    btn_bg: u32,
+    hover_bg: u32,
+    hovered_idx: i64
+):
+    val r: i32 = if is_liquid: 10 else: 7
+    val icon_sz: i64 = 16
+    val top_hi = if is_liquid:
+        if is_light: rgba(255, 255, 255, 175) else: rgba(255, 255, 255, 28)
+    else:
+        if is_light: rgba(255, 255, 255, 145) else: rgba(255, 255, 255, 18)
+    val satin_border = if is_light: rgba(0, 0, 0, 38) else: rgba(0, 0, 0, 138)
+    if min_w > 0 and min_h > 0:
+        val bg0 = if hovered_idx == 0: hover_bg else: btn_bg
+        eng.draw_rounded_rect(min_x.to_i32(), min_y.to_i32(), min_w.to_i32(), min_h.to_i32(), r, bg0)
+        if not is_liquid:
+            eng.draw_rounded_rect_outline(min_x.to_i32(), min_y.to_i32(), min_w.to_i32(), min_h.to_i32(), r, satin_border, 1)
+        if min_w > 8:
+            eng.draw_rect_blend((min_x + 4).to_i32(), (min_y + 1).to_i32(), (min_w - 8).to_i32(), 1, top_hi)
+        draw_studio_action_icon(eng, "minimize", min_x + (min_w - icon_sz) / 2, min_y + (min_h - icon_sz) / 2, icon_sz, fg_col)
+    if max_w > 0 and max_h > 0:
+        val bg1 = if hovered_idx == 1: hover_bg else: btn_bg
+        eng.draw_rounded_rect(max_x.to_i32(), max_y.to_i32(), max_w.to_i32(), max_h.to_i32(), r, bg1)
+        if not is_liquid:
+            eng.draw_rounded_rect_outline(max_x.to_i32(), max_y.to_i32(), max_w.to_i32(), max_h.to_i32(), r, satin_border, 1)
+        if max_w > 8:
+            eng.draw_rect_blend((max_x + 4).to_i32(), (max_y + 1).to_i32(), (max_w - 8).to_i32(), 1, top_hi)
+        draw_studio_action_icon(eng, "maximize", max_x + (max_w - icon_sz) / 2, max_y + (max_h - icon_sz) / 2, icon_sz, fg_col)
+    if cls_w > 0 and cls_h > 0:
+        val close_hover_bg = rgba(217, 56, 67, 235)
+        val bg2 = if hovered_idx == 2: close_hover_bg else: btn_bg
+        val fg2 = if hovered_idx == 2: rgba(255, 255, 255, 255) else: fg_col
+        eng.draw_rounded_rect(cls_x.to_i32(), cls_y.to_i32(), cls_w.to_i32(), cls_h.to_i32(), r, bg2)
+        if not is_liquid:
+            eng.draw_rounded_rect_outline(cls_x.to_i32(), cls_y.to_i32(), cls_w.to_i32(), cls_h.to_i32(), r, satin_border, 1)
+        if cls_w > 8:
+            eng.draw_rect_blend((cls_x + 4).to_i32(), (cls_y + 1).to_i32(), (cls_w - 8).to_i32(), 1, top_hi)
+        draw_studio_action_icon(eng, "close", cls_x + (cls_w - icon_sz) / 2, cls_y + (cls_h - icon_sz) / 2, icon_sz, fg2)
+
+fn studio_draw_tab_pill(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    is_liquid: bool,
+    is_light: bool,
+    active: bool,
+    hovered: bool,
+    pinned: bool,
+    title: text,
+    active_bg: u32,
+    inactive_bg: u32,
+    hover_bg: u32,
+    border_col: u32,
+    accent_col: u32,
+    fg_col: u32,
+    dim_col: u32
+):
+    if w <= 0 or h <= 0:
+        return
+    val rad: i32 = if is_liquid: 12 else: 9
+    val bg = if active: active_bg elif hovered: hover_bg else: inactive_bg
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, bg)
+    val rim_col = if active and is_light: accent_col else: border_col
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, rim_col, 1)
+    if active:
+        val spec = if is_light: rgba(255, 255, 255, 190) else: rgba(255, 255, 255, 26)
+        if w > 12:
+            eng.draw_rect_blend((x + 6).to_i32(), (y + 1).to_i32(), (w - 12).to_i32(), 1, spec)
+            eng.draw_rect_filled((x + 8).to_i32(), (y + h - 2).to_i32(), (w - 16).to_i32(), 2, accent_col)
+
+    val txt_col = if active: fg_col else: dim_col
+    if pinned and w <= 56:
+        draw_studio_action_icon(eng, "bookmark_filled", x + (w - 16) / 2, y + (h - 16) / 2, 16, accent_col)
+        return
+
+    var text_x = x + 10
+    if w >= 68:
+        val mark_col = if active: accent_col else: dim_col
+        draw_studio_action_icon(eng, "globe", x + 8, y + (h - 16) / 2, 16, mark_col)
+        text_x = x + 28
+    val close_reserved: i64 = if not pinned and w >= 72: 30 else: 10
+    val label_w = (x + w - close_reserved) - text_x
+    val shown = _elide_utf8_to_width(title, fonts, 12, label_w)
+    if shown != "":
+        studio_draw_multiscript_text(eng, fonts, text_x, y, h, shown, txt_col, 12)
+    if not pinned and w >= 72:
+        val cx = x + w - 22
+        val cy = y + (h - 16) / 2
+        draw_studio_action_icon(eng, "close_tab", cx, cy, 16, dim_col)
+
+fn studio_draw_icon_button(
+    mut eng: Engine2D,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    is_liquid: bool,
+    action_id: text,
+    enabled: bool,
+    hovered: bool,
+    active: bool,
+    btn_bg: u32,
+    hover_bg: u32,
+    border_col: u32,
+    fg_col: u32,
+    dim_col: u32,
+    accent_col: u32
+):
+    if w <= 0 or h <= 0:
+        return
+    val rad: i32 = if is_liquid: 11 else: 8
+    val bg = if not enabled:
+        btn_bg
+    elif active:
+        hover_bg
+    elif hovered:
+        hover_bg
+    else:
+        btn_bg
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, bg)
+    val brd = if active: accent_col elif hovered and enabled: border_col else: border_col
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, brd, 1)
+    val fg = if active: accent_col elif enabled: fg_col else: dim_col
+    val icon_sz: i64 = if w >= 36 and h >= 32: 20 else: 16
+    draw_studio_action_icon(eng, action_id, x + (w - icon_sz) / 2, y + (h - icon_sz) / 2, icon_sz, fg)
+
+fn studio_draw_address_field(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    bx: i64,
+    by: i64,
+    bw: i64,
+    bh: i64,
+    ax: i64,
+    ay: i64,
+    aw: i64,
+    ah: i64,
+    is_liquid: bool,
+    focused: bool,
+    security_action: text,
+    badge_label: text,
+    badge_bg: u32,
+    url_text: text,
+    addr_bg: u32,
+    border_col: u32,
+    focus_col: u32,
+    fg_col: u32
+):
+    val rad: i32 = if is_liquid: 14 else: 10
+    if bw > 0 and bh > 0:
+        eng.draw_rounded_rect(bx.to_i32(), by.to_i32(), bw.to_i32(), bh.to_i32(), rad, badge_bg)
+        eng.draw_rounded_rect_outline(bx.to_i32(), by.to_i32(), bw.to_i32(), bh.to_i32(), rad, border_col, 1)
+        if bw >= 72:
+            draw_studio_action_icon(eng, security_action, bx + 8, by + (bh - 16) / 2, 16, fg_col)
+            studio_draw_multiscript_text(eng, fonts, bx + 28, by, bh, badge_label, fg_col, 12)
+        else:
+            studio_draw_multiscript_text_centered(eng, fonts, bx, by, bw, bh, badge_label, fg_col, 12)
+
+    if aw > 0 and ah > 0:
+        eng.draw_rounded_rect(ax.to_i32(), ay.to_i32(), aw.to_i32(), ah.to_i32(), rad, addr_bg)
+        val brd = if focused: focus_col else: border_col
+        val brd_t: i32 = if focused: 2 else: 1
+        eng.draw_rounded_rect_outline(ax.to_i32(), ay.to_i32(), aw.to_i32(), ah.to_i32(), rad, brd, brd_t)
+        val max_w = if aw > 24: aw - 24 else: 0
+        val shown = _elide_utf8_to_width(url_text, fonts, 13, max_w)
+        studio_draw_multiscript_text(eng, fonts, ax + 12, ay, ah, shown, fg_col, 13)
+        if focused:
+            val caret_x = ax + 13 + studio_multiscript_text_width_px(shown, fonts, 13)
+            if caret_x < ax + aw - 6 and ah > 12:
+                eng.draw_rect_filled(caret_x.to_i32(), (ay + 6).to_i32(), 2, (ah - 12).to_i32(), focus_col)
+
+fn studio_draw_find_bar(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    bar_x: i64,
+    bar_y: i64,
+    bar_w: i64,
+    bar_h: i64,
+    in_x: i64,
+    in_y: i64,
+    in_w: i64,
+    in_h: i64,
+    prev_x: i64,
+    prev_y: i64,
+    prev_w: i64,
+    prev_h: i64,
+    next_x: i64,
+    next_y: i64,
+    next_w: i64,
+    next_h: i64,
+    cls_x: i64,
+    cls_y: i64,
+    cls_w: i64,
+    cls_h: i64,
+    is_liquid: bool,
+    focused: bool,
+    query: text,
+    active_match: i64,
+    total_matches: i64,
+    chrome_bg: u32,
+    input_bg: u32,
+    hover_bg: u32,
+    border_col: u32,
+    focus_col: u32,
+    fg_col: u32,
+    dim_col: u32
+):
+    if bar_w <= 0 or bar_h <= 0:
+        return
+    eng.draw_rect_filled(bar_x.to_i32(), bar_y.to_i32(), bar_w.to_i32(), bar_h.to_i32(), chrome_bg)
+    eng.draw_rect_filled(bar_x.to_i32(), (bar_y + bar_h - 1).to_i32(), bar_w.to_i32(), 1, border_col)
+    if in_w > 0 and in_h > 0:
+        val rad: i32 = if is_liquid: 9 else: 7
+        eng.draw_rounded_rect(in_x.to_i32(), in_y.to_i32(), in_w.to_i32(), in_h.to_i32(), rad, input_bg)
+        val brd = if focused: focus_col else: border_col
+        eng.draw_rounded_rect_outline(in_x.to_i32(), in_y.to_i32(), in_w.to_i32(), in_h.to_i32(), rad, brd, if focused: 2 else: 1)
+        draw_studio_action_icon(eng, "find", in_x + 8, in_y + (in_h - 16) / 2, 16, dim_col)
+        val badge = if total_matches > 0:
+            "{active_match + 1} / {total_matches}"
+        elif query != "":
+            "0 / 0"
+        else:
+            "Find in page"
+        val badge_w = studio_multiscript_text_width_px(badge, fonts, 12)
+        val query_budget = in_w - 38 - badge_w - 14
+        val shown_q = _elide_utf8_to_width(query, fonts, 12, query_budget)
+        studio_draw_multiscript_text(eng, fonts, in_x + 28, in_y, in_h, shown_q, fg_col, 12)
+        if focused:
+            val cx = in_x + 29 + studio_multiscript_text_width_px(shown_q, fonts, 12)
+            if cx < in_x + in_w - badge_w - 14 and in_h > 8:
+                eng.draw_rect_filled(cx.to_i32(), (in_y + 4).to_i32(), 2, (in_h - 8).to_i32(), focus_col)
+        studio_draw_multiscript_text(eng, fonts, in_x + in_w - badge_w - 10, in_y, in_h, badge, dim_col, 12)
+
+    val has_m = total_matches > 0
+    studio_draw_icon_button(eng, prev_x, prev_y, prev_w, prev_h, is_liquid, "back", has_m, false, false, chrome_bg, hover_bg, border_col, fg_col, dim_col, focus_col)
+    studio_draw_icon_button(eng, next_x, next_y, next_w, next_h, is_liquid, "forward", has_m, false, false, chrome_bg, hover_bg, border_col, fg_col, dim_col, focus_col)
+    studio_draw_icon_button(eng, cls_x, cls_y, cls_w, cls_h, is_liquid, "close", true, false, false, chrome_bg, hover_bg, border_col, fg_col, dim_col, focus_col)
+
+export studio_draw_chrome_surface, studio_draw_window_capsules, studio_draw_tab_pill
+export studio_draw_icon_button, studio_draw_address_field, studio_draw_find_bar
+export studio_elide_multiscript_text

@@ -1,0 +1,121 @@
+# Chrome 159 parity for composite Latin cedilla glyphs (`U+00E7` ç, `U+00C7` Ç)
+# and standalone cedilla (`U+00B8` ¸) on Liberation Sans.
+#
+# Bug fixed: FreeType 2.14's intervening-edge serif skip in `_hint_edges` Pass 3
+# skipped the inner cedilla upper edge (`y=-180`) because the cedilla outer
+# curve (`y=-102`) sat between it and the `c` baseline serif (`y=-20`), leaving
+# `y=-180` unhinted at `-94/64 px` instead of `-71/64 px` at 16 px (and
+# `-63/64 px` instead of `-56/64 px` at 10 px). Chrome 159 (skrifa / FT 2.13)
+# does not skip intervening edges here.
+
+use std.spec.*
+use std.common.encoding.sfnt.{parse_offset_table}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt_glyf.{parse_sfnt_glyf_outline}
+use std.common.encoding.sfnt_af_latin.{
+    AF_LATIN_BLUE_CHARS, AF_LATIN_STANDARD_CHAR,
+    af_latin_face_metrics, af_latin_scaled_metrics, af_latin_hint_points,
+    af_latin_is_nonbase
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend
+}
+use std.nogc_sync_mut.sffi.io.{file_exists, file_read_bytes}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+
+fn _build_latin_face(font_path: text) -> (OtFont, [i64]):
+    val blob = file_read_bytes(font_path)
+    val font = parse_offset_table(blob).unwrap()
+    var cps: [i64] = [AF_LATIN_STANDARD_CHAR]
+    var ci: i64 = 0
+    while ci < AF_LATIN_BLUE_CHARS.byte_len():
+        val cp = AF_LATIN_BLUE_CHARS.char_code_at(ci)
+        if cp != 124:
+            cps.push(cp)
+        ci = ci + 1
+    var std_pts: [i64] = []
+    var blue_pts: [[i64]] = []
+    var gi: i64 = 0
+    while gi < cps.len():
+        val gid = sfnt_cmap_glyph_id(font, cps[gi] as u32)
+        var pts: [i64] = []
+        if gid > 0:
+            if val Some(ol) = parse_sfnt_glyf_outline(font, gid):
+                pts = ol.sgo_points
+        if gi == 0:
+            std_pts = pts
+        else:
+            blue_pts.push(pts)
+        gi = gi + 1
+    (font, af_latin_face_metrics(2048, std_pts, blue_pts))
+
+describe "SFNT autohinter cedilla parity with Chrome 159":
+    it "interpolates Liberation Sans U+00E7 and U+00C7 y=-180 edge at 16px instead of skipping it":
+        if not file_exists(SANS):
+            return
+        val pair = _build_latin_face(SANS)
+        val font = pair.0
+        val face = pair.1
+        val scaled = af_latin_scaled_metrics(face, 16 * 64)
+
+        val gid_e7 = sfnt_cmap_glyph_id(font, 0x00E7u32)
+        val ol_e7 = parse_sfnt_glyf_outline(font, gid_e7).unwrap()
+        val h_e7 = af_latin_hint_points(ol_e7.sgo_points, face, scaled, not af_latin_is_nonbase(0x00E7))
+        # Points 9..11 (y=-20) snap to baseline 0; 27..29 (y=-434) snap to descender -192;
+        # points 36..38 (y=-180, inner cedilla top) interpolate to -71 (not unhinted -94).
+        expect(h_e7[9 * 2 + 1]).to_equal(0)
+        expect(h_e7[27 * 2 + 1]).to_equal(-192)
+        expect(h_e7[36 * 2 + 1]).to_equal(-71)
+        expect(h_e7[37 * 2 + 1]).to_equal(-71)
+        expect(h_e7[38 * 2 + 1]).to_equal(-71)
+
+        val gid_c7 = sfnt_cmap_glyph_id(font, 0x00C7u32)
+        val ol_c7 = parse_sfnt_glyf_outline(font, gid_c7).unwrap()
+        val h_c7 = af_latin_hint_points(ol_c7.sgo_points, face, scaled, not af_latin_is_nonbase(0x00C7))
+        expect(h_c7[18 * 2 + 1]).to_equal(768)
+        expect(h_c7[27 * 2 + 1]).to_equal(-192)
+        expect(h_c7[36 * 2 + 1]).to_equal(-71)
+        expect(h_c7[37 * 2 + 1]).to_equal(-71)
+        expect(h_c7[38 * 2 + 1]).to_equal(-71)
+
+    it "aligns Liberation Sans U+00E7 y=-180 edge to serif at 10px and handles nonbase U+00B8":
+        if not file_exists(SANS):
+            return
+        val pair = _build_latin_face(SANS)
+        val font = pair.0
+        val face = pair.1
+
+        val scaled10 = af_latin_scaled_metrics(face, 10 * 64)
+        val gid_e7 = sfnt_cmap_glyph_id(font, 0x00E7u32)
+        val ol_e7 = parse_sfnt_glyf_outline(font, gid_e7).unwrap()
+        val h10 = af_latin_hint_points(ol_e7.sgo_points, face, scaled10, true)
+        expect(h10[36 * 2 + 1]).to_equal(-56)
+        expect(h10[37 * 2 + 1]).to_equal(-56)
+        expect(h10[38 * 2 + 1]).to_equal(-56)
+
+        val scaled16 = af_latin_scaled_metrics(face, 16 * 64)
+        val gid_b8 = sfnt_cmap_glyph_id(font, 0x00B8u32)
+        val ol_b8 = parse_sfnt_glyf_outline(font, gid_b8).unwrap()
+        expect(af_latin_is_nonbase(0x00B8)).to_equal(true)
+        val h_b8 = af_latin_hint_points(ol_b8.sgo_points, face, scaled16, false)
+        expect(h_b8[1 * 2 + 1]).to_equal(-249)
+        expect(h_b8[10 * 2 + 1]).to_equal(-85)
+
+    it "renders Liberation Sans cedilla LCD rows identically to Chrome 159 at 16px and 10px":
+        if not file_exists(SANS):
+            return
+        val html = "<!doctype html><html lang=\"en\"><body style=\"margin:0;background:#fff;color:#000;font-family:'Liberation Sans'\"><p style=\"position:absolute;left:10px;top:10px;margin:0;white-space:pre;font-size:16px;line-height:20px\">ç Ç ¸ é c C</p><p style=\"position:absolute;left:10px;top:40px;margin:0;white-space:pre;font-size:10px;line-height:14px\">ç Ç ¸ é c C</p></body></html>"
+        val px = simple_web_render_html_to_pixels_with_engine2d_backend(html, 200, 100, "cpu_simd")
+        # 16 px cedilla tail rows (y=25..27) under U+00E7 (x=12..16) and U+00C7 (x=27..30) match Chrome 159:
+        expect(px[25 * 200 + 13] & 0xFFFFFFu32).to_equal(14131023u32)
+        expect(px[25 * 200 + 14] & 0xFFFFFFu32).to_equal(3098487u32)
+        expect(px[25 * 200 + 28] & 0xFFFFFFu32).to_equal(5713727u32)
+        expect(px[26 * 200 + 15] & 0xFFFFFFu32).to_equal(2570103u32)
+        expect(px[26 * 200 + 29] & 0xFFFFFFu32).to_equal(5711663u32)
+        expect(px[27 * 200 + 14] & 0xFFFFFFu32).to_equal(3090215u32)
+        expect(px[27 * 200 + 28] & 0xFFFFFFu32).to_equal(4140839u32)
+        # 10 px cedilla tail rows (y=50..51) under U+00E7 (x=11..14) match Chrome 159:
+        expect(px[50 * 200 + 12] & 0xFFFFFFu32).to_equal(10446687u32)
+        expect(px[50 * 200 + 13] & 0xFFFFFFu32).to_equal(9947119u32)
+        expect(px[51 * 200 + 13] & 0xFFFFFFu32).to_equal(4683711u32)

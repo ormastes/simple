@@ -1,0 +1,77 @@
+# Tracks: doc/08_tracking/bug/db/interpreter_entry_view_rebind_leaks_into_imported_toplevel_statement_2026-12-15.sdn
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that an imported module's top-level STATEMENT reads that
+module's own global, not the same-named global the entry script imported
+explicitly from another module.
+Audience: compiler engineers maintaining the seed interpreter's flattened
+global views (`interpreter_eval.rs`) and the flattener
+(`pipeline/module_loader.rs`).
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/interpreter/entry_view_imported_toplevel_statement_spec.spl`.
+2. Every scenario must pass; a failure means the entry's import view leaks
+   into imported top-level code again (or the entry lost its own view).
+
+## Compatibility and limitations
+
+Shells out to the seed binary (`SIMPLE_BIN`, default `bin/simple`, made
+absolute against the spec's cwd) under `SIMPLE_EXECUTION_MODE=interpret`,
+because the bug lives in the flattened interpreter's top-level loop.
+Fixture modules live in `test/fixtures/entry_view_toplevel_stmt/`.
+"""
+
+# doc-path: doc/08_tracking/bug/db/interpreter_entry_view_rebind_leaks_into_imported_toplevel_statement_2026-12-15.sdn
+# @manual: primary
+
+"""
+# Entry-view re-bind stays out of imported top-level statements
+
+Bug: doc/08_tracking/bug/db/interpreter_entry_view_rebind_leaks_into_imported_toplevel_statement_2026-12-15.sdn
+
+`a_mod` and `b_mod` both declare `val X`; the entry imports `X` from `a_mod`.
+Imported top-level statements were flattened into the entry's item list
+without provenance, so the entry view (X = 1000) was applied before
+`b_mod`'s `print("B sees {X}")`, which then printed 1000 instead of 2000.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io_runtime.{env_get, cwd_process}
+use app.io.process_ops.{process_run_timeout}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured == "":
+        configured = "bin/simple"
+    if configured.starts_with("/"):
+        return configured
+    cwd_process() + "/" + configured
+
+fn run_fixture(mode: text) -> (text, text, i64):
+    val script = "SIMPLE_EXECUTION_MODE=" + mode + " '" + simple_binary() + "' run test/fixtures/entry_view_toplevel_stmt/main.spl"
+    process_run_timeout("sh", ["-c", script], 300000)
+
+describe "imported top-level statement vs the entry's explicit import view":
+    # @manual scenario evidence
+
+    it "imported module's top-level statement reads its own global":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_fixture("interpret")
+        expect(code).to_equal(0)
+        expect(stdout.contains("B sees 2000")).to_equal(true)
+        expect(stdout.contains("B sees 1000")).to_equal(false)
+
+    it "entry top level still reads the explicitly imported global":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_fixture("interpret")
+        expect(code).to_equal(0)
+        expect(stdout.contains("entry sees 1000")).to_equal(true)
+        expect(stdout.contains("b_value 2000")).to_equal(true)

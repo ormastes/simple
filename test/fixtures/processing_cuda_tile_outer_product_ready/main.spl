@@ -1,0 +1,76 @@
+"""Qualify prepared compact GEMM and its fallbacks through the release configured SOSIX owner."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTicket, processing_bindings_match, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileGemmIr, processing_tile_gemm_cpu_execute}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.gpu.tile.{matrix_f16_bits}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn check(owner: ConfiguredSosixProcessingExecutor, rows: i64, depth: i64,
+        relu: bool, generation: u32) -> ProcessingTicket:
+    val left_pattern = [0x3800u16, 0xc000u16, 0x3c00u16, 0x0001u16, 0x8000u16]
+    val right_pattern = [0x4000u16, 0xb800u16, 0x3c00u16]
+    var left: [u16] = []
+    var right: [u16] = []
+    for i in 0..(rows * depth):
+        left.push(left_pattern[i % left_pattern.len()])
+    for i in 0..(depth * 3):
+        right.push(right_pattern[i % right_pattern.len()])
+    val ir = ProcessingTileGemmIr(left: matrix_f16_bits(left, rows, depth),
+        right: matrix_f16_bits(right, depth, 3), tile_rows: 64, tile_cols: 64,
+        inner_step: 32, relu: relu)
+    val oracle = processing_tile_gemm_cpu_execute(ir)
+    assert(oracle.valid)
+    val plan = owner.prepare(ProcessingCpuOperation.TileGemm(ir)).unwrap()
+    val ticket = owner.submit(plan).unwrap()
+    assert(ticket.operation.slot == 4u32 and ticket.operation.generation == generation)
+    match owner.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(done): assert(processing_tickets_match(ticket, done.ticket))
+        case _: panic("strict compact CUDA GEMM did not retire")
+    val result = owner.take_result(ticket).unwrap()
+    assert(processing_tickets_match(ticket, result.completion.ticket))
+    assert(result.origin == ProcessingBackendOrigin.Cuda)
+    assert(result.completion.completion.transferred == rows.to_u64() * 12u64)
+    assert(not result.device_readback_bytes.is_some())
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity):
+            assert(identity > 0 and identity == cuda_device_identity(cuda_device_get(0)))
+        case _: panic("strict compact CUDA GEMM lacks device origin")
+    match result.output:
+        case ProcessingCpuOutput.TileGemm(actual):
+            assert(actual.valid and actual.rows == rows and actual.cols == 3 and actual.values.len() == oracle.values.len())
+            for i in 0..oracle.values.len():
+                assert(f32_to_bits(actual.values[i]) == f32_to_bits(oracle.values[i]))
+        case _: panic("strict compact CUDA GEMM lacks typed output")
+    assert(owner.observe(ticket).is_err() and owner.take_result(ticket).is_err())
+    ticket
+
+fn main() -> i64:
+    val binding = SosixCapabilityRef(slot: 87u32, generation: 1u32)
+    val owner = if cli_get_args().contains("--cuda"):
+        ConfiguredSosixProcessingExecutor.open(binding, ProcessingBackendProfile.CudaStrict, 4u32).unwrap()
+    else:
+        assert(processing_selected_backend() == ProcessingBackendProfile.CudaStrict)
+        processing_open_configured_sosix(binding, 4u32).unwrap()
+    val plain = check(owner, 5, 1, false, 1u32)
+    val relu = check(owner, 5, 1, true, 2u32)
+    val other_shape = check(owner, 4, 1, false, 3u32)
+    val generic = check(owner, 5, 2, false, 4u32)
+    assert(processing_bindings_match(plain.binding, relu.binding))
+    assert(processing_bindings_match(plain.binding, other_shape.binding))
+    assert(processing_bindings_match(plain.binding, generic.binding))
+    assert(owner.shutdown())
+    print("PASS configured strict CUDA compact Tile, shape and depth fallback, exact tickets and logical bytes")
+    0

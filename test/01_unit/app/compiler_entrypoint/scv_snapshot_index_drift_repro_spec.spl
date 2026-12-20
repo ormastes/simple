@@ -1,0 +1,114 @@
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, file_write, file_read}
+use std.nogc_sync_mut.io_runtime.{dir_remove}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use app.io.file_ops.{path_absolute}
+use compiler.driver.scv.compile_snapshot.{scv_compile_snapshot_acquire_cost_v2}
+use compiler.driver.scv.compile_source_inventory.{
+    compile_source_inventory_plain_checkout_v1,
+    compile_source_inventory_read_current_v1,
+    compile_source_inventory_read_pointer_content_v1
+}
+use app.compiler_entrypoint.source_authority.{
+    compiler_source_authority_acquire_v1,
+    compiler_source_authority_clear_v1
+}
+
+extern fn rt_getpid() -> i64
+
+val REPRO_STDLIB_V1: text = "pub fn stdlib_val() -> i64:\n    10\n"
+val REPRO_STDLIB_V2: text = "pub fn stdlib_val() -> i64:\n    20261216\n"
+
+fn repro_git(root: text, args: [text]) -> bool:
+    val result = sosix_run("git", ["-C", root,
+        "-c", "user.name=Repro Fixture",
+        "-c", "user.email=repro@example.invalid",
+        "-c", "commit.gpgsign=false"] + args)
+    result.exit_code == 0
+
+fn repro_setup_repo(label: text) -> text:
+    val raw = "build/test-artifacts/scv-drift-repro-{label}-{rt_getpid()}"
+    dir_remove(raw, true)
+    expect(dir_create_all(raw + "/src/lib")).to_equal(true)
+    expect(dir_create_all(raw + "/src/app")).to_equal(true)
+    expect(dir_create_all(raw + "/test")).to_equal(true)
+    val root = compile_source_inventory_plain_checkout_v1(path_absolute(raw))
+    expect(file_write(root + "/src/lib/mod.spl", REPRO_STDLIB_V1)).to_equal(true)
+    expect(file_write(root + "/src/app/main.spl", "fn main() -> i64:\n    0\n")).to_equal(true)
+    expect(file_write(root + "/test/smoke_spec.spl", "use std.spec.*\ndescribe \"s\":\n    it \"ok\":\n        expect(1).to_equal(1)\n")).to_equal(true)
+    expect(repro_git(root, ["init", "-q"])).to_equal(true)
+    expect(repro_git(root, ["config", "core.autocrlf", "false"])).to_equal(true)
+    expect(repro_git(root, ["add", "src", "test"])).to_equal(true)
+    expect(repro_git(root, ["commit", "-qm", "init"])).to_equal(true)
+    root
+
+describe "SCV snapshot-index-drift reproducer (stdlib edit)":
+    it "recovers when dirty sidecar was overwritten across a same-digest concurrent transition before revert":
+        step("cold init, dirty src/lib/mod.spl edit, simulate concurrent stale dirty/ overwrite, revert, warm admit")
+        val root = repro_setup_repo("dirty-race")
+        val cache = root + "/build/scv"
+        val _ = compiler_source_authority_clear_v1()
+
+        val cold = compiler_source_authority_acquire_v1(root, cache, ["src"], true)
+        expect(cold.valid).to_equal(true)
+
+        expect(file_write(root + "/src/lib/mod.spl", REPRO_STDLIB_V2)).to_equal(true)
+        val dirty_admit = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(dirty_admit.valid).to_equal(true)
+        val dirty_digest = dirty_admit.source_inventory_digest
+
+        # Simulate a concurrent delayed writer (for the same inventory_digest under
+        # a different HEAD) clobbering the shared legacy dirty/<digest>.paths file.
+        val legacy_dirty_path = cache + "/compile-events/dirty/" + dirty_digest + ".paths"
+        val clobbered = "simple-compile-dirty-tracked-v1\ninventory={dirty_digest}\ncount=0"
+        expect(file_write(legacy_dirty_path, clobbered)).to_equal(true)
+
+        # Revert the stdlib file back to HEAD; git status is now clean.
+        expect(repro_git(root, ["checkout", "-q", "--", "src/lib/mod.spl"])).to_equal(true)
+
+        val warm_after_revert = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(warm_after_revert.valid).to_equal(true)
+        if warm_after_revert.valid:
+            expect(file_read(warm_after_revert.snapshot.snapshot_root + "/src/lib/mod.spl")).to_equal(REPRO_STDLIB_V1)
+
+        val _ = compiler_source_authority_clear_v1()
+        dir_remove(root, true)
+
+    it "recovers when warm refresh misses a src/lib edit while compile_snapshot:561 stays fail-closed":
+        step("cold init, edit src/lib/mod.spl unseen by git status, verify :561 stays fail-closed and warm admission heals")
+        val root = repro_setup_repo("missed-edit")
+        val cache = root + "/build/scv"
+        val _ = compiler_source_authority_clear_v1()
+
+        val cold = compiler_source_authority_acquire_v1(root, cache, ["src"], true)
+        expect(cold.valid).to_equal(true)
+        val stale_digest = cold.source_inventory_digest
+        val stale_gen = cold.inventory_generation
+
+        # Make the stdlib edit invisible to git status (simulating racy stat/win-stat skip).
+        expect(repro_git(root, ["update-index", "--assume-unchanged", "src/lib/mod.spl"])).to_equal(true)
+        expect(file_write(root + "/src/lib/mod.spl", REPRO_STDLIB_V2)).to_equal(true)
+
+        # Direct snapshot acquisition against the stale inventory on ["src", "test"]
+        # (like `simple test` after `simple run`) must still fail closed at :561.
+        val direct_snap = scv_compile_snapshot_acquire_cost_v2(
+            root, cache, [root + "/src", root + "/test"], nil, stale_digest, stale_gen, [], true)
+        expect(direct_snap.valid).to_equal(false)
+        expect(direct_snap.reason).to_equal("snapshot-index-drift:src/lib/mod.spl")
+
+        # Warm source authority admission must detect drift, reconcile CURRENT, and admit v2.
+        val healed = compiler_source_authority_acquire_v1(root, cache, ["src", "test"], false)
+        expect(healed.valid).to_equal(true)
+        if healed.valid:
+            expect(file_read(healed.snapshot.snapshot_root + "/src/lib/mod.spl")).to_equal(REPRO_STDLIB_V2)
+            val cur = compile_source_inventory_read_current_v1(cache)
+            expect(cur.valid).to_equal(true)
+            var found_digest = ""
+            for entry in cur.inventory!.entries:
+                if entry.source_identity == "src/lib/mod.spl":
+                    found_digest = entry.content_digest
+            expect(found_digest).to_equal(sha256_text(REPRO_STDLIB_V2))
+
+        val _ = compiler_source_authority_clear_v1()
+        dir_remove(root, true)

@@ -1,0 +1,52 @@
+# Serial file-worker boundary. The caller owns the admitted epoch and must
+# obtain launch observations in the worker before running test code.
+use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, TraceSpecSource, TraceWorkerLaunch, verify_trace_worker_binding, verify_trace_source_mode}
+use app.test_runner.nogc_sync_mut.trace_digests.{trace_binary_digest}
+use compiler.common.driver_compile_options.{CompileOptions}
+use compiler.common.driver_compile_result.{CompileResult}
+use compiler.driver.driver_admitted_interpret.{driver_admitted_epoch_interpret_frozen_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.traceability.run_plan.{TraceRunPlan, validate_trace_run_plan}
+
+# The receipt is local to this worker. The result is still a compiler result;
+# qualification requires reconciling independently emitted framework events.
+# @allow(primitive_api) reason: preserve the admitted compiler epoch handle in the execution receipt.
+pub struct TraceFrozenWorkerReceipt:
+    owner: i64
+    run_id: text
+    configuration_id: text
+    test_path: text
+    source_sha256: text
+    binary_id: text
+    result: CompileResult
+
+# @allow(primitive_api) reason: the admitted compiler API requires its original i64 epoch handle.
+pub fn trace_run_frozen_sspec_worker_v1(owner: i64, plan: TraceRunPlan, capture: TraceExecutionConfigCapture,
+        launch: TraceWorkerLaunch, source: TraceSpecSource, options: CompileOptions) -> Result<TraceFrozenWorkerReceipt, text>:
+    validate_trace_run_plan(plan)?
+    verify_trace_worker_binding(capture, plan.configuration_id, launch.environment, launch.directory, launch.args)?
+    val config = capture.configuration
+    if config.execution_mode != "interpreter":
+        return Err("frozen SSpec worker requires interpreter configuration")
+    if not config.shard_membership.contains(source.path):
+        return Err("frozen SSpec source path is outside the prepared shard")
+    var selected = false
+    val digest = sha256_text(source.content)
+    for planned in plan.cases:
+        if planned.test_path == source.path:
+            selected = true
+            if planned.lane_id != config.lane_id:
+                return Err("frozen SSpec case lane differs from the prepared configuration")
+            if planned.source_sha256 != digest or source.source_sha256 != "sha256:" + digest:
+                return Err("frozen SSpec source digest differs from the prepared plan")
+    if not selected:
+        return Err("frozen SSpec source path is outside the prepared plan")
+    verify_trace_source_mode(source, config.execution_mode)?
+    if val binary = trace_binary_digest():
+        if "worker-sha256:" + binary.value != plan.binary_id:
+            return Err("frozen SSpec worker binary differs from the prepared plan")
+    else:
+        return Err("frozen SSpec worker executable digest is unavailable")
+    val result = driver_admitted_epoch_interpret_frozen_v1(owner, source.path, options, source.content)?
+    Ok(TraceFrozenWorkerReceipt(owner: owner, run_id: plan.run_id, configuration_id: plan.configuration_id,
+        test_path: source.path, source_sha256: digest, binary_id: plan.binary_id, result: result))

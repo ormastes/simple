@@ -1,0 +1,464 @@
+# @cover src/compiler/80.driver/driver_hir_recovery.spl 80%
+# Purpose: specify bounded HIR crash replacement and aggregate failure.
+# Requirements: doc/02_requirements/feature/bootstrap_keep_going.md
+# Architecture: doc/04_architecture/bootstrap_keep_going.md
+# Plan: doc/03_plan/sys_test/bootstrap_keep_going.md
+
+use std.spec
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_can_replace, hir_shard_aggregate_exit}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal, hir_shard_recovery_seal, hir_shard_recovery_progress, hir_shard_recovery_failure_count, hir_shard_recovery_complete, hir_shard_recovery_finished}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_close_inventory}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_unclaimed_count, hir_shard_recovery_replacements_dispatchable,
+    hir_shard_recovery_worker_tail_drained_v1}
+use std.io_runtime.{dir_create_all, dir_exists, dir_list_or_empty, dir_list_optional, file_read, file_write, file_exists, getpid, process_spawn_async, time_now_monotonic_ms}
+use std.nogc_sync_mut.io.process_ops.{process_wait}
+use std.common.crypto.sha256.{sha256_text}
+
+# Each scenario owns a new queue. Keep receipts for inspection after the run.
+fn recovery_fixture(label: text) -> text:
+    val queue = "build/test_output/hir_recovery/{getpid()}-{label}"
+    expect(dir_exists(queue)).to_equal(false)
+    expect(dir_create_all(queue)).to_equal(true)
+    queue
+
+fn corrupt_recovery_record(queue: text, suffix: text, content: text):
+    var changed = 0
+    for name in dir_list_or_empty(queue):
+        if name.ends_with(suffix):
+            expect(file_write("{queue}/{name}", content)).to_equal(true)
+            changed = changed + 1
+    expect(changed).to_equal(1)
+
+fn only_recovery_terminal(queue: text) -> text:
+    var record = ""
+    var found = 0
+    for name in dir_list_or_empty(queue):
+        if name.ends_with(".terminal"):
+            record = file_read("{queue}/{name}")
+            found = found + 1
+    expect(found).to_equal(1)
+    record
+
+describe "HIR shard bounded recovery decisions":
+    it "stops the pending worker tail after a successful reap drains the ledger":
+        step("Leave an unclaimed row until a worker completes it")
+        val queue = recovery_fixture("idle-worker-tail")
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 1, 1)).to_equal(false)
+        expect(hir_shard_recovery_inventory(queue, "closure-tail", ["main.spl"])).to_equal(true)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 1, 1)).to_equal(false)
+        expect(hir_shard_recovery_claim(queue, "worker-0", "main.spl", "main-key")).to_equal(1)
+        expect(hir_shard_recovery_terminal(queue, "worker-0", "main.spl", "PASS", true)).to_equal(true)
+        expect(hir_shard_recovery_complete(queue, "worker-0")).to_equal(true)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 1, 1, 1)).to_equal(false)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 0, 1)).to_equal(false)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 1, 0)).to_equal(false)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 1, 1)).to_equal(true)
+        expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(0)
+
+    describe "explicit HIR parallelism ledger invariants":
+        # These are real ledger interleavings, not simultaneous process tests.
+        it "keeps twenty owners distinct and permits one cache terminal per module":
+            step("Publish twenty modules and assign each to a different owner")
+            val queue = recovery_fixture("twenty-owner-exact-once")
+            var paths: [text] = []
+            for index in 0..20:
+                paths = paths.push("module-{index}.spl")
+            expect(hir_shard_recovery_inventory(queue, "closure-twenty", paths)).to_equal(true)
+            for index in 0..20:
+                val path = paths[index]
+                val owner = "worker-{index}"
+                expect(hir_shard_recovery_claim(queue, owner, path, "key-{index}")).to_equal(1)
+                val other_index = (index + 1) % 20
+                val other = "worker-{other_index}"
+                expect(hir_shard_recovery_claim(queue, other, path, "key-{index}")).to_equal(0)
+                expect(hir_shard_recovery_terminal(queue, other, path, "PASS", true)).to_equal(false)
+                expect(hir_shard_recovery_terminal(queue, owner, path, "PASS", true)).to_equal(true)
+                val terminal_path = "{queue}/{sha256_text(path)}.terminal"
+                val original = file_read(terminal_path)
+                expect(hir_shard_recovery_terminal(queue, owner, path, "PASS", false)).to_equal(false)
+                expect(file_read(terminal_path)).to_equal(original)
+                expect(original).to_contain("\n{owner}\n{path}\nkey-{index}\nCACHE_STORED\n")
+                expect(hir_shard_recovery_progress(queue, owner)).to_equal(1)
+                expect(hir_shard_recovery_complete(queue, owner)).to_equal(true)
+                expect(hir_shard_recovery_finished(queue, owner)).to_equal(true)
+            var terminals = 0
+            for name in dir_list_or_empty(queue):
+                if name.ends_with(".terminal"): terminals = terminals + 1
+            expect(terminals).to_equal(20)
+            expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(0)
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(0)
+
+        it "does not admit owner completion while a claim remains unknown":
+            step("Complete the traversal marker while one module has no terminal")
+            val queue = recovery_fixture("done-is-not-module-success")
+            expect(hir_shard_recovery_inventory(queue, "closure-mixed", ["good.spl", "unknown.spl", "next.spl"])).to_equal(true)
+            expect(hir_shard_recovery_claim(queue, "dead", "good.spl", "good-key")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "dead", "good.spl", "PASS", true)).to_equal(true)
+            val good_digest = sha256_text("good.spl")
+            val good_path = "{queue}/{good_digest}.terminal"
+            val good_receipt = file_read(good_path)
+            expect(hir_shard_recovery_claim(queue, "dead", "unknown.spl", "unknown-key")).to_equal(1)
+            expect(hir_shard_recovery_complete(queue, "dead")).to_equal(true)
+            expect(hir_shard_recovery_finished(queue, "dead")).to_equal(true)
+            val incomplete = hir_shard_recovery_close_inventory(queue, false)
+            expect(incomplete).to_equal(-1)
+            expect(hir_shard_aggregate_exit(0, incomplete)).to_equal(1)
+            step("After a proven reap seal the unknown claim and continue only unclaimed work")
+            expect(hir_shard_recovery_seal(queue, "dead", "CRASH")).to_equal(1)
+            expect(hir_shard_recovery_claim(queue, "replacement", "unknown.spl", "unknown-key")).to_equal(0)
+            expect(hir_shard_recovery_claim(queue, "replacement", "next.spl", "next-key")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "replacement", "next.spl", "PASS", true)).to_equal(true)
+            expect(file_read(good_path)).to_equal(good_receipt)
+            expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(0)
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(1)
+            expect(hir_shard_aggregate_exit(1, hir_shard_recovery_failure_count(queue))).to_equal(1)
+
+        it "rejects a cached PASS transplanted from another owner and module":
+            step("Produce two valid cached terminals then corrupt only the second receipt")
+            val queue = recovery_fixture("cached-pass-owner-transplant")
+            expect(hir_shard_recovery_inventory(queue, "closure-pair", ["a.spl", "b.spl"])).to_equal(true)
+            expect(hir_shard_recovery_claim(queue, "a-owner", "a.spl", "key-a")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "a-owner", "a.spl", "PASS", true)).to_equal(true)
+            expect(hir_shard_recovery_claim(queue, "b-owner", "b.spl", "key-b")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "b-owner", "b.spl", "PASS", true)).to_equal(true)
+            val a_digest = sha256_text("a.spl")
+            val b_digest = sha256_text("b.spl")
+            val a_path = "{queue}/{a_digest}.terminal"
+            val b_path = "{queue}/{b_digest}.terminal"
+            val original = file_read(a_path)
+            expect(file_write(b_path, original)).to_equal(true)
+            expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(0)
+            val invalid = hir_shard_recovery_failure_count(queue)
+            expect(invalid).to_equal(-1)
+            expect(hir_shard_aggregate_exit(0, invalid)).to_equal(1)
+            expect(file_read(a_path)).to_equal(original)
+
+    describe "REQ-KG-004: unavailable queues are not empty successful queues":
+        it "should preserve missing versus empty directory results through the runtime facade":
+            step("Create an empty queue and leave a child directory absent")
+            val queue = recovery_fixture("optional-listing")
+            val empty = dir_list_optional(queue)
+            expect(empty.is_some()).to_equal(true)
+            expect(empty.unwrap().len()).to_equal(0)
+            expect(dir_list_optional("{queue}/missing").is_none()).to_equal(true)
+
+    describe "REQ-KG-005: replacement consumes newly attributed work":
+        it "should count inventory rows without claims before deciding on replacement":
+            step("Count newly claimable rows as the coordinator seals crashed work")
+            val queue = recovery_fixture("replacement-unclaimed-count")
+            val paths = ["first.spl", "second.spl"]
+            expect(hir_shard_recovery_inventory(queue, "closure-two", paths)).to_equal(true)
+            expect(hir_shard_recovery_unclaimed_count(queue)).to_equal(2)
+            expect(hir_shard_recovery_claim(queue, "worker-0", paths[0], "key-0")).to_equal(1)
+            expect(hir_shard_recovery_unclaimed_count(queue)).to_equal(1)
+            expect(hir_shard_recovery_claim(queue, "worker-1", paths[1], "key-1")).to_equal(1)
+            val unclaimed = hir_shard_recovery_unclaimed_count(queue)
+            expect(unclaimed).to_equal(0)
+            expect(hir_shard_recovery_can_replace(false, -134, 2, unclaimed)).to_equal(false)
+
+        it "should drop a queued replacement when the other worker claims the last row":
+            step("Let one crashed worker queue a replacement while another is still running")
+            val queue = recovery_fixture("replacement-stale-queue")
+            val paths = ["crashed.spl", "last.spl"]
+            expect(hir_shard_recovery_inventory(queue, "closure-two-workers", paths)).to_equal(true)
+            expect(hir_shard_recovery_claim(queue, "worker-crashed", paths[0], "key-crashed")).to_equal(1)
+            expect(hir_shard_recovery_seal(queue, "worker-crashed", "CRASH")).to_equal(1)
+            val remaining_at_reap = hir_shard_recovery_unclaimed_count(queue)
+            expect(remaining_at_reap).to_equal(1)
+            expect(hir_shard_recovery_can_replace(false, -134, 1, remaining_at_reap)).to_equal(true)
+            expect(hir_shard_recovery_replacements_dispatchable(queue, 1)).to_equal(true)
+            step("The other worker claims the final row before replacement dispatch")
+            expect(hir_shard_recovery_claim(queue, "worker-live", paths[1], "key-last")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "worker-live", paths[1], "PASS", true)).to_equal(true)
+            expect(hir_shard_recovery_replacements_dispatchable(queue, 1)).to_equal(false)
+            expect(hir_shard_recovery_replacements_dispatchable(queue, 0)).to_equal(false)
+
+        it "should replace a crashed worker after one newly sealed module":
+            step("Record a module crash during a local collect-all build")
+            expect(hir_shard_recovery_can_replace(false, 139, 1, 3)).to_equal(true)
+
+        it "should replace a timed-out worker only after attributed work":
+            step("Attribute a timed-out worker to its active module")
+            expect(hir_shard_recovery_can_replace(false, 124, 1, 3)).to_equal(true)
+
+        it "should accept a reaped signal status after progress":
+            step("Observe a confirmed signal death after a module claim")
+            expect(hir_shard_recovery_can_replace(false, -139, 1, 3)).to_equal(true)
+
+        it "should stop when a worker fails before claiming a module":
+            step("Observe a preflight failure without module progress")
+            expect(hir_shard_recovery_can_replace(false, 1, 0, 3)).to_equal(false)
+
+        it "should stop when a crash cannot be attributed to new work":
+            step("Observe an unattributed crash without opening another retry")
+            expect(hir_shard_recovery_can_replace(false, 139, 0, 3)).to_equal(false)
+
+        it "should reject a negative progress count":
+            step("Reject invalid progress as evidence for a replacement")
+            expect(hir_shard_recovery_can_replace(false, 139, -1, 3)).to_equal(false)
+
+        # UNEXECUTED: written without running the spec (no builds allowed in this lane).
+        it "should not replace a crashed worker when no inventory row is unclaimed":
+            step("Observe a crash after every module was claimed and sealed")
+            expect(hir_shard_recovery_can_replace(false, -134, 735, 0)).to_equal(false)
+
+        it "should not replace when the inventory is unreadable":
+            step("Treat an unreadable inventory as no remaining work")
+            expect(hir_shard_recovery_can_replace(false, 139, 1, -1)).to_equal(false)
+
+        it "should not replace a worker that completed successfully":
+            step("Finish a successful worker without scheduling crash recovery")
+            expect(hir_shard_recovery_can_replace(false, 0, 3, 3)).to_equal(false)
+
+        it "should stop after a module crash under explicit fail-fast policy":
+            step("Apply the CI fail-fast policy to an attributed crash")
+            expect(hir_shard_recovery_can_replace(true, 139, 1, 3)).to_equal(false)
+
+        it "should stop after multiple claims under explicit fail-fast policy":
+            step("Keep fail-fast authoritative even when the worker made progress")
+            expect(hir_shard_recovery_can_replace(true, 1, 5, 3)).to_equal(false)
+
+    describe "REQ-KG-004: failures prohibit successful aggregate admission":
+        it "should allow a failure-free aggregate":
+            step("Complete all worker and module outcomes successfully")
+            expect(hir_shard_aggregate_exit(0, 0)).to_equal(0)
+
+        it "should reject one failed worker without a module diagnostic":
+            step("Retain a worker crash even when no diagnostic was emitted")
+            expect(hir_shard_aggregate_exit(1, 0)).to_equal(1)
+
+        it "should reject a diagnosed module when every worker exits cleanly":
+            step("Retain module failure independently of worker exit statuses")
+            expect(hir_shard_aggregate_exit(0, 1)).to_equal(1)
+
+        it "should reject combined worker and module failures":
+            step("Aggregate separate failures without allowing success")
+            expect(hir_shard_aggregate_exit(2, 3)).to_equal(1)
+
+        it "should reject unavailable worker accounting":
+            step("Treat a failed accounting read as a build failure")
+            expect(hir_shard_aggregate_exit(-1, 0)).to_equal(1)
+
+        it "should reject an unavailable module ledger":
+            step("Prevent missing ledger evidence from becoming a successful aggregate")
+            expect(hir_shard_aggregate_exit(0, -1)).to_equal(1)
+
+        it "should not cancel positive failures against an accounting error":
+            step("Preserve failure when counters contain both errors and failed work")
+            expect(hir_shard_aggregate_exit(-1, 1)).to_equal(1)
+
+    describe "REQ-KG-002: durable claims remain terminal across worker replacement":
+        it "should let a replacement claim the unfinished independent module":
+            step("Complete module A and leave module B active when its worker dies")
+            val queue = recovery_fixture("independent-after-crash")
+            expect(hir_shard_recovery_claim(queue, "worker-0", "a.spl", "key-a")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "worker-0", "a.spl", "PASS", true)).to_equal(true)
+            expect(hir_shard_recovery_claim(queue, "worker-0", "b.spl", "key-b")).to_equal(1)
+            expect(hir_shard_recovery_seal(queue, "worker-0", "CRASH")).to_equal(1)
+            step("Start a replacement that skips terminal modules and claims module C")
+            expect(hir_shard_recovery_claim(queue, "worker-1", "a.spl", "key-a")).to_equal(0)
+            expect(hir_shard_recovery_claim(queue, "worker-1", "b.spl", "key-b")).to_equal(0)
+            expect(hir_shard_recovery_claim(queue, "worker-1", "c.spl", "key-c")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "worker-1", "c.spl", "PASS", true)).to_equal(true)
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(1)
+            expect(hir_shard_recovery_progress(queue, "worker-1")).to_equal(1)
+
+        it "should not seal another live worker's active module":
+            step("Assign different modules to two worker owners")
+            val queue = recovery_fixture("owner-isolation")
+            expect(hir_shard_recovery_claim(queue, "dead", "a.spl", "key-a")).to_equal(1)
+            expect(hir_shard_recovery_claim(queue, "live", "b.spl", "key-b")).to_equal(1)
+            step("Seal only the dead worker and let the live worker finish")
+            expect(hir_shard_recovery_seal(queue, "dead", "CRASH")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "dead", "b.spl", "FAILED", false)).to_equal(false)
+            expect(hir_shard_recovery_terminal(queue, "live", "b.spl", "PASS", true)).to_equal(true)
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(1)
+
+        it "should never reopen or overwrite a terminal failure":
+            step("Record a lowering diagnostic as terminal")
+            val queue = recovery_fixture("immutable-terminal")
+            expect(hir_shard_recovery_claim(queue, "worker", "a.spl", "key-a")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "worker", "a.spl", "FAILED", false)).to_equal(true)
+            step("Reject attempts to overwrite or reclaim the diagnosed module")
+            expect(hir_shard_recovery_terminal(queue, "worker", "a.spl", "PASS", true)).to_equal(false)
+            expect(hir_shard_recovery_seal(queue, "worker", "CRASH")).to_equal(0)
+            expect(hir_shard_recovery_claim(queue, "replacement", "a.spl", "key-a")).to_equal(0)
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(1)
+
+    describe "REQ-KG-003: successful lowering and reusable cache are distinct":
+        it "should retain successful uncached lowering without inventing a failure":
+            step("Complete a valid module that the optional cache codec cannot store")
+            val queue = recovery_fixture("uncached-completion")
+            expect(hir_shard_recovery_claim(queue, "worker", "a.spl", "key-a")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "worker", "a.spl", "PASS", false)).to_equal(true)
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(0)
+            expect(hir_shard_recovery_seal(queue, "worker", "CRASH")).to_equal(0)
+
+    describe "REQ-KG-005: traversal completion differs from partial progress":
+        it "should require an explicit completion receipt for the exact owner":
+            step("Observe a new worker without a completed traversal")
+            val queue = recovery_fixture("traversal-receipt")
+            expect(hir_shard_recovery_finished(queue, "worker-0")).to_equal(false)
+            step("Publish one owner's completed traversal")
+            expect(hir_shard_recovery_complete(queue, "worker-0")).to_equal(true)
+            expect(hir_shard_recovery_finished(queue, "worker-0")).to_equal(true)
+            expect(hir_shard_recovery_finished(queue, "worker-1")).to_equal(false)
+
+        it "should fail closed when the invocation ledger is unavailable":
+            step("Use a missing queue to exercise unavailable durable accounting")
+            val queue = "build/test_output/hir_recovery/{getpid()}-missing-queue"
+            expect(dir_exists(queue)).to_equal(false)
+            expect(hir_shard_recovery_claim(queue, "worker", "a.spl", "key-a")).to_equal(-3)  # HIR_SHARD_CLAIM_PUBLISH_FAILED_V1: names the cause
+            expect(hir_shard_recovery_terminal(queue, "worker", "a.spl", "PASS", true)).to_equal(false)
+            expect(hir_shard_recovery_seal(queue, "worker", "CRASH")).to_equal(-1)
+            expect(hir_shard_recovery_progress(queue, "worker")).to_equal(-1)
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(-1)
+            expect(hir_shard_recovery_complete(queue, "worker")).to_equal(false)
+            expect(hir_shard_recovery_finished(queue, "worker")).to_equal(false)
+
+        it "should reject a truncated claim instead of treating it as absent work":
+            step("Create a real claim and truncate its durable record")
+            val queue = recovery_fixture("truncated-claim")
+            expect(hir_shard_recovery_claim(queue, "worker", "a.spl", "key-a")).to_equal(1)
+            corrupt_recovery_record(queue, ".claim", "")
+            step("Reject unavailable ownership evidence during accounting and recovery")
+            expect(hir_shard_recovery_progress(queue, "worker")).to_equal(-1)
+            expect(hir_shard_recovery_seal(queue, "worker", "CRASH")).to_equal(-1)
+
+        it "should reject a truncated success receipt instead of admitting success":
+            step("Create a successful terminal record and remove its ownership fields")
+            val queue = recovery_fixture("truncated-pass")
+            expect(hir_shard_recovery_claim(queue, "worker", "a.spl", "key-a")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "worker", "a.spl", "PASS", true)).to_equal(true)
+            corrupt_recovery_record(queue, ".terminal", "PASS\n")
+            step("Reject an apparent success without valid durable evidence")
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(-1)
+
+    describe "REQ-KG-006: every frozen inventory module has a terminal outcome":
+        it "should close an entirely successful inventory without adding failures":
+            step("Publish a frozen module inventory and complete its work")
+            val queue = recovery_fixture("inventory-pass")
+            expect(hir_shard_recovery_inventory(queue, "closure-a", ["a.spl"])).to_equal(true)
+            expect(hir_shard_recovery_claim(queue, "worker", "a.spl", "key-a")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "worker", "a.spl", "PASS", true)).to_equal(true)
+            expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(0)
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(0)
+
+        it "should mark unvisited collect-all work as blocked":
+            step("Stop all workers with a published but unvisited module")
+            val queue = recovery_fixture("inventory-blocked")
+            expect(hir_shard_recovery_inventory(queue, "closure-a", ["a.spl"])).to_equal(true)
+            expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(1)
+            expect(only_recovery_terminal(queue)).to_start_with("BLOCKED\ncoordinator\na.spl\n")
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(1)
+
+        it "should mark unvisited fail-fast work as skipped":
+            step("Close the inventory after fail-fast cancels further scheduling")
+            val queue = recovery_fixture("inventory-skipped")
+            expect(hir_shard_recovery_inventory(queue, "closure-a", ["a.spl"])).to_equal(true)
+            expect(hir_shard_recovery_close_inventory(queue, true)).to_equal(1)
+            expect(only_recovery_terminal(queue)).to_start_with("SKIPPED\ncoordinator\na.spl\n")
+            expect(hir_shard_recovery_failure_count(queue)).to_equal(1)
+
+        it "should reject a worker with a different frozen inventory":
+            step("Bind the invocation to its first valid frozen inventory")
+            val queue = recovery_fixture("inventory-mismatch")
+            expect(hir_shard_recovery_inventory(queue, "closure-a", ["a.spl"])).to_equal(true)
+            expect(hir_shard_recovery_inventory(queue, "closure-a", ["a.spl"])).to_equal(true)
+            expect(hir_shard_recovery_inventory(queue, "closure-b", ["a.spl"])).to_equal(false)
+            expect(hir_shard_recovery_inventory(queue, "closure-a", ["b.spl"])).to_equal(false)
+
+        it "should reject an unavailable or corrupt frozen inventory":
+            step("Require a valid inventory before claiming closure completeness")
+            val queue = recovery_fixture("inventory-corrupt")
+            expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(-1)
+            expect(file_write("{queue}/inventory", "closure-only")).to_equal(true)
+            expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(-1)
+
+        it "should reject an existing active claim without a terminal outcome":
+            step("Leave a worker claim active and prohibit successful inventory closure")
+            val queue = recovery_fixture("inventory-active")
+            expect(hir_shard_recovery_inventory(queue, "closure-a", ["a.spl"])).to_equal(true)
+            expect(hir_shard_recovery_claim(queue, "worker", "a.spl", "key-a")).to_equal(1)
+            expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(-1)
+
+    describe "REQ-KG-004: source wiring retains prerequisite and ownership gates":
+        it "should reject missing cache identity in both shard lowering paths":
+            step("Inspect the streaming and retained lowering guards")
+            val source = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+            expect(source.len()).to_be_greater_than(1000)
+            expect(source.split("if hir_shard_active() and not hir_shard_mode:").len()).to_equal(3)
+            expect(source.split("hir_shard_guard_block(\"HIR cache identity unavailable for shard\")").len()).to_equal(3)
+
+        it "should require a proven reap before closing worker claims or inventory":
+            step("Inspect coordinator handling of wait error and timeout statuses")
+            val source = file_read("src/app/cli/native_build_main.spl")
+            expect(source.len()).to_be_greater_than(1000)
+            expect(source).to_contain("code != -2 and code != -1")
+            expect(source).to_contain("reaped != -2 and reaped != -1")
+            expect(source).to_contain("val sealed = if owner_stopped:")
+            expect(source).to_contain("val unfinished = if all_stopped:")
+
+    describe "lockless claim and terminal (exclusive create)":
+        it "never creates or waits on a queue-wide lock file":
+            step("Claim and terminalize one shard and look for the shared lock")
+            val queue = recovery_fixture("lockless-no-lock")
+            expect(hir_shard_recovery_claim(queue, "w", "a.spl", "k")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "w", "a.spl", "PASS", true)).to_equal(true)
+            expect(file_exists("{queue}/.lock")).to_equal(false)
+
+        it "returns 0 for a second claim and leaves the first record byte-identical":
+            val queue = recovery_fixture("lockless-second-claim")
+            expect(hir_shard_recovery_claim(queue, "first", "a.spl", "k1")).to_equal(1)
+            val digest = sha256_text("a.spl")
+            val claim_path = "{queue}/{digest}.claim"
+            val original = file_read(claim_path)
+            expect(hir_shard_recovery_claim(queue, "second", "a.spl", "k2")).to_equal(0)
+            expect(hir_shard_recovery_claim(queue, "first", "a.spl", "k1")).to_equal(0)
+            expect(file_read(claim_path)).to_equal(original)
+
+        it "returns -1 when the existing claim record is invalid":
+            val queue = recovery_fixture("lockless-invalid-claim")
+            val digest = sha256_text("a.spl")
+            expect(file_write("{queue}/{digest}.claim", "partial-no-newline")).to_equal(true)
+            expect(hir_shard_recovery_claim(queue, "w", "a.spl", "k")).to_equal(-4)
+
+        it "writes the terminal exactly once and never leaves temp files":
+            val queue = recovery_fixture("lockless-terminal-once")
+            expect(hir_shard_recovery_claim(queue, "w", "a.spl", "k")).to_equal(1)
+            expect(hir_shard_recovery_terminal(queue, "other", "a.spl", "PASS", true)).to_equal(false)
+            expect(hir_shard_recovery_terminal(queue, "w", "a.spl", "FAILED", false)).to_equal(true)
+            val record = only_recovery_terminal(queue)
+            expect(hir_shard_recovery_terminal(queue, "w", "a.spl", "PASS", true)).to_equal(false)
+            expect(only_recovery_terminal(queue)).to_equal(record)
+            for name in dir_list_or_empty(queue):
+                expect(name.ends_with(".tmp")).to_equal(false)
+
+        it "lets exactly one of eight concurrent processes win the same shard":
+            step("Spawn eight claimers for one module and sum their verdicts")
+            val queue = recovery_fixture("lockless-race")
+            var pids: [i64] = []
+            for index in 0..8:
+                val pid = process_spawn_async("bin/simple.exe", ["run", "test/03_system/compiler/driver/hir_claim_race_worker.spl", queue, "racer-{index}", "contested.spl"])
+                expect(pid).to_be_greater_than(0)
+                pids = pids.push(pid)
+            for pid in pids:
+                val waited = process_wait(pid, 300000)
+                expect(waited).to_be_greater_than(-1)
+            var winners = 0
+            var losers = 0
+            for index in 0..8:
+                val verdict = file_read("{queue}/verdict-racer-{index}.txt")
+                if verdict == "1": winners = winners + 1
+                if verdict == "0": losers = losers + 1
+            expect(winners).to_equal(1)
+            expect(losers).to_equal(7)
+
+        it "claims 200 shards sequentially within the time budget":
+            val queue = recovery_fixture("lockless-perf")
+            val start = time_now_monotonic_ms()
+            for index in 0..200:
+                expect(hir_shard_recovery_claim(queue, "w", "m-{index}.spl", "k")).to_equal(1)
+            val elapsed = time_now_monotonic_ms() - start
+            print "claim200_ms={elapsed}"
+            expect(elapsed).to_be_less_than(20000)

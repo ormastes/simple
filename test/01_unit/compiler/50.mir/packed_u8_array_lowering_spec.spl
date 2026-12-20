@@ -1,0 +1,98 @@
+# @bug native_xxh3_40x_slower_than_runtime_perf_2026-10-27
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @req REQ-PERF-TYPED-BYTES-PACKED
+"""
+# MIR lowering: [u8] literals, empty buffers, and push() allocate packed FLAG_BYTES arrays
+
+`[u8]` array literals, `var out: [u8] = []`, and `out.push(b)` used to lower
+to generic `Aggregate` / `rt_array_new` + `rt_array_push` (tagged 8-byte slots
+with `RT_CORE_ARRAY_FLAG_BYTES == 0`), forcing `rt_typed_bytes_u64_le_at` /
+`emit_inline_typed_bytes_le` through the 8-slot gather and 8x memory footprint.
+They now lower to `rt_byte_array_new` + `rt_typed_bytes_u8_push`.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct PackedU8LowerCounts:
+    errors: [text]
+    callees: [text]
+    u8_aggs: i64
+
+fn lower_packed_u8_src(src: text) -> PackedU8LowerCounts:
+    val file = "testdata/fixture_packed_u8.spl"
+    val parsed = parse_full_frontend(src, file, "fixture_packed_u8", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for e in hir_lowering.errors:
+        errors.push("hir: " + e.message)
+    for e in lowering.errors:
+        if e.fatal:
+            errors.push("mir: " + e.message)
+    var callees: [text] = []
+    var u8_aggs = 0
+    for function in mir.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: ()
+                    case MirInstKind.Aggregate(_, agg_kind, _):
+                        match agg_kind:
+                            case AggregateKind.Array(elem_ty):
+                                match elem_ty.kind:
+                                    case MirTypeKind.U8: u8_aggs = u8_aggs + 1
+                                    case _: ()
+                            case _: ()
+                    case _: ()
+    PackedU8LowerCounts(errors: errors, callees: callees, u8_aggs: u8_aggs)
+
+fn count_callee(items: [text], wanted: text) -> i64:
+    var n = 0
+    for item in items:
+        if item == wanted:
+            n = n + 1
+    n
+
+describe "packed [u8] FLAG_BYTES MIR lowering":
+    it "lowers [u8] literal return to rt_byte_array_new + rt_typed_bytes_u8_push":
+        val src = """
+fn ksecret() -> [u8]:
+    [0xb8, 0xfe, 0x6c, 0x39]
+"""
+        val res = lower_packed_u8_src(src)
+        expect(res.errors.len()).to_equal(0)
+        expect(res.u8_aggs).to_equal(0)
+        expect(count_callee(res.callees, "rt_byte_array_new")).to_equal(1)
+        expect(count_callee(res.callees, "rt_typed_bytes_u8_push")).to_equal(4)
+        expect(count_callee(res.callees, "rt_array_push")).to_equal(0)
+
+    it "lowers empty [u8] buffer and push() to rt_byte_array_new + rt_typed_bytes_u8_push":
+        val src = """
+fn build_buf(seed: u64) -> [u8]:
+    var out: [u8] = []
+    out.push((seed & 0xFFu64) as u8)
+    out.push(((seed >> 8u64) & 0xFFu64) as u8)
+    out
+"""
+        val res = lower_packed_u8_src(src)
+        expect(res.errors.len()).to_equal(0)
+        expect(res.u8_aggs).to_equal(0)
+        expect(count_callee(res.callees, "rt_byte_array_new")).to_equal(1)
+        expect(count_callee(res.callees, "rt_typed_bytes_u8_push")).to_equal(2)
+        expect(count_callee(res.callees, "rt_array_push")).to_equal(0)

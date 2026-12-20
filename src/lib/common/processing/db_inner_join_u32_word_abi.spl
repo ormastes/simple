@@ -1,0 +1,178 @@
+"""Bounded strict inner equijoin. Devices return a count then (left,right) U32 ordinals."""
+
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinPair, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir,
+    processing_db_join_u32_validation_reason
+}
+
+use std.common.processing.db_rank_u32_word_abi.{
+    ProcessingDbRankU32WordLayout, PROCESSING_DB_RANK_U32_GROUP_ROWS, processing_db_rank_u32_join_layout
+}
+
+pub const PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS: i64 = 4096
+pub const PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS: i64 = 16384
+
+pub struct ProcessingDbInnerJoinU32Submission:
+    ir: ProcessingDbJoinU32Ir
+    # @allow(primitive_api) reason: Checks the native pair count before reading the result buffer.
+    pair_count: i64
+
+    # @allow(primitive_api) reason: The provider consumes this Boolean to skip an empty native dispatch.
+    fn no_work() -> bool:
+        self.ir.left.values.len() == 0 or self.ir.right.values.len() == 0
+
+# @allow(primitive_api) reason: Keeps the Boolean validation acknowledgement shared by prepared join admission and packet builders.
+pub fn processing_db_inner_join_u32_validate(ir: ProcessingDbJoinU32Ir) -> Result<bool, text>:
+    val reason = processing_db_join_u32_validation_reason(ir)
+    if reason != "ok": return Err(reason)
+    if ir.kind != ProcessingDbJoinKind.Inner: return Err("db-inner-join-u32-kind-unsupported")
+    if ir.left.values.len() > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS or
+       ir.right.values.len() > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS:
+        return Err("db-inner-join-u32-input-capacity")
+    Ok(true)
+
+fn freeze_column(column: ProcessingDbJoinU32Column) -> ProcessingDbJoinU32Column:
+    var keys: [u32] = []
+    var present: [bool] = []
+    for row in 0..column.values.len():
+        keys.push(column.values[row])
+        present.push(column.present[row])
+    ProcessingDbJoinU32Column(values: keys, present: present)
+
+# Only cardinality is computed on the host. Duplicates are counted without
+# expanding matches; -1 is distinct from every widened U32, including UINT_MAX.
+pub fn processing_db_inner_join_u32_freeze_and_preflight(ir: ProcessingDbJoinU32Ir) -> Result<ProcessingDbInnerJoinU32Submission, text>:
+    _ = processing_db_inner_join_u32_validate(ir)?
+    val left = freeze_column(ir.left)
+    val right = freeze_column(ir.right)
+    val frozen = ProcessingDbJoinU32Ir(left: left, right: right, kind: ProcessingDbJoinKind.Inner,
+        match_missing: ir.match_missing, max_pairs: ir.max_pairs)
+    var count: i64 = 0
+    if left.values.len() != 0 and right.values.len() != 0:
+        var frequencies: Dict<i64, i64> = {}
+        for row in 0..right.values.len():
+            if not right.present[row] and not frozen.match_missing: continue
+            val key = if right.present[row]: right.values[row].to_i64() else: -1
+            val previous = if frequencies.has(key): frequencies[key] else: 0
+            frequencies[key] = previous + 1
+        for row in 0..left.values.len():
+            if not left.present[row] and not frozen.match_missing: continue
+            val key = if left.present[row]: left.values[row].to_i64() else: -1
+            if frequencies.has(key):
+                count = count + frequencies[key]
+                if count > frozen.max_pairs: return Err("db-join-output-limit")
+    # Complete the bounded frequency pass so the logical limit takes priority
+    # even if physical capacity was crossed at an earlier left row.
+    if count > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS: return Err("db-inner-join-u32-output-capacity")
+    Ok(ProcessingDbInnerJoinU32Submission(ir: frozen, pair_count: count))
+
+# Validate the device count before using it to transfer or allocate pair words.
+# @allow(primitive_api) reason: Returns a validated pair count from the native join header before reading pairs.
+pub fn processing_db_inner_join_u32_readback_count(header: [u32], submission: ProcessingDbInnerJoinU32Submission) -> Result<i64, text>:
+    if header.len() != 1: return Err("db-inner-join-u32-invalid-readback")
+    val count = header[0].to_i64()
+    if count != submission.pair_count or count > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS or
+       count > submission.ir.max_pairs:
+        return Err("db-inner-join-u32-invalid-readback")
+    Ok(count)
+
+pub fn processing_db_inner_join_u32_decode_words(words: [u32], submission: ProcessingDbInnerJoinU32Submission) -> Result<[ProcessingDbJoinPair], text>:
+    val count = submission.pair_count
+    if count < 0 or count > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS or words.len() != 2 * count:
+        return Err("db-inner-join-u32-invalid-readback")
+    val ir = submission.ir
+    var previous_left: i64 = -1
+    var previous_right: i64 = -1
+    var pairs: [ProcessingDbJoinPair] = []
+    for index in 0..count:
+        val left = words[2 * index].to_i64()
+        val right = words[2 * index + 1].to_i64()
+        if left >= ir.left.values.len() or right >= ir.right.values.len() or left < previous_left or
+           (left == previous_left and right <= previous_right):
+            return Err("db-inner-join-u32-invalid-readback")
+        val present = ir.left.present[left]
+        if present != ir.right.present[right] or (not present and not ir.match_missing):
+            return Err("db-inner-join-u32-invalid-readback")
+        if present and ir.left.values[left] != ir.right.values[right]:
+            return Err("db-inner-join-u32-invalid-readback")
+        pairs.push(ProcessingDbJoinPair(left: Some(left), right: Some(right)))
+        previous_left = left
+        previous_right = right
+    # The frozen input established the exact cardinality. Eligible, strictly
+    # increasing pairs of that cardinality are the complete stable result.
+    Ok(pairs)
+
+# Storage is one private U32 buffer. The right sort occupies its entire
+# canonical zero-based layout. At sorted index i the source right ordinal
+# is storage[rank.output_offset + i]. Packed masks use the rank bit order.
+pub struct ProcessingDbInnerJoinU32WordLayout:
+    rank: ProcessingDbRankU32WordLayout
+    # @allow(primitive_api) reason: Carries the left-side row extent used in native dispatch.
+    left_rows: i64
+    # @allow(primitive_api) reason: Controls the native missing-key equality bit.
+    match_missing: bool
+    # @allow(primitive_api) reason: Carries the expected pair count in the native push packet.
+    expected_pairs: i64
+    # @allow(primitive_api) reason: Indexes the left-side key region in U32 words.
+    left_values_offset: i64
+    # @allow(primitive_api) reason: Indexes the packed left-side presence region in U32 words.
+    left_mask_offset: i64
+    # @allow(primitive_api) reason: Indexes the first-match region in U32 words.
+    first_offset: i64
+    # @allow(primitive_api) reason: Indexes the per-row scatter base region in U32 words.
+    local_base_offset: i64
+    # @allow(primitive_api) reason: Indexes the workgroup prefix bases in U32 words.
+    group_base_offset: i64
+    # @allow(primitive_api) reason: Indexes the readback header in U32 words.
+    header_offset: i64
+    # @allow(primitive_api) reason: Indexes the output pair region in U32 words.
+    pairs_offset: i64
+    # @allow(primitive_api) reason: Bounds the full native workspace in U32 words.
+    total_words: i64
+
+pub fn processing_db_inner_join_u32_layout(submission: ProcessingDbInnerJoinU32Submission) -> Result<ProcessingDbInnerJoinU32WordLayout, text>:
+    val ir = submission.ir
+    _ = processing_db_inner_join_u32_validate(ir)?
+    val count = submission.pair_count
+    if count < 0 or count > ir.max_pairs or count > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS or
+       count > ir.left.values.len() * ir.right.values.len():
+        return Err("db-inner-join-u32-invalid-layout")
+    val empty = submission.no_work()
+    val right = if empty: ProcessingDbJoinU32Column(values: [], present: []) else: ir.right
+    val rank = processing_db_rank_u32_join_layout(right)?
+    val rows = if empty: 0 else: ir.left.values.len()
+    val left_mask = rank.total_words + rows
+    val first = left_mask + (rows + 31) / 32
+    val local_base = first + rows
+    val group_base = local_base + rows
+    val header = group_base + (rows + PROCESSING_DB_RANK_U32_GROUP_ROWS - 1) / PROCESSING_DB_RANK_U32_GROUP_ROWS
+    val pairs = if empty: 0 else: header + 1
+    Ok(ProcessingDbInnerJoinU32WordLayout(rank: rank, left_rows: rows, match_missing: ir.match_missing,
+        expected_pairs: count, left_values_offset: rank.total_words, left_mask_offset: left_mask,
+        first_offset: first, local_base_offset: local_base, group_base_offset: group_base,
+        header_offset: header, pairs_offset: pairs, total_words: pairs + 2 * count))
+
+# Phase 0 finds the equal-key interval, stores its first rank index, scans
+# match lengths within a workgroup and writes a block sum. Phase 1 replaces
+# sums with exclusive block bases and publishes the actual total. Phase 2
+# emits one pair per output using the rightmost block and local base <= its
+# ordinal. Search only valid rows of that block. Dispatch/storage barriers
+# are required after each producer, including the last canonical rank pass.
+# @allow(primitive_api) reason: Converts the native phase number to its dispatch workgroup count.
+pub fn processing_db_inner_join_u32_groups(layout: ProcessingDbInnerJoinU32WordLayout, phase: i64) -> i64:
+    if layout.left_rows == 0: return 0
+    if phase == 1: return 1
+    if phase != 0 and phase != 2: return 0
+    val n = if phase == 0: layout.left_rows else: layout.expected_pairs
+    (n + PROCESSING_DB_RANK_U32_GROUP_ROWS - 1) / PROCESSING_DB_RANK_U32_GROUP_ROWS
+
+# Phase 2 writes only if storage[header_offset] == expected_pairs. Only the
+# verified one-word header and its exact two-word ordinal pairs are read back.
+# @allow(primitive_api) reason: The phase number is encoded in the native inner-join push words.
+pub fn processing_db_inner_join_u32_push(layout: ProcessingDbInnerJoinU32WordLayout, phase: i64) -> [u32]:
+    if processing_db_inner_join_u32_groups(layout, phase) == 0: return []
+    val missing = if layout.match_missing: 1u32 else: 0u32
+    [phase.to_u32(), layout.left_rows.to_u32(), layout.rank.rows.to_u32(), missing,
+        layout.rank.output_offset.to_u32(), layout.left_values_offset.to_u32(), layout.left_mask_offset.to_u32(),
+        layout.first_offset.to_u32(), layout.local_base_offset.to_u32(), layout.group_base_offset.to_u32(),
+        layout.header_offset.to_u32(), layout.pairs_offset.to_u32(), layout.expected_pairs.to_u32()]

@@ -1,0 +1,95 @@
+"""
+# TUI text and tracing Usage contracts
+
+## Purpose and audience
+
+Library maintainers verify that two advertised Usage examples call their
+implemented APIs with valid argument and optional-value contracts.
+
+## Assumptions and preconditions
+
+Run from the repository root with SIMPLE_BINARY selecting the compiler and
+SIMPLE_LIB its source tree. The host temporary directory must be writable.
+Text rendering is checked as returned styled rows; no terminal device or
+network collector is required.
+
+## Traceability and operator workflow
+
+REQ-SSPEC-UNIT covers the actual source-extracted text-widget and tracing
+Usage examples. Run `simple test test/01_unit/lib/nogc_sync_mut/tui_tracing_usage_contracts_spec.spl --no-db --no-session-daemon --mode=interpreter`.
+
+## Verification and evidence
+
+Execute each Usage after its complete owner source, matching the canonical
+same-file doctest composition. Verify five text rows with the expected
+padded content and green style. Verify the complete parsed trace ID,
+parent/child link and exported span data; the original invalid ellipsis
+header must remain rejected. Child sentinels follow all value oracles.
+
+## Unsupported behavior and limitations
+
+No renderer or tracing implementation changes are required. These examples
+do not qualify a live terminal, network export, native runtime, full tracing
+protocol compliance, or MC/DC probe coverage.
+
+## Troubleshooting and generation history
+
+An arity error means the widget state was not constructed before rendering.
+A None receiver means the header or optional-result handling regressed.
+Inspect retained child diagnostics rather than relaxing the working APIs.
+Authored on 2026-11-30 for tui_text_usage_widget_arity_2026_11_30 and
+tracing_usage_invalid_traceparent_2026_11_30.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+fn verify_tui_tracing_usage(owner_path: text, name: text, oracles: text):
+    val owner = (file_read(owner_path) ?? "").replace("\r\n", "\n")
+    val sections = owner.split("```simple\n")
+    expect(sections.len()).to_be_greater_than(1)
+    val example = sections[1].split("```")[0]
+    expect(example.len()).to_be_greater_than(0)
+    val marker = "usage-contract-" + name + "-ok"
+    val program = owner + "\n\nuse std.spec.*\n" + example + "\n" + oracles + "\nprint \"" + marker + "\"\n"
+    val root = secure_temp_dir(get_temp_dir(), "tui-tracing-usage-").unwrap()
+    val path = root + "/" + name + ".spl"
+    expect(file_write(path, program)).to_equal(true)
+    val binary = env_get("SIMPLE_BINARY")
+    expect(binary.len()).to_be_greater_than(0)
+    val (stdout, stderr, status) = process_run_bounded(binary, [path], 30000, 1048576)
+    val _ = dir_remove_all(root)
+    if status != 0:
+        print "Usage contract {name} failed: {stdout}{stderr}"
+    expect(status).to_equal(0)
+    expect(stdout).to_contain(marker)
+
+describe "TUI text and tracing Usage contracts":
+    it "renders the real text-widget example through its widget-state API":
+        # @req REQ-SSPEC-UNIT
+        step("Execute the actual text Usage and inspect styled rendered rows")
+        val oracles = "expect(lines.len()).to_equal(5)\n" +
+            "expect(lines[0].segments.len()).to_equal(1)\n" +
+            "expect(lines[0].segments[0].content.trim()).to_equal(\"Hello, world!\")\n" +
+            "expect(lines[0].segments[0].content.len()).to_equal(40)\n" +
+            "expect(lines[0].segments[0].style.fg).to_equal(COLOR_GREEN)\n" +
+            "expect(lines[4].segments[0].content.trim()).to_equal(\"\")\n"
+        verify_tui_tracing_usage("src/lib/nogc_sync_mut/tui/widgets/text.spl", "text", oracles)
+
+    it "executes the real tracing example with a valid unwrapped context":
+        # @req REQ-SSPEC-UNIT
+        step("Execute the actual tracing Usage and verify propagation and exports")
+        val oracles = "expect(trace_id_to_hex(ctx.trace_id)).to_equal(\"0123456789abcdef0123456789abcdef\")\n" +
+            "expect(trace_id_to_hex(child.trace_id)).to_equal(trace_id_to_hex(ctx.trace_id))\n" +
+            "expect(child.parent_span_id.unwrap().value).to_equal(ctx.span_id.value)\n" +
+            "expect(span.status).to_equal(\"ok\")\n" +
+            "expect(exporter.spans.len()).to_equal(1)\n" +
+            "expect(json).to_start_with(\"[\")\nexpect(json).to_contain(\"handle_request\")\n" +
+            "expect(otlp_json).to_contain(\"resourceSpans\")\nexpect(otlp_json).to_contain(\"scopeSpans\")\n" +
+            "expect(otlp_json).to_contain(\"my-service\")\nexpect(otlp_json).to_contain(\"http.method\")\n" +
+            "expect(TraceContext.from_traceparent(\"00-abc...def-1234...5678-01\").is_none()).to_equal(true)\n"
+        verify_tui_tracing_usage("src/lib/nogc_sync_mut/web_framework/tracing.spl", "tracing", oracles)

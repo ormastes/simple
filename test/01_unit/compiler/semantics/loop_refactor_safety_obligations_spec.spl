@@ -1,0 +1,534 @@
+"""
+## Purpose and audience
+Executable specification of the 13-point loop-refactoring safety verifier in
+`src/compiler/35.semantics/perf/loop_refactor_safety_v1.spl`. A recognized loop
+idiom may only be offered as a mechanical `VerifiedSafe` rewrite when every one
+of the 13 `SafetyObligationKind` obligations is discharged from explicit facts;
+anything unknown or violated fails closed to `Unavailable` (rule PERF-FIX-001)
+or, for a pure nogc allocation policy question, to `ReviewRequired`.
+Audience: owners of `src/compiler/35.semantics/perf/` and of the lint and LSP
+presentation that surfaces these verdicts.
+
+## Operator workflow
+Run `<seed> test test/01_unit/compiler/semantics/loop_refactor_safety_obligations_spec.spl`.
+Every scenario starts from `loop_safety_facts_verified_local_v1` (all 13
+obligations discharged), breaks exactly one fact, and observes which obligation
+fails, so a failure names the obligation whose guard stopped working.
+
+## Compatibility and limitations
+Idioms are built directly as `RecognizedLoopIdiomV1` values so the verifier is
+specified independently of the recognizer. No HIR is involved. The verifier
+never rewrites source; it only classifies a candidate.
+
+## Verification guidance and troubleshooting
+A scenario that expects `failed_obligations` to be exactly one kind and sees two
+means two guards now overlap. A `VerifiedSafe` verdict where the scenario
+expects `Unavailable` means a fact stopped being consulted.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: loop-refactor-safety-obligations
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    LoopIdiomFamily, SafetyObligationKind, PerfFixKind, PerfFixApplicability
+}
+use compiler.semantics.perf.loop_idiom_recognizer_v1.{RecognizedLoopIdiomV1}
+use compiler.semantics.perf.loop_refactor_safety_v1.{
+    RecurrenceAlgebraKind, NumericDomainKind, LoopSafetyFactsV1, LoopRuntimeEffectFactsV1,
+    SafetyEvaluationResultV1,
+    loop_runtime_effects_clean_v1, source_edit_integrity_clean_v1,
+    resource_and_destructor_clean_v1, loop_safety_facts_fail_closed_v1,
+    loop_safety_facts_verified_local_v1, derive_hir_loop_safety_facts_v1,
+    evaluate_loop_refactor_safety_v1, assess_ordered_fold_and_reduction_v1
+}
+
+fn sf_idiom(family: LoopIdiomFamily) -> RecognizedLoopIdiomV1:
+    val is_builder = match family:
+        case LoopIdiomFamily.Map: true
+        case LoopIdiomFamily.Filter: true
+        case LoopIdiomFamily.FilterMap: true
+        case _: false
+    val preview = if is_builder: "out = items.iter().map(x -> x * 2).collect()" else: "return items.iter().any(x -> x < 0)"
+    RecognizedLoopIdiomV1(
+        region_id: "r1", function_id: "f1", semantic_revision: "rev-1",
+        dependency_fingerprint: "dep-1", file: "src/spec_fixture.spl",
+        source_span: Span.new(10, 18, 1, 1), family: family,
+        iterator_source_expr: "items", induction_var: "x", target_binding: "out",
+        predicate_preview: None, transform_preview: None, seed_preview: None,
+        step_preview: None, fallback_preview: None, replacement_preview: preview,
+        expected_old_text: "for x in items", requires_eager_collect: is_builder,
+        has_terminal_consumer: true, resolved_operation_symbol_id: None,
+        body_references_target_binding: false, source_aliases_target_binding: false,
+        has_inner_return: false, has_break_or_continue: false,
+        has_throw_or_try: false, has_await_or_yield: false
+    )
+
+fn sf_facts() -> LoopSafetyFactsV1:
+    loop_safety_facts_verified_local_v1("rev-1", "dep-1")
+
+fn sf_fx(which: text) -> LoopRuntimeEffectFactsV1:
+    LoopRuntimeEffectFactsV1(reads_time: which == "time", reads_random: which == "random", volatile_or_mmio: which == "volatile", lock_or_sync: which == "lock", async_or_suspension: which == "async", io_effect: which == "io", unknown_effect: which == "unknown")
+
+fn sf_failed(res: SafetyEvaluationResultV1) -> text:
+    var names: [text] = []
+    for k in res.failed_obligations:
+        names.push(k.name())
+    names.join(",")
+
+fn sf_reason_of(res: SafetyEvaluationResultV1, kind: SafetyObligationKind) -> text:
+    for ob in res.candidate.obligations:
+        if ob.kind == kind:
+            return ob.reason
+    "missing obligation"
+
+fn sf_failed_of(family: LoopIdiomFamily, facts: LoopSafetyFactsV1) -> text:
+    sf_failed(evaluate_loop_refactor_safety_v1(sf_idiom(family), facts))
+
+describe "loop refactor safety: verdict classification":
+    it "discharges all 13 obligations for fresh local facts and refuses every fail-closed fact":
+        # @req REQ-017
+        # @capture(statistics): verdict, failed obligation list, rule code, finding id
+        step("Evaluate a builder idiom against the verified-local facts")
+        val ok = evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), sf_facts())
+        expect(ok.all_discharged).to_equal(true)  # oracle: the verified-local facts are constructed so that no obligation can fail
+        expect(ok.candidate.obligations.len()).to_equal(13)  # oracle: one status per SafetyObligationKind variant, 13 variants
+        expect(ok.candidate.applicability).to_equal(PerfFixApplicability.VerifiedSafe)  # oracle: zero failures is the only route to VerifiedSafe
+        expect(ok.candidate.rule_id).to_equal("PERF-STYLE-001")  # oracle: a safe candidate stays a style hint, not a fix refusal
+        expect(ok.candidate.fix_kind).to_equal(PerfFixKind.Refactor)  # oracle: the verifier only classifies loop-to-collection refactors
+        expect(ok.candidate.disabled_reason.?).to_equal(false)  # oracle: a usable candidate carries no refusal text
+        expect(ok.finding.rule_code).to_equal("PERF-STYLE-001")  # oracle: finding and candidate share the rule code
+        expect(ok.finding.stable_occurrence_id).to_equal("PERF-STYLE-001:f1:r1")  # oracle: occurrence id is rule:function:region
+        expect(ok.finding.semantic_fingerprint).to_equal("rev-1:dep-1")  # oracle: fingerprint is current revision joined with current dependency fingerprint
+        expect(ok.candidate.action_id).to_equal("perf.loop_idiom.map:f1:r1")  # oracle: action id is perf.loop_idiom.<family>:<function>:<region>
+        step("Evaluate the same idiom against the fail-closed facts")
+        val closed = evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), loop_safety_facts_fail_closed_v1())
+        expect(closed.all_discharged).to_equal(false)  # oracle: fail-closed facts assume the worst for every question
+        expect(closed.candidate.applicability).to_equal(PerfFixApplicability.Unavailable)  # oracle: any failure with no nogc-only policy cause is unavailable
+        expect(sf_failed(closed)).to_equal("collection_identity,aliasing,mutation,evaluation_order,timing_eagerness,failure_prefix_cleanup,control_flow_exits,capture_lifetime,output_shape_duplicates,runtime_effects,resource_restrictions,revision_currency")  # oracle: 12 of 13 fail; numeric semantics passes because no parallel reduction is requested
+        expect(closed.candidate.disabled_reason.unwrap()).to_start_with("PERF-FIX-001: ")  # oracle: a refusal always cites PERF-FIX-001
+        expect(closed.finding.rule_code).to_equal("PERF-FIX-001")  # oracle: the finding mirrors the refusal rule
+        expect(closed.finding.message).to_equal(closed.candidate.disabled_reason.unwrap())  # oracle: the finding message is the refusal text when one exists
+
+    it "builds clean fact records whose every flag is the safe value":
+        # @req REQ-017
+        # @capture(statistics): clean effect, edit, resource flags
+        step("Read the three clean sub-records")
+        val fx = loop_runtime_effects_clean_v1()
+        expect(fx.reads_time or fx.reads_random or fx.volatile_or_mmio or fx.lock_or_sync or fx.async_or_suspension or fx.io_effect or fx.unknown_effect).to_equal(false)  # oracle: a clean effect record has no effect flag set
+        val edit = source_edit_integrity_clean_v1()
+        expect(edit.from_unmapped_macro_expansion or edit.loses_inner_comments or edit.has_uncapturable_scope_or_mutable_borrow or edit.requires_missing_import_or_unsupported_syntax).to_equal(false)  # oracle: a clean edit record has no integrity hazard
+        val res = resource_and_destructor_clean_v1()
+        expect(res.drop_order_preserved).to_equal(true)  # oracle: with nothing observable the drop order is trivially preserved
+        expect(res.in_nogc_or_noalloc_scope or res.strict_noalloc_enforcement or res.adapter_or_closure_allocates or res.allocation_failure_observable or res.destructor_or_drop_order_observable).to_equal(false)  # oracle: clean resources impose no restriction
+
+describe "loop refactor safety: identity, aliasing and mutation":
+    it "refuses a builder that is not fresh or whose identity an outside reference observes":
+        # @req REQ-017
+        # @capture(statistics): failed obligations and reason text per identity fact
+        step("Clear builder_is_fresh_local")
+        var stale = sf_facts()
+        stale.builder_is_fresh_local = false
+        expect(sf_failed_of(LoopIdiomFamily.Map, stale)).to_equal("collection_identity")  # oracle: S06 requires a fresh local builder for a builder family
+        step("Let an external reference observe the builder, with and without an in-place collect contract")
+        var observed = sf_facts()
+        observed.external_ref_observes_builder_identity = true
+        expect(sf_failed_of(LoopIdiomFamily.Filter, observed)).to_equal("collection_identity")  # oracle: a fresh collect changes object identity that someone can see
+        observed.in_place_collect_contract_proven = true
+        expect(sf_failed_of(LoopIdiomFamily.Filter, observed)).to_equal("")  # oracle: a proven in-place collect keeps the identity, so the obligation holds
+        step("Observe the accumulator identity of a fold and a search")
+        var acc_observed = sf_facts()
+        acc_observed.external_ref_observes_builder_identity = true
+        expect(sf_failed_of(LoopIdiomFamily.OrderedFold, acc_observed)).to_equal("collection_identity")  # oracle: a non-builder family has no in-place escape hatch
+        expect(sf_failed_of(LoopIdiomFamily.FilterMap, acc_observed)).to_equal("collection_identity")  # oracle: the filter-map builder family is judged by the builder rules
+        expect(sf_failed_of(LoopIdiomFamily.OrderedFold, sf_facts())).to_equal("")  # oracle: with no outside observer a fold passes the identity obligation
+        val reason = sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), acc_observed), SafetyObligationKind.CollectionIdentity)
+        expect(reason).to_contain("accumulator object identity")  # oracle: the fold branch names the accumulator, not the builder
+
+    it "refuses input and output aliasing, partial-output observation and aliased captures":
+        # @req REQ-017
+        # @capture(statistics): failed obligations per aliasing fact
+        step("Alias input and output through the idiom and through the facts")
+        val base = sf_facts()
+        var idiom_alias = sf_idiom(LoopIdiomFamily.Map)
+        idiom_alias.source_aliases_target_binding = true
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(idiom_alias, base))).to_equal("aliasing")  # oracle: S03 the iterated source is the output builder
+        var fact_alias = base
+        fact_alias.input_aliases_output = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, fact_alias)).to_equal("aliasing")  # oracle: the fact form of the same hazard
+        step("Observe the partially built output")
+        var partial = base
+        partial.callback_observes_partial_output = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, partial)).to_equal("aliasing")  # oracle: S04 a callback that sees the half-built output cannot become a collect
+        var body_ref = sf_idiom(LoopIdiomFamily.Filter)
+        body_ref.body_references_target_binding = true
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(body_ref, base))).to_equal("aliasing")  # oracle: a builder body that reads its own target observes the partial output
+        var fold_ref = sf_idiom(LoopIdiomFamily.OrderedFold)
+        fold_ref.body_references_target_binding = true
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(fold_ref, base))).to_equal("")  # oracle: a fold reads its accumulator by design, so the body reference is not a hazard
+        step("Let a capture alias the iteration state")
+        var capture = base
+        capture.captured_aliases_disjoint = false
+        expect(sf_failed_of(LoopIdiomFamily.Map, capture)).to_equal("aliasing")  # oracle: captures that may alias mutable iteration state are refused
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), capture), SafetyObligationKind.Aliasing)).to_contain("captured references")  # oracle: the capture branch has its own reason text
+
+    it "refuses a callback that mutates the iterated source":
+        # @req REQ-017
+        # @capture(statistics): failed obligation
+        step("Set callback_mutates_iterated_source")
+        var mutating = sf_facts()
+        mutating.callback_mutates_iterated_source = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, mutating)).to_equal("mutation")  # oracle: invalidating the iterator state is the only mutation hazard modelled
+
+describe "loop refactor safety: order, timing and failure behaviour":
+    it "refuses lost evaluation order and inexact short-circuit consumption for search families only":
+        # @req REQ-017
+        # @capture(statistics): failed obligations per family
+        step("Clear evaluation_order_preserved")
+        var reordered = sf_facts()
+        reordered.evaluation_order_preserved = false
+        expect(sf_failed_of(LoopIdiomFamily.Map, reordered)).to_equal("evaluation_order")  # oracle: callback order must survive the rewrite
+        step("Clear short_circuit_consumption_exact for each family")
+        var lazy = sf_facts()
+        lazy.short_circuit_consumption_exact = false
+        expect(sf_failed_of(LoopIdiomFamily.AnySearch, lazy)).to_equal("evaluation_order")  # oracle: S12 any() must stop consuming at the same element
+        expect(sf_failed_of(LoopIdiomFamily.AllSearch, lazy)).to_equal("evaluation_order")  # oracle: all() short-circuits like any()
+        expect(sf_failed_of(LoopIdiomFamily.FindSearch, lazy)).to_equal("evaluation_order")  # oracle: find() short-circuits like any()
+        expect(sf_failed_of(LoopIdiomFamily.Map, lazy)).to_equal("")  # oracle: a map consumes the whole input, so the prefix question does not arise
+
+    it "refuses a reassociated reduction whenever it is not provably legal":
+        # @req REQ-017
+        # @capture(statistics): failed obligations and reasons per algebra and numeric domain
+        step("Request a reassociated reduction over a non-associative recurrence")
+        var par = sf_facts()
+        par.requests_parallel_or_reassociated_reduction = true
+        par.recurrence_algebra = RecurrenceAlgebraKind.NonAssociative
+        val non_assoc = evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), par)
+        expect(sf_failed(non_assoc)).to_equal("evaluation_order,numeric_semantics")  # oracle: both the order and the numeric obligation consult the same legality check
+        expect(sf_reason_of(non_assoc, SafetyObligationKind.NumericSemantics)).to_contain("non-associative")  # oracle: S08 names subtraction-like recurrences
+        step("Request it with an unproven algebra")
+        par.recurrence_algebra = RecurrenceAlgebraKind.NotApplicable
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), par), SafetyObligationKind.NumericSemantics)).to_contain("not proven associative")  # oracle: an algebra that was never classified is not assumed associative
+        step("Request it over standard float, checked integer, and explicit fast-math domains")
+        par.recurrence_algebra = RecurrenceAlgebraKind.AssociativeOnly
+        par.numeric_domain = NumericDomainKind.FloatStandard
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), par), SafetyObligationKind.NumericSemantics)).to_contain("cancellation-sensitive")  # oracle: S09 IEEE float folds are order sensitive
+        par.numeric_domain = NumericDomainKind.CheckedInteger
+        val checked = evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), par)
+        expect(sf_reason_of(checked, SafetyObligationKind.NumericSemantics)).to_contain("overflow traps")  # oracle: S10 checked integers trap in sequential order
+        expect(sf_failed(checked)).to_equal("evaluation_order,failure_prefix_cleanup,numeric_semantics")  # oracle: a reassociated checked fold also changes where the overflow trap fires
+        par.numeric_domain = NumericDomainKind.FloatExplicitFastMath
+        expect(sf_failed_of(LoopIdiomFamily.OrderedFold, par)).to_equal("")  # oracle: explicit fast-math plus an associative recurrence is the legal case
+        par.numeric_domain = NumericDomainKind.WrappingOrUncheckedInt
+        expect(sf_failed_of(LoopIdiomFamily.OrderedFold, par)).to_equal("")  # oracle: wrapping integer arithmetic is associative, so reassociation is legal
+        step("Add a runtime effect or a fallible step to an otherwise legal reduction")
+        par.runtime_effects.reads_time = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), par), SafetyObligationKind.NumericSemantics)).to_contain("runtime effects forbid")  # oracle: S11 an effectful step cannot be reordered
+        for which in ["random", "volatile", "lock", "async", "io", "unknown"]:
+            par.runtime_effects = sf_fx(which)
+            expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), par), SafetyObligationKind.NumericSemantics)).to_contain("runtime effects forbid")  # oracle: each of the seven effect flags alone blocks reassociation
+        par.runtime_effects = loop_runtime_effects_clean_v1()
+        par.callback_may_fail = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), par), SafetyObligationKind.NumericSemantics)).to_contain("fallible step callback")  # oracle: a step that can fail has an observable order
+
+    it "requires a terminal consumer at the original execution point":
+        # @req REQ-017
+        # @capture(statistics): failed obligation per timing fact
+        step("Clear each of the three eagerness facts")
+        var lazy_exec = sf_facts()
+        lazy_exec.eager_execution_preserved = false
+        expect(sf_failed_of(LoopIdiomFamily.Map, lazy_exec)).to_equal("timing_eagerness")  # oracle: S02 deferring the loop changes when effects run
+        var no_consumer = sf_facts()
+        no_consumer.has_eager_terminal_consumer = false
+        expect(sf_failed_of(LoopIdiomFamily.Map, no_consumer)).to_equal("timing_eagerness")  # oracle: no terminal consumer means the pipeline never runs
+        var idiom_no_consumer = sf_idiom(LoopIdiomFamily.Map)
+        idiom_no_consumer.has_terminal_consumer = false
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(idiom_no_consumer, sf_facts()))).to_equal("timing_eagerness")  # oracle: the idiom side of the same fact
+        step("Offer a builder replacement that does not end in .collect()")
+        var no_collect = sf_idiom(LoopIdiomFamily.Map)
+        no_collect.replacement_preview = "out = items.iter().map(x -> x * 2)"
+        val bad_preview = evaluate_loop_refactor_safety_v1(no_collect, sf_facts())
+        expect(sf_failed(bad_preview)).to_equal("timing_eagerness")  # oracle: a lazy adapter chain is not an eager builder
+        expect(sf_reason_of(bad_preview, SafetyObligationKind.TimingEagerness)).to_contain(".collect()")  # oracle: the reason names the missing terminal
+        var fold_no_collect = sf_idiom(LoopIdiomFamily.OrderedFold)
+        fold_no_collect.replacement_preview = "acc = items.iter().fold(0, (acc, x) -> acc + x)"
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(fold_no_collect, sf_facts()))).to_equal("")  # oracle: only builder families must end in collect; a fold ends in fold
+
+    it "refuses failure paths whose partial output, error order or cleanup would change":
+        # @req REQ-017
+        # @capture(statistics): failed obligations per failure fact
+        step("Make the callback fallible with an observable prefix, then with lost cleanup or error order")
+        var prefix = sf_facts()
+        prefix.callback_may_fail = true
+        prefix.partial_prefix_observable_on_failure = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, prefix)).to_equal("failure_prefix_cleanup")  # oracle: S05 a failing callback leaves a visible partial output
+        var cleanup = sf_facts()
+        cleanup.callback_may_fail = true
+        cleanup.cleanup_order_preserved_on_failure = false
+        expect(sf_failed_of(LoopIdiomFamily.Map, cleanup)).to_equal("failure_prefix_cleanup")  # oracle: scope cleanup order is part of the failure behaviour
+        var errors = sf_facts()
+        errors.callback_may_fail = true
+        errors.error_order_preserved = false
+        expect(sf_failed_of(LoopIdiomFamily.Map, errors)).to_equal("failure_prefix_cleanup")  # oracle: which error surfaces first must not change
+        var safe_fail = sf_facts()
+        safe_fail.callback_may_fail = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, safe_fail)).to_equal("")  # oracle: a fallible callback with every ordering fact preserved is acceptable
+        var throws = sf_idiom(LoopIdiomFamily.Map)
+        throws.has_throw_or_try = true
+        var throw_facts = sf_facts()
+        throw_facts.partial_prefix_observable_on_failure = true
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(throws, throw_facts))).to_equal("failure_prefix_cleanup")  # oracle: a throw or try in the body makes the callback fallible even when the facts say it is not
+        step("Lose iterator cleanup in a search, and in a map")
+        var iter_cleanup = sf_facts()
+        iter_cleanup.iterator_cleanup_preserved = false
+        expect(sf_failed_of(LoopIdiomFamily.AnySearch, iter_cleanup)).to_equal("failure_prefix_cleanup")  # oracle: S12 a short-circuit search changes when the iterator is finalized
+        expect(sf_failed_of(LoopIdiomFamily.Map, iter_cleanup)).to_equal("")  # oracle: a full traversal always finalizes the iterator
+        step("Alter an observable destructor order")
+        var drops = sf_facts()
+        drops.resources.destructor_or_drop_order_observable = true
+        drops.resources.drop_order_preserved = false
+        expect(sf_failed_of(LoopIdiomFamily.Map, drops)).to_equal("failure_prefix_cleanup,resource_restrictions")  # oracle: S18 both the cleanup and the resource obligation see the lost drop order
+        drops.resources.drop_order_preserved = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, drops)).to_equal("")  # oracle: an observable destructor whose order is preserved is fine
+
+describe "loop refactor safety: exits, edits and output shape":
+    it "refuses unmodeled loop exits and returns that are not part of a search":
+        # @req REQ-017
+        # @capture(statistics): failed obligation per exit fact
+        step("Set the unmodeled-exit fact, then the idiom break and inner-return flags")
+        var exits = sf_facts()
+        exits.has_unmodeled_control_flow_exit = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, exits)).to_equal("control_flow_exits")  # oracle: a multi-exit loop has no collect equivalent
+        var brk = sf_idiom(LoopIdiomFamily.Map)
+        brk.has_break_or_continue = true
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(brk, sf_facts()))).to_equal("control_flow_exits")  # oracle: break and continue cut the traversal short
+        var ret_map = sf_idiom(LoopIdiomFamily.Map)
+        ret_map.has_inner_return = true
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(ret_map, sf_facts()))).to_equal("control_flow_exits")  # oracle: a map with an inner return is not a full traversal
+        var ret_search = sf_idiom(LoopIdiomFamily.FindSearch)
+        ret_search.has_inner_return = true
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(ret_search, sf_facts()))).to_equal("")  # oracle: an early return is exactly what a search family models
+
+    it "refuses source edits that lose comments, scope or syntax":
+        # @req REQ-017
+        # @capture(statistics): reason text per source-edit hazard
+        step("Raise each source-edit hazard on its own")
+        var expanded = sf_facts()
+        expanded.source_edit.from_unmapped_macro_expansion = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), expanded), SafetyObligationKind.CaptureLifetime)).to_contain("macro expansion")  # oracle: S15 an unmapped expansion has no stable source text to edit
+        var comments = sf_facts()
+        comments.source_edit.loses_inner_comments = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), comments), SafetyObligationKind.CaptureLifetime)).to_contain("comments")  # oracle: the rewrite would delete user comments
+        var scope = sf_facts()
+        scope.source_edit.has_uncapturable_scope_or_mutable_borrow = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), scope), SafetyObligationKind.CaptureLifetime)).to_contain("cannot legally capture")  # oracle: a closure cannot capture the loop's locals
+        var syntax = sf_facts()
+        syntax.source_edit.requires_missing_import_or_unsupported_syntax = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), syntax), SafetyObligationKind.CaptureLifetime)).to_contain("unavailable import")  # oracle: the replacement needs something the file lacks
+        expect(sf_failed_of(LoopIdiomFamily.Map, syntax)).to_equal("capture_lifetime")  # oracle: each hazard fails only the capture obligation
+
+    it "keeps output shape, duplicates and the seed of named aggregations":
+        # @req REQ-017
+        # @capture(statistics): failed obligation and reason per aggregation request
+        step("Lose output shape, then the empty-input fallback")
+        var shape = sf_facts()
+        shape.output_shape_and_duplicates_preserved = false
+        expect(sf_failed_of(LoopIdiomFamily.Map, shape)).to_equal("output_shape_duplicates")  # oracle: duplicates and order must survive
+        var fallback = sf_facts()
+        fallback.fallback_preserved_on_empty_or_miss = false
+        expect(sf_failed_of(LoopIdiomFamily.FindSearch, fallback)).to_equal("output_shape_duplicates")  # oracle: a find with no hit must still return its fallback
+        step("Propose a named aggregation with a non-identity seed, then min and max with and without a non-empty proof")
+        var named = sf_facts()
+        named.proposed_named_aggregation = "sum"
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), named), SafetyObligationKind.OutputShapeDuplicates)).to_contain("non-identity seed")  # oracle: S07 sum assumes a zero seed
+        named.seed_is_identity_for_named_agg = true
+        expect(sf_failed_of(LoopIdiomFamily.OrderedFold, named)).to_equal("")  # oracle: an identity seed makes sum equal to the fold
+        named.proposed_named_aggregation = "min"
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.OrderedFold), named), SafetyObligationKind.OutputShapeDuplicates)).to_contain("empty-input behavior")  # oracle: min of nothing differs from the seed
+        named.proposed_named_aggregation = "max"
+        expect(sf_failed_of(LoopIdiomFamily.OrderedFold, named)).to_equal("output_shape_duplicates")  # oracle: max has the same empty-input hazard as min
+        named.input_proven_non_empty = true
+        expect(sf_failed_of(LoopIdiomFamily.OrderedFold, named)).to_equal("")  # oracle: a non-empty proof removes the empty-input hazard
+
+describe "loop refactor safety: runtime effects, resources and revisions":
+    it "refuses conversions that cross an effect the closure adapter cannot carry":
+        # @req REQ-017
+        # @capture(statistics): reason text per runtime effect
+        step("Raise unknown, async, volatile, lock and contract-changing effects one at a time")
+        var unknown = sf_facts()
+        unknown.runtime_effects.unknown_effect = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), unknown), SafetyObligationKind.RuntimeEffects)).to_contain("unknown callback runtime effect")  # oracle: S11 unknown effects fail closed
+        var async_fx = sf_facts()
+        async_fx.runtime_effects.async_or_suspension = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), async_fx), SafetyObligationKind.RuntimeEffects)).to_contain("suspension")  # oracle: a synchronous adapter cannot suspend
+        var awaits = sf_idiom(LoopIdiomFamily.Map)
+        awaits.has_await_or_yield = true
+        expect(sf_failed(evaluate_loop_refactor_safety_v1(awaits, sf_facts()))).to_equal("runtime_effects")  # oracle: an await or yield in the body is the idiom-side suspension signal
+        var volatile = sf_facts()
+        volatile.runtime_effects.volatile_or_mmio = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), volatile), SafetyObligationKind.RuntimeEffects)).to_contain("volatile")  # oracle: MMIO access order is architectural
+        var lock = sf_facts()
+        lock.runtime_effects.lock_or_sync = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), lock), SafetyObligationKind.RuntimeEffects)).to_contain("lock/synchronization")  # oracle: a closure must not run inside a lock scope
+        var contract = sf_facts()
+        contract.conversion_alters_effect_contract = true
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), contract), SafetyObligationKind.RuntimeEffects)).to_contain("effect ordering or count")  # oracle: the conversion itself changes effect count
+        step("Read time, random or I/O under sequential eager execution, then under deferred or reassociated execution")
+        for which in ["time", "random", "io"]:
+            var fx = sf_facts()
+            if which == "time":
+                fx.runtime_effects.reads_time = true
+            elif which == "random":
+                fx.runtime_effects.reads_random = true
+            else:
+                fx.runtime_effects.io_effect = true
+            expect(sf_failed_of(LoopIdiomFamily.Map, fx)).to_equal("")  # oracle: an eager sequential traversal runs each effect once in order, which a collect preserves
+            var deferred = fx
+            deferred.eager_execution_preserved = false
+            expect(sf_failed_of(LoopIdiomFamily.Map, deferred)).to_equal("timing_eagerness,runtime_effects")  # oracle: deferred execution loses the timing and the effect order
+            var parallel = fx
+            parallel.requests_parallel_or_reassociated_reduction = true
+            expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), parallel), SafetyObligationKind.RuntimeEffects)).to_contain("deferred or parallelized")  # oracle: a reassociated reduction cannot keep a time/random/io order
+
+    it "applies nogc and destructor limits and downgrades a pure allocation question to review":
+        # @req REQ-017
+        # @capture(statistics): applicability, note and failed obligations per resource fact
+        step("Allocate in a nogc scope with and without strict enforcement")
+        var nogc = sf_facts()
+        nogc.resources.in_nogc_or_noalloc_scope = true
+        nogc.resources.adapter_or_closure_allocates = true
+        val review = evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), nogc)
+        expect(sf_failed(review)).to_equal("resource_restrictions")  # oracle: S18 the only failure is the nogc allocation rule
+        expect(review.candidate.applicability).to_equal(PerfFixApplicability.ReviewRequired)  # oracle: a policy-only nogc question is a human decision, not a refusal
+        expect(review.candidate.rule_id).to_equal("PERF-STYLE-001")  # oracle: review-required candidates keep the style rule code
+        expect(review.candidate.resource_tradeoff_note).to_end_with("Resource review required: closure/adapter allocation inside nogc scope (S18).")  # oracle: the note appends the nogc caveat to the neutral tradeoff text
+        expect(review.candidate.disabled_reason.?).to_equal(false)  # oracle: review-required is not disabled
+        expect(review.finding.message).to_equal(review.candidate.resource_tradeoff_note)  # oracle: with no refusal the finding message is the tradeoff note
+        var strict = nogc
+        strict.resources.strict_noalloc_enforcement = true
+        expect(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), strict).candidate.applicability).to_equal(PerfFixApplicability.Unavailable)  # oracle: strict no-alloc enforcement turns the policy question into a refusal
+        step("Add an observable allocation failure")
+        var alloc_fail = nogc
+        alloc_fail.resources.allocation_failure_observable = true
+        val failing = evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), alloc_fail)
+        expect(failing.candidate.applicability).to_equal(PerfFixApplicability.Unavailable)  # oracle: an observable allocation failure is never a pure policy question
+        expect(sf_reason_of(failing, SafetyObligationKind.ResourceRestrictions)).to_contain("allocation failure is observable")  # oracle: the observable-failure rule fires before the nogc rule
+        step("Allocate with an observable failure but no nogc scope, and use a nogc scope or observable failure without an allocating adapter")
+        var observable_heap = sf_facts()
+        observable_heap.resources.allocation_failure_observable = true
+        observable_heap.resources.adapter_or_closure_allocates = true
+        val heap_res = evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), observable_heap)
+        expect(sf_failed(heap_res)).to_equal("resource_restrictions")  # oracle: an allocating adapter with observable allocation failure breaks the resource rule anywhere
+        expect(heap_res.candidate.applicability).to_equal(PerfFixApplicability.Unavailable)  # oracle: outside a nogc scope there is no policy question to review
+        var quiet_nogc = sf_facts()
+        quiet_nogc.resources.in_nogc_or_noalloc_scope = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, quiet_nogc)).to_equal("")  # oracle: a nogc scope only restricts adapters that allocate
+        var quiet_observable = sf_facts()
+        quiet_observable.resources.allocation_failure_observable = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, quiet_observable)).to_equal("")  # oracle: observable allocation failure only matters when the adapter allocates
+        step("Fail a second obligation next to the nogc rule")
+        var two = nogc
+        two.callback_mutates_iterated_source = true
+        expect(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), two).candidate.applicability).to_equal(PerfFixApplicability.Unavailable)  # oracle: review is offered only when the resource rule is the sole failure
+        step("Allocate with no nogc scope at all")
+        var heap = sf_facts()
+        heap.resources.adapter_or_closure_allocates = true
+        expect(sf_failed_of(LoopIdiomFamily.Map, heap)).to_equal("")  # oracle: allocation is unrestricted outside a nogc scope
+        step("Set an observable destructor whose order is preserved beside the nogc rule")
+        var preserved = nogc
+        preserved.resources.destructor_or_drop_order_observable = true
+        preserved.resources.drop_order_preserved = true
+        expect(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), preserved).candidate.applicability).to_equal(PerfFixApplicability.ReviewRequired)  # oracle: a preserved drop order does not block the review verdict
+
+    it "requires the analyzed revision and dependency fingerprint to be current":
+        # @req REQ-019
+        # @capture(statistics): reason text per stale fact
+        step("Blank the expected revision, mismatch it, then do the same for the dependency fingerprint")
+        var blank_rev = sf_facts()
+        blank_rev.expected_semantic_revision = ""
+        blank_rev.current_semantic_revision = ""
+        expect(sf_failed_of(LoopIdiomFamily.Map, blank_rev)).to_equal("revision_currency")  # oracle: an empty expected revision proves nothing, even when it equals the current one
+        var moved = sf_facts()
+        moved.current_semantic_revision = "rev-2"
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), moved), SafetyObligationKind.RevisionCurrency)).to_contain("semantic revision is stale")  # oracle: the source changed since discovery
+        var blank_dep = sf_facts()
+        blank_dep.expected_dependency_fingerprint = ""
+        blank_dep.current_dependency_fingerprint = ""
+        expect(sf_reason_of(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), blank_dep), SafetyObligationKind.RevisionCurrency)).to_contain("dependency fingerprint changed")  # oracle: an empty expected fingerprint is treated as changed
+        var dep_moved = sf_facts()
+        dep_moved.current_dependency_fingerprint = "dep-2"
+        val stale = evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), dep_moved)
+        expect(sf_failed(stale)).to_equal("revision_currency")  # oracle: a changed callee model invalidates the verdict
+        expect(stale.candidate.dependency_fingerprint).to_equal("dep-2")  # oracle: the candidate is stamped with the current fingerprint, not the discovered one
+
+describe "loop refactor safety: derived facts and ordered folds":
+    it "derives hazard facts from the recognized idiom and the enclosing function":
+        # @req REQ-017
+        # @capture(statistics): derived fact flags per idiom flag
+        step("Derive facts for a plain idiom")
+        val plain = derive_hir_loop_safety_facts_v1(sf_idiom(LoopIdiomFamily.Map), false, "rev-1", "dep-1")
+        expect(evaluate_loop_refactor_safety_v1(sf_idiom(LoopIdiomFamily.Map), plain).all_discharged).to_equal(true)  # oracle: an idiom with no hazard flag derives the verified-local facts
+        step("Derive facts for an idiom carrying every hazard flag in a nogc function")
+        var hazard = sf_idiom(LoopIdiomFamily.Map)
+        hazard.source_aliases_target_binding = true
+        hazard.body_references_target_binding = true
+        hazard.has_throw_or_try = true
+        hazard.has_break_or_continue = true
+        hazard.has_await_or_yield = true
+        hazard.has_terminal_consumer = false
+        val derived = derive_hir_loop_safety_facts_v1(hazard, true, "rev-9", "dep-9")
+        expect(derived.input_aliases_output).to_equal(true)  # oracle: alias flag is copied
+        expect(derived.has_eager_terminal_consumer).to_equal(false)  # oracle: consumer flag is copied
+        expect(derived.callback_observes_partial_output).to_equal(true)  # oracle: an eager builder body that reads its target observes partial output
+        expect(derived.callback_may_fail and derived.partial_prefix_observable_on_failure).to_equal(true)  # oracle: a throw makes the callback fallible with an observable prefix
+        expect(derived.has_unmodeled_control_flow_exit).to_equal(true)  # oracle: break or continue is an unmodeled exit
+        expect(derived.runtime_effects.async_or_suspension).to_equal(true)  # oracle: await or yield is a suspension
+        expect(derived.resources.in_nogc_or_noalloc_scope and derived.resources.adapter_or_closure_allocates).to_equal(true)  # oracle: a nogc function forbids adapter allocation
+        expect(derived.current_semantic_revision).to_equal("rev-9")  # oracle: the current revision comes from the caller
+        expect(derived.current_dependency_fingerprint).to_equal("dep-9")  # oracle: the current fingerprint comes from the caller
+        expect(derived.expected_semantic_revision).to_equal("rev-1")  # oracle: the expected revision comes from the idiom, so a caller with a newer revision is stale
+        var fold = sf_idiom(LoopIdiomFamily.OrderedFold)
+        fold.body_references_target_binding = true
+        expect(derive_hir_loop_safety_facts_v1(fold, false, "rev-1", "dep-1").callback_observes_partial_output).to_equal(false)  # oracle: only builders that need an eager collect can observe partial output
+
+    it "separates sequential fold legality from named aggregation and parallel reassociation":
+        # @req REQ-017
+        # @capture(statistics): assessment flags and rejection reason per request
+        step("Assess a plain subtraction fold")
+        val fold = sf_idiom(LoopIdiomFamily.OrderedFold)
+        var seq = sf_facts()
+        seq.recurrence_algebra = RecurrenceAlgebraKind.NonAssociative
+        val seq_res = assess_ordered_fold_and_reduction_v1(fold, seq)
+        expect(seq_res.ordered_fold_allowed).to_equal(true)  # oracle: S08 a sequential left fold is always legal
+        expect(seq_res.named_aggregation_allowed).to_equal(false)  # oracle: the seed is not an identity, so no named aggregation
+        expect(seq_res.parallel_reassociation_allowed).to_equal(false)  # oracle: subtraction is not associative
+        expect(seq_res.parallel_rejection_reason.unwrap()).to_contain("non-associative")  # oracle: the rejection names the algebra
+        step("Assess a commutative integer sum, with and without min or max")
+        var sum = sf_facts()
+        sum.recurrence_algebra = RecurrenceAlgebraKind.AssociativeCommutative
+        sum.numeric_domain = NumericDomainKind.WrappingOrUncheckedInt
+        sum.seed_is_identity_for_named_agg = true
+        sum.proposed_named_aggregation = "sum"
+        val sum_res = assess_ordered_fold_and_reduction_v1(fold, sum)
+        expect(sum_res.named_aggregation_allowed).to_equal(true)  # oracle: identity seed and a non-min/max name are enough
+        expect(sum_res.parallel_reassociation_allowed).to_equal(true)  # oracle: wrapping integers are associative and no effect blocks reassociation
+        expect(sum_res.parallel_rejection_reason.?).to_equal(false)  # oracle: a legal reduction has no rejection reason
+        sum.proposed_named_aggregation = "min"
+        expect(assess_ordered_fold_and_reduction_v1(fold, sum).named_aggregation_allowed).to_equal(false)  # oracle: min needs a non-empty proof
+        sum.input_proven_non_empty = true
+        expect(assess_ordered_fold_and_reduction_v1(fold, sum).named_aggregation_allowed).to_equal(true)  # oracle: with the proof min is allowed
+        sum.proposed_named_aggregation = "max"
+        expect(assess_ordered_fold_and_reduction_v1(fold, sum).named_aggregation_allowed).to_equal(true)  # oracle: max with a non-empty proof is allowed like min
+        sum.input_proven_non_empty = false
+        expect(assess_ordered_fold_and_reduction_v1(fold, sum).named_aggregation_allowed).to_equal(false)  # oracle: max without the proof changes empty-input behaviour
+        step("Assess a fold whose own facts already fail")
+        var broken = sum
+        broken.callback_mutates_iterated_source = true
+        val broken_res = assess_ordered_fold_and_reduction_v1(fold, broken)
+        expect(broken_res.ordered_fold_allowed).to_equal(false)  # oracle: a failed obligation blocks every rewrite
+        expect(broken_res.named_aggregation_allowed).to_equal(false)  # oracle: a named aggregation needs the fold to be allowed first
+        expect(broken_res.parallel_reassociation_allowed).to_equal(false)  # oracle: reassociation needs the fold to be allowed first

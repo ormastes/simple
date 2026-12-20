@@ -1,0 +1,574 @@
+# @cover src/lib/common/trace/data/pointer_observation_v1.spl 80%
+# @cover src/lib/nogc_sync_mut/trace/pointer_spy_participant_v1.spl 80%
+"""
+## Purpose and audience
+M4 Dynamic Spy pointer data sites and `.sprof` extension (`PTR-SPY-01`).
+Verifies pure numeric 72-byte optional binary frames (tag 260), `.sprof`
+`data_opt;tag=260;...` line codec with state-tagged metrics, bounded per-worker
+ring overflow (`Dropped` preservation), dynamic `XrayDataProfilingV1` session
+windows, backing transitions with zero synthetic writes, and module-reload cold
+map isolation (`code_generation` enforcement).
+## Operator workflow
+bin/simple test test/01_unit/lib/common/trace/data/pointer_observation_v1_spec.spl
+## Compatibility and limitations
+Pure unit tests in interpreter mode; frozen V1 data contracts, event ordinals
+1..9, and metric states remain untouched.
+## Verification guidance and troubleshooting
+A RED on optional framing means V1 readers cannot frame-skip tag 260; a RED on
+overflow admission means `Dropped` silently collapsed to zero; a RED on module
+reload means old-generation events leaked into a reloaded module.
+"""
+# @manual_section: Dynamic Spy pointer data sites and .sprof extension
+
+use std.spec.*
+use std.common.plugin.aspect_params.{AspectParamsV1, ASPECT_TRACE_OBSERVER_EXT_V1}
+use std.common.plugin.iface_id.{ParamExt}
+use std.common.trace.observer_contract_v1.*
+use std.common.trace.observer_config_v1.{TRACE_CONFIG_SCHEMA_HASH_V1}
+use std.common.trace.observer_event_codec_v1.{trace_event_decode_v1}
+use std.common.trace.data.data_observation_contracts.*
+use std.common.trace.data.data_observation_aggregator_v1.*
+use std.common.trace.data.data_observation_sink_v1.*
+use std.common.trace.data.data_sprof_v1.*
+use std.common.trace.data.pointer_observation_v1.*
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetProfile}
+use std.nogc_sync_mut.src.collections.adaptive_trace_observation.*
+use std.nogc_sync_mut.trace.pointer_spy_participant_v1.*
+use std.nogc_sync_mut.trace.xray_data_profiling_v1.*
+use app.optimize.sprof_collection_profile.{sprof_ingest_data_observations_to_collection_metrics}
+use std.nogc_sync_mut.trace.xray_llvm_adapter_v1.{
+    XRAY_LLVM_STATE_IDLE_V1,
+    XRAY_LLVM_STATE_PREPARED_V1,
+    XRAY_LLVM_STATE_ACTIVE_V1,
+    XRAY_LLVM_STATE_FAULTED_V1
+}
+
+fn observer_payload(instrumentation: text) -> text:
+    "trace:\n    schema: 1\n    instrumentation: {instrumentation}\n    backend: simple\n    consistency: raw_edges\n    patch_mode: quiescent\n    abi_profile: x86_64-sysv\n    events: [entry, exit, tail_exit]\n"
+
+fn aspect_params_with(instrumentation: text, schema_hash: text) -> AspectParamsV1:
+    var params = AspectParamsV1.defaults()
+    params.ext.push(ParamExt(ASPECT_TRACE_OBSERVER_EXT_V1, 1, observer_payload(instrumentation).bytes(), schema_hash))
+    params
+
+fn sample_pointer_obs(kind: PointerObsKindV1, session_gen: u64, mod_inst: u64, code_gen: u64, site: u32, count: DataMetricV1, aux: DataMetricV1) -> PointerObservationV1:
+    PointerObservationV1(
+        kind: kind,
+        generation: session_gen,
+        module_instance: mod_inst,
+        code_generation: code_gen,
+        site_id: site,
+        schema_index: 4u32,
+        representation_epoch: 2u32,
+        count: count,
+        aux: aux
+    )
+
+fn sample_site_entry(mod_inst: u64, code_gen: u64, site: u32, digest: text, logical: text, schema: text, target: text) -> PointerSiteMapEntryV1:
+    PointerSiteMapEntryV1(
+        module_instance: mod_inst,
+        executable_digest: digest,
+        code_generation: code_gen,
+        site_id: site,
+        logical_site: logical,
+        schema_digest: schema,
+        target_triple: target,
+        active: true,
+        in_flight: 0
+    )
+
+fn mutated_bytes(base: [u8], index: i64, value: u8) -> [u8]:
+    var copy: [u8] = []
+    for b in base:
+        copy.push(b)
+    copy[index] = value
+    copy
+
+describe "M4 PointerObservationV1 binary framing codec":
+    it "round-trips all 10 PointerObsKindV1 variants and frames as V1 optional tag 260":
+        # @req PTR-SPY-01
+        val all_kinds: [PointerObsKindV1] = [
+            PointerObsKindV1.LogicalRead,
+            PointerObsKindV1.LogicalWrite,
+            PointerObsKindV1.HandleResolveSameGroup,
+            PointerObsKindV1.HandleResolveCrossGroup,
+            PointerObsKindV1.ValidationFailureStale,
+            PointerObsKindV1.ValidationFailureWrongOwner,
+            PointerObsKindV1.SlotReuse,
+            PointerObsKindV1.BackingTransition,
+            PointerObsKindV1.BlockedPin,
+            PointerObsKindV1.DeferredReclaim
+        ]
+        var expected_code = 1
+        for k in all_kinds:
+            expect(pointer_obs_kind_code_v1(k)).to_equal(expected_code)
+            val obs = sample_pointer_obs(
+                k,
+                72623859790382856u64,
+                9223372036854775809u64,
+                4294967299u64,
+                2309737967u32,
+                data_metric_measured_v1(expected_code as u64),
+                data_metric_measured_v1(1000u64 + expected_code as u64)
+            )
+            val encoded = pointer_observation_encode_v1(obs).unwrap()
+            expect(encoded.len()).to_equal(72)
+            val frame = data_record_frame_peek_v1(encoded).unwrap()
+            expect(frame.tag).to_equal(DATA_RECORD_TAG_POINTER_V1)
+            expect(frame.tag).to_equal(260)
+            expect(frame.version).to_equal(1)
+            expect(frame.size).to_equal(72)
+            expect(frame.known).to_equal(false)
+            expect(trace_event_decode_v1(encoded).is_err()).to_equal(true)
+            expect(data_observation_decode_v1(encoded).is_err()).to_equal(true)
+            val decoded = pointer_observation_decode_v1(encoded).unwrap()
+            expect(pointer_obs_kind_code_v1(decoded.kind)).to_equal(expected_code)
+            expect(decoded.generation).to_equal(72623859790382856u64)
+            expect(decoded.module_instance).to_equal(9223372036854775809u64)
+            expect(decoded.code_generation).to_equal(4294967299u64)
+            expect(decoded.site_id).to_equal(2309737967u32)
+            expect(decoded.schema_index).to_equal(4u32)
+            expect(decoded.representation_epoch).to_equal(2u32)
+            expect(data_metric_value_v1(decoded.count).unwrap()).to_equal(expected_code as u64)
+            expect(data_metric_value_v1(decoded.aux).unwrap()).to_equal(1000u64 + expected_code as u64)
+            expected_code = expected_code + 1
+
+    it "rejects truncated frames, trailing bytes, non-zero reserved bytes, and non-canonical metrics":
+        # @req PTR-SPY-01
+        val obs = sample_pointer_obs(
+            PointerObsKindV1.LogicalRead,
+            1u64, 2u64, 3u64, 4u32,
+            data_metric_measured_v1(5u64),
+            data_metric_not_measured_v1()
+        )
+        val wire = pointer_observation_encode_v1(obs).unwrap()
+        var short: [u8] = []
+        for i in 0..71:
+            short.push(wire[i])
+        expect(pointer_observation_decode_v1(short).is_err()).to_equal(true)
+        var trailing: [u8] = []
+        for b in wire:
+            trailing.push(b)
+        trailing.push(0u8)
+        expect(pointer_observation_decode_v1(trailing).is_err()).to_equal(true)
+        expect(pointer_observation_decode_v1(mutated_bytes(wire, 64, 1u8)).is_err()).to_equal(true)
+        expect(pointer_observation_decode_v1(mutated_bytes(wire, 44, 99u8)).is_err()).to_equal(true)
+        expect(pointer_observation_decode_v1(mutated_bytes(wire, 6, 2u8)).is_err()).to_equal(true)
+        var non_canon = obs
+        non_canon.count = DataMetricV1(state: DataMetricStateV1.Dropped, value: 9u64)
+        expect(pointer_observation_encode_v1(non_canon).is_err()).to_equal(true)
+        var zero_codegen = obs
+        zero_codegen.code_generation = 0u64
+        expect(pointer_observation_encode_v1(zero_codegen).is_err()).to_equal(true)
+
+describe "M4 PointerObservationV1 .sprof line codec":
+    it "round-trips measured and Dropped metrics and stays frame-skippable by V1 data_sprof_load_v1":
+        # @req PTR-SPY-01
+        val r_measured = sample_pointer_obs(
+            PointerObsKindV1.HandleResolveCrossGroup,
+            7u64, 10u64, 2u64, 15u32,
+            data_metric_measured_v1(12u64),
+            data_metric_unsupported_v1()
+        )
+        val r_dropped = sample_pointer_obs(
+            PointerObsKindV1.LogicalRead,
+            7u64, 10u64, 2u64, 15u32,
+            data_metric_dropped_v1(),
+            data_metric_overflowed_v1()
+        )
+        val line_m = pointer_sprof_line_v1(r_measured).unwrap()
+        val line_d = pointer_sprof_line_v1(r_dropped).unwrap()
+        expect(line_m).to_start_with("data_opt;tag=260;ver=1;")
+        expect(line_m).to_contain("count=m:12;aux=u")
+        expect(line_d).to_contain("count=d;aux=o")
+
+        val parsed_m = pointer_sprof_parse_line_v1(line_m).unwrap()
+        val parsed_d = pointer_sprof_parse_line_v1(line_d).unwrap()
+        expect(pointer_obs_kind_code_v1(parsed_m.kind)).to_equal(4)
+        expect(parsed_m.code_generation).to_equal(2u64)
+        expect(data_metric_value_v1(parsed_m.count).unwrap()).to_equal(12u64)
+        expect(data_metric_state_code_v1(parsed_m.aux.state)).to_equal(3)
+        expect(data_metric_state_code_v1(parsed_d.count.state)).to_equal(4)
+        expect(data_metric_value_v1(parsed_d.count).is_err()).to_equal(true)
+        expect(data_metric_state_code_v1(parsed_d.aux.state)).to_equal(5)
+
+        val profile_text = pointer_sprof_export_profile_v1("compiler.ast", "parse", [r_measured, r_dropped]).unwrap()
+        # Existing V1 data_sprof_load_v1 cleanly skips tag=260 as optional with zero diagnostics
+        val v1_load = data_sprof_load_v1(profile_text)
+        expect(v1_load.diagnostics.len()).to_equal(0)
+        expect(v1_load.skipped_optional).to_equal(2)
+        expect(v1_load.records.len()).to_equal(0)
+
+        # Pointer loader recovers both records with exact states
+        val ptr_load = pointer_sprof_load_v1(profile_text)
+        expect(ptr_load.diagnostics.len()).to_equal(0)
+        expect(ptr_load.records.len()).to_equal(2)
+        expect(data_metric_state_code_v1(ptr_load.records[1].count.state)).to_equal(4)
+        expect(data_metric_value_v1(ptr_load.records[1].count).is_err()).to_equal(true)
+
+    it "rejects duplicate keys, untagged counts, wrong tags, and invalid envelopes":
+        # @req PTR-SPY-01
+        val obs = sample_pointer_obs(
+            PointerObsKindV1.SlotReuse,
+            3u64, 10u64, 1u64, 9u32,
+            data_metric_measured_v1(4u64),
+            data_metric_not_measured_v1()
+        )
+        val valid_line = pointer_sprof_line_v1(obs).unwrap()
+        expect(pointer_sprof_parse_line_v1(valid_line + ";site=10").is_err()).to_equal(true)
+        expect(pointer_sprof_parse_line_v1(valid_line.replace("count=m:4", "count=4")).is_err()).to_equal(true)
+        expect(pointer_sprof_parse_line_v1(valid_line.replace("tag=260", "tag=256")).is_err()).to_equal(true)
+        val bad_env = pointer_sprof_load_v1("header;schema=sprof-v1;module=m;workload=w\next;data_minor=1\n" + valid_line)
+        expect(bad_env.records.len()).to_equal(0)
+        expect(bad_env.diagnostics.len()).to_be_greater_than(0)
+        val no_ext = pointer_sprof_load_v1("header;schema=sprof-v2;module=m;workload=w\n" + valid_line)
+        expect(no_ext.records.len()).to_equal(0)
+        expect(no_ext.diagnostics.len()).to_be_greater_than(0)
+
+describe "PTR-SPY-01 dynamic window, backing transition, and session lifecycle":
+    it "captures 0 of 3 reads inactive, 2 of 2 active, and 0 of 4 after stop while returning all 9 expected values":
+        # @req PTR-SPY-01
+        val dynamic_params = aspect_params_with("dynamic", TRACE_CONFIG_SCHEMA_HASH_V1)
+        var spy = PointerSpyParticipantV1.from_aspect(dynamic_params, 16, 100u64, 1u64, 42u32, 7u32, 11u64).unwrap()
+        expect(spy.is_profiling_active()).to_equal(false)
+
+        val pool_values: [i64] = [101, 202, 303, 404, 505, 606, 707, 808, 909]
+        var observed_values: [i64] = []
+
+        # 3 reads while inactive (before session start)
+        for i in 0..3:
+            observed_values.push(pool_values[i])
+            expect(spy.observe_logical_read()).to_equal(false)
+
+        # Start dynamic capture session
+        expect(spy.on_adapter_state(XRAY_LLVM_STATE_ACTIVE_V1)).to_equal(true)
+        expect(spy.is_profiling_active()).to_equal(true)
+
+        # 2 reads while active
+        for i in 3..5:
+            observed_values.push(pool_values[i])
+            expect(spy.observe_logical_read()).to_equal(true)
+
+        # Stop dynamic capture session
+        expect(spy.on_adapter_state(XRAY_LLVM_STATE_IDLE_V1)).to_equal(false)
+        expect(spy.is_profiling_active()).to_equal(false)
+
+        # 4 reads after stop
+        for i in 5..9:
+            observed_values.push(pool_values[i])
+            expect(spy.observe_logical_read()).to_equal(false)
+
+        # All 9 reads produced their exact expected values
+        expect(observed_values).to_equal(pool_values)
+
+        # Drain observes exactly 2 logical read events with matching site and generation
+        val drained = spy.drain_v1()
+        expect(drained.complete).to_equal(true)
+        expect(drained.recorded_count).to_equal(2u64)
+        expect(drained.dropped_count).to_equal(0u64)
+        expect(drained.records.len()).to_equal(2)
+        for r in drained.records:
+            expect(pointer_obs_kind_code_v1(r.kind)).to_equal(1)
+            expect(r.site_id).to_equal(42u32)
+            expect(r.generation).to_equal(11u64)
+            expect(r.module_instance).to_equal(100u64)
+            expect(r.code_generation).to_equal(1u64)
+            expect(data_metric_value_v1(r.count).unwrap()).to_equal(1u64)
+
+        # Round-trip through .sprof and admit for the site
+        val exported = pointer_sprof_export_profile_v1("compiler.ast", "ptr_spy_01", drained.records).unwrap()
+        val loaded = pointer_sprof_load_v1(exported)
+        expect(loaded.diagnostics.len()).to_equal(0)
+        val entry = sample_site_entry(100u64, 1u64, 42u32, "exe-v1", "compiler.ast.ExprPool", "schema-sha1", "aarch64-unknown-linux-gnu")
+        val admitted = admit_profile_for_site_v1(entry, loaded.records, "schema-sha1", "aarch64-unknown-linux-gnu").unwrap()
+        expect(admitted.logical_reads).to_equal(2u64)
+        expect(admitted.logical_writes).to_equal(0u64)
+        expect(admitted.generation).to_equal(11u64)
+
+        # Restart session with a new generation and assert new generation tag
+        expect(spy.start_session(XRAY_LLVM_STATE_ACTIVE_V1, 12u64).unwrap()).to_equal(true)
+        expect(spy.observe_logical_read()).to_equal(true)
+        expect(spy.on_adapter_state(XRAY_LLVM_STATE_IDLE_V1)).to_equal(false)
+        val drained2 = spy.drain_v1()
+        expect(drained2.complete).to_equal(true)
+        expect(drained2.records.len()).to_equal(1)
+        expect(drained2.records[0].generation).to_equal(12u64)
+
+    it "emits exactly 1 BackingTransition and 0 synthetic LogicalWrite events on backing switch":
+        # @req PTR-SPY-01
+        val dynamic_params = aspect_params_with("dynamic", TRACE_CONFIG_SCHEMA_HASH_V1)
+        var spy = PointerSpyParticipantV1.from_aspect(dynamic_params, 16, 200u64, 1u64, 55u32, 3u32, 21u64).unwrap()
+        expect(spy.on_adapter_state(XRAY_LLVM_STATE_ACTIVE_V1)).to_equal(true)
+        expect(spy.representation_epoch).to_equal(1u32)
+
+        expect(spy.observe_backing_transition(1250u64)).to_equal(true)
+        expect(spy.representation_epoch).to_equal(2u32)
+        expect(spy.on_adapter_state(XRAY_LLVM_STATE_IDLE_V1)).to_equal(false)
+
+        val drained = spy.drain_v1()
+        expect(drained.complete).to_equal(true)
+        expect(drained.records.len()).to_equal(1)
+        expect(pointer_obs_kind_code_v1(drained.records[0].kind)).to_equal(8)
+        expect(drained.records[0].representation_epoch).to_equal(2u32)
+        expect(data_metric_value_v1(drained.records[0].count).unwrap()).to_equal(1u64)
+        expect(data_metric_value_v1(drained.records[0].aux).unwrap()).to_equal(1250u64)
+
+        val entry = sample_site_entry(200u64, 1u64, 55u32, "exe-v1", "compiler.ast.Backing", "schema-b", "aarch64-unknown-linux-gnu")
+        val summary = admit_profile_for_site_v1(entry, drained.records, "schema-b", "aarch64-unknown-linux-gnu").unwrap()
+        expect(summary.backing_transitions).to_equal(1u64)
+        expect(summary.logical_writes).to_equal(0u64)
+
+describe "Bounded ring overflow and Dropped preservation":
+    it "preserves Dropped across sink drain, .sprof export/import, and refuses profile admission":
+        # @req PTR-SPY-01
+        var sink = PointerObservationSinkV1.create(2, true).unwrap()
+        val obs = sample_pointer_obs(
+            PointerObsKindV1.LogicalRead,
+            30u64, 300u64, 1u64, 77u32,
+            data_metric_measured_v1(1u64),
+            data_metric_not_measured_v1()
+        )
+        expect(sink.record(obs)).to_equal(true)
+        expect(sink.record(obs)).to_equal(true)
+        # Ring is now full (capacity 2); next 2 records overflow and mark Dropped
+        expect(sink.record(obs)).to_equal(false)
+        expect(sink.record(obs)).to_equal(false)
+        expect(sink.dropped_count).to_equal(2u64)
+
+        val drained = sink.drain_v1()
+        expect(drained.complete).to_equal(false)
+        expect(drained.recorded_count).to_equal(2u64)
+        expect(drained.dropped_count).to_equal(2u64)
+        expect(drained.records.len()).to_equal(3)
+        expect(data_metric_state_code_v1(drained.records[2].count.state)).to_equal(4)
+        expect(data_metric_value_v1(drained.records[2].count).is_err()).to_equal(true)
+
+        # Export to .sprof and re-import; Dropped must survive without becoming 0
+        val exported = pointer_sprof_export_profile_v1("compiler.ast", "overflow", drained.records).unwrap()
+        expect(exported).to_contain("count=d")
+        val imported = pointer_sprof_load_v1(exported)
+        expect(imported.diagnostics.len()).to_equal(0)
+        expect(imported.records.len()).to_equal(3)
+        expect(data_metric_state_code_v1(imported.records[2].count.state)).to_equal(4)
+        expect(data_metric_value_v1(imported.records[2].count).is_err()).to_equal(true)
+
+        # Admission must refuse the incomplete profile with explicit reason
+        val entry = sample_site_entry(300u64, 1u64, 77u32, "exe-ovf", "compiler.ast.Pool", "schema-ovf", "aarch64-unknown-linux-gnu")
+        val admit = admit_profile_for_site_v1(entry, imported.records, "schema-ovf", "aarch64-unknown-linux-gnu")
+        expect(admit.is_err()).to_equal(true)
+        expect(admit.unwrap_err()).to_contain("Dropped")
+
+describe "Dynamic provider & module-reload cold map (PointerSiteRegistryV1)":
+    it "adopts active generation only after registration, drains in-flight under old map, and isolates reloaded code_generation":
+        # @req PTR-SPY-01
+        var reg = PointerSiteRegistryV1.create()
+        expect(reg.set_session_state_v1(true, 99u64).unwrap()).to_equal(true)
+
+        # Invalid registration fails and never adopts the active generation
+        val bad_entry = sample_site_entry(400u64, 1u64, 12u32, "", "compiler.ast.Bad", "schema-1", "aarch64-unknown-linux-gnu")
+        expect(register_site_v1(reg, bad_entry).is_err()).to_equal(true)
+        expect(reg.adopted_generation_v1(400u64, 1u64, 12u32)).to_equal(0u64)
+
+        # Mid-session prepared module registers and adopts active capture generation 99
+        val v1_entry = sample_site_entry(400u64, 1u64, 12u32, "exe-gen1", "compiler.ast.ExprPool.v1", "schema-1", "aarch64-unknown-linux-gnu")
+        val adopted = register_site_v1(reg, v1_entry).unwrap()
+        expect(adopted).to_equal(99u64)
+        expect(reg.adopted_generation_v1(400u64, 1u64, 12u32)).to_equal(99u64)
+
+        # Start an in-flight observation on v1, then begin unload
+        expect(reg.enter_in_flight_v1(400u64, 1u64, 12u32).unwrap()).to_equal(1)
+        val unloading = begin_unload_v1(reg, 400u64, 1u64, 12u32).unwrap()
+        expect(unloading.active).to_equal(false)
+
+        # New production on v1 is disabled, while v1 remains resolvable for draining in-flight records
+        expect(reg.enter_in_flight_v1(400u64, 1u64, 12u32).is_err()).to_equal(true)
+        expect(reg.resolve_site_v1(400u64, 1u64, 12u32).is_some()).to_equal(true)
+        expect(drain_and_retire_v1(reg, 400u64, 1u64, 12u32).is_err()).to_equal(true)
+
+        # Reloaded module at code_generation = 2 reuses numeric site_id = 12
+        val v2_entry = sample_site_entry(400u64, 2u64, 12u32, "exe-gen2", "compiler.ast.ExprPool.v2", "schema-1", "aarch64-unknown-linux-gnu")
+        expect(register_site_v1(reg, v2_entry).unwrap()).to_equal(99u64)
+        val resolved_active = reg.resolve_active_site_v1(400u64, 12u32).unwrap()
+        expect(resolved_active.code_generation).to_equal(2u64)
+        expect(resolved_active.executable_digest).to_equal("exe-gen2")
+        expect(resolved_active.logical_site).to_equal("compiler.ast.ExprPool.v2")
+
+        # Complete v1 in-flight drain and retire v1
+        expect(reg.complete_in_flight_v1(400u64, 1u64, 12u32).unwrap()).to_equal(0)
+        val retired = drain_and_retire_v1(reg, 400u64, 1u64, 12u32).unwrap()
+        expect(retired.code_generation).to_equal(1u64)
+        expect(reg.is_retired_v1(400u64, 1u64, 12u32)).to_equal(true)
+        expect(reg.resolve_site_v1(400u64, 1u64, 12u32).is_none()).to_equal(true)
+
+        # Old-generation events (code_generation=1) CANNOT tune reloaded v2 (code_generation=2)
+        val old_gen_obs = sample_pointer_obs(
+            PointerObsKindV1.LogicalRead,
+            99u64, 400u64, 1u64, 12u32,
+            data_metric_measured_v1(50u64),
+            data_metric_not_measured_v1()
+        )
+        val reject_old = admit_profile_for_site_v1(resolved_active, [old_gen_obs], "schema-1", "aarch64-unknown-linux-gnu")
+        expect(reject_old.is_err()).to_equal(true)
+        expect(reject_old.unwrap_err()).to_contain("code_generation mismatch")
+
+        # New-generation events (code_generation=2) ARE admitted for v2
+        val new_gen_obs = sample_pointer_obs(
+            PointerObsKindV1.LogicalRead,
+            99u64, 400u64, 2u64, 12u32,
+            data_metric_measured_v1(15u64),
+            data_metric_not_measured_v1()
+        )
+        val admit_new = admit_profile_for_site_v1(resolved_active, [new_gen_obs], "schema-1", "aarch64-unknown-linux-gnu").unwrap()
+        expect(admit_new.code_generation).to_equal(2u64)
+        expect(admit_new.logical_reads).to_equal(15u64)
+
+describe "Negative controls: schema/target mismatch and static-off policy":
+    it "refuses schema mismatch, target mismatch, and module_instance mismatch":
+        # @req PTR-SPY-01
+        val entry = sample_site_entry(500u64, 1u64, 8u32, "exe-neg", "compiler.ast.Neg", "schema-A", "aarch64-unknown-linux-gnu")
+        val rec = sample_pointer_obs(
+            PointerObsKindV1.LogicalWrite,
+            5u64, 500u64, 1u64, 8u32,
+            data_metric_measured_v1(3u64),
+            data_metric_not_measured_v1()
+        )
+        val bad_schema = admit_profile_for_site_v1(entry, [rec], "schema-B", "aarch64-unknown-linux-gnu")
+        expect(bad_schema.is_err()).to_equal(true)
+        expect(bad_schema.unwrap_err()).to_contain("schema mismatch")
+
+        val bad_target = admit_profile_for_site_v1(entry, [rec], "schema-A", "x86_64-unknown-linux-gnu")
+        expect(bad_target.is_err()).to_equal(true)
+        expect(bad_target.unwrap_err()).to_contain("target mismatch")
+
+        val wrong_mod = sample_pointer_obs(
+            PointerObsKindV1.LogicalWrite,
+            5u64, 999u64, 1u64, 8u32,
+            data_metric_measured_v1(3u64),
+            data_metric_not_measured_v1()
+        )
+        val bad_mod = admit_profile_for_site_v1(entry, [wrong_mod], "schema-A", "aarch64-unknown-linux-gnu")
+        expect(bad_mod.is_err()).to_equal(true)
+        expect(bad_mod.unwrap_err()).to_contain("module_instance mismatch")
+
+    it "disables capture completely under static-off (XrayDataProfilingModeV1.Never) and malformed aspect":
+        # @req PTR-SPY-01
+        val off_policy = XrayDataProfilingV1.from_aspect(aspect_params_with("off", TRACE_CONFIG_SCHEMA_HASH_V1))
+        expect(off_policy.mode == XrayDataProfilingModeV1.Never).to_equal(true)
+        var off_spy = PointerSpyParticipantV1.create(off_policy, 8, 600u64, 1u64, 3u32, 2u32, 1u64).unwrap()
+        expect(off_spy.is_profiling_active()).to_equal(false)
+        expect(off_spy.on_adapter_state(XRAY_LLVM_STATE_PREPARED_V1)).to_equal(false)
+        expect(off_spy.on_adapter_state(XRAY_LLVM_STATE_ACTIVE_V1)).to_equal(false)
+        expect(off_spy.on_adapter_state(XRAY_LLVM_STATE_FAULTED_V1)).to_equal(false)
+        expect(off_spy.observe_logical_read()).to_equal(false)
+        expect(off_spy.observe_backing_transition(500u64)).to_equal(false)
+        val off_drain = off_spy.drain_v1()
+        expect(off_drain.records.len()).to_equal(0)
+        expect(off_drain.dropped_count).to_equal(0u64)
+
+        val malformed_policy = XrayDataProfilingV1.from_aspect(aspect_params_with("dynamic", "bad-schema-hash"))
+        expect(malformed_policy.mode == XrayDataProfilingModeV1.Never).to_equal(true)
+        var bad_spy = PointerSpyParticipantV1.create(malformed_policy, 8, 600u64, 1u64, 3u32, 2u32, 1u64).unwrap()
+        expect(bad_spy.on_adapter_state(XRAY_LLVM_STATE_ACTIVE_V1)).to_equal(false)
+        expect(bad_spy.observe_logical_read()).to_equal(false)
+        expect(bad_spy.drain_v1().records.len()).to_equal(0)
+
+describe "P0 regression controls: Dropped/Overflowed fail-closed across sink, adaptive fold, and sprof ingestion":
+    it "propagates Dropped and Overflowed observations into DataObservationAggregatorV1 loss tracking":
+        # @req PTR-SPY-01
+        val manifest = DataSiteManifestV1(module_instance: 3, manifest_incarnation: 5, sites: [
+            DataSiteV1(site_id: 21, kind: DataObservationKindV1.CollectionOp, schema_index: 0, attr_ordinal: 0, op: DataCollectionOpV1.Lookup),
+            DataSiteV1(site_id: 22, kind: DataObservationKindV1.CollectionOp, schema_index: 0, attr_ordinal: 0, op: DataCollectionOpV1.Insert)
+        ])
+        val cfg = TraceConfigV1(instrumentation: TraceInstrumentationV1.Dynamic, backend: TraceBackendV1.Simple,
+            consistency: TraceConsistencyV1.RawEdges, patch_mode: TracePatchModeV1.Quiescent,
+            abi_profile: "x86_64-sysv", event_mask: 7, buffer_bytes: 4096, max_contexts: 4,
+            max_depth: 8, max_resident_generations: 2)
+        val sel = TraceSelectionV1(manifest_incarnation: 5, sites: [
+            TraceSiteV1(module_instance: 3, site_id: 21),
+            TraceSiteV1(module_instance: 3, site_id: 22)
+        ])
+        var agg = DataObservationAggregatorV1.create(manifest).unwrap()
+        agg.prepare(cfg, sel).unwrap()
+        agg.start(7).unwrap()
+        val sink = DataObservationAggregatorSinkV1(aggregator: agg)
+        val dropped_obs = DataObservationV1(kind: DataObservationKindV1.CollectionOp, generation: 7, module_instance: 3,
+            site_id: 21, schema_index: 0, attr_ordinal: 0, op: DataCollectionOpV1.Lookup,
+            count: data_metric_dropped_v1(), aux: data_metric_not_measured_v1(), representation_epoch: 1)
+        val overflow_aux_obs = DataObservationV1(kind: DataObservationKindV1.CollectionOp, generation: 7, module_instance: 3,
+            site_id: 22, schema_index: 0, attr_ordinal: 0, op: DataCollectionOpV1.Insert,
+            count: data_metric_measured_v1(5), aux: data_metric_overflowed_v1(), representation_epoch: 1)
+        expect(sink.record(dropped_obs)).to_equal(false)
+        expect(sink.record(overflow_aux_obs)).to_equal(true)
+        val drained = agg.drain().unwrap()
+        expect(drained.complete).to_equal(false)
+        expect(drained.stats.lost).to_equal(2u64)
+        expect(data_metric_state_code_v1(drained.records[0].count.state)).to_equal(4)
+        expect(data_metric_state_code_v1(drained.records[1].count.state)).to_equal(4)
+
+    it "refuses to coerce Dropped or Overflowed aux misses to zero in adaptive_workload_profile_from_records_v1":
+        # @req PTR-SPY-01
+        val b = AdaptiveTraceBindingV1(generation: 7, module_instance: 3, schema_index: 1,
+            lookup_site_id: 21, size_site_id: 22, transition_site_id: 23)
+        val prof = AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: true)
+        val dropped_aux = [
+            DataObservationV1(kind: DataObservationKindV1.CollectionOp, generation: 7, module_instance: 3,
+                site_id: 21, schema_index: 0, attr_ordinal: 0, op: DataCollectionOpV1.Lookup,
+                count: data_metric_measured_v1(10), aux: data_metric_dropped_v1(), representation_epoch: 1)
+        ]
+        val overflowed_aux = [
+            DataObservationV1(kind: DataObservationKindV1.CollectionOp, generation: 7, module_instance: 3,
+                site_id: 21, schema_index: 0, attr_ordinal: 0, op: DataCollectionOpV1.Lookup,
+                count: data_metric_measured_v1(10), aux: data_metric_overflowed_v1(), representation_epoch: 1)
+        ]
+        expect(adaptive_workload_profile_from_records_v1(dropped_aux, b, "ast://s", "t", prof).is_none()).to_equal(true)
+        expect(adaptive_workload_profile_from_records_v1(overflowed_aux, b, "ast://s", "t", prof).is_none()).to_equal(true)
+
+    it "fails closed on Dropped or Overflowed observations in sprof_ingest_data_observations_to_collection_metrics":
+        # @req PTR-SPY-01
+        val ok_obs = DataObservationV1(kind: DataObservationKindV1.CollectionOp, generation: 7, module_instance: 3,
+            site_id: 201, schema_index: 0, attr_ordinal: 0, op: DataCollectionOpV1.Lookup,
+            count: data_metric_measured_v1(25), aux: data_metric_not_measured_v1(), representation_epoch: 1)
+        val dropped_obs = DataObservationV1(kind: DataObservationKindV1.CollectionOp, generation: 7, module_instance: 3,
+            site_id: 202, schema_index: 0, attr_ordinal: 0, op: DataCollectionOpV1.Insert,
+            count: data_metric_dropped_v1(), aux: data_metric_not_measured_v1(), representation_epoch: 1)
+        val clean_sprof = xray_export_sprof_data_lines_v1("mod", "work", [ok_obs]).unwrap()
+        val tainted_sprof = xray_export_sprof_data_lines_v1("mod", "work", [ok_obs, dropped_obs]).unwrap()
+        expect(sprof_ingest_data_observations_to_collection_metrics(clean_sprof, "x86_64-v3").len()).to_equal(1)
+        expect(sprof_ingest_data_observations_to_collection_metrics(tainted_sprof, "x86_64-v3").len()).to_equal(0)
+
+    it "rejects delimiter injection in .sprof headers, caps dropped_templates, and saturates representation_epoch":
+        # @req PTR-SPY-01
+        val obs = sample_pointer_obs(
+            PointerObsKindV1.LogicalRead,
+            1u64, 1u64, 1u64, 1u32,
+            data_metric_measured_v1(1u64),
+            data_metric_not_measured_v1()
+        )
+        expect(pointer_sprof_export_profile_v1("mod;evil", "work", [obs]).is_err()).to_equal(true)
+        expect(pointer_sprof_export_profile_v1("mod\nevil", "work", [obs]).is_err()).to_equal(true)
+        expect(pointer_sprof_export_profile_v1("mod", "work\revil", [obs]).is_err()).to_equal(true)
+
+        var sink = PointerObservationSinkV1.create(1, true).unwrap()
+        expect(sink.record(obs)).to_equal(true)
+        for i in 1..270:
+            val ov = sample_pointer_obs(
+                PointerObsKindV1.LogicalRead,
+                1u64, 1u64, 1u64, i as u32,
+                data_metric_measured_v1(1u64),
+                data_metric_not_measured_v1()
+            )
+            expect(sink.record(ov)).to_equal(false)
+        val drained = sink.drain_v1()
+        expect(drained.complete).to_equal(false)
+        expect(drained.dropped_count).to_equal(269u64)
+        # 1 buffered record + capped 256 dropped templates
+        expect(drained.records.len()).to_equal(1 + POINTER_SINK_MAX_DROPPED_TEMPLATES_V1)
+
+        val dynamic_params = aspect_params_with("dynamic", TRACE_CONFIG_SCHEMA_HASH_V1)
+        var spy = PointerSpyParticipantV1.from_aspect(dynamic_params, 8, 10u64, 1u64, 2u32, 3u32, 4u64).unwrap()
+        expect(spy.on_adapter_state(XRAY_LLVM_STATE_ACTIVE_V1)).to_equal(true)
+        spy.representation_epoch = 4294967295u32
+        expect(spy.observe_backing_transition(100u64)).to_equal(true)
+        expect(spy.representation_epoch).to_equal(4294967295u32)
+
+

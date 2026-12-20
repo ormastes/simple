@@ -1,0 +1,2357 @@
+export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{SIMPLE_WEB_STICKY_TOP_AUTO, Style, renderer_default_style, inherit_style_legacy, inherit_style, is_inline_tag, is_heading, is_non_rendered_tag, parse_font_shorthand_number, parse_font_shorthand_size_milli, parse_font_shorthand_family, BoxShadowAgg, text_list_prefix, split_top_level_commas, parse_float_to_255, shadow_layer_alpha, shadow_length_prefix, paren_matching_close, BgLayers, parse_background_layers, parse_box_shadow_agg, CssDeclarationPrioritySplit, css_important_marker_start, css_declaration_priority_split, ComputedStyleHot, computed_style_hot_from, simple_web_style_hot_is_display_none, css_math_fn_name, css_math_args, css_math_primary, css_math_implied_max_px, css_math_implied_min_px, WEB_STYLE_CASCADE_MEMO_LIMIT, web_style_cascade_memo_reset, web_style_cascade_memo_hits, web_style_cascade_memo_misses, web_style_cascade_memo_lookup, web_style_cascade_memo_store}
+export use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{CSS_INTEGER_PX_INVALID, CSS_INTEGER_PX_ABS_MAX, CssCornerRadii, WebBoxShadowLayer, WebBoxShadowParseResult, parse_border_radius_shorthand, resolve_authored_border_radii, parse_box_shadow_layers}
+export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.*
+export use std.gc_async_mut.gpu.browser_engine.simple_web_css_property_id.{CSS_PROP_UNKNOWN, CSS_PROP_BOX_SIZING, CSS_PROP_COLOR, CSS_PROP_WIDTH, CSS_PROP_HEIGHT, CSS_PROP_MIN_HEIGHT, CSS_PROP_MARGIN_LEFT, CSS_PROP_Z_INDEX, CSS_PROP_DISPLAY, CSS_PROP_GRID_TEMPLATE_COLUMNS, CSS_PROP_GRID_TEMPLATE_ROWS, CSS_PROP_GRID_COLUMN, CSS_PROP_GRID_ROW, CSS_PROP_BORDER_COLLAPSE, CSS_PROP_JUSTIFY_CONTENT, CSS_PROP_ALIGN_ITEMS, CSS_PROP_GAP, CSS_PROP_FLEX_BASIS, CSS_PROP_TEXT_ALIGN, CSS_PROP_FONT_STYLE, CSS_PROP_CURSOR, CSS_PROP_OUTLINE, CSS_PROP_OVERFLOW, CSS_PROP_BOX_SHADOW, CSS_PROP_PADDING, CSS_PROP_MARGIN, CSS_PROP_BORDER_RADIUS, CSS_PROP_RADIUS_TL, CSS_PROP_RADIUS_TR, CSS_PROP_RADIUS_BR, CSS_PROP_RADIUS_BL, CSS_PROP_RADIUS_SS, CSS_PROP_RADIUS_SE, CSS_PROP_RADIUS_ES, CSS_PROP_RADIUS_EE, css_prop_id, css_prop_mask, css_prop_mask_has, css_prop_mask_has_radius_family, css_probe_reset, css_probe_note, css_probe_count}
+use std.gc_async_mut.gpu.browser_engine.simple_web_box_geometry_provenance.{
+    web_box_geometry_capture_tokens, web_box_geometry_tokens_reason,
+    web_fractional_capture_authored_decls}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, parse_signed_leading_int, parse_percent_permille, gradient_has_length_stop, font_milli_of, font_milli_round_px, font_milli_store, grid_fr_number_micro, grid_fr_format_micro, svg_number_milli}
+use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
+
+fn sticky_top_inset_value(
+    raw: text, parsed: i32, position_sticky: bool
+) -> i32:
+    val parts = raw.trim().lower().split(" ")
+    if (
+        position_sticky and parts.len() > 0 and
+        parts[0] == "auto"
+    ):
+        return SIMPLE_WEB_STICKY_TOP_AUTO
+    parsed
+
+fn border_spacing_px(raw: text) -> i32:
+    val value = raw.trim().lower()
+    if value == "0":
+        return 0
+    if not value.ends_with("px") or value.byte_len() <= 2:
+        return -1
+    val digits = value.substring(0, value.byte_len() - 2)
+    var index = 0
+    val digits_blen = digits.byte_len()
+    while index < digits_blen:
+        val ch = digits.substring(index, index + 1)
+        if ch < "0" or ch > "9":
+            return -1
+        index = index + 1
+    parse_int(digits)
+
+fn _background_has_image_syntax(raw: text) -> bool:
+    val lower = raw.trim().lower()
+    (
+        lower.contains("gradient(") or
+        lower.contains("url(") or
+        lower.contains("image(") or
+        lower.contains("image-set(") or
+        lower.contains("cross-fade(") or
+        lower.contains("element(") or
+        lower.contains("paint(")
+    )
+
+fn _background_is_exact_typed_linear_layer(raw: text, gradient_from: u32, gradient_to: u32, allow_base_color_layer: bool) -> bool:
+    if gradient_from == 0u32 or gradient_to == 0u32:
+        return false
+    val layers = split_top_level_commas(raw.trim().lower())
+    if layers.len() < 1 or layers.len() > 2:
+        return false
+    val image_layer = layers[0].trim()
+    if not image_layer.starts_with("linear-gradient("):
+        return false
+    val open = find_from(image_layer, "(", 0)
+    if open != "linear-gradient".len():
+        return false
+    val close = paren_matching_close(image_layer, open)
+    if close != image_layer.byte_len() - 1:
+        return false
+    # A px / em stop is resolved against the box's gradient line, which the
+    # cascade does not know: the gradient layer path paints it.
+    if gradient_has_length_stop(image_layer):
+        return false
+    if layers.len() == 1:
+        return true
+    allow_base_color_layer and parse_color_any(layers[1].trim()) != 0u32
+
+fn _background_exact_single_url(raw: text) -> text:
+    val value = raw.trim()
+    val lower = value.lower()
+    # A comma inside rgb()/rgba() is a color argument, not a second image
+    # layer. Only a top-level comma makes this shorthand unrepresentable.
+    if split_top_level_commas(value).len() > 1 or lower.contains("gradient(") or lower.contains("image-set("):
+        return ""
+    val start = find_from(lower, "url(", 0)
+    if start < 0:
+        return ""
+    val open = start + 3
+    val close = paren_matching_close(value, open)
+    if close < 0 or find_from(lower, "url(", close + 1) >= 0:
+        return ""
+    var uri = value.substring(open + 1, close).trim()
+    if uri.byte_len() >= 2:
+        if (uri.starts_with("\"") and uri.ends_with("\"")) or (uri.starts_with("'") and uri.ends_with("'")):
+            uri = uri.substring(1, uri.byte_len() - 1).trim()
+    if uri == "":
+        return ""
+    uri
+
+fn _padding_integer_px(token: text) -> i32:
+    val value = token.trim().lower()
+    if value == "0":
+        return 0
+    if not value.ends_with("px") or value.byte_len() <= 2:
+        return -1
+    val digits = value.substring(0, value.byte_len() - 2)
+    var number = 0
+    var index = 0
+    val digits_blen = digits.byte_len()
+    while index < digits_blen:
+        val digit = dec_val(digits.substring(index, index + 1))
+        if digit >= 10 or number > (1000000 - digit) / 10:
+            return -1
+        number = number * 10 + digit
+        index = index + 1
+    number
+
+# Viewport for vw/vh lengths (gap D, 2026-10-05). Set by
+# compute_styles_with_material for exactly one cascade pass (and part of the
+# cascade memo key); -1 outside a pass, where vw/vh stay unsupported.
+var _css_cascade_viewport_w: i32 = -1
+var _css_cascade_viewport_h: i32 = -1
+
+fn css_cascade_viewport_set(viewport_w: i32, viewport_h: i32):
+    _css_cascade_viewport_w = viewport_w
+    _css_cascade_viewport_h = viewport_h
+
+fn css_cascade_viewport_w() -> i32:
+    _css_cascade_viewport_w
+
+# Root (`html`) computed font-size for `rem` (CSS Values 4 6.1.1). The
+# cascade sets it once the root is styled; 16px (the initial value) outside
+# a pass and for the root element itself.
+var _css_cascade_root_font_px: i32 = 16
+
+fn css_cascade_root_font_set(px: i32):
+    _css_cascade_root_font_px = if px > 0: px else: 16
+
+fn css_cascade_root_font_px() -> i32:
+    _css_cascade_root_font_px
+
+# Non-negative decimal "12", "1.5", ".25" -> thousandths; -1 when malformed.
+fn _padding_decimal_milli(digits: text) -> i64:
+    if digits == "" or digits == ".":
+        return -1
+    var whole: i64 = 0
+    var frac: i64 = 0
+    var frac_digits = 0
+    var seen_dot = false
+    var index = 0
+    val digits_blen = digits.byte_len()
+    while index < digits_blen:
+        val ch = digits.substring(index, index + 1)
+        if ch == ".":
+            if seen_dot:
+                return -1
+            seen_dot = true
+        else:
+            val digit = dec_val(ch)
+            if digit >= 10:
+                return -1
+            if seen_dot:
+                if frac_digits < 3:
+                    frac = frac * 10 + digit
+                    frac_digits = frac_digits + 1
+            else:
+                if whole > 1000000:
+                    return -1
+                whole = whole * 10 + digit
+        index = index + 1
+    while frac_digits < 3:
+        frac = frac * 10
+        frac_digits = frac_digits + 1
+    whole * 1000 + frac
+
+# Padding slot codec shared by the cascade: >= 0 is whole px, -1 rejects the
+# token, <= -2 is an author percent encoded as -(2 + percent x 1000).
+fn padding_slot(px: i32, pct_milli: i32) -> i32:
+    if pct_milli > 0: 0 - 2 - pct_milli else: px
+
+fn padding_slot_px(slot: i32) -> i32:
+    if slot < 0: 0 else: slot
+
+fn padding_slot_pct_milli(slot: i32) -> i32:
+    if slot <= -2: 0 - 2 - slot else: 0
+
+# One padding token -> slot. px (integer, as before), 0, em (element font
+# size), rem (root font-size), vw/vh (cascade viewport), or a percent (of the
+# containing block inline size, resolved at layout). -1 rejects the token,
+# which drops the whole declaration, as before.
+fn _padding_length_px(token: text, font_px: i32) -> i32:
+    val value = token.trim().lower()
+    if value.ends_with("%"):
+        val pct_milli = _padding_decimal_milli(value.substring(0, value.byte_len() - 1))
+        if pct_milli < 0 or pct_milli > 1000000:
+            return -1
+        return (0 - 2 - pct_milli) as i32
+    # px / em / rem / calc() through the shared length core (`1e1px`,
+    # `10.5px`, `calc(4px + 1em)`), truncated to whole px. A negative length
+    # is invalid; a negative calc() clamps to 0 (CSS Values 4 10.12).
+    val exact = css_length_milli(value, font_px, false)
+    if exact != CSS_LENGTH_NONE:
+        if exact < 0:
+            return if value.starts_with("calc("): 0 else: -1
+        val whole = exact / 1000
+        return if whole > 1000000: -1 else: whole as i32
+    if value.ends_with("px"):
+        return _padding_integer_px(value)
+    var unit_suffix = ""
+    var basis: i64 = 0
+    if value.ends_with("rem"):
+        unit_suffix = "rem"
+        basis = _css_cascade_root_font_px as i64
+    elif value.ends_with("em"):
+        unit_suffix = "em"
+        basis = font_px as i64
+    elif value.ends_with("vh"):
+        unit_suffix = "vh"
+        basis = _css_cascade_viewport_h as i64
+    elif value.ends_with("vw"):
+        unit_suffix = "vw"
+        basis = _css_cascade_viewport_w as i64
+    if unit_suffix == "":
+        return _padding_integer_px(value)
+    if basis <= 0:
+        return -1
+    val milli = _padding_decimal_milli(value.substring(0, value.byte_len() - unit_suffix.byte_len()))
+    if milli < 0:
+        return -1
+    val scaled = if unit_suffix == "vh" or unit_suffix == "vw": basis * milli / 100000 else: basis * milli / 1000
+    if scaled > 1000000:
+        return -1
+    scaled as i32
+
+fn _padding_integer_px_values(raw: text, maximum: i32, font_px: i32 = 16) -> [i32]:
+    val tokens = css_value_tokens(raw)
+    var values: [i32] = []
+    if tokens.len() == 0 or tokens.len() > maximum:
+        return values
+    for token in tokens:
+        val value = _padding_length_px(token, font_px)
+        if value == -1:
+            return []
+        values.push(value)
+    values
+
+# The sub-pixel rest (milli-px, 0..999) of one authored padding side on
+# Chrome's LayoutUnit grid (`99.25px` -> 250; whole px or a percentage -> 0),
+# from the same declarations `_resolve_authored_padding` reads; `initial` when
+# none sets that side. `side`: 0 top, 1 right, 2 bottom, 3 left.
+fn _resolve_authored_padding_side_milli(decl_tbl: [text], side: i32, initial: i32, font_px: i32 = 16) -> i32:
+    var out = initial
+    val horizontal = side == 1 or side == 3
+    val start = side == 0 or side == 3
+    val side_name = if side == 0: "padding-top" elif side == 1: "padding-right" elif side == 2: "padding-bottom" else: "padding-left"
+    val logical_name = if horizontal: (if start: "padding-inline-start" else: "padding-inline-end") else: (if start: "padding-block-start" else: "padding-block-end")
+    val pair_name = if horizontal: "padding-inline" else: "padding-block"
+    var index = 0
+    while index < decl_tbl.len():
+        val name = decl_tbl[index]
+        val raw = decl_tbl[index + 1]
+        var tok = ""
+        if name == "padding":
+            val values = _padding_integer_px_values(raw, 4, font_px)
+            if values.len() > 0:
+                val tokens = css_value_tokens(raw)
+                val n = tokens.len()
+                # CSS box shorthand: 1 = all, 2 = block inline, 3 = top inline
+                # bottom, 4 = top right bottom left.
+                val slot = if n == 4: side elif n == 3: (if side == 3: 1 else: side) elif n == 2: (if horizontal: 1 else: 0) else: 0
+                tok = tokens[slot]
+        elif name == side_name or name == logical_name:
+            if _padding_integer_px_values(raw, 1, font_px).len() == 1:
+                tok = raw
+        elif name == pair_name:
+            if _padding_integer_px_values(raw, 2, font_px).len() > 0:
+                val tokens = css_value_tokens(raw)
+                tok = if not start and tokens.len() >= 2: tokens[1] else: tokens[0]
+        if tok != "":
+            val whole = _padding_length_px(tok, font_px)
+            val exact = _decl_gap_exact_milli(tok, font_px)
+            val frac = if whole >= 0 and exact >= 0: exact - (whole as i64) * 1000 else: 0
+            out = if frac > 0 and frac < 1000: frac as i32 else: 0
+        index = index + 2
+    out
+
+fn _resolve_authored_padding(
+    decl_tbl: [text], initial_top: i32, initial_right: i32,
+    initial_bottom: i32, initial_left: i32, font_px: i32 = 16
+) -> (i32, i32, i32, i32):
+    var top = initial_top
+    var right = initial_right
+    var bottom = initial_bottom
+    var left = initial_left
+    var index = 0
+    while index < decl_tbl.len():
+        val name = decl_tbl[index]
+        val raw = decl_tbl[index + 1]
+        if name == "padding":
+            val values = _padding_integer_px_values(raw, 4, font_px)
+            if values.len() > 0:
+                top = values[0]
+                right = values[0]
+                bottom = values[0]
+                left = values[0]
+                if values.len() == 2:
+                    right = values[1]
+                    left = values[1]
+                elif values.len() == 3:
+                    right = values[1]
+                    left = values[1]
+                    bottom = values[2]
+                elif values.len() == 4:
+                    right = values[1]
+                    bottom = values[2]
+                    left = values[3]
+        elif name == "padding-top":
+            val values = _padding_integer_px_values(raw, 1, font_px)
+            if values.len() == 1:
+                top = values[0]
+        elif name == "padding-right":
+            val values = _padding_integer_px_values(raw, 1, font_px)
+            if values.len() == 1:
+                right = values[0]
+        elif name == "padding-bottom":
+            val values = _padding_integer_px_values(raw, 1, font_px)
+            if values.len() == 1:
+                bottom = values[0]
+        elif name == "padding-left":
+            val values = _padding_integer_px_values(raw, 1, font_px)
+            if values.len() == 1:
+                left = values[0]
+        elif name == "padding-block":
+            val values = _padding_integer_px_values(raw, 2, font_px)
+            if values.len() > 0:
+                top = values[0]
+                bottom = if values.len() == 2: values[1] else: values[0]
+        elif name == "padding-block-start":
+            val values = _padding_integer_px_values(raw, 1, font_px)
+            if values.len() == 1:
+                top = values[0]
+        elif name == "padding-block-end":
+            val values = _padding_integer_px_values(raw, 1, font_px)
+            if values.len() == 1:
+                bottom = values[0]
+        elif name == "padding-inline":
+            val values = _padding_integer_px_values(raw, 2, font_px)
+            if values.len() > 0:
+                left = values[0]
+                right = if values.len() == 2: values[1] else: values[0]
+        elif name == "padding-inline-start":
+            val values = _padding_integer_px_values(raw, 1, font_px)
+            if values.len() == 1:
+                left = values[0]
+        elif name == "padding-inline-end":
+            val values = _padding_integer_px_values(raw, 1, font_px)
+            if values.len() == 1:
+                right = values[0]
+        index = index + 2
+    (top, right, bottom, left)
+
+fn _background_exact_url_value(raw: text) -> text:
+    val value = raw.trim()
+    val lower = value.lower()
+    if not lower.starts_with("url("):
+        return ""
+    val close = paren_matching_close(value, 3)
+    if close != value.byte_len() - 1:
+        return ""
+    _background_exact_single_url(value)
+
+# A compact internal plan keeps the existing Style shape intact. Newlines are
+# safe delimiters because admitted image URLs reject control bytes and every
+# other field below is normalized before serialization.
+fn _background_two_url_plan(
+    image: text, repeat: text, size_raw: text, position_raw: text,
+    size_w: i32, size_h: i32, position_x: i32, position_y: i32,
+    origin: text, clip: text, attachment: text
+) -> text:
+    val images = split_top_level_commas(image.trim())
+    if images.len() != 2:
+        return ""
+    val first_uri = _background_exact_url_value(images[0])
+    val second_uri = _background_exact_url_value(images[1])
+    if first_uri == "" or second_uri == "":
+        return ""
+    if (split_top_level_commas(repeat.trim()).len() > 1 or
+        split_top_level_commas(size_raw.trim()).len() > 1 or
+        split_top_level_commas(position_raw.trim()).len() > 1 or
+        split_top_level_commas(origin.trim()).len() > 1 or
+        split_top_level_commas(clip.trim()).len() > 1 or
+        split_top_level_commas(attachment.trim()).len() > 1 or
+        split_top_level_commas(image.trim()).len() != 2 or attachment == "local"):
+        return ""
+    (
+        "two-url-v1\n{first_uri}\n{second_uri}\n{repeat}\n{size_w}\n" +
+        "{size_h}\n{position_x}\n{position_y}\n{origin}\n{clip}\n{attachment}"
+    )
+
+fn _background_position_value(raw: text, horizontal: bool) -> i32:
+    val value = raw.trim().lower()
+    if value == "left" or value == "top":
+        return -1000
+    if value == "center":
+        return -1050
+    if value == "right" or value == "bottom":
+        return -1100
+    if value.ends_with("%"):
+        val pct = parse_int(value)
+        if pct >= 0 and pct <= 100:
+            return -1000 - pct
+        return 0
+    parse_int(value)
+
+class BackgroundShorthand:
+    valid: bool
+    color: u32
+    image_uri: text
+    repeat: text
+    size_w: i32
+    size_h: i32
+    position_x: i32
+    position_y: i32
+    origin: text
+    clip: text
+
+fn _background_shorthand_tokens(raw: text) -> [text]:
+    var tokens: [text] = []
+    var current = ""
+    var depth = 0
+    var i = 0
+    while i < raw.len():
+        val c = raw.char_at(i)
+        if c == "(":
+            depth = depth + 1
+            current = current + c
+        elif c == ")":
+            if depth > 0:
+                depth = depth - 1
+            current = current + c
+        elif depth == 0 and c == "/":
+            if current != "":
+                tokens.push(current)
+                current = ""
+            tokens.push("/")
+        elif depth == 0 and (c == " " or c == "\t" or c == "\n" or c == "\r"):
+            if current != "":
+                tokens.push(current)
+                current = ""
+        else:
+            current = current + c
+        i = i + 1
+    if current != "":
+        tokens.push(current)
+    tokens
+
+fn _background_box_token(token: text) -> bool:
+    val value = token.lower()
+    value == "border-box" or value == "padding-box" or value == "content-box"
+
+fn _background_position_token(token: text) -> bool:
+    val value = token.lower()
+    if value == "left" or value == "right" or value == "top" or value == "bottom" or value == "center":
+        return true
+    (value.ends_with("px") and value.len() > 2) or (value.ends_with("%") and value.len() > 1)
+
+fn _background_size_token(token: text) -> bool:
+    val value = token.lower()
+    value == "auto" or (value.ends_with("px") and value.len() > 2)
+
+fn _background_color_token(token: text) -> bool:
+    val value = token.trim().lower()
+    value == "transparent" or value == "none" or parse_color_alpha(value) != 0u32
+
+fn _background_position_pair(first: text, second: text) -> [i32]:
+    val first_lower = first.lower()
+    val second_lower = second.lower()
+    val first_vertical = first_lower == "top" or first_lower == "bottom"
+    val second_horizontal = second_lower == "left" or second_lower == "right"
+    if first_vertical:
+        return [_background_position_value(second, true), _background_position_value(first, false)]
+    if first_lower == "center" and second_horizontal:
+        return [_background_position_value(second, true), -1050]
+    [_background_position_value(first, true), _background_position_value(second, false)]
+
+# The renderer has one typed image layer. Parse only the corresponding useful
+# CSS subset; anything lossy stays as the raw witness and is not rendered.
+fn _parse_background_shorthand(raw: text) -> BackgroundShorthand:
+    val empty = BackgroundShorthand(valid: false, color: 0u32, image_uri: "", repeat: "repeat", size_w: 0, size_h: 0, position_x: -1000, position_y: -1000, origin: "padding-box", clip: "border-box")
+    val value = raw.trim()
+    val lower = value.lower()
+    if value == "" or split_top_level_commas(value).len() > 1 or lower.contains("gradient(") or lower.contains("image-set(") or lower.contains("cross-fade(") or lower.contains("element(") or lower.contains("paint("):
+        return empty
+    val tokens = _background_shorthand_tokens(value)
+    var color = 0u32
+    var color_seen = false
+    var image_uri = ""
+    var repeat = "repeat"
+    var repeat_seen = false
+    var attachment_seen = false
+    var origin = "padding-box"
+    var clip = "border-box"
+    var box_count = 0
+    var positions: [text] = []
+    var sizes: [text] = []
+    var after_slash = false
+    var slash_seen = false
+    for token in tokens:
+        val trimmed = token.trim()
+        val norm = trimmed.lower()
+        if norm == "":
+            continue
+        # The size group after `/` is one or two sizes; the first other token
+        # ends it and is parsed as any other layer component.
+        if after_slash:
+            if _background_size_token(norm) and sizes.len() < 2:
+                sizes.push(norm)
+                continue
+            if sizes.len() == 0:
+                return empty
+            after_slash = false
+        if norm == "/":
+            if slash_seen or positions.len() == 0:
+                return empty
+            slash_seen = true
+            after_slash = true
+        elif norm == "fixed" or norm == "local":
+            return empty
+        elif norm == "scroll":
+            if attachment_seen:
+                return empty
+            attachment_seen = true
+        elif norm == "repeat" or norm == "repeat-x" or norm == "repeat-y" or norm == "no-repeat":
+            if repeat_seen:
+                return empty
+            repeat = norm
+            repeat_seen = true
+        elif _background_box_token(norm):
+            if box_count >= 2:
+                return empty
+            if box_count == 0:
+                origin = norm
+                clip = norm
+            else:
+                clip = norm
+            box_count = box_count + 1
+        elif _background_position_token(norm):
+            # The position group sits before `/`; another one after the size
+            # (`center / 1px 2px 3px`) is invalid.
+            if slash_seen:
+                return empty
+            if positions.len() >= 2:
+                return empty
+            positions.push(norm)
+        elif norm.starts_with("url("):
+            val uri = _background_exact_url_value(trimmed)
+            if image_uri != "" or uri == "":
+                return empty
+            image_uri = uri
+        elif _background_color_token(norm):
+            if color_seen:
+                return empty
+            color = parse_color_alpha(norm)
+            color_seen = true
+        else:
+            return empty
+    if slash_seen and sizes.len() == 0:
+        return empty
+    var position_x = -1000
+    var position_y = -1000
+    if positions.len() == 1:
+        val only = positions[0].lower()
+        if only == "top" or only == "bottom":
+            position_x = -1050
+            position_y = _background_position_value(positions[0], false)
+        else:
+            position_x = _background_position_value(positions[0], true)
+            position_y = -1050
+    elif positions.len() == 2:
+        val pair = _background_position_pair(positions[0], positions[1])
+        position_x = pair[0]
+        position_y = pair[1]
+    val size_w = if sizes.len() > 0 and sizes[0] != "auto": parse_int(sizes[0]) else: 0
+    val size_h = if sizes.len() > 1 and sizes[1] != "auto": parse_int(sizes[1]) else: 0
+    BackgroundShorthand(valid: true, color: color, image_uri: image_uri, repeat: repeat, size_w: size_w, size_h: size_h, position_x: position_x, position_y: position_y, origin: origin, clip: clip)
+
+# Stage 1 of the apply_decls loop-inversion fix (see doc/08_tracking/bug/
+# web_style_producer_4s_per_node_interpreted_lane_2026-07-29.md, "Staging").
+# apply_decls' full body below probes ~283 known property names against
+# the rule's small decl table on every call. When every property in a
+# call's decl_tbl is one we understand well enough to update Style
+# directly (no cross-property shorthand interactions we haven't traced),
+# _apply_decls_dispatch below applies them directly via a `mut` Style
+# parameter -- true in-place field mutation (verified: a `mut x: SomeClass`
+# parameter's field writes are visible to the caller, not a local-only
+# copy), so this path pays neither the 176-field copy-in/copy-out nor the
+# 283-probe scan. Any decl_tbl entry NOT in this list falls back to the
+# full probe body unchanged -- this list only grows once a property's full
+# consequences (including any "if some other resolved field now has value
+# X, also do Y" coupling elsewhere in apply_decls) have been traced; get
+# this wrong and it is a silent rendering bug, not a crash.
+val _APPLY_DECLS_DISPATCH_PROPS: [text] = [
+    "box-sizing", "color", "width", "height", "min-height", "margin-left",
+    "z-index", "display",
+    # The Grid fields are applied by apply_grid_decls after either base path.
+    # Listing them here avoids the full 283-property probe for Grid-only rules.
+    "grid-template-columns", "grid-template-rows",
+    "grid-column", "grid-row",
+    "border-collapse",
+    # Stage 2: most entries are independent. The border-radius family is the
+    # deliberate exception: both paths call the same authored-order resolver.
+    # Other shorthand/longhand families still fall back to the full probe.
+    "justify-content", "align-items", "gap", "flex-basis", "text-align",
+    "font-style", "cursor",
+    "outline", "overflow", "box-shadow", "padding", "margin",
+    "border-radius",
+    "border-top-left-radius", "border-top-right-radius",
+    "border-bottom-right-radius", "border-bottom-left-radius",
+    "border-start-start-radius", "border-start-end-radius",
+    "border-end-start-radius", "border-end-end-radius",
+]
+
+fn _decl_tbl_all_dispatch_handled(decl_tbl: [text]) -> bool:
+    # O(k): one interned-id lookup per declaration instead of scanning the
+    # dispatch-prop list per name. css_prop_id() and
+    # _APPLY_DECLS_DISPATCH_PROPS must stay in lockstep; the property-id
+    # spec asserts the two agree entry-for-entry.
+    var i = 0
+    while i < decl_tbl.len():
+        if css_prop_id(decl_tbl[i]) == CSS_PROP_UNKNOWN:
+            return false
+        i = i + 2
+    true
+
+fn _decl_tbl_resolve_writing_mode(current: text, decl_tbl: [text]) -> text:
+    val raw = decl_tbl_get(decl_tbl, "writing-mode")
+    if raw.len() == 0:
+        return current
+    val value = raw.trim().lower()
+    if value == "horizontal-tb" or value == "vertical-rl" or value == "vertical-lr" or value == "sideways-rl" or value == "sideways-lr":
+        return value
+    current
+
+fn parse_supported_nonnegative_px(raw: text) -> i32:
+    val value = raw.trim().lower()
+    val digits = if value.ends_with("px"):
+        value.substring(0, value.byte_len() - 2)
+    else:
+        value
+    if digits.len() == 0:
+        return -1
+    var digit_index = 0
+    val digits_blen = digits.byte_len()
+    while digit_index < digits_blen:
+        val ch = digits.substring(digit_index, digit_index + 1)
+        if ch < "0" or ch > "9":
+            return -1
+        digit_index = digit_index + 1
+    if val Some(parsed) = digits.parse_i64():
+        if parsed >= 0 and parsed <= 2147483647:
+            return parsed.to_i32()
+    -1
+
+fn decl_tbl_get_last_valid_nonnegative_px(
+    decl_tbl: [text], prop: text
+) -> text?:
+    var i = (decl_tbl.len() as i32) - 2
+    while i >= 0:
+        if decl_tbl[i] == prop:
+            val value = decl_tbl[i + 1].trim().lower()
+            if (
+                parse_supported_nonnegative_px(value) >= 0 or
+                _decl_gap_exact_milli(value, 16) >= 0 or
+                _decl_gap_pair_exact_milli(value, 16).len() == 2 or
+                value == "initial" or value == "unset" or
+                value == "inherit"
+            ):
+                return Some(value)
+        i = i - 2
+    None
+
+fn parse_supported_outline_shorthand_width_px(raw: text) -> i32:
+    val value = raw.trim().lower()
+    if value == "0" or value == "0px":
+        return 0
+    val parsed = parse_int(value)
+    if parsed > 0:
+        return parsed
+    -1
+
+fn resolve_writing_mode_decls(current: text, decls: text) -> text:
+    if (
+        decls.len() == 0 or not decls.contains("writing-mode") or
+        _decl_over_quota(decls)
+    ):
+        return current
+    _decl_tbl_resolve_writing_mode(current, decl_table_build(decls))
+
+fn _apply_decls_dispatch(
+    mut st: Style, decl_tbl: [text], em_base: i32, apply_display: bool
+) -> Style:
+    # apply_decls' Style(...) reconstruction always resets these four
+    # resolved-font-cache fields, unconditionally, on every successful
+    # call -- not gated on which properties are present. Must match here
+    # too or the dispatch path would leave stale cached font-resolution
+    # data that the full-probe path always clears.
+    st.resolved_font_identity = ""
+    st.resolved_font_advances = []
+    st.resolved_font_width = 0
+    st.resolved_font_line_height = 0
+
+    # Stage 3 (O(k)): one interning pass builds a presence mask; every probe
+    # below is gated on its property actually appearing in this rule, so a
+    # rule with k declarations pays O(k) table scans, not one scan per
+    # dispatch-handled property. Skipping an absent property is
+    # behavior-identical: every block below no-ops on the empty/absent value.
+    val mask = css_prop_mask(decl_tbl)
+    if css_prop_mask_has(mask, CSS_PROP_BOX_SIZING):
+        css_probe_note()
+        val box_sizing = decl_tbl_get(decl_tbl, "box-sizing")
+        if box_sizing.trim().lower() == "inherit":
+            st.border_box = st.inherit_border_box
+        elif box_sizing.len() > 0:
+            st.border_box = box_sizing == "border-box"
+    if css_prop_mask_has(mask, CSS_PROP_BORDER_COLLAPSE):
+        css_probe_note()
+        val border_collapse = decl_tbl_get(decl_tbl, "border-collapse").trim().lower()
+        if border_collapse == "collapse" or border_collapse == "separate":
+            st.border_collapse = border_collapse
+        elif border_collapse == "initial":
+            st.border_collapse = "separate"
+    if css_prop_mask_has_radius_family(mask):
+        css_probe_note()
+        val border_radius_shorthand = parse_border_radius_shorthand(
+            decl_tbl_get(decl_tbl, "border-radius"))
+        if border_radius_shorthand.valid:
+            st.border_radius_px = border_radius_shorthand.top_left_px
+        val resolved_radii = resolve_authored_border_radii(
+            decl_tbl, st.border_radius_tl_px, st.border_radius_tr_px,
+            st.border_radius_br_px, st.border_radius_bl_px)
+        if resolved_radii.valid:
+            st.border_radius_tl_px = resolved_radii.top_left_px
+            st.border_radius_tr_px = resolved_radii.top_right_px
+            st.border_radius_br_px = resolved_radii.bottom_right_px
+            st.border_radius_bl_px = resolved_radii.bottom_left_px
+    if css_prop_mask_has(mask, CSS_PROP_COLOR):
+        css_probe_note()
+        val col = decl_tbl_get(decl_tbl, "color")
+        if col.len() > 0:
+            val cv = parse_color(col)
+            if cv != 0u32:
+                st.fg = cv
+            elif _decl_transparent_color(col):
+                # parse_color returns 0 both for a transparent colour and for
+                # an unparsable value; only a transparent one (`transparent`,
+                # `rgba(0,0,0,0)`, `#0000`) sets fg 0, which paint skips.
+                st.fg = 0u32
+    if css_prop_mask_has(mask, CSS_PROP_WIDTH):
+        css_probe_note()
+        val width_raw = decl_tbl_get(decl_tbl, "width")
+        val width = css_math_primary(width_raw)
+        val implied_max = css_math_implied_max_px(width_raw)
+        val implied_min = css_math_implied_min_px(width_raw)
+        if implied_max > 0 and st.max_width_px == 0:
+            st.max_width_px = implied_max
+        if implied_min > 0 and st.min_width_px == 0:
+            st.min_width_px = implied_min
+        if width.len() > 0:
+            if width.ends_with("%"):
+                val wp = parse_int(width)
+                st.width_px = if wp > 0: 0 - wp else: 0
+                st.width_milli = -1
+            elif width.ends_with("vw"):
+                # Against the viewport on the LayoutUnit grid; outside a
+                # cascade pass (no viewport) the percent sentinel remains.
+                val vw_milli = _css_vw_width_layout_unit_milli(width.trim().lower())
+                if vw_milli != CSS_LENGTH_NONE:
+                    st.width_px = (vw_milli / 1000) as i32
+                    st.width_milli = (vw_milli % 1000) as i32
+                else:
+                    val wv = parse_int(width)
+                    st.width_px = if wv > 0: 0 - wv else: 0
+                    st.width_milli = -1
+            else:
+                st.width_px = _decl_width_length_px(width, st.font_size)
+                st.width_milli = _decl_width_frac_milli(width, st.font_size, st.width_px)
+            st.width_zero = st.width_px == 0 and "0123456789.".contains(width.substring(0, 1))
+    if css_prop_mask_has(mask, CSS_PROP_HEIGHT):
+        css_probe_note()
+        val height = decl_tbl_get(decl_tbl, "height")
+        if height.len() > 0:
+            if height.ends_with("%"):
+                val hp = parse_int(height)
+                st.height_px = if hp > 0: 0 - hp else: 0
+                st.height_milli = -1
+            else:
+                st.height_px = _decl_font_relative_length_px(height, st.font_size)
+                st.height_milli = _decl_width_frac_milli(height, st.font_size, st.height_px)
+    if css_prop_mask_has(mask, CSS_PROP_MIN_HEIGHT):
+        css_probe_note()
+        val min_height = decl_tbl_get(decl_tbl, "min-height")
+        if min_height.len() > 0:
+            if min_height.contains("vh"):
+                st.min_height_vh = true
+            else:
+                st.min_height_vh = false
+                # A percentage is the negative sentinel, resolved at layout
+                # time against a definite containing height (else `none`).
+                val min_height_n = parse_int(min_height)
+                st.min_height_px = if min_height.trim().ends_with("%"): (if min_height_n > 0: 0 - min_height_n else: 0) else: min_height_n
+    # Cascade order for the margin family mirrors the full-probe body:
+    # decl_tbl is source-ordered, so the margin-left longhand only applies
+    # when it was declared AFTER the last `margin` shorthand (last-declared
+    # wins per side, both directions). Gated as one family: either member
+    # present pays both position probes so ordering stays exact.
+    val margin_family_present = (
+        css_prop_mask_has(mask, CSS_PROP_MARGIN) or
+        css_prop_mask_has(mask, CSS_PROP_MARGIN_LEFT)
+    )
+    var margin_sh_pos: i32 = -1
+    var margin = ""
+    if margin_family_present:
+        css_probe_note()
+        margin_sh_pos = decl_tbl_last_index(decl_tbl, "margin")
+        margin = decl_tbl_get(decl_tbl, "margin")
+    if margin.len() > 0:
+        val mtoks = css_value_tokens(margin)
+        val mn = mtoks.len()
+        if mn > 0:
+            var t_tok = mtoks[0]
+            var r_tok = mtoks[0]
+            var b_tok = mtoks[0]
+            var l_tok = mtoks[0]
+            if mn == 2:
+                r_tok = mtoks[1]
+                l_tok = mtoks[1]
+            elif mn == 3:
+                r_tok = mtoks[1]
+                l_tok = mtoks[1]
+                b_tok = mtoks[2]
+            elif mn >= 4:
+                r_tok = mtoks[1]
+                b_tok = mtoks[2]
+                l_tok = mtoks[3]
+            st.margin_t_auto = t_tok == "auto"
+            st.margin_r_auto = r_tok == "auto"
+            st.margin_b_auto = b_tok == "auto"
+            st.margin_l_auto = l_tok == "auto"
+            st.margin_t = if t_tok == "auto": 0 else: _decl_vertical_margin_px(t_tok, st.font_size, margin_token_vh_px(t_tok))
+            st.margin_r = if r_tok == "auto": 0 else: _decl_horizontal_margin_px(r_tok, st.font_size)
+            st.margin_r_pct = r_tok.ends_with("%")
+            st.margin_r_milli = if r_tok == "auto": 0 else: _decl_horizontal_margin_milli(r_tok, st.font_size)
+            st.margin_b = if b_tok == "auto": 0 else: _decl_vertical_margin_px(b_tok, st.font_size, margin_token_vh_px(b_tok))
+            st.margin_t_milli = if t_tok == "auto": 0 else: _decl_vertical_margin_milli(t_tok, st.font_size)
+            st.margin_b_milli = if b_tok == "auto": 0 else: _decl_vertical_margin_milli(b_tok, st.font_size)
+            st.margin_l = if l_tok == "auto": 0 else: _decl_horizontal_margin_px(l_tok, st.font_size)
+            st.margin_l_pct = l_tok.ends_with("%")
+            st.margin_l_milli = if l_tok == "auto": 0 else: _decl_horizontal_margin_milli(l_tok, st.font_size)
+    var ml = ""
+    var ml_pos: i32 = -1
+    if css_prop_mask_has(mask, CSS_PROP_MARGIN_LEFT):
+        css_probe_note()
+        ml = decl_tbl_get(decl_tbl, "margin-left")
+        ml_pos = decl_tbl_last_index(decl_tbl, "margin-left")
+    if ml.len() > 0 and ml_pos > margin_sh_pos:
+        if ml == "auto":
+            st.margin_l = 0
+            st.margin_l_auto = true
+            st.margin_l_pct = false
+            st.margin_l_milli = 0
+        else:
+            st.margin_l_pct = ml.ends_with("%")
+            st.margin_l = _decl_horizontal_margin_px(ml, st.font_size)
+            st.margin_l_milli = _decl_horizontal_margin_milli(ml, st.font_size)
+            st.margin_l_auto = false
+    if css_prop_mask_has(mask, CSS_PROP_Z_INDEX):
+        css_probe_note()
+        val z_index_decl = decl_tbl_get(decl_tbl, "z-index")
+        if z_index_decl.len() > 0:
+            st.z_index = parse_signed_leading_int(z_index_decl.trim())
+    if css_prop_mask_has(mask, CSS_PROP_JUSTIFY_CONTENT):
+        css_probe_note()
+        val justify_content_decl = decl_tbl_get(decl_tbl, "justify-content")
+        if justify_content_decl.len() > 0:
+            val normalized_justify_content = normalize_overflow_box_alignment(justify_content_decl)
+            if supports_content_distribution_alignment(normalized_justify_content):
+                st.justify_content = normalized_justify_content
+    if css_prop_mask_has(mask, CSS_PROP_ALIGN_ITEMS):
+        css_probe_note()
+        val align_items_decl = decl_tbl_get(decl_tbl, "align-items")
+        if align_items_decl.len() > 0:
+            st.align_items = align_items_decl
+    var gap: text? = None
+    if css_prop_mask_has(mask, CSS_PROP_GAP):
+        css_probe_note()
+        gap = decl_tbl_get_last_valid_nonnegative_px(decl_tbl, "gap")
+    if val Some(gap_value) = gap:
+        if (
+            gap_value == "initial" or gap_value == "unset" or
+            gap_value == "inherit"
+        ):
+            st.gap_px = 0
+            st.row_gap_px = 0
+            st.column_gap_px = 0
+            st.column_gap_milli = 0
+            st.row_gap_milli = 0
+        else:
+            val gap_exact = _decl_gap_exact_milli(gap_value, st.font_size)
+            val gv = if gap_exact >= 0: (gap_exact / 1000) as i32 else: parse_supported_nonnegative_px(gap_value)
+            st.column_gap_milli = if gap_exact >= 0: (gap_exact % 1000) as i32 else: 0
+            st.row_gap_milli = st.column_gap_milli
+            st.gap_px = gv
+            st.row_gap_px = gv
+            st.column_gap_px = gv
+            val gap_pair = _decl_gap_pair_exact_milli(gap_value, st.font_size)
+            if gap_pair.len() == 2:
+                st.gap_px = (gap_pair[0] / 1000) as i32
+                st.row_gap_px = st.gap_px
+                st.row_gap_milli = (gap_pair[0] % 1000) as i32
+                st.column_gap_px = (gap_pair[1] / 1000) as i32
+                st.column_gap_milli = (gap_pair[1] % 1000) as i32
+    if css_prop_mask_has(mask, CSS_PROP_FLEX_BASIS):
+        css_probe_note()
+        val flex_basis_decl = decl_tbl_get(decl_tbl, "flex-basis")
+        if flex_basis_decl.len() > 0:
+            val basis_v = parse_supported_nonnegative_px(flex_basis_decl)
+            if basis_v >= 0:
+                st.flex_basis_px = basis_v
+                st.flex_basis_zero = basis_v == 0
+                st.flex_basis_permille = -1
+            elif flex_basis_decl.trim() == "0%":
+                st.flex_basis_px = 0
+                st.flex_basis_zero = true
+                st.flex_basis_permille = -1
+            elif flex_basis_decl.trim() == "auto":
+                st.flex_basis_px = 0
+                st.flex_basis_zero = false
+                st.flex_basis_permille = -1
+            elif parse_percent_permille(flex_basis_decl.trim()) > 0:
+                st.flex_basis_px = 0
+                st.flex_basis_zero = false
+                st.flex_basis_permille = parse_percent_permille(flex_basis_decl.trim())
+    if css_prop_mask_has(mask, CSS_PROP_TEXT_ALIGN):
+        css_probe_note()
+        val ta = decl_tbl_get(decl_tbl, "text-align")
+        if ta.len() > 0:
+            st.text_align = ta
+            st.text_align_set = true
+    if css_prop_mask_has(mask, CSS_PROP_FONT_STYLE):
+        css_probe_note()
+        val font_style_decl = decl_tbl_get(decl_tbl, "font-style").trim().lower()
+        if font_style_decl == "normal":
+            st.font_style_italic = false
+        elif font_style_decl == "inherit":
+            st.font_style_italic = st.inherit_italic
+        elif font_style_decl == "italic" or font_style_decl == "oblique":
+            st.font_style_italic = true
+    if css_prop_mask_has(mask, CSS_PROP_CURSOR):
+        css_probe_note()
+        val cursor_decl = decl_tbl_get(decl_tbl, "cursor")
+        if cursor_decl.len() > 0:
+            val cursor_norm = cursor_decl.trim().lower()
+            if cursor_norm.len() > 0:
+                st.cursor = cursor_norm
+    if css_prop_mask_has(mask, CSS_PROP_OUTLINE):
+        css_probe_note()
+        val outline = decl_tbl_get(decl_tbl, "outline")
+        if outline.len() > 0:
+            st.outline_w = outline_shorthand_paint_width_px(outline)
+            val oc = parse_color_any(outline)
+            if oc != 0u32 or _decl_transparent_color(outline):
+                st.outline_color = oc
+            else:
+                st.outline_color = st.fg
+    if css_prop_mask_has(mask, CSS_PROP_OVERFLOW):
+        css_probe_note()
+        val overflow_decl = decl_tbl_get(decl_tbl, "overflow")
+        if overflow_decl.len() > 0:
+            st.overflow_hidden = overflow_decl == "hidden"
+            st.overflow_auto_y = (
+                overflow_decl == "auto" or overflow_decl == "scroll"
+            )
+            st.overflow_scroll_y = overflow_decl == "scroll"
+    var box_shadow_decl = ""
+    if css_prop_mask_has(mask, CSS_PROP_BOX_SHADOW):
+        css_probe_note()
+        box_shadow_decl = decl_tbl_get(decl_tbl, "box-shadow")
+    if box_shadow_decl.len() > 0:
+        val box_shadow_norm = box_shadow_decl.trim().lower()
+        if box_shadow_norm == "none":
+            st.box_shadow_x_px = 0
+            st.box_shadow_y_px = 0
+            st.box_shadow_color = 0u32
+            st.box_shadow_blur_px = 0
+            st.box_shadow_alpha = 255
+            st.box_shadow_raw = ""
+        else:
+            st.box_shadow_raw = box_shadow_norm
+            val agg = parse_box_shadow_agg(box_shadow_norm)
+            if agg.found:
+                st.box_shadow_x_px = agg.x
+                st.box_shadow_y_px = agg.y
+                st.box_shadow_blur_px = agg.blur
+                st.box_shadow_alpha = agg.alpha
+                st.box_shadow_color = agg.color
+    if css_prop_mask_has(mask, CSS_PROP_PADDING):
+        css_probe_note()
+        val (resolved_pad_t, resolved_pad_r, resolved_pad_b, resolved_pad_l) = _resolve_authored_padding(
+            decl_tbl, padding_slot(st.pad_t, st.pad_t_pct), padding_slot(st.pad_r, st.pad_r_pct),
+            padding_slot(st.pad_b, st.pad_b_pct), padding_slot(st.pad_l, st.pad_l_pct), st.font_size
+        )
+        st.pad_t = padding_slot_px(resolved_pad_t)
+        st.pad_r = padding_slot_px(resolved_pad_r)
+        st.pad_b = padding_slot_px(resolved_pad_b)
+        st.pad_l = padding_slot_px(resolved_pad_l)
+        st.pad_l_milli = _resolve_authored_padding_side_milli(decl_tbl, 3, st.pad_l_milli, st.font_size)
+        st.pad_t_milli = _resolve_authored_padding_side_milli(decl_tbl, 0, st.pad_t_milli, st.font_size)
+        st.pad_r_milli = _resolve_authored_padding_side_milli(decl_tbl, 1, st.pad_r_milli, st.font_size)
+        st.pad_b_milli = _resolve_authored_padding_side_milli(decl_tbl, 2, st.pad_b_milli, st.font_size)
+        st.pad_t_pct = padding_slot_pct_milli(resolved_pad_t)
+        st.pad_r_pct = padding_slot_pct_milli(resolved_pad_r)
+        st.pad_b_pct = padding_slot_pct_milli(resolved_pad_b)
+        st.pad_l_pct = padding_slot_pct_milli(resolved_pad_l)
+    var display_decl = ""
+    if css_prop_mask_has(mask, CSS_PROP_DISPLAY):
+        css_probe_note()
+        display_decl = decl_tbl_get_last_valid_display(decl_tbl)
+    if apply_display and display_decl.len() > 0:
+        if display_decl == "none":
+            st.display = "none"
+        elif display_decl == "inline":
+            st.display = "inline"
+        elif display_decl == "inline-block":
+            st.display = "inline-block"
+        elif display_decl == "list-item":
+            st.display = "list-item"
+        elif display_decl == "flex":
+            st.display = "flex"
+        elif display_decl == "grid":
+            st.display = "grid"
+        elif display_decl == "flow-root":
+            st.display = "flow-root"
+        elif display_decl == "contents":
+            st.display = "contents"
+        elif display_decl == "block":
+            st.display = "block"
+    # list-style / list-style-type (bug browser_engine_no_list_marker_boxes_
+    # 2026-08-19). Scope: only the `none` vs visible distinction is modelled.
+    val list_style_type_decl = decl_tbl_get(decl_tbl, "list-style-type").trim().lower()
+    val list_style_decl = decl_tbl_get(decl_tbl, "list-style").trim().lower()
+    if list_style_type_decl.len() > 0:
+        st.list_style_none = list_style_type_decl == "none"
+    elif list_style_decl.len() > 0:
+        st.list_style_none = list_style_decl.contains("none")
+    # Unconditional in the full-probe path too: it checks the FINAL
+    # display_v, which can already be "contents" from inheritance even
+    # when this call's decls never mention "display" at all.
+    if apply_display and st.display == "contents":
+        st.bg = 0u32
+        st.width_px = 0
+        st.height_px = 0
+        st.height_milli = 0
+        st.pad_l = 0
+        st.pad_l_milli = 0
+        st.pad_t_milli = 0
+        st.pad_r_milli = 0
+        st.pad_b_milli = 0
+        st.pad_t = 0
+        st.pad_r = 0
+        st.pad_b = 0
+        st.pad_l_pct = 0
+        st.pad_t_pct = 0
+        st.pad_r_pct = 0
+        st.pad_b_pct = 0
+        st.border_w = 0
+        st.border_l = 0
+        st.border_t = 0
+        st.border_r = 0
+        st.border_b = 0
+        st.border_color = 0u32
+        st.border_color_l = 0u32
+        st.border_color_t = 0u32
+        st.border_color_r = 0u32
+        st.border_color_b = 0u32
+        st.outline_w = 0
+        st.outline_color = 0u32
+        st.margin_l = 0
+        st.margin_t = 0
+        st.margin_r = 0
+        st.margin_b = 0
+        st.margin_t_milli = 0
+        st.margin_b_milli = 0
+        st.margin_l_auto = false
+        st.margin_l_pct = false
+        st.margin_l_milli = 0
+        st.margin_r_auto = false
+        st.margin_r_pct = false
+        st.margin_r_milli = 0
+        st.margin_t_auto = false
+        st.margin_b_auto = false
+    st
+
+fn normalized_grid_positive_int(raw: text) -> i32:
+    val value = raw.trim()
+    if value == "":
+        return 0
+    var index = 0
+    val value_blen = value.byte_len()
+    while index < value_blen:
+        val ch = value.substring(index, index + 1)
+        if ch < "0" or ch > "9":
+            return 0
+        index = index + 1
+    parse_int(value)
+
+# Index of the ")" that closes the "(" at `open_at`, or -1 if unbalanced.
+fn grid_matching_paren(raw: text, open_at: i32) -> i32:
+    var depth = 0
+    var i = open_at
+    val n = raw.byte_len() as i32
+    while i < n:  # cpu-lane-loop-ok: one pass over ONE track-list declaration during style resolution, never on a paint path
+        val ch = raw.substring(i, i + 1)
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")":
+            depth = depth - 1
+            if depth == 0:
+                return i
+        i = i + 1
+    -1
+
+# Index of the FIRST (last_wins=false) or LAST (last_wins=true) comma at paren
+# depth 0 within [start, endv), or -1 when there is none.
+fn grid_top_level_comma(raw: text, start: i32, endv: i32, last_wins: bool) -> i32:
+    var depth = 0
+    var i = start
+    var found = -1
+    while i < endv:  # cpu-lane-loop-ok: one pass over ONE track-list declaration during style resolution, never on a paint path
+        val ch = raw.substring(i, i + 1)
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")":
+            depth = depth - 1
+        elif ch == "," and depth == 0:
+            if found < 0 or last_wins:
+                found = i
+        i = i + 1
+    found
+
+# `repeat()` and `minmax()` are FUNCTION-valued track sizes, and
+# `normalized_grid_track_list` below splits the declaration on spaces — so
+# `repeat(3, minmax(0, 1fr))` arrives as the three fragments `repeat(3,`,
+# `minmax(0,` and `1fr))`. None ends in `fr` or `px`, so the whole list is
+# rejected and `st.grid_template_columns` is never set. An empty track list
+# makes layout skip the grid branch entirely (`st.display == "grid" and
+# grid_columns.len() > 0`, `..._layout.spl:1803`), so the container silently
+# lays out as a BLOCK: every item takes the full content width and stacks
+# vertically. Measured on the catalog's `.grid`
+# (`grid-template-columns: repeat(3, minmax(0, 1fr))`, 900 px viewport):
+# Chrome gives three 292 px columns on one 48 px row, Simple gave three 900 px
+# rows totalling 168 px, and the +120 px shifted every element below it.
+#
+# `minmax(min, max)` reduces to its MAX — the growth limit, which is what an
+# unconstrained track resolves to once free space is distributed — except that
+# an `fr` max keeps a `0` or whole-px min as a `0+` / `L+` floor mark (below);
+# other `min` values would need min-content sizing, which is not modelled.
+# `repeat(n, X)` expands to n space-separated copies of X. Nothing else is
+# rewritten: `auto-fill`/`auto-fit` counts, `fit-content()` and named lines
+# still fall through to the existing reject-and-block-layout path.
+fn grid_expand_track_functions(raw: text) -> text:
+    var out = raw
+    var guard = 0
+    while guard < 16:  # cpu-lane-loop-ok: bounded rewrite of ONE declaration during style resolution, never on a paint path
+        val rep = find_from(out, "repeat(", 0)
+        if rep < 0:
+            break
+        val open_at = rep + 6
+        val close_at = grid_matching_paren(out, open_at)
+        if close_at < 0:
+            return out
+        val comma = grid_top_level_comma(out, open_at + 1, close_at, false)
+        if comma < 0:
+            return out
+        val count = parse_int(out.substring(open_at + 1, comma).trim())
+        if count <= 0 or count > 64:
+            return out
+        val body = out.substring(comma + 1, close_at).trim()
+        if body == "":
+            return out
+        var expanded = body
+        var k = 1
+        while k < count:  # cpu-lane-loop-ok: bounded by the repeat() count, capped at 64 above
+            expanded = expanded + " " + body
+            k = k + 1
+        out = out.substring(0, rep) + expanded + out.substring(close_at + 1, out.byte_len() as i32)
+        guard = guard + 1
+    guard = 0
+    while guard < 64:  # cpu-lane-loop-ok: bounded rewrite of ONE declaration during style resolution, never on a paint path
+        val mm = find_from(out, "minmax(", 0)
+        if mm < 0:
+            break
+        val mm_open = mm + 6
+        val mm_close = grid_matching_paren(out, mm_open)
+        if mm_close < 0:
+            return out
+        val mm_comma = grid_top_level_comma(out, mm_open + 1, mm_close, true)
+        if mm_comma < 0:
+            return out
+        val growth_limit = out.substring(mm_comma + 1, mm_close).trim()
+        # ponytail: `minmax(<length>, auto)` would reduce to a bare `auto` and
+        # lose its floor, so it stays unreduced and the list is rejected (block
+        # path). Upgrade: carry the floor as `<N>auto` like
+        # `normalized_grid_auto_track` and read it in the column sizing.
+        if growth_limit == "" or growth_limit.lower() == "auto":
+            return out
+        # `minmax(0, Nfr)` keeps its 0 floor as `0+Nfr` (a bare `Nfr` is
+        # floored at its items' min-content); `normalized_grid_track_list`
+        # keeps the mark only beside `auto`, the one sizing that reads it.
+        # `minmax(<L>px, Nfr)` keeps its whole-px floor as `L+Nfr` (CSS Grid
+        # 12.7.1: the track is inflexible at L when its fr share is smaller).
+        val min_size = out.substring(mm_open + 1, mm_comma).trim().lower()
+        val fr_limit = growth_limit.lower().ends_with("fr")
+        val zero_floor = (min_size == "0" or min_size == "0px") and fr_limit
+        val px_floor = if fr_limit and min_size.ends_with("px") and min_size.byte_len() > 2: normalized_grid_positive_int(min_size.substring(0, min_size.byte_len() - 2)) else: 0
+        val reduced = if zero_floor: "0+" + growth_limit elif px_floor > 0: px_floor.to_string() + "+" + growth_limit else: growth_limit
+        out = out.substring(0, mm) + reduced + out.substring(mm_close + 1, out.byte_len() as i32)
+        guard = guard + 1
+    out
+
+# A decimal px number (`99.25`) -> `99.250px`, its thousandths kept; "" when
+# it is malformed, whole (the caller reads those) or below 1 px.
+fn grid_fractional_px_track(digits: text) -> text:
+    val milli = _padding_decimal_milli(digits)
+    if milli < 1000 or milli % 1000 == 0 or milli > 1000000000:
+        return ""
+    val frac = milli % 1000
+    val pad = if frac < 10: "00" elif frac < 100: "0" else: ""
+    "{milli / 1000}.{pad}{frac}px"
+
+fn normalized_grid_track_list(raw_declaration: text) -> text:
+    val raw = grid_expand_track_functions(raw_declaration)
+    val parts = raw.trim().split(" ")
+    var normalized = ""
+    var has_auto = false
+    for part in parts:
+        val token = part.trim().lower()
+        if token == "":
+            continue
+        # `fr` tracks (CSS Grid SS11.5, simplified — no `minmax()`, no
+        # min-content clamping) are kept alongside `px` tracks instead of
+        # rejecting the whole list. Resolution to pixels happens at layout
+        # time in grid_track_sizes (simple_web_html_layout_renderer_layout.spl),
+        # once the container's available width is known.
+        if token.ends_with("fr") and token.byte_len() > 2:
+            val plus = find_from(token, "+", 0)
+            val zero_floor = token.starts_with("0+")
+            val px_floor = if plus > 0 and not zero_floor: normalized_grid_positive_int(token.substring(0, plus)) else: 0
+            if plus >= 0 and not zero_floor and px_floor <= 0:
+                return ""
+            val fr_micro = grid_fr_number_micro(
+                token.substring(if plus >= 0: plus + 1 else: 0, token.byte_len() - 2)
+            )
+            if fr_micro <= 0:
+                return ""
+            if normalized != "":
+                normalized = normalized + " "
+            val floor_mark = if zero_floor: "0+" elif px_floor > 0: px_floor.to_string() + "+" else: ""
+            normalized = normalized + floor_mark + grid_fr_format_micro(fr_micro)
+            continue
+        # `auto` is kept for the column layout to size from its items
+        # (`grid_explicit_auto_column_sizes`); `grid_track_sizes` still reads a
+        # list holding it as no tracks, as it read the old empty list.
+        if token == "auto":
+            has_auto = true
+            if normalized != "":
+                normalized = normalized + " "
+            normalized = normalized + "auto"
+            continue
+        if not token.ends_with("px") or token.byte_len() <= 2:
+            return ""
+        val size = normalized_grid_positive_int(
+            token.substring(0, token.byte_len() - 2)
+        )
+        # A fractional px track (`99.25px`) keeps its fraction as
+        # `<whole>.<3 digits>px`; whole-px readers (`parse_int`) see its floor
+        # and `grid_px_track_exact_milli` its LayoutUnit (Chrome 159). A track
+        # below 1 px stays rejected.
+        val track = if size > 0: size.to_string() + "px" else: grid_fractional_px_track(token.substring(0, token.byte_len() - 2))
+        if track == "":
+            return ""
+        if normalized != "":
+            normalized = normalized + " "
+        normalized = normalized + track
+    # A `0+` mark is dropped from a token start (never from inside `10+1fr`).
+    if has_auto: normalized else: (" " + normalized).replace(" 0+", " ").trim()
+
+# A track list with every `<L>+` floor mark dropped (`120+1fr` -> `1fr`).
+# Rows are sized with no available height, so a floored `fr` row keeps the
+# 0 px it had. ponytail: a `minmax(<L>px, Nfr)` row floor is not measured
+# against Chrome; read it in row sizing once it is.
+fn grid_track_list_without_floors(list: text) -> text:
+    var out = ""
+    for part in list.split(" "):
+        if part == "":
+            continue
+        val plus = find_from(part, "+", 0)
+        if out != "":
+            out = out + " "
+        out = out + (if plus >= 0: part.substring(plus + 1, part.byte_len()) else: part)
+    out
+
+# One `grid-auto-rows` / `grid-auto-columns` track -> `<N>px` (fixed), `auto`
+# (content sized),
+# `<N>auto` (content sized, N px floor: `minmax(<length>, auto)`) or `<N>fr`.
+# "" rejects the track. A percentage is `auto` for a row (auto-height grid)
+# and `<N>%` of the grid width for a column (`percent_definite`, whole N).
+fn normalized_grid_auto_track(token: text, font_px: i32, percent_definite: bool) -> text:
+    if percent_definite and token.ends_with("%"):
+        val percent = normalized_grid_positive_int(token.substring(0, token.byte_len() - 1))
+        if percent > 0:
+            return "{percent}%"
+    if token == "auto" or token == "min-content" or token == "max-content" or token.ends_with("%"):
+        return "auto"
+    if token.starts_with("minmax(") and token.ends_with(")"):
+        val comma = grid_top_level_comma(token, 7, token.byte_len() as i32 - 1, false)
+        if comma < 0:
+            return ""
+        val floor_px = _padding_length_px(token.substring(7, comma), font_px)
+        val limit = normalized_grid_auto_track(token.substring(comma + 1, token.byte_len() as i32 - 1).trim(), font_px, false)
+        if floor_px < 0 or limit == "" or limit.ends_with("px") or limit.ends_with("%"):
+            return ""
+        if limit.ends_with("fr"):
+            return limit
+        return "{floor_px}auto"
+    if token.ends_with("fr") and token.byte_len() > 2:
+        val fr_micro = grid_fr_number_micro(token.substring(0, token.byte_len() - 2))
+        return if fr_micro > 0: grid_fr_format_micro(fr_micro) else: ""
+    val size = _padding_length_px(token, font_px)
+    if size >= 0: "{size}px" else: ""
+
+# `grid-auto-rows` / `grid-auto-columns` -> space-joined tracks, cycled over
+# the implicit rows / columns (CSS
+# Grid 7.6). "" drops the declaration (every implicit row stays content sized).
+fn normalized_grid_auto_tracks(raw: text, font_px: i32, percent_definite: bool) -> text:
+    val value = raw.trim().lower()
+    val n = value.byte_len() as i32
+    var normalized = ""
+    var start = 0
+    var depth = 0
+    var i = 0
+    while i <= n:  # cpu-lane-loop-ok: one pass over ONE declaration during style resolution, never on a paint path
+        val ch = if i < n: value.substring(i, i + 1) else: " "
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")":
+            depth = depth - 1
+        elif ch == " " and depth == 0:
+            if i > start:
+                val track = normalized_grid_auto_track(value.substring(start, i), font_px, percent_definite)
+                if track == "":
+                    return ""
+                if normalized != "":
+                    normalized = normalized + " "
+                normalized = normalized + track
+            start = i + 1
+        i = i + 1
+    normalized
+
+fn normalized_grid_placement(raw: text) -> text:
+    val value = raw.trim().lower()
+    val slash = find_from(value, "/", 0)
+    val start_raw = if slash >= 0:
+        value.substring(0, slash).trim()
+    else:
+        value
+    # `span N` with an auto start is auto-placed N tracks wide; before an
+    # explicit end line it is the definite range ending there (CSS Grid 8.3).
+    if start_raw.starts_with("span "):
+        val lead_span = normalized_grid_positive_int(
+            start_raw.substring(5, start_raw.byte_len()).trim()
+        )
+        if lead_span <= 0:
+            return ""
+        if slash < 0:
+            return "span {lead_span}"
+        val span_end = normalized_grid_positive_int(
+            value.substring(slash + 1, value.byte_len()).trim()
+        )
+        if span_end > lead_span:
+            return "{span_end - lead_span} / {span_end}"
+        return ""
+    val start = normalized_grid_positive_int(start_raw)
+    if start <= 0:
+        return ""
+    if slash < 0:
+        return start.to_string()
+    val tail = value.substring(slash + 1, value.byte_len()).trim()
+    if tail.starts_with("span "):
+        val span = normalized_grid_positive_int(
+            tail.substring(5, tail.byte_len()).trim()
+        )
+        if span > 0:
+            return "{start} / span {span}"
+        return ""
+    val end_line = normalized_grid_positive_int(tail)
+    if end_line > start:
+        return "{start} / {end_line}"
+    ""
+
+fn normalized_grid_area(raw: text) -> text:
+    val value = raw.trim()
+    if value == "" or value.lower() == "auto":
+        return ""
+    if find_from(value, "/", 0) >= 0:
+        # The numeric/multi-value `grid-area` shorthand (row-start /
+        # column-start / row-end / column-end) is out of scope for this
+        # simplification -- only the named-area reference form (`grid-area:
+        # <name>`) is supported. See doc/08_tracking/bug/
+        # browser_engine_grid_template_areas_missing_2026-08.md.
+        return ""
+    # Named-area idents are CASE-SENSITIVE per CSS (unlike the `auto`
+    # keyword check above): preserve case so this matches the row/column
+    # cell names produced by normalized_grid_template_areas verbatim,
+    # instead of silently falling to auto-placement on any non-lowercase
+    # `grid-area` value. See doc/08_tracking/bug/
+    # browser_engine_grid_template_areas_missing_2026-08.md.
+    value
+
+fn normalized_grid_auto_flow(raw: text) -> bool:
+    # Only the `column` flow mode is recognized (no `dense` modifier
+    # support) -- see doc/08_tracking/bug/
+    # browser_engine_grid_template_areas_missing_2026-08.md for scope notes.
+    val value = raw.trim().lower()
+    for token in value.split(" "):
+        if token.trim() == "column":
+            return true
+    false
+
+fn normalized_grid_template_areas(raw: text) -> text:
+    # Parses the quoted-strings `grid-template-areas` value into rows
+    # joined by "|", cells within a row joined by a single space, e.g.
+    # `"left right"` -> "left right", or `"a a" "b c"` -> "a a|b c". Only
+    # rectangular templates are supported: rows whose cell count disagrees
+    # with the first row are rejected outright (whole declaration ignored,
+    # per this renderer's lenient-CSS convention). Per-area rectangle
+    # validation (a single area name must occupy a solid rectangle of
+    # cells, not merely a consistent column count) happens later, at
+    # placement time, in grid_template_area_rects
+    # (simple_web_html_layout_renderer_layout.spl) -- see
+    # doc/08_tracking/bug/browser_engine_grid_template_areas_missing_2026-08.md.
+    val value = raw.trim()
+    if value == "":
+        return ""
+    var result = ""
+    var col_count = -1
+    var pos = 0
+    val n = value.byte_len()
+    while pos < n:
+        val ch = value.substring(pos, pos + 1)
+        if ch == "\"" or ch == "'":
+            val close = find_from(value, ch, pos + 1)
+            if close < 0:
+                return ""
+            val row_raw = value.substring(pos + 1, close).trim()
+            if row_raw == "":
+                return ""
+            var row_normalized = ""
+            var cols_in_row = 0
+            for tok in row_raw.split(" "):
+                val cell = tok.trim()
+                if cell == "":
+                    continue
+                if row_normalized != "":
+                    row_normalized = row_normalized + " "
+                row_normalized = row_normalized + cell
+                cols_in_row = cols_in_row + 1
+            if col_count < 0:
+                col_count = cols_in_row
+            elif cols_in_row != col_count:
+                return ""
+            if result != "":
+                result = result + "|"
+            result = result + row_normalized
+            pos = close + 1
+        else:
+            pos = pos + 1
+    result
+
+struct _GridAreaAxisResult:
+    valid: bool
+    placement: text
+
+struct _GridAreaShorthand:
+    valid: bool
+    row: text
+    col: text
+
+fn _grid_area_axis_placement(start_raw: text, end_raw: text, has_end: bool) -> _GridAreaAxisResult:
+    val s = start_raw.trim()
+    val s_lower = s.lower()
+    if s == "":
+        return _GridAreaAxisResult(valid: false, placement: "")
+    if not has_end:
+        if s_lower == "auto":
+            return _GridAreaAxisResult(valid: true, placement: "")
+        val single = normalized_grid_placement(s)
+        return _GridAreaAxisResult(valid: single != "", placement: single)
+    val e = end_raw.trim()
+    val e_lower = e.lower()
+    if e == "":
+        return _GridAreaAxisResult(valid: false, placement: "")
+    if s_lower == "auto":
+        if e_lower == "auto":
+            return _GridAreaAxisResult(valid: true, placement: "")
+        if e_lower.starts_with("span "):
+            val span_only = normalized_grid_placement(e)
+            return _GridAreaAxisResult(valid: span_only != "", placement: span_only)
+        val end_only = normalized_grid_placement("span 1 / " + e)
+        return _GridAreaAxisResult(valid: end_only != "", placement: end_only)
+    if e_lower == "auto":
+        val start_only = normalized_grid_placement(s)
+        return _GridAreaAxisResult(valid: start_only != "", placement: start_only)
+    val pair = normalized_grid_placement(s + " / " + e)
+    _GridAreaAxisResult(valid: pair != "", placement: pair)
+
+fn _parse_grid_area_shorthand(raw: text) -> _GridAreaShorthand:
+    val trimmed = raw.trim()
+    if trimmed == "" or find_from(trimmed, "/", 0) < 0:
+        return _GridAreaShorthand(valid: false, row: "", col: "")
+    val parts = trimmed.split("/")
+    if parts.len() < 2 or parts.len() > 4:
+        return _GridAreaShorthand(valid: false, row: "", col: "")
+    val row_res = _grid_area_axis_placement(
+        parts[0],
+        if parts.len() >= 3: parts[2] else: "",
+        parts.len() >= 3
+    )
+    val col_res = _grid_area_axis_placement(
+        parts[1],
+        if parts.len() == 4: parts[3] else: "",
+        parts.len() == 4
+    )
+    if not row_res.valid or not col_res.valid:
+        return _GridAreaShorthand(valid: false, row: "", col: "")
+    _GridAreaShorthand(valid: true, row: row_res.placement, col: col_res.placement)
+
+fn apply_grid_decls(mut st: Style, table: [text]):
+    val columns = normalized_grid_track_list(
+        decl_tbl_get(table, "grid-template-columns")
+    )
+    if columns != "":
+        st.grid_template_columns = columns
+    val rows = grid_track_list_without_floors(normalized_grid_track_list(
+        decl_tbl_get(table, "grid-template-rows")
+    ))
+    # Rows have no `auto` sizing: a row list holding it stays unset, as before
+    # `auto` was kept for columns (the GPU adapter reads `auto` as unsupported).
+    if rows != "" and not (" " + rows + " ").contains(" auto "):
+        st.grid_template_rows = rows
+    val column = normalized_grid_placement(
+        decl_tbl_get(table, "grid-column")
+    )
+    if column != "":
+        st.grid_column = column
+    val row = normalized_grid_placement(decl_tbl_get(table, "grid-row"))
+    if row != "":
+        st.grid_row = row
+    val areas = normalized_grid_template_areas(
+        decl_tbl_get(table, "grid-template-areas")
+    )
+    if areas != "":
+        st.grid_template_areas = areas
+    val auto_rows = normalized_grid_auto_tracks(
+        decl_tbl_get(table, "grid-auto-rows"), st.font_size, false
+    )
+    if auto_rows != "":
+        st.grid_auto_rows = auto_rows
+    val auto_columns = normalized_grid_auto_tracks(
+        decl_tbl_get(table, "grid-auto-columns"), st.font_size, true
+    )
+    if auto_columns != "":
+        st.grid_auto_columns = auto_columns
+    if normalized_grid_auto_flow(decl_tbl_get(table, "grid-auto-flow")):
+        st.grid_auto_flow_column = true
+    val raw_area = decl_tbl_get(table, "grid-area")
+    val area_idx = decl_tbl_last_index(table, "grid-area")
+    val shorthand = _parse_grid_area_shorthand(raw_area)
+    if shorthand.valid:
+        st.grid_area = ""
+        if decl_tbl_last_index(table, "grid-row") < area_idx:
+            st.grid_row = shorthand.row
+        if decl_tbl_last_index(table, "grid-column") < area_idx:
+            st.grid_column = shorthand.col
+    else:
+        val line_only = normalized_grid_placement(raw_area)
+        if line_only != "":
+            st.grid_area = ""
+            if decl_tbl_last_index(table, "grid-row") < area_idx:
+                st.grid_row = line_only
+            if decl_tbl_last_index(table, "grid-column") < area_idx:
+                st.grid_column = ""
+        else:
+            val area = normalized_grid_area(raw_area)
+            if area != "":
+                st.grid_area = area
+
+fn _decl_tbl_raw_or(table: [text], prop: text, fallback: text) -> text:
+    if decl_tbl_last_index(table, prop) < 0:
+        return fallback
+    decl_tbl_get(table, prop).trim().lower()
+
+# `inherit` is not resolved against the parent's inset here, so it keeps the
+# pre-existing parent-relative placement rather than snapping to the origin.
+fn _inset_token_is_auto(token: text) -> bool:
+    token == "" or token == "auto" or token == "initial" or
+        token == "unset" or token == "revert" or token == "inherit"
+
+fn _authored_inset_auto(
+    previous_auto: bool, table: [text], longhand: text, inset_index: i32,
+    axis_shorthand: text, axis_index: i32, start_longhand: text
+) -> bool:
+    var is_auto = previous_auto
+    val longhand_pos = decl_tbl_last_index(table, longhand)
+    # apply_decls ignores an empty longhand value, so the flag must too.
+    val longhand_value = decl_tbl_get(table, longhand)
+    if longhand_pos >= 0 and longhand_value.len() > 0:
+        is_auto = _inset_token_is_auto(longhand_value.trim().lower())
+    val inset_pos = decl_tbl_last_index(table, "inset")
+    if inset_pos >= 0 and inset_pos > longhand_pos:
+        is_auto = _inset_token_is_auto(
+            nth_box_token(decl_tbl_get(table, "inset"), inset_index))
+    val axis_pos = decl_tbl_last_index(table, axis_shorthand)
+    if axis_pos >= 0 and axis_pos > longhand_pos:
+        is_auto = _inset_token_is_auto(
+            nth_box_token(decl_tbl_get(table, axis_shorthand), axis_index))
+    val start_pos = decl_tbl_last_index(table, start_longhand)
+    val start_value = decl_tbl_get(table, start_longhand)
+    if start_pos >= 0 and start_pos > longhand_pos and start_value.len() > 0:
+        is_auto = _inset_token_is_auto(start_value.trim().lower())
+    is_auto
+
+fn apply_authored_style_metadata(
+    mut st: Style, previous: Style, table: [text],
+    logical_writing_mode: text
+) -> Style:
+    # The integer used-size channel deliberately maps both `auto` and `0px`
+    # to zero. Retain declaration identity beside it so alignment can tell
+    # automatic sizing from an authored zero without reparsing in layout.
+    st.height_auto = previous.height_auto
+    st.align_items_authored = previous.align_items_authored
+    st.scrollbar_width_none = previous.scrollbar_width_none
+    st.display_inline_flex_authored = previous.display_inline_flex_authored
+    st.pointer_events_none = previous.pointer_events_none
+    st.text_decoration_skip_ink_none = previous.text_decoration_skip_ink_none
+    st.min_width_milli = previous.min_width_milli
+    st.max_width_milli = previous.max_width_milli
+    st.inherit_font_size_nano = previous.inherit_font_size_nano
+    st = _apply_authored_font_size_nano(st, previous, table)
+    # A UA form control's `normal` line height is stood in for by the 1.2
+    # ratio sized for its 13.333px font (FORM_CONTROL_UA_LINE_HEIGHT_RATIO). Once
+    # the author changes the font size it is the face's own `normal` (Chrome
+    # 159: a 200px `<button>` label line is 230 px, not 240).
+    if previous.line_height_px == FORM_CONTROL_UA_LINE_HEIGHT_RATIO and previous.font_size == FORM_CONTROL_UA_FONT_SIZE_PX and previous.font_size_milli == FORM_CONTROL_UA_FONT_SIZE_MILLI and st.line_height_px == FORM_CONTROL_UA_LINE_HEIGHT_RATIO and decl_tbl_last_index(table, "line-height") < 0 and decl_tbl_last_index(table, "font") < 0 and (st.font_size != FORM_CONTROL_UA_FONT_SIZE_PX or st.font_size_milli != FORM_CONTROL_UA_FONT_SIZE_MILLI):
+        st.line_height_px = line_height_after_normal_keyword(st.line_height_px, _decl_has_measured_host_fonts())
+    val pointer_events = decl_tbl_get(table, "pointer-events").trim().lower()
+    if pointer_events.len() > 0 and pointer_events != "inherit":
+        st.pointer_events_none = pointer_events == "none"
+    val skip_ink = decl_tbl_get(table, "text-decoration-skip-ink").trim().lower()
+    if skip_ink == "none" or skip_ink == "auto" or skip_ink == "all" or skip_ink == "initial":
+        st.text_decoration_skip_ink_none = skip_ink == "none"
+    # Mirrors the left/top precedence in apply_decls: the longhand, then each
+    # shorthand that appears after it.
+    st.left_auto = _authored_inset_auto(
+        previous.left_auto, table, "left", 3, "inset-inline", 0, "inset-inline-start")
+    st.top_auto = _authored_inset_auto(
+        previous.top_auto, table, "top", 0, "inset-block", 0, "inset-block-start")
+    st.right_auto = _authored_inset_auto(
+        previous.right_auto, table, "right", 1, "inset-inline", 1, "inset-inline-end")
+    st.bottom_auto = _authored_inset_auto(
+        previous.bottom_auto, table, "bottom", 2, "inset-block", 1, "inset-block-end")
+    st.white_space_newline = previous.white_space_newline
+    st.white_space_spaces_kept = previous.white_space_spaces_kept
+    val white_space = decl_tbl_get(table, "white-space").trim().lower()
+    if white_space.len() > 0:
+        st.white_space_newline = white_space == "pre" or white_space == "pre-wrap" or white_space == "pre-line" or white_space == "break-spaces"
+        st.white_space_spaces_kept = white_space == "pre" or white_space == "pre-wrap" or white_space == "break-spaces"
+    # Same normal form as web_fractional_capture_authored_decls, which the
+    # fractional resolver compares these against.
+    st.transform_raw = _decl_tbl_raw_or(table, "transform", previous.transform_raw)
+    st.translate_raw = _decl_tbl_raw_or(table, "translate", previous.translate_raw)
+    st.scale_raw = _decl_tbl_raw_or(table, "scale", previous.scale_raw)
+    st.rotate_raw = _decl_tbl_raw_or(table, "rotate", previous.rotate_raw)
+    # Match ordinary logical sizing exactly: the cascade owner supplies the
+    # already-final cross-phase writing mode. Only standalone apply_decls calls
+    # resolve this phase locally from the incoming computed value.
+    val sizing_writing_mode = if logical_writing_mode.len() > 0:
+        logical_writing_mode
+    else:
+        _decl_tbl_resolve_writing_mode(previous.writing_mode, table)
+    val logical_inline_is_height = sizing_writing_mode != "horizontal-tb"
+    var winning_property = "height"
+    var winning_position = decl_tbl_last_index(table, winning_property)
+    val logical_property = if logical_inline_is_height:
+        "inline-size"
+    else:
+        "block-size"
+    val logical_position = decl_tbl_last_index(table, logical_property)
+    if logical_position > winning_position:
+        winning_property = logical_property
+        winning_position = logical_position
+    if winning_position >= 0:
+        val winning_value = decl_tbl_get(
+            table, winning_property
+        ).trim().lower()
+        st.height_auto = (
+            winning_value == "auto" or winning_value == "initial" or
+            winning_value == "unset" or winning_value == "revert"
+        )
+    if (
+        decl_tbl_last_index(table, "align-items") >= 0 or
+        decl_tbl_last_index(table, "place-items") >= 0
+    ):
+        st.align_items_authored = true
+    val min_width_pos = decl_tbl_last_index(table, "min-width")
+    val min_inline_pos = decl_tbl_last_index(table, "min-inline-size")
+    val min_block_pos = decl_tbl_last_index(table, "min-block-size")
+    var min_width_tok = ""
+    if min_width_pos >= 0:
+        min_width_tok = decl_tbl_get(table, "min-width")
+    if logical_inline_is_height and min_block_pos > min_width_pos:
+        min_width_tok = decl_tbl_get(table, "min-block-size")
+    elif (not logical_inline_is_height) and min_inline_pos > min_width_pos:
+        min_width_tok = decl_tbl_get(table, "min-inline-size")
+    if min_width_tok.len() > 0:
+        val mw_trim = min_width_tok.trim().lower()
+        if mw_trim == "auto" or mw_trim == "none" or mw_trim.starts_with("-"):
+            st.min_width_milli = 0
+        elif mw_trim.contains("%") or mw_trim.ends_with("vw"):
+            st.min_width_milli = -1
+        else:
+            val mw_px = _decl_width_length_px(mw_trim, st.font_size)
+            val mw_frac = _decl_width_frac_milli(mw_trim, st.font_size, mw_px)
+            if mw_px >= 0 and mw_frac >= 0:
+                st.min_width_px = mw_px
+                st.min_width_milli = mw_frac
+            else:
+                st.min_width_milli = 0
+    elif decl_tbl_last_index(table, "width") >= 0:
+        val mw_width_raw = decl_tbl_get(table, "width")
+        val mw_width_implied = css_math_implied_min_px(mw_width_raw)
+        if mw_width_implied > 0 and st.min_width_px == mw_width_implied:
+            st.min_width_milli = 0
+    if decl_tbl_last_index(table, "max-width") >= 0:
+        val xw_trim = decl_tbl_get(table, "max-width").trim().lower()
+        val xw_px = _decl_width_length_px(xw_trim, st.font_size)
+        val xw_frac = if xw_trim.contains("%") or xw_trim.ends_with("vw") or xw_trim.starts_with("-"): -1 else: _decl_width_frac_milli(xw_trim, st.font_size, xw_px)
+        st.max_width_milli = if xw_frac > 0 and xw_px == st.max_width_px: xw_frac else: 0
+    st
+
+fn _apply_decls_on_writing_mode(
+    st: Style, decls: text, em_base: i32, logical_writing_mode: text,
+    apply_display: bool
+) -> Style:
+    # Preserve the declaration trust boundary before the Grid side path.
+    if decls.len() == 0 or _decl_over_quota(decls):
+        return st
+    # One table owns ordinary values, Grid values, and authored metadata.
+    val table = decl_table_build(decls)
+    # Capture winning authored lengths before either integer declaration path
+    # can truncate them. Later declarations replace the same property slot.
+    val geometry_tokens = web_box_geometry_capture_tokens(
+        st.box_geometry_raw_tokens, table)
+    val geometry_unresolved = web_box_geometry_tokens_reason(
+        geometry_tokens) != ""
+    val fractional_decls = web_fractional_capture_authored_decls(
+        st.fractional_authored_decls, table)
+    val has_grid_declaration = (
+        decl_tbl_last_index(table, "grid-template-columns") >= 0 or
+        decl_tbl_last_index(table, "grid-template-rows") >= 0 or
+        decl_tbl_last_index(table, "grid-column") >= 0 or
+        decl_tbl_last_index(table, "grid-row") >= 0 or
+        decl_tbl_last_index(table, "grid-template-areas") >= 0 or
+        decl_tbl_last_index(table, "grid-auto-flow") >= 0 or
+        decl_tbl_last_index(table, "grid-auto-rows") >= 0 or
+        decl_tbl_last_index(table, "grid-auto-columns") >= 0 or
+        decl_tbl_last_index(table, "grid-area") >= 0
+    )
+    if not has_grid_declaration:
+        val ordinary = _apply_decls_without_grid(
+            st, decls, table, em_base, logical_writing_mode, apply_display
+        )
+        var result = apply_authored_style_metadata(
+            ordinary, st, table, logical_writing_mode
+        )
+        result.box_geometry_raw_tokens = geometry_tokens
+        result.box_geometry_unresolved = geometry_unresolved
+        result.fractional_authored_decls = fractional_decls
+        return result
+    val columns = st.grid_template_columns
+    val rows = st.grid_template_rows
+    val column = st.grid_column
+    val row = st.grid_row
+    val areas = st.grid_template_areas
+    val area = st.grid_area
+    val auto_flow_column = st.grid_auto_flow_column
+    val auto_rows = st.grid_auto_rows
+    val auto_columns = st.grid_auto_columns
+    var result = _apply_decls_without_grid(
+        st, decls, table, em_base, logical_writing_mode, apply_display
+    )
+    result.grid_template_columns = columns
+    result.grid_template_rows = rows
+    result.grid_column = column
+    result.grid_row = row
+    result.grid_template_areas = areas
+    result.grid_area = area
+    result.grid_auto_flow_column = auto_flow_column
+    result.grid_auto_rows = auto_rows
+    result.grid_auto_columns = auto_columns
+    apply_grid_decls(result, table)
+    result = apply_authored_style_metadata(
+        result, st, table, logical_writing_mode)
+    result.box_geometry_raw_tokens = geometry_tokens
+    result.box_geometry_unresolved = geometry_unresolved
+    result.fractional_authored_decls = fractional_decls
+    result
+
+fn apply_decls_on_writing_mode(
+    st: Style, decls: text, em_base: i32, logical_writing_mode: text
+) -> Style:
+    _apply_decls_on_writing_mode(
+        st, decls, em_base, logical_writing_mode, true
+    )
+
+fn apply_decls_without_display_on_writing_mode(
+    st: Style, decls: text, em_base: i32, logical_writing_mode: text
+) -> Style:
+    _apply_decls_on_writing_mode(
+        st, decls, em_base, logical_writing_mode, false
+    )
+
+fn apply_decls(st: Style, decls: text, em_base: i32) -> Style:
+    apply_decls_on_writing_mode(st, decls, em_base, "")
+
+# Chrome's UA stylesheet gives form controls their own font instead of letting
+# them inherit the page's: `font: 400 13.3333px <system>`, `line-height: normal`.
+# `font_size` keeps the whole px (13) every integer reader sees; the fraction
+# rides in `font_size_milli`, so the control's text is measured and painted at
+# 13.333 px (`Simple` in a default field ends on column 43, 42 at 13 px).
+val FORM_CONTROL_UA_FONT_SIZE_PX: i32 = 13
+val FORM_CONTROL_UA_FONT_SIZE_MILLI: i32 = 13333
+# The same size as Chrome's float (`Style.font_size_nano`): html.css says
+# 13.333333px, f32 13.333333015441895, which device-scales to exactly 40 px
+# at 3x as Chrome's float size does (milli 13333 x 3 was 39.999).
+val FORM_CONTROL_UA_FONT_SIZE_NANO: i64 = 13333333015
+
+# A CSS size as Chrome's f32, in nano-px (exact: f32 spacing is far above
+# 1e-9 px for any font size).
+fn font_f32_nano(v: f64) -> i64:
+    val f: f32 = v as f32
+    ((f as f64) * 1000000000.0).round() as i64
+
+fn font_nano_f32(nano: i64) -> f32:
+    ((nano as f64) / 1000000000.0) as f32
+
+# The milli-px that stands for the f32 size `nano` when milli-px holds it
+# (13.0 -> 13000, f32(14.4) -> 14400), else its floor (13.33333302 -> 13333).
+fn font_nano_milli(nano: i64) -> i64:
+    val f = font_nano_f32(nano) as f64
+    val near = (f * 1000.0).round() as i64
+    if ((near as f64) / 1000.0) as f32 == font_nano_f32(nano): near else: (f * 1000.0).floor() as i64
+
+# True when no milli-px value is the f32 size `nano`, so it needs the nano
+# channel: 13.333333 does, 13.333 / 14.4 / 12.0 do not.
+fn font_nano_needs_channel(nano: i64) -> bool:
+    val near = ((font_nano_f32(nano) as f64) * 1000.0).round() as i64
+    ((near as f64) / 1000.0) as f32 != font_nano_f32(nano)
+
+# `nano` (a `Style.font_size_nano`) when it is still the size the style
+# carries (whole px + milli) and milli-px cannot hold it, else 0: a tag
+# default or a declaration that changed the size leaves no stale float.
+fn font_size_nano_of(nano: i64, font_size: i32, font_size_milli: i32) -> i64:
+    if nano <= 0 or not font_nano_needs_channel(nano):
+        return 0
+    val milli = font_nano_milli(nano)
+    if milli == font_milli_of(font_size, font_size_milli) as i64 and font_size == font_milli_round_px(milli as i32): nano else: 0
+
+# The leading decimal number of a CSS value (`13.333333px`, `0.9em`,
+# `110%`) as a double, as Chrome's tokenizer reads it; -1 when there is none.
+fn _css_leading_decimal(s: text) -> f64:
+    val n = s.byte_len()
+    var i = 0
+    var whole: i64 = 0
+    var digits = 0
+    while i < n and dec_val(s.substring(i, i + 1)) < 10:
+        whole = whole * 10 + dec_val(s.substring(i, i + 1)) as i64
+        digits = digits + 1
+        i = i + 1
+    var frac: i64 = 0
+    var scale: i64 = 1
+    if i < n and s.substring(i, i + 1) == ".":
+        i = i + 1
+        while i < n and dec_val(s.substring(i, i + 1)) < 10 and scale < 1000000000000:
+            frac = frac * 10 + dec_val(s.substring(i, i + 1)) as i64
+            scale = scale * 10
+            digits = digits + 1
+            i = i + 1
+    if digits == 0:
+        return -1.0
+    ((whole * scale + frac) as f64) / (scale as f64)
+
+# The px size token of a `font` shorthand (`400 13.333333px/1.2 Arial`) as a
+# double, or -1.
+fn _font_shorthand_px_decimal(s: text) -> f64:
+    for token in s.split(" "):
+        val size_part = token.split("/")[0]
+        if size_part.ends_with("px") and size_part.byte_len() > 2 and dec_val(size_part.substring(0, 1)) < 10:
+            return _css_leading_decimal(size_part)
+        if size_part.ends_with("px") and size_part.starts_with(".") and size_part.byte_len() > 3:
+            return _css_leading_decimal("0" + size_part)
+    -1.0
+
+# Chrome's float font size after the authored declarations
+# (`Style.font_size_nano`). A px `font-size` or sized `font` is f32(value);
+# an em / % one is f32(parent f32 x factor), the factor a double (Chrome
+# 159: 0.9em of 13.333333px is exactly 12.0 px, 12px and 0.9em paint the
+# same cells, 11.999999px does not); `inherit` takes the parent's; any other
+# authored size clears it, and no authored size keeps the tag default. When
+# the float decides the size, `font_size_milli` / `font_size` are re-derived
+# from it (0.9em of the UA font is 12000 milli, not 13333 x 0.9 = 11999).
+# An em / % child of a parent with no float, or a size above the render cap,
+# keeps the milli path unchanged.
+# bug=authored_font_size_sub_milli_3x_2026-12-05
+fn _apply_authored_font_size_nano(mut st: Style, previous: Style, table: [text]) -> Style:
+    var nano = previous.font_size_nano
+    val font_pos = decl_tbl_last_index(table, "font")
+    val size_pos = decl_tbl_last_index(table, "font-size")
+    val font_v = decl_tbl_get(table, "font").trim().lower()
+    val size_v = decl_tbl_get(table, "font-size").trim().lower()
+    val font_sets = font_pos >= 0 and (font_v == "inherit" or parse_font_shorthand_size_milli(font_v) > 0)
+    val size_sets = size_pos >= 0 and size_v != ""
+    val size_last = size_sets and (not font_sets or size_pos > font_pos)
+    val last_v = if size_last: size_v elif font_sets: font_v else: ""
+    var derived: f64 = -1.0
+    if last_v == "inherit":
+        nano = previous.inherit_font_size_nano
+    elif last_v != "":
+        nano = 0
+        if size_last and last_v.ends_with("px"):
+            derived = _css_leading_decimal(last_v)
+        elif not size_last:
+            derived = _font_shorthand_px_decimal(last_v)
+        elif (last_v.ends_with("%") or (last_v.ends_with("em") and not last_v.ends_with("rem"))) and previous.inherit_font_size_nano > 0:
+            val parent_milli = font_milli_of(previous.inherit_font_size, previous.inherit_font_size_milli) as i64
+            val factor_milli = svg_number_milli(last_v)
+            val old_milli = if last_v.ends_with("%"): parent_milli * factor_milli / 100000 else: parent_milli * factor_milli / 1000
+            # Only where the milli path derived this size from that parent.
+            if font_nano_milli(previous.inherit_font_size_nano) == parent_milli and old_milli == font_milli_of(st.font_size, st.font_size_milli) as i64:
+                val factor = _css_leading_decimal(last_v)
+                if factor > 0.0:
+                    val per = if last_v.ends_with("%"): factor / 100.0 else: factor
+                    derived = (font_nano_f32(previous.inherit_font_size_nano) as f64) * per
+    if derived > 0.0 and derived <= (FONT_RENDER_MAX_SIZE_PX as f64):
+        val d_nano = font_f32_nano(derived)
+        val d_milli = font_nano_milli(d_nano)
+        if d_milli > 0:
+            st.font_size_milli = font_milli_store(d_milli as i32)
+            st.font_size = font_milli_round_px(d_milli as i32)
+            nano = d_nano
+    st.font_size_nano = font_size_nano_of(nano, st.font_size, st.font_size_milli)
+    st
+# `normal` as a unitless ratio sentinel (-12 == 1.2), which resolves to the 15 px
+# line box Chrome reports at 13 px. The plain `normal` sentinel (0) is NOT used:
+# `style_line_h`'s fallback is `9 * (fs / 8)`, which yields 9 px at fs=13.
+# Widening that fallback is a separate change — see
+# doc/08_tracking/bug/web_form_control_inherits_page_font_2026-09-12.md.
+val FORM_CONTROL_UA_LINE_HEIGHT_RATIO: i32 = -12
+
+# default per-tag tweaks (block/inline, heading sizes, spacing)
+fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
+    var display_v = st.display
+    var font_size_v = st.font_size
+    var font_size_milli_v = st.font_size_milli
+    var font_size_nano_v = st.font_size_nano
+    var font_family_v = st.font_family
+    var pad_l_v = st.pad_l
+    var pad_t_v = st.pad_t
+    var pad_r_v = st.pad_r
+    var pad_b_v = st.pad_b
+    var margin_l_v = st.margin_l
+    var margin_t_v = st.margin_t
+    var margin_r_v = st.margin_r
+    var margin_b_v = st.margin_b
+    var margin_milli_v = 0
+    var border_box_v = st.border_box
+    var bold_v = st.bold
+    var fg_v = st.fg
+    var underline_v = st.text_decoration_underline
+    var white_space_nowrap_v = st.white_space_nowrap
+    var white_space_pre_v = st.white_space_pre
+    # UA default (Chrome html.css): `tr, td, th { vertical-align: inherit }`
+    # keyed on the TAG, not on the parent's display: `inherit_from` carried
+    # the parent's value and only these three keep it (Chrome 159: a `<td>`
+    # under `<tr style=display:block>` is still `middle`). Everything else,
+    # text included, starts at the initial `baseline`.
+    var vertical_align_v = if tag == "tr" or tag == "td" or tag == "th": st.vertical_align else: "baseline"
+    var line_height_v = st.line_height_px
+    var text_align_v = st.text_align
+    if is_non_rendered_tag(tag):
+        st.font_size = font_size_v
+        st.font_family = font_family_v
+        st.margin_t = margin_t_v
+        st.margin_b = margin_b_v
+        st.display = "none"
+        st.bold = bold_v
+        st.grid_template_columns = ""
+        st.grid_template_rows = ""
+        st.grid_column = ""
+        st.grid_row = ""
+        st.grid_template_areas = ""
+        st.grid_area = ""
+        st.grid_auto_flow_column = false
+        st.grid_auto_rows = ""
+        st.grid_auto_columns = ""
+        st.text_decoration_overline = false
+        st.text_decoration_line_through = false
+        st.resolved_font_identity = ""
+        st.resolved_font_advances = []
+        st.resolved_font_width = 0
+        st.resolved_font_line_height = 0
+        return st
+    if is_inline_tag(tag):
+        display_v = "inline"
+    if tag == "h1":
+        # UA `font-size: 2em` of the parent (Chrome html.css).
+        val h1_milli = font_milli_of(st.font_size, st.font_size_milli) * 2000 / 1000
+        font_size_v = font_milli_round_px(h1_milli)
+        font_size_milli_v = font_milli_store(h1_milli)
+        bold_v = true
+        margin_t_v = 21
+        margin_b_v = 21
+        margin_milli_v = 21437
+    elif tag == "h2":
+        # UA `font-size: 1.5em` of the parent (Chrome html.css).
+        val h2_milli = font_milli_of(st.font_size, st.font_size_milli) * 1500 / 1000
+        font_size_v = font_milli_round_px(h2_milli)
+        font_size_milli_v = font_milli_store(h2_milli)
+        bold_v = true
+        margin_t_v = 20
+        margin_b_v = 20
+        margin_milli_v = 19906
+    elif tag == "h3":
+        # UA `font-size: 1.17em` of the parent (Chrome html.css).
+        val h3_milli = font_milli_of(st.font_size, st.font_size_milli) * 1170 / 1000
+        font_size_v = font_milli_round_px(h3_milli)
+        font_size_milli_v = font_milli_store(h3_milli)
+        bold_v = true
+        margin_t_v = 19
+        margin_b_v = 19
+        margin_milli_v = 18718
+    elif tag == "h4":
+        # UA `font-size: 1em` of the parent (Chrome html.css).
+        val h4_milli = font_milli_of(st.font_size, st.font_size_milli) * 1000 / 1000
+        font_size_v = font_milli_round_px(h4_milli)
+        font_size_milli_v = font_milli_store(h4_milli)
+        bold_v = true
+        margin_t_v = 21
+        margin_b_v = 21
+        margin_milli_v = 21265
+    elif tag == "h5":
+        # UA `font-size: 0.83em` of the parent (Chrome html.css).
+        val h5_milli = font_milli_of(st.font_size, st.font_size_milli) * 830 / 1000
+        font_size_v = font_milli_round_px(h5_milli)
+        font_size_milli_v = font_milli_store(h5_milli)
+        bold_v = true
+        margin_t_v = 22
+        margin_b_v = 22
+        margin_milli_v = 22171
+    elif tag == "h6":
+        # UA `font-size: 0.67em` of the parent (Chrome html.css).
+        val h6_milli = font_milli_of(st.font_size, st.font_size_milli) * 670 / 1000
+        font_size_v = font_milli_round_px(h6_milli)
+        font_size_milli_v = font_milli_store(h6_milli)
+        bold_v = true
+        # 2.33em of the 10.72 px h6 font is 24.98 (Chrome 159), not 26.
+        margin_t_v = 25
+        margin_b_v = 25
+        margin_milli_v = 24968
+    elif tag == "b" or tag == "strong":
+        # Chrome UA sheet: b/strong are font-weight:bold with no size change.
+        bold_v = true
+    elif tag == "small":
+        # `smaller` = 5/6 of the inherited size, kept fractional (16 px -> 13.333).
+        val smaller_milli = font_milli_of(st.font_size, st.font_size_milli) * 5 / 6
+        font_size_v = font_milli_round_px(smaller_milli)
+        font_size_milli_v = font_milli_store(smaller_milli)
+    elif tag == "code" or tag == "kbd" or tag == "samp":
+        font_family_v = "monospace"
+    elif tag == "var" or tag == "em" or tag == "i" or tag == "cite" or tag == "dfn":
+        # Chrome html.css: `i, cite, em, var, dfn { font-style: italic }`.
+        st.font_style_italic = true
+    elif tag == "address":
+        display_v = "block"
+        st.font_style_italic = true
+    elif tag == "mark":
+        display_v = "inline"
+        st.bg = web_argb(255, 255, 0)
+        fg_v = web_argb(0, 0, 0)
+    elif tag == "bdo":
+        # HTML UA sheet (Chrome 159 computed value): bdo { unicode-bidi:
+        # isolate-override }. With dir=rtl the run paints fully reversed.
+        st.unicode_bidi = "isolate-override"
+    elif tag == "sub" or tag == "sup":
+        # Selected medium-UA profile: `smaller` is 5/6 of the inherited size,
+        # rounded half up. `line-height` is inherited like any other inline
+        # box (html.css sets only vertical-align and font-size): a unitless
+        # factor re-resolves against the smaller font, a px value stays.
+        # `smaller` = 5/6 of the inherited size, kept fractional (16 px -> 13.333).
+        val smaller_milli = font_milli_of(st.font_size, st.font_size_milli) * 5 / 6
+        font_size_v = font_milli_round_px(smaller_milli)
+        font_size_milli_v = font_milli_store(smaller_milli)
+        vertical_align_v = if tag == "sub": "sub" else: "super"
+    elif tag == "hr":
+        var rule = st
+        val rule_color = web_argb(128, 128, 128)
+        rule.display = if st.display == "none": "none" else: "block"
+        rule.margin_t = 8
+        rule.margin_b = 8
+        rule.border_w = 1
+        rule.border_color = rule_color
+        rule.border_l = 1
+        rule.border_t = 1
+        rule.border_r = 1
+        rule.border_b = 1
+        rule.border_color_l = rule_color
+        rule.border_color_t = rule_color
+        rule.border_color_r = rule_color
+        rule.border_color_b = rule_color
+        rule.border_style_l = "solid"
+        rule.border_style_r = "solid"
+        rule.overflow_hidden = true
+        return rule
+    elif tag == "p":
+        margin_t_v = 16
+        margin_b_v = 16
+    elif tag == "dl":
+        margin_t_v = 16
+        margin_b_v = 16
+    elif tag == "dd":
+        margin_l_v = 40
+    elif tag == "blockquote" or tag == "figure":
+        margin_l_v = 40
+        margin_t_v = 16
+        margin_r_v = 40
+        margin_b_v = 16
+    elif tag == "pre":
+        font_family_v = "monospace"
+        margin_t_v = 16
+        margin_b_v = 16
+        white_space_nowrap_v = true
+        white_space_pre_v = true
+    elif tag == "body":
+        display_v = "block"
+        margin_l_v = 8
+        margin_t_v = 8
+        margin_r_v = 8
+        margin_b_v = 8
+    elif tag == "fieldset":
+        display_v = "block"
+        margin_l_v = 2
+        margin_r_v = 2
+        pad_l_v = 12
+        pad_t_v = 6
+        pad_r_v = 12
+        pad_b_v = 10
+        st.border_w = 2
+        st.border_l = 2
+        st.border_t = 2
+        st.border_r = 2
+        st.border_b = 2
+        st.border_color = web_argb(118, 118, 118)
+        st.border_color_l = st.border_color
+        st.border_color_t = st.border_color
+        st.border_color_r = st.border_color
+        st.border_color_b = st.border_color
+        st.border_style_l = "solid"
+        st.border_style_r = "solid"
+    elif tag == "legend":
+        # ponytail: generic shrink-to-content fallback; replace only when the
+        # fieldset owner implements legend cutout and special formatting.
+        display_v = "inline-block"
+        pad_l_v = 2
+        pad_r_v = 2
+    elif tag == "input" or tag == "select" or tag == "textarea":
+        # UA default (Chrome html.css): form controls do NOT inherit the page
+        # font — `font: 400 13.3333px <system>` with `line-height: normal`. See
+        # the FORM_CONTROL_UA_* note below the `button` branch.
+        display_v = if tag == "textarea": "inline-block" else: "inline"
+        font_size_v = FORM_CONTROL_UA_FONT_SIZE_PX
+        font_size_milli_v = FORM_CONTROL_UA_FONT_SIZE_MILLI
+        font_size_nano_v = FORM_CONTROL_UA_FONT_SIZE_NANO
+        line_height_v = FORM_CONTROL_UA_LINE_HEIGHT_RATIO
+        if tag == "textarea":
+            font_family_v = "monospace"
+        else:
+            font_family_v = "sans-serif"
+        # `font: -webkit-small-control` is a whole shorthand: it resets weight
+        # and style too, so a control in a heading or an <em> is not bold or
+        # italic unless the author says so.
+        bold_v = false
+        st.font_style_italic = false
+        if tag == "input":
+            pad_l_v = 2
+            pad_r_v = 2
+            pad_t_v = 1
+            pad_b_v = 1
+    elif tag == "button":
+        # UA default (Chrome html.css): buttons are inline-block boxes that
+        # establish their own inline formatting context with centered labels.
+        display_v = "inline-block"
+        border_box_v = true
+        pad_l_v = 6
+        pad_r_v = 6
+        pad_t_v = 1
+        pad_b_v = 1
+        # Chrome's html.css gives `button` `margin: 0em`; getComputedStyle on a
+        # real headless Chrome reports `mb=0px`. The 3 px that used to sit here
+        # made every button row 3 px too tall.
+        # UA default: button labels are centered (Chrome/html.css text-align: center)
+        text_align_v = "center"
+        # Form controls do not inherit `font` from their ancestors.
+        font_size_v = FORM_CONTROL_UA_FONT_SIZE_PX
+        font_size_milli_v = FORM_CONTROL_UA_FONT_SIZE_MILLI
+        font_size_nano_v = FORM_CONTROL_UA_FONT_SIZE_NANO
+        line_height_v = FORM_CONTROL_UA_LINE_HEIGHT_RATIO
+        font_family_v = "sans-serif"
+        bold_v = false
+        st.font_style_italic = false
+    elif tag == "a":
+        fg_v = web_argb(0, 0, 238)
+        underline_v = true
+    elif tag == "ul" or tag == "ol" or tag == "menu":
+        display_v = "block"
+        pad_l_v = 40
+        margin_t_v = 16
+        margin_b_v = 16
+    elif tag == "table":
+        display_v = "table"
+        # UA default (Chrome html.css): `table { border-spacing: 2px }`. It is a
+        # rule ON the table, so it replaces whatever spacing was inherited;
+        # authored `border-spacing` and `border-collapse` apply after this.
+        st.border_spacing_x_px = 2
+        st.border_spacing_y_px = 2
+    elif tag == "caption":
+        display_v = "table-caption"
+        text_align_v = "center"
+    elif tag == "thead" or tag == "tbody" or tag == "tfoot":
+        display_v = "table-row-group"
+        # UA default (Chrome html.css): `thead, tbody, tfoot { vertical-align:
+        # middle }`; `tr, td, th` keep the inherited value (above).
+        vertical_align_v = "middle"
+    elif tag == "tr":
+        display_v = "table-row"
+    elif tag == "td" or tag == "th":
+        display_v = "table-cell"
+        # UA default (Chrome html.css): `td, th { padding: 1px }`.
+        pad_l_v = 1
+        pad_r_v = 1
+        pad_t_v = 1
+        pad_b_v = 1
+        if tag == "th":
+            bold_v = true
+            text_align_v = "center"
+    elif tag == "summary":
+        display_v = "list-item"
+    elif tag == "::marker":
+        # Synthesized list-item marker box: out of normal flow ("marker" is
+        # skipped like display:none by the flow pass and positioned by the
+        # ::marker post-pass in layout()).
+        display_v = "marker"
+    elif tag == "::before" or tag == "::after":
+        # Generated content boxes are inline unless the author says otherwise.
+        display_v = "inline"
+    elif tag == "details" or tag == "article" or tag == "header" or tag == "footer" or tag == "nav" or tag == "section" or tag == "div" or tag == "li" or tag == "center":
+        display_v = "block"
+    st.fg = fg_v
+    st.font_size = font_size_v
+    st.font_size_milli = font_size_milli_v
+    st.font_size_nano = font_size_nano_of(font_size_nano_v, font_size_v, font_size_milli_v)
+    st.font_family = font_family_v
+    st.line_height_px = line_height_v
+    st.border_box = border_box_v
+    st.pad_l = pad_l_v
+    st.pad_t = pad_t_v
+    st.pad_r = pad_r_v
+    st.pad_b = pad_b_v
+    st.margin_l = margin_l_v
+    st.margin_t = margin_t_v
+    st.margin_r = margin_r_v
+    st.margin_b = margin_b_v
+    st.margin_t_milli = margin_milli_v
+    st.margin_b_milli = margin_milli_v
+    st.display = display_v
+    st.text_align = text_align_v
+    st.text_decoration_underline = underline_v
+    st.white_space_nowrap = white_space_nowrap_v
+    st.white_space_pre = white_space_pre_v
+    st.vertical_align = vertical_align_v
+    st.bold = bold_v
+    st.grid_template_columns = ""
+    st.grid_template_rows = ""
+    st.grid_column = ""
+    st.grid_row = ""
+    st.grid_template_areas = ""
+    st.grid_area = ""
+    st.grid_auto_flow_column = false
+    st.grid_auto_rows = ""
+    st.grid_auto_columns = ""
+    st.text_decoration_overline = false
+    st.text_decoration_line_through = false
+    st.resolved_font_identity = ""
+    st.resolved_font_advances = []
+    st.resolved_font_width = 0
+    st.resolved_font_line_height = 0
+    st
+
+fn tag_defaults(st: Style, tag: text) -> Style:
+    val out = _tag_defaults_without_metadata(st, tag)
+    out.height_auto = st.height_auto
+    out.left_auto = st.left_auto
+    out.top_auto = st.top_auto
+    out.right_auto = st.right_auto
+    out.bottom_auto = st.bottom_auto
+    out.left_pct = st.left_pct
+    out.top_pct = st.top_pct
+    out.right_pct = st.right_pct
+    out.bottom_pct = st.bottom_pct
+    out.left_milli = st.left_milli
+    out.width_milli = st.width_milli
+    out.height_milli = st.height_milli
+    out.min_width_milli = st.min_width_milli
+    out.max_width_milli = st.max_width_milli
+    out.top_milli = st.top_milli
+    out.right_milli = st.right_milli
+    out.bottom_milli = st.bottom_milli
+    out.white_space_newline = st.white_space_newline or tag == "pre" or tag == "textarea" or tag == "listing" or tag == "plaintext"
+    out.white_space_spaces_kept = st.white_space_spaces_kept or tag == "pre" or tag == "textarea" or tag == "listing" or tag == "plaintext"
+    out.align_items_authored = st.align_items_authored
+    out.scrollbar_width_none = st.scrollbar_width_none
+    out.display_inline_flex_authored = st.display_inline_flex_authored
+    out.list_style_none = st.list_style_none
+    out.pointer_events_none = st.pointer_events_none
+    out.text_decoration_skip_ink_none = st.text_decoration_skip_ink_none
+    out.contain_size = st.contain_size
+    out.contain_layout = st.contain_layout
+    out.contain_intrinsic_w_px = st.contain_intrinsic_w_px
+    out.contain_intrinsic_h_px = st.contain_intrinsic_h_px
+    out
+
+# ---------------------------------------------------------------------------
+# CSS rules from <style> blocks
+# ---------------------------------------------------------------------------

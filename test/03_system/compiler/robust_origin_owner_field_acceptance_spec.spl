@@ -1,0 +1,53 @@
+"""
+## Purpose and audience
+Purpose: Acceptance for REQ-DIAG-POLICY-001: origin summaries must not
+over-taint. Methods resolve by owner type, only known types are constructors,
+and taint is per field (todo 1008, residue of 951).
+Audience: compiler and tooling engineers maintaining robust boundaries.
+## Operator workflow
+Run `bin/simple test test/03_system/compiler/robust_origin_owner_field_acceptance_spec.spl`.
+"""
+# @req: REQ-DIAG-POLICY-001
+# @manual_section: robust_origin_owner_field
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.driver.sif.sif_origin.{FnOriginSummary}
+use compiler.tools.lint.rules.origin_import_graph.{origin_import_summaries, origin_summary_of_source}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/origin_owner_field"
+
+# @step: Summarise a fixture module together with its transitive imports
+fn summarise_chain(file: text) -> [FnOriginSummary]:
+    val path = FIX_DIR + "/" + file
+    origin_summary_of_source(file_read(path), origin_import_summaries(file_read(path), path))
+
+fn origin_named(fns: [FnOriginSummary], name: text) -> text:
+    for f in fns:
+        if f.fn_name == name:
+            return f.return_origin
+    "<absent>"
+
+describe "origin precision (no false taint)":
+    it "Scenario: two classes sharing a method name stay distinct":
+        step("Given oo_b calls Tainted.get and Clean.get")
+        val fns = summarise_chain("oo_b.spl")
+        step("Then only the Tainted call is foreign")
+        expect(origin_named(fns, "tainted_get")).to_equal("extern_return")
+        expect(origin_named(fns, "clean_get")).to_equal("")
+
+    it "Scenario: a capitalised unknown callee is not a constructor":
+        step("Given Mystery(extern()) with no such type")
+        val fns = summarise_chain("oo_b.spl")
+        step("Then the result carries no origin")
+        expect(origin_named(fns, "cap_unknown")).to_equal("")
+
+    it "Scenario: taint is per field":
+        step("Given Pair(a: extern, b: 1) and a later p.b = extern")
+        val fns = summarise_chain("oo_b.spl")
+        step("Then only the foreign field reads foreign")
+        expect(origin_named(fns, "pair_a")).to_equal("extern_return")
+        expect(origin_named(fns, "pair_b")).to_equal("")
+        expect(origin_named(fns, "pair_set_b_read_a")).to_equal("")
+        expect(origin_named(fns, "pair_set_b_read_b")).to_equal("extern_return")

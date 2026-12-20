@@ -1,0 +1,40 @@
+Compiler binary SHA-256 stat memo live-key source review (2026-12-04)
+
+Reviewed source change:
+  src/compiler/80.driver/driver_build/incremental.spl#_native_build_compiler_executable_hash_uncached
+
+Re-reviewed binding (Generated/LiveKey.lean, T-K1):
+  _native_build_compiler_executable_hash_uncached  (live-key exe=, memoized body)
+
+Change summary:
+1. `_native_build_compiler_executable_hash_uncached` replaces direct
+   `rt_file_hash_sha256(candidate)` with `_native_build_cached_binary_sha256_v1(candidate)`
+   and records `_compiler_exe_hash_path_memo = candidate.replace("\\", "/")` once a
+   64-char digest is returned. The candidate selection order
+   (`native_build_compiler_exe_candidates_v1`) and fail-loud empty return are unchanged.
+
+2. `_native_build_cached_binary_sha256_v1(path)` preserves the exact 64-hex SHA-256
+   digest under the same stat-memo assumption documented in
+   `spl_tree_fp_memo_review_2026-12-01.txt`:
+   - In-process reuse only matches when `_compiler_exe_hash_path_memo == norm` and
+     `native_build_canonical_sha256_v1(_compiler_exe_hash_memo)` holds.
+   - Disk stat memo runs only when `process_runtime_is_aot_native_v1()` is true and
+     fails closed to `rt_file_hash_sha256(norm)` whenever:
+       * `spl_fp_stat_into_v1(norm, stat_buffer)` fails,
+       * either the `.memo` file or its `.memo.sha256` sidecar seal is missing/unreadable
+         or `sha256_text(memo_text) != seal_opt.unwrap().strip()`,
+       * header != `simple-bin-fp-memo-v1` or `saved_ref <= 0`,
+       * `spl_fp_memo_distrust_v1(...) != 0` (checks 6-field stat tuple
+         device/inode_lo/inode_hi/size/mtime_ns/ctime_ns and 2s racy window), or
+       * `native_build_canonical_sha256_v1(cached)` fails.
+   - On miss/distrust, `rt_file_hash_sha256(norm)` computes the live digest and writes
+     the `.memo` + `.memo.sha256` pair atomically via `file_atomic_write`.
+
+Model impact:
+- None on Lean `Generated/LiveKey.lean` (T-K1 `live_key_sound` treats `exe=` as an
+  opaque scalar). No cache encoding version, field framing, or invalidation rule changed.
+
+Validation:
+- Re-pinned `src/compiler/80.driver/driver_build/incremental.spl#_native_build_compiler_executable_hash_uncached`
+  in `src/verification/cache_protocol/source_bindings.txt` via
+  `sh scripts/check/check-cache-formal-source-binding.shs --update`.

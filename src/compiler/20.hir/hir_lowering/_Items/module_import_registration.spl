@@ -1,0 +1,2189 @@
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_V1}
+use compiler.common.library_mode_policy_v1.{library_mode_generic_import_v1, library_mode_import_key_v1}
+# HIR item lowering - module, import, and bootstrap-flat lowering.
+use compiler.hir.hir_lowering._Items.module_lowering.*
+use compiler.hir.hir_lowering._Items.module_lowering.{HirReexportSource, HirReexportWalkState}
+# HIR Lowering - Item Lowering
+#
+# This module handles lowering of top-level items (functions, classes, structs, enums, traits, impls) from AST to HIR.
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_definitions.*
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types.{ParserFunction, ImportItem, Param}
+use compiler.frontend.parser_types_expr.*
+use compiler.frontend.parser_types_expr.{StmtKind, Expr}
+use compiler.hir.hir_lowering.hir_phase_profile.{hir_phase_profile_count_imported_symbol, hir_phase_profile_count_imported_symbol_skip, hir_phase_profile_now, hir_phase_profile_add, HIR_PROF_RIS_FIELD_DEP, HIR_PROF_RIS_SIGTYPE, HIR_PROF_RIS_DEFINE, HIR_PROF_RIS_SCAN, HIR_PROF_RIS_FIELDS, HIR_PROF_RIS_PROJECT}
+use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
+use compiler.common.diagnostics.span.{Span}
+use std.io_runtime.{hash_text}
+use std.io_runtime.{env_get_opt}
+use compiler.hir.hir_lowering.types.{HirLowering, read_only_handle_spec}
+use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
+use compiler.hir.hir_symbol_table_methods.{hir_symbol_declaration_category_v1}
+use compiler.hir.hir_lowering.type_aliases.*
+use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_dependency_is_builtin_type, hir_dependency_type_name, hir_dependency_is_qualified_path}
+use compiler.hir.hir_lowering.context_helpers.*
+use compiler.hir.hir_lowering.module_surface.*
+use compiler.common.visibility.{effective_visibility}
+use compiler.hir.hir_lowering.required_field_init_v1.{hir_required_init_field_v1, hir_required_init_field_with_schema_v1, RequiredInitClassV1, RequiredInitFieldV1}
+use compiler.hir.hir_lowering.module_surface_types.{module_surface_declaration_authority_lookup_typed_v1, module_surface_export_origin_index_lookup, module_surface_name_position, ModuleSurfaceEnum, ModuleSurfaceTrait, ModuleSurfaceComposite, ModuleSurfaceImpl, ModuleSurfaceCallable, ModuleSurfaceParam}
+use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_dependency_is_builtin_container, hir_compilation_declares_nominal}
+use compiler.hir.hir_lowering._Items.module_import_resolution.{private_import_is_test_importer}
+use compiler.hir.hir_lowering.module_surface_registry_index.{module_surfaces_frozen_alignment}
+use compiler.hir.hir_lowering.expressions.*
+use compiler.common.attributes.{parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.dependency.{member_access_scope_for_modules, member_visibility_allows, aggregate_constructor_visibility_allows}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_fold_std_alias, module_surface_package_name, module_surface_package_name_from_name}
+use compiler.common.module_path_naming.{module_logical_name_from_path, module_relative_name_from_path}
+use compiler.core.ast.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type}
+use compiler.core.ast_stmt.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
+
+extern fn rt_enum_discriminant<T>(value: T) -> i64
+extern fn rt_enum_payload(value: StmtKind) -> Expr?
+use compiler.core.ast_expr.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_INTERPOLATED_STRING, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_BLOCK, EXPR_RETURN, expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_get_arg_names, expr_get_stmts}
+use compiler.frontend.core._AstExpr.accessors.{expr_get_arg_names}
+use compiler.core.tokens.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ}
+use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, TYPE_DICT, custom_primitive_bind_symbol, custom_primitive_is_name}
+use compiler.frontend.core.types.{is_dict_tag, dict_tag_to_id, dict_type_get_key, dict_type_get_value}
+use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
+use compiler.core.types.{int_to_str}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+
+use compiler.hir.hir_lowering.imported_layout_row_v1.{hir_imported_struct_row_v1}
+
+impl HirLowering:
+    me resolve_qualified_named_type(name: text, span: Span) -> i64:
+        # Fully qualified annotations name their declaring module, not a local
+        # symbol whose spelling happens to contain dots. Never fall back to a
+        # same-named type in the importing module on an owner miss.
+        var separator = name.byte_len() - 1
+        while separator >= 0 and name.substring(separator, separator + 1) != ".":
+            separator = separator - 1
+        if separator <= 0 or separator + 1 >= name.byte_len():
+            return -1
+        val owner_name = name.substring(0, separator)
+        val member_name = name.substring(separator + 1)
+        val owner_key = self.resolve_module_key(owner_name)
+        if owner_key == "":
+            return -1
+        val owner_index = self.surface_index_for_name(owner_key)
+        if owner_index < 0 or owner_index >= self.module_surfaces.surfaces.len():
+            return -1
+        val owner_module = self.module_surfaces.surfaces[owner_index].module_name
+        val existing = self.symbols.lookup_qualified_type_raw(owner_module, member_name)
+        if existing >= 0:
+            return existing
+        val saved_registering = self.registering_import_symbols
+        self.registering_import_symbols = true
+        val qualified_local = owner_module + "::" + member_name
+        self.register_imported_symbol(owner_index, owner_key, member_name,
+            qualified_local, span, true)
+        self.registering_import_symbols = saved_registering
+        self.symbols.lookup_qualified_type_raw(owner_module, member_name)
+
+    me materialize_imported_composite_field_dependency(
+        type_params: [ParserTypeParam],
+        imported_index: i64,
+        imported_mod_name: text,
+        dependency: text,
+        import_span: Span,
+        materialize_enum: bool
+    ):
+        # An owner binder is not a declaration imported from another module.
+        val binder_name = if dependency.starts_with("has_") and dependency.len() > 4:
+            dependency[4:]
+        else:
+            dependency
+        for parameter in type_params:
+            if parameter.name == dependency or parameter.name == binder_name:
+                return
+        self.materialize_imported_field_dependency(
+            imported_index, imported_mod_name, dependency, import_span, materialize_enum)
+
+    me materialize_imported_field_dependency(
+        imported_index: i64,
+        imported_mod_name: text,
+        dependency: text,
+        import_span: Span,
+        materialize_enum: bool
+    ):
+        """Profile wrapper (SIMPLE_HIR_PHASE_PROFILE=1, default off)."""
+        val started = hir_phase_profile_now()
+        self.materialize_imported_field_dependency_inner(
+            imported_index, imported_mod_name, dependency, import_span, materialize_enum)
+        hir_phase_profile_add(HIR_PROF_RIS_FIELD_DEP, started)
+
+    me materialize_imported_field_dependency_inner(
+        imported_index: i64,
+        imported_mod_name: text,
+        dependency: text,
+        import_span: Span,
+        materialize_enum: bool
+    ):
+        """Resolve one named type a public composite FIELD depends on, in the
+        DECLARING module's qualified scope.
+
+        Three steps, tried in order and each a no-op once the name resolves:
+        the declaring module's own declarations (what this loop always did),
+        then that module's explicit `use` items, then a unique package sibling.
+        The last two mirror the callable-signature twin
+        (`materialize_imported_callable_type_dependencies`), which grew the same
+        fallbacks for the same reason: field-type projection queries the
+        declaring module's scope, so a dependency that module reaches by import
+        or by directory-sibling visibility was invisible here and landed on the
+        hard `unresolved type: {name}` error, poisoning whichever module was
+        being lowered rather than the type's actual owner. See
+        `materialize_imported_field_package_dependency` for the Stage-1
+        `HirImpl`/`HirStaticAssert` case that forced step three."""
+        if imported_index < 0 or imported_index >= self.module_surfaces.surfaces.len():
+            self.error("invalid imported module surface index {imported_index} for field dependency `{dependency}`", import_span)
+            return
+        val imported_mod: ModuleSurface = self.module_surfaces.surfaces[imported_index]
+        if imported_mod.physical_index != imported_index or
+           imported_mod.generation != self.module_surfaces.generation:
+            self.error("stale imported module surface index {imported_index} for field dependency `{dependency}`", import_span)
+            return
+        # hir_primitive_field_reexport_advisory_2026_10_11: primitive field
+        # types are lowered without a provider declaration. Match the callable
+        # dependency policy, including optional sugar, before the owner chase.
+        # Capitalized user types and container names still require resolution.
+        val dependency_name = hir_dependency_type_name(dependency)
+        if hir_dependency_is_builtin_type(dependency_name):
+            return
+        # A fully-qualified field spelling resolves through
+        # resolve_qualified_named_type (types.spl); see hir_dependency_is_qualified_path.
+        if hir_dependency_is_qualified_path(dependency_name):
+            return
+        # `i64?` / `Option<T>` fields name `Option`, which lower_named_kind
+        # resolves without a declaration; chase it only if some module declares it.
+        if hir_dependency_is_builtin_container(dependency_name) and
+           not hir_compilation_declares_nominal(self.module_surfaces, dependency_name):
+            return
+        if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency_name) >= 0:
+            return
+        # A field dependency is TRANSITIVE: the importer never named it. It
+        # keeps the seed's bare binding (`use dep.{make_holder}` then
+        # `Gap(...)` works) only while the bare name is free; when the bare
+        # name is already taken it is bound under its owner-qualified name,
+        # which every field-type projection resolves through. An explicit
+        # import of the same bare name later supersedes the transitive
+        # binding (register_imported_symbol), and a second, conflicting
+        # transitive owner makes the bare name ambiguous (unbound, so only an
+        # actual use reports it). Before this, `use common.ui.style.{UITheme}`
+        # (field `spacing: Spacing`, a class) kept `Spacing` bound to the class
+        # over the explicit `use common.ui.design_tokens.{Spacing}` enum in
+        # theme_registry.spl ("missing runtime identity for 'Spacing'").
+        #
+        # Ambiguity is STICKY. Making the name ambiguous unbinds it, so to the
+        # next transitive owner the bare name looked free again: a third
+        # owner claimed it, a fourth made it ambiguous once more, and which
+        # type bare `Gap` meant depended on how many holders were imported.
+        # An ambiguous bare name counts as taken; only an explicit import
+        # (supersede_transitive_bare_type) or the module's own declaration
+        # can bind it afterwards.
+        val bare_bound_before = self.import_binding_or_invalid(dependency_name).is_valid()
+        val bare_taken = bare_bound_before or self.transitive_bare_is_ambiguous(dependency_name)
+        val dependency_local = if bare_taken: "{imported_mod.module_name}::{dependency_name}" else: dependency_name
+        val saved_field_dependency = self.registering_field_dependency
+        self.registering_field_dependency = true
+        self.register_imported_symbol(
+            imported_mod.physical_index, imported_mod_name, dependency_name, dependency_local,
+            import_span, materialize_enum)
+        self.registering_field_dependency = saved_field_dependency
+        self.note_transitive_bare_type(dependency_name, imported_mod.module_name, bare_taken)
+        if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency_name) >= 0:
+            return
+        self.materialize_imported_callable_explicit_dependency(
+            imported_mod, dependency_name, import_span, materialize_enum)
+        if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency_name) >= 0:
+            return
+        self.materialize_imported_field_package_dependency(
+            imported_index, dependency_name, import_span, materialize_enum)
+
+    fn import_binding_or_invalid(local_name: text) -> SymbolId:
+        if self.registering_lexical_import:
+            return self.symbols.lookup_local_or_invalid(local_name)
+        self.symbols.lookup_or_invalid(local_name)
+
+    fn transitive_bare_row(name: text) -> i64:
+        var row = 0
+        while row < self.transitive_bare_names.len():
+            if self.transitive_bare_names[row] == name:
+                return row
+            row = row + 1
+        -1
+
+    fn transitive_bare_is_ambiguous(name: text) -> bool:
+        """True once two transitive owners have conflicted over bare `name`.
+
+        Module scope only, exactly like `note_transitive_bare_type`, which is
+        the only writer of the ambiguous ("") owner row."""
+        if self.registering_lexical_import or self.symbols.current_scope.id != 0:
+            return false
+        val row = self.transitive_bare_row(name)
+        if row < 0 or row >= self.transitive_bare_owners.len():
+            return false
+        self.transitive_bare_owners[row] == ""
+
+    me note_transitive_bare_type(name: text, owner_module: text, bare_bound_before: bool):
+        """Record (or invalidate) a bare name bound by a field dependency.
+
+        Module scope only: a nested (lexical) scope's binding is not the
+        module's, and `unbind_local_type` also drops the table-wide exact
+        index, so it must never run from a nested scope."""
+        if self.registering_lexical_import or self.symbols.current_scope.id != 0:
+            return
+        val row = self.transitive_bare_row(name)
+        val bound_id = self.symbols.local_type_binding_raw(name)
+        if not bare_bound_before:
+            if bound_id >= 0:
+                if row < 0:
+                    self.transitive_bare_names = self.transitive_bare_names.push(name)
+                    self.transitive_bare_owners = self.transitive_bare_owners.push(owner_module)
+                    self.transitive_bare_ids = self.transitive_bare_ids.push(bound_id)
+                else:
+                    self.transitive_bare_owners[row] = owner_module
+                    self.transitive_bare_ids[row] = bound_id
+            return
+        # Bare name already taken. Only a conflicting TRANSITIVE owner makes it
+        # ambiguous, and only while the bare binding is still that transitive
+        # symbol: an explicit import or the module's own declaration (which
+        # replaces imports in the declare pass) keeps it.
+        if row < 0:
+            return
+        val previous_owner = self.transitive_bare_owners[row]
+        if previous_owner == "" or previous_owner == "!" or previous_owner == owner_module:
+            return
+        if bound_id != self.transitive_bare_ids[row]:
+            self.transitive_bare_owners[row] = "!"
+            return
+        self.symbols.unbind_local_type(name)
+        self.transitive_bare_owners[row] = ""
+
+    me supersede_transitive_bare_type(local_name: text):
+        """An explicit import of `local_name` wins over a transitive binding:
+        drop the transitive bare binding and any enum state it materialized
+        under that short name, so the explicit registration starts clean."""
+        if self.registering_field_dependency or self.registering_lexical_import:
+            return
+        if self.symbols.current_scope.id != 0:
+            return
+        val row = self.transitive_bare_row(local_name)
+        if row < 0:
+            return
+        val owner = self.transitive_bare_owners[row]
+        if owner == "!":
+            return
+        self.transitive_bare_owners[row] = "!"
+        if owner == "":
+            return
+        # The binding may already belong to something else (own declaration).
+        if self.symbols.local_type_binding_raw(local_name) != self.transitive_bare_ids[row]:
+            return
+        self.symbols.unbind_local_type(local_name)
+        self.purge_imported_enum_state(local_name)
+
+    me purge_imported_enum_state(local_name: text):
+        """Forget enum materialization keyed by `local_name`. Rebuilt rather
+        than `remove`d: Dict.remove differs between the seed interpreter
+        (returns a new dict) and native codegen (in place)."""
+        var kept_rows: [text] = []
+        val row_prefix = "{local_name}\u001f"
+        for owner_row in self.imported_enum_owner_rows:
+            if not owner_row.starts_with(row_prefix):
+                kept_rows.push(owner_row)
+        self.imported_enum_owner_rows = kept_rows
+        if self.imported_enums.contains_key(local_name):
+            var kept_enums: {text: ParserEnum} = {}
+            for enum_key in self.imported_enums.keys():
+                if enum_key != local_name:
+                    kept_enums[enum_key] = self.imported_enums[enum_key]
+            self.imported_enums = kept_enums
+        if self.imported_enum_owners.contains_key(local_name):
+            var kept_owners: {text: text} = {}
+            for owner_key in self.imported_enum_owners.keys():
+                if owner_key != local_name:
+                    kept_owners[owner_key] = self.imported_enum_owners[owner_key]
+            self.imported_enum_owners = kept_owners
+        if self.imported_enum_symbol_ids.contains_key(local_name):
+            var kept_ids: {text: i64} = {}
+            for id_key in self.imported_enum_symbol_ids.keys():
+                if id_key != local_name:
+                    kept_ids[id_key] = self.imported_enum_symbol_ids[id_key]
+            self.imported_enum_symbol_ids = kept_ids
+        if self.materialized_payload_bindings.contains_key(local_name):
+            var kept_bindings: {text: text} = {}
+            for binding_key in self.materialized_payload_bindings.keys():
+                if binding_key != local_name:
+                    kept_bindings[binding_key] = self.materialized_payload_bindings[binding_key]
+            self.materialized_payload_bindings = kept_bindings
+
+    me register_imported_symbol(imported_index: i64, imported_mod_name: text, imported_name: text, local_name: text, import_span: Span, materialize_enum: bool):
+        val selected_category = self.register_imported_symbol_selected_v1(
+            imported_index, imported_mod_name, imported_name, local_name, import_span, materialize_enum)
+
+    me register_imported_symbol_selected_v1(imported_index: i64, imported_mod_name: text, imported_name: text, local_name: text, import_span: Span, materialize_enum: bool) -> text:
+        # Keep the recursive import/materialization boundary scalar. Passing a
+        # retained ModuleSurface by value through nested native calls can copy
+        # stale array projections; every caller supplies its validated physical
+        # index and this owner reloads the canonical frozen surface once.
+        if imported_index < 0 or imported_index >= self.module_surfaces.surfaces.len():
+            self.error("invalid imported module surface index {imported_index} for `{imported_name}`", import_span)
+            return ""
+        val imported_mod: ModuleSurface = self.module_surfaces.surfaces[imported_index]
+        if imported_mod.physical_index != imported_index or
+           imported_mod.generation != self.module_surfaces.generation:
+            self.error("stale imported module surface index {imported_index} for `{imported_name}`", import_span)
+            return ""
+        # RISDONE (2026-08-21): registering one (declaring module, imported
+        # name, local name, materialize_enum) tuple is idempotent within one
+        # IMPORTER -- every branch below re-checks `already_bound` /
+        # `contains_key` before it writes -- but a repeat still re-runs the six
+        # surface name scans and re-descends the whole field / method / payload
+        # subtree underneath it. That re-descent is the cost the RIS split
+        # located: driver.spl spent 377 s of its 427 s HIR inside
+        # `materialize_imported_field_dependency` while issuing 8,284
+        # registrations for a much smaller distinct set
+        # (doc/08_tracking/bug/hir_phase_per_module_cost_2026-08-21.md).
+        #
+        # The memo is owned by ONE importer and dropped as soon as
+        # `module_filename` names a different module: the body writes into the
+        # importing module's symbol table, so unlike `explicit_dep_target_memo`
+        # (a pure function of the frozen registry) it is NOT phase-invariant
+        # and must never be shared across importers.
+        #
+        # A key is recorded only AFTER the body returns, never before. Marking
+        # on entry would have been a cheap re-entrancy breaker, but it would
+        # also mark tuples whose body bailed out early against an in-progress
+        # guard (`imported_type_methods_in_progress`) without finishing --
+        # those must stay retryable, exactly as they are today. Cycles keep
+        # being broken by the existing guards; this memo only removes repeats
+        # of a registration that already ran to completion.
+        if self.registered_import_memo_owner != self.module_filename or self.registered_import_memo_generation_v1 != self.module_surfaces.generation:
+            val fresh_registered_import_memo: {text: bool} = {}
+            self.registered_import_memo = fresh_registered_import_memo
+            self.registered_import_memo_owner = self.module_filename
+            self.registered_import_memo_generation_v1 = self.module_surfaces.generation
+            self.registered_import_memo_keys = []
+            self.registered_import_memo_categories_v1 = []
+            self.registered_import_memo_hash_buckets = []
+            self.registered_import_memo_hash_next = []
+            self.registered_import_memo_hash_mask = 0
+            self.transitive_bare_names = []
+            self.transitive_bare_owners = []
+            # The three transitive arrays are parallel rows. Leaving the ids
+            # behind made row N of the next importer read an id of the
+            # previous one (begin_module already resets all three).
+            self.transitive_bare_ids = []
+        if materialize_enum:
+            self.supersede_transitive_bare_type(local_name)
+        val registered_enum_tag = if materialize_enum: " E" else: " -"
+        val registered_scope = if self.registering_lexical_import: " scope=" + self.symbols.current_scope.id.to_string() else: ""
+        val registration_key = imported_mod.module_name + " " + imported_name + " " + local_name + registered_enum_tag + registered_scope
+        # A function-scope binding can disappear while the importer memo survives.
+        val bound_now = self.import_binding_or_invalid(local_name).is_valid()
+        val registered_key = registration_key + self.import_binding_memo_identity_v1(local_name)
+        val memo_row = self.registered_import_memo_position_v1(registered_key, bound_now)
+        if memo_row >= 0 and memo_row < self.registered_import_memo_categories_v1.len():
+            self.registered_import_skip_count = self.registered_import_skip_count + 1
+            hir_phase_profile_count_imported_symbol_skip()
+            return self.registered_import_memo_categories_v1[memo_row]
+        val selected_category = self.register_imported_symbol_inner(
+            imported_index, imported_mod_name, imported_name, local_name,
+            import_span, materialize_enum)
+        val bound_symbol = self.import_binding_or_invalid(local_name)
+        if bound_symbol.is_valid() and self.symbols.symbols.has(bound_symbol.id):
+            val declaration_authority = module_surface_declaration_authority_lookup_typed_v1(
+                imported_mod.declaration_authority_index, imported_name, selected_category)
+            if declaration_authority.found:
+                var bind_target_matches = true
+                val qual_type_id = self.symbols.lookup_qualified_type_raw(
+                    declaration_authority.declaring_module, declaration_authority.source_name)
+                if qual_type_id >= 0 and qual_type_id != bound_symbol.id:
+                    bind_target_matches = false
+                else:
+                    val bound_sym: HirSymbol = self.symbols.symbols[bound_symbol.id]
+                    if bound_sym.declaration_modifier_v1 != "" and bound_sym.declaration_owner_v1 != "" and
+                            hir_symbol_owner_module(bound_sym.declaration_owner_v1) != hir_symbol_owner_module(declaration_authority.declaring_module):
+                        bind_target_matches = false
+                if bind_target_matches:
+                    val bound_origin = self.symbols.bind_declaration_origin_v1(
+                        bound_symbol, declaration_authority.declaring_module,
+                        declaration_authority.source_name, declaration_authority.source_modifier,
+                        declaration_authority.source_path, declaration_authority.projection_key)
+                    if bound_origin.is_err():
+                        self.error(bound_origin.unwrap_err(), import_span)
+        # Record misses too. A changed binding state must replace the old
+        # scalar memo state so a later scope pop still triggers registration.
+        self.registered_import_memo_record_selected_v1(
+            registration_key + self.import_binding_memo_identity_v1(local_name),
+            self.import_binding_or_invalid(local_name).is_valid(), selected_category)
+        selected_category
+
+    fn import_binding_memo_identity_v1(local_name: text) -> text:
+        var scope_id = self.symbols.current_scope.id
+        if not self.registering_lexical_import:
+            val selected_scope = self.symbols.lookup_binding_scope_raw_v1(local_name)
+            if selected_scope >= 0: scope_id = selected_scope
+        val id = self.import_binding_or_invalid(local_name)
+        val version = self.symbols.binding_version_v1(scope_id, local_name)
+        # Include the write scope as well as the found scope: a later lexical
+        # shadow must not reuse an outer binding's registration receipt.
+        " registry={self.module_surfaces.generation} write={self.symbols.current_scope.id} binding={scope_id}:{id.id}:{version}"
+
+    me registered_import_memo_position_v1(key: text, bound_now: bool) -> i64:
+        """Probe scalar hash chains; class-field Dict membership is unreliable
+        in Stage-2 native codegen."""
+        if self.registered_import_memo_hash_buckets.len() == 0:
+            return -1
+        val bucket = hash_text(key) & self.registered_import_memo_hash_mask
+        val wanted = if bound_now: key + " 1" else: key + " 0"
+        var index = self.registered_import_memo_hash_buckets[bucket]
+        var visited = 0
+        while index >= 0 and index < self.registered_import_memo_keys.len() and
+                index < self.registered_import_memo_hash_next.len() and visited < self.registered_import_memo_keys.len():
+            if self.registered_import_memo_keys[index] == wanted:
+                return index
+            index = self.registered_import_memo_hash_next[index]
+            visited = visited + 1
+        -1
+
+    me registered_import_memo_lookup(key: text, bound_now: bool) -> bool:
+        self.registered_import_memo_position_v1(key, bound_now) >= 0
+
+    me registered_import_memo_record(key: text, bound_now: bool):
+        self.registered_import_memo_record_selected_v1(key, bound_now, "")
+
+    me registered_import_memo_record_selected_v1(key: text, bound_now: bool, category: text):
+        """Replace an earlier state for this tuple or append a new scalar key.
+        Keep the legacy Dict in lockstep for its test-visible length."""
+        if self.registered_import_memo_hash_buckets.len() == 0:
+            val memo_bucket_count: i64 = 4096
+            self.registered_import_memo_hash_mask = memo_bucket_count - 1
+            var fill = 0
+            while fill < memo_bucket_count:
+                self.registered_import_memo_hash_buckets = self.registered_import_memo_hash_buckets.push(-1)
+                fill = fill + 1
+        val bucket = hash_text(key) & self.registered_import_memo_hash_mask
+        val state_key = if bound_now: key + " 1" else: key + " 0"
+        val old_key = if bound_now: key + " 0" else: key + " 1"
+        var index = self.registered_import_memo_hash_buckets[bucket]
+        while index >= 0:
+            if self.registered_import_memo_keys[index] == old_key:
+                self.registered_import_memo_keys[index] = state_key
+                self.registered_import_memo_categories_v1[index] = category
+                self.registered_import_memo[key] = bound_now
+                return
+            if self.registered_import_memo_keys[index] == state_key:
+                self.registered_import_memo_categories_v1[index] = category
+                self.registered_import_memo[key] = bound_now
+                return
+            index = self.registered_import_memo_hash_next[index]
+        self.registered_import_memo_hash_next = self.registered_import_memo_hash_next.push(
+            self.registered_import_memo_hash_buckets[bucket])
+        self.registered_import_memo_hash_buckets[bucket] = self.registered_import_memo_keys.len()
+        self.registered_import_memo_keys = self.registered_import_memo_keys.push(state_key)
+        self.registered_import_memo_categories_v1.push(category)
+        self.registered_import_memo[key] = bound_now
+
+    me ensure_surface_name_index(imported_mod: ModuleSurface) -> text:
+        """NAMEIDX: build the name -> position index of one frozen surface on
+        first use (one sweep per declaration-kind array) and return the
+        surface key every probe is prefixed with. Keyed on the frozen
+        registry only, so it is shared across importers and never cleared."""
+        val surface_key = "{self.module_surfaces.generation} {imported_mod.physical_index}"
+        if not self.name_index_built_lookup(surface_key):
+            self.name_index_build_count = self.name_index_build_count + 1
+            self.index_surface_names(surface_key + " C ", imported_mod.composite_names)
+            self.index_surface_names(surface_key + " E ", imported_mod.enum_names)
+            self.index_surface_names(surface_key + " T ", imported_mod.trait_names)
+            self.index_surface_names(surface_key + " A ", imported_mod.type_alias_names)
+            self.index_surface_names(surface_key + " F ", imported_mod.callable_names)
+            self.index_surface_names(surface_key + " K ", imported_mod.constant_names)
+            self.name_index_built_record(surface_key)
+        surface_key
+
+    me name_index_built_lookup(surface_key: text) -> bool:
+        """Scalar-chain membership probe for the per-surface NAMEIDX built
+        set. Never reads the {text: bool} Dict: contains_key on it
+        mis-reports under Stage-2 native codegen (BOOT-20 2026-09-18, the
+        driver.spl 9h/100%-CPU/flat-RSS wedge)."""
+        if self.name_index_built_buckets.len() == 0:
+            return false
+        val bucket = hash_text(surface_key) & self.name_index_built_mask
+        var index = self.name_index_built_buckets[bucket]
+        while index >= 0:
+            if self.name_index_built_keys[index] == surface_key:
+                return true
+            index = self.name_index_built_next[index]
+        false
+
+    me name_index_built_record(surface_key: text):
+        """Append one built surface key to the scalar chain set; the legacy
+        Dict is written in lockstep for shape compatibility."""
+        if self.name_index_built_buckets.len() == 0:
+            # 1024 buckets: one per frozen surface at most, built once per
+            # lowerer (the set is keyed on the registry generation).
+            val built_bucket_count: i64 = 1024
+            self.name_index_built_mask = built_bucket_count - 1
+            var fill = 0
+            while fill < built_bucket_count:
+                self.name_index_built_buckets = self.name_index_built_buckets.push(-1)
+                fill = fill + 1
+        val bucket = hash_text(surface_key) & self.name_index_built_mask
+        self.name_index_built_next = self.name_index_built_next.push(
+            self.name_index_built_buckets[bucket])
+        self.name_index_built_buckets[bucket] = self.name_index_built_keys.len()
+        self.name_index_built_keys = self.name_index_built_keys.push(surface_key)
+        self.name_index_built[surface_key] = true
+
+    me index_surface_names(prefix: text, names: [text]):
+        var position = 0
+        while position < names.len():
+            val key = prefix + names[position]
+            # First occurrence wins: identical to the linear scan's first hit.
+            self.name_index_put(key, position)
+            position = position + 1
+
+    me name_index_lookup(key: text) -> i64:
+        """Slot of `key` in the scalar NAMEIDX chain table, or -1. Never
+        reads the {text: i64} Dict: contains_key on it mis-reports both ways
+        under Stage-2 native codegen (BOOT-20 2026-09-18, the driver.spl
+        9h/100%-CPU/flat-RSS wedge)."""
+        if self.name_index_hash_buckets.len() == 0:
+            return -1
+        val bucket = hash_text(key) & self.name_index_hash_mask
+        var index = self.name_index_hash_buckets[bucket]
+        while index >= 0:
+            if self.name_index_keys[index] == key:
+                return index
+            index = self.name_index_hash_next[index]
+        -1
+
+    me name_index_put(key: text, position: i64):
+        """First-occurrence-wins insert into the scalar NAMEIDX table. The
+        legacy Dict is written in lockstep so its shape stays spec-visible."""
+        if self.name_index_lookup(key) >= 0:
+            return
+        if self.name_index_hash_buckets.len() == 0:
+            # 4096 buckets, built once per lowerer: the table is keyed on the
+            # frozen registry and never cleared, and chains absorb the full
+            # declaration volume of the stage-3 closure.
+            val index_bucket_count: i64 = 4096
+            self.name_index_hash_mask = index_bucket_count - 1
+            var fill = 0
+            while fill < index_bucket_count:
+                self.name_index_hash_buckets = self.name_index_hash_buckets.push(-1)
+                fill = fill + 1
+        val bucket = hash_text(key) & self.name_index_hash_mask
+        self.name_index_hash_next = self.name_index_hash_next.push(
+            self.name_index_hash_buckets[bucket])
+        self.name_index_hash_buckets[bucket] = self.name_index_keys.len()
+        self.name_index_keys = self.name_index_keys.push(key)
+        self.name_index_positions_values = self.name_index_positions_values.push(position)
+        self.name_index_positions[key] = position
+
+    fn surface_name_position(surface_key: text, kind: text, name: text) -> i64:
+        """Position of `name` in the `kind` array of the indexed surface, or -1.
+        Answered from the scalar chain table; the Dict is never consulted
+        (BOOT-20 2026-09-18: the native-path Dict.get caveat)."""
+        val key = surface_key + " " + kind + " " + name
+        val slot = self.name_index_lookup(key)
+        if slot >= 0:
+            return self.name_index_positions_values[slot]
+        -1
+
+    me record_imported_member_visibility(imported_mod: ModuleSurface, composite: ModuleSurfaceComposite, canonical_name: text, local_name: text):
+        # One scope verdict per imported composite; only denials are stored.
+        # Test importers see private members too (owner decision 2026-11-13:
+        # "test is special, can access"), by the same predicate as the
+        # private-fn import rule (`private_import_is_test_importer`).
+        if private_import_is_test_importer(self.module_filename):
+            return
+        val requester_package = module_surface_package_name_from_name(module_logical_name_from_path(self.module_filename))
+        val scope = member_access_scope_for_modules(
+            self.module_filename, requester_package, imported_mod.canonical_path,
+            module_surface_package_name(imported_mod), imported_mod.friends,
+            imported_mod.internal_exports.contains(composite.name))
+        var visibilities: [Visibility] = []
+        for raw_field in composite.fields:
+            val field: ModuleSurfaceField = raw_field
+            visibilities = visibilities.push(field.visibility)
+            if not member_visibility_allows(field.visibility, scope):
+                self.member_field_denied["{canonical_name}#{field.name}"] = true
+                self.member_field_denied["{local_name}#{field.name}"] = true
+        if not aggregate_constructor_visibility_allows(visibilities, scope):
+            self.member_ctor_denied[canonical_name] = true
+            self.member_ctor_denied[local_name] = true
+
+    me register_imported_symbol_inner(imported_index: i64, imported_mod_name: text, imported_name: text, local_name: text, import_span: Span, materialize_enum: bool) -> text:
+        var selected_category = ""
+        val imported_mod: ModuleSurface = self.module_surfaces.surfaces[imported_index]
+        hir_phase_profile_count_imported_symbol()
+        # A frozen facade can carry a materialized declaration payload for a
+        # re-export in its ordinary name/value arrays.  Those arrays make the
+        # facade LOOK like the declaration owner, so probing them before the
+        # frozen export-origin index binds the symbol to the facade and loses
+        # the real terminal.  In the full Stage-3 closure that made split
+        # facades such as mir_data/core.ast/std.io_runtime resolve under the
+        # seed's flat namespace but disappear under self-hosted HIR lowering.
+        #
+        # Route every non-terminal origin before the kind scans below.  A
+        # direct export has the exact same physical owner and spelling and is
+        # deliberately left on the existing path.  The recursive call is
+        # bounded by the already-frozen origin graph; invalid origins fail
+        # closed instead of silently manufacturing a facade-owned symbol.
+        val routed_origin = hir_export_origin_lookup_v1(
+            self.module_surfaces, imported_mod, imported_name)
+        if routed_origin.found:
+            val routed_index = hir_export_origin_surface_index(
+                self.module_surfaces, routed_origin.owner_module)
+            if routed_index < 0 or routed_index >= self.module_surfaces.surfaces.len():
+                self.error(
+                    "invalid export origin `{routed_origin.owner_module}::{routed_origin.source_name}` for `{imported_mod.module_name}::{imported_name}`",
+                    import_span)
+                return selected_category
+            if routed_index != imported_index or routed_origin.source_name != imported_name:
+                val routed_surface: ModuleSurface = self.module_surfaces.surfaces[routed_index]
+                selected_category = self.register_imported_symbol_selected_v1(
+                    routed_index, routed_surface.preferred_registry_name,
+                    routed_origin.source_name, local_name, import_span,
+                    materialize_enum)
+                # Type projection may still be expressed through the facade
+                # spelling. Publish that qualified alias after the terminal
+                # registration, matching the legacy chase path below.
+                val terminal_type = self.symbols.lookup_qualified_type_raw(
+                    routed_surface.module_name, routed_origin.source_name)
+                if terminal_type >= 0:
+                    self.symbols.bind_qualified_type(
+                        imported_mod.module_name, imported_name,
+                        SymbolId(id: terminal_type))
+                return selected_category
+        val scan_started = hir_phase_profile_now()
+        # NAMEIDX: six Dict probes against the per-surface name index instead
+        # of six linear sweeps of the surface's name arrays per registration.
+        val surface_key = self.ensure_surface_name_index(imported_mod)
+        var composite_position = self.surface_name_position(surface_key, "C", imported_name)
+        var enum_position = self.surface_name_position(surface_key, "E", imported_name)
+        var trait_position = self.surface_name_position(surface_key, "T", imported_name)
+        var alias_position = self.surface_name_position(surface_key, "A", imported_name)
+        var callable_position = self.surface_name_position(surface_key, "F", imported_name)
+        var constant_position = self.surface_name_position(surface_key, "K", imported_name)
+        # CHAINTABLE-HARDEN (cycle-36 sweep): a false negative from the
+        # NAMEIDX chain tables must not silently drop the registration into
+        # the facade-chase else branch -- re-derive a six-miss from the
+        # authoritative name arrays (same family as surface_declares_item_
+        # indexed, 30ff1033526).
+        if composite_position < 0 and enum_position < 0 and trait_position < 0 and
+                alias_position < 0 and callable_position < 0 and constant_position < 0 and
+                module_surface_declares_item(imported_mod, imported_name):
+            composite_position = module_surface_name_position(imported_mod.composite_names, imported_name)
+            enum_position = module_surface_name_position(imported_mod.enum_names, imported_name)
+            trait_position = module_surface_name_position(imported_mod.trait_names, imported_name)
+            alias_position = module_surface_name_position(imported_mod.type_alias_names, imported_name)
+            callable_position = module_surface_name_position(imported_mod.callable_names, imported_name)
+            constant_position = module_surface_name_position(imported_mod.constant_names, imported_name)
+        hir_phase_profile_add(HIR_PROF_RIS_SCAN, scan_started)
+        # Record the declaration branch before transparent aliases recurse.
+        if composite_position >= 0:
+            val selected_composite: ModuleSurfaceComposite = imported_mod.composite_values[composite_position]
+            selected_category = selected_composite.kind
+        else:
+            selected_category = if enum_position >= 0: "enum"
+                elif trait_position >= 0: "trait"
+                elif alias_position >= 0: "type_alias"
+                elif callable_position >= 0: "function"
+                elif constant_position >= 0: "constant"
+                else: ""
+        if self.registering_lexical_import and (composite_position >= 0 or
+                enum_position >= 0 or trait_position >= 0 or alias_position >= 0):
+            # Materialization belongs to the declaration owner, not the local
+            # spelling. Enum payload/definition tables persist across lexical
+            # scopes and must never use a shadowing alias as their global key.
+            val canonical_local = imported_mod.module_name + "::" + imported_name
+            self.registering_lexical_import = false
+            self.register_imported_symbol(imported_index, imported_mod_name,
+                imported_name, canonical_local, import_span, materialize_enum)
+            self.registering_lexical_import = true
+            val canonical_id = self.symbols.lookup_qualified_type_raw(
+                imported_mod.module_name, imported_name)
+            if canonical_id < 0:
+                self.error("lexical imported type `{local_name}` has no declaration owner", import_span)
+                return selected_category
+            self.symbols.bind_local_type_if_free(local_name, SymbolId(id: canonical_id))
+            if enum_position >= 0 and materialize_enum:
+                val lexical_enum = hir_surface_enum_to_enum(
+                    imported_mod.enum_values[enum_position])
+                self.register_enum_unit_patterns(lexical_enum, local_name)
+                for raw_variant in lexical_enum.variants:
+                    # ANY-transport hazard sweep round 3: annotated rebind.
+                    # `hir_surface_enum_to_enum` returns a ParserEnum, so these
+                    # are 5-field parser `Variant`s; a `HirVariant` (6-field)
+                    # annotation made native code read past the object.
+                    val variant: Variant = raw_variant
+                    self.enum_variant_names[variant.name] = true
+            return selected_category
+        if composite_position >= 0:
+            val composite = imported_mod.composite_values[composite_position]
+            val existing_id = self.import_binding_or_invalid(local_name)
+            val already_bound = existing_id.is_valid()
+            var same_owner = false
+            if already_bound and self.symbols.symbols.has(existing_id.id):
+                val existing: HirSymbol = self.symbols.symbols[existing_id.id]
+                if val existing_owner = existing.defining_module:
+                    same_owner = existing_owner == imported_mod.module_name
+            if already_bound and not same_owner:
+                val qualified_local = "{imported_mod.module_name}::{imported_name}"
+                if local_name == qualified_local:
+                    return selected_category
+                self.register_imported_symbol(
+                    imported_mod.physical_index, imported_mod_name,
+                    imported_name, qualified_local, import_span,
+                    materialize_enum)
+                return selected_category
+            # MATCHRET (2026-08-22): this was `val kind = match composite.kind:`
+            # with `return` inside two arms. On the seed interpreter a
+            # match-EXPRESSION whose arm returns leaves the frame in a mode
+            # where EVERY later statement costs ~10 ms (a scalar `val` went
+            # 0.05 ms -> 12 ms measured by bisecting this function with the
+            # RIS profile slots), which was ~100 of the ~120 ms a first-time
+            # composite registration cost. Same diagnostics, same order;
+            # only the early-exit is hoisted out of the expression.
+            if composite.kind == "actor":
+                self.error("imported actor `{imported_name}` has no HIR SymbolKind surface mapping", import_span)
+                return selected_category
+            if composite.kind != "class" and composite.kind != "struct":
+                self.error("unknown imported composite kind `{composite.kind}` for `{imported_name}`", import_span)
+                return selected_category
+            val kind = if composite.kind == "class": SymbolKind.Class else: SymbolKind.Struct
+            val composite_define_started = hir_phase_profile_now()
+            # Canonical owner/name allocation precedes the local alias.  A
+            # second same-named class must never reuse the first short-name ID.
+            # Struct aliases and superseded transitive bindings must reuse
+            # their declaration too. Allocating by the new lexical spelling
+            # creates distinct IDs for one physical owner after rename.
+            val canonical_imported = self.symbols.lookup_qualified_type_raw(
+                imported_mod.module_name, imported_name)
+            if canonical_imported >= 0:
+                if not self.symbols.symbols.has(canonical_imported):
+                    self.error("imported composite `{imported_name}` has a stale qualified declaration", import_span)
+                    return selected_category
+                val declaration: HirSymbol = self.symbols.symbols[canonical_imported]
+                if (declaration.id.id != canonical_imported or declaration.kind != kind or
+                    declaration.name != imported_name or
+                    hir_symbol_owner_module(declaration.defining_module ?? "") != hir_symbol_owner_module(imported_mod.module_name)):
+                    self.error("imported composite `{imported_name}` has a mismatched qualified declaration", import_span)
+                    return selected_category
+            val imported_type = if canonical_imported >= 0:
+                SymbolId(id: canonical_imported)
+            else:
+                val allocation_name = if kind == SymbolKind.Class:
+                    imported_name
+                else:
+                    local_name
+                self.symbols.define_with_binding(allocation_name, kind, nil, import_span, Visibility.Public, false, Some(imported_mod.module_name), kind != SymbolKind.Class)
+            hir_phase_profile_add(HIR_PROF_RIS_DEFINE, composite_define_started)
+            if not already_bound:
+                # Bind exactly the requested local spelling only when it has
+                # no competing short spelling.
+                self.symbols.bind_local_type_if_free(local_name, imported_type)
+            if canonical_imported < 0 and not already_bound and kind != SymbolKind.Class:
+                self.symbols.rename_symbol(imported_type, imported_name)
+            # Repeated visits to the same owner are not a reason to skip its
+            # qualified identity or dependency closure. Package prebinding can
+            # create the short symbol before an explicit/re-export import.
+            self.symbols.bind_qualified_type(imported_mod.module_name, imported_name, imported_type)
+            self.register_nominal_type_template(imported_type, composite.type_params, imported_mod.module_name)
+            # bug=module_static_unresolved_initializer_2026-10-24: the import
+            # surface carries the declaration's type parameters, so an
+            # imported non-generic record settles `var g = Imported(...)` /
+            # `Imported(f: v)` exactly like a local one (lowered_const_value_type).
+            if composite.type_params.len() == 0:
+                self.nongeneric_record_owners[imported_type.id] = true
+            # This field projection precedes method registration. Resolve the
+            # owner's constraints/defaults here, not later in the method path.
+            if not self.materialize_imported_owner_parameter_dependencies(
+                    imported_mod, imported_mod_name, composite.type_params, import_span, materialize_enum):
+                return selected_category
+            # A public composite field can name another type from the same
+            # defining module inside a container (`[Cell]`, `Cell?`, ...).
+            # Materialize those identities before lowering the field type so
+            # resolution is independent of the consumer's import item order.
+            val fields_started = hir_phase_profile_now()
+            for raw_field in composite.fields:
+                # ANY-transport hazard sweep round 3: annotated rebind.
+                val field: ModuleSurfaceField = raw_field
+                # Scalar projections keep the outer spelling only. Resolve
+                # its arguments in the field owner's scope before projection.
+                var argument_type = field.type_
+                if field.type_name != "":
+                    self.materialize_imported_composite_field_dependency(
+                        composite.type_params, imported_mod.physical_index, imported_mod_name, field.type_name,
+                        import_span, materialize_enum)
+                elif field.array_element_name != "":
+                    self.materialize_imported_composite_field_dependency(
+                        composite.type_params, imported_mod.physical_index, imported_mod_name, field.array_element_name,
+                        import_span, materialize_enum)
+                    argument_type = parser_type_kind_array_element(field.type_.kind, field.type_)
+                else:
+                    for dependency in parser_type_named_dependencies(field.type_):
+                        self.materialize_imported_composite_field_dependency(
+                            composite.type_params, imported_mod.physical_index, imported_mod_name, dependency,
+                            import_span, materialize_enum)
+                if field.type_name != "" or field.array_element_name != "":
+                    for argument in parser_type_kind_named_args(argument_type.kind):
+                        for dependency in parser_type_named_dependencies(argument):
+                            self.materialize_imported_composite_field_dependency(
+                                composite.type_params, imported_mod.physical_index, imported_mod_name, dependency,
+                                import_span, materialize_enum)
+            hir_phase_profile_add(HIR_PROF_RIS_FIELDS, fields_started)
+            val project_started = hir_phase_profile_now()
+            # Imported fields need the same owner binder scope as local fields.
+            val saved_parameters = self.prescan_type_parameters
+            self.prescan_type_parameters = {}
+            self.symbols.push_scope(ScopeKind.Class)
+            self.project_imported_owner_type_parameters(composite.type_params, imported_mod.module_name)
+            var imported_field_order: [text] = []
+            var imported_field_types: Dict<text, HirType> = {}
+            for raw_field in composite.fields:
+                val field: ModuleSurfaceField = raw_field
+                imported_field_order = imported_field_order.push(field.name)
+                imported_field_types[field.name] = self.imported_surface_type_projected(
+                    field.type_, field.type_name, field.array_element_name, imported_mod.module_name)
+            self.symbols.pop_scope()
+            self.prescan_type_parameters = saved_parameters
+            val canonical_composite_name = imported_mod.module_name + "." + imported_name
+            self.struct_field_types_by_name[canonical_composite_name] = imported_field_types
+            var required_fields: [RequiredInitFieldV1] = []
+            for raw_field in composite.fields:
+                val field: ModuleSurfaceField = raw_field
+                val field_schema_ok = composite.schema_facts_present and field.has_default_known and field.required_known
+                required_fields.push(hir_required_init_field_with_schema_v1(self.symbols,
+                    field.name, imported_field_types[field.name], field.has_default, field_schema_ok))
+                val f_handle = read_only_handle_spec(field.type_.kind)
+                if f_handle.0 != "":
+                    self.field_handle_capabilities[imported_type.id.to_text() + "." + field.name] = f_handle
+                    self.field_handle_capabilities[canonical_composite_name + "." + field.name] = f_handle
+                    self.field_handle_capabilities[imported_name + "." + field.name] = f_handle
+            var method_readiness: Dict<text, [text]> = {}
+            var method_param_names: Dict<text, [text]> = {}
+            var method_schema_ok = composite.schema_facts_present
+            for raw_impl in imported_mod.impls:
+                val impl_: ModuleSurfaceImpl = raw_impl
+                if parser_type_kind_named_name(impl_.type_.kind) == imported_name:
+                    for m_name in impl_.methods.keys():
+                        val m_callable: ModuleSurfaceCallable = impl_.methods[m_name]
+                        if m_callable.is_mutable and not m_callable.is_static:
+                            self.receiver_copy_mutable_method_keys[imported_name + "::" + m_name] = true
+                            self.receiver_copy_mutable_method_keys[canonical_composite_name + "::" + m_name] = true
+                        if not m_callable.schema_facts_present:
+                            method_schema_ok = false
+                        if m_callable.requires_ready_fields.len() > 0:
+                            method_readiness[m_name] = m_callable.requires_ready_fields
+                            var mpnames: [text] = []
+                            for raw_mp in m_callable.params:
+                                val mp: ModuleSurfaceParam = raw_mp
+                                mpnames.push(mp.name)
+                            method_param_names[m_name] = mpnames
+                        val m_ret_spec = read_only_handle_spec(m_callable.return_type.kind)
+                        if m_ret_spec.0 != "":
+                            self.callable_return_handles_by_name[imported_type.id.to_text() + "::" + m_name] = m_ret_spec
+                            self.callable_return_handles_by_name[canonical_composite_name + "::" + m_name] = m_ret_spec
+                            self.callable_return_handles_by_name[imported_name + "::" + m_name] = m_ret_spec
+            val eff_pub = if composite.effective_public_known:
+                composite.effective_public
+            else:
+                effective_visibility(composite.name, imported_mod.canonical_path, composite.is_public)
+            self.imported_required_init[imported_type.id] = RequiredInitClassV1(
+                name: canonical_composite_name, symbol_id: imported_type.id,
+                public: eff_pub,
+                async_enabled: composite.async_immutable,
+                async_fields: composite.async_immutable_fields,
+                tree: composite.tree,
+                fields: required_fields, span: composite.span,
+                schema_known: composite.schema_facts_present and method_schema_ok,
+                method_readiness: method_readiness,
+                method_param_names: method_param_names)
+            # bug=hir_imported_nominal_return_layout_not_transported_2026-11-12:
+            # record the imported struct in the NON-owning side table. The row
+            # is identity-only (imported_layout_row_v1.spl): a per-importer copy
+            # of every field was 30% of the encoded HIR and had no reader.
+            if kind == SymbolKind.Struct:
+                self.imported_layouts[imported_type] = hir_imported_struct_row_v1(
+                    imported_type, composite)
+            var imported_type_param_names: [text] = []
+            for raw_imported_tp in composite.type_params:
+                val imported_tp: ParserTypeParam = raw_imported_tp
+                imported_type_param_names = imported_type_param_names.push(imported_tp.name)
+            self.struct_type_param_names_by_name[canonical_composite_name] = imported_type_param_names
+            if self.enforce_member_visibility:
+                self.record_imported_member_visibility(imported_mod, composite, canonical_composite_name, local_name)
+            # Positional patterns need the same ordered fields as local records.
+            # Key by the proven declaration identity; aliases/contested bare
+            # spellings are resolved by the symbol owner at the use site.
+            val imported_record_owner = self.symbols.record_owner_identity_scalar_raw(imported_type.id)
+            if imported_record_owner != "":
+                self.struct_field_order_by_name[imported_record_owner] = imported_field_order
+            if not self.struct_field_types_by_name.has(imported_name):
+                self.struct_field_types_by_name[imported_name] = imported_field_types
+            hir_phase_profile_add(HIR_PROF_RIS_PROJECT, project_started)
+            self.register_imported_type_methods(imported_mod, imported_mod_name, imported_name, imported_type, import_span, materialize_enum)
+        elif enum_position >= 0:
+            val existing_enum_check = self.import_binding_or_invalid(local_name)
+            var enum_same_owner = false
+            if existing_enum_check.is_valid() and self.symbols.symbols.has(existing_enum_check.id):
+                val existing_enum_sym: HirSymbol = self.symbols.symbols[existing_enum_check.id]
+                if val existing_enum_owner = existing_enum_sym.defining_module:
+                    enum_same_owner = existing_enum_owner == imported_mod.module_name
+            if existing_enum_check.is_valid() and not enum_same_owner:
+                val qualified_local = "{imported_mod.module_name}::{imported_name}"
+                if local_name == qualified_local:
+                    return selected_category
+                self.register_imported_symbol(
+                    imported_mod.physical_index, imported_mod_name, imported_name,
+                    qualified_local, import_span, materialize_enum)
+                return selected_category
+            if materialize_enum:
+                val root_origin = HirMaterializedPayloadOrigin(
+                    found: true,
+                    module_name: hir_pkg_canonical_module_name(imported_mod.module_name),
+                    item_name: imported_name,
+                    item_kind: "enum",
+                    module_key: imported_mod_name)
+                if not self.claim_materialized_payload_binding(local_name, root_origin, import_span):
+                    # Two DISTINCT enums legitimately share one short name.
+                    # `compiler.frontend.core.aop::AdviceForm::enum` and
+                    # `compiler.mdsoc.weaving.advice_form::AdviceForm::enum`
+                    # are separate declarations that a module reaching both
+                    # (src/compiler/80.driver/driver.spl, transitively) must be
+                    # able to import. `materialized_payload_bindings` is keyed
+                    # on the LOCAL short name, so the second claimant could
+                    # only ever lose -- and losing meant a hard
+                    # `enum payload dependency `AdviceForm` conflicts` error
+                    # plus a bare `return` that left the second enum with no
+                    # symbol at all. A short-name collision is not a defect; it
+                    # only means the unqualified name is taken. Retry under the
+                    # module-qualified local name, exactly as
+                    # `materialize_imported_callable_declared_dependency` does
+                    # for signature dependencies -- that path binds
+                    # `{module}::{name}` and then `bind_qualified_type`, so the
+                    # loser stays reachable through the qualified lookup every
+                    # cross-module type resolution already consults.
+                    # Terminates after one retry: the qualified key cannot
+                    # collide with the short key, and the guard below refuses
+                    # to recurse when they are already equal.
+                    val qualified_local = "{imported_mod.module_name}::{imported_name}"
+                    # Qualified local already registered above; return category to satisfy `-> text`.
+                    if local_name == qualified_local: return selected_category
+                    if (hir_module_env_get("SIMPLE_HIR_PAYLOAD_LOOKUP_TRACE") ?? "") == "1":
+                        eprint("[hir-payload-shortname-collision] local={local_name} requalified={qualified_local} owner={imported_mod.module_name}")
+                    self.register_imported_symbol(
+                        imported_mod.physical_index, imported_mod_name, imported_name,
+                        qualified_local, import_span, materialize_enum)
+                    return selected_category
+            # CHAINWB (2026-09-01): split from a two-hop chain rooted at `self`.
+            val existing_enum_symbol_id = self.import_binding_or_invalid(local_name)
+            val already_bound = existing_enum_symbol_id.is_valid()
+            # Repeated imports in sibling scopes retain the materialized ID.
+            if materialize_enum and self.imported_enum_symbol_ids.contains_key(local_name):
+                val retained_id = self.imported_enum_symbol_ids[local_name]
+                self.symbols.bind_local_type_if_free(local_name, SymbolId(id: retained_id))
+            val imported_type = self.symbols.define(local_name, SymbolKind.Enum, nil, import_span, Visibility.Public, false, Some(imported_mod.module_name))
+            val enum_template: ModuleSurfaceEnum = imported_mod.enum_values[enum_position]
+            self.register_nominal_type_template(imported_type, enum_template.type_params, imported_mod.module_name)
+            if not already_bound:
+                self.symbols.rename_symbol(imported_type, imported_name)
+                self.symbols.bind_qualified_type(imported_mod.module_name, imported_name, imported_type)
+            if not self.materialize_imported_owner_parameter_dependencies(
+                    imported_mod, imported_mod_name, enum_template.type_params, import_span, materialize_enum):
+                return selected_category
+            # Directory-sibling prebinding can create the enum symbol before
+            # an explicit import reaches this branch.  Methods are a separate
+            # idempotent surface and must be registered on both paths; keeping
+            # this inside `not already_bound` silently routed calls such as
+            # imported `DbValue.to_text()` to generic enum stringification.
+            self.register_imported_type_methods(imported_mod, imported_mod_name, imported_name, imported_type, import_span, materialize_enum)
+            # A directory-sibling declaration-only prebind may already own the
+            # symbol. A later explicit import must still transition the enum
+            # into materialized state and close over its payload dependencies.
+            if materialize_enum and not self.imported_enums.contains_key(local_name):
+                val surface_enum = imported_mod.enum_values[enum_position]
+                self.imported_enums[local_name] = hir_surface_enum_to_enum(surface_enum)
+                self.imported_enum_owners[local_name] = imported_mod.module_name
+                self.imported_enum_symbol_ids[local_name] = imported_type.id
+                # BOOT-20-robust mirror: the Dict read-back under-reports
+                # under Stage-2 native codegen at scale; the [text] rows list
+                # is the house-verified-safe structure (see types.spl).
+                self.imported_enum_owner_rows.push("{local_name}\u001f{imported_mod.module_name}")
+                self.register_materialized_enum_payload_dependencies(imported_mod, imported_mod_name, surface_enum, import_span)
+        elif trait_position >= 0:
+            # CHAINWB (2026-09-01): split from a two-hop chain rooted at `self`.
+            val existing_trait_symbol_id = self.import_binding_or_invalid(local_name)
+            val already_bound = existing_trait_symbol_id.is_valid()
+            var trait_visibility = Visibility.Public
+            if self.registering_sibling_symbols:
+                if already_bound:
+                    if val existing_sym = self.symbols.get_symbol_raw(existing_trait_symbol_id.id):
+                        trait_visibility = existing_sym.visibility
+                else:
+                    trait_visibility = Visibility.Package
+            val imported_trait = self.symbols.define(local_name, SymbolKind.Trait, nil, import_span, trait_visibility, false, Some(imported_mod.module_name))
+            val trait_template: ModuleSurfaceTrait = imported_mod.trait_values[trait_position]
+            self.register_nominal_type_template(imported_trait, trait_template.type_params, imported_mod.module_name)
+            if not already_bound:
+                # Preserve the physical declaration name in the symbol while
+                # retaining local_name as its lookup key. Payload-closure
+                # collision identity must compare terminal items, not aliases.
+                self.symbols.rename_symbol(imported_trait, imported_name)
+                self.symbols.bind_qualified_type(imported_mod.module_name, imported_name, imported_trait)
+            if not self.materialize_imported_owner_parameter_dependencies(
+                    imported_mod, imported_mod_name, trait_template.type_params, import_span, materialize_enum):
+                return selected_category
+            if not self.imported_traits.contains_key(local_name):
+                self.imported_traits[local_name] = hir_surface_trait_to_trait(
+                    imported_mod.trait_values[trait_position], local_name)
+            var trait_method_readiness: Dict<text, [text]> = {}
+            var trait_method_params: Dict<text, [text]> = {}
+            var trait_schema_ok = true
+            var imp_assoc_names: [text] = []
+            for raw_imp_at in trait_template.assoc_types:
+                val imp_at: AssocTypeDecl = raw_imp_at
+                imp_assoc_names.push(imp_at.name)
+            for raw_tm in trait_template.methods:
+                val tm: ModuleSurfaceCallable = raw_tm
+                val tm_symbol_name = self.symbols.method_symbol_name(imported_trait, tm.name)
+                if not self.symbols.lookup_or_invalid(tm_symbol_name).is_valid():
+                    val tm_kind = if tm.is_static: SymbolKind.Function else: SymbolKind.Method
+                    self.materialize_imported_callable_type_dependencies_with_owner(
+                        imported_mod, imported_mod.preferred_registry_name,
+                        tm, import_span, materialize_enum, trait_template.type_params)
+                    val saved_imp_trait_assoc_names = self.swap_current_trait_assoc_names_in_place(imp_assoc_names)
+                    val saved_imp_trait_self = self.current_method_self_type
+                    self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(imported_trait, []), span: import_span))
+                    val tm_type = self.declared_imported_owner_callable_type(
+                        tm, imported_mod.module_name, imported_trait, trait_template.type_params)
+                    val tm_sym = self.symbols.define(tm_symbol_name, tm_kind, tm_type, import_span, Visibility.Public, false, Some(imported_mod.module_name))
+                    self.record_surface_call_arity_row(tm_sym.id, tm, not tm.is_static)
+                    if not tm_type.? and trait_template.type_params.len() == 0:
+                        val tm_declared_params = self.declared_imported_param_types_v1(
+                            tm, imported_mod.module_name, Some(imported_trait))
+                        self.symbols.mark_declared_callable_params_v1(tm_sym, tm_declared_params)
+                    self.current_method_self_type = saved_imp_trait_self
+                    val _ = self.swap_current_trait_assoc_names_in_place(saved_imp_trait_assoc_names)
+                if not tm.schema_facts_present:
+                    trait_schema_ok = false
+                if tm.requires_ready_fields.len() > 0:
+                    trait_method_readiness[tm.name] = tm.requires_ready_fields
+                    var tpnames: [text] = []
+                    for raw_tp in tm.params:
+                        val tp: ModuleSurfaceParam = raw_tp
+                        tpnames.push(tp.name)
+                    trait_method_params[tm.name] = tpnames
+                val tm_ret_spec = read_only_handle_spec(tm.return_type.kind)
+                if tm_ret_spec.0 != "":
+                    self.callable_return_handles_by_name[imported_trait.id.to_text() + "::" + tm.name] = tm_ret_spec
+                    self.callable_return_handles_by_name[imported_mod.module_name + "." + imported_name + "::" + tm.name] = tm_ret_spec
+                    self.callable_return_handles_by_name[imported_name + "::" + tm.name] = tm_ret_spec
+            if trait_method_readiness.len() > 0 or not trait_schema_ok:
+                self.imported_required_init[imported_trait.id] = RequiredInitClassV1(
+                    name: imported_mod.module_name + "." + imported_name,
+                    symbol_id: imported_trait.id,
+                    public: trait_template.is_public,
+                    async_enabled: false, async_fields: [], tree: "",
+                    fields: [], span: trait_template.span,
+                    schema_known: trait_schema_ok,
+                    method_readiness: trait_method_readiness,
+                    method_param_names: trait_method_params)
+            # lower_impl materializes defaults only when this trait is used.
+        elif alias_position >= 0:
+            # TAL3 (2026-08-04): an IMPORTED `type X = Y` alias was never entered
+            # into the importing module's symbol table, so every use of it in
+            # type position died with "unresolved type: X". This is the import-
+            # side twin of TAL2 below, which fixed the same asymmetry for a
+            # module's OWN aliases.
+            #
+            # The mechanism is `lookup(..).?`: it builds an Option<SymbolId>, and
+            # that Option's nil case does not survive the staged native ABI -- it
+            # reads as PRESENT even when the name is unbound. claim_materialized_
+            # payload_binding below already documents exactly this hazard and
+            # already uses lookup_or_invalid to dodge it ("Avoid constructing or
+            # unwrapping Option<SymbolId> on the staged native ABI").
+            #
+            # Why only aliases broke: the composite / enum / trait branches above
+            # call `define` UNCONDITIONALLY and use `already_bound` only to guard
+            # the rename, so a false "already bound" is harmless there. This
+            # branch guarded the DEFINE itself, so the false positive meant the
+            # alias was never defined at all.
+            #
+            # Repro (probe m4): module A declares `type Prov2Alias = Prov2Thing`
+            # and exports it; module B in a DIFFERENT directory does
+            # `use ...prov2.{Prov2Thing, Prov2Alias}` and annotates a parameter
+            # `v: Prov2Alias` -> "unresolved type: Prov2Alias". Stage-3 hit this
+            # as `unresolved type: Symbol` in backend/interpreter.spl, which
+            # imports `type Symbol = HirSymbol` from compiler.hir.hir_types.
+            #
+            # The guard itself is kept (not dropped in favour of an unconditional
+            # define): SymbolTable.define's first-write-wins list does not cover
+            # TypeAlias, so an alias cycle or a competing import could otherwise
+            # shadow the first binding.
+            #
+            # Binding the alias to its TARGET's declaration (rather than to a
+            # bare TypeAlias symbol with a nil type) is the other half of the
+            # fix. `define(.., SymbolKind.TypeAlias, nil, ..)` records the NAME
+            # but no type, so the name resolved and then every field access
+            # through it died with "runtime error: field access on nil receiver"
+            # -- the alias-shaped crash simply replaced the alias-shaped
+            # "unresolved type". Re-registering the alias under the target's own
+            # decl kind gives the local name a real type, so `v.field` and
+            # method dispatch behave exactly as they do through the target name.
+            #
+            # Only a bare named target that the SAME module declares as a
+            # NON-alias is followed. That keeps this strictly non-recursive (the
+            # re-entry can only land on a composite / enum / trait / callable /
+            # const branch, never back here), so an `type A = B` / `type B = A`
+            # cycle cannot spin. Generic and compound targets retain a lazy
+            # template below instead of pretending to be a nominal type.
+            val alias_decl: ModuleSurfaceTypeAlias = imported_mod.type_alias_values[alias_position]
+            val alias_target = parser_type_kind_named_name(alias_decl.type_.kind)
+            val alias_target_args = parser_type_kind_named_args(alias_decl.type_.kind)
+            if alias_decl.type_params.len() == 0 and alias_target != "" and alias_target_args.len() == 0:
+                if alias_target != imported_name and
+                   module_surface_name_position(imported_mod.type_alias_names, alias_target) < 0 and
+                   hir_module_declares_item(imported_mod, alias_target):
+                    val alias_owner = imported_mod.module_name
+                    self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, alias_target, local_name, import_span, materialize_enum)
+                    val target_type = self.symbols.lookup_qualified_type_raw(alias_owner, alias_target)
+                    if target_type >= 0:
+                        self.symbols.bind_qualified_type(alias_owner, imported_name, SymbolId(id: target_type))
+                    return selected_category
+            # CHAINWB (2026-09-01): split from a two-hop chain rooted at `self`.
+            val existing_alias_symbol_id = self.import_binding_or_invalid(local_name)
+            val already_bound = existing_alias_symbol_id.is_valid()
+            var alias_same_owner = false
+            if already_bound and self.symbols.symbols.has(existing_alias_symbol_id.id):
+                val existing_alias_sym: HirSymbol = self.symbols.symbols[existing_alias_symbol_id.id]
+                if val existing_alias_owner = existing_alias_sym.defining_module:
+                    alias_same_owner = existing_alias_owner == imported_mod.module_name
+            if already_bound and not alias_same_owner:
+                val qualified_local = "{imported_mod.module_name}::{imported_name}"
+                if local_name == qualified_local:
+                    return selected_category
+                self.register_imported_symbol(
+                    imported_mod.physical_index, imported_mod_name,
+                    imported_name, qualified_local, import_span,
+                    materialize_enum)
+                return selected_category
+            if not already_bound:
+                # Guard before define as well so an alias cycle or competing
+                # import skips template registration cleanly (SymbolTable.define
+                # also enforces first-write-wins for TypeAlias).
+                val imported_type = self.symbols.define(local_name, SymbolKind.TypeAlias, nil, import_span, Visibility.Public, false, Some(imported_mod.module_name))
+                self.symbols.rename_symbol(imported_type, imported_name)
+                self.symbols.bind_qualified_type(imported_mod.module_name, imported_name, imported_type)
+                self.register_type_alias_template(imported_type, alias_decl.type_, alias_decl.type_params, imported_mod.module_name)
+                # Publish the template before following its dependencies, so
+                # recursive aliases terminate registration and are diagnosed
+                # during expansion. Bind dependencies in the owner's scope.
+                var dependency_types: [Type] = [alias_decl.type_]
+                for parameter in alias_decl.type_params:
+                    if parameter.has_default:
+                        dependency_types = dependency_types.push(parameter.default)
+                for dependency_type in dependency_types:
+                    for raw_dependency in parser_type_named_dependencies(dependency_type):
+                        # The surface records `has_X` verbatim; the declared
+                        # step binds the stripped `X`, so the two lookups below
+                        # must ask for `X` too or an alias body spelled
+                        # `{text: has_X}` still false-warns (PR #8805 review).
+                        val dependency = hir_dependency_type_name(raw_dependency)
+                        var is_parameter = false
+                        for parameter in alias_decl.type_params:
+                            if parameter.name == dependency:
+                                is_parameter = true
+                        if not is_parameter and not hir_dependency_is_builtin_type(dependency):
+                            self.materialize_imported_callable_declared_dependency(imported_mod, imported_mod_name, dependency, import_span, materialize_enum)
+                            # Same three-step order as the field and callable
+                            # twins: the explicit sweep runs only when the
+                            # owner's OWN declaration did not bind the name.
+                            # Unconditional, this reported `[hir-callable-dep-
+                            # origin-unresolved] dependency=Value` for every
+                            # importer of compiler.common.runtime_value_v1,
+                            # whose `type ValueCaptureMap = {text: Value}` names
+                            # the enum declared ten lines above it (census r3).
+                            if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency) < 0:
+                                self.materialize_imported_callable_explicit_dependency(imported_mod, dependency, import_span, materialize_enum)
+                            if self.symbols.lookup_qualified_type_raw(imported_mod.module_name, dependency) < 0:
+                                self.materialize_imported_field_package_dependency(imported_index, dependency, import_span, materialize_enum)
+        elif callable_position >= 0:
+            # Repeated glob roots and physical module aliases can revisit the
+            # same local callable. Function symbols are not first-write-wins,
+            # so guard an exact repeat before define rather than accumulating
+            # duplicate rows. Do not suppress a different callable/module that
+            # intentionally competes for the same local alias.
+            val existing_id = self.import_binding_or_invalid(local_name)
+            var exact_repeat = false
+            if existing_id.is_valid() and self.symbols.symbols.has(existing_id.id):
+                val existing: HirSymbol = self.symbols.symbols[existing_id.id]
+                var same_owner = false
+                if val existing_owner = existing.defining_module:
+                    same_owner = existing_owner == imported_mod.module_name
+                val qualified_name = imported_mod.module_name + "." + imported_name
+                val same_source_name = (existing.name == qualified_name or
+                    (imported_name == local_name and existing.name == local_name))
+                exact_repeat = (existing.kind == SymbolKind.Function and
+                    same_owner and same_source_name)
+            if exact_repeat:
+                return selected_category
+            # Imported free functions have the same cross-module signature
+            # dependency requirement as imported methods.  Materialize the
+            # callable owner's explicit named imports before lowering the
+            # signature; otherwise a type such as OptimizationLevel imported
+            # by llvm_backend is queried in that owner's qualified scope
+            # before its alias exists.
+            self.materialize_imported_callable_type_dependencies(
+                imported_mod, imported_mod_name,
+                imported_mod.callable_values[callable_position], import_span,
+                materialize_enum)
+            val sig_started = hir_phase_profile_now()
+            val fn_type = self.declared_imported_surface_callable_type(
+                imported_mod.callable_values[callable_position],
+                imported_mod.module_name, nil)
+            hir_phase_profile_add(HIR_PROF_RIS_SIGTYPE, sig_started)
+            val define_started = hir_phase_profile_now()
+            val imported_fn_sym = self.symbols.define(local_name, SymbolKind.Function, fn_type, import_span, Visibility.Public, false, Some(imported_mod.module_name))
+            hir_phase_profile_add(HIR_PROF_RIS_DEFINE, define_started)
+            # Preserve the physical declaration name in the symbol while
+            # retaining local_name as the scope lookup key — the same policy
+            # the composite / enum / trait / type-alias branches apply above.
+            # Without it, an aliased import (`use m.{f as g}`) kept the alias
+            # as the stored/emitted name, so the call site referenced a callee
+            # no module defines (`read_env` vs the real `env_get` definition)
+            # and MIR/LLVM saw an undeclared symbol. Renaming under
+            # `not already_bound` matches the enum branch's guard exactly;
+            # skipped outright when the local name already IS the physical
+            # name (the common glob/selective path — this is a hot
+            # registration path and the rename would be a pure no-op).
+            if not existing_id.is_valid() and local_name != imported_name:
+                self.symbols.rename_symbol(imported_fn_sym, imported_name)
+            self.qualify_imported_function_symbol(imported_fn_sym, imported_mod.module_name, imported_name)
+            val imported_callable: ModuleSurfaceCallable = imported_mod.callable_values[callable_position]
+            if imported_callable.is_mutable and not imported_callable.is_method and not imported_callable.is_static:
+                self.free_me_function_symbols[imported_fn_sym.id] = true
+            if imported_callable.requires_ready_fields.len() > 0 or not imported_callable.schema_facts_present:
+                var c_param_names: [text] = []
+                for raw_cp in imported_callable.params:
+                    val cp: ModuleSurfaceParam = raw_cp
+                    c_param_names.push(cp.name)
+                self.imported_required_init[imported_fn_sym.id] = RequiredInitClassV1(
+                    name: imported_mod.module_name + "." + imported_name,
+                    symbol_id: imported_fn_sym.id,
+                    public: imported_callable.is_public,
+                    async_enabled: false, async_fields: [], tree: "",
+                    fields: [], span: imported_callable.span,
+                    schema_known: imported_callable.schema_facts_present,
+                    is_callable_contract: true,
+                    requires_ready_fields: imported_callable.requires_ready_fields,
+                    param_names: c_param_names)
+            val ret_handle_spec = read_only_handle_spec(imported_callable.return_type.kind)
+            if ret_handle_spec.0 != "":
+                self.callable_return_handles[imported_fn_sym.id] = ret_handle_spec
+                self.callable_return_handles_by_name[local_name] = ret_handle_spec
+                self.callable_return_handles_by_name[imported_name] = ret_handle_spec
+            # Candidate literals only become facts after selecting the physical
+            # standard-library declaration, never the importing alias.
+            val defaults = imported_callable.cooperative_tile_literal_defaults_v1
+            var trusted_tile_defaults = false
+            if defaults != "":
+                val owner = module_surface_fold_std_alias(imported_mod.module_name)
+                val path = imported_mod.canonical_path
+                trusted_tile_defaults = (imported_name == "tiles" and
+                    owner == "lib.gc_async_mut.gpu.tile_domain" and imported_mod.canonical_name == owner and
+                    path.ends_with("/src/lib/gc_async_mut/gpu/tile_domain.spl")) or
+                    ((imported_name == "gemm_region" or imported_name == "gemm_region_ready" or
+                    imported_name == "gemm_region_two_slot_ready" or imported_name == "gemm_region_two_slot_ready_cpu") and
+                    owner == "lib.gc_async_mut.gpu.tile" and imported_mod.canonical_name == owner and
+                    path.ends_with("/src/lib/gc_async_mut/gpu/tile.spl"))
+            if trusted_tile_defaults:
+                self.record_surface_tile_call_arity_row(imported_fn_sym.id, imported_callable)
+            else:
+                self.record_surface_call_arity_row(imported_fn_sym.id, imported_callable, false)
+            self.symbols.mark_generic_callable(imported_fn_sym, imported_callable.type_params.len())
+            self.prescan_imported_generic_function_return(imported_fn_sym, imported_callable, fn_type)
+            if not fn_type.?:
+                val declared_params = self.declared_imported_param_types_v1(
+                    imported_callable, imported_mod.module_name, None)
+                self.symbols.mark_declared_callable_params_v1(imported_fn_sym, declared_params)
+            # The authored operation owns its prepared implementation. Keep its
+            # caller-local binding separate from any user function of the same name.
+            if (imported_name == "store_region_ready" or imported_name == "store_region_ready_cpu") and
+                    not imported_callable.is_extern and
+                    imported_callable.params.len() == 4 and imported_callable.type_params.len() == 0 and
+                    (imported_mod.module_name == "std.gc_async_mut.gpu.tile" or imported_mod.module_name == "lib.gc_async_mut.gpu.tile"):
+                val canonical = "gemm_store_region_two_slot_ready"
+                val physical = if module_surface_name_position(imported_mod.callable_names, canonical) >= 0: canonical
+                    else: "gemm_store_region_two_slot_ready_cpu"
+                if module_surface_name_position(imported_mod.callable_names, physical) >= 0:
+                    self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                        physical, ":processing:tile:two-slot-store", 0, 9)
+            if (imported_name == "processing_submit_u32_query" or imported_name == "processing_submit_u32_query_ready") and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_scan" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_scan"):
+                val ready = imported_name == "processing_submit_u32_query_ready"
+                val physical = if ready: "processing_submit_u32_record_scan_ready" else: "processing_submit_u32_record_scan"
+                val alias = if ready: ":processing:u32-query:ready-submit" else: ":processing:u32-query:record-submit"
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span, physical, alias, 1, 5)
+                val empty_helper = if ready: "processing_submit_u32_empty_record_scan_ready" else: "processing_submit_u32_empty_record_scan"
+                if module_surface_name_position(imported_mod.callable_names, empty_helper) >= 0:
+                    val empty_alias = if ready: ":processing:u32-query:empty-ready-submit" else: ":processing:u32-query:empty-submit"
+                    self.register_processing_query_submit_target(imported_index, imported_mod, import_span, empty_helper, empty_alias, 1, 5)
+            if imported_name == "processing_submit_u32_reduction_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_reduce" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_reduce"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_reduce_projection_ready", ":processing:u32-query:reduction-submit", 0, 2)
+            if imported_name == "processing_submit_u32_window_sum_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_window_sum" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_window_sum"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_window_projection_ready", ":processing:u32-query:window-submit", 1, 5)
+            if imported_name == "processing_submit_f64_join_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_join" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_join"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_join_projection_ready", ":processing:f64-query:join-submit", 2, 8)
+            if imported_name == "processing_submit_u32_sort_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_sort_projection_ready", ":processing:u32-query:sort-submit", 1, 5)
+            if imported_name == "processing_submit_u32_top_k_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_top_k_projection_ready", ":processing:u32-query:top_k-submit", 1, 6)
+            if imported_name == "processing_submit_f64_sort_records_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_f64_rank" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_f64_rank"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_sort_records_projection_ready", ":processing:f64-record-query:sort-submit", 1, 6)
+            if imported_name == "processing_submit_text_sort_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_text_sort_projection_ready", ":processing:text-query:sort-submit", 1, 5)
+            if imported_name == "processing_submit_f64_top_k_records_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_f64_rank" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_f64_rank"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_top_k_records_projection_ready", ":processing:f64-record-query:top_k-submit", 1, 7)
+            if imported_name == "processing_submit_text_top_k_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_text_top_k_projection_ready", ":processing:text-query:top_k-submit", 1, 6)
+            if imported_name == "processing_submit_u32_distinct_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_distinct_projection_ready", ":processing:u32-query:distinct-submit", 1, 5)
+            if imported_name == "processing_submit_u32_join_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_join" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_join"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_join_projection_ready", ":processing:u32-query:join-submit", 2, 8)
+            if imported_name == "processing_submit_text_join_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_join" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_join"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_text_join_projection_ready", ":processing:text-query:join-submit", 2, 8)
+            if imported_name == "processing_submit_f64_distinct_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_distinct_projection_ready", ":processing:f64-query:distinct-submit", 1, 5)
+            if imported_name == "processing_submit_u32_group_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_group_count" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_group_count"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_group_projection_ready", ":processing:u32-query:group-submit", 0, 4)
+            if self.reference_origins_v1.enabled:
+                self.reference_origins_v1.record_imported_callable(
+                    imported_fn_sym.id, imported_mod.module_name, imported_name,
+                    local_name, import_span)
+        elif constant_position >= 0:
+            val imported_constant: ModuleSurfaceConst = imported_mod.constant_values[constant_position]
+            var imported_constant_type: HirType? = None
+            if imported_constant.has_type_:
+                # The type belongs to the declaration owner, including names
+                # nested in arrays and optionals. Reuse signature dependency
+                # projection; do not materialize or copy the initializer here.
+                for dependency in parser_type_named_dependencies(imported_constant.type_):
+                    self.materialize_imported_callable_dependency(
+                        imported_mod, imported_mod_name, dependency,
+                        import_span, materialize_enum)
+                imported_constant_type = Some(self.imported_surface_type(
+                    imported_constant.type_, imported_mod.module_name))
+            val imported_constant_symbol = self.symbols.define(local_name, SymbolKind.Const, imported_constant_type, import_span,
+                Visibility.Public, imported_constant.is_mutable,
+                Some(imported_mod.module_name))
+            self.record_scalar_default_const_v1(
+                imported_constant_symbol.id,
+                local_name,
+                not imported_constant.is_mutable and imported_constant.has_scalar_literal_v1,
+                imported_constant.scalar_literal_kind_v1,
+                imported_constant.scalar_literal_int_v1,
+                imported_constant.scalar_literal_float_v1,
+                imported_constant.scalar_literal_text_v1,
+                imported_constant.scalar_literal_bool_v1,
+                imported_constant.scalar_literal_suffix_v1,
+                false
+            )
+            if not imported_constant.has_type_ and imported_constant.has_inferred_type_:
+                for dependency in parser_type_named_dependencies(imported_constant.inferred_type_):
+                    self.materialize_imported_callable_dependency(
+                        imported_mod, imported_mod_name, dependency,
+                        import_span, materialize_enum)
+                val inferred_hir_type = self.imported_surface_type(
+                    imported_constant.inferred_type_, imported_mod.module_name)
+                if hir_const_type_settled(inferred_hir_type):
+                    self.record_imported_const_inferred_type(imported_constant_symbol.id, inferred_hir_type)
+            # Lexical aliases are lookup keys, never declaration identities.
+            if local_name != imported_name:
+                self.symbols.rename_symbol(imported_constant_symbol, imported_name)
+        else:
+            # Re-export facade chase: the imported module does not declare
+            # `imported_name` itself — it may re-export it (`export use
+            # backend.{name}`), e.g. std.env.types forwarding the rt_env_*
+            # externs from std.nogc_sync_mut.env.types. Without this, the
+            # import silently registered NOTHING and every use site died
+            # later with "unresolved name: rt_env_get" (native-build
+            # entry-closure path; parity case dynload_tagged_text).
+            # Primitive spellings such as text/i64/bool resolve before symbol
+            # lookup and cannot have a declaration or re-export owner. Use the
+            # same conservative guard as the dependency materialization twins.
+            # Capitalized/container spellings (Result/Option/Dict/Array/...)
+            # remain eligible: lower_named_kind lets an actual user declaration
+            # win before its fallback arm. This guard does not fix unresolved
+            # nominal container owners or suppress their genuine receipts.
+            if hir_dependency_is_builtin_type(hir_dependency_type_name(imported_name)):
+                return selected_category
+            val hop: HirReexportSource = self.find_reexport_source(
+                imported_mod.physical_index, imported_name)
+            # Retain the nominal return type and project scalar identities
+            # before entering recursive registration. An inferred carrier on
+            # the RC1 native producer read item_name at module_name's offset:
+            # dir_create_all arrived as nogc_sync_mut.io_runtime.
+            val source_found = hop.found
+            val source_index = hop.module_index
+            val source_item = hop.item_name
+            if (rt_env_get("SIMPLE_BOOTSTRAP_DIAG") ?? "") == "1":
+                eprint("[reexport-chase] mod={imported_mod_name} wanted={imported_name} imports={imported_mod.imports.len()} exports={imported_mod.exports.len()} found={source_found} mname={imported_mod.module_name} fns={imported_mod.callable_names.len()}")
+            if source_found:
+                if source_index >= 0:
+                    val source_registry_name = self.module_surfaces.surfaces[source_index].preferred_registry_name
+                    selected_category = self.register_imported_symbol_selected_v1(
+                        source_index, source_registry_name,
+                        source_item, local_name, import_span, materialize_enum)
+                    # Field/callable projection remains expressed in the
+                    # facade owner's qualified scope. The terminal register
+                    # above binds `terminal.module.Item`; publish the same type
+                    # identity as `facade.module.Item` so the caller's immediate
+                    # projected lookup does not lose a successfully chased
+                    # re-export (hir_types -> hir_definitions is the Stage-3
+                    # HirImpl/HirStaticAssert family).
+                    val terminal_module = self.module_surfaces.surfaces[source_index].module_name
+                    val terminal_type = self.symbols.lookup_qualified_type_raw(
+                        terminal_module, source_item)
+                    if terminal_type >= 0:
+                        self.symbols.bind_qualified_type(
+                            imported_mod.module_name, imported_name,
+                            SymbolId(id: terminal_type))
+            else:
+                # CHASEMISS (2026-09-03): this `else` did not exist. A failed
+                # re-export chase registered NOTHING and reported NOTHING, so
+                # an explicit `use facade.{Name}` for a name the facade only
+                # re-exports silently bound no symbol, and the failure did not
+                # surface until some later signature or field type died with a
+                # hard `unresolved type: Name` attributed to whichever module
+                # was being lowered -- an innocent importer three layers from
+                # the actual break. That is why this class stayed invisible:
+                # every diagnostic pointed at a victim, never at the facade.
+                #
+                # Same stance and wording as the materialization walk's
+                # `[hir-callable-dep-origin-unresolved]`/`[hir-payload-origin-
+                # unresolved]` receipts, which already announce an unresolvable
+                # owner ahead of the later hard error. This is a RECEIPT, not a
+                # fix: it does not resolve the name, it names the facade and
+                # item so the later fatal is attributable. Kept unconditional
+                # (not gated behind SIMPLE_BOOTSTRAP_DIAG) for exactly the
+                # reason PR #320 landed -- a diagnostic nobody turns on is a
+                # diagnostic that does not exist.
+                # Builtin-container spellings that NO module in this
+                # compilation declares (Option/Result/Dict/Map/HashMap) resolve
+                # in lower_named_kind without any registration, so a failed
+                # chase cannot change a lowering outcome -- same rule and
+                # evidence as the materialization walk's miss handlers
+                # (hir_dependency_is_builtin_type's docstring). Declared
+                # spellings and non-builtin names keep this receipt verbatim.
+                if hir_dependency_is_builtin_container(imported_name) and
+                        not hir_compilation_declares_nominal(self.module_surfaces, imported_name):
+                    return selected_category
+                # bug=undeclared_imported_symbols_census: staged diagnostic.
+                # Census non-zero (~1,226 sites), so a recorded warning by
+                # default; hard error under SIMPLE_STRICT_IMPORTS=1.
+                #
+                # Only for a name the importer actually wrote. A composite
+                # FIELD dependency is probed here as step one of three
+                # (materialize_imported_field_dependency_inner): the importer
+                # never named it in any `use`, and the explicit-import and
+                # package-sibling steps that follow may still resolve it. The
+                # diagnostic used to fire anyway, so a field type declared by
+                # a directory sibling was resolved AND reported as an
+                # undeclared import of the consumer
+                # (imported_composite_field_package_sibling_spec). A field
+                # type nothing resolves is still reported where it is used,
+                # as `unresolved type`; the stderr receipt below is unchanged.
+                if not self.registering_field_dependency:
+                    self.report_undeclared_import_v1(imported_mod.module_name, imported_name, local_name, import_span)
+                eprint("[hir-reexport-chase-unresolved] facade={imported_mod.module_name} item={imported_name} local={local_name} importer={self.module_filename}: the facade neither declares this name nor routes it through a resolvable re-export; nothing was registered and a later `unresolved type`/`unresolved name: {imported_name}` will be reported against an importing module instead")
+        selected_category
+
+    me report_undeclared_import_v1(module_name: text, imported_name: text, local_name: text, import_span: Span):
+        self.record_undeclared_import(local_name, module_name + "." + imported_name)
+        val undecl_msg = "`{imported_name}` is named in `use {module_name}.\{...\}` but that module neither declares nor re-exports it (importer {self.module_filename})"
+        if (env_get_opt("SIMPLE_STRICT_IMPORTS") ?? "") == "1":
+            self.error("[E-HIR-UNDECL-IMPORT-001] " + undecl_msg, import_span)
+        else:
+            self.warning("[W-HIR-UNDECL-IMPORT-001] " + undecl_msg, import_span)
+
+    # This alias cannot be spelled as a source identifier. Register it before
+    # completing caller HIR so closure naming and generic signature projection
+    # use the normal import owner and are part of the pre-expansion snapshot.
+    me register_processing_query_submit_target(imported_index: i64, surface: ModuleSurface, span: Span,
+            physical: text, alias: text, generic_count: i64, parameter_count: i64):
+        val origin = hir_export_origin_lookup_v1(self.module_surfaces, surface, physical)
+        if origin.found and (hir_export_origin_surface_index(self.module_surfaces, origin.owner_module) != imported_index or
+                origin.source_name != physical):
+            self.error("prepared record submit must be declared by the query owner", span)
+            return
+        val prior = self.import_binding_or_invalid(alias)
+        if prior.is_valid():
+            val existing = self.symbols.get_symbol(Some(prior))
+            if val symbol = existing:
+                if symbol.kind == SymbolKind.Function and symbol.defining_module == Some(surface.module_name) and
+                        (symbol.name == physical or symbol.name == surface.module_name + "." + physical):
+                    return
+            self.error("conflicting compiler binding for prepared record submit", span)
+            return
+        val position = module_surface_name_position(surface.callable_names, physical)
+        if position < 0:
+            self.error("prepared query declaration lacks its record submit implementation", span)
+            return
+        val target = surface.callable_values[position]
+        if target.is_extern or target.type_params.len() != generic_count or target.params.len() != parameter_count:
+            self.error("prepared record submit declaration has incompatible shape", span)
+            return
+        self.register_imported_symbol_selected_v1(imported_index, surface.preferred_registry_name,
+            physical, alias, span, false)
+
+    me report_reexport_chase_stats():
+        """Level-gated (SIMPLE_HIR_REEXPORT_STATS=1, default off) readout for the
+        re-export chase. Emitted every 200k calls so a non-terminating run still
+        shows its work rate; the counters are two i64 increments, so the gate
+        costs nothing beyond one env probe per reporting boundary."""
+        if self.reexport_chase_calls % 20000 != 0:
+            return
+        if (hir_module_env_get("SIMPLE_HIR_REEXPORT_STATS") ?? "") != "1":
+            return
+        eprint("[reexport-chase] calls={self.reexport_chase_calls} memo_hits={self.reexport_chase_memo_hits} memo={self.reexport_root_memo_index.len()}\n")
+
+    me try_register_bootstrap_global_symbol(name: text, span: Span) -> bool:
+        """Resolve one uniquely owned flat-global declaration.
+
+        SEED-PARITY (2026-10-20): this route used to be gated on
+        ambient_bootstrap_enabled() (SIMPLE_BOOTSTRAP=1), but the seed's flat
+        type/callable registry has NO such gate -- any name declared by
+        exactly one module surface in the import closure resolves from any
+        importing module, however that module was reached (direct, selective,
+        or merely transitive). Verified against src/compiler_rust (a type
+        used through a two-level import chain resolves; an unimported one
+        does not -- this fallback only sees loaded surfaces, matching that).
+        The phase-C cli row deliberately unsets SIMPLE_BOOTSTRAP for tool
+        invocations (dispatch-control hygiene), which silently disabled the
+        closure-wide fallback and surfaced as 33 hir-fatal modules whose
+        names live in transitively-loaded surfaces
+        (NetIfInfo, CapabilitySet, Widget-shaped facades). The gate's original
+        rationale was a bootstrap exemption for implicit declarations; the
+        name-directed unique-owner index below is pure visibility semantics,
+        and its cost is unchanged: it runs only for names that are otherwise
+        unbound, and ambiguity (anything but exactly one owner) still gives
+        up, exactly like the seed's tolerance."""
+        # The glob route answers `true` for a name that is already bound and
+        # checks the binding after every registration it performs, so a
+        # `false` here means `name` is still unbound.
+        if self.try_register_glob_reachable_symbol(name, span):
+            return true
+        # PKGIDX (2026-08-21): this runs per UNBOUND NAME in every function
+        # body, and the sweep it replaces had no early exit (it must prove the
+        # owner is unique), so the pass was O(bodies x names x registry). The
+        # index answers the same question from the name alone; a non-singleton
+        # owner list is exactly the old "ambiguous -> give up".
+        val owner_indices: [i64] = self.surface_decl_owner_indices(name)
+        if owner_indices.len() != 1:
+            return false
+        val matching_index: i64 = owner_indices[0]
+        val owner = self.module_surfaces.surfaces[matching_index]
+        val callable_pos = module_surface_name_position(owner.callable_names, name)
+        if callable_pos >= 0 and callable_pos < owner.callable_values.len():
+            if (self._hir_sibling_has_direct_named_placeholder_v1(owner) and
+                    self._hir_sibling_callable_named_placeholder_v1(owner, owner.callable_values[callable_pos])) or
+                    self._hir_sibling_callable_targets_placeholder_v1(owner, callable_pos):
+                return false
+        # BGS1 (2026-08-06): this is an IMPORT REGISTRATION performed LAZILY,
+        # from BODY lowering (types.spl:673 in lower_named_kind, and
+        # expressions.spl:394), not from Pass 0. Pass 0 sets
+        # `registering_import_symbols` for exactly the span of
+        # resolve_import_symbols (:1858-1861), and that flag makes
+        # declared_surface_callable_type return nil outright (:430-431) — so a
+        # top-level import NEVER lowers the imported type's METHOD SIGNATURES
+        # in the consumer's scope. This lazy path left the flag false, so
+        # register_imported_type_methods (:1336) DID lower them here, and any
+        # parameter/return type that the OWNER module imports but the CONSUMER
+        # does not have in scope died as "unresolved type: X".
+        #
+        # Stage 3 hit this as `unresolved type: ByteOrder`, 8x per use site, in
+        # driver/cache/cache_validator.spl and driver/watcher/watcher_client.spl.
+        # Both reach `ShbReader` through a FUNCTION-LOCAL `use`, which the parser
+        # DISCARDS outright (10.frontend/core/parser_stmts.spl:371 ->
+        # parse_use_stmt_inline, which returns a bare `pass`), so the name is
+        # unbound when the body is lowered and lands here. driver/shb/shb_cache.spl
+        # imports the SAME `ShbReader` at top level, goes through Pass 0 with the
+        # flag set, and does not fail. That asymmetry is the whole defect: the
+        # error depends on HOW a name was bound, not on what the code does with it.
+        #
+        # Saved and RESTORED rather than cleared: Pass 0 walks composite fields
+        # and lowers their types, which can re-enter lower_named_kind and arrive
+        # here with the flag ALREADY true; clearing it unconditionally would
+        # corrupt the in-progress Pass 0 registration.
+        # doc/08_tracking/bug/t3_full_bootstrap_stage3_unresolved_type_byteorder_cache_validator_2026-08-06.md
+        val saved_registering_import_symbols = self.registering_import_symbols
+        self.registering_import_symbols = true
+        self.register_imported_symbol(matching_index, owner.module_name, name, name, span, true)
+        self.registering_import_symbols = saved_registering_import_symbols
+        self.symbols.lookup_or_invalid(name).is_valid()
+
+    me resolve_module_key(name: text) -> text:
+        """Canonical modules_by_name key for an import path, or "".
+        Closure files register ONLY under path-derived names
+        (src/lib/nogc_sync_mut/io_runtime.spl -> lib.nogc_sync_mut.io_runtime;
+        a package __init__.spl carries a .__init__ suffix), while import lines
+        say std.io_runtime / nogc_sync_mut.io_runtime / std.common.json.
+        Try the literal key, then the package facade, the lib.-prefix mirror,
+        and the std.->lib. swap (each with .__init__)."""
+        if self.surface_index_for_name(name) >= 0:
+            return name
+        var cands: [text] = []
+        cands = cands.push(name + ".__init__")
+        cands = cands.push("lib." + name)
+        cands = cands.push("lib." + name + ".__init__")
+        if name.starts_with("std."):
+            val std_tail = name.substring(4)
+            val lib_tail = "lib." + std_tail
+            cands = cands.push(lib_tail)
+            cands = cands.push(lib_tail + ".__init__")
+            # std.X also flattens the concurrency-tier dirs (seed interpreter
+            # family-fallback order): std.mcp_sdk.server.method_detect
+            # registers as lib.nogc_sync_mut.mcp_sdk.server.method_detect.
+            for tier in SOURCE_ROOT_STD_FAMILY_ORDER_V1:
+                val tier_key = "lib." + tier + "." + std_tail
+                cands = cands.push(tier_key)
+                cands = cands.push(tier_key + ".__init__")
+                # Files reached via the src/std -> lib symlink derive their
+                # module name with the std. prefix (src/std/nogc_sync_mut/
+                # simd.spl -> std.nogc_sync_mut.simd) — try that spelling too.
+                val tier_std_key = "std." + tier + "." + std_tail
+                cands = cands.push(tier_std_key)
+                cands = cands.push(tier_std_key + ".__init__")
+        var ci = 0
+        while ci < cands.len():
+            if self.surface_index_for_name(cands[ci]) >= 0:
+                return cands[ci]
+            ci = ci + 1
+        ""
+
+    me resolve_module_key_relative(name: text, ctx_name: text, source_path: text = "") -> text:
+        """resolve_module_key, but first normalizes a RELATIVE module path
+        (".types", "..pkg.mod") against `ctx_name` — the canonical registered
+        key of the module the path appears IN.
+
+        resolve_module_key only knows absolute spellings (literal key, the
+        .__init__ facade, the lib.-prefix mirrors, the std.->lib. swap), so a
+        leading dot always misses there: the registry is keyed by path-derived
+        dotted names. Relative paths reach the re-export chase from two places
+        — `export use .types.{X}` written by hand, and `export X from types`,
+        which the parser emits as ".types" (e599a617d6ef).
+
+        A retained source path resolves the physical sibling before tier
+        normalization. Only a logical-only context uses the fallback below:
+        drop one trailing segment per leading dot, then splice the tail on.
+        hir_module_package_name drops exactly one segment per call and treats a
+        package facade's ".__init__" as that segment, which is the behaviour a
+        single dot needs — lib.a.easy_fix.__init__ + ".types" resolves to
+        lib.a.easy_fix.types, so a facade needs no special case."""
+        if self.library_mode != "" and library_mode_generic_import_v1(name):
+            val key = library_mode_import_key_v1(name, self.library_mode, ctx_name)
+            if key != "" and self.surface_index_for_name(key) >= 0: return key
+            return ""
+        if not name.starts_with("."):
+            if self.surface_index_for_name(name) >= 0:
+                return name
+            if self.surface_index_for_name(name + ".__init__") >= 0:
+                return name + ".__init__"
+            if name.starts_with("std."):
+                return self.resolve_module_key(name)
+            # Match `module_surface_resolve_relative_key` (where absolute lookup
+            # deliberately skips `lib.<name>`): for an un-dotted import (`use math`,
+            # `use provider`), prefer an explicit same-directory sibling over a
+            # `lib.<name>` mirror so Phase 1 and Phase 2 agree on the target surface.
+            if not name.contains(".") and (ctx_name != "" or source_path != ""):
+                val sibling_first = self.resolve_module_key_relative("." + name, ctx_name, source_path)
+                if sibling_first != "" and sibling_first != ctx_name:
+                    val sibling_first_index = self.surface_index_for_name(sibling_first)
+                    val importer_index = if ctx_name != "": self.surface_index_for_name(ctx_name) else: -1
+                    val importer_canon = if source_path != "": module_surface_canonical_path(source_path) else: ""
+                    if sibling_first_index >= 0 and (importer_index < 0 or sibling_first_index != importer_index) and (importer_canon == "" or self.module_surfaces.surfaces[sibling_first_index].canonical_path != importer_canon):
+                        return sibling_first
+            val absolute_key = self.resolve_module_key(name)
+            if absolute_key != "":
+                return absolute_key
+            if ctx_name == "" and source_path == "":
+                return ""
+            val sibling_key = self.resolve_module_key_relative("." + name, ctx_name, source_path)
+            if sibling_key == "" or sibling_key == ctx_name:
+                return ""
+            val sibling_index = self.surface_index_for_name(sibling_key)
+            if sibling_index < 0:
+                return ""
+            val importer_index = if ctx_name != "": self.surface_index_for_name(ctx_name) else: -1
+            if importer_index >= 0 and sibling_index == importer_index:
+                return ""
+            val importer_canon = if source_path != "": module_surface_canonical_path(source_path) else: ""
+            if importer_canon != "" and self.module_surfaces.surfaces[sibling_index].canonical_path == importer_canon:
+                return ""
+            return sibling_key
+        # Callers with a logical context already retain its surface/path.
+        # Passing that owner avoids an additional per-import registry scan.
+        val importer_path = if source_path == "": ctx_name else: source_path
+        val physical_name = module_relative_name_from_path(importer_path, name)
+        if physical_name != "":
+            val physical_key = self.resolve_module_key(physical_name)
+            # Same rule as module_surface_resolve_relative_key: an importer
+            # reached through a symlinked directory (src/app/t32_cli ->
+            # examples/...) carries a realpath whose own derivation is not a
+            # registered spelling; only that displaced importer falls through
+            # to the logical splice from `ctx_name`, the key it IS registered
+            # under. A same-path importer keeps the early return.
+            if physical_key != "" or self.surface_index_for_name(
+                    module_logical_name_from_path(importer_path)) >= 0:
+                return physical_key
+        var rel_dots = 0
+        while rel_dots < name.byte_len() and name.substring(rel_dots, rel_dots + 1) == ".":
+            rel_dots = rel_dots + 1
+        val rel_tail = name.substring(rel_dots)
+        if rel_tail == "":
+            return ""
+        var rel_pkg = hir_module_logical_name_from_path(ctx_name)
+        var rel_i = 0
+        while rel_i < rel_dots:
+            rel_pkg = hir_module_package_name(rel_pkg)
+            rel_i = rel_i + 1
+        val rel_abs = if rel_pkg == "": rel_tail else: rel_pkg + "." + rel_tail
+        if self.surface_index_for_name(rel_abs) >= 0:
+            return rel_abs
+        # The spliced path can still need the canonical-key fallbacks: a
+        # relative hop landing on a package directory resolves via .__init__.
+        self.resolve_module_key(rel_abs)
+
+    me resolve_reexport_module_key(name: text, facade_name: text, facade_mod: ModuleSurface) -> text:
+        """Resolve one facade import without mistaking a file facade for its
+        same-named directory package.
+
+        `io.spl` and `io/__init__.spl` intentionally share the authored import
+        spelling `io`.  In a focused graph containing only the package facade,
+        `use io.*` reaches `io.__init__`; in a full graph the ordinary key wins
+        first and points straight back to `io.spl`.  Re-export chasing then
+        loops on the same physical surface and loses names that the package
+        facade forwards from deeper owners.  Redirect only that proven
+        self-surface collision; ordinary imports of a same-named module keep
+        their existing winner."""
+        var resolved = self.resolve_module_key_relative(name, facade_name, facade_mod.canonical_path)
+        if resolved == "":
+            return ""
+        val resolved_index = self.surface_index_for_name(resolved)
+        if resolved_index < 0 or
+           self.module_surfaces.surfaces[resolved_index].canonical_path != facade_mod.canonical_path:
+            return resolved
+        val package_key = self.resolve_module_key(facade_name + ".__init__")
+        if package_key == "" or package_key == resolved:
+            return resolved
+        val package_index = self.surface_index_for_name(package_key)
+        if package_index < 0 or
+           self.module_surfaces.surfaces[package_index].canonical_path == facade_mod.canonical_path:
+            return resolved
+        package_key
+
+    me find_reexport_source(facade_index: i64, wanted: text) -> HirReexportSource:
+        """Resolve one root query from its retained physical surface index."""
+        val generation = self.module_surfaces.generation
+        if self.reexport_generation != generation:
+            self.reexport_generation = generation
+            self.reexport_registry_valid = module_surfaces_frozen_alignment(self.module_surfaces)
+            # REXMEMO: a new frozen registry can answer every root differently.
+            self.reexport_root_memo_index = {}
+            self.reexport_root_memo_item = {}
+            # BOOT-20 (2026-09-18): scalar read authority resets with the
+            # Dicts on the same generation guard.
+            self.reexport_root_memo_keys = []
+            self.reexport_root_memo_index_values = []
+            self.reexport_root_memo_item_values = []
+            self.reexport_root_memo_walk_flag_values = []
+            self.reexport_root_memo_hash_buckets = []
+            self.reexport_root_memo_hash_next = []
+            self.reexport_root_memo_hash_mask = 0
+
+        self.reexport_walk_complete = true
+        self.reexport_walk_valid = true
+        if not self.reexport_registry_valid:
+            if (rt_env_get("SIMPLE_BOOTSTRAP_DIAG") ?? "") == "1":
+                eprint("[reexport-root-reject] reason=registry-invalid index={facade_index} wanted={wanted}")
+            self.reexport_walk_valid = false
+            return HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+        if facade_index < 0 or facade_index >= self.module_surfaces.surfaces.len():
+            if (rt_env_get("SIMPLE_BOOTSTRAP_DIAG") ?? "") == "1":
+                eprint("[reexport-root-reject] reason=index-bounds index={facade_index} wanted={wanted} surfaces={self.module_surfaces.surfaces.len()}")
+            self.reexport_walk_valid = false
+            return HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+        val current_facade: ModuleSurface = self.module_surfaces.surfaces[facade_index]
+        if current_facade.physical_index != facade_index:
+            if (rt_env_get("SIMPLE_BOOTSTRAP_DIAG") ?? "") == "1":
+                eprint("[reexport-root-reject] reason=physical-index index={facade_index} actual={current_facade.physical_index} wanted={wanted}")
+            self.reexport_walk_valid = false
+            return HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+        if current_facade.generation != self.module_surfaces.generation:
+            if (rt_env_get("SIMPLE_BOOTSTRAP_DIAG") ?? "") == "1":
+                eprint("[reexport-root-reject] reason=generation index={facade_index} surface_generation={current_facade.generation} registry_generation={self.module_surfaces.generation} wanted={wanted}")
+            self.reexport_walk_valid = false
+            return HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+
+        # REXMEMO (2026-08-21): the walk below reads only the frozen registry,
+        # so one answer per (physical facade, wanted) serves every importer in
+        # the closure. Without it each glob expansion re-walked the facade's
+        # whole reachable import graph per name (a MISS visits all of it), which
+        # is why `glob` grew superlinearly with the closure after d757f7d70d0
+        # deleted the array memo (69 s -> 195 s on driver.spl, same 73 roots).
+        # Bracket-index read after contains_key: Dict.get() on the self-hosted
+        # native path corrupts/mis-reports present values. BOOT-20
+        # (2026-09-18): the probe and both payloads now come from the scalar
+        # chain table; the Dicts are kept written in lockstep (driver.spl
+        # 9h/100%-CPU/flat-RSS wedge).
+        val memo_key = "{facade_index} {wanted}"
+        val memo_slot = self.reexport_root_memo_lookup(memo_key)
+        if memo_slot >= 0:
+            self.reexport_chase_memo_hits = self.reexport_chase_memo_hits + 1
+            val terminal_index: i64 = self.reexport_root_memo_index_values[memo_slot]
+            if (rt_env_get("SIMPLE_REXMEMO_VERIFY") ?? "") == "1":
+                val verify_state: HirReexportWalkState = HirReexportWalkState.fresh()
+                val verify: HirReexportSource = self.find_reexport_source_walk(facade_index, wanted, 0, verify_state)
+                val verify_index = if verify.found: verify.module_index else: -1
+                val normalized_terminal = if terminal_index < 0: -1 else: terminal_index
+                if verify_index != normalized_terminal:
+                    eprint("[rexmemo-mismatch] facade={facade_index} wanted={wanted} memo={terminal_index} walk={verify_index} complete={verify_state.complete} valid={verify_state.valid}")
+                # NEGCACHE: a negative row also carries the walk outcome; a
+                # differing outcome is a mismatch too (Opus review nit).
+                val verify_flags = hir_reexport_walk_flags_v1(verify_state.complete, verify_state.valid)
+                if terminal_index < 0 and verify_flags != self.reexport_root_memo_walk_flag_values[memo_slot]:
+                    eprint("[rexmemo-mismatch] facade={facade_index} wanted={wanted} memo_flags={self.reexport_root_memo_walk_flag_values[memo_slot]} walk_flags={verify_flags}")
+            if terminal_index == -2:
+                # NEGCACHE (2026-12-16): replay the recorded walk outcome so a
+                # memoized depth-truncated / ORIGINBAIL miss still reads as
+                # "not a fact" to module_import_resolution's diagnostic gate.
+                val memo_flags: i64 = self.reexport_root_memo_walk_flag_values[memo_slot]
+                self.reexport_walk_complete = hir_reexport_walk_flags_complete_v1(memo_flags)
+                self.reexport_walk_valid = hir_reexport_walk_flags_valid_v1(memo_flags)
+                return HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+            if terminal_index < 0:
+                # CHAINTABLE-HARDEN (cycle-36 sweep): a memoized NEGATIVE can
+                # itself be the false negative (the memo tables share the
+                # stage2 chain-table corruption family), and it poisons every
+                # later chase for this key. An unverified negative (-1) is
+                # revalidated ONCE with a fresh walk; a found result replaces
+                # the memo entry (record appends; readers scan newest-first via
+                # the bucket chain -- see reexport_root_memo_lookup), while a
+                # verified negative promotes the slot to -2 so subsequent
+                # queries short-circuit in O(1) until the next registry
+                # generation resets the table.
+                #
+                # NEGCACHE (2026-12-16): the promotion no longer requires
+                # complete+valid. The walk reads only the frozen registry from
+                # a fresh state, so two agreeing misses are the same fact
+                # whether or not a branch was depth-truncated or hit
+                # ORIGINBAIL; the (complete, valid) outcome is recorded beside
+                # the slot and replayed on every hit instead. Before this,
+                # every importer of a facade whose closure truncated anywhere
+                # re-paid the whole walk (~120 s/module in Stage 2).
+                val recheck_state: HirReexportWalkState = HirReexportWalkState.fresh()
+                val recheck: HirReexportSource = self.find_reexport_source_walk(facade_index, wanted, 0, recheck_state)
+                self.reexport_walk_complete = recheck_state.complete
+                self.reexport_walk_valid = recheck_state.valid
+                if recheck.found:
+                    self.reexport_root_memo_record(memo_key, recheck.module_index, recheck.item_name)
+                    return HirReexportSource(
+                        found: true,
+                        module_index: recheck.module_index,
+                        module_name: self.module_surfaces.surfaces[recheck.module_index].preferred_registry_name,
+                        item_name: recheck.item_name)
+                self.reexport_root_memo_index_values[memo_slot] = -2
+                self.reexport_root_memo_walk_flag_values[memo_slot] = hir_reexport_walk_flags_v1(
+                    recheck_state.complete, recheck_state.valid)
+                return HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+            if terminal_index >= self.module_surfaces.surfaces.len():
+                self.reexport_walk_valid = false
+                return HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
+            return HirReexportSource(
+                found: true,
+                module_index: terminal_index,
+                module_name: self.module_surfaces.surfaces[terminal_index].preferred_registry_name,
+                item_name: self.reexport_root_memo_item_values[memo_slot])
+
+        # Keep recursion state on a fresh explicit carrier. HirLowering fields
+        # are shared by nested root queries and native cross-module frame sync
+        # can restore an older visit snapshot after a nested call returns.
+        val state: HirReexportWalkState = HirReexportWalkState.fresh()
+        val result: HirReexportSource = self.find_reexport_source_walk(
+            facade_index, wanted, 0, state)
+        self.reexport_walk_complete = state.complete
+        self.reexport_walk_valid = state.valid
+        if result.found:
+            self.reexport_root_memo_record(memo_key, result.module_index, result.item_name)
+        else:
+            # NEGCACHE (2026-12-16): every miss is recorded as an unverified
+            # -1 with its walk outcome. The former `elif state.complete and
+            # state.valid` gate meant a facade whose closure truncated at
+            # depth 8 ANYWHERE (or hit ORIGINBAIL) was re-walked by every
+            # importer -- the 133-142 s/module Stage 2 class. The walk is a
+            # pure function of the frozen registry, so the truncated answer
+            # is reproducible; the recorded flags keep it "not a fact" for
+            # the diagnostic gate in module_import_resolution.
+            # The walk also reads the lazily built package-sibling index
+            # (package_sibling_registry_names), which derives from the frozen
+            # registry's ordered_names and so is as generation-pure as the
+            # found answers already memoized here.
+            self.reexport_root_memo_record(memo_key, -1, "",
+                hir_reexport_walk_flags_v1(state.complete, state.valid))
+        result
+
+    me reexport_root_memo_lookup(key: text) -> i64:
+        """Slot of `key` in the scalar REXMEMO chain table, or -1. Never reads
+        the {text: *} Dicts: their contains_key/bracket-read pair corrupts on
+        a hit under Stage-2 native codegen, feeding a garbage item_name
+        straight into register_imported_symbol (BOOT-20 2026-09-18, the
+        driver.spl 9h/100%-CPU/flat-RSS wedge)."""
+        if self.reexport_root_memo_hash_buckets.len() == 0:
+            return -1
+        val bucket = hash_text(key) & self.reexport_root_memo_hash_mask
+        var index = self.reexport_root_memo_hash_buckets[bucket]
+        while index >= 0:
+            if self.reexport_root_memo_keys[index] == key:
+                return index
+            index = self.reexport_root_memo_hash_next[index]
+        -1
+
+    me reexport_root_memo_record(key: text, terminal_index: i64, item_name: text, walk_flags: i64 = 3):
+        """Append one root-memo answer to the scalar chain table; the legacy
+        Dicts are written in lockstep so their len()/bracket shape stays the
+        oracle reexport_physical_cache_spec pins. `walk_flags` is the
+        (complete, valid) outcome (hir_reexport_walk_flags_v1; default
+        complete+valid, which every found answer and every planted row is)."""
+        if self.reexport_root_memo_hash_buckets.len() == 0:
+            # 4096 buckets, built once per registry generation: roots x names
+            # volume in the stage-3 closure, absorbed by the chains.
+            val memo_bucket_count: i64 = 4096
+            self.reexport_root_memo_hash_mask = memo_bucket_count - 1
+            var fill = 0
+            while fill < memo_bucket_count:
+                self.reexport_root_memo_hash_buckets = self.reexport_root_memo_hash_buckets.push(-1)
+                fill = fill + 1
+        val bucket = hash_text(key) & self.reexport_root_memo_hash_mask
+        self.reexport_root_memo_hash_next = self.reexport_root_memo_hash_next.push(
+            self.reexport_root_memo_hash_buckets[bucket])
+        self.reexport_root_memo_hash_buckets[bucket] = self.reexport_root_memo_keys.len()
+        self.reexport_root_memo_keys = self.reexport_root_memo_keys.push(key)
+        self.reexport_root_memo_index_values = self.reexport_root_memo_index_values.push(terminal_index)
+        self.reexport_root_memo_item_values = self.reexport_root_memo_item_values.push(item_name)
+        self.reexport_root_memo_walk_flag_values = self.reexport_root_memo_walk_flag_values.push(walk_flags)
+        self.reexport_root_memo_index[key] = terminal_index
+        self.reexport_root_memo_item[key] = item_name
+
+impl HirLowering:
+    me try_register_glob_reachable_symbol(name: text, span: Span) -> bool:
+        """GLB2-RESIDUAL (2026-08-22): name-directed second-level glob resolution.
+
+        `use m.*` expands only what `m` DECLARES or `export`s; a name `m`
+        itself reaches through its OWN `use n.*` never leaks (the nested-glob
+        expansion is gated on the pure-facade shape -- see GLB2 in
+        module_import_resolution.spl, where ungating cost >13 min / 8.5 GB).
+        Stage 1 run9 died on exactly that residual: `MirType` via
+        mir_data's `use compiler.mir.mir_types.*`, `parser_type_kind_named_name`
+        via parser_types' `use parser_types_expr.*`, `CodegenTarget` /
+        `GpuIntrinsicKind` through package facades. The deeper rescue is
+        try_register_bootstrap_global_symbol: since 2026-10-20 it carries no
+        SIMPLE_BOOTSTRAP gate (seed-parity flat visibility; see its
+        docstring), so this glob-reachable route now only wins the cases the
+        unique-owner index cannot prove.
+
+        This is the cheap dual of ungating: it is driven by ONE unbound name,
+        visits only the importer's glob targets, and delegates the
+        second-level hop to find_reexport_source (registry-pure, memoized,
+        depth-capped), so nothing is expanded that the name does not need. No
+        env gate: the route is a user-written glob, not a bootstrap exemption."""
+        if self.symbols.lookup_or_invalid(name).is_valid():
+            return true
+        # GLBMEMO (2026-08-22): this runs from `lower_named_kind`'s default arm
+        # for every UNBOUND name occurrence, and the sweep below has no early
+        # exit on failure -- it must visit every glob target to prove no route
+        # exists. run12's counters put 1,251,806 of 1,496,719 qualified-type
+        # probes (84%) on the MISS path that lands here, so the unmemoized
+        # sweep ran ~1.25M times per stage-1 build at O(glob targets x 6 linear
+        # surface name scans) each, charged to whichever profile slot the
+        # caller was in (`sigtype`, `project`, `field_dep`).
+        #
+        # The importer key is derived from `self.module_filename`; cache the
+        # resolved index so a repeat name in the same module does not rebuild
+        # and re-resolve it. Use the same owner rule as source discovery and
+        # native symbol naming (`module_logical_name_from_path`), so absolute
+        # positional paths with host punctuation resolve too.
+        if self.glob_reachable_importer_owner != self.module_filename:
+            var derived_index = self.surface_index_for_name(
+                module_logical_name_from_path(self.module_filename))
+            if derived_index < 0:
+                # Keep the legacy parser-alias fallback aligned with import
+                # resolution. The primary path-derived key is unchanged.
+                derived_index = self.surface_index_for_name(
+                    hir_pkg_canonical_module_name(self.module_filename))
+            self.glob_reachable_importer_index = derived_index
+            self.glob_reachable_importer_owner = self.module_filename
+        val importer_index = self.glob_reachable_importer_index
+        if importer_index < 0 or importer_index >= self.module_surfaces.surfaces.len():
+            return false
+        # A completed sweep that found NO route is memoized per (frozen
+        # registry, importer, name). It cannot later become a success: the two
+        # questions it asks -- `hir_module_declares_item` and
+        # `find_reexport_source` -- are pure functions of the frozen registry,
+        # and the only importer-local step, `register_imported_symbol`, is
+        # itself suppressed on a repeat by the RISDONE memo, so a second sweep
+        # is guaranteed to reach the same `false`. A name that becomes bound by
+        # some OTHER route in the meantime never reaches here at all: the
+        # `lookup_or_invalid` guard above returns first. Only the negative is
+        # recorded -- a success returns before the memo write.
+        val miss_key = "{self.module_surfaces.generation} {importer_index} {name}"
+        if self.glob_reachable_miss_memo_lookup(miss_key):
+            return false
+        self.glob_reachable_scan_count = self.glob_reachable_scan_count + 1
+        val importer: ModuleSurface = self.module_surfaces.surfaces[importer_index]
+        var import_idx = 0
+        while import_idx < importer.imports.len() and import_idx < importer.import_target_indices.len():
+            val item_start = importer.import_item_offsets[import_idx]
+            val item_end = importer.import_item_offsets[import_idx + 1]
+            if item_start == item_end:
+                val target_index = importer.import_target_indices[import_idx]
+                if target_index >= 0 and target_index < self.module_surfaces.surfaces.len():
+                    val target = self.module_surfaces.surfaces[target_index]
+                    var owner_index = -1
+                    var owner_item = name
+                    # NAMEIDX: the same six-array declaration question
+                    # `register_imported_symbol_inner` already answers by Dict
+                    # probe. `hir_module_declares_item` runs it as six linear
+                    # `module_surface_name_position` sweeps; this call site was
+                    # never converted. Same answer, same first-occurrence-wins.
+                    if self.surface_declares_item_indexed(target, name):
+                        owner_index = target.physical_index
+                    else:
+                        val hop: HirReexportSource = self.find_reexport_source(target.physical_index, name)
+                        if hop.found:
+                            owner_index = hop.module_index
+                            owner_item = hop.item_name
+                    if owner_index >= 0 and owner_index < self.module_surfaces.surfaces.len():
+                        # Same save/restore discipline as the bootstrap path
+                        # below: Pass 0 may already be registering.
+                        val saved_registering = self.registering_import_symbols
+                        self.registering_import_symbols = true
+                        self.register_imported_symbol(
+                            owner_index, self.module_surfaces.surfaces[owner_index].module_name,
+                            owner_item, name, span, true)
+                        self.registering_import_symbols = saved_registering
+                        if self.symbols.lookup_or_invalid(name).is_valid():
+                            return true
+            import_idx = import_idx + 1
+        self.glob_reachable_miss_memo_record(miss_key)
+        false
+
+    me glob_reachable_miss_memo_lookup(key: text) -> bool:
+        """Scalar-chain membership probe for the glob-reachable miss memo.
+        Never reads the {text: bool} Dict: contains_key on it mis-reports
+        under Stage-2 native codegen (BOOT-20 2026-09-18, the driver.spl
+        9h/100%-CPU/flat-RSS wedge)."""
+        if self.glob_reachable_miss_memo_hash_buckets.len() == 0:
+            return false
+        val bucket = hash_text(key) & self.glob_reachable_miss_memo_hash_mask
+        var index = self.glob_reachable_miss_memo_hash_buckets[bucket]
+        while index >= 0:
+            if self.glob_reachable_miss_memo_keys[index] == key:
+                return true
+            index = self.glob_reachable_miss_memo_hash_next[index]
+        false
+
+    me glob_reachable_miss_memo_record(key: text):
+        """Append one completed sweep's negative answer to the scalar chain
+        table; the legacy Dict is written in lockstep for shape compatibility.
+        """
+        if self.glob_reachable_miss_memo_hash_buckets.len() == 0:
+            # 4096 buckets, built once per lowerer: 1.25M probes per stage-1
+            # build land here, and the distinct (generation, importer, name)
+            # volume is in the tens of thousands.
+            val miss_bucket_count: i64 = 4096
+            self.glob_reachable_miss_memo_hash_mask = miss_bucket_count - 1
+            var fill = 0
+            while fill < miss_bucket_count:
+                self.glob_reachable_miss_memo_hash_buckets = self.glob_reachable_miss_memo_hash_buckets.push(-1)
+                fill = fill + 1
+        val bucket = hash_text(key) & self.glob_reachable_miss_memo_hash_mask
+        self.glob_reachable_miss_memo_hash_next = self.glob_reachable_miss_memo_hash_next.push(
+            self.glob_reachable_miss_memo_hash_buckets[bucket])
+        self.glob_reachable_miss_memo_hash_buckets[bucket] = self.glob_reachable_miss_memo_keys.len()
+        self.glob_reachable_miss_memo_keys = self.glob_reachable_miss_memo_keys.push(key)
+        self.glob_reachable_miss_memo[key] = true
+
+    me surface_declares_item_indexed(target: ModuleSurface, name: text) -> bool:
+        """`hir_module_declares_item` answered from the NAMEIDX per-surface
+        index instead of six linear name-array sweeps. Identical predicate:
+        the index is built by one sweep per surface over the SAME six arrays,
+        first occurrence wins, and it is keyed on the frozen registry so the
+        answer is shared across importers."""
+        val surface_key = self.ensure_surface_name_index(target)
+        if self.surface_name_position(surface_key, "F", name) >= 0: return true
+        if self.surface_name_position(surface_key, "C", name) >= 0: return true
+        if self.surface_name_position(surface_key, "E", name) >= 0: return true
+        if self.surface_name_position(surface_key, "T", name) >= 0: return true
+        if self.surface_name_position(surface_key, "A", name) >= 0: return true
+        if self.surface_name_position(surface_key, "K", name) >= 0: return true
+        # A FALSE NEGATIVE from the NAMEIDX chain tables must not become a
+        # hard 'module X has no exported item Y' error: cycle-36
+        # compiler_cli fired exactly that against
+        # compiler.mir_opt.optimization_passes, which DOES declare
+        # OptimizationLevel (same stage2 chain-table corruption family as the
+        # surface package-name memo hardened in a804ba111f3). The negative
+        # path is the hard-diagnostic path, so it pays the authoritative
+        # six-array linear sweep; the positive path keeps the index's speed.
+        module_surface_declares_item(target, name)

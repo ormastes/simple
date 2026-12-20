@@ -1,0 +1,67 @@
+use std.spec.{describe, it, expect}
+use compiler.core.interpreter.value.{
+    val_reset, val_make_struct, val_make_int, val_make_array, val_get_array,
+    val_struct_upsert_field, val_struct_set_field_idx, val_struct_get_field,
+    val_get_int, val_array_copy, val_array_set, val_array_push, val_array_len,
+    val_array_at, val_array_cow_copy_count
+}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+# Lane note: this spec runs the PURE-SIMPLE core interpreter's value primitives
+# (src/compiler/10.frontend/core/interpreter/) as a library under whatever
+# `bin/simple` is executing; the timing term it pins is only visible when that
+# code runs under native/JIT value semantics (seed-interpreted execution is
+# dominated by the linear field scan and shows no delta). So the perf pin is a
+# SOURCE-SHAPE mechanism pin, and the behaviour block proves owner-mutation is
+# semantically identical to the alias-writeback it replaced.
+# Record: doc/08_tracking/bug/pure_interp_cow_alias_primitives_2026-08-22.md
+
+val INTERP = "src/compiler/10.frontend/core/interpreter/"
+
+fn src(rel: text) -> text:
+    rt_file_read_text(INTERP + rel) ?? ""
+
+describe "pure-Simple core interpreter mutates collections through the owner":
+    # @manual scenario evidence
+    it "upsert appends to both parallel arrays and set_field_idx writes in place":
+        val_reset()
+        val d = val_make_struct("__dict", [], [])
+        val_struct_upsert_field(d, "a", val_make_int(1))
+        val_struct_upsert_field(d, "b", val_make_int(2))
+        val_struct_upsert_field(d, "a", val_make_int(3))
+        expect(val_get_int(val_struct_get_field(d, "a"))).to_equal(3)
+        expect(val_get_int(val_struct_get_field(d, "b"))).to_equal(2)
+        val_struct_set_field_idx(d, 1, val_make_int(9))
+        expect(val_get_int(val_struct_get_field(d, "b"))).to_equal(9)
+        # out-of-range index is a no-op, not a crash
+        val_struct_set_field_idx(d, 7, val_make_int(0))
+        expect(val_get_int(val_struct_get_field(d, "b"))).to_equal(9)
+
+    it "two structs never share a values array after owner mutation":
+        val_reset()
+        val a = val_make_struct("S", ["x"], [val_make_int(1)])
+        val b = val_make_struct("S", ["x"], [val_make_int(1)])
+        val_struct_set_field_idx(a, 0, val_make_int(5))
+        expect(val_get_int(val_struct_get_field(a, "x"))).to_equal(5)
+        expect(val_get_int(val_struct_get_field(b, "x"))).to_equal(1)
+
+    it "value.spl primitives do not write back through a temp alias":
+        val v = src("value.spl")
+        expect(v.contains("shape_fields[sid].push(field_name)")).to_equal(true)
+        expect(v.contains("struct_row_values[row].push(new_val)")).to_equal(true)
+        expect(v.contains("struct_row_values[row][idx] = new_val")).to_equal(true)
+        expect(v.contains("struct_row_values[row] = values")).to_equal(false)
+        expect(v.contains("struct_row_fields[row] = fields")).to_equal(false)
+
+    it "array owner detaches shared storage once then mutates its owned row":
+        val_reset()
+        val original = val_make_array([val_make_int(1)])
+        val copy = val_array_copy(original)
+        expect(val_array_set(copy, 0, val_make_int(9))).to_equal(true)
+        expect(val_array_push(copy, val_make_int(2))).to_equal(true)
+        expect(val_get_int(val_array_at(original, 0))).to_equal(1)
+        expect(val_array_len(original)).to_equal(1)
+        expect(val_get_int(val_array_at(copy, 0))).to_equal(9)
+        expect(val_array_len(copy)).to_equal(2)
+        expect(val_array_cow_copy_count()).to_equal(1)

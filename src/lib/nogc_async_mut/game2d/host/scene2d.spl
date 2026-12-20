@@ -1,0 +1,468 @@
+# std.game2d.host.scene2d — Dense Carbon SoA 2D Scene Store & Generational Handles
+#
+# Stores every 2D entity (Platform2D, Pickup2D, Checkpoint2D, Goal2D, Spawn2D,
+# Player2D, Trigger2D) in parallel SoA arrays keyed by WorldId and slot index.
+# Supports dependency validation, cycle detection, atomic spawn rollback, owned
+# prefab teardown, and slab AABB raycasting.
+
+use std.common.numeric_round.{is_nan_f64, is_inf_f64}
+use std.common.game.ids.{WorldId, ObjectId, EntityKind, GameHandle, entity_kind_name, entity_kind_tag}
+use std.common.game.errors.{GameError, SpawnError, HandleError}
+use std.common.game.units.{Placement2, Size2, is_finite_number}
+use std.common.game.schema_sdn.{SceneDescV1, SceneObjectDescV1}
+use std.nogc_async_mut.game2d.host.prefabs2d.{
+    Platform2D, Pickup2D, Checkpoint2D, Goal2D, Spawn2D, Player2D, Ray2, QueryFilter2D, Hit2
+}
+
+fn _abs_f64(v: f64) -> f64:
+    if v < 0.0: -v else: v
+
+fn _sqrt_approx(x: f64) -> f64:
+    if x <= 0.0:
+        return 0.0
+    var g = if x > 1.0: x * 0.5 else: 1.0
+    var i: i64 = 0
+    while i < 16:
+        g = 0.5 * (g + x / g)
+        i = i + 1
+    g
+
+class Scene2D:
+    world_id: WorldId
+    slot_alive: [bool]
+    slot_gen: [i64]
+    slot_kind: [EntityKind]
+    slot_obj_id: [text]
+    slot_label: [text]
+    slot_parent: [i64]
+    slot_pos_x: [f64]
+    slot_pos_y: [f64]
+    slot_vel_x: [f64]
+    slot_vel_y: [f64]
+    slot_half_x: [f64]
+    slot_half_y: [f64]
+    slot_solid: [bool]
+    slot_claimed: [bool]
+    slot_collider_count: [i64]
+    slot_req_checkpoint: [text]
+    slot_sound_path: [text]
+    slot_sub_count: [i64]
+    free_slots: [i64]
+    active_subscriptions: i64
+
+    static fn create(world_id: WorldId) -> Scene2D:
+        Scene2D(
+            world_id: world_id,
+            slot_alive: [],
+            slot_gen: [],
+            slot_kind: [],
+            slot_obj_id: [],
+            slot_label: [],
+            slot_parent: [],
+            slot_pos_x: [],
+            slot_pos_y: [],
+            slot_vel_x: [],
+            slot_vel_y: [],
+            slot_half_x: [],
+            slot_half_y: [],
+            slot_solid: [],
+            slot_claimed: [],
+            slot_collider_count: [],
+            slot_req_checkpoint: [],
+            slot_sound_path: [],
+            slot_sub_count: [],
+            free_slots: [],
+            active_subscriptions: 0
+        )
+
+    fn find_slot_by_id(object_id: ObjectId) -> i64:
+        val target = object_id.as_text()
+        if target == "":
+            return -1
+        var i: i64 = 0
+        while i < self.slot_alive.len():
+            if self.slot_alive[i] and self.slot_obj_id[i] == target:
+                return i
+            i = i + 1
+        -1
+
+    me _alloc_slot(
+        kind: EntityKind,
+        id_text: text,
+        label: text,
+        parent_slot: i64,
+        px: f64,
+        py: f64,
+        hx: f64,
+        hy: f64,
+        solid: bool,
+        collider_count: i64,
+        req_cp: text,
+        sound_path: text,
+        sub_count: i64
+    ) -> i64:
+        var idx: i64 = -1
+        if self.free_slots.len() > 0:
+            val last = self.free_slots.len() - 1
+            idx = self.free_slots[last]
+            self.free_slots.pop()
+            val next_gen = self.slot_gen[idx] + 1
+            self.slot_alive[idx] = true
+            self.slot_gen[idx] = next_gen
+            self.slot_kind[idx] = kind
+            self.slot_obj_id[idx] = id_text
+            self.slot_label[idx] = label
+            self.slot_parent[idx] = parent_slot
+            self.slot_pos_x[idx] = px
+            self.slot_pos_y[idx] = py
+            self.slot_vel_x[idx] = 0.0
+            self.slot_vel_y[idx] = 0.0
+            self.slot_half_x[idx] = hx
+            self.slot_half_y[idx] = hy
+            self.slot_solid[idx] = solid
+            self.slot_claimed[idx] = false
+            self.slot_collider_count[idx] = collider_count
+            self.slot_req_checkpoint[idx] = req_cp
+            self.slot_sound_path[idx] = sound_path
+            self.slot_sub_count[idx] = sub_count
+        else:
+            idx = self.slot_alive.len()
+            self.slot_alive.push(true)
+            self.slot_gen.push(1)
+            self.slot_kind.push(kind)
+            self.slot_obj_id.push(id_text)
+            self.slot_label.push(label)
+            self.slot_parent.push(parent_slot)
+            self.slot_pos_x.push(px)
+            self.slot_pos_y.push(py)
+            self.slot_vel_x.push(0.0)
+            self.slot_vel_y.push(0.0)
+            self.slot_half_x.push(hx)
+            self.slot_half_y.push(hy)
+            self.slot_solid.push(solid)
+            self.slot_claimed.push(false)
+            self.slot_collider_count.push(collider_count)
+            self.slot_req_checkpoint.push(req_cp)
+            self.slot_sound_path.push(sound_path)
+            self.slot_sub_count.push(sub_count)
+        self.active_subscriptions = self.active_subscriptions + sub_count
+        idx
+
+    me _validate_spawn(id_text: text, px: f64, py: f64, parent_id: text) -> Result<i64, SpawnError>:
+        if id_text.trim() == "":
+            return Err(SpawnError.invalid_prefab(id_text, "ObjectId cannot be empty"))
+        if not is_finite_number(px) or not is_finite_number(py):
+            return Err(SpawnError.invalid_size("position", "position coordinates must be finite"))
+        if self.find_slot_by_id(ObjectId.literal(id_text)) >= 0:
+            return Err(SpawnError.duplicate_id(id_text))
+        var parent_slot: i64 = -1
+        if parent_id.trim() != "":
+            if parent_id == id_text:
+                return Err(SpawnError(code: "GAME-SPAWN-004", object_id: id_text, field_path: "parent", message: "parent cycle involving '{id_text}'"))
+            parent_slot = self.find_slot_by_id(ObjectId.literal(parent_id))
+            if parent_slot < 0:
+                return Err(SpawnError(code: "GAME-SPAWN-003", object_id: id_text, field_path: "parent", message: "missing parent dependency '{parent_id}'"))
+        Ok(parent_slot)
+
+    me spawn_platform(id: ObjectId, at: Placement2, recipe: Platform2D) -> Result<GameHandle<Platform2D>, SpawnError>:
+        val id_text = id.as_text()
+        match self._validate_spawn(id_text, at.x, at.y, ""):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val slot = self._alloc_slot(
+                    EntityKind.Platform, id_text, recipe.label, ps,
+                    at.x, at.y, recipe.size.half_x(), recipe.size.half_y(),
+                    true, 1, "", "", 1
+                )
+                Ok(GameHandle(world_id: self.world_id, slot: slot, generation: self.slot_gen[slot], kind_tag: entity_kind_tag(EntityKind.Platform), object_id: id))
+
+    me spawn_pickup(id: ObjectId, at: Placement2, recipe: Pickup2D) -> Result<GameHandle<Pickup2D>, SpawnError>:
+        val id_text = id.as_text()
+        match self._validate_spawn(id_text, at.x, at.y, ""):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val slot = self._alloc_slot(
+                    EntityKind.Pickup, id_text, recipe.label, ps,
+                    at.x, at.y, 0.45, 0.45,
+                    false, recipe.collider_count, "", recipe.sound_path, 1
+                )
+                Ok(GameHandle(world_id: self.world_id, slot: slot, generation: self.slot_gen[slot], kind_tag: entity_kind_tag(EntityKind.Pickup), object_id: id))
+
+    me spawn_pickup_with_parent(id: ObjectId, parent_id: ObjectId, at: Placement2, recipe: Pickup2D) -> Result<GameHandle<Pickup2D>, SpawnError>:
+        val id_text = id.as_text()
+        match self._validate_spawn(id_text, at.x, at.y, parent_id.as_text()):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val slot = self._alloc_slot(
+                    EntityKind.Pickup, id_text, recipe.label, ps,
+                    at.x, at.y, 0.45, 0.45,
+                    false, recipe.collider_count, "", recipe.sound_path, 1
+                )
+                Ok(GameHandle(world_id: self.world_id, slot: slot, generation: self.slot_gen[slot], kind_tag: entity_kind_tag(EntityKind.Pickup), object_id: id))
+
+    me spawn_checkpoint(id: ObjectId, at: Placement2, recipe: Checkpoint2D) -> Result<GameHandle<Checkpoint2D>, SpawnError>:
+        val id_text = id.as_text()
+        match self._validate_spawn(id_text, at.x, at.y, ""):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val slot = self._alloc_slot(
+                    EntityKind.Checkpoint, id_text, recipe.label, ps,
+                    at.x, at.y, 0.55, 0.75,
+                    false, 1, "", "cue:checkpoint", 1
+                )
+                Ok(GameHandle(world_id: self.world_id, slot: slot, generation: self.slot_gen[slot], kind_tag: entity_kind_tag(EntityKind.Checkpoint), object_id: id))
+
+    me spawn_goal(id: ObjectId, at: Placement2, recipe: Goal2D) -> Result<GameHandle<Goal2D>, SpawnError>:
+        val id_text = id.as_text()
+        val req_cp = recipe.required_checkpoint.as_text()
+        if req_cp != "" and self.find_slot_by_id(recipe.required_checkpoint) < 0:
+            return Err(SpawnError(code: "GAME-SPAWN-003", object_id: id_text, field_path: "requires_checkpoint", message: "missing required checkpoint '{req_cp}'"))
+        match self._validate_spawn(id_text, at.x, at.y, ""):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val slot = self._alloc_slot(
+                    EntityKind.Goal, id_text, recipe.label, ps,
+                    at.x, at.y, 0.7, 1.0,
+                    false, 1, req_cp, "cue:goal", 1
+                )
+                Ok(GameHandle(world_id: self.world_id, slot: slot, generation: self.slot_gen[slot], kind_tag: entity_kind_tag(EntityKind.Goal), object_id: id))
+
+    me spawn_player(id: ObjectId, at: Placement2, recipe: Player2D) -> Result<GameHandle<Player2D>, SpawnError>:
+        val id_text = id.as_text()
+        match self._validate_spawn(id_text, at.x, at.y, ""):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val slot = self._alloc_slot(
+                    EntityKind.Player, id_text, "player", ps,
+                    at.x, at.y, recipe.half_width, recipe.height * 0.5,
+                    false, 1, "", "", 1
+                )
+                Ok(GameHandle(world_id: self.world_id, slot: slot, generation: self.slot_gen[slot], kind_tag: entity_kind_tag(EntityKind.Player), object_id: id))
+
+    me spawn_with_failing_step(id: ObjectId, at: Placement2, missing_asset_path: text) -> Result<GameHandle<Pickup2D>, SpawnError>:
+        """Demonstrate transactional spawn rollback when a late asset load fails."""
+        val res = self.spawn_pickup(id, at, Pickup2D.coin())
+        match res:
+            case Err(e):
+                Err(e)
+            case Ok(h):
+                self._despawn_slot_internal(h.slot)
+                Err(SpawnError.invalid_prefab(id.as_text(), "rolled back spawn due to missing asset '{missing_asset_path}'"))
+
+    fn reserve_candidate_handle(kind: EntityKind, id: ObjectId) -> GameHandle<Pickup2D>:
+        val next_slot = self.slot_alive.len()
+        GameHandle(world_id: self.world_id, slot: next_slot, generation: 1, kind_tag: entity_kind_tag(kind), object_id: id)
+
+    me _despawn_slot_internal(slot: i64):
+        if slot < 0 or slot >= self.slot_alive.len():
+            return
+        if not self.slot_alive[slot]:
+            return
+        self.slot_alive[slot] = false
+        self.slot_gen[slot] = self.slot_gen[slot] + 1
+        self.active_subscriptions = self.active_subscriptions - self.slot_sub_count[slot]
+        if self.active_subscriptions < 0:
+            self.active_subscriptions = 0
+        self.slot_sub_count[slot] = 0
+        self.slot_obj_id[slot] = ""
+        self.free_slots.push(slot)
+        var i: i64 = 0
+        while i < self.slot_alive.len():
+            if self.slot_alive[i] and self.slot_parent[i] == slot:
+                self._despawn_slot_internal(i)
+            i = i + 1
+
+    me require_slot<T>(handle: GameHandle<T>, expected_kind: EntityKind) -> Result<i64, HandleError>:
+        if not handle.is_valid():
+            return Err(HandleError.stale(handle.object_id.as_text(), "invalid handle"))
+        if not handle.world_id.eq(self.world_id):
+            return Err(HandleError.wrong_world(handle.object_id.as_text()))
+        if handle.slot >= self.slot_alive.len():
+            return Err(HandleError.stale(handle.object_id.as_text(), "handle references unallocated slot"))
+        if not self.slot_alive[handle.slot]:
+            return Err(HandleError.stale(handle.object_id.as_text(), "entity already despawned or rolled back"))
+        if self.slot_gen[handle.slot] != handle.generation:
+            return Err(HandleError.stale(handle.object_id.as_text(), "stale slot generation"))
+        val actual_kind = self.slot_kind[handle.slot]
+        if not handle.matches(self.world_id, self.slot_gen[handle.slot], actual_kind) or not handle.matches(self.world_id, self.slot_gen[handle.slot], expected_kind):
+            return Err(HandleError.wrong_kind(handle.object_id.as_text(), entity_kind_name(expected_kind)))
+        Ok(handle.slot)
+
+    me despawn<T>(handle: GameHandle<T>, expected_kind: EntityKind) -> Result<(), HandleError>:
+        match self.require_slot(handle, expected_kind):
+            case Err(e):
+                Err(e)
+            case Ok(slot):
+                self._despawn_slot_internal(slot)
+                Ok(())
+
+    me teardown_all():
+        var i: i64 = 0
+        while i < self.slot_alive.len():
+            if self.slot_alive[i]:
+                self._despawn_slot_internal(i)
+            i = i + 1
+
+    fn active_subscription_count() -> i64:
+        self.active_subscriptions
+
+    me set_pickup_collider_count(id: ObjectId, count: i64):
+        val slot = self.find_slot_by_id(id)
+        if slot >= 0:
+            self.slot_collider_count[slot] = if count > 0: count else: 1
+
+    me set_pickup_sound(id: ObjectId, path: text):
+        val slot = self.find_slot_by_id(id)
+        if slot >= 0:
+            self.slot_sound_path[slot] = path
+
+    fn raycast(ray: Ray2, filter: QueryFilter2D) -> Hit2?:
+        val len = _sqrt_approx(ray.dir_x * ray.dir_x + ray.dir_y * ray.dir_y)
+        if len <= 0.000001:
+            return None
+        val dx = ray.dir_x / len
+        val dy = ray.dir_y / len
+        var best_t = ray.max_distance
+        var found = false
+        var best_id = ""
+        var best_nx = 0.0
+        var best_ny = 0.0
+        var i: i64 = 0
+        while i < self.slot_alive.len():
+            if self.slot_alive[i]:
+                val skip_solid = filter.solid_only_flag and not self.slot_solid[i]
+                val skip_excl = self.slot_obj_id[i] == filter.exclude_id.as_text()
+                if not skip_solid and not skip_excl:
+                    val min_x = self.slot_pos_x[i] - self.slot_half_x[i]
+                    val max_x = self.slot_pos_x[i] + self.slot_half_x[i]
+                    val min_y = self.slot_pos_y[i] - self.slot_half_y[i]
+                    val max_y = self.slot_pos_y[i] + self.slot_half_y[i]
+                    var tmin = 0.0
+                    var tmax = best_t
+                    var nx = 0.0
+                    var ny = 0.0
+                    var miss = false
+                    if _abs_f64(dx) < 0.0000001:
+                        if ray.origin_x < min_x or ray.origin_x > max_x:
+                            miss = true
+                    else:
+                        var t1 = (min_x - ray.origin_x) / dx
+                        var t2 = (max_x - ray.origin_x) / dx
+                        var hit_nx = -1.0
+                        if t1 > t2:
+                            val tmp = t1
+                            t1 = t2
+                            t2 = tmp
+                            hit_nx = 1.0
+                        if t1 > tmin:
+                            tmin = t1
+                            nx = hit_nx
+                            ny = 0.0
+                        if t2 < tmax:
+                            tmax = t2
+                        if tmin > tmax:
+                            miss = true
+                    if not miss:
+                        if _abs_f64(dy) < 0.0000001:
+                            if ray.origin_y < min_y or ray.origin_y > max_y:
+                                miss = true
+                        else:
+                            var ty1 = (min_y - ray.origin_y) / dy
+                            var ty2 = (max_y - ray.origin_y) / dy
+                            var hit_ny = -1.0
+                            if ty1 > ty2:
+                                val tmp_y = ty1
+                                ty1 = ty2
+                                ty2 = tmp_y
+                                hit_ny = 1.0
+                            if ty1 > tmin:
+                                tmin = ty1
+                                nx = 0.0
+                                ny = hit_ny
+                            if ty2 < tmax:
+                                tmax = ty2
+                            if tmin > tmax:
+                                miss = true
+                    if not miss and tmin >= 0.0 and tmin < best_t:
+                        best_t = tmin
+                        found = true
+                        best_id = self.slot_obj_id[i]
+                        best_nx = nx
+                        best_ny = ny
+            i = i + 1
+        if not found:
+            return None
+        Some(Hit2(
+            object_id: ObjectId.literal(best_id),
+            distance: best_t,
+            point_x: ray.origin_x + dx * best_t,
+            point_y: ray.origin_y + dy * best_t,
+            normal_x: best_nx,
+            normal_y: best_ny
+        ))
+
+    me load_scene_desc(desc: SceneDescV1) -> Result<(), GameError>:
+        var i: i64 = 0
+        while i < desc.objects.len():
+            val obj = desc.objects[i]
+            val id = ObjectId.literal(obj.id)
+            val parent_slot = if obj.parent != "": self.find_slot_by_id(ObjectId.literal(obj.parent)) else: -1
+            if obj.parent != "" and parent_slot < 0:
+                return Err(GameError.create("GAME-SPAWN-003", desc.file_path, obj.id, "parent", "parent '{obj.parent}' must be declared before child '{obj.id}'"))
+            if obj.prefab == "Platform2D":
+                val slot = self._alloc_slot(
+                    EntityKind.Platform, obj.id, obj.label, parent_slot,
+                    obj.pos_x, obj.pos_y, obj.size_x * 0.5, obj.size_y * 0.5,
+                    true, 1, "", "", 1
+                )
+                val _ = slot
+            elif obj.prefab == "Spawn2D":
+                val slot = self._alloc_slot(
+                    EntityKind.Spawn, obj.id, obj.label, parent_slot,
+                    obj.pos_x, obj.pos_y, 0.3, 0.3,
+                    false, 0, "", "", 1
+                )
+                val _ = slot
+            elif obj.prefab == "Pickup2D":
+                val slot = self._alloc_slot(
+                    EntityKind.Pickup, obj.id, obj.label, parent_slot,
+                    obj.pos_x, obj.pos_y, 0.45, 0.45,
+                    false, 1, "", "cue:coin", 1
+                )
+                val _ = slot
+            elif obj.prefab == "Checkpoint2D":
+                val slot = self._alloc_slot(
+                    EntityKind.Checkpoint, obj.id, obj.label, parent_slot,
+                    obj.pos_x, obj.pos_y, 0.55, 0.75,
+                    false, 1, "", "cue:checkpoint", 1
+                )
+                val _ = slot
+            elif obj.prefab == "Goal2D":
+                val slot = self._alloc_slot(
+                    EntityKind.Goal, obj.id, obj.label, parent_slot,
+                    obj.pos_x, obj.pos_y, 0.7, 1.0,
+                    false, 1, obj.requires_checkpoint, "cue:goal", 1
+                )
+                val _ = slot
+            elif obj.prefab == "Sprite2D" or obj.prefab == "Trigger2D" or obj.prefab == "TileLayer2D":
+                val hx = if obj.has_size: obj.size_x * 0.5 else: 0.5
+                val hy = if obj.has_size: obj.size_y * 0.5 else: 0.5
+                val kind = if obj.prefab == "Sprite2D": EntityKind.Sprite else: if obj.prefab == "Trigger2D": EntityKind.Trigger else: EntityKind.TileLayer
+                val slot = self._alloc_slot(
+                    kind, obj.id, obj.label, parent_slot,
+                    obj.pos_x, obj.pos_y, hx, hy,
+                    false, 1, "", "", 1
+                )
+                val _ = slot
+            else:
+                return Err(GameError.create("GAME-SPAWN-002", desc.file_path, obj.id, "prefab", "unsupported 2D prefab '{obj.prefab}'"))
+            i = i + 1
+        Ok(())
+
+export Scene2D

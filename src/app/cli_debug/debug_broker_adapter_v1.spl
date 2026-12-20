@@ -1,0 +1,403 @@
+# reason: broker backend contract fixes i64 timestamps/cursors and text ids (design section 8).
+#![allow(primitive_api)]
+# BrokerBackendV1 adapter over DebugServiceV1 (design section 8, item G).
+# DebugServiceV1 stays authoritative for session identity, policy and receipts; the broker
+# maps its external <daemon>/<sid> handle onto a DebugServiceV1 session. Launching a real
+# inferior and draining its output into the journal is M3 (Simple execution), not this adapter.
+# State lives in this value: callers must thread the updated backend (owner_*_b entry points).
+use app.debug.common.service_v1.{DebugServiceV1}
+use std.common.debug.contracts_v1.{DebugSessionId, DebugRootOperationV1, DebugPerturbationV1, debug_policy_development_v1}
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms, getpid}
+use std.io_runtime.{mkdir_p, env_set_process, env_remove_process}
+use app.debug.nogc_sync_mut.assert_channel_v1.{ASSERT_CHANNEL_ENV, ASSERT_CHANNEL_OWNER_ENV, assert_channel_record_v1, assert_channel_resumed_record_v1, assert_channel_send_v1, assert_channel_remove_v1}
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1, journal_entry_text_v1, journal_truncation_note_v1, journal_stream_name_v1}
+use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_wait_raw_v1, debug_wait_worker_lost_v1, debug_wait_policy_reason_v1, debug_exit_from_wait_v1, debug_raw_exit_from_wait_v1, debug_child_kill_v1, debug_tail_capped_v1, debug_capture_limit_v1}
+use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
+use app.debug_broker.state.{SessionRecordV1, record_on_assert_stop, record_new, record_on_resume, record_close, record_on_exit_code, record_on_exit_code_raw, record_raw_rc_differs_v1, record_on_assert_exit_raw, record_with_assert_reason, record_with_cursor, record_with_capture, TargetStateV1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1, OUTPUT_CONFIGURE_CORE_PREFIX}
+use app.debug_broker.launch_payload.{launch_payload_decode, launch_payload_sink, launch_payload_sink_cap, launch_payload_merged}
+use app.debug_broker.worker_proc.{worker_lost_error}
+use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode, output_wire_gap_entry}
+use app.cli_debug.spy_broker_endpoint_v1.{spy_broker_endpoint_new_v1, spy_broker_handle_enable_v1, spy_broker_handle_disable_v1}
+use std.common.trace.spy_session_contract_v1.{SpyActivationReceiptV1, SpyExecutionStatusV1}
+
+pub struct DebugServiceBackendV1:
+    service: DebugServiceV1
+    handles: {text: text}
+    records: [SessionRecordV1]
+    root: text
+    real_launch: bool
+    children: {text: DebugChildV1}
+    journals: {text: OutputJournalV1}
+    assert_buf: {text: text}
+    # R25: qid -> why its child worker was lost (handle gone, no exit status readable).
+    lost: {text: text}
+
+# Bookkeeping-only backend (no program is started): unit specs and pure owner tests.
+pub fn debug_service_backend_v1() -> DebugServiceBackendV1:
+    DebugServiceBackendV1(service: DebugServiceV1.create(), handles: {}, records: [], root: "", real_launch: false, children: {}, journals: {}, assert_buf: {}, lost: {})
+
+# The owner process backend: launch really starts the program under <root>/<daemon>/<sid>/.
+pub fn debug_service_backend_at_v1(root: text) -> DebugServiceBackendV1:
+    DebugServiceBackendV1(service: DebugServiceV1.create(), handles: {}, records: [], root: root, real_launch: true, children: {}, journals: {}, assert_buf: {}, lost: {})
+
+fn replace_record(records: [SessionRecordV1], rec: SessionRecordV1) -> [SessionRecordV1]:
+    var out: [SessionRecordV1] = []
+    for r in records:
+        if qualified_id_format(r.id) == qualified_id_format(rec.id):
+            out.push(rec)
+        else:
+            out.push(r)
+    out
+
+fn find_record(records: [SessionRecordV1], qid: text) -> Option<SessionRecordV1>:
+    for r in records:
+        if qualified_id_format(r.id) == qid:
+            return Some(r)
+    None
+
+# The capture status carried on the record: "" while complete, else `;`-joined notes.
+pub fn debug_capture_note_v1(truncated: bool, sink_error: text) -> text:
+    var notes: [text] = []
+    if truncated:
+        notes.push("truncated")
+    if sink_error != "":
+        notes.push("sink_error: " + sink_error)
+    notes.join("; ")
+
+# N4-P2-2: a second note (e.g. the stderr-fallback label) is joined to the capture note.
+pub fn debug_capture_note_join_v1(note: text, extra: text) -> text:
+    if note == "":
+        return extra
+    if extra == "":
+        return note
+    note + "; " + extra
+
+# N4-P2-1: pump skips an exited child, and a stopped one only while it is still alive; a
+# halted inferior that dies must still be folded to EXITED.
+pub fn debug_pump_skip_v1(exited: bool, stopped: bool, code: Option<i64>) -> bool:
+    exited or (stopped and code.is_none())
+
+# `assert at <file:line> thread=.. cond=.. message=..` from the first `ASSERT-RECORD` line
+# (assert_record_render_v1), or "" when the output holds none.
+pub fn debug_assert_stop_v1(output: text) -> text:
+    for raw in output.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("ASSERT-RECORD "):
+            val i = line.index_of(" at ")
+            if i >= 0:
+                return "assert" + line.substring(i)
+            return "assert " + line.substring(14)
+    ""
+
+impl DebugServiceBackendV1:
+    fn service_session_count() -> i64:
+        self.service.session_count()
+
+    fn ctrl_base(id: QualifiedSessionId) -> text:
+        "{self.root}/{id.daemon.value}/{id.sid}/ctrl"
+
+    fn handle_of(id: QualifiedSessionId) -> Option<DebugSessionId>:
+        val qid = qualified_id_format(id)
+        if self.handles.contains_key(qid):
+            return Some(DebugSessionId(value: self.handles[qid]))
+        None
+
+    # `output configure`: switch the live journal's sink. Ok carries the effective sink for the reply;
+    # Err leaves the previous sink in place (configure_sink validates before it swaps).
+    me fn configure_output(id: QualifiedSessionId, payload: text) -> Result<text, text>:
+        val qid = qualified_id_format(id)
+        if not self.journals.contains_key(qid):
+            return Err("session {qid} keeps no output journal")
+        val (sink_mode, sink_file) = launch_payload_sink(payload)
+        var journal = self.journals[qid]
+        if sink_mode == "session":
+            match journal.configure_sink(JournalSinkModeV1.Session, ""):
+                case Err(e): return Err(e)
+                case Ok(_): return Ok("output session (kept in the owner only; no file)")
+        val path = if sink_file != "": sink_file else: "{self.root}/{id.daemon.value}/{id.sid}/output.jsonl"
+        val mode = if sink_mode == "file": JournalSinkModeV1.File else: JournalSinkModeV1.Both
+        val cap = launch_payload_sink_cap(payload)
+        if cap > 0:
+            journal.set_sink_cap(cap)
+        match journal.configure_sink(mode, path):
+            case Err(e): Err(e)
+            case Ok(_): Ok("output {sink_mode} -> {path} (rotates at {journal.sink_cap_bytes} bytes)")
+
+    # Drain what the running child wrote since the last poll into the journal (stdout, then
+    # stderr: per-stream order and monotonic seq; a merged capture (A6) is one file, so its bytes keep
+    # cross-stream arrival order; the exit status is read BEFORE the drain so a
+    # child that exited between the two is never reported exited with output still unread),
+    # then fold cursor and exit into the record.
+    fn lost_error(id: QualifiedSessionId) -> Option<text>:
+        val qid = qualified_id_format(id)
+        if self.lost.contains_key(qid):
+            return Some(worker_lost_error(self.lost[qid] ?? qid))
+        None
+
+    me fn pump(id: QualifiedSessionId, rec: SessionRecordV1) -> SessionRecordV1:
+        val qid = qualified_id_format(id)
+        if not self.children.contains_key(qid) or not self.journals.contains_key(qid):
+            return rec
+        var c = self.children[qid]
+        if c.exited:
+            return rec
+        val w = debug_child_wait_raw_v1(c)
+        if debug_wait_worker_lost_v1(w):
+            c.exited = true
+            self.children[qid] = c
+            self.lost[qid] = "debug child for {qid} vanished; its exit status cannot be read"
+            return rec
+        val code = debug_exit_from_wait_v1(w)
+        val policy = debug_wait_policy_reason_v1(w)
+        if debug_pump_skip_v1(false, rec.target == TargetStateV1.Stopped, code):
+            return rec
+        var journal = self.journals[qid]
+        val limit = debug_capture_limit_v1()
+        val merged = c.out_path == c.err_path
+        val (out_bytes, out_next, out_full) = debug_tail_capped_v1(c.out_path, c.out_off, limit)
+        if out_bytes.len() > 0:
+            journal.append(if merged: JournalStreamV1.Merged else: JournalStreamV1.Stdout, out_bytes)
+        c.out_off = out_next
+        # Merged: one file, read once above; the assert fallback scans it as the stderr text.
+        var err_bytes = out_bytes
+        var err_full = out_full
+        if not merged:
+            val (eb, err_next, ef) = debug_tail_capped_v1(c.err_path, c.err_off, limit)
+            if eb.len() > 0:
+                journal.append(JournalStreamV1.Stderr, eb)
+            c.err_off = err_next
+            err_bytes = eb
+            err_full = ef
+        val now = time_now_monotonic_ms()
+        var next = record_with_capture(record_with_cursor(rec, journal.next_seq - 1), debug_capture_note_join_v1(debug_capture_note_v1(out_full or err_full, journal.sink_failure()), journal.sink_rotation_note()))
+        if policy != "":
+            next = record_with_capture(next, debug_capture_note_join_v1(next.capture, policy))
+        # --on-assert=debug: the first ASSERT-RECORD line (assert_record_v1) is kept as the reason.
+        # It only dumps; nothing halts the inferior, so the target stays RUNNING (polling goes on,
+        # trailing output and the real exit code are drained) and becomes EXITED with the assert
+        # kept. STOPPED is reserved for a backend-confirmed halt (plan section 5, N3-P1-1).
+        # Lines are complete once the child has exited; while it runs, only a newline-terminated
+        # record line is trusted.
+        val pending = (self.assert_buf[qid] ?? "") + bytes_to_text(err_bytes)
+        val cut = pending.last_index_of("\n")
+        val complete = if code.is_some(): pending else: (if cut < 0: "" else: pending.substring(0, cut + 1))
+        self.assert_buf[qid] = if code.is_some() or cut < 0: (if code.is_some(): "" else: pending) else: pending.substring(cut + 1)
+        # R36: the side channel is the only trusted source of a halt. The inferior publishes its record
+        # there and then blocks, so a published record on a live child IS the backend-confirmed halt
+        # (STOPPED, new stop generation). A stderr ASSERT-RECORD line is a forgeable FALLBACK: it is
+        # used only for the exit reason of a child that never used the channel, and is labelled so.
+        val base = self.ctrl_base(id)
+        val chan_live = assert_channel_record_v1(base)
+        val chan_done = assert_channel_resumed_record_v1(base)
+        val chan_line = if chan_live.is_some(): chan_live.unwrap() else: (if chan_done.is_some(): chan_done.unwrap() else: "")
+        val chan_stop = debug_assert_stop_v1(chan_line)
+        val fb_stop = debug_assert_stop_v1(complete)
+        val stop = if chan_stop != "": chan_stop else: fb_stop
+        if chan_stop == "" and fb_stop != "":
+            next = record_with_capture(next, debug_capture_note_join_v1(next.capture, "assert record from stderr fallback (unverified)"))
+        val reason = if next.core.starts_with("assert at "): next.core else: stop
+        match code:
+            case Some(rc):
+                c.exited = true
+                c.exit_code = rc
+                if reason != "":
+                    next = record_on_assert_exit_raw(next, reason, rc, debug_raw_exit_from_wait_v1(w), now)
+                else:
+                    next = record_on_exit_code_raw(next, rc, debug_raw_exit_from_wait_v1(w), now)
+            case None:
+                if chan_live.is_some() and chan_stop != "":
+                    next = record_on_assert_stop(next, chan_stop, -1, now)
+                elif stop != "" and reason == stop:
+                    next = record_with_assert_reason(next, stop, now)
+        self.children[qid] = c
+        self.records = replace_record(self.records, next)
+        next
+
+impl BrokerBackendV1 for DebugServiceBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        # program + run_args arrive encoded (launch_payload); the label carries them verbatim.
+        val raw_payload = spec["payload"] ?? ""
+        val argv = launch_payload_decode(raw_payload)
+        val payload = argv.join(" ")
+        val qid = qualified_id_format(id)
+        var child: Option<DebugChildV1> = None
+        if self.real_launch:
+            val (sink_mode, sink_file) = launch_payload_sink(raw_payload)
+            val dir = "{self.root}/{id.daemon.value}/{id.sid}"
+            if not mkdir_p(dir):
+                return Err("cannot create session dir {dir}")
+            # R36: the child inherits the channel base through the environment (set only around the spawn).
+            env_set_process(ASSERT_CHANNEL_ENV, "{dir}/ctrl")
+            env_set_process(ASSERT_CHANNEL_OWNER_ENV, "{getpid()}")
+            # A6: a merged capture shares ONE file for both streams, so arrival order is kept.
+            val merged = launch_payload_merged(raw_payload)
+            val out_raw = if merged: "{dir}/output.raw" else: "{dir}/stdout.raw"
+            val err_raw = if merged: out_raw else: "{dir}/stderr.raw"
+            val spawned = debug_child_spawn_v1(argv, out_raw, err_raw)
+            env_remove_process(ASSERT_CHANNEL_ENV)
+            env_remove_process(ASSERT_CHANNEL_OWNER_ENV)
+            match spawned:
+                case Err(e):
+                    return Err(e)
+                case Ok(c):
+                    var journal = output_journal_new_v1(4194304, 65536)
+                    if sink_mode != "session":
+                        val path = if sink_file != "": sink_file else: "{dir}/output.jsonl"
+                        val mode = if sink_mode == "file": JournalSinkModeV1.File else: JournalSinkModeV1.Both
+                        val cap = launch_payload_sink_cap(raw_payload)
+                        if cap > 0:
+                            journal.set_sink_cap(cap)
+                        match journal.configure_sink(mode, path):
+                            case Err(e):
+                                debug_child_kill_v1(c)
+                                return Err(e)
+                            case Ok(_): ()
+                    self.journals[qid] = journal
+                    child = Some(c)
+        match self.service.open_session("launch:{payload}", debug_policy_development_v1()):
+            case Err(e):
+                match child:
+                    case Some(c): debug_child_kill_v1(c)
+                    case None: ()
+                Err(e)
+            case Ok(sid):
+                val now = time_now_monotonic_ms()
+                val rec = record_on_resume(record_new(id, "service-v1", now), now)
+                self.handles[qid] = sid.value
+                self.records.push(rec)
+                match child:
+                    case Some(c): self.children[qid] = c
+                    case None: ()
+                Ok(observation_v1(rec, now, "launched {payload}"))
+
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match find_record(self.records, qualified_id_format(id)):
+            case None:
+                Err("backend has no session {qualified_id_format(id)}")
+            case Some(rec):
+                var detail = "observed"
+                if core.starts_with(OUTPUT_CONFIGURE_CORE_PREFIX):
+                    match self.configure_output(id, core.substring(OUTPUT_CONFIGURE_CORE_PREFIX.byte_len())):
+                        case Err(e): return Err(e)
+                        case Ok(d): detail = d
+                val cur = self.pump(id, rec)
+                match self.lost_error(id):
+                    case Some(e): return Err(e)
+                    case None: ()
+                Ok(observation_v1(cur, time_now_monotonic_ms(), detail))
+
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        match find_record(self.records, qualified_id_format(id)):
+            case None:
+                Err("backend has no session {qualified_id_format(id)}")
+            case Some(rec):
+                match self.handle_of(id):
+                    case None:
+                        Err("backend has no service handle for {qualified_id_format(id)}")
+                    case Some(sid):
+                        val action = if step: "step" else: "resume"
+                        match self.lost_error(id):
+                            case Some(e): return Err(e)
+                            case None: ()
+                        if rec.target == TargetStateV1.Exited:
+                            val raw = if record_raw_rc_differs_v1(rec.exit_code, rec.raw_exit_code): "  raw_rc={rec.raw_exit_code}" else: ""
+                            return Err("{action} refused: {qualified_id_format(id)} has exited (rc={rec.exit_code}{raw}); nothing to resume. Next: simple debug inspect {qualified_id_format(id)}")
+                        val receipt = self.service.authorize(sid, DebugRootOperationV1.Control, DebugPerturbationV1.Stopping, action)
+                        if not receipt.allowed:
+                            return Err("DebugServiceV1 denied {action}: {receipt.reason}")
+                        # R36: a backend-confirmed assert halt is released through the channel; a step on
+                        # the break-in continues (the interpreted halt has no single-step).
+                        var reply = action
+                        if rec.target == TargetStateV1.Stopped and self.children.contains_key(qualified_id_format(id)):
+                            if not assert_channel_send_v1(self.ctrl_base(id), "continue"):
+                                return Err("{action} could not release {qualified_id_format(id)}: no halted assert record on its control channel")
+                            if step:
+                                reply = "continued (step requested; an assert halt has no single-step)"
+                        val now = time_now_monotonic_ms()
+                        val next = record_on_resume(rec, now)
+                        self.records = replace_record(self.records, next)
+                        Ok(observation_v1(next, now, reply))
+
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match find_record(self.records, qualified_id_format(id)):
+            case None:
+                Err("backend has no session {qualified_id_format(id)}")
+            case Some(rec):
+                match self.handle_of(id):
+                    case None:
+                        Err("backend has no service handle for {qualified_id_format(id)}")
+                    case Some(sid):
+                        match self.service.close_session(sid):
+                            case Err(e):
+                                Err(e)
+                            case Ok(_):
+                                if self.children.contains_key(qualified_id_format(id)):
+                                    val c = self.children[qualified_id_format(id)]
+                                    if not c.exited:
+                                        debug_child_kill_v1(c)
+                                    # A closed session leaves no control-channel files behind.
+                                    assert_channel_remove_v1(self.ctrl_base(id))
+                                val now = time_now_monotonic_ms()
+                                val next = record_close(rec, now)
+                                self.records = replace_record(self.records, next)
+                                Ok(observation_v1(next, now, "closed"))
+
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match find_record(self.records, qualified_id_format(id)):
+            case None:
+                Err("backend has no session {qualified_id_format(id)}")
+            case Some(rec):
+                Ok(observation_v1(rec, time_now_monotonic_ms(), "detached"))
+
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        val qid = qualified_id_format(id)
+        if not self.journals.contains_key(qid):
+            return ""
+        val read = self.journals[qid].read_after(after, max)
+        var es: [OutputEntryV1] = []
+        var gapped = false
+        match output_wire_gap_entry(after, self.journals[qid].next_seq - 1, read.earliest_available, read.dropped_bytes, read.log_path):
+            case Some(gap):
+                es.push(gap)
+                gapped = true
+            case None: ()
+        for e in read.entries:
+            val s = journal_stream_name_v1(e.stream)
+            es.push(OutputEntryV1(seq: e.seq, stream: s, text: journal_entry_text_v1(e)))
+        if es.len() == 0:
+            return ""
+        var notes: [OutputEntryV1] = []
+        val trunc = journal_truncation_note_v1(read)
+        # The R39 gap entry already reports the dropped bytes for this read; do not repeat them.
+        if trunc != "" and not gapped:
+            notes.push(OutputEntryV1(seq: 0, stream: "dropped", text: trunc))
+        if read.sink_error != "":
+            notes.push(OutputEntryV1(seq: 0, stream: "sink-error", text: read.sink_error))
+        if read.sink_rotations > 0:
+            notes.push(OutputEntryV1(seq: 0, stream: "sink-note", text: "file sink rotated {read.sink_rotations} time(s); previous part: {read.log_path}.1"))
+        es = notes + es
+        output_wire_encode(es)
+
+pub fn debug_service_spy_enable_v1(
+    backend: DebugServiceBackendV1,
+    id: QualifiedSessionId,
+    profile_sdn: text,
+    request_id: text,
+    expected_map_epoch: u64
+) -> Result<SpyActivationReceiptV1, text>:
+    val qid = qualified_id_format(id)
+    val sess_dir = "{backend.root}/{id.daemon.value}/{id.sid}"
+    val ep = spy_broker_endpoint_new_v1(sess_dir, qid, "mir_interpreter")
+    spy_broker_handle_enable_v1(ep, profile_sdn, request_id, expected_map_epoch, false)
+
+pub fn debug_service_spy_disable_v1(
+    backend: DebugServiceBackendV1,
+    id: QualifiedSessionId,
+    force_timeout: bool
+) -> SpyExecutionStatusV1:
+    val qid = qualified_id_format(id)
+    val sess_dir = "{backend.root}/{id.daemon.value}/{id.sid}"
+    val ep = spy_broker_endpoint_new_v1(sess_dir, qid, "mir_interpreter")
+    spy_broker_handle_disable_v1(ep, force_timeout)

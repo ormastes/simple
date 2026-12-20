@@ -1,0 +1,669 @@
+#![allow(REQC001)]
+#![allow(REQC004)]
+#![allow(unnamed_duplicate_typed_args)]
+# Stdlib-owned NVFS POSIX-compatible mount-table driver.
+#
+# Backed by one DbFsDriver instance for hosted or explicit-device operation;
+# names and bytes belong only to that inner owner. The type exists in stdlib so VFS
+# and mount-table code do not depend on src/os/services/nvfs implementation modules.
+
+use std.db.dbfs_driver.dbfs_driver.{DbFsDriver}
+use nogc_sync_mut.db.dbfs_driver.namespace_io.*
+use std.db.dbfs_driver.device_commit_owner.{dbfs_owner_quarantined}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.types.{FileHandle, DirHandle, Inode, Path, OpenFlags, MountOptions, FileStat, DirEntry, StatInfo, ExecuteFileObservationV1}
+use std.fs_driver.capability.{Capability, FsCapabilitySet}
+use std.fs_driver.extension.{Extension, PosixCompatExt}
+use std.fs_driver.nvfs_device_identity_owner_v1.*
+use std.fs_driver.nvfs_operation_lease_owner_v1.*
+
+val _NVFS_POSIX_MAX_BOUNDED_PREAD_BYTES: i64 = 65536
+
+var _nvfs_posix_next_inst: i64 = 1
+val _NVFS_POSIX_MAX_OFFSET: i64 = 9223372036854775807
+val _NVFS_POSIX_MAX_INST_ID: i64 = 0x7FFFFFFFFFFFFFFF
+val _NVFS_POSIX_MAX_OPEN_HANDLES: i64 = 65536
+val _NVFS_POSIX_MAX_FILES: i64 = 65536
+val _NVFS_POSIX_MAX_PATH_BYTES: i64 = 4096
+
+struct NvfsPosixDriver:
+    name: text
+    inst_id: i64
+    inner: DbFsDriver
+    device_binding: NvfsDeviceIdentityBindingV1?
+    device_region: NvfsDeviceRegionIdentityV1?
+
+pub struct NvfsOwnedDeviceClosePlanV1:
+    _binding: NvfsDeviceIdentityBindingV1
+    _identity_ticket: NvfsDeviceCloseTicketV1
+    _operation_fence: NvfsOperationCloseFenceV1
+    _outer_instance_id: i64
+    _inner_instance_id: i64
+
+impl NvfsPosixDriver:
+    static fn new(name: text) -> NvfsPosixDriver:
+        val inst_id = _nvfs_posix_alloc_inst_id()
+        NvfsPosixDriver(name: name, inst_id: inst_id, inner: DbFsDriver.new_hosted(),
+            device_binding: None, device_region: None)
+
+    static fn new_on_device(
+        name: text, dev: BlockDevice, base_block: i64, block_count: i64
+    ) -> Result<NvfsPosixDriver, FsError>:
+        val inner = DbFsDriver.open_on_device(dev, base_block, block_count)?
+        val inst_id = _nvfs_posix_alloc_inst_id()
+        Ok(NvfsPosixDriver(name: name, inst_id: inst_id, inner: inner,
+            device_binding: None, device_region: None))
+
+    static fn new_on_owned_device(
+        name: text, dev: BlockDevice, device_owner_id: u64,
+        base_block: i64, block_count: i64
+    ) -> Result<NvfsPosixDriver, FsError>:
+        val region = NvfsDeviceRegionIdentityV1(
+            device_owner_id: device_owner_id, base_block: base_block,
+            block_count: block_count)
+        val reservation_r = nvfs_device_identity_reserve_v1(region)
+        if reservation_r.is_err(): return Err(FsError.Busy)
+        val reservation = reservation_r.unwrap()
+        val inner_r = DbFsDriver.open_on_device(dev, base_block, block_count)
+        if inner_r.is_err():
+            if dbfs_owner_quarantined():
+                val _ = nvfs_device_identity_quarantine_reservation_v1(reservation)
+            else:
+                val _ = nvfs_device_identity_abort_reservation_v1(reservation)
+            return Err(inner_r.unwrap_err())
+        val inner = inner_r.unwrap()
+        val activation = nvfs_device_identity_activate_v1(
+            reservation, inner.device_instance_id())
+        if activation.is_err():
+            val cleanup = inner.close_device_backing(inner.device_instance_id())
+            if cleanup.is_ok():
+                val _ = nvfs_device_identity_abort_reservation_v1(reservation)
+            else:
+                val _ = nvfs_device_identity_quarantine_reservation_v1(reservation)
+            return Err(FsError.IoError(code: 0u32))
+        val binding = activation.unwrap()
+        val operation_registration = nvfs_operation_owner_register_v1(
+            binding, reservation.outer_instance_id(), inner.device_instance_id(), region)
+        if operation_registration.is_err():
+            val cleanup = inner.close_device_backing(inner.device_instance_id())
+            if cleanup.is_ok():
+                val terminal = nvfs_device_identity_mark_terminal_v1(binding)
+                if terminal.is_ok():
+                    val _ = nvfs_device_identity_evict_terminal_v1(binding)
+            else:
+                val _ = nvfs_device_identity_mark_indeterminate_v1(binding)
+            return Err(FsError.Busy)
+        Ok(NvfsPosixDriver(
+            name: name, inst_id: reservation.outer_instance_id(), inner: inner,
+            device_binding: Some(binding), device_region: Some(region)))
+
+    fn close_owned_device() -> Result<bool, FsError>:
+        val plan_r = self.begin_owned_device_close()
+        if plan_r.is_err(): return Err(plan_r.unwrap_err())
+        self.finish_owned_device_close(plan_r.unwrap())
+
+    fn begin_owned_device_close() -> Result<NvfsOwnedDeviceClosePlanV1, FsError>:
+        if self.device_binding.is_none() or self.device_region.is_none():
+            return Err(FsError.Unsupported)
+        val binding = self.device_binding.unwrap()
+        val region = self.device_region.unwrap()
+        val operation_fence_r = nvfs_operation_begin_close_v1(
+            binding, self.inst_id, self.inner.device_instance_id(), region)
+        if operation_fence_r.is_err():
+            val operation_error = operation_fence_r.unwrap_err()
+            if operation_error == NvfsOperationLeaseErrorV1.Busy:
+                return Err(FsError.Busy)
+            return Err(FsError.StaleHandle)
+        val operation_fence = operation_fence_r.unwrap()
+        val preflight = self.inner.device_backing_close_preflight(
+            self.inner.device_instance_id())
+        if preflight.is_err():
+            val err = preflight.unwrap_err()
+            if err == FsError.Busy:
+                if nvfs_operation_close_busy_v1(operation_fence).is_err():
+                    self._quarantine_close_divergence(binding)
+                    return Err(FsError.IoError(code: 0u32))
+            else:
+                if nvfs_operation_close_retryable_v1(operation_fence).is_err():
+                    self._quarantine_close_divergence(binding)
+                    return Err(FsError.IoError(code: 0u32))
+            return Err(err)
+        val ticket_r = nvfs_device_identity_begin_close_v1(
+            binding, self.inst_id, self.inner.device_instance_id(), region)
+        if ticket_r.is_err():
+            if nvfs_operation_close_retryable_v1(operation_fence).is_err():
+                self._quarantine_close_divergence(binding)
+                return Err(FsError.IoError(code: 0u32))
+            return Err(FsError.StaleHandle)
+        Ok(NvfsOwnedDeviceClosePlanV1(
+            _binding: binding, _identity_ticket: ticket_r.unwrap(),
+            _operation_fence: operation_fence,
+            _outer_instance_id: self.inst_id,
+            _inner_instance_id: self.inner.device_instance_id()))
+
+    fn cancel_owned_device_close(plan: NvfsOwnedDeviceClosePlanV1) -> Result<bool, FsError>:
+        if (self.inst_id != plan._outer_instance_id or
+            self.inner.device_instance_id() != plan._inner_instance_id):
+            return Err(FsError.StaleHandle)
+        val identity = nvfs_device_identity_close_busy_v1(plan._identity_ticket)
+        val operation = nvfs_operation_close_busy_v1(plan._operation_fence)
+        if identity.is_err() or operation.is_err():
+            self._quarantine_close_divergence(plan._binding)
+            return Err(FsError.IoError(code: 0u32))
+        Ok(true)
+
+    fn finish_owned_device_close(plan: NvfsOwnedDeviceClosePlanV1) -> Result<bool, FsError>:
+        if (self.inst_id != plan._outer_instance_id or
+            self.inner.device_instance_id() != plan._inner_instance_id or
+            self.device_binding.is_none() or
+            self.device_binding.unwrap().outer_instance_id() != plan._binding.outer_instance_id()):
+            return Err(FsError.StaleHandle)
+        val binding = plan._binding
+        val ticket = plan._identity_ticket
+        val operation_fence = plan._operation_fence
+        val closed = self.inner.close_device_backing(self.inner.device_instance_id())
+        if closed.is_err():
+            val err = closed.unwrap_err()
+            if err == FsError.Busy:
+                val identity_transition = nvfs_device_identity_close_busy_v1(ticket)
+                val operation_transition = nvfs_operation_close_busy_v1(operation_fence)
+                if identity_transition.is_err() or operation_transition.is_err():
+                    self._quarantine_close_divergence(binding)
+                    return Err(FsError.IoError(code: 0u32))
+            elif dbfs_owner_quarantined():
+                val identity_transition = nvfs_device_identity_mark_indeterminate_v1(binding)
+                val operation_transition = nvfs_operation_close_quarantine_v1(operation_fence)
+                if identity_transition.is_err() or operation_transition.is_err():
+                    self._quarantine_close_divergence(binding)
+            else:
+                val identity_transition = nvfs_device_identity_close_retryable_v1(ticket)
+                val operation_transition = nvfs_operation_close_retryable_v1(operation_fence)
+                if identity_transition.is_err() or operation_transition.is_err():
+                    self._quarantine_close_divergence(binding)
+                    return Err(FsError.IoError(code: 0u32))
+            return Err(err)
+        val completed = nvfs_device_identity_close_complete_v1(ticket)
+        if completed.is_err():
+            self._quarantine_close_divergence(binding)
+            return Err(FsError.IoError(code: 0u32))
+        val operation_closed = nvfs_operation_close_complete_v1(operation_fence)
+        if operation_closed.is_err():
+            val _ = nvfs_operation_force_quarantine_v1(
+                binding, self.inst_id, self.inner.device_instance_id(),
+                self.device_region.unwrap())
+            val _ = nvfs_device_identity_quarantine_terminal_v1(binding)
+            return Err(FsError.IoError(code: 0u32))
+        val evicted = nvfs_device_identity_evict_terminal_v1(binding)
+        if evicted.is_err():
+            val quarantined = nvfs_device_identity_quarantine_terminal_v1(binding)
+            if quarantined.is_err(): return Err(FsError.IoError(code: 0u32))
+            return Err(FsError.IoError(code: 0u32))
+        Ok(closed.unwrap())
+
+    fn _quarantine_close_divergence(binding: NvfsDeviceIdentityBindingV1):
+        val _ = nvfs_operation_force_quarantine_v1(
+            binding, self.inst_id, self.inner.device_instance_id(),
+            self.device_region.unwrap())
+        val _ = nvfs_device_identity_mark_indeterminate_v1(binding)
+
+    fn mount(opts: MountOptions) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val _ = opts
+        val result: Result<(), FsError> = Ok(())
+        self._finish_owned_operation(lease, result)
+
+    fn remount(opts: MountOptions) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val _ = opts
+        val result: Result<(), FsError> = Ok(())
+        self._finish_owned_operation(lease, result)
+
+    fn unmount() -> Result<(), FsError>:
+        if self.device_binding.is_some():
+            val closed = self.close_owned_device()
+            if closed.is_err(): return Err(closed.unwrap_err())
+        Ok(())
+
+    fn root() -> Result<Inode, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<Inode, FsError> = Ok(Inode(id: 1))
+        self._finish_owned_operation(lease, result)
+
+    fn stat_path(path: Path) -> Result<StatInfo, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<StatInfo, FsError> = if not _nvfs_posix_path_valid(path.raw):
+            Err(FsError.InvalidArg)
+        else:
+            self.inner.stat_path(path)
+        self._finish_owned_operation(lease, result)
+
+    fn stat(path: Path) -> Result<StatInfo, FsError>:
+        self.stat_path(path)
+
+    fn open_path(path: Path, flags: OpenFlags) -> Result<FileHandle, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<FileHandle, FsError> = if self.inst_id <= 0 or not _nvfs_posix_path_valid(path.raw):
+            Err(FsError.InvalidArg)
+        else:
+            self.inner.open_path_bounded_v1(
+                path, flags, _NVFS_POSIX_MAX_FILES, _NVFS_POSIX_MAX_OPEN_HANDLES)
+        self._finish_owned_operation(lease, result)
+
+    fn open_persisted_read_only_v1(path: Path) -> Result<FileHandle, FsError>:
+        """Open only namespace state recovered from the backing DBFS device.
+
+        All paths now use that same owner. This evidence-oriented entry also
+        requires an existing regular file and never creates missing content.
+        """
+        if self.inst_id <= 0 or not _nvfs_posix_path_valid(path.raw):
+            return Err(FsError.InvalidArg)
+        val persisted = self.inner.stat_path(path)
+        if persisted.is_err() or not persisted.unwrap().is_file:
+            return Err(FsError.NotFound)
+        self.inner.open_path(path, OpenFlags.read_only())
+
+    fn stat_persisted_path_v1(path: Path) -> Result<StatInfo, FsError>:
+        """Stat only the DBFS namespace recovered for this driver instance."""
+        if self.inst_id <= 0 or not _nvfs_posix_path_valid(path.raw):
+            return Err(FsError.InvalidArg)
+        self.inner.stat_path(path)
+
+    fn open(path: Path, flags: OpenFlags) -> Result<FileHandle, FsError>:
+        self.open_path(path, flags)
+
+    fn opendir_path(path: Path) -> Result<DirHandle, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<DirHandle, FsError> = self.inner.opendir_path(path)
+        self._finish_owned_operation(lease, result)
+
+    fn opendir(path: Path) -> Result<DirHandle, FsError>:
+        self.opendir_path(path)
+
+    fn readdir_handle(handle: DirHandle) -> Result<[DirEntry], FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val read = self.inner.readdir_handle(handle)
+        val result: Result<[DirEntry], FsError> = if read.is_err():
+            Err(read.unwrap_err())
+        else:
+            val entries: [DirEntry] = read.unwrap()
+            var out: [DirEntry] = []
+            var idx: i64 = 0
+            while idx < entries.len() as i64:
+                val entry = entries[idx as i32]
+                out.push(DirEntry(
+                    name: _nvfs_posix_entry_name(entry.name), inode: entry.inode,
+                    is_dir: entry.is_dir, size: entry.size))
+                idx = idx + 1
+            Ok(out)
+        self._finish_owned_operation(lease, result)
+
+    fn readdir(handle: DirHandle) -> Result<[DirEntry], FsError>:
+        self.readdir_handle(handle)
+
+    fn close_dir_handle(handle: DirHandle) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = self.inner.close_dir_handle(handle)
+        self._finish_owned_operation(lease, result)
+
+    fn read_handle(handle: FileHandle, length: i64) -> Result<text, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<text, FsError> = self.inner.read_handle(handle, length)
+        self._finish_owned_operation(lease, result)
+
+    fn read(handle: FileHandle, offset: i64, mut buf: [u8]) -> Result<i64, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val length = buf.len() as i64
+        val result: Result<i64, FsError> = if not _nvfs_posix_range_valid(offset, length):
+            Err(FsError.InvalidArg)
+        else:
+            val data_r = self.inner.pread_bytes_handle(handle, offset, length)
+            if data_r.is_err():
+                Err(data_r.unwrap_err())
+            else:
+                val data = data_r.unwrap()
+                var i: i64 = 0
+                while i < data.len() as i64 and i < buf.len() as i64:
+                    buf[i as i32] = data[i as i32]
+                    i = i + 1
+                Ok(i)
+        self._finish_owned_operation(lease, result)
+
+    fn pread(handle: FileHandle, offset: i64, mut buf: [u8]) -> Result<i64, FsError>:
+        self.read(handle, offset, buf)
+
+    fn mkdir_path(path: text, mode: u32) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = if not _nvfs_posix_path_valid(path):
+            Err(FsError.InvalidArg)
+        else:
+            self.inner.mkdir_path(path, mode)
+        self._finish_owned_operation(lease, result)
+
+    fn mkdir(path: Path, mode: u32) -> Result<(), FsError>:
+        self.mkdir_path(path.raw, mode)
+
+    fn write_handle(handle: FileHandle, content: text) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = self.inner.write_handle(handle, content)
+        self._finish_owned_operation(lease, result)
+
+    fn write(handle: FileHandle, offset: i64, buf: [u8]) -> Result<i64, FsError>:
+        self.pwrite(handle, offset, buf)
+
+    fn pwrite_handle(handle: FileHandle, patch: text, offset: i64) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = self.inner.pwrite_handle(handle, patch, offset)
+        self._finish_owned_operation(lease, result)
+
+    fn pwrite(handle: FileHandle, offset: i64, buf: [u8]) -> Result<i64, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val length = buf.len() as i64
+        val result: Result<i64, FsError> = if not _nvfs_posix_range_valid(offset, length):
+            Err(FsError.InvalidArg)
+        else:
+            val write_r = self.inner.pwrite_bytes_handle(handle, offset, buf)
+            if write_r.is_err():
+                Err(write_r.unwrap_err())
+            else:
+                val written = write_r.unwrap()
+                if written < 0 or written > length:
+                    Err(FsError.IoError(code: 0u32))
+                else:
+                    Ok(written)
+        if nvfs_operation_end_v1(lease).is_err():
+            return Err(FsError.IoError(code: 0u32))
+        result
+
+    fn pread_handle(handle: FileHandle, offset: i64, length: i64) -> Result<text, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<text, FsError> = self.inner.pread_handle(handle, offset, length)
+        self._finish_owned_operation(lease, result)
+
+    fn pread_bytes_handle(
+        handle: FileHandle, offset: i64, length: i64
+    ) -> Result<[u8], FsError>:
+        """Return a byte-exact positioned slice with ordinary EOF semantics."""
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<[u8], FsError> = if not _nvfs_posix_range_valid(offset, length):
+            Err(FsError.InvalidArg)
+        else:
+            self.inner.pread_bytes_handle(handle, offset, length)
+        self._finish_owned_operation(lease, result)
+
+    fn pread_bounded_bytes_handle(
+        handle: FileHandle, offset: i64, length: i64
+    ) -> Result<[u8], FsError>:
+        """Return an owned positioned chunk bounded to 64 KiB."""
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<[u8], FsError> = if length > _NVFS_POSIX_MAX_BOUNDED_PREAD_BYTES or
+                not _nvfs_posix_range_valid(offset, length):
+            Err(FsError.InvalidArg)
+        else:
+            self.inner.pread_bounded_bytes_handle(handle, offset, length)
+        self._finish_owned_operation(lease, result)
+
+    fn close_handle(handle: FileHandle) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = self.inner.close_handle(handle)
+        self._finish_owned_operation(lease, result)
+
+    fn close(handle: FileHandle) -> Result<(), FsError>:
+        self.close_handle(handle)
+
+    fn unlink_path(path: text) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = if not _nvfs_posix_path_valid(path):
+            Err(FsError.InvalidArg)
+        else:
+            self.inner.unlink_path(path)
+        self._finish_owned_operation(lease, result)
+
+    fn unlink(path: Path) -> Result<(), FsError>:
+        self.unlink_path(path.raw)
+
+    fn rename_path(old_path: text, new_path: text) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = if not _nvfs_posix_path_valid(old_path) or not _nvfs_posix_path_valid(new_path):
+            Err(FsError.InvalidArg)
+        else:
+            self.inner.rename_path(old_path, new_path)
+        self._finish_owned_operation(lease, result)
+
+    fn rename(old_path: Path, new_path: Path) -> Result<(), FsError>:
+        self.rename_path(old_path.raw, new_path.raw)
+
+    fn ftruncate_handle(handle: FileHandle, new_size: i64) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = self.inner.ftruncate_handle(handle, new_size)
+        self._finish_owned_operation(lease, result)
+
+    fn ftruncate(handle: FileHandle, new_size: i64) -> Result<(), FsError>:
+        self.ftruncate_handle(handle, new_size)
+
+    fn fsync(handle: FileHandle) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = self.inner.fsync(handle)
+        self._finish_owned_operation(lease, result)
+
+    fn fdatasync(handle: FileHandle) -> Result<(), FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<(), FsError> = self.inner.fdatasync(handle)
+        self._finish_owned_operation(lease, result)
+
+    fn fstat(handle: FileHandle) -> Result<FileStat, FsError>:
+        val lease_r = self._begin_owned_operation()
+        if lease_r.is_err():
+            return Err(lease_r.unwrap_err())
+        val lease = lease_r.unwrap()
+        val result: Result<FileStat, FsError> = self.inner.fstat(handle)
+        self._finish_owned_operation(lease, result)
+
+    fn _begin_owned_operation() -> Result<NvfsOperationLeaseV1, FsError>:
+        if self.device_binding.is_some() and self.device_region.is_none():
+            return Err(FsError.StaleHandle)
+        val lease_r = if self.device_binding.is_none():
+            nvfs_global_operation_begin_v1()
+        else:
+            nvfs_operation_begin_v1(
+                self.device_binding.unwrap(), self.inst_id,
+                self.inner.device_instance_id(), self.device_region.unwrap())
+        if lease_r.is_err():
+            val err = lease_r.unwrap_err()
+            if err == NvfsOperationLeaseErrorV1.Busy:
+                return Err(FsError.Transient(code: 0u32))
+            return Err(FsError.StaleHandle)
+        Ok(lease_r.unwrap())
+
+    fn _finish_owned_operation<T>(
+        lease: NvfsOperationLeaseV1, result: Result<T, FsError>
+    ) -> Result<T, FsError>:
+        if nvfs_operation_end_v1(lease).is_err():
+            return Err(FsError.IoError(code: 0u32))
+        result
+
+    fn _lifecycle_ready() -> bool:
+        if self.device_binding.is_none(): return true
+        if self.device_region.is_none(): return false
+        nvfs_device_identity_validate_v1(
+            self.device_binding.unwrap(), self.inst_id,
+            self.inner.device_instance_id(), self.device_region.unwrap()).is_ok()
+
+    fn file_generation_v1(handle: FileHandle) -> Result<u64, FsError>:
+        """Return the generation owned by the exact inner open-file inode.
+
+        The exact inner owner is the only namespace and identity authority.
+        Delegating keeps an open source stable across rename,
+        rejects stale handles, and ensures only mutation of that inode
+        invalidates a stable snapshot.
+        """
+        self.inner.file_generation_v1(handle)
+
+    fn execute_observation_v1(handle: FileHandle) -> Result<ExecuteFileObservationV1, FsError>:
+        """Capture coherent execute identity for one retained descriptor.
+
+        Matching generations around fstat exclude a concurrent truncate/write
+        from producing a torn size/generation observation.
+        """
+        val generation_before = self.inner.file_generation_v1(handle)?
+        val stat = self.inner.fstat(handle)?
+        val generation_after = self.inner.file_generation_v1(handle)?
+        if generation_before != generation_after:
+            return Err(FsError.Transient(code: 0u32))
+        if (stat.mode & 0o170000) == 0o040000:
+            return Err(FsError.InvalidArg)
+        Ok(ExecuteFileObservationV1(
+            contract_version: 1u32, object_identity: stat.inode,
+            content_generation: generation_after, size: stat.size))
+
+    fn execute_observation_current_v1(
+        handle: FileHandle, observation: ExecuteFileObservationV1
+    ) -> bool:
+        if observation.contract_version != 1u32:
+            return false
+        val current = match self.execute_observation_v1(handle):
+            case Err(_): return false
+            case Ok(value): value
+        current.object_identity == observation.object_identity and
+            current.content_generation == observation.content_generation and
+            current.size == observation.size
+
+    fn probe(cap: Capability) -> Option<Extension>:
+        match cap:
+            Capability.PosixCompat:
+                Some(Extension.PosixCompat(ext: PosixCompatExt(flags: 0, mode: 0o644)))
+            _:
+                None
+
+    fn capabilities() -> FsCapabilitySet:
+        var caps = FsCapabilitySet.empty()
+            .with(Capability.PosixCompat)
+            .with(Capability.CaseSensitive)
+            .with(Capability.Hardlinks)
+            .with(Capability.SparseFiles)
+            .with(Capability.LargeFiles)
+            .with(Capability.UnicodeNames)
+            .with(Capability.AsyncIo)
+        if self.inner.capabilities().has(Capability.DurableSync):
+            caps = caps.with(Capability.DurableSync)
+        if self.inner.capabilities().has(Capability.Execute):
+            caps = caps.with(Capability.Execute)
+        caps
+
+fn _nvfs_posix_entry_name(path: text) -> text:
+    var clean: text = path
+    if clean.ends_with("/") and clean.len() > 1:
+        clean = clean.slice(0, clean.byte_len() - 1)
+    val parts: [text] = clean.split("/")
+    if parts.len() == 0:
+        return clean
+    val last: text = parts[parts.len() - 1]
+    if last == "":
+        return clean
+    last
+
+fn nvfs_posix_read_owned(driver: NvfsPosixDriver, handle: FileHandle, offset: i64, buf: [u8]) -> (NvfsPosixDriver, Result<i64, FsError>):
+    var owned = driver
+    val result = owned.read(handle, offset, buf)
+    (owned, result)
+
+fn nvfs_posix_pread_bytes_owned(
+    driver: NvfsPosixDriver, handle: FileHandle, offset: i64, length: i64
+) -> (NvfsPosixDriver, Result<[u8], FsError>):
+    """Return both the mutated driver and the byte-owning positioned read result."""
+    var owned = driver
+    val result = owned.pread_bytes_handle(handle, offset, length)
+    (owned, result)
+
+fn nvfs_posix_write_owned(driver: NvfsPosixDriver, handle: FileHandle, offset: i64, buf: [u8]) -> (NvfsPosixDriver, Result<i64, FsError>):
+    var owned = driver
+    val result = owned.write(handle, offset, buf)
+    (owned, result)
+
+fn _nvfs_posix_alloc_inst_id() -> i64:
+    if _nvfs_posix_next_inst <= 0 or _nvfs_posix_next_inst == _NVFS_POSIX_MAX_INST_ID:
+        return 0
+    val id = _nvfs_posix_next_inst
+    _nvfs_posix_next_inst = _nvfs_posix_next_inst + 1
+    id
+
+fn _nvfs_posix_path_valid(path: text) -> bool:
+    if path.len() == 0 or path.len() > _NVFS_POSIX_MAX_PATH_BYTES or
+        path.contains("\\") or path.contains("\0") or path.contains("\n") or path.contains("\r"):
+        return false
+    if path == "." or path == ".." or path.contains("//") or path.contains("/./") or path.ends_with("/.") or
+        path.contains("/../") or path.ends_with("/.."):
+        return false
+    true
+
+fn _nvfs_posix_range_valid(offset: i64, length: i64) -> bool:
+    offset >= 0 and length >= 0 and offset <= _NVFS_POSIX_MAX_OFFSET - length

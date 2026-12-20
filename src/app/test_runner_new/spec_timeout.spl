@@ -1,0 +1,70 @@
+# One raise-only timeout policy for a preloaded spec.
+pub struct SpecTimeoutSecs:
+    value: i64
+
+pub fn spec_timeout_from_source(content: text, requested: SpecTimeoutSecs, ceiling: SpecTimeoutSecs = SpecTimeoutSecs(value: 0)) -> SpecTimeoutSecs:
+    """Apply the slow-test floor and explicit timeout to the same source."""
+    var effective = requested.value
+    if effective < 600 and content.contains("slow_it "):
+        effective = 600
+    val declared = _spec_numeric_directive(content, "# @timeout_secs ", ceiling.value)
+    if declared > effective:
+        effective = declared
+    SpecTimeoutSecs(value: effective)
+
+pub val RUNNER_AUX_LANE_DEFAULT_TIMEOUT_MS: i64 = 600000
+
+# reason: process_run_bounded takes a millisecond i64 timeout budget
+@allow(primitive_api)
+pub fn spec_aux_lane_timeout_ms(requested: SpecTimeoutSecs) -> i64:
+    """Raise-only millisecond timeout budget for post-run auxiliary child lanes."""
+    val requested_ms = requested.value * 1000
+    if requested_ms > RUNNER_AUX_LANE_DEFAULT_TIMEOUT_MS:
+        return requested_ms
+    RUNNER_AUX_LANE_DEFAULT_TIMEOUT_MS
+
+# Raw scan instead of index_of, for the same reason test_runner_single.spl's
+# find_raw exists: Option<i64> value 3 reads as None on the seed-JIT flat-i64
+# path (jit_option_i64_value3_reads_as_none_2026-07-24.md), so a directive
+# that happened to sit at offset 3 would silently vanish.
+pub fn spec_declared_timeout(content: text) -> SpecTimeoutSecs:
+    """Read the first timeout directive using byte offsets throughout."""
+    SpecTimeoutSecs(value: _spec_numeric_directive(content, "# @timeout_secs "))
+
+pub struct SpecExecLimit:
+    value: i64
+
+pub fn spec_declared_exec_limit(content: text) -> SpecExecLimit:
+    """Read the requested operation budget, or zero when absent."""
+    SpecExecLimit(value: _spec_numeric_directive(content, "# @exec_limit "))
+
+# Boolean predicate shared with the single-file runner.
+@allow(primitive_api)
+pub fn spec_has_jit_entry(content: text) -> bool:
+    """Match only a complete JIT entry directive line."""
+    content.starts_with("# @jit_spec_entry\n") or content.contains("\n# @jit_spec_entry\n")
+
+fn _spec_numeric_directive(content: text, key: text, ceiling: i64 = 0) -> i64:
+    if not content.contains(key):
+        return 0
+    val bytes = content.to_bytes()
+    val prefix = key.to_bytes()
+    var i = 0
+    while i + prefix.len() <= bytes.len():
+        var j = 0
+        while j < prefix.len() and bytes[i + j] == prefix[j]:
+            j += 1
+        if j == prefix.len():
+            var pos = i + j
+            var value: i64 = 0
+            while pos < bytes.len():
+                val c = bytes[pos].to_i64()
+                if c < 48 or c > 57:
+                    break
+                value = value * 10 + (c - 48)
+                # A bounded reader only needs the first out-of-range prefix.
+                if ceiling > 0 and value > ceiling: return value
+                pos += 1
+            return value
+        i += 1
+    0

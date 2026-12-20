@@ -1,0 +1,131 @@
+# Purpose and audience: regression evidence for SPAB packed AST encoding/sorting and cache eviction fast paths.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd, file_write, file_exists, dir_create_all, dir_remove_all, env_get_nullable, env_set, env_remove_process}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.frontend.core.flat_pool_codec.{
+    FLAT_POOL_CODEC_VERSION, flat_pool_enc_i64, flat_pool_enc_text, flat_pool_enc_scalar_bool,
+    flat_pool_type_trace_arm_v1, flat_pool_type_trace_family_v1, flat_pool_type_trace_take_v1
+}
+use compiler.frontend.core.flat_pool_packed_v1.{
+    SpabDigestV1, SpabImportRefV1, flat_packed_encode_refs_v1, flat_packed_decode_lines_v1,
+    flat_packed_view_v1, SPAB_SECTION_XREF
+}
+use compiler.frontend.cache_dir_evict.{
+    CACHE_EVICT_TMP_GRACE_SECS, cache_dir_reap_stale_tmp_v1,
+    _cache_dir_evict_frontend_to_cap_at, _cache_dir_evict_frontend_tick_at_v1
+}
+
+val TEST_MOD_KEY: text = "00112233445566778899AABBCCDDEEFF"
+val TEST_SRC_SHA: text = "0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef"
+val TEST_CMP_SHA: text = "FEDCBA9876543210fedcba9876543210FEDCBA9876543210fedcba9876543210"
+
+fn _restore_env(name: text, saved: text?):
+    if saved.is_some():
+        env_set(name, saved!)
+    else:
+        env_remove_process(name)
+
+fn _digests() -> [SpabDigestV1]:
+    [SpabDigestV1(subject: 1, algo: 1, hex: TEST_SRC_SHA),
+     SpabDigestV1(subject: 2, algo: 1, hex: TEST_CMP_SHA)]
+
+describe "flat_pool_packed_v1 encode and cache_dir_evict fast paths":
+    it "encodes sections in sorted order with mixed-case hex refs and round-trips":
+        flat_pool_type_trace_arm_v1()
+        flat_pool_type_trace_family_v1(1)
+        val l1 = flat_pool_enc_i64([1, 2, 3])
+        flat_pool_type_trace_family_v1(2)
+        val l2 = flat_pool_enc_text(["alpha", "beta"])
+        flat_pool_type_trace_family_v1(4)
+        val l3 = flat_pool_enc_scalar_bool(true)
+        val lines = FLAT_POOL_CODEC_VERSION + "\n" + l1 + l2 + l3
+        val trace = flat_pool_type_trace_take_v1()
+        val refs = [
+            SpabImportRefV1(decl_index: 0, module_path: "std.spec", name: "describe"),
+            SpabImportRefV1(decl_index: 1, module_path: "compiler.frontend.frontend", name: "frontend_spab")
+        ]
+        val packed = flat_packed_encode_refs_v1(lines, trace, refs, _digests(), TEST_MOD_KEY)
+        expect(packed.len() > 64).to_equal(true)
+        expect(flat_packed_decode_lines_v1(packed, [])).to_equal(lines)
+        val view = flat_packed_view_v1(packed)
+        expect(view.valid).to_equal(true)
+        expect(view.import_ref_count()).to_equal(2)
+        expect(view.section(SPAB_SECTION_XREF).length).to_equal(104)
+        # Verify strictly ascending section ids (merge sort invariant)
+        var prev_id = -1
+        var sorted_ok = true
+        for sec in view.sections:
+            if sec.id <= prev_id:
+                sorted_ok = false
+            prev_id = sec.id
+        expect(sorted_ok).to_equal(true)
+
+    it "rejects invalid hex digits in module key cleanly":
+        flat_pool_type_trace_arm_v1()
+        flat_pool_type_trace_family_v1(1)
+        val lines = FLAT_POOL_CODEC_VERSION + "\n" + flat_pool_enc_i64([42])
+        val trace = flat_pool_type_trace_take_v1()
+        val bad = flat_packed_encode_refs_v1(lines, trace, [], _digests(), "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+        expect(bad.len()).to_equal(0)
+
+    it "skips regular cache files while reaping aged .tmp and enforcing combined cap":
+        val saved_epoch = env_get_nullable("SPL_CACHE_BUILD_EPOCH_SECS")
+        env_remove_process("SPL_CACHE_BUILD_EPOCH_SECS")
+        val root = "{cwd()}/build/tmp_spab_evict_perf_{getpid()}"
+        val sub = "{root}/artifacts/v1/xxh3/aa"
+        val ok_dir = dir_create_all(sub)
+        val ok_spab = file_write("{sub}/k1-sha256-c1.spab", "012345678901234567890123456789")
+        val ok_seal = file_write("{sub}/k1-sha256-c1.spab.seal", "0123456789")
+        val ok_fpc = file_write("{root}/old.fpc", "01234567890123456789")
+        val ok_tmp = file_write("{sub}/stale.spab.tmp", "partial")
+        val reaped = cache_dir_reap_stale_tmp_v1(root, 4102444800)
+        val evicted = _cache_dir_evict_frontend_to_cap_at(root, 25, 4102444800)
+        val tmp_exists = file_exists("{sub}/stale.spab.tmp")
+        _restore_env("SPL_CACHE_BUILD_EPOCH_SECS", saved_epoch)
+        val _cleaned = dir_remove_all(root)
+        expect(ok_dir).to_equal(true)
+        expect(ok_spab).to_equal(true)
+        expect(ok_seal).to_equal(true)
+        expect(ok_fpc).to_equal(true)
+        expect(ok_tmp).to_equal(true)
+        expect(reaped).to_equal(1)
+        expect(tmp_exists).to_equal(false)
+        expect(evicted > 0).to_equal(true)
+
+    it "reaps stale .tmp on directory change and after the hourly grace window":
+        val saved_epoch = env_get_nullable("SPL_CACHE_BUILD_EPOCH_SECS")
+        env_remove_process("SPL_CACHE_BUILD_EPOCH_SECS")
+        val root = "{cwd()}/build/tmp_spab_tick_window_{getpid()}"
+        val dir_a = "{root}/dir_a"
+        val dir_b = "{root}/dir_b"
+        val ok_a = dir_create_all(dir_a)
+        val ok_b = dir_create_all(dir_b)
+        val t0: i64 = 4102444800
+        val ok_t1 = file_write("{dir_a}/a1.spab.tmp", "partial")
+        val _ev1 = _cache_dir_evict_frontend_tick_at_v1(dir_a, 1024, t0)
+        val a1_gone = not file_exists("{dir_a}/a1.spab.tmp")
+        # Within grace window on same dir: skip full-tree tmp reap
+        val ok_t2 = file_write("{dir_a}/a2.spab.tmp", "partial")
+        val _ev2 = _cache_dir_evict_frontend_tick_at_v1(dir_a, 1024, t0 + 100)
+        val a2_kept = file_exists("{dir_a}/a2.spab.tmp")
+        # Same dir after >= CACHE_EVICT_TMP_GRACE_SECS: reaps a2
+        val _ev3 = _cache_dir_evict_frontend_tick_at_v1(dir_a, 1024, t0 + CACHE_EVICT_TMP_GRACE_SECS)
+        val a2_reaped = not file_exists("{dir_a}/a2.spab.tmp")
+        # Switching to dir_b within grace window still reaps dir_b immediately
+        val ok_tb = file_write("{dir_b}/b1.spab.tmp", "partial")
+        val _ev_b = _cache_dir_evict_frontend_tick_at_v1(dir_b, 1024, t0 + CACHE_EVICT_TMP_GRACE_SECS + 10)
+        val b1_gone = not file_exists("{dir_b}/b1.spab.tmp")
+        _restore_env("SPL_CACHE_BUILD_EPOCH_SECS", saved_epoch)
+        val _cleaned = dir_remove_all(root)
+        expect(ok_a).to_equal(true)
+        expect(ok_b).to_equal(true)
+        expect(ok_t1).to_equal(true)
+        expect(ok_t2).to_equal(true)
+        expect(ok_tb).to_equal(true)
+        expect(a1_gone).to_equal(true)
+        expect(a2_kept).to_equal(true)
+        expect(b1_gone).to_equal(true)
+        expect(a2_reaped).to_equal(true)

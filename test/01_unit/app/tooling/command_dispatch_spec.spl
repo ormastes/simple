@@ -1,0 +1,302 @@
+"""
+## Purpose and audience
+Purpose: Verify the Simple command registry, argument routing and provider lookup.
+Audience: compiler and tooling engineers who maintain this spec.
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines;
+a failing scenario pinpoints the behavior that regressed.
+## Compatibility and limitations
+Covers the pinned behavior only; fixture data is local to this spec.
+Troubleshooting: a red scenario here means the pinned contract changed —
+check verification guidance in the linked design docs before editing oracles.
+# @manual: primary
+REQ-APP-TOOLING-001
+doc/01_research/local/REQ-APP-TOOLING-001.md
+doc/03_plan/sys_test/REQ-APP-TOOLING-001.md
+doc/04_architecture/REQ-APP-TOOLING-001.md
+doc/05_design/REQ-APP-TOOLING-001.md
+"""
+# @req: REQ-APP-TOOLING-001
+
+use std.spec.*
+use std.io_runtime.{file_write, dir_create, dir_remove_all, time_now_unix_micros}
+use std.env.platform.{get_temp_dir}
+use app.cli.command_registry.{cli_registry_command_names_v1, cli_registry_app_path_v1}
+use app.cli.dispatch.table.{get_command_table}
+use app.cli.tool_help.{tool_help_entry_for}
+use app.cli.optional_tool_dispatch_v1.{optional_tool_find_spec_v1, optional_tool_forward_args_v1,
+    optional_tool_candidate_names_v1, optional_tool_resolve_executable_v1, optional_tool_refusal_message_v1}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args, test_args_validation_error}
+use app.test_runner_new.test_runner_client.{count_positional_args}
+
+extern fn rt_file_exists_str(path: text) -> bool
+
+describe "Simple app files exist":
+    # @manual scenario evidence
+    it "formatter app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: formatter app path")
+        val path = "src/app/cli/lint_entry.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "lint app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: lint app path")
+        val path = "src/app/cli/lint_entry.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "spipe_docgen app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: spipe_docgen app path")
+        val path = "src/app/spipe_docgen/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "context app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: context app path")
+        val path = "src/app/context/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "mcp app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: mcp app path")
+        val path = "src/app/mcp/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "verify app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: verify app path")
+        val path = "src/app/verify/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "dashboard app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: dashboard app path")
+        val path = "src/app/dashboard/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "coverage app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: coverage app path")
+        val path = "src/app/coverage/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "deps app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: deps app path")
+        val path = "src/app/deps/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "lsp app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: lsp app path")
+        val path = "src/app/lsp/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "dap app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: dap app path")
+        val path = "src/app/dap/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "test_runner_new app path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: test_runner_new app path")
+        val path = "src/app/test_runner_new/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "lightweight daemon app exists":
+        val path = "src/app/test_daemon/main.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "single runner entry exists for daemon children":
+        val path = "src/app/test_runner_new/test_runner_single.spl"
+        expect rt_file_exists_str(path) == true
+
+    it "reports a missing app entry":
+        # Negative control: the existence oracle above must answer false for an
+        # app entry that is not on disk (`depgraph` is not a dispatched command).
+        expect rt_file_exists_str("src/app/__no_such_app__/main.spl") == false
+
+describe "Command registry projection":
+    it "preserves every canonical path in sorted name order without Rust overrides":
+        val names = cli_registry_command_names_v1()
+        val table = get_command_table()
+        expect(table.len()).to_be_greater_than(0)
+        expect(table.len()).to_equal(names.len())
+        var seen: [text] = []
+        for entry in table:
+            expect(entry.name).to_equal(names[seen.len()])
+            expect(seen.contains(entry.name)).to_equal(false)
+            seen.push(entry.name)
+            expect(entry.app_path).to_equal(cli_registry_app_path_v1(entry.name))
+            expect(entry.has_simple_impl()).to_equal(entry.app_path != "")
+            expect(entry.env_override).to_equal("")
+            expect(entry.needs_rust_flags.len()).to_equal(0)
+        for required in ["fmt", "lint", "test", "test-daemon", "spipe-docgen", "mcp", "native-build"]:
+            expect(seen.contains(required)).to_equal(true)
+
+    it "keeps legacy flags on the Simple tool route independently of argument validation":
+        var tested: [text] = []
+        for entry in get_command_table():
+            if entry.name == "fmt" or entry.name == "lint" or entry.name == "test":
+                tested.push(entry.name)
+                for flag in ["--json", "--JSON", "--json-output", "--fix", "--fixed", "--watch",
+                             "--watching", "--parallel", "-p", "-pattern", "--rust-tests", "--list-runs",
+                             "--full-parallel", "--rust-ignored", "--doctest-only", "--diagram-type=sequence",
+                             "--seq-filter=foo", "--prune-runs=50", "--capture-screenshots", "--cleanup-runs"]:
+                    expect(entry.should_use_rust([entry.name, flag, "file.spl"])).to_equal(false)
+        expect(tested).to_equal(["fmt", "lint", "test"])
+
+    it "distinguishes direct paths from commands without a registered script":
+        expect(cli_registry_app_path_v1("fmt")).to_equal("src/app/cli/lint_entry.spl")
+        expect(cli_registry_app_path_v1("lint")).to_equal("src/app/cli/lint_entry.spl")
+        expect(cli_registry_app_path_v1("spipe-docgen")).to_equal("src/app/spipe_docgen/main.spl")
+        expect(cli_registry_app_path_v1("test")).to_equal("src/app/test_runner_new/main.spl")
+        expect(cli_registry_app_path_v1("native-build")).to_equal("src/app/cli/native_build_main.spl")
+        expect(cli_registry_app_path_v1("missing-command")).to_equal("")
+
+    it "routes tests and the test daemon to distinct executable entrypoints":
+        val runner = optional_tool_find_spec_v1("test").unwrap()
+        val daemon = optional_tool_find_spec_v1("test-daemon").unwrap()
+        expect runner.binary_stem == "test_runner"
+        expect daemon.binary_stem == "test_daemon"
+        expect runner.script_fallback == "src/app/test_runner_new/main.spl"
+        expect daemon.script_fallback == "src/app/test_daemon/main.spl"
+        expect rt_file_exists_str(runner.script_fallback)
+        expect rt_file_exists_str(daemon.script_fallback)
+        expect optional_tool_find_spec_v1("test-daemon-unknown").? == false
+
+    it "keeps distinct formatter and lint binaries on the shared lint entry":
+        val formatter = optional_tool_find_spec_v1("fmt").unwrap()
+        val lint = optional_tool_find_spec_v1("lint").unwrap()
+        expect formatter.binary_stem == "fmt"
+        expect lint.binary_stem == "lint"
+        expect formatter.script_fallback == "src/app/cli/lint_entry.spl"
+        expect lint.script_fallback == formatter.script_fallback
+        expect rt_file_exists_str(lint.script_fallback)
+
+describe "Provider argument forwarding":
+    it "prefixes the verb once for the shared lint binary":
+        for binary in ["bin/simple_lint", "bin/simple-lint", "C:\\tools\\simple_lint.exe"]:
+            expect(optional_tool_forward_args_v1(binary, "fmt", [])).to_equal(["fmt"])
+            expect(optional_tool_forward_args_v1(binary, "lint", ["--fix", "--json", "a.spl"])).to_equal(["lint", "--fix", "--json", "a.spl"])
+
+    it "preserves whitespace, empty values, quotes, duplicates and flag-like names":
+        val args = ["--tag=integration", "한 글.spl", "", "a\"b", "--", "--file.spl", "a", "a"]
+        val forwarded = optional_tool_forward_args_v1("bin/simple-lint", "fmt", args)
+        expect(forwarded).to_equal(["fmt", "--tag=integration", "한 글.spl", "", "a\"b", "--", "--file.spl", "a", "a"])
+        expect(args.len()).to_equal(8)
+
+    it "passes a dedicated provider only its own arguments":
+        expect(optional_tool_forward_args_v1("simple_fmt", "fmt", ["--check", "a.spl"])).to_equal(["--check", "a.spl"])
+        expect(optional_tool_forward_args_v1("simple_lint/bin/simple_test_runner", "test", [])).to_equal([])
+        expect(optional_tool_forward_args_v1("simple_test_runner", "test", ["test", "--timeout=30"])).to_equal(["test", "--timeout=30"])
+
+describe "Optional provider discovery":
+    it "prefers the explicit tool directory over executable siblings and PATH":
+        val root = get_temp_dir() + "/dispatch_{time_now_unix_micros()}"
+        val override_dir = root + "/한 글"
+        val bin_dir = root + "/bin"
+        val path_dir = root + "/path"
+        val names = optional_tool_candidate_names_v1("test_daemon")
+        expect(names[0]).to_start_with("simple_test_daemon")
+        expect(names[1]).to_start_with("simple-test-daemon")
+        for dir in [override_dir, bin_dir, path_dir]:
+            dir_create(dir, true)
+            expect(file_write(dir + "/" + names[1], "fixture")).to_equal(true)
+        expect(optional_tool_resolve_executable_v1("test-daemon", bin_dir, override_dir + "/", path_dir)).to_equal(override_dir + "/" + names[1])
+        expect(optional_tool_resolve_executable_v1("test-daemon", bin_dir, "", path_dir)).to_equal(bin_dir + "/" + names[1])
+        expect(optional_tool_resolve_executable_v1("test-daemon", "", "", path_dir)).to_equal(path_dir + "/" + names[1])
+        expect(optional_tool_resolve_executable_v1("not-a-command", bin_dir, override_dir, path_dir)).to_equal("")
+        dir_remove_all(root)
+
+    it "reports how to install a missing provider without inventing a fallback":
+        val refusal = optional_tool_refusal_message_v1("test-daemon")
+        expect(refusal).to_contain("simple-tools")
+        expect(refusal).to_contain("src/app/test_daemon/main.spl")
+        expect(optional_tool_refusal_message_v1("watch-daemon").contains("source entry")).to_equal(false)
+
+describe "Help dispatch":
+    it "selects thin lint help only for empty arguments or a lone help option":
+        for command in ["lint", "fmt", "fix"]:
+            expect(tool_help_entry_for(command, [])).to_equal("src/app/cli/tool_help_entry.spl")
+            expect(tool_help_entry_for(command, ["-h"])).to_equal("src/app/cli/tool_help_entry.spl")
+            expect(tool_help_entry_for(command, ["file.spl", "--help"])).to_equal("")
+
+    it "preserves a bare test invocation and recognizes help after a path":
+        expect(tool_help_entry_for("test", [])).to_equal("")
+        expect(tool_help_entry_for("test", ["file.spl", "--help"])).to_equal("src/app/cli/tool_help_entry.spl")
+        expect(tool_help_entry_for("test", ["--helpful"])).to_equal("")
+
+describe "Test argument validation":
+    it "distinguishes a short option from a longer unknown flag":
+        expect(parse_test_args(["-p", "a.spl"]).parallel_explicit).to_equal(true)
+        expect(test_args_validation_error(["-pattern"])).to_contain("unknown option")
+        expect(test_args_validation_error(["--format=json"])).to_contain("retired")
+
+    it "consumes worker counts without adding phantom paths":
+        val args = ["a.spl", "--max-workers", "2", "b.spl"]
+        expect(count_positional_args(args)).to_equal(2)
+        expect(parse_test_args(args).paths).to_equal(["a.spl", "b.spl"])
+
+    it "EDGE: flag in middle of args does not swallow the trailing path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: EDGE: flag in middle of args does not swallow the trailing path")
+        # Flag detection above only proves the flag was SEEN. It says nothing
+        # about the positional paths on either side of it, so it passes
+        # identically against a parser that drops b.spl. Drive the shipped
+        # parser so a dropped path is actually observable.
+        # See doc/08_tracking/bug/
+        # test_runner_multi_path_drops_all_but_first_2026-08-01.md.
+        val opts = parse_test_args(["a.spl", "--json", "b.spl"])
+        expect opts.paths.len() == 2
+        expect opts.paths[0] == "a.spl"
+        expect opts.paths[1] == "b.spl"
+        expect count_positional_args(["a.spl", "--json", "b.spl"]) == 2
+
+    it "EDGE: two positional paths with no flag between them":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: EDGE: two positional paths with no flag between them")
+        val opts = parse_test_args(["a.spl", "b.spl"])
+        expect opts.paths.len() == 2
+        expect opts.paths[0] == "a.spl"
+        expect opts.paths[1] == "b.spl"
+
+    it "EDGE: reversed path order is preserved, not re-sorted or truncated":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: EDGE: reversed path order is preserved, not re-sorted or truncated")
+        val opts = parse_test_args(["b.spl", "a.spl"])
+        expect opts.paths.len() == 2
+        expect opts.paths[0] == "b.spl"
+        expect opts.paths[1] == "a.spl"
+
+    it "EDGE: two directory targets are both retained":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: EDGE: two directory targets are both retained")
+        val opts = parse_test_args(["test/unit/", "test/integration/"])
+        expect opts.paths.len() == 2
+        expect opts.paths[0] == "test/unit/"
+        expect opts.paths[1] == "test/integration/"
+
+    it "EDGE: single path parses to exactly one target":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: EDGE: single path parses to exactly one target")
+        # The single-path case must stay byte-identical in behaviour: the
+        # multi-path fix must not add a phantom second target.
+        val opts = parse_test_args(["a.spl"])
+        expect opts.paths.len() == 1
+        expect opts.paths[0] == "a.spl"
+        expect opts.path == "a.spl"
+        expect count_positional_args(["a.spl"]) == 1
+
+    it "EDGE: value-taking flag does not count as a positional path":
+        # @req: REQ-APP-TOOLING-001
+        step("Verify: EDGE: value-taking flag does not count as a positional path")
+        # --timeout consumes its value, so only a.spl is positional. The
+        # parser and the fail-closed counter must agree, otherwise the runner
+        # aborts a legitimate run.
+        val opts = parse_test_args(["--timeout", "30", "a.spl"])
+        expect opts.paths.len() == 1
+        expect opts.paths[0] == "a.spl"
+        expect count_positional_args(["--timeout", "30", "a.spl"]) == 1

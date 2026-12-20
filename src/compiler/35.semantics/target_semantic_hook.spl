@@ -1,0 +1,109 @@
+# Target Semantic Check Seam (Core / Non-Host Target Isolation)
+#
+# Generic semantic hook contract for non-host target checks (GPU kernels,
+# target-specific intrinsics, backend order validation) so core semantics
+# (`compiler.semantics`) does not eagerly import GPU/CUDA/VHDL target metadata
+# or target-specific checkers unless an explicit target provider registers.
+
+struct TargetSemanticDiagnostic:
+    code: text
+    target_family: text
+    message: text
+    line: i64
+
+struct TargetSemanticCheckHook:
+    target_family_name: text
+    check_kernel_target_fn: fn(text, i64) -> [TargetSemanticDiagnostic]
+    check_kernel_param_fn: fn(text, text, i64) -> [TargetSemanticDiagnostic]
+    check_backend_order_fn: fn(text, i64) -> [TargetSemanticDiagnostic]
+    is_allowed_intrinsic_fn: fn(text) -> bool
+
+impl TargetSemanticCheckHook:
+    fn target_family() -> text:
+        self.target_family_name
+
+    fn check_kernel_target(target_name: text, line: i64) -> [TargetSemanticDiagnostic]:
+        (self.check_kernel_target_fn)(target_name, line)
+
+    fn check_kernel_param(param_name: text, type_name: text, line: i64) -> [TargetSemanticDiagnostic]:
+        (self.check_kernel_param_fn)(param_name, type_name, line)
+
+    fn check_backend_order(backends: text, line: i64) -> [TargetSemanticDiagnostic]:
+        (self.check_backend_order_fn)(backends, line)
+
+    fn is_allowed_intrinsic(fn_name: text) -> bool:
+        (self.is_allowed_intrinsic_fn)(fn_name)
+
+class TargetSemanticCheckRegistry:
+    hooks: [TargetSemanticCheckHook]
+
+impl TargetSemanticCheckRegistry:
+    static fn empty() -> TargetSemanticCheckRegistry:
+        TargetSemanticCheckRegistry(hooks: [])
+
+    me register(hook: TargetSemanticCheckHook) -> bool:
+        val family = hook.target_family()
+        if family == "":
+            return false
+        for existing in self.hooks:
+            if existing.target_family() == family:
+                return false
+        self.hooks = self.hooks.push(hook)
+        true
+
+    fn has_target_family(family: text) -> bool:
+        for existing in self.hooks:
+            if existing.target_family() == family:
+                return true
+        false
+
+    fn lookup(family: text) -> TargetSemanticCheckHook?:
+        for existing in self.hooks:
+            if existing.target_family() == family:
+                return Some(existing)
+        None
+
+    fn check_kernel_target(family: text, target_name: text, line: i64) -> [TargetSemanticDiagnostic]:
+        match self.lookup(family):
+            case Some(hook):
+                hook.check_kernel_target(target_name, line)
+            case None:
+                [TargetSemanticDiagnostic(
+                    code: "TARGET-E-NO-HOOK",
+                    target_family: family,
+                    message: "no semantic target check provider registered for target family '" + family + "'",
+                    line: line
+                )]
+
+    fn check_kernel_param(family: text, param_name: text, type_name: text, line: i64) -> [TargetSemanticDiagnostic]:
+        match self.lookup(family):
+            case Some(hook):
+                hook.check_kernel_param(param_name, type_name, line)
+            case None:
+                [TargetSemanticDiagnostic(
+                    code: "TARGET-E-NO-HOOK",
+                    target_family: family,
+                    message: "no semantic target check provider registered for target family '" + family + "'",
+                    line: line
+                )]
+
+    fn check_backend_order(family: text, backends: text, line: i64) -> [TargetSemanticDiagnostic]:
+        match self.lookup(family):
+            case Some(hook):
+                hook.check_backend_order(backends, line)
+            case None:
+                [TargetSemanticDiagnostic(
+                    code: "TARGET-E-NO-HOOK",
+                    target_family: family,
+                    message: "no semantic target check provider registered for target family '" + family + "'",
+                    line: line
+                )]
+
+    fn is_allowed_intrinsic(family: text, fn_name: text) -> bool:
+        match self.lookup(family):
+            case Some(hook):
+                hook.is_allowed_intrinsic(fn_name)
+            case None:
+                false
+
+export TargetSemanticDiagnostic, TargetSemanticCheckHook, TargetSemanticCheckRegistry

@@ -1,0 +1,1198 @@
+# Linter lint_main() entry and easy-fix collection/application.
+# Renamed from `main` 2026-08-01: a library facade re-exporting a CLI `main`
+# is an API smell, and matches the confirmed trigger shape for the
+# test-runner's phantom file-level-failure defect (a wildcard-resolved import
+# chain reaching a module that declares a top-level `fn main`). See
+# doc/08_tracking/bug/test_runner_wildcard_imported_main_phantom_failure_2026-08-01.md.
+use std.tooling.easy_fix.types.{easyfix_id, easyfix_description, easyfix_replacements}
+use compiler.tools.lint._LintMain.config_and_model.{
+    LintCliPolicy, LintConfig, LintDiag, LintEvidenceTier, LintFileResult,
+    LintProfile, LintReadFileResult, LintRunResult, Linter, all_lint_names,
+    any_rule_relay_level, lint_evidence_tier_name, lint_policy_decision,
+    lint_read_file, lint_run_result_apply_cli_policy, lint_run_result_drop_noop_fix, linter_find_project_sdn,
+    resolve_lint_config
+}
+# `impl Linter` (Linter.new, lint_source_for_parsed_append,
+# release_combined_lint_view) lives in lint_checks; import it directly so
+# this module does not depend on another module's facade wildcard to load it.
+use compiler.tools.lint._LintMain.rule_cost_tier.{
+    lint_admit_and_record_v1, lint_apply_fast_profile, lint_apply_diagnostic_profile,
+    lint_record_ast_parse_skipped_v1, lint_record_ast_parse_v1,
+    lint_rule_admitted_for_config
+}
+use compiler.tools.lint._LintMain.lint_checks.{lint_rule_code_from_easyfix_id}
+use compiler.tools.lint._LintMain.semantic_markdown_lints.{
+    apply_semantic_markdown_lint_fix_v1, semantic_markdown_lint_sources_v1
+}
+# Simple Language Linter
+# Semantic lints for code quality and safety
+# Usage: simple_lint <file.spl> [--deny-all] [--warn-all]
+
+# I/O imports
+use std.nogc_sync_mut.io.file_ops (file_read, file_exists, file_atomic_write, file_remove)
+use std.nogc_sync_mut.io.dir_ops (is_dir)
+use app.io.cli_ops (get_args, cli_current_exe_path, _cli_process_run)
+use std.io_runtime.{env_get, env_set_process}
+use compiler.tools.lint.any_rules.{any_rules_lint_mask, any_rules_env_var, any_rules_out_env_var, any_rules_report_path, any_rules_parse_check_output, any_rules_max_shown, any_rules_env_level}
+
+# Logging imports
+use std.log.{error, info}
+
+# Import EasyFix data types from stdlib
+use std.tooling.easy_fix.*
+use compiler.tools.fix.source_edits.{validated_fix_sources}
+use common.text.{escape_json}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.semantics.lint.riscv_rtl_debuggability_lint.{lint_riscv_rtl_debuggability}
+use compiler.core.ast.{module_get_decls}
+use compiler.core.ast_expr.{ast_generation}
+use compiler.core.parser.{parse_module_silent_checked, parser_has_errors, parser_set_had_error, parser_first_error_get}
+use compiler.core.types.{unit_decl_pool_reset}
+use compiler.types.units.unit_registry.{unit_registry_build, unit_registry_collisions}
+use compiler.semantics.lint.argument_count.{check_argument_count}
+use compiler.semantics.lint.collection_patterns.{check_collection_patterns}
+use compiler.semantics.lint.star_import.{check_star_export_file}
+use compiler.semantics.lint.stub_impl.{check_stub_impl}
+use compiler.semantics.lint.wide_public.{check_wide_public_file}
+use compiler.semantics.lint.semantic_api.exported_graph.{check_semantic_api_decls_for_package}
+use compiler.semantics.lint.semantic_api.package_manifest.{semantic_api_manifest_text_for, semantic_api_module_stem}
+use compiler.tools.fix.rules.impl_.lint_allow.{lines_allow_rule, line_is_allowed}
+use compiler.semantics.lint.param_tag.{check_attribute_tags_source}
+use compiler.semantics.lint.option_me_call.{check_option_me_call_source, OptionMeCallWarning}
+use compiler.semantics.lint.fn_self_mutation.{check_fn_self_mutation_source}
+use compiler.semantics.lint.required_comment.{check_required_comment, required_comment_source_may_match}
+use compiler.semantics.lint.implementation_comment.{check_implementation_comments_v1, ChangedLineRange}
+use compiler.common.assurance.mc_exceptions.{mc_exception_report_line}
+
+# File I/O wrapper
+
+# Project the resolved `LintProfile` onto the assurance-policy name text that
+# `compiler.common.assurance.policy.strictness_for_profile_name` (the WP-3
+# canonical resolver) understands, for callers — e.g. check_stub_impl (WP-8)
+# — that take a profile NAME rather than the lint-local enum. `nil` (no
+# profile configured) maps to "", the resolver's own permissive default.
+fn _lint_profile_to_assurance_name(profile: Option<LintProfile>) -> text:
+    match profile:
+        case Some(p):
+            match p:
+                case Critical:
+                    return "critical"
+                case Robust:
+                    return "robust"
+                case Strict:
+                    return "strict"
+                case Moderate:
+                    return "moderate"
+        case None:
+            return ""
+    ""
+
+use compiler.frontend.core.representation_declarations_v1.{representation_checked_parse_receipt_v1}
+
+fn lint_cli_unit_results(config: LintConfig, path: String) -> [LintRunResult]:
+    """SPL-UNIT-004 suffix collisions among the unit declarations of the parse
+    just done. SPL-UNIT-001/003 are already reported by the text EasyFix
+    producers (fix registry), so they are not repeated from parser_warn."""
+    var results: [LintRunResult] = []
+    for message in unit_registry_collisions(unit_registry_build()):
+        val policy = lint_policy_decision(
+            config, "SPL-UNIT-004", LintLevel.Deny, LintEvidenceTier.ParsedStructural)
+        if not policy.keep: continue
+        val lint = LintDiag.new("SPL-UNIT-004", policy.level, LintCategory.Correctness, message[14:])
+        results.push(LintRunResult.new(path, 1, 0, lint))
+    results
+
+fn _any_ast_rule_admitted(config: LintConfig, content: String) -> bool:
+    if lint_rule_admitted_for_config(config, "undeclared_derived_unit"):
+        return true
+    if lint_rule_admitted_for_config(config, "too_many_arguments"):
+        return true
+    if lint_rule_admitted_for_config(config, "collection_performance"):
+        return true
+    if lint_rule_admitted_for_config(config, "stub_impl"):
+        return true
+    if lint_rule_admitted_for_config(config, "required_comment") and required_comment_source_may_match(content):
+        return true
+    if lint_rule_admitted_for_config(config, "visibility_boundary"):
+        return true
+    if lint_rule_admitted_for_config(config, "semantic_api_exported_graph") and not lines_allow_rule(content.split("\n"), "primitive_api"):
+        return true
+    false
+
+fn _record_unadmitted_ast_rules(config: LintConfig):
+    val _ = lint_admit_and_record_v1(config, "undeclared_derived_unit")
+    val _ = lint_admit_and_record_v1(config, "too_many_arguments")
+    val _ = lint_admit_and_record_v1(config, "collection_performance")
+    val _ = lint_admit_and_record_v1(config, "stub_impl")
+    val _ = lint_admit_and_record_v1(config, "required_comment")
+    val _ = lint_admit_and_record_v1(config, "visibility_boundary")
+    val _ = lint_admit_and_record_v1(config, "semantic_api_exported_graph")
+
+fn _append_option_me_results(
+    config: LintConfig, path: String, content: String, initial_results: [LintRunResult]
+) -> [LintRunResult]:
+    var results = initial_results
+    for warning in check_option_me_call_source(path, content):
+        val policy = lint_policy_decision(
+            config, warning.code, LintLevel.Warn, LintEvidenceTier.SourcePattern)
+        if not policy.keep: continue
+        val level = policy.level
+        val message = "{warning.message} — {warning.hint}"
+        val lint = LintDiag.new(warning.code, level, LintCategory.Correctness, message)
+        results.push(LintRunResult.new(path, warning.line_num, 0, lint))
+    results
+
+fn _append_fn_self_results(
+    config: LintConfig, path: String, content: String, initial_results: [LintRunResult]
+) -> [LintRunResult]:
+    """W-FN-SELF-STORE / W-FN-SELF-MUTATOR / W-FN-SELF-CLASS-STORE (fn-self ruling 2026-12-14)."""
+    var results = initial_results
+    for warning in check_fn_self_mutation_source(path, content):
+        val policy = lint_policy_decision(
+            config, warning.code, LintLevel.Warn, LintEvidenceTier.SourcePattern)
+        if not policy.keep: continue
+        val message = "{warning.message} — {warning.hint}"
+        val lint = LintDiag.new(warning.code, policy.level, LintCategory.Correctness, message)
+        results.push(LintRunResult.new(path, warning.line_num, 0, lint))
+    results
+
+fn lint_cli_source(linter: Linter, path: String, content: String) -> [LintRunResult]:
+    val previous_parse_error = parser_has_errors()
+    var results = linter.lint_source_for_parsed_append(path, content)
+    if not path.ends_with(".spl"):
+        linter.release_combined_lint_view()
+        return results
+
+    val file_config = if linter.last_resolved_path == path and linter.last_resolved_config.?:
+        linter.last_resolved_config.unwrap()
+    else:
+        resolve_lint_config(linter.config, path, content)
+
+    if not _any_ast_rule_admitted(file_config, content):
+        lint_record_ast_parse_skipped_v1()
+        _record_unadmitted_ast_rules(file_config)
+        val _ = lint_admit_and_record_v1(file_config, "written_any_decl")
+        val _ = lint_admit_and_record_v1(file_config, "any_fallback_use")
+        val _ = lint_admit_and_record_v1(file_config, "any_receiver_use")
+        if lint_admit_and_record_v1(file_config, "option_me_call"):
+            results = _append_option_me_results(file_config, path, content, results)
+        if lint_admit_and_record_v1(file_config, "fn_self_mutation"):
+            results = _append_fn_self_results(file_config, path, content, results)
+        linter.release_combined_lint_view()
+        return results
+
+    # Must use the *_checked form: `parse_module_silent` + `parser_has_errors()`
+    # reads back a module-level flag that does not survive the return across the
+    # module boundary, which made this gate fail open — lint reported
+    # `all files clean` on files the compiler rejects outright. See
+    # doc/08_tracking/bug/lint_does_not_detect_syntax_errors_2026-07-28.md.
+    lint_record_ast_parse_v1()
+    unit_decl_pool_reset()
+    val parse_failed =if val receipt = representation_checked_parse_receipt_v1(content, path):
+        receipt
+    else:
+        parse_module_silent_checked(content, path)
+    parser_set_had_error(previous_parse_error)
+    if parse_failed:
+        # NOT LINTED, not "one error". Every AST-based lint below this point
+        # (ARG*, COLL*, STUB*, W0406 export, wide-public, riscv-rtl) is skipped
+        # for this file, so a file that trips this gate has been *analysed less*
+        # than a clean file, not more. Wording it as a plain parse error made
+        # such files read as "checked, one problem" when in fact nothing was
+        # checked — see
+        # doc/08_tracking/bug/lint_parse_failure_silently_skips_file_2026-08-01.md.
+        # Report WHERE and WHY as well. PARSE001 was emitted at a hardcoded
+        # <file>:1:0 with no location and no reason, so a repo-wide census
+        # could count parse failures but never break them down by shape. The
+        # parser now mirrors its first error out across the module boundary
+        # (parser.parser_first_error_get). The NOT LINTED wording above is
+        # unchanged and is still the head of the message; the reason is
+        # appended. Falls back to 1:0 with no suffix when the parser recorded
+        # nothing, so this can never be weaker than before.
+        var parse_line = 1
+        var parse_col = 0
+        var parse_message = "NOT LINTED: source did not parse - every AST-based lint was skipped for this file"
+        val first_error = parser_first_error_get()
+        if first_error != "":
+            val head_sep = first_error.find(":")
+            if head_sep > 0:
+                val rest = first_error[head_sep + 1:]
+                val col_sep = rest.find(":")
+                if col_sep > 0:
+                    # Explicit 0-based lower bound: the bare `[:idx]` form has
+                    # a history of lexing as a symbol literal here.
+                    val line_text = first_error[0:head_sep]
+                    val col_text = rest[0:col_sep]
+                    val parsed_line = line_text.to_i64()
+                    val parsed_col = col_text.to_i64()
+                    val reason = rest[col_sep + 1:]
+                    if parsed_line > 0:
+                        parse_line = parsed_line
+                    if parsed_col > 0:
+                        parse_col = parsed_col
+                    if reason != "":
+                        parse_message = "{parse_message} ({reason})"
+        val lint = LintDiag.new("PARSE001", LintLevel.Deny, LintCategory.Correctness, parse_message)
+        results.push(LintRunResult.new(path, parse_line, parse_col, lint))
+        linter.release_combined_lint_view()
+        return results
+
+    val any_config = file_config
+    val any_decl_admitted = lint_admit_and_record_v1(any_config, "written_any_decl")
+    val any_fallback_admitted = lint_admit_and_record_v1(any_config, "any_fallback_use")
+    val any_receiver_admitted = lint_admit_and_record_v1(any_config, "any_receiver_use")
+    val any_decl = lint_policy_decision(
+        any_config, "W-ANY-DECL-001", LintLevel.Allow, LintEvidenceTier.SourcePattern)
+    val any_fallback = lint_policy_decision(
+        any_config, "W-HIR-INFER-003", LintLevel.Allow, LintEvidenceTier.ParsedStructural)
+    val any_receiver = lint_policy_decision(
+        any_config, "W-ANY-USE-001", LintLevel.Allow, LintEvidenceTier.ParsedStructural)
+    val any_env_level = any_rules_env_level()
+    val any_decl_level = if any_decl_admitted: any_rule_relay_level(any_config, "written_any_decl", any_decl.keep, any_decl.level, any_env_level) else: LintLevel.Allow
+    val any_fallback_level = if any_fallback_admitted: any_rule_relay_level(any_config, "any_fallback_use", any_fallback.keep, any_fallback.level, any_env_level) else: LintLevel.Allow
+    val any_receiver_level = if any_receiver_admitted: any_rule_relay_level(any_config, "any_receiver_use", any_receiver.keep, any_receiver.level, any_env_level) else: LintLevel.Allow
+    if lint_admit_and_record_v1(any_config, "undeclared_derived_unit"):
+        for unit_result in lint_cli_unit_results(any_config, path):
+            results.push(unit_result)
+    var parsed_results = lint_cli_append_parsed_results(linter, path, content, module_get_decls(), results)
+    # Robust/critical default to warnings. Moderate/strict and explicit allow
+    # keep an empty mask: no checker process, HIR lowering, or walk.
+    # See any_rules.spl for why the rules run in a `check` child.
+    val any_mask = any_rules_lint_mask(
+        path, content, any_decl_level != LintLevel.Allow, any_fallback_level != LintLevel.Allow, any_receiver_level != LintLevel.Allow)
+    if any_mask != "":
+        # The report comes back through a file: the check entry truncates
+        # worker stdout, and a truncated report must not read as a short one.
+        val any_report = any_rules_report_path(path)
+        file_remove(any_report)
+        val any_env = any_rules_env_var()
+        val any_out_env = any_rules_out_env_var()
+        val any_env_before = env_get(any_env)
+        val any_out_before = env_get(any_out_env)
+        env_set_process(any_env, any_mask)
+        env_set_process(any_out_env, any_report)
+        val (_any_stdout, _any_stderr, any_code) = _cli_process_run(cli_current_exe_path(), ["check", path])
+        env_set_process(any_env, any_env_before)
+        env_set_process(any_out_env, any_out_before)
+        val any_text = if file_exists(any_report): file_read(any_report) else: ""
+        file_remove(any_report)
+        val any_relay = any_rules_parse_check_output(any_text)
+        if not any_relay.checked:
+            # Fail closed: a checker that crashed or predates the rules is
+            # "not checked", never a clean file. Deny, so the run exits
+            # non-zero and lint-cached.shs cannot cache it as a clean verdict.
+            val not_run = LintDiag.new("W-ANY-NOTRUN", LintLevel.Deny, LintCategory.Correctness,
+                "NOT CHECKED: the Any rules (mask `{any_mask}`) did not run on this file — `check` exited {any_code} without writing its any-rules report (no check worker? set SIMPLE_BINARY)")
+            parsed_results.push(LintRunResult.new(path, 1, 0, not_run))
+        var any_shown = 0
+        for finding in any_relay.findings:
+            var level = any_receiver_level
+            if finding.code == "W-ANY-DECL-001":
+                level = any_decl_level
+            elif finding.code == "W-HIR-INFER-003":
+                level = any_fallback_level
+            if level == LintLevel.Allow:
+                continue
+            if any_shown == any_rules_max_shown():
+                val capped = LintDiag.new("W-ANY-CAPPED", LintLevel.Warn, LintCategory.Correctness,
+                    "{any_relay.findings.len() - any_shown} more Any-rule finding(s) not shown (cap {any_shown} per file)")
+                parsed_results.push(LintRunResult.new(path, 1, 0, capped))
+                break
+            any_shown = any_shown + 1
+            val lint = LintDiag.new(finding.code, level, LintCategory.Correctness, finding.message)
+            parsed_results.push(LintRunResult.new(path, finding.line, finding.col, lint))
+    parsed_results
+
+struct LintParsedRevision:
+    path: text
+    source_digest: text
+    arena_generation: i64
+    decls: [i64]
+
+fn lint_parsed_revision(path: text, content: text, decls: [i64]) -> LintParsedRevision:
+    LintParsedRevision(path, sha256_text(content), ast_generation(), decls)
+
+fn lint_cli_source_with_parsed_revision(
+    linter: Linter, path: String, content: String, revision: LintParsedRevision
+) -> [LintRunResult]:
+    """Lint using declarations owned by an already-parsed compiler revision.
+
+    This entrypoint never invokes or resets the parser/AST arena. Revision
+    identity is checked before declaration indices are consumed.
+    """
+    var results = linter.lint_source_for_parsed_append(path, content)
+    if not path.ends_with(".spl"):
+        linter.release_combined_lint_view()
+        return results
+    if (revision.path != path or revision.source_digest != sha256_text(content)
+        or revision.arena_generation != ast_generation()):
+        val lint = LintDiag.new(
+            "LINTREV001", LintLevel.Deny, LintCategory.Correctness,
+            "NOT LINTED: parsed revision does not match source path, digest, and AST generation")
+        results.push(LintRunResult.new(path, 1, 0, lint))
+        linter.release_combined_lint_view()
+        return results
+    lint_cli_append_parsed_results(linter, path, content, revision.decls, results)
+
+fn _append_semantic_api_results(
+    config: LintConfig, path: String, content: String, decls: [i64],
+    initial_results: [LintRunResult]
+) -> [LintRunResult]:
+    """primitive_api — the recursive exported-type-graph checker
+    (compiler.semantics.lint.semantic_api.exported_graph) is the live
+    authority: public fns/fields/enum payloads/aliases/class-body members,
+    nested generics, tuples, aliases, export lists. It emits exactly one
+    finding per (item, member, type path). Private items are silent. The
+    shallow text rule (lint_checks.spl `check_primitive_api`) is the quick
+    scanner; a text finding on a line this checker also reports is dropped so
+    one leak is reported once. `@allow(primitive_api)` is honoured per line
+    and file-wide. Extern/FFI signatures (MC-API-003) are a boundary, not an
+    API leak: reported as `primitive_api_boundary` only under Critical, never
+    denied. Robust/Critical keep `primitive_api=deny` (config_and_model
+    `_strict_robust_levels`), which is what fails admission closed."""
+    var results = initial_results
+    val lines = content.split("\n")
+    if lines_allow_rule(lines, "primitive_api"):
+        return results
+    val findings = check_semantic_api_decls_for_package(
+        decls, semantic_api_module_stem(path), semantic_api_manifest_text_for(path))
+    val critical = config.profile.? and config.profile.unwrap() == LintProfile.Critical
+    var reported_slots: Dict<text, bool> = {}
+    for f in findings:
+        if f.line > 0 and line_is_allowed(lines, f.line - 1, "primitive_api"):
+            continue
+        # A direct public bool slot is owned by the quick scanner (SPL-BOOL-001,
+        # its own lint name and tier); the semantic pass does not repeat it.
+        if f.leaf == "bool" and f.type_text == "bool" and not f.boundary:
+            continue
+        val code = if f.boundary: "primitive_api_boundary" else: "primitive_api"
+        if f.boundary and not critical:
+            continue
+        val policy = lint_policy_decision(config, code, LintLevel.Warn, LintEvidenceTier.ParsedStructural)
+        if not policy.keep: continue
+        val level = if f.boundary and policy.level == LintLevel.Deny: LintLevel.Warn else: policy.level
+        val lint = LintDiag.new(code, level, LintCategory.Warning, f.fmt())
+            .with_evidence_tier(LintEvidenceTier.ParsedStructural)
+        results.push(LintRunResult.new(path, f.line, 0, lint))
+        if not f.boundary:
+            reported_slots[api_slot_key_of_message(f.fmt())] = true
+    if reported_slots.len() == 0:
+        return results
+    # One owner per type slot (file + symbol + type path): a quick-scanner
+    # finding for a slot the semantic pass reports is dropped. Semantic-owned
+    # results are the ones pushed above (they carry column 0).
+    var deduped: [LintRunResult] = []
+    for r in results:
+        val quick = (r.lint.code == "primitive_api" or r.lint.code == "bare_bool") and r.column > 0
+        if quick and reported_slots.contains_key(api_slot_key_of_message(r.lint.message)):
+            continue
+        deduped.push(r)
+    deduped
+
+# "F.param.X" / "F.return" from either a quick-scanner or a semantic message
+# ("... API parameter 'X' of 'F' ...", "... API param 'X' of 'F' ...",
+# "... API return type of 'F' ...", "... API return of 'F' ..."); "" if neither.
+pub fn api_slot_key_of_message(msg: text) -> text:
+    val at = msg.find("public API ")
+    if at < 0:
+        return ""
+    val rest = msg.slice(at + 11)
+    val parts = rest.split("'")
+    if rest.starts_with("param"):
+        if parts.len() < 4:
+            return ""
+        return "{parts[3]}.param.{parts[1]}"
+    if rest.starts_with("return"):
+        if parts.len() < 2:
+            return ""
+        return "{parts[1]}.return"
+    ""
+
+fn _lint_impc_scope_from_env() -> ([ChangedLineRange], bool):
+    val whole_raw = env_get("SIMPLE_LINT_WHOLE_TREE_COMMENTS") ?? ""
+    val whole = whole_raw == "1" or whole_raw == "true"
+    val ranges_raw = env_get("SIMPLE_LINT_CHANGED_RANGES") ?? ""
+    var ranges: [ChangedLineRange] = []
+    if ranges_raw.trim() != "":
+        for part in ranges_raw.split(","):
+            val trimmed = part.trim()
+            if trimmed == "":
+                continue
+            val dash = trimmed.find("-")
+            if dash > 0:
+                val s = trimmed[0:dash].trim().to_i64()
+                val e = trimmed[dash + 1:].trim().to_i64()
+                if s > 0 and e >= s:
+                    ranges.push(ChangedLineRange(start_line: s, end_line: e))
+            else:
+                val single = trimmed.to_i64()
+                if single > 0:
+                    ranges.push(ChangedLineRange(start_line: single, end_line: single))
+    (ranges, whole)
+
+fn lint_cli_append_parsed_results(
+    linter: Linter, path: String, content: String, decls: [i64],
+    initial_results: [LintRunResult]
+) -> [LintRunResult]:
+    var results = initial_results
+    # `lint_source` immediately precedes this append and retains its exact
+    # resolved config. Reuse it instead of rediscovering/rereading simple.sdn.
+    val config = if linter.last_resolved_path == path and linter.last_resolved_config.?:
+        linter.last_resolved_config.unwrap()
+    else:
+        resolve_lint_config(linter.config, path, content)
+    val run_arg_count = lint_admit_and_record_v1(config, "too_many_arguments")
+    val run_coll = lint_admit_and_record_v1(config, "collection_performance")
+    val run_stub = lint_admit_and_record_v1(config, "stub_impl")
+    val run_reqc = lint_admit_and_record_v1(config, "required_comment")
+    val run_vis = lint_admit_and_record_v1(config, "visibility_boundary")
+    val run_sem_api = lint_admit_and_record_v1(config, "semantic_api_exported_graph")
+    val run_opt_me = lint_admit_and_record_v1(config, "option_me_call")
+    val run_impc = lint_admit_and_record_v1(config, "implementation_comment")
+    val run_attr_tag = lint_admit_and_record_v1(config, "quoted_attribute_tag")
+    val run_checked_lit = lint_admit_and_record_v1(config, "checked_literal_validation")
+
+    val need_locations = run_coll or run_reqc or run_vis
+    val source_locations = if not need_locations:
+        LintSourceLocationIndex({}, {}, {})
+    elif (linter.last_resolved_path == path and linter.last_source_locations_valid):
+        LintSourceLocationIndex(
+            linter.last_source_function_lines,
+            linter.last_source_collection_fix_lines,
+            linter.last_source_export_star_lines)
+    else:
+        lint_source_location_index(content.split("\n"))
+    val option_me_warnings: [OptionMeCallWarning] = if not run_opt_me:
+        []
+    elif (linter.last_resolved_path == path and linter.last_source_locations_valid):
+        linter.last_option_me_warnings
+    else:
+        check_option_me_call_source(path, content)
+    # Config and compact locations are now materialized. Release command-view
+    # state before the AST rule loops so no prior-file dictionaries survive
+    # diagnostic production; the tail release remains deliberately idempotent.
+    linter.release_combined_lint_view()
+    val stub_profile_name = _lint_profile_to_assurance_name(config.profile)
+    if run_arg_count:
+        for warning in check_argument_count(decls):
+            val base_level = if warning.code == "ARG002": LintLevel.Deny else: LintLevel.Warn
+            val policy = lint_policy_decision(
+                config, warning.code, base_level, LintEvidenceTier.ParsedStructural)
+            if not policy.keep: continue
+            val lint = LintDiag.new(warning.code, policy.level, LintCategory.Style, warning.message)
+                .with_fix(warning.hint)
+            results.push(LintRunResult.new(path, warning.line, 0, lint))
+    if run_coll:
+        for warning in check_collection_patterns(decls):
+            # This is the AST compatibility fallback.  Robust/critical deny policy
+            # is reserved for typed, high-confidence evidence; unresolved receiver,
+            # effect, alias, and mutation facts must never become a build error.
+            val base_level = LintLevel.Warn
+            val policy = lint_policy_decision(
+                config, warning.code, base_level, LintEvidenceTier.SourcePattern)
+            if not policy.keep: continue
+            val level = policy.level
+            val lint = LintDiag.new(warning.code, level, LintCategory.Warning, warning.message)
+                .with_fix(warning.hint)
+                .with_evidence(["item=" + warning.item_name, "source_severity=" + warning.severity])
+                .with_uncertainty("source-pattern fallback; receiver type, effects, aliasing, and mutation version are unresolved")
+                .with_evidence_tier(LintEvidenceTier.SourcePattern)
+            val hit = lint_source_collection_fix_line(source_locations, warning.code)
+            var coll_line = lint_source_function_line(source_locations, warning.item_name)
+            if hit >= 0:
+                coll_line = hit + 1
+            results.push(LintRunResult.new(path, coll_line, 0, lint))
+    if run_stub:
+        for warning in check_stub_impl(decls, stub_profile_name):
+            if warning.code != "STUB001" and warning.code != "STUB002":
+                continue
+            val base_level = if warning.code == "STUB001": LintLevel.Warn else: LintLevel.Allow
+            val policy = lint_policy_decision(
+                config, warning.code, base_level, LintEvidenceTier.ParsedStructural)
+            if not policy.keep: continue
+            val level = policy.level
+            val lint = LintDiag.new(warning.code, level, LintCategory.Warning, warning.message)
+                .with_fix(warning.hint)
+            results.push(LintRunResult.new(path, warning.line, 0, lint))
+    if run_reqc and required_comment_source_may_match(content):
+        for warning in check_required_comment(decls):
+            val policy = lint_policy_decision(
+                config, warning.code, LintLevel.Warn, LintEvidenceTier.ParsedStructural)
+            if not policy.keep: continue
+            val level = policy.level
+            var req_line = warning.line
+            var req_message = warning.message
+            if req_line <= 0:
+                req_line = lint_source_req_comment_line(
+                    source_locations, content.split("\n"), warning.code, warning.site_name)
+                req_message = "{warning.message} in `{warning.site_name}`"
+            val lint = LintDiag.new(warning.code, level, LintCategory.Warning, req_message)
+                .with_fix(warning.hint)
+            results.push(LintRunResult.new(path, req_line, 0, lint))
+    if run_vis:
+        for warning in check_star_export_file(decls, path):
+            val policy = lint_policy_decision(
+                config, warning.code, LintLevel.Warn, LintEvidenceTier.ParsedStructural)
+            if not policy.keep: continue
+            val level = policy.level
+            val lint = LintDiag.new(warning.code, level, LintCategory.Warning, warning.message)
+            results.push(LintRunResult.new(
+                path, lint_source_export_star_line(source_locations, warning.module_path), 0, lint))
+        for warning in check_wide_public_file(decls, path):
+            val policy = lint_policy_decision(
+                config, warning.code, LintLevel.Warn, LintEvidenceTier.ParsedStructural)
+            if not policy.keep: continue
+            val level = policy.level
+            val message = "{warning.message} ({warning.export_count} symbols, threshold {warning.threshold})"
+            val lint = LintDiag.new(warning.code, level, LintCategory.Warning, message)
+            results.push(LintRunResult.new(path, warning.line, 0, lint))
+    if run_sem_api:
+        results = _append_semantic_api_results(config, path, content, decls, results)
+    if run_opt_me:
+        for warning in option_me_warnings:
+            val policy = lint_policy_decision(
+                config, warning.code, LintLevel.Warn, LintEvidenceTier.SourcePattern)
+            if not policy.keep: continue
+            val level = policy.level
+            val message = "{warning.message} — {warning.hint}"
+            val lint = LintDiag.new(warning.code, level, LintCategory.Correctness, message)
+            results.push(LintRunResult.new(path, warning.line_num, 0, lint))
+    if lint_admit_and_record_v1(config, "fn_self_mutation"):
+        results = _append_fn_self_results(config, path, content, results)
+    if run_impc:
+        val (impc_ranges, impc_whole) = _lint_impc_scope_from_env()
+        if impc_whole or impc_ranges.len() > 0:
+            for finding in check_implementation_comments_v1(path, content, impc_ranges, impc_whole):
+                val policy = lint_policy_decision(
+                    config, finding.code, LintLevel.Warn, LintEvidenceTier.ParsedStructural)
+                if not policy.keep: continue
+                val lint = LintDiag.new(finding.code, policy.level, LintCategory.Style, finding.message)
+                    .with_fix(finding.hint)
+                results.push(LintRunResult.new(path, finding.start_line, finding.start_col, lint))
+    if run_attr_tag or run_checked_lit:
+        val lines = content.split("\n")
+        var line_offsets: [i64] = []
+        var off: i64 = 0
+        for line in lines:
+            line_offsets.push(off)
+            off = off + line.byte_len() + 1
+        var seen_tag_fix_lines: Dict<i64, bool> = {}
+        for tf in check_attribute_tags_source(lines, path):
+            val base_level = if tf.severity == "ERROR": LintLevel.Deny else: LintLevel.Warn
+            val base_cat = if tf.severity == "ERROR": LintCategory.Correctness else: LintCategory.Style
+            val policy = lint_policy_decision(
+                config, tf.code, base_level, LintEvidenceTier.SourcePattern)
+            if not policy.keep: continue
+            var diag = LintDiag.new(tf.code, policy.level, base_cat, tf.message)
+                .with_fix(tf.hint)
+            if tf.has_fix and tf.replacement_line != "" and not seen_tag_fix_lines.contains_key(tf.line_num):
+                seen_tag_fix_lines[tf.line_num] = true
+                val ln_idx = tf.line_num - 1
+                if ln_idx >= 0 and ln_idx < lines.len():
+                    val orig_line = lines[ln_idx]
+                    val lstart = line_offsets[ln_idx]
+                    var fix = EasyFix.create(
+                        id: "L:{tf.code}:{tf.line_num}",
+                        description: "use bare attribute tag '{tf.member}'",
+                        confidence: FixConfidence.Safe
+                    )
+                    fix.add_replacement(Replacement.create(
+                        file: path,
+                        start: lstart,
+                        end: lstart + orig_line.byte_len(),
+                        line: tf.line_num,
+                        column: 1,
+                        new_text: tf.replacement_line
+                    ))
+                    diag = diag.with_easy_fix(fix)
+            results.push(LintRunResult.new(path, tf.line_num, tf.col, diag))
+    linter.release_combined_lint_view()
+    results
+
+fn lint_cli_find_decl_line(lines: [text], prefix: text, module_path: text) -> i64:
+    var i = 0
+    while i < lines.len():
+        val trimmed = lines[i].trim()
+        if trimmed.starts_with(prefix) and trimmed.contains(module_path):
+            return i + 1
+        i = i + 1
+    1
+
+# Locate a declaration line without mistaking comment or string decoys for a function.
+fn lint_cli_find_fn_line(lines: [text], fn_name: text) -> i64:
+    var i = 0
+    while i < lines.len():
+        val trimmed = lines[i].trim()
+        val is_fn_decl = trimmed.starts_with("fn ") or trimmed.starts_with("pub fn ") or trimmed.starts_with("static fn ") or trimmed.starts_with("pub static fn ") or trimmed.starts_with("async fn ") or trimmed.starts_with("pub async fn ")
+        if is_fn_decl:
+            if trimmed.contains("fn {fn_name}(") or trimmed.contains("fn {fn_name}<"):
+                return i + 1
+        i = i + 1
+    0
+
+struct LintSourceLocationIndex:
+    function_lines: Dict<text, i64>
+    collection_fix_lines: Dict<text, i64>
+    export_star_lines: Dict<text, i64>
+
+fn lint_source_declared_function_name(trimmed: text) -> text:
+    val fn_pos = trimmed.find("fn ")
+    if fn_pos < 0: return ""
+    val suffix = trimmed[fn_pos + 3:]
+    val paren = suffix.find("(")
+    val generic_pos = suffix.find("<")
+    var end = paren
+    if end < 0 or (generic_pos >= 0 and generic_pos < end): end = generic_pos
+    if end <= 0: return ""
+    suffix[0:end].trim()
+
+fn lint_source_export_star_module(trimmed: text) -> text:
+    var prefix = ""
+    if trimmed.starts_with("export use "):
+        prefix = "export use "
+    elif trimmed.starts_with("export "):
+        prefix = "export "
+    else:
+        return ""
+    val star = trimmed.find(".*")
+    if star <= prefix.len(): return ""
+    trimmed[prefix.len():star].trim()
+
+fn lint_source_location_index(lines: [text]) -> LintSourceLocationIndex:
+    """Build all fallback source locations in one pass over the file."""
+    var function_lines: Dict<text, i64> = {}
+    var collection_fix_lines: Dict<text, i64> = {}
+    var export_star_lines: Dict<text, i64> = {}
+    var line_index = 0
+    while line_index < lines.len():
+        val trimmed = lines[line_index].trim()
+        val is_fn_decl = trimmed.starts_with("fn ") or trimmed.starts_with("pub fn ") or trimmed.starts_with("static fn ") or trimmed.starts_with("pub static fn ") or trimmed.starts_with("async fn ") or trimmed.starts_with("pub async fn ")
+        if is_fn_decl:
+            val name = lint_source_declared_function_name(trimmed)
+            if name != "" and not function_lines.has(name):
+                function_lines[name] = line_index + 1
+        val export_module = lint_source_export_star_module(trimmed)
+        if export_module != "" and not export_star_lines.has(export_module):
+            export_star_lines[export_module] = line_index + 1
+        val assignment = collection_split_assign(lines[line_index])
+        if assignment.0 != "":
+            if collection_rewrite_for("COLL001", assignment.0, assignment.1) != "":
+                if collection_fix_lines.has("COLL001"):
+                    collection_fix_lines["COLL001"] = -1
+                else:
+                    collection_fix_lines["COLL001"] = line_index
+            if collection_rewrite_for("COLL007", assignment.0, assignment.1) != "":
+                if collection_fix_lines.has("COLL007"):
+                    collection_fix_lines["COLL007"] = -1
+                else:
+                    collection_fix_lines["COLL007"] = line_index
+        line_index = line_index + 1
+    LintSourceLocationIndex(function_lines, collection_fix_lines, export_star_lines)
+
+fn lint_source_function_line(index: LintSourceLocationIndex, fn_name: text) -> i64:
+    index.function_lines[fn_name] ?? 0
+
+fn lint_source_collection_fix_line(index: LintSourceLocationIndex, code: text) -> i64:
+    index.collection_fix_lines[code] ?? -1
+
+fn lint_source_export_star_line(index: LintSourceLocationIndex, module_path: text) -> i64:
+    index.export_star_lines[module_path] ?? 1
+
+# Textual last-resort locator for REQC00x warnings whose AST span pool was
+# empty: anchor on the enclosing function declaration line, then scan forward
+# for the construct the code flags. Returns 0 when nothing matches (the
+# diagnostic then keeps the function name the message carries).
+fn lint_source_req_comment_line(
+    index: LintSourceLocationIndex, lines: [text], code: text, site_name: text
+) -> i64:
+    val fn_line = lint_source_function_line(index, site_name)
+    if fn_line <= 0:
+        return 0
+    if code == "REQC002":
+        # The dangerous-keyword name lives only in the AST message; a bare
+        # textual call scan is too fuzzy. The function line is the honest
+        # fallback and the message names the function.
+        return fn_line
+    var i = fn_line - 1
+    while i < lines.len():
+        val t = lines[i].trim()
+        if code == "REQC004":
+            if t.starts_with("case _"):
+                return i + 1
+        elif code == "REQC003":
+            if t.contains("todo("):
+                return i + 1
+        else:
+            if t.starts_with("pass_todo") or t.starts_with("pass_do_nothing") or t.starts_with("pass_dn"):
+                return i + 1
+        i = i + 1
+    0
+
+# ---------------------------------------------------------------------------
+# Source-location recovery for collection-efficiency lints (COLL0xx).
+#
+# AST fallback findings are hint-only: without resolved receiver type, effects,
+# aliasing, and mutation version, even a statement-local rewrite is not a
+# machine-applicable proof. Typed HIR/CollectionPlan may attach fixes later.
+# The structural rules also stay hint-only:
+#   COLL002 needs a hoisted HashSet (blocked on a generic HashMap<K,V> —
+#           today's pure HashSet is text-keyed only)
+#   COLL003 needs an index cursor rewrite of the whole loop
+#   COLL005 needs predicate merging across two closures
+#   COLL006 needs a builder declared outside the loop
+# Those land with the CollectionPlan planner. See
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md
+# ---------------------------------------------------------------------------
+
+# Split `lhs = rhs` on a source line, returning ("", "") when the line is not a
+# plain assignment to a simple lvalue path. A target carrying a call, index or
+# space is not safely reconstructible from source text, so it is rejected here.
+fn collection_split_assign(line: text) -> (text, text):
+    if line.trim().starts_with("#"):
+        return ("", "")
+    val eq = line.index_of(" = ")
+    if eq <= 0:
+        return ("", "")
+    val lhs = line.slice(0, eq).trim()
+    val rhs = line.slice(eq + 3, line.byte_len()).trim()
+    if lhs == "" or lhs.contains(" ") or lhs.contains("(") or lhs.contains("["):
+        return ("", "")
+    (lhs, rhs)
+
+# The rewritten form for one COLL rule, or "" when the line does not match the
+# exact shape the rule fixes.
+fn collection_rewrite_for(code: text, lhs: text, rhs: text) -> text:
+    if code == "COLL001":
+        # arr = arr + [x]  ->  arr.push(x)
+        val prefix = "{lhs} + ["
+        if not rhs.starts_with(prefix) or not rhs.ends_with("]"):
+            return ""
+        val inner = rhs.slice(prefix.byte_len(), rhs.byte_len() - 1).trim()
+        # A multi-element literal needs one push per element; leave it alone.
+        if inner == "" or inner.contains(","):
+            return ""
+        return "{lhs}.push({inner})"
+    if code == "COLL007":
+        # arr = arr[0:arr.len()-1]  ->  arr.pop()
+        # ponytail: `..` was never valid slice syntax here (only `:` parses to
+        # EXPR_SLICE — see the note above is_array_rebuild_pop in
+        # collection_patterns.spl), so this matcher tracks the same colon
+        # form the detector actually fires on.
+        if rhs.replace(" ", "") != "{lhs}[0:{lhs}.len()-1]":
+            return ""
+        return "{lhs}.pop()"
+    ""
+
+# Index of the single line this rule can rewrite, or -1.
+#
+# ponytail: requires a file-unique match rather than tracking fn scope. Two
+# identical concat lines in one file yield no fix (the warning still fires).
+# Scope tracking becomes worthwhile once the AST span pool is populated on this
+# path — see doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md
+fn collection_fix_line(lines: [text], code: text) -> i64:
+    var found = -1
+    var i = 0
+    while i < lines.len():
+        val parts = collection_split_assign(lines[i])
+        if parts.0 != "" and collection_rewrite_for(code, parts.0, parts.1) != "":
+            if found >= 0:
+                return -1
+            found = i
+        i = i + 1
+    found
+
+fn lint_evidence_json(evidence: [text]) -> text:
+    var items: [text] = []
+    for item in evidence:
+        items.push("\"" + escape_json(item) + "\"")
+    "[" + items.join(",") + "]"
+
+fn lint_uncertainty_json(uncertainty: text?) -> text:
+    match uncertainty:
+        case Some(reason): "\"" + escape_json(reason) + "\""
+        case None: "null"
+
+fn lint_main() -> i64:
+    val args = get_args()
+    val json_output = args.contains("--json")
+
+    if args.len() < 2:
+        if json_output:
+            print("{{\"type\":\"lint-error\",\"message\":\"no input files\"}")
+            return 2
+        print("Usage: simple_lint <file.spl> [options]")
+        print("")
+        print("Options:")
+        print("  --deny-all        Treat all deniable warnings as errors")
+        print("  --warn-all        Enable all style lints")
+        print("  --profile=<tier>  Strictness tier: moderate | strict | robust | critical")
+        print("  --json            Output in JSON format")
+        print("  --fix             Apply safe auto-fixes")
+        print("  --fix-all         Apply all fixes regardless of confidence")
+        print("  --fix-dry-run     Show what would be fixed without applying")
+        print("  --fix-interactive Prompt for each fix")
+        print("")
+        print("Lint categories:")
+        print("  Safety (S): Memory safety and null checks")
+        print("  Correctness (C): Logic errors")
+        print("  Warning (W): Potential issues")
+        print("  Style (ST): Code style")
+        print("  Concurrency (CC): Thread safety")
+        print("  TODO (T): TODO/FIXME format [area][priority]")
+        print("  Stub (STUB): Trivial/dummy implementations")
+        return 1
+
+    val file_path = args[1]
+
+    # Verify file exists
+    if not file_exists(file_path):
+        if json_output:
+            print("{{\"type\":\"lint-error\",\"file\":\"{escape_json(file_path)}\",\"message\":\"file not found\"}")
+        else:
+            error("lint", "File not found: " + file_path)
+        return 1
+
+    # Normalise the NOT-LINTED code (3) to the historical failure code on the
+    # standalone `simple_lint` entry; the loud per-file banner has already been
+    # printed by run_lint_file, and the richer code is consumed by the
+    # `simple lint` CLI summary, which is where the count belongs.
+    val standalone_rc = run_lint_file(file_path, args)
+    if standalone_rc == 3:
+        return 1
+    standalone_rc
+
+# Lint a single file and print a report, shared by the standalone
+# `simple_lint` entry above and the `simple lint` CLI wrapper
+# (app.io.cli_lint_commands.run_lint_command). Returns 0 when the file is
+# clean (or only warnings, unless --deny-all is set), 1 otherwise.
+pub fn run_lint_file(file_path: String, args: [text]) -> i64:
+    # The target-scoped command path resolves its manifest below. Do not first
+    # discover/read/parse an unrelated cwd manifest only to overwrite it.
+    var linter = Linter.new(false)
+    run_lint_file_with_linter(linter, file_path, args)
+
+# Command-scoped entrypoint. The caller owns one Linter for the batch, so the
+# immutable rule descriptors and bounded parsed-project cache are reused.
+fn run_lint_file_with_linter(
+    linter: Linter, file_path: String, args: [text]
+) -> i64:
+    _run_lint_with_linter_source(
+        linter, file_path, LintCliPolicy.from_args(args), None)
+
+# Source-owned command entrypoint. Batch callers that already validated and
+# loaded the file use this to share the exact payload with sibling analyses.
+fn run_lint_source_with_linter(
+    linter: Linter, file_path: String, args: [text], content: String
+) -> i64:
+    _run_lint_with_linter_source(
+        linter, file_path, LintCliPolicy.from_args(args), Some(content))
+
+# Command-scoped entrypoint: the caller parses invariant CLI policy once and
+# reuses it for every source. Positional targets never enter the file hot path.
+pub fn run_lint_source_with_linter_policy(
+    linter: Linter, file_path: String, policy: LintCliPolicy, content: String
+) -> i64:
+    _run_lint_with_linter_source(linter, file_path, policy, Some(content))
+
+fn _run_lint_with_linter_source(
+    linter: Linter, file_path: String, policy: LintCliPolicy, content: String?
+) -> i64:
+    linter.last_diagnostic_count = 0
+    linter.last_error_count = 0
+    linter.last_warning_count = 0
+    linter.last_not_analyzed = false
+    val deny_all = policy.deny_all
+    val warn_all = policy.warn_all
+    val json_output = policy.json_output
+    val fix_mode = policy.fix_mode
+    val fix_all = policy.fix_all
+    val fix_dry_run = policy.fix_dry_run
+
+    # Try to load config relative to the target file
+    val sdn_path = linter_find_project_sdn(linter, file_path)
+    if sdn_path == "":
+        linter.config = linter.manifest_free_config.child()
+    elif linter.parsed_sdn_index.contains_key(sdn_path):
+        val config_index = linter.parsed_sdn_index[sdn_path]
+        linter.config = linter.parsed_sdn_configs[config_index].child()
+    else:
+        val loaded_config = LintConfig.from_sdn_file(sdn_path)
+        # A repository command normally sees one manifest. Bound unusual
+        # multi-project/generated trees without changing uncached correctness.
+        if linter.parsed_sdn_count < 256:
+            linter.parsed_sdn_index[sdn_path] = linter.parsed_sdn_configs.len()
+            linter.parsed_sdn_configs.push(loaded_config)
+            linter.parsed_sdn_count = linter.parsed_sdn_count + 1
+        linter.config = loaded_config.child()
+    linter.prepared_config_path = file_path
+    if linter.config.error != "":
+        if json_output:
+            print("{{\"type\":\"lint-error\",\"message\":\"{escape_json(linter.config.error)}\"}")
+        else:
+            error("lint", linter.config.error)
+        return 2
+
+    if policy.error != "":
+        if json_output:
+            print("{{\"type\":\"lint-error\",\"message\":\"{escape_json(policy.error)}\"}")
+        else:
+            error("lint", policy.error)
+        return 2
+
+    # --profile=<tier> selects the strictness tier (moderate|strict|robust|
+    # critical; old spellings moderate|lib|reliable|mission-critical still
+    # parse as deprecated aliases — see config_and_model.parse_lint_profile).
+    # A file-header @profile() may still override this (most-local-wins).
+    match policy.profile:
+        case Some(profile): linter.config.set_profile(profile)
+        case None: pass_do_nothing
+
+    # Mission-critical EXCEPTION: a file the project lists under
+    # `lints: mc_exceptions:` is not held to the critical tier yet. It is
+    # linted at the regression-safe `strict` baseline instead — never muted —
+    # and the skip is REPORTED with its reason so the user can decide.
+    # Applied only when the resolved tier is actually critical, so an
+    # exception can never RAISE a weaker profile.
+    val mc_reason = linter.config.mc_exception_reason(file_path)
+    if mc_reason != "":
+        val at_critical = match linter.config.profile:
+            case Some(p): p == LintProfile.Critical
+            case None: false
+        if at_critical:
+            if json_output:
+                print("{{\"type\":\"lint-mc-exception\",\"file\":\"{escape_json(file_path)}\",\"reason\":\"{escape_json(mc_reason)}\"}")
+            else:
+                info("lint", mc_exception_report_line(file_path, mc_reason))
+            linter.config.set_profile(LintProfile.Strict)
+
+    # --wm-lane turns ON the default-off WM/GUI/web/2D portable-lane boundary
+    # rule and nothing else, so the portability contract can be checked without
+    # the ~900 lines of noise --warn-all produces. See
+    # _LintMain/wm_lane_boundary_lints.spl.
+    if policy.wm_lane:
+        linter.config.set_level("wm_lane_boundary", LintLevel.Deny)
+
+    # --gpu-2d-perf turns ON the default-off Simple 2D/GPU per-frame cost rule
+    # and nothing else. See _LintMain/gpu_2d_perf_lints.spl.
+    if policy.gpu_2d_perf:
+        linter.config.set_level("gpu_2d_perf", LintLevel.Deny)
+
+    if warn_all:
+        for lint_name in all_lint_names():
+            match linter.config.get_level(lint_name):
+                case Allow:
+                    linter.config.set_level(lint_name, LintLevel.Warn)
+                case _:
+                    val _ = 0
+
+    # NormalBuild (`--fast`) ceiling MUST run AFTER CLI escalation flags so
+    # `--warn-all`, `--wm-lane`, and `--gpu-2d-perf` never promote Medium/High
+    # rules back above the Low cost ceiling.
+    if policy.fast:
+        lint_apply_fast_profile(linter.config)
+    if policy.diagnostic != "":
+        lint_apply_diagnostic_profile(linter.config, policy.diagnostic)
+
+    linter.semantic_markdown_sources = []
+    if file_path.ends_with(".md"):
+        match semantic_markdown_lint_sources_v1(policy.semantic_options):
+            case Ok(sources): linter.semantic_markdown_sources = sources
+            case Err(failure):
+                val _ = lint_fix_refused(file_path, failure.message, json_output)
+                return 1
+
+    var analyzed_source: String? = None
+    var lint_result = LintFileResult.LintFileErr("Failed to read file: {file_path}")
+    match content:
+        case Some(source):
+            analyzed_source = Some(source)
+            lint_result = LintFileResult.LintFileOk(
+                lint_cli_source(linter, file_path, source))
+        case None:
+            match lint_read_file(file_path):
+                case LintReadFileResult.ReadFileErr(error):
+                    lint_result = LintFileResult.LintFileErr(error)
+                case LintReadFileResult.ReadFileOk(source):
+                    analyzed_source = Some(source)
+                    lint_result = LintFileResult.LintFileOk(
+                        lint_cli_source(linter, file_path, source))
+    match lint_result:
+        case LintFileResult.LintFileOk(results):
+            if results.is_empty():
+                if json_output:
+                    print("{{\"type\":\"lint-file-summary\",\"file\":\"{escape_json(file_path)}\",\"errors\":0,\"warnings\":0,\"fixes\":0}")
+                else:
+                    info("lint", "No issues found in " + file_path)
+                return 0
+            else:
+                var error_count = 0
+                var warning_count = 0
+                var fix_count = 0
+                var not_linted = false
+                # Several producers can flag the same site (AST pass plus
+                # per-importing-module relays), which re-emitted one warning
+                # multiple times per run. Emit each (file, line, code) once,
+                # attributed to the owning file, in both human and JSON modes.
+                var emitted_keys: {text: bool} = {}
+
+                for lint_item in results:
+                    if lint_item.lint.code == "PARSE001":
+                        not_linted = true
+                    val effective_item = lint_run_result_drop_noop_fix(
+                        lint_run_result_apply_cli_policy(lint_item, deny_all),
+                        analyzed_source ?? "")
+                    # The message is part of the key: two distinct sites on one
+                    # line (e.g. a bool param and a bool return) are two findings.
+                    val diag_key = "{effective_item.file_path}|{effective_item.line}|{effective_item.lint.code}|{effective_item.lint.message}"
+                    if emitted_keys.contains_key(diag_key):
+                        continue
+                    emitted_keys[diag_key] = true
+                    if json_output:
+                        var level_text = "allow"
+                        match effective_item.lint.level:
+                            case Deny: level_text = "error"
+                            case Warn: level_text = if effective_item.lint.is_hint: "hint" else: "warning"
+                            case Allow: val _ = 0
+                        val evidence_json = lint_evidence_json(effective_item.lint.evidence)
+                        val uncertainty_json = lint_uncertainty_json(effective_item.lint.uncertainty)
+                        val confidence = lint_evidence_tier_name(effective_item.lint.evidence_tier)
+                        print("{{\"type\":\"lint-diagnostic\",\"file\":\"{escape_json(effective_item.file_path)}\",\"line\":{effective_item.line},\"column\":{effective_item.column},\"level\":\"{level_text}\",\"code\":\"{escape_json(effective_item.lint.code)}\",\"message\":\"{escape_json(effective_item.lint.message)}\",\"confidence\":\"{confidence}\",\"evidence\":{evidence_json},\"uncertainty\":{uncertainty_json}}")
+                    else:
+                        print(effective_item.format())
+
+                    match effective_item.lint.level:
+                        case Deny:
+                            error_count = error_count + 1
+                        case Warn:
+                            if not effective_item.lint.is_hint:
+                                warning_count = warning_count + 1
+                        case Allow:
+                            val _ = 0
+
+                    if effective_item.has_easy_fix():
+                        fix_count = fix_count + 1
+
+                # Render the flag as text rather than interpolating the bool:
+                # to_text on an erased Any bool is corrupt (true -> "nil"), which
+                # would emit invalid JSON. See
+                # .claude/memory reference_to_to_text_on_erased_any_bool_corrupt.
+                val not_linted_json = if not_linted: "true" else: "false"
+                linter.last_diagnostic_count = error_count + warning_count
+                linter.last_error_count = error_count
+                linter.last_warning_count = warning_count
+                linter.last_not_analyzed = not_linted
+                if json_output:
+                    if not_linted:
+                        print("{{\"type\":\"lint-not-linted\",\"file\":\"{escape_json(file_path)}\",\"reason\":\"parse failure\"}")
+                    print("{{\"type\":\"lint-file-summary\",\"file\":\"{escape_json(file_path)}\",\"errors\":{error_count},\"warnings\":{warning_count},\"fixes\":{fix_count},\"not_linted\":{not_linted_json}}")
+                else:
+                    print("")
+                    if not_linted:
+                        print("NOT LINTED: {file_path} - source did not parse, so no AST-based lint ran on it")
+                    print("Found {error_count} error(s), {warning_count} warning(s), {fix_count} auto-fix(es) available")
+
+                # Semantic edits retain their revision-authenticated owner plan.
+                if file_path.ends_with(".md") and (fix_mode or fix_all or fix_dry_run):
+                    var semantic_enabled = false
+                    for finding in results:
+                        if finding.lint.code == "W-DOC-AST-001" and finding.lint.level != LintLevel.Allow:
+                            semantic_enabled = true
+                    if semantic_enabled:
+                        val generic_fixes = collect_easy_fixes(results, fix_all)
+                        if not generic_fixes.is_empty():
+                            val _ = lint_fix_refused(file_path, "mixed semantic and generic fixes require separate reviewed edits; no changes applied", json_output)
+                            return 1
+                        match analyzed_source:
+                            case Some(source):
+                                match apply_semantic_markdown_lint_fix_v1(file_path, source, linter.semantic_markdown_sources, fix_dry_run):
+                                    case Ok(_): pass_do_nothing("semantic owner validated all edits")
+                                    case Err(failure):
+                                        val _ = lint_fix_refused(file_path, failure.message, json_output)
+                                        return 1
+                            case None: return 1
+
+                # Apply fixes if requested
+                if (fix_mode or fix_all or fix_dry_run) and fix_count > 0 and not not_linted:
+                    val fixes_to_apply = collect_easy_fixes(results, fix_all)
+                    if not fixes_to_apply.is_empty():
+                        if not apply_collected_fixes(file_path, fixes_to_apply, fix_dry_run, json_output, analyzed_source):
+                            return 1
+
+                # 3 = NOT LINTED. A distinct code so the CLI summary can COUNT
+                # skipped files separately from files that were analysed and
+                # found faulty. Fail-closed: 3 is nonzero on every caller, and
+                # it is returned even if some future config downgrades PARSE001
+                # below Deny (error_count could then be 0 while the file was
+                # still never analysed).
+                if not_linted:
+                    return 3
+                if error_count > 0:
+                    return 1
+                else:
+                    return 0
+
+        case LintFileResult.LintFileErr(lint_file_error):
+            if json_output:
+                print("{{\"type\":\"lint-error\",\"file\":\"{escape_json(file_path)}\",\"message\":\"{escape_json(lint_file_error)}\"}")
+            else:
+                error("lint", lint_file_error)
+            return 1
+
+    return 0
+
+fn collect_easy_fixes(results: [LintRunResult], include_all: bool) -> [EasyFix]:
+    var fixes: [EasyFix] = []
+    for result in results:
+        if result.lint.level == LintLevel.Allow: continue
+        match result.lint.easy_fix:
+            case Some(fix):
+                if include_all or fix.is_safe():
+                    fixes.push(fix)
+            case None:
+                val _ = 0
+    fixes
+
+fn lint_fix_refused(file_path: String, message: String, json_output: bool) -> bool:
+    if json_output:
+        print("{{\"type\":\"lint-error\",\"file\":\"{escape_json(file_path)}\",\"message\":\"{escape_json(message)}\"}")
+    else:
+        error("lint", message)
+    false
+
+fn apply_collected_fixes(file_path: String, fixes: [EasyFix], dry_run: bool, json_output: bool, analyzed_source: String? = None) -> bool:
+    if analyzed_source.is_none():
+        return lint_fix_refused(file_path, "{file_path}:1:1: missing analyzed source revision; rerun lint before applying fixes", json_output)
+    val source: String = analyzed_source.unwrap()
+    var sources: Dict<text, text> = {}
+    sources[file_path] = source
+    val new_source = match validated_fix_sources(fixes, sources):
+        case Ok(updated):
+            if not updated.has(file_path): return true
+            updated[file_path]
+        case Err(message): return lint_fix_refused(file_path, message, json_output)
+    if not file_exists(file_path) or file_read(file_path) != source:
+        return lint_fix_refused(file_path, "{file_path}:1:1: source changed since analysis; no fixes applied; rerun lint", json_output)
+
+    if dry_run:
+        if json_output:
+            print("{{\"type\":\"lint-fix-summary\",\"file\":\"{escape_json(file_path)}\",\"mode\":\"dry-run\",\"fixes\":{fixes.len()}}")
+        else:
+            print("\nDry run - would apply {fixes.len()} fix(es):")
+            for fix in fixes:
+                print("  [{easyfix_id(fix)}] {easyfix_description(fix)}")
+    else:
+        if not file_exists(file_path) or file_read(file_path) != source:
+            return lint_fix_refused(file_path, "{file_path}:1:1: source changed before fix write; rerun lint", json_output)
+        if not file_atomic_write(file_path, new_source):
+            if json_output:
+                print("{{\"type\":\"lint-error\",\"file\":\"{escape_json(file_path)}\",\"message\":\"atomic fix write failed\"}")
+            else:
+                error("lint", "atomic fix write failed: {file_path}")
+            return false
+        if json_output:
+            print("{{\"type\":\"lint-fix-summary\",\"file\":\"{escape_json(file_path)}\",\"mode\":\"applied\",\"fixes\":{fixes.len()}}")
+        else:
+            print("\nApplied {fixes.len()} fix(es):")
+            for fix in fixes:
+                print("  [{easyfix_id(fix)}] {easyfix_description(fix)}")
+    true

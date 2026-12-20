@@ -1,0 +1,251 @@
+"""
+Unit specs for PL3 decoupling across:
+- `vulkan_ring_tile_gemm.spl` (`ProcessingVulkanRingTile` gate & P3 laziness)
+- `vulkan_tile_shader.spl` & `vulkan_ring_dispatch.spl` (no hardcoded shader load)
+- `configured_sosix.spl` (`open_with_tile_gate` fallback + strict refusal)
+- `backend_pipeline.spl` (pluggable `ProcessingSpirvArtifactProvider` + admission gate)
+"""
+# @req: REQ-STILE-PLUG-003 — STile pluggable backends, lane PL3 (vulkan-ring).
+
+use std.spec.{describe, it, expect, fail}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.processing.backend_contract.{ProcessingBackendTarget}
+use std.common.processing.backend_profile.{
+    ProcessingProfileRoute, PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_VULKAN_RING
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.processing_ir.{processing_ir_fill_u32, processing_ir_fill_rect_u32}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.processing.backend_pipeline.{
+    ProcessingSpirvArtifactProvider, compile_processing_backend_artifact,
+    compile_processing_backend_artifact_for_route
+}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.tile_vulkan_ring_provider.{
+    TILE_VULKAN_RING_PROVIDER_GROUP, TILE_VULKAN_RING_REQUIRED_CAPS,
+    TileVulkanRingProviderGate
+}
+use std.gc_async_mut.processing.vulkan_ring_dispatch.{
+    ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch
+}
+use std.gc_async_mut.processing.vulkan_ring_tile_gemm.{
+    ProcessingVulkanRingTile, ProcessingVulkanRingTileOutcome
+}
+use std.gc_async_mut.processing.vulkan_tile_shader.{
+    processing_vulkan_tile_shader_admit_words, processing_vulkan_tile_shader_provider
+}
+
+val TEST_HOST = "x86_64-unknown-linux-gnu"
+
+fn _sample_gemm_ir() -> ProcessingTileGemmIr:
+    val left = ProcessingTileF16View(
+        values: [0x3c00u16, 0x4000u16],
+        rows: 1, cols: 2, offset: 0, row_stride: 2
+    )
+    val right = ProcessingTileF16View(
+        values: [0x4200u16, 0x4400u16],
+        rows: 2, cols: 1, offset: 0, row_stride: 1
+    )
+    ProcessingTileGemmIr(
+        left: left, right: right,
+        tile_rows: 1, tile_cols: 1, inner_step: 2, relu: false
+    )
+
+fn _empty_gemm_ir() -> ProcessingTileGemmIr:
+    val left = ProcessingTileF16View(values: [], rows: 0, cols: 2, offset: 0, row_stride: 2)
+    val right = ProcessingTileF16View(values: [0x3c00u16, 0x4000u16], rows: 2, cols: 1, offset: 0, row_stride: 1)
+    ProcessingTileGemmIr(
+        left: left, right: right,
+        tile_rows: 1, tile_cols: 1, inner_step: 2, relu: false
+    )
+
+describe "vulkan ring tile producer & shader decoupling":
+    it "keeps P3 zero cost on CpuReference and zero-output TileGemm":
+        var cpu_tile = ProcessingVulkanRingTile.open_with_gate(
+            TileVulkanRingProviderGate.refused("SPL-PROVIDER-ABI-001: provider-missing: should-not-run"),
+            Some(ProcessingProfileRoute(group: PROCESSING_GROUP_CPU_REFERENCE, required_caps: [], strict: false))
+        )
+        expect(cpu_tile.prepare(0).unwrap()).to_equal(false)
+        expect(cpu_tile.gate.unwrap().loaded).to_equal(false)
+
+        var empty_tile = ProcessingVulkanRingTile.open_with_gate(
+            TileVulkanRingProviderGate.refused("SPL-PROVIDER-ABI-001: provider-missing: should-not-run"),
+            Some(ProcessingProfileRoute(group: TILE_VULKAN_RING_PROVIDER_GROUP, required_caps: TILE_VULKAN_RING_REQUIRED_CAPS, strict: true))
+        )
+        match empty_tile.submit(_empty_gemm_ir()):
+            case ProcessingVulkanRingTileOutcome.NoWork(res):
+                expect(res.valid).to_equal(true)
+            case _: fail("expected NoWork for zero-output TileGemm")
+        expect(empty_tile.gate.unwrap().loaded).to_equal(false)
+
+    it "refuses strict or HW-specific TileGemm before device dispatch":
+        val missing_cap_src = "schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\nabi_version: 1\nhost_triple: " + TEST_HOST + "\ncapabilities: [object_emit]\n"
+        var tile = ProcessingVulkanRingTile.open_with_gate(
+            TileVulkanRingProviderGate.from_source(missing_cap_src, TEST_HOST),
+            Some(ProcessingProfileRoute(group: TILE_VULKAN_RING_PROVIDER_GROUP, required_caps: TILE_VULKAN_RING_REQUIRED_CAPS, strict: true))
+        )
+        match tile.prepare(1):
+            case Ok(_): fail("expected SPL-PROVIDER-ABI-001 refusal at prepare")
+            case Err(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+                expect(reason.contains("missing-capability")).to_equal(true)
+
+        match tile.submit(_sample_gemm_ir()):
+            case ProcessingVulkanRingTileOutcome.Rejected(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+            case _: fail("expected Rejected with SPL-PROVIDER-ABI-001 at submit")
+
+        # HW-specific route even with strict=false must fail closed.
+        var hw_tile = ProcessingVulkanRingTile.open_with_gate(
+            TileVulkanRingProviderGate.create(),
+            Some(ProcessingProfileRoute(
+                group: TILE_VULKAN_RING_PROVIDER_GROUP,
+                required_caps: ["jit_execute", "tile.op.gemm", "tile.route.vulkan_ring", "tile.hw.sm121"],
+                strict: false
+            ))
+        )
+        match hw_tile.submit(_sample_gemm_ir()):
+            case ProcessingVulkanRingTileOutcome.Rejected(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+                expect(reason.contains("missing-capability")).to_equal(true)
+            case _: fail("HW-specific route without tile.hw.sm121 must refuse")
+
+    it "refuses dispatch Tile prepare without an admitted tile shader provider":
+        var dispatch = ProcessingVulkanRingDispatch.open(ProcessingVulkanProgramKey.Tile)
+        match dispatch.prepare(1, ProcessingVulkanProgramKey.Tile):
+            case Ok(_): fail("dispatch.prepare(Tile) without shader provider must fail closed")
+            case Err(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+
+    it "gates vulkan_tile_shader words through TileVulkanRingProviderGate":
+        val provider = processing_vulkan_tile_shader_provider()
+        expect(provider.provider_id).to_equal(TILE_VULKAN_RING_PROVIDER_GROUP)
+        val strict_route = ProcessingProfileRoute(
+            group: TILE_VULKAN_RING_PROVIDER_GROUP,
+            required_caps: TILE_VULKAN_RING_REQUIRED_CAPS,
+            strict: true
+        )
+        val bad_gate = TileVulkanRingProviderGate.refused("SPL-PROVIDER-ABI-001: provider-revoked: tile_vulkan_ring: revoked")
+        match processing_vulkan_tile_shader_admit_words(bad_gate, strict_route):
+            case Ok(_): fail("refused gate must not emit shader words")
+            case Err(reason): expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+
+        val ok_gate = TileVulkanRingProviderGate.create()
+        val words = processing_vulkan_tile_shader_admit_words(ok_gate, strict_route).unwrap()
+        expect(words.len()).to_be_greater_than(0)
+
+describe "configured_sosix vulkan ring gate integration":
+    it "keeps gate unloaded on CpuReference and falls back on portable refusal":
+        val session = SosixCapabilityRef(slot: 2, generation: 1)
+        val cpu_route = ProcessingProfileRoute(
+            group: PROCESSING_GROUP_CPU_REFERENCE, required_caps: [], strict: false
+        )
+        val cpu_gate = TileVulkanRingProviderGate.refused("SPL-PROVIDER-ABI-001: provider-missing: should-not-run")
+        var cpu_exec = ConfiguredSosixProcessingExecutor.open_with_tile_gate(session, cpu_route, 0u32, cpu_gate).unwrap()
+        expect(cpu_exec.tile_gate.unwrap().loaded).to_equal(false)
+        val cpu_plan = cpu_exec.prepare(ProcessingCpuOperation.TileGemm(_sample_gemm_ir())).unwrap()
+        val cpu_ticket = cpu_exec.submit(cpu_plan).unwrap()
+        val cpu_res = cpu_exec.take_result(cpu_ticket).unwrap()
+        match cpu_res.output:
+            case ProcessingCpuOutput.TileGemm(out):
+                val expected: [f32] = [11.0]
+                expect(out.values).to_equal(expected)
+            case _: fail("expected TileGemm output")
+
+        val portable_route = ProcessingProfileRoute(
+            group: PROCESSING_GROUP_VULKAN_RING,
+            required_caps: ["tile.op.gemm", "tile.route.portable"],
+            strict: false
+        )
+        val bad_gate = TileVulkanRingProviderGate.refused("SPL-PROVIDER-ABI-001: provider-missing: test-fallback")
+        var fb_exec = ConfiguredSosixProcessingExecutor.open_with_tile_gate(session, portable_route, 0u32, bad_gate).unwrap()
+        expect(fb_exec.admitted_provider_origin().then_host).to_equal(true)
+        val fb_plan = fb_exec.prepare(ProcessingCpuOperation.TileGemm(_sample_gemm_ir())).unwrap()
+        val fb_ticket = fb_exec.submit(fb_plan).unwrap()
+        val fb_res = fb_exec.take_result(fb_ticket).unwrap()
+        match fb_res.output:
+            case ProcessingCpuOutput.TileGemm(out):
+                val expected: [f32] = [11.0]
+                expect(out.values).to_equal(expected)
+            case _: fail("expected portable fallback TileGemm output")
+
+        val hw_route = ProcessingProfileRoute(
+            group: TILE_VULKAN_RING_PROVIDER_GROUP,
+            required_caps: ["jit_execute", "tile.op.gemm", "tile.route.vulkan_ring", "tile.hw.sm121"],
+            strict: false
+        )
+        match ConfiguredSosixProcessingExecutor.open_with_tile_gate(session, hw_route, 0u32, TileVulkanRingProviderGate.create()):
+            case Ok(_): fail("HW-specific vulkan route without tile.hw.sm121 must refuse")
+            case Err(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+                expect(reason.contains("missing-capability")).to_equal(true)
+
+describe "backend_pipeline SPIR-V provider decoupling":
+    it "keeps P3 zero cost on CpuReference and refuses missing capabilities with SPL-PROVIDER-ABI-001":
+        val ir = processing_ir_fill_u32(16, 0x12345678u32)
+        val cpu_route = ProcessingProfileRoute(
+            group: PROCESSING_GROUP_CPU_REFERENCE, required_caps: [], strict: false
+        )
+        val untouched_gate = TileVulkanRingProviderGate.refused("SPL-PROVIDER-ABI-001: provider-missing: should-not-run")
+        val cpu_art = compile_processing_backend_artifact_for_route(
+            ir, ProcessingBackendTarget.VulkanSpirv, cpu_route, untouched_gate
+        )
+        expect(cpu_art.valid).to_equal(false)
+        expect(cpu_art.binary.len()).to_equal(0)
+        expect(untouched_gate.loaded).to_equal(false)
+
+        val strict_route = ProcessingProfileRoute(
+            group: TILE_VULKAN_RING_PROVIDER_GROUP,
+            required_caps: ["object_emit", "tile.route.vulkan_ring"],
+            strict: true
+        )
+        val bad_gate = TileVulkanRingProviderGate.from_source(
+            "schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\nabi_version: 1\nhost_triple: " + TEST_HOST + "\ncapabilities: [jit_execute]\n",
+            TEST_HOST,
+            ["object_emit", "tile.route.vulkan_ring"]
+        )
+        val refused_art = compile_processing_backend_artifact_for_route(
+            ir, ProcessingBackendTarget.VulkanSpirv, strict_route, bad_gate
+        )
+        expect(refused_art.valid).to_equal(false)
+        expect(refused_art.binary.len()).to_equal(0)
+        expect(refused_art.reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+
+    it "rejects DirectXHlsl instead of emitting Vulkan SPIR-V bytes and dispatches custom providers":
+        val ir = processing_ir_fill_u32(16, 42u32)
+        val dx = compile_processing_backend_artifact(ir, ProcessingBackendTarget.DirectXHlsl)
+        expect(dx.valid).to_equal(false)
+        expect(dx.binary.len()).to_equal(0)
+        expect(dx.reason).to_equal("directx-artifact-unsupported")
+
+        val vk_fill = compile_processing_backend_artifact(ir, ProcessingBackendTarget.VulkanSpirv)
+        expect(vk_fill.valid).to_equal(true)
+        expect(vk_fill.binary.len()).to_be_greater_than(0)
+
+        val vk_rect = compile_processing_backend_artifact(
+            processing_ir_fill_rect_u32(4, 4, 4, 0, 0, 2, 2, 9u32),
+            ProcessingBackendTarget.VulkanSpirv
+        )
+        expect(vk_rect.valid).to_equal(true)
+        expect(vk_rect.binary.len()).to_be_greater_than(0)
+
+        val custom_providers = [
+            ProcessingSpirvArtifactProvider(
+                op: 1,
+                entry_point: "custom_fill_entry",
+                required_caps: ["object_emit"],
+                emit_binary: \: [0x03u8, 0x02u8, 0x23u8, 0x07u8]
+            )
+        ]
+        val custom_route = ProcessingProfileRoute(
+            group: TILE_VULKAN_RING_PROVIDER_GROUP,
+            required_caps: ["object_emit", "tile.route.vulkan_ring"],
+            strict: true
+        )
+        val custom_gate = TileVulkanRingProviderGate.create(["object_emit", "tile.route.vulkan_ring"])
+        val custom_art = compile_processing_backend_artifact_for_route(
+            ir, ProcessingBackendTarget.VulkanSpirv, custom_route, custom_gate, custom_providers
+        )
+        expect(custom_art.valid).to_equal(true)
+        expect(custom_art.entry_point).to_equal("custom_fill_entry")
+        expect(custom_art.binary.len()).to_equal(4)

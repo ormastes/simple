@@ -1,0 +1,231 @@
+# reason: pure concurrency state machines expose bounded capacities, zero-payload flags, and counters as primitives
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Pure-Simple M3 runtime family: bounded channel, park/unpark permit, and cancellation (`core_concurrency_sync_v1`).
+# Zero foreign FFI declarations.
+
+pub enum PureChannelStatusV1:
+    Ok
+    Empty
+    Full
+    Closed
+
+pub struct PureBoundedChannelV1:
+    capacity: i64
+    queue: [i64]
+    closed: bool
+    send_count: i64
+    recv_count: i64
+
+pub struct PureChannelSendResultV1:
+    status: PureChannelStatusV1
+    channel: PureBoundedChannelV1
+
+pub struct PureChannelRecvResultV1:
+    status: PureChannelStatusV1
+    has_value: bool
+    value: i64
+    channel: PureBoundedChannelV1
+
+pub struct PureParkPermitV1:
+    permit_available: bool
+    parked: bool
+    wakeups: i64
+
+pub struct PureCancelScopeV1:
+    cancelled: bool
+    parent_cancelled: bool
+    pending_io_count: i64
+    aborted_io_count: i64
+
+pub fn pure_core_channel_status_name_v1(status: PureChannelStatusV1) -> text:
+    match status:
+        case PureChannelStatusV1.Ok: "ok"
+        case PureChannelStatusV1.Empty: "empty"
+        case PureChannelStatusV1.Full: "full"
+        case PureChannelStatusV1.Closed: "closed"
+
+pub fn pure_core_channel_new_v1(capacity: i64) -> Result<PureBoundedChannelV1, text>:
+    """Create a bounded channel state machine requiring positive capacity."""
+    if capacity < 1:
+        return Err("ERR_INVALID_CHANNEL_CAPACITY: capacity must be >= 1 (got {capacity})")
+    Ok(PureBoundedChannelV1(
+        capacity: capacity,
+        queue: [],
+        closed: false,
+        send_count: 0,
+        recv_count: 0
+    ))
+
+pub fn pure_core_channel_try_send_v1(ch: PureBoundedChannelV1, item: i64) -> PureChannelSendResultV1:
+    """Attempt to enqueue `item`; explicitly distinguishes Closed, Full, and Ok (including item==0)."""
+    if ch.closed:
+        return PureChannelSendResultV1(status: PureChannelStatusV1.Closed, channel: ch)
+    if ch.queue.len() >= ch.capacity:
+        return PureChannelSendResultV1(status: PureChannelStatusV1.Full, channel: ch)
+    var next_q: [i64] = []
+    for existing in ch.queue:
+        next_q.push(existing)
+    next_q.push(item)
+    val next_ch = PureBoundedChannelV1(
+        capacity: ch.capacity,
+        queue: next_q,
+        closed: false,
+        send_count: ch.send_count + 1,
+        recv_count: ch.recv_count
+    )
+    PureChannelSendResultV1(status: PureChannelStatusV1.Ok, channel: next_ch)
+
+pub fn pure_core_channel_try_recv_v1(ch: PureBoundedChannelV1) -> PureChannelRecvResultV1:
+    """Attempt to dequeue; distinguishes Ok(0) (`has_value=true, value=0`) from Empty and Closed."""
+    if ch.queue.len() > 0:
+        val item = ch.queue[0]
+        var next_q: [i64] = []
+        var i: i64 = 1
+        while i < ch.queue.len():
+            next_q.push(ch.queue[i])
+            i = i + 1
+        val next_ch = PureBoundedChannelV1(
+            capacity: ch.capacity,
+            queue: next_q,
+            closed: ch.closed,
+            send_count: ch.send_count,
+            recv_count: ch.recv_count + 1
+        )
+        return PureChannelRecvResultV1(
+            status: PureChannelStatusV1.Ok,
+            has_value: true,
+            value: item,
+            channel: next_ch
+        )
+    if ch.closed:
+        return PureChannelRecvResultV1(
+            status: PureChannelStatusV1.Closed,
+            has_value: false,
+            value: 0,
+            channel: ch
+        )
+    PureChannelRecvResultV1(
+        status: PureChannelStatusV1.Empty,
+        has_value: false,
+        value: 0,
+        channel: ch
+    )
+
+pub fn pure_core_channel_close_v1(ch: PureBoundedChannelV1) -> PureBoundedChannelV1:
+    """Close the channel; already-buffered items remain drainable before Closed is returned."""
+    PureBoundedChannelV1(
+        capacity: ch.capacity,
+        queue: ch.queue,
+        closed: true,
+        send_count: ch.send_count,
+        recv_count: ch.recv_count
+    )
+
+pub fn pure_core_park_permit_new_v1() -> PureParkPermitV1:
+    """Initialize a 1-bit park/unpark permit without lost wakeups."""
+    PureParkPermitV1(permit_available: false, parked: false, wakeups: 0)
+
+pub fn pure_core_unpark_v1(state: PureParkPermitV1) -> PureParkPermitV1:
+    """Make a permit available or wake a currently parked waiter."""
+    if state.parked:
+        return PureParkPermitV1(
+            permit_available: false,
+            parked: false,
+            wakeups: state.wakeups + 1
+        )
+    PureParkPermitV1(
+        permit_available: true,
+        parked: false,
+        wakeups: state.wakeups
+    )
+
+pub fn pure_core_park_v1(state: PureParkPermitV1) -> PureParkPermitV1:
+    """Consume a stored permit immediately (no lost wakeup) or transition to parked."""
+    if state.permit_available:
+        return PureParkPermitV1(
+            permit_available: false,
+            parked: false,
+            wakeups: state.wakeups + 1
+        )
+    PureParkPermitV1(
+        permit_available: false,
+        parked: true,
+        wakeups: state.wakeups
+    )
+
+pub fn pure_core_cancel_scope_new_v1() -> PureCancelScopeV1:
+    """Create an active cancellation scope with zero pending I/O operations."""
+    PureCancelScopeV1(
+        cancelled: false,
+        parent_cancelled: false,
+        pending_io_count: 0,
+        aborted_io_count: 0
+    )
+
+pub fn pure_core_cancel_request_v1(scope: PureCancelScopeV1) -> PureCancelScopeV1:
+    """Mark a cancellation scope cancelled."""
+    PureCancelScopeV1(
+        cancelled: true,
+        parent_cancelled: scope.parent_cancelled,
+        pending_io_count: scope.pending_io_count,
+        aborted_io_count: scope.aborted_io_count
+    )
+
+pub fn pure_core_cancel_propagate_v1(child: PureCancelScopeV1, parent: PureCancelScopeV1) -> PureCancelScopeV1:
+    """Propagate cancellation downward from `parent` to `child`."""
+    if parent.cancelled or parent.parent_cancelled:
+        return PureCancelScopeV1(
+            cancelled: true,
+            parent_cancelled: true,
+            pending_io_count: child.pending_io_count,
+            aborted_io_count: child.aborted_io_count
+        )
+    child
+
+pub fn pure_core_io_begin_v1(scope: PureCancelScopeV1) -> Result<PureCancelScopeV1, text>:
+    """Register a pending I/O operation unless the scope is already cancelled."""
+    if scope.cancelled or scope.parent_cancelled:
+        return Err("ERR_CANCELLED: cannot begin I/O on cancelled scope")
+    Ok(PureCancelScopeV1(
+        cancelled: false,
+        parent_cancelled: false,
+        pending_io_count: scope.pending_io_count + 1,
+        aborted_io_count: scope.aborted_io_count
+    ))
+
+pub fn pure_core_io_complete_v1(scope: PureCancelScopeV1) -> Result<PureCancelScopeV1, text>:
+    """Complete one pending I/O operation, rejecting underflow."""
+    if scope.pending_io_count <= 0:
+        return Err("ERR_IO_UNDERFLOW: no pending I/O operation to complete")
+    Ok(PureCancelScopeV1(
+        cancelled: scope.cancelled,
+        parent_cancelled: scope.parent_cancelled,
+        pending_io_count: scope.pending_io_count - 1,
+        aborted_io_count: scope.aborted_io_count
+    ))
+
+pub fn pure_core_cancel_teardown_v1(scope: PureCancelScopeV1) -> Result<PureCancelScopeV1, text>:
+    """Refuse teardown while pending I/O remains active; succeed cleanly once drained or aborted."""
+    if scope.pending_io_count > 0:
+        return Err("ERR_PENDING_IO_TEARDOWN: cannot tear down scope with {scope.pending_io_count} pending I/O operation(s)")
+    Ok(scope)
+
+pub fn pure_core_cancel_force_abort_io_v1(scope: PureCancelScopeV1) -> PureCancelScopeV1:
+    """Cancel scope and explicitly abort all remaining pending I/O operations before teardown."""
+    PureCancelScopeV1(
+        cancelled: true,
+        parent_cancelled: scope.parent_cancelled,
+        pending_io_count: 0,
+        aborted_io_count: scope.aborted_io_count + scope.pending_io_count
+    )
+
+export PureChannelStatusV1, PureBoundedChannelV1, PureChannelSendResultV1, PureChannelRecvResultV1
+export PureParkPermitV1, PureCancelScopeV1
+export pure_core_channel_status_name_v1, pure_core_channel_new_v1
+export pure_core_channel_try_send_v1, pure_core_channel_try_recv_v1, pure_core_channel_close_v1
+export pure_core_park_permit_new_v1, pure_core_unpark_v1, pure_core_park_v1
+export pure_core_cancel_scope_new_v1, pure_core_cancel_request_v1, pure_core_cancel_propagate_v1
+export pure_core_io_begin_v1, pure_core_io_complete_v1
+export pure_core_cancel_teardown_v1, pure_core_cancel_force_abort_io_v1

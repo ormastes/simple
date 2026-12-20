@@ -1,0 +1,72 @@
+"""
+## Purpose and Audience
+Pins two fail-open cases in the checked pre-effect oracle: a masked gather with more lanes
+than the 64-bit mask can describe must not report ok with lanes 64 and above unchecked, and
+a left shift whose result does not fit in i64 must be reported, not wrapped.
+
+Scope: std.common.rt_base.checked_ops_v1
+Requirements: REQ-SAN-003, REQ-SAN-005
+
+## Assumptions and preconditions
+Run from the repository root. No hardware, network or deployed service is needed.
+## Evidence
+Each scenario asserts the ok flag, error kind, value and failing lane the predicate returned.
+## Limitations
+Interpreter-mode evidence.
+## Generation history
+The manual under doc/06_spec is generated from this file by spipe-docgen.
+## Operator workflow
+Run `bin/simple test test/01_unit/lib/rt_base/checked_lanes_and_shl_overflow_spec.spl`.
+## Verification guidance and troubleshooting
+A failure names the predicate: `check_masked_lanes_v1` or `check_i64_shl_v1`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.rt_base.checked_ops_v1.{
+    CHECKED_I64_MAX, CheckedOpErrorKindV1,
+    check_masked_lanes_v1, check_i64_shl_v1, checked_op_error_name_v1
+}
+
+fn _full_mask() -> u64:
+    var m: u64 = 0
+    var i: i64 = 0
+    while i < 64:
+        m = m | (1 << (i as u64))
+        i = i + 1
+    m
+
+describe("Checked masked lanes beyond 64 and shl overflow"):
+    it "rejects a 65-lane gather whose lane 64 index is out of bounds":
+        # @req REQ-SAN-003
+        step("Build 64 in-bounds lanes and one lane 64 pointing far past a 16-byte buffer")
+        var idx: [i64] = []
+        var i: i64 = 0
+        while i < 64:
+            idx.push(0)
+            i = i + 1
+        idx.push(100000)
+        val out = check_masked_lanes_v1(idx, _full_mask(), 4, 16)
+        expect(out.ok).to_equal(false)
+        expect(out.first_failing_lane).to_equal(64)
+        expect(checked_op_error_name_v1(out.error)).to_equal("out_of_bounds")
+
+    it "reports signed overflow when a shift pushes set bits past bit 63":
+        # @req REQ-SAN-005
+        step("Shift 2^62 left by 1 and 3 left by 62")
+        val a = check_i64_shl_v1(4611686018427387904, 1)
+        val b = check_i64_shl_v1(3, 62)
+        expect(a.ok).to_equal(false)
+        expect(a.error == CheckedOpErrorKindV1.SignedOverflow).to_equal(true)
+        expect(b.ok).to_equal(false)
+        expect(checked_op_error_name_v1(b.error)).to_equal("signed_overflow")
+
+    it "still shifts values that fit exactly":
+        # @req REQ-SAN-005
+        step("Shift 1 left by 62 and the i64 max shifted right by one, left by one")
+        val a = check_i64_shl_v1(1, 62)
+        val b = check_i64_shl_v1(CHECKED_I64_MAX / 2, 1)
+        expect(a.ok).to_equal(true)
+        expect(a.value).to_equal(4611686018427387904)
+        expect(b.ok).to_equal(true)
+        expect(b.value).to_equal(CHECKED_I64_MAX - 1)

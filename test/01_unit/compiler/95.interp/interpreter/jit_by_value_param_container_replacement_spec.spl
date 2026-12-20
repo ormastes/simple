@@ -1,0 +1,219 @@
+# @jit_spec_entry
+# Rust seed JIT: a container REPLACED through a
+# by-value value-struct parameter (or through a `me` callee reached from a
+# plain method's value-copy `self`) must not reach the caller; an in-place
+# push through the same shared handle still does. Twin of
+# test/01_unit/compiler/backend/seed_by_value_param_container_replacement_spec.spl
+# (same cases on the seed interpreter); the two must agree.
+# doc/08_tracking/bug/seed_by_value_struct_param_container_replacement_reaches_caller_2026-12-15.md
+
+use std.spec.{describe, it, expect}
+
+struct BvOuter:
+    items: [i64]
+    n: i64
+
+struct BvInner:
+    xs: [i64]
+
+struct BvWrap:
+    inner: BvInner
+    k: i64
+
+fn bv_outer() -> BvOuter:
+    BvOuter(items: [1, 2], n: 0)
+
+fn bv_wrap() -> BvWrap:
+    BvWrap(inner: BvInner(xs: [1, 2]), k: 0)
+
+fn bv_clear_free(o: BvOuter):
+    o.items = []
+
+fn bv_push_free(o: BvOuter):
+    o.items.push(9)
+
+fn bv_push_then_clear(o: BvOuter):
+    o.items.push(9)
+    o.items = []
+
+fn bv_clear_nested(w: BvWrap):
+    w.inner.xs = []
+
+fn bv_replace_inner(w: BvWrap):
+    w.inner = BvInner(xs: [7, 7, 7])
+
+me bv_reset_items(o: BvOuter):
+    o.items = [0, 0, 0, 0]
+
+fn bv_hop_free(o: BvOuter):
+    bv_reset_items(o)
+
+fn bv_clear_in_loop(o: BvOuter):
+    for i in 0..3:
+        if i == 1:
+            o.items = []
+
+fn bv_replace_ret(o: BvOuter) -> BvOuter:
+    o.items = [5]
+    o
+
+fn bv_clear_in_match(o: BvOuter, k: i64):
+    match k:
+        case 1:
+            o.items = []
+        case _:
+            o.n = 5
+
+fn bv_fail(k: i64) -> Result<i64, text>:
+    if k > 0:
+        return Err("no")
+    Ok(k)
+
+fn bv_clear_then_try(o: BvOuter) -> Result<i64, text>:
+    o.items = []
+    val v = bv_fail(1)?
+    Ok(v)
+
+fn bv_clear_then_arm_return(o: BvOuter, r: Result<i64, text>) -> i64:
+    o.items = []
+    match r:
+        case Ok(v):
+            return v
+        case Err(_):
+            return 0
+
+me bv_push_items(o: BvOuter):
+    o.items.push(5)
+
+impl BvInner:
+    me reset():
+        self.xs = []
+
+impl BvOuter:
+    me wipe():
+        self.items = []
+
+    fn via_self_wipe():
+        self.wipe()
+
+    me poke_elem():
+        var tmp = [BvOuter(items: [7, 7, 7], n: 0)]
+        tmp[0].wipe()
+
+    fn via_poke():
+        self.poke_elem()
+
+    fn via_free_me():
+        bv_reset_items(self)
+
+    fn via_free_me_push():
+        bv_push_items(self)
+
+    me absorb(other: BvOuter):
+        other.items = []
+        self.n = 1
+
+impl BvWrap:
+    fn via_inner_reset():
+        self.inner.reset()
+
+describe "by-value struct parameter container replacement":
+    it "free fn replacement does not reach the caller":
+        var a = bv_outer()
+        bv_clear_free(a)
+        expect(a.items.len()).to_equal(2)
+
+    it "UFCS free fn replacement does not reach the caller":
+        var a = bv_outer()
+        a.bv_clear_free()
+        expect(a.items.len()).to_equal(2)
+
+    it "nested container replacement does not reach the caller":
+        var w = bv_wrap()
+        bv_clear_nested(w)
+        expect(w.inner.xs.len()).to_equal(2)
+
+    it "nested struct replacement does not reach the caller":
+        var w = bv_wrap()
+        bv_replace_inner(w)
+        expect(w.inner.xs.len()).to_equal(2)
+
+    it "plain method -> me free fn replacement does not reach the caller":
+        var c = bv_outer()
+        c.via_free_me()
+        expect(c.items.len()).to_equal(2)
+
+    it "plain method -> me method replacement does not reach the caller":
+        var w = bv_wrap()
+        w.via_inner_reset()
+        expect(w.inner.xs.len()).to_equal(2)
+
+    it "in-place push through a by-value parameter still carries":
+        var a = bv_outer()
+        bv_push_free(a)
+        expect(a.items.len()).to_equal(3)
+
+    it "push before replacement still carries the push":
+        var a = bv_outer()
+        bv_push_then_clear(a)
+        expect(a.items.len()).to_equal(3)
+
+    it "plain method -> me free fn push still carries":
+        var c = bv_outer()
+        c.via_free_me_push()
+        expect(c.items.len()).to_equal(3)
+
+    it "me free fn replacement on a direct caller binding still reaches it":
+        var a = bv_outer()
+        bv_reset_items(a)
+        expect(a.items.len()).to_equal(4)
+
+    it "by-value fn -> me free fn on the parameter does not reach the caller":
+        var a = bv_outer()
+        bv_hop_free(a)
+        expect(a.items.len()).to_equal(2)
+
+    it "me method non-receiver by-value argument replacement does not reach the caller":
+        var x = bv_outer()
+        var y = bv_outer()
+        x.absorb(y)
+        expect(y.items.len()).to_equal(2)
+        expect(x.n).to_equal(1)
+
+    it "replacement inside a loop / if body does not reach the caller":
+        var a = bv_outer()
+        bv_clear_in_loop(a)
+        expect(a.items.len()).to_equal(2)
+
+    it "replaced parameter returned keeps the new container":
+        var a = bv_outer()
+        val r = bv_replace_ret(a)
+        expect(r.items.len()).to_equal(1)
+        expect(a.items.len()).to_equal(2)
+
+    it "plain method -> me method on self replacement does not reach the caller":
+        var c = bv_outer()
+        c.via_self_wipe()
+        expect(c.items.len()).to_equal(2)
+
+    it "replacement inside a match arm does not reach the caller":
+        var a = bv_outer()
+        bv_clear_in_match(a, 1)
+        expect(a.items.len()).to_equal(2)
+
+    it "replacement before a ? exit does not reach the caller":
+        var a = bv_outer()
+        val r = bv_clear_then_try(a)
+        expect(r.is_err()).to_equal(true)
+        expect(a.items.len()).to_equal(2)
+
+    it "replacement before a match-arm return does not reach the caller":
+        var a = bv_outer()
+        val r = bv_clear_then_arm_return(a, Ok(4))
+        expect(r).to_equal(4)
+        expect(a.items.len()).to_equal(2)
+
+    it "an unconsumed inner me replacement does not leak to the outer call":
+        var c = bv_outer()
+        c.via_poke()
+        expect(c.items.len()).to_equal(2)

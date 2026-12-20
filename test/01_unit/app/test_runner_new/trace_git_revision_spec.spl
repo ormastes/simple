@@ -1,0 +1,47 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.spec.{describe, it, expect}
+use app.test_runner_new.trace_git_revision.{verify_trace_git_revision}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource}
+use compiler.driver.driver_build.native_full_inventory_sources.{NativeFullInventorySourcesV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all, dir_create_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write}
+
+fn git_fixture(root: text, args: [text]) -> text:
+    val (out, err, status) = process_run_bounded("git", ["-C", root] + args, 10000, 8192)
+    if status != 0: panic("Git fixture failed: " + err)
+    out.trim()
+
+describe "frozen inventory versus Git revision":
+    it "checks every admitted dependency even if the retained spec matches":
+        val root = secure_temp_dir(get_temp_dir(), "trace-git-bind-").unwrap()
+        val _ = git_fixture(root, ["init", "-q"])
+        file_write(root + "/case_spec.spl", "fixture")
+        file_write(root + "/framework.spl", "module")
+        val _ = git_fixture(root, ["add", "case_spec.spl", "framework.spl"])
+        val _ = git_fixture(root, ["-c", "user.email=trace@example.invalid", "-c", "user.name=fixture", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=", "commit", "-q", "-m", "fixture"])
+        val head = git_fixture(root, ["rev-parse", "HEAD"])
+        val tree = git_fixture(root, ["write-tree"])
+        val frozen = root + "/snapshot"
+        dir_create_all(frozen)
+        file_write(frozen + "/case_spec.spl", "fixture")
+        file_write(frozen + "/framework.spl", "module")
+        var pins: Dict<text, text> = {"SIMPLE_TRACE_GIT_HEAD": head, "SIMPLE_TRACE_GIT_TREE": tree, "SIMPLE_SCV_SNAPSHOT_ROOT": frozen}
+        val entry = TraceSpecSource(path: "case_spec.spl", content: "fixture", source_sha256: "sha256:" + sha256_text("fixture"))
+        var rows = NativeFullInventorySourcesV1([frozen + "/case_spec.spl", frozen + "/framework.spl"],
+            ["case_spec.spl", "framework.spl"], [sha256_text("fixture"), sha256_text("module")], [7, 6], 2, "inventory", "sources", "receipt")
+        val accepted = verify_trace_git_revision(root, pins, rows, entry).unwrap()
+        expect(accepted.commit_id).to_equal(head)
+        expect(accepted.tree_id).to_equal(tree)
+        pins["SIMPLE_TRACE_GIT_HEAD"] = "f".repeat(head.len())
+        expect(verify_trace_git_revision(root, pins, rows, entry).unwrap_err()).to_contain("selection differs")
+        pins["SIMPLE_TRACE_GIT_HEAD"] = head
+        file_write(frozen + "/framework.spl", "forged")
+        rows.source_digests = [sha256_text("fixture"), sha256_text("forged")]
+        val refusal = verify_trace_git_revision(root, pins, rows, entry).unwrap_err()
+        val _ = dir_remove_all(root)
+        expect(refusal).to_contain("Git blob")
+        expect(refusal).to_contain("framework.spl")

@@ -1,0 +1,3815 @@
+"""
+# Canvas 2D API
+
+Simple-script Canvas 2D drawing API for the browser engine.
+Accumulates draw commands in a command buffer for later rendering.
+
+JS Equivalent → Simple Function:
+    ctx.fillRect()             → canvas_fill_rect()
+    ctx.strokeRect()           → canvas_stroke_rect()
+    ctx.clearRect()            → canvas_clear_rect()
+    ctx.fillText()             → canvas_fill_text()
+    ctx.strokeText()           → canvas_stroke_text()
+    ctx.beginPath()            → canvas_begin_path()
+    ctx.moveTo()               → canvas_move_to()
+    ctx.lineTo()               → canvas_line_to()
+    ctx.arc()                  → canvas_arc()
+    ctx.arc(..., anticlockwise) → canvas_arc_with_direction()
+    ctx.ellipse()              → canvas_ellipse()
+    ctx.bezierCurveTo()        → canvas_bezier_curve_to()
+    ctx.quadraticCurveTo()     → canvas_quadratic_curve_to()
+    ctx.closePath()            → canvas_close_path()
+    ctx.fill()                 → canvas_fill()
+    ctx.stroke()               → canvas_stroke()
+    ctx.fillStyle =            → canvas_set_fill_style()
+    ctx.strokeStyle =          → canvas_set_stroke_style()
+    ctx.lineWidth =            → canvas_set_line_width()
+    ctx.font =                 → canvas_set_font()
+    ctx.save()                 → canvas_save()
+    ctx.restore()              → canvas_restore()
+    ctx.translate()            → canvas_translate()
+    ctx.rotate()               → canvas_rotate()
+    ctx.scale()                → canvas_scale()
+    ctx.drawImage()            → canvas_draw_image()
+    ctx.drawImage() source rect → canvas_draw_image_region()
+    ctx.getImageData()         → canvas_get_image_data()
+    ctx.putImageData()         → canvas_put_image_data()
+    ctx.measureText()          → canvas_measure_text()
+"""
+
+#![allow(REQC001)]
+
+use std.gc_async_mut.gpu.browser_engine.webgpu_context.{
+    WebGPUContext, WebGPUShaderDiagnostic, GPUShaderModule, GPUPipelineHandle,
+    webgpu_create_context, webgpu_preferred_canvas_format,
+    webgpu_diagnose_wgsl, webgpu_shader_module_diagnostic
+}
+use std.gc_async_mut.gpu.engine2d.helpers.path_coverage.{Engine2dPathPoly, engine2d_path_row_band, engine2d_path_band_pixel_coverage, engine2d_path_band_pixel_signed_area}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_oval_fill_aaa_grid}
+use std.gc_async_mut.gpu.engine2d_host_io.{file_exists, file_read_bytes_result}
+use std.common.encoding.sfnt_glyf.{sfnt_gray_glyph_outline_baseline, sfnt_lcd_glyph_outline, sfnt_gray_outline_raster, SFNT_GLYPH_SELECTOR_CODEPOINT}
+use std.common.encoding.utf8.{text_codepoints}
+use std.common.char_from_code_pure.{char_from_code}
+use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_rasterize_run, engine2d_sfnt_ascender_px, engine2d_sfnt_descender_px, engine2d_sfnt_text_advance_px, engine2d_sfnt_text_outline, SfntRasterBitmap}
+use std.common.render_scene.scene.{RenderScene, SceneCommand}
+
+fn _canvas_num(n: f64) -> text:
+    """JS Number-to-text for recorded commands: an integral value prints with no `.0`
+    (shortest round-trip otherwise), so `10.0` records as `10` like canvas / CSS."""
+    if n >= -9007199254740992.0 and n <= 9007199254740992.0:
+        val i = n as i64
+        if (i as f64) == n:
+            return "{i}"
+    "{n}"
+
+fn _canvas_to_i32(v: f64) -> i32:
+    if v < 0.0:
+        return (v - 0.5).to_i64().to_i32()
+    (v + 0.5).to_i64().to_i32()
+
+fn _canvas_min_f64(a: f64, b: f64) -> f64:
+    if a < b: a else: b
+
+fn _canvas_max_f64(a: f64, b: f64) -> f64:
+    if a > b: a else: b
+
+fn _canvas_sqrt(x: f64) -> f64:
+    if x <= 0.0:
+        return 0.0
+    x.sqrt()
+
+fn _canvas_floor(x: f64) -> f64:
+    x.floor()
+
+fn _canvas_ceil(x: f64) -> f64:
+    x.ceil()
+
+fn _canvas_sin(x: f64) -> f64:
+    val pi: f64 = 3.141592653589793
+    val half_pi: f64 = 1.5707963267948966
+    val two_pi: f64 = 6.283185307179586
+    var t: f64 = x - two_pi * _canvas_floor((x + pi) / two_pi)
+    if t > half_pi:
+        t = pi - t
+    elif t < 0.0 - half_pi:
+        t = 0.0 - pi - t
+    val t2: f64 = t * t
+    t * (1.0 - t2 / 6.0 * (1.0 - t2 / 20.0 * (1.0 - t2 / 42.0 * (1.0 - t2 / 72.0 * (1.0 - t2 / 110.0)))))
+
+fn _canvas_cos(x: f64) -> f64:
+    _canvas_sin(x + 1.5707963267948966)
+
+fn _canvas_atan(z: f64) -> f64:
+    val half_pi: f64 = 1.5707963267948966
+    val neg = z < 0.0
+    val az: f64 = if neg: 0.0 - z else: z
+    var inv = false
+    var v: f64 = az
+    if v > 1.0:
+        v = 1.0 / v
+        inv = true
+    val u1: f64 = v / (1.0 + _canvas_sqrt(1.0 + v * v))
+    val u: f64 = u1 / (1.0 + _canvas_sqrt(1.0 + u1 * u1))
+    val u2: f64 = u * u
+    val u4: f64 = u2 * u2
+    val u6: f64 = u4 * u2
+    val u8: f64 = u4 * u4
+    val u10: f64 = u8 * u2
+    var r: f64 = 4.0 * u * (1.0 - u2 / 3.0 + u4 / 5.0 - u6 / 7.0 + u8 / 9.0 - u10 / 11.0)
+    if inv:
+        r = half_pi - r
+    if neg: 0.0 - r else: r
+
+fn _canvas_atan2(y: f64, x: f64) -> f64:
+    val pi: f64 = 3.141592653589793
+    val half_pi: f64 = 1.5707963267948966
+    if x > 0.0:
+        return _canvas_atan(y / x)
+    if x < 0.0:
+        if y >= 0.0:
+            return _canvas_atan(y / x) + pi
+        return _canvas_atan(y / x) - pi
+    if y > 0.0:
+        return half_pi
+    if y < 0.0:
+        return 0.0 - half_pi
+    0.0
+
+# acos via the identity acos(x) = atan2(sqrt(1 - x^2), x); only used for arc step sizing.
+fn _canvas_acos(x: f64) -> f64:
+    val s = _canvas_sqrt(1.0 - x * x)
+    _canvas_atan2(s, x)
+
+# Pie sector around (cx, cy), radius r, from unit vector (sx, sy) sweeping
+# `angle` radians in the direction `dir` (+1 / -1; -1 with angle pi = half disc).
+fn _canvas_sector(cx: f64, cy: f64, r: f64, sx: f64, sy: f64, dir: f64, angle: f64) -> Engine2dPathPoly:
+    val r_eff: f64 = if r > 1.0: r else: 1.0
+    var steps = (_canvas_ceil(angle * r_eff / 1.5)) as i32
+    if steps < 3:
+        steps = 3
+    if steps > 48:
+        steps = 48
+    var xs: [f64] = [cx]
+    var ys: [f64] = [cy]
+    val sweep = if dir < 0.0 and angle == 3.141592653589793: 0.0 - angle else: angle * dir
+    var k = 0
+    while k <= steps:
+        val a = sweep * (k as f64) / (steps as f64)
+        val c = _canvas_cos(a)
+        val sn = _canvas_sin(a)
+        xs.push(cx + r * (sx * c - sy * sn))
+        ys.push(cy + r * (sx * sn + sy * c))
+        k = k + 1
+    Engine2dPathPoly(xs: xs, ys: ys)
+
+fn _canvas_clamp_i32(v: i32, lo: i32, hi: i32) -> i32:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    v
+
+fn _canvas_hex_nibble(code: i32) -> i32:
+    if code >= 48 and code <= 57:
+        return code - 48
+    if code >= 65 and code <= 70:
+        return 10 + (code - 65)
+    if code >= 97 and code <= 102:
+        return 10 + (code - 97)
+    -1
+
+fn _canvas_hex_byte(s: text, offset: i32) -> i32:
+    if offset + 1 >= (s.byte_len() as i32):
+        return -1
+    val hi = _canvas_hex_nibble(s.char_code_at(offset))
+    val lo = _canvas_hex_nibble(s.char_code_at(offset + 1))
+    if hi < 0 or lo < 0:
+        return -1
+    hi * 16 + lo
+
+fn _canvas_parse_uint(s: text) -> i32:
+    val t = s.trim()
+    val n = t.byte_len() as i32
+    if n == 0:
+        return -1
+    var i = 0
+    var acc = 0
+    while i < n:
+        val c = t.char_code_at(i)
+        if c < 48 or c > 57:
+            return -1
+        acc = acc * 10 + (c - 48)
+        if acc > 999999:
+            return 999999
+        i = i + 1
+    acc
+
+fn _canvas_parse_alpha(s: text) -> i32:
+    val t = s.trim()
+    val n = t.byte_len() as i32
+    if n == 0:
+        return 255
+    var dot_pos = -1
+    var i = 0
+    while i < n:
+        if t.char_code_at(i) == 46:
+            dot_pos = i
+            break
+        i = i + 1
+    if dot_pos < 0:
+        val int_v = _canvas_parse_uint(t)
+        if int_v < 0:
+            return 255
+        if int_v <= 1:
+            return int_v * 255
+        return _canvas_clamp_i32(int_v, 0, 255)
+    val whole_s = if dot_pos > 0: t.slice(0, dot_pos) else: "0"
+    val whole = _canvas_parse_uint(whole_s)
+    if whole < 0:
+        return 255
+    var frac_num = 0
+    var frac_den = 1
+    i = dot_pos + 1
+    var digits = 0
+    while i < n and digits < 4:
+        val c = t.char_code_at(i)
+        if c >= 48 and c <= 57:
+            frac_num = frac_num * 10 + (c - 48)
+            frac_den = frac_den * 10
+            digits = digits + 1
+        else:
+            break
+        i = i + 1
+    val total = whole * 255 + (frac_num * 255 + frac_den / 2) / frac_den
+    _canvas_clamp_i32(total, 0, 255)
+
+fn _canvas_named_color(name: text) -> [u8]:
+    if name == "transparent": return [0u8, 0u8, 0u8, 0u8]
+    if name == "black": return [0u8, 0u8, 0u8, 255u8]
+    if name == "white": return [255u8, 255u8, 255u8, 255u8]
+    if name == "red": return [255u8, 0u8, 0u8, 255u8]
+    if name == "green": return [0u8, 128u8, 0u8, 255u8]
+    if name == "lime": return [0u8, 255u8, 0u8, 255u8]
+    if name == "blue": return [0u8, 0u8, 255u8, 255u8]
+    if name == "yellow": return [255u8, 255u8, 0u8, 255u8]
+    if name == "cyan" or name == "aqua": return [0u8, 255u8, 255u8, 255u8]
+    if name == "magenta" or name == "fuchsia": return [255u8, 0u8, 255u8, 255u8]
+    if name == "gray" or name == "grey": return [128u8, 128u8, 128u8, 255u8]
+    if name == "silver": return [192u8, 192u8, 192u8, 255u8]
+    if name == "maroon": return [128u8, 0u8, 0u8, 255u8]
+    if name == "olive": return [128u8, 128u8, 0u8, 255u8]
+    if name == "purple": return [128u8, 0u8, 128u8, 255u8]
+    if name == "teal": return [0u8, 128u8, 128u8, 255u8]
+    if name == "navy": return [0u8, 0u8, 128u8, 255u8]
+    if name == "orange": return [255u8, 165u8, 0u8, 255u8]
+    if name == "pink": return [255u8, 192u8, 203u8, 255u8]
+    [0u8, 0u8, 0u8, 255u8]
+
+fn _canvas_parse_color(raw: text) -> [u8]:
+    val s = raw.trim().lower()
+    val n = s.byte_len() as i32
+    if n == 0:
+        return [0u8, 0u8, 0u8, 255u8]
+    if s.starts_with("#"):
+        if n == 4 or n == 5:
+            val r1 = _canvas_hex_nibble(s.char_code_at(1))
+            val g1 = _canvas_hex_nibble(s.char_code_at(2))
+            val b1 = _canvas_hex_nibble(s.char_code_at(3))
+            val a1 = if n == 5: _canvas_hex_nibble(s.char_code_at(4)) else: 15
+            if r1 >= 0 and g1 >= 0 and b1 >= 0 and a1 >= 0:
+                return [(r1 * 17) as u8, (g1 * 17) as u8, (b1 * 17) as u8, (a1 * 17) as u8]
+        elif n == 7 or n == 9:
+            val r2 = _canvas_hex_byte(s, 1)
+            val g2 = _canvas_hex_byte(s, 3)
+            val b2 = _canvas_hex_byte(s, 5)
+            val a2 = if n == 9: _canvas_hex_byte(s, 7) else: 255
+            if r2 >= 0 and g2 >= 0 and b2 >= 0 and a2 >= 0:
+                return [r2 as u8, g2 as u8, b2 as u8, a2 as u8]
+        return [0u8, 0u8, 0u8, 255u8]
+    if (s.starts_with("rgb(") or s.starts_with("rgba(")) and s.ends_with(")"):
+        val start = if s.starts_with("rgba("): 5 else: 4
+        val inner = s.slice(start, n - 1)
+        val parts = inner.split(",")
+        if (parts.len() as i32) >= 3:
+            val r = _canvas_clamp_i32(_canvas_parse_uint(parts[0]), 0, 255)
+            val g = _canvas_clamp_i32(_canvas_parse_uint(parts[1]), 0, 255)
+            val b = _canvas_clamp_i32(_canvas_parse_uint(parts[2]), 0, 255)
+            val a = if (parts.len() as i32) >= 4: _canvas_parse_alpha(parts[3]) else: 255
+            return [r as u8, g as u8, b as u8, a as u8]
+    _canvas_named_color(s)
+
+# Non-negative decimal ("16", "16.5"); 0.0 when malformed.
+fn _canvas_parse_decimal(s: text) -> f64:
+    val parts = s.split(".")
+    var v = (parts[0].to_i64() as f64)
+    if parts.len() > 1 and parts[1].len() > 0:
+        var scale = 1.0
+        var k = 0
+        while k < parts[1].len():
+            scale = scale * 10.0
+            k = k + 1
+        v = v + (parts[1].to_i64() as f64) / scale
+    v
+
+# CSS font shorthand -> [size px, bold (1/0), family class (0 sans, 1 serif, 2 mono)].
+fn _canvas_font_style(font_desc: text) -> [f64]:
+    var size = 10.0
+    var bold = 0.0
+    var fam = 0.0
+    val lower = font_desc.trim().lower()
+    for tok in lower.split(" "):
+        if tok == "bold" or tok == "bolder" or tok == "600" or tok == "700" or tok == "800" or tok == "900":
+            bold = 1.0
+        elif tok.ends_with("px") and tok.len() > 2:
+            val v = _canvas_parse_decimal(tok.replace("px", ""))
+            if v > 0.0:
+                size = v
+    if lower.contains("mono") or lower.contains("courier"):
+        fam = 2.0
+    elif (lower.contains("serif") and not lower.contains("sans")) or lower.contains("times"):
+        fam = 1.0
+    [size, bold, fam]
+
+# Bytes of the last canvas font file read (one entry: a page uses few faces and
+# fillText alternates rarely); [] when the file cannot be read.
+var _canvas_blob_path: text = ""
+var _canvas_blob_bytes: [u8] = []
+
+fn _canvas_font_blob(path: text) -> [u8]:
+    if path != _canvas_blob_path:
+        _canvas_blob_path = path
+        _canvas_blob_bytes = []
+        match file_read_bytes_result(path):
+            Ok(b):
+                _canvas_blob_bytes = b
+            Err(_):
+                _canvas_blob_bytes = []
+    _canvas_blob_bytes
+
+# Font file for a style, the same Liberation / DejaVu faces the page renderer resolves
+# (sans-serif = Arial = Liberation Sans, monospace = DejaVu Sans Mono / Consolas).
+fn _canvas_first_existing_font(candidates: [text], fallback: text) -> text:
+    for p in candidates:
+        if file_exists(p):
+            return p
+    fallback
+
+fn _canvas_font_path(bold: bool, fam: i32) -> text:
+    if fam == 2:
+        if bold:
+            return _canvas_first_existing_font([
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                "C:/Windows/Fonts/consolab.ttf",
+                "C:/Windows/Fonts/courbd.ttf"
+            ], "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf")
+        return _canvas_first_existing_font([
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "C:/Windows/Fonts/consola.ttf",
+            "C:/Windows/Fonts/cour.ttf"
+        ], "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+    if fam == 1:
+        if bold:
+            return _canvas_first_existing_font([
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+                "C:/Windows/Fonts/timesbd.ttf"
+            ], "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf")
+        return _canvas_first_existing_font([
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            "C:/Windows/Fonts/times.ttf"
+        ], "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf")
+    if bold:
+        return _canvas_first_existing_font([
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "C:/Windows/Fonts/arialbd.ttf"
+        ], "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf")
+    _canvas_first_existing_font([
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "C:/Windows/Fonts/arial.ttf"
+    ], "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+use std.common.render_scene.scene_to_canvas2d_json.{render_scene_to_canvas2d_ops}
+use std.gc_async_mut.gpu.browser_engine.webgpu_software_executor.{webgpu_software_execute_queue}
+use std.gc_async_mut.gpu.browser_engine.webgl_context.{
+    WebGLContext, WebGLActiveInfo, WebGLBufferHandle, WebGLExtensionHandle,
+    WebGLContextAttributes, WebGLFramebufferHandle, WebGLParameterValue, WebGLProgramHandle,
+    WebGLRenderbufferHandle, WebGLSamplerHandle, WebGLShaderHandle, WebGLShaderPrecisionFormat,
+    WebGLTextureHandle, WebGLVertexArrayHandle, webgl_create_context,
+    webgl_context_version_for_name
+}
+use std.gc_async_mut.gpu.browser_engine.webgl_constants.{
+    WEBGL_ACTIVE_ATTRIBUTES, WEBGL_ACTIVE_TEXTURE, WEBGL_ACTIVE_UNIFORMS,
+    WEBGL_ALIASED_LINE_WIDTH_RANGE, WEBGL_ALPHA_BITS, WEBGL_ALWAYS, WEBGL_ARRAY_BUFFER,
+    WEBGL_ATTACHED_SHADERS, WEBGL_BACK, WEBGL_BLEND, WEBGL_BLEND_COLOR, WEBGL_BLEND_DST_ALPHA,
+    WEBGL_BLEND_DST_RGB, WEBGL_BLEND_EQUATION, WEBGL_BLEND_EQUATION_ALPHA,
+    WEBGL_BLEND_EQUATION_RGB, WEBGL_BLEND_SRC_ALPHA, WEBGL_BLEND_SRC_RGB, WEBGL_BLUE_BITS,
+    WEBGL_BOOL, WEBGL_BOOL_VEC2, WEBGL_BOOL_VEC3, WEBGL_BOOL_VEC4, WEBGL_BROWSER_DEFAULT_WEBGL,
+    WEBGL_BUFFER_SIZE, WEBGL_BUFFER_USAGE, WEBGL_BYTE, WEBGL_CCW, WEBGL_CLAMP_TO_EDGE,
+    WEBGL_COLOR_ATTACHMENT0, WEBGL_COLOR_BUFFER_BIT, WEBGL_COLOR_CLEAR_VALUE,
+    WEBGL_COLOR_WRITEMASK, WEBGL_COMPILE_STATUS, WEBGL_COMPRESSED_TEXTURE_FORMATS,
+    WEBGL_CONTEXT_LOST_WEBGL, WEBGL_CULL_FACE, WEBGL_CULL_FACE_MODE, WEBGL_CURRENT_PROGRAM,
+    WEBGL_CURRENT_VERTEX_ATTRIB, WEBGL_CW, WEBGL_DELETE_STATUS, WEBGL_DEPTH_ATTACHMENT,
+    WEBGL_DEPTH_BITS, WEBGL_DEPTH_BUFFER_BIT, WEBGL_DEPTH_CLEAR_VALUE, WEBGL_DEPTH_COMPONENT16,
+    WEBGL_DEPTH_FUNC, WEBGL_DEPTH_RANGE, WEBGL_DEPTH_STENCIL, WEBGL_DEPTH_STENCIL_ATTACHMENT,
+    WEBGL_DEPTH_TEST, WEBGL_DEPTH_WRITEMASK, WEBGL_DITHER, WEBGL_DONT_CARE, WEBGL_DRAW_BUFFER0,
+    WEBGL_DYNAMIC_DRAW, WEBGL_ELEMENT_ARRAY_BUFFER, WEBGL_FASTEST, WEBGL_FLOAT,
+    WEBGL_FLOAT_MAT2, WEBGL_FLOAT_MAT3, WEBGL_FLOAT_MAT4, WEBGL_FLOAT_VEC2, WEBGL_FLOAT_VEC3,
+    WEBGL_FLOAT_VEC4, WEBGL_FRAGMENT_SHADER, WEBGL_FRAMEBUFFER,
+    WEBGL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, WEBGL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+    WEBGL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE,
+    WEBGL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, WEBGL_FRAMEBUFFER_BINDING,
+    WEBGL_FRAMEBUFFER_COMPLETE, WEBGL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+    WEBGL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT, WEBGL_FRONT, WEBGL_FRONT_AND_BACK,
+    WEBGL_FRONT_FACE, WEBGL_FUNC_ADD, WEBGL_FUNC_SUBTRACT, WEBGL_GENERATE_MIPMAP_HINT,
+    WEBGL_GREEN_BITS, WEBGL_HIGH_FLOAT, WEBGL_HIGH_INT, WEBGL_INFO_LOG_LENGTH, WEBGL_INT,
+    WEBGL_INT_VEC2, WEBGL_INT_VEC3, WEBGL_INT_VEC4, WEBGL_INVALID_ENUM,
+    WEBGL_INVALID_FRAMEBUFFER_OPERATION, WEBGL_INVALID_OPERATION, WEBGL_INVALID_VALUE,
+    WEBGL_KEEP, WEBGL_LEQUAL, WEBGL_LESS, WEBGL_LINEAR, WEBGL_LINEAR_MIPMAP_LINEAR,
+    WEBGL_LINEAR_MIPMAP_NEAREST, WEBGL_LINES, WEBGL_LINE_LOOP, WEBGL_LINE_STRIP,
+    WEBGL_LINE_WIDTH, WEBGL_LINK_STATUS, WEBGL_LOW_FLOAT, WEBGL_LOW_INT,
+    WEBGL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, WEBGL_MAX_CUBE_MAP_TEXTURE_SIZE,
+    WEBGL_MAX_DRAW_BUFFERS, WEBGL_MAX_FRAGMENT_UNIFORM_VECTORS, WEBGL_MAX_RENDERBUFFER_SIZE,
+    WEBGL_MAX_TEXTURE_IMAGE_UNITS, WEBGL_MAX_TEXTURE_SIZE, WEBGL_MAX_VARYING_VECTORS,
+    WEBGL_MAX_VERTEX_ATTRIBS, WEBGL_MAX_VERTEX_TEXTURE_IMAGE_UNITS,
+    WEBGL_MAX_VERTEX_UNIFORM_VECTORS, WEBGL_MAX_VIEWPORT_DIMS, WEBGL_MEDIUM_FLOAT,
+    WEBGL_MEDIUM_INT, WEBGL_MIRRORED_REPEAT, WEBGL_NEAREST, WEBGL_NEAREST_MIPMAP_LINEAR,
+    WEBGL_NEAREST_MIPMAP_NEAREST, WEBGL_NICEST, WEBGL_NONE, WEBGL_NO_ERROR, WEBGL_ONE,
+    WEBGL_ONE_MINUS_SRC_ALPHA, WEBGL_PACK_ALIGNMENT, WEBGL_POINTS, WEBGL_POLYGON_OFFSET_FACTOR,
+    WEBGL_POLYGON_OFFSET_FILL, WEBGL_POLYGON_OFFSET_UNITS, WEBGL_READ_BUFFER, WEBGL_RED_BITS,
+    WEBGL_RENDERBUFFER, WEBGL_RENDERBUFFER_BINDING, WEBGL_RENDERBUFFER_HEIGHT,
+    WEBGL_RENDERBUFFER_INTERNAL_FORMAT, WEBGL_RENDERBUFFER_WIDTH, WEBGL_RENDERER, WEBGL_REPEAT,
+    WEBGL_REPLACE, WEBGL_RGB, WEBGL_RGB565, WEBGL_RGBA, WEBGL_RGBA4, WEBGL_SAMPLER_2D,
+    WEBGL_SAMPLER_BINDING, WEBGL_SAMPLER_CUBE, WEBGL_SAMPLE_COVERAGE,
+    WEBGL_SAMPLE_COVERAGE_INVERT, WEBGL_SAMPLE_COVERAGE_VALUE, WEBGL_SCISSOR_BOX,
+    WEBGL_SCISSOR_TEST, WEBGL_SHADER_TYPE, WEBGL_SHADING_LANGUAGE_VERSION, WEBGL_SHORT,
+    WEBGL_SRC_ALPHA, WEBGL_STATIC_DRAW, WEBGL_STENCIL_ATTACHMENT, WEBGL_STENCIL_BACK_FAIL,
+    WEBGL_STENCIL_BACK_FUNC, WEBGL_STENCIL_BACK_PASS_DEPTH_FAIL,
+    WEBGL_STENCIL_BACK_PASS_DEPTH_PASS, WEBGL_STENCIL_BACK_REF, WEBGL_STENCIL_BACK_VALUE_MASK,
+    WEBGL_STENCIL_BACK_WRITEMASK, WEBGL_STENCIL_BITS, WEBGL_STENCIL_BUFFER_BIT,
+    WEBGL_STENCIL_CLEAR_VALUE, WEBGL_STENCIL_FAIL, WEBGL_STENCIL_FUNC, WEBGL_STENCIL_INDEX8,
+    WEBGL_STENCIL_PASS_DEPTH_FAIL, WEBGL_STENCIL_PASS_DEPTH_PASS, WEBGL_STENCIL_REF,
+    WEBGL_STENCIL_TEST, WEBGL_STENCIL_VALUE_MASK, WEBGL_STENCIL_WRITEMASK, WEBGL_STREAM_DRAW,
+    WEBGL_SUBPIXEL_BITS, WEBGL_TEXTURE, WEBGL_TEXTURE0, WEBGL_TEXTURE_2D,
+    WEBGL_TEXTURE_BINDING_2D, WEBGL_TEXTURE_BINDING_CUBE_MAP, WEBGL_TEXTURE_CUBE_MAP,
+    WEBGL_TEXTURE_CUBE_MAP_NEGATIVE_X, WEBGL_TEXTURE_CUBE_MAP_NEGATIVE_Y,
+    WEBGL_TEXTURE_CUBE_MAP_NEGATIVE_Z, WEBGL_TEXTURE_CUBE_MAP_POSITIVE_X,
+    WEBGL_TEXTURE_CUBE_MAP_POSITIVE_Y, WEBGL_TEXTURE_CUBE_MAP_POSITIVE_Z,
+    WEBGL_TEXTURE_MAG_FILTER, WEBGL_TEXTURE_MIN_FILTER, WEBGL_TEXTURE_WRAP_S,
+    WEBGL_TEXTURE_WRAP_T, WEBGL_TRIANGLES, WEBGL_TRIANGLE_FAN, WEBGL_TRIANGLE_STRIP,
+    WEBGL_UNPACK_ALIGNMENT, WEBGL_UNPACK_COLORSPACE_CONVERSION_WEBGL, WEBGL_UNPACK_FLIP_Y_WEBGL,
+    WEBGL_UNPACK_PREMULTIPLY_ALPHA_WEBGL, WEBGL_UNSIGNED_BYTE, WEBGL_UNSIGNED_INT,
+    WEBGL_UNSIGNED_SHORT, WEBGL_UNSIGNED_SHORT_4_4_4_4, WEBGL_UNSIGNED_SHORT_5_5_5_1,
+    WEBGL_UNSIGNED_SHORT_5_6_5, WEBGL_VALIDATE_STATUS, WEBGL_VENDOR, WEBGL_VERSION,
+    WEBGL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, WEBGL_VERTEX_ATTRIB_ARRAY_DIVISOR,
+    WEBGL_VERTEX_ATTRIB_ARRAY_ENABLED, WEBGL_VERTEX_ATTRIB_ARRAY_NORMALIZED,
+    WEBGL_VERTEX_ATTRIB_ARRAY_POINTER, WEBGL_VERTEX_ATTRIB_ARRAY_SIZE,
+    WEBGL_VERTEX_ATTRIB_ARRAY_STRIDE, WEBGL_VERTEX_ATTRIB_ARRAY_TYPE, WEBGL_VERTEX_SHADER,
+    WEBGL_VIEWPORT, WEBGL_ZERO
+}
+use std.gc_async_mut.gpu.browser_engine.webgpu_types.{
+    GPUDeviceDescriptor, GPURequestAdapterOptions, GPUShaderModule,
+    GPUPipelineHandle, GPU_TEXTURE_FORMAT_RGBA8_UNORM,
+    GPU_TEXTURE_FORMAT_DEPTH24_PLUS, GPU_TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8
+}
+use std.gc_async_mut.gpu.browser_engine.webgpu_commands.{
+    WebGPUCommandEncoder, GPUCommandBufferHandle
+}
+use std.gc_async_mut.gpu.browser_engine.webgpu_resources.{
+    GPUBufferHandle, GPUTextureHandle, GPUTextureViewHandle, GPUSamplerHandle,
+    GPUBindGroupLayoutEntry, GPUBindGroupEntry,
+    GPUBindGroupLayoutHandle, GPUBindGroupHandle,
+    WEBGPU_TEXTURE_USAGE_RENDER_ATTACHMENT, WEBGPU_TEXTURE_DIMENSION_2D
+}
+
+pub val CANVAS_WEBGPU_TEXTURE_FORMAT_RGBA8_UNORM: text = GPU_TEXTURE_FORMAT_RGBA8_UNORM
+pub val CANVAS_WEBGPU_TEXTURE_FORMAT_DEPTH24_PLUS: text = GPU_TEXTURE_FORMAT_DEPTH24_PLUS
+pub val CANVAS_WEBGPU_TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8: text = GPU_TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8
+pub val CANVAS_WEBGPU_TEXTURE_USAGE_RENDER_ATTACHMENT: i32 = WEBGPU_TEXTURE_USAGE_RENDER_ATTACHMENT
+pub val CANVAS_WEBGPU_TEXTURE_DIMENSION_2D: text = WEBGPU_TEXTURE_DIMENSION_2D
+
+# =========================================================================
+# CanvasContext2D — command-buffer rendering context
+# =========================================================================
+
+pub class CanvasImageData:
+    """Deterministic RGBA pixel buffer returned by getImageData."""
+    width: i32
+    height: i32
+    data: [u8]
+
+class CanvasCov:
+    x0: i32
+    y0: i32
+    bw: i32
+    bh: i32
+    cov: [f64]
+
+pub class CanvasGradient:
+    """Canvas gradient (createLinearGradient / createRadialGradient)."""
+    id: i32
+    radial: bool
+    gx0: f64
+    gy0: f64
+    gr0: f64
+    gx1: f64
+    gy1: f64
+    gr1: f64
+    offsets: [f64]
+    colors: [[u8]]
+
+    # Stops are kept sorted by offset (stable for equal offsets).
+    @allow(primitive_api)  # DOM addColorStop
+    me add_color_stop(offset: f64, color: text):
+        if offset < 0.0 or offset > 1.0:
+            return
+        val rgba = _canvas_parse_color(color)
+        var offs: [f64] = []
+        var cols: [[u8]] = []
+        var placed = false
+        var i = 0
+        while i < self.offsets.len():
+            if not placed and offset < self.offsets[i]:
+                offs.push(offset)
+                cols.push(rgba)
+                placed = true
+            offs.push(self.offsets[i])
+            cols.push(self.colors[i])
+            i = i + 1
+        if not placed:
+            offs.push(offset)
+            cols.push(rgba)
+        self.offsets = offs
+        self.colors = cols
+
+@allow(primitive_api)  # DOM state fields (globalAlpha, miterLimit) mirror the Canvas 2D API
+pub class CanvasContext2D:
+    """2D canvas rendering context with command buffer.
+
+    All draw operations append text commands to the _commands list.
+    The renderer drains this buffer to produce pixels.
+
+    Fields:
+        width        - canvas width in pixels
+        height       - canvas height in pixels
+        fill_color   - current fill style color string
+        stroke_color - current stroke style color string
+        line_width   - current line width
+        font         - current font descriptor string
+        text_align   - current text alignment
+        _pixel_xs    - sparse RGBA backing store x coordinates
+        _pixel_ys    - sparse RGBA backing store y coordinates
+        _pixel_data  - sparse RGBA backing store values
+        _commands    - accumulated draw command buffer
+        _save_stack  - saved state entries (flat: fill, stroke, line_width, font, text_align)
+    """
+    width: i32
+    height: i32
+    fill_color: text
+    stroke_color: text
+    line_width: f64
+    font: text
+    text_align: text
+    text_baseline: text
+    _pixel_xs: [i32]
+    _pixel_ys: [i32]
+    _pixel_data: [u8]
+    _commands: [text]
+    _save_stack: [text]
+    _path_xs: [f64]
+    _path_ys: [f64]
+    _path_closed: [bool]
+    _path_starts: [i32]
+    # [cx, cy, r, points] in device space when the whole path is one full-circle
+    # arc() under a translate + uniform scale; [] otherwise (see _raster_fill_circle_aaa).
+    _path_circle: [f64]
+    line_dash: [f64]
+    line_dash_offset: f64
+    _clip: [u8]
+    _clip_stack: [[u8]]
+    _grads: [CanvasGradient]
+    _active_grad: i32
+    global_alpha: f64
+    line_join: text
+    line_cap: text
+    miter_limit: f64
+    _m: [f64]
+    # Skia subpixel glyph positioning (quarter-px origins). Chrome on Linux uses it
+    # for canvas text at every device scale; page_canvas_replay turns it on.
+    text_quarter_phase: bool
+    # With text_quarter_phase: hint each glyph like Skia SkFontHinting::kSlight
+    # (FreeType light autohinter, y only). Chrome does this at device scale 1
+    # and draws unhinted glyphs at device scale > 1; page_canvas_replay sets it
+    # from k.
+    text_light_hint: bool
+
+    me fill_rect(x: f64, y: f64, w: f64, h: f64):
+        self._commands.push("fillRect {_canvas_num(x)} {_canvas_num(y)} {_canvas_num(w)} {_canvas_num(h)} {self.fill_color}")
+        self._raster_fill_rect_aa(x, y, w, h, self.fill_color)
+
+    me stroke_rect(x: f64, y: f64, w: f64, h: f64):
+        self._commands.push("strokeRect {_canvas_num(x)} {_canvas_num(y)} {_canvas_num(w)} {_canvas_num(h)} {self.stroke_color} {_canvas_num(self.line_width)}")
+        self._raster_stroke_rect_aa(x, y, w, h)
+
+    me clear_rect(x: f64, y: f64, w: f64, h: f64):
+        self._commands.push("clearRect {_canvas_num(x)} {_canvas_num(y)} {_canvas_num(w)} {_canvas_num(h)}")
+        self._raster_clear_rect(x, y, w, h)
+
+    me fill_text(txt: text, x: f64, y: f64):
+        self._commands.push("fillText {_canvas_num(x)} {_canvas_num(y)} {self.fill_color} {self.font} {txt}")
+        self._raster_fill_text(txt, x, y, self.fill_color, self.font)
+
+    me stroke_text(txt: text, x: f64, y: f64):
+        self._commands.push("strokeText {_canvas_num(x)} {_canvas_num(y)} {self.stroke_color} {self.font} {txt}")
+        self._raster_stroke_text(txt, x, y)
+
+    me begin_path():
+        self._commands.push("beginPath")
+        self._path_xs = []
+        self._path_ys = []
+        self._path_closed = []
+        self._path_starts = []
+        self._path_circle = []
+
+    me move_to(x: f64, y: f64):
+        self._commands.push("moveTo {_canvas_num(x)} {_canvas_num(y)}")
+        self._path_start_contour(self._tx(x, y), self._ty(x, y))
+
+    me line_to(x: f64, y: f64):
+        self._commands.push("lineTo {_canvas_num(x)} {_canvas_num(y)}")
+        self._path_add_point(x, y)
+
+    me arc(x: f64, y: f64, r: f64, start: f64, end: f64):
+        self._commands.push("arc {_canvas_num(x)} {_canvas_num(y)} {_canvas_num(r)} {_canvas_num(start)} {_canvas_num(end)}")
+        self._path_add_arc(x, y, r, start, end, false)
+
+    me arc_with_direction(x: f64, y: f64, r: f64, start: f64, end: f64, anticlockwise: bool):
+        self._commands.push("arc {_canvas_num(x)} {_canvas_num(y)} {_canvas_num(r)} {_canvas_num(start)} {_canvas_num(end)} {anticlockwise}")
+        self._path_add_arc(x, y, r, start, end, anticlockwise)
+
+    me ellipse(x: f64, y: f64, radius_x: f64, radius_y: f64, rotation: f64, start: f64, end: f64, anticlockwise: bool):
+        self._commands.push("ellipse {_canvas_num(x)} {_canvas_num(y)} {_canvas_num(radius_x)} {_canvas_num(radius_y)} {_canvas_num(rotation)} {_canvas_num(start)} {_canvas_num(end)} {anticlockwise}")
+
+    me bezier_curve_to(cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64):
+        self._commands.push("bezierCurveTo {_canvas_num(cp1x)} {_canvas_num(cp1y)} {_canvas_num(cp2x)} {_canvas_num(cp2y)} {_canvas_num(x)} {_canvas_num(y)}")
+        self._path_add_bezier(self._tx(cp1x, cp1y), self._ty(cp1x, cp1y), self._tx(cp2x, cp2y), self._ty(cp2x, cp2y), self._tx(x, y), self._ty(x, y))
+
+    me quadratic_curve_to(cpx: f64, cpy: f64, x: f64, y: f64):
+        self._commands.push("quadraticCurveTo {_canvas_num(cpx)} {_canvas_num(cpy)} {_canvas_num(x)} {_canvas_num(y)}")
+        val dcx = self._tx(cpx, cpy)
+        val dcy = self._ty(cpx, cpy)
+        val dx = self._tx(x, y)
+        val dy = self._ty(x, y)
+        if self._path_xs.len() == 0:
+            self._path_push_dev(dcx, dcy)
+        val n = self._path_xs.len()
+        val x0 = self._path_xs[n - 1]
+        val y0 = self._path_ys[n - 1]
+        # Exact degree elevation: quadratic == cubic with these controls.
+        self._path_add_bezier(x0 + (dcx - x0) * 2.0 / 3.0, y0 + (dcy - y0) * 2.0 / 3.0, dx + (dcx - dx) * 2.0 / 3.0, dy + (dcy - dy) * 2.0 / 3.0, dx, dy)
+
+    me close_path():
+        self._commands.push("closePath")
+        if self._path_closed.len() > 0:
+            self._path_closed[self._path_closed.len() - 1] = true
+
+    me fill():
+        self._commands.push("fill {self.fill_color}")
+        self._raster_fill_path(self.fill_color)
+
+    @allow(primitive_api)  # DOM fill(fillRule)
+    me fill_with_rule(rule: text):
+        self._commands.push("fill {self.fill_color} {rule}")
+        self._raster_fill_path_rule(self.fill_color, rule == "evenodd")
+
+    me clip():
+        self._commands.push("clip")
+        self._clip_apply(false)
+
+    @allow(primitive_api)  # DOM clip(fillRule)
+    me clip_with_rule(rule: text):
+        self._commands.push("clip {rule}")
+        self._clip_apply(rule == "evenodd")
+
+    @allow(primitive_api)  # DOM createLinearGradient
+    me create_linear_gradient(x0: f64, y0: f64, x1: f64, y1: f64) -> CanvasGradient:
+        val g = CanvasGradient(id: self._grads.len() as i32, radial: false, gx0: x0, gy0: y0, gr0: 0.0, gx1: x1, gy1: y1, gr1: 0.0, offsets: [], colors: [])
+        self._grads.push(g)
+        g
+
+    @allow(primitive_api)  # DOM createRadialGradient
+    me create_radial_gradient(x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64) -> CanvasGradient:
+        val g = CanvasGradient(id: self._grads.len() as i32, radial: true, gx0: x0, gy0: y0, gr0: r0, gx1: x1, gy1: y1, gr1: r1, offsets: [], colors: [])
+        self._grads.push(g)
+        g
+
+    me set_fill_gradient(g: CanvasGradient):
+        self.fill_color = "grad:{g.id}"
+
+    me set_stroke_gradient(g: CanvasGradient):
+        self.stroke_color = "grad:{g.id}"
+
+    me stroke():
+        self._commands.push("stroke {self.stroke_color} {_canvas_num(self.line_width)}")
+        self._raster_stroke_contours(self._path_xs, self._path_ys, self._path_starts, self._path_closed)
+
+    me set_fill_style(color: text):
+        self.fill_color = color
+
+    me set_stroke_style(color: text):
+        self.stroke_color = color
+
+    me set_line_width(width: f64):
+        self.line_width = width
+
+    @allow(primitive_api)  # Canvas 2D state setter mirrors the DOM API
+    me set_global_alpha(a: f64):
+        if a >= 0.0 and a <= 1.0:
+            self.global_alpha = a
+
+    @allow(primitive_api)  # Canvas 2D state setter mirrors the DOM API
+    me set_line_join(j: text):
+        if j == "miter" or j == "round" or j == "bevel":
+            self.line_join = j
+
+    @allow(primitive_api)  # Canvas 2D state setter mirrors the DOM API
+    me set_line_cap(c: text):
+        if c == "butt" or c == "round" or c == "square":
+            self.line_cap = c
+
+    @allow(primitive_api)  # Canvas 2D state setter mirrors the DOM API
+    me set_miter_limit(m: f64):
+        if m > 0.0:
+            self.miter_limit = m
+
+    @allow(primitive_api)  # Canvas 2D state setter mirrors the DOM API
+    # DOM setLineDash: ignored when any value is negative or not finite; an odd-length
+    # array is repeated so the stored pattern always has even length.
+    me set_line_dash(segs: [f64]):
+        var out: [f64] = []
+        for v in segs:
+            if v < 0.0 or v != v or v > 1.0e300:
+                return
+            out.push(v)
+        if out.len() % 2 == 1:
+            val n = out.len()
+            var i = 0
+            while i < n:
+                out.push(out[i])
+                i = i + 1
+        self.line_dash = out
+
+    me get_line_dash() -> [f64]:
+        self.line_dash
+
+    me set_line_dash_offset(o: f64):
+        if o == o and o < 1.0e300 and o > -1.0e300:
+            self.line_dash_offset = o
+
+    me set_transform(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64):
+        self._commands.push("setTransform {_canvas_num(a)} {_canvas_num(b)} {_canvas_num(c)} {_canvas_num(d)} {_canvas_num(e)} {_canvas_num(f)}")
+        self._m = [a, b, c, d, e, f]
+
+    me _tx(x: f64, y: f64) -> f64:
+        self._m[0] * x + self._m[2] * y + self._m[4]
+
+    me _ty(x: f64, y: f64) -> f64:
+        self._m[1] * x + self._m[3] * y + self._m[5]
+
+    me set_text_quarter_phase(on: bool):
+        self.text_quarter_phase = on
+
+    me set_text_light_hint(on: bool):
+        self.text_light_hint = on
+
+    me set_text_align(a: text):
+        if a == "start" or a == "end" or a == "left" or a == "right" or a == "center":
+            self.text_align = a
+
+    me set_text_baseline(b: text):
+        if b == "alphabetic" or b == "top" or b == "hanging" or b == "middle" or b == "ideographic" or b == "bottom":
+            self.text_baseline = b
+
+    # DOM measureText().width for the current font (hmtx advances, as the rasterizer places glyphs).
+    me measure_width(txt: text) -> f64:
+        val st = _canvas_font_style(self.font)
+        engine2d_sfnt_text_advance_px(txt, st[0], _canvas_font_path(st[1] > 0.5, st[2] as i32))
+
+    me set_font(font_desc: text):
+        self.font = font_desc
+
+    me save():
+        self._save_stack.push(self.text_baseline)
+        self._save_stack.push("{self.line_dash_offset}")
+        var ds = ""
+        for v in self.line_dash:
+            ds = ds + "{v} "
+        self._save_stack.push(ds)
+        self._clip_stack.push(self._clip)
+        self._save_stack.push("{self._m[0]} {self._m[1]} {self._m[2]} {self._m[3]} {self._m[4]} {self._m[5]}")
+        self._save_stack.push("{self.miter_limit}")
+        self._save_stack.push(self.line_cap)
+        self._save_stack.push(self.line_join)
+        self._save_stack.push("{self.global_alpha}")
+        self._save_stack.push(self.fill_color)
+        self._save_stack.push(self.stroke_color)
+        self._save_stack.push("{self.line_width}")
+        self._save_stack.push(self.font)
+        self._save_stack.push(self.text_align)
+
+    me restore():
+        val n = self._save_stack.len()
+        if n < 13:
+            return
+        self.text_align = self._save_stack[n - 1]
+        self.font = self._save_stack[n - 2]
+        self.line_width = self._save_stack[n - 3].to_f64()
+        self.stroke_color = self._save_stack[n - 4]
+        self.fill_color = self._save_stack[n - 5]
+        self.global_alpha = self._save_stack[n - 6].to_f64()
+        self.line_join = self._save_stack[n - 7]
+        self.line_cap = self._save_stack[n - 8]
+        self.miter_limit = self._save_stack[n - 9].to_f64()
+        val mp = self._save_stack[n - 10].split(" ")
+        val dsp = self._save_stack[n - 11].trim().split(" ")
+        var dash: [f64] = []
+        for tok in dsp:
+            if tok != "":
+                dash.push(tok.to_f64())
+        self.line_dash = dash
+        self.line_dash_offset = self._save_stack[n - 12].to_f64()
+        self.text_baseline = self._save_stack[n - 13]
+        self._m = [mp[0].to_f64(), mp[1].to_f64(), mp[2].to_f64(), mp[3].to_f64(), mp[4].to_f64(), mp[5].to_f64()]
+        if self._clip_stack.len() > 0:
+            self._clip = self._clip_stack[self._clip_stack.len() - 1]
+            self._clip_stack.pop()
+        var new_stack: [text] = []
+        var i = 0
+        while i < n - 13:
+            new_stack.push(self._save_stack[i])
+            i = i + 1
+        self._save_stack = new_stack
+
+    me translate(x: f64, y: f64):
+        self._commands.push("translate {_canvas_num(x)} {_canvas_num(y)}")
+        self._m[4] = self._m[0] * x + self._m[2] * y + self._m[4]
+        self._m[5] = self._m[1] * x + self._m[3] * y + self._m[5]
+
+    me rotate(angle: f64):
+        self._commands.push("rotate {_canvas_num(angle)}")
+        val cs = _canvas_cos(angle)
+        val sn = _canvas_sin(angle)
+        val a0 = self._m[0]
+        val b0 = self._m[1]
+        self._m[0] = a0 * cs + self._m[2] * sn
+        self._m[1] = b0 * cs + self._m[3] * sn
+        self._m[2] = self._m[2] * cs - a0 * sn
+        self._m[3] = self._m[3] * cs - b0 * sn
+
+    me scale(x: f64, y: f64):
+        self._commands.push("scale {_canvas_num(x)} {_canvas_num(y)}")
+        self._m[0] = self._m[0] * x
+        self._m[1] = self._m[1] * x
+        self._m[2] = self._m[2] * y
+        self._m[3] = self._m[3] * y
+
+    me draw_image(src: text, x: f64, y: f64, w: f64, h: f64):
+        self._commands.push("drawImage {src} {_canvas_num(x)} {_canvas_num(y)} {_canvas_num(w)} {_canvas_num(h)}")
+
+    me draw_image_region(src: text, sx: f64, sy: f64, sw: f64, sh: f64, dx: f64, dy: f64, dw: f64, dh: f64):
+        self._commands.push("drawImageRegion {src} {_canvas_num(sx)} {_canvas_num(sy)} {_canvas_num(sw)} {_canvas_num(sh)} {_canvas_num(dx)} {_canvas_num(dy)} {_canvas_num(dw)} {_canvas_num(dh)}")
+
+    me get_image_data(sx: i32, sy: i32, sw: i32, sh: i32) -> CanvasImageData:
+        var out: [u8] = []
+        var y = 0
+        while y < sh:
+            var x = 0
+            while x < sw:
+                val src_x = sx + x
+                val src_y = sy + y
+                if src_x >= 0 and src_x < self.width and src_y >= 0 and src_y < self.height:
+                    val stored_idx = self.find_pixel(src_x, src_y)
+                    if stored_idx >= 0:
+                        val data_idx = stored_idx * 4
+                        out.push(self._pixel_data[data_idx])
+                        out.push(self._pixel_data[data_idx + 1])
+                        out.push(self._pixel_data[data_idx + 2])
+                        out.push(self._pixel_data[data_idx + 3])
+                    else:
+                        out.push(0)
+                        out.push(0)
+                        out.push(0)
+                        out.push(0)
+                else:
+                    out.push(0)
+                    out.push(0)
+                    out.push(0)
+                    out.push(0)
+                x = x + 1
+            y = y + 1
+        self._commands.push("getImageData {_canvas_num(sx)} {_canvas_num(sy)} {_canvas_num(sw)} {_canvas_num(sh)}")
+        CanvasImageData(width: sw, height: sh, data: out)
+
+    # Dense ARGB (0xAARRGGBB, unpremultiplied) bitmap in one pass over the
+    # sparse store; get_image_data's per-pixel find_pixel is O(stored) per px.
+    # Used by the page <canvas> image channel (page_canvas_bridge.spl).
+    fn to_argb_pixels() -> [u32]:
+        var out: [u32] = [0u32; self.width * self.height]
+        var i = 0
+        while i < self._pixel_xs.len():
+            val x = self._pixel_xs[i]
+            val y = self._pixel_ys[i]
+            if x >= 0 and x < self.width and y >= 0 and y < self.height:
+                val d = i * 4
+                out[y * self.width + x] = ((self._pixel_data[d + 3] as u32) << 24) | ((self._pixel_data[d] as u32) << 16) | ((self._pixel_data[d + 1] as u32) << 8) | (self._pixel_data[d + 2] as u32)
+            i = i + 1
+        out
+
+    me put_image_data(image: CanvasImageData, dx: i32, dy: i32):
+        var y = 0
+        while y < image.height:
+            var x = 0
+            while x < image.width:
+                val dest_x = dx + x
+                val dest_y = dy + y
+                if dest_x >= 0 and dest_x < self.width and dest_y >= 0 and dest_y < self.height:
+                    val src_idx = ((y * image.width) + x) * 4
+                    if src_idx + 3 < image.data.len():
+                        self.set_pixel(dest_x, dest_y, image.data[src_idx], image.data[src_idx + 1], image.data[src_idx + 2], image.data[src_idx + 3])
+                x = x + 1
+            y = y + 1
+        self._commands.push("putImageData {dx} {dy} {image.width} {image.height}")
+
+    me find_pixel(x: i32, y: i32) -> i32:
+        var i = 0
+        while i < self._pixel_xs.len():
+            if self._pixel_xs[i] == x and self._pixel_ys[i] == y:
+                return i
+            i = i + 1
+        -1
+
+    me set_pixel(x: i32, y: i32, r: u8, g: u8, b: u8, a: u8):
+        val pixel_idx = self.find_pixel(x, y)
+        if pixel_idx >= 0:
+            val data_idx = pixel_idx * 4
+            self._pixel_data[data_idx] = r
+            self._pixel_data[data_idx + 1] = g
+            self._pixel_data[data_idx + 2] = b
+            self._pixel_data[data_idx + 3] = a
+            return
+        self._pixel_xs.push(x)
+        self._pixel_ys.push(y)
+        self._pixel_data.push(r)
+        self._pixel_data.push(g)
+        self._pixel_data.push(b)
+        self._pixel_data.push(a)
+
+    me _raster_blend_at_index(pixel_idx: i32, r: u8, g: u8, b: u8, a: u8):
+        val data_idx = pixel_idx * 4
+        val sa = a as i32
+        if sa >= 255:
+            self._pixel_data[data_idx] = r
+            self._pixel_data[data_idx + 1] = g
+            self._pixel_data[data_idx + 2] = b
+            self._pixel_data[data_idx + 3] = 255u8
+            return
+        if sa <= 0:
+            return
+        val inv = 255 - sa
+        val dr = self._pixel_data[data_idx] as i32
+        val dg = self._pixel_data[data_idx + 1] as i32
+        val db = self._pixel_data[data_idx + 2] as i32
+        val da = self._pixel_data[data_idx + 3] as i32
+        self._pixel_data[data_idx] = (((r as i32) * sa + dr * inv + 127) / 255) as u8
+        self._pixel_data[data_idx + 1] = (((g as i32) * sa + dg * inv + 127) / 255) as u8
+        self._pixel_data[data_idx + 2] = (((b as i32) * sa + db * inv + 127) / 255) as u8
+        val out_a = sa + ((da * inv + 127) / 255)
+        self._pixel_data[data_idx + 3] = _canvas_clamp_i32(out_a, 0, 255) as u8
+
+    me _raster_push_pixel(x: i32, y: i32, r: u8, g: u8, b: u8, a: u8):
+        val sa = a as i32
+        self._pixel_xs.push(x)
+        self._pixel_ys.push(y)
+        if sa >= 255:
+            self._pixel_data.push(r)
+            self._pixel_data.push(g)
+            self._pixel_data.push(b)
+            self._pixel_data.push(255u8)
+            return
+        self._pixel_data.push((((r as i32) * sa + 127) / 255) as u8)
+        self._pixel_data.push((((g as i32) * sa + 127) / 255) as u8)
+        self._pixel_data.push((((b as i32) * sa + 127) / 255) as u8)
+        self._pixel_data.push(a)
+
+    me _raster_fill_clipped_i32(x0: i32, y0: i32, x1: i32, y1: i32, r: u8, g: u8, b: u8, a: u8):
+        if x1 <= x0 or y1 <= y0 or (a as i32) <= 0:
+            return
+        val existing_len = self._pixel_xs.len() as i32
+        if existing_len == 0:
+            var py = y0
+            while py < y1:
+                var px = x0
+                while px < x1:
+                    self._raster_push_pixel(px, py, r, g, b, a)
+                    px = px + 1
+                py = py + 1
+            return
+        val cw = x1 - x0
+        val ch = y1 - y0
+        val area64 = (cw as i64) * (ch as i64)
+        if area64 <= 262144:
+            var seen: [bool] = [false; cw * ch]
+            var k = 0
+            while k < existing_len:
+                val sx = self._pixel_xs[k]
+                val sy = self._pixel_ys[k]
+                if sx >= x0 and sx < x1 and sy >= y0 and sy < y1:
+                    self._raster_blend_at_index(k, r, g, b, a)
+                    seen[(sy - y0) * cw + (sx - x0)] = true
+                k = k + 1
+            var py = y0
+            while py < y1:
+                var px = x0
+                val row_off = (py - y0) * cw
+                while px < x1:
+                    if not seen[row_off + (px - x0)]:
+                        self._raster_push_pixel(px, py, r, g, b, a)
+                    px = px + 1
+                py = py + 1
+            return
+        var py = y0
+        while py < y1:
+            var px = x0
+            while px < x1:
+                val idx = self.find_pixel(px, py)
+                if idx >= 0:
+                    self._raster_blend_at_index(idx, r, g, b, a)
+                else:
+                    self._raster_push_pixel(px, py, r, g, b, a)
+                px = px + 1
+            py = py + 1
+
+    me _path_add_point(x: f64, y: f64):
+        self._path_push_dev(self._tx(x, y), self._ty(x, y))
+
+    me _path_start_contour(x: f64, y: f64):
+        self._path_starts.push(self._path_xs.len() as i32)
+        self._path_closed.push(false)
+        self._path_xs.push(x)
+        self._path_ys.push(y)
+
+    me _path_push_dev(x: f64, y: f64):
+        if self._path_xs.len() == 0:
+            self._path_start_contour(x, y)
+            return
+        val k = self._path_closed.len() - 1
+        if self._path_closed[k]:
+            # After closePath the next segment starts at the closed contour's first point.
+            val st = self._path_starts[k]
+            self._path_start_contour(self._path_xs[st], self._path_ys[st])
+        self._path_xs.push(x)
+        self._path_ys.push(y)
+
+    me _path_add_arc(cx: f64, cy: f64, r: f64, start: f64, end: f64, anticlockwise: bool):
+        if r <= 0.0:
+            return
+        val two_pi = 6.283185307179586
+        # Chromium Path::AddArc end-angle adjustment.
+        var sweep = end - start
+        if not anticlockwise:
+            if sweep >= two_pi:
+                sweep = two_pi
+            elif start > end:
+                val d = start - end
+                sweep = two_pi - (d - two_pi * (d / two_pi).floor())
+        else:
+            if start - end >= two_pi:
+                sweep = 0.0 - two_pi
+            elif start < end:
+                val d = end - start
+                sweep = 0.0 - (two_pi - (d - two_pi * (d / two_pi).floor()))
+        # Chord error <= ~0.02 px: step = 2 * acos(1 - 0.02 / r).
+        val ratio = if r > 0.04: 1.0 - 0.02 / r else: 0.0
+        val step = 2.0 * (_canvas_acos(ratio))
+        val abs_sweep = if sweep < 0.0: 0.0 - sweep else: sweep
+        var n = (_canvas_ceil(abs_sweep / step)) as i32
+        if n < 4:
+            n = 4
+        if n > 720:
+            n = 720
+        val fresh = self._path_xs.len() == 0
+        var k = 0
+        while k <= n:
+            val a = start + sweep * (k as f64) / (n as f64)
+            self._path_add_point(cx + r * _canvas_cos(a), cy + r * _canvas_sin(a))
+            k = k + 1
+        # A full circle that is the whole path, under translate + uniform positive
+        # scale, is filled by Skia's AAA walk (_raster_fill_circle_aaa). The point
+        # count pins it: any later segment or contour changes it.
+        val m = self._m
+        if fresh and abs_sweep >= two_pi and m[1] == 0.0 and m[2] == 0.0 and m[0] > 0.0 and m[0] == m[3]:
+            self._path_circle = [self._tx(cx, cy), self._ty(cx, cy), r * m[0], self._path_xs.len() as f64]
+        else:
+            self._path_circle = []
+
+    me _path_add_bezier(c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64):
+        if self._path_xs.len() == 0:
+            self._path_push_dev(c1x, c1y)
+        val m = self._path_xs.len()
+        val x0 = self._path_xs[m - 1]
+        val y0 = self._path_ys[m - 1]
+        # Control-polygon length bounds the arc length; ~3 px per segment.
+        val len = (c1x - x0).abs() + (c1y - y0).abs() + (c2x - c1x).abs() + (c2y - c1y).abs() + (x - c2x).abs() + (y - c2y).abs()
+        var n = ((len / 3.0).ceil()) as i32
+        if n < 8:
+            n = 8
+        if n > 256:
+            n = 256
+        var k = 1
+        while k <= n:
+            val t = (k as f64) / (n as f64)
+            val u = 1.0 - t
+            val b0 = u * u * u
+            val b1 = 3.0 * u * u * t
+            val b2 = 3.0 * u * t * t
+            val b3 = t * t * t
+            self._path_push_dev(b0 * x0 + b1 * c1x + b2 * c2x + b3 * x, b0 * y0 + b1 * c1y + b2 * c2y + b3 * y)
+            k = k + 1
+
+    # Index of each stored pixel inside [x0,x1) x [y0,y1), -1 where absent.
+    me _raster_index_bbox(x0: i32, y0: i32, x1: i32, y1: i32) -> [i32]:
+        val bw = x1 - x0
+        var map: [i32] = [-1; bw * (y1 - y0)]
+        val n = self._pixel_xs.len() as i32
+        var k = 0
+        while k < n:
+            val sx = self._pixel_xs[k]
+            val sy = self._pixel_ys[k]
+            if sx >= x0 and sx < x1 and sy >= y0 and sy < y1:
+                map[(sy - y0) * bw + (sx - x0)] = k
+            k = k + 1
+        map
+
+    me _raster_blend_px(map: [i32], x0: i32, y0: i32, bw: i32, x: i32, y: i32, rgba: [u8], cov: f64):
+        var k = cov
+        if self._clip.len() > 0:
+            k = k * ((self._clip[y * self.width + x] as i32) as f64) / 255.0
+        var r = rgba[0]
+        var g = rgba[1]
+        var b = rgba[2]
+        var base_a = (rgba[3] as i32) as f64
+        if self._active_grad >= 0:
+            val gc = self._grad_rgba(self._active_grad, x, y)
+            r = gc[0]
+            g = gc[1]
+            b = gc[2]
+            base_a = base_a * ((gc[3] as i32) as f64) / 255.0
+        val a = (base_a * k + 0.5) as i32
+        if a <= 0:
+            return
+        val idx = map[(y - y0) * bw + (x - x0)]
+        if idx >= 0:
+            self._raster_blend_at_index(idx, r, g, b, _canvas_clamp_i32(a, 0, 255) as u8)
+        else:
+            self._raster_push_pixel(x, y, r, g, b, _canvas_clamp_i32(a, 0, 255) as u8)
+
+    # Gradient colour at device pixel (x, y): the pixel centre is mapped back through
+    # the current transform into gradient space, t is clamped, stops are interpolated.
+    me _grad_rgba(id: i32, x: i32, y: i32) -> [u8]:
+        val g = self._grads[id]
+        if g.offsets.len() == 0:
+            return [0u8, 0u8, 0u8, 0u8]
+        val det = self._m[0] * self._m[3] - self._m[1] * self._m[2]
+        if det == 0.0:
+            return [0u8, 0u8, 0u8, 0u8]
+        val bx = (x as f64) + 0.5 - self._m[4]
+        val by = (y as f64) + 0.5 - self._m[5]
+        val ux = (self._m[3] * bx - self._m[2] * by) / det
+        val uy = (self._m[0] * by - self._m[1] * bx) / det
+        var t = 0.0
+        if not g.radial:
+            val dx = g.gx1 - g.gx0
+            val dy = g.gy1 - g.gy0
+            val den = dx * dx + dy * dy
+            if den == 0.0:
+                return [0u8, 0u8, 0u8, 0u8]
+            t = ((ux - g.gx0) * dx + (uy - g.gy0) * dy) / den
+        else:
+            val cdx = g.gx1 - g.gx0
+            val cdy = g.gy1 - g.gy0
+            val dr = g.gr1 - g.gr0
+            val ppx = ux - g.gx0
+            val ppy = uy - g.gy0
+            val qa = cdx * cdx + cdy * cdy - dr * dr
+            val qb = ppx * cdx + ppy * cdy + g.gr0 * dr
+            val qc = ppx * ppx + ppy * ppy - g.gr0 * g.gr0
+            var found = false
+            if qa.abs() < 1.0e-12:
+                if qb.abs() >= 1.0e-12:
+                    val s1 = qc / (2.0 * qb)
+                    if g.gr0 + s1 * dr >= 0.0:
+                        t = s1
+                        found = true
+            else:
+                val disc = qb * qb - qa * qc
+                if disc >= 0.0:
+                    val sq = disc.sqrt()
+                    val r1 = (qb + sq) / qa
+                    val r2 = (qb - sq) / qa
+                    val hi = if r1 > r2: r1 else: r2
+                    val lo = if r1 > r2: r2 else: r1
+                    if g.gr0 + hi * dr >= 0.0:
+                        t = hi
+                        found = true
+                    elif g.gr0 + lo * dr >= 0.0:
+                        t = lo
+                        found = true
+            if not found:
+                return [0u8, 0u8, 0u8, 0u8]
+        val n = g.offsets.len()
+        if t <= g.offsets[0]:
+            return g.colors[0]
+        if t >= g.offsets[n - 1]:
+            return g.colors[n - 1]
+        var i = 0
+        while i < n - 1 and t >= g.offsets[i + 1]:
+            i = i + 1
+        val span = g.offsets[i + 1] - g.offsets[i]
+        val u = if span > 0.0: (t - g.offsets[i]) / span else: 0.0
+        val c0 = g.colors[i]
+        val c1 = g.colors[i + 1]
+        var out: [u8] = []
+        var ch = 0
+        while ch < 4:
+            val v = ((c0[ch] as i32) as f64) * (1.0 - u) + ((c1[ch] as i32) as f64) * u
+            out.push(_canvas_clamp_i32((v + 0.5) as i32, 0, 255) as u8)
+            ch = ch + 1
+        out
+
+    # Implicitly closed single contour, exact area coverage from engine2d.
+    # Colour with globalAlpha folded into its alpha.
+    me _paint_rgba(color_css: text) -> [u8]:
+        self._active_grad = -1
+        if color_css.len() > 5 and color_css.split(":")[0] == "grad":
+            self._active_grad = color_css.split(":")[1].to_i64() as i32
+            return [0u8, 0u8, 0u8, ((255.0 * self.global_alpha) + 0.5) as i32 as u8]
+        val c = _canvas_parse_color(color_css)
+        if self.global_alpha >= 1.0:
+            return c
+        [c[0], c[1], c[2], ((((c[3] as i32) as f64) * self.global_alpha) + 0.5) as i32 as u8]
+
+    # Add one convex piece's pixel coverage into the stroke accumulator.
+    me _stroke_accumulate(cov: [f64], x0: i32, y0: i32, bw: i32, bh: i32, poly: Engine2dPathPoly):
+        val n = poly.xs.len()
+        if n < 3:
+            return
+        var min_x = poly.xs[0]
+        var max_x = min_x
+        var min_y = poly.ys[0]
+        var max_y = min_y
+        var k = 1
+        while k < n:
+            if poly.xs[k] < min_x:
+                min_x = poly.xs[k]
+            if poly.xs[k] > max_x:
+                max_x = poly.xs[k]
+            if poly.ys[k] < min_y:
+                min_y = poly.ys[k]
+            if poly.ys[k] > max_y:
+                max_y = poly.ys[k]
+            k = k + 1
+        val px0 = _canvas_clamp_i32(min_x.floor() as i32, x0, x0 + bw)
+        val px1 = _canvas_clamp_i32(max_x.ceil() as i32, x0, x0 + bw)
+        val py0 = _canvas_clamp_i32(min_y.floor() as i32, y0, y0 + bh)
+        val py1 = _canvas_clamp_i32(max_y.ceil() as i32, y0, y0 + bh)
+        var py = py0
+        while py < py1:
+            val band = engine2d_path_row_band(poly, py as i64)
+            var px = px0
+            while px < px1 and band.xs.len() >= 3:
+                val c = engine2d_path_band_pixel_coverage(band, px as i64)
+                if c > 0.0:
+                    val idx = (py - y0) * bw + (px - x0)
+                    cov[idx] = cov[idx] + c
+                px = px + 1
+            py = py + 1
+
+    # Stroke outline as convex pieces (segment quads, join wedges, cap pieces)
+    # that only abut, plus a small overlap at inner joins. Their coverages are
+    # summed and clamped to 1: exact for abutting pieces, a slight over-count
+    # only at partially covered inner-corner pixels. Smaller than non-zero
+    # winding and needs no new rasterizer.
+    me _stroke_collect(pieces: [Engine2dPathPoly], xs: [f64], ys: [f64], closed: bool, hw: f64):
+        # dedupe consecutive points
+        var px: [f64] = []
+        var py: [f64] = []
+        var i = 0
+        while i < xs.len():
+            val m = px.len()
+            if m == 0 or (xs[i] - px[m - 1]).abs() > 1.0e-9 or (ys[i] - py[m - 1]).abs() > 1.0e-9:
+                px.push(xs[i])
+                py.push(ys[i])
+            i = i + 1
+        var n = px.len()
+        if closed and n > 1 and (px[0] - px[n - 1]).abs() <= 1.0e-9 and (py[0] - py[n - 1]).abs() <= 1.0e-9:
+            px.pop()
+            py.pop()
+            n = n - 1
+        if n < 2:
+            return
+        val segs = if closed: n else: n - 1
+        var si = 0
+        while si < segs:
+            val j = (si + 1) % n
+            val dx = px[j] - px[si]
+            val dy = py[j] - py[si]
+            val len = (dx * dx + dy * dy).sqrt()
+            val ux = dx / len
+            val uy = dy / len
+            val nx = 0.0 - uy
+            val ny = ux
+            pieces.push(Engine2dPathPoly(
+                xs: [px[si] + nx * hw, px[j] + nx * hw, px[j] - nx * hw, px[si] - nx * hw],
+                ys: [py[si] + ny * hw, py[j] + ny * hw, py[j] - ny * hw, py[si] - ny * hw]))
+            if not closed and si == 0:
+                self._stroke_cap(pieces, px[si], py[si], 0.0 - ux, 0.0 - uy, hw)
+            if not closed and si == segs - 1:
+                self._stroke_cap(pieces, px[j], py[j], ux, uy, hw)
+            # join at the end of this segment
+            val has_join = closed or si < segs - 1
+            if has_join:
+                val k2 = (j + 1) % n
+                val ex = px[k2] - px[j]
+                val ey = py[k2] - py[j]
+                val elen = (ex * ex + ey * ey).sqrt()
+                self._stroke_join(pieces, px[j], py[j], ux, uy, ex / elen, ey / elen, hw)
+            si = si + 1
+
+    # A zero-length dash: round cap = disc, square cap = square aligned with the line.
+    me _stroke_dot(pieces: [Engine2dPathPoly], x: f64, y: f64, ux: f64, uy: f64, hw: f64):
+        if self.line_cap == "round":
+            pieces.push(_canvas_sector(x, y, hw, 1.0, 0.0, 1.0, 6.283185307179586))
+        elif self.line_cap == "square":
+            val nx = 0.0 - uy
+            val ny = ux
+            pieces.push(Engine2dPathPoly(
+                xs: [x + (ux + nx) * hw, x + (ux - nx) * hw, x + (0.0 - ux - nx) * hw, x + (nx - ux) * hw],
+                ys: [y + (uy + ny) * hw, y + (uy - ny) * hw, y + (0.0 - uy - ny) * hw, y + (ny - uy) * hw]))
+
+    me _dash_total(scale: f64) -> f64:
+        var t = 0.0
+        for v in self.line_dash:
+            t = t + v * scale
+        t
+
+    # Split one contour into dash runs (device space) and collect each run as an
+    # open polyline, so caps apply to every dash and joins survive inside a run.
+    # A closed contour is walked as its perimeter, starting at its first vertex.
+    me _stroke_dashed(pieces: [Engine2dPathPoly], xs: [f64], ys: [f64], closed: bool, hw: f64, scale: f64):
+        var px: [f64] = xs
+        var py: [f64] = ys
+        if closed and xs.len() > 0:
+            px.push(xs[0])
+            py.push(ys[0])
+        val np = px.len()
+        if np < 2:
+            return
+        var pat: [f64] = []
+        for v in self.line_dash:
+            pat.push(v * scale)
+        val pn = pat.len()
+        val total = self._dash_total(scale)
+        var phase = self.line_dash_offset * scale
+        phase = phase - total * (phase / total).floor()
+        var idx = 0
+        var rem = pat[0]
+        while phase > 0.0:
+            if phase >= rem:
+                phase = phase - rem
+                idx = (idx + 1) % pn
+                rem = pat[idx]
+            else:
+                rem = rem - phase
+                phase = 0.0
+        var run_x: [f64] = []
+        var run_y: [f64] = []
+        if idx % 2 == 0:
+            run_x.push(px[0])
+            run_y.push(py[0])
+        var si = 0
+        while si < np - 1:
+            val dx = px[si + 1] - px[si]
+            val dy = py[si + 1] - py[si]
+            val seg = (dx * dx + dy * dy).sqrt()
+            if seg > 0.0:
+                val ux = dx / seg
+                val uy = dy / seg
+                var pos = 0.0
+                while seg - pos > rem:
+                    pos = pos + rem
+                    val qx = px[si] + ux * pos
+                    val qy = py[si] + uy * pos
+                    if idx % 2 == 0:
+                        run_x.push(qx)
+                        run_y.push(qy)
+                        if rem <= 0.0 and run_x.len() == 2 and run_x[0] == qx and run_y[0] == qy:
+                            self._stroke_dot(pieces, qx, qy, ux, uy, hw)
+                        else:
+                            self._stroke_collect(pieces, run_x, run_y, false, hw)
+                        run_x = []
+                        run_y = []
+                    else:
+                        run_x = [qx]
+                        run_y = [qy]
+                    idx = (idx + 1) % pn
+                    rem = pat[idx]
+                rem = rem - (seg - pos)
+                if idx % 2 == 0:
+                    run_x.push(px[si + 1])
+                    run_y.push(py[si + 1])
+            si = si + 1
+        if idx % 2 == 0 and run_x.len() >= 2:
+            self._stroke_collect(pieces, run_x, run_y, false, hw)
+
+    # Stroke of one contour (device space), e.g. strokeRect.
+    me _raster_stroke_path(xs: [f64], ys: [f64], closed: bool):
+        self._raster_stroke_contours(xs, ys, [0], [closed])
+
+    # Stroke every contour of a path in one accumulation, so contours union instead of
+    # compositing over each other.
+    me _raster_stroke_contours(xs: [f64], ys: [f64], starts: [i32], closeds: [bool]):
+        val rgba = self._paint_rgba(self.stroke_color)
+        if (rgba[3] as i32) <= 0 or self.line_width <= 0.0:
+            return
+        val det = self._m[0] * self._m[3] - self._m[1] * self._m[2]
+        val abs_det: f64 = if det < 0.0: 0.0 - det else: det
+        val scale = _canvas_sqrt(abs_det)
+        val hw = self.line_width * scale / 2.0
+        var pieces: [Engine2dPathPoly] = []
+        var ci = 0
+        while ci < starts.len():
+            val a = starts[ci] as i32
+            val b = if ci + 1 < starts.len(): starts[ci + 1] as i32 else: xs.len() as i32
+            var sx: [f64] = []
+            var sy: [f64] = []
+            var q = a
+            while q < b:
+                sx.push(xs[q])
+                sy.push(ys[q])
+                q = q + 1
+            if self.line_dash.len() > 0 and self._dash_total(scale) > 0.0:
+                self._stroke_dashed(pieces, sx, sy, closeds[ci], hw, scale)
+            else:
+                self._stroke_collect(pieces, sx, sy, closeds[ci], hw)
+            ci = ci + 1
+        if pieces.len() == 0:
+            return
+        # accumulator bbox
+        var min_x = pieces[0].xs[0]
+        var max_x = min_x
+        var min_y = pieces[0].ys[0]
+        var max_y = min_y
+        for pc in pieces:
+            for v in pc.xs:
+                if v < min_x:
+                    min_x = v
+                if v > max_x:
+                    max_x = v
+            for v in pc.ys:
+                if v < min_y:
+                    min_y = v
+                if v > max_y:
+                    max_y = v
+        val bx0 = _canvas_clamp_i32(min_x.floor() as i32, 0, self.width)
+        val by0 = _canvas_clamp_i32(min_y.floor() as i32, 0, self.height)
+        val bx1 = _canvas_clamp_i32(max_x.ceil() as i32, 0, self.width)
+        val by1 = _canvas_clamp_i32(max_y.ceil() as i32, 0, self.height)
+        if bx1 <= bx0 or by1 <= by0:
+            return
+        val bw = bx1 - bx0
+        val bh = by1 - by0
+        var cov: [f64] = [0.0; bw * bh]
+        for pc in pieces:
+            self._stroke_accumulate(cov, bx0, by0, bw, bh, pc)
+        val map = self._raster_index_bbox(bx0, by0, bx1, by1)
+        var yy = 0
+        while yy < bh:
+            var xx = 0
+            while xx < bw:
+                var c = cov[yy * bw + xx]
+                if c > 0.0:
+                    if c > 1.0:
+                        c = 1.0
+                    self._raster_blend_px(map, bx0, by0, bw, bx0 + xx, by0 + yy, rgba, c)
+                xx = xx + 1
+            yy = yy + 1
+
+    # Cap piece at an endpoint; (dx, dy) is the unit direction pointing out of the line.
+    me _stroke_cap(pieces: [Engine2dPathPoly], x: f64, y: f64, dx: f64, dy: f64, hw: f64):
+        val nx = 0.0 - dy
+        val ny = dx
+        if self.line_cap == "square":
+            pieces.push(Engine2dPathPoly(
+                xs: [x + nx * hw, x + nx * hw + dx * hw, x - nx * hw + dx * hw, x - nx * hw],
+                ys: [y + ny * hw, y + ny * hw + dy * hw, y - ny * hw + dy * hw, y - ny * hw]))
+        elif self.line_cap == "round":
+            pieces.push(_canvas_sector(x, y, hw, nx, ny, -1.0, 3.141592653589793))
+
+    # Outer-side join wedge at vertex (x, y) between unit directions u1 -> u2.
+    me _stroke_join(pieces: [Engine2dPathPoly], x: f64, y: f64, u1x: f64, u1y: f64, u2x: f64, u2y: f64, hw: f64):
+        val cross = u1x * u2y - u1y * u2x
+        val dot = u1x * u2x + u1y * u2y
+        if cross.abs() < 1.0e-9 and dot > 0.0:
+            return
+        val sgn = if cross > 0.0: -1.0 else: 1.0
+        val n1x = (0.0 - u1y) * sgn
+        val n1y = u1x * sgn
+        val n2x = (0.0 - u2y) * sgn
+        val n2y = u2x * sgn
+        val ax = x + n1x * hw
+        val ay = y + n1y * hw
+        val bx = x + n2x * hw
+        val by = y + n2y * hw
+        if self.line_join == "round":
+            var turn = _canvas_acos(dot)
+            if cross.abs() < 1.0e-9:
+                turn = 3.141592653589793
+            # sweep from n1 toward n2: sign of the rotation is the sign of cross (n rotates with u)
+            val dir = if cross > 0.0: 1.0 else: -1.0
+            pieces.push(_canvas_sector(x, y, hw, n1x, n1y, dir, turn))
+            return
+        if self.line_join == "miter" and cross.abs() >= 1.0e-9:
+            val ratio = 1.0 / (((1.0 + dot) / 2.0).sqrt())
+            if ratio <= self.miter_limit:
+                val k = hw / (1.0 + dot)
+                val tx = x + (n1x + n2x) * k
+                val ty = y + (n1y + n2y) * k
+                pieces.push(Engine2dPathPoly(xs: [x, ax, tx, bx], ys: [y, ay, ty, by]))
+                return
+        pieces.push(Engine2dPathPoly(xs: [x, ax, bx], ys: [y, ay, by]))
+
+    # Stroke of a rect: a closed 4-vertex path in device space.
+    me _raster_stroke_rect_aa(x: f64, y: f64, w: f64, h: f64):
+        if w == 0.0 and h == 0.0:
+            return
+        val xs = [self._tx(x, y), self._tx(x + w, y), self._tx(x + w, y + h), self._tx(x, y + h)]
+        val ys = [self._ty(x, y), self._ty(x + w, y), self._ty(x + w, y + h), self._ty(x, y + h)]
+        self._raster_stroke_path(xs, ys, true)
+
+    # Coverage of a multi-contour path over its bbox. Per pixel the contours' signed
+    # areas are summed (the integral of the winding number over the pixel), then folded:
+    # non-zero = min(|S|, 1), even-odd = triangle wave of |S| (period 2). Exact whenever a
+    # pixel mixes two adjacent winding levels (every edge pixel, every self-overlap edge);
+    # only a pixel where three levels meet (e.g. a pentagram vertex) is approximate.
+    me _contour_coverage(xs: [f64], ys: [f64], starts: [i32], evenodd: bool) -> CanvasCov:
+        val n = xs.len()
+        if n < 3:
+            return CanvasCov(x0: 0, y0: 0, bw: 0, bh: 0, cov: [])
+        var min_x = xs[0]
+        var max_x = min_x
+        var min_y = ys[0]
+        var max_y = min_y
+        var k = 1
+        while k < n:
+            if xs[k] < min_x:
+                min_x = xs[k]
+            if xs[k] > max_x:
+                max_x = xs[k]
+            if ys[k] < min_y:
+                min_y = ys[k]
+            if ys[k] > max_y:
+                max_y = ys[k]
+            k = k + 1
+        val x0 = _canvas_clamp_i32(min_x.floor() as i32, 0, self.width)
+        val y0 = _canvas_clamp_i32(min_y.floor() as i32, 0, self.height)
+        val x1 = _canvas_clamp_i32(max_x.ceil() as i32, 0, self.width)
+        val y1 = _canvas_clamp_i32(max_y.ceil() as i32, 0, self.height)
+        if x1 <= x0 or y1 <= y0:
+            return CanvasCov(x0: 0, y0: 0, bw: 0, bh: 0, cov: [])
+        var polys: [Engine2dPathPoly] = []
+        var ci = 0
+        while ci < starts.len():
+            val a = starts[ci] as i32
+            val b = if ci + 1 < starts.len(): starts[ci + 1] as i32 else: n as i32
+            if b - a >= 3:
+                var px: [f64] = []
+                var py: [f64] = []
+                var q = a
+                while q < b:
+                    px.push(xs[q])
+                    py.push(ys[q])
+                    q = q + 1
+                polys.push(Engine2dPathPoly(xs: px, ys: py))
+            ci = ci + 1
+        val bw = x1 - x0
+        val bh = y1 - y0
+        var cov: [f64] = [0.0; bw * bh]
+        var py2 = y0
+        while py2 < y1:
+            var bands: [Engine2dPathPoly] = []
+            for pl in polys:
+                val bd = engine2d_path_row_band(pl, py2 as i64)
+                if bd.xs.len() >= 3:
+                    bands.push(bd)
+            if bands.len() > 0:
+                var px2 = x0
+                while px2 < x1:
+                    var sum = 0.0
+                    for bd in bands:
+                        sum = sum + engine2d_path_band_pixel_signed_area(bd, px2 as i64)
+                    var c = if sum < 0.0: 0.0 - sum else: sum
+                    if evenodd:
+                        c = c - 2.0 * _canvas_floor(c / 2.0)
+                        if c > 1.0:
+                            c = 2.0 - c
+                    elif c > 1.0:
+                        c = 1.0
+                    cov[(py2 - y0) * bw + (px2 - x0)] = c
+                    px2 = px2 + 1
+            py2 = py2 + 1
+        CanvasCov(x0: x0, y0: y0, bw: bw, bh: bh, cov: cov)
+
+    me _raster_fill_contours(xs: [f64], ys: [f64], starts: [i32], rgba: [u8], evenodd: bool):
+        if (rgba[3] as i32) <= 0:
+            return
+        val cb = self._contour_coverage(xs, ys, starts, evenodd)
+        if cb.bw == 0:
+            return
+        val map = self._raster_index_bbox(cb.x0, cb.y0, cb.x0 + cb.bw, cb.y0 + cb.bh)
+        var yy = 0
+        while yy < cb.bh:
+            var xx = 0
+            while xx < cb.bw:
+                val c = cb.cov[yy * cb.bw + xx]
+                if c > 0.0:
+                    self._raster_blend_px(map, cb.x0, cb.y0, cb.bw, cb.x0 + xx, cb.y0 + yy, rgba, c)
+                xx = xx + 1
+            yy = yy + 1
+
+    # Fill one polygon (device space) with exact area coverage.
+    me _raster_fill_poly(pxs: [f64], pys: [f64], rgba: [u8]):
+        self._raster_fill_contours(pxs, pys, [0], rgba, false)
+
+    # clip(): intersect the clip mask with the path's coverage.
+    me _clip_apply(evenodd: bool):
+        val w = self.width
+        val h = self.height
+        var mask: [u8] = [0u8; w * h]
+        val cb = self._contour_coverage(self._path_xs, self._path_ys, self._path_starts, evenodd)
+        if cb.bw > 0:
+            var yy = 0
+            while yy < cb.bh:
+                var xx = 0
+                while xx < cb.bw:
+                    val c = cb.cov[yy * cb.bw + xx]
+                    if c > 0.0:
+                        val idx = (cb.y0 + yy) * w + (cb.x0 + xx)
+                        val old = if self._clip.len() > 0: (self._clip[idx] as i32) as f64 else: 255.0
+                        mask[idx] = _canvas_clamp_i32((old * c + 0.5) as i32, 0, 255) as u8
+                    xx = xx + 1
+                yy = yy + 1
+        self._clip = mask
+
+    me _raster_fill_path_rule(color_css: text, evenodd: bool):
+        val rgba = self._paint_rgba(color_css)
+        if self._raster_fill_circle_aaa(rgba):
+            return
+        self._raster_fill_contours(self._path_xs, self._path_ys, self._path_starts, rgba, evenodd)
+
+    # Chrome fills a canvas arc() circle with Skia's analytic AA convex walker
+    # (SkScan_AAAPath) over the arc's conic quarters; exact area coverage of the
+    # flattened polygon is up to ~30/255 off it on the diagonals. The walker is
+    # the one #14094 ported for rrects (engine2d_oval_fill_aaa_grid). Only a path
+    # that is exactly one full circle takes it (fill rule is then irrelevant);
+    # returns false for anything else. Approximation: the grid side is the
+    # circle's bounds rounded out to an even size, which can flip Skia's
+    # mask-vs-RLE blitter choice for bounds near 32 px. The grid is n x n, so a
+    # page-controlled radius larger than the canvas falls back to the polygon
+    # fill instead of allocating a radius-sized grid.
+    me _raster_fill_circle_aaa(rgba: [u8]) -> bool:
+        val c = self._path_circle
+        if c.len() != 4 or self._path_starts.len() != 1 or (self._path_xs.len() as f64) != c[3]:
+            return false
+        val d = c[2] * 2.0
+        if d > ((self.width + self.height) as f64) + 4.0:
+            return false
+        # Entirely off the canvas (decided in f64, before any i32 cast): nothing to paint.
+        if (rgba[3] as i32) <= 0 or c[0] + c[2] <= 0.0 or c[1] + c[2] <= 0.0 or c[0] - c[2] >= (self.width as f64) or c[1] - c[2] >= (self.height as f64):
+            return true
+        val gx0 = (c[0] - c[2]).floor() as i32
+        val gy0 = (c[1] - c[2]).floor() as i32
+        val l = c[0] - c[2] - (gx0 as f64)
+        val t = c[1] - c[2] - (gy0 as f64)
+        val span: f64 = if l > t: l + d else: t + d
+        var n = (_canvas_ceil(span)) as i32
+        if n % 2 != 0:
+            n = n + 1
+        if n < 2:
+            n = 2
+        val grid = engine2d_oval_fill_aaa_grid(l, t, d, n)
+        val x0 = _canvas_clamp_i32(gx0, 0, self.width)
+        val y0 = _canvas_clamp_i32(gy0, 0, self.height)
+        val x1 = _canvas_clamp_i32(gx0 + n, 0, self.width)
+        val y1 = _canvas_clamp_i32(gy0 + n, 0, self.height)
+        if x1 <= x0 or y1 <= y0:
+            return true
+        val bw = x1 - x0
+        val map = self._raster_index_bbox(x0, y0, x1, y1)
+        var y = y0
+        while y < y1:
+            var x = x0
+            while x < x1:
+                val cell = grid[(y - gy0) * n + (x - gx0)]
+                if cell > 0:
+                    val cov = if cell >= 256: 1.0 else: (cell as f64) / 256.0
+                    self._raster_blend_px(map, x0, y0, bw, x, y, rgba, cov)
+                x = x + 1
+            y = y + 1
+        true
+
+    me _raster_fill_path(color_css: text):
+        self._raster_fill_path_rule(color_css, false)
+
+    # Fractional fillRect: exact edge coverage (overlap_x * overlap_y); the
+    # fully covered interior keeps the solid-span path. Whole-pixel rects are
+    # byte-identical to the previous integer path.
+    me _raster_fill_rect_aa(x: f64, y: f64, w: f64, h: f64, color_css: text):
+        val rgba = self._paint_rgba(color_css)
+        if (rgba[3] as i32) <= 0:
+            return
+        var fx = x
+        var fy = y
+        var fw = w
+        var fh = h
+        if self._m[1] != 0.0 or self._m[2] != 0.0:
+            self._raster_fill_poly(
+                [self._tx(x, y), self._tx(x + w, y), self._tx(x + w, y + h), self._tx(x, y + h)],
+                [self._ty(x, y), self._ty(x + w, y), self._ty(x + w, y + h), self._ty(x, y + h)], rgba)
+            return
+        fx = self._tx(x, y)
+        fy = self._ty(x, y)
+        fw = w * self._m[0]
+        fh = h * self._m[3]
+        if fw < 0.0:
+            fx = fx + fw
+            fw = 0.0 - fw
+        if fh < 0.0:
+            fy = fy + fh
+            fh = 0.0 - fh
+        if fw <= 0.0 or fh <= 0.0:
+            return
+        val ex = fx + fw
+        val ey = fy + fh
+        val x0 = _canvas_clamp_i32(fx.floor() as i32, 0, self.width)
+        val y0 = _canvas_clamp_i32(fy.floor() as i32, 0, self.height)
+        val x1 = _canvas_clamp_i32(ex.ceil() as i32, 0, self.width)
+        val y1 = _canvas_clamp_i32(ey.ceil() as i32, 0, self.height)
+        if x1 <= x0 or y1 <= y0:
+            return
+        val ix0 = _canvas_clamp_i32(fx.ceil() as i32, x0, x1)
+        val ix1 = _canvas_clamp_i32(ex.floor() as i32, x0, x1)
+        val iy0 = _canvas_clamp_i32(fy.ceil() as i32, y0, y1)
+        val iy1 = _canvas_clamp_i32(ey.floor() as i32, y0, y1)
+        val has_inner = ix1 > ix0 and iy1 > iy0 and self._clip.len() == 0 and self._active_grad < 0
+        if has_inner:
+            self._raster_fill_clipped_i32(ix0, iy0, ix1, iy1, rgba[0], rgba[1], rgba[2], rgba[3])
+        if has_inner and ix0 == x0 and ix1 == x1 and iy0 == y0 and iy1 == y1:
+            return
+        val map = self._raster_index_bbox(x0, y0, x1, y1)
+        val bw = x1 - x0
+        var py = y0
+        while py < y1:
+            val oy = _canvas_min_f64(ey, (py + 1) as f64) - _canvas_max_f64(fy, py as f64)
+            val row_inner = has_inner and py >= iy0 and py < iy1
+            var px = x0
+            while px < x1:
+                if row_inner and px == ix0:
+                    px = ix1
+                else:
+                    val ox = _canvas_min_f64(ex, (px + 1) as f64) - _canvas_max_f64(fx, px as f64)
+                    if ox > 0.0 and oy > 0.0:
+                        self._raster_blend_px(map, x0, y0, bw, px, py, rgba, ox * oy)
+                    px = px + 1
+            py = py + 1
+
+    me _raster_fill_rect(x: f64, y: f64, w: f64, h: f64, color_css: text):
+        val rgba = _canvas_parse_color(color_css)
+        if (rgba[3] as i32) <= 0:
+            return
+        var rx = _canvas_to_i32(x)
+        var ry = _canvas_to_i32(y)
+        var rw = _canvas_to_i32(w)
+        var rh = _canvas_to_i32(h)
+        if rw < 0:
+            rx = rx + rw
+            rw = 0 - rw
+        if rh < 0:
+            ry = ry + rh
+            rh = 0 - rh
+        val x0 = _canvas_clamp_i32(rx, 0, self.width)
+        val y0 = _canvas_clamp_i32(ry, 0, self.height)
+        val x1 = _canvas_clamp_i32(rx + rw, 0, self.width)
+        val y1 = _canvas_clamp_i32(ry + rh, 0, self.height)
+        self._raster_fill_clipped_i32(x0, y0, x1, y1, rgba[0], rgba[1], rgba[2], rgba[3])
+
+    me _raster_clear_rect(x: f64, y: f64, w: f64, h: f64):
+        val existing_len = self._pixel_xs.len() as i32
+        if existing_len == 0:
+            return
+        var rx = _canvas_to_i32(x)
+        var ry = _canvas_to_i32(y)
+        var rw = _canvas_to_i32(w)
+        var rh = _canvas_to_i32(h)
+        if rw < 0:
+            rx = rx + rw
+            rw = 0 - rw
+        if rh < 0:
+            ry = ry + rh
+            rh = 0 - rh
+        val x0 = _canvas_clamp_i32(rx, 0, self.width)
+        val y0 = _canvas_clamp_i32(ry, 0, self.height)
+        val x1 = _canvas_clamp_i32(rx + rw, 0, self.width)
+        val y1 = _canvas_clamp_i32(ry + rh, 0, self.height)
+        if x1 <= x0 or y1 <= y0:
+            return
+        var k = 0
+        while k < existing_len:
+            val px = self._pixel_xs[k]
+            val py = self._pixel_ys[k]
+            if px >= x0 and px < x1 and py >= y0 and py < y1:
+                val data_idx = k * 4
+                self._pixel_data[data_idx] = 0u8
+                self._pixel_data[data_idx + 1] = 0u8
+                self._pixel_data[data_idx + 2] = 0u8
+                self._pixel_data[data_idx + 3] = 0u8
+            k = k + 1
+
+    me _raster_stroke_rect(x: f64, y: f64, w: f64, h: f64, color_css: text, lw: f64):
+        val rgba = _canvas_parse_color(color_css)
+        if (rgba[3] as i32) <= 0:
+            return
+        var rx = _canvas_to_i32(x)
+        var ry = _canvas_to_i32(y)
+        var rw = _canvas_to_i32(w)
+        var rh = _canvas_to_i32(h)
+        if rw < 0:
+            rx = rx + rw
+            rw = 0 - rw
+        if rh < 0:
+            ry = ry + rh
+            rh = 0 - rh
+        if rw <= 0 or rh <= 0:
+            return
+        var t = _canvas_to_i32(lw)
+        if t < 1:
+            t = 1
+        val top_h = if t * 2 >= rh: rh else: t
+        val bot_h = if t * 2 >= rh: 0 else: t
+        val mid_y0 = ry + top_h
+        val mid_y1 = ry + rh - bot_h
+        val left_w = if t > rw: rw else: t
+        val right_w = if left_w >= rw: 0 else if left_w + t > rw: rw - left_w else: t
+        self._raster_fill_clipped_i32(
+            _canvas_clamp_i32(rx, 0, self.width),
+            _canvas_clamp_i32(ry, 0, self.height),
+            _canvas_clamp_i32(rx + rw, 0, self.width),
+            _canvas_clamp_i32(ry + top_h, 0, self.height),
+            rgba[0], rgba[1], rgba[2], rgba[3]
+        )
+        if bot_h > 0:
+            self._raster_fill_clipped_i32(
+                _canvas_clamp_i32(rx, 0, self.width),
+                _canvas_clamp_i32(mid_y1, 0, self.height),
+                _canvas_clamp_i32(rx + rw, 0, self.width),
+                _canvas_clamp_i32(ry + rh, 0, self.height),
+                rgba[0], rgba[1], rgba[2], rgba[3]
+            )
+        if mid_y1 > mid_y0 and left_w > 0:
+            self._raster_fill_clipped_i32(
+                _canvas_clamp_i32(rx, 0, self.width),
+                _canvas_clamp_i32(mid_y0, 0, self.height),
+                _canvas_clamp_i32(rx + left_w, 0, self.width),
+                _canvas_clamp_i32(mid_y1, 0, self.height),
+                rgba[0], rgba[1], rgba[2], rgba[3]
+            )
+        if mid_y1 > mid_y0 and right_w > 0:
+            self._raster_fill_clipped_i32(
+                _canvas_clamp_i32(rx + rw - right_w, 0, self.width),
+                _canvas_clamp_i32(mid_y0, 0, self.height),
+                _canvas_clamp_i32(rx + rw, 0, self.width),
+                _canvas_clamp_i32(mid_y1, 0, self.height),
+                rgba[0], rgba[1], rgba[2], rgba[3]
+            )
+
+    # strokeText: glyph outlines (CTM applied) through the same stroker as stroke().
+    me _raster_stroke_text(txt: text, x: f64, y: f64):
+        if txt.len() == 0:
+            return
+        val st = _canvas_font_style(self.font)
+        val path = _canvas_font_path(st[1] > 0.5, st[2] as i32)
+        val adv = engine2d_sfnt_text_advance_px(txt, st[0], path)
+        var dx = 0.0
+        if self.text_align == "center":
+            dx = 0.0 - adv / 2.0
+        elif self.text_align == "end" or self.text_align == "right":
+            dx = 0.0 - adv
+        val desc = (engine2d_sfnt_descender_px(st[0], path) + 0.5).floor()
+        val em_asc = st[0] - desc
+        var dy = 0.0
+        if self.text_baseline == "top" or self.text_baseline == "hanging":
+            dy = em_asc
+        elif self.text_baseline == "middle":
+            dy = (em_asc - desc) / 2.0
+        elif self.text_baseline == "bottom" or self.text_baseline == "ideographic":
+            dy = 0.0 - desc
+        val o = engine2d_sfnt_text_outline(x + dx, y + dy, txt, st[0], path, true, self._m[0], self._m[2], self._m[4], self._m[1], self._m[3], self._m[5])
+        if o.xs.len() > 0:
+            self._raster_stroke_contours(o.xs, o.ys, o.starts, o.closed)
+
+    # fillText with the page renderer's SFNT rasterizer (engine2d_sfnt_rasterize_run):
+    # textAlign shifts by the run advance, textBaseline by the rounded font ascent/descent
+    # (Chrome: top = em ascent = size - descent, middle = (em ascent - descent) / 2,
+    # bottom = -descent). Glyph coverage composites through the masked blend, so
+    # globalAlpha, clip and gradients apply. Origin goes through the transform; scale/rotation
+    # of the glyphs themselves is not applied yet.
+    me _raster_fill_text(txt: text, x: f64, y: f64, color_css: text, font_desc: text):
+        if txt.len() == 0:
+            return
+        val rgba = self._paint_rgba(color_css)
+        if (rgba[3] as i32) <= 0:
+            return
+        val st = _canvas_font_style(font_desc)
+        val path = _canvas_font_path(st[1] > 0.5, st[2] as i32)
+        val adv = engine2d_sfnt_text_advance_px(txt, st[0], path)
+        var dx = 0.0
+        if self.text_align == "center":
+            dx = 0.0 - adv / 2.0
+        elif self.text_align == "end" or self.text_align == "right":
+            dx = 0.0 - adv
+        val desc = (engine2d_sfnt_descender_px(st[0], path) + 0.5).floor()
+        val em_asc = st[0] - desc
+        var dy = 0.0
+        if self.text_baseline == "top" or self.text_baseline == "hanging":
+            dy = em_asc
+        elif self.text_baseline == "middle":
+            dy = (em_asc - desc) / 2.0
+        elif self.text_baseline == "bottom" or self.text_baseline == "ideographic":
+            dy = 0.0 - desc
+        if self._m[0] != 1.0 or self._m[1] != 0.0 or self._m[2] != 0.0 or self._m[3] != 1.0:
+            # Rotation / skew / scale: rasterize the outline with the CTM applied.
+            val rb = engine2d_sfnt_rasterize_run(x + dx, y + dy, txt, 0xFF000000u32, st[0], path, true, self._m[0], self._m[2], self._m[4], self._m[1], self._m[3], self._m[5])
+            self._raster_blend_glyph_bitmap(rb, rgba)
+            return
+        val ty = self._ty(x + dx, y + dy)
+        var blob: [u8] = []
+        if self.text_quarter_phase:
+            blob = _canvas_font_blob(path)
+        val size_i = st[0] as i64
+        val gray_ok = blob.len() > 12 and (size_i as f64) == st[0] and size_i > 0
+        # A non-integer size or an unreadable face at device scale 1 is not
+        # measured against Chrome: it keeps the whole-run raster.
+        if not self.text_quarter_phase or (self.text_light_hint and not gray_ok):
+            self._raster_blend_glyph_bitmap(engine2d_sfnt_rasterize_run(self._tx(x + dx, y + dy), ty, txt, 0xFF000000u32, st[0], path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0), rgba)
+            return
+        # Skia subpixel glyph positioning (Chrome on Linux canvas text, forced
+        # by Blink's WebFontRenderStyle::ApplyToSkFont unless hinting is full):
+        # each glyph origin is rounded to its nearest quarter px (SkFixed pen
+        # + 1/8, floor), the pen itself advancing unrounded, and the glyph is
+        # the analytic gray mask (Skia AAA) at that quarter phase, framed on
+        # the baseline. text_light_hint (device scale 1; gfx turns hinting off
+        # only above it) hints the outline in y with the light autohinter
+        # (SkFontHinting::kSlight -> FT_LOAD_TARGET_LIGHT), the same outline
+        # the page's 1x LCD text uses; otherwise it is unhinted. At k > 1 a
+        # non-integer size or an unreadable face falls back to the 4x4 run
+        # raster at the same quarter origin.
+        var pen = self._tx(x + dx, y + dy)
+        val baseline_i = (ty + 0.5).floor() as i64
+        for cp in text_codepoints(txt):
+            val ch = char_from_code(cp)
+            val q4 = (pen * 4.0 + 0.5).floor()
+            val whole = (q4 / 4.0).floor()
+            val phase_q = (q4 - whole * 4.0) as i64
+            var drawn = false
+            if gray_ok:
+                val glyph_outline = if self.text_light_hint: sfnt_lcd_glyph_outline(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, size_i, 0) else: sfnt_gray_glyph_outline_baseline(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, size_i, 0)
+                if val Some(outline) = glyph_outline:
+                    if val Some(g) = sfnt_gray_outline_raster(outline, phase_q):
+                        if g.slg_width > 0 and g.slg_height > 0 and g.slg_gray.len() == g.slg_width * g.slg_height:
+                            self._raster_blend_gray_cells(g.slg_gray, ((whole as i64) + g.slg_bearing_x) as i32, (baseline_i - g.slg_bearing_y - g.slg_height) as i32, g.slg_width as i32, g.slg_height as i32, rgba)
+                        drawn = true
+            if not drawn:
+                self._raster_blend_glyph_bitmap(engine2d_sfnt_rasterize_run(q4 / 4.0, ty, ch, 0xFF000000u32, st[0], path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0), rgba)
+            pen = pen + engine2d_sfnt_text_advance_px(ch, st[0], path)
+
+    # Composite a w x h 8-bit coverage cell at (x0, y0) through the masked blend.
+    me _raster_blend_gray_cells(cells: [u8], x0: i32, y0: i32, w: i32, h: i32, rgba: [u8]):
+        val cx0 = _canvas_clamp_i32(x0, 0, self.width)
+        val cy0 = _canvas_clamp_i32(y0, 0, self.height)
+        val cx1 = _canvas_clamp_i32(x0 + w, 0, self.width)
+        val cy1 = _canvas_clamp_i32(y0 + h, 0, self.height)
+        if cx1 <= cx0 or cy1 <= cy0:
+            return
+        val map = self._raster_index_bbox(cx0, cy0, cx1, cy1)
+        var py = cy0
+        while py < cy1:
+            var px = cx0
+            while px < cx1:
+                val a = cells[(py - y0) * w + (px - x0)] as i32
+                if a > 0:
+                    self._raster_blend_px(map, cx0, cy0, cx1 - cx0, px, py, rgba, (a as f64) / 255.0)
+                px = px + 1
+            py = py + 1
+
+    # Composite one rasterized run's alpha through the masked blend.
+    me _raster_blend_glyph_bitmap(rb: SfntRasterBitmap, rgba: [u8]):
+        if rb.width <= 0 or rb.height <= 0:
+            return
+        val x0 = _canvas_clamp_i32(rb.x, 0, self.width)
+        val y0 = _canvas_clamp_i32(rb.y, 0, self.height)
+        val x1 = _canvas_clamp_i32(rb.x + rb.width, 0, self.width)
+        val y1 = _canvas_clamp_i32(rb.y + rb.height, 0, self.height)
+        if x1 <= x0 or y1 <= y0:
+            return
+        val map = self._raster_index_bbox(x0, y0, x1, y1)
+        var py = y0
+        while py < y1:
+            var px = x0
+            while px < x1:
+                val a = ((rb.pixels[(py - rb.y) * rb.width + (px - rb.x)] >> 24u32) & 0xFFu32) as i32
+                if a > 0:
+                    self._raster_blend_px(map, x0, y0, x1 - x0, px, py, rgba, (a as f64) / 255.0)
+                px = px + 1
+            py = py + 1
+
+pub class CanvasWebGPUContext:
+    """Browser canvas WebGPU context wrapper.
+
+    This mirrors the browser `canvas.getContext("webgpu")` boundary: creation
+    is gated by secure context, then adapter/device/canvas configuration must
+    succeed before shader and pipeline creation are usable.
+    """
+    width: i32
+    height: i32
+    secure_context: bool
+    gpu: WebGPUContext
+    context_type: text
+
+    fn is_available() -> bool:
+        self.gpu.secure_context and not self.gpu.device_lost
+
+    me request_device() -> bool:
+        if not self.gpu.request_adapter(GPURequestAdapterOptions.default_options()):
+            return false
+        self.gpu.request_device(GPUDeviceDescriptor.create())
+
+    me configure() -> bool:
+        if not self.gpu.device_ready:
+            return false
+        self.gpu.configure_canvas(webgpu_preferred_canvas_format(), self.width, self.height)
+
+    me configure_with_alpha(alpha_mode: text) -> bool:
+        if not self.gpu.device_ready:
+            return false
+        self.gpu.configure_canvas_with_alpha(webgpu_preferred_canvas_format(), self.width, self.height, alpha_mode)
+
+    me present() -> bool:
+        self.gpu.present()
+
+    me destroy() -> bool:
+        val lost = self.gpu.destroy()
+        lost.lost
+
+    me create_shader_module(label: text, source: text) -> GPUShaderModule:
+        self.gpu.create_shader_module(label, source)
+
+    me diagnose_wgsl(source: text) -> WebGPUShaderDiagnostic:
+        webgpu_diagnose_wgsl(source)
+
+    me shader_module_diagnostic(module: GPUShaderModule) -> WebGPUShaderDiagnostic:
+        webgpu_shader_module_diagnostic(module)
+
+    me create_render_pipeline(vertex: GPUShaderModule, fragment: GPUShaderModule) -> GPUPipelineHandle:
+        self.gpu.create_render_pipeline(vertex, fragment)
+
+    me create_render_pipeline_auto_layout(vertex: GPUShaderModule, fragment: GPUShaderModule) -> GPUPipelineHandle:
+        self.gpu.create_render_pipeline_auto_layout(vertex, fragment)
+
+    me create_compute_pipeline(compute: GPUShaderModule) -> GPUPipelineHandle:
+        self.gpu.create_compute_pipeline(compute)
+
+    me create_command_encoder(label: text) -> WebGPUCommandEncoder:
+        self.gpu.create_command_encoder(label)
+
+    me create_buffer(label: text, size: i64, usage: i32) -> GPUBufferHandle:
+        self.gpu.create_buffer(label, size, usage)
+
+    me create_texture(label: text, width: i32, height: i32, depth_or_layers: i32, format: text, usage: i32) -> GPUTextureHandle:
+        self.gpu.create_texture(label, width, height, depth_or_layers, format, usage)
+
+    me create_texture_with_dimension(label: text, width: i32, height: i32, depth_or_layers: i32, format: text, usage: i32, dimension: text) -> GPUTextureHandle:
+        self.gpu.create_texture_with_dimension(label, width, height, depth_or_layers, format, usage, dimension)
+
+    me create_texture_with_mip_levels(label: text, width: i32, height: i32, depth_or_layers: i32, format: text, usage: i32, dimension: text, mip_level_count: i32) -> GPUTextureHandle:
+        self.gpu.create_texture_with_mip_levels(label, width, height, depth_or_layers, format, usage, dimension, mip_level_count)
+
+    me create_texture_with_descriptor(label: text, width: i32, height: i32, depth_or_layers: i32, format: text, usage: i32, dimension: text, mip_level_count: i32, sample_count: i32) -> GPUTextureHandle:
+        self.gpu.create_texture_with_descriptor(label, width, height, depth_or_layers, format, usage, dimension, mip_level_count, sample_count)
+
+    me create_texture_view(label: text, texture_id: i32, format: text, dimension: text, base_mip_level: i32, mip_level_count: i32, base_array_layer: i32, array_layer_count: i32) -> GPUTextureViewHandle:
+        self.gpu.create_texture_view(label, texture_id, format, dimension, base_mip_level, mip_level_count, base_array_layer, array_layer_count)
+
+    me create_sampler(label: text, address_mode_u: text, address_mode_v: text, mag_filter: text, min_filter: text) -> GPUSamplerHandle:
+        self.gpu.create_sampler(label, address_mode_u, address_mode_v, mag_filter, min_filter)
+
+    me create_sampler_with_descriptor(label: text, address_mode_u: text, address_mode_v: text, address_mode_w: text, mag_filter: text, min_filter: text, mipmap_filter: text, lod_min_clamp: f64, lod_max_clamp: f64, compare: text, max_anisotropy: i32) -> GPUSamplerHandle:
+        self.gpu.create_sampler_with_descriptor(label, address_mode_u, address_mode_v, address_mode_w, mag_filter, min_filter, mipmap_filter, lod_min_clamp, lod_max_clamp, compare, max_anisotropy)
+
+    me create_bind_group_layout(label: text, entries: [GPUBindGroupLayoutEntry]) -> GPUBindGroupLayoutHandle:
+        self.gpu.create_bind_group_layout(label, entries)
+
+    me create_bind_group(label: text, layout_id: i32, entries: [GPUBindGroupEntry]) -> GPUBindGroupHandle:
+        self.gpu.create_bind_group(label, layout_id, entries)
+
+    me queue_submit(buffers: [GPUCommandBufferHandle]) -> bool:
+        self.gpu.queue_submit(buffers)
+
+    me queue_write_buffer(buffer_id: i32, offset: i32, data_size: i32) -> bool:
+        self.gpu.queue_write_buffer(buffer_id, offset, data_size)
+
+    me queue_write_texture(texture_id: i32, width: i32, height: i32, depth_or_layers: i32, data_size: i32) -> bool:
+        self.gpu.queue_write_texture(texture_id, width, height, depth_or_layers, data_size)
+
+pub class CanvasWebGLContext:
+    """Browser canvas WebGL/WebGL2 context wrapper."""
+    width: i32
+    height: i32
+    context_type: text
+    gl: WebGLContext
+
+    fn is_available() -> bool:
+        self.gl.is_available()
+
+pub val CANVAS_WEBGL_COLOR_BUFFER_BIT: i32 = WEBGL_COLOR_BUFFER_BIT
+pub val CANVAS_WEBGL_DEPTH_BUFFER_BIT: i32 = WEBGL_DEPTH_BUFFER_BIT
+pub val CANVAS_WEBGL_STENCIL_BUFFER_BIT: i32 = WEBGL_STENCIL_BUFFER_BIT
+pub val CANVAS_WEBGL_ARRAY_BUFFER: i32 = WEBGL_ARRAY_BUFFER
+pub val CANVAS_WEBGL_ELEMENT_ARRAY_BUFFER: i32 = WEBGL_ELEMENT_ARRAY_BUFFER
+pub val CANVAS_WEBGL_BUFFER_SIZE: i32 = WEBGL_BUFFER_SIZE
+pub val CANVAS_WEBGL_BUFFER_USAGE: i32 = WEBGL_BUFFER_USAGE
+pub val CANVAS_WEBGL_STATIC_DRAW: i32 = WEBGL_STATIC_DRAW
+pub val CANVAS_WEBGL_DYNAMIC_DRAW: i32 = WEBGL_DYNAMIC_DRAW
+pub val CANVAS_WEBGL_STREAM_DRAW: i32 = WEBGL_STREAM_DRAW
+pub val CANVAS_WEBGL_TRIANGLES: i32 = WEBGL_TRIANGLES
+pub val CANVAS_WEBGL_LINES: i32 = WEBGL_LINES
+pub val CANVAS_WEBGL_LINE_LOOP: i32 = WEBGL_LINE_LOOP
+pub val CANVAS_WEBGL_LINE_STRIP: i32 = WEBGL_LINE_STRIP
+pub val CANVAS_WEBGL_POINTS: i32 = WEBGL_POINTS
+pub val CANVAS_WEBGL_TRIANGLE_STRIP: i32 = WEBGL_TRIANGLE_STRIP
+pub val CANVAS_WEBGL_TRIANGLE_FAN: i32 = WEBGL_TRIANGLE_FAN
+pub val CANVAS_WEBGL_FLOAT: i32 = WEBGL_FLOAT
+pub val CANVAS_WEBGL_BLEND: i32 = WEBGL_BLEND
+pub val CANVAS_WEBGL_CULL_FACE: i32 = WEBGL_CULL_FACE
+pub val CANVAS_WEBGL_DEPTH_TEST: i32 = WEBGL_DEPTH_TEST
+pub val CANVAS_WEBGL_DITHER: i32 = WEBGL_DITHER
+pub val CANVAS_WEBGL_SCISSOR_TEST: i32 = WEBGL_SCISSOR_TEST
+pub val CANVAS_WEBGL_NO_ERROR: i32 = WEBGL_NO_ERROR
+pub val CANVAS_WEBGL_INVALID_ENUM: i32 = WEBGL_INVALID_ENUM
+pub val CANVAS_WEBGL_INVALID_VALUE: i32 = WEBGL_INVALID_VALUE
+pub val CANVAS_WEBGL_INVALID_OPERATION: i32 = WEBGL_INVALID_OPERATION
+pub val CANVAS_WEBGL_INVALID_FRAMEBUFFER_OPERATION: i32 = WEBGL_INVALID_FRAMEBUFFER_OPERATION
+pub val CANVAS_WEBGL_CONTEXT_LOST_WEBGL: i32 = WEBGL_CONTEXT_LOST_WEBGL
+pub val CANVAS_WEBGL_PACK_ALIGNMENT: i32 = WEBGL_PACK_ALIGNMENT
+pub val CANVAS_WEBGL_UNPACK_ALIGNMENT: i32 = WEBGL_UNPACK_ALIGNMENT
+pub val CANVAS_WEBGL_UNPACK_FLIP_Y_WEBGL: i32 = WEBGL_UNPACK_FLIP_Y_WEBGL
+pub val CANVAS_WEBGL_UNPACK_PREMULTIPLY_ALPHA_WEBGL: i32 = WEBGL_UNPACK_PREMULTIPLY_ALPHA_WEBGL
+pub val CANVAS_WEBGL_UNPACK_COLORSPACE_CONVERSION_WEBGL: i32 = WEBGL_UNPACK_COLORSPACE_CONVERSION_WEBGL
+pub val CANVAS_WEBGL_BROWSER_DEFAULT_WEBGL: i32 = WEBGL_BROWSER_DEFAULT_WEBGL
+pub val CANVAS_WEBGL_ALIASED_LINE_WIDTH_RANGE: i32 = WEBGL_ALIASED_LINE_WIDTH_RANGE
+pub val CANVAS_WEBGL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: i32 = WEBGL_MAX_COMBINED_TEXTURE_IMAGE_UNITS
+pub val CANVAS_WEBGL_MAX_TEXTURE_IMAGE_UNITS: i32 = WEBGL_MAX_TEXTURE_IMAGE_UNITS
+pub val CANVAS_WEBGL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: i32 = WEBGL_MAX_VERTEX_TEXTURE_IMAGE_UNITS
+pub val CANVAS_WEBGL_MAX_VERTEX_UNIFORM_VECTORS: i32 = WEBGL_MAX_VERTEX_UNIFORM_VECTORS
+pub val CANVAS_WEBGL_MAX_FRAGMENT_UNIFORM_VECTORS: i32 = WEBGL_MAX_FRAGMENT_UNIFORM_VECTORS
+pub val CANVAS_WEBGL_MAX_VARYING_VECTORS: i32 = WEBGL_MAX_VARYING_VECTORS
+pub val CANVAS_WEBGL_COMPRESSED_TEXTURE_FORMATS: i32 = WEBGL_COMPRESSED_TEXTURE_FORMATS
+pub val CANVAS_WEBGL_VENDOR: i32 = WEBGL_VENDOR
+pub val CANVAS_WEBGL_RENDERER: i32 = WEBGL_RENDERER
+pub val CANVAS_WEBGL_VERSION: i32 = WEBGL_VERSION
+pub val CANVAS_WEBGL_SHADING_LANGUAGE_VERSION: i32 = WEBGL_SHADING_LANGUAGE_VERSION
+pub val CANVAS_WEBGL_MAX_VERTEX_ATTRIBS: i32 = WEBGL_MAX_VERTEX_ATTRIBS
+pub val CANVAS_WEBGL_MAX_TEXTURE_SIZE: i32 = WEBGL_MAX_TEXTURE_SIZE
+pub val CANVAS_WEBGL_MAX_CUBE_MAP_TEXTURE_SIZE: i32 = WEBGL_MAX_CUBE_MAP_TEXTURE_SIZE
+pub val CANVAS_WEBGL_MAX_RENDERBUFFER_SIZE: i32 = WEBGL_MAX_RENDERBUFFER_SIZE
+pub val CANVAS_WEBGL_MAX_VIEWPORT_DIMS: i32 = WEBGL_MAX_VIEWPORT_DIMS
+pub val CANVAS_WEBGL_SUBPIXEL_BITS: i32 = WEBGL_SUBPIXEL_BITS
+pub val CANVAS_WEBGL_RED_BITS: i32 = WEBGL_RED_BITS
+pub val CANVAS_WEBGL_GREEN_BITS: i32 = WEBGL_GREEN_BITS
+pub val CANVAS_WEBGL_BLUE_BITS: i32 = WEBGL_BLUE_BITS
+pub val CANVAS_WEBGL_ALPHA_BITS: i32 = WEBGL_ALPHA_BITS
+pub val CANVAS_WEBGL_DEPTH_BITS: i32 = WEBGL_DEPTH_BITS
+pub val CANVAS_WEBGL_STENCIL_BITS: i32 = WEBGL_STENCIL_BITS
+pub val CANVAS_WEBGL_LINE_WIDTH: i32 = WEBGL_LINE_WIDTH
+pub val CANVAS_WEBGL_FRONT_FACE: i32 = WEBGL_FRONT_FACE
+pub val CANVAS_WEBGL_CULL_FACE_MODE: i32 = WEBGL_CULL_FACE_MODE
+pub val CANVAS_WEBGL_CW: i32 = WEBGL_CW
+pub val CANVAS_WEBGL_CCW: i32 = WEBGL_CCW
+pub val CANVAS_WEBGL_POLYGON_OFFSET_FILL: i32 = WEBGL_POLYGON_OFFSET_FILL
+pub val CANVAS_WEBGL_POLYGON_OFFSET_FACTOR: i32 = WEBGL_POLYGON_OFFSET_FACTOR
+pub val CANVAS_WEBGL_POLYGON_OFFSET_UNITS: i32 = WEBGL_POLYGON_OFFSET_UNITS
+pub val CANVAS_WEBGL_SAMPLE_COVERAGE: i32 = WEBGL_SAMPLE_COVERAGE
+pub val CANVAS_WEBGL_SAMPLE_COVERAGE_VALUE: i32 = WEBGL_SAMPLE_COVERAGE_VALUE
+pub val CANVAS_WEBGL_SAMPLE_COVERAGE_INVERT: i32 = WEBGL_SAMPLE_COVERAGE_INVERT
+pub val CANVAS_WEBGL_BLEND_COLOR: i32 = WEBGL_BLEND_COLOR
+pub val CANVAS_WEBGL_DEPTH_CLEAR_VALUE: i32 = WEBGL_DEPTH_CLEAR_VALUE
+pub val CANVAS_WEBGL_DEPTH_RANGE: i32 = WEBGL_DEPTH_RANGE
+pub val CANVAS_WEBGL_VIEWPORT: i32 = WEBGL_VIEWPORT
+pub val CANVAS_WEBGL_SCISSOR_BOX: i32 = WEBGL_SCISSOR_BOX
+pub val CANVAS_WEBGL_COLOR_CLEAR_VALUE: i32 = WEBGL_COLOR_CLEAR_VALUE
+pub val CANVAS_WEBGL_DEPTH_FUNC: i32 = WEBGL_DEPTH_FUNC
+pub val CANVAS_WEBGL_DEPTH_WRITEMASK: i32 = WEBGL_DEPTH_WRITEMASK
+pub val CANVAS_WEBGL_STENCIL_TEST: i32 = WEBGL_STENCIL_TEST
+pub val CANVAS_WEBGL_STENCIL_CLEAR_VALUE: i32 = WEBGL_STENCIL_CLEAR_VALUE
+pub val CANVAS_WEBGL_STENCIL_FUNC: i32 = WEBGL_STENCIL_FUNC
+pub val CANVAS_WEBGL_STENCIL_VALUE_MASK: i32 = WEBGL_STENCIL_VALUE_MASK
+pub val CANVAS_WEBGL_STENCIL_FAIL: i32 = WEBGL_STENCIL_FAIL
+pub val CANVAS_WEBGL_STENCIL_PASS_DEPTH_FAIL: i32 = WEBGL_STENCIL_PASS_DEPTH_FAIL
+pub val CANVAS_WEBGL_STENCIL_PASS_DEPTH_PASS: i32 = WEBGL_STENCIL_PASS_DEPTH_PASS
+pub val CANVAS_WEBGL_STENCIL_REF: i32 = WEBGL_STENCIL_REF
+pub val CANVAS_WEBGL_STENCIL_WRITEMASK: i32 = WEBGL_STENCIL_WRITEMASK
+pub val CANVAS_WEBGL_STENCIL_BACK_FUNC: i32 = WEBGL_STENCIL_BACK_FUNC
+pub val CANVAS_WEBGL_STENCIL_BACK_REF: i32 = WEBGL_STENCIL_BACK_REF
+pub val CANVAS_WEBGL_STENCIL_BACK_VALUE_MASK: i32 = WEBGL_STENCIL_BACK_VALUE_MASK
+pub val CANVAS_WEBGL_STENCIL_BACK_FAIL: i32 = WEBGL_STENCIL_BACK_FAIL
+pub val CANVAS_WEBGL_STENCIL_BACK_PASS_DEPTH_FAIL: i32 = WEBGL_STENCIL_BACK_PASS_DEPTH_FAIL
+pub val CANVAS_WEBGL_STENCIL_BACK_PASS_DEPTH_PASS: i32 = WEBGL_STENCIL_BACK_PASS_DEPTH_PASS
+pub val CANVAS_WEBGL_STENCIL_BACK_WRITEMASK: i32 = WEBGL_STENCIL_BACK_WRITEMASK
+pub val CANVAS_WEBGL_COLOR_WRITEMASK: i32 = WEBGL_COLOR_WRITEMASK
+pub val CANVAS_WEBGL_BLEND_EQUATION: i32 = WEBGL_BLEND_EQUATION
+pub val CANVAS_WEBGL_BLEND_EQUATION_RGB: i32 = WEBGL_BLEND_EQUATION_RGB
+pub val CANVAS_WEBGL_BLEND_EQUATION_ALPHA: i32 = WEBGL_BLEND_EQUATION_ALPHA
+pub val CANVAS_WEBGL_BLEND_SRC_RGB: i32 = WEBGL_BLEND_SRC_RGB
+pub val CANVAS_WEBGL_BLEND_DST_RGB: i32 = WEBGL_BLEND_DST_RGB
+pub val CANVAS_WEBGL_BLEND_SRC_ALPHA: i32 = WEBGL_BLEND_SRC_ALPHA
+pub val CANVAS_WEBGL_BLEND_DST_ALPHA: i32 = WEBGL_BLEND_DST_ALPHA
+pub val CANVAS_WEBGL_LESS: i32 = WEBGL_LESS
+pub val CANVAS_WEBGL_LEQUAL: i32 = WEBGL_LEQUAL
+pub val CANVAS_WEBGL_ALWAYS: i32 = WEBGL_ALWAYS
+pub val CANVAS_WEBGL_FRONT: i32 = WEBGL_FRONT
+pub val CANVAS_WEBGL_BACK: i32 = WEBGL_BACK
+pub val CANVAS_WEBGL_FRONT_AND_BACK: i32 = WEBGL_FRONT_AND_BACK
+pub val CANVAS_WEBGL_ZERO: i32 = WEBGL_ZERO
+pub val CANVAS_WEBGL_ONE: i32 = WEBGL_ONE
+pub val CANVAS_WEBGL_KEEP: i32 = WEBGL_KEEP
+pub val CANVAS_WEBGL_REPLACE: i32 = WEBGL_REPLACE
+pub val CANVAS_WEBGL_SRC_ALPHA: i32 = WEBGL_SRC_ALPHA
+pub val CANVAS_WEBGL_ONE_MINUS_SRC_ALPHA: i32 = WEBGL_ONE_MINUS_SRC_ALPHA
+pub val CANVAS_WEBGL_FUNC_ADD: i32 = WEBGL_FUNC_ADD
+pub val CANVAS_WEBGL_FUNC_SUBTRACT: i32 = WEBGL_FUNC_SUBTRACT
+pub val CANVAS_WEBGL_GENERATE_MIPMAP_HINT: i32 = WEBGL_GENERATE_MIPMAP_HINT
+pub val CANVAS_WEBGL_DONT_CARE: i32 = WEBGL_DONT_CARE
+pub val CANVAS_WEBGL_FASTEST: i32 = WEBGL_FASTEST
+pub val CANVAS_WEBGL_NICEST: i32 = WEBGL_NICEST
+pub val CANVAS_WEBGL_VERTEX_ATTRIB_ARRAY_ENABLED: i32 = WEBGL_VERTEX_ATTRIB_ARRAY_ENABLED
+pub val CANVAS_WEBGL_VERTEX_ATTRIB_ARRAY_SIZE: i32 = WEBGL_VERTEX_ATTRIB_ARRAY_SIZE
+pub val CANVAS_WEBGL_VERTEX_ATTRIB_ARRAY_STRIDE: i32 = WEBGL_VERTEX_ATTRIB_ARRAY_STRIDE
+pub val CANVAS_WEBGL_VERTEX_ATTRIB_ARRAY_TYPE: i32 = WEBGL_VERTEX_ATTRIB_ARRAY_TYPE
+pub val CANVAS_WEBGL_VERTEX_ATTRIB_ARRAY_NORMALIZED: i32 = WEBGL_VERTEX_ATTRIB_ARRAY_NORMALIZED
+pub val CANVAS_WEBGL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: i32 = WEBGL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING
+pub val CANVAS_WEBGL_VERTEX_ATTRIB_ARRAY_POINTER: i32 = WEBGL_VERTEX_ATTRIB_ARRAY_POINTER
+pub val CANVAS_WEBGL_CURRENT_VERTEX_ATTRIB: i32 = WEBGL_CURRENT_VERTEX_ATTRIB
+pub val CANVAS_WEBGL_VERTEX_ATTRIB_ARRAY_DIVISOR: i32 = WEBGL_VERTEX_ATTRIB_ARRAY_DIVISOR
+pub val CANVAS_WEBGL_VERTEX_SHADER: i32 = WEBGL_VERTEX_SHADER
+pub val CANVAS_WEBGL_FRAGMENT_SHADER: i32 = WEBGL_FRAGMENT_SHADER
+pub val CANVAS_WEBGL_DELETE_STATUS: i32 = WEBGL_DELETE_STATUS
+pub val CANVAS_WEBGL_COMPILE_STATUS: i32 = WEBGL_COMPILE_STATUS
+pub val CANVAS_WEBGL_LINK_STATUS: i32 = WEBGL_LINK_STATUS
+pub val CANVAS_WEBGL_VALIDATE_STATUS: i32 = WEBGL_VALIDATE_STATUS
+pub val CANVAS_WEBGL_INFO_LOG_LENGTH: i32 = WEBGL_INFO_LOG_LENGTH
+pub val CANVAS_WEBGL_ATTACHED_SHADERS: i32 = WEBGL_ATTACHED_SHADERS
+pub val CANVAS_WEBGL_ACTIVE_UNIFORMS: i32 = WEBGL_ACTIVE_UNIFORMS
+pub val CANVAS_WEBGL_ACTIVE_ATTRIBUTES: i32 = WEBGL_ACTIVE_ATTRIBUTES
+pub val CANVAS_WEBGL_CURRENT_PROGRAM: i32 = WEBGL_CURRENT_PROGRAM
+pub val CANVAS_WEBGL_SHADER_TYPE: i32 = WEBGL_SHADER_TYPE
+pub val CANVAS_WEBGL_LOW_FLOAT: i32 = WEBGL_LOW_FLOAT
+pub val CANVAS_WEBGL_MEDIUM_FLOAT: i32 = WEBGL_MEDIUM_FLOAT
+pub val CANVAS_WEBGL_HIGH_FLOAT: i32 = WEBGL_HIGH_FLOAT
+pub val CANVAS_WEBGL_LOW_INT: i32 = WEBGL_LOW_INT
+pub val CANVAS_WEBGL_MEDIUM_INT: i32 = WEBGL_MEDIUM_INT
+pub val CANVAS_WEBGL_HIGH_INT: i32 = WEBGL_HIGH_INT
+pub val CANVAS_WEBGL_INT: i32 = WEBGL_INT
+pub val CANVAS_WEBGL_INT_VEC2: i32 = WEBGL_INT_VEC2
+pub val CANVAS_WEBGL_INT_VEC3: i32 = WEBGL_INT_VEC3
+pub val CANVAS_WEBGL_INT_VEC4: i32 = WEBGL_INT_VEC4
+pub val CANVAS_WEBGL_BOOL: i32 = WEBGL_BOOL
+pub val CANVAS_WEBGL_BOOL_VEC2: i32 = WEBGL_BOOL_VEC2
+pub val CANVAS_WEBGL_BOOL_VEC3: i32 = WEBGL_BOOL_VEC3
+pub val CANVAS_WEBGL_BOOL_VEC4: i32 = WEBGL_BOOL_VEC4
+pub val CANVAS_WEBGL_FLOAT_VEC2: i32 = WEBGL_FLOAT_VEC2
+pub val CANVAS_WEBGL_FLOAT_VEC3: i32 = WEBGL_FLOAT_VEC3
+pub val CANVAS_WEBGL_FLOAT_VEC4: i32 = WEBGL_FLOAT_VEC4
+pub val CANVAS_WEBGL_FLOAT_MAT2: i32 = WEBGL_FLOAT_MAT2
+pub val CANVAS_WEBGL_FLOAT_MAT3: i32 = WEBGL_FLOAT_MAT3
+pub val CANVAS_WEBGL_FLOAT_MAT4: i32 = WEBGL_FLOAT_MAT4
+pub val CANVAS_WEBGL_SAMPLER_2D: i32 = WEBGL_SAMPLER_2D
+pub val CANVAS_WEBGL_SAMPLER_CUBE: i32 = WEBGL_SAMPLER_CUBE
+pub val CANVAS_WEBGL_ACTIVE_TEXTURE: i32 = WEBGL_ACTIVE_TEXTURE
+pub val CANVAS_WEBGL_TEXTURE_2D: i32 = WEBGL_TEXTURE_2D
+pub val CANVAS_WEBGL_TEXTURE_CUBE_MAP: i32 = WEBGL_TEXTURE_CUBE_MAP
+pub val CANVAS_WEBGL_TEXTURE_CUBE_MAP_POSITIVE_X: i32 = WEBGL_TEXTURE_CUBE_MAP_POSITIVE_X
+pub val CANVAS_WEBGL_TEXTURE_CUBE_MAP_NEGATIVE_X: i32 = WEBGL_TEXTURE_CUBE_MAP_NEGATIVE_X
+pub val CANVAS_WEBGL_TEXTURE_CUBE_MAP_POSITIVE_Y: i32 = WEBGL_TEXTURE_CUBE_MAP_POSITIVE_Y
+pub val CANVAS_WEBGL_TEXTURE_CUBE_MAP_NEGATIVE_Y: i32 = WEBGL_TEXTURE_CUBE_MAP_NEGATIVE_Y
+pub val CANVAS_WEBGL_TEXTURE_CUBE_MAP_POSITIVE_Z: i32 = WEBGL_TEXTURE_CUBE_MAP_POSITIVE_Z
+pub val CANVAS_WEBGL_TEXTURE_CUBE_MAP_NEGATIVE_Z: i32 = WEBGL_TEXTURE_CUBE_MAP_NEGATIVE_Z
+pub val CANVAS_WEBGL_TEXTURE0: i32 = WEBGL_TEXTURE0
+pub val CANVAS_WEBGL_TEXTURE_BINDING_2D: i32 = WEBGL_TEXTURE_BINDING_2D
+pub val CANVAS_WEBGL_TEXTURE_BINDING_CUBE_MAP: i32 = WEBGL_TEXTURE_BINDING_CUBE_MAP
+pub val CANVAS_WEBGL_SAMPLER_BINDING: i32 = WEBGL_SAMPLER_BINDING
+pub val CANVAS_WEBGL_TEXTURE_MIN_FILTER: i32 = WEBGL_TEXTURE_MIN_FILTER
+pub val CANVAS_WEBGL_TEXTURE_MAG_FILTER: i32 = WEBGL_TEXTURE_MAG_FILTER
+pub val CANVAS_WEBGL_TEXTURE_WRAP_S: i32 = WEBGL_TEXTURE_WRAP_S
+pub val CANVAS_WEBGL_TEXTURE_WRAP_T: i32 = WEBGL_TEXTURE_WRAP_T
+pub val CANVAS_WEBGL_NEAREST: i32 = WEBGL_NEAREST
+pub val CANVAS_WEBGL_LINEAR: i32 = WEBGL_LINEAR
+pub val CANVAS_WEBGL_NEAREST_MIPMAP_NEAREST: i32 = WEBGL_NEAREST_MIPMAP_NEAREST
+pub val CANVAS_WEBGL_LINEAR_MIPMAP_NEAREST: i32 = WEBGL_LINEAR_MIPMAP_NEAREST
+pub val CANVAS_WEBGL_NEAREST_MIPMAP_LINEAR: i32 = WEBGL_NEAREST_MIPMAP_LINEAR
+pub val CANVAS_WEBGL_LINEAR_MIPMAP_LINEAR: i32 = WEBGL_LINEAR_MIPMAP_LINEAR
+pub val CANVAS_WEBGL_CLAMP_TO_EDGE: i32 = WEBGL_CLAMP_TO_EDGE
+pub val CANVAS_WEBGL_REPEAT: i32 = WEBGL_REPEAT
+pub val CANVAS_WEBGL_MIRRORED_REPEAT: i32 = WEBGL_MIRRORED_REPEAT
+pub val CANVAS_WEBGL_RGB: i32 = WEBGL_RGB
+pub val CANVAS_WEBGL_RGBA: i32 = WEBGL_RGBA
+pub val CANVAS_WEBGL_RGB565: i32 = WEBGL_RGB565
+pub val CANVAS_WEBGL_RGBA4: i32 = WEBGL_RGBA4
+pub val CANVAS_WEBGL_DEPTH_COMPONENT16: i32 = WEBGL_DEPTH_COMPONENT16
+pub val CANVAS_WEBGL_STENCIL_INDEX8: i32 = WEBGL_STENCIL_INDEX8
+pub val CANVAS_WEBGL_DEPTH_STENCIL: i32 = WEBGL_DEPTH_STENCIL
+pub val CANVAS_WEBGL_BYTE: i32 = WEBGL_BYTE
+pub val CANVAS_WEBGL_UNSIGNED_BYTE: i32 = WEBGL_UNSIGNED_BYTE
+pub val CANVAS_WEBGL_TEXTURE: i32 = WEBGL_TEXTURE
+pub val CANVAS_WEBGL_FRAMEBUFFER: i32 = WEBGL_FRAMEBUFFER
+pub val CANVAS_WEBGL_FRAMEBUFFER_BINDING: i32 = WEBGL_FRAMEBUFFER_BINDING
+pub val CANVAS_WEBGL_RENDERBUFFER: i32 = WEBGL_RENDERBUFFER
+pub val CANVAS_WEBGL_RENDERBUFFER_BINDING: i32 = WEBGL_RENDERBUFFER_BINDING
+pub val CANVAS_WEBGL_RENDERBUFFER_WIDTH: i32 = WEBGL_RENDERBUFFER_WIDTH
+pub val CANVAS_WEBGL_RENDERBUFFER_HEIGHT: i32 = WEBGL_RENDERBUFFER_HEIGHT
+pub val CANVAS_WEBGL_RENDERBUFFER_INTERNAL_FORMAT: i32 = WEBGL_RENDERBUFFER_INTERNAL_FORMAT
+pub val CANVAS_WEBGL_NONE: i32 = WEBGL_NONE
+pub val CANVAS_WEBGL_COLOR_ATTACHMENT0: i32 = WEBGL_COLOR_ATTACHMENT0
+pub val CANVAS_WEBGL_DRAW_BUFFER0: i32 = WEBGL_DRAW_BUFFER0
+pub val CANVAS_WEBGL_MAX_DRAW_BUFFERS: i32 = WEBGL_MAX_DRAW_BUFFERS
+pub val CANVAS_WEBGL_READ_BUFFER: i32 = WEBGL_READ_BUFFER
+pub val CANVAS_WEBGL_DEPTH_ATTACHMENT: i32 = WEBGL_DEPTH_ATTACHMENT
+pub val CANVAS_WEBGL_STENCIL_ATTACHMENT: i32 = WEBGL_STENCIL_ATTACHMENT
+pub val CANVAS_WEBGL_DEPTH_STENCIL_ATTACHMENT: i32 = WEBGL_DEPTH_STENCIL_ATTACHMENT
+pub val CANVAS_WEBGL_FRAMEBUFFER_COMPLETE: i32 = WEBGL_FRAMEBUFFER_COMPLETE
+pub val CANVAS_WEBGL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT: i32 = WEBGL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+pub val CANVAS_WEBGL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT: i32 = WEBGL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
+pub val CANVAS_WEBGL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE: i32 = WEBGL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE
+pub val CANVAS_WEBGL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME: i32 = WEBGL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
+pub val CANVAS_WEBGL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL: i32 = WEBGL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL
+pub val CANVAS_WEBGL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE: i32 = WEBGL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE
+pub val CANVAS_WEBGL_SHORT: i32 = WEBGL_SHORT
+pub val CANVAS_WEBGL_UNSIGNED_SHORT: i32 = WEBGL_UNSIGNED_SHORT
+pub val CANVAS_WEBGL_UNSIGNED_INT: i32 = WEBGL_UNSIGNED_INT
+pub val CANVAS_WEBGL_UNSIGNED_SHORT_4_4_4_4: i32 = WEBGL_UNSIGNED_SHORT_4_4_4_4
+pub val CANVAS_WEBGL_UNSIGNED_SHORT_5_5_5_1: i32 = WEBGL_UNSIGNED_SHORT_5_5_5_1
+pub val CANVAS_WEBGL_UNSIGNED_SHORT_5_6_5: i32 = WEBGL_UNSIGNED_SHORT_5_6_5
+
+pub fn canvas_create(w: i32, h: i32) -> CanvasContext2D:
+    """Create a new 2D canvas context with the given dimensions."""
+    CanvasContext2D(
+        width: w,
+        height: h,
+        fill_color: "#000000",
+        stroke_color: "#000000",
+        line_width: 1.0,
+        font: "10px sans-serif",
+        text_align: "start",
+        text_baseline: "alphabetic",
+        _pixel_xs: [],
+        _pixel_ys: [],
+        _pixel_data: [],
+        _commands: [],
+        _save_stack: [],
+        _path_xs: [],
+        _path_ys: [],
+        _path_closed: [],
+        _path_starts: [],
+        _path_circle: [],
+        line_dash: [],
+        line_dash_offset: 0.0,
+        _clip: [],
+        _clip_stack: [],
+        _grads: [],
+        _active_grad: -1,
+        global_alpha: 1.0,
+        line_join: "miter",
+        line_cap: "butt",
+        miter_limit: 10.0,
+        _m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        text_quarter_phase: false,
+        text_light_hint: false
+    )
+
+pub fn canvas_get_context_kind(kind: text) -> text:
+    val lower = kind.lower()
+    if lower == "2d":
+        return "2d"
+    if lower == "webgpu":
+        return "webgpu"
+    if lower == "webgl" or lower == "experimental-webgl":
+        return "webgl"
+    if lower == "webgl2":
+        return "webgl2"
+    "unsupported"
+
+fn canvas_webgpu_create(w: i32, h: i32, secure_context: bool) -> CanvasWebGPUContext:
+    CanvasWebGPUContext(
+        width: w,
+        height: h,
+        secure_context: secure_context,
+        gpu: webgpu_create_context(secure_context),
+        context_type: "webgpu"
+    )
+
+pub fn canvas_get_context_webgpu(w: i32, h: i32, secure_context: bool) -> CanvasWebGPUContext:
+    canvas_webgpu_create(w, h, secure_context)
+
+pub fn canvas_webgl_create(w: i32, h: i32, kind: text) -> CanvasWebGLContext:
+    val version = webgl_context_version_for_name(kind)
+    val actual_version = if version == 2: 2 else: 1
+    CanvasWebGLContext(
+        width: w,
+        height: h,
+        context_type: if actual_version == 2: "webgl2" else: "webgl",
+        gl: webgl_create_context(actual_version, w, h)
+    )
+
+pub fn canvas_get_context_webgl(w: i32, h: i32) -> CanvasWebGLContext:
+    canvas_webgl_create(w, h, "webgl")
+
+pub fn canvas_get_context_webgl2(w: i32, h: i32) -> CanvasWebGLContext:
+    canvas_webgl_create(w, h, "webgl2")
+
+pub fn canvas_webgl_viewport(ctx: CanvasWebGLContext, x: i32, y: i32, w: i32, h: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.viewport(x, y, w, h)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_clear_color(ctx: CanvasWebGLContext, red: f64, green: f64, blue: f64, alpha: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.clear_color(red, green, blue, alpha)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_clear(ctx: CanvasWebGLContext, mask: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.clear(mask)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_flush(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.flush()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_finish(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.finish()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_clear_depth(ctx: CanvasWebGLContext, depth: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.clear_depth(depth)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_depth_range(ctx: CanvasWebGLContext, z_near: f64, z_far: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.depth_range(z_near, z_far)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_clear_stencil(ctx: CanvasWebGLContext, stencil: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.clear_stencil(stencil)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_get_extension(ctx: CanvasWebGLContext, name: text) -> WebGLExtensionHandle:
+    ctx.gl.get_extension(name)
+
+pub fn canvas_webgl_get_supported_extensions(ctx: CanvasWebGLContext) -> [text]:
+    ctx.gl.supported_extensions
+
+pub fn canvas_webgl_is_context_lost(ctx: CanvasWebGLContext) -> bool:
+    not ctx.gl.is_available()
+
+pub fn canvas_webgl_lose_context(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    gl.lose_context()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_restore_context(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    gl.restore_context()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_drawing_buffer_width(ctx: CanvasWebGLContext) -> i32:
+    ctx.gl.drawing_buffer_width()
+
+pub fn canvas_webgl_drawing_buffer_height(ctx: CanvasWebGLContext) -> i32:
+    ctx.gl.drawing_buffer_height()
+
+pub fn canvas_webgl_get_parameter(ctx: CanvasWebGLContext, pname: i32) -> WebGLParameterValue:
+    ctx.gl.get_parameter(pname)
+
+pub fn canvas_webgl_get_context_attributes(ctx: CanvasWebGLContext) -> WebGLContextAttributes:
+    ctx.gl.get_context_attributes()
+
+pub fn canvas_webgl_get_error(ctx: CanvasWebGLContext) -> i32:
+    var gl = ctx.gl
+    gl.get_error()
+
+pub fn canvas_webgl_is_enabled(ctx: CanvasWebGLContext, cap: i32) -> bool:
+    ctx.gl.is_enabled(cap)
+
+pub fn canvas_webgl_enable(ctx: CanvasWebGLContext, cap: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.enable(cap)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_disable(ctx: CanvasWebGLContext, cap: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.disable(cap)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_line_width(ctx: CanvasWebGLContext, width: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.line_width(width)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_hint(ctx: CanvasWebGLContext, target: i32, mode: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.hint(target, mode)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_front_face(ctx: CanvasWebGLContext, mode: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.front_face(mode)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_cull_face(ctx: CanvasWebGLContext, mode: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.cull_face(mode)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_polygon_offset(ctx: CanvasWebGLContext, factor: f64, units: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.polygon_offset(factor, units)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_sample_coverage(ctx: CanvasWebGLContext, value: f64, invert: bool) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.sample_coverage(value, invert)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_blend_color(ctx: CanvasWebGLContext, red: f64, green: f64, blue: f64, alpha: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.blend_color(red, green, blue, alpha)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_depth_func(ctx: CanvasWebGLContext, func: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.depth_func(func)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_depth_mask(ctx: CanvasWebGLContext, flag: bool) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.depth_mask(flag)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_color_mask(ctx: CanvasWebGLContext, red: bool, green: bool, blue: bool, alpha: bool) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.color_mask(red, green, blue, alpha)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_scissor(ctx: CanvasWebGLContext, x: i32, y: i32, width: i32, height: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.scissor(x, y, width, height)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_stencil_func(ctx: CanvasWebGLContext, func: i32, ref_value: i32, mask: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.stencil_func(func, ref_value, mask)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_stencil_func_separate(ctx: CanvasWebGLContext, face: i32, func: i32, ref_value: i32, mask: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.stencil_func_separate(face, func, ref_value, mask)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_stencil_op(ctx: CanvasWebGLContext, fail: i32, zfail: i32, zpass: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.stencil_op(fail, zfail, zpass)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_stencil_op_separate(ctx: CanvasWebGLContext, face: i32, fail: i32, zfail: i32, zpass: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.stencil_op_separate(face, fail, zfail, zpass)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_stencil_mask(ctx: CanvasWebGLContext, mask: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.stencil_mask(mask)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_stencil_mask_separate(ctx: CanvasWebGLContext, face: i32, mask: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.stencil_mask_separate(face, mask)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_blend_func(ctx: CanvasWebGLContext, src_factor: i32, dst_factor: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.blend_func(src_factor, dst_factor)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_blend_func_separate(ctx: CanvasWebGLContext, src_rgb: i32, dst_rgb: i32, src_alpha: i32, dst_alpha: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.blend_func_separate(src_rgb, dst_rgb, src_alpha, dst_alpha)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_blend_equation(ctx: CanvasWebGLContext, mode: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.blend_equation(mode)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_blend_equation_separate(ctx: CanvasWebGLContext, mode_rgb: i32, mode_alpha: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.blend_equation_separate(mode_rgb, mode_alpha)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_pixel_store_i(ctx: CanvasWebGLContext, pname: i32, param: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.pixel_store_i(pname, param)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_read_pixels(ctx: CanvasWebGLContext, x: i32, y: i32, width: i32, height: i32, format: i32, pixel_type: i32) -> [u8]:
+    var gl = ctx.gl
+    gl.read_pixels(x, y, width, height, format, pixel_type)
+
+pub fn canvas_webgl_create_buffer(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _handle = gl.create_buffer()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_last_buffer(ctx: CanvasWebGLContext) -> WebGLBufferHandle:
+    val n = ctx.gl.buffers.len()
+    if n == 0:
+        return WebGLBufferHandle(id: -1, valid: false, error: "buffer not found", target: 0, byte_length: 0, usage: 0, initialized: false)
+    ctx.gl.buffers[n - 1]
+
+pub fn canvas_webgl_is_buffer(ctx: CanvasWebGLContext, buffer: WebGLBufferHandle) -> bool:
+    ctx.gl.is_buffer(buffer.id)
+
+pub fn canvas_webgl_delete_buffer(ctx: CanvasWebGLContext, buffer: WebGLBufferHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.delete_buffer(buffer.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_create_vertex_array(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _handle = gl.create_vertex_array()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_last_vertex_array(ctx: CanvasWebGLContext) -> WebGLVertexArrayHandle:
+    val n = ctx.gl.vertex_arrays.len()
+    if n == 0:
+        return WebGLVertexArrayHandle(id: -1, valid: false, error: "vertex array not found", element_array_buffer_id: -1, vertex_attribs: [])
+    ctx.gl.vertex_arrays[n - 1]
+
+pub fn canvas_webgl_is_vertex_array(ctx: CanvasWebGLContext, vertex_array: WebGLVertexArrayHandle) -> bool:
+    ctx.gl.is_vertex_array(vertex_array.id)
+
+pub fn canvas_webgl_delete_vertex_array(ctx: CanvasWebGLContext, vertex_array: WebGLVertexArrayHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.delete_vertex_array(vertex_array.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_bind_vertex_array(ctx: CanvasWebGLContext, vertex_array: WebGLVertexArrayHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.bind_vertex_array(vertex_array.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_bind_buffer(ctx: CanvasWebGLContext, target: i32, buffer: WebGLBufferHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.bind_buffer(target, buffer.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_buffer_data_size(ctx: CanvasWebGLContext, target: i32, byte_length: i32, usage: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.buffer_data_size(target, byte_length, usage)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_get_buffer_parameter(ctx: CanvasWebGLContext, target: i32, pname: i32) -> WebGLParameterValue:
+    ctx.gl.get_buffer_parameter(target, pname)
+
+pub fn canvas_webgl_enable_vertex_attrib_array(ctx: CanvasWebGLContext, index: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.enable_vertex_attrib_array(index)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_disable_vertex_attrib_array(ctx: CanvasWebGLContext, index: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.disable_vertex_attrib_array(index)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_pointer(ctx: CanvasWebGLContext, index: i32, size: i32, data_type: i32, normalized: bool, stride: i32, offset: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_pointer(index, size, data_type, normalized, stride, offset)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_divisor(ctx: CanvasWebGLContext, index: i32, divisor: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_divisor(index, divisor)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_4f(ctx: CanvasWebGLContext, index: i32, x: f64, y: f64, z: f64, w: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_4f(index, x, y, z, w)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_1f(ctx: CanvasWebGLContext, index: i32, x: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_1f(index, x)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_2f(ctx: CanvasWebGLContext, index: i32, x: f64, y: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_2f(index, x, y)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_3f(ctx: CanvasWebGLContext, index: i32, x: f64, y: f64, z: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_3f(index, x, y, z)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_1fv(ctx: CanvasWebGLContext, index: i32, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_1fv(index, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_2fv(ctx: CanvasWebGLContext, index: i32, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_2fv(index, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_3fv(ctx: CanvasWebGLContext, index: i32, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_3fv(index, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_vertex_attrib_4fv(ctx: CanvasWebGLContext, index: i32, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.vertex_attrib_4fv(index, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_get_vertex_attrib(ctx: CanvasWebGLContext, index: i32, pname: i32) -> WebGLParameterValue:
+    ctx.gl.get_vertex_attrib(index, pname)
+
+pub fn canvas_webgl_get_vertex_attrib_offset(ctx: CanvasWebGLContext, index: i32, pname: i32) -> i32:
+    ctx.gl.get_vertex_attrib_offset(index, pname)
+
+pub fn canvas_webgl_draw_arrays(ctx: CanvasWebGLContext, mode: i32, first: i32, count: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.draw_arrays(mode, first, count)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_draw_elements(ctx: CanvasWebGLContext, mode: i32, count: i32, element_type: i32, offset: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.draw_elements(mode, count, element_type, offset)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_draw_arrays_instanced(ctx: CanvasWebGLContext, mode: i32, first: i32, count: i32, instance_count: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.draw_arrays_instanced(mode, first, count, instance_count)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_draw_elements_instanced(ctx: CanvasWebGLContext, mode: i32, count: i32, element_type: i32, offset: i32, instance_count: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.draw_elements_instanced(mode, count, element_type, offset, instance_count)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_create_shader(ctx: CanvasWebGLContext, shader_type: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _handle = gl.create_shader(shader_type)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_last_shader(ctx: CanvasWebGLContext) -> WebGLShaderHandle:
+    val n = ctx.gl.shaders.len()
+    if n == 0:
+        return WebGLShaderHandle(id: -1, shader_type: 0, source: "", compiled: false, valid: false, info_log: "shader not found")
+    ctx.gl.shaders[n - 1]
+
+pub fn canvas_webgl_shader_source(ctx: CanvasWebGLContext, shader: WebGLShaderHandle, source: text) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.shader_source(shader.id, source)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_compile_shader(ctx: CanvasWebGLContext, shader: WebGLShaderHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _compiled = gl.compile_shader(shader.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_delete_shader(ctx: CanvasWebGLContext, shader: WebGLShaderHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.delete_shader(shader.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_is_shader(ctx: CanvasWebGLContext, shader: WebGLShaderHandle) -> bool:
+    ctx.gl.is_shader(shader.id)
+
+pub fn canvas_webgl_get_shader_source(ctx: CanvasWebGLContext, shader: WebGLShaderHandle) -> text:
+    ctx.gl.get_shader_source(shader.id)
+
+pub fn canvas_webgl_get_shader_info_log(ctx: CanvasWebGLContext, shader: WebGLShaderHandle) -> text:
+    ctx.gl.get_shader_info_log(shader.id)
+
+pub fn canvas_webgl_get_shader_precision_format(ctx: CanvasWebGLContext, shader_type: i32, precision_type: i32) -> WebGLShaderPrecisionFormat:
+    ctx.gl.get_shader_precision_format(shader_type, precision_type)
+
+pub fn canvas_webgl_create_program(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _handle = gl.create_program()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_last_program(ctx: CanvasWebGLContext) -> WebGLProgramHandle:
+    val n = ctx.gl.programs.len()
+    if n == 0:
+        return WebGLProgramHandle(id: -1, vertex_shader_id: -1, fragment_shader_id: -1, linked: false, valid: false, info_log: "program not found", active_attribs: [], active_uniforms: [], validate_status: false)
+    ctx.gl.programs[n - 1]
+
+pub fn canvas_webgl_attach_shader(ctx: CanvasWebGLContext, program: WebGLProgramHandle, shader: WebGLShaderHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.attach_shader(program.id, shader.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_link_program(ctx: CanvasWebGLContext, program: WebGLProgramHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _linked = gl.link_program(program.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_validate_program(ctx: CanvasWebGLContext, program: WebGLProgramHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.validate_program(program.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_use_program(ctx: CanvasWebGLContext, program: WebGLProgramHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.use_program(program.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_delete_program(ctx: CanvasWebGLContext, program: WebGLProgramHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.delete_program(program.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_is_program(ctx: CanvasWebGLContext, program: WebGLProgramHandle) -> bool:
+    ctx.gl.is_program(program.id)
+
+pub fn canvas_webgl_detach_shader(ctx: CanvasWebGLContext, program: WebGLProgramHandle, shader: WebGLShaderHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.detach_shader(program.id, shader.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_get_program_info_log(ctx: CanvasWebGLContext, program: WebGLProgramHandle) -> text:
+    ctx.gl.get_program_info_log(program.id)
+
+pub fn canvas_webgl_get_attached_shaders(ctx: CanvasWebGLContext, program: WebGLProgramHandle) -> [WebGLShaderHandle]:
+    ctx.gl.get_attached_shaders(program.id)
+
+pub fn canvas_webgl_get_shader_parameter(ctx: CanvasWebGLContext, shader: WebGLShaderHandle, pname: i32) -> WebGLParameterValue:
+    ctx.gl.get_shader_parameter(shader.id, pname)
+
+pub fn canvas_webgl_get_program_parameter(ctx: CanvasWebGLContext, program: WebGLProgramHandle, pname: i32) -> WebGLParameterValue:
+    ctx.gl.get_program_parameter(program.id, pname)
+
+pub fn canvas_webgl_get_attrib_location(ctx: CanvasWebGLContext, program: WebGLProgramHandle, name: text) -> i32:
+    ctx.gl.get_attrib_location(program.id, name)
+
+pub fn canvas_webgl_get_active_attrib(ctx: CanvasWebGLContext, program: WebGLProgramHandle, index: i32) -> WebGLActiveInfo:
+    ctx.gl.get_active_attrib(program.id, index)
+
+pub fn canvas_webgl_get_active_uniform(ctx: CanvasWebGLContext, program: WebGLProgramHandle, index: i32) -> WebGLActiveInfo:
+    ctx.gl.get_active_uniform(program.id, index)
+
+pub fn canvas_webgl_get_uniform_location(ctx: CanvasWebGLContext, program: WebGLProgramHandle, name: text) -> i32:
+    ctx.gl.get_uniform_location(program.id, name)
+
+pub fn canvas_webgl_get_uniform(ctx: CanvasWebGLContext, program: WebGLProgramHandle, location: i32) -> WebGLParameterValue:
+    ctx.gl.get_uniform(program.id, location)
+
+pub fn canvas_webgl_uniform_1i(ctx: CanvasWebGLContext, location: i32, value: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_1i(location, value)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_2i(ctx: CanvasWebGLContext, location: i32, x: i32, y: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_2i(location, x, y)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_3i(ctx: CanvasWebGLContext, location: i32, x: i32, y: i32, z: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_3i(location, x, y, z)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_4i(ctx: CanvasWebGLContext, location: i32, x: i32, y: i32, z: i32, w: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_4i(location, x, y, z, w)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_1iv(ctx: CanvasWebGLContext, location: i32, values: [i32]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_1iv(location, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_2iv(ctx: CanvasWebGLContext, location: i32, values: [i32]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_2iv(location, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_3iv(ctx: CanvasWebGLContext, location: i32, values: [i32]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_3iv(location, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_4iv(ctx: CanvasWebGLContext, location: i32, values: [i32]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_4iv(location, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_1f(ctx: CanvasWebGLContext, location: i32, value: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_1f(location, value)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_1fv(ctx: CanvasWebGLContext, location: i32, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_1fv(location, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_2f(ctx: CanvasWebGLContext, location: i32, x: f64, y: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_2f(location, x, y)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_3f(ctx: CanvasWebGLContext, location: i32, x: f64, y: f64, z: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_3f(location, x, y, z)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_4f(ctx: CanvasWebGLContext, location: i32, x: f64, y: f64, z: f64, w: f64) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_4f(location, x, y, z, w)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_2fv(ctx: CanvasWebGLContext, location: i32, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_2fv(location, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_3fv(ctx: CanvasWebGLContext, location: i32, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_3fv(location, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_4fv(ctx: CanvasWebGLContext, location: i32, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_4fv(location, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_matrix2fv(ctx: CanvasWebGLContext, location: i32, transpose: bool, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_matrix2fv(location, transpose, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_matrix3fv(ctx: CanvasWebGLContext, location: i32, transpose: bool, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_matrix3fv(location, transpose, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_uniform_matrix4fv(ctx: CanvasWebGLContext, location: i32, transpose: bool, values: [f64]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.uniform_matrix4fv(location, transpose, values)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_create_texture(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _handle = gl.create_texture()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_last_texture(ctx: CanvasWebGLContext) -> WebGLTextureHandle:
+    val n = ctx.gl.textures.len()
+    if n == 0:
+        return WebGLTextureHandle(id: -1, valid: false, error: "texture not found", target: 0, width: 0, height: 0, level: 0, internal_format: 0, format: 0, pixel_type: 0, initialized: false, min_filter: 0, mag_filter: 0, wrap_s: 0, wrap_t: 0, mipmap_generated: false, pixels: [])
+    ctx.gl.textures[n - 1]
+
+pub fn canvas_webgl_is_texture(ctx: CanvasWebGLContext, texture: WebGLTextureHandle) -> bool:
+    ctx.gl.is_texture(texture.id)
+
+pub fn canvas_webgl_delete_texture(ctx: CanvasWebGLContext, texture: WebGLTextureHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.delete_texture(texture.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_create_sampler(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _handle = gl.create_sampler()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_last_sampler(ctx: CanvasWebGLContext) -> WebGLSamplerHandle:
+    val n = ctx.gl.samplers.len()
+    if n == 0:
+        return WebGLSamplerHandle(id: -1, valid: false, error: "sampler not found", min_filter: 0, mag_filter: 0, wrap_s: 0, wrap_t: 0)
+    ctx.gl.samplers[n - 1]
+
+pub fn canvas_webgl_is_sampler(ctx: CanvasWebGLContext, sampler: WebGLSamplerHandle) -> bool:
+    ctx.gl.is_sampler(sampler.id)
+
+pub fn canvas_webgl_delete_sampler(ctx: CanvasWebGLContext, sampler: WebGLSamplerHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.delete_sampler(sampler.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_active_texture(ctx: CanvasWebGLContext, texture: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.active_texture(texture)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_create_framebuffer(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _handle = gl.create_framebuffer()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_last_framebuffer(ctx: CanvasWebGLContext) -> WebGLFramebufferHandle:
+    val n = ctx.gl.framebuffers.len()
+    if n == 0:
+        return WebGLFramebufferHandle(id: -1, valid: false, error: "framebuffer not found", color_texture_id: -1, color_texture_face: 0, color_renderbuffer_id: -1, depth_renderbuffer_id: -1, stencil_renderbuffer_id: -1, depth_stencil_renderbuffer_id: -1)
+    ctx.gl.framebuffers[n - 1]
+
+pub fn canvas_webgl_is_framebuffer(ctx: CanvasWebGLContext, framebuffer: WebGLFramebufferHandle) -> bool:
+    ctx.gl.is_framebuffer(framebuffer.id)
+
+pub fn canvas_webgl_delete_framebuffer(ctx: CanvasWebGLContext, framebuffer: WebGLFramebufferHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.delete_framebuffer(framebuffer.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_bind_framebuffer(ctx: CanvasWebGLContext, target: i32, framebuffer: WebGLFramebufferHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.bind_framebuffer(target, framebuffer.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_create_renderbuffer(ctx: CanvasWebGLContext) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _handle = gl.create_renderbuffer()
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_last_renderbuffer(ctx: CanvasWebGLContext) -> WebGLRenderbufferHandle:
+    val n = ctx.gl.renderbuffers.len()
+    if n == 0:
+        return WebGLRenderbufferHandle(id: -1, valid: false, error: "renderbuffer not found", internal_format: 0, width: 0, height: 0, initialized: false)
+    ctx.gl.renderbuffers[n - 1]
+
+pub fn canvas_webgl_is_renderbuffer(ctx: CanvasWebGLContext, renderbuffer: WebGLRenderbufferHandle) -> bool:
+    ctx.gl.is_renderbuffer(renderbuffer.id)
+
+pub fn canvas_webgl_delete_renderbuffer(ctx: CanvasWebGLContext, renderbuffer: WebGLRenderbufferHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.delete_renderbuffer(renderbuffer.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_bind_renderbuffer(ctx: CanvasWebGLContext, target: i32, renderbuffer: WebGLRenderbufferHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.bind_renderbuffer(target, renderbuffer.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_renderbuffer_storage(ctx: CanvasWebGLContext, target: i32, internal_format: i32, width: i32, height: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.renderbuffer_storage(target, internal_format, width, height)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_get_renderbuffer_parameter(ctx: CanvasWebGLContext, target: i32, pname: i32) -> WebGLParameterValue:
+    ctx.gl.get_renderbuffer_parameter(target, pname)
+
+pub fn canvas_webgl_framebuffer_texture_2d(ctx: CanvasWebGLContext, target: i32, attachment: i32, textarget: i32, texture: WebGLTextureHandle, level: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.framebuffer_texture_2d(target, attachment, textarget, texture.id, level)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_framebuffer_renderbuffer(ctx: CanvasWebGLContext, target: i32, attachment: i32, renderbuffertarget: i32, renderbuffer: WebGLRenderbufferHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.framebuffer_renderbuffer(target, attachment, renderbuffertarget, renderbuffer.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_get_framebuffer_attachment_parameter(ctx: CanvasWebGLContext, target: i32, attachment: i32, pname: i32) -> WebGLParameterValue:
+    ctx.gl.get_framebuffer_attachment_parameter(target, attachment, pname)
+
+pub fn canvas_webgl_check_framebuffer_status(ctx: CanvasWebGLContext, target: i32) -> i32:
+    var gl = ctx.gl
+    gl.check_framebuffer_status(target)
+
+pub fn canvas_webgl_draw_buffers(ctx: CanvasWebGLContext, buffers: [i32]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.draw_buffers(buffers)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_read_buffer(ctx: CanvasWebGLContext, src: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.read_buffer(src)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_bind_texture(ctx: CanvasWebGLContext, target: i32, texture: WebGLTextureHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.bind_texture(target, texture.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_tex_parameter_i(ctx: CanvasWebGLContext, target: i32, pname: i32, param: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.tex_parameter_i(target, pname, param)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_get_tex_parameter(ctx: CanvasWebGLContext, target: i32, pname: i32) -> WebGLParameterValue:
+    ctx.gl.get_tex_parameter(target, pname)
+
+pub fn canvas_webgl_bind_sampler(ctx: CanvasWebGLContext, texture_unit_index: i32, sampler: WebGLSamplerHandle) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.bind_sampler(texture_unit_index, sampler.id)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_sampler_parameter_i(ctx: CanvasWebGLContext, sampler: WebGLSamplerHandle, pname: i32, param: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.sampler_parameter_i(sampler.id, pname, param)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_get_sampler_parameter(ctx: CanvasWebGLContext, sampler: WebGLSamplerHandle, pname: i32) -> WebGLParameterValue:
+    ctx.gl.get_sampler_parameter(sampler.id, pname)
+
+pub fn canvas_webgl_tex_image_2d(ctx: CanvasWebGLContext, target: i32, level: i32, internal_format: i32, width: i32, height: i32, border: i32, format: i32, pixel_type: i32, pixels: [u8]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.tex_image_2d(target, level, internal_format, width, height, border, format, pixel_type, pixels)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_tex_sub_image_2d(ctx: CanvasWebGLContext, target: i32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: i32, pixel_type: i32, pixels: [u8]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.tex_sub_image_2d(target, level, xoffset, yoffset, width, height, format, pixel_type, pixels)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_compressed_tex_image_2d(ctx: CanvasWebGLContext, target: i32, level: i32, internal_format: i32, width: i32, height: i32, border: i32, data: [u8]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.compressed_tex_image_2d(target, level, internal_format, width, height, border, data)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_compressed_tex_sub_image_2d(ctx: CanvasWebGLContext, target: i32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: i32, data: [u8]) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.compressed_tex_sub_image_2d(target, level, xoffset, yoffset, width, height, format, data)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_copy_tex_image_2d(ctx: CanvasWebGLContext, target: i32, level: i32, internal_format: i32, x: i32, y: i32, width: i32, height: i32, border: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.copy_tex_image_2d(target, level, internal_format, x, y, width, height, border)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_copy_tex_sub_image_2d(ctx: CanvasWebGLContext, target: i32, level: i32, xoffset: i32, yoffset: i32, x: i32, y: i32, width: i32, height: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.copy_tex_sub_image_2d(target, level, xoffset, yoffset, x, y, width, height)
+    next.gl = gl
+    next
+
+pub fn canvas_webgl_generate_mipmap(ctx: CanvasWebGLContext, target: i32) -> CanvasWebGLContext:
+    var next = ctx
+    var gl = next.gl
+    val _ok = gl.generate_mipmap(target)
+    next.gl = gl
+    next
+
+# =========================================================================
+# Shape Drawing
+# =========================================================================
+
+pub fn canvas_fill_rect(ctx: CanvasContext2D, x: f64, y: f64, w: f64, h: f64):
+    """Draw a filled rectangle."""
+    ctx.fill_rect(x, y, w, h)
+
+pub fn canvas_stroke_rect(ctx: CanvasContext2D, x: f64, y: f64, w: f64, h: f64):
+    """Draw a stroked rectangle."""
+    ctx.stroke_rect(x, y, w, h)
+
+pub fn canvas_clear_rect(ctx: CanvasContext2D, x: f64, y: f64, w: f64, h: f64):
+    """Clear a rectangular area."""
+    ctx.clear_rect(x, y, w, h)
+
+# =========================================================================
+# Text Drawing
+# =========================================================================
+
+pub fn canvas_fill_text(ctx: CanvasContext2D, txt: text, x: f64, y: f64):
+    """Draw filled text."""
+    ctx.fill_text(txt, x, y)
+
+pub fn canvas_stroke_text(ctx: CanvasContext2D, txt: text, x: f64, y: f64):
+    """Draw stroked text."""
+    ctx.stroke_text(txt, x, y)
+
+# =========================================================================
+# Path Operations
+# =========================================================================
+
+pub fn canvas_begin_path(ctx: CanvasContext2D):
+    """Begin a new path."""
+    ctx.begin_path()
+
+pub fn canvas_move_to(ctx: CanvasContext2D, x: f64, y: f64):
+    """Move the pen to (x, y)."""
+    ctx.move_to(x, y)
+
+pub fn canvas_line_to(ctx: CanvasContext2D, x: f64, y: f64):
+    """Draw a line from the current position to (x, y)."""
+    ctx.line_to(x, y)
+
+pub fn canvas_arc(ctx: CanvasContext2D, x: f64, y: f64, r: f64, start: f64, end: f64):
+    """Draw an arc."""
+    ctx.arc(x, y, r, start, end)
+
+pub enum ArcDirection:
+    Clockwise
+    Anticlockwise
+
+pub fn canvas_arc_with_direction(ctx: CanvasContext2D, x: f64, y: f64, r: f64, start: f64, end: f64, direction: ArcDirection) -> CanvasContext2D:
+    """Draw an arc and preserve the browser anticlockwise path flag."""
+    ctx.arc_with_direction(x, y, r, start, end, direction == ArcDirection.Anticlockwise)
+    ctx
+
+pub fn canvas_ellipse(ctx: CanvasContext2D, x: f64, y: f64, radius_x: f64, radius_y: f64, rotation: f64, start: f64, end: f64, direction: ArcDirection) -> CanvasContext2D:
+    """Draw an ellipse."""
+    ctx.ellipse(x, y, radius_x, radius_y, rotation, start, end, direction == ArcDirection.Anticlockwise)
+    ctx
+
+pub fn canvas_bezier_curve_to(ctx: CanvasContext2D, cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64):
+    """Draw a cubic bezier curve."""
+    ctx.bezier_curve_to(cp1x, cp1y, cp2x, cp2y, x, y)
+
+pub fn canvas_quadratic_curve_to(ctx: CanvasContext2D, cpx: f64, cpy: f64, x: f64, y: f64):
+    """Draw a quadratic bezier curve."""
+    ctx.quadratic_curve_to(cpx, cpy, x, y)
+
+pub fn canvas_close_path(ctx: CanvasContext2D):
+    """Close the current path."""
+    ctx.close_path()
+
+pub fn canvas_fill(ctx: CanvasContext2D):
+    """Fill the current path."""
+    ctx.fill()
+
+pub fn canvas_stroke(ctx: CanvasContext2D):
+    """Stroke the current path."""
+    ctx.stroke()
+
+# =========================================================================
+# Style Setters
+# =========================================================================
+
+pub fn canvas_set_fill_style(ctx: CanvasContext2D, color: text):
+    """Set the fill color."""
+    ctx.set_fill_style(color)
+
+pub fn canvas_set_stroke_style(ctx: CanvasContext2D, color: text):
+    """Set the stroke color."""
+    ctx.set_stroke_style(color)
+
+pub fn canvas_set_line_width(ctx: CanvasContext2D, width: f64):
+    """Set the line width."""
+    ctx.set_line_width(width)
+
+pub fn canvas_set_font(ctx: CanvasContext2D, font_desc: text):
+    """Set the font descriptor."""
+    ctx.set_font(font_desc)
+
+# =========================================================================
+# State Save / Restore
+# =========================================================================
+
+pub fn canvas_save(ctx: CanvasContext2D):
+    """Save the current drawing state onto the stack."""
+    ctx.save()
+
+pub fn canvas_restore(ctx: CanvasContext2D):
+    """Restore the most recently saved drawing state."""
+    ctx.restore()
+
+# =========================================================================
+# Transforms
+# =========================================================================
+
+pub fn canvas_translate(ctx: CanvasContext2D, x: f64, y: f64):
+    """Apply a translation transform."""
+    ctx.translate(x, y)
+
+pub fn canvas_rotate(ctx: CanvasContext2D, angle: f64):
+    """Apply a rotation transform."""
+    ctx.rotate(angle)
+
+pub fn canvas_scale(ctx: CanvasContext2D, x: f64, y: f64):
+    """Apply a scale transform."""
+    ctx.scale(x, y)
+
+# =========================================================================
+# Image Drawing
+# =========================================================================
+
+pub fn canvas_draw_image(ctx: CanvasContext2D, src: text, x: f64, y: f64, w: f64, h: f64) -> CanvasContext2D:
+    """Draw an image from the given source path."""
+    ctx.draw_image(src, x, y, w, h)
+    ctx
+
+pub fn canvas_draw_image_region(ctx: CanvasContext2D, src: text, sx: f64, sy: f64, sw: f64, sh: f64, dx: f64, dy: f64, dw: f64, dh: f64) -> CanvasContext2D:
+    """Draw a source image rectangle into the destination rectangle."""
+    ctx.draw_image_region(src, sx, sy, sw, sh, dx, dy, dw, dh)
+    ctx
+
+# =========================================================================
+# Image Data
+# =========================================================================
+
+pub fn canvas_get_image_data(ctx: CanvasContext2D, sx: i32, sy: i32, sw: i32, sh: i32) -> CanvasImageData:
+    """Return a deterministic RGBA copy for the requested rectangle."""
+    ctx.get_image_data(sx, sy, sw, sh)
+
+pub fn canvas_put_image_data(ctx: CanvasContext2D, image: CanvasImageData, dx: i32, dy: i32) -> CanvasContext2D:
+    """Copy RGBA image data into the canvas backing store."""
+    ctx.put_image_data(image, dx, dy)
+    ctx
+
+# =========================================================================
+# Text Measurement
+# =========================================================================
+
+pub fn canvas_measure_text(ctx: CanvasContext2D, txt: text) -> f64:
+    """Width of the text in the current font (TrueType hmtx advances)."""
+    ctx.measure_width(txt)
+
+# Font file a CSS font shorthand resolves to (the face measure_width and fillText use).
+# reason: input is the DOM `font` shorthand string itself
+# @allow(primitive_api)
+pub fn canvas_font_face_path(font_desc: text) -> text:
+    val st = _canvas_font_style(font_desc)
+    _canvas_font_path(st[1] > 0.5, st[2] as i32)
+
+# =========================================================================
+# Command Buffer Access
+# =========================================================================
+
+pub fn canvas_get_commands(ctx: CanvasContext2D) -> [text]:
+    """Return the accumulated draw commands for the renderer."""
+    ctx._commands
+
+val SIMPLE2D_WEBGPU_BUFFER_USAGE_COPY_DST: i64 = 8
+
+pub class Simple2DCommandSummary:
+    command_count: i32
+    last_kind: text
+    canvas2d_json: text
+
+pub class Simple2DWebGPUDrawEvidence:
+    available: bool
+    submitted: bool
+    status: text
+    command_count: i32
+    queue_write_count: i32
+    render_pass_count: i32
+    draw_call_count: i32
+    present_count: i32
+    pipeline_valid: bool
+    canvas2d_json: text
+
+    fn summary() -> text:
+        "status={self.status};commands={self.command_count};writes={self.queue_write_count};render_passes={self.render_pass_count};draws={self.draw_call_count};presents={self.present_count}"
+
+pub class Simple3DCommandSummary:
+    command_count: i32
+    triangle_count: i32
+    last_kind: text
+    scene3d_json: text
+
+pub class Simple3DWebGPUDrawEvidence:
+    available: bool
+    submitted: bool
+    status: text
+    command_count: i32
+    triangle_count: i32
+    queue_write_count: i32
+    render_pass_count: i32
+    draw_call_count: i32
+    present_count: i32
+    pipeline_valid: bool
+    scene_payload_bytes: i64
+    scene_payload_checksum: i64
+    scene3d_json: text
+
+    fn summary() -> text:
+        "status={self.status};commands={self.command_count};triangles={self.triangle_count};scene_bytes={self.scene_payload_bytes};scene_checksum={self.scene_payload_checksum};writes={self.queue_write_count};render_passes={self.render_pass_count};draws={self.draw_call_count};presents={self.present_count}"
+
+    fn to_json() -> text:
+        val available_text = if self.available: "true" else: "false"
+        val submitted_text = if self.submitted: "true" else: "false"
+        val pipeline_text = if self.pipeline_valid: "true" else: "false"
+        "{\"status\":\"{self.status}\",\"available\":{available_text},\"submitted\":{submitted_text},\"commands\":{self.command_count},\"triangles\":{self.triangle_count},\"scenePayloadBytes\":{self.scene_payload_bytes},\"scenePayloadChecksum\":{self.scene_payload_checksum},\"writes\":{self.queue_write_count},\"renderPasses\":{self.render_pass_count},\"drawCalls\":{self.draw_call_count},\"presents\":{self.present_count},\"pipelineValid\":{pipeline_text},\"scene\":{self.scene3d_json}}"
+
+fn _simple3d_scene_checksum(scene_json: text) -> i64:
+    var hash: i64 = 5381
+    for ch in scene_json:
+        hash = ((hash << 5) + hash) + ch.ord()
+    if hash < 0:
+        return 0 - hash
+    hash
+
+pub class Simple3DContext:
+    width: i32
+    height: i32
+    commands: [text]
+    triangle_count_value: i32
+
+    me clear_color(color: i32) -> Simple3DContext:
+        self.commands.push("{\"op\":\"clearColor\",\"color\":{color}}")
+        self
+
+    me camera_perspective(fov_degrees: i32, near_plane: i32, far_plane: i32) -> Simple3DContext:
+        self.commands.push("{\"op\":\"cameraPerspective\",\"fov\":{fov_degrees},\"near\":{near_plane},\"far\":{far_plane}}")
+        self
+
+    me triangle(x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, x3: i32, y3: i32, z3: i32, color: i32) -> Simple3DContext:
+        self.commands.push("{\"op\":\"triangle\",\"vertices\":[[{x1},{y1},{z1}],[{x2},{y2},{z2}],[{x3},{y3},{z3}]],\"color\":{color}}")
+        self.triangle_count_value = self.triangle_count_value + 1
+        self
+
+    me clear() -> Simple3DContext:
+        self.commands = []
+        self.triangle_count_value = 0
+        self
+
+    fn command_count() -> i32:
+        self.commands.len().to_i32()
+
+    fn triangle_count() -> i32:
+        self.triangle_count_value
+
+    fn last_kind() -> text:
+        if self.commands.len() == 0:
+            return ""
+        val command = self.commands[self.commands.len() - 1]
+        if command.contains("\"op\":\"triangle\""):
+            return "triangle"
+        if command.contains("\"op\":\"cameraPerspective\""):
+            return "cameraPerspective"
+        if command.contains("\"op\":\"clearColor\""):
+            return "clearColor"
+        "unknown"
+
+    fn to_scene3d_json() -> text:
+        "{\"type\":\"simple3d\",\"width\":{self.width},\"height\":{self.height},\"commands\":[" + self.commands.join(",") + "]}"
+
+    fn summary() -> Simple3DCommandSummary:
+        Simple3DCommandSummary(command_count: self.command_count(), triangle_count: self.triangle_count(), last_kind: self.last_kind(), scene3d_json: self.to_scene3d_json())
+
+    fn submit_to_webgpu(secure_context: bool) -> Simple3DWebGPUDrawEvidence:
+        var ctx = canvas_get_context_webgpu(self.width, self.height, secure_context)
+        val json = self.to_scene3d_json()
+        val commands = self.command_count()
+        val triangles = self.triangle_count()
+        val scene_bytes = json.len().to_i64()
+        val scene_checksum = _simple3d_scene_checksum(json)
+        if not ctx.is_available():
+            return Simple3DWebGPUDrawEvidence(available: false, submitted: false, status: "webgpu-unavailable", command_count: commands, triangle_count: triangles, queue_write_count: 0, render_pass_count: 0, draw_call_count: 0, present_count: 0, pipeline_valid: false, scene_payload_bytes: scene_bytes, scene_payload_checksum: scene_checksum, scene3d_json: json)
+        if not ctx.request_device():
+            return Simple3DWebGPUDrawEvidence(available: false, submitted: false, status: ctx.gpu.last_error, command_count: commands, triangle_count: triangles, queue_write_count: 0, render_pass_count: 0, draw_call_count: 0, present_count: 0, pipeline_valid: false, scene_payload_bytes: scene_bytes, scene_payload_checksum: scene_checksum, scene3d_json: json)
+        if not ctx.configure():
+            return Simple3DWebGPUDrawEvidence(available: true, submitted: false, status: ctx.gpu.last_error, command_count: commands, triangle_count: triangles, queue_write_count: 0, render_pass_count: 0, draw_call_count: 0, present_count: 0, pipeline_valid: false, scene_payload_bytes: scene_bytes, scene_payload_checksum: scene_checksum, scene3d_json: json)
+        val vertex = ctx.create_shader_module("simple3d-vertex", "@vertex fn main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4f { var pos = array<vec3f, 3>(vec3f(0.0, 0.6, 0.0), vec3f(-0.6, -0.6, 0.0), vec3f(0.6, -0.6, 0.0)); return vec4f(pos[vertex_index], 1.0); }")
+        val fragment = ctx.create_shader_module("simple3d-fragment", "@fragment fn main() -> @location(0) vec4f { return vec4f(0.2, 0.8, 1.0, 1.0); }")
+        val pipeline = ctx.create_render_pipeline(vertex, fragment)
+        if not pipeline.valid:
+            return Simple3DWebGPUDrawEvidence(available: true, submitted: false, status: "render-pipeline-invalid", command_count: commands, triangle_count: triangles, queue_write_count: 0, render_pass_count: 0, draw_call_count: 0, present_count: 0, pipeline_valid: false, scene_payload_bytes: scene_bytes, scene_payload_checksum: scene_checksum, scene3d_json: json)
+        var gpu_ctx: WebGPUContext = ctx.gpu
+        var resources = gpu_ctx.resources
+        val upload_size = if scene_bytes <= 0: 4 else: scene_bytes
+        val buffer = resources.create_buffer("simple3d-scene-command-buffer", upload_size, SIMPLE2D_WEBGPU_BUFFER_USAGE_COPY_DST)
+        gpu_ctx.resources = resources
+        val wrote = gpu_ctx.queue_write_buffer(buffer.id, 0, upload_size)
+        var encoder = gpu_ctx.create_command_encoder("simple3d-scene-upload")
+        val began = encoder.begin_render_pass()
+        val set_pipeline = encoder.set_pipeline(pipeline.id)
+        val vertex_count = if triangles <= 0: 3 else: triangles.to_i64() * 3
+        val drawn = encoder.draw(vertex_count, 1)
+        val ended = encoder.end_render_pass()
+        val command_buffer = encoder.finish("simple3d-scene-upload-commands")
+        val submitted = wrote and began and set_pipeline and drawn and ended and gpu_ctx.queue_submit([command_buffer])
+        ctx.gpu = gpu_ctx
+        val replay = webgpu_software_execute_queue(ctx.gpu.queue)
+        val presented = if submitted: ctx.present() else: false
+        val status = if submitted and replay.valid and presented: "submitted-webgpu-3d-scene-upload" else: "webgpu-3d-scene-submit-failed"
+        Simple3DWebGPUDrawEvidence(available: true, submitted: submitted and replay.valid and presented, status: status, command_count: commands, triangle_count: triangles, queue_write_count: replay.queue_write_count, render_pass_count: replay.render_pass_count, draw_call_count: replay.draw_count, present_count: ctx.gpu.present_count, pipeline_valid: pipeline.valid, scene_payload_bytes: scene_bytes, scene_payload_checksum: scene_checksum, scene3d_json: json)
+
+pub class Simple2DContext:
+    width: i32
+    height: i32
+    scene: RenderScene
+
+    me fill_rect(x: i32, y: i32, w: i32, h: i32, color: u32) -> Simple2DContext:
+        self.scene = self.scene.push(SceneCommand.fill_rect(x, y, w, h, color))
+        self
+
+    me stroke_rect(x: i32, y: i32, w: i32, h: i32, color: u32, stroke_width: i32) -> Simple2DContext:
+        self.scene = self.scene.push(SceneCommand.stroke_rect(x, y, w, h, color, stroke_width))
+        self
+
+    me text(x: i32, y: i32, value: text, font_size: i32, color: u32) -> Simple2DContext:
+        self.scene = self.scene.push(SceneCommand.text(x, y, value, font_size, color))
+        self
+
+    me clear() -> Simple2DContext:
+        self.scene = RenderScene.new(self.width, self.height)
+        self
+
+    fn command_count() -> i32:
+        self.scene.commands.len().to_i32()
+
+    fn last_kind() -> text:
+        if self.scene.commands.len() == 0:
+            return ""
+        self.scene.commands[self.scene.commands.len() - 1].kind
+
+    fn to_canvas2d_json() -> text:
+        render_scene_to_canvas2d_ops(self.scene)
+
+    fn summary() -> Simple2DCommandSummary:
+        Simple2DCommandSummary(command_count: self.command_count(), last_kind: self.last_kind(), canvas2d_json: self.to_canvas2d_json())
+
+    fn submit_to_webgpu(secure_context: bool) -> Simple2DWebGPUDrawEvidence:
+        var ctx = canvas_get_context_webgpu(self.width, self.height, secure_context)
+        val json = self.to_canvas2d_json()
+        val commands = self.command_count()
+        if not ctx.is_available():
+            return Simple2DWebGPUDrawEvidence(available: false, submitted: false, status: "webgpu-unavailable", command_count: commands, queue_write_count: 0, render_pass_count: 0, draw_call_count: 0, present_count: 0, pipeline_valid: false, canvas2d_json: json)
+        if not ctx.request_device():
+            return Simple2DWebGPUDrawEvidence(available: false, submitted: false, status: ctx.gpu.last_error, command_count: commands, queue_write_count: 0, render_pass_count: 0, draw_call_count: 0, present_count: 0, pipeline_valid: false, canvas2d_json: json)
+        if not ctx.configure():
+            return Simple2DWebGPUDrawEvidence(available: true, submitted: false, status: ctx.gpu.last_error, command_count: commands, queue_write_count: 0, render_pass_count: 0, draw_call_count: 0, present_count: 0, pipeline_valid: false, canvas2d_json: json)
+        val vertex = ctx.create_shader_module("simple2d-vertex", "@vertex fn main() -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }")
+        val fragment = ctx.create_shader_module("simple2d-fragment", "@fragment fn main() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }")
+        val pipeline = ctx.create_render_pipeline(vertex, fragment)
+        if not pipeline.valid:
+            return Simple2DWebGPUDrawEvidence(available: true, submitted: false, status: "render-pipeline-invalid", command_count: commands, queue_write_count: 0, render_pass_count: 0, draw_call_count: 0, present_count: 0, pipeline_valid: false, canvas2d_json: json)
+        var gpu_ctx: WebGPUContext = ctx.gpu
+        var resources = gpu_ctx.resources
+        val upload_size = if commands <= 0: 4 else: commands.to_i64() * 32
+        val buffer = resources.create_buffer("simple2d-command-buffer", upload_size, SIMPLE2D_WEBGPU_BUFFER_USAGE_COPY_DST)
+        gpu_ctx.resources = resources
+        val wrote = gpu_ctx.queue_write_buffer(buffer.id, 0, upload_size)
+        var encoder = gpu_ctx.create_command_encoder("simple2d-render")
+        val began = encoder.begin_render_pass()
+        val set_pipeline = encoder.set_pipeline(pipeline.id)
+        val drawn = encoder.draw(if commands <= 0: 3 else: commands.to_i64() * 6, 1)
+        val ended = encoder.end_render_pass()
+        val command_buffer = encoder.finish("simple2d-render-commands")
+        val submitted = wrote and began and set_pipeline and drawn and ended and gpu_ctx.queue_submit([command_buffer])
+        ctx.gpu = gpu_ctx
+        val replay = webgpu_software_execute_queue(ctx.gpu.queue)
+        val presented = if submitted: ctx.present() else: false
+        val status = if submitted and replay.valid and presented: "submitted-webgpu-render" else: "webgpu-render-submit-failed"
+        Simple2DWebGPUDrawEvidence(available: true, submitted: submitted and replay.valid and presented, status: status, command_count: commands, queue_write_count: replay.queue_write_count, render_pass_count: replay.render_pass_count, draw_call_count: replay.draw_count, present_count: ctx.gpu.present_count, pipeline_valid: pipeline.valid, canvas2d_json: json)
+
+pub fn canvas_get_context_simple2d(width: i32, height: i32) -> Simple2DContext:
+    Simple2DContext(width: width, height: height, scene: RenderScene.new(width, height))
+
+pub fn canvas_get_context_simple3d(width: i32, height: i32) -> Simple3DContext:
+    Simple3DContext(width: width, height: height, commands: [], triangle_count_value: 0)

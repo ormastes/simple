@@ -1,0 +1,55 @@
+use std.io_runtime.{get_args, file_write, time_now_unix_micros}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+use std.nogc_async_mut.dns.parse.{dns_parse_wire_response}
+use std.nogc_async_mut.dns.query.{dns_get_message_header, dns_get_message_questions, dns_get_header_id, dns_get_question_name}
+use std.nogc_async_mut.dns.build.{dns_serialize_wire_bytes}
+use std.nogc_async_mut.dns.types.{
+    DNS_TYPE_A, DNS_CLASS_IN, DNS_RCODE_NOERROR, DNS_RCODE_NXDOMAIN,
+    dns_create_header, dns_create_question, dns_create_rr, dns_create_message
+}
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 2:
+        return 1
+    val port_file = args[1]
+    var sock = UdpSocket.bind("127.0.0.1:0").unwrap()
+    val _t = sock.set_read_timeout(Some(5000))
+    val addr = sock.local_addr().unwrap()
+    val _w = file_write(port_file, addr)
+
+    # Serve up to 2 DNS queries:
+    # 1) "service.local" -> A 198.51.100.77 (RCODE=0)
+    # 2) any other name -> NXDOMAIN (RCODE=3)
+    var handled = 0
+    val started = time_now_unix_micros()
+    while handled < 2:
+        if (time_now_unix_micros() - started) / 1000 > 8000:
+            break
+        match sock.recv_from(512):
+            case Ok(pair):
+                val req_res = dns_parse_wire_response(pair.0)
+                if req_res.valid:
+                    val req = req_res.message
+                    val hdr = dns_get_message_header(req)
+                    val qid = dns_get_header_id(hdr)
+                    val qs = dns_get_message_questions(req)
+                    var qname = "unknown"
+                    if qs.len() > 0:
+                        qname = dns_get_question_name(qs[0])
+                    val q = dns_create_question(qname, DNS_TYPE_A, DNS_CLASS_IN)
+                    if qname == "service.local":
+                        val rhdr = dns_create_header(qid, 1, 0, 1, 0, 1, 1, DNS_RCODE_NOERROR, 1, 1, 0, 0)
+                        val rr = dns_create_rr(qname, DNS_TYPE_A, DNS_CLASS_IN, 60, "198.51.100.77")
+                        val resp = dns_serialize_wire_bytes(dns_create_message(rhdr, [q], [rr], [], []))
+                        val _s = sock.send_to(resp, pair.1)
+                    else:
+                        val rhdr = dns_create_header(qid, 1, 0, 1, 0, 1, 1, DNS_RCODE_NXDOMAIN, 1, 0, 0, 0)
+                        val resp = dns_serialize_wire_bytes(dns_create_message(rhdr, [q], [], [], []))
+                        val _s = sock.send_to(resp, pair.1)
+                    handled = handled + 1
+            case Err(_):
+                sleep_ms(5)
+    sock.close()
+    0

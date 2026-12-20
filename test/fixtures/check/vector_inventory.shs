@@ -1,0 +1,46 @@
+#!/bin/sh
+# Stop at compiler invocation. These checks qualify only the evidence inputs.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+dir="$tmp/tools/vector_font_diff"
+mkdir -p "$tmp/scripts/check" "$dir/out"
+guard=scripts/check/check-vector-font-raster-c-parity.shs
+cp "$guard" "$tmp/$guard"
+cat >"$tmp/cc" <<'CC'
+#!/bin/sh
+echo compiler-reached
+exit 42
+CC
+chmod +x "$tmp/cc"
+export CC="$tmp/cc" SIMPLE_VECTOR_FONT_BINARY="$tmp/cc" BUILD_DIR="$tmp/build"
+summary="$dir/out/summary.txt"
+printf '%s\n' glyphs_compared=10 findings=0 'vector-font-diff verdict: PASS' >"$summary"
+touch -t 202501020000 "$summary"
+cases=0
+check() {
+    rc=0
+    sh "$tmp/$guard" >"$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" -ne "$1" ] || ! grep -F "$2" "$tmp/out" >/dev/null; then
+        cat "$tmp/out" >&2
+        echo "FAIL expected $1 $2 got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+set -- simple_vector_font_dump.spl chrome_vector_font_dump.js vector_font_diff.js
+for name do
+    echo source >"$dir/$name"
+    touch -t 202501010000 "$dir/$name"
+done
+for name do
+    mv "$dir/$name" "$dir/saved"
+    check 2 missing-chrome-accuracy-input
+    mv "$dir/saved" "$dir/$name"
+    touch -t 202501030000 "$dir/$name"
+    check 2 stale-chrome-accuracy-evidence
+    touch -t 202501010000 "$dir/$name"
+done
+check 42 compiler-reached
+echo "PASS — $cases vector evidence cases checked"

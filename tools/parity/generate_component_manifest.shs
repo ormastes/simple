@@ -1,0 +1,81 @@
+#!/bin/sh
+# Rebuild the Chrome component renderer parity manifest from its local corpora.
+set -eu
+export LC_ALL=C
+
+case "${1:-}" in
+    '') [ "$#" -eq 0 ] || exit 2 ;;
+    --check) [ "$#" -eq 1 ] || exit 2 ;;
+    *) echo "usage: $0 [--check]" >&2; exit 2 ;;
+esac
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$repo"
+fixture_root=test/fixtures/chrome_component_renderer_parity
+manifest=$fixture_root/manifest.sdn
+font=assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf
+
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256; }
+else
+    echo 'manifest generation requires sha256sum or shasum' >&2
+    exit 1
+fi
+
+write_corpus() {
+    corpus=$1
+    id_prefix=$2
+    expected=$3
+    shift 3
+    count=0
+    for path in "$@"; do
+        if [ ! -f "$path" ]; then
+            printf 'missing HTML fixture: %s\n' "$path" >&2
+            return 1
+        fi
+        case "$path" in
+            *[!a-zA-Z0-9_./-]*)
+                printf 'unsupported characters in fixture path: %s\n' "$path" >&2
+                return 1 ;;
+        esac
+        filename=${path##*/}
+        stem=${filename%.html}
+        case "$stem" in *.*) echo "unexpected dot in fixture stem: $stem" >&2; return 1 ;; esac
+        [ -n "$stem" ] || return 1
+        digest=$(sha256 < "$path") || return 1
+        printf '(case id: "%s%s" corpus: "%s" source_kind: "file" source_ref: "%s" source_sha256: "%s")\n' \
+            "$id_prefix" "$stem" "$corpus" "$path" "${digest%% *}"
+        count=$((count + 1))
+    done
+    if [ "$count" -ne "$expected" ]; then
+        printf '%s: expected %s fixtures, found %s\n' "$corpus" "$expected" "$count" >&2
+        return 1
+    fi
+}
+
+draft=$(mktemp "$fixture_root/.manifest.XXXXXX")
+trap 'rm -f "$draft"' EXIT
+trap 'exit 1' HUP INT TERM
+
+font_digest=$(sha256 < "$font")
+header='(chrome_component_renderer_parity schema: "v1" fixture_schema: "v1" comparison_policy_version: "policy/v1" locale: "en-US" timezone: "UTC" color_profile: "srgb" animation_time_ms: 0 width: 1024 height: 768 dpr_milli: 1000 policy_id: "exact" policy_version: 1 channel_delta: 0 max_differing_pixels: 0'
+header="$header font_ref: \"$font\" font_hash: \"${font_digest%% *}\""
+config_digest=$(printf '%s' "$header" | sha256)
+{
+    printf '%s config_hash: "%s")\n' "$header" "${config_digest%% *}"
+    write_corpus famous_site famous_site_ 132 test/fixtures/famous_site_corpus/*.html
+    write_corpus html_compat html_compat_ 92 test/fixtures/html_compat/*.html
+    write_corpus focused_generated focused_ 8 "$fixture_root"/cases/*.html
+} > "$draft"
+
+if [ "${1:-}" = --check ]; then
+    if ! cmp -s "$draft" "$manifest"; then
+        printf 'stale manifest: %s\n' "$manifest" >&2
+        exit 1
+    fi
+else
+    chmod 644 "$draft"
+    mv -f "$draft" "$manifest"
+fi

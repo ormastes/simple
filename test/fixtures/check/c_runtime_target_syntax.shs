@@ -1,0 +1,43 @@
+#!/bin/sh
+# Test compiler selection on tiny translation units, including an error
+# visible only on one target of the shared bare-metal probe.
+set -eu
+cd "$(dirname "$0")/../../.."
+guard=scripts/check/check-c-runtime-compiles-push.shs
+repo=$(mktemp -d)
+trap 'rm -rf "$repo"' EXIT
+vector=$repo/src/runtime/providers/vector
+probe=$repo/src/runtime/test/rt_freestanding_utf8_raw_index_qemu_probe.c
+mkdir -p "$vector" "$repo/src/runtime/test"
+cat >"$vector/http_neon.c" <<'C'
+#include <arm_neon.h>
+uint8x16_t a(void) { return vdupq_n_u8(1); }
+C
+cat >"$vector/bitmap_rvv.c" <<'C'
+#include <riscv_vector.h>
+size_t b(void) { return __riscv_vsetvl_e8m1(1); }
+C
+cat >"$probe" <<'C'
+#if defined(__arm__) && defined(PROBE_SLICE_3ARG)
+int arm32;
+#elif defined(__aarch64__) && defined(PROBE_HAS_BYTE_ARRAY_NEW_LEN)
+int arm64;
+#elif defined(__riscv) && defined(PROBE_PUSH_RETURNS_I64_BOOL)
+int riscv;
+#else
+#error unexpected probe ABI
+#endif
+C
+check() {
+    rc=0
+    C_RUNTIME_COMPILES_SELFTEST_CHILD=1 sh "$guard" --root "$repo" >"$repo/log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$1" ] || ! grep -Fq "$2" "$repo/log"; then cat "$repo/log" >&2; exit 1; fi
+}
+check 0 '3 file(s) compiled'
+cp "$probe" "$repo/original"
+for arch in __arm__ __aarch64__ __riscv; do
+    cp "$repo/original" "$probe"
+    printf '#ifdef %s\n#error broken branch\n#endif\n' "$arch" >>"$probe"
+    check 1 'broken branch'
+done
+echo 'PASS — three target branches exercised and independently broken'

@@ -1,0 +1,59 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-FEATURE
+"""
+# MCP server answers a well-formed initialize response over stdio
+
+End-to-end protocol probe for `src/app/mcp/main.spl`, added with the
+2026-09-01 Windows deployment fix (a stale deployed runtime rejected
+`@always_inline` and the server emitted zero bytes with rc=0 — a silent
+green). A server that starts but answers nothing must FAIL here: the
+assertions require the actual JSON-RPC initialize result fields, not mere
+process liveness. `shell()` is cmd.exe on Windows and /bin/sh elsewhere, so
+the launch line is branched per platform; both exercise the same entry.
+"""
+
+use std.spec.step
+use std.common.string_core.{char_from_code}
+use app.io.mod (env_get, file_write, shell, is_windows_platform)
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+use std.nogc_async_mut.sosix.workaround_host.{workaround_host_mkdir}
+
+describe "simple-mcp stdio protocol":
+    it "answers initialize with a well-formed JSON-RPC result":
+        # @req REQ-SSPEC-FEATURE
+        step("feed one newline-delimited initialize request on stdin")
+        expect(workaround_host_mkdir("build/test-artifacts")).to_equal(true)
+        # The closing-brace run is built from char_from_code: the seed
+        # interpreter collapses '}}' pairs in string literals (interpolation
+        # escape), which would corrupt the JSON request body.
+        val cb = char_from_code(125)
+        val req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"spec\",\"version\":\"0\"" + cb + cb + cb + "\n"
+        file_write("build/test-artifacts/mcp_init_spec_req_tmp.txt", req)
+        val simple_bin = env_get("SIMPLE_BINARY") ?? ""
+        val use_posix = is_posix_shell_argv(resolve_shell_argv("").0)
+        val launch = if not use_posix:
+            val win_bin = if simple_bin != "": simple_bin.replace("/", "\\") else: "bin\\simple.exe"
+            "{win_bin} run src\\app\\mcp\\main.spl < build\\test-artifacts\\mcp_init_spec_req_tmp.txt 2>nul"
+        else:
+            val def_bin = if is_windows_platform(): "bin/simple.exe" else: "bin/simple"
+            val posix_bin = if simple_bin != "": simple_bin.replace("\\", "/") else: def_bin
+            "'{posix_bin}' run src/app/mcp/main.spl < build/test-artifacts/mcp_init_spec_req_tmp.txt 2>/dev/null"
+        val result = shell(launch)
+        val output = result.stdout ?? ""
+        val exit_code = result.exit_code ?? 1
+        shell(if not use_posix: "del build\\test-artifacts\\mcp_init_spec_req_tmp.txt" else: "rm -f build/test-artifacts/mcp_init_spec_req_tmp.txt")
+
+        step("process exits cleanly and produced bytes (no silent green)")
+        expect(exit_code).to_equal(0)
+        assert_true(output.len() > 0)
+
+        step("response is a JSON-RPC result for id 1 with the required fields")
+        expect(output).to_contain("\"jsonrpc\":\"2.0\"")
+        expect(output).to_contain("\"id\":1")
+        expect(output).to_contain("\"result\"")
+        expect(output).to_contain("\"protocolVersion\"")
+        expect(output).to_contain("\"capabilities\"")
+        expect(output).to_contain("\"serverInfo\"")
+        expect(output).to_contain("simple-mcp")
+        step("and is not an error response")
+        assert_false(output.contains("\"error\""))

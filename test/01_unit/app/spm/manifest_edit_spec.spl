@@ -1,0 +1,39 @@
+# spm version / uninstall edit package.sdn in place, and a Git dependency
+# pinned to a prerelease version tag needs the prerelease option.
+use std.spec.{describe, it, expect}
+use app.pkg.install.{check_git_tag_prerelease}
+use app.pkg.manifest.{Dependency}
+use app.spm.cmd_uninstall.{remove_manifest_dependency}
+use app.spm.cmd_version.{replace_manifest_version}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+
+val MANIFEST = "package:\n    name: \"demo\"\n    version: \"0.1.0\"\n\ndependencies:\n    libpath:\n        path: \"../libpath\"\n    libgit:\n        git: \"https://example.invalid/libgit\"\n        tag: \"v1.0.0\"\n\nscripts:\n    libpath: \"echo keep\"\n"
+
+fn git_dep(tag: text) -> Dependency:
+    Dependency(name: "libgit", version_constraint: "*", git_url: "https://example.invalid/libgit",
+        git_branch: "main", git_tag: tag, git_rev: "", path: "")
+
+describe "spm manifest edits keep every other byte":
+    it "rewrites only the version line":
+        val updated = replace_manifest_version(MANIFEST, "0.2.0")
+        expect(updated).to_equal(MANIFEST.replace("version: \"0.1.0\"", "version: \"0.2.0\""))
+
+    it "drops one nested dependency and keeps sections that reuse its name":
+        val updated = remove_manifest_dependency(MANIFEST, "libpath")
+        expect(updated).to_equal(MANIFEST.replace("    libpath:\n        path: \"../libpath\"\n", ""))
+        expect(remove_manifest_dependency(MANIFEST, "absent")).to_equal(MANIFEST)
+
+    it "drops a nested dependency in a two-space manifest without touching nested keys of others":
+        val two = "dependencies:\n  git:\n    path: \"../a\"\n  other:\n    git: \"https://example.invalid/o\"\n"
+        expect(remove_manifest_dependency(two, "git")).to_equal("dependencies:\n  other:\n    git: \"https://example.invalid/o\"\n")
+
+describe "Git dependency prerelease tags":
+    it "refuses a prerelease version tag unless the option allows it":
+        expect(check_git_tag_prerelease(git_dep("v1.1.0-rc.1"), SpmPrereleaseModeV1.Disallow).is_err()).to_be(true)
+        expect(check_git_tag_prerelease(git_dep("v1.1.0-rc.1"), SpmPrereleaseModeV1.Allow).is_ok()).to_be(true)
+        for tag in ["1.0.0-alpha", "rc-1.0.0-rc.76", "tools-1.0.0-rc.76.1", "compiler-v1.0.0-beta.1"]:
+            expect(check_git_tag_prerelease(git_dep(tag), SpmPrereleaseModeV1.Disallow).is_err()).to_be(true)
+
+    it "admits stable and non-version tags by default":
+        expect(check_git_tag_prerelease(git_dep("v1.0.0"), SpmPrereleaseModeV1.Disallow).is_ok()).to_be(true)
+        expect(check_git_tag_prerelease(git_dep("release-1.0.0"), SpmPrereleaseModeV1.Disallow).is_ok()).to_be(true)

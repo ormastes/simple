@@ -1,0 +1,230 @@
+"""
+## Purpose and audience
+Integration specification implementing PTR-MODEL-01 (deterministic 120+ step
+state machine verified at every step against an independent Dict<i64, i64>
+reference model) and the §10 `ptr_switch_probe` (`grow-rehash-retire`) scenario
+verified through Modern SSpec closed typed-evidence JSON Pointer oracles.
+Category: Compiler / Data Storage Integration.
+"""
+# @cover src/compiler/00.common/data/stable_attr_store_v2.spl
+# @req PTR-MODEL-01 PTR-SWITCH-01 PTR-TX-01 PTR-LIFE-01
+
+use std.spec.*
+use std.common.spec.evidence.model.{
+    check_exact_selector, selector_json_pointer, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.json_document.{json_to_evidence}
+use compiler.common.data.attribute_schema_v1.{AttrPlacementV1}
+use compiler.common.data.stable_attr_store_v2.{
+    AttrHandleV2, HandleAccessErrorV2, handle_access_error_token_v2,
+    stable_attr_i64_store_v2, ptr_switch_probe_run_v2
+}
+
+fn _next_lcg(seed: i64) -> i64:
+    (seed * 1103515245 + 12345) % 2147483647
+
+fn _placement_for_idx(idx: i64) -> AttrPlacementV1:
+    val m = idx % 6
+    if m == 0: return AttrPlacementV1.ArrayPointer
+    if m == 1: return AttrPlacementV1.HashPointer
+    if m == 2: return AttrPlacementV1.Column
+    if m == 3: return AttrPlacementV1.SparseHash
+    if m == 4: return AttrPlacementV1.ArrayIndex
+    AttrPlacementV1.Embedded
+
+describe "Deterministic multi-step handle store state machine vs reference model (PTR-MODEL-01)":
+    it "matches an independent Dict<i64, i64> oracle across 120+ mixed operations, backing switches, snapshots, and reset":
+        # @req PTR-MODEL-01 PTR-SWITCH-01 PTR-TX-01
+        step("Run 120 deterministic operations across allocate, alias, get, set, retire, reuse, grow, switch, fault-abort, snapshot, and reset")
+        var store = stable_attr_i64_store_v2("oracle_attr", AttrPlacementV1.ArrayPointer)
+        var model: Dict<i64, i64> = {}
+        var live_aliases: [AttrHandleV2] = []
+        var retired_aliases: [AttrHandleV2] = []
+        var rng: i64 = 424242
+        val max_node: i64 = 24
+        var step_i: i64 = 0
+        var switches_committed: i64 = 0
+
+        while step_i < 120:
+            rng = _next_lcg(rng)
+            val op = rng % 10
+            rng = _next_lcg(rng)
+            val node = rng % max_node
+            rng = _next_lcg(rng)
+            val raw_val = (rng % 500) - 50
+
+            if op == 0 or op == 1 or op == 2:
+                # Allocate or overwrite node (ensure valid 0 appears regularly).
+                val v = if step_i % 7 == 0: 0 else: raw_val
+                val h = store.set(node, v).unwrap()
+                model[node] = v
+                # Keep one alias handle per live node (dedup old live aliases for same node).
+                var next_live: [AttrHandleV2] = []
+                for existing in live_aliases:
+                    if existing.logical_node != node:
+                        next_live.push(existing)
+                next_live.push(h)
+                live_aliases = next_live
+            elif op == 3:
+                # Mutate via an existing live handle alias if available.
+                if live_aliases.len() > 0:
+                    val idx = rng % live_aliases.len()
+                    val alias_h = live_aliases[idx]
+                    val new_v = raw_val * 3
+                    expect(store.set_handle(alias_h, new_v).unwrap()).to_equal(true)
+                    model[alias_h.logical_node] = new_v
+            elif op == 4 or op == 5:
+                # Retire an existing node and move its alias to retired_aliases.
+                if model.contains_key(node):
+                    val h_before = store.handle_for(node).unwrap()
+                    expect(store.retire(node).unwrap()).to_equal(true)
+                    model.remove(node)
+                    retired_aliases.push(h_before)
+                    var next_live: [AttrHandleV2] = []
+                    for existing in live_aliases:
+                        if existing.logical_node != node:
+                            next_live.push(existing)
+                    live_aliases = next_live
+                else:
+                    expect(store.retire(node).is_err()).to_equal(true)
+            elif op == 6:
+                # Pure transactional backing switch across all 6 placements.
+                val target = _placement_for_idx(step_i / 2 + 1)
+                val rev_before = store.semantic_revision
+                val setter_before = store.user_setter_calls
+                val epoch_before = store.representation_epoch
+                val receipt = store.switch_backing_v2(target, false, false, false).unwrap()
+                expect(receipt.committed).to_equal(true)
+                expect(store.representation_epoch).to_equal(epoch_before + 1)
+                expect(store.semantic_revision).to_equal(rev_before)
+                expect(store.user_setter_calls).to_equal(setter_before)
+                switches_committed = switches_committed + 1
+            elif op == 7:
+                # Inject OOM, cancel, or corrupt fault before publish; state must stay invariant.
+                val fault_kind = step_i % 3
+                val sim_oom = fault_kind == 0
+                val sim_cancel = fault_kind == 1
+                val sim_corrupt = fault_kind == 2
+                val epoch_before = store.representation_epoch
+                val placement_before = store.placement_token()
+                val res = store.switch_backing_v2(AttrPlacementV1.HashPointer, sim_oom, sim_cancel, sim_corrupt)
+                expect(res.is_err()).to_equal(true)
+                expect(store.representation_epoch).to_equal(epoch_before)
+                expect(store.placement_token()).to_equal(placement_before)
+            elif op == 8:
+                # Snapshot lease across a live switch + post-publish mutation + release reclamation.
+                val lease = store.acquire_snapshot_lease()
+                var snap_model: Dict<i64, i64> = {}
+                var sn = 0
+                while sn < max_node:
+                    if model.contains_key(sn):
+                        val mv: i64 = model[sn]
+                        snap_model[sn] = mv
+                    sn = sn + 1
+                val next_target = _placement_for_idx(switches_committed + 1)
+                val _rec = store.switch_backing_v2(next_target, false, false, false).unwrap()
+                switches_committed = switches_committed + 1
+                # Mutate node 0 on the new live root and verify snapshot still sees old epoch value.
+                val live_new_v = 7000 + step_i
+                val h_mut = store.set(0, live_new_v).unwrap()
+                model[0] = live_new_v
+                var next_live: [AttrHandleV2] = []
+                for existing in live_aliases:
+                    if existing.logical_node != 0:
+                        next_live.push(existing)
+                next_live.push(h_mut)
+                live_aliases = next_live
+                var vn = 0
+                while vn < max_node:
+                    if snap_model.contains_key(vn):
+                        val expected_sv: i64 = snap_model[vn]
+                        expect(store.read_snapshot_v2(lease, vn).unwrap()).to_equal(expected_sv)
+                    else:
+                        expect(store.read_snapshot_v2(lease, vn).is_err()).to_equal(true)
+                    vn = vn + 1
+                expect(store.release_snapshot_lease(lease.lease_id)).to_equal(true)
+                expect(store.retained_snapshot_count()).to_equal(0)
+            else:
+                # Periodic reset at step 100 to verify incarnation invalidation against oracle.
+                if step_i >= 95 and live_aliases.len() > 0:
+                    for h_old in live_aliases:
+                        retired_aliases.push(h_old)
+                    store.reset()
+                    val cleared: Dict<i64, i64> = {}
+                    model = cleared
+                    live_aliases = []
+
+            # Oracle verification at EVERY single step.
+            expect(store.len()).to_equal(model.len())
+            var check_n = 0
+            while check_n < max_node:
+                val expected_present = model.contains_key(check_n)
+                expect(store.has(check_n)).to_equal(expected_present)
+                if expected_present:
+                    val expected_val: i64 = model[check_n]
+                    expect(store.get(check_n).unwrap()).to_equal(expected_val)
+                else:
+                    expect(store.get(check_n).is_err()).to_equal(true)
+                check_n = check_n + 1
+
+            for lh in live_aliases:
+                val expected_val: i64 = model[lh.logical_node]
+                expect(store.peek_handle(lh).unwrap()).to_equal(expected_val)
+
+            for rh in retired_aliases:
+                expect(store.peek_handle(rh).is_err()).to_equal(true)
+
+            step_i = step_i + 1
+
+        expect(switches_committed).to_be_greater_than(5)
+
+describe "Copied handles across backing transitions (§10 ptr_switch_probe)":
+    it "preserves a live identity and rejects a copy after slot reuse under closed typed-evidence oracle":
+        # @req PTR-LIFE-01 PTR-SWITCH-01
+        step("Run ptr_switch_probe_run_v2 through growth, array_ptr->hash_ptr switch, retire, and slot reuse")
+        val probe_json = ptr_switch_probe_run_v2()
+
+        step("Parse closed-schema JSON into canonical evidence")
+        val evidence = json_to_evidence(probe_json, "ptr/switch/reuse")
+        expect(evidence.parse_ok).to_equal(true)
+
+        val oracle = oracle_spec("ptr/switch/reuse", [
+            check_exact_selector(selector_json_pointer("/old_backing"), "array_ptr"),
+            check_exact_selector(selector_json_pointer("/new_backing"), "hash_ptr"),
+            check_exact_selector(selector_json_pointer("/live_value"), "41"),
+            check_exact_selector(selector_json_pointer("/same_slot"), "true"),
+            check_exact_selector(selector_json_pointer("/retired_access"), "stale"),
+            check_exact_selector(selector_json_pointer("/new_value"), "99"),
+            check_exact_selector(selector_json_pointer("/resize_count"), "2"),
+            check_exact_selector(selector_json_pointer("/old_gen"), "1"),
+            check_exact_selector(selector_json_pointer("/new_gen"), "2"),
+            check_exact_selector(selector_json_pointer("/epoch"), "2")
+        ])
+
+        step("Verify all ten independently specified closed-oracle outcomes")
+        val result = compare_evidence(evidence, oracle)
+        expect(result.status).to_equal(EvidenceStatus.passed)
+        expect(result.summary).to_equal("10 check(s) passed")
+
+    it "fails closed on adverse control when stale access returns ok instead of stale":
+        # @req PTR-LIFE-01 PTR-SWITCH-01
+        step("Fault-calibration adverse control: verify comparator rejects mismatched retired_access")
+        val probe_json = ptr_switch_probe_run_v2()
+        val evidence = json_to_evidence(probe_json, "ptr/switch/reuse/adverse")
+        expect(evidence.parse_ok).to_equal(true)
+
+        val wrong_oracle = oracle_spec("ptr/switch/reuse/adverse", [
+            check_exact_selector(selector_json_pointer("/old_backing"), "array_ptr"),
+            check_exact_selector(selector_json_pointer("/new_backing"), "hash_ptr"),
+            check_exact_selector(selector_json_pointer("/live_value"), "41"),
+            check_exact_selector(selector_json_pointer("/same_slot"), "true"),
+            check_exact_selector(selector_json_pointer("/retired_access"), "unexpected_ok"),
+            check_exact_selector(selector_json_pointer("/new_value"), "99"),
+            check_exact_selector(selector_json_pointer("/resize_count"), "2"),
+            check_exact_selector(selector_json_pointer("/old_gen"), "1"),
+            check_exact_selector(selector_json_pointer("/new_gen"), "2"),
+            check_exact_selector(selector_json_pointer("/epoch"), "2")
+        ])
+        val adverse = compare_evidence(evidence, wrong_oracle)
+        expect(adverse.status).to_equal(EvidenceStatus.failed)

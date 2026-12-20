@@ -1,0 +1,86 @@
+# Dependency Injection Container
+#
+# Profile and lock state for the compiler extension point.
+#
+# System Test Lock:
+#   During system tests (SIMPLE_SYSTEM_TEST=1), DI modifications are blocked
+#   to ensure tests run against production-default bindings.
+#   Tests tagged with # @di_test bypass the lock (SIMPLE_DI_TEST=1).
+
+use compiler.common.config (CompilerProfile)
+use std.io_runtime.{env_get_opt}
+
+# ============================================================================
+# System Test Lock (env-var-based)
+# ============================================================================
+
+fn di_is_system_test_locked() -> bool:
+    """Check if DI modifications are blocked by system test environment.
+
+    Locked when SIMPLE_SYSTEM_TEST=1 AND SIMPLE_DI_TEST != 1.
+    Set by test runner for test/03_system/ files.
+    Tests with # @di_test tag set SIMPLE_DI_TEST=1 to bypass.
+    """
+    val sys_test = env_get_opt("SIMPLE_SYSTEM_TEST") ?? ""
+    if sys_test != "1":
+        return false
+    val di_test = env_get_opt("SIMPLE_DI_TEST") ?? ""
+    di_test != "1"
+
+# ============================================================================
+# DiContainer
+# ============================================================================
+
+class DiContainer:
+    """Compiler extension-point container: active profile and lock state.
+
+    System Test Lock:
+        When locked=true OR SIMPLE_SYSTEM_TEST=1 (without SIMPLE_DI_TEST=1),
+        the container reports itself locked.
+        Use # @di_test tag in test file to bypass.
+    """
+    profile: text
+    locked: bool
+
+impl DiContainer:
+    static fn for_profile(profile: CompilerProfile) -> DiContainer:
+        """Create container configured for a specific profile."""
+        DiContainer(
+            profile: profile.to_text(),
+            locked: false
+        )
+
+    fn is_locked() -> bool:
+        """Check if container is locked (explicit lock OR env-var lock)."""
+        if self.locked:
+            return true
+        di_is_system_test_locked()
+
+    me lock():
+        """Explicitly lock the container."""
+        self.locked = true
+
+    me unlock():
+        """Explicitly unlock the container. Does NOT override env-var lock."""
+        self.locked = false
+
+# ============================================================================
+# Global container access
+# ============================================================================
+
+var _global_container: DiContainer? = None
+
+fn set_container(container: DiContainer):
+    """Set the global DI container."""
+    _global_container = Some(container)
+
+fn get_container() -> DiContainer:
+    """Get the global DI container (creates default if not set)."""
+    match _global_container:
+        case Some(container):
+            return container
+        case None:
+            pass
+    val default_container = DiContainer.for_profile(CompilerProfile.Dev)
+    _global_container = Some(default_container)
+    default_container

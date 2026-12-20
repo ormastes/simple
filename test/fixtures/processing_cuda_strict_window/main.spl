@@ -1,0 +1,105 @@
+"""Physical CUDA trailing-window and scan parity through a single strict ready scope."""
+
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_window_u32_ir.{ProcessingDbWindowU32SumIr, processing_db_window_u32_sum_cpu}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix}
+use std.gc_async_mut.processing.cuda_db_filter_u32.{processing_cuda_window_u32_layout}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.processing.backend_selection.{processing_selected_backend}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn execute(ready: ProcessingReadyOperationsV1, op: ProcessingCpuOperation,
+        previous: ProcessingTicket?) -> ProcessingSosixResult:
+    val ticket = ready.submit(ready.prepare(op).unwrap()).unwrap()
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.slot == 5u32)
+    assert(ticket.binding.session.slot == 45u32 and ticket.binding.session.generation == 1u32)
+    if val old = previous:
+        assert(old.binding.provider_generation == ticket.binding.provider_generation)
+        assert(old.operation.generation + 1u32 == ticket.operation.generation)
+        assert(ready.observe(old).is_err() and ready.take_result(old).is_err())
+    else:
+        assert(ticket.operation.generation == 1u32)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt): assert(processing_tickets_match(receipt.ticket, ticket))
+        case _: panic("strict CUDA operation failed to reach terminal completion")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    result
+
+fn window_input(rows: i64, width: i64, minimum: i64) -> ProcessingDbWindowU32SumIr:
+    var values: [u32] = []
+    var present: [bool] = []
+    for i in 0..rows:
+        # Large present words cross the low-word carry, and masked poison is excluded.
+        values.push(if i == 258: 0u32 else: 0xffffffffu32)
+        present.push(i < 126 or i >= 258)
+    ProcessingDbWindowU32SumIr(column: ProcessingDbJoinU32Column(values: values, present: present),
+        width: width, min_observations: minimum)
+
+fn check_window(result: ProcessingSosixResult, ir: ProcessingDbWindowU32SumIr):
+    val expected = processing_db_window_u32_sum_cpu(ir).unwrap()
+    val count = expected.len().to_u64()
+    assert(result.completion.completion.transferred == count * 16u64)
+    assert(result.device_readback_bytes.unwrap() == count * 12u64)
+    match result.output:
+        case ProcessingCpuOutput.WindowU32Sum(actual):
+            assert(actual.len() == expected.len())
+            for i in 0..expected.len():
+                assert(actual[i].observations == expected[i].observations)
+                assert(actual[i].sum.is_some() == expected[i].sum.is_some())
+                if val expected_sum = expected[i].sum:
+                    assert(actual[i].sum.unwrap() == expected_sum)
+        case _: panic("strict CUDA returned the wrong operation output")
+
+fn cuda_identity(result: ProcessingSosixResult) -> i64:
+    assert(result.origin == ProcessingBackendOrigin.Cuda)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity):
+            assert(identity > 0)
+            identity
+        case _: panic("strict CUDA completion has no CUDA device identity")
+
+fn main() -> i64:
+    if processing_selected_backend() != ProcessingBackendProfile.CudaStrict: return 1
+    assert(processing_cuda_window_u32_layout(5570644, 131, 0).is_ok())
+    assert(processing_cuda_window_u32_layout(5570645, 131, 0).is_err())
+    assert(processing_cuda_window_u32_layout(1, 2, 3).is_err())
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 45u32, generation: 1u32), 5u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val empty_ir = window_input(0, 1, 0)
+    val empty = execute(ready, ProcessingCpuOperation.WindowU32Sum(empty_ir), None)
+    assert(empty.origin == ProcessingBackendOrigin.NoWork)
+    match empty.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("empty CUDA window reported a device")
+    check_window(empty, empty_ir)
+
+    val first_ir = window_input(513, 131, 4)
+    val first = execute(ready, ProcessingCpuOperation.WindowU32Sum(first_ir), Some(empty.completion.ticket))
+    val identity = cuda_identity(first)
+    check_window(first, first_ir)
+
+    val filter_ir = processing_ir_db_filter_u32([9u32, 2u32, 5u32, 2u32, 6u32], 2u32, 5u32)
+    val filtered = execute(ready, ProcessingCpuOperation.FilterU32(filter_ir), Some(first.completion.ticket))
+    assert(cuda_identity(filtered) == identity)
+    match filtered.output:
+        case ProcessingCpuOutput.FilterU32(rows):
+            assert(rows.len() == 3 and rows[0] == 1 and rows[1] == 2 and rows[2] == 3)
+        case _: panic("strict CUDA returned the wrong filter output")
+
+    val next_ir = window_input(16401, 8193, 0)
+    val next = execute(ready, ProcessingCpuOperation.WindowU32Sum(next_ir), Some(filtered.completion.ticket))
+    assert(cuda_identity(next) == identity)
+    check_window(next, next_ir)
+    assert(control.revoke() and owner.shutdown())
+    print("PASS strict CUDA ready window and scan, packed readback, exact tickets and CPU parity")
+    0

@@ -1,0 +1,491 @@
+#![allow(primitive_api)] # iOS Metal surface host exposes frame dimensions, damage counts, drawable metrics, and pixel checksums
+# iOS Metal Engine2D / DrawIR Surface Host
+#
+# Manages the Engine2D rendering surface for iOS CAMetalLayer / MTKView
+# (via IOS_EXTERNAL_SURFACE_KIND = 3) and deterministic software fallback on
+# non-Apple CI hosts, reporting honest provenance via IosSurfaceProvenance.
+#
+# Layering invariant: no compiler.* or app.* imports.
+
+use common.ui.ios.types.{
+    IOS_EXTERNAL_SURFACE_KIND,
+    IosDisplayMetrics,
+    IosMetalPresentationMode,
+    IosSurfaceDescriptor,
+    IosSurfaceProvenance,
+    ios_display_metrics_default
+}
+use std.nogc_sync_mut.gpu.metal_ios.{
+    CaMetalLayerConfig,
+    IosDrawableAcquireResult,
+    IosMetalDrawableSession,
+    MtkViewDrawableState,
+    select_ca_metal_layer_config,
+    simulated_ios_metal_layer_ops
+}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform, is_ios}
+use std.env.variables.{env_get}
+use std.common.display_protocol.display_protocol.{DamageRect}
+use std.common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_BACKEND_GPU,
+    DrawIrComposition
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_pixel_checksum}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    Engine2dDrawIrAdvOwnerResult,
+    Engine2dDrawIrAdvResult,
+    engine2d_draw_ir_adv_composition_owner_with_images,
+    engine2d_draw_ir_render_composition_damaged
+}
+
+pub struct IosMetalFrameReceipt:
+    frame_index: i64
+    width_px: i64
+    height_px: i64
+    scale_factor: i64
+    provenance: IosSurfaceProvenance
+    presentation_mode: IosMetalPresentationMode
+    backend_name: text
+    drawable_id: i64
+    pixel_format: i64
+    native_metal_executed: bool
+    readback_skipped_production: bool
+    damage_rect_count: i64
+    checksum: u64
+    non_empty: bool
+
+fn _pixels_non_empty(pixels: [u32]) -> bool:
+    var i: i64 = 0
+    val n = pixels.len().to_i64()
+    while i < n:
+        if pixels[i] != 0u32:
+            return true
+        i = i + 1
+    false
+
+fn _clamp_damage_rects_to_i64(damage_rects: [DamageRect], width: i64, height: i64) -> [i64]:
+    var out: [i64] = []
+    if width <= 0 or height <= 0:
+        return out
+    for rect in damage_rects:
+        val rx = rect.x.to_i64()
+        val ry = rect.y.to_i64()
+        val rw = rect.width.to_i64()
+        val rh = rect.height.to_i64()
+        if rw <= 0 or rh <= 0:
+            continue
+        val x0 = if rx < 0: 0 else: rx
+        val y0 = if ry < 0: 0 else: ry
+        val x1_raw = rx + rw
+        val y1_raw = ry + rh
+        val x1 = if x1_raw > width: width else: x1_raw
+        val y1 = if y1_raw > height: height else: y1_raw
+        if x1 > x0 and y1 > y0:
+            out.push(x0)
+            out.push(y0)
+            out.push(x1 - x0)
+            out.push(y1 - y0)
+    out
+
+fn _composition_for_software_fallback(composition: DrawIrComposition) -> DrawIrComposition:
+    if composition.backend_target != DRAW_IR_BACKEND_GPU:
+        return composition
+    var copy = composition
+    copy.backend_target = DRAW_IR_BACKEND_CPU
+    copy
+
+fn _is_ios_simulator_env() -> bool:
+    val udid = env_get("SIMULATOR_UDID") ?? ""
+    if udid != "":
+        return true
+    val dev_name = env_get("SIMULATOR_DEVICE_NAME") ?? ""
+    dev_name != ""
+
+pub class IosMetalSurfaceHost:
+    engine: Engine2D?
+    descriptor: IosSurfaceDescriptor?
+    metrics: IosDisplayMetrics
+    drawable_session: IosMetalDrawableSession?
+    provenance: IosSurfaceProvenance
+    attached: bool
+    paused: bool
+    allow_software_fallback: bool
+    prefer_hdr: bool
+    triple_buffer: bool
+    production_no_readback: bool
+    seeded: bool
+    frame_index: i64
+    memory_pressure_trim_count: i64
+    last_pixels: [u32]
+    last_receipt: IosMetalFrameReceipt?
+    last_error: text
+
+    static fn create(allow_software_fallback: bool = false, production_no_readback: bool = false) -> IosMetalSurfaceHost:
+        """Create an unattached iOS Metal surface host.
+
+        When `allow_software_fallback` is false (strict Metal), attach fails
+        unless real Apple Metal initializes. When true on non-Apple CI hosts,
+        falls back honestly to `IosSurfaceProvenance.HostSimulatedNoMetal`.
+        """
+        IosMetalSurfaceHost(
+            engine: None,
+            descriptor: None,
+            metrics: ios_display_metrics_default(),
+            drawable_session: None,
+            provenance: IosSurfaceProvenance.HostSimulatedNoMetal,
+            attached: false,
+            paused: false,
+            allow_software_fallback: allow_software_fallback,
+            prefer_hdr: false,
+            triple_buffer: true,
+            production_no_readback: production_no_readback,
+            seeded: false,
+            frame_index: 0,
+            memory_pressure_trim_count: 0,
+            last_pixels: [],
+            last_receipt: None,
+            last_error: ""
+        )
+
+    static fn create_simulated_fallback() -> IosMetalSurfaceHost:
+        """Create a surface host that uses Metal when available and permits deterministic CPU fallback."""
+        IosMetalSurfaceHost.create(true, false)
+
+    static fn create_production_gpu_only() -> IosMetalSurfaceHost:
+        """Create a strict production Metal surface host with GPU-only no-readback mode."""
+        IosMetalSurfaceHost.create(false, true)
+
+    me _release_engine():
+        if val Some(eng) = self.engine:
+            eng.shutdown()
+            self.engine = None
+        if val Some(ds) = self.drawable_session:
+            var ds_mut = ds
+            _ = ds_mut.destroy()
+            self.drawable_session = None
+        self.seeded = false
+
+    me _open_engine_for_descriptor(descriptor: IosSurfaceDescriptor) -> Result<(Engine2D, IosSurfaceProvenance), text>:
+        if not descriptor.valid or descriptor.width_px <= 0 or descriptor.height_px <= 0 or descriptor.scale_factor <= 0:
+            return Err("invalid-ios-surface-descriptor")
+        if descriptor.width_px > 16384 or descriptor.height_px > 16384:
+            return Err("ios-surface-dimensions-out-of-range")
+        val w = descriptor.width_px.to_i32()
+        val h = descriptor.height_px.to_i32()
+
+        # 1. Native Metal only when running on macOS/iOS with live Metal runtime.
+        if is_apple_metal_platform():
+            match Engine2D.create_requested_backend(w, h, "metal"):
+                Ok(metal_eng):
+                    if metal_eng.backend_name() == "metal":
+                        val prov = if is_ios() and _is_ios_simulator_env():
+                            IosSurfaceProvenance.SimulatorMetalDisplay
+                        else:
+                            IosSurfaceProvenance.NativeMetalDisplay
+                        return Ok((metal_eng, prov))
+                    metal_eng.shutdown()
+                Err(metal_err):
+                    if not self.allow_software_fallback:
+                        return Err("ios-metal-surface-unavailable: " + metal_err)
+
+        # 2. Explicit CPU software simulation fallback only when allowed.
+        # Never claim NativeMetalDisplay or SimulatorMetalDisplay on non-Metal hosts.
+        if self.allow_software_fallback:
+            match Engine2D.create_requested_backend(w, h, "software"):
+                Ok(sw_eng):
+                    return Ok((sw_eng, IosSurfaceProvenance.HostSimulatedNoMetal))
+                Err(sw_err):
+                    return Err("ios-simulated-surface-unavailable: " + sw_err)
+
+        Err("ios-metal-surface-unavailable: Metal requires macOS or iOS")
+
+    me attach_surface(descriptor: IosSurfaceDescriptor) -> Result<IosSurfaceProvenance, text>:
+        """Attach (or re-attach) an iOS CAMetalLayer/MTKView descriptor, releasing prior resources."""
+        self._release_engine()
+        val cfg = select_ca_metal_layer_config(
+            descriptor,
+            self.metrics,
+            self.prefer_hdr,
+            self.triple_buffer,
+            self.production_no_readback
+        )
+        val ds_res = IosMetalDrawableSession.create(descriptor, cfg, simulated_ios_metal_layer_ops())
+        val ds = match ds_res:
+            case Ok(session): session
+            case Err(reason):
+                self.attached = false
+                self.last_error = reason
+                return Err(reason)
+
+        match self._open_engine_for_descriptor(descriptor):
+            Ok((eng, prov)):
+                self.engine = Some(eng)
+                self.drawable_session = Some(ds)
+                self.descriptor = Some(descriptor)
+                self.provenance = prov
+                self.attached = true
+                self.paused = false
+                self.seeded = false
+                self.last_pixels = []
+                self.last_error = ""
+                Ok(prov)
+            Err(reason):
+                var ds_mut = ds
+                _ = ds_mut.destroy()
+                self.attached = false
+                self.last_error = reason
+                Err(reason)
+
+    me resize_surface(descriptor: IosSurfaceDescriptor) -> Result<IosSurfaceProvenance, text>:
+        """Handle rotation or drawableSize changes without leaking Metal or mirror buffers."""
+        if not descriptor.valid or descriptor.width_px <= 0 or descriptor.height_px <= 0 or descriptor.scale_factor <= 0:
+            self.last_error = "invalid-ios-surface-descriptor"
+            return Err("invalid-ios-surface-descriptor")
+        if self.attached and self.engine.is_some():
+            if val Some(prev) = self.descriptor:
+                if (prev.width_px == descriptor.width_px and
+                    prev.height_px == descriptor.height_px and
+                    prev.scale_factor == descriptor.scale_factor and
+                    prev.native_layer_handle == descriptor.native_layer_handle and
+                    prev.presentation_mode == descriptor.presentation_mode):
+                    self.descriptor = Some(descriptor)
+                    self.paused = false
+                    self.seeded = false
+                    self.last_error = ""
+                    return Ok(self.provenance)
+        self.attach_surface(descriptor)
+
+    me detach_surface():
+        """Detach the CAMetalLayer/MTKView surface and free buffers while retaining frame counter."""
+        self._release_engine()
+        self.attached = false
+        self.paused = true
+        self.last_pixels = []
+
+    me suspend():
+        """Pause CADisplayLink rendering and release transient drawable caches."""
+        self.paused = true
+        if val Some(ds) = self.drawable_session:
+            var ds_mut = ds
+            _ = ds_mut.suspend()
+            self.drawable_session = Some(ds_mut)
+
+    me resume():
+        """Resume rendering if a surface is currently attached."""
+        if self.attached and self.engine.is_some():
+            self.paused = false
+            if val Some(ds) = self.drawable_session:
+                var ds_mut = ds
+                _ = ds_mut.resume()
+                self.drawable_session = Some(ds_mut)
+
+    me handle_memory_pressure():
+        """Trim transient caches and downgrade drawable count on iOS memory warning."""
+        self.memory_pressure_trim_count = self.memory_pressure_trim_count + 1
+        self.triple_buffer = false
+        self.seeded = false
+        self.last_pixels = []
+        if val Some(ds) = self.drawable_session:
+            var ds_mut = ds
+            _ = ds_mut.trim_memory()
+            self.drawable_session = Some(ds_mut)
+
+    me set_display_metrics(metrics: IosDisplayMetrics):
+        """Update display metrics (scale factor, refresh rate) for CADisplayLink policy."""
+        self.metrics = metrics
+
+    me set_production_no_readback(enabled: bool):
+        """Enable or disable GPU-only no-readback production mode (framebufferOnly)."""
+        self.production_no_readback = enabled
+        if val Some(ds) = self.drawable_session:
+            var ds_mut = ds
+            ds_mut.set_production_no_readback(enabled)
+            self.drawable_session = Some(ds_mut)
+
+    me set_prefer_hdr(prefer_hdr: bool):
+        """Prefer MTLPixelFormatRGBA16Float when true, else MTLPixelFormatBGRA8Unorm."""
+        self.prefer_hdr = prefer_hdr
+
+    fn is_attached() -> bool:
+        self.attached and self.engine.is_some()
+
+    fn is_paused() -> bool:
+        self.paused
+
+    fn is_ready() -> bool:
+        self.attached and not self.paused and self.engine.is_some()
+
+    fn is_gpu_backed() -> bool:
+        match self.provenance:
+            case IosSurfaceProvenance.NativeMetalDisplay: true
+            case IosSurfaceProvenance.SimulatorMetalDisplay: true
+            case IosSurfaceProvenance.HostSimulatedNoMetal: false
+
+    fn current_provenance() -> IosSurfaceProvenance:
+        self.provenance
+
+    fn current_descriptor() -> IosSurfaceDescriptor?:
+        self.descriptor
+
+    fn drawable_state() -> MtkViewDrawableState?:
+        if val Some(ds) = self.drawable_session:
+            return Some(ds.current_state())
+        None
+
+    fn layer_config() -> CaMetalLayerConfig?:
+        if val Some(ds) = self.drawable_session:
+            return Some(ds.current_config())
+        None
+
+    fn read_pixels() -> [u32]:
+        self.last_pixels
+
+    me render_composition(
+        composition: DrawIrComposition,
+        damage_rects: [DamageRect],
+        timestamp_ns: i64 = 0
+    ) -> Result<IosMetalFrameReceipt, text>:
+        """Render a DrawIR composition through CAMetalLayer drawable acquire/present and emit an honest receipt."""
+        if not self.is_ready():
+            self.last_error = "surface-detached-or-paused"
+            return Err("surface-detached-or-paused")
+        val desc_opt = self.descriptor
+        val eng_opt = self.engine
+        val ds_opt = self.drawable_session
+        if desc_opt.is_none() or eng_opt.is_none() or ds_opt.is_none():
+            self.last_error = "surface-not-initialized"
+            return Err("surface-not-initialized")
+        val desc = desc_opt.unwrap()
+        var eng = eng_opt.unwrap()
+        var ds = ds_opt.unwrap()
+
+        val acquired_res = ds.acquire_drawable(timestamp_ns)
+        var drawable_id: i64 = 0
+        var pixel_format: i64 = ds.current_config().pixel_format
+        match acquired_res:
+            case IosDrawableAcquireResult.Acquired(did, _, _, pfmt):
+                drawable_id = did
+                pixel_format = pfmt
+            case IosDrawableAcquireResult.NeedResize:
+                self.drawable_session = Some(ds)
+                self.last_error = "drawable-needs-resize"
+                return Err("drawable-needs-resize")
+            case IosDrawableAcquireResult.Suspended:
+                self.drawable_session = Some(ds)
+                self.last_error = "surface-detached-or-paused"
+                return Err("surface-detached-or-paused")
+            case IosDrawableAcquireResult.Timeout:
+                self.drawable_session = Some(ds)
+                self.last_error = "drawable-acquire-timeout"
+                return Err("drawable-acquire-timeout")
+            case IosDrawableAcquireResult.InvalidSurface(reason):
+                self.drawable_session = Some(ds)
+                self.last_error = reason
+                return Err(reason)
+
+        val w = desc.width_px
+        val h = desc.height_px
+        val expected_len = w * h
+        val use_gpu = eng.backend_name() == "metal"
+        val skip_readback = use_gpu and self.production_no_readback
+        val flat_damage = _clamp_damage_rects_to_i64(damage_rects, w, h)
+        val dmg_count: i64 = flat_damage.len().to_i64() / 4
+        val effective_comp = if use_gpu: composition else: _composition_for_software_fallback(composition)
+
+        var rendered_pixels: [u32] = []
+        var raw_checksum: i64 = 0
+        var handled_damaged = false
+
+        if self.seeded and dmg_count > 0 and effective_comp.batches.len() == 1:
+            val dmg_out = engine2d_draw_ir_render_composition_damaged(
+                eng, effective_comp, flat_damage, not skip_readback
+            )
+            if (dmg_out.unsupported_kinds == "none" and dmg_out.ops_rendered > 0 and
+                (skip_readback or dmg_out.readback.pixels.len().to_i64() == expected_len)):
+                eng = dmg_out.engine
+                rendered_pixels = dmg_out.readback.pixels
+                raw_checksum = dmg_out.readback.checksum
+                handled_damaged = true
+
+        if not handled_damaged:
+            val owned: Engine2dDrawIrAdvOwnerResult = engine2d_draw_ir_adv_composition_owner_with_images(
+                eng, effective_comp, use_gpu, []
+            )
+            eng = owned.engine
+            val res: Engine2dDrawIrAdvResult = owned.result
+            if res.rendered_command_count <= 0:
+                _ = ds.present_drawable(drawable_id)
+                self.drawable_session = Some(ds)
+                self.engine = Some(eng)
+                self.last_error = "no-draw-ir-commands-rendered"
+                return Err("no-draw-ir-commands-rendered")
+            if not skip_readback and res.pixels.len().to_i64() != expected_len:
+                _ = ds.present_drawable(drawable_id)
+                self.drawable_session = Some(ds)
+                self.engine = Some(eng)
+                self.last_error = "render-pixel-count-mismatch"
+                return Err("render-pixel-count-mismatch")
+            if use_gpu and not skip_readback and res.readback_source != "device_readback":
+                _ = ds.present_drawable(drawable_id)
+                self.drawable_session = Some(ds)
+                self.engine = Some(eng)
+                self.last_error = "metal-device-readback-required: " + res.readback_source
+                return Err("metal-device-readback-required: " + res.readback_source)
+            if not skip_readback:
+                rendered_pixels = res.pixels
+                raw_checksum = res.readback_checksum
+
+        match ds.present_drawable(drawable_id):
+            case Ok(_): pass_do_nothing
+            case Err(e):
+                self.drawable_session = Some(ds)
+                self.engine = Some(eng)
+                self.last_error = e
+                return Err(e)
+
+        self.drawable_session = Some(ds)
+        self.engine = Some(eng)
+        self.seeded = true
+        self.frame_index = self.frame_index + 1
+        self.last_pixels = rendered_pixels
+        self.last_error = ""
+
+        val cs_i64 = if skip_readback:
+            0
+        elif raw_checksum > 0:
+            raw_checksum
+        else:
+            engine2d_pixel_checksum(rendered_pixels, w)
+        val cs_u64: u64 = if cs_i64 > 0: cs_i64.to_u64() else: 0u64
+
+        val receipt = IosMetalFrameReceipt(
+            frame_index: self.frame_index,
+            width_px: w,
+            height_px: h,
+            scale_factor: desc.scale_factor,
+            provenance: self.provenance,
+            presentation_mode: desc.presentation_mode,
+            backend_name: eng.backend_name(),
+            drawable_id: drawable_id,
+            pixel_format: pixel_format,
+            native_metal_executed: use_gpu,
+            readback_skipped_production: skip_readback,
+            damage_rect_count: dmg_count,
+            checksum: cs_u64,
+            non_empty: if skip_readback: true else: _pixels_non_empty(rendered_pixels)
+        )
+        self.last_receipt = Some(receipt)
+        Ok(receipt)
+
+    me shutdown():
+        """Release all Engine2D and CAMetalLayer resources."""
+        self._release_engine()
+        self.attached = false
+        self.paused = false
+        self.descriptor = None
+        self.last_pixels = []
+        self.last_error = ""
+
+export IosMetalFrameReceipt, IosMetalSurfaceHost

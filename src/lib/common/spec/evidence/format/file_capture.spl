@@ -1,0 +1,70 @@
+# Real-file capture format adapter — pure model & evidence transform
+# (E8 lane, evidence manifest v1).
+#
+# This module holds the pure `FileCapture` value record and the pure
+# `file_capture_to_evidence` transform (`common` tier, no host I/O).
+# Live filesystem capture (`capture_file`, `file_json_to_evidence`) lives
+# in the host-tier module `std.nogc_sync_mut.spec.evidence.format.file_capture_io`.
+#
+# Design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+# Research: doc/01_research/infra/sspec/modern_sspec_typed_evidence_research_2026-08-08.md
+
+use std.common.spec.evidence.model.{
+    EvidenceSelectorKind, EvidenceNode, CanonicalEvidence,
+    canonical_evidence
+}
+
+# ---------------------------------------------------------------------------
+# Live capture record
+# ---------------------------------------------------------------------------
+
+# One real file's recorded state as of the moment `capture_file` ran.
+# `raw_text` holds the actual bytes read (as text); `sha256` is recomputed
+# from those actual bytes, not looked up or cached.
+pub struct FileCapture:
+    path: text
+    exists: bool
+    size_bytes: i64
+    sha256: text
+    raw_text: text
+
+# ---------------------------------------------------------------------------
+# Live capture -> evidence
+# ---------------------------------------------------------------------------
+
+fn field_node(path: text, value: text, order: i64) -> EvidenceNode:
+    EvidenceNode(
+        path: path,
+        kind: EvidenceSelectorKind.protocol_field,
+        value: value,
+        raw: value,
+        order: order
+    )
+
+# Emits nodes at:
+#   <prefix>.path
+#   <prefix>.exists
+#   <prefix>.size_bytes
+#   <prefix>.sha256
+#
+# This adapter never returns a parse error — a completed real capture always
+# has a definite `exists` state (true or false), so there is no malformed
+# state analogous to `json_document`'s unparsable JSON.
+pub fn file_capture_to_evidence(capture: FileCapture, profile_id: text) -> CanonicalEvidence:
+    var nodes: [EvidenceNode] = []
+    var order = 0
+
+    nodes.push(field_node(profile_id + ".path", capture.path, order))
+    order = order + 1
+
+    val exists_text = if capture.exists: "true" else: "false"
+    nodes.push(field_node(profile_id + ".exists", exists_text, order))
+    order = order + 1
+
+    nodes.push(field_node(profile_id + ".size_bytes", "{capture.size_bytes}", order))
+    order = order + 1
+
+    nodes.push(field_node(profile_id + ".sha256", capture.sha256, order))
+    order = order + 1
+
+    canonical_evidence("file_capture", profile_id, nodes)

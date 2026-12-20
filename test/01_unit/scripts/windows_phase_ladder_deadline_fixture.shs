@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -eu -o pipefail
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+helper=scripts/resource/measure-windows-phase-rung.shs
+deadline() {
+    perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", 1000 * clock_gettime(CLOCK_MONOTONIC) + $ARGV[0]' "$1"
+}
+rc=0
+bash "$helper" "$work" --deadline-ms "$(deadline 5500)" \
+    bash -c 'echo entered; sleep 120 & wait' || rc=$?
+test "$rc" = 124
+owner=$work/evidence/windows-rung-rss.env
+proof=$work/evidence/windows-rung-deadline.sdn
+grep -Fxq 'observer_backend=win32-job-object' "$owner"
+grep -Fxq 'status=timeout' "$owner"
+grep -Fxq 'quiescent=1' "$owner"
+grep -Eq '^samples=[1-9][0-9]*$' "$owner"
+grep -Fxq 'status: timeout' "$proof"
+grep -Fxq 'admission: none' "$proof"
+grep -Fxq 'supervised_exit_status: 124' "$work/evidence/windows-rung-metrics.sdn"
+
+# Reusing this scope must invalidate the preceding timeout proof immediately.
+rc=0
+bash "$helper" "$work" --deadline-ms "$(deadline 20000)" bash -c 'sleep 1; exit 124' || rc=$?
+test "$rc" = 124
+grep -Fxq 'status=complete' "$owner"
+grep -Fxq 'status: no-checkpoint' "$proof"
+rc=0
+bash "$helper" "$work" --deadline-ms 1 bash -c 'touch "$1/started"' sh "$work" || rc=$?
+test "$rc" = 124
+test ! -e "$work/started"
+grep -Fxq 'status: expired-before-launch' "$proof"
+# Exercise the workflow's real timeout cache preparation independently of
+# later compiler cache admission. Only fixture files are created under $work.
+repo=$(pwd -P)
+checkpoint=$work/cache-prep
+mkdir -p "$checkpoint/build/ladder/cache/phase2/queue-1/owner_picks" \
+    "$checkpoint/build/ladder/cache/phase2/mir-queue-1" \
+    "$checkpoint/build/ladder/cache/phase2/.native-build-leases" "$checkpoint/scripts/check"
+cp scripts/check/retain-portable-runtime-cache.py "$checkpoint/scripts/check/"
+cd "$checkpoint"
+printf 'fixture manifest' > build/ladder/cache/phase2/build_cache.sdn
+touch build/ladder/cache/phase2/build_cache.sdn.merge.lock
+export GITHUB_OUTPUT="$checkpoint/github-output"
+awk '
+    $0=="      - name: Prepare incremental build cache for save" {step=1; next}
+    step && $0=="        run: |" {body=1; next}
+    body && /^          / {print substr($0,11); next}
+    body {exit}
+' "$repo/.github/workflows/phase-ladder-rung.yml" |
+    sed -e 's/${{ matrix.platform }}/windows-x86_64/g' \
+        -e 's/${{ steps.windows_tools.outputs.supported }}/true/g' \
+        -e 's/${{ steps.climb.outputs.windows_checkpoint }}/true/g' \
+        -e 's/${{ steps.early_projection.outputs.state }}//g' > prepare.sh
+bash -e prepare.sh
+grep -Fxq ready=true "$GITHUB_OUTPUT"
+test -f build/ladder/cache/phase2/build_cache.sdn
+test ! -e build/ladder/cache/phase2/build_cache.sdn.merge.lock
+test ! -e build/ladder/cache/phase2/.native-build-leases
+test ! -e build/ladder/cache/phase2/queue-1
+test ! -e build/ladder/cache/phase2/mir-queue-1
+echo 'Windows rung deadline fixture passed'

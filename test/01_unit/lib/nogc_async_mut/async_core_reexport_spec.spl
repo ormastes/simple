@@ -1,0 +1,30 @@
+# R5a (plan doc/03_plan/language/concurrency/gc_nogc_async_api_unification.md):
+# callers of the legacy `std.async.poll` / `std.async.cancellation` paths move
+# to the tier-explicit `std.nogc_async_mut.async_core`. This pins that
+# async_core carries every name those callers use, and that a token made
+# through async_core lands in the ONE cancellation registry the legacy paths
+# count (a second module copy would have its own `_registry_live`).
+use std.spec
+use std.nogc_async_mut.async_core.{Poll, poll_unwrap, poll_is_ready, CancellationToken, cancellation_token_new, cancellation_registry_capacity, cancellation_registry_live_count}
+use std.async.cancellation as legacy_short
+use std.nogc_async_mut.async.cancellation as legacy_tier
+
+describe "std.nogc_async_mut.async_core re-exports":
+    it "carries the poll helpers":
+        val ready: Poll<i64> = Poll.Ready(5)
+        val pending: Poll<i64> = Poll.Pending
+        expect(poll_is_ready(ready)).to_equal(true)
+        expect(poll_is_ready(pending)).to_equal(false)
+        expect(poll_unwrap(ready)).to_equal(5)
+
+    it "shares one cancellation registry with the legacy paths":
+        val before = cancellation_registry_live_count()
+        val short_before = legacy_short.cancellation_registry_live_count()
+        val tier_before = legacy_tier.cancellation_registry_live_count()
+        var token: CancellationToken = cancellation_token_new()
+        expect(cancellation_registry_live_count()).to_equal(before + 1)
+        expect(legacy_short.cancellation_registry_live_count()).to_equal(short_before + 1)
+        expect(legacy_tier.cancellation_registry_live_count()).to_equal(tier_before + 1)
+        expect(cancellation_registry_capacity()).to_equal(legacy_tier.cancellation_registry_capacity())
+        expect(token.release()).to_equal(true)
+        expect(legacy_tier.cancellation_registry_live_count()).to_equal(tier_before)

@@ -1,0 +1,106 @@
+# Linux AArch64 raw pointer-map fixture. Promotion stays conservative.
+@unsafe(reason: "publish ownership and generation tracking before the scope tests", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_linux_aarch64_ownership_start_v1() -> bool
+@unsafe(reason: "release caller-local runtime state after all test scopes", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_linux_aarch64_ownership_drain_v1() -> bool
+@unsafe(reason: "allocate a raw block for the scope fixture", capabilities: [ffi, raw_ptr])
+extern fn rt_alloc(size: i64) -> i64
+@unsafe(reason: "allocate a raw block with a declared pointer mask", capabilities: [ffi, raw_ptr])
+extern fn rt_alloc_ptrmap(size: i64, ptrmap: i64) -> i64
+@unsafe(reason: "resize an owned block or release it with zero size", capabilities: [ffi, raw_ptr])
+extern fn rt_realloc(ptr: i64, size: i64) -> i64
+@unsafe(reason: "release the raw block owned by the pointer-map check", capabilities: [ffi, raw_ptr])
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "inspect registered metadata without dereferencing the supplied word", capabilities: [ffi])
+extern fn spl_transient_ptrmap_recorded_v1(value: i64) -> i64
+@unsafe(reason: "read an aligned word inside the resized allocation", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "initialize a complete word in an owned block", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "begin the fixture's exclusive transient scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_begin() -> i8
+@unsafe(reason: "pause the fixture's active scope for promotion", capabilities: [ffi])
+extern fn rt_transient_array_scope_pause() -> i8
+@unsafe(reason: "reclaim the remaining allocations in the fixture's scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_end() -> i8
+@unsafe(reason: "promote the live root while the fixture's scope is paused", capabilities: [ffi])
+extern fn rt_transient_heap_promote(value: i64) -> i8
+@unsafe(reason: "read the number of promoted allocations", capabilities: [ffi])
+extern fn rt_transient_last_promoted_nodes() -> i64
+@unsafe(reason: "read the effective byte count of the promoted allocations", capabilities: [ffi])
+extern fn rt_transient_last_promoted_bytes() -> i64
+
+fn check_map(size: i64, mask: i64, expected: i64) -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val ptr = rt_alloc_ptrmap(size, mask)
+        if ptr == 0: return false
+        val recorded = spl_transient_ptrmap_recorded_v1(ptr)
+        rt_free(ptr)
+        recorded == expected and spl_transient_ptrmap_recorded_v1(ptr) == -1
+
+fn check_registered_maps() -> i64:
+    if not check_map(240, 0x20000000, 0x20000000): return 1
+    if not check_map(248, 0, -1): return 2
+    if not check_map(12, 0, -1): return 3
+    if not check_map(16, 3, -1): return 4
+    if not check_map(16, 0x104, 0): return 5
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if rt_transient_array_scope_begin() != 1: return 6
+        val root = rt_alloc_ptrmap(24, 4)
+        val scalar = rt_alloc(16)
+        val child = rt_alloc_ptrmap(16, 2)
+        val swept = rt_alloc_ptrmap(16, 0)
+        if root == 0 or scalar == 0 or child == 0 or swept == 0: return 7
+        if spl_transient_ptrmap_recorded_v1(root | 1) != 4: return 8
+        if spl_transient_ptrmap_recorded_v1(root | 2) != -1: return 9
+        if spl_transient_ptrmap_recorded_v1(scalar) != -1: return 10
+        if rt_realloc(child, -1) != 0 or spl_transient_ptrmap_recorded_v1(child) != 2: return 11
+        spl_store_i64(child, 8, 42)
+        val resized = rt_realloc(child, 32)
+        if resized == 0 or spl_transient_ptrmap_recorded_v1(resized) != -1: return 12
+        if spl_load_i64(resized, 8) != 42 or spl_load_i64(resized, 16) != 0: return 13
+
+        # As in rt_ptrmap_selfcheck.c, scalar words alias a second live block.
+        spl_store_i64(root, 0, scalar)
+        spl_store_i64(root, 8, scalar | 1)
+        spl_store_i64(root, 16, resized)
+        if rt_transient_array_scope_pause() != 1: return 14
+        val paused = rt_alloc_ptrmap(16, 0)
+        if paused == 0 or spl_transient_ptrmap_recorded_v1(paused) != 0: return 15
+        if rt_transient_heap_promote(root) != 1: return 16
+        if rt_transient_last_promoted_nodes() != 3 or rt_transient_last_promoted_bytes() != 72: return 17
+        if rt_transient_array_scope_end() != 1: return 18
+        if spl_transient_ptrmap_recorded_v1(swept) != -1: return 19
+        if spl_transient_ptrmap_recorded_v1(paused) != 0: return 20
+        if spl_transient_ptrmap_recorded_v1(root) != 4: return 21
+        # Follow a mapped persistent container in another scope. Its scalar
+        # field still counts as an edge in the ordinary conservative mode.
+        if rt_transient_array_scope_begin() != 1: return 24
+        val next_child = rt_alloc_ptrmap(8, 0)
+        if next_child == 0: return 25
+        spl_store_i64(root, 0, next_child)
+        if rt_transient_array_scope_pause() != 1: return 26
+        if rt_transient_heap_promote(root) != 1: return 27
+        if rt_transient_last_promoted_nodes() != 1 or rt_transient_last_promoted_bytes() != 8: return 28
+        if rt_transient_array_scope_end() != 1: return 29
+        if spl_transient_ptrmap_recorded_v1(next_child) != 0: return 30
+        if spl_transient_ptrmap_recorded_v1(root) != 4: return 31
+        val grown = rt_realloc(root, 48)
+        if grown == 0 or spl_transient_ptrmap_recorded_v1(grown) != -1: return 22
+        if spl_load_i64(grown, 16) != resized or spl_load_i64(grown, 24) != 0: return 23
+        rt_realloc(grown, 0)
+        rt_realloc(resized, 0)
+        rt_realloc(scalar, 0)
+        rt_realloc(paused, 0)
+        rt_realloc(next_child, 0)
+        if spl_transient_ptrmap_recorded_v1(next_child) != -1: return 32
+    0
+
+fn main() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if not rt_simple_core_linux_aarch64_ownership_start_v1(): return 33
+        val result = check_registered_maps()
+        if not rt_simple_core_linux_aarch64_ownership_drain_v1(): return 34
+        if result != 0: return result
+    print "PASS recorded pointer maps and conservative promotion"
+    0

@@ -1,0 +1,544 @@
+# Generic open needs: the provider half of instance traceability (plan S3-F1).
+#
+# Design: doc/05_design/compiler/cache/generic_instance_tldr_trace.md section 3.
+#
+# An open need says "the body of this template requires instance
+# `callee<arg keys>`", where an argument key may still mention the template's
+# own binder variables (`v<symbol>#<index>`). Substituting an instance's
+# arguments into the rows yields that instance's concrete needs without
+# opening the body.
+#
+# This module is a leaf: it owns the row, its canonical order, its two digests
+# and the nested frame codec shared by the `generic-template|` v3 section and
+# the `needed-instance|` section. It scans no source: rows arrive typed from
+# the typed-HIR stage. It RECOGNISES a type key (shape, open or closed, `any`)
+# so that a section can refuse a row at encode and at decode; it does not
+# build type terms and substitutes nothing (that is `generic_subst_model`).
+#
+# Admission (owner rule: `any` exists only in unsafe and script code). Every
+# need carries where it was written: `safe`, `unsafe` or `script`. A key that
+# mentions `any` is refused from a safe origin, by the encoder and by the
+# decoder alike.
+#
+# Two digests, on purpose:
+#   - the IDENTITY digest covers (callee template, argument keys) only. It is
+#     what an instance key folds, so moving a call to another line rebuilds
+#     nothing;
+#   - the sealed wire form covers the callee's module and symbol, spans,
+#     causes and admissions too (replay and trace data).
+#
+# The slot is write-once: `Absent` after parse, `Filled` once by the defining
+# module's typed-HIR stage. "Absent" is a data state, distinct on the wire from
+# "filled with no rows".
+#
+# Slot schema v2 (2026-11-28) added callee module, callee symbol and admission
+# to the row. A v1 slot (state first, five-frame rows) is refused.
+
+use std.common.crypto.sha256.{sha256_text}
+
+pub val GENERIC_NEED_CAUSE_FIELD = "field"
+pub val GENERIC_NEED_CAUSE_CALL = "call"
+pub val GENERIC_NEED_CAUSE_CONSTRUCT = "construct"
+pub val GENERIC_NEED_CAUSE_BOUND_DISPATCH = "bound-dispatch"
+
+pub val GENERIC_NEED_ADMISSION_SAFE = "safe"
+pub val GENERIC_NEED_ADMISSION_UNSAFE = "unsafe"
+pub val GENERIC_NEED_ADMISSION_SCRIPT = "script"
+
+pub val GENERIC_OPEN_NEEDS_SCHEMA_V2 = "generic-open-needs/v2"
+pub val GENERIC_OPEN_NEEDS_STATE_ABSENT = "absent"
+pub val GENERIC_OPEN_NEEDS_STATE_FILLED = "filled"
+
+# The type-key constant of the `any` type, and of "type not known". The
+# projector writes every spelling of `any` as the constant `Any`; the names
+# list also holds the source spellings the type system lowers to `any`
+# (`any`, `Any`, the flat-parser `__any`), so a key spelled any other way by
+# a damaged or foreign producer is still recognised.
+pub val GENERIC_NEED_ANY_CONSTANT_V1 = "Any"
+pub val GENERIC_NEED_ANY_NAMES_V1 = ["Any", "any", "__any"]
+val GENERIC_NEED_UNKNOWN_CONSTANT_V1 = "?"
+
+# Deepest nesting a type key may have: equal to
+# GENERIC_INSTANTIATION_DEPTH_LIMIT of generic_tldr_view_v1 (which imports
+# this leaf, so the value is repeated here; a spec pins the two equal).
+# Substitution never makes a key shallower, so a deeper key can only fail later.
+pub val GENERIC_NEED_KEY_DEPTH_LIMIT = 32
+
+# Refusal text of a key that is not a type key at all (shape, framing).
+pub val GENERIC_NEED_KEY_MALFORMED_TEXT_V1 = "argument key is not a type key"
+
+# Largest decimal a frame length or a source offset may spell (12 digits).
+val GENERIC_NEED_DECIMAL_WIDTH = 12
+# Largest source offset the wire form can spell: twelve nines.
+val GENERIC_NEED_OFFSET_MAX = 999999999999
+
+pub struct GenericSourceOffsetV1:
+    value: i64   # byte offset into the declaring module's source
+
+pub struct GenericNeedSpanV1:
+    start: GenericSourceOffsetV1
+    end: GenericSourceOffsetV1   # exclusive; start <= end
+
+pub enum GenericNeedAdmissionV1:
+    Safe      # ordinary code: `any` is refused
+    Unsafe    # inside an `unsafe` region
+    Script    # a script-mode unit
+
+pub struct GenericOpenNeedV1:
+    callee_template_id: text   # TemplateId of the needed template
+    callee_module: text        # module whose TLDR holds that template (replay)
+    callee_symbol: text        # its module-qualified symbol id (replay)
+    arg_keys: [text]           # positional structural keys; may mention binders
+    span: GenericNeedSpanV1    # origin span: trace data, never identity
+    cause: text                # one of GENERIC_NEED_CAUSE_*
+    admission: GenericNeedAdmissionV1   # where the need was written
+
+pub enum GenericOpenNeedsSlotV1:
+    Absent
+    Filled(rows: [GenericOpenNeedV1])
+
+# ----------------------------------------------------------------------------
+# Frames (byte-framed, nested: a frame may hold a frame list)
+# ----------------------------------------------------------------------------
+
+pub fn generic_need_frames_v1(values: [text]) -> text:
+    """`<length>:<value>` for each value, concatenated. Lengths count UTF-8 bytes."""
+    var parts: [text] = []
+    for value in values:
+        parts = parts.push("{value.byte_len()}:" + value)
+    parts.join("")
+
+fn _decimal_v1(value: text) -> Result<GenericSourceOffsetV1, text>:
+    """Canonical non-negative decimal: digits only, no leading zero, bounded width."""
+    if value == "":
+        return Err("empty decimal")
+    if value.byte_len() > GENERIC_NEED_DECIMAL_WIDTH:
+        return Err("decimal too long")
+    var n = 0
+    var i = 0
+    while i < value.byte_len():
+        val code = value.byte_at(i)
+        if code < 48u8 or code > 57u8:
+            return Err("decimal holds a non-digit")
+        n = n * 10 + (code - 48u8) as i64
+        i = i + 1
+    if "{n}" != value:
+        return Err("decimal has a leading zero")
+    Ok(GenericSourceOffsetV1(value: n))
+
+pub fn generic_need_frames_read_v1(data: text) -> Result<[text], text>:
+    """Inverse of `generic_need_frames_v1`. Fails closed on a missing ':', a
+    non-canonical length, or a frame that runs past the end."""
+    var out: [text] = []
+    val total = data.byte_len()
+    var pos = 0
+    while pos < total:
+        var colon = pos
+        while colon < total and data.byte_at(colon) != 58u8:   # 58 is the colon
+            colon = colon + 1
+        if colon >= total:
+            return Err("frame header has no ':'")
+        val length = _decimal_v1(data.substring(pos, colon))
+        if length.is_err():
+            return Err("frame length: " + length.unwrap_err())
+        val stop = colon + 1 + length.unwrap().value
+        if stop > total:
+            return Err("frame runs past the end")
+        out = out.push(data.substring(colon + 1, stop))
+        pos = stop
+    Ok(out)
+
+pub fn generic_need_sorted_v1(ranks: [text]) -> [i64]:
+    """Every index of `ranks` in ascending rank order; equal ranks keep their
+    input order (stable). Bottom-up merge sort, n log n, no recursion.
+
+    Order is the bytewise order of the UTF-8 text (`B` < `a` < `é` < `한`);
+    it is part of every sealed section, so any backend's text `<` must agree.
+    Evidence so far is the Rust-seed interpreter only: the native comparator
+    is unverified."""
+    val n = ranks.len()
+    var order: [i64] = []
+    var i = 0
+    while i < n:
+        order = order.push(i)
+        i = i + 1
+    var width = 1
+    while width < n:
+        var merged: [i64] = []
+        var lo = 0
+        while lo < n:
+            var mid = lo + width
+            if mid > n:
+                mid = n
+            var hi = mid + width
+            if hi > n:
+                hi = n
+            var a = lo
+            var b = mid
+            while a < mid or b < hi:
+                if b >= hi or (a < mid and not (ranks[order[b]] < ranks[order[a]])):
+                    merged = merged.push(order[a])
+                    a = a + 1
+                else:
+                    merged = merged.push(order[b])
+                    b = b + 1
+            lo = hi
+        order = merged
+        width = width * 2
+    order
+
+pub fn generic_need_order_v1(ranks: [text]) -> [i64]:
+    """Indices of `ranks` in ascending rank order, one index per distinct rank
+    (the first occurrence wins): the stable sort with equal neighbours
+    dropped."""
+    var order: [i64] = []
+    var previous = ""
+    for index in generic_need_sorted_v1(ranks):
+        if order.len() == 0 or ranks[index] != previous:
+            order = order.push(index)
+            previous = ranks[index]
+    order
+
+# ----------------------------------------------------------------------------
+# Spans and causes
+# ----------------------------------------------------------------------------
+
+pub fn generic_need_cause_check_v1(cause: text) -> Result<text, text>:
+    """The cause itself when it is one of the four known causes."""
+    if [GENERIC_NEED_CAUSE_FIELD, GENERIC_NEED_CAUSE_CALL, GENERIC_NEED_CAUSE_CONSTRUCT,
+            GENERIC_NEED_CAUSE_BOUND_DISPATCH].contains(cause):
+        return Ok(cause)
+    Err("unknown need cause '" + cause + "'")
+
+pub fn generic_need_span_check_v1(span: GenericNeedSpanV1) -> Result<GenericNeedSpanV1, text>:
+    """A span starts at or after offset 0, does not end before it starts, and
+    ends at an offset the wire form can spell (at most twelve digits)."""
+    if span.start.value < 0:
+        return Err("span starts before the source")
+    if span.end.value < span.start.value:
+        return Err("span ends before it starts")
+    if span.end.value > GENERIC_NEED_OFFSET_MAX:
+        return Err("span ends past the largest encodable offset")
+    Ok(span)
+
+pub fn generic_need_span_values_v1(span: GenericNeedSpanV1) -> [text]:
+    """Wire form: [start, end] as canonical decimals."""
+    ["{span.start.value}", "{span.end.value}"]
+
+pub fn generic_need_span_from_values_v1(start: text, end: text) -> Result<GenericNeedSpanV1, text>:
+    val first = _decimal_v1(start)
+    if first.is_err():
+        return Err("span start: " + first.unwrap_err())
+    val last = _decimal_v1(end)
+    if last.is_err():
+        return Err("span end: " + last.unwrap_err())
+    generic_need_span_check_v1(GenericNeedSpanV1(start: first.unwrap(), end: last.unwrap()))
+
+fn _padded_v1(offset: GenericSourceOffsetV1) -> text:
+    # Fixed width so text order equals numeric order.
+    var digits = "{offset.value}"
+    while digits.len() < GENERIC_NEED_DECIMAL_WIDTH:
+        digits = "0" + digits
+    digits
+
+pub fn generic_need_span_rank_v1(span: GenericNeedSpanV1) -> text:
+    """Sort key of a span: (start, end) in numeric order."""
+    _padded_v1(span.start) + _padded_v1(span.end)
+
+# ----------------------------------------------------------------------------
+# Admission and type-key shape
+# ----------------------------------------------------------------------------
+
+pub fn generic_need_admission_text_v1(admission: GenericNeedAdmissionV1) -> text:
+    match admission:
+        case GenericNeedAdmissionV1.Safe: GENERIC_NEED_ADMISSION_SAFE
+        case GenericNeedAdmissionV1.Unsafe: GENERIC_NEED_ADMISSION_UNSAFE
+        case GenericNeedAdmissionV1.Script: GENERIC_NEED_ADMISSION_SCRIPT
+
+pub fn generic_need_admission_from_text_v1(value: text) -> Result<GenericNeedAdmissionV1, text>:
+    if value == GENERIC_NEED_ADMISSION_SAFE:
+        return Ok(GenericNeedAdmissionV1.Safe)
+    if value == GENERIC_NEED_ADMISSION_UNSAFE:
+        return Ok(GenericNeedAdmissionV1.Unsafe)
+    if value == GENERIC_NEED_ADMISSION_SCRIPT:
+        return Ok(GenericNeedAdmissionV1.Script)
+    Err("unknown need admission '" + value + "'")
+
+struct _KeyShapeV1:
+    well_formed: bool
+    too_deep: bool       # nests deeper than GENERIC_NEED_KEY_DEPTH_LIMIT
+    open: bool           # mentions a variable or the unknown type
+    mentions_any: bool
+
+fn _key_malformed_v1() -> _KeyShapeV1:
+    _KeyShapeV1(well_formed: false, too_deep: false, open: false, mentions_any: false)
+
+fn _key_shape_v1(key: text) -> _KeyShapeV1:
+    """Recognise one type key: `v<n>:<name>`, `c<n>:<name>` or
+    `a<n>:<ctor>l<count>:` followed by `count` keys. Nodes are written in
+    prefix order, so one pass with a stack of the nodes still owed per open
+    application is enough. Depth is counted as `mt_depth` counts it (one per
+    application on the path) and the scan stops at the first node past the
+    limit, so a deep key costs at most the limit's worth of headers."""
+    val total = key.byte_len()
+    var open = false
+    var mentions_any = false
+    var owed: [i64] = [1]   # nodes still owed: the root, then one entry per open application
+    var top = 1             # live entries of `owed`
+    var pos = 0
+    while pos < total:
+        if top == 0:
+            return _key_malformed_v1()
+        val tag = key.byte_at(pos)
+        var colon = pos + 1
+        while colon < total and key.byte_at(colon) != 58u8:   # 58 is the colon
+            colon = colon + 1
+        if colon >= total:
+            return _key_malformed_v1()
+        val length = _decimal_v1(key.substring(pos + 1, colon))
+        if length.is_err():
+            return _key_malformed_v1()
+        val stop = colon + 1 + length.unwrap().value
+        if stop > total:
+            return _key_malformed_v1()
+        val name = key.substring(colon + 1, stop)
+        owed[top - 1] = owed[top - 1] - 1
+        pos = stop
+        if GENERIC_NEED_ANY_NAMES_V1.contains(name):
+            if tag == 99u8 or tag == 97u8:   # a constant or a constructor named `any`
+                mentions_any = true
+        if tag == 118u8:     # v: variable
+            open = true
+        elif tag == 99u8:    # c: constant
+            if name == GENERIC_NEED_UNKNOWN_CONSTANT_V1:
+                open = true
+        elif tag == 97u8:    # a: application, then `l<count>:`
+            if top > GENERIC_NEED_KEY_DEPTH_LIMIT:
+                # `top` open entries below this node: it sits at depth `top`.
+                return _KeyShapeV1(well_formed: true, too_deep: true, open: open, mentions_any: mentions_any)
+            if pos >= total:
+                return _key_malformed_v1()
+            if key.byte_at(pos) != 108u8:   # 108 is the letter l
+                return _key_malformed_v1()
+            var end = pos + 1
+            while end < total and key.byte_at(end) != 58u8:
+                end = end + 1
+            if end >= total:
+                return _key_malformed_v1()
+            val count = _decimal_v1(key.substring(pos + 1, end))
+            if count.is_err():
+                return _key_malformed_v1()
+            pos = end + 1
+            if count.unwrap().value > 0:
+                if top == owed.len():
+                    owed = owed.push(count.unwrap().value)
+                else:
+                    owed[top] = count.unwrap().value
+                top = top + 1
+        else:
+            return _key_malformed_v1()
+        while top > 0 and owed[top - 1] == 0:
+            top = top - 1
+    if top != 0:
+        return _key_malformed_v1()
+    _KeyShapeV1(well_formed: true, too_deep: false, open: open, mentions_any: mentions_any)
+
+fn _key_check_v1(key: text, admission: GenericNeedAdmissionV1, need_closed: bool) -> Result<text, text>:
+    """One scan of the key, then the rules in a fixed order: shape, depth,
+    `any` from a safe origin, closedness (when asked)."""
+    val shape = _key_shape_v1(key)
+    if not shape.well_formed:
+        return Err(GENERIC_NEED_KEY_MALFORMED_TEXT_V1)
+    if shape.too_deep:
+        return Err("argument key nests deeper than the instantiation depth limit")
+    if shape.mentions_any:
+        if admission == GenericNeedAdmissionV1.Safe:
+            return Err("`any` argument from a safe origin")
+    if need_closed and shape.open:
+        return Err("argument key is not closed")
+    Ok(key)
+
+pub fn generic_need_key_check_v1(key: text) -> Result<text, text>:
+    """The key itself when it is a well-formed type key no deeper than
+    GENERIC_NEED_KEY_DEPTH_LIMIT. Run it before any recursive reader
+    (`mt_from_key`): it is iterative and stops at the limit."""
+    _key_check_v1(key, GenericNeedAdmissionV1.Unsafe, false)
+
+pub fn generic_open_need_key_check_v1(key: text,
+        admission: GenericNeedAdmissionV1) -> Result<text, text>:
+    """The key itself when it is a well-formed type key, within the depth
+    limit, that its origin may write: `any` is refused from a safe origin.
+    Variables are allowed."""
+    _key_check_v1(key, admission, false)
+
+pub fn generic_closed_need_key_check_v1(key: text,
+        admission: GenericNeedAdmissionV1) -> Result<text, text>:
+    """As `generic_open_need_key_check_v1`, and the key must be closed: no
+    variable and no unknown type."""
+    _key_check_v1(key, admission, true)
+
+# ----------------------------------------------------------------------------
+# Template ownership
+# ----------------------------------------------------------------------------
+
+pub fn generic_need_symbol_owner_check_v1(module: text, symbol: text) -> Result<text, text>:
+    """The symbol when `module` owns it: `<module>.<Name>` with a plain
+    declaration name. An ancestor module, a text prefix and the empty module
+    own nothing, so a replay reads the TLDR of the right module. A template
+    entry does not record its module, so a declaration name holding a dot
+    cannot be told from a nested module and is refused."""
+    if module == "":
+        return Err("module does not own the symbol")
+    if not symbol.starts_with(module + "."):
+        return Err("module does not own the symbol")
+    if symbol.substring(module.byte_len() + 1, symbol.byte_len()).contains("."):
+        return Err("module does not own the symbol")
+    Ok(symbol)
+
+# ----------------------------------------------------------------------------
+# Rows
+# ----------------------------------------------------------------------------
+
+pub fn generic_open_need_check_v1(row: GenericOpenNeedV1) -> Result<GenericOpenNeedV1, text>:
+    """A row names its callee (template id, and a module that owns the
+    symbol), holds type
+    keys its origin may write, a known cause and a well-formed span."""
+    if row.callee_template_id == "":
+        return Err("need names no callee template")
+    if row.callee_module == "":
+        return Err("need names no callee module")
+    if row.callee_symbol == "":
+        return Err("need names no callee symbol")
+    if generic_need_symbol_owner_check_v1(row.callee_module, row.callee_symbol).is_err():
+        return Err("need callee module does not own the callee symbol")
+    for key in row.arg_keys:
+        val checked = generic_open_need_key_check_v1(key, row.admission)
+        if checked.is_err():
+            return Err(checked.unwrap_err())
+    val cause = generic_need_cause_check_v1(row.cause)
+    if cause.is_err():
+        return Err(cause.unwrap_err())
+    val span = generic_need_span_check_v1(row.span)
+    if span.is_err():
+        return Err(span.unwrap_err())
+    Ok(row)
+
+pub fn generic_need_identity_v1(callee_template_id: text, arg_keys: [text]) -> text:
+    """Identity of one need: the callee and its positional argument keys."""
+    generic_need_frames_v1([callee_template_id, generic_need_frames_v1(arg_keys)])
+
+fn _row_rank_v1(row: GenericOpenNeedV1) -> text:
+    generic_need_identity_v1(row.callee_template_id, row.arg_keys) +
+        generic_need_span_rank_v1(row.span) + row.cause +
+        generic_need_frames_v1([generic_need_admission_text_v1(row.admission),
+            row.callee_module, row.callee_symbol])
+
+pub fn generic_open_needs_canonical_v1(rows: [GenericOpenNeedV1]) -> Result<[GenericOpenNeedV1], text>:
+    """Checked rows in canonical order, exact duplicates dropped: by the
+    length-framed (callee template, argument keys) identity, then span, then
+    cause, then admission and callee names. Template ids are fixed-length
+    digests, so rows of one list order by callee text. Any malformed row
+    fails the whole list."""
+    var ranks: [text] = []
+    for row in rows:
+        val checked = generic_open_need_check_v1(row)
+        if checked.is_err():
+            return Err(checked.unwrap_err())
+        ranks = ranks.push(_row_rank_v1(row))
+    var out: [GenericOpenNeedV1] = []
+    for index in generic_need_order_v1(ranks):
+        out = out.push(rows[index])
+    Ok(out)
+
+pub fn generic_open_needs_identity_digest_v1(rows: [GenericOpenNeedV1]) -> text:
+    """sha256 over the sorted distinct (callee, argument keys) of `rows`.
+    Spans, causes, admissions and callee names are excluded, so a need that
+    only moves keeps its digest."""
+    var identities: [text] = []
+    for row in rows:
+        identities = identities.push(generic_need_identity_v1(row.callee_template_id, row.arg_keys))
+    var values = ["generic-open-needs-identity/v1"]
+    for index in generic_need_order_v1(identities):
+        values = values.push(identities[index])
+    sha256_text(generic_need_frames_v1(values))
+
+pub fn generic_instance_needs_key_v1(concrete_key: text, needs_identity_digest: text) -> text:
+    """The open-needs component of one instance's key: it moves when the
+    instance changes (`concrete_key`) or when the needs it was built against
+    change. The full per-instance key record is plan S3-F5."""
+    sha256_text(generic_need_frames_v1(["generic-instance-needs/v1", concrete_key, needs_identity_digest]))
+
+# ----------------------------------------------------------------------------
+# Slot wire form
+# ----------------------------------------------------------------------------
+
+fn _row_blob_v1(row: GenericOpenNeedV1) -> text:
+    generic_need_frames_v1([row.callee_template_id, row.callee_module, row.callee_symbol] +
+        generic_need_span_values_v1(row.span) +
+        [row.cause, generic_need_admission_text_v1(row.admission),
+            generic_need_frames_v1(row.arg_keys)])
+
+fn _row_from_blob_v1(blob: text) -> Result<GenericOpenNeedV1, text>:
+    val parts = generic_need_frames_read_v1(blob)
+    if parts.is_err():
+        return Err(parts.unwrap_err())
+    val values = parts.unwrap()
+    if values.len() != 8:
+        return Err("need row does not hold eight frames")
+    val span = generic_need_span_from_values_v1(values[3], values[4])
+    if span.is_err():
+        return Err(span.unwrap_err())
+    val admission = generic_need_admission_from_text_v1(values[6])
+    if admission.is_err():
+        return Err(admission.unwrap_err())
+    val keys = generic_need_frames_read_v1(values[7])
+    if keys.is_err():
+        return Err(keys.unwrap_err())
+    generic_open_need_check_v1(GenericOpenNeedV1(callee_template_id: values[0],
+        callee_module: values[1], callee_symbol: values[2], arg_keys: keys.unwrap(),
+        span: span.unwrap(), cause: values[5], admission: admission.unwrap()))
+
+pub fn generic_open_needs_slot_encode_v1(slot: GenericOpenNeedsSlotV1) -> Result<text, text>:
+    """One slot as a frame list: [schema, state] then one frame per canonical row."""
+    match slot:
+        case GenericOpenNeedsSlotV1.Absent:
+            Ok(generic_need_frames_v1([GENERIC_OPEN_NEEDS_SCHEMA_V2, GENERIC_OPEN_NEEDS_STATE_ABSENT]))
+        case GenericOpenNeedsSlotV1.Filled(rows):
+            val canonical = generic_open_needs_canonical_v1(rows)
+            if canonical.is_err():
+                return Err(canonical.unwrap_err())
+            var values = [GENERIC_OPEN_NEEDS_SCHEMA_V2, GENERIC_OPEN_NEEDS_STATE_FILLED]
+            for row in canonical.unwrap():
+                values = values.push(_row_blob_v1(row))
+            Ok(generic_need_frames_v1(values))
+
+pub fn generic_open_needs_slot_decode_v1(data: text) -> Result<GenericOpenNeedsSlotV1, text>:
+    """Strict inverse of the encoder: the bytes must be exactly what the
+    encoder writes for the decoded slot (sorted, unique, canonical decimals)."""
+    val parts = generic_need_frames_read_v1(data)
+    if parts.is_err():
+        return Err(parts.unwrap_err())
+    val values = parts.unwrap()
+    if values.len() < 2:
+        return Err("open-needs slot has no schema and state")
+    if values[0] != GENERIC_OPEN_NEEDS_SCHEMA_V2:
+        return Err("unsupported open-needs schema '" + values[0] + "'")
+    if values[1] == GENERIC_OPEN_NEEDS_STATE_ABSENT:
+        if values.len() != 2:
+            return Err("absent open-needs slot holds rows")
+        return Ok(GenericOpenNeedsSlotV1.Absent)
+    if values[1] != GENERIC_OPEN_NEEDS_STATE_FILLED:
+        return Err("unknown open-needs state '" + values[1] + "'")
+    var rows: [GenericOpenNeedV1] = []
+    var i = 2
+    while i < values.len():
+        val row = _row_from_blob_v1(values[i])
+        if row.is_err():
+            return Err(row.unwrap_err())
+        rows = rows.push(row.unwrap())
+        i = i + 1
+    val slot = GenericOpenNeedsSlotV1.Filled(rows)
+    val again = generic_open_needs_slot_encode_v1(slot)
+    if again.unwrap_or("") != data:
+        return Err("open-needs slot is not in canonical form")
+    Ok(slot)

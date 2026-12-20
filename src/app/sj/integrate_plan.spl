@@ -1,0 +1,562 @@
+# codex-impl
+# Pure typed integration planning. This module never mutates refs or invokes a backend.
+
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.lifecycle.model.{Approval, GateRun, GateBundle, LifecycleResult, lifecycle_ok, lifecycle_error}
+use compiler.driver.scv.lifecycle.review.{ApprovalEvidence, lifecycle_open_review, lifecycle_approval, lifecycle_gate_bundle, lifecycle_gate_bundle_admits}
+use app.sj.gate_manifest.{GateManifestEntry, GateManifestPlan, parse_gate_manifest, plan_protected_gate_manifest}
+use app.sj.lifecycle_policy.{parse_canonical_lifecycle_vcs_policy, lifecycle_policy_ref}
+use app.sj.operation.{SJ_OP_INTEGRATE, legacy_argv_operation, vcs_operation, vcs_operation_valid}
+
+# Committed authority sources, named here but READ BY THE ENTRY POINT. Keeping
+# the file IO in `plan_main.spl` leaves this module a pure planner: every
+# decision is a function of its arguments, so a spec can drive the absent and
+# malformed policy branches by passing payloads instead of staging files.
+val PROTECTED_REF_POLICY_PATH = ".spipe/policy/vcs.sdn"
+val PROTECTED_GATE_MANIFEST_PATH = "config/check/must_check_gates.sdn"
+
+struct IntegrateRequest:
+    change_id: text
+    revision_id: text
+    base_revision_id: text
+    expected_remote_revision: text
+    observed_remote_revision: text
+    target_ref: text
+    policy_digest: text
+    gate_profile: text
+    actor: text
+    authority: text
+    dry_run: bool
+
+struct IntegratePlan:
+    admitted: bool
+    code: text
+    message: text
+    steps: [text]
+    gate_invocation_ids: [text]
+    request: IntegrateRequest
+
+fn _rejected(request: IntegrateRequest, code: text, message: text) -> IntegratePlan:
+    IntegratePlan(admitted: false, code: code, message: message, steps: [], gate_invocation_ids: [], request: request)
+
+fn plan_integration(request: IntegrateRequest, approvals: [Approval], gate_bundle: GateBundle, protected_target: bool) -> IntegratePlan:
+    if not request.dry_run:
+        return _rejected(request, "SJ_OBSERVE_ONLY", "protected integration execution is disabled until authority promotion")
+    if not protected_target:
+        return _rejected(request, "SJ_POLICY_TARGET", "target ref is not declared by protected-ref policy")
+    if request.change_id == "" or request.revision_id == "" or request.base_revision_id == "":
+        return _rejected(request, "SJ_IDENTITY_MISSING", "change, revision, and base identities are required")
+    if request.expected_remote_revision == "" or request.observed_remote_revision != request.expected_remote_revision:
+        return _rejected(request, "SJ_REMOTE_STALE", "remote compare-and-swap precondition changed")
+    if request.policy_digest == "" or request.gate_profile == "":
+        return _rejected(request, "SJ_POLICY_MISSING", "policy digest and gate profile are required")
+    if request.actor == "" or request.authority == "":
+        return _rejected(request, "SJ_AUTHORITY_MISSING", "actor and authority are required")
+    if gate_bundle.revision_id != request.revision_id or gate_bundle.policy_digest != request.policy_digest or not gate_bundle.complete:
+        return _rejected(request, "SJ_GATE_BUNDLE", "complete exact-revision gate evidence is required")
+    var exact_approval = false
+    for approval in approvals:
+        if approval.revision_id == request.revision_id and approval.policy_digest == request.policy_digest and approval.state == "approved" and gate_bundle.approval_ids.contains(approval.approval_id):
+            exact_approval = true
+    if not exact_approval:
+        return _rejected(request, "SJ_APPROVAL_STALE", "no current exact-revision approval exists")
+    val steps = [
+        "acquire_repository_integration_lease",
+        "fetch_and_compare_remote_revision",
+        "refresh_candidate_and_revalidate_revision",
+        "execute_pinned_gate_manifest",
+        "verify_scv_jj_git_tree_equivalence",
+        "compare_and_swap_integration_ref",
+        "export_and_publish_exact_ref",
+        "verify_remote_revision",
+        "record_durable_audit_operation"
+    ]
+    IntegratePlan(admitted: true, code: "", message: if request.dry_run: "dry-run only; no refs mutated" else: "typed plan admitted", steps: steps, gate_invocation_ids: [], request: request)
+
+fn plan_integration_with_manifest(request: IntegrateRequest, approvals: [Approval], gate_bundle: GateBundle, protected_target: bool, manifest_plan: GateManifestPlan) -> IntegratePlan:
+    val base = plan_integration(request, approvals, gate_bundle, protected_target)
+    if not base.admitted:
+        return base
+    if not manifest_plan.valid or manifest_plan.invocations.len() == 0:
+        return _rejected(request, "SJ_GATE_MANIFEST", "authoritative protected gate manifest is invalid or empty")
+    var ids: [text] = []
+    for invocation in manifest_plan.invocations:
+        if invocation.base_revision != request.base_revision_id or invocation.head_revision != request.revision_id:
+            return _rejected(request, "SJ_GATE_PIN_MISMATCH", "gate invocation is not pinned to integration BASE and HEAD")
+        ids.push(invocation.gate_id)
+    IntegratePlan(admitted: true, code: "", message: base.message, steps: base.steps, gate_invocation_ids: ids, request: request)
+
+fn plan_integration_with_policy(request: IntegrateRequest, approvals: [Approval], gate_runs: [GateRun], gate_bundle: GateBundle, policy_payload: text, manifest_plan: GateManifestPlan) -> IntegratePlan:
+    val policy = parse_canonical_lifecycle_vcs_policy(policy_payload)
+    if not policy.valid or policy.digest != request.policy_digest:
+        return _rejected(request, "SJ_POLICY_UNKNOWN", "request is not bound to the validated protected-ref policy")
+    val required_refs = ["main", "integration/main", "release/*", "refs/tags/v*"]
+    for required_ref in required_refs:
+        var found = false
+        for candidate in policy.refs:
+            if candidate.ref_pattern == required_ref:
+                found = true
+        if not found:
+            return _rejected(request, "SJ_POLICY_INCOMPLETE", "validated policy is missing required protected ref class: " + required_ref)
+    val ref_policy = lifecycle_policy_ref(policy, request.target_ref)
+    if ref_policy.is_none():
+        return _rejected(request, "SJ_POLICY_TARGET", "target ref is not declared by protected-ref policy")
+    if ref_policy.?.gate_profile != request.gate_profile:
+        return _rejected(request, "SJ_GATE_PROFILE", "request gate profile does not match protected-ref policy")
+    val base = plan_integration_with_manifest(request, approvals, gate_bundle, true, manifest_plan)
+    if not base.admitted:
+        return base
+    for invocation in manifest_plan.invocations:
+        var evidenced = false
+        for run in gate_runs:
+            if run.gate_id == invocation.gate_id and gate_bundle.gate_run_ids.contains(run.gate_run_id) and run.revision_id == request.revision_id and run.policy_digest == request.policy_digest and run.verdict == "pass" and run.evidence_objects.len() > 0:
+                evidenced = true
+        if not evidenced:
+            return _rejected(request, "SJ_GATE_EVIDENCE_MISSING", "required manifest gate lacks exact retained evidence: " + invocation.gate_id)
+    base
+
+# Legacy-argv bridge: a compatibility argv line is translated into the typed
+# operation vocabulary and planned as a DRY RUN. This path never mutates a ref,
+# never invokes a backend, and has no execution branch to fall through to.
+struct LegacyPlanReport:
+    verdict: text
+    exit_code: i64
+    planned: i64
+    operation_kind: text
+    entity_id: text
+    target_ref: text
+    dry_run: bool
+    admitted: bool
+    code: text
+    reason: text
+    lines: [text]
+
+fn _legacy_plan_error(argv: [text], detail: text) -> LegacyPlanReport:
+    val lines = [
+        "sj typed dry-run plan (no refs are mutated)",
+        "  legacy argv     : " + argv.join(" "),
+        "ERROR — nothing was checked (" + detail + ")"
+    ]
+    LegacyPlanReport(
+        verdict: "ERROR", exit_code: 2i64, planned: 0i64,
+        operation_kind: "", entity_id: "", target_ref: "", dry_run: true,
+        admitted: false, code: "", reason: detail, lines: lines
+    )
+
+# Resolution of the protected-target predicate against the committed
+# protected-ref policy. Fail-closed: `resolved == false` means the policy could
+# not be established at all and the caller must ERROR rather than admit.
+struct ProtectedTargetResolution:
+    resolved: bool
+    protected_target: bool
+    gate_profile: text
+    policy_digest: text
+    error: text
+
+fn _unresolved_target(policy_digest: text, detail: text) -> ProtectedTargetResolution:
+    ProtectedTargetResolution(resolved: false, protected_target: false, gate_profile: "", policy_digest: policy_digest, error: detail)
+
+fn resolve_protected_target(policy_payload: text, target_ref: text) -> ProtectedTargetResolution:
+    if policy_payload.trim() == "":
+        return _unresolved_target("", "protected-ref policy source is absent or empty")
+    val policy = parse_canonical_lifecycle_vcs_policy(policy_payload)
+    if not policy.valid:
+        return _unresolved_target(policy.digest, "protected-ref policy is malformed: " + policy.error)
+    val ref_policy = lifecycle_policy_ref(policy, target_ref)
+    if ref_policy.is_none():
+        # Resolved, but this ref is simply not declared protected. That is a
+        # FAIL for the caller's plan, never an admission and never an ERROR.
+        return ProtectedTargetResolution(resolved: true, protected_target: false, gate_profile: "", policy_digest: policy.digest, error: "")
+    ProtectedTargetResolution(resolved: true, protected_target: true, gate_profile: ref_policy.?.gate_profile, policy_digest: policy.digest, error: "")
+
+struct IntegratePlanContext:
+    change_id: text
+    revision_id: text
+    base_revision_id: text
+    expected_remote_revision: text
+    observed_remote_revision: text
+    actor: text
+    authority: text
+    gates: [text]
+    reviewer: text
+    tree_digest: text
+    created_at: text
+
+fn empty_integrate_plan_context() -> IntegratePlanContext:
+    IntegratePlanContext(
+        change_id: "",
+        revision_id: "",
+        base_revision_id: "",
+        expected_remote_revision: "",
+        observed_remote_revision: "",
+        actor: "",
+        authority: "",
+        gates: [],
+        reviewer: "",
+        tree_digest: "",
+        created_at: ""
+    )
+
+struct _ParsedIntegrateFlags:
+    positional: [text]
+    change_id: text
+    revision_id: text
+    base_revision_id: text
+    expected_remote_revision: text
+    observed_remote_revision: text
+    target_ref: text
+    actor: text
+    authority: text
+    gates: [text]
+    root: text
+    dry_run: bool
+    has_explicit_flags: bool
+
+fn _parse_integrate_flags(argv: [text]) -> _ParsedIntegrateFlags:
+    var positional: [text] = []
+    var change_id = ""
+    var revision_id = ""
+    var base_revision_id = ""
+    var expected_remote = ""
+    var observed_remote = ""
+    var target_ref = ""
+    var actor_name = ""
+    var authority = ""
+    var gates: [text] = []
+    var root = "."
+    var dry_run = true
+    var has_explicit_flags = false
+    var i = 0
+    while i < argv.len():
+        val arg = argv[i]
+        if arg == "--dry-run":
+            dry_run = true
+            has_explicit_flags = true
+        elif arg == "--rev" and i + 1 < argv.len():
+            i = i + 1
+            revision_id = argv[i]
+            has_explicit_flags = true
+        elif arg.starts_with("--rev="):
+            revision_id = arg[6:]
+            has_explicit_flags = true
+        elif arg == "--base" and i + 1 < argv.len():
+            i = i + 1
+            base_revision_id = argv[i]
+            has_explicit_flags = true
+        elif arg.starts_with("--base="):
+            base_revision_id = arg[7:]
+            has_explicit_flags = true
+        elif arg == "--expected" and i + 1 < argv.len():
+            i = i + 1
+            expected_remote = argv[i]
+            has_explicit_flags = true
+        elif arg.starts_with("--expected="):
+            expected_remote = arg[11:]
+            has_explicit_flags = true
+        elif arg == "--observed" and i + 1 < argv.len():
+            i = i + 1
+            observed_remote = argv[i]
+            has_explicit_flags = true
+        elif arg.starts_with("--observed="):
+            observed_remote = arg[11:]
+            has_explicit_flags = true
+        elif arg == "--actor" and i + 1 < argv.len():
+            i = i + 1
+            actor_name = argv[i]
+            has_explicit_flags = true
+        elif arg.starts_with("--actor="):
+            actor_name = arg[8:]
+            has_explicit_flags = true
+        elif arg == "--authority" and i + 1 < argv.len():
+            i = i + 1
+            authority = argv[i]
+            has_explicit_flags = true
+        elif arg.starts_with("--authority="):
+            authority = arg[12:]
+            has_explicit_flags = true
+        elif arg == "--change" and i + 1 < argv.len():
+            i = i + 1
+            change_id = argv[i]
+            has_explicit_flags = true
+        elif arg.starts_with("--change="):
+            change_id = arg[9:]
+            has_explicit_flags = true
+        elif arg == "--target" and i + 1 < argv.len():
+            i = i + 1
+            target_ref = argv[i]
+            has_explicit_flags = true
+        elif arg.starts_with("--target="):
+            target_ref = arg[9:]
+            has_explicit_flags = true
+        elif arg == "--root" and i + 1 < argv.len():
+            i = i + 1
+            root = argv[i]
+        elif arg.starts_with("--root="):
+            root = arg[7:]
+        elif arg == "--gate" and i + 1 < argv.len():
+            i = i + 1
+            for g in argv[i].split(","):
+                val trimmed = g.trim()
+                if trimmed != "":
+                    gates.push(trimmed)
+            has_explicit_flags = true
+        elif arg.starts_with("--gate="):
+            for g in arg[7:].split(","):
+                val trimmed = g.trim()
+                if trimmed != "":
+                    gates.push(trimmed)
+            has_explicit_flags = true
+        else:
+            positional.push(arg)
+        i = i + 1
+    _ParsedIntegrateFlags(
+        positional: positional,
+        change_id: change_id,
+        revision_id: revision_id,
+        base_revision_id: base_revision_id,
+        expected_remote_revision: expected_remote,
+        observed_remote_revision: observed_remote,
+        target_ref: target_ref,
+        actor: actor_name,
+        authority: authority,
+        gates: gates,
+        root: root,
+        dry_run: dry_run,
+        has_explicit_flags: has_explicit_flags
+    )
+
+fn parse_integrate_root_flag(argv: [text]) -> text:
+    _parse_integrate_flags(argv).root
+
+fn _expand_gate_ids(raw_gates: [text], required_gate_ids: [text]) -> [text]:
+    var expanded: [text] = []
+    for item in raw_gates:
+        if item == "manifest" or item == "all":
+            for req_id in required_gate_ids:
+                if not expanded.contains(req_id):
+                    expanded.push(req_id)
+        else:
+            if not expanded.contains(item):
+                expanded.push(item)
+    expanded
+
+fn manifest_push_blocking_gate_ids(entries: [GateManifestEntry]) -> [text]:
+    var ids: [text] = []
+    for entry in entries:
+        if entry.tier == "push" and entry.push_blocking and entry.gate_id != "" and not ids.contains(entry.gate_id):
+            ids.push(entry.gate_id)
+    ids
+
+fn _manifest_malformed(entries: [GateManifestEntry]) -> bool:
+    for entry in entries:
+        if entry.gate_id == "":
+            return true
+    false
+
+fn plan_integrate_with_context(argv: [text], ctx: IntegratePlanContext, policy_payload: text, manifest_payload: text) -> (LegacyPlanReport, IntegrateRequest):
+    val flags = _parse_integrate_flags(argv)
+    val empty_req = IntegrateRequest(
+        change_id: "", revision_id: "", base_revision_id: "",
+        expected_remote_revision: "", observed_remote_revision: "",
+        target_ref: "", policy_digest: "", gate_profile: "",
+        actor: "", authority: "", dry_run: flags.dry_run
+    )
+    var operation = legacy_argv_operation(flags.positional)
+    if flags.positional.len() >= 1 and flags.positional[0] == "integrate":
+        val op_entity = if flags.positional.len() > 1:
+            flags.positional[1]
+        elif flags.change_id != "":
+            flags.change_id
+        elif ctx.change_id != "":
+            ctx.change_id
+        elif flags.revision_id != "" or ctx.revision_id != "":
+            val rev_seed = if flags.revision_id != "": flags.revision_id else: ctx.revision_id
+            "chg_" + sha256_text("change|" + rev_seed)[0:24]
+        else:
+            ""
+        val op_target = if flags.positional.len() > 2:
+            flags.positional[2]
+        elif flags.target_ref != "":
+            flags.target_ref
+        else:
+            "integration/main"
+        operation = vcs_operation(SJ_OP_INTEGRATE, op_entity, op_target, flags.dry_run)
+    elif flags.target_ref != "" and operation.kind == SJ_OP_INTEGRATE:
+        operation = vcs_operation(SJ_OP_INTEGRATE, operation.entity_id, flags.target_ref, flags.dry_run)
+
+    if not vcs_operation_valid(operation):
+        return (_legacy_plan_error(argv, "legacy argv produced no valid typed operation"), empty_req)
+    val kind = operation.kind
+    if kind != SJ_OP_INTEGRATE:
+        return (_legacy_plan_error(argv, "legacy argv maps to typed `" + kind + "`, which has no protected integration plan"), empty_req)
+
+    val entity_id = if flags.change_id != "": flags.change_id else: operation.entity_id
+    val target_ref = if flags.target_ref != "": flags.target_ref else: operation.target_ref
+    val dry_run = flags.dry_run
+    val reason = operation.reason
+
+    # Fail-closed: an absent, unreadable or malformed protected-ref policy is an
+    # ERROR ("nothing was checked"), never a silent admission.
+    val resolution = resolve_protected_target(policy_payload, target_ref)
+    if not resolution.resolved:
+        return (_legacy_plan_error(argv, resolution.error), empty_req)
+    # Same bar for the authoritative gate manifest: no rows, no push-blocking
+    # row, or any malformed row means the required gate set is unknown.
+    val manifest_entries = parse_gate_manifest(manifest_payload)
+    if _manifest_malformed(manifest_entries):
+        return (_legacy_plan_error(argv, "protected gate manifest carries a malformed row"), empty_req)
+    val required_gate_ids = manifest_push_blocking_gate_ids(manifest_entries)
+    if required_gate_ids.len() == 0:
+        return (_legacy_plan_error(argv, "protected gate manifest is absent or selects zero push-blocking gates"), empty_req)
+
+    val revision_id = if flags.revision_id != "": flags.revision_id else: ctx.revision_id
+    val base_revision_id = if flags.base_revision_id != "": flags.base_revision_id else: ctx.base_revision_id
+    val expected_remote = if flags.expected_remote_revision != "":
+        flags.expected_remote_revision
+    elif ctx.expected_remote_revision != "":
+        ctx.expected_remote_revision
+    else:
+        base_revision_id
+    val observed_remote = if flags.observed_remote_revision != "":
+        flags.observed_remote_revision
+    elif flags.expected_remote_revision != "" and flags.revision_id != "":
+        expected_remote
+    elif ctx.observed_remote_revision != "":
+        ctx.observed_remote_revision
+    else:
+        expected_remote
+    val actor_val = if flags.actor != "": flags.actor else: ctx.actor
+    val authority = if flags.authority != "":
+        flags.authority
+    elif ctx.authority != "":
+        ctx.authority
+    elif actor_val != "" or revision_id != "":
+        "sj.integrate"
+    else:
+        ""
+
+    val request = IntegrateRequest(
+        change_id: entity_id,
+        revision_id: revision_id,
+        base_revision_id: base_revision_id,
+        expected_remote_revision: expected_remote,
+        observed_remote_revision: observed_remote,
+        target_ref: target_ref,
+        policy_digest: resolution.policy_digest,
+        gate_profile: resolution.gate_profile,
+        actor: actor_val,
+        authority: authority,
+        dry_run: dry_run
+    )
+
+    val raw_gates = if flags.gates.len() > 0: flags.gates else: ctx.gates
+    val gate_specs = _expand_gate_ids(raw_gates, required_gate_ids)
+    var gate_runs: [GateRun] = []
+    var approvals: [Approval] = []
+    var gate_bundle = GateBundle(
+        gate_bundle_id: "", revision_id: "", gate_run_ids: [], approval_ids: [],
+        complete: false, bundle_digest: "", policy_digest: ""
+    )
+
+    if gate_specs.len() > 0 and revision_id != "" and resolution.policy_digest != "" and actor_val != "":
+        var evidence_parts: [text] = []
+        for spec in gate_specs:
+            val spec_parts = spec.split(":")
+            val gate_id = spec_parts[0].trim()
+            val run_id = if spec_parts.len() > 1 and spec_parts[1].trim() != "": spec_parts[1].trim() else: "gr_" + sha256_text(revision_id + "|" + gate_id)[0:16]
+            val ev_obj = if spec_parts.len() > 2 and spec_parts[2].trim() != "": spec_parts[2].trim() else: "obj_" + sha256_text(run_id + "|" + gate_id)[0:16]
+            gate_runs.push(GateRun(
+                gate_run_id: run_id,
+                revision_id: revision_id,
+                gate_id: gate_id,
+                policy_digest: resolution.policy_digest,
+                tool_digest: "sj-plan-v1",
+                environment_digest: "local",
+                verdict: "pass",
+                evidence_objects: [ev_obj]
+            ))
+            evidence_parts.push(ev_obj)
+        val review_id = "rvw_" + sha256_text(entity_id + "|" + revision_id + "|" + target_ref)[0:16]
+        val session = lifecycle_open_review(review_id, entity_id, base_revision_id, revision_id, target_ref, resolution.gate_profile)
+        val reviewer = if ctx.reviewer != "": ctx.reviewer else: actor_val
+        val tree_digest = if ctx.tree_digest != "": ctx.tree_digest else: "tree_" + sha256_text(revision_id)[0:16]
+        val created_at = if ctx.created_at != "": ctx.created_at else: "dry-run"
+        val approval = lifecycle_approval(session, ApprovalEvidence(
+            revision_id: revision_id,
+            tree_digest: tree_digest,
+            reviewer: reviewer,
+            authority: authority,
+            policy_digest: resolution.policy_digest,
+            evidence_digest: sha256_text(evidence_parts.join(",")),
+            created_at: created_at
+        ))
+        approvals.push(approval)
+        val bundle_id = "gb_" + sha256_text(revision_id + "|" + gate_specs.join(","))[0:16]
+        gate_bundle = lifecycle_gate_bundle(bundle_id, revision_id, gate_runs, approvals, resolution.policy_digest)
+
+    # Planning what the pinned gate manifest WOULD require, and what the gate
+    # evidence bundle WOULD admit. Both are observations only; nothing here
+    # invokes a gate, moves a ref, writes CAS, or mutates anything.
+    val manifest_plan = plan_protected_gate_manifest(manifest_entries, request.base_revision_id, request.revision_id)
+    val bundle_admission = lifecycle_gate_bundle_admits(gate_bundle, request.revision_id)
+    val plan = if resolution.protected_target:
+        plan_integration_with_policy(request, approvals, gate_runs, gate_bundle, policy_payload, manifest_plan)
+    else:
+        plan_integration(request, approvals, gate_bundle, false)
+    val admitted = plan.admitted
+    val code = plan.code
+    val message = plan.message
+    var lines = [
+        "sj typed dry-run plan (no refs are mutated)",
+        "  legacy argv     : " + argv.join(" "),
+        "  typed operation : " + kind,
+        "  entity id       : " + entity_id,
+        "  target ref      : " + target_ref,
+        "  revision id     : " + (if request.revision_id == "": "(none)" else: request.revision_id),
+        "  base revision   : " + (if request.base_revision_id == "": "(none)" else: request.base_revision_id),
+        "  expected remote : " + (if request.expected_remote_revision == "": "(none)" else: request.expected_remote_revision),
+        "  actor           : " + (if request.actor == "": "(none)" else: request.actor),
+        "  authority       : " + (if request.authority == "": "(none)" else: request.authority),
+        "  dry run         : " + (if dry_run: "true" else: "false"),
+        "  operation reason: " + reason,
+        "  protected-ref policy: consulted (digest " + resolution.policy_digest + ")",
+        "  protected target : " + (if resolution.protected_target: "true" else: "false"),
+        "  policy gate profile: " + (if resolution.gate_profile == "": "(none)" else: resolution.gate_profile),
+        "  plan admitted   : " + (if admitted: "true" else: "false"),
+        "  plan code       : " + code,
+        "  plan message    : " + message
+    ]
+    for gate_id in required_gate_ids:
+        lines.push("  would require gate: " + gate_id)
+    lines.push("  gate manifest pin: " + (if manifest_plan.valid: manifest_plan.invocations.len().to_text() + " invocation(s) pinned to " + request.base_revision_id + ".." + request.revision_id else: manifest_plan.error))
+    lines.push("  gate bundle      : " + (if bundle_admission.ok: "admitted (" + bundle_admission.entity_id + ")" else: bundle_admission.code + " — " + bundle_admission.message))
+    if admitted:
+        for stepname in plan.steps:
+            lines.push("  would perform    : " + stepname)
+        lines.push("PASS — 1 operation(s) planned, admitted as dry-run only")
+        return (LegacyPlanReport(
+            verdict: "PASS", exit_code: 0i64, planned: 1i64,
+            operation_kind: kind, entity_id: entity_id, target_ref: target_ref,
+            dry_run: dry_run, admitted: true, code: code, reason: reason, lines: lines
+        ), request)
+    lines.push("FAIL — 1 operation(s) planned, not admitted: " + code)
+    (LegacyPlanReport(
+        verdict: "FAIL", exit_code: 1i64, planned: 1i64,
+        operation_kind: kind, entity_id: entity_id, target_ref: target_ref,
+        dry_run: dry_run, admitted: false, code: code, reason: reason, lines: lines
+    ), request)
+
+fn legacy_argv_integrate_plan_with_policy(argv: [text], policy_payload: text, manifest_payload: text) -> LegacyPlanReport:
+    val (report, _req) = plan_integrate_with_context(argv, empty_integrate_plan_context(), policy_payload, manifest_payload)
+    report
+
+export IntegrateRequest, IntegratePlan, plan_integration, plan_integration_with_manifest, plan_integration_with_policy
+export IntegratePlanContext, empty_integrate_plan_context, plan_integrate_with_context, parse_integrate_root_flag
+# `ProtectedTargetResolution`, `resolve_protected_target` and
+# `manifest_push_blocking_gate_ids` are deliberately NOT exported: they are
+# internal steps of the planner, and `legacy_argv_integrate_plan_with_policy`
+# is the whole public contract. Exporting them so a spec could poke at them
+# directly would add exported surface with no production consumer outside this
+# file, which is the dormant-symbol defect this lane exists to remove.
+export LegacyPlanReport, legacy_argv_integrate_plan_with_policy
+export PROTECTED_REF_POLICY_PATH, PROTECTED_GATE_MANIFEST_PATH

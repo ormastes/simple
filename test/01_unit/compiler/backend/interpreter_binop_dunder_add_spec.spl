@@ -1,0 +1,38 @@
+# Prevention guard for hir_interpreter_no_merge_arm_for_desugared_scalar_add_2026-12-01:
+# Verifies that HIR interpreter binary operators keep scalar/text/array `+`
+# semantics and dispatch `__add__`, `__sub__`, and `__mul__` on class/struct
+# values even when collection_desugar leaves `a = a + b` as HirBinOp.Add.
+#
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn bd_run(src: text) -> text:
+    val module = parse_full_frontend(src, "bd_main.spl", "bd_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("bd_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "string:" + s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter binary operator dunder and scalar add parity":
+    it "dispatches __add__, __sub__, and __mul__ on class values":
+        val src = "class Vec:\n    x: i64\n\nimpl Vec:\n    fn __add__(o: Vec) -> Vec:\n        Vec(x: self.x + o.x)\n    fn __sub__(o: Vec) -> Vec:\n        Vec(x: self.x - o.x)\n    fn __mul__(o: Vec) -> Vec:\n        Vec(x: self.x * o.x)\n\nfn main() -> i64:\n    var v = Vec(x: 10)\n    val w = Vec(x: 3)\n    v = v + w\n    val d = v - Vec(x: 5)\n    val p = d * Vec(x: 4)\n    p.x\n"
+        expect(bd_run(src)).to_equal("int:32")
+
+    it "dispatches __add__ on struct values without falling back to merge":
+        val src = "struct Pt:\n    n: i64\n\nimpl Pt:\n    fn __add__(o: Pt) -> Pt:\n        Pt(n: self.n + o.n)\n    fn merge(o: Pt) -> Pt:\n        Pt(n: -1)\n\nfn main() -> i64:\n    var a = Pt(n: 7)\n    val b = Pt(n: 8)\n    a = a + b\n    a.n\n"
+        expect(bd_run(src)).to_equal("int:15")
+
+    it "keeps scalar identifier addition u = u + k working":
+        val src = "fn main() -> i64:\n    var u = 19\n    val k = 23\n    u = u + k\n    u\n"
+        expect(bd_run(src)).to_equal("int:42")

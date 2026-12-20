@@ -1,0 +1,357 @@
+# SMF Reader - Simple Module Format file reading.
+#
+# This module is a thin file->memory shim: it reads the file into bytes and
+# hands them to `SmfReaderMemory` (`_SmfReaderMemory/{header_parser,symbol_parser}.spl`),
+# which is the single owner of SMF header/symbol/section decoding
+# (doc/05_design/compiler/linker/mold_mdsocpp_linker_design.md §2, SMF read
+# row; lane A12, doc/03_plan/compiler/linker/mold_mdsocpp_linker_plan_2026-09-18.md).
+#
+# HISTORY. Until the A12 swap this file duplicated header/symbol/section
+# byte-decoding independently of SmfReaderMemory (`SmfReaderFfi.read_header`,
+# `.read_section`, `.read_symbol_table`, `.read_string_table`, plus this
+# file's own `parse_symbol_type`/`parse_symbol_binding`/`derive_section_index`).
+# That duplication is gone: every byte decode now happens exactly once, in
+# `SmfReaderMemory`.
+#
+# `objtaker_take_object` and every other caller keep exactly the results they
+# had before the swap, pinned by
+# test/01_unit/compiler/linker/smf_reader_obj_taker_pin_spec.spl -- with one
+# EXCEPTION found and fixed during Fable review (2026-09-19): the pre-swap
+# file had its own `parse_symbol_type` that always decoded `ty` as Unknown
+# (a `match`-on-raw-`u8` defect), and the first version of this shim
+# preserved that via a `compat_symbol` wrapper. That was the wrong call: the
+# SAME defect class also existed in `_SmfReaderMemory/symbol_parser.spl`'s
+# `parse_sym_type`/`derive_section_index` (masked because every symbol this
+# tree writes is sym_type=0/Function) and is load-bearing there --
+# `module_loader_compat.spl:1305` consumes `.ty` live. Both are now fixed at
+# the one real owner (widened to i64, same pattern as `parse_binding`) and
+# `compat_symbol` is gone: `ty` now decodes correctly through this shim too.
+# See doc/08_tracking/bug/smf_reader_memory_binding_decode_changes_exported_set_2026-09-19.md
+# for the related, still-live behaviour change from the `parse_binding` fix.
+#
+# The SmfReaderImpl implements the SmfReader trait from obj_taker.spl.
+
+# The note.sdn section (type 13) and its NoteSdnMetadata type were deleted
+# (2026-10-31). `has_note_sdn` below is only the
+# header flag bit (0x20) kept for wire compatibility; nothing reads the section.
+use compiler.backend.linker.obj_taker (SmfSymbol, SymbolType, SymbolBinding, SmfReader)
+use compiler.backend.linker.smf_enums (Platform, Arch, CompressionType)
+use std.io_runtime.{file_exists, file_read_bytes}
+# The single SMF-decoding owner. Named import, NOT a wildcard: see the
+# ponytail note above for why a wildcard here would collide identities.
+use compiler.backend.linker.smf_reader_memory.{SmfMemoryHeader, SmfReaderMemory, SMF_TEMPLATE_CODE_SECTION_TYPE}
+
+# ============================================================================
+# File -> memory bridge
+# ============================================================================
+#
+# HISTORICAL. Six `extern fn rt_smf_reader_*` symbols used to be declared here
+# and called on every read. They were INTENDED to live in
+# src/rust/loader/src/smf/ffi.rs -- a path that does not exist in this repo and
+# never has -- and no name-variant (sffi_smf_*, ffi_smf_*) existed either.
+#
+# They are deleted as of 2026-08-17. Reads are done in pure Simple by
+# SmfReaderMemory. See doc/08_tracking/bug/smf_reader_bridge_silent_nil.md.
+#
+# RESOLVED 2026-08-17 (doc/08_tracking/bug/smf_reader_bridge_silent_nil.md).
+# `SmfReaderFfi` keeps its name and `open()`/`close()` signatures so no
+# consumer of `SmfReaderImpl` (link.spl, object_provider.spl,
+# object_resolver.spl, smf_getter.spl,
+# 99.loader/loader/module_loader.spl) changes shape.
+struct SmfReaderFfi:
+    handle: i64
+    mem: SmfReaderMemory
+
+impl SmfReaderFfi:
+    static fn open(path: text) -> Result<SmfReaderFfi, text>:
+        # FAIL CLOSED, on all three ways this can go wrong: a path that does
+        # not exist, a file that is empty, and a file whose magic is not SMF.
+        # Each used to be an `Ok` carrying nothing.
+        if not file_exists(path):
+            return Err("failed to open SMF reader: no such file: {path}")
+        val data = file_read_bytes(path)
+        if data.len() == 0:
+            return Err("failed to open SMF reader: empty file: {path}")
+        val mem = SmfReaderMemory.from_data(data)?
+        Ok(SmfReaderFfi(handle: 0, mem: mem))
+
+    fn close():
+        # Nothing to release: the file was read once into `mem` at open() and
+        # is owned by this value. There is no handle and never was.
+        pass_do_nothing
+
+# ============================================================================
+# Raw Structures
+# ============================================================================
+#
+# `SmfHeaderRaw` is kept only because `test/01_unit/compiler/linker/smf_reader_spec.spl`
+# imports it (that spec has its own pre-existing, unrelated failure: it calls
+# `SmfHeader.from_raw`, a type that has never existed in this file -- the
+# type it presumably meant is `SmfReaderHeader.from_raw` below. Not this
+# lane's defect to fix; deleting the struct would turn one pre-existing
+# failure into a whole-file import failure, which is a regression).
+struct SmfHeaderRaw:
+    magic: [u8]           # "SMF\0"
+    version_major: u8
+    version_minor: u8
+    platform: u8
+    arch: u8
+    flags: u32
+    compression: u8
+    section_count: u32
+    section_table_offset: u64
+    symbol_table_offset: u64
+    symbol_count: u32
+    exported_count: u32
+    entry_point: u64
+    stub_size: u32
+    smf_data_offset: u32
+    module_hash: u64
+    source_hash: u64
+    app_type: u8
+
+# `SmfSectionRaw` is kept because
+# test/01_unit/compiler/linker/smf_template_loading_spec.spl imports it
+# (alongside `derive_section_type_from_index` below) directly.
+struct SmfSectionRaw:
+    section_type: u8
+    flags: u8
+    offset: u64
+    size: u64
+    name: [u8]
+
+# ============================================================================
+# High-Level Structures
+# ============================================================================
+
+struct SmfReaderHeader:
+    # Parsed SMF header.
+    version: (u8, u8)     # (major, minor)
+    platform: Platform
+    arch: Arch
+    flags: SmfFlags
+    section_count: i32
+    symbol_count: i32
+    entry_point: i64
+    has_templates: bool
+    has_note_sdn: bool
+    compression: CompressionType
+
+struct SmfFlags:
+    executable: bool
+    reloadable: bool
+    debug_info: bool
+    pic: bool
+    has_stub: bool
+    aspect_pack: bool
+
+impl SmfReaderHeader:
+    static fn from_raw(raw: SmfHeaderRaw) -> SmfReaderHeader:
+        # Convert raw header to parsed header. Kept for the pre-existing spec
+        # import above; unused on the live open() path (see
+        # `from_memory_header`).
+        val has_tpl = (raw.flags & 0x10) != 0
+        val has_sdn = (raw.flags & 0x20) != 0
+        SmfReaderHeader(
+            version: (raw.version_major, raw.version_minor),
+            platform: parse_platform(raw.platform),
+            arch: parse_arch(raw.arch),
+            flags: parse_flags(raw.flags),
+            section_count: raw.section_count as i32,
+            symbol_count: raw.symbol_count as i32,
+            entry_point: raw.entry_point as i64,
+            has_templates: has_tpl,
+            has_note_sdn: has_sdn,
+            compression: parse_compression(raw.compression)
+        )
+
+    static fn from_memory_header(h: SmfMemoryHeader) -> SmfReaderHeader:
+        # Build the high-level header view directly from the header
+        # SmfReaderMemory already decoded -- no second byte-parse. Field
+        # semantics (has_templates/has_note_sdn bit math) match `from_raw`
+        # exactly because both ultimately came from the same
+        # `parse_header_from_bytes` formula.
+        SmfReaderHeader(
+            version: h.version,
+            platform: h.platform,
+            arch: h.arch,
+            flags: SmfFlags(
+                executable: h.flags.executable,
+                reloadable: h.flags.reloadable,
+                debug_info: h.flags.debug_info,
+                pic: h.flags.pic,
+                has_stub: h.flags.has_stub,
+                aspect_pack: h.flags.aspect_pack
+            ),
+            section_count: h.section_count,
+            symbol_count: h.symbol_count,
+            entry_point: h.entry_point,
+            has_templates: h.has_templates,
+            has_note_sdn: h.has_note_sdn,
+            compression: h.compression
+        )
+
+    fn is_v1_1() -> bool:
+        # Check if this is v1.1 format (trailer-based header).
+        val (major, minor) = self.version
+        major >= 1 and minor >= 1
+
+# ============================================================================
+# SMF Reader Implementation
+# ============================================================================
+
+struct SmfReaderImpl:
+    # High-level reader that implements SmfReader trait, over a file loaded
+    # once into an SmfReaderMemory.
+    sffi: SmfReaderFfi
+    file_path: text
+    header: SmfReaderHeader
+    # Kept public: link.spl's `find_unresolved()` reads `reader.symbols.values()`
+    # directly (not through `lookup_symbol`/`exported_symbols`). Populated
+    # eagerly at open() -- unlike SmfReaderMemory's own lazy `symbols` field --
+    # because that is what this direct-field caller already assumes.
+    symbols: Dict<text, SmfSymbol>
+
+impl SmfReader for SmfReaderImpl:
+    static fn open(path: text) -> Result<SmfReaderImpl, text>:
+        # Open via the file->memory bridge.
+        val sffi = SmfReaderFfi.open(path)?
+        SmfReaderImpl.from_memory(path, sffi.mem)
+
+    static fn from_memory(path: text, mem: SmfReaderMemory) -> Result<SmfReaderImpl, text>:
+        # Adopt SMF bytes that were already loaded (a module getter, a cache)
+        # so callers needing the `SmfReader` trait never pass the raw
+        # SmfReaderMemory, which does not implement it. `path` is the
+        # module name or file the bytes came from.
+        val sffi = SmfReaderFfi(handle: 0, mem: mem)
+        val header = SmfReaderHeader.from_memory_header(sffi.mem.get_header())
+
+        # Propagate a corrupt/truncated symbol table as Err rather than
+        # silently opening with an empty `symbols` dict: link.spl's
+        # `find_unresolved()` reads that dict directly, so a swallowed error
+        # here used to look identical to "this module defines no symbols".
+        val all_symbols = sffi.mem.symbols_in_table_order()?
+        var symbols: Dict<text, SmfSymbol> = {}
+        for sym in all_symbols:
+            symbols[sym.name] = sym
+
+        Ok(SmfReaderImpl(
+            sffi: sffi,
+            file_path: path,
+            header: header,
+            symbols: symbols
+        ))
+
+    fn path() -> text:
+        # Get the file path.
+        self.file_path
+
+    fn lookup_symbol(name: text) -> Result<SmfSymbol, text>:
+        # Look up a symbol by name.
+        self.sffi.mem.lookup_symbol(name)
+
+    fn read_code(symbol: SmfSymbol) -> Result<[u8], text>:
+        # Read code bytes for a symbol.
+        self.sffi.mem.read_code(symbol)
+
+    fn read_template_section(symbol: SmfSymbol) -> Result<[u8], text>:
+        # Read template code section for a generic symbol.
+        if not symbol.is_generic_template:
+            return Err("Symbol {symbol.name} is not a generic template")
+
+        val section_data = self.sffi.mem.read_section_by_type(SMF_TEMPLATE_CODE_SECTION_TYPE)?
+
+        # Extract template at offset
+        val start = symbol.template_offset as i32
+        if start >= section_data.len():
+            return Err("Template offset out of bounds")
+
+        # Template format: 4-byte little-endian length prefix + data
+        if start + 4 > section_data.len():
+            return Err("Template length prefix extends beyond section for {symbol.name}")
+
+        val b0 = section_data[start] as i32
+        val b1 = section_data[start + 1] as i32
+        val b2 = section_data[start + 2] as i32
+        val b3 = section_data[start + 3] as i32
+        val length = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+        val data_start = start + 4
+        val data_end = data_start + length
+
+        if data_end > section_data.len():
+            return Err("Template data extends beyond section for {symbol.name}: need {data_end} bytes, section has {section_data.len()}")
+
+        Ok(section_data[data_start..data_end])
+
+    fn find_section_by_type(section_type: i32) -> i32:
+        # Preserve the legacy missing/error sentinel while consulting actual
+        # section headers. Typed callers use the memory reader's Result API.
+        match self.sffi.mem.find_section_by_type(section_type):
+            case Ok(index): index as i32
+            case Err(_): -1
+
+    fn exported_symbols() -> [SmfSymbol]:
+        # Get all exported (global/weak) symbols.
+        self.sffi.mem.exported_symbols()
+
+    fn template_symbols() -> Result<[SmfSymbol], text>:
+        # Get all generic template symbols. A corrupt/truncated symbol table
+        # is reported as Err rather than silently answering "no templates" --
+        # the same silent-empty hazard `open()` guards against above.
+        val all_symbols = self.sffi.mem.symbols_in_table_order()?
+        var templates: [SmfSymbol] = []
+        for sym in all_symbols:
+            if sym.is_generic_template:
+                templates.push(sym)
+        Ok(templates)
+
+    fn close():
+        # Close the reader and release resources.
+        self.sffi.close()
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+fn parse_platform(p: u8) -> Platform:
+    Platform.from_u8(p)
+
+fn parse_arch(a: u8) -> Arch:
+    Arch.from_u8(a)
+
+fn parse_compression(c: u8) -> CompressionType:
+    CompressionType.from_u8(c)
+
+fn parse_flags(f: u32) -> SmfFlags:
+    val is_exec = (f & 0x01) != 0
+    val is_reload = (f & 0x02) != 0
+    val is_debug = (f & 0x04) != 0
+    val is_pic = (f & 0x08) != 0
+    val is_stub = (f & 0x10) != 0
+    val is_aspect_pack = (f & 0x40) != 0
+    SmfFlags(
+        executable: is_exec,
+        reloadable: is_reload,
+        debug_info: is_debug,
+        pic: is_pic,
+        has_stub: is_stub,
+        aspect_pack: is_aspect_pack
+    )
+
+fn derive_section_type_from_index(index: i32) -> u8:
+    # Map section index to section type using the convention from
+    # find_section_by_type. Index 0 -> Code (1), Index 1 -> Data (2),
+    # Index 2 -> TemplateCode (12), Index 3 -> TemplateMeta/note.sdn (13),
+    # others -> Unknown (0). Kept: directly tested by
+    # test/01_unit/compiler/linker/smf_template_loading_spec.spl.
+    match index:
+        case 0: 1    # Code
+        case 1: 2    # Data
+        case 2: 12   # TemplateCode
+        case 3: 13   # TemplateMeta / note.sdn
+        case _: 0    # Unknown
+
+# ============================================================================
+# Exports
+# ============================================================================

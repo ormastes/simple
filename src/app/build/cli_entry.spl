@@ -1,0 +1,278 @@
+# Build CLI Entry Point
+# Handles the 'build' subcommand from the main CLI dispatcher.
+# Dispatches to the native compilation pipeline or quality sub-tools
+# based on the first positional argument:
+#   (no arg / flags only) → native-build pipeline
+#   bootstrap             → native-build pipeline (3-stage self-compilation)
+#   lint                  → linter
+#   fmt                   → formatter
+#   check                 → parser/type-check pass
+#   simpleos [arch...]    → build per-arch SimpleOS Simple toolchain (opt-in)
+#   submodule-verify      → verify selected exact parent gitlinks
+#   sources [dir]         → print library unit source inventory
+#   units list|show       → library unit registry from simple.sdn manifests
+#   doctor --source-ownership [--robust] [dir...] → source ownership findings
+
+use app.io.cli_compile.{cli_native_build}
+use app.io.cli_commands.{cli_run_file}
+use app.cli.optional_tool_dispatch_v1.{optional_tool_dispatch_v1}
+use app.cli.check.{run_check}
+use app.clean.main.{auto_clean_on_build_start}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_append, file_hash_sha256}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.io.resource_scope.{ExecutionResourceClass, execution_resource_scope, begin_current_execution_resource_scope, end_current_execution_resource_scope}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{getpid}
+use std.common.perf.execution_metrics.{ResourceUsage, ResourceEvidenceQuality, evaluate_resource_budget, resource_evidence_quality_name, termination_cause_name, decision_status_name}
+
+fn _build_looks_like_platform_triple(v: text) -> bool:
+    v.split("-").len() >= 3
+
+fn _build_named_target_arg(args: [text]) -> text:
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        var v = ""
+        if a == "--target" and i + 1 < args.len():
+            v = args[i + 1]
+        elif a.starts_with("--target="):
+            v = a[9:]
+        if v.len() > 0 and not _build_looks_like_platform_triple(v):
+            return v
+        i = i + 1
+    ""
+
+fn _build_explain_requested(args: [text]) -> bool:
+    if args.len() > 0 and args[0] == "explain":
+        return true
+    var i = 0
+    while i < args.len():
+        if args[i] == "--explain":
+            return true
+        i = i + 1
+    false
+
+fn _build_dispatch_subcommand_entry(script_path: text, subcmd_args: [text], tool_name: text) -> i64:
+    if file_exists(script_path):
+        return cli_run_file(script_path, subcmd_args, false, false, true)
+    optional_tool_dispatch_v1(tool_name, subcmd_args)
+
+fn build_simpleos_targets(arches: [text]) -> i64:
+    """`bin/simple build simpleos [arch...]` — build the per-arch SimpleOS Simple
+    toolchain (x86_64/aarch64/riscv64-unknown-simpleos) via the CI builder, which
+    native-builds each target, verifies it with a fail-closed readelf gate, and
+    installs it to bin/release/<arch>-unknown-simpleos/simple. Opt-in on purpose:
+    a plain `bin/simple build` stays host-only and fast. Optional args filter the
+    arch set (passed through to the builder)."""
+    var run_args: [text] = ["scripts/ci/build-simpleos-toolchain.shs"]
+    var i = 0
+    while i < arches.len():
+        run_args.push(arches[i])
+        i = i + 1
+    var out = ""
+    var err = ""
+    var rc: i64 = 0
+    # ponytail: capture+print (not streamed); a multi-minute build shows output
+    # only at the end. Switch to an inherit-stdio exec if progress UX matters.
+    (out, err, rc) = process_run("sh", run_args)
+    if out.len() > 0:
+        print(out)
+    if err.len() > 0:
+        print(err)
+    return rc
+
+fn _build_arg_value(args: [text], name: text) -> text:
+    val prefix = name + "="
+    var i = 0
+    while i < args.len():
+        if args[i].starts_with(prefix):
+            return args[i].substring(prefix.len())
+        if args[i] == name and i + 1 < args.len():
+            return args[i + 1]
+        i = i + 1
+    ""
+
+fn _build_args_identity(args: [text]) -> text:
+    var parts: [text] = []
+    for arg in args:
+        parts.push("{arg.len()}:{arg}")
+    # Keep semantic arguments ordered, then append every environment dimension
+    # that can make two otherwise identical builds statistically incompatible.
+    # Missing dimensions remain explicit instead of disappearing from identity.
+    val dimensions = [
+        "scenario=native-build",
+        "machine=" + _build_machine_environment_id(),
+        "target=" + _build_metric_env("SIMPLE_TARGET"),
+        "optimization=" + _build_metric_env("SIMPLE_OPT_LEVEL"),
+        "cache=" + _build_metric_env("SIMPLE_CACHE_STATE"),
+        "bootstrap=" + _build_metric_env("SIMPLE_BOOTSTRAP_STAGE"),
+        "concurrency=" + _build_metric_env("SIMPLE_BUILD_CONCURRENCY"),
+        "aspects=" + _build_metric_env("SIMPLE_ASPECT_PLAN_DIGEST"),
+        "compiler=" + _build_metric_env("SIMPLE_COMPILER_DIGEST"),
+        "runtime=" + _build_metric_env("SIMPLE_RUNTIME_DIGEST"),
+        "schema=execution-metrics-2"
+    ]
+    for dimension in dimensions:
+        parts.push("{dimension.len()}:{dimension}")
+    parts.join("|")
+
+fn _build_metric_env(name: text) -> text:
+    val value = env_get(name)
+    if value == "": "unavailable" else: value
+
+fn _build_machine_environment_id() -> text:
+    val declared = env_get("SIMPLE_MACHINE_CLASS")
+    if declared != "":
+        return "declared=" + declared
+    val host = if env_get("HOSTNAME") != "": env_get("HOSTNAME") else: _build_metric_env("COMPUTERNAME")
+    val os_name = if env_get("RUNNER_OS") != "": env_get("RUNNER_OS") else: _build_metric_env("OS")
+    val arch = if env_get("RUNNER_ARCH") != "": env_get("RUNNER_ARCH") elif env_get("HOSTTYPE") != "": env_get("HOSTTYPE") else: _build_metric_env("PROCESSOR_ARCHITECTURE")
+    "fallback-host={host};os={os_name};arch={arch}"
+
+fn _build_sdn_text(value: text) -> text:
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+
+fn _build_metrics_begin(args: [text]) -> (text, text, text, text, i64):
+    val started = time_now_unix_micros()
+    val run_id = "build-{getpid()}-{started}"
+    val root = "build/perf"
+    val spans_path = root + "/spans/" + run_id + ".sdn"
+    if not dir_create_all(root + "/spans"):
+        return (run_id, "", env_get("SIMPLE_EXECUTION_METRICS_FILE"), env_get("SIMPLE_EVIDENCE_RUN_ID"), started)
+    val subjects_path = root + "/build_subjects.sdn"
+    if not file_exists(subjects_path):
+        val _ = file_write(subjects_path, "# version: execution-metrics-2\nsubjects |subject_id, subject_kind, policy_id, required_phase_set_id|\n    broad-native-build, build, declared-default, compiler-required-v1\n")
+    val runs_path = root + "/build_runs.sdn"
+    if not file_exists(runs_path):
+        val _ = file_write(runs_path, "# version: execution-metrics-2\nruns |run_id, subject_id, cohort_id, started_micros, ended_micros, status, wall_ms, user_cpu_ms, system_cpu_ms, peak_tree_charge_bytes, pids_peak, evidence_quality, termination, budget_status, budget_reason, spans_digest, artifact_path, artifact_digest|\n")
+    val previous_metrics = env_get("SIMPLE_EXECUTION_METRICS_FILE")
+    val previous_run_id = env_get("SIMPLE_EVIDENCE_RUN_ID")
+    if not env_set("SIMPLE_EXECUTION_METRICS_FILE", spans_path) or not env_set("SIMPLE_EVIDENCE_RUN_ID", run_id):
+        return (run_id, "", previous_metrics, previous_run_id, started)
+    (run_id, spans_path, previous_metrics, previous_run_id, started)
+
+fn _build_metrics_finish(args: [text], run_id: text, spans_path: text, previous_metrics: text, previous_run_id: text, started: i64, status: i64, usage: ResourceUsage, budget_status: text, budget_reason: text):
+    val ended = time_now_unix_micros()
+    val _restore_metrics = env_set("SIMPLE_EXECUTION_METRICS_FILE", previous_metrics)
+    val _restore_run = env_set("SIMPLE_EVIDENCE_RUN_ID", previous_run_id)
+    if spans_path == "":
+        return
+    var output_path = _build_arg_value(args, "--output")
+    if output_path == "":
+        output_path = _build_arg_value(args, "-o")
+    var spans_digest = "unavailable"
+    if file_exists(spans_path):
+        if val d = file_hash_sha256(spans_path):
+            spans_digest = d
+        else:
+            spans_digest = "unreadable"
+    var artifact_digest = "unavailable"
+    if output_path != "" and file_exists(output_path):
+        if val d = file_hash_sha256(output_path):
+            artifact_digest = d
+        else:
+            artifact_digest = "unreadable"
+    val cohort_id = sha256_text(_build_args_identity(args))
+    val status_name = if status == 0: "complete" else: "failure"
+    val line = "    {run_id}, broad-native-build, {cohort_id}, {started}, {ended}, {status_name}, {usage.wall_ms.value}, {usage.user_cpu_ms.value}, {usage.system_cpu_ms.value}, {usage.peak_tree_charge_bytes.value}, {usage.pids_peak.value}, {resource_evidence_quality_name(usage.evidence_quality)}, {termination_cause_name(usage.termination)}, {budget_status}, {_build_sdn_text(budget_reason)}, {spans_digest}, {_build_sdn_text(output_path)}, {artifact_digest}\n"
+    val _ = file_append("build/perf/build_runs.sdn", line)
+
+fn handle_build(args: [text]) -> i64:
+    """Dispatch the 'build' subcommand to the appropriate pipeline."""
+    val subcmd = if args.len() > 0: args[0] else: ""
+
+    # Parity with the seed (`misc_commands.rs handle_build`): a bare `build`,
+    # or an explicit help request, prints the build-system help and exits 0.
+    # Until 2026-10-20 the self-hosted CLI fell through to the native-build
+    # pipeline and answered "No entry point specified ..." with exit 1.
+    if subcmd == "" or subcmd == "help" or subcmd == "--help" or subcmd == "-h":
+        print("Simple Build System")
+        print("")
+        print("USAGE:")
+        print("  simple build <command> [options]")
+        print("")
+        print("COMMANDS:")
+        print("  bootstrap      Plan/authorize the 3-stage self-compilation (receipt planner)")
+        print("  lint           Run the pure-Simple linter")
+        print("  fmt            Run the pure-Simple formatter")
+        print("  check          Parse/validate Simple sources")
+        print("  sources [dir]  Print library unit source inventory")
+        print("  units list|show  Library unit registry (simple.sdn dependency closure)")
+        print("  doctor --source-ownership [--robust] [dir...]  Check source ownership (SPL-BUILD-SRC-001)")
+        print("  doctor --roles [--robust] [dir...]  Check boundary role grants (SPL-BUILD-ROLE-001)")
+        print("  simpleos       Build the SimpleOS targets")
+        print("  --profile analytic  Run whole-program host-access analytic verification gate")
+        print("  --target <t>   Build one named target closure (--explain to plan only)")
+        print("  help           Show this help")
+        print("")
+        print("Any other arguments are passed to the native-build pipeline.")
+        return 0
+
+    if subcmd == "lint":
+        return optional_tool_dispatch_v1("lint", args[1:])
+
+    if subcmd == "fmt":
+        return optional_tool_dispatch_v1("fmt", args[1:])
+
+    if subcmd == "check":
+        return run_check(args[1:])
+
+    if subcmd == "simpleos":
+        return build_simpleos_targets(args[1:])
+
+    if subcmd == "bootstrap":
+        return _build_dispatch_subcommand_entry("src/app/build/bootstrap_receipt_main.spl", args[1:], "bootstrap-receipt")
+
+    if subcmd == "doctor" or subcmd == "units" or subcmd == "sources":
+        return _build_dispatch_subcommand_entry("src/app/build/subcommands_main.spl", args, "build-tools")
+
+    if subcmd == "submodule-verify":
+        return _build_dispatch_subcommand_entry("src/app/build/submodule_verify_main.spl", args[1:], "submodule-verify")
+
+    if _build_arg_value(args, "--profile") == "analytic":
+        var run_args: [text] = ["scripts/check/host_access/check-host-access-sosix-hal.shs", "--analytic"]
+        var out = ""
+        var err = ""
+        var rc: i64 = 0
+        (out, err, rc) = process_run("sh", run_args)
+        if out.len() > 0:
+            print(out)
+        if err.len() > 0:
+            print(err)
+        return rc
+
+    # Named-target explain requests are read-only. Build requests execute only
+    # the resolved target closure and never fall through to the broad pipeline.
+    val tname = _build_named_target_arg(args)
+    if tname.len() > 0 or _build_explain_requested(args):
+        return _build_dispatch_subcommand_entry("src/app/build/subcommands_main.spl", args, "build-tools")
+
+    # Auto temp/cache cleanup only for an actual broad build. Planning and
+    # explain commands above remain read-only.
+    auto_clean_on_build_start()
+
+    # Ordinary build invokes the native-build pipeline. Bootstrap is handled by
+    # the receipt-only planner above and never falls through to native-build.
+    # Prepend "native-build" so cli_native_build can identify and skip it.
+    var native_args: [text] = ["native-build"]
+    val pass_args = args
+    var k = 0
+    while k < pass_args.len():
+        native_args.push(pass_args[k])
+        k = k + 1
+    # Propagate the pipeline's exit code explicitly. `bin/simple build bootstrap`
+    # must fail (nonzero) when a stage fails; relying on implicit last-expression
+    # return here previously let a failed native-build stage surface as exit 0.
+    val (metrics_run_id, spans_path, previous_metrics, previous_run_id, metrics_started) = _build_metrics_begin(native_args)
+    val build_scope = execution_resource_scope(ExecutionResourceClass.Bootstrap, 0, 1_048_576)
+    val scope_lease = begin_current_execution_resource_scope(build_scope)
+    val result = cli_native_build(native_args)
+    val usage = end_current_execution_resource_scope(scope_lease, result)
+    val budget = evaluate_resource_budget(usage, build_scope.budget)
+    val budget_status = if usage.evidence_quality == ResourceEvidenceQuality.Unavailable: "incomplete" else: decision_status_name(budget.status)
+    val budget_reason = if usage.evidence_quality == ResourceEvidenceQuality.Unavailable: "whole-build cgroup scope unavailable" else: budget.reason
+    _build_metrics_finish(native_args, metrics_run_id, spans_path, previous_metrics, previous_run_id, metrics_started, result, usage, budget_status, budget_reason)
+    result

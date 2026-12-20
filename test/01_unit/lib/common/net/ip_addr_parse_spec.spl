@@ -1,0 +1,107 @@
+# @req: REQ-CTL-005
+# @tag: unit, lib, common, net
+
+use std.spec
+use std.common.net.addr.{Ipv4Addr, Ipv6Addr, IpAddr, IpParseErr, ipv4_addr_parse, ipv6_addr_parse, ip_addr_parse, ip_addr_to_bytes}
+
+describe "IpAddr pure parsing core":
+    it "parses valid IPv4 addresses into 4 network-order octets":
+        match Ipv4Addr.parse("127.0.0.1"):
+            case Ok(v4):
+                expect(v4.octets.len()).to_equal(4)
+                expect(v4.octets[0]).to_equal(127u8)
+                expect(v4.octets[1]).to_equal(0u8)
+                expect(v4.octets[2]).to_equal(0u8)
+                expect(v4.octets[3]).to_equal(1u8)
+            case Err(e):
+                fail("unexpected parse error: {e.fmt()}")
+
+        match IpAddr.parse("0.0.0.0"):
+            case Ok(addr):
+                val bytes = ip_addr_to_bytes(addr)
+                expect(bytes.len()).to_equal(4)
+                expect(bytes[0]).to_equal(0u8)
+            case Err(e):
+                fail("unexpected parse error: {e.fmt()}")
+
+    it "rejects malformed IPv4 addresses with exact component and byte span":
+        match IpAddr.parse("999.0.0.1"):
+            case Ok(_):
+                fail("expected 999.0.0.1 to fail")
+            case Err(e):
+                expect(e.code).to_equal("E_INVALID_LITERAL_FORMAT")
+                expect(e.component).to_equal(1)
+                expect(e.byte_start).to_equal(0)
+                expect(e.byte_end).to_equal(3)
+                expect(e.expected).to_contain("0..255")
+
+        match Ipv4Addr.parse("10.01.0.1"):
+            case Ok(_):
+                fail("expected leading zero to fail")
+            case Err(e):
+                expect(e.component).to_equal(2)
+                expect(e.byte_start).to_equal(3)
+                expect(e.byte_end).to_equal(5)
+
+        match Ipv4Addr.parse("127.0.0.1:80"):
+            case Ok(_):
+                fail("expected port suffix to fail")
+            case Err(e):
+                expect(e.code).to_equal("E_INVALID_LITERAL_FORMAT")
+
+        match Ipv4Addr.parse(" 127.0.0.1"):
+            case Ok(_):
+                fail("expected leading whitespace to fail")
+            case Err(e):
+                expect(e.code).to_equal("E_INVALID_LITERAL_FORMAT")
+
+    it "parses valid IPv6 addresses including compression and embedded IPv4":
+        match IpAddr.parse("::1"):
+            case Ok(addr):
+                val bytes = ip_addr_to_bytes(addr)
+                expect(bytes.len()).to_equal(16)
+                expect(bytes[0]).to_equal(0u8)
+                expect(bytes[14]).to_equal(0u8)
+                expect(bytes[15]).to_equal(1u8)
+            case Err(e):
+                fail("unexpected IPv6 parse error: {e.fmt()}")
+
+        match Ipv6Addr.parse("2001:db8::ff00:42:8329"):
+            case Ok(v6):
+                expect(v6.octets[0]).to_equal(0x20u8)
+                expect(v6.octets[1]).to_equal(0x01u8)
+                expect(v6.octets[2]).to_equal(0x0du8)
+                expect(v6.octets[3]).to_equal(0xb8u8)
+                expect(v6.octets[10]).to_equal(0xffu8)
+                expect(v6.octets[15]).to_equal(0x29u8)
+            case Err(e):
+                fail("unexpected compressed IPv6 parse error: {e.fmt()}")
+
+        match Ipv6Addr.parse("::ffff:192.0.2.1"):
+            case Ok(v6):
+                expect(v6.octets[10]).to_equal(0xffu8)
+                expect(v6.octets[11]).to_equal(0xffu8)
+                expect(v6.octets[12]).to_equal(192u8)
+                expect(v6.octets[15]).to_equal(1u8)
+            case Err(e):
+                fail("unexpected v4-mapped IPv6 error: {e.fmt()}")
+
+    it "rejects malformed IPv6 addresses":
+        match Ipv6Addr.parse("2001:::1"):
+            case Ok(_): fail("expected ::: to fail")
+            case Err(e): expect(e.code).to_equal("E_INVALID_LITERAL_FORMAT")
+
+        match Ipv6Addr.parse("2001::1::2"):
+            case Ok(_): fail("expected double :: to fail")
+            case Err(e): expect(e.code).to_equal("E_INVALID_LITERAL_FORMAT")
+
+        match Ipv6Addr.parse("2001:12345::1"):
+            case Ok(_): fail("expected >4 hex digits to fail")
+            case Err(e):
+                expect(e.component).to_equal(2)
+                expect(e.byte_start).to_equal(5)
+                expect(e.byte_end).to_equal(10)
+
+        match IpAddr.parse("localhost"):
+            case Ok(_): fail("expected hostname to fail")
+            case Err(e): expect(e.code).to_equal("E_INVALID_LITERAL_FORMAT")

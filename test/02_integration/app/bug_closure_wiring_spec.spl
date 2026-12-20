@@ -1,0 +1,334 @@
+"""
+## Purpose and audience
+Purpose: pin the wiring of the pure closure gate (`bug_closure_evaluate_v1`) into
+the real `bug-resolve` and `bug-closure-check` CLIs as observed through spawned
+processes against a fixture bug database. A blocked close must leave the
+database byte-identical; an allowed close with full evidence resolves the bug; a
+live workaround blocks with E-BUG-WR-004; a non-fix disposition closes without
+fix evidence and is not recorded as a verified fix; closure-check never writes.
+Audience: engineers who maintain bug-tracking CLIs and the closure gate.
+## Operator workflow
+Run `simple test test/02_integration/app/bug_closure_wiring_spec.spl`; a failing
+scenario names the exact exit code or diagnostic that regressed.
+## Compatibility and limitations
+Run evidence (pre-fix RED / post-fix GREEN) is reported as not_observed because
+the CLI has no TestDB run source yet; see
+doc/08_tracking/bug/bug_closure_gate_wiring_remaining_2026-11-14.md.
+## Verification guidance and troubleshooting
+Each scenario spawns real `bin/simple` processes under temp-dir fixtures; compare
+the printed receipt lines with the plan section 4.4 diagnostic table.
+"""
+# @manual_section: bug-closure-wiring
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_text}
+use std.env.variables.{env_get}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.database.test_extended.database.{TestDatabaseExtended}
+use std.database.test_extended.source_revision.{TestSourceRevision}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use test.helpers.closure_worker_fixture.{record_closure_worker_fixture}
+use app.bug.workaround_index.{WorkaroundIndex, WorkaroundLink, WorkaroundLineNumber, WorkaroundCompleteness, encode_workaround_index}
+
+val CLI_RUN_TIMEOUT_MS: i64 = 120000
+val CLI_RUN_MAX_OUT: i64 = 16777216
+val GIT_REDIRECTS = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM", "GIT_DIR", "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_TEMPLATE_DIR", "GIT_WORK_TREE"
+]
+
+fn _repo_root() -> text:
+    cwd().replace("\\", "/")
+
+fn _fixture_exec(command: text, args: [text], work_dir: text) -> (text, text, i64):
+    val lib = _repo_root() + "/src"
+    val (shell, shell_args) = if is_windows():
+        val sh = env_get("ComSpec") ?? "cmd.exe"
+        var invocation = "cd /d \"" + work_dir + "\" && "
+        for key in GIT_REDIRECTS:
+            invocation = invocation + "set \"" + key + "=\" && "
+        invocation = invocation + "set \"SIMPLE_LIB=" + lib + "\" && \"" + command + "\""
+        for arg in args:
+            invocation = invocation + " \"" + arg + "\""
+        (sh, ["/d", "/v:off", "/c", invocation])
+    else:
+        val body = "unset " + GIT_REDIRECTS.join(" ") + "; cd \"$1\" || exit 2; export SIMPLE_LIB=\"$2\"; shift 2; exec \"$@\""
+        ("/bin/sh", ["-c", body, "bug-closure-fixture", work_dir, lib, command] + args)
+    process_run_bounded(shell, shell_args, CLI_RUN_TIMEOUT_MS, CLI_RUN_MAX_OUT)
+
+fn _spawn_cli(run_args: [text], work_dir: text) -> (text, text, i64):
+    val repo = _repo_root()
+    val program = if is_windows(): repo + "/bin/simple.exe" else: repo + "/bin/simple"
+    _fixture_exec(program, ["run", repo + "/" + run_args[0]] + run_args[1:], work_dir)
+
+val FIXTURE_DIR = get_temp_dir().replace("\\", "/") + "/simple_bug_closure_wiring_fixture"
+val DB_PATH = FIXTURE_DIR + "/doc/08_tracking/bug/bug_db.sdn"
+
+fn _fixture_git(args: [text]) -> text:
+    val (out, err, code) = _fixture_exec("git", ["--no-replace-objects", "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+        "-c", "core.hooksPath=.simple/no-hooks"] + args, FIXTURE_DIR)
+    if code != 0:
+        fail("fixture git " + args.join(" ") + " failed: " + err)
+    out.trim()
+
+fn _fixture_head() -> text:
+    _fixture_git(["rev-parse", "--verify", "HEAD"])
+
+fn _fixture_pre_head() -> text:
+    _fixture_git(["rev-parse", "--verify", "HEAD^"])
+
+fn _setup_fixture(links: [WorkaroundLink]):
+    val _removed = dir_remove_all(FIXTURE_DIR)
+    if not dir_create_all(FIXTURE_DIR + "/doc/08_tracking/bug") or not dir_create_all(FIXTURE_DIR + "/test") or not dir_create_all(FIXTURE_DIR + "/.simple"):
+        fail("could not create fixture dirs under " + FIXTURE_DIR)
+    val db = "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n\nbugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n    baseline_bug, P2, closed, baseline, src/app/baseline.spl, 0, fixture, 2026-05-01, 2026-05-01, true\n\nbug_descriptions |bug_id, line_num, content|\n\nbug_fix_strategies |bug_id, line_num, content|\n\nbug_investigation_logs |bug_id, line_num, content|\n\nbug_token_usage |bug_id, category, provider, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, total_tokens, source, knowledge, recorded_at|\n    baseline_bug, application, test-provider, 100, 0, 0, 0, 100, fixture, none, 2026-05-01\n"
+    if not file_create_exclusive(DB_PATH, db):
+        fail("could not write fixture bug database")
+    if not file_create_exclusive(FIXTURE_DIR + "/test/repro_spec.spl", "# reproducer fixture\n"):
+        fail("could not write reproducer fixture")
+    if not file_create_exclusive(FIXTURE_DIR + "/test/prevent_spec.spl", "# prevention fixture\n"):
+        fail("could not write prevention fixture")
+    _fixture_git(["init", "--quiet", "--template="])
+    _fixture_git(["add", "--", "test/repro_spec.spl", "test/prevent_spec.spl"])
+    _fixture_git(["commit", "--quiet", "-m", "Pre-fix fixture"])
+    if not file_create_exclusive(FIXTURE_DIR + "/test/fix_marker", "fixed\n"):
+        fail("could not write fixture fix marker")
+    _fixture_git(["add", "--", "test/fix_marker"])
+    _fixture_git(["commit", "--quiet", "-m", "Post-fix fixture"])
+    val index = WorkaroundIndex(revision: _fixture_head(), complete: WorkaroundCompleteness.Complete, links: links)
+    if not file_create_exclusive(FIXTURE_DIR + "/.simple/workarounds.sdn", encode_workaround_index(index)):
+        fail("could not write workaround index fixture")
+
+fn _add_bug(id: text):
+    val (_out, _err, code) = _spawn_cli(["src/app/bug_add/main.spl", "--id=" + id, "--severity=p2", "--title=fixture", "--file=src/app/main.spl"], FIXTURE_DIR)
+    expect(code).to_equal(0)  # oracle: bug-add exits 0 when the fixture bug is recorded
+
+fn _evidence() -> [text]:
+    ["--reproducer=test/repro_spec.spl", "--prevention=test/prevent_spec.spl", "--source-head=" + _fixture_head()]
+
+fn _resolve(id: text, extra: [text]) -> (text, text, i64):
+    val base = ["src/app/bug_resolve/main.spl", "--id=" + id, "--date=2026-11-15", "--input-tokens=-1", "--output-tokens=-1", "--cache-read-tokens=-1", "--cache-create-tokens=-1", "--token-provider=test-provider", "--token-source=test-session", "--knowledge=none"]
+    _spawn_cli(base + extra, FIXTURE_DIR)
+
+fn _check(extra: [text]) -> (text, text, i64):
+    _spawn_cli(["src/app/bug_closure_check/main.spl"] + extra, FIXTURE_DIR)
+
+fn _live_workaround(id: text) -> WorkaroundLink:
+    WorkaroundLink(bug_id: id, path: "src/app/main.spl", line: WorkaroundLineNumber(value: 7), recover: "", reason: "fixture workaround")
+
+describe "bug closure gate wiring in the CLI":
+    it "a blocked close writes nothing to the bug database":
+        # @req BUG-001
+        # @req BUG-002
+        # @req BUG-004
+        step("Fixture bug with a live workaround and full spec evidence")
+        _setup_fixture([_live_workaround("wired_blocked_001")])
+        _add_bug("wired_blocked_001")
+        val before = file_read_text(DB_PATH)
+        step("Blocked by the evaluator: live workaround")
+        val (out, _err, code) = _resolve("wired_blocked_001", _evidence())
+        expect(code).to_equal(1)  # oracle: 1 is the CLI rejection exit code
+        expect(out).to_contain("E-BUG-WR-004")
+        expect(file_read_text(DB_PATH)).to_equal(before)
+        step("Adverse: missing reproducer is rejected with the CU-015 message and still writes nothing")
+        val (out2, _err2, code2) = _resolve("wired_blocked_001", ["--source-head=" + _fixture_head()])
+        expect(code2).to_equal(1)  # oracle: 1 is the CLI rejection exit code
+        expect(out2).to_contain("--reproducer=")
+        expect(file_read_text(DB_PATH)).to_equal(before)
+
+    it "a blocked close with --auto-retire prints no retirement list and writes nothing":
+        # @req BUG-004
+        step("Fixture bug with a live workaround")
+        _setup_fixture([_live_workaround("wired_retire_001")])
+        _add_bug("wired_retire_001")
+        val before = file_read_text(DB_PATH)
+        val (out, _err, code) = _resolve("wired_retire_001", _evidence() + ["--auto-retire"])
+        expect(code).to_equal(1)  # oracle: 1 is the CLI rejection exit code
+        expect(out).to_contain("E-BUG-WR-004")
+        expect(out.contains("retirement candidate")).to_equal(false)
+        expect(file_read_text(DB_PATH)).to_equal(before)
+        step("Adverse: an allowed close with --auto-retire and observed TestDB runs does list retirement state")
+        _setup_fixture([])
+        _add_bug("wired_retire_001")
+        val (ret_pre, ret_post, ret_db, _) = _setup_observed_testdb("failed", _fixture_head())
+        val ret_obs = _evidence() + ["--pre-fix-run=" + ret_pre, "--post-fix-run=" + ret_post, "--required-backend=interpreter", "--test-db=" + ret_db, "--auto-retire"]
+        val (ok_out, _e2, _c2) = _resolve("wired_retire_001", ret_obs)
+        expect(ok_out).to_contain("auto-retire: wired_retire_001")
+
+    it "a live workaround blocks the close with E-BUG-WR-004 naming its location":
+        # @req BUG-004
+        step("Fixture bug linked from a workaround annotation")
+        _setup_fixture([_live_workaround("wired_wr_001")])
+        _add_bug("wired_wr_001")
+        val (out, _err, code) = _resolve("wired_wr_001", _evidence())
+        expect(code).to_equal(1)  # oracle: 1 is the CLI rejection exit code
+        expect(out).to_contain("E-BUG-WR-004 proof=src/app/main.spl:7")
+        step("Adverse: a workaround linked to a different bug does not block this one when TestDB runs are observed")
+        _setup_fixture([_live_workaround("someone_else")])
+        _add_bug("wired_wr_001")
+        val (wr_pre, wr_post, wr_db, _) = _setup_observed_testdb("failed", _fixture_head())
+        val wr_obs = _evidence() + ["--pre-fix-run=" + wr_pre, "--post-fix-run=" + wr_post, "--required-backend=interpreter", "--test-db=" + wr_db]
+        val (_ok_out, _ok_err, ok_code) = _resolve("wired_wr_001", wr_obs)
+        expect(ok_code).to_equal(0)  # oracle: 0 is the CLI success exit code for a resolved bug
+
+    it "blocks fix close without observed TestDB runs (NotObserved guard)":
+        # @req BUG-001
+        # @req BUG-002
+        # @req BUG-003
+        step("Evidence, clean workaround index, pinned head, but no TestDB runs")
+        _setup_fixture([])
+        _add_bug("wired_not_obs_001")
+        val before = file_read_text(DB_PATH)
+        val (out, _err, code) = _resolve("wired_not_obs_001", _evidence())
+        expect(code).to_equal(1)  # oracle: 1 is the CLI rejection exit code for unobserved fix closure
+        expect(out).to_contain("E-BUG-EVIDENCE-003")
+        expect(out).to_contain("run_evidence=not_observed")
+        expect(file_read_text(DB_PATH)).to_equal(before)
+
+    it "a non-fix disposition closes without fix evidence and is not recorded as a verified fix":
+        # @req BUG-001
+        # @req BUG-002
+        step("Duplicate with a rationale and no reproducer or prevention")
+        _setup_fixture([])
+        _add_bug("wired_dup_001")
+        val (out, _err, code) = _resolve("wired_dup_001", ["--disposition=duplicate", "--rationale=duplicate-of-wired_allowed_001", "--source-head=" + _fixture_head()])
+        expect(code).to_equal(0)  # oracle: 0 is the CLI success exit code
+        expect(out).to_contain("Resolved bug wired_dup_001")
+        val db = file_read_text(DB_PATH)
+        expect(db).to_contain("not_a_verified_fix")
+        expect(db.contains("close_evidence")).to_equal(false)
+        step("Adverse: a non-fix disposition without a rationale is rejected and writes nothing")
+        _setup_fixture([])
+        _add_bug("wired_dup_002")
+        val before = file_read_text(DB_PATH)
+        val (_out2, _err2, code2) = _resolve("wired_dup_002", ["--disposition=duplicate", "--source-head=" + _fixture_head()])
+        expect(code2).to_equal(1)  # oracle: 1 is the CLI rejection exit code
+        expect(file_read_text(DB_PATH)).to_equal(before)
+
+describe "bug-closure-check":
+    it "is read-only and reports allowed, blocked and usage errors with exit 0, 1 and 2":
+        # @req BUG-004
+        # @req BUG-005
+        step("Fixture bug with a live workaround")
+        _setup_fixture([_live_workaround("wired_check_001")])
+        _add_bug("wired_check_001")
+        val blocked_before = file_read_text(DB_PATH)
+        step("Blocked: prints the E-BUG code and exits 1")
+        val (blocked_out, _e1, blocked_code) = _check(["--id=wired_check_001"] + _evidence())
+        expect(blocked_code).to_equal(1)  # oracle: 1 means the closure is blocked
+        expect(blocked_out).to_contain("E-BUG-WR-004")
+        expect(file_read_text(DB_PATH)).to_equal(blocked_before)
+        step("Usage error: exits 2")
+        val (_o2, _e2, usage_code) = _check([])
+        expect(usage_code).to_equal(2)  # oracle: 2 is the usage-error exit code
+        step("Blocked without observed TestDB runs when workaround index is clean: exits 1")
+        _setup_fixture([])
+        _add_bug("wired_check_001")
+        val clean_before = file_read_text(DB_PATH)
+        val (unobs_out, _e3, unobs_code) = _check(["--id=wired_check_001"] + _evidence())
+        expect(unobs_code).to_equal(1)  # oracle: 1 means unobserved fix closure is blocked
+        expect(unobs_out).to_contain("verdict=blocked")
+        expect(unobs_out).to_contain("E-BUG-EVIDENCE-003")
+        expect(unobs_out).to_contain("run_evidence=not_observed")
+        step("Allowed with observed TestDB runs and clean workaround index: exits 0")
+        val (chk_pre, chk_post, chk_db, _) = _setup_observed_testdb("failed", _fixture_head())
+        val (ok_out, _e4, ok_code) = _check(["--id=wired_check_001"] + _evidence() + ["--pre-fix-run=" + chk_pre, "--post-fix-run=" + chk_post, "--required-backend=interpreter", "--test-db=" + chk_db])
+        expect(ok_code).to_equal(0)  # oracle: 0 means the closure would be allowed
+        expect(ok_out).to_contain("verdict=allowed")
+        expect(ok_out).to_contain("run_evidence=observed")
+        step("No invocation changed the bug database")
+        expect(file_read_text(DB_PATH)).to_equal(clean_before)
+
+fn _setup_observed_testdb(pre_repro_outcome: text, post_head: text, split: bool = false, db_name: text = "test_db.sdn") -> (text, text, text, text):
+    val test_db_path = FIXTURE_DIR + "/" + db_name
+    var owner = RunnerTestDb(db: TestDatabaseExtended.create(test_db_path), current_run_id: "")
+    val pre_run = owner.start_run(Some(TestSourceRevision(value: _fixture_pre_head())))
+    val post_run = owner.start_run(Some(TestSourceRevision(value: post_head)))
+    val prevention_run = if split: owner.start_run(Some(TestSourceRevision(value: post_head))) else: post_run
+    if pre_run == "" or post_run == "" or prevention_run == "" or pre_run == post_run or (split and (prevention_run == pre_run or prevention_run == post_run)):
+        fail("fixture did not allocate distinct run IDs")
+    record_closure_worker_fixture(owner, pre_run, [("test/repro_spec.spl", "reproduces", pre_repro_outcome, "interpreter")])
+    val repro_row = ("test/repro_spec.spl", "reproduces", "passed", "interpreter")
+    val prevention_row = ("test/prevent_spec.spl", "prevents", "passed", "interpreter")
+    if split:
+        record_closure_worker_fixture(owner, post_run, [repro_row])
+        record_closure_worker_fixture(owner, prevention_run, [prevention_row])
+    else:
+        record_closure_worker_fixture(owner, post_run, [repro_row, prevention_row])
+    match owner.save():
+        case Ok(_): pass
+        case Err(reason): fail("fixture TestDB save failed: {reason}")
+    (pre_run, post_run, db_name, prevention_run)
+
+describe "bug closure gate wiring with TestDB run evidence":
+    it "allows check and resolve with pre-fix RED and separate post-fix GREEN runs":
+        # @req BUG-001
+        # @req BUG-002
+        # @req BUG-003
+        _setup_fixture([])
+        _add_bug("wired_obs_001")
+        val (pre_run, post_run, test_db_rel, prevention_run) = _setup_observed_testdb("failed", _fixture_head(), split: true)
+        val obs_flags = _evidence() + [
+            "--pre-fix-run=" + pre_run,
+            "--post-fix-run=" + post_run,
+            "--post-fix-run=" + prevention_run,
+            "--required-backend=interpreter",
+            "--test-db=" + test_db_rel
+        ]
+        val (check_out, _ce, check_code) = _check(["--id=wired_obs_001"] + obs_flags)
+        expect(check_code).to_equal(0)
+        expect(check_out).to_contain("verdict=allowed")
+        expect(check_out).to_contain("run_evidence=observed")
+        val (res_out, _re, res_code) = _resolve("wired_obs_001", obs_flags)
+        expect(res_code).to_equal(0)
+        expect(res_out).to_contain("Resolved bug wired_obs_001")
+        val db = file_read_text(DB_PATH)
+        expect(db).to_contain("run_evidence=observed head=" + _fixture_head())
+        expect(db).to_contain("pre_fix_run=" + pre_run)
+        expect(db).to_contain("post_fix_run=" + post_run)
+        expect(db).to_contain("post_fix_run=" + prevention_run)
+
+    it "blocks stale post-fix head, missing pre-fix RED, and unknown runs without modifying bug DB":
+        # @req BUG-001
+        # @req BUG-003
+        _setup_fixture([])
+        _add_bug("wired_obs_block_001")
+        val (pre_run, stale_post, test_db_rel, _) = _setup_observed_testdb("failed", _fixture_pre_head())
+        val before = file_read_text(DB_PATH)
+        val (stale_out, _se, stale_code) = _resolve("wired_obs_block_001", _evidence() + [
+            "--pre-fix-run=" + pre_run,
+            "--post-fix-run=" + stale_post,
+            "--required-backend=interpreter",
+            "--test-db=" + test_db_rel
+        ])
+        expect(stale_code).to_equal(1)
+        expect(stale_out).to_contain("E-BUG-EVIDENCE-003")
+        expect(file_read_text(DB_PATH)).to_equal(before)
+
+        val (bad_pre, ok_post, test_db_rel2, _) = _setup_observed_testdb("passed", _fixture_head(), db_name: "passing_pre_test_db.sdn")
+        val (repro_out, _re2, repro_code) = _resolve("wired_obs_block_001", _evidence() + [
+            "--pre-fix-run=" + bad_pre,
+            "--post-fix-run=" + ok_post,
+            "--required-backend=interpreter",
+            "--test-db=" + test_db_rel2
+        ])
+        expect(repro_code).to_equal(1)
+        expect(repro_out).to_contain("E-BUG-REPRO-001")
+        expect(file_read_text(DB_PATH)).to_equal(before)
+
+        val (unk_out, _ue, unk_code) = _check(["--id=wired_obs_block_001"] + _evidence() + [
+            "--post-fix-run=run_missing",
+            "--required-backend=interpreter",
+            "--test-db=" + test_db_rel2
+        ])
+        expect(unk_code).to_equal(2)
+        expect(unk_out).to_contain("test database error")
+        expect(file_read_text(DB_PATH)).to_equal(before)

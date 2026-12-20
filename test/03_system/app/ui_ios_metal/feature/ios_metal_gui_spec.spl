@@ -1,0 +1,233 @@
+# @cover src/app/ui.ios_metal/app.spl 80%
+# @cover src/app/ui.ios_metal/backend.spl 80%
+# @cover src/app/ui.ios_metal/main.spl 80%
+# @cover src/app/ui/backend_factory.spl 80%
+# @tag: system, ui, ios, metal, spipe
+
+"""
+# iOS Pure-Simple Metal GUI System Specification
+
+End-to-end SPipe BDD verification for the iOS Pure-Simple Metal GUI stack:
+- Layer 1: Pure `common.ui.ios` contracts & layering (`types`, `lifecycle`, `insets`, `input`, `theme`, `builder`)
+- Layer 2: Pure-Simple Metal `CAMetalLayer` LP64 C-ABI descriptor & `CADisplayLink` pacing
+- Layer 3: Engine2D / DrawIR surface host, UIKit safe-area + keyboard avoidance, @1x/@2x/@3x scaling, touch/IME
+- Layer 4: `IosMetalApp` + `IosMetalBackend` + `backend_factory` + `adaptive_nav_scaffold`
+           responsiveness across iPhone/iPad/desktop + honest `IosSurfaceProvenance`
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use common.ui.ios.{
+    IOS_DYNAMIC_ISLAND_TOP_PT,
+    IOS_EXTERNAL_SURFACE_KIND,
+    IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT,
+    IosDeviceCutoutKind,
+    IosDisplayMetrics,
+    IosGestureKind,
+    IosImeEvent,
+    IosLifecycleEvent,
+    IosLifecycleState,
+    IosMetalPresentationMode,
+    IosSafeAreaInsets,
+    IosScenePhase,
+    IosSurfaceProvenance,
+    IosTouchPhase,
+    compute_safe_viewport,
+    ios_display_metrics_default,
+    ios_form_factor,
+    ios_insets_with_keyboard,
+    ios_provenance_label,
+    ios_safe_area_insets_for_device,
+    ios_safe_area_insets_zero,
+    ios_surface_descriptor_new,
+    ios_surface_is_native,
+    ios_touch_point_new,
+    ios_uikey_to_canon
+}
+use common.ui.form_factor.{DeviceClass}
+use common.ui.key_code.{CANON_ENTER, CANON_ESCAPE}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
+use std.nogc_sync_mut.gpu.metal_ios.{
+    CA_LAYER_FLAG_DISPLAY_SYNC_VSYNC,
+    CA_LAYER_FLAG_FRAMEBUFFER_ONLY,
+    CA_LAYER_FLAG_GPU_ONLY_NO_READBACK,
+    CA_METAL_LAYER_ABI_SIZE,
+    MTL_PIXEL_FORMAT_BGRA8_UNORM,
+    ca_metal_layer_config_to_bytes,
+    ca_metal_layer_flags,
+    ca_metal_layer_verify_descriptor_bytes,
+    select_ca_metal_layer_config
+}
+use app.ui.backend_factory.{create_backend}
+use app.ui.ios_metal.{
+    IosMetalApp,
+    IosNativeEvent,
+    build_ios_desktop_responsive_tree,
+    build_ios_responsive_tree,
+    run_ios_metal_with_args
+}
+
+fn check_ios_contracts_pure() -> bool:
+    val desc = ios_surface_descriptor_new(4096, 1170, 2532, 3, IosMetalPresentationMode.MtkView)
+    val zero_insets = ios_safe_area_insets_zero()
+    val metrics = ios_display_metrics_default()
+    val enter_canon = ios_uikey_to_canon(40)
+    val esc_canon = ios_uikey_to_canon(41)
+    (IOS_EXTERNAL_SURFACE_KIND == 3 and
+     desc.valid and
+     zero_insets.keyboard_bottom == 0 and
+     metrics.width_pt == 390 and
+     metrics.height_pt == 844 and
+     metrics.scale_factor == 3 and
+     enter_canon == CANON_ENTER and
+     esc_canon == CANON_ESCAPE)
+
+fn check_ios_metal_layer_abi() -> bool:
+    val desc = ios_surface_descriptor_new(0x12345678, 1170, 2532, 3, IosMetalPresentationMode.CaMetalLayer)
+    val metrics = IosDisplayMetrics(width_pt: 390, height_pt: 844, scale_factor: 3, refresh_hz: 120)
+    val cfg = select_ca_metal_layer_config(desc, metrics, false, true, true)
+    val bytes = ca_metal_layer_config_to_bytes(desc, cfg)
+    val expected_flags = ca_metal_layer_flags(cfg)
+    val layout_ok = ca_metal_layer_verify_descriptor_bytes(
+        bytes,
+        0x12345678,
+        1170,
+        2532,
+        MTL_PIXEL_FORMAT_BGRA8_UNORM,
+        3,
+        expected_flags
+    )
+    (bytes.len() == CA_METAL_LAYER_ABI_SIZE and
+     layout_ok and
+     (expected_flags & CA_LAYER_FLAG_FRAMEBUFFER_ONLY) != 0 and
+     (expected_flags & CA_LAYER_FLAG_GPU_ONLY_NO_READBACK) != 0 and
+     (expected_flags & CA_LAYER_FLAG_DISPLAY_SYNC_VSYNC) != 0)
+
+fn check_ios_host_insets_and_keyboard_avoidance() -> bool:
+    val metrics = IosDisplayMetrics(width_pt: 390, height_pt: 844, scale_factor: 3, refresh_hz: 60)
+    val base_insets = ios_safe_area_insets_for_device(IosDeviceCutoutKind.DynamicIsland, false, 0)
+    val kb_insets = ios_insets_with_keyboard(base_insets, 320)
+    val vp_base = compute_safe_viewport(metrics, base_insets)
+    val vp_kb = compute_safe_viewport(metrics, kb_insets)
+    (base_insets.top == IOS_DYNAMIC_ISLAND_TOP_PT and
+     base_insets.bottom == IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT and
+     vp_base.height_pt == 844 - 59 - 34 and
+     not vp_base.keyboard_active and
+     vp_kb.keyboard_active and
+     vp_kb.keyboard_avoidance_pt == 320 - 34 and
+     vp_kb.height_pt == 844 - 59 - 320 and
+     vp_kb.min_touch_pt == 44)
+
+fn check_ios_shell_headless_present(prov: IosSurfaceProvenance, rendered: i64, checksum: u64) -> bool:
+    if is_apple_metal_platform():
+        return rendered > 0 and checksum > 0u64
+    (prov == IosSurfaceProvenance.HostSimulatedNoMetal and
+     not ios_surface_is_native(prov) and
+     ios_provenance_label(prov) == "host-simulated-no-metal" and
+     rendered > 0 and
+     checksum > 0u64)
+
+describe "iOS Pure-Simple Metal GUI System E2E":
+
+    context "layer 1 contracts and layer 2 CAMetalLayer ABI":
+        it "passes pure iOS contracts and LP64 CAMetalLayer descriptor packing":
+            step("verify ios pure contracts and layering")
+            expect(check_ios_contracts_pure()).to_equal(true)
+
+            step("verify pure-simple CAMetalLayer 48-byte LP64 ABI and policy flags")
+            expect(check_ios_metal_layer_abi()).to_equal(true)
+
+    context "responsive adaptive_nav_scaffold across iPhone, iPad, and desktop":
+        it "switches navigation patterns and touch target sizes and applies keyboard avoidance":
+            step("verify Dynamic Island safe-area + keyboard avoidance calculation")
+            expect(check_ios_host_insets_and_keyboard_avoidance()).to_equal(true)
+
+            val iphone_portrait = IosDisplayMetrics(width_pt: 390, height_pt: 844, scale_factor: 3, refresh_hz: 60)
+            val t_iphone_p = build_ios_responsive_tree("App", "ok", iphone_portrait, ios_safe_area_insets_zero(), "home", "", "")
+            expect(t_iphone_p.root_node().get_prop("nav_pattern")).to_equal("bottom")
+            expect(ios_form_factor(iphone_portrait).device).to_equal(DeviceClass.Phone)
+            val iphone_nav_btn = t_iphone_p.find_widget("nav-home")
+            expect(iphone_nav_btn != nil).to_equal(true)
+            expect(iphone_nav_btn.get_prop("min_height")).to_equal("44")
+
+            val iphone_landscape = IosDisplayMetrics(width_pt: 844, height_pt: 390, scale_factor: 3, refresh_hz: 60)
+            val t_iphone_l = build_ios_responsive_tree("App", "ok", iphone_landscape, ios_safe_area_insets_zero(), "home", "", "")
+            expect(t_iphone_l.root_node().get_prop("nav_pattern")).to_equal("rail")
+
+            val ipad_portrait = IosDisplayMetrics(width_pt: 768, height_pt: 1024, scale_factor: 2, refresh_hz: 120)
+            val t_ipad_p = build_ios_responsive_tree("App", "ok", ipad_portrait, ios_safe_area_insets_zero(), "home", "", "")
+            expect(ios_form_factor(ipad_portrait).device).to_equal(DeviceClass.Tablet)
+            expect(t_ipad_p.root_node().get_prop("nav_pattern")).to_equal("rail")
+
+            val ipad_landscape = IosDisplayMetrics(width_pt: 1024, height_pt: 768, scale_factor: 2, refresh_hz: 120)
+            val t_ipad_l = build_ios_responsive_tree("App", "ok", ipad_landscape, ios_safe_area_insets_zero(), "home", "", "")
+            expect(t_ipad_l.root_node().get_prop("nav_pattern")).to_equal("sidebar")
+
+            val t_desktop = build_ios_desktop_responsive_tree(1280, 800, "App", "ok")
+            expect(t_desktop.root_node().get_prop("nav_pattern")).to_equal("sidebar")
+            val desk_nav_btn = t_desktop.find_widget("nav-home")
+            expect(desk_nav_btn != nil).to_equal(true)
+            expect(desk_nav_btn.get_prop("min_height")).to_equal("32")
+
+    context "end-to-end IosMetalApp UIKit/MTKView lifecycle, UITouch, UITextInput IME, and CLI entrypoint":
+        it "runs full lifecycle + keyboard avoidance + touch/swipe + IME + CADisplayLink + backend_factory with honest provenance":
+            step("verify backend_factory registration for ios_metal")
+            val bf_res = create_backend("ios_metal", 0)
+            expect(bf_res.is_ok()).to_equal(true)
+            val bf_backend = bf_res.unwrap()
+            expect(bf_backend.backend_name()).to_equal("ios_metal")
+            expect(bf_backend.supports_touch()).to_equal(true)
+            bf_backend.shutdown()
+
+            var app = IosMetalApp.create_headless_demo(160, 120).unwrap()
+            val script: [IosNativeEvent] = [
+                IosNativeEvent.Lifecycle(event: IosLifecycleEvent.WillFinishLaunching),
+                IosNativeEvent.DisplayLinkTick(frame_time_ns: 1000),
+                IosNativeEvent.Lifecycle(event: IosLifecycleEvent.DidFinishLaunching),
+                IosNativeEvent.Lifecycle(event: IosLifecycleEvent.DidBecomeActive),
+                IosNativeEvent.Lifecycle(
+                    event: IosLifecycleEvent.SurfaceAttached(
+                        native_layer_handle: 888,
+                        width_px: 160,
+                        height_px: 120,
+                        scale_factor: 1,
+                        presentation_mode: IosMetalPresentationMode.MtkView
+                    )
+                ),
+                IosNativeEvent.Insets(insets: IosSafeAreaInsets(top: 12, bottom: 8, left: 0, right: 0, keyboard_bottom: 24)),
+                IosNativeEvent.DisplayLinkTick(frame_time_ns: 16667666),
+                IosNativeEvent.Touch(points: [ios_touch_point_new(1, 80, 60, IosTouchPhase.Began, 500)], timestamp_ms: 100),
+                IosNativeEvent.Touch(points: [ios_touch_point_new(1, 80, 62, IosTouchPhase.Ended, 0)], timestamp_ms: 140),
+                IosNativeEvent.Touch(points: [ios_touch_point_new(2, 10, 60, IosTouchPhase.Began, 500)], timestamp_ms: 200),
+                IosNativeEvent.Touch(points: [ios_touch_point_new(2, 90, 60, IosTouchPhase.Ended, 0)], timestamp_ms: 260),
+                IosNativeEvent.Ime(event: IosImeEvent.Show),
+                IosNativeEvent.Ime(event: IosImeEvent.SetMarkedText(text_val: "io", selected_location: 0, selected_length: 2)),
+                IosNativeEvent.Ime(event: IosImeEvent.InsertText(text_val: "iosmetal")),
+                IosNativeEvent.Ime(event: IosImeEvent.DeleteBackward),
+                IosNativeEvent.Ime(event: IosImeEvent.Hide),
+                IosNativeEvent.DisplayLinkTick(frame_time_ns: 33334333),
+                IosNativeEvent.Lifecycle(event: IosLifecycleEvent.DidReceiveMemoryWarning(level: 1)),
+                IosNativeEvent.Lifecycle(event: IosLifecycleEvent.WillResignActive),
+                IosNativeEvent.DisplayLinkTick(frame_time_ns: 50001000),
+                IosNativeEvent.Lifecycle(event: IosLifecycleEvent.DidEnterBackground),
+                IosNativeEvent.Lifecycle(event: IosLifecycleEvent.DidSuspend),
+                IosNativeEvent.Lifecycle(event: IosLifecycleEvent.SurfaceDetached),
+                IosNativeEvent.Lifecycle(event: IosLifecycleEvent.WillTerminate)
+            ]
+            val rep_res = app.run_script(script)
+            expect(rep_res.is_ok()).to_equal(true)
+            val rep = rep_res.unwrap()
+
+            expect(rep.frames_rendered).to_equal(2)
+            expect(rep.frames_skipped).to_equal(2)
+            expect(rep.input_text).to_equal("iosmeta")
+            expect(rep.ime_marked_text).to_equal("")
+            expect(rep.edge_back_count).to_equal(1)
+            expect(rep.memory_warning_count).to_equal(1)
+            expect(rep.terminated).to_equal(true)
+            expect(app.bridge.lifecycle.state).to_equal(IosLifecycleState.Terminated)
+            expect(check_ios_shell_headless_present(rep.provenance, rep.frames_rendered, rep.checksum)).to_equal(true)
+            app.shutdown()
+
+            step("verify ios metal app shell CLI entrypoint on linux host")
+            val cli_rc = run_ios_metal_with_args(["--demo", "--width", "160", "--height", "120"])
+            expect(cli_rc).to_equal(0)

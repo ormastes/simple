@@ -1,0 +1,216 @@
+# @cover src/lib/nogc_sync_mut/gpu/metal_ios/drawable_policy.spl 90%
+# @cover src/lib/nogc_sync_mut/gpu/metal_ios/layer_abi.spl 85%
+# @tag: unit, gpu, metal, ios, drawable
+
+use std.spec.{describe, context, it, expect, step}
+use common.ui.ios.types.{
+    IOS_EXTERNAL_SURFACE_KIND,
+    IosDisplayMetrics,
+    IosMetalPresentationMode,
+    ios_display_metrics_default,
+    ios_surface_descriptor_new
+}
+use std.nogc_sync_mut.gpu.metal_ios.{
+    CA_DISPLAY_LINK_DEFAULT_HZ,
+    CA_DISPLAY_LINK_PROMOTION_HZ,
+    CA_LAYER_FLAG_ALLOWS_NEXT_DRAWABLE_TIMEOUT,
+    CA_LAYER_FLAG_DISPLAY_SYNC_VSYNC,
+    CA_LAYER_FLAG_FRAMEBUFFER_ONLY,
+    CA_LAYER_FLAG_GPU_ONLY_NO_READBACK,
+    CA_MAXIMUM_DRAWABLE_COUNT_MAX,
+    CA_MAXIMUM_DRAWABLE_COUNT_MIN,
+    CA_METAL_LAYER_ABI_SIZE,
+    MTL_PIXEL_FORMAT_BGRA8_UNORM,
+    MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB,
+    MTL_PIXEL_FORMAT_RGBA16_FLOAT,
+    CaMetalLayerConfig,
+    IosDrawableAcquireResult,
+    IosMetalDrawableSession,
+    IosMetalLayerOps,
+    MtkViewDrawableLifecycleState,
+    ca_display_link_pacing_new,
+    ca_display_link_step,
+    ca_metal_layer_config_to_bytes,
+    ca_metal_layer_flags,
+    ca_metal_layer_verify_descriptor_bytes,
+    compute_display_link_interval_ns,
+    ios_metal_pixel_format_bytes_per_pixel,
+    ios_metal_pixel_format_is_hdr,
+    ios_metal_pixel_format_name,
+    ios_metal_required_frameworks,
+    ios_metal_surface_kind,
+    metal_read_u32_le,
+    metal_read_u64_le,
+    select_ca_metal_layer_config,
+    select_display_link_hz,
+    select_ios_metal_pixel_format,
+    select_maximum_drawable_count,
+    simulated_ios_metal_layer_ops
+}
+
+fn _timeout_next_drawable(handle: i64, generation: i64) -> IosDrawableAcquireResult:
+    IosDrawableAcquireResult.Timeout
+
+describe "iOS Metal CAMetalLayer ABI & pixel format policy":
+    it "pins Apple MTLPixelFormat constants, surface kind=3, and LP64 ABI layout":
+        step("Verify MTLPixelFormat constants and required iOS Apple frameworks")
+        expect(ios_metal_surface_kind()).to_equal(IOS_EXTERNAL_SURFACE_KIND)
+        expect(ios_metal_surface_kind()).to_equal(3)
+        expect(MTL_PIXEL_FORMAT_BGRA8_UNORM).to_equal(80)
+        expect(MTL_PIXEL_FORMAT_RGBA16_FLOAT).to_equal(115)
+        expect(ios_metal_pixel_format_name(MTL_PIXEL_FORMAT_BGRA8_UNORM)).to_equal("BGRA8Unorm")
+        expect(ios_metal_pixel_format_name(MTL_PIXEL_FORMAT_RGBA16_FLOAT)).to_equal("RGBA16Float")
+        expect(ios_metal_pixel_format_is_hdr(MTL_PIXEL_FORMAT_BGRA8_UNORM)).to_equal(false)
+        expect(ios_metal_pixel_format_is_hdr(MTL_PIXEL_FORMAT_RGBA16_FLOAT)).to_equal(true)
+        expect(ios_metal_pixel_format_bytes_per_pixel(MTL_PIXEL_FORMAT_BGRA8_UNORM)).to_equal(4)
+        expect(ios_metal_pixel_format_bytes_per_pixel(MTL_PIXEL_FORMAT_RGBA16_FLOAT)).to_equal(8)
+        val frameworks = ios_metal_required_frameworks()
+        expect(frameworks.len()).to_equal(5)
+        expect(frameworks[0]).to_equal("Metal")
+        expect(frameworks[1]).to_equal("QuartzCore")
+        expect(frameworks[2]).to_equal("UIKit")
+        expect(frameworks[3]).to_equal("MetalKit")
+
+    it "selects BGRA8Unorm for SDR and RGBA16Float when HDR preferred & supported":
+        step("Verify pixel format selection order")
+        expect(select_ios_metal_pixel_format(false, [MTL_PIXEL_FORMAT_BGRA8_UNORM, MTL_PIXEL_FORMAT_RGBA16_FLOAT])).to_equal(MTL_PIXEL_FORMAT_BGRA8_UNORM)
+        expect(select_ios_metal_pixel_format(true, [MTL_PIXEL_FORMAT_BGRA8_UNORM, MTL_PIXEL_FORMAT_RGBA16_FLOAT])).to_equal(MTL_PIXEL_FORMAT_RGBA16_FLOAT)
+        expect(select_ios_metal_pixel_format(true, [MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB])).to_equal(MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB)
+
+    it "clamps maximumDrawableCount to [2, 3] and forces 2 under low-memory pressure":
+        step("Verify maximumDrawableCount bounds and low-memory override")
+        expect(select_maximum_drawable_count(1, false)).to_equal(CA_MAXIMUM_DRAWABLE_COUNT_MIN)
+        expect(select_maximum_drawable_count(2, false)).to_equal(2)
+        expect(select_maximum_drawable_count(3, false)).to_equal(3)
+        expect(select_maximum_drawable_count(5, false)).to_equal(CA_MAXIMUM_DRAWABLE_COUNT_MAX)
+        expect(select_maximum_drawable_count(3, true)).to_equal(2)
+
+    it "encodes 48-byte LP64 CaMetalLayerConfigAbi with GPU-only no-readback production flag":
+        step("Encode CaMetalLayerConfig into LP64 ABI buffer and verify offsets")
+        val handle: i64 = 1099511627776
+        val desc = ios_surface_descriptor_new(handle, 1170, 2532, 3, IosMetalPresentationMode.MtkView)
+        val metrics = IosDisplayMetrics(width_pt: 390, height_pt: 844, scale_factor: 3, refresh_hz: 120)
+        val cfg = select_ca_metal_layer_config(desc, metrics, false, true, true)
+        expect(cfg.pixel_format).to_equal(MTL_PIXEL_FORMAT_BGRA8_UNORM)
+        expect(cfg.maximum_drawable_count).to_equal(3)
+        expect(cfg.preferred_frames_per_second).to_equal(CA_DISPLAY_LINK_PROMOTION_HZ)
+        expect(cfg.framebuffer_only).to_equal(true)
+        expect(cfg.no_readback_production).to_equal(true)
+        val expected_flags = (
+            CA_LAYER_FLAG_FRAMEBUFFER_ONLY |
+            CA_LAYER_FLAG_ALLOWS_NEXT_DRAWABLE_TIMEOUT |
+            CA_LAYER_FLAG_DISPLAY_SYNC_VSYNC |
+            CA_LAYER_FLAG_GPU_ONLY_NO_READBACK
+        )
+        expect(ca_metal_layer_flags(cfg)).to_equal(expected_flags)
+        val abi = ca_metal_layer_config_to_bytes(desc, cfg)
+        expect(abi.len()).to_equal(CA_METAL_LAYER_ABI_SIZE)
+        expect(metal_read_u64_le(abi, 8)).to_equal(handle)
+        expect(metal_read_u32_le(abi, 36)).to_equal(120)
+        expect(ca_metal_layer_verify_descriptor_bytes(
+            abi, handle, 1170, 2532, MTL_PIXEL_FORMAT_BGRA8_UNORM, 3, expected_flags
+        )).to_equal(true)
+
+describe "CADisplayLink VSync pacing & MTKView drawable lifecycle FSM":
+    it "enforces VSync frame interval pacing and tracks missed intervals":
+        step("Step CADisplayLink pacing at 60Hz")
+        val m60 = ios_display_metrics_default()
+        expect(select_display_link_hz(m60, false)).to_equal(CA_DISPLAY_LINK_DEFAULT_HZ)
+        expect(select_display_link_hz(IosDisplayMetrics(width_pt: 390, height_pt: 844, scale_factor: 3, refresh_hz: 120), true)).to_equal(60)
+        val interval = compute_display_link_interval_ns(60)
+        expect(interval).to_equal(16666666)
+        var pacing = ca_display_link_pacing_new(60, true)
+
+        val r1 = ca_display_link_step(pacing, 100000000)
+        pacing = r1[0]
+        expect(r1[1]).to_equal(true)
+        expect(pacing.tick_count).to_equal(1)
+
+        val r_early = ca_display_link_step(pacing, 105000000)
+        pacing = r_early[0]
+        expect(r_early[1]).to_equal(false)
+        expect(pacing.tick_count).to_equal(1)
+
+        val r_late = ca_display_link_step(pacing, 140000000)
+        pacing = r_late[0]
+        expect(r_late[1]).to_equal(true)
+        expect(pacing.tick_count).to_equal(2)
+        expect(pacing.missed_vsync_count).to_equal(1)
+
+    it "runs acquire -> present, resize recreation, suspend/resume, and memory-pressure trim FSM":
+        step("Create IosMetalDrawableSession and acquire/present a drawable")
+        val desc = ios_surface_descriptor_new(4096, 1170, 2532, 3, IosMetalPresentationMode.CaMetalLayer)
+        val metrics = ios_display_metrics_default()
+        val cfg = select_ca_metal_layer_config(desc, metrics, false, true, true)
+        var session = IosMetalDrawableSession.create(desc, cfg, simulated_ios_metal_layer_ops()).unwrap()
+        expect(session.current_state().lifecycle == MtkViewDrawableLifecycleState.Ready).to_equal(true)
+        expect(session.current_state().gpu_only_no_readback).to_equal(true)
+
+        val acq = session.acquire_drawable(100000000)
+        var did: i64 = 0
+        match acq:
+            case IosDrawableAcquireResult.Acquired(id, w, h, fmt):
+                did = id
+                expect(w).to_equal(1170)
+                expect(h).to_equal(2532)
+                expect(fmt).to_equal(MTL_PIXEL_FORMAT_BGRA8_UNORM)
+            case _:
+                expect("acquired").to_equal("failed")
+        expect(session.current_state().lifecycle == MtkViewDrawableLifecycleState.DrawableAcquired).to_equal(true)
+        expect(session.present_drawable(did).is_ok()).to_equal(true)
+        expect(session.current_state().presented_count).to_equal(1)
+        expect(session.current_state().lifecycle == MtkViewDrawableLifecycleState.Ready).to_equal(true)
+
+        step("Trigger NeedsDrawableResize and recreate for landscape rotation")
+        session.mark_needs_resize()
+        val blocked = session.acquire_drawable(200000000)
+        match blocked:
+            case IosDrawableAcquireResult.NeedResize:
+                expect(true).to_equal(true)
+            case _:
+                expect("need-resize").to_equal("not-need-resize")
+        val rot_desc = ios_surface_descriptor_new(4096, 2532, 1170, 3, IosMetalPresentationMode.CaMetalLayer)
+        expect(session.request_resize(rot_desc).is_ok()).to_equal(true)
+        expect(session.current_state().generation).to_equal(2)
+        expect(session.current_state().resize_count).to_equal(1)
+        expect(session.current_state().drawable_width_px).to_equal(2532)
+        expect(session.current_state().drawable_height_px).to_equal(1170)
+        expect(session.current_state().lifecycle == MtkViewDrawableLifecycleState.Ready).to_equal(true)
+
+        step("Verify suspend/resume and memory-pressure trim downgrades triple->double buffer")
+        expect(session.suspend().is_ok()).to_equal(true)
+        expect(session.current_state().lifecycle == MtkViewDrawableLifecycleState.Suspended).to_equal(true)
+        match session.acquire_drawable(300000000):
+            case IosDrawableAcquireResult.Suspended:
+                expect(true).to_equal(true)
+            case _:
+                expect("suspended").to_equal("not-suspended")
+        expect(session.resume().is_ok()).to_equal(true)
+        expect(session.current_state().lifecycle == MtkViewDrawableLifecycleState.Ready).to_equal(true)
+
+        expect(session.trim_memory().is_ok()).to_equal(true)
+        expect(session.current_state().maximum_drawable_count).to_equal(2)
+        expect(session.current_state().lifecycle == MtkViewDrawableLifecycleState.MemoryTrimmed).to_equal(true)
+        expect(session.resume().is_ok()).to_equal(true)
+        expect(session.current_state().lifecycle == MtkViewDrawableLifecycleState.NeedsDrawableResize).to_equal(true)
+        expect(session.destroy().is_ok()).to_equal(true)
+        expect(session.current_state().lifecycle == MtkViewDrawableLifecycleState.Unattached).to_equal(true)
+
+    it "counts dropped frames when drawable acquisition times out":
+        step("Verify Timeout increments dropped_frame_count")
+        val base_ops = simulated_ios_metal_layer_ops()
+        val timeout_ops = IosMetalLayerOps(
+            configure_layer_fn: base_ops.configure_layer_fn,
+            next_drawable_fn: _timeout_next_drawable,
+            present_drawable_fn: base_ops.present_drawable_fn,
+            release_drawables_fn: base_ops.release_drawables_fn
+        )
+        val desc = ios_surface_descriptor_new(4096, 800, 600, 2, IosMetalPresentationMode.MtkView)
+        val cfg = select_ca_metal_layer_config(desc, ios_display_metrics_default(), false, false, false)
+        var session = IosMetalDrawableSession.create(desc, cfg, timeout_ops).unwrap()
+        match session.acquire_drawable(100000000):
+            case IosDrawableAcquireResult.Timeout:
+                expect(session.current_state().dropped_frame_count).to_equal(1)
+            case _:
+                expect("timeout").to_equal("not-timeout")
+        _ = session.destroy()

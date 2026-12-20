@@ -1,0 +1,44 @@
+"""Link with the producer and bridge used by processing_arrow_c_packet_port."""
+use std.common.processing.arrow_owned_stream.{ProcessingArrowOwnedStream}
+use std.nogc_sync_mut.sffi.arrow_c_stream.{processing_arrow_open_native_stream}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTakeDisposition, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.db_window_u32_ir.{ProcessingDbWindowU32SumIr}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.ready_sosix_v1.{processing_ready_direct_v1}
+
+extern fn rt_fixture_arrow_c_packet_lease(mode: i64) -> i64
+extern fn rt_fixture_arrow_c_packet_releases() -> i64
+
+fn open_fixture_stream() -> Result<ProcessingArrowOwnedStream, text>:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        processing_arrow_open_native_stream(rt_fixture_arrow_c_packet_lease(6))
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 2u32, generation: 1u32)
+    val executor = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 4u32).unwrap()
+    val scope = processing_ready_direct_v1(executor).unwrap()
+    var stream = open_fixture_stream().unwrap()
+    val column = stream.next_u32_column("key").unwrap().unwrap()
+    assert(column.present == [true, false, true])
+    val plan = scope.operations.prepare(ProcessingCpuOperation.WindowU32Sum(
+        ProcessingDbWindowU32SumIr(column: column, width: 2, min_observations: 1))).unwrap()
+    val ticket = scope.operations.submit(plan).unwrap()
+    assert(stream.close() and rt_fixture_arrow_c_packet_releases() == 111)
+    match scope.operations.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt):
+            assert(processing_tickets_match(receipt.ticket, ticket))
+        case _: panic("expected terminal window")
+    match scope.operations.take_result_with_disposition(ticket):
+        case ProcessingTakeDisposition.Consumed(result):
+            match result.unwrap().output:
+                case ProcessingCpuOutput.WindowU32Sum(rows):
+                    assert(rows.len() == 3)
+                    assert(rows[0].sum.unwrap() == 1u64 and rows[1].sum.unwrap() == 1u64 and rows[2].sum.unwrap() == 1u64)
+                case _: panic("expected typed U32 window")
+        case _: panic("expected consumed window")
+    assert(scope.revoke() and executor.shutdown())
+    print("PASS foreign Arrow U32 batch closed before owned Ready window observation")
+    0

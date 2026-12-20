@@ -1,0 +1,156 @@
+"""
+## Purpose and audience
+Purpose: Pin `background-clip: text` (and its `-webkit-` alias) to Chrome 159.
+Blink paints the box background into a layer masked DstIn by the element's
+text drawn black (BackgroundClip::kText, PaintPhase::kTextClip). LCD is off
+in that layer, so the mask is A8 gray coverage: with a `#ffe000` background
+the clipped text's blue channel equals plain black A8 text, byte for byte,
+at 1x and 4x. The base Draw IR lane had no `text` value and painted the
+background over the whole border box
+(`doc/08_tracking/bug/background_clip_text_fills_whole_box_draw_ir_2026-12-05.md`).
+`-webkit-text-fill-color` (absent before) is the glyph fill that hides the
+text itself; `color` keeps feeding currentColor.
+Audience: Draw IR producer (`paint_layout.spl` `text-clip-key` mask runs),
+Engine2D `_Engine2dDrawIrLoopState.render_text_clip`, and
+`FontRenderer.lcd_a8`.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=1|4 --window-size=200,300`, 2026-12-05). Cells are
+inside the box: between the glyphs (Chrome white; base 3d574ed46dc paints
+the background there), glyph interiors
+and glyph edges.
+
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-BACKGROUND-CLIP-TEXT-001 — background-clip:text paints the background only through the A8 coverage of the element's text.
+"""
+# @tag: unit, browser_engine, text, background, chrome159
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_layout.spl 1%
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale,
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images
+}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{simpleos_host_gpu_image_resource}
+
+val CSS_W: i32 = 200
+val CSS_H: i32 = 100
+
+# Solid backgrounds: `color: transparent` (row 1), `-webkit-background-clip`
+# with `-webkit-text-fill-color: transparent` and padding (row 2), and opaque
+# `color` painted over the clipped green (`Over`).
+val SOLID: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}.a{{position:absolute}}</style></head><body><div class=\"a\" style=\"left:10px;top:10px;font:16px Arial;background:#c03;background-clip:text;color:transparent\">Solid Bxg</div><div class=\"a\" style=\"left:10px;top:40px;font:bold 20px Arial;background:#06c;-webkit-background-clip:text;-webkit-text-fill-color:transparent;padding:4px\">Pad Text</div><div class=\"a\" style=\"left:110px;top:10px;font:16px Arial;background:#0a0;background-clip:text;color:#c00\">Over</div></body></html>"
+
+# Linear gradients: 16 px and bold 24 px runs, and a vertical gradient under
+# `-webkit-text-fill-color: transparent` (`color` stays black).
+val GRAD: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}.a{{position:absolute}}.g{{background:linear-gradient(90deg,#c00,#00c);-webkit-background-clip:text;background-clip:text;color:transparent}}</style></head><body><div class=\"a g\" style=\"left:10px;top:10px;font:16px Arial\">Alpha Bxg ink</div><div class=\"a g\" style=\"left:10px;top:36px;font:bold 24px Arial\">Grad Wide</div><div class=\"a\" style=\"left:10px;top:70px;font:16px Arial;background:linear-gradient(180deg,#0a0,#a0a);-webkit-background-clip:text;-webkit-text-fill-color:transparent\">Webkit fill</div></body></html>"
+
+# A light background: its gray mask is the BLACK text's A8 coverage, not
+# that of text in the background colour (which Skia preblends lighter).
+# Only the clipped row (y 10..30) is asserted.
+val LIGHT: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}.a{{position:absolute}}</style></head><body><div class=\"a\" style=\"left:10px;top:10px;font:16px Arial;background:#ffe000;background-clip:text;color:transparent\">Light Bxg</div><div class=\"a\" style=\"position:fixed;left:10px;top:40px;font:16px Arial;color:#ffe000\">Light Bxg</div><div class=\"a\" style=\"position:fixed;left:10px;top:70px;font:16px Arial;color:#000\">Light Bxg</div></body></html>"
+
+# A repeated 16 x 16 url() image (4 px blue / red checker): row 1 is the
+# plain background, row 2 the clipped one (1x only).
+val IMAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}.a{{position:absolute}}</style></head><body><div class=\"a\" style=\"left:10px;top:10px;width:60px;height:20px;background:url(image://checker)\"></div><div class=\"a\" style=\"left:10px;top:40px;font:bold 24px Arial;background:url(image://checker);-webkit-background-clip:text;background-clip:text;color:transparent\">Image</div></body></html>"
+
+fn _checker() -> [u32]:
+    var px: [u32] = []
+    var y = 0
+    while y < 16:
+        var x = 0
+        while x < 16:
+            if ((x / 4) + (y / 4)) % 2 == 1:
+                px.push(0xFFDC283Cu32)
+            else:
+                px.push(0xFF1478E6u32)
+            x = x + 1
+        y = y + 1
+    px
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "(x,y)=(r,g,b)" per cell: Chrome's value when every channel is within 8,
+# else ours.
+fn _cells(px: [u32], w: i32, pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val got = _rgb(px[pts[i][1] * w + pts[i][0]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            if (got[ch] - chrome[i][ch]).abs() > 8:
+                close = false
+            ch = ch + 1
+        var shown = got
+        if close:
+            shown = chrome[i]
+        s = s + "({pts[i][0]},{pts[i][1]})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+# SOLID 1x: between glyphs (white), a glyph edge and interior of row 1, the
+# padded row 2 interior and its white padding, two `Over` cells.
+val SOLID_K1_PTS: [[i32]] = [[10, 10], [12, 12], [14, 12], [61, 54], [97, 54], [131, 20], [137, 16]]
+val SOLID_K1_RGB: [[i32]] = [[255, 255, 255], [241, 185, 199], [212, 38, 81], [0, 102, 204], [255, 255, 255], [139, 49, 5], [199, 34, 21]]
+val SOLID_K4_PTS: [[i32]] = [[40, 40], [122, 52], [47, 72], [168, 208], [308, 212], [461, 54]]
+val SOLID_K4_RGB: [[i32]] = [[255, 255, 255], [247, 214, 222], [212, 39, 82], [0, 102, 204], [255, 255, 255], [165, 86, 46]]
+
+# GRAD 1x / 4x: white gaps, edges and interiors along both gradients.
+val GRAD_K1_PTS: [[i32]] = [[10, 10], [14, 12], [61, 12], [110, 47], [12, 59], [34, 72]]
+val GRAD_K1_RGB: [[i32]] = [[255, 255, 255], [216, 92, 98], [122, 40, 131], [62, 33, 182], [255, 255, 255], [215, 236, 215]]
+val GRAD_K4_PTS: [[i32]] = [[40, 40], [87, 52], [419, 91], [322, 192], [385, 149], [179, 314]]
+val GRAD_K4_RGB: [[i32]] = [[255, 255, 255], [229, 167, 176], [65, 60, 211], [98, 22, 132], [255, 255, 255], [80, 91, 80]]
+
+# LIGHT 1x / 4x: clipped row only.
+val LIGHT_K1_PTS: [[i32]] = [[21, 20], [58, 18], [37, 21]]
+val LIGHT_K1_RGB: [[i32]] = [[255, 240, 134], [255, 246, 181], [255, 246, 180]]
+val LIGHT_K4_PTS: [[i32]] = [[45, 56], [135, 53], [231, 59]]
+val LIGHT_K4_RGB: [[i32]] = [[255, 232, 68], [255, 238, 114], [255, 248, 194]]
+
+# IMAGE 1x: clipped row: a white gap, a blue glyph cell, two glyph edges.
+val IMAGE_K1_PTS: [[i32]] = [[10, 40], [53, 59], [56, 58], [11, 45]]
+val IMAGE_K1_RGB: [[i32]] = [[255, 255, 255], [58, 142, 234], [246, 201, 206], [242, 172, 180]]
+
+describe "background-clip: text paints the background through A8 glyph coverage (Chrome 159)":
+    it "AC-1: solid backgrounds at 1x, with color / -webkit-text-fill-color and opaque text over":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(SOLID, CSS_W, CSS_H, 1, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * CSS_H) as i64)
+        expect(_cells(px, CSS_W, SOLID_K1_PTS, SOLID_K1_RGB)).to_equal(_want(SOLID_K1_PTS, SOLID_K1_RGB))
+
+    it "AC-2: solid backgrounds at 4x":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(SOLID, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        expect(_cells(px, CSS_W * 4, SOLID_K4_PTS, SOLID_K4_RGB)).to_equal(_want(SOLID_K4_PTS, SOLID_K4_RGB))
+
+    it "AC-3: linear gradients at 1x and 4x":
+        val k1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(GRAD, CSS_W, CSS_H, 1, "cpu_simd")
+        expect(_cells(k1, CSS_W, GRAD_K1_PTS, GRAD_K1_RGB)).to_equal(_want(GRAD_K1_PTS, GRAD_K1_RGB))
+        val k4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(GRAD, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(_cells(k4, CSS_W * 4, GRAD_K4_PTS, GRAD_K4_RGB)).to_equal(_want(GRAD_K4_PTS, GRAD_K4_RGB))
+
+    it "AC-4: a light background takes the black text's A8 coverage":
+        val k1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(LIGHT, CSS_W, CSS_H, 1, "cpu_simd")
+        expect(_cells(k1, CSS_W, LIGHT_K1_PTS, LIGHT_K1_RGB)).to_equal(_want(LIGHT_K1_PTS, LIGHT_K1_RGB))
+        val k4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(LIGHT, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(_cells(k4, CSS_W * 4, LIGHT_K4_PTS, LIGHT_K4_RGB)).to_equal(_want(LIGHT_K4_PTS, LIGHT_K4_RGB))
+
+    it "AC-5: a url() image background at 1x":
+        val img = simpleos_host_gpu_image_resource("image://checker", 16, 16, _checker())
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images(IMAGE, CSS_W, CSS_H, 1, "cpu_simd", [img])
+        expect(_cells(px, CSS_W, IMAGE_K1_PTS, IMAGE_K1_RGB)).to_equal(_want(IMAGE_K1_PTS, IMAGE_K1_RGB))

@@ -1,0 +1,655 @@
+# JIT instantiation at load-time.
+#
+# This module handles on-demand instantiation of generic templates
+# when resolving missing symbols during runtime loading.
+#
+# Phase 5: Load-Time JIT Instantiation
+
+use std.env.{env_get_or}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+
+use .object_mapper.{
+    SharedExecMapper,
+    SharedExecMapperConfig,
+    JitMapper,
+    JitMapperConfig
+}
+
+# Import compiler_sffi for type inference and template instantiation
+use compiler.loader.loader.compiler_sffi.{
+    compiler_create_context,
+    compiler_destroy_context,
+    compiler_instantiate_template_typed,
+    TypeInfo,
+    make_named_type
+}
+use .smf_cache.{SmfCache, CacheStats}
+
+# Executable memory mapping is handled by the canonical sibling object mapper.
+
+# ============================================================================
+# Result Types
+# ============================================================================
+
+enum JitInstantiationResult:
+    """Result of JIT instantiation attempt."""
+    Success(code: [u8], symbol: text, address: i64?)
+    NotFound(symbol: text)
+    CircularDependency(cycle: [text])
+    CompilationError(message: text)
+    UpdateFailed(symbol: text, error: text)
+
+impl JitInstantiationResult:
+    fn is_success() -> bool:
+        match self:
+            case Success(_, _, _): true
+            case _: false
+
+    fn is_error() -> bool:
+        match self:
+            case CompilationError(_): true
+            case CircularDependency(_): true
+            case UpdateFailed(_, _): true
+            case _: false
+
+# ============================================================================
+# Configuration
+# ============================================================================
+
+val JIT_POSSIBLE_MISS_LIMIT: i32 = 4096
+
+struct JitInstantiatorConfig:
+    """Configuration for JIT instantiation."""
+    update_smf: bool
+    max_depth: i32
+    enabled: bool
+    verbose: bool
+
+impl JitInstantiatorConfig:
+    static fn default() -> JitInstantiatorConfig:
+        JitInstantiatorConfig(
+            update_smf: true,
+            max_depth: 50,
+            enabled: true,
+            verbose: false
+        )
+
+# ============================================================================
+# Simplified Metadata Types (SFFI-friendly)
+# ============================================================================
+
+struct LoadedMetadata:
+    """Simplified metadata for SFFI (no complex compiler types)."""
+    possible: [PossibleInstantiation]
+    instantiations: [LoaderInstantiationRecord]
+
+struct PossibleInstantiation:
+    """A possible generic instantiation."""
+    template_name: text
+    type_args: text
+    mangled_name: text
+
+struct LoaderInstantiationRecord:
+    """A recorded instantiation."""
+    id: i32
+    template_name: text
+    type_args: text
+    mangled_name: text
+    from_file: text
+    from_loc: text
+    to_obj: text
+    status: text
+    output_file: text?
+
+# ============================================================================
+# Template and Type Helpers
+# ============================================================================
+
+struct TemplateBytes:
+    """Raw template bytecode loaded from an SMF TemplateCode section."""
+    bytes: [u8]
+    name: text
+    param_count: i32
+
+fn type_from_string(type_str: text) -> text:
+    """Convert a type string from note.sdn format to a normalized type name.
+
+    Handles common type aliases:
+        "i64", "Int", "int" -> "Int"
+        "f64", "Float", "float" -> "Float"
+        "text", "String", "str" -> "String"
+        "bool", "Bool" -> "Bool"
+    Other types are returned as-is.
+    """
+    match type_str:
+        "i64" | "i32" | "i16" | "i8" | "Int" | "int": "Int"
+        "f64" | "f32" | "Float" | "float": "Float"
+        "text" | "String" | "str": "String"
+        "bool" | "Bool": "Bool"
+        "nil" | "Nil" | "()": "Nil"
+        _: type_str
+
+# Executable memory now delegates to shared loader/object mapper.
+
+fn text_list_contains(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+# ============================================================================
+# JIT Instantiator
+# ============================================================================
+
+struct JitInstantiator:
+    """JIT instantiator for load-time template instantiation."""
+    config: JitInstantiatorConfig
+    compiler_ctx_handle: i64  # Compiler context handle (i64, not CompilerContext to avoid constructor issues)
+    loaded_metadata: Dict<text, LoadedMetadata>  # Simplified metadata
+    possible_lookup: Dict<text, (text, PossibleInstantiation)>
+    possible_misses: Dict<text, bool>
+    possible_miss_count: i32
+    in_progress: Dict<text, bool>
+    depth: i32
+    compile_count: i32
+    cached_count: i32
+    loaded_smf_count: i32
+    jit_cache: Dict<text, ([u8], i64)>
+    jit_semantic_keys: Dict<text, [text]>
+    smf_semantic_keys: Dict<text, [text]>
+    symbol_table: Dict<text, i64>
+    exec_mapper: SharedExecMapper
+    jit_mapper: JitMapper
+    smf_cache: SmfCache  # Memory-mapped SMF file cache
+
+impl JitInstantiator:
+    static fn new(config: JitInstantiatorConfig) -> JitInstantiator:
+        """Create a new JIT instantiator."""
+        JitInstantiator(
+            config: config,
+            compiler_ctx_handle: 0,  # Created only on the first actual JIT compile.
+            loaded_metadata: {},
+            possible_lookup: {},
+            possible_misses: {},
+            possible_miss_count: 0,
+            in_progress: {},
+            depth: 0,
+            compile_count: 0,
+            cached_count: 0,
+            loaded_smf_count: 0,
+            jit_cache: {},
+            jit_semantic_keys: {},
+            smf_semantic_keys: {},
+            symbol_table: {},
+            exec_mapper: SharedExecMapper.new(SharedExecMapperConfig(verbose: config.verbose)),
+            jit_mapper: JitMapper.new(JitMapperConfig(
+                default_owner: "__jit__",
+                allow_replace: true
+            )),
+            smf_cache: SmfCache.new()
+        )
+
+    me load_smf_metadata(smf_path: text) -> Result<(), text>:
+        """Load note.sdn metadata from an SMF file."""
+        val metadata = self.read_note_sdn_from_file(smf_path)?
+        if not self.loaded_metadata.has(smf_path):
+            self.loaded_smf_count = self.loaded_smf_count + 1
+        self.loaded_metadata[smf_path] = metadata
+        # Replacements can change which SMF wins the existing first-match scan.
+        self.possible_lookup = {}
+        self.possible_misses = {}
+        self.possible_miss_count = 0
+        Ok(())
+
+    me set_metadata_for_test(smf_path: text, metadata: LoadedMetadata):
+        """Set metadata directly (for testing only)."""
+        if not self.loaded_metadata.has(smf_path):
+            self.loaded_smf_count = self.loaded_smf_count + 1
+        self.loaded_metadata[smf_path] = metadata
+        self.possible_lookup = {}
+        self.possible_misses = {}
+        self.possible_miss_count = 0
+
+    me remember_possible_miss(symbol: text):
+        if self.possible_misses.has(symbol):
+            return
+        if self.possible_miss_count >= JIT_POSSIBLE_MISS_LIMIT:
+            self.possible_misses = {}
+            self.possible_miss_count = 0
+        self.possible_misses[symbol] = true
+        self.possible_miss_count = self.possible_miss_count + 1
+
+    me ensure_compiler_ctx() -> i64:
+        if self.compiler_ctx_handle == 0:
+            self.compiler_ctx_handle = compiler_create_context()
+        self.compiler_ctx_handle
+
+    me destroy():
+        """Release JIT mappings, mapped SMFs, compiler state, and indexes."""
+        # Clear high-volume caches/tables before mapper and SMF cache teardown
+        # to reduce peak RSS during destroy().
+        self.jit_cache = {}
+        self.jit_semantic_keys = {}
+        self.symbol_table = {}
+        self.cached_count = 0
+        self.loaded_metadata = {}
+        self.possible_lookup = {}
+        self.possible_misses = {}
+        self.possible_miss_count = 0
+        self.smf_semantic_keys = {}
+        self.in_progress = {}
+        self.loaded_smf_count = 0
+        self.exec_mapper.release_retained_generations()
+        self.exec_mapper.clear()
+        self.smf_cache.clear()
+        if self.compiler_ctx_handle != 0:
+            compiler_destroy_context(self.compiler_ctx_handle)
+            self.compiler_ctx_handle = 0
+
+    me set_cache_for_test(symbol: text, code: [u8], address: i64):
+        """Set cache entry directly (for testing only)."""
+        if not self.jit_cache.has(symbol):
+            self.cached_count = self.cached_count + 1
+        self.jit_cache[symbol] = (code, address)
+        self.symbol_table[symbol] = address
+
+    me set_smf_semantic_keys(smf_path: text, keys: [text]):
+        """Attach semantic/public-ABI dependency keys to future JIT symbols from an SMF."""
+        self.smf_semantic_keys[smf_path] = keys
+
+    me set_symbol_semantic_keys(symbol: text, keys: [text]):
+        """Attach semantic/public-ABI dependency keys to an existing JIT symbol."""
+        self.jit_semantic_keys[symbol] = keys
+
+    me invalidate_by_semantic_key(changed_key: text) -> [text]:
+        """Drop JIT symbols compiled against a changed semantic/public-ABI key."""
+        var removed: [text] = []
+        var removed_set: Dict<text, bool> = {}
+        for symbol in self.jit_semantic_keys.keys():
+            if text_list_contains(self.jit_semantic_keys[symbol], changed_key):
+                removed = removed.push(symbol)
+                removed_set[symbol] = true
+        if removed.len() == 0:
+            return removed
+
+        # Single-pass O(N) rebuild across jit_cache/semantic_keys/symbol_table.
+        var kept_cache: Dict<text, ([u8], i64)> = {}
+        for _k in self.jit_cache.keys():
+            if removed_set.has(_k):
+                self.cached_count = self.cached_count - 1
+            else:
+                kept_cache[_k] = self.jit_cache[_k]
+        self.jit_cache = kept_cache
+
+        var kept_sem: Dict<text, [text]> = {}
+        for _k in self.jit_semantic_keys.keys():
+            if not removed_set.has(_k):
+                kept_sem[_k] = self.jit_semantic_keys[_k]
+        self.jit_semantic_keys = kept_sem
+
+        var kept_syms: Dict<text, i64> = {}
+        for _k in self.symbol_table.keys():
+            if not removed_set.has(_k):
+                kept_syms[_k] = self.symbol_table[_k]
+        self.symbol_table = kept_syms
+
+        _ = self.exec_mapper.unmap_symbols(removed_set)
+        removed
+
+    me drop_cached_symbol(symbol: text):
+        """Drop cached JIT bookkeeping and free exec page for one symbol."""
+        if self.jit_cache.has(symbol):
+            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+            # natively (rt_dict_remove); assigning it back destroys the map on the
+            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+            var _kept_self_jit_cache: Dict<text, ([u8], i64)> = {}
+            for _k in self.jit_cache.keys():
+                if _k != symbol:
+                    _kept_self_jit_cache[_k] = self.jit_cache[_k]
+            self.jit_cache = _kept_self_jit_cache
+            self.cached_count = self.cached_count - 1
+        if self.jit_semantic_keys.has(symbol):
+            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+            # natively (rt_dict_remove); assigning it back destroys the map on the
+            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+            var _kept_self_jit_semantic_keys: Dict<text, [text]> = {}
+            for _k in self.jit_semantic_keys.keys():
+                if _k != symbol:
+                    _kept_self_jit_semantic_keys[_k] = self.jit_semantic_keys[_k]
+            self.jit_semantic_keys = _kept_self_jit_semantic_keys
+        if self.symbol_table.has(symbol):
+            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+            # natively (rt_dict_remove); assigning it back destroys the map on the
+            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+            var _kept_self_symbol_table: Dict<text, i64> = {}
+            for _k in self.symbol_table.keys():
+                if _k != symbol:
+                    _kept_self_symbol_table[_k] = self.symbol_table[_k]
+            self.symbol_table = _kept_self_symbol_table
+        # Free the mmap'd executable page if it exists in the exec mapper.
+        # Previously this was missing, causing JIT exec pages to leak.
+        _ = self.exec_mapper.unmap_symbol(symbol)
+
+    me read_note_sdn_from_file(smf_path: text) -> Result<LoadedMetadata, text>:
+        """Load-time generic instantiation metadata for an SMF file.
+
+        The note.sdn section that carried `possible`/`instantiations` rows was
+        written by a pass removed 2026-10-31. No SMF carries it any more, so this is an explicit
+        refusal: no template can be JIT-instantiated from this file, and
+        `try_jit_instantiate` answers NotFound for every symbol in it."""
+        # Keep the mmap-cache contract (the file must exist and map) so a
+        # missing/corrupt SMF still reports as such rather than as "no metadata".
+        val _mapped_smf = self.smf_cache.get(smf_path)?
+        Err("generic instantiation removed: {smf_path} carries no note.sdn instantiation metadata")
+
+    me can_jit_instantiate(symbol: text) -> bool:
+        """Check if a symbol can be JIT-instantiated."""
+        if not self.config.enabled:
+            return false
+
+        self.find_possible(symbol).is_some()
+
+    me find_possible(symbol: text) -> (text, PossibleInstantiation)?:
+        """Find possible instantiation for a symbol."""
+        if self.possible_lookup.has(symbol):
+            return Some(self.possible_lookup[symbol])
+        if self.possible_misses.has(symbol):
+            return None
+        # BUG-001 fix: Use keys()-based iteration (for (k,v) in dict is broken in compiled mode)
+        for path in self.loaded_metadata.keys():
+            val metadata = self.loaded_metadata[path]
+            for entry in metadata.possible:
+                if entry.mangled_name == symbol:
+                    val found = (path, entry)
+                    self.possible_lookup[symbol] = found
+                    return Some(found)
+        self.remember_possible_miss(symbol)
+        None
+
+    me try_jit_instantiate(symbol: text) -> JitInstantiationResult:
+        """Try to JIT-instantiate a missing symbol."""
+        if not self.config.enabled:
+            return JitInstantiationResult.NotFound(symbol)
+
+        # Check depth limit
+        if self.depth >= self.config.max_depth:
+            return JitInstantiationResult.CompilationError(
+                "Maximum JIT depth ({self.config.max_depth}) exceeded"
+            )
+
+        # Check cache
+        if self.jit_cache.has(symbol):
+            val (code, address) = self.jit_cache[symbol]
+            return JitInstantiationResult.Success(
+                code: code,
+                symbol: symbol,
+                address: Some(address)
+            )
+
+        # Check for cycle
+        if self.in_progress.has(symbol):
+            # Snapshot active keys before appending the repeated cycle symbol.
+            var cycle: [text] = []
+            for sym in self.in_progress.keys():
+                cycle = cycle.push(sym)
+            cycle = cycle.push(symbol)  # Add current symbol to show cycle
+            return JitInstantiationResult.CircularDependency(cycle)
+
+        # Find possible entry
+        val found = self.find_possible(symbol)
+        if not found.?:
+            return JitInstantiationResult.NotFound(symbol)
+
+        val (smf_path, entry) = match found:
+            case Some(found_entry): found_entry
+            case None: return JitInstantiationResult.NotFound(symbol)
+
+        # Start JIT compilation
+        self.in_progress[symbol] = true
+        self.depth = self.depth + 1
+
+        if self.config.verbose:
+            print "[jit] JIT-compiling {symbol} from {smf_path}"
+
+        val result = self.do_jit_compile(entry, smf_path)
+
+        # Cleanup
+        self.in_progress.remove(symbol)
+        self.depth = self.depth - 1
+
+        result
+
+    me do_jit_compile(entry: PossibleInstantiation, smf_path: text) -> JitInstantiationResult:
+        """Perform JIT compilation via compiler SFFI."""
+        # Parse type args from comma-separated string
+        val type_arg_strs = entry.type_args.split(",")
+        var type_params: [text] = []
+        var types: [TypeInfo] = []
+        for s in type_arg_strs:
+            val trimmed = s.trim()
+            val normalized = type_from_string(trimmed)
+            type_params.push(normalized)
+            types.push(make_named_type(normalized))
+
+        # Call the in-process typed compiler boundary without JSON encode/decode.
+        val compiler_ctx_handle = self.ensure_compiler_ctx()
+        val typed_result = compiler_instantiate_template_typed(
+            compiler_ctx_handle, entry.template_name, type_params, types
+        )
+
+        # Annotated: the native-build lowering leaves an unannotated
+        # `if c: Ok(a) else: Err(b)` subject untyped, so the bare Ok/Err arms
+        # below were "ambiguous" and the JitInstantiationResult payloads
+        # mismatched (Stage 2 run 15). bug
+        # mir_untyped_if_expr_result_subject_2026-11-07.
+        val code_result: Result<[u8], text> = if typed_result.success:
+            Ok(typed_result.code)
+        else:
+            Err(typed_result.error ?? "Unknown error")
+
+        match code_result:
+            case Ok(compiled_code):
+                val map_result = self.jit_mapper.map(self.exec_mapper, smf_path, entry.mangled_name, compiled_code)
+                val fn_pointer = match map_result:
+                    case Ok(mapped_pointer): mapped_pointer
+                    case Err(map_error):
+                        return JitInstantiationResult.CompilationError(
+                            "Failed to map executable memory: {map_error}"
+                        )
+
+                # Cache address only; machine code is already mapped into exec_mapper.
+                if not self.jit_cache.has(entry.mangled_name):
+                    self.cached_count = self.cached_count + 1
+                self.jit_cache[entry.mangled_name] = ([], fn_pointer)
+                if self.smf_semantic_keys.has(smf_path):
+                    self.jit_semantic_keys[entry.mangled_name] = self.smf_semantic_keys[smf_path]
+
+                # Register in symbol table
+                self.symbol_table[entry.mangled_name] = fn_pointer
+                self.compile_count = self.compile_count + 1
+
+                # Update SMF file if configured
+                if self.config.update_smf:
+                    val update_result = self.update_smf_note_sdn(smf_path, entry)
+                    match update_result:
+                        case Ok(_): ()
+                        case Err(update_error):
+                            return JitInstantiationResult.UpdateFailed(
+                                symbol: entry.mangled_name,
+                                error: update_error
+                            )
+
+                JitInstantiationResult.Success(
+                    code: compiled_code,
+                    symbol: entry.mangled_name,
+                    address: Some(fn_pointer)
+                )
+
+            case Err(msg):
+                JitInstantiationResult.CompilationError(msg)
+
+    me update_smf_note_sdn(smf_path: text, entry: PossibleInstantiation) -> Result<(), text>:
+        """Update note.sdn in SMF file after JIT compilation.
+
+        Persists updated metadata to a sidecar file next to the SMF so the
+        loader/JIT path can observe stable metadata updates without depending
+        on a full binary SMF section rewriter.
+        """
+        # Update local metadata first.
+        if self.loaded_metadata.has(smf_path):
+            var metadata = self.loaded_metadata[smf_path]
+
+            # Remove from possible
+            metadata.possible = metadata.possible.filter(_.mangled_name != entry.mangled_name)
+            if self.possible_lookup.has(entry.mangled_name):
+                # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+                # natively (rt_dict_remove); assigning it back destroys the map on the
+                # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+                # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+                var _kept_self_possible_lookup: Dict<text, (text, PossibleInstantiation)> = {}
+                for _k in self.possible_lookup.keys():
+                    if _k != entry.mangled_name:
+                        _kept_self_possible_lookup[_k] = self.possible_lookup[_k]
+                self.possible_lookup = _kept_self_possible_lookup
+            self.remember_possible_miss(entry.mangled_name)
+
+            # Add to instantiations
+            val new_inst = LoaderInstantiationRecord(
+                id: metadata.instantiations.len() as i32,
+                template_name: entry.template_name,
+                type_args: entry.type_args,
+                mangled_name: entry.mangled_name,
+                from_file: smf_path,
+                from_loc: "{smf_path}:0:0:jit",
+                to_obj: "jit_memory",
+                status: "jit_compiled",
+                output_file: None
+            )
+            metadata.instantiations = metadata.instantiations.push(new_inst)
+
+            self.loaded_metadata[smf_path] = metadata
+            val sidecar_path = _metadata_sidecar_path(smf_path)
+            val persisted = file_atomic_write(sidecar_path, serialize_loaded_metadata(metadata))
+            if not persisted:
+                return Err("Failed to persist JIT metadata sidecar: {sidecar_path}")
+
+            if self.config.verbose:
+                print "[jit] Persisted metadata sidecar for {entry.mangled_name}: {sidecar_path}"
+
+        Ok(())
+
+    fn stats() -> JitStats:
+        """Get JIT statistics."""
+        val cache_stats = self.smf_cache.get_stats()
+        JitStats(
+            cached_count: self.cached_count,
+            compile_count: self.compile_count,
+            loaded_smf_count: self.loaded_smf_count,
+            smf_cache_hits: cache_stats.cache_hits,
+            smf_cache_misses: cache_stats.cache_misses,
+            smf_files_mapped: cache_stats.total_files,
+            smf_memory_mapped: cache_stats.total_memory
+        )
+
+fn loader__jit_instantiator__JitInstantiator_dot_new(config: JitInstantiatorConfig) -> JitInstantiator:
+    JitInstantiator.new(config)
+
+fn loader__jit_instantiator__JitInstantiator_dot_load_smf_metadata(instantiator: JitInstantiator, smf_path: text) -> Result<(), text>:
+    instantiator.load_smf_metadata(smf_path)
+
+fn loader__jit_instantiator__JitInstantiator_dot_try_jit_instantiate(instantiator: JitInstantiator, symbol: text) -> JitInstantiationResult:
+    instantiator.try_jit_instantiate(symbol)
+
+# ============================================================================
+# Statistics
+# ============================================================================
+
+struct JitStats:
+    """JIT instantiation statistics."""
+    cached_count: i32
+    compile_count: i32
+    loaded_smf_count: i32
+    smf_cache_hits: i32
+    smf_cache_misses: i32
+    smf_files_mapped: i32
+    smf_memory_mapped: i64
+
+fn serialize_loaded_metadata(metadata: LoadedMetadata) -> text:
+    var lines: [text] = []
+    for item in metadata.possible:
+        lines.push("P|" + item.template_name + "|" + item.type_args + "|" + item.mangled_name)
+    for item in metadata.instantiations:
+        lines.push(
+            "I|" + item.id.to_string() + "|" + item.template_name + "|" + item.type_args + "|" +
+            item.mangled_name + "|" + item.from_file + "|" + item.from_loc + "|" +
+            item.to_obj + "|" + item.status
+        )
+    lines.join("\n")
+
+# ============================================================================
+# Symbol Resolver
+# ============================================================================
+
+struct JitSymbolResolver:
+    """Symbol resolver that integrates JIT instantiation."""
+    jit: JitInstantiator
+    symbols: Dict<text, i64>
+
+impl JitSymbolResolver:
+    static fn new(config: JitInstantiatorConfig) -> JitSymbolResolver:
+        """Create a new JIT symbol resolver."""
+        JitSymbolResolver(
+            jit: JitInstantiator.new(config),
+            symbols: {}
+        )
+
+    me register(name: text, address: i64):
+        """Register a symbol."""
+        self.symbols[name] = address
+
+    me resolve(name: text) -> i64?:
+        """Resolve a symbol, JIT-compiling if necessary."""
+        # Check primary table first
+        if self.symbols.has(name):
+            return Some(self.symbols[name])
+
+        # Try JIT instantiation
+        val result = self.jit.try_jit_instantiate(name)
+        match result:
+            case Success(_, symbol, address):
+                match address:
+                    case Some(resolved_address):
+                        self.symbols[symbol] = resolved_address
+                        return address
+                    case None:
+                        None
+            case _:
+                None
+
+    me load_smf(path: text) -> Result<(), text>:
+        """Load metadata from SMF file."""
+        self.jit.load_smf_metadata(path)
+
+    me set_jit_cache_for_test(symbol: text, code: [u8], address: i64):
+        """Set JIT cache entry directly (for testing only)."""
+        self.jit.set_cache_for_test(symbol, code, address)
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+# The sidecar used to be written as `<smf_path> + ".jit.note.sdn"`. When
+# `smf_path` is relative (a bare `map.smf` on the command line) that lands the
+# sidecar in the CURRENT WORKING DIRECTORY — which is how `map.smf.jit.note.sdn`
+# came to sit tracked in the repository root. Route it through the worktree
+# storage root when one is declared; fall back to the historical
+# beside-the-artifact path so behaviour is unchanged where it is not.
+fn _metadata_sidecar_path(path: text) -> text:
+    val worktree_root = env_get_or("SIMPLE_WORKTREE_STORAGE_ROOT", "")
+    if worktree_root != "":
+        val key = path.replace("/", "_").replace("\\", "_").replace(":", "_")
+        return worktree_root + "/jit/" + key + ".jit.note.sdn"
+    path + ".jit.note.sdn"

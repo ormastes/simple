@@ -1,0 +1,257 @@
+#!/bin/sh
+# check-pure-simple-lint-runnable.shs
+#
+# Fences the claim "no pure-Simple binary can lint" (.claude/rules/commands.md).
+#
+# That claim conflated two different things. `lint` IS implemented entirely in
+# pure Simple (src/app/cli/lint_entry.spl -> app.io.cli_lint_commands, plus
+# src/app/lint/main.spl) and is wired into the full self-hosted CLI dispatch
+# (src/app/cli/dispatch/table.spl and src/app/cli/_CliMain/main_and_help.spl).
+# What answers `unknown command 'lint'` is bootstrap/stage3/simple, which is the
+# BOOTSTRAP CLI (src/app/cli/main.spl) and by design exposes exactly
+# two commands -- `compile` and `native-build`. It has no `run`, `test` or `fmt`
+# either. Probing it for `lint` is a category error, not a missing port.
+#
+# This guard therefore checks the thing that actually decides the question:
+# the pure-Simple lint program EXECUTES as an ordinary Simple program and its
+# findings discriminate. It does NOT grep any source file for a symbol -- see
+# .claude/skills/spipe.md 'Source-text assertions are not evidence'.
+#
+# Six fixtures, so a pass cannot be vacuous:
+#   clean fixture -> must reach the "Lint passed" verdict and emit NO
+#                    "Found N error(s), M warning(s)" line with M > 0
+#   dirty fixture -> must emit RAW-RT-001 for a raw `extern fn rt_*` declaration
+#   dup fixture   -> must emit unnamed_duplicate_typed_args for two positional
+#                    calls of a duplicate-typed signature
+#   ui fixture    -> must emit UI001 for a raw string WidgetNode kind
+#   layer fixture -> a `use compiler.X.*` file in a repo-shaped tree must reach
+#                    a lint verdict (W0406 numbered-layer resolution route)
+#   tracked fixture -> src/compiler/80.driver/driver_pipeline.spl must reach
+#                    a lint verdict
+# Any fixture whose output carries "error: semantic:" (the linter itself
+# aborted) is named as a linter-semantic-error defect.
+# A run where a dirty fixture comes back clean is the false-green this guard
+# exists to catch, and is a FAIL, never a pass.
+#
+# The dup fixture is the ENGINE-PARITY probe (added 2026-10-10). The seed's JIT
+# lane answered "Lint passed: all files clean" for it while the interpreter
+# reported both warnings, and RAW-RT-001 alone did not notice: that rule is
+# computed identically on both lanes. Before that the same lane SEGV'd
+# (rc=139) and then exited 70, so a fixture that kills the lint process is now
+# NAMED as a crash with its exit status instead of being folded into "no
+# verdict". The ui fixture pins the source defect behind that SEGV: the
+# line-based checks were handed the whole file text instead of its lines, which
+# crashed the JIT and, on the interpreter, silently disabled UI001. See
+# doc/08_tracking/bug/lint_jit_segv_text_as_string_array_2026-10-10.md.
+#
+# Verdict is the LAST line of stdout, per .claude/rules/vcs.md convention:
+#   PASS  - <n> fixture(s) linted, ...        exit 0
+#   FAIL  - ...                               exit 1
+#   ERROR - nothing was checked               exit 2
+#
+# Usage:
+#   sh scripts/check/check-pure-simple-lint-runnable.shs [--binary PATH]
+#   sh scripts/check/check-pure-simple-lint-runnable.shs --selftest
+
+set -u
+
+BINARY="bin/simple"
+SELFTEST=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --binary) BINARY="$2"; shift 2 ;;
+        --selftest) SELFTEST=1; shift ;;
+        *) printf 'ERROR - nothing was checked (unknown argument: %s)\n' "$1"; exit 2 ;;
+    esac
+done
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT" || { printf 'ERROR - nothing was checked (cannot cd to repo root)\n'; exit 2; }
+
+if [ ! -x "$BINARY" ]; then
+    printf 'ERROR - nothing was checked (no executable at %s)\n' "$BINARY"
+    exit 2
+fi
+
+WORK=$(mktemp -d) || { printf 'ERROR - nothing was checked (mktemp failed)\n'; exit 2; }
+trap 'rm -rf "$WORK"' EXIT
+
+# Keep fixtures TINY. Lint cost is superlinear in file content -- see the
+# measured table in .claude/rules/commands.md. Do not grow these, and do not
+# batch them into one invocation.
+CLEAN="$WORK/clean_fixture.spl"
+DIRTY="$WORK/dirty_fixture.spl"
+DUP="$WORK/dup_fixture.spl"
+UI="$WORK/ui_fixture.spl"
+
+printf 'fn add(a: i64, b: i64) -> i64:\n    a + b\n' > "$CLEAN"
+printf 'extern fn rt_file_write_text(a: text, b: text) -> bool\n\nfn go() -> bool:\n    rt_file_write_text("a", "b")\n' > "$DIRTY"
+printf 'fn area(width: i64, height: i64) -> i64:\n    width * height\n\nfn main():\n    print area(2, 3)\n    print area(4, 5)\n' > "$DUP"
+printf 'fn build():\n    val node = WidgetNode.new("root", "panel")\n    node\n' > "$UI"
+# Repo-shaped tree: a `use compiler.X.*` star import makes the W0406 fixer walk
+# numbered layer dirs (src/compiler/NN.seg). That route crashed every lint of a
+# src/compiler file while tmp fixtures stayed green
+# (seed_nested_call_rfind_missing_2026-11-15).
+mkdir -p "$WORK/src/compiler/20.hir" "$WORK/src/app/demo"
+LAYER="$WORK/src/app/demo/layer_fixture.spl"
+printf 'pub fn hir_area(w: i64) -> i64:\n    w * w\n' > "$WORK/src/compiler/20.hir/hir_shapes.spl"
+printf 'use compiler.hir.hir_shapes.*\n\nfn f() -> i64:\n    hir_area(3)\n' > "$LAYER"
+
+# Run the pure-Simple lint program directly, not the host binary's own `lint`
+# subcommand: on the Rust seed those are different code paths, and only this one
+# proves the .spl implementation executed.
+run_lint() {
+    timeout 600 "$BINARY" run src/app/cli/lint_entry.spl lint "$1" 2>&1
+    # status is read on the NEXT line by the caller, never through a pipe
+}
+
+CHECKED=0
+FAILURES=""
+
+# A fixture that kills the lint process is a crash, not a missing verdict:
+# rc >= 128 is a signal (139 = SEGV), 70 is the seed's unresolved-dispatch
+# abort. 124/137 (timeout) are handled by the callers before this is reached.
+note_crash() {
+    if [ "$2" -ge 128 ] || [ "$2" -eq 70 ]; then
+        FAILURES="$FAILURES $1-fixture-crashed-rc$2"
+    fi
+}
+
+# An interpreter error inside the linter itself (e.g. a private fn imported by
+# the lint pipeline, or a method the seed cannot dispatch) aborts the run with
+# rc=1 before any verdict. Name it instead of folding it into "missed rule".
+note_semantic() {
+    case "$2" in
+        *"error: semantic:"*) FAILURES="$FAILURES $1-fixture-linter-semantic-error" ;;
+    esac
+}
+
+CLEAN_OUT=$(run_lint "$CLEAN")
+CLEAN_RC=$?
+CHECKED=$((CHECKED + 1))
+
+if [ "$CLEAN_RC" -eq 124 ] || [ "$CLEAN_RC" -eq 137 ]; then
+    printf 'ERROR - nothing was checked (clean fixture timed out; host may be saturated)\n'
+    exit 2
+fi
+
+note_crash clean "$CLEAN_RC"
+note_semantic clean "$CLEAN_OUT"
+case "$CLEAN_OUT" in
+    *"Lint passed"*) : ;;
+    *) FAILURES="$FAILURES clean-fixture-no-passed-verdict" ;;
+esac
+case "$CLEAN_OUT" in
+    *"warning(s)"*) FAILURES="$FAILURES clean-fixture-reported-findings" ;;
+esac
+
+DIRTY_OUT=$(run_lint "$DIRTY")
+DIRTY_RC=$?
+CHECKED=$((CHECKED + 1))
+
+if [ "$DIRTY_RC" -eq 124 ] || [ "$DIRTY_RC" -eq 137 ]; then
+    printf 'ERROR - nothing was checked (dirty fixture timed out; host may be saturated)\n'
+    exit 2
+fi
+
+note_crash dirty "$DIRTY_RC"
+note_semantic dirty "$DIRTY_OUT"
+case "$DIRTY_OUT" in
+    *"RAW-RT-001"*) : ;;
+    *) FAILURES="$FAILURES dirty-fixture-missed-RAW-RT-001" ;;
+esac
+
+DUP_OUT=$(run_lint "$DUP")
+DUP_RC=$?
+CHECKED=$((CHECKED + 1))
+
+if [ "$DUP_RC" -eq 124 ] || [ "$DUP_RC" -eq 137 ]; then
+    printf 'ERROR - nothing was checked (dup fixture timed out; host may be saturated)\n'
+    exit 2
+fi
+
+note_crash dup "$DUP_RC"
+note_semantic dup "$DUP_OUT"
+case "$DUP_OUT" in
+    *"unnamed_duplicate_typed_args"*) : ;;
+    *) FAILURES="$FAILURES dup-fixture-missed-unnamed_duplicate_typed_args" ;;
+esac
+
+UI_OUT=$(run_lint "$UI")
+UI_RC=$?
+CHECKED=$((CHECKED + 1))
+
+if [ "$UI_RC" -eq 124 ] || [ "$UI_RC" -eq 137 ]; then
+    printf 'ERROR - nothing was checked (ui fixture timed out; host may be saturated)\n'
+    exit 2
+fi
+
+note_crash ui "$UI_RC"
+note_semantic ui "$UI_OUT"
+case "$UI_OUT" in
+    *"UI001"*) : ;;
+    *) FAILURES="$FAILURES ui-fixture-missed-UI001" ;;
+esac
+
+LAYER_OUT=$(run_lint "$LAYER")
+LAYER_RC=$?
+CHECKED=$((CHECKED + 1))
+
+if [ "$LAYER_RC" -eq 124 ] || [ "$LAYER_RC" -eq 137 ]; then
+    printf 'ERROR - nothing was checked (layer fixture timed out; host may be saturated)\n'
+    exit 2
+fi
+
+note_crash layer "$LAYER_RC"
+note_semantic layer "$LAYER_OUT"
+case "$LAYER_OUT" in
+    *"Lint passed"*|*"error(s), "*) : ;;
+    *) FAILURES="$FAILURES layer-fixture-no-verdict" ;;
+esac
+
+# A real tracked src/compiler file (6 lines, compiler.* star imports only):
+# lint must reach a verdict on the actual tree, not just on tmp fixtures.
+TRACKED="src/compiler/80.driver/driver_pipeline.spl"
+if [ ! -f "$TRACKED" ]; then
+    printf 'ERROR - nothing was checked (tracked fixture %s missing)\n' "$TRACKED"
+    exit 2
+fi
+TRACKED_OUT=$(run_lint "$TRACKED")
+TRACKED_RC=$?
+CHECKED=$((CHECKED + 1))
+
+if [ "$TRACKED_RC" -eq 124 ] || [ "$TRACKED_RC" -eq 137 ]; then
+    printf 'ERROR - nothing was checked (tracked fixture timed out; host may be saturated)\n'
+    exit 2
+fi
+
+note_crash tracked "$TRACKED_RC"
+note_semantic tracked "$TRACKED_OUT"
+case "$TRACKED_OUT" in
+    *"Lint passed"*|*"error(s), "*) : ;;
+    *) FAILURES="$FAILURES tracked-fixture-no-verdict" ;;
+esac
+
+if [ "$SELFTEST" -eq 1 ]; then
+    # The selftest is the discrimination proof: the two fixtures must NOT
+    # produce the same verdict. If they do, the oracle is inert.
+    if [ "$CLEAN_OUT" = "$DIRTY_OUT" ] || [ "$CLEAN_OUT" = "$DUP_OUT" ] || [ "$CLEAN_OUT" = "$UI_OUT" ]; then
+        printf 'FAIL - selftest: clean and dirty fixtures produced identical output; oracle is inert\n'
+        exit 1
+    fi
+fi
+
+if [ "$CHECKED" -eq 0 ]; then
+    printf 'ERROR - nothing was checked\n'
+    exit 2
+fi
+
+if [ -n "$FAILURES" ]; then
+    printf 'FAIL - %s fixture(s) linted via %s, defects:%s\n' "$CHECKED" "$BINARY" "$FAILURES"
+    exit 1
+fi
+
+printf 'PASS - %s fixture(s) linted, pure-Simple lint_entry.spl executed and its findings discriminate (%s)\n' \
+    "$CHECKED" "$BINARY"
+exit 0

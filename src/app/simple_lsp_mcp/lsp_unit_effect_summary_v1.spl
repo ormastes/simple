@@ -1,0 +1,884 @@
+# Pure-Simple LSP hover enrichment and SDN summary for unified `unit`
+# declarations and function/method effect classifications (Stronger Types P6).
+#
+# Extracts:
+#   - Unified `unit` declarations (`unit Name: Base [as suffix] [where ... | in ...]`
+#     and derived `unit Name = Lhs op Rhs`)
+#   - Function/method effect summaries (`pure`, `io`, `async`, `unsafe`, `ffi`,
+#     or fail-closed `unknown` when unresolved/dynamic)
+#
+# Text operations stay strictly in the character-iteration / `.len()` family
+# (never mixing `byte_len` / `substring` / `byte_at`) to preserve UTF-8 safety
+# and pass `check-text-len-unit-mix.shs`.
+
+struct _UnitSummaryEntryV1:
+    name: text
+    kind: text
+    base_type: text
+    suffix: text
+    constraint: text
+    is_public: bool
+    line_num: i64
+
+struct _FnSummaryEntryV1:
+    name: text
+    kind: text
+    start_line: i64
+    end_line: i64
+    has_pure_attr: bool
+    has_unsafe: bool
+    has_ffi: bool
+    has_async: bool
+    has_io: bool
+    has_unresolved: bool
+    local_callees: [text]
+    effects_text: text
+    proven: bool
+
+fn _is_ws(ch: text) -> bool:
+    ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
+
+fn _is_ident_start(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+
+fn _is_ident_char(ch: text) -> bool:
+    _is_ident_start(ch) or (ch >= "0" and ch <= "9")
+
+fn _is_upper_char(ch: text) -> bool:
+    ch >= "A" and ch <= "Z"
+
+fn _to_chars(s: text) -> [text]:
+    var out: [text] = []
+    for ch in s:
+        out.push(ch)
+    out
+
+fn _chars_slice(chars: [text], start: i64, end: i64) -> text:
+    var parts: [text] = []
+    var i = if start < 0: 0 else: start
+    val n = chars.len()
+    val lim = if end > n: n else: end
+    while i < lim:
+        parts.push(chars[i])
+        i = i + 1
+    parts.join("")
+
+fn _text_slice(s: text, start: i64, end: i64) -> text:
+    _chars_slice(_to_chars(s), start, end)
+
+fn _list_contains_text(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+fn _push_unique_text(items: [text], value: text) -> [text]:
+    if value == "" or _list_contains_text(items, value):
+        return items
+    var out = items
+    out.push(value)
+    out
+
+fn _line_indent(raw: text) -> i64:
+    var n: i64 = 0
+    for ch in raw:
+        if ch == " ":
+            n = n + 1
+        elif ch == "\t":
+            n = n + 4
+        else:
+            break
+    n
+
+fn _strip_line_comment(raw: text) -> text:
+    val chars = _to_chars(raw)
+    val n = chars.len()
+    var i: i64 = 0
+    var in_quote = ""
+    var escaped = false
+    while i < n:
+        val ch = chars[i]
+        if in_quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == in_quote:
+                in_quote = ""
+        else:
+            if ch == "\"" or ch == "'":
+                in_quote = ch
+            elif ch == "#":
+                return _chars_slice(chars, 0, i)
+        i = i + 1
+    raw
+
+fn _strip_strings_and_comments(raw: text) -> text:
+    val chars = _to_chars(raw)
+    val n = chars.len()
+    var out: [text] = []
+    var i: i64 = 0
+    var in_quote = ""
+    var escaped = false
+    while i < n:
+        val ch = chars[i]
+        if in_quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == in_quote:
+                out.push(ch)
+                in_quote = ""
+        else:
+            if ch == "#":
+                break
+            elif ch == "\"" or ch == "'":
+                in_quote = ch
+                out.push(ch)
+            else:
+                out.push(ch)
+        i = i + 1
+    out.join("")
+
+fn _strip_visibility_prefix(trimmed: text) -> (text, bool):
+    if trimmed.starts_with("pub "):
+        return (_text_slice(trimmed, 4, trimmed.len()).trim(), true)
+    if trimmed.starts_with("pub("):
+        val chars = _to_chars(trimmed)
+        val n = chars.len()
+        var i: i64 = 4
+        while i < n:
+            if chars[i] == ")":
+                val rest = _chars_slice(chars, i + 1, n).trim()
+                return (rest, true)
+            i = i + 1
+    (trimmed, false)
+
+fn _read_leading_ident(s: text) -> (text, text):
+    val trimmed = s.trim()
+    val chars = _to_chars(trimmed)
+    val n = chars.len()
+    if n == 0 or not _is_ident_start(chars[0]):
+        return ("", trimmed)
+    var i: i64 = 1
+    while i < n and _is_ident_char(chars[i]):
+        i = i + 1
+    val ident = _chars_slice(chars, 0, i)
+    val rest = _chars_slice(chars, i, n).trim()
+    (ident, rest)
+
+fn _split_top_level_tokens(s: text) -> ([text], [i64]):
+    val chars = _to_chars(s)
+    val n = chars.len()
+    var toks: [text] = []
+    var starts: [i64] = []
+    var i: i64 = 0
+    var paren_d: i64 = 0
+    var bracket_d: i64 = 0
+    var angle_d: i64 = 0
+    var in_quote = ""
+    var escaped = false
+    var tok_start: i64 = -1
+    while i < n:
+        val ch = chars[i]
+        if in_quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == in_quote:
+                in_quote = ""
+            i = i + 1
+            continue
+        if ch == "\"" or ch == "'":
+            if tok_start < 0:
+                tok_start = i
+            in_quote = ch
+            i = i + 1
+            continue
+        val at_top = paren_d == 0 and bracket_d == 0 and angle_d == 0
+        if at_top and _is_ws(ch):
+            if tok_start >= 0:
+                toks.push(_chars_slice(chars, tok_start, i))
+                starts.push(tok_start)
+                tok_start = -1
+            i = i + 1
+            continue
+        if tok_start < 0:
+            tok_start = i
+        if ch == "(":
+            paren_d = paren_d + 1
+        elif ch == ")" and paren_d > 0:
+            paren_d = paren_d - 1
+        elif ch == "[":
+            bracket_d = bracket_d + 1
+        elif ch == "]" and bracket_d > 0:
+            bracket_d = bracket_d - 1
+        elif ch == "<":
+            angle_d = angle_d + 1
+        elif ch == ">" and angle_d > 0:
+            angle_d = angle_d - 1
+        i = i + 1
+    if tok_start >= 0:
+        toks.push(_chars_slice(chars, tok_start, n))
+        starts.push(tok_start)
+    (toks, starts)
+
+fn _parse_unit_line(raw_line: text, line_num: i64) -> _UnitSummaryEntryV1?:
+    val clean = _strip_line_comment(raw_line).trim()
+    if clean == "":
+        return None
+    val (after_vis, is_pub) = _strip_visibility_prefix(clean)
+    if not after_vis.starts_with("unit "):
+        return None
+    val after_kw = _text_slice(after_vis, 5, after_vis.len()).trim()
+    val (u_name, after_name) = _read_leading_ident(after_kw)
+    if u_name == "":
+        return None
+    if after_name.starts_with("="):
+        val derived_expr = _text_slice(after_name, 1, after_name.len()).trim()
+        if derived_expr == "":
+            return None
+        return Some(_UnitSummaryEntryV1(
+            name: u_name,
+            kind: "derived",
+            base_type: derived_expr,
+            suffix: "",
+            constraint: "",
+            is_public: is_pub,
+            line_num: line_num
+        ))
+    if not after_name.starts_with(":"):
+        return None
+    val rhs = _text_slice(after_name, 1, after_name.len()).trim()
+    if rhs == "":
+        return None
+    val (toks, starts) = _split_top_level_tokens(rhs)
+    if toks.len() == 0:
+        return None
+    val base_type = toks[0]
+    var suffix = ""
+    var constraint = ""
+    var idx: i64 = 1
+    if idx + 1 < toks.len() and toks[idx] == "as":
+        suffix = toks[idx + 1]
+        idx = idx + 2
+    if idx < toks.len():
+        if toks[idx] == "where" or toks[idx] == "in":
+            val c_start = starts[idx]
+            constraint = _text_slice(rhs, c_start, rhs.len()).trim()
+    val u_kind = if constraint != "": "constrained" else: "nominal"
+    Some(_UnitSummaryEntryV1(
+        name: u_name,
+        kind: u_kind,
+        base_type: base_type,
+        suffix: suffix,
+        constraint: constraint,
+        is_public: is_pub,
+        line_num: line_num
+    ))
+
+fn _parse_fn_header_prefix(trimmed: text) -> (bool, bool, bool, text, text):
+    # Returns (matched, is_extern, is_async, fn_kw, after_kw)
+    var cur = trimmed
+    var is_extern = false
+    var is_async = false
+    if cur.starts_with("extern "):
+        is_extern = true
+        cur = _text_slice(cur, 7, cur.len()).trim()
+    elif cur.starts_with("async "):
+        is_async = true
+        cur = _text_slice(cur, 6, cur.len()).trim()
+    if cur.starts_with("static "):
+        cur = _text_slice(cur, 7, cur.len()).trim()
+    if cur.starts_with("fn "):
+        return (true, is_extern, is_async, "fn", _text_slice(cur, 3, cur.len()).trim())
+    if cur.starts_with("me "):
+        return (true, is_extern, is_async, "me", _text_slice(cur, 3, cur.len()).trim())
+    (false, false, false, "", "")
+
+fn _find_matching_paren_and_colon(sig: text) -> (i64, i64, i64):
+    # Returns (open_paren_idx, close_paren_idx, body_colon_idx) in character indices, -1 if missing.
+    val chars = _to_chars(sig)
+    val n = chars.len()
+    var i: i64 = 0
+    var open_idx: i64 = -1
+    var close_idx: i64 = -1
+    var colon_idx: i64 = -1
+    var pd: i64 = 0
+    var in_quote = ""
+    var escaped = false
+    while i < n:
+        val ch = chars[i]
+        if in_quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == in_quote:
+                in_quote = ""
+            i = i + 1
+            continue
+        if ch == "\"" or ch == "'":
+            in_quote = ch
+        elif ch == "(":
+            if open_idx < 0:
+                open_idx = i
+            pd = pd + 1
+        elif ch == ")":
+            if pd > 0:
+                pd = pd - 1
+                if pd == 0 and close_idx < 0:
+                    close_idx = i
+        elif ch == ":" and close_idx >= 0 and pd == 0:
+            colon_idx = i
+            break
+        i = i + 1
+    (open_idx, close_idx, colon_idx)
+
+fn _extract_param_names(params_text: text) -> [text]:
+    var out: [text] = []
+    if params_text.trim() == "":
+        return out
+    val chars = _to_chars(params_text)
+    val n = chars.len()
+    var i: i64 = 0
+    var seg_start: i64 = 0
+    var pd: i64 = 0
+    var bd: i64 = 0
+    var ad: i64 = 0
+    var in_quote = ""
+    var escaped = false
+    while i <= n:
+        var at_sep = false
+        if i == n:
+            at_sep = true
+        else:
+            val ch = chars[i]
+            if in_quote != "":
+                if escaped:
+                    escaped = false
+                elif ch == "\\":
+                    escaped = true
+                elif ch == in_quote:
+                    in_quote = ""
+            else:
+                if ch == "\"" or ch == "'":
+                    in_quote = ch
+                elif ch == "(":
+                    pd = pd + 1
+                elif ch == ")" and pd > 0:
+                    pd = pd - 1
+                elif ch == "[":
+                    bd = bd + 1
+                elif ch == "]" and bd > 0:
+                    bd = bd - 1
+                elif ch == "<":
+                    ad = ad + 1
+                elif ch == ">" and ad > 0:
+                    ad = ad - 1
+                elif ch == "," and pd == 0 and bd == 0 and ad == 0:
+                    at_sep = true
+        if at_sep:
+            val seg = _chars_slice(chars, seg_start, i).trim()
+            val (p_name, _rest) = _read_leading_ident(seg)
+            if p_name != "" and p_name != "self":
+                out = _push_unique_text(out, p_name)
+            seg_start = i + 1
+        i = i + 1
+    out
+
+fn _is_control_or_decl_kw(name: text) -> bool:
+    name == "if" or name == "elif" or name == "else" or name == "while" or
+        name == "for" or name == "match" or name == "case" or name == "return" or
+        name == "not" or name == "and" or name == "or" or name == "assert" or
+        name == "expect" or name == "unsafe" or name == "danger" or
+        name == "await" or name == "spawn" or name == "asm" or name == "fn" or
+        name == "me" or name == "struct" or name == "class" or name == "enum" or
+        name == "unit" or name == "val" or name == "var"
+
+fn _is_io_fn(name: text) -> bool:
+    name == "print" or name == "println" or name == "eprint" or name == "eprintln" or
+        name == "print_raw" or name == "input" or name == "read_line" or
+        name == "stderr_write" or name == "stdout_flush" or name == "stderr_flush" or
+        name == "file_read" or name == "file_read_text" or name == "file_read_bytes" or
+        name == "file_write" or name == "file_write_text" or name == "file_append" or
+        name == "file_exists" or name == "file_delete" or name == "file_create" or
+        name == "file_create_exclusive" or name == "file_stat" or name == "file_size" or
+        name == "file_copy" or name == "file_rename" or
+        name == "dir_list" or name == "dir_create" or name == "dir_create_all" or
+        name == "dir_exists" or name == "dir_remove" or name == "dir_remove_all" or
+        name == "dir_walk" or name == "env_get" or name == "env_get_or" or
+        name == "env_set" or name == "env_unset" or name == "cwd" or
+        name == "process_run" or name == "process_run_timeout" or name == "process_run_bounded" or
+        name == "process_spawn" or name == "process_spawn_async" or name == "process_wait" or
+        name == "process_kill" or name == "shell" or name == "shell_output" or
+        name == "shell_output_default" or name == "tcp_connect" or name == "tcp_listen" or
+        name == "tcp_accept" or name == "udp_bind" or name == "http_get" or
+        name == "http_post" or name == "socket_connect"
+
+fn _is_pure_builtin(name: text) -> bool:
+    name == "str" or name == "int" or name == "float" or name == "bool" or
+        name == "abs" or name == "min" or name == "max" or name == "range" or
+        name == "len" or name == "chr" or name == "ord" or name == "Ok" or
+        name == "Err" or name == "Some" or name == "None" or name == "pass"
+
+fn _is_pure_method(name: text) -> bool:
+    name == "len" or name == "trim" or name == "trim_start" or name == "trim_end" or
+        name == "starts_with" or name == "ends_with" or name == "contains" or
+        name == "split" or name == "join" or name == "replace" or name == "to_string" or
+        name == "to_lower" or name == "to_upper" or name == "push" or name == "pop" or
+        name == "is_empty" or name == "is_some" or name == "is_none" or
+        name == "unwrap" or name == "unwrap_or" or name == "first" or name == "last" or
+        name == "reverse" or name == "chars" or name == "bytes" or name == "keys" or
+        name == "values" or name == "contains_key" or name == "abs" or name == "min" or
+        name == "max" or name == "clamp" or name == "floor" or name == "ceil" or
+        name == "round" or name == "sqrt"
+
+fn _is_ffi_symbol(name: text) -> bool:
+    name.starts_with("rt_") or name.starts_with("_sffi_") or name.starts_with("spl_")
+
+fn _scan_stripped_body_line(
+    code: text,
+    param_names: [text],
+    local_fn_names: [text],
+    has_unsafe: bool,
+    has_ffi: bool,
+    has_async: bool,
+    has_io: bool,
+    has_unresolved: bool,
+    local_callees: [text]
+) -> (bool, bool, bool, bool, bool, [text]):
+    var n_unsafe = has_unsafe
+    var n_ffi = has_ffi
+    var n_async = has_async
+    var n_io = has_io
+    var n_unres = has_unresolved
+    var callees = local_callees
+
+    val trimmed = code.trim()
+    if trimmed == "":
+        return (n_unsafe, n_ffi, n_async, n_io, n_unres, callees)
+
+    if trimmed.contains("unsafe:") or trimmed.contains("unsafe(") or trimmed.contains("danger:") or trimmed.contains("asm:") or trimmed.contains("asm(") or trimmed.contains("asm assert"):
+        n_unsafe = true
+        if trimmed.contains("unsafe(") and trimmed.contains("ffi"):
+            n_ffi = true
+
+    if trimmed.starts_with("await ") or trimmed.contains(" await ") or trimmed.contains("await(") or trimmed.contains(".await"):
+        n_async = true
+    if trimmed.starts_with("spawn ") or trimmed.contains(" spawn ") or trimmed.contains("spawn(") or trimmed.contains("actor_spawn("):
+        n_async = true
+
+    # Scan identifier tokens followed by `(` (and optional `recv.` prefix).
+    val chars = _to_chars(code)
+    val n = chars.len()
+    var i: i64 = 0
+    while i < n:
+        val ch = chars[i]
+        if _is_ident_start(ch):
+            val start = i
+            var j = i + 1
+            while j < n and _is_ident_char(chars[j]):
+                j = j + 1
+            val ident = _chars_slice(chars, start, j)
+            var prev_dot = false
+            var recv_name = ""
+            if start > 0 and chars[start - 1] == ".":
+                prev_dot = true
+                var r_end = start - 1
+                var r_start = r_end
+                while r_start > 0 and _is_ident_char(chars[r_start - 1]):
+                    r_start = r_start - 1
+                if r_start < r_end:
+                    recv_name = _chars_slice(chars, r_start, r_end)
+
+            var k = j
+            while k < n and (chars[k] == " " or chars[k] == "\t"):
+                k = k + 1
+            val is_call = k < n and chars[k] == "("
+            if is_call and not _is_control_or_decl_kw(ident):
+                if _is_ffi_symbol(ident):
+                    n_ffi = true
+                elif _is_io_fn(ident):
+                    n_io = true
+                elif prev_dot:
+                    if recv_name == "self" and _list_contains_text(local_fn_names, ident):
+                        callees = _push_unique_text(callees, ident)
+                    elif _is_pure_method(ident):
+                        pass
+                    else:
+                        n_unres = true
+                else:
+                    if _list_contains_text(param_names, ident):
+                        n_unres = true
+                    elif _list_contains_text(local_fn_names, ident):
+                        callees = _push_unique_text(callees, ident)
+                    elif _is_pure_builtin(ident):
+                        pass
+                    elif _is_upper_char(_chars_slice(chars, start, start + 1)):
+                        pass
+                    else:
+                        n_unres = true
+            i = j
+        else:
+            i = i + 1
+
+    (n_unsafe, n_ffi, n_async, n_io, n_unres, callees)
+
+fn _strip_body_lines_with_docstrings(raw_lines: [text]) -> [text]:
+    var out: [text] = []
+    var in_doc = ""
+    for raw in raw_lines:
+        val chars = _to_chars(raw)
+        val n = chars.len()
+        var line_out: [text] = []
+        var i: i64 = 0
+        var in_q = ""
+        var esc = false
+        while i < n:
+            if in_doc != "":
+                if i + 2 < n and _chars_slice(chars, i, i + 3) == in_doc:
+                    in_doc = ""
+                    i = i + 3
+                else:
+                    i = i + 1
+                continue
+            val ch = chars[i]
+            if in_q != "":
+                if esc:
+                    esc = false
+                elif ch == "\\":
+                    esc = true
+                elif ch == in_q:
+                    line_out.push(ch)
+                    in_q = ""
+                i = i + 1
+                continue
+            if i + 2 < n:
+                val q3 = _chars_slice(chars, i, i + 3)
+                if q3 == "\"\"\"" or q3 == "'''":
+                    in_doc = q3
+                    i = i + 3
+                    continue
+            if ch == "#":
+                break
+            if ch == "\"" or ch == "'":
+                in_q = ch
+                line_out.push(ch)
+                i = i + 1
+                continue
+            line_out.push(ch)
+            i = i + 1
+        out.push(line_out.join(""))
+    out
+
+fn _analyze_source(source: text) -> ([_UnitSummaryEntryV1], [_FnSummaryEntryV1]):
+    val raw_lines = source.split("\n")
+    val n_lines = raw_lines.len()
+
+    var units: [_UnitSummaryEntryV1] = []
+    # Collect raw function blocks first so second pass has full local_fn_names.
+    var fn_names: [text] = []
+    var fn_kinds: [text] = []
+    var fn_starts: [i64] = []
+    var fn_ends: [i64] = []
+    var fn_params_list: [text] = []
+    var fn_decs_list: [text] = []
+    var fn_bodies_list: [text] = []
+    var fn_extern_flags: [bool] = []
+    var fn_async_flags: [bool] = []
+
+    var pending_decs: [text] = []
+    var in_doc = ""
+    var idx: i64 = 0
+    while idx < n_lines:
+        val raw = raw_lines[idx]
+        val trimmed = raw.trim()
+        if in_doc != "":
+            if trimmed.contains(in_doc):
+                in_doc = ""
+            idx = idx + 1
+            continue
+        if trimmed == "":
+            idx = idx + 1
+            continue
+        if trimmed.starts_with("#"):
+            idx = idx + 1
+            continue
+        if trimmed.starts_with("\"\"\"") or trimmed.starts_with("'''"):
+            val q3 = _text_slice(trimmed, 0, 3)
+            val rest_doc = _text_slice(trimmed, 3, trimmed.len())
+            if not rest_doc.contains(q3):
+                in_doc = q3
+            idx = idx + 1
+            continue
+
+        if trimmed.starts_with("@"):
+            pending_decs.push(trimmed)
+            idx = idx + 1
+            continue
+
+        val maybe_unit = _parse_unit_line(raw, idx + 1)
+        if maybe_unit.?:
+            units.push(maybe_unit.unwrap())
+            pending_decs = []
+            idx = idx + 1
+            continue
+
+        val clean = _strip_line_comment(raw).trim()
+        val (after_vis, _is_pub) = _strip_visibility_prefix(clean)
+        val (is_fn_hdr, is_extern, is_async, fn_kw, after_kw) = _parse_fn_header_prefix(after_vis)
+        if is_fn_hdr:
+            val fn_indent = _line_indent(raw)
+            val start_line = idx + 1
+            val (fn_name, _after_name) = _read_leading_ident(after_kw)
+            if fn_name != "":
+                var sig_acc = after_kw
+                var hdr_end_idx = idx
+                var (op, cp, colon_idx) = _find_matching_paren_and_colon(sig_acc)
+                while hdr_end_idx + 1 < n_lines and (cp < 0 or (not is_extern and colon_idx < 0)):
+                    hdr_end_idx = hdr_end_idx + 1
+                    val next_clean = _strip_line_comment(raw_lines[hdr_end_idx]).trim()
+                    sig_acc = sig_acc + " " + next_clean
+                    val res = _find_matching_paren_and_colon(sig_acc)
+                    op = res.0
+                    cp = res.1
+                    colon_idx = res.2
+
+                var params_text = ""
+                if op >= 0 and cp > op:
+                    params_text = _text_slice(sig_acc, op + 1, cp)
+
+                var body_lines: [text] = []
+                var end_line = hdr_end_idx + 1
+                if not is_extern:
+                    if colon_idx >= 0 and colon_idx + 1 < sig_acc.len():
+                        val inline_body = _text_slice(sig_acc, colon_idx + 1, sig_acc.len()).trim()
+                        if inline_body != "":
+                            body_lines.push(inline_body)
+                    var scan_idx = hdr_end_idx + 1
+                    while scan_idx < n_lines:
+                        val b_raw = raw_lines[scan_idx]
+                        val b_trim = b_raw.trim()
+                        if b_trim == "" or b_trim.starts_with("#"):
+                            scan_idx = scan_idx + 1
+                            continue
+                        if _line_indent(b_raw) <= fn_indent:
+                            break
+                        body_lines.push(b_raw)
+                        end_line = scan_idx + 1
+                        scan_idx = scan_idx + 1
+
+                val full_kind = if is_extern: "extern " + fn_kw elif is_async: "async " + fn_kw else: fn_kw
+                fn_names.push(fn_name)
+                fn_kinds.push(full_kind)
+                fn_starts.push(start_line)
+                fn_ends.push(end_line)
+                fn_params_list.push(params_text)
+                fn_decs_list.push(pending_decs.join("\n"))
+                fn_bodies_list.push(body_lines.join("\n"))
+                fn_extern_flags.push(is_extern)
+                fn_async_flags.push(is_async)
+                pending_decs = []
+                idx = if is_extern: hdr_end_idx + 1 else: end_line
+                continue
+
+        pending_decs = []
+        idx = idx + 1
+
+    # Second pass: analyze bodies against known local function names.
+    var fns: [_FnSummaryEntryV1] = []
+    var fi: i64 = 0
+    while fi < fn_names.len():
+        val decs_raw = fn_decs_list[fi]
+        val is_ext = fn_extern_flags[fi]
+        val is_asy = fn_async_flags[fi]
+
+        var has_pure_attr = decs_raw.contains("@pure")
+        var has_unsafe = decs_raw.contains("@unsafe")
+        var has_ffi = is_ext or (decs_raw.contains("@representation_boundary") and decs_raw.contains("ffi")) or (has_unsafe and decs_raw.contains("ffi"))
+        var has_async = is_asy
+        var has_io = decs_raw.contains("@io") or decs_raw.contains("@effects(io)")
+        var has_unresolved = false
+        var local_callees: [text] = []
+
+        if not is_ext:
+            val p_names = _extract_param_names(fn_params_list[fi])
+            val body_raw_lines = fn_bodies_list[fi].split("\n")
+            val stripped_lines = _strip_body_lines_with_docstrings(body_raw_lines)
+            for sline in stripped_lines:
+                val res = _scan_stripped_body_line(
+                    sline, p_names, fn_names,
+                    has_unsafe, has_ffi, has_async, has_io, has_unresolved, local_callees
+                )
+                has_unsafe = res.0
+                has_ffi = res.1
+                has_async = res.2
+                has_io = res.3
+                has_unresolved = res.4
+                local_callees = res.5
+
+        fns.push(_FnSummaryEntryV1(
+            name: fn_names[fi],
+            kind: fn_kinds[fi],
+            start_line: fn_starts[fi],
+            end_line: fn_ends[fi],
+            has_pure_attr: has_pure_attr,
+            has_unsafe: has_unsafe,
+            has_ffi: has_ffi,
+            has_async: has_async,
+            has_io: has_io,
+            has_unresolved: has_unresolved,
+            local_callees: local_callees,
+            effects_text: "",
+            proven: false
+        ))
+        fi = fi + 1
+
+    # Fixed-point propagation across local function calls (bounded by fns.len()).
+    val fn_count = fns.len()
+    var iter: i64 = 0
+    while iter < fn_count:
+        var changed = false
+        var ci: i64 = 0
+        while ci < fn_count:
+            var entry = fns[ci]
+            for cname in entry.local_callees:
+                for target in fns:
+                    if target.name == cname:
+                        if target.has_unsafe and not entry.has_unsafe:
+                            entry.has_unsafe = true
+                            changed = true
+                        if target.has_ffi and not entry.has_ffi:
+                            entry.has_ffi = true
+                            changed = true
+                        if target.has_async and not entry.has_async:
+                            entry.has_async = true
+                            changed = true
+                        if target.has_io and not entry.has_io:
+                            entry.has_io = true
+                            changed = true
+                        if target.has_unresolved and not entry.has_unresolved:
+                            entry.has_unresolved = true
+                            changed = true
+            fns[ci] = entry
+            ci = ci + 1
+        if not changed:
+            break
+        iter = iter + 1
+
+    # Finalize canonical effect summary string and proven flag.
+    var oi: i64 = 0
+    while oi < fn_count:
+        var entry = fns[oi]
+        var tags: [text] = []
+        if entry.has_unsafe:
+            tags.push("unsafe")
+        if entry.has_ffi:
+            tags.push("ffi")
+        if entry.has_async:
+            tags.push("async")
+        if entry.has_io:
+            tags.push("io")
+        if tags.len() == 0:
+            if entry.has_unresolved:
+                entry.effects_text = "unknown"
+                entry.proven = false
+            else:
+                entry.effects_text = "pure"
+                entry.proven = true
+        else:
+            entry.effects_text = tags.join(", ")
+            entry.proven = not entry.has_unresolved
+        fns[oi] = entry
+        oi = oi + 1
+
+    (units, fns)
+
+fn _format_unit_hover_lines(u: _UnitSummaryEntryV1) -> [text]:
+    var out: [text] = []
+    if u.kind == "derived":
+        out.push("Unit: {u.name} = {u.base_type}")
+    else:
+        out.push("Unit: {u.name} ({u.base_type})")
+    if u.suffix != "":
+        out.push("Unit Suffix: {u.suffix}")
+    if u.constraint != "":
+        out.push("Unit Constraint: {u.constraint}")
+    out
+
+fn _format_fn_hover_lines(f: _FnSummaryEntryV1) -> [text]:
+    ["Effect: {f.effects_text}"]
+
+# @allow(primitive_api): 1-based cursor line number matching lsp_query_inproc.spl
+pub fn lsp_unit_effect_hover_lines(source: text, line_num: i64, sym: text) -> [text]:
+    if source == "" or sym == "":
+        return []
+    val (units, fns) = _analyze_source(source)
+
+    # Prefer exact line match first.
+    for u in units:
+        if u.name == sym and u.line_num == line_num:
+            return _format_unit_hover_lines(u)
+    for f in fns:
+        if f.name == sym and line_num >= f.start_line and line_num <= f.end_line:
+            return _format_fn_hover_lines(f)
+
+    # Fall back to matching declaration by symbol name anywhere in source
+    # (e.g. hovering a unit or function at a use/call site).
+    for u in units:
+        if u.name == sym:
+            return _format_unit_hover_lines(u)
+    for f in fns:
+        if f.name == sym:
+            return _format_fn_hover_lines(f)
+    []
+
+fn _sdn_escape(value: text) -> text:
+    var out: [text] = []
+    for ch in value:
+        if ch == "\\":
+            out.push("\\\\")
+        elif ch == "\"":
+            out.push("\\\"")
+        elif ch == "\n":
+            out.push("\\n")
+        elif ch == "\r":
+            out.push("\\r")
+        elif ch == "\t":
+            out.push("\\t")
+        else:
+            out.push(ch)
+    out.join("")
+
+pub fn lsp_unit_effect_sdn(source: text) -> text:
+    val (units, fns) = _analyze_source(source)
+    var lines: [text] = []
+    lines.push("unit_effect_summary_v1:")
+    lines.push("    unit_count: {units.len()}")
+    lines.push("    function_count: {fns.len()}")
+    lines.push("    units:")
+    for u in units:
+        lines.push("        {u.name}:")
+        lines.push("            line: {u.line_num}")
+        lines.push("            kind: \"{_sdn_escape(u.kind)}\"")
+        lines.push("            base_type: \"{_sdn_escape(u.base_type)}\"")
+        if u.suffix != "":
+            lines.push("            suffix: \"{_sdn_escape(u.suffix)}\"")
+        if u.constraint != "":
+            lines.push("            constraint: \"{_sdn_escape(u.constraint)}\"")
+        val pub_str = if u.is_public: "true" else: "false"
+        lines.push("            public: {pub_str}")
+    lines.push("    functions:")
+    for f in fns:
+        lines.push("        {f.name}:")
+        lines.push("            line: {f.start_line}")
+        lines.push("            kind: \"{_sdn_escape(f.kind)}\"")
+        lines.push("            effects: \"{_sdn_escape(f.effects_text)}\"")
+        val proven_str = if f.proven: "true" else: "false"
+        lines.push("            proven: {proven_str}")
+    lines.join("\n")
+
+export lsp_unit_effect_hover_lines, lsp_unit_effect_sdn

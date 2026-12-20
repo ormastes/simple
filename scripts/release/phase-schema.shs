@@ -1,0 +1,213 @@
+#!/bin/sh
+# Canonical Compiler Phase Schema (`simple-bootstrap-phase/1`) & Release Metadata Validator
+#
+# Implements Section 9.1–9.4 of
+# doc/03_plan/infra/workspace/workspace_directory_release_architecture.md:
+#   - Validates canonical phase/stage tokens (`phase1`..`phase4`, `stage5`, `payload`).
+#   - Translates legacy `PHASE=1..4` numbers ONLY when backed by producer lineage evidence;
+#     otherwise returns `legacy-unverified` (never relabels solely from old numbers).
+#   - Validates version/channel consistency in `release/version.sdn` against `VERSION`.
+#   - Validates authoritative license (`Apache-2.0` from `LICENSE`) parity across
+#     release workflow and registry package metadata.
+#   - Validates canonical flat GitHub release asset filenames.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)"
+
+usage() {
+    cat <<'EOF'
+Usage: sh scripts/release/phase-schema.shs <subcommand> [args...]
+
+Subcommands:
+  validate-phase <phase-or-stage>
+  translate-legacy <legacy-phase-num> [producer-digest] [producer-phase]
+  validate-asset-name <filename>
+  check-repo [--root <dir>]
+  --self-test
+EOF
+}
+
+validate_phase() {
+    _p="$1"
+    case "$_p" in
+        phase1|phase2|phase3|phase4|stage5|payload)
+            printf 'schema=simple-bootstrap-phase/1 phase=%s status=valid\n' "$_p"
+            return 0
+            ;;
+        *)
+            echo "phase-schema: ERROR: invalid phase/stage token '$_p' (expected phase1|phase2|phase3|phase4|stage5|payload)" >&2
+            return 1
+            ;;
+    esac
+}
+
+# Translate legacy PHASE=1..4 using producer evidence ONLY; never relabel blindly.
+translate_legacy() {
+    _legacy="$1"
+    _producer_digest="${2:-}"
+    _producer_phase="${3:-}"
+
+    case "$_legacy" in
+        1|2|3|4) ;;
+        *)
+            echo "phase-schema: ERROR: unrecognized legacy PHASE value '$_legacy'" >&2
+            return 1
+            ;;
+    esac
+
+    if [ -z "$_producer_digest" ] || ! printf '%s\n' "$_producer_digest" | grep -Eq '^[0-9a-f]{64}$'; then
+        printf 'schema=simple-bootstrap-phase/1 legacy=%s canonical=legacy-unverified reason=missing_producer_digest\n' "$_legacy"
+        return 0
+    fi
+
+    case "$_producer_phase" in
+        rust-seed)
+            printf 'schema=simple-bootstrap-phase/1 legacy=%s canonical=phase2 producer_digest=%s\n' "$_legacy" "$_producer_digest"
+            ;;
+        phase1)
+            printf 'schema=simple-bootstrap-phase/1 legacy=%s canonical=phase2 producer_digest=%s\n' "$_legacy" "$_producer_digest"
+            ;;
+        phase2)
+            printf 'schema=simple-bootstrap-phase/1 legacy=%s canonical=phase3 producer_digest=%s\n' "$_legacy" "$_producer_digest"
+            ;;
+        phase3)
+            printf 'schema=simple-bootstrap-phase/1 legacy=%s canonical=phase4 producer_digest=%s\n' "$_legacy" "$_producer_digest"
+            ;;
+        phase4)
+            printf 'schema=simple-bootstrap-phase/1 legacy=%s canonical=stage5 producer_digest=%s\n' "$_legacy" "$_producer_digest"
+            ;;
+        *)
+            printf 'schema=simple-bootstrap-phase/1 legacy=%s canonical=legacy-unverified reason=unknown_producer_phase\n' "$_legacy"
+            ;;
+    esac
+}
+
+validate_asset_name() {
+    _name="$1"
+    case "$_name" in
+        release-manifest.json|checksums.sha256)
+            printf 'asset=%s status=valid kind=metadata\n' "$_name"
+            return 0
+            ;;
+    esac
+    if printf '%s\n' "$_name" | grep -Eq '^[a-z0-9][a-z0-9-]*-[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?(-(a[0-9]{3,}))?(-(phase[1-4]|stage5|payload))?-[a-z0-9_]+-[a-z0-9_-]+(-(release|debug))?(-symbols)?\.(tar\.gz|zip|spk|sha256)$'; then
+        printf 'asset=%s status=valid kind=archive\n' "$_name"
+        return 0
+    fi
+    echo "phase-schema: ERROR: asset filename does not conform to canonical release identity grammar: $_name" >&2
+    return 1
+}
+
+check_repo() {
+    _root="$ROOT_DIR"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --root) shift; _root="$1" ;;
+            *) echo "phase-schema check-repo: unknown option: $1" >&2; exit 2 ;;
+        esac
+        shift
+    done
+
+    _fails=0
+
+    # 1. Verify release/version.sdn semver <-> channel consistency
+    _vsdn="$_root/release/version.sdn"
+    if [ ! -f "$_vsdn" ]; then
+        echo "phase-schema: FAIL: missing $_vsdn" >&2
+        return 2
+    fi
+    _semver=$(awk '$1 == "semver:" { print $2; exit }' "$_vsdn")
+    _channel=$(awk '$1 == "channel:" { print $2; exit }' "$_vsdn")
+    _expected_ch="stable"
+    case "$_semver" in
+        *-alpha.*) _expected_ch="alpha" ;;
+        *-beta.*) _expected_ch="beta" ;;
+        *-rc.*) _expected_ch="rc" ;;
+    esac
+    if [ "$_channel" != "$_expected_ch" ]; then
+        echo "phase-schema: FAIL: version/channel mismatch in $_vsdn (semver=$_semver expects channel=$_expected_ch, got $_channel)" >&2
+        _fails=$((_fails + 1))
+    fi
+
+    # 2. Verify LICENSE is Apache-2.0 and matches release.yml + registry packages
+    _lic="$_root/LICENSE"
+    if [ -f "$_lic" ] && grep -Fq "Apache License" "$_lic"; then
+        for _pkg in \
+            "$_root/tools/mcp-registry/package.json" \
+            "$_root/tools/lsp-mcp-registry/package.json"; do
+            if [ -f "$_pkg" ] && grep -Fq '"license": "MIT"' "$_pkg"; then
+                echo "phase-schema: FAIL: $_pkg declares MIT license while LICENSE is Apache-2.0" >&2
+                _fails=$((_fails + 1))
+            fi
+        done
+        if [ -f "$_root/.github/workflows/release.yml" ]; then
+            if grep -Eq -- '--license MIT|\*\*License\*\*: MIT|distributed under the MIT license' "$_root/.github/workflows/release.yml"; then
+                echo "phase-schema: FAIL: .github/workflows/release.yml contains stale MIT license metadata while LICENSE is Apache-2.0" >&2
+                _fails=$((_fails + 1))
+            fi
+        fi
+    fi
+
+    # 3. Verify release/support.sdn declares schema simple-release-support/2
+    if [ ! -f "$_root/release/support.sdn" ] || ! grep -Fq 'schema: simple-release-support/2' "$_root/release/support.sdn"; then
+        echo "phase-schema: FAIL: missing or unsupported release/support.sdn schema" >&2
+        _fails=$((_fails + 1))
+    fi
+
+    if [ "$_fails" -ne 0 ]; then
+        echo "phase-schema: FAIL ($_fails defect(s))"
+        return 1
+    fi
+    echo "phase-schema: PASS (version=$_semver channel=$_channel license=Apache-2.0 schema=simple-bootstrap-phase/1)"
+    return 0
+}
+
+self_test() {
+    validate_phase phase1 >/dev/null
+    validate_phase phase4 >/dev/null
+    validate_phase stage5 >/dev/null
+    validate_phase payload >/dev/null
+    if validate_phase phase9 >/dev/null 2>&1; then
+        echo "phase-schema selftest FAIL: phase9 should fail" >&2
+        exit 1
+    fi
+
+    _unv=$(translate_legacy 1)
+    case "$_unv" in
+        *canonical=legacy-unverified*) ;;
+        *) echo "phase-schema selftest FAIL: missing evidence must yield legacy-unverified (got $_unv)" >&2; exit 1 ;;
+    esac
+
+    _tr=$(translate_legacy 1 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" phase3)
+    case "$_tr" in
+        *canonical=phase4*) ;;
+        *) echo "phase-schema selftest FAIL: phase3 producer must translate to phase4 (got $_tr)" >&2; exit 1 ;;
+    esac
+
+    validate_asset_name "simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.zip" >/dev/null
+    validate_asset_name "simple-1.0.0-rc.1-phase4-x86_64-unknown-linux-gnu-debug-symbols.tar.gz" >/dev/null
+    validate_asset_name "simple-mcp-1.0.0-rc.1-stage5-x86_64-unknown-linux-gnu-release.tar.gz" >/dev/null
+    validate_asset_name "simple-sdk-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz" >/dev/null
+    validate_asset_name "release-manifest.json" >/dev/null
+    validate_asset_name "checksums.sha256" >/dev/null
+    if validate_asset_name "random-untyped-binary.bin" >/dev/null 2>&1; then
+        echo "phase-schema selftest FAIL: invalid asset name accepted" >&2
+        exit 1
+    fi
+
+    echo "phase-schema: selftest OK"
+}
+
+CMD="${1:-help}"
+if [ "$#" -gt 0 ]; then
+    shift
+fi
+case "$CMD" in
+    validate-phase) [ "$#" -eq 1 ] || { usage >&2; exit 2; }; validate_phase "$1" ;;
+    translate-legacy) [ "$#" -ge 1 ] || { usage >&2; exit 2; }; translate_legacy "$@" ;;
+    validate-asset-name) [ "$#" -eq 1 ] || { usage >&2; exit 2; }; validate_asset_name "$1" ;;
+    check-repo) check_repo "$@" ;;
+    --self-test) self_test ;;
+    -h|--help|help) usage ;;
+    *) echo "phase-schema: unknown subcommand: $CMD" >&2; exit 2 ;;
+esac

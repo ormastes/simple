@@ -1,0 +1,1798 @@
+use compiler.driver.driver_log_helpers.{log_compiler_message_v1}
+use compiler.driver.driver_source_parse_selected.*
+use compiler.common.cache_contract.directory_source_epoch_v2.{directory_source_epoch_advance_v2}
+use compiler.common.cache.visibility_manifest_policy_v1.{VisibilityManifestPolicyV1}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use compiler.driver.driver_entry_closure_core.{DriverEntryResolverIndexV1,
+    DriverEntryResolverOutcomeV1, DriverEntryResolverSelectionKindV1,
+    driver_required_bare_imports_v1, driver_missing_bare_import_error_v1,
+    driver_entry_resolver_index_prepare_v1, driver_resolve_relative_entry_import_indexed_v1}
+use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestReadV1,
+    VisibilityManifestEvidenceV1, visibility_manifest_reads_v1,
+    visibility_manifest_roots_valid_v1, visibility_manifest_reads_prevalidated_v1}
+use compiler.common.driver_source_file.{source_file_with_manifest_evidence_v1}
+# CompilerDriver phase-1 source loading.
+#
+# The main driver retains parsing, HIR, and later compilation phases.
+
+use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable, sosix_cwd}
+use std.io_runtime.{file_read_nullable, process_run}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
+    driver_admitted_epoch_task_active_v1, driver_admitted_epoch_entry_v1,
+    driver_admitted_epoch_error_v1}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_build.native_entry_closure_receipt.{native_source_admission_from_loaded_or_subset_v1, native_ordinary_source_admission_from_logical_v1, native_post_mir_source_admission_pack_v1,
+    native_post_mir_reuse_authority_pack_v2, native_ordinary_scv_file_worker_transport_allowed_v1}
+use compiler.driver.cache.native_source_interface_index.{
+    native_source_interface_index_from_sources_with_digests_v1}
+use compiler.common.driver_core_types.{SourceFile, source_file_authored_path}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+use compiler.driver.driver_build.native_source_root_handoff.{
+    native_source_root_paths_v1, native_source_root_loaded_owner_error_v1}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.frontend.frontend.{parse_full_frontend, parse_full_frontend_stage4_streaming}
+use compiler.driver.driver_entry_closure_core.{_driver_collect_requested_entry_source}
+use compiler.driver.driver_source_loading.{
+    driver_set_spec_prelude_entry,
+    _driver_module_name_from_path,
+    _driver_collect_sources,
+    _driver_collect_sources_via_find,
+    _driver_entry_import_dirname,
+    _driver_resolve_entry_import,
+    _driver_resolve_source_root_entry_import_from_v1,
+    driver_closure_file_from_selection_v1, driver_closure_native_owner_v1,
+    driver_closure_import_specs_v1, driver_closure_synthetic_spec_v1,
+    driver_closure_parity_error_v1, driver_closure_parity_exempt_v1,
+    _driver_collect_entry_import_source,
+    _driver_collect_explicit_compiler_source,
+    _driver_collect_frozen_compiler_source_v1,
+    _driver_physical_source_key,
+    driver_scratch_sha256_text_v1,
+    _driver_physical_source_key_strict_v1,
+    _driver_cached_entry_source_scan,
+    driver_entry_scan_cache_release,
+    driver_entry_sync_resolver_cwd_v1,
+    _driver_module_name_collision,
+    _driver_text_bucket_set_new,
+    _driver_unique_physical_sources
+}
+use compiler.driver.driver_preclosed_alias_authority_v2.{PreclosedAliasMapV2, preclosed_alias_map_open_v2, preclosed_alias_project_owner_v2, preclosed_alias_mapping_digest_v2}
+use compiler.driver.driver_preclosed_alias_index_v1.{driver_preclosed_source_aliases_authenticated_v2, driver_preclosed_source_aliases_indexed_v1,
+    preclosed_alias_index_enabled_v1, preclosed_alias_index_queue_v1, PRECLOSED_ALIAS_INDEX_ENV_V1}
+use compiler.common.library_mode_policy_v1.{library_mode_closure_digest_v1,
+    library_mode_options_error_v1, library_mode_import_key_v1}
+use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_selected_v1, driver_library_mode_resolve_v1,
+    driver_library_mode_native_owner_v1}
+use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_prepare_v1, driver_library_unit_import_check_v1}
+use compiler.driver.driver_phase_gates.{driver_explicit_source_entry, driver_streaming_surface_enabled}
+use compiler.driver.driver_build.native_group_request.{native_group_request_path_v1,
+    native_group_request_v1, native_group_source_paths_v1}
+use compiler.driver.driver_build.native_group_warm_route.{
+    native_group_warm_route_read_v1, native_group_warm_route_index_route_v1}
+use compiler.driver.driver_build.native_full_inventory_sources.{
+    native_full_inventory_source_paths_v1,
+    native_full_inventory_requires_cold_index_v1,
+    native_cold_entry_snapshot_path_v1, native_cold_source_roots_snapshot_v1}
+use compiler.driver.driver_build.native_entry_closure_owner.{
+    NativeEntryClosureRequestV1, native_entry_closure_request_driver_inputs_v1,
+    NativeEntryClosureDriverInputsV1, native_entry_closure_handoff_take_prepared_v1,
+    native_entry_closure_request_source_roots_v1,
+    native_entry_closure_request_snapshot_root_v1,
+    native_entry_closure_request_snapshot_id_v1}
+use compiler.driver.driver_build.native_entry_closure_receipt.{
+    NativeEntryClosureBindingV1, NativeEntryClosureSelectionV1}
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1}
+use compiler.common.cache.phase_compatibility_path_io.{
+    phase_compatibility_existing_artifact_io_v1}
+use compiler.driver.driver_log_helpers.{log_phase, log_build_progress}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.attributes.{parse_function_attrs}
+use compiler.common.cache_contract.virtual_source_read_registry_v1.{VirtualSourceRegistrationStatusV1, compiler_virtual_source_read_registered_v1}
+use compiler.driver.cache.package_index_route.{
+    package_index_route_admitted_current_v1, package_index_route_changed_modules_v1
+}
+use compiler.driver.cache.cache_root.{machine_cache_root}
+use compiler.driver.cache.pinned_archive_capability.{
+    pinned_archive_open_verified_v1
+}
+use compiler.driver.cache.route_capability_scope.{
+    route_capability_scope_close_all_v1, route_capability_scope_new_v1,
+    route_capability_scope_register_v1
+}
+use compiler.hir.archive.interface_action_archive.{
+    SemanticContext, CompileActionRegistry,
+    RouteArchiveInstallStageTransferV1, RouteArchiveInstallCommitTransferV1,
+    interface_action_archive_decode_v1, route_archive_install_begin_v1,
+    route_archive_install_stage_owned_v1, route_archive_install_commit_owned_v1,
+    route_archive_install_rollback_owned_v1
+}
+use compiler.driver.action_graph.demand_compile_integration.{
+    demand_archive_action_id_v1, demand_compile_begin_v1,
+    demand_compile_phase_begin_v1,
+    demand_compile_phase_finish_v1, demand_compile_section_reads_v1,
+    demand_compile_source_open_v1, demand_source_action_id_v1
+}
+use compiler.driver.action_graph.artifact_service_bridge.{
+    DemandArtifactClaimTransferV1, DemandArtifactCommitTransferV1,
+    demand_artifact_claim_owned_v1, demand_artifact_commit_owned_v1,
+    demand_artifact_route_v1
+}
+use compiler.driver.action_graph.build_action_v1.{BuildActionResultV1}
+use lib.compiler_artifact_service.profile.{artifact_service_profile_v1}
+use compiler.driver.backend.demand_backend_plan.{
+    DemandBackendIdentityV1, ForegroundBackendBudgetV1,
+    PrecompiledPlatformIdentityV1
+}
+use compiler.driver.smf.runtime_std_package_set.{
+    RuntimeStdPackageAuthorityV1, RUNTIME_PACKAGE_IDENTITY_V1,
+    STD_PACKAGE_IDENTITY_V1, runtime_std_action_digest_v1,
+    runtime_std_load_baseline_v1
+}
+use compiler.driver.demand_mir_evidence_builder.{
+    CombinedMirArchiveEvidenceV1, CombinedMirDirtyEvidenceV1,
+    CombinedMirEvidenceBuilder, CombinedMirScvIdentityV1,
+    combined_mir_evidence_build_v1
+}
+
+extern fn rt_env_set(key: text, value: text) -> bool
+extern fn rt_string_substr_from(value: text, start: i64) -> text
+extern fn rt_hash_text(data: text) -> i64
+
+@always_inline
+fn _pipeline_source_read_raw(path: text) -> text?:
+    if driver_admitted_epoch_active_v1():
+        val (content, _, _, _) = _driver_cached_entry_source_scan(path)
+        if driver_admitted_epoch_error_v1() != "": return None
+        return Some(content)
+    file_read_nullable(path)
+
+fn driver_source_owner_text_copy(value: text) -> text:
+    # A zero-offset runtime substring owns one exact byte copy. The native
+    # value.bytes() -> rt_bytes_to_text round-trip returned empty for a live
+    # 51-byte source path, so it cannot establish the source owner inventory.
+    rt_string_substr_from(value, 0)
+
+fn driver_visibility_evidence_copy_v1(source: VisibilityManifestEvidenceV1) -> VisibilityManifestEvidenceV1:
+    var rows: [VisibilityManifestReadV1] = []
+    for row in source.reads:
+        rows.push(VisibilityManifestReadV1(
+            driver_source_owner_text_copy(row.source_path),
+            driver_source_owner_text_copy(row.directory_path),
+            driver_source_owner_text_copy(row.manifest_path), row.exists,
+            driver_source_owner_text_copy(row.content_sha256),
+            driver_source_owner_text_copy(row.snapshot_id)))
+    VisibilityManifestEvidenceV1(root: driver_source_owner_text_copy(source.root),
+        snapshot_id: driver_source_owner_text_copy(source.snapshot_id),
+        complete: source.complete, reason: driver_source_owner_text_copy(source.reason),
+        reads: rows, policies: source.policies)
+
+fn _driver_source_has_rt_annotation(content: text) -> bool:
+    # `@rt` is common in attribute documentation. Parse only a genuine
+    # annotation, not a docstring or comment mention, so source-cache warming
+    # cannot spend minutes parsing an unrelated attribute-definition module.
+    if not content.contains("@rt"):
+        return false
+    var in_doc = false
+    for raw_line in content.split("\n"):
+        var scan_line = raw_line
+        if not in_doc and scan_line.contains("#"):
+            scan_line = scan_line.split("#")[0]
+        var quote_count = 0
+        if scan_line.contains("\"\"\""):
+            quote_count = scan_line.split("\"\"\"").len() - 1
+        val was_in_doc = in_doc
+        if quote_count % 2 == 1:
+            in_doc = not in_doc
+        if was_in_doc or quote_count > 0:
+            continue
+        val line = scan_line.trim()
+        if line.starts_with("@rt(") or line == "@rt":
+            return true
+    false
+
+impl CompilerDriver:
+    # Positive manifests are authenticated policy inputs, not implicit compile
+    # dependencies. Their ordinary imports are never walked by this producer.
+    me load_visibility_manifest_policy_v1(observation: VisibilityManifestReadV1,
+            coverage_root: text, index: DriverEntryResolverIndexV1, selected: Dict<text, text>
+    ) -> Result<VisibilityManifestPolicyV1, text>:
+        val path = observation.manifest_path
+        if not observation.exists or path != observation.directory_path + "/__init__.spl" or
+                not path.starts_with(coverage_root + "/") or observation.snapshot_id == "" or
+                observation.snapshot_id != index.snapshot_id or
+                not coverage_root.starts_with(index.snapshot_root + "/") or
+                not selected.contains_key(path) or selected[path] != observation.content_sha256:
+            return Err("manifest policy snapshot membership missing: " + path)
+        val read = file_read_regular_no_follow_bounded(path, 64 * 1024 * 1024)
+        if read.is_err(): return Err("manifest policy source unreadable: " + path)
+        val content = read.unwrap()
+        if sha256_text(content) != observation.content_sha256:
+            return Err("manifest policy source digest mismatch: " + path)
+        # Policy projection never reads alias/import owners; the existing lexical
+        # module label is only frontend context, never a permission target.
+        val module_name = _driver_module_name_from_path(path)
+        val parsed = self.parse_visibility_manifest_policy_v1(content, observation, coverage_root, module_name)
+        if parsed.is_err(): return Err(parsed.unwrap_err())
+        val policy = parsed.unwrap()
+        # The production planner observes only the admitted complete inventory.
+        # Exact winner path/digest must also belong to this selected snapshot.
+        for child in policy.child_names:
+            var target = ""
+            var digest = ""
+            var kind = ""
+            var outcome = "missing"
+            val resolved = driver_resolve_relative_entry_import_indexed_v1(
+                "." + child, observation.directory_path, index)
+            match resolved:
+                case Err(reason): outcome = "resolver-error:" + reason
+                case Ok(selection):
+                    match selection:
+                        case DriverEntryResolverOutcomeV1.Missing: ()
+                        case DriverEntryResolverOutcomeV1.Ambiguous(reason): outcome = "ambiguous:" + reason
+                        case DriverEntryResolverOutcomeV1.Found(found):
+                            if selected.contains_key(found.path) and selected[found.path] == found.digest:
+                                target = found.path
+                                digest = found.digest
+                                kind = match found.kind:
+                                    case DriverEntryResolverSelectionKindV1.SourceFile: "source-file"
+                                    case DriverEntryResolverSelectionKindV1.DirectoryInterface: "directory-interface"
+                                outcome = "snapshot-selected"
+                            else:
+                                outcome = "outside-snapshot"
+            policy.child_target_paths = policy.child_target_paths.push(target)
+            policy.child_target_sha256 = policy.child_target_sha256.push(digest)
+            policy.child_target_kinds = policy.child_target_kinds.push(kind)
+            policy.child_resolution_outcomes = policy.child_resolution_outcomes.push(outcome)
+        Ok(policy)
+
+    # --------------------------------------------------------------------------
+    # Phase 1: Load sources (with optional cache-aware skipping)
+    # --------------------------------------------------------------------------
+
+    me parse_bootstrap_default_file(path: text) -> bool:
+        if path == "":
+            return true
+        if path.ends_with("/check.spl") or path.ends_with("\\check.spl"):
+            return true
+        if path.ends_with("/__init__.spl") or path.ends_with("\\__init__.spl"):
+            return true
+        if path.contains("/test/") or path.contains("/tests/") or path.contains("/doc/") or path.contains("/verification/"):
+            return true
+        if path.contains("/testdata/"):
+            return true
+        if path.contains("/hir_lowering/async"):
+            return true
+        val raw_content = _pipeline_source_read_raw(path)
+        if raw_content.is_none():
+            log_compiler_message_v1("[bootstrap_parse] source read failed: {path}", self.ctx.options.diagnostics_to_stderr)
+            return false
+        val content = raw_content ?? ""
+        if content == "":
+            return true
+        val module_name = _driver_module_name_from_path(path)
+        log_compiler_message_v1("[bootstrap_parse] {path} as {module_name}", self.ctx.options.diagnostics_to_stderr)
+        # Streamed scope: the parse's pool strings are scope-owned and promoted
+        # with the module at scope end. The plain unscoped entry leaves them in
+        # the ambient scope, which the delegated frontend worker's transient
+        # reclaim frees before the cache dump (lane-52 capture-trace: the
+        # worker's first frontend-miss dump is the one that refuses with dead
+        # pools; the borrowed/streamed captures are clean).
+        self.ctx.modules[module_name] = parse_full_frontend_stage4_streaming(content, path, module_name, self.ctx.logger)
+        self.ctx.sources = self.ctx.sources.push(SourceFile(path: path, content: content, module_name: module_name))
+        if module_name.starts_with("compiler.10.frontend.core."):
+            val core_alias = "compiler.core." + module_name.substring("compiler.10.frontend.core.".len())
+            log_compiler_message_v1("[bootstrap_parse] alias {core_alias}", self.ctx.options.diagnostics_to_stderr)
+            self.ctx.modules[core_alias] = parse_full_frontend_stage4_streaming(content, path, core_alias, self.ctx.logger)
+        true
+
+    me parse_bootstrap_default_root(root: text) -> bool:
+        if root.ends_with(".spl"):
+            return self.parse_bootstrap_default_file(root)
+        val cmd = "find {root} -type f -name '*.spl' 2>/dev/null"
+        val (stdout, _, code) = process_run("sh", ["-c", cmd])
+        log_compiler_message_v1("[bootstrap_parse] root {root} code {code} stdout_len {stdout.len()}", self.ctx.options.diagnostics_to_stderr)
+        if code != 0 or stdout == "":
+            return true
+        val lines = stdout.split("\n")
+        for line in lines:
+            val path = line.trim()
+            if path != "":
+                val ok = self.parse_bootstrap_default_file(path)
+                if not ok:
+                    return false
+        true
+
+    me load_sources_impl(preclosed: NativeEntryClosureRequestV1? = None) -> (CompileContext, bool):
+        self.ctx.native_post_mir_source_admission_owner_v1 = []
+        self.ctx.native_post_mir_reuse_authority_owner_v2 = []
+        self.ctx.native_ordinary_scv_source_admission_owner_v1 = []
+        self.ctx.native_ordinary_scv_authority_owner_v1 = []
+        self.ctx.native_ordinary_scv_alias_owner_v2 = []
+        val post_mir_reuse_requested = (sosix_env_get_nullable("SIMPLE_NATIVE_POST_MIR_REUSE_V2") ?? "") == "1"
+        val post_mir_source_proof_requested = post_mir_reuse_requested or
+            (sosix_env_get_nullable("SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF") ?? "") == "1"
+        driver_entry_sync_resolver_cwd_v1()
+        # A previous compile's checked producer never authorizes a new lineage.
+        self.ctx.config["aop_snapshot_producer_v2"] = ""
+        self.ctx.aop_snapshot_captured_v2 = false
+        self.ctx.aop_directory_snapshots_v2 = []
+        self.ctx.directory_category_projections_v2 = {}
+        self.ctx.directory_aspect_objects_v2 = {}
+        self.ctx.directory_aspect_semantics_v2 = {}
+        self.ctx.directory_aspect_drafts_v2 = {}
+        self.ctx.directory_macro_drafts_v2 = {}
+        self.ctx.directory_macro_projections_v2 = {}
+        self.ctx.initializer_object_receipts_v1 = {}
+        self.ctx.initializer_build_receipt_v1 = None
+        self.ctx.directory_source_epoch_v2 = None
+        match directory_source_epoch_advance_v2(self.identity_id,
+                self.ctx.directory_source_generation_v2):
+            case Ok(epoch):
+                self.ctx.directory_source_generation_v2 = epoch.generation
+                self.ctx.directory_source_epoch_v2 = Some(epoch)
+            case Err(_): ()
+        val library_error = library_mode_options_error_v1(self.ctx.options.library_mode,
+            self.ctx.options.gc_off, self.ctx.options.allowed_families)
+        if library_error != "":
+            self.ctx.add_error(library_error)
+            log_phase(library_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            return (self.ctx, false)
+        var handoff_list: [NativeEntryClosureRequestV1] = []
+        var prepared_inputs: [NativeEntryClosureDriverInputsV1] = []
+        if val req_val = preclosed:
+            handoff_list = [req_val]
+        else:
+            val handoff = native_entry_closure_handoff_take_prepared_v1()
+            handoff_list = handoff.requests
+            prepared_inputs = handoff.inputs
+        if post_mir_source_proof_requested and handoff_list.len() != 1:
+            self.ctx.add_error("post-MIR source proof requires authenticated preclosed request")
+            return (self.ctx, false)
+        val admitted_task = driver_admitted_epoch_task_active_v1()
+        if handoff_list.len() > 0 and driver_admitted_epoch_active_v1():
+            self.ctx.add_error("preclosed parse selection cannot compose with admitted source epoch")
+            return (self.ctx, false)
+        if driver_admitted_epoch_active_v1() and not admitted_task:
+            self.ctx.add_error("admitted source epoch has no active task")
+            return (self.ctx, false)
+        # Build sources list locally to avoid chained method call issue
+        # (self.ctx.sources.push() doesn't persist — interpreter limitation)
+        var all_sources: [SourceFile] = []
+        var seen_sources = _driver_text_bucket_set_new(512)
+
+        # Start with user-provided roots
+        var i = 0
+        var has_project_source = false
+        var driver_inputs: [text] = []
+        if self.ctx.options.bootstrap_input_count > 0 and self.ctx.options.bootstrap_input_count <= 11:
+            if self.ctx.options.bootstrap_input_count > 0:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_0]
+            if self.ctx.options.bootstrap_input_count > 1:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_1]
+            if self.ctx.options.bootstrap_input_count > 2:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_2]
+            if self.ctx.options.bootstrap_input_count > 3:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_3]
+            if self.ctx.options.bootstrap_input_count > 4:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_4]
+            if self.ctx.options.bootstrap_input_count > 5:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_5]
+            if self.ctx.options.bootstrap_input_count > 6:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_6]
+            if self.ctx.options.bootstrap_input_count > 7:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_7]
+            if self.ctx.options.bootstrap_input_count > 8:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_8]
+            if self.ctx.options.bootstrap_input_count > 9:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_9]
+            if self.ctx.options.bootstrap_input_count > 10:
+                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_10]
+        else:
+            driver_inputs = self.ctx.options.input_files
+        var closure_source_roots = driver_inputs
+        if self.ctx.options.native_source_roots.len() > 0 or
+                self.ctx.options.native_source_snapshot_root != "":
+            match native_source_root_paths_v1(self.ctx.options.native_source_roots,
+                    self.ctx.options.native_source_snapshot_root):
+                case Ok(roots): closure_source_roots = roots
+                case Err(reason):
+                    self.ctx.add_error(reason)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+        var admitted_preclosed: NativeEntryClosureSelectionV1? = None
+        var admitted_alias_map: PreclosedAliasMapV2? = None
+        var preclosed_snapshot_root = ""
+        var visibility_inventory: Dict<text, text> = {}
+        var visibility_snapshot_selected: Dict<text, text> = {}
+        var visibility_snapshot_id = ""
+        var visibility_resolver_index: DriverEntryResolverIndexV1? = None
+        var preclosed_row_by_identity: Dict<text, i64> = {}
+        # Array handoff, not `Option<Struct>`: binding a struct-payload optional
+        # across compiled Stage 2 frames caused SEGV while opening the request.
+        if handoff_list.len() > 0:
+            val request: NativeEntryClosureRequestV1 = handoff_list[0]
+            val expected_policy = library_mode_closure_digest_v1(self.ctx.environment_variant_policy_digest,
+                self.ctx.options.library_mode)
+            val opened = if prepared_inputs.len() == 0:
+                native_entry_closure_request_driver_inputs_v1(request, expected_policy)
+            elif request.binding.policy_digest != expected_policy:
+                Err("entry-closure-policy-mismatch")
+            else:
+                Ok(prepared_inputs[0])
+            if opened.is_err():
+                self.ctx.add_error("preclosed source request rejected: " + opened.unwrap_err())
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            val inputs = opened.unwrap()
+            match native_source_root_paths_v1(
+                    native_entry_closure_request_source_roots_v1(request),
+                    native_entry_closure_request_snapshot_root_v1(request)):
+                case Ok(roots):
+                    if roots != closure_source_roots:
+                        self.ctx.add_error("preclosed source root authority mismatch")
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+                case Err(reason):
+                    self.ctx.add_error(reason)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+            admitted_preclosed = Some(inputs.selection)
+            preclosed_snapshot_root = native_entry_closure_request_snapshot_root_v1(request)
+            visibility_inventory = inputs.visibility_inventory
+            visibility_snapshot_selected = inputs.visibility_snapshot_selected
+            visibility_snapshot_id = native_entry_closure_request_snapshot_id_v1(request)
+            val prepared_visibility_index = driver_entry_resolver_index_prepare_v1(
+                preclosed_snapshot_root, visibility_snapshot_id, visibility_inventory)
+            if prepared_visibility_index.is_err():
+                self.ctx.add_error(prepared_visibility_index.unwrap_err())
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            visibility_resolver_index = Some(prepared_visibility_index.unwrap())
+            driver_inputs = []
+            var selected_row = 0
+            for identity in inputs.selection.identities:
+                driver_inputs = driver_inputs.push(preclosed_snapshot_root + "/" + identity)
+                preclosed_row_by_identity[identity] = selected_row
+                selected_row = selected_row + 1
+            log_phase("phase1:load_sources:preclosed:admitted selected={driver_inputs.len()} closure_walks=0", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        val full_inventory_marker =
+            sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_FULL_INVENTORY") ?? ""
+        if full_inventory_marker != "" and full_inventory_marker != "1":
+            self.ctx.add_error("full inventory mode marker invalid")
+            driver_entry_scan_cache_release()
+            return (self.ctx, false)
+        # This internal task has already admitted the complete source epoch.
+        # Preserve ordinary full-inventory construction for all other callers.
+        val full_inventory_mode = full_inventory_marker == "1" and not admitted_task
+        val explicit_entry_input = driver_explicit_source_entry(self.ctx)
+        if admitted_task and explicit_entry_input != driver_admitted_epoch_entry_v1():
+            self.ctx.add_error("admitted source task entry does not match its owner")
+            return (self.ctx, false)
+        # In-process `run <file.spl>` (CompileMode.Interpret, one .spl input,
+        # no explicit/native entry) must load the file's import closure too.
+        # The "interpret mode resolves imports lazily through the interpreter
+        # module loader" contract (bulk-load note below) has no implementation
+        # on the pure-Simple path: HIR import resolution only consults
+        # registered module surfaces, so a lone entry reported
+        # "missing module surface for <every import>" and then unresolved
+        # describe/it/expect (stage-2 `run` with SIMPLE_NO_BOOTSTRAP_DELEGATE=1,
+        # load_sources total=1, 2026-09-25). Route it through the same
+        # entry-closure walk native-build --entry uses; that walk loads only
+        # the transitive imports, not the bulk trees.
+        val is_interpret_mode = (self.ctx.options.mode == CompileMode.Interpret or
+            self.ctx.options.cli_mode_text == "interpret")
+        val interpret_single_entry =
+            if is_interpret_mode and driver_inputs.len() == 1 and
+                    driver_inputs[0].ends_with(".spl"):
+                driver_inputs[0]
+            else:
+                ""
+        driver_set_spec_prelude_entry(interpret_single_entry)
+        val interpret_entry_closure = interpret_single_entry != ""
+        val native_entry_env = sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
+        val native_entry_input = if native_entry_env != "": native_entry_env else: interpret_single_entry
+        val requested_entry_input = if explicit_entry_input != "":
+            explicit_entry_input
+        elif interpret_entry_closure:
+            interpret_single_entry
+        else:
+            native_entry_input
+        var native_group_inputs: [text] = []
+        if admitted_task and native_group_request_path_v1() != "":
+            self.ctx.add_error("admitted source task cannot inherit a native group request")
+            return (self.ctx, false)
+        if native_group_request_path_v1() != "":
+            match native_group_source_paths_v1():
+                case Ok(paths): native_group_inputs = paths
+                case Err(reason):
+                    self.ctx.add_error("native group request rejected: {reason}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+        if full_inventory_mode and
+                (requested_entry_input != "" or native_group_inputs.len() > 0):
+            self.ctx.add_error("full inventory mode cannot use an entry or native group request")
+            driver_entry_scan_cache_release()
+            return (self.ctx, false)
+        if admitted_preclosed.is_some() and (full_inventory_mode or native_group_inputs.len() > 0):
+            self.ctx.add_error("preclosed entry selection is incompatible with full/group inventory")
+            driver_entry_scan_cache_release()
+            return (self.ctx, false)
+        val native_entry_closure_pre = (sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? "") == "1"
+        val explicit_entry_closure = explicit_entry_input != ""
+        val entry_closure_walk = admitted_preclosed.is_none() and not full_inventory_mode and (
+            explicit_entry_closure or interpret_entry_closure or (
+                native_entry_input != "" and not native_entry_closure_pre) or
+            native_group_inputs.len() > 0)
+        # The persistent package index route (package_index_route_current_v1)
+        # needs a producer/root-generation/variant-digest compatibility
+        # marker to admit the warm path. Entrypoint admission publishes the
+        # three markers only for an admitted graph; a binding-only generation
+        # clears them. Treat their absence the same as an explicit
+        # SIMPLE_PACKAGE_INDEX_COLD_INIT=1: continue through cold init.
+        # See doc/08_tracking/bug/windows_native_build_index_compatibility_missing_2026-09-20.md.
+        val package_index_compat_markers_present =
+            (sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST") ?? "") != "" and
+            (sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION") ?? "") != "" and
+            (sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST") ?? "") != ""
+        val package_index_cold_init = admitted_task or native_full_inventory_requires_cold_index_v1(
+            full_inventory_mode, native_group_inputs.len(),
+            (sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_COLD_INIT") ?? "") == "1",
+            package_index_compat_markers_present)
+        var cold_entry_input = requested_entry_input
+        val cold_snapshot_root = sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
+        if not admitted_task and package_index_cold_init and cold_snapshot_root != "" and
+                requested_entry_input != "":
+            val cold_checkout_root = sosix_env_get_nullable(
+                "SIMPLE_PACKAGE_INDEX_SOURCE_ROOT") ?? ""
+            val selected = native_cold_entry_snapshot_path_v1(
+                cold_snapshot_root,
+                if cold_checkout_root != "": cold_checkout_root else: sosix_cwd(),
+                requested_entry_input)
+            # Bootstrap and admitted-task lanes keep the frozen-entry contract
+            # strict: the entry MUST be the snapshot's copy. A user invocation
+            # (`simple run hello.spl` outside `src/`, or outside the checkout)
+            # has no frozen copy because the cold snapshot freezes only the
+            # inventory families, so it compiles the working-tree entry
+            # instead -- the admission that used to answer
+            # `frozen cold entry rejected: artifact-unavailable` for every
+            # ad-hoc script (2026-10-20).
+            # Only an entry outside the checkout's `src/` (the frozen family
+            # root) may fall back; an in-`src/` entry the snapshot cannot serve
+            # stays a refusal even when the caller forgot SIMPLE_BOOTSTRAP=1.
+            val cold_checkout_raw = if cold_checkout_root != "": cold_checkout_root else: sosix_cwd()
+            val cold_checkout = cold_checkout_raw.replace("\\", "/")
+            val entry_slashed = requested_entry_input.replace("\\", "/")
+            val entry_absolute = if entry_slashed.starts_with("/") or entry_slashed.contains(":/"):
+                entry_slashed
+            else:
+                sosix_cwd().replace("\\", "/") + "/" + entry_slashed
+            val entry_under_src = entry_absolute.starts_with(cold_checkout + "/src/")
+            val strict_cold_entry = admitted_task or entry_under_src or
+                (sosix_env_get_nullable("SIMPLE_BOOTSTRAP") ?? "") == "1" or
+                (sosix_env_get_nullable("SIMPLE_SCV_STRICT_COLD_ENTRY") ?? "") == "1"
+            var frozen_reason = ""
+            match selected:
+                case Ok(selected_path):
+                    val admitted = phase_compatibility_existing_artifact_io_v1(
+                        cold_snapshot_root, selected_path)
+                    if admitted.valid:
+                        cold_entry_input = admitted.canonical_path
+                        # Keep code generation aligned with the validated frozen entry.
+                        if not rt_env_set("SIMPLE_NATIVE_BUILD_ENTRY", admitted.canonical_path):
+                            self.ctx.add_error("frozen cold entry codegen identity unavailable")
+                            driver_entry_scan_cache_release()
+                            return (self.ctx, false)
+                        # The walk is seeded with the FROZEN entry; its
+                        # qualified imports must resolve in the same tree.
+                        # Without an explicit root handoff (a parse-shard
+                        # child gets only the raw `--source src/app` argv),
+                        # the live roots answered `app.mcp.api_tools` as
+                        # `src/app/...` while `.main_lazy_json` from the
+                        # frozen entry stayed frozen: one file, two spellings.
+                        if self.ctx.options.native_source_roots.len() == 0 and
+                                self.ctx.options.native_source_snapshot_root == "":
+                            closure_source_roots = native_cold_source_roots_snapshot_v1(
+                                cold_snapshot_root, cold_checkout_raw, closure_source_roots)
+                    else:
+                        frozen_reason = admitted.reason
+                case Err(reason):
+                    frozen_reason = reason
+            if frozen_reason != "":
+                if strict_cold_entry:
+                    self.ctx.add_error("frozen cold entry rejected: {frozen_reason}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                cold_entry_input = requested_entry_input
+                self.ctx.config["cold_entry_working_tree"] = "1"
+            self.ctx.config["compiler_source_entry"] = cold_entry_input
+        var package_index_routed = false
+        var package_read_root = machine_cache_root()
+        if admitted_preclosed.is_none() and not package_index_cold_init:
+            val package_resolution_started_ns = demand_compile_phase_begin_v1()
+            val changed_text = sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_CHANGED_MODULES") ?? ""
+            val changed_modules = match package_index_route_changed_modules_v1(changed_text):
+                case Ok(modules): modules
+                case Err(reason):
+                    self.ctx.add_error("persistent package index admission failed: {reason}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+            val route = if native_group_inputs.len() > 0:
+                val manifest = match native_group_request_v1():
+                    case Ok(value): value
+                    case Err(reason):
+                        self.ctx.add_error("native group route manifest rejected: {reason}")
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+                val admitted = match native_group_warm_route_read_v1(
+                        manifest.group_route_path, manifest.group_route_digest):
+                    case Ok(value): value
+                    case Err(reason):
+                        self.ctx.add_error("native group warm route rejected: {reason}")
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+                if admitted.group_id != manifest.group_id or
+                        admitted.attempt != manifest.attempt or
+                        admitted.producer_digest != manifest.producer_digest or
+                        admitted.variant_digest != manifest.variant_digest or
+                        admitted.source_snapshot_digest != manifest.source_snapshot_digest or
+                        admitted.full_source_authority_digest != manifest.full_source_authority_digest or
+                        admitted.scv_revision_id !=
+                            (sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? "") or
+                        admitted.scv_tree_id !=
+                            (sosix_env_get_nullable("SIMPLE_SCV_TREE_ID") ?? "") or
+                        admitted.scv_source_inventory_digest !=
+                            (sosix_env_get_nullable("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "") or
+                        admitted.index_read_root !=
+                            (sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_READ_ROOT") ?? "") or
+                        admitted.source_entries.len() != manifest.members.len():
+                    self.ctx.add_error("native group warm route authority mismatch")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                for member in manifest.members:
+                    var found = false
+                    for entry in admitted.source_entries:
+                        if entry.source_identity == member.source_path and
+                                entry.source_digest == member.source_digest and
+                                entry.scc_identity == member.scc_id:
+                            found = true
+                    if not found:
+                        self.ctx.add_error(
+                            "native group route omitted member: {member.source_path}")
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+                # Only this checked native-group route supplies compiler provenance.
+                self.ctx.config["aop_snapshot_producer_v2"] = admitted.producer_digest
+                self.ctx.config["aop_snapshot_inventory_v2"] = admitted.scv_source_inventory_digest
+                self.ctx.config["aop_snapshot_revision_v2"] = admitted.scv_revision_id
+                self.ctx.config["aop_snapshot_tree_v2"] = admitted.scv_tree_id
+                package_read_root = admitted.index_read_root
+                match native_group_warm_route_index_route_v1(admitted,
+                        sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""):
+                    case Ok(value): value
+                    case Err(reason):
+                        self.ctx.add_error("native group index route rejected: {reason}")
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+            else:
+                package_index_route_admitted_current_v1(
+                    if entry_closure_walk: requested_entry_input else: "",
+                    sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "",
+                    sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? "",
+                    sosix_env_get_nullable("SIMPLE_SCV_TREE_ID") ?? "",
+                    sosix_env_get_nullable("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "",
+                    sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST") ?? "",
+                    sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION") ?? "",
+                    sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST") ?? "",
+                    changed_modules)
+            if not route.valid:
+                self.ctx.add_error("persistent package index admission failed: {route.reason}; run explicit cold initialization with SIMPLE_PACKAGE_INDEX_COLD_INIT=1")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            val runtime_std_authority = RuntimeStdPackageAuthorityV1(
+                sosix_env_get_nullable("SIMPLE_COMPILER_DIGEST") ?? "",
+                sosix_env_get_nullable("SIMPLE_ACTION_ABI_DIGEST") ?? "",
+                sosix_env_get_nullable("SIMPLE_RUNTIME_ABI_DIGEST") ?? "",
+                sosix_env_get_nullable("SIMPLE_STDLIB_ABI_DIGEST") ?? "",
+                sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST") ?? "",
+                self.ctx.native_target,
+                sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? "")
+            val expected_runtime_action = runtime_std_action_digest_v1(
+                runtime_std_authority, RUNTIME_PACKAGE_IDENTITY_V1)
+            val expected_std_action = runtime_std_action_digest_v1(
+                runtime_std_authority, STD_PACKAGE_IDENTITY_V1)
+            if (expected_runtime_action == "" or expected_std_action == "" or
+                    (sosix_env_get_nullable("SIMPLE_RUNTIME_ACTION_DIGEST") ?? "") !=
+                        expected_runtime_action or
+                    (sosix_env_get_nullable("SIMPLE_STDLIB_ACTION_DIGEST") ?? "") !=
+                        expected_std_action):
+                self.ctx.add_error(
+                    "runtime/std SMF baseline authority mismatch; rebuild the sealed precompiled package set")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            val runtime_std_baseline = runtime_std_load_baseline_v1(
+                package_read_root, runtime_std_authority)
+            if not runtime_std_baseline.valid:
+                self.ctx.add_error(
+                    "runtime/std SMF baseline admission failed: {runtime_std_baseline.reason}")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            val demand_execution = demand_compile_begin_v1(
+                route,
+                DemandBackendIdentityV1(
+                    sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? "",
+                    sosix_env_get_nullable("SIMPLE_SCV_TREE_ID") ?? "",
+                    sosix_env_get_nullable("SIMPLE_SCV_INVENTORY_DIGEST") ?? "",
+                    sosix_env_get_nullable("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "",
+                    self.ctx.native_target,
+                    sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST") ?? "",
+                    PrecompiledPlatformIdentityV1(
+                        sosix_env_get_nullable("SIMPLE_RUNTIME_ACTION_DIGEST") ?? "",
+                        sosix_env_get_nullable("SIMPLE_RUNTIME_ABI_DIGEST") ?? "",
+                        sosix_env_get_nullable("SIMPLE_STDLIB_ACTION_DIGEST") ?? "",
+                        sosix_env_get_nullable("SIMPLE_STDLIB_ABI_DIGEST") ?? "")),
+                ForegroundBackendBudgetV1(
+                    100, 512 * 1024 * 1024, 30000, false),
+                true, true, false,
+                (sosix_env_get_nullable("SIMPLE_BUILD_ORDINAL") ?? "0").to_int() ?? 0)
+            if not demand_execution.valid:
+                self.ctx.add_error(
+                    "demand compile admission failed: {demand_execution.reason}")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            self.ctx.demand_compile_execution = Some(demand_execution)
+            var measured_execution = self.ctx.demand_compile_execution!
+            _ = demand_compile_phase_finish_v1(
+                &mut measured_execution, "package-resolution",
+                package_resolution_started_ns)
+            self.ctx.demand_compile_execution = Some(measured_execution)
+            val client_profile = sosix_env_get_nullable("SIMPLE_DEMAND_COMPILE_PROFILE") ?? "compiler"
+            val client_priority = match client_profile:
+                "mcp": 1000
+                "lsp": 1000
+                "test-daemon": 800
+                _: 900
+            val client_pools = if client_profile == "test-daemon":
+                ["io", "parse", "semantic", "mir", "cranelift", "llvm", "link", "test"]
+            else:
+                ["io", "parse", "semantic", "mir", "cranelift", "llvm", "link"]
+            val artifact_route = demand_artifact_route_v1(
+                measured_execution,
+                artifact_service_profile_v1(
+                    client_profile,
+                    sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST") ?? "",
+                    client_pools, client_priority, true),
+                (sosix_env_get_nullable("SIMPLE_COMPILER_ARTIFACT_SERVICE_AVAILABLE") ?? "") == "1",
+                sosix_env_get_nullable("SIMPLE_COMPILER_ARTIFACT_OWNER") ?? "local-compiler-owner",
+                (sosix_env_get_nullable("SIMPLE_BUILD_ORDINAL") ?? "0").to_int() ?? 0)
+            if not artifact_route.valid:
+                self.ctx.add_error(
+                    "artifact service admission failed: {artifact_route.reason}")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            self.ctx.demand_artifact_route = Some(artifact_route)
+            driver_inputs = if native_group_inputs.len() > 0:
+                native_group_inputs
+            else:
+                route.source_paths
+            self.ctx.demand_dirty_modules = route.dirty_modules
+            package_index_routed = true
+            var archive_transaction = route_archive_install_begin_v1()
+            var capability_scope = route_capability_scope_new_v1(
+                512 * 1024 * 1024)
+            var archive_evidence: [CombinedMirArchiveEvidenceV1] = []
+            var dirty_evidence: [CombinedMirDirtyEvidenceV1] = []
+            val demand_snapshot = CombinedMirScvIdentityV1(
+                sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? "",
+                sosix_env_get_nullable("SIMPLE_SCV_TREE_ID") ?? "",
+                sosix_env_get_nullable("SIMPLE_SCV_INVENTORY_DIGEST") ?? "")
+            for dirty in route.dirty_modules:
+                var read_set_digests: [text] = []
+                for read in dirty.read_set:
+                    read_set_digests.push(read.content_digest)
+                dirty_evidence.push(CombinedMirDirtyEvidenceV1(
+                    dirty.package_id, dirty.module_id, [dirty.module_id],
+                    dirty.direct_dependency_module_ids, read_set_digests,
+                    dirty.semantic_digest, dirty.producer_compatibility_id,
+                    dirty.configuration_variant, demand_snapshot))
+            for admission in route.archive_admissions:
+                if admission.load.receipt.is_none():
+                    _ = route_capability_scope_close_all_v1(&capability_scope)
+                    archive_transaction = route_archive_install_rollback_owned_v1(
+                        archive_transaction)
+                    self.ctx.add_error(
+                        "package archive receipt unavailable: {admission.package_identity}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                val opened = pinned_archive_open_verified_v1(
+                    package_read_root, admission.archive_path,
+                    admission.load.receipt!)
+                if opened.is_err():
+                    _ = route_capability_scope_close_all_v1(&capability_scope)
+                    archive_transaction = route_archive_install_rollback_owned_v1(
+                        archive_transaction)
+                    self.ctx.add_error(
+                        "package archive pin failed: {admission.package_identity}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                val capability = opened.unwrap()
+                if route_capability_scope_register_v1(
+                        &capability_scope, capability).is_err():
+                    _ = route_capability_scope_close_all_v1(&capability_scope)
+                    archive_transaction = route_archive_install_rollback_owned_v1(
+                        archive_transaction)
+                    self.ctx.add_error(
+                        "package archive capability ownership failed: {admission.package_identity}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                val decoded = interface_action_archive_decode_v1(
+                    capability, admission.load.receipt!)
+                if decoded.is_err():
+                    _ = route_capability_scope_close_all_v1(&capability_scope)
+                    archive_transaction = route_archive_install_rollback_owned_v1(
+                        archive_transaction)
+                    self.ctx.add_error(
+                        "package archive decode failed: {admission.package_identity}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                self.ctx.demand_compile_execution = Some(
+                    demand_compile_section_reads_v1(
+                        self.ctx.demand_compile_execution!, 3))
+                val staged = route_archive_install_stage_owned_v1(
+                    archive_transaction, decoded.unwrap())
+                archive_transaction = staged.transaction
+                if staged.result.is_err():
+                    _ = route_capability_scope_close_all_v1(&capability_scope)
+                    archive_transaction = route_archive_install_rollback_owned_v1(
+                        archive_transaction)
+                    self.ctx.add_error(
+                        "package archive install failed: {admission.package_identity}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                var archive_read_sets: [text] = []
+                for member in admission.load.receipt!.members:
+                    archive_read_sets.push(member.payload_digest)
+                for entry in admission.module_entries:
+                    archive_evidence.push(CombinedMirArchiveEvidenceV1(
+                        admission.package_identity, entry.module_identity,
+                        [entry.module_identity], entry.direct_imports,
+                        archive_read_sets,
+                        entry.smf_metadata_digest,
+                        admission.load.receipt!.producer_digest,
+                        admission.load.receipt!.variant_digest,
+                        demand_snapshot))
+            val committed = route_archive_install_commit_owned_v1(
+                archive_transaction, self.ctx.archive_semantic_owner,
+                self.ctx.archive_action_owner)
+            archive_transaction = committed.transaction
+            self.ctx.archive_semantic_owner = committed.semantic_owner
+            self.ctx.archive_action_owner = committed.action_owner
+            if committed.result.is_err():
+                _ = route_capability_scope_close_all_v1(&capability_scope)
+                self.ctx.add_error("package archive route commit failed")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            for admission in route.archive_admissions:
+                var artifact_route = self.ctx.demand_artifact_route!
+                artifact_route.execution = self.ctx.demand_compile_execution!
+                val action_id = demand_archive_action_id_v1(admission.package_identity)
+                val claimed = demand_artifact_claim_owned_v1(
+                    artifact_route, action_id,
+                    "driver-archive-owner:{action_id}", 512 * 1024 * 1024)
+                artifact_route = claimed.route
+                if not claimed.claim.valid:
+                    self.ctx.demand_compile_execution = Some(
+                        artifact_route.execution)
+                    self.ctx.demand_artifact_route = Some(artifact_route)
+                    self.ctx.add_error(
+                        "demand archive action commit failed: {admission.package_identity}")
+                    _ = route_capability_scope_close_all_v1(&capability_scope)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                val artifact_commit = demand_artifact_commit_owned_v1(
+                    artifact_route, BuildActionResultV1(
+                        action_id,
+                        sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? "",
+                        true, false, admission.load.receipt!.archive_digest,
+                        admission.load.receipt!.archive_digest, [], 0),
+                    None)
+                artifact_route = artifact_commit.route
+                if not artifact_commit.accepted:
+                    self.ctx.demand_compile_execution = Some(
+                        artifact_route.execution)
+                    self.ctx.demand_artifact_route = Some(artifact_route)
+                    self.ctx.add_error(
+                        "demand archive action commit failed: {admission.package_identity}")
+                    _ = route_capability_scope_close_all_v1(&capability_scope)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                self.ctx.demand_compile_execution = Some(artifact_route.execution)
+                self.ctx.demand_artifact_route = Some(artifact_route)
+            val demand_admission = combined_mir_evidence_build_v1(
+                CombinedMirEvidenceBuilder(
+                    demand_snapshot,
+                    sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST") ?? "",
+                    sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST") ?? "",
+                    archive_evidence, dirty_evidence))
+            val close_result = route_capability_scope_close_all_v1(
+                &capability_scope)
+            if close_result.is_err():
+                self.ctx.add_error("package archive capability cleanup failed")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            if demand_admission.is_err():
+                self.ctx.add_error(
+                    "combined dirty/archive MIR authority construction failed: {demand_admission.unwrap_err()}")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            self.ctx.demand_mir_admission = Some(demand_admission.unwrap())
+        if full_inventory_mode and package_index_routed:
+            self.ctx.add_error("frozen full inventory cannot use a warm package route")
+            driver_entry_scan_cache_release()
+            return (self.ctx, false)
+        var full_source_digests: [text] = []
+        var full_source_identities: [text] = []
+        var full_source_byte_counts: [i64] = []
+        var full_source_root = ""
+        var full_expected_count = 0
+        if full_inventory_mode:
+            val expected_count_text =
+                sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_EXPECTED_SOURCE_COUNT") ?? ""
+            full_expected_count = expected_count_text.to_int() ?? -1
+            val admitted = native_full_inventory_source_paths_v1(
+                sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_SOURCE_ROOT") ?? "",
+                sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "",
+                sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? "",
+                sosix_env_get_nullable("SIMPLE_SCV_COMMIT_ID") ?? "",
+                sosix_env_get_nullable("SIMPLE_SCV_TREE_ID") ?? "",
+                sosix_env_get_nullable("SIMPLE_SCV_INVENTORY_DIGEST") ?? "",
+                sosix_env_get_nullable("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "",
+                sosix_env_get_nullable("SIMPLE_SCV_RECEIPT_DIGEST") ?? "",
+                full_expected_count)
+            if admitted.is_err():
+                self.ctx.add_error(
+                    "frozen full inventory rejected: {admitted.unwrap_err()}")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            val frozen = admitted.unwrap()
+            driver_inputs = frozen.source_paths
+            full_source_identities = frozen.source_identities
+            full_source_digests = frozen.source_digests
+            full_source_byte_counts = frozen.source_byte_counts
+            full_source_root = _driver_physical_source_key_strict_v1(
+                sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "").lower()
+            if full_source_root == "" or not rt_env_set(
+                    "SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1") or
+                    not rt_env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "1"):
+                self.ctx.add_error("frozen full inventory parser mode unavailable")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+        elif entry_closure_walk:
+            if not package_index_routed:
+                driver_inputs = if native_group_inputs.len() > 0:
+                    native_group_inputs
+                else:
+                    [cold_entry_input]
+        elif driver_inputs.len() == 0:
+            if requested_entry_input != "":
+                driver_inputs = [cold_entry_input]
+        val input_len = driver_inputs.len()
+        var full_physical_seen: Dict<text, bool> = {}
+        val source_trace = (sosix_env_get_nullable("SIMPLE_COMPILER_TRACE") ?? "") == "1" or (sosix_env_get_nullable("SIMPLE_INTERP_TRACE") ?? "") == "1"
+        if source_trace:
+            log_compiler_message_v1("[load_sources] inputs {input_len}", self.ctx.options.diagnostics_to_stderr)
+        if input_len <= 0:
+            if package_index_routed:
+                if self.ctx.archive_action_owner.archive_actions.len() == 0:
+                    self.ctx.add_error(
+                        "persistent package index produced an empty archive-only route; refusing bootstrap source fallback")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                # A clean package-index route is complete after pinned archive
+                # ingestion. It must never enter bootstrap source discovery.
+                self.ctx.sources = []
+                driver_entry_scan_cache_release()
+                return (self.ctx, not self.ctx.has_errors())
+            if source_trace:
+                log_compiler_message_v1("[load_sources] bootstrap defaults", self.ctx.options.diagnostics_to_stderr)
+            self.parse_bootstrap_default_root("./src/compiler")
+            self.parse_bootstrap_default_root("./src/lib/nogc_sync_mut")
+            self.parse_bootstrap_default_root("./src/lib/common")
+            self.parse_bootstrap_default_root("./src/app/io")
+            self.parse_bootstrap_default_root("./src/app/cli/main.spl")
+            has_project_source = false
+            if source_trace:
+                log_compiler_message_v1("[load_sources] direct modules loaded", self.ctx.options.diagnostics_to_stderr)
+            driver_entry_scan_cache_release()
+            return (self.ctx, not self.ctx.has_errors())
+        while i < input_len:
+            val input_path = driver_inputs[i]
+            log_phase(
+                "phase1:load_sources:input:start index={i} path={input_path}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            if input_path.starts_with("simple-summary://"):
+                val virtual = compiler_virtual_source_read_registered_v1(input_path, 65536)
+                if virtual.status == VirtualSourceRegistrationStatusV1.Unavailable:
+                    self.ctx.add_error("virtual summary cache unavailable for '{input_path}'")
+                    return (self.ctx, false)
+                if virtual.status == VirtualSourceRegistrationStatusV1.Miss:
+                    self.ctx.add_error("virtual summary missing from the installed exact snapshot: '{input_path}'")
+                    return (self.ctx, false)
+                if virtual.status != VirtualSourceRegistrationStatusV1.Ready or virtual.value.is_none():
+                    self.ctx.add_error("virtual summary request rejected: '{input_path}'")
+                    return (self.ctx, false)
+                val virtual_read = virtual.value.unwrap()
+                if not virtual_read.complete:
+                    self.ctx.add_error("virtual summary exceeds the compiler read bound: '{input_path}'")
+                    return (self.ctx, false)
+                val module_name = _driver_module_name_from_path(input_path)
+                val virtual_text = match bytes_to_text_checked(virtual_read.bytes):
+                    case Ok(text_value): text_value
+                    case Err(_):
+                        self.ctx.add_error("virtual summary is not valid UTF-8: '{input_path}'")
+                        return (self.ctx, false)
+                val virtual_source = SourceFile(path: input_path, content: virtual_text, module_name: module_name)
+                val virtual_key = input_path + "::" + module_name
+                if not seen_sources.contains_key(virtual_key):
+                    seen_sources[virtual_key] = true
+                    all_sources.append(virtual_source)
+                log_phase("phase1:load_sources:input:done index={i} loaded=1 total={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                i = i + 1
+                continue
+            # `_driver_collect_sources` owns bulk-lane exclusions (interpreter,
+            # parser, treesitter, and async lowering).  Applying those filters
+            # to the explicit entry makes a real, existing file disappear when
+            # its canonical path names one of those lanes; the symlink spelling
+            # then works only by evading the substring filter. Native-build
+            # imports retain packaging exclusions; the compiler-owned explicit
+            # API admits the exact authored source graph without those filters.
+            val loaded = if admitted_preclosed.is_some():
+                val selected = admitted_preclosed.unwrap()
+                val identity = input_path.substring(preclosed_snapshot_root.byte_len() + 1)
+                if not preclosed_row_by_identity.has(identity):
+                    self.ctx.add_error("preclosed source identity missing")
+                    return (self.ctx, false)
+                val row = preclosed_row_by_identity[identity]
+                match _driver_collect_frozen_compiler_source_v1(
+                        input_path, selected.digests[row], selected.byte_counts[row]):
+                    case Ok(sources): sources
+                    case Err(reason):
+                        self.ctx.add_error("preclosed source rejected: " + reason)
+                        return (self.ctx, false)
+            elif full_inventory_mode:
+                if i >= full_source_identities.len() or
+                        i >= full_source_digests.len() or
+                        self.ctx.runtime_std_cfg_source_identity_by_path.has(input_path):
+                    self.ctx.add_error("frozen full inventory cfg source identity missing or duplicate: {input_path}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                val physical = _driver_physical_source_key_strict_v1(input_path).lower()
+                if physical == "" or
+                        not physical.starts_with(full_source_root + "/") or
+                        full_physical_seen.has(physical):
+                    self.ctx.add_error(
+                        "frozen full inventory physical source invalid: {input_path}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                full_physical_seen[physical] = true
+                self.ctx.runtime_std_cfg_source_identity_by_path[input_path] =
+                    full_source_identities[i]
+                self.ctx.runtime_std_cfg_source_digest_by_path[input_path] =
+                    full_source_digests[i]
+                match _driver_collect_frozen_compiler_source_v1(
+                        input_path, full_source_digests[i],
+                        full_source_byte_counts[i]):
+                    case Ok(sources): sources
+                    case Err(reason):
+                        self.ctx.add_error(
+                            "frozen full inventory source rejected: {input_path}: {reason}")
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+            elif package_index_routed:
+                _driver_collect_explicit_compiler_source(input_path)
+            elif entry_closure_walk and (input_path == cold_entry_input or
+                    input_path == interpret_single_entry or
+                    native_group_inputs.contains(input_path)):
+                if explicit_entry_closure or interpret_entry_closure or native_group_inputs.len() > 0:
+                    _driver_collect_explicit_compiler_source(input_path)
+                else:
+                    _driver_collect_requested_entry_source(input_path)
+            else:
+                _driver_collect_sources(input_path)
+            if package_index_routed:
+                var open_execution = self.ctx.demand_compile_execution!
+                demand_compile_source_open_v1(&mut open_execution)
+                self.ctx.demand_compile_execution = Some(open_execution)
+            for s in loaded:
+                if full_inventory_mode and s.path != input_path:
+                    self.ctx.add_error(
+                        "frozen full inventory source alias changed path: {input_path}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                val source_key = s.path + "::" + s.module_name
+                if not seen_sources.contains_key(source_key):
+                    seen_sources[source_key] = true
+                    all_sources.append(s)
+            if package_index_routed:
+                var artifact_route = self.ctx.demand_artifact_route!
+                artifact_route.execution = self.ctx.demand_compile_execution!
+                val action_id = demand_source_action_id_v1(input_path)
+                val claimed = demand_artifact_claim_owned_v1(
+                    artifact_route, action_id,
+                    "driver-source-owner:{action_id}", 512 * 1024 * 1024)
+                artifact_route = claimed.route
+                if not claimed.claim.valid:
+                    self.ctx.demand_compile_execution = Some(
+                        artifact_route.execution)
+                    self.ctx.demand_artifact_route = Some(artifact_route)
+                    self.ctx.add_error(
+                        "demand frozen-source action commit failed: {input_path}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                val artifact_commit = demand_artifact_commit_owned_v1(
+                    artifact_route, BuildActionResultV1(
+                        action_id,
+                        sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? "",
+                        loaded.len() > 0, false,
+                        if loaded.len() > 0: input_path else: "",
+                        "", [], 0),
+                    None)
+                artifact_route = artifact_commit.route
+                if not artifact_commit.accepted:
+                    self.ctx.demand_compile_execution = Some(
+                        artifact_route.execution)
+                    self.ctx.demand_artifact_route = Some(artifact_route)
+                    self.ctx.add_error(
+                        "demand frozen-source action commit failed: {input_path}")
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                self.ctx.demand_compile_execution = Some(artifact_route.execution)
+                self.ctx.demand_artifact_route = Some(artifact_route)
+            if input_path.starts_with("src/"):
+                has_project_source = true
+            log_phase(
+                "phase1:load_sources:input:done index={i} loaded={loaded.len()} total={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            i = i + 1
+        log_phase(
+            "phase1:load_sources:seeded inputs={input_len} total={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        if full_inventory_mode and
+                (input_len != full_expected_count or
+                    full_physical_seen.len() != full_expected_count):
+            self.ctx.add_error("frozen full inventory source count changed")
+            driver_entry_scan_cache_release()
+            return (self.ctx, false)
+
+        # FAIL-CLOSED on an empty seed set. An explicit native-build entry that
+        # collects zero source files used to fall through silently: the closure
+        # walk below then logged `source_closure 0/0` and the only surfaced
+        # diagnostic was a much later "native entry source not found", which
+        # reads like a resolution failure inside a loaded graph rather than
+        # "nothing was ever loaded". Measured 2026-08-17: passing a module PATH
+        # (`pkg.main`) instead of a FILE path (`.../main.spl`) to --entry lands
+        # here, because `--entry` is a filesystem path and is fed straight to
+        # `_driver_collect_sources`. Two separate investigations misread that
+        # `0/0` as a source-discovery defect. Name the cause at its origin.
+        # Gated on the exact condition that made the entry the sole seed at
+        # line 116-117, so a re-entrant worker (ENTRY_CLOSURE already 1, seeds
+        # taken from --source roots) keeps its old behaviour.
+        if entry_closure_walk and all_sources.len() == 0:
+            self.ctx.add_error("compiler entry '{requested_entry_input}' collected zero source files: the entry must be a path to a .spl file (e.g. 'dir/main.spl'), not a module path (e.g. 'dir.main'), and the path is resolved relative to the current working directory")
+            driver_entry_scan_cache_release()
+            return (self.ctx, false)
+
+        # ROOT FIX (#138 Wall #1): a native-build seeded with one entry used to
+        # load ONLY the entry file — never its import closure. ctx.modules then
+        # lacked every imported module, resolve_import_symbols registered no
+        # imported symbols, and any cross-module callee lowered to
+        # HirExprKind.Error -> MIR CallIndirect(func=Copy(nil)) -> nil `.id`
+        # crash / llc "use of undefined value '%l0'". Resolve and load the
+        # entry's transitive import closure here (fixpoint over the growing
+        # source list = depth-first with the seen_sources visited set), then
+        # flip the existing --entry-closure pipeline gates so every closure
+        # module is parsed, lowered, and compiled into the binary. This also
+        # keeps the bootstrap Stage-4 path from parsing every explicit source
+        # tree before entry-closure pruning can happen.
+        if entry_closure_walk and not package_index_routed:
+            # Explicit --source roots are resolver fallbacks, not closure seeds.
+            # This preserves custom source layouts without parsing every file in
+            # each root before the entry's transitive imports are known.
+            var closure_loaded_mods = _driver_text_bucket_set_new(512)
+            var closure_loaded_paths: Dict<text, text> = {}
+            var closure_preidx = 0
+            while closure_preidx < all_sources.len():
+                val loaded_module_name = all_sources[closure_preidx].module_name
+                closure_loaded_mods[loaded_module_name] = true
+                closure_loaded_paths[loaded_module_name] = all_sources[closure_preidx].path
+                closure_preidx = closure_preidx + 1
+            var closure_seen_mods = _driver_text_bucket_set_new(512)
+            var closure_scan_sources = _driver_unique_physical_sources(all_sources)
+            var closure_queued_paths = _driver_text_bucket_set_new(512)
+            for queued_source in closure_scan_sources:
+                closure_queued_paths[_driver_physical_source_key(queued_source.path)] = true
+            # Coordinator/worker parity (debug): files this walk adds beyond its
+            # seeds, excluding those reached only through synthetic ABI edges.
+            var closure_parity_exempt = _driver_text_bucket_set_new(64)
+            var closure_walk_added: [text] = []
+            # Spellings bound through an alias row, keyed to the importer
+            # directory whose (possibly sibling) binding registered them.
+            var closure_alias_dir: Dict<text, text> = {}
+            var closure_idx = 0
+            # A 64-file cadence is adequate for ordinary progress, but hides
+            # the exact source that starts a tail stall.  Keep the normal
+            # receipt rate allocation-free and opt into an in-flight receipt
+            # for every source only during a bounded closure investigation.
+            val trace_closure_file =
+                (sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_TRACE_CLOSURE_FILE") ?? "") == "1"
+            log_phase(
+                "phase1:load_sources:closure:start logical={all_sources.len()} physical={closure_scan_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            log_build_progress("source_closure", "files", 0,
+                closure_scan_sources.len(), "pending", 0, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            if closure_scan_sources.len() > 0:
+                val closure_unit_scope_error = driver_library_unit_scope_prepare_v1(closure_scan_sources[0].path)
+                if closure_unit_scope_error != "":
+                    self.ctx.add_error(closure_unit_scope_error)
+                    log_phase(closure_unit_scope_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+            while closure_idx < closure_scan_sources.len():
+                if closure_idx % 64 == 0:
+                    log_phase(
+                        "phase1:load_sources:closure:progress index={closure_idx} physical={closure_scan_sources.len()} logical={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                val closure_src = closure_scan_sources[closure_idx]
+                if trace_closure_file:
+                    log_build_progress("source_closure", "files", closure_idx,
+                        closure_scan_sources.len(), closure_src.path,
+                        0, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                if closure_idx % 64 == 0:
+                    log_build_progress("source_closure", "files", closure_idx,
+                        closure_scan_sources.len(), closure_src.path,
+                        0, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                val closure_dir = _driver_entry_import_dirname(closure_src.path)
+                # Same import specs as the CLI coordinator walk.
+                var closure_imports = driver_closure_import_specs_v1(closure_src.path)
+                val closure_module = if closure_src.module_name.ends_with(".__init__"):
+                    closure_src.module_name[0:closure_src.module_name.len() - 9]
+                else:
+                    closure_src.module_name
+                # Hidden compiler ABI dependencies are admitted from a typed
+                # parser result. The substring is only an allocation-saving
+                # prefilter; it never decides whether a declaration is HAL.
+                if _driver_source_has_rt_annotation(closure_src.content):
+                    val rt_probe = parse_full_frontend(
+                        closure_src.content, closure_src.path,
+                        closure_src.module_name, self.ctx.logger)
+                    var closure_has_rt_hal = false
+                    var closure_has_rt_hal_foreign = false
+                    for probe_fn in rt_probe.functions.values():
+                        val probe_attr = parse_function_attrs(probe_fn.attributes)
+                        if probe_attr.is_rt_hal:
+                            closure_has_rt_hal = true
+                            if probe_attr.rt_hal_compare_c or probe_attr.rt_hal_compare_rust:
+                                closure_has_rt_hal_foreign = true
+                    if closure_has_rt_hal:
+                        closure_imports.push("std.nogc_sync_mut.rt_hal.boundary")
+                    if closure_has_rt_hal_foreign:
+                        closure_imports.push("std.nogc_sync_mut.rt_hal.process_task_arena")
+                        closure_imports.push("app.io.env_access_host")
+                # Dynamic MC/DC probes call the Pure-Simple capsule patchpoint
+                # ABI directly. Keep that owner in entry-closure builds even
+                # though the authored source does not need a synthetic import.
+                val mcdc_closure_mode = self.ctx.config["mcdc_mode"] ?? "off"
+                if mcdc_closure_mode == "dynamic":
+                    closure_imports.push("std.nogc_sync_mut.mcdc.dynamic_probe")
+                elif mcdc_closure_mode == "on":
+                    closure_imports.push("std.nogc_sync_mut.mcdc.static_probe")
+                log_phase(
+                    "phase1:load_sources:closure:scan path={closure_src.path} imports={closure_imports.len()} content_len={closure_src.content.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                if source_trace:
+                    log_compiler_message_v1("[load_sources] entry-closure scan {closure_src.path} imports {closure_imports.len()}", self.ctx.options.diagnostics_to_stderr)
+                var bare_imports_checked = false
+                var required_bare_imports: [text] = []
+                for closure_mp_input in closure_imports:
+                    val authored_mp = if closure_mp_input.starts_with(".") and
+                        not closure_mp_input.starts_with(".."):
+                        closure_module + closure_mp_input
+                    else:
+                        closure_mp_input
+                    val closure_mp = library_mode_import_key_v1(authored_mp,
+                        self.ctx.options.library_mode, closure_src.module_name)
+                    if closure_mp == "":
+                        self.ctx.add_error("LIBRARY_MODE_IMPORT_CONTEXT_INVALID: " + closure_src.path)
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+                    # A bare spelling binds importer-relative (`use types` is
+                    # the importer's sibling when one exists), so the same
+                    # spelling from another directory must be resolved again.
+                    val closure_seen_key = closure_dir + "|" + closure_mp
+                    if closure_seen_mods.contains_key(closure_seen_key):
+                        continue
+                    val selected_source = match driver_library_mode_selected_v1(
+                            closure_mp_input, closure_source_roots, closure_dir,
+                            self.ctx.options.library_mode, closure_src.module_name):
+                        case Ok(value): value
+                        case Err(reason):
+                            self.ctx.add_error(reason)
+                            log_phase(reason, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                            driver_entry_scan_cache_release()
+                            return (self.ctx, false)
+                    # An alias registered from ANOTHER directory is an
+                    # importer-relative binding, not this importer's owner.
+                    val alias_dir = closure_alias_dir.get(closure_mp) ?? ""
+                    val loaded_path = if alias_dir != "" and alias_dir != closure_dir: "" else: closure_loaded_paths.get(closure_mp) ?? ""
+                    val owner_selection = match selected_source:
+                        case SourceRootResolutionV1.Found(path):
+                            SourceRootResolutionV1.Found(_driver_physical_source_key(path))
+                        case _: selected_source
+                    val loaded_key = if loaded_path == "": "" else: _driver_physical_source_key(loaded_path)
+                    val owner_error = native_source_root_loaded_owner_error_v1(
+                        owner_selection, loaded_key)
+                    if owner_error != "":
+                        self.ctx.add_error(owner_error)
+                        log_phase(owner_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+                    # driver_resolve_closure_import_v1, split so the owner check
+                    # above reuses the source-root answer.
+                    val closure_selected_source = driver_closure_file_from_selection_v1(
+                        selected_source, closure_mp_input, closure_dir)
+                    var closure_file = match closure_selected_source:
+                        case SourceRootResolutionV1.Found(path): path
+                        case SourceRootResolutionV1.Missing: ""
+                        case SourceRootResolutionV1.Ambiguous(directory):
+                            val reason = "SOURCE_ROOT_AMBIGUOUS: import '{closure_mp}' has competing numbered directories under '{directory}'"
+                            self.ctx.add_error(reason)
+                            log_phase(reason, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                            driver_entry_scan_cache_release()
+                            return (self.ctx, false)
+                    if closure_file == "":
+                        # A missing bare spelling can be scoped in one file but
+                        # required in its sibling. Cache only resolved lookups.
+                        if closure_mp.contains("."):
+                            self.ctx.add_error("unresolved import '{closure_mp}' (used in {closure_src.path}): no source file found for this module path relative to the working directory, src/, src/lib/, or '{closure_dir}'")
+                        elif loaded_path == "":
+                            if not bare_imports_checked:
+                                required_bare_imports = driver_required_bare_imports_v1(closure_src.content)
+                                bare_imports_checked = true
+                            val missing_error = driver_missing_bare_import_error_v1(
+                                required_bare_imports, closure_mp_input, closure_src.path)
+                            if missing_error != "":
+                                self.ctx.add_error(missing_error)
+                        # add_error alone is not observable from a staged
+                        # bootstrap: the Stage-3 native-build worker does not
+                        # forward phase-1 ctx errors, so a run that dropped a
+                        # module here printed only `native-build failed without
+                        # diagnostics` 10,000 lines later, and the drop had to be
+                        # inferred. log_phase IS captured. See
+                        # doc/08_tracking/bug/stage3_closure_omits_definition_owner_modules_2026-09-01.md
+                        log_phase(
+                            "phase1:load_sources:closure:unresolved module={closure_mp} used_in={closure_src.path} dir={closure_dir}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                        continue
+                    closure_seen_mods[closure_seen_key] = true
+                    closure_file = driver_library_mode_native_owner_v1(closure_file, closure_mp_input, closure_dir,
+                        self.ctx.options.library_mode, closure_src.module_name)
+                    # Unit-aware admission (semantic_library_units.md §5 item 5).
+                    val closure_unit_error = driver_library_unit_import_check_v1(closure_src.path, closure_file, closure_mp_input)
+                    if closure_unit_error != "":
+                        self.ctx.add_error(closure_unit_error)
+                        log_phase(closure_unit_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+                    val closure_edge_exempt = driver_closure_synthetic_spec_v1(closure_mp_input) or
+                        driver_closure_parity_exempt_v1(closure_parity_exempt, closure_src.path)
+                    # Dedup by physical file, never by spelling: a spelling
+                    # already loaded from ANOTHER file still contributes this one.
+                    var closure_name_collision = false
+                    if closure_loaded_mods.contains_key(closure_mp):
+                        val loaded_owner = closure_loaded_paths.get(closure_mp) ?? ""
+                        if loaded_owner == "" or _driver_physical_source_key(loaded_owner) == _driver_physical_source_key(closure_file):
+                            log_phase(
+                                "phase1:load_sources:closure:already-loaded module={closure_mp} used_in={closure_src.path}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                            continue
+                        closure_name_collision = true
+                        log_phase(
+                            "phase1:load_sources:closure:spelling-collision module={closure_mp} used_in={closure_src.path} loaded={loaded_owner} file={closure_file}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                    var closure_loaded = if explicit_entry_closure or native_group_inputs.len() > 0:
+                        _driver_collect_explicit_compiler_source(closure_file)
+                    else:
+                        _driver_collect_entry_import_source(closure_file)
+                    if closure_loaded.len() == 0:
+                        self.ctx.add_error("import '{closure_mp}' (used in {closure_src.path}) resolved to '{closure_file}' but that file is empty or excluded from compilation")
+                        # Third silent exit from this loop, and the one that hid
+                        # longest: the module RESOLVES to a real file, so the
+                        # unresolved trace never fires, but the collect policy
+                        # returns nothing and the module leaves the closure.
+                        log_phase(
+                            "phase1:load_sources:closure:excluded module={closure_mp} used_in={closure_src.path} file={closure_file}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                        continue
+                    var closure_has_exact = false
+                    for cs in closure_loaded:
+                        if cs.module_name == closure_mp:
+                            closure_has_exact = true
+                    var closure_content = ""
+                    for cs in closure_loaded:
+                        closure_content = cs.content
+                        val closure_key = cs.path + "::" + cs.module_name
+                        if not seen_sources.contains_key(closure_key):
+                            seen_sources[closure_key] = true
+                            all_sources.append(cs)
+                            closure_loaded_mods[cs.module_name] = true
+                            closure_loaded_paths[cs.module_name] = cs.path
+                        val closure_physical_key = _driver_physical_source_key(cs.path)
+                        if not closure_queued_paths.contains_key(closure_physical_key):
+                            closure_queued_paths[closure_physical_key] = true
+                            closure_scan_sources.append(cs)
+                            if closure_edge_exempt:
+                                closure_parity_exempt[closure_physical_key] = true
+                            else:
+                                closure_walk_added.push(cs.path)
+                        elif not closure_edge_exempt and closure_parity_exempt.contains_key(closure_physical_key):
+                            # An authored import also reaches it: the coordinator counts it.
+                            closure_parity_exempt[closure_physical_key] = false
+                    if not closure_has_exact and not closure_name_collision:
+                        # The path-derived module name differs from the import
+                        # path (e.g. an entry-directory-relative import). Alias
+                        # the file under the import path so
+                        # resolve_import_symbols finds it by name.
+                        val closure_alias_key = closure_file + "::" + closure_mp
+                        if not seen_sources.contains_key(closure_alias_key):
+                            seen_sources[closure_alias_key] = true
+                            all_sources.append(SourceFile(path: closure_file, content: closure_content, module_name: closure_mp))
+                            closure_loaded_mods[closure_mp] = true
+                            closure_loaded_paths[closure_mp] = closure_file
+                            closure_alias_dir[closure_mp] = closure_dir
+                closure_idx = closure_idx + 1
+            log_phase(
+                "phase1:load_sources:closure:done scanned={closure_idx} logical={all_sources.len()} added={closure_walk_added.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            # A group worker walks only its group's seeds: no coordinator parity.
+            val closure_parity_reason = if native_group_inputs.len() > 0: "" else:
+                driver_closure_parity_error_v1(
+                    closure_scan_sources, closure_parity_exempt, closure_walk_added)
+            if closure_parity_reason != "":
+                self.ctx.add_error(closure_parity_reason)
+                log_phase(closure_parity_reason, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+            log_build_progress("source_closure", "files", closure_idx,
+                closure_idx, "complete", 1, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            # Every entry walk is now a closure, including the compiler-owned
+            # explicit-entry API.  Downstream parse/HIR/MIR gates consult this
+            # environment channel (they do not receive the local
+            # `explicit_entry_closure` boolean).  Leaving it at `0` made source
+            # loading create canonical aliases while parsing treated them as a
+            # bulk build: numbered-directory spellings then survived into HIR,
+            # produced thousands of invalid export origins, and eventually
+            # crashed the final walker on poisoned statements.
+            rt_env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+
+        # Preclosed source selection has already validated the complete entry
+        # closure, but the existing parser still needs closure mode to preserve
+        # its entry-source semantics.
+        if admitted_preclosed.is_some():
+            # One alias walk per frozen selection, not per consumer process:
+            # later unit children replay the first walk's rows from the HIR queue,
+            # later MIR shard children from the MIR shard queue
+            # (driver_preclosed_alias_index_v1.spl).
+            val request = handoff_list[0]
+            val alias_enabled = preclosed_alias_index_enabled_v1(sosix_env_get_nullable(PRECLOSED_ALIAS_INDEX_ENV_V1) ?? "")
+            val alias_queue = preclosed_alias_index_queue_v1(sosix_env_get_nullable("SIMPLE_HIR_SHARD_QUEUE") ?? "",
+                sosix_env_get_nullable("SIMPLE_MIR_SHARD_QUEUE") ?? "")
+            val aliased = if request.alias_map_path != "":
+                val decoded = preclosed_alias_map_open_v2(request.alias_map_path, request.alias_map_digest,
+                    request.alias_physical_count, request.alias_original_count, request.alias_logical_count)
+                if decoded.is_err():
+                    self.ctx.add_error(decoded.unwrap_err())
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                admitted_alias_map = Some(decoded.unwrap())
+                driver_preclosed_source_aliases_authenticated_v2(all_sources, preclosed_snapshot_root,
+                    decoded.unwrap(), request.alias_map_digest, alias_enabled, alias_queue)
+            else:
+                driver_preclosed_source_aliases_indexed_v1(all_sources, closure_source_roots,
+                    preclosed_snapshot_root, self.ctx.options.library_mode, alias_enabled, alias_queue)
+            match aliased:
+                case Ok(sources): all_sources = sources
+                case Err(reason):
+                    self.ctx.add_error(reason)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+            if not rt_env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1"):
+                self.ctx.add_error("preclosed entry parser mode unavailable")
+                driver_entry_scan_cache_release()
+                return (self.ctx, false)
+
+        # Add core source roots only when compiling project sources (self-hosted build).
+        # native-build --entry-closure suppresses this implicit whole-src bulk-load
+        # so a small userland entry doesn't compile all of src/{app,lib,compiler,runtime}.
+        # Interpret mode resolves imported modules lazily through the interpreter
+        # module loader. Bulk-loading the four trees here defeats that contract:
+        # even a one-file test or the native-build worker parses 600+ unrelated
+        # modules before its entry can run, exceeding the normal CPU/RSS guard.
+        val nb_entry_closure = admitted_preclosed.is_some() or explicit_entry_closure or native_group_inputs.len() > 0 or (
+            sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? "") == "1"
+        val compile_mode = self.ctx.options.mode
+        val needs_bulk_project_sources = compile_mode != CompileMode.Check and compile_mode != CompileMode.Interpret
+        if (has_project_source and needs_bulk_project_sources and
+                not nb_entry_closure and not package_index_routed and
+                not full_inventory_mode):
+            val paths: [text] = ["src/app", "src/lib", "src/compiler", "src/runtime"]
+            val bulk_loaded = _driver_collect_sources_via_find(paths)
+            if bulk_loaded.len() > 0:
+                for s in bulk_loaded:
+                    val source_key = s.path + "::" + s.module_name
+                    if not seen_sources.contains_key(source_key):
+                        seen_sources[source_key] = true
+                        all_sources.append(s)
+            else:
+                for p in paths:
+                    val loaded = _driver_collect_sources(p)
+                    for s in loaded:
+                        val source_key = s.path + "::" + s.module_name
+                        if not seen_sources.contains_key(source_key):
+                            seen_sources[source_key] = true
+                            all_sources.append(s)
+
+        log_phase("phase1:load_sources:bulk:done logical={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        if admitted_task and driver_admitted_epoch_error_v1() != "":
+            self.ctx.add_error("admitted source rejected: {driver_admitted_epoch_error_v1()}")
+            driver_entry_scan_cache_release()
+            return (self.ctx, false)
+        val module_collision = _driver_module_name_collision(all_sources)
+        if module_collision != "":
+            self.ctx.add_error(module_collision)
+            driver_entry_scan_cache_release()
+            return (self.ctx, false)
+
+        # Single assignment avoids chained push issue
+        # The streaming compiler owns one canonical context. Commit source
+        # inventory directly instead of reconstructing a whole CompileContext
+        # value and transporting it through the phase-1 tuple boundary.
+        log_phase("phase1:load_sources:collision_check:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        self.ctx.sources = all_sources
+        var owned_paths: [text] = []
+        var owned_authored_paths: [text] = []
+        var owned_contents: [text] = []
+        var owned_byte_lengths: [i64] = []
+        var owned_content_hashes: [i64] = []
+        var owned_identities: [text] = []
+        var identity_by_physical_path: Dict<text, text> = {}
+        var owned_module_names: [text] = []
+        var content_by_physical_path: Dict<text, text> = {}
+        for loaded_source in all_sources:
+            val owned_path = driver_source_owner_text_copy(loaded_source.path)
+            val physical_key = _driver_physical_source_key(owned_path)
+            var owned_content = ""
+            if content_by_physical_path.contains_key(physical_key):
+                owned_content = content_by_physical_path[physical_key]
+            else:
+                owned_content = driver_source_owner_text_copy(loaded_source.content)
+                content_by_physical_path[physical_key] = owned_content
+            owned_paths = owned_paths.push(owned_path)
+            # Programmatic and closure-alias SourceFile values legitimately
+            # omit the original spelling.  The frozen phase-1 owner must still
+            # publish a non-empty deterministic provenance path for archive
+            # schedule/journal replay, so use the SourceFile contract's
+            # canonical-path fallback before the transient value is released.
+            owned_authored_paths = owned_authored_paths.push(
+                driver_source_owner_text_copy(source_file_authored_path(loaded_source)))
+            owned_contents = owned_contents.push(owned_content)
+            owned_byte_lengths = owned_byte_lengths.push(owned_content.byte_len())
+            val raw_content_hash = rt_hash_text(owned_content)
+            owned_content_hashes = owned_content_hashes.push(
+                if raw_content_hash == 0: 1 else: raw_content_hash)
+            # Capture the whole-source sha256 HERE, while the content is still
+            # live. Every later holder of this text is freed/blanked before
+            # native capsule freeze, so this is the only point at which the
+            # frozen source identity can still be computed. Digests are memoised
+            # per physical path so an aliased file is hashed once.
+            var owned_identity = ""
+            if identity_by_physical_path.contains_key(physical_key):
+                owned_identity = identity_by_physical_path[physical_key]
+            else:
+                owned_identity = driver_scratch_sha256_text_v1(owned_content)
+                identity_by_physical_path[physical_key] = owned_identity
+            owned_identities = owned_identities.push(owned_identity)
+            owned_module_names = owned_module_names.push(
+                driver_source_owner_text_copy(loaded_source.module_name))
+        log_phase("phase1:load_sources:owner_copy:done n={all_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        self.ctx.native_objectless_decl_proofs = {}
+        var owned_resolution_roots: [text] = []
+        for root in closure_source_roots:
+            owned_resolution_roots.push(driver_source_owner_text_copy(root))
+        self.ctx.source_resolution_roots_owner = owned_resolution_roots
+        self.ctx.source_paths_owner = owned_paths
+        self.ctx.source_authored_paths_owner = owned_authored_paths
+        self.ctx.source_contents_owner = owned_contents
+        self.ctx.source_byte_lengths_owner = owned_byte_lengths
+        self.ctx.source_content_hashes_owner = owned_content_hashes
+        self.ctx.source_identities_owner = owned_identities
+        self.ctx.source_module_names_owner = owned_module_names
+        # The complete inventory proves negatives. Positive policy source
+        # bytes are bounded-read and SHA-checked independently of compile
+        # sources, then parsed once and shared through reference owners.
+        if visibility_snapshot_id != "":
+            for source_row in 0..owned_paths.len():
+                val path = owned_paths[source_row]
+                if not visibility_snapshot_selected.contains_key(path) or
+                        visibility_snapshot_selected[path] != owned_identities[source_row]:
+                    self.ctx.add_error("manifest observation source digest mismatch: " + path)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+        var visibility_policies: Dict<text, VisibilityManifestPolicyV1> = {}
+        var visibility_evidence: [VisibilityManifestEvidenceV1] = []
+        val visibility_roots_prevalidated = visibility_snapshot_id != "" and
+            visibility_manifest_roots_valid_v1(preclosed_snapshot_root, owned_resolution_roots) == ""
+        for source_row in 0..owned_paths.len():
+            var evidence = VisibilityManifestEvidenceV1()
+            if visibility_snapshot_id != "":
+                val observed = if visibility_roots_prevalidated:
+                    visibility_manifest_reads_prevalidated_v1(owned_paths[source_row],
+                        preclosed_snapshot_root, visibility_snapshot_id,
+                        visibility_inventory, visibility_snapshot_selected)
+                else:
+                    visibility_manifest_reads_v1(owned_paths[source_row],
+                        preclosed_snapshot_root, owned_resolution_roots, visibility_snapshot_id,
+                        visibility_inventory, visibility_snapshot_selected)
+                if observed.is_err():
+                    self.ctx.add_error(observed.unwrap_err())
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                val observations = observed.unwrap()
+                for row in observations.reads:
+                    if not row.exists: continue
+                    if not visibility_policies.contains_key(row.manifest_path):
+                        if not visibility_resolver_index.?:
+                            self.ctx.add_error("manifest resolver index unavailable")
+                            driver_entry_scan_cache_release()
+                            return (self.ctx, false)
+                        val loaded = self.load_visibility_manifest_policy_v1(row,
+                            observations.root, visibility_resolver_index!, visibility_snapshot_selected)
+                        if loaded.is_err():
+                            self.ctx.add_error(loaded.unwrap_err())
+                            driver_entry_scan_cache_release()
+                            return (self.ctx, false)
+                        visibility_policies[row.manifest_path] = loaded.unwrap()
+                    val policy = visibility_policies[row.manifest_path]
+                    if policy.content_sha256 != row.content_sha256 or
+                            policy.snapshot_id != row.snapshot_id or policy.coverage_root != observations.root or
+                            policy.directory_path != row.directory_path:
+                        self.ctx.add_error("manifest policy observation join mismatch: " + row.manifest_path)
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
+                    observations.policies = observations.policies.push(policy)
+                evidence = driver_visibility_evidence_copy_v1(observations)
+            visibility_evidence.push(evidence)
+            all_sources[source_row] = source_file_with_manifest_evidence_v1(all_sources[source_row], evidence)
+        log_phase("phase1:load_sources:visibility_evidence:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        self.ctx.source_manifest_evidence_owner_v1 = visibility_evidence
+        self.ctx.sources = all_sources
+        # Capture compact public facets from the actual admitted source list,
+        # before either boxed or streaming source buffers are reclaimed. The
+        # adapter validates raw alias ambiguity and reuses phase-1 SHA owners.
+        # Pure --parse-shard and --hir-shard workers exit before MIR/codegen
+        # witness assembly, while the parent builds the whole-inventory index.
+        # A per-file unit child (SIMPLE_HIR_SHARD + SIMPLE_FILE_WORKER_UNIT=1)
+        # lowers MIR only for its picked batch, so phase 2 builds a unit-scoped
+        # index for those targets and their direct imports once the pick and
+        # surfaces are known (driver_source_parse_streaming.spl). Building it
+        # here sliced all ~7,000 inventory bodies in EVERY unit: ~45M retained
+        # allocations, ~5.7 GB footprint and ~25 s per unit, which drove the
+        # Stage 4 CLI past its 18 GiB cap. Bug:
+        # doc/08_tracking/bug/p4_unit_whole_inventory_interface_index_2026-11-25.md
+        val hir_shard_child = (sosix_env_get_nullable("SIMPLE_PARSE_SHARD") ?? "") != "" or
+            (sosix_env_get_nullable("SIMPLE_HIR_SHARD") ?? "") != ""
+        val unit_child = hir_shard_child and
+            (sosix_env_get_nullable("SIMPLE_FILE_WORKER_UNIT") ?? "") == "1"
+        # Only the streaming phase 2 owns the unit-scoped build; any other
+        # unit route keeps the whole-inventory index.
+        if (hir_shard_child and not unit_child) or
+                (unit_child and driver_streaming_surface_enabled(self.ctx)):
+            self.ctx.native_source_interface_index_v1 = None
+        else:
+            match native_source_interface_index_from_sources_with_digests_v1(
+                    all_sources, owned_paths, owned_identities):
+                case Ok(index): self.ctx.native_source_interface_index_v1 = Some(index)
+                case Err(reason):
+                    self.ctx.add_error("native source interface index refused: " + reason)
+                    return (self.ctx, false)
+        log_phase("phase1:load_sources:interface_index:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        self.ctx.native_module_input_fact_snapshots_v1 = {}
+        # Canonical phase-1 owners now retain the source bodies. Drop the
+        # duplicate scan payloads before parsing/lowering grows compiler RSS.
+        driver_entry_scan_cache_release()
+        if source_trace:
+            log_compiler_message_v1("[load_sources] total {all_sources.len()}", self.ctx.options.diagnostics_to_stderr)
+
+        # The authenticated preclosed route skips the entry walk that normally
+        # publishes this mode. Both the flat bridge and HIR import lowering
+        # require it to retain real non-entry declarations and function bodies.
+        # Publish only after all source admission checks have succeeded; keep it
+        # live through parse/HIR, as on the ordinary entry-walk route.
+        if admitted_preclosed.is_some() and self.ctx.error_count_value == 0:
+            if not rt_env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1"):
+                self.ctx.add_error("preclosed source parser mode publication failed: {preclosed_snapshot_root}")
+                return (self.ctx, false)
+            val published_closure_mode = sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? ""
+            if published_closure_mode != "1":
+                self.ctx.add_error("preclosed source parser mode readback failed: {preclosed_snapshot_root}")
+                return (self.ctx, false)
+
+        # No proof synthesis from ambient SCV strings. Ordinary preclosed
+        # builds may retain the same compact proof only when the authenticated
+        # selection exactly corresponds to the loaded source owner vectors.
+        # A partial/file-worker selection that cannot prove correspondence
+        # retains the full environment identity; explicit modes remain strict.
+        val ordinary_preclosed_candidate = not post_mir_source_proof_requested and
+            admitted_preclosed.is_some() and handoff_list.len() == 1 and unit_child and
+            native_ordinary_scv_file_worker_transport_allowed_v1("1",
+                sosix_env_get_nullable("SIMPLE_MIR_SHARD") ?? "",
+                sosix_env_get_nullable("SIMPLE_MIR_SHARD_QUEUE") ?? "",
+                sosix_env_get_nullable("SIMPLE_MIR_SHARD_OWNER") ?? "",
+                sosix_env_get_nullable("SIMPLE_HIR_SHARD_QUEUE") ?? "",
+                sosix_env_get_nullable("SIMPLE_MIR_SHARD_LINK") ?? "",
+                sosix_env_get_nullable("SIMPLE_NATIVE_BUILD_EMIT_OBJECT") ?? "",
+                native_group_request_path_v1() != "" or self.ctx.options.collection_memory_budget_bytes >= 0 or
+                    (sosix_env_get_nullable("SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_READ") ?? "") != "" or
+                    (sosix_env_get_nullable("SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE") ?? "") != "")
+        if (post_mir_source_proof_requested or ordinary_preclosed_candidate) and self.ctx.error_count_value == 0:
+            if admitted_preclosed.is_none() or handoff_list.len() != 1:
+                self.ctx.add_error("post-MIR source proof requires authenticated preclosed request")
+                return (self.ctx, false)
+            val request = handoff_list[0]
+            val checked = if ordinary_preclosed_candidate and admitted_alias_map.is_some():
+                val projected = preclosed_alias_project_owner_v2(preclosed_snapshot_root, admitted_alias_map.unwrap(),
+                    owned_paths, owned_authored_paths, owned_module_names, owned_identities, owned_byte_lengths)
+                if projected.is_err():
+                    self.ctx.add_error(projected.unwrap_err())
+                    return (self.ctx, false)
+                val physical = projected.unwrap()
+                native_source_admission_from_loaded_or_subset_v1(
+                    preclosed_snapshot_root, request.source_digest, request.generation,
+                    admitted_preclosed.unwrap(), request.receipt_digest,
+                    physical.paths, physical.digests, physical.byte_counts, false)
+            elif ordinary_preclosed_candidate:
+                native_ordinary_source_admission_from_logical_v1(
+                    preclosed_snapshot_root, request.source_digest, request.generation,
+                    admitted_preclosed.unwrap(), request.receipt_digest,
+                    owned_paths, owned_identities, owned_byte_lengths, owned_module_names)
+            else:
+                native_source_admission_from_loaded_or_subset_v1(
+                    preclosed_snapshot_root, request.source_digest, request.generation,
+                    admitted_preclosed.unwrap(), request.receipt_digest,
+                    owned_paths, owned_identities, owned_byte_lengths, false)
+            if checked.is_err():
+                self.ctx.add_error(checked.unwrap_err())
+                return (self.ctx, false)
+            if checked.unwrap().is_some():
+                val proof = checked.unwrap().unwrap()
+                var owner_rows: [text] = []
+                for row in native_post_mir_source_admission_pack_v1(proof):
+                    owner_rows.push(driver_source_owner_text_copy(row))
+                if post_mir_source_proof_requested:
+                    self.ctx.native_post_mir_source_admission_owner_v1 = owner_rows
+                if post_mir_reuse_requested or ordinary_preclosed_candidate:
+                    val authority = native_post_mir_reuse_authority_pack_v2(proof, request.binding)
+                    if authority.is_err():
+                        self.ctx.add_error(authority.unwrap_err())
+                        return (self.ctx, false)
+                    var authority_rows: [text] = []
+                    for row in authority.unwrap():
+                        authority_rows.push(driver_source_owner_text_copy(row))
+                    if post_mir_reuse_requested:
+                        self.ctx.native_post_mir_reuse_authority_owner_v2 = authority_rows
+                    else:
+                        self.ctx.native_ordinary_scv_source_admission_owner_v1 = owner_rows
+                        self.ctx.native_ordinary_scv_authority_owner_v1 = authority_rows
+                        if admitted_alias_map.is_some():
+                            val mapping_digest = preclosed_alias_mapping_digest_v2(admitted_alias_map.unwrap())
+                            if mapping_digest.is_err():
+                                self.ctx.add_error(mapping_digest.unwrap_err())
+                                return (self.ctx, false)
+                            self.ctx.native_ordinary_scv_alias_owner_v2 = [request.alias_map_digest,
+                                request.alias_physical_count.to_text(), request.alias_original_count.to_text(),
+                                mapping_digest.unwrap()]
+
+        # Keep the scalar error verdict in this aggregate's owning frame.  The
+        # self-hosted Stage2 ABI cannot safely pass the freshly copied
+        # CompileContext through another receiver-method boundary here.
+        (self.ctx, self.ctx.error_count_value == 0)
+use compiler.common.diagnostics.span.{Span}

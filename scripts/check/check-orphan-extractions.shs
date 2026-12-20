@@ -1,0 +1,51 @@
+#!/bin/sh
+# Orphan-extraction ratchet gate (bug unwired_extractions_audit_2026-08-11,
+# "Systemic fix").
+#
+# Thin wrapper over the pure Simple app.audit.orphan_extraction via
+# scripts/check/orphan_extraction_entry.spl. Flags tracked src/ modules under a
+# common/ shared/ util/ utils/ directory that no OTHER file imports (production
+# or spec; a same-directory __init__.spl/mod.spl re-export does not count).
+#   new orphan (not in allowlist)   -> FAIL (exit 1)
+#   stale allowlist entry            -> FAIL (exit 1)
+#   nothing checked / tool failure   -> ERROR (exit 2)
+# Allowlist: scripts/check/orphan_extraction_allowlist.txt, `path  # reason`.
+# The signal is fail-open (use is warn-only, sibling preloading): a finding is
+# a prompt for a symbol-level check, never a deletion order.
+# Logic is covered by test/01_unit/app/audit/orphan_extraction_spec.spl.
+#
+# Usage: sh scripts/check/check-orphan-extractions.shs [--list] [<allowlist>]
+# Env: SIMPLE_BIN (default bin/simple). Verdict is the last stdout line.
+
+LC_ALL=C
+export LC_ALL
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(cd "$script_dir/../.." && pwd)
+entry="$script_dir/orphan_extraction_entry.spl"
+SIMPLE_BIN=${SIMPLE_BIN:-"$repo_root/bin/simple"}
+
+if [ ! -f "$entry" ]; then
+    echo "ERROR — nothing was checked (missing entry: $entry)"; exit 2
+fi
+cd "$repo_root" || { echo "ERROR — nothing was checked (cd $repo_root failed)"; exit 2; }
+
+for a in "$@"; do
+    if [ "$a" = "--list" ]; then
+        exec "$SIMPLE_BIN" run "$entry" -- "$@"
+    fi
+done
+
+tmpout=$(mktemp 2>/dev/null) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+"$SIMPLE_BIN" run "$entry" -- "$@" > "$tmpout" 2>/dev/null
+irc=$?
+tr -d '\r' < "$tmpout" | grep -E '^(orphan|stale-allowlist): '
+out=$(tr -d '\r' < "$tmpout" | grep -E '^(PASS|FAIL|ERROR) ' | tail -n 1)
+rm -f "$tmpout"
+case $out in
+    "PASS "*) [ "$irc" -eq 0 ] && { echo "$out"; exit 0; } ;;
+    "FAIL "*) [ "$irc" -eq 1 ] && { echo "$out"; exit 1; } ;;
+    "ERROR "*) echo "$out"; exit 2 ;;
+esac
+echo "ERROR — nothing was checked (verdict/rc mismatch or no verdict, rc=$irc)"
+exit 2

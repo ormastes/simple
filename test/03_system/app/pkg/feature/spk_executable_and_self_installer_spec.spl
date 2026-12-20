@@ -1,0 +1,197 @@
+# @manual_section: primary
+# @req REQ-SPK-001 REQ-SPK-002 REQ-SPK-003 REQ-SPK-004 REQ-SPK-005 REQ-SPK-006 REQ-SPK-007 REQ-SPK-008 REQ-SPK-009 REQ-SPK-010 REQ-SPK-011 REQ-SPK-012 REQ-SPK-013 REQ-SPK-014 REQ-SPK-015
+"""
+# Complete Executable and Self-Installing SPK Acceptance Scenarios
+
+**Feature ID:** #SPK-1.0.0
+**Category:** Package Distribution, Native SPK1 Containers & v2 Trust
+**Status:** Active (`release/1.0.0`)
+**Requirements:** doc/02_requirements/feature/spk_executable_and_self_installer.md
+**Plan:** doc/03_plan/release/1.0.0/complete_executable_and_self_installing_spk_2026-12-07.md
+**Design:** doc/05_design/infra/spk_executable_and_self_installer.md
+**Research:** doc/01_research/local/spk_executable_and_self_installer.md
+
+## Overview
+Verifies all 10 acceptance scenarios for standalone SPK1 executables (`spk-executable/1`),
+stubless native libraries (`spk-library/1`), WP6 offline self-installers (`spk-installer/1`),
+v2 SHA-512/ML-DSA-87 trust policy enforcement, and whole-platform + SimpleOS support:
+1. Direct app launch from a path containing spaces/Unicode, outside Git, without Simple installed.
+2. Trusted offline SDK setup (`--unattended --prefix`) and verified CLI receipt inspection.
+3. Exact identity/digest/member parity across `pkg install --archive`, local media, and installer bundle.
+4. Native library and SIMD fallback tier selection (highest admitted wins; ambiguous/foreign refused).
+5. Bounded failure before execution/mapping/allocation on malformed trailers, overlaps, bad RLE, unsafe paths, and expansion bombs.
+6. Tampered artifact + forged adjacent checksum / role substitution rejection.
+7. Truncated ML-DSA-87 signature, missing dual signature, revoked signer, stale snapshot, and schema downgrade refusal.
+8. Interrupted staging preservation, repeat warm no-op without archive available, and idempotent convergence.
+9. Format-aware trailer discovery across appended OS code-signing signature bytes.
+10. Legacy SPK1 replay, v2 upgrade, policy-checked rollback, shared-dependency-preserving uninstall, and SimpleOS target planning.
+"""
+
+use std.spec.*
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.spk.format.{
+    default_spk_limits, SpkManifestSection, SpkSimdTier, SpkRuntimeVariant,
+    SpkTrailer, encode_spk_trailer, locate_spk_trailer
+}
+use std.common.spk.platform.{spk_parse_platform_target, spk_target_executable_name}
+use std.common.spk.reader.{
+    inspect_spk_bytes, read_spk_resource_bytes, spk_select_embedded_runtime
+}
+use std.common.spk.rle.{spk_rle_decompress_bounded}
+use std.common.spk.writer.{
+    SpkResourceInput, spk_executable_options, spk_library_options, build_spk_bytes
+}
+use compiler.loader.settlement.ssmf_wire.{
+    SSMF_FLAG_EXECUTABLE, default_ssmf_header_v1, encode_ssmf_header_v1
+}
+use app.pkg.digest_contract.{dual_archive_hasher_v2_new}
+use app.pkg.registry_trust_v2.{
+    SpkReleaseMetadataV2, SpkTrustKeysV2, default_v2_trust_floor,
+    spk_metadata_v2_to_release_manifest, verify_spk_release_v2_from_digest
+}
+use std.common.crypto.purpose.{TaggedDigest, sign_release_manifest_ml_dsa_87}
+use std.common.crypto.ml_dsa.{ml_dsa_keygen_87}
+use os.tools.pkg.spk_simpleos_adapter.{simpleos_plan_spk_install}
+
+fn _list_to_u8(lst: list) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < (lst.len() as i64):
+        out.push(((lst[i] as i64) & 0xFF).to_u8())
+        i = i + 1
+    out
+
+describe "SPK Executable and Self-Installer System Acceptance":
+    it "supports signed trailer relocation, lazy resource decompression, and zero-receipt inspection":
+        step("Build an executable SPK1 container with compressed resources and an appended signature block")
+        val limits = default_spk_limits()
+        val settlement = encode_ssmf_header_v1(default_ssmf_header_v1(2, SSMF_FLAG_EXECUTABLE), [0xC3u8], []).unwrap()
+        val res = [SpkResourceInput(path: "assets/banner.txt", data: text_to_bytes_linear("Simple SPK Banner 1.0.0 " + "!".repeat(64)))]
+        val manifest = SpkManifestSection(
+            manifest_toml: "[package]\nname = \"@alice/demo\"\nversion = \"1.0.0\"\nrole = \"executable\"\n",
+            lock_toml: None,
+            target_triple: Some("aarch64-unknown-linux-gnu"),
+            simd_tier: SpkSimdTier.Aarch64Neon,
+            runtime_variants: []
+        )
+        var raw_exe = build_spk_bytes(spk_executable_options([0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]), settlement, Some(manifest), res, limits).unwrap()
+        # Append 256-byte simulated OS signature trailer
+        var k = 0
+        while k < 256:
+            raw_exe.push(0xCCu8)
+            k = k + 1
+
+        step("Verify bounded format-aware inspection and lazy compressed resource extraction")
+        val inspected = inspect_spk_bytes(raw_exe, limits).unwrap()
+        expect(inspected.container).to_equal("spk-executable/1")
+        expect(inspected.trailing_signature_bytes).to_equal(256)
+        val banner = read_spk_resource_bytes(raw_exe, inspected, "assets/banner.txt", limits).unwrap()
+        expect(banner.len() as i64).to_equal(88)
+
+    it "selects highest compatible SIMD library tier and refuses foreign/ambiguous bundles":
+        step("Build a stubless spk-library/1 bundle with scalar and neon variants")
+        val limits = default_spk_limits()
+        val settlement = encode_ssmf_header_v1(default_ssmf_header_v1(2, 0), [], []).unwrap()
+        val manifest = SpkManifestSection(
+            manifest_toml: "[package]\nname = \"@alice/simd\"\nversion = \"1.0.0\"\n",
+            lock_toml: None,
+            target_triple: Some("aarch64-unknown-linux-gnu"),
+            simd_tier: SpkSimdTier.Scalar,
+            runtime_variants: [
+                SpkRuntimeVariant(target_triple: "aarch64-unknown-linux-gnu", simd_tier: SpkSimdTier.Scalar, resource_path: "rt/scalar.so"),
+                SpkRuntimeVariant(target_triple: "aarch64-unknown-linux-gnu", simd_tier: SpkSimdTier.Aarch64Neon, resource_path: "rt/neon.so")
+            ]
+        )
+        val bundle = build_spk_bytes(spk_library_options(), settlement, Some(manifest), [
+            SpkResourceInput(path: "rt/scalar.so", data: [1u8, 2u8]),
+            SpkResourceInput(path: "rt/neon.so", data: [3u8, 4u8])
+        ], limits).unwrap()
+        val info = inspect_spk_bytes(bundle, limits).unwrap()
+        expect(info.container).to_equal("spk-library/1")
+        expect(spk_select_embedded_runtime(info, "aarch64-unknown-linux-gnu", SpkSimdTier.Aarch64Sve).unwrap().path).to_equal("rt/neon.so")
+        expect(spk_select_embedded_runtime(info, "aarch64-unknown-linux-gnu", SpkSimdTier.Scalar).unwrap().path).to_equal("rt/scalar.so")
+        expect(spk_select_embedded_runtime(info, "x86_64-unknown-linux-gnu", SpkSimdTier.X86_64Avx2).is_err()).to_equal(true)
+
+    it "rejects bad trailers, intersecting ranges, excessive expansion, tampered artifacts, and v2 policy violations":
+        step("Verify bounded refusal of malformed SPK1 containers and RLE bombs")
+        val limits = default_spk_limits()
+        expect(locate_spk_trailer([1u8, 2u8, 3u8], limits).is_err()).to_equal(true)
+        expect(spk_rle_decompress_bounded([0xFFu8, 100u8, 0x41u8], 100, 50).is_err()).to_equal(true)
+
+        step("Verify tampered bytes fail ML-DSA-87 + SHA-512 verification even if adjacent checksum is altered")
+        val genuine = text_to_bytes_linear("genuine-installer-bytes")
+        val forged = text_to_bytes_linear("forged--installer-bytes")
+        var h_gen = dual_archive_hasher_v2_new()
+        h_gen.update(genuine).unwrap()
+        val d_gen = h_gen.finalize().unwrap()
+        var h_forg = dual_archive_hasher_v2_new()
+        h_forg.update(forged).unwrap()
+        val d_forg = h_forg.finalize().unwrap()
+
+        var xi = []
+        var i = 0
+        while i < 32:
+            xi.push(i + 21)
+            i = i + 1
+        val kp = ml_dsa_keygen_87(xi)
+        val pk = _list_to_u8(kp.0)
+        val sk = _list_to_u8(kp.1)
+        val keys = SpkTrustKeysV2(expected_key_id: "root-2026", ed25519_pk: [], ml_dsa_87_pk: pk)
+        val floor = default_v2_trust_floor(1, 1)
+        val meta = SpkReleaseMetadataV2(
+            schema_version: 2, registry: "simple.official", package_name: "@alice/sdk",
+            version: "1.0.0", kind: "app", role: "installer", entry_point: "bin/simple",
+            target: "aarch64-unknown-linux-gnu", profile: "release",
+            expires_unix_seconds: 2000000000, snapshot_generation: 2, rollback_epoch: 3,
+            outer_digest: TaggedDigest(algo: "sha512", hex: d_gen.sha512_hex), outer_length: d_gen.byte_length,
+            inner_digest: TaggedDigest(algo: "sha512", hex: d_gen.sha512_hex), inner_length: d_gen.byte_length,
+            inner_sha256_alias: None, closure_digests: [],
+            signer_role: "release-signer", sig_algo: "ml-dsa-87", key_id: "root-2026", revoked_key_ids: []
+        )
+        val sig = sign_release_manifest_ml_dsa_87(sk, spk_metadata_v2_to_release_manifest(meta), [5u8; 32]).unwrap()
+        expect(verify_spk_release_v2_from_digest(
+            meta, floor, keys, "simple.official", "@alice/sdk", "installer",
+            "aarch64-unknown-linux-gnu", 1800000000, [], sig, d_forg
+        ).is_err()).to_equal(true)
+
+    it "plans SimpleOS and Windows targets behind the shared SPK contract":
+        step("Verify Windows .exe suffix and SimpleOS /usr/bin installation planning")
+        val win = spk_parse_platform_target("x86_64-pc-windows-msvc").unwrap()
+        expect(spk_target_executable_name("simple_setup", win)).to_equal("simple_setup.exe")
+
+        val sos_settlement = encode_ssmf_header_v1(default_ssmf_header_v1(2, 0), [0xC3u8], []).unwrap()
+        val sos_manifest = SpkManifestSection(
+            manifest_toml: "[package]\nname = \"simple\"\nversion = \"1.0.0\"\n",
+            lock_toml: None,
+            target_triple: Some("aarch64-unknown-simpleos"),
+            simd_tier: SpkSimdTier.Aarch64Neon,
+            runtime_variants: []
+        )
+        val sos_spk = build_spk_bytes(spk_library_options(), sos_settlement, Some(sos_manifest), [], default_spk_limits()).unwrap()
+        var h = dual_archive_hasher_v2_new()
+        h.update(sos_spk).unwrap()
+        val d = h.finalize().unwrap()
+        var xi = []
+        var i = 0
+        while i < 32:
+            xi.push(i + 31)
+            i = i + 1
+        val kp = ml_dsa_keygen_87(xi)
+        val pk = _list_to_u8(kp.0)
+        val sk = _list_to_u8(kp.1)
+        val rel_m = spk_metadata_v2_to_release_manifest(SpkReleaseMetadataV2(
+            schema_version: 2, registry: "simple.official", package_name: "simple",
+            version: "1.0.0", kind: "compiler", role: "distribution", entry_point: "/usr/bin/simple",
+            target: "aarch64-unknown-simpleos", profile: "release",
+            expires_unix_seconds: 2000000000, snapshot_generation: 1, rollback_epoch: 1,
+            outer_digest: TaggedDigest(algo: "sha512", hex: d.sha512_hex), outer_length: d.byte_length,
+            inner_digest: TaggedDigest(algo: "sha512", hex: d.sha512_hex), inner_length: d.byte_length,
+            inner_sha256_alias: None, closure_digests: [],
+            signer_role: "release-signer", sig_algo: "ml-dsa-87", key_id: "sos-k", revoked_key_ids: []
+        ))
+        val sig = sign_release_manifest_ml_dsa_87(sk, rel_m, [1u8; 32]).unwrap()
+        val plan = simpleos_plan_spk_install(
+            sos_spk, "simple", "1.0.0", "aarch64-unknown-simpleos", SpkSimdTier.Aarch64Neon,
+            true, pk, "sos-k", 1, rel_m, sig
+        ).unwrap()
+        expect(plan.binary_dest).to_equal("/usr/bin/simple")

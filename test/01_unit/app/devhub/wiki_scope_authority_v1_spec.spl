@@ -1,0 +1,32 @@
+use std.spec.{describe, it, expect, step}
+use app.devhub.project_authority_v1.*
+use app.devhub.wiki_scope_authority_v1.*
+use app.spipe.knowledge_scope_resolver_v1.*
+use std.common.contracts.security.authority_v1.{ExecutionPermitV1, AuditDurabilityObligation, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+describe "DevHub project scope authority":
+    it "adopts only an immediately valid exact project read permit":
+        step("Use existing authority owner to create a synthetic local session")
+        var store = AuthorityStoreV1.new("team")
+        store.register_principal("alice")
+        val caller = store.create_session("alice", "device", "fixture", 100, 1000).unwrap()
+        val rev = KnowledgeScopePolicyRevisionV1(value: store.policy_revision)
+        val scope = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "left", policy_revision: rev.value)
+        val key = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: "left")
+        val permit = ExecutionPermitV1(permit_id: "fixture", operation: devhub_project_operation_v1(DevHubProjectOperationV1.Read),
+            resource: devhub_project_resource_v1(scope), principal: caller.principal, session_id: caller.session_id,
+            session_generation: caller.session_generation, policy_revision: rev.value, expires_at_ms: 500,
+            durability: AuditDurabilityObligation.Buffered)
+        step("Admit exact project and refuse different key, scope kind, revision or expired permit")
+        expect(devhub_wiki_project_scope_access_v1(store, caller, scope, key, rev, permit, 200).verdict).to_equal(KnowledgeScopeAccessV1.Allowed)
+        val other = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: "right")
+        expect(devhub_wiki_project_scope_access_v1(store, caller, scope, other, rev, permit, 200).verdict).to_equal(KnowledgeScopeAccessV1.Unavailable)
+        val nonproject = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.User, id: "left")
+        expect(devhub_wiki_project_scope_access_v1(store, caller, scope, nonproject, rev, permit, 200).verdict).to_equal(KnowledgeScopeAccessV1.Unavailable)
+        val stale = KnowledgeScopePolicyRevisionV1(value: rev.value + 1)
+        expect(devhub_wiki_project_scope_access_v1(store, caller, scope, key, stale, permit, 200).verdict).to_equal(KnowledgeScopeAccessV1.Unavailable)
+        expect(devhub_wiki_project_scope_access_v1(store, caller, scope, key, rev, permit, 500).verdict).to_equal(KnowledgeScopeAccessV1.Denied)
+        step("Revoke the session and deny the formerly valid observation")
+        expect(store.revoke_session(caller.session_id.value)).to_equal(true)
+        expect(devhub_wiki_project_scope_access_v1(store, caller, scope, key, rev, permit, 200).verdict).to_equal(KnowledgeScopeAccessV1.Denied)

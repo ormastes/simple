@@ -1,0 +1,40 @@
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{capture_trace_execution_configuration}
+
+fn _check_worker_override(args: [text], binary: text, field: text):
+    val baseline = capture_trace_execution_configuration(
+        parse_test_args([]), ["test/example_spec.spl"], "lane", "shard", 0, 1).unwrap()
+    var options = parse_test_args(args)
+    options.compiler_binary = binary
+    val captured = capture_trace_execution_configuration(
+        options, ["test/example_spec.spl"], "lane", "shard", 0, 1).unwrap()
+    expect(baseline.configuration.unsupported_fields.contains(field)).to_equal(false)
+    expect(captured.configuration.unsupported_fields).to_contain(field)
+    expect(captured.configuration_id == baseline.configuration_id).to_equal(false)
+    expect(captured.configuration.unresolved_fields).to_contain("worker_environment")
+
+describe "Trace capture of worker overrides":
+    it "distinguishes a requested compiler from default selection":
+        _check_worker_override(["--compiler=phase2"], "", "worker_compiler")
+
+    it "also catches a resolved compiler without an explicit selector":
+        _check_worker_override([], "/opt/simple/phase2", "worker_compiler")
+
+    it "distinguishes an architecture override":
+        _check_worker_override(["--arch=arm64"], "", "worker_architecture")
+
+    it "distinguishes GC logging":
+        _check_worker_override(["--gc-log"], "", "gc_log")
+
+    it "distinguishes disabled GC":
+        _check_worker_override(["--gc=off"], "", "gc_off")
+
+    it "records the requested and resolved compiler only once alongside other overrides":
+        var options = parse_test_args(["--compiler=phase2", "--arch=arm64", "--gc-log", "--gc=off", "--no-session-daemon"])
+        options.compiler_binary = "/opt/simple/phase2"
+        val captured = capture_trace_execution_configuration(
+            options, ["test/example_spec.spl"], "lane", "shard", 0, 1).unwrap()
+        expect(captured.configuration.unsupported_fields).to_equal(
+            ["worker_compiler", "worker_architecture", "gc_log", "gc_off"])

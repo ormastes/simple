@@ -1,0 +1,311 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md (todo 611)
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (S1/S2 rules, extended to objects)
+#
+# Sibling of jit_block_object_release_spec.spl. That spec releases a class
+# local whose only mentions are field reads and writes. This one covers the
+# two shapes todo 611 listed first: the local is a METHOD RECEIVER
+# (`p.sum()`), or a CALL ARGUMENT (`take(p)`), and the callee provably does
+# not let the instance escape (a per-function "parameter is only borrowed"
+# summary, computed to a fixpoint across the co-compiled module).
+#
+# Positive examples: 500,000 iterations stay under 16 MB of RSS growth (the
+# leak is ~36 MB for that count). Negative examples: the callee stores the
+# instance into an array, a field or a global, returns it, hands it to a
+# keeping function, captures it in a closure, or is reached through trait
+# dispatch -- the instance must NOT be freed, and every kept instance still
+# reads its own values afterwards (a wrong free lets the next `Pt(...)`
+# reuse the block, so the sums below would change).
+#
+# @jit_spec_entry
+# RSS only moves on the JIT lane; the interpreter never leaked.
+
+use std.spec.step
+use std.io_runtime.{file_exists, file_read}
+
+class Pt:
+    x: i64
+    y: i64
+
+    fn sum() -> i64:
+        self.x + self.y
+
+    fn twice() -> i64:
+        self.sum() * 2
+
+    fn scaled(k: i64) -> i64:
+        self.x * k + borrow_y(self)
+
+    fn bump():
+        self.y = self.y + 1
+
+    fn keep():
+        g_kept.push(self)
+
+    fn park():
+        g_last = self
+
+    fn attach(b: Box2):
+        b.cell = self
+
+    fn ident() -> Pt:
+        self
+
+    fn hand():
+        stash(self)
+
+    fn later() -> fn() -> i64:
+        \: self.x + self.y
+
+class Box2:
+    cell: Pt
+    tag: i64
+
+trait Area:
+    fn area() -> i64
+
+class Sq:
+    s: i64
+
+impl Area for Sq:
+    fn area() -> i64:
+        g_sq.push(self)
+        self.s * self.s
+
+var g_kept: [Pt] = []
+var g_last: Pt = Pt(x: 0, y: 0)
+var g_sq: [Sq] = []
+
+fn borrow_y(p: Pt) -> i64:
+    p.y
+
+fn take(p: Pt) -> i64:
+    p.x + borrow_y(p)
+
+fn stash(p: Pt):
+    g_kept.push(p)
+
+fn via_trait(a: Area) -> i64:
+    a.area()
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+                if kb > 0:
+                    return kb
+    -1
+
+# ---- positive bodies: the instance dies in its iteration ----------------------
+
+fn p_receiver(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val p = Pt(x: i, y: 1)
+        acc = acc + p.sum()
+        i = i + 1
+    acc
+
+fn p_receiver_chain(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        var p = Pt(x: i, y: 1)
+        p.bump()
+        acc = acc + p.twice() + p.scaled(3) - p.x * 5 - 6
+        i = i + 1
+    acc
+
+fn p_argument(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val p = Pt(x: i, y: 1)
+        acc = acc + take(p)
+        i = i + 1
+    acc
+
+# ---- negative bodies: the callee keeps the instance --------------------------
+
+fn sum_kept() -> i64:
+    var acc = 0
+    for k in g_kept:
+        acc = acc + k.x + k.y
+    acc
+
+fn n_method_array() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 4)
+        p.keep()
+        acc = acc + p.sum()
+        i = i + 1
+    acc + sum_kept()
+
+fn n_method_global() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 5)
+        p.park()
+        acc = acc + p.sum()
+        val q = Pt(x: 0, y: 0)
+        acc = acc + q.x
+        i = i + 1
+    acc + g_last.x + g_last.y
+
+fn n_method_field() -> i64:
+    var boxes: [Box2] = []
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 1)
+        val b = Box2(cell: Pt(x: 0, y: 0), tag: i)
+        p.attach(b)
+        boxes.push(b)
+        i = i + 1
+    var acc = 0
+    for b in boxes:
+        acc = acc + b.cell.x + b.cell.y + b.tag
+    acc
+
+fn n_method_returns_self() -> i64:
+    var keep: [Pt] = []
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 2)
+        keep.push(p.ident())
+        i = i + 1
+    var acc = 0
+    for k in keep:
+        acc = acc + k.x + k.y
+    acc
+
+fn n_method_passes_on() -> i64:
+    g_kept = []
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 3)
+        p.hand()
+        i = i + 1
+    sum_kept()
+
+fn n_method_closure() -> i64:
+    var fs: [fn() -> i64] = []
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 6)
+        fs.push(p.later())
+        i = i + 1
+    var acc = 0
+    for f in fs:
+        acc = acc + f()
+    acc
+
+fn n_trait_dispatch() -> i64:
+    g_sq = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val s = Sq(s: i)
+        acc = acc + via_trait(s)
+        val t = Sq(s: 0)
+        acc = acc + t.s
+        i = i + 1
+    var acc2 = 0
+    for k in g_sq:
+        acc2 = acc2 + k.s
+    acc + acc2
+
+fn n_trait_impl_method() -> i64:
+    g_sq = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val s = Sq(s: i)
+        acc = acc + s.area()
+        val t = Sq(s: 0)
+        acc = acc + t.s
+        i = i + 1
+    # Count kept instances that still hold their own value: a wrong free
+    # lets later literals reuse (and overwrite) the block, and with two blocks
+    # swapping per iteration a plain sum could still come out right.
+    var intact = 0
+    var j = 0
+    for k in g_sq:
+        if k.s == j:
+            intact = intact + 1
+        j = j + 1
+    acc + intact
+
+fn n_argument_kept() -> i64:
+    g_kept = []
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 7)
+        stash(p)
+        i = i + 1
+    sum_kept()
+
+describe "seed JIT releases a class instance lent to a non-escaping callee":
+    it "method receiver: 500,000 instances stay under 16 MB of RSS growth":
+        step("Verify: the loop result is exact and RSS does not grow per instance")
+        var acc = p_receiver(1000)
+        val before = _rss_kb()
+        acc = acc + p_receiver(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(499500 + 1000 + 124999750000 + 500000)
+        expect(before > 0).to_equal(true)
+        print "[rss] receiver x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+    it "receiver chains: self passed on to other borrowing methods and functions":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_receiver_chain(1000)
+        val before = _rss_kb()
+        acc = acc + p_receiver_chain(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(0)
+        print "[rss] receiver chain x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+    it "call argument: 500,000 instances stay under 16 MB of RSS growth":
+        step("Verify: the loop result is exact and RSS does not grow per instance")
+        var acc = p_argument(1000)
+        val before = _rss_kb()
+        acc = acc + p_argument(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(499500 + 1000 + 124999750000 + 500000)
+        print "[rss] argument x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+describe "seed JIT keeps a class instance its callee lets escape":
+    it "a method pushes self into an array":
+        expect(n_method_array()).to_equal(2 * (499500 + 4000))
+
+    it "a method stores self into a global":
+        expect(n_method_global()).to_equal(499500 + 5000 + 999 + 5)
+
+    it "a method stores self into another object's field":
+        expect(n_method_field()).to_equal(499500 + 1000 + 499500)
+
+    it "a method returns self":
+        expect(n_method_returns_self()).to_equal(499500 + 2000)
+
+    it "a method passes self to a keeping function":
+        expect(n_method_passes_on()).to_equal(499500 + 3000)
+
+    it "a method captures self in a closure":
+        expect(n_method_closure()).to_equal(499500 + 6000)
+
+    it "a trait object parameter keeps the instance":
+        expect(n_trait_dispatch()).to_equal(332833500 + 499500)
+
+    it "a trait impl method called on the concrete class keeps self":
+        expect(n_trait_impl_method()).to_equal(332833500 + 1000)
+
+    it "a function keeps its argument":
+        expect(n_argument_kept()).to_equal(499500 + 7000)

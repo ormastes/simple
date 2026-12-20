@@ -1,0 +1,78 @@
+# @cover src/lib/nogc_async_mut_noalloc/execution/watchdog_manager.spl
+# @tag: unit, execution, backend_isolation
+"""
+## Purpose and audience
+For interpreter-core and HAL-isolation maintainers. Documents Backend-
+isolation Gap D (`doc/03_plan/ui/rendering/backend_isolation_plan.md` § P3
+Gap D): the `rt_watchdog_start`/`rt_watchdog_stop` externs used to live
+directly in the app-layer interpreter module (a Class C isolation
+violation); they now live only inside the `WatchdogManager` facade, and the
+app layer calls the facade instead of declaring the externs itself.
+## Operator workflow
+Run this spec after touching `watchdog_manager.spl`: `bin/simple test
+test/01_unit/lib/nogc_async_mut_noalloc/execution/watchdog_manager_spec.spl`.
+The source scenario reads the shipped facade and checks the extern-ownership
+boundary is still where the migration put it. (The app-layer interpreter
+watchdog it once compared against was deleted with app.interpreter on
+2026-12-11.)
+## Compatibility and limitations
+`rt_watchdog_start`/`rt_watchdog_stop` have no native implementation
+registered anywhere in the Rust runtime (verified: no
+`"rt_watchdog_start"`/`"rt_watchdog_stop"` FFI registration exists outside
+`src/compiler_rust/compiler/src/watchdog.rs`, which the CLI driver calls
+directly in Rust, never through this extern). Actually invoking
+`WatchdogManager.start`/`.stop` at runtime aborts the whole process with
+`unknown extern function: rt_watchdog_start` -- true before and after the
+migration -- so this spec intentionally never calls them; it pins the
+source-contract shape instead: no `extern rt_watchdog_*` remains in the app
+layer, and the facade is the only owner.
+## Verification guidance and troubleshooting
+A failure names the missing facade symbol or a reintroduced app-layer
+extern. Re-open the named module, restore the ownership boundary described
+above, and re-run this file.
+"""
+# Lifecycle: doc/01_research/infra/aop/crash_containment_framework_local.md ;
+# doc/03_plan/ui/rendering/backend_isolation_plan.md ;
+# doc/04_architecture/ui/rendering/backend_isolation_architecture.md ;
+# doc/05_design/ui/rendering/draw_ir_multibackend_design.md
+# @manual_section: watchdog_manager_facade_ownership
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file, file_exists}
+use std.nogc_async_mut_noalloc.execution.watchdog_manager.{WatchdogManager}
+
+
+describe "backend-isolation Gap D: WatchdogManager facade owns rt_watchdog_* externs":
+    it "adds the WatchdogManager facade module":
+        # @req REQ-WATCHDOG-001
+        # @capture(statistics): boolean presence checks for the facade module's externs and API
+        step("Confirm the WatchdogManager facade module file exists")
+        val facade_module_exists = file_exists("src/lib/nogc_async_mut_noalloc/execution/watchdog_manager.spl")
+        step("Read the WatchdogManager facade module source")
+        val facade_module_source = read_file("src/lib/nogc_async_mut_noalloc/execution/watchdog_manager.spl")
+        step("Confirm the facade drives the backed fault-timeout extern, not the unbacked rt_watchdog_*")
+        val facade_declares_start_extern = facade_module_source.contains("extern fn rt_fault_set_timeout")
+        val facade_declares_stop_extern = not facade_module_source.contains("rt_watchdog_")
+        step("Confirm the facade exposes the WatchdogManager class and its start/stop API")
+        val facade_declares_class = facade_module_source.contains("class WatchdogManager")
+        val facade_declares_start_method = facade_module_source.contains("fn start(timeout_secs: i64)")
+        val facade_declares_stop_method = facade_module_source.contains("fn stop()")
+        expect(facade_module_exists).to_equal(true)
+        expect(facade_declares_start_extern).to_equal(true)
+        expect(facade_declares_stop_extern).to_equal(true)
+        expect(facade_declares_class).to_equal(true)
+        expect(facade_declares_start_method).to_equal(true)
+        expect(facade_declares_stop_method).to_equal(true)
+
+
+describe "WatchdogManager arms and disarms the runtime watchdog":
+    it "starts and stops the watchdog without aborting the process":
+        # @req REQ-WATCHDOG-004
+        # Before 2026-11-13 the facade called the unbacked rt_watchdog_start, so this
+        # aborted the whole process with `unknown extern function: rt_watchdog_start`.
+        step("Arm the watchdog with a deadline far beyond this example")
+        WatchdogManager.start(300)
+        step("Disarm it before the deadline")
+        WatchdogManager.stop()
+        step("Confirm execution continued past both calls")
+        expect(true).to_equal(true)

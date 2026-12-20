@@ -1,0 +1,385 @@
+#!/bin/sh
+# Target-executed QEMU regressions for freestanding UTF-8 & raw-index ABI
+# across ARM32, AArch64 (baremetal_stubs + freestanding_runtime), and RISC-V64
+# (freestanding_runtime + baremetal_stubs).
+#
+# Compiles each target's real freestanding C runtime object with clang-18, links
+# src/runtime/test/rt_freestanding_utf8_raw_index_qemu_probe.c with ld.lld, and
+# boots each ELF inside QEMU (qemu-system-arm, qemu-system-aarch64,
+# qemu-system-riscv64).
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$ROOT_DIR"
+
+CLANG_BIN=${CLANG_18:-$(command -v clang-18 || command -v clang || true)}
+LLD_BIN=${LD_LLD:-$(command -v ld.lld || command -v ld.lld-18 || true)}
+QEMU_ARM=${QEMU_SYSTEM_ARM:-$(command -v qemu-system-arm || true)}
+QEMU_AARCH64=${QEMU_SYSTEM_AARCH64:-$(command -v qemu-system-aarch64 || true)}
+QEMU_RISCV64=${QEMU_SYSTEM_RISCV64:-$(command -v qemu-system-riscv64 || true)}
+OBJCOPY_BIN=${LLVM_OBJCOPY:-$(command -v llvm-objcopy || command -v objcopy || true)}
+
+for tool in "$CLANG_BIN" "$LLD_BIN" "$QEMU_ARM" "$QEMU_AARCH64" "$QEMU_RISCV64" "$OBJCOPY_BIN"; do
+    if [ -z "$tool" ]; then
+        echo "ERROR — missing required cross-compile/QEMU tool" >&2
+        exit 2
+    fi
+done
+
+PROBE_C="$ROOT_DIR/src/runtime/test/rt_freestanding_utf8_raw_index_qemu_probe.c"
+[ -f "$PROBE_C" ] || { echo "ERROR — missing probe source $PROBE_C" >&2; exit 2; }
+
+OPENSBI_JUMP=""
+for candidate in \
+    "${OPENSBI_FW_JUMP:-}" \
+    /home/yoon/.local/simpleos-tools/root/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_jump.bin \
+    /usr/lib/riscv64-linux-gnu/opensbi/generic/fw_jump.bin; do
+    [ -n "$candidate" ] && [ -f "$candidate" ] && { OPENSBI_JUMP="$candidate"; break; }
+done
+[ -n "$OPENSBI_JUMP" ] || { echo "ERROR — missing OpenSBI fw_jump.bin" >&2; exit 2; }
+
+WORK=${UTF8_ABI_QEMU_WORK:-/tmp/freestanding-utf8-qemu.$$}
+rm -rf "$WORK"
+mkdir -p "$WORK"
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+passes=0
+fails=0
+
+run_qemu_check() {
+    lane=$1
+    shift
+    log="$WORK/${lane}.log"
+    if timeout 8s "$@" < /dev/null >"$log" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    if grep -Fq "QEMU_UTF8_RAW_INDEX_PASS lane=${lane}" "$log"; then
+        echo "PASS [$lane] target-executed in QEMU"
+        passes=$((passes + 1))
+    else
+        echo "FAIL [$lane] rc=$rc"
+        tail -n 30 "$log" || true
+        fails=$((fails + 1))
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 1. ARM32 (qemu-system-arm, cortex-a15, examples/09_embedded/simple_os/arch/arm32/boot/baremetal_stubs.c)
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/arm32"
+cat > "$WORK/arm32/crt_stubs.c" <<'EOF'
+#include <stdint.h>
+int __aeabi_dcmpeq(double a, double b) { return a == b; }
+int __aeabi_dcmpun(double a, double b) { (void)a; (void)b; return 0; }
+EOF
+"$CLANG_BIN" --target=armv7-none-eabi -mcpu=cortex-a15 -marm -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    examples/09_embedded/simple_os/arch/arm32/boot/baremetal_stubs.c -o "$WORK/arm32/stubs.o"
+"$CLANG_BIN" --target=armv7-none-eabi -mcpu=cortex-a15 -marm -ffreestanding -nostdlib -c \
+    examples/09_embedded/simple_os/arch/arm32/boot/crt0.s -o "$WORK/arm32/crt0.o"
+"$CLANG_BIN" --target=armv7-none-eabi -mcpu=cortex-a15 -marm -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    "$WORK/arm32/crt_stubs.c" -o "$WORK/arm32/crt_stubs.o"
+"$CLANG_BIN" --target=armv7-none-eabi -mcpu=cortex-a15 -marm -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 \
+    -DPROBE_LANE_NAME='"arm32-baremetal-stubs"' \
+    -DPROBE_ARRAY_NEW_TAGGED \
+    -DPROBE_SLICE_3ARG \
+    -c "$PROBE_C" -o "$WORK/arm32/probe.o"
+"$LLD_BIN" -T examples/09_embedded/simple_os/arch/arm32/linker.ld --gc-sections \
+    "$WORK/arm32/crt0.o" "$WORK/arm32/probe.o" "$WORK/arm32/stubs.o" "$WORK/arm32/crt_stubs.o" \
+    -o "$WORK/arm32/probe.elf"
+run_qemu_check "arm32-baremetal-stubs" \
+    "$QEMU_ARM" -machine virt -cpu cortex-a15 -m 128M \
+    -display none -serial stdio -monitor none -no-reboot \
+    -semihosting-config enable=on,target=native \
+    -kernel "$WORK/arm32/probe.elf"
+
+# ---------------------------------------------------------------------------
+# 2. AArch64 baremetal_stubs.c (qemu-system-aarch64, cortex-a72)
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/arm64"
+cat > "$WORK/arm64/start.S" <<'EOF'
+    .section .text.entry, "ax", %progbits
+    .globl _start
+_start:
+    mrs x0, cpacr_el1
+    orr x0, x0, #(3 << 20)
+    msr cpacr_el1, x0
+    isb
+    ldr x0, =_stack_top
+    mov sp, x0
+    ldr x0, =_sbss
+    ldr x1, =_ebss
+1:
+    cmp x0, x1
+    b.hs 2f
+    str xzr, [x0], #8
+    b 1b
+2:
+    bl spl_start
+3:
+    wfe
+    b 3b
+EOF
+cat > "$WORK/arm64/stubs_extra.c" <<'EOF'
+void _lower_el_aarch64_sync_handler(void) {}
+void _vectors(void) {}
+void arm64_enter_el0(void) {}
+void arm64_resume_from_el0(void) {}
+EOF
+cat > "$WORK/arm64/link.ld" <<'EOF'
+ENTRY(_start)
+SECTIONS {
+    . = 0x40000000;
+    .text : { KEEP(*(.text.entry)) *(.text*) }
+    .rodata : ALIGN(4096) { *(.rodata*) }
+    .data : ALIGN(4096) { *(.data*) }
+    .bss (NOLOAD) : ALIGN(4096) { _sbss = .; *(.bss*) *(COMMON) _ebss = .; }
+    .stack (NOLOAD) : ALIGN(16) { . += 1M; _stack_top = .; }
+    .heap (NOLOAD) : ALIGN(4096) { __heap_start = .; . += 16M; __heap_end = .; }
+    _kernel_end = .;
+}
+EOF
+"$CLANG_BIN" --target=aarch64-unknown-none-elf -ffreestanding -nostdlib -c \
+    "$WORK/arm64/start.S" -o "$WORK/arm64/start.o"
+"$CLANG_BIN" --target=aarch64-unknown-none-elf -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    "$WORK/arm64/stubs_extra.c" -o "$WORK/arm64/stubs_extra.o"
+"$CLANG_BIN" --target=aarch64-unknown-none-elf -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c -o "$WORK/arm64/stubs.o"
+"$CLANG_BIN" --target=aarch64-unknown-none-elf -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 \
+    -DPROBE_LANE_NAME='"aarch64-baremetal-stubs"' \
+    -DPROBE_HAS_ARRAY_SET_TEXT \
+    -DPROBE_HAS_BYTE_ARRAY_NEW_LEN \
+    -c "$PROBE_C" -o "$WORK/arm64/probe.o"
+"$LLD_BIN" -T "$WORK/arm64/link.ld" --gc-sections \
+    "$WORK/arm64/start.o" "$WORK/arm64/probe.o" "$WORK/arm64/stubs.o" "$WORK/arm64/stubs_extra.o" \
+    -o "$WORK/arm64/probe.elf"
+run_qemu_check "aarch64-baremetal-stubs" \
+    "$QEMU_AARCH64" -machine virt -accel tcg -cpu cortex-a72 -m 2048M \
+    -display none -serial stdio -monitor none -no-reboot \
+    -semihosting-config enable=on,target=native \
+    -kernel "$WORK/arm64/probe.elf"
+
+# ---------------------------------------------------------------------------
+# 3. AArch64 freestanding_runtime.c (qemu-system-aarch64, cortex-a72)
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/aarch64"
+cat > "$WORK/aarch64/start.S" <<'EOF'
+    .section .text.entry, "ax", %progbits
+    .globl _start
+_start:
+    mrs x0, cpacr_el1
+    orr x0, x0, #(3 << 20)
+    msr cpacr_el1, x0
+    isb
+    ldr x0, =_stack_top
+    mov sp, x0
+    ldr x0, =_bss_start
+    ldr x1, =_bss_end
+1:
+    cmp x0, x1
+    b.hs 2f
+    str xzr, [x0], #8
+    b 1b
+2:
+    bl spl_start
+3:
+    wfe
+    b 3b
+EOF
+cat > "$WORK/aarch64/link.ld" <<'EOF'
+ENTRY(_start)
+SECTIONS {
+    . = 0x40100000;
+    .text : { KEEP(*(.text.entry)) *(.text*) }
+    .rodata : ALIGN(4096) { *(.rodata*) }
+    .data : ALIGN(4096) { *(.data*) }
+    .bss (NOLOAD) : ALIGN(4096) { _bss_start = .; *(.bss*) *(COMMON) _bss_end = .; }
+    .stack (NOLOAD) : ALIGN(16) { . += 1M; _stack_top = .; }
+    _kernel_end = .;
+}
+EOF
+"$CLANG_BIN" --target=aarch64-unknown-none-elf -ffreestanding -nostdlib -c \
+    "$WORK/aarch64/start.S" -o "$WORK/aarch64/start.o"
+"$CLANG_BIN" --target=aarch64-unknown-none-elf -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    examples/09_embedded/simple_os/arch/aarch64/boot/freestanding_runtime.c -o "$WORK/aarch64/frt.o"
+"$CLANG_BIN" --target=aarch64-unknown-none-elf -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 \
+    -DPROBE_LANE_NAME='"aarch64-freestanding-runtime"' \
+    -DPROBE_HAS_ARRAY_SET_TEXT \
+    -DPROBE_HAS_BYTE_ARRAY_NEW_LEN \
+    -c "$PROBE_C" -o "$WORK/aarch64/probe.o"
+"$LLD_BIN" -T "$WORK/aarch64/link.ld" --gc-sections \
+    "$WORK/aarch64/start.o" "$WORK/aarch64/probe.o" "$WORK/aarch64/frt.o" \
+    -o "$WORK/aarch64/probe.elf"
+run_qemu_check "aarch64-freestanding-runtime" \
+    "$QEMU_AARCH64" -machine virt -accel tcg -cpu cortex-a72 -m 512M \
+    -display none -serial stdio -monitor none -no-reboot \
+    -semihosting-config enable=on,target=native \
+    -kernel "$WORK/aarch64/probe.elf"
+
+# ---------------------------------------------------------------------------
+# 4. RISC-V64 src/os/kernel/arch/riscv64/boot/freestanding_runtime.c (OpenSBI)
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/rv64_frt"
+cat > "$WORK/rv64_frt/start.S" <<'EOF'
+    .section .text, "ax", %progbits
+    .globl __simple_entry_start
+__simple_entry_start:
+.option push
+.option norelax
+    la gp, __global_pointer$
+.option pop
+    la sp, _stack_top
+    la t0, _sbss
+    la t1, _ebss
+1:
+    bgeu t0, t1, 2f
+    sd zero, 0(t0)
+    addi t0, t0, 8
+    j 1b
+2:
+    call spl_start
+3:
+    wfi
+    j 3b
+EOF
+cat > "$WORK/rv64_frt/stubs_extra.c" <<'EOF'
+#include <stdint.h>
+uint16_t rt_be16(const uint8_t *p) { (void)p; return 0; }
+uint32_t rt_be32(const uint8_t *p) { (void)p; return 0; }
+void rt_put_be16(uint8_t *p, uint16_t v) { (void)p; (void)v; }
+void rt_put_be32(uint8_t *p, uint32_t v) { (void)p; (void)v; }
+uint32_t rt_checksum_add(uint32_t s, const uint8_t *d, uint64_t l) { (void)s; (void)d; (void)l; return 0; }
+uint16_t rt_checksum_finish(uint32_t s) { (void)s; return 0; }
+int64_t rt_pci_is_virtio_net(int64_t a, int64_t b, int64_t c, int64_t d) { (void)a;(void)b;(void)c;(void)d;return 0; }
+int64_t rt_pci_is_virtio_gpu(int64_t a, int64_t b, int64_t c, int64_t d) { (void)a;(void)b;(void)c;(void)d;return 0; }
+int64_t rt_pci_is_virtio_blk(int64_t a, int64_t b) { (void)a;(void)b;return 0; }
+void rt_put_le32(uint8_t *p, uint32_t v) { (void)p;(void)v; }
+void rt_put_le64(uint8_t *p, uint64_t v) { (void)p;(void)v; }
+uint32_t rt_get_le32(const uint8_t *p) { (void)p;return 0; }
+int64_t rt_riscv64_boot_tcp_select_port(int64_t a) { (void)a;return 0; }
+int64_t rt_riscv64_boot_tcp_select_explicit_port(int64_t a) { (void)a;return 0; }
+uint64_t rt_riscv_noalloc_alloc_page(void) { return 0; }
+EOF
+cat > "$WORK/rv64_frt/link.ld" <<'EOF'
+OUTPUT_ARCH(riscv)
+ENTRY(_start)
+MEMORY { RAM (rwx) : ORIGIN = 0x80200000, LENGTH = 126M }
+SECTIONS {
+    .text : ALIGN(4096) { KEEP(*(.text.entry)) *(.text*) } > RAM
+    .rodata : ALIGN(4096) { *(.rodata*) *(.srodata*) } > RAM
+    .data : ALIGN(4096) { *(.data*) *(.sdata*) PROVIDE(__global_pointer$ = . + 0x800); } > RAM
+    .bss (NOLOAD) : ALIGN(4096) { _sbss = .; *(.bss*) *(.sbss*) *(COMMON) _ebss = .; } > RAM
+    .stack (NOLOAD) : ALIGN(16) { . += 1M; _stack_top = .; } > RAM
+    _kernel_end = .;
+}
+EOF
+"$CLANG_BIN" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib -c \
+    "$WORK/rv64_frt/start.S" -o "$WORK/rv64_frt/start.o"
+"$CLANG_BIN" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    "$WORK/rv64_frt/stubs_extra.c" -o "$WORK/rv64_frt/stubs_extra.o"
+"$CLANG_BIN" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    src/os/kernel/arch/riscv64/boot/freestanding_runtime.c -o "$WORK/rv64_frt/frt.o"
+"$CLANG_BIN" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 \
+    -DPROBE_LANE_NAME='"riscv64-freestanding-runtime"' \
+    -DPROBE_PUSH_RETURNS_I64_BOOL \
+    -DPROBE_HAS_ARRAY_SET_TEXT \
+    -DPROBE_HAS_BYTE_ARRAY_NEW_LEN \
+    -c "$PROBE_C" -o "$WORK/rv64_frt/probe.o"
+"$LLD_BIN" -T "$WORK/rv64_frt/link.ld" --gc-sections \
+    "$WORK/rv64_frt/frt.o" "$WORK/rv64_frt/start.o" "$WORK/rv64_frt/probe.o" "$WORK/rv64_frt/stubs_extra.o" \
+    -o "$WORK/rv64_frt/probe.elf"
+"$OBJCOPY_BIN" -O binary "$WORK/rv64_frt/probe.elf" "$WORK/rv64_frt/probe.bin"
+run_qemu_check "riscv64-freestanding-runtime" \
+    "$QEMU_RISCV64" -machine virt -cpu rv64 -m 256M \
+    -display none -serial stdio -monitor none -no-reboot \
+    -bios "$OPENSBI_JUMP" \
+    -device "loader,file=$WORK/rv64_frt/probe.bin,addr=0x80200000"
+
+# ---------------------------------------------------------------------------
+# 5. RISC-V64 baremetal_stubs.c + baremetal_runtime_core.inc.c (OpenSBI)
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK/rv64_stubs"
+cat > "$WORK/rv64_stubs/start.S" <<'EOF'
+    .section .text.entry, "ax", %progbits
+    .globl _start
+_start:
+.option push
+.option norelax
+    la gp, __global_pointer$
+.option pop
+    la sp, _stack_top
+    la t0, _sbss
+    la t1, _ebss
+1:
+    bgeu t0, t1, 2f
+    sd zero, 0(t0)
+    addi t0, t0, 8
+    j 1b
+2:
+    call spl_start
+3:
+    wfi
+    j 3b
+EOF
+cat > "$WORK/rv64_stubs/stubs_extra.c" <<'EOF'
+#include <stdint.h>
+uint64_t g_rv64_fs_active_generation = 0;
+uint64_t g_rv64_fs_active_token = 0;
+uint64_t g_rv64_fs_completed_generation = 0;
+uint64_t g_rv64_fs_completed_token = 0;
+int64_t rt_string_to_int(int64_t v) { (void)v; return 0; }
+void rv64_stack_guard_check(void) {}
+int8_t simpleos_dict_store(int64_t d, int64_t k, int64_t v) { (void)d;(void)k;(void)v;return 0; }
+int64_t simpleos_dict_lookup(int64_t d, int64_t k) { (void)d;(void)k;return 3; }
+uint64_t simpleos_dict_count(int64_t d) { (void)d;return 0; }
+int64_t rt_string_len(int64_t v);
+extern int64_t rt_slice(int64_t v, int64_t s, int64_t e, int64_t st);
+EOF
+cat > "$WORK/rv64_stubs/core_bridge.c" <<'EOF'
+/* Compile baremetal_runtime_core.inc.c as an archive fallback for symbols
+ * not provided by baremetal_stubs.c (rt_string_len, rt_slice, rt_array_set_text). */
+EOF
+"$CLANG_BIN" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib -c \
+    "$WORK/rv64_stubs/start.S" -o "$WORK/rv64_stubs/start.o"
+"$CLANG_BIN" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    examples/09_embedded/simple_os/arch/riscv64/boot/baremetal_stubs.c -o "$WORK/rv64_stubs/stubs.o"
+"$CLANG_BIN" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    examples/09_embedded/simple_os/arch/riscv64/boot/baremetal_runtime_core.inc.c -o "$WORK/rv64_stubs/core.o"
+llvm-ar rcs "$WORK/rv64_stubs/libcore.a" "$WORK/rv64_stubs/core.o"
+"$CLANG_BIN" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 -c \
+    "$WORK/rv64_stubs/stubs_extra.c" -o "$WORK/rv64_stubs/stubs_extra.o"
+"$CLANG_BIN" --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib \
+    -ffunction-sections -fdata-sections -O2 \
+    -DPROBE_LANE_NAME='"riscv64-baremetal-stubs"' \
+    -DPROBE_PUSH_RETURNS_BOOL \
+    -DPROBE_HAS_ARRAY_SET_I8 \
+    -DPROBE_HAS_ARRAY_SET_TEXT \
+    -DPROBE_HAS_BYTE_ARRAY_NEW_LEN \
+    -c "$PROBE_C" -o "$WORK/rv64_stubs/probe.o"
+"$LLD_BIN" -T examples/09_embedded/simple_os/arch/riscv64/linker.ld --gc-sections --allow-multiple-definition \
+    "$WORK/rv64_stubs/start.o" "$WORK/rv64_stubs/probe.o" "$WORK/rv64_stubs/stubs.o" "$WORK/rv64_stubs/stubs_extra.o" "$WORK/rv64_stubs/libcore.a" \
+    -o "$WORK/rv64_stubs/probe.elf"
+"$OBJCOPY_BIN" -O binary "$WORK/rv64_stubs/probe.elf" "$WORK/rv64_stubs/probe.bin"
+run_qemu_check "riscv64-baremetal-stubs" \
+    "$QEMU_RISCV64" -machine virt -cpu rv64 -m 256M \
+    -display none -serial stdio -monitor none -no-reboot \
+    -bios "$OPENSBI_JUMP" \
+    -device "loader,file=$WORK/rv64_stubs/probe.bin,addr=0x80200000"
+
+echo "SUMMARY: passes=$passes fails=$fails"
+[ "$fails" -eq 0 ] && [ "$passes" -eq 5 ]

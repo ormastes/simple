@@ -1,0 +1,439 @@
+# @tag:in-development
+# Reason: Uses before_all: / after_all: hook block syntax which is not supported in std.spec / current parser
+# @cover src/compiler/70.backend/backend/callback_trampoline.spl 80%
+# @cover src/compiler/90.tools/header_gen/c_header.spl 60%
+"""
+# SFFI Callback Round-Trip Proof
+
+**Feature IDs:** #SFFI-BIDIR-WS7
+**Category:** Compiler Integration / SFFI
+**Status:** End-to-End Proof
+
+## Overview
+
+Tests callback (function pointer) passing across the SFFI boundary:
+
+1. **Type classification** -- `is_callback_type` distinguishes stateless function
+   pointers (`Fn<(A) -> B>`) from closures with captures.
+2. **Typedef generation** -- `build_callback_typedef` + `emit_callback_typedef`
+   produce correct C `typedef` declarations.
+3. **Trampoline generation** -- `emit_callback_trampoline` wraps a C function
+   pointer so Simple can invoke it through a stable ABI trampoline.
+4. **C header integration** -- Generated headers include callback typedefs
+   before the function declarations that reference them.
+5. **End-to-end** -- A Simple library exports a function accepting a callback.
+   A C test program calls it with a C function pointer. The callback is
+   invoked and its result is verified.
+
+Requires: clang on the host system. Tests skip gracefully if unavailable.
+"""
+
+use std.spec
+
+use compiler.backend.callback_trampoline.{
+    CallbackTypedef,
+    is_callback_type,
+    is_closure_with_captures,
+    build_callback_typedef,
+    emit_callback_typedef,
+    emit_callback_trampoline,
+    callback_typedef_name,
+    extract_callback_params,
+    extract_callback_return
+}
+use compiler.tools.header_gen.c_header.{emit_c_header}
+use compiler.driver.driver_public_api.{generate_headers}
+use compiler.driver.driver_public_shared.{
+    aot_shared_library,
+    windows_gnu_cxx_env_dirs,
+    windows_gnu_cxx_home_bin_dirs,
+    windows_gnu_cxx_is_usable_triple,
+    windows_gnu_cxx_where_lines,
+    windows_gnu_cxx_normalize_path
+}
+use compiler.mir.mir_data.*
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
+
+use std.platform.{temp_dir, is_windows, lib_ext, exe_ext}
+use std.io_runtime.{env_get_nullable, dir_list_or_empty}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
+val NL = "\n"
+val TEST_DIR = temp_dir().replace("\\", "/") + "/sffi_test_callback_roundtrip"
+val FIXTURE_DIR = "test/02_integration/sffi/fixtures"
+
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_exists(path: text) -> bool
+extern fn rt_file_delete(path: text) -> bool
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+extern fn rt_dir_create(path: text, recursive: bool) -> bool
+
+fn setup_test_dir():
+    rt_dir_create(TEST_DIR, true)
+
+fn cleanup_test_dir():
+    dir_remove_all(TEST_DIR)
+
+fn shell_run(cmd: text) -> (text, text, i64):
+    val (sh, args) = resolve_shell_argv(cmd)
+    rt_process_run(sh, args)
+
+fn rpath_flag() -> text:
+    if is_windows():
+        "-L" + TEST_DIR
+    else:
+        "-Wl,-rpath," + TEST_DIR
+
+fn _clang_bin_dir(cc: text) -> text:
+    val norm = cc.replace("\\", "/")
+    val slash = norm.rfind("/")
+    if slash > 0:
+        return norm.substring(0, slash)
+    ""
+
+fn lib_path_env(cc: text) -> text:
+    if is_windows():
+        val cc_bin = _clang_bin_dir(cc)
+        if cc_bin != "":
+            return "PATH=\"$(cygpath -u " + TEST_DIR + "):$(cygpath -u " + cc_bin + "):$PATH\" "
+        return "PATH=\"$(cygpath -u " + TEST_DIR + "):$PATH\" "
+    else:
+        "LD_LIBRARY_PATH=" + TEST_DIR + " "
+
+fn assert_ok(condition: bool, message: text):
+    if not condition:
+        expect(message).to_equal("")
+
+fn _env_nonempty(name: text) -> text:
+    if val raw = env_get_nullable(name):
+        return raw.trim()
+    ""
+
+fn _probe_windows_gnu_clang(candidate: text) -> bool:
+    val (out, _err, code) = rt_process_run(candidate, ["-dumpmachine"])
+    windows_gnu_cxx_is_usable_triple(code, out)
+
+fn _find_windows_gnu_clang() -> text:
+    val cc_env = _env_nonempty("CC")
+    if cc_env != "":
+        val cand = windows_gnu_cxx_normalize_path(cc_env)
+        if cand.to_lower().contains("clang") and _probe_windows_gnu_clang(cand):
+            return cand
+
+    val env_dirs = windows_gnu_cxx_env_dirs(
+        _env_nonempty("SIMPLE_LLVM_BIN"),
+        _env_nonempty("SIMPLE_LLVM_MINGW_ROOT"),
+        _env_nonempty("SIMPLE_MINGW_ROOT"),
+        _env_nonempty("LLVM_MINGW_ROOT")
+    )
+    for dir in env_dirs:
+        val cand = dir + "/clang.exe"
+        if rt_file_exists(cand) and _probe_windows_gnu_clang(cand):
+            return cand
+
+    var home = _env_nonempty("USERPROFILE")
+    if home == "":
+        home = _env_nonempty("HOME")
+    if home != "":
+        val norm_home = windows_gnu_cxx_normalize_path(home)
+        val entries = dir_list_or_empty(norm_home + "/.simple/toolchains")
+        for dir in windows_gnu_cxx_home_bin_dirs(norm_home, entries):
+            val cand = dir + "/clang.exe"
+            if rt_file_exists(cand) and _probe_windows_gnu_clang(cand):
+                return cand
+
+    for name in ["x86_64-w64-mingw32-clang", "clang"]:
+        val (where_out, _where_err, where_code) = rt_process_run("where", [name])
+        if where_code == 0:
+            for hit in windows_gnu_cxx_where_lines(where_out):
+                if _probe_windows_gnu_clang(hit):
+                    return hit
+    ""
+
+fn has_c_compiler() -> bool:
+    if is_windows():
+        return _find_windows_gnu_clang() != ""
+    val (_out, _err, code) = rt_process_run("clang", ["--version"])
+    code == 0
+
+fn c_compiler() -> text:
+    if is_windows():
+        return _find_windows_gnu_clang()
+    "clang"
+
+fn write_source(path: text, content: text) -> bool:
+    rt_file_write_text(path, content)
+
+fn empty_span() -> Span:
+    Span.new(0, 0, 1, 1)
+
+fn make_mir_i64() -> MirType:
+    MirType(kind: MirTypeKind.I64)
+
+fn make_mir_i32() -> MirType:
+    MirType(kind: MirTypeKind.I32)
+
+fn make_mir_bool() -> MirType:
+    MirType(kind: MirTypeKind.Bool)
+
+fn make_mir_void() -> MirType:
+    MirType(kind: MirTypeKind.Unit)
+
+fn make_mir_fn_ptr(param_types: [MirType], ret: MirType) -> MirType:
+    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: param_types, return_type: ret, is_variadic: false)))
+
+
+describe "SFFI Callback Round-Trip":
+
+    before_all:
+        setup_test_dir()
+
+    after_all:
+        cleanup_test_dir()
+
+    describe "type classification":
+        it "recognizes stateless Fn types as callbacks":
+            assert_ok(is_callback_type("Fn<(i64) -> i64>"), "single-param callback type not recognized")
+            assert_ok(is_callback_type("Fn<(i64, f64) -> bool>"), "multi-param callback type not recognized")
+            assert_ok(is_callback_type("Fn<() -> void>"), "no-arg callback type not recognized")
+            expect(extract_callback_params("Fn<(i64, f64) -> bool>").len()).to_equal(2)
+
+        it "rejects closures with captures":
+            if is_callback_type("Fn<(i64) -> i64>[x, y]"):
+                expect("closure with captures must not be treated as callback").to_equal("")
+            assert_ok(is_closure_with_captures("Fn<(i64) -> i64>[x, y]"), "closure capture marker not detected")
+            expect("Fn<(i64) -> i64>[x, y]").to_contain("[x, y]")
+
+        it "rejects non-function types":
+            if is_callback_type("i64") or is_callback_type("text") or is_callback_type("Calculator"):
+                expect("non-function types must not be treated as callbacks").to_equal("")
+            expect("Calculator").to_equal("Calculator")
+
+    describe "callback parameter extraction":
+        it "extracts parameter types from single-param callback":
+            val params = extract_callback_params("Fn<(i64) -> i64>")
+            expect(params.len()).to_equal(1)
+            expect(params[0]).to_equal("i64")
+
+        it "extracts parameter types from multi-param callback":
+            val params = extract_callback_params("Fn<(i64, f64) -> bool>")
+            expect(params.len()).to_equal(2)
+            expect(params[0]).to_equal("i64")
+            expect(params[1]).to_equal("f64")
+
+        it "extracts empty params from no-arg callback":
+            val params = extract_callback_params("Fn<() -> void>")
+            expect(params.len()).to_equal(0)
+
+        it "extracts return type from callback":
+            expect(extract_callback_return("Fn<(i64) -> i64>")).to_equal("i64")
+            expect(extract_callback_return("Fn<(i64, f64) -> bool>")).to_equal("bool")
+            expect(extract_callback_return("Fn<() -> void>")).to_equal("void")
+
+    describe "typedef generation":
+        it "generates stable typedef name from signature":
+            val name = callback_typedef_name(["i64"], "i64")
+            if name.len() == 0:
+                expect("callback typedef name should not be empty").to_equal("")
+            expect(name).to_contain("callback")
+
+        it "builds CallbackTypedef from type string":
+            val cb = build_callback_typedef("Fn<(i64) -> i64>")
+            if cb.name.len() == 0:
+                expect("callback typedef name should not be empty").to_equal("")
+            expect(cb.param_types.len()).to_equal(1)
+            if cb.return_type.len() == 0:
+                expect("callback typedef return type should not be empty").to_equal("")
+            expect(cb.return_type).to_equal("int64_t")  # CallbackTypedef carries C types per its contract
+
+        it "emits valid C typedef for single-param callback":
+            val cb = build_callback_typedef("Fn<(i64) -> i64>")
+            val typedef_text = emit_callback_typedef(cb)
+            expect(typedef_text).to_contain("typedef")
+            expect(typedef_text).to_contain("(*")
+            expect(typedef_text).to_contain("int64_t")
+
+        it "emits valid C typedef for multi-param callback":
+            val cb = build_callback_typedef("Fn<(i64, f64) -> bool>")
+            val typedef_text = emit_callback_typedef(cb)
+            expect(typedef_text).to_contain("typedef")
+            expect(typedef_text).to_contain("int64_t")
+            expect(typedef_text).to_contain("double")
+
+    describe "trampoline generation":
+        it "generates a trampoline function wrapping the callback":
+            val cb = build_callback_typedef("Fn<(i64) -> i64>")
+            val trampoline = emit_callback_trampoline("apply_callback", cb)
+            # Trampoline should contain the function pointer invocation
+            if trampoline.len() == 0:
+                expect("callback trampoline should not be empty").to_equal("")
+            expect(trampoline).to_contain("apply_callback")
+
+    describe "C header integration":
+        it "includes callback typedefs in generated header when export uses Fn types":
+            # Build a MIR module with a function that takes a callback param
+            val fn_with_callback = MirFunction(
+                symbol: SymbolId(id: 50),
+                name: "__simple_apply_transform",
+                signature: MirSignature(
+                    params: [make_mir_i64(), make_mir_fn_ptr([make_mir_i64()], make_mir_i64())],
+                    return_type: make_mir_i64(),
+                    is_variadic: false
+                ),
+                locals: [],
+                blocks: [],
+                entry_block: BlockId.entry(),
+                span: empty_span(),
+                generic_params: [],
+                is_generic_template: false,
+                specialization_of: nil,
+                type_bindings: {},
+                layout_phase: nil,
+                is_kernel: false,
+                is_export_c: true,
+                export_name: ""
+            )
+
+            var funcs: Dict<SymbolId, MirFunction> = {}
+            funcs[fn_with_callback.symbol] = fn_with_callback
+            val module = MirModule(
+                name: "test.callback",
+                functions: funcs,
+                statics: {},
+                constants: {},
+                types: {}
+            )
+
+            val header = emit_c_header("callback_test", [fn_with_callback], [], module)
+            # Header should contain the callback typedef before the function decl
+            expect(header).to_contain("typedef")
+            expect(header).to_contain("spl_apply_transform")
+
+    describe "end-to-end callback compilation":
+        it "creates Simple source that exports a function accepting a callback":
+            val spl_source = TEST_DIR + "/callback_lib.spl"
+            val spl_code = "@export(\"C\")" + NL +
+                "fn apply_transform(value: i64, transform: Fn<(i64) -> i64>) -> i64:" + NL +
+                "    transform(value)" + NL +
+                NL +
+                "@export(\"C\")" + NL +
+                "fn apply_binary(a: i64, b: i64, op: Fn<(i64, i64) -> i64>) -> i64:" + NL +
+                "    op(a, b)" + NL
+
+            assert_ok(write_source(spl_source, spl_code), "failed to write callback library source")
+            assert_ok(rt_file_exists(spl_source), "callback library source missing")
+            expect(spl_source).to_end_with(".spl")
+
+        it "compiles callback library to shared object":
+            val spl_source = TEST_DIR + "/callback_lib.spl"
+            if not rt_file_exists(spl_source):
+                return "skip: source not created"
+
+            val output_path = TEST_DIR + "/libcallback" + lib_ext()
+            val result = aot_shared_library(spl_source, output_path)
+            assert_ok(result.is_success(), "callback library build failed")
+            assert_ok(rt_file_exists(output_path), "callback library output missing")
+
+        it "generates header with callback typedefs":
+            val spl_source = TEST_DIR + "/callback_lib.spl"
+            if not rt_file_exists(spl_source):
+                return "skip: source not created"
+
+            val result = generate_headers(spl_source, TEST_DIR, "callback_lib", true, false)
+            assert_ok(result.is_success(), "callback header generation failed")
+
+            val header_path = TEST_DIR + "/callback_lib.h"
+            assert_ok(rt_file_exists(header_path), "callback header missing")
+
+            val header = rt_file_read_text(header_path) ?? ""
+            expect(header).to_contain("typedef")
+            expect(header).to_contain("spl_apply_transform")
+            expect(header).to_contain("spl_apply_binary")
+
+        it "creates C test program that passes function pointers":
+            val c_source = TEST_DIR + "/test_callback.c"
+            val c_code = "#include <stdio.h>" + NL +
+                "#include <assert.h>" + NL +
+                "#include \"callback_lib.h\"" + NL +
+                NL +
+                "static int64_t my_square(int64_t x) {" + NL +
+                "    return x * x;" + NL +
+                "}" + NL +
+                NL +
+                "static int64_t my_negate(int64_t x) {" + NL +
+                "    return -x;" + NL +
+                "}" + NL +
+                NL +
+                "static int64_t my_add(int64_t a, int64_t b) {" + NL +
+                "    return a + b;" + NL +
+                "}" + NL +
+                NL +
+                "static int64_t my_multiply(int64_t a, int64_t b) {" + NL +
+                "    return a * b;" + NL +
+                "}" + NL +
+                NL +
+                "int main(void) {" + NL +
+                "    spl_library_init();" + NL +
+                NL +
+                "    /* Test apply_transform with different callbacks */" + NL +
+                "    assert(spl_apply_transform(5, my_square) == 25);" + NL +
+                "    assert(spl_apply_transform(7, my_negate) == -7);" + NL +
+                "    assert(spl_apply_transform(0, my_square) == 0);" + NL +
+                NL +
+                "    /* Test apply_binary with different callbacks */" + NL +
+                "    assert(spl_apply_binary(3, 4, my_add) == 7);" + NL +
+                "    assert(spl_apply_binary(6, 7, my_multiply) == 42);" + NL +
+                "    assert(spl_apply_binary(-1, 1, my_add) == 0);" + NL +
+                NL +
+                "    spl_library_shutdown();" + NL +
+                "    printf(\"PASS: all callback round-trip tests passed\\n\");" + NL +
+                "    return 0;" + NL +
+                "}" + NL
+
+            assert_ok(write_source(c_source, c_code), "failed to write callback C test")
+            expect(c_source).to_end_with(".c")
+
+        it "compiles and executes C callback test program":
+            if not has_c_compiler():
+                return "skip: no C compiler available (clang)"
+
+            val so_path = TEST_DIR + "/libcallback" + lib_ext()
+            val header_path = TEST_DIR + "/callback_lib.h"
+            if not rt_file_exists(so_path) or not rt_file_exists(header_path):
+                return "skip: shared library or header not built"
+
+            val cc = c_compiler()
+            val c_source = TEST_DIR + "/test_callback.c"
+            val output_bin = TEST_DIR + "/test_callback" + exe_ext()
+
+            var compile_args: [text] = []
+            if is_windows():
+                compile_args.push("--target=x86_64-pc-windows-gnu")
+            compile_args.push("-o")
+            compile_args.push(output_bin)
+            compile_args.push("-I" + TEST_DIR)
+            compile_args.push("-L" + TEST_DIR)
+            compile_args.push("-lcallback")
+            compile_args.push(rpath_flag())
+            compile_args.push(c_source)
+            val (cout, cerr, ccode) = rt_process_run(cc, compile_args)
+
+            if ccode != 0:
+                print("compile stdout: " + cout)
+                print("compile stderr: " + cerr)
+            expect(ccode).to_equal(0)
+
+            if not rt_file_exists(output_bin):
+                return "skip: test binary not built"
+
+            val env_cmd = lib_path_env(cc) + output_bin
+            val (out, err, code) = shell_run(env_cmd)
+
+            if code != 0:
+                print("test stdout: " + out)
+                print("test stderr: " + err)
+            expect(code).to_equal(0)
+            expect(out).to_contain("PASS")

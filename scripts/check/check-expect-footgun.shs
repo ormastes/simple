@@ -1,0 +1,182 @@
+#!/bin/sh
+# EXPECT-FOOTGUN gate: flag test assertions using the footgun pattern
+# `expect(a == b).to_equal(true)` and variants. These are antipatterns because:
+#   - They nest a boolean comparison inside expect(), making the assertion intent unclear
+#   - The direct form `expect(a).to_equal(b)` is clearer and more idiomatic
+#   - `expect(a == b).to_equal(false)` asserts VACUOUSLY when `a` and `b` are of
+#     types whose `==` is not defined -- the comparison degrades to false and the
+#     assertion passes without ever comparing anything.
+#
+# Patterns flagged:
+#   - expect(X == Y).to_equal(true)     -> expect(X).to_equal(Y)
+#   - expect(X == Y).to_equal(false)    -> expect(X).not_().to_equal(Y)
+#   - expect(X != Y).to_equal(true)     -> expect(X).not_().to_equal(Y)
+#   - expect(X != Y).to_equal(false)    -> expect(X).to_equal(Y)
+#   - expect(X == Y).to_be(true/false)  -> expect(X).to_be(Y) / .not_().to_be(Y)
+#
+# FAIL-OPEN DEFECT FIXED 2026-08-17
+# ---------------------------------
+# This gate previously computed only a HIT count and reported
+#   "EXPECT-FOOTGUN: No footgun patterns found" ; exit 0
+# whenever that count was zero -- with no record of how many FILES were fed to
+# grep. A run that scanned ZERO files (wrong cwd, a `find` that matched nothing,
+# a tree being rewritten by a parallel checkout) was therefore byte-identical to
+# a genuinely clean tree, and exited 0. Worse, `--strict` shared the same early
+# `exit 0`, so even the strict lane could not distinguish "clean" from "measured
+# nothing". Reproduced 2026-08-17 against an empty fixture tree:
+#   rc=0, "EXPECT-FOOTGUN: No footgun patterns found"   (0 files scanned)
+# identical to the clean-tree output. Absence of evidence was reported as
+# evidence of absence.
+#
+# The gate now follows the repo pre-push guard convention:
+#   PASS  -- <n> file(s) scanned, 0 footgun pattern(s)      exit 0   (n > 0)
+#   FAIL  -- ...                                             exit 1   (--strict)
+#   WARN  -- ... (report-only, use --strict to fail)         exit 0
+#   ERROR -- nothing was checked                             exit 2
+# A run that fed 0 files to grep is ERROR, never a pass. `--selftest` is fatal
+# and runs before every scan.
+#
+# This check is report-only by default; pass --strict to fail on any hit.
+set -u
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+
+STRICT=0
+SELFTEST_ONLY=0
+
+usage() {
+    cat <<'EOF'
+Usage: sh scripts/check/check-expect-footgun.shs [options]
+
+Scans test/**, src/**/*_spec.spl for the expect-comparison footgun pattern:
+  - expect(a == b).to_equal(true/false)
+  - expect(a != b).to_equal(true/false)
+  - expect(a == b).to_be(true/false)
+  - expect(a != b).to_be(true/false)
+
+These should be rewritten as:
+  - expect(a).to_equal(b)
+  - expect(a).not_().to_equal(b)
+  - expect(a).to_be(b)
+  - expect(a).not_().to_be(b)
+
+Options:
+  --strict    Exit 1 if any hits are found (default: report-only, exit 0)
+  --selftest  Run the fixture self-check only, then exit
+  -h, --help  Show this help
+
+Verdict (always the LAST line of stdout):
+  PASS  -- <n> file(s) scanned, 0 footgun pattern(s)   exit 0 (n > 0 always)
+  WARN  -- <n> file(s) scanned, <k> footgun pattern(s) exit 0 (report-only)
+  FAIL  -- <n> file(s) scanned, <k> footgun pattern(s) exit 1 (--strict)
+  ERROR -- nothing was checked                         exit 2
+EOF
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        --strict) STRICT=1 ;;
+        --selftest) SELFTEST_ONLY=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "check-expect-footgun: unknown option: $arg" >&2; usage; exit 2 ;;
+    esac
+done
+
+FOOTGUN_RE='^[^#]*expect\([^)]*[[:space:]]+(==|!=)[[:space:]]*[^)]*\)\.(to_equal|to_be)\((true|false)\)'
+
+# list_spec_files <root> -> prints spec files, one per line
+list_spec_files() {
+    find "$1/test" "$1/src" -name '*_spec.spl' \
+        ! -path '*/doc/06_spec/*' \
+        ! -path '*/src/app/test_runner_new/*' \
+        ! -path '*/src/compiler_rust/lib/std/*' \
+        ! -path '*/vendor/*' \
+        -type f -print0
+}
+
+# ---------------------------------------------------------------- SELFTEST
+# Preserve path boundaries and distinguish grep's no-match result from errors.
+scan_specs() {
+    list_spec_files "$1" > "$2" || return 2
+    SCANNED=$(tr -cd '\000' < "$2" | wc -c | tr -d ' ')
+    [ "$SCANNED" -gt 0 ] || return 2
+    xargs -0 sh -c '
+        pattern=$1
+        shift
+        grep -HnE "$pattern" "$@" || [ "$?" -eq 1 ]
+    ' sh "$FOOTGUN_RE" < "$2" > "$3" || return 2
+    COUNT=$(wc -l < "$3" | tr -d ' ')
+}
+
+run_selftest() {
+    st_tmp="$(mktemp -d)" || { echo "ERROR -- nothing was checked (mktemp failed)"; exit 2; }
+    st_fail=0
+    mkdir -p "$st_tmp/test" "$st_tmp/src" || exit 2
+    spec="$st_tmp/test/has space_spec.spl"
+    printf 'expect(a == b).to_equal(true)\n' > "$spec"
+    if ! scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits" || [ "$SCANNED:$COUNT" != "1:1" ]; then
+        echo "selftest: missed dirty spec with a space in its path" >&2
+        st_fail=1
+    fi
+    printf 'expect(a).to_equal(b)\n' > "$spec"
+    if ! scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits" || [ "$SCANNED:$COUNT" != "1:0" ]; then
+        echo "selftest: clean spec failed" >&2
+        st_fail=1
+    fi
+    if (FOOTGUN_RE='['; scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits") 2>/dev/null; then
+        echo "selftest: grep error passed" >&2
+        st_fail=1
+    fi
+    rmdir "$st_tmp/src"
+    if scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits" 2>/dev/null; then
+        echo "selftest: incomplete traversal passed" >&2
+        st_fail=1
+    fi
+    mkdir "$st_tmp/src"
+    rm "$spec"
+    if scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits"; then
+        echo "selftest: empty tree passed" >&2
+        st_fail=1
+    fi
+    rm -rf "$st_tmp"
+    if [ "$st_fail" -gt 0 ]; then
+        echo "ERROR -- nothing was checked (selftest failed with $st_fail fixture failure(s))"
+        exit 2
+    fi
+    return 0
+}
+
+run_selftest
+if [ "$SELFTEST_ONLY" -eq 1 ]; then
+    echo "PASS -- 5 selftest fixture(s) checked, 0 failures"
+    exit 0
+fi
+
+cd "$ROOT_DIR" || { echo "ERROR -- nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
+
+FILE_LIST="$(mktemp)" || { echo "ERROR -- nothing was checked (mktemp failed)"; exit 2; }
+HIT_LIST="$(mktemp)" || { rm -f "$FILE_LIST"; echo "ERROR -- nothing was checked (mktemp failed)"; exit 2; }
+if ! scan_specs "$ROOT_DIR" "$FILE_LIST" "$HIT_LIST"; then
+    rm -f "$FILE_LIST" "$HIT_LIST"
+    echo "ERROR -- nothing was checked reliably (incomplete scan or zero spec files)"
+    exit 2
+fi
+
+if [ "$COUNT" -gt 0 ]; then
+    echo "EXPECT-FOOTGUN: Found $COUNT footgun pattern(s) in $SCANNED scanned file(s):"
+    head -20 "$HIT_LIST"
+fi
+
+rm -f "$FILE_LIST" "$HIT_LIST"
+
+if [ "$COUNT" -eq 0 ]; then
+    echo "PASS -- $SCANNED file(s) scanned, 0 footgun pattern(s)"
+    exit 0
+fi
+
+if [ "$STRICT" -eq 1 ]; then
+    echo "FAIL -- $SCANNED file(s) scanned, $COUNT footgun pattern(s) found"
+    exit 1
+fi
+echo "WARN -- $SCANNED file(s) scanned, $COUNT footgun pattern(s) found (report-only; use --strict to fail)"
+exit 0

@@ -1,0 +1,191 @@
+# Doctest Extraction (pure, child-execution-free)
+#
+# Extracts doc comments with code blocks from Simple source files and Markdown
+# files. Kept separate from doctest_runner.spl so manifest scanning never pulls
+# doctest_child_execution or sdoctest runner dependencies into core closures.
+
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+
+struct Doctest:
+    source_file: text
+    line_number: i64
+    code: text
+    expected_output: text
+    should_fail: bool
+
+fn _dt_strip_doc_marker(trimmed: text, marker_len: i64) -> text:
+    var r = trimmed[marker_len:]
+    if r.starts_with(" "):
+        r = r[1:]
+    r
+
+fn extract_doctests(file_path: text) -> [Doctest]:
+    if not file_exists(file_path):
+        return []
+
+    val content = file_read(file_path)
+    val lines = content.split("\n")
+    var doctests: [Doctest] = []
+    var i = 0
+    var in_code_block = false
+    var in_docstring = false
+    var in_sdoctest = false
+    var sdoctest_indent = 0
+    var doc_fence_indent = 0
+    var code_lines: [text] = []
+    var start_line = 0
+    var should_fail = false
+
+    while i < lines.len():
+        val line = lines[i]
+        val trimmed = line.trim()
+
+        if not trimmed.starts_with("#") and not trimmed.starts_with("///") and trimmed.contains("\"\"\""):
+            val quote_at = trimmed.index_of("\"\"\"")
+            val quote_tail = trimmed[quote_at + 3:]
+            if quote_tail.contains("\"\"\""):
+                i = i + 1
+                continue
+            if in_sdoctest and code_lines.len() > 0:
+                doctests.push(Doctest(
+                    source_file: file_path,
+                    line_number: start_line,
+                    code: code_lines.join("\n"),
+                    expected_output: "",
+                    should_fail: false
+                ))
+            in_docstring = not in_docstring
+            in_sdoctest = false
+            in_code_block = false
+            code_lines = []
+            i = i + 1
+            continue
+
+        if in_docstring:
+            val indent = if trimmed == "": line.len() else: line.index_of(trimmed)
+            if in_code_block:
+                if trimmed == "```":
+                    in_code_block = false
+                    if code_lines.len() > 0:
+                        doctests.push(Doctest(
+                            source_file: file_path,
+                            line_number: start_line,
+                            code: code_lines.join("\n"),
+                            expected_output: "",
+                            should_fail: should_fail
+                        ))
+                    code_lines = []
+                else:
+                    var code_start = doc_fence_indent
+                    if code_start > line.len():
+                        code_start = indent
+                    code_lines.push(line[code_start:])
+            elif trimmed.starts_with("```simple") or trimmed.starts_with("```spl") or trimmed.starts_with("```sdoctest"):
+                in_code_block = true
+                doc_fence_indent = indent
+                start_line = i + 1
+                should_fail = trimmed.contains("should_fail")
+                code_lines = []
+            elif trimmed == "sdoctest:":
+                in_sdoctest = true
+                sdoctest_indent = indent
+                start_line = i + 2
+                code_lines = []
+            elif in_sdoctest and trimmed != "" and indent > sdoctest_indent:
+                var code_start = sdoctest_indent + 4
+                if code_start > line.len():
+                    code_start = indent
+                code_lines.push(line[code_start:])
+            elif in_sdoctest and trimmed != "":
+                if code_lines.len() > 0:
+                    doctests.push(Doctest(
+                        source_file: file_path,
+                        line_number: start_line,
+                        code: code_lines.join("\n"),
+                        expected_output: "",
+                        should_fail: false
+                    ))
+                in_sdoctest = false
+                code_lines = []
+            i = i + 1
+            continue
+
+        # Detect doc comments
+        if trimmed.starts_with("///") or trimmed.starts_with("#"):
+            val doc_marker_len = if trimmed.starts_with("///"):
+                3
+            elif trimmed.starts_with("##"):
+                2
+            else:
+                1
+            val doc_body = _dt_strip_doc_marker(trimmed, doc_marker_len)
+            val doc_content = doc_body.trim()
+
+            if doc_content.starts_with("```simple") or doc_content.starts_with("```spl") or doc_content.starts_with("```sdoctest"):
+                in_code_block = true
+                code_lines = []
+                start_line = i + 1
+                should_fail = doc_content.contains("should_fail")
+            elif doc_content == "```" and in_code_block:
+                in_code_block = false
+                if code_lines.len() > 0:
+                    doctests.push(Doctest(
+                        source_file: file_path,
+                        line_number: start_line,
+                        code: code_lines.join("\n"),
+                        expected_output: "",
+                        should_fail: should_fail
+                    ))
+            elif in_code_block:
+                code_lines.push(doc_body)
+
+        else:
+            if in_code_block:
+                in_code_block = false
+                code_lines = []
+
+        i = i + 1
+
+    doctests
+
+fn extract_md_doctests(file_path: text) -> [Doctest]:
+    if not file_exists(file_path):
+        return []
+
+    val content = file_read(file_path)
+    val lines = content.split("\n")
+    var doctests: [Doctest] = []
+    var i = 0
+    var in_code_block = false
+    var code_lines: [text] = []
+    var start_line = 0
+    var should_fail = false
+
+    while i < lines.len():
+        val trimmed = lines[i].trim()
+
+        if not in_code_block:
+            if trimmed.starts_with("```simple") or trimmed.starts_with("```spl"):
+                in_code_block = true
+                code_lines = []
+                start_line = i + 1
+                should_fail = trimmed.contains("should_fail")
+        else:
+            if trimmed == "```":
+                in_code_block = false
+                if code_lines.len() > 0:
+                    doctests.push(Doctest(
+                        source_file: file_path,
+                        line_number: start_line,
+                        code: code_lines.join("\n"),
+                        expected_output: "",
+                        should_fail: should_fail
+                    ))
+            else:
+                code_lines.push(lines[i])
+
+        i = i + 1
+
+    doctests
+
+export Doctest, extract_doctests, extract_md_doctests

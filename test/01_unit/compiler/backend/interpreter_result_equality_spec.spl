@@ -1,0 +1,45 @@
+# @cover src/compiler/70.backend/backend/interpreter_compare.spl
+# doc/08_tracking/bug/stage2_result_equality_always_false_2026-12-15.md
+
+use std.spec.{describe, expect, fail, it}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_operators.{HirBinOp}
+
+fn check_result_comparison(op: HirBinOp, left: Value, right: Value, expected: bool):
+    var backend = InterpreterBackendImpl.new()
+    match backend.eval_binop(op, left, right, Span.empty(), false, false):
+        case Ok(Value.Bool(actual)): expect(actual).to_equal(expected)
+        case Ok(_): fail("result comparison must produce a boolean")
+        case Err(error): fail(error.message)
+
+fn ok_v(v: Value) -> Value:
+    Value.Result(Some(v), None)
+
+fn err_v(v: Value) -> Value:
+    Value.Result(None, Some(v))
+
+describe "HIR interpreter result equality":
+    it "compares equal Ok payloads equal":
+        check_result_comparison(HirBinOp.Eq, ok_v(Value.Int(7)), ok_v(Value.Int(7)), true)
+        check_result_comparison(HirBinOp.NotEq, ok_v(Value.Int(7)), ok_v(Value.Int(7)), false)
+
+    it "compares equal Err payloads equal":
+        check_result_comparison(HirBinOp.Eq, err_v(Value.String("x")), err_v(Value.String("x")), true)
+
+    it "distinguishes different payloads and Ok from Err":
+        check_result_comparison(HirBinOp.NotEq, ok_v(Value.Int(7)), ok_v(Value.Int(8)), true)
+        check_result_comparison(HirBinOp.NotEq, ok_v(Value.Int(7)), err_v(Value.Int(7)), true)
+        check_result_comparison(HirBinOp.NotEq, err_v(Value.Int(7)), ok_v(Value.Int(7)), true)
+        check_result_comparison(HirBinOp.Eq, ok_v(Value.Int(7)), Value.Int(7), false)
+
+    it "compares nested payloads recursively":
+        val nested = ok_v(Value.Option(Some(Value.Int(1))))
+        check_result_comparison(HirBinOp.Eq, nested, ok_v(Value.Option(Some(Value.Int(1)))), true)
+        check_result_comparison(HirBinOp.NotEq, nested, ok_v(Value.Option(None)), true)
+
+    it "compares unit and char payloads":
+        check_result_comparison(HirBinOp.Eq, ok_v(Value.Unit), ok_v(Value.Unit), true)
+        check_result_comparison(HirBinOp.Eq, err_v(Value.Char('a')), err_v(Value.Char('a')), true)
+        check_result_comparison(HirBinOp.NotEq, err_v(Value.Char('a')), err_v(Value.Char('b')), true)

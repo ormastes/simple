@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/bin" "$work/scripts/check" "$work/src/compiler/80.driver"
+export SIMPLE_BIG_STORAGE_ROOT="$work/storage" MARK="$work/marker"
+cat >"$work/bin/sh" <<'SH'
+#!/bin/sh
+case "$1" in
+    */check-m3-phase2-phase3-production.shs|*/check-macos-reverse-reference-owner-publication.shs)
+        if [ -f "$MARK" ]; then exit 9; fi
+        touch "$MARK" ;;
+esac
+exec /bin/sh "$@"
+SH
+chmod +x "$work/bin/sh"
+for suite in m3-phase2-phase3 macos-reverse-reference-owner-publication; do
+    rm -f "$MARK"
+    rc=0
+    PATH="$work/bin:$PATH" /bin/sh "$root/scripts/check/check-$suite-mutations.shs" "$root" >"$work/log" 2>&1 || rc=$?
+    if [ "$rc" -ne 2 ] || ! grep -q 'checker exited 9' "$work/log"; then cat "$work/log" >&2; exit 1; fi
+done
+scanner=src/compiler/80.driver/driver_entry_closure_core.spl
+guard=scripts/check/check-entry-closure-streaming-lines-memory.shs
+cp "$root/$guard" "$work/$guard"
+# Two cursor calls in one function must not satisfy the other scanner.
+awk '/val line_end = _driver_line_end\(content, line_start\)/ { n++; if (n==1) print; else next } { print }' "$root/$scanner" >"$work/$scanner"
+if sh "$work/$guard" >"$work/log" 2>&1; then exit 1; fi
+grep -q 'missing streaming cursor' "$work/log"
+echo 'PASS — 3 structural checker controls'

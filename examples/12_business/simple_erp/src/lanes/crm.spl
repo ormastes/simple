@@ -1,0 +1,86 @@
+# CRM Lane — leads on the shared guarded-write framework
+#
+# The lane owns only its domain shape (Lead) and its validation verdict. Every
+# write is funneled through framework.gate_write with action "crm.write", so the
+# session -> rbac -> validation -> idempotency order is enforced in exactly one
+# place and this lane can never hand-roll (and thus bypass) the gate.
+
+use framework.guarded.{Tenant, Actor, Session, WriteResult, gate_write}
+
+struct Lead:
+    val id: i64
+    val name: text
+    val account: text
+    val contact: text
+    val stage: text
+    val value: i64
+    val next_action: text
+
+# Domain validity: identity present, all names filled, non-negative value.
+pub fn validate_lead(lead: Lead) -> bool:
+    return (lead.id > 0 and lead.name.len() > 0 and lead.account.len() > 0 and lead.contact.len() > 0 and lead.value >= 0)
+
+# Move a lead to a new pipeline stage. Returns a fresh value (structs are copied).
+pub fn advance_lead(lead: Lead, stage: text, next_action: text) -> Lead:
+    return Lead { id: lead.id, name: lead.name, account: lead.account, contact: lead.contact, stage: stage, value: lead.value, next_action: next_action }
+
+# Sum of value across leads that have not yet been won.
+pub fn pipeline_value(leads: [Lead]) -> i64:
+    var total = 0
+    for lead in leads:
+        if lead.stage != "won":
+            total = total + lead.value
+    return total
+
+# Count of leads still open (not won).
+pub fn open_lead_count(leads: [Lead]) -> i64:
+    var count = 0
+    for lead in leads:
+        if lead.stage != "won":
+            count = count + 1
+    return count
+
+# The lane's single write entry point: contributes validation + action name,
+# the framework owns the rest of the gate.
+pub fn submit_lead_write(session: Session, tenant: Tenant, user: Actor, lead: Lead, key: text, used_keys: [text]) -> WriteResult:
+    return gate_write(session, tenant, user, "crm.write", validate_lead(lead), key, used_keys)
+
+struct Contact:
+    val id: i64
+    val account: text
+    val name: text
+    val email: text
+
+struct Activity:
+    val id: i64
+    val lead_id: i64
+    val kind: text
+    val note: text
+    val done: bool
+
+pub fn stage_probability_bps(stage: text) -> i64:
+    if stage == "new":
+        return 1000
+    if stage == "qualified":
+        return 3000
+    if stage == "proposal":
+        return 6000
+    if stage == "negotiation":
+        return 8000
+    if stage == "won":
+        return 10000
+    return 0
+
+pub fn weighted_pipeline_value(leads: [Lead]) -> i64:
+    var total = 0
+    for lead in leads:
+        val bps = stage_probability_bps(lead.stage)
+        total = total + (lead.value * bps) / 10000
+    return total
+
+pub fn active_open_lead_count(leads: [Lead]) -> i64:
+    var count = 0
+    for lead in leads:
+        if lead.stage != "won" and lead.stage != "lost":
+            count = count + 1
+    return count

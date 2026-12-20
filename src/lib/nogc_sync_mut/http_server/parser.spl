@@ -1,0 +1,422 @@
+# HTTP Request Parser — Lightweight Embedded Web Server
+#
+# Part of std.nogc_sync_mut.http_server
+# Full standalone example: examples/06_io/simple_web_server/
+# Design: doc/05_design/simple_web_server_lib_api.md
+
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
+use std.common.base_encoding.{bytes_to_text}
+use std.nogc_sync_mut.http_server.types.{
+    HttpRequest, HttpMethod, http_method_from_text
+}
+# Shared protocol core — single source of truth for limits and header policy
+# across the sync and async servers (see src/lib/common/net/http_core.spl).
+# `export use` so existing importers of this module keep seeing the limit
+# constants and content_length_from_text at their historical path.
+export use std.common.net.http_core.{
+    MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE,
+    content_length_from_text, body_decision
+}
+
+# The native C `rt_io_tcp_read_line` uses a 4096-byte buffer and silently
+# truncates a longer line (see
+# doc/08_tracking/bug/lab_http_parser_oversized_header_line_silently_truncated_not_rejected_2026-08-07.md).
+# This parser no longer reads through it: `_scalar_read_line` below bounds each
+# line at the configured limit + CRLF and reports SCALAR_LINE_TOO_LONG itself.
+# The one remaining way to get a newline-less line is EOF mid-line;
+# `line_truncated_by_runtime` keeps the historical 431 for such a line at or
+# above this cap (shorter ones get 400 Incomplete). The vector parser shares
+# the cap for its own line bound.
+val RUNTIME_READ_LINE_CAP: i32 = 4096
+
+fn line_truncated_by_runtime(raw: text) -> bool:
+    (raw.len() >= RUNTIME_READ_LINE_CAP - 1 and not raw.ends_with("\n"))
+
+# Request lines and headers are read through a per-request read-ahead buffer,
+# not `TcpStream.read_line()`: that API issues one recv(1) per byte (it must
+# not consume past the newline and has no peek), which measured ~1.4 us/byte
+# on Windows — 105 ms for a 75 KB header block, i.e. the whole per-request
+# latency of the AVX server perf lane. Read-ahead may pull body bytes into the
+# buffer; they are handed to the body read below. Bytes past the declared body
+# (pipelined requests) are dropped: every caller serves one request and closes.
+val SCALAR_READ_CHUNK: i64 = 8192
+val SCALAR_LINE_OK: i32 = 0
+val SCALAR_LINE_EOF: i32 = 1
+val SCALAR_LINE_ERROR: i32 = 2
+val SCALAR_LINE_TOO_LONG: i32 = 3
+val _SYNC_HTTP_SIMD_MIN_BYTES: i64 = 1024
+
+@unsafe(reason: "strict UTF-8 byte array decode; nil on malformed UTF-8", capabilities: [ffi])
+extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+@unsafe(reason: "raw SIMD text search ABI; negative result is not found", capabilities: [ffi])
+extern fn rt_simd_str_search(haystack: text, needle: text) -> i64
+
+class HttpScalarReadAheadV1:
+    chunk: [u8]
+    cursor: i64
+    chunk_text: text
+    chunk_text_ok: bool
+
+class HttpScalarLineOwnedV1:
+    ahead: HttpScalarReadAheadV1
+    # Raw line including its "\n" (absent only for a final unterminated line).
+    line: text
+    status: i32
+    error: text
+
+fn _scalar_line(ahead: HttpScalarReadAheadV1, line: text, status: i32, error: text) -> HttpScalarLineOwnedV1:
+    HttpScalarLineOwnedV1(ahead: ahead, line: line, status: status, error: error)
+
+fn _scalar_decode_line(ahead: HttpScalarReadAheadV1, bytes: [u8]) -> HttpScalarLineOwnedV1:
+    match io_legacy_utf8(bytes):
+        Ok(value): _scalar_line(ahead, value, SCALAR_LINE_OK, "")
+        Err(message): _scalar_line(ahead, "", SCALAR_LINE_ERROR, message)
+
+# Reads one line (newline included). A line whose length exceeds max_bytes
+# without a newline stops early with SCALAR_LINE_TOO_LONG and its length so
+# far, so an unterminated flood is never buffered without bound.
+fn _scalar_read_line(stream: TcpStream, ahead: HttpScalarReadAheadV1, max_bytes: i64) -> HttpScalarLineOwnedV1:
+    var out = ahead
+    var bytes: [u8] = []
+    loop:
+        if out.cursor >= out.chunk.len():
+            match stream.read(SCALAR_READ_CHUNK):
+                Err(e):
+                    return _scalar_line(out, "", SCALAR_LINE_ERROR, "{e}")
+                Ok(chunk):
+                    if chunk.len() == 0:
+                        if bytes.len() == 0:
+                            return _scalar_line(out, "", SCALAR_LINE_EOF, "end of stream")
+                        return _scalar_decode_line(out, bytes)
+                    out.chunk = chunk
+                    out.cursor = 0
+                    if chunk.len() >= _SYNC_HTTP_SIMD_MIN_BYTES:
+                        if val decoded = rt_bytes_to_text(chunk):
+                            out.chunk_text = decoded
+                            out.chunk_text_ok = true
+                        else:
+                            out.chunk_text = ""
+                            out.chunk_text_ok = false
+                    else:
+                        out.chunk_text = ""
+                        out.chunk_text_ok = false
+        if bytes.len() == 0 and out.chunk_text_ok and (out.chunk.len() - out.cursor >= _SYNC_HTTP_SIMD_MIN_BYTES or out.cursor > 0):
+            val nl_pos = if out.cursor == 0:
+                rt_simd_str_search(out.chunk_text, "\n")
+            else:
+                out.chunk_text.index_of("\n", out.cursor)
+            if nl_pos >= 0:
+                val line_len = (nl_pos - out.cursor) + 1
+                if line_len > max_bytes:
+                    out.cursor = out.cursor + max_bytes + 1
+                    return _scalar_line(out, "", SCALAR_LINE_TOO_LONG, "{max_bytes + 1}")
+                val line_text = out.chunk_text.slice(out.cursor, nl_pos + 1)
+                out.cursor = nl_pos + 1
+                return _scalar_line(out, line_text, SCALAR_LINE_OK, "")
+            val rem = out.chunk.len() - out.cursor
+            if rem > max_bytes:
+                out.cursor = out.cursor + max_bytes + 1
+                return _scalar_line(out, "", SCALAR_LINE_TOO_LONG, "{max_bytes + 1}")
+            var ci = out.cursor
+            while ci < out.chunk.len():
+                bytes.push(out.chunk[ci as i32])
+                ci = ci + 1
+            out.cursor = out.chunk.len()
+            continue
+        val b = out.chunk[out.cursor as i32]
+        out.cursor = out.cursor + 1
+        bytes.push(b)
+        if b == 10u8:
+            return _scalar_decode_line(out, bytes)
+        if bytes.len() > max_bytes:
+            return _scalar_line(out, "", SCALAR_LINE_TOO_LONG, "{bytes.len()}")
+
+# Exactly `count` body bytes: buffered read-ahead first, then the socket.
+fn _scalar_read_body(stream: TcpStream, ahead: HttpScalarReadAheadV1, count: i64) -> Result<[u8], text>:
+    var body: [u8] = []
+    var i = ahead.cursor
+    while i < ahead.chunk.len() and body.len() < count:
+        body.push(ahead.chunk[i as i32])
+        i = i + 1
+    if body.len() < count:
+        match stream.read_exact(count - body.len()):
+            Ok(rest):
+                # Nothing buffered ahead: keep the read as is (no per-byte copy).
+                if body.len() == 0:
+                    return Ok(rest)
+                for b in rest:
+                    body.push(b)
+            Err(_):
+                return Err("400 Failed to read request body")
+    Ok(body)
+
+# Text-ish media types: their bodies are meant to be read as text. A missing
+# Content-Type counts as text-ish.
+fn request_body_is_textual(content_type: text) -> bool:
+    var media = content_type.trim().to_lower()
+    val semi = media.index_of(";")
+    if semi >= 0:
+        media = media.slice(0, semi).trim()
+    media == "" or media.starts_with("text/") or media == "application/json" or media.ends_with("+json") or media == "application/xml" or media.ends_with("+xml") or media == "application/x-www-form-urlencoded" or media == "application/javascript" or media == "application/x-ndjson"
+
+# Any non-text media type may carry raw octets (uploads, media, archives).
+fn request_body_binary_allowed(content_type: text) -> bool:
+    not request_body_is_textual(content_type)
+
+# First Content-Type header wins, in both the scalar and the vector parser.
+fn request_content_type(headers: [(text, text)]) -> text:
+    for header in headers:
+        if header.0.to_lower() == "content-type":
+            return header.1
+    ""
+
+# UTF-8 view of a request body. A non-UTF-8 body of a non-text type has text
+# view "" (handlers read HttpRequest.body_bytes). For a text-ish type it is a
+# 400, or, with lossy_text, the lossy decode the vector parser always gave.
+fn request_body_decode(bytes: [u8], content_type: text, lossy_text: bool) -> Result<text, text>:
+    match io_legacy_utf8(bytes):
+        Ok(value): Ok(value)
+        Err(_):
+            if request_body_binary_allowed(content_type):
+                Ok("")
+            elif lossy_text:
+                Ok(bytes_to_text(bytes))
+            else:
+                Err("400 Failed to read request body")
+
+# Drains any already-queued/oversized bytes on `stream` with a short read
+# timeout before returning a 431/408 error so closing the socket afterwards
+# sends a clean FIN rather than a TCP RST while unread request bytes sit in
+# the kernel receive buffer (which on Windows causes client `read_text()` to
+# fail with connection reset / status -1 before reading the 431 response).
+val OVERSIZED_DRAIN_CAP: i64 = 262144
+
+fn _drain_oversized_input(stream: TcpStream):
+    val _t = stream.set_read_timeout(Some(10))
+    var drained: i64 = 0
+    while drained < OVERSIZED_DRAIN_CAP:
+        match stream.read(SCALAR_READ_CHUNK):
+            Err(_):
+                break
+            Ok(chunk):
+                if chunk.len() == 0:
+                    break
+                drained = drained + chunk.len()
+    val _r = stream.set_read_timeout(nil)
+
+# =============================================================================
+# Public API
+# =============================================================================
+
+fn parse_request(stream: TcpStream) -> Result<HttpRequest, text>:
+    return parse_request_with_policy_limits(stream, MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE, MAX_HEADER_COUNT + 1)
+
+# parse_request_with_limits parses an HTTP/1.x request from `stream` enforcing
+# caller-supplied limits.  Returns Err with a descriptive message on any
+# violation so the caller can send a 400/413/431 response.
+#
+# max_read_iters caps the number of header read_line calls so that a slow
+# client cannot hold the handler thread indefinitely (AC-4).
+fn parse_request_with_limits(stream: TcpStream, max_request_line: i32, max_header_count: i32, max_header_line: i32, max_body: i32) -> Result<HttpRequest, text>:
+    return parse_request_with_policy_limits(stream, max_request_line, max_header_count, max_header_line, max_body, max_header_count + 1)
+
+fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, max_header_count: i32, max_header_line: i32, max_body: i32, max_read_iters: i32) -> Result<HttpRequest, text>:
+    var ahead = HttpScalarReadAheadV1(chunk: [], cursor: 0, chunk_text: "", chunk_text_ok: false)
+    val first = _scalar_read_line(stream, ahead, (max_request_line as i64) + 2)
+    ahead = first.ahead
+    if first.status == SCALAR_LINE_TOO_LONG:
+        _drain_oversized_input(stream)
+        return Err("431 Request line too long: {first.error} bytes")
+    if first.status != SCALAR_LINE_OK:
+        return Err("Failed to read request line: {first.error}")
+    val request_line = first.line
+    # A newline-less line here means EOF mid-line (see RUNTIME_READ_LINE_CAP).
+    if line_truncated_by_runtime(request_line):
+        _drain_oversized_input(stream)
+        return Err("431 Request line too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline")
+    if not request_line.ends_with("\n"):
+        return Err("400 Incomplete request line")
+    val line = request_line_without_terminator(request_line)
+    if line == "":
+        return Err("Empty request line")
+
+    # Count the request-line payload exactly. Trimming first would let
+    # leading/trailing whitespace evade the configured byte bound.
+    if line.len() > max_request_line:
+        _drain_oversized_input(stream)
+        return Err("431 Request line too long: {line.len()} bytes")
+
+    val parsed = parse_request_line(line)
+    val method_str = parsed.0
+    val raw_path = parsed.1
+    val version = parsed.2
+
+    if method_str == "" or raw_path == "" or not _method_supported(method_str):
+        return Err("Malformed request line: {line}")
+    if version != "HTTP/1.1" and version != "HTTP/1.0":
+        return Err("Unsupported HTTP version: {version}")
+
+    val method = http_method_from_text(method_str)
+
+    var path = raw_path
+    var query = ""
+    val qmark = raw_path.index_of("?")
+    if qmark >= 0:
+        path = raw_path.slice(0, qmark)
+        query = raw_path.slice(qmark + 1, raw_path.byte_len())
+
+    var headers: [(text, text)] = []
+    var header_count: i32 = 0
+    var read_iters: i32 = 0
+    loop:
+        read_iters = read_iters + 1
+        if read_iters > max_read_iters:
+            _drain_oversized_input(stream)
+            return Err("408 Request header read iteration limit exceeded")
+        val next = _scalar_read_line(stream, ahead, (max_header_line as i64) + 2)
+        ahead = next.ahead
+        if next.status == SCALAR_LINE_TOO_LONG:
+            _drain_oversized_input(stream)
+            return Err("431 Header line too long: {next.error} bytes")
+        if next.status != SCALAR_LINE_OK:
+            # EOF before the empty header terminator is incomplete
+            # framing, not an implicit end-of-headers marker.
+            return Err("400 Incomplete request headers")
+        val header_line = next.line
+        # A newline-less line here means EOF mid-line (see RUNTIME_READ_LINE_CAP).
+        if line_truncated_by_runtime(header_line):
+            _drain_oversized_input(stream)
+            return Err("431 Header line too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline")
+        if not header_line.ends_with("\n"):
+            return Err("400 Incomplete request headers")
+        val header_payload = request_line_without_terminator(header_line)
+        if header_payload.len() > max_header_line:
+            _drain_oversized_input(stream)
+            return Err("431 Header line too long: {header_payload.len()} bytes")
+        if header_payload == "":
+            break
+        if header_payload.starts_with(" ") or header_payload.starts_with("\t"):
+            return Err("400 Obsolete folded header is not supported")
+        val hl = header_payload.trim()
+        if hl == "":
+            return Err("400 Malformed whitespace-only header line")
+        # AC-1 / finding 2: header count limit
+        header_count = header_count + 1
+        if header_count > max_header_count:
+            _drain_oversized_input(stream)
+            return Err("431 Too many headers: {header_count}")
+        val colon = hl.index_of(":")
+        if colon <= 0:
+            return Err("400 Malformed header line")
+        val name = hl.slice(0, colon).trim()
+        val value = hl.slice(colon + 1, hl.byte_len()).trim()
+        if name == "" or name.contains(" ") or name.contains("\t"):
+            return Err("400 Invalid header name")
+        headers.push((name, value))
+
+    val decision = headers_decision(headers, max_body)
+    if decision.0 != "":
+        return Err(decision.0)
+    val host_error = request_host_error(headers, version)
+    if host_error != "":
+        return Err(host_error)
+    val content_length = decision.1
+
+    var body = ""
+    var body_bytes: [u8] = []
+    if content_length > 0:
+        match _scalar_read_body(stream, ahead, content_length as i64):
+            Ok(data):
+                body_bytes = data
+                match request_body_decode(data, request_content_type(headers), false):
+                    Ok(decoded): body = decoded
+                    Err(error): return Err(error)
+            Err(error): return Err(error)
+
+    return Ok(HttpRequest(
+        method: method,
+        path: path,
+        query: query,
+        version: version,
+        headers: headers,
+        body: body,
+        remote_addr: "",
+        body_bytes: body_bytes
+    ))
+
+# headers_decision inspects parsed headers and decides how the body must be
+# handled. Returns (err, content_length): err is "" when the request is
+# acceptable, otherwise a status-prefixed message (400/413/501).
+# Delegates to the shared http_core body_decision with chunked disallowed —
+# the sync server does not decode any transfer coding, so every non-empty
+# Transfer-Encoding field fails closed before the shared decision.  The
+# shared core's `allow_chunked=false` rejects chunked specifically but leaves
+# other codings to transports that implement them; this synchronous transport
+# implements none.
+fn headers_decision(headers: [(text, text)], max_body: i32) -> (text, i32):
+    for header in headers:
+        if header.0.to_lower() == "transfer-encoding":
+            return ("501 Transfer-Encoding is not supported", 0)
+    val d = body_decision(headers, max_body, false)
+    (d.0, d.1)
+
+# HTTP/1.1 requires exactly one non-empty Host field (RFC 9112 §3.2).  Treat
+# duplicates as invalid even when their values agree: accepting them leaves
+# authority selection dependent on which copy a downstream component uses.
+# HTTP/1.0 keeps its historical optional-Host behavior.
+fn request_host_error(headers: [(text, text)], version: text) -> text:
+    if version != "HTTP/1.1":
+        return ""
+    var host_count: i32 = 0
+    var host_value = ""
+    for header in headers:
+        if header.0.to_lower() == "host":
+            host_count = host_count + 1
+            host_value = header.1.trim()
+    if host_count == 0:
+        return "400 Missing Host header"
+    if host_count > 1:
+        return "400 Multiple Host headers"
+    if host_value == "":
+        return "400 Empty Host header"
+    return ""
+
+fn parse_request_line(line: text) -> (text, text, text):
+    # HTTP/1 request-line is exactly method SP request-target SP version.
+    # Empty components, tabs, leading/trailing SP, and extra tokens reject.
+    if line.contains("\t") or line.starts_with(" ") or line.ends_with(" "):
+        return ("", "", "")
+    val parts = line.split(" ")
+    if parts.len() != 3 or parts[0] == "" or parts[1] == "" or parts[2] == "":
+        return ("", "", "")
+    (parts[0], parts[1], parts[2])
+
+fn request_line_without_terminator(raw: text) -> text:
+    if raw == "":
+        return ""
+    var end = raw.byte_len() - 1
+    if end > 0 and raw.char_at(end - 1) == "\r":
+        end = end - 1
+    raw.slice(0, end)
+
+fn _method_supported(method: text) -> bool:
+    (method == "GET" or method == "POST" or method == "PUT" or
+        method == "DELETE" or method == "PATCH" or method == "HEAD" or
+        method == "OPTIONS")
+
+# content_length_from_text is re-exported from the shared http_core.
+
+# to_i32_safe is kept for backward compatibility.  New callers should prefer
+# content_length_from_text which returns -1 on error instead of 0.
+fn to_i32_safe(s: text) -> i32:
+    val v = content_length_from_text(s)
+    if v < 0:
+        return 0
+    return v
+
+export parse_request, parse_request_with_limits, parse_request_with_policy_limits, parse_request_line
+export request_line_without_terminator
+export to_i32_safe, headers_decision
+export request_host_error, request_body_decode, request_body_binary_allowed, request_body_is_textual, request_content_type
+export RUNTIME_READ_LINE_CAP

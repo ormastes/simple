@@ -1,0 +1,72 @@
+#!/bin/sh
+# Check the wrapper with isolated renderer output and synthetic metrics.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+guard=scripts/check/check-famous-site-corpus-div-geometry-chunks.shs
+mkdir -p "$tmp/scripts/check" "$tmp/bin"
+cp "$guard" "$tmp/$guard"
+cd "$tmp"
+export REAL_FIND=$(command -v find)
+cat >bin/find <<'SH'
+#!/bin/sh
+echo "$1/site_0_demo/chrome_metrics.json"
+exit 9
+SH
+cat >simple <<'SH'
+#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo 'fixture renderer'; exit 0; fi
+echo "$3 $4" >>runs
+echo status=pass
+[ "$FAULT" != stale ] || exit 0
+i=$3
+{
+    echo '(famous_site_corpus_div_geometry_summary'
+    while [ "$i" -lt "$(($3 + $4))" ]; do
+        sample=$i
+        if [ "$FAULT" = duplicate ]; then sample=0; fi
+        echo "  (sample id: \"site_${sample}_demo\" status: \"layout_match\")"
+        i=$((i + 1))
+    done
+    selected=$4
+    if [ "$FAULT" = short ]; then selected=0; fi
+    echo "  summary: (offset: $3 selected: $selected matched: $4 mismatched: 0 missing_metrics: 0 viewport_width: $5 viewport_height: $6)"
+    echo ')'
+} >"$7"
+[ "$FAULT" != failed ]
+SH
+chmod +x bin/find simple
+export SIMPLE_BIN="$tmp/simple" BUILD_DIR="$tmp/build" REPORT_PATH="$tmp/report.md"
+export FAMOUS_SITE_CORPUS_DIV_GEOMETRY_CHUNK_SIZE=2
+export FAMOUS_SITE_CORPUS_DIV_GEOMETRY_WIDTH=160 FAMOUS_SITE_CORPUS_DIV_GEOMETRY_HEIGHT=120
+cases=0
+check() {
+    rc=0
+    FAULT=$1 sh "$guard" >log 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! tail -1 log | grep -F "$3" >/dev/null; then
+        cat log >&2
+        echo "FAIL $1 expected $2 got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+dir=test/09_baselines/famous_site_corpus
+mkdir -p "$dir"
+check empty 2 'nothing was checked'
+for i in 0 1 2; do
+    mkdir "$dir/site_${i}_demo"
+    echo '{}' >"$dir/site_${i}_demo/chrome_metrics.json"
+done
+PATH="$tmp/bin:$PATH" check partial 2 'corpus-enumeration-failed'
+FAMOUS_SITE_CORPUS_DIV_GEOMETRY_CHUNK_SIZE=bad check invalid 2 'invalid-chunk-size'
+[ ! -e runs ]
+check clean 0 'PASS — 3 geometry samples checked in 2 chunks'
+printf '0 2\n2 1\n' >expected
+cmp expected runs
+for fault in stale short duplicate failed; do
+    check "$fault" 1 'FAIL'
+    grep -qx status=fail build/summary.env
+done
+echo "PASS — $cases geometry scan controls checked"

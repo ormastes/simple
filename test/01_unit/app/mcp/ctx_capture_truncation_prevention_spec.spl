@@ -1,0 +1,61 @@
+"""
+# MCP Context Tools — Windows over-cap prevention accounting
+
+**Requirements:** N/A
+
+## Overview
+
+Prevention counterpart to `ctx_capture_truncation_spec.spl` verifying that
+over-cap stdout and stderr captures via `ctx_run_bounded` complete within
+`CtxWallBudget.WithinBudget` with `exit_code.code == 0`, non-empty retained
+output, and accurate `CtxCaptureCut.Capped` / `[truncated]` receipts rather
+than regressing to `CtxWallBudget.TimedOut` with 0 bytes on Windows.
+"""
+
+# @feature mcp_ctx_tools
+# tag: unit
+
+use std.spec
+use std.io_runtime.{env_set, env_get, dir_create, dir_remove_all, time_now_unix_micros}
+use app.mcp.main_lazy_ctx_tools.{ctx_stats_text, ctx_run_bounded}
+use app.mcp.main_lazy_ctx_tools.{CtxTimeoutMs, CtxCaptureCut, CtxWallBudget}
+use app.mcp.ctx_retention.{CtxByteCount}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
+fn _fresh_prevention_store() -> text:
+    var base = env_get("SIMPLE_TEST_TMP") ?? ""
+    if base == "":
+        base = "build/tmp"
+    val dir = base + "/simple_ctx_trunc_prev_spec_" + str(time_now_unix_micros())
+    dir_remove_all(dir)
+    dir_create(dir, true)
+    env_set("SIMPLE_CTX_DIR", dir)
+    env_set("SIMPLE_CTX_CAPTURE_MAX_BYTES", "")
+    dir
+
+fn _prevention_truncations() -> i64:
+    for line in ctx_stats_text().split("\n"):
+        if line.starts_with("capture_truncations: "):
+            return line.substring(21).to_int() ?? -1
+    -1
+
+describe "capture cap prevention":
+    it "retains capped stdout without timing out":
+        _fresh_prevention_store()
+        val (sh_path, sh_args) = resolve_shell_argv("head -c 16384 /dev/zero | tr -c a a")
+        val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 15000), CtxByteCount(bytes: 512))
+        assert_true(res.timed_out == CtxWallBudget.WithinBudget)
+        assert_equal(res.exit_code.code, 0)
+        assert_true(res.truncated == CtxCaptureCut.Capped)
+        assert_true(res.raw_bytes.bytes >= 512)
+        assert_equal(_prevention_truncations(), 1)
+
+    it "summarizes over-cap stderr truncation without timing out":
+        _fresh_prevention_store()
+        val (sh_path, sh_args) = resolve_shell_argv("head -c 16384 /dev/zero | tr -c b b >&2")
+        val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 15000), CtxByteCount(bytes: 512))
+        assert_true(res.timed_out == CtxWallBudget.WithinBudget)
+        assert_equal(res.exit_code.code, 0)
+        assert_true(res.truncated == CtxCaptureCut.Whole)
+        assert_contains(res.stderr_summary, "[truncated]")
+        assert_equal(_prevention_truncations(), 0)

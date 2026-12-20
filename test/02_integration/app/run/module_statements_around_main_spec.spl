@@ -1,0 +1,60 @@
+"""
+## Purpose and audience
+Regression guard for `simple run` on a file that defines `fn main` AND has
+module-level statements before/after a top-level `main()` call. The JIT entry
+path used to call `main` only and silently drop those statements; the
+interpreter runs them in source order. Both requests must print the same lines.
+The JIT request can fall back to the interpreter when the entry would
+skip module statements. This checks CLI behavior, not backend parity.
+Bug: doc/08_tracking/bug/seed_interp_module_var_mut_array_param_write_back_lost_2026-11-04.md
+## Operator workflow
+`bin/simple test test/02_integration/app/run/module_statements_around_main_spec.spl`
+(set `SIMPLE_BINARY` to pick the binary under test). Each example spawns
+`<binary> run --mode=<engine> <fixture>`.
+"""
+# @manual: primary
+# @timeout_secs 300
+
+use std.spec.{step, expect}
+use std.io.{dir_create_all, file_exists}
+use std.io.{env_get}
+use std.io_runtime.{getpid, time_now_unix_micros}
+use std.io_runtime.{write_file}
+use app.io.process_ops.{process_run_bounded}
+
+val FIXTURE: text = "print \"MARK-before\"\nfn main():\n    print \"MARK-in-main\"\nmain()\nprint \"MARK-after\"\n"
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    "bin/simple"
+
+fn fixture_path() -> text:
+    val d = "build/test_fixtures/module_stmts_main_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(d)
+    val p = d + "/around_main.spl"
+    p
+
+fn run_in_mode(mode: text) -> text:
+    val path = fixture_path()
+    expect(write_file(path, FIXTURE)).to_equal(true)
+    val (out, err, code) = process_run_bounded(simple_binary(), ["run", "--mode=" + mode, path], 240000, 1000000)
+    expect(code).to_equal(0)
+    out.replace("\r\n", "\n")
+
+describe "simple run: module statements around main()":
+    it "jit mode runs statements before and after the main() call":
+        step("Run the fixture with --mode=jit")
+        val out = run_in_mode("jit")
+        step("Verify all three markers print, main exactly once")
+        expect(out).to_contain("MARK-before\nMARK-in-main\nMARK-after")
+        expect(out.split("MARK-in-main").len()).to_equal(2)
+
+    it "interpret mode prints the same lines as jit":
+        step("Run the fixture with both mode arguments")
+        val jit_out = run_in_mode("jit")
+        val interp_out = run_in_mode("interpreter")
+        step("Verify identical marker sequence")
+        expect(interp_out).to_contain("MARK-before\nMARK-in-main\nMARK-after")
+        expect(jit_out).to_contain("MARK-before\nMARK-in-main\nMARK-after")

@@ -1,0 +1,292 @@
+"""Bounded fail-closed SDN codec for IncidentRecordV1 (plan §9).
+
+Enforces strict per-field byte caps, list item caps, and total record byte caps.
+Malformed, truncated, unknown-enum, or oversized records always fail closed
+with `Err(...)`. Pure: zero host I/O or FFI.
+"""
+
+use std.common.incident.model_v1.{
+    INCIDENT_SCHEMA_VERSION_V1,
+    IncidentCategory, IncidentSeverity, IncidentEvidenceQuality, IncidentStatus,
+    IncidentIdV1, OccurrenceIdV1, FingerprintV1, IncidentComponentV1, IncidentRuleV1,
+    IncidentMicrosV1, IncidentSchemaVersionV1, IncidentRecordV1,
+    incident_category_to_text, incident_category_parse,
+    incident_severity_to_text, incident_severity_parse,
+    incident_evidence_quality_to_text, incident_evidence_quality_parse,
+    incident_status_to_text, incident_status_parse
+}
+
+pub val INCIDENT_MAX_RECORD_BYTES_V1: i64 = 16384
+pub val INCIDENT_MAX_TEXT_FIELD_BYTES_V1: i64 = 1024
+pub val INCIDENT_MAX_LIST_ITEMS_V1: i64 = 32
+pub val INCIDENT_MAX_LIST_ITEM_BYTES_V1: i64 = 512
+
+const _HEADER_MAIN: text = "incident_v1 |schema_version, incident_id, occurrence_id, fingerprint, fingerprint_version, build_id, source_revision, target_triple, runtime_family, requested_engine, actual_engine, provider, component, rule, category, severity, status, evidence_quality, observed_at, monotonic_elapsed_us, exit_reason, last_stage, summary, bug_id|"
+const _HEADER_FRAMES: text = "incident_frames_v1 |idx, frame|"
+const _HEADER_EVENTS: text = "incident_events_v1 |idx, event|"
+
+fn _sdn_quote(value: text) -> text:
+    val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"" + escaped + "\""
+
+fn _sdn_split_row(line: text) -> Result<[text], text>:
+    var fields: [text] = []
+    var current = ""
+    var quoted = false
+    var escaped = false
+    var closed = false
+    var started = false
+    for ch in line.chars():
+        if escaped:
+            match ch:
+                case "n": current = current + "\n"
+                case "r": current = current + "\r"
+                case "t": current = current + "\t"
+                case "\\": current = current + "\\"
+                case "\"": current = current + "\""
+                case _: return Err("invalid escape sequence in incident SDN row")
+            escaped = false
+        elif quoted:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                quoted = false
+                closed = true
+            else:
+                current = current + ch
+        elif ch == ",":
+            fields.push(if closed: current else: current.trim())
+            current = ""
+            started = false
+            closed = false
+        elif ch == "\"":
+            if started or closed:
+                return Err("unexpected quote in incident SDN row")
+            current = ""
+            started = true
+            quoted = true
+        elif closed:
+            if ch != " " and ch != "\t":
+                return Err("trailing characters after closing quote in incident SDN row")
+        else:
+            current = current + ch
+            if ch != " " and ch != "\t":
+                started = true
+    if quoted or escaped:
+        return Err("unterminated string literal in incident SDN row")
+    fields.push(if closed: current else: current.trim())
+    Ok(fields)
+
+fn _validate_text_field(name: text, value: text, required: bool, max_bytes: i64) -> Result<(), text>:
+    if required and value.trim() == "":
+        return Err("incident missing required field '{name}'")
+    if value.byte_len() > max_bytes:
+        return Err("incident field '{name}' exceeds {max_bytes} bytes")
+    if value.contains("\0"):
+        return Err("incident field '{name}' contains NUL byte")
+    Ok(())
+
+fn _validate_list(name: text, items: [text]) -> Result<(), text>:
+    if items.len() > INCIDENT_MAX_LIST_ITEMS_V1:
+        return Err("incident list '{name}' exceeds {INCIDENT_MAX_LIST_ITEMS_V1} items")
+    for item in items:
+        if item.byte_len() > INCIDENT_MAX_LIST_ITEM_BYTES_V1:
+            return Err("incident list '{name}' item exceeds {INCIDENT_MAX_LIST_ITEM_BYTES_V1} bytes")
+        if item.contains("\0"):
+            return Err("incident list '{name}' item contains NUL byte")
+    Ok(())
+
+fn _validate_record(record: IncidentRecordV1) -> Result<(), text>:
+    if record.schema_version.value != INCIDENT_SCHEMA_VERSION_V1.value:
+        return Err("unsupported incident schema_version {record.schema_version.value}")
+    _validate_text_field("incident_id", record.incident_id.value, true, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("occurrence_id", record.occurrence_id.value, true, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("fingerprint", record.fingerprint.value, true, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("fingerprint_version", record.fingerprint_version, true, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("build_id", record.build_id, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("source_revision", record.source_revision, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("target_triple", record.target_triple, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("runtime_family", record.runtime_family, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("requested_engine", record.requested_engine, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("actual_engine", record.actual_engine, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("provider", record.provider, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("component", record.component.value, true, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("rule", record.rule.value, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("observed_at", record.observed_at, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("exit_reason", record.exit_reason, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("last_stage", record.last_stage, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("summary", record.summary, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    _validate_text_field("bug_id", record.bug_id, false, INCIDENT_MAX_TEXT_FIELD_BYTES_V1)?
+    if record.monotonic_elapsed_us.value < 0:
+        return Err("incident monotonic_elapsed_us must be non-negative")
+    _validate_list("normalized_frames", record.normalized_frames)?
+    _validate_list("event_tail", record.event_tail)?
+    Ok(())
+
+pub fn incident_encode_sdn_v1(record: IncidentRecordV1) -> Result<text, text>:
+    """Encode an IncidentRecordV1 into bounded canonical SDN text."""
+    _validate_record(record)?
+    val row_cells: [text] = [
+        record.schema_version.value.to_text(),
+        _sdn_quote(record.incident_id.value),
+        _sdn_quote(record.occurrence_id.value),
+        _sdn_quote(record.fingerprint.value),
+        _sdn_quote(record.fingerprint_version),
+        _sdn_quote(record.build_id),
+        _sdn_quote(record.source_revision),
+        _sdn_quote(record.target_triple),
+        _sdn_quote(record.runtime_family),
+        _sdn_quote(record.requested_engine),
+        _sdn_quote(record.actual_engine),
+        _sdn_quote(record.provider),
+        _sdn_quote(record.component.value),
+        _sdn_quote(record.rule.value),
+        _sdn_quote(incident_category_to_text(record.category)),
+        _sdn_quote(incident_severity_to_text(record.severity)),
+        _sdn_quote(incident_status_to_text(record.status)),
+        _sdn_quote(incident_evidence_quality_to_text(record.evidence_quality)),
+        _sdn_quote(record.observed_at),
+        record.monotonic_elapsed_us.value.to_text(),
+        _sdn_quote(record.exit_reason),
+        _sdn_quote(record.last_stage),
+        _sdn_quote(record.summary),
+        _sdn_quote(record.bug_id)
+    ]
+    var lines: [text] = [_HEADER_MAIN, "    " + row_cells.join(", "), "", _HEADER_FRAMES]
+    var idx = 0
+    while idx < record.normalized_frames.len():
+        lines.push("    {idx}, " + _sdn_quote(record.normalized_frames[idx]))
+        idx = idx + 1
+    lines.push("")
+    lines.push(_HEADER_EVENTS)
+    idx = 0
+    while idx < record.event_tail.len():
+        lines.push("    {idx}, " + _sdn_quote(record.event_tail[idx]))
+        idx = idx + 1
+    lines.push("")
+    val encoded = lines.join("\n")
+    if encoded.byte_len() > INCIDENT_MAX_RECORD_BYTES_V1:
+        return Err("encoded incident record exceeds {INCIDENT_MAX_RECORD_BYTES_V1} bytes")
+    Ok(encoded)
+
+fn _parse_nonneg_i64(raw: text, field: text) -> Result<i64, text>:
+    val t = raw.trim()
+    if t == "" or t.byte_len() > 20:
+        return Err("invalid integer for '{field}'")
+    for ch in t.chars():
+        if not "0123456789".contains(ch):
+            return Err("invalid integer for '{field}': '{t}'")
+    match t.parse_i64():
+        case Some(v):
+            if v < 0:
+                return Err("negative integer for '{field}'")
+            Ok(v)
+        case None:
+            Err("unparseable integer for '{field}'")
+
+pub fn incident_decode_sdn_v1(raw: text) -> Result<IncidentRecordV1, text>:
+    """Decode an IncidentRecordV1 from bounded SDN text; fails closed on any defect."""
+    if raw.byte_len() == 0:
+        return Err("empty incident record")
+    if raw.byte_len() > INCIDENT_MAX_RECORD_BYTES_V1:
+        return Err("incident record exceeds {INCIDENT_MAX_RECORD_BYTES_V1} bytes")
+    val lines = raw.replace("\r\n", "\n").split("\n")
+    var section = ""
+    var saw_main_header = false
+    var saw_main_row = false
+    var main_fields: [text] = []
+    var frames: [text] = []
+    var events: [text] = []
+    for raw_line in lines:
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed == _HEADER_MAIN:
+            if saw_main_header:
+                return Err("duplicate incident_v1 header")
+            saw_main_header = true
+            section = "main"
+            continue
+        if trimmed == _HEADER_FRAMES:
+            section = "frames"
+            continue
+        if trimmed == _HEADER_EVENTS:
+            section = "events"
+            continue
+        if trimmed.contains("|"):
+            return Err("unexpected incident SDN table header: {trimmed}")
+        if section == "main":
+            if saw_main_row:
+                return Err("multiple rows in incident_v1 table")
+            main_fields = _sdn_split_row(trimmed)?
+            if main_fields.len() != 24:
+                return Err("incident_v1 row expected 24 columns, got {main_fields.len()}")
+            saw_main_row = true
+        elif section == "frames":
+            if frames.len() >= INCIDENT_MAX_LIST_ITEMS_V1:
+                return Err("incident_frames_v1 exceeds {INCIDENT_MAX_LIST_ITEMS_V1} items")
+            val row = _sdn_split_row(trimmed)?
+            if row.len() != 2:
+                return Err("incident_frames_v1 row expected 2 columns")
+            val _idx = _parse_nonneg_i64(row[0], "frames.idx")?
+            frames.push(row[1])
+        elif section == "events":
+            if events.len() >= INCIDENT_MAX_LIST_ITEMS_V1:
+                return Err("incident_events_v1 exceeds {INCIDENT_MAX_LIST_ITEMS_V1} items")
+            val row = _sdn_split_row(trimmed)?
+            if row.len() != 2:
+                return Err("incident_events_v1 row expected 2 columns")
+            val _idx = _parse_nonneg_i64(row[0], "events.idx")?
+            events.push(row[1])
+        else:
+            return Err("unexpected content before incident_v1 header")
+    if not saw_main_header or not saw_main_row:
+        return Err("missing incident_v1 header or data row")
+    val schema = _parse_nonneg_i64(main_fields[0], "schema_version")?
+    val elapsed = _parse_nonneg_i64(main_fields[19], "monotonic_elapsed_us")?
+    val cat = match incident_category_parse(main_fields[14]):
+        case Some(v): v
+        case None: return Err("unknown incident category '{main_fields[14]}'")
+    val sev = match incident_severity_parse(main_fields[15]):
+        case Some(v): v
+        case None: return Err("unknown incident severity '{main_fields[15]}'")
+    val st = match incident_status_parse(main_fields[16]):
+        case Some(v): v
+        case None: return Err("unknown incident status '{main_fields[16]}'")
+    val qual = match incident_evidence_quality_parse(main_fields[17]):
+        case Some(v): v
+        case None: return Err("unknown incident evidence_quality '{main_fields[17]}'")
+    val record = IncidentRecordV1(
+        schema_version: IncidentSchemaVersionV1(value: schema),
+        incident_id: IncidentIdV1(value: main_fields[1]),
+        occurrence_id: OccurrenceIdV1(value: main_fields[2]),
+        fingerprint: FingerprintV1(value: main_fields[3]),
+        fingerprint_version: main_fields[4],
+        build_id: main_fields[5],
+        source_revision: main_fields[6],
+        target_triple: main_fields[7],
+        runtime_family: main_fields[8],
+        requested_engine: main_fields[9],
+        actual_engine: main_fields[10],
+        provider: main_fields[11],
+        component: IncidentComponentV1(value: main_fields[12]),
+        rule: IncidentRuleV1(value: main_fields[13]),
+        category: cat,
+        severity: sev,
+        status: st,
+        evidence_quality: qual,
+        observed_at: main_fields[18],
+        monotonic_elapsed_us: IncidentMicrosV1(value: elapsed),
+        exit_reason: main_fields[20],
+        last_stage: main_fields[21],
+        summary: main_fields[22],
+        normalized_frames: frames,
+        event_tail: events,
+        bug_id: main_fields[23]
+    )
+    _validate_record(record)?
+    Ok(record)
+
+export INCIDENT_MAX_RECORD_BYTES_V1, INCIDENT_MAX_TEXT_FIELD_BYTES_V1
+export INCIDENT_MAX_LIST_ITEMS_V1, INCIDENT_MAX_LIST_ITEM_BYTES_V1
+export incident_encode_sdn_v1, incident_decode_sdn_v1

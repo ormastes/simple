@@ -1,0 +1,457 @@
+# Platform Detection and System Information
+#
+# Functions for detecting OS, architecture, and retrieving system information.
+
+use std.env.types.{rt_env_home, rt_hostname, rt_env_cwd, rt_process_run}
+use std.env.variables.{env_get}
+use std.path.{join2}
+use std.cache_path_policy_v1.{user_local_location_v1, cache_location_v1}
+
+# No-shell existence probe, same as the established `is_char_device`
+# precedent (io_runtime.spl) — used below to skip the `uname -s` shell-out
+# entirely when `/bin/sh` is not present, instead of trapping on baremetal
+# where `rt_process_run` is a TRAP_STUB. See
+# doc/08_tracking/bug/simpleos_baremetal_backend_resolve_empty_override_rt_process_run_trap_2026-08-11.md
+use std.io_runtime.{file_exists}
+
+# In-process host-OS primitive (allowlisted provider wrapper, no `rt_` token at
+# this call site so it does not move the check-no-direct-rt ratchet).
+use std.sffi.platform.{platform_name_raw}
+use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _platform_process_run_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _platform_process_run_raw(cmd: text, args: [text]) -> (text, text, i64):
+    unsafe(capabilities: [ffi]):
+        rt_process_run(cmd, args)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _platform_home_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _platform_home_raw() -> text?:
+    unsafe(capabilities: [ffi]):
+        rt_env_home()
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _platform_hostname_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _platform_hostname_raw() -> text?:
+    unsafe(capabilities: [ffi]):
+        rt_hostname()
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _platform_cwd_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _platform_cwd_raw() -> text?:
+    unsafe(capabilities: [ffi]):
+        rt_env_cwd()
+
+# ============================================================================
+# Platform Detection
+# ============================================================================
+
+pub fn detect_os() -> text:
+    """Detect operating system.
+
+    Returns: "linux", "macos", "windows", "freebsd", "openbsd", "netbsd", or "unknown"
+
+    Example:
+        detect_os()  # "linux"
+    """
+    # SINGLE CONSUMER of rt_platform_name (with io_runtime.spl host_os()); see
+    # the table documented there. The runtime is authoritative; mutable
+    # OS/OSTYPE values are not host facts. An owner answers "unknown" for
+    # OpenBSD/NetBSD or an unlisted target, so retain the guarded uname fallback.
+    val rt_os = platform_name_raw()
+    if rt_os != nil:
+        if rt_os == "windows":
+            return "windows"
+        if rt_os == "macos":
+            return "macos"
+        if rt_os == "linux":
+            return "linux"
+        if rt_os == "freebsd" or rt_os == "illumos" or rt_os == "solaris":
+            return rt_os
+
+    # BAREMETAL GUARD (2026-08-11): `rt_process_run` is a TRAP_STUB on
+    # baremetal targets (halts the kernel), while `rt_file_exists` is a real
+    # VFS-backed no-shell primitive there. When `/bin/sh` is absent (the
+    # baremetal signature — no process facility at all), skip the shell-out
+    # and fall through to "unknown" instead of trapping. On every hosted
+    # target `/bin/sh` exists, so this is a no-op there.
+    if not file_exists("/bin/sh"):
+        return "unknown"
+
+    val uname = _platform_shell_output_trim("uname -s")
+    if uname == "Linux":
+        return "linux"
+    if uname == "Darwin":
+        return "macos"
+    if uname == "FreeBSD":
+        return "freebsd"
+    if uname == "OpenBSD":
+        return "openbsd"
+    if uname == "NetBSD":
+        return "netbsd"
+
+    "unknown"
+
+fn _platform_shell_output_trim(command: text) -> text:
+    val result = _platform_process_run_raw("/bin/sh", ["-c", command])
+    val stdout = result[0]
+    val code = result[2]
+    if code == 0:
+        stdout.trim()
+    else:
+        ""
+
+fn _normalize_exact_arch(raw: text) -> text:
+    val lowered = raw.trim().lower()
+    if lowered == "x86_64" or lowered == "amd64":
+        return "x86_64"
+    elif lowered == "aarch64" or lowered == "arm64":
+        return "aarch64"
+    elif lowered == "armv7l" or lowered == "armv7" or lowered == "arm":
+        return "arm"
+    elif lowered == "i686" or lowered == "i386":
+        return "i686"
+    elif lowered == "riscv64" or lowered == "riscv":
+        return "riscv64"
+    ""
+
+fn detect_arch() -> text:
+    """Detect CPU architecture.
+
+    Returns: "x86_64", "aarch64", "arm", "i686", "riscv64", or "unknown"
+
+    Example:
+        detect_arch()  # "x86_64"
+    """
+    if val Some(compiled) = compiled_host_arch_v1():
+        return compiled
+
+    val os = detect_os()
+
+    if os == "windows":
+        # Windows: Use PROCESSOR_ARCHITECTURE
+        val arch_env = env_get("PROCESSOR_ARCHITECTURE")
+        if arch_env == "AMD64" or arch_env == "x64":
+            return "x86_64"
+        elif arch_env == "ARM64":
+            return "aarch64"
+        elif arch_env == "x86":
+            return "i686"
+        elif arch_env != "":
+            return arch_env.lower()
+        return "unknown"
+    else:
+        val from_hosttype = _normalize_exact_arch(env_get("HOSTTYPE"))
+        if from_hosttype != "":
+            return from_hosttype
+
+        val machtype = env_get("MACHTYPE").lower()
+        if machtype.contains("x86_64") or machtype.contains("amd64"):
+            return "x86_64"
+        elif machtype.contains("aarch64") or machtype.contains("arm64"):
+            return "aarch64"
+        elif machtype.contains("armv7"):
+            return "arm"
+        elif machtype.contains("i686") or machtype.contains("i386"):
+            return "i686"
+        elif machtype.contains("riscv64"):
+            return "riscv64"
+
+        if not file_exists("/bin/sh"):
+            return "unknown"
+
+        val from_uname = _normalize_exact_arch(_platform_shell_output_trim("uname -m"))
+        if from_uname != "":
+            return from_uname
+
+    "unknown"
+
+fn is_windows() -> bool:
+    """Check if running on Windows.
+
+    Example:
+        is_windows()  # false on Linux
+    """
+    detect_os() == "windows"
+
+fn is_unix() -> bool:
+    """Check if running on Unix-like system.
+
+    Example:
+        is_unix()  # true on Linux/macOS
+    """
+    val os = detect_os()
+    os == "linux" or os == "macos" or os == "freebsd" or os == "openbsd" or os == "netbsd"
+
+fn is_linux() -> bool:
+    """Check if running on Linux.
+
+    Example:
+        is_linux()  # true on Linux
+    """
+    detect_os() == "linux"
+
+fn is_macos() -> bool:
+    """Check if running on macOS.
+
+    Example:
+        is_macos()  # false on Linux
+    """
+    detect_os() == "macos"
+
+fn _platform_env_lower(key: text) -> text:
+    val raw = env_get(key) ?? ""
+    raw.lower()
+
+# OS boolean predicate matching is_macos()
+@allow(primitive_api)
+pub fn is_ios() -> bool:
+    """Check if running on iOS device or iOS Simulator.
+
+    Keeps detect_os() / is_macos() intact while checking explicit iOS runtime
+    identifiers (detect_os == "ios", OSTYPE/SIMPLE_TARGET_OS, or booted
+    iOS Simulator environment markers).
+    """
+    if detect_os() == "ios":
+        return true
+    val ostype = _platform_env_lower("OSTYPE")
+    if ostype.contains("ios") or ostype.contains("iphone"):
+        return true
+    val target_os = _platform_env_lower("SIMPLE_TARGET_OS")
+    if target_os == "ios" or target_os.contains("iphone"):
+        return true
+    val ios_runtime = _platform_env_lower("SIMPLE_IOS_RUNTIME")
+    if ios_runtime == "1" or ios_runtime == "true":
+        return true
+    if _platform_env_lower("SIMULATOR_UDID") != "" or _platform_env_lower("SIMULATOR_DEVICE_NAME") != "":
+        return true
+    false
+
+# OS boolean predicate matching is_macos()
+@allow(primitive_api)
+pub fn is_android() -> bool:
+    """Check if running on Android device or emulator."""
+    if detect_os() == "android":
+        return true
+    val ostype = _platform_env_lower("OSTYPE")
+    if ostype.contains("android"):
+        return true
+    val target_os = _platform_env_lower("SIMPLE_TARGET_OS")
+    if target_os == "android":
+        return true
+    if _platform_env_lower("ANDROID_ROOT") != "" and _platform_env_lower("ANDROID_DATA") != "":
+        return true
+    false
+
+# Apple Metal capability platform predicate (macOS or iOS)
+@allow(primitive_api)
+pub fn is_apple_metal_platform() -> bool:
+    """Check if running on an Apple platform with native Metal availability (macOS or iOS)."""
+    is_macos() or is_ios()
+
+# ============================================================================
+# User Information
+# ============================================================================
+
+fn get_username() -> text:
+    """Get current username.
+
+    Example:
+        get_username()  # "alice"
+    """
+    # Try USER first (Unix)
+    var username = env_get("USER")
+    if username != "":
+        return username
+
+    # Try USERNAME (Windows)
+    username = env_get("USERNAME")
+    if username != "":
+        return username
+
+    "unknown"
+
+fn get_home_dir() -> text:
+    """Get user home directory.
+
+    Example:
+        get_home_dir()  # "/home/alice"
+    """
+    val home = _platform_home_raw() ?? ""
+    if home != "":
+        return home
+
+    # Fallback to HOME environment variable
+    val home_env = env_get("HOME")
+    if home_env != "":
+        return home_env
+
+    # Windows fallback
+    val userprofile = env_get("USERPROFILE")
+    if userprofile != "":
+        return userprofile
+
+    "."
+
+fn get_config_dir() -> text:
+    """Get user configuration directory.
+
+    Returns:
+    - Linux: ~/.config
+    - macOS: ~/Library/Application Support
+    - Windows: %APPDATA%
+
+    Example:
+        get_config_dir()  # "/home/alice/.config"
+    """
+    val os = detect_os()
+
+    if os == "windows":
+        val appdata = env_get("APPDATA")
+        if appdata != "":
+            return appdata
+        val home = get_home_dir()
+        return join2(home, "AppData/Roaming")
+    elif os == "macos":
+        val home = get_home_dir()
+        return join2(home, "Library/Application Support")
+    else:
+        # Linux and other Unix
+        val xdg_config = env_get("XDG_CONFIG_HOME")
+        if xdg_config != "":
+            return xdg_config
+        val home = get_home_dir()
+        return join2(home, ".config")
+
+fn get_cache_dir() -> text:
+    """Get user cache directory.
+
+    Returns:
+    - Linux: ~/.cache
+    - macOS: ~/Library/Caches
+    - Windows: %LOCALAPPDATA%
+
+    Example:
+        get_cache_dir()  # "/home/alice/.cache"
+    """
+    val os = detect_os()
+
+    if os == "windows":
+        val localappdata = env_get("LOCALAPPDATA")
+        if localappdata != "":
+            return localappdata
+        val home = get_home_dir()
+        return join2(home, "AppData/Local")
+    elif os == "macos":
+        val home = get_home_dir()
+        return join2(home, "Library/Caches")
+    else:
+        # Linux and other Unix
+        val xdg_cache = env_get("XDG_CACHE_HOME")
+        if xdg_cache != "":
+            return xdg_cache
+        val home = get_home_dir()
+        return join2(home, ".cache")
+
+fn get_user_local_dir() -> text:
+    user_local_location_v1(
+        detect_os(), env_get("LOCALAPPDATA") ?? "",
+        env_get("XDG_CACHE_HOME") ?? "", get_home_dir()
+    )
+
+fn get_cache_location(app: text) -> text:
+    cache_location_v1(
+        app, detect_os(), env_get("SIMPLE_CACHE") ?? "",
+        env_get("LOCALAPPDATA") ?? "", env_get("XDG_CACHE_HOME") ?? "",
+        get_home_dir(), get_current_dir()
+    )
+
+fn get_data_dir() -> text:
+    """Get user data directory.
+
+    Returns:
+    - Linux: ~/.local/share
+    - macOS: ~/Library/Application Support
+    - Windows: %APPDATA%
+
+    Example:
+        get_data_dir()  # "/home/alice/.local/share"
+    """
+    val os = detect_os()
+
+    if os == "windows":
+        val appdata = env_get("APPDATA")
+        if appdata != "":
+            return appdata
+        val home = get_home_dir()
+        return join2(home, "AppData/Roaming")
+    elif os == "macos":
+        val home = get_home_dir()
+        return join2(home, "Library/Application Support")
+    else:
+        # Linux and other Unix
+        val xdg_data = env_get("XDG_DATA_HOME")
+        if xdg_data != "":
+            return xdg_data
+        val home = get_home_dir()
+        return join2(home, ".local/share")
+
+# ============================================================================
+# System Information
+# ============================================================================
+
+fn get_hostname() -> text:
+    """Get system hostname.
+
+    Example:
+        get_hostname()  # "my-computer"
+    """
+    val hostname = _platform_hostname_raw() ?? ""
+    if hostname != "":
+        return hostname
+
+    "localhost"
+
+fn get_current_dir() -> text:
+    """Get current working directory.
+
+    Example:
+        get_current_dir()  # "/home/alice/project"
+    """
+    val cwd = _platform_cwd_raw()
+    if cwd != nil and cwd! != "":
+        return cwd!
+
+    "."
+
+pub fn get_temp_dir() -> text:
+    """Get temporary directory.
+
+    Example:
+        get_temp_dir()  # "/tmp"
+    """
+    # Try TMPDIR first (Unix)
+    var tmp = env_get("TMPDIR")
+    if tmp != "" and tmp != nil:
+        return tmp
+
+    # Try TMP (Windows)
+    tmp = env_get("TMP")
+    if tmp != "" and tmp != nil:
+        return tmp
+
+    # Try TEMP (Windows)
+    tmp = env_get("TEMP")
+    if tmp != "" and tmp != nil:
+        return tmp
+
+    # Default fallbacks
+    val os = detect_os()
+    if os == "windows":
+        val local_app_data = env_get("LOCALAPPDATA")
+        if local_app_data != "" and local_app_data != nil:
+            return local_app_data + "/Temp"
+        "C:/Windows/Temp"
+    else:
+        "/tmp"

@@ -1,0 +1,500 @@
+# Style Block Selector Resolver — CSS selector matching against DOM nodes
+#
+# Extracted from style_block.spl. Contains:
+#   - selector_matches_in_chain: complex selectors (descendant, >, +, ~) against
+#     the element's real ancestor chain and siblings (the style-block cascade)
+#   - selector_matches: parent-only wrapper over selector_matches_in_chain,
+#     kept for callers that have no ancestor chain (unit specs, fixtures)
+#   - simple_selector_matches: one compound selector
+#   - sb_selector_specificity: Selectors 4 (a,b,c) specificity
+#   - Pseudo-class matching (:nth-child, :first-child, :last-child, etc.)
+#   - :is(), :where(), :not(), :has() functional selectors
+#   - Attribute selector matching
+#   - Class chain, ID, tag, compound selector matching
+#   - DOM traversal helpers for :has() (descendant/child)
+
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.css_nth.{css_nth_matches}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_get_tag, be_dom_get_id, be_dom_get_classes, be_dom_get_children,
+    be_dom_get_is_text, be_dom_get_text, be_dom_has_attr, be_dom_get_attr}
+use std.gc_async_mut.gpu.browser_engine.style_block.{
+    sb_find, sb_split_ws, sb_split_selector_list,
+    sb_find_matching_paren, sb_complex_parts,
+    sb_is_combinator, sb_compound_tokens}
+
+# =========================================================================
+# Selector matching
+# =========================================================================
+
+# Matches `selector` when only the immediate parent is known. The context
+# is the chain [parent, node], so a combinator that needs a grandparent or a
+# sibling the caller did not supply does not match (it never guesses). The
+# style-block cascade and style_invalidation use selector_matches_in_chain
+# with the full ancestor chain.
+pub fn selector_matches(selector: text, node: BeDomNode, parent: BeDomNode?, nth: i32, sibling_count: i32) -> bool:
+    var chain: [BeDomNode] = []
+    var chain_nth: [i32] = []
+    var chain_count: [i32] = []
+    var chain_kids: [[BeDomNode]] = []
+    if val parent_node = parent:
+        chain.push(parent_node)
+        chain_nth.push(1)
+        chain_count.push(1)
+        chain_kids.push(sb_element_children(parent_node))
+    chain.push(node)
+    chain_nth.push(nth)
+    chain_count.push(sibling_count)
+    selector_matches_in_chain(sb_compile_selector(selector), chain, chain_nth, chain_count, chain_kids)
+
+pub fn simple_selector_matches(selector: text, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+    val sel = selector.trim()
+    if sel.len() == 0:
+        return false
+    # A compound (`div.a`, `*:not(.x)`, `.a:not(.b)`, `:root[lang]`) matches
+    # when each of its top-level simple selectors matches. The split never
+    # looks inside `(...)` or `[...]`, so a `.` or `#` in a functional
+    # pseudo-class argument stays part of that pseudo-class. `*` adds no
+    # condition beyond being an element.
+    sb_compound_tokens_match(sb_compound_tokens(sel), node, nth, sibling_count)
+
+fn sb_compound_tokens_match(tokens: [text], node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+    if tokens.len() == 0:
+        return false
+    for tok in tokens:
+        if not sb_simple_token_matches(tok, node, nth, sibling_count):
+            return false
+    true
+
+# One simple selector: `*`, a type, `#id`, `.class`, `[attr]`, or one
+# pseudo-class (functional pseudo-classes take a selector-list argument).
+fn sb_simple_token_matches(sel: text, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+    if sel == "*":
+        return node.is_element()
+    if sel == ":root":
+        return be_dom_get_tag(node) == "html"
+    if sel.starts_with("["):
+        return attribute_selector_matches(sel, node)
+
+    # Modern forgiving selector-list pseudos. :is() and :where() match alike;
+    # they differ only in specificity (sb_selector_specificity).
+    if sel.starts_with(":is(") or sel.starts_with(":where("):
+        return functional_selector_list_matches(sel, node, nth, sibling_count)
+    if sel.starts_with(":not("):
+        return not_selector_list_matches(sel, node, nth, sibling_count)
+    if sel.starts_with(":has("):
+        return has_descendant_selector_list_match(sel, node)
+    if sel == ":first-child":
+        return node.is_element() and nth == 1
+    if sel == ":last-child":
+        return node.is_element() and nth == sibling_count
+    if sel == ":only-child":
+        return node.is_element() and nth == 1 and sibling_count == 1
+    if sel == ":empty":
+        return node_is_empty(node)
+
+    # :nth-child(An+B)
+    if sel.starts_with(":nth-child("):
+        val paren_end = sb_find_matching_paren(sel, 10)
+        if paren_end >= 999999999:
+            return false
+        return node.is_element() and nth_child_argument_matches(sel.slice(11, paren_end).trim(), nth)
+
+    # ID selector: #foo
+    if sel.starts_with("#"):
+        return be_dom_get_id(node) == sel.slice(1, sel.byte_len())
+
+    # Class selector: .foo
+    if sel.starts_with("."):
+        return selector_class_chain_matches(sel, node)
+
+    # Plain tag selector. An unsupported pseudo-class (`:hover`) or a
+    # pseudo-element never equals a tag name, so it matches nothing.
+    be_dom_get_tag(node) == sel
+
+# `:nth-child()` argument test. Delegates to the shared An+B evaluator
+# (css_nth.spl); this file used to carry its own copy that knew only 2n,
+# 2n+1, 2n-1, n+3 and -n+3, so e.g. `3n+1` matched nothing.
+fn nth_child_argument_matches(arg: text, nth: i32) -> bool:
+    css_nth_matches(arg, nth as i64)
+
+fn selector_class_chain_matches(selector: text, node: BeDomNode) -> bool:
+    # slice(i, i+1) is byte-indexed like the loop bound; char_at(i) is not
+    # is required here.
+    val trimmed = selector.trim()
+    if not trimmed.starts_with("."):
+        return false
+    var saw_class = false
+    var segment_start = 1
+    var idx = 1
+    val trimmed_blen = trimmed.byte_len()
+    while idx <= trimmed_blen:
+        if idx == trimmed_blen or trimmed.slice(idx, idx + 1) == ".":
+            val cls = trimmed.slice(segment_start, idx).trim()
+            if cls.len() == 0 or not sb_has_class(node, cls):
+                return false
+            saw_class = true
+            segment_start = idx + 1
+        idx = idx + 1
+    saw_class
+
+fn node_is_empty(node: BeDomNode) -> bool:
+    val children = be_dom_get_children(node)
+    var idx = 0
+    while idx < children.len():
+        val child = children[idx]
+        if be_dom_get_is_text(child):
+            if be_dom_get_text(child).trim().len() > 0:
+                return false
+        else:
+            return false
+        idx = idx + 1
+    true
+
+# One `[...]` simple selector; simple_selector_matches splits compounds.
+fn attribute_selector_matches(selector: text, node: BeDomNode) -> bool:
+    val open = sb_find(selector, "[", 0)
+    if open >= 999999999:
+        return false
+    val close = sb_find(selector, "]", open + 1)
+    if close >= 999999999:
+        return false
+    val body = selector.slice(open + 1, close).trim()
+    if body.len() == 0:
+        return false
+    val eq_pos = sb_find(body, "=", 0)
+    if eq_pos >= 999999999:
+        return be_dom_has_attr(node, body.lower())
+    val op = sb_attr_operator(body, eq_pos)
+    var key_end = eq_pos
+    if op != "=":
+        key_end = eq_pos - 1
+    val key = body.slice(0, key_end).trim().lower()
+    val raw_expected = body.slice(eq_pos + 1, body.byte_len()).trim()
+    val insensitive = sb_attr_has_i_flag(raw_expected)
+    val expected = sb_unquote_attr_value(sb_attr_value_without_flag(raw_expected))
+    if key.len() == 0:
+        return false
+    if not be_dom_has_attr(node, key):
+        return false
+    sb_attr_value_matches(be_dom_get_attr(node, key), op, expected, insensitive)
+
+fn sb_attr_operator(body: text, eq_pos: i32) -> text:
+    # eq_pos comes from sb_find(), which returns a BYTE offset; char_at()
+    # is character-indexed, so it must not be used against a byte offset
+    # (byte-indexed slice, as above).
+    if eq_pos > 0:
+        val marker = body.slice(eq_pos - 1, eq_pos)
+        if marker == "^" or marker == "$" or marker == "*" or marker == "~" or marker == "|":
+            return marker + "="
+    "="
+
+fn sb_attr_value_matches(actual: text, op: text, expected: text, insensitive: bool) -> bool:
+    var actual_cmp = actual
+    var expected_cmp = expected
+    if insensitive:
+        actual_cmp = actual.lower()
+        expected_cmp = expected.lower()
+    if op == "=":
+        return actual_cmp == expected_cmp
+    if op == "^=":
+        return actual_cmp.starts_with(expected_cmp)
+    if op == "$=":
+        return actual_cmp.ends_with(expected_cmp)
+    if op == "*=":
+        return actual_cmp.contains(expected_cmp)
+    if op == "~=":
+        return sb_attr_token_contains(actual_cmp, expected_cmp)
+    if op == "|=":
+        return actual_cmp == expected_cmp or actual_cmp.starts_with(expected_cmp + "-")
+    false
+
+fn sb_attr_has_i_flag(value: text) -> bool:
+    value.ends_with(" i") or value.ends_with(" I")
+
+fn sb_attr_has_s_flag(value: text) -> bool:
+    value.ends_with(" s") or value.ends_with(" S")
+
+fn sb_attr_value_without_flag(value: text) -> text:
+    if sb_attr_has_i_flag(value) or sb_attr_has_s_flag(value):
+        return value.slice(0, value.byte_len() - 2).trim()
+    value
+
+fn sb_attr_token_contains(actual: text, expected: text) -> bool:
+    val parts = sb_split_ws(actual)
+    var idx = 0
+    while idx < parts.len():
+        if parts[idx] == expected:
+            return true
+        idx = idx + 1
+    false
+
+fn sb_unquote_attr_value(value: text) -> text:
+    if value.byte_len() >= 2:
+        if (value.starts_with("\"") and value.ends_with("\"")) or (value.starts_with("'") and value.ends_with("'")):
+            return value.slice(1, value.byte_len() - 1)
+    value
+
+fn functional_selector_list_matches(selector: text, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+    val open = sb_find(selector, "(", 0)
+    if open >= 999999999:
+        return false
+    val close = sb_find_matching_paren(selector, open)
+    if close >= 999999999:
+        return false
+    val inner = selector.slice(open + 1, close)
+    val options = sb_split_selector_list(inner)
+    var idx = 0
+    while idx < options.len():
+        val option = options[idx].trim()
+        if option.len() > 0 and simple_selector_matches(option, node, nth, sibling_count):
+            return true
+        idx = idx + 1
+    false
+
+fn not_selector_list_matches(selector: text, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+    val open = sb_find(selector, "(", 0)
+    if open >= 999999999:
+        return false
+    val close = sb_find_matching_paren(selector, open)
+    if close >= 999999999:
+        return false
+    val inner = selector.slice(open + 1, close)
+    val options = sb_split_selector_list(inner)
+    var idx = 0
+    var saw_option = false
+    while idx < options.len():
+        val option = options[idx].trim()
+        if option.len() > 0:
+            saw_option = true
+            if simple_selector_matches(option, node, nth, sibling_count):
+                return false
+        idx = idx + 1
+    saw_option
+
+fn has_descendant_selector_list_match(selector: text, node: BeDomNode) -> bool:
+    val open = sb_find(selector, "(", 0)
+    if open >= 999999999:
+        return false
+    val close = sb_find_matching_paren(selector, open)
+    if close >= 999999999:
+        return false
+    val inner = selector.slice(open + 1, close)
+    val options = sb_split_selector_list(inner)
+    var idx = 0
+    while idx < options.len():
+        val option = options[idx].trim()
+        if option.len() > 0 and node_has_relative_has_option_matching(node, option):
+            return true
+        idx = idx + 1
+    false
+
+fn node_has_relative_has_option_matching(node: BeDomNode, selector: text) -> bool:
+    val trimmed = selector.trim()
+    if trimmed.starts_with(">"):
+        val child_selector = trimmed.slice(1, trimmed.byte_len()).trim()
+        if child_selector.len() == 0:
+            return false
+        return node_has_direct_child_matching(node, child_selector)
+    node_has_descendant_matching(node, trimmed)
+
+fn node_has_direct_child_matching(node: BeDomNode, selector: text) -> bool:
+    val children = be_dom_get_children(node)
+    var sibling_count = 0
+    var count_idx = 0
+    while count_idx < children.len():
+        if not be_dom_get_is_text(children[count_idx]):
+            sibling_count = sibling_count + 1
+        count_idx = count_idx + 1
+    var idx = 0
+    var nth = 1
+    while idx < children.len():
+        val child = children[idx]
+        if not be_dom_get_is_text(child):
+            if simple_selector_matches(selector, child, nth, sibling_count):
+                return true
+            nth = nth + 1
+        idx = idx + 1
+    false
+
+fn node_has_descendant_matching(node: BeDomNode, selector: text) -> bool:
+    val children = be_dom_get_children(node)
+    var sibling_count = 0
+    var count_idx = 0
+    while count_idx < children.len():
+        if not be_dom_get_is_text(children[count_idx]):
+            sibling_count = sibling_count + 1
+        count_idx = count_idx + 1
+    var idx = 0
+    var nth = 1
+    while idx < children.len():
+        val child = children[idx]
+        if not be_dom_get_is_text(child):
+            if simple_selector_matches(selector, child, nth, sibling_count):
+                return true
+            if node_has_descendant_matching(child, selector):
+                return true
+            nth = nth + 1
+        idx = idx + 1
+    false
+
+fn sb_has_class(node: BeDomNode, name: text) -> bool:
+    """Cross-module class membership check using be_dom_get_classes accessor."""
+    val classes = be_dom_get_classes(node)
+    for cls in classes:
+        if cls == name:
+            return true
+    false
+
+# =========================================================================
+# Specificity (Selectors Level 4 section 17)
+# =========================================================================
+
+# (a, b, c) packed as a * 1_000_000 + b * 1_000 + c, so comparing two
+# packed values compares the triples lexicographically (each count < 1000).
+# `*` and combinators add nothing; `:is()`, `:not()` and `:has()` add their
+# most specific argument; `:where()` adds 0; `:nth-child(An+B of S)` adds
+# one pseudo-class plus the most specific selector in S.
+pub fn sb_selector_specificity(selector: text) -> i64:
+    sb_compiled_specificity(sb_compile_selector(selector))
+
+pub fn sb_compiled_specificity(cs: SbCompiledSelector) -> i64:
+    var total = 0
+    for toks in cs.tokens:
+        for tok in toks:
+            total = total + sb_simple_selector_specificity(tok)
+    total
+
+fn sb_selector_list_max_specificity(list: text) -> i64:
+    var best = 0
+    for option in sb_split_selector_list(list):
+        val spec = sb_selector_specificity(option)
+        if spec > best:
+            best = spec
+    best
+
+fn sb_simple_selector_specificity(tok: text) -> i64:
+    if tok.len() == 0 or tok == "*":
+        return 0
+    if tok.starts_with("#"):
+        return 1000000
+    if tok.starts_with(".") or tok.starts_with("["):
+        return 1000
+    if tok.starts_with("::"):
+        return 1
+    if tok.starts_with(":"):
+        val open = sb_find(tok, "(", 0)
+        if open >= 999999999:
+            # CSS2 pseudo-elements keep their single-colon spelling and
+            # count as type selectors (0,0,1), not pseudo-classes.
+            val bare = tok.lower()
+            if bare == ":before" or bare == ":after" or bare == ":first-line" or bare == ":first-letter":
+                return 1
+            return 1000
+        val close = sb_find_matching_paren(tok, open)
+        if close >= 999999999:
+            return 1000
+        val name = tok.slice(1, open).lower()
+        val inner = tok.slice(open + 1, close)
+        if name == "where":
+            return 0
+        if name == "is" or name == "not" or name == "has":
+            return sb_selector_list_max_specificity(inner)
+        if name == "nth-child" or name == "nth-last-child":
+            val of_pos = sb_find(inner, " of ", 0)
+            if of_pos < 999999999:
+                return 1000 + sb_selector_list_max_specificity(inner.slice(of_pos + 4, inner.byte_len()))
+        return 1000
+    1
+
+# =========================================================================
+# Complex selector matching against the element's real ancestor chain
+# =========================================================================
+
+pub class SbCompiledSelector:
+    # Complex-selector parts: compounds alternating with combinators.
+    parts: [text]
+    # tokens[k]: the top-level simple selectors of parts[k] ([] for a
+    # combinator), split once here instead of on every match.
+    tokens: [[text]]
+
+# Splits a selector once so the per-node cascade does not re-scan it. An
+# invalid selector (a combinator with no compound on one side, `div >`,
+# `+ p`, or two combinators in a row, `div > > p`) compiles to no parts and
+# matches nothing: Chrome drops the rule.
+pub fn sb_compile_selector(selector: text) -> SbCompiledSelector:
+    val trimmed = selector.trim()
+    var parts: [text] = []
+    var tokens: [[text]] = []
+    if trimmed.len() > 0 and not sb_is_combinator(trimmed.slice(0, 1)) and not sb_is_combinator(trimmed.slice(trimmed.byte_len() - 1, trimmed.byte_len())):
+        parts = sb_complex_parts(trimmed)
+        for part in parts:
+            if sb_is_combinator(part):
+                tokens.push([])
+            else:
+                tokens.push(sb_compound_tokens(part))
+    SbCompiledSelector(parts: parts, tokens: tokens)
+
+# `chain` is the element's ancestor path, root first, ending with the
+# element itself; `chain_nth[d]` / `chain_count[d]` are that node's 1-based
+# element index among its siblings and the sibling element count;
+# `chain_kids[d]` holds the element children of chain[d] for every ancestor
+# (d < last), computed once per parent by the caller's tree walk.
+# Matching runs right to left: the last compound must match the element,
+# then each combinator walks to the parent (`>`), any ancestor (` `), the
+# previous element sibling (`+`) or any previous element sibling (`~`),
+# backtracking over the alternatives.
+pub fn selector_matches_in_chain(selector: SbCompiledSelector, chain: [BeDomNode], chain_nth: [i32], chain_count: [i32], chain_kids: [[BeDomNode]]) -> bool:
+    if selector.parts.len() == 0 or chain.len() == 0:
+        return false
+    val d = chain.len() - 1
+    # Fast path: a single compound needs no ancestor or sibling context.
+    if selector.parts.len() == 1:
+        return sb_compound_tokens_match(selector.tokens[0], chain[d], chain_nth[d], chain_count[d])
+    sb_parts_match_at(selector, selector.parts.len() - 1, chain, chain_nth, chain_count, chain_kids, d, chain[d], chain_nth[d], chain_count[d])
+
+fn sb_parts_match_at(cs: SbCompiledSelector, k: i64, chain: [BeDomNode], chain_nth: [i32], chain_count: [i32], chain_kids: [[BeDomNode]], d: i64, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+    if not sb_compound_tokens_match(cs.tokens[k], node, nth, sibling_count):
+        return false
+    if k == 0:
+        return true
+    val comb = cs.parts[k - 1]
+    val prev = k - 2
+    if prev < 0:
+        return false
+    if comb == ">":
+        if d == 0:
+            return false
+        return sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, d - 1, chain[d - 1], chain_nth[d - 1], chain_count[d - 1])
+    if comb == " ":
+        var e = d - 1
+        while e >= 0:
+            if sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, e, chain[e], chain_nth[e], chain_count[e]):
+                return true
+            e = e - 1
+        return false
+    # Sibling combinators: the siblings are the element children of the
+    # parent chain[d - 1], cached in chain_kids[d - 1].
+    if d == 0 or nth <= 1 or d - 1 >= chain_kids.len():
+        return false
+    val siblings = chain_kids[d - 1]
+    if comb == "+":
+        if nth - 2 >= siblings.len():
+            return false
+        return sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, d, siblings[nth - 2], nth - 1, sibling_count)
+    if comb == "~":
+        var j = nth - 1
+        while j >= 1:
+            if j - 1 < siblings.len():
+                if sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, chain_kids, d, siblings[j - 1], j, sibling_count):
+                    return true
+            j = j - 1
+        return false
+    false
+
+pub fn sb_element_children(node: BeDomNode) -> [BeDomNode]:
+    var out: [BeDomNode] = []
+    for child in be_dom_get_children(node):
+        if not be_dom_get_is_text(child):
+            out.push(child)
+    out

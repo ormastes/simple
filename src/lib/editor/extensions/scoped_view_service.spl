@@ -1,0 +1,260 @@
+# Scoped view/service host-neutral layer for simple.ide.extension/2.
+# Supports logical/command activation independent of visual presenter load,
+# version-negotiated scoped service handles, host-neutral view attachments,
+# draining in-flight commands on hot-swap, fallback on failed visual load,
+# and zero-leftover teardown on extension deactivation.
+
+use common.types.{Count}
+
+@allow(primitive_api)  # Scoped service handle revocation flag
+pub struct ScopedServiceHandle:
+    handle_id: text
+    extension_id: text
+    service_id: text
+    provider_version: text
+    principal_id: text
+    tab_id: text
+    revoked: bool
+
+@allow(primitive_api)  # View attachment active liveness flag
+pub struct ScopedViewAttachment:
+    attachment_id: text
+    extension_id: text
+    view_id: text
+    host_kind: text
+    pane_id: text
+    tab_id: text
+    active: bool
+
+@allow(primitive_api)  # Lazy visual presenter load/failure flags
+pub struct VisualPresenterState:
+    presenter_id: text
+    extension_id: text
+    loaded: bool
+    failed: bool
+    failure_reason: text
+    in_flight_commands: Count
+    swap_count: Count
+    active_variant: text
+
+struct _ServiceProviderEntry:
+    extension_id: text
+    service_id: text
+    major_version: Count
+
+class ScopedViewServiceRegistry:
+    next_handle_seq: i64
+    next_attachment_seq: i64
+    providers: [_ServiceProviderEntry]
+    handles: [ScopedServiceHandle]
+    attachments: [ScopedViewAttachment]
+    presenters: [VisualPresenterState]
+
+impl ScopedViewServiceRegistry:
+    static fn new() -> ScopedViewServiceRegistry:
+        ScopedViewServiceRegistry(
+            next_handle_seq: 0,
+            next_attachment_seq: 0,
+            providers: [],
+            handles: [],
+            attachments: [],
+            presenters: []
+        )
+
+    fn _find_provider_idx(service_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.providers.len():
+            if self.providers[i].service_id == service_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_presenter_idx(presenter_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.presenters.len():
+            if self.presenters[i].presenter_id == presenter_id:
+                return i
+            i = i + 1
+        -1
+
+    me register_provider(extension_id: text, service_id: text, major_version: Count) -> Result<(), text>:
+        if extension_id == "" or service_id == "":
+            return Err("extension_id and service_id must not be empty")
+        val idx = self._find_provider_idx(service_id)
+        val entry = _ServiceProviderEntry(extension_id: extension_id, service_id: service_id, major_version: major_version)
+        if idx >= 0:
+            self.providers[idx] = entry
+        else:
+            self.providers.push(entry)
+        Ok(())
+
+    me acquire_service(extension_id: text, service_id: text, required_major: Count, principal_id: text, tab_id: text) -> Result<ScopedServiceHandle, text>:
+        val pidx = self._find_provider_idx(service_id)
+        if pidx < 0:
+            return Err("service_provider_not_found: {service_id}")
+        val prov = self.providers[pidx]
+        if prov.major_version.value != required_major.value:
+            return Err("incompatible_provider_version: service={service_id} expected_major={required_major.value} actual_major={prov.major_version.value}")
+        self.next_handle_seq = self.next_handle_seq + 1
+        val h = ScopedServiceHandle(
+            handle_id: "svc-{self.next_handle_seq}",
+            extension_id: extension_id,
+            service_id: service_id,
+            provider_version: "v{prov.major_version.value}",
+            principal_id: principal_id,
+            tab_id: tab_id,
+            revoked: false
+        )
+        self.handles.push(h)
+        Ok(h)
+
+    me attach_view(extension_id: text, view_id: text, host_kind: text, pane_id: text, tab_id: text) -> ScopedViewAttachment:
+        self.next_attachment_seq = self.next_attachment_seq + 1
+        val att = ScopedViewAttachment(
+            attachment_id: "view-att-{self.next_attachment_seq}",
+            extension_id: extension_id,
+            view_id: view_id,
+            host_kind: host_kind,
+            pane_id: pane_id,
+            tab_id: tab_id,
+            active: true
+        )
+        self.attachments.push(att)
+        att
+
+    me detach_view(attachment_id: text) -> Result<(), text>:
+        var kept: [ScopedViewAttachment] = []
+        var removed = false
+        for att in self.attachments:
+            if att.attachment_id == attachment_id:
+                removed = true
+            else:
+                kept.push(att)
+        self.attachments = kept
+        if not removed:
+            return Err("attachment_not_found: {attachment_id}")
+        Ok(())
+
+    me register_presenter(extension_id: text, presenter_id: text, initial_variant: text):
+        val pidx = self._find_presenter_idx(presenter_id)
+        val state = VisualPresenterState(
+            presenter_id: presenter_id,
+            extension_id: extension_id,
+            loaded: false,
+            failed: false,
+            failure_reason: "",
+            in_flight_commands: Count(value: 0),
+            swap_count: Count(value: 0),
+            active_variant: initial_variant
+        )
+        if pidx >= 0:
+            self.presenters[pidx] = state
+        else:
+            self.presenters.push(state)
+
+    @allow(primitive_api)  # Simulated visual load failure testing flag
+    me load_visual_presenter(presenter_id: text, simulate_failure: bool, failure_reason: text) -> Result<VisualPresenterState, text>:
+        val pidx = self._find_presenter_idx(presenter_id)
+        if pidx < 0:
+            return Err("presenter_not_registered: {presenter_id}")
+        var st = self.presenters[pidx]
+        if simulate_failure:
+            st.loaded = false
+            st.failed = true
+            st.failure_reason = failure_reason
+            self.presenters[pidx] = st
+            return Err(failure_reason)
+        st.loaded = true
+        st.failed = false
+        st.failure_reason = ""
+        self.presenters[pidx] = st
+        Ok(st)
+
+    me begin_command(presenter_id: text):
+        val pidx = self._find_presenter_idx(presenter_id)
+        if pidx >= 0:
+            var st = self.presenters[pidx]
+            st.in_flight_commands = Count(value: st.in_flight_commands.value + 1)
+            self.presenters[pidx] = st
+
+    me end_command(presenter_id: text):
+        val pidx = self._find_presenter_idx(presenter_id)
+        if pidx >= 0:
+            var st = self.presenters[pidx]
+            if st.in_flight_commands.value > 0:
+                st.in_flight_commands = Count(value: st.in_flight_commands.value - 1)
+            self.presenters[pidx] = st
+
+    me hot_swap_presenter(presenter_id: text, next_variant: text) -> Result<VisualPresenterState, text>:
+        val pidx = self._find_presenter_idx(presenter_id)
+        if pidx < 0:
+            return Err("presenter_not_registered: {presenter_id}")
+        var st = self.presenters[pidx]
+        if st.in_flight_commands.value > 0:
+            return Err("in_flight_commands_pending: {st.in_flight_commands.value}")
+        st.active_variant = next_variant
+        st.swap_count = Count(value: st.swap_count.value + 1)
+        self.presenters[pidx] = st
+        Ok(st)
+
+    me deactivate_extension(extension_id: text):
+        var kept_handles: [ScopedServiceHandle] = []
+        for h in self.handles:
+            if h.extension_id != extension_id:
+                kept_handles.push(h)
+        self.handles = kept_handles
+
+        var kept_atts: [ScopedViewAttachment] = []
+        for a in self.attachments:
+            if a.extension_id != extension_id:
+                kept_atts.push(a)
+        self.attachments = kept_atts
+
+        var pi: i64 = 0
+        while pi < self.presenters.len():
+            if self.presenters[pi].extension_id == extension_id:
+                var st = self.presenters[pi]
+                st.loaded = false
+                st.in_flight_commands = Count(value: 0)
+                self.presenters[pi] = st
+            pi = pi + 1
+
+        var kept_provs: [_ServiceProviderEntry] = []
+        for p in self.providers:
+            if p.extension_id != extension_id:
+                kept_provs.push(p)
+        self.providers = kept_provs
+
+    fn active_handle_count(extension_id: text) -> Count:
+        var count: i64 = 0
+        for h in self.handles:
+            if h.extension_id == extension_id and not h.revoked:
+                count = count + 1
+        Count(value: count)
+
+    fn active_attachment_count(extension_id: text) -> Count:
+        var count: i64 = 0
+        for a in self.attachments:
+            if a.extension_id == extension_id and a.active:
+                count = count + 1
+        Count(value: count)
+
+    fn loaded_presenter_count(extension_id: text) -> Count:
+        var count: i64 = 0
+        for p in self.presenters:
+            if p.extension_id == extension_id and p.loaded:
+                count = count + 1
+        Count(value: count)
+
+    fn leftover_count(extension_id: text) -> Count:
+        val total = self.active_handle_count(extension_id).value + self.active_attachment_count(extension_id).value + self.loaded_presenter_count(extension_id).value
+        Count(value: total)
+
+    fn get_presenter(presenter_id: text) -> VisualPresenterState?:
+        val pidx = self._find_presenter_idx(presenter_id)
+        if pidx < 0:
+            return None
+        Some(self.presenters[pidx])
+
+export ScopedServiceHandle, ScopedViewAttachment, VisualPresenterState
+export ScopedViewServiceRegistry

@@ -1,0 +1,113 @@
+# AUTHORED_UNRUN: local consistency tests do not assert registry admission.
+use std.spec.{describe, it, expect}
+use app.pkg.publish_preflight.{validate_package_publish_preflight, PackagePublicationReadiness}
+use app.pkg.publish_cli.{parse_package_publish_arguments}
+use app.pkg.publish_submission.{validate_publication_github_location, package_submission_proposal}
+use app.pkg.archive.{encode_package_archive, package_buffered_archive_limits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{encode_packed_release_sidecar}
+use std.common.archive.ustar.{UstarFile}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.parser.{parse_config}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+describe "data-only publisher release proposal":
+    it "binds the full preflight release and rejects changed sidecars and foreign origins":
+        val archive = _publish_archive()
+        val sidecar = _publish_sidecar(archive)
+        val report = validate_package_publish_preflight(archive, sidecar, _publish_identity(), package_buffered_archive_limits()).unwrap()
+        val repository = "https://github.com/fixture/greeting"
+        val asset = repository + "/releases/download/v1.2.3/greeting.spk"
+        val proposal = package_submission_proposal(report, sidecar, repository, "v1.2.3", asset).unwrap()
+        expect(proposal.get("status")).to_equal(Some(SdnValue.String("prepared")))
+        expect(proposal.get("identity_verified")).to_equal(Some(SdnValue.Bool(false)))
+        expect(package_submission_proposal(report, [0u8], repository, "v1.2.3", asset).is_err()).to_be(true)
+        expect(validate_publication_github_location(repository, "v1.2.3", "https://github.com/other/greeting/releases/download/v1.2.3/greeting.spk").is_err()).to_be(true)
+        expect(validate_publication_github_location(repository, "v1.2.4", asset).is_err()).to_be(true)
+        expect(validate_publication_github_location(repository, "v1.2.3", asset + "?token=bad").is_err()).to_be(true)
+
+fn _publish_identity() -> PackageDescriptorIdentity:
+    PackageDescriptorIdentity(registry: "simple.fixture", name: "@fixture/greeting", version: "1.2.3", kind: "library")
+
+fn _publish_descriptor() -> SdnValue:
+    parse_config("""package:
+  schema: simple-package/1
+  registry: simple.fixture
+  name: @fixture/greeting
+  version: 1.2.3
+  kind: library
+archive:
+  format: simple-spk-archive/1
+  container: tar
+  compression: gzip
+artifact:
+  role: distribution
+platform:
+  host: x86_64-pc-windows-msvc
+  profile: release
+compatibility:
+  package_epoch: 3
+dependencies: []
+""").unwrap()
+
+fn _publish_archive() -> [u8]:
+    val files = [UstarFile(path: "metadata/package.sdn", mode: 420,
+        data: text_to_bytes_linear(sdn_encode_canonical(_publish_descriptor()))),
+        UstarFile(path: "share/greeting/data.bin", mode: 420, data: [0u8, 255u8, 128u8, 1u8])]
+    encode_package_archive(files, package_buffered_archive_limits()).unwrap()
+
+fn _publish_sidecar(archive: [u8]) -> [u8]:
+    text_to_bytes_linear(encode_packed_release_sidecar(_publish_identity(), _publish_descriptor(),
+        package_bytes_sha256(archive).unwrap(), archive.len()).unwrap())
+
+describe "local exact archive publication preflight":
+    it "validates actual binary archive and canonical sidecar without claiming admission":
+        val archive = _publish_archive()
+        val sidecar = _publish_sidecar(archive)
+        val report = validate_package_publish_preflight(archive, sidecar, _publish_identity(), package_buffered_archive_limits()).unwrap()
+        expect(report.readiness).to_equal(PackagePublicationReadiness.LocalValidatedOnly)
+        expect(report.selection.artifact.sha256).to_equal(package_bytes_sha256(archive).unwrap())
+        expect(report.selection.sidecar_sha256).to_equal(package_bytes_sha256(sidecar).unwrap())
+        expect(report.selection.artifact.length).to_equal(archive.len())
+        expect(report.members).to_equal(3)
+        expect(report.dependencies).to_equal(0)
+
+    it "rejects mismatched archive digest and explicit expected package identity":
+        val archive = _publish_archive()
+        val sidecar = _publish_sidecar(archive)
+        expect(validate_package_publish_preflight([0u8, 1u8], sidecar, _publish_identity(), package_buffered_archive_limits()).is_err()).to_be(true)
+        val wrong = PackageDescriptorIdentity(registry: "simple.fixture", name: "@fixture/other", version: "1.2.3", kind: "library")
+        expect(validate_package_publish_preflight(archive, sidecar, wrong, package_buffered_archive_limits()).is_err()).to_be(true)
+
+    it "rejects noncanonical metadata rather than normalizing its identity silently":
+        val archive = _publish_archive()
+        var sidecar = _publish_sidecar(archive)
+        sidecar.push(32u8)
+        expect(validate_package_publish_preflight(archive, sidecar, _publish_identity(), package_buffered_archive_limits()).is_err()).to_be(true)
+
+    it "rejects a sidecar dependency that differs from the embedded descriptor":
+        val archive = _publish_archive()
+        val dependency = SdnValue.Dict({"registry": SdnValue.String("simple.fixture"), "name": SdnValue.String("@fixture/other"),
+            "constraint": SdnValue.String("^1.0.0"), "kind": SdnValue.String("library"), "role": SdnValue.String("distribution")})
+        val original = _publish_descriptor()
+        val changed = match original:
+            case SdnValue.Dict(fields):
+                var values = fields
+                values["dependencies"] = SdnValue.Array([dependency])
+                SdnValue.Dict(values)
+            case _: panic("Fixture descriptor must be a mapping")
+        val sidecar = text_to_bytes_linear(encode_packed_release_sidecar(_publish_identity(), changed,
+            package_bytes_sha256(archive).unwrap(), archive.len()).unwrap())
+        expect(validate_package_publish_preflight(archive, sidecar, _publish_identity(), package_buffered_archive_limits()).is_err()).to_be(true)
+
+    it "requires explicit dry-run and complete identity and refuses publication flags":
+        val options = ["--archive=package.spk", "--sidecar=release.sdn", "--registry=simple.fixture",
+            "--package=@fixture/greeting", "--version=1.2.3", "--kind=library"]
+        expect(parse_package_publish_arguments(options).is_err()).to_be(true)
+        var dry = ["--dry-run"]
+        for option in options: dry.push(option)
+        expect(parse_package_publish_arguments(dry).unwrap().identity.name).to_equal("@fixture/greeting")
+        dry.push("--token=untrusted")
+        expect(parse_package_publish_arguments(dry).is_err()).to_be(true)

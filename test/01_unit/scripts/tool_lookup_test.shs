@@ -1,0 +1,68 @@
+#!/bin/sh
+# Only the lookup helpers run. No accelerators or browsers are invoked.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+sed -n '/^library_cache() {$/,/^}$/p; /^torch_lookup() {$/,/^}$/p; /^torch_candidate() {$/,/^}$/p' \
+    scripts/check/check-scilib-accelerator-gates.shs >"$tmp/lookups"
+sed -n '/^playwright_chrome_available() {$/,/^}$/p; /^chrome_capture_reason() {$/,/^}$/p' \
+    scripts/check/check-tauri-chrome-simple-web-layout-manifest-evidence.shs >>"$tmp/lookups"
+. ./scripts/lib/host.shs
+. "$tmp/lookups"
+cd "$tmp"
+mkdir bin 'first dir' 'second dir'
+echo '#!/bin/sh
+echo Linux' >bin/uname
+echo '#!/bin/sh
+echo "libtorch.so => $PWD/second dir/libtorch.so"
+exit 9' >bin/ldconfig
+chmod +x bin/*
+PATH="$tmp/bin:$PATH"
+rc=0
+library_listing=$(library_cache 2>cache.err) || rc=$?
+[ "$rc" -eq 2 ] && grep -Fq 'cannot read shared library cache' cache.err || exit 1
+checks=1
+check_torch() {
+    torch_lookup 'first dir' 'second dir'
+    [ "$pytorch_available:$torch_cuda_available:$torch_names" = "$1" ] || {
+        echo "unexpected Torch report: $pytorch_available:$torch_cuda_available:$torch_names" >&2
+        exit 1
+    }
+    checks=$((checks+1))
+}
+library_listing=
+touch 'first dir/libc10.so' 'first dir/libtorch.so.bak' 'first dir/libtorch.so.1.old'
+mkdir 'first dir/libtorch_cpu.so'
+check_torch 'false:false:libc10.so'
+touch 'second dir/libtorch_cpu.so.2.4' 'second dir/libtorch_cuda.so'
+check_torch 'true:true:libc10.so,libtorch_cpu.so.2.4,libtorch_cuda.so'
+library_listing="libc10.so => $tmp/first dir/libc10.so"
+check_torch 'true:true:libc10.so,libtorch_cpu.so.2.4,libtorch_cuda.so'
+ln -s libtorch_cpu.so.2.4 'second dir/libtorch.so'
+library_listing="libtorch.so => $tmp/second dir/libtorch.so"
+check_torch 'true:false:libtorch.so'
+
+HOME="$tmp/test home"
+cache="$HOME/.cache/ms-playwright/browser build"
+check_browser() {
+    rc=0
+    playwright_chrome_available || rc=$?
+    [ "$rc" = "$1" ] || exit 1
+    checks=$((checks+1))
+}
+check_browser 1
+for layout in chrome-linux64 chrome-linux chromium/chrome-linux; do
+    path="$cache/$layout/chrome"
+    mkdir -p "$cache/$layout"
+    echo fixture >"$path"
+    check_browser 1
+    chmod +x "$path"
+    check_browser 0
+    rm "$path"
+done
+CHROME_CAPTURE_BIN="$tmp/missing"
+[ "$(chrome_capture_reason)" = chrome-binary-unavailable ]
+CHROME_CAPTURE_BIN="$tmp/bin/uname"
+[ "$(chrome_capture_reason)" = chrome-live-capture-configured ]
+echo "PASS $((checks+2)) tool lookup controls"

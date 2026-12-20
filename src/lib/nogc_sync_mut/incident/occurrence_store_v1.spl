@@ -1,0 +1,464 @@
+"""Hosted local atomic occurrence spool (plan §9).
+
+Stores bounded IncidentRecordV1 files in a local spool directory with:
+- mandatory pre-write secret redaction via std.common.redaction.secret_mask_v1;
+- atomic exclusive publish (staged temp + noreplace) via io.file_ops;
+- per-record byte cap and total file/byte quota with explicit dropped_count;
+- fail-closed quarantine/ relocation for corrupt or oversized files;
+- strictly read-only query helpers that never create dirs/files when absent.
+
+Zero HTTP or GitHub dependencies.
+"""
+
+use std.common.redaction.secret_mask_v1.{RedactRawText, secret_mask_v1}
+use std.common.incident.model_v1.{
+    IncidentBytesV1, IncidentCountV1, IncidentRecordV1, OccurrenceIdV1
+}
+use std.common.incident.sdn_codec_v1.{
+    INCIDENT_MAX_RECORD_BYTES_V1, incident_encode_sdn_v1, incident_decode_sdn_v1
+}
+use std.io_runtime.{
+    file_exists, is_dir, dir_create_all, dir_list_or_empty,
+    file_delete, getpid, time_now_unix_micros
+}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write, file_create_exclusive, file_publish_noreplace,
+    file_read_regular_no_follow_bounded, file_rename, file_size
+}
+
+pub val SPOOL_DEFAULT_MAX_RECORD_BYTES: i64 = 16384
+pub val SPOOL_DEFAULT_MAX_FILES: i64 = 1024
+pub val SPOOL_DEFAULT_MAX_BYTES: i64 = 16777216
+val _SPOOL_META_FILE: text = "spool_meta.sdn"
+
+pub enum SpoolPresenceV1:
+    Present
+    Missing
+
+pub struct OccurrenceStoreConfigV1:
+    spool_dir: text
+    max_record_bytes: IncidentBytesV1
+    max_spool_files: IncidentCountV1
+    max_spool_bytes: IncidentBytesV1
+
+pub enum OccurrenceWriteOutcomeV1:
+    Written
+    AlreadyRecorded
+
+pub struct SpoolStatsV1:
+    spool_dir: text
+    presence: SpoolPresenceV1
+    file_count: IncidentCountV1
+    total_bytes: IncidentBytesV1
+    quarantined_count: IncidentCountV1
+    dropped_count: IncidentCountV1
+    write_errors: IncidentCountV1
+
+pub struct OccurrenceReadListV1:
+    presence: SpoolPresenceV1
+    records: [IncidentRecordV1]
+    total_valid: IncidentCountV1
+    corrupt_count: IncidentCountV1
+    stats: SpoolStatsV1
+
+pub enum OccurrenceReadOneStatusV1:
+    Found(record: IncidentRecordV1)
+    MissingStore
+    NotFound
+    Corrupt(reason: text)
+
+pub fn default_occurrence_store_config_v1(spool_dir: text) -> OccurrenceStoreConfigV1:
+    OccurrenceStoreConfigV1(
+        spool_dir: spool_dir,
+        max_record_bytes: IncidentBytesV1(value: SPOOL_DEFAULT_MAX_RECORD_BYTES),
+        max_spool_files: IncidentCountV1(value: SPOOL_DEFAULT_MAX_FILES),
+        max_spool_bytes: IncidentBytesV1(value: SPOOL_DEFAULT_MAX_BYTES)
+    )
+
+fn _effective_record_cap(config: OccurrenceStoreConfigV1) -> i64:
+    if config.max_record_bytes.value <= 0 or config.max_record_bytes.value > INCIDENT_MAX_RECORD_BYTES_V1:
+        return INCIDENT_MAX_RECORD_BYTES_V1
+    config.max_record_bytes.value
+
+fn _basename(entry: text) -> text:
+    val parts = entry.replace("\\", "/").split("/")
+    parts[parts.len() - 1]
+
+fn _is_safe_id_stem(id: text) -> bool:
+    if id == "" or id.byte_len() > 128:
+        return false
+    if id == "." or id == ".." or id == _SPOOL_META_FILE:
+        return false
+    val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+    for ch in id.chars():
+        if not allowed.contains(ch):
+            return false
+    true
+
+fn _redact_record(record: IncidentRecordV1) -> IncidentRecordV1:
+    var clean_frames: [text] = []
+    for f in record.normalized_frames:
+        clean_frames.push(secret_mask_v1(RedactRawText(body: f)).body)
+    var clean_events: [text] = []
+    for e in record.event_tail:
+        clean_events.push(secret_mask_v1(RedactRawText(body: e)).body)
+    IncidentRecordV1(
+        schema_version: record.schema_version,
+        incident_id: record.incident_id,
+        occurrence_id: record.occurrence_id,
+        fingerprint: record.fingerprint,
+        fingerprint_version: record.fingerprint_version,
+        build_id: secret_mask_v1(RedactRawText(body: record.build_id)).body,
+        source_revision: secret_mask_v1(RedactRawText(body: record.source_revision)).body,
+        target_triple: record.target_triple,
+        runtime_family: record.runtime_family,
+        requested_engine: record.requested_engine,
+        actual_engine: record.actual_engine,
+        provider: record.provider,
+        component: record.component,
+        rule: record.rule,
+        category: record.category,
+        severity: record.severity,
+        status: record.status,
+        evidence_quality: record.evidence_quality,
+        observed_at: record.observed_at,
+        monotonic_elapsed_us: record.monotonic_elapsed_us,
+        exit_reason: secret_mask_v1(RedactRawText(body: record.exit_reason)).body,
+        last_stage: secret_mask_v1(RedactRawText(body: record.last_stage)).body,
+        summary: secret_mask_v1(RedactRawText(body: record.summary)).body,
+        normalized_frames: clean_frames,
+        event_tail: clean_events,
+        bug_id: record.bug_id
+    )
+
+fn _records_equivalent(a: IncidentRecordV1, b: IncidentRecordV1) -> bool:
+    a.incident_id.value == b.incident_id.value and
+        a.occurrence_id.value == b.occurrence_id.value and
+        a.fingerprint.value == b.fingerprint.value and
+        a.category == b.category and
+        a.summary == b.summary
+
+fn _spool_sdn_names(spool_dir: text) -> [text]:
+    if not is_dir(spool_dir):
+        return []
+    var names: [text] = []
+    for entry in dir_list_or_empty(spool_dir):
+        val base = _basename(entry)
+        if base.ends_with(".sdn") and base != _SPOOL_META_FILE:
+            names.push(base)
+    names.sort()
+    names
+
+fn _quarantine_names(spool_dir: text) -> [text]:
+    val qdir = spool_dir + "/quarantine"
+    if not is_dir(qdir):
+        return []
+    var names: [text] = []
+    for entry in dir_list_or_empty(qdir):
+        val base = _basename(entry)
+        if base != "." and base != ".." and base != "":
+            names.push(base)
+    names.sort()
+    names
+
+struct _PersistedSpoolCounters:
+    dropped_count: i64
+    write_errors: i64
+
+fn _read_meta_counters(spool_dir: text) -> _PersistedSpoolCounters:
+    val path = spool_dir + "/" + _SPOOL_META_FILE
+    if not file_exists(path):
+        return _PersistedSpoolCounters(dropped_count: 0, write_errors: 0)
+    match file_read_regular_no_follow_bounded(path, 4096):
+        case Err(_): _PersistedSpoolCounters(dropped_count: 0, write_errors: 0)
+        case Ok(content):
+            var dropped: i64 = 0
+            var errs: i64 = 0
+            for raw_line in content.replace("\r\n", "\n").split("\n"):
+                val line = raw_line.trim()
+                if line.starts_with("dropped_count,"):
+                    val parts = line.split(",")
+                    if parts.len() == 2:
+                        dropped = parts[1].trim().parse_i64() ?? 0
+                elif line.starts_with("write_errors,"):
+                    val parts = line.split(",")
+                    if parts.len() == 2:
+                        errs = parts[1].trim().parse_i64() ?? 0
+            _PersistedSpoolCounters(dropped_count: dropped, write_errors: errs)
+
+fn _write_meta_counters(spool_dir: text, dropped: i64, errs: i64):
+    if not is_dir(spool_dir):
+        return
+    val payload = "spool_meta |key, value|\n    dropped_count, {dropped}\n    write_errors, {errs}\n"
+    val _ok = file_atomic_write(spool_dir + "/" + _SPOOL_META_FILE, payload)
+
+fn _move_to_quarantine(spool_dir: text, base: text):
+    val qdir = spool_dir + "/quarantine"
+    if not dir_create_all(qdir):
+        return
+    val src = spool_dir + "/" + base
+    var dst = qdir + "/" + base
+    if file_exists(dst):
+        dst = qdir + "/{time_now_unix_micros()}_" + base
+    if file_rename(src, dst):
+        return
+    match file_read_regular_no_follow_bounded(src, INCIDENT_MAX_RECORD_BYTES_V1 * 2):
+        case Ok(raw):
+            if file_atomic_write(dst, raw):
+                val _del = file_delete(src)
+        case Err(_):
+            val _del = file_delete(src)
+
+pub class OccurrenceStoreV1:
+    config: OccurrenceStoreConfigV1
+    dropped_count: IncidentCountV1
+    write_errors: IncidentCountV1
+
+    static fn open(config: OccurrenceStoreConfigV1) -> OccurrenceStoreV1:
+        val persisted = _read_meta_counters(config.spool_dir)
+        OccurrenceStoreV1(
+            config: config,
+            dropped_count: IncidentCountV1(value: persisted.dropped_count),
+            write_errors: IncidentCountV1(value: persisted.write_errors)
+        )
+
+    static fn default_at(spool_dir: text) -> OccurrenceStoreV1:
+        OccurrenceStoreV1.open(default_occurrence_store_config_v1(spool_dir))
+
+    me _record_drop(is_write_error: bool):
+        self.dropped_count = IncidentCountV1(value: self.dropped_count.value + 1)
+        if is_write_error:
+            self.write_errors = IncidentCountV1(value: self.write_errors.value + 1)
+        _write_meta_counters(self.config.spool_dir, self.dropped_count.value, self.write_errors.value)
+
+    me write_occurrence(record: IncidentRecordV1) -> Result<OccurrenceWriteOutcomeV1, text>:
+        val occ_id = record.occurrence_id.value
+        if not _is_safe_id_stem(occ_id):
+            self._record_drop(false)
+            return Err("invalid occurrence_id '{occ_id}'")
+        val redacted = _redact_record(record)
+        val encoded = match incident_encode_sdn_v1(redacted):
+            case Ok(text_val): text_val
+            case Err(reason):
+                self._record_drop(false)
+                return Err(reason)
+        val rec_cap = _effective_record_cap(self.config)
+        if encoded.byte_len() > rec_cap:
+            self._record_drop(false)
+            return Err("incident record exceeds spool max_record_bytes ({rec_cap})")
+
+        val dest = self.config.spool_dir + "/" + occ_id + ".sdn"
+        if file_exists(dest):
+            match file_read_regular_no_follow_bounded(dest, rec_cap):
+                case Err(reason):
+                    self._record_drop(true)
+                    return Err("existing occurrence unreadable: {reason}")
+                case Ok(existing_raw):
+                    match incident_decode_sdn_v1(existing_raw):
+                        case Ok(existing):
+                            if _records_equivalent(existing, redacted):
+                                return Ok(OccurrenceWriteOutcomeV1.AlreadyRecorded)
+                            self._record_drop(false)
+                            return Err("occurrence_id conflict for '{occ_id}'")
+                        case Err(reason):
+                            self._record_drop(true)
+                            return Err("existing occurrence corrupt: {reason}")
+
+        val current_stats = self.spool_stats_readonly()
+        if self.config.max_spool_files.value > 0 and current_stats.file_count.value >= self.config.max_spool_files.value:
+            self._record_drop(false)
+            return Err("spool file quota reached ({self.config.max_spool_files.value})")
+        if self.config.max_spool_bytes.value > 0 and current_stats.total_bytes.value + encoded.byte_len() > self.config.max_spool_bytes.value:
+            self._record_drop(false)
+            return Err("spool byte quota exceeded ({self.config.max_spool_bytes.value})")
+
+        if not dir_create_all(self.config.spool_dir):
+            self._record_drop(true)
+            return Err("cannot create spool directory '{self.config.spool_dir}'")
+
+        val staged = self.config.spool_dir + "/.tmp_" + occ_id + "_{getpid()}_{time_now_unix_micros()}"
+        if not file_create_exclusive(staged, encoded):
+            self._record_drop(true)
+            return Err("failed to create staged occurrence file")
+
+        match file_publish_noreplace(staged, dest):
+            case Ok(published):
+                if published:
+                    return Ok(OccurrenceWriteOutcomeV1.Written)
+                val _cleanup = file_delete(staged)
+                # Destination appeared concurrently; check idempotency.
+                match file_read_regular_no_follow_bounded(dest, rec_cap):
+                    case Ok(existing_raw):
+                        match incident_decode_sdn_v1(existing_raw):
+                            case Ok(existing):
+                                if _records_equivalent(existing, redacted):
+                                    return Ok(OccurrenceWriteOutcomeV1.AlreadyRecorded)
+                                self._record_drop(false)
+                                return Err("occurrence_id conflict after race for '{occ_id}'")
+                            case Err(reason):
+                                self._record_drop(true)
+                                return Err("raced occurrence corrupt: {reason}")
+                    case Err(reason):
+                        self._record_drop(true)
+                        return Err("raced occurrence unreadable: {reason}")
+            case Err(reason):
+                val _cleanup = file_delete(staged)
+                self._record_drop(true)
+                return Err("atomic publish failed: {reason}")
+
+    me quarantine_corrupt_files() -> IncidentCountV1:
+        if not is_dir(self.config.spool_dir):
+            return IncidentCountV1(value: 0)
+        val rec_cap = _effective_record_cap(self.config)
+        var moved: i64 = 0
+        for base in _spool_sdn_names(self.config.spool_dir):
+            val path = self.config.spool_dir + "/" + base
+            val sz = file_size(path)
+            if sz <= 0 or sz > rec_cap:
+                _move_to_quarantine(self.config.spool_dir, base)
+                moved = moved + 1
+                continue
+            match file_read_regular_no_follow_bounded(path, rec_cap):
+                case Err(_):
+                    _move_to_quarantine(self.config.spool_dir, base)
+                    moved = moved + 1
+                case Ok(raw):
+                    match incident_decode_sdn_v1(raw):
+                        case Err(_):
+                            _move_to_quarantine(self.config.spool_dir, base)
+                            moved = moved + 1
+                        case Ok(_rec):
+                            pass
+        IncidentCountV1(value: moved)
+
+    me list_occurrences(limit: IncidentCountV1) -> Result<[IncidentRecordV1], text>:
+        if not is_dir(self.config.spool_dir):
+            return Ok([])
+        val _q = self.quarantine_corrupt_files()
+        val res = self.list_occurrences_readonly(limit)
+        Ok(res.records)
+
+    me get_occurrence(id: OccurrenceIdV1) -> Result<IncidentRecordV1?, text>:
+        if not _is_safe_id_stem(id.value):
+            return Err("invalid occurrence_id '{id.value}'")
+        if not is_dir(self.config.spool_dir):
+            return Ok(None)
+        val base = id.value + ".sdn"
+        val path = self.config.spool_dir + "/" + base
+        if not file_exists(path):
+            return Ok(None)
+        val rec_cap = _effective_record_cap(self.config)
+        val sz = file_size(path)
+        if sz <= 0 or sz > rec_cap:
+            _move_to_quarantine(self.config.spool_dir, base)
+            return Err("occurrence '{id.value}' quarantined: oversized or unreadable")
+        match file_read_regular_no_follow_bounded(path, rec_cap):
+            case Err(reason):
+                _move_to_quarantine(self.config.spool_dir, base)
+                Err("occurrence '{id.value}' quarantined: {reason}")
+            case Ok(raw):
+                match incident_decode_sdn_v1(raw):
+                    case Err(reason):
+                        _move_to_quarantine(self.config.spool_dir, base)
+                        Err("occurrence '{id.value}' quarantined: {reason}")
+                    case Ok(rec):
+                        Ok(Some(rec))
+
+    fn list_occurrences_readonly(limit: IncidentCountV1) -> OccurrenceReadListV1:
+        val cap = if limit.value <= 0: 0 else: limit.value
+        val stats = self.spool_stats_readonly()
+        if stats.presence == SpoolPresenceV1.Missing:
+            return OccurrenceReadListV1(
+                presence: SpoolPresenceV1.Missing,
+                records: [],
+                total_valid: IncidentCountV1(value: 0),
+                corrupt_count: IncidentCountV1(value: 0),
+                stats: stats
+            )
+        val rec_cap = _effective_record_cap(self.config)
+        var records: [IncidentRecordV1] = []
+        var total_valid: i64 = 0
+        var corrupt: i64 = 0
+        for base in _spool_sdn_names(self.config.spool_dir):
+            val path = self.config.spool_dir + "/" + base
+            val sz = file_size(path)
+            if sz <= 0 or sz > rec_cap:
+                corrupt = corrupt + 1
+                continue
+            match file_read_regular_no_follow_bounded(path, rec_cap):
+                case Err(_):
+                    corrupt = corrupt + 1
+                case Ok(raw):
+                    match incident_decode_sdn_v1(raw):
+                        case Err(_):
+                            corrupt = corrupt + 1
+                        case Ok(rec):
+                            total_valid = total_valid + 1
+                            if cap == 0 or records.len() < cap:
+                                records.push(rec)
+        OccurrenceReadListV1(
+            presence: SpoolPresenceV1.Present,
+            records: records,
+            total_valid: IncidentCountV1(value: total_valid),
+            corrupt_count: IncidentCountV1(value: corrupt),
+            stats: stats
+        )
+
+    fn get_occurrence_readonly(id: OccurrenceIdV1) -> OccurrenceReadOneStatusV1:
+        if not _is_safe_id_stem(id.value):
+            return OccurrenceReadOneStatusV1.Corrupt(reason: "invalid occurrence_id '{id.value}'")
+        if not is_dir(self.config.spool_dir):
+            return OccurrenceReadOneStatusV1.MissingStore
+        val path = self.config.spool_dir + "/" + id.value + ".sdn"
+        if not file_exists(path):
+            return OccurrenceReadOneStatusV1.NotFound
+        val rec_cap = _effective_record_cap(self.config)
+        val sz = file_size(path)
+        if sz <= 0 or sz > rec_cap:
+            return OccurrenceReadOneStatusV1.Corrupt(reason: "occurrence exceeds size limit or is empty")
+        match file_read_regular_no_follow_bounded(path, rec_cap):
+            case Err(reason):
+                OccurrenceReadOneStatusV1.Corrupt(reason: reason)
+            case Ok(raw):
+                match incident_decode_sdn_v1(raw):
+                    case Err(reason):
+                        OccurrenceReadOneStatusV1.Corrupt(reason: reason)
+                    case Ok(rec):
+                        OccurrenceReadOneStatusV1.Found(record: rec)
+
+    fn spool_stats_readonly() -> SpoolStatsV1:
+        if not is_dir(self.config.spool_dir):
+            return SpoolStatsV1(
+                spool_dir: self.config.spool_dir,
+                presence: SpoolPresenceV1.Missing,
+                file_count: IncidentCountV1(value: 0),
+                total_bytes: IncidentBytesV1(value: 0),
+                quarantined_count: IncidentCountV1(value: 0),
+                dropped_count: self.dropped_count,
+                write_errors: self.write_errors
+            )
+        var count: i64 = 0
+        var total_bytes: i64 = 0
+        for base in _spool_sdn_names(self.config.spool_dir):
+            val sz = file_size(self.config.spool_dir + "/" + base)
+            count = count + 1
+            if sz > 0:
+                total_bytes = total_bytes + sz
+        val q_count = _quarantine_names(self.config.spool_dir).len()
+        val persisted = _read_meta_counters(self.config.spool_dir)
+        val drops = if self.dropped_count.value > persisted.dropped_count: self.dropped_count.value else: persisted.dropped_count
+        val errs = if self.write_errors.value > persisted.write_errors: self.write_errors.value else: persisted.write_errors
+        SpoolStatsV1(
+            spool_dir: self.config.spool_dir,
+            presence: SpoolPresenceV1.Present,
+            file_count: IncidentCountV1(value: count),
+            total_bytes: IncidentBytesV1(value: total_bytes),
+            quarantined_count: IncidentCountV1(value: q_count),
+            dropped_count: IncidentCountV1(value: drops),
+            write_errors: IncidentCountV1(value: errs)
+        )
+
+export SPOOL_DEFAULT_MAX_RECORD_BYTES, SPOOL_DEFAULT_MAX_FILES, SPOOL_DEFAULT_MAX_BYTES
+export SpoolPresenceV1, OccurrenceStoreConfigV1, OccurrenceWriteOutcomeV1, SpoolStatsV1
+export OccurrenceReadListV1, OccurrenceReadOneStatusV1, OccurrenceStoreV1
+export default_occurrence_store_config_v1

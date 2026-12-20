@@ -1,0 +1,302 @@
+# @tag:system
+# @cover src/app/llm_caret/cs_dashboard.spl 80%
+# @cover src/app/llm_caret/cs_gui.spl 80%
+# @cover src/app/llm_caret/cs_gui_native_host.spl 80%
+"""
+## Purpose and audience
+System acceptance specification verifying Caret Suite multi-agent interaction in BOTH TUI (`cs_render` + `cs_native_keys_via`) and GUI (`cs_native_click` + `cs_native_type` + `cs_native_handle_key` + `cs_render_gui_frame` + `cs_render_gui_html`) modes across 4 live `smux` PTY/ConPTY agent panes (`a1`..`a4`).
+Exercises agent-use "each hello" delivery, UI card/composer/button clicks, keyboard shortcuts, minimize/maximize/restore layout transitions, cell-exact TUI grids, and Engine2D framebuffer + PNG rendering.
+Audience: Caret Suite maintainers, TUI/GUI runtime developers, and QA engineers.
+
+## Operator workflow
+Run with `bin/simple test test/03_system/app/llm_caret/cs_tui_gui_agent_interaction_system_spec.spl`.
+
+## Compatibility and limitations
+Spawns real `smux` PTY/ConPTY child shells (`cmd.exe` on Windows, `/bin/sh` on POSIX) so all agent greetings and computed output tokens execute in real terminal panes without external API network latency or quota dependencies. GUI frames render via `Engine2D` software backend and export PNG captures to `build/test-artifacts/caret_suite/`.
+
+## Verification guidance and troubleshooting
+Inspect `build/test-artifacts/caret_suite/tui_{split,maximized,minimized}.txt` for 120-cell alignment and `gui_{split,maximized,minimized}.png` for distinct Engine2D pixel checksums across layout modes.
+"""
+# Lifecycle: doc/01_research/app/dashboard/dashboard_ui_research.md ; doc/03_plan/agent_tasks/llm_caret_claude_cli_harden.md ; doc/04_architecture/app/ui/kairos_like_simple_mcp_llm_dashboard.md ; doc/05_design/app/ui/kairos_like_simple_mcp_llm_dashboard.md
+# @manual_section: cs-tui-gui-interaction
+
+use std.spec.*
+use std.spec.step
+use std.sffi.io.{file_write_text}
+use std.io_runtime.{dir_create_all, thread_sleep}
+use std.common.encoding.utf8.{text_codepoints}
+use std.common.layout.text_metrics.{codepoint_cells}
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform}
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard}
+use app.llm_caret.cs_dashboard.{
+    cs_refresh, cs_render, cs_handle_command, cs_apply_action
+}
+use app.llm_caret.cs_main.{cs_native_keys_via}
+use app.llm_caret.workbench.key_resolver.{KeyFocus, key_event}
+use app.llm_caret.workbench.leader_keys.{new_leader_state}
+use app.llm_caret.pane_backend.{pane_spawn_at, pane_cleanup_session}
+use app.llm_caret.cs_gui.{cs_render_gui_html}
+use app.llm_caret.cs_gui_native_host.{
+    cs_native_state_from_dashboard, cs_native_click, cs_native_type,
+    cs_native_handle_key, cs_native_snapshot_json
+}
+use app.ui.native_gui_control.{save_argb_png}
+use common.ui.key_code.{
+    CANON_F1, CANON_F2, CANON_F3, CANON_F4, CANON_F9, CANON_F11, CANON_TAB, CANON_ESCAPE
+}
+
+fn _step_exec(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    val (after_cmd, action) = cs_handle_command(d, line)
+    if action == "quit":
+        return (after_cmd, "", true)
+    val (after_action, outcome) = cs_apply_action(after_cmd, action)
+    (cs_refresh(after_action), outcome, false)
+
+fn _spawn_four_agent_panes(session: text) -> CsDashboard:
+    pane_cleanup_session(session)
+    val is_win = sosix_platform() == "windows"
+    val shell_cmd = if is_win: "cmd.exe" else: "/bin/sh"
+    val shell_args = if is_win: ["/Q", "/K"] else: ["-i"]
+    val specs = ["claude", "codex", "kimi", "agy"]
+    var agents: [CsAgent] = []
+    var i: i64 = 0
+    while i < specs.len():
+        val aid = "a" + (i + 1).to_text()
+        val p = pane_spawn_at(session, aid, shell_cmd, shell_args, 80, 24, "")
+        expect(p.pane_id != "").to_equal(true)
+        agents.push(CsAgent(
+            agent_id: aid,
+            spec: specs[i],
+            status: "running",
+            pid: p.pid,
+            pane_id: p.pane_id,
+            cpu_pct: -1.0,
+            rss_mb: 10,
+            detail: "live shell pane " + p.pane_id
+        ))
+        i = i + 1
+    thread_sleep(500)
+    val base = CsDashboard(
+        session: session,
+        manager_status: "connected: smux",
+        agents: agents,
+        selected: 0,
+        input: "",
+        log: ["spawned 4 agent panes"],
+        screen: [],
+        pins: [],
+        mru: ["a1"]
+    )
+    cs_refresh(base)
+
+fn _greeting_cmd(label: text, computed_expr: text) -> text:
+    if sosix_platform() == "windows":
+        return "echo " + label + " && set /a " + computed_expr
+    "echo " + label + " $((" + computed_expr + "))"
+
+fn _poll_until_screen_contains(d: CsDashboard, needle: text, max_iters: i64) -> CsDashboard:
+    var cur = cs_refresh(d)
+    var i: i64 = 0
+    while i < max_iters:
+        if cur.screen.join("\n").contains(needle):
+            return cur
+        thread_sleep(150)
+        cur = cs_refresh(cur)
+        i = i + 1
+    cur
+
+fn _row_cells(row: text) -> i64:
+    var total: i64 = 0
+    for cp in text_codepoints(row):
+        total = total + codepoint_cells(cp)
+    total
+
+fn _bad_cell_rows(frame: text, expected_cols: i64) -> i64:
+    var bad: i64 = 0
+    for row in frame.split("\n"):
+        if _row_cells(row) != expected_cols:
+            bad = bad + 1
+    bad
+
+fn _tui_key(ch: text) -> [u8]:
+    ch.bytes()
+
+fn _write_tui_artifact(name: text, content: text) -> bool:
+    dir_create_all("build/test-artifacts/caret_suite")
+    file_write_text("build/test-artifacts/caret_suite/" + name, content)
+
+describe "Caret Suite TUI & GUI Multi-Agent Interaction System Verification":
+
+    it "drives 4 live panes with TUI leader shortcuts, each-hello greetings, and minimize/maximize rendering":
+        # @req REQ-CSDASH-TUI-001
+        # @req REQ-CSDASH-TUI-002
+        val session = "cs-sys-tui-4a"
+        var d = _spawn_four_agent_panes(session)
+        var lstate = new_leader_state()
+        var focus = KeyFocus.NativeView
+
+        step("Use TUI leader shortcuts (Ctrl+G 1..4) to select each of the 4 agents and send distinct greetings")
+        val tokens = ["5101", "5202", "5303", "5404"]
+        val exprs = ["5000+101", "5000+202", "5000+303", "5000+404"]
+        var idx: i64 = 0
+        while idx < 4:
+            val slot_char = (idx + 1).to_text()
+            val step_res = cs_native_keys_via(
+                d, lstate, focus,
+                [_tui_key("\x07"), _tui_key(slot_char)],
+                false, _step_exec
+            )
+            d = step_res.dashboard
+            lstate = step_res.state
+            focus = step_res.focus
+            expect(d.selected).to_equal(idx) # oracle: Ctrl+G <slot> selects roster slot idx
+            val hello = _greeting_cmd("HELLO_TUI_a" + slot_char, exprs[idx])
+            val sent = _step_exec(d, hello)
+            d = _poll_until_screen_contains(sent.0, tokens[idx], 20)
+            expect(d.screen.join("\n")).to_contain(tokens[idx])
+            idx = idx + 1
+
+        step("Use Ctrl+G n and Ctrl+G p navigation shortcuts and verify wrap-around selection")
+        val next_res = cs_native_keys_via(d, lstate, focus, [_tui_key("\x07"), _tui_key("n")], false, _step_exec)
+        d = next_res.dashboard
+        lstate = next_res.state
+        expect(d.selected).to_equal(0) # oracle: Ctrl+G n from last slot 3 wraps to slot 0
+        val prev_res = cs_native_keys_via(d, lstate, focus, [_tui_key("\x07"), _tui_key("p")], false, _step_exec)
+        d = prev_res.dashboard
+        lstate = prev_res.state
+        expect(d.selected).to_equal(3) # oracle: Ctrl+G p from slot 0 wraps to slot 3
+
+        # @capture(tui): 120x28 TUI frames across split, maximized, and minimized layouts
+        step("Verify cell-exact 120x28 rendering across split, Ctrl+G f maximize, Ctrl+G r minimize, and /restore")
+        val split_frame = cs_render(d, 120, 28)
+        expect(split_frame.split("\n").len()).to_equal(28) # oracle: 28 TUI rows rendered in split mode
+        expect(_bad_cell_rows(split_frame, 120)).to_equal(0) # oracle: every row in split mode is 120 cells wide
+        expect(split_frame).to_contain("│")
+        expect(split_frame).to_contain(tokens[3])
+        expect(_write_tui_artifact("tui_split.txt", split_frame + "\n")).to_equal(true)
+
+        val max_res = cs_native_keys_via(d, lstate, focus, [_tui_key("\x07"), _tui_key("f")], false, _step_exec)
+        d = max_res.dashboard
+        lstate = max_res.state
+        expect(d.pane_mode).to_equal("maximized")
+        val max_frame = cs_render(d, 120, 28)
+        expect(max_frame.split("\n").len()).to_equal(28) # oracle: 28 TUI rows rendered in maximized mode
+        expect(_bad_cell_rows(max_frame, 120)).to_equal(0) # oracle: every row in maximized mode is 120 cells wide
+        expect(max_frame).to_contain("[MAXIMIZED]")
+        expect(max_frame.contains("│")).to_equal(false)
+        expect(max_frame).to_contain(tokens[3])
+        expect(_write_tui_artifact("tui_maximized.txt", max_frame + "\n")).to_equal(true)
+
+        val min_res = cs_native_keys_via(d, lstate, focus, [_tui_key("\x07"), _tui_key("r")], false, _step_exec)
+        d = min_res.dashboard
+        lstate = min_res.state
+        expect(d.pane_mode).to_equal("minimized")
+        val min_frame = cs_render(d, 120, 28)
+        expect(min_frame.split("\n").len()).to_equal(28) # oracle: 28 TUI rows rendered in minimized mode
+        expect(_bad_cell_rows(min_frame, 120)).to_equal(0) # oracle: every row in minimized mode is 120 cells wide
+        expect(min_frame).to_contain("[MINIMIZED]")
+        expect(min_frame.contains("│")).to_equal(false)
+        expect(_write_tui_artifact("tui_minimized.txt", min_frame + "\n")).to_equal(true)
+
+        val restored = _step_exec(d, "/restore")
+        expect(restored.0.pane_mode).to_equal("split")
+        expect(cs_render(restored.0, 120, 28)).to_contain("│")
+        pane_cleanup_session(session)
+
+    it "drives 4 live panes via GUI interface clicks, each-hello messages, keyboard shortcuts, and minimize/maximize buttons":
+        # @req REQ-CSDASH-GUI-001
+        # @req REQ-CSDASH-GUI-002
+        val session = "cs-sys-gui-4a"
+        val dash = _spawn_four_agent_panes(session)
+        var state = cs_native_state_from_dashboard(dash, "software", false)
+        val split_checksum = state.last_frame.checksum
+        expect(state.last_frame.width).to_equal(960) # oracle: canonical 960px GUI frame width
+        expect(state.last_frame.height).to_equal(600) # oracle: canonical 600px GUI frame height
+        dir_create_all("build/test-artifacts/caret_suite")
+        expect(save_argb_png("build/test-artifacts/caret_suite/gui_split.png", state.last_frame.pixels, state.last_frame.width, state.last_frame.height)).to_equal(true)
+
+        step("Click each of the 4 roster cards, click composer, type a unique hello, and click Send button")
+        val g_tokens = ["6101", "6202", "6303", "6404"]
+        val g_exprs = ["6000+101", "6000+202", "6000+303", "6000+404"]
+        var cidx: i64 = 0
+        while cidx < 4:
+            val card_y = 100 + cidx * 66
+            val click_card = cs_native_click(state, 60, card_y)
+            state = click_card.0
+            expect(click_card.1).to_equal("roster_card_" + cidx.to_text())
+            val click_comp = cs_native_click(state, 450, 540)
+            state = click_comp.0
+            expect(click_comp.1).to_equal("composer_input")
+            val hello_cmd = _greeting_cmd("HELLO_GUI_a" + (cidx + 1).to_text(), g_exprs[cidx])
+            state = cs_native_type(state, hello_cmd)
+            val click_send = cs_native_click(state, 890, 540)
+            state = click_send.0
+            expect(click_send.1).to_equal("send_button")
+            state.dash = _poll_until_screen_contains(state.dash, g_tokens[cidx], 20)
+            expect(state.dash.screen.join("\n")).to_contain(g_tokens[cidx])
+            cidx = cidx + 1
+
+        step("Exercise GUI keyboard shortcuts (F1..F4, Tab, F11 maximize, F9 minimize, Esc restore)")
+        val f2 = cs_native_handle_key(state, CANON_F2)
+        state = f2.0
+        expect(f2.1).to_equal(true)
+        expect(state.dash.selected).to_equal(1) # oracle: F2 selects second roster agent (index 1)
+        val tab_res = cs_native_handle_key(state, CANON_TAB)
+        state = tab_res.0
+        expect(tab_res.1).to_equal(true)
+        val f11 = cs_native_handle_key(state, CANON_F11)
+        state = f11.0
+        expect(state.dash.pane_mode).to_equal("maximized")
+        val f9 = cs_native_handle_key(state, CANON_F9)
+        state = f9.0
+        expect(state.dash.pane_mode).to_equal("minimized")
+        val esc = cs_native_handle_key(state, CANON_ESCAPE)
+        state = esc.0
+        expect(state.dash.pane_mode).to_equal("split")
+
+        # @capture(gui): Engine2D PNG captures & HTML layout snapshots across split, maximize, and minimize clicks
+        step("Click GUI Max and Min top-bar buttons and verify distinct Engine2D pixel checksums and HTML mode attributes")
+        val click_max = cs_native_click(state, 660, 24)
+        state = click_max.0
+        expect(click_max.1).to_equal("maximize_button")
+        expect(state.dash.pane_mode).to_equal("maximized")
+        expect(state.last_frame.checksum != split_checksum).to_equal(true)
+        expect(cs_render_gui_html(state.dash, 960, 600)).to_contain("data-pane-mode='maximized'")
+        expect(cs_native_snapshot_json(state)).to_contain("\"pane_mode\":\"maximized\"")
+        expect(save_argb_png("build/test-artifacts/caret_suite/gui_maximized.png", state.last_frame.pixels, state.last_frame.width, state.last_frame.height)).to_equal(true)
+
+        val max_checksum = state.last_frame.checksum
+        val click_min = cs_native_click(state, 600, 24)
+        state = click_min.0
+        expect(click_min.1).to_equal("minimize_button")
+        expect(state.dash.pane_mode).to_equal("minimized")
+        expect(state.last_frame.checksum != max_checksum).to_equal(true)
+        expect(cs_render_gui_html(state.dash, 960, 600)).to_contain("data-pane-mode='minimized'")
+        expect(save_argb_png("build/test-artifacts/caret_suite/gui_minimized.png", state.last_frame.pixels, state.last_frame.width, state.last_frame.height)).to_equal(true)
+
+        val click_restore = cs_native_click(state, 600, 24)
+        state = click_restore.0
+        expect(state.dash.pane_mode).to_equal("split")
+        pane_cleanup_session(session)
+
+    it "rejects /min, /max, and invalid shortcuts cleanly when no agent is selected":
+        # @req REQ-CSDASH-TUI-002
+        # @capture(protocol): refusal diagnostics for empty roster mode toggles
+        step("Attempt /min and /max on an empty dashboard and confirm mode remains split")
+        val empty = cs_refresh(CsDashboard(
+            session: "cs-sys-empty",
+            manager_status: "connected: smux",
+            agents: [],
+            selected: -1,
+            input: "",
+            log: [],
+            screen: [],
+            pins: [],
+            mru: []
+        ))
+        val (d_min, out_min) = cs_handle_command(empty, "/min")
+        expect(out_min).to_contain("no agent selected")
+        expect(d_min.pane_mode).to_equal("split")
+        val (d_max, out_max) = cs_handle_command(empty, "/max")
+        expect(out_max).to_contain("no agent selected")
+        expect(d_max.pane_mode).to_equal("split")

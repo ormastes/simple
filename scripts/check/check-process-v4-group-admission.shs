@@ -1,0 +1,178 @@
+#!/bin/sh
+# Host component evidence: V4 lifecycle, Linux ProcessGroup retirement through
+# the real V4 start path, and strict cgroup population decoding.
+# This does not qualify all-descendant containment or the BuildRunner gate.
+set -u
+
+_hs_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+root=${ROOT_DIR:-$(CDPATH= cd -- "$_hs_dir/../.." && pwd -P)}
+
+error_exit() {
+    printf 'ERROR — nothing was checked (%s)\n' "$1"
+    exit 2
+}
+
+fail_exit() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || error_exit "missing --root value"
+            root=$2; shift 2 ;;
+        --root=*)
+            root=${1#--root=}
+            [ -n "$root" ] || error_exit "empty --root value"
+            shift ;;
+        *)
+            error_exit "unknown argument: $1" ;;
+    esac
+done
+
+[ -r "$root/scripts/lib/host.shs" ] || error_exit "missing host library: $root/scripts/lib/host.shs"
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$root/scripts/lib/host.shs" || error_exit "cannot load host library"
+
+_cur_os=$(host_os 2>/dev/null || printf unknown)
+if [ "$_cur_os" != linux ]; then
+    error_exit "process-v4-group-admission requires Linux host (got $_cur_os)"
+fi
+
+cc=${CC:-clang}  # never GCC (CLAUDE.md)
+timeout_bin=${TIMEOUT_BIN:-timeout}
+command -v "$cc" >/dev/null 2>&1 || error_exit "C compiler not found: $cc"
+command -v "$timeout_bin" >/dev/null 2>&1 || error_exit "timeout tool not found: $timeout_bin"
+
+runtime="$root/src/runtime"
+cgroup_gate="$root/scripts/check/check-linux-cgroup-events-parser.shs"
+[ -r "$cgroup_gate" ] || error_exit "missing cgroup events parser gate: $cgroup_gate"
+for req_src in \
+    "$runtime/runtime_process_tree.c" \
+    "$runtime/runtime_native.c" \
+    "$runtime/runtime_process.c" \
+    "$runtime/runtime_socket_nonblock.c" \
+    "$runtime/runtime_fork.c" \
+    "$runtime/runtime_memtrack.c" \
+    "$runtime/test/runtime_process_observation_v4_selfcheck.c" \
+    "$runtime/test/runtime_process_group_retire_linux_selfcheck.c"; do
+    [ -r "$req_src" ] || error_exit "missing required runtime source: $req_src"
+done
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/process-v4-admission.XXXXXX" 2>/dev/null) || error_exit "mktemp failed"
+trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+
+checked=0
+run_probe() {
+    _label=$1; _secs=$2; shift 2
+    _bin=$1
+    [ -x "$_bin" ] && [ -s "$_bin" ] || fail_exit "probe binary missing or empty: $_label"
+    _rc=0
+    "$timeout_bin" "$_secs" "$@" || _rc=$?
+    case "$_rc" in
+        0) checked=$((checked + 1)) ;;
+        124|126|127) error_exit "probe $_label execution error (rc=$_rc)" ;;
+        *) fail_exit "probe $_label failed (rc=$_rc)" ;;
+    esac
+}
+
+"$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections \
+    "$runtime/test/runtime_process_observation_v4_selfcheck.c" \
+    "$runtime/runtime_process_tree.c" \
+    -o "$scratch/v4-selfcheck" || fail_exit "failed to compile v4-selfcheck"
+run_probe v4-selfcheck 30 "$scratch/v4-selfcheck"
+
+"$cc" -std=c11 -O0 -Wall -Wextra -pthread \
+    "$runtime/test/runtime_process_group_retire_linux_selfcheck.c" \
+    "$runtime/runtime_process_tree.c" \
+    -o "$scratch/group-retire-selfcheck" || fail_exit "failed to compile group-retire-selfcheck"
+run_probe group-retire-selfcheck 60 "$scratch/group-retire-selfcheck"
+
+# Same selfcheck with test-only linker wraps for /proc, kill, clock and waitid
+# failures (no production hooks); covers every retirement error arm.
+"$cc" -std=c11 -O0 -Wall -Wextra -pthread -DGR_FAULT_WRAP \
+    -Wl,--wrap=opendir,--wrap=readdir,--wrap=open,--wrap=read \
+    -Wl,--wrap=kill,--wrap=clock_gettime,--wrap=waitid,--wrap=getpgrp \
+    "$runtime/test/runtime_process_group_retire_linux_selfcheck.c" \
+    "$runtime/runtime_process_tree.c" \
+    -o "$scratch/group-retire-fault-selfcheck" || fail_exit "failed to compile group-retire-fault-selfcheck"
+run_probe group-retire-fault-selfcheck 60 "$scratch/group-retire-fault-selfcheck"
+
+cg_rc=0
+sh "$cgroup_gate" >"$scratch/cgroup_gate.out" 2>&1 || cg_rc=$?
+cat "$scratch/cgroup_gate.out"
+cg_last=$(tail -n 1 "$scratch/cgroup_gate.out" 2>/dev/null || printf '')
+if [ "$cg_rc" -eq 2 ]; then
+    error_exit "cgroup events parser gate errored (rc=2)"
+elif [ "$cg_rc" -ne 0 ]; then
+    fail_exit "cgroup events parser gate failed (rc=$cg_rc)"
+fi
+case "$cg_last" in
+    "PASS — "*) checked=$((checked + 1)) ;;
+    *) fail_exit "cgroup events parser gate exited 0 without canonical PASS verdict" ;;
+esac
+
+# Group-stream component checks use real native value and transport providers.
+"$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections \
+    -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -c "$runtime/runtime_native.c" -o "$scratch/runtime_native.o" ||
+    fail_exit "failed to compile runtime_native.c"
+[ -s "$scratch/runtime_native.o" ] || fail_exit "runtime_native.o missing or empty"
+
+for name in group_stream_no_child_scope_v2 group_stream_profile_v3 piped_group_stream_v2; do
+    case "$name" in
+        piped_group_stream_v2) provider="$runtime/runtime_socket_nonblock.c" ;;
+        *) provider="$runtime/runtime_process_tree.c" ;;
+    esac
+    [ -r "$runtime/test/${name}_selfcheck.c" ] || error_exit "missing test source: ${name}_selfcheck.c"
+    "$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$runtime" "$runtime/test/${name}_selfcheck.c" "$scratch/runtime_native.o" \
+        "$provider" -o "$scratch/$name" || fail_exit "failed to compile $name"
+    TMPDIR="$scratch" run_probe "$name" 30 "$scratch/$name"
+done
+
+"$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections \
+    -I"$runtime" -c "$runtime/runtime_process.c" -o "$scratch/runtime_process.o" ||
+    fail_exit "failed to compile runtime_process.c"
+[ -s "$scratch/runtime_process.o" ] || fail_exit "runtime_process.o missing or empty"
+
+# The legacy population fixture includes the real process owner and therefore
+# also needs its process-stream and local Unix transport providers.
+[ -r "$runtime/test/runtime_linux_group_owner_unavailable_selfcheck.c" ] ||
+    error_exit "missing test source: runtime_linux_group_owner_unavailable_selfcheck.c"
+"$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -I"$runtime" "$runtime/test/runtime_linux_group_owner_unavailable_selfcheck.c" \
+    "$scratch/runtime_native.o" "$scratch/runtime_process.o" "$runtime/runtime_socket_nonblock.c" \
+    "$runtime/runtime_process_tree.c" -o "$scratch/group-population" ||
+    fail_exit "failed to compile group-population"
+TMPDIR="$scratch" run_probe group-population 10 "$scratch/group-population" --population-only
+
+# Bounded byte capture uses the actual POSIX process owner and native values.
+for name in process_bytes_posix process_bytes_posix_exit127 runtime_process_nul_capture; do
+    [ -r "$runtime/test/${name}_selfcheck.c" ] || error_exit "missing test source: ${name}_selfcheck.c"
+    "$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$runtime" "$runtime/test/${name}_selfcheck.c" \
+        "$scratch/runtime_native.o" "$scratch/runtime_process.o" "$runtime/runtime_fork.c" "$runtime/runtime_memtrack.c" \
+        -o "$scratch/$name" || fail_exit "failed to compile $name"
+    run_probe "$name" 10 "$scratch/$name"
+done
+
+# These fixtures include the process owner to observe the real registry and
+# input state. Only the input-control fixture supplies a test write wrapper.
+for name in piped_process_ref_v1 process_input_control_v1; do
+    [ -r "$runtime/test/${name}_selfcheck.c" ] || error_exit "missing test source: ${name}_selfcheck.c"
+    case "$name" in
+        process_input_control_v1) set -- -Wl,--wrap=write ;;
+        *) set -- ;;
+    esac
+    "$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$runtime" "$runtime/test/${name}_selfcheck.c" \
+        "$scratch/runtime_native.o" "$runtime/runtime_socket_nonblock.c" "$runtime/runtime_process_tree.c" "$@" \
+        -o "$scratch/$name" || fail_exit "failed to compile $name"
+    TMPDIR="$scratch" run_probe "$name" 30 "$scratch/$name"
+    printf 'PASS: process owner fixture %s\n' "$name"
+done
+
+[ "$checked" -gt 0 ] || error_exit "0 process-v4 checks ran"
+echo "PASS — $checked process-v4 group admission check(s) passed"
+exit 0

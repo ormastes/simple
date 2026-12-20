@@ -1,0 +1,539 @@
+# Expand ordinary string tokens into the canonical flat interpolated-string AST
+# after a module parse has finished and the lexer is idle.
+
+use compiler.core.ast.{
+    EXPR_IDENT,
+    EXPR_STRING_LIT,
+    expr_count,
+    expr_get_int,
+    expr_get_span,
+    expr_get_str,
+    expr_get_tag,
+    expr_mark_string_processed,
+    expr_promote_interpolated_string
+}
+use compiler.core.tokens.{TOK_EOF}
+use compiler.core.types.{flat_span_pool_mark, flat_span_rebase_from, span_start, span_line, span_col, span_is_valid}
+use compiler.core.parser.{
+    par_kind_get,
+    parser_advance,
+    parser_diagnostics_suppressed_get,
+    parser_diagnostics_suppressed_set,
+    parser_has_errors,
+    parser_set_had_error
+}
+use compiler.frontend.core.lexer.{lex_init_with_path, lexer_state_take, lexer_state_install}
+use compiler.frontend.core.lexer_struct.{core_lexer_brace_warnings_reset, core_lexer_brace_warnings_drain, core_lexer_brace_warnings_promote_transient_owner}
+use compiler.frontend.core.parser_expr.{parse_expr}
+use compiler.core.ast_expr.{
+    EXPR_CALL,
+    EXPR_METHOD_CALL
+}
+use compiler.core.ast.{expr_get_args}
+use compiler.frontend.desugar.placeholder_lambda.{
+    expr_has_placeholder,
+    placeholder_ident_name,
+    set_placeholder_transform_suppressed,
+    transform_interpolated_placeholder_args
+}
+
+use std.nogc_sync_mut.io_runtime.{env_get, time_now_unix_micros}
+use std.string_core.{char_from_code}
+
+# Level-gated operation counters (DEFAULT OFF; SIMPLE_PARSE_PHASE_PROFILE=1).
+# These count OPERATIONS, not milliseconds: how many string literals each pass
+# looks at, and how many of them pay a real lex+parse SUB-PARSE. That ratio is
+# the mechanism this file's performance work is pinned on -- a timing number
+# alone cannot tell a slow machine from a pass doing avoidable work.
+# NOT a throwaway probe -- do not delete.
+var _si_prof_cached: i64 = -1
+var si_stat_literals_seen: i64 = 0
+var si_stat_subparses: i64 = 0
+var si_stat_ph_args_seen: i64 = 0
+var si_stat_nodes_walked: i64 = 0
+var si_stat_subparse_us: i64 = 0
+
+fn si_prof_enabled() -> bool:
+    if _si_prof_cached < 0:
+        _si_prof_cached = if (env_get("SIMPLE_PARSE_PHASE_PROFILE") ?? "") == "1": 1 else: 0
+    _si_prof_cached == 1
+
+pub fn si_stats_reset() -> ():
+    si_stat_literals_seen = 0
+    si_stat_subparses = 0
+    si_stat_ph_args_seen = 0
+    si_stat_nodes_walked = 0
+    si_stat_subparse_us = 0
+
+pub fn si_stat_subparse_count() -> i64: si_stat_subparses
+pub fn si_stat_literal_count() -> i64: si_stat_literals_seen
+
+pub fn si_stats_report(tag: text) -> ():
+    if si_prof_enabled():
+        print("PARSESTAT\t{tag}\tliterals\t{si_stat_literals_seen}\tsubparses\t{si_stat_subparses}\tph_args\t{si_stat_ph_args_seen}\tnodes_walked\t{si_stat_nodes_walked}\tsubparse_us\t{si_stat_subparse_us}")
+
+fn interpolation_fragment_is_brace_literal(inner: text) -> bool:
+    """Bug interp_brace_literal_collides_with_string_interpolation: a `{...}`
+    region whose whole content is ITSELF a brace-enclosed literal is literal
+    text, never an interpolation.
+
+    Such a fragment (`{inner}`, `{a: 1}`, `{1, 2}`) is accepted by `parse_expr`
+    as a dict/set literal, so the region was recorded as a clean interpolation
+    and then lowered to nothing -- the whole span silently vanished instead of
+    falling back to the verbatim literal text the interpreter oracle prints.
+    Measured 2026-08-17: the WHITESPACE-PADDED spellings (`" {inner} "`) were
+    already rejected because the padding fails to parse, but the unpadded
+    spelling was accepted -- the class was handled inconsistently, and only the
+    padded half of it was safe. Reject the whole class here so the fallback is
+    uniform.
+
+    Leading whitespace is skipped explicitly rather than via `.trim()`: the
+    padded-vs-unpadded split above is evidence the trim does not normalise these
+    fragments, and this predicate must not depend on that.
+    """
+    var i = 0
+    val n = inner.len()
+    while i < n and (inner[i:i + 1] == " " or inner[i:i + 1] == "\t"):
+        i = i + 1
+    if i >= n:
+        return false
+    if inner[i:i + 1] != "{{":
+        return false
+    # A bare "{" with nothing after it is not a literal; leave it to the parser.
+    i + 1 < n
+
+fn parse_interpolation_fragment(inner: text) -> i64:
+    # The enclosing module parse is complete, so the lexer can be reused while
+    # new expression nodes append to the same AST arena.
+    if interpolation_fragment_is_brace_literal(inner):
+        return -1
+    si_stat_subparses = si_stat_subparses + 1
+    val _sp_t0 = if si_prof_enabled(): time_now_unix_micros() else: 0
+    val had_error_before = parser_has_errors()
+    val diagnostics_before = parser_diagnostics_suppressed_get()
+    val placeholder_before = set_placeholder_transform_suppressed(true)
+    parser_diagnostics_suppressed_set(true)
+    # Lend the module's lexer out for the fragment and take it back: the bridge
+    # converts every expression span from char to byte offsets through the live
+    # lexer (lex_source_byte_offset), so leaving it on the fragment clamped all
+    # later offsets of a fresh parse to the fragment's length
+    # (doc/08_tracking/bug/fresh_parse_vs_cache_hit_span_divergence_2026-11-13.md).
+    # take/install move the owner arrays; nothing is copied.
+    val module_lexer = lexer_state_take()
+    lex_init_with_path(inner.trim(), "")
+    parser_advance()
+    val idx = parse_expr()
+    val clean = (
+        idx >= 0 and
+        par_kind_get() == TOK_EOF and
+        not parser_has_errors()
+    )
+    lexer_state_install(module_lexer)
+    parser_set_had_error(had_error_before)
+    parser_diagnostics_suppressed_set(diagnostics_before)
+    set_placeholder_transform_suppressed(placeholder_before)
+    if si_prof_enabled():
+        si_stat_subparse_us = si_stat_subparse_us + (time_now_unix_micros() - _sp_t0)
+    if not clean:
+        return -1
+    idx
+
+fn parse_interpolation_fragment_at(inner: text, base_start: i64, base_line: i64, base_col: i64) -> i64:
+    # Same as parse_interpolation_fragment, but rebases the fragment's spans
+    # onto the fragment's position in the enclosing source (base_* is the
+    # position of inner's first character). Without this every receiver at the
+    # start of a `{...}` region reported `:1:1`.
+    val mark = flat_span_pool_mark()
+    val idx = parse_interpolation_fragment(inner)
+    if idx >= 0 and base_line > 0:
+        var lead = 0
+        while lead < inner.len() and (inner[lead:lead + 1] == " " or inner[lead:lead + 1] == "\t" or inner[lead:lead + 1] == "\n" or inner[lead:lead + 1] == "\r"):
+            lead = lead + 1
+        flat_span_rebase_from(mark, base_start + lead, base_line, base_col + lead)
+    idx
+
+pub fn interpolation_debug_format_operand(inner: text) -> text:
+    """`{x:?}` debug form (owner decision 2026-12-05): `inner` without its
+    trailing `:?` (leading text kept, so span rebasing is unchanged), or ""
+    when `inner` is not the debug form. The operand must be non-empty and must
+    not itself end in `:` (`{x::?}` is not the debug form). Only `?` is a
+    recognized format; `{x:.2}` and other specs stay literal text."""
+    var end = inner.len()
+    while end > 0 and (inner[end - 1:end] == " " or inner[end - 1:end] == "\t"):
+        end = end - 1
+    if end < 3 or inner[end - 2:end] != ":?":
+        return ""
+    val operand = inner[0:end - 2]
+    if operand.trim() == "" or operand.trim().ends_with(":"):
+        return ""
+    operand
+
+@allow(primitive_api)  # reason: raw region text and flat span offsets, mirrors parse_interpolation_fragment_at
+pub fn parse_interpolation_fragment_formatted_at(inner: text, base_start: i64, base_line: i64, base_col: i64) -> (i64, bool):
+    """parse_interpolation_fragment_at plus the `{x:?}` debug form: returns
+    `(expr_idx, is_debug)`. The region is parsed AS WRITTEN first, so every
+    region that parsed before (`if` expressions, `::` paths, slices, `??`)
+    parses identically and costs nothing extra; only a region that fails and
+    ends in `:?` is reparsed without the suffix."""
+    val idx = parse_interpolation_fragment_at(inner, base_start, base_line, base_col)
+    if idx >= 0:
+        return (idx, false)
+    val operand = interpolation_debug_format_operand(inner)
+    if operand == "":
+        return (idx, false)
+    val operand_idx = parse_interpolation_fragment_at(operand, base_start, base_line, base_col)
+    (operand_idx, operand_idx >= 0)
+
+@allow(primitive_api)  # reason: raw string-literal value scanned per flat AST region
+pub fn interpolation_region_debug_flags(value: text) -> [bool]:
+    """One flag per top-level interpolation region of a promoted
+    EXPR_INTERPOLATED_STRING value: true for a `{x:?}` debug region. The
+    promoted value keeps every interpolating region VERBATIM (literalized
+    regions are brace-doubled and skipped here), so the flags line up with
+    the part list. Same scan as parse_string_interpolation_regions: doubled
+    braces are escapes and quotes inside a region hide braces. A region that
+    parses as written is never stripped there, and no expression ends in
+    `:?`, so the suffix alone identifies the debug form."""
+    var flags: [bool] = []
+    if not value.contains(":?"):
+        return flags
+    var depth = 0
+    var inner_start = -1
+    var quote = ""
+    var escaped = false
+    var i = 0
+    val n = value.len()
+    while i < n:
+        val ch = value[i:i + 1]
+        val next = if i + 1 < n: value[i + 1:i + 2] else: ""
+        if depth == 0 and ch == "{{" and next == "{{":
+            i = i + 1
+        elif depth == 0 and ch == "}}" and next == "}}":
+            i = i + 1
+        elif depth == 0 and ch == "{{":
+            depth = 1
+            inner_start = i + 1
+            quote = ""
+            escaped = false
+        elif depth > 0 and quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == quote:
+                quote = ""
+        elif depth > 0 and (ch == "\"" or ch == "'"):
+            quote = ch
+        elif depth > 0 and ch == "{{":
+            depth = depth + 1
+        elif depth > 0 and ch == "}}":
+            depth = depth - 1
+            if depth == 0:
+                flags.push(interpolation_debug_format_operand(value[inner_start:i]) != "")
+        i = i + 1
+    flags
+
+fn decode_interpolation_brace_escapes(value: text) -> text:
+    # Fast path (perf, exact): this function only ever rewrites `{{` -> `{` and
+    # `}}` -> `}`. A value carrying neither doubled brace decodes to itself, so
+    # entering the scanner is pure waste for the overwhelming majority of
+    # string literals. Measured 2026-08-21: the old loop ran over every plain
+    # literal and grew `result + ch` once per character. The slow path below
+    # keeps untouched source spans and joins once, so brace-bearing inputs no
+    # longer retain that quadratic accumulator-copy term. See
+    # doc/08_tracking/bug/frontend_parse_per_file_cost_2026-08-21.md
+    # Each '{{' / '}}' in a double-quoted literal decodes to one brace, so spell
+    # two consecutive braces as "{{{{" / "}}}}".
+    if not (value.contains("{{{{") or value.contains("}}}}")):
+        return value
+    # Every index here is a code point (`len()`, `value[i:i+1]`), so the
+    # chunks are cut with `[a:b]` too: byte-offset `substring` split a
+    # multibyte character that precedes a brace into invalid UTF-8
+    # (nonascii_interpolation_byte_char_slice_cache_store_2026-11-13).
+    var chunks: [text] = []
+    var copied_until = 0
+    var i = 0
+    val n = value.len()
+    while i < n:
+        val ch = value[i:i + 1]
+        val next = if i + 1 < n: value[i + 1:i + 2] else: ""
+        if ch == "{{" and next == "{{":
+            chunks.push(value[copied_until:i])
+            chunks.push("{{")
+            i = i + 2
+            copied_until = i
+        elif ch == "}}" and next == "}}":
+            chunks.push(value[copied_until:i])
+            chunks.push("}}")
+            i = i + 2
+            copied_until = i
+        else:
+            i = i + 1
+    chunks.push(value[copied_until:n])
+    chunks.join("")
+
+# W-STR-BRACE-001 (seed parity: parser/src/lexer/strings.rs BRACE_WARNING_CODE).
+# A `{...}` in a string literal that is not a valid interpolation keeps its
+# verbatim-literal value but records this warning. Staged as a warning; ratchet
+# to an error here and in the seed (follow-up bug
+# string_interp_malformed_brace_warning_to_error_2026-11-09).
+var interp_brace_warnings: [text] = []
+var interp_brace_warnings_dirty: bool = false
+
+@unsafe(reason: "raw transient-owner promotion; false is provider failure", capabilities: [ffi])
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _interp_brace_promote_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _interp_brace_promote_raw<T>(value: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote(value)
+
+@allow(primitive_api)  # reason: transient-owner promotion returns bool provider status
+pub fn interp_brace_warnings_promote_transient_owner() -> bool:
+    var interp_ok = true
+    if interp_brace_warnings_dirty:
+        interp_ok = _interp_brace_promote_raw(interp_brace_warnings)
+        if interp_ok:
+            interp_brace_warnings_dirty = false
+    val lexer_ok = core_lexer_brace_warnings_promote_transient_owner()
+    interp_ok and lexer_ok
+
+pub fn interp_brace_warnings_reset() -> ():
+    interp_brace_warnings = []
+    interp_brace_warnings_dirty = false
+    core_lexer_brace_warnings_reset()
+
+pub fn interpolation_drain_lexer_brace_warnings() -> ():
+    val warnings = core_lexer_brace_warnings_drain()
+    if warnings.len() > 0:
+        var wi = 0
+        while wi < warnings.len():
+            interp_brace_warnings.push(warnings[wi])
+            wi = wi + 1
+        interp_brace_warnings_dirty = true
+
+pub fn interp_brace_warning_count() -> i64: interp_brace_warnings.len()
+
+pub fn interp_brace_warning_at(idx: i64) -> text: interp_brace_warnings[idx]
+
+pub fn interpolation_note_malformed_region(region: text) -> ():
+    # Spelled via char codes: an ordinary literal's `{{` is itself an escape.
+    val ob = char_from_code(123)
+    val cb = char_from_code(125)
+    interp_brace_warnings.push("W-STR-BRACE-001: " + region + " in string literal is not a valid interpolation and is kept as literal text; use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb)
+    interp_brace_warnings_dirty = true
+
+@allow(primitive_api)  # reason: raw parser diagnostic counters
+pub fn interpolation_note_debug_flag_mismatch(flag_count: i64, part_count: i64) -> ():
+    """A `:?` debug-flag scan that disagrees with the part list: the flags
+    cannot be aligned, so the debug form is not applied. Never silent (TODO
+    892): recorded AND printed to stderr, since the brace-warning list has no
+    reader outside specs."""
+    val message = "W-STR-DEBUG-FMT-001: debug-region scan found {flag_count} region(s) but the string has {part_count} interpolation part(s); the :? debug form is ignored for this string"
+    interp_brace_warnings.push(message)
+    interp_brace_warnings_dirty = true
+    eprint(message)
+
+@allow(primitive_api)  # reason: per-region debug flags from interpolation_region_debug_flags
+pub fn interpolation_debug_flags_any(flags: [bool]) -> bool:
+    """True when at least one `{x:?}` region was found."""
+    for flag in flags:
+        if flag:
+            return true
+    false
+
+pub fn interpolation_literalize_region(region: text) -> text:
+    """Double every brace of a `{...}` region (outer braces included) so the
+    depth-0 `{{` / `}}` escape rule of every segment splitter reads it back as
+    exactly the original literal text."""
+    # Spelled via char codes: inside an ordinary string literal `{{` is itself
+    # the escape for ONE brace, so a literal "{{" would read back as "{".
+    val open_brace = char_from_code(123)
+    val close_brace = char_from_code(125)
+    region.replace(open_brace, open_brace + open_brace).replace(close_brace, close_brace + close_brace)
+
+fn parse_string_interpolation_parts(value: text) -> [i64]:
+    # Parts only; see parse_string_interpolation_regions for the literalized
+    # text that must accompany them when promoting a literal.
+    val (_rewritten, parts) = parse_string_interpolation_regions(value)
+    parts
+
+pub fn parse_string_interpolation_regions(value: text, literal_span: i64 = -1) -> (text, [i64]):
+    """Region-only interpolation (seed parity: parser/src/expressions/primary/
+    literals.rs, Rust test a_valid_hole_next_to_css_text_still_interpolates).
+
+    Returns `(rewritten, parts)`. A region that is not a clean single
+    expression (CSS/regex text such as `{ color: red; }`) is literalized ALONE:
+    its braces are doubled in `rewritten` so the evaluator's segment splitter
+    keeps it verbatim, while valid neighbouring regions still interpolate.
+    Until 2026-09-27 one bad region literalized the WHOLE string, diverging from
+    the seed (owner ruling 2026-09-27). An unbalanced string stays wholly
+    literal: `(value, [])`.
+
+    `literal_span` (a span-pool id of the literal token, opening quote) rebases
+    each region's spans onto the module source; without it they stay
+    fragment-relative (start 0, line 1, col 1).
+    """
+    # Fast path (perf, exact): every branch of the scanner below is gated on
+    # seeing a `{` or a `}`. A literal with neither cannot produce a part and
+    # cannot leave `depth != 0`, so it always returns no parts -- reached here
+    # without the per-character `value[i:i+1]` substring allocations.
+    if not (value.contains("{{") or value.contains("}}")):
+        return (value, [])
+    var parts: [i64] = []
+    var chunks: [text] = []
+    var copied_until = 0
+    var depth = 0
+    var inner_start = -1
+    var quote = ""
+    var escaped = false
+    # Code-point indices throughout (`len()`, `value[i:i+1]`), so every cut
+    # below is `[a:b]`, never byte-offset `substring`
+    # (nonascii_interpolation_byte_char_slice_cache_store_2026-11-13).
+    var i = 0
+    val n = value.len()
+    while i < n:
+        val ch = value[i:i + 1]
+        val next = if i + 1 < n: value[i + 1:i + 2] else: ""
+        if depth == 0 and ch == "{{" and next == "{{":
+            i = i + 1
+        elif depth == 0 and ch == "}}" and next == "}}":
+            i = i + 1
+        elif depth == 0 and ch == "{{":
+            depth = 1
+            inner_start = i + 1
+            quote = ""
+            escaped = false
+        elif depth > 0 and quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == quote:
+                quote = ""
+        elif depth > 0 and (ch == "\"" or ch == "'"):
+            quote = ch
+        elif depth > 0 and ch == "{{":
+            depth = depth + 1
+        elif depth > 0 and ch == "}}":
+            depth = depth - 1
+            if depth == 0:
+                # The old scanner appended one one-character substring at a
+                # time (`inner = inner + ch`), reallocating/copying the growing
+                # fragment quadratically. The matching indices already delimit
+                # the exact same text, including nested braces, so materialize
+                # it once at the completed-region boundary.
+                val inner = value[inner_start:i]
+                var part = -1
+                if literal_span >= 0 and span_is_valid(literal_span):
+                    # Region base: literal CHAR start + quote + code-point index
+                    # into the value; pool spans record CHAR offsets.
+                    # `{x:?}` parses its operand; the bridge re-derives the
+                    # flag from the verbatim region (interpolation_region_debug_flags).
+                    val (formatted_part, _is_debug) = parse_interpolation_fragment_formatted_at(inner, span_start(literal_span) + 1 + inner_start,
+                        span_line(literal_span), span_col(literal_span) + 1 + inner_start)
+                    part = formatted_part
+                else:
+                    val (formatted_part, _is_debug) = parse_interpolation_fragment_formatted_at(inner, 0, 0, 0)
+                    part = formatted_part
+                if part < 0:
+                    interpolation_note_malformed_region(value[inner_start - 1:i + 1])
+                    chunks.push(value[copied_until:inner_start - 1])
+                    chunks.push(interpolation_literalize_region(
+                        value[inner_start - 1:i + 1]))
+                    copied_until = i + 1
+                else:
+                    parts.push(part)
+        i = i + 1
+    if depth != 0:
+        interpolation_note_malformed_region(value[inner_start - 1:n])
+        return (value, [])
+    if copied_until == 0:
+        return (value, parts)
+    chunks.push(value[copied_until:n])
+    (chunks.join(""), parts)
+
+@allow(primitive_api)  # reason: flat AST expression start index for placeholder expansion
+pub fn expand_interpolated_placeholder_call_args(start_expr: i64) -> ():
+    """Driver/native-build counterpart of expand_string_interpolations() +
+    transform_interpolated_placeholder_args().
+
+    The driver path (parse_full_frontend -> parse_and_build_module_scoped) never
+    calls expand_string_interpolations(); it leaves every string literal opaque
+    and sub-parses interpolation regions much later in the flat->rich bridge
+    (flat_bridge_build_string_interps). That means a call argument like
+    `params.map("({_.0} : {_.1})")` never becomes an EXPR_INTERPOLATED_STRING
+    while the placeholder transform can still see it, so the `_` identifiers
+    minted for its regions survive into HIR as `unresolved name: _`.
+    See doc/08_tracking/bug/placeholder_lambda_fix_missed_driver_native_build_parse_path_2026-08-09.md
+
+    Promote ONLY those string literals that are (a) direct call arguments and
+    (b) contain a placeholder in an interpolation region, then run the existing
+    transform over them. Every other string literal is left untouched so the
+    broad StringLit-with-Interpolation-parts representation the bridge relies on
+    is not disturbed.
+    """
+    var promoted = false
+    var idx = start_expr
+    while idx < expr_count():
+        val tag = expr_get_tag(idx)
+        if (tag == EXPR_CALL or tag == EXPR_METHOD_CALL):
+            val args = expr_get_args(idx)
+            var i = 0
+            while i < args.len():
+                val a = args[i]
+                if (a >= 0 and expr_get_tag(a) == EXPR_STRING_LIT and
+                        expr_get_int(a) == 0 and expr_get_str(a).contains("_")):
+                    si_stat_ph_args_seen = si_stat_ph_args_seen + 1
+                    val value = expr_get_str(a)
+                    # PERF (exact): the ONLY outcome this walk acts on is
+                    # `expr_has_placeholder(part)`, and a placeholder is spelled
+                    # `_`, `_1`, `_2`, ... -- it cannot exist in a literal that
+                    # contains no `_` character at all. Without this guard every
+                    # plain call-argument string literal in the module paid a
+                    # full `lex_init_with_path` + `parse_expr` SUB-PARSE per
+                    # `{...}` region, whose freshly minted nodes then extended
+                    # `expr_count()` and were themselves re-walked by this very
+                    # loop -- the superlinear term measured 2026-08-21 (a 34x
+                    # larger file cost 176x more in this phase). See
+                    # doc/08_tracking/bug/frontend_parse_per_file_cost_2026-08-21.md
+                    val (rewritten, parts) = parse_string_interpolation_regions(value, expr_get_span(a))
+                    if parts.len() > 0:
+                        var has_ph = false
+                        var p = 0
+                        while p < parts.len():
+                            if expr_has_placeholder(parts[p]):
+                                has_ph = true
+                            p = p + 1
+                        if has_ph:
+                            expr_promote_interpolated_string(a, rewritten, parts)
+                            promoted = true
+                i = i + 1
+        idx = idx + 1
+    if promoted:
+        transform_interpolated_placeholder_args(start_expr)
+
+fn expand_string_interpolations_with_placeholder_receipt(start_expr: i64) -> bool:
+    interpolation_drain_lexer_brace_warnings()
+    var has_placeholder_ident = false
+    var idx = start_expr
+    while idx < expr_count():
+        si_stat_nodes_walked = si_stat_nodes_walked + 1
+        val tag = expr_get_tag(idx)
+        if not has_placeholder_ident and tag == EXPR_IDENT and placeholder_ident_name(expr_get_str(idx)):
+            has_placeholder_ident = true
+        elif tag == EXPR_STRING_LIT and expr_get_int(idx) == 0:
+            si_stat_literals_seen = si_stat_literals_seen + 1
+            val value = expr_get_str(idx)
+            val (rewritten, parts) = parse_string_interpolation_regions(value, expr_get_span(idx))
+            if parts.len() > 0:
+                expr_promote_interpolated_string(idx, rewritten, parts)
+            else:
+                expr_mark_string_processed(
+                    idx, decode_interpolation_brace_escapes(rewritten)
+                )
+        idx = idx + 1
+    has_placeholder_ident
+
+pub fn expand_string_interpolations(start_expr: i64) -> ():
+    val _has_placeholder = expand_string_interpolations_with_placeholder_receipt(start_expr)

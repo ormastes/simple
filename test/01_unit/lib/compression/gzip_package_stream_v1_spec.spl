@@ -1,0 +1,90 @@
+# AUTHORED_UNRUN: dynamic/stored/fixed stream decoding; optional headers remain separate.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.compression.gzip.package_stream_v1.{GzipPackageStreamV1, GzipStreamStepV1, GzipStreamErrorV1}
+use std.common.compress.gzip.{gzip_compress}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+
+# Independent RFC1952 fixture: fixed DEFLATE "abc", CRC352441c2, ISIZE3.
+fn _gzip_abc_wire() -> [u8]:
+    [31u8,139u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,3u8,75u8,76u8,74u8,6u8,0u8,194u8,65u8,36u8,53u8,3u8,0u8,0u8,0u8]
+
+fn _stream_fixture(wire: [u8], limit: i64, output_chunk: i64) -> Result<[u8], GzipStreamErrorV1>:
+    var decoder = GzipPackageStreamV1.create(limit)?
+    var output: [u8] = []
+    var position = 0
+    var ended = false
+    while true:
+        match decoder.pull(output_chunk)?:
+            case GzipStreamStepV1.Output(bytes):
+                expect(bytes.len()).to_be_less_than(output_chunk + 1)
+                for byte in bytes: output.push(byte)
+            case GzipStreamStepV1.NeedInput:
+                if position < wire.len():
+                    decoder.feed([wire[position]])?
+                    position = position + 1
+                elif not ended:
+                    decoder.finish_input()?
+                    ended = true
+                else:
+                    panic("Decoder requested input after EOF")
+            case GzipStreamStepV1.Finished(receipt):
+                expect(ended).to_be(true)
+                expect(receipt.compressed_bytes).to_equal(wire.len())
+                expect(receipt.expanded_bytes).to_equal(output.len())
+                expect(decoder.history.len()).to_equal(32768)
+                expect(decoder.input.len()).to_be_less_than(16385)
+                return Ok(output)
+
+describe "bounded incremental package gzip profile":
+    it "decodes an independent fixed fixture one input byte and one output byte at a time":
+        expect(_stream_fixture(_gzip_abc_wire(), 3, 1).unwrap()).to_equal([97u8,98u8,99u8])
+
+    it "streams the current Simple fixed writer with overlapping copies and wrapped history":
+        var data: [u8] = []
+        for index in 0..33000: data.push((index % 7) as u8)
+        expect(_stream_fixture(gzip_compress(data), data.len(), 17).unwrap()).to_equal(data)
+
+    it "decodes stored blocks and an empty fixed member":
+        # BFINAL=1 stored LEN3 NLENfffc, payloadabc, RFC1952 footer.
+        val stored = [31u8,139u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,3u8,1u8,3u8,0u8,252u8,255u8,97u8,98u8,99u8,194u8,65u8,36u8,53u8,3u8,0u8,0u8,0u8]
+        expect(_stream_fixture(stored, 3, 2).unwrap()).to_equal([97u8,98u8,99u8])
+        expect(_stream_fixture(gzip_compress([]), 0, 1).unwrap().len()).to_equal(0)
+
+    it "distinguishes footer corruption, truncation, expansion cap and trailing members":
+        var corrupt = _gzip_abc_wire()
+        corrupt[15] = 0u8
+        expect(_stream_fixture(corrupt, 3, 2).unwrap_err()).to_equal(GzipStreamErrorV1.CrcMismatch)
+        var short: [u8] = []
+        val wire = _gzip_abc_wire()
+        for index in 0..wire.len() - 1: short.push(wire[index])
+        expect(_stream_fixture(short, 3, 2).unwrap_err()).to_equal(GzipStreamErrorV1.Truncated)
+        expect(_stream_fixture(wire, 2, 2).unwrap_err()).to_equal(GzipStreamErrorV1.ExpandedLimit)
+        var trailing = _gzip_abc_wire()
+        trailing.push(0u8)
+        expect(_stream_fixture(trailing, 3, 2).unwrap_err()).to_equal(GzipStreamErrorV1.TrailingBytes)
+
+    it "refuses unsupported profiles explicitly and enforces input backpressure without losing state":
+        var optional = _gzip_abc_wire()
+        optional[3] = 8u8
+        expect(_stream_fixture(optional, 3, 2).unwrap_err()).to_equal(GzipStreamErrorV1.UnsupportedProfile)
+        var reader = GzipPackageStreamV1.create(0).unwrap()
+        var oversized: [u8] = []
+        for index in 0..8193: oversized.push(0u8)
+        expect(reader.feed(oversized).unwrap_err()).to_equal(GzipStreamErrorV1.InputBackpressure)
+        expect(reader.input_total).to_equal(0)
+
+    it "decodes an independent zlib dynamic vector across every single-byte input boundary":
+        # zlib 1.3.1 gzip level6, repeated ASCII sentence, BTYPE2.
+        val wire = [31u8,139u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,10u8,237u8,202u8,203u8,17u8,130u8,48u8,20u8,0u8,192u8,187u8,85u8,188u8,10u8,172u8,38u8,13u8,160u8,6u8,84u8,208u8,72u8,0u8,63u8,84u8,15u8,109u8,56u8,179u8,231u8,221u8,116u8,205u8,49u8,46u8,183u8,115u8,31u8,167u8,90u8,62u8,207u8,104u8,203u8,55u8,238u8,203u8,227u8,53u8,69u8,121u8,231u8,26u8,243u8,206u8,67u8,179u8,254u8,226u8,82u8,186u8,227u8,33u8,201u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,242u8,127u8,230u8,13u8,4u8,198u8,89u8,24u8,40u8,35u8,0u8,0u8]
+        val expected = "The quick brown fox jumps over the lazy dog.\n".repeat(200)
+        expect(_stream_fixture(wire, 9000, 31).unwrap()).to_equal(text_to_bytes_linear(expected))
+
+    it "distinguishes truncated dynamic headers from invalid alphabet counts":
+        val short = [31u8,139u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,3u8,5u8]
+        expect(_stream_fixture(short, 100, 4).unwrap_err()).to_equal(GzipStreamErrorV1.Truncated)
+        # HLIT31 is reserved (288 literal symbols); no alphabet can repair it.
+        var invalid = short
+        invalid[10] = 253u8
+        invalid.push(0u8)
+        invalid.push(0u8)
+        expect(_stream_fixture(invalid, 100, 4).unwrap_err()).to_equal(GzipStreamErrorV1.MalformedDeflate)

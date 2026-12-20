@@ -1,0 +1,79 @@
+# Standalone qualification entry. This is deliberately outside the ordinary
+# runner and daemon. Supply the two absolute executable paths, four planning
+# identities and expected sha256: digest before the explicit argument boundary.
+use app.test_runner_new.trace_parent_session.{run_trace_parent_session_persisted}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource}
+use app.test_runner_new.trace_git_tree.{trace_git_relative_file}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args, test_args_validation_error}
+use app.io.env_ops.{cwd, env_vars}
+use std.common.fs.host_path.{host_path_is_absolute}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use app.test_runner_new.trace_qualification_receipt.{trace_qualification_receipt}
+use std.sffi.cli_args.{cli_get_args}
+
+fn qualification_intent(args: [text], directory: text, environment: [(text, text)]) -> Result<TraceWorkerSessionIntent, text>:
+    if args.len() < 10 or args[0] != "--qualify-trace-parent" or args[8] != "--":
+        return Err("expected --qualify-trace-parent WORKER DB_CLI SUBJECT EXPECTATION LANE SHARD sha256:HEX -- OPTIONS SPEC")
+    if not host_path_is_absolute(args[1]) or not host_path_is_absolute(args[2]):
+        return Err("qualification requires absolute worker and DB CLI paths")
+    for index in 3..7:
+        if args[index].trim() == "" or args[index].trim() != args[index]:
+            return Err("missing or padded trace planning identity")
+    val raw = args[9:args.len()]
+    val parsed = parse_private_sdn_worker_args(raw, false)?
+    val error = test_args_validation_error(parsed.forwarded_args)
+    if error != "": return Err(error)
+    val options = parse_test_args(parsed.forwarded_args)
+    val path = options.path
+    if options.list or options.no_db or options.fork_mode or options.paths.len() != 1 or
+            not path.ends_with("_spec.spl") or not trace_git_relative_file(path) or path.starts_with("-"):
+        return Err("qualification requires one persisted, repository-relative, non-fork SSpec entry")
+    val bytes = file_read_regular_no_follow_bounded_bytes(directory + "/" + path, 1048576)?
+    val digest = "sha256:" + sha256_u8_hex(bytes)
+    if bytes.len() == 0 or digest != args[7]:
+        return Err("qualification source does not match the selected digest")
+    val content = validated_utf8_bytes_to_text_linear(bytes)?
+    val source = TraceSpecSource(path: path, content: content, source_sha256: digest)
+    Ok(TraceWorkerSessionIntent(subject_id: args[3], expectation_id: args[4],
+        lane_id: args[5], shard_id: args[6], source: source, executable: args[1],
+        args: raw, directory: directory, environment: environment))
+
+fn qualify_trace_parent(args: [text]) -> Result<i64, text>:
+    val snapshot = unsafe(capabilities: [ffi]): env_vars()
+    if not snapshot.?: return Err("trace qualification environment unavailable")
+    qualify_trace_parent_in(args, cwd(), snapshot ?? [])
+
+# Shared with the public `test` gate, which passes the environment it
+# snapshotted before the runner mutated its own process environment.
+# reason: process exit code and argv/directory text mirror the CLI entry contract
+@allow(primitive_api)
+pub fn qualify_trace_parent_in(args: [text], directory: text, environment: [(text, text)]) -> Result<i64, text>:
+    val intent = qualification_intent(args, directory, environment)?
+    val saved = run_trace_parent_session_persisted(intent, args[2])?
+    val (receipt, exit_code) = trace_qualification_receipt(saved)
+    print receipt
+    Ok(exit_code)
+
+fn main() -> i64:
+    val argv = cli_get_args()
+    if argv.len() < 2: return 2
+    # Accept the standalone binary and the exact source-launch prefixes.
+    # Never scan forwarded spec arguments for a second entry marker.
+    var start = 1
+    val entry = "src/app/test_runner_new/trace_qualification_main.spl"
+    if argv[1] == "run" or argv[1] == "interpreter":
+        if argv.len() < 3: return 2
+        start = 2
+    if argv[start] == entry or argv[start].ends_with("/" + entry):
+        start = start + 1
+    elif start == 2:
+        return 2
+    match qualify_trace_parent(argv[start:argv.len()]):
+        case Ok(code): code
+        case Err(reason):
+            eprint "Trace qualification error: {reason}"
+            2

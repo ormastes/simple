@@ -1,0 +1,265 @@
+# Native qualification probe exercising all Simple Developer Server Milestones 1-8.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.contracts.security.authority_v1.{
+    AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation,
+    RealmId, PrincipalId, DeviceId, SessionId
+}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1, devhub_project_resource_v1}
+use app.mail_server.delivery_state_v1.{MailDeliveryStateV1}
+use app.dev_server.types_v1.{
+    DeploymentProfileKindV1, PackageShapeKindV1, ComponentKindV1, SingletonScopeV1,
+    TransactionModeV1, InvocationEnvelopeV1
+}
+use app.dev_server.policy_v1.{DEV_SERVER_POLICY_PATH_V1, load_dev_server_policy_v1}
+use app.dev_server.swa_archive_host_v1.{
+    SwaDescriptorV1, SwaAssetFileV1, HttpRouteRequestV1, HostedSwaRouterV1,
+    build_canonical_swa_bytes_v1, build_legacy_webapp_swa_bytes_v1,
+    build_conflicting_swa_bytes_v1, inspect_swa_bytes_v1
+}
+use app.dev_server.managed_service_server_v1.{ServiceManifestV1, ComponentDescriptorV1, ManagedServiceHostV1}
+use app.dev_server.identity_and_devhub_v1.{
+    validate_ssod_deployment_keys_v1, link_upstream_account_v1,
+    authorize_devhub_project_action_v1, DevHubConnectorHostV1, ProviderBindingRecordV1,
+    canonical_operation_catalog_v1
+}
+use app.dev_server.project_services_v1.{
+    make_committed_journal_frame_v1, make_torn_journal_frame_v1, replay_textual_journal_v1,
+    IndexDocumentV1, AuthorizedIndexViewV1, HostedTrackerServiceV1, HostedWikiServiceV1,
+    TraceEvidenceCaseV1, evaluate_caret_trace_rollup_v1
+}
+use app.dev_server.scv_and_orchestrator_v1.{SupervisedScvQueueServiceV1, OrchestratorControlServiceV1}
+use app.dev_server.files_and_mail_v1.{HostedFileServiceV1, HostedMailServiceV1}
+use app.dev_server.collaboration_and_ops_v1.{
+    HostedMessengerGatewayV1, HostedMeetingControlV1,
+    compute_gateway_cluster_nodes_v1, MessengerScaleReceiptV1, evaluate_messenger_scale_gate_v1,
+    MeetingScaleReceiptV1, evaluate_meeting_scale_gate_v1,
+    create_and_verify_13_owner_restore_v1, create_and_verify_13_owner_restore_payloads_v1
+}
+use app.dev_server.spk_service_package_v1.{
+    SpkPackageDescriptorV1, build_spk_package_bytes_v1, inspect_spk_bytes_v1
+}
+use app.dev_server.api_router_v1.{ApiHttpRequestV1, DevServerApiRouterV1}
+use app.dev_server.devhub_client_v1.{DevHubClientConfigV1, DevHubSimpleServerClientV1}
+use std.nogc_sync_mut.archive.zip.{zip_text_file}
+
+fn _fail(msg: text) -> i64:
+    print "FAIL: {msg}"
+    1
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.contains("--deliberate-red"):
+        return _fail("deliberate negative-control trigger")
+
+    val pol = match load_dev_server_policy_v1(DEV_SERVER_POLICY_PATH_V1):
+        case Ok(v): v
+        case Err(e): return _fail("policy load: " + e)
+    if not pol.ok or pol.profile_count != 4 or pol.checkpoint_owner_count != 13:
+        return _fail("policy counts mismatch")
+
+    # SWA descriptor precedence & conflict guard
+    val d1 = SwaDescriptorV1(app_id: "devhub", version: "1.0.0", mount_path: "/app/devhub", default_locale: "en", entry_module: "app/devhub/home")
+    val d2 = SwaDescriptorV1(app_id: "devhub", version: "2.0.0", mount_path: "/app/other", default_locale: "en", entry_module: "app/devhub/home")
+    val c_swa = build_canonical_swa_bytes_v1(d1, "name: devhub\n", ["app/devhub/home"], [SwaAssetFileV1(rel_path: "index.html", content: "ok")], "")
+    val l_swa = build_legacy_webapp_swa_bytes_v1(d1, [SwaAssetFileV1(rel_path: "index.html", content: "ok")])
+    if inspect_swa_bytes_v1(c_swa).unwrap().descriptor_source != "canonical_descriptor_sdn":
+        return _fail("canonical swa source mismatch")
+    if inspect_swa_bytes_v1(l_swa).unwrap().descriptor_source != "legacy_webapp_sdn":
+        return _fail("legacy swa source mismatch")
+    if inspect_swa_bytes_v1(build_conflicting_swa_bytes_v1(d1, d2)).is_ok():
+        return _fail("conflicting swa allowed")
+
+    var router = HostedSwaRouterV1.new()
+    val _m = router.mount_from_bytes("127.0.0.1", 3, c_swa, ["issues"], 64).unwrap()
+    if router.dispatch(HttpRouteRequestV1(origin: "127.0.0.1", method: "GET", path: "/app/devhub/META-SWA/descriptor.sdn", session_id: "s1", csrf_header: "", csrf_expected: "", body: "", cancelled: false, has_project_access: true)).status != 403:
+        return _fail("META-SWA exposed")
+
+    # Managed service host
+    var host = ManagedServiceHostV1.new("single_team")
+    val _inst = host.install_package(ServiceManifestV1(
+        service_id: "trk", shape: PackageShapeKindV1.ServiceSpk, archive_ext: "spk",
+        generation: 1, min_host_abi: "1.0", executable_entry: "tracker.edit",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "s1", migration_compatible: true
+    ), "var/trk").unwrap()
+    val _dep = host.deploy_component(ComponentDescriptorV1(
+        component_id: "tracker.edit", interface_version: "1.0.0", kind: ComponentKindV1.StatelessRequest,
+        singleton_scope: SingletonScopeV1.ProcessScope, tx_mode: TransactionModeV1.JoinOrStart,
+        data_owner: "tracker", max_concurrent_per_tenant: 8, max_queue_retries: 2,
+        permitted_callers: ["alice"], swa_ref: "devhub", cli_ref: "devhub issue"
+    ), 1, "var/trk").unwrap()
+    val o_local = host.invoke_component(InvocationEnvelopeV1(
+        transport: "local", caller_principal: "alice", realm: "r", project_id: "p", tenant_id: "t",
+        interface_version: "1.0.0", operation_id: "op1", component_id: "tracker.edit",
+        partition_key: "i1", occurrence_id: "", idempotency_key: "k1", correlation_id: "c1",
+        deadline_ms: 0, now_ms: 100, expected_revision: 0, cancelled: false,
+        existing_tx_owner: "", lease_generation: 1, payload: "x"
+    ))
+    val o_cross = host.invoke_component(InvocationEnvelopeV1(
+        transport: "http", caller_principal: "alice", realm: "r", project_id: "p", tenant_id: "t",
+        interface_version: "1.0.0", operation_id: "op2", component_id: "tracker.edit",
+        partition_key: "i1", occurrence_id: "", idempotency_key: "k2", correlation_id: "c2",
+        deadline_ms: 0, now_ms: 100, expected_revision: 1, cancelled: false,
+        existing_tx_owner: "wiki", lease_generation: 1, payload: "y"
+    ))
+    if not o_local.ok or o_cross.error_code != "TX_CROSS_OWNER_FORBIDDEN":
+        return _fail("managed tx boundary failed")
+    val o_unauth = host.invoke_component(InvocationEnvelopeV1(
+        transport: "http", caller_principal: "mallory", realm: "r", project_id: "p", tenant_id: "t",
+        interface_version: "1.0.0", operation_id: "op1", component_id: "tracker.edit",
+        partition_key: "i1", occurrence_id: "", idempotency_key: "k1", correlation_id: "c-u",
+        deadline_ms: 0, now_ms: 100, expected_revision: 0, cancelled: false,
+        existing_tx_owner: "", lease_generation: 1, payload: "x"
+    ))
+    if o_unauth.error_code != "CALLER_NOT_PERMITTED":
+        return _fail("unauthorized operation_id replay allowed")
+    if host.deploy_component(ComponentDescriptorV1(
+        component_id: "ext.proc", interface_version: "1.0.0", kind: ComponentKindV1.ExternalProcess,
+        singleton_scope: SingletonScopeV1.ProcessScope, tx_mode: TransactionModeV1.JoinOrStart,
+        data_owner: "media", max_concurrent_per_tenant: 1, max_queue_retries: 1,
+        permitted_callers: ["alice"], swa_ref: "", cli_ref: ""
+    ), 1, "").is_ok():
+        return _fail("external process allowed direct tx")
+
+    # Identity & DevHub
+    var fix_seed: [u8] = []
+    var i: i64 = 0
+    while i < 32:
+        fix_seed.push(((11 + i * 7) % 256).to_u8())
+        i = i + 1
+    if validate_ssod_deployment_keys_v1(DeploymentProfileKindV1.SingleTeam, "k1", fix_seed, "rk1").is_ok():
+        return _fail("hosted fixture seed allowed")
+    if link_upstream_account_v1("alice", "a@b", "a@b", "github", "g1", false, 1).is_ok():
+        return _fail("email-only link allowed")
+    if canonical_operation_catalog_v1().len() != 9:
+        return _fail("operation catalog count mismatch")
+
+    var conn = DevHubConnectorHostV1.new(true)
+    conn.register_binding(ProviderBindingRecordV1(
+        tenant_id: "t", project_id: "p", resource_kind: "issue", local_id: "I1",
+        provider_id: "github", installation_id: "inst", remote_id: "1",
+        local_revision: 1, remote_revision: 1, last_source_op_id: "op-loop", sync_direction: "bi"
+    ))
+    if conn.ingest_webhook("w1", true, "t|p|issue|I1|github", 2, "op-loop").unwrap() != "LOOP_SUPPRESSED:op-loop":
+        return _fail("loop suppression failed")
+
+    var wiki = HostedWikiServiceV1.new()
+    val wp = wiki.create_page("project", "Guide", "# Guide", ["alice"]).unwrap()
+    if wiki.read_page(wp.page_id, "bob").is_ok():
+        return _fail("wiki read ACL bypassed")
+
+    # Journal, ACL index, Tracker, Wiki, Caret
+    val jrep = replay_textual_journal_v1([
+        make_committed_journal_frame_v1(1, "R1", 0, "m1", "a"),
+        make_torn_journal_frame_v1(2, "R1", 1, "m2", "b", true)
+    ])
+    if jrep.committed_count != 1 or jrep.truncated_tail_count != 1:
+        return _fail("journal torn-tail recovery failed")
+    val tr_roll = evaluate_caret_trace_rollup_v1("REQ-1", [
+        TraceEvidenceCaseV1(req_id: "REQ-1", case_id: "c1", layer: "unit", snapshot_rev: "r1", state: "verified", run_id: "1", assertion_id: "a1"),
+        TraceEvidenceCaseV1(req_id: "REQ-1", case_id: "c2", layer: "sys", snapshot_rev: "r1", state: "planned", run_id: "", assertion_id: "")
+    ])
+    if tr_roll.aggregate_state != "incomplete_planned":
+        return _fail("caret planned guard failed")
+
+    # SCV crash reconcile & Orchestrator
+    var scv = SupervisedScvQueueServiceV1.new()
+    val _a = scv.admit_candidate("repo1", "alice", "req1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", sha256_text("x"), 100).unwrap()
+    val job = scv.claim_tick("w1", 101, 30).unwrap().unwrap()
+    val _cr = scv.execute_remote_write_then_crash_before_ack(job, 102).unwrap()
+    val scv_done = scv.reconcile_and_land_after_restart("w2", 105, 30).unwrap()
+    if scv_done != "published" or scv.remote_writes_for("repo1", "alice", "req1") != 1:
+        return _fail("scv crash reconcile failed")
+
+    # Files & Mail
+    var files = HostedFileServiceV1.new()
+    val u = files.create_multipart_upload("p1", "f.bin", 6, sha256_text("abcdef")).unwrap()
+    val _p1 = files.upload_part(u, 1, "abc", 3).unwrap()
+    val _p2 = files.upload_part(u, 2, "def", 3).unwrap()
+    val fv = files.finalize_upload(u, 2, ["alice"]).unwrap()
+    val _ret = files.attach_retention_evidence(fv.version_id, "EV1").unwrap()
+    if files.delete_file_version(fv.version_id).is_ok():
+        return _fail("retained file deleted")
+    if files.upload_part(u, 1, "ab", 3).is_ok():
+        return _fail("mismatched part byte length allowed")
+
+    var mail = HostedMailServiceV1.new(["alice@acme.lan"])
+    val _ms = mail.submit_message("alice@acme.lan", "d1", "m1", "bob@acme.lan", "body", 100).unwrap()
+    val unc = mail.simulate_post_data_disconnect("d1", "w1", 101).unwrap()
+    val is_unc = match unc.state:
+        case MailDeliveryStateV1.Uncertain: true
+        case _: false
+    if not is_unc:
+        return _fail("mail uncertain failed")
+
+    # Messenger, Meetings, Scale & 13-owner Restore
+    var msg = HostedMessengerGatewayV1.new()
+    msg.add_member("rm1", "alice", "g1")
+    val _sm = msg.send_message("rm1", "alice", "c1", "hi", "").unwrap()
+    msg.revoke_member("rm1", "alice")
+    if msg.read_since("rm1", "alice", 0).error_code != "MEMBERSHIP_REVOKED":
+        return _fail("messenger revoke failed")
+
+    if compute_gateway_cluster_nodes_v1(1200000, 50000, 700, 3) != 38:
+        return _fail("gateway nodes math mismatch")
+    if evaluate_messenger_scale_gate_v1(MessengerScaleReceiptV1(
+        distinct_authenticated_users: 1200000, is_single_room_sum: false, is_socket_only_count: true,
+        distributed_multi_host: true, sends_per_sec: 10000, deliveries_per_sec: 200000,
+        p99_ack_ms: 100, p99_delivery_ms: 200, p99_catchup_ms: 1000, lost_acked_messages: 0
+    )).is_ok():
+        return _fail("socket-only scale gate allowed")
+    if evaluate_meeting_scale_gate_v1(MeetingScaleReceiptV1(
+        profile_mode: "typo_mode", distributed_multi_host: true, decoded_media_viewers: 1000,
+        concurrent_publishers: 1000, p95_join_ms: 2100, p95_audio_ms: 180, max_frame_gap_ms: 420, frozen_bps: 45
+    )).is_ok():
+        return _fail("invalid meeting profile allowed")
+
+    val rest = create_and_verify_13_owner_restore_payloads_v1(
+        "chk-nat", "rev-nat",
+        {"devhub": [100u8, 101u8, 118u8]},
+        {"identity": "1", "files": "2", "meetings": "3", "packages": "4", "service_runtime": "5"},
+        true, true, true, true
+    ).unwrap()
+    if rest.extended_owners_verified.len() != 13 or not rest.workers_released:
+        return _fail("13-owner restore failed")
+
+    # Wave 2: .spk 3-shape package, 9-route REST API router, and bidirectional DevHub client
+    val spk_bytes = build_spk_package_bytes_v1(SpkPackageDescriptorV1(
+        service_id: "trk-svc", shape: PackageShapeKindV1.ServiceSpk, generation: 2,
+        min_host_abi: "1.0", executable_entry: "tracker.issue_edit",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "sec:trk", migration_compatible: true
+    ), [zip_text_file("bin/trk", "exec")]).unwrap()
+    val spk_info = inspect_spk_bytes_v1(spk_bytes).unwrap()
+    if spk_info.shape_code != "service" or spk_info.archive_sha256.byte_len() != 64:
+        return _fail("spk inspect failed")
+
+    var api = DevServerApiRouterV1.new_seeded_local_v1()
+    val api_unauth = api.handle_http("http://127.0.0.1:8780", ApiHttpRequestV1(
+        method: "POST", path: "/v1/projects/simple/issues?dry=0", caller_principal: "",
+        tenant_id: "acme", expected_revision: -1, idempotency_key: "k1", correlation_id: "c1", body: "{\"title\":\"Probe\"}"
+    ))
+    val api_ok = api.handle_http("http://127.0.0.1:8780", ApiHttpRequestV1(
+        method: "POST", path: "/v1/projects/simple/issues", caller_principal: "alice",
+        tenant_id: "acme", expected_revision: -1, idempotency_key: "k2", correlation_id: "c2", body: "{\"title\":\"Probe\"}"
+    ))
+    val api_trace = api.handle_http("http://127.0.0.1:8780", ApiHttpRequestV1(
+        method: "GET", path: "/v1/projects/simple/trace/REQ-SDS-008", caller_principal: "alice",
+        tenant_id: "acme", expected_revision: -1, idempotency_key: "", correlation_id: "c3", body: ""
+    ))
+    val api_wiki_nested = api.handle_http("http://127.0.0.1:8780", ApiHttpRequestV1(
+        method: "PUT", path: "/v1/projects/simple/wiki/Guides/Build", caller_principal: "alice",
+        tenant_id: "acme", expected_revision: 0, idempotency_key: "k3", correlation_id: "c4", body: "{\"markdown\":\"# Build\"}"
+    ))
+    if api_unauth.status != 403 or api_ok.status != 200 or not api_trace.body.contains("incomplete_planned") or api_wiki_nested.status != 200 or not api_wiki_nested.body.contains("simple/Guides/Build"):
+        return _fail("api router probe failed")
+
+    val client = DevHubSimpleServerClientV1.new(DevHubClientConfigV1(
+        host_addr: "127.0.0.1:8780", caller_principal: "alice", session_id: "s1", csrf_token: "tok", timeout_ms: 500
+    ))
+    if client.resolve_operation_or_error("issue.create").is_err() or client.resolve_operation_or_error("bad.op").is_ok():
+        return _fail("client catalog probe failed")
+
+    print "PASS native_qual_probe owners={rest.extended_owners_verified.len()} scv_writes=1 ops=9 nodes=38"
+    0

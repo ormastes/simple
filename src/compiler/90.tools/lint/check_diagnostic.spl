@@ -1,0 +1,311 @@
+# Structured check diagnostics: keep inference payloads until rendering.
+use common.text.{escape_json}
+use compiler.hir.hir.{HirType, HirTypeKind}
+use compiler.types.type_infer_types.{TypeInferError}
+use compiler.common.error_codes.{UNDEFINED_VARIABLE, UNDEFINED_FUNCTION, MODULE_NOT_FOUND, UNDEFINED_TYPE}
+
+# Help for the registered semantic codes, verbatim from the E10xx_HELP strings
+# in src/i18n/strings_semantic.spl (module-private there, so not importable).
+val _UNDEFINED_VARIABLE_HELP = "check the spelling or declare the variable before use"
+val _UNDEFINED_FUNCTION_HELP = "check if the function is defined and imported correctly"
+val _MODULE_NOT_FOUND_HELP = "check the module path and ensure the file exists"
+val _UNDEFINED_TYPE_HELP = "check that the type is defined or imported in this scope"
+
+pub struct CheckDiagnostic:
+    path: text
+    code: text
+    message: text
+    line: i64 = 0
+    column: i64 = 0
+    expected: text = ""
+    found: text = ""
+    help: text = ""
+    severity: text = "error"
+
+pub fn check_type_name(type_: HirType) -> text:
+    match type_.kind:
+        case Int(bits, signed):
+            val prefix = if signed: "i" else: "u"
+            "{prefix}{bits}"
+        case Float(bits): "f{bits}"
+        case Bool: "bool"
+        case Char: "char"
+        case Str: "text"
+        case Unit: "()"
+        case Optional(inner): "{check_type_name(inner)}?"
+        case _: "{type_.kind}"
+
+pub fn check_inference_diagnostic(path: text, error: TypeInferError) -> CheckDiagnostic:
+    val span = error.span()
+    match error:
+        case TypeInferError.Mismatch(expected, found, _):
+            val expected_name = check_type_name(expected)
+            val found_name = check_type_name(found)
+            CheckDiagnostic(path: path, code: "E1003",
+                message: "type mismatch: expected {expected_name}, found {found_name}",
+                line: span.line, column: span.col, expected: expected_name, found: found_name,
+                help: "change the annotation or use a value with the declared type")
+        case TypeInferError.Other(message, _):
+            val e1003_prefix = "error[E1003] "
+            if message.starts_with(e1003_prefix):
+                val help = if message.contains("cannot compare an optional"):
+                    "compare with Some(v), unwrap with ?? <default>, or test presence with .is_some() / .is_none()"
+                else:
+                    ""
+                CheckDiagnostic(path: path, code: "E1003", message: message[e1003_prefix.len():],
+                    line: span.line, column: span.col, help: help)
+            else:
+                CheckDiagnostic(path: path, code: "semantic", message: error.message(),
+                    line: span.line, column: span.col)
+        case _:
+            CheckDiagnostic(path: path, code: "semantic", message: error.message(),
+                line: span.line, column: span.col)
+
+pub fn check_diagnostic_text(diagnostic: CheckDiagnostic) -> text:
+    var rendered = "{diagnostic.path}:{diagnostic.line}:{diagnostic.column}: {diagnostic.severity}[{diagnostic.code}]: {diagnostic.message}"
+    if diagnostic.expected != "":
+        rendered = rendered + "\nexpected: {diagnostic.expected}\nfound:    {diagnostic.found}"
+    if diagnostic.help != "":
+        rendered = rendered + "\n= help: {diagnostic.help}"
+    rendered
+
+pub fn check_diagnostic_json(diagnostic: CheckDiagnostic) -> text:
+    val path = escape_json(diagnostic.path)
+    val code = escape_json(diagnostic.code)
+    val message = escape_json(diagnostic.message)
+    val expected = escape_json(diagnostic.expected)
+    val found = escape_json(diagnostic.found)
+    val help = escape_json(diagnostic.help)
+    "{{\"type\": \"check-diagnostic\", \"severity\": \"{escape_json(diagnostic.severity)}\", \"file\": \"{path}\", \"line\": {diagnostic.line}, \"column\": {diagnostic.column}, \"code\": \"{code}\", \"message\": \"{message}\", \"expected\": \"{expected}\", \"found\": \"{found}\", \"help\": \"{help}\"}}"
+
+# Stable E0002 form of a raw parser error string such as
+# "line 3:1: unexpected token in expression: Dedent ''".
+pub fn check_parser_diagnostic(path: text, raw: text) -> CheckDiagnostic:
+    var rest = raw
+    # parser_expect qualifies diagnostics with the module path. Only strip
+    # the exact path so a different module's error retains its attribution.
+    val prefix = "path {path} "
+    if raw.starts_with("{prefix}line "):
+        rest = raw.substring(prefix.byte_len(), raw.byte_len())
+    var line = 0
+    var column = 0
+    if rest.starts_with("line "):
+        val parts = rest.split(": ")
+        val loc = parts[0].split(" ")[1].split(":")
+        line = loc[0].to_int() ?? 0
+        column = if loc.len() > 1: loc[1].to_int() ?? 0 else: 0
+        var tail: [text] = []
+        var i = 1
+        while i < parts.len():
+            tail.push(parts[i])
+            i = i + 1
+        rest = tail.join(": ")
+    if rest.starts_with("expected ") and rest.contains(", got "):
+        val tokens = rest.split(", got ")
+        val expected = tokens[0].substring(9, tokens[0].byte_len())
+        val found = tokens[1].split(" ")[0]
+        val hints = rest.split("' -- hint: ")
+        val help = if hints.len() > 1: hints[1] else: "try adding `{expected}` before this token"
+        return CheckDiagnostic(path: path, code: "E0002", message: "unexpected token",
+            line: line, column: column, expected: expected, found: found, help: help)
+    val marker = "unexpected token in "
+    if rest.starts_with(marker):
+        # parser_error appends a hint even for contexts without a token.
+        # Separate it before splitting on ": " so it cannot become the token.
+        val separator = if rest.contains("' -- hint: "): "' -- hint: " else: " -- hint: "
+        val hints = rest.split(separator)
+        val parts = hints[0].split(": ")
+        val expected = parts[0].replace(marker, "")
+        var found = ""
+        if parts.len() > 1:
+            found = parts[1].split(" ")[0]
+        val help = if hints.len() > 1: hints[1] else: "try adding `{expected}` before this token"
+        return CheckDiagnostic(path: path, code: "E0002", message: "unexpected token",
+            line: line, column: column, expected: expected, found: found, help: help)
+    CheckDiagnostic(path: path, code: "E0002", message: rest, line: line, column: column)
+
+# W0410: `use` lines whose root segment names no known module root.
+# Returns (line, module_path, root_segment) per top-level-or-indented `use`.
+pub fn check_import_roots(source: text) -> [(i64, text, text)]:
+    var out: [(i64, text, text)] = []
+    var line_no = 0
+    for raw in source.split("\n"):
+        line_no = line_no + 1
+        val trimmed = raw.trim()
+        if not trimmed.starts_with("use "):
+            continue
+        var module = trimmed[4:].trim()
+        val brace = module.index_of(".\{")
+        if brace >= 0:
+            module = module[:brace]
+        module = module.split(" ")[0]
+        if module == "":
+            continue
+        out.push((line_no, module, module.split(".")[0]))
+    out
+
+# Conservative by design: only the root segment is checked against
+# `known_roots`, which the caller derives from the filesystem, so a real
+# module tree never yields a false W0410.
+pub fn check_unresolved_import_diagnostics(path: text, source: text, known_roots: [text]) -> [CheckDiagnostic]:
+    var out: [CheckDiagnostic] = []
+    for entry in check_import_roots(source):
+        if not known_roots.contains(entry.2):
+            out.push(CheckDiagnostic(path: path, code: "W0410", severity: "warning",
+                message: "unresolved import '{entry.1}'", line: entry.0, column: 1,
+                help: "check the module path or add the source root with --source-root"))
+    out
+
+# True when `name` starts at 1-based (line, column) of `source` and is
+# followed by `(`, i.e. the unresolved name is a callee.
+fn _check_name_is_called(source: text, line: i64, column: i64, name: text) -> bool:
+    if line <= 0 or column <= 0 or name == "":
+        return false
+    val lines = source.split("\n")
+    if line > lines.len():
+        return false
+    val source_line = lines[line - 1]
+    val start = column - 1
+    if start + name.byte_len() > source_line.byte_len():
+        return false
+    val tail = source_line.substring(start, source_line.byte_len())
+    if not tail.starts_with(name):
+        return false
+    tail.substring(name.byte_len(), tail.byte_len()).trim().starts_with("(")
+
+fn _check_is_ident_char(c: text) -> bool:
+    c != "" and "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(c)
+
+# 1-based (line, column) of the first whole-word `name` in a type position
+# (right after `:`, `->`, `<`, `,` or `[`) of `source`; (0, 0) when none.
+# Lowering reports `unresolved type` with an empty span, so the source is
+# the only location the check can recover.
+fn _check_type_location(source: text, name: text) -> (i64, i64):
+    if name == "":
+        return (0, 0)
+    var line_no = 0
+    for source_line in source.split("\n"):
+        line_no = line_no + 1
+        if source_line.trim().starts_with("#"):
+            continue
+        val line_len = source_line.byte_len()
+        var from = 0
+        var searching = true
+        while searching:
+            val hit = source_line.substring(from, line_len).index_of(name)
+            if hit < 0:
+                searching = false
+            else:
+                val start = from + hit
+                val end = start + name.byte_len()
+                val before = source_line.substring(0, start).trim()
+                val after = if end < line_len: source_line.substring(end, end + 1) else: ""
+                val type_pos = before.ends_with(":") or before.ends_with("->") or before.ends_with("<") or before.ends_with(",") or before.ends_with("[")
+                if type_pos and not _check_is_ident_char(after):
+                    return (line_no, start + 1)
+                from = end
+    (0, 0)
+
+# E1011 form of `... unresolved type: T[ (undeclared import from `m`)]`.
+# The suffix stays in the message; only the bare type name is located.
+fn _check_unresolved_type_diagnostic(path: text, raw: text, source: text) -> CheckDiagnostic:
+    val type_marker = "unresolved type: "
+    val type_at = raw.index_of(type_marker)
+    val shown = raw.substring(type_at + type_marker.byte_len(), raw.byte_len()).trim()
+    val suffix_at = shown.index_of(" (")
+    val type_name = if suffix_at >= 0: shown.substring(0, suffix_at) else: shown
+    val (type_line, type_column) = _check_type_location(source, type_name)
+    CheckDiagnostic(path: path, code: UNDEFINED_TYPE, message: "unresolved type: {shown}",
+        line: type_line, column: type_column, help: _UNDEFINED_TYPE_HELP)
+
+# Registered-code form of an HIR lowering error message. Only the recognised
+# shapes are re-coded: `unresolved name: X at <path>:L:C` (E1001, or E1002
+# when X is called), `unresolved type: T` (E1011, located in `source`) and
+# `missing module surface for M` (E1010). Anything else keeps code
+# `semantic` and the original `HIR lowering: ...` text.
+pub fn check_lowering_diagnostic(path: text, raw: text, source: text) -> CheckDiagnostic:
+    val name_marker = "unresolved name: "
+    val name_at = raw.index_of(name_marker)
+    if name_at >= 0:
+        var name = raw[name_at + name_marker.byte_len():]
+        var line = 0
+        var column = 0
+        # The location suffix is parsed from the right so a path holding
+        # spaces or a drive colon cannot shift the line/column fields.
+        val at = name.last_index_of(" at ")
+        if at >= 0:
+            val loc = name[at + 4:]
+            val col_sep = loc.last_index_of(":")
+            if col_sep > 0:
+                val line_sep = loc[:col_sep].last_index_of(":")
+                if line_sep >= 0:
+                    line = loc[line_sep + 1:col_sep].to_int() ?? 0
+                    column = loc[col_sep + 1:].to_int() ?? 0
+            if line > 0:
+                name = name[:at]
+        if _check_name_is_called(source, line, column, name):
+            return CheckDiagnostic(path: path, code: UNDEFINED_FUNCTION, message: "unresolved name: {name}",
+                line: line, column: column, help: _UNDEFINED_FUNCTION_HELP)
+        return CheckDiagnostic(path: path, code: UNDEFINED_VARIABLE, message: "unresolved name: {name}",
+            line: line, column: column, help: _UNDEFINED_VARIABLE_HELP)
+    if raw.contains("unresolved type: "):
+        return _check_unresolved_type_diagnostic(path, raw, source)
+    val module_marker = "missing module surface for "
+    val module_at = raw.index_of(module_marker)
+    if module_at >= 0:
+        val module = raw[module_at + module_marker.byte_len():].trim()
+        var line = 0
+        for entry in check_import_roots(source):
+            if line == 0 and entry.1 == module:
+                line = entry.0
+        val column = if line > 0: 1 else: 0
+        return CheckDiagnostic(path: path, code: MODULE_NOT_FOUND, message: "missing module surface for {module}",
+            line: line, column: column, help: _MODULE_NOT_FOUND_HELP)
+    CheckDiagnostic(path: path, code: "semantic", message: "HIR lowering: {raw}")
+
+# Semantic transport for an unsuccessful compiler result.
+# The slim CLI receives flattened errors from hir_typecheck_consumer_v1.
+# Recognize its location-bearing mismatch format and the flattened
+# `HIR lowering error in ...` shapes check_lowering_diagnostic registers.
+# Keep the original message, including related locations, for all other
+# driver failures.
+fn _cli_driver_diagnostic(path: text, raw: text, source: text) -> CheckDiagnostic:
+    if raw.starts_with("HIR lowering error in "):
+        val lowered = check_lowering_diagnostic(path, raw, source)
+        if lowered.code != "semantic":
+            return lowered
+    if raw.starts_with("[typecheck] "):
+        val parts = raw.split("|||")[0].split(": ")
+        if parts.len() == 4 and parts[2] == "type mismatch" and parts[3].starts_with("expected "):
+            val loc = parts[1].split(":")
+            val types = parts[3][9:].split(", found ")
+            if loc.len() == 2 and types.len() == 2 and types[0] != "" and types[1] != "":
+                val line = loc[0].to_int() ?? 0
+                val column = loc[1].to_int() ?? 0
+                return CheckDiagnostic(path: path, code: "E1003", message: raw,
+                    line: line, column: column, expected: types[0], found: types[1],
+                    help: "change the annotation or use a value with the declared type")
+    CheckDiagnostic(path: path, code: "semantic", message: raw)
+
+pub fn check_semantic_failure_json(path: text, check_errors: [text], import_json: [text], source: text = "") -> text:
+    var records: [text] = []
+    for warning in import_json:
+        records.push(warning)
+    if check_errors.len() == 0:
+        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, "{path}: semantic check incomplete", source)))
+    for diagnostic in check_errors:
+        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, diagnostic, source)))
+    records.join(",")
+
+pub fn check_semantic_failure_text(path: text, check_errors: [text], source: text = "") -> [text]:
+    var rendered: [text] = []
+    if check_errors.len() == 0:
+        rendered.push("{path}: semantic check incomplete")
+        return rendered
+    for diagnostic in check_errors:
+        val parsed = _cli_driver_diagnostic(path, diagnostic, source)
+        if parsed.code != "semantic":
+            rendered.push(check_diagnostic_text(parsed))
+        else:
+            rendered.push(diagnostic)
+    rendered

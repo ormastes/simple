@@ -1,0 +1,124 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+"""
+# `()` lowers to a constant, not an empty-tuple allocation
+
+Every evaluated `()` used to lower to an empty `Aggregate(Tuple)` that both
+native backends turn into an `rt_alloc(8)` call. `lower_tuple_lit` now emits a
+`Const(Zero)` of the empty tuple type: no allocation, still present (not nil).
+Five forms: a match arm, an else branch, a statement, an expression-bodied
+unit function and a lambda returning `()`.
+See doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_types.*
+
+val UNIT_SOURCE = "enum Shape:\n    Circle(r: i64)\n    Square\n\nfn arm_form(s: Shape) -> i64:\n    var n = 0\n    match s:\n        case Shape.Circle(r): n = r\n        case _: ()\n    n\n\nfn else_form(b: bool) -> i64:\n    var n = 0\n    if b:\n        n = 1\n    else:\n        ()\n    n\n\nfn stmt_form() -> i64:\n    ()\n    7\n\nfn expr_body_unit() -> ():\n    ()\n\nfn call0(f: fn() -> ()):\n    f()\n\nfn lambda_form() -> i64:\n    call0(\\: ())\n    9\n\nfn pair_form() -> (i64, i64):\n    (1, 2)\n"
+
+var _UNIT_MIR: MirModule? = None
+
+fn unit_mir() -> MirModule:
+    if not _UNIT_MIR.?:
+        val ast = parse_full_frontend(UNIT_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, Module> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: UNIT_SOURCE, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("app.main", surfaces)
+        val hir = lowering.lower_module(ast)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var mir_lowering = MirLowering.new(hir.symbols)
+        mir_lowering.prescan_module_struct_names(providers, "app.main")
+        _UNIT_MIR = Some(mir_lowering.lower_module(hir))
+    _UNIT_MIR.unwrap()
+
+fn fn_matches(name: text, wanted: text) -> bool:
+    name == wanted or name.ends_with(".{wanted}") or name.ends_with("__{wanted}")
+
+fn count_in(function: MirFunction, want_const: bool) -> i64:
+    var n = 0
+    for block in function.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Aggregate(_, AggregateKind.Tuple, operands):
+                    if not want_const and operands.len() == 0:
+                        n = n + 1
+                case MirInstKind.Const(_, MirConstValue.Zero, ty):
+                    if want_const:
+                        match ty.kind:
+                            case MirTypeKind.Tuple(fields):
+                                if fields.len() == 0:
+                                    n = n + 1
+                            case _: ()
+                case _: ()
+    n
+
+fn empty_tuple_aggs(wanted: text) -> i64:
+    """Empty Tuple Aggregates in the named function; -1 when it is missing."""
+    for function in unit_mir().functions.values():
+        if fn_matches(function.name, wanted):
+            return count_in(function, false)
+    -1
+
+fn unit_consts(wanted: text) -> i64:
+    for function in unit_mir().functions.values():
+        if fn_matches(function.name, wanted):
+            return count_in(function, true)
+    -1
+
+fn lambda_empty_tuple_aggs() -> i64:
+    var n = 0
+    for function in unit_mir().functions.values():
+        if function.name.contains("lambda") or function.name.contains("closure"):
+            n = n + count_in(function, false)
+    n
+
+fn lambda_unit_consts() -> i64:
+    var n = 0
+    for function in unit_mir().functions.values():
+        if function.name.contains("lambda") or function.name.contains("closure"):
+            n = n + count_in(function, true)
+    n
+
+describe "() lowers to a constant, not an empty tuple allocation":
+    it "match arm `case _: ()`":
+        expect(empty_tuple_aggs("arm_form")).to_equal(0)
+    it "else branch `else: ()`":
+        expect(empty_tuple_aggs("else_form")).to_equal(0)
+    it "bare `()` statement":
+        expect(empty_tuple_aggs("stmt_form")).to_equal(0)
+    it "expression-bodied unit function":
+        expect(empty_tuple_aggs("expr_body_unit")).to_equal(0)
+    it "lambda returning ()":
+        expect(lambda_empty_tuple_aggs()).to_equal(0)
+    it "the lambda's unit value is a constant":
+        expect(lambda_unit_consts()).to_be_greater_than(0)
+    it "the statement form is a constant":
+        expect(unit_consts("stmt_form")).to_be_greater_than(0)
+    it "a non-empty tuple still builds its aggregate":
+        var n = 0
+        for function in unit_mir().functions.values():
+            if fn_matches(function.name, "pair_form"):
+                for block in function.blocks:
+                    for inst in block.instructions:
+                        match inst.kind:
+                            case MirInstKind.Aggregate(_, AggregateKind.Tuple, operands):
+                                if operands.len() == 2:
+                                    n = n + 1
+                            case _: ()
+        expect(n).to_equal(1)

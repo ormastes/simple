@@ -1,0 +1,103 @@
+# Verify the current registry snapshot under a locally configured, scoped key.
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_release_shard.{PackageReleaseShardTrust}
+use app.pkg.release_sidecar.{_release_integer, _release_mapping, _release_text}
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+
+# reason: generations/revisions and Unix-second validation time are exact signed registry protocol values
+@allow(primitive_api)
+pub struct PackageSnapshotTrust:
+    registry: text
+    snapshot_key: [u8]
+    release_shard_key: [u8]
+    now_unix_seconds: i64
+    minimum_generation: i64
+    previous_sha256: text?
+    minimum_policy_revision: i64
+
+# reason: minimum_generation preserves the signed registry wire counter used for rollback protection
+@allow(primitive_api)
+pub struct PackageShardRequest:
+    shard: text
+    minimum_generation: i64
+    previous_sha256: text?
+
+# reason: signed generation/revision, Unix-second expiry and authenticated policy byte length preserve exact wire values
+@allow(primitive_api)
+pub struct PackageSnapshotReference:
+    sha256: text
+    generation: i64
+    policy_revision: i64
+    expires_unix_seconds: i64
+    policy_sha256: text
+    policy_length: i64
+    registry: text
+    release_shard_key: [u8]
+    now_unix_seconds: i64
+    minimum_policy_revision: i64
+    shards: SdnValue
+
+pub fn verify_package_snapshot(data: [u8], signature: [u8], trust: PackageSnapshotTrust) -> Result<PackageSnapshotReference, text>:
+    if data.len() < 1 or data.len() > 1048576:
+        return Err("Package registry snapshot is empty or exceeds its byte limit")
+    if trust.snapshot_key.len() != 32 or trust.release_shard_key.len() != 32 or signature.len() != 64:
+        return Err("Package registry snapshot requires scoped Ed25519 keys and a detached signature")
+    if not pure_ed25519_verify(trust.snapshot_key, data, signature):
+        return Err("Package registry snapshot signature is invalid")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 8, max_nodes: 32768,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val record = match sdn_parse_strict_bytes_v1(data, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid signed package registry snapshot ({issue.code}) at line {issue.line}: {issue.message}")
+    val digest = package_bytes_sha256(data)?
+    _bind_package_snapshot(record, digest, trust)
+
+fn _bind_package_snapshot(record: SdnValue, digest: text, trust: PackageSnapshotTrust) -> Result<PackageSnapshotReference, text>:
+    if trust.registry == "" or trust.now_unix_seconds <= 0:
+        return Err("Package registry snapshot requires a registry and trusted clock")
+    if trust.minimum_generation < 0 or trust.minimum_policy_revision < 0:
+        return Err("Package registry snapshot has invalid stored revision bounds")
+    if _release_text(record, "schema")? != "simple-registry-snapshot/1" or _release_text(record, "registry")? != trust.registry:
+        return Err("Signed package registry snapshot has a different schema or registry identity")
+    val generation = _release_integer(record, "generation")?
+    val policy_revision = _release_integer(record, "policy_revision")?
+    if generation == 0 or generation < trust.minimum_generation or policy_revision < trust.minimum_policy_revision:
+        return Err("Signed package registry snapshot rolls back accepted metadata or policy")
+    if generation == trust.minimum_generation:
+        val previous = trust.previous_sha256 ?? ""
+        if not sha256_lower_hex_valid(previous) or previous != digest:
+            return Err("Signed package registry snapshot changes bytes at the accepted generation")
+    val issued = _release_integer(record, "issued_unix_seconds")?
+    val expires = _release_integer(record, "expires_unix_seconds")?
+    if issued == 0 or issued > trust.now_unix_seconds or expires <= trust.now_unix_seconds:
+        return Err("Signed package registry snapshot is expired or outside its validity window")
+    val shards = _release_mapping(record, "shards")?
+    val policy = _release_mapping(record, "policy")?
+    val policy_sha256 = _release_text(policy, "sha256")?
+    val policy_length = _release_integer(policy, "length")?
+    if not sha256_lower_hex_valid(policy_sha256) or policy_length < 1 or policy_length > 1048576:
+        return Err("Signed package registry snapshot has an invalid policy binding")
+    Ok(PackageSnapshotReference(sha256: digest, generation: generation, policy_revision: policy_revision,
+        expires_unix_seconds: expires, policy_sha256: policy_sha256, policy_length: policy_length,
+        registry: trust.registry, release_shard_key: trust.release_shard_key, now_unix_seconds: trust.now_unix_seconds,
+        minimum_policy_revision: trust.minimum_policy_revision, shards: shards))
+
+# Look up each package's shard from the same authenticated snapshot, without
+# re-reading mutable discovery or verifying the snapshot signature again.
+pub fn bind_package_snapshot_shard(snapshot: PackageSnapshotReference,
+        request: PackageShardRequest) -> Result<PackageReleaseShardTrust, text>:
+    if request.shard == "" or request.minimum_generation < 0:
+        return Err("Package registry shard request requires an identity and valid revision bound")
+    val shard_sha256 = _release_text(snapshot.shards, request.shard)?
+    if not sha256_lower_hex_valid(shard_sha256):
+        return Err("Signed package registry snapshot has an invalid release shard digest")
+    Ok(PackageReleaseShardTrust(registry: snapshot.registry, shard: request.shard, expected_sha256: shard_sha256,
+        snapshot_sha256: snapshot.sha256, snapshot_generation: snapshot.generation,
+        snapshot_policy_revision: snapshot.policy_revision, snapshot_expires_unix_seconds: snapshot.expires_unix_seconds,
+        public_key: snapshot.release_shard_key, minimum_generation: request.minimum_generation,
+        previous_sha256: request.previous_sha256, minimum_policy_revision: snapshot.minimum_policy_revision,
+        now_unix_seconds: snapshot.now_unix_seconds))

@@ -1,0 +1,42 @@
+# Unit specs for Stage-3/Stage-4 worker peak producer fallback resolution.
+
+use std.spec
+use app.cli.native_build_main.{native_build_peak_producer_from_v1,
+    native_build_peak_producer_key_v1, native_build_peak_record_path_v1,
+    native_build_mir_peak_label_v1}
+
+describe "native_build_peak_producer_from_v1 producer identity resolution":
+    it "prefers explicit SIMPLE_FRONTEND_CACHE_SCOPE when non-empty":
+        val scope = "lane=bootstrap;exe=64:sha256:0123456789abcdef"
+        val resolved = native_build_peak_producer_from_v1(scope, "frontend-exe=deadbeef;sources=embedded")
+        expect(resolved).to_equal(scope)
+
+    it "falls back to cacheable frontend identity when SIMPLE_FRONTEND_CACHE=0 leaves scope unset":
+        val fe_id_a = "frontend-exe=sha256:aaaa1111;sources=sha256:front1"
+        val fe_id_b = "frontend-exe=sha256:bbbb2222;sources=sha256:front1"
+        val prod_a = native_build_peak_producer_from_v1("", fe_id_a)
+        val prod_b = native_build_peak_producer_from_v1("", fe_id_b)
+        expect(prod_a).to_equal(fe_id_a)
+        expect(prod_b).to_equal(fe_id_b)
+        val key_a = native_build_peak_producer_key_v1(prod_a)
+        val key_b = native_build_peak_producer_key_v1(prod_b)
+        expect(key_a != "unknown").to_equal(true)
+        expect(key_b != "unknown").to_equal(true)
+        expect(key_a != key_b).to_equal(true)
+        expect(native_build_peak_record_path_v1("cache/hir", "mir-shard", prod_a) != "cache/hir/mir-shard.unknown.peak_kib").to_equal(true)
+
+    it "returns empty string for empty or uncacheable fallback identity so unknown.peak_kib is not shared":
+        expect(native_build_peak_producer_from_v1("", "")).to_equal("")
+        expect(native_build_peak_producer_from_v1("", "uncacheable-1234-999999")).to_equal("")
+
+    it "scopes MIR peak_kib records by explicit SIMPLE_MIR_SHARD_COUNT":
+        expect(native_build_mir_peak_label_v1(0)).to_equal("mir-shard")
+        expect(native_build_mir_peak_label_v1(-1)).to_equal("mir-shard")
+        expect(native_build_mir_peak_label_v1(8)).to_equal("mir-shard-n8")
+        expect(native_build_mir_peak_label_v1(64)).to_equal("mir-shard-n64")
+        val scope = "lane=bootstrap;exe=64:sha256:0123456789abcdef"
+        val p0 = native_build_peak_record_path_v1("cache/hir", native_build_mir_peak_label_v1(0), scope)
+        val p8 = native_build_peak_record_path_v1("cache/hir", native_build_mir_peak_label_v1(8), scope)
+        val p64 = native_build_peak_record_path_v1("cache/hir", native_build_mir_peak_label_v1(64), scope)
+        expect(p64 != p0).to_equal(true)
+        expect(p64 != p8).to_equal(true)

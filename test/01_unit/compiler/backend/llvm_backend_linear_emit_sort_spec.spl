@@ -1,0 +1,93 @@
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io.{file_read}
+use compiler.backend.llvm_ir_builder.{llvm_codegen_error_module, llvm_codegen_error_from_ir}
+use compiler.backend.native.layout_solver.{solve_layout, HotnessProfile}
+use compiler.backend.runtime_object_cache.{runtime_object_cache_material_v1}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock}
+use compiler.mir.mir_types.{LayoutPhase}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
+
+fn _make_mir_fn(sym_id: i64, name: text) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: sym_id),
+        name: name,
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [],
+        blocks: [
+            MirBlock(
+                id: BlockId.entry(),
+                label: Some("entry"),
+                instructions: [],
+                terminator: MirTerminator.Ret(Some(mir_operand_const_int(0)))
+            )
+        ],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: Some(LayoutPhase.Steady),
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+
+describe "LLVM backend linear string assembly and O(N log N) sorting":
+    it "round-trips codegen error modules linearly without altering formatting":
+        step("verify empty and multi-diagnostic error modules")
+        expect(llvm_codegen_error_module([])).to_equal("simple_llvm_codegen_error\n")
+        expect(llvm_codegen_error_from_ir("; regular ir\nret void\n")).to_equal("")
+
+        val ir = llvm_codegen_error_module(["first error", "line1\nline2"])
+        expect(ir).to_contain("; SIMPLE-LLVM-CODEGEN-ERROR first error\n")
+        expect(ir).to_contain("; SIMPLE-LLVM-CODEGEN-ERROR line1 line2\n")
+        expect(ir).to_end_with("simple_llvm_codegen_error\n")
+        expect(llvm_codegen_error_from_ir(ir)).to_equal("first error\nline1 line2")
+
+    it "orders layout functions by hotness descending and symbol_id ascending on ties":
+        step("solve layout with hot and tied functions")
+        var funcs: Dict<SymbolId, MirFunction> = {}
+        funcs[SymbolId(id: 30)] = _make_mir_fn(30, "cold_tie_b")
+        funcs[SymbolId(id: 10)] = _make_mir_fn(10, "cold_tie_a")
+        funcs[SymbolId(id: 20)] = _make_mir_fn(20, "hot_fn")
+        val mod = MirModule(name: "test.layout", functions: funcs, statics: {}, constants: {}, types: {})
+        var exec_counts: Dict<text, i64> = {}
+        exec_counts["hot_fn"] = 500
+        exec_counts["cold_tie_a"] = 10
+        exec_counts["cold_tie_b"] = 10
+        val profile = HotnessProfile(call_counts: {}, execution_counts: exec_counts)
+        val plan = solve_layout(mod, Some(profile))
+
+        expect(plan.groups.len()).to_equal(1)
+        val ordered = plan.groups[0].functions
+        expect(ordered.len()).to_equal(3)
+        expect(ordered[0].name).to_equal("hot_fn")
+        expect(ordered[1].name).to_equal("cold_tie_a")
+        expect(ordered[2].name).to_equal("cold_tie_b")
+
+    it "frames runtime object cache material linearly":
+        val digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val res = runtime_object_cache_material_v1(digest, digest, digest, ["-O2", "-fPIC"])
+        expect(res.is_ok()).to_equal(true)
+        val material = res.unwrap()
+        expect(material).to_contain("\n2\n3:-O25:-fPIC")
+
+    it "keeps O(N^2) bubble sorts and string concat loops out of audited LLVM backend files":
+        val builder_src = file_read("src/compiler/70.backend/backend/llvm_ir_builder.spl")
+        val layout_src = file_read("src/compiler/70.backend/backend/native/layout_solver.spl")
+        val receipts_src = file_read("src/compiler/70.backend/linker/gpu_smf/smf_link_receipts.spl")
+        val fixups_src = file_read("src/compiler/70.backend/linker/macho/hosted_fixups.spl")
+
+        expect(builder_src.contains("out = out + ")).to_equal(false)
+        expect(layout_src.contains("while j < n - i - 1:")).to_equal(false)
+        expect(receipts_src.contains("out = out + ")).to_equal(false)
+        expect(receipts_src.contains("input_ser = input_ser + ")).to_equal(false)
+        expect(fixups_src.contains("while j >= 0 and sorted[j] > key:")).to_equal(false)

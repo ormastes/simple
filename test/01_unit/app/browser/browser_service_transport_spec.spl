@@ -1,0 +1,217 @@
+# Live browser service IPC transport, wire codec, and CLI dispatch specification.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_remove_all}
+use common.types.{Count, Millis}
+use common.ui.access_types.{UiAccessProp, UiAccessNode}
+use app.browser.service.mod.{
+    BROWSER_ENGINE_PURE_SIMPLE,
+    BROWSER_ATTACH_PROFILE_TASK_TAB,
+    BROWSER_RETENTION_USER_OWNED,
+    IPC_TRANSPORT_POSIX_SOCKET,
+    IPC_TRANSPORT_WINDOWS_PIPE,
+    BrowserIpcEndpointPolicy,
+    BrowserServiceBroker,
+    BrowserWireRequest,
+    browser_ipc_validate_endpoint,
+    browser_ipc_prepare_private_dir,
+    browser_local_unix_listen,
+    browser_wire_encode_request,
+    browser_wire_decode_request,
+    browser_wire_handle_line,
+    cli_browser_is_semantic_command,
+    cli_browser_semantic_dispatch
+}
+
+val TEST_IPC_DIR: text = "/tmp/simple-browser-ipc-test-lane1"
+
+fn _sample_nodes(tab_id: text) -> [UiAccessNode]:
+    val surf = "browser:{tab_id}"
+    [
+        UiAccessNode(
+            canonical_id: "{surf}#note-input",
+            surface_id: surf,
+            widget_id: "note-input",
+            kind: "textfield",
+            visible: true,
+            focused: true,
+            enabled: true,
+            selected: false,
+            text_value: "initial",
+            props: [
+                UiAccessProp(key: "role", value: "textbox"),
+                UiAccessProp(key: "accessible_name", value: "Note"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "1"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: ["set_value", "type"]
+        )
+    ]
+
+describe "Phase 2 Live Browser Service Transport & CLI Dispatch":
+
+    it "1. prepares private 0700 IPC directory and validates listener policy":
+        dir_remove_all(TEST_IPC_DIR)
+        val prep = browser_ipc_prepare_private_dir(TEST_IPC_DIR, "svc.sock")
+        expect(prep.is_ok()).to_be(true)
+        val policy = prep.unwrap()
+        expect(policy.transport_kind).to_equal(IPC_TRANSPORT_POSIX_SOCKET)
+        expect(policy.socket_or_pipe_path).to_equal("{TEST_IPC_DIR}/svc.sock")
+        expect(policy.dir_mode_octal).to_equal("0700")
+        expect(policy.owner_uid_or_sid.starts_with("uid:")).to_be(true)
+        expect(policy.restrictive_acl).to_be(true)
+        expect(is_dir(TEST_IPC_DIR)).to_be(true)
+        expect(browser_ipc_validate_endpoint(policy).is_ok()).to_be(true)
+
+        expect(browser_ipc_prepare_private_dir("", "svc.sock").is_err()).to_be(true)
+        expect(browser_ipc_prepare_private_dir(TEST_IPC_DIR, "bad/name.sock").is_err()).to_be(true)
+
+        val bad_policy = BrowserIpcEndpointPolicy(
+            transport_kind: IPC_TRANSPORT_POSIX_SOCKET,
+            socket_or_pipe_path: "{TEST_IPC_DIR}/svc.sock",
+            owner_uid_or_sid: policy.owner_uid_or_sid,
+            dir_mode_octal: "0755",
+            restrictive_acl: false
+        )
+        val bad_listen = browser_local_unix_listen(bad_policy, Count(value: 1000), Count(value: 4))
+        expect(bad_listen.is_err()).to_be(true)
+        expect(bad_listen.unwrap_err().code).to_equal("ipc_insecure_permissions")
+
+        val pipe_policy = BrowserIpcEndpointPolicy(
+            transport_kind: IPC_TRANSPORT_WINDOWS_PIPE,
+            socket_or_pipe_path: "\\\\.\\pipe\\simple-browser",
+            owner_uid_or_sid: "S-1-5-21-1000",
+            dir_mode_octal: "",
+            restrictive_acl: true
+        )
+        val pipe_listen = browser_local_unix_listen(pipe_policy, Count(value: 1000), Count(value: 4))
+        expect(pipe_listen.is_err()).to_be(true)
+        expect(pipe_listen.unwrap_err().code).to_equal("ipc_unsupported_transport")
+
+        dir_remove_all(TEST_IPC_DIR)
+        expect(is_dir(TEST_IPC_DIR)).to_be(false)
+
+    it "2. round-trips tab-framed wire requests and rejects malformed frames":
+        val req = BrowserWireRequest(
+            principal_id: "agent-1",
+            grant_id: "grant-7",
+            peer_pid: Count(value: 4321),
+            args: ["act", "--tab", "tab-1", "--value", "line1\tcol2\nline2\\end"]
+        )
+        val encoded = browser_wire_encode_request(req)
+        val decoded_res = browser_wire_decode_request(encoded + "\n")
+        expect(decoded_res.is_ok()).to_be(true)
+        val decoded = decoded_res.unwrap()
+        expect(decoded.principal_id).to_equal("agent-1")
+        expect(decoded.grant_id).to_equal("grant-7")
+        expect(decoded.peer_pid.value).to_equal(4321)
+        expect(decoded.args.len()).to_equal(5)
+        expect(decoded.args[4]).to_equal("line1\tcol2\nline2\\end")
+
+        val empty_args_req = BrowserWireRequest(
+            principal_id: "agent-2",
+            grant_id: "grant-8",
+            peer_pid: Count(value: 100),
+            args: []
+        )
+        val decoded_empty = browser_wire_decode_request(browser_wire_encode_request(empty_args_req)).unwrap()
+        expect(decoded_empty.args.len()).to_equal(0)
+
+        expect(browser_wire_decode_request("").unwrap_err().code).to_equal("wire_empty_frame")
+        expect(browser_wire_decode_request("only\ttwo").unwrap_err().code).to_equal("wire_malformed_frame")
+        expect(browser_wire_decode_request("a\tg\tnotapid\tping").unwrap_err().code).to_equal("wire_invalid_pid")
+        expect(browser_wire_decode_request("a\tg\t-5\tping").unwrap_err().code).to_equal("wire_invalid_pid")
+
+    it "3. dispatches ping and CLI requests through authenticated wire handler":
+        val prep = browser_ipc_prepare_private_dir(TEST_IPC_DIR, "svc.sock")
+        expect(prep.is_ok()).to_be(true)
+        val policy = prep.unwrap()
+
+        var broker = BrowserServiceBroker.create(policy)
+        broker.create_profile("prof-1", "Default", "part-1", false)
+        val tab = broker.create_tab("prof-1", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com", "https://app.example.com", "Wire Tab", Count(value: 1280), Count(value: 800)).unwrap()
+        broker.set_tab_nodes(tab.tab_id, _sample_nodes(tab.tab_id), Millis(value: 100))
+        val grant = broker.issue_grant("wire-agent", "prof-1", tab.tab_id, ["https://app.example.com"], ["semantic"], ["observe", "act"], "local", Millis(value: 90000)).unwrap()
+
+        val ping_line = browser_wire_encode_request(BrowserWireRequest(
+            principal_id: "wire-agent",
+            grant_id: grant.grant_id,
+            peer_pid: Count(value: 777),
+            args: ["ping"]
+        ))
+        val unauth_resp = browser_wire_handle_line(broker, policy, ping_line, policy.owner_uid_or_sid, false, Millis(value: 200))
+        expect(unauth_resp.ok).to_be(false)
+        expect(unauth_resp.code).to_equal("ipc_unauthenticated")
+
+        val bad_uid_resp = browser_wire_handle_line(broker, policy, ping_line, "uid:999999", true, Millis(value: 200))
+        expect(bad_uid_resp.ok).to_be(false)
+        expect(bad_uid_resp.code).to_equal("ipc_peer_mismatch")
+
+        val ping_resp = browser_wire_handle_line(broker, policy, ping_line, policy.owner_uid_or_sid, true, Millis(value: 200))
+        expect(ping_resp.ok).to_be(true)
+        expect(ping_resp.code).to_equal("ok")
+        expect(ping_resp.payload).to_equal("pong")
+
+        val tabs_line = browser_wire_encode_request(BrowserWireRequest(
+            principal_id: "wire-agent",
+            grant_id: grant.grant_id,
+            peer_pid: Count(value: 777),
+            args: ["tabs", "--json"]
+        ))
+        val tabs_resp = browser_wire_handle_line(broker, policy, tabs_line, policy.owner_uid_or_sid, true, Millis(value: 210))
+        expect(tabs_resp.ok).to_be(true)
+        expect(tabs_resp.payload).to_contain(tab.tab_id)
+        expect(tabs_resp.payload).to_contain("Wire Tab")
+
+        val act_line = browser_wire_encode_request(BrowserWireRequest(
+            principal_id: "wire-agent",
+            grant_id: grant.grant_id,
+            peer_pid: Count(value: 777),
+            args: ["act", "--tab", tab.tab_id, "--ref", "browser:{tab.tab_id}#note-input", "--action", "set_value", "--value", "wire updated", "--request", "w1", "--json"]
+        ))
+        val act_resp = browser_wire_handle_line(broker, policy, act_line, policy.owner_uid_or_sid, true, Millis(value: 220))
+        expect(act_resp.ok).to_be(true)
+        expect(broker.get_tab(tab.tab_id).unwrap().draft_text).to_equal("wire updated")
+
+        dir_remove_all(TEST_IPC_DIR)
+        expect(is_dir(TEST_IPC_DIR)).to_be(false)
+
+    it "4. routes semantic CLI commands with service-help, --demo, and explicit fail-closed socket error":
+        expect(cli_browser_is_semantic_command(["tabs"])).to_be(true)
+        expect(cli_browser_is_semantic_command(["--demo", "tab", "show", "tab-1"])).to_be(true)
+        expect(cli_browser_is_semantic_command(["find", "--tab", "tab-1"])).to_be(true)
+        expect(cli_browser_is_semantic_command(["node", "describe", "tab-1", "n1"])).to_be(true)
+        expect(cli_browser_is_semantic_command(["act", "--tab", "tab-1"])).to_be(true)
+        expect(cli_browser_is_semantic_command(["history", "--tab", "tab-1"])).to_be(true)
+        expect(cli_browser_is_semantic_command(["service-help"])).to_be(true)
+        expect(cli_browser_is_semantic_command(["examples/ui/demo.ui.sdn"])).to_be(false)
+        expect(cli_browser_is_semantic_command(["--snapshot", "out.ppm", "examples/ui/demo.ui.sdn"])).to_be(false)
+        expect(cli_browser_is_semantic_command([])).to_be(false)
+
+        val help_res = cli_browser_semantic_dispatch(["service-help"])
+        expect(help_res.is_ok()).to_be(true)
+        val help_txt = help_res.unwrap()
+        expect(help_txt).to_contain("browser tabs")
+        expect(help_txt).to_contain("browser tab show")
+        expect(help_txt).to_contain("browser find")
+        expect(help_txt).to_contain("browser node describe")
+        expect(help_txt).to_contain("browser act")
+        expect(help_txt).to_contain("browser history")
+
+        val no_demo_res = cli_browser_semantic_dispatch(["tabs", "--json"])
+        expect(no_demo_res.is_err()).to_be(true)
+        val no_demo_err = no_demo_res.unwrap_err()
+        expect(no_demo_err).to_contain("--demo")
+        expect(no_demo_err).to_contain("socket")
+
+        val demo_tabs = cli_browser_semantic_dispatch(["tabs", "--demo", "--json"])
+        expect(demo_tabs.is_ok()).to_be(true)
+        expect(demo_tabs.unwrap()).to_contain("tab-1")
+        expect(demo_tabs.unwrap()).to_contain("simple.access/v1")
+
+        val demo_show = cli_browser_semantic_dispatch(["--demo", "tab", "show", "tab-1", "--depth", "3"])
+        expect(demo_show.is_ok()).to_be(true)
+        expect(demo_show.unwrap()).to_contain("Submit Demo")
+        expect(demo_show.unwrap()).to_contain("[unsupported:canvas]")

@@ -1,0 +1,92 @@
+# @tag:in-development
+# @tag:system,compiler
+# Tracks: doc/08_tracking/bug/db/value_struct_stored_twice_shares_array_field_2026-12-15.sdn
+"""
+Value struct stored twice shares its array field (compiled lane).
+
+`W(a: v, b: v)` with `struct V: data: [i64]` must give `w.a` and `w.b` their
+own value copies of `v`. On the seed's compiled lane both fields keep the
+same array handle, so `w.b.data[0] = 9` shows through `w.a.data` (99; the
+interpreter gives 11). The same sharing showed through `var v2 = v`,
+`[v, v]` and the field stores `w.a = v; w.b = v`. The scenarios run in a
+child `run` of the binary under test, like stored_array_class_field_alias_spec.
+
+In development: the seed's MIR lowering (stored_array_copy.rs
+`decide_struct`) plans a whole value-struct LOCAL stored into a local or a
+literal. A value struct stored through a field or index place (`w.a = v`,
+`var b = self.builder` .. `self.builder = b`) keeps the pre-planner sharing:
+planning those copied every array of the compiler's own builder at about
+4,800 static sites. Seven examples stay red on the current seed and the bug
+stays open for them: the field-stored-twice one and the six take / put-back
+ones (value use, struct literal, copy before the take, and the three inner
+class object ones).
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val FIXTURE: text = "test/03_system/compiler/fixtures/value_struct_shared_array_field/main.spl"
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    "bin/simple"
+
+fn run_fixture() -> text:
+    val (out, err, code) = process_run(simple_binary(), ["run", FIXTURE])
+    if code != 0:
+        print out
+        print err
+    out
+
+describe "value struct stored in two fields":
+    it "keeps separate arrays when each field gets its own struct":
+        expect(run_fixture()).to_contain("separate_write=11")
+
+    it "keeps separate arrays when one struct value is stored twice":
+        expect(run_fixture()).to_contain("sibling_write=11")
+
+    it "keeps the source's array when a stored copy is written":
+        expect(run_fixture()).to_contain("source_read=11")
+
+    it "keeps separate arrays for a rebound copy":
+        expect(run_fixture()).to_contain("rebind_write=11")
+
+    it "keeps separate arrays for a struct repeated in an array literal":
+        expect(run_fixture()).to_contain("array_literal_write=11")
+
+    it "keeps separate arrays when one struct is field-stored twice":
+        expect(run_fixture()).to_contain("field_store_write=11")
+
+    it "keeps a copy's array when the source is written after it":
+        expect(run_fixture()).to_contain("source_write=11")
+
+    it "keeps separate arrays for a rebound nested value struct":
+        expect(run_fixture()).to_contain("nested_rebind_write=11")
+
+describe "value struct take and put-back":
+    it "keeps a value use of the taken local apart from later builder writes":
+        expect(run_fixture()).to_contain("put_back_value_use=12")
+
+    it "keeps a taken local stored in a struct literal apart":
+        expect(run_fixture()).to_contain("put_back_value_literal=12")
+
+    it "keeps a copy made before the take apart from the put-back writes":
+        expect(run_fixture()).to_contain("put_back_copy_before=101")
+
+    it "keeps both writes of an indexed take and put-back":
+        expect(run_fixture()).to_contain("put_back_indexed=20")
+
+    it "keeps a write through another name of an inner class object apart":
+        expect(run_fixture()).to_contain("put_back_inner_class=13")
+
+    it "keeps such a write apart under a value-struct root":
+        expect(run_fixture()).to_contain("put_back_inner_class_value_root=13")
+
+    it "keeps a copy made through another name of an inner class object apart":
+        expect(run_fixture()).to_contain("put_back_inner_class_copy_before=112")

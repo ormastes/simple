@@ -1,0 +1,50 @@
+# @req REQ-TRC-012
+use std.spec.{describe, it, expect}
+use app.test_runner_new.trace_process_capture.{collect_trace_output, TraceCapturedInput}
+use std.nogc_sync_mut.io.process_ops.{process_owned_start_v3}
+use app.test_runner_new.trace_git_revision.{verify_captured_blob}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+
+fn binary_blob() -> [u8]:
+    var data: [u8] = []
+    for i in 0..512:
+        data.push((i % 256) as u8)
+    data
+
+val RAW_DIGEST = "110009dcee21620b166f3abfecb5eff7a873be729d1c2d53822e7acc5f34eb9b"
+val BLOB_OID = "553a99f955221f149c3a4ee0df0b19c117d744bf"
+
+describe "Captured Git blob verification":
+    it "sends every byte including NUL to Git in the selected repository":
+        val root = secure_temp_dir(get_temp_dir(), "trace-git-binary-").unwrap()
+        val (_, _, code) = process_run_bounded("git", ["init", "-q", "--object-format=sha1", root], 5000, 1024)
+        expect(code).to_equal(0)
+        val data = binary_blob()
+        val accepted = verify_captured_blob(root, data, RAW_DIGEST, BLOB_OID)
+        val bad_source = verify_captured_blob(root, data, "wrong", BLOB_OID)
+        val bad_git = verify_captured_blob(root, data, RAW_DIGEST, "0000000000000000000000000000000000000000")
+        dir_remove_all(root)
+        expect(accepted).to_equal(Ok(()))
+        expect(bad_source.unwrap_err()).to_contain("frozen source")
+        expect(bad_git.unwrap_err()).to_contain("Git blob")
+
+    it "drains a helper with no input and refuses a clipped reply":
+        val started = process_owned_start_v3("git", ["--version"], [], 5000, 1000, 1024).unwrap()
+        val version = collect_trace_output(started, 1024, None)
+        expect(version.unwrap()).to_start_with("git version ")
+        val short = process_owned_start_v3("git", ["--version"], [], 5000, 1000, 3).unwrap()
+        expect(collect_trace_output(short, 3, None).is_err()).to_equal(true)
+
+    it "rejects a different accepted input length even with a correct digest":
+        val data = binary_blob()
+        val started = process_owned_start_v3("git", ["hash-object", "--stdin"], data, 5000, 1000, 256).unwrap()
+        val expected = TraceCapturedInput(size: 511, digest: RAW_DIGEST)
+        expect(collect_trace_output(started, 256, Some(expected)).unwrap_err()).to_contain("frozen source")
+
+    it "fails closed when the selected Git root cannot be opened":
+        val missing = secure_temp_dir(get_temp_dir(), "trace-missing-").unwrap()
+        dir_remove_all(missing)
+        expect(verify_captured_blob(missing, binary_blob(), RAW_DIGEST, BLOB_OID).is_err()).to_equal(true)

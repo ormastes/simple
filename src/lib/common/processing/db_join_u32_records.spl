@@ -1,0 +1,62 @@
+"""Gather typed source records from a validated ProcessingIR join result."""
+
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinPair, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir,
+    processing_db_join_u32_cpu,
+}
+
+pub struct ProcessingDbJoinedRow<L, R>:
+    left: L?
+    right: R?
+
+pub fn processing_db_join_u32_key_column<T>(source: [T], key_of: fn(T) -> u32?) -> ProcessingDbJoinU32Column:
+    """Evaluate the key function once per record in source order."""
+    var values: [u32] = []
+    var present: [bool] = []
+    for record in source:
+        val key = key_of(record)
+        if val value = key:
+            values.push(value)
+            present.push(true)
+        else:
+            values.push(0u32)
+            present.push(false)
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+pub fn processing_db_join_snapshot_rows<T>(source: [T]) -> [T]:
+    """Take independent membership in traversal order using normal record copy semantics."""
+    var rows: [T] = []
+    for record in source:
+        rows.push(record)
+    rows
+
+# @allow(primitive_api) reason: The equality policy and pair cap mirror the shared join IR used by the prepared providers.
+pub fn processing_db_join_u32_by_cpu<L, R>(left: [L], right: [R], left_key: fn(L) -> u32?,
+        right_key: fn(R) -> u32?, kind: ProcessingDbJoinKind, match_missing: bool,
+        max_pairs: i64) -> Result<[ProcessingDbJoinedRow<L, R>], text>:
+    """Snapshot both batches, then evaluate left keys before right keys."""
+    val retained_left = processing_db_join_snapshot_rows(left)
+    val retained_right = processing_db_join_snapshot_rows(right)
+    val left_keys = processing_db_join_u32_key_column(retained_left, left_key)
+    val right_keys = processing_db_join_u32_key_column(retained_right, right_key)
+    val pairs = processing_db_join_u32_cpu(ProcessingDbJoinU32Ir(left: left_keys, right: right_keys,
+        kind: kind, match_missing: match_missing, max_pairs: max_pairs))?
+    processing_db_gather_joined_records(retained_left, retained_right, pairs)
+
+pub fn processing_db_gather_joined_records<L, R>(left: [L], right: [R],
+        pairs: [ProcessingDbJoinPair]) -> Result<[ProcessingDbJoinedRow<L, R>], text>:
+    var rows: [ProcessingDbJoinedRow<L, R>] = []
+    for pair in pairs:
+        if not pair.left.? and not pair.right.?:
+            return Err("db-join-pair-missing-both-records")
+        var left_row: L? = None
+        if val row = pair.left:
+            if row < 0 or row >= left.len(): return Err("db-join-pair-left-out-of-bounds")
+            left_row = Some(left[row])
+        var right_row: R? = None
+        if val row = pair.right:
+            if row < 0 or row >= right.len(): return Err("db-join-pair-right-out-of-bounds")
+            right_row = Some(right[row])
+        val joined: ProcessingDbJoinedRow<L, R> = ProcessingDbJoinedRow(left: left_row, right: right_row)
+        rows.push(joined)
+    Ok(rows)

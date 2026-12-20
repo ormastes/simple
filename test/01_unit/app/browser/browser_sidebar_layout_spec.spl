@@ -1,0 +1,79 @@
+use std.spec.{describe, it, expect}
+use app.browser.browser_types.{
+    BrowserCoord, BrowserPixelSize, BrowserPixelCoord, BrowserPoint,
+    BrowserViewportExtent, BrowserFlag, BrowserBookmarkItem, BrowserChromeTargetKind
+}
+use app.browser.interactive_shell.{
+    browser_compute_chrome_layout,
+    browser_compute_chrome_layout_with_sidebar,
+    browser_chrome_hit_test
+}
+
+fn _extent(w: i32, h: i32) -> BrowserViewportExtent:
+    BrowserViewportExtent(
+        width: BrowserPixelSize(value: w),
+        height: BrowserPixelSize(value: h)
+    )
+
+fn _point(x: i32, y: i32) -> BrowserPoint:
+    BrowserPoint(x: BrowserCoord(value: x), y: BrowserCoord(value: y))
+
+describe "browser chrome layout with Caret sidebar":
+    it "keeps existing browser_compute_chrome_layout geometry identical with zero-width sidebar":
+        val vp = _extent(1280, 800)
+        val bookmarks = [BrowserBookmarkItem(url: "https://example.com", title: "Example")]
+        val layout = browser_compute_chrome_layout(vp, bookmarks, BrowserFlag.On)
+
+        expect(layout.sidebar_rect.width.value).to_equal(0)
+        expect(layout.sidebar_rect.height.value).to_equal(0)
+        expect(layout.content_rect.x.value).to_equal(0)
+        expect(layout.content_rect.width.value).to_equal(1280)
+        expect(layout.content_rect.height.value).to_be_greater_than(0)
+
+        val content_pt = _point(layout.content_rect.x.value + 50, layout.content_rect.y.value + 50)
+        expect(browser_chrome_hit_test(layout, content_pt).kind == BrowserChromeTargetKind.ContentViewport).to_be(true)
+
+    it "splits content_rect and non-overlapping right-hand sidebar_rect and hit-tests CaretSidebar":
+        val vp = _extent(1280, 800)
+        val layout = browser_compute_chrome_layout_with_sidebar(
+            vp,
+            [],
+            BrowserFlag.Off,
+            BrowserPixelCoord(value: 320)
+        )
+
+        expect(layout.content_rect.x.value).to_equal(0)
+        expect(layout.content_rect.width.value).to_equal(960)
+        expect(layout.sidebar_rect.x.value).to_equal(960)
+        expect(layout.sidebar_rect.width.value).to_equal(320)
+        expect(layout.sidebar_rect.y.value).to_equal(layout.content_rect.y.value)
+        expect(layout.sidebar_rect.height.value).to_equal(layout.content_rect.height.value)
+
+        val content_pt = _point(959, layout.content_rect.y.value + 20)
+        expect(browser_chrome_hit_test(layout, content_pt).kind == BrowserChromeTargetKind.ContentViewport).to_be(true)
+
+        val sidebar_pt = _point(960, layout.sidebar_rect.y.value + 20)
+        expect(browser_chrome_hit_test(layout, sidebar_pt).kind == BrowserChromeTargetKind.CaretSidebar).to_be(true)
+
+    it "clamps oversized sidebar_width so content_rect keeps positive minimum width":
+        val vp = _extent(1000, 700)
+        val clamped = browser_compute_chrome_layout_with_sidebar(
+            vp,
+            [],
+            BrowserFlag.Off,
+            BrowserPixelCoord(value: 1500)
+        )
+
+        expect(clamped.content_rect.width.value).to_be_greater_than(0)
+        expect(clamped.sidebar_rect.width.value).to_be_greater_than(0)
+        expect(clamped.content_rect.width.value + clamped.sidebar_rect.width.value).to_equal(1000)
+        expect(clamped.sidebar_rect.x.value).to_equal(clamped.content_rect.width.value)
+
+        val zero_sb = browser_compute_chrome_layout_with_sidebar(
+            vp,
+            [],
+            BrowserFlag.Off,
+            BrowserPixelCoord(value: -40)
+        )
+        expect(zero_sb.sidebar_rect.width.value).to_equal(0)
+        expect(zero_sb.content_rect.width.value).to_equal(1000)

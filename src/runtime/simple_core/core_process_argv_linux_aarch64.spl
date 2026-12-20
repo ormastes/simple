@@ -1,0 +1,88 @@
+# Private value-ABI launch storage. No spawn entry points are selected here.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate zero-terminated launch bytes and a zeroed pointer vector", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release only owned launch storage", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "copy exactly the borrowed runtime text span", capabilities: [ffi, raw_ptr])
+extern fn memcpy(target: *mut u8, source: *const u8, size: u64) -> *mut u8
+extern fn rt_string_data(value: i64) -> i64
+extern fn rt_string_len(value: i64) -> i64
+extern fn rt_array_len(array: i64) -> i64
+extern fn rt_array_get_text(array: i64, idx: i64) -> i64
+@unsafe(reason: "read the aligned launch header and initialized vector entries", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "publish an owned string into the checked argument vector", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+
+# The runtime count includes embedded NUL bytes and excludes the terminator.
+# Neither a registered string nor its view needs a readable byte past the end.
+@representation_boundary(kind: "ffi", reason: "copy a borrowed text span into one owned C string", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn process_argv_copy_bytes(data: i64, length: i64) -> i64:
+    if length < 0 or length == 9223372036854775807: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val storage = calloc(1u64, (length + 1) as u64) as i64
+        if storage != 0 and length > 0:
+            val _ = memcpy(storage as *mut u8, data as *const u8, length as u64)
+        storage
+
+# Consume only after the launch has finished borrowing every string.
+# The count tracks the initialized prefix, excluding the command.
+@unsafe(reason: "consume one exclusively owned complete or partial launch vector", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_process_argv_drop_v1(owner: i64):
+    if owner <= 0: return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var count = spl_load_i64(owner, 0)
+        while count > 0:
+            free(spl_load_i64(owner, 8 + count * 8) as *mut u8)
+            count = count - 1
+        free(spl_load_i64(owner, 8) as *mut u8)
+        free(owner as *mut u8)
+
+# Positive result owns [argc, command, arg0, ..., argN, NULL]. argc excludes
+# the command. owner + 8 is exec argv and owner + 16 is the C argument tail.
+# -EINVAL for a missing command, -E2BIG for invalid count, -ENOMEM on copy
+# failure. Missing elements become ""; allocation failure never changes argv.
+@unsafe(reason: "borrow runtime values synchronously and transfer an independently owned vector", capabilities: [ffi, raw_ptr])
+pub fn core_process_argv_copy_v1(cmd: i64, args: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val data = rt_string_data(cmd)
+        if data == 0: return -22
+        val count = if args == 0: 0 else: rt_array_len(args)
+        core_process_argv_copy_counted_v1(data, rt_string_len(cmd), args, count)
+
+# Borrow a counted command and a validated argument range. The caller chooses
+# the negative-count policy before entering this common ownership path.
+@representation_boundary(kind: "ffi", reason: "own every copied word and the pointer vector until one matching drop", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "copy the borrowed command span and each argument into one launch owner", capabilities: [ffi, raw_ptr])
+pub fn core_process_argv_copy_counted_v1(data: i64, cmd_len: i64, args: i64, count: i64) -> i64:
+    if data == 0: return -22
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if count < 0 or count > (9223372036854775807 - 24) / 8: return -7
+        val owner = calloc(1u64, (24 + count * 8) as u64) as i64
+        if owner == 0: return -12
+        val command = process_argv_copy_bytes(data, cmd_len)
+        if command == 0:
+            free(owner as *mut u8)
+            return -12
+        spl_store_i64(owner, 8, command)
+        var index: i64 = 0
+        while index < count:
+            val item = rt_array_get_text(args, index)
+            val bytes = rt_string_data(item)
+            val length = if bytes == 0: 0 else: rt_string_len(item)
+            val argument = process_argv_copy_bytes(bytes, length)
+            if argument == 0:
+                core_process_argv_drop_v1(owner)
+                return -12
+            spl_store_i64(owner, 16 + index * 8, argument)
+            index = index + 1
+            spl_store_i64(owner, 0, index)
+        owner
+
+@end
+@end

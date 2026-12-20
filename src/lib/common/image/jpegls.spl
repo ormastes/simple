@@ -1,0 +1,464 @@
+# JPEG-LS (LOCO-I) Lossless Image Codec — Pure Simple
+#
+# Implements the ISO/IEC 14495-1 (ITU-T T.87) LOCO-I lossless predictive
+# coding pipeline inside a compact self-describing "JPLS" container:
+# - Causal Median Edge Detector (MED) predictor using neighbors a, b, c
+# - 3-gradient quantized context model (d1=d-b, d2=b-c, d3=c-a; T1=3, T2=7, T3=21)
+# - Sign-flipped symmetric 365 contexts (0..364) with adaptive A, B, C, N state
+#   and RESET=64 halving + bias correction
+# - Limited-length Golomb-Rice residual coding (k from N[q]<<k < A[q], zigzag
+#   signed mapping with JPEG-LS bias flip, escape limit for large quotients)
+# - Upfront `max_pixels` budget enforcement + Adler-32 integrity trailer
+
+pub struct JpegLsImage:
+    width: i32
+    height: i32
+    channels: u8       # 1 = grayscale, 3 = RGB
+    pixels: [u32]      # row-major 0xAARRGGBB (alpha 255)
+
+val JPLS_VERSION: u8 = 1u8
+val JPLS_HEADER_LEN: i64 = 18
+val JPLS_TRAILER_LEN: i64 = 4
+val JPLS_MIN_BYTES: i64 = 22
+val JPLS_NUM_CONTEXTS: i64 = 365
+val JPLS_RESET: i64 = 64
+val JPLS_T1: i64 = 3
+val JPLS_T2: i64 = 7
+val JPLS_T3: i64 = 21
+val JPLS_LIMIT_Q: i64 = 23   # LIMIT(32) - qbpp(8) - 1
+
+# ============================================================================
+# Public API
+# ============================================================================
+
+pub fn jpegls_signature_valid(data: [u8]) -> bool:
+    """Check whether `data` starts with the 4-byte 'JPLS' magic and header."""
+    data.len() >= JPLS_MIN_BYTES and
+        data[0] == 74u8 and data[1] == 80u8 and
+        data[2] == 76u8 and data[3] == 83u8
+
+pub fn encode_jpegls_from_argb(
+    pixels: [u32],
+    width: i32,
+    height: i32,
+    grayscale: bool
+) -> Result<[u8], text>:
+    """Encode ARGB [u32] pixels losslessly using LOCO-I / JPEG-LS."""
+    val w = width as i64
+    val h = height as i64
+    if w <= 0 or h <= 0:
+        return Err("jpegls: invalid dimensions {w}x{h}")
+    val pixel_count = w * h
+    if pixels.len() != pixel_count:
+        return Err("jpegls: pixel buffer length {pixels.len()} != {pixel_count}")
+
+    val channels: u8 = if grayscale: 1u8 else: 3u8
+    var bw = _LsBitWriter(out: [], bitbuf: 0, bitcnt: 0)
+
+    if grayscale:
+        var plane: [i64] = [0; pixel_count]
+        var i: i64 = 0
+        while i < pixel_count:
+            val px = (pixels[i] as i64) & 0xFFFFFFFF
+            val r = (px >> 16) & 0xFF
+            val g = (px >> 8) & 0xFF
+            val b = px & 0xFF
+            plane[i] = if r == g and g == b: r else: (77 * r + 150 * g + 29 * b + 128) >> 8
+            i = i + 1
+        bw.encode_plane(plane, w, h)
+    else:
+        var pr: [i64] = [0; pixel_count]
+        var pg: [i64] = [0; pixel_count]
+        var pb: [i64] = [0; pixel_count]
+        var i: i64 = 0
+        while i < pixel_count:
+            val px = (pixels[i] as i64) & 0xFFFFFFFF
+            pr[i] = (px >> 16) & 0xFF
+            pg[i] = (px >> 8) & 0xFF
+            pb[i] = px & 0xFF
+            i = i + 1
+        bw.encode_plane(pr, w, h)
+        bw.encode_plane(pg, w, h)
+        bw.encode_plane(pb, w, h)
+
+    bw.flush()
+    val payload = bw.out
+    val payload_len = payload.len()
+
+    var out: [u8] = [74u8, 80u8, 76u8, 83u8, JPLS_VERSION, channels]
+    out = _jpls_push_u32_be(out, w)
+    out = _jpls_push_u32_be(out, h)
+    out = _jpls_push_u32_be(out, payload_len)
+    var j: i64 = 0
+    while j < payload_len:
+        out.push(payload[j])
+        j = j + 1
+    val csum = _jpls_adler32(out, 0, out.len())
+    out = _jpls_push_u32_be(out, csum)
+    Ok(out)
+
+pub fn decode_jpegls_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<JpegLsImage, text>:
+    """Decode a 'JPLS' LOCO-I lossless stream within `max_pixels` budget."""
+    if data.len() < JPLS_MIN_BYTES:
+        return Err("jpegls: truncated stream (need >= {JPLS_MIN_BYTES} bytes)")
+    if not jpegls_signature_valid(data):
+        return Err("jpegls: invalid magic (expected 'JPLS')")
+    val version = data[4]
+    if version != JPLS_VERSION:
+        return Err("jpegls: unsupported version {version}")
+    val channels = data[5]
+    if channels != 1u8 and channels != 3u8:
+        return Err("jpegls: invalid channel count {channels}")
+
+    val w = _jpls_read_u32_be(data, 6)
+    val h = _jpls_read_u32_be(data, 10)
+    val payload_len = _jpls_read_u32_be(data, 14)
+    if w <= 0 or h <= 0:
+        return Err("jpegls: invalid dimensions {w}x{h}")
+    if max_pixels <= 0 or w > max_pixels or h > max_pixels or w > max_pixels / h:
+        return Err("jpegls: dimensions {w}x{h} exceed pixel budget {max_pixels}")
+
+    val expected_len = JPLS_HEADER_LEN + payload_len + JPLS_TRAILER_LEN
+    if payload_len < 0 or data.len() != expected_len:
+        return Err("jpegls: stream length mismatch (expected {expected_len}, got {data.len()})")
+
+    val trailer_off = JPLS_HEADER_LEN + payload_len
+    val stored_csum = _jpls_read_u32_be(data, trailer_off)
+    val calc_csum = _jpls_adler32(data, 0, trailer_off)
+    if stored_csum != calc_csum:
+        return Err("jpegls: checksum mismatch")
+
+    var br = _LsBitReader(
+        data: data,
+        pos: JPLS_HEADER_LEN,
+        end_pos: trailer_off,
+        bitbuf: 0,
+        bitcnt: 0,
+        eof_err: false
+    )
+
+    val pixel_count = w * h
+    var pixels: [u32] = [0u32; pixel_count]
+    if channels == 1u8:
+        val plane_r = br.decode_plane(w, h)
+        if val Err(e) = plane_r:
+            return Err(e)
+        if val Ok(plane) = plane_r:
+            var i: i64 = 0
+            while i < pixel_count:
+                val v = (plane[i] & 0xFF) as u32
+                pixels[i] = 0xFF000000u32 | (v << 16) | (v << 8) | v
+                i = i + 1
+    else:
+        val pr_r = br.decode_plane(w, h)
+        if val Err(e) = pr_r:
+            return Err(e)
+        val pg_r = br.decode_plane(w, h)
+        if val Err(e) = pg_r:
+            return Err(e)
+        val pb_r = br.decode_plane(w, h)
+        if val Err(e) = pb_r:
+            return Err(e)
+        if val Ok(pr) = pr_r:
+            if val Ok(pg) = pg_r:
+                if val Ok(pb) = pb_r:
+                    var i: i64 = 0
+                    while i < pixel_count:
+                        val r = (pr[i] & 0xFF) as u32
+                        val g = (pg[i] & 0xFF) as u32
+                        val b = (pb[i] & 0xFF) as u32
+                        pixels[i] = 0xFF000000u32 | (r << 16) | (g << 8) | b
+                        i = i + 1
+
+    if br.eof_err:
+        return Err("jpegls: truncated Golomb-Rice bitstream")
+    if br.pos != trailer_off:
+        return Err("jpegls: trailing unconsumed bytes in bitstream")
+
+    Ok(JpegLsImage(
+        width: w as i32,
+        height: h as i32,
+        channels: channels,
+        pixels: pixels
+    ))
+
+# ============================================================================
+# LOCO-I Prediction, Context Modeling, and Adaptive State
+# ============================================================================
+
+fn _jpls_med_predict(a: i64, b: i64, c: i64) -> i64:
+    """Median Edge Detector (MED) causal predictor."""
+    val min_ab = if a < b: a else: b
+    val max_ab = if a > b: a else: b
+    if c >= max_ab:
+        min_ab
+    elif c <= min_ab:
+        max_ab
+    else:
+        a + b - c
+
+fn _jpls_quantize_grad(d: i64) -> i64:
+    """Quantize local gradient using standard T1=3, T2=7, T3=21 thresholds."""
+    if d <= -JPLS_T3: -4
+    elif d <= -JPLS_T2: -3
+    elif d <= -JPLS_T1: -2
+    elif d < 0: -1
+    elif d == 0: 0
+    elif d < JPLS_T1: 1
+    elif d < JPLS_T2: 2
+    elif d < JPLS_T3: 3
+    else: 4
+
+fn _jpls_context_index_and_sign(d1: i64, d2: i64, d3: i64) -> (i64, i64):
+    """Map 3 local gradients to symmetric context 0..364 and sign {1, -1}."""
+    var q1 = _jpls_quantize_grad(d1)
+    var q2 = _jpls_quantize_grad(d2)
+    var q3 = _jpls_quantize_grad(d3)
+    var sign: i64 = 1
+    if q1 < 0 or (q1 == 0 and q2 < 0) or (q1 == 0 and q2 == 0 and q3 < 0):
+        q1 = -q1
+        q2 = -q2
+        q3 = -q3
+        sign = -1
+    val q = q1 * 81 + q2 * 9 + q3
+    (q, sign)
+
+class _LsContextState:
+    a: [i64]
+    b: [i64]
+    c: [i64]
+    n: [i64]
+
+    fn compute_k(q: i64) -> i64:
+        var k: i64 = 0
+        val nq = self.n[q]
+        val aq = self.a[q]
+        while (nq << k) < aq and k < 8:
+            k = k + 1
+        k
+
+    me update(q: i64, err: i64):
+        """ITU-T T.87 §A.6 context counter update with RESET=64 halving."""
+        var bq = self.b[q] + err
+        val abs_err = if err < 0: -err else: err
+        var aq = self.a[q] + abs_err
+        var nq = self.n[q]
+        if nq == JPLS_RESET:
+            aq = aq >> 1
+            bq = if bq >= 0: bq >> 1 else: -((1 - bq) >> 1)
+            nq = nq >> 1
+        nq = nq + 1
+
+        var cq = self.c[q]
+        if bq <= -nq:
+            bq = bq + nq
+            if cq > -128:
+                cq = cq - 1
+            if bq <= -nq:
+                bq = -nq + 1
+        elif bq > 0:
+            bq = bq - nq
+            if cq < 127:
+                cq = cq + 1
+            if bq > 0:
+                bq = 0
+
+        self.a[q] = aq
+        self.b[q] = bq
+        self.c[q] = cq
+        self.n[q] = nq
+
+fn _jpls_new_context_state() -> _LsContextState:
+    _LsContextState(
+        a: [4; JPLS_NUM_CONTEXTS],
+        b: [0; JPLS_NUM_CONTEXTS],
+        c: [0; JPLS_NUM_CONTEXTS],
+        n: [1; JPLS_NUM_CONTEXTS]
+    )
+
+fn _jpls_clamp_u8(v: i64) -> i64:
+    if v < 0: 0 elif v > 255: 255 else: v
+
+# ============================================================================
+# Golomb-Rice Bitstream Writer / Reader & Framing Helpers
+# ============================================================================
+
+class _LsBitWriter:
+    out: [u8]
+    bitbuf: i64
+    bitcnt: i64
+
+    me write_bits(bits: i64, n: i64):
+        if n <= 0:
+            return
+        val mask = (1 << n) - 1
+        self.bitbuf = (self.bitbuf << n) | (bits & mask)
+        self.bitcnt = self.bitcnt + n
+        while self.bitcnt >= 8:
+            self.bitcnt = self.bitcnt - 8
+            self.out.push(((self.bitbuf >> self.bitcnt) & 0xFF) as u8)
+
+    me write_golomb(merr: i64, k: i64):
+        val quot = merr >> k
+        if quot < JPLS_LIMIT_Q:
+            if quot > 0:
+                self.write_bits(0, quot)
+            self.write_bits(1, 1)
+            if k > 0:
+                self.write_bits(merr & ((1 << k) - 1), k)
+        else:
+            # Escape: LIMIT_Q zeros + 1 + 8-bit (merr - 1)
+            self.write_bits(0, JPLS_LIMIT_Q)
+            self.write_bits(1, 1)
+            self.write_bits((merr - 1) & 0xFF, 8)
+
+    me encode_plane(plane: [i64], w: i64, h: i64):
+        var ctx = _jpls_new_context_state()
+        var y: i64 = 0
+        while y < h:
+            val row_off = y * w
+            val prev_off = (y - 1) * w
+            var x: i64 = 0
+            while x < w:
+                val rb = if y == 0: 0 else: plane[prev_off + x]
+                val ra = if x == 0: rb else: plane[row_off + x - 1]
+                val rc = if y == 0: 0 elif x == 0: (if y >= 2: plane[(y - 2) * w] else: 0) else: plane[prev_off + x - 1]
+                val rd = if y == 0: 0 elif x + 1 >= w: rb else: plane[prev_off + x + 1]
+
+                val (q, sign) = _jpls_context_index_and_sign(rd - rb, rb - rc, rc - ra)
+                val pred_raw = _jpls_med_predict(ra, rb, rc)
+                val px = _jpls_clamp_u8(if sign > 0: pred_raw + ctx.c[q] else: pred_raw - ctx.c[q])
+
+                val sample = plane[row_off + x]
+                var err = sample - px
+                if sign < 0:
+                    err = -err
+                if err < -128:
+                    err = err + 256
+                elif err >= 128:
+                    err = err - 256
+
+                val k = ctx.compute_k(q)
+                val flip_bias = k == 0 and (2 * ctx.b[q]) <= -ctx.n[q]
+                val merr = if flip_bias:
+                    if err >= 0: 2 * err + 1 else: -2 * (err + 1)
+                else:
+                    if err >= 0: 2 * err else: -2 * err - 1
+
+                self.write_golomb(merr, k)
+                ctx.update(q, err)
+                x = x + 1
+            y = y + 1
+
+    me flush():
+        if self.bitcnt > 0:
+            val pad = 8 - self.bitcnt
+            self.write_bits(0, pad)
+        self.bitbuf = 0
+        self.bitcnt = 0
+
+class _LsBitReader:
+    data: [u8]
+    pos: i64
+    end_pos: i64
+    bitbuf: i64
+    bitcnt: i64
+    eof_err: bool
+
+    me read_bit() -> i64:
+        if self.bitcnt == 0:
+            if self.pos >= self.end_pos:
+                self.eof_err = true
+                return 0
+            self.bitbuf = self.data[self.pos] as i64
+            self.pos = self.pos + 1
+            self.bitcnt = 8
+        self.bitcnt = self.bitcnt - 1
+        (self.bitbuf >> self.bitcnt) & 1
+
+    me read_bits(n: i64) -> i64:
+        var v: i64 = 0
+        var i: i64 = 0
+        while i < n:
+            v = (v << 1) | self.read_bit()
+            i = i + 1
+        v
+
+    me read_golomb(k: i64) -> i64:
+        var zeros: i64 = 0
+        while zeros < JPLS_LIMIT_Q:
+            val b = self.read_bit()
+            if self.eof_err:
+                return -1
+            if b == 1:
+                val rem = if k > 0: self.read_bits(k) else: 0
+                return (zeros << k) | rem
+            zeros = zeros + 1
+        # Must see terminating '1' after JPLS_LIMIT_Q zeros
+        val stop = self.read_bit()
+        if self.eof_err or stop != 1:
+            self.eof_err = true
+            return -1
+        self.read_bits(8) + 1
+
+    me decode_plane(w: i64, h: i64) -> Result<[i64], text>:
+        var plane: [i64] = [0; w * h]
+        var ctx = _jpls_new_context_state()
+        var y: i64 = 0
+        while y < h:
+            val row_off = y * w
+            val prev_off = (y - 1) * w
+            var x: i64 = 0
+            while x < w:
+                val rb = if y == 0: 0 else: plane[prev_off + x]
+                val ra = if x == 0: rb else: plane[row_off + x - 1]
+                val rc = if y == 0: 0 elif x == 0: (if y >= 2: plane[(y - 2) * w] else: 0) else: plane[prev_off + x - 1]
+                val rd = if y == 0: 0 elif x + 1 >= w: rb else: plane[prev_off + x + 1]
+
+                val (q, sign) = _jpls_context_index_and_sign(rd - rb, rb - rc, rc - ra)
+                val pred_raw = _jpls_med_predict(ra, rb, rc)
+                val px = _jpls_clamp_u8(if sign > 0: pred_raw + ctx.c[q] else: pred_raw - ctx.c[q])
+
+                val k = ctx.compute_k(q)
+                val merr = self.read_golomb(k)
+                if self.eof_err or merr < 0 or merr > 255:
+                    return Err("jpegls: corrupt Golomb-Rice symbol at ({x},{y})")
+
+                val flip_bias = k == 0 and (2 * ctx.b[q]) <= -ctx.n[q]
+                val err = if flip_bias:
+                    if (merr & 1) == 0: -(merr >> 1) - 1 else: (merr - 1) >> 1
+                else:
+                    if (merr & 1) == 0: merr >> 1 else: -((merr + 1) >> 1)
+
+                var rx = if sign > 0: px + err else: px - err
+                if rx < 0:
+                    rx = rx + 256
+                elif rx >= 256:
+                    rx = rx - 256
+                plane[row_off + x] = rx
+                ctx.update(q, err)
+                x = x + 1
+            y = y + 1
+        Ok(plane)
+
+fn _jpls_push_u32_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _jpls_read_u32_be(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 24) | ((data[off + 1] as i64) << 16) |
+        ((data[off + 2] as i64) << 8) | (data[off + 3] as i64)
+
+fn _jpls_adler32(data: [u8], start: i64, end_pos: i64) -> i64:
+    var s1: i64 = 1
+    var s2: i64 = 0
+    var i: i64 = start
+    while i < end_pos:
+        s1 = (s1 + (data[i] as i64)) % 65521
+        s2 = (s2 + s1) % 65521
+        i = i + 1
+    (s2 << 16) | s1

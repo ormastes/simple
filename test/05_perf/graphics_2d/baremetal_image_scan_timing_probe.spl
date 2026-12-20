@@ -1,0 +1,88 @@
+# Standalone opt-in probe. Compile this entry with an admitted native producer.
+# Run the linked executable with /usr/bin/time -f 'peak_rss_kib=%M' and record
+# SHA-256 of the linked executable and compiler plus the source revision.
+# Only engine=native and execution_fallback=false qualify as native timing.
+# An all-pass mask forces draw_image's full source traversal.
+# Both paths render the same clipped viewport. No latency threshold is set.
+
+use std.gc_async_mut.gpu.engine2d.backend_baremetal.{BaremetalBackend}
+use std.gpu.engine2d.framebuffer_surface.{FramebufferSurface}
+use .host_buffer_surface.{HostBufferSurface}
+use std.gpu.engine2d.color.{rgb}
+use std.nogc_sync_mut.sffi.time.{time_monotonic_ns}
+
+extern fn rt_is_interpreter_runtime() -> bool
+extern fn rt_is_jit_runtime() -> bool
+
+fn sorted_times(times: [i64]) -> [i64]:
+    var sorted = times
+    for i in 1..sorted.len():
+        val time = sorted[i]
+        var j = i
+        while j > 0 and sorted[j - 1] > time:
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        sorted[j] = time
+    sorted
+
+fn image_checksum(pixels: [u32]) -> i64:
+    var total: i64 = 0
+    for i in 0..pixels.len():
+        total = (total + pixels[i].to_i64() * (i + 1)) % 2147483647
+    total
+
+fn benchmark(samples: i64, source_side: i32, viewport: i32) -> i64:
+    val source_pixels = source_side * source_side
+    val visible_pixels = viewport * viewport
+    val shift = source_side - viewport
+    var source: [u32] = []
+    for i in 0..source_pixels:
+        source.push(rgb((i % 251).to_u8(), ((i / 251) % 251).to_u8(), 77))
+    var expected: [u32] = []
+    for row in shift..source_side:
+        for col in shift..source_side:
+            expected.push(source[row * source_side + col])
+
+    val bounded_fb: FramebufferSurface = HostBufferSurface.create(viewport, viewport)
+    val full_fb: FramebufferSurface = HostBufferSurface.create(viewport, viewport)
+    var bounded = BaremetalBackend.create_sized(bounded_fb, viewport, viewport)
+    var full = BaremetalBackend.create_sized(full_fb, viewport, viewport)
+    full.set_mask([1u8; visible_pixels], viewport, viewport)
+    var bounded_times: [i64] = []
+    var full_times: [i64] = []
+    for sample in 0..samples + 1:
+        bounded.clear(rgb(0, 0, 0))
+        full.clear(rgb(0, 0, 0))
+        val bounded_start = time_monotonic_ns()
+        bounded.draw_image(-shift, -shift, source_side, source_side, source)
+        val bounded_end = time_monotonic_ns()
+        val full_start = time_monotonic_ns()
+        full.draw_image(-shift, -shift, source_side, source_side, source)
+        val full_end = time_monotonic_ns()
+        if bounded_start <= 0 or full_start <= 0 or bounded_end <= bounded_start or full_end <= full_start:
+            print "baremetal_image_scan status=error reason=monotonic_clock_unavailable"
+            return 1
+        if bounded.last_image_source_pixels != source_pixels or full.last_image_source_pixels != source_pixels or bounded.last_image_examined_pixels != visible_pixels or full.last_image_examined_pixels != visible_pixels:
+            print "baremetal_image_scan status=error reason=unexpected_work_receipt"
+            return 2
+        if bounded.read_pixels() != expected or full.read_pixels() != expected:
+            print "baremetal_image_scan status=error reason=output_mismatch"
+            return 3
+        if sample > 0:
+            bounded_times.push(bounded_end - bounded_start)
+            full_times.push(full_end - full_start)
+
+    val bounded_sorted = sorted_times(bounded_times)
+    val full_sorted = sorted_times(full_times)
+    val p50 = (samples * 50 + 99) / 100 - 1
+    val p95 = (samples * 95 + 99) / 100 - 1
+    val engine = if rt_is_interpreter_runtime(): "interpreter" elif rt_is_jit_runtime(): "jit" else: "native"
+    val fallback = engine == "interpreter"
+    val checksum = image_checksum(expected)
+    print "baremetal_image_scan status=ok backend=baremetal engine={engine} execution_fallback={fallback} samples={samples} viewport={viewport}x{viewport} source={source_side}x{source_side} visible_pixels={visible_pixels} checksum={checksum}"
+    print "baremetal_image_scan_bounded p50_ns={bounded_sorted[p50]} p95_ns={bounded_sorted[p95]}"
+    print "baremetal_image_scan_full p50_ns={full_sorted[p50]} p95_ns={full_sorted[p95]}"
+    0
+
+fn main() -> i64:
+    benchmark(31, 128, 16)

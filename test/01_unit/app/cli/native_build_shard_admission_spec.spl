@@ -1,0 +1,76 @@
+use std.spec
+use std.io_runtime.{file_read}
+use app.cli.native_build_shard_admission.{native_build_shard_worker_limit,
+    native_build_hir_shard_policy_v1, native_build_shard_admission_v1}
+
+describe "native-build shard RSS admission":
+
+    it "keeps HIR disabled when parse warming is disabled without explicit opt-in":
+        expect(native_build_hir_shard_policy_v1("0", "")).to_equal(0)
+        expect(native_build_hir_shard_policy_v1("0", "auto")).to_equal(0)
+
+    it "honors explicit HIR disable independently of parse policy":
+        expect(native_build_hir_shard_policy_v1("", "0")).to_equal(0)
+        expect(native_build_hir_shard_policy_v1("1", "0")).to_equal(0)
+        expect(native_build_hir_shard_policy_v1("0", "0")).to_equal(0)
+
+    it "requires explicit HIR-only source admission for the parser workaround":
+        expect(native_build_hir_shard_policy_v1("0", "1")).to_equal(2)
+
+    it "preserves ordinary HIR routing and the requested twenty-worker ceiling":
+        expect(native_build_hir_shard_policy_v1("", "")).to_equal(1)
+        expect(native_build_hir_shard_policy_v1("1", "1")).to_equal(1)
+        expect(native_build_shard_worker_limit(20, 0, 2560, 0)).to_equal(20)
+        expect(native_build_shard_worker_limit(20, 102400, 2560, 0)).to_equal(20)
+
+    it "defaults a 5 GiB budget to two measured 2.5 GiB workers":
+        expect(native_build_shard_worker_limit(8, 5120, 2560, 0)).to_equal(2)
+
+    it "admits one worker when the budget is smaller than one estimate":
+        expect(native_build_shard_worker_limit(8, 1024, 2560, 0)).to_equal(1)
+
+    it "preserves explicitly budgeted parallelism without exceeding request":
+        expect(native_build_shard_worker_limit(8, 20480, 2560, 0)).to_equal(8)
+        expect(native_build_shard_worker_limit(4, 20480, 2560, 0)).to_equal(4)
+
+    it "supports an explicit uncapped budget and independent hard maximum":
+        expect(native_build_shard_worker_limit(8, 0, 2560, 0)).to_equal(8)
+        expect(native_build_shard_worker_limit(8, 0, 2560, 3)).to_equal(3)
+
+    it "falls back safely for a malformed non-positive estimate":
+        expect(native_build_shard_worker_limit(8, 5120, 0, 0)).to_equal(2)
+
+    it "does not turn a negative budget into accidental unlimited admission":
+        expect(native_build_shard_worker_limit(8, -1, 2560, 0)).to_equal(2)
+
+    it "defaults to two workers in low-memory mode and keeps ordinary live sizing":
+        expect(native_build_shard_admission_v1(8, "1", "", "", "")).to_equal(2)
+        expect(native_build_shard_admission_v1(8, "0", "", "", "")).to_equal(8)
+        expect(native_build_shard_admission_v1(8, "", "", "", "3")).to_equal(3)
+
+    it "applies explicit limits without increasing an existing live cap":
+        expect(native_build_shard_admission_v1(8, "", "5120", "1024", "4")).to_equal(4)
+        expect(native_build_shard_admission_v1(3, "1", "5120", "1024", "4")).to_equal(3)
+        expect(native_build_shard_admission_v1(1, "1", "", "", "")).to_equal(1)
+        expect(native_build_shard_admission_v1(0, "1", "", "", "")).to_equal(0)
+
+    it "only opts out of the RSS budget for an explicit zero":
+        expect(native_build_shard_admission_v1(8, "1", "0", "", "")).to_equal(8)
+        expect(native_build_shard_admission_v1(8, "1", "0", "", "3")).to_equal(3)
+        expect(native_build_shard_admission_v1(8, "1", "-1", "0", "")).to_equal(2)
+        expect(native_build_shard_admission_v1(8, "", "0oops", "-3", "")).to_equal(2)
+        expect(native_build_shard_admission_v1(8, "1", "9223372036854775808", "", "")).to_equal(2)
+
+    it "clamps both deterministic shard phases through one memory budget":
+        val src = file_read("src/app/cli/native_build_main.spl")
+        expect(src).to_contain("val requested_parse_shards = if small_closure_skip_shards: 0 else: native_build_parse_shard_count(args)")
+        expect(src).to_contain("native_build_hir_shard_count(args), closure_files, small_closure_max)")
+        expect(src).to_contain("native_build_shard_threads(args, shard_parse_worker_budget_kb_for_v1(")
+        expect(src).to_contain("val (hir_peaks, best_peak, best_record) = native_build_hir_peak_inputs_v1(args)")
+        expect(src).to_contain("shard_worker_estimate_kib_v1(hir_default, hir_peaks, hir_override)")
+        expect(src).to_contain("shard_hir_worker_price_note_v1(hir_override, best_peak, best_record, worker_budget)")
+        expect(src).to_contain("shard_hir_worker_price_note_v1(override_kib, recorded_peak, peak_record, est_kib)")
+        expect(src).to_contain("val threads = shard_threads_mem_cap(isolation_request, worker_budget, parent_peak)\n    native_build_memory_admit_shards(threads)")
+        expect(src).to_contain("val threads = if requested > cap: cap else: requested\n    native_build_memory_admit_shards(threads)")
+        expect(src).to_contain("shard_threads_mem_cap(threads, budget_kb)")
+        expect(src).to_contain("env_get(\"SIMPLE_MIR_SHARD_INTERFACE_HIR\") ?? \"\", mir_flag == \"1\")")

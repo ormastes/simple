@@ -1,0 +1,270 @@
+"""Backend-neutral source operations for typed tile views."""
+
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingTicket}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingTileGemmTwoSlotStoreIr}
+use std.common.processing.tile_ir.{
+    ProcessingTileF32RowMaximum, ProcessingTileF32RowMinimum, ProcessingTileF32RowSum,
+    ProcessingTileRowReductionKind, ProcessingTileRowReductionIr, ProcessingTileRowReductionResult,
+    ProcessingTileF32OutputView, ProcessingTileF32Accumulator, ProcessingTileStoreIr,
+    ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileOutputRegion, processing_tile_gemm_output_region,
+    ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, ProcessingTileF32RowPrefix, ProcessingTileLoadedF16,
+    processing_tile_accumulator_cpu, processing_tile_fragment_mma_cpu, tile_accumulator_shape_valid
+}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+
+# reason: public tile API exposes explicit pixel/tile matrix dimensions as i64 per TL0-B spec.
+# @allow(primitive_api)
+pub fn matrix_f16_bits(values: [u16], rows: i64, cols: i64) -> ProcessingTileF16View:
+    """Describe a packed row-major matrix of binary16 payloads."""
+    ProcessingTileF16View(values: values, rows: rows, cols: cols, offset: 0, row_stride: cols)
+
+# reason: public tile GEMM API exposes explicit relu and i64 tile shape defaults per TL0-B spec.
+# @allow(primitive_api)
+pub fn gemm(executor: ConfiguredSosixProcessingExecutor,
+        left: ProcessingTileF16View, right: ProcessingTileF16View,
+        relu: bool = false, tile_rows: i64 = 64, tile_cols: i64 = 64,
+        inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit binary16 GEMM with binary32 accumulation and output."""
+    val descriptor = ProcessingTileGemmIr(
+        left: left, right: right, tile_rows: tile_rows, tile_cols: tile_cols,
+        inner_step: inner_step, relu: relu)
+    submit_gemm(executor, descriptor)
+
+# reason: public tile GEMM region API exposes explicit relu and i64 tile shape defaults per TL0-B spec.
+# @allow(primitive_api)
+pub fn gemm_region(executor: ConfiguredSosixProcessingExecutor,
+               left: ProcessingTileF16View, right: ProcessingTileF16View,
+               output_region: ProcessingTileOutputRegion, relu: bool = false,
+               tile_rows: i64 = 64, tile_cols: i64 = 64,
+               inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit GEMM for one checked rectangle of the output."""
+    val descriptor = ProcessingTileGemmIr(
+        left: left, right: right, tile_rows: tile_rows, tile_cols: tile_cols,
+        inner_step: inner_step, relu: relu)
+    match processing_tile_gemm_output_region(descriptor, output_region):
+        case Ok(checked): submit_gemm(executor, checked)
+        case Err(reason): Err(reason)
+
+fn submit_gemm(executor: ConfiguredSosixProcessingExecutor,
+               operation: ProcessingTileGemmIr) -> Result<ProcessingTicket, text>:
+    match executor.prepare(ProcessingCpuOperation.TileGemm(operation)):
+        case Ok(plan): executor.submit(plan)
+        case Err(reason): Err(reason)
+
+fn gemm_ready(ready: ProcessingReadyOperationsV1,
+        left: ProcessingTileF16View, right: ProcessingTileF16View,
+        relu: bool = false, tile_rows: i64 = 64, tile_cols: i64 = 64,
+        inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit binary16 GEMM through the application's scoped ready operations."""
+    val descriptor = tile_gemm_descriptor(left, right, relu, tile_rows, tile_cols, inner_step)
+    submit_gemm_ready(ready, descriptor)
+
+fn gemm_region_ready(ready: ProcessingReadyOperationsV1,
+               left: ProcessingTileF16View, right: ProcessingTileF16View,
+               output_region: ProcessingTileOutputRegion, relu: bool = false,
+               tile_rows: i64 = 64, tile_cols: i64 = 64,
+               inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit one checked output rectangle through the scoped ready operations."""
+    val descriptor = tile_gemm_descriptor(left, right, relu, tile_rows, tile_cols, inner_step)
+    match processing_tile_gemm_output_region(descriptor, output_region):
+        case Ok(checked): submit_gemm_ready(ready, checked)
+        case Err(reason): Err(reason)
+
+fn gemm_region_two_slot_ready(ready: ProcessingReadyOperationsV1,
+               left: ProcessingTileF16View, right: ProcessingTileF16View,
+               output_region: ProcessingTileOutputRegion, relu: bool = false,
+               tile_rows: i64 = 64, tile_cols: i64 = 64,
+               inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit one output rectangle with the exact paired two-slot panel schedule."""
+    val descriptor = tile_gemm_descriptor(left, right, relu, tile_rows, tile_cols, inner_step)
+    val checked = processing_tile_gemm_output_region(descriptor, output_region)?
+    val plan = ready.prepare(ProcessingCpuOperation.TileGemmTwoSlot(checked))?
+    ready.submit(plan)
+
+fn gemm_region_two_slot_ready_cpu(ready: ProcessingReadyOperationsV1,
+               left: ProcessingTileF16View, right: ProcessingTileF16View,
+               output_region: ProcessingTileOutputRegion, relu: bool = false,
+               tile_rows: i64 = 64, tile_cols: i64 = 64,
+               inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Compatibility spelling for the two-slot ready operation."""
+    gemm_region_two_slot_ready(ready, left, right, output_region, relu, tile_rows, tile_cols, inner_step)
+
+fn gemm_store_region_two_slot_ready(ready: ProcessingReadyOperationsV1,
+        left: ProcessingTileF16View, right: ProcessingTileF16View, destination: ProcessingTileF32OutputView,
+        output_region: ProcessingTileOutputRegion, relu: bool, tile_rows: i64, tile_cols: i64,
+        inner_step: i64) -> Result<ProcessingTicket, text>:
+    """Compute the checked two-slot GEMM and store into the owned output rectangle."""
+    val descriptor = tile_gemm_descriptor(left, right, relu, tile_rows, tile_cols, inner_step)
+    val checked = processing_tile_gemm_output_region(descriptor, output_region)?
+    val plan = ready.prepare(ProcessingCpuOperation.TileGemmTwoSlotStore(ProcessingTileGemmTwoSlotStoreIr(
+        gemm: checked, destination: destination, region: output_region)))?
+    ready.submit(plan)
+
+fn gemm_store_region_two_slot_ready_cpu(ready: ProcessingReadyOperationsV1,
+        left: ProcessingTileF16View, right: ProcessingTileF16View, destination: ProcessingTileF32OutputView,
+        output_region: ProcessingTileOutputRegion, relu: bool, tile_rows: i64, tile_cols: i64,
+        inner_step: i64) -> Result<ProcessingTicket, text>:
+    """Compatibility spelling for the owned two-slot GEMM store."""
+    gemm_store_region_two_slot_ready(ready, left, right, destination, output_region, relu, tile_rows, tile_cols, inner_step)
+
+fn store_region_ready(ready: ProcessingReadyOperationsV1, destination: ProcessingTileF32OutputView,
+                           fragment: ProcessingTileF32Accumulator,
+                           region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    """Submit one bounded FP32 fragment store through a ready scope."""
+    val operation = ProcessingCpuOperation.TileStore(
+        ProcessingTileStoreIr(destination: destination, fragment: fragment, region: region))
+    match ready.prepare(operation):
+        case Ok(plan): ready.submit(plan)
+        case Err(reason): Err(reason)
+
+fn store_region_ready_cpu(ready: ProcessingReadyOperationsV1, destination: ProcessingTileF32OutputView,
+                           fragment: ProcessingTileF32Accumulator,
+                           region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    """Compatibility spelling for the bounded fragment store."""
+    store_region_ready(ready, destination, fragment, region)
+
+fn reduce_rows_ready(ready: ProcessingReadyOperationsV1, request: ProcessingTileRowReductionIr) -> Result<ProcessingTicket, text>:
+    """Submit a masked row minimum, maximum, or sum through a ready processing scope."""
+    match ready.prepare(ProcessingCpuOperation.TileRowReduction(request)):
+        case Ok(plan): ready.submit(plan)
+        case Err(reason): Err(reason)
+
+fn row_prefix_ready(ready: ProcessingReadyOperationsV1, request: ProcessingTileRowPrefixIr) -> Result<ProcessingTicket, text>:
+    """Submit an ordered masked row-prefix scan through a ready processing scope.
+
+    Segment starts reset the prefix before participation is checked.
+    """
+    match ready.prepare(ProcessingCpuOperation.TileRowPrefix(request)):
+        case Ok(plan): ready.submit(plan)
+        case Err(reason): Err(reason)
+
+fn tile_gemm_descriptor(left: ProcessingTileF16View, right: ProcessingTileF16View,
+        relu: bool, tile_rows: i64, tile_cols: i64, inner_step: i64) -> ProcessingTileGemmIr:
+    ProcessingTileGemmIr(left: left, right: right, tile_rows: tile_rows, tile_cols: tile_cols,
+        inner_step: inner_step, relu: relu)
+
+fn submit_gemm_ready(ready: ProcessingReadyOperationsV1,
+        operation: ProcessingTileGemmIr) -> Result<ProcessingTicket, text>:
+    match ready.prepare(ProcessingCpuOperation.TileGemm(operation)):
+        case Ok(plan): ready.submit(plan)
+        case Err(reason): Err(reason)
+
+export matrix_f16_bits, gemm, gemm_region, gemm_ready, gemm_region_ready
+export ProcessingTileF16View, ProcessingTileOutputRegion
+export ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, ProcessingTileF32RowPrefix, ProcessingTileLoadedF16, row_prefix_ready
+
+export gemm_region_two_slot_ready, gemm_store_region_two_slot_ready, store_region_ready
+export gemm_region_two_slot_ready_cpu, gemm_store_region_two_slot_ready_cpu, store_region_ready_cpu
+
+export ProcessingTileF32RowMaximum, ProcessingTileF32RowMinimum, ProcessingTileF32RowSum
+export ProcessingTileRowReductionKind, ProcessingTileRowReductionIr, ProcessingTileRowReductionResult, reduce_rows_ready
+
+# reason: public tile iteration domain exposes i64 extent/tile dimensions per TL0-B spec.
+# @allow(primitive_api)
+pub struct TileDomain:
+    """Cooperative iteration domain over output regions (design section 6.1)."""
+    rows: i64
+    cols: i64
+    tile_rows: i64
+    tile_cols: i64
+
+    fn tile_count() -> i64:
+        """Number of tiles covering the extent; a tail counts as one clipped tile."""
+        if self.rows <= 0 or self.cols <= 0 or self.tile_rows <= 0 or self.tile_cols <= 0:
+            return 0
+        val row_tiles = (self.rows + self.tile_rows - 1) / self.tile_rows
+        val col_tiles = (self.cols + self.tile_cols - 1) / self.tile_cols
+        row_tiles * col_tiles
+
+# reason: public Fragment<T> exposes i64 shape dims and len() per TL0-B spec.
+# @allow(primitive_api)
+pub struct Fragment<T>:
+    """Logical local accumulator or value fragment; not a promise of register residency."""
+    values: [T]
+    rows: i64
+    cols: i64
+
+    fn len() -> i64:
+        """Number of logical elements."""
+        self.values.len()
+
+impl Fragment<f32>:
+    fn mma(left: ProcessingTileLoadedF16, right: ProcessingTileLoadedF16) -> Result<Fragment<f32>, text>:
+        """Multiply-accumulate two loaded binary16 tiles into this binary32 fragment."""
+        val acc = ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: self.values)
+        val next = processing_tile_fragment_mma_cpu(acc, left, right)?
+        Ok(Fragment<f32>(values: next.values, rows: next.rows, cols: next.cols))
+
+    fn relu() -> Result<Fragment<f32>, text>:
+        """Apply scalar GEMM ReLU elementwise to this binary32 fragment."""
+        val acc = ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: self.values)
+        val next = acc.relu_cpu()?
+        Ok(Fragment<f32>(values: next.values, rows: next.rows, cols: next.cols))
+
+    # reason: public Fragment<f32>.store exposes i64 output tile coordinates (row, col) per TL1-D spec.
+    # @allow(primitive_api)
+    fn store(destination: ProcessingTileF32OutputView, row: i64, col: i64) -> Result<ProcessingTileF32OutputView, text>:
+        """Write in-bounds lanes of this binary32 fragment into destination at (row, col)."""
+        val acc = ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: self.values)
+        destination.store_cpu(acc, row, col)
+
+    fn store_region(destination: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion) -> Result<ProcessingTileF32OutputView, text>:
+        """Write an explicit output region from the top-left lanes of this binary32 fragment."""
+        val acc = ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: self.values)
+        destination.store_region_cpu(acc, region)
+
+# reason: public fragment constructor exposes i64 extent dimensions per TL0-B/TL1-D spec.
+# @allow(primitive_api)
+pub fn fragment<T>(rows: i64, cols: i64, fill: T) -> Result<Fragment<T>, text>:
+    """Allocate a logical fragment of shape rows x cols filled with the given value."""
+    if not tile_accumulator_shape_valid(rows, cols):
+        return Err("tile-accumulator-invalid-shape")
+    val count = rows * cols
+    var values: [T] = []
+    for _ in 0..count:
+        values.push(fill)
+    Ok(Fragment<T>(values: values, rows: rows, cols: cols))
+
+# reason: public f32 fragment fill constructor exposes i64 extent dimensions per TL1-D spec.
+# @allow(primitive_api)
+pub fn fragment_f32(rows: i64, cols: i64, fill: f32 = 0.0 as f32) -> Result<Fragment<f32>, text>:
+    """Allocate a binary32 logical fragment initialized from a scalar binary32 fill value."""
+    val acc = processing_tile_accumulator_cpu(rows, cols, fill)?
+    Ok(Fragment<f32>(values: acc.values, rows: acc.rows, cols: acc.cols))
+
+# reason: public PipelineRange exposes i64 bounds, step, stages, and iterations() per TL0-B spec.
+# @allow(primitive_api)
+pub struct PipelineRange:
+    """Bounded staged loop domain for gpu.pipeline."""
+    start: i64
+    end: i64
+    step: i64
+    stages: i64
+
+    fn iterations() -> i64:
+        """Number of steps; zero for an empty or non-advancing range."""
+        if self.step <= 0 or self.end <= self.start:
+            return 0
+        (self.end - self.start + self.step - 1) / self.step
+
+# reason: public PendingCopy carries raw i64 resource/slot/generation coordinates per TL0-B spec.
+# @allow(primitive_api)
+pub struct PendingCopy:
+    """Pending asynchronous copy token (resource, slot, generation); consume/drain enforcement is added with the pipeline verifier."""
+    resource: i64
+    slot: i64
+    generation: i64
+
+# reason: public tiles constructor exposes i64 extent/tile dimensions per TL0-B spec.
+# @allow(primitive_api)
+pub fn tiles(rows: i64, cols: i64, tile_rows: i64 = 64, tile_cols: i64 = 64) -> TileDomain:
+    """Form a tile domain over a rows x cols output."""
+    TileDomain(rows: rows, cols: cols, tile_rows: tile_rows, tile_cols: tile_cols)
+
+# reason: public pipeline constructor exposes i64 range/step/stages per TL0-B spec.
+# @allow(primitive_api)
+pub fn pipeline(start: i64, end: i64, step: i64 = 32, stages: i64 = 2) -> PipelineRange:
+    """Form a bounded pipeline range with the requested stage count."""
+    PipelineRange(start: start, end: end, step: step, stages: stages)

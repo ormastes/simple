@@ -1,0 +1,499 @@
+# Implementation Comment Advisory Lint (IMPC001 / `implementation_comment`)
+#
+# Classifies ordinary `#` implementation comments by lexical span, enclosing
+# syntax owner, and visibility. Existing required rationales (REQC001-004),
+# tool directives, licenses, generated headers, SDoctests, attached public docs,
+# and SSpec scenario bodies take precedence and are exempt.
+
+use std.common.crypto.sha256.{sha256_text}
+
+enum CommentCueKind:
+    CompoundCondition
+    CalculationBlock
+    CallerPrecondition
+    ExternalConstraint
+    UnclearNameOrUnit
+    GeneralExplanation
+
+impl CommentCueKind:
+    fn name() -> text:
+        match self:
+            case CommentCueKind.CompoundCondition: "compound_condition"
+            case CommentCueKind.CalculationBlock: "calculation_block"
+            case CommentCueKind.CallerPrecondition: "caller_precondition"
+            case CommentCueKind.ExternalConstraint: "external_constraint"
+            case CommentCueKind.UnclearNameOrUnit: "unclear_name_or_unit"
+            case CommentCueKind.GeneralExplanation: "general_explanation"
+
+struct ChangedLineRange:
+    start_line: i64
+    end_line: i64
+
+struct ScannedCommentLine:
+    line: i64
+    col: i64
+    indent_cols: i64
+    is_trailing: bool
+    raw_text: text
+    body_text: text
+
+struct ScannedCommentGroup:
+    start_line: i64
+    end_line: i64
+    start_col: i64
+    end_col: i64
+    indent_cols: i64
+    is_trailing: bool
+    combined_text: text
+    raw_lines: [text]
+
+struct ImplementationCommentFinding:
+    code: text
+    rule_name: text
+    severity: text
+    owner: text
+    owner_visibility: text
+    inside_body: bool
+    start_line: i64
+    end_line: i64
+    start_col: i64
+    end_col: i64
+    comment_text: text
+    cue: CommentCueKind
+    message: text
+    hint: text
+    context_fingerprint: text
+
+struct _CommentScopeFrame:
+    kind: text         # "fn", "type", "spec_block", "module"
+    name: text
+    visibility: text   # "public", "private", "spec", "module"
+    indent: i64
+
+fn _impc_leading_spaces(line: text) -> i64:
+    var count = 0
+    val n = line.byte_len()
+    while count < n:
+        val ch = line.substring(count, count + 1)
+        if ch == " ":
+            count = count + 1
+        elif ch == "\t":
+            count = count + 4
+        else:
+            break
+    count
+
+fn _impc_is_blank(line: text) -> bool:
+    line.trim() == ""
+
+fn _impc_starts_with_decl_keyword(trimmed: text, kw: text) -> bool:
+    trimmed.starts_with(kw + " ")
+
+fn _impc_extract_decl_name(after_kw: text) -> text:
+    var i = 0
+    val s = after_kw.trim()
+    val n = s.byte_len()
+    while i < n:
+        val ch = s.substring(i, i + 1)
+        if ch == "(" or ch == "<" or ch == ":" or ch == " " or ch == "\t":
+            break
+        i = i + 1
+    s.substring(0, i).trim()
+
+fn _impc_parse_scope_header(trimmed: text, indent: i64) -> _CommentScopeFrame?:
+    if _impc_starts_with_decl_keyword(trimmed, "pub fn"):
+        val nm = _impc_extract_decl_name(trimmed.substring(6, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "fn", name: nm, visibility: "public", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "pub static fn"):
+        val nm = _impc_extract_decl_name(trimmed.substring(13, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "fn", name: nm, visibility: "public", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "pub async fn"):
+        val nm = _impc_extract_decl_name(trimmed.substring(12, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "fn", name: nm, visibility: "public", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "pub me"):
+        val nm = _impc_extract_decl_name(trimmed.substring(6, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "fn", name: nm, visibility: "public", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "fn"):
+        val nm = _impc_extract_decl_name(trimmed.substring(2, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "fn", name: nm, visibility: "private", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "static fn"):
+        val nm = _impc_extract_decl_name(trimmed.substring(9, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "fn", name: nm, visibility: "private", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "async fn"):
+        val nm = _impc_extract_decl_name(trimmed.substring(8, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "fn", name: nm, visibility: "private", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "me"):
+        val nm = _impc_extract_decl_name(trimmed.substring(2, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "fn", name: nm, visibility: "private", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "pub class"):
+        val nm = _impc_extract_decl_name(trimmed.substring(9, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "type", name: nm, visibility: "public", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "pub struct"):
+        val nm = _impc_extract_decl_name(trimmed.substring(10, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "type", name: nm, visibility: "public", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "pub enum"):
+        val nm = _impc_extract_decl_name(trimmed.substring(8, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "type", name: nm, visibility: "public", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "class"):
+        val nm = _impc_extract_decl_name(trimmed.substring(5, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "type", name: nm, visibility: "private", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "struct"):
+        val nm = _impc_extract_decl_name(trimmed.substring(6, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "type", name: nm, visibility: "private", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "enum"):
+        val nm = _impc_extract_decl_name(trimmed.substring(4, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "type", name: nm, visibility: "private", indent: indent))
+    if _impc_starts_with_decl_keyword(trimmed, "impl"):
+        val nm = _impc_extract_decl_name(trimmed.substring(4, trimmed.byte_len()))
+        return Some(_CommentScopeFrame(kind: "type", name: nm, visibility: "public", indent: indent))
+    if trimmed.starts_with("describe ") or trimmed.starts_with("context ") or trimmed.starts_with("it "):
+        return Some(_CommentScopeFrame(kind: "spec_block", name: trimmed, visibility: "spec", indent: indent))
+    None
+
+fn _impc_is_pub_decl_line(trimmed: text) -> bool:
+    trimmed.starts_with("pub fn ") or trimmed.starts_with("pub static fn ") or trimmed.starts_with("pub async fn ") or trimmed.starts_with("pub class ") or trimmed.starts_with("pub struct ") or trimmed.starts_with("pub enum ") or trimmed.starts_with("pub trait ")
+
+fn _impc_line_comment_pos(line: text, in_triple_quote: bool) -> (i64, bool):
+    # Returns (comment_hash_index_or_minus_1, next_in_triple_quote).
+    # Tracks single-quoted, double-quoted, raw r"...", and triple-quoted strings.
+    var i = 0
+    val n = line.byte_len()
+    var in_triple = in_triple_quote
+    var in_double = false
+    var in_single = false
+    var in_raw = false
+    while i < n:
+        val ch = line.substring(i, i + 1)
+        if in_triple:
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if i + 2 < n and line.substring(i, i + 3) == "\"\"\"":
+                in_triple = false
+                i = i + 3
+                continue
+            i = i + 1
+            continue
+        if in_raw:
+            if ch == "\"":
+                in_raw = false
+            i = i + 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == "\"":
+                in_double = false
+            i = i + 1
+            continue
+        if in_single:
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == "'":
+                in_single = false
+            i = i + 1
+            continue
+        # Outside any string literal
+        if ch == "#":
+            return (i, in_triple)
+        if i + 2 < n and line.substring(i, i + 3) == "\"\"\"":
+            in_triple = true
+            i = i + 3
+            continue
+        if ch == "r" and i + 1 < n and line.substring(i + 1, i + 2) == "\"":
+            val prev_ok = if i == 0: true else:
+                val prev = line.substring(i - 1, i)
+                prev == " " or prev == "\t" or prev == "(" or prev == "[" or prev == "," or prev == ":" or prev == "="
+            if prev_ok:
+                in_raw = true
+                i = i + 2
+                continue
+        if ch == "\"":
+            in_double = true
+            i = i + 1
+            continue
+        if ch == "'":
+            in_single = true
+            i = i + 1
+            continue
+        i = i + 1
+    (-1, in_triple)
+
+fn _impc_strip_hash_prefix(raw_comment: text) -> text:
+    var s = raw_comment
+    if s.starts_with("#"):
+        s = s.substring(1, s.byte_len())
+    s.trim()
+
+fn _impc_is_directive_or_metadata_line(raw_comment: text) -> bool:
+    val trimmed = raw_comment.trim()
+    if trimmed.starts_with("#![") or trimmed.starts_with("#["):
+        return true
+    val body = _impc_strip_hash_prefix(trimmed)
+    val lower = body.lower()
+    if body.starts_with("@req ") or body.starts_with("@tag") or body.starts_with("@cover ") or body.starts_with("@allow") or body.starts_with("@workaround") or body.starts_with("@sdoctest") or body.starts_with("@verify") or body.starts_with("@expect") or body.starts_with("@skip"):
+        return true
+    if lower.starts_with("reason:") or lower.starts_with("safety:") or lower.starts_with("invariant:") or lower.starts_with("nolint") or lower.starts_with("todo:") or lower.starts_with("fixme:") or lower.starts_with("xxx:") or lower.starts_with("hack:"):
+        return true
+    if lower.starts_with("purpose:") or lower.starts_with("purpose and audience:") or lower.starts_with("requirements:") or lower.starts_with("design:") or lower.starts_with("architecture:") or lower.starts_with("plan:") or lower.starts_with("research:"):
+        return true
+    false
+
+fn _impc_is_license_or_generated(combined_text: text, start_line: i64) -> bool:
+    val lower = combined_text.lower()
+    if lower.contains("@generated") or lower.contains("do not edit") or lower.contains("auto-generated") or lower.contains("autogenerated"):
+        return true
+    if start_line <= 5:
+        if lower.contains("spdx-license-identifier") or lower.contains("copyright") or lower.contains("licensed under") or lower.contains("apache-2.0") or lower.contains("mit license"):
+            return true
+    false
+
+fn _impc_is_reqc_site_line(code_line: text) -> bool:
+    val t = code_line.trim()
+    t.contains("pass_todo") or t.contains("pass_do_nothing") or t.contains("pass_dn") or t.contains("todo(") or t.starts_with("case _")
+
+fn _impc_is_doc_tag_comment(combined_text: text) -> bool:
+    val lower = combined_text.trim().lower()
+    lower.starts_with("@doc") or lower.starts_with("doc:") or lower.starts_with("public api:")
+
+fn scan_source_comments_v1(source: text) -> [ScannedCommentGroup]:
+    val raw_lines = source.split("\n")
+    var comment_lines: [ScannedCommentLine] = []
+    var in_triple = false
+    var i = 0
+    while i < raw_lines.len():
+        val line_text = raw_lines[i]
+        val clean_line = if line_text.ends_with("\r"): line_text.substring(0, line_text.byte_len() - 1) else: line_text
+        val (hash_pos, next_triple) = _impc_line_comment_pos(clean_line, in_triple)
+        in_triple = next_triple
+        if hash_pos >= 0:
+            val before = clean_line.substring(0, hash_pos)
+            val is_trailing = before.trim() != ""
+            val raw_comment = clean_line.substring(hash_pos, clean_line.byte_len())
+            val indent = _impc_leading_spaces(clean_line)
+            comment_lines.push(ScannedCommentLine(
+                line: i + 1,
+                col: hash_pos + 1,
+                indent_cols: indent,
+                is_trailing: is_trailing,
+                raw_text: raw_comment,
+                body_text: _impc_strip_hash_prefix(raw_comment)
+            ))
+        i = i + 1
+
+    # Group contiguous full-line comments at matching indent into one group.
+    var groups: [ScannedCommentGroup] = []
+    var idx = 0
+    while idx < comment_lines.len():
+        val first = comment_lines[idx]
+        if first.is_trailing or _impc_is_directive_or_metadata_line(first.raw_text):
+            groups.push(ScannedCommentGroup(
+                start_line: first.line,
+                end_line: first.line,
+                start_col: first.col,
+                end_col: first.col + first.raw_text.len(),
+                indent_cols: first.indent_cols,
+                is_trailing: first.is_trailing,
+                combined_text: first.body_text,
+                raw_lines: [first.raw_text]
+            ))
+            idx = idx + 1
+            continue
+        var end_line = first.line
+        var end_col = first.col + first.raw_text.len()
+        var texts: [text] = []
+        if first.body_text != "":
+            texts.push(first.body_text)
+        var raws: [text] = [first.raw_text]
+        var next_idx = idx + 1
+        while next_idx < comment_lines.len():
+            val nxt = comment_lines[next_idx]
+            if nxt.is_trailing or nxt.line != end_line + 1 or nxt.indent_cols != first.indent_cols or _impc_is_directive_or_metadata_line(nxt.raw_text):
+                break
+            end_line = nxt.line
+            end_col = nxt.col + nxt.raw_text.len()
+            if nxt.body_text != "":
+                texts.push(nxt.body_text)
+            raws.push(nxt.raw_text)
+            next_idx = next_idx + 1
+        groups.push(ScannedCommentGroup(
+            start_line: first.line,
+            end_line: end_line,
+            start_col: first.col,
+            end_col: end_col,
+            indent_cols: first.indent_cols,
+            is_trailing: false,
+            combined_text: texts.join(" "),
+            raw_lines: raws
+        ))
+        idx = next_idx
+    groups
+
+fn _impc_next_nonblank_code_line(lines: [text], after_line_1based: i64) -> (i64, text):
+    var i = after_line_1based
+    while i < lines.len():
+        val t = lines[i].trim()
+        if t != "" and not t.starts_with("#"):
+            return (i + 1, lines[i])
+        i = i + 1
+    (0, "")
+
+fn _impc_looks_like_compound_condition(code_trimmed: text) -> bool:
+    if code_trimmed.starts_with("return ") or code_trimmed.starts_with("if ") or code_trimmed.starts_with("elif "):
+        return code_trimmed.contains(" and ") or code_trimmed.contains(" or ") or code_trimmed.contains("==") or code_trimmed.contains("!=") or code_trimmed.contains("<=") or code_trimmed.contains(">=") or code_trimmed.contains(" < ") or code_trimmed.contains(" > ")
+    if code_trimmed.starts_with("val ") or code_trimmed.starts_with("var "):
+        return code_trimmed.contains(" and ") or code_trimmed.contains(" or ")
+    false
+
+fn _impc_classify_cue(comment_text: text, next_code_line: text) -> (CommentCueKind, text):
+    val lower = comment_text.lower()
+    val code_trimmed = next_code_line.trim()
+    if lower.contains("erratum") or lower.contains("hardware") or lower.contains("mmio") or lower.contains("barrier") or lower.contains("device-ordering") or lower.contains("adr-"):
+        return (CommentCueKind.ExternalConstraint, "Retain rationale against local code and link its erratum, ADR, or regression scenario.")
+    if lower.contains("caller") or lower.contains("must guarantee") or lower.contains("precondition") or lower.contains("assumes "):
+        return (CommentCueKind.CallerPrecondition, "Encode precondition as a guard type or contract check and review callers.")
+    if _impc_looks_like_compound_condition(code_trimmed):
+        return (CommentCueKind.CompoundCondition, "Name a Boolean local or extract a private predicate function.")
+    if lower.contains("unit") or lower.contains("millisecond") or lower.contains("bytes") or lower.contains("represents") or lower.contains("means "):
+        return (CommentCueKind.UnclearNameOrUnit, "Rename identifier, introduce a named local, or use an explicit unit type.")
+    if code_trimmed.starts_with("for ") or code_trimmed.starts_with("while ") or code_trimmed.starts_with("var "):
+        return (CommentCueKind.CalculationBlock, "Extract the independent calculation into a descriptive private function.")
+    (CommentCueKind.GeneralExplanation, "Name the operation, extract a private function, encode a rule, or retain as rationale.")
+
+fn _impc_range_overlaps(group: ScannedCommentGroup, changed_ranges: [ChangedLineRange]) -> bool:
+    if changed_ranges.len() == 0:
+        return true
+    for r in changed_ranges:
+        if group.start_line <= r.end_line and group.end_line >= r.start_line:
+            return true
+    false
+
+fn _impc_scope_at_line(lines: [text], is_spec_file: bool, target_line_1based: i64) -> (text, text, bool, bool):
+    # Returns (owner_name, owner_visibility, inside_fn_body, inside_spec_body).
+    var stack: [_CommentScopeFrame] = []
+    var in_triple = false
+    var i = 0
+    val stop_idx = target_line_1based - 1
+    while i < lines.len() and i < stop_idx:
+        val raw = lines[i]
+        val line = if raw.ends_with("\r"): raw.substring(0, raw.byte_len() - 1) else: raw
+        val trimmed = line.trim()
+        val (_, next_triple) = _impc_line_comment_pos(line, in_triple)
+        val was_triple = in_triple
+        in_triple = next_triple
+        if was_triple or trimmed == "" or trimmed.starts_with("#"):
+            i = i + 1
+            continue
+        val indent = _impc_leading_spaces(line)
+        while stack.len() > 0 and indent <= stack[stack.len() - 1].indent:
+            stack.pop()
+        if val frame = _impc_parse_scope_header(trimmed, indent):
+            stack.push(frame)
+        i = i + 1
+
+    val target_raw = if stop_idx >= 0 and stop_idx < lines.len(): lines[stop_idx] else: ""
+    val target_indent = _impc_leading_spaces(target_raw)
+    while stack.len() > 0 and target_indent <= stack[stack.len() - 1].indent:
+        stack.pop()
+
+    var owner = "<module>"
+    var owner_vis = "module"
+    var inside_fn_body = false
+    var inside_spec_body = false
+    var k = stack.len() - 1
+    while k >= 0:
+        val f = stack[k]
+        if f.kind == "fn":
+            owner = f.name
+            owner_vis = f.visibility
+            inside_fn_body = true
+            break
+        elif f.kind == "spec_block" and is_spec_file:
+            owner = f.name
+            owner_vis = "spec"
+            inside_spec_body = true
+            break
+        elif f.kind == "type":
+            owner = f.name
+            owner_vis = f.visibility
+            break
+        k = k - 1
+    (owner, owner_vis, inside_fn_body, inside_spec_body)
+
+fn check_implementation_comments_v1(
+    path: text,
+    source: text,
+    changed_ranges: [ChangedLineRange] = [],
+    whole_tree: bool = true
+) -> [ImplementationCommentFinding]:
+    var findings: [ImplementationCommentFinding] = []
+    if source.trim() == "":
+        return findings
+    if not whole_tree and changed_ranges.len() == 0:
+        return findings
+
+    val norm_path = path.replace("\\", "/")
+    val is_spec_file = norm_path.ends_with("_spec.spl") or norm_path.ends_with("_spec.sdoctest")
+    val raw_lines = source.split("\n")
+    val groups = scan_source_comments_v1(source)
+
+    for group in groups:
+        if not _impc_range_overlaps(group, changed_ranges):
+            continue
+        if group.raw_lines.len() == 1 and _impc_is_directive_or_metadata_line(group.raw_lines[0]):
+            continue
+        if _impc_is_license_or_generated(group.combined_text, group.start_line):
+            continue
+        if group.combined_text.trim() == "":
+            continue
+
+        val (owner, owner_vis, inside_fn_body, inside_spec_body) = _impc_scope_at_line(raw_lines, is_spec_file, group.start_line)
+
+        # SSpec scenario bodies permit inline explanation; adjacent helper functions do not.
+        if inside_spec_body and not inside_fn_body:
+            continue
+
+        val own_line_text = if group.start_line - 1 >= 0 and group.start_line - 1 < raw_lines.len(): raw_lines[group.start_line - 1] else: ""
+        val (next_line_num, next_code_line) = _impc_next_nonblank_code_line(raw_lines, group.end_line)
+
+        # Existing REQC rules take precedence over IMPC001.
+        if _impc_is_reqc_site_line(own_line_text) or _impc_is_reqc_site_line(next_code_line):
+            continue
+
+        # Public API doc comments qualify only outside function bodies and attached to a pub declaration.
+        if not inside_fn_body and _impc_is_doc_tag_comment(group.combined_text) and _impc_is_pub_decl_line(next_code_line.trim()):
+            continue
+
+        val (cue, base_hint) = _impc_classify_cue(group.combined_text, next_code_line)
+        var hint = base_hint
+        if inside_fn_body and _impc_is_doc_tag_comment(group.combined_text):
+            hint = "A public-looking tag inside a function body does not attach to a public API. " + base_hint
+
+        val target_norm = next_code_line.trim()
+        val fp = sha256_text("IMPC001|" + owner + "|" + cue.name() + "|" + group.combined_text.trim() + "|" + target_norm)
+        val msg = "implementation comment inside '" + owner + "' (" + owner_vis + "); " + cue.name()
+
+        findings.push(ImplementationCommentFinding(
+            code: "IMPC001",
+            rule_name: "implementation_comment",
+            severity: "warn",
+            owner: owner,
+            owner_visibility: owner_vis,
+            inside_body: inside_fn_body,
+            start_line: group.start_line,
+            end_line: group.end_line,
+            start_col: group.start_col,
+            end_col: group.end_col,
+            comment_text: group.combined_text.trim(),
+            cue: cue,
+            message: msg,
+            hint: hint,
+            context_fingerprint: fp
+        ))
+    findings
+
+export CommentCueKind, ChangedLineRange, ScannedCommentLine, ScannedCommentGroup
+export ImplementationCommentFinding
+export scan_source_comments_v1, check_implementation_comments_v1

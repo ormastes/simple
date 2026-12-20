@@ -1,0 +1,63 @@
+# Live producer of the broker (supervisor) cgroup measurements the helper and broker templates carry (todo 484).
+# Reads exactly what the Host's native epoch owner reads at bind (linux_fresh_epoch_native_v1.spl
+# epoch_native_open_fd_v1 / epoch_native_bind_launch_v1): statx of the cgroup directory without following a final
+# symlink, the device packed as glibc makedev, the inode, and the cgroup's cpu.max and memory.max. It measures; it
+# admits nothing. The Host re-measures and refuses a mismatch before activation.
+# Consumer: enrolled_host_signed_fixture_gen.spl.
+use std.nogc_sync_mut.io.file_ops.file_read_regular_no_follow_bounded
+use test.fixtures.orchestrator.enrolled_host_signed_fixture_v1.EnrolledFixtureBrokerMeasurementV1
+
+fn enrolled_measure_number_v1(value: text, name: text) -> Result<i64, text>:
+    if value == "" or value.byte_len() > 18: return Err("fixture-broker-" + name + "-shape")
+    var number = 0
+    for byte in value.bytes():
+        if byte < 48 or byte > 57: return Err("fixture-broker-" + name + "-shape")
+        number = number * 10 + (byte as i64 - 48)
+    Ok(number)
+
+fn enrolled_measure_limits_v1(cgroup: text) -> Result<(i64, i64, i64), text>:
+    val cpu = file_read_regular_no_follow_bounded(cgroup + "/cpu.max", 256)
+    if cpu.is_err(): return Err("fixture-broker-cpu-max-unavailable:" + cgroup)
+    val fields = cpu.unwrap().trim().split(" ")
+    if fields.len() != 2: return Err("fixture-broker-cpu-shape")
+    val memory = file_read_regular_no_follow_bounded(cgroup + "/memory.max", 256)
+    if memory.is_err(): return Err("fixture-broker-memory-max-unavailable:" + cgroup)
+    Ok((enrolled_measure_number_v1(fields[0], "cpu-quota")?, enrolled_measure_number_v1(fields[1], "cpu-period")?,
+        enrolled_measure_number_v1(memory.unwrap().trim(), "memory")?))
+
+@when(os="linux"):
+use std.nogc_sync_mut.io.linux_machine_policy_abi_v1.*
+use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u16, volatile_read_u32, volatile_read_u64, volatile_write_u8}
+
+@unsafe(reason: "statx of one bounded cgroup path into a private 512-byte buffer freed before return", capabilities: [ffi, raw_ptr])
+fn enrolled_measure_identity_v1(cgroup: text) -> Result<(i64, i64), text>:
+    if not cgroup.starts_with("/sys/fs/cgroup/") or cgroup.byte_len() > 255 or cgroup.contains("\0"):
+        return Err("fixture-broker-cgroup-path")
+    val arena = malloc(512u64)
+    if arena == 0: return Err("fixture-broker-memory-unavailable")
+    for at in 0..512: volatile_write_u8(arena + at, 0)
+    val name = arena + 256
+    for at in 0..cgroup.byte_len(): volatile_write_u8(name + at, cgroup.byte_at(at) as i64)
+    # AT_SYMLINK_NOFOLLOW, the STATX_BASIC_STATS|STATX_BTIME mask the native owner requests.
+    val status = statx(-100, name, 256, 6143u32, arena)
+    val mask = volatile_read_u32(arena)
+    val mode = volatile_read_u16(arena + 28)
+    val inode = volatile_read_u64(arena + 32)
+    val major = volatile_read_u32(arena + 136)
+    val minor = volatile_read_u32(arena + 140)
+    free(arena)
+    if status != 0: return Err("fixture-broker-cgroup-absent:" + cgroup)
+    if (mask & 6143) != 6143: return Err("fixture-broker-statx-incomplete")
+    if (mode & 61440) != 16384: return Err("fixture-broker-cgroup-not-directory")
+    val device = ((major & 4095) << 8) | (minor & 255) | ((major & 4294963200) << 32) | ((minor & 4294967040) << 12)
+    Ok((device, inode))
+
+pub fn enrolled_fixture_measure_broker_v1(cgroup: text) -> Result<EnrolledFixtureBrokerMeasurementV1, text>:
+    val identity = enrolled_measure_identity_v1(cgroup)?
+    val limits = enrolled_measure_limits_v1(cgroup)?
+    Ok(EnrolledFixtureBrokerMeasurementV1(device: identity.0, inode: identity.1, cpu_quota_us: limits.0,
+        cpu_period_us: limits.1, memory_bytes: limits.2))
+@else:
+pub fn enrolled_fixture_measure_broker_v1(cgroup: text) -> Result<EnrolledFixtureBrokerMeasurementV1, text>:
+    Err("fixture-broker-measurement-linux-only")
+@end

@@ -1,0 +1,151 @@
+# @req REQ-05 REQ-06
+use std.spec.{describe, it, expect, step}
+use std.common.linker.runtime_image_v1.{RuntimeLinkTargetV1, RuntimeRelocationV1,
+    RuntimeRelocationImageV1, runtime_link_target_equal_v1}
+use compiler.common.mir_target_context.{MirTargetContext}
+use compiler.backend.linker.runtime_link.{runtime_link_relocate_v1, runtime_link_target_from_mir_v1}
+use compiler.backend.linker.reloc_engine.{RelocArch, reloc_patch_bytes}
+
+fn runtime_link_fixture_target(arch: text, width: i64) -> RuntimeLinkTargetV1:
+    RuntimeLinkTargetV1(arch: arch, os: "linux", abi: "gnu", subarch: "",
+        cpu_tier: "", object_format: "elf", endian: "little", address_width: width)
+
+fn runtime_link_fixture_edge(offset: i64, kind: i64, symbol: i64, addend: i64) -> RuntimeRelocationV1:
+    RuntimeRelocationV1(offset: offset, kind: kind, symbol_address: symbol,
+        addend: addend, provenance: "fixture.o:.text")
+
+fn runtime_link_fixture_image(target: RuntimeLinkTargetV1, bytes: [i64],
+        edges: [RuntimeRelocationV1]) -> RuntimeRelocationImageV1:
+    RuntimeRelocationImageV1(target: target, base_address: 4096, bytes: bytes, relocations: edges)
+
+describe "shared runtime relocation transaction":
+    it "projects exact MIR target details without host defaults":
+        step("Preserve the compiler context and explicit target data layout")
+        val context = MirTargetContext(arch: "arm", os: "baremetal", abi: "eabihf",
+            backend: "llvm", subarch: "thumbv7em", cpu_tier: "cortex-m4", version: 1)
+        val projected = runtime_link_target_from_mir_v1(context, "elf", "little", 32)
+        expect(projected.is_ok()).to_equal(true)
+        if projected.is_ok():
+            expect(projected.unwrap().subarch).to_equal("thumbv7em")
+            expect(projected.unwrap().cpu_tier).to_equal("cortex-m4")
+            expect(projected.unwrap().abi).to_equal("eabihf")
+        expect(runtime_link_target_from_mir_v1(context, "elf", "little", 64).is_err()).to_equal(true)
+
+    it "uses the file linker encoder and preserves the caller bytes":
+        step("Relocate a PC-relative edge into an independent image")
+        val target = runtime_link_fixture_target("x86_64", 64)
+        val original = [0, 0, 0, 0]
+        val image = runtime_link_fixture_image(target, original, [runtime_link_fixture_edge(0, 2, 8192, -4)])
+        val linked = runtime_link_relocate_v1(image, target)
+        expect(linked.is_ok()).to_equal(true)
+        if linked.is_ok():
+            val bytes = linked.unwrap().bytes
+            expect(bytes[0]).to_equal(252)
+            expect(bytes[1]).to_equal(15)
+            expect(bytes[2]).to_equal(0)
+            expect(bytes[3]).to_equal(0)
+            val file_bytes = reloc_patch_bytes(RelocArch.X86_64, original, 0, 2, 8192, -4, 4096)
+            for index in 0..4:
+                expect(bytes[index]).to_equal(file_bytes[index])
+        expect(image.bytes[0]).to_equal(0)
+        expect(original[0]).to_equal(0)
+
+    it "streams separate patch windows using each original absolute place":
+        step("Keep gaps and compare nonzero-offset patches with the file encoder")
+        val target = runtime_link_fixture_target("x86_64", 64)
+        val original = [7, 8, 9, 10, 0, 0, 0, 0, 99, 88, 0, 0, 0, 0, 77, 66]
+        val image = runtime_link_fixture_image(target, original,
+            [runtime_link_fixture_edge(4, 2, 8192, -4), runtime_link_fixture_edge(10, 10, 305419896, 0)])
+        val linked = runtime_link_relocate_v1(image, target)
+        expect(linked.is_ok()).to_equal(true)
+        if linked.is_ok():
+            val bytes = linked.unwrap().bytes
+            val first = reloc_patch_bytes(RelocArch.X86_64, original, 4, 2, 8192, -4, 4100)
+            val file_bytes = reloc_patch_bytes(RelocArch.X86_64, first, 10, 10, 305419896, 0, 4106)
+            expect(bytes.len()).to_equal(original.len())
+            for index in 0..original.len():
+                expect(bytes[index]).to_equal(file_bytes[index])
+            expect(bytes[4]).to_equal(248)
+            expect(bytes[5]).to_equal(15)
+            expect(bytes[10]).to_equal(120)
+            expect(bytes[13]).to_equal(18)
+        expect(original[4]).to_equal(0)
+        expect(original[10]).to_equal(0)
+        expect(image.bytes[4]).to_equal(0)
+
+    it "rejects the whole transaction before a later invalid edge can publish":
+        val target = runtime_link_fixture_target("x86_64", 64)
+        val image = runtime_link_fixture_image(target, [0, 0, 0, 0, 0, 0, 0, 0],
+            [runtime_link_fixture_edge(0, 10, 12, 0), runtime_link_fixture_edge(4, 999, 0, 0)])
+        expect(runtime_link_relocate_v1(image, target).is_err()).to_equal(true)
+        expect(image.bytes[0]).to_equal(0)
+        val overlap = runtime_link_fixture_image(target, image.bytes,
+            [runtime_link_fixture_edge(0, 10, 12, 0), runtime_link_fixture_edge(2, 10, 16, 0)])
+        expect(runtime_link_relocate_v1(overlap, target).is_err()).to_equal(true)
+        val outside = runtime_link_fixture_image(target, image.bytes, [runtime_link_fixture_edge(6, 10, 12, 0)])
+        expect(runtime_link_relocate_v1(outside, target).is_err()).to_equal(true)
+
+    it "rejects mismatched identities and context-dependent relocations":
+        val target = runtime_link_fixture_target("x86_64", 64)
+        val image = runtime_link_fixture_image(target, [0, 0, 0, 0], [runtime_link_fixture_edge(0, 9, 8192, 0)])
+        expect(runtime_link_relocate_v1(image, target).is_err()).to_equal(true)
+        val other_abi = RuntimeLinkTargetV1(arch: "x86_64", os: "linux", abi: "musl", subarch: "",
+            cpu_tier: "", object_format: "elf", endian: "little", address_width: 64)
+        expect(runtime_link_target_equal_v1(target, other_abi)).to_equal(false)
+        expect(runtime_link_relocate_v1(image, other_abi).is_err()).to_equal(true)
+        val pe = RuntimeLinkTargetV1(arch: "x86_64", os: "windows", abi: "msvc", subarch: "",
+            cpu_tier: "", object_format: "pe", endian: "little", address_width: 64)
+        expect(runtime_link_relocate_v1(runtime_link_fixture_image(pe, [], []), pe).is_err()).to_equal(true)
+
+    it "preserves ARM and RV32 target width boundaries":
+        val arm = runtime_link_fixture_target("arm", 32)
+        val image = RuntimeRelocationImageV1(target: arm, base_address: 4294967292,
+            bytes: [0, 0, 0, 0], relocations: [runtime_link_fixture_edge(0, 2, 4294967295, 0)])
+        val linked = runtime_link_relocate_v1(image, arm)
+        expect(linked.is_ok()).to_equal(true)
+        if linked.is_ok():
+            expect(linked.unwrap().bytes[0]).to_equal(255)
+            expect(linked.unwrap().bytes[3]).to_equal(255)
+        val rv32 = runtime_link_fixture_target("riscv32", 32)
+        val too_wide = runtime_link_fixture_image(rv32, [0, 0, 0, 0],
+            [runtime_link_fixture_edge(0, 1, 4294967296, 0)])
+        expect(runtime_link_relocate_v1(too_wide, rv32).is_err()).to_equal(true)
+        val wrong_width = runtime_link_fixture_image(rv32, [0, 0, 0, 0],
+            [runtime_link_fixture_edge(0, 2, 12, 0)])
+        expect(runtime_link_relocate_v1(wrong_width, rv32).is_err()).to_equal(true)
+        val rv64 = runtime_link_fixture_target("riscv64", 64)
+        val narrow_field = runtime_link_fixture_image(rv64, [0, 0, 0, 0],
+            [runtime_link_fixture_edge(0, 1, 4294967296, 0)])
+        expect(runtime_link_relocate_v1(narrow_field, rv64).is_err()).to_equal(true)
+
+    it "shares AArch64 branch encoding and rejects unaligned destinations":
+        val target = runtime_link_fixture_target("aarch64", 64)
+        val image = runtime_link_fixture_image(target, [0, 0, 0, 148],
+            [runtime_link_fixture_edge(0, 283, 4104, 0)])
+        val linked = runtime_link_relocate_v1(image, target)
+        expect(linked.is_ok()).to_equal(true)
+        if linked.is_ok():
+            expect(linked.unwrap().bytes[0]).to_equal(2)
+            expect(linked.unwrap().bytes[3]).to_equal(148)
+        val unaligned = runtime_link_fixture_image(target, image.bytes,
+            [runtime_link_fixture_edge(0, 283, 4102, 0)])
+        expect(runtime_link_relocate_v1(unaligned, target).is_err()).to_equal(true)
+        val wrong_opcode = runtime_link_fixture_image(target, [0, 0, 0, 20],
+            [runtime_link_fixture_edge(0, 283, 4104, 0)])
+        expect(runtime_link_relocate_v1(wrong_opcode, target).is_err()).to_equal(true)
+        val unaligned_place = RuntimeRelocationImageV1(target: target, base_address: 4098,
+            bytes: image.bytes, relocations: [runtime_link_fixture_edge(0, 283, 4106, 0)])
+        expect(runtime_link_relocate_v1(unaligned_place, target).is_err()).to_equal(true)
+
+    it "rejects evaluator arithmetic overflow and malformed image bytes":
+        val target = runtime_link_fixture_target("x86_64", 64)
+        val overflow = runtime_link_fixture_image(target, [0, 0, 0, 0, 0, 0, 0, 0],
+            [runtime_link_fixture_edge(0, 1, 9223372036854775807, 1)])
+        expect(runtime_link_relocate_v1(overflow, target).is_err()).to_equal(true)
+        val underflow = runtime_link_fixture_image(target, [0, 0, 0, 0],
+            [runtime_link_fixture_edge(0, 2, 0, -9223372036854775807 - 1)])
+        expect(runtime_link_relocate_v1(underflow, target).is_err()).to_equal(true)
+        val negative_absolute = runtime_link_fixture_image(target, [0, 0, 0, 0],
+            [runtime_link_fixture_edge(0, 11, 0, -1)])
+        expect(runtime_link_relocate_v1(negative_absolute, target).is_err()).to_equal(true)
+        expect(runtime_link_relocate_v1(runtime_link_fixture_image(target, [256], []), target).is_err()).to_equal(true)

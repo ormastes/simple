@@ -1,0 +1,48 @@
+# @req REQ-2D-OFFLOAD-002
+# @tag: unit, wm, gui
+"""`wm_content_frame_checksum` values are fixed by the WM content contract.
+
+Every WM content frame producer (Simple Web, GUI) stamps this checksum and
+the scene validator recomputes it, so its value must never change. This spec
+pins it against the reference formula, an XOR fold of
+`pixel + (index + 1) * 0x100000001B3` over the frame, masked to 63 bits with
+0 mapped to 1, for an empty frame, a one-pixel frame and a 12,768-pixel
+frame (the 152x84 GUI scene). The implementation folds the index term as a
+running sum (todo 800: 50 ms -> 27 ms for 12,768 pixels under the
+interpreter); u64 addition and multiplication both wrap, so the two forms
+agree for every length.
+"""
+
+use std.spec.{describe, it, expect}
+use common.ui.window_scene.{wm_content_frame_checksum}
+
+fn reference_checksum(pixels: [u32]) -> u64:
+    var checksum = 0x9E3779B97F4A7C15u64
+    var i: i64 = 0
+    while i < pixels.len():
+        checksum = checksum ^ (pixels[i].to_u64() + (i + 1).to_u64() * 0x100000001B3u64)
+        i = i + 1
+    val masked = checksum & 0x7FFFFFFFFFFFFFFFu64
+    if masked == 0u64: 1u64 else: masked
+
+fn scene_pixels(count: i64) -> [u32]:
+    var px: [u32] = []
+    var i: i64 = 0
+    while i < count:
+        px.push(((i * 2654435761) & 0xFFFFFFFF).to_u32())
+        i = i + 1
+    px
+
+describe "wm_content_frame_checksum":
+    it "matches the reference formula on empty, one-pixel and 152x84 frames":
+        # @req REQ-2D-OFFLOAD-002
+        val empty: [u32] = []
+        expect(wm_content_frame_checksum(empty)).to_equal(reference_checksum(empty))
+        expect(wm_content_frame_checksum(empty)).to_equal(0x1E3779B97F4A7C15u64)  # oracle: seed masked to 63 bits
+        expect(wm_content_frame_checksum([0xFF00FF00u32])).to_equal(reference_checksum([0xFF00FF00u32]))
+        val frame = scene_pixels(12768)
+        expect(wm_content_frame_checksum(frame)).to_equal(reference_checksum(frame))
+
+    it "keeps position in the value, so a permutation changes it":
+        # @req REQ-2D-OFFLOAD-002
+        expect(wm_content_frame_checksum([1u32, 2u32]) == wm_content_frame_checksum([2u32, 1u32])).to_be(false)

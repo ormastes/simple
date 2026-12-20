@@ -1,0 +1,53 @@
+# The page's global object is its global scope (todo 635), Chromium as the
+# oracle: `window` / `self` / `globalThis` are one object whose properties are
+# the global bindings, so builtins keep identity through it, a script global
+# (var or function) is a window property, and a window property is a global.
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.types.js_types.{JsValue}
+
+fn _text(v: JsValue) -> text:
+    match v:
+        JsValue.Undefined: "undefined"
+        JsValue.Null: "null"
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n):
+            var s = "{n}"
+            if s.ends_with(".0"):
+                s = s.slice(0, s.len() - 2)
+            s
+        JsValue.String(s): s
+        _: "<object>"
+
+# Load `script` in a page, then evaluate `expr` in it.
+fn page_eval(script: text, expr: text) -> text:
+    var session = BrowserSession.new()
+    session.open_html("https://example.com/app", "<html><body><script>" + script + "</script></body></html>")
+    match session.eval_script(expr):
+        Ok(value): _text(value)
+        Err(e): "ERR: {e}"
+
+describe "global object identity":
+    it "exposes builtins with the same identity":
+        expect(page_eval("", "[window.String === String, window.Array === Array, window.Object === Object, window.Math === Math, window.JSON === JSON].join()")).to_equal("true,true,true,true,true")
+        expect(page_eval("", "[window.parseInt === parseInt, window.setTimeout === setTimeout, window.Promise === Promise, window.Number === Number, window.Boolean === Boolean].join()")).to_equal("true,true,true,true,true")
+
+    it "is one object under window, self, globalThis and top-level this":
+        expect(page_eval("var t = this;", "[globalThis === window, self === window, t === window].join()")).to_equal("true,true,true")
+
+describe "global bindings as window properties":
+    it "shows a script var and function on window":
+        expect(page_eval("var gx = 1; function gf() { return 2; }", "[window.gx, window.gf === gf, globalThis.gx, 'gx' in window, 'gf' in window].join()")).to_equal("1,true,1,true,true")
+
+    it "keeps var and window property in step both ways":
+        expect(page_eval("var gv = 1; window.gv = 5;", "gv")).to_equal("5")
+        expect(page_eval("var gw = 1; gw = 6;", "window.gw")).to_equal("6")
+
+    it "makes a window property a global":
+        expect(page_eval("window.wy = 3; globalThis.gz = 4;", "[wy, gz, typeof wy].join()")).to_equal("3,4,number")
+
+    it "reads an absent global as undefined through window":
+        expect(page_eval("", "[typeof window.notThere, 'notThere' in window].join()")).to_equal("undefined,false")

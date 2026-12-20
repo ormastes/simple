@@ -1,0 +1,45 @@
+use std.spec.{describe, expect, it}
+use std.common.processing.db_window_u32_ir.{PROCESSING_DB_WINDOW_U32_MAX_ROWS}
+use std.common.processing.db_window_u32_word_abi.{
+    processing_db_window_u32_decode_words, processing_db_window_u32_pack_presence,
+    processing_db_window_u32_word_layout
+}
+
+describe "Shared window sum word ABI":
+    it "computes the shared layout up to the IR bound without allocating input":
+        val layout = processing_db_window_u32_word_layout(129, 1, 0).unwrap()
+        expect(layout.groups).to_equal(2)
+        expect(layout.presence_words).to_equal(5)
+        expect(layout.output_words).to_equal(387)
+        expect(layout.total_words).to_equal(780)
+        val bound = processing_db_window_u32_word_layout(
+            PROCESSING_DB_WINDOW_U32_MAX_ROWS, PROCESSING_DB_WINDOW_U32_MAX_ROWS, 0).unwrap()
+        expect(bound.total_words).to_equal(101056512)
+        expect(processing_db_window_u32_word_layout(PROCESSING_DB_WINDOW_U32_MAX_ROWS + 1, 1, 0).is_err())
+            .to_equal(true)
+        expect(processing_db_window_u32_word_layout(1, 0, 0).is_err()).to_equal(true)
+        expect(processing_db_window_u32_word_layout(1, 1, 2).is_err()).to_equal(true)
+
+    it "packs across presence-word boundaries":
+        var presence: [bool] = []
+        for row in 0..33:
+            presence.push(row == 0 or row == 31 or row == 32)
+        expect(processing_db_window_u32_pack_presence(presence)).to_equal([0x80000001u32, 1u32])
+
+    it "preserves the high sum word, observations and optional result":
+        val words = [0u32, 0u32, 1u32, 0xfffffffeu32, 1u32, 0x80000002u32, 0u32, 0u32, 1u32]
+        val decoded = processing_db_window_u32_decode_words(words, 3, 2, 2).unwrap()
+        expect(decoded[0].sum.is_none()).to_equal(true)
+        expect(decoded[0].observations).to_equal(1)
+        expect(decoded[1].sum.unwrap()).to_equal(8589934590u64)
+        expect(decoded[1].observations).to_equal(2)
+        expect(decoded[2].sum.is_none()).to_equal(true)
+        val available_zero = processing_db_window_u32_decode_words([0u32, 0u32, 0x80000000u32], 1, 1, 0).unwrap()
+        expect(available_zero[0].sum.unwrap()).to_equal(0u64)
+
+    it "rejects truncated, oversummed or invalidly marked readback":
+        expect(processing_db_window_u32_decode_words([0u32, 0u32], 1, 1, 0).is_err()).to_equal(true)
+        expect(processing_db_window_u32_decode_words([0u32, 1u32, 0x80000001u32], 1, 1, 1).is_err()).to_equal(true)
+        expect(processing_db_window_u32_decode_words([0u32, 0u32, 0x80000002u32], 1, 1, 1).is_err()).to_equal(true)
+        expect(processing_db_window_u32_decode_words([0u32, 0u32, 0u32], 1, 1, 0).is_err()).to_equal(true)
+        expect(processing_db_window_u32_decode_words([1u32, 0u32, 0u32], 1, 1, 1).is_err()).to_equal(true)

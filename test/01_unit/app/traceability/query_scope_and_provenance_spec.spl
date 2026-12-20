@@ -1,0 +1,82 @@
+# @req REQ-TRC-SCOPE-002 REQ-TRC-PROVENANCE-001
+# @cover src/app/traceability/snapshot/query_scope_v1.spl
+# @cover src/app/traceability/snapshot/clause_provenance_v1.spl
+"""
+# Paged Snapshot Scope, PDF Clause Edition Diff, and Generated Manual Round-Trip
+
+Verifies:
+- Registered namespace declarations expand beyond the single hardcoded default and paginate with explicit completeness.
+- External PDF edition updates flag ONLY dependent obligations tied to changed/removed clauses.
+- Generated manuals compare regenerated digests and fail if stale or claiming acceptance credit.
+"""
+
+use std.spec.*
+use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
+use std.common.traceability.enforce_types_v1.{TraceNamespaceEntryV1}
+use std.common.traceability.model_v2.{
+    ClauseExtractionStrengthV1, ExternalClauseProvenanceV1, GeneratedManualBindingV1
+}
+use app.traceability.snapshot.query_scope_v1.{
+    trace_query_registered_declarations_v2, trace_query_paged_closure_v2
+}
+use app.traceability.snapshot.clause_provenance_v1.{
+    trace_clause_edition_diff_v1, trace_manual_roundtrip_check_v1
+}
+
+describe "Paged namespace scope and provenance":
+    it "combines registered namespaces and reports partial/complete pagination":
+        val ns = [TraceNamespaceEntryV1(
+            namespace_id: "queue_ctrl",
+            feature_key: "queue_ctrl_pilot",
+            owner: "queue-ctrl-team",
+            declaration_path: "doc/08_tracking/trace/features/queue_ctrl_pilot.sdn",
+            prefix_num_code: "QUEUE",
+            delegated_roots: ["src/app/queue_ctrl_pilot/"]
+        )]
+        val decls = trace_query_registered_declarations_v2(ns)
+        expect(decls.len()).to_equal(2)
+        expect(decls).to_contain("doc/08_tracking/trace/features/queue_ctrl_pilot.sdn")
+
+        val p1 = trace_query_paged_closure_v2(["a.spl", "b.spl", "c.spl"], 2, 0).unwrap()
+        expect(p1.paths.len()).to_equal(2)
+        expect(p1.completeness).to_equal(TracePageCompletenessV1.Partial)
+        expect(p1.next_cursor).to_equal("offset:2")
+
+        val p2 = trace_query_paged_closure_v2(["a.spl", "b.spl", "c.spl"], 2, 2).unwrap()
+        expect(p2.paths.len()).to_equal(1)
+        expect(p2.completeness).to_equal(TracePageCompletenessV1.Complete)
+        expect(p2.next_cursor).to_equal("")
+
+    it "flags only obligations whose PDF clause changed or disappeared on edition bump":
+        val c1_old = ExternalClauseProvenanceV1(
+            clause_record_id: "CL-1", spec_edition: "2.2", spec_digest: "sha256:111",
+            clause_id: "5.21.1", page_number: 180, extractor_tool: "nvme_import", extractor_version: "1.0",
+            uncertainty: "", access_restricted: true, obligation_id: "OBL-Q1", ac_id: "AC-1",
+            scenario_id: "S1", strength: ClauseExtractionStrengthV1.ManualReviewed
+        )
+        val c2_old = ExternalClauseProvenanceV1(
+            clause_record_id: "CL-2", spec_edition: "2.2", spec_digest: "sha256:222",
+            clause_id: "5.21.2", page_number: 182, extractor_tool: "nvme_import", extractor_version: "1.0",
+            uncertainty: "", access_restricted: true, obligation_id: "OBL-Q2", ac_id: "AC-2",
+            scenario_id: "S2", strength: ClauseExtractionStrengthV1.GeneratedScaffold
+        )
+        val c1_new = ExternalClauseProvenanceV1(..c1_old, spec_edition: "2.3")
+        val c2_new = ExternalClauseProvenanceV1(..c2_old, spec_edition: "2.3", spec_digest: "sha256:999")
+
+        val impacted = trace_clause_edition_diff_v1([c1_old, c2_old], [c1_new, c2_new])
+        expect(impacted.len()).to_equal(1)
+        expect(impacted[0]).to_equal("OBL-Q2")
+
+    it "checks generated manual digest round-trip and forbids acceptance credit":
+        val b = GeneratedManualBindingV1(
+            manual_path: "doc/06_spec/03_system/app/traceability/feature/traceability_enforcement_spec.md",
+            anchor: "#s1",
+            source_spec_path: "test/03_system/app/traceability/feature/traceability_enforcement_spec.spl",
+            source_spec_digest: "sha256:src",
+            generator_id: "spipe-docgen",
+            generator_version: "1.0.0",
+            generated_digest: "sha256:man1",
+            grants_acceptance_credit: false
+        )
+        expect(trace_manual_roundtrip_check_v1(b, "sha256:man1").is_ok()).to_be(true)
+        expect(trace_manual_roundtrip_check_v1(b, "sha256:different").is_err()).to_be(true)

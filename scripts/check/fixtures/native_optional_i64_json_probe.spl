@@ -1,0 +1,95 @@
+# SOURCE_AUTHORED_NATIVE_UNRUN. Build only with the reviewed qualified native
+# producer; interpreter/seed execution cannot establish this ABI regression.
+# Parsing always calls the actual builtin/JSON helper. Literal returns below
+# are explicitly labelled representation controls, never parser substitutes.
+use app.cmm_lsp.lsp_json.{json_get_int, json_get_object}
+
+fn native_total_parse_v1(value: text) -> i64:
+    int(value)
+
+fn native_optional_builtin_parse_v1(value: text) -> i64?:
+    int(value)
+
+fn native_optional_declared_call_v1(value: text) -> i64?:
+    native_total_parse_v1(value)
+
+fn native_optional_explicit_some_v1(value: text) -> i64?:
+    Some(int(value))
+
+fn native_optional_literal_three_v1() -> i64?:
+    3
+
+fn native_optional_arithmetic_v1(value: i64) -> i64?:
+    value + 1
+
+fn native_optional_absent_v1() -> i64?:
+    nil
+
+fn native_optional_expect_raw_v1(label: text, actual: i64, expected: i64) -> bool:
+    if actual != expected:
+        print "FAIL boundary={label} expected={expected} raw={actual}"
+        return false
+    print "PASS boundary={label} raw={actual}"
+    true
+
+fn native_optional_expect_some_v1(label: text, actual: i64?, expected: i64) -> bool:
+    val present = actual.?
+    val recovered = actual ?? -991
+    if not present or recovered != expected:
+        print "FAIL boundary={label} expected={expected} present={present} recovered={recovered}"
+        return false
+    print "PASS boundary={label} present={present} recovered={recovered}"
+    true
+
+fn native_optional_expect_none_v1(label: text, actual: i64?) -> bool:
+    val present = actual.?
+    val recovered = actual ?? -991
+    if present or recovered != -991:
+        print "FAIL boundary={label} expected_absent=true present={present} recovered={recovered}"
+        return false
+    print "PASS boundary={label} absent=true"
+    true
+
+fn main() -> i64:
+    # Pinned absolute oracles: do not derive expected values through either
+    # parser, compare engines, or assert only that the two wrong paths agree.
+    val inputs: [text] = ["2", "3", "4", "7", "11", "19"]
+    val expected: [i64] = [2, 3, 4, 7, 11, 19]
+    val lb = "{"
+    val rb = "}"
+    var failed: i64 = 0
+    for index in 0..inputs.len():
+        val source = inputs[index]
+        val oracle = expected[index]
+        if not native_optional_expect_raw_v1("builtin-total-{source}", native_total_parse_v1(source), oracle): failed = failed + 1
+        if not native_optional_expect_some_v1("builtin-optional-{source}", native_optional_builtin_parse_v1(source), oracle): failed = failed + 1
+        if not native_optional_expect_some_v1("declared-call-optional-{source}", native_optional_declared_call_v1(source), oracle): failed = failed + 1
+        if not native_optional_expect_some_v1("explicit-some-{source}", native_optional_explicit_some_v1(source), oracle): failed = failed + 1
+        val direct = lb + "\"value\":" + source + rb
+        if not native_optional_expect_some_v1("json-direct-{source}", json_get_int(direct, "value"), oracle): failed = failed + 1
+        val nested = lb + "\"textDocument\":" + lb + "\"uri\":\"file:///native-optional.cmm\",\"version\":" + source + rb + ",\"position\":" + lb + "\"line\":" + source + ",\"character\":" + source + rb + rb
+        val document = json_get_object(nested, "textDocument")
+        val position = json_get_object(nested, "position")
+        if not document.? or not position.?:
+            print "FAIL boundary=json-nested-objects-{source}"
+            failed = failed + 1
+        else:
+            if not native_optional_expect_some_v1("json-version-{source}", json_get_int(document ?? "{}", "version"), oracle): failed = failed + 1
+            if not native_optional_expect_some_v1("json-line-{source}", json_get_int(position ?? "{}", "line"), oracle): failed = failed + 1
+            if not native_optional_expect_some_v1("json-character-{source}", json_get_int(position ?? "{}", "character"), oracle): failed = failed + 1
+    val parse_inputs: [text] = ["", "invalid", "3tail", "  -3"]
+    val parse_expected: [i64] = [0, 0, 3, -3]
+    for index in 0..parse_inputs.len():
+        val source = parse_inputs[index]
+        val oracle = parse_expected[index]
+        if not native_optional_expect_raw_v1("total-parse-contract-{index}", native_total_parse_v1(source), oracle): failed = failed + 1
+        if not native_optional_expect_some_v1("optional-parse-contract-{index}", native_optional_builtin_parse_v1(source), oracle): failed = failed + 1
+    if not native_optional_expect_some_v1("literal-three-control", native_optional_literal_three_v1(), 3): failed = failed + 1
+    if not native_optional_expect_some_v1("arithmetic-three-control", native_optional_arithmetic_v1(2), 3): failed = failed + 1
+    if not native_optional_expect_none_v1("nil-control", native_optional_absent_v1()): failed = failed + 1
+    if not native_optional_expect_none_v1("json-missing-control", json_get_int("{}", "value")): failed = failed + 1
+    print "schema: native-optional-i64-json-observation-v1"
+    print "scope: boundary-regression-only"
+    print "failures: {failed}"
+    if failed != 0: return 1
+    0

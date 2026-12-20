@@ -1,0 +1,836 @@
+# Native request adapter: validate request/policy/target, preserve explicit
+# NativeLinkConfig execution context, and return the executed engine receipt.
+# The legacy API supplies its historical default configuration projection.
+# Internal Linux/FreeBSD ELF and Windows PE use the typed native wrapper and its
+# tool/runtime admission for AMD64/ARM64. Unsupported target/format and
+# unimplemented bounded execution fail before input access or publication.
+# Link*V1 remains a plain-struct contract; schema registration, accounting and
+# platform qualification are separate gates, never inferred from this adapter.
+
+use std.common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.kernel_plugin.schema_header.{KpfSchemaHeaderV1, KpfSchemaRequirementV1, KPF_ABI_VERSION_V1, KPF_SCHEMA_HEADER_V1_SIZE}
+use std.common.linker.link_request_v1.{LinkTargetV1, LinkRequestV1, link_request_v1_validate}
+use std.common.linker.link_policy_v1.{
+    LinkExecutionModeV1, LinkExecutionPolicyV1,
+    link_policy_resolve_mode_v1, link_policy_v1_validate}
+use std.common.linker.link_receipt_v1.{LinkAccountingClassV1, LinkOutcomeV1, LinkReceiptV1}
+
+use std.nogc_sync_mut.io_runtime.{host_os, host_arch, env_get, time_now_unix_micros}
+use std.log.{debug}
+
+# All execution goes through the facade's typed result entrypoint.
+use compiler.backend.linker.linker_wrapper.{NativeLinkConfig, link_to_native_with_engine, native_linker_abi_for_target}
+
+# Override selection only; successful identity comes from the execution result.
+use compiler.backend.linker.mold.{requested_linker_override}
+use compiler.backend.linker.link_recipe_cache.{
+    LinkRecipeKeyInputV1, LinkRecipeV1, LinkRecipeLookupResultV1, LinkRecipeCacheStoreV1,
+    LINKER_KIND_SIMPLE_INTERNAL_V1, LINKER_KIND_LLD_V1, LINKER_KIND_MOLD_V1, LINKER_KIND_NATIVE_V1,
+    link_recipe_build_v1, link_recipe_gc_flags_for_linker_v1,
+    link_recipe_input_graph_digest_v1, link_recipe_resolve_or_build_v1,
+    link_resolve_strategy_v1, link_strategy_linker_flags_v1,
+    link_replay_manifest_write_if_requested_v1
+}
+
+var _g_external_link_recipe_cache_v1: LinkRecipeCacheStoreV1 = LinkRecipeCacheStoreV1.new()
+
+pub fn link_external_recipe_cache_v1() -> LinkRecipeCacheStoreV1:
+    _g_external_link_recipe_cache_v1
+
+# ============================================================================
+# A3-local target vocabulary
+# ============================================================================
+#
+# `LinkTargetV1.{arch,os,abi,object_format,endian}` are plain u32 with no
+# assigned values anywhere in `std.common.linker` yet (A2's contract froze
+# the WIDTHS, not a vocabulary -- see link_request_v1.spl's docstring: "Not
+# registered with the S1 schema generator ... until a handoff lands"). The
+# constants below are this adapter's own placeholder encoding, needed to
+# turn a request's target into a `target_triple`/`linker_abi` pair. Treat
+# them as private to this file's projection until a shared enum lands
+# (post-RC1); nothing outside this file is expected to construct a
+# `LinkTargetV1` using these values except this file's own tests.
+
+pub const LINK_ARCH_X86_64: u32 = 1
+pub const LINK_ARCH_AARCH64: u32 = 2
+
+pub const LINK_OS_LINUX: u32 = 1
+pub const LINK_OS_MACOS: u32 = 2
+pub const LINK_OS_FREEBSD: u32 = 3
+pub const LINK_OS_WINDOWS: u32 = 4
+
+pub const LINK_ABI_GNU: u32 = 1
+pub const LINK_ABI_MSVC: u32 = 2
+
+pub const LINK_OBJECT_FORMAT_ELF: u32 = 1
+pub const LINK_OBJECT_FORMAT_MACHO: u32 = 2
+pub const LINK_OBJECT_FORMAT_PE: u32 = 3
+
+pub const LINK_ENDIAN_LITTLE: u32 = 1
+
+pub fn link_request_target_error_v1(target: LinkTargetV1) -> text:
+    """Admit only target combinations the native adapter can represent.
+
+    The common wire validator checks shape, not this adapter's vocabulary.
+    In particular an unknown ABI must not silently become Windows GNU.
+    """
+    if target.arch != LINK_ARCH_X86_64 and target.arch != LINK_ARCH_AARCH64:
+        return "unsupported target architecture {target.arch}"
+    if target.endian != LINK_ENDIAN_LITTLE or target.address_width != 64:
+        return "native adapter requires little-endian 64-bit targets"
+    if target.os == LINK_OS_WINDOWS:
+        if target.object_format != LINK_OBJECT_FORMAT_PE:
+            return "Windows target requires PE object format"
+        if target.abi != LINK_ABI_GNU and target.abi != LINK_ABI_MSVC:
+            return "unsupported Windows ABI {target.abi}"
+        return ""
+    if target.os != LINK_OS_LINUX and target.os != LINK_OS_FREEBSD and target.os != LINK_OS_MACOS:
+        return "unsupported target OS {target.os}"
+    if target.abi != LINK_ABI_GNU:
+        return "Unix target requires the native GNU ABI code"
+    val expected = if target.os == LINK_OS_MACOS: LINK_OBJECT_FORMAT_MACHO else: LINK_OBJECT_FORMAT_ELF
+    if target.object_format != expected:
+        return "target OS and object format disagree"
+    ""
+
+pub fn link_target_triple(target: LinkTargetV1) -> text:
+    """Rust-triple spelling for a LinkTargetV1, or "" for an unrecognised arch/os.
+
+    Mirrors exactly the two spellings `native_effective_link_os` already
+    switches on for Windows (`-pc-windows-gnu` / `-pc-windows-msvc`); the
+    other three OSes are only ever compared by `native_effective_link_os`
+    against `linker_abi`, so their triple spelling does not change dispatch
+    -- it is carried through to `NativeLinkConfig.target_triple` for
+    downstream cross-compile plumbing that already reads that field."""
+    var arch_name = ""
+    if target.arch == LINK_ARCH_X86_64:
+        arch_name = "x86_64"
+    elif target.arch == LINK_ARCH_AARCH64:
+        arch_name = "aarch64"
+    if arch_name == "":
+        return ""
+    if target.os == LINK_OS_LINUX:
+        return "{arch_name}-unknown-linux-gnu"
+    if target.os == LINK_OS_MACOS:
+        return "{arch_name}-apple-darwin"
+    if target.os == LINK_OS_FREEBSD:
+        return "{arch_name}-unknown-freebsd"
+    if target.os == LINK_OS_WINDOWS:
+        if target.abi == LINK_ABI_MSVC:
+            return "{arch_name}-pc-windows-msvc"
+        return "{arch_name}-pc-windows-gnu"
+    ""
+
+pub fn native_host_link_target() -> LinkTargetV1:
+    """Best-effort LinkTargetV1 for the process's actual host, from
+    host_os()/host_arch() -- used only to fill LinkReceiptV1.host for
+    reporting and host-sysroot admission. Unknown values fail target matching."""
+    var arch_code: u32 = 0
+    val arch = host_arch()
+    if arch == "x86_64":
+        arch_code = LINK_ARCH_X86_64
+    elif arch == "aarch64":
+        arch_code = LINK_ARCH_AARCH64
+
+    var os_code: u32 = 0
+    var object_format: u32 = LINK_OBJECT_FORMAT_ELF
+    val os = host_os()
+    if os == "linux":
+        os_code = LINK_OS_LINUX
+    elif os == "macos" or os == "darwin":
+        os_code = LINK_OS_MACOS
+        object_format = LINK_OBJECT_FORMAT_MACHO
+    elif os == "freebsd":
+        os_code = LINK_OS_FREEBSD
+    elif os == "windows":
+        os_code = LINK_OS_WINDOWS
+        object_format = LINK_OBJECT_FORMAT_PE
+
+    LinkTargetV1(
+        arch: arch_code, os: os_code, abi: LINK_ABI_GNU,
+        object_format: object_format, endian: LINK_ENDIAN_LITTLE,
+        address_width: 64
+    )
+
+# ============================================================================
+# LinkRequestV1 (+LinkExecutionPolicyV1) -> NativeLinkConfig
+# ============================================================================
+
+pub fn link_request_to_native_config(req: LinkRequestV1, policy: LinkExecutionPolicyV1) -> NativeLinkConfig:
+    """Project a LinkRequestV1 onto the NativeLinkConfig that
+    `link_to_native` already consumes (design §6.2; plan A3 row: "adapter
+    LinkRequestV1 -> existing link_to_native with byte-identical argv").
+
+    Mapped: `target.{arch,os,abi}` -> `target_triple` (this file's own
+    `link_target_triple`) -> `linker_abi`, via the SAME
+    `native_linker_abi_for_target` the existing LLVM native-link orchestrator
+    already calls (`backend/llvm_native_link_orchestrator.spl:643`) -- reused
+    rather than reimplemented, so a Linux/FreeBSD target reports "elf" and a
+    macOS target reports "darwin", matching what that real caller already
+    produces, not a `SIMPLE_LINKER`-only "empty unless Windows" guess.
+
+    Left at NativeLinkConfig.default()'s value -- RC1 is zero behaviour
+    change (plan §2), and none of these has a source field yet:
+      - `pie`, `debug`, `strip_output`, `verbose`, `allow_duplicate_definitions`,
+        `allow_cc_fallback`: LinkRequestV1's `output_contract`/
+        `required_features` are opaque u32/u64 with no bit vocabulary
+        assigned in A2's frozen contract.
+      - `libraries`, `library_paths`, `runtime_path`, `retained_symbols`,
+        `extra_flags`, `runtime_bundle`: LinkRequestV1 names its inputs by
+        digest (`inputs_manifest_digest`), not by path -- the literal
+        object/library list stays a caller-supplied argument to
+        `link_to_native`, exactly as it is today.
+
+    `policy` is accepted (not just `req`) because design §8's fast/bounded
+    split is expected to affect this projection post-RC1; it is
+    intentionally unused here, not a placeholder oversight."""
+    NativeLinkConfig(
+        libraries: [],
+        library_paths: [],
+        runtime_path: "",
+        target_triple: link_target_triple(req.target),
+        linker_abi: native_linker_abi_for_target(link_target_triple(req.target)),
+        pie: true,
+        debug: false,
+        strip_output: false,
+        verbose: false,
+        allow_duplicate_definitions: true,
+        allow_cc_fallback: true,
+        retained_symbols: [],
+        extra_flags: [],
+        runtime_bundle: ""
+    )
+
+# ============================================================================
+# Receipt construction
+# ============================================================================
+
+fn requirement_from_header(header: KpfSchemaHeaderV1) -> KpfSchemaRequirementV1:
+    """Self-consistency requirement for validating an incoming req/policy
+    header: no S1-registered requirement exists yet for either schema (see
+    link_request_v1.spl's docstring), so this requires exactly what the
+    header itself claims. That still exercises every REAL shape check
+    (abi_version, struct_size, reserved0) plus each record's own
+    field-level checks (address_width, reproducibility, Bounded's memory
+    limit) -- it just cannot fail on schema-identity mismatch, which is not
+    yet a meaningful check for either record."""
+    KpfSchemaRequirementV1(
+        schema_id: header.schema_id,
+        schema_major: header.schema_major,
+        minimum_minor: header.schema_minor,
+        minimum_struct_size: KPF_SCHEMA_HEADER_V1_SIZE,
+        schema_digest: header.schema_digest
+    )
+
+const LINK_RECEIPT_SCHEMA_MAJOR: u32 = 1
+const LINK_RECEIPT_SCHEMA_MINOR: u32 = 0
+
+fn receipt_header() -> KpfSchemaHeaderV1:
+    """Placeholder schema identity for produced receipts, mirroring
+    link_receipt_v1_spec.spl's own (hi:1, lo:3) convention -- LinkReceiptV1
+    is, per its own docstring, "not registered with the S1 schema
+    generator ... until a handoff lands", so there is no canonical id yet to
+    adopt instead."""
+    KpfSchemaHeaderV1(
+        abi_version: KPF_ABI_VERSION_V1,
+        struct_size: KPF_SCHEMA_HEADER_V1_SIZE,
+        schema_id: KpfId128(hi: 1, lo: 3),
+        schema_major: LINK_RECEIPT_SCHEMA_MAJOR,
+        schema_minor: LINK_RECEIPT_SCHEMA_MINOR,
+        schema_digest: KpfDigest256(w0: 1, w1: 0, w2: 0, w3: 0),
+        reserved0: 0
+    )
+
+fn base_receipt(req: LinkRequestV1, policy: LinkExecutionPolicyV1, engine_id: text,
+        outcome: LinkOutcomeV1, accounting: LinkAccountingClassV1) -> LinkReceiptV1:
+    LinkReceiptV1(
+        header: receipt_header(),
+        engine_id: engine_id,
+        host: native_host_link_target(),
+        target: req.target,
+        policy_digest: policy.header.schema_digest,
+        accounting_class: accounting,
+        # RC1 ships no accounting mechanism at all (design §6.2: QualifiedJobScope
+        # is cgroup-judged, MeasuredOnly is best-effort -- this adapter measures
+        # nothing on either path), so every receipt is NotCertified with a
+        # 0 peak rather than a fabricated "best effort" claim.
+        measured_peak_bytes: 0,
+        outcome: outcome
+    )
+
+pub fn classify_link_error(message: text) -> LinkOutcomeV1:
+    """Map a `link_to_native` Err payload to a LinkOutcomeV1.
+
+    The `internal engine is not a linker path` text is `mold.spl`'s
+    `find_linker_path` message verbatim (propagated through
+    `link_error_detail("requested-linker-unresolved", ...)` in
+    `native_linking.link_native_unix`) -- keep the two in sync."""
+    if message.contains("internal engine is not a linker path"):
+        return LinkOutcomeV1.UnsupportedFeature
+    if message.contains("No object files") or message.contains("Cannot mix SMF"):
+        return LinkOutcomeV1.InputError
+    LinkOutcomeV1.ResourceFailure
+
+fn engine_id_for_outcome(outcome: LinkOutcomeV1) -> text:
+    match outcome:
+        case UnsupportedFeature: "internal:elf"
+        case _("every other failure outcome never resolved an engine at all"): "none"
+
+# ============================================================================
+# Internal engine (SIMPLE_LINKER=internal)
+# ============================================================================
+
+val INTERNAL_ELF_ENGINE_ID: text = "internal:elf"
+
+fn classify_internal_error(message: text) -> LinkOutcomeV1:
+    """Map an `internal_link_native`/`elf_link` Err payload to a LinkOutcomeV1."""
+    if message.contains("UnsupportedFeature") or message.contains("unsupported") or message.contains("slice 1"):
+        return LinkOutcomeV1.UnsupportedFeature
+    if message.contains("undefined symbol") or message.contains("duplicate symbol") or message.contains("entry symbol") or message.contains("not a relocatable") or message.contains("e_machine") or message.contains("cannot be read") or message.contains("invalid Mach-O") or message.contains("undefined hosted entry") or message.contains("unresolved hosted import"):
+        return LinkOutcomeV1.InputError
+    LinkOutcomeV1.ResourceFailure
+
+fn link_request_internal(req: LinkRequestV1, policy: LinkExecutionPolicyV1,
+        config: NativeLinkConfig, object_files: [text], output: text) -> LinkReceiptV1:
+    """Admit the requested format, then use the canonical native execution path.
+
+    ELF, Mach-O and PE retain wrapper tool/runtime admission and post-link checks.
+    The wrapper must never fall back externally for an explicit internal route.
+    """
+    val pe = req.target.os == LINK_OS_WINDOWS and req.target.object_format == LINK_OBJECT_FORMAT_PE
+    val macho = req.target.os == LINK_OS_MACOS and req.target.object_format == LINK_OBJECT_FORMAT_MACHO
+    val engine = if pe: "internal:coff" elif macho: "internal:macho" else: INTERNAL_ELF_ENGINE_ID
+    if not pe:
+        val host = native_host_link_target()
+        val elf = req.target.object_format == LINK_OBJECT_FORMAT_ELF and
+            (req.target.os == LINK_OS_LINUX or req.target.os == LINK_OS_FREEBSD)
+        if (not elf and not macho) or req.target.os != host.os or req.target.arch != host.arch:
+            debug("link-engine-external", "internal native link requires the matching ELF or macOS host")
+            return base_receipt(req, policy, engine,
+                LinkOutcomeV1.UnsupportedFeature, LinkAccountingClassV1.NotCertified)
+    # SMF embedding is a separate output contract, not an internal native link.
+    for path in object_files:
+        if path.ends_with(".smf") or path.ends_with(".lsm"):
+            debug("link-engine-external", "internal native request cannot embed an SMF bundle")
+            return base_receipt(req, policy, engine,
+                LinkOutcomeV1.UnsupportedFeature, LinkAccountingClassV1.NotCertified)
+    val linked = link_to_native_with_engine(object_files, output, config)
+    if linked.is_err():
+        val message = linked.unwrap_err()
+        val outcome = classify_internal_error(message)
+        debug("link-engine-external", "{engine} failed ({outcome.name()}): {message}")
+        return base_receipt(req, policy, engine, outcome, LinkAccountingClassV1.NotCertified)
+    base_receipt(req, policy, linked.unwrap().engine_id,
+        LinkOutcomeV1.Success, LinkAccountingClassV1.NotCertified)
+
+# ============================================================================
+# Entry point
+# ============================================================================
+
+pub fn link_request_to_native(req: LinkRequestV1, policy: LinkExecutionPolicyV1,
+        object_files: [text], output: text) -> LinkReceiptV1:
+    """Validate `req`/`policy`, project onto NativeLinkConfig, and run the
+    existing `link_to_native` -- filling a LinkReceiptV1 from the result.
+
+    `object_files`/`output` are not part of LinkRequestV1 (it names its
+    inputs by digest, design §6.2) and are supplied by the caller exactly as
+    every other `link_to_native` caller supplies them today."""
+    link_request_to_native_with_config(req, policy,
+        link_request_to_native_config(req, policy), object_files, output)
+
+pub fn link_request_to_native_with_config(req: LinkRequestV1, policy: LinkExecutionPolicyV1,
+        config: NativeLinkConfig, object_files: [text], output: text) -> LinkReceiptV1:
+    """Execute a request with explicit native library/runtime/output options.
+
+    This adds execution context without changing the frozen request schema.
+    The supplied configuration must name exactly the request's target. Its
+    libraries, retained symbols and flags reach the actual execution route;
+    the legacy entrypoint supplies its historical default projection.
+    """
+    val req_status = link_request_v1_validate(req, requirement_from_header(req.header))
+    if req_status != "":
+        debug("link-engine-external", "request rejected: {req_status}")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+
+    val policy_status = link_policy_v1_validate(policy, requirement_from_header(policy.header))
+    if policy_status != "":
+        debug("link-engine-external", "policy rejected: {policy_status}")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+
+    val target_error = link_request_target_error_v1(req.target)
+    if target_error != "":
+        debug("link-engine-external", "request target rejected: {target_error}")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.UnsupportedFeature,
+            LinkAccountingClassV1.NotCertified)
+    val expected_triple = link_target_triple(req.target)
+    if config.target_triple != expected_triple or config.linker_abi != native_linker_abi_for_target(expected_triple):
+        debug("link-engine-external", "configuration target disagrees with request")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.InputError,
+            LinkAccountingClassV1.NotCertified)
+    for key in ["SIMPLE_NATIVE_BUILD_TARGET", "SIMPLE_TARGET"]:
+        val selected_target = env_get(key) ?? ""
+        if selected_target != "" and selected_target != expected_triple:
+            debug("link-engine-external", "{key} disagrees with request target")
+            return base_receipt(req, policy, "none", LinkOutcomeV1.InputError,
+                LinkAccountingClassV1.NotCertified)
+
+    # A bounded decision must never fall through to the resident adapter. The
+    # A8 working-set primitives exist, but their owned execution/job-scope
+    # provider is not connected here yet; report that missing capability before
+    # reading any input instead of running without the requested enforcement.
+    val decision = link_policy_resolve_mode_v1(policy, 0)
+    if decision.selected_mode == LinkExecutionModeV1.Bounded:
+        debug("link-engine-external", "bounded link unavailable: {decision.reason}")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.UnsupportedBudget,
+            LinkAccountingClassV1.NotCertified)
+
+    if requested_linker_override().trim().lower() == "internal":
+        return link_request_internal(req, policy, config, object_files, output)
+
+    # The Unix wrapper dispatches on the host, unlike its target-aware PE
+    # branch. Never label a host image as a different requested Unix target.
+    val host = native_host_link_target()
+    if req.target.os != LINK_OS_WINDOWS and (req.target.os != host.os or req.target.arch != host.arch):
+        debug("link-engine-external", "external Unix cross-target dispatch is unsupported")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.UnsupportedFeature,
+            LinkAccountingClassV1.NotCertified)
+    val resolved_strategy = link_resolve_strategy_v1(config.link_strategy, env_get("SIMPLE_LINK_STRATEGY") ?? "", object_files.len())
+    val pre_kind = link_request_classify_linker_kind_v1(requested_linker_override(), "")
+    val _recipe_lookup = link_request_recipe_resolve_v1(
+        req, config, pre_kind, "", "", true, [], req.inputs_manifest_digest.w0.to_text(),
+        _g_external_link_recipe_cache_v1)
+    val t0_us = time_now_unix_micros()
+    val link_result = link_to_native_with_engine(object_files, output, config)
+    val elapsed_us = time_now_unix_micros() - t0_us
+    if link_result.is_ok():
+        val ok_res = link_result.unwrap()
+        val ok_kind = link_request_classify_linker_kind_v1(requested_linker_override(), ok_res.engine_id)
+        val _recorded_recipe = link_request_recipe_record_v1(
+            req, config, ok_kind, ok_res.engine_id, ok_res.engine_id, true, [],
+            req.inputs_manifest_digest.w0.to_text(), object_files, _g_external_link_recipe_cache_v1)
+        val _manifest = link_replay_manifest_write_if_requested_v1(
+            env_get("SIMPLE_LINK_REPLAY_MANIFEST_OUT") ?? "", ok_kind, ok_res.engine_id,
+            config.target_triple, config.linker_abi, resolved_strategy, output,
+            if elapsed_us >= 0: elapsed_us else: 0, object_files, config.libraries, config.extra_flags)
+        return base_receipt(req, policy, ok_res.engine_id, LinkOutcomeV1.Success, LinkAccountingClassV1.NotCertified)
+
+    val message = link_result.unwrap_err()
+    val outcome = classify_link_error(message)
+    debug("link-engine-external", "link failed ({outcome.name()}): {message}")
+    base_receipt(req, policy, engine_id_for_outcome(outcome), outcome, LinkAccountingClassV1.NotCertified)
+
+pub fn link_request_classify_linker_kind_v1(override_name: text, engine_id: text) -> text:
+    val ov = override_name.trim().lower()
+    val eng = engine_id.trim().lower()
+    if ov == "internal" or eng.starts_with("internal:"):
+        return LINKER_KIND_SIMPLE_INTERNAL_V1
+    if ov == "lld" or ov == "ld.lld" or ov == "lld-link" or eng.contains("lld"):
+        return LINKER_KIND_LLD_V1
+    if ov == "mold" or eng.contains("mold"):
+        return LINKER_KIND_MOLD_V1
+    LINKER_KIND_NATIVE_V1
+
+@allow(primitive_api) # reason: external linker recipe lookup accepts CLI gc_sections flag matching LinkExecutionPolicyV1
+pub fn link_request_recipe_key_input_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    linker_kind: text,
+    linker_path: text,
+    linker_digest: text,
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text = ""
+) -> LinkRecipeKeyInputV1:
+    val triple = if config.target_triple != "": config.target_triple else: link_target_triple(req.target)
+    val abi = if config.linker_abi != "": config.linker_abi else: native_linker_abi_for_target(triple)
+    LinkRecipeKeyInputV1(
+        linker_kind: linker_kind,
+        linker_path: linker_path,
+        linker_digest: linker_digest,
+        target_triple: triple,
+        linker_abi: abi,
+        output_format: "{req.target.object_format}",
+        pie: config.pie,
+        gc_sections: gc_sections,
+        libraries: config.libraries,
+        library_paths: config.library_paths,
+        crt_files: [],
+        retained_symbols: config.retained_symbols,
+        extra_flags: config.extra_flags,
+        archive_digests: archive_digests,
+        input_graph_digest: input_graph_digest
+    )
+
+@allow(primitive_api) # reason: external linker recipe lookup accepts CLI gc_sections flag matching LinkExecutionPolicyV1
+pub fn link_request_recipe_resolve_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    linker_kind: text,
+    linker_path: text,
+    linker_digest: text,
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text,
+    mut cache: LinkRecipeCacheStoreV1
+) -> LinkRecipeLookupResultV1:
+    val key_input = link_request_recipe_key_input_v1(
+        req, config, linker_kind, linker_path, linker_digest,
+        gc_sections, archive_digests, input_graph_digest)
+    cache.lookup_recipe(key_input)
+
+@allow(primitive_api) # reason: external linker recipe storage accepts CLI gc_sections flag matching LinkExecutionPolicyV1
+pub fn link_request_recipe_record_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    linker_kind: text,
+    linker_path: text,
+    linker_digest: text,
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text,
+    resolved_args: [text],
+    mut cache: LinkRecipeCacheStoreV1
+) -> LinkRecipeV1:
+    val key_input = link_request_recipe_key_input_v1(
+        req, config, linker_kind, linker_path, linker_digest,
+        gc_sections, archive_digests, input_graph_digest)
+    val recipe = link_recipe_build_v1(key_input, resolved_args, "", input_graph_digest)
+    cache.store_recipe(key_input, recipe)
+    recipe
+
+pub enum SharedPackLinkKindV1:
+    Elf
+    MachO
+    PeMinGW
+    PeMsvc
+
+pub struct SharedPackLinkInputV1:
+    pack_name: text
+    soname: text
+    dso_path: text
+    import_lib_path: text
+    rpath_entry: text
+    kind: SharedPackLinkKindV1
+
+pub fn shared_pack_link_kind_for_triple_v1(triple: text) -> SharedPackLinkKindV1:
+    val t = triple.lower()
+    if t.contains("darwin") or t.contains("macos"):
+        return SharedPackLinkKindV1.MachO
+    if t.contains("windows") or t.contains("win32") or t.contains("mingw") or t.contains("msvc"):
+        if t.contains("msvc"):
+            return SharedPackLinkKindV1.PeMsvc
+        return SharedPackLinkKindV1.PeMinGW
+    SharedPackLinkKindV1.Elf
+
+fn _shared_pack_is_rt_core_name_v1(name: text) -> bool:
+    val n = name.lower()
+    n == "simple_rt_core" or n == "libsimple_rt_core" or n == "rt_core"
+
+pub fn shared_pack_validate_inputs_v1(packs: [SharedPackLinkInputV1]) -> Result<[SharedPackLinkInputV1], text>:
+    var out: [SharedPackLinkInputV1] = []
+    var rt_core_count: i64 = 0
+    for p in packs:
+        if _shared_pack_is_rt_core_name_v1(p.pack_name):
+            rt_core_count = rt_core_count + 1
+            if rt_core_count > 1:
+                return Err("duplicate simple_rt_core provider in shared-pack link plan")
+        match p.kind:
+            case PeMinGW:
+                val imp_low = p.import_lib_path.lower()
+                if p.import_lib_path == "" or imp_low.ends_with(".dll"):
+                    return Err("Windows MinGW shared pack '{p.pack_name}' requires .dll.a import library")
+            case PeMsvc:
+                val imp_low = p.import_lib_path.lower()
+                if p.import_lib_path == "" or imp_low.ends_with(".dll"):
+                    return Err("Windows MSVC shared pack '{p.pack_name}' requires .lib import library")
+            case Elf:
+                if p.dso_path == "":
+                    return Err("ELF shared pack '{p.pack_name}' requires .so path")
+            case MachO:
+                if p.dso_path == "":
+                    return Err("Mach-O shared pack '{p.pack_name}' requires .dylib path")
+        out.push(p)
+    Ok(out)
+
+pub fn shared_pack_link_args_v1(packs: [SharedPackLinkInputV1], rpath_entries: [text], triple: text) -> [text]:
+    val t = triple.lower()
+    var args: [text] = []
+    if t.contains("freebsd"):
+        var has_origin = false
+        for rp in rpath_entries:
+            if rp.contains("$ORIGIN"):
+                has_origin = true
+        if has_origin:
+            args.push("-Wl,-z,origin")
+    if not (t.contains("windows") or t.contains("win32") or t.contains("mingw") or t.contains("msvc")):
+        for rp in rpath_entries:
+            if rp != "":
+                args.push("-Wl,-rpath," + rp)
+    for inp in packs:
+        match inp.kind:
+            case PeMinGW:
+                if inp.import_lib_path != "":
+                    args.push(inp.import_lib_path)
+            case PeMsvc:
+                if inp.import_lib_path != "":
+                    args.push(inp.import_lib_path)
+            case Elf:
+                if inp.dso_path != "":
+                    args.push(inp.dso_path)
+            case MachO:
+                if inp.dso_path != "":
+                    args.push(inp.dso_path)
+    args
+
+pub fn link_request_config_with_shared_packs_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    packs: [SharedPackLinkInputV1],
+    rpath_entries: [text]
+) -> Result<NativeLinkConfig, text>:
+    val validated = shared_pack_validate_inputs_v1(packs)?
+    val triple = if config.target_triple != "": config.target_triple else: link_target_triple(req.target)
+    val abi = if config.linker_abi != "": config.linker_abi else: native_linker_abi_for_target(triple)
+    var eff_rpaths: [text] = []
+    for rp in rpath_entries:
+        if rp != "" and not eff_rpaths.contains(rp):
+            eff_rpaths.push(rp)
+    for p in validated:
+        if p.rpath_entry != "" and not eff_rpaths.contains(p.rpath_entry):
+            eff_rpaths.push(p.rpath_entry)
+    var libs: [text] = []
+    for lib in config.libraries:
+        libs.push(lib)
+    var lib_paths: [text] = []
+    for lp in config.library_paths:
+        lib_paths.push(lp)
+    var retained: [text] = []
+    for sym in config.retained_symbols:
+        retained.push(sym)
+    var extra: [text] = []
+    for ef in config.extra_flags:
+        extra.push(ef)
+    for sp_arg in shared_pack_link_args_v1(validated, eff_rpaths, triple):
+        extra.push(sp_arg)
+    Ok(NativeLinkConfig(
+        libraries: libs,
+        library_paths: lib_paths,
+        runtime_path: config.runtime_path,
+        target_triple: triple,
+        linker_abi: abi,
+        pie: config.pie,
+        debug: config.debug,
+        strip_output: config.strip_output,
+        prefer_size_linker: config.prefer_size_linker,
+        verbose: config.verbose,
+        allow_duplicate_definitions: config.allow_duplicate_definitions,
+        allow_cc_fallback: config.allow_cc_fallback,
+        retained_symbols: retained,
+        extra_flags: extra,
+        runtime_bundle: config.runtime_bundle,
+        lto_mode: config.lto_mode,
+        debug_info_level: config.debug_info_level,
+        debug_storage: config.debug_storage,
+        cc_hint: config.cc_hint,
+        link_strategy: config.link_strategy
+    ))
+
+pub fn link_request_to_native_with_shared_packs_v1(
+    req: LinkRequestV1,
+    policy: LinkExecutionPolicyV1,
+    config: NativeLinkConfig,
+    object_files: [text],
+    packs: [SharedPackLinkInputV1],
+    rpath_entries: [text],
+    output: text
+) -> LinkReceiptV1:
+    val cfg_res = link_request_config_with_shared_packs_v1(req, config, packs, rpath_entries)
+    if cfg_res.is_err():
+        debug("link-engine-external", "shared-pack plan rejected: {cfg_res.unwrap_err()}")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+    var objs: [text] = []
+    for o in object_files:
+        if o != "":
+            objs.push(o)
+    link_request_to_native_with_config(req, policy, cfg_res.unwrap(), objs, output)
+
+# reason: recipe preview record carries boolean ok and cache_hit flags alongside linker/recipe metadata
+@allow(primitive_api)
+pub struct LinkTransportRecipePreviewV1:
+    ok: bool
+    error: text
+    linker_kind: text
+    link_strategy: text
+    recipe_key: text
+    cache_hit: bool
+    cache_reason: text
+    resolved_args: [text]
+    gc_flags: [text]
+
+fn _link_preview_error_v1(error: text) -> LinkTransportRecipePreviewV1:
+    LinkTransportRecipePreviewV1(
+        ok: false,
+        error: error,
+        linker_kind: "",
+        link_strategy: "",
+        recipe_key: "",
+        cache_hit: false,
+        cache_reason: "rejected",
+        resolved_args: [],
+        gc_flags: []
+    )
+
+# reason: transport recipe preview accepts boolean inputs_ordered and gc_sections flags
+@allow(primitive_api)
+pub fn link_engine_plan_recipe_preview_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    ordered_external_paths: [text],
+    inputs_ordered: bool,
+    shared_packs: [SharedPackLinkInputV1],
+    rpath_entries: [text],
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text,
+    mut cache: LinkRecipeCacheStoreV1
+) -> LinkTransportRecipePreviewV1:
+    if not inputs_ordered:
+        return _link_preview_error_v1("transport-inputs-unordered")
+    if ordered_external_paths.len() == 0:
+        return _link_preview_error_v1("transport-empty-inputs")
+    for p in ordered_external_paths:
+        if p == "":
+            return _link_preview_error_v1("transport-empty-input-path")
+    val req_status = link_request_v1_validate(req, requirement_from_header(req.header))
+    if req_status != "":
+        return _link_preview_error_v1("request-rejected:" + req_status)
+    val target_error = link_request_target_error_v1(req.target)
+    if target_error != "":
+        return _link_preview_error_v1("target-rejected:" + target_error)
+    val cfg_res = if shared_packs.len() > 0 or rpath_entries.len() > 0:
+        link_request_config_with_shared_packs_v1(req, config, shared_packs, rpath_entries)
+    else:
+        val triple = if config.target_triple != "": config.target_triple else: link_target_triple(req.target)
+        val abi = if config.linker_abi != "": config.linker_abi else: native_linker_abi_for_target(triple)
+        var libs: [text] = []
+        for lib in config.libraries: libs.push(lib)
+        var lib_paths: [text] = []
+        for lp in config.library_paths: lib_paths.push(lp)
+        var retained: [text] = []
+        for sym in config.retained_symbols: retained.push(sym)
+        var extra: [text] = []
+        for ef in config.extra_flags: extra.push(ef)
+        Ok(NativeLinkConfig(
+            libraries: libs,
+            library_paths: lib_paths,
+            runtime_path: config.runtime_path,
+            target_triple: triple,
+            linker_abi: abi,
+            pie: config.pie,
+            debug: config.debug,
+            strip_output: config.strip_output,
+            prefer_size_linker: config.prefer_size_linker,
+            verbose: config.verbose,
+            allow_duplicate_definitions: config.allow_duplicate_definitions,
+            allow_cc_fallback: config.allow_cc_fallback,
+            retained_symbols: retained,
+            extra_flags: extra,
+            runtime_bundle: config.runtime_bundle,
+            lto_mode: config.lto_mode,
+            debug_info_level: config.debug_info_level,
+            debug_storage: config.debug_storage,
+            cc_hint: config.cc_hint,
+            link_strategy: config.link_strategy
+        ))
+    if cfg_res.is_err():
+        return _link_preview_error_v1("shared-pack-rejected:" + cfg_res.unwrap_err())
+    val eff_cfg = cfg_res.unwrap()
+    val pre_kind = link_request_classify_linker_kind_v1(requested_linker_override(), "")
+    val resolved_strategy = link_resolve_strategy_v1(
+        eff_cfg.link_strategy, env_get("SIMPLE_LINK_STRATEGY") ?? "", ordered_external_paths.len())
+    val strategy_flags = link_strategy_linker_flags_v1(resolved_strategy, pre_kind)
+    var resolved_args: [text] = []
+    for p in ordered_external_paths:
+        resolved_args.push(p)
+    for sf in strategy_flags:
+        if not resolved_args.contains(sf):
+            resolved_args.push(sf)
+    for ef in eff_cfg.extra_flags:
+        resolved_args.push(ef)
+    val eff_graph_digest = if input_graph_digest != "":
+        input_graph_digest
+    else:
+        link_recipe_input_graph_digest_v1(ordered_external_paths, [], [])
+    val key_input = link_request_recipe_key_input_v1(
+        req, eff_cfg, pre_kind, "", "", gc_sections, archive_digests, eff_graph_digest)
+    val (lookup, recipe) = link_recipe_resolve_or_build_v1(
+        cache, key_input, resolved_args, "", eff_graph_digest)
+    LinkTransportRecipePreviewV1(
+        ok: true,
+        error: "",
+        linker_kind: pre_kind,
+        link_strategy: resolved_strategy,
+        recipe_key: recipe.recipe_key,
+        cache_hit: lookup.hit,
+        cache_reason: lookup.reason,
+        resolved_args: recipe.resolved_args,
+        gc_flags: recipe.gc_flags
+    )
+
+# reason: transport execution adapter accepts boolean inputs_ordered and gc_sections flags
+@allow(primitive_api)
+pub fn link_request_to_native_with_transport_v1(
+    req: LinkRequestV1,
+    policy: LinkExecutionPolicyV1,
+    config: NativeLinkConfig,
+    ordered_external_paths: [text],
+    inputs_ordered: bool,
+    shared_packs: [SharedPackLinkInputV1],
+    rpath_entries: [text],
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text,
+    output: text
+) -> LinkReceiptV1:
+    if not inputs_ordered or ordered_external_paths.len() == 0:
+        debug("link-engine-external", "transport link rejected: unordered or empty external inputs")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+    var objs: [text] = []
+    for o in ordered_external_paths:
+        if o == "":
+            debug("link-engine-external", "transport link rejected: empty external path")
+            return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+        objs.push(o)
+    val cfg_res = if shared_packs.len() > 0 or rpath_entries.len() > 0:
+        link_request_config_with_shared_packs_v1(req, config, shared_packs, rpath_entries)
+    else:
+        Ok(config)
+    if cfg_res.is_err():
+        debug("link-engine-external", "transport shared-pack plan rejected: {cfg_res.unwrap_err()}")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+    val eff_cfg = cfg_res.unwrap()
+    val pre_kind = link_request_classify_linker_kind_v1(requested_linker_override(), "")
+    val eff_graph_digest = if input_graph_digest != "":
+        input_graph_digest
+    else:
+        link_recipe_input_graph_digest_v1(objs, [], [])
+    val _preview_res = link_request_recipe_resolve_v1(
+        req, eff_cfg, pre_kind, "", "", gc_sections, archive_digests, eff_graph_digest,
+        _g_external_link_recipe_cache_v1)
+    link_request_to_native_with_config(req, policy, eff_cfg, objs, output)
+
+export LINK_ARCH_X86_64, LINK_ARCH_AARCH64
+export LINK_OS_LINUX, LINK_OS_MACOS, LINK_OS_FREEBSD, LINK_OS_WINDOWS
+export LINK_ABI_GNU, LINK_ABI_MSVC
+export LINK_OBJECT_FORMAT_ELF, LINK_OBJECT_FORMAT_MACHO, LINK_OBJECT_FORMAT_PE
+export LINK_ENDIAN_LITTLE
+export link_target_triple, native_host_link_target
+export link_request_to_native_config, link_request_to_native, link_request_to_native_with_config
+export link_request_target_error_v1
+export classify_link_error
+export link_request_classify_linker_kind_v1, link_request_recipe_key_input_v1
+export link_request_recipe_resolve_v1, link_request_recipe_record_v1, link_external_recipe_cache_v1
+export SharedPackLinkKindV1, SharedPackLinkInputV1, LinkTransportRecipePreviewV1
+export shared_pack_link_kind_for_triple_v1, shared_pack_validate_inputs_v1, shared_pack_link_args_v1
+export link_request_config_with_shared_packs_v1, link_request_to_native_with_shared_packs_v1
+export link_engine_plan_recipe_preview_v1, link_request_to_native_with_transport_v1

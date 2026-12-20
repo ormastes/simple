@@ -1,0 +1,315 @@
+# RF64 Extended WAV Audio Codec (EBU Tech 3306) — Pure Simple
+#
+# Supports >4 GiB 64-bit RIFF/WAVE streams via the mandatory `ds64` chunk:
+#   "RF64" <0xFFFFFFFF> "WAVE"
+#     "ds64" <size>=28+: riffSize (u64 LE), dataSize (u64 LE),
+#                        sampleCount (u64 LE), tableLength (u32 LE),
+#                        optional ChunkSize64 table entries (12 bytes each)
+#     "fmt " <16+>:      PCM format=1, channels, sampleRate, bitsPerSample (16 or 24)
+#     "data" <0xFFFFFFFF or u32>: interleaved little-endian signed PCM
+#
+# Performs safe chunk-walking across unknown chunks and enforces upfront
+# `max_samples` budget checks before allocating decoded sample storage.
+
+pub struct Rf64Audio:
+    samples: [i32]          # interleaved signed 16-bit or 24-bit integer PCM samples
+    sample_rate: i64
+    channels: i64
+    bits_per_sample: i64
+    riff_size: i64
+    data_size: i64
+    sample_count: i64
+
+# ============================================================================
+# Little-Endian Helpers
+# ============================================================================
+
+fn _push_u16_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out
+
+fn _push_u32_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+    out
+
+fn _push_u64_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    var shift: i64 = 0
+    while shift < 64:
+        out.push(((v >> shift) & 0xFF) as u8)
+        shift = shift + 8
+    out
+
+fn _read_u16_le(data: [u8], off: i64) -> i64:
+    (data[off] as i64) | ((data[off + 1] as i64) << 8)
+
+fn _read_u32_le(data: [u8], off: i64) -> i64:
+    (data[off] as i64) |
+        ((data[off + 1] as i64) << 8) |
+        ((data[off + 2] as i64) << 16) |
+        ((data[off + 3] as i64) << 24)
+
+fn _read_u64_le(data: [u8], off: i64) -> i64:
+    var out: i64 = 0
+    var i: i64 = 0
+    while i < 8:
+        out = out | ((data[off + i] as i64) << (i * 8))
+        i = i + 1
+    out
+
+fn _tag_eq(data: [u8], off: i64, a: u8, b: u8, c: u8, d: u8) -> bool:
+    data[off] == a and data[off + 1] == b and data[off + 2] == c and data[off + 3] == d
+
+# ============================================================================
+# Public API
+# ============================================================================
+
+pub fn rf64_signature_valid(bytes: [u8]) -> bool:
+    bytes.len() >= 12 and
+        _tag_eq(bytes, 0, 82u8, 70u8, 54u8, 52u8) and
+        _tag_eq(bytes, 8, 87u8, 65u8, 86u8, 69u8)
+
+pub fn encode_rf64_pcm(
+    samples: [i32],
+    sample_rate: i64,
+    channels: i64,
+    bits_per_sample: i64
+) -> Result<[u8], text>:
+    """Encode interleaved signed 16-bit or 24-bit PCM into an EBU Tech 3306 RF64 stream."""
+    if channels <= 0 or channels > 8:
+        return Err("rf64: invalid channels {channels}")
+    if sample_rate <= 0:
+        return Err("rf64: invalid sample_rate {sample_rate}")
+    if bits_per_sample != 16 and bits_per_sample != 24:
+        return Err("rf64: unsupported bits_per_sample {bits_per_sample} (supported: 16, 24)")
+    if samples.len() % channels != 0:
+        return Err("rf64: sample count {samples.len()} not multiple of channels {channels}")
+
+    val sample_count = samples.len() / channels
+    val bytes_per_sample = bits_per_sample / 8
+    val block_align = channels * bytes_per_sample
+    val byte_rate = sample_rate * block_align
+    val data_size = samples.len() * bytes_per_sample
+    val data_padded = data_size + (data_size % 2)
+    val riff_size = 4 + (8 + 28) + (8 + 16) + (8 + data_padded)
+
+    # Header: "RF64" + 0xFFFFFFFF + "WAVE"
+    var out: [u8] = [82u8, 70u8, 54u8, 52u8]
+    out = _push_u32_le(out, 0xFFFFFFFF)
+    out.push(87u8)  # 'W'
+    out.push(65u8)  # 'A'
+    out.push(86u8)  # 'V'
+    out.push(69u8)  # 'E'
+
+    # Mandatory "ds64" chunk (28 bytes, tableLength = 0)
+    out.push(100u8) # 'd'
+    out.push(115u8) # 's'
+    out.push(54u8)  # '6'
+    out.push(52u8)  # '4'
+    out = _push_u32_le(out, 28)
+    out = _push_u64_le(out, riff_size)
+    out = _push_u64_le(out, data_size)
+    out = _push_u64_le(out, sample_count)
+    out = _push_u32_le(out, 0)
+
+    # "fmt " chunk (16 bytes, PCM format = 1)
+    out.push(102u8) # 'f'
+    out.push(109u8) # 'm'
+    out.push(116u8) # 't'
+    out.push(32u8)  # ' '
+    out = _push_u32_le(out, 16)
+    out = _push_u16_le(out, 1)
+    out = _push_u16_le(out, channels)
+    out = _push_u32_le(out, sample_rate)
+    out = _push_u32_le(out, byte_rate)
+    out = _push_u16_le(out, block_align)
+    out = _push_u16_le(out, bits_per_sample)
+
+    # "data" chunk (32-bit size sentinel 0xFFFFFFFF -> 64-bit size in ds64)
+    out.push(100u8) # 'd'
+    out.push(97u8)  # 'a'
+    out.push(116u8) # 't'
+    out.push(97u8)  # 'a'
+    out = _push_u32_le(out, 0xFFFFFFFF)
+
+    var i: i64 = 0
+    if bits_per_sample == 16:
+        while i < samples.len():
+            var v = samples[i] as i64
+            if v < -32768: v = -32768
+            if v > 32767: v = 32767
+            out.push((v & 0xFF) as u8)
+            out.push(((v >> 8) & 0xFF) as u8)
+            i = i + 1
+    else:
+        while i < samples.len():
+            var v = samples[i] as i64
+            if v < -8388608: v = -8388608
+            if v > 8388607: v = 8388607
+            out.push((v & 0xFF) as u8)
+            out.push(((v >> 8) & 0xFF) as u8)
+            out.push(((v >> 16) & 0xFF) as u8)
+            i = i + 1
+
+    if data_size % 2 == 1:
+        out.push(0u8)
+
+    Ok(out)
+
+pub fn decode_rf64_pcm_bounded(bytes: [u8], max_samples: i64) -> Result<Rf64Audio, text>:
+    """Decode EBU Tech 3306 RF64 16-bit or 24-bit PCM within `max_samples` budget."""
+    if max_samples < 0:
+        return Err("rf64: negative max_samples budget {max_samples}")
+    if not rf64_signature_valid(bytes):
+        return Err("rf64: missing RF64/WAVE header")
+
+    var pos: i64 = 12
+    var ds64_seen = false
+    var ds64_riff_size: i64 = 0
+    var ds64_data_size: i64 = 0
+    var ds64_sample_count: i64 = 0
+    var tbl_id_codes: [i64] = []
+    var tbl_sizes: [i64] = []
+
+    var fmt_seen = false
+    var audio_format: i64 = -1
+    var channels: i64 = 0
+    var sample_rate: i64 = 0
+    var bits_per_sample: i64 = 0
+    var data_start: i64 = -1
+    var data_len: i64 = 0
+    var chunk_idx: i64 = 0
+
+    while pos + 8 <= bytes.len():
+        val id0 = bytes[pos]
+        val id1 = bytes[pos + 1]
+        val id2 = bytes[pos + 2]
+        val id3 = bytes[pos + 3]
+        val csize32 = _read_u32_le(bytes, pos + 4)
+        val body_start = pos + 8
+
+        val is_ds64 = id0 == 100u8 and id1 == 115u8 and id2 == 54u8 and id3 == 52u8
+        val is_fmt = id0 == 102u8 and id1 == 109u8 and id2 == 116u8 and id3 == 32u8
+        val is_data = id0 == 100u8 and id1 == 97u8 and id2 == 116u8 and id3 == 97u8
+
+        if chunk_idx == 0 and not is_ds64:
+            return Err("rf64: first chunk after WAVE must be ds64")
+
+        var csize = csize32
+        if csize32 == 0xFFFFFFFF:
+            if not ds64_seen:
+                return Err("rf64: 64-bit chunk size sentinel before ds64")
+            if is_data:
+                csize = ds64_data_size
+            else:
+                val tag_code = _read_u32_le(bytes, pos)
+                var found = false
+                var t: i64 = 0
+                while t < tbl_id_codes.len():
+                    if tbl_id_codes[t] == tag_code:
+                        csize = tbl_sizes[t]
+                        found = true
+                        break
+                    t = t + 1
+                if not found:
+                    return Err("rf64: unresolved 64-bit chunk size at offset {pos}")
+
+        if csize < 0 or body_start + csize > bytes.len():
+            return Err("rf64: chunk at offset {pos} overruns input (size={csize})")
+
+        if is_ds64:
+            if csize < 28:
+                return Err("rf64: ds64 chunk too small ({csize} bytes, need >=28)")
+            ds64_riff_size = _read_u64_le(bytes, body_start)
+            ds64_data_size = _read_u64_le(bytes, body_start + 8)
+            ds64_sample_count = _read_u64_le(bytes, body_start + 16)
+            val table_len = _read_u32_le(bytes, body_start + 24)
+            if table_len < 0 or 28 + table_len * 12 > csize:
+                return Err("rf64: invalid ds64 tableLength {table_len}")
+            var ti: i64 = 0
+            while ti < table_len:
+                val entry_off = body_start + 28 + ti * 12
+                tbl_id_codes.push(_read_u32_le(bytes, entry_off))
+                tbl_sizes.push(_read_u64_le(bytes, entry_off + 4))
+                ti = ti + 1
+            ds64_seen = true
+        elif is_fmt:
+            if csize < 16:
+                return Err("rf64: fmt chunk too small ({csize} bytes, need >=16)")
+            audio_format = _read_u16_le(bytes, body_start)
+            channels = _read_u16_le(bytes, body_start + 2)
+            sample_rate = _read_u32_le(bytes, body_start + 4)
+            bits_per_sample = _read_u16_le(bytes, body_start + 14)
+            fmt_seen = true
+        elif is_data:
+            data_start = body_start
+            data_len = csize
+
+        var advance = csize
+        if advance % 2 == 1:
+            advance = advance + 1
+        pos = body_start + advance
+        chunk_idx = chunk_idx + 1
+
+    if not ds64_seen:
+        return Err("rf64: missing ds64 chunk")
+    if not fmt_seen:
+        return Err("rf64: missing fmt chunk")
+    if data_start < 0:
+        return Err("rf64: missing data chunk")
+    if audio_format != 1:
+        return Err("rf64: unsupported audio_format {audio_format} (only PCM=1 supported)")
+    if channels <= 0 or channels > 8:
+        return Err("rf64: invalid channel count {channels}")
+    if sample_rate <= 0:
+        return Err("rf64: invalid sample_rate {sample_rate}")
+    if bits_per_sample != 16 and bits_per_sample != 24:
+        return Err("rf64: unsupported bits_per_sample {bits_per_sample} (supported: 16, 24)")
+
+    val bytes_per_sample = bits_per_sample / 8
+    if data_len % bytes_per_sample != 0:
+        return Err("rf64: data byte length {data_len} not aligned to sample size {bytes_per_sample}")
+
+    # Upfront budget enforcement before decoding samples
+    val total_samples = data_len / bytes_per_sample
+    if ds64_sample_count > 0 and ds64_sample_count * channels > max_samples:
+        return Err("rf64: ds64 sampleCount exceeds max_samples budget {max_samples}")
+    if total_samples > max_samples:
+        return Err("rf64: decoded sample count {total_samples} exceeds max_samples budget {max_samples}")
+
+    var samples: [i32] = []
+    val end = data_start + data_len
+    if bits_per_sample == 16:
+        var i = data_start
+        while i + 2 <= end:
+            var v = _read_u16_le(bytes, i)
+            if v >= 32768:
+                v = v - 65536
+            samples.push(v as i32)
+            i = i + 2
+    else:
+        var i = data_start
+        while i + 3 <= end:
+            var v = (bytes[i] as i64) |
+                ((bytes[i + 1] as i64) << 8) |
+                ((bytes[i + 2] as i64) << 16)
+            if v >= 8388608:
+                v = v - 16777216
+            samples.push(v as i32)
+            i = i + 3
+
+    Ok(Rf64Audio(
+        samples: samples,
+        sample_rate: sample_rate,
+        channels: channels,
+        bits_per_sample: bits_per_sample,
+        riff_size: ds64_riff_size,
+        data_size: ds64_data_size,
+        sample_count: ds64_sample_count
+    ))

@@ -1,0 +1,108 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl 5%
+# @tag: system, engine2d, vulkan, gpu_offload, present
+"""A layer rendered by one Vulkan surface reaches a swapchain without a readback.
+
+Replan item 5, the on-screen half
+(`doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`). The
+handover half is `test/05_perf/gui/gpu_offload_ondevice_present_spec.spl`.
+
+A swapchain-owning `VulkanBackend` (the compositor's role) and a
+shared-session `VulkanBackend` (a content window's role) are created in one
+process. The spec asserts
+
+- both report the same device identity, so the layer's framebuffer handle is
+  valid on the presenter;
+- `draw_image_layer_device` + `present_headless_device` complete with a
+  receipt that says `headless-swapchain`, `device_present`, `no_readback`,
+  zero readback bytes and a real swapchain;
+- quality is not lowered: `read_pixels_with_source()` afterwards, on demand,
+  is `device_readback` and 0 px against the software round trip (readback of
+  the layer, `draw_image_blend` onto the same background).
+
+The swapchain must be created before any other Vulkan resource in the
+process, which is why this is its own file. It needs an ICD that exposes
+`VK_EXT_headless_surface`: Mesa lavapipe does
+(`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`), the NVIDIA ICD
+does not. Without it the spec prints `not exercised` with the runtime's
+reason and asserts only that no swapchain or present was invented.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+
+val W: i32 = 256
+val H: i32 = 256
+val BACKGROUND: u32 = 0xFF204060u32
+val LAYER_CLEAR: u32 = 0x80FF0000u32
+val LAYER_RECT: u32 = 0xC000FF00u32
+
+fn software_round_trip() -> [u32]:
+    var layer = Engine2D.create_with_backend(W, H, "software")
+    layer.clear(LAYER_CLEAR)
+    layer.draw_rect_filled(10, 10, 100, 100, LAYER_RECT)
+    val layer_pixels = layer.read_pixels()
+    layer.shutdown()
+    var target = Engine2D.create_with_backend(W, H, "software")
+    target.clear(BACKGROUND)
+    target.draw_image_blend(0, 0, W, H, layer_pixels)
+    val out = target.read_pixels()
+    target.shutdown()
+    out
+
+fn count_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return if a.len() > b.len(): a.len() else: b.len()
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            diff = diff + 1
+        i = i + 1
+    diff
+
+describe "Vulkan headless swapchain present of a device-resident layer":
+    it "presents another surface's layer on the device and proves it on demand":
+        # @req REQ-2D-OFFLOAD-002
+        step("Create the swapchain owner before any other Vulkan resource")
+        var presenter = VulkanBackend.create()
+        if not presenter.init_headless_present(W, H, false):
+            print "[present] headless swapchain: not exercised ({presenter.last_error})"
+            expect(presenter.presentation_swapchain).to_equal(0)
+            expect(presenter.presentation_mode).to_equal("none")
+            expect(presenter.present_headless_device()).to_equal(false)
+        else:
+            step("Render a translucent layer on a shared-session surface")
+            var layer = VulkanBackend.create()
+            expect(layer.init_shared(W, H)).to_equal(true)
+            expect(layer.session.device > 0).to_equal(true)
+            expect(layer.session.device).to_equal(presenter.session.device)
+            layer.clear(LAYER_CLEAR)
+            layer.draw_rect_filled(10, 10, 100, 100, LAYER_RECT)
+            expect(layer.finalize_compute_frame_no_readback()).to_equal(true)
+            step("Composite it on the device and present to the swapchain")
+            presenter.clear(BACKGROUND)
+            expect(presenter.draw_image_layer_device(
+                layer.d_framebuffer, 0, 0, W, H, 1000)).to_equal(true)
+            expect(presenter.present_headless_device()).to_equal(true)
+            val receipt = presenter.latest_frame_receipt()
+            expect(receipt.present_mode).to_equal("headless-swapchain")
+            expect(receipt.present_completed).to_equal(true)
+            expect(receipt.device_present).to_equal(true)
+            expect(receipt.no_readback).to_equal(true)
+            expect(receipt.readback_bytes).to_equal(0)
+            expect(receipt.completion_known).to_equal(true)
+            expect(receipt.cpu_fallback_used).to_equal(false)
+            expect(receipt.swapchain_identity > 0).to_equal(true)
+            expect(receipt.device_identity).to_equal(layer.session.device)
+            expect(receipt.device_to_present_bytes).to_equal(W.to_i64() * H.to_i64() * 4)
+            step("Readback on demand: 0 px against the software round trip")
+            val proof = presenter.read_pixels_with_source()
+            expect(proof.source).to_equal("device_readback")
+            val mismatches = count_mismatches(proof.pixels, software_round_trip())
+            print "[present] headless swapchain: exercised device={receipt.device_identity} swapchain={receipt.swapchain_identity} device_to_present_bytes={receipt.device_to_present_bytes} readback_bytes=0 mismatches={mismatches}"
+            expect(mismatches).to_equal(0)
+            layer.shutdown()
+            presenter.shutdown()

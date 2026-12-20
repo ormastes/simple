@@ -1,0 +1,29 @@
+# @req REQ-SSPEC-SYSTEM
+# @tag:linux,compiler,slow
+use std.spec.{describe, it, expect, step, fail}
+use std.io.{env_get, process_run}
+
+describe "hosted native extern guard budget":
+    it "runs the control and both refusal builds within one worker budget":
+        step("Measure the guard under inherited parallel build settings")
+        val configured = env_get("SIMPLE_BINARY")
+        val compiler = if configured == "": "bin/simple" else: configured
+        val (out, err, code) = process_run("env", [
+            "-u", "WORK_DIR", "SIMPLE_BINARY={compiler}",
+            "SIMPLE_HIR_SHARDING=1", "SIMPLE_MIR_SHARDING=1", "SIMPLE_PARSE_SHARDING=1",
+            "/usr/bin/time", "-f", "guard_peak_kib=%M", "timeout", "240",
+            "sh", "scripts/check/check-native-extern-fabrication.shs"
+        ])
+        if code != 0:
+            fail("{code} {out} {err}")
+        step("Require a working native control and exact missing symbol diagnostics")
+        expect(out).to_contain("PASS — native control ran and both builds rejected the absent external")
+        expect(out).to_contain("[default] unresolved external diagnosed: lane_definitely_absent_probe")
+        expect(out).to_contain("[strict] unresolved external diagnosed: lane_definitely_absent_probe")
+        step("Require a measured peak below four GiB")
+        val fields = err.trim().split("guard_peak_kib=")
+        expect(fields.len()).to_equal(2)
+        val peak = fields[1].trim().to_int() ?? 0
+        print "guard_peak_kib={peak}"
+        expect(peak).to_be_greater_than(0)
+        expect(peak).to_be_less_than(4194304)

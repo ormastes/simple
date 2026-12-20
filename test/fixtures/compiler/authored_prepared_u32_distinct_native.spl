@@ -1,0 +1,85 @@
+"""Authored stable optional-U32 selection through a prepared ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_selection.{
+    ProcessingU32RecordSelection, processing_submit_u32_distinct_query_ready as distinct_records,
+    processing_submit_u32_distinct_projection_ready
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+struct Reading:
+    key: u32?
+    label: text
+
+var order: i64 = 0
+
+fn scope_operand(ops: ProcessingReadyOperationsV1) -> ProcessingReadyOperationsV1:
+    order = order * 10 + 1
+    ops
+
+fn source_operand() -> [Reading]:
+    order = order * 10 + 2
+    [Reading(key: None, label: "first missing"),
+        Reading(key: Some(0u32), label: "first zero"),
+        Reading(key: Some(0xffffffffu32), label: "first maximum"),
+        Reading(key: None, label: "second missing"),
+        Reading(key: Some(0u32), label: "second zero"),
+        Reading(key: Some(0xffffffffu32), label: "second maximum")]
+
+fn missing_operand(include_missing: bool) -> bool:
+    order = order * 10 + 3
+    include_missing
+
+fn limit_operand(max_rows: i64) -> i64:
+    order = order * 10 + 4
+    max_rows
+
+fn project_distinct_keys(rows: [Reading]) -> [u32?]:
+    rows[.key]
+
+fn submit(ops: ProcessingReadyOperationsV1, include_missing: bool, max_rows: i64) -> Result<ProcessingU32RecordSelection<Reading>, text>:
+    distinct_records(scope_operand(ops), source_operand(), project_distinct_keys,
+        missing_operand(include_missing), limit_operand(max_rows))
+
+fn main() -> i64:
+    val owner = ConfiguredSosixProcessingExecutor.open(SosixCapabilityRef(slot: 57u32, generation: 1u32),
+        ProcessingBackendProfile.CpuReference, 5u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val empty_keys: [u32?] = []
+    val one = [Reading(key: Some(0u32), label: "one")]
+    assert(processing_submit_u32_distinct_projection_ready(ready, one, empty_keys, true, 1).unwrap_err() ==
+        "processing-selection-record-column-length-mismatch")
+
+    # An invalid limit is rejected before issuing a ticket.
+    assert(submit(ready, true, -1).unwrap_err() == "db-distinct-invalid-output-limit")
+    assert(order == 1234)
+    order = 0
+    var included = submit(ready, true, 3).unwrap()
+    assert(order == 1234 and included.ticket().operation.generation == 1u32)
+    val included_result = included.take_records().unwrap()
+    assert(included_result.origin == ProcessingBackendOrigin.Host and included_result.device_readback_bytes.unwrap() == 0u64)
+    assert(included_result.completion.completion.transferred == 24u64)
+    match included_result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: assert(false)
+    val first = included_result.rows
+    assert(first.len() == 3)
+    assert(first[0].label == "first missing" and first[0].key.is_none())
+    assert(first[1].label == "first zero" and first[1].key.unwrap() == 0u32)
+    assert(first[2].label == "first maximum" and first[2].key.unwrap() == 0xffffffffu32)
+    assert(included.take_records().is_err())
+
+    order = 0
+    var excluded = submit(ready, false, 2).unwrap()
+    assert(order == 1234 and excluded.ticket().operation.generation == 2u32)
+    val excluded_result = excluded.take_records().unwrap()
+    assert(excluded_result.completion.completion.transferred == 16u64 and excluded_result.rows.len() == 2)
+    assert(excluded_result.rows[0].label == "first zero" and excluded_result.rows[1].label == "first maximum")
+    assert(control.revoke() and owner.shutdown())
+    print("PASS authored optional-U32 distinct, stable records, missing policy and operand order")
+    0

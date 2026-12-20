@@ -1,0 +1,402 @@
+"""
+# `simple check` diagnostic contract
+
+Exercises the real CLI path for diagnostics so stable error and warning codes,
+help text, and summary status cannot be dropped between compiler diagnostics and
+user-facing output.
+"""
+
+use std.spec
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_exists, secure_temp_dir}
+use std.io_runtime.{dir_remove, env_get}
+use std.common.json.parser.{json_parse}
+use std.common.json.object_ops.{json_object_get}
+use std.common.json.types.{json_to_string, json_to_number}
+use std.common.json.array_ops.{json_array_get}
+
+var TEMP_ROOT: text = ""
+
+fn get_temp_path(name: text) -> text:
+    if TEMP_ROOT == "":
+        val temp_dir = get_temp_dir()
+        val result = secure_temp_dir(temp_dir, "simple-check-diagnostics-").unwrap()
+        TEMP_ROOT = result
+    TEMP_ROOT + "/" + name
+
+fn _simple_binary() -> text:
+    val from_env = env_get("SIMPLE_BINARY")
+    if from_env != "": return from_env
+    if is_windows(): "./bin/simple.exe" else: "./bin/simple"
+
+# Runs the repo's check entry point using the simple binary
+fn run_check(args: [text]) -> (text, text, i64):
+    var full_args: [text] = []
+    full_args.push("run")
+    full_args.push("./src/app/check/main.spl")
+    for a in args:
+        full_args.push(a)
+
+    # Windows checkouts ship bin/simple.exe; POSIX ships bin/simple.
+    process_run(_simple_binary(), full_args)
+
+fn run_public_check(args: [text]) -> (text, text, i64):
+    var full_args: [text] = ["check"]
+    for arg in args:
+        full_args.push(arg)
+    process_run(_simple_binary(), full_args)
+
+fn seed_invalid_source():
+    val source = "fn main():\n    val x =\n"
+    val path = get_temp_path("parse.spl")
+    expect(file_write(path, source)).to_equal(true)
+
+fn seed_unresolved_import_source():
+    val source = "# Example delimiter: \"\"\"\nuse definitely.missing.module # trailing note\nfn main():\n    val x = 1\n"
+    val path = get_temp_path("warning.spl")
+    expect(file_write(path, source)).to_equal(true)
+
+fn seed_type_mismatch_source():
+    val source = "fn main():\n    val x: i64 = \"text\"\n"
+    val path = get_temp_path("type.spl")
+    expect(file_write(path, source)).to_equal(true)
+
+fn seed_return_mismatch_source():
+    val source = "fn value() -> bool:\n    return 1\n"
+    val path = get_temp_path("return.spl")
+    expect(file_write(path, source)).to_equal(true)
+
+fn cleanup_temps():
+    if TEMP_ROOT != "":
+        if dir_remove(TEMP_ROOT, true):
+            TEMP_ROOT = ""
+
+describe "`simple check` diagnostics":
+    it "prints stable parse code and help in text output":
+        seed_invalid_source()
+
+        val path = get_temp_path("parse.spl")
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined.contains("[parser_error]")).to_equal(false)
+        expect(combined.contains("[parser_error_ctx]")).to_equal(false)
+        expect(combined).to_contain("error[E0002]")
+        expect(combined).to_contain("unexpected token")
+        expect(combined).to_contain("expected: expression")
+        expect(combined).to_contain("found:    Dedent")
+        expect(combined).to_contain("= help: try adding `expression` before this token")
+
+    it "serializes stable parse code and help in JSON output":
+        seed_invalid_source()
+
+        val path = get_temp_path("parse.spl")
+        val (stdout, stderr, code) = run_check(["--json", path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined.contains("[parser_error]")).to_equal(false)
+        expect(combined.contains("[parser_error_ctx]")).to_equal(false)
+        expect(combined).to_contain("\"status\":\"error\"")
+        expect(combined).to_contain("\"code\": \"E0002\"")
+        expect(combined).to_contain("\"message\": \"unexpected token\"")
+        expect(combined).to_contain("\"expected\": \"expression\"")
+        expect(combined).to_contain("\"found\": \"Dedent\"")
+        expect(combined).to_contain("\"try adding `expression` before this token\"")
+
+    it "prints stable type mismatch code and help in text output":
+        seed_type_mismatch_source()
+
+        val path = get_temp_path("type.spl")
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("error[E1003]")
+        expect(combined).to_contain("type mismatch: expected i64, found text")
+        expect(combined).to_contain("expected: i64")
+        expect(combined).to_contain("found:    text")
+        expect(combined).to_contain("= help: change the annotation or use a value with the declared type")
+
+    it "serializes stable type mismatch code and help in JSON output":
+        seed_type_mismatch_source()
+
+        val path = get_temp_path("type.spl")
+        val (stdout, stderr, code) = run_check(["--json", path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("\"status\":\"error\"")
+        expect(combined).to_contain("\"severity\": \"error\"")
+        expect(combined).to_contain("\"code\": \"E1003\"")
+        expect(combined).to_contain("\"message\": \"type mismatch: expected i64, found text\"")
+        expect(combined).to_contain("\"expected\": \"i64\"")
+        expect(combined).to_contain("\"found\": \"text\"")
+        expect(combined).to_contain("\"change the annotation or use a value with the declared type\"")
+
+    it "prints stable return type mismatch code and help in text output":
+        seed_return_mismatch_source()
+
+        val path = get_temp_path("return.spl")
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("error[E1003]")
+        expect(combined).to_contain("type mismatch: expected bool, found i64")
+        expect(combined).to_contain("expected: bool")
+        expect(combined).to_contain("found:    i64")
+        expect(combined).to_contain("= help: change the annotation or use a value with the declared type")
+
+    it "serializes stable return type mismatch code and help in JSON output":
+        seed_return_mismatch_source()
+
+        val path = get_temp_path("return.spl")
+        val (stdout, stderr, code) = run_check(["--json", path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("\"status\":\"error\"")
+        expect(combined).to_contain("\"severity\": \"error\"")
+        expect(combined).to_contain("\"code\": \"E1003\"")
+        expect(combined).to_contain("\"message\": \"type mismatch: expected bool, found i64\"")
+        expect(combined).to_contain("\"expected\": \"bool\"")
+        expect(combined).to_contain("\"found\": \"i64\"")
+        expect(combined).to_contain("\"change the annotation or use a value with the declared type\"")
+
+    it "prints stable warning code and help in text output":
+        seed_unresolved_import_source()
+
+        val path = get_temp_path("warning.spl")
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(0)
+        expect(combined).to_contain("warning[W0410]")
+        expect(combined).to_contain("warning.spl:2:1: warning[W0410]")
+        expect(combined).to_contain("unresolved import 'definitely.missing.module'")
+        expect(combined).to_contain("= help: check the module path or add the source root with --source-root")
+        expect(combined).to_contain("1 warning(s) found in 1 file(s)")
+        expect(combined.contains("All checks passed")).to_equal(false)
+
+    it "serializes warning status and help in JSON output":
+        seed_unresolved_import_source()
+
+        val path = get_temp_path("warning.spl")
+        val (stdout, stderr, code) = run_check(["--json", path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(0)
+        expect(combined).to_contain("\"status\":\"warning\"")
+        expect(combined).to_contain("\"severity\": \"warning\"")
+        expect(combined).to_contain("\"code\": \"W0410\"")
+        expect(combined).to_contain("\"line\": 2")
+        expect(combined).to_contain("\"unresolved import 'definitely.missing.module'")
+        expect(combined).to_contain("\"check the module path or add the source root with --source-root\"")
+
+    it "prints stable file read code and help in text output":
+        val missing_path = get_temp_path("missing.spl")
+        val (stdout, stderr, code) = run_check([missing_path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("error[E0001]")
+        expect(combined).to_contain("cannot read file")
+        expect(combined).to_contain("= help: check that the path exists and is readable")
+
+    it "serializes stable file read code and help in JSON output":
+        val missing_path = get_temp_path("missing-json.spl")
+        val (stdout, stderr, code) = run_check(["--json", missing_path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("\"status\":\"error\"")
+        expect(combined).to_contain("\"severity\": \"error\"")
+        expect(combined).to_contain("\"code\": \"E0001\"")
+        expect(combined).to_contain("\"cannot read file")
+        expect(combined).to_contain("\"check that the path exists and is readable\"")
+
+    it "renders parser help on the public syntax-only path":
+        seed_invalid_source()
+        val path = get_temp_path("parse.spl")
+        val (stdout, stderr, code) = run_public_check(["--syntax-only", path])
+        val output = stdout + stderr
+        expect(code).to_equal(1)
+        expect(output.contains("[parser_error]")).to_equal(false)
+        expect(output.contains("[parser_error_ctx]")).to_equal(false)
+        expect(output).to_contain("error[E0002]: unexpected token")
+        expect(output).to_contain(path)
+        expect(output).to_contain("= help: try adding `expression` before this token")
+
+    it "retains both missing and malformed inputs in the public JSON summary":
+        seed_invalid_source()
+        val path = get_temp_path("parse.spl")
+        val missing = get_temp_path("absent.spl")
+        val (stdout, _, code) = run_public_check(["--json", "--syntax-only", missing, path])
+        expect(code).to_equal(1)
+        expect(stdout.contains("[parser_error]")).to_equal(false)
+        expect(stdout.contains("[parser_error_ctx]")).to_equal(false)
+        val summary = json_parse(stdout.trim())
+        expect(json_to_string(json_object_get(summary, "status")) ?? "").to_equal("error")
+        expect(json_to_number(json_object_get(summary, "files_with_errors")) ?? 0).to_equal(2)
+        val diagnostics = json_object_get(summary, "diagnostics")
+        val input = json_array_get(diagnostics, 0)
+        val parse_error = json_array_get(diagnostics, 1)
+        expect(json_to_string(json_object_get(input, "code")) ?? "").to_equal("E0001")
+        expect(json_to_string(json_object_get(input, "file")) ?? "").to_equal(missing)
+        expect(json_to_string(json_object_get(parse_error, "code")) ?? "").to_equal("E0002")
+        expect(json_to_string(json_object_get(parse_error, "file")) ?? "").to_equal(path)
+        expect(json_to_string(json_object_get(parse_error, "help")) ?? "").to_equal("try adding `expression` before this token")
+
+    it "reports missing input from the public check command":
+        val missing_path = get_temp_path("public missing.spl")
+        val (stdout, stderr, code) = run_public_check([missing_path])
+        val output = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(output).to_contain("error[E0001]: cannot read file:")
+        expect(output).to_contain(missing_path)
+        expect(output).to_contain("= help: check that the path exists and is readable")
+        expect(output.contains("panic:")).to_equal(false)
+
+    it "keeps the public check JSON summary and adds the missing input diagnostic":
+        val missing_path = get_temp_path("public missing json.spl")
+        val (stdout, _, code) = run_public_check(["--json", missing_path])
+
+        expect(code).to_equal(1)
+        var summary_line = ""
+        for raw_line in stdout.split("\n"):
+            val trimmed = raw_line.trim()
+            if trimmed.starts_with(r"{") and trimmed.contains("\"command\":\"check\""):
+                summary_line = trimmed
+        expect(summary_line == "").to_equal(false)
+        val summary = json_parse(summary_line)
+        expect(json_to_string(json_object_get(summary, "status")) ?? "").to_equal("error")
+        expect(json_to_number(json_object_get(summary, "files")) ?? 0).to_equal(1)
+        expect(json_to_number(json_object_get(summary, "errors")) ?? 0).to_be_greater_than(0)
+        val diagnostic = json_array_get(json_object_get(summary, "diagnostics"), 0)
+        expect(json_to_string(json_object_get(diagnostic, "code")) ?? "").to_equal("E0001")
+        expect(json_to_string(json_object_get(diagnostic, "file")) ?? "").to_equal(missing_path)
+        val help = json_array_get(json_object_get(diagnostic, "help"), 0)
+        expect(json_to_string(help) ?? "").to_equal("check that the path exists and is readable")
+
+    it "emits valid parseable JSON lines for paths with spaces and backslashes":
+        val path = get_temp_path("escaped path.spl")
+        expect(file_write(path, "fn main():\n    val x: i64 = \"quoted\\\"value\"\n")).to_equal(true)
+
+        val (stdout, stderr, code) = run_check(["--json", path])
+        expect(code).to_equal(1)
+
+        var diag_line = ""
+        var summary_line = ""
+        for raw_line in (stdout + "\n" + stderr).split("\n"):
+            val trimmed = raw_line.trim()
+            if trimmed.starts_with(r"{") and trimmed.contains("\"type\": \"check-diagnostic\""):
+                diag_line = trimmed
+            elif trimmed.starts_with(r"{") and trimmed.contains("\"command\":\"check\""):
+                summary_line = trimmed
+
+        expect(diag_line == "").to_equal(false)
+        expect(summary_line == "").to_equal(false)
+
+        val diag_obj = json_parse(diag_line)
+        expect(json_to_string(json_object_get(diag_obj, "type")) ?? "").to_equal("check-diagnostic")
+        expect(json_to_string(json_object_get(diag_obj, "code")) ?? "").to_equal("E1003")
+        expect(json_to_string(json_object_get(diag_obj, "file")) ?? "").to_equal(path)
+
+        val summary_obj = json_parse(summary_line)
+        expect(json_to_string(json_object_get(summary_obj, "command")) ?? "").to_equal("check")
+        expect(json_to_string(json_object_get(summary_obj, "status")) ?? "").to_equal("error")
+
+    it "prints the registered undefined-variable code and help for an unresolved name":
+        val path = get_temp_path("unresolved_name.spl")
+        expect(file_write(path, "fn main():\n    val x = undefined_name_zz\n    print(x)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:2:13: error[E1001]: unresolved name: undefined_name_zz")
+        expect(combined).to_contain("= help: check the spelling or declare the variable before use")
+        expect(combined.contains("error[semantic]")).to_equal(false)
+
+    it "serializes the undefined-variable code and help in JSON output":
+        val path = get_temp_path("unresolved_name_json.spl")
+        expect(file_write(path, "fn main():\n    val x = undefined_name_zz\n    print(x)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check(["--json", path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("\"code\": \"E1001\"")
+        expect(combined).to_contain("\"line\": 2, \"column\": 13")
+        expect(combined).to_contain("\"help\": \"check the spelling or declare the variable before use\"")
+
+    it "prints the registered undefined-function code and help for an unresolved callee":
+        val path = get_temp_path("unresolved_fn.spl")
+        expect(file_write(path, "fn main():\n    val r = zz_fn(1)\n    print(r)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:2:13: error[E1002]: unresolved name: zz_fn")
+        expect(combined).to_contain("= help: check if the function is defined and imported correctly")
+
+    it "prints the registered module-not-found code and help for a missing module":
+        val path = get_temp_path("missing_module.spl")
+        expect(file_write(path, "use zzmod.sub.\{thing}\nfn main():\n    print(thing)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:1:1: error[E1010]: missing module surface for zzmod.sub")
+        expect(combined).to_contain("= help: check the module path and ensure the file exists")
+
+    it "prints the registered undefined-type code and help for an unresolved type":
+        val path = get_temp_path("unresolved_type.spl")
+        expect(file_write(path, "fn main():\n    val y: Nope = 3\n    print(y)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:2:12: error[E1011]: unresolved type: Nope")
+        expect(combined).to_contain("= help: check that the type is defined or imported in this scope")
+        expect(combined.contains("error[semantic]")).to_equal(false)
+
+    it "serializes the undefined-type code and help in JSON output":
+        val path = get_temp_path("unresolved_type_json.spl")
+        expect(file_write(path, "fn main():\n    val y: Nope = 3\n    print(y)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check(["--json", path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("\"code\": \"E1011\"")
+        expect(combined).to_contain("\"line\": 2, \"column\": 12")
+        expect(combined).to_contain("\"help\": \"check that the type is defined or imported in this scope\"")
+
+    it "prints one aggregate text summary for a multi-file public check":
+        val first = get_temp_path("multi_a.spl")
+        val second = get_temp_path("multi_b.spl")
+        expect(file_write(first, "fn main():\n    val x: i64 = \"a\"\n")).to_equal(true)
+        expect(file_write(second, "fn main():\n    val y: i64 = \"b\"\n")).to_equal(true)
+        val (stdout, stderr, code) = run_public_check([first, second])
+
+        expect(code).to_equal(1)
+        expect(stdout).to_contain("2 error(s) found in 2 of 2 file(s)")
+        expect(stdout.split("error(s) found in").len()).to_equal(2)
+        expect(stdout.contains("1 of 1 file(s)")).to_equal(false)
+
+    it "prints no per-file pass line inside a failing multi-file public summary":
+        val good = get_temp_path("multi_good.spl")
+        val bad = get_temp_path("multi_bad.spl")
+        expect(file_write(good, "fn main():\n    val x: i64 = 1\n    print(x)\n")).to_equal(true)
+        expect(file_write(bad, "fn main():\n    val y: i64 = \"b\"\n")).to_equal(true)
+        val (stdout, stderr, code) = run_public_check([good, bad])
+
+        expect(code).to_equal(1)
+        expect(stdout).to_contain("1 error(s) found in 1 of 2 file(s)")
+        expect(stdout.contains("Semantic check passed")).to_equal(false)
+        expect(stdout.split("error(s) found in").len()).to_equal(2)
+
+    after_each():
+        cleanup_temps()

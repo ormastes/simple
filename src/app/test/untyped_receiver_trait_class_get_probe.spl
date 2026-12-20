@@ -1,0 +1,59 @@
+"""A trait `get` and a class's own `get` in one unit, untyped receiver.
+
+Regression guard for
+`doc/08_tracking/bug/erased_receiver_trait_and_class_method_vtable_crash_2026-12-09.md`:
+the call on an untyped receiver was lowered as the trait's vtable call, so a
+`ProbeBag` object (no trait, no vtable word) SIGSEGVed natively and stopped
+the JIT with a missing-vtable error. The trait implementer must keep its
+vtable call.
+
+Each shape prints one line, then the verdict. Run it under a NAMED engine
+and score the VERDICT LINE, never the exit code:
+
+    SIMPLE_EXECUTION_MODE=interpret bin/simple run src/app/test/untyped_receiver_trait_class_get_probe.spl
+    SIMPLE_EXECUTION_MODE=jit       bin/simple run src/app/test/untyped_receiver_trait_class_get_probe.spl
+"""
+
+trait ProbeGetter:
+    fn get(i: i64) -> i64
+
+struct ProbeTraitGet:
+    base: i64
+
+impl ProbeGetter for ProbeTraitGet:
+    fn get(i: i64) -> i64:
+        self.base + i * 2
+
+class ProbeBag:
+    base: i64
+    fn get(i: i64) -> i64:
+        self.base + i
+
+fn erased_get(b, i: i64) -> i64:
+    b.get(i)
+
+fn erased_get_u(b, i) -> i64:
+    b.get(i)
+
+fn trait_param(x: ProbeGetter) -> i64:
+    x.get(3)
+
+fn check(failures: [text], name: text, got: text, want: text) -> [text]:
+    print("{name}={got}")
+    if got == want:
+        return failures
+    failures + [name]
+
+fn main():
+    val bag = ProbeBag(base: 100)
+    val tg = ProbeTraitGet(base: 300)
+    var f: [text] = []
+    f = check(f, "typed_get", "{bag.get(3)} {tg.get(3)}", "103 306")
+    f = check(f, "trait_param", "{trait_param(tg)}", "306")
+    f = check(f, "erased_trait_get", "{erased_get(tg, 3)}", "306")
+    f = check(f, "erased_class_get", "{erased_get(bag, 3)}", "103")
+    f = check(f, "erased_class_get_u", "{erased_get_u(bag, 3)}", "103")
+    if f.len() == 0:
+        print("PROBE VERDICT: PASS erased receiver picks the class method or the trait vtable")
+    else:
+        print("PROBE VERDICT: FAIL " + f.join(","))

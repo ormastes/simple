@@ -1,0 +1,201 @@
+# @tag:in-development
+# Reason: Imports std.common.verification.{cache_equivalence, verify_dsl_parser, runtime_invariants} which are excluded from compilation on release/1.0.0.
+# Purpose and audience: end-to-end SPipe system specification for Simple Deterministic Architecture for AI Development.
+# @req REQ-DET-ARCH-SYSTEM-001
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+# research: doc/01_research/local/deterministic_architecture_bug_db_prevention.md
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use compiler.blocks.registry.{block_registry_to_session_catalog}
+use compiler.blocks.default_composition.{default_block_registry}
+use compiler.blocks.session_catalog.{SessionCatalogBuilder, DomainRegionSpec}
+use compiler.mdsoc.types.layer_def.{LayerDef}
+use compiler.mdsoc.types.layer_direction.{LayerDirection}
+use compiler.mdsoc.layer_checker.{LayerChecker}
+use compiler.mdsoc.strict_coverage.{
+    StrictDependencyEdge, EdgeOrigin, StrictManagedScopePolicy, BaselineRatchetRequest,
+    check_strict_managed_scope, check_baseline_ratchet
+}
+use compiler.common.assurance.formal_status.{FormalStatus}
+use compiler.common.assurance.scoped_verification.{TrustedAdmissionPolicyV1, qualify_scoped_receipt}
+use compiler.common.extension_sdk.provider_manifest.{
+    PackageIdentityV1, LoweringRegistrationEntry, GeneratedLoweringTable, ProviderManifestV1
+}
+use compiler.common.extension_sdk.target_preflight.{
+    RequirementSeverity, DomainOperationUse, PreclosedInventoryRequest, CapacityProbeRequest,
+    preflight_v2_target_requirements, preflight_preclosed_source_inventory, preflight_capacity_probe_fail_closed
+}
+use compiler.common.verification_cost.{
+    AnalysisProfile, WorkerCalibrationInput,
+    select_cost_classes_for_profile, calibrate_worker_memory_budget
+}
+use compiler.semantics.lint.deterministic_ai_rules.{DetBatchRequest, run_deterministic_ai_rules_batch}
+use compiler.tools.lint.main.{Linter, lint_cli_source}
+use compiler.tools.lint._LintMain.rule_cost_tier.{
+    lint_apply_fast_profile, lint_reset_invocation_counts_v1, lint_rule_invocation_count_v1
+}
+use std.common.verification.cache_equivalence.{
+    PathCanonicalRequest, CacheEquivalenceInput, CacheEvictionCheck,
+    canonicalize_cache_path_key, check_frontend_cache_equivalence, evaluate_cache_eviction_guard
+}
+use std.common.verification.verify_dsl_parser.{parse_verify_region}
+use std.common.verification.runtime_invariants.{
+    InvariantRuntimeProfile, MonitorBaselineReceiptV1, MutationKind, MutationEventV1,
+    restore_monitor_with_baseline, apply_tracked_mutation_delta
+}
+use std.common.tile.stile_domain.{parse_stile_kernel, validate_stile_for_provider}
+use plugins.backend_tla.manifest.{TlaJobRequest, tla_manifest_v174_pinned}
+use plugins.backend_tla.exporter.{export_transition_model_to_tla}
+use plugins.backend_tla.tlc_adapter.{classify_tlc_run}
+use plugins.backend_lean.verify_dsl_bridge.{LeanProofAuditInput, lower_theorem_to_lean_obligation, qualify_lean_proof_audit}
+use app.verify.options.{verify_option_error}
+
+describe "Deterministic Architecture for AI Development — End-to-End System Spec":
+    it "verifies domain-free fast compilation, slim seam, and V2 preflight (FE-01..05, BE-01..03, PROF-01..02)":
+        step("domain-free session catalog activates zero domain providers and fast profile skips C2-C4")
+        val cat = block_registry_to_session_catalog(default_block_registry(), 1)
+        expect(cat.has_active_domains()).to_equal(false)
+        val fast = select_cost_classes_for_profile(AnalysisProfile.Fast)
+        expect(fast.run_c2_affected).to_equal(false)
+        expect(fast.run_c3_budgeted).to_equal(false)
+
+        step("importing compute.tile and preflighting unsupported op fails at V2 with E-DOM-021")
+        var sb = SessionCatalogBuilder.new(2)
+        expect(sb.bind_imported_region("stile", DomainRegionSpec("compute.tile", "1.0.0", 1, false, true), "app.main")).to_equal(true)
+        expect(sb.build().unwrap().has_active_domains()).to_equal(true)
+
+        val man = ProviderManifestV1(
+            PackageIdentityV1("pkg.tile", "1.0.0", "1.0.0", "1.0.0", 1, "sha1", true),
+            "compute.tile", "cpu", [], ["simd"], ["rt_tile_run"], "abi-1", [],
+            GeneratedLoweringTable.from_entries("backend.tile.cpu", [LoweringRegistrationEntry("tile.load", "f16", true, false)]), ""
+        )
+        val bad_use = [DomainOperationUse("k.spl:5:1", "compute.tile", "ext.nv", "nvidia.tma.load", "f16x64", RequirementSeverity.SemanticRequired)]
+        val pre = preflight_v2_target_requirements(bad_use, man, 1)
+        expect(pre.admitted).to_equal(false)
+        expect(pre.diagnostics[0].code).to_equal("E-DOM-021")
+
+    it "verifies DSL -> TLA+ -> scoped receipt -> Lean non-promotion end-to-end (TLA-01..08, LEAN-01..04, TRUST-01..04)":
+        step("parse verify{} model, export to TLA+, classify -tool run, and qualify without auto-promoting ArtifactVerified")
+        val src = """
+model BuildRunnerSeed:
+    const limit: Nat
+    state count: Nat = 0
+    action inc:
+        require count < limit
+        next count = count + 1
+    invariant ok: count <= limit
+    terminal done: count == limit
+    temporal finishes: eventually count == limit
+    fair weak inc
+theorem id_thm(n: Nat): n + 0 == n
+"""
+        val unit_ir = parse_verify_region("seed.spl", src).unwrap()
+        val exp = export_transition_model_to_tla(unit_ir.models[0], {"limit": "3"}, true).unwrap()
+        expect(exp.tla_text).to_contain("Next == Work \\/ (Terminal /\\ UNCHANGED vars)")
+
+        val req = TlaJobRequest("BuildRunnerSeed", "simple.transition_ir.v1", exp.tla_text, exp.cfg_text,
+            ["ok", "finishes"], true, false, false, false, "m1", "c1", "a1", "f1", "i1", 60000)
+        val tlc_out = "@!@!@STARTMSG 2186\nModel checking completed.\n@!@!@ENDMSG 2186\n"
+        val run_res = classify_tlc_run(tla_manifest_v174_pinned(), req, 0, 0, tlc_out, true, "chk1", "trusted-tla", "base1", "pol1", "run-1")
+        val pol = TrustedAdmissionPolicyV1(["trusted-tla"], "chk1", "pol1", "base1", true)
+        val adm = qualify_scoped_receipt(run_res.receipt, "m1", run_res.receipt.input_closure_digest, "tla-tool-v174", pol)
+        expect(adm.admitted).to_equal(true)
+        expect(adm.resulting_status).to_equal(FormalStatus.Specified)
+        expect(adm.resulting_status.permits_verified_release()).to_equal(false)
+
+        step("Lean obligation binds exact proposition digest and isolates ModelProven from ArtifactVerified")
+        val lean_ob = lower_theorem_to_lean_obligation(unit_ir.theorems[0])
+        val q_lean = qualify_lean_proof_audit(LeanProofAuditInput(lean_ob.proposition_digest, lean_ob.proposition_digest, 0, [], false, false, false))
+        expect(q_lean.qualified).to_equal(true)
+        expect(q_lean.resulting_status).to_equal(FormalStatus.ModelProven)
+
+    it "verifies native TLA+ specs, MDSOC+, runtime invariants, STile, and CLI options (ARCH-01..04, INV-01..08, TILE-01..03, BOOT-01..02)":
+        step("verify Appendix A and production TLA+ models exist on disk")
+        expect(file_exists("spec/tla/BuildRunner.tla")).to_equal(true)
+        expect(file_exists("spec/tla/BuildRunnerProd.tla")).to_equal(true)
+        expect(file_exists("spec/tla/ProviderLoader.tla")).to_equal(true)
+        expect(file_exists("spec/tla/FileLockProtocol.tla")).to_equal(true)
+        expect(file_read("spec/tla/BuildRunner.tla")).to_contain("NoInvalidPublication")
+
+        step("verify strict MDSOC+ rejects compiler->os dependency (ARCH-OS-001)")
+        val ldef = LayerDef.new(["driver", "common"], LayerDirection.UpperToLower)
+        var chk = LayerChecker.new(ldef)
+        chk.assign_module_layer("compiler.80.driver.main", "driver")
+        chk.assign_module_layer("os.drivers.nvme", "common")
+        val arch_rep = check_strict_managed_scope(chk, [StrictDependencyEdge("compiler.80.driver.main", "os.drivers.nvme", EdgeOrigin.DirectImport, true)], StrictManagedScopePolicy("strict", false, 0, 1, []))
+        expect(arch_rep.status.is_green()).to_equal(false)
+        expect(arch_rep.violations[0].rule_id).to_equal("ARCH-OS-001")
+
+        step("verify fast runtime monitor blocks full scan and keeps O(k) atomic delta")
+        val (st, r_init) = restore_monitor_with_baseline(InvariantRuntimeProfile.Fast, true, "m", "v1", 1, {"a": 1}, 1, 5, MonitorBaselineReceiptV1("m", "v1", 1, "s", "m", true))
+        expect(r_init.full_scan_executed).to_equal(false)
+        val (st2, r_mut) = apply_tracked_mutation_delta(st, MutationEventV1(MutationKind.Insert, "b", 0, 2, true, true, true))
+        expect(r_mut.ok).to_equal(true)
+        expect(st2.maintained_sum).to_equal(3)
+
+        step("verify STile and verify CLI options")
+        val sk = parse_stile_kernel("k", "compute.tile.ext.nvidia", "tile.load x\nvendor(nvidia){{\n    tma load\n}}\n").unwrap()
+        expect(validate_stile_for_provider(sk, "backend.tile.nvidia", ["tile.load", "nvidia.tma.load"]).admitted).to_equal(true)
+        expect(verify_option_error(["--affected", "--risk", "auto", "--model", "build.runner", "--backend", "tla"])).to_equal("")
+        expect(verify_option_error(["drift"])).to_equal("")
+        expect(verify_option_error(["counterexamples"])).to_equal("")
+
+    it "verifies 2026-11-30 follow-up prevention clusters (DET011-012, TLA+ crash/reclaim, cache equivalence, calibration, preflight & ratchet)":
+        step("C1 DOD batch runner detects DET011-012 & extended rules in DefaultLint while skipping all 12 rules in NormalBuild")
+        val c1_src = "MY_RAW_CONST = 1\npub use os.smf.provider_loader\nprocess_kill(daemon_pid)\nfile_delete(lock_file)\nval xs_ok = arr.push(opt.?)\nif headroom == 0:\n    return true\nval g = doc_bottom_y\n"
+        val batch = run_deterministic_ai_rules_batch(DetBatchRequest(
+            path: "src/compiler/80.driver/sample.spl",
+            content: c1_src,
+            rule_names: [
+                "det_quadratic_or_full_scan",
+                "det_fail_open_gate_or_orphan_check",
+                "det_option_scalar_or_utf8_mismatch",
+                "det_unchecked_daemon_kill_or_session_drop",
+                "det_bare_global_or_unbraced_reexport"
+            ]
+        ))
+        expect(batch.len()).to_be_greater_than(4)
+
+        lint_reset_invocation_counts_v1()
+        var fast_linter = Linter.new(false)
+        lint_apply_fast_profile(fast_linter.config)
+        lint_cli_source(fast_linter, "src/app/play/daemon.spl", "process_kill(pid)\nfile_delete(lock_path)\n")
+        expect(lint_rule_invocation_count_v1("det_unchecked_daemon_kill_or_session_drop")).to_equal(0)
+        expect(lint_rule_invocation_count_v1("det_bare_global_or_unbraced_reexport")).to_equal(0)
+
+        step("C2 TLA+ models, cache equivalence, session eviction guard, and worker calibration enforce safety")
+        expect(file_read("spec/tla/BuildRunnerProd.tla")).to_contain("MonotonicBatchPass")
+        expect(file_read("spec/tla/BuildRunnerProd.tla")).to_contain("NoEvictActiveSessionEntries")
+        expect(file_read("spec/tla/FileLockProtocol.tla")).to_contain("ReclaimGuardSafety")
+
+        val p_can = canonicalize_cache_path_key(PathCanonicalRequest(raw_path: "C:\\Work\\./sub\\..\\mod.spl", is_windows: true))
+        expect(p_can.canonical_path).to_equal("c:/work/mod.spl")
+        val eq_bad = check_frontend_cache_equivalence(CacheEquivalenceInput("lib.common.types", ["ByteSize"], [], 1, 0))
+        expect(eq_bad.equivalent).to_equal(false)
+        expect(eq_bad.code).to_equal("E-CACHE-002")
+        val ev_bad = evaluate_cache_eviction_guard(CacheEvictionCheck("sess-9", "sess-9", "hir:mod"))
+        expect(ev_bad.allow_evict).to_equal(false)
+        expect(ev_bad.code).to_equal("E-CACHE-003")
+        val mem_bad = calibrate_worker_memory_budget(WorkerCalibrationInput(20000, 62000, 61440, 8))
+        expect(mem_bad.admitted).to_equal(false)
+        expect(mem_bad.code).to_equal("E-MEM-001")
+
+        step("C3 preclosed inventory (E-INV-001), fail-closed capacity probe (E-CAP-001), and baseline ratchet (ARCH-RATCHET-001)")
+        val inv_rep = preflight_preclosed_source_inventory(PreclosedInventoryRequest(
+            required_modules: ["os.smf.provider_loader"],
+            inventory_modules: ["app.cli.main"],
+            producer_label: "stage3-a",
+            source_span: "src/app/cli/bootstrap_driver_provider_client_v1.spl:1"
+        ))
+        expect(inv_rep.admitted).to_equal(false)
+        expect(inv_rep.diagnostics[0].code).to_equal("E-INV-001")
+
+        val cap_rep = preflight_capacity_probe_fail_closed(CapacityProbeRequest("disk_headroom", 0, 1024, "src/lib/nogc_sync_mut/io/disk_admission.spl:10"))
+        expect(cap_rep.admitted).to_equal(false)
+        expect(cap_rep.diagnostics[0].code).to_equal("E-CAP-001")
+
+        val ratch_rep = check_baseline_ratchet(BaselineRatchetRequest("no_direct_rt", 10, 12, "src/lib/nogc_sync_mut"))
+        expect(ratch_rep.status.is_green()).to_equal(false)
+        expect(ratch_rep.violations[0].rule_id).to_equal("ARCH-RATCHET-001")

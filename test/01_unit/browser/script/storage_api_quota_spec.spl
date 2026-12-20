@@ -1,0 +1,55 @@
+# Failing-first unit spec for BrowserStorage quota enforcement and non-alloc remove.
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.script.storage_api.{
+    BrowserStorage,
+    storage_get_item, storage_set_item, storage_remove_item,
+    storage_clear, storage_length, storage_key
+}
+
+describe "BrowserStorage quota and memory audit":
+    it "enforces byte quota on storage_set_item":
+        var store = BrowserStorage.new()
+        # Build a ~64 KiB string
+        var chunk = "abcdefgh"
+        var step_i = 0
+        while step_i < 13:
+            chunk = chunk + chunk
+            step_i = step_i + 1
+        # Attempt to insert 96 * 64 KiB = 6 MiB (> 5 MiB quota)
+        var i = 0
+        while i < 96:
+            store = storage_set_item(store, "k{i}", chunk)
+            i = i + 1
+        var total_bytes: i64 = 0
+        var idx = 0
+        val count = storage_length(store)
+        while idx < count:
+            val k = storage_key(store, idx) ?? ""
+            val v = storage_get_item(store, k) ?? ""
+            total_bytes = total_bytes + k.byte_len() + v.byte_len()
+            idx = idx + 1
+        expect(count).to_be_less_than(96)
+        expect(total_bytes).to_be_less_than(5 * 1024 * 1024 + 1)
+        # Updating an existing key within quota remains supported
+        val keep_key = storage_key(store, 0) ?? ""
+        store = storage_set_item(store, keep_key, "small")
+        expect(storage_get_item(store, keep_key) ?? "").to_equal("small")
+
+    it "enforces entry count quota on storage_set_item":
+        var store = BrowserStorage.new()
+        var i = 0
+        while i < 1200:
+            store = storage_set_item(store, "item_{i}", "v")
+            i = i + 1
+        expect(storage_length(store)).to_be_less_than(1025)
+        expect(storage_get_item(store, "item_0") ?? "").to_equal("v")
+
+    it "preserves entries when removing a missing key":
+        var store = BrowserStorage.new()
+        store = storage_set_item(store, "a", "1")
+        store = storage_set_item(store, "b", "2")
+        store = storage_remove_item(store, "missing")
+        expect(storage_length(store)).to_equal(2)
+        expect(storage_get_item(store, "a") ?? "").to_equal("1")
+        expect(storage_get_item(store, "b") ?? "").to_equal("2")

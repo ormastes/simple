@@ -1,0 +1,167 @@
+# WebAuthn Level 3 Verification Service (Phase 3)
+#
+# Verifies challenge, expected origin, RP ID hash, user presence (UP),
+# user verification (UV), credential binding, signature counter rollback,
+# and distinguishes backup eligibility from hardware attestation.
+
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+
+pub struct WebAuthnCredentialRecordV1:
+    credential_id: text
+    principal_id: text
+    pubkey_32: [u8]
+    rp_id: text
+    sign_count: i64
+    backup_eligible: bool
+    hardware_attested: bool
+    revoked: bool
+
+pub struct WebAuthnChallengeV1:
+    challenge_id: text
+    challenge_text: text
+    expected_origin: text
+    expected_rp_id: text
+    require_user_verification: bool
+    require_hardware_attestation: bool
+    disallow_synced_passkey: bool
+    expires_at_sec: i64
+    consumed: bool
+
+pub struct WebAuthnAssertionResponseV1:
+    challenge_id: text
+    credential_id: text
+    client_data_type: text
+    client_data_challenge: text
+    client_data_origin: text
+    rp_id_hash_hex: text
+    user_present: bool
+    user_verified: bool
+    backup_eligible: bool
+    sign_count: i64
+    signature: [u8]
+
+pub fn rp_id_sha256_hex(rp_id: text) -> text:
+    bytes_to_hex(sha256_bytes(crypto_text_to_bytes(rp_id)))
+
+pub fn webauthn_assertion_payload(
+    challenge_text: text,
+    origin: text,
+    rp_id_hash_hex: text,
+    sign_count: i64,
+    user_present: bool,
+    user_verified: bool
+) -> [u8]:
+    val canonical = "webauthn-v1|ch={challenge_text}|orig={origin}|rph={rp_id_hash_hex}|sc={sign_count}|up={user_present}|uv={user_verified}"
+    crypto_text_to_bytes(canonical)
+
+pub class WebAuthnRelyingPartyV1:
+    rp_id: text
+    allowed_origins: [text]
+    challenges: Dict<text, WebAuthnChallengeV1>
+    credentials: Dict<text, WebAuthnCredentialRecordV1>
+    next_seq: i64
+
+    pub static fn new(rp_id: text, allowed_origins: [text]) -> WebAuthnRelyingPartyV1:
+        WebAuthnRelyingPartyV1(
+            rp_id: rp_id,
+            allowed_origins: allowed_origins,
+            challenges: {},
+            credentials: {},
+            next_seq: 1
+        )
+
+    pub me register_credential(rec: WebAuthnCredentialRecordV1) -> Result<(), text>:
+        if rec.credential_id == "" or rec.principal_id == "" or rec.pubkey_32.len() != 32u64:
+            return Err("invalid WebAuthn credential record")
+        if rec.rp_id != self.rp_id:
+            return Err("credential rp_id mismatch")
+        self.credentials[rec.credential_id] = rec
+        Ok(())
+
+    pub me begin_authentication(
+        expected_origin: text,
+        require_uv: bool,
+        require_hw_attestation: bool,
+        disallow_synced: bool,
+        now_sec: i64,
+        ttl_sec: i64
+    ) -> Result<WebAuthnChallengeV1, text>:
+        var origin_ok = false
+        for o in self.allowed_origins:
+            if o == expected_origin:
+                origin_ok = true
+                break
+        if not origin_ok:
+            return Err("origin '{expected_origin}' is not in RP allowed origins")
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+        val cid = "wach-{seq}"
+        val ch = WebAuthnChallengeV1(
+            challenge_id: cid,
+            challenge_text: "ch-{seq}-{now_sec}",
+            expected_origin: expected_origin,
+            expected_rp_id: self.rp_id,
+            require_user_verification: require_uv,
+            require_hardware_attestation: require_hw_attestation,
+            disallow_synced_passkey: disallow_synced,
+            expires_at_sec: now_sec + ttl_sec,
+            consumed: false
+        )
+        self.challenges[cid] = ch
+        Ok(ch)
+
+    pub me verify_assertion(
+        resp: WebAuthnAssertionResponseV1,
+        now_sec: i64
+    ) -> Result<WebAuthnCredentialRecordV1, text>:
+        if not self.challenges.contains_key(resp.challenge_id):
+            return Err("unknown WebAuthn challenge")
+        var ch = self.challenges[resp.challenge_id]
+        if ch.consumed:
+            return Err("WebAuthn challenge replay rejected")
+        if now_sec >= ch.expires_at_sec:
+            return Err("WebAuthn challenge expired")
+        if resp.client_data_type != "webauthn.get":
+            return Err("invalid WebAuthn clientData type")
+        if resp.client_data_challenge != ch.challenge_text:
+            return Err("WebAuthn challenge mismatch")
+        if resp.client_data_origin != ch.expected_origin:
+            return Err("WebAuthn origin mismatch")
+        if resp.rp_id_hash_hex != rp_id_sha256_hex(ch.expected_rp_id):
+            return Err("WebAuthn RP ID hash mismatch")
+        if not resp.user_present:
+            return Err("WebAuthn User Presence (UP) flag missing")
+        if ch.require_user_verification and (not resp.user_verified):
+            return Err("WebAuthn User Verification (UV) required")
+        if ch.disallow_synced_passkey and resp.backup_eligible:
+            return Err("backup-eligible passkey rejected when device-bound key required")
+
+        if not self.credentials.contains_key(resp.credential_id):
+            return Err("unknown WebAuthn credential_id")
+        var cred = self.credentials[resp.credential_id]
+        if cred.revoked:
+            return Err("WebAuthn credential is revoked")
+        if ch.require_hardware_attestation and (not cred.hardware_attested):
+            return Err("hardware attestation required; backup eligibility does not establish attestation")
+        if resp.sign_count > 0 and cred.sign_count > 0 and resp.sign_count <= cred.sign_count:
+            return Err("WebAuthn signature counter regression (possible cloned authenticator)")
+
+        val payload = webauthn_assertion_payload(
+            ch.challenge_text,
+            resp.client_data_origin,
+            resp.rp_id_hash_hex,
+            resp.sign_count,
+            resp.user_present,
+            resp.user_verified
+        )
+        if not pure_ed25519_verify(cred.pubkey_32, payload, resp.signature):
+            return Err("WebAuthn assertion signature invalid")
+
+        ch.consumed = true
+        self.challenges[resp.challenge_id] = ch
+        if resp.sign_count > cred.sign_count:
+            cred.sign_count = resp.sign_count
+            self.credentials[resp.credential_id] = cred
+        Ok(cred)

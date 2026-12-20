@@ -1,0 +1,198 @@
+# Paired AB/BA Perf Joint Runner, Sparse DOM Rebuild Guard & Qual Receipt Writer (BPWC-W4)
+#
+# Owns:
+#   - Paired AB/BA block evaluator (`>= 30` blocks, balanced AB and BA orderings).
+#   - Deterministic integer p50 / p95 / max RSS aggregators.
+#   - `DomSparseEditCounterV1` enforcing `whole_index_rebuilds == 0` on localized
+#     node text/attribute edits (`NFR-BPWC-005`).
+#   - Canonical `simple.browser-qual-run-receipt/v1` SDN receipt formatter
+#     backed by `evaluate_perf_joint_gate_v1`.
+
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.qual_policy_v1.{evaluate_perf_joint_gate_v1}
+
+pub val BROWSER_QUAL_RECEIPT_SCHEMA_V1: text = "simple.browser-qual-run-receipt/v1"
+
+@allow(primitive_api)  # Scalar sparse-DOM mutation & rebuild counters
+pub struct DomSparseEditCounterV1:
+    localized_edits: i64
+    whole_index_rebuilds: i64
+    dirty_nodes_touched: i64
+
+impl DomSparseEditCounterV1:
+    static fn zero() -> DomSparseEditCounterV1:
+        DomSparseEditCounterV1(localized_edits: 0, whole_index_rebuilds: 0, dirty_nodes_touched: 0)
+
+    @allow(primitive_api)  # Dirty node count for incremental DOM mutation accounting
+    me record_localized_mutation(dirty_nodes: i64):
+        self.localized_edits = self.localized_edits + 1
+        self.dirty_nodes_touched = self.dirty_nodes_touched + dirty_nodes
+
+    me record_full_rebuild():
+        self.whole_index_rebuilds = self.whole_index_rebuilds + 1
+
+@allow(primitive_api)  # Scalar paired microsecond timing & KiB memory block sample
+pub struct PerfBlockSampleV1:
+    block_index: i64
+    order_ab: BrowserFlag
+    candidate_p95_us: i64
+    baseline_p95_us: i64
+    candidate_rss_kib: i64
+    baseline_rss_kib: i64
+
+@allow(primitive_api)  # Qualification run receipt summary and formatted SDN output
+pub struct BrowserPerfReceiptV1:
+    verdict: text
+    blocks_count: i64
+    ab_blocks: i64
+    ba_blocks: i64
+    candidate_p50_us: i64
+    candidate_p95_us: i64
+    baseline_p50_us: i64
+    baseline_p95_us: i64
+    candidate_peak_rss_kib: i64
+    baseline_peak_rss_kib: i64
+    whole_index_rebuilds: i64
+    sdn_receipt: text
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in values:
+        out.push(v)
+    var i: i64 = 1
+    while i < out.len():
+        val key = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > key:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = key
+        i = i + 1
+    out
+
+fn _percentile_i64(sorted: [i64], num: i64, den: i64) -> i64:
+    val n = sorted.len()
+    if n <= 0:
+        return 0
+    val idx = ((n - 1) * num) / den
+    sorted[idx]
+
+fn _max_i64(values: [i64]) -> i64:
+    if values.len() == 0:
+        return 0
+    var best = values[0]
+    for v in values:
+        if v > best:
+            best = v
+    best
+
+fn _format_qual_receipt_sdn(
+    verdict: text,
+    blocks: i64,
+    ab_blocks: i64,
+    ba_blocks: i64,
+    cand_p50: i64,
+    cand_p95: i64,
+    base_p50: i64,
+    base_p95: i64,
+    cand_rss: i64,
+    base_rss: i64,
+    rebuilds: i64
+) -> text:
+    [
+        "schema: \"{BROWSER_QUAL_RECEIPT_SCHEMA_V1}\"",
+        "verdict: \"{verdict}\"",
+        "paired_blocks: {blocks}",
+        "ab_blocks: {ab_blocks}",
+        "ba_blocks: {ba_blocks}",
+        "candidate_p50_us: {cand_p50}",
+        "candidate_p95_us: {cand_p95}",
+        "baseline_p50_us: {base_p50}",
+        "baseline_p95_us: {base_p95}",
+        "candidate_peak_rss_kib: {cand_rss}",
+        "baseline_peak_rss_kib: {base_rss}",
+        "whole_index_rebuilds: {rebuilds}"
+    ].join("\n")
+
+@allow(primitive_api)  # Paired performance & RSS campaign gate evaluator
+pub fn evaluate_paired_perf_campaign_v1(
+    producer_is_self_hosted: BrowserFlag,
+    samples: [PerfBlockSampleV1],
+    dom_counter: DomSparseEditCounterV1,
+    hard_budget_p95_us: i64,
+    hard_budget_rss_kib: i64
+) -> BrowserPerfReceiptV1:
+    """Evaluate >= 30 balanced AB/BA perf blocks + sparse DOM invariant + joint gate."""
+    var ab_blocks: i64 = 0
+    var ba_blocks: i64 = 0
+    var cand_p95s: [i64] = []
+    var base_p95s: [i64] = []
+    var cand_rsss: [i64] = []
+    var base_rsss: [i64] = []
+    for s in samples:
+        if s.order_ab == BrowserFlag.On:
+            ab_blocks = ab_blocks + 1
+        else:
+            ba_blocks = ba_blocks + 1
+        cand_p95s.push(s.candidate_p95_us)
+        base_p95s.push(s.baseline_p95_us)
+        cand_rsss.push(s.candidate_rss_kib)
+        base_rsss.push(s.baseline_rss_kib)
+
+    val sorted_c = _sort_i64(cand_p95s)
+    val sorted_b = _sort_i64(base_p95s)
+    val cand_p50 = _percentile_i64(sorted_c, 50, 100)
+    val cand_p95 = _percentile_i64(sorted_c, 95, 100)
+    val base_p50 = _percentile_i64(sorted_b, 50, 100)
+    val base_p95 = _percentile_i64(sorted_b, 95, 100)
+    val cand_rss = _max_i64(cand_rsss)
+    val base_rss = _max_i64(base_rsss)
+
+    val is_self_hosted = producer_is_self_hosted == BrowserFlag.On
+    val verdict = if not is_self_hosted:
+        "DIAGNOSTIC_SEED_ONLY"
+    elif samples.len() < 30:
+        "FAIL_INSUFFICIENT_PAIRED_BLOCKS"
+    elif ab_blocks < 15 or ba_blocks < 15:
+        "FAIL_UNBALANCED_AB_BA"
+    elif dom_counter.whole_index_rebuilds != 0:
+        "FAIL_DOM_WHOLE_INDEX_REBUILD"
+    else:
+        evaluate_perf_joint_gate_v1(
+            is_self_hosted,
+            samples.len(),
+            cand_p95,
+            base_p95,
+            hard_budget_p95_us,
+            cand_rss,
+            base_rss,
+            hard_budget_rss_kib
+        )
+
+    val sdn = _format_qual_receipt_sdn(
+        verdict,
+        samples.len(),
+        ab_blocks,
+        ba_blocks,
+        cand_p50,
+        cand_p95,
+        base_p50,
+        base_p95,
+        cand_rss,
+        base_rss,
+        dom_counter.whole_index_rebuilds
+    )
+    BrowserPerfReceiptV1(
+        verdict: verdict,
+        blocks_count: samples.len(),
+        ab_blocks: ab_blocks,
+        ba_blocks: ba_blocks,
+        candidate_p50_us: cand_p50,
+        candidate_p95_us: cand_p95,
+        baseline_p50_us: base_p50,
+        baseline_p95_us: base_p95,
+        candidate_peak_rss_kib: cand_rss,
+        baseline_peak_rss_kib: base_rss,
+        whole_index_rebuilds: dom_counter.whole_index_rebuilds,
+        sdn_receipt: sdn
+    )

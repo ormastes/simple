@@ -1,0 +1,141 @@
+"""
+## Purpose and audience
+Executable specification for the browser timer API's clock-injection
+contract in src/lib/gc_async_mut/gpu/browser_engine/script/timer_api.spl and
+event_loop.spl. Written for the browser-engine owners who need timers,
+intervals, and animation frames to schedule against one injected host clock
+sample instead of reading the wall clock per call.
+
+## Operator workflow
+Run one file:
+`bin/simple test test/01_unit/browser_engine/script/timer_api_clock_snapshot_spec.spl`.
+Uses `BrowserClockSnapshot`, `browser_clock_snapshot`, `set_timeout_at`,
+`set_interval_at`, `request_animation_frame_at`, and
+`ScriptEventLoop.update_clock_snapshot`.
+
+## Compatibility and limitations
+`ScriptEventLoop.new()` keeps legacy wall-clock fallback for existing
+non-snapshot callers, while `ScriptEventLoop.new_with_strict_clock_snapshot()`
+and the explicit `*_at` APIs fail closed before a valid non-negative snapshot is
+injected and reject signed 64-bit deadline overflow.
+
+## Verification guidance and troubleshooting
+All five scenarios execute real scheduling and drain behavior against
+deterministic microsecond snapshots without reading wall-clock time or env vars.
+"""
+
+# Lifecycle: doc/01_research/app/browser/browser_sandbox_model_research_2026-08-15.md
+# doc/03_plan/ui/web_browser/simple_web_renderer_structural_backend_execution_2026-06-02.md
+# doc/04_architecture/browser_wasm_webgpu_infra.md
+# doc/05_design/simple_web_browser_engine_production_hardening.md
+# @manual_section: browser timer clock snapshot
+
+# @req REQ-WEB-BROWSER-017
+# @req NFR-WEB-BROWSER-006
+# @feature browser_timer_clock_snapshot
+# tag: unit
+
+use std.spec.*
+use std.spec.step
+use std.gc_async_mut.gpu.browser_engine.script.event_loop.{ScriptEventLoop}
+use std.gc_async_mut.gpu.browser_engine.script.timer_api.{
+    BrowserClockSnapshot, browser_clock_snapshot,
+    set_timeout_at, set_interval_at, request_animation_frame_at,
+    set_timeout, set_interval, request_animation_frame
+}
+
+describe "browser timer clock snapshot":
+    it "schedules timeout from the injected absolute clock basis":
+        # @req REQ-WEB-BROWSER-017
+        # @req NFR-WEB-BROWSER-006
+        step("Schedule one-shot timeout from an explicit 5000000us clock snapshot")
+        var el = ScriptEventLoop.new_with_strict_clock_snapshot()
+        val snapshot = browser_clock_snapshot(5000000)
+        expect(snapshot.valid).to_equal(true)
+        val tid = set_timeout_at(el, 41, 25, snapshot)
+        expect(tid).to_equal(1)
+        expect(el.pending_timer_count()).to_equal(1)
+        expect(el.drain_expired(5024999).len()).to_equal(0)
+        val fired = el.drain_expired(5025000)
+        expect(fired.len()).to_equal(1)
+        expect(fired[0]).to_equal(41)
+        expect(el.pending_timer_count()).to_equal(0)
+
+    it "keeps the compatibility facade on the last injected snapshot":
+        # @req REQ-WEB-BROWSER-017
+        # @req NFR-WEB-BROWSER-006
+        step("Inject a 7000000us snapshot and schedule via legacy set_timeout")
+        var el = ScriptEventLoop.new_with_strict_clock_snapshot()
+        expect(el.update_clock_snapshot(7000000)).to_equal(true)
+        val tid = set_timeout(el, 52, 10)
+        expect(tid).to_equal(1)
+        expect(el.drain_expired(7009999).len()).to_equal(0)
+        val fired = el.drain_expired(7010000)
+        expect(fired.len()).to_equal(1)
+        expect(fired[0]).to_equal(52)
+
+    it "uses one snapshot for intervals and animation frames":
+        # @req REQ-WEB-BROWSER-017
+        # @req NFR-WEB-BROWSER-006
+        step("Schedule an interval and rAF against one shared 9000000us snapshot")
+        var el = ScriptEventLoop.new_with_strict_clock_snapshot()
+        val snapshot = browser_clock_snapshot(9000000)
+        val interval_id = set_interval_at(el, 63, 20, snapshot)
+        val raf_id = request_animation_frame_at(el, 64, snapshot)
+        expect(interval_id).to_equal(1)
+        expect(raf_id).to_equal(1)
+        expect(el.next_due_micros()).to_equal(9016000)
+        expect(el.drain_raf(9015999).len()).to_equal(0)
+        val raf_fired = el.drain_raf(9016000)
+        expect(raf_fired.len()).to_equal(1)
+        expect(raf_fired[0]).to_equal(64)
+        expect(el.drain_expired(9019999).len()).to_equal(0)
+        val timer_fired = el.drain_expired(9020000)
+        expect(timer_fired.len()).to_equal(1)
+        expect(timer_fired[0]).to_equal(63)
+        expect(el.pending_timer_count()).to_equal(1)
+        expect(el.next_due_micros()).to_equal(9040000)
+
+    it "fails closed before a host snapshot and on deadline overflow":
+        # @req REQ-WEB-BROWSER-017
+        # @req NFR-WEB-BROWSER-006
+        step("Reject strict scheduling without a snapshot, on overflow, and on negative samples")
+        var el = ScriptEventLoop.new_with_strict_clock_snapshot()
+        expect(set_timeout(el, 71, 10)).to_equal(-1)
+        expect(set_interval(el, 72, 10)).to_equal(-1)
+        expect(el.update_clock_snapshot(-1)).to_equal(false)
+        expect(el.has_clock_snapshot).to_equal(false)
+        val near_max = browser_clock_snapshot(9223372036854775000)
+        expect(near_max.valid).to_equal(true)
+        expect(set_timeout_at(el, 73, 1, near_max)).to_equal(-1)
+        expect(set_interval_at(el, 75, 1, near_max)).to_equal(-1)
+        expect(request_animation_frame_at(el, 76, near_max)).to_equal(-1)
+        val negative = browser_clock_snapshot(-1)
+        expect(negative.valid).to_equal(false)
+        expect(request_animation_frame_at(el, 74, negative)).to_equal(-1)
+        expect(el.pending_timer_count()).to_equal(0)
+        expect(el.pending_raf_count()).to_equal(0)
+
+    it "distinguishes an injected zero clock from a missing snapshot":
+        # @req REQ-WEB-BROWSER-017
+        # @req NFR-WEB-BROWSER-006
+        step("Verify snapshot 0 acts as logical time zero rather than missing snapshot")
+        var el = ScriptEventLoop.new_with_strict_clock_snapshot()
+        expect(el.has_clock_snapshot).to_equal(false)
+        expect(set_timeout(el, 80, 0)).to_equal(-1)
+        expect(el.update_clock_snapshot(0)).to_equal(true)
+        expect(el.has_clock_snapshot).to_equal(true)
+        expect(el.clock_snapshot_micros).to_equal(0)
+        val tid = set_timeout(el, 81, 0)
+        expect(tid).to_equal(1)
+        request_animation_frame(el, 82)
+        expect(el.pending_timer_count()).to_equal(1)
+        expect(el.pending_raf_count()).to_equal(1)
+        val fired = el.drain_expired(0)
+        expect(fired.len()).to_equal(1)
+        expect(fired[0]).to_equal(81)
+        expect(el.next_due_micros()).to_equal(16000)
+        expect(el.drain_raf(15999).len()).to_equal(0)
+        val raf_fired = el.drain_raf(16000)
+        expect(raf_fired.len()).to_equal(1)
+        expect(raf_fired[0]).to_equal(82)

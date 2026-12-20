@@ -1,0 +1,86 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_emu_adv.spl
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_software.spl
+# @tag: unit, engine2d, backend_software, memory
+# bug: doc/08_tracking/bug/seed_jit_annotated_array_let_never_freed_2026-12-05.md (todo 878)
+#
+# A software-lane `draw_image_blend` allocated four empty `[]` placeholder
+# arrays per call that the seed JIT never frees (128 B of default capacity
+# each, 512 B per blended text run): `region` and `fb` in
+# `emu_draw_image_blend`, `region` in `read_pixels_region_raw`, and `buf` in
+# `SoftwareBackend.draw_image`. The first three are gone; `buf` is still
+# needed by the interpreter's taken-surface path.
+#
+# The blended pixels are pinned for opaque, transparent, translucent and
+# off-surface sources, so the reshaped blend must stay value-identical.
+#
+# @jit_spec_entry
+# The heap counter only observes runtime heap objects, i.e. the JIT lane.
+
+use std.spec
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+
+val IB_W = 64
+val IB_H = 48
+# Half-alpha red (0x80FF0000) over opaque rgb(10, 20, 30), as the software
+# lane blended it before this change.
+val IB_HALF_RED: u32 = 0xFF850A0Fu32
+
+fn ib_image() -> [u32]:
+    # 8x8: row 0 opaque, row 1 transparent, rows 2..7 half-alpha red.
+    var img: [u32] = [0x80FF0000u32; 64]
+    var i = 0
+    while i < 8:
+        img[i] = 0xFF00FF00u32
+        img[8 + i] = 0x00FFFFFFu32
+        i = i + 1
+    img
+
+describe "software draw_image_blend: no dead placeholder arrays (todo 878)":
+    it "keeps at most one 128 B placeholder per call":
+        var eng = Engine2D.create_with_backend(IB_W, IB_H, "software")
+        eng.clear(rgb(10, 20, 30))
+        val img = ib_image()
+        var i = 0
+        while i < 20:
+            eng.draw_image_blend(5, 5, 8, 8, img)
+            i = i + 1
+        val before = heap_array_capacity_bytes()
+        i = 0
+        while i < 400:
+            eng.draw_image_blend(5, 5, 8, 8, img)
+            i = i + 1
+        val per_call = (heap_array_capacity_bytes() - before) / 400
+        expect(per_call <= 128).to_equal(true)
+
+    it "blends opaque, transparent and translucent sources as before":
+        var eng = Engine2D.create_with_backend(IB_W, IB_H, "software")
+        eng.clear(rgb(10, 20, 30))
+        val img = ib_image()
+        eng.draw_image_blend(5, 5, 8, 8, img)
+        val px = eng.read_pixels()
+        expect(px[5 * IB_W + 5]).to_equal(0xFF00FF00u32)
+        expect(px[5 * IB_W + 12]).to_equal(0xFF00FF00u32)
+        expect(px[6 * IB_W + 5]).to_equal(0xFF0A141Eu32)
+        expect(px[7 * IB_W + 5]).to_equal(IB_HALF_RED)
+        expect(px[12 * IB_W + 12]).to_equal(IB_HALF_RED)
+        expect(px[4 * IB_W + 5]).to_equal(0xFF0A141Eu32)
+        expect(px[13 * IB_W + 5]).to_equal(0xFF0A141Eu32)
+        expect(px[5 * IB_W + 13]).to_equal(0xFF0A141Eu32)
+
+    it "clips a source that hangs off the surface":
+        var eng = Engine2D.create_with_backend(IB_W, IB_H, "software")
+        eng.clear(rgb(10, 20, 30))
+        val img = ib_image()
+        eng.draw_image_blend(-3, -2, 8, 8, img)
+        eng.draw_image_blend(IB_W - 4, IB_H - 3, 8, 8, img)
+        val px = eng.read_pixels()
+        expect(px[0]).to_equal(IB_HALF_RED)
+        expect(px[5 * IB_W + 4]).to_equal(IB_HALF_RED)
+        expect(px[5 * IB_W + 5]).to_equal(0xFF0A141Eu32)
+        expect(px[6 * IB_W + 0]).to_equal(0xFF0A141Eu32)
+        expect(px[(IB_H - 3) * IB_W + IB_W - 4]).to_equal(0xFF00FF00u32)
+        expect(px[(IB_H - 2) * IB_W + IB_W - 1]).to_equal(0xFF0A141Eu32)
+        expect(px[(IB_H - 1) * IB_W + IB_W - 1]).to_equal(IB_HALF_RED)
+        expect(px[(IB_H - 3) * IB_W + IB_W - 5]).to_equal(0xFF0A141Eu32)

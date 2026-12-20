@@ -1,0 +1,182 @@
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingTakeDisposition, ProcessingObservation, ProcessingTicket, processing_ticket_snapshot, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr, processing_tile_gemm_cpu_execute
+}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.*
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+
+fn assert_rows(result: ProcessingSosixResult) -> bool:
+    match result.output:
+        case ProcessingCpuOutput.FilterU32(rows):
+            rows.len() == 3 and rows[0] == 0 and rows[1] == 2 and rows[2] == 3
+        case _: false
+
+fn observe_terminal(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> bool:
+    var attempts = 0
+    while attempts < 200000:
+        match executor.observe(ticket):
+            case Ok(ProcessingObservation.Terminal(_)): return true
+            case Ok(ProcessingObservation.Pending): pass
+            case _: return false
+        attempts = attempts + 1
+    false
+
+fn tile_matches(result: ProcessingSosixResult, ir: ProcessingTileGemmIr) -> bool:
+    val scalar = processing_tile_gemm_cpu_execute(ir)
+    match result.output:
+        case ProcessingCpuOutput.TileGemm(tile):
+            if tile.rows != scalar.rows or tile.cols != scalar.cols or tile.values.len() != scalar.values.len():
+                return false
+            for i in 0..tile.values.len():
+                val actual = f32_to_bits(tile.values[i])
+                val expected = f32_to_bits(scalar.values[i])
+                val expected_nan = (expected & 0x7FFFFFFFu32) > 0x7F800000u32
+                if expected_nan:
+                    if (actual & 0x7FFFFFFFu32) <= 0x7F800000u32:
+                        return false
+                elif actual != expected:
+                    return false
+            true
+        case _: false
+
+fn main() -> i32:
+    var session = SosixCapabilityRef(slot: 17, generation: 1)
+    val operation = ProcessingCpuOperation.FilterU32(processing_ir_db_filter_u32(
+        [0xffffffffu32, 0u32, 0x80000000u32, 0xfffffffeu32], 0x80000000u32, 0xffffffffu32))
+    val unavailable = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 3)
+    if unavailable.unwrap_err() != "vulkan-ring-bound-physical-device-required":
+        return 1
+    var cpu = processing_open_configured_sosix(session, 3).unwrap()
+    session.generation = 6
+    val cpu_plan = cpu.prepare(operation).unwrap()
+    val cpu_ticket = cpu.submit(cpu_plan).unwrap()
+    if not observe_terminal(cpu, cpu_ticket):
+        return 2
+    val saved_cpu_ticket = processing_ticket_snapshot(cpu_ticket)
+    if saved_cpu_ticket.binding.session.generation != 1:
+        return 18
+    match cpu.observe(cpu_ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt):
+            var body = receipt.completion
+            body.transferred = 0
+        case _: return 19
+    var changed_ticket = cpu_ticket
+    var published_binding = changed_ticket.binding
+    published_binding.provider_generation = 0
+    changed_ticket.binding = published_binding
+    if processing_tickets_match(saved_cpu_ticket, changed_ticket):
+        return 20
+    if not cpu.observe(changed_ticket).is_err():
+        return 21
+    match cpu.take_result_with_disposition(changed_ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: return 30
+    if not processing_prepared_binding_matches(cpu_plan, saved_cpu_ticket.binding): return 34
+    if processing_prepared_binding_matches(cpu_plan, changed_ticket.binding): return 35
+    var peer = processing_open_configured_sosix(saved_cpu_ticket.binding.session, 3).unwrap()
+    val peer_plan = peer.prepare(operation).unwrap()
+    if processing_prepared_binding_matches(peer_plan, saved_cpu_ticket.binding): return 36
+    if not peer.submit(cpu_plan).is_err(): return 37
+    val peer_ticket = peer.submit(peer_plan).unwrap()
+    if not processing_prepared_binding_matches(peer_plan, peer_ticket.binding): return 38
+    if not peer.take_result(peer_ticket).is_ok() or not peer.shutdown(): return 39
+    val host = match cpu.take_result_with_disposition(saved_cpu_ticket):
+        case ProcessingTakeDisposition.Consumed(result): result.unwrap()
+        case _: return 31
+    match cpu.take_result_with_disposition(saved_cpu_ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: return 32
+    if host.origin != ProcessingBackendOrigin.Host or not assert_rows(host):
+        return 3
+    if host.completion.completion.transferred != 24u64 or not cpu.shutdown():
+        return 4
+    if not vulkan_init():
+        return 5
+    session.generation = 1
+    var device = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 3).unwrap()
+    if vulkan_shutdown():
+        return 6
+    val busy = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 4)
+    if busy.unwrap_err() != "vulkan-ring-unavailable":
+        return 16
+    if device.submit(cpu_plan).unwrap_err() != "processing-plan-profile-mismatch":
+        return 7
+    val device_plan = device.prepare(operation).unwrap()
+    val device_ticket = device.submit(device_plan).unwrap()
+    match device.take_result_with_disposition(device_ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: return 17
+    if not processing_prepared_binding_matches(device_plan, device_ticket.binding): return 40
+    if processing_prepared_binding_matches(device_plan, saved_cpu_ticket.binding): return 41
+    if device_ticket.binding.provider_generation == saved_cpu_ticket.binding.provider_generation:
+        return 8
+    if not device.observe(saved_cpu_ticket).is_err() or not observe_terminal(device, device_ticket):
+        return 9
+    val result = device.take_result(device_ticket).unwrap()
+    if result.origin != ProcessingBackendOrigin.VulkanThenHost or not assert_rows(result):
+        return 10
+    if result.completion.completion.transferred != 24u64:
+        return 11
+    match result.device:
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            if identity.device_uuid.len() != 32 or identity.driver_uuid.len() != 32:
+                return 12
+        case _: return 13
+    if not device.take_result(device_ticket).is_err():
+        return 14
+    val left = ProcessingTileF16View(values: [0x7E00u16, 0xBC00u16, 0x4000u16, 0x7E00u16,
+        0x4200u16, 0x7E00u16], rows: 2, cols: 2, offset: 1, row_stride: 3)
+    val right = ProcessingTileF16View(values: [0x7E00u16, 0x3C00u16, 0x4000u16, 0x4200u16,
+        0x7E00u16, 0u16, 0x3C00u16, 0x4000u16], rows: 2, cols: 3, offset: 1, row_stride: 4)
+    val ir = ProcessingTileGemmIr(left: left, right: right, tile_rows: 3, tile_cols: 2, inner_step: 1, relu: true)
+    val tile_plan = device.prepare(ProcessingCpuOperation.TileGemm(ir)).unwrap()
+    val tile_ticket = device.submit(tile_plan).unwrap()
+    if tile_ticket.binding.provider_generation != device_ticket.binding.provider_generation:
+        return 34
+    if not device.take_result(tile_ticket).is_err() or not device.observe(device_ticket).is_err():
+        return 22
+    if device.submit(device_plan).unwrap_err() != "vulkan-ring-pipeline-in-flight":
+        return 23
+    if not observe_terminal(device, tile_ticket):
+        return 24
+    val tile = device.take_result(tile_ticket).unwrap()
+    if tile.origin != ProcessingBackendOrigin.Vulkan or tile.completion.completion.transferred != 24u64:
+        return 25
+    if not tile_matches(tile, ir) or not device.take_result(tile_ticket).is_err():
+        return 26
+    match tile.device:
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            match result.device:
+                case ProcessingDeviceEvidence.Vulkan(previous):
+                    if identity.device_uuid != previous.device_uuid or identity.driver_uuid != previous.driver_uuid:
+                        return 27
+                case _: return 28
+        case _: return 29
+    val empty_left = ProcessingTileF16View(values: [], rows: 0, cols: 2, offset: 0, row_stride: 2)
+    val empty_ir = ProcessingTileGemmIr(
+        left: empty_left, right: right, tile_rows: 3, tile_cols: 2, inner_step: 1, relu: false)
+    val empty_plan = device.prepare(ProcessingCpuOperation.TileGemm(empty_ir)).unwrap()
+    val empty_ticket = device.submit(empty_plan).unwrap()
+    val empty = device.take_result(empty_ticket).unwrap()
+    if empty.origin != ProcessingBackendOrigin.NoWork or empty.completion.completion.transferred != 0u64:
+        return 30
+    match empty.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: return 31
+    if not tile_matches(empty, empty_ir):
+        return 32
+    val again = device.submit(device_plan).unwrap()
+    if not observe_terminal(device, again) or not assert_rows(device.take_result(again).unwrap()):
+        return 33
+    if not device.shutdown() or not vulkan_shutdown():
+        return 15
+    print("Configured SOSIX CPU and same-lease Vulkan scan, Tile GEMM and no-work parity passed")
+    0

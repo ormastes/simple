@@ -1,0 +1,233 @@
+# Unified Open-Source-Baseline ERP Suite — 12-lane end-to-end entrypoint
+#
+# Exercises all 12 registered lanes (5 stock + 7 core ERP lanes) through the
+# shared guarded-write framework (ZERO framework edits), runs full P2P / MRP /
+# O2C / Hire-to-Pay / Project / Support workflows, posts balanced multi-account
+# journal entries, persists the event log with fail-closed restore parity,
+# derives Trial Balance / Income Statement / Balance Sheet, and renders the
+# 12-lane HTML KPI dashboard.
+
+use std.io_runtime.{dir_create_all}
+use framework.registry.{erp_lanes}
+use framework.guarded.{Tenant, Actor, Session, gate_write_for}
+use kernel.event_log.{EventLog, new_event_log, append, event_count}
+use kernel.durable_log.{save_log, load_log, restore_parity}
+use kernel.projection.{JournalEntry}
+use kernel.posting.{
+    journal_for_vendor_bill, journal_for_vendor_payment, journal_for_invoice,
+    journal_for_payment_received, journal_for_cogs, journal_for_payroll,
+    posting_balanced
+}
+use lanes.crm.{Lead, submit_lead_write, weighted_pipeline_value}
+use lanes.reservation.{Reservation, submit_reservation_write}
+use lanes.sale.{Sale, Quote, quote_net_total, approve_quote, convert_quote_to_sale, mark_paid, submit_sale_write}
+use lanes.market.{Listing, submit_listing_write}
+use lanes.restaurant.{TableOrder, submit_order_write}
+use lanes.accounting.{
+    Invoice, FiscalPeriod, issue_invoice, apply_payment, close_period, submit_invoice_write
+}
+use lanes.inventory.{StockItem, StockMove, receive_stock, issue_stock, submit_stock_move_write}
+use lanes.purchasing.{
+    PurchaseOrder, approve_po, order_po, receive_po_goods, three_way_match,
+    mark_po_billed, submit_po_write
+}
+use lanes.hr.{Employee, run_payroll, submit_hr_write}
+use lanes.manufacturing.{
+    BomLine, Bom, WorkOrder, bom_unit_cost_minor, start_work_order,
+    complete_work_order, yield_bps, submit_work_order_write
+}
+use lanes.project.{
+    Project, ProjectTask, start_task, log_task_hours, complete_task,
+    project_margin_minor, project_over_budget, submit_project_write
+}
+use lanes.support.{
+    Ticket, start_ticket, resolve_ticket, close_ticket, sla_breached,
+    open_ticket_count, breached_ticket_count, submit_ticket_write
+}
+use report.summary.{LaneKpi, kpi}
+use report.financials.{trial_balance, income_statement, balance_sheet}
+use web.routes.{routes_for, dispatch_for}
+use web.dashboard.{render_dashboard}
+
+fn main():
+    val lanes = erp_lanes()
+    val routes = routes_for(lanes)
+    assert lanes.length() == 12
+    assert routes.length() == 14
+
+    val tenant = Tenant { id: "tenant-erp-full", name: "Simple ERP Co" }
+    val op = Actor { id: 1, name: "Mina", role: "operator" }
+    val aud = Actor { id: 2, name: "Jae", role: "auditor" }
+    val op_sess = Session { token: "sess-op", user_id: 1, tenant_id: tenant.id, active: true }
+    val aud_sess = Session { token: "sess-aud", user_id: 2, tenant_id: tenant.id, active: true }
+    var used: [text] = []
+
+    # 1. Exercise guarded writes (accept + deny) across all 12 registered lanes
+    val crm_lead = Lead { id: 1, name: "Acme", account: "Acme", contact: "ops@acme.test", stage: "negotiation", value: 50000, next_action: "close" }
+    assert submit_lead_write(op_sess, tenant, op, crm_lead, "k-crm", used).ok
+    assert !submit_lead_write(aud_sess, tenant, aud, crm_lead, "k-crm-deny", used).ok
+
+    val res_rec = Reservation { id: 1, resource: "room-a", kind: "meeting", capacity: 10, booked: 2, status: "open", deposit: 0 }
+    assert submit_reservation_write(op_sess, tenant, op, res_rec, "k-res", used).ok
+    assert !submit_reservation_write(aud_sess, tenant, aud, res_rec, "k-res-deny", used).ok
+
+    val mkt_list = Listing { id: 1, seller_id: 1, sku: "COFFEE-PACK", title: "Coffee Pack", price: 2500, stock: 20, status: "active" }
+    assert submit_listing_write(op_sess, tenant, op, mkt_list, "k-mkt", used).ok
+    assert !submit_listing_write(aud_sess, tenant, aud, mkt_list, "k-mkt-deny", used).ok
+
+    var item_ids: [i64] = []
+    item_ids.push(1)
+    val rest_ord = TableOrder { id: 1, table_no: 4, item_ids: item_ids, status: "open", total: 3500 }
+    assert submit_order_write(op_sess, tenant, op, rest_ord, "k-rest", used).ok
+    assert !submit_order_write(aud_sess, tenant, aud, rest_ord, "k-rest-deny", used).ok
+
+    # Route dispatch check for a new ERP lane
+    assert dispatch_for(lanes, op_sess, tenant, op, "POST", "/api/projects", true, "k-route-proj", used).ok
+    assert !dispatch_for(lanes, aud_sess, tenant, aud, "POST", "/api/projects", true, "k-route-proj-deny", used).ok
+
+    # 2. Procure-to-Pay (P2P) + Inventory
+    val po0 = PurchaseOrder { id: 10, supplier_id: 1, sku: "BEANS", qty_ordered: 10, qty_received: 0, unit_cost_minor: 500, status: "draft" }
+    assert submit_po_write(lanes, op_sess, tenant, op, po0, "k-po", used).ok
+    assert !submit_po_write(lanes, aud_sess, tenant, aud, po0, "k-po-deny", used).ok
+    val po1 = receive_po_goods(order_po(approve_po(po0)), 10)
+    val match_res = three_way_match(po1, 10, 5000, 0)
+    assert match_res.matched
+    val po_billed = mark_po_billed(po1, match_res)
+    assert po_billed.status == "billed"
+
+    val mv = StockMove { id: 1, sku: "BEANS", from_warehouse: "VENDOR", to_warehouse: "MAIN", qty: 10, unit_cost_minor: 500, kind: "receipt" }
+    assert submit_stock_move_write(lanes, op_sess, tenant, op, mv, "k-inv", used).ok
+    assert !submit_stock_move_write(lanes, aud_sess, tenant, aud, mv, "k-inv-deny", used).ok
+    val stock0 = StockItem { id: 1, sku: "BEANS", name: "Coffee Beans", warehouse: "MAIN", on_hand: 0, reserved: 0, reorder_point: 2, unit_cost_minor: 0 }
+    val stock1 = receive_stock(stock0, 10, 500)
+    val stock2 = issue_stock(stock1, 4)
+    assert stock2.on_hand == 6
+
+    # 3. Manufacturing / MRP
+    var bom_lines: [BomLine] = []
+    bom_lines.push(BomLine { component_sku: "BEANS", qty_per_unit: 2, unit_cost_minor: 500 })
+    bom_lines.push(BomLine { component_sku: "BAG", qty_per_unit: 1, unit_cost_minor: 150 })
+    val bom = Bom { id: 1, finished_sku: "COFFEE-PACK", lines: bom_lines }
+    val bom_cost = bom_unit_cost_minor(bom)
+    val wo0 = WorkOrder { id: 1, finished_sku: "COFFEE-PACK", qty_planned: 10, qty_produced: 0, qty_scrap: 0, status: "planned" }
+    assert submit_work_order_write(lanes, op_sess, tenant, op, wo0, "k-mfg", used).ok
+    assert !submit_work_order_write(lanes, aud_sess, tenant, aud, wo0, "k-mfg-deny", used).ok
+    val wo_done = complete_work_order(start_work_order(wo0), 95, 5)
+    val y_bps = yield_bps(wo_done)
+
+    # 4. Order-to-Cash (O2C): Quote -> Sale -> AR Invoice -> Payment -> Period Close
+    val quote0 = Quote { id: 1, customer: "Acme", subtotal_minor: 20000, discount_bps: 1000, tax_rate_bps: 1000, status: "draft" }
+    val q_net = quote_net_total(quote0)
+    val quote1 = approve_quote(quote0)
+    val sale0 = convert_quote_to_sale(quote1, 1, "b2b")
+    assert submit_sale_write(op_sess, tenant, op, sale0, "k-sale", used).ok
+    assert !submit_sale_write(aud_sess, tenant, aud, sale0, "k-sale-deny", used).ok
+    val sale_paid = mark_paid(sale0)
+
+    val period_open = FiscalPeriod { code: "2026-11", closed: false }
+    val inv0 = Invoice { id: 1, party_name: "Acme", kind: "AR", subtotal_minor: sale0.subtotal, tax_minor: sale0.tax, paid_minor: 0, status: "draft", period: "2026-11" }
+    assert submit_invoice_write(lanes, op_sess, tenant, op, inv0, period_open, "k-acc", used).ok
+    assert !submit_invoice_write(lanes, aud_sess, tenant, aud, inv0, period_open, "k-acc-deny", used).ok
+    val inv_paid = apply_payment(issue_invoice(inv0), q_net)
+    assert inv_paid.status == "paid"
+
+    val period_closed = close_period(period_open)
+    assert !submit_invoice_write(lanes, op_sess, tenant, op, inv0, period_closed, "k-acc-closed", used).ok
+
+    # 5. Hire-to-Pay (HR & Payroll)
+    val emp1 = Employee { id: 1, name: "Ara", department: "Eng", role_title: "Lead", base_salary_minor: 300000, pto_balance_hours: 40, active: true }
+    val emp2 = Employee { id: 2, name: "Joon", department: "Ops", role_title: "Mgr", base_salary_minor: 200000, pto_balance_hours: 40, active: true }
+    assert submit_hr_write(lanes, op_sess, tenant, op, emp1, "k-hr", used).ok
+    assert !submit_hr_write(lanes, aud_sess, tenant, aud, emp1, "k-hr-deny", used).ok
+    var emps: [Employee] = []
+    emps.push(emp1)
+    emps.push(emp2)
+    val pr = run_payroll(1, "2026-11", emps, 2000)
+
+    # 6. Project Management
+    val proj = Project { id: 1, name: "ERP Rollout", customer: "Acme", budget_minor: 150000, billed_minor: 200000, cost_minor: 120000, status: "active" }
+    assert submit_project_write(lanes, op_sess, tenant, op, proj, "k-proj", used).ok
+    assert !submit_project_write(lanes, aud_sess, tenant, aud, proj, "k-proj-deny", used).ok
+    val task0 = ProjectTask { id: 1, project_id: 1, title: "Go-live", assignee: "Ara", estimated_hours: 8, logged_hours: 0, status: "todo" }
+    val task_done = complete_task(log_task_hours(start_task(task0), 8))
+    assert task_done.status == "done"
+    val proj_margin = project_margin_minor(proj)
+    val proj_over = project_over_budget(proj)
+
+    # 7. Support / Helpdesk
+    val t0 = Ticket { id: 1, customer: "Acme", subject: "POS printer offline", priority: "high", status: "open", sla_hours: 4, elapsed_hours: 6 }
+    assert submit_ticket_write(lanes, op_sess, tenant, op, t0, "k-sup", used).ok
+    assert !submit_ticket_write(lanes, aud_sess, tenant, aud, t0, "k-sup-deny", used).ok
+    var tlist_before: [Ticket] = []
+    tlist_before.push(t0)
+    val open_t = open_ticket_count(tlist_before)
+    val breached_t = breached_ticket_count(tlist_before)
+    val t_closed = close_ticket(resolve_ticket(start_ticket(t0)))
+    assert !sla_breached(t_closed)
+
+    # 8. Accounting Journal & Financial Statements
+    var entries: [JournalEntry] = []
+    entries.push(journal_for_vendor_bill(1, "USD", 5000, true))
+    entries.push(journal_for_vendor_payment(2, "USD", 5000))
+    entries.push(journal_for_invoice(3, "USD", sale0.subtotal, sale0.tax))
+    entries.push(journal_for_payment_received(4, "USD", q_net))
+    entries.push(journal_for_cogs(5, "USD", 2000))
+    entries.push(journal_for_payroll(6, "USD", pr.gross_minor, pr.tax_withheld_minor))
+    for e in entries:
+        assert posting_balanced(e)
+
+    val tb = trial_balance(entries, "USD")
+    val is_stmt = income_statement(entries, "USD")
+    val bs = balance_sheet(entries, "USD")
+    assert tb.balanced
+    assert bs.balanced
+
+    # 9. Durable EventLog persistence & restore parity
+    var log = new_event_log()
+    log = append(log, "purchasing.write", po_billed.id, "po=billed")
+    log = append(log, "inventory.write", mv.id, "sku=BEANS qty=10")
+    log = append(log, "manufacturing.write", wo_done.id, "yield_bps={y_bps}")
+    log = append(log, "sale.write", sale_paid.id, "net={q_net}")
+    log = append(log, "accounting.write", inv_paid.id, "status=paid")
+    log = append(log, "hr.write", pr.id, "gross={pr.gross_minor}")
+    log = append(log, "project.write", proj.id, "margin={proj_margin}")
+    log = append(log, "support.write", t_closed.id, "status=closed")
+
+    dir_create_all("build")
+    val log_path = "build/simple_erp_full_suite.log"
+    assert save_log(log_path, log)
+    val reloaded = load_log(log_path)
+    val parity = restore_parity(log, reloaded)
+    assert parity
+    assert event_count(reloaded) == 8
+
+    # 10. 12-lane HTML KPI dashboard
+    var kpis: [LaneKpi] = []
+    kpis.push(kpi("crm", 1, 1, weighted_pipeline_value([crm_lead])))
+    kpis.push(kpi("reservation", 1, 1, 2000))
+    kpis.push(kpi("sale", 1, 1, q_net))
+    kpis.push(kpi("market", 1, 1, 5000))
+    kpis.push(kpi("restaurant", 1, 1, 3500))
+    kpis.push(kpi("accounting", 1, 2, q_net))
+    kpis.push(kpi("inventory", 1, 1, stock2.on_hand * stock2.unit_cost_minor))
+    kpis.push(kpi("purchasing", 1, 1, 5000))
+    kpis.push(kpi("hr", 1, 1, pr.net_minor))
+    kpis.push(kpi("manufacturing", 1, 1, bom_cost))
+    kpis.push(kpi("project", 1, 1, proj_margin))
+    kpis.push(kpi("support", 1, 1, 0))
+    val html = render_dashboard("Simple ERP Baseline Suite", kpis)
+    assert html.contains("data-lane=\"accounting\"")
+    assert html.contains("data-lane=\"manufacturing\"")
+    assert html.contains("data-lane=\"project\"")
+    assert html.contains("data-lane=\"support\"")
+
+    print "erp-suite-ok lanes={lanes.length()} routes={routes.length()}"
+    print "o2c-ok quote_net={q_net} paid={sale_paid.paid}"
+    print "p2p-ok po_status={po_billed.status} match={match_res.matched}"
+    print "mrp-ok bom_cost={bom_cost} yield_bps={y_bps}"
+    print "hr-ok payroll_gross={pr.gross_minor} payroll_net={pr.net_minor}"
+    print "project-ok margin={proj_margin} over_budget={proj_over}"
+    print "support-ok open={open_t} breached={breached_t} closed_after={t_closed.status == \"closed\"}"
+    print "financials-ok tb_balanced={tb.balanced} bs_balanced={bs.balanced} net_income={is_stmt.net_income_minor}"
+    print "durability-ok restore_parity={parity}"
+    print "dashboard-ok lanes={kpis.length()}"

@@ -1,0 +1,145 @@
+"""MIR static types for unannotated, runtime module binary initializers."""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering.MirLowering
+
+fn static_type_label(source: text, wanted: text) -> text:
+    val path = "unfolded_module_binary_static_type_fixture.spl"
+    val parsed = parse_full_frontend(source, path, path, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(path)
+    val hir = hir_lowering.lower_module(parsed)
+    expect(hir_lowering.errors.len()).to_equal(0)
+
+    var lowering = MirLowering.new(hir.symbols)
+    for constant in hir.constants.values():
+        lowering.lower_const(constant)
+    for constant in hir.constants.values():
+        lowering.lower_static(constant)
+    expect(lowering.errors.len()).to_equal(0)
+
+    for static_ in lowering.builder.module.statics.values():
+        if static_.name.ends_with("__" + wanted) or static_.name == wanted:
+            match static_.type_.kind:
+                case MirTypeKind.I64: return "i64"
+                case MirTypeKind.U32: return "u32"
+                case MirTypeKind.F64: return "f64"
+                case MirTypeKind.Bool: return "bool"
+                case MirTypeKind.Opaque(name): return "opaque:" + name
+                case _: return "other"
+    "missing"
+
+fn static_error_report(source: text) -> text:
+    val path = "unfolded_module_binary_static_error_fixture.spl"
+    val parsed = parse_full_frontend(source, path, path, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(path)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    for constant in hir.constants.values():
+        lowering.lower_const(constant)
+    for constant in hir.constants.values():
+        lowering.lower_static(constant)
+    var report = ""
+    for error in lowering.errors:
+        report = report + error.message + "\n"
+    report
+
+describe "unfolded module binary static type inference":
+    it "keeps unannotated integer arithmetic numeric before runtime initialization":
+        val source = "const BASE = 10\nvar DERIVED = BASE + 5\n"
+        expect(static_type_label(source, "DERIVED")).to_equal("i64")
+        val chained = "const BASE = 10\nvar FIRST = BASE + 5\nvar SECOND = FIRST + 5\n"
+        expect(static_type_label(chained, "SECOND")).to_equal("i64")
+
+    it "preserves folded arithmetic and adjacent numeric kinds":
+        expect(static_type_label("var FOLDED = 2 + 3\n", "FOLDED")).to_equal("i64")
+        expect(static_type_label("const BASE = 1.5\nvar FLOAT_DERIVED = BASE + 0.5\n", "FLOAT_DERIVED")).to_equal("f64")
+        expect(static_type_label("const BASE: u32 = 10\nvar NARROW_DERIVED: u32 = BASE + 5\n", "NARROW_DERIVED")).to_equal("u32")
+
+    it "keeps genuine text and comparisons out of numeric inference":
+        expect(static_type_label("const BASE = \"a\"\nvar TEXT_DERIVED = BASE + \"b\"\n", "TEXT_DERIVED")).to_equal("opaque:str")
+        expect(static_type_label("const BASE = 10\nvar IS_LARGER = BASE + 5 > 12\n", "IS_LARGER")).to_equal("bool")
+        expect(static_type_label("const LEFT = true\nconst RIGHT = false\nvar BOTH = LEFT and RIGHT\n", "BOTH")).to_equal("bool")
+
+    it "types a comparison of a null-coalesced optional call as bool":
+        # Shape of src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_helpers.spl:80
+        # (`val X = (env_get("...") ?? "") == "1"`), which stage2 rejected.
+        val prelude = "fn lookup(name: text) -> text?:\n    nil\n"
+        val compared = prelude + "val TRACE_ON = (lookup(\"TRACE\") ?? \"\") == \"1\"\n"
+        expect(static_type_label(compared, "TRACE_ON")).to_equal("bool")
+        val differs = prelude + "val UPLOAD_U32 = (lookup(\"UPLOAD\") ?? \"\") != \"u32\"\n"
+        expect(static_type_label(differs, "UPLOAD_U32")).to_equal("bool")
+        val combined = prelude + "val BOTH_ON = (lookup(\"A\") ?? \"\") == \"1\" and (lookup(\"B\") ?? \"\") == \"1\"\n"
+        expect(static_type_label(combined, "BOTH_ON")).to_equal("bool")
+        val either = prelude + "val EITHER_ON = (lookup(\"A\") ?? \"\") == \"1\" or (lookup(\"B\") ?? \"\") == \"1\"\n"
+        expect(static_type_label(either, "EITHER_ON")).to_equal("bool")
+        val ordered = prelude + "val COUNT_BIG = (lookup(\"N\") ?? \"\") > \"5\"\n"
+        expect(static_type_label(ordered, "COUNT_BIG")).to_equal("bool")
+
+    it "keeps genuinely unresolved binary initializers diagnostic":
+        val errors = static_error_report("var UNKNOWN = missing_value + 5\n")
+        expect(errors).to_contain("cannot derive module static type from unresolved binary initializer")
+        # A coalesce whose fallback is itself underivable proves nothing.
+        val coalesced = static_error_report("fn lookup(name: text) -> text?:\n    nil\nval UNKNOWN_EQ = (lookup(\"A\") ?? missing_value) == \"1\"\n")
+        expect(coalesced).to_contain("cannot derive module static type from unresolved binary initializer")
+
+    it "never gives a standalone coalesce a guessed static slot":
+        # Value lowering of `??` takes its type from the LEFT inner type, which
+        # this pass cannot see; the fallback's type must not become the slot.
+        val standalone = "fn lookup(name: text) -> text?:\n    nil\nval TRACE_NAME = lookup(\"TRACE\") ?? \"\"\n"
+        val report = static_error_report(standalone)
+        if not report.contains("cannot derive module static type"):
+            expect(static_type_label(standalone, "TRACE_NAME")).to_equal("missing")
+
+fn module_lowering_static_report(source: text, wanted: text) -> text:
+    # Drives the production `lower_module` loop rather than the two explicit
+    # passes above, so the registration/typing order is the compiler's own.
+    val path = "unfolded_module_binary_static_order_fixture.spl"
+    val parsed = parse_full_frontend(source, path, path, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(path)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var report = ""
+    for error in lowering.errors:
+        report = report + "error:" + error.message + "\n"
+    for static_ in mir.statics.values():
+        if static_.name.ends_with("__" + wanted) or static_.name == wanted:
+            match static_.type_.kind:
+                case MirTypeKind.I64: report = report + "static:i64"
+                case _: report = report + "static:other"
+    report
+
+describe "unfolded module binary static typing is order independent":
+    it "types a difference of two annotated module vars through lower_module":
+        # Shape of src/compiler/10.frontend/core/test_core.spl:286, which the
+        # stage2 compiler rejected when `passed` was visited before its operands.
+        val source = "var executed: i64 = 0\nvar failed: i64 = 0\nval passed = executed - failed\n"
+        val report = module_lowering_static_report(source, "passed")
+        expect(report.contains("cannot derive module static type")).to_be(false)
+        expect(report).to_contain("static:i64")
+
+    it "types a dependent static that is visited before its operands":
+        # The constants table is not iterated in source order (the seed walks
+        # it by name), so the dependent binding sorts ahead of both operands.
+        val late = "var zz_first: i64 = 1\nvar zz_second: i64 = 2\nval aa_total = zz_first + zz_second\n"
+        val late_report = module_lowering_static_report(late, "aa_total")
+        expect(late_report.contains("cannot derive module static type")).to_be(false)
+        expect(late_report).to_contain("static:i64")
+
+describe "unfolded module binary static typing through null coalescing":
+    it "types an env-flag comparison over a text coalesce as bool":
+        # Shape of src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_helpers.spl:80
+        # (`val FLAG = (env_get("X") ?? "") == "1"`), rejected by stage2 MIR.
+        val source = "fn lookup_flag(name: text) -> text?:\n    nil\nval FLAG_ON = (lookup_flag(\"X\") ?? \"\") == \"1\"\n"
+        expect(static_type_label(source, "FLAG_ON")).to_equal("bool")
+
+    it "keeps a numeric coalesce default from overriding an unknown optional payload":
+        # `?? 0` must not guess i64 when the optional's payload is unproven:
+        # an f64? payload with an int-literal default would be relabeled.
+        val errors = static_error_report("var UNKNOWN = (missing_value ?? 0) + 1\n")
+        expect(errors).to_contain("cannot derive module static type from unresolved binary initializer")

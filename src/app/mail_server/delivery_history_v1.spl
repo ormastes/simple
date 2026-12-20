@@ -1,0 +1,316 @@
+# Durable bounded per-recipient history. The service owns a private trusted
+# directory and authenticates all callers before using this local writer.
+# Each transition is replayed through the existing pure state owner.
+use app.mail_server.delivery_state_v1.*
+use app.mail_server.spool_admission_v1.mail_spool_load_admission_v1
+use std.common.crypto.sha256.sha256_text
+use std.common.sdn.value.SdnValue
+use std.common.sdn.strict_v1.sdn_parse_strict_bytes_v1
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_publish_noreplace, file_read_regular_no_follow_bounded_bytes, file_atomic_write_bytes_durable, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
+# Existing checked resource-wrapper owner; see the recorded missing facade origin.
+use std.nogc_sync_mut.sffi.io.{file_lock_acquire}
+use std.io_runtime.file_exists
+use std.nogc_sync_mut.io.time_ops.time_sample_unix_micros_or_failure
+
+val MAIL_HISTORY_EVENT_MAX_V1: i64 = 256
+val MAIL_HISTORY_WIRE_MAX_V1: i64 = 1048576
+
+pub enum MailHistoryOperationV1:
+    Lease
+    Boundary
+    Response
+    Lost
+    Expired
+
+pub enum MailHistoryPhaseV1:
+    NoPhase
+    Envelope
+    FinalData
+
+pub struct MailHistoryEventV1:
+    event_id: text
+    operation: MailHistoryOperationV1
+    worker: MailDeliveryWorkerV1
+    generation: MailDeliveryGenerationV1
+    at: MailDeliveryClockV1
+    expires: MailDeliveryClockV1
+    retry_at: MailDeliveryClockV1
+    phase: MailHistoryPhaseV1
+    code: MailSmtpCodeV1
+    observation: MailDeliveryObservationV1
+
+pub struct MailDeliveryHistoryV1:
+    record: MailDeliveryRecordV1
+    events: [MailHistoryEventV1]
+    revision: text
+
+pub struct MailHistoryEventCountV1:
+    value: i64
+
+# Reserve a settlement slot before admitting a lease or a DATA boundary.
+# Capacity is evidence retention, never a reason to lose a final outcome.
+@allow(primitive_api) # capacity admission is a boolean predicate
+pub fn mail_history_capacity_allows_v1(count: MailHistoryEventCountV1, operation: MailHistoryOperationV1) -> bool:
+    if count.value < 0 or count.value > MAIL_HISTORY_EVENT_MAX_V1: return false
+    val needed = match operation:
+        case MailHistoryOperationV1.Lease: 3
+        case MailHistoryOperationV1.Boundary: 2
+        case _: 1
+    MAIL_HISTORY_EVENT_MAX_V1 - count.value >= needed
+
+pub enum MailHistoryDispositionV1:
+    Applied
+    Replayed
+
+pub struct MailHistoryCommitV1:
+    history: MailDeliveryHistoryV1
+    disposition: MailHistoryDispositionV1
+
+fn _history_text_valid(value: text, maximum: i64) -> bool:
+    if value.byte_len() < 1 or value.byte_len() > maximum or value.trim() == "": return false
+    for i in 0..value.byte_len():
+        val byte = value.byte_at(i)
+        if byte < 32 or byte == 127: return false
+    true
+
+fn _operation_text(op: MailHistoryOperationV1) -> text:
+    match op:
+        case MailHistoryOperationV1.Lease: "lease"
+        case MailHistoryOperationV1.Boundary: "boundary"
+        case MailHistoryOperationV1.Response: "response"
+        case MailHistoryOperationV1.Lost: "lost"
+        case MailHistoryOperationV1.Expired: "expired"
+
+fn _phase_text(phase: MailHistoryPhaseV1) -> text:
+    match phase:
+        case MailHistoryPhaseV1.NoPhase: "none"
+        case MailHistoryPhaseV1.Envelope: "envelope"
+        case MailHistoryPhaseV1.FinalData: "final-data"
+
+fn _event_value(event: MailHistoryEventV1) -> SdnValue:
+    val row: Dict<text, SdnValue> = {"id": SdnValue.String(event.event_id),
+        "operation": SdnValue.String(_operation_text(event.operation)),
+        "worker": SdnValue.String(event.worker.value), "generation": SdnValue.Int(event.generation.value),
+        "at": SdnValue.Int(event.at.value), "expires": SdnValue.Int(event.expires.value),
+        "retryAt": SdnValue.Int(event.retry_at.value), "phase": SdnValue.String(_phase_text(event.phase)),
+        "code": SdnValue.Int(event.code.value), "observation": SdnValue.String(event.observation.value)}
+    SdnValue.Dict(row)
+
+fn _text(row: SdnValue, key: text) -> Result<text, text>:
+    match row.get(key):
+        case Some(SdnValue.String(value)): Ok(value)
+        case _: Err("history text field missing")
+
+fn _number(row: SdnValue, key: text) -> Result<i64, text>:
+    match row.get(key):
+        case Some(SdnValue.Int(value)): Ok(value)
+        case _: Err("history integer field missing")
+
+fn _event_decode(row: SdnValue) -> Result<MailHistoryEventV1, text>:
+    val operation_name = _text(row, "operation")?
+    val operation = match operation_name:
+        case "lease": MailHistoryOperationV1.Lease
+        case "boundary": MailHistoryOperationV1.Boundary
+        case "response": MailHistoryOperationV1.Response
+        case "lost": MailHistoryOperationV1.Lost
+        case "expired": MailHistoryOperationV1.Expired
+        case _: return Err("history operation invalid")
+    val phase_name = _text(row, "phase")?
+    val phase = match phase_name:
+        case "none": MailHistoryPhaseV1.NoPhase
+        case "envelope": MailHistoryPhaseV1.Envelope
+        case "final-data": MailHistoryPhaseV1.FinalData
+        case _: return Err("history phase invalid")
+    val id = _text(row, "id")?
+    val worker = _text(row, "worker")?
+    val generation = _number(row, "generation")?
+    val at = _number(row, "at")?
+    val expires = _number(row, "expires")?
+    val retry = _number(row, "retryAt")?
+    val code = _number(row, "code")?
+    val observation = _text(row, "observation")?
+    Ok(MailHistoryEventV1(event_id: id, operation: operation,
+        worker: MailDeliveryWorkerV1(value: worker),
+        generation: MailDeliveryGenerationV1(value: generation),
+        at: MailDeliveryClockV1(value: at),
+        expires: MailDeliveryClockV1(value: expires),
+        retry_at: MailDeliveryClockV1(value: retry),
+        phase: phase, code: MailSmtpCodeV1(value: code),
+        observation: MailDeliveryObservationV1(value: observation)))
+
+fn _event_fields_bounded(event: MailHistoryEventV1) -> bool:
+    _history_text_valid(event.event_id, 256) and
+        (event.worker.value == "" or _history_text_valid(event.worker.value, 256)) and
+        (event.observation.value == "" or _history_text_valid(event.observation.value, 512))
+
+fn _apply_event(record: MailDeliveryRecordV1, event: MailHistoryEventV1,
+        prior_at: MailDeliveryClockV1) -> Result<MailDeliveryRecordV1, text>:
+    if not _event_fields_bounded(event) or event.at.value < prior_at.value or event.at.value < 0:
+        return Err("history identity or clock invalid")
+    val lease = MailDeliveryLeaseV1(delivery_id: record.delivery_id, worker: event.worker, generation: event.generation)
+    val no_phase = _phase_text(event.phase) == "none"
+    match event.operation:
+        case MailHistoryOperationV1.Lease:
+            if record.generation.value == 9223372036854775807 or event.generation.value != record.generation.value + 1 or not no_phase or event.code.value != 0 or event.retry_at.value != 0 or event.observation.value != "":
+                return Err("noncanonical lease event")
+            mail_delivery_lease_v1(record, event.worker, event.at, event.expires)
+        case MailHistoryOperationV1.Boundary:
+            if not no_phase or event.code.value != 0 or event.expires.value != 0 or event.retry_at.value != 0 or event.observation.value != "":
+                return Err("noncanonical boundary event")
+            mail_delivery_begin_submission_v1(record, lease, event.at)
+        case MailHistoryOperationV1.Response:
+            if event.expires.value != 0 or no_phase: return Err("noncanonical response event")
+            if (event.code.value < 400 or event.code.value >= 500) and event.retry_at.value != 0:
+                return Err("retry clock only for temporary response")
+            val phase = if _phase_text(event.phase) == "envelope": MailSmtpResponsePhaseV1.Envelope else: MailSmtpResponsePhaseV1.FinalData
+            mail_delivery_response_v1(record, lease, event.at, phase, event.code, event.observation, event.retry_at)
+        case MailHistoryOperationV1.Lost:
+            if event.expires.value != 0 or event.code.value != 0 or not no_phase:
+                return Err("noncanonical lost event")
+            if record.state == MailDeliveryStateV1.Submitting and event.retry_at.value != 0: return Err("uncertain event cannot request retry")
+            mail_delivery_lost_v1(record, lease, event.at, event.observation, event.retry_at)
+        case MailHistoryOperationV1.Expired:
+            if event.worker.value != "" or event.generation.value != record.generation.value or event.expires.value != 0 or event.code.value != 0 or not no_phase:
+                return Err("noncanonical expiry event")
+            if record.state == MailDeliveryStateV1.Submitting and event.retry_at.value != 0: return Err("uncertain event cannot request retry")
+            mail_delivery_recover_expired_v1(record, event.at, event.observation, event.retry_at)
+
+fn _history_wire(initial: MailDeliveryRecordV1, events: [MailHistoryEventV1]) -> text:
+    var rows: [SdnValue] = []
+    for event in events: rows.push(_event_value(event))
+    val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1),
+        "message": SdnValue.String(initial.message_id.value), "delivery": SdnValue.String(initial.delivery_id.value),
+        "recipient": SdnValue.String(initial.recipient.value), "payload": SdnValue.String(initial.payload_digest.value),
+        "admittedAt": SdnValue.Int(initial.next_attempt_at.value), "events": SdnValue.Array(rows)}
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+fn _wire_equal(bytes: [u8], wire: text) -> bool:
+    if bytes.len() != wire.byte_len(): return false
+    for i in 0..bytes.len():
+        if bytes[i].to_i64() != wire.byte_at(i): return false
+    true
+
+fn _decode_history(initial: MailDeliveryRecordV1, bytes: [u8]) -> Result<MailDeliveryHistoryV1, text>:
+    val decoded = sdn_parse_strict_bytes_v1(bytes, SdnStrictLimitsV1(max_source_bytes: MAIL_HISTORY_WIRE_MAX_V1,
+        max_depth: 4, max_nodes: 15 + 21 * MAIL_HISTORY_EVENT_MAX_V1, max_rows: 0, max_cells: 0, max_columns: 16))
+    if decoded.is_err(): return Err("history syntax invalid")
+    val root = decoded.unwrap().value
+    val rows = match root.get("events"):
+        case Some(SdnValue.Array(values)): values
+        case _: return Err("history events missing")
+    if rows.len() > MAIL_HISTORY_EVENT_MAX_V1: return Err("history event bound")
+    var events: [MailHistoryEventV1] = []
+    var ids: [text] = []
+    var current = initial
+    var prior = initial.next_attempt_at
+    for row in rows:
+        val event = _event_decode(row)?
+        if ids.contains(event.event_id): return Err("duplicate history identity")
+        ids.push(event.event_id)
+        if not mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: events.len()), event.operation):
+            return Err("history capacity reservation")
+        current = _apply_event(current, event, prior)?
+        prior = event.at
+        events.push(event)
+    val wire = _history_wire(initial, events)
+    if not _wire_equal(bytes, wire): return Err("history identity or canonical bytes mismatch")
+    Ok(MailDeliveryHistoryV1(record: current, events: events, revision: sha256_text(wire)))
+
+fn _initial(root: text, message: MailMessageIdV1, delivery: MailDeliveryIdV1) -> Result<MailDeliveryRecordV1, text>:
+    val admitted = mail_spool_load_admission_v1(root, message)?
+    for row in admitted.deliveries:
+        if row.delivery_id.value == delivery.value: return Ok(row)
+    Err("delivery not admitted")
+
+fn _history_path(root: text, message: MailMessageIdV1, delivery: MailDeliveryIdV1) -> text:
+    val framed = message.value.byte_len().to_text() + ":" + message.value + delivery.value.byte_len().to_text() + ":" + delivery.value
+    root + "/delivery-" + sha256_text(framed) + ".sdn"
+
+fn _publish_initial(root: text, path: text, wire: text) -> Result<bool, text>:
+    val stage = secure_temp_dir(root, "mail-history-stage-")?
+    val staged = stage + "/history.sdn"
+    if not file_create_exclusive(staged, wire) or not file_fsync(staged):
+        dir_remove(stage, true)
+        return Err("history initial staging failed")
+    val published = file_publish_noreplace(staged, path)
+    dir_remove(stage, true)
+    published
+
+fn _open_locked(root: text, path: text, initial: MailDeliveryRecordV1) -> Result<MailDeliveryHistoryV1, text>:
+    val anchor = path + ".initial"
+    val initial_wire = _history_wire(initial, [])
+    if not file_exists(path):
+        # A missing current snapshot is not an invitation to restart delivery
+        # from Pending if an initial history was previously acknowledged.
+        if file_exists(anchor): return Err("history snapshot missing")
+        val published = _publish_initial(root, path, initial_wire)?
+    val raw = file_read_regular_no_follow_bounded_bytes(path, MAIL_HISTORY_WIRE_MAX_V1)?
+    val history = _decode_history(initial, raw)?
+    if not file_exists(anchor):
+        # Recovery after first snapshot publication but before its marker.
+        if history.events.len() != 0: return Err("history initial marker missing")
+        val published = _publish_initial(root, anchor, initial_wire)?
+    val marker = file_read_regular_no_follow_bounded_bytes(anchor, MAIL_HISTORY_WIRE_MAX_V1)?
+    if not _wire_equal(marker, initial_wire): return Err("history initial marker mismatch")
+    # A prior directory flush could have failed. Re-establish all barriers
+    # before reporting a usable current revision after restart.
+    if not file_fsync(path) or not file_fsync(anchor) or not directory_fsync(root): return Err("history durability uncertain")
+    Ok(history)
+
+pub fn mail_delivery_history_open_v1(root: text, message: MailMessageIdV1, delivery: MailDeliveryIdV1) -> Result<MailDeliveryHistoryV1, text>:
+    if not dir_is_real_no_follow(root) or not _history_text_valid(message.value, 256) or not _history_text_valid(delivery.value, 256):
+        return Err("invalid history lookup")
+    val initial = _initial(root, message, delivery)?
+    val path = _history_path(root, message, delivery)
+    val guard = match file_lock_acquire(path + ".lock", 5):
+        case Some(lock): lock
+        case None: return Err("history writer busy or unavailable")
+    val result = _open_locked(root, path, initial)
+    guard.close()
+    result
+
+fn _commit_locked(root: text, path: text, initial: MailDeliveryRecordV1, expected_revision: text, event: MailHistoryEventV1) -> Result<MailHistoryCommitV1, text>:
+    if not _event_fields_bounded(event): return Err("history event field bound")
+    val current = _open_locked(root, path, initial)?
+    val encoded = sdn_encode_canonical(_event_value(event))
+    for previous in current.events:
+        if previous.event_id == event.event_id:
+            if sdn_encode_canonical(_event_value(previous)) != encoded: return Err("event identity conflict")
+            return Ok(MailHistoryCommitV1(history: current, disposition: MailHistoryDispositionV1.Replayed))
+    if expected_revision != current.revision: return Err("stale history revision")
+    if not mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: current.events.len()), event.operation):
+        return Err("history capacity reservation")
+    val prior = if current.events.len() == 0: initial.next_attempt_at else: current.events[current.events.len() - 1].at
+    val updated = _apply_event(current.record, event, prior)?
+    var events = current.events
+    events.push(event)
+    val wire = _history_wire(initial, events)
+    if wire.byte_len() > MAIL_HISTORY_WIRE_MAX_V1: return Err("history wire capacity")
+    # Retrospective observations may predate this write, but a new lease or
+    # submission intent must still be current at the actual publication.
+    val live_effect = _operation_text(event.operation) == "lease" or _operation_text(event.operation) == "boundary"
+    val before = time_sample_unix_micros_or_failure()
+    if before < 0 or event.at.value > before: return Err("history clock unavailable or future event")
+    if live_effect and before >= updated.expires_at.value: return Err("history effect fence expired")
+    if not file_is_regular_no_follow(path) or not file_atomic_write_bytes_durable(path, wire.bytes()) or not directory_fsync(root):
+        return Err("history commit uncertain")
+    if live_effect:
+        val after = time_sample_unix_micros_or_failure()
+        if after < before or after >= updated.expires_at.value:
+            return Err("history committed but effect fence no longer current")
+    Ok(MailHistoryCommitV1(history: MailDeliveryHistoryV1(record: updated, events: events, revision: sha256_text(wire)), disposition: MailHistoryDispositionV1.Applied))
+
+pub fn mail_delivery_history_commit_v1(root: text, message: MailMessageIdV1, delivery: MailDeliveryIdV1, expected_revision: text, event: MailHistoryEventV1) -> Result<MailHistoryCommitV1, text>:
+    if not dir_is_real_no_follow(root) or not _history_text_valid(message.value, 256) or not _history_text_valid(delivery.value, 256):
+        return Err("invalid history lookup")
+    val initial = _initial(root, message, delivery)?
+    val path = _history_path(root, message, delivery)
+    val guard = match file_lock_acquire(path + ".lock", 5):
+        case Some(lock): lock
+        case None: return Err("history writer busy or unavailable")
+    val result = _commit_locked(root, path, initial, expected_revision, event)
+    guard.close()
+    result

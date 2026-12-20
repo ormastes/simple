@@ -1,0 +1,188 @@
+# host_path_local_root_valid -- the security boundary for locally walked
+# private roots (local authority policy root, controller dispatch host root).
+#
+# Reproducer: bug orchestrator_validators_require_slash_rooted_paths_windows_2026-12-12.
+# On Windows secure_temp_dir returns `C:/Users/.../Temp/x-<hex>`, which the old
+# validators refused as `local-policy-root-invalid` / `dispatch-host-root-invalid`
+# because they demanded a leading "/".
+#
+# Prevention: only the canonical drive form `X:/a/b` is admitted on Windows;
+# every relative, drive-relative, UNC, device, ADS, traversal and alias spelling
+# stays rejected, and the POSIX contract is unchanged (asserted via the `_for`
+# seam so both branches run on every host).
+#
+# Backslashes are built from a STANDALONE "\\" literal (the lexer drops an
+# embedded backslash escape; see host_path_spec.spl method note 2).
+
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true}
+use std.common.fs.host_path.{host_path_local_root_valid_for, host_path_local_root_prefixes_for,
+    host_path_local_root_valid, host_is_windows_host}
+use std.nogc_sync_mut.io.local_authority_policy_v1.local_authority_policy_load_v1
+use std.nogc_sync_mut.io.file_ops.secure_temp_dir
+use std.nogc_sync_mut.orchestration.controller_dispatch_config_v1.{ControllerDispatchConfigV1,
+    controller_dispatch_config_encode_v1, controller_dispatch_config_decode_v1}
+
+val BS = "\\"
+val PIN = "a".repeat(64)
+
+fn dispatch_config_with_root(root: text) -> ControllerDispatchConfigV1:
+    ControllerDispatchConfigV1(controller_id: "controller", controller_epoch: 1, target: "local-inprocess",
+        host_root: root, host_authority_id: "host-authority", provider_identity_digest: "e".repeat(64),
+        authority_policy_digest: "f".repeat(64))
+
+fn win_ok(path: text) -> bool:
+    host_path_local_root_valid_for(path, "windows")
+
+fn posix_ok(path: text) -> bool:
+    host_path_local_root_valid_for(path, "linux")
+
+describe "host_path_local_root_valid_for on Windows":
+    it "accepts the canonical drive-absolute form":
+        step("Accepts the canonical drive-absolute form")
+        assert_true(win_ok("C:/Users/me/AppData/Local/Temp/root-0f"))
+        assert_true(win_ok("d:/srv/simple"))
+        assert_true(win_ok("C:/a"))
+
+    it "rejects the drive root, drive-relative and relative spellings":
+        step("Rejects the drive root, drive-relative and relative spellings")
+        assert_equal(win_ok("C:/"), false)
+        assert_equal(win_ok("C:"), false)
+        assert_equal(win_ok("C:x"), false)
+        assert_equal(win_ok("C:x/y"), false)
+        assert_equal(win_ok("x/y"), false)
+        assert_equal(win_ok("1:/x"), false)
+        assert_equal(win_ok(""), false)
+
+    it "rejects slash-rooted paths that are current-drive-relative or aliased":
+        step("Rejects slash-rooted paths that are current-drive-relative or aliased")
+        assert_equal(win_ok("/tmp/x"), false)
+        assert_equal(win_ok("/c/x"), false)
+        assert_equal(win_ok("/var/lib/simple"), false)
+
+    it "rejects every backslash, UNC and device spelling":
+        step("Rejects every backslash, UNC and device spelling")
+        assert_equal(win_ok("C:" + BS + "Users" + BS + "me"), false)
+        assert_equal(win_ok("C:/Users" + BS + "me"), false)
+        assert_equal(win_ok(BS + BS + "server" + BS + "share" + BS + "x"), false)
+        assert_equal(win_ok(BS + BS + "?" + BS + "C:" + BS + "x"), false)
+        assert_equal(win_ok(BS + BS + "." + BS + "C:" + BS + "x"), false)
+        assert_equal(win_ok("//server/share/x"), false)
+        assert_equal(win_ok("//?/C:/x"), false)
+        assert_equal(win_ok("//./C:/x"), false)
+
+    it "rejects traversal, empty components and trailing separators":
+        step("Rejects traversal, empty components and trailing separators")
+        assert_equal(win_ok("C:/a/../b"), false)
+        assert_equal(win_ok("C:/a/./b"), false)
+        assert_equal(win_ok("C:/.."), false)
+        assert_equal(win_ok("C:/a//b"), false)
+        assert_equal(win_ok("C:/a/"), false)
+        assert_equal(win_ok("C://a"), false)
+
+    it "rejects ADS colons, reserved characters and control bytes":
+        step("Rejects ADS colons, reserved characters and control bytes")
+        assert_equal(win_ok("C:/a/b:stream"), false)
+        assert_equal(win_ok("C:/a/C:/b"), false)
+        assert_equal(win_ok("C:/a/b*"), false)
+        assert_equal(win_ok("C:/a/b?"), false)
+        assert_equal(win_ok("C:/a/<b>"), false)
+        assert_equal(win_ok("C:/a/b|c"), false)
+        assert_equal(win_ok("C:/a/" + "\"" + "b"), false)
+        assert_equal(win_ok("C:/a/b" + "\t" + "c"), false)
+        assert_equal(win_ok("C:/a" + "\n" + "b"), false)
+        assert_equal(win_ok("C:/a" + "\r" + "b"), false)
+        assert_equal(win_ok("C:/a" + "\0" + "b"), false)
+
+    it "rejects trailing dot or space aliases and DOS device names":
+        step("Rejects trailing dot or space aliases and DOS device names")
+        assert_equal(win_ok("C:/a./b"), false)
+        assert_equal(win_ok("C:/a /b"), false)
+        assert_equal(win_ok("C:/a/NUL"), false)
+        assert_equal(win_ok("C:/a/con.txt"), false)
+        assert_equal(win_ok("C:/a/Com1"), false)
+        assert_equal(win_ok("C:/a/lpt9.log"), false)
+        assert_equal(win_ok("C:/a/aux /b"), false)
+        assert_equal(win_ok("C:/a/CONOUT$"), false)
+        assert_true(win_ok("C:/a/console"))
+        assert_true(win_ok("C:/a/com10"))
+        assert_true(win_ok("C:/a/.hidden"))
+
+    it "rejects over-long input":
+        step("Rejects over-long input")
+        assert_equal(win_ok("C:/" + "a".repeat(4094)), false)
+        assert_true(win_ok("C:/" + "a".repeat(4093)))
+
+describe "host_path_local_root_valid_for on POSIX is unchanged":
+    it "accepts slash-rooted paths and keeps backslash a legal byte":
+        step("Accepts slash-rooted paths and keeps backslash a legal byte")
+        assert_true(posix_ok("/tmp/root-0f"))
+        assert_true(posix_ok("/home/a" + BS + "b"))
+        assert_true(posix_ok("/a/b:c"))
+
+    it "rejects drive forms, relative paths, root and traversal":
+        step("Rejects drive forms, relative paths, root and traversal")
+        assert_equal(posix_ok("C:/Users/me"), false)
+        assert_equal(posix_ok("relative/x"), false)
+        assert_equal(posix_ok("/"), false)
+        assert_equal(posix_ok("/a/"), false)
+        assert_equal(posix_ok("/a//b"), false)
+        assert_equal(posix_ok("/a/../b"), false)
+        assert_equal(posix_ok("/a/./b"), false)
+        assert_equal(posix_ok("//server/share"), false)
+        assert_equal(posix_ok("/a" + "\n" + "b"), false)
+        assert_equal(posix_ok("/a" + "\0" + "b"), false)
+
+describe "host_path_local_root_prefixes_for":
+    it "lists ancestors below the filesystem root and never a bare drive":
+        step("Lists ancestors below the filesystem root and never a bare drive")
+        val win = host_path_local_root_prefixes_for("C:/a/b/c", "windows")
+        assert_equal(win.len(), 3)
+        assert_equal(win[0], "C:/a")
+        assert_equal(win[1], "C:/a/b")
+        assert_equal(win[2], "C:/a/b/c")
+        val posix = host_path_local_root_prefixes_for("/a/b", "linux")
+        assert_equal(posix.len(), 2)
+        assert_equal(posix[0], "/a")
+        assert_equal(posix[1], "/a/b")
+
+    it "is empty for any rejected root":
+        step("Is empty for any rejected root")
+        assert_equal(host_path_local_root_prefixes_for("C:x/y", "windows").len(), 0)
+        assert_equal(host_path_local_root_prefixes_for("/a/../b", "linux").len(), 0)
+        assert_equal(host_path_local_root_prefixes_for("C:/a", "linux").len(), 0)
+
+describe "controller dispatch config host root boundary on this host":
+    it "refuses relative, UNC, device and traversal host roots at encode and decode":
+        step("Refuses relative, UNC, device and traversal host roots at encode and decode")
+        val good_root = secure_temp_dir("/tmp", "dispatch-root-grammar").unwrap()
+        val wire = controller_dispatch_config_encode_v1(dispatch_config_with_root(good_root)).unwrap()
+        assert_equal(controller_dispatch_config_decode_v1(wire).unwrap().host_root, good_root)
+        for bad in ["relative/x", "C:x", "//server/share", BS + BS + "server" + BS + "share",
+                BS + BS + "?" + BS + "C:" + BS + "x", "C:/a/../b", "/a/../b", "C:/", "/"]:
+            assert_equal(controller_dispatch_config_encode_v1(dispatch_config_with_root(bad)).unwrap_err(),
+                "dispatch-host-root-invalid")
+            # A wire document carrying the bad root is refused, never decoded.
+            val forged = wire.replace("\"" + good_root + "\"", "\"" + bad + "\"")
+            assert_equal(forged == wire, false)
+            assert_true(controller_dispatch_config_decode_v1(forged).is_err())
+
+describe "local authority policy loader root boundary on this host":
+    it "admits a real secure_temp_dir root past the grammar check":
+        step("Admits a real secure_temp_dir root past the grammar check")
+        val root = secure_temp_dir("/tmp", "local-root-grammar").unwrap()
+        assert_true(host_path_local_root_valid(root))
+        val loaded = local_authority_policy_load_v1(root, PIN)
+        assert_true(loaded.is_err())
+        val reason = loaded.unwrap_err()
+        assert_equal(reason == "local-policy-root-invalid", false)
+        # A raw secure_temp_dir on Windows lacks the protected single-ACE owner-only DACL:
+        # the owner-only gate must still fail closed.
+        if host_is_windows_host():
+            assert_equal(reason, "local-policy-root-not-private")
+
+    it "refuses relative, UNC, device and traversal roots on every host":
+        step("Refuses relative, UNC, device and traversal roots on every host")
+        for bad in ["relative/x", "C:x", BS + BS + "server" + BS + "share", BS + BS + "?" + BS + "C:" + BS + "x",
+                "//server/share", "/a/../b", "C:/a/../b", "C:/"]:
+            assert_equal(local_authority_policy_load_v1(bad, PIN).unwrap_err(), "local-policy-root-invalid")

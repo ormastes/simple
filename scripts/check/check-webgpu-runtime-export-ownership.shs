@@ -1,0 +1,235 @@
+#!/bin/sh
+# Link actual provider source archives; no compiler/product build or GPU needed.
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+root=${ROOT_DIR:-$(CDPATH= cd -- "$script_dir/../.." && pwd -P)}
+
+error_exit() {
+    printf 'ERROR — nothing was checked (%s)\n' "$1"
+    exit 2
+}
+
+fail_exit() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || error_exit "missing --root value"
+            root=$2; shift 2 ;;
+        --root=*)
+            root=${1#--root=}
+            [ -n "$root" ] || error_exit "empty --root value"
+            shift ;;
+        *)
+            error_exit "unknown argument: $1" ;;
+    esac
+done
+
+[ -r "$root/scripts/lib/host.shs" ] || error_exit "missing host library: $root/scripts/lib/host.shs"
+# shellcheck source=/dev/null
+. "$root/scripts/lib/host.shs" || error_exit "cannot load host library"
+
+rustc=${RUSTC:-rustc}
+command -v "$rustc" >/dev/null 2>&1 || error_exit "rustc not found: $rustc"
+
+compiler_toml="$root/src/compiler_rust/compiler/Cargo.toml"
+runtime_toml="$root/src/compiler_rust/runtime/Cargo.toml"
+runtime_lib="$root/src/compiler_rust/runtime/src/lib.rs"
+twins_rs="$root/src/compiler_rust/runtime/src/webgpu_backfill_twins.rs"
+hosted_webgpu_rs="$root/src/runtime/hosted/webgpu.rs"
+
+for req in "$compiler_toml" "$runtime_toml" "$runtime_lib" "$twins_rs" "$hosted_webgpu_rs"; do
+    [ -r "$req" ] || error_exit "missing required source: $req"
+done
+
+source_root=$(host_path_native "$root" m 2>/dev/null) || error_exit "cannot resolve native source_root"
+work=$(mktemp -d "${TMPDIR:-/tmp}/webgpu-export-owner.XXXXXX" 2>/dev/null) || error_exit "mktemp failed"
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+echo "webgpu-export-evidence=$work"
+
+"$rustc" --version >"$work/rustc-version.txt" 2>&1 || error_exit "rustc --version failed"
+
+rust_compile() {
+    if [ -n "${RUSTC_LINKER:-}" ]; then "$rustc" -C "linker=$RUSTC_LINKER" "$@"
+    else "$rustc" "$@"; fi
+}
+
+checks=0
+check_grep() {
+    _pat=$1; _file=$2; _msg=$3
+    _rc=0
+    grep -q "$_pat" "$_file" || _rc=$?
+    if [ "$_rc" -gt 1 ]; then
+        error_exit "grep failed while reading $_file"
+    elif [ "$_rc" -ne 0 ]; then
+        fail_exit "$_msg"
+    fi
+    checks=$((checks + 1))
+}
+
+# Verify the real Cargo owner edge, not just fixture cfg flags.
+awk '/^\[target\.'\''cfg\(windows\)'\''\.dependencies\]$/ { selected=1; next }
+     /^\[/ { selected=0 } selected { print }' "$compiler_toml" >"$work/windows-dependencies.txt" ||
+    error_exit "failed to inspect $compiler_toml"
+
+check_grep '^simple-runtime = .*"hosted-webgpu-provider"' "$work/windows-dependencies.txt" 'Windows runtime provider feature missing'
+check_grep '^spl_hosted_runtime = ' "$work/windows-dependencies.txt" 'hosted provider edge missing'
+check_grep '^hosted-webgpu-provider = \["dep:spl_hosted_runtime"\]' "$runtime_toml" 'runtime provider feature missing its dependency'
+check_grep '^extern crate spl_hosted_runtime;' "$runtime_lib" 'runtime cdylib provider link missing'
+
+cat >"$work/runtime.rs" <<EOF
+#[path = "$source_root/src/compiler_rust/runtime/src/webgpu_backfill_twins.rs"]
+pub mod twins;
+#[cfg(feature = "hosted-webgpu-provider")]
+extern crate hosted_owner;
+pub fn anchor() -> i32 { 7 }
+// A generated-table-style ABI relocation must also resolve in the cdylib.
+unsafe extern "C" {
+    fn rt_webgpu_present(handle: i64) -> bool;
+    fn rt_webgpu_upload_pixels(handle: i64, pixels: *const core::ffi::c_void, count: usize, w: i32, h: i32) -> bool;
+    fn rt_webgpu_compute_draw(handle: i64, op: i32, x: i32, y: i32, w: i32, h: i32, color: u32) -> bool;
+}
+struct Registry {
+    present: unsafe extern "C" fn(i64) -> bool,
+    upload: unsafe extern "C" fn(i64, *const core::ffi::c_void, usize, i32, i32) -> bool,
+    draw: unsafe extern "C" fn(i64, i32, i32, i32, i32, i32, u32) -> bool,
+}
+static REGISTRY: Registry = Registry {
+    present: rt_webgpu_present, upload: rt_webgpu_upload_pixels, draw: rt_webgpu_compute_draw,
+};
+#[no_mangle]
+pub extern "C" fn registry_anchor() -> bool {
+    unsafe {
+        (REGISTRY.present)(0) || (REGISTRY.upload)(0, core::ptr::null(), 0, 0, 0) ||
+            (REGISTRY.draw)(0, 0, 0, 0, 0, 0, 0)
+    }
+}
+EOF
+cat >"$work/hosted.rs" <<EOF
+#[path = "$source_root/src/runtime/hosted/webgpu.rs"]
+pub mod webgpu;
+pub fn anchor() -> i32 { 11 }
+EOF
+cat >"$work/composite.rs" <<'EOF'
+extern crate runtime_owner;
+extern crate hosted_owner;
+unsafe extern "C" {
+    fn rt_webgpu_present(handle: i64) -> bool;
+    fn rt_webgpu_upload_pixels(handle: i64, pixels: *const core::ffi::c_void, count: usize, w: i32, h: i32) -> bool;
+    fn rt_webgpu_compute_draw(handle: i64, op: i32, x: i32, y: i32, w: i32, h: i32, color: u32) -> bool;
+}
+fn main() {
+    assert_eq!(runtime_owner::anchor() + hosted_owner::anchor(), 18);
+    assert!(!runtime_owner::registry_anchor());
+    unsafe {
+        assert!(!rt_webgpu_present(0));
+        assert!(!rt_webgpu_upload_pixels(0, core::ptr::null(), 0, 0, 0));
+        assert!(!rt_webgpu_compute_draw(0, 0, 0, 0, 0, 0, 0));
+    }
+    println!("PASS: composite owner anchors and 3 WebGPU ABI calls");
+}
+EOF
+cat >"$work/standalone.rs" <<'EOF'
+extern crate runtime_owner;
+fn main() {
+    assert_eq!(runtime_owner::anchor(), 7);
+    assert!(!runtime_owner::registry_anchor());
+    assert!(!runtime_owner::twins::rt_webgpu_present(0));
+    unsafe { assert!(!runtime_owner::twins::rt_webgpu_upload_pixels(0, core::ptr::null(), 0, 0, 0)); }
+    assert!(!runtime_owner::twins::rt_webgpu_compute_draw(0, 0, 0, 0, 0, 0, 0));
+    println!("PASS: standalone runtime retains all 3 fail-closed ABI calls");
+}
+EOF
+cat >"$work/dll_probe.rs" <<'EOF'
+use std::ffi::c_void;
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(path: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn FreeLibrary(module: *mut c_void) -> i32;
+}
+fn main() {
+    let path: Vec<u16> = std::env::args().nth(1).unwrap().encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let dll = LoadLibraryW(path.as_ptr());
+        assert!(!dll.is_null(), "load self-contained runtime fixture DLL");
+        let address = GetProcAddress(dll, b"registry_anchor\0".as_ptr());
+        assert!(!address.is_null(), "exported registry entrypoint");
+        let call: extern "C" fn() -> bool = std::mem::transmute(address);
+        assert!(!call(), "all three table ABI calls retain fail-closed provider behavior");
+        assert_ne!(FreeLibrary(dll), 0);
+    }
+    println!("PASS: runtime DLL loads and executes all 3 ABI addresses from its table");
+}
+EOF
+
+# One codegen unit forces each archive anchor and its exports into the same
+# object, reproducing the duplicate-definition extraction seen in the seed.
+rust_compile --edition=2021 --crate-type=rlib --crate-name hosted_owner -C codegen-units=1 "$work/hosted.rs" -o "$work/libhosted_owner.rlib" ||
+    fail_exit "failed to compile hosted_owner rlib"
+rust_compile --edition=2021 --crate-type=rlib --crate-name runtime_owner -C codegen-units=1 "$work/runtime.rs" -o "$work/libruntime_default.rlib" ||
+    fail_exit "failed to compile runtime_owner default rlib"
+if rust_compile --edition=2021 "$work/composite.rs" --extern runtime_owner="$work/libruntime_default.rlib" --extern hosted_owner="$work/libhosted_owner.rlib" -o "$work/negative.exe" >"$work/negative.log" 2>&1; then
+    fail_exit 'negative control linked duplicate owners'
+fi
+for symbol in rt_webgpu_present rt_webgpu_upload_pixels rt_webgpu_compute_draw; do
+    _nrc=0
+    grep -q "duplicate symbol: $symbol\|multiple definition of.*$symbol\|$symbol.*already defined" "$work/negative.log" || _nrc=$?
+    if [ "$_nrc" -gt 1 ]; then
+        error_exit "failed to inspect negative control log"
+    elif [ "$_nrc" -ne 0 ]; then
+        fail_exit "negative control missed $symbol"
+    fi
+done
+checks=$((checks + 1))
+
+run_and_verify() {
+    _label=$1; _bin=$2; _expect=$3; shift 3
+    [ -x "$_bin" ] && [ -s "$_bin" ] || fail_exit "$_label binary missing or empty: $_bin"
+    _rc=0
+    "$_bin" "$@" >"$work/$_label.out" 2>&1 || _rc=$?
+    cat "$work/$_label.out"
+    case "$_rc" in
+        0) ;;
+        126|127) error_exit "$_label execution error (rc=$_rc)" ;;
+        *) fail_exit "$_label failed (rc=$_rc)" ;;
+    esac
+    _grc=0
+    grep -Fq -- "$_expect" "$work/$_label.out" || _grc=$?
+    if [ "$_grc" -gt 1 ]; then
+        error_exit "failed to inspect $_label output"
+    elif [ "$_grc" -ne 0 ]; then
+        fail_exit "$_label exited 0 without expected receipt '$_expect'"
+    fi
+    checks=$((checks + 1))
+}
+
+rust_compile --edition=2021 "$work/standalone.rs" --extern runtime_owner="$work/libruntime_default.rlib" -o "$work/standalone.exe" ||
+    fail_exit "failed to compile standalone executable"
+run_and_verify standalone "$work/standalone.exe" "PASS: standalone runtime retains all 3 fail-closed ABI calls"
+
+for feature in hosted-webgpu-provider native-all-provider; do
+    rust_compile --edition=2021 --crate-type=rlib --crate-name runtime_owner -C codegen-units=1 --cfg "feature=\"$feature\"" --extern hosted_owner="$work/libhosted_owner.rlib" "$work/runtime.rs" -o "$work/libruntime_selected.rlib" ||
+        fail_exit "failed to compile runtime_owner for $feature"
+    rust_compile --edition=2021 "$work/composite.rs" -L "dependency=$work" --extern runtime_owner="$work/libruntime_selected.rlib" --extern hosted_owner="$work/libhosted_owner.rlib" -o "$work/selected.exe" ||
+        fail_exit "failed to compile composite executable for $feature"
+    run_and_verify "composite-$feature" "$work/selected.exe" "PASS: composite owner anchors and 3 WebGPU ABI calls"
+    if [ "$feature" = hosted-webgpu-provider ]; then
+        rust_compile --edition=2021 --crate-type=cdylib --crate-name runtime_owner -C codegen-units=1 --cfg "feature=\"$feature\"" --extern hosted_owner="$work/libhosted_owner.rlib" "$work/runtime.rs" -o "$work/selected-provider.dll" ||
+            fail_exit "failed to compile hosted provider cdylib"
+        checks=$((checks + 1))
+        if [ "$(host_os 2>/dev/null || printf unknown)" = windows ]; then
+            rust_compile --edition=2021 "$work/dll_probe.rs" -o "$work/dll-probe.exe" ||
+                fail_exit "failed to compile Windows dll_probe"
+            run_and_verify dll-probe "$work/dll-probe.exe" "PASS: runtime DLL loads and executes all 3 ABI addresses from its table" "$(host_path_native "$work/selected-provider.dll" m)"
+        fi
+    fi
+done
+
+[ "$checks" -gt 0 ] || error_exit "0 WebGPU export ownership checks ran"
+printf 'PASS — %s WebGPU runtime export ownership check(s) passed\n' "$checks"
+exit 0

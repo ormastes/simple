@@ -1,0 +1,376 @@
+use test.helpers.compiler_source_parse_owners.{source_parse_implementation_v1}
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec.step
+
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_dir_create(path: text, recursive: bool) -> bool
+
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.core.interpreter.hashmap.{hm_hash_text}
+use compiler.driver.driver_source_loading.{
+
+    _driver_canonical_source_path, _driver_module_name_from_path, _driver_unique_physical_sources,
+    _driver_text_bucket_set_new, _driver_text_bucket_set_has, _driver_text_bucket_set_add,
+    _driver_collect_sources_via_find, _driver_entry_import_module_paths
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+describe "entry-closure physical source deduplication":
+    # @manual scenario evidence
+    it "normalizes aliases to one physical parse source":
+        # @req REQ-SSPEC-COMPILER
+        step("normalizes aliases to one physical parse source")
+        val content = "fn shared() -> i64: 1\n"
+        val sources = [
+            SourceFile(path: "./src/lib/common/../common/shared.spl", content: content, module_name: "std.shared"),
+            SourceFile(path: "src/lib/common/shared.spl", content: content, module_name: "lib.common.shared")
+        ]
+
+        expect(_driver_canonical_source_path(sources[0].path)).to_equal("src/lib/common/shared.spl")
+        expect(_driver_unique_physical_sources(sources).len()).to_equal(1)
+
+    it "keeps absolute workspace punctuation out of native module symbols":
+        # cb7d2cc35e5: numeric tier directories (`80.driver`) are dropped so
+        # symlinked tier spellings share one canonical module name.
+        expect(_driver_module_name_from_path("/private/tmp/simple-main-bootstrap/src/compiler/80.driver/driver.spl")).to_equal("compiler.driver.driver")
+        expect(_driver_module_name_from_path("/private/tmp/simple-main-bootstrap/src/compiler/driver/driver.spl")).to_equal("compiler.driver.driver")
+        expect(_driver_module_name_from_path("/private/tmp/simple-main-bootstrap/examples/10_tooling/trace32_tools/t32_cli/cli_shell.spl")).to_equal("examples.10_tooling.trace32_tools.t32_cli.cli_shell")
+        expect(_driver_module_name_from_path("plugins/my-tool/main.spl")).to_equal("plugins.my_tool.main")
+
+    it "keeps colliding bucket keys exact and persistent":
+        # @req REQ-SSPEC-COMPILER
+        step("keeps colliding bucket keys exact and persistent")
+        val loading = rt_file_read_text("src/compiler/80.driver/driver_entry_closure_core.spl") ?? ""
+        var buckets = _driver_text_bucket_set_new(1)
+        buckets = _driver_text_bucket_set_add(buckets, "std.alpha")
+        buckets = _driver_text_bucket_set_add(buckets, "std.alphabet")
+        buckets = _driver_text_bucket_set_add(buckets, "std.alpha")
+
+        expect(_driver_text_bucket_set_has(buckets, "std.alpha")).to_be(true)
+        expect(_driver_text_bucket_set_has(buckets, "std.alphabet")).to_be(true)
+        expect(_driver_text_bucket_set_has(buckets, "std.alph")).to_be(false)
+        expect(loading).to_contain("use compiler.core.interpreter.hashmap.\{hm_hash_text}")
+        expect(loading).to_contain("val raw = hm_hash_text(key) % bucket_count")
+        expect(loading).to_not_contain("extern fn rt_hash_text")
+        # f3acf376613: bucket sets are an exact Dict<text, bool>, not
+        # newline-delimited text buckets scanned with starts_with/contains.
+        expect(loading).to_contain("pub fn _driver_text_bucket_set_has(buckets: Dict<text, bool>, key: text) -> bool:\n    buckets.contains_key(key)")
+        expect(loading).to_contain("    buckets[key] = true")
+        expect(loading).to_not_contain("bucket.contains(\"\\n\" + marker)")
+        expect(loading).to_not_contain("for existing in bucket.split(\"\\n\")")
+
+    it "hashes exact UTF-8 bytes without allocating a byte array or slice":
+        val hashmap_source = rt_file_read_text("src/compiler/10.frontend/core/interpreter/hashmap.spl") ?? ""
+
+        expect(hm_hash_text("a") == hm_hash_text("g")).to_be(false)
+        # b3241c7bf1c (hash text without byte arrays): read each byte in
+        # place with byte_at instead of materialising s.bytes().
+        expect(hashmap_source).to_contain("h = h xor (s.byte_at(i) as i64)")
+        expect(hashmap_source).to_not_contain("s.bytes()")
+        expect(hashmap_source).to_not_contain("s[i].ord()")
+
+    it "registers every logical alias from one cached module result":
+        # Retargeted 2026-09-26. The entry-closure parse moved from driver.spl
+        # into driver_source_pipeline_parsing.spl (56afd1d0123). Main retains
+        # ONE ParsedEntryModuleBox per physical source (f7b1e508e89) and
+        # registers every resolver spelling as a scalar alias on the surface
+        # builder; the phase-2 verdict is committed in place (9af7c5c82f7)
+        # and the surfaces are frozen with finish_into (250d12421fb).
+        val driver = source_parse_implementation_v1()
+
+        # The call is wrapped across two lines; assert the head only.
+        # e0aea49c8e9 made it `var` so a parse shard can rotate its strided
+        # start; the list is still the deduplicated physical set.
+        expect(driver).to_contain("var unique_entry_sources = _driver_unique_physical_sources(")
+        # Physical key -> parsed index is an open-addressed pair of scalar
+        # arrays (no linear `_driver_text_list_index` scan).
+        expect(driver).to_contain("var parsed_entry_index_keys: [text] = []")
+        expect(driver).to_contain("var parsed_entry_index_values: [i64] = []")
+        expect(driver).to_contain("parsed_entry_index_keys[parsed_slot] = physical_key")
+        expect(driver).to_contain("parsed_entry_index_values[parsed_slot] = parsed_entry_modules.len()")
+        expect(driver).to_contain("var parsed_entry_modules: [ParsedEntryModuleBox] = []")
+        expect(driver).to_contain("parsed_idx = parsed_entry_index_values[parsed_slot]")
+        expect(driver).to_not_contain("_driver_text_list_index(")
+        # Bracket assignment on purpose: `.set()` on a builtin Dict silently
+        # failed to insert under native codegen (dict_native_pitfalls.md).
+        expect(driver).to_contain("entry_modules[source.module_name] = parsed_box.value")
+        expect(driver).to_contain("val surface_result = entry_surface_builder.add_parsed(\n                    parsed_box.value, source, entry_surface_source_index)")
+        expect(driver).to_not_contain("entry_modules = entry_modules.set(source.module_name")
+        # Parser modules are retained once per physical source, while every
+        # resolver spelling remains available through the compact surface map.
+        expect(driver).to_contain("var entry_surface_builder = ModuleSurfaceBuilder.new(self.ctx.options.library_mode)")
+        expect(driver).to_contain("for source in unique_entry_sources:")
+        expect(driver).to_contain("for alias_source in entry_sources:")
+        expect(driver).to_contain("if alias_is_poisoned:")
+        expect(driver).to_contain("A poisoned\n                    # physical source intentionally has no surface to alias")
+        expect(driver).to_contain("entry_surface_builder.add_alias(alias_source)")
+        expect(driver).to_not_contain("entry_surface_builder.resolve_export_origins()")
+        val finish_at = driver.find("entry_surface_builder.finish_into(entry_surfaces)") ?? -1
+        val sources_at = driver.find("            self.ctx.sources = unique_entry_sources") ?? -1
+        val surfaces_at = driver.find("            self.ctx.module_surfaces = Some(entry_surfaces)") ?? -1
+        expect(finish_at).to_be_greater_than(-1)
+        expect(sources_at).to_be_greater_than(finish_at)
+        expect(surfaces_at).to_be_greater_than(sources_at)
+        val hir_driver = rt_file_read_text("src/compiler/80.driver/driver_hir_pipeline_lowering.spl") ?? ""
+        # 35b22b6aedf: phase 3 reads the retained registry from the direct
+        # owner beside the Option and never `.unwrap()`s it (a bare unwrap was
+        # rebound by name under the seed's native codegen -> null registry).
+        expect(hir_driver).to_contain("val retained_module_surfaces: ModuleSurfacesByName = if self.ctx.module_surfaces.is_some():")
+        expect(hir_driver).to_contain("            self.streaming_module_surfaces_owner\n        elif self.ctx.sources.len() > 0:")
+        expect(hir_driver).to_not_contain("self.ctx.module_surfaces.unwrap()")
+        val retained_at = hir_driver.find("val retained_module_surfaces: ModuleSurfacesByName = if self.ctx.module_surfaces.is_some():") ?? -1
+        val fallback_at = hir_driver.find("elif self.ctx.sources.len() > 0:") ?? -1
+        expect(retained_at).to_be_greater_than(-1)
+        expect(fallback_at).to_be_greater_than(retained_at)
+        expect(driver).to_contain(r"phase2:parse:closure:sources collected={entry_sources.len()} unique={unique_entry_sources.len()}")
+
+    it "uses bucket sets for every phase-one closure membership role":
+        # Phase-1 loading moved to driver_source_pipeline_loading.spl
+        # (56afd1d0123); every membership role is an exact Dict<text, bool>
+        # bucket set (f3acf376613) and the scanned-paths role became the
+        # physical closure queue set (a9e474e9c9b).
+        val driver = rt_file_read_text("src/compiler/80.driver/driver_source_pipeline_loading.spl") ?? ""
+
+        expect(driver).to_contain("var seen_sources = _driver_text_bucket_set_new(512)")
+        expect(driver).to_contain("var closure_loaded_mods = _driver_text_bucket_set_new(512)")
+        expect(driver).to_contain("var closure_seen_mods = _driver_text_bucket_set_new(512)")
+        expect(driver).to_contain("var closure_queued_paths = _driver_text_bucket_set_new(512)")
+        expect(driver).to_contain("if closure_seen_mods.contains_key(closure_seen_key):")
+        expect(driver).to_contain("if closure_loaded_mods.contains_key(closure_mp):")
+        expect(driver).to_contain("if not closure_queued_paths.contains_key(closure_physical_key):")
+        expect(driver).to_not_contain("var closure_seen_mods: [text]")
+        expect(driver).to_not_contain("var closure_loaded_mods: [text]")
+        expect(driver).to_not_contain("var closure_scanned_paths")
+
+    it "scans imports without materializing ordinary source lines":
+        val imports = _driver_entry_import_module_paths("use std.real\n\"\"\"\nuse fake.block\n\"\"\"\n\"\"\"use fake.inline\"\"\"\nexport use app.live.*\nimport third.party\n")
+        val long_imports = _driver_entry_import_module_paths(("# filler\n").repeat(8192) + "use std.tail.\{Thing}\n")
+        val ordinary_imports = _driver_entry_import_module_paths("val x = 1\n".repeat(4096) + "\timport app.final\n")
+        val unicode_imports = _driver_entry_import_module_paths("é\n# 文\n\tuse std.unicode\n")
+        val comment_imports = _driver_entry_import_module_paths("# docs mention \"\"\"\nuse std.comment\nval x = 1 # \"\"\"\nimport std.after_inline\n")
+        val doc_comment_close = _driver_entry_import_module_paths("\"\"\"\n# \"\"\"\nuse std.after_doc\n")
+        val loading = rt_file_read_text("src/compiler/80.driver/driver_entry_closure_core.spl") ?? ""
+
+        expect(imports).to_equal(["std.real", "app.live", "third.party"])
+        expect(long_imports).to_equal(["std.tail"])
+        expect(ordinary_imports).to_equal(["app.final"])
+        expect(unicode_imports).to_equal(["std.unicode"])
+        expect(comment_imports).to_equal(["std.comment", "std.after_inline"])
+        expect(doc_comment_close).to_equal(["std.after_doc"])
+        # 97ab4f2fdf7 (bound source discovery memory): the scanner walks the
+        # content by a forward line_start cursor with a forward-only
+        # docstring search instead of splitting it into lines or bytes.
+        # 2026-12-04: the cursor uses native index_of (newline and cached per-needle
+        # searches, byte offsets; see _driver_needles_refresh_v1).
+        expect(loading).to_contain("_driver_entry_import_module_paths_text_fallback")
+        expect(loading).to_contain("    var line_start: i64 = 0\n")
+        # 2026-12-03: the cursor now uses native index_of (newline and cached
+        # per-needle searches, see _driver_needles_refresh_v1) instead of byte_at.
+        expect(loading).to_contain("val line_end = _driver_line_end(content, line_start)")
+        expect(loading).to_contain("next_at = _driver_needles_refresh_v1(content, needles, next_at, line_start)")
+        expect(loading).to_contain("content.index_of(\"\\n\", start)")
+        expect(loading).to_not_contain("val bytes = content.bytes()")
+
+    it "collects named lazy command tools into the CLI entry closure and dispatches test through the optional tool route":
+        # Repaired from the pre-merge "keeps command-only tools out of the
+        # ordinary CLI entry closure" (e274cd33719 dropped its `imports` and
+        # `json_wrapper` bindings) and retargeted: 0d2b5ff20a3 stopped
+        # dropping NAMED `use lazy M.{a}` imports from the entry closure --
+        # they declare static names that must resolve -- while name-less
+        # `use lazy M` stays dynamic and is skipped.
+        val cli_entry = rt_file_read_text("src/app/cli/_CliMain/main_and_help.spl") ?? ""
+        val json_wrapper = rt_file_read_text("src/app/test_runner_new/json_wrapper.spl") ?? ""
+        val imports = _driver_entry_import_module_paths(cli_entry)
+
+        expect(imports).to_not_contain("app.test_runner_new.test_runner_main")
+        expect(imports).to_not_contain("app.test_runner_new.json_wrapper")
+        expect(imports).to_not_contain("compiler.tools.leak_check.main")
+        expect(_driver_entry_import_module_paths("use lazy app.command.main.\{run_command}\nuse std.common\n")).to_equal(["app.command.main", "std.common"])
+        expect(_driver_entry_import_module_paths("use lazy app.command.main\nuse lazy app.other.*\nuse std.common\n")).to_equal(["std.common"])
+        expect(cli_entry).to_not_contain("use lazy app.test_runner_new")
+        expect(cli_entry).to_not_contain("use lazy app.test_runner_new")
+        expect(cli_entry).to_not_contain("use lazy compiler.tools.leak_check")
+        expect(cli_entry).to_contain("return optional_tool_dispatch_v1(\"test\", _cli_args_from(filtered_args, 1))")
+        expect(cli_entry).to_contain("elif str_eq(first, \"leak-check\"):\n        return optional_tool_dispatch_v1(\"leak-check\", _cli_args_from(filtered_args, 1))")
+        # 5830d26f209 restored json_wrapper.spl as a shim retired onto the SDN
+        # result-file transport: it delegates to run_test_sdn_wrapper instead
+        # of spawning a JSON worker, and the TEST_JSON_WORKER_ARG protocol is
+        # gone (sdn_worker_args.spl rejects it as retired).
+        expect(json_wrapper).to_contain("test_sdn_lane_main.spl")
+        expect(json_wrapper).to_not_contain("TEST_JSON_WORKER_ARG")
+
+    it "uses the HIR call type arguments already bound by inference":
+        # @req REQ-SSPEC-COMPILER
+        step("uses the HIR call type arguments already bound by inference")
+        val inference = rt_file_read_text("src/compiler/30.types/type_infer/inference_expr.spl") ?? ""
+        # 4b88aebf00b moved call inference into inference_expr_calls.spl; the
+        # dispatch forwards the HIR-bound `type_args` unchanged.
+        val calls = rt_file_read_text("src/compiler/30.types/type_infer/inference_expr_calls.spl") ?? ""
+
+        expect(inference).to_contain("case Call(callee, args, type_args):\n                self.infer_function_call(callee, args, type_args, span)")
+        expect(calls).to_contain("me infer_function_call(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span)")
+        expect(calls).to_contain("self.instantiate_declared_call(function_symbol, type_args, span)")
+        expect(inference).to_not_contain("call_type_args")
+        expect(calls).to_not_contain("call_type_args")
+
+    it "keeps a zero-import explicit entry out of whole-workspace loading":
+        # Phase-1 loading moved to driver_source_pipeline_loading.spl
+        # (56afd1d0123). Main marks every entry walk as a closure after the
+        # walk, whether or not it found imports; an explicit compiler entry
+        # (4717bf886af) or the env channel suppresses the implicit
+        # whole-src bulk load, which also skips Check/Interpret modes and the
+        # package-index route (e0fa5ef45e2).
+        val driver = rt_file_read_text("src/compiler/80.driver/driver_source_pipeline_loading.spl") ?? ""
+
+        expect(driver).to_contain("val explicit_entry_closure = explicit_entry_input != \"\"")
+        # ff0be40f1b0: the requested entry itself bypasses the imported-module
+        # packaging filter (same alias policy), so a rebased shard entry stays.
+        expect(driver).to_contain("_driver_collect_requested_entry_source(input_path)")
+        val walk_done_at = driver.find("phase1:load_sources:closure:done") ?? -1
+        val env_set_at = driver.find("rt_env_set(\"SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE\", \"1\")") ?? -1
+        # 6f1269a70d5 widened the closure gate with admitted-preclosed and
+        # group inputs, and full-inventory mode also skips the bulk load.
+        val gate_read_at = driver.find("val nb_entry_closure = admitted_preclosed.is_some() or explicit_entry_closure or native_group_inputs.len() > 0 or (") ?? -1
+        val bulk_gate_at = driver.find("if (has_project_source and needs_bulk_project_sources and\n                not nb_entry_closure and not package_index_routed and\n                not full_inventory_mode):") ?? -1
+        val bulk_load_at = driver.find("val bulk_loaded = _driver_collect_sources_via_find(paths)") ?? -1
+        expect(walk_done_at).to_be_greater_than(-1)
+        expect(env_set_at).to_be_greater_than(walk_done_at)
+        expect(gate_read_at).to_be_greater_than(env_set_at)
+        expect(bulk_gate_at).to_be_greater_than(gate_read_at)
+        expect(bulk_load_at).to_be_greater_than(bulk_gate_at)
+        expect(driver).to_contain("val needs_bulk_project_sources = compile_mode != CompileMode.Check and compile_mode != CompileMode.Interpret")
+        expect(driver).to_not_contain("if self.ctx.errors.len() == 0:\n                # A successful explicit-entry walk is a closure")
+        expect(driver).to_not_contain("closure_added")
+
+    it "fails required closure load parse and HIR errors before later phases":
+        # Repaired from the pre-merge version (e274cd33719 dropped the
+        # `compile_body` / `load_body` / `parse_body` / `hir_body` bindings)
+        # and retargeted to main's layout: compile() orchestration lives in
+        # driver_orchestration.spl, and each phase body in its own pipeline
+        # file (56afd1d0123). Phase 2 collects every parse error and fails
+        # the phase instead of stopping at the first file (b41ce67dd14).
+        val driver = rt_file_read_text("src/compiler/80.driver/driver_orchestration.spl") ?? ""
+        val compile_start = driver.find("    me compile() -> CompileResult:") ?? -1
+        val compile_end = driver.find("    me compile_vhdl_only() -> CompileResult:") ?? -1
+        expect(compile_start).to_be_greater_than(-1)
+        expect(compile_end).to_be_greater_than(compile_start)
+        val compile_body = driver.substring(compile_start, compile_end)
+
+        # compile() delegates phases 2-4 to stage_* helpers (each returns
+        # Some(stop) on failure); the phase verdict gates live in the helpers.
+        # af66943d438 moved the frozen-closure handoff take inside
+        # load_sources_impl (list form); compile() calls it with no argument.
+        val load_call = compile_body.index_of("val (loaded_ctx, load_ok) = self.load_sources_impl()") ?? -1
+        expect(rt_file_read_text("src/compiler/80.driver/driver_source_pipeline_loading.spl") ?? "").to_contain("handoff_list = native_entry_closure_handoff_take_list_v1()")
+        val load_fail = compile_body.index_of("if not load_ok:\n            log_error(\"phase 1 FAILED\")") ?? -1
+        val parse_stage = compile_body.index_of("match self.stage_parse():\n            case Some(stop): return stop") ?? -1
+        val hir_stage = compile_body.index_of("match self.stage_lower_hir(compile_mode_text):\n            case Some(stop): return stop") ?? -1
+        val analysis_stage = compile_body.index_of("match self.stage_collection_analysis(compile_mode_text):") ?? -1
+        expect(load_call).to_be_greater_than(-1)
+        expect(load_fail).to_be_greater_than(load_call)
+        expect(parse_stage).to_be_greater_than(load_fail)
+        expect(hir_stage).to_be_greater_than(parse_stage)
+        expect(analysis_stage).to_be_greater_than(hir_stage)
+        val load_fail_body = compile_body.substring(load_fail)
+        expect(load_fail_body.index_of("return CompileResult.ParseError(self.ctx.errors)") ?? -1).to_be_less_than(load_fail_body.index_of("match self.stage_parse():") ?? -1)
+
+        val parse_start = driver.find("    me stage_parse() -> Option<CompileResult>:") ?? -1
+        expect(parse_start).to_be_greater_than(-1)
+        val parse_stage_body = driver.substring(parse_start)
+        val parse_call = parse_stage_body.index_of("val parse_ok = self.parse_all_committing_impl()") ?? -1
+        val parse_gate = parse_stage_body.index_of("        if not parse_ok:\n") ?? -1
+        val parse_fail = parse_stage_body.index_of("log_error(\"phase 2 FAILED (") ?? -1
+        expect(parse_call).to_be_greater_than(-1)
+        expect(parse_gate).to_be_greater_than(parse_call)
+        expect(parse_fail).to_be_greater_than(parse_gate)
+        expect(parse_stage_body.substring(parse_fail).index_of("return Some(CompileResult.ParseError(self.ctx.errors))") ?? -1).to_be_greater_than(-1)
+
+        # Phase 3: stage_lower_hir fails closed through stage_lower_hir_failure_v1.
+        val hir_stage_body = rt_file_read_text("src/compiler/80.driver/driver_stage_hir_v1.spl") ?? ""
+        val hir_run = driver.index_of("var analyze_ok_effective = self.stage_lower_hir_run_v1()") ?? -1
+        val hir_failure_call = driver.index_of("return Some(self.stage_lower_hir_failure_v1())") ?? -1
+        expect(hir_run).to_be_greater_than(-1)
+        expect(hir_failure_call).to_be_greater_than(hir_run)
+        expect(hir_stage_body).to_contain("log_error(\"phase 3 FAILED\")")
+
+        # Phase 1: unresolved import, then empty import, both recorded before
+        # the sources commit; the verdict is the post-commit error count.
+        val load_body = rt_file_read_text("src/compiler/80.driver/driver_source_pipeline_loading.spl") ?? ""
+        val unresolved_error = load_body.index_of("self.ctx.add_error(\"unresolved import '") ?? -1
+        val empty_import_error = load_body.index_of("self.ctx.add_error(\"import '") ?? -1
+        val sources_commit = load_body.index_of("        self.ctx.sources = all_sources") ?? -1
+        expect(unresolved_error).to_be_greater_than(-1)
+        expect(empty_import_error).to_be_greater_than(unresolved_error)
+        expect(sources_commit).to_be_greater_than(empty_import_error)
+        expect(load_body.substring(sources_commit)).to_contain("(self.ctx, self.ctx.error_count_value == 0)")
+
+        # Phase 2: a parse error is recorded (never swallowed) and the source
+        # is poisoned; the poison budget decides when to stop.
+        val parse_body = source_parse_implementation_v1()
+        expect(parse_body).to_contain("if par_had_error_get():")
+        expect(parse_body).to_contain("self.ctx.add_error(\n                    driver_parse_error_message(source.path))")
+        expect(parse_body).to_contain("poison_ctx.mark_module_poisoned(source.module_name)")
+        expect(parse_body).to_contain("if poison_ctx.poison_budget_exhausted():")
+
+        # Phase 3: each module's lowering errors are folded into ctx.errors
+        # inside the per-source loop, after the module's error count is read.
+        val hir_body = rt_file_read_text("src/compiler/80.driver/driver_hir_pipeline_lowering.spl") ?? ""
+        val hir_count = hir_body.index_of("val module_error_count: i64 = lowering.lowering_error_count()") ?? -1
+        val hir_error_collect = hir_body.index_of("self.ctx.add_error(module_error_message)") ?? -1
+        expect(hir_count).to_be_greater_than(-1)
+        expect(hir_error_collect).to_be_greater_than(hir_count)
+
+    it "collects only the source roots supplied by its caller":
+        # @req REQ-SSPEC-COMPILER
+        step("collects only the source roots supplied by its caller")
+        val loading = rt_file_read_text("src/compiler/80.driver/driver_entry_closure_core.spl") ?? ""
+        val helpers = rt_file_read_text("src/compiler/80.driver/driver_helpers.spl") ?? ""
+
+        # 37237cdf1e4 admits the exact requested native entry through the
+        # explicit compiler-source loader; every other path stays bulk.
+        expect(loading).to_contain("val loaded = if explicit_entry: _driver_collect_explicit_compiler_source(path)\n                else: _driver_load_bulk_source_file(path, native_entry_active)")
+        expect(loading).to_contain("for path in paths:\n        val loaded = _driver_collect_sources(path)")
+        expect(loading).to_not_contain("find src/app src/lib src/compiler src/runtime")
+        expect(helpers).to_not_contain("find src/app src/lib src/compiler src/runtime")
+        # driver_helpers.spl no longer carries a second, co-compiled collector.
+        # Collapsed 2026-08-11; see
+        # driver_collect_sources_single_definition_spec.spl.
+        expect(helpers).to_not_contain("fn _driver_collect_sources(")
+        expect(helpers).to_not_contain("fn _driver_collect_sources_via_find(")
+
+    it "uses the canonical numbered-layer MIR module in legacy optimization passes":
+        val engine = rt_file_read_text("src/compiler/60.mir_opt/_OptimizationPasses/engine.spl") ?? ""
+        val io_passes = rt_file_read_text("src/compiler/60.mir_opt/_OptimizationPasses/io_passes.spl") ?? ""
+        val legacy_spec = rt_file_read_text("src/compiler/60.mir_opt/optimization_passes.spipe") ?? ""
+        expect(engine).to_contain("use compiler.mir.mir_data.*")
+        expect(io_passes).to_contain("use compiler.mir.mir_data.*")
+        expect(legacy_spec).to_contain("use compiler.mir.mir_data.*")
+        expect(engine).to_not_contain("use mir_data.*")
+        expect(io_passes).to_not_contain("use mir_data.*")
+        expect(legacy_spec).to_not_contain("use mir_data.*")
+
+    it "does not scan a sibling root omitted by its caller":
+        # @req REQ-SSPEC-COMPILER
+        step("does not scan a sibling root omitted by its caller")
+        val fixture = "{TMP_ROOT}/simple-entry-closure-source-roots"
+        val included = fixture + "/included"
+        val omitted = fixture + "/omitted"
+        expect(rt_dir_create(included, true)).to_be(true)
+        expect(rt_dir_create(omitted, true)).to_be(true)
+        expect(rt_file_write_text(included + "/main.spl", "fn main() -> i64: 0\n")).to_be(true)
+        expect(rt_file_write_text(omitted + "/database.spl", "fn unrelated() -> i64: 1\n")).to_be(true)
+
+        val sources = _driver_collect_sources_via_find([included])
+        expect(sources.len()).to_be_greater_than(0)
+        for source in sources:
+            expect(source.path).to_start_with(included)

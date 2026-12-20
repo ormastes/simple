@@ -1,0 +1,72 @@
+# Ordinary source entry for the self-hosted backend interpreter.
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# doc/08_tracking/bug/backend_interp_free_me_fn_self_not_copied_back_2026-12-14.md
+
+use std.spec.{describe, it, expect}
+
+struct FreeMePayload:
+    x: i64
+    items: [i64]
+
+impl FreeMePayload:
+    me set_and_bump(value: i64):
+        self.x = value
+        self.items.push(value)
+        self.x = self.x + 1
+
+struct FreeMeLoader:
+    cfg: FreeMePayload
+    n: i64
+
+impl FreeMeLoader:
+    me begin(value: i64) -> i64:
+        self.n = self.n + 1
+        self.cfg.set_and_bump(value)
+        self.n
+
+fn empty_free_me_loader() -> FreeMeLoader:
+    FreeMeLoader(cfg: FreeMePayload(x: 0, items: []), n: 0)
+
+me free_me_begin(self: FreeMeLoader, value: i64) -> i64:
+    self.begin(value)
+
+fn plain_fn_begin(self: FreeMeLoader, value: i64) -> i64:
+    self.begin(value)
+
+me free_me_bump(self: FreeMeLoader, value: i64) -> i64:
+    self.n = self.n + value
+    self.n
+
+# The index is computed by a `me` method on a local picker, not a module-level
+# counter: Stage 2 loses module-global writes made inside an `it` block
+# (stage2_spec_closure_module_global_write_lost_2026-12-15). A second
+# evaluation of the index would move the picker to 2 and the store to slot 2.
+struct FreeMePicker:
+    n: i64
+
+impl FreeMePicker:
+    me next() -> i64:
+        self.n = self.n + 1
+        self.n
+
+describe "free me receiver copy-back (direct)":
+    it "writes back a struct receiver changed by nested methods":
+        var loader = empty_free_me_loader()
+        expect(free_me_begin(loader, 8)).to_equal(1)
+        expect(loader.n).to_equal(1)
+        expect(loader.cfg.x).to_equal(9)
+        expect(loader.cfg.items).to_equal([8])
+
+    it "writes a direct self field store through a computed argument place once":
+        var picker = FreeMePicker(n: 0)
+        var loaders = [empty_free_me_loader(), empty_free_me_loader()]
+        expect(free_me_bump(loaders[picker.next()], 7)).to_equal(7)
+        expect(picker.n).to_equal(1)
+        expect(loaders[0].n).to_equal(0)
+        expect(loaders[1].n).to_equal(7)
+
+    it "does not copy a plain fn self parameter back to its caller":
+        var loader = empty_free_me_loader()
+        expect(plain_fn_begin(loader, 8)).to_equal(1)
+        expect(loader.n).to_equal(0)
+        expect(loader.cfg.x).to_equal(0)

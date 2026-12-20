@@ -1,0 +1,67 @@
+# Reproducer spec for seed_stage2_optional_dot_question_collection_semantics_divergence_2026-11-22.
+#
+# Verifies collection and collection-optional `.?` semantics: empty arrays,
+# empty dicts, bare empty strings, Some([]), and Some({}) are absent for `.?`,
+# while non-empty collections and Some("") are present.
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn _stage2_run_dot_q(src: text) -> text:
+    val module = parse_full_frontend(src, "dotq_stage2.spl", "dotq_stage2", Logger(level: 0))
+    var lowering = HirLowering.with_filename("dotq_stage2.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.Bool(b))): "bool:" + b.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn opt_empty_arr() -> [i64]?:
+    val xs: [i64] = []
+    Some(xs)
+
+fn opt_nonempty_arr() -> [i64]?:
+    Some([42])
+
+fn opt_empty_dict() -> Dict<text, i64>?:
+    val d: Dict<text, i64> = {}
+    Some(d)
+
+describe "collection and collection-optional .? semantics":
+    it "treats empty arrays and Some([]) as absent for .?":
+        val empty: [i64] = []
+        val opt_e = opt_empty_arr()
+        val opt_n = opt_nonempty_arr()
+        val opt_none: [i64]? = None
+        expect(empty.?).to_equal(false)
+        expect(opt_e.?).to_equal(false)
+        expect(not opt_e.?).to_equal(true)
+        expect(opt_e.is_none()).to_equal(false)
+        expect(opt_n.?).to_equal(true)
+        expect(opt_none.?).to_equal(false)
+
+    it "treats empty dicts and Some({}) as absent for .?":
+        val empty_d: Dict<text, i64> = {}
+        val non_empty_d: Dict<text, i64> = {"k": 1}
+        val opt_ed = opt_empty_dict()
+        expect(empty_d.?).to_equal(false)
+        expect(non_empty_d.?).to_equal(true)
+        expect(opt_ed.?).to_equal(false)
+        expect(opt_ed.is_none()).to_equal(false)
+
+    it "treats bare empty text as absent while keeping Some(\"\") present":
+        val s_empty = ""
+        val s_some: text? = Some("")
+        expect(s_empty.?).to_equal(false)
+        expect(s_some.?).to_equal(true)
+
+    it "evaluates collection and Some(empty) .? identically in Stage-2 InterpreterBackendImpl":
+        expect(_stage2_run_dot_q("fn main() -> bool:\n    val xs: [i64] = []\n    val ox: [i64]? = Some(xs)\n    not ox.? and not xs.?\n")).to_equal("bool:true")
+        expect(_stage2_run_dot_q("fn main() -> bool:\n    val s: text? = Some(\"\")\n    val b = \"\"\n    s.? and not b.?\n")).to_equal("bool:true")
+        expect(_stage2_run_dot_q("fn main() -> bool:\n    val d: Dict<text, i64> = {}\n    val od: Dict<text, i64>? = Some(d)\n    not od.? and not d.?\n")).to_equal("bool:true")

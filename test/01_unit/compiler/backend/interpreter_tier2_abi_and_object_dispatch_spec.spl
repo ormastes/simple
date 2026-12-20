@@ -1,0 +1,495 @@
+# Fast-closure regression spec for Tier 2 interpreter ABI and object dispatch fixes:
+# 1. rt_text_to_bytes non-string fallback returns Value.Array([]) (PR #13607 P2)
+# 2. rt_bytes_to_text is bound for string_core / utf8 / all declarers (Cluster 4)
+# 3. rt_bytes_alloc, rt_byte_array_new, rt_byte_array_new_len support both [u8] and [u8]? (Cluster 4)
+# 4. eval_builtin_method resolves Value.Object class name via ObjectStore instead of "object" (Cluster 1)
+# 5. rt_path_* externs bound in interpreter_run_abi (Cluster: path_absolute/path_* unbound)
+# 6. eval_struct_lit populates defaulted struct fields (local and imported via type_owner)
+# 7. eval_index_expr and assign_compound_place support negative indexing on Array/Tuple/String
+# 8. HirUnaryOp.Ref / RefMut / Deref with RefStore write-through
+#
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_compare.spl
+# @cover src/compiler/70.backend/backend/objects.spl
+# @cover src/compiler/70.backend/backend/env.spl
+
+use std.spec.{describe, it, expect}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.env.{Environment, EvalContext, InterpModuleIndex}
+use compiler.backend.backend_types.{Value, ObjectValue, backend_value_option_v1}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi, interpreter_run_abi_typed}
+use compiler.hir.hir.*
+use compiler.common.attributes.{parse_layout_attrs}
+use compiler.common.diagnostics.span.{Span}
+
+fn _unit_type(sp: Span) -> HirType:
+    HirType(kind: HirTypeKind.Unit, span: sp)
+
+fn _optional_type(sp: Span) -> HirType:
+    HirType(kind: HirTypeKind.Optional(_unit_type(sp)), span: sp)
+
+fn _nil_expr(sp: Span) -> HirExpr:
+    HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: _unit_type(sp), span: sp)
+
+fn _empty_block(sp: Span) -> HirBlock:
+    HirBlock(stmts: [], has: false, value: _nil_expr(sp), span: sp)
+
+fn _make_extern_fn(sym_id: i64, name: text, ret_type: HirType, sp: Span) -> HirFunction:
+    HirFunction(
+        symbol: SymbolId.new(sym_id),
+        name: name,
+        type_params: [],
+        params: [],
+        return_type: ret_type,
+        body: _empty_block(sp),
+        effects: [],
+        visibility: Visibility.Public,
+        is_async: false,
+        is_static: false,
+        is_public: true,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: true,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: sp,
+        is_gpu_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_generic_template: false
+    )
+
+describe "Interpreter Tier 2 ABI bindings":
+    it "returns empty byte array for rt_text_to_bytes on non-string input":
+        val res = interpreter_run_abi("rt_text_to_bytes", "lib.common.text_bytes", true, [Value.Int(1)], [])
+        expect(res.?).to_equal(true)
+        var is_empty_arr = false
+        match res.unwrap():
+            case Ok(Value.Array(items)):
+                is_empty_arr = items.len() == 0
+            case _: ()
+        expect(is_empty_arr).to_equal(true)
+
+    it "binds rt_bytes_to_text for string_core and utf8 modules":
+        val nul_res = interpreter_run_abi("rt_bytes_to_text", "lib.common.string_core", true, [Value.Array([Value.Int(0)])], [])
+        expect(nul_res).to_equal(Some(Ok(Value.String("\0"))))
+        val utf8_res = interpreter_run_abi("rt_bytes_to_text", "lib.common.encoding.utf8", true, [Value.Array([Value.Int(65)])], [])
+        expect(utf8_res).to_equal(Some(Ok(Value.String("A"))))
+
+    it "binds rt_bytes_alloc, rt_byte_array_new, and rt_byte_array_new_len for both [u8] and [u8]?":
+        val alloc_bare = interpreter_run_abi_typed("rt_bytes_alloc", "test.dbfs", true, [Value.Int(3)], [], false)
+        expect(alloc_bare).to_equal(Some(Ok(Value.Array([Value.Int(0), Value.Int(0), Value.Int(0)]))))
+
+        val alloc_opt = interpreter_run_abi_typed("rt_bytes_alloc", "lib.common.memory.packed_span", true, [Value.Int(2)], [], true)
+        expect(alloc_opt).to_equal(Some(Ok(backend_value_option_v1(Some(Value.Array([Value.Int(0), Value.Int(0)]))))))
+
+        val alloc_neg_opt = interpreter_run_abi_typed("rt_bytes_alloc", "lib.common.memory.packed_span", true, [Value.Int(-1)], [], true)
+        expect(alloc_neg_opt).to_equal(Some(Ok(backend_value_option_v1(None))))
+
+        val new_bare = interpreter_run_abi_typed("rt_byte_array_new", "test.sffi", true, [Value.Int(16)], [], false)
+        expect(new_bare).to_equal(Some(Ok(Value.Array([]))))
+
+        val new_opt = interpreter_run_abi_typed("rt_byte_array_new", "lib.common.text_bytes", true, [Value.Int(16)], [], true)
+        expect(new_opt).to_equal(Some(Ok(backend_value_option_v1(Some(Value.Array([]))))))
+
+        val new_len_bare = interpreter_run_abi_typed("rt_byte_array_new_len", "test.sffi", true, [Value.Int(2)], [], false)
+        expect(new_len_bare).to_equal(Some(Ok(Value.Array([Value.Int(0), Value.Int(0)]))))
+
+    it "binds rt_file_lock, rt_file_unlock, and rt_file_write_bytes in interpreter_io_runtime_abi":
+        val _mk = interpreter_run_abi("rt_dir_create_all", "lib.nogc_sync_mut.io.dir_ops", true, [Value.String("build")], [])
+        val tmp_path = "build/test_tier2_abi_bytes_lock.bin"
+        val wrote = interpreter_run_abi("rt_file_write_bytes", "test.dbfs", true, [Value.String(tmp_path), Value.Array([Value.Int(65), Value.Int(66)])], [])
+        expect(wrote).to_equal(Some(Ok(Value.Bool(true))))
+        val lock_res = interpreter_run_abi("rt_file_lock", "lib.nogc_sync_mut.io.file_ops", true, [Value.String(tmp_path + ".lock"), Value.Int(1)], [])
+        expect(lock_res.?).to_equal(true)
+        match lock_res.unwrap():
+            case Ok(Value.Int(h)):
+                expect(h >= 0).to_equal(true)
+                val unlocked = interpreter_run_abi("rt_file_unlock", "lib.nogc_sync_mut.io.file_ops", true, [Value.Int(h)], [])
+                expect(unlocked).to_equal(Some(Ok(Value.Bool(true))))
+            case _:
+                expect(false).to_equal(true)
+        val _ = interpreter_run_abi("rt_file_delete", "lib.nogc_sync_mut.io_runtime", true, [Value.String(tmp_path)], [])
+        val _ = interpreter_run_abi("rt_file_delete", "lib.nogc_sync_mut.io_runtime", true, [Value.String(tmp_path + ".lock")], [])
+
+    it "threads HirFunction.return_type optionality through call_hir_function for rt_bytes_alloc":
+        val sp = Span.default()
+        var syms = SymbolTable.new()
+        val sym_bare = syms.define("rt_bytes_alloc", SymbolKind.Function, None, sp, Visibility.Public, false, "test.dbfs")
+        val sym_opt = syms.define("rt_bytes_alloc", SymbolKind.Function, None, sp, Visibility.Public, false, "lib.common.memory.packed_span")
+        val mod = HirModule(name: "abi_fixture", path: "abi_fixture.spl", symbols: syms)
+        val backend = InterpreterBackendImpl.new()
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false)
+
+        val fn_bare = _make_extern_fn(sym_bare.id, "rt_bytes_alloc", _unit_type(sp), sp)
+        val bare_res = backend.call_hir_function(fn_bare, [Value.Int(2)], ctx)
+        expect(bare_res).to_equal(Ok(Value.Array([Value.Int(0), Value.Int(0)])))
+
+        val fn_opt = _make_extern_fn(sym_opt.id, "rt_bytes_alloc", _optional_type(sp), sp)
+        val opt_res = backend.call_hir_function(fn_opt, [Value.Int(2)], ctx)
+        expect(opt_res).to_equal(Ok(backend_value_option_v1(Some(Value.Array([Value.Int(0), Value.Int(0)])))))
+
+describe "Interpreter unresolved object method dispatch":
+    it "dispatches Type::method for Value.Object via ObjectStore class name instead of object":
+        val sp = Span.default()
+        var syms = SymbolTable.new()
+        val fn_sym = syms.define("SampleObj::ping", SymbolKind.Method, None, sp, Visibility.Public, false, "obj_fixture")
+        val self_sym = syms.define("self", SymbolKind.Param, None, sp, Visibility.Private, false, "obj_fixture")
+        val ret_expr = HirExpr(kind: HirExprKind.IntLit(42, None), has_type_: false, type_: _unit_type(sp), span: sp)
+        val ping_block = HirBlock(stmts: [], has: true, value: ret_expr, span: sp)
+        val self_param = HirParam(symbol: self_sym, name: "self", type_: _unit_type(sp), has_default: false, default: _nil_expr(sp), span: sp, is_mutable: false)
+        val ping_fn = HirFunction(
+            symbol: fn_sym,
+            name: "SampleObj::ping",
+            type_params: [],
+            params: [self_param],
+            return_type: _unit_type(sp),
+            body: ping_block,
+            effects: [],
+            visibility: Visibility.Public,
+            is_async: false,
+            is_static: false,
+            is_public: true,
+            is_method: true,
+            is_mutable: false,
+            is_const: false,
+            is_extern: false,
+            func_attr: FunctionAttr.default(),
+            has_suspension: false,
+            has_doc_comment: false,
+            doc_comment: "",
+            span: sp,
+            is_gpu_kernel: false,
+            gpu_target: "",
+            gpu_backend_order: "",
+            is_generic_template: false
+        )
+        var methods: Dict<text, HirFunction> = {}
+        methods["SampleObj::ping"] = ping_fn
+
+        var env = Environment.new()
+        var obj_fields: Dict<text, Value> = {}
+        val handle = env.store.alloc("SampleObj", obj_fields)
+        env.define("obj", Value.Object(ObjectValue(class_name: "SampleObj", handle: handle)))
+        var names: Dict<i64, text> = {}
+        names[1] = "obj"
+        val mod = HirModule(name: "obj_fixture", path: "obj_fixture.spl", symbols: syms)
+        val backend = InterpreterBackendImpl.new()
+        val ctx = EvalContext(
+            env: env,
+            module: mod,
+            backend: backend,
+            names: names,
+            fn_by_name: {},
+            has_fn_index: false,
+            method_by_key: methods,
+            has_method_index: true
+        )
+        val recv_expr = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "obj"), has_type_: false, type_: _unit_type(sp), span: sp)
+        val call_res = backend.eval_builtin_method(recv_expr, "ping", [], ctx, sp)
+        expect(call_res).to_equal(Ok(Value.Int(42)))
+
+    it "binds rt_path_* externs in interpreter_io_runtime_abi":
+        val abs_res = interpreter_run_abi("rt_path_absolute", "lib.nogc_sync_mut.sffi.io", true, [Value.String(".")], [])
+        expect(abs_res.?).to_equal(true)
+        var abs_ok = false
+        match abs_res.unwrap():
+            case Ok(Value.Option(inner)):
+                if val Some(inner_v) = inner:
+                    match inner_v:
+                        case Value.String(p): abs_ok = p.len() > 0
+                        case _: ()
+            case _: ()
+        expect(abs_ok).to_equal(true)
+
+        val join_res = interpreter_run_abi("rt_path_join", "lib.nogc_sync_mut.sffi.io", true, [Value.String("alpha"), Value.String("beta.spl")], [])
+        expect(join_res.?).to_equal(true)
+        var join_ok = false
+        match join_res.unwrap():
+            case Ok(Value.String(p)):
+                join_ok = p.contains("alpha") and p.ends_with("beta.spl")
+            case _: ()
+        expect(join_ok).to_equal(true)
+
+        expect(interpreter_run_abi("rt_path_basename", "lib.nogc_sync_mut.sffi.io", true, [Value.String("dir/sub/file.spl")], [])).to_equal(Some(Ok(Value.String("file.spl"))))
+        expect(interpreter_run_abi("rt_path_parent", "lib.nogc_sync_mut.sffi.io", true, [Value.String("dir/sub/file.spl")], [])).to_equal(Some(Ok(Value.String("dir/sub"))))
+        expect(interpreter_run_abi("rt_path_filename", "lib.nogc_sync_mut.sffi.io", true, [Value.String("dir/sub/file.spl")], [])).to_equal(Some(Ok(Value.String("file.spl"))))
+        expect(interpreter_run_abi("rt_path_extension", "lib.nogc_sync_mut.sffi.io", true, [Value.String("dir/sub/file.spl")], [])).to_equal(Some(Ok(Value.String("spl"))))
+        val norm_res = interpreter_run_abi("rt_path_normalize", "lib.nogc_sync_mut.sffi.io", true, [Value.String("dir/./sub/../file.spl")], [])
+        expect(norm_res.?).to_equal(true)
+        var norm_ok = false
+        match norm_res.unwrap():
+            case Ok(Value.String(p)):
+                norm_ok = p.contains("file.spl") and not p.contains("..")
+            case _: ()
+        expect(norm_ok).to_equal(true)
+
+describe "Interpreter StructLit default field initialization":
+    it "populates omitted defaulted fields and preserves explicit overrides locally and across modules":
+        val sp = Span.default()
+        var owner_syms = SymbolTable.new()
+        val struct_sym = owner_syms.define("TaskCfg", SymbolKind.Struct, None, sp, Visibility.Public, false, "cfg_owner")
+        val f1_sym = owner_syms.define("name", SymbolKind.Field, None, sp, Visibility.Public, false, "cfg_owner")
+        val f2_sym = owner_syms.define("memory_policy", SymbolKind.Field, None, sp, Visibility.Public, false, "cfg_owner")
+        val def_expr = HirExpr(kind: HirExprKind.StringLit("enforce", None), has_type_: false, type_: _unit_type(sp), span: sp)
+        val f1 = HirField(symbol: f1_sym, name: "name", type_: _unit_type(sp), has_default: false, default: _nil_expr(sp), visibility: Visibility.Public, is_public: true, is_volatile: false, has_bits_attr: false, bits_width: 0, has_fixed_address: false, fixed_address: 0, span: sp)
+        val f2 = HirField(symbol: f2_sym, name: "memory_policy", type_: _unit_type(sp), has_default: true, default: def_expr, visibility: Visibility.Public, is_public: true, is_volatile: false, has_bits_attr: false, bits_width: 0, has_fixed_address: false, fixed_address: 0, span: sp)
+        val cfg_struct = HirStruct(
+            symbol: struct_sym,
+            name: "TaskCfg",
+            type_params: [],
+            fields: [f1, f2],
+            visibility: Visibility.Public,
+            is_public: true,
+            has_doc_comment: false,
+            doc_comment: "",
+            span: sp,
+            has_layout_attr: false,
+            layout_attr: parse_layout_attrs([]),
+            has_platform_attr: false,
+            platform_has_error: false,
+            platform_has_warning: false,
+            platform_diagnostic_message: "",
+            platform_diagnostic_line: 0,
+            is_generic_template: false,
+            has_specialization_of: false,
+            specialization_of: "",
+            type_bindings: {}
+        )
+        var structs: Dict<text, HirStruct> = {}
+        structs["TaskCfg"] = cfg_struct
+
+        val owner_mod = HirModule(name: "cfg_owner", path: "cfg_owner.spl", symbols: owner_syms)
+        val backend = InterpreterBackendImpl.new()
+        val local_ctx = EvalContext(
+            env: Environment.new(),
+            module: owner_mod,
+            backend: backend,
+            names: {},
+            fn_by_name: {},
+            has_fn_index: false,
+            struct_by_name: structs,
+            has_struct_index: true
+        )
+        val cfg_ty = HirType(kind: HirTypeKind.Named(struct_sym, []), span: sp)
+        val name_arg = HirExpr(kind: HirExprKind.StringLit("t1", None), has_type_: false, type_: _unit_type(sp), span: sp)
+        val local_res = backend.eval_struct_lit(cfg_ty, [("name", name_arg)], local_ctx)
+        expect(local_res.is_ok()).to_equal(true)
+        var local_policy = ""
+        match local_res:
+            case Ok(Value.Struct(_, sf)):
+                local_policy = match sf["memory_policy"]:
+                    case Value.String(s): s
+                    case _: ""
+            case _: ()
+        expect(local_policy).to_equal("enforce")
+
+        val override_arg = HirExpr(kind: HirExprKind.StringLit("monitor", None), has_type_: false, type_: _unit_type(sp), span: sp)
+        val override_res = backend.eval_struct_lit(cfg_ty, [("name", name_arg), ("memory_policy", override_arg)], local_ctx)
+        var override_policy = ""
+        match override_res:
+            case Ok(Value.Struct(_, sf)):
+                override_policy = match sf["memory_policy"]:
+                    case Value.String(s): s
+                    case _: ""
+            case _: ()
+        expect(override_policy).to_equal("monitor")
+
+        var caller_syms = SymbolTable.new()
+        val caller_struct_sym = caller_syms.define("TaskCfg", SymbolKind.Struct, None, sp, Visibility.Public, false, "cfg_owner")
+        val caller_mod = HirModule(name: "cfg_caller", path: "cfg_caller.spl", symbols: caller_syms)
+        var type_owner: Dict<text, HirModule> = {}
+        type_owner["TaskCfg"] = owner_mod
+        var mod_indexes: Dict<text, InterpModuleIndex> = {}
+        mod_indexes["cfg_owner"] = InterpModuleIndex(struct_by_name: structs, ready: true)
+        val caller_ctx = EvalContext(
+            env: Environment.new(),
+            module: caller_mod,
+            backend: backend,
+            names: {},
+            fn_by_name: {},
+            has_fn_index: false,
+            has_struct_index: true,
+            module_indexes: mod_indexes,
+            type_owner: type_owner,
+            has_type_owner: true
+        )
+        val caller_ty = HirType(kind: HirTypeKind.Named(caller_struct_sym, []), span: sp)
+        val cross_res = backend.eval_struct_lit(caller_ty, [("name", name_arg)], caller_ctx)
+        var cross_policy = ""
+        match cross_res:
+            case Ok(Value.Struct(_, sf)):
+                cross_policy = match sf["memory_policy"]:
+                    case Value.String(s): s
+                    case _: ""
+            case _: ()
+        expect(cross_policy).to_equal("enforce")
+
+describe "Interpreter String * Int repetition":
+    it "evaluates text * int, int * text, and non-positive counts":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.eval_binop(HirBinOp.Mul, Value.String("ab"), Value.Int(3), sp, false, false)).to_equal(Ok(Value.String("ababab")))
+        expect(backend.eval_binop(HirBinOp.Mul, Value.Int(3), Value.String("x"), sp, false, false)).to_equal(Ok(Value.String("xxx")))
+        expect(backend.eval_binop(HirBinOp.Mul, Value.String("ab"), Value.Int(0), sp, false, false)).to_equal(Ok(Value.String("")))
+        expect(backend.eval_binop(HirBinOp.Mul, Value.String("ab"), Value.Int(-2), sp, false, false)).to_equal(Ok(Value.String("")))
+
+fn _neg_int(n: i64, sp: Span) -> HirExpr:
+    HirExpr(kind: HirExprKind.IntLit(n, None), has_type_: false, type_: _unit_type(sp), span: sp)
+
+fn _neg_var(name: text, sp: Span) -> HirExpr:
+    HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), name), has_type_: false, type_: _unit_type(sp), span: sp)
+
+describe "Interpreter negative indexing":
+    it "reads and writes negative indices on Array, Tuple, and String with bounds checks":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "neg_idx_mod", path: "neg_idx_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        ctx.env.define("arr", Value.Array([Value.Int(10), Value.Int(20), Value.Int(30)]))
+        ctx.env.define("tup", Value.Tuple([Value.Int(1), Value.Int(2), Value.Int(3)]))
+        ctx.env.define("txt", Value.String("abc"))
+
+        expect(backend.eval_index_expr(_neg_var("arr", sp), _neg_int(-1, sp), sp, ctx)).to_equal(Ok(Value.Int(30)))
+        expect(backend.eval_index_expr(_neg_var("arr", sp), _neg_int(-3, sp), sp, ctx)).to_equal(Ok(Value.Int(10)))
+        expect(backend.eval_index_expr(_neg_var("arr", sp), _neg_int(-4, sp), sp, ctx).is_err()).to_equal(true)
+
+        expect(backend.eval_index_expr(_neg_var("tup", sp), _neg_int(-1, sp), sp, ctx)).to_equal(Ok(Value.Int(3)))
+        expect(backend.eval_index_expr(_neg_var("tup", sp), _neg_int(-3, sp), sp, ctx)).to_equal(Ok(Value.Int(1)))
+        expect(backend.eval_index_expr(_neg_var("tup", sp), _neg_int(-4, sp), sp, ctx).is_err()).to_equal(true)
+
+        expect(backend.eval_index_expr(_neg_var("txt", sp), _neg_int(-1, sp), sp, ctx)).to_equal(Ok(Value.String("c")))
+        expect(backend.eval_index_expr(_neg_var("txt", sp), _neg_int(-3, sp), sp, ctx)).to_equal(Ok(Value.String("a")))
+        expect(backend.eval_index_expr(_neg_var("txt", sp), _neg_int(-4, sp), sp, ctx).is_err()).to_equal(true)
+
+        val arr_last_place = HirExpr(kind: HirExprKind.Index(_neg_var("arr", sp), _neg_int(-1, sp)), has_type_: false, type_: _unit_type(sp), span: sp)
+        expect(backend.assign_compound_place(arr_last_place, None, Value.Int(99), ctx, sp).is_ok()).to_equal(true)
+        expect(ctx.env.lookup("arr")).to_equal(Some(Value.Array([Value.Int(10), Value.Int(20), Value.Int(99)])))
+
+        val arr_oob_place = HirExpr(kind: HirExprKind.Index(_neg_var("arr", sp), _neg_int(-4, sp)), has_type_: false, type_: _unit_type(sp), span: sp)
+        expect(backend.assign_compound_place(arr_oob_place, None, Value.Int(77), ctx, sp).is_err()).to_equal(true)
+
+fn _unary_expr(op: HirUnaryOp, operand: HirExpr, sp: Span) -> HirExpr:
+    HirExpr(kind: HirExprKind.Unary(op, operand), has_type_: false, type_: _unit_type(sp), span: sp)
+
+fn _field_expr(base: HirExpr, name: text, sp: Span) -> HirExpr:
+    HirExpr(kind: HirExprKind.Field(base, name, None), has_type_: false, type_: _unit_type(sp), span: sp)
+
+describe "Interpreter Ref, RefMut, and Deref":
+    it "reads live owner through &x and rejects mutation or &mut reborrow of immutable ref":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_imm_mod", path: "ref_imm_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        ctx.env.define("x", Value.Int(10))
+
+        val r_res = backend.eval_expr(_unary_expr(HirUnaryOp.Ref, _neg_var("x", sp), sp), ctx)
+        expect(r_res.is_ok()).to_equal(true)
+        ctx.env.define("r", r_res.unwrap())
+
+        expect(backend.eval_expr(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), ctx)).to_equal(Ok(Value.Int(10)))
+        ctx.env.assign("x", Value.Int(25))
+        expect(backend.eval_expr(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), ctx)).to_equal(Ok(Value.Int(25)))
+
+        val mut_write = backend.exec_assign_stmt(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), None, _neg_int(99, sp), sp, ctx)
+        expect(mut_write.is_err()).to_equal(true)
+
+        val mut_reborrow = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("r", sp), sp), ctx)
+        expect(mut_reborrow.is_err()).to_equal(true)
+
+    it "writes through &mut x on *r = 42, *r += 8, and &mut r reborrow":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_mut_mod", path: "ref_mut_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        ctx.env.define("x", Value.Int(5))
+
+        val r = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("x", sp), sp), ctx).unwrap()
+        ctx.env.define("r", r)
+
+        expect(backend.exec_assign_stmt(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), None, _neg_int(42, sp), sp, ctx).is_ok()).to_equal(true)
+        expect(ctx.env.lookup("x")).to_equal(Some(Value.Int(42)))
+
+        expect(backend.exec_assign_stmt(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), Some(HirAssignOp.Add), _neg_int(8, sp), sp, ctx).is_ok()).to_equal(true)
+        expect(ctx.env.lookup("x")).to_equal(Some(Value.Int(50)))
+
+        val r2 = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("r", sp), sp), ctx).unwrap()
+        ctx.env.define("r2", r2)
+        expect(backend.exec_assign_stmt(_unary_expr(HirUnaryOp.Deref, _neg_var("r2", sp), sp), None, _neg_int(77, sp), sp, ctx).is_ok()).to_equal(true)
+        expect(ctx.env.lookup("x")).to_equal(Some(Value.Int(77)))
+
+    it "persists cross-scope &mut struct field and indexed element mutations to caller":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_struct_mod", path: "ref_struct_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        val owner_val = Value.Struct("BuildActionCoordinatorV1", {
+            "cancelled": Value.Bool(false),
+            "runtime": Value.Array([Value.Int(0), Value.Int(1)])
+        })
+        ctx.env.define("owner", owner_val)
+
+        val borrowed = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("owner", sp), sp), ctx).unwrap()
+        ctx.env.push_scope()
+        ctx.env.define("coordinator", borrowed)
+
+        val bool_true = HirExpr(kind: HirExprKind.BoolLit(true), has_type_: false, type_: _unit_type(sp), span: sp)
+        expect(backend.exec_assign_stmt(_field_expr(_neg_var("coordinator", sp), "cancelled", sp), None, bool_true, sp, ctx).is_ok()).to_equal(true)
+
+        val rt_idx = HirExpr(kind: HirExprKind.Index(_field_expr(_neg_var("coordinator", sp), "runtime", sp), _neg_int(0, sp)), has_type_: false, type_: _unit_type(sp), span: sp)
+        expect(backend.exec_assign_stmt(rt_idx, None, _neg_int(99, sp), sp, ctx).is_ok()).to_equal(true)
+        ctx.env.pop_scope()
+
+        val updated_owner = ctx.env.lookup("owner").unwrap()
+        var cancelled_flag = false
+        var rt0: i64 = -1
+        match updated_owner:
+            case Value.Struct(_, sf):
+                match sf["cancelled"]:
+                    case Value.Bool(b): cancelled_flag = b
+                    case _: ()
+                match sf["runtime"]:
+                    case Value.Array(elems):
+                        match elems[0]:
+                            case Value.Int(n): rt0 = n
+                            case _: ()
+                    case _: ()
+            case _: ()
+        expect(cancelled_flag).to_equal(true)
+        expect(rt0).to_equal(99)
+
+    it "writes back mutating array builtin methods through &mut reference":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_arr_mod", path: "ref_arr_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        ctx.env.define("xs", Value.Array([Value.Int(1), Value.Int(2)]))
+
+        val borrowed = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("xs", sp), sp), ctx).unwrap()
+        ctx.env.push_scope()
+        ctx.env.define("r", borrowed)
+        val push_arg = HirCallArg(has_name: false, name: "", value: _neg_int(3, sp), span: sp)
+        expect(backend.eval_builtin_method(_neg_var("r", sp), "push", [push_arg], ctx, sp)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+        ctx.env.pop_scope()
+
+        expect(ctx.env.lookup("xs")).to_equal(Some(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+
+    it "returns clear errors for Transpose and Deref on non-reference values":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_err_mod", path: "ref_err_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+
+        val tr_res = backend.eval_unaryop(HirUnaryOp.Transpose, Value.Int(1), sp)
+        expect(tr_res).to_equal(Err(BackendError.not_implemented("transpose (') not implemented")))
+
+        val deref_non_ref = backend.eval_expr(_unary_expr(HirUnaryOp.Deref, _neg_int(5, sp), sp), ctx)
+        expect(deref_non_ref.is_err()).to_equal(true)

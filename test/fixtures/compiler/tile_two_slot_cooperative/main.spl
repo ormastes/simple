@@ -1,0 +1,139 @@
+"""Normal frontend fixture for an authored two-slot GEMM with owned strided storage."""
+
+use std.common.binary_io.{f32_from_bits, f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.gc_async_mut.gpu.tile.{
+    matrix_f16_bits, store_region_ready as write_tile,
+    gemm_region_two_slot_ready as submit_staged_dense
+}
+use std.gc_async_mut.gpu.tile_domain.{ProcessingTileOutputRegion, pipeline, tiles}
+use std.gc_async_mut.gpu.tile_reference.{
+    ProcessingTileF32Accumulator, ProcessingTileF32OutputView, ProcessingTileLoadedF16, fragment_f32_cpu
+}
+use std.common.processing.tile_ir.{ProcessingTileF16View}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, processing_open_configured_sosix}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+# A caller-local function must not intercept the prepared implementation.
+fn gemm_store_region_two_slot_ready() -> i64:
+    721
+
+@simd
+pub fn authored(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View, right: ProcessingTileF16View,
+        destination: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(region, 2, 2):
+        var acc: ProcessingTileF32Accumulator = fragment_f32_cpu(tile.rows, tile.cols, fill: 0.0)?
+        for k in pipeline(0..left.cols, step: 2, stages: 2):
+            val x: ProcessingTileLoadedF16 = left.load_tile_cpu(tile.row, k, tile.rows, 2, pad: 0)?
+            val y: ProcessingTileLoadedF16 = right.load_tile_cpu(k, tile.col, 2, tile.cols, pad: 0)?
+            acc = acc.mma_cpu(x, y)?
+        write_tile(ready, destination, acc.relu_cpu()?, tile)
+
+@simd
+pub fn authored_suffixed_zero(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View, right: ProcessingTileF16View,
+        destination: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(region, 2, 2):
+        var acc: ProcessingTileF32Accumulator = fragment_f32_cpu(tile.rows, tile.cols, fill: 0.00_0E+12f32)?
+        for k in pipeline(0..left.cols, step: 2, stages: 2):
+            val x: ProcessingTileLoadedF16 = left.load_tile_cpu(tile.row, k, tile.rows, 2, pad: 0)?
+            val y: ProcessingTileLoadedF16 = right.load_tile_cpu(k, tile.col, 2, tile.cols, pad: 0)?
+            acc = acc.mma_cpu(x, y)?
+        write_tile(ready, destination, acc.relu_cpu()?, tile)
+
+@simd
+pub fn authored_dense(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View,
+        right: ProcessingTileF16View, region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(region, tile_cols: 2, tile_rows: 2):
+        submit_staged_dense(
+            ready: ready, left: left, right: right, output_region: tile, tile_cols: 2, tile_rows: 2, inner_step: 2)
+
+fn terminal_matches(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> bool:
+    for attempt in 0..200000:
+        match ready.observe(ticket):
+            case Ok(ProcessingObservation.Terminal(done)): return processing_tickets_match(done.ticket, ticket)
+            case Ok(ProcessingObservation.Pending): pass
+            case _: return false
+    false
+
+fn main() -> i64:
+    assert(gemm_store_region_two_slot_ready() == 721)
+    val profile = processing_selected_backend()
+    val args = cli_get_args()
+    if args.contains("--expect-cuda_strict") and profile != ProcessingBackendProfile.CudaStrict: return 14
+    if args.contains("--expect-vulkan_strict") and profile != ProcessingBackendProfile.VulkanStrict: return 14
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    if not vulkan and profile != ProcessingBackendProfile.CudaStrict and
+        profile != ProcessingBackendProfile.CpuReference: return 11
+    if vulkan and not vulkan_init(): return 12
+    val session = SosixCapabilityRef(slot: 79u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 3u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val one = 0x3c00u16
+    val minus_one = 0xbc00u16
+    var left_words: [u16] = []
+    var right_words: [u16] = []
+    for index in 0..15:
+        left_words.push(one)
+        right_words.push(if index % 3 == 2: minus_one else: one)
+    val left = matrix_f16_bits(left_words, 3, 5)
+    val right = matrix_f16_bits(right_words, 5, 3)
+    val poison = 0x4badc0deu32
+    var original: [f32] = []
+    for index in 0..17:
+        original.push(f32_from_bits(poison))
+    val destination = ProcessingTileF32OutputView(values: original, rows: 3, cols: 3, offset: 1, row_stride: 5)
+    val region = ProcessingTileOutputRegion(row: 1, col: 0, rows: 2, cols: 3)
+    val ticket = authored(control.operations, left, right, destination, region).unwrap()
+    if ticket.operation.generation != 1u32: return 1
+    if not terminal_matches(control.operations, ticket): return 2
+    val result = control.operations.take_result(ticket).unwrap()
+    if result.completion.completion.transferred != 24u64: return 4
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice:
+            if profile != ProcessingBackendProfile.CpuReference or result.origin != ProcessingBackendOrigin.Host or
+                result.device_readback_bytes.unwrap() != 0u64: return 3
+        case ProcessingDeviceEvidence.Cuda(identity):
+            if profile != ProcessingBackendProfile.CudaStrict or identity <= 0 or result.origin != ProcessingBackendOrigin.Cuda or
+                result.device_readback_bytes.unwrap() != 24u64: return 3
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            if not vulkan or identity.device_uuid.len() != 32 or identity.driver_uuid.len() != 32 or
+                result.origin != ProcessingBackendOrigin.Vulkan or result.device_readback_bytes.unwrap() != 24u64: return 3
+    match result.output:
+        case ProcessingCpuOutput.TileStore(store):
+            if store.region.row != 1 or store.region.col != 0 or store.region.rows != 2 or store.region.cols != 3:
+                return 5
+            if store.destination.offset != 1 or store.destination.row_stride != 5: return 6
+            for index in 0..17:
+                val expected = match index:
+                    case 6 | 7 | 11 | 12: 0x40a00000u32
+                    case 8 | 13: 0u32
+                    case _: poison
+                if f32_to_bits(store.destination.values[index]) != expected or f32_to_bits(original[index]) != poison:
+                    return 7
+        case _: return 8
+    val dense_ticket = authored_dense(control.operations, left, right, region).unwrap()
+    if processing_tickets_match(ticket, dense_ticket) or not terminal_matches(control.operations, dense_ticket):
+        return 15
+    val dense = control.operations.take_result(dense_ticket).unwrap()
+    if dense.origin != result.origin or dense.device_readback_bytes.unwrap() != result.device_readback_bytes.unwrap() or
+        dense.completion.completion.status != 0 or dense.completion.completion.transferred != 24u64:
+        return 16
+    match dense.output:
+        case ProcessingCpuOutput.TileGemm(tile):
+            if not tile.valid or tile.rows != 2 or tile.cols != 3 or tile.values.len() != 6: return 17
+            for index in 0..6:
+                val expected = if index % 3 == 2: 0xc0a00000u32 else: 0x40a00000u32
+                if f32_to_bits(tile.values[index]) != expected: return 18
+        case _: return 17
+    if not control.operations.take_result(dense_ticket).is_err(): return 19
+    if not control.operations.take_result(ticket).is_err() or not control.revoke() or not owner.shutdown(): return 9
+    if vulkan and not vulkan_shutdown(): return 13
+    print("PASS authored two-slot Tile owned strided store and exact ready ticket")
+    0

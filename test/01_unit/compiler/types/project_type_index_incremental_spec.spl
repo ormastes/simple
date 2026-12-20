@@ -1,0 +1,158 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, typecheck, perf
+#
+# Streaming HIR typechecks every lowered module against the project HIR set.
+# Each call built a fresh HmInferContext and re-registered the type methods of
+# EVERY loaded module (register_project_type_methods), so a per-file unit paid
+# targets x loaded registrations: 64 targets x ~1,850 interface modules in a
+# late boot-s6 compiler_cli_build unit, 0.4 s -> 11.6 s per target
+# (doc/08_tracking/bug/compiler_cli_native_build_unit_reparse_2026-12-17.md).
+#
+# HmProjectTypeIndexV1 registers each project module once, incrementally, and
+# a receipt reads it through HmInferContext.project_layer. These checks pin:
+#   - registrations grow with the project size, not with the number of syncs;
+#   - the index equals a fresh full registration after every sync (a trait
+#     whose impl was registered first is picked up when the trait arrives);
+#   - a replaced or removed module forces an exact rebuild;
+#   - receipts through the layer equal receipts through the full registration.
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirModule, HirType}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer_types.{HmInferContext, HmProjectTypeLayerV1}
+use compiler.types.type_infer.inference_control.*
+use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+
+fn _lower_src(src: text, path: text, mod_name: text) -> HirModule:
+    val parsed = parse_full_frontend(src, path, mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(parsed)
+
+# Impl first: its trait arrives in a later module (_impl_first drops the local
+# trait, a second row for the same file re-declares it under the same owner).
+val IMPL_SRC = "trait Shape:\n    fn area() -> i64\n\nstruct Rect:\n    w: i64\n    h: i64\n\nimpl Shape for Rect:\n    fn area() -> i64:\n        self.w * self.h\n\nimpl Rect:\n    fn wide() -> bool:\n        self.w > self.h\n"
+val TRAIT_SRC = "trait Shape:\n    fn area() -> i64\n    fn sides() -> i64\n\nstruct Sq:\n    s: i64\n\nimpl Shape for Sq:\n    fn area() -> i64:\n        self.s * self.s\n    fn sides() -> i64:\n        4\n\nenum Col:\n    Red\n    Blue(n: i64)\n"
+val CLASS_SRC = "class Acc:\n    total: i64\n\nimpl Acc:\n    fn add(n: i64) -> i64:\n        self.total + n\n\nenum Mode:\n    Fast\n    Slow(level: i64)\n"
+val TWIN_SRC = "trait Shape:\n    fn area() -> i64\n    fn perimeter() -> i64\n"
+val USER_SRC = "use pti.impls." + r"{Rect}" + "\nuse pti.acc." + r"{Acc}" + "\n\nfn use_rect(r: Rect) -> bool:\n    r.wide()\n\nfn use_acc(a: Acc) -> i64:\n    a.add(2)\n\nfn use_w(r: Rect) -> i64:\n    r.w\n"
+
+fn _sorted_bool(d: Dict<text, bool>) -> text:
+    var rows: [text] = []
+    for k in d.keys():
+        rows.push("{k}={d[k]}")
+    rows.sort().join("\n")
+
+fn _sorted_i64(d: Dict<text, i64>) -> text:
+    var rows: [text] = []
+    for k in d.keys():
+        rows.push("{k}={d[k]}")
+    rows.sort().join("\n")
+
+fn _sorted_ty(d: Dict<text, HirType>) -> text:
+    var rows: [text] = []
+    for k in d.keys():
+        rows.push("{k}={d[k].kind}")
+    rows.sort().join("\n")
+
+fn _dump_ctx(c: HmInferContext) -> text:
+    [_sorted_bool(c.declared_type_methods), _sorted_i64(c.declared_type_method_symbols),
+        _sorted_ty(c.declared_type_fields), _sorted_bool(c.loaded_owner_modules),
+        _sorted_bool(c.declared_enum_variants), _sorted_bool(c.declared_enums_known)].join("\n--\n")
+
+fn _dump_layer(l: HmProjectTypeLayerV1) -> text:
+    [_sorted_bool(l.declared_type_methods), _sorted_i64(l.declared_type_method_symbols),
+        _sorted_ty(l.declared_type_fields), _sorted_bool(l.loaded_owner_modules),
+        _sorted_bool(l.declared_enum_variants), _sorted_bool(l.declared_enums_known)].join("\n--\n")
+
+fn _full(project: Dict<text, HirModule>) -> text:
+    var c = HmInferContext.with_builtins()
+    c.register_project_type_methods(project)
+    _dump_ctx(c)
+
+fn _impl_first() -> HirModule:
+    var m = _lower_src(IMPL_SRC, "src/pti/impls.spl", "pti.impls")
+    m.traits = {}
+    m
+
+fn _modules() -> [HirModule]:
+    [_impl_first(),
+        _lower_src(TRAIT_SRC, "src/pti/shapes.spl", "pti.shapes"),
+        _lower_src(CLASS_SRC, "src/pti/acc.spl", "pti.acc")]
+
+val NAMES = ["pti.impls", "pti.shapes", "pti.acc"]
+
+describe "HmProjectTypeIndexV1 incremental project registration":
+    it "registers each project module once across growing syncs":
+        val mods = _modules()
+        var index = HmProjectTypeIndexV1.new()
+        var project: Dict<text, HirModule> = {}
+        var i = 0
+        while i < mods.len():
+            project[NAMES[i]] = mods[i]
+            index.sync_v1(project)
+            index.sync_v1(project)
+            i = i + 1
+        # Old shape: every sync re-registers the whole project (1+2+3)*2 = 12.
+        expect(index.registrations).to_equal(3)
+        expect(index.rebuilds).to_equal(1)
+
+    it "equals a fresh full registration after every sync":
+        val mods = _modules()
+        var index = HmProjectTypeIndexV1.new()
+        var project: Dict<text, HirModule> = {}
+        var i = 0
+        while i < mods.len():
+            project[NAMES[i]] = mods[i]
+            index.sync_v1(project)
+            expect(_dump_layer(index.layer_v1())).to_equal(_full(project))
+            i = i + 1
+
+    it "a trait registered after its impl reaches the impl's type":
+        val mods = _modules()
+        var index = HmProjectTypeIndexV1.new()
+        var project: Dict<text, HirModule> = {}
+        project[NAMES[0]] = mods[0]
+        index.sync_v1(project)
+        project["pti.impls.twin"] = _lower_src(TWIN_SRC, "src/pti/impls.spl", "pti.impls")
+        index.sync_v1(project)
+        expect(index.rebuilds).to_equal(1)
+        expect(index.pending_applied > 0).to_equal(true)
+        expect(_full(project).contains("Rect::perimeter=true")).to_equal(true)
+        expect(_dump_layer(index.layer_v1())).to_equal(_full(project))
+
+    it "rebuilds exactly on a replaced or removed module":
+        val mods = _modules()
+        var index = HmProjectTypeIndexV1.new()
+        var project: Dict<text, HirModule> = {}
+        project[NAMES[0]] = mods[0]
+        project[NAMES[1]] = mods[1]
+        index.sync_v1(project)
+        project[NAMES[1]] = mods[2]
+        index.invalidate_v1()
+        index.sync_v1(project)
+        expect(index.rebuilds).to_equal(2)
+        expect(_dump_layer(index.layer_v1())).to_equal(_full(project))
+        var smaller: Dict<text, HirModule> = {}
+        smaller[NAMES[0]] = mods[0]
+        index.sync_v1(smaller)
+        expect(index.rebuilds).to_equal(3)
+        expect(_dump_layer(index.layer_v1())).to_equal(_full(smaller))
+
+    it "a receipt through the layer equals one through the full registration":
+        val mods = _modules()
+        var project: Dict<text, HirModule> = {}
+        var i = 0
+        while i < mods.len():
+            project[NAMES[i]] = mods[i]
+            i = i + 1
+        val user = _lower_src(USER_SRC, "src/pti/user.spl", "pti.user")
+        var index = HmProjectTypeIndexV1.new()
+        index.sync_v1(project)
+        val full = collect_module_fn_value_receipt_v1("pti.user", user, project)
+        val layered = collect_module_fn_value_receipt_v1("pti.user", user, project, Some(index.layer_v1()))
+        expect(layered.messages).to_equal(full.messages)
+        expect(layered.warnings).to_equal(full.warnings)
+        expect(layered.errors).to_equal(full.errors)

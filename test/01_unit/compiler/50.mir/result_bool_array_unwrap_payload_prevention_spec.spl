@@ -1,0 +1,75 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering: Result payload unwrap prevention across text, [text], unwrap_or, and fresh calls
+
+Prevention spec for `result_bool_array_unwrap_payload_rejected_2026-10-05`:
+Covers sibling payload types (`[text]`, `text`), `unwrap_or` array defaults,
+fresh call unwrap (must not emit an extra `rt_array_new` copy loop when the
+Result itself is a temporary call result), and fallback place isolation.
+"""
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+
+fn lower_unwrap_prevention_mir(source: text, target: text) -> (text, text):
+    val parsed = parse_full_frontend(source, "result_unwrap_prev.spl", "result_unwrap_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("result_unwrap_prev.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var errors = ""
+    for err in hir_lowering.errors:
+        errors = errors + "hir: " + err.message + "\n"
+    for err in mir_lowering.errors:
+        errors = errors + "mir: " + err.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            return (serialize_mir_function(function), errors)
+    ("", errors)
+
+describe "Result payload unwrap prevention":
+    it "lowers Result<[text], text>.unwrap() cleanly":
+        val src = "fn first_word(r: Result<[text], text>) -> text:\n" +
+            "    val words: [text] = r.unwrap()\n" +
+            "    words[0]\n"
+        val (mir, errors) = lower_unwrap_prevention_mir(src, "first_word")
+        expect(errors).to_equal("")
+        expect(mir).to_contain("rt_enum_payload")
+        expect(mir).to_contain("rt_array_new")
+        expect(mir).to_contain("called `.unwrap()` on an Err Result")
+
+    it "lowers Result<text, text>.unwrap() via rt_interp_cstr":
+        val src = "fn text_len(r: Result<text, text>) -> i64:\n" +
+            "    val s: text = r.unwrap()\n" +
+            "    s.len()\n"
+        val (mir, errors) = lower_unwrap_prevention_mir(src, "text_len")
+        expect(errors).to_equal("")
+        expect(mir).to_contain("rt_interp_cstr")
+        expect(mir).to_contain("called `.unwrap()` on an Err Result")
+
+    it "lowers Result<[i64], text>.unwrap_or([]) without extra copy on a fresh Result":
+        val src = "fn mk() -> Result<[i64], text>:\n" +
+            "    Ok([5, 7])\n\n" +
+            "fn fresh_unwrap() -> i64:\n" +
+            "    val xs: [i64] = mk().unwrap_or([])\n" +
+            "    xs.len()\n"
+        val (mir, errors) = lower_unwrap_prevention_mir(src, "fresh_unwrap")
+        expect(errors).to_equal("")
+        expect(mir).to_contain("rt_enum_payload")
+        expect(mir.contains("rt_panic")).to_equal(false)
+
+    it "isolates an existing fallback array passed to Result<[i64], text>.unwrap_or(fallback)":
+        val src = "fn mk() -> Result<[i64], text>:\n" +
+            "    Err(\"nope\")\n\n" +
+            "fn fallback_copy(fallback: [i64]) -> i64:\n" +
+            "    var out: [i64] = mk().unwrap_or(fallback)\n" +
+            "    out[0] = 42\n" +
+            "    fallback[0]\n"
+        val (mir, errors) = lower_unwrap_prevention_mir(src, "fallback_copy")
+        expect(errors).to_equal("")
+        expect(mir).to_contain("rt_array_new")

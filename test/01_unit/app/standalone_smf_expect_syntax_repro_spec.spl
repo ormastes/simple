@@ -1,0 +1,73 @@
+"""
+# Reproducer for selfhosted_standalone_smf_compile_rejects_spec_syntax_2026-12-16
+
+Verifies that standalone SMF spec preprocessing in
+`src/app/test_runner/nogc_sync_mut/spipe_expect_strip_policy.spl`:
+1. Emits parenthesized `expect(...)` in `spipe_inline_helpers()`, never
+   paren-less `expect condition` / `expect false` / `expect a == b`.
+2. Rewrites `expect(x).to_equal(y)` to `expect(x == y)` via
+   `spipe_rewrite_method_expect_line`.
+3. Skips rewriting `expect(...)` examples inside multi-line docstrings using
+   `string_continuation[idx]`.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use app.test_runner.nogc_sync_mut.spipe_expect_strip_policy.{spipe_inline_helpers, spipe_rewrite_method_expect_line, spipe_build_legacy_smf_source}
+
+describe "Standalone SMF preprocessing produces valid Simple syntax":
+    it "emits parenthesized expect(...) calls in spipe_inline_helpers":
+        # @req REQ-SSPEC-UNIT
+        val helpers = spipe_inline_helpers()
+        expect(helpers).to_contain("expect(condition)")
+        expect(helpers).to_contain("expect(false)")
+        expect(helpers).to_contain("expect(a == b)")
+        expect(helpers.contains("    expect condition")).to_equal(false)
+        expect(helpers.contains("    expect false")).to_equal(false)
+
+    it "rewrites method matchers to parenthesized expect(...)":
+        # @req REQ-SSPEC-UNIT
+        val rewritten = spipe_rewrite_method_expect_line("        expect(x).to_equal(1)")
+        expect(rewritten).to_equal("        expect(x == 1)")
+
+    it "preserves multi-line docstrings and wraps SMF body cleanly":
+        # @req REQ-SSPEC-UNIT
+        val sample_lines: [text] = [
+            "\"\"\"",
+            "Doc example:",
+            "    expect(x).to_equal(1)",
+            "\"\"\"",
+            "use std.spec.*",
+            "",
+            "describe \"smf smoke\":",
+            "    it \"checks\":",
+            "        val x = 1",
+            "        expect(x).to_equal(1)",
+            "        check(x == 1)"
+        ]
+        val code_lines: [text] = [
+            "\"\"",
+            "",
+            "",
+            "",
+            "use std.spec.*",
+            "",
+            "describe \"smf smoke\":",
+            "    it \"checks\":",
+            "        val x = 1",
+            "        expect(x).to_equal(1)",
+            "        check(x == 1)"
+        ]
+        val str_cont: [bool] = [
+            false, true, true, true,
+            false, false, false, false, false, false, false
+        ]
+        val sample = sample_lines.join("\n")
+        val built = spipe_build_legacy_smf_source(sample, code_lines, str_cont)
+        var wrapped = ""
+        match built:
+            case Ok(s): wrapped = s
+            case Err(e): wrapped = "ERR:" + e
+        expect(wrapped).to_contain("Doc example:\n        expect(x).to_equal(1)")
+        expect(wrapped).to_contain("expect(x == 1)")
+        expect(wrapped).to_contain("expect(condition)")
+        expect(wrapped).to_contain("fn main():")

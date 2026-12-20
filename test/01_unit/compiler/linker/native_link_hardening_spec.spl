@@ -1,0 +1,990 @@
+"""Unit tests for native linker hardening helpers."""
+
+use compiler.backend.linker.linker_wrapper.{
+    NativeLinkConfig,
+    unresolved_symbol_flags_for_unix_linker,
+    unresolved_symbol_flags_for_cc,
+    cc_fallback_object_args,
+    msvc_duplicate_symbol_flag,
+    macos_homebrew_prefix,
+    native_retained_symbol_direct_args,
+    native_retained_symbol_cc_args,
+    native_retained_symbol_cc_args_for_target,
+    native_retained_symbol_msvc_args,
+    native_retained_symbol_msvc_args_for_target,
+    native_all_input_present,
+    native_all_gnu_support_args,
+    native_all_msvc_support_libraries,
+    native_macos_default_std_lib_args,
+    native_direct_platform_flags,
+    native_cc_icf_safe_supported,
+    native_effective_link_os,
+    native_linker_abi_for_target,
+    native_msvc_extra_args,
+    native_windows_strict_extra_args_error,
+    link_native_windows_with_engine,
+    _link_native_mingw,
+    link_status_text,
+    native_runtime_provider_selection_error_for_config_platform
+}
+use compiler.backend.build_native_types.{BuildLinkConfig, BuildOutputFormat, native_link_config_from_build}
+use compiler.backend.llvm_native_link.{NativeLinkOptions}
+use compiler.backend.llvm_native_link_orchestrator.{llvm_hosted_allow_duplicate_definitions, llvm_stage4_entry_authority_error_v1, llvm_hosted_runtime_compile_bundle, llvm_darwin_link_input_snapshot_path}
+use compiler.backend.runtime_compiler.{hosted_c_compiler_plan}
+use compiler.backend.linker.mold.{find_requested_linker, find_size_linker_path, requested_linker_override}
+use compiler.backend.linker.msvc.{MsvcConfig, msvc_strip_unix_rpath_args}
+use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
+use std.io_runtime.{env_get}
+use testing.{describe, it, expect}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+describe "Native linker hardening":
+    it "preserves only explicit empty link status as success":
+        expect(link_status_text("runtime-admission", "")).to_equal("")
+        expect(link_status_text("runtime-admission", "provider rejected")).to_equal("provider rejected")
+
+    it "keeps an unavailable rendered status as a site-named failure":
+        val error = link_status_text("runtime-admission", "nil")
+        expect(error != "").to_equal(true)
+        expect(error).to_contain("runtime-admission:")
+        expect(error).to_contain("unavailable link status")
+
+    it "preserves a genuine configured runtime provider rejection through status normalization":
+        var config = NativeLinkConfig.default()
+        config.runtime_path = "none"
+        config.runtime_bundle = "core-c-bootstrap"
+        var expected = "runtime bundle 'core-c-bootstrap' cannot use runtime path 'none'"
+        if native_tool_strict_requested_v1():
+            val admitted = env_get("SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH") ?? ""
+            config.runtime_path = admitted + "/link-status-negative"
+            expected = "runtime path differs from managed authority"
+        val rejected = native_runtime_provider_selection_error_for_config_platform(config, false)
+        expect(rejected).to_equal(expected)
+        expect(link_status_text("native-runtime-provider-selection", rejected)).to_equal(rejected)
+
+    it "selects an installed LLD for Linux size builds without an override":
+        val config = NativeLinkConfig.default()
+        expect(config.prefer_size_linker).to_equal(false)
+        if requested_linker_override() == "":
+            val lld = find_requested_linker("lld")
+            if lld.is_ok():
+                val selected = find_size_linker_path("linux")
+                expect(selected.is_ok()).to_equal(true)
+                if selected.is_ok():
+                    expect(selected.unwrap()).to_equal(lld.unwrap())
+
+    it "removes Unix rpath flags at the MSVC linker boundary":
+        step("Pass external-provider rpath flags to the MSVC boundary")
+        val flags = native_msvc_extra_args([
+            "/DEBUG", "-rpath", "$ORIGIN", "/OPT:NOREF",
+            "-Wl,-rpath,C:/provider", "/INCREMENTAL:NO"
+        ])
+        step("Require only MSVC-compatible flags to remain")
+        expect(flags).to_equal(["/DEBUG", "/OPT:NOREF", "/INCREMENTAL:NO"])
+
+    it "MsvcConfig.build_args() drops rpath pairs reaching the real link.exe argv":
+        step("Build an MsvcConfig carrying an unfiltered $ORIGIN rpath pair, as a caller that forgot to pre-filter would")
+        var config = MsvcConfig.default()
+        config.extra_args = [
+            "/DEBUG", "-rpath", "$ORIGIN", "/OPT:NOREF",
+            "-Wl,-rpath,C:/provider", "/INCREMENTAL:NO"
+        ]
+        step("Assemble the final link.exe/lld-link argv")
+        val args = config.build_args("out.exe", ["a.obj", "b.obj"])
+        step("Neither the bare -rpath flag nor $ORIGIN may reach the real argv (LNK1181: 'cannot open input file $ORIGIN.obj')")
+        expect(args.contains("-rpath")).to_equal(false)
+        expect(args.contains("$ORIGIN")).to_equal(false)
+        expect(args.contains("-Wl,-rpath,C:/provider")).to_equal(false)
+        step("The MSVC-compatible flags still make it through")
+        expect(args.contains("/DEBUG")).to_equal(true)
+        expect(args.contains("/OPT:NOREF")).to_equal(true)
+        expect(args.contains("/INCREMENTAL:NO")).to_equal(true)
+
+    it "msvc_strip_unix_rpath_args matches native_msvc_extra_args' filtering shape":
+        step("Same dangerous input, the msvc.spl-local filter used by build_args() and link_from_config()")
+        val flags = msvc_strip_unix_rpath_args([
+            "/DEBUG", "-rpath", "$ORIGIN", "/OPT:NOREF",
+            "-Wl,-rpath,C:/provider", "/INCREMENTAL:NO"
+        ])
+        expect(flags).to_equal(["/DEBUG", "/OPT:NOREF", "/INCREMENTAL:NO"])
+
+    it "preserves an explicit runtime provider across the build-link boundary":
+        val build = BuildLinkConfig(
+            output_format: BuildOutputFormat.Native,
+            output_path: "/tmp/program",
+            libraries: [],
+            library_paths: [],
+            pie: true,
+            debug: false,
+            verbose: false,
+            allow_deferred: false,
+            optimization_level: 0,
+            target_flags: [],
+            linker_flags: [],
+            runtime_path: "/admitted/runtime"
+        )
+        expect(native_link_config_from_build(build).runtime_path).to_equal("/admitted/runtime")
+
+    it "selects the complete admitted aggregate runtime when the monolith is absent":
+        expect(native_runtime_archive_names("host-gpu", false, true, true)).to_equal([
+            "libsimple_compiler_backfill.a", "libsimple_native_all.a"
+        ])
+        expect(native_runtime_archive_names("host-gpu", true, true, true)).to_equal(["libsimple_compiler.a"])
+        expect(native_runtime_archive_names("host-gpu", false, false, false)).to_equal([])
+
+    it "selects the vulkan native_all archive alone for host-gpu-native-all":
+        expect(native_runtime_bundle_is_known("host-gpu-native-all")).to_equal(true)
+        expect(native_runtime_archive_names("host-gpu-native-all", false, true, true)).to_equal([
+            "libsimple_native_all.a"
+        ])
+        expect(native_runtime_archive_names("host-gpu-native-all", true, false, true)).to_equal([
+            "libsimple_native_all.a"
+        ])
+        expect(native_runtime_archive_names("host-gpu-native-all", false, true, false)).to_equal([])
+
+    it "selects only the admitted provider pair for a core-C bootstrap bundle":
+        expect(native_runtime_archive_names(
+            "core-c-bootstrap", true, true, true
+        )).to_equal(["libsimple_compiler_backfill.a", "libsimple_native_all.a"])
+        expect(native_runtime_archive_names(
+            "core-c-bootstrap", true, false, false
+        )).to_equal([])
+        expect(native_runtime_archive_names(
+            "core-c-bootstrap", true, true, false
+        )).to_equal([])
+        expect(native_runtime_archive_names(
+            "core-c-bootstrap", true, false, true
+        )).to_equal([])
+
+    it "fails closed before direct or cc fallback can substitute the monolith":
+        val config = NativeLinkConfig(
+            libraries: [],
+            library_paths: [],
+            runtime_path: "/missing/admitted/runtime",
+            pie: true,
+            debug: false,
+            verbose: false,
+            allow_duplicate_definitions: true,
+            allow_cc_fallback: true,
+            retained_symbols: [],
+            extra_flags: [],
+            runtime_bundle: "core-c-bootstrap"
+        )
+        expect(native_runtime_provider_selection_error_for_config(config)).to_contain(
+            "has no complete admitted provider set"
+        )
+        expect(_cc_fallback_runtime_lib_args(config).contains("-lsimple_compiler")).to_equal(false)
+        val linker_source = rt_file_read_text(
+            "src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl"
+        ) ?? ""
+        expect(linker_source).to_contain(
+            "val provider_error = native_runtime_provider_selection_error_for_config_platform("
+        )
+        expect(linker_source).to_contain(
+            "val provider_error = native_runtime_provider_selection_error_for_config(config)"
+        )
+
+    it "rejects disabled, undiscovered, and unknown explicit authorities":
+        val none_config = NativeLinkConfig(
+            libraries: [], library_paths: [], runtime_path: "none", pie: true,
+            debug: false, verbose: false, allow_duplicate_definitions: true,
+            allow_cc_fallback: true, retained_symbols: [], extra_flags: [],
+            runtime_bundle: "core-c-bootstrap"
+        )
+        expect(native_runtime_provider_selection_error_for_config(none_config)).to_contain(
+            "cannot use runtime path 'none'"
+        )
+        expect(native_runtime_provider_selection_error_for(
+            "", "core-c-bootstrap", false, false, false
+        )).to_contain(
+            "requires a discovered runtime directory"
+        )
+        val typo = NativeLinkConfig(..none_config,
+            runtime_path: "/admitted/runtime", runtime_bundle: "core-c-bootstarp")
+        expect(native_runtime_provider_selection_error_for_config(typo)).to_contain(
+            "unknown runtime bundle"
+        )
+        expect(native_runtime_archive_names(
+            "core-c-bootstarp", true, true, true
+        )).to_equal([])
+
+    it "keeps empty default compatibility and renders exact validated final args":
+        expect(native_runtime_archive_names("", true, true, true)).to_equal([
+            "libsimple_compiler.a"
+        ])
+        expect(native_runtime_archive_names("auto", true, true, true)).to_equal([
+            "libsimple_compiler.a"
+        ])
+        expect(native_runtime_provider_selection_error_for(
+            "/legacy/runtime", "auto", true, false, false
+        )).to_equal("")
+        expect(native_runtime_provider_selection_error_for(
+            "none", "auto", false, false, false
+        )).to_equal("")
+        expect(native_runtime_provider_selection_error_for(
+            "", "auto", false, false, false
+        )).to_equal("")
+        expect(native_runtime_archive_names("auto", false, true, false)).to_equal([
+            "libsimple_compiler_backfill.a"
+        ])
+        val pair = [
+            "/admitted/runtime/libsimple_compiler_backfill.a",
+            "/admitted/runtime/libsimple_native_all.a"
+        ]
+        expect(native_runtime_archive_link_args(
+            "/admitted/runtime", "core-c-bootstrap", pair, false, true, true
+        )).to_equal([
+            pair[0], pair[1], pair[0], "-rpath", "/admitted/runtime"
+        ])
+        expect(native_runtime_archive_link_args(
+            "/admitted/runtime", "core-c-bootstrap", pair, true, true, true
+        )).to_equal([pair[0], pair[1], pair[0],
+            "-Wl,-rpath,/admitted/runtime"])
+        expect(native_runtime_archive_link_args(
+            "/admitted/runtime", "core-c-bootstrap", [], false, true, true
+        )).to_equal([])
+        expect(native_runtime_archive_link_args(
+            "/admitted/runtime", "core-c-bootstrap", [], true, true, true
+        )).to_equal([])
+        expect(native_runtime_archive_link_args(
+            "/legacy/runtime", "", [], false, true, true
+        )).to_equal([
+            "-L", "/legacy/runtime", "-lsimple_compiler", "-rpath", "/legacy/runtime"
+        ])
+        expect(native_runtime_archive_link_args(
+            "/legacy/runtime", "auto", [], false, true, true
+        )).to_equal([
+            "-L", "/legacy/runtime", "-lsimple_compiler", "-rpath", "/legacy/runtime"
+        ])
+        expect(native_runtime_archive_link_args(
+            "/legacy/runtime", "auto", [], true, true, true
+        )).to_equal([
+            "-L", "/legacy/runtime", "-lsimple_compiler",
+            "-Wl,-rpath,/legacy/runtime"
+        ])
+
+    it "requires complete named aggregates and maps them onto Windows providers":
+        for bundle in ["simple-core", "simple_core", "host-gpu", "host_gpu"]:
+            expect(native_runtime_archive_names(bundle, false, true, false)).to_equal([])
+            expect(native_runtime_archive_names(bundle, false, false, true)).to_equal([])
+            expect(native_runtime_archive_names(bundle, false, true, true)).to_equal([
+                "libsimple_compiler_backfill.a", "libsimple_native_all.a"
+            ])
+            expect(native_runtime_archive_names(bundle, true, true, true)).to_equal([
+                "libsimple_compiler_backfill.a", "libsimple_native_all.a"
+            ])
+            val alias_pair = [
+                "/admitted/runtime/libsimple_compiler_backfill.a",
+                "/admitted/runtime/libsimple_native_all.a"
+            ]
+            expect(native_runtime_archive_link_args(
+                "/admitted/runtime", bundle, alias_pair, false, true, true
+            )).to_equal([alias_pair[0], alias_pair[1], alias_pair[0],
+                "-rpath", "/admitted/runtime"])
+            expect(native_runtime_archive_link_args(
+                "/admitted/runtime", bundle, alias_pair, true, true, true
+            )).to_equal([alias_pair[0], alias_pair[1], alias_pair[0],
+                "-Wl,-rpath,/admitted/runtime"])
+            expect(native_runtime_provider_selection_error_for(
+                "/partial/runtime", bundle, false, true, false
+            )).to_contain("has no complete admitted provider set")
+        val windows_pair = native_runtime_archive_names_for_platform(
+            "core-c-bootstrap", true, true, true, true)
+        expect(windows_pair).to_equal([
+            "simple_compiler_backfill.lib", "simple_native_all.lib"
+        ])
+        expect(native_runtime_archive_link_args(
+            "C:/admitted/runtime", "core-c-bootstrap", windows_pair, true, false, false
+        )).to_equal([
+            "simple_compiler_backfill.lib", "simple_native_all.lib"
+        ])
+        expect(native_msvc_runtime_libraries([
+            "simple_compiler_backfill.lib", "user.lib"
+        ], [
+            "C:/admitted/runtime/simple_compiler_backfill.lib",
+            "C:/admitted/runtime/simple_native_all.lib"
+        ])).to_equal([
+            "simple_compiler_backfill.lib", "user.lib",
+            "C:/admitted/runtime/simple_native_all.lib"
+        ])
+        expect(native_msvc_runtime_libraries([
+            "C:\\configured\\simple_native_all.lib"
+        ], [
+            "C:/admitted/runtime/simple_compiler_backfill.lib",
+            "C:/admitted/runtime/simple_native_all.lib"
+        ])).to_equal([
+            "C:\\configured\\simple_native_all.lib",
+            "C:/admitted/runtime/simple_compiler_backfill.lib"
+        ])
+        for bundle in ["", "auto"]:
+            val fallback = native_msvc_runtime_selection(bundle, [])
+            expect(fallback).to_equal(["simple_compiler.lib"])
+            expect(native_msvc_runtime_libraries([
+                "simple_compiler.lib"
+            ], fallback)).to_equal(["simple_compiler.lib"])
+            expect(native_msvc_runtime_libraries([
+                "C:/configured/SIMPLE_COMPILER.LIB"
+            ], fallback)).to_equal(["C:/configured/SIMPLE_COMPILER.LIB"])
+            expect(native_msvc_runtime_libraries([
+                "C:\\configured\\Simple_Compiler.Lib"
+            ], fallback)).to_equal(["C:\\configured\\Simple_Compiler.Lib"])
+            val uppercase_config = native_msvc_configured_libraries([], [
+                "C:/configured/SIMPLE_COMPILER.LIB"
+            ])
+            expect(uppercase_config).to_equal([
+                "C:/configured/SIMPLE_COMPILER.LIB"
+            ])
+            expect(native_msvc_runtime_libraries(
+                uppercase_config, fallback)).to_equal(uppercase_config)
+            val mixed_config = native_msvc_configured_libraries([], [
+                "C:\\configured\\Simple_Compiler.Lib"
+            ])
+            expect(mixed_config).to_equal([
+                "C:\\configured\\Simple_Compiler.Lib"
+            ])
+            expect(native_msvc_runtime_libraries(
+                mixed_config, fallback)).to_equal(mixed_config)
+        val raw_pair_config = native_msvc_configured_libraries([], [
+            "C:/configured/SIMPLE_COMPILER_BACKFILL.LIB",
+            "C:\\configured\\Simple_Native_All.Lib"
+        ])
+        val selected_pair = native_msvc_runtime_selection(
+            "core-c-bootstrap", [
+                "C:/admitted/simple_compiler_backfill.lib",
+                "C:/admitted/simple_native_all.lib"
+            ])
+        expect(native_msvc_runtime_libraries(
+            raw_pair_config, selected_pair)).to_equal(raw_pair_config)
+        expect(native_msvc_configured_libraries([], ["user_provider"])).to_equal([
+            "user_provider.lib"
+        ])
+        val duplicate_config = native_msvc_configured_libraries([], [
+            "C:/configured/USER_PROVIDER.LIB", "user_provider.lib",
+            "C:\\configured\\Other_Provider.Lib"
+        ])
+        expect(duplicate_config).to_equal([
+            "C:/configured/USER_PROVIDER.LIB",
+            "C:\\configured\\Other_Provider.Lib"
+        ])
+        expect(native_msvc_runtime_libraries(
+            duplicate_config, ["simple_compiler.lib"])).to_equal([
+            "C:/configured/USER_PROVIDER.LIB",
+            "C:\\configured\\Other_Provider.Lib", "simple_compiler.lib"
+        ])
+        val configured_fallback = native_msvc_configured_libraries([], [
+            "C:\\configured\\SIMPLE_COMPILER.LIB", "distinct"
+        ])
+        expect(native_msvc_runtime_libraries(
+            configured_fallback, ["simple_compiler.lib"])).to_equal([
+            "C:\\configured\\SIMPLE_COMPILER.LIB", "distinct.lib"
+        ])
+
+    it "assembles platform-correct shared runtime commands for default and named bundles":
+        val unix_pair = ["/runtime/libsimple_compiler_backfill.a",
+            "/runtime/libsimple_native_all.a"]
+        for bundle in ["", "auto"]:
+            var unix_command = ["cc", "-shared", "user.o"]
+            for arg in native_runtime_archive_link_args(
+                    "/runtime", bundle, [], true, true, true):
+                unix_command.push(arg)
+            unix_command.push("-o")
+            unix_command.push("libuser.so")
+            expect(unix_command).to_equal([
+                "cc", "-shared", "user.o", "-L", "/runtime",
+                "-lsimple_compiler", "-Wl,-rpath,/runtime", "-o", "libuser.so"
+            ])
+            var mingw_command = ["gcc", "-shared", "user.o"]
+            for arg in native_runtime_archive_link_args(
+                    "C:/runtime", bundle, [], true, true, false):
+                mingw_command.push(arg)
+            mingw_command.push("-o")
+            mingw_command.push("user.dll")
+            expect(mingw_command).to_equal([
+                "gcc", "-shared", "user.o", "-L", "C:/runtime",
+                "-lsimple_compiler", "-o", "user.dll"
+            ])
+        var unix_pair_command = ["cc", "-shared", "user.o"]
+        for arg in native_runtime_archive_link_args(
+                "/runtime", "host-gpu", unix_pair, true, true, true):
+            unix_pair_command.push(arg)
+        expect(unix_pair_command).to_equal([
+            "cc", "-shared", "user.o", unix_pair[0], unix_pair[1], unix_pair[0],
+            "-Wl,-rpath,/runtime"
+        ])
+        var mingw_pair_command = ["gcc", "-shared", "user.o"]
+        for arg in native_runtime_archive_link_args(
+                "C:/runtime", "host-gpu", unix_pair, true, true, false):
+            mingw_pair_command.push(arg)
+        expect(mingw_pair_command).to_equal([
+            "gcc", "-shared", "user.o", unix_pair[0], unix_pair[1], unix_pair[0]
+        ])
+        val msvc_pair = ["simple_compiler_backfill.lib", "simple_native_all.lib"]
+        expect(native_msvc_runtime_selection("host-gpu", msvc_pair)).to_equal(msvc_pair)
+
+    it "validates authority before SMF and Windows dispatch and honors it in both Windows linkers":
+        val native = rt_file_read_text(
+            "src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl"
+        ) ?? ""
+        val shared = rt_file_read_text(
+            "src/compiler/70.backend/linker/_LinkerWrapper/shared_linking.spl"
+        ) ?? ""
+        val validation = native.index_of(
+            "val provider_error = native_runtime_provider_selection_error_for_config_platform(")
+        val smf_dispatch = native.index_of("val smf_inputs = filter_smf_inputs(object_files)")
+        val windows_dispatch = native.index_of('if os == "windows":', validation)
+        expect(validation).to_be_greater_than(0)
+        expect(validation).to_be_less_than(smf_dispatch)
+        expect(validation).to_be_less_than(windows_dispatch)
+        val shared_validation = shared.index_of(
+            "val provider_error = native_runtime_provider_selection_error_for_config_platform(")
+        val shared_windows_dispatch = shared.index_of(
+            'if os == "windows":', shared_validation)
+        val shared_unix_dispatch = shared.index_of(
+            "_link_shared_unix(object_files, output, config)", shared_validation)
+        expect(shared_validation).to_be_greater_than(0)
+        expect(shared_validation).to_be_less_than(shared_windows_dispatch)
+        expect(shared_validation).to_be_less_than(shared_unix_dispatch)
+        expect(native).to_contain(
+            "native_runtime_archive_inputs_for_platform(\n            runtime_dir, config.runtime_bundle, true)"
+        )
+        expect(native).to_contain(
+            "val selected_runtime_libs = native_msvc_runtime_selection("
+        )
+        expect(native).to_contain(
+            "msvc_config.libs = native_msvc_runtime_libraries("
+        )
+        expect(native).to_contain(
+            "msvc_config.libs = native_msvc_configured_libraries("
+        )
+        expect(native.contains('if lib.ends_with(".lib")')).to_equal(false)
+        expect(shared).to_contain(
+            "native_runtime_archive_link_args(\n                runtime_dir, config.runtime_bundle, runtime_archives, true, true, false)"
+        )
+        expect(shared).to_contain(
+            "native_runtime_archive_link_args(\n                runtime_dir, config.runtime_bundle, runtime_archives, true, true, true)"
+        )
+        expect(shared).to_contain(
+            "val runtime_archives = native_runtime_archive_inputs(\n            runtime_dir, config.runtime_bundle)"
+        )
+        expect(shared).to_contain(
+            "msvc_config.libs = native_msvc_configured_libraries("
+        )
+        expect(shared).to_contain(
+            "val selected_runtime_libs = native_msvc_runtime_selection("
+        )
+        expect(shared).to_contain(
+            "msvc_config.libs = native_msvc_runtime_libraries("
+        )
+        expect(shared.contains('if lib.ends_with(".lib")')).to_equal(false)
+        expect(shared.contains('msvc_config.libs.push("simple_compiler.lib")')).to_equal(false)
+        expect(shared.contains("sb.push(\" -L{runtime_dir} -lsimple_compiler\")")).to_equal(false)
+        expect(shared.contains("sb.push(\" -Wl,-rpath,{runtime_dir}\")")).to_equal(false)
+
+    it "carries runtime authority explicitly through the active AOT link options":
+        val options = NativeLinkOptions(
+            debug: false,
+            verbose: false,
+            pie: true,
+            bare_metal: false,
+            opt_level: 0,
+            stage4_backend: "cranelift",
+            stage4_compiler_hash: "compiler-sha",
+            runtime_path: "/admitted/runtime",
+            runtime_bundle: "host-gpu"
+        )
+        expect(options.runtime_path).to_equal("/admitted/runtime")
+        expect(options.runtime_bundle).to_equal("host-gpu")
+
+    it "keeps object-format flags and cross-target dispatch explicit":
+        expect(native_direct_platform_flags("linux", "lld")).to_equal([
+            "--eh-frame-hdr", "--build-id", "--hash-style=gnu",
+            "-z", "relro", "-z", "now", "--gc-sections", "--icf=all"
+        ])
+        expect(native_direct_platform_flags("darwin", "ld64")).to_equal(["-dead_strip"])
+        expect(native_direct_platform_flags("windows-mingw", "ld")).to_equal([])
+        expect(native_direct_platform_flags("windows-msvc", "msvc")).to_equal([])
+        expect(native_cc_platform_flags("windows-mingw")).to_equal([])
+        expect(native_link_std_lib_args("windows-mingw", "cc-pre")).to_equal([])
+        expect(native_link_std_lib_args("windows-mingw", "cc-post")).to_equal([])
+        expect(native_linker_abi_for_target("x86_64-pc-windows-gnu")).to_equal("windows-gnu")
+        expect(native_linker_abi_for_target("aarch64-pc-windows-gnullvm")).to_equal("windows-gnu")
+        expect(native_linker_abi_for_target("x86_64-pc-windows-msvc")).to_equal("windows-msvc")
+        expect(native_effective_link_os("linux", "x86_64-pc-windows-gnu", "windows-gnu")).to_equal("windows-mingw")
+        expect(native_effective_link_os("linux", "aarch64-pc-windows-gnullvm", "")).to_equal("windows-mingw")
+        expect(native_effective_link_os("linux", "x86_64-pc-windows-msvc", "windows-msvc")).to_equal("windows-msvc")
+        expect(native_effective_link_os("linux", "x86_64-unknown-freebsd", "")).to_equal("freebsd")
+        expect(native_effective_link_os("linux", "riscv64gc-unknown-freebsd", "")).to_equal("freebsd")
+
+    it "emits safe ICF only for cc-selected linkers that support it":
+        expect(native_cc_icf_safe_supported("", false)).to_be(true)
+        expect(native_cc_icf_safe_supported("-fuse-ld=lld", false)).to_be(true)
+        expect(native_cc_icf_safe_supported("-fuse-ld=/usr/bin/ld.lld", false)).to_be(true)
+        expect(native_cc_icf_safe_supported("-fuse-ld=/opt/mold/bin/mold", false)).to_be(true)
+        expect(native_cc_icf_safe_supported("-fuse-ld=gold", false)).to_be(true)
+        expect(native_cc_icf_safe_supported(
+            "-fuse-ld=/usr/bin/x86_64-linux-gnu-ld.bfd", false
+        )).to_be(false)
+        expect(native_cc_icf_safe_supported(
+            "-fuse-ld=/opt/mold-tools/gold/bin/x86_64-linux-gnu-ld.bfd", false
+        )).to_be(false)
+        expect(native_cc_icf_safe_supported("-fuse-ld=bfd", false)).to_be(false)
+        expect(native_cc_icf_safe_supported("-fuse-ld=/opt/custom/bin/linker", false)).to_be(false)
+        expect(native_cc_icf_safe_supported("-fuse-ld=C:\\LLVM\\bin\\lld-link.exe", false)).to_be(false)
+        expect(native_cc_icf_safe_supported("-fuse-ld=/usr/bin/lld-link-18", false)).to_be(false)
+        expect(native_cc_icf_safe_supported("-fuse-ld=/usr/bin/ld.lld", true)).to_be(false)
+
+    it "transports native target from CLI options into the linker config":
+        val cli = rt_file_read_text("src/app/io/_CliCompile/compile_targets.spl") ?? ""
+        val driver = rt_file_read_text("src/compiler/80.driver/driver_aot_native_output.spl") ?? ""
+        val orchestrator = rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl") ?? ""
+        expect(cli).to_contain("options.native_target = native_target")
+        expect(driver).to_contain("val native_target = ctx.native_target")
+        expect(orchestrator).to_contain("val hosted_target = options.target_triple")
+        expect(orchestrator.contains("val hosted_target = env_get")).to_equal(false)
+
+    it "links macOS defaults without a development SDL2 package":
+        step("Verify: direct ld64 and clang driver use their own libSystem owner")
+        expect(native_macos_default_std_lib_args("ld")).to_equal(["-lSystem"])
+        expect(native_macos_default_std_lib_args("cc")).to_equal([])
+        val native = rt_file_read_text("src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl") ?? ""
+        expect(native.split("native_macos_default_std_lib_args(").len() - 1).to_equal(3)
+
+    it "recognizes only strong Vulkan provider definitions":
+        expect(llvm_nm_output_has_strong_definition(
+            "weak.o:\n                 w rt_vulkan_provider_is_available\nstrong.o:\n0000000000000000 T rt_vulkan_provider_is_available\n",
+            "rt_vulkan_provider_is_available"
+        )).to_be(true)
+        expect(llvm_nm_output_has_strong_definition(
+            "                 W rt_vulkan_provider_is_available\n",
+            "rt_vulkan_provider_is_available"
+        )).to_be(false)
+        expect(llvm_nm_output_has_strong_definition(
+            "                 U rt_vulkan_provider_is_available\n",
+            "rt_vulkan_provider_is_available"
+        )).to_be(false)
+        expect(llvm_nm_output_has_strong_definition(
+            "0000000000000000 T _rt_vulkan_provider_is_available\n",
+            "rt_vulkan_provider_is_available"
+        )).to_be(true)
+
+    it "renders archive roots for each native linker family":
+        val roots = ["rt_vulkan_provider_is_available"]
+        expect(native_retained_symbol_direct_args(roots, "linux")).to_equal([
+            "--undefined=rt_vulkan_provider_is_available",
+            "--export-dynamic-symbol=rt_vulkan_provider_is_available"
+        ])
+        expect(native_retained_symbol_direct_args(roots, "macos")).to_equal([
+            "-u", "_rt_vulkan_provider_is_available",
+            "-export_dynamic"
+        ])
+        expect(native_retained_symbol_cc_args(roots, "linux")).to_equal([
+            "-Wl,--undefined=rt_vulkan_provider_is_available",
+            "-Wl,--export-dynamic-symbol=rt_vulkan_provider_is_available"
+        ])
+        expect(native_retained_symbol_cc_args(roots, "darwin")).to_equal([
+            "-Wl,-u,_rt_vulkan_provider_is_available",
+            "-Wl,-export_dynamic"
+        ])
+        val darwin_roots = [
+            "rt_vulkan_provider_is_available",
+            "__simple_pow",
+            "__simple_global_initialize_mod"
+        ]
+        expect(native_retained_symbol_direct_args(darwin_roots, "macos")).to_equal([
+            "-u", "_rt_vulkan_provider_is_available",
+            "-u", "___simple_pow",
+            "-u", "___simple_global_initialize_mod",
+            "-export_dynamic"
+        ])
+        expect(native_retained_symbol_cc_args(darwin_roots, "darwin")).to_equal([
+            "-Wl,-u,_rt_vulkan_provider_is_available",
+            "-Wl,-u,___simple_pow",
+            "-Wl,-u,___simple_global_initialize_mod",
+            "-Wl,-export_dynamic"
+        ])
+        expect(native_retained_symbol_cc_args(roots, "windows-mingw")).to_equal([
+            "-Wl,-u,rt_vulkan_provider_is_available"
+        ])
+        expect(native_retained_symbol_cc_args_for_target(darwin_roots, "windows-mingw", "x86_64-pc-windows-gnu")).to_equal([
+            "-Wl,-u,rt_vulkan_provider_is_available",
+            "-Wl,-u,__simple_pow",
+            "-Wl,-u,__simple_global_initialize_mod"
+        ])
+        expect(native_retained_symbol_cc_args_for_target(darwin_roots, "windows-mingw", "i686-pc-windows-gnu")).to_equal([
+            "-Wl,-u,_rt_vulkan_provider_is_available",
+            "-Wl,-u,___simple_pow",
+            "-Wl,-u,___simple_global_initialize_mod"
+        ])
+        expect(native_retained_symbol_msvc_args(roots)).to_equal([
+            "/INCLUDE:rt_vulkan_provider_is_available",
+            "/EXPORT:rt_vulkan_provider_is_available"
+        ])
+        expect(native_retained_symbol_msvc_args_for_target(darwin_roots, "x86_64-pc-windows-msvc")).to_equal([
+            "/INCLUDE:rt_vulkan_provider_is_available",
+            "/EXPORT:rt_vulkan_provider_is_available",
+            "/INCLUDE:__simple_pow",
+            "/EXPORT:__simple_pow",
+            "/INCLUDE:__simple_global_initialize_mod",
+            "/EXPORT:__simple_global_initialize_mod"
+        ])
+        expect(native_retained_symbol_msvc_args_for_target(darwin_roots, "i686-pc-windows-msvc")).to_equal([
+            "/INCLUDE:_rt_vulkan_provider_is_available",
+            "/EXPORT:rt_vulkan_provider_is_available",
+            "/INCLUDE:___simple_pow",
+            "/EXPORT:__simple_pow",
+            "/INCLUDE:___simple_global_initialize_mod",
+            "/EXPORT:__simple_global_initialize_mod"
+        ])
+
+    it "preserves every object in cc fallback arguments":
+        expect(cc_fallback_object_args(["user.o", "runtime.o", "entry.o"])).to_equal([
+            "user.o", "runtime.o", "entry.o"
+        ])
+
+    it "keeps every object in the FreeBSD cc fallback link branch":
+        # Regression for doc/08_tracking/bug/link_native_cc_freebsd_obj0_only_2026-07-05.md:
+        # FreeBSD must pass user, runtime, and generated entry objects to cc.
+        # This source contract keeps the already-fixed platform branch from
+        # regressing to the old object_files[0] truncation.
+        val native = rt_file_read_text(
+            "src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl"
+        ) ?? ""
+        val freebsd_pos = native.find("elif os_name == \"freebsd\":")
+        val fallback_pos = native.find("    else:", freebsd_pos)
+        expect(freebsd_pos).to_be_greater_than(-1)
+        expect(fallback_pos).to_be_greater_than(freebsd_pos)
+        val freebsd_branch = native.substring(freebsd_pos, fallback_pos)
+        expect(freebsd_branch).to_contain(
+            "for obj in cc_fallback_object_args(object_files):"
+        )
+        expect(freebsd_branch).to_contain("args.push(obj)")
+        expect(freebsd_branch.contains("object_files[0]")).to_equal(false)
+
+    it "allows duplicate symbols without ignoring unresolved ELF symbols":
+        expect(unresolved_symbol_flags_for_unix_linker("linux")).to_equal([
+            "--allow-multiple-definition",
+            "--unresolved-symbols=ignore-all"
+        ])
+        expect(unresolved_symbol_flags_for_unix_linker("freebsd")).to_equal([
+            "--allow-multiple-definition",
+            "--unresolved-symbols=ignore-all"
+        ])
+
+    it "skips ELF unresolved-symbol flags on non-ELF direct linkers":
+        expect(unresolved_symbol_flags_for_unix_linker("macos")).to_equal([])
+        expect(unresolved_symbol_flags_for_unix_linker("darwin")).to_equal([])
+
+    it "allows duplicate symbols without ignoring unresolved cc symbols":
+        expect(unresolved_symbol_flags_for_cc("Linux")).to_equal([
+            "-Wl,--allow-multiple-definition",
+            "-Wl,--unresolved-symbols=ignore-all"
+        ])
+        expect(unresolved_symbol_flags_for_cc("FreeBSD")).to_equal([
+            "-Wl,--allow-multiple-definition",
+            "-Wl,--unresolved-symbols=ignore-all"
+        ])
+
+    it "keeps unresolved Windows symbols fatal":
+        expect(msvc_duplicate_symbol_flag()).to_equal("/FORCE:MULTIPLE")
+        expect(msvc_duplicate_symbol_flag().contains("UNRESOLVED")).to_equal(false)
+
+    it "selects strict Windows duplicate policy from the link target rather than the host":
+        expect(llvm_hosted_allow_duplicate_definitions("windows", "", false)).to_equal(false)
+        expect(llvm_hosted_allow_duplicate_definitions("windows-mingw", "native", false)).to_equal(false)
+        expect(llvm_hosted_allow_duplicate_definitions("linux", "", false)).to_equal(true)
+        val cross = hosted_c_compiler_plan("x86_64-pc-windows-gnu", "linux", "x86_64")
+        expect(cross.supported).to_equal(true)
+        expect(cross.requires_cross).to_equal(true)
+        expect(llvm_hosted_allow_duplicate_definitions("linux", "x86_64-pc-windows-gnu", false)).to_equal(false)
+        expect(llvm_hosted_allow_duplicate_definitions("windows", "x86_64-pc-windows-msvc", false)).to_equal(false)
+        expect(llvm_hosted_allow_duplicate_definitions("linux", "", true)).to_equal(false)
+
+    it "compiles the duplicate-free core-C runtime for strict hosted links":
+        expect(llvm_hosted_runtime_compile_bundle("", "", "windows", "x86_64-pc-windows-msvc", false)).to_equal("core-c")
+        expect(llvm_hosted_runtime_compile_bundle("", "", "linux", "x86_64-pc-windows-gnu", false)).to_equal("core-c")
+        expect(llvm_hosted_runtime_compile_bundle("", "", "linux", "", false)).to_equal("")
+        expect(llvm_hosted_runtime_compile_bundle("", "native_all.lib", "windows", "", false)).to_equal("")
+        expect(llvm_hosted_runtime_compile_bundle("", "", "windows", "", true)).to_equal("")
+
+    it "rejects explicit Windows FORCE variants under strict duplicate policy":
+        for flag in ["/FORCE:MULTIPLE", " /FoRcE:MuLtIpLe ", "-force:multiple", "/FORCE", "-force", "/force:unresolved", "/force:multiple,unresolved", "\"/FORCE:MULTIPLE\""]:
+            expect(native_windows_strict_extra_args_error([flag], false).contains("rejects FORCE option")).to_equal(true)
+
+    it "rejects nested arguments and GNU duplicate overrides in strict Windows links":
+        for flag in ["@nested.rsp", "\"@nested.rsp\"", "-Wl,--allow-multiple-definition", "-Xlinker", "/link", "--allow-multiple-definition", "muldefs"]:
+            expect(native_windows_strict_extra_args_error([flag], false) != "").to_equal(true)
+
+    it "preserves safe Windows flags and an explicitly permissive caller":
+        expect(native_windows_strict_extra_args_error(["/DEBUG:NONE", "/OPT:REF", "/INCLUDE:__simple_main"], false)).to_equal("")
+        expect(native_windows_strict_extra_args_error([], false)).to_equal("")
+        expect(native_windows_strict_extra_args_error(["/FORCE:MULTIPLE", "@legacy.rsp"], true)).to_equal("")
+
+    it "rejects a strict Windows override before reading objects or selecting an engine":
+        var config = NativeLinkConfig.default()
+        config.allow_duplicate_definitions = false
+        config.extra_flags = ["/FORCE:MULTIPLE"]
+        val result = link_native_windows_with_engine([], "unused-strict-link-output.exe", config)
+        expect(result.is_err()).to_equal(true)
+        expect(result.unwrap_err()).to_contain("strict Windows link rejects FORCE option")
+
+    it "rejects a GNU duplicate override at the direct Windows MinGW owner before tool discovery":
+        var config = NativeLinkConfig.default()
+        config.target_triple = "x86_64-pc-windows-gnu"
+        config.linker_abi = "windows-gnu"
+        config.allow_duplicate_definitions = false
+        config.extra_flags = ["-Wl,--allow-multiple-definition"]
+        expect(native_effective_link_os("windows", config.target_triple, config.linker_abi)).to_equal("windows-mingw")
+        val result = _link_native_mingw([], "unused-strict-mingw-output.exe", config)
+        expect(result.is_err()).to_equal(true)
+        expect(result.unwrap_err()).to_contain("strict Windows link rejects nested linker arguments")
+
+    it "lets strict links disable duplicate forgiveness and cc fallback":
+        val native = rt_file_read_text("src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl") ?? ""
+        val llvm = rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link.spl") ?? ""
+        expect(native).to_contain("if config.allow_duplicate_definitions:")
+        expect(native).to_contain("if not config.allow_cc_fallback:")
+        expect(llvm).to_contain("allow_duplicate_definitions: not stage4_requested")
+        expect(llvm).to_contain("allow_cc_fallback: not stage4_requested")
+
+    it "makes strict SimpleOS links disable fabrication debt baselines":
+        val llvm = rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link.spl") ?? ""
+        expect(llvm).to_contain("env_get(\"SIMPLE_NO_STUB_FALLBACK\")")
+        expect(llvm).to_contain("if flight_closure: {} else: simpleos_simple_symbol_baseline(entry_key)")
+        expect(llvm).to_contain("if flight_closure: {} else: simpleos_fabricated_baseline(entry_key)")
+
+    it "WP-10: a flight-closure link (critical profile OR strict env) disables the fabrication baseline exactly like strict_no_stub_fallback":
+        step("Verify: WP-10: a flight-closure link (critical profile OR strict env) disables the fabrication baseline exactly like strict_no_stub_fallback")
+        """
+        doc/03_plan/language/assurance/aerospace_hardening_plan_2026-08-07.md
+        WP-10: `simpleos_check_no_fabricated_rt_stubs`'s baseline exemption
+        used to be gated ONLY by SIMPLE_NO_STUB_FALLBACK=1 -- a `critical`
+        assurance-profile link got the same lenient baseline exemption as
+        every other profile, so a previously-baselined fabricated weak
+        NIL-returning stub (auto_stubs.c) could still ship silently. This
+        pins that `flight_closure` now ORs in the critical profile, routed
+        through the WP-3 canonical policy resolver rather than a hardcoded
+        string compare.
+        """
+        val llvm = compiler_native_link_source()
+        expect(llvm).to_contain("use compiler.common.assurance.policy." + "{" + "strictness_for_profile_name" + "}")
+        expect(llvm).to_contain("use compiler.common.assurance.policy_schema." + "{" + "AssuranceStrictness" + "}")
+        expect(llvm).to_contain("val flight_closure_profile = env_get(\"SIMPLE_SAFETY_PROFILE\") ?? \"\"")
+        expect(llvm).to_contain("val flight_closure = strict_no_stub_fallback or strictness_for_profile_name(flight_closure_profile).at_least(AssuranceStrictness.Critical)")
+        # non-flight-closure (moderate/strict/robust, SIMPLE_NO_STUB_FALLBACK
+        # unset) must keep today's fabrication-tolerant behaviour: the
+        # baseline lookup is still reachable, not unconditionally emptied.
+        expect(llvm.contains("val baseline = if flight_closure: {} else: simpleos_fabricated_baseline(entry_key)")).to_equal(true)
+
+    it "requires complete CRT endpoints before direct linking":
+        val crt = rt_file_read_text("src/compiler/70.backend/linker/crt_discovery.spl") ?? ""
+        expect(crt).to_contain("found: found_crtbegin != \"\" and found_crtend != \"\"")
+        expect(crt.contains("found: true")).to_equal(false)
+
+    it "uses configured and architecture-default Homebrew prefixes":
+        expect(macos_homebrew_prefix("/custom/brew", "x86_64")).to_equal("/custom/brew")
+        expect(macos_homebrew_prefix("", "x86_64")).to_equal("/usr/local")
+        expect(macos_homebrew_prefix("", "aarch64")).to_equal("/opt/homebrew")
+
+    it "skips cc fallback unresolved-symbol flags on Darwin":
+        expect(unresolved_symbol_flags_for_cc("Darwin")).to_equal([])
+
+    it "recognizes only canonical native-all archive leaves":
+        expect(native_all_input_present(["/tmp/libsimple_native_all.a"])).to_be(true)
+        expect(native_all_input_present(["C:\\runtime\\SIMPLE_NATIVE_ALL.LIB"])).to_be(true)
+        expect(native_all_input_present(["/tmp/libsimple_runtime.a"])).to_be(false)
+        expect(native_all_input_present(["/tmp/libsimple_native_all.dll.a"])).to_be(false)
+        expect(native_all_input_present(["/tmp/libsimple_native_all.a.tmp"])).to_be(false)
+        expect(native_all_input_present(["/tmp/my_libsimple_native_all.a"])).to_be(false)
+
+    it "keeps the native-all leaf through the Darwin link-input snapshot":
+        val digest = "80ea94d16c5f3b8e4722d269c16fc11d05c64033f7cc678ce69d902ade3469b0"
+        val snapshot = llvm_darwin_link_input_snapshot_path(
+            "/cache/darwin_link_inputs", 169, digest, "/authority/libsimple_native_all.a")
+        expect(snapshot).to_equal("/cache/darwin_link_inputs/169-" + digest + ".d/libsimple_native_all.a")
+        expect(native_all_input_present([snapshot])).to_be(true)
+        val macos = native_all_gnu_support_args([snapshot], "macos", "/brew")
+        expect(macos).to_contain("CoreFoundation")
+        expect(macos).to_contain("Security")
+        expect(macos).to_contain("-lc++")
+        expect(macos).to_contain("-lz")
+        # The pre-fix flat leaf erased the archive identity and every support arg.
+        expect(native_all_input_present(["/cache/darwin_link_inputs/169-" + digest])).to_be(false)
+
+    it "keeps native-all support out of core-only links":
+        step("Keep SDK dependencies gated by the actual archive basename")
+        for os in ["linux", "macos", "freebsd", "windows-mingw"]:
+            expect(native_all_gnu_support_args(["runtime.o"], os, "/brew")).to_equal([])
+        expect(native_all_msvc_support_libraries(["runtime.obj"])).to_equal([])
+        for input in ["simple_compiler.lib", "libsimple_compiler_backfill.a",
+                "libsimple_native_all.dll.a", "simple_native_all.lib.tmp",
+                "prefix_simple_native_all.lib", "/tmp/libsimple_native_all.a/other.o"]:
+            expect(native_all_msvc_support_libraries([input])).to_equal([])
+            expect(native_all_gnu_support_args([input], "windows-mingw", "")).to_equal([])
+
+    it "adds each Windows native-all resource dependency once for either archive spelling":
+        step("Resolve SDK libraries through the actual native-all support owners")
+        for input in ["/runtime/libsimple_native_all.a", "C:\\runtime\\SIMPLE_NATIVE_ALL.LIB"]:
+            # Repeated selected inputs must not duplicate the emitted support table.
+            val inputs = ["user.obj", input, input]
+            val msvc = native_all_msvc_support_libraries(inputs)
+            val mingw = native_all_gnu_support_args(inputs, "windows-mingw", "")
+            for library in ["pdh", "netapi32", "psapi", "powrprof"]:
+                var msvc_count = 0
+                var mingw_count = 0
+                for arg in msvc:
+                    if arg == library + ".lib": msvc_count = msvc_count + 1
+                for arg in mingw:
+                    if arg == "-l" + library: mingw_count = mingw_count + 1
+                expect(msvc_count).to_equal(1)
+                expect(mingw_count).to_equal(1)
+            expect(msvc).to_contain("kernel32.lib")
+            expect(msvc).to_contain("vcruntime.lib")
+            expect(mingw).to_contain("-lkernel32")
+            expect(mingw).to_contain("-lgcc")
+
+    it "supplies hosted native-all transitive dependencies":
+        val archive = ["/runtime/libsimple_native_all.a"]
+        expect(native_all_gnu_support_args(archive, "linux", "")).to_equal([
+            "-u", "rt_vulkan_provider_is_available", "-lstdc++", "-lz", "-lzstd", "-ltinfo", "-lffi", "-lxml2", "-lncurses"
+        ])
+        expect(native_all_gnu_support_args(archive, "linux", "")).not_to_contain("-lsqlite3")
+        val macos = native_all_gnu_support_args(archive, "macos", "/custom/brew")
+        expect(macos).to_equal([
+            "-u", "_rt_vulkan_provider_is_available", "-L/custom/brew/lib", "-lc++",
+            "-lz", "-lffi", "-ledit", "-lzstd", "-lxml2", "-lncurses", "-lobjc", "-liconv",
+            "-framework", "CoreFoundation", "-framework", "Security", "-framework", "SystemConfiguration",
+            "-framework", "IOKit", "-framework", "CoreServices", "-framework", "Foundation",
+            "-framework", "AppKit", "-framework", "Metal", "-framework", "CoreGraphics",
+            "-framework", "CoreVideo", "-framework", "Carbon"
+        ])
+        expect(native_all_gnu_support_args(archive, "darwin", "/custom/brew")).to_equal(macos)
+        expect(macos).to_contain("-L/custom/brew/lib")
+        expect(macos).to_contain("CoreFoundation")
+        expect(macos).to_contain("AppKit")
+        expect(macos).to_contain("CoreGraphics")
+        expect(macos).to_contain("CoreVideo")
+        expect(macos).to_contain("Carbon")
+        expect(native_all_gnu_support_args(archive, "freebsd", "")).to_equal([
+            "-u", "rt_vulkan_provider_is_available", "-L/usr/local/lib", "-lc++", "-lexecinfo", "-lz", "-lzstd", "-lutil", "-lrt"
+        ])
+        for os in ["linux", "macos", "darwin", "freebsd"]:
+            val support = native_all_gnu_support_args(archive, os, "/custom/brew")
+            for library in ["pdh", "netapi32", "psapi", "powrprof"]:
+                expect(support.contains("-l" + library)).to_be(false)
+                expect(support.contains(library + ".lib")).to_be(false)
+        val mingw = native_all_gnu_support_args(["C:\\runtime\\simple_native_all.lib"], "windows-mingw", "")
+        expect(mingw).to_contain("-ldbghelp")
+        expect(mingw).to_contain("-lruntimeobject")
+        expect(mingw).to_contain("-lgcc")
+        val msvc = native_all_msvc_support_libraries(["C:\\runtime\\simple_native_all.lib"])
+        expect(msvc).to_contain("dbghelp.lib")
+        expect(msvc).to_contain("gdi32.lib")
+        expect(msvc).to_contain("vcruntime.lib")
+
+    it "never emits -rpath for a Windows host on the cc-fallback runtime-lib path":
+        step("Verify: never emits -rpath for a Windows host on the cc-fallback runtime-lib path")
+        """
+        doc/08_tracking/bug/win_native_linking_unconditional_rpath_msvc_2026-09-14.md
+        `_cc_fallback_runtime_lib_args` used to pass a hardcoded
+        `emit_rpath: true` to `native_runtime_archive_link_args` regardless
+        of host OS. `-rpath` is an ELF/Mach-O concept with no PE/COFF
+        equivalent; MSVC's link.exe and lld-link's COFF driver treat the
+        unrecognized token as an input filename ("<dir>.obj" not found,
+        LNK1181) rather than rejecting it outright, so this was silent on
+        every non-Windows CI host and only broke on a real Windows link.
+        """
+        expect(native_linking_os_is_windows("windows")).to_be(true)
+        expect(native_linking_os_is_windows("windows-msvc")).to_be(true)
+        expect(native_linking_os_is_windows("windows-mingw")).to_be(true)
+        expect(native_linking_os_is_windows("linux")).to_be(false)
+        expect(native_linking_os_is_windows("macos")).to_be(false)
+        expect(native_linking_os_is_windows("darwin")).to_be(false)
+        expect(native_linking_os_is_windows("freebsd")).to_be(false)
+        val native = rt_file_read_text(
+            "src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl"
+        ) ?? ""
+        expect(native).to_contain(
+            "val emit_rpath = not native_linking_os_is_windows(host_os())"
+        )
+        expect(native.contains(
+            "native_runtime_archive_link_args(runtime_dir, config.runtime_bundle, archives, true, true, true)"
+        )).to_equal(false)
+
+    it "wires the shared policy into every native and shared linker path":
+        val native = rt_file_read_text("src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl") ?? ""
+        val shared = rt_file_read_text("src/compiler/70.backend/linker/_LinkerWrapper/shared_linking.spl") ?? ""
+        expect(native.split("native_all_gnu_support_args").len() - 1).to_equal(4)
+        expect(shared.split("native_all_gnu_support_args").len() - 1).to_equal(3)
+        # Internal COFF plus the external native/shared MSVC paths consume the
+        # same table. The native count includes its explanatory policy comment.
+        expect(native.split("native_all_msvc_support_libraries").len() - 1).to_equal(4)
+        expect(shared.split("native_all_msvc_support_libraries").len() - 1).to_equal(2)
+
+
+# AUTHORED_NOT_RUN: these argv regressions do not qualify SDK discovery,
+# linking or native execution. MsvcConfig.default uses real SDK discovery.
+describe "Windows machine-policy SDK dependencies on ordinary native links":
+    it "should include the Shell and COM allocation libraries without a native-all input":
+        step("Build ordinary MSVC arguments for the machine-policy object")
+        val config = MsvcConfig.default()
+        val objects = ["machine_policy.obj"]
+        expect(native_all_input_present(objects)).to_equal(false)
+        val args = config.build_args("machine_policy.exe", objects)
+        expect(args.contains("shell32.lib")).to_equal(true)
+        expect(args.contains("ole32.lib")).to_equal(true)
+        expect(args.contains("machine_policy.obj")).to_equal(true)
+
+    it "should preserve all policy-owner SDK dependencies across debug and subsystem settings":
+        step("Build both console and Windows subsystem argument sets")
+        for subsystem in ["console", "windows"]:
+            for debug in [false, true]:
+                var config = MsvcConfig.default()
+                config.subsystem = subsystem
+                config.debug = debug
+                val args = config.build_args("policy owner.exe", ["policy owner.obj"])
+                for library in ["kernel32.lib", "advapi32.lib", "ntdll.lib", "shell32.lib", "ole32.lib"]:
+                    var occurrences = 0
+                    for argument in args:
+                        if argument == library: occurrences = occurrences + 1
+                    expect(occurrences).to_equal(1)
+                expect(args.contains("/SUBSYSTEM:" + subsystem)).to_equal(true)
+
+# The cold-entry driver path republishes SIMPLE_NATIVE_BUILD_ENTRY as the frozen
+# SCV snapshot copy (driver_source_pipeline_loading.spl), so a Stage4 link saw
+# "<snapshot>/src/app/cli/main.spl" and refused a P4 build after all 1940
+# objects compiled (p4clean lane, 2026-12-04).
+fn stage4_test_snapshot_root() -> text:
+    "/w/build/scv/snapshots/scv-revision-v2-abc"
+
+describe "Stage4 compiler entry authority":
+    it "admits the relative authorized entry with closure":
+        expect(llvm_stage4_entry_authority_error_v1("src/app/cli/main.spl", "1", "")).to_equal("")
+        expect(llvm_stage4_entry_authority_error_v1("src/app/os/main.spl", "1", stage4_test_snapshot_root())).to_equal("")
+
+    it "admits the frozen snapshot copy of an authorized entry":
+        val root = stage4_test_snapshot_root()
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/cli/main.spl", "1", root)).to_equal("")
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/os/main.spl", "1", root + "/")).to_equal("")
+
+    it "admits the entry spelling observed in the refused P4 link":
+        # Shape of the request.v1 snapshot root and parsed entry path of the 2026-12-04 run.
+        val root = "/work/simple-p4clean-src/build/scv/snapshots/scv-revision-v2-cfd163ffb12e91c35cd74e0ec0d7589c10956d706839e7fe96b4e8b5a900556d"
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/cli/main.spl", "1", root)).to_equal("")
+
+    it "rejects an authorized suffix outside the frozen snapshot":
+        val err = llvm_stage4_entry_authority_error_v1("/x/src/app/cli/main.spl", "1", stage4_test_snapshot_root())
+        expect(err.contains("authorized compiler entry")).to_equal(true)
+        expect(err.contains("entry='/x/src/app/cli/main.spl'")).to_equal(true)
+        expect(llvm_stage4_entry_authority_error_v1("/x/src/app/cli/main.spl", "1", "") != "").to_equal(true)
+
+    it "rejects a snapshot entry when no snapshot root is published":
+        val root = stage4_test_snapshot_root()
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/cli/main.spl", "1", "") != "").to_equal(true)
+
+    it "rejects other entries and a missing entry closure":
+        val root = stage4_test_snapshot_root()
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/cli/native_build_main.spl", "1", root) != "").to_equal(true)
+        val closure_err = llvm_stage4_entry_authority_error_v1("src/app/cli/main.spl", "0", root)
+        expect(closure_err.contains("closure='0'")).to_equal(true)
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/cli/main.spl", "", root) != "").to_equal(true)

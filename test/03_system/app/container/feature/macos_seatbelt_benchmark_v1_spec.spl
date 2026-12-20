@@ -1,0 +1,176 @@
+# @cover src/lib/nogc_sync_mut/container/pure_macos_seatbelt_runtime_v1.spl 60%
+# @cover src/lib/nogc_sync_mut/io/darwin_seatbelt_contain_owner_v1.spl 60%
+# @manual: primary
+# Phase 5 macOS Benchmark: Pure-Simple (`pure_macos_seatbelt_run_v1`,
+# macos-seatbelt-process-v1 over an immutable-store directory) vs Docker (if
+# Docker Desktop daemon is running on the macOS host; skipped honestly when
+# unreachable).
+# Runs 3 timed iterations on Darwin using monotonic ms
+# (`sosix_time_now_monotonic_ms`), asserts exit 0 and positive durations on all
+# runs, prints per-iteration and min/median/max ms, and verifies zero residue.
+use std.spec.*
+use std.platform.{is_macos, get_temp_dir}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.contracts.container.capability_report_v1.{
+    ContainerCapabilityFlagV1, ContainerCapabilityRequirementV1,
+    container_capability_requirement_v1_empty, CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1}
+use std.common.contracts.container.pure_backend_v1.{
+    PURE_CONTAINER_ROOT_VIEW_SPLIT_V1}
+use std.common.contracts.sosix.containment_v1.{
+    SosixContainMillisV1, SOSIX_CONTAIN_NETWORK_NONE_V1}
+use std.nogc_sync_mut.io.darwin_seatbelt_contain_owner_v1.{darwin_seatbelt_file_digest_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_walk, is_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+use std.nogc_sync_mut.io_runtime.{file_write, getpid, time_now_monotonic_ms}
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_monotonic_ms}
+use std.nogc_sync_mut.storage.storage_view_v1.{
+    ViewBytesV1, storage_view_v1_create, storage_view_v1_write,
+    storage_view_v1_save, storage_view_v1_destroy}
+use std.nogc_sync_mut.storage.immutable_store_v1.{immutable_store_v1_init, StoreGenerationV1}
+use std.nogc_sync_mut.container.pure_macos_seatbelt_runtime_v1.{
+    PURE_MACOS_SEATBELT_MECHANISM_V1,
+    PureMacOsSeatbeltQualifyRequestV1, PureMacOsSeatbeltRunSpecV1,
+    pure_macos_seatbelt_support_v1, pure_macos_seatbelt_qualify_v1, pure_macos_seatbelt_run_v1}
+
+val BENCH_TAG = getpid().to_string() + "_" + time_now_monotonic_ms().to_string()
+val BASE = get_temp_dir() + "/sb_bench_" + BENCH_TAG
+val QUALIFY_DIR = BASE + "/qualify"
+val STORE_DIR = BASE + "/store"
+val BASE_DIR = BASE + "/image"
+val VIEW_ROOT = BASE + "/views"
+val STATE_ROOT = BASE + "/state"
+
+fn tree_entries(path: text) -> i64:
+    if not is_dir(path):
+        return 0
+    dir_walk(path).len()
+
+fn sort_samples(samples: [i64]) -> [i64]:
+    var out: [i64] = []
+    for item in samples:
+        out.push(item)
+    var i = 0
+    while i < out.len():
+        var j = i + 1
+        while j < out.len():
+            if out[j] < out[i]:
+                val tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            j = j + 1
+        i = i + 1
+    out
+
+fn report_metric(label: text, samples: [i64]):
+    val sorted = sort_samples(samples)
+    val line = label + " samples_ms=[" + samples[0].to_text() + ", " + samples[1].to_text() + ", " + samples[2].to_text() + "] min_ms=" + sorted[0].to_text() + " median_ms=" + sorted[1].to_text() + " max_ms=" + sorted[2].to_text()
+    step(line)
+    print(line)
+
+fn bench_requirement() -> ContainerCapabilityRequirementV1:
+    var req = container_capability_requirement_v1_empty()
+    req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
+    req.required_launch_qualified = ContainerCapabilityFlagV1(true)
+    req.required_ephemeral_cleanup = ContainerCapabilityFlagV1(true)
+    req
+
+describe "macOS container benchmark: Pure-Simple Seatbelt vs Docker":
+    it "qualifies macOS Seatbelt host and prepares immutable store":
+        if not is_macos():
+            print("SKIP: macOS Seatbelt benchmark requires Darwin")
+            return
+        for d in [QUALIFY_DIR, STORE_DIR, BASE_DIR, VIEW_ROOT, STATE_ROOT]:
+            val _mk = dir_create_all(d)
+        expect(immutable_store_v1_init(STORE_DIR)).to_equal("")
+        val seeded = storage_view_v1_create(STORE_DIR, BASE_DIR, "seed-bench", "", StoreGenerationV1(0), ViewBytesV1(65536))
+        expect(seeded.status).to_equal("ok")
+        expect(storage_view_v1_write(seeded.view, "inside.txt", "SEATBELT_BENCH_CONTENT".bytes()).status).to_equal("ok")
+        expect(storage_view_v1_save(seeded.view, "main", StoreGenerationV1(0)).status).to_equal("ok")
+        val _ = storage_view_v1_destroy(seeded.view)
+        val sup = pure_macos_seatbelt_support_v1()
+        expect(sup.mechanism).to_equal(PURE_MACOS_SEATBELT_MECHANISM_V1)
+        expect(sup.network_isolation.value).to_equal(true)
+        val qres = pure_macos_seatbelt_qualify_v1(PureMacOsSeatbeltQualifyRequestV1(
+            work_dir: QUALIFY_DIR, scope: "macos-bench",
+            root_view_kind: PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+            roots_digest: sha256_text("macos-bench"),
+            wall: SosixContainMillisV1(30000)))
+        expect(qres.evidence_revision.starts_with("macos-seatbelt:")).to_equal(true)
+        expect(qres.launch_observed.value).to_equal(true)
+        expect(qres.cleanup_observed.value).to_equal(true)
+        expect(qres.write_confinement_observed.value).to_equal(true)
+
+    it "benchmarks Pure-Simple macOS Seatbelt one-shot lifecycle across 3 iterations":
+        if not is_macos():
+            return
+        val qres = pure_macos_seatbelt_qualify_v1(PureMacOsSeatbeltQualifyRequestV1(
+            work_dir: QUALIFY_DIR, scope: "macos-bench",
+            root_view_kind: PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+            roots_digest: sha256_text("macos-bench"),
+            wall: SosixContainMillisV1(30000)))
+        val sh_digest = darwin_seatbelt_file_digest_v1("/bin/sh")
+        val req = bench_requirement()
+        var samples: [i64] = []
+        var iter = 1
+        while iter <= 3:
+            val cid = "bench-sb-" + iter.to_text()
+            val run_spec = PureMacOsSeatbeltRunSpecV1(
+                container_id: cid,
+                store: STORE_DIR,
+                view_root: VIEW_ROOT,
+                state_root: STATE_ROOT,
+                base_root: "main",
+                quota: ViewBytesV1(1048576),
+                program: "/bin/sh",
+                program_digest: sh_digest,
+                args: ["-c", "cat \"$SIMPLE_CONTAINER_LOWER/inside.txt\" > \"$SIMPLE_CONTAINER_UPPER/copied.txt\" && echo BENCH_OK"],
+                environment: ["PATH=/bin:/usr/bin"],
+                wall: SosixContainMillisV1(20000),
+                network: SOSIX_CONTAIN_NETWORK_NONE_V1,
+                requirement: req,
+                evidence: qres,
+                save_on_stop: ContainerCapabilityFlagV1(false),
+                extra_readonly_dirs: [],
+                extra_writable_dirs: [])
+            val t0 = sosix_time_now_monotonic_ms()
+            val res = pure_macos_seatbelt_run_v1(run_spec)
+            val t1 = sosix_time_now_monotonic_ms()
+            val elapsed = t1 - t0
+            expect(res.status).to_equal("exited")
+            expect(res.reason).to_equal("")
+            expect(res.exit_code.value).to_equal(0)
+            expect(res.cleanup_ok.value).to_equal(true)
+            expect(res.stdout.contains("BENCH_OK")).to_equal(true)
+            expect(elapsed >= 0).to_equal(true)
+            expect(is_dir(VIEW_ROOT + "/" + cid)).to_equal(false)
+            expect(is_dir(STATE_ROOT + "/attempts/" + cid)).to_equal(false)
+            samples.push(elapsed)
+            iter = iter + 1
+        report_metric("BENCHMARK pure_macos_seatbelt_v1", samples)
+
+    it "benchmarks macOS Docker runtime if daemon is running or skips honestly":
+        if not is_macos():
+            return
+        val (info_out, _info_err, info_rc) = process_run_timeout("docker", ["info"], 10000)
+        if info_rc != 0 or info_out.trim() == "":
+            step("SKIP: macOS Docker daemon unreachable")
+            print("SKIP: macOS Docker daemon unreachable")
+            skip("macos-docker-benchmark", "docker daemon unreachable")
+            return
+        var samples: [i64] = []
+        var iter = 1
+        while iter <= 3:
+            val t0 = sosix_time_now_monotonic_ms()
+            val r = process_run_timeout("docker", ["run", "--rm", "--network=none", "alpine:latest", "echo", "BENCH_OK"], 30000)
+            val t1 = sosix_time_now_monotonic_ms()
+            expect(r.2).to_equal(0)
+            samples.push(t1 - t0)
+            iter = iter + 1
+        report_metric("BENCHMARK macos_docker_v1", samples)
+
+    it "leaves zero container or temporary directory residue":
+        if not is_macos():
+            return
+        expect(tree_entries(VIEW_ROOT)).to_equal(0)
+        expect(dir_remove_all(BASE)).to_equal(true)
+        expect(is_dir(BASE)).to_equal(false)

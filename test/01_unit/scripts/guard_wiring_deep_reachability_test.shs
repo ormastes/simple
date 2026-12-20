@@ -1,0 +1,57 @@
+#!/bin/sh
+# All reachable guards count, even beyond a long wrapper chain or a cycle.
+set -eu
+checker=$(git rev-parse --show-toplevel)/scripts/check/check-guard-wiring.shs
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+(
+    cd "$fixture"
+    git init -q
+    mkdir -p scripts/check .github/workflows
+    printf '# empty\n' >scripts/check/guard_wiring_unwired_baseline.txt
+    printf '# empty\n' >scripts/check/guard_wiring_optout.txt
+    printf 'run: sh scripts/check/entry.shs\n' >.github/workflows/fixture.yml
+
+    # Keep production's minimum guard count without altering the checker.
+    i=0
+    while [ "$i" -lt 300 ]; do
+        printf '#!/bin/sh\n' >"scripts/check/filler-$i.shs"
+        printf 'sh scripts/check/filler-%s.shs\n' "$i" >>scripts/check/entry.shs
+        i=$((i + 1))
+    done
+
+    printf 'sh scripts/check/wrapper-1.shs\n' >>scripts/check/entry.shs
+    depth=1
+    while [ "$depth" -lt 16 ]; do
+        printf 'sh scripts/check/wrapper-%s.shs\n' "$((depth + 1))" >"scripts/check/wrapper-$depth.shs"
+        depth=$((depth + 1))
+    done
+    printf 'sh scripts/check/terminal.shs\n' >scripts/check/wrapper-16.shs
+    # The wiring scanner follows script references and never executes the cycle.
+    printf 'sh scripts/check/wrapper-7.shs\n' >scripts/check/terminal.shs
+
+    # Two references on the same line must retain the original caller.
+    printf 'sh scripts/check/batch-a.shs && sh scripts/check/batch-b.shs\n' >>scripts/check/entry.shs
+    printf '#!/bin/sh\n' >scripts/check/batch-a.shs
+    printf '#!/bin/sh\n' >scripts/check/batch-b.shs
+
+    failures=0
+    rc=0
+    GUARD_WIRING_SELFTEST_CHILD=1 sh "$checker" >reachable 2>&1 || rc=$?
+    if [ "$rc" != 0 ] || ! grep -qx 'guard_orphaned=0' reachable; then
+        echo 'Deep reachable chain and cycle should pass' >&2
+        tail -16 reachable >&2
+        failures=1
+    fi
+
+    printf 'terminal.shs  manual evidence producer\n' >>scripts/check/guard_wiring_optout.txt
+    rc=0
+    GUARD_WIRING_SELFTEST_CHILD=1 sh "$checker" >stale 2>&1 || rc=$?
+    if [ "$rc" != 1 ] || ! grep -qx 'stale_optout_now_wired=terminal.shs' stale; then
+        echo 'Exemption for the deeply reachable guard should be stale' >&2
+        tail -16 stale >&2
+        failures=1
+    fi
+    [ "$failures" = 0 ]
+)
+echo 'guard wiring deep reachability controls passed'

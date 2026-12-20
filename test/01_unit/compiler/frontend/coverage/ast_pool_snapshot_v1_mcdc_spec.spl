@@ -1,0 +1,142 @@
+# @cover src/compiler/10.frontend/snapshot/ast_pool_snapshot_v1.spl 95% (target; measured 66.7% decisions)
+"""
+## Purpose and audience
+The AST pool snapshot keeps a parsed module as a packed, digest-checked blob that can
+be turned back into a module, published once per module through a write-once phase
+cell, and selected by a compiler.ast data-policy rule. Readers are driver authors who
+adopt the snapshot and must know every refusal. This spec drives a one-function source
+so it stays fast; the real-file round trip is the integration spec.
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/frontend/coverage/ast_pool_snapshot_v1_mcdc_spec.spl
+## Compatibility and limitations
+Measured 66.7% decisions / 0% conditions, below the 95% target. Four refusals (a dead pool capture,
+an encoder that returns nothing, an invalid blob, a missing body digest) are not produced by any
+source the parser accepts and are not asserted; whether they are dead code is an open owner question.
+## Verification guidance and troubleshooting
+A RED materialise scenario names the check that fired: source key, blob validity or body
+digest. A RED rule scenario names the storage token the resolver returned.
+"""
+# Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+# @manual_section: AST pool snapshot
+
+use std.spec.*
+use compiler.frontend.snapshot.ast_pool_snapshot_v1.{AstPoolSnapshotV1, ast_tree_storage_code_v1,
+    ast_tree_storage_resolve_v1, ast_tree_storage_from_sdn_v1, ast_pool_snapshot_parse_v1,
+    ast_pool_snapshot_materialise_v1, ast_snapshot_store_new_v1, ast_snapshot_store_publish_v1,
+    ast_snapshot_store_get_v1, ast_snapshot_store_await_v1, ast_snapshot_cell_key_v1}
+use compiler.common.data.data_schema_contracts.{DataPolicyKindV1, DataRuleSpecificityV1, DataRuleStrengthV1,
+    DataDeclOriginV1, data_policy_rule_v1, data_decl_provenance_v1, DataPolicyRuleV1}
+use compiler.common.data.node_lifecycle_contracts.{phase_await_outcome_code_v1, phase_await_value_v1}
+
+val TINY: text = "fn one() -> i64:\n    1\n"
+
+fn sdn_rule(choice: text, tree: text) -> text:
+    "data_policy:\n  rules:\n    ast_storage:\n      module: \"" + tree + "\"\n      layout: " + choice + "\n      pin: true\n"
+
+fn tag(subject: text, choice: text) -> [DataPolicyRuleV1]:
+    val at = data_decl_provenance_v1(DataDeclOriginV1.Spl, "spec.spl", 1, "spec")
+    [data_policy_rule_v1(DataPolicyKindV1.Layout, subject, DataRuleSpecificityV1.OwningType,
+        DataRuleStrengthV1.Hint, choice, false, at)]
+
+fn tiny_snapshot(module: text) -> AstPoolSnapshotV1:
+    match ast_pool_snapshot_parse_v1(TINY, module + ".spl", module):
+        case Ok(pair): pair.1
+        case Err(reason): panic("tiny snapshot failed: {reason}")
+
+describe "AST storage selection":
+    it "defaults to the boxed tree and switches only for a compiler.ast rule":
+        # @req NODEATTR-SNAPSHOT-01
+        step("Resolve with no rules, a column tag, a direct tag, an unsupported token and an SDN rule")
+        val none = ast_tree_storage_resolve_v1([])
+        val column = ast_tree_storage_resolve_v1(tag("compiler.ast.Module", "column"))
+        val direct = ast_tree_storage_resolve_v1(tag("compiler.ast.Module", "direct"))
+        val bad = ast_tree_storage_resolve_v1(tag("compiler.ast.Module", "sparse_hash"))
+        val sdn = ast_tree_storage_from_sdn_v1(sdn_rule("column", "compiler.ast"), "build.sdn")
+        val other_tree = ast_tree_storage_from_sdn_v1(sdn_rule("column", "compiler.hir"), "build.sdn")
+        step("Verify the storage codes and the refusal")
+        # @capture(exec): storage code per rule set
+        expect(ast_tree_storage_code_v1(none.unwrap())).to_equal(1)  # oracle: Boxed is code 1
+        expect(ast_tree_storage_code_v1(column.unwrap())).to_equal(2)  # oracle: PoolSnapshot is code 2
+        expect(ast_tree_storage_code_v1(direct.unwrap())).to_equal(1)
+        expect(bad.unwrap_err()).to_contain("sparse_hash")
+        expect(ast_tree_storage_code_v1(sdn.unwrap())).to_equal(2)
+        expect(ast_tree_storage_code_v1(other_tree.unwrap())).to_equal(1)
+
+    it "reports a malformed SDN document and a conflicting rule as errors":
+        # @req NODEATTR-SNAPSHOT-01
+        step("Resolve from broken SDN text and from two conflicting pins")
+        val broken = ast_tree_storage_from_sdn_v1("data_policy: [unclosed", "build.sdn")
+        val at = data_decl_provenance_v1(DataDeclOriginV1.Spl, "spec.spl", 1, "spec")
+        val conflict = ast_tree_storage_resolve_v1([
+            data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.Module.nodes", DataRuleSpecificityV1.ExactSite,
+                DataRuleStrengthV1.Pin, "column", false, at),
+            data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.Module.nodes", DataRuleSpecificityV1.ExactSite,
+                DataRuleStrengthV1.Pin, "direct", false, at)])
+        step("Verify both are errors")
+        # @capture(exec): error text
+        expect(broken.unwrap_err()).to_contain("SDN parse error")
+        expect(conflict.unwrap_err()).to_contain("conflicts with")
+
+describe "AST pool snapshot round trip":
+    it "parses a small module into a digest-checked blob and materialises it":
+        # @req NODEATTR-SNAPSHOT-02
+        step("Parse the one-function source and materialise the snapshot")
+        val snap = tiny_snapshot("tiny_a")
+        val built = ast_pool_snapshot_materialise_v1(snap)
+        step("Verify the snapshot facts and the restored module")
+        # @capture(exec): snapshot facts
+        expect(snap.node_count).to_be_greater_than(0)
+        expect(snap.bytes.len()).to_be_greater_than(0)
+        expect(snap.digest.len()).to_equal(64)  # oracle: SHA-256 lower hex
+        expect(built.is_ok()).to_be(true)
+        expect(built.unwrap().functions.len()).to_equal(1)  # oracle: one fn in the source
+
+    it "refuses a snapshot whose source, blob or digest was altered":
+        # @req NODEATTR-SNAPSHOT-02
+        step("Alter the source text, truncate the blob, and replace the digest")
+        val snap = tiny_snapshot("tiny_b")
+        val edited = AstPoolSnapshotV1(module: snap.module, path: snap.path, source: snap.source + "\n# edit\n",
+            source_key: snap.source_key, bytes: snap.bytes, node_count: snap.node_count, digest: snap.digest,
+            parse_us: snap.parse_us, encode_us: snap.encode_us)
+        val broken_blob = AstPoolSnapshotV1(module: snap.module, path: snap.path, source: snap.source,
+            source_key: snap.source_key, bytes: [0u8, 1u8, 2u8], node_count: snap.node_count, digest: snap.digest,
+            parse_us: snap.parse_us, encode_us: snap.encode_us)
+        val wrong_digest = AstPoolSnapshotV1(module: snap.module, path: snap.path, source: snap.source,
+            source_key: snap.source_key, bytes: snap.bytes, node_count: snap.node_count, digest: "0".repeat(64),
+            parse_us: snap.parse_us, encode_us: snap.encode_us)
+        step("Verify each refusal names its check")
+        # @capture(exec): refusal message per alteration
+        expect(ast_pool_snapshot_materialise_v1(edited).unwrap_err()).to_contain("source text differs")
+        expect(ast_pool_snapshot_materialise_v1(broken_blob).unwrap_err()).to_contain("does not validate")
+        expect(ast_pool_snapshot_materialise_v1(wrong_digest).unwrap_err()).to_contain("body digest differs")
+
+describe "AST snapshot store":
+    it "publishes once, reads back, and refuses a second publish or an unknown read":
+        # @req NODEATTR-SNAPSHOT-03
+        step("Publish a snapshot, publish it again, read it, and read an unpublished module")
+        val snap = tiny_snapshot("tiny_c")
+        val store = ast_snapshot_store_new_v1()
+        val published = ast_snapshot_store_publish_v1(store, snap).unwrap()
+        val again = ast_snapshot_store_publish_v1(published, snap)
+        step("Verify the digest, the refusal and the cell key")
+        # @capture(exec): store answers
+        expect(ast_snapshot_store_get_v1(published, snap.module).unwrap().digest).to_equal(snap.digest)
+        expect(again.unwrap_err()).to_contain("already published")
+        expect(ast_snapshot_store_get_v1(store, "never").unwrap_err()).to_contain("is not published")
+        expect(ast_snapshot_cell_key_v1("m")).to_equal("ast:m")
+
+    it "lets a consumer wait on an unpublished module and read a published one":
+        # @req NODEATTR-SNAPSHOT-03
+        step("Await a module that has no cell yet, publish it, then await again")
+        val snap = tiny_snapshot("tiny_d")
+        val store = ast_snapshot_store_new_v1()
+        val waiting = ast_snapshot_store_await_v1(store, "hir:tiny_d", snap.module).unwrap()
+        val published = ast_snapshot_store_publish_v1(waiting.0, snap).unwrap()
+        val ready = ast_snapshot_store_await_v1(published, "hir:other", snap.module).unwrap()
+        step("Verify waiting, then ready with the frozen digest")
+        # @capture(exec): await outcomes
+        expect(phase_await_outcome_code_v1(waiting.1)).to_equal(1)
+        expect(phase_await_outcome_code_v1(ready.1)).to_equal(2)
+        expect(phase_await_value_v1(ready.1)).to_equal(snap.digest)

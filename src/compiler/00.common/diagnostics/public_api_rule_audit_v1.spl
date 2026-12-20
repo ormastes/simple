@@ -1,0 +1,1003 @@
+# Public API Rule Audit V1 (SPL-TEXT-001 & SPL-BOOL-001) integrated with
+# DiagnosticRulePolicy profiles (moderate / strict / robust / critical).
+#
+# Pure-Simple, clock-free, IO-free evaluator in layer 00.common:
+#   - SPL-TEXT-001: bare `text` / `str` / `String` on non-exempt public
+#     function signatures (params & returns) and `pub` struct/class fields.
+#     Domain-named text (url, uri, path, host, hostname, sql, query, html,
+#     digest, hash, token, secret, password, key, cmd, command, or *_<domain>)
+#     maps to `bare_text_domain` (warn in moderate/strict, deny in
+#     robust/critical). Plain text maps to `bare_text` (warn in all profiles).
+#   - SPL-BOOL-001: bare `bool` on public function signatures (params &
+#     returns) and `pub` struct/class fields. Maps to `bare_bool` (warn in
+#     moderate/strict, deny in robust/critical). Never exempt as pure math.
+#   - Honors file-wide (`#![allow(...)]` / `#!allow(...)`) and per-declaration
+#     (`@allow(...)` / `#[allow(...)]` / `# @allow(...)`) suppressions for
+#     `primitive_api`, `spl_text_001`, and `spl_bool_001` (unless a policy rule
+#     marks exceptions forbidden).
+#   - Private functions, `extern fn`, private structs/classes, private fields,
+#     local declarations inside fn bodies, optional types (`text?`, `bool?`),
+#     and generic containers (`List<text>`, `Option<text>`, etc.) stay silent.
+#   - Emits deterministic canonical SDN audit reports + severity/exit decisions.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use compiler.common.assurance.policy_names.{normalize_profile_name}
+use compiler.common.assurance.warning_phase.{phased_rule_severity_rank, severity_rank_advisory}
+use compiler.common.diagnostics.diagnostic_rule_policy.{
+    DiagnosticPolicySnapshot, DiagnosticRuleLevel, PolicyResolveContext,
+    diagnostic_policy_default_edition, load_diagnostic_policy_text
+}
+
+pub enum PublicApiRuleKind:
+    TextApi
+    BoolApi
+
+impl PublicApiRuleKind:
+    pub fn code() -> text:
+        match self:
+            PublicApiRuleKind.TextApi: "SPL-TEXT-001"
+            PublicApiRuleKind.BoolApi: "SPL-BOOL-001"
+
+pub enum PublicApiTextClassification:
+    Plain
+    DomainNamed
+    NotText
+
+impl PublicApiTextClassification:
+    pub fn name() -> text:
+        match self:
+            PublicApiTextClassification.Plain: "plain"
+            PublicApiTextClassification.DomainNamed: "domain_named"
+            PublicApiTextClassification.NotText: "not_text"
+
+pub enum PublicApiSlotKind:
+    Param
+    ReturnType
+    StructField
+
+impl PublicApiSlotKind:
+    pub fn name() -> text:
+        match self:
+            PublicApiSlotKind.Param: "param"
+            PublicApiSlotKind.ReturnType: "return_type"
+            PublicApiSlotKind.StructField: "struct_field"
+
+# @allow(primitive_api): finding metadata carries source line/column coordinates and warning-phase rehearsal flag
+pub struct PublicApiRuleFinding:
+    rule_id: text
+    lint_name: text
+    file_path: text
+    symbol: text
+    slot_path: text
+    slot_kind: PublicApiSlotKind
+    primitive_type: text
+    text_classification: PublicApiTextClassification
+    suggested_type: text
+    line: i64
+    column: i64
+    level: DiagnosticRuleLevel
+    stage: text
+    rehearsal: bool
+    policy_digest: text
+    message: text
+
+# @allow(primitive_api): audit decision exposes exit code, boolean fail verdict, and finding counters
+pub struct PublicApiAuditDecision:
+    profile: text
+    language_edition: text
+    policy_digest: text
+    exit_code: i64
+    should_fail: bool
+    verdict: text
+    finding_count: i64
+    deny_count: i64
+    warn_count: i64
+    advisory_count: i64
+    suppressed_count: i64
+    spl_text_count: i64
+    spl_bool_count: i64
+
+pub struct PublicApiRuleAuditReportV1:
+    file_path: text
+    decision: PublicApiAuditDecision
+    findings: [PublicApiRuleFinding]
+    sdn_text: text
+
+# @allow(primitive_api): audit options carry explicit deterministic warning-phase and fatal-corruption toggles
+pub struct PublicApiAuditOptionsV1:
+    profile: text
+    language_edition: text
+    policy_as_of: text
+    warning_phase: bool
+    fatal: bool
+
+# @allow(primitive_api): explicit boolean modifiers for deterministic audit policy evaluation
+impl PublicApiAuditOptionsV1:
+    pub static fn for_profile(profile: text) -> PublicApiAuditOptionsV1:
+        val edition = diagnostic_policy_default_edition()
+        PublicApiAuditOptionsV1(
+            profile: normalize_audit_profile(profile),
+            language_edition: edition,
+            policy_as_of: "",
+            warning_phase: false,
+            fatal: false
+        )
+
+    pub fn with_language_edition(edition: text) -> PublicApiAuditOptionsV1:
+        var next = self
+        next.language_edition = edition
+        next
+
+    pub fn with_policy_as_of(date: text) -> PublicApiAuditOptionsV1:
+        var next = self
+        next.policy_as_of = date
+        next
+
+    pub fn with_warning_phase(enabled: bool) -> PublicApiAuditOptionsV1:
+        var next = self
+        next.warning_phase = enabled
+        next
+
+    pub fn with_fatal(enabled: bool) -> PublicApiAuditOptionsV1:
+        var next = self
+        next.fatal = enabled
+        next
+
+# --- Profile & Policy Resolution ---
+
+fn normalize_audit_profile(raw: text) -> text:
+    val lower = raw.trim().lower()
+    if lower == "default" or lower == "advisory" or lower == "ci":
+        return lower
+    val canonical = normalize_profile_name(lower)
+    if canonical != "":
+        return canonical
+    "strict"
+
+fn is_strict_enforcement_profile(profile: text) -> bool:
+    profile == "robust" or profile == "critical" or profile == "verified" or profile == "ci"
+
+fn baseline_level_for_rule(rule_id: text, text_class: PublicApiTextClassification, profile: text) -> DiagnosticRuleLevel:
+    if rule_id == "SPL-BOOL-001":
+        if is_strict_enforcement_profile(profile):
+            return DiagnosticRuleLevel.Deny
+        return DiagnosticRuleLevel.Warn
+    if rule_id == "SPL-TEXT-001":
+        match text_class:
+            PublicApiTextClassification.DomainNamed:
+                if is_strict_enforcement_profile(profile):
+                    return DiagnosticRuleLevel.Deny
+                return DiagnosticRuleLevel.Warn
+            _:
+                return DiagnosticRuleLevel.Warn
+    DiagnosticRuleLevel.Warn
+
+fn rule_level_from_rank(rank: i64) -> DiagnosticRuleLevel:
+    if rank >= 2:
+        return DiagnosticRuleLevel.Deny
+    if rank == 1:
+        return DiagnosticRuleLevel.Warn
+    if rank == 0:
+        return DiagnosticRuleLevel.Advisory
+    DiagnosticRuleLevel.Allow
+
+struct ResolvedRuleOutcome:
+    level: DiagnosticRuleLevel
+    stage: text
+    rehearsal: bool
+    policy_digest: text
+
+fn resolve_rule_severity(
+    snapshot: DiagnosticPolicySnapshot,
+    rule_id: text,
+    text_class: PublicApiTextClassification,
+    options: PublicApiAuditOptionsV1
+) -> ResolvedRuleOutcome:
+    val profile = normalize_audit_profile(options.profile)
+    val edition = if options.language_edition != "": options.language_edition else: diagnostic_policy_default_edition()
+    var ctx = PolicyResolveContext.new(profile, edition, "")
+    if options.policy_as_of != "":
+        ctx = ctx.with_policy_as_of(options.policy_as_of)
+    if options.warning_phase:
+        ctx = ctx.with_warning_phase()
+    if options.fatal:
+        ctx = ctx.with_fatal()
+    val baseline = baseline_level_for_rule(rule_id, text_class, profile)
+    val resolved = snapshot.resolve(rule_id, ctx, baseline)
+    var level = resolved.level
+    var stage = resolved.stage
+    var rehearsal = resolved.rehearsal
+    if not snapshot.has_rule(rule_id) and not options.fatal and options.warning_phase:
+        val before = level.rank()
+        val after = phased_rule_severity_rank(before, severity_rank_advisory(), true, true, false)
+        if after != before:
+            level = rule_level_from_rank(after)
+            rehearsal = true
+            stage = "warning_phase"
+    ResolvedRuleOutcome(
+        level: level,
+        stage: stage,
+        rehearsal: rehearsal,
+        policy_digest: resolved.policy_digest
+    )
+
+# --- Text & Bool Classification Helpers ---
+
+fn text_domain_table() -> [[text]]:
+    [
+        ["url", "Url"], ["uri", "Url"], ["path", "Path"],
+        ["host", "HostName"], ["hostname", "HostName"],
+        ["sql", "SqlText"], ["query", "SqlText"], ["html", "HtmlText"],
+        ["digest", "Sha256Hex"], ["hash", "Sha256Hex"],
+        ["token", "Secret"], ["secret", "Secret"], ["password", "Secret"], ["key", "Secret"],
+        ["cmd", "CommandLine"], ["command", "CommandLine"]
+    ]
+
+fn domain_type_for_name(name: text) -> text:
+    val lower = name.trim().lower()
+    for row in text_domain_table():
+        if lower == row[0] or lower.ends_with("_" + row[0]):
+            return row[1]
+    ""
+
+fn is_bare_text_type(ty: text) -> bool:
+    ty == "text" or ty == "str" or ty == "String"
+
+fn is_bare_bool_type(ty: text) -> bool:
+    ty == "bool"
+
+# --- Suppression Parsing ---
+
+fn normalize_rule_token(raw: text) -> text:
+    val t = raw.trim().lower().replace("-", "_")
+    if t == "bare_text" or t == "bare_text_domain":
+        return "spl_text_001"
+    if t == "bare_bool":
+        return "spl_bool_001"
+    t
+
+fn parse_allow_tokens(raw_line: text, file_scope_only: bool) -> [text]:
+    val t = raw_line.trim()
+    var marker_len = 0
+    var is_file_scope = false
+    if t.starts_with("#![allow("):
+        marker_len = 9
+        is_file_scope = true
+    elif t.starts_with("#!allow("):
+        marker_len = 8
+        is_file_scope = true
+    elif t.starts_with("@![allow("):
+        marker_len = 9
+        is_file_scope = true
+    elif not file_scope_only:
+        if t.starts_with("#[allow("):
+            marker_len = 8
+        elif t.starts_with("@allow("):
+            marker_len = 7
+        elif t.starts_with("# @allow("):
+            marker_len = 9
+    if marker_len == 0 or (file_scope_only and not is_file_scope):
+        return []
+    val rest = t.slice(marker_len)
+    val close = rest.find(")")
+    if close < 0:
+        return []
+    val inside = rest.slice(0, close)
+    var out: [text] = []
+    for part in inside.split(","):
+        val tok = normalize_rule_token(part)
+        if tok != "":
+            out.push(tok)
+    out
+
+fn append_unique_tokens(dst: [text], src: [text]) -> [text]:
+    var out = dst
+    for item in src:
+        if not out.contains(item):
+            out.push(item)
+    out
+
+fn allows_cover_rule(allows: [text], rule_id: text) -> bool:
+    val target = normalize_rule_token(rule_id)
+    allows.contains("primitive_api") or allows.contains(target)
+
+fn is_suppressed_for_rule(
+    snapshot: DiagnosticPolicySnapshot,
+    file_allows: [text],
+    decl_allows: [text],
+    rule_id: text
+) -> bool:
+    if snapshot.has_rule(rule_id) and not snapshot.rule(rule_id).allows_exception():
+        return false
+    allows_cover_rule(file_allows, rule_id) or allows_cover_rule(decl_allows, rule_id)
+
+# --- Source Stripping & Signature Parsing (char-unit operations only) ---
+
+fn leading_ws_count(line: text) -> i64:
+    var i = 0
+    while i < line.len():
+        val ch = line.slice(i, i + 1)
+        if ch != " " and ch != "\t":
+            return i
+        i = i + 1
+    i
+
+struct StripDocResult:
+    code: text
+    next_doc: text
+
+fn strip_quotes_and_comments_line(raw: text, in_doc: text) -> StripDocResult:
+    var out = ""
+    val n = raw.len()
+    if in_doc != "":
+        val close = raw.find(in_doc)
+        if close >= 0:
+            return StripDocResult(code: raw.slice(close + 3), next_doc: "")
+        return StripDocResult(code: "", next_doc: in_doc)
+    var in_q = ""
+    var i = 0
+    while i < n:
+        val ch = raw.slice(i, i + 1)
+        if in_q != "":
+            out = out + ch
+            if ch == "\\" and i + 1 < n:
+                i = i + 1
+                out = out + raw.slice(i, i + 1)
+            elif ch == in_q:
+                in_q = ""
+            i = i + 1
+            continue
+        val rem = n - i
+        if rem >= 3:
+            val q3 = raw.slice(i, i + 3)
+            if q3 == "\"\"\"" or q3 == "'''":
+                val after = raw.slice(i + 3)
+                val close = after.find(q3)
+                if close < 0:
+                    return StripDocResult(code: out, next_doc: q3)
+                i = i + 3 + close + 3
+                out = out + " "
+                continue
+        if ch == "#":
+            return StripDocResult(code: out, next_doc: "")
+        if ch == "\"" or ch == "'":
+            in_q = ch
+        out = out + ch
+        i = i + 1
+    StripDocResult(code: out, next_doc: "")
+
+fn sig_paren_delta(s: text) -> i64:
+    var d = 0
+    var in_q = ""
+    var i = 0
+    val n = s.len()
+    while i < n:
+        val ch = s.slice(i, i + 1)
+        if in_q != "":
+            if ch == "\\" and i + 1 < n:
+                i = i + 1
+            elif ch == in_q:
+                in_q = ""
+        else:
+            if ch == "\"" or ch == "'":
+                in_q = ch
+            elif ch == "(":
+                d = d + 1
+            elif ch == ")":
+                d = d - 1
+        i = i + 1
+    d
+
+fn clean_type_head(raw: text) -> text:
+    var s = raw.trim()
+    while true:
+        if s.starts_with("mut "):
+            s = s.slice(4).trim()
+        elif s.starts_with("&mut "):
+            s = s.slice(5).trim()
+        elif s.starts_with("&"):
+            s = s.slice(1).trim()
+        else:
+            break
+    s
+
+fn strip_default_expr(raw: text) -> text:
+    var pd = 0
+    var bd = 0
+    var ad = 0
+    var in_q = ""
+    var prev = ""
+    var i = 0
+    val n = raw.len()
+    while i < n:
+        val ch = raw.slice(i, i + 1)
+        if in_q != "":
+            if ch == "\\" and i + 1 < n:
+                i = i + 1
+                prev = ""
+                i = i + 1
+                continue
+            if ch == in_q:
+                in_q = ""
+        else:
+            if ch == "\"" or ch == "'":
+                in_q = ch
+            elif ch == "(":
+                pd = pd + 1
+            elif ch == ")" and pd > 0:
+                pd = pd - 1
+            elif ch == "[":
+                bd = bd + 1
+            elif ch == "]" and bd > 0:
+                bd = bd - 1
+            elif ch == "<":
+                ad = ad + 1
+            elif ch == ">" and prev != "-" and ad > 0:
+                ad = ad - 1
+            elif ch == "=" and pd == 0 and bd == 0 and ad == 0:
+                return raw.slice(0, i).trim()
+        prev = ch
+        i = i + 1
+    raw.trim()
+
+fn split_top_level_commas(raw: text) -> [text]:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return []
+    var out: [text] = []
+    var pd = 0
+    var bd = 0
+    var ad = 0
+    var in_q = ""
+    var prev = ""
+    var start = 0
+    var i = 0
+    val n = trimmed.len()
+    while i < n:
+        val ch = trimmed.slice(i, i + 1)
+        if in_q != "":
+            if ch == "\\" and i + 1 < n:
+                i = i + 1
+                prev = ""
+                i = i + 1
+                continue
+            if ch == in_q:
+                in_q = ""
+        else:
+            if ch == "\"" or ch == "'":
+                in_q = ch
+            elif ch == "(":
+                pd = pd + 1
+            elif ch == ")" and pd > 0:
+                pd = pd - 1
+            elif ch == "[":
+                bd = bd + 1
+            elif ch == "]" and bd > 0:
+                bd = bd - 1
+            elif ch == "<":
+                ad = ad + 1
+            elif ch == ">" and prev != "-" and ad > 0:
+                ad = ad - 1
+            elif ch == "," and pd == 0 and bd == 0 and ad == 0:
+                out.push(trimmed.slice(start, i).trim())
+                start = i + 1
+        prev = ch
+        i = i + 1
+    out.push(trimmed.slice(start).trim())
+    out
+
+fn strip_pub_prefix(trimmed: text) -> text:
+    if trimmed.starts_with("pub("):
+        val close = trimmed.find(")")
+        if close >= 0:
+            return trimmed.slice(close + 1).trim()
+    if trimmed.starts_with("pub "):
+        return trimmed.slice(4).trim()
+    trimmed
+
+fn is_public_prefixed(trimmed: text) -> bool:
+    if trimmed.starts_with("pub "):
+        return true
+    if trimmed.starts_with("pub("):
+        val close = trimmed.find(")")
+        if close > 4:
+            val after = trimmed.slice(close + 1)
+            return after.starts_with(" ") or after.starts_with("\t")
+    false
+
+fn is_public_fn_header(trimmed: text) -> bool:
+    if not is_public_prefixed(trimmed):
+        return false
+    var rest = strip_pub_prefix(trimmed)
+    if rest.starts_with("async "):
+        rest = rest.slice(6).trim()
+    if rest.starts_with("static "):
+        rest = rest.slice(7).trim()
+    rest.starts_with("fn ") or rest.starts_with("me ")
+
+fn is_public_type_header(trimmed: text) -> bool:
+    if not is_public_prefixed(trimmed):
+        return false
+    val rest = strip_pub_prefix(trimmed)
+    rest.starts_with("struct ") or rest.starts_with("class ")
+
+fn is_private_type_header(trimmed: text) -> bool:
+    trimmed.starts_with("struct ") or trimmed.starts_with("class ")
+
+fn is_any_fn_header(trimmed: text) -> bool:
+    var rest = trimmed
+    if is_public_prefixed(rest):
+        rest = strip_pub_prefix(rest)
+    if rest.starts_with("extern "):
+        return true
+    if rest.starts_with("async "):
+        rest = rest.slice(6).trim()
+    if rest.starts_with("static "):
+        rest = rest.slice(7).trim()
+    rest.starts_with("fn ") or rest.starts_with("me ")
+
+fn extract_type_header_name(trimmed: text) -> text:
+    var rest = strip_pub_prefix(trimmed)
+    if rest.starts_with("struct "):
+        rest = rest.slice(7).trim()
+    elif rest.starts_with("class "):
+        rest = rest.slice(6).trim()
+    else:
+        return ""
+    var end = 0
+    while end < rest.len():
+        val ch = rest.slice(end, end + 1)
+        if ch == ":" or ch == "<" or ch == " " or ch == "(":
+            break
+        end = end + 1
+    rest.slice(0, end)
+
+fn extract_fn_header_name(sig: text) -> text:
+    var rest = strip_pub_prefix(sig.trim())
+    if rest.starts_with("async "):
+        rest = rest.slice(6).trim()
+    if rest.starts_with("static "):
+        rest = rest.slice(7).trim()
+    if rest.starts_with("fn "):
+        rest = rest.slice(3).trim()
+    elif rest.starts_with("me "):
+        rest = rest.slice(3).trim()
+    val p = rest.find("(")
+    if p < 0:
+        return rest.trim()
+    rest.slice(0, p).trim()
+
+fn find_matching_close_paren(sig: text, open_pos: i64) -> i64:
+    var pd = 0
+    var in_q = ""
+    var i = open_pos
+    val n = sig.len()
+    while i < n:
+        val ch = sig.slice(i, i + 1)
+        if in_q != "":
+            if ch == "\\" and i + 1 < n:
+                i = i + 1
+            elif ch == in_q:
+                in_q = ""
+        else:
+            if ch == "\"" or ch == "'":
+                in_q = ch
+            elif ch == "(":
+                pd = pd + 1
+            elif ch == ")":
+                pd = pd - 1
+                if pd == 0:
+                    return i
+        i = i + 1
+    -1
+
+fn extract_fn_return_type(after_paren: text) -> text:
+    val t = after_paren.trim()
+    if not t.starts_with("->"):
+        return ""
+    var r = t.slice(2).trim()
+    if r.ends_with(":"):
+        r = r.slice(0, r.len() - 1).trim()
+    clean_type_head(r)
+
+# --- Finding Construction & Evaluation ---
+
+struct FindingEvalContext:
+    snapshot: DiagnosticPolicySnapshot
+    file_path: text
+    file_allows: [text]
+    options: PublicApiAuditOptionsV1
+
+struct EvalAcc:
+    findings: [PublicApiRuleFinding]
+    suppressed_count: i64
+
+fn evaluate_slot(
+    ctx: FindingEvalContext,
+    decl_allows: [text],
+    symbol: text,
+    slot_path: text,
+    slot_kind: PublicApiSlotKind,
+    slot_name: text,
+    raw_type: text,
+    line_num: i64,
+    col_num: i64,
+    acc: EvalAcc
+) -> EvalAcc:
+    val ty = clean_type_head(raw_type)
+    var rule_id = ""
+    var text_class = PublicApiTextClassification.NotText
+    var lint_name = ""
+    var suggested = ""
+    var message = ""
+
+    if is_bare_text_type(ty):
+        rule_id = "SPL-TEXT-001"
+        val dom = domain_type_for_name(slot_name)
+        if dom != "":
+            text_class = PublicApiTextClassification.DomainNamed
+            lint_name = "bare_text_domain"
+            suggested = dom
+            message = "SPL-TEXT-001: public " + slot_kind.name() + " '" + slot_path + "' exposes bare '" + ty + "'; use domain type '" + dom + "'"
+        else:
+            text_class = PublicApiTextClassification.Plain
+            lint_name = "bare_text"
+            suggested = "ExternalText"
+            message = "SPL-TEXT-001: public " + slot_kind.name() + " '" + slot_path + "' exposes bare '" + ty + "'; wrap in a domain type"
+    elif is_bare_bool_type(ty):
+        rule_id = "SPL-BOOL-001"
+        text_class = PublicApiTextClassification.NotText
+        lint_name = "bare_bool"
+        suggested = "FlagEnum"
+        message = "SPL-BOOL-001: public " + slot_kind.name() + " '" + slot_path + "' exposes bare 'bool'; use an explicit two-variant enum or domain flag"
+    else:
+        return acc
+
+    if is_suppressed_for_rule(ctx.snapshot, ctx.file_allows, decl_allows, rule_id):
+        return EvalAcc(findings: acc.findings, suppressed_count: acc.suppressed_count + 1)
+
+    val resolved = resolve_rule_severity(ctx.snapshot, rule_id, text_class, ctx.options)
+    if resolved.level == DiagnosticRuleLevel.Allow:
+        return EvalAcc(findings: acc.findings, suppressed_count: acc.suppressed_count + 1)
+
+    var next_findings = acc.findings
+    next_findings.push(PublicApiRuleFinding(
+        rule_id: rule_id,
+        lint_name: lint_name,
+        file_path: ctx.file_path,
+        symbol: symbol,
+        slot_path: slot_path,
+        slot_kind: slot_kind,
+        primitive_type: ty,
+        text_classification: text_class,
+        suggested_type: suggested,
+        line: line_num,
+        column: col_num,
+        level: resolved.level,
+        stage: resolved.stage,
+        rehearsal: resolved.rehearsal,
+        policy_digest: resolved.policy_digest,
+        message: message
+    ))
+    EvalAcc(findings: next_findings, suppressed_count: acc.suppressed_count)
+
+fn evaluate_pub_fn_sig(
+    ctx: FindingEvalContext,
+    decl_allows: [text],
+    sig: text,
+    start_line: i64,
+    acc: EvalAcc
+) -> EvalAcc:
+    val fn_name = extract_fn_header_name(sig)
+    val open_p = sig.find("(")
+    if open_p < 0:
+        return acc
+    val close_p = find_matching_close_paren(sig, open_p)
+    if close_p < 0:
+        return acc
+    var cur = acc
+    val params_str = sig.slice(open_p + 1, close_p)
+    for param in split_top_level_commas(params_str):
+        val colon = param.find(":")
+        if colon <= 0:
+            continue
+        val pname = param.slice(0, colon).trim()
+        val ptype = clean_type_head(strip_default_expr(param.slice(colon + 1)))
+        val slot_path = fn_name + ".param." + pname
+        val col = colon + 2
+        cur = evaluate_slot(ctx, decl_allows, fn_name, slot_path, PublicApiSlotKind.Param, pname, ptype, start_line, col, cur)
+    val ret_type = extract_fn_return_type(sig.slice(close_p + 1))
+    if ret_type != "":
+        val arrow = sig.find("->")
+        val ret_col = if arrow >= 0: arrow + 3 else: close_p + 2
+        cur = evaluate_slot(ctx, decl_allows, fn_name, fn_name + ".return", PublicApiSlotKind.ReturnType, fn_name, ret_type, start_line, ret_col, cur)
+    cur
+
+fn evaluate_pub_field_line(
+    ctx: FindingEvalContext,
+    decl_allows: [text],
+    owner: text,
+    trimmed_code: text,
+    line_num: i64,
+    acc: EvalAcc
+) -> EvalAcc:
+    if not is_public_prefixed(trimmed_code):
+        return acc
+    var rest = strip_pub_prefix(trimmed_code)
+    if rest.starts_with("val "):
+        rest = rest.slice(4).trim()
+    elif rest.starts_with("var "):
+        rest = rest.slice(4).trim()
+    if rest.starts_with("fn ") or rest.starts_with("me ") or rest.starts_with("static ") or rest.starts_with("async "):
+        return acc
+    val colon = rest.find(":")
+    if colon <= 0:
+        return acc
+    val fname = rest.slice(0, colon).trim()
+    val ftype = clean_type_head(strip_default_expr(rest.slice(colon + 1)))
+    val slot_path = owner + ".field." + fname
+    evaluate_slot(ctx, decl_allows, owner, slot_path, PublicApiSlotKind.StructField, fname, ftype, line_num, colon + 2, acc)
+
+# --- Deterministic SDN Rendering ---
+
+fn finding_to_sdn_value(f: PublicApiRuleFinding) -> SdnValue:
+    var d: Dict<text, SdnValue> = {}
+    d["rule_id"] = SdnValue.String(f.rule_id)
+    d["lint_name"] = SdnValue.String(f.lint_name)
+    d["file_path"] = SdnValue.String(f.file_path)
+    d["symbol"] = SdnValue.String(f.symbol)
+    d["slot_path"] = SdnValue.String(f.slot_path)
+    d["slot_kind"] = SdnValue.String(f.slot_kind.name())
+    d["primitive_type"] = SdnValue.String(f.primitive_type)
+    d["text_classification"] = SdnValue.String(f.text_classification.name())
+    d["suggested_type"] = SdnValue.String(f.suggested_type)
+    d["line"] = SdnValue.Int(f.line)
+    d["column"] = SdnValue.Int(f.column)
+    d["level"] = SdnValue.String(f.level.name())
+    d["stage"] = SdnValue.String(f.stage)
+    d["rehearsal"] = SdnValue.Bool(f.rehearsal)
+    d["message"] = SdnValue.String(f.message)
+    SdnValue.Dict(d)
+
+fn render_audit_report_sdn(
+    file_path: text,
+    decision: PublicApiAuditDecision,
+    findings: [PublicApiRuleFinding]
+) -> text:
+    var summary: Dict<text, SdnValue> = {}
+    summary["finding_count"] = SdnValue.Int(decision.finding_count)
+    summary["deny_count"] = SdnValue.Int(decision.deny_count)
+    summary["warn_count"] = SdnValue.Int(decision.warn_count)
+    summary["advisory_count"] = SdnValue.Int(decision.advisory_count)
+    summary["suppressed_count"] = SdnValue.Int(decision.suppressed_count)
+    summary["spl_text_count"] = SdnValue.Int(decision.spl_text_count)
+    summary["spl_bool_count"] = SdnValue.Int(decision.spl_bool_count)
+
+    var finding_vals: [SdnValue] = []
+    for f in findings:
+        finding_vals.push(finding_to_sdn_value(f))
+
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String("simple.diagnostics.public-api-rule-audit/v1")
+    root["file_path"] = SdnValue.String(file_path)
+    root["profile"] = SdnValue.String(decision.profile)
+    root["language_edition"] = SdnValue.String(decision.language_edition)
+    root["policy_digest"] = SdnValue.String(decision.policy_digest)
+    root["verdict"] = SdnValue.String(decision.verdict)
+    root["exit_code"] = SdnValue.Int(decision.exit_code)
+    root["should_fail"] = SdnValue.Bool(decision.should_fail)
+    root["summary"] = SdnValue.Dict(summary)
+    root["findings"] = SdnValue.Array(finding_vals)
+    sdn_encode_canonical(SdnValue.Dict(root))
+
+# --- Public Entrypoints ---
+
+pub fn audit_public_api_rules_v1(
+    snapshot: DiagnosticPolicySnapshot,
+    file_path: text,
+    source: text,
+    options: PublicApiAuditOptionsV1
+) -> PublicApiRuleAuditReportV1:
+    val lines = source.split("\n")
+    var file_allows: [text] = []
+    var in_header = true
+    var in_doc = ""
+
+    # First pass for file-wide `#![allow(...)]` / `#!allow(...)` in header block.
+    for raw in lines:
+        val t = raw.trim()
+        val ftoks = parse_allow_tokens(raw, true)
+        if ftoks.len() > 0:
+            file_allows = append_unique_tokens(file_allows, ftoks)
+            continue
+        if in_doc != "" or t.starts_with("\"\"\"") or t.starts_with("'''"):
+            val hdr_strip = strip_quotes_and_comments_line(raw, in_doc)
+            in_doc = hdr_strip.next_doc
+            if hdr_strip.code.trim() == "":
+                continue
+        if t == "" or t.starts_with("#") or t.starts_with("@"):
+            continue
+        if in_header:
+            in_header = false
+            break
+
+    val profile = normalize_audit_profile(options.profile)
+    val edition = if options.language_edition != "": options.language_edition else: diagnostic_policy_default_edition()
+    val eval_ctx = FindingEvalContext(
+        snapshot: snapshot,
+        file_path: file_path,
+        file_allows: file_allows,
+        options: options
+    )
+
+    var acc = EvalAcc(findings: [], suppressed_count: 0)
+    var pending_allows: [text] = []
+    var in_pub_type = false
+    var in_priv_type = false
+    var type_name = ""
+    var type_indent = -1
+    var type_allows: [text] = []
+    var in_fn_indent = -1
+
+    var pending_sig = ""
+    var pending_sig_line = 0
+    var pending_sig_depth = 0
+    var pending_sig_allows: [text] = []
+
+    var line_num = 0
+    in_doc = ""
+    for raw_line in lines:
+        line_num = line_num + 1
+        val raw_t = raw_line.trim()
+
+        if in_doc == "" and (raw_t.starts_with("#") or raw_t.starts_with("@")):
+            val dtoks = parse_allow_tokens(raw_line, false)
+            if dtoks.len() > 0:
+                pending_allows = append_unique_tokens(pending_allows, dtoks)
+            continue
+
+        val stripped = strip_quotes_and_comments_line(raw_line, in_doc)
+        in_doc = stripped.next_doc
+        val t = stripped.code.trim()
+        if t == "":
+            continue
+
+        # Continuation of a multi-line `pub fn` / `pub me` signature.
+        if pending_sig != "":
+            if pending_sig_depth > 0:
+                pending_sig = pending_sig + " " + t
+                pending_sig_depth = pending_sig_depth + sig_paren_delta(t)
+                if pending_sig_depth <= 0 and t.ends_with(":"):
+                    acc = evaluate_pub_fn_sig(eval_ctx, pending_sig_allows, pending_sig, pending_sig_line, acc)
+                    pending_sig = ""
+                    pending_sig_depth = 0
+                    pending_sig_allows = []
+                continue
+            if t.starts_with("->"):
+                pending_sig = pending_sig + " " + t
+                if t.ends_with(":"):
+                    acc = evaluate_pub_fn_sig(eval_ctx, pending_sig_allows, pending_sig, pending_sig_line, acc)
+                    pending_sig = ""
+                    pending_sig_depth = 0
+                    pending_sig_allows = []
+                continue
+            acc = evaluate_pub_fn_sig(eval_ctx, pending_sig_allows, pending_sig, pending_sig_line, acc)
+            pending_sig = ""
+            pending_sig_depth = 0
+            pending_sig_allows = []
+
+        val indent = leading_ws_count(raw_line)
+        if in_fn_indent >= 0 and indent <= in_fn_indent:
+            in_fn_indent = -1
+        if (in_pub_type or in_priv_type) and indent <= type_indent:
+            in_pub_type = false
+            in_priv_type = false
+            type_name = ""
+            type_indent = -1
+            type_allows = []
+
+        if is_public_type_header(t):
+            in_pub_type = true
+            in_priv_type = false
+            type_name = extract_type_header_name(t)
+            type_indent = indent
+            type_allows = pending_allows
+            pending_allows = []
+            continue
+
+        if is_private_type_header(t):
+            in_pub_type = false
+            in_priv_type = true
+            type_name = ""
+            type_indent = indent
+            type_allows = []
+            pending_allows = []
+            continue
+
+        if is_public_fn_header(t):
+            val sig_allows = if in_pub_type: append_unique_tokens(type_allows, pending_allows) else: pending_allows
+            pending_allows = []
+            in_fn_indent = indent
+            val delta = sig_paren_delta(t)
+            if delta > 0 or not t.ends_with(":"):
+                pending_sig = t
+                pending_sig_line = line_num
+                pending_sig_depth = delta
+                pending_sig_allows = sig_allows
+            else:
+                acc = evaluate_pub_fn_sig(eval_ctx, sig_allows, t, line_num, acc)
+            continue
+
+        if is_any_fn_header(t):
+            in_fn_indent = indent
+            pending_allows = []
+            continue
+
+        if in_pub_type and indent > type_indent and in_fn_indent < 0:
+            val field_allows = append_unique_tokens(type_allows, pending_allows)
+            pending_allows = []
+            acc = evaluate_pub_field_line(eval_ctx, field_allows, type_name, t, line_num, acc)
+            continue
+
+        pending_allows = []
+
+    if pending_sig != "":
+        acc = evaluate_pub_fn_sig(eval_ctx, pending_sig_allows, pending_sig, pending_sig_line, acc)
+
+    var deny_count = 0
+    var warn_count = 0
+    var advisory_count = 0
+    var spl_text_count = 0
+    var spl_bool_count = 0
+    for f in acc.findings:
+        if f.rule_id == "SPL-TEXT-001":
+            spl_text_count = spl_text_count + 1
+        elif f.rule_id == "SPL-BOOL-001":
+            spl_bool_count = spl_bool_count + 1
+        match f.level:
+            DiagnosticRuleLevel.Deny: deny_count = deny_count + 1
+            DiagnosticRuleLevel.Warn: warn_count = warn_count + 1
+            DiagnosticRuleLevel.Advisory: advisory_count = advisory_count + 1
+            DiagnosticRuleLevel.Allow: pass_do_nothing
+
+    val should_fail = deny_count > 0
+    val exit_code = if should_fail: 1 else: 0
+    val verdict = if should_fail: "fail" elif warn_count > 0 or advisory_count > 0: "warn" else: "pass"
+    val decision = PublicApiAuditDecision(
+        profile: profile,
+        language_edition: edition,
+        policy_digest: snapshot.policy_digest(),
+        exit_code: exit_code,
+        should_fail: should_fail,
+        verdict: verdict,
+        finding_count: acc.findings.len(),
+        deny_count: deny_count,
+        warn_count: warn_count,
+        advisory_count: advisory_count,
+        suppressed_count: acc.suppressed_count,
+        spl_text_count: spl_text_count,
+        spl_bool_count: spl_bool_count
+    )
+    val sdn_text = render_audit_report_sdn(file_path, decision, acc.findings)
+    PublicApiRuleAuditReportV1(
+        file_path: file_path,
+        decision: decision,
+        findings: acc.findings,
+        sdn_text: sdn_text
+    )
+
+pub fn audit_public_api_rules_with_policy_text_v1(
+    policy_sdn: text,
+    file_path: text,
+    source: text,
+    options: PublicApiAuditOptionsV1
+) -> Result<PublicApiRuleAuditReportV1, text>:
+    match load_diagnostic_policy_text(policy_sdn):
+        Ok(snapshot): Ok(audit_public_api_rules_v1(snapshot, file_path, source, options))
+        Err(err): Err(err)
+
+export PublicApiRuleKind, PublicApiTextClassification, PublicApiSlotKind
+export PublicApiRuleFinding, PublicApiAuditDecision, PublicApiRuleAuditReportV1
+export PublicApiAuditOptionsV1
+export audit_public_api_rules_v1, audit_public_api_rules_with_policy_text_v1

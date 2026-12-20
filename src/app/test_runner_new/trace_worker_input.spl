@@ -1,0 +1,73 @@
+# Private SDN handoff. No executable handle, compiler epoch or environment
+# value crosses this boundary. The child observes those independently.
+use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, TraceSpecSource, TraceWorkerLaunch, verify_trace_worker_binding, verify_trace_source_mode}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse_with_spans_and_issues}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.traceability.schema.{trace_sdn_preflight}
+use std.common.traceability.run_plan.{TraceRunPlan}
+use std.common.traceability.run_plan_codec.{encode_trace_run_plan, decode_trace_run_plan}
+use std.common.traceability.execution_config_codec.{encode_trace_execution_configuration, decode_trace_execution_configuration, trace_execution_configuration_id}
+use std.common.crypto.sha256.{sha256_text}
+
+pub struct TraceWorkerInput:
+    plan: TraceRunPlan
+    capture: TraceExecutionConfigCapture
+    source: TraceSpecSource
+
+fn validate_input(input: TraceWorkerInput) -> Result<(), text>:
+    val config = input.capture.configuration
+    val plan = input.plan
+    val source = input.source
+    if config.execution_mode != "interpreter" or config.worker_launch_digest == "":
+        return Err("trace input requires a bound interpreter launch")
+    if plan.configuration_id != input.capture.configuration_id or trace_execution_configuration_id(config)? != plan.configuration_id:
+        return Err("trace input configuration mismatch")
+    if config.shard_membership.len() != 1 or config.shard_membership[0] != source.path or plan.cases.len() == 0:
+        return Err("trace input requires a single prepared source")
+    if source.content.byte_len() > 1048576: return Err("trace input source exceeds 1 MiB")
+    val digest = sha256_text(source.content)
+    if source.source_sha256 != "sha256:" + digest: return Err("trace input source changed")
+    verify_trace_source_mode(source, config.execution_mode)?
+    for item in plan.cases:
+        if item.test_path != source.path or item.lane_id != config.lane_id or item.source_sha256 != digest:
+            return Err("trace input does not match prepared case")
+    Ok(())
+
+pub fn encode_trace_worker_input(input: TraceWorkerInput) -> Result<text, text>:
+    validate_input(input)?
+    var fields: Dict<text, SdnValue> = {}
+    fields["schema"] = SdnValue.String("simple.trace.worker-input/v1")
+    fields["plan"] = SdnValue.String(encode_trace_run_plan(input.plan)?)
+    fields["configuration"] = SdnValue.String(encode_trace_execution_configuration(input.capture.configuration)?)
+    fields["source"] = SdnValue.String(input.source.content)
+    val frame = sdn_encode_canonical(SdnValue.Dict(fields))
+    trace_sdn_preflight(frame)?
+    Ok(frame)
+
+fn input_text(fields: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not fields.contains_key(key): return Err("missing trace input field")
+    match fields[key]:
+        case SdnValue.String(value): Ok(value)
+        case _: Err("expected trace input text")
+
+pub fn decode_trace_worker_input(frame: text, launch: TraceWorkerLaunch, binary_id: text) -> Result<TraceWorkerInput, text>:
+    trace_sdn_preflight(frame)?
+    val parsed = parse_with_spans_and_issues(frame)?
+    if parsed.2.len() != 0: return Err("invalid trace input document")
+    val fields = match parsed.0:
+        case SdnValue.Dict(values): values
+        case _: return Err("expected trace input record")
+    if fields.len() != 4 or input_text(fields, "schema")? != "simple.trace.worker-input/v1":
+        return Err("invalid trace input schema")
+    val plan = decode_trace_run_plan(input_text(fields, "plan")?)?
+    if plan.binary_id != binary_id: return Err("trace input worker identity differs")
+    val config = decode_trace_execution_configuration(input_text(fields, "configuration")?)?
+    val capture = TraceExecutionConfigCapture(configuration: config, configuration_id: plan.configuration_id)
+    verify_trace_worker_binding(capture, plan.configuration_id, launch.environment, launch.directory, launch.args)?
+    if config.shard_membership.len() != 1: return Err("trace input must select one path")
+    val content = input_text(fields, "source")?
+    val source = TraceSpecSource(path: config.shard_membership[0], content: content, source_sha256: "sha256:" + sha256_text(content))
+    val input = TraceWorkerInput(plan: plan, capture: capture, source: source)
+    if encode_trace_worker_input(input)? != frame: return Err("noncanonical trace input")
+    Ok(input)

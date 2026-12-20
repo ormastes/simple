@@ -1,0 +1,1292 @@
+# Windows runtime C object cache adapter (clang-cl and the llvm-mingw GNU clang
+# driver). Preprocessed bytes, not a guessed include list, are the compilation
+# input; on warm builds a verified direct header manifest skips `-E` and `-###`
+# when every recorded dependency keeps its regular-file SHA-256 and the cached
+# object is intact. Unsupported tool/configuration shapes remain uncached.
+use compiler.backend.runtime_object_cache.{runtime_object_cache_digest_valid_v1, runtime_object_cache_material_v1, runtime_object_cache_key_v1, runtime_object_cache_lookup_v1, runtime_object_cache_publish_v1}
+use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_run_parallel_jobs_v1}
+use std.io_runtime.{process_run, env_get_nullable, file_copy, file_delete, file_hash_sha256_or_empty, dir_list_optional, dir_create_all, file_size_raw, time_now_unix_micros}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_atomic_write, file_read_regular_no_follow_bounded, file_is_regular_no_follow, file_modified_time, file_hardlink}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove, dir_is_real_no_follow}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_session_heap_live_v1}
+
+val RUNTIME_WINDOWS_DIRECT_MANIFEST_SCHEMA_V1 = "simple-windows-rt-direct-v1"
+val RUNTIME_WINDOWS_BUNDLE_MANIFEST_SCHEMA_V1 = "simple-windows-rt-bundle-v1"
+val RUNTIME_WINDOWS_STAT_SETTLE_SECONDS_V1: i64 = 3
+var _WINDOWS_SETTLED_SHA256_MEMO_V1: Dict<text, text> = {}
+val RUNTIME_WINDOWS_PREPROCESSED_READ_CAP_BYTES = 33554432
+val RUNTIME_WINDOWS_MANIFEST_READ_CAP_BYTES = 4194304
+
+pub struct RuntimeWindowsCacheCompileResultV1:
+    stdout: text
+    stderr: text
+    exit_code: i64
+    pending_key: text
+    cached_deps: [RuntimeWindowsDepEntryV1] = []
+    content_key: text = ""
+
+# reason: batch Windows runtime C compile result carrying pending cache keys, objects, bundle keys, and shared verified headers
+@allow(primitive_api)
+pub struct RuntimeWindowsBatchCompileResultV1:
+    failed_error: text
+    pending_keys: [text]
+    pending_objects: [text]
+    bundle_keys: [text]
+    verified_deps: Dict<text, text>
+
+pub struct RuntimeWindowsCacheArgsV1:
+    preprocess: [text]
+    compile: [text]
+    options: [text]
+
+pub struct RuntimeWindowsDepEntryV1:
+    path: text
+    sha256: text
+
+pub struct RuntimeWindowsDirectManifestV1:
+    direct_key: text
+    content_key: text
+    deps: [RuntimeWindowsDepEntryV1]
+
+struct RuntimeWindowsPendingManifestV1:
+    root: text
+    content_key: text
+    direct_key: text
+    deps: [RuntimeWindowsDepEntryV1]
+
+var _windows_pending_direct_manifests_v1: [RuntimeWindowsPendingManifestV1] = []
+
+fn runtime_windows_uncached_compile_v1(compiler: text, arguments: [text], run_process: fn(text, [text]) -> (text, text, i64)) -> RuntimeWindowsCacheCompileResultV1:
+    val (stdout, stderr, code) = run_process(compiler, arguments)
+    RuntimeWindowsCacheCompileResultV1(stdout: stdout, stderr: stderr, exit_code: code, pending_key: "")
+
+fn _rt_win_is_versioned_clang_exe_v1(name: text) -> bool:
+    if not name.starts_with("clang-") or not name.ends_with(".exe"):
+        return false
+    val ver = name[6:name.len() - 4]
+    if ver.len() == 0:
+        return false
+    for ch in ver:
+        if not "0123456789".contains(ch):
+            return false
+    true
+
+pub fn runtime_windows_cache_driver_kind_v1(compiler: text) -> text:
+    """Driver style of a cacheable Windows runtime C compiler.
+
+    "cl" for clang-cl.exe, "gnu" for the clang C driver (llvm-mingw clang.exe,
+    clang-<N>.exe, or a <triple>-clang.exe wrapper), "" for anything else (uncached).
+    An unqualified spelling has no adjacent directory to identify, so it is "".
+    """
+    val spelling = compiler.replace("\\", "/").lower()
+    val separator = spelling.rfind("/")
+    if separator < 0: return ""
+    val name = spelling[separator + 1:]
+    if name == "clang-cl.exe": return "cl"
+    if name == "clang.exe" or name.ends_with("-clang.exe") or _rt_win_is_versioned_clang_exe_v1(name): return "gnu"
+    ""
+
+fn _runtime_windows_normalize_option_v1(kind: text, argument: text, output: text) -> text:
+    if kind == "gnu":
+        if argument == output: "<runtime-object>" else: argument
+    else:
+        if argument == "/Fo" + output: "/Fo<runtime-object>" else: argument
+
+fn _runtime_windows_option_flags_v1(kind: text, arguments: [text], output: text) -> [text]:
+    var options: [text] = []
+    for argument in arguments:
+        options.push(_runtime_windows_normalize_option_v1(kind, argument, output))
+    options
+
+fn _runtime_windows_append_env_pairs_v1(base: [text]) -> [text]:
+    var out: [text] = []
+    for item in base:
+        out.push(item)
+    for variable in ["INCLUDE", "LIB", "LIBPATH", "PATH", "SDKROOT", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir", "VCINSTALLDIR", "SOURCE_DATE_EPOCH", "CPATH", "C_INCLUDE_PATH", "CLANG_CONFIG_FILE_SYSTEM_DIR", "CLANG_CONFIG_FILE_USER_DIR"]:
+        out.push(variable)
+        out.push(env_get_nullable(variable) ?? "")
+    out
+
+pub fn runtime_windows_cache_split_args_v1(kind: text, arguments: [text], source: text, output: text, preprocessed: text) -> RuntimeWindowsCacheArgsV1:
+    """Split one runtime compile into: preprocess the TU into `preprocessed`,
+    compile that same `.i` to `output`, and the output-independent options
+    folded into the cache key."""
+    var preprocess: [text] = []
+    var compile: [text] = []
+    var options: [text] = []
+    var skip_next = false
+    for argument in arguments:
+        compile.push(if argument == source: preprocessed else: argument)
+        options.push(_runtime_windows_normalize_option_v1(kind, argument, output))
+        if kind == "gnu":
+            if skip_next:
+                skip_next = false
+            elif argument == "-o":
+                skip_next = true
+            elif argument != "-c":
+                preprocess.push(argument)
+        else:
+            if argument != "/c" and not argument.starts_with("/Fo"):
+                preprocess.push(argument)
+    if kind == "gnu":
+        preprocess.push("-E")
+        preprocess.push("-o")
+        preprocess.push(preprocessed)
+    else:
+        preprocess.push("/P")
+        preprocess.push("/Fi" + preprocessed)
+    RuntimeWindowsCacheArgsV1(preprocess: preprocess, compile: compile, options: options)
+
+fn _runtime_windows_stat_settled_v1(size: i64, mtime_s: i64, now_s: i64) -> bool:
+    size > 0 and mtime_s > 0 and now_s > 0 and (now_s - mtime_s) >= RUNTIME_WINDOWS_STAT_SETTLE_SECONDS_V1
+
+pub fn runtime_windows_settled_sha256_v1(root: text, path: text) -> text:
+    """Return regular-file SHA-256 for `path`, reusing a persisted `(size, mtime)` record
+    inside `root/tc-stat` when `mtime` is at least 3s settled and unchanged."""
+    if path == "":
+        return ""
+    val norm_path = runtime_windows_normalize_dep_path_v1(path)
+    if (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") != "1" and file_is_regular_no_follow(path):
+        val size = file_size_raw(path)
+        val mtime_s = file_modified_time(path)
+        val now_s = time_now_unix_micros() / 1000000
+        if _runtime_windows_stat_settled_v1(size, mtime_s, now_s):
+            val can_memo = transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
+            val memo_key = "{norm_path}\n{size}\n{mtime_s}"
+            if _WINDOWS_SETTLED_SHA256_MEMO_V1.contains_key(memo_key):
+                return _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key]
+            val stat_dir = if root != "": root + "/tc-stat" else: ""
+            val stat_file = if stat_dir != "": stat_dir + "/file-" + sha256_text(norm_path) + ".v1" else: ""
+            if stat_file != "" and file_is_regular_no_follow(stat_file):
+                val read_res = file_read_regular_no_follow_bounded(stat_file, 4096)
+                if read_res.is_ok():
+                    val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
+                    if lines.len() >= 5 and lines[0] == "simple-win-file-sha256-v1" and lines[1] == norm_path:
+                        val cached_size = lines[2].to_int() ?? -1
+                        val cached_mtime = lines[3].to_int() ?? -1
+                        val cached_digest = lines[4]
+                        if cached_size == size and cached_mtime == mtime_s and runtime_object_cache_digest_valid_v1(cached_digest):
+                            if can_memo:
+                                _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key] = cached_digest
+                            return cached_digest
+            val live_digest = file_hash_sha256_or_empty(path)
+            if runtime_object_cache_digest_valid_v1(live_digest):
+                if can_memo:
+                    _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key] = live_digest
+                if stat_dir != "" and dir_is_real_no_follow(root) and dir_create_all(stat_dir) and dir_is_real_no_follow(stat_dir):
+                    val payload = "simple-win-file-sha256-v1\n{norm_path}\n{size}\n{mtime_s}\n{live_digest}\n"
+                    val _wrote = file_atomic_write(stat_file, payload)
+            return live_digest
+    file_hash_sha256_or_empty(path)
+
+fn _runtime_windows_load_dir_stat_cache_v1(cache_path: text) -> Dict<text, text>:
+    var out: Dict<text, text> = {}
+    if cache_path == "" or not file_is_regular_no_follow(cache_path):
+        return out
+    val read_res = file_read_regular_no_follow_bounded(cache_path, RUNTIME_WINDOWS_MANIFEST_READ_CAP_BYTES)
+    if not read_res.is_ok():
+        return out
+    val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
+    if lines.len() == 0 or lines[0] != "simple-win-dir-stat-v1":
+        return out
+    var idx = 1
+    while idx < lines.len():
+        val line = lines[idx]
+        idx = idx + 1
+        if line == "":
+            continue
+        val parts = line.split("\t")
+        if parts.len() == 4 and runtime_object_cache_digest_valid_v1(parts[3]):
+            out[parts[0]] = parts[1] + "\t" + parts[2] + "\t" + parts[3]
+    out
+
+pub fn runtime_windows_cache_toolchain_v1(root: text, compiler: text) -> text:
+    """Content identity for the selected clang-cl / clang executable and its
+    adjacent DLLs (plus, for the GNU driver, every adjacent clang*.exe: the
+    llvm-mingw clang.exe is a 14 KB wrapper that execs clang-<N>.exe).
+
+    The caller rechecks this identity after the complete runtime build. System
+    headers are covered by each actual preprocessed TU, including SDK headers.
+    """
+    val kind = runtime_windows_cache_driver_kind_v1(compiler)
+    if kind == "": return ""
+    val spelling = compiler.replace("\\", "/")
+    val separator = spelling.rfind("/")
+    val compiler_digest = runtime_windows_settled_sha256_v1(root, compiler)
+    if not runtime_object_cache_digest_valid_v1(compiler_digest): return ""
+    val directory = spelling[0:separator]
+    val compiler_name = spelling[separator + 1:]
+    val observed = dir_list_optional(directory)
+    if not observed.?: return ""
+    var names = observed ?? []
+    names.sort()
+    val norm_dir = runtime_windows_normalize_dep_path_v1(directory)
+    val stat_dir = if root != "": root + "/tc-stat" else: ""
+    val dir_cache_path = if stat_dir != "": stat_dir + "/dir-" + sha256_text(norm_dir + "|" + kind) + ".v1" else: ""
+    val nocache = (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1"
+    val cached_dir = if nocache: {} else: _runtime_windows_load_dir_stat_cache_v1(dir_cache_path)
+    val now_s = time_now_unix_micros() / 1000000
+    var new_dir_lines: [text] = ["simple-win-dir-stat-v1"]
+    var dir_cache_dirty = false
+    var can_persist_dir = not nocache and dir_cache_path != ""
+    var options: [text] = [spelling, compiler_digest]
+    for name in names:
+        val lower = name.lower()
+        if lower.ends_with(".dll") or (kind == "gnu" and lower.starts_with("clang") and lower.ends_with(".exe")):
+            # Keep the selected compiler in the same identity slot without
+            # reading the same executable again as an adjacent clang driver.
+            var digest = ""
+            if name == compiler_name:
+                digest = compiler_digest
+            else:
+                val full_path = directory + "/" + name
+                val fsize = file_size_raw(full_path)
+                val fmtime = file_modified_time(full_path)
+                val settled = not nocache and _runtime_windows_stat_settled_v1(fsize, fmtime, now_s) and file_is_regular_no_follow(full_path)
+                if settled and cached_dir.contains_key(name):
+                    val rec = cached_dir[name]
+                    val prefix = "{fsize}\t{fmtime}\t"
+                    if rec.starts_with(prefix):
+                        digest = rec.substring(prefix.byte_len())
+                if digest == "":
+                    digest = file_hash_sha256_or_empty(full_path)
+                    if not runtime_object_cache_digest_valid_v1(digest): return ""
+                    if settled:
+                        dir_cache_dirty = true
+                        new_dir_lines.push("{name}\t{fsize}\t{fmtime}\t{digest}")
+                    else:
+                        can_persist_dir = false
+                else:
+                    new_dir_lines.push("{name}\t{fsize}\t{fmtime}\t{digest}")
+            if not runtime_object_cache_digest_valid_v1(digest): return ""
+            options.push(name)
+            options.push(digest)
+    val material = runtime_object_cache_material_v1(compiler_digest, compiler_digest, compiler_digest, options)
+    if material.is_err(): return ""
+    val key = runtime_object_cache_key_v1(root, material.unwrap())
+    if key.is_err(): return ""
+    if dir_cache_dirty and can_persist_dir and dir_is_real_no_follow(root) and dir_create_all(stat_dir) and dir_is_real_no_follow(stat_dir):
+        val _wrote = file_atomic_write(dir_cache_path, new_dir_lines.join("\n") + "\n")
+    key.unwrap()
+
+pub fn runtime_windows_normalize_dep_path_v1(path: text) -> text:
+    """Normalize Windows/POSIX separators in a dependency or source path."""
+    if path == "":
+        return ""
+    var replaced = path.replace("\\\\", "/").replace("\\", "/")
+    val unc = replaced.starts_with("//") and not replaced.starts_with("///")
+    while replaced.contains("//"):
+        replaced = replaced.replace("//", "/")
+    while replaced.contains("/./"):
+        replaced = replaced.replace("/./", "/")
+    if unc:
+        return "/" + replaced
+    replaced
+
+fn _runtime_windows_is_pseudo_marker_path_v1(norm_path: text) -> bool:
+    norm_path == "" or (norm_path.starts_with("<") and norm_path.ends_with(">"))
+
+fn _runtime_windows_all_digits_ascii_v1(text_val: text) -> bool:
+    if text_val.byte_len() == 0:
+        return false
+    var i = 0
+    while i < text_val.byte_len():
+        val b = text_val.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn _runtime_windows_trailing_linemarker_ok_v1(tail: text) -> bool:
+    var i = 0
+    while i < tail.byte_len():
+        val b = tail.byte_at(i)
+        # Allow space (32), tab (9), CR (13), and digits (48..57)
+        if b != 32 and b != 9 and b != 13 and (b < 48 or b > 57):
+            return false
+        i = i + 1
+    true
+
+fn _runtime_windows_extract_raw_linemarker_path_v1(raw_line: text) -> text:
+    val line = if raw_line.starts_with("#"): raw_line else: raw_line.trim()
+    if not line.starts_with("#"):
+        return ""
+    val q1 = line.index_of("\"")
+    if q1 < 3:
+        return ""
+    val before_q = line[q1 - 1:q1]
+    if before_q != " " and before_q != "\t":
+        return ""
+    var prefix = line[1:q1 - 1].trim()
+    if prefix.starts_with("line ") or prefix.starts_with("line\t"):
+        prefix = prefix[4:].trim()
+    if not _runtime_windows_all_digits_ascii_v1(prefix):
+        return ""
+    val after_q1 = line[q1 + 1:]
+    if not after_q1.contains("\\\""):
+        val q2 = after_q1.index_of("\"")
+        if q2 < 0:
+            return ""
+        if not _runtime_windows_trailing_linemarker_ok_v1(after_q1[q2 + 1:]):
+            return ""
+        return after_q1[0:q2]
+    var pos = q1 + 1
+    var parts: [text] = []
+    var run_start = pos
+    var closed = false
+    while true:
+        val ch = line.substring(pos, pos + 1)
+        if ch == "":
+            break
+        if ch == "\"":
+            if pos > run_start:
+                parts.push(line.substring(run_start, pos))
+            pos = pos + 1
+            closed = true
+            break
+        if ch == "\\":
+            if pos > run_start:
+                parts.push(line.substring(run_start, pos))
+            val nx = line.substring(pos + 1, pos + 2)
+            if nx == "\\":
+                parts.push("/")
+                pos = pos + 2
+            elif nx == "\"":
+                parts.push("\"")
+                pos = pos + 2
+            else:
+                parts.push("/")
+                pos = pos + 1
+            run_start = pos
+        else:
+            pos = pos + 1
+    if not closed:
+        return ""
+    if not _runtime_windows_trailing_linemarker_ok_v1(line.substring(pos)):
+        return ""
+    parts.join("")
+
+fn _runtime_windows_parse_linemarker_line_v1(raw_line: text) -> text:
+    """Extract normalized path from a `# <line> "<path>"` or `#line <line> "<path>"` directive."""
+    val raw_path = _runtime_windows_extract_raw_linemarker_path_v1(raw_line)
+    if raw_path == "":
+        return ""
+    val norm = runtime_windows_normalize_dep_path_v1(raw_path)
+    if _runtime_windows_is_pseudo_marker_path_v1(norm):
+        return ""
+    norm
+
+pub fn runtime_windows_extract_linemarker_headers_v1(preprocessed_text: text) -> [text]:
+    """Extract normalized, deduplicated file paths from preprocessed `.i` linemarkers.
+
+    Ignores synthetic compiler markers such as `<built-in>` and `<command line>`.
+    """
+    var raw_seen: Dict<text, bool> = {}
+    var seen: Dict<text, bool> = {}
+    var headers: [text] = []
+    for raw_line in preprocessed_text.split("\n"):
+        if not raw_line.starts_with("#"):
+            if not raw_line.contains("#"):
+                continue
+        val raw_path = _runtime_windows_extract_raw_linemarker_path_v1(raw_line)
+        if raw_path == "" or raw_seen.contains_key(raw_path):
+            continue
+        raw_seen[raw_path] = true
+        val path = runtime_windows_normalize_dep_path_v1(raw_path)
+        if not _runtime_windows_is_pseudo_marker_path_v1(path) and not seen.contains_key(path):
+            seen[path] = true
+            headers.push(path)
+    headers
+
+pub fn runtime_windows_direct_manifest_key_v1(root: text, toolchain_id: text, compiler_flags: [text], source_path: text) -> text:
+    """Compute the direct manifest key from `(toolchain_id, compiler_flags, source_path)`."""
+    if root == "" or not runtime_object_cache_digest_valid_v1(toolchain_id) or source_path == "":
+        return ""
+    val norm_source = runtime_windows_normalize_dep_path_v1(source_path)
+    if _runtime_windows_is_pseudo_marker_path_v1(norm_source):
+        return ""
+    var options: [text] = [RUNTIME_WINDOWS_DIRECT_MANIFEST_SCHEMA_V1, norm_source]
+    for flag in compiler_flags:
+        options.push(flag)
+    val material = runtime_object_cache_material_v1(toolchain_id, toolchain_id, toolchain_id, options)
+    if material.is_err():
+        return ""
+    val key = runtime_object_cache_key_v1(root, material.unwrap())
+    if key.is_err():
+        return ""
+    key.unwrap()
+
+pub fn runtime_windows_direct_manifest_path_v1(root: text, direct_key: text) -> text:
+    if root == "" or not runtime_object_cache_digest_valid_v1(direct_key):
+        return ""
+    root + "/keys/" + direct_key + ".deps.sdn"
+
+pub fn runtime_windows_direct_manifest_encode_v1(manifest: RuntimeWindowsDirectManifestV1) -> text:
+    var dep_values: [SdnValue] = []
+    for dep in manifest.deps:
+        var entry: Dict<text, SdnValue> = {}
+        entry["path"] = SdnValue.String(dep.path)
+        entry["sha256"] = SdnValue.String(dep.sha256)
+        dep_values.push(SdnValue.Dict(entry))
+    var root_map: Dict<text, SdnValue> = {}
+    root_map["schema"] = SdnValue.String(RUNTIME_WINDOWS_DIRECT_MANIFEST_SCHEMA_V1)
+    root_map["direct_key"] = SdnValue.String(manifest.direct_key)
+    root_map["content_key"] = SdnValue.String(manifest.content_key)
+    root_map["deps"] = SdnValue.Array(dep_values)
+    sdn_encode_canonical(SdnValue.Dict(root_map)) + "\n"
+
+pub fn runtime_windows_direct_manifest_decode_v1(raw: text, expected_direct_key: text) -> Result<RuntimeWindowsDirectManifestV1, text>:
+    val parsed: SdnValue = match parse(raw):
+        case Ok(v): v
+        case Err(reason): return Err(reason)
+    val schema = match parsed.get("schema"):
+        case Some(v): v.as_str() ?? ""
+        case None: ""
+    if schema != RUNTIME_WINDOWS_DIRECT_MANIFEST_SCHEMA_V1:
+        return Err("unexpected direct manifest schema")
+    val direct_key = match parsed.get("direct_key"):
+        case Some(v): v.as_str() ?? ""
+        case None: ""
+    if not runtime_object_cache_digest_valid_v1(direct_key):
+        return Err("invalid direct_key in manifest")
+    if expected_direct_key != "" and direct_key != expected_direct_key:
+        return Err("direct_key mismatch in manifest")
+    val content_key = match parsed.get("content_key"):
+        case Some(v): v.as_str() ?? ""
+        case None: ""
+    if not runtime_object_cache_digest_valid_v1(content_key):
+        return Err("invalid content_key in manifest")
+    val raw_deps: [SdnValue] = match parsed.get("deps"):
+        case Some(v):
+            match v.as_array():
+                case Some(items): items
+                case None: return Err("deps must be an array")
+        case None:
+            return Err("missing deps in manifest")
+    if raw_deps.len() == 0:
+        return Err("manifest deps must be non-empty")
+    var deps: [RuntimeWindowsDepEntryV1] = []
+    for item in raw_deps:
+        val dep_path = match item.get("path"):
+            case Some(v): v.as_str() ?? ""
+            case None: ""
+        val dep_sha = match item.get("sha256"):
+            case Some(v): v.as_str() ?? ""
+            case None: ""
+        val norm_path = runtime_windows_normalize_dep_path_v1(dep_path)
+        if _runtime_windows_is_pseudo_marker_path_v1(norm_path) or not runtime_object_cache_digest_valid_v1(dep_sha):
+            return Err("invalid dependency entry in manifest")
+        deps.push(RuntimeWindowsDepEntryV1(path: norm_path, sha256: dep_sha))
+    Ok(RuntimeWindowsDirectManifestV1(direct_key: direct_key, content_key: content_key, deps: deps))
+
+fn _runtime_windows_collect_dep_hashes_v1(dep_paths: [text],
+        verified: Dict<text, text> = {}) -> Result<[RuntimeWindowsDepEntryV1], text>:
+    if dep_paths.len() == 0:
+        return Err("no dependencies provided")
+    var seen: Dict<text, bool> = {}
+    var deps: [RuntimeWindowsDepEntryV1] = []
+    for raw_path in dep_paths:
+        val dep_path = runtime_windows_normalize_dep_path_v1(raw_path)
+        if _runtime_windows_is_pseudo_marker_path_v1(dep_path):
+            continue
+        if seen.contains_key(dep_path):
+            continue
+        seen[dep_path] = true
+        var digest = ""
+        if verified.contains_key(dep_path):
+            digest = verified[dep_path]
+        else:
+            if not file_is_regular_no_follow(dep_path):
+                return Err("dependency is not a regular file: {dep_path}")
+            digest = file_hash_sha256_or_empty(dep_path)
+        if not runtime_object_cache_digest_valid_v1(digest):
+            return Err("dependency hash unavailable: {dep_path}")
+        deps.push(RuntimeWindowsDepEntryV1(path: dep_path, sha256: digest))
+    if deps.len() == 0:
+        return Err("no regular dependency files hashed")
+    Ok(deps)
+
+fn _runtime_windows_dep_matches_v1(path: text, digest: text) -> bool:
+    if _runtime_windows_is_pseudo_marker_path_v1(path) or not runtime_object_cache_digest_valid_v1(digest):
+        return false
+    file_is_regular_no_follow(path) and file_hash_sha256_or_empty(path) == digest
+
+fn _runtime_windows_verify_dep_hashes_v1(deps: [RuntimeWindowsDepEntryV1],
+        verified: Dict<text, text> = {}) -> bool:
+    if deps.len() == 0:
+        return false
+    for dep in deps:
+        if verified.contains_key(dep.path):
+            if verified[dep.path] != dep.sha256:
+                return false
+        elif not _runtime_windows_dep_matches_v1(dep.path, dep.sha256):
+            return false
+    true
+
+# reason: the build owner supplies canonical header paths and SHA-256 spellings from authenticated manifests
+@allow(primitive_api)
+pub fn runtime_windows_revalidate_cached_deps_v1(verified: Dict<text, text>) -> bool:
+    for path in verified.keys():
+        if not _runtime_windows_dep_matches_v1(path, verified[path]):
+            return false
+    true
+
+fn _runtime_windows_direct_manifest_write_entries_v1(root: text, direct_key: text, content_key: text, deps: [RuntimeWindowsDepEntryV1]) -> bool:
+    if not runtime_object_cache_digest_valid_v1(direct_key) or not runtime_object_cache_digest_valid_v1(content_key):
+        return false
+    if deps.len() == 0:
+        return false
+    if not dir_is_real_no_follow(root) or not dir_is_real_no_follow(root + "/keys"):
+        return false
+    val manifest_path = runtime_windows_direct_manifest_path_v1(root, direct_key)
+    if manifest_path == "":
+        return false
+    val encoded = runtime_windows_direct_manifest_encode_v1(RuntimeWindowsDirectManifestV1(direct_key: direct_key, content_key: content_key, deps: deps))
+    file_atomic_write(manifest_path, encoded)
+
+# reason: internal backend Windows runtime object cache helper exported for unit specs
+@allow(primitive_api)
+pub fn runtime_windows_direct_manifest_publish_v1(root: text, direct_key: text, content_key: text, dep_paths: [text]) -> bool:
+    """Hash all dependency files (failing closed if any is missing/non-regular)
+    and atomically write `<direct_key>.deps.sdn`."""
+    if not runtime_object_cache_digest_valid_v1(direct_key) or not runtime_object_cache_digest_valid_v1(content_key):
+        return false
+    val collected: [RuntimeWindowsDepEntryV1] = match _runtime_windows_collect_dep_hashes_v1(dep_paths):
+        case Ok(v): v
+        case Err(_): return false
+    _runtime_windows_direct_manifest_write_entries_v1(root, direct_key, content_key, collected)
+
+pub fn runtime_windows_direct_manifest_roundtrip(root: text, direct_key: text, content_key: text, dep_paths: [text]) -> Result<RuntimeWindowsDirectManifestV1, text>:
+    """Write `<direct_key>.deps.sdn` from `dep_paths` and read/validate it back."""
+    val collected: [RuntimeWindowsDepEntryV1] = match _runtime_windows_collect_dep_hashes_v1(dep_paths):
+        case Ok(v): v
+        case Err(reason): return Err(reason)
+    if not _runtime_windows_direct_manifest_write_entries_v1(root, direct_key, content_key, collected):
+        return Err("failed to write direct manifest")
+    val manifest_path = runtime_windows_direct_manifest_path_v1(root, direct_key)
+    val raw: text = match file_read_regular_no_follow_bounded(manifest_path, RUNTIME_WINDOWS_MANIFEST_READ_CAP_BYTES):
+        case Ok(v): v
+        case Err(reason): return Err(reason)
+    runtime_windows_direct_manifest_decode_v1(raw, direct_key)
+
+pub fn runtime_windows_direct_manifest_lookup_v1(root: text, direct_key: text, output: text) -> text:
+    """Verify `<direct_key>.deps.sdn`, all recorded dependency SHA-256 digests,
+    and cached `.o` existence/integrity; returns `content_key` on hit or ""."""
+    val found = _runtime_windows_direct_manifest_restore_v1(root, direct_key, output, {})
+    if found.is_none(): return ""
+    found!.content_key
+
+fn _runtime_windows_direct_manifest_restore_v1(root: text, direct_key: text, output: text,
+        verified: Dict<text, text>) -> RuntimeWindowsDirectManifestV1?:
+    if root == "" or output == "" or not runtime_object_cache_digest_valid_v1(direct_key):
+        return None
+    if not dir_is_real_no_follow(root) or not dir_is_real_no_follow(root + "/objects") or not dir_is_real_no_follow(root + "/keys"):
+        return None
+    val manifest_path = runtime_windows_direct_manifest_path_v1(root, direct_key)
+    if manifest_path == "":
+        return None
+    val raw: text = match file_read_regular_no_follow_bounded(manifest_path, RUNTIME_WINDOWS_MANIFEST_READ_CAP_BYTES):
+        case Ok(v): v
+        case Err(_): return None
+    val manifest: RuntimeWindowsDirectManifestV1 = match runtime_windows_direct_manifest_decode_v1(raw, direct_key):
+        case Ok(v): v
+        case Err(_): return None
+    if not file_is_regular_no_follow(root + "/keys/" + manifest.content_key):
+        return None
+    if not _runtime_windows_verify_dep_hashes_v1(manifest.deps, verified):
+        return None
+    if runtime_object_cache_lookup_v1(root, manifest.content_key, output):
+        return Some(manifest)
+    None
+
+fn _runtime_windows_stage_pending_manifest_v1(root: text, content_key: text, direct_key: text, deps: [RuntimeWindowsDepEntryV1]):
+    var updated: [RuntimeWindowsPendingManifestV1] = []
+    for entry in _windows_pending_direct_manifests_v1:
+        if entry.root != root or entry.content_key != content_key:
+            updated.push(entry)
+    updated.push(RuntimeWindowsPendingManifestV1(root: root, content_key: content_key, direct_key: direct_key, deps: deps))
+    _windows_pending_direct_manifests_v1 = updated
+
+fn _runtime_windows_take_pending_manifest_v1(root: text, content_key: text) -> RuntimeWindowsPendingManifestV1?:
+    var remaining: [RuntimeWindowsPendingManifestV1] = []
+    var found: RuntimeWindowsPendingManifestV1? = None
+    for entry in _windows_pending_direct_manifests_v1:
+        if entry.root == root and entry.content_key == content_key and not found.?:
+            found = Some(entry)
+        else:
+            remaining.push(entry)
+    _windows_pending_direct_manifests_v1 = remaining
+    found
+
+fn _runtime_windows_clear_pending_for_root_v1(root: text):
+    var remaining: [RuntimeWindowsPendingManifestV1] = []
+    for entry in _windows_pending_direct_manifests_v1:
+        if entry.root != root:
+            remaining.push(entry)
+    _windows_pending_direct_manifests_v1 = remaining
+
+fn runtime_windows_cache_plan_v1(compiler: text, arguments: [text], stage: text, output: text, run_process: fn(text, [text]) -> (text, text, i64)) -> Result<text, text>:
+    var plan_args: [text] = ["-###"]
+    for argument in arguments: plan_args.push(argument)
+    val (stdout, stderr, code) = run_process(compiler, plan_args)
+    if code != 0: return Err("compiler driver plan unavailable")
+    val plan = stdout + stderr
+    # These consume additional code-generation input files not represented by
+    # a preprocessed C TU. Do not invent identities for those owners.
+    for unsupported in ["-load", "-fplugin", "-include-pch", "-ivfsoverlay", "-fmodule-file", "-fprofile", "-fembed-offload", "-mlink-builtin-bitcode", "-fpass-plugin"]:
+        if plan.contains(unsupported): return Err("compiler driver has external code-generation inputs")
+    if not plan.contains("cpp-output"): return Err("compiler did not select preprocessed C input")
+    Ok(runtime_windows_cache_plan_normalize_v1(plan, output, stage))
+
+# `-###` prints each argument quoted with backslashes doubled. TMP/TEMP and
+# LOCALAPPDATA reach us as C:\... on Windows, so the per-run object path
+# (simple_rt_<pid>_...) and the random runtime-tu-* stage only match in their
+# escaped spelling; leaving them made every key unique (0 hits, measured
+# 2026-10-10: 66 keys after two identical hello-world builds of 33 objects).
+pub fn runtime_windows_cache_plan_normalize_v1(plan: text, output: text, stage: text) -> text:
+    var normalized = plan
+    if output != "":
+        normalized = normalized.replace(output.replace("\\", "\\\\"), "<runtime-object>").replace(output, "<runtime-object>")
+    if stage != "":
+        normalized = normalized.replace(stage.replace("\\", "\\\\"), "<runtime-stage>").replace(stage, "<runtime-stage>")
+    normalized
+
+fn _runtime_windows_collect_tu_deps_v1(preprocessed: text, source: text) -> [text]:
+    val raw: text = match file_read_regular_no_follow_bounded(preprocessed, RUNTIME_WINDOWS_PREPROCESSED_READ_CAP_BYTES):
+        case Ok(v): v
+        case Err(_): return []
+    var deps = runtime_windows_extract_linemarker_headers_v1(raw)
+    if deps.len() == 0:
+        return []
+    val norm_source = runtime_windows_normalize_dep_path_v1(source)
+    if not _runtime_windows_is_pseudo_marker_path_v1(norm_source):
+        var has_source = false
+        for dep in deps:
+            if dep == norm_source:
+                has_source = true
+                break
+        if not has_source:
+            deps.push(norm_source)
+    deps
+
+# reason: internal backend Windows runtime object cache helper exported for unit specs
+@allow(primitive_api)
+pub fn runtime_windows_cached_compile_with_runner_v1(root: text, compiler: text, compiler_digest: text, toolchain: text, arguments: [text], source: text, output: text, context: [text], trace: bool, run_process: fn(text, [text]) -> (text, text, i64), verified_deps: Dict<text, text> = {}) -> RuntimeWindowsCacheCompileResultV1:
+    """Direct header-manifest lookup followed by `-E` / `-###` / compile fallback.
+
+    Checks `<direct_key>.deps.sdn` first so warm builds skip `-E` and `-###`
+    when every recorded dependency keeps its regular-file SHA-256 and the
+    cached `.o` exists. Any missing/changed header falls back cleanly to `-E`.
+    """
+    if root == "" or not runtime_object_cache_digest_valid_v1(toolchain) or not runtime_object_cache_digest_valid_v1(compiler_digest):
+        return runtime_windows_uncached_compile_v1(compiler, arguments, run_process)
+    # CL/_CL_ can inject response files and additional source/output switches.
+    # Preserve their existing semantics by using the original uncached path.
+    for variable in ["CL", "_CL_", "CCC_OVERRIDE_OPTIONS"]:
+        if (env_get_nullable(variable) ?? "") != "": return runtime_windows_uncached_compile_v1(compiler, arguments, run_process)
+    val kind = runtime_windows_cache_driver_kind_v1(compiler)
+    var direct_base: [text] = ["compiler=" + compiler_digest]
+    for value in context: direct_base.push(value)
+    for value in _runtime_windows_option_flags_v1(kind, arguments, output): direct_base.push(value)
+    val direct_flags = _runtime_windows_append_env_pairs_v1(direct_base)
+    val direct_key = runtime_windows_direct_manifest_key_v1(root, toolchain, direct_flags, source)
+    if direct_key != "":
+        val direct_hit = _runtime_windows_direct_manifest_restore_v1(root, direct_key, output, verified_deps)
+        if direct_hit.is_some():
+            if trace: print "[RT-COMPILE] Windows direct header cache hit: {source}"
+            return RuntimeWindowsCacheCompileResultV1(stdout: "", stderr: "", exit_code: 0,
+                pending_key: "", cached_deps: direct_hit!.deps, content_key: direct_hit!.content_key)
+    val staged = secure_temp_dir(root, "runtime-tu-")
+    if staged.is_err(): return runtime_windows_uncached_compile_v1(compiler, arguments, run_process)
+    val stage = staged.unwrap()
+    val preprocessed = stage + "/input.i"
+    val split = runtime_windows_cache_split_args_v1(kind, arguments, source, output, preprocessed)
+    val preprocess_args = split.preprocess
+    val compile_args = split.compile
+    var options_base: [text] = []
+    for value in context: options_base.push(value)
+    for value in split.options: options_base.push(value)
+    val (pre_out, pre_err, pre_code) = run_process(compiler, preprocess_args)
+    val tu_digest = file_hash_sha256_or_empty(preprocessed)
+    if pre_code != 0 or not runtime_object_cache_digest_valid_v1(tu_digest):
+        file_delete(preprocessed)
+        dir_remove(stage, false)
+        return runtime_windows_uncached_compile_v1(compiler, arguments, run_process)
+    val dep_paths = _runtime_windows_collect_tu_deps_v1(preprocessed, source)
+    val plan = runtime_windows_cache_plan_v1(compiler, compile_args, stage, output, run_process)
+    if plan.is_err():
+        file_delete(preprocessed)
+        dir_remove(stage, false)
+        return runtime_windows_uncached_compile_v1(compiler, arguments, run_process)
+    options_base.push(plan.unwrap())
+    val options = _runtime_windows_append_env_pairs_v1(options_base)
+    val material = runtime_object_cache_material_v1(compiler_digest, toolchain, tu_digest, options)
+    var key = ""
+    if material.is_ok():
+        val keyed = runtime_object_cache_key_v1(root, material.unwrap())
+        if keyed.is_ok(): key = keyed.unwrap()
+    if key != "" and runtime_object_cache_lookup_v1(root, key, output):
+        if trace: print "[RT-COMPILE] Windows content cache hit: {source}"
+        var hit_deps: [RuntimeWindowsDepEntryV1] = []
+        if direct_key != "" and dep_paths.len() > 0:
+            match _runtime_windows_collect_dep_hashes_v1(dep_paths, verified_deps):
+                case Ok(deps):
+                    hit_deps = deps
+                    val _refreshed = _runtime_windows_direct_manifest_write_entries_v1(root, direct_key, key, deps)
+                case Err(_):
+                    ()
+        file_delete(preprocessed)
+        dir_remove(stage, false)
+        return RuntimeWindowsCacheCompileResultV1(stdout: pre_out, stderr: pre_err, exit_code: 0,
+            pending_key: "", cached_deps: hit_deps, content_key: key)
+    val (stdout, stderr, code) = run_process(compiler, compile_args)
+    # This is an owned private file, but validate consumption before admitting
+    # an object. Changed compiler configuration also suppresses publication.
+    val unchanged = file_hash_sha256_or_empty(preprocessed) == tu_digest
+    val final_plan = runtime_windows_cache_plan_v1(compiler, compile_args, stage, output, run_process)
+    var pending_key = ""
+    var staged_deps: [RuntimeWindowsDepEntryV1] = []
+    if code == 0 and unchanged and final_plan.is_ok() and final_plan.unwrap() == plan.unwrap():
+        pending_key = key
+        if pending_key != "" and direct_key != "" and dep_paths.len() > 0:
+            match _runtime_windows_collect_dep_hashes_v1(dep_paths, verified_deps):
+                case Ok(deps):
+                    staged_deps = deps
+                    _runtime_windows_stage_pending_manifest_v1(root, pending_key, direct_key, deps)
+                case Err(_):
+                    ()
+    file_delete(preprocessed)
+    dir_remove(stage, false)
+    if not unchanged:
+        file_delete(output)
+        return RuntimeWindowsCacheCompileResultV1(stdout: pre_out + stdout, stderr: pre_err + stderr + "runtime preprocessed input changed during compilation", exit_code: 1, pending_key: "")
+    RuntimeWindowsCacheCompileResultV1(stdout: pre_out + stdout, stderr: pre_err + stderr, exit_code: code, pending_key: pending_key, cached_deps: staged_deps, content_key: pending_key)
+
+pub fn runtime_windows_cached_compile_v1(root: text, compiler: text, compiler_digest: text, toolchain: text, arguments: [text], source: text, output: text, context: [text], trace: bool,
+        verified_deps: Dict<text, text> = {}) -> RuntimeWindowsCacheCompileResultV1:
+    """A cache miss compiles the same immutable preprocessed input it hashed.
+
+    Cache IO is optional. Real compilation failure remains a real failure.
+    The existing caller retains process ownership, cancellation and cleanup.
+    """
+    runtime_windows_cached_compile_with_runner_v1(root, compiler, compiler_digest, toolchain, arguments, source, output, context, trace, process_run, verified_deps)
+
+# reason: same path/text cache-plumbing shape as runtime_windows_cached_compile_with_runner_v1; exported for unit specs
+@allow(primitive_api)
+pub fn runtime_windows_cached_compile_and_publish_v1(root: text, compiler: text, compiler_digest: text, toolchain: text, arguments: [text], source: text, output: text, context: [text], trace: bool, run_process: fn(text, [text]) -> (text, text, i64)) -> RuntimeWindowsCacheCompileResultV1:
+    """Compile one TU and publish it to the cache immediately on success.
+
+    Publishing only after the whole runtime batch meant a run killed mid-batch
+    (a lane timeout during a ~16 min cold Windows build) published nothing, so
+    every retry restarted cold. The single-key publish keeps the toolchain
+    identity re-check per TU. The returned pending_key is "" once published.
+    doc/08_tracking/bug/native_build_windows_link_phase_hang_runtime_cache_batch_2026-11-22.md
+    """
+    val result = runtime_windows_cached_compile_with_runner_v1(root, compiler, compiler_digest, toolchain, arguments, source, output, context, trace, run_process)
+    if result.exit_code != 0 or result.pending_key == "":
+        return result
+    if not runtime_windows_cache_publish_batch_v1(root, compiler, toolchain, [result.pending_key], [output]):
+        return RuntimeWindowsCacheCompileResultV1(stdout: result.stdout, stderr: result.stderr + "runtime C toolchain changed during compilation", exit_code: 1, pending_key: "")
+    RuntimeWindowsCacheCompileResultV1(stdout: result.stdout, stderr: result.stderr, exit_code: 0, pending_key: "")
+
+fn _runtime_windows_record_verified_deps_v1(verified: Dict<text, text>, deps: [RuntimeWindowsDepEntryV1]) -> Dict<text, text>:
+    var out = verified
+    for dep in deps:
+        if not out.contains_key(dep.path):
+            out[dep.path] = dep.sha256
+    out
+
+fn _runtime_windows_normalized_plan_template_key_v1(kind: text, arguments: [text], source: text, output: text) -> text:
+    var parts: [text] = [kind]
+    for argument in arguments:
+        if argument == source:
+            parts.push("<runtime-source>")
+        else:
+            parts.push(_runtime_windows_normalize_option_v1(kind, argument, output))
+    parts.join("\n")
+
+fn _runtime_windows_normalize_batch_plan_v1(plan: text, output: text, preprocessed: text, stage: text) -> text:
+    var normalized = runtime_windows_cache_plan_normalize_v1(plan, output, stage)
+    if preprocessed != "":
+        normalized = normalized.replace(preprocessed.replace("\\", "\\\\"), "<runtime-preprocessed>").replace(preprocessed, "<runtime-preprocessed>")
+    normalized
+
+fn _runtime_windows_batch_plan_v1(compiler: text, arguments: [text], stage: text, output: text, preprocessed: text,
+        run_process: fn(text, [text]) -> (text, text, i64)) -> Result<text, text>:
+    var plan_args: [text] = ["-###"]
+    for argument in arguments:
+        plan_args.push(argument)
+    val (stdout, stderr, code) = run_process(compiler, plan_args)
+    if code != 0:
+        return Err("compiler driver plan unavailable")
+    val plan = stdout + stderr
+    for unsupported in ["-load", "-fplugin", "-include-pch", "-ivfsoverlay", "-fmodule-file", "-fprofile", "-fembed-offload", "-mlink-builtin-bitcode", "-fpass-plugin"]:
+        if plan.contains(unsupported):
+            return Err("compiler driver has external code-generation inputs")
+    if not plan.contains("cpp-output"):
+        return Err("compiler did not select preprocessed C input")
+    Ok(_runtime_windows_normalize_batch_plan_v1(plan, output, preprocessed, stage))
+
+fn _runtime_windows_cleanup_batch_stage_v1(pre_paths: [text], stage: text):
+    for p in pre_paths:
+        if p != "":
+            file_delete(p)
+    if stage != "":
+        dir_remove(stage, false)
+
+fn _runtime_windows_uncached_batch_v1(compiler: text, names: [text], argvs: [[text]], objs: [text],
+        max_workers: i64, use_pool: bool, run_process: fn(text, [text]) -> (text, text, i64),
+        verified_deps: Dict<text, text>) -> RuntimeWindowsBatchCompileResultV1:
+    val count = names.len()
+    if use_pool and max_workers > 1 and count > 1:
+        val err = runtime_c_run_parallel_jobs_v1(compiler, names, objs, argvs, "cc", max_workers, getpid(), "compile")
+        return RuntimeWindowsBatchCompileResultV1(failed_error: err, pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: verified_deps)
+    var i = 0
+    while i < count:
+        val (out, err, code) = run_process(compiler, argvs[i])
+        if code != 0:
+            var detail = "{out}{err}"
+            if detail.trim() == "":
+                detail = "(no compiler output; cc='{compiler}' exited with code {code} — the compiler crashed or could not start)"
+            return RuntimeWindowsBatchCompileResultV1(failed_error: "Failed to compile {names[i]}.c:\n{detail}",
+                pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: verified_deps)
+        i = i + 1
+    RuntimeWindowsBatchCompileResultV1(failed_error: "", pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: verified_deps)
+
+fn _runtime_windows_cached_compile_batch_impl_v1(root: text, compiler: text, compiler_digest: text, toolchain: text,
+        names: [text], argvs: [[text]], srcs: [text], objs: [text], context: [text],
+        max_workers: i64, trace: bool, use_pool: bool, run_process: fn(text, [text]) -> (text, text, i64),
+        verified_deps: Dict<text, text>) -> RuntimeWindowsBatchCompileResultV1:
+    val count = names.len()
+    var local_verified: Dict<text, text> = {}
+    for vk in verified_deps.keys():
+        local_verified[vk] = verified_deps[vk]
+    if count == 0:
+        return RuntimeWindowsBatchCompileResultV1(failed_error: "", pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: local_verified)
+    if argvs.len() != count or srcs.len() != count or objs.len() != count:
+        return RuntimeWindowsBatchCompileResultV1(failed_error: "runtime batch argument length mismatch", pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: local_verified)
+
+    var cache_eligible = root != "" and runtime_object_cache_digest_valid_v1(toolchain) and runtime_object_cache_digest_valid_v1(compiler_digest)
+    if cache_eligible:
+        for variable in ["CL", "_CL_", "CCC_OVERRIDE_OPTIONS"]:
+            if (env_get_nullable(variable) ?? "") != "":
+                cache_eligible = false
+                break
+    val kind = if cache_eligible: runtime_windows_cache_driver_kind_v1(compiler) else: ""
+    if kind == "":
+        cache_eligible = false
+    if not cache_eligible:
+        return _runtime_windows_uncached_batch_v1(compiler, names, argvs, objs, max_workers, use_pool, run_process, local_verified)
+
+    val env_pairs = _runtime_windows_append_env_pairs_v1([])
+    var bundle_keys: [text] = []
+    var direct_keys: [text] = []
+    var missed_indices: [i64] = []
+    var idx = 0
+    while idx < count:
+        bundle_keys.push("")
+        var direct_base: [text] = ["compiler=" + compiler_digest]
+        for value in context: direct_base.push(value)
+        for value in _runtime_windows_option_flags_v1(kind, argvs[idx], objs[idx]): direct_base.push(value)
+        for ep in env_pairs: direct_base.push(ep)
+        val direct_key = runtime_windows_direct_manifest_key_v1(root, toolchain, direct_base, srcs[idx])
+        direct_keys.push(direct_key)
+        var direct_hit: RuntimeWindowsDirectManifestV1? = None
+        if direct_key != "":
+            direct_hit = _runtime_windows_direct_manifest_restore_v1(root, direct_key, objs[idx], local_verified)
+        if direct_hit.is_some():
+            bundle_keys[idx] = direct_hit!.content_key
+            local_verified = _runtime_windows_record_verified_deps_v1(local_verified, direct_hit!.deps)
+            if trace: print "[RT-COMPILE] Windows direct header cache hit: {srcs[idx]}"
+        else:
+            missed_indices.push(idx)
+        idx = idx + 1
+
+    if missed_indices.len() == 0:
+        return RuntimeWindowsBatchCompileResultV1(failed_error: "", pending_keys: [], pending_objects: [], bundle_keys: bundle_keys, verified_deps: local_verified)
+
+    val staged = secure_temp_dir(root, "runtime-win-batch-")
+    if staged.is_err():
+        return _runtime_windows_uncached_batch_v1(compiler, names, argvs, objs, max_workers, use_pool, run_process, local_verified)
+    val stage = staged.unwrap()
+
+    val miss_count = missed_indices.len()
+    var miss_names: [text] = []
+    var miss_pres: [text] = []
+    var miss_pre_argvs: [[text]] = []
+    var miss_comp_argvs: [[text]] = []
+    var miss_opt_bases: [[text]] = []
+    var miss_templates: [text] = []
+    var m = 0
+    while m < miss_count:
+        val orig_idx = missed_indices[m]
+        val pre_path = "{stage}/tu_{m}.i"
+        val split = runtime_windows_cache_split_args_v1(kind, argvs[orig_idx], srcs[orig_idx], objs[orig_idx], pre_path)
+        var opt_base: [text] = []
+        for value in context: opt_base.push(value)
+        for value in split.options: opt_base.push(value)
+        miss_names.push(names[orig_idx])
+        miss_pres.push(pre_path)
+        miss_pre_argvs.push(split.preprocess)
+        miss_comp_argvs.push(split.compile)
+        miss_opt_bases.push(opt_base)
+        miss_templates.push(_runtime_windows_normalized_plan_template_key_v1(kind, argvs[orig_idx], srcs[orig_idx], objs[orig_idx]))
+        m = m + 1
+
+    # Phase A: Preprocess all missed TUs (bounded parallel pool when available).
+    if use_pool and max_workers > 1 and miss_count > 1:
+        val pre_err = runtime_c_run_parallel_jobs_v1(compiler, miss_names, miss_pres, miss_pre_argvs, "pre", max_workers, getpid(), "preprocess")
+        if pre_err != "":
+            _runtime_windows_cleanup_batch_stage_v1(miss_pres, stage)
+            _runtime_windows_clear_pending_for_root_v1(root)
+            return RuntimeWindowsBatchCompileResultV1(failed_error: pre_err, pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: local_verified)
+    else:
+        m = 0
+        while m < miss_count:
+            val (pre_out, pre_err, pre_code) = run_process(compiler, miss_pre_argvs[m])
+            if pre_code != 0:
+                _runtime_windows_cleanup_batch_stage_v1(miss_pres, stage)
+                _runtime_windows_clear_pending_for_root_v1(root)
+                var detail = "{pre_out}{pre_err}"
+                if detail.trim() == "":
+                    detail = "(no compiler output; cc='{compiler}' exited with code {pre_code})"
+                return RuntimeWindowsBatchCompileResultV1(failed_error: "Failed to preprocess {miss_names[m]}.c:\n{detail}",
+                    pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: local_verified)
+            m = m + 1
+
+    # Deduplicate initial `-###` driver plan once per unique normalized flag template.
+    var initial_plans: Dict<text, text> = {}
+    var plan_failed: Dict<text, bool> = {}
+    var miss_tu_digests: [text] = []
+    var miss_dep_paths: [[text]] = []
+    var miss_keys: [text] = []
+    var compile_slots: [i64] = []
+    var compile_names: [text] = []
+    var compile_objs: [text] = []
+    var compile_argvs: [[text]] = []
+
+    m = 0
+    while m < miss_count:
+        val orig_idx = missed_indices[m]
+        val pre_path = miss_pres[m]
+        val tu_digest = file_hash_sha256_or_empty(pre_path)
+        miss_tu_digests.push(tu_digest)
+        val tpl = miss_templates[m]
+        if not initial_plans.contains_key(tpl) and not plan_failed.contains_key(tpl):
+            val plan_res = _runtime_windows_batch_plan_v1(compiler, miss_comp_argvs[m], stage, objs[orig_idx], pre_path, run_process)
+            match plan_res:
+                case Ok(norm_plan): initial_plans[tpl] = norm_plan
+                case Err(_): plan_failed[tpl] = true
+        if plan_failed.contains_key(tpl) or not runtime_object_cache_digest_valid_v1(tu_digest):
+            miss_dep_paths.push([])
+            miss_keys.push("")
+            compile_slots.push(m)
+            compile_names.push(names[orig_idx])
+            compile_objs.push(objs[orig_idx])
+            compile_argvs.push(argvs[orig_idx])
+            m = m + 1
+            continue
+        val dep_paths = _runtime_windows_collect_tu_deps_v1(pre_path, srcs[orig_idx])
+        miss_dep_paths.push(dep_paths)
+        var opt_all: [text] = []
+        for item in miss_opt_bases[m]: opt_all.push(item)
+        opt_all.push(initial_plans[tpl])
+        for ep in env_pairs: opt_all.push(ep)
+        val material = runtime_object_cache_material_v1(compiler_digest, toolchain, tu_digest, opt_all)
+        var key = ""
+        if material.is_ok():
+            val keyed = runtime_object_cache_key_v1(root, material.unwrap())
+            if keyed.is_ok(): key = keyed.unwrap()
+        miss_keys.push(key)
+        if key != "" and runtime_object_cache_lookup_v1(root, key, objs[orig_idx]):
+            if trace: print "[RT-COMPILE] Windows content cache hit: {srcs[orig_idx]}"
+            bundle_keys[orig_idx] = key
+            val direct_key = direct_keys[orig_idx]
+            if direct_key != "" and dep_paths.len() > 0:
+                match _runtime_windows_collect_dep_hashes_v1(dep_paths, local_verified):
+                    case Ok(deps):
+                        local_verified = _runtime_windows_record_verified_deps_v1(local_verified, deps)
+                        val _refreshed = _runtime_windows_direct_manifest_write_entries_v1(root, direct_key, key, deps)
+                    case Err(_):
+                        ()
+        else:
+            compile_slots.push(m)
+            compile_names.push(names[orig_idx])
+            compile_objs.push(objs[orig_idx])
+            compile_argvs.push(miss_comp_argvs[m])
+        m = m + 1
+
+    # Phase B: Compile all cache-missed TUs from their immutable `.i` inputs (parallel when available).
+    val comp_count = compile_slots.len()
+    if comp_count > 0:
+        if use_pool and max_workers > 1 and comp_count > 1:
+            val comp_err = runtime_c_run_parallel_jobs_v1(compiler, compile_names, compile_objs, compile_argvs, "cc", max_workers, getpid(), "compile")
+            if comp_err != "":
+                _runtime_windows_cleanup_batch_stage_v1(miss_pres, stage)
+                _runtime_windows_clear_pending_for_root_v1(root)
+                return RuntimeWindowsBatchCompileResultV1(failed_error: comp_err, pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: local_verified)
+        else:
+            var ci = 0
+            while ci < comp_count:
+                val (c_out, c_err, c_code) = run_process(compiler, compile_argvs[ci])
+                if c_code != 0:
+                    _runtime_windows_cleanup_batch_stage_v1(miss_pres, stage)
+                    _runtime_windows_clear_pending_for_root_v1(root)
+                    var detail = "{c_out}{c_err}"
+                    if detail.trim() == "":
+                        detail = "(no compiler output; cc='{compiler}' exited with code {c_code} — the compiler crashed or could not start)"
+                    return RuntimeWindowsBatchCompileResultV1(failed_error: "Failed to compile {compile_names[ci]}.c:\n{detail}",
+                        pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: local_verified)
+                ci = ci + 1
+
+    # Verify `.i` immutability and re-check deduplicated final `-###` driver plans before staging pending keys.
+    var final_plan_ok: Dict<text, bool> = {}
+    var pending_keys: [text] = []
+    var pending_objects: [text] = []
+    var ci = 0
+    while ci < comp_count:
+        val slot = compile_slots[ci]
+        val orig_idx = missed_indices[slot]
+        val key = miss_keys[slot]
+        if key != "":
+            val pre_path = miss_pres[slot]
+            if file_hash_sha256_or_empty(pre_path) != miss_tu_digests[slot]:
+                file_delete(objs[orig_idx])
+                _runtime_windows_cleanup_batch_stage_v1(miss_pres, stage)
+                _runtime_windows_clear_pending_for_root_v1(root)
+                return RuntimeWindowsBatchCompileResultV1(failed_error: "runtime preprocessed input changed during compilation",
+                    pending_keys: [], pending_objects: [], bundle_keys: [], verified_deps: local_verified)
+            val tpl = miss_templates[slot]
+            if not final_plan_ok.contains_key(tpl):
+                val final_res = _runtime_windows_batch_plan_v1(compiler, miss_comp_argvs[slot], stage, objs[orig_idx], pre_path, run_process)
+                val matches = final_res.is_ok() and initial_plans.contains_key(tpl) and final_res.unwrap() == initial_plans[tpl]
+                final_plan_ok[tpl] = matches
+            if final_plan_ok[tpl]:
+                pending_keys.push(key)
+                pending_objects.push(objs[orig_idx])
+                bundle_keys[orig_idx] = key
+                val direct_key = direct_keys[orig_idx]
+                val dep_paths = miss_dep_paths[slot]
+                if direct_key != "" and dep_paths.len() > 0:
+                    match _runtime_windows_collect_dep_hashes_v1(dep_paths, local_verified):
+                        case Ok(deps):
+                            local_verified = _runtime_windows_record_verified_deps_v1(local_verified, deps)
+                            _runtime_windows_stage_pending_manifest_v1(root, key, direct_key, deps)
+                        case Err(_):
+                            ()
+        ci = ci + 1
+
+    _runtime_windows_cleanup_batch_stage_v1(miss_pres, stage)
+    RuntimeWindowsBatchCompileResultV1(failed_error: "", pending_keys: pending_keys, pending_objects: pending_objects,
+        bundle_keys: bundle_keys, verified_deps: local_verified)
+
+# reason: batch Windows runtime C compile entrypoint accepting an explicit runner closure for unit/integration tests
+@allow(primitive_api)
+pub fn runtime_windows_cached_compile_batch_with_runner_v1(root: text, compiler: text, compiler_digest: text, toolchain: text,
+        names: [text], argvs: [[text]], srcs: [text], objs: [text], context: [text],
+        max_workers: i64, trace: bool, run_process: fn(text, [text]) -> (text, text, i64),
+        verified_deps: Dict<text, text> = {}) -> RuntimeWindowsBatchCompileResultV1:
+    """Batch Windows runtime C compilation with direct manifest lookup, deduplicated `-###` plans, and shared dep hashing."""
+    _runtime_windows_cached_compile_batch_impl_v1(root, compiler, compiler_digest, toolchain,
+        names, argvs, srcs, objs, context, max_workers, trace, false, run_process, verified_deps)
+
+# reason: batch Windows runtime C compile entrypoint backed by the bounded multi-process worker pool
+@allow(primitive_api)
+pub fn runtime_windows_cached_compile_batch_v1(root: text, compiler: text, compiler_digest: text, toolchain: text,
+        names: [text], argvs: [[text]], srcs: [text], objs: [text], context: [text],
+        max_workers: i64, trace: bool, verified_deps: Dict<text, text> = {}) -> RuntimeWindowsBatchCompileResultV1:
+    """Parallel Windows runtime C compilation across missed TUs with shared dependency verification."""
+    _runtime_windows_cached_compile_batch_impl_v1(root, compiler, compiler_digest, toolchain,
+        names, argvs, srcs, objs, context, max_workers, trace, true, process_run, verified_deps)
+
+pub fn runtime_windows_cache_publish_batch_v1(root: text, compiler: text, toolchain: text, keys: [text], objects: [text]) -> bool:
+    # No object is published before this batch-wide check. Hash the compiler's
+    # adjacent DLLs twice per batch, not once per translation unit.
+    if keys.len() == 0:
+        _runtime_windows_clear_pending_for_root_v1(root)
+        return true
+    if keys.len() > objects.len():
+        _runtime_windows_clear_pending_for_root_v1(root)
+        return false
+    if runtime_windows_cache_toolchain_v1(root, compiler) != toolchain:
+        _runtime_windows_clear_pending_for_root_v1(root)
+        return false
+    var batch_verified: Dict<text, text> = {}
+    for index in 0..keys.len():
+        val key = keys[index]
+        if key != "":
+            val published = runtime_object_cache_publish_v1(root, key, objects[index])
+            val pending = _runtime_windows_take_pending_manifest_v1(root, key)
+            if published:
+                match pending:
+                    case Some(manifest):
+                        if _runtime_windows_verify_dep_hashes_v1(manifest.deps, batch_verified):
+                            for dep in manifest.deps:
+                                if not batch_verified.contains_key(dep.path):
+                                    batch_verified[dep.path] = dep.sha256
+                            val _wrote = _runtime_windows_direct_manifest_write_entries_v1(root, manifest.direct_key, key, manifest.deps)
+                    case None:
+                        ()
+    _runtime_windows_clear_pending_for_root_v1(root)
+    true
+
+fn _runtime_windows_stage_bundle_obj_v1(root: text, content_key: text, object_ext: text) -> text:
+    if root == "" or object_ext == "" or not runtime_object_cache_digest_valid_v1(content_key):
+        return ""
+    val key_file = root + "/keys/" + content_key
+    val index_limit = "simple-runtime-object-index-v1".len() + 1 + 64 + 1 + 64 + 1
+    val index_res = file_read_regular_no_follow_bounded(key_file, index_limit)
+    if index_res.is_err():
+        return ""
+    val rows = index_res.unwrap().split("\n")
+    if rows.len() != 4 or rows[0] != "simple-runtime-object-index-v1" or rows[1] != content_key or rows[3] != "":
+        return ""
+    val digest = rows[2]
+    if not runtime_object_cache_digest_valid_v1(digest):
+        return ""
+    val obj_src = root + "/objects/" + digest
+    if not file_is_regular_no_follow(obj_src):
+        return ""
+    val expected_size = file_size_raw(obj_src)
+    if expected_size <= 0:
+        return ""
+    val bundle_dir = root + "/bundle-objs"
+    val dst = bundle_dir + "/" + digest + object_ext
+    if file_is_regular_no_follow(dst) and file_size_raw(dst) == expected_size:
+        return dst
+    if not dir_create_all(bundle_dir) or not dir_is_real_no_follow(bundle_dir):
+        return ""
+    if file_is_regular_no_follow(dst):
+        file_delete(dst)
+    var linked = file_hardlink(obj_src, dst)
+    if not linked:
+        linked = file_copy(obj_src, dst)
+    if linked and file_is_regular_no_follow(dst) and file_size_raw(dst) == expected_size:
+        return dst
+    file_delete(dst)
+    ""
+
+pub fn runtime_windows_bundle_key_v1(root: text, compiler_digest: text, toolchain: text, options: [text], sources: [text]) -> text:
+    """Compute a deterministic bundle key for the full set of Windows runtime C objects."""
+    if root == "" or not runtime_object_cache_digest_valid_v1(compiler_digest) or not runtime_object_cache_digest_valid_v1(toolchain):
+        return ""
+    if sources.len() == 0:
+        return ""
+    for variable in ["CL", "_CL_", "CCC_OVERRIDE_OPTIONS"]:
+        if (env_get_nullable(variable) ?? "") != "":
+            return ""
+    var combined: [text] = [RUNTIME_WINDOWS_BUNDLE_MANIFEST_SCHEMA_V1]
+    for item in options:
+        combined.push(item)
+    combined.push("--sources--")
+    for s in sources:
+        combined.push(s)
+    val all_opts = _runtime_windows_append_env_pairs_v1(combined)
+    val material = runtime_object_cache_material_v1(compiler_digest, toolchain, compiler_digest, all_opts)
+    if material.is_err():
+        return ""
+    val keyed = runtime_object_cache_key_v1(root, material.unwrap())
+    if keyed.is_err():
+        return ""
+    keyed.unwrap()
+
+pub fn runtime_windows_bundle_warm_lookup_v1(root: text, bundle_key: text, object_ext: text, sources: [text]) -> [text]:
+    """Validate the whole-bundle Windows runtime manifest and return direct `.o`/`.obj` paths on hit, else `[]`."""
+    if root == "" or object_ext == "" or not runtime_object_cache_digest_valid_v1(bundle_key):
+        return []
+    if (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1":
+        return []
+    if not dir_is_real_no_follow(root) or not dir_is_real_no_follow(root + "/objects") or not dir_is_real_no_follow(root + "/keys"):
+        return []
+    val manifest_path = root + "/keys/bundle-" + bundle_key + ".v1"
+    if not file_is_regular_no_follow(manifest_path):
+        return []
+    val read_res = file_read_regular_no_follow_bounded(manifest_path, RUNTIME_WINDOWS_MANIFEST_READ_CAP_BYTES)
+    if not read_res.is_ok():
+        return []
+    val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
+    if lines.len() < 4:
+        return []
+    if lines[0] != RUNTIME_WINDOWS_BUNDLE_MANIFEST_SCHEMA_V1 or lines[1] != bundle_key or lines[2] != object_ext:
+        return []
+    val expected_objs = lines[3].to_int() ?? -1
+    if expected_objs != sources.len() or expected_objs <= 0:
+        return []
+    var obj_keys: [text] = []
+    var dep_lines: [text] = []
+    var idx = 4
+    while idx < lines.len():
+        val line = lines[idx]
+        idx = idx + 1
+        if line == "":
+            continue
+        if line.starts_with("obj:"):
+            obj_keys.push(line.substring(4))
+        elif line.starts_with("dep:"):
+            dep_lines.push(line.substring(4))
+        else:
+            return []
+    if obj_keys.len() != expected_objs or dep_lines.len() == 0:
+        return []
+    val now_s = time_now_unix_micros() / 1000000
+    for dep_entry in dep_lines:
+        val parts = dep_entry.split("\t")
+        if parts.len() != 4:
+            return []
+        val dep_size = parts[0].to_int() ?? -1
+        val dep_mtime = parts[1].to_int() ?? -1
+        val dep_sha = parts[2]
+        val dep_path = parts[3]
+        if _runtime_windows_is_pseudo_marker_path_v1(dep_path) or not runtime_object_cache_digest_valid_v1(dep_sha):
+            return []
+        if not file_is_regular_no_follow(dep_path):
+            return []
+        val settled = _runtime_windows_stat_settled_v1(dep_size, dep_mtime, now_s)
+        if settled and file_size_raw(dep_path) == dep_size and file_modified_time(dep_path) == dep_mtime:
+            continue
+        if file_hash_sha256_or_empty(dep_path) != dep_sha:
+            return []
+    var out: [text] = []
+    for k in obj_keys:
+        val staged = _runtime_windows_stage_bundle_obj_v1(root, k, object_ext)
+        if staged == "":
+            return []
+        out.push(staged)
+    out
+
+pub fn runtime_windows_bundle_publish_v1(root: text, bundle_key: text, object_ext: text, content_keys: [text], dep_map: Dict<text, text>) -> text:
+    """Persist the whole-bundle Windows manifest after all TUs have been compiled and authenticated."""
+    if root == "" or object_ext == "" or not runtime_object_cache_digest_valid_v1(bundle_key):
+        return ""
+    if content_keys.len() == 0 or dep_map.len() == 0:
+        return ""
+    if not dir_is_real_no_follow(root) or not dir_is_real_no_follow(root + "/keys") or not dir_is_real_no_follow(root + "/objects"):
+        return ""
+    var lines: [text] = [RUNTIME_WINDOWS_BUNDLE_MANIFEST_SCHEMA_V1, bundle_key, object_ext, "{content_keys.len()}"]
+    for k in content_keys:
+        if _runtime_windows_stage_bundle_obj_v1(root, k, object_ext) == "":
+            return ""
+        lines.push("obj:" + k)
+    var dep_paths = dep_map.keys()
+    dep_paths.sort()
+    for p in dep_paths:
+        val norm_p = runtime_windows_normalize_dep_path_v1(p)
+        val sha = dep_map[p]
+        if _runtime_windows_is_pseudo_marker_path_v1(norm_p) or not runtime_object_cache_digest_valid_v1(sha):
+            return ""
+        val size = file_size_raw(p)
+        val mtime_s = file_modified_time(p)
+        lines.push("dep:{size}\t{mtime_s}\t{sha}\t{norm_p}")
+    val manifest_path = root + "/keys/bundle-" + bundle_key + ".v1"
+    if file_atomic_write(manifest_path, lines.join("\n") + "\n"):
+        return manifest_path
+    ""
+
+pub fn runtime_cached_file_sha256_v1(cache_dir: text, path: text) -> text:
+    """Thin alias delegating regular-file settled SHA-256 caching to `runtime_windows_settled_sha256_v1`."""
+    runtime_windows_settled_sha256_v1(cache_dir, path)

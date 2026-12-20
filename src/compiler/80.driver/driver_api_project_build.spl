@@ -1,0 +1,131 @@
+# Driver API Project Build [Tier 5] - Multi-file project build, headers, shared lib.
+#
+# Dependency rules:
+#   - May import from: driver_api_types (Tier 0), driver_core_types
+#   - This is the heaviest tier; uses `use lazy` for backend, linker, etc.
+#   - Contains the most expensive import chains (header_gen, shared_lib_flags)
+
+use compiler.driver.driver_api_types (_combine_driver_api_process_error)
+use compiler.common.driver_core_types (CompileOptions, CompileMode, CompileResult, driver_core_compile_options_default, compileoptions_normalize_mir_optimization, driver_output_format_native, representation_project_root_from_inputs_v1)
+use compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
+use compiler.driver.driver_public_headers.{generate_headers as public_generate_headers}
+use compiler.common.shared_lib_flags.{get_shared_lib_flags, SharedLibFlags}
+use std.io_runtime.{process_run, file_delete}
+use compiler.backend.runtime_compiler.{find_c_compiler, cxx_driver_for_c_driver_v1}
+
+fn _project_build_compile(options: CompileOptions) -> CompileResult:
+    val driver = compiler_driver_create(options)
+    compiler_driver_run_compile(driver)
+
+pub fn aot_native_project_with_backend(source_dirs: [text], entry: text, output: text, backend: text, strip: bool, release: bool, opt_level: i64) -> CompileResult:
+    print "[API] aot_native_project_with_backend: entry={entry}, output={output}, backend={backend}, sources={source_dirs.len()}"
+    var options = driver_core_compile_options_default()
+    var inputs: [text] = []
+    for dir in source_dirs:
+        inputs = inputs.push(dir)
+    inputs = inputs.push(entry)
+    options.input_files = inputs
+    options.representation_project_root = representation_project_root_from_inputs_v1(source_dirs, entry)
+    options.mode = CompileMode.Aot
+    options.output_file = Some(output)
+    options.output_format = driver_output_format_native()
+    options.backend = backend
+    options.release = release
+    options.strip_output = strip
+    options.opt_level = opt_level
+    options = compileoptions_normalize_mir_optimization(options)
+    print "[API] creating driver with {inputs.len()} inputs..."
+    print "[API] driver created, calling compile..."
+    val result = _project_build_compile(options)
+    print "[API] compile result: {result}"
+    result
+
+pub fn generate_headers(path: text, output_dir: text, lib_name: text, emit_c: bool, emit_cpp: bool) -> CompileResult:
+    public_generate_headers(path, output_dir, lib_name, emit_c, emit_cpp)
+
+pub fn aot_shared_library(path: text, output: text) -> CompileResult:
+    var options = driver_core_compile_options_default()
+    options.input_files = [path]
+    options.mode = CompileMode.Aot
+    val cpp_output = output + ".simple_public.cpp"
+    val source_obj = output + ".simple_public.o"
+    val runtime_obj = output + ".runtime.o"
+    options.output_file = Some(cpp_output)
+    options.backend = "c"
+    options.release = true
+    options.optimize = true
+    val compile_result = _project_build_compile(options)
+
+    match compile_result:
+        case CompileResult.Success(_):
+            val flags: SharedLibFlags = get_shared_lib_flags()
+            # Clang-only toolchain (CLAUDE.md: Never use GCC): bare `cc`/`c++`
+            # resolve to gcc/g++ on Debian-family hosts, so select clang.
+            val cc = find_c_compiler()
+            if cc == "":
+                file_delete(cpp_output)
+                return CompileResult.CodegenError("No clang C compiler found (clang-only toolchain, gcc is never used). Source scripts/setup/llvm-toolchain-env.shs or set SIMPLE_CC=clang-23.")
+            val cxx = cxx_driver_for_c_driver_v1(cc)
+
+            var source_args: [text] = []
+            var i = 0
+            while i < flags.compile_flags.len():
+                source_args.push(flags.compile_flags[i])
+                i = i + 1
+            i = 0
+            while i < flags.defines.len():
+                source_args.push("-D" + flags.defines[i])
+                i = i + 1
+            source_args.push("-c")
+            source_args.push(cpp_output)
+            source_args.push("-o")
+            source_args.push(source_obj)
+
+            val (src_out, src_err, src_code) = process_run(cxx, source_args)
+            if src_code != 0:
+                file_delete(cpp_output)
+                return CompileResult.CodegenError(_combine_driver_api_process_error("C++ object compilation failed", src_out, src_err))
+
+            var runtime_args: [text] = []
+            i = 0
+            while i < flags.compile_flags.len():
+                runtime_args.push(flags.compile_flags[i])
+                i = i + 1
+            i = 0
+            while i < flags.defines.len():
+                runtime_args.push("-D" + flags.defines[i])
+                i = i + 1
+            runtime_args.push("-c")
+            runtime_args.push("src/runtime/runtime.c")
+            runtime_args.push("-I")
+            runtime_args.push("src/runtime")
+            runtime_args.push("-o")
+            runtime_args.push(runtime_obj)
+
+            val (rt_out, rt_err, rt_code) = process_run(cc, runtime_args)
+            if rt_code != 0:
+                file_delete(cpp_output)
+                file_delete(source_obj)
+                return CompileResult.CodegenError(_combine_driver_api_process_error("Runtime object compilation failed", rt_out, rt_err))
+
+            var link_args: [text] = []
+            i = 0
+            while i < flags.link_flags.len():
+                link_args.push(flags.link_flags[i])
+                i = i + 1
+            link_args.push(source_obj)
+            link_args.push(runtime_obj)
+            link_args.push("-o")
+            link_args.push(output)
+
+            val (link_out, link_err, link_code) = process_run(cxx, link_args)
+            file_delete(cpp_output)
+            file_delete(source_obj)
+            file_delete(runtime_obj)
+
+            if link_code != 0:
+                return CompileResult.CodegenError(_combine_driver_api_process_error("Shared library link failed", link_out, link_err))
+
+            CompileResult.Success(output)
+        case _:
+            compile_result

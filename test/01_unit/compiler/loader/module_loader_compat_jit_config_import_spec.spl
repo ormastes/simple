@@ -1,0 +1,69 @@
+# @tag: unit, compiler, loader, hir
+#
+# Regression (release Stage 2 compiler-test matrix, 5f97421b58a8):
+#   HIR lowering error in src/compiler/99.loader/module_loader_compat.spl:
+#   unresolved name: JitInstantiatorConfig at ...:2069:38 (undeclared import
+#   from `compiler.loader.runtime.__init__.JitInstantiatorConfig`)
+#
+# module_loader_compat.spl constructs `JitInstantiatorConfig(...)` for
+# `JitInstantiator.new`, but its explicit `use compiler.loader.jit_instantiator.{...}`
+# named only JitInstantiator. The config name was left to the implicit
+# package-sibling path through the runtime facade, which has no owner for it.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val COMPAT_PATH = "src/compiler/99.loader/module_loader_compat.spl"
+val OWNER_PATH = "src/compiler/99.loader/jit_instantiator.spl"
+val OWNER_NAME = "compiler.loader.jit_instantiator"
+val CONSUMER_PATH = "jit_config_probe/consumer.spl"
+val CONSUMER_NAME = "jit_config_probe.consumer"
+
+val CONSUMER_SRC = "use compiler.loader.jit_instantiator.\{JitInstantiatorConfig\}\n\nfn probe() -> bool:\n    val cfg = JitInstantiatorConfig(update_smf: true, max_depth: 50, enabled: true, verbose: false)\n    cfg.enabled\n"
+
+fn compat_jit_use_line() -> text:
+    for raw in file_read(COMPAT_PATH).split("\n"):
+        if raw.starts_with("use compiler.loader.jit_instantiator."):
+            return raw
+    ""
+
+fn lower_explicit_consumer() -> text:
+    # Diagnostics naming JitInstantiatorConfig for a consumer that imports it
+    # explicitly from the real top-level owner, as module_loader_compat now does.
+    val log = Logger(level: 0)
+    val owner_src = file_read(OWNER_PATH)
+    val consumer = parse_full_frontend(CONSUMER_SRC, CONSUMER_PATH, CONSUMER_NAME, log)
+    var modules: Dict<text, Module> = {}
+    modules[OWNER_NAME] = parse_full_frontend(owner_src, OWNER_PATH, OWNER_NAME, log)
+    modules[CONSUMER_NAME] = consumer
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, [
+            SourceFile(path: OWNER_PATH, content: owner_src, module_name: OWNER_NAME),
+            SourceFile(path: CONSUMER_PATH, content: CONSUMER_SRC, module_name: CONSUMER_NAME)
+        ]):
+        case Ok(value): surfaces = value
+        case Err(e): return "SURFACE-ERROR: {e}"
+    var lowering = hirlowering_for_module(CONSUMER_NAME, surfaces)
+    lowering.lower_module(consumer)
+    var relevant = ""
+    for m in lowering.diagnostic_messages:
+        if m.contains("JitInstantiatorConfig"):
+            relevant = relevant + m + "\n"
+    relevant
+
+describe "module_loader_compat names JitInstantiatorConfig explicitly":
+    it "imports JitInstantiatorConfig from the module that owns its JitInstantiator":
+        val line = compat_jit_use_line()
+        expect(line).to_contain("JitInstantiator,")
+        expect(line).to_contain("JitInstantiatorConfig")
+
+    it "an explicit use of compiler.loader.jit_instantiator resolves the constructor when lowered":
+        expect(lower_explicit_consumer()).to_equal("")

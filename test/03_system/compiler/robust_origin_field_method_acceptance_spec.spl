@@ -1,0 +1,53 @@
+"""
+## Purpose and audience
+Purpose: Acceptance for REQ-DIAG-POLICY-001 on struct-field origin and
+method/static callee summaries in the SIF origin section (todo 951).
+Audience: compiler and tooling engineers maintaining robust boundaries.
+## Operator workflow
+Run `bin/simple test test/03_system/compiler/robust_origin_field_method_acceptance_spec.spl`.
+## Compatibility and limitations
+Aggregate taint model; callees are matched by name.
+"""
+# @req: REQ-DIAG-POLICY-001
+# @manual_section: robust_origin_field_method
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.driver.sif.sif_origin.{FnOriginSummary}
+use compiler.tools.lint.rules.origin_import_graph.{OriginModuleSummary, origin_import_summaries, origin_summary_of_source}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/origin_field_method"
+
+# @step: Summarise a fixture module together with its transitive imports
+fn summarise_chain(file: text) -> [FnOriginSummary]:
+    val path = FIX_DIR + "/" + file
+    origin_summary_of_source(file_read(path), origin_import_summaries(file_read(path), path))
+
+fn origin_named(fns: [FnOriginSummary], name: text) -> text:
+    for f in fns:
+        if f.fn_name == name:
+            return f.return_origin
+    "<absent>"
+
+describe "robust origin: struct fields and method callees":
+    it "a wrapper returning a field set from an extern stays foreign":
+        step("Given fm_b wraps make_holder().v and fm_a builds the holder from an extern")
+        val fns = summarise_chain("fm_b.spl")
+        step("Then wrap_field, nested and assigned reads are extern_return")
+        expect(origin_named(fns, "wrap_field")).to_equal("extern_return")
+        expect(origin_named(fns, "wrap_nested")).to_equal("extern_return")
+        expect(origin_named(fns, "wrap_assigned")).to_equal("extern_return")
+
+    it "static and instance method callees are summarised":
+        step("Given fm_b calls RawHolder.from_raw() and holder.raw_value()")
+        val fns = summarise_chain("fm_b.spl")
+        step("Then both wrappers are extern_return")
+        expect(origin_named(fns, "wrap_static")).to_equal("extern_return")
+        expect(origin_named(fns, "wrap_method")).to_equal("extern_return")
+
+    it "a clean aggregate stays unflagged":
+        step("Given clean_field reads a holder built from a literal")
+        val fns = summarise_chain("fm_b.spl")
+        step("Then no origin is recorded")
+        expect(origin_named(fns, "clean_field")).to_equal("")

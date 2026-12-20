@@ -1,0 +1,643 @@
+#!/bin/sh
+# 4K web render check: Simple vs Chromium, for SPEED and PIXELS.
+#
+# Pixels: runs check-chrome-catalog-pixel-diff.shs at --width 3840 --height
+# 2160 (DPR 1) once per Simple backend (default: vulkan cpu_simd) over the
+# whole catalog. That script owns the per-page mismatch ratchet; its 4K lane
+# files are scripts/check/chrome_catalog_pixel_diff_baseline.<host>.3840x2160.<backend>.txt.
+#
+# Speed: renders each perf page N times in ONE process per leg and judges the
+# warm frames (1..N-1; frame 0 is cold). p50 (pooled and per round) is
+# printed for every leg; the JUDGED value is the FAST3, the mean of the three
+# fastest warm frames over all valid rounds (one lucky frame cannot decide). Slow frames come from host load and from in-leg
+# variance (Vulkan readback 0.07-1.7 s per frame), and both only add time.
+# Measured 2026-11-30 over six runs of one binary + src/lib: pooled vulkan p50
+# 4807-7693 ms and best-round p50 4685-6266 ms, while the fastest frames at
+# load <= 7 stayed 4673-4899 ms (cpu_simd 5033-5137). Limit, stated: a change
+# that only makes slow frames more frequent does not move the fast3.
+# Load gate: a 1-minute load average above 0.5 x nproc at the start or end of
+# the perf leg is ERROR ("host too loaded to judge"), never PASS or FAIL.
+# Per-host-class baseline. Legs, run SERIALLY in alternating order per round:
+#   vulkan      Simple, SIMPLE_2D_BACKEND=vulkan (strict)     judged
+#   cpu_simd    Simple, SIMPLE_2D_BACKEND=cpu_simd (strict)   judged
+#   chrome_gpu  Chromium, ANGLE on Vulkan, GPU raster         reference only
+#   chrome_nogpu Chromium, --disable-gpu                      reference only
+# Simple side: examples/06_io/ui/web_render_page_bench.spl. Chrome side:
+# scripts/check/chrome_web_bench.mjs (CDP; a warm frame = full re-parse +
+# style + layout + double rAF). The last frame of each leg is also diffed
+# against Chrome GPU with the pure-Simple differ (tolerance 8), as a
+# four-leg pixel table; that table is reported, the catalog ratchet judges.
+#
+# Discarded runs (said so in the output, never silently dropped):
+#   - Chrome GPU leg whose gpu_compositing is not "enabled" or whose GL
+#     renderer is SwiftShader / llvmpipe / lavapipe / Disabled (software).
+#   - Simple run whose backend_reported differs from the request, or whose
+#     log says rt_vulkan_init failed / unavailable (strict mode) / llvmpipe /
+#     lavapipe (vkCreateDevice fell back to software or failed).
+#   - A run that printed no warm frame (crash or timeout).
+# A discarded run is retried up to --attempts times. A leg with no valid run
+# is a missing receipt: ERROR, never a pass.
+#
+# Perf baseline: scripts/check/web_4k_perf_baseline.<uname -s>-<uname -m>.<W>x<H>.txt,
+# lines "<page> <leg> <mode> <fast3_ms>". <mode> is "<seed|selfhosted>-<exec mode>"
+# so an interpreter row never judges a JIT or native run. A Simple leg with
+# no row (or no baseline file) is ERROR, never PASS: measure that binary and
+# add its rows. A Simple leg FAILs when its fast3 exceeds the row by more than
+# --band percent (default 15, set from measured run-to-run spread; see the
+# baseline header). Chrome rows are recorded for reference and never judged.
+#
+# Verdict, always the last stdout line:
+#   PASS — <n> page(s) checked ...      exit 0
+#   FAIL — ...                          exit 1
+#   ERROR — nothing was checked (<why>) exit 2
+# 0 pages checked is ERROR. --selftest runs first and is fatal.
+#
+# Usage:
+#   sh scripts/check/check-web-4k-perf-parity.shs [--out DIR] [--perf-pages "html"]
+#       [--rounds 3] [--frames 8] [--band 15] [--perf-baseline FILE]
+#       [--pixel-backends "vulkan cpu_simd"] [--skip-pixel] [--skip-perf]
+#   sh scripts/check/check-web-4k-perf-parity.shs --judge-only DIR [--perf-baseline FILE]
+#   sh scripts/check/check-web-4k-perf-parity.shs --selftest
+# Env: SIMPLE_BIN, CHROME_BIN, CHROME_NO_SANDBOX=1, VK_ICD (Vulkan ICD json
+# pinned for both sides; default the NVIDIA ICD when present), DISPLAY (the
+# Chrome GPU leg needs a display; headed Xvfb works), MEM_MAX (default 14G),
+# MIN_AVAIL_GB (default 15).
+# A 4K run takes minutes (the pixel leg alone renders 8 pages per backend), so
+# this is a bootstrap-tier automated row, never a push gate.
+
+set -u
+
+repo_root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$repo_root" || { echo "ERROR — nothing was checked (repo root unreachable)"; exit 2; }
+. "$repo_root/scripts/lib/host.shs"
+
+WIDTH=3840
+HEIGHT=2160
+OUT="build/perf/web_4k_perf_parity"
+PERF_PAGES="html"
+ROUNDS=3
+FRAMES=8
+CHROME_FRAMES=20
+BAND=15
+ATTEMPTS=3
+PERF_BASELINE=""
+PIXEL_BACKENDS="vulkan cpu_simd"
+SKIP_PIXEL=0
+SKIP_PERF=0
+SELFTEST=0
+JUDGE_ONLY=""
+CATALOG="examples/06_io/ui/web_catalog"
+LEGS="vulkan chrome_gpu cpu_simd chrome_nogpu"
+MEM_MAX=${MEM_MAX:-14G}
+MIN_AVAIL_GB=${MIN_AVAIL_GB:-15}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) OUT="$2"; shift 2 ;;
+        --perf-pages) PERF_PAGES="$2"; shift 2 ;;
+        --rounds) ROUNDS="$2"; shift 2 ;;
+        --frames) FRAMES="$2"; shift 2 ;;
+        --band) BAND="$2"; shift 2 ;;
+        --attempts) ATTEMPTS="$2"; shift 2 ;;
+        --perf-baseline) PERF_BASELINE="$2"; shift 2 ;;
+        --pixel-backends) PIXEL_BACKENDS="$2"; shift 2 ;;
+        --skip-pixel) SKIP_PIXEL=1; shift ;;
+        --skip-perf) SKIP_PERF=1; shift ;;
+        --judge-only) JUDGE_ONLY="$2"; shift 2 ;;
+        --selftest) SELFTEST=1; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
+    esac
+done
+
+for n in "$ROUNDS" "$FRAMES" "$BAND" "$ATTEMPTS"; do
+    case "$n" in ''|*[!0-9]*) echo "ERROR — nothing was checked (--rounds/--frames/--band/--attempts must be non-negative integers)"; exit 2 ;; esac
+done
+[ "$FRAMES" -ge 2 ] || { echo "ERROR — nothing was checked (--frames must be >= 2: frame 0 is cold)"; exit 2; }
+
+_w4k_os=$(host_os 2>/dev/null) || _w4k_os=unknown
+_w4k_arch=$(host_arch 2>/dev/null) || _w4k_arch=unknown
+case "$_w4k_os" in
+    linux) _w4k_os_tag=Linux ;;
+    macos) _w4k_os_tag=Darwin ;;
+    freebsd) _w4k_os_tag=FreeBSD ;;
+    windows) _w4k_os_tag=Windows ;;
+    *) _w4k_os_tag=$_w4k_os ;;
+esac
+host_class="${_w4k_os_tag}-${_w4k_arch}"
+[ -n "$PERF_BASELINE" ] || PERF_BASELINE="$repo_root/scripts/check/web_4k_perf_baseline.$host_class.${WIDTH}x$HEIGHT.txt"
+
+# ---------------------------------------------------------------------------
+# Receipt classification (pure; the selftest drives these on fixture logs)
+# ---------------------------------------------------------------------------
+
+# classify_simple_log <log> <backend> -> "valid" or "discard:<reason>"
+classify_simple_log() {
+    csl_log=$1; csl_b=$2
+    [ -f "$csl_log" ] || { echo "discard:no-log"; return 0; }
+    if grep -q "rt_vulkan_init failed" "$csl_log"; then echo "discard:rt_vulkan_init-failed"; return 0; fi
+    if grep -q "unavailable (strict mode)" "$csl_log"; then echo "discard:backend-unavailable-strict"; return 0; fi
+    if grep -qi "llvmpipe\|lavapipe\|swiftshader" "$csl_log"; then echo "discard:software-vulkan-device"; return 0; fi
+    csl_rep=$(sed -n 's/^bench backend_requested=[^ ]* backend_reported=\([^ ]*\) .*/\1/p' "$csl_log" | head -1)
+    [ -n "$csl_rep" ] || { echo "discard:no-backend-receipt"; return 0; }
+    [ "$csl_rep" = "$csl_b" ] || { echo "discard:backend-fallback-$csl_rep"; return 0; }
+    grep -q "^bench frame=[1-9][0-9]* us=[0-9]" "$csl_log" || { echo "discard:no-warm-frame"; return 0; }
+    grep -q "^bench total_us=" "$csl_log" || { echo "discard:incomplete"; return 0; }
+    echo "valid"
+}
+
+# classify_chrome_log <log> <gpu|nogpu> -> "valid" or "discard:<reason>"
+classify_chrome_log() {
+    ccl_log=$1; ccl_m=$2
+    [ -f "$ccl_log" ] || { echo "discard:no-log"; return 0; }
+    grep -q "^error=" "$ccl_log" && { echo "discard:$(sed -n 's/^error=//p' "$ccl_log" | head -1 | tr ' ' '_')"; return 0; }
+    ccl_comp=$(sed -n 's/^gpu_compositing=\([^ ]*\).*/\1/p' "$ccl_log" | head -1)
+    ccl_gl=$(sed -n 's/^gl_renderer=//p' "$ccl_log" | head -1)
+    if [ "$ccl_m" = gpu ]; then
+        [ "$ccl_comp" = enabled ] || { echo "discard:software-fallback-gpu_compositing=${ccl_comp:-none}"; return 0; }
+        case "$ccl_gl" in
+            ''|*SwiftShader*|*swiftshader*|*llvmpipe*|*lavapipe*|Disabled*) echo "discard:software-gl-renderer"; return 0 ;;
+        esac
+    else
+        case "$ccl_comp" in disabled*) ;; *) echo "discard:nogpu-leg-not-software-${ccl_comp:-none}"; return 0 ;; esac
+    fi
+    grep -q "^warm_frame=[0-9]* ms=[0-9]" "$ccl_log" || { echo "discard:no-warm-frame"; return 0; }
+    echo "valid"
+}
+
+classify_leg_log() {
+    case "$2" in
+        chrome_gpu) classify_chrome_log "$1" gpu ;;
+        chrome_nogpu) classify_chrome_log "$1" nogpu ;;
+        *) classify_simple_log "$1" "$2" ;;
+    esac
+}
+
+# warm_ms_values <log> <leg>: one warm frame time (ms) per line.
+warm_ms_values() {
+    case "$2" in
+        chrome_*) sed -n 's/^warm_frame=[0-9]* ms=\([0-9.]*\).*/\1/p' "$1" ;;
+        *) awk '/^bench frame=[0-9]+ us=/ { split($2, f, "="); split($3, u, "="); if (f[2] > 0) printf "%.1f\n", u[2] / 1000 }' "$1" ;;
+    esac
+}
+
+# p50 (lower median, nearest rank) and spread of a column of numbers.
+p50_of() { sort -n | awk '{ a[NR] = $1 } END { if (NR == 0) { print "na"; exit } printf "%.1f\n", a[int((NR + 1) / 2)] }'; }
+# fast3_of <values...>: mean of the three smallest values (all of them if fewer).
+fast3_of() { printf '%s\n' "$@" | grep . | sort -n | head -3 | awk '{ s += $1; n++ } END { if (n == 0) { print "na"; exit } printf "%.1f\n", s / n }'; }
+
+find_simple() {
+    # An explicit SIMPLE_BIN is never silently replaced by bin/simple.
+    if [ -n "${SIMPLE_BIN:-}" ]; then
+        [ -x "$SIMPLE_BIN" ] && { echo "$SIMPLE_BIN"; return 0; }
+        return 1
+    fi
+    for c in "$repo_root/bin/simple" "$repo_root/build/cargo-r2/release/simple"; do
+        [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    return 1
+}
+
+# pixel_class <verdict line of check-chrome-catalog-pixel-diff.shs> -> pass|fail|error.
+# "compared, not judged" (no 4K row for this host/backend) is an error, not a pass.
+pixel_class() {
+    case "$1" in
+        *"compared, not judged"*) echo error ;;
+        PASS*) echo pass ;;
+        FAIL*) echo fail ;;
+        *) echo error ;;
+    esac
+}
+
+# load_too_high <load1> <ncpu>: exit 0 when the 1-minute load average is above
+# half the CPU count. A timing taken there is not judged (ERROR, never PASS):
+# measured 2026-11-30, load 18-20 on 20 cpus moved the fastest frames +21-26%.
+load_too_high() {
+    awk -v l="$1" -v n="$2" 'BEGIN { if (l !~ /^[0-9]+(\.[0-9]+)?$/ || n !~ /^[0-9]+$/ || n == 0) exit 0; exit !(l > n * 0.5) }'
+}
+
+# judge_perf <perf dir> <baseline> <band>: prints one row per leg, then a last
+# line "JUDGE <rc> <summary>". Reads only files, so fixtures drive it exactly.
+judge_perf() {
+    jp_dir=$1; jp_base=$2; jp_band=$3
+    jp_mode=$(sed -n 's/^mode=//p' "$jp_dir/identity.txt" 2>/dev/null | head -1)
+    if [ -z "$jp_mode" ]; then echo "JUDGE 2 missing receipt $jp_dir/identity.txt (binary identity / mode)"; return 0; fi
+    jp_pages=0; jp_judged=0; jp_missing=""; jp_regress=""; jp_improved=""; jp_unjudged=""; jp_discards=0
+    for jp_pd in "$jp_dir"/page_*; do
+        [ -d "$jp_pd" ] || continue
+        jp_page=${jp_pd##*/page_}
+        jp_pages=$((jp_pages + 1))
+        for jp_leg in $LEGS; do
+            jp_vals=""
+            jp_rounds=""
+            jp_valid=0
+            for jp_log in "$jp_pd/$jp_leg".r*.log "$jp_pd/$jp_leg".r*.log.discarded; do
+                [ -f "$jp_log" ] || continue
+                jp_cls=$(classify_leg_log "$jp_log" "$jp_leg")
+                if [ "$jp_cls" = valid ] && [ "${jp_log%.discarded}" = "$jp_log" ]; then
+                    jp_valid=$((jp_valid + 1))
+                    jp_vals="$jp_vals $(warm_ms_values "$jp_log" "$jp_leg" | tr '\n' ' ')"
+                    jp_rounds="$jp_rounds $(warm_ms_values "$jp_log" "$jp_leg" | p50_of)"
+                else
+                    [ "$jp_cls" = valid ] && jp_cls="discard:marked-by-driver"
+                    jp_discards=$((jp_discards + 1))
+                    echo "discarded page=$jp_page leg=$jp_leg run=${jp_log##*/} reason=${jp_cls#discard:}"
+                fi
+            done
+            if [ "$jp_valid" -eq 0 ]; then
+                jp_missing="$jp_missing $jp_page/$jp_leg"
+                echo "perf page=$jp_page leg=$jp_leg status=missing-receipt"
+                continue
+            fi
+            jp_pooled=$(printf '%s\n' $jp_vals | p50_of)
+            jp_best=$(printf '%s\n' $jp_rounds | sort -n | head -1)
+            # The judged value: the mean of the FAST3, the three fastest warm
+            # frames over all valid rounds (fewer frames: all of them).
+            jp_p50=$(fast3_of $jp_vals)
+            jp_n=$(printf '%s\n' $jp_vals | grep -c .)
+            case "$jp_leg" in chrome_*) jp_rmode=ref ;; *) jp_rmode=$jp_mode ;; esac
+            jp_row=""
+            [ -f "$jp_base" ] && jp_row=$(awk -v p="$jp_page" -v l="$jp_leg" -v m="$jp_rmode" '$1 !~ /^#/ && $1 == p && $2 == l && $3 == m { print $4 }' "$jp_base" | tail -1)
+            jp_status=reference
+            case "$jp_leg" in
+                chrome_*) : ;;
+                *)
+                    if [ -z "$jp_row" ]; then
+                        jp_status=not-judged
+                        jp_unjudged="$jp_unjudged $jp_page/$jp_leg"
+                    else
+                        jp_status=$(awk -v v="$jp_p50" -v b="$jp_row" -v band="$jp_band" 'BEGIN {
+                            if (v !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/) { print "unreadable"; exit }
+                            hi = b * (100 + band) / 100; lo = b * (100 - band) / 100
+                            if (v > hi) print "regressed"; else if (v < lo) print "improved"; else print "within-band" }')
+                        jp_judged=$((jp_judged + 1))
+                        case "$jp_status" in
+                            regressed|unreadable) jp_regress="$jp_regress $jp_page/$jp_leg:${jp_p50}>${jp_row}" ;;
+                            improved) jp_improved="$jp_improved $jp_page/$jp_leg:${jp_p50}<${jp_row}" ;;
+                        esac
+                    fi ;;
+            esac
+            echo "perf page=$jp_page leg=$jp_leg mode=$jp_rmode fast3_ms=$jp_p50 best_round_p50_ms=$jp_best pooled_p50_ms=$jp_pooled frames=$jp_n runs=$jp_valid baseline_ms=${jp_row:-none} status=$jp_status"
+            echo "baseline_row $jp_page $jp_leg $jp_rmode $jp_p50"
+        done
+    done
+    if [ "$jp_pages" -eq 0 ]; then echo "JUDGE 2 0 pages checked"; return 0; fi
+    if [ -n "$jp_missing" ]; then echo "JUDGE 2 missing receipt (no valid run):$jp_missing"; return 0; fi
+    if [ -n "$jp_regress" ]; then echo "JUDGE 1 $jp_pages page(s), Simple fast3 (mean of the 3 fastest warm frames) over baseline +$jp_band%:$jp_regress ( read the rounds lines and the load in the label, then re-run before calling a regression)"; return 0; fi
+    # An unjudged Simple leg is not a pass: no row for this mode means nothing
+    # was ratcheted. Measure the binary and add its row; never invent one.
+    if [ -n "$jp_unjudged" ]; then echo "JUDGE 2 no baseline row for mode $jp_mode in $jp_base:$jp_unjudged (measure this binary and add its rows; a missing row is not a pass)"; return 0; fi
+    jp_sum="$jp_pages page(s) perf, $jp_judged Simple leg(s) within +$jp_band% of $(basename "$jp_base"), $jp_discards run(s) discarded"
+    [ -n "$jp_improved" ] && jp_sum="$jp_sum, improved beyond -$jp_band% (lower the row):$jp_improved"
+    echo "JUDGE 0 $jp_sum"
+}
+
+# ---------------------------------------------------------------------------
+# Selftest (fatal, runs first; no Chrome, GPU or Simple binary needed)
+# ---------------------------------------------------------------------------
+st_simple_log() { # <file> <requested> <reported> <warm_ms...>
+    sf=$1; sreq=$2; srep=$3; shift 3
+    {
+        echo "bench backend_requested=$sreq backend_reported=$srep reason=ok size=3840x2160 page=x.html"
+        echo "bench startup_us=10"
+        echo "bench frame=0 us=9000000 px=1 sample_cs=1"
+        si=1
+        for sm in "$@"; do echo "bench frame=$si us=$((sm * 1000)) px=1 sample_cs=1"; si=$((si + 1)); done
+        echo "bench total_us=99"
+    } > "$sf"
+}
+st_chrome_log() { # <file> <compositing> <renderer> <warm_ms...>
+    cf=$1; ccomp=$2; cgl=$3; shift 3
+    {
+        echo "gpu_compositing=$ccomp rasterization=x vulkan=x webgl=x"
+        echo "gl_renderer=$cgl gl_impl=x"
+        echo "startup_ms=700"
+        ci=0
+        for cm in "$@"; do echo "warm_frame=$ci ms=$cm sync_ms=7"; ci=$((ci + 1)); done
+    } > "$cf"
+}
+st_page() { # <dir> <vulkan_ms> : one page with all four legs valid
+    mkdir -p "$1/page_html"
+    echo "mode=seed-interpreter" > "$1/identity.txt"
+    st_simple_log "$1/page_html/vulkan.r1.log" vulkan vulkan "$2" "$2" "$2"
+    st_simple_log "$1/page_html/cpu_simd.r1.log" cpu_simd cpu_simd 5000 5000 5000
+    st_chrome_log "$1/page_html/chrome_gpu.r1.log" enabled "ANGLE (NVIDIA, Vulkan 1.4 (NVIDIA GB10))" 28 28 29
+    st_chrome_log "$1/page_html/chrome_nogpu.r1.log" disabled_software Disabled 29 30 31
+}
+st_expect() { # <name> <dir> <want rc> <want substring>
+    se_out=$(judge_perf "$2" "$st/base.txt" 15)
+    se_last=$(printf '%s\n' "$se_out" | tail -1)
+    se_rc=$(echo "$se_last" | awk '{ print $2 }')
+    [ "$se_rc" = "$3" ] || { echo "selftest: $1 judged rc=$se_rc want $3 ($se_last)"; return 1; }
+    printf '%s\n' "$se_out" | grep -q -- "$4" || { echo "selftest: $1 output lacks '$4' ($se_last)"; return 1; }
+    return 0
+}
+run_selftest() {
+    st="$OUT/.selftest"
+    rm -rf "${st:?}"
+    mkdir -p "$st" || return 1
+    printf '# fixture\nhtml vulkan seed-interpreter 1000\nhtml cpu_simd seed-interpreter 5000\nhtml chrome_gpu ref 28\n' > "$st/base.txt"
+    # 1. Within band passes (1100 <= 1000 * 1.15).
+    st_page "$st/ok" 1100
+    st_expect "within-band" "$st/ok" 0 "leg=vulkan .*status=within-band" || return 1
+    # 2. A regression beyond the band FAILs and names the leg.
+    st_page "$st/regress" 1300
+    st_expect "regression" "$st/regress" 1 "html/vulkan:1300.0>1000" || return 1
+    # 3. An improvement PASSes and asks for the row to be lowered.
+    st_page "$st/improve" 700
+    st_expect "improvement" "$st/improve" 0 "improved beyond -15% (lower the row): html/vulkan:700.0<1000" || return 1
+    # 3b. Slow rounds only add time: rounds 1000 / 1300 / 1300 judge the fast3
+    # (1000, within band) although the pooled p50 (1300) is over it.
+    st_page "$st/contended" 1000
+    st_simple_log "$st/contended/page_html/vulkan.r2.log" vulkan vulkan 1300 1300 1300
+    st_simple_log "$st/contended/page_html/vulkan.r3.log" vulkan vulkan 1300 1300 1300
+    st_expect "contended-round" "$st/contended" 0 "leg=vulkan mode=seed-interpreter fast3_ms=1000.0 best_round_p50_ms=1000.0 pooled_p50_ms=1300.0 frames=9 runs=3 baseline_ms=1000 status=within-band" || return 1
+    # 3c. One fast frame does not decide: frames 1300 / 1000 / 1300 judge the
+    # fast3 mean 1200, over the 1150 bound, although the minimum is on the row.
+    st_page "$st/onefloor" 1000
+    st_simple_log "$st/onefloor/page_html/vulkan.r1.log" vulkan vulkan 1300 1000 1300
+    st_expect "one-fast-frame" "$st/onefloor" 1 "leg=vulkan mode=seed-interpreter fast3_ms=1200.0 best_round_p50_ms=1300.0 pooled_p50_ms=1300.0 frames=3 runs=1 baseline_ms=1000 status=regressed" || return 1
+    # 4. A missing receipt (no vulkan run at all) is ERROR, never a pass.
+    st_page "$st/missing" 1000
+    rm -f "$st/missing/page_html/vulkan.r1.log"
+    st_expect "missing-receipt" "$st/missing" 2 "missing receipt (no valid run): html/vulkan" || return 1
+    st_page "$st/noid" 1000
+    rm -f "$st/noid/identity.txt"
+    st_expect "missing-identity" "$st/noid" 2 "missing receipt" || return 1
+    # 5. Software fallbacks are discarded and named; the valid runs still judge.
+    st_page "$st/fallback" 1000
+    st_chrome_log "$st/fallback/page_html/chrome_gpu.r2.log" disabled_software "Disabled" 900 900 900
+    st_chrome_log "$st/fallback/page_html/chrome_gpu.r3.log" enabled "ANGLE (Google, Vulkan 1.3 (SwiftShader Device))" 900 900 900
+    st_simple_log "$st/fallback/page_html/vulkan.r2.log" vulkan cpu_simd 500 500 500
+    st_simple_log "$st/fallback/page_html/vulkan.r3.log" vulkan vulkan 500 500 500
+    echo "[vulkan] rt_vulkan_init failed at vkCreateDevice(device 0 of 1)" >> "$st/fallback/page_html/vulkan.r3.log"
+    st_simple_log "$st/fallback/page_html/vulkan.r4.log" vulkan vulkan 500 500 500
+    echo "device=llvmpipe (LLVM 18.1.3, 128 bits)" >> "$st/fallback/page_html/vulkan.r4.log"
+    st_expect "fallback-gpu-compositing" "$st/fallback" 0 "leg=chrome_gpu run=chrome_gpu.r2.log reason=software-fallback-gpu_compositing=disabled_software" || return 1
+    st_expect "fallback-swiftshader" "$st/fallback" 0 "leg=chrome_gpu run=chrome_gpu.r3.log reason=software-gl-renderer" || return 1
+    st_expect "fallback-simple-backend" "$st/fallback" 0 "leg=vulkan run=vulkan.r2.log reason=backend-fallback-cpu_simd" || return 1
+    st_expect "fallback-vk-init" "$st/fallback" 0 "leg=vulkan run=vulkan.r3.log reason=rt_vulkan_init-failed" || return 1
+    st_expect "fallback-llvmpipe" "$st/fallback" 0 "leg=vulkan run=vulkan.r4.log reason=software-vulkan-device" || return 1
+    # The discarded runs are FAST (500 ms, as a software or CPU fallback can be);
+    # counted, they would move the fast3 to 500 and read as an improvement.
+    st_expect "fallback-not-counted" "$st/fallback" 0 "leg=vulkan mode=seed-interpreter fast3_ms=1000.0 best_round_p50_ms=1000.0 pooled_p50_ms=1000.0 frames=3 runs=1 baseline_ms=1000 status=within-band" || return 1
+    st_expect "fallback-count" "$st/fallback" 0 "5 run(s) discarded" || return 1
+    # 6. Every run of a leg discarded is a missing receipt, not a pass.
+    st_page "$st/allsoft" 1000
+    st_chrome_log "$st/allsoft/page_html/chrome_gpu.r1.log" enabled "ANGLE (Google, Vulkan 1.3 (SwiftShader Device))" 28
+    st_expect "all-discarded" "$st/allsoft" 2 "html/chrome_gpu" || return 1
+    # 7. Zero pages is ERROR; a row for another mode never judges this one.
+    mkdir -p "$st/empty"; echo "mode=seed-interpreter" > "$st/empty/identity.txt"
+    st_expect "zero-pages" "$st/empty" 2 "0 pages checked" || return 1
+    st_page "$st/jit" 5000
+    echo "mode=selfhosted-jit" > "$st/jit/identity.txt"
+    st_expect "other-mode" "$st/jit" 2 "no baseline row for mode selfhosted-jit in .*: html/vulkan html/cpu_simd" || return 1
+    # 9. A missing baseline FILE judges nothing: ERROR, never PASS.
+    nb_last=$(judge_perf "$st/ok" "$st/does-not-exist.txt" 15 | tail -1)
+    case "$nb_last" in "JUDGE 2 no baseline row for mode seed-interpreter"*) ;; *) echo "selftest: missing baseline file judged: $nb_last"; return 1 ;; esac
+    # 10. Pixel leg: an unjudged 4K lane is an error, not a pass.
+    [ "$(pixel_class "PASS — 8 page(s) compared, worst=0.02 (compared, not judged: no ratchet baseline for this host)")" = error ] || { echo "selftest: unjudged pixel lane classified as pass"; return 1; }
+    [ "$(pixel_class "PASS — 8 page(s) compared, worst=0.02, all within baseline x.txt")" = pass ] || { echo "selftest: judged pixel PASS not a pass"; return 1; }
+    [ "$(pixel_class "FAIL — 8 page(s) compared, over baseline")" = fail ] || { echo "selftest: pixel FAIL not a fail"; return 1; }
+    # 11. Load gate: above half the cpus (or unreadable) is too loaded.
+    load_too_high 10.5 20 || { echo "selftest: load 10.5 on 20 cpu passed the gate"; return 1; }
+    load_too_high 10.0 20 && { echo "selftest: load 10.0 on 20 cpu failed the gate"; return 1; }
+    load_too_high "?" 20 || { echo "selftest: unreadable load passed the gate"; return 1; }
+    load_too_high 1.0 0 || { echo "selftest: unknown cpu count passed the gate"; return 1; }
+    # 12. fast3 is the mean of the three fastest, or of all when fewer.
+    [ "$(fast3_of 5 1 9 2 3)" = "2.0" ] || { echo "selftest: fast3 of 5 1 9 2 3 is not 2.0"; return 1; }
+    [ "$(fast3_of 4 6)" = "5.0" ] || { echo "selftest: fast3 of two values is not their mean"; return 1; }
+    # 13. An explicit SIMPLE_BIN that is not executable is never replaced.
+    ( SIMPLE_BIN="$st/no-such-simple"; find_simple >/dev/null ) && { echo "selftest: non-executable SIMPLE_BIN fell back to another binary"; return 1; }
+    # 8. The driver's own discard marker is honoured even if the log looks valid.
+    st_page "$st/marked" 1000
+    cp "$st/marked/page_html/vulkan.r1.log" "$st/marked/page_html/vulkan.r2.log.discarded"
+    st_expect "driver-marked" "$st/marked" 0 "run=vulkan.r2.log.discarded reason=marked-by-driver" || return 1
+    return 0
+}
+
+if ! run_selftest; then
+    echo "ERROR — nothing was checked (selftest failed)"
+    exit 2
+fi
+if [ "$SELFTEST" -eq 1 ]; then
+    echo "PASS — 29 selftest assertion(s) over 12 fixture tree(s) checked: within-band pass, regression FAIL, improvement PASS, slow rounds judged by the fast3 mean and one fast frame not deciding, missing baseline row or file ERROR, unjudged pixel lane ERROR, load gate above 0.5 x nproc, non-executable SIMPLE_BIN never replaced, missing receipt and missing identity ERROR, Chrome software compositing / SwiftShader and Simple backend fallback / rt_vulkan_init failure / llvmpipe discarded and not counted, all-discarded leg ERROR, zero pages ERROR, driver discard markers honoured"
+    exit 0
+fi
+
+if [ -n "$JUDGE_ONLY" ]; then
+    jo=$(judge_perf "$JUDGE_ONLY" "$PERF_BASELINE" "$BAND")
+    printf '%s\n' "$jo" | sed '$d'
+    jl=$(printf '%s\n' "$jo" | tail -1)
+    jrc=$(echo "$jl" | awk '{ print $2 }'); jmsg=$(echo "$jl" | cut -d' ' -f3-)
+    case "$jrc" in
+        0) echo "PASS — $jmsg"; exit 0 ;;
+        1) echo "FAIL — $jmsg"; exit 1 ;;
+        *) echo "ERROR — nothing was checked ($jmsg)"; exit 2 ;;
+    esac
+fi
+
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
+newest_playwright_chrome() {
+    np_best=""; np_best_n=-1
+    for np_c in "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome; do
+        [ -x "$np_c" ] || continue
+        np_n=${np_c#"$HOME"/.cache/ms-playwright/chromium-}; np_n=${np_n%%/*}
+        case "$np_n" in ''|*[!0-9]*) continue ;; esac
+        [ "$np_n" -gt "$np_best_n" ] && { np_best_n=$np_n; np_best=$np_c; }
+    done
+    printf '%s' "$np_best"
+}
+mem_gate() {
+    command -v free >/dev/null 2>&1 || return 0
+    mg_avail=$(free -g | awk '/^Mem:/ { print $7 }')
+    case "$mg_avail" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$mg_avail" -ge "$MIN_AVAIL_GB" ] && return 0
+    echo "ERROR — nothing was checked (host memory available ${mg_avail}G < ${MIN_AVAIL_GB}G; stopped before the next run)"
+    exit 2
+}
+run_capped() {
+    if command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --user --scope -q -p MemoryMax="$MEM_MAX" "$@"
+    else
+        "$@"
+    fi
+}
+
+requested_simple_bin=${SIMPLE_BIN:-}
+SIMPLE_BIN=$(find_simple) || { echo "ERROR — nothing was checked (no runnable simple binary: SIMPLE_BIN='$requested_simple_bin' is not executable, or unset and no bin/simple)"; exit 2; }
+export SIMPLE_BIN
+if [ -z "${VK_ICD:-}" ] && [ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then VK_ICD=/usr/share/vulkan/icd.d/nvidia_icd.json; fi
+[ -n "${VK_ICD:-}" ] && { VK_ICD_FILENAMES=$VK_ICD; VK_DRIVER_FILES=$VK_ICD; export VK_ICD_FILENAMES VK_DRIVER_FILES; }
+
+mkdir -p "$OUT" || { echo "ERROR — nothing was checked (cannot create $OUT)"; exit 2; }
+PERF="$OUT/perf"
+
+# Binary identity, recorded with every result. A Rust seed says so on
+# --version; the label then reads "interim seed / interpreter".
+bin_real=$(host_readlink_f "$SIMPLE_BIN" 2>/dev/null) || bin_real="$SIMPLE_BIN"
+bin_size=$(host_stat_size "$bin_real" 2>/dev/null) || bin_size="?"
+bin_mtime=$(host_stat_mtime "$bin_real" 2>/dev/null) || bin_mtime="?"
+bin_sha=$(host_sha256_file "$bin_real" 2>/dev/null) || bin_sha="?"
+bin_sha=$(printf '%s' "$bin_sha" | cut -c1-16)
+if "$SIMPLE_BIN" --version 2>&1 | grep -q "bootstrap seed only"; then bin_kind=seed; bin_label="interim seed"; else bin_kind=selfhosted; bin_label="self-hosted"; fi
+load_start=$(cut -d" " -f1 /proc/loadavg 2>/dev/null || echo "?")
+EXEC_MODE=interpreter
+MODE="$bin_kind-$EXEC_MODE"
+echo "binary=$bin_real size=$bin_size mtime=$bin_mtime sha256_16=$bin_sha kind=$bin_kind exec_mode=$EXEC_MODE label=\"$bin_label / $EXEC_MODE\" tree=$(git rev-parse --short=11 HEAD 2>/dev/null) vk_icd=${VK_ICD:-default}"
+
+# ---------------------------------------------------------------------------
+# Pixel leg: the catalog ratchet at 4K, once per backend
+# ---------------------------------------------------------------------------
+pixel_fail=""; pixel_err=""; pixel_pass=""
+if [ "$SKIP_PIXEL" -eq 0 ]; then
+    for pb in $PIXEL_BACKENDS; do
+        mem_gate
+        pl_log="$OUT/pixel_$pb.log"
+        # Never diff a previous run's capture: a failed render must not leave
+        # the old .simple.ppm / .chrome.png behind to be compared.
+        rm -rf "${OUT:?}/pixel_$pb"
+        run_capped env CHROME_NO_SANDBOX="${CHROME_NO_SANDBOX:-}" SIMPLE_BIN="$SIMPLE_BIN" \
+            sh scripts/check/check-chrome-catalog-pixel-diff.shs --width "$WIDTH" --height "$HEIGHT" \
+            --backend "$pb" --out "$OUT/pixel_$pb" > "$pl_log" 2>&1
+        pl_rc=$?
+        grep '^page=' "$pl_log" | sed "s/^/pixel backend=$pb /"
+        pl_v=$(tail -1 "$pl_log")
+        echo "pixel backend=$pb rc=$pl_rc verdict=$pl_v"
+        case $(pixel_class "$pl_v") in
+            pass) pixel_pass="$pixel_pass $pb" ;;
+            fail) pixel_fail="$pixel_fail $pb" ;;
+            *) pixel_err="$pixel_err $pb" ;;
+        esac
+    done
+fi
+
+# ---------------------------------------------------------------------------
+# Perf leg
+# ---------------------------------------------------------------------------
+simple_run() { # <page> <backend> <round> <attempt>
+    sr_log="$PERF/page_$1/$2.r$3.log"
+    mem_gate
+    sr_t0=$(date +%s%N)
+    run_capped env BENCH_HTML="$CATALOG/$1.html" BENCH_W="$WIDTH" BENCH_H="$HEIGHT" BENCH_N="$FRAMES" \
+        BENCH_PPM="$PERF/page_$1/$2.r$3.ppm" SIMPLE_2D_BACKEND="$2" SIMPLE_2D_BACKEND_STRICT=1 \
+        SIMPLE_WEB_HIDE_SCROLLBARS=1 SIMPLE_EXECUTION_MODE="$EXEC_MODE" SIMPLE_TIMEOUT_SECONDS=0 \
+        "$SIMPLE_BIN" run examples/06_io/ui/web_render_page_bench.spl > "$sr_log" 2>&1
+    echo "rc=$? proc_wall_ms=$(( ($(date +%s%N) - sr_t0) / 1000000 )) attempt=$4" >> "$sr_log"
+}
+chrome_run() { # <page> <gpu|nogpu> <round> <attempt>
+    cr_log="$PERF/page_$1/chrome_$2.r$3.log"
+    mem_gate
+    mkdir -p "$PERF/.profiles"
+    run_capped env CHROME_BIN="$CHROME_BIN" PROFILE_ROOT="$PERF/.profiles" CHROME_NO_SANDBOX="${CHROME_NO_SANDBOX:-}" \
+        SHOT_PREFIX="$PERF/page_$1/chrome_$2.r$3" \
+        timeout 300 node scripts/check/chrome_web_bench.mjs "$2" "$CATALOG/$1.html" "$CHROME_FRAMES" "$WIDTH" "$HEIGHT" > "$cr_log" 2>&1
+    echo "rc=$? attempt=$4" >> "$cr_log"
+}
+run_leg() { # <page> <leg> <round>
+    rl_a=1
+    while [ "$rl_a" -le "$ATTEMPTS" ]; do
+        case "$2" in
+            chrome_gpu) chrome_run "$1" gpu "$3" "$rl_a" ;;
+            chrome_nogpu) chrome_run "$1" nogpu "$3" "$rl_a" ;;
+            *) simple_run "$1" "$2" "$3" "$rl_a" ;;
+        esac
+        rl_log="$PERF/page_$1/$2.r$3.log"
+        rl_cls=$(classify_leg_log "$rl_log" "$2")
+        [ "$rl_cls" = valid ] && return 0
+        echo "discarded page=$1 leg=$2 round=$3 attempt=$rl_a reason=${rl_cls#discard:} (retrying)"
+        mv "$rl_log" "$PERF/page_$1/$2.r$3.a$rl_a.log.discarded"
+        rl_a=$((rl_a + 1))
+    done
+    return 0
+}
+
+perf_rc=0; perf_msg="perf skipped"
+NCPU=$(host_ncpu 2>/dev/null) || NCPU=0
+if [ "$SKIP_PERF" -eq 0 ]; then
+    perf_load_start=$(cut -d" " -f1 /proc/loadavg 2>/dev/null || echo "?")
+    CHROME_BIN=${CHROME_BIN:-$(newest_playwright_chrome)}
+    [ -n "$CHROME_BIN" ] && [ -x "$CHROME_BIN" ] || { echo "ERROR — nothing was checked (no Chrome; set CHROME_BIN)"; exit 2; }
+    command -v node >/dev/null 2>&1 || { echo "ERROR — nothing was checked (no node for scripts/check/chrome_web_bench.mjs)"; exit 2; }
+    rm -rf "${PERF:?}"
+    mkdir -p "$PERF"
+    { echo "binary=$bin_real"; echo "size=$bin_size"; echo "mtime=$bin_mtime"; echo "sha256_16=$bin_sha"; echo "mode=$MODE"; echo "chrome=$CHROME_BIN"; } > "$PERF/identity.txt"
+    for page in $PERF_PAGES; do
+        [ -f "$CATALOG/$page.html" ] || { echo "perf page=$page status=missing-fixture"; continue; }
+        mkdir -p "$PERF/page_$page"
+        r=1
+        while [ "$r" -le "$ROUNDS" ]; do
+            # Alternate the leg order per round: a back-to-back second render
+            # runs ~10% faster, so a fixed order would bias one side.
+            if [ $((r % 2)) -eq 1 ]; then order=$LEGS; else order=$(printf '%s\n' $LEGS | awk '{ a[NR] = $0 } END { for (i = NR; i >= 1; i--) printf "%s ", a[i] }'); fi
+            for leg in $order; do run_leg "$page" "$leg" "$r"; done
+            r=$((r + 1))
+        done
+        # Four-leg pixel table vs Chrome GPU (last valid round), reported only.
+        ref=""
+        for f in "$PERF/page_$page"/chrome_gpu.r*.ppm; do [ -f "$f" ] && ref=$f; done
+        for leg in vulkan cpu_simd chrome_nogpu; do
+            cand=""
+            for f in "$PERF/page_$page/$leg".r*.ppm; do [ -f "$f" ] && cand=$f; done
+            if [ -z "$ref" ] || [ -z "$cand" ]; then echo "pixels page=$page leg=$leg vs=chrome_gpu status=no-frame"; continue; fi
+            po=$("$SIMPLE_BIN" run src/app/ui/chrome_showcase/pixel_diff.spl --pair "$ref" "$cand" 2>/dev/null | grep 'mismatch_px=' | tail -1)
+            echo "pixels page=$page leg=$leg vs=chrome_gpu tolerance=8 $(echo "$po" | sed -n 's/.*\(mismatch_px=[0-9]* mismatch_pct=[0-9.]* max_delta=[0-9]*\).*/\1/p')"
+        done
+        # Per-round p50, the run-to-run spread the noise band is set from.
+        for leg in $LEGS; do
+            rp=""
+            for f in "$PERF/page_$page/$leg".r*.log; do
+                [ -f "$f" ] || continue
+                rp="$rp $(warm_ms_values "$f" "$leg" | p50_of)"
+            done
+            echo "rounds page=$page leg=$leg per_round_p50_ms=${rp# }"
+        done
+    done
+    jo=$(judge_perf "$PERF" "$PERF_BASELINE" "$BAND")
+    printf '%s\n' "$jo" | sed '$d'
+    jl=$(printf '%s\n' "$jo" | tail -1)
+    perf_rc=$(echo "$jl" | awk '{ print $2 }'); perf_msg=$(echo "$jl" | cut -d' ' -f3-)
+    # Load gate: a timing taken on a host loaded above half its cpus is never
+    # judged, whatever it measured (checked at the start and end of the leg).
+    perf_load_end=$(cut -d" " -f1 /proc/loadavg 2>/dev/null || echo "?")
+    for pl in "$perf_load_start" "$perf_load_end"; do
+        if load_too_high "$pl" "$NCPU"; then
+            perf_rc=2; perf_msg="host too loaded to judge (load $perf_load_start->$perf_load_end on $NCPU cpu, gate > $NCPU x 0.5; measured: $perf_msg)"
+            break
+        fi
+    done
+fi
+
+# ---------------------------------------------------------------------------
+# Verdict
+# ---------------------------------------------------------------------------
+# Host load at the end of the run: a FAIL on a loaded shared host is first a
+# re-run on a quiet one (measured 2026-11-30: load 19.6 on 20 cores moved the
+# best round +34% with the same binary and src/lib).
+load_end=$(cut -d" " -f1 /proc/loadavg 2>/dev/null || echo "?")
+_w4k_ncpu_end=$(host_ncpu 2>/dev/null) || _w4k_ncpu_end="?"
+label="$bin_label / $EXEC_MODE, ${WIDTH}x$HEIGHT DPR 1, load $load_start->$load_end on $_w4k_ncpu_end cpu"
+pixel_msg="pixels:"
+[ -n "$pixel_pass" ] && pixel_msg="$pixel_msg PASS$pixel_pass"
+[ -n "$pixel_fail" ] && pixel_msg="$pixel_msg FAIL$pixel_fail"
+[ -n "$pixel_err" ] && pixel_msg="$pixel_msg ERROR$pixel_err"
+[ "$SKIP_PIXEL" -eq 1 ] && pixel_msg="pixels skipped"
+if [ "$SKIP_PIXEL" -eq 1 ] && [ "$SKIP_PERF" -eq 1 ]; then
+    echo "ERROR — nothing was checked (--skip-pixel and --skip-perf)"; exit 2
+fi
+if [ -n "$pixel_fail" ] || [ "$perf_rc" = 1 ]; then
+    echo "FAIL — $label: $perf_msg; $pixel_msg (see $OUT/pixel_<backend>.log)"
+    exit 1
+fi
+if [ -n "$pixel_err" ] || { [ "$SKIP_PERF" -eq 0 ] && [ "$perf_rc" != 0 ]; }; then
+    echo "ERROR — nothing was checked ($label: $perf_msg; $pixel_msg)"
+    exit 2
+fi
+px_pages=$(cat "$OUT"/pixel_*.log 2>/dev/null | grep -c "^page=.*mismatch_pct=[0-9]")
+[ "$SKIP_PIXEL" -eq 1 ] && px_pages=0
+perf_pages=$(ls -d "$PERF"/page_* 2>/dev/null | grep -c .)
+[ "$SKIP_PERF" -eq 1 ] && perf_pages=0
+if [ $((px_pages + perf_pages)) -eq 0 ]; then echo "ERROR — nothing was checked (0 pages checked)"; exit 2; fi
+echo "PASS — $perf_pages perf page(s) + $px_pages pixel page-run(s) checked ($label): $perf_msg; $pixel_msg"
+exit 0

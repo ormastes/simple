@@ -1,0 +1,369 @@
+#![allow(primitive_api)] # GUI host exposes safe-area viewport coordinates, device scale, and frame counters
+# Android Vulkan GUI Host
+#
+# Bridges UISession -> widget_tree_to_draw_ir_with_theme ->
+# draw_ir_composition_at_device_scale -> AndroidVulkanSurfaceHost ->
+# AndroidVulkanFrameReceipt, with safe-area inset viewports, dirty/damage
+# frame tracking, detached/paused frame skipping, and read_pixels() verification.
+
+use std.common.ui.android.types.{
+    AndroidDisplayMetrics,
+    AndroidLifecycleEvent,
+    AndroidSurfaceDescriptor,
+    AndroidSurfaceProvenance,
+    AndroidSurfaceRotation,
+    AndroidWindowInsets,
+    android_display_metrics_default,
+    android_surface_descriptor_new,
+    android_window_insets_zero
+}
+use std.common.display_protocol.display_protocol.{DamageRect}
+use std.common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_BACKEND_GPU,
+    DrawEdge,
+    DrawIrBatch,
+    DrawIrCommand,
+    DrawIrComposition,
+    DrawIrGlyphRunPayload,
+    DrawIrPoint,
+    DrawIrRect,
+    draw_ir_batch_with_source,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_rect,
+    draw_ir_source_gui_ast
+}
+use std.nogc_sync_mut.ui.widget_draw_ir_font.{widget_tree_to_draw_ir_with_theme_font}
+use std.common.ui.draw_ir_device_scale.{draw_ir_composition_at_device_scale}
+use std.common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
+use std.common.ui.theme_draw_ir_material.{theme_draw_ir_surface_initializer_color}
+use std.common.ui.wm_chrome_theme.{active_wm_theme_id, active_wm_theme_snapshot_unchecked}
+use std.nogc_sync_mut.ui.theme_package.{resolve_theme_alias, theme_package_render_snapshot}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.gpu.engine2d.android_vulkan_surface.{
+    AndroidVulkanFrameReceipt,
+    AndroidVulkanSurfaceHost
+}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_pixel_checksum}
+
+fn _resolve_session_theme_snapshot(session: UISession) -> ThemeRenderSnapshot:
+    val requested_theme = session.state.tree.theme_name()
+    val resolved_theme = resolve_theme_alias(requested_theme)
+    val active_id = active_wm_theme_id()
+    if active_id != "" and active_id == resolved_theme:
+        return active_wm_theme_snapshot_unchecked()
+    theme_package_render_snapshot(requested_theme)
+
+fn _translate_rect(rect: DrawIrRect, dx: i32, dy: i32) -> DrawIrRect:
+    if not rect.present:
+        return rect
+    DrawIrRect(
+        present: true,
+        x: rect.x + dx,
+        y: rect.y + dy,
+        width: rect.width,
+        height: rect.height
+    )
+
+fn _translate_points(points: [DrawIrPoint], dx: i32, dy: i32) -> [DrawIrPoint]:
+    var out: [DrawIrPoint] = []
+    for p in points:
+        out.push(DrawIrPoint(x: p.x + dx, y: p.y + dy))
+    out
+
+fn _translate_i32s(values: [i32], delta: i32) -> [i32]:
+    if delta == 0:
+        return values
+    var out: [i32] = []
+    for v in values:
+        out.push(v + delta)
+    out
+
+fn _translate_command(command: DrawIrCommand, dx: i32, dy: i32) -> DrawIrCommand:
+    if dx == 0 and dy == 0:
+        return command
+    var moved = command
+    moved.x = command.x + dx
+    moved.y = command.y + dy
+    moved.border_rect = _translate_rect(command.border_rect, dx, dy)
+    moved.content_rect = _translate_rect(command.content_rect, dx, dy)
+    moved.hit_rect = _translate_rect(command.hit_rect, dx, dy)
+    moved.clip_rect = _translate_rect(command.clip_rect, dx, dy)
+    moved.points = _translate_points(command.points, dx, dy)
+    var run: DrawIrGlyphRunPayload = command.glyph_run
+    run.xs = _translate_i32s(command.glyph_run.xs, dx)
+    run.ys = _translate_i32s(command.glyph_run.ys, dy)
+    moved.glyph_run = run
+    if val edge = command.edge:
+        var moved_edge: DrawEdge = edge
+        moved_edge.points = _translate_points(edge.points, dx, dy)
+        moved.edge = moved_edge
+    moved
+
+fn _translate_batch(batch: DrawIrBatch, dx: i32, dy: i32) -> DrawIrBatch:
+    if dx == 0 and dy == 0:
+        return batch
+    var moved = batch
+    var emb = batch.embedding
+    emb.x = emb.x + dx
+    emb.y = emb.y + dy
+    moved.embedding = emb
+    var cmds: [DrawIrCommand] = []
+    for cmd in batch.commands:
+        cmds.push(_translate_command(cmd, dx, dy))
+    moved.commands = cmds
+    moved
+
+pub class AndroidVulkanGuiHost:
+    surface_host: AndroidVulkanSurfaceHost
+    insets: AndroidWindowInsets
+    metrics: AndroidDisplayMetrics
+    device_scale: i32
+    safe_x: i32
+    safe_y: i32
+    safe_w: i32
+    safe_h: i32
+    surface_w: i32
+    surface_h: i32
+    dirty: bool
+    pending_damage: [DamageRect]
+    rendered_frames: i64
+    skipped_frames: i64
+    last_receipt: AndroidVulkanFrameReceipt?
+    last_composition: DrawIrComposition?
+
+    static fn create(allow_software_fallback: bool = false) -> AndroidVulkanGuiHost:
+        """Create an Android Vulkan GUI host bridging UISession to Engine2D."""
+        AndroidVulkanGuiHost(
+            surface_host: AndroidVulkanSurfaceHost.create(allow_software_fallback),
+            insets: android_window_insets_zero(),
+            metrics: android_display_metrics_default(),
+            device_scale: 1,
+            safe_x: 0,
+            safe_y: 0,
+            safe_w: 0,
+            safe_h: 0,
+            surface_w: 0,
+            surface_h: 0,
+            dirty: true,
+            pending_damage: [],
+            rendered_frames: 0,
+            skipped_frames: 0,
+            last_receipt: None,
+            last_composition: None
+        )
+
+    static fn create_headless_or_simulated() -> AndroidVulkanGuiHost:
+        """Create a GUI host that prefers Vulkan headless and permits software fallback."""
+        AndroidVulkanGuiHost.create(true)
+
+    me _recompute_safe_viewport():
+        if self.surface_w <= 0 or self.surface_h <= 0:
+            self.safe_x = 0
+            self.safe_y = 0
+            self.safe_w = 0
+            self.safe_h = 0
+            return
+        val top_inset = if self.insets.cutout_top > self.insets.top: self.insets.cutout_top else: self.insets.top
+        val bottom_inset = if self.insets.ime_bottom > self.insets.bottom: self.insets.ime_bottom else: self.insets.bottom
+        val left_i = if self.insets.left > 0: self.insets.left.to_i32() else: 0
+        val right_i = if self.insets.right > 0: self.insets.right.to_i32() else: 0
+        val top_i = if top_inset > 0: top_inset.to_i32() else: 0
+        val bottom_i = if bottom_inset > 0: bottom_inset.to_i32() else: 0
+        val clamped_x = if left_i < self.surface_w: left_i else: self.surface_w
+        val clamped_y = if top_i < self.surface_h: top_i else: self.surface_h
+        val avail_w = self.surface_w - clamped_x - right_i
+        val avail_h = self.surface_h - clamped_y - bottom_i
+        self.safe_x = clamped_x
+        self.safe_y = clamped_y
+        self.safe_w = if avail_w > 1: avail_w else: 1
+        self.safe_h = if avail_h > 1: avail_h else: 1
+
+    me set_insets(insets: AndroidWindowInsets):
+        """Apply safe-area and IME window insets and mark full surface dirty."""
+        self.insets = insets
+        self._recompute_safe_viewport()
+        self.mark_full_damage()
+
+    me set_display_metrics(metrics: AndroidDisplayMetrics):
+        """Update display metrics and recompute integer device scale from density_dpi."""
+        self.metrics = metrics
+        val computed = (metrics.density_dpi / 160).to_i32()
+        self.device_scale = if computed >= 1: computed else: 1
+        self.mark_full_damage()
+
+    me set_device_scale(scale: i32):
+        """Override integer device-pixel ratio (clamped >= 1) and mark full dirty."""
+        self.device_scale = if scale >= 1: scale else: 1
+        self.mark_full_damage()
+
+    me attach_surface(descriptor: AndroidSurfaceDescriptor) -> Result<AndroidSurfaceProvenance, text>:
+        """Attach an AndroidSurfaceDescriptor to the underlying surface host."""
+        val res = self.surface_host.attach_surface(descriptor)
+        if res.is_ok():
+            self.surface_w = descriptor.width.to_i32()
+            self.surface_h = descriptor.height.to_i32()
+            self._recompute_safe_viewport()
+            self.mark_full_damage()
+        res
+
+    me resize_surface(descriptor: AndroidSurfaceDescriptor) -> Result<AndroidSurfaceProvenance, text>:
+        """Handle rotation or dimension changes on the active surface."""
+        val res = self.surface_host.resize_surface(descriptor)
+        if res.is_ok():
+            self.surface_w = descriptor.width.to_i32()
+            self.surface_h = descriptor.height.to_i32()
+            self._recompute_safe_viewport()
+            self.mark_full_damage()
+        res
+
+    me detach_surface():
+        """Detach the surface and pause rendering cleanly."""
+        self.surface_host.detach_surface()
+
+    me pause():
+        self.surface_host.pause()
+
+    me resume():
+        self.surface_host.resume()
+        self.mark_full_damage()
+
+    me mark_dirty(rect: DamageRect):
+        """Record a damaged surface region for the next frame."""
+        self.dirty = true
+        self.pending_damage.push(rect)
+
+    me mark_full_damage():
+        """Mark the entire active surface as damaged."""
+        self.dirty = true
+        if self.surface_w > 0 and self.surface_h > 0:
+            self.pending_damage = [DamageRect(x: 0u32, y: 0u32, width: self.surface_w.to_u32(), height: self.surface_h.to_u32())]
+        else:
+            self.pending_damage = []
+
+    me clear_dirty():
+        self.dirty = false
+        self.pending_damage = []
+
+    me handle_lifecycle_event(event: AndroidLifecycleEvent) -> Result<text, text>:
+        """Apply an Android lifecycle/surface event to the host state."""
+        match event:
+            case AndroidLifecycleEvent.OnSurfaceCreated(window, width, height):
+                val desc = android_surface_descriptor_new(window, width, height, AndroidSurfaceRotation.Rot0, "rgba8888")
+                match self.attach_surface(desc):
+                    Ok(_): Ok("surface-created")
+                    Err(e): Err(e)
+            case AndroidLifecycleEvent.OnSurfaceChanged(width, height, rotation):
+                val prev_handle: i64 = if val Some(prev) = self.surface_host.current_descriptor():
+                    prev.native_window_handle
+                else:
+                    1
+                val desc = android_surface_descriptor_new(prev_handle, width, height, rotation, "rgba8888")
+                match self.resize_surface(desc):
+                    Ok(_): Ok("surface-changed")
+                    Err(e): Err(e)
+            case AndroidLifecycleEvent.OnSurfaceDestroyed:
+                self.detach_surface()
+                Ok("surface-destroyed")
+            case AndroidLifecycleEvent.OnPause:
+                self.pause()
+                Ok("paused")
+            case AndroidLifecycleEvent.OnResume:
+                self.resume()
+                Ok("resumed")
+            case AndroidLifecycleEvent.OnConfigurationChanged(metrics):
+                self.set_display_metrics(metrics)
+                Ok("configuration-changed")
+            case _:
+                Ok("lifecycle-noop")
+
+    me build_composition(session: UISession) -> DrawIrComposition:
+        """Lower UISession widget tree via widget_tree_to_draw_ir_with_theme and scale by device_scale."""
+        val root = session.state.tree.root_node()
+        val snapshot = _resolve_session_theme_snapshot(session)
+        val backend_target = if self.surface_host.is_gpu_backed():
+            DRAW_IR_BACKEND_GPU
+        else:
+            DRAW_IR_BACKEND_CPU
+        val k = if self.device_scale >= 1: self.device_scale else: 1
+        val sw = if self.safe_w > 0: self.safe_w else: 1
+        val sh = if self.safe_h > 0: self.safe_h else: 1
+        val logical_w = if sw / k >= 1: sw / k else: 1
+        val logical_h = if sh / k >= 1: sh / k else: 1
+        val raw = widget_tree_to_draw_ir_with_theme_font(root, logical_w, logical_h, backend_target, snapshot)
+        val scaled = draw_ir_composition_at_device_scale(raw, k)
+        val covers_full = (self.safe_x == 0 and self.safe_y == 0 and
+            logical_w * k == self.surface_w and logical_h * k == self.surface_h)
+        if covers_full or self.surface_w <= 0 or self.surface_h <= 0:
+            self.last_composition = Some(scaled)
+            return scaled
+        val bg_color = theme_draw_ir_surface_initializer_color(snapshot)
+        val bg_emb = draw_ir_embedding_config(
+            "android-safe-bg", "safe-bg", 0, 0, self.surface_w, self.surface_h, 0, 1000, false
+        )
+        val bg_cmd = draw_ir_rect("android-safe-viewport-bg", 0, 0, self.surface_w, self.surface_h, bg_color)
+        val bg_src = draw_ir_source_gui_ast("safe-bg", "android-safe-area", "1")
+        val bg_batch = draw_ir_batch_with_source("android-safe-bg", backend_target, bg_emb, [bg_cmd], bg_src)
+        var out_batches: [DrawIrBatch] = [bg_batch]
+        for b in scaled.batches:
+            out_batches.push(_translate_batch(b, self.safe_x, self.safe_y))
+        val composed = draw_ir_composition(
+            scaled.composition_id,
+            scaled.scene_key,
+            scaled.backend_target,
+            out_batches
+        )
+        self.last_composition = Some(composed)
+        composed
+
+    me render_session(session: UISession) -> Result<AndroidVulkanFrameReceipt, text>:
+        """Render the current UISession onto the attached surface, skipping if detached/paused."""
+        if not self.surface_host.is_ready():
+            self.skipped_frames = self.skipped_frames + 1
+            return Err("surface-detached-or-paused")
+        val composition = self.build_composition(session)
+        val damage = self.pending_damage
+        match self.surface_host.render_composition(composition, damage):
+            Ok(receipt):
+                self.rendered_frames = self.rendered_frames + 1
+                self.last_receipt = Some(receipt)
+                self.clear_dirty()
+                Ok(receipt)
+            Err(err):
+                Err(err)
+
+    me render_if_dirty(session: UISession) -> Result<AndroidVulkanFrameReceipt?, text>:
+        """Render only when dirty and surface is ready; skips cleanly while detached/paused."""
+        if not self.surface_host.is_ready():
+            self.skipped_frames = self.skipped_frames + 1
+            return Ok(None)
+        if not self.dirty:
+            return Ok(None)
+        match self.render_session(session):
+            Ok(receipt): Ok(Some(receipt))
+            Err(err): Err(err)
+
+    fn read_pixels() -> [u32]:
+        self.surface_host.read_pixels()
+
+    fn pixel_checksum() -> u64:
+        val px = self.read_pixels()
+        if px.len() == 0:
+            return 0u64
+        val cs = engine2d_pixel_checksum(px, self.surface_w.to_i64())
+        if cs > 0: cs.to_u64() else: 0u64
+
+    fn is_attached() -> bool:
+        self.surface_host.is_attached()
+
+    fn is_paused() -> bool:
+        self.surface_host.is_paused()
+
+    fn provenance() -> AndroidSurfaceProvenance:
+        self.surface_host.current_provenance()
+
+    me shutdown():
+        self.surface_host.shutdown()
+
+export AndroidVulkanGuiHost

@@ -1,0 +1,531 @@
+#!/bin/sh
+# Prove that Clang's hosted SimpleOS SSP output has a real libc owner and that
+# the shipped failure handler terminates instead of returning.
+#
+# Usage:
+#   sh scripts/check/check-simpleos-ssp-linkage.shs [--root DIR]
+#   sh scripts/check/check-simpleos-ssp-linkage.shs --selftest
+#
+# Verdict (last stdout line):
+#   PASS  — <n> SimpleOS SSP linkage check(s) passed (...)     exit 0
+#   FAIL  — <reason>                                           exit 1
+#   ERROR — nothing was checked (<reason>)                     exit 2
+set -u
+
+_self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+_self_root=$(CDPATH= cd -- "$_self_dir/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_self_root/scripts/lib/host.shs"
+
+ROOT=${ROOT_DIR:-}
+mode=run
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }
+            ROOT=$2; shift 2 ;;
+        --root=*)
+            ROOT=${1#--root=}; shift ;;
+        --selftest)
+            mode=selftest; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2 ;;
+    esac
+done
+
+if [ -z "$ROOT" ]; then
+    if [ -n "${TRUSTED_GATE_CANDIDATE_DATA_ROOT:-}" ]; then
+        ROOT=$TRUSTED_GATE_CANDIDATE_DATA_ROOT
+    else
+        ROOT=$_self_root
+    fi
+fi
+
+error_exit() {
+    printf 'ERROR — nothing was checked (%s)\n' "$*"
+    exit 2
+}
+
+fail_exit() {
+    printf 'FAIL — %s\n' "$*"
+    exit 1
+}
+
+now_secs() {
+    if command -v perl >/dev/null 2>&1; then
+        perl -MTime::HiRes=time -e 'printf "%.6f\n", time' 2>/dev/null && return 0
+    fi
+    date +%s 2>/dev/null || printf '0\n'
+}
+
+elapsed_since() {
+    _es_start=$1
+    _es_end=$2
+    awk -v s="$_es_start" -v e="$_es_end" 'BEGIN { d = e - s; if (d < 0) d = 0; printf "%.2f\n", d }'
+}
+
+# Portable timing + optional RSS runner.
+# Sets TIMING_MODE in {gnu_time, rusage, portable} and RSS_MEASURED in {1, 0}.
+init_timer() {
+    _it_work=$1
+    _it_cc=$2
+    _it_os=$3
+    _it_pref=${SIMPLE_SSP_TIMING_MODE:-auto}
+    TIME_BIN=${TIME_BIN:-/usr/bin/time}
+    TIMING_MODE=portable
+    RSS_MEASURED=0
+
+    case "$_it_pref" in
+        portable)
+            return 0
+            ;;
+        gnu_time|rusage|auto) ;;
+        *)
+            return 2 ;;
+    esac
+
+    if [ "$_it_pref" = "auto" ] || [ "$_it_pref" = "gnu_time" ]; then
+        if [ -x "$TIME_BIN" ] && "$TIME_BIN" -f '%e %M' -o "$_it_work/time-probe.txt" true >/dev/null 2>&1; then
+            read -r _tp_e _tp_m < "$_it_work/time-probe.txt" 2>/dev/null || { _tp_e=""; _tp_m=""; }
+            case "$_tp_e:$_tp_m" in
+                [0-9]*:[0-9]*)
+                    case "$_tp_m" in
+                        *[!0-9]*) ;;
+                        *)
+                            TIMING_MODE=gnu_time
+                            RSS_MEASURED=1
+                            return 0
+                            ;;
+                    esac
+                    ;;
+            esac
+        fi
+        [ "$_it_pref" = "gnu_time" ] && return 1
+    fi
+
+    if [ "$_it_pref" = "auto" ] || [ "$_it_pref" = "rusage" ]; then
+        if [ "$_it_os" != "windows" ]; then
+            cat > "$_it_work/rusage-run.c" <<'EOF'
+#include <stdio.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    struct timeval start, end;
+    struct rusage usage;
+    int status = 0;
+    if (argc < 3) return 125;
+    gettimeofday(&start, 0);
+    pid_t child = fork();
+    if (child < 0) return 125;
+    if (child == 0) { execvp(argv[2], argv + 2); _exit(127); }
+    if (wait4(child, &status, 0, &usage) != child) return 125;
+    gettimeofday(&end, 0);
+    long rss_kib = usage.ru_maxrss;
+#ifdef __APPLE__
+    rss_kib /= 1024;
+#endif
+    FILE *out = fopen(argv[1], "w");
+    if (!out) return 125;
+    fprintf(out, "%.2f %ld\n", (double)(end.tv_sec - start.tv_sec) +
+            (double)(end.tv_usec - start.tv_usec) / 1e6, rss_kib);
+    if (fclose(out) != 0) return 125;
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return WEXITSTATUS(status);
+}
+EOF
+            if "$_it_cc" -O2 "$_it_work/rusage-run.c" -o "$_it_work/rusage-run" >/dev/null 2>&1; then
+                TIMING_MODE=rusage
+                RSS_MEASURED=1
+                return 0
+            fi
+        fi
+        [ "$_it_pref" = "rusage" ] && return 1
+    fi
+
+    TIMING_MODE=portable
+    RSS_MEASURED=0
+    return 0
+}
+
+measure_run() {
+    _mr_out=$1
+    _mr_work=$2
+    shift 2
+    _mr_rc=0
+    case "$TIMING_MODE" in
+        gnu_time)
+            "$TIME_BIN" -f '%e %M' -o "$_mr_out" "$@" || _mr_rc=$?
+            ;;
+        rusage)
+            "$_mr_work/rusage-run" "$_mr_out" "$@" || _mr_rc=$?
+            ;;
+        portable)
+            _mr_t0=$(now_secs)
+            "$@" || _mr_rc=$?
+            _mr_t1=$(now_secs)
+            _mr_dt=$(elapsed_since "$_mr_t0" "$_mr_t1")
+            printf '%s unavailable\n' "$_mr_dt" > "$_mr_out"
+            ;;
+    esac
+    return "$_mr_rc"
+}
+
+is_uint() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+run_linkage_check() {
+    _rl_root=$1
+    [ -d "$_rl_root" ] || error_exit "invalid root directory: $_rl_root"
+    [ -f "$_rl_root/src/os/libc/simpleos_cxxabi.c" ] && [ -r "$_rl_root/src/os/libc/simpleos_cxxabi.c" ] ||
+        error_exit "missing SimpleOS libc source: $_rl_root/src/os/libc/simpleos_cxxabi.c"
+    [ -d "$_rl_root/src/os/libc/include" ] ||
+        error_exit "missing SimpleOS libc include dir: $_rl_root/src/os/libc/include"
+
+    CC=${CLANG:-clang}
+    NM=${LLVM_NM:-llvm-nm}
+    LD=${LD_LLD:-ld.lld}
+
+    command -v "$CC" >/dev/null 2>&1 || error_exit "missing required compiler tool: $CC"
+    command -v "$NM" >/dev/null 2>&1 || error_exit "missing required symbol tool: $NM"
+    command -v "$LD" >/dev/null 2>&1 || error_exit "missing required linker tool: $LD"
+
+    HOST_OS_VAL=$(host_os 2>/dev/null || printf unknown)
+    EXE_SUFFIX=$(host_exe_suffix 2>/dev/null || printf '')
+
+    WORK=$(mktemp -d) || error_exit "mktemp failed"
+    trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+    init_timer "$WORK" "$CC" "$HOST_OS_VAL" || error_exit "requested timing mode ${SIMPLE_SSP_TIMING_MODE:-auto} unavailable"
+
+    cat > "$WORK/probe.c" <<'EOF'
+extern void escape(void *);
+int protected_probe(int value) {
+    char buffer[64];
+    buffer[0] = (char)value;
+    escape(buffer);
+    return buffer[0];
+}
+EOF
+
+    cat > "$WORK/stubs.c" <<'EOF'
+typedef unsigned long size_t;
+int protected_probe(int value);
+long write(int fd, const void *buffer, size_t count) {
+    (void)fd; (void)buffer; return (long)count;
+}
+void abort(void) { for (;;) {} }
+void escape(void *pointer) { __asm__ volatile("" : : "r"(pointer) : "memory"); }
+void _start(void) { (void)protected_probe(7); }
+EOF
+
+    COMMON="--target=x86_64-unknown-simpleos -ffreestanding -nostdlib -fno-builtin -mno-red-zone -ffunction-sections -fdata-sections -O2"
+    if ! "$CC" $COMMON -fstack-protector-strong -c "$WORK/probe.c" -o "$WORK/probe.o" >"$WORK/probe-cc.log" 2>&1; then
+        if grep -Eqi 'unknown target triple|unable to create target|unsupported target|unknown target' "$WORK/probe-cc.log"; then
+            error_exit "clang lacks x86_64-unknown-simpleos target support ($CC)"
+        fi
+        cat "$WORK/probe-cc.log" >&2
+        fail_exit "failed to compile SimpleOS SSP probe.c"
+    fi
+    [ -s "$WORK/probe.o" ] || fail_exit "probe.o missing or empty"
+
+    "$CC" $COMMON -fno-stack-protector -c "$WORK/probe.c" -o "$WORK/probe-baseline.o" >"$WORK/baseline-cc.log" 2>&1 || {
+        cat "$WORK/baseline-cc.log" >&2
+        fail_exit "failed to compile baseline probe.c"
+    }
+    "$CC" $COMMON -fno-stack-protector -c "$WORK/stubs.c" -o "$WORK/stubs.o" >"$WORK/stubs-cc.log" 2>&1 || {
+        cat "$WORK/stubs-cc.log" >&2
+        fail_exit "failed to compile SimpleOS stubs.c"
+    }
+    "$CC" --target=x86_64-unknown-none-elf -ffreestanding -nostdlib -fno-builtin \
+        -mno-red-zone -fno-stack-protector -ffunction-sections -fdata-sections -O2 \
+        -I "$_rl_root/src/os/libc/include" -c "$_rl_root/src/os/libc/simpleos_cxxabi.c" \
+        -o "$WORK/simpleos_cxxabi.o" >"$WORK/cxxabi-cc.log" 2>&1 || {
+        cat "$WORK/cxxabi-cc.log" >&2
+        fail_exit "failed to compile simpleos_cxxabi.c for x86_64-unknown-none-elf"
+    }
+
+    undefined=$("$NM" --undefined-only "$WORK/probe.o" 2>"$WORK/nm-undef.log") || {
+        cat "$WORK/nm-undef.log" >&2
+        fail_exit "llvm-nm failed inspecting probe.o"
+    }
+    printf '%s\n' "$undefined" | grep -q '__stack_chk_fail' ||
+        fail_exit "probe.o missing undefined __stack_chk_fail under -fstack-protector-strong"
+    printf '%s\n' "$undefined" | grep -q '__stack_chk_guard' ||
+        fail_exit "probe.o missing undefined __stack_chk_guard under -fstack-protector-strong"
+
+    if "$LD" --gc-sections -e _start "$WORK/probe.o" "$WORK/stubs.o" \
+        -o "$WORK/missing-runtime.elf" >"$WORK/negative.log" 2>&1; then
+        fail_exit "SSP probe linked without the SimpleOS stack runtime"
+    fi
+
+    measure_run "$WORK/baseline-time.txt" "$WORK" \
+        "$LD" --gc-sections -e _start "$WORK/probe-baseline.o" "$WORK/stubs.o" \
+        -o "$WORK/baseline.elf" >"$WORK/baseline-ld.log" 2>&1 || {
+        cat "$WORK/baseline-ld.log" >&2
+        fail_exit "baseline ELF link failed"
+    }
+
+    measure_run "$WORK/ssp-time.txt" "$WORK" \
+        "$LD" --gc-sections -e _start "$WORK/probe.o" "$WORK/stubs.o" \
+        "$WORK/simpleos_cxxabi.o" -o "$WORK/with-runtime.elf" >"$WORK/ssp-ld.log" 2>&1 || {
+        cat "$WORK/ssp-ld.log" >&2
+        fail_exit "SSP ELF link with simpleos_cxxabi.o failed"
+    }
+
+    defined=$("$NM" --defined-only "$WORK/with-runtime.elf" 2>"$WORK/nm-def.log") || {
+        cat "$WORK/nm-def.log" >&2
+        fail_exit "llvm-nm failed inspecting with-runtime.elf"
+    }
+    printf '%s\n' "$defined" | grep -q '__stack_chk_fail' ||
+        fail_exit "linked ELF missing defined __stack_chk_fail"
+    printf '%s\n' "$defined" | grep -q '__stack_chk_guard' ||
+        fail_exit "linked ELF missing defined __stack_chk_guard"
+
+    baseline_size=$(wc -c < "$WORK/baseline.elf" | tr -d ' ')
+    ssp_size=$(wc -c < "$WORK/with-runtime.elf" | tr -d ' ')
+    is_uint "$baseline_size" || fail_exit "invalid baseline ELF size: $baseline_size"
+    is_uint "$ssp_size" || fail_exit "invalid SSP ELF size: $ssp_size"
+    size_delta=$((ssp_size - baseline_size))
+    [ "$size_delta" -le 4096 ] ||
+        fail_exit "SSP ELF size delta ${size_delta} bytes exceeds 4096-byte budget"
+
+    read -r baseline_elapsed baseline_rss < "$WORK/baseline-time.txt"
+    read -r ssp_elapsed ssp_rss < "$WORK/ssp-time.txt"
+    if [ "$RSS_MEASURED" -eq 1 ]; then
+        is_uint "$baseline_rss" || error_exit "invalid baseline link RSS reading: $baseline_rss"
+        is_uint "$ssp_rss" || error_exit "invalid SSP link RSS reading: $ssp_rss"
+        [ "$ssp_rss" -le $((baseline_rss + 32768)) ] ||
+            fail_exit "SSP link max RSS ${ssp_rss} KiB exceeds baseline+32768 (${baseline_rss})"
+    fi
+
+    # Host execution of the shipped failure handler: prove __stack_chk_fail
+    # prints the diagnostic and terminates abnormally instead of returning.
+    if [ "$HOST_OS_VAL" = "windows" ]; then
+        cat > "$WORK/fail-main.c" <<'EOF'
+extern void __stack_chk_fail(void);
+void *stderr = 0;
+long simpleos_syscall(long number, long a, long b, long c) {
+    (void)number; (void)a; (void)b; (void)c; return -1;
+}
+int main(void) { __stack_chk_fail(); return 0; }
+EOF
+        "$CC" -D__dso_handle=simpleos_test_dso_handle \
+            -Datexit=simpleos_test_atexit -D_Exit=simpleos_test_Exit \
+            -ffunction-sections -fdata-sections -O2 -fno-stack-protector \
+            -I "$_rl_root/src/os/libc/include" -c "$_rl_root/src/os/libc/simpleos_cxxabi.c" \
+            -o "$WORK/host-cxxabi.o" >"$WORK/host-cxxabi.log" 2>&1 || {
+            cat "$WORK/host-cxxabi.log" >&2
+            fail_exit "failed to compile host simpleos_cxxabi.c"
+        }
+        "$CC" -ffunction-sections -fdata-sections -O2 -fno-stack-protector \
+            -c "$WORK/fail-main.c" -o "$WORK/fail-main.o" >"$WORK/host-main.log" 2>&1 || {
+            cat "$WORK/host-main.log" >&2
+            fail_exit "failed to compile host fail-main.c"
+        }
+        "$CC" -Wl,-opt:ref "$WORK/fail-main.o" "$WORK/host-cxxabi.o" \
+            -o "$WORK/fail-runtime$EXE_SUFFIX" >"$WORK/host-link.log" 2>&1 || {
+            cat "$WORK/host-link.log" >&2
+            fail_exit "failed to link host fail-runtime"
+        }
+    else
+        cat > "$WORK/fail-main.c" <<'EOF'
+extern void __stack_chk_fail(void);
+long simpleos_syscall(long number, long a, long b, long c) {
+    (void)number; (void)a; (void)b; (void)c; return -1;
+}
+int main(void) { __stack_chk_fail(); return 0; }
+EOF
+        "$CC" -D__dso_handle=simpleos_test_dso_handle \
+            -ffunction-sections -fdata-sections -O2 -fno-stack-protector \
+            -I "$_rl_root/src/os/libc/include" -c "$_rl_root/src/os/libc/simpleos_cxxabi.c" \
+            -o "$WORK/host-cxxabi.o" >"$WORK/host-cxxabi.log" 2>&1 || {
+            cat "$WORK/host-cxxabi.log" >&2
+            fail_exit "failed to compile host simpleos_cxxabi.c"
+        }
+        "$CC" -ffunction-sections -fdata-sections -O2 -fno-stack-protector \
+            -c "$WORK/fail-main.c" -o "$WORK/fail-main.o" >"$WORK/host-main.log" 2>&1 || {
+            cat "$WORK/host-main.log" >&2
+            fail_exit "failed to compile host fail-main.c"
+        }
+        _gc_flag="-Wl,--gc-sections"
+        [ "$HOST_OS_VAL" = "macos" ] && _gc_flag="-Wl,-dead_strip"
+        "$CC" "$_gc_flag" "$WORK/fail-main.o" "$WORK/host-cxxabi.o" \
+            -o "$WORK/fail-runtime$EXE_SUFFIX" >"$WORK/host-link.log" 2>&1 || {
+            cat "$WORK/host-link.log" >&2
+            fail_exit "failed to link host fail-runtime"
+        }
+    fi
+
+    runtime_status=0
+    (ulimit -c 0 2>/dev/null || true; measure_run "$WORK/runtime-time.txt" "$WORK" \
+        "$WORK/fail-runtime$EXE_SUFFIX" >"$WORK/runtime.out" 2>"$WORK/runtime.err") || runtime_status=$?
+
+    if [ "$HOST_OS_VAL" = "windows" ]; then
+        [ "$runtime_status" -ne 0 ] ||
+            fail_exit "__stack_chk_fail returned normally (status=0) instead of terminating"
+    else
+        [ "$runtime_status" -eq 134 ] ||
+            fail_exit "__stack_chk_fail exited with status=$runtime_status (expected 134 SIGABRT)"
+    fi
+    grep -Fq 'stack smashing detected' "$WORK/runtime.err" ||
+        fail_exit "__stack_chk_fail did not emit stack smashing diagnostic"
+
+    runtime_metrics=$(tail -n 1 "$WORK/runtime-time.txt")
+    runtime_elapsed=${runtime_metrics% *}
+    runtime_rss=${runtime_metrics#* }
+    if [ "$RSS_MEASURED" -eq 1 ]; then
+        is_uint "$runtime_rss" || error_exit "invalid handler max RSS reading: $runtime_rss"
+        [ "$runtime_rss" -le 32768 ] ||
+            fail_exit "handler max RSS ${runtime_rss} KiB exceeds 32768 KiB"
+    fi
+
+    printf 'negative_link=rejected\n'
+    printf 'ssp_symbols=__stack_chk_guard,__stack_chk_fail\n'
+    printf 'handler_exit_status=%s\n' "$runtime_status"
+    printf 'timing_mode=%s rss_measured=%s\n' "$TIMING_MODE" "$RSS_MEASURED"
+    printf 'baseline_size_bytes=%s ssp_size_bytes=%s delta_bytes=%s\n' \
+        "$baseline_size" "$ssp_size" "$size_delta"
+    printf 'baseline_link_elapsed_s=%s baseline_link_max_rss_kib=%s\n' \
+        "$baseline_elapsed" "$baseline_rss"
+    printf 'ssp_link_elapsed_s=%s ssp_link_max_rss_kib=%s\n' "$ssp_elapsed" "$ssp_rss"
+    printf 'handler_startup_elapsed_s=%s handler_max_rss_kib=%s\n' \
+        "$runtime_elapsed" "$runtime_rss"
+    printf 'PASS — 5 SimpleOS SSP linkage check(s) passed (delta=%sB, handler_status=%s, timing=%s)\n' \
+        "$size_delta" "$runtime_status" "$TIMING_MODE"
+    exit 0
+}
+
+run_selftest() {
+    _st=$(mktemp -d) || error_exit "selftest mktemp failed"
+    trap 'rm -rf "$_st"' EXIT HUP INT TERM
+
+    mkdir -p "$_st/repo/src/os/libc/include" "$_st/bin"
+    printf 'void __stack_chk_fail(void) {}\n' > "$_st/repo/src/os/libc/simpleos_cxxabi.c"
+
+    cat > "$_st/bin/fake-clang" <<'EOF'
+#!/bin/sh
+out=""
+next_is_out=0
+mode="ok"
+for a in "$@"; do
+    if [ "$next_is_out" -eq 1 ]; then
+        out=$a; next_is_out=0; continue
+    fi
+    case "$a" in
+        -o) next_is_out=1 ;;
+        -fstack-protector-strong) mode="ssp" ;;
+        -fno-stack-protector) mode="nossp" ;;
+    esac
+done
+case "$out" in
+    *fail-runtime*)
+        cat > "$out" <<'RUNEOF'
+#!/bin/sh
+echo "*** stack smashing detected ***" >&2
+exit 134
+RUNEOF
+        chmod +x "$out"
+        exit 0
+        ;;
+esac
+printf '%s\n' "$mode" > "$out"
+exit 0
+EOF
+    cat > "$_st/bin/fake-nm" <<'EOF'
+#!/bin/sh
+flag=$1
+file=$2
+if [ "$flag" = "--undefined-only" ]; then
+    mode=$(cat "$file" 2>/dev/null || printf '')
+    if [ "$mode" = "ssp" ]; then
+        printf '                 U __stack_chk_fail\n                 U __stack_chk_guard\n'
+    fi
+    exit 0
+fi
+if [ "$flag" = "--defined-only" ]; then
+    if grep -Fq 'with-runtime' "$file" 2>/dev/null; then
+        printf '0000000000001000 T __stack_chk_fail\n0000000000002000 D __stack_chk_guard\n'
+    fi
+    exit 0
+fi
+exit 1
+EOF
+    cat > "$_st/bin/fake-ld" <<'EOF'
+#!/bin/sh
+out=""
+next_is_out=0
+has_cxxabi=0
+for a in "$@"; do
+    if [ "$next_is_out" -eq 1 ]; then
+        out=$a; next_is_out=0; continue
+    fi
+    case "$a" in
+        -o) next_is_out=1 ;;
+        *simpleos_cxxabi.o) has_cxxabi=1 ;;
+    esac
+done
+case "$out" in
+    *missing-runtime.elf)
+        [ "$has_cxxabi" -eq 1 ] && exit 0
+        exit 1
+        ;;
+    *baseline.elf)
+        printf '0123456789' > "$out"
+        exit 0
+        ;;
+    *with-runtime.elf)
+        printf 'with-runtime-0123456789' > "$out"
+        exit 0
+        ;;
+esac
+exit 1
+EOF
+    chmod +x "$_st/bin/fake-clang" "$_st/bin/fake-nm" "$_st/bin/fake-ld"
+
+    # 1. PASS fixture (portable timer fallback)
+    _rc=0
+    CLANG="$_st/bin/fake-clang" LLVM_NM="$_st/bin/fake-nm" LD_LLD="$_st/bin/fake-ld" \
+        SIMPLE_SSP_TIMING_MODE=portable \
+        sh "$0" --root "$_st/repo" >"$_st/pass.out" 2>"$_st/pass.err" || _rc=$?
+    [ "$_rc" -eq 0 ] || fail_exit "selftest PASS fixture returned rc=$_rc"
+    tail -n 1 "$_st/pass.out" | grep -Fq 'PASS — ' ||
+        fail_exit "selftest PASS fixture lacked canonical PASS verdict"
+
+    # 2. FAIL fixture (sabotaged nm omits __stack_chk_fail)
+    cat > "$_st/bin/bad-nm" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod +x "$_st/bin/bad-nm"
+    _rc=0
+    CLANG="$_st/bin/fake-clang" LLVM_NM="$_st/bin/bad-nm" LD_LLD="$_st/bin/fake-ld" \
+        SIMPLE_SSP_TIMING_MODE=portable \
+        sh "$0" --root "$_st/repo" >"$_st/fail.out" 2>"$_st/fail.err" || _rc=$?
+    [ "$_rc" -eq 1 ] || fail_exit "selftest FAIL fixture returned rc=$_rc (expected 1)"
+    tail -n 1 "$_st/fail.out" | grep -Fq 'FAIL — ' ||
+        fail_exit "selftest FAIL fixture lacked canonical FAIL verdict"
+
+    # 3. ERROR fixture (missing tool)
+    _rc=0
+    CLANG="$_st/bin/fake-clang" LLVM_NM="$_st/bin/does-not-exist-nm" LD_LLD="$_st/bin/fake-ld" \
+        SIMPLE_SSP_TIMING_MODE=portable \
+        sh "$0" --root "$_st/repo" >"$_st/err.out" 2>"$_st/err.err" || _rc=$?
+    [ "$_rc" -eq 2 ] || fail_exit "selftest ERROR fixture returned rc=$_rc (expected 2)"
+    tail -n 1 "$_st/err.out" | grep -Fq 'ERROR — nothing was checked' ||
+        fail_exit "selftest ERROR fixture lacked canonical ERROR verdict"
+
+    printf 'PASS — selftest 3 fixture(s) checked\n'
+    exit 0
+}
+
+if [ "$mode" = "selftest" ]; then
+    run_selftest
+fi
+
+run_linkage_check "$ROOT"

@@ -1,0 +1,1074 @@
+# Persistent package/module index for explicit-closure compilation.
+#
+# This module owns immutable index generations only. It never discovers source
+# roots and never falls back to a recursive scan. Callers must rebuild the index
+# explicitly when admission returns a non-`ok` reason.
+
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+use compiler.driver.cache.package_index_semantic_transition.{
+    package_index_transition_stage_v1
+}
+use std.common.crypto.sha256.{sha256_text}
+# Byte-wise order: native text relational operators compare tagged addresses.
+use compiler.driver.scv.compile_source_inventory_core.{
+    compile_source_inventory_identity_cmp_v1,
+    compile_source_inventory_path_valid_v1
+}
+use std.io_runtime.{dir_list_or_empty}
+use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, file_exists}
+use std.nogc_sync_mut.sffi.fs.{file_create_excl}
+
+extern fn rt_file_rename(from_path: text, to_path: text) -> bool
+extern fn rt_file_delete(path: text) -> bool
+extern fn rt_file_is_regular_no_follow(path: text) -> bool
+@unsafe(reason: "Persistent package/module index for explicit-closure compilation.; contract: the requested text, empty when unavailable", capabilities: [ffi])
+extern fn rt_file_read_regular_no_follow_bounded(
+    path: text, max_bytes: i64
+) -> text?
+extern fn rt_file_size(path: text) -> i64
+extern fn rt_dir_create_all(path: text) -> bool
+
+val PACKAGE_MODULE_INDEX_SCHEMA_V1: i64 = 1
+pub val PACKAGE_MODULE_INDEX_SCHEMA_V2: i64 = 2
+val PACKAGE_MODULE_INDEX_SCHEMA_V3: i64 = 3
+val PACKAGE_MODULE_INDEX_SCHEMA_V4: i64 = 4
+val PACKAGE_MODULE_INDEX_MAX_BYTES_V1: i64 = 256 * 1024 * 1024
+
+struct PackageModuleIndexEntryV1:
+    package_identity: text
+    module_identity: text
+    source_identity: text
+    source_digest: text
+    smf_metadata_digest: text
+    export_digest: text
+    abi_digest: text
+    initializer_digest: text
+    provider_digest: text
+    action_digest: text
+    manifest_digest: text
+    scc_identity: text
+    direct_imports: [text]
+    reverse_dependents: [text]
+    # V4 binds cache reuse to the generated source bytes recorded in TLDR.
+    # Empty only on V1-V3 rows decoded for conservative migration.
+    generated_source_digest: text = ""
+
+struct PackageModuleIndexGenerationV1:
+    schema_version: i64
+    producer_digest: text
+    root_generation: text
+    scv_revision_id: text
+    scv_commit_id: text
+    scv_tree_id: text
+    inventory_digest: text
+    entries: [PackageModuleIndexEntryV1]
+    # V2 graph generations bind the compiler configuration variant. V1
+    # snapshot-only bindings remain readable during migration.
+    variant_digest: text = ""
+    # V3 binds one reached entry closure to a full frozen inventory digest.
+    # Empty for V1 bindings and V2 complete-inventory graphs.
+    scope_entry_source_identity: text = ""
+
+struct PackageModuleIndexReadV1:
+    valid: bool
+    reason: text
+    digest: text
+    generation: PackageModuleIndexGenerationV1?
+
+struct PackageModuleInvalidationV1:
+    valid: bool
+    reason: text
+    dirty_modules: [text]
+    dirty_packages: [text]
+    package_schedule: [text]
+
+struct PackageModuleChangeV1:
+    module_identity: text
+    content_changed: bool
+    export_changed: bool
+    abi_changed: bool
+    initializer_changed: bool
+    provider_changed: bool
+    generated_changed: bool = false
+
+type PersistentSmfPackageIndexV1 = PackageModuleIndexGenerationV1
+
+fn package_module_index_text_valid_v1(value: text) -> bool:
+    value != "" and not value.contains("\n") and not value.contains("\r")
+
+fn package_module_index_digest_valid_v1(value: text) -> bool:
+    if value.byte_len() != 64:
+        return false
+    # Byte codes, not text `>=`/`<=` on one-character strings: native
+    # bootstrap text relational operators compare tagged addresses, so every
+    # digest was rejected and package_module_index_publish_v1 could never
+    # encode a generation (package-index:publish-failed, 2026-09-25).
+    var index = 0
+    while index < 64:
+        val code = value.byte_at(index) as i64
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
+            return false
+        index = index + 1
+    true
+
+fn package_module_index_read_file_v1(path: text, max_bytes: i64) -> text?:
+    if max_bytes <= 0 or not rt_file_is_regular_no_follow(path):
+        return None
+    val extent = rt_file_size(path)
+    if extent <= 0 or extent > max_bytes:
+        return None
+    # `?? ""` + length check, not `x == nil or x!.len()` (native Option-box
+    # unwrap inside an `or` operand). extent > 0, so "" still returns nil.
+    val content = unsafe(capabilities: [ffi]):
+        rt_file_read_regular_no_follow_bounded(path, extent) ?? ""
+    if content.len() != extent:
+        return None
+    Some(content)
+
+fn package_module_index_sorted_unique_v1(values: [text]) -> [text]:
+    val sorted = canonical_identity_sort_texts(values)
+    var result: [text] = []
+    for value in sorted:
+        if not package_module_index_text_valid_v1(value):
+            return []
+        if result.len() == 0 or result[result.len() - 1] != value:
+            result = result.push(value)
+    result
+
+fn package_module_index_frame_v1(value: text) -> text:
+    "{value.byte_len()}:{value}"
+
+fn package_module_index_frame_read_v1(value: text, start: i64) -> (text, i64)?:
+    val total_len = value.byte_len()
+    if start < 0 or start >= total_len:
+        return None
+    var colon_pos = start
+    while colon_pos < total_len and value.byte_at(colon_pos) != 58:
+        colon_pos = colon_pos + 1
+    if colon_pos <= start or colon_pos >= total_len:
+        return None
+    val digits = value.substring(start, colon_pos)
+    val extent = digits.to_int() ?? -1
+    if extent < 0 or "{extent}" != digits:
+        return None
+    val body_start = colon_pos + 1
+    val body_end = body_start + extent
+    if body_end > total_len:
+        return None
+    Some((value.substring(body_start, body_end), body_end))
+
+fn package_module_index_list_encode_v1(values: [text]) -> text:
+    val canonical = package_module_index_sorted_unique_v1(values)
+    if values.len() > 0 and canonical.len() == 0:
+        return ""
+    var parts: [text] = ["{canonical.len()};"]
+    for value in canonical:
+        parts.push(package_module_index_frame_v1(value))
+    parts.join("")
+
+fn package_module_index_list_decode_v1(value: text) -> [text]?:
+    val semicolon = value.index_of(";")
+    if semicolon <= 0:
+        return None
+    val count_text = value.substring(0, semicolon)
+    val count = count_text.to_int() ?? -1
+    if count < 0 or "{count}" != count_text:
+        return None
+    var result: [text] = []
+    var cursor = semicolon + 1
+    var index = 0
+    while index < count:
+        val item = package_module_index_frame_read_v1(value, cursor)
+        if item.is_none():
+            return None
+        val pair = item!
+        if not package_module_index_text_valid_v1(pair.0):
+            return None
+        result = result.push(pair.0)
+        cursor = pair.1
+        index = index + 1
+    if cursor != value.byte_len():
+        return None
+    val canonical = package_module_index_sorted_unique_v1(result)
+    if canonical.len() != result.len():
+        return None
+    var position = 0
+    while position < result.len():
+        if result[position] != canonical[position]:
+            return None
+        position = position + 1
+    Some(result)
+
+fn _package_module_index_entry_encode_v1(
+    entry: PackageModuleIndexEntryV1, include_generated: bool
+) -> text:
+    if include_generated:
+        if not package_module_index_digest_valid_v1(
+                entry.generated_source_digest):
+            return ""
+    elif entry.generated_source_digest != "":
+        return ""
+    val imports = package_module_index_list_encode_v1(entry.direct_imports)
+    val dependents = package_module_index_list_encode_v1(entry.reverse_dependents)
+    if imports == "" or dependents == "":
+        return ""
+    var fields: [text] = [
+        entry.package_identity,
+        entry.module_identity,
+        entry.source_identity,
+        entry.source_digest,
+        entry.smf_metadata_digest,
+        entry.export_digest,
+        entry.abi_digest,
+        entry.initializer_digest,
+        entry.provider_digest,
+        entry.action_digest,
+        entry.manifest_digest,
+        entry.scc_identity,
+        imports,
+        dependents
+    ]
+    if include_generated:
+        fields.push(entry.generated_source_digest)
+    var parts: [text] = []
+    for field in fields:
+        if not package_module_index_text_valid_v1(field):
+            return ""
+        parts.push(package_module_index_frame_v1(field))
+    parts.join("")
+
+fn package_module_index_entry_encode_v1(entry: PackageModuleIndexEntryV1) -> text:
+    _package_module_index_entry_encode_v1(entry, false)
+
+fn package_module_index_entry_encode_v4(entry: PackageModuleIndexEntryV1) -> text:
+    _package_module_index_entry_encode_v1(entry, true)
+
+fn _package_module_index_entry_decode(
+    line: text, include_generated: bool
+) -> PackageModuleIndexEntryV1?:
+    var fields: [text] = []
+    var cursor = 0
+    var index = 0
+    val expected_fields = if include_generated: 15 else: 14
+    while index < expected_fields:
+        val field = package_module_index_frame_read_v1(line, cursor)
+        if field.is_none():
+            return None
+        fields = fields.push(field!.0)
+        cursor = field!.1
+        index = index + 1
+    if cursor != line.len():
+        return None
+    val imports = package_module_index_list_decode_v1(fields[12])
+    val dependents = package_module_index_list_decode_v1(fields[13])
+    if imports.is_none() or dependents.is_none():
+        return None
+    Some(PackageModuleIndexEntryV1(
+        package_identity: fields[0],
+        module_identity: fields[1],
+        source_identity: fields[2],
+        source_digest: fields[3],
+        smf_metadata_digest: fields[4],
+        export_digest: fields[5],
+        abi_digest: fields[6],
+        initializer_digest: fields[7],
+        provider_digest: fields[8],
+        action_digest: fields[9],
+        manifest_digest: fields[10],
+        scc_identity: fields[11],
+        direct_imports: imports!,
+        reverse_dependents: dependents!,
+        generated_source_digest: if include_generated: fields[14] else: ""
+    ))
+
+fn package_module_index_entry_decode_v1(line: text) -> PackageModuleIndexEntryV1?:
+    _package_module_index_entry_decode(line, false)
+
+fn package_module_index_entry_decode_v4(line: text) -> PackageModuleIndexEntryV1?:
+    _package_module_index_entry_decode(line, true)
+
+fn package_module_index_entry_valid_v1(entry: PackageModuleIndexEntryV1) -> bool:
+    if (not package_module_index_text_valid_v1(entry.package_identity) or
+            not package_module_index_text_valid_v1(entry.module_identity) or
+            not package_module_index_text_valid_v1(entry.source_identity) or
+            not package_module_index_text_valid_v1(entry.scc_identity)):
+        return false
+    if (not package_module_index_digest_valid_v1(entry.source_digest) or
+            not package_module_index_digest_valid_v1(entry.smf_metadata_digest) or
+            not package_module_index_digest_valid_v1(entry.export_digest) or
+            not package_module_index_digest_valid_v1(entry.abi_digest) or
+            not package_module_index_digest_valid_v1(entry.initializer_digest) or
+            not package_module_index_digest_valid_v1(entry.provider_digest) or
+            not package_module_index_digest_valid_v1(entry.action_digest) or
+            not package_module_index_digest_valid_v1(entry.manifest_digest)):
+        return false
+    val imports = package_module_index_sorted_unique_v1(entry.direct_imports)
+    val dependents = package_module_index_sorted_unique_v1(entry.reverse_dependents)
+    if imports.len() != entry.direct_imports.len() or dependents.len() != entry.reverse_dependents.len():
+        return false
+    var index = 0
+    while index < imports.len():
+        if imports[index] != entry.direct_imports[index] or imports[index] == entry.module_identity:
+            return false
+        index = index + 1
+    index = 0
+    while index < dependents.len():
+        if dependents[index] != entry.reverse_dependents[index] or dependents[index] == entry.module_identity:
+            return false
+        index = index + 1
+    true
+
+fn package_module_index_find_v1(
+    generation: PackageModuleIndexGenerationV1, module_identity: text
+) -> PackageModuleIndexEntryV1?:
+    # Valid generations are ordered by module identity.  Admission,
+    # invalidation, SCC scheduling, and dependency validation all perform
+    # repeated lookups, so a linear scan makes warm planning quadratic in the
+    # module count.  Keep persistent storage ordered and resolve in O(log n).
+    var low: i64 = 0
+    var high: i64 = generation.entries.len()
+    while low < high:
+        val middle = low + (high - low) / 2
+        val entry = generation.entries[middle]
+        val order = compile_source_inventory_identity_cmp_v1(entry.module_identity, module_identity)
+        if order < 0:
+            low = middle + 1
+        elif order > 0:
+            high = middle
+        else:
+            return Some(entry)
+    None
+
+fn package_module_index_entry_action_digest_v1(
+    generation: PackageModuleIndexGenerationV1,
+    entry: PackageModuleIndexEntryV1
+) -> text:
+    val imports = package_module_index_list_encode_v1(entry.direct_imports)
+    if imports == "":
+        return ""
+    val parts: [text] = [
+        "simple/package-module-action/v1",
+        generation.producer_digest,
+        generation.root_generation,
+        generation.scv_revision_id,
+        generation.scv_commit_id,
+        generation.scv_tree_id,
+        generation.inventory_digest,
+        entry.package_identity,
+        entry.module_identity,
+        entry.source_identity,
+        entry.source_digest,
+        entry.smf_metadata_digest,
+        entry.export_digest,
+        entry.abi_digest,
+        entry.initializer_digest,
+        entry.provider_digest,
+        entry.manifest_digest,
+        entry.scc_identity,
+        imports
+    ]
+    val prefix = if generation.schema_version >= PACKAGE_MODULE_INDEX_SCHEMA_V2:
+        package_module_index_frame_v1(generation.variant_digest)
+    else:
+        ""
+    var encoded_parts: [text] = [prefix]
+    if generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V3:
+        encoded_parts.push(package_module_index_frame_v1(
+            generation.scope_entry_source_identity))
+    elif (generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V4 and
+            generation.scope_entry_source_identity != ""):
+        encoded_parts.push(package_module_index_frame_v1(
+            generation.scope_entry_source_identity))
+    if generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V4:
+        encoded_parts.push(package_module_index_frame_v1(
+            entry.generated_source_digest))
+    for part in parts:
+        encoded_parts.push(package_module_index_frame_v1(part))
+    sha256_text(encoded_parts.join(""))
+
+fn package_module_index_validate_v1(generation: PackageModuleIndexGenerationV1) -> text:
+    if generation.schema_version != PACKAGE_MODULE_INDEX_SCHEMA_V1 and
+            generation.schema_version != PACKAGE_MODULE_INDEX_SCHEMA_V2 and
+            generation.schema_version != PACKAGE_MODULE_INDEX_SCHEMA_V3 and
+            generation.schema_version != PACKAGE_MODULE_INDEX_SCHEMA_V4:
+        return "unsupported-schema"
+    if generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V1:
+        if generation.variant_digest != "" or
+                generation.scope_entry_source_identity != "":
+            return "legacy-variant-unexpected"
+    elif not package_module_index_digest_valid_v1(generation.variant_digest):
+        return "variant-digest-invalid"
+    if generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V2 and
+            generation.scope_entry_source_identity != "":
+        return "legacy-scope-unexpected"
+    if generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V3 and
+            (not compile_source_inventory_path_valid_v1(
+                generation.scope_entry_source_identity) or
+                not generation.scope_entry_source_identity.ends_with(".spl")):
+        return "scope-entry-invalid"
+    if (generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V4 and
+            generation.scope_entry_source_identity != "" and
+            (not compile_source_inventory_path_valid_v1(
+                generation.scope_entry_source_identity) or
+                not generation.scope_entry_source_identity.ends_with(".spl"))):
+        return "scope-entry-invalid"
+    if not package_module_index_digest_valid_v1(generation.producer_digest):
+        return "producer-digest-invalid"
+    if not package_module_index_text_valid_v1(generation.root_generation):
+        return "root-generation-invalid"
+    if (not package_module_index_text_valid_v1(generation.scv_revision_id) or
+            not package_module_index_text_valid_v1(generation.scv_commit_id) or
+            not package_module_index_text_valid_v1(generation.scv_tree_id) or
+            not package_module_index_digest_valid_v1(generation.inventory_digest)):
+        return "scv-snapshot-binding-invalid"
+    var previous = ""
+    for entry in generation.entries:
+        if not package_module_index_entry_valid_v1(entry):
+            return "entry-invalid:{entry.module_identity}"
+        if generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V4:
+            if not package_module_index_digest_valid_v1(
+                    entry.generated_source_digest):
+                return "generated-source-digest-invalid:{entry.module_identity}"
+        elif entry.generated_source_digest != "":
+            return "legacy-generated-source-digest-unexpected:{entry.module_identity}"
+        if entry.action_digest != package_module_index_entry_action_digest_v1(
+                generation, entry):
+            return "action-snapshot-binding-mismatch:{entry.module_identity}"
+        if previous != "" and compile_source_inventory_identity_cmp_v1(entry.module_identity, previous) <= 0:
+            return "entry-order-or-duplicate"
+        previous = entry.module_identity
+    for entry in generation.entries:
+        for imported in entry.direct_imports:
+            if val target = package_module_index_find_v1(generation, imported):
+                if not target.reverse_dependents.contains(entry.module_identity):
+                    return "reverse-edge-missing:{entry.module_identity}:{imported}"
+            else:
+                return "direct-import-missing:{entry.module_identity}:{imported}"
+        for dependent in entry.reverse_dependents:
+            if val target = package_module_index_find_v1(generation, dependent):
+                if not target.direct_imports.contains(entry.module_identity):
+                    return "direct-edge-missing:{entry.module_identity}:{dependent}"
+            else:
+                return "reverse-dependent-missing:{entry.module_identity}:{dependent}"
+    val scoped = generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V3 or
+        (generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V4 and
+            generation.scope_entry_source_identity != "")
+    if scoped:
+        var by_module: Dict<text, i64> = {}
+        var root_module = ""
+        var index = 0
+        while index < generation.entries.len():
+            val entry = generation.entries[index]
+            by_module[entry.module_identity] = index
+            if entry.source_identity == generation.scope_entry_source_identity:
+                if root_module != "":
+                    return "scope-entry-duplicate"
+                root_module = entry.module_identity
+            index = index + 1
+        if root_module == "":
+            return "scope-entry-missing"
+        var pending: [text] = [root_module]
+        var reached: Dict<text, bool> = {}
+        reached[root_module] = true
+        var cursor = 0
+        while cursor < pending.len():
+            val entry = generation.entries[by_module[pending[cursor]]]
+            for imported in entry.direct_imports:
+                if not reached.has(imported):
+                    reached[imported] = true
+                    pending = pending.push(imported)
+            cursor = cursor + 1
+        if pending.len() != generation.entries.len():
+            return "scope-unreachable-entry"
+    "ok"
+
+fn _package_module_index_encode_validated_v1(
+    generation: PackageModuleIndexGenerationV1
+) -> text:
+    val graph = generation.schema_version >= PACKAGE_MODULE_INDEX_SCHEMA_V2
+    val v4 = generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V4
+    val scoped = generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V3 or
+        (v4 and generation.scope_entry_source_identity != "")
+    var lines: [text] = [
+        if v4: "simple-package-module-index-v4" else:
+            if scoped: "simple-package-module-index-v3" else:
+                if graph: "simple-package-module-index-v2" else: "simple-package-module-index-v1",
+        if v4: "schema=4" else:
+            if scoped: "schema=3" else: if graph: "schema=2" else: "schema=1",
+        "producer={generation.producer_digest}",
+        "root={generation.root_generation}",
+        "scv-revision={generation.scv_revision_id}",
+        "scv-commit={generation.scv_commit_id}",
+        "scv-tree={generation.scv_tree_id}",
+        "inventory={generation.inventory_digest}"
+    ]
+    if graph:
+        lines.push("variant={generation.variant_digest}")
+    if scoped:
+        lines.push("scope-entry={generation.scope_entry_source_identity}")
+    lines.push("count={generation.entries.len()}")
+    for entry in generation.entries:
+        val encoded = if v4: package_module_index_entry_encode_v4(entry) else:
+            package_module_index_entry_encode_v1(entry)
+        if encoded == "":
+            return ""
+        lines = lines.push(encoded)
+    lines.join("\n")
+
+fn package_module_index_encode_v1(generation: PackageModuleIndexGenerationV1) -> text:
+    if package_module_index_validate_v1(generation) != "ok":
+        return ""
+    _package_module_index_encode_validated_v1(generation)
+
+fn _package_module_index_decode_with_digest_v1(
+    content: text, known_digest: text
+) -> PackageModuleIndexReadV1:
+    val lines = content.split("\n")
+    if lines.len() < 9 or (lines[0] != "simple-package-module-index-v1" and
+            lines[0] != "simple-package-module-index-v2" and
+            lines[0] != "simple-package-module-index-v3" and
+            lines[0] != "simple-package-module-index-v4"):
+        return PackageModuleIndexReadV1(false, "corrupt-header", "", None)
+    val v4 = lines[0] == "simple-package-module-index-v4"
+    val scoped = lines[0] == "simple-package-module-index-v3" or
+        (v4 and lines.len() > 9 and lines[9].starts_with("scope-entry="))
+    val graph = v4 or scoped or lines[0] == "simple-package-module-index-v2"
+    if (v4 and lines[1] != "schema=4") or
+            (scoped and not v4 and lines[1] != "schema=3") or
+            (graph and not scoped and not v4 and lines[1] != "schema=2") or
+            (not graph and lines[1] != "schema=1"):
+        return PackageModuleIndexReadV1(false, "unsupported-schema", "", None)
+    if not lines[2].starts_with("producer=") or not lines[3].starts_with("root="):
+        return PackageModuleIndexReadV1(false, "corrupt-generation", "", None)
+    val producer = lines[2].substring(9, lines[2].len())
+    val root = lines[3].substring(5, lines[3].len())
+    if (not lines[4].starts_with("scv-revision=") or
+            not lines[5].starts_with("scv-commit=") or
+            not lines[6].starts_with("scv-tree=") or
+            not lines[7].starts_with("inventory=")):
+        return PackageModuleIndexReadV1(false, "corrupt-scv-binding", "", None)
+    val scv_revision = lines[4].substring(13, lines[4].len())
+    val scv_commit = lines[5].substring(11, lines[5].len())
+    val scv_tree = lines[6].substring(9, lines[6].len())
+    val inventory = lines[7].substring(10, lines[7].len())
+    if graph and (lines.len() < 10 or not lines[8].starts_with("variant=")):
+        return PackageModuleIndexReadV1(false, "corrupt-generation", "", None)
+    if scoped and (lines.len() < 11 or not lines[9].starts_with("scope-entry=")):
+        return PackageModuleIndexReadV1(false, "corrupt-scope", "", None)
+    val variant_digest = if graph: lines[8].substring(8, lines[8].len()) else: ""
+    val scope_entry = if scoped: lines[9].substring(12, lines[9].len()) else: ""
+    val count_row = if scoped: 10 else: if graph: 9 else: 8
+    val entry_row = count_row + 1
+    if not lines[count_row].starts_with("count="):
+        return PackageModuleIndexReadV1(false, "corrupt-count", "", None)
+    val count = lines[count_row].substring(6, lines[count_row].len()).to_int() ?? -1
+    if count < 0 or lines.len() != count + entry_row:
+        return PackageModuleIndexReadV1(false, "corrupt-count", "", None)
+    var entries: [PackageModuleIndexEntryV1] = []
+    var index = entry_row
+    while index < lines.len():
+        val entry = if v4: package_module_index_entry_decode_v4(lines[index]) else:
+            package_module_index_entry_decode_v1(lines[index])
+        if entry.is_none():
+            return PackageModuleIndexReadV1(false, "corrupt-entry", "", None)
+        entries = entries.push(entry!)
+        index = index + 1
+    val generation = PackageModuleIndexGenerationV1(
+        schema_version: if v4: 4 else: if scoped: 3 else: if graph: 2 else: 1,
+        producer_digest: producer,
+        root_generation: root,
+        scv_revision_id: scv_revision,
+        scv_commit_id: scv_commit,
+        scv_tree_id: scv_tree,
+        inventory_digest: inventory,
+        entries: entries,
+        variant_digest: variant_digest,
+        scope_entry_source_identity: scope_entry
+    )
+    val validation = package_module_index_validate_v1(generation)
+    if validation != "ok":
+        return PackageModuleIndexReadV1(false, validation, "", None)
+    if _package_module_index_encode_validated_v1(generation) != content:
+        return PackageModuleIndexReadV1(false, "noncanonical-index", "", None)
+    val digest = if known_digest != "": known_digest else: sha256_text(content)
+    PackageModuleIndexReadV1(true, "ok", digest, Some(generation))
+
+fn package_module_index_decode_v1(content: text) -> PackageModuleIndexReadV1:
+    _package_module_index_decode_with_digest_v1(content, "")
+
+fn package_module_index_digest_v1(generation: PackageModuleIndexGenerationV1) -> text:
+    val encoded = package_module_index_encode_v1(generation)
+    if encoded == "": "" else: sha256_text(encoded)
+
+fn package_module_index_storage_dir_v1(cache_root: text) -> text:
+    cache_root + "/package-module-index-v1"
+
+fn _package_module_index_publish_locked_v1(
+    dir: text, content: text, digest: text,
+    compare_current: bool, expected_current_digest: text
+) -> bool:
+    val pointer = "{dir}/CURRENT"
+    if compare_current:
+        val current = package_module_index_read_file_v1(pointer, 64)
+        if current.is_none():
+            # Missing is different from an unreadable or malformed pointer.
+            if expected_current_digest != "" or file_exists(pointer):
+                return false
+        else:
+            val current_digest = current ?? ""
+            if current_digest != expected_current_digest:
+                return false
+    val immutable_path = "{dir}/{digest}.index"
+    if file_exists(immutable_path):
+        val existing = package_module_index_read_file_v1(
+            immutable_path, PACKAGE_MODULE_INDEX_MAX_BYTES_V1) ?? ""
+        if existing != content:
+            return false
+    else:
+        if not file_create_excl(immutable_path, content):
+            val raced_text = package_module_index_read_file_v1(
+                immutable_path, PACKAGE_MODULE_INDEX_MAX_BYTES_V1) ?? ""
+            if raced_text != content:
+                return false
+    val pointer_tmp = "{pointer}.tmp.{digest}"
+    val previous_digest = if compare_current:
+        expected_current_digest
+    else:
+        package_module_index_read_file_v1(pointer, 64) ?? ""
+    var previous_encoded = ""
+    if package_module_index_digest_valid_v1(previous_digest) and previous_digest != digest:
+        previous_encoded = package_module_index_read_file_v1(
+            "{dir}/{previous_digest}.index", PACKAGE_MODULE_INDEX_MAX_BYTES_V1) ?? ""
+    if not package_index_transition_stage_v1(
+            dir, digest, previous_digest, previous_encoded):
+        return false
+    if not file_create_excl(pointer_tmp, digest):
+        val staged = package_module_index_read_file_v1(pointer_tmp, 64) ?? ""
+        if staged != digest:
+            return false
+    if not rt_file_rename(pointer_tmp, pointer):
+        rt_file_delete(pointer_tmp)
+        val published = package_module_index_read_file_v1(pointer, 64) ?? ""
+        return published == digest
+    true
+
+fn _package_module_index_publish_v1(
+    cache_root: text, generation: PackageModuleIndexGenerationV1,
+    compare_current: bool, expected_current_digest: text
+) -> bool:
+    if compare_current and expected_current_digest != "" and
+            not package_module_index_digest_valid_v1(expected_current_digest):
+        return false
+    val content = package_module_index_encode_v1(generation)
+    if content == "":
+        return false
+    val digest = sha256_text(content)
+    val dir = package_module_index_storage_dir_v1(cache_root)
+    if not rt_dir_create_all(dir):
+        return false
+    # The graph writer and binding-only fallback share this lock. Compare and
+    # replace the pointer while holding it, so a late fallback cannot erase a
+    # graph published after its earlier read.
+    val lock = file_lock("{dir}/CURRENT.lock", 30)
+    if lock < 0:
+        return false
+    val published = _package_module_index_publish_locked_v1(
+        dir, content, digest, compare_current, expected_current_digest)
+    if not file_unlock(lock):
+        return false
+    published
+
+fn package_module_index_publish_v1(
+    cache_root: text, generation: PackageModuleIndexGenerationV1
+) -> bool:
+    _package_module_index_publish_v1(cache_root, generation, false, "")
+
+fn package_module_index_publish_if_current_v1(
+    cache_root: text, generation: PackageModuleIndexGenerationV1,
+    expected_current_digest: text
+) -> bool:
+    _package_module_index_publish_v1(
+        cache_root, generation, true, expected_current_digest)
+
+fn _package_module_index_capture_locked_v1(dir: text) -> (text, text, text):
+    # `?? ""`, not `x == nil or f(x!)` (native Option-box unwrap defect, same
+    # as compile_source_inventory_read_current_v1). "" fails validation.
+    val pointer = package_module_index_read_file_v1("{dir}/CURRENT", 64) ?? ""
+    if not package_module_index_digest_valid_v1(pointer):
+        return ("", "", "missing-or-invalid-generation")
+    val content = package_module_index_read_file_v1(
+        "{dir}/{pointer}.index", PACKAGE_MODULE_INDEX_MAX_BYTES_V1) ?? ""
+    if content == "":
+        return ("", "", "generation-unavailable")
+    (pointer, content, "")
+
+fn package_module_index_read_current_v1(cache_root: text) -> PackageModuleIndexReadV1:
+    val dir = package_module_index_storage_dir_v1(cache_root)
+    # Do not create storage merely to read an absent generation. A publisher
+    # racing this preflight may legitimately linearize after the missing read.
+    if not file_exists("{dir}/CURRENT"):
+        return PackageModuleIndexReadV1(false, "missing-or-invalid-generation", "", None)
+    val lock = file_lock("{dir}/CURRENT.lock", 1)
+    if lock < 0:
+        return PackageModuleIndexReadV1(false, "generation-lock-unavailable", "", None)
+    # GC/publication share this lock. Capture both pointer and owned bytes before
+    # releasing it; hash/decode never extend the filesystem critical section.
+    val captured = _package_module_index_capture_locked_v1(dir)
+    if not file_unlock(lock):
+        return PackageModuleIndexReadV1(false, "generation-unlock-failed", "", None)
+    if captured.2 != "":
+        return PackageModuleIndexReadV1(false, captured.2, "", None)
+    val pointer = captured.0
+    val content = captured.1
+    val content_digest = sha256_text(content)
+    if content_digest != pointer:
+        return PackageModuleIndexReadV1(false, "generation-digest-mismatch", "", None)
+    val decoded = _package_module_index_decode_with_digest_v1(content, content_digest)
+    if not decoded.valid or decoded.generation.is_none():
+        return PackageModuleIndexReadV1(false, decoded.reason, "", None)
+    decoded
+
+pub fn package_module_index_read_current_lockless_v1(
+    cache_root: text
+) -> PackageModuleIndexReadV1:
+    """Lockless optimistic reader for concurrent compiler workers.
+
+    `{pointer}.index` is content-addressed by its SHA-256 digest and written
+    atomically before `CURRENT` is swapped via rename, so readers can verify
+    snapshot integrity via `sha256_text(content) == pointer` with bounded
+    retries and never contend on `CURRENT.lock`.
+    """
+    val dir = package_module_index_storage_dir_v1(cache_root)
+    if not file_exists("{dir}/CURRENT"):
+        return PackageModuleIndexReadV1(false, "missing-or-invalid-generation", "", None)
+    var pointer = ""
+    var content = ""
+    var verified_digest = ""
+    var capture_err = ""
+    var attempt = 0
+    while attempt < 4:
+        val captured = _package_module_index_capture_locked_v1(dir)
+        capture_err = captured.2
+        if capture_err == "":
+            pointer = captured.0
+            content = captured.1
+            val content_digest = sha256_text(content)
+            if content_digest == pointer:
+                verified_digest = content_digest
+                break
+            capture_err = "generation-digest-mismatch"
+        attempt = attempt + 1
+    if capture_err != "":
+        return PackageModuleIndexReadV1(false, capture_err, "", None)
+    if verified_digest != pointer:
+        return PackageModuleIndexReadV1(false, "generation-digest-mismatch", "", None)
+    val decoded = _package_module_index_decode_with_digest_v1(content, verified_digest)
+    if not decoded.valid:
+        return decoded
+    if decoded.digest != pointer:
+        return PackageModuleIndexReadV1(false, "generation-pointer-mismatch", "", None)
+    decoded
+
+pub fn package_module_index_read_snapshot_v1(
+    cache_root: text, digest: text
+) -> PackageModuleIndexReadV1:
+    """Read one immutable, content-addressed `{digest}.index` generation.
+
+    Never opens `CURRENT`: an inherited worker binds to the exact generation
+    its parent admitted, even after another invocation re-points `CURRENT`.
+    Publication never deletes or rewrites a previous `{digest}.index`.
+    """
+    if not package_module_index_digest_valid_v1(digest):
+        return PackageModuleIndexReadV1(false, "snapshot-invalid-digest", "", None)
+    val dir = package_module_index_storage_dir_v1(cache_root)
+    val content = package_module_index_read_file_v1(
+        "{dir}/{digest}.index", PACKAGE_MODULE_INDEX_MAX_BYTES_V1) ?? ""
+    if content == "":
+        return PackageModuleIndexReadV1(false, "snapshot-unavailable", "", None)
+    if sha256_text(content) != digest:
+        return PackageModuleIndexReadV1(false, "snapshot-digest-mismatch", "", None)
+    _package_module_index_decode_with_digest_v1(content, digest)
+
+fn _package_module_index_gc_locked_v1(
+    cache_root: text, retained_digests: [text], max_remove: i64
+) -> i64:
+    if max_remove <= 0:
+        return 0
+    val dir = package_module_index_storage_dir_v1(cache_root)
+    val current_digest = package_module_index_read_file_v1("{dir}/CURRENT", 64) ?? ""
+    if not package_module_index_digest_valid_v1(current_digest):
+        return 0
+    val names = package_module_index_sorted_unique_v1(dir_list_or_empty(dir))
+    var removed = 0
+    for name in names:
+        if removed >= max_remove:
+            break
+        if not name.ends_with(".index"):
+            continue
+        val digest = name.substring(0, name.byte_len() - 6)
+        if (not package_module_index_digest_valid_v1(digest) or
+                digest == current_digest or retained_digests.contains(digest)):
+            continue
+        val path = "{dir}/{name}"
+        val content_text = package_module_index_read_file_v1(
+            path, PACKAGE_MODULE_INDEX_MAX_BYTES_V1) ?? ""
+        if content_text != "":
+            val content_digest = sha256_text(content_text)
+            if (content_digest == digest and
+                    _package_module_index_decode_with_digest_v1(
+                        content_text, content_digest).valid and
+                    rt_file_delete(path)):
+                removed = removed + 1
+    removed
+
+fn package_module_index_gc_v1(
+    cache_root: text, retained_digests: [text], max_remove: i64
+) -> i64:
+    if max_remove <= 0:
+        return 0
+    val dir = package_module_index_storage_dir_v1(cache_root)
+    # Publication can reuse an existing immutable generation before replacing
+    # CURRENT. Hold its lock across pointer admission, enumeration and deletion
+    # so GC cannot remove the publisher's candidate or newly current generation.
+    # GC is optional maintenance: bounded contention returns the existing zero
+    # removal result rather than delaying compilation for the publisher timeout.
+    val lock = file_lock("{dir}/CURRENT.lock", 1)
+    if lock < 0:
+        return 0
+    val removed = _package_module_index_gc_locked_v1(
+        cache_root, retained_digests, max_remove)
+    file_unlock(lock)
+    removed
+
+fn package_module_index_dirty_packages_v1(
+    generation: PackageModuleIndexGenerationV1, dirty_modules: [text]
+) -> [text]:
+    var packages: [text] = []
+    for module_identity in dirty_modules:
+        val entry = package_module_index_find_v1(generation, module_identity)
+        if entry.is_some():
+            packages = packages.push(entry!.package_identity)
+    package_module_index_sorted_unique_v1(packages)
+
+fn package_module_index_package_depends_v1(
+    generation: PackageModuleIndexGenerationV1, package_identity: text,
+    dependency_package: text
+) -> bool:
+    for entry in generation.entries:
+        if entry.package_identity != package_identity:
+            continue
+        for imported in entry.direct_imports:
+            val target = package_module_index_find_v1(generation, imported)
+            if target.is_some() and target!.package_identity == dependency_package:
+                return true
+    false
+
+fn package_module_index_schedule_packages_v1(
+    generation: PackageModuleIndexGenerationV1, dirty_packages: [text]
+) -> (bool, text, [text]):
+    val packages = package_module_index_sorted_unique_v1(dirty_packages)
+    val p_count = packages.len()
+    if p_count <= 1:
+        return (true, "ok", packages)
+    var pkg_idx: Dict<text, i64> = {}
+    var pi = 0
+    while pi < p_count:
+        pkg_idx[packages[pi]] = pi
+        pi = pi + 1
+    var mod_pkg: Dict<text, i64> = {}
+    for entry in generation.entries:
+        if pkg_idx.has(entry.package_identity):
+            mod_pkg[entry.module_identity] = pkg_idx[entry.package_identity]
+    var in_degree: [i64] = [0; p_count]
+    var dep_seen: Dict<i64, bool> = {}
+    var adj_from: [i64] = []
+    var adj_to: [i64] = []
+    for entry in generation.entries:
+        if not pkg_idx.has(entry.package_identity):
+            continue
+        val consumer_p = pkg_idx[entry.package_identity]
+        for imported in entry.direct_imports:
+            if mod_pkg.has(imported):
+                val dep_p = mod_pkg[imported]
+                if dep_p != consumer_p:
+                    val edge_key = dep_p * p_count + consumer_p
+                    if not dep_seen.has(edge_key):
+                        dep_seen[edge_key] = true
+                        adj_from.push(dep_p)
+                        adj_to.push(consumer_p)
+                        in_degree[consumer_p] = in_degree[consumer_p] + 1
+    # CSR adjacency from dep_p -> consumer_p (O(P + E) Kahn's with canonical min-index selection).
+    val e_count = adj_from.len()
+    var head: [i64] = [-1; p_count]
+    var next_e: [i64] = [-1; e_count]
+    var ei = 0
+    while ei < e_count:
+        val f = adj_from[ei]
+        next_e[ei] = head[f]
+        head[f] = ei
+        ei = ei + 1
+    # Min-heap over ready package indices (packages[] is already canonically sorted,
+    # so integer index order == canonical identity order) -> O((P + E) log P).
+    var heap: [i64] = []
+    var k = 0
+    while k < p_count:
+        if in_degree[k] == 0:
+            heap.push(k)
+            var child = heap.len() - 1
+            while child > 0:
+                val parent = (child - 1) / 2
+                if heap[parent] <= heap[child]:
+                    break
+                val tmp = heap[parent]
+                heap[parent] = heap[child]
+                heap[child] = tmp
+                child = parent
+        k = k + 1
+    var committed: [text] = []
+    while heap.len() > 0:
+        val pick = heap[0]
+        val last = heap[heap.len() - 1]
+        heap.pop()
+        if heap.len() > 0:
+            heap[0] = last
+            var parent = 0
+            while true:
+                val left = parent * 2 + 1
+                if left >= heap.len():
+                    break
+                val right = left + 1
+                var smallest = left
+                if right < heap.len() and heap[right] < heap[left]:
+                    smallest = right
+                if heap[parent] <= heap[smallest]:
+                    break
+                val tmp = heap[parent]
+                heap[parent] = heap[smallest]
+                heap[smallest] = tmp
+                parent = smallest
+        committed.push(packages[pick])
+        var cur = head[pick]
+        while cur >= 0:
+            val to_p = adj_to[cur]
+            in_degree[to_p] = in_degree[to_p] - 1
+            if in_degree[to_p] == 0:
+                heap.push(to_p)
+                var child = heap.len() - 1
+                while child > 0:
+                    val parent = (child - 1) / 2
+                    if heap[parent] <= heap[child]:
+                        break
+                    val tmp = heap[parent]
+                    heap[parent] = heap[child]
+                    heap[child] = tmp
+                    child = parent
+            cur = next_e[cur]
+    if committed.len() != p_count:
+        return (false, "package-cycle-requires-scc-authority", [])
+    (true, "ok", committed)
+
+fn _package_module_index_invalidate_validated_v1(
+    generation: PackageModuleIndexGenerationV1,
+    changed_modules: [text],
+    public_interface_changed: bool
+) -> PackageModuleInvalidationV1:
+    val roots = package_module_index_sorted_unique_v1(changed_modules)
+    if changed_modules.len() > 0 and roots.len() == 0:
+        return PackageModuleInvalidationV1(false, "changed-module-invalid", [], [], [])
+    var dirty: [text] = []
+    var dirty_set: Dict<text, bool> = {}
+    for root in roots:
+        if package_module_index_find_v1(generation, root).is_none():
+            return PackageModuleInvalidationV1(
+                false, "changed-module-unknown:{root}", [], [], [])
+        dirty.push(root)
+        dirty_set[root] = true
+    if public_interface_changed:
+        var cursor = 0
+        while cursor < dirty.len():
+            val entry = package_module_index_find_v1(generation, dirty[cursor])
+            if entry.is_none():
+                return PackageModuleInvalidationV1(
+                    false, "dirty-module-missing", [], [], [])
+            for dependent in entry!.reverse_dependents:
+                if not dirty_set.has(dependent):
+                    dirty_set[dependent] = true
+                    dirty.push(dependent)
+            cursor = cursor + 1
+    dirty = package_module_index_sorted_unique_v1(dirty)
+    val packages = package_module_index_dirty_packages_v1(generation, dirty)
+    val schedule = package_module_index_schedule_packages_v1(generation, packages)
+    if not schedule.0:
+        return PackageModuleInvalidationV1(false, schedule.1, dirty, packages, [])
+    PackageModuleInvalidationV1(true, "ok", dirty, packages, schedule.2)
+
+fn package_module_index_invalidate_v1(
+    generation: PackageModuleIndexGenerationV1,
+    changed_modules: [text],
+    public_interface_changed: bool
+) -> PackageModuleInvalidationV1:
+    val validation = package_module_index_validate_v1(generation)
+    if validation != "ok":
+        return PackageModuleInvalidationV1(false, validation, [], [], [])
+    _package_module_index_invalidate_validated_v1(
+        generation, changed_modules, public_interface_changed)
+
+fn package_module_index_invalidate_changes_v1(
+    generation: PackageModuleIndexGenerationV1,
+    changes: [PackageModuleChangeV1]
+) -> PackageModuleInvalidationV1:
+    var roots: [text] = []
+    var semantic_roots: [text] = []
+    for change in changes:
+        if not package_module_index_text_valid_v1(change.module_identity):
+            return PackageModuleInvalidationV1(
+                false, "changed-module-invalid", [], [], [])
+        if (change.content_changed or change.export_changed or change.abi_changed or
+                change.initializer_changed or change.provider_changed or
+                change.generated_changed):
+            roots = roots.push(change.module_identity)
+        if (change.export_changed or change.abi_changed or
+                change.initializer_changed or change.provider_changed or
+                change.generated_changed):
+            semantic_roots = semantic_roots.push(change.module_identity)
+    # Content-only changes still reparse/recompile their owning package, but do
+    # not invalidate dependents when exported semantic metadata is unchanged.
+    val local = package_module_index_invalidate_v1(
+        generation, package_module_index_sorted_unique_v1(roots), false)
+    if not local.valid or semantic_roots.len() == 0:
+        return local
+    val propagated = _package_module_index_invalidate_validated_v1(
+        generation, package_module_index_sorted_unique_v1(semantic_roots), true)
+    if not propagated.valid:
+        return propagated
+    var dirty = local.dirty_modules
+    for module_identity in propagated.dirty_modules:
+        dirty = dirty.push(module_identity)
+    dirty = package_module_index_sorted_unique_v1(dirty)
+    val packages = package_module_index_dirty_packages_v1(generation, dirty)
+    val schedule = package_module_index_schedule_packages_v1(generation, packages)
+    if not schedule.0:
+        return PackageModuleInvalidationV1(
+            false, schedule.1, dirty, packages, [])
+    PackageModuleInvalidationV1(true, "ok", dirty, packages, schedule.2)
+
+export PACKAGE_MODULE_INDEX_SCHEMA_V1
+export PACKAGE_MODULE_INDEX_SCHEMA_V2
+export PACKAGE_MODULE_INDEX_SCHEMA_V3
+export PACKAGE_MODULE_INDEX_SCHEMA_V4
+export PackageModuleIndexEntryV1, PackageModuleIndexGenerationV1
+export PersistentSmfPackageIndexV1
+export PackageModuleIndexReadV1, PackageModuleInvalidationV1
+export PackageModuleChangeV1
+export package_module_index_entry_encode_v1, package_module_index_entry_decode_v1
+export package_module_index_entry_encode_v4, package_module_index_entry_decode_v4
+export package_module_index_validate_v1, package_module_index_encode_v1
+export package_module_index_decode_v1, package_module_index_digest_v1
+export package_module_index_entry_action_digest_v1
+export package_module_index_publish_v1, package_module_index_publish_if_current_v1
+export package_module_index_read_current_v1
+export package_module_index_read_current_lockless_v1
+export package_module_index_read_snapshot_v1
+export package_module_index_gc_v1
+export package_module_index_find_v1, package_module_index_invalidate_v1
+export package_module_index_invalidate_changes_v1

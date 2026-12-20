@@ -1,0 +1,67 @@
+# Explicit local managed verification. A generation parent is a trusted
+# operator input. No registry lookup, payload writes or policy refresh occurs.
+use app.pkg.archive_active_state.{verify_active_package_member_bytes}
+use app.pkg.archive_generation_verify.{PackageGenerationByteProof}
+use app.pkg.register.{validate_registration_package, validate_registration_registry_id}
+use app.pkg.registry_graph_activation.{registry_root_has_active_graph, verify_active_registry_graph_bytes}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.log.{error}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+
+struct ManagedPackageByteReport:
+    pointer_sha256: text
+    @allow(primitive_api) # reason: report counts packages in the active receipt scope
+    packages: i64
+    proof: PackageGenerationByteProof
+
+fn is_managed_package_verify_request(args: [text]) -> bool:
+    for arg in args:
+        if arg.starts_with("@") or arg.starts_with("--registry=") or arg.starts_with("--generation-parent="):
+            return true
+    false
+
+fn _verify_managed_package_request(args: [text]) -> Result<ManagedPackageByteReport, text>:
+    var name = ""
+    var registry = ""
+    var parent = ""
+    for arg in args:
+        if arg.starts_with("@") and name == "":
+            name = arg
+        elif arg.starts_with("--registry=") and registry == "":
+            registry = arg.substring(11)
+        elif arg.starts_with("--generation-parent=") and parent == "":
+            parent = arg.substring(20)
+        else:
+            return Err("Unknown or duplicate managed verify argument: {arg}")
+    if not is_absolute_path(parent):
+        return Err("Managed verification requires an explicit absolute generation parent")
+    validate_registration_package(name)?
+    validate_registration_registry_id(registry)?
+    val canonical = host_path_canonical(parent)
+    if registry_root_has_active_graph(canonical)?:
+        val graph = verify_active_registry_graph_bytes(canonical, registry, name)?
+        return Ok(ManagedPackageByteReport(pointer_sha256: graph.pointer_sha256, packages: graph.packages, proof: graph.proof))
+    val active = verify_active_package_member_bytes(canonical, registry, name)?
+    Ok(ManagedPackageByteReport(pointer_sha256: active.active.pointer_sha256, packages: 1, proof: active.proof))
+
+fn run_managed_package_verify_command(args: [text], as_json: bool) -> i64:
+    match _verify_managed_package_request(args):
+        case Err(reason):
+            if as_json:
+                print json_value_serialize(json_value_object_from([("status", JsonValue.Str("rejected")), ("reason", JsonValue.Str(reason))]))
+            else:
+                error("pkg verify", reason)
+            1
+        case Ok(report):
+            if as_json:
+                print json_value_serialize(json_value_object_from([("status", JsonValue.Str("member_bytes_verified")),
+                    ("pointer_sha256", JsonValue.Str(report.pointer_sha256)), ("packages", JsonValue.Int(report.packages)),
+                    ("files", JsonValue.Int(report.proof.file_count)), ("bytes", JsonValue.Int(report.proof.bytes))]))
+            else:
+                print sdn_encode_canonical(SdnValue.Dict({"status": SdnValue.String("member_bytes_verified"),
+                    "pointer_sha256": SdnValue.String(report.pointer_sha256), "packages": SdnValue.Int(report.packages),
+                    "files": SdnValue.Int(report.proof.file_count), "bytes": SdnValue.Int(report.proof.bytes)}))
+            0

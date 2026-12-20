@@ -1,0 +1,71 @@
+"""
+# `.bytes()` correctness under the JIT-lane bulk-fill fast path
+
+Regression guard for the `rt_string_bytes` bulk-fill change (perf commit
+"rt_string_bytes bulk fill — bytes() 13x faster", touching
+src/compiler_rust/runtime/src/value/collections.rs): direct element-slot
+writes plus a single length publish replaced a per-byte `rt_array_push` loop.
+Because the fast path writes past `bytes.len()` slots directly instead of
+growing incrementally, an off-by-one in the slot count or the final length
+publish would silently corrupt `.bytes()` on exactly the boundary shapes this
+spec exercises: ASCII, multibyte UTF-8 (byte count != char count), empty, and
+a long (>4KB) string.
+
+`rt_string_bytes` is a native runtime function reached from JIT-compiled
+code; forcing `SIMPLE_EXECUTION_MODE=jit` (the test daemon otherwise exports
+`interpreter` to children) is required so this spec actually exercises the
+fixed code path rather than the tree-walk interpreter's own `.bytes()`
+implementation.
+
+@manual_section cli/run_exit_codes
+"""
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{env_set, file_exists, file_write, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+
+fn run_probe(body: text) -> (text, i64):
+    val parent = host_path_canonical(get_temp_dir())
+    val work = secure_temp_dir(parent, "probe_jit_string_bytes").unwrap()
+    val probe = work + "/bytes_probe.spl"
+    expect(file_write(probe, body)).to_equal(true)
+    val old_timeout = env_get("SIMPLE_TIMEOUT_SECONDS") ?? ""
+    val old_mode = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+    val old_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+    val _s1 = env_set("SIMPLE_TIMEOUT_SECONDS", "0")
+    val _s2 = env_set("SIMPLE_EXECUTION_MODE", "jit")
+    val _s3 = env_set("SIMPLE_JIT_STRICT", "1")
+    val res = process_run_timeout(simple_binary(), ["run", probe], 60000)
+    val _r1 = env_set("SIMPLE_TIMEOUT_SECONDS", old_timeout)
+    env_mode_pin_restore(old_mode)
+    val _r3 = env_set("SIMPLE_JIT_STRICT", old_strict)
+    val _cleanup = dir_remove_all(work)
+    (res.0 + res.1, res.2)
+
+describe "rt_string_bytes bulk fill — .bytes() correctness (JIT lane, SIMPLE_JIT_STRICT=1 proves real codegen ran)":
+    it "ASCII string: byte count equals char count":
+        val (out, rc) = run_probe("fn main():\n    print(\"hello\".bytes().len())\n")
+        assert_equal(rc, 0)
+        assert_contains(out, "5")
+
+    it "multibyte UTF-8 string: byte count exceeds char count":
+        # "cafe" + U+00E9 (e-acute) = 4 ASCII bytes + 2-byte UTF-8 sequence = 5 bytes, 4 chars
+        val (out, rc) = run_probe("fn main():\n    print(\"caf\u{00e9}\".bytes().len())\n")
+        assert_equal(rc, 0)
+        assert_contains(out, "5")
+
+    it "empty string: zero bytes, no out-of-bounds write":
+        val (out, rc) = run_probe("fn main():\n    print(\"\".bytes().len())\n")
+        assert_equal(rc, 0)
+        assert_contains(out, "0")
+
+    it "long string (>4KB): bulk-fill length publish matches full byte count":
+        val long_body = "fn main():\n    print(\"" + "A".repeat(5000) + "\".bytes().len())\n"
+        val (out, rc) = run_probe(long_body)
+        assert_equal(rc, 0)
+        assert_contains(out, "5000")

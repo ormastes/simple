@@ -1,0 +1,150 @@
+"""Object Provider integration specification tests."""
+
+use compiler.backend.linker.lib_smf_writer.{LibSmfBuilder}
+use compiler.backend.linker.object_provider.{ObjectProvider, ObjectProviderConfig}
+use compiler.backend.linker.smf_header.{SMF_HEADER_SIZE, smf_header_from_bytes}
+use compiler.driver.cache.compile_options_hash.{compile_options_hash_compute, compile_options_hash_to_bytes}
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_raw_code_options}
+use app.io.{shell}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+extern fn rt_file_exists(path: text) -> bool
+extern fn rt_file_delete(path: text) -> bool
+
+fn delete_if_exists(path: text):
+    if rt_file_exists(path):
+        rt_file_delete(path)
+
+fn build_pic_smf_for_backend(code: [u8], backend: text) -> [u8]:
+    # The compile-options hash is a .simple_meta record written by the driver
+    # writer; PIC is a header flag, re-stamped on the 96-byte trailer.
+    var options = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+    val options_hash = compile_options_hash_compute(backend, 2, true, true, false, "default", [])
+    options.compile_options_bytes = compile_options_hash_to_bytes(options_hash)
+    val smf_data = generate_smf_with_raw_code_options(code, options)
+    val header_offset = smf_data.len() - SMF_HEADER_SIZE
+    val header_result = smf_header_from_bytes(smf_data)
+    if header_result.is_err():
+        fail("failed to parse generated SMF header: {header_result.unwrap_err()}")
+
+    var header = header_result.unwrap()
+    header.set_pic(true)
+    smf_data[0:header_offset] + header.to_bytes()
+
+describe "Object Provider":
+    it "loads library modules and exposes module bytes, object bytes, and code units":
+        val temp_dir = "{TMP_ROOT}/unit_object_provider_spec"
+        val lib_path = "{temp_dir}/provider_fixture.lsm"
+        _ = shell("mkdir -p '{temp_dir}'")
+        delete_if_exists(lib_path)
+
+        var builder = LibSmfBuilder.new()
+        expect(builder.add_module_data_with_object("pkg/core", [1, 2, 3, 4], [127, 69, 76, 70, 1]).is_ok()).to_equal(true)
+        expect(builder.add_module_data("pkg/fallback", [9, 8, 7]).is_ok()).to_equal(true)
+        expect(builder.write(lib_path).is_ok()).to_equal(true)
+
+        val provider = ObjectProvider.new(ObjectProviderConfig(
+            search_paths: [temp_dir],
+            libraries: [],
+            enable_cache: true,
+            verbose: false,
+            prefer_backend: ""
+        ))
+
+        expect(provider.add_library(lib_path).is_ok()).to_equal(true)
+        expect(provider.has_module("pkg/core")).to_equal(true)
+        expect(provider.has_module("pkg/fallback")).to_equal(true)
+        expect(provider.list_modules().contains("pkg/core")).to_equal(true)
+        expect(provider.list_modules().contains("pkg/fallback")).to_equal(true)
+
+        expect(provider.get_module_bytes("pkg/core").unwrap()).to_equal([1, 2, 3, 4])
+        expect(provider.get_object("pkg/core").unwrap()).to_equal([127, 69, 76, 70, 1])
+
+        val code_units = provider.get_exported_code("pkg/fallback").unwrap()
+        expect(code_units.len()).to_equal(1)
+        expect(code_units[0].name).to_equal("pkg/fallback")
+        expect(code_units[0].bytes).to_equal([9, 8, 7])
+        expect(code_units[0].size).to_equal(3)
+
+        delete_if_exists(lib_path)
+        _ = shell("rmdir '{temp_dir}' 2>/dev/null || true")
+
+    it "returns errors for missing modules":
+        val provider = ObjectProvider.new(ObjectProviderConfig(
+            search_paths: [],
+            libraries: [],
+            enable_cache: true,
+            verbose: false,
+            prefer_backend: ""
+        ))
+
+        expect(provider.get_module_bytes("missing/mod").is_err()).to_equal(true)
+        expect(provider.get_object("missing/mod").is_err()).to_equal(true)
+        expect(provider.get_exported_code("missing/mod").is_err()).to_equal(true)
+
+    it "rejects prefer_backend when the module cannot prove a matching backend":
+        val temp_dir = "{TMP_ROOT}/unit_object_provider_backend_spec"
+        val lib_path = "{temp_dir}/provider_backend_fixture.lsm"
+        _ = shell("mkdir -p '{temp_dir}'")
+        delete_if_exists(lib_path)
+
+        var builder = LibSmfBuilder.new()
+        expect(builder.add_module_data_with_object("pkg/core", [1, 2, 3, 4], [127, 69, 76, 70, 1]).is_ok()).to_equal(true)
+        expect(builder.add_module_data("pkg/fallback", [9, 8, 7]).is_ok()).to_equal(true)
+        expect(builder.write(lib_path).is_ok()).to_equal(true)
+
+        val provider = ObjectProvider.new(ObjectProviderConfig(
+            search_paths: [temp_dir],
+            libraries: [],
+            enable_cache: true,
+            verbose: false,
+            prefer_backend: "llvm"
+        ))
+
+        expect(provider.add_library(lib_path).is_ok()).to_equal(true)
+        val object_result = provider.get_object("pkg/core")
+        expect(object_result.is_err()).to_equal(true)
+        expect(object_result.unwrap_err()).to_contain("prefer_backend=llvm")
+        expect(object_result.unwrap_err()).to_contain("missing compile options hash")
+
+        val code_result = provider.get_exported_code("pkg/fallback")
+        expect(code_result.is_err()).to_equal(true)
+        expect(code_result.unwrap_err()).to_contain("prefer_backend=llvm")
+
+        delete_if_exists(lib_path)
+        _ = shell("rmdir '{temp_dir}' 2>/dev/null || true")
+
+    it "accepts prefer_backend when the module proves a matching PIC llvm build":
+        val temp_dir = "{TMP_ROOT}/unit_object_provider_backend_ok_spec"
+        val lib_path = "{temp_dir}/provider_backend_ok_fixture.lsm"
+        _ = shell("mkdir -p '{temp_dir}'")
+        delete_if_exists(lib_path)
+
+        val smf_data = build_pic_smf_for_backend([0xC3], "llvm-lib")
+
+        var builder = LibSmfBuilder.new()
+        expect(builder.add_module_data_with_object("pkg/llvm", smf_data, [127, 69, 76, 70, 1]).is_ok()).to_equal(true)
+        expect(builder.write(lib_path).is_ok()).to_equal(true)
+
+        val provider = ObjectProvider.new(ObjectProviderConfig(
+            search_paths: [temp_dir],
+            libraries: [],
+            enable_cache: true,
+            verbose: false,
+            prefer_backend: "llvm"
+        ))
+
+        expect(provider.add_library(lib_path).is_ok()).to_equal(true)
+        val object_result = provider.get_object("pkg/llvm")
+        expect(object_result.is_ok()).to_equal(true)
+        expect(object_result.unwrap()).to_equal([127, 69, 76, 70, 1])
+
+        val code_result = provider.get_exported_code("pkg/llvm")
+        expect(code_result.is_ok()).to_equal(true)
+        expect(code_result.unwrap().len()).to_equal(1)
+        expect(code_result.unwrap()[0].name).to_equal("pkg/llvm")
+
+        delete_if_exists(lib_path)
+        _ = shell("rmdir '{temp_dir}' 2>/dev/null || true")

@@ -1,0 +1,27 @@
+strings |id, value|
+
+
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16, P2, fix-implemented-verification-pending, HIR lowering costs ~133-142 s per module when its import closure hits an unresolved re-export chase (vs 4-23 s otherwise), src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl, 1486, "Windows mingw Phase 2 stage2-compiler-tests compiler_cli_build at pin 555433bdeff8, single hir worker (build-threads=1, SIMPLE_MIR_SHARDING=0)", 2026-12-16, 2026-12-16, true
+
+
+bug_descriptions |bug_id, line_num, content|
+    stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16, 0, "From compiler_cli_build.log [build] phase=hir dt_ms lines, modules 559-571: the 6 slow modules (driver_surface_call_origin_rows_v1 141 s, driver_aot_pipeline 142 s, driver_mir_target 140 s, driver_mir_error_owner 133 s, driver_bootstrap_mir_progress_v1 133 s, driver_mir_physical_owners 134 s) are exactly the 6 of those 12 modules that emit [hir-reexport-chase-unresolved] facade=compiler.driver.driver_pipeline_lowering item=SourceFile in the full worker stderr; the 6 that do not (native_staged_codegen 13 s, batch_memory_reclaim_v1 15 s, mir_frozen_provider_port_v1 19 s, go_to_end 13 s, compiler_work_counters 4.6 s, smf_staged_parts_v1 13 s) are 4-23 s. A failed chase is a near-constant ~120 s penalty per importing module, i.e. the miss is not memoized and re-walks a large surface (likely the facade's re-export graph / all module surfaces) for every importer. It alone pushed the row past the 14400 s deadline (see stage2_hir_lower_worker_dies_exit_minus1_no_diagnostic_2026-12-16)."
+    stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16, 1, "Wanted: memoize a failed (facade, item) chase per compilation (negative cache) so each miss costs one walk, and a per-module timing receipt for chase work. The trigger (driver_pipeline_lowering using SourceFile unimported) is fixed by #17639, which removes this instance but not the cost class. Not reproduced: static evidence only (Phase 2 owns the host)."
+
+
+bug_investigation_logs |bug_id, line_num, content|
+    stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16, 0, 2026-12-16 correlation 6/6 slow vs 0/6 fast over modules 559-571 (only window preserved in the truncated log). Earlier HIR average 19.4 s/module (571 modules in 11057 s). Code path not profiled; the chase loop ending at module_import_registration.spl:1486 (else-branch receipt at :1534) is the suspected site.
+    stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16, 1, "2026-12-16 root cause: the REXMEMO negative cache existed but was gated off for exactly the expensive walks. find_reexport_source (module_import_registration.spl, former `elif state.complete and state.valid:` before reexport_root_memo_record(memo_key, -1)) recorded a miss only when the walk was complete AND valid; find_reexport_source_walk (module_reexport_materialization.spl:155-157) sets state.complete=false on any branch reaching depth > 8 and :224 sets state.valid=false on ORIGINBAIL, and state is shared by the whole root walk, so one deep branch anywhere in a large facade closure (driver_pipeline_lowering) made every importer re-walk the full graph. Fix: every miss is recorded (-1 unverified, one revalidation, then -2) with its (complete, valid) outcome in the new parallel column reexport_root_memo_walk_flag_values (bit0 complete, bit1 valid; helpers hir_reexport_walk_flags_v1 in module_lowering.spl); a hit replays the flags into reexport_walk_complete/reexport_walk_valid so module_import_resolution keeps its only-a-complete-miss-is-diagnostic rule. Memory: no new keys, one i64 per existing memo row, reset on the registry generation guard, promoted with the other memo roots (types.spl). Specs: test/01_unit/compiler/hir/hir_reexport_truncated_miss_negcache_spec.spl (repro: 12-hop glob chain, 20 importers cost 2 walks total; prevention: cycle miss, planted row default, generation reset, source gate check). Not native-verified in Stage 2 (Phase 2 owns the host); per-module timing receipt for chase work not added here."
+
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16, configuration_specific, compiler.hir, performance, reviewed, src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl, "doc/08_tracking/bug/db/stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16.sdn; src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl:1487-1534,1929-1934; src/compiler/20.hir/hir_lowering/_Items/module_reexport_materialization.spl:218-224; PR #17639; PR #17666", 2026-12-16, plan11-wave4-triage
+
+
+bug_scope_selectors |bug_id, group_id, dimension, value|
+    stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16, primary, stage, stage2
+    stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16, primary, execution, native
+    stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16, 2, "2026-12-16 bug-db sync: negative-cache memoization of depth-truncated/invalid re-export misses landed in PR #17721; REXMEMO verify flag-compare follow-up in PR #17739."
+
+

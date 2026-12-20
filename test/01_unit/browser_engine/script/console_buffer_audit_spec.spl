@@ -1,0 +1,35 @@
+# Failing-first unit spec for ConsoleBuffer snapshot isolation and byte quota.
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{
+    ConsoleBuffer, ConsoleEntry
+}
+
+describe "ConsoleBuffer memory and alias audit":
+    it "returns a detached copy from entries when below capacity":
+        var buf = ConsoleBuffer.new()
+        buf.append("log", "first", 10)
+        var snapshot = buf.entries()
+        expect(snapshot.len()).to_equal(1)
+        snapshot.push(ConsoleEntry(level: "error", message: "injected", timestamp_micros: 20))
+        expect(buf.entries().len()).to_equal(1)
+        expect(buf.entries()[0].message).to_equal("first")
+
+    it "bounds per-entry and total retained message bytes in ConsoleBuffer":
+        var buf = ConsoleBuffer.new()
+        var msg = "0123456789abcdef"
+        var p = 0
+        while p < 10:
+            msg = msg + msg
+            p = p + 1
+        # msg is 16 KiB; appending 64 entries would retain 1 MiB without byte bounds
+        var i = 0
+        while i < 64:
+            buf.append("log", "entry_{i}_" + msg, i.to_i64())
+            i = i + 1
+        val out = buf.entries()
+        var total_bytes: i64 = 0
+        for e in out:
+            expect(e.message.byte_len()).to_be_less_than(4097)
+            total_bytes = total_bytes + e.message.byte_len()
+        expect(total_bytes).to_be_less_than(256 * 1024 + 1)

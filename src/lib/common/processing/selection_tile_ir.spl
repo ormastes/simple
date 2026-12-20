@@ -1,0 +1,146 @@
+"""Portable semantics for U32 selection feeding binary16 K=1 Tile GEMM."""
+
+use std.common.processing.db_filter_u32_ir.{
+    ProcessingDbFilterU32Ir, processing_db_filter_u32_validate_plan, processing_db_filter_u32_cpu_row_ids
+}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr, processing_tile_gemm_cpu_execute, processing_tile_gemm_output_size_fits
+}
+
+# @allow(primitive_api) The boolean epilogue is part of the existing GEMM descriptor.
+pub struct ProcessingSelectionTileIr:
+    scan: ProcessingDbFilterU32Ir
+    left: [u16]
+    right: [u16]
+    relu: bool
+
+# @allow(primitive_api) Range endpoints and the epilogue retain the V1 numeric contract.
+pub struct ProcessingSelectionTilePresenceIrV2:
+    keys: ProcessingDbJoinU32Column
+    minimum: u32
+    maximum: u32
+    left: [u16]
+    right: [u16]
+    relu: bool
+    left_present: [bool]? = None
+
+# @allow(primitive_api) The column extent is the dense result stride used by both providers and the CPU oracle.
+pub struct ProcessingSelectionTileOutput:
+    row_ids: [i64]
+    cols: i64
+    values: [f32]
+
+pub fn processing_selection_tile_validate_inputs(scan: ProcessingDbFilterU32Ir, left: [u16]) -> Result<(), text>:
+    val validation = processing_db_filter_u32_validate_plan(scan)
+    if not validation.valid:
+        return Err(validation.reason)
+    if left.len() != scan.values.len():
+        return Err("selection-tile-input-length-mismatch")
+    Ok(())
+
+# @allow(primitive_api) Predicate used before planning the existing no-work route.
+pub fn processing_selection_tile_has_source(ir: ProcessingSelectionTileIr) -> bool:
+    ir.scan.values.len() != 0
+
+# @allow(primitive_api) Logical bytes use the same scalar count as SOSIX completion receipts.
+pub fn processing_selection_tile_logical_bytes(output: ProcessingSelectionTileOutput) -> u64:
+    output.row_ids.len().to_u64() * 8u64 + output.values.len().to_u64() * 4u64
+
+# @allow(primitive_api) Use the existing GEMM epilogue flag while building the canonical descriptor.
+pub fn processing_selection_tile_copy_gemm(left: [u16], right: [u16], relu: bool,
+        row_ids: [i64]) -> Result<ProcessingTileGemmIr, text>:
+    """Gather stable input ordinals into the canonical binary16 K=1 GEMM."""
+    val rows = row_ids.len().to_i64()
+    val cols = right.len().to_i64()
+    if not processing_tile_gemm_output_size_fits(rows, cols):
+        return Err("tile-gemm-output-limit")
+    var previous: i64 = -1
+    for row_id in row_ids:
+        if row_id <= previous or row_id >= left.len().to_i64():
+            return Err("selection-tile-invalid-row-ids")
+        previous = row_id
+    var gathered: [u16] = []
+    for row_id in row_ids:
+        gathered.push(left[row_id])
+    val left_view = ProcessingTileF16View(values: gathered, rows: rows, cols: 1, offset: 0, row_stride: 1)
+    val right_view = ProcessingTileF16View(values: right, rows: 1, cols: cols, offset: 0, row_stride: cols)
+    val tile_cols = if cols == 0: 1 else: cols
+    Ok(ProcessingTileGemmIr(left: left_view, right: right_view,
+        tile_rows: 1, tile_cols: tile_cols, inner_step: 1, relu: relu))
+
+# @allow(primitive_api) The CPU reference accepts the same raw epilogue flag as the GEMM descriptor.
+pub fn processing_selection_tile_cpu_copy(scan: ProcessingDbFilterU32Ir,
+        left: [u16], right: [u16], relu: bool) -> Result<ProcessingSelectionTileOutput, text>:
+    """Gather the selected values before executing the ordinary Tile operation."""
+    processing_selection_tile_validate_inputs(scan, left)?
+    _selection_tile_cpu_rows(left, right, relu, processing_db_filter_u32_cpu_row_ids(scan))
+
+fn _selection_tile_cpu_rows(left: [u16], right: [u16], relu: bool,
+        row_ids: [i64]) -> Result<ProcessingSelectionTileOutput, text>:
+    val cols = right.len().to_i64()
+    if cols == 0:
+        return Ok(ProcessingSelectionTileOutput(row_ids: row_ids, cols: cols, values: []))
+    val operation = processing_selection_tile_copy_gemm(left, right, relu, row_ids)?
+    val gemm = processing_tile_gemm_cpu_execute(operation)
+    if not gemm.valid:
+        return Err(gemm.reason)
+    Ok(ProcessingSelectionTileOutput(row_ids: row_ids, cols: gemm.cols, values: gemm.values))
+
+pub fn processing_selection_tile_presence_scan_v2(ir: ProcessingSelectionTilePresenceIrV2) -> ProcessingDbFilterU32Ir:
+    """Return the range and key values. Consumers of V2 must also use presence."""
+    ProcessingDbFilterU32Ir(values: ir.keys.values, minimum: ir.minimum, maximum: ir.maximum)
+
+pub fn processing_selection_tile_validate_presence_v2(ir: ProcessingSelectionTilePresenceIrV2) -> Result<(), text>:
+    if ir.keys.values.len() != ir.keys.present.len():
+        return Err("selection-tile-key-presence-length-mismatch")
+    processing_selection_tile_validate_inputs(processing_selection_tile_presence_scan_v2(ir), ir.left)?
+    if val present = ir.left_present:
+        if present.len() != ir.left.len():
+            return Err("selection-tile-operand-presence-length-mismatch")
+        for row in 0..ir.left.len():
+            if not present[row] and ir.keys.present[row] and
+                    processing_selection_tile_key_matches_v2(true, ir.keys.values[row], ir.minimum, ir.maximum):
+                return Err("selection-tile-selection-operand-null")
+    Ok(())
+
+# @allow(primitive_api) Keep presence ahead of the unsigned numeric comparison.
+pub fn processing_selection_tile_key_matches_v2(present: bool, value: u32, minimum: u32, maximum: u32) -> bool:
+    present and value >= minimum and value <= maximum
+
+pub fn processing_selection_tile_presence_snapshot_v2(ir: ProcessingSelectionTilePresenceIrV2) -> Result<ProcessingSelectionTilePresenceIrV2, text>:
+    """Retain owned dense rows without exposing the payload of a missing key."""
+    processing_selection_tile_validate_presence_v2(ir)?
+    var values: [u32] = []
+    var present: [bool] = []
+    var left: [u16] = []
+    var right: [u16] = []
+    val original_left_presence = ir.left_present
+    for row in 0..ir.keys.values.len():
+        val valid = ir.keys.present[row]
+        present.push(valid)
+        values.push(if valid: ir.keys.values[row] else: 0u32)
+        val operand_valid = match original_left_presence:
+            case Some(operand_presence): operand_presence[row]
+            case None: true
+        left.push(if valid and operand_valid: ir.left[row] else: 0u16)
+    for value in ir.right:
+        right.push(value)
+    var copied_left_presence: [bool]? = None
+    if val operand_presence = original_left_presence:
+        var copied: [bool] = []
+        for valid in operand_presence:
+            copied.push(valid)
+        copied_left_presence = Some(copied)
+    Ok(ProcessingSelectionTilePresenceIrV2(keys: ProcessingDbJoinU32Column(values: values, present: present),
+        minimum: ir.minimum, maximum: ir.maximum, left: left, right: right, relu: ir.relu,
+        left_present: copied_left_presence))
+
+pub fn processing_selection_tile_presence_cpu_v2(ir: ProcessingSelectionTilePresenceIrV2) -> Result<ProcessingSelectionTileOutput, text>:
+    """Keep visible input ordinals and gather only rows selected by the validity-aware range."""
+    processing_selection_tile_validate_presence_v2(ir)?
+    var row_ids: [i64] = []
+    for row in 0..ir.keys.values.len():
+        if ir.keys.present[row] and processing_selection_tile_key_matches_v2(true, ir.keys.values[row], ir.minimum, ir.maximum):
+            row_ids.push(row)
+    _selection_tile_cpu_rows(ir.left, ir.right, ir.relu, row_ids)

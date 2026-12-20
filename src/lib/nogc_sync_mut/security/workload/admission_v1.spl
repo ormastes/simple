@@ -1,0 +1,176 @@
+# Workload & Agent Execution Grant Admission (Phase 2)
+#
+# Binds host execution admission to:
+#   - Verified caller identity (SSH principal / mTLS / validated OAuth session —
+#     never a raw forwarded user-ID header without explicit verified delegation)
+#   - Host audience, environment digest, workspace scope, operation, policy/session generation
+#   - Short-lived attenuated agent/tool credentials (15 min default)
+#   - Explicit detached-job outlive policy & idempotent operation dispatch
+
+use std.common.contracts.security.authority_v1.{
+    AuditDurabilityObligation,
+    AuthorizationDenialV1,
+    ExecutionPermitV1,
+    PrincipalId,
+    SessionId
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+pub val DEFAULT_AGENT_CREDENTIAL_TTL_MS: i64 = 900000
+
+pub enum GatewayCallerProofV1:
+    VerifiedSshPrincipal(principal: text, session_id: text, session_gen: i64)
+    VerifiedMtlsClient(client_id: text, session_id: text, session_gen: i64)
+    VerifiedBffDelegation(bff_id: text, user_principal: text, delegation_sig: text, session_id: text, session_gen: i64)
+    UntrustedHeaderOnly(claimed_user: text)
+
+pub struct WorkloadExecutionIntentV1:
+    operation_id: text
+    host_audience: text
+    workspace_root: text
+    environment_digest: text
+    operation: text
+    is_agent_workload: bool
+    may_outlive_session: bool
+    max_lease_ms: i64
+
+pub fn admit_workload_execution(
+    mut store: AuthorityStoreV1,
+    caller: GatewayCallerProofV1,
+    intent: WorkloadExecutionIntentV1,
+    expected_host_audience: text,
+    expected_env_digest: text,
+    allowed_operations: [text],
+    now_ms: i64
+) -> Result<ExecutionPermitV1, AuthorizationDenialV1>:
+    if intent.host_audience != expected_host_audience:
+        return Err(AuthorizationDenialV1(
+            code: "AUDIENCE_MISMATCH",
+            reason: "grant audience '{intent.host_audience}' != host '{expected_host_audience}'",
+            operation: intent.operation,
+            resource: intent.workspace_root,
+            policy_revision: store.policy_revision
+        ))
+    if expected_env_digest != "" and intent.environment_digest != expected_env_digest:
+        return Err(AuthorizationDenialV1(
+            code: "ENV_DIGEST_MISMATCH",
+            reason: "environment digest mismatch",
+            operation: intent.operation,
+            resource: intent.workspace_root,
+            policy_revision: store.policy_revision
+        ))
+
+    var principal = ""
+    var session_id = ""
+    var session_gen: i64 = 0
+    match caller:
+        GatewayCallerProofV1.VerifiedSshPrincipal(p, sid, sgen):
+            principal = p
+            session_id = sid
+            session_gen = sgen
+        GatewayCallerProofV1.VerifiedMtlsClient(cid, sid, sgen):
+            principal = cid
+            session_id = sid
+            session_gen = sgen
+        GatewayCallerProofV1.VerifiedBffDelegation(bff_id, user_p, dsig, sid, sgen):
+            if bff_id == "" or user_p == "" or dsig == "":
+                return Err(AuthorizationDenialV1(
+                    code: "INVALID_DELEGATION",
+                    reason: "BFF delegation proof missing required binding",
+                    operation: intent.operation,
+                    resource: intent.workspace_root,
+                    policy_revision: store.policy_revision
+                ))
+            principal = user_p
+            session_id = sid
+            session_gen = sgen
+        GatewayCallerProofV1.UntrustedHeaderOnly(_):
+            return Err(AuthorizationDenialV1(
+                code: "UNVERIFIED_CALLER",
+                reason: "forwarded user header without verified delegation cannot establish authority",
+                operation: intent.operation,
+                resource: intent.workspace_root,
+                policy_revision: store.policy_revision
+            ))
+
+    var op_allowed = false
+    for op in allowed_operations:
+        if op == intent.operation:
+            op_allowed = true
+            break
+    if not op_allowed:
+        return Err(AuthorizationDenialV1(
+            code: "OPERATION_DENIED",
+            reason: "operation '{intent.operation}' not in attenuated workload scope",
+            operation: intent.operation,
+            resource: intent.workspace_root,
+            policy_revision: store.policy_revision
+        ))
+
+    # Idempotency check: same operation_id + intent_digest returns prior permit id; different digest rejects.
+    val intent_digest = sha256_text("{principal}|{intent.host_audience}|{intent.workspace_root}|{intent.environment_digest}|{intent.operation}")
+    match store.lookup_idempotent_op(intent.operation_id, intent_digest):
+        Err(msg):
+            return Err(AuthorizationDenialV1(
+                code: "IDEMPOTENCY_CONFLICT",
+                reason: msg,
+                operation: intent.operation,
+                resource: intent.workspace_root,
+                policy_revision: store.policy_revision
+            ))
+        Ok(existing_opt):
+            match existing_opt:
+                Some(existing_permit_id):
+                    var lease_ttl = intent.max_lease_ms
+                    if intent.is_agent_workload and (lease_ttl <= 0 or lease_ttl > DEFAULT_AGENT_CREDENTIAL_TTL_MS):
+                        lease_ttl = DEFAULT_AGENT_CREDENTIAL_TTL_MS
+                    return Ok(ExecutionPermitV1(
+                        permit_id: existing_permit_id,
+                        operation: intent.operation,
+                        resource: intent.workspace_root,
+                        principal: PrincipalId(value: principal),
+                        session_id: SessionId(value: session_id),
+                        session_generation: session_gen,
+                        policy_revision: store.policy_revision,
+                        expires_at_ms: now_ms + lease_ttl,
+                        durability: AuditDurabilityObligation.DurableIntentBeforeEffect
+                    ))
+                None:
+                    pass_do_nothing
+
+    # Agent workloads cannot mint unbounded or session-outliving leases silently.
+    if intent.is_agent_workload and intent.may_outlive_session:
+        return Err(AuthorizationDenialV1(
+            code: "AGENT_OUTLIVE_DENIED",
+            reason: "constrained LLM agent workloads cannot outlive their parent session",
+            operation: intent.operation,
+            resource: intent.workspace_root,
+            policy_revision: store.policy_revision
+        ))
+
+    var ttl = intent.max_lease_ms
+    if ttl <= 0:
+        return Err(AuthorizationDenialV1(
+            code: "INVALID_LEASE_TTL",
+            reason: "max_lease_ms must be positive",
+            operation: intent.operation,
+            resource: intent.workspace_root,
+            policy_revision: store.policy_revision
+        ))
+    if intent.is_agent_workload and ttl > DEFAULT_AGENT_CREDENTIAL_TTL_MS:
+        ttl = DEFAULT_AGENT_CREDENTIAL_TTL_MS
+
+    val pid = store.next_id("permit")
+    store.record_idempotent_op(intent.operation_id, intent_digest, pid)
+    Ok(ExecutionPermitV1(
+        permit_id: pid,
+        operation: intent.operation,
+        resource: intent.workspace_root,
+        principal: PrincipalId(value: principal),
+        session_id: SessionId(value: session_id),
+        session_generation: session_gen,
+        policy_revision: store.policy_revision,
+        expires_at_ms: now_ms + ttl,
+        durability: AuditDurabilityObligation.DurableIntentBeforeEffect
+    ))

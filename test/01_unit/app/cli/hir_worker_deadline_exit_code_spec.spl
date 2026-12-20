@@ -1,0 +1,29 @@
+# @cover src/app/cli/worker_hir_owner_v1.spl
+# @cover src/app/cli/native_build_main.spl
+# Purpose: Ensure HIR worker deadline retirement preserves exit=-2 and TIMEOUT classification.
+# Requirements: doc/08_tracking/bug/db/hir_worker_prologue_exceeds_internal_timeout_2026-11-20.sdn
+
+use std.spec
+use app.cli.worker_hir_owner_v1.{worker_hir_reaped_exit_code_v1, worker_hir_cancel_reason_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_reap_state_with_block_reason_v1}
+
+describe "HIR worker deadline retirement exit code":
+    it "preserves -2 on deadline expiration even when cleanup or signal_number is set":
+        expect(worker_hir_reaped_exit_code_v1(true, true, true, true, 9, 0)).to_equal(-2)
+        expect(worker_hir_reaped_exit_code_v1(true, true, false, false, 15, 143)).to_equal(-2)
+
+    it "reports -1 for non-deadline cleanup or signal termination":
+        expect(worker_hir_reaped_exit_code_v1(false, false, true, false, 0, 0)).to_equal(-1)
+        expect(worker_hir_reaped_exit_code_v1(true, false, false, false, 9, 0)).to_equal(-1)
+        expect(worker_hir_reaped_exit_code_v1(false, false, false, true, 0, 0)).to_equal(-1)
+
+    it "preserves normal exit codes when neither cancelled nor signalled":
+        expect(worker_hir_reaped_exit_code_v1(false, false, false, false, 0, 0)).to_equal(0)
+        expect(worker_hir_reaped_exit_code_v1(false, false, false, false, 0, 2)).to_equal(2)
+
+    it "pairs deadline cancel reason with TIMEOUT classification":
+        val reason = worker_hir_cancel_reason_v1("", false, 2000, 1000, 3600000)
+        expect(reason).to_start_with("HIR worker deadline expired after 3600 s")
+        val state = hir_shard_reap_state_with_block_reason_v1(
+            true, "HIR worker retirement began: " + reason, -2, false, true)
+        expect(state).to_equal("TIMEOUT")

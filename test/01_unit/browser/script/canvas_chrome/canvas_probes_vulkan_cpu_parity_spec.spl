@@ -1,0 +1,80 @@
+# The six canvas_chrome probe pages that had no Vulkan row (stroke, path fill,
+# dash, clip + gradient, text, text2) render byte-identical on Vulkan and
+# cpu_simd at device scale 4. page_canvas_probe and two_canvas_probe already
+# have their own Vulkan rows (page_canvas_render_chrome_spec,
+# two_canvas_render_chrome_spec).
+#
+# The canvas bitmap is rasterized once by the script runtime and reaches the
+# frame as an image, so on Vulkan these pages exercise the image composite
+# (device upload, scale-4 placement, damage, readback) at widths up to 4800
+# device px. Each viewport contains the whole canvas; nothing is cropped.
+#
+# Measured 2026-12-05 on NVIDIA GB10 (nvidia_icd.json), interim seed
+# 4782e31b6ea: all six 0 bytes off, resolved backend vulkan, device_readback.
+# GPU runs need VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_bridge.{
+    simple_web_page_canvas_render_at_device_scale
+}
+
+val DIR: text = "test/01_unit/browser/script/canvas_chrome/"
+val K: i32 = 4
+
+fn px_off(a: [u32], b: [u32]) -> i32:
+    if a.len() != b.len():
+        return -1
+    var n = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+fn inked(px: [u32]) -> i32:
+    var n = 0
+    for p in px:
+        if (p & 0xFFFFFFu32) != 0xFFFFFFu32:
+            n = n + 1
+    n
+
+# Renders one probe on both lanes; returns "" on parity or the first failed fact.
+fn parity_fact(probe: text, css_w: i32, css_h: i32) -> text:
+    val html = file_read(DIR + probe)
+    val cpu = simple_web_page_canvas_render_at_device_scale(html, css_w, css_h, K, "cpu_simd")
+    val vk = simple_web_page_canvas_render_at_device_scale(html, css_w, css_h, K, "vulkan")
+    val want = css_w * K * css_h * K
+    if cpu.readback.pixels.len() != want:
+        return "cpu frame has {cpu.readback.pixels.len()} px, want {want}"
+    if inked(cpu.readback.pixels) == 0:
+        return "cpu frame is blank"
+    if vk.resolved_backend != "vulkan":
+        return "resolved backend is {vk.resolved_backend}"
+    if vk.readback.source != "device_readback":
+        return "readback source is {vk.readback.source}"
+    val off = px_off(cpu.readback.pixels, vk.readback.pixels)
+    print "canvas_probe_vk probe={probe} frame={css_w * K}x{css_h * K} px_off={off}"
+    if off != 0:
+        return "{off} px differ"
+    ""
+
+describe "canvas probe pages, Vulkan == cpu_simd byte for byte at device scale 4":
+    it "stroke probe (canvas 400x40)":
+        expect(parity_fact("canvas_stroke_probe.html", 400, 50)).to_equal("")
+
+    it "path fill probe (canvas 200x40)":
+        expect(parity_fact("canvas_path_fill_probe.html", 200, 50)).to_equal("")
+
+    it "dash probe (canvas 200x40)":
+        expect(parity_fact("canvas_dash_probe.html", 200, 50)).to_equal("")
+
+    it "clip + gradient probe (canvas 320x40)":
+        expect(parity_fact("canvas_clip_grad_probe.html", 320, 50)).to_equal("")
+
+    it "text probe (canvas 1200x80)":
+        expect(parity_fact("canvas_text_probe.html", 1200, 90)).to_equal("")
+
+    it "text2 probe (canvases 800x80 and 80x40)":
+        expect(parity_fact("canvas_text2_probe.html", 900, 140)).to_equal("")

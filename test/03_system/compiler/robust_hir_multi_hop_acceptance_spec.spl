@@ -1,0 +1,44 @@
+"""
+## Purpose and audience
+Purpose: Acceptance for REQ-DIAG-POLICY-001 slice "typed-HIR multi-hop function
+summaries": a foreign value laundered through wrapper functions is still
+reported with its foreign root, and an ffi adapter ends the chain.
+Audience: robust-boundary reviewers.
+## Operator workflow
+Run with the test runner.
+## Compatibility and limitations
+Single-file summaries only; cross-file is a tracked todo.
+"""
+# @req: REQ-DIAG-POLICY-001
+
+use std.spec.*
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.semantics.lint.hir_origin_table.{hir_origin_table_for_module, hir_origin_table_facts, ValueSemanticOrigin}
+
+fn root_of(source: text, subject: text) -> text:
+    val parsed = parse_full_frontend(source, "acc.spl", "acc", Logger(level: 0))
+    var lowering = HirLowering.with_filename("acc.spl")
+    val hir = lowering.lower_module(parsed)
+    for f in hir_origin_table_facts(hir_origin_table_for_module(hir)):
+        if f.subject == subject:
+            return f.root_origin
+    "<missing>"
+
+val CHAIN = "extern fn c_read() -> i32\nfn outer() -> i32:\n    mid()\nfn mid() -> i32:\n    val m = inner()\n    m\nfn inner() -> i32:\n    val r = c_read()\n    r\nfn consumer() -> i32:\n    val a = outer()\n    a\n"
+val ADAPTER = "extern fn c_read() -> i32\n@unsafe(reason: \"adapter\", capabilities: [ffi])\nfn tame() -> i32:\n    c_read()\nfn wrap() -> i32:\n    tame()\nfn consumer() -> i32:\n    val a = wrap()\n    a\n"
+
+describe "Feature: multi-hop typed-HIR origin summaries":
+    it "Scenario: foreign root survives wrapper hops":
+        step("Given a 3-hop wrapper chain over an extern")
+        step("When the HIR origin table is built")
+        step("Then the consumer's value has root extern_return")
+        expect(root_of(CHAIN, "a")).to_equal("extern_return")
+
+    it "Scenario: an ffi adapter ends the chain":
+        step("Given a wrapper over an @unsafe ffi adapter")
+        step("Then the consumer's value is not foreign")
+        expect(root_of(ADAPTER, "a")).to_equal("call")

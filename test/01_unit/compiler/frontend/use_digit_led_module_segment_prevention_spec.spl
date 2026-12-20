@@ -1,0 +1,61 @@
+# Prevention specification for use_digit_led_module_segment_lexed_as_typed_int_2026-11-27.
+# Guards edge cases in the pure-Simple frontend use/export parser:
+# - relative digit-led segments and `as` alias (space before `as` not glued)
+# - leading zeros and consecutive numeric segments absorbed as float (`03.04_system`)
+# - adjacent alnum/radix-like segments (`2d_math`, `03i64`, `0b_bin`, `0o_oct`, `1e_exp`, `0x_hex`)
+# - export forms (`export 03_sys.helper.*`, `export use 03_sys.helper.*`, `export x from 03_sys.helper`)
+# - typed integer unit expressions (`val dist = 03_km`) remain untouched
+# - invalid signed exponent in use path (`use 1.0e+5.foo`) is still rejected
+
+use std.spec
+use compiler.core.parser.{parse_module_silent_checked}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+
+describe "Pure-Simple use-path digit-led segments edge cases (prevention)":
+    it "parses relative digit-led segments and preserves space before alias":
+        val src = 'use .03_sys.helper.{hello}' + "\nuse ..03_sys.helper.hello as hi\nuse 03_sys.helper as h\nfn f() -> i64:\n    0\n"
+        expect(parse_module_silent_checked(src, "prev_rel.spl")).to_equal(false)
+        val mod = parse_and_build_module(src, "prev_rel.spl")
+        expect(mod.imports.len()).to_equal(3)
+        expect(mod.imports[0].module).to_equal(".03_sys.helper")
+        expect(mod.imports[0].items[0].name).to_equal("hello")
+        expect(mod.imports[1].module).to_equal("..03_sys.helper.hello")
+        expect(mod.imports[1].items[0].has_alias).to_equal(true)
+        expect(mod.imports[1].items[0].alias).to_equal("hi")
+        expect(mod.imports[2].module).to_equal("03_sys.helper")
+        expect(mod.imports[2].items[0].has_alias).to_equal(true)
+        expect(mod.imports[2].items[0].alias).to_equal("h")
+
+    it "preserves leading zeros and consecutive numeric segments":
+        val src = "use 00.common.diagnostics.span\n" + 'use 03.04_system.helper.{hello}' + "\nfn f() -> i64:\n    0\n"
+        expect(parse_module_silent_checked(src, "prev_zeros.spl")).to_equal(false)
+        val mod = parse_and_build_module(src, "prev_zeros.spl")
+        expect(mod.imports.len()).to_equal(2)
+        expect(mod.imports[0].module).to_equal("00.common.diagnostics.span")
+        expect(mod.imports[1].module).to_equal("03.04_system.helper")
+        expect(mod.imports[1].items[0].name).to_equal("hello")
+
+    it "parses adjacent alnum, type-suffix, and radix-like segments":
+        val src = 'use 2d_math.vec2.{Vec2}' + "\n" + 'use 03i64.mod_a.{f}' + "\n" + 'use 0b_bin.0o_oct.1e_exp.0x_hex.{x}' + "\nfn g() -> i64:\n    0\n"
+        expect(parse_module_silent_checked(src, "prev_radix.spl")).to_equal(false)
+        val mod = parse_and_build_module(src, "prev_radix.spl")
+        expect(mod.imports.len()).to_equal(3)
+        expect(mod.imports[0].module).to_equal("2d_math.vec2")
+        expect(mod.imports[0].items[0].name).to_equal("Vec2")
+        expect(mod.imports[1].module).to_equal("03i64.mod_a")
+        expect(mod.imports[1].items[0].name).to_equal("f")
+        expect(mod.imports[2].module).to_equal("0b_bin.0o_oct.1e_exp.0x_hex")
+        expect(mod.imports[2].items[0].name).to_equal("x")
+
+    it "parses export and lexical use with digit-led segments":
+        val src = "export 03_sys.helper.*\nexport use 04_sys.mod_b.*\nexport hello from 05_sys.helper\nfn h() -> i64:\n" + '    use 03_sys.local.{v}' + "\n    v()\n"
+        expect(parse_module_silent_checked(src, "prev_export.spl")).to_equal(false)
+        val mod = parse_and_build_module(src, "prev_export.spl")
+        expect(mod.exports.len()).to_equal(3)
+        expect(mod.imports.len()).to_equal(2)
+        expect(mod.imports[0].module).to_equal("04_sys.mod_b")
+        expect(mod.imports[1].module).to_equal("05_sys.helper")
+
+    it "keeps typed integer unit expressions valid and rejects signed exponents in use paths":
+        expect(parse_module_silent_checked("val dist = 03_km\n", "prev_unit.spl")).to_equal(false)
+        expect(parse_module_silent_checked("use 1.0e+5.foo\n", "prev_bad_exp.spl")).to_equal(true)

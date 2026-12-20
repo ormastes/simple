@@ -1,0 +1,165 @@
+# @tag: browser, vulkan, cpu, chrome, quality, perf
+# @cover src/app/browser/vulkan_cpu_chrome_bench.spl 80%
+
+use std.spec.*
+use std.common.types.{Count, Length}
+use std.common.image.png_decode.{decode_png_to_argb}
+use app.browser.vulkan_cpu_chrome_bench.{
+    BenchConfig, BenchOutputFormat, BenchReport, BenchViewport,
+    ComparePanelInput, FixtureBenchReport, PixelBufferInput,
+    QualityCompareMetrics,
+    bench_report_to_json, bench_report_to_sdn,
+    build_browser_home_chrome_html, build_side_by_side_compare_image,
+    compute_quality_metrics, default_bench_config, default_bench_fixtures
+}
+
+fn _make_buf(w: i32, h: i32, fill: u32, accent: u32, accent_count: i64) -> [u32]:
+    val total = (w as i64) * (h as i64)
+    var px: [u32] = [fill; total]
+    var i: i64 = 0
+    while i < accent_count and i < total:
+        px[total - 1 - i] = accent
+        i = i + 1
+    px
+
+describe "Simple Browser Vulkan vs CPU vs Chrome quality and perf helpers":
+    it "exposes all four required comparison fixtures including browser_home_chrome":
+        val fixtures = default_bench_fixtures()
+        expect(fixtures.len()).to_equal(4)
+        expect(fixtures[0].name).to_equal("static_page")
+        expect(fixtures[1].name).to_equal("layout_stress")
+        expect(fixtures[2].name).to_equal("paint_heavy")
+        expect(fixtures[3].name).to_equal("browser_home_chrome")
+        val home_html = build_browser_home_chrome_html()
+        expect(home_html).to_contain("simple://home")
+        expect(home_html).to_contain("Hello, World!")
+        expect(home_html).to_contain("browser-tabstrip")
+
+    it "computes exact match, RMSE, PSNR, and ink coverage for identical and differing buffers":
+        val w = 8
+        val h = 4
+        val buf_a = _make_buf(w, h, 0xFFFFFFFFu32, 0xFFFF0000u32, 8)
+        val buf_b = _make_buf(w, h, 0xFFFFFFFFu32, 0xFFFF0000u32, 8)
+        val buf_c = _make_buf(w, h, 0xFFFFFFFFu32, 0xFF000000u32, 8)
+        val exact = compute_quality_metrics(
+            PixelBufferInput(label: "sw", width: Length(value: w as i64), height: Length(value: h as i64), pixels: buf_a),
+            PixelBufferInput(label: "e2d", width: Length(value: w as i64), height: Length(value: h as i64), pixels: buf_a),
+            PixelBufferInput(label: "vk", width: Length(value: w as i64), height: Length(value: h as i64), pixels: buf_b),
+            PixelBufferInput(label: "chr", width: Length(value: w as i64), height: Length(value: h as i64), pixels: buf_b)
+        )
+        expect(exact.vulkan_vs_cpu_e2d_exact_pct).to_equal("100.00")
+        expect(exact.vulkan_vs_chrome_mean_delta).to_equal("0.00")
+        expect(exact.vulkan_vs_chrome_rmse).to_equal("0.00")
+        expect(exact.vulkan_vs_chrome_psnr_db).to_equal("99.99")
+        expect(exact.vulkan_ink_pct).to_equal("25.00")
+
+        val diffed = compute_quality_metrics(
+            PixelBufferInput(label: "sw", width: Length(value: w as i64), height: Length(value: h as i64), pixels: buf_a),
+            PixelBufferInput(label: "e2d", width: Length(value: w as i64), height: Length(value: h as i64), pixels: buf_a),
+            PixelBufferInput(label: "vk", width: Length(value: w as i64), height: Length(value: h as i64), pixels: buf_b),
+            PixelBufferInput(label: "chr", width: Length(value: w as i64), height: Length(value: h as i64), pixels: buf_c)
+        )
+        expect(diffed.vulkan_vs_cpu_e2d_exact_pct).to_equal("100.00")
+        expect(diffed.vulkan_vs_chrome_tol8_pct).to_equal("75.00")
+        expect(diffed.vulkan_vs_chrome_rmse == "0.00").to_equal(false)
+
+    it "builds a decodable 4-column side-by-side PNG compare image":
+        val w = 16
+        val h = 12
+        val cpu_px = _make_buf(w, h, 0xFFFFFFFFu32, 0xFF112233u32, 24)
+        val vk_px = _make_buf(w, h, 0xFFFFFFFFu32, 0xFF112233u32, 24)
+        val ch_px = _make_buf(w, h, 0xFFFFFFFFu32, 0xFF445566u32, 24)
+        val img = build_side_by_side_compare_image([
+            ComparePanelInput(
+                fixture_name: "static_page",
+                width: Length(value: w as i64),
+                height: Length(value: h as i64),
+                cpu_pixels: cpu_px,
+                vulkan_pixels: vk_px,
+                chrome_pixels: ch_px
+            )
+        ])
+        expect(img.png_bytes.len()).to_be_greater_than(100)
+        match decode_png_to_argb(img.png_bytes):
+            Ok(decoded):
+                expect(decoded.width as i64).to_equal(img.width.value)
+                expect(decoded.height as i64).to_equal(img.height.value)
+            Err(msg):
+                expect(msg).to_equal("")
+
+    it "formats SDN by default and JSON explicitly without synthetic fallback masking":
+        val q = QualityCompareMetrics(
+            vulkan_vs_cpu_e2d_exact_pct: "100.00",
+            vulkan_vs_cpu_sw_exact_pct: "99.50",
+            vulkan_vs_chrome_mean_delta: "12.34",
+            vulkan_vs_chrome_rmse: "24.50",
+            vulkan_vs_chrome_psnr_db: "20.34",
+            vulkan_vs_chrome_tol8_pct: "88.00",
+            cpu_e2d_vs_chrome_mean_delta: "12.34",
+            cpu_e2d_vs_chrome_rmse: "24.50",
+            cpu_e2d_vs_chrome_psnr_db: "20.34",
+            cpu_e2d_vs_chrome_tol8_pct: "88.00",
+            cpu_sw_vs_chrome_mean_delta: "12.40",
+            cpu_sw_vs_chrome_rmse: "24.60",
+            cpu_sw_vs_chrome_psnr_db: "20.30",
+            cpu_sw_vs_chrome_tol8_pct: "87.90",
+            cpu_sw_ink_pct: "14.00",
+            cpu_e2d_ink_pct: "14.00",
+            vulkan_ink_pct: "14.00",
+            chrome_ink_pct: "15.00"
+        )
+        val f = FixtureBenchReport(
+            fixture: "static_page",
+            status: "PASS",
+            source: "measured",
+            error_msg: "",
+            width: Length(value: 1280),
+            height: Length(value: 720),
+            cpu_sw_cold_ms: "10.00",
+            cpu_sw_warm_p50_ms: "5.00",
+            cpu_sw_warm_p95_ms: "6.00",
+            cpu_e2d_cold_ms: "12.00",
+            cpu_e2d_warm_p50_ms: "7.00",
+            cpu_e2d_warm_p95_ms: "8.00",
+            vulkan_cold_ms: "15.00",
+            vulkan_warm_p50_ms: "3.50",
+            vulkan_warm_p95_ms: "4.00",
+            chrome_cold_ms: "200.00",
+            chrome_warm_p50_ms: "180.00",
+            chrome_warm_p95_ms: "190.00",
+            vulkan_vs_chrome_ratio: "0.019",
+            cpu_e2d_vs_vulkan_ratio: "2.000",
+            cpu_sw_vs_vulkan_ratio: "1.429",
+            vulkan_backend: "vulkan",
+            vulkan_readback_source: "device_readback",
+            vulkan_device_identity: "42",
+            vulkan_backend_handle: "7",
+            cpu_png_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            vulkan_png_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            chrome_png_sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            quality: q
+        )
+        val r = BenchReport(
+            status: "PASS",
+            source: "measured",
+            error_msg: "",
+            host_os: "macos",
+            host_arch: "aarch64",
+            viewport_w: Length(value: 1280),
+            viewport_h: Length(value: 720),
+            warmup_iters: Count(value: 1),
+            warm_iters: Count(value: 5),
+            chrome_iters: Count(value: 3),
+            compare_png_path: "/tmp/compare.png",
+            compare_png_sha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            fixtures: [f]
+        )
+        val sdn = bench_report_to_sdn(r)
+        expect(sdn).to_contain("bench_report:")
+        expect(sdn).to_contain("device_readback")
+        val json = bench_report_to_json(r)
+        expect(json).to_contain("\"source\":\"measured\"")
+        expect(json).to_contain("\"vulkan_readback_source\":\"device_readback\"")
+        val cfg = default_bench_config()
+        expect(cfg.viewport.width.value).to_equal(1280)
+        expect(cfg.viewport.height.value).to_equal(720)

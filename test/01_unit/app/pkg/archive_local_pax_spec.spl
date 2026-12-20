@@ -1,0 +1,89 @@
+# AUTHORED_UNRUN: independent local PAX wire records, no extraction authority.
+"""
+Bounded local PAX metadata inspection
+
+## Overview
+
+Inspect a narrow local PAX profile for regular-member metadata. The production
+canonical USTAR reader is unchanged; this inspection never stages a file.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/package_stream_integrity_v1.md
+**Research:** N/A
+"""
+use std.spec.{describe, it, expect, step}
+use std.common.archive.pax_local.{pax_local_metadata_v1, pax_local_metadata_utf8_v1, pax_local_metadata_extended_v1}
+
+fn _wire(value: text) -> [u8]:
+    var bytes: [u8] = []
+    for index in 0..value.byte_len():
+        bytes.push(value.byte_at(index) as u8)
+    bytes
+
+describe "Bounded local PAX metadata inspection":
+    it "decodes a path and payload-size record within exact budgets":
+        step("Inspect independent POSIX length-prefixed ASCII records")
+        val wire = _wire("31 path=share/simple/long-name\n12 size=123\n")
+        val metadata = pax_local_metadata_v1(wire, 43, 123).unwrap()
+        expect(metadata.path).to_equal(Some("share/simple/long-name"))
+        expect(metadata.size).to_equal(Some(123))
+        step("Enforce metadata and eventual payload byte budgets independently")
+        expect(pax_local_metadata_v1(wire, 42, 123).is_err()).to_be(true)
+        expect(pax_local_metadata_v1(wire, 43, 122).is_err()).to_be(true)
+
+    it "preserves absent fields and represents a zero-length regular member":
+        step("Inspect only a size field, leaving the path unspecified")
+        val metadata = pax_local_metadata_v1(_wire("9 size=0\n"), 9, 0).unwrap()
+        expect(metadata.path).to_equal(None)
+        expect(metadata.size).to_equal(Some(0))
+        step("Inspect a path-only field without fabricating a size")
+        val named = pax_local_metadata_v1(_wire("19 path=bin/simple\n"), 19, 0).unwrap()
+        expect(named.path).to_equal(Some("bin/simple"))
+        expect(named.size).to_equal(None)
+
+    it "refuses ambiguous or incomplete metadata records before returning a plan":
+        step("Refuse duplicate size fields and a noncanonical decimal")
+        expect(pax_local_metadata_v1(_wire("9 size=0\n9 size=0\n"), 64, 123).is_err()).to_be(true)
+        expect(pax_local_metadata_v1(_wire("13 size=0001\n"), 64, 123).is_err()).to_be(true)
+        step("Refuse an incomplete record and unsupported keys")
+        expect(pax_local_metadata_v1(_wire("12 size=123"), 64, 123).is_err()).to_be(true)
+        expect(pax_local_metadata_v1(_wire("12 time=123\n"), 64, 123).is_err()).to_be(true)
+        step("Refuse empty metadata and invalid inspection budget")
+        expect(pax_local_metadata_v1([], 64, 123).is_err()).to_be(true)
+        expect(pax_local_metadata_v1(_wire("9 size=0\n"), 4097, 123).is_err()).to_be(true)
+
+    it "validates UTF-8 PAX path bytes in the opt-in profile while preserving strict ASCII default":
+        step("Build a PAX path record containing valid 2-byte UTF-8 (é = 0xC3 0xA9) and invalid UTF-8")
+        # "share/café/tool" -> 16 bytes + "25 path=" (8 bytes) + "\n" (1 byte) = 25 bytes total -> "25 path=share/café/tool\n"
+        var valid_utf8 = _wire("25 path=share/caf")
+        valid_utf8.push(0xc3u8)
+        valid_utf8.push(0xa9u8)
+        for b in _wire("/tool\n"): valid_utf8.push(b)
+        expect(pax_local_metadata_v1(valid_utf8, 64, 123).is_err()).to_be(true)
+        val decoded = pax_local_metadata_utf8_v1(valid_utf8, 64, 123).unwrap()
+        expect(decoded.path.is_some()).to_be(true)
+        expect(decoded.path.unwrap().byte_len()).to_equal(16)
+
+        var bad_utf8 = _wire("16 path=share/")
+        bad_utf8.push(0xffu8)
+        bad_utf8.push(10u8)
+        expect(pax_local_metadata_utf8_v1(bad_utf8, 64, 123).is_err()).to_be(true)
+
+    it "supports bounded extended POSIX PAX keys while preserving strict v1 refusal":
+        step("Decode extended mtime, uid, gid, uname, gname and UTF-8 path records")
+        val ext_wire = _wire("24 mtime=1764633600.125\n12 uid=1000\n12 gid=1000\n15 uname=alice\n15 gname=staff\n12 size=256\n")
+        expect(pax_local_metadata_v1(ext_wire, 256, 1024).is_err()).to_be(true)
+        val ext = pax_local_metadata_extended_v1(ext_wire, 256, 1024, true).unwrap()
+        expect(ext.mtime).to_equal(Some("1764633600.125"))
+        expect(ext.uid).to_equal(Some(1000))
+        expect(ext.gid).to_equal(Some(1000))
+        expect(ext.uname).to_equal(Some("alice"))
+        expect(ext.gname).to_equal(Some("staff"))
+        expect(ext.size).to_equal(Some(256))
+
+        step("Refuse malformed mtime, out-of-range uid, path separators in uname, and duplicates")
+        expect(pax_local_metadata_extended_v1(_wire("15 mtime=1.2.3\n"), 64, 1024, false).is_err()).to_be(true)
+        expect(pax_local_metadata_extended_v1(_wire("18 uid=4294967296\n"), 64, 1024, false).is_err()).to_be(true)
+        expect(pax_local_metadata_extended_v1(_wire("13 uname=a/b\n"), 64, 1024, false).is_err()).to_be(true)
+        expect(pax_local_metadata_extended_v1(_wire("8 uid=1\n8 uid=2\n"), 64, 1024, false).is_err()).to_be(true)

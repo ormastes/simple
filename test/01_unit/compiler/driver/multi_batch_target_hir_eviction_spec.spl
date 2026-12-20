@@ -1,0 +1,147 @@
+# Reproducer spec for Wave P3-R2 multi-batch target-HIR body eviction.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{
+    FILE_WORKER_UNIT_KEEP_FULL_CAP_ENV_V1,
+    FILE_WORKER_UNIT_KEEP_FULL_DEFAULT_CAP_V1,
+    FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1,
+    file_worker_unit_keep_full_cap_v1,
+    file_worker_unit_select_keep_full_paths_v1,
+    file_worker_unit_keep_full_record_v1,
+    file_worker_unit_apply_keep_full_cap_v1,
+    file_worker_unit_keep_full_count_v1,
+    file_worker_unit_keep_full_cap_applied_v1,
+    file_worker_unit_keep_full_pinned_count_v1,
+    file_worker_unit_interface_hir_arm_v1,
+    file_worker_unit_interface_hir_refusal_v1,
+    file_worker_unit_interface_hir_armed_v1,
+    file_worker_unit_row_interface_only_v1,
+    file_worker_unit_keep_full_v1,
+    mir_shard_hir_residency_reset_v1,
+    mir_shard_hir_residency_note_v1,
+    mir_shard_hir_residency_kind_v1,
+    mir_shard_hir_residency_mark_full_v1,
+    mir_shard_hir_residency_mark_evicted_v1,
+    mir_shard_hir_residency_evicted_count_v1,
+    mir_shard_hir_residency_held_v1,
+    mir_shard_hir_residency_interface_v1
+}
+
+describe "Wave P3-R2 multi-batch target-HIR keep-full cap and eviction":
+    it "bounds 64-module target keep-full rows to adaptive cap while honoring explicit env overrides":
+        expect(FILE_WORKER_UNIT_KEEP_FULL_DEFAULT_CAP_V1).to_equal(16)
+        expect(FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1).to_equal(8)
+        expect(FILE_WORKER_UNIT_KEEP_FULL_CAP_ENV_V1).to_equal("SIMPLE_FILE_WORKER_KEEP_FULL_CAP")
+
+        # Small units <= 8 keep all targets full; 64-target units drop to 8.
+        expect(file_worker_unit_keep_full_cap_v1(0, "")).to_equal(0)
+        expect(file_worker_unit_keep_full_cap_v1(1, "")).to_equal(1)
+        expect(file_worker_unit_keep_full_cap_v1(8, "")).to_equal(8)
+        expect(file_worker_unit_keep_full_cap_v1(9, "")).to_equal(8)
+        expect(file_worker_unit_keep_full_cap_v1(64, "")).to_equal(8)
+
+        # Explicit non-negative env overrides always win.
+        expect(file_worker_unit_keep_full_cap_v1(64, "16")).to_equal(16)
+        expect(file_worker_unit_keep_full_cap_v1(64, "32")).to_equal(32)
+        expect(file_worker_unit_keep_full_cap_v1(64, "0")).to_equal(0)
+        # Invalid overrides fall back to adaptive default.
+        expect(file_worker_unit_keep_full_cap_v1(64, "bad")).to_equal(8)
+
+    it "caps 64 targets while pinning AOP advice, macro, and entry rows and evicts across sub-batches":
+        mir_shard_hir_residency_reset_v1()
+        var targets: [text] = []
+        var canonical_by_path: Dict<text, text> = {}
+        var initial_keep_full: [text] = []
+        var idx: i64 = 0
+        while idx < 64:
+            val sp = "src_unit/m" + idx.to_text() + ".spl"
+            val cp = "abs_unit/m" + idx.to_text() + ".spl"
+            targets.push(sp)
+            canonical_by_path[sp] = cp
+            initial_keep_full.push(sp)
+            initial_keep_full.push(cp)
+            idx = idx + 1
+
+        val advice_path = "src_unit" + "/aop_advice_" + "unit.spl"
+        val advice_canon = "abs_unit" + "/aop_advice_" + "unit.spl"
+        val macro_target = targets[40]
+        val entry_target = targets[55]
+        canonical_by_path[advice_path] = advice_canon
+        initial_keep_full.push(advice_path)
+        initial_keep_full.push(advice_canon)
+
+        # Pre-fix: recording all 64 targets + advice yielded 130 rows.
+        file_worker_unit_keep_full_record_v1(initial_keep_full)
+        expect(file_worker_unit_keep_full_count_v1()).to_equal(130)
+
+        # Post-fix: cap at 8 unpinned targets + pinned entry, macro, and advice.
+        val cap = file_worker_unit_keep_full_cap_v1(targets.len(), "")
+        expect(cap).to_equal(8)
+        val capped_rows = file_worker_unit_apply_keep_full_cap_v1(
+            targets, [entry_target, macro_target], canonical_by_path, cap)
+        expect(file_worker_unit_keep_full_cap_applied_v1()).to_equal(8)
+        expect(file_worker_unit_keep_full_pinned_count_v1()).to_be_greater_than(2)
+        # 8 unpinned targets + 3 pinned (entry, macro, advice) = 11 logical modules (22 path+canon rows)
+        expect(capped_rows).to_equal(22)
+        expect(file_worker_unit_keep_full_count_v1()).to_equal(22)
+
+        val refusal = file_worker_unit_interface_hir_refusal_v1(
+            "1", true, capped_rows, false, true, true, false)
+        expect(refusal).to_equal("")
+        expect(file_worker_unit_interface_hir_arm_v1(refusal)).to_equal(true)
+        expect(file_worker_unit_interface_hir_armed_v1()).to_equal(true)
+
+        val keep_dict = file_worker_unit_keep_full_v1()
+        # First 8 targets + pinned advice/macro/entry stay full; targets past cap load interface-only.
+        expect(file_worker_unit_row_interface_only_v1(true, false, targets[0], canonical_by_path[targets[0]], keep_dict)).to_equal(false)
+        expect(file_worker_unit_row_interface_only_v1(true, false, advice_path, advice_canon, keep_dict)).to_equal(false)
+        expect(file_worker_unit_row_interface_only_v1(true, false, macro_target, canonical_by_path[macro_target], keep_dict)).to_equal(false)
+        expect(file_worker_unit_row_interface_only_v1(true, false, entry_target, canonical_by_path[entry_target], keep_dict)).to_equal(false)
+        expect(file_worker_unit_row_interface_only_v1(true, false, targets[10], canonical_by_path[targets[10]], keep_dict)).to_equal(true)
+        expect(file_worker_unit_row_interface_only_v1(true, false, targets[63], canonical_by_path[targets[63]], keep_dict)).to_equal(true)
+
+        # Simulate Phase 3 note + Phase 4 sub-batch reload and eviction for targets[8..24].
+        var batch_i: i64 = 8
+        while batch_i < 24:
+            mir_shard_hir_residency_note_v1(targets[batch_i], "m" + batch_i.to_text(),
+                "k" + batch_i.to_text(), "b" + batch_i.to_text(), "prod", "interface")
+            batch_i = batch_i + 1
+        expect(mir_shard_hir_residency_interface_v1().len()).to_equal(16)
+
+        # Sub-batch 1 (8..15): reload, lower, then evict on staged flush.
+        batch_i = 8
+        while batch_i < 16:
+            mir_shard_hir_residency_mark_full_v1(targets[batch_i])
+            batch_i = batch_i + 1
+        expect(mir_shard_hir_residency_held_v1().len()).to_equal(8)
+        batch_i = 8
+        while batch_i < 16:
+            expect(mir_shard_hir_residency_mark_evicted_v1(targets[batch_i])).to_equal(true)
+            batch_i = batch_i + 1
+        expect(mir_shard_hir_residency_held_v1().len()).to_equal(0)
+        expect(mir_shard_hir_residency_evicted_count_v1()).to_equal(8)
+
+        # Sub-batch 2 (16..23): reload, lower, then evict without retaining sub-batch 1.
+        batch_i = 16
+        while batch_i < 24:
+            mir_shard_hir_residency_mark_full_v1(targets[batch_i])
+            batch_i = batch_i + 1
+        expect(mir_shard_hir_residency_held_v1().len()).to_equal(8)
+        batch_i = 16
+        while batch_i < 24:
+            expect(mir_shard_hir_residency_mark_evicted_v1(targets[batch_i])).to_equal(true)
+            batch_i = batch_i + 1
+        expect(mir_shard_hir_residency_held_v1().len()).to_equal(0)
+        expect(mir_shard_hir_residency_evicted_count_v1()).to_equal(16)
+        expect(mir_shard_hir_residency_kind_v1(targets[10])).to_equal("evicted")
+        mir_shard_hir_residency_reset_v1()
+
+    it "wires keep-full cap in driver_hir_pipeline_lowering before arming unit residency":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        val cap_idx = src.index_of("file_worker_unit_apply_keep_full_cap_v1(")
+        val count_idx = src.index_of("val unit_iface_keep_full_rows = file_worker_unit_keep_full_count_v1()")
+        expect(cap_idx).to_be_greater_than(0)
+        expect(count_idx).to_be_greater_than(cap_idx)
+        expect(src).to_contain("worker_source_barrier_scan_v1(")
+        expect(src).to_contain("FILE_WORKER_UNIT_KEEP_FULL_CAP_ENV_V1")

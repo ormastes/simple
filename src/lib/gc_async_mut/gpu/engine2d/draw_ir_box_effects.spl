@@ -1,0 +1,2127 @@
+# Engine2D-owned typed CSS box-effect decoding and transient raster execution.
+#
+# Draw IR carries only command/style data. This module validates that data
+# before any narrowing conversion, owns bounded transient masks, and executes
+# shadows/background clips through Engine2D.
+
+use std.common.ui.draw_ir.{DrawIrCommand, DrawIrStyleProp}
+use std.common.ui.native_scalar_text.{ui_native_i64_text}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
+use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
+use std.common.math.math.{math_cos, math_sin, MATH_PI}
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage, sfnt_aaa_fill_path_part_coverage, sfnt_aaa_fill_clipped_coverage, sfnt_aaa_path_is_convex}
+use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_gradient_color}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{_rrf_block, _E2D_STROKE_CONIC_W, _e2d_sf, _e2d_unit_div, _e2d_unit_quad_roots, _e2d_stroke_corner_conic, _e2d_conic_stroke, _e2d_corner_stroke_path}
+export use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{engine2d_mix256, engine2d_backdrop_color_matrices, engine2d_backdrop_color_filter_pixels, engine2d_rrect_fill_aaa_corner_cells, engine2d_oval_fill_aaa_grid, engine2d_stroked_rrect_path, engine2d_stroked_rrect_corner_blocks}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
+
+val _E2D_BOX_MAX_STYLE_VALUE_BYTES: i64 = 65536
+val _E2D_BOX_MAX_SHADOW_LAYERS: i32 = 24
+val _E2D_BOX_MAX_SHADOW_EXTENT: i64 = 65536
+val _E2D_BOX_MAX_TRANSIENT_PIXELS: i64 = 16777216
+val _E2D_BOX_I32_MIN: i64 = -2147483648
+val _E2D_BOX_I32_MAX: i64 = 2147483647
+val _E2D_BOX_INVALID_I64: i64 = -9223372036854775807
+
+struct Engine2dDrawIrBoxShadowLayer:
+    kind: text
+    offset_x: i32
+    offset_y: i32
+    blur_radius: i32
+    spread_radius: i32
+    color: u32
+
+struct Engine2dDrawIrTypedBoxShadows:
+    schema_present: bool
+    valid: bool
+    layers: [Engine2dDrawIrBoxShadowLayer]
+
+struct Engine2dDrawIrCornerRadii:
+    schema_present: bool
+    valid: bool
+    top_left: i32
+    top_right: i32
+    bottom_right: i32
+    bottom_left: i32
+
+struct Engine2dDrawIrLegacyShadow:
+    visible: bool
+    safe: bool
+    offset_x: i32
+    offset_y: i32
+    blur_radius: i32
+    color: u32
+
+fn _e2d_box_style_value(props: [DrawIrStyleProp], key: text) -> text:
+    for prop in props:
+        if prop.key == key:
+            return prop.value
+    ""
+
+fn _e2d_box_unique_style_value(
+    props: [DrawIrStyleProp], key: text
+) -> text:
+    var found = ""
+    var count = 0
+    for prop in props:
+        if prop.key == key:
+            found = prop.value
+            count = count + 1
+    if count != 1:
+        return ""
+    found
+
+fn _e2d_box_style_key_count(
+    props: [DrawIrStyleProp], key: text
+) -> i32:
+    var count = 0
+    for prop in props:
+        if prop.key == key:
+            count = count + 1
+    count
+
+fn _e2d_box_nth_int(value: text, n: i32, fallback: i64) -> i64:
+    if value.len() > _E2D_BOX_MAX_STYLE_VALUE_BYTES:
+        return fallback
+    var count = 0
+    var index: i64 = 0
+    val cs = value.chars()
+    while index < cs.len():
+        val first: i64 = cs[index].char_code_at(0)
+        val digit = first >= 48 and first <= 57
+        var sign = false
+        if (first == 45 or first == 43) and index + 1 < cs.len():
+            val next: i64 = cs[index + 1].char_code_at(0)
+            sign = next >= 48 and next <= 57
+        if digit or sign:
+            val negative = first == 45
+            if first == 45 or first == 43:
+                index = index + 1
+            var parsed: i64 = 0
+            while index < cs.len():
+                val ch: i64 = cs[index].char_code_at(0)
+                if ch < 48 or ch > 57:
+                    break
+                val value_digit = ch - 48
+                if parsed > (9223372036854775807 - value_digit) / 10:
+                    return fallback
+                parsed = parsed * 10 + value_digit
+                index = index + 1
+            if negative:
+                parsed = 0 - parsed
+            if count == n:
+                return parsed
+            count = count + 1
+        else:
+            index = index + 1
+    fallback
+
+fn _e2d_box_decimal(
+    value: text, minimum: i64, maximum: i64
+) -> i64:
+    val n = value.byte_len()
+    if n == 0 or n > 20:
+        return _E2D_BOX_INVALID_I64
+    var index: i64 = 0
+    var negative = false
+    if value.byte_at(0) == 45:
+        negative = true
+        index = 1
+    if index >= n:
+        return _E2D_BOX_INVALID_I64
+    var parsed: i64 = 0
+    while index < n:
+        val ch: i64 = value.byte_at(index)
+        if ch < 48 or ch > 57:
+            return _E2D_BOX_INVALID_I64
+        val digit = ch - 48
+        if parsed > (9223372036854775807 - digit) / 10:
+            return _E2D_BOX_INVALID_I64
+        parsed = parsed * 10 + digit
+        index = index + 1
+    if negative:
+        parsed = 0 - parsed
+    if parsed < minimum or parsed > maximum:
+        return _E2D_BOX_INVALID_I64
+    parsed
+
+fn _e2d_box_shadow_layer_key(index: i32, field: text) -> text:
+    (
+        "box-shadow-layer-" + ui_native_i64_text(index as i64) +
+        "-" + field
+    )
+
+fn engine2d_draw_ir_typed_shadow_key_supported(key: text) -> bool:
+    if key == "box-shadow-layer-schema" or key == "box-shadow-layer-count":
+        return true
+    var index = 0
+    while index < _E2D_BOX_MAX_SHADOW_LAYERS:
+        if key == _e2d_box_shadow_layer_key(index, "kind"):
+            return true
+        if key == _e2d_box_shadow_layer_key(index, "offset-x"):
+            return true
+        if key == _e2d_box_shadow_layer_key(index, "offset-y"):
+            return true
+        if key == _e2d_box_shadow_layer_key(index, "blur-radius"):
+            return true
+        if key == _e2d_box_shadow_layer_key(index, "spread-radius"):
+            return true
+        if key == _e2d_box_shadow_layer_key(index, "color"):
+            return true
+        index = index + 1
+    false
+
+fn _e2d_box_typed_shadow_prop_count(
+    style: [DrawIrStyleProp]
+) -> i32:
+    var count = 0
+    for prop in style:
+        if prop.key.starts_with("box-shadow-layer-"):
+            count = count + 1
+    count
+
+fn engine2d_draw_ir_typed_box_shadows(
+    style: [DrawIrStyleProp]
+) -> Engine2dDrawIrTypedBoxShadows:
+    var empty: [Engine2dDrawIrBoxShadowLayer] = []
+    val schema_count = _e2d_box_style_key_count(
+        style, "box-shadow-layer-schema")
+    if schema_count == 0:
+        return Engine2dDrawIrTypedBoxShadows(
+            schema_present: false, valid: false, layers: empty)
+    val schema = _e2d_box_unique_style_value(
+        style, "box-shadow-layer-schema")
+    if schema_count != 1 or schema != "web-box-shadow-layers-v1":
+        return Engine2dDrawIrTypedBoxShadows(
+            schema_present: true, valid: false, layers: empty)
+    val count64 = _e2d_box_decimal(
+        _e2d_box_unique_style_value(style, "box-shadow-layer-count"),
+        0,
+        _E2D_BOX_MAX_SHADOW_LAYERS as i64
+    )
+    if count64 == _E2D_BOX_INVALID_I64:
+        return Engine2dDrawIrTypedBoxShadows(
+            schema_present: true, valid: false, layers: empty)
+    val count = count64 as i32
+    if _e2d_box_typed_shadow_prop_count(style) != 2 + count * 6:
+        return Engine2dDrawIrTypedBoxShadows(
+            schema_present: true, valid: false, layers: empty)
+    var layers: [Engine2dDrawIrBoxShadowLayer] = []
+    var index = 0
+    while index < count:
+        val kind = _e2d_box_unique_style_value(
+            style, _e2d_box_shadow_layer_key(index, "kind"))
+        val offset_x = _e2d_box_decimal(
+            _e2d_box_unique_style_value(
+                style, _e2d_box_shadow_layer_key(index, "offset-x")),
+            0 - _E2D_BOX_MAX_SHADOW_EXTENT,
+            _E2D_BOX_MAX_SHADOW_EXTENT
+        )
+        val offset_y = _e2d_box_decimal(
+            _e2d_box_unique_style_value(
+                style, _e2d_box_shadow_layer_key(index, "offset-y")),
+            0 - _E2D_BOX_MAX_SHADOW_EXTENT,
+            _E2D_BOX_MAX_SHADOW_EXTENT
+        )
+        val blur_radius = _e2d_box_decimal(
+            _e2d_box_unique_style_value(
+                style, _e2d_box_shadow_layer_key(index, "blur-radius")),
+            0,
+            _E2D_BOX_MAX_SHADOW_EXTENT
+        )
+        val spread_radius = _e2d_box_decimal(
+            _e2d_box_unique_style_value(
+                style, _e2d_box_shadow_layer_key(index, "spread-radius")),
+            0 - _E2D_BOX_MAX_SHADOW_EXTENT,
+            _E2D_BOX_MAX_SHADOW_EXTENT
+        )
+        val color = _e2d_box_decimal(
+            _e2d_box_unique_style_value(
+                style, _e2d_box_shadow_layer_key(index, "color")),
+            0,
+            4294967295
+        )
+        if ((kind != "outer" and kind != "inset") or
+            offset_x == _E2D_BOX_INVALID_I64 or
+            offset_y == _E2D_BOX_INVALID_I64 or
+            blur_radius == _E2D_BOX_INVALID_I64 or
+            spread_radius == _E2D_BOX_INVALID_I64 or
+            color == _E2D_BOX_INVALID_I64):
+            return Engine2dDrawIrTypedBoxShadows(
+                schema_present: true, valid: false, layers: empty)
+        layers.push(Engine2dDrawIrBoxShadowLayer(
+            kind: kind,
+            offset_x: offset_x as i32,
+            offset_y: offset_y as i32,
+            blur_radius: blur_radius as i32,
+            spread_radius: spread_radius as i32,
+            color: color as u32
+        ))
+        index = index + 1
+    Engine2dDrawIrTypedBoxShadows(
+        schema_present: true, valid: true, layers: layers)
+
+fn engine2d_draw_ir_typed_corner_radii(
+    style: [DrawIrStyleProp]
+) -> Engine2dDrawIrCornerRadii:
+    val top_left_count = _e2d_box_style_key_count(
+        style, "border-top-left-radius")
+    val top_right_count = _e2d_box_style_key_count(
+        style, "border-top-right-radius")
+    val bottom_right_count = _e2d_box_style_key_count(
+        style, "border-bottom-right-radius")
+    val bottom_left_count = _e2d_box_style_key_count(
+        style, "border-bottom-left-radius")
+    val schema_present = (
+        top_left_count + top_right_count +
+        bottom_right_count + bottom_left_count > 0
+    )
+    if not schema_present:
+        return Engine2dDrawIrCornerRadii(
+            schema_present: false, valid: false,
+            top_left: 0, top_right: 0, bottom_right: 0, bottom_left: 0)
+    if (top_left_count != 1 or top_right_count != 1 or
+        bottom_right_count != 1 or bottom_left_count != 1):
+        return Engine2dDrawIrCornerRadii(
+            schema_present: true, valid: false,
+            top_left: 0, top_right: 0, bottom_right: 0, bottom_left: 0)
+    val top_left = _e2d_box_decimal(
+        _e2d_box_unique_style_value(style, "border-top-left-radius"),
+        0, _E2D_BOX_I32_MAX)
+    val top_right = _e2d_box_decimal(
+        _e2d_box_unique_style_value(style, "border-top-right-radius"),
+        0, _E2D_BOX_I32_MAX)
+    val bottom_right = _e2d_box_decimal(
+        _e2d_box_unique_style_value(style, "border-bottom-right-radius"),
+        0, _E2D_BOX_I32_MAX)
+    val bottom_left = _e2d_box_decimal(
+        _e2d_box_unique_style_value(style, "border-bottom-left-radius"),
+        0, _E2D_BOX_I32_MAX)
+    val valid = (
+        top_left != _E2D_BOX_INVALID_I64 and
+        top_right != _E2D_BOX_INVALID_I64 and
+        bottom_right != _E2D_BOX_INVALID_I64 and
+        bottom_left != _E2D_BOX_INVALID_I64
+    )
+    Engine2dDrawIrCornerRadii(
+        schema_present: true,
+        valid: valid,
+        top_left: if valid: top_left as i32 else: 0,
+        top_right: if valid: top_right as i32 else: 0,
+        bottom_right: if valid: bottom_right as i32 else: 0,
+        bottom_left: if valid: bottom_left as i32 else: 0
+    )
+
+fn engine2d_draw_ir_uniform_corner_radius(
+    corners: Engine2dDrawIrCornerRadii
+) -> i32:
+    if (corners.valid and corners.top_left == corners.top_right and
+        corners.top_right == corners.bottom_right and
+        corners.bottom_right == corners.bottom_left):
+        return corners.top_left
+    -1
+
+fn engine2d_draw_ir_clamp_uniform_radius(
+    radius: i32, width: i32, height: i32
+) -> i32:
+    if radius < 0:
+        return radius
+    if width <= 0 or height <= 0:
+        return 0
+    var clamped = radius
+    if clamped > width / 2:
+        clamped = width / 2
+    if clamped > height / 2:
+        clamped = height / 2
+    clamped
+
+fn engine2d_draw_ir_uniform_corners(
+    radius: i32
+) -> Engine2dDrawIrCornerRadii:
+    val safe_radius = if radius > 0: radius else: 0
+    Engine2dDrawIrCornerRadii(
+        schema_present: false,
+        valid: true,
+        top_left: safe_radius,
+        top_right: safe_radius,
+        bottom_right: safe_radius,
+        bottom_left: safe_radius
+    )
+
+fn engine2d_draw_ir_legacy_uniform_radius(
+    style: [DrawIrStyleProp]
+) -> i32:
+    val radius = _e2d_box_nth_int(
+        _e2d_box_style_value(style, "border-radius"),
+        0,
+        _E2D_BOX_INVALID_I64
+    )
+    if radius < 0 or radius > _E2D_BOX_I32_MAX:
+        return 0
+    radius as i32
+
+fn _e2d_box_i32(value: i64) -> bool:
+    value >= _E2D_BOX_I32_MIN and value <= _E2D_BOX_I32_MAX
+
+fn engine2d_draw_ir_mask_geometry_safe(
+    x: i32, y: i32, width: i32, height: i32
+) -> bool:
+    if width <= 0 or height <= 0:
+        return false
+    val right = (x as i64) + (width as i64)
+    val bottom = (y as i64) + (height as i64)
+    val pixels = (width as i64) * (height as i64)
+    (
+        _e2d_box_i32(right) and _e2d_box_i32(bottom) and
+        pixels > 0 and pixels <= _E2D_BOX_MAX_TRANSIENT_PIXELS
+    )
+
+fn _e2d_box_shadow_call_safe(
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    offset_x: i64,
+    offset_y: i64,
+    blur: i64,
+    frame_w: i64,
+    frame_h: i64
+) -> bool:
+    if (not _e2d_box_i32(x) or not _e2d_box_i32(y) or
+        not _e2d_box_i32(width) or not _e2d_box_i32(height) or
+        not _e2d_box_i32(offset_x) or not _e2d_box_i32(offset_y) or
+        blur < 0 or not _e2d_box_i32(blur) or width <= 0 or height <= 0):
+        return false
+    val shifted_x = x + offset_x
+    val shifted_y = y + offset_y
+    val expanded_width = width + 2 * blur
+    val expanded_height = height + 2 * blur
+    val left = shifted_x - blur
+    val top = shifted_y - blur
+    val right = left + expanded_width
+    val bottom = top + expanded_height
+    if (not _e2d_box_i32(shifted_x) or not _e2d_box_i32(shifted_y) or
+        not _e2d_box_i32(expanded_width) or
+        not _e2d_box_i32(expanded_height) or
+        not _e2d_box_i32(left) or not _e2d_box_i32(top) or
+        not _e2d_box_i32(right) or not _e2d_box_i32(bottom) or
+        expanded_width <= 0 or expanded_height <= 0):
+        return false
+    # The painter reads and writes only the part of the shadow inside the
+    # frame, and its blur profiles are O(width + height). With a known frame
+    # the bound is that part, so a box far taller than the frame (a long page
+    # panel: 852 x 16939 CSS px is 231M px at device scale 4) keeps its shadow.
+    if frame_w > 0 and frame_h > 0:
+        if (expanded_width > _E2D_BOX_MAX_TRANSIENT_PIXELS or
+            expanded_height > _E2D_BOX_MAX_TRANSIENT_PIXELS):
+            return false
+        # The painter pads by 2 * blur a side.
+        val reach_left = if left - blur > 0: left - blur else: 0
+        val reach_top = if top - blur > 0: top - blur else: 0
+        val reach_right = if right + blur < frame_w: right + blur else: frame_w
+        val reach_bottom = if bottom + blur < frame_h: bottom + blur else: frame_h
+        if reach_right <= reach_left or reach_bottom <= reach_top:
+            return true
+        return (
+            (reach_right - reach_left) * (reach_bottom - reach_top) <=
+            _E2D_BOX_MAX_TRANSIENT_PIXELS
+        )
+    val expanded_pixels = expanded_width * expanded_height
+    (
+        expanded_pixels > 0 and
+        expanded_pixels <= _E2D_BOX_MAX_TRANSIENT_PIXELS
+    )
+
+fn engine2d_draw_ir_typed_shadow_geometry_safe(
+    layers: [Engine2dDrawIrBoxShadowLayer],
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    frame_w: i32 = 0,
+    frame_h: i32 = 0
+) -> bool:
+    if width <= 0 or height <= 0:
+        return false
+    for layer in layers:
+        if layer.kind == "outer":
+            val spread = layer.spread_radius as i64
+            val shadow_x = (x as i64) - spread
+            val shadow_y = (y as i64) - spread
+            val shadow_width = (width as i64) + 2 * spread
+            val shadow_height = (height as i64) + 2 * spread
+            # A sufficiently negative spread erases this layer without a draw.
+            if shadow_width > 0 and shadow_height > 0:
+                if not _e2d_box_shadow_call_safe(
+                    shadow_x,
+                    shadow_y,
+                    shadow_width,
+                    shadow_height,
+                    layer.offset_x as i64,
+                    layer.offset_y as i64,
+                    layer.blur_radius as i64,
+                    frame_w as i64,
+                    frame_h as i64
+                ):
+                    return false
+        elif layer.kind == "inset":
+            val thickness = (
+                (layer.blur_radius as i64) +
+                (layer.spread_radius as i64)
+            )
+            if (not _e2d_box_i32(thickness) or
+                not engine2d_draw_ir_mask_geometry_safe(
+                    x, y, width, height)):
+                return false
+        else:
+            return false
+    true
+
+fn engine2d_draw_ir_has_inset_shadow(
+    layers: [Engine2dDrawIrBoxShadowLayer]
+) -> bool:
+    for layer in layers:
+        if layer.kind == "inset":
+            return true
+    false
+
+fn _e2d_box_legacy_shadow(
+    style: [DrawIrStyleProp],
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    frame_w: i32,
+    frame_h: i32
+) -> Engine2dDrawIrLegacyShadow:
+    val value = _e2d_box_style_value(style, "box-shadow")
+    if value == "" or value == "none":
+        return Engine2dDrawIrLegacyShadow(
+            visible: false, safe: true,
+            offset_x: 0, offset_y: 0, blur_radius: 0, color: 0u32)
+    val offset_x = _e2d_box_nth_int(value, 0, _E2D_BOX_INVALID_I64)
+    val offset_y = _e2d_box_nth_int(value, 1, _E2D_BOX_INVALID_I64)
+    val color = _e2d_box_nth_int(value, 2, _E2D_BOX_INVALID_I64)
+    val blur = _e2d_box_nth_int(
+        _e2d_box_style_value(style, "box-shadow-blur-radius"),
+        0,
+        0
+    )
+    if color < 0 or color > 4294967295:
+        return Engine2dDrawIrLegacyShadow(
+            visible: false, safe: true,
+            offset_x: 0, offset_y: 0, blur_radius: 0, color: 0u32)
+    val packed_color = color as u32
+    val visible = ((packed_color >> 24) & 0xFFu32) != 0u32
+    if not visible:
+        return Engine2dDrawIrLegacyShadow(
+            visible: false, safe: true,
+            offset_x: 0, offset_y: 0, blur_radius: 0, color: packed_color)
+    val values_safe = (
+        offset_x >= 0 - _E2D_BOX_MAX_SHADOW_EXTENT and
+        offset_x <= _E2D_BOX_MAX_SHADOW_EXTENT and
+        offset_y >= 0 - _E2D_BOX_MAX_SHADOW_EXTENT and
+        offset_y <= _E2D_BOX_MAX_SHADOW_EXTENT and
+        blur >= 0 and blur <= _E2D_BOX_MAX_SHADOW_EXTENT
+    )
+    if not values_safe:
+        return Engine2dDrawIrLegacyShadow(
+            visible: true, safe: false,
+            offset_x: 0, offset_y: 0, blur_radius: 0, color: packed_color)
+    val geometry_safe = _e2d_box_shadow_call_safe(
+        x as i64,
+        y as i64,
+        width as i64,
+        height as i64,
+        offset_x,
+        offset_y,
+        blur,
+        frame_w as i64,
+        frame_h as i64
+    )
+    Engine2dDrawIrLegacyShadow(
+        visible: visible,
+        safe: geometry_safe,
+        offset_x: offset_x as i32,
+        offset_y: offset_y as i32,
+        blur_radius: blur as i32,
+        color: packed_color
+    )
+
+fn engine2d_draw_ir_legacy_shadow_safe(
+    style: [DrawIrStyleProp],
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    frame_w: i32 = 0,
+    frame_h: i32 = 0
+) -> bool:
+    val shadow = _e2d_box_legacy_shadow(
+        style, x, y, width, height, frame_w, frame_h)
+    shadow.safe
+
+fn engine2d_draw_ir_render_legacy_shadow(
+    engine: Engine2D,
+    style: [DrawIrStyleProp],
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    frame_w: i32 = 0,
+    frame_h: i32 = 0,
+    hole_x: i32 = 0,
+    hole_y: i32 = 0,
+    hole_w: i32 = 0,
+    hole_h: i32 = 0
+) -> Engine2D:
+    var eng = engine
+    val shadow = _e2d_box_legacy_shadow(
+        style, x, y, width, height, frame_w, frame_h)
+    if shadow.visible and shadow.safe:
+        eng.draw_shadow_rect_outside(
+            x, y, width, height,
+            shadow.offset_x, shadow.offset_y,
+            shadow.blur_radius, shadow.color,
+            hole_x, hole_y, hole_w, hole_h)
+    eng
+
+fn engine2d_draw_ir_render_typed_outer_shadows(
+    engine: Engine2D,
+    layers: [Engine2dDrawIrBoxShadowLayer],
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    frame_w: i32 = 0,
+    frame_h: i32 = 0,
+    hole_x: i32 = 0,
+    hole_y: i32 = 0,
+    hole_w: i32 = 0,
+    hole_h: i32 = 0
+) -> Engine2D:
+    var eng = engine
+    var index = layers.len()
+    while index > 0:
+        index = index - 1
+        val layer = layers[index]
+        if layer.kind == "outer" and ((layer.color >> 24) & 0xFFu32) != 0u32:
+            val spread = layer.spread_radius as i64
+            val shadow_x = (x as i64) - spread
+            val shadow_y = (y as i64) - spread
+            val shadow_width = (width as i64) + 2 * spread
+            val shadow_height = (height as i64) + 2 * spread
+            if (shadow_width > 0 and shadow_height > 0 and
+                _e2d_box_shadow_call_safe(
+                    shadow_x, shadow_y, shadow_width, shadow_height,
+                    layer.offset_x as i64, layer.offset_y as i64,
+                    layer.blur_radius as i64,
+                    frame_w as i64, frame_h as i64)):
+                eng.draw_shadow_rect_outside(
+                    shadow_x as i32,
+                    shadow_y as i32,
+                    shadow_width as i32,
+                    shadow_height as i32,
+                    layer.offset_x,
+                    layer.offset_y,
+                    layer.blur_radius,
+                    layer.color,
+                    hole_x, hole_y, hole_w, hole_h
+                )
+    eng
+
+# True when a visible outer shadow will paint: a typed outer layer, or the
+# legacy aggregate when the typed list was not admitted.
+fn engine2d_draw_ir_has_outer_shadow(
+    layers: [Engine2dDrawIrBoxShadowLayer], typed_admitted: bool,
+    style: [DrawIrStyleProp], x: i32, y: i32, width: i32, height: i32,
+    frame_w: i32 = 0, frame_h: i32 = 0
+) -> bool:
+    if not typed_admitted:
+        val shadow = _e2d_box_legacy_shadow(
+            style, x, y, width, height, frame_w, frame_h)
+        return shadow.visible and shadow.safe
+    for layer in layers:
+        if layer.kind == "outer" and ((layer.color >> 24) & 0xFFu32) != 0u32:
+            return true
+    false
+
+# CSS Backgrounds 3 §7.1: an outer shadow is clipped to outside the border
+# box, so a translucent box shows what was under it, not its own shadow.
+# `pre` / `post` are the region (kx, ky, kw, kh) read before / after the
+# shadows; returns `post` with `pre` restored inside the rounded border box
+# (x, y, width, height). Corner pixels are mixed by their coverage of the
+# box (Chrome anti-aliases the clip), one span per row elsewhere.
+fn engine2d_draw_ir_shadow_knockout_pixels(
+    pre: [u32], post: [u32], kx: i32, ky: i32, kw: i32, kh: i32,
+    x: i32, y: i32, width: i32, height: i32,
+    corners: Engine2dDrawIrCornerRadii
+) -> [u32]:
+    var out = post
+    if kw <= 0 or kh <= 0 or pre.len() != post.len() or post.len() != (kw as i64) * (kh as i64):
+        return out
+    val tl = _e2d_box_corner_radius(corners.top_left, width, height)
+    val tr = _e2d_box_corner_radius(corners.top_right, width, height)
+    val br = _e2d_box_corner_radius(corners.bottom_right, width, height)
+    val bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
+    val left = if tl > bl: tl else: bl
+    val right = if tr > br: tr else: br
+    var row = 0
+    # cpu-lane-loop-ok: one span copy per row of one shadowed translucent box; bound kh
+    while row < kh:
+        val py = ky + row
+        val off = (row as i64) * (kw as i64)
+        out.write_span(pre, off, off, kw as i64)
+        val top_band = py < y + (if tl > tr: tl else: tr)
+        val bottom_band = py >= y + height - (if bl > br: bl else: br)
+        if top_band or bottom_band:
+            var col = 0
+            # cpu-lane-loop-ok: coverage mix across the corner bands only; bound kw
+            while col < kw:
+                val px = kx + col
+                if px < x + left or px >= x + width - right:
+                    val cov = rounded_rect_coverage256(px, py, x, y, width, height, tl, tr, br, bl)
+                    if cov < 256:
+                        out[off + (col as i64)] = engine2d_mix256(pre[off + (col as i64)], post[off + (col as i64)], cov)
+                col = col + 1
+        row = row + 1
+    out
+
+# The rows [y0, y1) of the border box (y, width, height) below its top corner
+# bands and above its bottom ones, radii clamped as the knockout above clamps
+# them: every pixel of those rows is inside the rounded box, and the knockout
+# restores each of them whole.
+fn engine2d_draw_ir_box_straight_rows(
+    y: i32, width: i32, height: i32, corners: Engine2dDrawIrCornerRadii
+) -> [i32]:
+    val tl = _e2d_box_corner_radius(corners.top_left, width, height)
+    val tr = _e2d_box_corner_radius(corners.top_right, width, height)
+    val br = _e2d_box_corner_radius(corners.bottom_right, width, height)
+    val bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
+    [y + (if tl > tr: tl else: tr), y + height - (if bl > br: bl else: br)]
+
+fn _e2d_box_corner_radius(
+    radius: i32, width: i32, height: i32
+) -> i32:
+    var clamped = radius
+    if clamped < 0:
+        clamped = 0
+    if clamped > width / 2:
+        clamped = width / 2
+    if clamped > height / 2:
+        clamped = height / 2
+    clamped
+
+fn _e2d_box_inside_corner(
+    dx: i32, dy: i32, radius: i32
+) -> bool:
+    if radius <= 0:
+        return true
+    # dx/dy index the pixel from the arc centre; test its centre, as Chrome's
+    # coverage does (an index test reaches half a pixel past the arc).
+    val nx = (dx.to_f64() + 0.5) / radius.to_f64()
+    val ny = (dy.to_f64() + 0.5) / radius.to_f64()
+    nx * nx + ny * ny <= 1.0
+
+fn _e2d_box_inside_corners(
+    px: i32,
+    py: i32,
+    width: i32,
+    height: i32,
+    corners: Engine2dDrawIrCornerRadii
+) -> bool:
+    val top_left = _e2d_box_corner_radius(
+        corners.top_left, width, height)
+    val top_right = _e2d_box_corner_radius(
+        corners.top_right, width, height)
+    val bottom_right = _e2d_box_corner_radius(
+        corners.bottom_right, width, height)
+    val bottom_left = _e2d_box_corner_radius(
+        corners.bottom_left, width, height)
+    if px < top_left and py < top_left:
+        return _e2d_box_inside_corner(
+            top_left - 1 - px, top_left - 1 - py, top_left)
+    if px >= width - top_right and py < top_right:
+        return _e2d_box_inside_corner(
+            px - (width - top_right), top_right - 1 - py, top_right)
+    if px >= width - bottom_right and py >= height - bottom_right:
+        return _e2d_box_inside_corner(
+            px - (width - bottom_right),
+            py - (height - bottom_right),
+            bottom_right)
+    if px < bottom_left and py >= height - bottom_left:
+        return _e2d_box_inside_corner(
+            bottom_left - 1 - px,
+            py - (height - bottom_left),
+            bottom_left)
+    true
+
+fn _e2d_box_gradient_row_color(
+    top_color: u32, bottom_color: u32, row: i32, height: i32
+) -> u32:
+    if effect_engine_override_code() != 0:
+        return effect_engine_override_gradient_color(top_color, bottom_color, row, height)
+    val denominator = if height > 1: height - 1 else: 1
+    rgba(
+        color_r(top_color) +
+            (color_r(bottom_color) - color_r(top_color)) * row / denominator,
+        color_g(top_color) +
+            (color_g(bottom_color) - color_g(top_color)) * row / denominator,
+        color_b(top_color) +
+            (color_b(bottom_color) - color_b(top_color)) * row / denominator,
+        color_a(top_color) +
+            (color_a(bottom_color) - color_a(top_color)) * row / denominator
+    )
+
+# Inside the padding box of a bordered box with per-corner radii: the inner
+# corner is an ellipse with radii (r - side width) on each axis, tested at
+# the pixel centre.
+fn _e2d_box_inside_inner(
+    px: i32, py: i32, width: i32, height: i32,
+    lw: i32, tw: i32, rw: i32, bw: i32,
+    corners: Engine2dDrawIrCornerRadii
+) -> bool:
+    if px < lw or py < tw or px >= width - rw or py >= height - bw:
+        return false
+    val cx = px.to_f64() + 0.5
+    val cy = py.to_f64() + 0.5
+    val tl = _e2d_box_corner_radius(corners.top_left, width, height)
+    val tr = _e2d_box_corner_radius(corners.top_right, width, height)
+    val br = _e2d_box_corner_radius(corners.bottom_right, width, height)
+    val bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
+    if not _e2d_box_inner_corner_ok(cx, cy, tl.to_f64(), tl - lw, tl - tw):
+        return false
+    if not _e2d_box_inner_corner_ok(width.to_f64() - cx, cy, tr.to_f64(), tr - rw, tr - tw):
+        return false
+    if not _e2d_box_inner_corner_ok(width.to_f64() - cx, height.to_f64() - cy, br.to_f64(), br - rw, br - bw):
+        return false
+    _e2d_box_inner_corner_ok(cx, height.to_f64() - cy, bl.to_f64(), bl - lw, bl - bw)
+
+# (ux, uy): pixel centre measured from this corner of the border box. The
+# inner ellipse is centred at (r, r) with radii (rx, ry).
+fn _e2d_box_inner_corner_ok(ux: f64, uy: f64, r: f64, rx: i32, ry: i32) -> bool:
+    if rx <= 0 or ry <= 0 or ux >= r or uy >= r:
+        return true
+    val nx = (r - ux) / rx.to_f64()
+    val ny = (r - uy) / ry.to_f64()
+    nx * nx + ny * ny <= 1.0
+
+# Which side owns a ring pixel: in each quadrant the join runs from the outer
+# box corner to the inner box corner. (ux, uy) is the pixel centre measured
+# from that outer corner; hw / vw are the horizontal / vertical side widths.
+fn _e2d_box_horizontal_side(ux: f64, uy: f64, hw: i32, vw: i32) -> bool:
+    uy * vw.to_f64() < ux * hw.to_f64()
+
+# A border whose corner radii differ (or a rounded border whose sides differ):
+# the ring between the outer per-corner shape -- the same mask as
+# `engine2d_draw_ir_render_typed_background` -- and the inner one, each pixel
+# in its side's colour, composited once. Solid sides only.
+fn engine2d_draw_ir_render_typed_border_ring(
+    engine: Engine2D, x: i32, y: i32, width: i32, height: i32,
+    widths: [i32], colors: [u32], corners: Engine2dDrawIrCornerRadii
+) -> Engine2D:
+    var eng = engine
+    # The ring allocates only its strips, so a box taller than the framebuffer
+    # (a dpr4 page-long section, > 16.7M px) must still paint its border; the
+    # area cap applies only to the whole-box fallback below.
+    if width <= 0 or height <= 0 or not _e2d_box_i32((x as i64) + (width as i64)) or
+            not _e2d_box_i32((y as i64) + (height as i64)):
+        return eng
+    val tw = widths[0]
+    val rw = widths[1]
+    val bw = widths[2]
+    val lw = widths[3]
+    # Interior: past every side width and every corner radius a pixel is inside
+    # the inner shape (`_e2d_box_inner_corner_ok` is true once ux or uy >= r),
+    # so it is never ring. Only the four strips around it are classified and
+    # blended -- cost is the ring area, not the box area (the html catalog page
+    # went 41 s -> >1200 s when every rounded border took this path).
+    val r_tl = _e2d_box_corner_radius(corners.top_left, width, height)
+    val r_tr = _e2d_box_corner_radius(corners.top_right, width, height)
+    val r_br = _e2d_box_corner_radius(corners.bottom_right, width, height)
+    val r_bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
+    val r_left = if r_tl > r_bl: r_tl else: r_bl
+    val r_right = if r_tr > r_br: r_tr else: r_br
+    val r_top = if r_tl > r_tr: r_tl else: r_tr
+    val r_bottom = if r_bl > r_br: r_bl else: r_br
+    val skip_x0 = if lw > r_left: lw else: r_left
+    val skip_x1 = width - (if rw > r_right: rw else: r_right)
+    val skip_y0 = if tw > r_top: tw else: r_top
+    val skip_y1 = height - (if bw > r_bottom: bw else: r_bottom)
+    if skip_x0 >= skip_x1 or skip_y0 >= skip_y1:
+        if not engine2d_draw_ir_mask_geometry_safe(x, y, width, height):
+            return eng
+        return _e2d_box_ring_strip(eng, x, y, width, height, widths, colors, corners, 0, 0, width, height)
+    # Corner blocks: per-pixel arcs and joins.
+    eng = _e2d_box_ring_strip(eng, x, y, width, height, widths, colors, corners, 0, 0, skip_x0, skip_y0)
+    eng = _e2d_box_ring_strip(eng, x, y, width, height, widths, colors, corners, skip_x1, 0, width - skip_x1, skip_y0)
+    eng = _e2d_box_ring_strip(eng, x, y, width, height, widths, colors, corners, 0, skip_y1, skip_x0, height - skip_y1)
+    eng = _e2d_box_ring_strip(eng, x, y, width, height, widths, colors, corners, skip_x1, skip_y1, width - skip_x1, height - skip_y1)
+    # Straight sides between the corner blocks: past the radii and the other
+    # side's width every ring pixel is its own side's colour (the join test
+    # `uy * vw < ux * hw` holds since uy < hw and ux > vw), so it is a rect.
+    eng = _e2d_box_ring_side(eng, x + skip_x0, y, skip_x1 - skip_x0, tw, colors[0])
+    eng = _e2d_box_ring_side(eng, x + skip_x0, y + height - bw, skip_x1 - skip_x0, bw, colors[2])
+    eng = _e2d_box_ring_side(eng, x, y + skip_y0, lw, skip_y1 - skip_y0, colors[3])
+    _e2d_box_ring_side(eng, x + width - rw, y + skip_y0, rw, skip_y1 - skip_y0, colors[1])
+
+fn _e2d_box_ring_side(engine: Engine2D, x: i32, y: i32, w: i32, h: i32, color: u32) -> Engine2D:
+    var eng = engine
+    # One colour, so only the rows inside the surface are built and blended:
+    # a side of a box taller than the frame was a 4 x 50000 image walked row
+    # by row (1.4 s at device scale 4); rows off the surface write nothing.
+    val y0 = if y > 0: y else: 0
+    val y1 = if y + h < eng.h: y + h else: eng.h
+    if w <= 0 or y1 <= y0:
+        return eng
+    val pixels: [u32] = [color; ((w as i64) * ((y1 - y0) as i64)) as i32]
+    eng.draw_image_blend(x, y0, w, y1 - y0, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
+    eng
+
+# Segment count of one quad leaf in Skia's analytic edge (SkAnalyticQuadraticEdge:
+# `diff_to_shift` over the quad's second difference in 1/256 px, accuracy 2).
+# `ex, ey` are |(p0 + p2) / 2 - p1| in px, so the second difference quarter is
+# 128 x that. A small leaf is 2 segments, not the 8 the ring heuristic gives.
+fn _e2d_skia_leaf_segments(ex: f64, ey: f64) -> i32:
+    val a = (ex * 128.0) as i32
+    val b = (ey * 128.0) as i32
+    val dist = ((if a > b: a + b / 2 else: b + a / 2) + 16) / 32
+    var bits = 0
+    var v = dist
+    # cpu-lane-loop-ok: bit length of one small integer (<= 31 steps)
+    while v > 0:
+        bits = bits + 1
+        v = v / 2
+    var shift = bits / 2
+    if shift < 1:
+        shift = 1
+    if shift > 6:
+        shift = 6
+    1 << shift
+
+# Chop conic `(p0, p1, p2, w)` `level` times (SkConic::chopIntoQuadsPOW2) and
+# sample each quadratic leaf into interleaved `[x0, y0, x1, y1, ...]` points
+# matching Skia's corner arc flattening (`conicQuads` + `quadPts`).
+fn _e2d_append_arc_conic(
+    pts: [f64],
+    p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64,
+    w: f64, level: i32, skia_n: bool
+) -> [f64]:
+    var out = pts
+    if level <= 0:
+        var dx = (p0x + p2x) * 0.5 - p1x
+        var dy = (p0y + p2y) * 0.5 - p1y
+        if dx < 0.0:
+            dx = 0.0 - dx
+        if dy < 0.0:
+            dy = 0.0 - dy
+        val dist = if dx > dy: dx else: dy
+        val n = if skia_n: _e2d_skia_leaf_segments(dx, dy) elif dist > 4.0: 16 elif dist > 1.0: 8 elif dist > 0.25: 4 else: 2
+        var i = 1
+        # cpu-lane-loop-ok: at most 16 points per quad leaf
+        while i <= n:
+            val t = i.to_f64() / n.to_f64()
+            val mt = 1.0 - t
+            val qx = if i == n: p2x else: mt * mt * p0x + 2.0 * mt * t * p1x + t * t * p2x
+            val qy = if i == n: p2y else: mt * mt * p0y + 2.0 * mt * t * p1y + t * t * p2y
+            out.push(qx)
+            out.push(qy)
+            i = i + 1
+        return out
+    val scale = 1.0 / (1.0 + w)
+    val mx = (p0x + 2.0 * w * p1x + p2x) * scale * 0.5
+    val my = (p0y + 2.0 * w * p1y + p2y) * scale * 0.5
+    val nw = (0.5 + w * 0.5).sqrt()
+    out = _e2d_append_arc_conic(
+        out, p0x, p0y, (p0x + w * p1x) * scale, (p0y + w * p1y) * scale, mx, my, nw, level - 1, skia_n)
+    _e2d_append_arc_conic(
+        out, mx, my, (w * p1x + p2x) * scale, (w * p1y + p2y) * scale, p2x, p2y, nw, level - 1, skia_n)
+
+# Build the monotone top-left corner arc polyline from `(0, ry)` to `(rx, 0)`
+# for an axis-aligned corner ellipse `(rx, ry)`. Empty when `rx <= 0 or ry <= 0`.
+fn _e2d_build_corner_arc_pts(rx_i: i32, ry_i: i32) -> [f64]:
+    if rx_i <= 0 or ry_i <= 0:
+        return []
+    val rx = rx_i.to_f64()
+    val ry = ry_i.to_f64()
+    val max_r = if rx_i > ry_i: rx_i else: ry_i
+    # Measured against Chrome 159 at 4x (`border_ring_aa_4x_chrome159_spec`): the
+    # conic is chopped as if in CSS space, so the quad count steps at r = 16.5 /
+    # 66 / 264 device px (4 / 16.5 / 66 if chopped in device space).
+    val pow2 = if max_r > 264: 3 elif max_r > 66: 2 else: 1
+    val w = 0.7071067811865475
+    var pts: [f64] = [0.0, ry]
+    _e2d_append_arc_conic(pts, 0.0, ry, 0.0, 0.0, rx, 0.0, w, pow2, true)
+
+# Exact monotone analytic pixel coverage (0..256) inside `[lx, lx+1] x [ly, ly+1]`
+# for the corner interior `{x >= ox, y >= oy, above-left boundary = pts}`,
+# where `pts` starts at `(0, ry)` and ends at `(rx, 0)`. Fast-rejects interior
+# and exterior pixels outside the arc band so only perimeter pixels integrate.
+fn _e2d_mono_arc_cov_tl(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64]) -> i32:
+    val npts = pts.len()
+    if npts < 4:
+        return if lx >= ox and ly >= oy: 256 else: 0
+    val x0 = (lx - ox).to_f64()
+    val x1 = x0 + 1.0
+    val y0 = (ly - oy).to_f64()
+    val y1 = y0 + 1.0
+    if x1 <= 0.0 or y1 <= 0.0:
+        return 0
+    val rx = pts[npts - 2]
+    val ry = pts[1]
+    if x0 >= rx or y0 >= ry:
+        if x0 >= 0.0 and y0 >= 0.0:
+            return 256
+    val cx_min = if x1 < rx: (rx - x1) / rx else: 0.0
+    val cy_min = if y1 < ry: (ry - y1) / ry else: 0.0
+    if cx_min * cx_min + cy_min * cy_min >= 1.01:
+        return 0
+    if x0 >= 0.0 and y0 >= 0.0:
+        val cx_max = if x0 < rx: (rx - x0) / rx else: 0.0
+        val cy_max = if y0 < ry: (ry - y0) / ry else: 0.0
+        if cx_max * cx_max + cy_max * cy_max <= 0.99:
+            return 256
+    val cx0 = if x0 > 0.0: x0 else: 0.0
+    val cy0 = if y0 > 0.0: y0 else: 0.0
+    val ux1 = if x1 < rx: x1 else: rx
+    val uy1 = if y1 < ry: y1 else: ry
+    var area = 0.0
+    if x1 > rx and x1 > cx0 and y1 > cy0:
+        val rx_start = if cx0 > rx: cx0 else: rx
+        area = area + (x1 - rx_start) * (y1 - cy0)
+    if y1 > ry and cx0 < ux1 and y1 > cy0:
+        val ry_start = if cy0 > ry: cy0 else: ry
+        area = area + (ux1 - cx0) * (y1 - ry_start)
+    if cx0 < ux1 and cy0 < uy1:
+        var idx = 0
+        # cpu-lane-loop-ok: walks one corner's monotone arc polyline segments (<= 128)
+        while idx + 3 < npts:
+            val ax = pts[idx]
+            val ay = pts[idx + 1]
+            val bx = pts[idx + 2]
+            val by = pts[idx + 3]
+            val sx0 = if cx0 > ax: cx0 else: ax
+            val sx1 = if ux1 < bx: ux1 else: bx
+            if sx1 > sx0 and bx > ax:
+                val slope = (by - ay) / (bx - ax)
+                val ya = ay + (sx0 - ax) * slope
+                val yb = ay + (sx1 - ax) * slope
+                var mx0 = sx0
+                var mx1 = sx1
+                if slope < 0.0:
+                    if ya > uy1:
+                        if yb >= uy1:
+                            mx0 = sx1
+                        else:
+                            val x_uy = sx0 + (uy1 - ya) / slope
+                            if x_uy > mx0:
+                                mx0 = x_uy
+                    if mx0 < mx1 and yb < cy0:
+                        if ya <= cy0:
+                            area = area + (uy1 - cy0) * (mx1 - mx0)
+                            mx0 = mx1
+                        else:
+                            val x_cy = sx0 + (cy0 - ya) / slope
+                            if x_cy < mx1:
+                                area = area + (uy1 - cy0) * (mx1 - x_cy)
+                                mx1 = x_cy
+                    if mx0 < mx1:
+                        val ca = ay + (mx0 - ax) * slope
+                        val cb = ay + (mx1 - ax) * slope
+                        area = area + (uy1 - 0.5 * (ca + cb)) * (mx1 - mx0)
+                else:
+                    val yc = if ya > uy1: uy1 elif ya < cy0: cy0 else: ya
+                    area = area + (uy1 - yc) * (sx1 - sx0)
+            idx = idx + 2
+    var cov = (area * 256.0 + 0.5) as i32
+    if cov < 0:
+        cov = 0
+    elif cov > 256:
+        cov = 256
+    cov
+
+# Scale `color`'s alpha by coverage `cov` in 0..256.
+fn _e2d_scale_color_cov(color: u32, cov: i32) -> u32:
+    if cov <= 0:
+        return 0u32
+    if cov >= 256:
+        return color
+    val ca = (color >> 24u32) & 0xFFu32
+    val na = ((cov as u32) * ca + 128u32) / 256u32
+    if na == 0u32:
+        return 0u32
+    (na << 24u32) | (color & 0x00FFFFFFu32)
+
+# Classify and blend the ring pixels of the sub-rect (sx, sy, sw, sh) of the
+# border box (box-relative coordinates) with Skia-matching analytic arc AA.
+fn _e2d_box_ring_strip(
+    engine: Engine2D, x: i32, y: i32, width: i32, height: i32,
+    widths: [i32], colors: [u32], corners: Engine2dDrawIrCornerRadii,
+    sx: i32, sy: i32, sw: i32, sh: i32
+) -> Engine2D:
+    var eng = engine
+    if sw <= 0 or sh <= 0:
+        return eng
+    # A strip wholly above or below the surface blends nothing: skip its
+    # per-pixel classification (the bottom corners of a box taller than the
+    # frame, ~0.4 s at device scale 4).
+    if y + sy >= eng.h or y + sy + sh <= 0:
+        return eng
+    val tw = widths[0]
+    val rw = widths[1]
+    val bw = widths[2]
+    val lw = widths[3]
+    val r_tl = _e2d_box_corner_radius(corners.top_left, width, height)
+    val r_tr = _e2d_box_corner_radius(corners.top_right, width, height)
+    val r_br = _e2d_box_corner_radius(corners.bottom_right, width, height)
+    val r_bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
+    val outer_tl_pts = _e2d_build_corner_arc_pts(r_tl, r_tl)
+    val outer_tr_pts = if r_tr == r_tl: outer_tl_pts else: _e2d_build_corner_arc_pts(r_tr, r_tr)
+    val outer_br_pts = if r_br == r_tl: outer_tl_pts elif r_br == r_tr: outer_tr_pts else: _e2d_build_corner_arc_pts(r_br, r_br)
+    val outer_bl_pts = if r_bl == r_tl: outer_tl_pts elif r_bl == r_tr: outer_tr_pts elif r_bl == r_br: outer_br_pts else: _e2d_build_corner_arc_pts(r_bl, r_bl)
+    val inner_tl_pts = _e2d_build_corner_arc_pts(r_tl - lw, r_tl - tw)
+    val inner_tr_pts = if r_tr == r_tl and rw == lw: inner_tl_pts else: _e2d_build_corner_arc_pts(r_tr - rw, r_tr - tw)
+    val inner_br_pts = if r_br == r_tl and rw == lw and bw == tw: inner_tl_pts elif r_br == r_tr and bw == tw: inner_tr_pts else: _e2d_build_corner_arc_pts(r_br - rw, r_br - bw)
+    val inner_bl_pts = if r_bl == r_tl and bw == tw: inner_tl_pts elif r_bl == r_br and lw == rw: inner_br_pts else: _e2d_build_corner_arc_pts(r_bl - lw, r_bl - bw)
+    var pixels: [u32] = [0u32; ((sw as i64) * (sh as i64)) as i32]
+    val wf = width.to_f64()
+    val hf = height.to_f64()
+    var row = sy
+    # cpu-lane-loop-ok: rows of one corner strip of a rounded border box
+    while row < sy + sh:
+        val cy = row.to_f64() + 0.5
+        val top_half = row * 2 < height
+        val uy = if top_half: cy else: hf - cy
+        val hw = if top_half: tw else: bw
+        val row_inner = row >= tw and row < height - bw
+        var column = sx
+        # cpu-lane-loop-ok: columns of one corner strip row of a rounded border box
+        while column < sx + sw:
+            var outer_cov = 256
+            if column < r_tl and row < r_tl:
+                outer_cov = _e2d_mono_arc_cov_tl(column, row, 0, 0, outer_tl_pts)
+            elif column >= width - r_tr and row < r_tr:
+                outer_cov = _e2d_mono_arc_cov_tl(width - 1 - column, row, 0, 0, outer_tr_pts)
+            elif column >= width - r_br and row >= height - r_br:
+                outer_cov = _e2d_mono_arc_cov_tl(width - 1 - column, height - 1 - row, 0, 0, outer_br_pts)
+            elif column < r_bl and row >= height - r_bl:
+                outer_cov = _e2d_mono_arc_cov_tl(column, height - 1 - row, 0, 0, outer_bl_pts)
+            var inner_cov = 0
+            if outer_cov > 0 and row_inner and column >= lw and column < width - rw:
+                inner_cov = 256
+                if column < r_tl and row < r_tl:
+                    val c = _e2d_mono_arc_cov_tl(column, row, lw, tw, inner_tl_pts)
+                    if c < inner_cov:
+                        inner_cov = c
+                if inner_cov > 0 and column >= width - r_tr and row < r_tr:
+                    val c = _e2d_mono_arc_cov_tl(width - 1 - column, row, rw, tw, inner_tr_pts)
+                    if c < inner_cov:
+                        inner_cov = c
+                if inner_cov > 0 and column >= width - r_br and row >= height - r_br:
+                    val c = _e2d_mono_arc_cov_tl(width - 1 - column, height - 1 - row, rw, bw, inner_br_pts)
+                    if c < inner_cov:
+                        inner_cov = c
+                if inner_cov > 0 and column < r_bl and row >= height - r_bl:
+                    val c = _e2d_mono_arc_cov_tl(column, height - 1 - row, lw, bw, inner_bl_pts)
+                    if c < inner_cov:
+                        inner_cov = c
+            val cov = outer_cov - inner_cov
+            if cov > 0:
+                val cx = column.to_f64() + 0.5
+                val left_half = column * 2 < width
+                val ux = if left_half: cx else: wf - cx
+                val vw = if left_half: lw else: rw
+                val horizontal = vw <= 0 or (hw > 0 and _e2d_box_horizontal_side(ux, uy, hw, vw))
+                val side_color = if horizontal:
+                    (if top_half: colors[0] else: colors[2])
+                else:
+                    (if left_half: colors[3] else: colors[1])
+                pixels[(row - sy) * sw + (column - sx)] = _e2d_scale_color_cov(side_color, cov)
+            column = column + 1
+        row = row + 1
+    eng.draw_image_blend(x + sx, y + sy, sw, sh, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
+    eng
+
+fn engine2d_draw_ir_render_typed_background(
+    engine: Engine2D,
+    command: DrawIrCommand,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    corners: Engine2dDrawIrCornerRadii
+) -> Engine2D:
+    var eng = engine
+    if not engine2d_draw_ir_mask_geometry_safe(x, y, width, height):
+        return eng
+    val work = (width as i64) * (height as i64)
+    val background_image = _e2d_box_style_value(
+        command.computed_style, "background-image")
+    val gradient = background_image.starts_with("linear-gradient(")
+    val gradient_from64 = _e2d_box_nth_int(
+        background_image, 0, command.color as i64)
+    val gradient_to64 = _e2d_box_nth_int(
+        background_image, 1, command.color as i64)
+    val gradient_from = if gradient_from64 >= 0 and gradient_from64 <= 4294967295:
+        gradient_from64 as u32
+    else:
+        command.color
+    val gradient_to = if gradient_to64 >= 0 and gradient_to64 <= 4294967295:
+        gradient_to64 as u32
+    else:
+        command.color
+    if not gradient and ((command.color >> 24) & 0xFFu32) == 0u32:
+        return eng
+    val work_i32 = work as i32
+    var pixels: [u32] = [0u32; work_i32]
+    var row = 0
+    while row < height:
+        val row_color = if gradient:
+            _e2d_box_gradient_row_color(
+                gradient_from, gradient_to, row, height)
+        else:
+            command.color
+        var column = 0
+        while column < width:
+            if _e2d_box_inside_corners(
+                column, row, width, height, corners):
+                pixels[row * width + column] = row_color
+            column = column + 1
+        row = row + 1
+    eng.draw_image_blend(x, y, width, height, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
+    eng
+
+fn engine2d_draw_ir_render_typed_inset_shadows(
+    engine: Engine2D,
+    layers: [Engine2dDrawIrBoxShadowLayer],
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    corners: Engine2dDrawIrCornerRadii
+) -> Engine2D:
+    var eng = engine
+    if not engine2d_draw_ir_mask_geometry_safe(x, y, width, height):
+        return eng
+    val work = (width as i64) * (height as i64)
+    val work_i32 = work as i32
+    var index = layers.len()
+    while index > 0:
+        index = index - 1
+        val layer = layers[index]
+        if layer.kind == "inset" and ((layer.color >> 24) & 0xFFu32) != 0u32:
+            var thickness64 = (
+                (layer.blur_radius as i64) +
+                (layer.spread_radius as i64)
+            )
+            if thickness64 < 0:
+                thickness64 = 0
+            if thickness64 > width.to_i64():
+                thickness64 = width.to_i64()
+            if thickness64 > height.to_i64():
+                thickness64 = height.to_i64()
+            if thickness64 > 0:
+                val thickness = thickness64 as i32
+                var pixels: [u32] = [0u32; work_i32]
+                var row = 0
+                while row < height:
+                    var column = 0
+                    while column < width:
+                        val left_distance = (
+                            (column as i64) - (layer.offset_x as i64))
+                        val right_distance = (
+                            (width as i64) - 1 - (column as i64) +
+                            (layer.offset_x as i64))
+                        val top_distance = (
+                            (row as i64) - (layer.offset_y as i64))
+                        val bottom_distance = (
+                            (height as i64) - 1 - (row as i64) +
+                            (layer.offset_y as i64))
+                        val edge = (
+                            (left_distance >= 0 and
+                                left_distance < thickness64) or
+                            (right_distance >= 0 and
+                                right_distance < thickness64) or
+                            (top_distance >= 0 and
+                                top_distance < thickness64) or
+                            (bottom_distance >= 0 and
+                                bottom_distance < thickness64)
+                        )
+                        if (edge and _e2d_box_inside_corners(
+                            column, row, width, height, corners)):
+                            pixels[row * width + column] = layer.color
+                        column = column + 1
+                    row = row + 1
+                eng.draw_image_blend(x, y, width, height, pixels)
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_array(pixels)
+    eng
+
+export Engine2dDrawIrBoxShadowLayer
+export Engine2dDrawIrTypedBoxShadows
+export Engine2dDrawIrCornerRadii
+export engine2d_draw_ir_typed_shadow_key_supported
+export engine2d_draw_ir_typed_box_shadows
+export engine2d_draw_ir_typed_corner_radii
+export engine2d_draw_ir_uniform_corner_radius
+export engine2d_oval_fill_aaa_grid
+export engine2d_stroked_rrect_path, engine2d_stroked_rrect_corner_blocks
+export engine2d_draw_ir_clamp_uniform_radius
+export engine2d_draw_ir_uniform_corners
+export engine2d_draw_ir_render_typed_border_ring
+export engine2d_draw_ir_legacy_uniform_radius
+export engine2d_draw_ir_mask_geometry_safe
+export engine2d_draw_ir_typed_shadow_geometry_safe
+export engine2d_draw_ir_has_inset_shadow
+export engine2d_draw_ir_legacy_shadow_safe
+export engine2d_draw_ir_render_legacy_shadow
+export engine2d_draw_ir_render_typed_outer_shadows
+export engine2d_draw_ir_render_typed_background
+export engine2d_draw_ir_render_typed_inset_shadows
+
+# ---------------------------------------------------------------------------
+# A rounded border 1 device px wide, as Chrome 159 paints it: Blink strokes
+# the border box's rrect inset by half the width, and Skia draws a stroke at
+# most 1 device px wide as an anti-aliased HAIRLINE (SkScan_Antihair): each
+# corner's conic is split into quads (tolerance 1/4 px), each quad into
+# 2^level lines, and every line spreads its alpha over two pixel rows (or
+# columns) from its 16.16 position, end pixels scaled by their 26.6 length.
+# Measured on a 5 px radius #94a3b8 border on white: corner alphas 41 162 231
+# / 45 222 62 26, this model 39 161 231 / 42 220 61 24.
+
+# Index of pixel (px, py) in the `gw` x `gw` corner grid whose top-left is
+# (ox, oy), or -1 outside it.
+fn _e2d_hair_index(gw: i32, ox: i64, oy: i64, px: i64, py: i64) -> i32:
+    val gx = px - ox
+    val gy = py - oy
+    if gx < 0 or gy < 0 or gx >= (gw as i64) or gy >= (gw as i64):
+        return -1
+    (gy * (gw as i64) + gx) as i32
+
+# One anti-aliased hairline segment, endpoints in 26.6 fixed point.
+fn _e2d_hair_line(grid: [i32], gw: i32, ox: i64, oy: i64, ax: i64, ay: i64, bx: i64, by: i64) -> [i32]:
+    var g = grid
+    val horizontal = (if bx > ax: bx - ax else: ax - bx) > (if by > ay: by - ay else: ay - by)
+    # Major axis u, minor axis v (x, y for a mostly horizontal line).
+    var u0 = if horizontal: ax else: ay
+    var v0 = if horizontal: ay else: ax
+    var u1 = if horizontal: bx else: by
+    var v1 = if horizontal: by else: bx
+    if u0 == u1 and v0 == v1:
+        return g
+    if u0 > u1:
+        val tu = u0
+        u0 = u1
+        u1 = tu
+        val tv = v0
+        v0 = v1
+        v1 = tv
+    val istart = u0 >> 6
+    val istop = (u1 + 63) >> 6
+    var fv = v0 << 10
+    var slope: i64 = 0
+    if v0 != v1:
+        slope = ((v1 - v0) << 16) / (u1 - u0)
+        fv = fv + ((slope * (32 - (u0 & 63)) + 32) >> 6)
+    val scale_start = if istop - istart == 1: u1 - u0 else: 64 - (u0 & 63)
+    val scale_stop = if istop - istart == 1: 0 else: u1 & 63
+    var u = istart
+    var step = 0
+    # cpu-lane-loop-ok: pixels along one hairline segment of a corner arc (< radius + 2)
+    while u < istop:
+        val last = u == istop - 1 and scale_stop > 0
+        val m: i64 = if step == 0: scale_start elif last: scale_stop else: 64
+        val f = fv + 32768
+        val lower = f >> 16
+        val a = (f >> 8) & 255
+        val a_low = if m >= 64: a else: (a * m) >> 6
+        val a_up = if m >= 64: 255 - a else: ((255 - a) * m) >> 6
+        val i_up = if horizontal: _e2d_hair_index(gw, ox, oy, u, lower - 1) else: _e2d_hair_index(gw, ox, oy, lower - 1, u)
+        val i_low = if horizontal: _e2d_hair_index(gw, ox, oy, u, lower) else: _e2d_hair_index(gw, ox, oy, lower, u)
+        if i_up >= 0 and a_up > 0:
+            g[i_up] = ((g[i_up] as i64) * (255 - a_up) / 255) as i32
+        if i_low >= 0 and a_low > 0:
+            g[i_low] = ((g[i_low] as i64) * (255 - a_low) / 255) as i32
+        fv = fv + slope
+        u = u + 1
+        step = step + 1
+    g
+
+fn _e2d_hair_d6(v: f64) -> i64:
+    (v * 64.0).to_i64()
+
+fn _e2d_hair_ceil(v: f64) -> i64:
+    val t = v.to_i64()
+    if t.to_f64() < v: t + 1 else: t
+
+# A quad (p0, p1, p2) as Skia's hair_quad: 2^level lines, level from the
+# control point's distance to the chord midpoint.
+fn _e2d_hair_quad(grid: [i32], gw: i32, ox: i64, oy: i64, p: [f64]) -> [i32]:
+    var g = grid
+    var dx = (p[0] + p[4]) * 0.5 - p[2]
+    var dy = (p[1] + p[5]) * 0.5 - p[3]
+    if dx < 0.0:
+        dx = 0.0 - dx
+    if dy < 0.0:
+        dy = 0.0 - dy
+    val idx = _e2d_hair_ceil(dx)
+    val idy = _e2d_hair_ceil(dy)
+    val d = if idx > idy: idx + (idy >> 1) else: idy + (idx >> 1)
+    var bits: i64 = 0
+    var v = d
+    # cpu-lane-loop-ok: bit length of a small distance (<= 32 iterations)
+    while v > 0:
+        bits = bits + 1
+        v = v >> 1
+    var level = (bits + 1) >> 1
+    if level > 5:
+        level = 5
+    val lines = 1 << level
+    var px = p[0]
+    var py = p[1]
+    var i: i64 = 1
+    # cpu-lane-loop-ok: at most 32 lines per quad
+    while i <= lines:
+        val t = i.to_f64() / lines.to_f64()
+        val mt = 1.0 - t
+        val qx = if i == lines: p[4] else: mt * mt * p[0] + 2.0 * mt * t * p[2] + t * t * p[4]
+        val qy = if i == lines: p[5] else: mt * mt * p[1] + 2.0 * mt * t * p[3] + t * t * p[5]
+        g = _e2d_hair_line(g, gw, ox, oy, _e2d_hair_d6(px), _e2d_hair_d6(py), _e2d_hair_d6(qx), _e2d_hair_d6(qy))
+        px = qx
+        py = qy
+        i = i + 1
+    g
+
+# A conic (p0, p1, p2, weight w) chopped `level` times at t = 1/2, each leaf
+# drawn as the quad of its own points (SkConic::chopIntoQuadsPOW2).
+fn _e2d_hair_conic(grid: [i32], gw: i32, ox: i64, oy: i64, p: [f64], w: f64, level: i32) -> [i32]:
+    if level <= 0:
+        return _e2d_hair_quad(grid, gw, ox, oy, p)
+    val scale = 1.0 / (1.0 + w)
+    val mx = (p[0] + 2.0 * w * p[2] + p[4]) * scale * 0.5
+    val my = (p[1] + 2.0 * w * p[3] + p[5]) * scale * 0.5
+    val nw = (0.5 + w * 0.5).sqrt()
+    val first: [f64] = [p[0], p[1], (p[0] + w * p[2]) * scale, (p[1] + w * p[3]) * scale, mx, my]
+    val second: [f64] = [mx, my, (w * p[2] + p[4]) * scale, (w * p[3] + p[5]) * scale, p[4], p[5]]
+    val g = _e2d_hair_conic(grid, gw, ox, oy, first, nw, level - 1)
+    _e2d_hair_conic(g, gw, ox, oy, second, nw, level - 1)
+
+# One corner's arc of radius `r` - 1/2 (device px), centre-line endpoints
+# (sx, sy) -> (ex, ey) with control (cx, cy), blended into the corner block
+# whose top-left pixel is (bx, by).
+#
+# The four corners are mirror images (Chrome's measured corners mirror
+# exactly), so one top-left grid per radius serves every corner.
+fn _e2d_hair_corner_grid(r: i32) -> [i32]:
+    val gw = r + 1
+    val rf = r.to_f64()
+    val p: [f64] = [0.5, rf, 0.5, 0.5, rf, 0.5]
+    var grid: [i32] = [255; gw * gw]
+    val w = 0.70710678118654752
+    val a = w - 1.0
+    val k = a / (4.0 * (2.0 + a))
+    val ex = k * (p[0] - 2.0 * p[2] + p[4])
+    val ey = k * (p[1] - 2.0 * p[3] + p[5])
+    var err = (ex * ex + ey * ey).sqrt()
+    var pow2 = 0
+    # cpu-lane-loop-ok: SkConic::computeQuadPOW2, at most 4 halvings
+    while pow2 < 4 and err > 0.25:
+        err = err * 0.25
+        pow2 = pow2 + 1
+    _e2d_hair_conic(grid, gw, 0, 0, p, w, pow2)
+
+# Blend a top-left corner table (`gw` x `gw`, alpha scale `full`, 0 = none)
+# at (bx, by), mirrored for a right and/or bottom corner.
+fn _e2d_corner_table_blend(engine: Engine2D, color: u32, table: [i32], gw: i32, full: u32, bx: i32, by: i32, flip_x: bool, flip_y: bool) -> Engine2D:
+    var eng = engine
+    val ca = (color >> 24) & 0xFFu32
+    val rgb = color & 0x00FFFFFFu32
+    var pixels: [u32] = [0u32; gw * gw]
+    var py = 0
+    # cpu-lane-loop-ok: one corner block, gw^2 pixels
+    while py < gw:
+        val sy = if flip_y: gw - 1 - py else: py
+        var px = 0
+        while px < gw:
+            val sx = if flip_x: gw - 1 - px else: px
+            val cov = table[sy * gw + sx] as u32
+            if cov > 0u32:
+                pixels[py * gw + px] = (((cov * ca + full / 2u32) / full) << 24) | rgb
+            px = px + 1
+        py = py + 1
+    eng.draw_image_blend(bx, by, gw, gw, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
+    eng
+
+# Hairline corner coverage (0..255) of radius `r`, top-left orientation.
+fn _e2d_hair_corner_cov(r: i32) -> [i32]:
+    var grid = _e2d_hair_corner_grid(r)
+    var i = 0
+    # cpu-lane-loop-ok: one corner block, (radius + 1)^2 pixels
+    while i < grid.len():
+        grid[i] = 255 - grid[i]
+        i = i + 1
+    grid
+
+# True when the border of a box is a Chrome hairline rrect: every side 1
+# device px in one colour and every corner rounded.
+# reason: device-px border widths and corner radii of one Draw IR box
+# @allow(primitive_api)
+pub fn engine2d_draw_ir_hairline_rrect_border(widths: [i32], colors: [u32], width: i32, height: i32, corners: Engine2dDrawIrCornerRadii) -> bool:
+    if widths[0] != 1 or widths[1] != 1 or widths[2] != 1 or widths[3] != 1:
+        return false
+    if colors[1] != colors[0] or colors[2] != colors[0] or colors[3] != colors[0]:
+        return false
+    if ((colors[0] >> 24) & 0xFFu32) == 0u32:
+        return false
+    _e2d_box_corner_radius(corners.top_left, width, height) >= 2 and
+        _e2d_box_corner_radius(corners.top_right, width, height) >= 2 and
+        _e2d_box_corner_radius(corners.bottom_right, width, height) >= 2 and
+        _e2d_box_corner_radius(corners.bottom_left, width, height) >= 2
+
+# Paint a hairline rrect border (see `engine2d_draw_ir_hairline_rrect_border`).
+fn engine2d_draw_ir_render_hairline_rrect_border(
+    engine: Engine2D, x: i32, y: i32, width: i32, height: i32,
+    color: u32, corners: Engine2dDrawIrCornerRadii
+) -> Engine2D:
+    var eng = engine
+    val tl = _e2d_box_corner_radius(corners.top_left, width, height)
+    val tr = _e2d_box_corner_radius(corners.top_right, width, height)
+    val br = _e2d_box_corner_radius(corners.bottom_right, width, height)
+    val bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
+    # Straight sides: the centre line sits on a pixel centre, so each side is
+    # one full-coverage row or column between its corner blocks.
+    eng.draw_rect_filled(x + tl, y, width - tl - tr, 1, color)
+    eng.draw_rect_filled(x + bl, y + height - 1, width - bl - br, 1, color)
+    eng.draw_rect_filled(x, y + tl, 1, height - tl - bl, color)
+    eng.draw_rect_filled(x + width - 1, y + tr, 1, height - tr - br, color)
+    val t_tl = _e2d_hair_corner_cov(tl)
+    val t_tr = if tr == tl: t_tl else: _e2d_hair_corner_cov(tr)
+    val t_br = if br == tl: t_tl elif br == tr: t_tr else: _e2d_hair_corner_cov(br)
+    val t_bl = if bl == tl: t_tl elif bl == tr: t_tr elif bl == br: t_br else: _e2d_hair_corner_cov(bl)
+    eng = _e2d_corner_table_blend(eng, color, t_tl, tl + 1, 255u32, x, y, false, false)
+    eng = _e2d_corner_table_blend(eng, color, t_tr, tr + 1, 255u32, x + width - tr - 1, y, true, false)
+    eng = _e2d_corner_table_blend(eng, color, t_br, br + 1, 255u32, x + width - br - 1, y + height - br - 1, true, true)
+    _e2d_corner_table_blend(eng, color, t_bl, bl + 1, 255u32, x, y + height - bl - 1, false, true)
+
+# Coverage (0..256) of pixel (px, py) of a top-left corner block by the
+# quarter disc of radius `r` centred at (c, c) (sampled 16 x 16), only the
+# part right of x = 1/2 and below y = 1/2 (the half-pixel inset lines).
+fn _e2d_shrunk_corner_cov(px: i32, py: i32, c: f64, r: f64) -> i32:
+    # Whole-pixel answers first: only pixels the arc or an inset line
+    # crosses are sampled.
+    val x0 = px.to_f64()
+    val y0 = py.to_f64()
+    val fx = if x0 < c: c - x0 else: 0.0
+    val fy = if y0 < c: c - y0 else: 0.0
+    if x0 >= 0.5 and y0 >= 0.5 and fx * fx + fy * fy <= r * r:
+        return 256
+    val nx = if x0 + 1.0 < c: c - x0 - 1.0 else: 0.0
+    val ny = if y0 + 1.0 < c: c - y0 - 1.0 else: 0.0
+    if nx * nx + ny * ny >= r * r:
+        return 0
+    var n = 0
+    var sy = 0
+    # cpu-lane-loop-ok: 16 x 16 samples of one corner pixel
+    while sy < 16:
+        val yy = y0 + (sy.to_f64() + 0.5) / 16.0
+        val ddy = if yy < c: c - yy else: 0.0
+        var sx = 0
+        while sx < 16:
+            val xx = x0 + (sx.to_f64() + 0.5) / 16.0
+            val ddx = if xx < c: c - xx else: 0.0
+            if xx >= 0.5 and yy >= 0.5 and ddx * ddx + ddy * ddy <= r * r:
+                n = n + 1
+            sx = sx + 1
+        sy = sy + 1
+    n
+
+# The background of a box with a hairline rrect border, shrunk by half the
+# border width as Blink's bleed avoidance paints it (kBackgroundBleedShrink
+# Background): the rrect inset 1/2 px with radii r - 1/2, anti-aliased. The
+# border row/column itself is left to the opaque border painted over it.
+fn engine2d_draw_ir_render_shrunk_rrect_background(
+    engine: Engine2D, x: i32, y: i32, width: i32, height: i32,
+    color: u32, corners: Engine2dDrawIrCornerRadii
+) -> Engine2D:
+    var eng = engine
+    val tl = _e2d_box_corner_radius(corners.top_left, width, height)
+    val tr = _e2d_box_corner_radius(corners.top_right, width, height)
+    val br = _e2d_box_corner_radius(corners.bottom_right, width, height)
+    val bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
+    # Interior rows between the corner blocks, then the bands beside them.
+    val top_band = if tl > tr: tl else: tr
+    val bottom_band = if bl > br: bl else: br
+    if height - top_band - bottom_band > 0:
+        eng.draw_rect_filled(x + 1, y + top_band, width - 2, height - top_band - bottom_band, color)
+    if top_band > 1:
+        eng.draw_rect_filled(x + tl, y + 1, width - tl - tr, top_band - 1, color)
+        if tl < top_band:
+            eng.draw_rect_filled(x + 1, y + tl, tl - 1, top_band - tl, color)
+        if tr < top_band:
+            eng.draw_rect_filled(x + width - tr, y + tr, tr - 1, top_band - tr, color)
+    if bottom_band > 1:
+        eng.draw_rect_filled(x + bl, y + height - bottom_band, width - bl - br, bottom_band - 1, color)
+        if bl < bottom_band:
+            eng.draw_rect_filled(x + 1, y + height - bottom_band, bl - 1, bottom_band - bl, color)
+        if br < bottom_band:
+            eng.draw_rect_filled(x + width - br, y + height - bottom_band, br - 1, bottom_band - br, color)
+    val t_tl = _e2d_shrunk_corner_table(tl)
+    val t_tr = if tr == tl: t_tl else: _e2d_shrunk_corner_table(tr)
+    val t_br = if br == tl: t_tl elif br == tr: t_tr else: _e2d_shrunk_corner_table(br)
+    val t_bl = if bl == tl: t_tl elif bl == tr: t_tr elif bl == br: t_br else: _e2d_shrunk_corner_table(bl)
+    eng = _e2d_corner_table_blend(eng, color, t_tl, tl, 256u32, x, y, false, false)
+    eng = _e2d_corner_table_blend(eng, color, t_tr, tr, 256u32, x + width - tr, y, true, false)
+    eng = _e2d_corner_table_blend(eng, color, t_br, br, 256u32, x + width - br, y + height - br, true, true)
+    eng = _e2d_corner_table_blend(eng, color, t_bl, bl, 256u32, x, y + height - bl, false, true)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(t_tl)
+        if tr != tl:
+            heap_release_sole_array(t_tr)
+        if br != tl and br != tr:
+            heap_release_sole_array(t_br)
+        if bl != tl and bl != tr and bl != br:
+            heap_release_sole_array(t_bl)
+    eng
+
+# Shrunk-background coverage (0..256) of a top-left corner block of radius `r`.
+fn _e2d_shrunk_corner_table(r: i32) -> [i32]:
+    var table: [i32] = [0; r * r]
+    val rf = r.to_f64()
+    var py = 0
+    # cpu-lane-loop-ok: one corner block, radius^2 pixels
+    while py < r:
+        var px = 0
+        while px < r:
+            table[py * r + px] = _e2d_shrunk_corner_cov(px, py, rf, rf - 0.5)
+            px = px + 1
+        py = py + 1
+    table
+
+
+# A filled rounded box (uniform radius `radius`, clamped to half the short
+# side) with Chrome's corner anti-aliasing: straight spans as solid rects, each
+# corner block blended from Skia's analytic AA coverage.
+fn engine2d_draw_ir_render_aa_rrect_fill(
+    engine: Engine2D, x: i32, y: i32, width: i32, height: i32, radius: i32, color: u32
+) -> Engine2D:
+    var eng = engine
+    val r = _e2d_box_corner_radius(radius, width, height)
+    if r <= 0:
+        eng.draw_rect_filled(x, y, width, height, color)
+        return eng
+    if height - 2 * r > 0:
+        eng.draw_rect_filled(x, y + r, width, height - 2 * r, color)
+    if width - 2 * r > 0:
+        eng.draw_rect_filled(x + r, y, width - 2 * r, r, color)
+        eng.draw_rect_filled(x + r, y + height - r, width - 2 * r, r, color)
+    val cells = engine2d_rrect_fill_aaa_corner_cells(width, height, r, r, r, r)
+    val n = r * r
+    val block0 = _rrf_block(cells, 0, r)
+    eng = _e2d_corner_table_blend(eng, color, block0, r, 256u32, x, y, false, false)
+    val block1 = _rrf_block(cells, n, r)
+    eng = _e2d_corner_table_blend(eng, color, block1, r, 256u32, x + width - r, y, false, false)
+    val block2 = _rrf_block(cells, 2 * n, r)
+    eng = _e2d_corner_table_blend(eng, color, block2, r, 256u32, x + width - r, y + height - r, false, false)
+    val block3 = _rrf_block(cells, 3 * n, r)
+    eng = _e2d_corner_table_blend(eng, color, block3, r, 256u32, x, y + height - r, false, false)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(block0)
+        heap_release_sole_array(block1)
+        heap_release_sole_array(block2)
+        heap_release_sole_array(block3)
+        heap_release_sole_array(cells)
+    eng
+
+# ---------------------------------------------------------------------------
+# Stroked rounded border (Blink GraphicsContext::FillDRRect, "simple" DRRect).
+# A border of one width, one colour and isotropic corners whose inner radius
+# is the outer one minus the width is painted as ONE stroked rrect: the
+# outer rrect inset by width / 2, radius r - width / 2, stroke width `width`
+# (butt cap, miter join). Skia's CPU raster runs SkStroke (each conic corner
+# offset into quads, SkPathStroker::conicStroke) and fills the two contours
+# with analytic AA in one non-convex nonzero walk (SkScan_AAAPath). Two
+# separate rrect fills (outer minus inner) differ on every corner pixel.
+# ---------------------------------------------------------------------------
+
+
+# Whether `engine2d_draw_ir_render_stroked_rrect_border` owns this border:
+# Blink's IsSimpleDRRect (same width on every side, isotropic corners, inner
+# radius = outer - width, i.e. outer radius > width here) and one colour.
+# A width of 1 device px is a hairline (`SkDrawTreatAsHairline`), not a stroke.
+# @allow(primitive_api): device-px widths, colours and box size
+pub fn engine2d_draw_ir_stroked_rrect_border(widths: [i32], colors: [u32], width: i32, height: i32, corners: Engine2dDrawIrCornerRadii) -> bool:
+    val w = widths[0]
+    if w < 2 or widths[1] != w or widths[2] != w or widths[3] != w:
+        return false
+    if colors[1] != colors[0] or colors[2] != colors[0] or colors[3] != colors[0]:
+        return false
+    if ((colors[0] >> 24) & 0xFFu32) == 0u32:
+        return false
+    val raw: [i32] = [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left]
+    # cpu-lane-loop-ok: the four corner radii
+    for r0 in raw:
+        val r = _e2d_box_corner_radius(r0, width, height)
+        if r <= w:
+            return false
+        # A clamped radius is exact only for a uniform pill (CSS scales all
+        # four radii by one factor) whose short side is even.
+        if r != r0 and (raw[0] != raw[1] or raw[0] != raw[2] or raw[0] != raw[3] or (r * 2 != width and r * 2 != height)):
+            return false
+    true
+
+
+
+# --- SkEdgeClipper (lines and quads) --------------------------------------
+# Chrome rasterises a page in 256 x 256 tiles that overlap by one border
+# texel (cc TilingData, border_texels 1): tile i owns device px
+# [254 i + (i > 0), 254 i + 255) and is rastered under the clip
+# [254 i, 254 i + 256). A path not contained in that clip gets its edges
+# clipped (SkEdgeClipper: a quad is chopped at the clip line, so its
+# forward-differenced chords restart there), which moves the AA of a corner
+# that straddles a tile edge. Segments: 7 values [kind, x0, y0, x1, y1, x2, y2]
+# (kind 1 line x0..x1, kind 2 quad x0..x2).
+
+val _E2D_TILE_PITCH: i32 = 254
+
+fn _e2d_tile_index(p: i32) -> i32:
+    if p <= 0:
+        return 0
+    (p - 1) / _E2D_TILE_PITCH
+
+# SkChopQuadAt: the 5 points (10 values) of the quad split at t.
+fn _e2d_chop_quad(q: [f64], t: f64) -> [f64]:
+    val p01x = _e2d_sf(q[0] + (q[2] - q[0]) * t)
+    val p01y = _e2d_sf(q[1] + (q[3] - q[1]) * t)
+    val p12x = _e2d_sf(q[2] + (q[4] - q[2]) * t)
+    val p12y = _e2d_sf(q[3] + (q[5] - q[3]) * t)
+    [q[0], q[1], p01x, p01y, _e2d_sf(p01x + (p12x - p01x) * t), _e2d_sf(p01y + (p12y - p01y) * t), p12x, p12y, q[4], q[5]]
+
+# SkChopQuadAtXExtrema / YExtrema (`axis` 0 x, 1 y): 1 or 2 monotonic quads.
+fn _e2d_quad_mono(q: [f64], axis: i32) -> [[f64]]:
+    val a = q[axis]
+    var b = q[2 + axis]
+    val c = q[4 + axis]
+    val ab = a - b
+    val bc = if ab < 0.0: c - b else: b - c
+    if ab == 0.0 or bc < 0.0:
+        val t = _e2d_unit_div(a - b, a - b - b + c)
+        if t.len() == 1:
+            var d = _e2d_chop_quad(q, t[0])
+            d[2 + axis] = d[4 + axis]
+            d[6 + axis] = d[4 + axis]
+            return [[d[0], d[1], d[2], d[3], d[4], d[5]], [d[4], d[5], d[6], d[7], d[8], d[9]]]
+        b = if (a - b).abs() < (b - c).abs(): a else: c
+    var m: [f64] = [q[0], q[1], q[2], q[3], q[4], q[5]]
+    m[2 + axis] = b
+    [m]
+
+# chopMonoQuadAt: t where the monotonic quad's `axis` coordinate is `target`.
+fn _e2d_mono_quad_t(q: [f64], axis: i32, target: f64) -> [f64]:
+    val c0 = q[axis]
+    val c1 = q[2 + axis]
+    val c2 = q[4 + axis]
+    val roots = _e2d_unit_quad_roots(c0 - c1 - c1 + c2, 2.0 * (c1 - c0), c0 - target)
+    if roots.len() == 0:
+        return []
+    [roots[0]]
+
+fn _e2d_seg_vline(x: f64, y0: f64, y1: f64, reverse: bool) -> [f64]:
+    if reverse:
+        return [1.0, x, y1, x, y0, 0.0, 0.0]
+    [1.0, x, y0, x, y1, 0.0, 0.0]
+
+fn _e2d_seg_quad(p: [f64], reverse: bool) -> [f64]:
+    if reverse:
+        return [2.0, p[4], p[5], p[2], p[3], p[0], p[1]]
+    [2.0, p[0], p[1], p[2], p[3], p[4], p[5]]
+
+# SkEdgeClipper::clipMonoQuad (can cull to the right).
+fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> [f64]:
+    var out: [f64] = []
+    var reverse = src[1] > src[5]
+    var p: [f64] = if reverse: [src[4], src[5], src[2], src[3], src[0], src[1]] else: [src[0], src[1], src[2], src[3], src[4], src[5]]
+    if p[5] <= ct or p[1] >= cb:
+        return out
+    # chop_quad_in_Y
+    if p[1] < ct:
+        val t = _e2d_mono_quad_t(p, 1, ct)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            p = [d[4], ct, d[6], d[7].max(ct), d[8], d[9]]
+        else:
+            p = [p[0], p[1].max(ct), p[2], p[3].max(ct), p[4], p[5].max(ct)]
+    if p[5] > cb:
+        val t = _e2d_mono_quad_t(p, 1, cb)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            p = [d[0], d[1], d[2], d[3].min(cb), d[4], cb]
+        else:
+            p = [p[0], p[1].min(cb), p[2], p[3].min(cb), p[4], p[5].min(cb)]
+    if p[0] > p[4]:
+        p = [p[4], p[5], p[2], p[3], p[0], p[1]]
+        reverse = not reverse
+    if p[4] <= cl:
+        return _e2d_seg_vline(cl, p[1], p[5], reverse)
+    if p[0] >= cr:
+        if not can_cull:
+            return _e2d_seg_vline(cr, p[1], p[5], reverse)
+        return out
+    if p[0] < cl:
+        val t = _e2d_mono_quad_t(p, 0, cl)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_vline(cl, d[1], d[5], reverse):
+                out.push(v)
+            p = [cl, d[5], d[6].max(cl), d[7], d[8], d[9]]
+        else:
+            return _e2d_seg_vline(cl, p[1], p[5], reverse)
+    if p[4] > cr:
+        val t = _e2d_mono_quad_t(p, 0, cr)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_quad([d[0], d[1], d[2].min(cr), d[3], cr, d[5]], reverse):
+                out.push(v)
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_vline(cr, d[5], d[9], reverse):
+                out.push(v)
+        else:
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_quad([p[0], p[1], p[2].min(cr), p[3], p[4].min(cr), p[5]], reverse):
+                out.push(v)
+    else:
+        # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+        for v in _e2d_seg_quad(p, reverse):
+            out.push(v)
+    out
+
+# SkLineClipper::ClipLine (can cull to the right).
+fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> [f64]:
+    val lo_y = y0.min(y1)
+    val hi_y = y0.max(y1)
+    if hi_y <= ct or lo_y >= cb:
+        return []
+    # x at a horizontal, in double, pinned to the segment's x range.
+    var ax = x0
+    var ay = y0
+    var bx = x1
+    var by = y1
+    val dy = y1 - y0
+    if y0 < y1:
+        if ay < ct:
+            ax = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (ct - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            ay = ct
+        if by > cb:
+            bx = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (cb - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            by = cb
+    else:
+        if by < ct:
+            bx = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (ct - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            by = ct
+        if ay > cb:
+            ax = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (cb - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            ay = cb
+    val reverse = not (x0 < x1)
+    val lx = if reverse: bx else: ax
+    val ly = if reverse: by else: ay
+    val rx = if reverse: ax else: bx
+    val ry = if reverse: ay else: by
+    if rx <= cl:
+        return [1.0, cl, ay, cl, by, 0.0, 0.0]
+    if lx >= cr:
+        if not can_cull:
+            return [1.0, cr, ay, cr, by, 0.0, 0.0]
+        return []
+    # Sorted left -> right; at most 3 points.
+    var px: [f64] = []
+    var py: [f64] = []
+    val dx = rx - lx
+    if lx < cl:
+        px.push(cl)
+        py.push(ly)
+        px.push(cl)
+        py.push(if dx.abs() < 0.000244140625: (ly + ry) * 0.5 else: _e2d_sf((ly + (cl - lx) * (ry - ly) / dx).max(ly.min(ry)).min(ly.max(ry))))
+    else:
+        px.push(lx)
+        py.push(ly)
+    if rx > cr:
+        px.push(cr)
+        py.push(if dx.abs() < 0.000244140625: (ly + ry) * 0.5 else: _e2d_sf((ly + (cr - lx) * (ry - ly) / dx).max(ly.min(ry)).min(ly.max(ry))))
+        px.push(cr)
+        py.push(ry)
+    else:
+        px.push(rx)
+        py.push(ry)
+    var out: [f64] = []
+    var i = 0
+    # cpu-lane-loop-ok: at most 3 clipped pieces of one line
+    while i + 1 < px.len():
+        if reverse:
+            val j = px.len() - 1 - i
+            out.push(1.0)
+            out.push(px[j])
+            out.push(py[j])
+            out.push(px[j - 1])
+            out.push(py[j - 1])
+        else:
+            out.push(1.0)
+            out.push(px[i])
+            out.push(py[i])
+            out.push(px[i + 1])
+            out.push(py[i + 1])
+        out.push(0.0)
+        out.push(0.0)
+        i = i + 1
+    out
+
+# A closed (verbs, xs, ys) path clipped to [cl, cr) x [ct, cb): every
+# clipped segment as an open contour (verb 4 move without implicit close).
+# `can_cull`: SkEdgeBuilder drops an edge wholly right of the clip only for a
+# non-convex path; a convex path keeps it as a vertical at the clip's right.
+fn _e2d_path_clip_open(path: ([i64], [f64], [f64]), cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> ([i64], [f64], [f64]):
+    var segs: [f64] = []
+    var cx = path.1[0]
+    var cy = path.2[0]
+    var sx = cx
+    var sy = cy
+    var p = 1
+    var vi = 1
+    # cpu-lane-loop-ok: the few segments of one corner path
+    while vi <= path.0.len():
+        # A move or the end first closes the open contour back to its start.
+        val closing = vi == path.0.len() or path.0[vi] == 0
+        val verb: i64 = if closing: 1 else: path.0[vi]
+        if verb == 2:
+            val q: [f64] = [cx, cy, path.1[p], path.2[p], path.1[p + 1], path.2[p + 1]]
+            # cpu-lane-loop-ok: monotonic pieces of one stroke quad (at most 4)
+            for my in _e2d_quad_mono(q, 1):
+                for mq in _e2d_quad_mono(my, 0):
+                    for v in _e2d_clip_mono_quad(mq, cl, ct, cr, cb, can_cull):
+                        segs.push(v)
+            cx = path.1[p + 1]
+            cy = path.2[p + 1]
+            p = p + 2
+        else:
+            val nx = if closing: sx else: path.1[p]
+            val ny = if closing: sy else: path.2[p]
+            if ny != cy:
+                # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+                for v in _e2d_clip_line(cx, cy, nx, ny, cl, ct, cr, cb, can_cull):
+                    segs.push(v)
+            cx = nx
+            cy = ny
+            if not closing:
+                p = p + 1
+            elif vi < path.0.len():
+                cx = path.1[p]
+                cy = path.2[p]
+                sx = cx
+                sy = cy
+                p = p + 1
+        vi = vi + 1
+    var verbs: [i64] = []
+    var xs: [f64] = []
+    var ys: [f64] = []
+    var k = 0
+    # cpu-lane-loop-ok: the clipped segments of one corner path
+    while k < segs.len():
+        verbs.push(4)
+        xs.push(segs[k + 1])
+        ys.push(segs[k + 2])
+        if segs[k] == 2.0:
+            verbs.push(2)
+            xs.push(segs[k + 3])
+            ys.push(segs[k + 4])
+            xs.push(segs[k + 5])
+            ys.push(segs[k + 6])
+        else:
+            verbs.push(1)
+            xs.push(segs[k + 3])
+            ys.push(segs[k + 4])
+        k = k + 7
+    (verbs, xs, ys)
+
+# Points the whole stroked path holds (SkPath::countPoints): per contour a
+# move, the non-empty sides, and two per quad / one per line of the corners.
+fn _e2d_stroke_segment_points(segs: [f64]) -> i64:
+    var n: i64 = 0
+    var k = 0
+    # cpu-lane-loop-ok: the stroke segments of one corner
+    while k < segs.len():
+        n = n + (if segs[k] == 2.0: 2 else: 1)
+        k = k + 5
+    n
+
+# Paint a border `engine2d_draw_ir_stroked_rrect_border` accepted.
+fn engine2d_draw_ir_render_stroked_rrect_border(
+    engine: Engine2D, x: i32, y: i32, width: i32, height: i32,
+    bw: i32, color: u32, corners: Engine2dDrawIrCornerRadii
+) -> Engine2D:
+    var eng = engine
+    if width <= 0 or height <= 0 or not _e2d_box_i32((x as i64) + (width as i64)) or
+            not _e2d_box_i32((y as i64) + (height as i64)):
+        return eng
+    val radii: [i32] = [
+        _e2d_box_corner_radius(corners.top_left, width, height),
+        _e2d_box_corner_radius(corners.top_right, width, height),
+        _e2d_box_corner_radius(corners.bottom_right, width, height),
+        _e2d_box_corner_radius(corners.bottom_left, width, height)
+    ]
+    # Straight sides: whole device px of full coverage between the corners.
+    eng = _e2d_box_ring_side(eng, x + radii[0], y, width - radii[0] - radii[1], bw, color)
+    eng = _e2d_box_ring_side(eng, x + width - bw, y + radii[1], bw, height - radii[1] - radii[2], color)
+    eng = _e2d_box_ring_side(eng, x + radii[3], y + height - bw, width - radii[3] - radii[2], bw, color)
+    eng = _e2d_box_ring_side(eng, x, y + radii[0], bw, height - radii[0] - radii[3], color)
+    val hw = (bw as f64) * 0.5
+    val l = (x as f64) + hw
+    val t = (y as f64) + hw
+    val rr = ((x + width) as f64) - hw
+    val b = ((y + height) as f64) - hw
+    # The whole path's blitter / walker choice: bounds = the border box.
+    val whole_mask = width <= 32 and ((width + 3) / 4 * 4) * height <= 1024
+    var conics: [[f64]] = []
+    var pts: i64 = 0
+    var corner = 0
+    # cpu-lane-loop-ok: the four corners of one box
+    while corner < 4:
+        val c = _e2d_stroke_corner_conic(corner, l, t, rr, b, (radii[corner] as f64) - hw)
+        conics.push(c)
+        val none: [f64] = []
+        pts = pts + _e2d_stroke_segment_points(_e2d_conic_stroke(c, 1.0, hw, 0.0, 1.0, none, none, 0)) +
+            _e2d_stroke_segment_points(_e2d_conic_stroke(c, -1.0, hw, 0.0, 1.0, none, none, 0))
+        corner = corner + 1
+    var sides: i64 = 0
+    if width - radii[0] - radii[1] > 0: sides = sides + 1
+    if height - radii[1] - radii[2] > 0: sides = sides + 1
+    if width - radii[3] - radii[2] > 0: sides = sides + 1
+    if height - radii[0] - radii[3] > 0: sides = sides + 1
+    pts = pts + 2 + 2 * sides
+    val ca = (color >> 24) & 0xFFu32
+    val rgb = color & 0x00FFFFFFu32
+    corner = 0
+    # cpu-lane-loop-ok: the four corner blocks of one box
+    while corner < 4:
+        val r = radii[corner]
+        val bx = if corner == 0 or corner == 3: 0 else: width - r
+        val by = if corner < 2: 0 else: height - r
+        if y + by < eng.h and y + by + r > 0:
+            val gx = x + bx
+            val gy = y + by
+            val path = _e2d_corner_stroke_path(conics[corner], hw, gx as f64, gy as f64)
+            val tx0 = _e2d_tile_index(gx)
+            val tx1 = _e2d_tile_index(gx + r - 1)
+            val ty0 = _e2d_tile_index(gy)
+            val ty1 = _e2d_tile_index(gy + r - 1)
+            var cov: [i64] = []
+            if tx0 == tx1 and ty0 == ty1 and gx >= tx0 * _E2D_TILE_PITCH and gx + r <= tx0 * _E2D_TILE_PITCH + 256 and
+                    gy >= ty0 * _E2D_TILE_PITCH and gy + r <= ty0 * _E2D_TILE_PITCH + 256:
+                # One tile's clip holds the whole block: its edges are not chopped.
+                cov = sfnt_aaa_fill_path_part_coverage(path.0, path.1, path.2, r as i64, r as i64, whole_mask, pts > (height as i64) * 2)
+            else:
+                cov = [0; r * r]
+                var ty = ty0
+                # cpu-lane-loop-ok: the (at most 2 x 2) raster tiles one corner block straddles
+                while ty <= ty1:
+                    var tx = tx0
+                    # cpu-lane-loop-ok: the tile columns one corner block straddles (at most 2)
+                    while tx <= tx1:
+                        val cl = tx * _E2D_TILE_PITCH
+                        val ct = ty * _E2D_TILE_PITCH
+                        val box_in = x >= cl and x + width <= cl + 256 and y >= ct and y + height <= ct + 256
+                        val part = if box_in: path else: _e2d_path_clip_open(path, (cl - gx) as f64, (ct - gy) as f64, (cl + 256 - gx) as f64, (ct + 256 - gy) as f64, true)
+                        val row_lo = if y > ct: y else: ct
+                        val row_hi = if y + height < ct + 256: y + height else: ct + 256
+                        val rows = row_hi - row_lo
+                        val tc = sfnt_aaa_fill_path_part_coverage(part.0, part.1, part.2, r as i64, r as i64, whole_mask, pts > (rows as i64) * 2)
+                        var i = 0
+                        # cpu-lane-loop-ok: one corner block, r^2 pixels
+                        while i < r * r:
+                            if _e2d_tile_index(gx + i % r) == tx and _e2d_tile_index(gy + i / r) == ty:
+                                cov[i] = tc[i]
+                            i = i + 1
+                        tx = tx + 1
+                    ty = ty + 1
+            var pixels: [u32] = [0u32; r * r]
+            var i = 0
+            # cpu-lane-loop-ok: one corner block, r^2 pixels
+            while i < r * r:
+                val a = cov[i] as u32
+                if a > 0u32:
+                    pixels[i] = (((a * ca + 127u32) / 255u32) << 24) | rgb
+                i = i + 1
+            eng.draw_image_blend(gx, gy, r, r, pixels)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(pixels)
+        corner = corner + 1
+    eng
+
+# Coverage (0..255, w x h, row-major) of one closed device-px path (lines and
+# quads, any number of contours) in grid-local coordinates, the grid's
+# top-left at device px (gx, gy), filled the way Chrome's tiled CPU raster
+# fills it: one AAA fill when a single tile's clip [254 i, 254 i + 256) holds
+# the grid; otherwise, per straddled tile, the path's edges clipped to that
+# tile's clip (SkEdgeClipper) and walked with every choice Skia makes from the
+# WHOLE path (convex vs general walk, mask vs RLE blitter, cross-skip) and its
+# bounds intersected with the clip, each pixel taken from the tile that owns it.
+# reason: device-px path coordinates and a coverage grid; consumed by
+# engine2d/draw_ir_adv.spl (every DrawIR `path-fill`).
+# @allow(primitive_api)
+pub fn engine2d_path_fill_tiled_coverage(path: ([i64], [f64], [f64]), gx: i32, gy: i32, w: i32, h: i32) -> [i64]:
+    val tx0 = _e2d_tile_index(gx)
+    val tx1 = _e2d_tile_index(gx + w - 1)
+    val ty0 = _e2d_tile_index(gy)
+    val ty1 = _e2d_tile_index(gy + h - 1)
+    # ponytail: a cubic is filled untiled (the tile clipper chops lines and
+    # quads only); port SkEdgeClipper's cubic chop when a cubic path-fill lands.
+    if path.0.contains(3) or (tx0 == tx1 and ty0 == ty1 and gx >= tx0 * _E2D_TILE_PITCH and gx + w <= tx0 * _E2D_TILE_PITCH + 256 and
+            gy >= ty0 * _E2D_TILE_PITCH and gy + h <= ty0 * _E2D_TILE_PITCH + 256):
+        return sfnt_aaa_fill_path_coverage(path.0, path.1, path.2, w as i64, h as i64)
+    val whole_mask = w <= 32 and ((w + 3) / 4 * 4) * h <= 1024
+    # Skia decides convexity on the unclipped path; a convex path keeps the
+    # edges right of the clip (as verticals), a non-convex one culls them.
+    val whole_convex = sfnt_aaa_path_is_convex(path.0, path.1, path.2)
+    val wl = path.1.min().floor() as i64
+    val wt = path.2.min().floor() as i64
+    val wr = path.1.max().ceil() as i64
+    val wb = path.2.max().ceil() as i64
+    var cov: [i64] = [0; w * h]
+    var ty = ty0
+    # cpu-lane-loop-ok: the raster tile rows one path straddles
+    while ty <= ty1:
+        var tx = tx0
+        # cpu-lane-loop-ok: the raster tile columns one path straddles
+        while tx <= tx1:
+            val cl = (tx * _E2D_TILE_PITCH - gx) as i64
+            val ct = (ty * _E2D_TILE_PITCH - gy) as i64
+            val box: [i64] = [wl.max(cl), wt.max(ct), wr.min(cl + 256), wb.min(ct + 256)]
+            val part = _e2d_path_clip_open(path, cl as f64, ct as f64, (cl + 256) as f64, (ct + 256) as f64, not whole_convex)
+            if part.0.len() > 0 and box[0] < box[2] and box[1] < box[3]:
+                val skip = (path.1.len() as i64) > (box[3] - box[1]) * 2
+                val tc = sfnt_aaa_fill_clipped_coverage(part.0, part.1, part.2, w as i64, h as i64, whole_mask, whole_convex, skip, box)
+                var i = 0
+                # cpu-lane-loop-ok: one path's coverage grid
+                while i < w * h:
+                    if _e2d_tile_index(gx + i % w) == tx and _e2d_tile_index(gy + i / w) == ty:
+                        cov[i] = tc[i]
+                    i = i + 1
+            tx = tx + 1
+        ty = ty + 1
+    cov
+
+export engine2d_path_fill_tiled_coverage
+export engine2d_draw_ir_hairline_rrect_border
+export engine2d_draw_ir_render_hairline_rrect_border
+export engine2d_draw_ir_render_shrunk_rrect_background
+export engine2d_draw_ir_render_aa_rrect_fill
+export engine2d_draw_ir_stroked_rrect_border
+export engine2d_draw_ir_render_stroked_rrect_border

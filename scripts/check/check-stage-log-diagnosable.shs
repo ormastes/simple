@@ -1,0 +1,511 @@
+#!/bin/sh
+# check-stage-log-diagnosable.shs — a failing bootstrap stage must say WHY.
+#
+# Bug: doc/08_tracking/bug/bootstrap_stage2_silent_exit1_empty_log_2026-08-17.md
+#
+# WHY THIS EXISTS
+# ---------------
+# A full-bootstrap run had stage2 exit 1 with a 0-byte
+# `stage2-native-build.log` — no error text anywhere, in the log or on the
+# console. The exit status alone said "something failed" and nothing said what.
+# Three genuinely different situations were indistinguishable, and all three
+# were silent:
+#
+#   1. the transcribed-run wrapper refused on a PRECONDITION before executing
+#      anything, so the log was never created at all;
+#   2. `native-build` ran and died mid-build — it writes nothing to a non-tty
+#      until completion or a flushed error, so the log exists at 0 bytes;
+#   3. exit 125, which is the wrapper's POST-run transcript/env verification
+#      failing, not the compiler failing at all.
+#
+# The bug doc records this as "MITIGATED (diagnostic added)". It was not:
+# `git log -S 'precondition refusal' --all` over
+# scripts/bootstrap/bootstrap-from-scratch.sh returns NOTHING, and the strings
+# the doc describes appear nowhere in the tree. The mitigation was never
+# landed. This script is that mitigation, written as a standalone guard so its
+# classification can be exercised by `--selftest` without running a bootstrap.
+#
+# CONTRACT
+# --------
+#   sh scripts/check/check-stage-log-diagnosable.shs --log PATH [--log PATH...] \
+#      --status N [--stage NAME] [--transcript PATH]
+#   sh scripts/check/check-stage-log-diagnosable.shs --selftest
+#
+# `--log` is REPEATABLE, and repeating it is not a convenience — it is the
+# second half of the defect this guard exists for. A stage's exit status is set
+# by any of several sub-steps, and each writes its own log. Stage 2, for
+# instance, sets `stage2_status` from the native-build AND from the post-build
+# sanity gate; the caller passed only `stage2-native-build.log`, so when the
+# BUILD succeeded ("Build complete: 834 compiled, 0 cached, 0 failed") and the
+# SANITY GATE failed, this guard scanned a clean success log, found no
+# diagnostic pattern, and reported UNDIAGNOSABLE — pointing every reader at the
+# wrong file while the real error
+# (`native-capsule-source-mutated:...hello_world`) sat in
+# `stage2-sanity.env.frontend-failure.log`. That cost two full bootstrap runs on
+# 2026-09-07. Every log a stage's sub-steps can write is therefore passed, all
+# of them are scanned, and the verdict NAMES the file that carried the hits.
+# Fail-closed is unchanged: a candidate that does not exist is not evidence, and
+# when NO candidate carries diagnostic text the verdict is still UNDIAGNOSABLE.
+#
+# The verdict is the LAST line of stdout, and the question it answers is
+# "could a reader learn from this run why the stage failed?":
+#
+#   PASS  — <n> check(s) ...      exit 0   (n is always > 0)
+#   FAIL  — <n> check(s) ..., ... exit 1   the failure is UNDIAGNOSABLE
+#   ERROR — nothing was checked   exit 2   could not determine
+#
+# A successful stage (status 0) is a PASS with nothing to diagnose. A run that
+# checked zero things is an ERROR, never a vacuous pass.
+#
+# Note on reading exit status: every status below is captured into a variable
+# on the line immediately after the command. It is never read through a pipe —
+# a pipeline's $? belongs to the LAST stage (grep/tail/head), which has
+# produced false greens in this repo before.
+
+set -u
+
+EV_CHECKED=0
+EV_STAGE="stage"
+EV_LOG=""
+EV_LOGS=""
+EV_LOG_COUNT=0
+EV_STATUS=""
+EV_TRANSCRIPT=""
+
+# Lines that count as real diagnostic TEXT. Deliberately broad: the point is
+# "did the run leave a reason behind", not "is the reason well-formatted".
+# `[hir-fatal]` is included because the driver now emits fatal HIR diagnostics
+# with their text at the moment they are recorded, which is the only thing that
+# survives a stage that dies before its end-of-phase summary.
+# A rejected RSS session owner can stop before the compiler starts. Require
+# the guard's actual reason text; warnings and bare receipt status are not it.
+diag_pattern='error:|\[hir-fatal\]|\[hir-poisoned\]|\[collect-all\]|panicked|segmentation fault|sigsegv|assertion|fatal|memory allocation of [0-9]+ bytes failed|undefined reference|cannot find|no space left|failed files|build failed|unsupported .*construct|rss-guard: session installation failed: [^[:space:]]'
+
+# SCV diagnostics have a canonical anchored owner. Parser/source text containing
+# its code must not pass via the broad legacy `error:` alternative above.
+. "$(dirname -- "$0")/../bootstrap/bootstrap-scv-prime.shs"
+diagnostic_lines() {
+    # The owner recognizes the code alone too; this guard requires reason text.
+    LC_ALL=C grep -E 'SCV-E-ADMISSION:[[:space:]]*[^[:space:]]' "$1" 2>/dev/null |
+        bootstrap_scv_admission_diagnostic /dev/stdin || :
+    # Git/MSYS GNU grep 3.0 aborts in the C-locale -i/-F path. This ASCII
+    # token has no ERE metacharacters; -E keeps the same case-insensitive
+    # substring exclusion without dropping ordinary diagnostic lines.
+    LC_ALL=C grep -i -v -E 'SCV-E-ADMISSION' "$1" 2>/dev/null |
+        grep -i -E "${diag_pattern}"
+}
+
+usage() {
+    echo "usage: $0 --log PATH [--log PATH...] --status N [--stage NAME] [--transcript PATH]"
+    echo "       $0 --selftest"
+}
+
+# A resource receipt explains a policy termination, not a compiler success.
+# Require the matching stage exit and a measured enforced overrun; a bare
+# status line, counters, or a monitor-only observation is not enough evidence.
+resource_policy_diagnosis() {
+    [ "$2" -eq 88 ] || return 1
+    awk -F= '
+        /^status=/ { delete value; delete seen; active = 1; invalid = 0 }
+        active && /^(status|exit_status|root_pid|max_rss_kib|peak_rss_kib|samples|rss_cap_mode|rss_cap_enforced|rss_limit_kib)=/ {
+            if (++seen[$1] != 1 || NF != 2) invalid = 1
+            value[$1] = $2
+        }
+        END {
+            if (!active || invalid || value["status"] != "rss-cap-exceeded" ||
+                value["exit_status"] != "88" || value["rss_cap_mode"] != "enforce" ||
+                value["rss_cap_enforced"] != "1") exit 1
+            split("root_pid max_rss_kib peak_rss_kib samples rss_limit_kib", required, " ")
+            for (i in required) {
+                v = value[required[i]]
+                if (v !~ /^[0-9]+$/ || v + 0 <= 0) exit 1
+            }
+            if (value["peak_rss_kib"] + 0 <= value["max_rss_kib"] + 0 ||
+                value["rss_limit_kib"] + 0 != value["max_rss_kib"] + 0) exit 1
+            printf "  diagnosis: RSS resource policy terminated the workload (exit 88).\n"
+            printf "             peak=%s KiB exceeded cap=%s KiB; samples=%s, root_pid=%s.\n",
+                value["peak_rss_kib"], value["max_rss_kib"], value["samples"], value["root_pid"]
+            print "             The stage remains failed; this is an enforced resource limit."
+        }
+    ' "$1" || return 1
+    echo "  real log:  $1"
+    return 0
+}
+
+# scan_secondary_logs PRIMARY
+# Scans every candidate log EXCEPT the primary for diagnostic text, printing a
+# named excerpt for the first one that carries any. Returns 0 when a secondary
+# log explained the failure, 1 otherwise. Iteration is fed by a here-document,
+# not a pipe, so the loop body runs in THIS shell and its variable writes
+# survive (a pipe would silently discard every hit).
+scan_secondary_logs() {
+    _primary="$1"
+    _found=0
+    _found_log=""
+    _found_hits=0
+    while IFS= read -r _cand; do
+        [ -n "${_cand}" ] || continue
+        [ "${_cand}" != "${_primary}" ] || continue
+        [ -s "${_cand}" ] || continue
+        if [ "${_found}" -eq 0 ] && resource_policy_diagnosis "${_cand}" "${EV_STATUS}"; then
+            return 0
+        fi
+        _chits=$(diagnostic_lines "${_cand}" | wc -l | tr -d ' ')
+        [ -n "${_chits}" ] || _chits=0
+        if [ "${_chits}" -gt 0 ] && [ "${_found}" -eq 0 ]; then
+            _found=1
+            _found_log="${_cand}"
+            _found_hits="${_chits}"
+        fi
+    done <<EOF
+${EV_LOGS}
+EOF
+    [ "${_found}" -eq 1 ] || return 1
+    echo "  diagnosis: the PRIMARY log carries no diagnostic text, but a sibling log"
+    echo "             written by another sub-step of this stage does. The stage did"
+    echo "             not fail where the primary log was produced."
+    echo "  real log:  ${_found_log}"
+    echo "  ${_found_hits} diagnostic line(s) found there. First 5:"
+    diagnostic_lines "${_found_log}" | head -5 | sed 's/^/    | /'
+    return 0
+}
+
+# classify_failure LOG STATUS
+# Prints a human diagnosis block on stdout and returns:
+#   0 = the failure is diagnosable (a reason is available)
+#   1 = the failure is UNDIAGNOSABLE (this is the defect being guarded against)
+classify_failure() {
+    _log="$1"
+    _status="$2"
+
+    if [ "${_status}" -eq 125 ]; then
+        # 125 is the wrapper's own post-run verification, not the compiler.
+        # Reporting it as "the build failed" sent an earlier lane hunting a
+        # compiler bug that did not exist.
+        echo "  diagnosis: exit 125 = transcribed-run wrapper POST-run transcript/env"
+        echo "             verification failed. The compiler itself may have succeeded."
+        echo "             Look at the command transcript, not the build log."
+        return 0
+    fi
+
+    if [ ! -e "${_log}" ]; then
+        if scan_secondary_logs "${_log}"; then
+            return 0
+        fi
+        echo "  diagnosis: the log was NEVER CREATED, so nothing ever executed."
+        echo "             This is a wrapper PRECONDITION refusal (pre-exec), not a"
+        echo "             compile failure. Nothing in the compiler is implicated."
+        echo "  UNDIAGNOSABLE: no reason was recorded for the refusal."
+        return 1
+    fi
+
+    if [ ! -s "${_log}" ]; then
+        if scan_secondary_logs "${_log}"; then
+            return 0
+        fi
+        echo "  diagnosis: the log EXISTS but is 0 bytes. The compiler was executed and"
+        echo "             died without flushing anything. native-build buffers stdout/"
+        echo "             stderr to a non-tty until completion or a flushed error, so a"
+        echo "             mid-build death (SIGSEGV, OOM kill, timeout) leaves exactly"
+        echo "             this: a real failure with zero evidence."
+        echo "  UNDIAGNOSABLE: replay the command from the transcript on a tty."
+        return 1
+    fi
+
+    if resource_policy_diagnosis "${_log}" "${_status}"; then
+        return 0
+    fi
+
+    # `grep -c` already prints 0 on no match AND exits 1. Appending
+    # `|| echo 0` therefore produced the two-line value "0\n0", which made the
+    # numeric test blow up with "Illegal number" and — because the comparison
+    # errored rather than being false — reported an undiagnosable log as
+    # diagnosable. The counts-without-text fixture caught exactly that.
+    _hits=$(diagnostic_lines "${_log}" | wc -l | tr -d ' ')
+    if [ -z "${_hits}" ]; then
+        _hits=0
+    fi
+    if [ "${_hits}" -eq 0 ]; then
+        if scan_secondary_logs "${_log}"; then
+            return 0
+        fi
+        _bytes=$(wc -c < "${_log}" 2>/dev/null | tr -d ' ')
+        echo "  diagnosis: the log has content (${_bytes} bytes) but NOT ONE line matching"
+        echo "             any diagnostic pattern. Counts and progress without a reason."
+        echo "             This is the '[bootstrap-error-count] count=21' shape: proof"
+        echo "             that diagnostics existed, and no diagnostic text."
+        echo "  UNDIAGNOSABLE: the stage failed with no error message of any kind."
+        return 1
+    fi
+
+    echo "  diagnosis: ${_hits} diagnostic line(s) found. First 5:"
+    diagnostic_lines "${_log}" | head -5 | sed 's/^/    | /'
+    return 0
+}
+
+run_check() {
+    if [ -z "${EV_LOG}" ] || [ -z "${EV_STATUS}" ]; then
+        echo "ERROR — nothing was checked (--log and --status are both required)"
+        exit 2
+    fi
+    case "${EV_STATUS}" in
+        ''|*[!0-9]*)
+            echo "ERROR — nothing was checked (--status must be a number, got '${EV_STATUS}')"
+            exit 2
+            ;;
+    esac
+
+    EV_CHECKED=1
+    echo "stage: ${EV_STAGE}"
+    echo "log:   ${EV_LOG}"
+    if [ "${EV_LOG_COUNT}" -gt 1 ]; then
+        # Name every candidate. A reader who only sees the primary path cannot
+        # tell whether the other sub-step logs were consulted at all.
+        while IFS= read -r _listed; do
+            [ -n "${_listed}" ] || continue
+            [ "${_listed}" != "${EV_LOG}" ] || continue
+            echo "also:  ${_listed}"
+        done <<EOF
+${EV_LOGS}
+EOF
+    fi
+    echo "exit:  ${EV_STATUS}"
+    if [ -n "${EV_TRANSCRIPT}" ]; then
+        echo "transcript: ${EV_TRANSCRIPT}"
+    fi
+
+    if [ "${EV_STATUS}" -eq 0 ]; then
+        echo "PASS — ${EV_CHECKED} check(s), stage ${EV_STAGE} succeeded, nothing to diagnose"
+        exit 0
+    fi
+
+    classify_failure "${EV_LOG}" "${EV_STATUS}"
+    _diagnosable=$?
+
+    if [ "${_diagnosable}" -eq 0 ]; then
+        echo "PASS — ${EV_CHECKED} check(s), stage ${EV_STAGE} failed (exit ${EV_STATUS}) and said why"
+        exit 0
+    fi
+    echo "FAIL — ${EV_CHECKED} check(s), stage ${EV_STAGE} failed (exit ${EV_STATUS}) with NO diagnostic text in any of ${EV_LOG_COUNT} log(s)"
+    exit 1
+}
+
+# --- selftest ---------------------------------------------------------------
+# Fatal, and runs before any real scan. Each fixture pins one branch of the
+# classification, including the two that must PASS — a guard that only proves
+# it can fail is not proof it can pass.
+selftest() {
+    _dir=$(mktemp -d)
+    _fails=0
+    _ran=0
+
+    _assert() {
+        # _assert NAME EXPECTED_EXIT ARGS...
+        _name="$1"; shift
+        _want="$1"; shift
+        # Re-enter through `sh` explicitly: the file is not required to carry
+        # the executable bit, and a bare `"$0"` fails with 126 for every
+        # fixture (which the harness correctly reported rather than passing).
+        _out=$(sh "$0" "$@" 2>&1)
+        _got=$?
+        _ran=$((_ran + 1))
+        if [ "${_got}" -ne "${_want}" ]; then
+            echo "  selftest FAIL ${_name}: wanted exit ${_want}, got ${_got}"
+            echo "${_out}" | sed 's/^/      /'
+            _fails=$((_fails + 1))
+        else
+            echo "  selftest ok   ${_name} (exit ${_got})"
+        fi
+    }
+
+    # 1. success: nothing to diagnose
+    : > "${_dir}/ok.log"
+    _assert "success-status-0" 0 --log "${_dir}/ok.log" --status 0 --stage t1
+
+    # 2. the incident itself: log exists, 0 bytes, nonzero exit
+    : > "${_dir}/empty.log"
+    _assert "empty-log-must-fail" 1 --log "${_dir}/empty.log" --status 1 --stage t2
+
+    # 3. wrapper precondition refusal: log never created
+    _assert "missing-log-must-fail" 1 --log "${_dir}/never-made.log" --status 1 --stage t3
+
+    # 4. counts but no diagnostic text — the exact stage-3 shape
+    printf '[bootstrap-error-count] source_idx=0 point=entry count=0\n[bootstrap-error-count] source_idx=1 point=post-lowering count=21\n' > "${_dir}/counts.log"
+    _assert "counts-without-text-must-fail" 1 --log "${_dir}/counts.log" --status 1 --stage t4
+
+    # 5. a real error message present -> diagnosable, must PASS
+    printf 'building...\nerror: semantic: undefined field kind at foo.spl:12:3\n' > "${_dir}/real.log"
+    _assert "real-error-text-must-pass" 0 --log "${_dir}/real.log" --status 1 --stage t5
+
+    # Native-build summaries are diagnostics even when they do not prefix the
+    # line with lowercase `error:`.
+    printf 'FAILED FILES (1):\nBuild failed: Unsupported HIR construct: TypeTest\n' > "${_dir}/native-summary.log"
+    _assert "native-summary-must-pass" 0 --log "${_dir}/native-summary.log" --status 1 --stage t5b
+
+    # Actual Windows discovery failure: the C-locale fixed-string exclusion
+    # aborted before the broad diagnostic matcher saw this UTF-8 log. Exercise
+    # both primary and sibling scans and require the original cause excerpt.
+    printf '%s\n' \
+        "note: E-SEED-NATIVE-BUILD-MODE-DYNLOAD-UNSUPPORTED: --mode 'dynload' is not implemented by the Rust seed and is SKIPPED; emitting a single native artifact (--mode one-binary) instead" \
+        'Build failed: failed to parse C:\dev\simple-phase3-attempt10\src\compiler\80.driver\cache\driver_hir_archive_journal_v1.spl at 145:83 during discovery: Unexpected token: expected expression, found Else' \
+        > "${_dir}/windows-discovery.log"
+    _assert "windows-discovery-primary-must-pass" 0 --log "${_dir}/windows-discovery.log" --status 1 --stage t5i
+    case "${_out}" in
+        *"diagnosis: 1 diagnostic line(s)"*"expected expression, found Else"*"failed (exit 1) and said why"*) ;;
+        *) echo "  selftest FAIL windows-discovery-cause-excerpt-missing"; _fails=$((_fails + 1)) ;;
+    esac
+    _assert "windows-discovery-sibling-must-pass" 0 --log "${_dir}/ok.log" --log "${_dir}/windows-discovery.log" --status 1 --stage t5j
+    case "${_out}" in
+        *"real log:  ${_dir}/windows-discovery.log"*"expected expression, found Else"*) ;;
+        *) echo "  selftest FAIL windows-discovery-sibling-owner-missing"; _fails=$((_fails + 1)) ;;
+    esac
+    printf 'bUiLd FaIlEd: UTF-8 discovery cause λ\n' > "${_dir}/utf8-discovery.log"
+    _assert "mixed-case-utf8-diagnostic-must-pass" 0 --log "${_dir}/utf8-discovery.log" --status 1 --stage t5k
+    case "${_out}" in
+        *"UTF-8 discovery cause λ"*) ;;
+        *) echo "  selftest FAIL utf8-cause-excerpt-missing"; _fails=$((_fails + 1)) ;;
+    esac
+
+    # Canonical SCV reasons remain diagnosable; parser/source quotations must
+    # not pass through the legacy error/build-failed alternatives or siblings.
+    printf 'error: SCV-E-ADMISSION: compile-event-journal-missing\n' > "${_dir}/scv-real.log"
+    _assert "canonical-scv-reason-must-pass" 0 --log "${_dir}/scv-real.log" --status 1 --stage t5l
+    printf 'SCV-E-ADMISSION:   \n' > "${_dir}/scv-bare.log"
+    _assert "bare-scv-code-must-fail" 1 --log "${_dir}/scv-bare.log" --status 1 --stage t5m
+    printf '%s\n' 'error: parser source string "SCV-E-ADMISSION: fabricated failure"' > "${_dir}/scv-quoted.log"
+    _assert "quoted-scv-error-must-fail" 1 --log "${_dir}/scv-quoted.log" --status 1 --stage t5n
+    _assert "quoted-scv-sibling-must-fail" 1 --log "${_dir}/ok.log" --log "${_dir}/scv-quoted.log" --status 1 --stage t5o
+    printf '%s\n' 'Build failed: parser source string "scv-e-admission: fabricated failure"' > "${_dir}/scv-quoted-lower.log"
+    _assert "quoted-lowercase-scv-must-fail" 1 --log "${_dir}/scv-quoted-lower.log" --status 1 --stage t5p
+    cat "${_dir}/scv-quoted.log" "${_dir}/windows-discovery.log" > "${_dir}/mixed-scv-discovery.log"
+    _assert "quoted-scv-with-independent-real-cause-must-pass" 0 --log "${_dir}/mixed-scv-discovery.log" --status 1 --stage t5q
+
+    # Rust's allocator abort does not prefix its terminal line with `error:` or
+    # `fatal`, but it is the complete cause of an exhausted bootstrap process.
+    # Treat the exact runtime wording as diagnostic evidence rather than
+    # misreporting a non-empty OOM log as silent/undiagnosable.
+    printf 'memory allocation of 59904 bytes failed\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n' > "${_dir}/allocator-oom.log"
+    _assert "allocator-oom-must-pass" 0 --log "${_dir}/allocator-oom.log" --status 127 --stage t5c
+
+    # A real Stage-2 Windows Job Object receipt explained exit 88, but the
+    # text-only classifier called it silent. Preserve both the reason and the
+    # failed stage status, including when the receipt is a sibling log.
+    cat > "${_dir}/rss.env" <<EOF
+status=rss-cap-exceeded
+exit_status=88
+root_pid=8104
+max_rss_kib=5859375
+peak_rss_kib=5869912
+samples=1578
+rss_cap_mode=enforce
+rss_cap_enforced=1
+rss_limit_kib=5859375
+EOF
+    _assert "rss-policy-receipt-must-pass" 0 --log "${_dir}/rss.env" --status 88 --stage t5d
+    case "${_out}" in
+        *"RSS resource policy"*"peak=5869912 KiB exceeded cap=5859375 KiB"*"failed (exit 88)"*) ;;
+        *) echo "  selftest FAIL rss-policy-reason-and-failure-missing"; _fails=$((_fails + 1)) ;;
+    esac
+    _assert "rss-policy-sibling-must-pass" 0 --log "${_dir}/empty.log" --log "${_dir}/rss.env" --status 88 --stage t5e
+    _assert "rss-policy-wrong-stage-status-must-fail" 1 --log "${_dir}/rss.env" --status 1 --stage t5f
+    printf 'status=rss-cap-exceeded\nexit_status=88\n' > "${_dir}/rss-bare.env"
+    _assert "rss-bare-status-must-fail" 1 --log "${_dir}/rss-bare.env" --status 88 --stage t5g
+    for _bad in monitor below-cap duplicate missing-samples malformed-limit wrong-receipt-exit; do
+        case "${_bad}" in
+            monitor) sed 's/rss_cap_mode=enforce/rss_cap_mode=monitor/' "${_dir}/rss.env" ;;
+            below-cap) sed 's/peak_rss_kib=5869912/peak_rss_kib=5859375/' "${_dir}/rss.env" ;;
+            duplicate) cat "${_dir}/rss.env"; echo peak_rss_kib=5869912 ;;
+            missing-samples) sed '/^samples=/d' "${_dir}/rss.env" ;;
+            malformed-limit) sed 's/rss_limit_kib=5859375/rss_limit_kib=unknown/' "${_dir}/rss.env" ;;
+            wrong-receipt-exit) sed 's/exit_status=88/exit_status=0/' "${_dir}/rss.env" ;;
+        esac > "${_dir}/rss-bad.env"
+        _assert "rss-${_bad}-must-fail" 1 --log "${_dir}/rss-bad.env" --status 88 --stage t5h
+    done
+
+    # 6. the driver's own mid-phase fatal line must count as diagnostic text
+    printf '[hir-fatal] source_idx=2 path=a.spl error_idx=0 text=HIR lowering error in m (a.spl:9:1): unresolved type X\n' > "${_dir}/hirfatal.log"
+    _assert "hir-fatal-line-must-pass" 0 --log "${_dir}/hirfatal.log" --status 1 --stage t6
+
+    # 7. error text BELOW the truncation banner must still be found — the
+    #    AOT-smoke miss recorded in the bug doc came from grepping only above it
+    printf 'noise\n!!!!!! END NATIVE-BUILD TRUNCATED STDERR !!!!!!\nerror: semantic: undefined field kind\n' > "${_dir}/truncated.log"
+    _assert "text-below-truncation-banner-must-pass" 0 --log "${_dir}/truncated.log" --status 1 --stage t7
+
+    # 8. exit 125 is wrapper verification, self-explaining, must PASS
+    : > "${_dir}/e125.log"
+    _assert "exit-125-must-pass" 0 --log "${_dir}/e125.log" --status 125 --stage t8
+
+    # 9. non-vacuity: missing arguments must ERROR, never pass
+    _assert "no-args-must-error" 2 --stage t9
+
+    # 10. a non-numeric status must ERROR rather than being coerced
+    _assert "bad-status-must-error" 2 --log "${_dir}/ok.log" --status abc --stage t10
+
+    # 11. THE WRONG-LOG DEFECT, replayed exactly (2026-09-07). The primary log
+    #     is a clean, SUCCESSFUL native-build; the real failure text lives in a
+    #     sibling log written by the stage's post-build sanity gate. With one
+    #     --log this is the false UNDIAGNOSABLE that cost two bootstrap runs;
+    #     with both logs it must PASS and name the sanity log.
+    printf 'Linked: build/stage2/simple (149076 KB) via clang++\nBuild complete: 834 compiled, 0 cached, 0 failed\n' \
+        > "${_dir}/native-build.log"
+    printf 'ERROR: 1 unit(s)\n  - hello_world\n      reason: native-capsule-source-mutated:hello_world\nerror: in-process native-build: build failed: 1 failed\n' \
+        > "${_dir}/sanity-frontend-failure.log"
+    _assert "wrong-log-single-must-fail" 1 \
+        --log "${_dir}/native-build.log" --status 1 --stage t11a
+    _assert "sibling-log-carries-reason-must-pass" 0 \
+        --log "${_dir}/native-build.log" \
+        --log "${_dir}/sanity-frontend-failure.log" \
+        --status 1 --stage t11b
+
+    # 12. fail-closed on the multi-log path: extra candidates that do not exist,
+    #     are empty, or carry no diagnostic text must NOT launder a failure into
+    #     a pass. Absence of a log is absence of evidence.
+    : > "${_dir}/also-empty.log"
+    printf 'progress 1/9\nprogress 9/9\n' > "${_dir}/also-quiet.log"
+    _assert "extra-logs-without-text-must-fail" 1 \
+        --log "${_dir}/native-build.log" \
+        --log "${_dir}/never-made-either.log" \
+        --log "${_dir}/also-empty.log" \
+        --log "${_dir}/also-quiet.log" \
+        --status 1 --stage t12
+
+    # 13. a missing PRIMARY log with a real sibling reason is still diagnosable:
+    #     the sub-step that failed is not always the one that owns the primary.
+    _assert "missing-primary-with-sibling-must-pass" 0 \
+        --log "${_dir}/never-made.log" \
+        --log "${_dir}/sanity-frontend-failure.log" \
+        --status 1 --stage t13
+
+    rm -rf "${_dir}"
+    if [ "${_ran}" -eq 0 ]; then
+        echo "ERROR — nothing was checked (selftest ran 0 fixtures)"
+        exit 2
+    fi
+    if [ "${_fails}" -ne 0 ]; then
+        echo "FAIL — ${_ran} selftest fixture(s), ${_fails} failed"
+        exit 1
+    fi
+    echo "PASS — ${_ran} selftest fixture(s), 0 failed"
+    exit 0
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) selftest ;;
+        --log)
+            _new_log="${2:-}"
+            [ -n "${EV_LOG}" ] || EV_LOG="${_new_log}"
+            EV_LOGS="${EV_LOGS}${_new_log}
+"
+            EV_LOG_COUNT=$((EV_LOG_COUNT + 1))
+            shift 2
+            ;;
+        --status) EV_STATUS="${2:-}"; shift 2 ;;
+        --stage) EV_STAGE="${2:-}"; shift 2 ;;
+        --transcript) EV_TRANSCRIPT="${2:-}"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ERROR — nothing was checked (unknown argument '$1')"; exit 2 ;;
+    esac
+done
+
+run_check

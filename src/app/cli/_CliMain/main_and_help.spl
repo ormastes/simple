@@ -1,0 +1,980 @@
+# CLI main() entry, help text, JIT/native-build dispatch, and flag filtering.
+@allow(extern_simple_name_collision) # reason: pre-existing extern/Simple getpid/syscall collision in this unit, tracked as todo_db ids 600-606; drop when renamed
+use app.cli._CliMain.args_and_os_commands.{GlobalFlags, get_cli_args, get_version, parse_global_flags,
+    apply_fault_detection, print_version, print_targets, print_linkers, run_lex_command,
+    print_error, print_error_with_help, run_dashboard, run_llm_dashboard}
+use app.cli._CliMain.startup_policy.{str_eq,
+    CLI_STATIC_FAST_PATH_NONE, CLI_STATIC_FAST_PATH_HELP, CLI_STATIC_FAST_PATH_VERSION,
+    cli_static_fast_path_kind, cli_test_child_args,
+    cli_outer_timeout_secs_for_args,
+    CLI_USAGE_ERROR_EXIT_CODE, cli_dispatch_fallthrough_exit_code,
+    cli_internal_flag_action}
+export use app.cli._CliMain.startup_policy.{str_eq,
+    CLI_STATIC_FAST_PATH_NONE, CLI_STATIC_FAST_PATH_HELP, CLI_STATIC_FAST_PATH_VERSION,
+    cli_static_fast_path_kind,
+    cli_outer_timeout_secs_for_args,
+    CLI_USAGE_ERROR_EXIT_CODE, cli_dispatch_fallthrough_exit_code,
+    cli_internal_flag_action}
+use std.cli.log_modes.{parse_log_options, log_options_help, render_progress, log_option_argument_width}
+use app.io.env_ops.{env_get, env_set}
+use app.io.file_ops.{path_absolute}
+use app.io.args_ops.{get_args}
+use app.io.aspect_params_env.{aspect_params_from_env}
+use common.plugin.aspect_params.{aspect_coverage_cutover_policy_v1}
+use common.plugin.instrumentation_aspect_pack.{
+    COVERAGE_RUNTIME_COLLECTOR_V1, activate_instrumentation_coverage_startup_v1}
+use std.sffi.coverage.{coverage_enabled}
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.common.mem_infra.config.{resolve_mem_infra, mem_infra_env_assignments}
+use app.io.cli_ops.{cli_current_exe_path, cli_file_exists, _cli_eprint, _cli_print_raw, cli_execution_intent_rejected_v1}
+use app.io.cli_compile.{cli_compile, cli_native_build}
+use app.cli._CliMain.script_argv.{cli_script_argv_v1}
+use app.io.cli_commands.{cli_run_code, cli_run_file, cli_run_file_with_links, cli_run_repl,
+    cli_run_verify,
+    cli_run_migrate, cli_run_mcp, cli_run_caret, cli_run_lsp, cli_run_diff, cli_constr, cli_run_query, cli_info,
+    cli_run_spec_coverage, cli_replay, cli_gen_lean, cli_run_feature_gen,
+    cli_run_task_gen, cli_run_spec_gen, cli_run_spipe_docgen, cli_run_spec_to_sspec,
+    cli_run_sspec_maintain, cli_run_feature_doc, cli_todo_scan,
+    cli_run_todo_gen, cli_run_brief, cli_run_sffi_gen, cli_run_i18n,
+    cli_handle_web, cli_handle_diagram, cli_handle_run}
+use app.cli.cli_helpers.{print_cli_help, handle_init, check_self_contained}
+use app.cli.startup_aspect_packs.{apply_startup_aspect_packs}
+use app.cli.optional_tool_dispatch_v1.{optional_tool_dispatch_v1}
+use app.cli.command_registry.{
+    cli_registry_has_command_v1,
+    cli_registry_direct_script_target_v1,
+}
+use app.build.cli_entry.{handle_build}
+use app.container_packaging.build.{cli_container_build}
+use app.cli.check.{run_check}
+use app.cli.check_options.{check_cli_handoff_args}
+use plugins.backend_registry.full_static_backend_registry.{
+    install_full_static_backends_for_k1_policy_v1}
+use compiler.driver.bootstrap_k1_selected.{
+    install_selected_k1_backend_table_v1, selected_k1_backend_policy_v1}
+use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_v1}
+use app.cli.standalone_run.{ordinary_standalone_run, run_ordinary_standalone}
+use app.io._CliCompile.native_variant_profile.{native_build_variant_profile_plan_v1}
+use app.cli.bootstrap_internal_worker_routing.{
+    bootstrap_internal_worker_run_v1, bootstrap_internal_worker_is_parse_v1,
+    bootstrap_internal_worker_args_v1}
+use app.cli.parse_shard_main.{run_parse_shard}
+use app.cli.bootstrap_surface_inspection_route_v1.{run_bootstrap_surface_inspection_v1}
+use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
+    native_build_worker_publish_failure_receipt_v1}
+use app.cli.native_build_main.{run_native_build_worker}
+use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
+use app.cli.native_build_direct_warm_v1.{run_native_build_direct_warm_v1}
+use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
+use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode, bootstrap_stage4_backend_shared_output_v1}
+use app.cli.bootstrap_focused_native_build_args.{focused_native_build_arg_value}
+use compiler.driver.driver_build.incremental.{native_build_declare_linked_worker_entry_v1}
+# Simple Language - Unified CLI (Written in Simple)
+#
+# This is the main entry point for the Simple CLI, written in Simple itself.
+# Most functionality is implemented in Simple; SFFI is only used for runtime operations.
+#
+# Usage like Python:
+#   simple              - Start interactive REPL
+#   simple file.spl     - Run source file
+#   simple file.smf     - Run compiled binary
+#   simple -c "code"    - Run code string
+
+# CLI entry, dispatch, and flag helpers (`str_eq`, fast-path, usage error
+# policy live in `app.cli._CliMain.startup_policy` and are re-exported above).
+
+fn apply_jit_env_vars(flags: GlobalFlags):
+    # Preserve the caller's resolved request across a possible driver process
+    # hop.  The execution owner reads this only for the opt-in mode receipt;
+    # it is not itself an engine-selection knob.
+    var requested_mode = "jit"
+    val configured_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+    var selection_fallback = false
+    if flags.force_interpret:
+        requested_mode = "interpreter"
+        # `--interpret` is otherwise filtered out before cli_run_file delegates.
+        # Carry the resolved selection to the child as the canonical public knob.
+        # Preserve an explicit native requirement. The execution boundary must
+        # refuse it even if a CLI flag or run configuration selects interpretation.
+        if configured_mode != "native":
+            env_set("SIMPLE_EXECUTION_MODE", "interpret")
+    elif flags.explicit_mode != "":
+        requested_mode = flags.explicit_mode
+        if configured_mode != "native":
+            env_set("SIMPLE_EXECUTION_MODE", flags.explicit_mode)
+    elif not str_eq(flags.backend, "auto"):
+        requested_mode = "jit"
+    elif configured_mode != "" and not str_eq(configured_mode, "jit"):
+        requested_mode = configured_mode
+        selection_fallback = true
+    env_set("SIMPLE_EXECUTION_REQUESTED_MODE", requested_mode)
+    env_set("SIMPLE_EXECUTION_SELECTION_FALLBACK",
+        if selection_fallback: "1" else: "0")
+    if flags.no_jit:
+        env_set("SIMPLE_NO_JIT", "1")
+    if flags.jit_threshold != 10:
+        val t = "{flags.jit_threshold}"
+        env_set("SIMPLE_JIT_THRESHOLD", t)
+    if not str_eq(flags.backend, "auto"):
+        env_set("SIMPLE_JIT_BACKEND", flags.backend)
+
+# The engine actually executing the program, for `--mem-infra=` resolution.
+# `flags.force_interpret`/`flags.backend` already fold in SIMPLE_EXECUTION_MODE
+# (see parse_global_flags), so this is a direct read: interpreter when forced,
+# else the JIT backend name — "cranelift" is the default JIT engine when no
+# explicit --backend/--fixed-be was given.
+fn mem_infra_effective_backend(flags: GlobalFlags) -> text:
+    if flags.force_interpret:
+        return "interpreter"
+    if str_eq(flags.backend, "auto"):
+        return "cranelift"
+    return flags.backend
+
+fn apply_mem_infra_env_assignment(assignment: text):
+    val parts = assignment.split("=")
+    if parts.len() >= 2:
+        val _ = env_set(parts[0], parts[1])
+
+# Resolve `--mem-infra=`/`--mem-infra-strict` against the capability matrix
+# for the engine actually in use, print notices/errors to stderr, and apply
+# the resulting env-var gates before the program executes. `BUILD:*` markers
+# (asan/memprof) have no runtime env knob yet, so they only print a notice.
+# Returns a nonzero exit code on resolution error (caller must abort with it).
+fn apply_mem_infra_flags(flags: GlobalFlags) -> i64:
+    if flags.mem_infra_requested.len() == 0:
+        return 0
+    val backend = mem_infra_effective_backend(flags)
+    val plan = resolve_mem_infra(flags.mem_infra_requested, backend, flags.mem_infra_strict)
+    for notice in plan.notices:
+        _cli_eprint("mem-infra: {notice}")
+    if plan.errors.len() > 0:
+        for err in plan.errors:
+            _cli_eprint("mem-infra: {err}")
+        return 2
+    for assignment in mem_infra_env_assignments(plan):
+        if assignment.starts_with("BUILD:"):
+            val marker = assignment[6:]
+            _cli_eprint("mem-infra: '{marker}' is a build-time flag; deferred to build wiring (no runtime env applied)")
+        else:
+            apply_mem_infra_env_assignment(assignment)
+    return 0
+
+fn run_native_build_bootstrap(args: [text]) -> i64:
+    val reason = "native-build requires --backend=llvm-lib|llvm|cranelift in the pure Simple command path"
+    _cli_eprint("Error: " + reason)
+    _cli_eprint("The Rust seed is bootstrap-only; legacy CLI native-build fallback is disabled.")
+    val _r = native_build_worker_publish_failure_receipt_v1(args, 1, reason)
+    return 1
+
+# reason: preserve the existing public CLI predicate over the private request policy
+@allow(primitive_api)
+pub fn cli_native_build_uses_coordinator_v1(args: [text], worker_env: text, parse_shard: text,
+        hir_shard: text, mir_shard: text, hir_sharding: text, mir_sharding: text) -> bool:
+    cli_native_build_uses_coordinator_policy_v1(args, worker_env, parse_shard,
+        hir_shard, mir_shard, hir_sharding, mir_sharding)
+
+fn run_native_build_coordinator_v1(args: [text]) -> i64:
+    val worker_args = _cli_args_from(args, 1)
+    if worker_args.len() == 0:
+        return cli_native_build(args)
+    val marker = "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING"
+    val old_marker = native_build_env_saved_v1(marker)
+    env_set(marker, "1")
+    val result = run_native_build_worker(worker_args)
+    native_build_env_restore_v1(marker, old_marker)
+    result
+
+fn native_build_backend_supported(backend: text) -> bool:
+    str_eq(backend, "llvm-lib") or str_eq(backend, "llvmlib") or str_eq(backend, "llvm") or str_eq(backend, "cranelift")
+
+fn native_build_requests_simple_llvm(args: [text]) -> bool:
+    var saw_backend = false
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if str_eq(arg, "--backend"):
+            saw_backend = true
+            if i + 1 < args.len():
+                return native_build_backend_supported(args[i + 1])
+            return false
+        elif arg.starts_with("--backend="):
+            saw_backend = true
+            val backend = arg.substring(10)
+            return native_build_backend_supported(backend)
+        i = i + 1
+    not saw_backend
+
+fn cli_log_options_help():
+    print ""
+    print "Shared log options:"
+    for line in log_options_help():
+        print "  {line}"
+
+fn cli_print_help_with_progress(progress_mode: text):
+    val progress = render_progress(progress_mode, 0, 1, "usage")
+    if progress != "":
+        print progress
+    print_cli_help()
+    cli_log_options_help()
+
+fn cli_is_log_option(arg: text) -> bool:
+    str_eq(arg, "--human") or str_eq(arg, "--llm") or str_eq(arg, "--json") or
+        str_eq(arg, "--tui") or str_eq(arg, "--stdout") or str_eq(arg, "--quiet") or
+        str_eq(arg, "--verbose") or str_eq(arg, "--dots") or str_eq(arg, "--count") or
+        str_eq(arg, "--no-progress") or str_eq(arg, "--log-mode") or str_eq(arg, "--surface") or
+        str_eq(arg, "--progress") or arg.starts_with("--log-mode=") or
+        arg.starts_with("--surface=") or arg.starts_with("--progress=")
+
+fn cli_clean_log_args(args: [text]) -> [text]:
+    var cleaned: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if cli_is_log_option(arg):
+            if str_eq(arg, "--log-mode") or str_eq(arg, "--surface") or str_eq(arg, "--progress"):
+                i = i + 1
+        else:
+            cleaned.push(arg)
+        i = i + 1
+    cleaned
+
+fn filter_internal_flags(args: [text]) -> [text]:
+    var result = []
+    var skip_next = false
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if skip_next:
+            skip_next = false
+        else:
+            val action = cli_internal_flag_action(arg)
+            if str_eq(action, "skip_next"):
+                skip_next = true
+            elif str_eq(action, "keep"):
+                # Keep --backend flags (used by both JIT and compile commands)
+                result.push(arg)
+        i = i + 1
+    result
+
+# Direct script run: the program sees the seed's argv ([script, args...],
+# script_argv.spl), and `--link` libraries named after the script are loaded
+# as the seed loads them. `--target` is consumed like the seed does, but this
+# interpreter lane has no per-target runtime family to apply it to.
+fn _cli_run_script_v1(script: text, args: [text], flags: GlobalFlags) -> i64:
+    val plan = cli_script_argv_v1(args, script)
+    if plan.error != "":
+        print_error(plan.error)
+        return 1
+    cli_run_file_with_links(script, plan.program_args, flags.gc_log, flags.gc_off, plan.link_libs, script_argv: true)
+
+fn _cli_args_from(args: [text], start_idx: i64) -> [text]:
+    var tail: [text] = []
+    var i = start_idx
+    while i < args.len():
+        tail.push(args[i])
+        i = i + 1
+    tail
+
+fn activate_required_child_coverage_apk() -> bool:
+    if (env_get("SIMPLE_PHASE7_CHILD_APK_REQUIRED") ?? "") != "1":
+        return true
+    val cutover = env_get("SIMPLE_COVERAGE_CUTOVER_STATE") ?? ""
+    match aspect_coverage_cutover_policy_v1(cutover):
+        case Err(message):
+            _cli_eprint(message)
+            return false
+        case Ok(_): pass
+    val receipt = activate_instrumentation_coverage_startup_v1(
+        aspect_params_from_env())
+    if not receipt.ok:
+        _cli_eprint("PLUG-E-APK-CHILD: {receipt.error}")
+        return false
+    if receipt.consumer_mode != COVERAGE_RUNTIME_COLLECTOR_V1:
+        _cli_eprint("PLUG-E-APK-CHILD: unsupported coverage consumer binding")
+        return false
+    if not coverage_enabled():
+        _cli_eprint("PLUG-E-APK-CHILD: runtime coverage collector is not enabled")
+        return false
+    val receipt_path = env_get("SIMPLE_PHASE7_CHILD_APK_RECEIPT") ?? ""
+    if receipt_path == "":
+        _cli_eprint("PLUG-E-APK-CHILD: child activation receipt path is required")
+        return false
+    val receipt_text = "schema=simple-phase7-child-apk-v1\npid={getpid()}\nactivation_count={receipt.activation_count}\ngeneration={receipt.generation}\npayload_bytes={receipt.payload_size}\nconsumer={receipt.consumer_mode}\nstatus=pass\n"
+    if not file_atomic_write(receipt_path, receipt_text):
+        _cli_eprint("PLUG-E-APK-CHILD: cannot publish child activation receipt")
+        return false
+    val _ = env_set("SIMPLE_PHASE7_CHILD_APK_RECEIPT", "")
+    print "phase7-apk-child-startup: pid={getpid()} activated={receipt.activation_count} generation={receipt.generation} payload_bytes={receipt.payload_size} consumer={receipt.consumer_mode}"
+    true
+
+
+# Both native products use the same command, argument, error and receipt owner.
+export cli_interpreter_main
+export cli_main_with_execution_mode
+export cli_main_with_prepared_args
+
+fn cli_interpreter_main() -> i64:
+    cli_main_with_execution_mode(true)
+
+fn cli_main_with_execution_mode(force_interpreter: bool) -> i64:
+    _cli_main_with_args(force_interpreter, false, [])
+
+# The root entry already captured normalized argv for the JSON version route.
+# Reuse that snapshot, including a genuinely empty argument array.
+fn cli_main_with_prepared_args(force_interpreter: bool, prepared_args: [text]) -> i64:
+    _cli_main_with_args(force_interpreter, true, prepared_args)
+
+fn _demote_stage4_for_backend_shared_v1(nb_args: [text]) -> (bool, text?):
+    if (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") != "1":
+        return (false, None)
+    if (env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? "") == "1":
+        return (false, None)
+    val mode = bootstrap_native_build_output_mode(nb_args)
+    val entry = focused_native_build_arg_value(nb_args, "--entry")
+    if not bootstrap_stage4_backend_shared_output_v1(mode, entry):
+        return (false, None)
+    val saved = native_build_env_saved_v1("SIMPLE_BOOTSTRAP_STAGE4")
+    env_set("SIMPLE_BOOTSTRAP_STAGE4", "0")
+    (true, saved)
+
+fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepared_args: [text]) -> i64:
+    val selected_k1_policy = selected_k1_backend_policy_v1()
+    # env_get is total (unset -> ""), so `??` never supplied this default: an
+    # unset SIMPLE_KERNEL_K1_POLICY made every command of a correctly
+    # composed binary fail PLUG-E-K1-POLICY (Windows stage-2, 2026-09-25).
+    # An unset env accepts whichever committed composition this binary was
+    # built from (llvm-cranelift, or the LLVM-only `llvm` kernel that links no
+    # Cranelift); a set env must name exactly that composition.
+    val requested_k1_raw = env_get("SIMPLE_KERNEL_K1_POLICY")
+    val requested_k1_policy = if requested_k1_raw == "": selected_k1_policy else: requested_k1_raw
+    if (selected_k1_policy != "llvm-cranelift" and selected_k1_policy != "llvm") or
+            requested_k1_policy != selected_k1_policy:
+        val policy_reason = "PLUG-E-K1-POLICY: binary composition does not match requested policy"
+        _cli_eprint(policy_reason)
+        val _r = native_build_worker_publish_failure_receipt_v1(get_args(), 1, policy_reason)
+        return 1
+    val raw_args = if has_prepared_args: prepared_args else: get_cli_args()
+    val static_fast_path = cli_static_fast_path_kind(raw_args,
+        (env_get("SIMPLE_PHASE7_CHILD_APK_REQUIRED") ?? "") == "1")
+    if static_fast_path == CLI_STATIC_FAST_PATH_HELP:
+        cli_print_help_with_progress("none")
+        return 0
+    if static_fast_path == CLI_STATIC_FAST_PATH_VERSION:
+        print_version()
+        return 0
+
+    # Coordinator children keep their process boundary, but dispatch their two
+    # fixed worker entrypoints to this compiled binary instead of interpreting
+    # the worker source. The marker and allowlist select this route; source
+    # admission and policy validation still run. Ordinary `run` continues below.
+    if not force_interpreter:
+        val worker_marker = env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? ""
+        if worker_marker == "1":
+            val process_args = get_args()
+            if bootstrap_internal_worker_run_v1(process_args, worker_marker):
+                val worker_payload = bootstrap_internal_worker_args_v1(
+                    process_args, worker_marker)
+                match native_build_inherited_worker_admit_v1(worker_payload):
+                    case Ok(_): pass
+                    case Err(reason):
+                        _cli_eprint("SCV-E-ADMISSION: " + reason)
+                        val _r = native_build_worker_publish_failure_receipt_v1(worker_payload, 1, "SCV-E-ADMISSION: " + reason)
+                        return 1
+                if bootstrap_internal_worker_is_parse_v1(process_args, worker_marker):
+                    return run_parse_shard(worker_payload)
+                if _ensure_k1_backends_installed(selected_k1_policy) != 0:
+                    return 1
+                native_build_declare_linked_worker_entry_v1()
+                return run_native_build_worker_entry(worker_payload)
+            val cleaned_worker_args = cli_clean_log_args(raw_args)
+            val is_native_build_cmd = cleaned_worker_args.len() > 0 and str_eq(cleaned_worker_args[0], "native-build")
+            if not is_native_build_cmd:
+                val route_reason = "native-build worker route rejected (SIMPLE_NATIVE_BUILD_WORKER=1 did not match compiled worker entrypoint)"
+                _cli_eprint("error: " + route_reason)
+                val _r = native_build_worker_publish_failure_receipt_v1(raw_args, 1, route_reason)
+                return 1
+    elif (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") == "1":
+        val route_reason = "native-build worker cannot run under forced interpreter mode (SIMPLE_NATIVE_BUILD_WORKER=1)"
+        _cli_eprint("error: " + route_reason)
+        val _r = native_build_worker_publish_failure_receipt_v1(raw_args, 1, route_reason)
+        return 1
+
+    # Diagnostic route shared with the bootstrap entry (one handler, no copy).
+    if raw_args.len() > 0 and str_eq(raw_args[0], "inspect-native-surfaces"):
+        return run_bootstrap_surface_inspection_v1(["simple"] + raw_args)
+
+    # These app commands own option names also recognized by the shared CLI
+    # (`--tui`, `--surface`, `--count`, `--timeout`, and `--json`). Delegate
+    # before global log/runtime filtering can consume them. The later
+    # branches retain compatibility with global flags preceding the command.
+    if raw_args.len() > 0 and (str_eq(raw_args[0], "office") or str_eq(raw_args[0], "ide") or str_eq(raw_args[0], "ui") or str_eq(raw_args[0], "play") or str_eq(raw_args[0], "t32")):
+        return optional_tool_dispatch_v1(raw_args[0], _cli_args_from(raw_args, 1))
+
+    val log_opts = parse_log_options(raw_args)
+    if not log_opts.valid:
+        print "ERROR: {log_opts.error}"
+        return 1
+
+    var args = cli_clean_log_args(raw_args)
+    var native_profile_roots: [text] = []
+    if args.len() > 0 and str_eq(args[0], "native-build") and not force_interpreter:
+        match native_build_variant_profile_plan_v1(args):
+            case Ok(plan):
+                args = plan.args
+                native_profile_roots = plan.admission_roots
+            case Err(reason):
+                _cli_eprint("Error: {reason}")
+                return 2
+    # The interpreter checks the dispatch command before source admission.
+    # Keep that filtered argument list for dispatch as well.
+    val entry_args = if force_interpreter: filter_internal_flags(args) else: args
+    if force_interpreter and entry_args.len() > 0:
+        val command = entry_args[0]
+        if str_eq(command, "--compile") or str_eq(command, "compile") or str_eq(command, "build") or str_eq(command, "native-build"):
+            print_error("interpreter entry cannot execute a compilation command")
+            return CLI_USAGE_ERROR_EXIT_CODE
+
+
+    if args.len() > 0 and str_eq(args[0], "--dynsmf-status"):
+        return optional_tool_dispatch_v1("dynsmf-status", _cli_args_from(args, 1))
+    if args.len() > 0 and str_eq(args[0], "smf-run"):
+        if cli_execution_intent_rejected_v1(): return 1
+        return optional_tool_dispatch_v1("smf-run", _cli_args_from(args, 1))
+
+
+    if args.len() > 0 and str_eq(args[0], "build-progress"):
+        return optional_tool_dispatch_v1("build-progress", _cli_args_from(args, 1))
+
+    val standalone_run = ordinary_standalone_run(args)
+    if not standalone_run and args.len() > 0 and (str_eq(args[0], "check") or
+            str_eq(args[0], "compile") or str_eq(args[0], "build") or
+            str_eq(args[0], "run") or str_eq(args[0], "test") or
+            str_eq(args[0], "native-build") or
+            str_eq(args[0], "mcp") or str_eq(args[0], "lsp") or
+            str_eq(args[0], "query")):
+        var admission_roots: [text] = if str_eq(args[0], "test"): ["src", "test"] else: ["src"]
+        if str_eq(args[0], "native-build"):
+            val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+            match cli_native_build_admission_roots_v1(args, root, native_profile_roots):
+                case Ok(roots): admission_roots = roots
+                case Err(reason):
+                    _cli_eprint("SCV-E-ADMISSION: " + reason)
+                    return CLI_USAGE_ERROR_EXIT_CODE
+        val admission = compiler_entrypoint_admit_v1(admission_roots)
+        if not admission.valid:
+            val admission_reason = "SCV-E-ADMISSION: " + admission.reason
+            _cli_eprint(admission_reason)
+            val _r = native_build_worker_publish_failure_receipt_v1(args, 1, admission_reason)
+            return 1
+
+    if args.len() == 0:
+        if str_eq(log_opts.log_mode, "json"):
+            val v = get_version()
+            print "{\"command\":\"cli\",\"status\":\"ready\",\"tool\":\"Simple Language CLI\",\"version\":\"{v}\"}"
+            return 0
+        if raw_args.len() > 0 and not str_eq(log_opts.progress, "none"):
+            val progress = render_progress(log_opts.progress, 1, 1, "cli")
+            if progress != "":
+                print progress
+            return 0
+        if check_self_contained():
+            return 0
+
+    var flags = parse_global_flags(args)
+    if force_interpreter:
+        flags.force_interpret = true
+        flags.no_jit = true
+        # This compiled product must execute its own admitted interpreter.
+        env_set("SIMPLE_NO_BOOTSTRAP_DELEGATE", "1")
+    flags.timeout_secs = cli_outer_timeout_secs_for_args(args, flags.timeout_secs, force_interpreter)
+    apply_fault_detection(flags)
+    if flags.allow_deprecated:
+        env_set("SIMPLE_ALLOW_DEPRECATED", "1")
+
+    # native-build: pass raw args directly (bypass filter_internal_flags)
+    if args.len() > 0 and str_eq(args[0], "native-build"):
+        val nb_args = _cli_args_from(args, 1)
+        val (demoted_stage4, saved_stage4) = _demote_stage4_for_backend_shared_v1(nb_args)
+        var nb_result: i64 = 1
+        if _ensure_k1_backends_installed(selected_k1_policy) != 0:
+            nb_result = 1
+        elif native_build_requests_simple_llvm(args):
+            if cli_native_build_uses_coordinator_v1(args, env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "",
+                    env_get("SIMPLE_PARSE_SHARD") ?? "", env_get("SIMPLE_HIR_SHARD") ?? "",
+                    env_get("SIMPLE_MIR_SHARD") ?? "", env_get("SIMPLE_HIR_SHARDING") ?? "",
+                    env_get("SIMPLE_MIR_SHARDING") ?? ""):
+                nb_result = run_native_build_coordinator_v1(args)
+            else:
+                nb_result = run_native_build_direct_warm_v1(args)
+        else:
+            nb_result = run_native_build_bootstrap(args)
+        if demoted_stage4:
+            native_build_env_restore_v1("SIMPLE_BOOTSTRAP_STAGE4", saved_stage4)
+        return nb_result
+
+    apply_jit_env_vars(flags)
+
+    val mem_infra_exit = apply_mem_infra_flags(flags)
+    if mem_infra_exit != 0:
+        return mem_infra_exit
+
+    val filtered_args = if force_interpreter: entry_args else: filter_internal_flags(args)
+
+    # Startup dynload hop for the ordinary post-filter dispatch chain: load any
+    # custom aspect packs named by SIMPLE_ASPECT_PACKS before dispatch.
+    # Fail-closed -- a requested pack that cannot load aborts startup rather
+    # than being silently skipped. See app/cli/startup_aspect_packs.spl.
+    val aspect_pack_exit = apply_startup_aspect_packs()
+    if aspect_pack_exit != 0:
+        return aspect_pack_exit
+
+    # A commandless invocation enters the executable REPL and therefore must
+    # retain the same fail-closed aspect startup contract as `simple repl`.
+    if filtered_args.len() == 0:
+        if not flags.force_interpret and _ensure_k1_backends_installed(selected_k1_policy) != 0:
+            return 1
+        return cli_run_repl(flags.gc_log, flags.gc_off)
+
+    val first = filtered_args[0]
+    if not activate_required_child_coverage_apk():
+        return 1
+
+    val registered_command = cli_registry_has_command_v1(first)
+    val direct_script_target = cli_registry_direct_script_target_v1(first)
+
+    if _cli_command_requires_k1_backends(first, filtered_args, direct_script_target, registered_command, flags.force_interpret):
+        if _ensure_k1_backends_installed(selected_k1_policy) != 0:
+            return 1
+
+    if str_eq(first, "orchestrator"):
+        return optional_tool_dispatch_v1("orchestrator", _cli_args_from(filtered_args, 1))
+
+    if str_eq(first, "-h") or str_eq(first, "--help"):
+        cli_print_help_with_progress(log_opts.progress)
+        return 0
+    elif str_eq(first, "-v") or str_eq(first, "--version"):
+        if str_eq(log_opts.log_mode, "json"):
+            val v = get_version()
+            print "{\"command\":\"cli\",\"status\":\"ok\",\"version\":\"{v}\"}"
+            return 0
+        print_version()
+        return 0
+    elif str_eq(first, "-c"):
+        if filtered_args.len() < 2:
+            print_error("-c requires a code argument")
+            return 1
+        return cli_run_code(filtered_args[1], flags.gc_log, flags.gc_off)
+    elif direct_script_target != "":
+        # Safe script-tail routes are executed from the canonical registry.
+        # This includes provider, so extension/provider argv never depends on
+        # a separately maintained root literal path.
+        return cli_run_file(direct_script_target,
+            _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif not registered_command:
+        # A new legacy branch is not executable until it has a structured
+        # registry record. Existing file execution remains an explicit lane.
+        if cli_file_exists(first):
+            return _cli_run_script_v1(first, args, flags)
+        print_error_with_help("file not found: {first}")
+        return CLI_USAGE_ERROR_EXIT_CODE
+    elif str_eq(first, "compile"):
+        return cli_compile(filtered_args)
+    elif str_eq(first, "targets"):
+        print_targets()
+        return 0
+    elif str_eq(first, "linkers"):
+        print_linkers()
+        return 0
+    elif str_eq(first, "web"):
+        return cli_handle_web(filtered_args)
+    elif str_eq(first, "watch"):
+        if filtered_args.len() >= 2 and str_eq(filtered_args[1], "--daemon"):
+            val daemon_args = if filtered_args.len() > 2: _cli_args_from(filtered_args, 2) else: ["start"]
+            return optional_tool_dispatch_v1("watch-daemon", daemon_args)
+        val watch_args = _cli_args_from(filtered_args, 1)
+        return cli_run_file("src/app/watch/main.spl", watch_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "test"):
+        # Provider route: the native sibling simple_test_runner (Stage-5 tool) owns the --json
+        # wrapper and SIMPLE_TEST_DEPTH guard; the core closure does not import the runner.
+        # The standalone runner needs a compiler binary: default it to this executable.
+        if (env_get("SIMPLE_BINARY") ?? "") == "":
+            env_set("SIMPLE_BINARY", cli_current_exe_path())
+        # `filtered_args` drops --timeout (a global fault flag); the runner owns
+        # its own wall-clock budget, so forward both forms from `args`.
+        val test_child_args = if force_interpreter: _cli_args_from(filtered_args, 1) else: cli_test_child_args(args)
+        return optional_tool_dispatch_v1("test", test_child_args)
+    elif str_eq(first, "test-daemon"):
+        return optional_tool_dispatch_v1("test-daemon", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "watch-daemon"):
+        return optional_tool_dispatch_v1("watch-daemon", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "lex"):
+        if filtered_args.len() < 2:
+            print_error("lex requires a source file")
+            return 1
+        return run_lex_command(filtered_args[1])
+    elif str_eq(first, "lint"):
+        return optional_tool_dispatch_v1("lint", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "duplicate-check"):
+        return optional_tool_dispatch_v1("duplicate-check", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "sspec-maintain"):
+        return cli_run_sspec_maintain(filtered_args)
+    elif str_eq(first, "counterpart"):
+        return optional_tool_dispatch_v1("counterpart", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "fix"):
+        return optional_tool_dispatch_v1("fix", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "fmt"):
+        return optional_tool_dispatch_v1("fmt", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "check"):
+        val check_handoff = check_cli_handoff_args(filtered_args, raw_args)
+        val check_args = _cli_args_from(check_handoff, 1)
+        # run_check is part of this compiled command image. Keep diagnostics
+        # and exit status in-process; seed delegation previously collapsed an
+        # execution sentinel to shell status 255 without diagnostics.
+        return run_check(check_args)
+    elif str_eq(first, "doc-coverage"):
+        return optional_tool_dispatch_v1("doc-coverage", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "robust"):
+        return optional_tool_dispatch_v1("robust", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "sbom"):
+        return optional_tool_dispatch_v1("sbom", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "check-arch"):
+        return optional_tool_dispatch_v1("check-arch", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "arch"):
+        return optional_tool_dispatch_v1("arch", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "bug-prevention"):
+        return optional_tool_dispatch_v1("bug-prevention", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "check-dbs"):
+        return optional_tool_dispatch_v1("check-dbs", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "fix-dbs"):
+        return optional_tool_dispatch_v1("fix-dbs", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "grammar-doc"):
+        val grammar_args = _cli_args_from(filtered_args, 1)
+        return cli_run_file("src/app/grammar_doc/mod.spl", grammar_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "i18n"):
+        return cli_run_i18n(filtered_args)
+    elif str_eq(first, "migrate"):
+        return cli_run_migrate(filtered_args)
+    elif str_eq(first, "mcp"):
+        return cli_run_mcp(filtered_args)
+    elif str_eq(first, "caret"):
+        return cli_run_caret(filtered_args)
+    elif str_eq(first, "lsp"):
+        return cli_run_lsp(filtered_args)
+    elif str_eq(first, "dap"):
+        return cli_run_file("src/app/dap/nogc_sync_mut/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "diff"):
+        return cli_run_diff(filtered_args)
+    elif str_eq(first, "constr"):
+        return cli_constr(filtered_args)
+    elif str_eq(first, "doc"):
+        return optional_tool_dispatch_v1("doc", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "ast-link"):
+        return optional_tool_dispatch_v1("ast-link", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "query"):
+        return cli_run_query(filtered_args)
+    elif str_eq(first, "info"):
+        return cli_info(filtered_args)
+    elif str_eq(first, "inspect"):
+        return cli_run_file("src/app/inspect/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "sdn"):
+        return cli_run_file("src/app/sdn/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "spec-coverage"):
+        return cli_run_spec_coverage(filtered_args)
+    elif str_eq(first, "trace"):
+        return optional_tool_dispatch_v1("trace", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "traceability-check"):
+        return cli_run_file("src/app/traceability/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "tracking"):
+        return cli_run_file("src/app/tracking/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "replay"):
+        return cli_replay(filtered_args)
+    elif str_eq(first, "gen-lean"):
+        return cli_gen_lean(filtered_args)
+    elif str_eq(first, "feature-gen"):
+        return cli_run_feature_gen(filtered_args)
+    elif str_eq(first, "task-gen"):
+        return cli_run_task_gen(filtered_args)
+    elif str_eq(first, "spec-gen"):
+        return cli_run_spec_gen(filtered_args)
+    elif str_eq(first, "spipe-docgen"):
+        return cli_run_spipe_docgen(filtered_args)
+    elif str_eq(first, "spec-to-sspec"):
+        return cli_run_spec_to_sspec(filtered_args)
+    elif str_eq(first, "feature-doc"):
+        return cli_run_feature_doc(filtered_args)
+    elif str_eq(first, "todo-scan"):
+        return cli_todo_scan(filtered_args)
+    elif str_eq(first, "deps"):
+        return cli_run_file("src/app/deps/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "todo-gen"):
+        return cli_run_todo_gen(filtered_args)
+    elif str_eq(first, "bug-add"):
+        return cli_run_file("src/app/bug_add/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "bug-gen"):
+        return cli_run_file("src/app/bug_gen/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "bug-resolve"):
+        return cli_run_file("src/app/bug_resolve/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "bug-closure-check"):
+        return cli_run_file("src/app/bug_closure_check/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "workaround-recover"):
+        return cli_run_file("src/app/workaround_recover/main.spl", filter_internal_flags(raw_args), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "brief"):
+        return cli_run_brief(filtered_args)
+    elif str_eq(first, "stats"):
+        return optional_tool_dispatch_v1("stats", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "ffi-gen"):
+        return cli_run_sffi_gen(filtered_args)
+    elif str_eq(first, "wrapper-gen"):
+        return cli_run_file("src/app/wrapper_gen/mod.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "launch-meta"):
+        return cli_run_file("src/app/startup/launch_meta_check.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "plugin"):
+        return cli_run_file("src/app/plugin/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "desugar"):
+        return cli_run_file("src/app/desugar/mod.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "dashboard"):
+        return run_dashboard(_cli_args_from(filtered_args, 1))
+    elif str_eq(first, "agents"):
+        return run_llm_dashboard(_cli_args_from(filtered_args, 1))
+    elif str_eq(first, "llm-runtime-control"):
+        return cli_run_file("src/app/llm_runtime/control_cli.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "ios"):
+        val ios_tail = _cli_args_from(filtered_args, 1)
+        var ios_args: [text] = ["--ios"]
+        var j = 0
+        while j < ios_tail.len():
+            val ios_arg = ios_tail[j]
+            if not str_eq(ios_arg, "dashboard"):
+                ios_args.push(ios_arg)
+            j = j + 1
+        return run_llm_dashboard(ios_args)
+    elif str_eq(first, "office"):
+        return optional_tool_dispatch_v1("office", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "ide"):
+        return optional_tool_dispatch_v1("ide", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "saml"):
+        return cli_run_file("src/app/saml/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "verify"):
+        return cli_run_verify(filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "md-diagram-update"):
+        return cli_run_file("src/app/md_diagram_update/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "diagram"):
+        return cli_handle_diagram(filtered_args)
+    elif str_eq(first, "build"):
+        val build_args = _cli_args_from(filtered_args, 1)
+        return handle_build(build_args)
+    elif str_eq(first, "container"):
+        val container_args = _cli_args_from(filtered_args, 1)
+        if container_args.len() == 0:
+            return cli_container_build(["--help"])
+        if str_eq(container_args[0], "build"):
+            return cli_container_build(_cli_args_from(container_args, 1))
+        if str_eq(container_args[0], "--help") or str_eq(container_args[0], "-h") or container_args[0].starts_with("-"):
+            return cli_container_build(container_args)
+        print_error("unknown container subcommand: {container_args[0]}")
+        print "Usage: simple container build [--output <path>] [--port <n>] [--type web|cli|service]"
+        return 1
+    elif str_eq(first, "provider"):
+        return optional_tool_dispatch_v1("provider", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "perf"):
+        return cli_run_file("src/app/perf/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "spy"):
+        return cli_run_file("src/app/spy/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "init"):
+        return handle_init(filtered_args)
+    elif str_eq(first, "add"):
+        return cli_run_file("src/app/add/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "remove"):
+        return cli_run_file("src/app/remove/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "pkg"):
+        return cli_run_file("src/app/pkg/main.spl", filtered_args, flags.gc_log, flags.gc_off, true)
+    elif str_eq(first, "spm"):
+        var command_index = 1
+        while command_index < filtered_args.len():
+            val width = log_option_argument_width(filtered_args[command_index])
+            if width == 0: break
+            command_index = command_index + width
+        if command_index < filtered_args.len():
+            val command = filtered_args[command_index]
+            if command == "install" or command == "i" or command == "add" or command == "pack" or command == "publish":
+                return cli_run_file("src/app/spm/cmd_install.spl", filtered_args, flags.gc_log, flags.gc_off, forward_program_args: true)
+        return cli_run_file("src/app/spm/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "install"):
+        return cli_run_file("src/app/install/main.spl", filtered_args, flags.gc_log, flags.gc_off, true)
+    elif str_eq(first, "publish"):
+        return cli_run_file("src/app/publish/main.spl", filtered_args, flags.gc_log, flags.gc_off, forward_program_args: true)
+    elif str_eq(first, "release"):
+        if filtered_args.len() > 1 and str_eq(filtered_args[1], "products"):
+            return cli_run_file("src/app/release/product_inventory_cli.spl", filtered_args, flags.gc_log, flags.gc_off, forward_program_args: true)
+        return cli_run_file("src/app/release/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "list"):
+        return cli_run_file("src/app/list/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "tree"):
+        return cli_run_file("src/app/tree/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "cache"):
+        return cli_run_file("src/app/cache/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "scv"):
+        return cli_run_file("src/app/scv/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "env"):
+        return cli_run_file("src/app/env/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "run"):
+        if standalone_run: return run_ordinary_standalone(args, flags.gc_off, flags.gc_log)
+        return cli_handle_run(_cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "os"):
+        return optional_tool_dispatch_v1("os", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "sim"):
+        return cli_run_file("src/app/sim/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "play"):
+        return optional_tool_dispatch_v1("play", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "ui"):
+        return optional_tool_dispatch_v1("ui", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "t32"):
+        return optional_tool_dispatch_v1("t32", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "log"):
+        return cli_run_file("src/app/log/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "task-daemon"):
+        return cli_run_file("src/app/task_daemon/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "leak-check"):
+        return optional_tool_dispatch_v1("leak-check", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "mem"):
+        return cli_run_file("src/app/mem/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "js"):
+        return cli_run_file("src/app/js/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    elif str_eq(first, "jj"):
+        return optional_tool_dispatch_v1("jj", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "itf"):
+        return optional_tool_dispatch_v1("itf", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "debug-ui"):
+        return optional_tool_dispatch_v1("debug-ui", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "browser"):
+        return optional_tool_dispatch_v1("browser", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "theme-sync"):
+        return optional_tool_dispatch_v1("theme-sync", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "optimize"):
+        return cli_run_file("src/app/optimize/main.spl", filtered_args, flags.gc_log, flags.gc_off)
+    # ---------------------------------------------------------------------
+    # Commands declared in src/app/cli/dispatch/table.spl that had no
+    # executing branch (measured 2026-08-11: 24 unreachable table entries).
+    # Each implementation below was verified to exist and expose `fn main`.
+    # See doc/08_tracking/bug/cli_help_dispatch_drift_2026-08-11.md
+    # ---------------------------------------------------------------------
+    elif str_eq(first, "check-capsule"):
+        return optional_tool_dispatch_v1("check-capsule", _cli_args_from(filtered_args, 1))
+    elif str_eq(first, "var"):
+        return cli_run_file("src/app/var/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "vscode"):
+        return cli_run_file("src/app/cli/vscode_entry.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "electron"):
+        return cli_run_file("src/app/cli/electron_entry.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "check-skip"):
+        return cli_run_file("src/app/check_skip/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "debug"):
+        return cli_run_file("src/app/cli_debug/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "qemu"):
+        return cli_run_file("src/app/qemu/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "context"):
+        return cli_run_file("src/app/context/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "llm-process-gen"):
+        return cli_run_file("src/app/llm_process_gen/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "spipe-process-harness"):
+        return cli_run_file("src/app/spipe_process_harness/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "record"):
+        return cli_run_file("src/app/record/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "security"):
+        return cli_run_file("src/app/cli/security_entry.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "search"):
+        return cli_run_file("src/app/search/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "clean"):
+        return cli_run_file("src/app/clean/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "workspace"):
+        return cli_run_file("src/app/workspace/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "repl"):
+        return cli_run_repl(flags.gc_log, flags.gc_off)
+    elif str_eq(first, "jupyter-kernel"):
+        return cli_run_file("src/app/jupyter_kernel/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "qualify-ignore"):
+        return cli_run_file("src/app/qualify_ignore/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "game"):
+        return cli_run_file("src/app/game/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "model3d"):
+        return cli_run_file("src/app/model3d/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "sound"):
+        return cli_run_file("src/app/sound/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "spritesheet"):
+        return cli_run_file("src/app/spritesheet/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "process"):
+        return cli_run_file("src/app/process/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "tags"):
+        return cli_run_file("src/app/tag_query/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif str_eq(first, "cs"):
+        return cli_run_file("src/app/llm_caret/cs_main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+    elif cli_file_exists(first):
+        return _cli_run_script_v1(first, args, flags)
+    else:
+        # `first` is neither a known subcommand (elif chain above) nor an
+        # existing file (checked just above): this is a usage error
+        # (unknown/misspelled/unimplemented subcommand), not a
+        # file-execution failure, so it must fail closed with a distinct exit
+        # code. See doc/08_tracking/bug/cli_unknown_subcommand_exits_zero_fail_open_2026-08-07.md
+        print_error_with_help("file not found: {first}")
+        return cli_dispatch_fallthrough_exit_code(first)
+
+var _k1_backends_installed_v1: bool = false
+
+fn _ensure_k1_backends_installed(selected_k1_policy: text) -> i64:
+    if _k1_backends_installed_v1:
+        return 0
+    if not install_selected_k1_backend_table_v1() or
+            not install_full_static_backends_for_k1_policy_v1(selected_k1_policy):
+        val table_reason = "PLUG-E-TABLE: invalid policy-bound full-CLI backend composition"
+        _cli_eprint(table_reason)
+        val _r = native_build_worker_publish_failure_receipt_v1(get_args(), 1, table_reason)
+        return 1
+    _k1_backends_installed_v1 = true
+    0
+
+fn _cli_first_non_flag_arg(args: [text], start_idx: i64) -> text:
+    var i: i64 = start_idx
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--":
+            if i + 1 < args.len():
+                return args[i + 1]
+            return ""
+        if not arg.starts_with("-"):
+            return arg
+        i = i + 1
+    ""
+
+fn _cli_command_requires_k1_backends(first: text, filtered_args: [text], direct_script_target: text, registered_command: bool, force_interpret: bool) -> bool:
+    if first == "run":
+        if force_interpret:
+            return false
+        val run_target = _cli_first_non_flag_arg(filtered_args, 1)
+        return run_target != "" and not run_target.ends_with(".smf")
+    if first == "-c" or first == "repl":
+        return not force_interpret
+    if direct_script_target != "":
+        return not force_interpret and not direct_script_target.ends_with(".smf")
+    if not registered_command:
+        if cli_file_exists(first):
+            return not force_interpret and not first.ends_with(".smf")
+        return false
+    match first:
+        case "compile" | "build" | "native-build" | "test" | "web" | "migrate" | "mcp" | "caret" | "lsp" | "constr" | "query" | "gen-lean" | "verify" | "diagram":
+            true
+        case "watch":
+            if filtered_args.len() >= 2 and filtered_args[1] == "--daemon":
+                false
+            else:
+                not force_interpret
+        case "orchestrator" | "-h" | "--help" | "-v" | "--version" | "targets" | "linkers" | "lex" | "lint" | "duplicate-check" | "sspec-maintain" | "counterpart" | "fix" | "fmt" | "check" | "doc-coverage" | "robust" | "sbom" | "check-arch" | "arch" | "bug-prevention" | "check-dbs" | "fix-dbs" | "i18n" | "diff" | "doc" | "ast-link" | "info" | "inspect" | "sdn" | "spec-coverage" | "trace" | "replay" | "feature-gen" | "task-gen" | "spec-gen" | "spipe-docgen" | "spec-to-sspec" | "feature-doc" | "todo-scan" | "todo-gen" | "brief" | "stats" | "ffi-gen" | "init" | "update" | "lock" | "os" | "leak-check" | "jj" | "itf" | "debug-ui" | "browser" | "theme-sync" | "check-capsule" | "office" | "ide" | "ui" | "play" | "t32" | "dashboard" | "agents" | "ios" | "test-daemon" | "watch-daemon" | "container":
+            false
+        case _:
+            not force_interpret
+
+# CLI_USAGE_ERROR_EXIT_CODE and cli_dispatch_fallthrough_exit_code live in
+# app.cli._CliMain.startup_policy and are re-exported at top of module.

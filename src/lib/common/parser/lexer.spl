@@ -1,0 +1,374 @@
+# Pure Simple Lexer
+# Tokenize Simple source code in pure Simple
+
+use std.common.types.{LineNumber, ColumnNumber}
+use std.common.char_from_code_pure.{char_from_code}
+
+
+# Token types
+enum TokenKind:
+    Identifier(text)
+    Number(text)
+    String(text)
+    Char(text)
+    Keyword(text)
+    Operator(text)
+    Newline
+    Indent
+    Dedent
+    Eof
+    Error(text)
+
+# Token with location
+struct Token:
+    kind: TokenKind
+    line: LineNumber
+    column: ColumnNumber
+
+# Lex source code into tokens with indentation tracking
+fn lex_source(source: text) -> [Token]:
+    var tokens: [Token] = []
+    var line = 1
+    var column = 1
+    var i = 0
+    var indent_stack: [i64] = [0]  # Track indentation levels
+    var at_line_start = true
+
+    while i < source.len():
+        val ch = source[i:i + 1]
+        var handled = false
+
+        # Handle indentation at line start
+        if at_line_start and ch != "\n" and ch != "#":
+            val (indent_level, spaces_consumed) = measure_indentation(source[i:])
+
+            # Emit Indent/Dedent tokens
+            val current_indent = indent_stack[indent_stack.len() - 1]
+            if indent_level > current_indent:
+                indent_stack.push(indent_level)
+                tokens.push(Token(kind: TokenKind.Indent, line: LineNumber(value: line), column: ColumnNumber(value: column)))
+            elif indent_level < current_indent:
+                # Emit dedents for all popped levels
+                while indent_stack.len() > 0 and indent_stack[indent_stack.len() - 1] > indent_level:
+                    indent_stack.pop()
+                    tokens.push(Token(kind: TokenKind.Dedent, line: LineNumber(value: line), column: ColumnNumber(value: column)))
+
+            i = i + spaces_consumed
+            column = column + spaces_consumed
+            at_line_start = false
+            handled = true
+
+        # Skip whitespace (except newlines)
+        if not handled and (ch == " " or ch == "\t"):
+            i = i + 1
+            column = column + 1
+            handled = true
+
+        # Newlines
+        if not handled and ch == "\n":
+            tokens.push(Token(kind: TokenKind.Newline, line: LineNumber(value: line), column: ColumnNumber(value: column)))
+            line = line + 1
+            column = 1
+            i = i + 1
+            at_line_start = true
+            handled = true
+
+        # Comments
+        if not handled and ch == "#":
+            # Skip until end of line
+            while i < source.len() and source[i:i + 1] != "\n":
+                i = i + 1
+            handled = true
+
+        # Numbers
+        if not handled and is_digit(ch):
+            val (num_kind, len) = lex_number(source[i:])
+            tokens.push(Token(kind: num_kind, line: LineNumber(value: line), column: ColumnNumber(value: column)))
+            i = i + len
+            column = column + len
+            handled = true
+
+        # Strings
+        if not handled and ch == "\"":
+            val (str, len) = lex_string(source[i:])
+            tokens.push(Token(kind: TokenKind.String(str), line: LineNumber(value: line), column: ColumnNumber(value: column)))
+            i = i + len
+            column = column + len
+            handled = true
+
+        # Character literals
+        if not handled and ch == "'":
+            val (char_kind, len) = lex_char(source[i:])
+            tokens.push(Token(kind: char_kind, line: LineNumber(value: line), column: ColumnNumber(value: column)))
+            i = i + len
+            column = column + len
+            handled = true
+
+        # Identifiers and keywords
+        if not handled and (is_alpha(ch) or ch == "_"):
+            val (id, len) = lex_identifier(source[i:])
+            val kind = if is_keyword(id): TokenKind.Keyword(id) else: TokenKind.Identifier(id)
+            tokens.push(Token(kind: kind, line: LineNumber(value: line), column: ColumnNumber(value: column)))
+            i = i + len
+            column = column + len
+            handled = true
+
+        # Operators and punctuation
+        if not handled:
+            val (op, len) = lex_operator(source[i:])
+            if len > 0:
+                tokens.push(Token(kind: TokenKind.Operator(op), line: LineNumber(value: line), column: ColumnNumber(value: column)))
+                i = i + len
+                column = column + len
+                handled = true
+
+        # Unknown character
+        if not handled:
+            tokens.push(Token(kind: TokenKind.Error("Unknown: {ch}"), line: LineNumber(value: line), column: ColumnNumber(value: column)))
+            i = i + 1
+
+    # Emit remaining dedents at EOF
+    while indent_stack.len() > 1:
+        indent_stack.pop()
+        tokens.push(Token(kind: TokenKind.Dedent, line: LineNumber(value: line), column: ColumnNumber(value: column)))
+
+    tokens.push(Token(kind: TokenKind.Eof, line: LineNumber(value: line), column: ColumnNumber(value: column)))
+    tokens
+
+# Measure indentation at start of line
+fn measure_indentation(source: text) -> (i64, i64):
+    var spaces = 0
+    var i = 0
+    while i < source.len():
+        val ch = source[i:i + 1]
+        if ch == " ":
+            spaces = spaces + 1
+            i = i + 1
+        elif ch == "\t":
+            spaces = spaces + 4  # Tab = 4 spaces
+            i = i + 1
+        else:
+            break
+    (spaces, i)
+
+# Lex a numeric literal, mirroring the compiler lexer's scan_number
+# (src/compiler/10.frontend/core/lexer_struct.spl): `_` separators inside
+# digit runs; 0x / 0b / 0o prefixes (case-insensitive); a binary or octal run
+# consumes every decimal digit and reports the first out-of-range one as an
+# error; `.` starts a fraction only when a digit follows (so `1.foo` is a
+# field access on 1); an `e`/`E` exponent requires at least one digit and
+# makes a float. The token text is the raw source
+# text; parse_primary converts it. A type suffix (`10u64`) is an explicit
+# error token because the pure AST has no slot for it.
+fn lex_number(source: text) -> (TokenKind, i64):
+    val n = source.len()
+    var i = 0
+    val raw_second = if n > 1: source[1:2] else: ""
+    val second = if raw_second == "X": "x" else: (if raw_second == "B": "b" else: (if raw_second == "O": "o" else: raw_second))
+    if source[0:1] == "0" and (second == "x" or second == "b" or second == "o"):
+        i = 2
+        var bad_digit = ""
+        while i < n:
+            val ch = source[i:i + 1]
+            if ch == "_":
+                i = i + 1
+            elif second == "x" and is_hex_digit(ch):
+                i = i + 1
+            elif second != "x" and is_digit(ch):
+                if bad_digit == "" and not radix_digit_ok(ch, second):
+                    bad_digit = ch
+                i = i + 1
+            else:
+                break
+        val raw = source[0:i]
+        if bad_digit != "":
+            val radix_name = if second == "b": "binary" else: "octal"
+            return (TokenKind.Error("invalid digit {bad_digit} in {radix_name} literal {raw}"), i)
+        if i == 2:
+            return (TokenKind.Error("missing digits after {raw}"), i)
+        return number_or_suffix_error(source, raw, i)
+
+    while i < n and (is_digit(source[i:i + 1]) or source[i:i + 1] == "_"):
+        i = i + 1
+    if i + 1 < n and source[i:i + 1] == "." and is_digit(source[i + 1:i + 2]):
+        i = i + 1
+        while i < n and (is_digit(source[i:i + 1]) or source[i:i + 1] == "_"):
+            i = i + 1
+    if i < n and (source[i:i + 1] == "e" or source[i:i + 1] == "E"):
+        i = i + 1
+        if i < n and (source[i:i + 1] == "+" or source[i:i + 1] == "-"):
+            i = i + 1
+        val exp_start = i
+        while i < n and is_digit(source[i:i + 1]):
+            i = i + 1
+        if i == exp_start:
+            return (TokenKind.Error("missing exponent digits in float literal {source[0:i]}"), i)
+    number_or_suffix_error(source, source[0:i], i)
+
+# A literal directly followed by a letter carries a type suffix (`10u64`),
+# which the pure AST cannot represent: report it instead of splitting it
+# into a number and an identifier.
+fn number_or_suffix_error(source: text, raw: text, end: i64) -> (TokenKind, i64):
+    var i = end
+    if i < source.len() and is_alpha(source[i:i + 1]):
+        while i < source.len() and (is_alpha(source[i:i + 1]) or is_digit(source[i:i + 1]) or source[i:i + 1] == "_"):
+            i = i + 1
+        return (TokenKind.Error("numeric type suffix is not supported: {source[0:i]}"), i)
+    (TokenKind.Number(raw), end)
+
+fn radix_digit_ok(ch: text, radix: text) -> bool:
+    if radix == "b":
+        ch == "0" or ch == "1"
+    else:
+        ch >= "0" and ch <= "7"
+
+fn is_hex_digit(ch: text) -> bool:
+    is_digit(ch) or (ch >= "a" and ch <= "f") or (ch >= "A" and ch <= "F")
+
+fn hex_digit_value(ch: text) -> i64:
+    val lower = "0123456789abcdef"
+    val upper = "0123456789ABCDEF"
+    var k = 0
+    while k < 16:
+        if lower[k:k + 1] == ch or upper[k:k + 1] == ch:
+            return k
+        k = k + 1
+    -1
+
+# Lex string
+fn lex_string(source: text) -> (text, i64):
+    var str = "\""
+    var i = 1  # Skip opening quote
+
+    while i < source.len():
+        val ch = source[i:i + 1]
+        if ch == "\\" and i + 1 < source.len():
+            str = str + ch + source[i + 1:i + 2]
+            i = i + 2
+            continue
+        str = str + ch
+        if ch == "\"":
+            i = i + 1
+            break
+        i = i + 1
+
+    (str, i)
+
+# Lex a single-quoted character literal (ADR-005): one ASCII scalar or an
+# escape (\n, \t, \r, \0, \\, \', \", \xNN, \u{1-6 hex}), mirroring the
+# compiler lexer's scan_char_literal. The token carries the decoded scalar.
+fn lex_char(source: text) -> (TokenKind, i64):
+    val n = source.len()
+    if n < 2 or source[1:2] == "\n":
+        return (TokenKind.Error("unterminated char literal"), 1)
+    val first = source[1:2]
+    if first == "'":
+        return (TokenKind.Error("empty char literal ''"), 2)
+    var value = ""
+    var i = 2
+    if first == "\\":
+        if i >= n or source[i:i + 1] == "\n":
+            return (TokenKind.Error("unterminated char literal"), i)
+        val esc = source[i:i + 1]
+        i = i + 1
+        if esc == "n":
+            value = "\n"
+        elif esc == "t":
+            value = "\t"
+        elif esc == "r":
+            value = "\r"
+        elif esc == "0":
+            value = char_from_code(0)
+        elif esc == "\\" or esc == "'" or esc == "\"":
+            value = esc
+        elif esc == "x":
+            var hv = 0
+            var hn = 0
+            while hn < 2 and i < n and is_hex_digit(source[i:i + 1]):
+                hv = hv * 16 + hex_digit_value(source[i:i + 1])
+                i = i + 1
+                hn = hn + 1
+            if hn == 0:
+                return (TokenKind.Error("invalid escape \\x in char literal"), i)
+            value = char_from_code(hv)
+        elif esc == "u" and i < n and source[i:i + 1] == "{":
+            i = i + 1
+            var cp = 0
+            var un = 0
+            while i < n and is_hex_digit(source[i:i + 1]):
+                if un >= 6:
+                    return (TokenKind.Error("invalid unicode escape in char literal"), i)
+                cp = cp * 16 + hex_digit_value(source[i:i + 1])
+                i = i + 1
+                un = un + 1
+            if un == 0 or i >= n or source[i:i + 1] != "}":
+                return (TokenKind.Error("invalid unicode escape in char literal"), i)
+            i = i + 1
+            value = char_from_code(cp)
+            if value == "":
+                return (TokenKind.Error("invalid unicode escape in char literal"), i)
+        else:
+            return (TokenKind.Error("invalid escape \\{esc} in char literal"), i)
+    else:
+        value = first
+
+    if i < n and source[i:i + 1] == "'":
+        return (TokenKind.Char(value), i + 1)
+    if i < n and source[i:i + 1] != "\n":
+        while i < n and source[i:i + 1] != "'" and source[i:i + 1] != "\n":
+            i = i + 1
+        if i < n and source[i:i + 1] == "'":
+            return (TokenKind.Error("char literal holds more than one Unicode scalar"), i + 1)
+    (TokenKind.Error("unterminated char literal"), i)
+
+# Lex identifier
+fn lex_identifier(source: text) -> (text, i64):
+    var id = ""
+    var i = 0
+
+    while i < source.len():
+        val ch = source[i:i + 1]
+        if is_alpha(ch) or is_digit(ch) or ch == "_":
+            id = id + ch
+            i = i + 1
+        else:
+            break
+
+    (id, i)
+
+# Lex operator
+fn lex_operator(source: text) -> (text, i64):
+    # Three-character operators
+    if source.len() >= 3:
+        val three_char = source[0:3]
+        if three_char == ">>>" or three_char == "<<=" or three_char == ">>=" or three_char == "**=" or three_char == "..=":
+            return (three_char, 3)
+
+    # Two-character operators
+    if source.len() >= 2:
+        val two_char = source[0:2]
+        if two_char == "->" or two_char == "=>" or two_char == "==" or two_char == "!=" or two_char == "<=" or two_char == ">=" or two_char == "&&" or two_char == "||" or two_char == "|>" or two_char == "<<" or two_char == ">>" or two_char == "~>" or two_char == "//" or two_char == "**" or two_char == "?." or two_char == "??" or two_char == ".+" or two_char == ".-" or two_char == ".*" or two_char == "./" or two_char == ".^" or two_char == "+=" or two_char == "-=" or two_char == "*=" or two_char == "/=" or two_char == "%=" or two_char == "&=" or two_char == "|=" or two_char == "^=" or two_char == "..":
+            return (two_char, 2)
+
+    # Single-character operators
+    val ch = source[0:1]
+    if ch == "+" or ch == "-" or ch == "*" or ch == "/" or ch == "%" or ch == "=" or ch == "<" or ch == ">" or ch == "!" or ch == "?" or ch == "&" or ch == "|" or ch == "^" or ch == "~" or ch == "(" or ch == ")" or ch == "{" or ch == "}" or ch == "[" or ch == "]" or ch == ":" or ch == "," or ch == "." or ch == "@" or ch == "\\":
+        return (ch, 1)
+
+    ("", 0)
+
+# Check if character is digit
+fn is_digit(ch: text) -> bool:
+    ch >= "0" and ch <= "9"
+
+# Check if character is alphabetic
+fn is_alpha(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z")
+
+# Check if identifier is keyword
+fn is_keyword(id: text) -> bool:
+    id == "fn" or id == "val" or id == "var" or id == "if" or id == "else" or id == "while" or id == "for" or id == "in" or id == "return" or id == "break" or id == "continue" or id == "pass" or id == "loop" or id == "with" or id == "as" or id == "await" or id == "class" or id == "struct" or id == "enum" or id == "trait" or id == "impl" or id == "use" or id == "export" or id == "import" or id == "match" or id == "case" or id == "true" or id == "false" or id == "nil" or id == "None" or id == "Some" or id == "Ok" or id == "Err" or id == "and" or id == "or" or id == "not" or id == "pub"
+
+# Check if string is operator
+fn is_operator(op: text) -> bool:
+    op == "+" or op == "-" or op == "*" or op == "/" or op == "%" or op == "**" or op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=" or op == "&&" or op == "||" or op == "!" or op == "=" or op == "+=" or op == "-=" or op == "*=" or op == "/=" or op == "%=" or op == "|>" or op == ">>" or op == "<<" or op == "~>" or op == "//" or op == "?." or op == "??" or op == "?" or op == ".+" or op == ".-" or op == ".*" or op == "./" or op == ".^" or op == "&" or op == "|" or op == "^" or op == "~" or op == "<<=" or op == ">>=" or op == "->" or op == "=>" or op == "@" or op == "\\" or op == ".." or op == "..="

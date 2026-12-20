@@ -1,0 +1,157 @@
+"""
+## Purpose and audience
+Core correctness contract of the Slides presenter slice (WP-14): the deck
+editor must keep slide identity unique, ignore out-of-range deletes without
+touching user state, keep speaker notes attached to their own slide, time
+on-slide animation builds exactly, and evaluate CSS easing to the CSS Easing
+Functions Level 1 curves. Audience: office app authors and reviewers of the
+universal-platform plan WP-14 Slides row.
+## Operator workflow
+bin/simple test test/01_unit/app/office/slides/slides_nav_contract_spec.spl
+## Compatibility and limitations
+Presenter navigation through builds (next/prev cursor), slide reorder,
+transition easing and attaching an AnimSequence to a Slide do not exist yet;
+see doc/08_tracking/bug/slides_presenter_build_nav_gap_2026-12-09.md.
+## Verification guidance and troubleshooting
+Slide ids come from `SlidesApp.add_slide` in src/app/office/slides/slides_app.spl;
+timing from src/app/office/slides/anim_sequence.spl; easing from
+src/lib/common/animation/timing.spl (`evaluate_timing`, `cubic_bezier_at`).
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: slides-presenter-contract
+
+use std.spec
+use std.common.animation.timing.{TimingFunction, evaluate_timing}
+use app.office.slides.slides_app.{SlidesApp}
+use app.office.slides.slide.{Presentation, Slide, set_slide_notes, slide_count}
+use app.office.slides.anim_sequence.{AnimSequence, anim_step_new, anim_sequence_new, anim_sequence_add, sequence_click_count, step_start_time_ms, sequence_total_ms}
+
+fn _ids(app: SlidesApp) -> [text]:
+    var out: [text] = []
+    for s in app.presentation.slides:
+        out.push(s.id)
+    out
+
+fn _has_duplicate(ids: [text]) -> bool:
+    var i = 0
+    while i < ids.len():
+        var j = i + 1
+        while j < ids.len():
+            if ids[i] == ids[j]:
+                return true
+            j = j + 1
+        i = i + 1
+    false
+
+fn _close(actual: f64, expected: f64) -> bool:
+    val d = actual - expected
+    d.abs() < 0.000001
+
+describe "slides deck: slide identity":
+    it "never_reuses_an_existing_slide_id_after_a_delete":
+        # @req REQ-WP14-001
+        step("Start with slide_0, add two slides, delete index 1, add one more")
+        var app = SlidesApp.new()
+        app.add_slide(app.presentation.slides[0].layout)
+        app.add_slide(app.presentation.slides[0].layout)
+        app.delete_slide(1)
+        app.add_slide(app.presentation.slides[0].layout)
+        val ids = _ids(app)
+        # @capture(text): slide ids after the add/delete/add sequence
+        step("Verify the deck holds three slides with pairwise-distinct ids")
+        # oracle: an id is an identity key; a deck with two equal ids is ambiguous
+        expect(ids.len()).to_equal(3)
+        expect(_has_duplicate(ids)).to_equal(false)
+
+describe "slides deck: out-of-range delete":
+    it "ignores_a_negative_delete_index_without_changing_state":
+        # @req REQ-WP14-002
+        step("Build a two-slide deck and save it")
+        var app = SlidesApp.new()
+        app.add_slide(app.presentation.slides[0].layout)
+        app.modified = false
+        step("Delete index -1")
+        app.delete_slide(-1)
+        # @capture(text): slide count, active index and modified flag after delete(-1)
+        step("Verify nothing was deleted, the active slide is unchanged and the deck is not marked modified")
+        expect(slide_count(app.presentation)).to_equal(2)
+        expect(app.presentation.active_slide).to_equal(1)
+        expect(app.modified).to_equal(false)
+
+    it "ignores_a_delete_index_past_the_end_without_changing_state":
+        # @req REQ-WP14-002
+        step("Build a two-slide deck, navigate to slide 0 and save it")
+        var app = SlidesApp.new()
+        app.add_slide(app.presentation.slides[0].layout)
+        app.navigate_slide(0)
+        app.modified = false
+        step("Delete index 2 (== slide count)")
+        app.delete_slide(2)
+        step("Verify the deck and the active slide are untouched")
+        expect(slide_count(app.presentation)).to_equal(2)
+        expect(app.presentation.active_slide).to_equal(0)
+        expect(app.modified).to_equal(false)
+
+describe "slides deck: speaker notes":
+    it "keeps_notes_with_their_slide_after_deleting_an_earlier_slide":
+        # @req REQ-WP14-003
+        step("Build three slides with notes A, B, C")
+        var app = SlidesApp.new()
+        app.add_slide(app.presentation.slides[0].layout)
+        app.add_slide(app.presentation.slides[0].layout)
+        val s = app.presentation.slides
+        val noted: [Slide] = [set_slide_notes(s[0], "A"), set_slide_notes(s[1], "B"), set_slide_notes(s[2], "C")]
+        app.presentation = Presentation(title: app.presentation.title, slides: noted, active_slide: 0, theme_name: app.presentation.theme_name)
+        val id_c = s[2].id
+        step("Delete slide 0")
+        app.delete_slide(0)
+        # @capture(text): notes of the remaining slides
+        step("Verify the remaining slides carry B then C and C still sits on its own id")
+        expect(app.presentation.slides[0].notes).to_equal("B")
+        expect(app.presentation.slides[1].notes).to_equal("C")
+        expect(app.presentation.slides[1].id).to_equal(id_c)
+
+describe "slides builds: animation step timing":
+    it "counts_only_onclick_steps_as_clicks":
+        # @req REQ-WP14-004
+        step("Build onClick, withPrevious, onClick, afterPrevious, onClick")
+        var seq = anim_sequence_new()
+        seq = anim_sequence_add(seq, anim_step_new("a", "fadeIn", "entrance", "onClick", 400, 0))
+        seq = anim_sequence_add(seq, anim_step_new("b", "fadeIn", "entrance", "withPrevious", 200, 0))
+        seq = anim_sequence_add(seq, anim_step_new("c", "fadeIn", "entrance", "onClick", 300, 0))
+        seq = anim_sequence_add(seq, anim_step_new("d", "fadeIn", "entrance", "afterPrevious", 100, 50))
+        seq = anim_sequence_add(seq, anim_step_new("e", "fadeIn", "entrance", "onClick", 100, 0))
+        step("Verify exactly three clicks")
+        # oracle: ECMA-376 p:cTn nodeType clickEffect is the only node that consumes a click
+        expect(sequence_click_count(seq)).to_equal(3)
+        # oracle: a start 0; b withPrevious = a.start 0; c onClick after all prior (max finish 400) = 400;
+        # d afterPrevious = c.finish 700 + delay 50 = 750, finish 850; e onClick = 850; total 950
+        # @capture(text): step start times
+        step("Verify withPrevious starts at the previous start and afterPrevious at the previous end")
+        expect(step_start_time_ms(seq, 0)).to_equal(0)
+        expect(step_start_time_ms(seq, 1)).to_equal(0)
+        expect(step_start_time_ms(seq, 2)).to_equal(400)
+        expect(step_start_time_ms(seq, 3)).to_equal(750)
+        expect(step_start_time_ms(seq, 4)).to_equal(850)
+        expect(sequence_total_ms(seq)).to_equal(950)
+
+describe "slides builds: CSS easing":
+    it "evaluates_ease_in_out_at_its_fixed_points":
+        # @req REQ-WP14-005
+        # oracle: CSS Easing Functions L1 §2.2: ease-in-out = cubic-bezier(0.42, 0, 0.58, 1);
+        # the curve is point-symmetric about (0.5, 0.5), so f(0)=0, f(0.5)=0.5, f(1)=1
+        step("Evaluate ease-in-out at t = 0, 0.5, 1")
+        expect(_close(evaluate_timing(TimingFunction.EaseInOut, 0.0), 0.0)).to_equal(true)
+        expect(_close(evaluate_timing(TimingFunction.EaseInOut, 0.5), 0.5)).to_equal(true)
+        expect(_close(evaluate_timing(TimingFunction.EaseInOut, 1.0), 1.0)).to_equal(true)
+
+    it "evaluates_ease_at_half_progress_to_the_exact_bezier_value":
+        # @req REQ-WP14-005
+        # oracle: CSS Easing Functions L1 §2.2: ease = cubic-bezier(0.25, 0.1, 0.25, 1).
+        # x(u) = 0.75u(1-u) + u^3; solving x(u) = 0.5 (bisection, 200 iterations) gives
+        # u = 0.699572438706386; y(u) = 0.3u(1-u)^2 + 3u^2(1-u) + u^3 = 0.802403387584857
+        step("Evaluate ease at t = 0.5")
+        val v = evaluate_timing(TimingFunction.Ease, 0.5)
+        # @capture(text): ease(0.5)
+        step("Verify it matches 0.802403387584857 within 1e-6")
+        expect(_close(v, 0.802403387584857)).to_equal(true)

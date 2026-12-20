@@ -1,0 +1,137 @@
+"""Same authored row-prefix request and independent word oracle on CPU and strict devices."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileF32RowPrefix}
+use std.common.processing.tile_row_prefix_word_abi.{processing_tile_row_prefix_pack_words}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.gpu.tile.{ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, matrix_f16_bits, row_prefix_ready}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn words(prefix: ProcessingTileF32RowPrefix) -> [u32]:
+    var output: [u32] = []
+    for value in prefix.values:
+        if value.is_some():
+            output.push(f32_to_bits(value.unwrap()))
+        else:
+            output.push(0xffffffffu32)
+    output
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32) -> ProcessingSosixResult:
+    assert(ticket.operation.generation == generation and ticket.operation.slot == 4u32)
+    for poll in 0..200000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(done):
+                assert(processing_tickets_match(ticket, done.ticket))
+                val result = ready.take_result(ticket).unwrap()
+                assert(processing_tickets_match(ticket, result.completion.ticket))
+                assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+                return result
+            case _: panic("unexpected prefix maximum observation")
+    panic("prefix maximum did not retire")
+
+fn check_receipt(result: ProcessingSosixResult, profile: ProcessingBackendProfile, positions: u64):
+    assert(result.completion.completion.transferred == positions * 5u64)
+    val expected_origin = if positions == 0u64: ProcessingBackendOrigin.NoWork
+        elif profile == ProcessingBackendProfile.CudaStrict: ProcessingBackendOrigin.Cuda
+        elif profile == ProcessingBackendProfile.VulkanStrict: ProcessingBackendOrigin.Vulkan
+        else: ProcessingBackendOrigin.Host
+    assert(result.origin == expected_origin)
+    val readback = if expected_origin == ProcessingBackendOrigin.Cuda or expected_origin == ProcessingBackendOrigin.Vulkan:
+        positions * 4u64
+    else:
+        0u64
+    assert(result.device_readback_bytes.unwrap() == readback)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity):
+            assert(expected_origin == ProcessingBackendOrigin.Cuda)
+            assert(identity > 0 and identity == cuda_device_identity(cuda_device_get(0)))
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            assert(expected_origin == ProcessingBackendOrigin.Vulkan)
+            val actual = unsafe(capabilities: [ffi]):
+                vulkan_sffi_selected_device_identity_v1(vulkan_get_device()).unwrap()
+            assert(identity.device_uuid == actual.device_uuid and identity.driver_uuid == actual.driver_uuid)
+        case ProcessingDeviceEvidence.NoDevice: assert(readback == 0u64)
+        case _: panic("unexpected prefix maximum device")
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    assert(vulkan or profile == ProcessingBackendProfile.CudaStrict or profile == ProcessingBackendProfile.CpuReference)
+    if vulkan: assert(vulkan_init())
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 99u32, generation: 1u32), 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val source = matrix_f16_bits([0x8000u16, 0u16, 0x7c01u16, 0xbc00u16, 0x4000u16, 0x3c00u16,
+        0u16, 0x8000u16, 0x7c00u16, 0xfc00u16, 0x7e00u16, 0x8000u16], 2, 6)
+    val empty_tile = source.load_tile_cpu(0, 0, 65537, 0, pad: 0u16).unwrap()
+    val empty = ProcessingTileRowPrefixIr(tile: empty_tile, participating: Some([]), kind: ProcessingTileRowPrefixKind.Maximum)
+    val absent = finish(ready, row_prefix_ready(ready, empty).unwrap(), 1u32)
+    check_receipt(absent, profile, 0u64)
+    match absent.output:
+        case ProcessingCpuOutput.TileRowPrefix(prefix):
+            assert(prefix.geometry.rows == 65537 and prefix.geometry.cols == 0 and prefix.values.len() == 0)
+        case _: panic("missing shaped NoWork maximum")
+
+    if profile != ProcessingBackendProfile.CpuReference:
+        val too_many = source.load_tile_cpu(0, 0, 65537, 1, pad: 0u16).unwrap()
+        val rejected = ProcessingTileRowPrefixIr(tile: too_many, participating: None,
+            kind: ProcessingTileRowPrefixKind.Maximum)
+        assert(row_prefix_ready(ready, rejected).unwrap_err() == "tile-row-prefix-device-row-limit")
+        val too_wide = source.load_tile_cpu(0, 0, 1, 4097, pad: 0u16).unwrap()
+        val rejected_width = ProcessingTileRowPrefixIr(tile: too_wide, participating: None,
+            kind: ProcessingTileRowPrefixKind.Maximum)
+        assert(row_prefix_ready(ready, rejected_width).unwrap_err() == "tile-row-prefix-device-column-limit")
+
+    var loaded = source.load_tile_cpu(0, 0, 3, 7, pad: 0x7e00u16).unwrap()
+    var participation = [true, true, false, true, true, true, true,
+        true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+    val x = 0xffffffffu32
+    val nan = 0x7fc00000u32
+    val expected_max = [0x80000000u32, 0x80000000u32, x, 0x80000000u32, 0x40000000u32, 0x40000000u32, x,
+        0u32, 0u32, 0x7f800000u32, 0x7f800000u32, nan, nan, x, x, x, x, x, x, x, x]
+    val expected_sum = [0x80000000u32, 0u32, x, 0xbf800000u32, 0x3f800000u32, 0x40000000u32, x,
+        0u32, 0u32, 0x7f800000u32, nan, nan, nan, x, x, x, x, x, x, x, x]
+    assert(words(loaded.row_prefix_max_cpu(Some(participation)).unwrap()) == expected_max)
+    assert(words(loaded.row_prefix_sum_cpu(Some(participation)).unwrap()) == expected_sum)
+    val max_request = ProcessingTileRowPrefixIr(tile: loaded, participating: Some(participation),
+        kind: ProcessingTileRowPrefixKind.Maximum)
+    val sum_request = ProcessingTileRowPrefixIr(tile: loaded, participating: Some(participation))
+    val invalid_mask = ProcessingTileRowPrefixIr(tile: loaded, participating: Some([true]),
+        kind: ProcessingTileRowPrefixKind.Maximum)
+    assert(row_prefix_ready(ready, invalid_mask).unwrap_err() == "tile-row-prefix-invalid-participation")
+    val max_packet = processing_tile_row_prefix_pack_words(max_request).unwrap()
+    val sum_packet = processing_tile_row_prefix_pack_words(sum_request).unwrap()
+    assert(max_packet.kind == ProcessingTileRowPrefixKind.Maximum and sum_packet.kind == ProcessingTileRowPrefixKind.Sum)
+    assert(max_packet.push == sum_packet.push and max_packet.words == sum_packet.words)
+    val maximum = ready.prepare(ProcessingCpuOperation.TileRowPrefix(max_request)).unwrap()
+    val sum = ready.prepare(ProcessingCpuOperation.TileRowPrefix(sum_request)).unwrap()
+    loaded.values[0] = 0x3c00u16
+    participation[2] = true
+    val max_result = finish(ready, ready.submit(maximum).unwrap(), 2u32)
+    check_receipt(max_result, profile, 21u64)
+    match max_result.output:
+        case ProcessingCpuOutput.TileRowPrefix(prefix): assert(words(prefix) == expected_max)
+        case _: panic("maximum produced wrong typed result")
+    val sum_result = finish(ready, ready.submit(sum).unwrap(), 3u32)
+    check_receipt(sum_result, profile, 21u64)
+    match sum_result.output:
+        case ProcessingCpuOutput.TileRowPrefix(prefix): assert(words(prefix) == expected_sum)
+        case _: panic("default sum produced wrong typed result")
+    assert(control.revoke() and owner.shutdown())
+    if vulkan: assert(vulkan_shutdown())
+    print("PASS typed standalone Tile row-prefix maximum and default sum with exact receipts")
+    0

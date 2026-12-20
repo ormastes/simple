@@ -1,0 +1,215 @@
+use common.kernel_plugin.ids.{kpf_digest256_zero}
+use common.lint_kernel.model.{AnalysisCoverageV1, LintRunResultV1, LintVerdict, lint_run_result}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.tools.lint.check_diagnostic.{CheckDiagnostic, check_inference_diagnostic, check_diagnostic_text, check_lowering_diagnostic}
+use compiler.semantics.resolve.{resolve_methods}
+use compiler.semantics.lint.hir_frontend_diagnostics.{run_hir_check_diagnostics, hir_frontend_finding_render, frontend_diag_enabled}
+use compiler.tools.lint.any_rules.{any_rules_mask_from_env, any_rules_for_hir, any_rules_report_lines}
+use compiler.blocks.ui_simple_validator.{ui_validate_module_if_active}
+use compiler.blocks.stile_semantic_checker.{stile_source_may_have_markers, stile_validate_module_if_active}
+
+pub enum SimpleCheckCoverage:
+    SyntaxOnly
+    Semantic
+
+pub struct SimpleSemanticCheckResult:
+    coverage: SimpleCheckCoverage
+    proof: LintRunResultV1
+    diagnostics: [text]
+    # Warn-first HIR frontend findings (MEXH007/008/009, W-HIR-INFER-00x).
+    # They are REPORTED but never counted in `proof`, so a clean module with
+    # warnings stays `CompleteClean` and `simple check` keeps exit 0 (UP §4
+    # lifecycle: warning -> promoted deny). E-TYPE-NIL-COMPARE is NOT here:
+    # it replaces a pre-existing type error and stays in `diagnostics`.
+    warnings: [text]
+    # Preserve payloads for JSON consumers; `diagnostics` retains the public
+    # human-readable list used by existing compiler/lint callers.
+    diagnostic_records: [CheckDiagnostic] = []
+
+fn _check_proof(
+    coverage_mode: SimpleCheckCoverage,
+    syntax_complete: bool,
+    semantic_complete: bool,
+    diagnostic_count: u32,
+    infrastructure_failed: bool = false
+) -> LintRunResultV1:
+    val semantic_requested = coverage_mode == SimpleCheckCoverage.Semantic
+    val requested_rule_count: u32 = if semantic_requested: 2 else: 1
+    val completed_rule_count: u32 = if not syntax_complete:
+        0
+    elif semantic_requested and not semantic_complete:
+        1
+    else:
+        requested_rule_count
+    val requested_phase_bits: u64 = if semantic_requested: 3 else: 1
+    val completed_phase_bits: u64 = if not syntax_complete:
+        0
+    elif semantic_requested and not semantic_complete:
+        1
+    else:
+        requested_phase_bits
+    val completed_units: u32 = if syntax_complete and (not semantic_requested or semantic_complete): 1 else: 0
+    val partial_units: u32 = if syntax_complete and semantic_requested and not semantic_complete: 1 else: 0
+    val coverage = AnalysisCoverageV1(
+        requested_unit_count: 1,
+        admitted_unit_count: 1,
+        completed_unit_count: completed_units,
+        partial_unit_count: partial_units,
+        not_analyzed_unit_count: 0,
+        requested_rule_count: requested_rule_count,
+        completed_rule_count: completed_rule_count,
+        skipped_rule_count: requested_rule_count - completed_rule_count,
+        requested_phase_bits: requested_phase_bits,
+        completed_phase_bits: completed_phase_bits,
+        provider_receipt_digest: kpf_digest256_zero(),
+        input_revision_digest: kpf_digest256_zero())
+    lint_run_result(
+        coverage,
+        diagnostic_count,
+        diagnostic_count,
+        0,
+        false,
+        infrastructure_failed)
+
+pub fn simple_syntax_check_result(diagnostic_count: u32) -> SimpleSemanticCheckResult:
+    SimpleSemanticCheckResult(
+        coverage: SimpleCheckCoverage.SyntaxOnly,
+        proof: _check_proof(SimpleCheckCoverage.SyntaxOnly, diagnostic_count == 0, false, diagnostic_count),
+        diagnostics: [],
+        warnings: [])
+
+# E-TYPE-NIL-COMPARE is a typing diagnostic of the inference pass: a
+# non-optional-vs-nil comparison was already a (generic) type error before
+# the rule named it, so it stays in `diagnostics` (never loosened). The HIR
+# rules below honour the SIMPLE_FRONTEND_DIAG=0 kill switch
+# (hir_frontend_diagnostics.frontend_diag_enabled).
+
+pub fn simple_semantic_check_source(source: text, path: text) -> SimpleSemanticCheckResult:
+    val parsed = parse_and_build_module(source, path)
+    var lowering = HirLowering.with_filename(path)
+    val hir = lowering.lower_module(parsed)
+    var diagnostics: [text] = []
+    var warnings: [text] = []
+    var diagnostic_records: [CheckDiagnostic] = []
+    for message in lowering.diagnostic_messages:
+        if message.starts_with("HIR lowering warning "):
+            warnings.push("HIR lowering: {message}")
+        else:
+            # Registered E10xx code + help when the message shape is known;
+            # otherwise the record keeps code `semantic` and the raw text.
+            val record = check_lowering_diagnostic(path, message, source)
+            val rendered = if record.code == "semantic": record.message else: check_diagnostic_text(record)
+            diagnostics.push(rendered)
+            diagnostic_records.push(record)
+    if lowering.errors.len() > lowering.diagnostic_messages.len():
+        diagnostics.push("HIR lowering failed with {lowering.errors.len()} error(s)")
+        diagnostic_records.push(CheckDiagnostic(path: path, code: "semantic",
+            message: "HIR lowering failed with {lowering.errors.len()} error(s)"))
+
+    if diagnostics.len() == 0:
+        var inference = HmInferContext.with_builtins()
+        inference.infer_module(hir)
+        for error in inference.errors:
+            val diagnostic = check_inference_diagnostic(path, error)
+            diagnostic_records.push(diagnostic)
+            diagnostics.push(check_diagnostic_text(diagnostic))
+
+        val (_, resolution_errors) = resolve_methods(hir)
+        for error in resolution_errors:
+            diagnostics.push("{path}: error[semantic]: {error.message}")
+            diagnostic_records.push(CheckDiagnostic(path: path, code: "semantic", message: error.message))
+
+    # M4 UI domain validation (shared Simple parser + SDN rules; zero cost when UI is unused).
+    match ui_validate_module_if_active(parsed):
+        case Ok(Some(ui_res)):
+            for ud in ui_res.diagnostics:
+                val rec = CheckDiagnostic(
+                    path: path,
+                    code: ud.code_text,
+                    message: ud.message,
+                    line: ud.span.line,
+                    column: ud.span.col,
+                    help: ud.help,
+                    severity: ud.severity
+                )
+                diagnostic_records.push(rec)
+                diagnostics.push(check_diagnostic_text(rec))
+        case Ok(None):
+            pass
+        case Err(schema_err):
+            val rec = CheckDiagnostic(
+                path: path,
+                code: "UI-E-SCHEMA-INVALID",
+                message: schema_err,
+                line: 1,
+                column: 1
+            )
+            diagnostic_records.push(rec)
+            diagnostics.push(check_diagnostic_text(rec))
+
+    # STile domain semantic validation (TL1-H + TL1-I; zero cost when gpu.tiles/stile is unused).
+    if stile_source_may_have_markers(source):
+        match stile_validate_module_if_active(parsed):
+            case Some(stile_res):
+                for sd in stile_res.diagnostics:
+                    val rec = CheckDiagnostic(
+                        path: path,
+                        code: sd.code_text,
+                        message: sd.message,
+                        line: sd.span.line,
+                        column: sd.span.col,
+                        help: sd.help,
+                        severity: sd.severity
+                    )
+                    diagnostic_records.push(rec)
+                    diagnostics.push(check_diagnostic_text(rec))
+            case None:
+                pass
+
+    # HIR frontend rules are read-only over the lowered module and run even
+    # when lowering reported errors (their findings are warnings either way).
+    if frontend_diag_enabled():
+        for finding in run_hir_check_diagnostics(hir):
+            warnings.push(hir_frontend_finding_render(path, finding))
+
+    # Any rules (item 7b): off unless SIMPLE_ANY_RULES names a mask -- `simple
+    # lint` sets it for its checker child when opted in. Off = no scan, no
+    # walk. The sentinel line lets the caller tell "ran, clean" from "never ran";
+    # the lines are also appended to $SIMPLE_ANY_RULES_OUT when that is set.
+    val any_mask = any_rules_mask_from_env()
+    if any_mask != "":
+        val any_run = any_rules_for_hir(path, source, hir, any_mask)
+        for line in any_rules_report_lines(path, any_mask, any_run.findings):
+            warnings.push(line)
+
+    SimpleSemanticCheckResult(
+        coverage: SimpleCheckCoverage.Semantic,
+        proof: _check_proof(
+            SimpleCheckCoverage.Semantic,
+            true,
+            true,
+            diagnostics.len() as u32),
+        diagnostics: diagnostics,
+        warnings: warnings,
+        diagnostic_records: diagnostic_records)
+
+pub fn simple_check_coverage_name(coverage: SimpleCheckCoverage) -> text:
+    match coverage:
+        case SyntaxOnly: "syntax-only"
+        case Semantic: "semantic"
+
+pub fn simple_check_verdict_name(result: LintRunResultV1) -> text:
+    match result.verdict:
+        case CompleteClean: "clean"
+        case CompleteWithFindings: "findings"
+        case Partial: "partial"
+        case NotAnalyzed: "not-analyzed"
+        case Cancelled: "cancelled"
+        case Failed: "failed"
+
+pub fn simple_check_is_clean(result: SimpleSemanticCheckResult) -> bool:
+    result.proof.verdict == LintVerdict.CompleteClean

@@ -1,0 +1,206 @@
+# Isolated SANY/TLC Process Adapter & -tool Framed Protocol Decoder (M4, §7.2-7.8, TLA-01..08)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §7.2-7.8
+# Launches Java/SANY/TLC with fixed argument arrays (no shell interpolation), decodes
+# -tool numeric message frames, emits ScopedVerificationReceiptV1 without promoting
+# finite checks to ModelProven/ArtifactVerified, and handles unavailable tools cleanly.
+
+use compiler.common.assurance.scoped_verification.{
+    ScopedProviderOutcomeV1, TraceAvailabilityV1, ScopedVerificationReceiptV1
+}
+use plugins.backend_tla.manifest.{
+    TlaProviderManifest, TlaJobRequest, tla_manifest_v174_pinned, tla_preflight_job
+}
+
+struct TlcFrameRecord:
+    code: i64
+    body: text
+
+struct TlaRunOutput:
+    outcome: ScopedProviderOutcomeV1
+    trace_status: TraceAvailabilityV1
+    generated_states: i64
+    distinct_states: i64
+    depth: i64
+    violated_property: text
+    counterexample_summary: text
+    trace_states: [text]
+    needs_realizability_mapping: bool
+    receipt: ScopedVerificationReceiptV1
+
+fn build_sany_argv(jar_path: text, tla_file: text) -> [text]:
+    ["-cp", jar_path, "tla2sany.SANY", tla_file]
+
+fn build_tlc_argv(jar_path: text, metadir: text, cfg_file: text, tla_file: text, workers: i64) -> [text]:
+    ["-Xmx512m", "-cp", jar_path, "tlc2.TLC", "-tool", "-workers", "{workers}", "-metadir", metadir, "-config", cfg_file, tla_file]
+
+fn parse_tlc_tool_frames(raw_output: text) -> [TlcFrameRecord]:
+    """Parse `@!@!@STARTMSG <code>` ... `@!@!@ENDMSG <code>` frames emitted by TLC -tool."""
+    var frames: [TlcFrameRecord] = []
+    val lines = raw_output.split("\n")
+    var in_frame = false
+    var cur_code: i64 = -1
+    var cur_lines: [text] = []
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("@!@!@STARTMSG "):
+            in_frame = true
+            cur_code = trimmed.slice(14, trimmed.len()).trim().split(":")[0].to_i64()
+            cur_lines = []
+        elif trimmed.starts_with("@!@!@ENDMSG"):
+            if in_frame:
+                frames.push(TlcFrameRecord(cur_code, cur_lines.join("\n")))
+            in_frame = false
+            cur_code = -1
+            cur_lines = []
+        elif in_frame:
+            cur_lines.push(line)
+    frames
+
+@allow(primitive_api)  # existing internal API exposed for the verify --exec-tlc runner
+pub fn classify_tlc_run(
+    manifest: TlaProviderManifest,
+    req: TlaJobRequest,
+    sany_exit: i64,
+    tlc_exit: i64,
+    tlc_output: text,
+    has_realizability_mapping: bool,
+    checker_sha256: text,
+    producer_identity: text,
+    base_sha: text,
+    policy_sha256: text,
+    run_id: text
+) -> TlaRunOutput:
+    """Normalize SANY/TLC exit codes and -tool frames into TlaRunOutput + ScopedVerificationReceiptV1."""
+    val input_digest = req.model_digest + "|" + req.config_digest + "|" + req.assumptions_digest + "|" + req.fairness_digest + "|" + req.imports_digest
+    var outcome = ScopedProviderOutcomeV1.ToolError
+    var trace_status = TraceAvailabilityV1.Unavailable
+    var violated_prop = ""
+    var ce_summary = ""
+    var trace_states: [text] = []
+    var exhaustive = false
+
+    val pre = tla_preflight_job(manifest, req)
+    if pre.is_err():
+        val err_msg = pre.unwrap_err()
+        val pre_outcome = if err_msg.starts_with("Unsupported:"): ScopedProviderOutcomeV1.Unsupported else: ScopedProviderOutcomeV1.InvalidModel
+        val rcpt = ScopedVerificationReceiptV1(
+            subject_hash: req.model_digest,
+            obligation_id: req.model_name,
+            provider_id: manifest.provider_id,
+            tool_digest: manifest.tool_jar_sha256,
+            checker_sha256: checker_sha256,
+            producer_identity: producer_identity,
+            base_sha: base_sha,
+            policy_sha256: policy_sha256,
+            original_run_id: run_id,
+            input_closure_digest: input_digest,
+            negative_deps_digest: "tla-preflight",
+            selected_properties_count: req.selected_properties.len(),
+            outcome: pre_outcome,
+            trace_status: TraceAvailabilityV1.Unavailable,
+            completion_exhaustive: false,
+            promotes_to_artifact_verified: false,
+            counterexample_summary: err_msg
+        )
+        return TlaRunOutput(pre_outcome, TraceAvailabilityV1.Unavailable, 0, 0, 0, "", err_msg, [], false, rcpt)
+
+    if sany_exit != 0:
+        outcome = ScopedProviderOutcomeV1.InvalidModel
+        ce_summary = "SANY failed with exit " + "{sany_exit}"
+    else:
+        val frames = parse_tlc_tool_frames(tlc_output)
+        var saw_completion = false
+        var saw_violation = false
+        for fr in frames:
+            # TLC -tool codes: 2186 finished, 2110 invariant violated, 2112 temporal/liveness violated, 2217 state trace
+            if fr.code == 2186 or fr.body.contains("Model checking completed"):
+                saw_completion = true
+            if fr.code == 2110 or fr.code == 2112 or fr.body.contains("is violated"):
+                saw_violation = true
+                violated_prop = fr.body.trim()
+                ce_summary = violated_prop
+            if fr.code == 2217 or fr.body.contains("State "):
+                trace_states.push(fr.body.trim())
+
+        if saw_violation or tlc_exit == 12 or tlc_exit == 13:
+            outcome = ScopedProviderOutcomeV1.Violated
+            if ce_summary == "":
+                ce_summary = "TLC reported property violation (exit " + "{tlc_exit}" + ")"
+            # TLA-07 / TLA-08: violation is always retained even if trace is incomplete or unmapped.
+            if trace_states.is_empty():
+                trace_status = TraceAvailabilityV1.Incomplete
+            elif not has_realizability_mapping:
+                trace_status = TraceAvailabilityV1.NeedsMapping
+            else:
+                trace_status = TraceAvailabilityV1.Complete
+        elif tlc_exit == 0 and saw_completion and not req.selected_properties.is_empty():
+            outcome = ScopedProviderOutcomeV1.PassedWithinScope
+            trace_status = TraceAvailabilityV1.Complete
+            exhaustive = true
+        elif tlc_output.contains("timeout") or tlc_exit == 124:
+            outcome = ScopedProviderOutcomeV1.Timeout
+            ce_summary = "TLC exceeded budget"
+        elif tlc_exit == 0 and not saw_completion:
+            # TLA-02: exit 0 without explicit completion frame is ToolError, NEVER PassedWithinScope.
+            outcome = ScopedProviderOutcomeV1.ToolError
+            ce_summary = "TLA-02: TLC exited 0 without completion record"
+        else:
+            outcome = ScopedProviderOutcomeV1.ToolError
+            ce_summary = "TLC exited " + "{tlc_exit}" + " with malformed or incomplete protocol"
+
+    val rcpt = ScopedVerificationReceiptV1(
+        subject_hash: req.model_digest,
+        obligation_id: req.model_name,
+        provider_id: manifest.provider_id,
+        tool_digest: manifest.tool_jar_sha256,
+        checker_sha256: checker_sha256,
+        producer_identity: producer_identity,
+        base_sha: base_sha,
+        policy_sha256: policy_sha256,
+        original_run_id: run_id,
+        input_closure_digest: input_digest,
+        negative_deps_digest: "tla-tool-v174",
+        selected_properties_count: req.selected_properties.len(),
+        outcome: outcome,
+        trace_status: trace_status,
+        completion_exhaustive: exhaustive,
+        promotes_to_artifact_verified: false,
+        counterexample_summary: ce_summary
+    )
+    TlaRunOutput(
+        outcome: outcome,
+        trace_status: trace_status,
+        generated_states: 0,
+        distinct_states: 0,
+        depth: 0,
+        violated_property: violated_prop,
+        counterexample_summary: ce_summary,
+        trace_states: trace_states,
+        needs_realizability_mapping: outcome == ScopedProviderOutcomeV1.Violated and not has_realizability_mapping,
+        receipt: rcpt
+    )
+
+fn tla_unavailable_output(req: TlaJobRequest, reason: text) -> TlaRunOutput:
+    """Return clean Unavailable result when Java/tla2tools.jar is absent (BOOT-01)."""
+    val manifest = tla_manifest_v174_pinned()
+    val rcpt = ScopedVerificationReceiptV1(
+        subject_hash: req.model_digest,
+        obligation_id: req.model_name,
+        provider_id: manifest.provider_id,
+        tool_digest: manifest.tool_jar_sha256,
+        checker_sha256: "",
+        producer_identity: "backend.verification.tla",
+        base_sha: "",
+        policy_sha256: "",
+        original_run_id: "unavailable",
+        input_closure_digest: req.model_digest + "|" + req.config_digest,
+        negative_deps_digest: "tla-unavailable",
+        selected_properties_count: req.selected_properties.len(),
+        outcome: ScopedProviderOutcomeV1.Unavailable,
+        trace_status: TraceAvailabilityV1.Unavailable,
+        completion_exhaustive: false,
+        promotes_to_artifact_verified: false,
+        counterexample_summary: reason
+    )
+    TlaRunOutput(ScopedProviderOutcomeV1.Unavailable, TraceAvailabilityV1.Unavailable, 0, 0, 0, "", reason, [], false, rcpt)

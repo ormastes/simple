@@ -1,0 +1,114 @@
+use std.spec
+use std.nogc_sync_mut.io.file_ops.secure_temp_dir
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{dir_remove, remove_file_if_exists}
+use app.io.mod.cwd
+use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1,
+    orchestrator_caret_client_call_v1, orchestrator_caret_server_info_load_v1,
+    orchestrator_caret_server_info_save_v1,
+    orchestrator_caret_write_frame_v1, orchestrator_caret_read_frame_v1}
+use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
+    orchestrator_caret_int_v1, orchestrator_caret_bool_v1, orchestrator_caret_arr_v1}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1 as leaf_parse_dict_v1,
+    orchestrator_caret_str_v1 as leaf_str_v1}
+use app.orchestrator.caret_session_service_v1.orchestrator_caret_runtime_class_v1
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn caret_test_server_info_v1(root: text, addr: text) -> OrchestratorCaretServerInfoV1:
+    OrchestratorCaretServerInfoV1(controller_id: "caret-test", state_root: root,
+        listen_addr: addr, token: "test-bearer", pid: 1, session: "test-session",
+        server_name: "caret-server", context_name: "test-context")
+
+fn caret_test_remove_server_info_v1(root: text):
+    val _file = remove_file_if_exists(root + "/server.sdn")
+    val _dir = dir_remove(root, false)
+
+describe "Caret session local listener authority":
+    it "loads the assigned address from the local listener and preserves the selection labels":
+        val root = secure_temp_dir(TMP_ROOT, "caret-local-authority-").unwrap()
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        val saved = orchestrator_caret_server_info_save_v1(root, caret_test_server_info_v1(root, addr))
+        val loaded = orchestrator_caret_server_info_load_v1(root)
+        val _close = listener.close()
+        caret_test_remove_server_info_v1(root)
+        expect(saved).to_equal(true)
+        val info = loaded.unwrap()
+        expect(info.listen_addr).to_equal(addr)
+        expect(info.server_name).to_equal("caret-server")
+        expect(info.context_name).to_equal("test-context")
+
+    it "refuses remote or noncanonical runtime destinations in the client before connecting":
+        val root = secure_temp_dir(TMP_ROOT, "caret-local-authority-").unwrap()
+        val config = cwd() + "/test/fixtures/server_contexts/shared.sdn"
+        for addr in ["192.0.2.1:49152", "example.invalid:49152", "localhost:49152",
+                "[::1]:49152", "127.0.0.2:49152", "127.0.0.1:0", "127.0.0.1:65536",
+                "127.0.0.1:", "127.0.0.1:00080", "127.0.0.1:+80", "127.0.0.1:80 "]:
+            val saved = orchestrator_caret_server_info_save_v1(root, caret_test_server_info_v1(root, addr))
+            expect(saved).to_equal(true)
+            val reply = orchestrator_caret_client_call_v1(root, config, "status", "", [])
+            expect(reply.unwrap_err()).to_equal("orchestrator-caret-listen-address-invalid")
+        caret_test_remove_server_info_v1(root)
+
+describe "Caret session field codec":
+    it "re-exports the leaf codec unchanged through the protocol module":
+        val dict: Dict<text, SdnValue> = {"status": SdnValue.String("running"), "pid": SdnValue.Int(7),
+            "ok": SdnValue.Bool(true), "tags": SdnValue.Array([SdnValue.String("a"), SdnValue.String("b")])}
+        val source = sdn_encode_canonical(SdnValue.Dict(dict))
+        val fields = orchestrator_caret_parse_dict_v1(source).unwrap()
+        expect(orchestrator_caret_str_v1(fields, "status")).to_equal("running")
+        expect(orchestrator_caret_str_v1(fields, "missing")).to_equal("")
+        expect(orchestrator_caret_int_v1(fields, "pid", -1)).to_equal(7)
+        expect(orchestrator_caret_bool_v1(fields, "ok")).to_equal(true)
+        expect(orchestrator_caret_arr_v1(fields, "tags")).to_equal(["a", "b"])
+        expect(leaf_str_v1(leaf_parse_dict_v1(source).unwrap(), "status")).to_equal("running")
+        expect(orchestrator_caret_parse_dict_v1("not sdn {").is_err()).to_equal(true)
+
+describe "Caret session runtime class resolution":
+    it "maps explicit simple-pure overrides and per-OS defaults across all hosts":
+        expect(orchestrator_caret_runtime_class_v1("linux", ["agy", "--container=simple-pure"])).to_equal("simple-pure-process")
+        expect(orchestrator_caret_runtime_class_v1("macos", ["agy", "--container=simple-pure-process"])).to_equal("simple-pure-process")
+        expect(orchestrator_caret_runtime_class_v1("windows", ["agy", "--container", "pure"])).to_equal("simple-pure-process")
+        expect(orchestrator_caret_runtime_class_v1("freebsd", ["agy"])).to_equal("freebsd-jail")
+        expect(orchestrator_caret_runtime_class_v1("simpleos", ["agy"])).to_equal("simple-pure-process")
+        expect(orchestrator_caret_runtime_class_v1("linux", ["agy"])).to_equal("podman-rootless")
+        expect(orchestrator_caret_runtime_class_v1("macos", ["agy"])).to_equal("macos-seatbelt")
+        expect(orchestrator_caret_runtime_class_v1("windows", ["agy"])).to_equal("windows-docker-process")
+        expect(orchestrator_caret_runtime_class_v1("freebsd", ["agy", "--container=host-process"])).to_equal("native-process")
+
+describe "Caret session bounded frame validation":
+    it "rejects non-canonical headers and oversized multi-line frames while preserving valid roundtrips":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+
+        val client1 = TcpStream.connect_timeout(addr, 5000).unwrap()
+        val server1 = listener.accept_timeout(5000).unwrap()
+        val _w1 = client1.write_text("1abc\nhello\n")
+        val r1 = orchestrator_caret_read_frame_v1(server1)
+        expect(r1.is_err()).to_equal(true)
+        expect(r1.unwrap_err()).to_equal("orchestrator-caret-frame-count-invalid")
+        val _c1a = client1.close()
+        val _c1b = server1.close()
+
+        val client2 = TcpStream.connect_timeout(addr, 5000).unwrap()
+        val server2 = listener.accept_timeout(5000).unwrap()
+        val chunk = "x".repeat(60000) + "\n"
+        val big_payload = chunk + chunk + chunk + chunk + chunk
+        val _w2 = client2.write_text("5\n" + big_payload)
+        val r2 = orchestrator_caret_read_frame_v1(server2)
+        expect(r2.is_err()).to_equal(true)
+        expect(r2.unwrap_err()).to_equal("orchestrator-caret-frame-too-large")
+        val _c2a = client2.close()
+        val _c2b = server2.close()
+
+        val client3 = TcpStream.connect_timeout(addr, 5000).unwrap()
+        val server3 = listener.accept_timeout(5000).unwrap()
+        expect(orchestrator_caret_write_frame_v1(client3, "alpha\nbeta").unwrap()).to_equal(true)
+        expect(orchestrator_caret_read_frame_v1(server3).unwrap()).to_equal("alpha\nbeta\n")
+        val _c3a = client3.close()
+        val _c3b = server3.close()
+        val _cl = listener.close()

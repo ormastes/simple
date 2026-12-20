@@ -1,0 +1,104 @@
+use std.spec.{describe, it, expect}
+use app.llm_caret.cs_dashboard.{
+    CsAgent, CsDashboard, cs_dashboard_new, cs_handle_command,
+    cs_apply_action, cs_apply_action_with_subscriptions, cs_help_text
+}
+
+fn _two_agent_dash() -> CsDashboard:
+    val a1 = CsAgent(
+        agent_id: "a1", spec: "claude", status: "running",
+        pid: 101, pane_id: "%1", cpu_pct: 1.0, rss_mb: 32,
+        detail: "pane %1 title a1"
+    )
+    val a2 = CsAgent(
+        agent_id: "a2", spec: "codex", status: "running",
+        pid: 102, pane_id: "%2", cpu_pct: 2.0, rss_mb: 48,
+        detail: "pane %2 title a2"
+    )
+    CsDashboard(
+        session: "caret-browser-test",
+        manager_status: "connected: 2 running",
+        agents: [a1, a2],
+        selected: 0,
+        input: "",
+        log: [],
+        screen: [],
+        pins: [],
+        mru: ["a1", "a2"]
+    )
+
+describe "cs dashboard - /browser and /caret command routing":
+    it "routes all five /browser subcommands and /caret continue to expected action strings":
+        val d0 = cs_dashboard_new("caret-browser-test")
+
+        val (_, a_show) = cs_handle_command(d0, "/browser show tab-7")
+        expect(a_show).to_equal("browser:show tab-7")
+
+        val (_, a_use) = cs_handle_command(d0, "/browser use-tab tab-9")
+        expect(a_use).to_equal("browser:use_tab tab-9")
+
+        val (_, a_take) = cs_handle_command(d0, "/browser take-control tab-7")
+        expect(a_take).to_equal("browser:take_control tab-7")
+
+        val (_, a_ret) = cs_handle_command(d0, "/browser return-control tab-7")
+        expect(a_ret).to_equal("browser:return_control tab-7")
+
+        val (_, a_det) = cs_handle_command(d0, "/browser detach-view tab-7")
+        expect(a_det).to_equal("browser:detach_view tab-7")
+
+        val (_, a_cont) = cs_handle_command(d0, "/caret continue a1")
+        expect(a_cont).to_equal("caret:continue a1")
+
+    it "returns clear usage or error feedback when target or subcommand is missing or invalid":
+        val d0 = cs_dashboard_new("caret-browser-test")
+
+        val (_, u_bare) = cs_handle_command(d0, "/browser")
+        expect(u_bare).to_contain("usage: /browser")
+
+        val (_, u_sub) = cs_handle_command(d0, "/browser show")
+        expect(u_sub).to_contain("usage: /browser show")
+
+        val (_, u_bad) = cs_handle_command(d0, "/browser bogus tab-1")
+        expect(u_bad).to_contain("unknown /browser subcommand")
+
+        val (_, c_bare) = cs_handle_command(d0, "/caret")
+        expect(c_bare).to_contain("usage: /caret continue")
+
+        val (_, c_sub) = cs_handle_command(d0, "/caret continue")
+        expect(c_sub).to_contain("usage: /caret continue")
+
+        val (_, c_bad) = cs_handle_command(d0, "/caret bogus a1")
+        expect(c_bad).to_contain("unknown /caret subcommand")
+
+    it "applies browser:* and caret:continue actions without spawning duplicate agents":
+        val d0 = _two_agent_dash()
+
+        val (d1, m1) = cs_apply_action(d0, "browser:show tab-42")
+        expect(d1.agents.len()).to_equal(2)
+        expect(m1).to_contain("tab-42")
+        expect(d1.manager_status).to_contain("browser:")
+        expect(d1.log.len()).to_equal(1)
+
+        val (d2, m2) = cs_apply_action(d1, "browser:take_control tab-42")
+        expect(d2.agents.len()).to_equal(2)
+        expect(m2).to_contain("tab-42")
+
+        val (d3, m3) = cs_apply_action(d2, "browser:return_control tab-42")
+        expect(d3.agents.len()).to_equal(2)
+        expect(m3).to_contain("tab-42")
+
+        val (d4, m4) = cs_apply_action(d3, "browser:detach_view tab-42")
+        expect(d4.agents.len()).to_equal(2)
+        expect(m4).to_contain("tab-42")
+
+        val (d5, m5) = cs_apply_action_with_subscriptions(d4, "caret:continue a2", None, None, None)
+        expect(d5.agents.len()).to_equal(2)
+        expect(d5.selected).to_equal(1)
+        expect(d5.mru[0]).to_equal("a2")
+        expect(m5).to_contain("a2")
+        expect(d5.manager_status).to_contain("caret:")
+
+    it "documents /browser and /caret in cs_help_text":
+        val help = cs_help_text()
+        expect(help).to_contain("/browser")
+        expect(help).to_contain("/caret continue")

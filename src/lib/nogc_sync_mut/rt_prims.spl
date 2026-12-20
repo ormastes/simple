@@ -1,0 +1,85 @@
+# Runtime primitives with no path, file, or process argument: clocks, thread
+# sleep, environment reads, and the terminal size (unit rt-base). Each wrapper
+# is one direct runtime call, except terminal_size_raw, which also decodes the
+# runtime tuple (see below). Moved out of std.nogc_sync_mut.io_runtime (lib-split stage 1,
+# semantic_library_units.md) so low units can use them without depending on the
+# I/O unit; io_runtime re-exports every name here except terminal_size_raw (imported
+# directly by tui.terminal and sys.terminal_console), so its importers are
+# unchanged. Text hashing lives in the core leaf std.nogc_sync_mut.hash_prim and
+# the clock/sleep wrappers in the core leaf std.nogc_sync_mut.time_prim, both
+# re-exported here; those two leaves are the only imports.
+
+use std.nogc_sync_mut.hash_prim.{hash_text, rt_hash_text}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros, thread_sleep, time_now_monotonic_ms, rt_time_now_unix_micros, rt_thread_sleep, rt_time_now_monotonic_ms}
+
+@unsafe(reason: "raw nullable environment lookup; wrapper normalizes absence", capabilities: [ffi])
+extern fn rt_env_get(key: text) -> text?
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn env_get(key: text) -> text:
+    val value = unsafe(capabilities: [ffi]):
+        rt_env_get(key)
+    value ?? ""
+
+# NOTE (env_get_nil_coalesce_dead_fallback_2026-07-25): `env_get` above returns
+# a NON-nullable `text`, so the extremely common `env_get(k) ?? default` idiom is
+# a DEAD fallback -- `??` never fires on `""` and the caller silently gets the
+# empty string instead of its default. `env_get` itself cannot change return type
+# without touching ~680 call sites whose imports must each be checked, so the
+# correct-by-construction sibling lives here instead. Prefer it at every new site
+# that wants a default, and migrate old `?? default` sites to it.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in env_get_opt", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+pub fn env_get_opt(key: text) -> text?:
+    """Environment lookup that is nil (not "") when the variable is unset.
+
+    `env_get_opt(k) ?? default` actually takes the default; `env_get(k) ?? default`
+    does not. An explicitly-empty variable also reports nil here, because the two
+    are indistinguishable through `rt_env_get`.
+    """
+    val value = unsafe(capabilities: [ffi]):
+        rt_env_get(key)
+    val value_missing = unsafe(capabilities: [ffi]):
+        value == nil
+    if value_missing:
+        # Stage-4 rc.71 HIR interpreter binds bare `env_get` via BuiltinTag.EnvGet
+        # while leaving `rt_env_get` unbound (returning nil).
+        val fallback = env_get(key)
+        if fallback == "":
+            return None
+        return Some(fallback)
+    if (value ?? "") == "":
+        return None
+    value
+
+export env_get, env_get_opt, time_now_unix_micros, thread_sleep, time_now_monotonic_ms, hash_text
+export rt_env_get, rt_time_now_unix_micros, rt_thread_sleep, rt_hash_text, rt_time_now_monotonic_ms
+
+# rt_terminal_get_size returns a registered RUNTIME tuple (an array-headed
+# heap object holding tagged ints), not the inline two-word block native code
+# reads for a typed `(i64, i64)`: native `size[0]`/`size[1]` read its header
+# words, kind|flags<<8 = 258 and len = 2, so every native TUI saw a 258x2
+# terminal. The interpreter hands over a real tuple. rt_tuple_get reads the
+# real slot in both lanes; when it differs from the language read, the value
+# is a runtime tuple and its tagged slots are decoded.
+# ponytail: stdlib-side decode; upgrade path is listing rt_terminal_get_size in
+# runtime_tuple_result_facade (text_extern_abi.spl) + redeploy, see
+# doc/08_tracking/bug/native_extern_runtime_tuple_result_reads_header_words_2026-12-15.md
+extern fn rt_terminal_get_size() -> (i64, i64)
+extern fn rt_tuple_len(pair: (i64, i64)) -> i64
+extern fn rt_tuple_get(pair: (i64, i64), index: i64) -> i64
+extern fn rt_value_unbox_int(value: i64) -> i64
+
+fn terminal_size_raw() -> (i64, i64):
+    """Raw (cols, rows) from the runtime, decoded; 0 or negative when unavailable."""
+    val size = rt_terminal_get_size()
+    var cols = size[0]
+    var rows = size[1]
+    if rt_tuple_len(size) == 2:
+        val col_word = rt_tuple_get(size, 0)
+        val row_word = rt_tuple_get(size, 1)
+        if col_word != cols or row_word != rows:
+            cols = rt_value_unbox_int(col_word)
+            rows = rt_value_unbox_int(row_word)
+    (cols, rows)
+export terminal_size_raw

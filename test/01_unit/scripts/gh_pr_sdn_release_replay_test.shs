@@ -1,0 +1,42 @@
+#!/bin/sh
+# Historical integration test. Requires full release history and xxhsum.
+# The only writable repository and remote are the same disposable fixture.
+set -eu
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES SDN_SEAL_ALGO
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+cd "$root"
+bad=95e97be2d700277c7d6bdc1d84ed541551eff399
+fixed=7a47f750d9be23ff542de6460466e91cacd1e530
+objects=$(git rev-parse --path-format=absolute --git-path objects)
+base=$(git rev-parse --verify "$bad^1")
+topic=$(git rev-parse --verify "$bad^2")
+expected=$(git rev-parse --verify "$fixed^{tree}")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/bin" "$tmp/repo"
+cat >"$tmp/bin/gh" <<'SH'
+#!/bin/sh
+[ "$1 $2" = "pr view" ] || exit 2
+echo '{"headRefName":"work/replay","baseRefName":"release/replay","isCrossRepository":false,"state":"OPEN"}'
+SH
+chmod +x "$tmp/bin/gh"
+cd "$tmp/repo"
+git init -q
+git config user.name fixture
+git config user.email fixture@example.invalid
+git config core.hooksPath /dev/null
+git config commit.gpgSign false
+printf '%s\n' "$objects" >.git/objects/info/alternates
+git remote add fixture .
+git update-ref refs/heads/work/replay "$topic"
+git update-ref refs/heads/release/replay "$base"
+PATH="$tmp/bin:$PATH" SDN_SYNC_REMOTE=fixture sh "$root/scripts/vcs/gh-pr-sdn-sync.shs" 17067
+merged=$(git rev-parse refs/heads/work/replay)
+test "$(git rev-parse "$merged^1")" = "$topic"
+test "$(git rev-parse "$merged^2")" = "$base"
+if [ "$(git rev-parse "$merged^{tree}")" != "$expected" ]; then
+    git diff --stat "$expected" "$merged" | tail -10
+    echo "FAIL: recovered tree differs from the reviewed repair"
+    exit 1
+fi
+echo "PASS — both parents preserved and full release tree matches $fixed"

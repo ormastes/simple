@@ -1,0 +1,92 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/exhaustiveness/value_match_coverage.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/provider_metadata.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/80.driver/session/build_session.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_support.spl
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.phase_memo_ownership.{HirPhaseMemoRoot, hir_phase_memo_promote_roots}
+use compiler.hir.exhaustiveness.value_match_coverage.{
+    vm_desugar_verdicts_reset,
+    vm_desugar_verdicts_dirty,
+    vm_desugar_verdicts_table,
+    vm_desugar_verdicts_mark_promoted,
+    vm_desugar_verdicts_discard_if_dirty,
+    vm_record_desugar_verdict,
+    vm_desugar_verdict_at
+}
+
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+describe "transient global dict promotion and abort hygiene":
+    it "skips dirtying VM_DESUGAR_VERDICTS on empty exhaustive verdicts and promotes non-empty entries across scope end":
+        vm_desugar_verdicts_reset()
+        vm_desugar_verdicts_mark_promoted()
+        expect(vm_desugar_verdicts_dirty()).to_equal(false)
+
+        val sp_ok = Span(start: 0, end: 1, line: 10, col: 4, file: "demo.spl", length: 1)
+        val sp_warn = Span(start: 2, end: 3, line: 20, col: 8, file: "demo.spl", length: 1)
+
+        expect(rt_transient_array_scope_begin()).to_equal(true)
+        vm_record_desugar_verdict(sp_ok, "")
+        expect(vm_desugar_verdicts_dirty()).to_equal(false)
+        vm_record_desugar_verdict(sp_warn, "missing Some")
+        expect(vm_desugar_verdicts_dirty()).to_equal(true)
+        expect(rt_transient_array_scope_pause()).to_equal(true)
+        val ok = hir_phase_memo_promote_roots([HirPhaseMemoRoot.TextMap(vm_desugar_verdicts_table())])
+        expect(ok).to_equal(true)
+        vm_desugar_verdicts_mark_promoted()
+        expect(rt_transient_array_scope_end()).to_equal(true)
+
+        expect(vm_desugar_verdicts_dirty()).to_equal(false)
+        val got_warn: text = vm_desugar_verdict_at(sp_warn)
+        val got_ok: text = vm_desugar_verdict_at(sp_ok)
+        expect(got_warn == "missing Some").to_equal(true)
+        expect(got_ok == "").to_equal(true)
+
+        # Re-lowering the same span with "" must still clear the stale verdict.
+        expect(rt_transient_array_scope_begin()).to_equal(true)
+        vm_record_desugar_verdict(sp_warn, "")
+        expect(vm_desugar_verdicts_dirty()).to_equal(true)
+        expect(rt_transient_array_scope_pause()).to_equal(true)
+        expect(hir_phase_memo_promote_roots([HirPhaseMemoRoot.TextMap(vm_desugar_verdicts_table())])).to_equal(true)
+        vm_desugar_verdicts_mark_promoted()
+        expect(rt_transient_array_scope_end()).to_equal(true)
+        val got_cleared: text = vm_desugar_verdict_at(sp_warn)
+        expect(got_cleared == "").to_equal(true)
+
+    it "discards unpromoted VM_DESUGAR_VERDICTS entries after a doomed transient scope ends":
+        vm_desugar_verdicts_reset()
+        vm_desugar_verdicts_mark_promoted()
+        val sp_aborted = Span(start: 0, end: 1, line: 99, col: 1, file: "abort.spl", length: 1)
+        expect(rt_transient_array_scope_begin()).to_equal(true)
+        vm_record_desugar_verdict(sp_aborted, "doomed")
+        expect(vm_desugar_verdicts_dirty()).to_equal(true)
+        expect(rt_transient_array_scope_end()).to_equal(true)
+        vm_desugar_verdicts_discard_if_dirty()
+        expect(vm_desugar_verdicts_dirty()).to_equal(false)
+        val got_aborted: text = vm_desugar_verdict_at(sp_aborted)
+        expect(got_aborted == "").to_equal(true)
+
+    it "wires MIR and HIR global dict promotion, abort discard, session reset, and split Block arms":
+        val mod_src = rt_file_read_text("src/compiler/50.mir/_MirLowering/module_lowering.spl") ?? ""
+        val sess_src = rt_file_read_text("src/compiler/80.driver/session/build_session.spl") ?? ""
+        val hir_abort_src = rt_file_read_text("src/compiler/80.driver/driver_hir_pipeline_support.spl") ?? ""
+        val ret_free_src = rt_file_read_text("src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl") ?? ""
+
+        expect(mod_src.contains("mir_lambda_lift_counters_promote_v1()")).to_equal(true)
+        expect(mod_src.contains("mir_no_mangle_leaf_owners_promote_v1()")).to_equal(true)
+        expect(mod_src.contains("mir_lambda_lift_counters_discard_if_dirty_v1()")).to_equal(true)
+        expect(mod_src.contains("mir_no_mangle_leaf_owners_discard_if_dirty_v1()")).to_equal(true)
+        expect(sess_src.contains("mir_lambda_lift_counters_reset_v1()")).to_equal(true)
+        expect(sess_src.contains("mir_no_mangle_leaf_claims_reset()")).to_equal(true)
+        expect(sess_src.contains("vm_desugar_verdicts_reset()")).to_equal(true)
+        expect(hir_abort_src.contains("vm_desugar_verdicts_discard_if_dirty()")).to_equal(true)
+        expect(ret_free_src.contains("case HirExprKind.Loop(lb, _) | HirExprKind.Block(lb):")).to_equal(false)

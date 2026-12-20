@@ -1,0 +1,116 @@
+"""Binary64 Group and authored Distinct over the same configured Ready scope."""
+use std.common.binary_io.{f64_from_bits, f64_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, processing_open_configured_sosix}
+use std.gc_async_mut.processing.dataframe_f64_group_count.{processing_submit_f64_group_count_by_ready}
+use std.gc_async_mut.processing.dataframe_u32_selection.{ProcessingU32RecordSelection, processing_submit_f64_distinct_query_ready}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+
+struct Reading:
+    row: i64
+    key: f64?
+    value: text?
+
+fn project_keys(rows: [Reading]) -> [f64?]:
+    rows[.key]
+
+fn submit_distinct(ready: ProcessingReadyOperationsV1, rows: [Reading], include_missing: bool,
+        limit: i64) -> Result<ProcessingU32RecordSelection<Reading>, text>:
+    processing_submit_f64_distinct_query_ready(ready, rows, project_keys, include_missing, limit)
+
+fn key_of(row: Reading) -> f64?:
+    row.key
+
+fn value_of(row: Reading) -> text?:
+    row.value
+
+fn complete(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32):
+    assert(ticket.operation.slot == 4u32 and ticket.operation.generation == generation)
+    for attempt in 0..200000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(receipt.ticket, ticket))
+                return
+            case _: panic("binary64 result did not reach a known terminal state")
+    panic("binary64 result timed out")
+
+fn check_origin(origin: ProcessingBackendOrigin, device: ProcessingDeviceEvidence,
+        bytes: u64, vulkan: bool, expected_bytes: u64):
+    if vulkan:
+        assert(origin == ProcessingBackendOrigin.Vulkan and bytes == expected_bytes)
+        val selected = unsafe(capabilities: [ffi]):
+            vulkan_sffi_selected_device_identity_v1(vulkan_get_device()).unwrap()
+        match device:
+            case ProcessingDeviceEvidence.Vulkan(found):
+                assert(found.device_uuid == selected.device_uuid and found.driver_uuid == selected.driver_uuid)
+            case _: panic("missing strict Vulkan device origin")
+    else:
+        assert(origin == ProcessingBackendOrigin.Host and bytes == 0u64)
+        match device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: panic("CPU equality reported a device")
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    assert(vulkan or profile == ProcessingBackendProfile.CpuReference)
+    if vulkan: assert(vulkan_init())
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 91u32, generation: 1u32), 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val minus_zero = f64_from_bits(0x8000000000000000u64)
+    val nan = f64_from_bits(0x7ff8000000000042u64)
+    assert(f64_to_bits(minus_zero) == 0x8000000000000000u64 and nan != nan)
+    val keys: [f64?] = [Some(minus_zero), Some(0.0), Some(nan), Some(nan), None, Some(-3.5), Some(3.5), None]
+    var rows: [Reading] = []
+    for i in 0..keys.len():
+        val value: text? = if i == 1 or i == 3: None else: Some("")
+        rows.push(Reading(row: i, key: keys[i], value: value))
+    assert(submit_distinct(ready, rows, true, 5).unwrap_err() == "db-distinct-output-limit")
+    var distinct = submit_distinct(ready, rows, true, 6).unwrap()
+    rows[0] = Reading(row: 99, key: Some(7.0), value: None)
+    complete(ready, distinct.ticket(), 1u32)
+    val selected = distinct.take_records().unwrap()
+    assert(selected.rows.map(\entry: entry.row) == [0, 2, 3, 4, 5, 6])
+    assert(selected.completion.completion.transferred == 48u64)
+    assert(f64_to_bits(selected.rows[0].key.unwrap()) == f64_to_bits(minus_zero))
+    assert(f64_to_bits(selected.rows[1].key.unwrap()) == f64_to_bits(nan))
+    assert(f64_to_bits(selected.rows[2].key.unwrap()) == f64_to_bits(nan))
+    assert(selected.rows[3].key.is_none())
+    check_origin(selected.origin, selected.device, selected.device_readback_bytes.unwrap(), vulkan, 128u64)
+    assert(distinct.take_records().is_err())
+
+    rows[0] = Reading(row: 0, key: Some(minus_zero), value: Some(""))
+    var grouping = processing_submit_f64_group_count_by_ready(ready, rows, key_of, value_of, true, 6).unwrap()
+    rows[0] = Reading(row: 99, key: Some(7.0), value: None)
+    complete(ready, grouping.ticket(), 2u32)
+    val grouped = grouping.take().unwrap()
+    assert(grouped.groups.map(\entry: entry.first_row) == [0, 2, 3, 4, 5, 6])
+    assert(grouped.completion.completion.transferred == 168u64)
+    assert(grouped.groups[0].row_count == 2 and grouped.groups[0].value_count == 1)
+    assert(grouped.groups[3].key.is_none() and grouped.groups[3].row_count == 2)
+    assert(f64_to_bits(grouped.groups[0].key.unwrap()) == f64_to_bits(minus_zero))
+    assert(f64_to_bits(grouped.groups[1].key.unwrap()) == f64_to_bits(nan) and grouped.groups[1].row_count == 1)
+    assert(f64_to_bits(grouped.groups[2].key.unwrap()) == f64_to_bits(nan) and grouped.groups[2].row_count == 1)
+    check_origin(grouped.origin, grouped.device, grouped.device_readback_bytes.unwrap(), vulkan, 128u64)
+    assert(grouping.take().is_err())
+
+    rows[0] = Reading(row: 0, key: Some(minus_zero), value: Some(""))
+    var exclude = submit_distinct(ready, rows, false, 5).unwrap()
+    complete(ready, exclude.ticket(), 3u32)
+    val present = exclude.take_records().unwrap()
+    assert(present.rows.map(\entry: entry.row) == [0, 2, 3, 5, 6])
+    assert(present.completion.completion.transferred == 40u64)
+    check_origin(present.origin, present.device, present.device_readback_bytes.unwrap(), vulkan, 108u64)
+    assert(control.revoke() and owner.shutdown())
+    if vulkan: assert(vulkan_shutdown())
+    print("PASS binary64 Group and authored Distinct on one Ready scope with exact equality and placement")
+    0

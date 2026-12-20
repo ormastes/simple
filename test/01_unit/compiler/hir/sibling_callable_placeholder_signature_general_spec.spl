@@ -1,0 +1,89 @@
+# Generalization of sibling_callable_placeholder_signature_spec.spl:
+# nested re-export hop, generic/array parameter, enum type, and the negative
+# case (a BUILT origin must still bind the sibling callable).
+
+use std.spec.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.config.{Logger}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+describe "package-sibling callable signatures: nested, generic, enum":
+    it "skips callables reaching a placeholder through a nested facade and keeps unaffected ones":
+        val log = Logger(level: 0)
+        val leaf_src = "pub fn leaf_fn() -> i64:\n    1\n"
+        # mid facade (built) re-exports Kind from an unbuilt module
+        val mid_src = "export use ext.kinds.{{Kind}}\n"
+        val sib_src = "use mid.facade.{{Kind}}\nfn kinds(items: [Kind]) -> Option<Kind>:\n    None\nfn ok_fn(x: i64) -> i64:\n    x\nexport kinds, ok_fn\n"
+        val placeholder_src = "\n"
+        val leaf_mod = parse_full_frontend(leaf_src, "src/lib/leaf.spl", "lib.leaf", log)
+        val mid_mod = parse_full_frontend(mid_src, "src/mid/facade.spl", "mid.facade", log)
+        val sib_mod = parse_full_frontend(sib_src, "src/lib/sib.spl", "lib.sib", log)
+        val unbuilt_mod = parse_full_frontend(placeholder_src, "src/ext/kinds.spl", "ext.kinds", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["lib.leaf"] = leaf_mod
+        modules["mid.facade"] = mid_mod
+        modules["lib.sib"] = sib_mod
+        modules["ext.kinds"] = unbuilt_mod
+        val sources = [
+            SourceFile(path: "src/lib/leaf.spl", content: leaf_src, module_name: "lib.leaf"),
+            SourceFile(path: "src/mid/facade.spl", content: mid_src, module_name: "mid.facade"),
+            SourceFile(path: "src/lib/sib.spl", content: sib_src, module_name: "lib.sib"),
+            SourceFile(path: "src/ext/kinds.spl", content: placeholder_src, module_name: "ext.kinds")
+        ]
+        val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("src/lib/leaf.spl", surfaces)
+        lowering.resolve_package_sibling_symbols(leaf_mod)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.symbols.lookup_or_invalid("ok_fn").is_valid()).to_be(true)
+        expect(lowering.symbols.lookup_or_invalid("kinds").is_valid()).to_be(false)
+
+    it "still binds a sibling callable whose enum dependency comes from a built module":
+        val log = Logger(level: 0)
+        val leaf_src = "pub fn leaf_fn() -> i64:\n    1\n"
+        val ext_src = "pub enum Kind:\n    A\n    B\n"
+        val sib_src = "use ext.kinds.{{Kind}}\nfn kinds(items: [Kind]) -> Option<Kind>:\n    None\nexport kinds\n"
+        val leaf_mod = parse_full_frontend(leaf_src, "src/lib/leaf.spl", "lib.leaf", log)
+        val ext_mod = parse_full_frontend(ext_src, "src/ext/kinds.spl", "ext.kinds", log)
+        val sib_mod = parse_full_frontend(sib_src, "src/lib/sib.spl", "lib.sib", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["lib.leaf"] = leaf_mod
+        modules["lib.sib"] = sib_mod
+        modules["ext.kinds"] = ext_mod
+        val sources = [
+            SourceFile(path: "src/lib/leaf.spl", content: leaf_src, module_name: "lib.leaf"),
+            SourceFile(path: "src/lib/sib.spl", content: sib_src, module_name: "lib.sib"),
+            SourceFile(path: "src/ext/kinds.spl", content: ext_src, module_name: "ext.kinds")
+        ]
+        val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("src/lib/leaf.spl", surfaces)
+        lowering.resolve_package_sibling_symbols(leaf_mod)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.symbols.lookup_or_invalid("kinds").is_valid()).to_be(true)
+
+    it "keeps generic, builtin-container and package-sibling-typed callables next to a placeholder glob":
+        val log = Logger(level: 0)
+        val leaf_src = "pub struct LeafType:\n    v: i64\n"
+        val sib_src = "use ext.unbuilt.*\nfn g<T>(x: T) -> Result<i64, text>:\n    Ok(1)\nfn h(v: LeafType) -> Option<LeafType>:\n    None\nexport g, h\n"
+        val placeholder_src = "\n"
+        val leaf_mod = parse_full_frontend(leaf_src, "src/lib/leaf.spl", "lib.leaf", log)
+        val sib_mod = parse_full_frontend(sib_src, "src/lib/sib.spl", "lib.sib", log)
+        val unbuilt_mod = parse_full_frontend(placeholder_src, "src/ext/unbuilt.spl", "ext.unbuilt", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["lib.leaf"] = leaf_mod
+        modules["lib.sib"] = sib_mod
+        modules["ext.unbuilt"] = unbuilt_mod
+        val sources = [
+            SourceFile(path: "src/lib/leaf.spl", content: leaf_src, module_name: "lib.leaf"),
+            SourceFile(path: "src/lib/sib.spl", content: sib_src, module_name: "lib.sib"),
+            SourceFile(path: "src/ext/unbuilt.spl", content: placeholder_src, module_name: "ext.unbuilt")
+        ]
+        val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("src/lib/leaf.spl", surfaces)
+        lowering.resolve_package_sibling_symbols(leaf_mod)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.symbols.lookup_or_invalid("g").is_valid()).to_be(true)
+        expect(lowering.symbols.lookup_or_invalid("h").is_valid()).to_be(true)

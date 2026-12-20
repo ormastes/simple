@@ -1,0 +1,157 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/collection_literal_membership.spl
+# @cover src/compiler/95.interp/mir_interpreter.spl
+# @req REQ-PSC-005 REQ-PSC-006 REQ-PSC-007
+"""
+## Purpose and audience
+Differential execution of the ordered (sorted binary search) lowering of
+integer array-literal membership above the 8-key linear limit, against O0 MIR,
+for its MIR maintainers. Partial S7-I07-AC05 evidence.
+## Operator workflow
+Run: bin/simple test test/01_unit/compiler/mir_opt/collection_ordered_literal_membership_spec.spl
+## Compatibility and limitations
+Array literals only (`[..].contains(k)`); map literals keep the 8-key linear
+limit. The MIR interpreter models runtime membership for integer keys only
+(`integer_collection_model`). No native backend is exercised.
+## Verification guidance and troubleshooting
+A result "1/0" is membership 1 with no runtime membership call; "1/1" asked
+the runtime. Every probe must give the same membership at O0 and O2.
+"""
+use std.spec.*
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use app.optimize.collection_typed_plan_cli.{collection_typed_plan_options}
+
+# Unsorted, duplicated keys up to the tagged-range top edge (2^60 - 1). A
+# negative literal is a unary negation, not an integer literal, and is refused.
+val MIXED = "[40, 7, 3, 1152921504606846975, 3, 1, 0, 17, 9, 40]"
+val MIXED_PROBES: [i64] = [-1152921504606846977, -1, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 16, 17, 18, 39, 40, 41, 1152921504606846974, 1152921504606846975, 1152921504606846976, 4611686018427387904]
+val NINE = "[9, 1, 8, 2, 7, 3, 6, 4, 5]"
+val NINE_PROBES: [i64] = [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+
+struct Lowered:
+    module: MirModule
+    receipts: text
+
+fn lower(source: text, budget: text, level: text) -> Lowered:
+    val parsed = parse_full_frontend(source, "testdata/i07o.spl", "i07o", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/i07o.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    val options = collection_typed_plan_options("moderate", budget, "x86_64-unknown-linux-gnu", level).unwrap()
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(options))
+    val module = lowering.lower_module(hir)
+    Lowered(module: module, receipts: module.collection_plan_explanations.join("\n"))
+
+# Returns "<result>/<runtime membership calls>", or the interpreter error.
+fn execute(lowered: Lowered, name: text) -> text:
+    for function in lowered.module.functions.values():
+        if function.name == name:
+            var interpreter = MirInterpreter.create()
+            interpreter.integer_collection_model = true
+            val outcome = interpreter.execute_function(function)
+            if outcome.1.?:
+                return interpreter.format_error(outcome.1.unwrap())
+            return "{outcome.0 ?? -1}/{interpreter.membership_runtime_calls}"
+    "missing function"
+
+fn occurrences(report: text, needle: text) -> i64:
+    report.split(needle).len() - 1
+
+# One function per probe: p0, p1, ... each tests `literal.contains(probe)`.
+fn probe_source(literal: text, probes: [i64]) -> text:
+    var source = ""
+    var i = 0
+    for probe in probes:
+        source = source + "fn p{i}() -> i64:\n    val k: i64 = {probe}\n    if {literal}.contains(k):\n        return 1\n    0\n\n"
+        i = i + 1
+    source
+
+fn evens(count: i64) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < count:
+        parts.push((2 * i).to_text())
+        i = i + 1
+    "[" + parts.join(", ") + "]"
+
+# Compares every probe at O0 (runtime lookup) and O2 (ordered lowering).
+# Returns "" when equivalent, else the first mismatching probe.
+fn equivalence(literal: text, probes: [i64], budget: text) -> text:
+    val source = probe_source(literal, probes)
+    val original = lower(source, budget, "O0")
+    val selected = lower(source, budget, "O2")
+    var i = 0
+    for probe in probes:
+        val before = execute(original, "p{i}")
+        val after = execute(selected, "p{i}")
+        if before != "0/1" and before != "1/1":
+            return "probe {probe}: original {before}"
+        if after != before.replace("/1", "/0"):
+            return "probe {probe}: original {before}, ordered {after}"
+        i = i + 1
+    ""
+
+describe "ordered literal array membership above the linear limit":
+    it "selects and consumes the sorted binary search lowering":
+        val selected = lower(probe_source(MIXED, [3]), "4096", "O2")
+        expect(selected.receipts).to_contain("selected=ordered")
+        expect(selected.receipts).to_contain("rejected.linear=size-exceeds-linear-limit")
+        expect(selected.receipts).to_contain("typed_mir=consumed")
+        expect(selected.receipts).to_contain("lowering=sorted-binary-search")
+        expect(selected.receipts).to_contain("key_contract=admitted")
+        expect(execute(selected, "p0")).to_equal("1/0")
+
+    it "matches the original runtime lookup for every key, neighbour and edge":
+        expect(equivalence(MIXED, MIXED_PROBES, "4096")).to_equal("")
+        expect(equivalence(NINE, NINE_PROBES, "4096")).to_equal("")
+
+    it "lowers literals up to the 64-key cap":
+        expect(equivalence(evens(64), [-1, 0, 1, 62, 63, 64, 125, 126, 127], "8192")).to_equal("")
+
+    it "refuses literals above the cap and keeps the runtime lookup":
+        val over = lower(probe_source(evens(65), [4]), "8192", "O2")
+        expect(over.receipts).to_contain("key_contract=refused:literal-exceeds-64-keys")
+        expect(occurrences(over.receipts, "typed_mir=consumed")).to_equal(0)
+        expect(execute(over, "p0")).to_equal("1/1")
+
+    it "refuses unsupported key contracts above the linear limit":
+        val float_src = "fn f() -> i64:\n    val k: f64 = 1.5\n    if [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5].contains(k):\n        return 1\n    0\n"
+        val wide_src = "fn w() -> i64:\n    val k: i64 = 3\n    if [1, 2, 3, 4, 5, 6, 7, 8, 4611686018427387904].contains(k):\n        return 1\n    0\n"
+        val text_src = "fn t() -> i64:\n    val k: text = \"a\"\n    if [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", \"i\"].contains(k):\n        return 1\n    0\n"
+        val var_src = "fn v() -> i64:\n    val k: i64 = 5\n    if [k, 1, 2, 3, 4, 6, 7, 8, 9].contains(k):\n        return 1\n    0\n"
+        # A negative literal is a unary negation, so it refuses as non-literal.
+        val negative_src = "fn n() -> i64:\n    val k: i64 = -1\n    if [-1, 1, 2, 3, 4, 5, 6, 7, 8].contains(k):\n        return 1\n    0\n"
+        val refused = lower(float_src + "\n" + wide_src + "\n" + text_src + "\n" + var_src + "\n" + negative_src, "8192", "O2")
+        expect(occurrences(refused.receipts, "typed_mir=consumed")).to_equal(0)
+        expect(occurrences(refused.receipts, "selected=ordered")).to_equal(0)
+        expect(occurrences(refused.receipts, "lowering=sorted-binary-search")).to_equal(0)
+        expect(occurrences(refused.receipts, "key_contract=refused:non-literal-key-order-effect-unproved")).to_equal(2)
+        expect(execute(refused, "n")).to_equal("1/1")
+        expect(refused.receipts).to_contain("key_contract=refused:float-equality-not-canonical")
+        expect(refused.receipts).to_contain("key_contract=refused:wide-integer-boxed-equality")
+        expect(refused.receipts).to_contain("key_contract=refused:text-equality-not-modelled")
+        expect(refused.receipts).to_contain("key_contract=refused:non-literal-key-order-effect-unproved")
+        expect(execute(refused, "w")).to_equal("1/1")
+        expect(execute(refused, "v")).to_equal("1/1")
+
+    it "falls back to the original at one byte below the ordered scratch bound":
+        # Nine elements: (4 * 9 + 9) * 16 = 720 bytes of MIR scalar scratch.
+        val source = probe_source(NINE, [5])
+        val at_bound = lower(source, "720", "O2")
+        expect(at_bound.receipts).to_contain("selected=ordered")
+        expect(execute(at_bound, "p0")).to_equal("1/0")
+        val below = lower(source, "719", "O2")
+        expect(below.receipts).to_contain("memory-budget-exceeded")
+        expect(occurrences(below.receipts, "typed_mir=consumed")).to_equal(0)
+        expect(execute(below, "p0")).to_equal("1/1")
+
+    it "keeps map literals above the linear limit on the original lookup":
+        val source = "fn m() -> i64:\n    val k: i64 = 9\n    if {{1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}}.contains_key(k):\n        return 1\n    0\n"
+        val map = lower(source, "8192", "O2")
+        expect(map.receipts).to_contain("key_contract=refused:literal-exceeds-8-keys")
+        expect(occurrences(map.receipts, "typed_mir=consumed")).to_equal(0)
+        expect(execute(map, "m")).to_equal("1/1")

@@ -1,0 +1,49 @@
+#!/bin/sh
+# Exercise the shell gate's public exit codes, including tool failures.
+set -eu
+gate=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)/scripts/check/check-torch-dyn-facade-lexical-owner.shs
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+mkdir -p src/lib/common/torch tools
+file=src/lib/common/torch/dyn_ffi.spl
+printf '# empty baseline\n' > base
+printf 'extern fn rt_one()\nfn ok():\n    unsafe(capabilities: [ffi]):\n        rt_one()\n' > "$file"
+count=0
+errors=0
+
+check_verdict() {
+    want=$1
+    shift
+    case "$want" in
+        0) prefix='PASS — ' ;;
+        1) prefix='FAIL — ' ;;
+        2) prefix='ERROR — nothing was checked' ;;
+    esac
+    rc=0
+    sh "$gate" --no-selftest "$@" > out 2>&1 || rc=$?
+    last=$(tail -n 1 out)
+    count=$((count + 1))
+    case "$rc $last" in
+        "$want $prefix"*) ;;
+        *) echo "case $count expected $want, got $rc $last"; errors=$((errors + 1)) ;;
+    esac
+}
+
+check_verdict 2 --root absent --baseline base
+check_verdict 2 --root . --baseline missing
+check_verdict 0 --root . --baseline base
+printf 'fn bad():\n    rt_one()\n' >> "$file"
+check_verdict 1 --root . --baseline base
+printf '%s:rt_one:1\n' "$file" > debt
+check_verdict 0 --root . --baseline debt
+printf '# no calls\n' > "$file"
+check_verdict 1 --root . --baseline debt
+for tool in awk sed sort comm; do
+    printf '#!/bin/sh\nexit 9\n' > "tools/$tool"
+    chmod +x "tools/$tool"
+    PATH="$work/tools:$PATH" check_verdict 2 --root . --baseline base
+    rm "tools/$tool"
+done
+[ "$errors" -eq 0 ] || exit 1
+echo "PASS — $count Torch facade gate cases checked"

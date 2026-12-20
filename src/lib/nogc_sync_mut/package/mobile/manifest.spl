@@ -1,0 +1,470 @@
+#![allow(primitive_api)] # mobile package SDN manifest parser and serializer
+# Mobile Package Manifest (SDN)
+#
+# Shared SDN application manifest for unified Android and iOS packaging:
+#   application:, gui:, android:, ios:, runtime:, assets:
+#
+# Strict defaults:
+#   android.target_sdk = 36 (compileSdk=36 / targetSdk=36)
+#   android.ndk_major = 28 (NDK r28+ for 16 KB ELF alignment)
+#   android.page_size_16kb = true
+#   ios.deployment_target = "14.0"
+#   ios.xcode_major = 26 (Xcode 26+ App Store Connect minimum)
+#   runtime.execution = "aot" (static linkage)
+
+use std.io_runtime.{file_exists, file_read}
+
+struct MobileApplicationSpec:
+    id: text
+    name: text
+    version: text
+    entry: text
+
+struct MobileGuiSpec:
+    renderer: text
+    gpu: text
+    adaptive: bool
+
+struct MobileAndroidSpec:
+    min_sdk: i64
+    target_sdk: i64
+    ndk_major: i64
+    page_size_16kb: bool
+    abis: [text]
+    package_format: text
+    keystore_path: text
+    keystore_alias: text
+
+struct MobileIosSpec:
+    deployment_target: text
+    xcode_major: i64
+    architectures: [text]
+    package_format: text
+    development_team: text
+    signing_identity: text
+
+struct MobileRuntimeSpec:
+    execution: text
+    linkage: text
+    jit_enabled: bool
+    subprocess_fallback: bool
+
+struct MobilePackageManifest:
+    application: MobileApplicationSpec
+    gui: MobileGuiSpec
+    android: MobileAndroidSpec
+    ios: MobileIosSpec
+    runtime: MobileRuntimeSpec
+    assets: [text]
+
+pub fn default_mobile_manifest() -> MobilePackageManifest:
+    """Return a MobilePackageManifest populated with strict production defaults."""
+    MobilePackageManifest(
+        application: MobileApplicationSpec(
+            id: "com.simple.example",
+            name: "Simple Example",
+            version: "1.0.0",
+            entry: "src/main.spl"
+        ),
+        gui: MobileGuiSpec(
+            renderer: "native",
+            gpu: "auto",
+            adaptive: true
+        ),
+        android: MobileAndroidSpec(
+            min_sdk: 24,
+            target_sdk: 36,
+            ndk_major: 28,
+            page_size_16kb: true,
+            abis: ["arm64-v8a", "x86_64"],
+            package_format: "aab",
+            keystore_path: "",
+            keystore_alias: ""
+        ),
+        ios: MobileIosSpec(
+            deployment_target: "14.0",
+            xcode_major: 26,
+            architectures: ["arm64"],
+            package_format: "ipa",
+            development_team: "",
+            signing_identity: ""
+        ),
+        runtime: MobileRuntimeSpec(
+            execution: "aot",
+            linkage: "static",
+            jit_enabled: false,
+            subprocess_fallback: false
+        ),
+        assets: []
+    )
+
+pub fn parse_mobile_manifest_file(path: text) -> Result<MobilePackageManifest, text>:
+    """Read and parse a mobile SDN manifest file from disk."""
+    if path.trim() == "":
+        return Err("Manifest path cannot be empty")
+    if not file_exists(path):
+        return Err("Mobile manifest not found: {path}")
+    val content = file_read(path)
+    parse_mobile_manifest_string(content)
+
+pub fn parse_mobile_manifest_string(content: text) -> Result<MobilePackageManifest, text>:
+    """Parse a shared mobile SDN manifest string with strict defaults."""
+    if content.trim() == "":
+        return Err("Mobile manifest content is empty")
+
+    val defaults = default_mobile_manifest()
+    var has_application_section = false
+    var app_id = ""
+    var app_name = defaults.application.name
+    var app_version = defaults.application.version
+    var app_entry = ""
+
+    var gui_renderer = defaults.gui.renderer
+    var gui_gpu = defaults.gui.gpu
+    var gui_adaptive = defaults.gui.adaptive
+
+    var android_min_sdk = defaults.android.min_sdk
+    var android_target_sdk = defaults.android.target_sdk
+    var android_ndk_major = defaults.android.ndk_major
+    var android_page_16kb = defaults.android.page_size_16kb
+    var android_abis = defaults.android.abis
+    var android_package = defaults.android.package_format
+    var android_keystore = defaults.android.keystore_path
+    var android_alias = defaults.android.keystore_alias
+
+    var ios_deploy_target = defaults.ios.deployment_target
+    var ios_xcode_major = defaults.ios.xcode_major
+    var ios_archs = defaults.ios.architectures
+    var ios_package = defaults.ios.package_format
+    var ios_team = defaults.ios.development_team
+    var ios_identity = defaults.ios.signing_identity
+
+    var rt_execution = defaults.runtime.execution
+    var rt_linkage = defaults.runtime.linkage
+    var rt_jit = defaults.runtime.jit_enabled
+    var rt_subprocess = defaults.runtime.subprocess_fallback
+
+    var assets: [text] = []
+    var section = ""
+
+    val lines = content.split("\n")
+    for raw_line in lines:
+        val cleaned = _strip_comment(raw_line)
+        val trimmed = cleaned.trim()
+        if trimmed == "":
+            continue
+
+        val indent = _leading_spaces(raw_line)
+        if indent == 0 and trimmed.ends_with(":"):
+            section = trimmed.substring(0, trimmed.byte_len() - 1).trim()
+            if section == "application":
+                has_application_section = true
+            continue
+
+        if section == "":
+            return Err("Manifest key outside top-level section: {trimmed}")
+
+        val sep = trimmed.find(":")
+        if sep < 0:
+            if section == "assets" and trimmed.starts_with("- "):
+                val item = _strip_quotes(trimmed.substring(2).trim())
+                if item != "":
+                    assets.push(item)
+                continue
+            return Err("Expected 'key: value' inside section '{section}': {trimmed}")
+
+        val key = trimmed.substring(0, sep).trim()
+        val raw_val = trimmed.substring(sep + 1).trim()
+        val val_unquoted = _strip_quotes(raw_val)
+
+        if section == "application":
+            if key == "id":
+                app_id = val_unquoted
+            elif key == "name":
+                app_name = val_unquoted
+            elif key == "version":
+                app_version = val_unquoted
+            elif key == "entry":
+                app_entry = val_unquoted
+            else:
+                return Err("Unknown key '{key}' in section 'application'")
+        elif section == "gui":
+            if key == "renderer":
+                gui_renderer = val_unquoted
+            elif key == "gpu":
+                gui_gpu = val_unquoted
+            elif key == "adaptive":
+                val (ok, bval) = _parse_bool(val_unquoted)
+                if not ok:
+                    return Err("Invalid boolean for gui.adaptive: {raw_val}")
+                gui_adaptive = bval
+            else:
+                return Err("Unknown key '{key}' in section 'gui'")
+        elif section == "android":
+            if key == "min_sdk":
+                val (ok, ival) = _parse_i64(val_unquoted)
+                if not ok:
+                    return Err("Invalid integer for android.min_sdk: {raw_val}")
+                android_min_sdk = ival
+            elif key == "target_sdk":
+                val (ok, ival) = _parse_i64(val_unquoted)
+                if not ok:
+                    return Err("Invalid integer for android.target_sdk: {raw_val}")
+                android_target_sdk = ival
+            elif key == "ndk_major":
+                val (ok, ival) = _parse_i64(val_unquoted)
+                if not ok:
+                    return Err("Invalid integer for android.ndk_major: {raw_val}")
+                android_ndk_major = ival
+            elif key == "page_size_16kb":
+                val (ok, bval) = _parse_bool(val_unquoted)
+                if not ok:
+                    return Err("Invalid boolean for android.page_size_16kb: {raw_val}")
+                android_page_16kb = bval
+            elif key == "abis":
+                val (ok, arr) = _parse_inline_array(raw_val)
+                if not ok:
+                    return Err("Invalid list for android.abis: {raw_val}")
+                android_abis = arr
+            elif key == "package":
+                android_package = val_unquoted
+            elif key == "keystore_path":
+                android_keystore = val_unquoted
+            elif key == "keystore_alias":
+                android_alias = val_unquoted
+            else:
+                return Err("Unknown key '{key}' in section 'android'")
+        elif section == "ios":
+            if key == "deployment_target":
+                ios_deploy_target = val_unquoted
+            elif key == "xcode_major":
+                val (ok, ival) = _parse_i64(val_unquoted)
+                if not ok:
+                    return Err("Invalid integer for ios.xcode_major: {raw_val}")
+                ios_xcode_major = ival
+            elif key == "architectures":
+                val (ok, arr) = _parse_inline_array(raw_val)
+                if not ok:
+                    return Err("Invalid list for ios.architectures: {raw_val}")
+                ios_archs = arr
+            elif key == "package":
+                ios_package = val_unquoted
+            elif key == "development_team":
+                ios_team = val_unquoted
+            elif key == "signing_identity":
+                ios_identity = val_unquoted
+            else:
+                return Err("Unknown key '{key}' in section 'ios'")
+        elif section == "runtime":
+            if key == "execution":
+                rt_execution = val_unquoted
+            elif key == "linkage":
+                rt_linkage = val_unquoted
+            elif key == "jit_enabled":
+                val (ok, bval) = _parse_bool(val_unquoted)
+                if not ok:
+                    return Err("Invalid boolean for runtime.jit_enabled: {raw_val}")
+                rt_jit = bval
+            elif key == "subprocess_fallback":
+                val (ok, bval) = _parse_bool(val_unquoted)
+                if not ok:
+                    return Err("Invalid boolean for runtime.subprocess_fallback: {raw_val}")
+                rt_subprocess = bval
+            else:
+                return Err("Unknown key '{key}' in section 'runtime'")
+        elif section == "assets":
+            if key == "paths":
+                val (ok, arr) = _parse_inline_array(raw_val)
+                if not ok:
+                    return Err("Invalid list for assets.paths: {raw_val}")
+                assets = arr
+            else:
+                return Err("Unknown key '{key}' in section 'assets'")
+        else:
+            return Err("Unknown manifest section '{section}'")
+
+    if not has_application_section:
+        return Err("Missing required 'application:' section in mobile manifest")
+    if app_id.trim() == "":
+        return Err("Missing required 'application.id' in mobile manifest")
+    if app_name.trim() == "":
+        return Err("Missing required 'application.name' in mobile manifest")
+    if app_version.trim() == "":
+        return Err("Missing required 'application.version' in mobile manifest")
+    if app_entry.trim() == "":
+        return Err("Missing required 'application.entry' in mobile manifest")
+
+    Ok(MobilePackageManifest(
+        application: MobileApplicationSpec(
+            id: app_id,
+            name: app_name,
+            version: app_version,
+            entry: app_entry
+        ),
+        gui: MobileGuiSpec(
+            renderer: gui_renderer,
+            gpu: gui_gpu,
+            adaptive: gui_adaptive
+        ),
+        android: MobileAndroidSpec(
+            min_sdk: android_min_sdk,
+            target_sdk: android_target_sdk,
+            ndk_major: android_ndk_major,
+            page_size_16kb: android_page_16kb,
+            abis: android_abis,
+            package_format: android_package,
+            keystore_path: android_keystore,
+            keystore_alias: android_alias
+        ),
+        ios: MobileIosSpec(
+            deployment_target: ios_deploy_target,
+            xcode_major: ios_xcode_major,
+            architectures: ios_archs,
+            package_format: ios_package,
+            development_team: ios_team,
+            signing_identity: ios_identity
+        ),
+        runtime: MobileRuntimeSpec(
+            execution: rt_execution,
+            linkage: rt_linkage,
+            jit_enabled: rt_jit,
+            subprocess_fallback: rt_subprocess
+        ),
+        assets: assets
+    ))
+
+pub fn serialize_mobile_manifest(manifest: MobilePackageManifest) -> text:
+    """Serialize a MobilePackageManifest to canonical SDN format."""
+    var lines: [text] = []
+    lines.push("application:")
+    lines.push("    id: {manifest.application.id}")
+    lines.push("    name: {manifest.application.name}")
+    lines.push("    version: {manifest.application.version}")
+    lines.push("    entry: {manifest.application.entry}")
+    lines.push("")
+    lines.push("gui:")
+    lines.push("    renderer: {manifest.gui.renderer}")
+    lines.push("    gpu: {manifest.gui.gpu}")
+    lines.push("    adaptive: {_bool_text(manifest.gui.adaptive)}")
+    lines.push("")
+    lines.push("android:")
+    lines.push("    min_sdk: {manifest.android.min_sdk}")
+    lines.push("    target_sdk: {manifest.android.target_sdk}")
+    lines.push("    ndk_major: {manifest.android.ndk_major}")
+    lines.push("    page_size_16kb: {_bool_text(manifest.android.page_size_16kb)}")
+    lines.push("    abis: {_format_inline_array(manifest.android.abis)}")
+    lines.push("    package: {manifest.android.package_format}")
+    if manifest.android.keystore_path != "":
+        lines.push("    keystore_path: {manifest.android.keystore_path}")
+    if manifest.android.keystore_alias != "":
+        lines.push("    keystore_alias: {manifest.android.keystore_alias}")
+    lines.push("")
+    lines.push("ios:")
+    lines.push("    deployment_target: \"{manifest.ios.deployment_target}\"")
+    lines.push("    xcode_major: {manifest.ios.xcode_major}")
+    lines.push("    architectures: {_format_inline_array(manifest.ios.architectures)}")
+    lines.push("    package: {manifest.ios.package_format}")
+    if manifest.ios.development_team != "":
+        lines.push("    development_team: {manifest.ios.development_team}")
+    if manifest.ios.signing_identity != "":
+        lines.push("    signing_identity: \"{manifest.ios.signing_identity}\"")
+    lines.push("")
+    lines.push("runtime:")
+    lines.push("    execution: {manifest.runtime.execution}")
+    lines.push("    linkage: {manifest.runtime.linkage}")
+    lines.push("    jit_enabled: {_bool_text(manifest.runtime.jit_enabled)}")
+    lines.push("    subprocess_fallback: {_bool_text(manifest.runtime.subprocess_fallback)}")
+
+    if not manifest.assets.is_empty():
+        lines.push("")
+        lines.push("assets:")
+        lines.push("    paths: {_format_inline_array(manifest.assets)}")
+
+    lines.join("\n") + "\n"
+
+fn _bool_text(v: bool) -> text:
+    if v: "true" else: "false"
+
+fn _format_inline_array(items: [text]) -> text:
+    if items.is_empty():
+        return "[]"
+    "[" + items.join(", ") + "]"
+
+fn _leading_spaces(s: text) -> i64:
+    var count = 0
+    for ch in s:
+        if ch == " ":
+            count = count + 1
+        else:
+            break
+    count
+
+fn _strip_comment(line: text) -> text:
+    var in_double = false
+    var in_single = false
+    var i = 0
+    val n = line.len()
+    while i < n:
+        val ch = line[i:i + 1]
+        if ch == "\"" and not in_single:
+            in_double = not in_double
+        elif ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == "#" and not in_double and not in_single:
+            return line[0:i]
+        i = i + 1
+    line
+
+fn _strip_quotes(s: text) -> text:
+    val trimmed = s.trim()
+    if trimmed.len() >= 2:
+        if trimmed.starts_with("\"") and trimmed.ends_with("\""):
+            return trimmed[1:trimmed.len() - 1]
+        if trimmed.starts_with("'") and trimmed.ends_with("'"):
+            return trimmed[1:trimmed.len() - 1]
+    trimmed
+
+fn _parse_bool(s: text) -> (bool, bool):
+    val low = s.trim().lower()
+    if low == "true":
+        return (true, true)
+    if low == "false":
+        return (true, false)
+    (false, false)
+
+fn _parse_i64(s: text) -> (bool, i64):
+    val trimmed = s.trim()
+    if trimmed == "":
+        return (false, 0)
+    var start = 0
+    var neg = false
+    if trimmed.starts_with("-"):
+        neg = true
+        start = 1
+    if start >= trimmed.len():
+        return (false, 0)
+    var i = start
+    while i < trimmed.len():
+        val ch = trimmed[i:i + 1]
+        if ch < "0" or ch > "9":
+            return (false, 0)
+        i = i + 1
+    # Every character was checked above; `.to_int()` is a raw i64, not an Option.
+    val v = trimmed.to_int() ?? 0
+    if neg and v > 0:
+        return (true, -v)
+    (true, v)
+
+fn _parse_inline_array(raw: text) -> (bool, [text]):
+    val trimmed = raw.trim()
+    if not trimmed.starts_with("[") or not trimmed.ends_with("]"):
+        return (false, [])
+    val inner = trimmed[1:trimmed.len() - 1].trim()
+    if inner == "":
+        return (true, [])
+    var out: [text] = []
+    for part in inner.split(","):
+        val item = _strip_quotes(part.trim())
+        if item != "":
+            out.push(item)
+    (true, out)

@@ -1,0 +1,250 @@
+# Pure-Simple zero-rt source/symbol verifier and paired statistical budget gates (Wave-2).
+# Lives in std.common.rt_hal.migration with zero upward or back-edge imports.
+
+@allow(primitive_api)  # reason: source scan summary reports match counts and clean boolean status
+pub struct LegacyRtSourceScanV2:
+    clean: bool
+    match_count: i64
+    lines_scanned: i64
+    matches: [text]
+
+@allow(primitive_api)  # reason: symbol table scan reports line/symbol counts and clean boolean status
+pub struct NmSymbolScanV2:
+    clean: bool
+    lines_scanned: i64
+    legacy_rt_count: i64
+    offending_symbols: [text]
+
+@allow(primitive_api)  # reason: paired UCB95 benchmark verdict reports integer ppm statistics and sample count
+pub struct PairedBenchVerdictV2:
+    n_pairs: i64
+    mean_ppm: i64
+    se_ppm: i64
+    ucb95_ppm: i64
+    verdict: text
+
+@allow(primitive_api)  # reason: resource budget input tracks explicit byte, nanosecond, and KiB measurements
+pub struct BudgetGateInputV2:
+    executable_bytes: i64
+    required_library_bytes: i64
+    cpu_p95_ns: i64
+    peak_tree_kib: i64
+    cold_build_ns: i64
+    warm_build_ns: i64
+
+@allow(primitive_api)  # reason: budget gate result exposes boolean pass status and per-gate failure list
+pub struct BudgetGateResultV2:
+    passed: bool
+    verdict: text
+    failed_gates: [text]
+
+fn _strip_inline_comment_outside_quotes_v2(line: text) -> text:
+    var in_quotes = false
+    var escaped = false
+    var i: i64 = 0
+    while i < line.byte_len():
+        val ch = line.substring(i, i + 1)
+        if escaped:
+            escaped = false
+        elif ch == "\\" and in_quotes:
+            escaped = true
+        elif ch == "\"":
+            in_quotes = not in_quotes
+        elif ch == "#" and not in_quotes:
+            return line.substring(0, i)
+        i = i + 1
+    line
+
+pub fn scan_source_zero_legacy_rt_v2(source_text: text) -> LegacyRtSourceScanV2:
+    var matches: [text] = []
+    var lines_scanned: i64 = 0
+    var line_no: i64 = 0
+    for raw_line in source_text.split("\n"):
+        line_no = line_no + 1
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val code = _strip_inline_comment_outside_quotes_v2(trimmed).trim()
+        if code == "":
+            continue
+        lines_scanned = lines_scanned + 1
+        if code.contains("extern fn rt_"):
+            matches.push("line {line_no}: extern fn rt_")
+        elif code.contains("pub fn rt_"):
+            matches.push("line {line_no}: pub fn rt_")
+        elif code.starts_with("fn rt_") or code.contains(" fn rt_"):
+            matches.push("line {line_no}: fn rt_")
+        if code.contains("\"rt_"):
+            matches.push("line {line_no}: \"rt_")
+    LegacyRtSourceScanV2(
+        clean: matches.len() == 0,
+        match_count: matches.len(),
+        lines_scanned: lines_scanned,
+        matches: matches
+    )
+
+fn _split_whitespace_v2(line: text) -> [text]:
+    var tokens: [text] = []
+    var cur = ""
+    var i: i64 = 0
+    while i < line.byte_len():
+        val ch = line.substring(i, i + 1)
+        if ch == " " or ch == "\t" or ch == "\r":
+            if cur != "":
+                tokens.push(cur)
+                cur = ""
+        else:
+            cur = cur + ch
+        i = i + 1
+    if cur != "":
+        tokens.push(cur)
+    tokens
+
+fn _strip_object_prefix_v2(token: text) -> text:
+    val parts = token.split(":")
+    parts[parts.len() - 1]
+
+fn _is_legacy_rt_symbol_v2(raw_sym: text) -> bool:
+    var s = _strip_object_prefix_v2(raw_sym.trim())
+    if s == "":
+        return false
+    val at_parts = s.split("@")
+    s = at_parts[0]
+    if s.starts_with("__imp__rt_"):
+        return true
+    if s.starts_with("__imp_rt_"):
+        return true
+    if s.starts_with("_rt_"):
+        return true
+    if s.starts_with("rt_"):
+        return true
+    false
+
+pub fn verify_nm_symbol_table_zero_rt_v2(nm_text: text) -> Result<NmSymbolScanV2, text>:
+    var offending: [text] = []
+    var lines_scanned: i64 = 0
+    for raw_line in nm_text.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#") or line.ends_with(":"):
+            continue
+        lines_scanned = lines_scanned + 1
+        if line.contains("|"):
+            val pipe_parts = line.split("|")
+            val head_tokens = _split_whitespace_v2(pipe_parts[0])
+            if head_tokens.len() == 1 and _is_legacy_rt_symbol_v2(head_tokens[0]):
+                val hsym = _strip_object_prefix_v2(head_tokens[0])
+                if not offending.contains(hsym):
+                    offending.push(hsym)
+            val tail_tokens = _split_whitespace_v2(pipe_parts[pipe_parts.len() - 1])
+            if tail_tokens.len() > 0 and _is_legacy_rt_symbol_v2(tail_tokens[0]):
+                val tsym = _strip_object_prefix_v2(tail_tokens[0])
+                if not offending.contains(tsym):
+                    offending.push(tsym)
+            continue
+        val tokens = _split_whitespace_v2(line)
+        if tokens.len() == 0:
+            continue
+        val sym = _strip_object_prefix_v2(tokens[tokens.len() - 1])
+        if _is_legacy_rt_symbol_v2(sym) and not offending.contains(sym):
+            offending.push(sym)
+    if offending.len() > 0:
+        return Err("ERR_LEGACY_RT_SYMBOL_PRESENT: found {offending.len()} legacy rt_* symbol(s): " + offending.join(", "))
+    Ok(NmSymbolScanV2(
+        clean: true,
+        lines_scanned: lines_scanned,
+        legacy_rt_count: 0,
+        offending_symbols: []
+    ))
+
+fn _isqrt_newton_v2(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    var x: i64 = n
+    var y: i64 = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    x
+
+fn _ratio_ppm_v2(base_val: i64, cand_val: i64) -> i64:
+    if cand_val <= 1000000000000:
+        return (cand_val * 1000000) / base_val
+    val scaled_base = if base_val / 1000 > 0: base_val / 1000 else: 1
+    val scaled_cand = cand_val / 1000
+    (scaled_cand * 1000000) / scaled_base
+
+@allow(unnamed_duplicate_typed_args)  # reason: paired comparison takes baseline and candidate timing arrays in positional order
+pub fn compute_paired_ucb95_ratio_v2(baseline_ns: [i64], candidate_ns: [i64]) -> Result<PairedBenchVerdictV2, text>:
+    if baseline_ns.len() != candidate_ns.len():
+        return Err("ERR_PAIRED_LENGTH_MISMATCH: baseline len {baseline_ns.len()} != candidate len {candidate_ns.len()}")
+    val n: i64 = baseline_ns.len()
+    if n < 10:
+        return Err("ERR_INSUFFICIENT_SAMPLES: paired UCB95 requires at least 10 samples, got {n}")
+    var ratios: [i64] = []
+    var sum_ppm: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = baseline_ns[i]
+        val c = candidate_ns[i]
+        if b <= 0 or c <= 0:
+            return Err("ERR_NON_POSITIVE_SAMPLE: baseline and candidate timings must be > 0 at pair {i}")
+        val r = _ratio_ppm_v2(b, c)
+        ratios.push(r)
+        sum_ppm = sum_ppm + r
+        i = i + 1
+    val mean_ppm: i64 = sum_ppm / n
+    var sum_sq: i64 = 0
+    for r in ratios:
+        val diff = r - mean_ppm
+        sum_sq = sum_sq + (diff * diff)
+    val denom: i64 = n * (n - 1)
+    val se_var: i64 = sum_sq / denom
+    val se_ppm: i64 = _isqrt_newton_v2(se_var)
+    val ucb95_ppm: i64 = mean_ppm + (1645 * se_ppm) / 1000
+    val verdict = if ucb95_ppm <= 1000000:
+        "PASS"
+    elif mean_ppm <= 1000000:
+        "INCONCLUSIVE"
+    else:
+        "REGRESSED"
+    Ok(PairedBenchVerdictV2(
+        n_pairs: n,
+        mean_ppm: mean_ppm,
+        se_ppm: se_ppm,
+        ucb95_ppm: ucb95_ppm,
+        verdict: verdict
+    ))
+
+fn _budget_gate_failure_v2(gate_name: text, base_val: i64, cand_val: i64) -> text:
+    if base_val < 0 or cand_val < 0:
+        return gate_name + ":invalid_negative"
+    if cand_val > base_val:
+        return gate_name
+    ""
+
+@allow(unnamed_duplicate_typed_args)  # reason: budget gate compares baseline and candidate inputs in positional order
+pub fn verify_separate_budget_gates_v2(base: BudgetGateInputV2, cand: BudgetGateInputV2) -> BudgetGateResultV2:
+    var failed: [text] = []
+    val g1 = _budget_gate_failure_v2("executable_bytes", base.executable_bytes, cand.executable_bytes)
+    if g1 != "": failed.push(g1)
+    val g2 = _budget_gate_failure_v2("required_library_bytes", base.required_library_bytes, cand.required_library_bytes)
+    if g2 != "": failed.push(g2)
+    val g3 = _budget_gate_failure_v2("cpu_p95_ns", base.cpu_p95_ns, cand.cpu_p95_ns)
+    if g3 != "": failed.push(g3)
+    val g4 = _budget_gate_failure_v2("peak_tree_kib", base.peak_tree_kib, cand.peak_tree_kib)
+    if g4 != "": failed.push(g4)
+    val g5 = _budget_gate_failure_v2("cold_build_ns", base.cold_build_ns, cand.cold_build_ns)
+    if g5 != "": failed.push(g5)
+    val g6 = _budget_gate_failure_v2("warm_build_ns", base.warm_build_ns, cand.warm_build_ns)
+    if g6 != "": failed.push(g6)
+    val ok = failed.len() == 0
+    val verdict = if ok: "PASS" else: "FAIL"
+    BudgetGateResultV2(
+        passed: ok,
+        verdict: verdict,
+        failed_gates: failed
+    )
+
+export LegacyRtSourceScanV2, NmSymbolScanV2, PairedBenchVerdictV2, BudgetGateInputV2, BudgetGateResultV2
+export scan_source_zero_legacy_rt_v2, verify_nm_symbol_table_zero_rt_v2
+export compute_paired_ucb95_ratio_v2, verify_separate_budget_gates_v2

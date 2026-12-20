@@ -1,0 +1,123 @@
+"""SOSIX acceptance for the exact CPU two-slot Tile GEMM schedule."""
+
+use std.spec.*
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{SOSIX_OPERATION_COMPLETED}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileOutputRegion}
+use std.gc_async_mut.gpu.tile.{gemm_region_ready, gemm_region_two_slot_ready_cpu, matrix_f16_bits}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn take_terminal(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32) -> ProcessingSosixResult:
+    expect(ticket.operation.slot).to_equal(3u32)
+    expect(ticket.operation.generation).to_equal(generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(completion):
+            expect(processing_tickets_match(completion.ticket, ticket)).to_equal(true)
+            expect(completion.completion.terminal_state).to_equal(SOSIX_OPERATION_COMPLETED)
+        case _: fail("Tile operation was not observed terminal")
+    val result = ready.take_result(ticket).unwrap()
+    expect(processing_tickets_match(result.completion.ticket, ticket)).to_equal(true)
+    expect(ready.observe(ticket).is_err()).to_equal(true)
+    expect(ready.take_result(ticket).is_err()).to_equal(true)
+    result
+
+fn gemm_bits(result: ProcessingSosixResult, rows: i64, cols: i64) -> [u32]:
+    match result.output:
+        case ProcessingCpuOutput.TileGemm(gemm):
+            expect(gemm.rows).to_equal(rows)
+            expect(gemm.cols).to_equal(cols)
+            expect(gemm.values.len()).to_equal(rows * cols)
+            var bits: [u32] = []
+            for value in gemm.values:
+                bits.push(f32_to_bits(value))
+            bits
+        case _:
+            fail("Tile operation returned the wrong typed output")
+            []
+
+fn expect_cpu_receipt(result: ProcessingSosixResult, origin: ProcessingBackendOrigin, bytes: u64):
+    expect(result.origin).to_equal(origin)
+    expect(result.completion.completion.transferred).to_equal(bytes)
+    expect(result.device_readback_bytes).to_equal(Some(0u64))
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: fail("a CPU Tile result has device evidence")
+
+describe "Prepared two-slot Tile panel pipeline":
+    it "runs the exact schedule on CPU, matches scalar GEMM and retires the ready ticket":
+        # @req TILE-02 TILE-06 PX-01 PX-04 PX-07
+        step("Open one CPU SOSIX ready scope and prepare odd K with a strided, selected output rectangle")
+        val session = SosixCapabilityRef(slot: 73u32, generation: 1u32)
+        val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 3u32).unwrap()
+        val control = processing_ready_direct_v1(owner).unwrap()
+        val ready = control.operations
+        val one = 0x3c00u16
+        val two = 0x4000u16
+        val pad = 0x7e55u16
+        val left = ProcessingTileF16View(values: [pad, one, one, one, one, one, pad, two, two, two, two, two, pad],
+            rows: 2, cols: 5, offset: 1, row_stride: 6)
+        val right = matrix_f16_bits([one, one, one, one, one, one, one, one, one, one], 5, 2)
+        val region = ProcessingTileOutputRegion(row: 1, col: 0, rows: 1, cols: 2)
+        val invalid = gemm_region_two_slot_ready_cpu(ready, left, right, region, inner_step: 0)
+        expect(invalid.unwrap_err()).to_equal("tile-gemm-invalid-tile")
+        # The entire output would fit the scalar route, but the paired slots
+        # and fragment cannot fit its local budget at this exact tile size.
+        var axis: [u16] = []
+        for index in 0..4096:
+            axis.push(one)
+        val tall = matrix_f16_bits(axis, 4096, 1)
+        val wide = matrix_f16_bits(axis, 1, 4096)
+        val too_large = ProcessingTileOutputRegion(row: 0, col: 0, rows: 4096, cols: 4096)
+        val limited = gemm_region_two_slot_ready_cpu(ready, tall, wide, too_large,
+            tile_rows: 4096, tile_cols: 4096, inner_step: 1)
+        expect(limited.unwrap_err()).to_equal("tile-panel-storage-limit")
+
+        step("Run two slots and the ordinary GEMM as separate operations against the same scope")
+        val two_slot = gemm_region_two_slot_ready_cpu(ready, left, right, region, relu: true,
+            tile_rows: 2, tile_cols: 1, inner_step: 2).unwrap()
+        val result = take_terminal(ready, two_slot, 1u32)
+        expect_cpu_receipt(result, ProcessingBackendOrigin.Host, 8u64)
+        val ordinary = gemm_region_ready(ready, left, right, region, relu: true,
+            tile_rows: 2, tile_cols: 1, inner_step: 2).unwrap()
+        val scalar = take_terminal(ready, ordinary, 2u32)
+        expect(gemm_bits(result, 1, 2)).to_equal(gemm_bits(scalar, 1, 2))
+        expect(gemm_bits(result, 1, 2)).to_equal([0x41200000u32, 0x41200000u32])
+
+        step("Distinguish zero K with a shaped result from an empty output rectangle")
+        val k0_left = matrix_f16_bits([], 2, 0)
+        val k0_right = matrix_f16_bits([], 0, 2)
+        val k0 = gemm_region_two_slot_ready_cpu(ready, k0_left, k0_right, region, inner_step: 2).unwrap()
+        val shaped = take_terminal(ready, k0, 3u32)
+        expect_cpu_receipt(shaped, ProcessingBackendOrigin.Host, 8u64)
+        expect(gemm_bits(shaped, 1, 2)).to_equal([0u32, 0u32])
+        val empty = ProcessingTileOutputRegion(row: 2, col: 0, rows: 0, cols: 2)
+        val no_work = gemm_region_two_slot_ready_cpu(ready, left, right, empty, inner_step: 2).unwrap()
+        val no_result = take_terminal(ready, no_work, 4u32)
+        expect_cpu_receipt(no_result, ProcessingBackendOrigin.NoWork, 0u64)
+        expect(gemm_bits(no_result, 0, 2)).to_equal([])
+        expect(control.revoke()).to_equal(true)
+        expect(owner.shutdown()).to_equal(true)
+
+    it "refuses unadmitted two-slot geometry and the unsupported CUDA hybrid route before device work":
+        # @req TILE-06 PX-02
+        step("Attempt the logical schedule using lazy CUDA owners")
+        val session = SosixCapabilityRef(slot: 74u32, generation: 1u32)
+        val matrix = matrix_f16_bits([0x3c00u16], 1, 1)
+        val region = ProcessingTileOutputRegion(row: 0, col: 0, rows: 1, cols: 1)
+        for profile in [ProcessingBackendProfile.CudaStrict, ProcessingBackendProfile.CudaHybrid]:
+            val owner = ConfiguredSosixProcessingExecutor.open(session, profile, 3u32).unwrap()
+            val control = processing_ready_direct_v1(owner).unwrap()
+            val rejected = gemm_region_two_slot_ready_cpu(control.operations, matrix, matrix, region, inner_step: 2)
+            val reason = if profile == ProcessingBackendProfile.CudaStrict: "tile-two-slot-schedule-unsupported"
+                else: "processing-tile-two-slot-cpu-reference-required"
+            expect(rejected.unwrap_err()).to_equal(reason)
+            expect(control.revoke()).to_equal(true)
+            expect(owner.shutdown()).to_equal(true)

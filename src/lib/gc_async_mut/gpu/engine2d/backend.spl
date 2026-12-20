@@ -1,0 +1,245 @@
+# 2D Engine backend traits.
+
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
+
+class Engine2DReadback:
+    pixels: [u32]
+    source: text
+    backend_handle: i64
+    device_identity: i64
+    pixel_count: i64
+    checksum: i64
+
+# reason: predicate over the canonical backend key every Engine2D owner already carries as text
+@allow(primitive_api)
+pub fn engine2d_readback_pixels_are_callers(backend_name: text) -> bool:
+    """True when a readback from this backend hands its caller a fresh array.
+
+    Only then may a caller release a frame it is done with. Listed are the
+    backends whose release has been run under
+    `SIMPLE_ARRAY_FREE_QUARANTINE=1`: software and cpu snapshot their buffer
+    on a full readback (`read_pixels` / `read_pixels_with_source`; their
+    `read_pixels_damaged` returns the mirror itself, so a damaged-readback
+    frame must never be released),
+    Vulkan never hands out its host mirror (`_mirror_pixels_for_caller`), and
+    DirectX downloads into a fresh caller-owned `[u32]` via `dx_sffi_download_u32s`.
+    """
+    backend_name == "software" or backend_name == "cpu" or backend_name == "vulkan" or backend_name == "directx"
+
+fn engine2d_readback(pixels: [u32], source: text) -> Engine2DReadback:
+    engine2d_readback_with_handle(pixels, source, 0)
+
+fn engine2d_readback_with_handle(pixels: [u32], source: text, backend_handle: i64) -> Engine2DReadback:
+    engine2d_readback_with_identity(pixels, source, backend_handle, 0)
+
+pub fn engine2d_readback_with_identity(pixels: [u32], source: text, backend_handle: i64, device_identity: i64) -> Engine2DReadback:
+    engine2d_readback_rows(pixels, 0, source, backend_handle, device_identity)
+
+# reason: pixels are a packed ARGB frame; row_len is a pixel count, handle and identity are opaque backend ids.
+# @allow(primitive_api)
+pub fn engine2d_readback_rows(pixels: [u32], row_len: i64, source: text, backend_handle: i64, device_identity: i64) -> Engine2DReadback:
+    """Readback of a surface whose rows are `row_len` pixels (0 = unknown)."""
+    Engine2DReadback(pixels: pixels, source: source, backend_handle: backend_handle, device_identity: device_identity, pixel_count: pixels.len().to_i64(), checksum: engine2d_pixel_checksum(pixels, row_len))
+
+# reason: pixels are a packed ARGB frame and row_len a pixel count; the result is the existing i64 readback checksum.
+# @allow(primitive_api)
+pub fn engine2d_pixel_checksum(pixels: [u32], row_len: i64) -> i64:
+    """(sum of pixels) mod 2147483647, exactly.
+
+    Each pixel is below 2^32, so the i64 sum cannot overflow below 2^31
+    pixels and one final reduction equals reducing per pixel. The sum is
+    taken per row (row_len pixels; 256 when the width is unknown) and per
+    256-pixel block, because the interpreter pays ~0.33 us per summed pixel
+    and surfaces repeat themselves: a row equal to the row above reuses that
+    row's sum, a block equal to the block above reuses that block's sum,
+    and a flat block is value * count. 3600x3040 catalog frame: 3.5 s ->
+    ~0.7 s with the width, ~1.3 s without.
+
+    Compiled lanes sum the pixels in one pass instead: the row and block
+    route copies every row into a fresh array and slices every block, and
+    the seed JIT frees none of them -- 2.2 frames of array capacity per
+    readback (17.7 MB at 1280x800, every frame of a retained GUI window).
+    doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md
+    """
+    val total = pixels.len()
+    if not heap_arrays_owned_by_value():
+        var flat: i64 = 0
+        var i: i64 = 0
+        # Eight pixels per iteration: the same sum (i64 addition of values
+        # below 2^32 is exact in any order), 1.85x faster under the seed JIT
+        # (921,600 pixels: 1340 -> 725 us), which pays per loop iteration.
+        val unrolled_end = total - (total % 8)
+        while i < unrolled_end:  # cpu-lane-loop-ok: compiled one-pass sum, no allocation
+            flat = flat + (pixels[i] as i64) + (pixels[i + 1] as i64) + (pixels[i + 2] as i64) + (pixels[i + 3] as i64) + (pixels[i + 4] as i64) + (pixels[i + 5] as i64) + (pixels[i + 6] as i64) + (pixels[i + 7] as i64)
+            i = i + 8
+        while i < total:  # cpu-lane-loop-ok: the last total % 8 pixels
+            flat = flat + (pixels[i] as i64)
+            i = i + 1
+        return flat % 2147483647
+    val w = if row_len > 0: row_len else: 256
+    val blk: i64 = 256
+    var bs: [i64] = [0; (w + blk - 1) / blk]
+    var sum: i64 = 0
+    var prev: [u32] = []
+    var prev_sum: i64 = 0
+    var start: i64 = 0
+    while start < total:  # cpu-lane-loop-ok: one iteration per row; flat and repeated blocks are bulk
+        var end = start + w
+        if end > total:
+            end = total
+        # Copy the row out with write_span (packed-aware): slicing the frame
+        # itself makes the interpreter materialize a boxed view of every
+        # pixel (+0.7 GB peak RSS on a 4x catalog page).
+        var row: [u32] = [0u32; end - start]
+        row.write_span(pixels, 0, start, end - start)
+        if start > 0 and row == prev:
+            sum = sum + prev_sum
+        else:
+            # A short last row never reuses a block sum: bs holds full blocks.
+            val reuse = start > 0 and end - start == w
+            var rs: i64 = 0
+            var b = 0
+            var x: i64 = 0
+            while x < end - start:  # cpu-lane-loop-ok: one iteration per 256-pixel block
+                var n = blk
+                if x + n > end - start:
+                    n = end - start - x
+                val seg = row.slice(x, x + n)
+                if not reuse or seg != prev.slice(x, x + n):
+                    val lo = seg.min()
+                    var s: i64 = 0
+                    if lo == seg.max():
+                        s = (lo as i64) * n
+                    else:
+                        for p in seg:  # cpu-lane-loop-ok: mixed fresh block
+                            s = s + (p as i64)
+                    bs[b] = s
+                rs = rs + bs[b]
+                b = b + 1
+                x = x + n
+            prev_sum = rs
+            sum = sum + rs
+        prev = row
+        start = end
+    sum % 2147483647
+
+# ============================================================================
+# ReadbackSource — typed classification of where readback pixels came from.
+#
+# Engine2DReadback.source remains free-text for now (a hard field-type change
+# ripples across ~15 files / 6+ distinct labels, several outside these three
+# variants) — this enum plus the bidirectional text mapping gives callers a
+# typed view without that churn. `readback_source_label` is the canonical
+# string producer used at the readback construction sites.
+# ============================================================================
+
+enum ReadbackSource:
+    """Where a readback's pixels physically came from."""
+    DeviceReadback  # copied back from a real GPU device framebuffer
+    CpuMirror       # a CPU-side mirror / cached copy of a presented frame
+    Software        # produced entirely by the software rasterizer
+
+impl ReadbackSource:
+    fn to_text() -> text:
+        match self:
+            case DeviceReadback: "device_readback"
+            case CpuMirror: "cpu_mirror"
+            case Software: "software"
+
+fn readback_source_label(src: ReadbackSource) -> text:
+    """Canonical source string for a typed ReadbackSource."""
+    src.to_text()
+
+fn readback_source_from_text(source: text) -> ReadbackSource:
+    """Classify a free-text readback source into its typed variant."""
+    if source == "device_readback":
+        ReadbackSource.DeviceReadback
+    else if source == "cpu_mirror" or source == "cpu_fallback" or source == "host_cache_after_device_present" or source == "host_cache_after_device_copy" or source == "swapchain_present":
+        ReadbackSource.CpuMirror
+    else:
+        ReadbackSource.Software
+
+trait RenderBackend:
+    fn name() -> text
+    me init(width: i32, height: i32) -> bool
+    me shutdown()
+    me clear(color: u32)
+    me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32)
+    me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32)
+    me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32)
+    me draw_circle(cx: i32, cy: i32, r: i32, color: u32)
+    me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32)
+    me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32)
+    me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32)
+    me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32)
+    me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32)
+    me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32])
+    me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32])
+    me set_clip(x: i32, y: i32, w: i32, h: i32)
+    me clear_clip()
+    me set_mask(mask_pixels: [u8], w: i32, h: i32)
+    me clear_mask()
+    me present()
+    # Flush any backend-buffered draw calls for the current frame into one
+    # submission (one fence wait) instead of one submission per primitive.
+    # Backends that dispatch immediately per draw call (the default for
+    # every non-Vulkan backend today) have nothing pending and just return
+    # true. Called once per composition render, before present/readback.
+    me submit_batch() -> bool
+    me read_pixels() -> [u32]
+    me read_pixels_damaged(max_rects: i32) -> [u32]:
+        """Borrowed retained mirror when a backend supports one.
+
+        The default preserves ordinary full-read semantics for every backend.
+        Callers must not retain the returned array across another damaged read.
+        """
+        self.read_pixels()
+    me invalidate_damage_mirror():
+        """Force the next damaged read to seed a complete retained mirror.
+
+        Full-frame callers use this after replacing the framebuffer outside a
+        retained damage transaction. Backends without a retained mirror keep
+        their existing behavior.
+        """
+        pass_dn
+    me read_pixels_with_source() -> Engine2DReadback
+    # D9 region-read seam. Default: one whole-framebuffer read, then a
+    # host-side crop with out-of-bounds pixels as 0u32 -- pixel-for-pixel
+    # identical to a caller doing read_pixels_with_source() and cropping by
+    # hand (the half-open, zero-fill-at-edge convention
+    # _engine2d_draw_ir_parent_region_pixels implements). Backends with a
+    # native region read (SoftwareBackend) override this and copy only the
+    # requested rows; every other backend inherits the fallback unchanged.
+    me read_pixels_region(x: i32, y: i32, width: i32, height: i32) -> Engine2DReadback:
+        val full = self.read_pixels_with_source()
+        var cropped: [u32] = []
+        if (self.width() > 0 and self.height() > 0 and width > 0 and height > 0 and
+            full.pixels.len() == self.width().to_i64() * self.height().to_i64()):
+            val total = width.to_i64() * height.to_i64()
+            if total > 0 and total <= 2147483647:
+                cropped = [0u32; total.to_i32()]
+                # One span copy per in-bounds row, clipped to the frame; the
+                # per-pixel loop this replaced cost ~0.34 s per 200x200 read.
+                val fw = self.width()
+                val c0 = if x < 0: 0 - x else: 0
+                val c1 = if x + width > fw: fw - x else: width
+                var row = 0
+                # cpu-lane-loop-ok: one span copy per row of the region; bound height
+                while row < height:
+                    val source_y = y + row
+                    if c1 > c0 and source_y >= 0 and source_y < self.height():
+                        cropped.write_span(full.pixels, row.to_i64() * width.to_i64() + c0.to_i64(),
+                            source_y.to_i64() * fw.to_i64() + (x + c0).to_i64(), (c1 - c0).to_i64())
+                    row = row + 1
+        engine2d_readback_with_identity(
+            cropped, full.source, full.backend_handle, full.device_identity)
+    # The region pixels without the readback checksum (an interpreted
+    # per-pixel sum), for host compositors that only read the pixels.
+    # SoftwareBackend overrides it; every other backend crops as above.
+    me read_pixels_region_raw(x: i32, y: i32, width: i32, height: i32) -> [u32]:
+        self.read_pixels_region(x, y, width, height).pixels
+    fn width() -> i32
+    fn height() -> i32
+
+trait Engine2DExtended:
+    me draw_text_bg(x: i32, y: i32, text_val: text, fg: u32, bg: u32, font_size: i32)

@@ -1,0 +1,298 @@
+# @req REQ-2D-OFFLOAD-004 REQ-2D-OFFLOAD-005 REQ-2D-OFFLOAD-006
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_cuda_vulkan.spl 60%
+# @tag: system, engine2d, vulkan, cuda, cuda_vulkan, gpu_offload
+"""CUDA/Vulkan Engine2D Poison Guard and Router Specification.
+
+Pins the run-lane truncation class (2026-08-02) on the hybrid `cuda_vulkan`
+lane: a failed submit must poison the frame and report a non-device
+readback, never a silently partial `device_readback` image; a poisoned or
+never-initialized hybrid lane must route primitives to the surface that
+actually paints; and a destructive font failure must demote the hybrid lane
+to the CPU fallback surface exactly like the plain Vulkan lane.
+
+Every scenario runs WITHOUT a working GPU: the hybrid backend is attached
+uninitialized, and submit failures are injected through
+`CudaVulkanBackend._note_submit_status`, the single classifier every real
+flush status flows through. Each scenario prints which lane it exercised.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D, engine2d_vulkan_font_evidence_destructive}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_with_identity}
+use std.nogc_sync_mut.gpu.engine2d.sffi_cuda.{
+    cuda_sffi_import_external_memory_fd, cuda_sffi_import_external_semaphore_fd
+}
+use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad}
+
+fn one_quad_batch(identity: text) -> FontRenderBatch:
+    FontRenderBatch(
+        program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION,
+        font_identity: identity, face_generation: 3, valid: true,
+        atlas_width: 1, atlas_height: 1, atlas_pixels: [0xffffffffu32],
+        quads: [FontRenderQuad(codepoint: 65, byte_offset: 0, dst_x: 0, dst_y: 0,
+            width: 1, height: 1, atlas_x: 0, atlas_y: 0, color: 0xff123456u32)],
+        atlas_generation: 5, dirty_rects: [])
+
+fn hybrid_attached_software_engine(w: i32, h: i32) -> Engine2D:
+    var engine = Engine2D.create_with_backend(w, h, "software")
+    engine.selected_backend_name = "cuda_vulkan"
+    engine.cuda_vulkan_backend = Some(CudaVulkanBackend.create())
+    engine
+
+describe "Engine2D cuda_vulkan poison guard and primitive router":
+    it "reports which hybrid lane this host can really exercise":
+        step("Probe the real CUDA/Vulkan interop lane and print the verdict")
+        # @req REQ-2D-OFFLOAD-004
+        val probe = probe_cuda_vulkan_2d()
+        if backend_probe_initialized(probe):
+            print "[lane] cuda_vulkan real-GPU: AVAILABLE (" + probe.reason + "); this spec still injects faults host-side"
+        else:
+            print "[lane] cuda_vulkan real-GPU: UNAVAILABLE (" + probe.reason + "); host-side injected lanes only"
+        print "[lane] exercised: uninitialized-hybrid router, injected submit poison, font-surface poison, handoff counters"
+        expect(probe.reason.len()).to_be_greater_than(0)
+
+    it "routes primitives past an attached but uninitialized hybrid backend":
+        step("Draw through an engine whose cuda_vulkan backend never initialized")
+        # @req REQ-2D-OFFLOAD-005
+        var engine = hybrid_attached_software_engine(4, 4)
+        expect(engine._cuda_vulkan_primitive_target().is_none()).to_equal(true)  # oracle: an uninitialized hybrid backend is never a primitive target
+        engine.clear(0xff010203u32)
+        engine.draw_rounded_rect_outline(0, 0, 4, 4, 1, 0xff00ff00u32, 1)
+        engine.draw_rect_filled(1, 1, 1, 1, 0xffabcdefu32)
+        val pixels = engine.read_pixels()
+        print "[lane] uninitialized-hybrid router: exercised (software surface)"
+        expect(pixels.len()).to_equal(16)  # oracle: the painted fallback surface, not an empty hybrid readback
+        expect(pixels[5]).to_equal(0xffabcdefu32)  # oracle: the filled rect at 1,1 lands on the surface that paints
+        val rb = engine.read_pixels_with_source()
+        expect(rb.source == "device_readback").to_equal(false)  # oracle: no device attestation from a never-initialized device
+        engine.shutdown()
+
+    it "poisons the hybrid frame when a submit status is injected as failed":
+        step("Inject failing flush statuses into the hybrid classifier")
+        # @req REQ-2D-OFFLOAD-006
+        var cv = CudaVulkanBackend.create()
+        expect(cv._note_submit_status(1, "spec-ok")).to_equal(true)  # oracle: status 1 is the only clean flush
+        expect(cv.frame_poisoned).to_equal(false)
+        expect(cv._note_submit_status(0, "spec-submit-failed")).to_equal(false)  # oracle: a failed submission lost batched draws
+        expect(cv.frame_poisoned).to_equal(true)
+        expect(cv.poison_reason).to_contain("spec-submit-failed")
+        expect(cv.vk.completion_unknown).to_equal(true)  # oracle: the shared Vulkan view is dead once the frame is poisoned
+        val rb = cv.read_pixels_with_source()
+        print "[lane] injected submit poison (backend): exercised, source=" + rb.source
+        expect(rb.source).to_equal("completion_unknown")  # oracle: never a partial device_readback
+        expect(rb.pixels.len()).to_equal(0)
+        expect(rb.backend_handle).to_equal(0)  # oracle: M5 -- a non-device readback carries no backend handle
+        expect(cv.submit_batch()).to_equal(false)  # oracle: a poisoned frame never reports a successful submit
+        var cv_unknown = CudaVulkanBackend.create()
+        expect(cv_unknown._note_submit_status(-1, "spec-fence-unknown")).to_equal(false)
+        expect(cv_unknown.frame_poisoned).to_equal(true)
+        var cv_inelig = CudaVulkanBackend.create()
+        expect(cv_inelig._note_submit_status(2, "spec-ineligible")).to_equal(false)  # oracle: completed-ineligible is not device-attestable on a shared fb
+        expect(cv_inelig.frame_poisoned).to_equal(true)
+
+        step("Route an engine read through a poisoned hybrid lane")
+        var engine = hybrid_attached_software_engine(4, 4)
+        engine.clear(0xff010203u32)
+        if val Some(attached) = engine.cuda_vulkan_backend:
+            var attached_typed: CudaVulkanBackend = attached
+            val _ok = attached_typed._note_submit_status(0, "spec-engine-submit-failed")
+            engine.cuda_vulkan_backend = Some(attached_typed)
+        expect(engine.cuda_vulkan_frame_poisoned()).to_equal(true)
+        expect(engine._cuda_vulkan_primitive_target().is_none()).to_equal(true)  # oracle: a poisoned hybrid backend is never a primitive target
+        val erb = engine.read_pixels_with_source()
+        print "[lane] injected submit poison (engine): exercised, source=" + erb.source
+        expect(erb.source).to_equal("completion_unknown")  # oracle: the engine never publishes a poisoned hybrid frame as device or cpu output
+        expect(erb.pixels.len()).to_equal(0)
+        expect(engine.read_pixels_region(0, 0, 2, 2).source).to_equal("completion_unknown")
+        expect(engine.read_pixels().len()).to_equal(0)
+        expect(engine.submit_batch()).to_equal(false)
+        engine.shutdown()
+
+    it "classifies destructive font evidence and demotes the hybrid lane to software":
+        step("Classify font evidence reasons shared by the Vulkan and hybrid arms")
+        # @req REQ-2D-OFFLOAD-006
+        var probe_vk = VulkanBackend.create()
+        probe_vk.mark_completion_unknown()
+        var evidence = probe_vk.composite_font_batch(0, 0, one_quad_batch("classify"))
+        evidence.reason = "fence-completion-unknown"
+        expect(engine2d_vulkan_font_evidence_destructive(evidence)).to_equal(true)
+        evidence.reason = "device-lost"
+        expect(engine2d_vulkan_font_evidence_destructive(evidence)).to_equal(true)
+        evidence.reason = "cleanup-failed"
+        expect(engine2d_vulkan_font_evidence_destructive(evidence)).to_equal(true)
+        evidence.reason = "font-pipeline-unavailable"
+        expect(engine2d_vulkan_font_evidence_destructive(evidence)).to_equal(false)  # oracle: a clean unavailable route is not destructive
+
+        step("Poison a hybrid-attached engine's font surface and replay on the CPU")
+        var engine = hybrid_attached_software_engine(8, 8)
+        engine.clear(0xff010203u32)
+        engine.draw_rect_filled(7, 7, 1, 1, 0xffabcdefu32)
+        val fallback_pixels = engine.read_pixels()
+        engine._poison_vulkan_font_surface(fallback_pixels)
+        expect(engine.selected_backend_name).to_equal("vulkan-poisoned-software")
+        expect(engine.vulkan_font_poisoned()).to_equal(true)
+        expect(engine.cuda_vulkan_frame_poisoned()).to_equal(true)  # oracle: the hybrid backend is poisoned with its Vulkan view
+        if val Some(attached) = engine.cuda_vulkan_backend:
+            expect(attached.vk.completion_unknown).to_equal(true)
+        expect(engine._cuda_vulkan_primitive_target().is_none()).to_equal(true)
+        expect(engine._draw_font_batch(0, 0, one_quad_batch("poison-replay"))).to_equal(true)
+        val rb = engine.read_pixels_with_source()
+        print "[lane] font-surface poison: exercised, source=" + rb.source
+        expect(rb.source).to_equal("cpu_fallback")  # oracle: honest provenance for the demoted surface
+        expect(rb.pixels[0]).to_equal(0xff123456u32)  # oracle: the glyph replays at quad zero on the CPU
+        expect(rb.pixels[63]).to_equal(0xffabcdefu32)  # oracle: pre-poison content survives on the fallback surface
+        engine.shutdown()
+        expect(engine.cuda_vulkan_backend.is_none()).to_equal(true)  # oracle: shutdown releases the hybrid interop handles after a poison
+
+    it "poisons the hybrid frame on a fence timeout or a host-fallback Vulkan view":
+        step("Inject a timed-out fence wait into the hybrid fence classifier")
+        # @req REQ-2D-OFFLOAD-006
+        var cv = CudaVulkanBackend.create()
+        expect(cv._note_fence_wait(true, "spec-fence-ok")).to_equal(true)
+        expect(cv.frame_poisoned).to_equal(false)
+        expect(cv._note_fence_wait(false, "spec-fence")).to_equal(false)  # oracle: a timed-out fence never publishes the frame
+        expect(cv.frame_poisoned).to_equal(true)
+        expect(cv.poison_reason).to_contain("fence-timeout")
+        expect(cv.read_pixels_with_source().source).to_equal("completion_unknown")
+        print "[lane] injected fence timeout: exercised, source=completion_unknown"
+
+        step("A Vulkan view that fell back to host mutation cannot attest the shared buffer")
+        var cv_host = CudaVulkanBackend.create()
+        cv_host.vk.mark_cpu_fallback("spec-host-fallback")
+        val rb = cv_host._contract_readback(engine2d_readback_with_identity([1u32, 2u32], "cpu_fallback", 0, 0))
+        print "[lane] injected host-fallback view: exercised, source=" + rb.source
+        expect(rb.source).to_equal("completion_unknown")  # oracle: never partial pixels labelled cpu_fallback
+        expect(rb.pixels.len()).to_equal(0)
+        expect(cv_host.frame_poisoned).to_equal(true)
+        expect(cv_host.read_pixels().len()).to_equal(0)
+
+    it "attests a present-downloaded host cache with its real handle only while latched":
+        # @req REQ-2D-OFFLOAD-006
+        step("An unlatched host cache keeps its label and carries no handle")
+        var cv = CudaVulkanBackend.create()
+        cv.vk_ext_fb = 41
+        cv.vk.session.device = 7
+        val cache = engine2d_readback_with_identity([1u32, 2u32], "host_cache_after_device_copy", 41, 7)
+        val unlatched = cv._contract_readback(cache)
+        expect(unlatched.source).to_equal("host_cache_after_device_copy")
+        expect(unlatched.backend_handle).to_equal(0)  # oracle: M5 -- unattested cache names no device buffer
+        step("A completed present download attests the shared buffer and device")
+        cv.present_device_copy = true
+        val attested = cv._contract_readback(cache)
+        expect(attested.source).to_equal("host_cache_after_device_copy")  # oracle: same label plain vulkan reports; never relabelled
+        expect(attested.backend_handle).to_equal(41)
+        expect(attested.device_identity).to_equal(7)
+        expect(attested.pixels.len()).to_equal(2)
+        step("A cache naming another buffer is never attested")
+        val foreign = cv._contract_readback(engine2d_readback_with_identity([1u32, 2u32], "host_cache_after_device_copy", 40, 7))
+        expect(foreign.source).to_equal("host_cache_after_device_copy")
+        expect(foreign.backend_handle).to_equal(0)
+        step("Poison after the latch clears it and reads completion_unknown")
+        cv._poison_frame("spec-after-present")
+        expect(cv.present_device_copy).to_equal(false)
+        val poisoned = cv._contract_readback(cache)
+        expect(poisoned.source).to_equal("completion_unknown")
+        expect(poisoned.backend_handle).to_equal(0)
+        print "[lane] present-download attestation: exercised (host-side contract)"
+
+    it "re-downloads only an unattested clean mirror and clears the latch on acquire":
+        # @req REQ-2D-OFFLOAD-006
+        step("Unlatched clean mirror: force a device download")
+        var cv = CudaVulkanBackend.create()
+        cv.vk.dirty = false
+        cv.vk.host_mirror_valid = true
+        cv.vk.host_mirror_frame_fresh = true
+        cv.vk.present_damage_valid = true
+        cv._force_device_download_if_unattested()
+        expect(cv.vk.dirty).to_equal(true)
+        expect(cv.vk.host_mirror_valid).to_equal(false)
+        expect(cv.vk.host_mirror_frame_fresh).to_equal(false)
+        expect(cv.vk.present_damage_valid).to_equal(false)
+        step("Latched mirror: no-op")
+        var cv_latched = CudaVulkanBackend.create()
+        cv_latched.vk.dirty = false
+        cv_latched.vk.host_mirror_valid = true
+        cv_latched.present_device_copy = true
+        cv_latched._force_device_download_if_unattested()
+        expect(cv_latched.vk.dirty).to_equal(false)
+        expect(cv_latched.vk.host_mirror_valid).to_equal(true)
+        step("Poisoned frame: no-op")
+        var cv_poison = CudaVulkanBackend.create()
+        cv_poison.vk.dirty = false
+        cv_poison.vk.host_mirror_valid = true
+        cv_poison.frame_poisoned = true
+        cv_poison._force_device_download_if_unattested()
+        expect(cv_poison.vk.dirty).to_equal(false)
+        expect(cv_poison.vk.host_mirror_valid).to_equal(true)
+        step("Any acquire on an initialized stub clears the latch")
+        var cv_vk = CudaVulkanBackend.create()
+        cv_vk.initialized = true
+        cv_vk.present_device_copy = true
+        expect(cv_vk._acquire_for_vk()).to_equal(true)
+        expect(cv_vk.present_device_copy).to_equal(false)
+        var cv_cu = CudaVulkanBackend.create()
+        cv_cu.initialized = true
+        cv_cu.present_device_copy = true
+        expect(cv_cu._acquire_for_cuda()).to_equal(true)
+        expect(cv_cu.present_device_copy).to_equal(false)
+        print "[lane] unattested-mirror re-download + acquire latch clear: exercised (host-side)"
+
+    it "counts per-frame Vulkan/CUDA ownership handoffs":
+        step("Latch the per-frame handoff counter on an idle hybrid backend")
+        # @req REQ-2D-OFFLOAD-004
+        var cv = CudaVulkanBackend.create()
+        expect(cv.get_frame_handoffs()).to_equal(0)
+        cv.frame_handoffs = 3
+        expect(cv.end_frame_handoffs()).to_equal(3)  # oracle: the latch returns the frame's handoffs
+        expect(cv.last_frame_handoffs).to_equal(3)
+        expect(cv.get_frame_handoffs()).to_equal(0)  # oracle: the next frame starts from zero
+        var engine = hybrid_attached_software_engine(2, 2)
+        expect(engine.cuda_vulkan_frame_handoffs()).to_equal(0)
+        print "[lane] handoff counters: exercised (host-side latch only)"
+        engine.shutdown()
+
+    it "poisons on -1 handoff submit, rejects negative FD handles, and checks CUDA fallback/completion":
+        step("Classify -1 (CompletionUnknown) submit even when pending_wait == 0")
+        # @req REQ-2D-OFFLOAD-006
+        var cv_neg = CudaVulkanBackend.create()
+        expect(cv_neg._classify_handoff_submit_failure(-1, 0, true)).to_equal(false)
+        expect(cv_neg.frame_poisoned).to_equal(true)
+        expect(cv_neg.poison_reason).to_contain("submit-completion-unknown")
+
+        step("Verify negative CUDA external FD import codes fail <= 0 and release safely")
+        expect(cuda_sffi_import_external_memory_fd(-1, 64) <= 0).to_equal(true)
+        expect(cuda_sffi_import_external_semaphore_fd(-1) <= 0).to_equal(true)
+        var cv_handles = CudaVulkanBackend.create()
+        cv_handles.cuda_ext_mem = -1
+        cv_handles.cuda_sem_vk_to_cuda = -3
+        cv_handles.cuda_sem_cuda_to_vk = -1
+        cv_handles._release_interop_handles()
+        expect(cv_handles.cuda_ext_mem).to_equal(0)
+        expect(cv_handles.cuda_sem_vk_to_cuda).to_equal(0)
+        expect(cv_handles.cuda_sem_cuda_to_vk).to_equal(0)
+
+        step("Reject device_readback when CUDA half fell back to CPU or lost completion")
+        var cv_cuda_fb = CudaVulkanBackend.create()
+        cv_cuda_fb.initialized = true
+        cv_cuda_fb.cuda.cpu_fallback_used = true
+        cv_cuda_fb.cuda.cpu_fallback_ops = "clear+device"
+        expect(cv_cuda_fb._acquire_for_cuda()).to_equal(false)
+        expect(cv_cuda_fb.frame_poisoned).to_equal(true)
+        val rb_fb = cv_cuda_fb._contract_readback(engine2d_readback_with_identity([1u32], "device_readback", 1, 1))
+        expect(rb_fb.source).to_equal("completion_unknown")
+        expect(rb_fb.pixels.len()).to_equal(0)
+
+        var cv_cuda_unk = CudaVulkanBackend.create()
+        cv_cuda_unk.initialized = true
+        cv_cuda_unk.cuda.completion_unknown = true
+        expect(cv_cuda_unk._acquire_for_vk()).to_equal(false)
+        expect(cv_cuda_unk.frame_poisoned).to_equal(true)
+        val rb_unk = cv_cuda_unk._contract_readback(engine2d_readback_with_identity([1u32], "device_readback", 1, 1))
+        expect(rb_unk.source).to_equal("completion_unknown")
+        expect(rb_unk.pixels.len()).to_equal(0)

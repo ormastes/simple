@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../.."
+guard=scripts/check/check-llm-tooling-public-absence-rendering.shs
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/scripts/check" "$tmp/bin"
+cp "$guard" "$tmp/$guard"
+awk '/^        doc\/.*\.md/ { print $1 }' "$guard" >"$tmp/paths"
+cd "$tmp"
+while read -r path; do
+    mkdir -p "$(dirname "$path")"
+    echo available >"$path"
+done <paths
+export HOST_SHS_LOADED=1 REPORT_PATH=report.md BUILD_DIR=out PATH="$tmp/bin:$PATH"
+cat >bin/find <<'SH'
+#!/bin/sh
+case "$1:$FAULT" in
+    doc/08_tracking/bug:empty) exit 0 ;;
+    doc/08_tracking/bug:partial) echo manual.md; exit 1 ;;
+esac
+echo manual.md
+SH
+cat >bin/grep <<'SH'
+#!/bin/sh
+[ "$FAULT" != grep ] || exit 2
+exec /usr/bin/grep "$@"
+SH
+cat >bin/host_sha256_file <<'SH'
+#!/bin/sh
+[ "$FAULT" != hash ] || exit 1
+sha256sum "$1" | cut -d' ' -f1
+SH
+chmod +x bin/*
+check() {
+    rc=0
+    FAULT="$1" sh "$guard" >log 2>&1 || rc=$?
+    if [ "$rc" != "$2" ] || ! grep -Fq "$3" log; then cat log; exit 1; fi
+    if [ "$rc" = 2 ]; then test ! -f out/evidence.env; fi
+}
+export FAULT=none
+echo available >manual.md
+check clean 0 'STATUS: PASS'
+check empty 2 'no matches'
+check partial 2 'cannot enumerate'
+check hash 2 'cannot hash'
+check grep 2 'cannot scan'
+printf 'nil\nOption::None\nempty string\n' >manual.md
+check markers 1 'STATUS: FAIL'
+grep -q 'failure_count=3$' out/evidence.env
+rm manual.md
+check missing 2 'Incomplete public evidence'
+echo 'PASS 7 public evidence controls'

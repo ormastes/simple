@@ -1,0 +1,1121 @@
+# ObjTaker - Shared object extraction with type inference.
+#
+# This module provides a unified component for extracting objects from SMF files
+# and instantiating generic templates with inferred types. Used by both:
+# - Linker: link-time instantiation
+# - Loader: load-time/JIT instantiation
+#
+# Key features:
+# - Template loading from TemplateCode sections
+# - Type inference using compiler SFFI (no direct imports)
+# - Caching for efficiency
+# - Cross-module type unification
+#
+# Architecture:
+# - Uses CompilerInstantiationPortV1 (00.common) for type inference and template instantiation
+# - Zero upward dependency on 99.loader/loader/compiler_sffi.spl (strict compiler_codegen DAG)
+# - Clean port boundary with JSON/typed serialization
+
+use compiler.common.compiler_instantiation_port_v1.{
+    CompilerInstantiationPortV1,
+    InstantiationTypeInfoV1,
+    InstantiationTypeHintV1,
+    InstantiationContextHandleV1,
+    InstantiationResultV1,
+    instantiation_default_type_info_v1,
+    compiler_instantiation_port_noop_v1,
+    compiler_instantiation_create_context_v1,
+    compiler_instantiation_infer_types_v1,
+    compiler_instantiation_instantiate_template_v1
+}
+
+# ============================================================================
+# Result Types
+# ============================================================================
+
+enum ObjTakeResult:
+    """Result of taking an object from SMF."""
+    Code(bytes: [u8], symbol: SmfSymbol, ty: InstantiationTypeInfoV1?)
+    Template(tmpl: Template, symbol: SmfSymbol)
+    Deferred(symbol: text, hints: DeferredHints)
+    NotFound(symbol: text)
+    Error(message: text)
+
+
+# ============================================================================
+# SMF Symbol (simplified view)
+# ============================================================================
+
+struct SmfSymbol:
+    """Symbol information from SMF file."""
+    name: text
+    section_index: i32
+    offset: i64
+    size: i64
+    ty: SymbolType
+    binding: SymbolBinding
+    is_generic_template: bool
+    template_param_count: i32
+    template_offset: i64
+
+enum SymbolType:
+    Function
+    Data
+    Type
+    Trait
+    ActorSymbol
+    Constant
+    Unknown
+
+enum SymbolBinding:
+    Local
+    Global
+    Weak
+
+
+# ============================================================================
+# Template
+# ============================================================================
+
+struct Template:
+    """Generic template from TemplateCode section."""
+    name: text
+    type_params: [text]
+    kind: TemplateKind
+    body: [u8]  # Serialized AST/MIR
+    constraints: [TypeConstraint]
+
+enum TemplateKind:
+    Function
+    Struct
+    Class
+    Enum
+    Trait
+
+struct TypeConstraint:
+    """Type constraint on a generic parameter."""
+    param: text
+    bound: text  # Trait name or type
+
+
+struct SubstitutedTemplate:
+    """Template with type arguments applied."""
+    tmpl: Template
+    type_args: [InstantiationTypeInfoV1]
+    mangled_name: text
+
+# ============================================================================
+# Deferred Hints
+# ============================================================================
+
+struct DeferredHints:
+    """Hints for deferred type inference at link/load time."""
+    symbol: text
+    type_vars: [DeferredTypeVar]
+    constraints: [DeferredConstraint]
+    usage_sites: [UsageSite]
+
+struct DeferredTypeVar:
+    """A type variable to be resolved."""
+    id: i64
+    name: text
+    fallback: InstantiationTypeInfoV1? = None
+
+struct DeferredConstraint:
+    """Constraint on deferred type variables."""
+    kind: ObjConstraintKind
+    lhs: i64  # Type var ID or resolved type
+    rhs: i64
+    source_loc: text
+
+enum ObjConstraintKind:
+    Equals
+    Subtype
+    Implements
+    HasField
+    HasMethod
+
+struct UsageSite:
+    """Location where symbol is used (for type inference)."""
+    file: text
+    loc: text
+    context_type: InstantiationTypeInfoV1? = None
+
+# ============================================================================
+# ObjTaker
+# ============================================================================
+
+struct ObjTaker:
+    """Shared component for object extraction with type inference."""
+    # Instantiation port (bound by loader/driver, noop fail-closed default)
+    port: CompilerInstantiationPortV1
+    # Opaque compiler context handle from instantiation port
+    compiler_ctx: InstantiationContextHandleV1
+    # Template cache: name -> Template
+    template_cache: Dict<text, Template>
+    # Instance cache: mangled_name -> code bytes
+    instance_cache: Dict<text, [u8]>
+    # Loaded SMF metadata (simplified - no compiler types)
+    smf_metadata: Dict<text, text>
+    # Configuration
+    config: ObjTakerConfig
+
+struct ObjTakerConfig:
+    """Configuration for ObjTaker."""
+    enable_caching: bool
+    max_cache_size: i32
+    verbose: bool
+    allow_deferred: bool
+
+
+# ============================================================================
+# ObjTakerConfig Methods
+# ============================================================================
+
+fn objtakerconfig_default() -> ObjTakerConfig:
+    ObjTakerConfig(
+        enable_caching: true,
+        max_cache_size: 10000,
+        verbose: false,
+        allow_deferred: true
+    )
+
+
+# ============================================================================
+# ObjTaker Construction
+# ============================================================================
+
+impl ObjTaker:
+    static fn new(config: ObjTakerConfig) -> ObjTaker:
+        """Create a new ObjTaker with fail-closed default instantiation port."""
+        val port = compiler_instantiation_port_noop_v1()
+        ObjTaker(
+            port: port,
+            compiler_ctx: compiler_instantiation_create_context_v1(port),
+            template_cache: {},
+            instance_cache: {},
+            smf_metadata: {},
+            config: config
+        )
+
+    static fn with_defaults() -> ObjTaker:
+        """Create ObjTaker with default configuration."""
+        ObjTaker.new(objtakerconfig_default())
+
+    static fn with_port(port: CompilerInstantiationPortV1, config: ObjTakerConfig) -> ObjTaker:
+        """Create ObjTaker bound to a CompilerInstantiationPortV1 provider."""
+        ObjTaker(
+            port: port,
+            compiler_ctx: compiler_instantiation_create_context_v1(port),
+            template_cache: {},
+            instance_cache: {},
+            smf_metadata: {},
+            config: config
+        )
+
+    static fn with_port_and_context(
+        port: CompilerInstantiationPortV1,
+        ctx: InstantiationContextHandleV1,
+        config: ObjTakerConfig
+    ) -> ObjTaker:
+        """Create ObjTaker with an explicit port and existing context handle."""
+        ObjTaker(
+            port: port,
+            compiler_ctx: ctx,
+            template_cache: {},
+            instance_cache: {},
+            smf_metadata: {},
+            config: config
+        )
+
+    static fn with_compiler_context(ctx: InstantiationContextHandleV1, config: ObjTakerConfig) -> ObjTaker:
+        """Create ObjTaker with an existing context handle and fail-closed noop port.
+
+        Callers that have a live CompilerInstantiationPortV1 provider must use
+        `ObjTaker.with_port_and_context(port, ctx, config)`."""
+        ObjTaker(
+            port: compiler_instantiation_port_noop_v1(),
+            compiler_ctx: ctx,
+            template_cache: {},
+            instance_cache: {},
+            smf_metadata: {},
+            config: config
+        )
+
+fn objtaker_new(config: ObjTakerConfig) -> ObjTaker:
+    """Create a new ObjTaker with compiler context."""
+    ObjTaker.new(config)
+
+
+fn objtaker_with_defaults() -> ObjTaker:
+    """Create ObjTaker with default configuration."""
+    ObjTaker.with_defaults()
+
+
+fn objtaker_with_port(port: CompilerInstantiationPortV1, config: ObjTakerConfig) -> ObjTaker:
+    """Create ObjTaker bound to a CompilerInstantiationPortV1 provider."""
+    ObjTaker.with_port(port, config)
+
+
+fn objtaker_with_port_and_context(
+    port: CompilerInstantiationPortV1,
+    ctx: InstantiationContextHandleV1,
+    config: ObjTakerConfig
+) -> ObjTaker:
+    """Create ObjTaker bound to an explicit CompilerInstantiationPortV1 and context handle."""
+    ObjTaker.with_port_and_context(port, ctx, config)
+
+
+fn objtaker_with_compiler_context(ctx: InstantiationContextHandleV1, config: ObjTakerConfig) -> ObjTaker:
+    """Create ObjTaker with existing compiler context handle (fail-closed noop port)."""
+    ObjTaker.with_compiler_context(ctx, config)
+
+
+# ============================================================================
+# ObjTaker Core Methods
+# ============================================================================
+
+me objtaker_take_object(self: ObjTaker, smf_reader: SmfReader, symbol_name: text) -> ObjTakeResult:
+    """Extract object from SMF, applying type inference as needed.
+
+    Routes to appropriate handler based on symbol type:
+    - Generic template -> take_generic()
+    - Has deferred types -> take_deferred()
+    - Concrete -> take_concrete()
+    """
+    # Check instance cache first
+    if self.config.enable_caching:
+        if self.instance_cache.has(symbol_name):
+            val cached = self.instance_cache[symbol_name]
+            return ObjTakeResult.Code(
+                bytes: cached,
+                symbol: SmfSymbol(
+                    name: symbol_name,
+                    section_index: 0,
+                    offset: 0,
+                    size: cached.len() as i64,
+                    ty: SymbolType.Function,
+                    binding: SymbolBinding.Global,
+                    is_generic_template: false,
+                    template_param_count: 0,
+                    template_offset: 0
+                ),
+                ty: None
+            )
+
+    # Find symbol in SMF
+    val symbol_result: Result<SmfSymbol, text> = smf_reader.lookup_symbol(symbol_name)
+    # WA-P3-generic-recv: match instead of is_err/unwrap (unsubstituted T on method-returned Result)
+    val symbol: SmfSymbol = match symbol_result:
+        case Result.Ok(found): found
+        case Result.Err(_): return ObjTakeResult.NotFound(symbol: symbol_name)
+
+    # Route based on symbol type
+    if symbol.is_generic_template:
+        objtaker_take_generic(self, smf_reader, symbol)
+    elif objtaker_has_deferred_hints(self, smf_reader, symbol):
+        objtaker_take_deferred(self, smf_reader, symbol)
+    else:
+        objtaker_take_concrete(self, smf_reader, symbol)
+
+
+me objtaker_take_with_types(self: ObjTaker, smf_reader: SmfReader, symbol_name: text, type_args: [InstantiationTypeInfoV1]) -> ObjTakeResult:
+    """Take object with explicit type arguments."""
+    val mangled = mangle_name(symbol_name, type_args)
+
+    # Check cache
+    if self.config.enable_caching:
+        if self.instance_cache.has(mangled):
+            val cached = self.instance_cache[mangled]
+            return ObjTakeResult.Code(
+                bytes: cached,
+                symbol: SmfSymbol(
+                    name: mangled,
+                    section_index: 0,
+                    offset: 0,
+                    size: cached.len() as i64,
+                    ty: SymbolType.Function,
+                    binding: SymbolBinding.Global,
+                    is_generic_template: false,
+                    template_param_count: 0,
+                    template_offset: 0
+                ),
+                ty: None
+            )
+
+    # Find template
+    val symbol_result: Result<SmfSymbol, text> = smf_reader.lookup_symbol(symbol_name)
+    # WA-P3-generic-recv: match instead of is_err/unwrap (unsubstituted T on method-returned Result)
+    val symbol: SmfSymbol = match symbol_result:
+        case Result.Ok(found): found
+        case Result.Err(_): return ObjTakeResult.NotFound(symbol: symbol_name)
+    if not symbol.is_generic_template:
+        return ObjTakeResult.Error(message: "Symbol {symbol_name} is not a generic template")
+
+    # Load and instantiate template
+    val template_result = objtaker_load_template(self, smf_reader, symbol)
+    if template_result.is_err():
+        return ObjTakeResult.Error(message: template_result.unwrap_err())
+    val tmpl = template_result.unwrap()
+    objtaker_instantiate(self, tmpl, type_args)
+
+
+me objtaker_take_generic(self: ObjTaker, smf_reader: SmfReader, symbol: SmfSymbol) -> ObjTakeResult:
+    """Take generic template and instantiate with inferred types."""
+    if self.config.verbose:
+        print "[obj-taker] Taking generic: {symbol.name}"
+
+    # 1. Load template
+    val template_result = objtaker_load_template(self, smf_reader, symbol)
+    if template_result.is_err():
+        return ObjTakeResult.Error(message: template_result.unwrap_err())
+
+    val tmpl = template_result.unwrap()
+
+    # 2. Get usage hints from note.sdn
+    val hints = objtaker_get_usage_hints(self, smf_reader, symbol.name)
+
+    # 3. Try to infer type arguments
+    val inferred = objtaker_infer_type_args(self, tmpl, hints)
+    if inferred.is_err():
+        # Cannot infer - return template for deferred instantiation
+        if self.config.allow_deferred:
+            return ObjTakeResult.Template(tmpl: tmpl, symbol: symbol)
+        else:
+            return ObjTakeResult.Error(message: "Cannot infer type arguments for {symbol.name}")
+
+    val type_args = inferred.unwrap()
+
+    # 4. Instantiate with inferred types
+    objtaker_instantiate(self, tmpl, type_args)
+
+
+me objtaker_take_deferred(self: ObjTaker, smf_reader: SmfReader, symbol: SmfSymbol) -> ObjTakeResult:
+    """Take object with deferred type inference."""
+    if self.config.verbose:
+        print "[obj-taker] Taking deferred: {symbol.name}"
+
+    val hints = objtaker_get_deferred_hints(self, smf_reader, symbol)
+    if not self.config.allow_deferred:
+        return ObjTakeResult.Error(message: "Deferred types not allowed for {symbol.name}")
+
+    ObjTakeResult.Deferred(symbol: symbol.name, hints: hints)
+
+
+me objtaker_take_concrete(self: ObjTaker, smf_reader: SmfReader, symbol: SmfSymbol) -> ObjTakeResult:
+    """Take concrete (non-generic) object."""
+    if self.config.verbose:
+        print "[obj-taker] Taking concrete: {symbol.name}"
+
+    val code_result: Result<[u8], text> = smf_reader.read_code(symbol)
+    # WA-P3-generic-recv: match instead of is_err/unwrap/unwrap_err (unsubstituted T on method-returned Result)
+    val code: [u8] = match code_result:
+        case Result.Ok(found): found
+        case Result.Err(read_error): return ObjTakeResult.Error(message: read_error)
+
+    # Cache if enabled
+    if self.config.enable_caching:
+        self.instance_cache[symbol.name] = code
+
+    ObjTakeResult.Code(bytes: code, symbol: symbol, ty: None)
+
+
+me objtaker_instantiate(self: ObjTaker, tmpl: Template, type_args: [InstantiationTypeInfoV1]) -> ObjTakeResult:
+    """Instantiate template with type arguments using CompilerInstantiationPortV1."""
+    if type_args.len() != tmpl.type_params.len():
+        return ObjTakeResult.Error(
+            message: "Type argument count mismatch: expected {tmpl.type_params.len()}, got {type_args.len()}"
+        )
+
+    val substituted = template_substitute(tmpl, type_args)
+
+    if self.config.verbose:
+        print "[obj-taker] Instantiating {tmpl.name} as {substituted.mangled_name}"
+
+    # Generate code via CompilerInstantiationPortV1
+    val template_json = _objtaker_serialize_template_json(tmpl)
+    val types_json = _objtaker_serialize_types_json(type_args)
+    val result_text = compiler_instantiation_instantiate_template_v1(
+        self.port, self.compiler_ctx.handle, template_json, types_json)
+
+    if _objtaker_result_json_success(result_text):
+        # Extract code bytes from JSON array
+        val code = _objtaker_result_json_code(result_text)
+
+        # Cache successful instantiation
+        if self.config.enable_caching:
+            self.instance_cache[substituted.mangled_name] = code
+
+        ObjTakeResult.Code(
+            bytes: code,
+            symbol: SmfSymbol(
+                name: substituted.mangled_name,
+                section_index: 0,
+                offset: 0,
+                size: code.len() as i64,
+                ty: SymbolType.Function,
+                binding: SymbolBinding.Global,
+                is_generic_template: false,
+                template_param_count: 0,
+                template_offset: 0
+            ),
+            ty: None
+        )
+    else:
+        val error_msg = _objtaker_result_json_error(result_text)
+        ObjTakeResult.Error(message: "Template instantiation failed: {error_msg}")
+
+
+# ============================================================================
+# ObjTaker Helper Methods
+# ============================================================================
+
+me objtaker_load_template(self: ObjTaker, smf_reader: SmfReader, symbol: SmfSymbol) -> Result<Template, text>:
+    """Load a template from the TemplateCode section of an SMF file."""
+    # Check template cache first
+    if self.config.enable_caching:
+        if self.template_cache.has(symbol.name):
+            return Ok(self.template_cache[symbol.name])
+
+    # Read template section bytes from SMF
+    val section_result: Result<[u8], text> = smf_reader.read_template_section(symbol)
+    # WA-P3-generic-recv: match instead of is_err/unwrap/unwrap_err (unsubstituted T on method-returned Result)
+    val bytes: [u8] = match section_result:
+        case Result.Ok(found): found
+        case Result.Err(read_error): return Err("Failed to read template section for {symbol.name}: {read_error}")
+
+    # Parse template from bytes
+    val tmpl = parse_template(bytes, symbol)
+
+    # Cache if enabled
+    if self.config.enable_caching:
+        self.template_cache[symbol.name] = tmpl
+
+    Ok(tmpl)
+
+
+fn objtaker_get_usage_hints(self: ObjTaker, smf_reader: SmfReader, symbol_name: text) -> [InstantiationTypeHintV1]:
+    """Usage hints for a symbol.
+
+    The note.sdn metadata that used to carry these was written by a
+    removed pass; there is no source of hints.
+    """
+    []
+
+
+fn objtaker_infer_type_args(self: ObjTaker, tmpl: Template, hints: [InstantiationTypeHintV1]) -> Result<[InstantiationTypeInfoV1], text>:
+    """Infer type arguments for a template using CompilerInstantiationPortV1."""
+    if hints.len() == 0:
+        return Err("No type hints available for inference of {tmpl.name}")
+
+    val template_json = _objtaker_serialize_template_json(tmpl)
+    var hints_parts: [text] = []
+    for h in hints:
+        val ty_json = _objtaker_serialize_type_json(h.ty)
+        hints_parts = hints_parts.push("{\"source\": \"" + _objtaker_escape_json(h.source) + "\", \"ty\": " + ty_json + "}")
+    val hints_json = "[" + hints_parts.join(",") + "]"
+
+    val result_text = compiler_instantiation_infer_types_v1(
+        self.port, self.compiler_ctx.handle, template_json, hints_json)
+    val types = _objtaker_parse_types_json(result_text)
+    if types.len() == 0:
+        return Err("Type inference returned no types for {tmpl.name}")
+    Ok(types)
+
+
+fn objtaker_has_deferred_hints(self: ObjTaker, smf_reader: SmfReader, symbol: SmfSymbol) -> bool:
+    """Check if a symbol has deferred type inference hints.
+
+    Returns false for now - deferred system not yet active.
+    """
+    false
+
+
+fn objtaker_get_deferred_hints(self: ObjTaker, smf_reader: SmfReader, symbol: SmfSymbol) -> DeferredHints:
+    """Get deferred type inference hints for a symbol.
+
+    Returns empty hints for now - deferred system not yet active.
+    """
+    DeferredHints(
+        symbol: symbol.name,
+        type_vars: [],
+        constraints: [],
+        usage_sites: []
+    )
+
+
+fn template_substitute(tmpl: Template, type_args: [InstantiationTypeInfoV1]) -> SubstitutedTemplate:
+    """Create a SubstitutedTemplate with mangled name."""
+    val mangled = mangle_name(tmpl.name, type_args)
+    SubstitutedTemplate(
+        tmpl: tmpl,
+        type_args: type_args,
+        mangled_name: mangled
+    )
+
+
+struct ObjTakerCacheStats:
+    """Cache statistics."""
+    template_count: i32
+    instance_count: i32
+    metadata_count: i32
+
+fn objtaker_cache_stats(self: ObjTaker) -> ObjTakerCacheStats:
+    """Get cache statistics."""
+    ObjTakerCacheStats(template_count: self.template_cache.keys().len() as i32, instance_count: self.instance_cache.keys().len() as i32, metadata_count: self.smf_metadata.keys().len() as i32)
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+fn mangle_name(base: text, type_args: [InstantiationTypeInfoV1]) -> text:
+    """Mangle a generic name with type arguments."""
+    if type_args.len() == 0:
+        return base
+
+    var args_strs: [text] = []
+    for t in type_args:
+        args_strs = args_strs.push(t.name)
+    val args_str = args_strs.join("_")
+    "{base}${args_str}"
+
+fn type_to_mangled_str(ty: InstantiationTypeInfoV1) -> text:
+    """Convert type to mangled string representation."""
+    ty.name
+
+fn _objtaker_escape_json(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _objtaker_serialize_template_json(tmpl: Template) -> text:
+    var param_parts: [text] = []
+    for p in tmpl.type_params:
+        param_parts.push("\"" + _objtaker_escape_json(p) + "\"")
+    "{\"name\": \"" + _objtaker_escape_json(tmpl.name) + "\", \"type_params\": [" + param_parts.join(",") + "]}"
+
+fn _objtaker_serialize_type_json(ty: InstantiationTypeInfoV1) -> text:
+    var fields: [text] = []
+    fields.push('"kind":"' + _objtaker_escape_json(ty.kind) + '"')
+    fields.push('"name":"' + _objtaker_escape_json(ty.name) + '"')
+    if ty.has_bits:
+        fields.push('"bits":' + ty.bits.to_string())
+    if ty.has_signed:
+        val signed_str = if ty.signed: "true" else: "false"
+        fields.push('"signed":' + signed_str)
+    if ty.has_lanes:
+        fields.push('"lanes":' + ty.lanes.to_string())
+    if ty.args.len() > 0:
+        fields.push('"args":' + _objtaker_serialize_types_json(ty.args))
+    if ty.has_elem and ty.elem.len() > 0:
+        fields.push('"elem":' + _objtaker_serialize_type_json(ty.elem[0]))
+    "{" + fields.join(",") + "}"
+
+fn _objtaker_serialize_types_json(types: [InstantiationTypeInfoV1]) -> text:
+    var parts: [text] = []
+    for ty in types:
+        parts.push(_objtaker_serialize_type_json(ty))
+    "[" + parts.join(",") + "]"
+
+fn _objtaker_json_unquote(raw: text) -> text:
+    val s = raw.trim()
+    if s.len() < 2 or not s.starts_with("\"") or not s.ends_with("\""):
+        return s
+    s[1:s.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\").replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
+
+fn _objtaker_json_field_tail(json_text: text, key: text) -> text:
+    var object_depth = 0
+    var array_depth = 0
+    var index = 0
+    while index < json_text.len():
+        val ch = json_text[index:index + 1]
+        if ch == "\"":
+            val quote_start = index
+            index = index + 1
+            var escaped = false
+            while index < json_text.len():
+                val string_ch = json_text[index:index + 1]
+                if escaped:
+                    escaped = false
+                elif string_ch == "\\":
+                    escaped = true
+                elif string_ch == "\"":
+                    break
+                index = index + 1
+            if index >= json_text.len():
+                return ""
+            if object_depth == 1 and array_depth == 0:
+                var colon_index = index + 1
+                while colon_index < json_text.len() and (
+                    json_text[colon_index:colon_index + 1] == " " or
+                    json_text[colon_index:colon_index + 1] == "\n" or
+                    json_text[colon_index:colon_index + 1] == "\r" or
+                    json_text[colon_index:colon_index + 1] == "\t"):
+                    colon_index = colon_index + 1
+                if colon_index < json_text.len() and json_text[colon_index:colon_index + 1] == ":":
+                    val decoded_key = _objtaker_json_unquote(json_text[quote_start:index + 1])
+                    if decoded_key == key:
+                        return json_text[colon_index + 1:json_text.len()].trim()
+        elif ch == "{":
+            object_depth = object_depth + 1
+        elif ch == "}":
+            object_depth = object_depth - 1
+            if object_depth < 0:
+                return ""
+        elif ch == "[":
+            array_depth = array_depth + 1
+        elif ch == "]":
+            array_depth = array_depth - 1
+            if array_depth < 0:
+                return ""
+        index = index + 1
+    ""
+
+fn _objtaker_json_balanced_body(tail: text, open_ch: text, close_ch: text) -> text:
+    if not tail.starts_with(open_ch):
+        return ""
+    var depth = 0
+    var in_string = false
+    var escaped = false
+    var i = 0
+    while i < tail.len():
+        val ch = tail[i:i + 1]
+        if in_string:
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_string = false
+        elif ch == "\"":
+            in_string = true
+        elif ch == open_ch:
+            depth = depth + 1
+        elif ch == close_ch:
+            depth = depth - 1
+            if depth == 0:
+                return tail[1:i]
+            if depth < 0:
+                return ""
+        i = i + 1
+    ""
+
+fn _objtaker_json_field_literal(json_text: text, key: text) -> text:
+    val tail = _objtaker_json_field_tail(json_text, key)
+    if tail.len() == 0:
+        return ""
+    var end_idx = tail.len()
+    val comma_idx = tail.index_of(",") ?? -1
+    if comma_idx >= 0 and comma_idx < end_idx:
+        end_idx = comma_idx
+    val brace_idx = tail.index_of("}") ?? -1
+    if brace_idx >= 0 and brace_idx < end_idx:
+        end_idx = brace_idx
+    val bracket_idx = tail.index_of("]") ?? -1
+    if bracket_idx >= 0 and bracket_idx < end_idx:
+        end_idx = bracket_idx
+    tail[0:end_idx].trim()
+
+fn _objtaker_json_field_text(json_text: text, key: text) -> text:
+    val tail = _objtaker_json_field_tail(json_text, key)
+    if not tail.starts_with("\""):
+        return ""
+    var i = 1
+    var escaped = false
+    while i < tail.len():
+        val ch = tail[i:i + 1]
+        if escaped:
+            escaped = false
+        elif ch == "\\":
+            escaped = true
+        elif ch == "\"":
+            return _objtaker_json_unquote(tail[0:i + 1])
+        i = i + 1
+    ""
+
+fn _objtaker_json_object_array_items(json_text: text) -> [text]:
+    var body = json_text.trim()
+    if body.starts_with("[") and body.ends_with("]"):
+        body = body[1:body.len() - 1]
+    var items: [text] = []
+    var depth = 0
+    var start = -1
+    var in_string = false
+    var escaped = false
+    var i = 0
+    while i < body.len():
+        val ch = body[i:i + 1]
+        if in_string:
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_string = false
+        elif ch == "\"":
+            in_string = true
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth = depth + 1
+        elif ch == "}":
+            depth = depth - 1
+            if depth < 0:
+                return []
+            if depth == 0 and start >= 0:
+                items.push(body[start:i + 1])
+                start = -1
+        i = i + 1
+    if depth != 0 or in_string:
+        return []
+    items
+
+fn _objtaker_json_to_type_info(jv: text) -> InstantiationTypeInfoV1:
+    val kind_raw = _objtaker_json_field_text(jv, "kind")
+    val kind = if kind_raw.len() > 0: kind_raw else: "int"
+    val name_raw = _objtaker_json_field_text(jv, "name")
+    var resolved_name = name_raw
+    if name_raw.len() == 0:
+        resolved_name = match kind:
+            case "int": "i64"
+            case "float": "f64"
+            case "bool": "bool"
+            case "string": "string"
+            case _: kind
+    val bits_lit = _objtaker_json_field_literal(jv, "bits")
+    val bits_val = bits_lit.to_int() ?? -1
+    val has_bits = bits_val >= 0
+    val signed_lit = _objtaker_json_field_literal(jv, "signed")
+    val has_signed = signed_lit == "true" or signed_lit == "false"
+    val lanes_lit = _objtaker_json_field_literal(jv, "lanes")
+    val lanes_val = lanes_lit.to_int() ?? -1
+    val has_lanes = lanes_val >= 0
+    val args_body = _objtaker_json_balanced_body(_objtaker_json_field_tail(jv, "args"), "[", "]")
+    var args: [InstantiationTypeInfoV1] = []
+    if args_body.len() > 0:
+        args = _objtaker_parse_types_json("[" + args_body + "]")
+    val elem_body = _objtaker_json_balanced_body(_objtaker_json_field_tail(jv, "elem"), "{", "}")
+    var elem: [InstantiationTypeInfoV1] = []
+    val has_elem = elem_body.len() > 0
+    if has_elem:
+        elem = [_objtaker_json_to_type_info("{" + elem_body + "}")]
+    InstantiationTypeInfoV1(
+        kind: kind,
+        name: resolved_name,
+        has_bits: has_bits,
+        bits: if has_bits: bits_val else: 0,
+        has_signed: has_signed,
+        signed: signed_lit == "true",
+        has_lanes: has_lanes,
+        lanes: if has_lanes: lanes_val else: 0,
+        args: args,
+        has_elem: has_elem,
+        elem: elem
+    )
+
+fn _objtaker_parse_types_json(json_text: text) -> [InstantiationTypeInfoV1]:
+    var types: [InstantiationTypeInfoV1] = []
+    val trimmed = json_text.trim()
+    if not trimmed.starts_with("["):
+        return types
+    for elem in _objtaker_json_object_array_items(trimmed):
+        types.push(_objtaker_json_to_type_info(elem))
+    types
+
+fn _objtaker_result_json_success(json_text: text) -> bool:
+    _objtaker_json_field_literal(json_text, "success") == "true"
+
+fn _objtaker_result_json_code(json_text: text) -> [u8]:
+    var code: [u8] = []
+    val body = _objtaker_json_balanced_body(_objtaker_json_field_tail(json_text, "code"), "[", "]")
+    if body.len() == 0:
+        return code
+    for raw in body.split(","):
+        val n = raw.trim().to_int() ?? -1
+        if n >= 0 and n <= 255:
+            code.push(n as u8)
+    code
+
+fn _objtaker_result_json_error(json_text: text) -> text:
+    val err = _objtaker_json_field_text(json_text, "error")
+    if err.len() > 0:
+        return err
+    "Unknown error"
+
+fn parse_template(bytes: [u8], symbol: SmfSymbol) -> Template:
+    """Parse template from GTPL serialized bytes.
+
+    GTPL binary format:
+    - Header: magic 'GTPL' (4 bytes), version (2 bytes), template_count (u32, 4 bytes)
+    - For each template: kind (u8), serialized AST node
+
+    If the bytes contain a valid GTPL header, extracts the template kind.
+    This linker-side parser preserves opaque body bytes for compiler SFFI and
+    peels off a trailing constraint block when one is self-consistent.
+    """
+    # Validate minimum size for GTPL header (4 + 2 + 4 = 10 bytes)
+    if bytes.len() >= 10:
+        # Check GTPL magic: 0x47 0x54 0x50 0x4C
+        val has_magic = (bytes[0] == 0x47 and bytes[1] == 0x54 and bytes[2] == 0x50 and bytes[3] == 0x4C)
+        if has_magic:
+            # Parse version
+            val version_major = bytes[4]
+            val version_minor = bytes[5]
+
+            # Parse template_count (u32 little-endian at offset 6)
+            val tc0 = bytes[6] as i32
+            val tc1 = bytes[7] as i32
+            val tc2 = bytes[8] as i32
+            val tc3 = bytes[9] as i32
+            val template_count = tc0 | (tc1 << 8) | (tc2 << 16) | (tc3 << 24)
+
+            # Extract first template's kind byte if available (offset 10)
+            var kind = TemplateKind.Function
+            if bytes.len() > 10:
+                val kind_byte = bytes[10]
+                kind = match kind_byte:
+                    case 0: TemplateKind.Function
+                    case 1: TemplateKind.Struct
+                    case 2: TemplateKind.Class
+                    case 3: TemplateKind.Enum
+                    case 4: TemplateKind.Trait
+                    case _: TemplateKind.Function
+
+            # Preserve opaque body bytes for the compiler SFFI, but peel off
+            # a valid trailing constraint block if one is present.
+            val (body, constraints) = split_gtpl_body_and_constraints(bytes, 11)
+
+            return Template(
+                name: symbol.name,
+                type_params: generate_type_params(symbol.template_param_count),
+                kind: kind,
+                body: body,
+                constraints: constraints
+            )
+
+    # No valid GTPL header — treat entire byte array as opaque body
+    Template(
+        name: symbol.name,
+        type_params: generate_type_params(symbol.template_param_count),
+        kind: TemplateKind.Function,
+        body: bytes,
+        constraints: []
+    )
+
+fn parse_gtpl_constraints(bytes: [u8], offset: i32) -> [TypeConstraint]:
+    """Parse type constraints from GTPL binary data at the given offset.
+
+    Constraint block format (v1.1+):
+      count: u32 (4 bytes, little-endian)
+      For each constraint:
+        param_len: u16 (2 bytes) + param: [u8; param_len]
+        bound_len: u16 (2 bytes) + bound: [u8; bound_len]
+
+    Returns empty list if offset is beyond data or count is zero.
+    """
+    var constraints: [TypeConstraint] = []
+    # Need at least 4 bytes for the count field
+    if offset + 4 > bytes.len():
+        return constraints
+
+    # Read count (u32 little-endian)
+    val c0 = bytes[offset] as i32
+    val c1 = bytes[offset + 1] as i32
+    val c2 = bytes[offset + 2] as i32
+    val c3 = bytes[offset + 3] as i32
+    val count = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24)
+
+    if count == 0:
+        return constraints
+
+    var pos = offset + 4
+    var i = 0
+    while i < count:
+        # Read param string (length-prefixed u16)
+        if pos + 2 > bytes.len():
+            return constraints
+        val p_len = (bytes[pos] as i32) | ((bytes[pos + 1] as i32) << 8)
+        pos = pos + 2
+        if pos + p_len > bytes.len():
+            return constraints
+        var param_chars: [text] = []
+        var j = 0
+        while j < p_len:
+            param_chars = param_chars.push(char_from_byte_obj(bytes[pos + j]))
+            j = j + 1
+        val param = param_chars.join("")
+        pos = pos + p_len
+
+        # Read bound string (length-prefixed u16)
+        if pos + 2 > bytes.len():
+            return constraints
+        val b_len = (bytes[pos] as i32) | ((bytes[pos + 1] as i32) << 8)
+        pos = pos + 2
+        if pos + b_len > bytes.len():
+            return constraints
+        var bound_chars: [text] = []
+        var k = 0
+        while k < b_len:
+            bound_chars = bound_chars.push(char_from_byte_obj(bytes[pos + k]))
+            k = k + 1
+        val bound = bound_chars.join("")
+        pos = pos + b_len
+
+        constraints = constraints.push(TypeConstraint(param: param, bound: bound))
+        i = i + 1
+
+    constraints
+
+fn split_gtpl_body_and_constraints(bytes: [u8], body_offset: i32) -> ([u8], [TypeConstraint]):
+    """Split GTPL payload into opaque body bytes and an optional trailing constraint block.
+
+    The current writer does not include a body-length field, so detection is
+    heuristic: scan candidate suffix offsets and accept the first offset whose
+    constraint block fully consumes the remaining bytes.
+    """
+    var body: [u8] = []
+    if body_offset >= bytes.len():
+        return (body, [])
+
+    body = bytes[body_offset..]
+    var candidate = body_offset
+    while candidate + 4 <= bytes.len():
+        val constraints = parse_gtpl_constraints(bytes, candidate)
+        if constraints.len() > 0 and gtpl_constraints_block_size(bytes, candidate, constraints.len() as i32) == (bytes.len() - candidate):
+            return (bytes[body_offset:candidate], constraints)
+        candidate = candidate + 1
+
+    (body, [])
+
+fn gtpl_constraints_block_size(bytes: [u8], offset: i32, expected_count: i32) -> i32:
+    """Return constraint block size when the block is well-formed, otherwise 0."""
+    if offset + 4 > bytes.len() or expected_count <= 0:
+        return 0
+
+    var pos = offset + 4
+    var i = 0
+    while i < expected_count:
+        if pos + 2 > bytes.len():
+            return 0
+        val p_len = (bytes[pos] as i32) | ((bytes[pos + 1] as i32) << 8)
+        pos = pos + 2
+        if pos + p_len > bytes.len():
+            return 0
+        pos = pos + p_len
+
+        if pos + 2 > bytes.len():
+            return 0
+        val b_len = (bytes[pos] as i32) | ((bytes[pos + 1] as i32) << 8)
+        pos = pos + 2
+        if pos + b_len > bytes.len():
+            return 0
+        pos = pos + b_len
+        i = i + 1
+
+    pos - offset
+
+fn char_from_byte_obj(b: u8) -> text:
+    """Convert byte to single-character string using ASCII mapping."""
+    val ascii_table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    val idx = (b as i32) - 32
+    if idx >= 0 and idx < ascii_table.len():
+        ascii_table[idx:idx + 1]
+    else:
+        "?"
+
+fn generate_type_params(count: i32) -> [text]:
+    """Generate type parameter names T, U, V, etc."""
+    val names: [text] = ["T", "U", "V", "W", "X", "Y", "Z"]
+    var result: [text] = []
+    for i in 0..count:
+        if i < names.len():
+            result = result.push(names[i])
+        else:
+            result = result.push("T{i}")
+    result
+
+# ============================================================================
+# SMF Reader Interface (to be implemented by smf_reader.spl)
+# ============================================================================
+
+trait SmfReader:
+    """Interface for reading SMF files."""
+    fn path() -> text:
+        pass
+    fn lookup_symbol(name: text) -> Result<SmfSymbol, text>:
+        pass
+    fn read_code(symbol: SmfSymbol) -> Result<[u8], text>:
+        pass
+    fn read_template_section(symbol: SmfSymbol) -> Result<[u8], text>:
+        pass
+
+# ============================================================================
+# Dead-Strip & Subsection Reachability Helpers
+# ============================================================================
+
+# reason: section name and comdat flag cross-check dead-strip eligibility
+@allow(primitive_api)
+pub fn objtaker_section_dead_strip_eligible(section_name: text, is_comdat: bool = false) -> bool:
+    """Return true when a section participates in reachability dead-stripping."""
+    if is_comdat:
+        return true
+    section_name.starts_with(".text$") or
+        section_name.starts_with(".rdata$") or
+        section_name.starts_with(".data$") or
+        section_name.starts_with(".bss$") or
+        section_name.starts_with(".pdata$") or
+        section_name.starts_with(".xdata$") or
+        section_name.starts_with(".text.") or
+        section_name.starts_with(".rodata.") or
+        section_name.starts_with(".data.") or
+        section_name.starts_with(".bss.") or
+        section_name == "__text" or
+        section_name == "__const" or
+        section_name == "__cstring" or
+        section_name == "__data" or
+        section_name == "__TEXT,__text" or
+        section_name == "__TEXT,__const" or
+        section_name == "__TEXT,__cstring" or
+        section_name == "__DATA,__data"
+
+pub fn objtaker_filter_dead_strip_symbols(symbols: [SmfSymbol], roots: [text],
+        edges: Dict<text, [text]>) -> [SmfSymbol]:
+    """Keep only SMF symbols reachable from roots through reference edges."""
+    var live: Dict<text, bool> = {}
+    var worklist: [text] = []
+    for root in roots:
+        if root != "" and not live.contains_key(root):
+            live[root] = true
+            worklist.push(root)
+    var idx: i64 = 0
+    while idx < worklist.len():
+        val sym_name = worklist[idx]
+        idx = idx + 1
+        if edges.contains_key(sym_name):
+            for target in edges[sym_name]:
+                if target != "" and not live.contains_key(target):
+                    live[target] = true
+                    worklist.push(target)
+    var kept: [SmfSymbol] = []
+    for sym in symbols:
+        if live.contains_key(sym.name):
+            kept.push(sym)
+    kept
+
+# ============================================================================
+# Compiler Instantiation Port Integration
+# ============================================================================
+#
+# ObjTaker uses CompilerInstantiationPortV1 (00.common) for:
+# - Type inference (compiler_instantiation_infer_types_v1)
+# - Template instantiation (compiler_instantiation_instantiate_template_v1)
+# - Type checking (compiler_instantiation_check_types_v1)
+#
+# Benefits of port decoupling:
+# - Zero upward dependency from 70.backend/linker (compiler_codegen) to 99.loader (compiler_driver)
+# - Strict acyclic 6-pack DSO dependency DAG
+# - Fail-closed unbound noop port default when no driver/loader provider is bound
+#
+# ============================================================================
+# Exports
+# ============================================================================
+
+# Note: Uses CompilerInstantiationPortV1 from compiler.common.compiler_instantiation_port_v1

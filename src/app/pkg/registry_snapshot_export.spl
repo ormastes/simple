@@ -1,0 +1,285 @@
+# Pure unsigned export of caller-reviewed release/policy inputs. This module
+# does not admit releases, authenticate publishers, load secrets, sign, perform
+# I/O, or deploy. Callers retain review, prior-state CAS and protected signing
+# authority. Public keys are explicitly supplied expectations, never trust roots
+# inferred from package metadata. Signing requests must be fulfilled separately.
+# Conflicts are checked within this reviewed input batch. Historical immutable
+# identity admission and completeness of the ledger remain caller obligations;
+# supplied revision floors do not perform a durable compare-and-swap.
+use app.pkg.archive_descriptor.{PackageDescriptorVariant}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveCandidate}
+use app.pkg.register.{registration_component, validate_registration_package, validate_registration_registry_id}
+use app.pkg.registry_policy.{PackageInstallDenial, decode_package_registry_policy, validate_registry_install_denials}
+use app.pkg.registry_release_shard.{_bind_release_shard_catalog, registry_release_shard_key}
+use app.pkg.registry_snapshot.{PackageSnapshotTrust, PackageShardRequest, _bind_package_snapshot, bind_package_snapshot_shard}
+use app.pkg.registry_version.{parse_registry_version}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_sidecar}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
+
+pub enum PackageSnapshotSigningRole:
+    Snapshot
+    ReleaseShard
+
+pub struct PackageReviewedArtifactLocation:
+    sha256: text
+    @allow(primitive_api) # reason: exact archive byte length from the reviewed release wire record
+    length: i64
+    https: text
+
+pub struct PackageReviewedReleaseExport:
+    publisher_id: text
+    sidecar: PackageReleaseSidecarBinding
+    sidecar_bytes: [u8]
+    locations: [PackageReviewedArtifactLocation]
+
+# reason: explicit protocol generation/revision counters and UTC Unix-second wire values; no implicit clock or mutable global state
+@allow(primitive_api)
+pub struct PackageSnapshotExportInput:
+    registry: text
+    generation: i64
+    previous_generation: i64
+    policy_revision: i64
+    previous_policy_revision: i64
+    previous_denial_content_sha256: text?
+    issued_unix_seconds: i64
+    expires_unix_seconds: i64
+    now_unix_seconds: i64
+    snapshot_public_key: [u8]
+    release_shard_public_key: [u8]
+    releases: [PackageReviewedReleaseExport]
+    denials: [PackageInstallDenial]
+
+pub struct PackageUnsignedRegistryObject:
+    relative_path: text
+    sha256: text
+    bytes: [u8]
+
+pub struct PackageSnapshotSigningRequest:
+    role: PackageSnapshotSigningRole
+    expected_public_key: [u8]
+    object: PackageUnsignedRegistryObject
+    signature_path: text
+
+pub struct PackageUnsignedSnapshotExport:
+    objects: [PackageUnsignedRegistryObject]
+    snapshot: PackageUnsignedRegistryObject
+    signing_requests: [PackageSnapshotSigningRequest]
+    denial_content_sha256: text
+
+pub fn export_unsigned_package_snapshot(input: PackageSnapshotExportInput) -> Result<PackageUnsignedSnapshotExport, text>:
+    """Emit bounded canonical metadata and role-separated signing requests, never signatures."""
+    _validate_snapshot_export_input(input)?
+    var objects: Dict<text, PackageUnsignedRegistryObject> = {}
+    var releases: Dict<text, SdnValue> = {}
+    var publishers: Dict<text, text> = {}
+    var release_shards: Dict<text, text> = {}
+    var shard_names: Dict<text, text> = {}
+    var retained_bytes = 0
+    for release in input.releases:
+        val identity = release.sidecar.identity
+        if identity.registry != input.registry:
+            return Err("Snapshot export release belongs to a different registry")
+        validate_registration_package(identity.name)?
+        parse_registry_version(identity.version)?
+        if not registration_component(identity.kind, "abcdefghijklmnopqrstuvwxyz0123456789_-", 64):
+            return Err("Snapshot export requires a bounded package kind")
+        _validate_export_publisher(release.publisher_id)?
+        # Historic ownership changes require a separate reviewed transfer schema.
+        if publishers.contains_key(identity.name) and publishers[identity.name] != release.publisher_id:
+            return Err("Snapshot export contains conflicting package publisher bindings")
+        publishers[identity.name] = release.publisher_id
+        val key = identity.name + "@" + identity.version
+        if releases.contains_key(key):
+            return Err("Snapshot export contains a duplicate or conflicting release identity")
+        val decoded = decode_package_release_sidecar(release.sidecar_bytes, release.sidecar)?
+        val location_record = _snapshot_export_locations(release, decoded.artifacts.candidates)?
+        val package = SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+            "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)})
+        releases[key] = SdnValue.Dict({"package": package, "publisher_id": SdnValue.String(release.publisher_id),
+            "sha256": SdnValue.String(release.sidecar.sha256), "length": SdnValue.Int(release.sidecar.length),
+            "locations": location_record})
+        val shard = registry_release_shard_key(identity.name)?
+        shard_names[shard] = ""
+        release_shards[key] = shard
+        val object = _snapshot_export_object(release.sidecar_bytes)?
+        objects[object.relative_path] = object
+        retained_bytes = retained_bytes + release.sidecar_bytes.len()
+        if retained_bytes > 16777216:
+            return Err("Snapshot export exceeds its 16 MiB metadata budget")
+    val policy_record = _snapshot_export_policy(input)?
+    # The decision-content digest excludes expiry, generation and revision. An
+    # expiry-only renewal can retain its revision; changed decisions cannot.
+    val denial_content = match policy_record.get("install_denials"):
+        case Some(value): value
+        case None: return Err("Snapshot export policy is missing its denial content")
+    val denial_content_sha256 = package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(denial_content) + "\n"))?
+    if input.previous_generation > 0 and input.policy_revision == input.previous_policy_revision:
+        if (input.previous_denial_content_sha256 ?? "") != denial_content_sha256:
+            return Err("Snapshot export changes denial content without advancing the policy revision")
+    val policy = _snapshot_export_document(policy_record)?
+    objects[policy.relative_path] = policy
+    var shard_digests: Dict<text, SdnValue> = {}
+    var shard_records: Dict<text, SdnValue> = {}
+    var shard_objects: Dict<text, PackageUnsignedRegistryObject> = {}
+    val ordered_shards = sdn_canonical_key_order(shard_names.keys())
+    val ordered_releases = sdn_canonical_key_order(releases.keys())
+    for shard in ordered_shards:
+        var entries: [SdnValue] = []
+        for key in ordered_releases:
+            if release_shards[key] == shard:
+                entries.push(releases[key])
+        var fields = _snapshot_export_envelope(input, "simple-registry-release-shard/1")
+        fields["shard"] = SdnValue.String(shard)
+        fields["releases"] = SdnValue.Array(entries)
+        val shard_record = SdnValue.Dict(fields)
+        val object = _snapshot_export_document(shard_record)?
+        objects[object.relative_path] = object
+        shard_records[shard] = shard_record
+        shard_objects[shard] = object
+        shard_digests[shard] = SdnValue.String(object.sha256)
+    var snapshot_fields = _snapshot_export_envelope(input, "simple-registry-snapshot/1")
+    snapshot_fields["shards"] = SdnValue.Dict(shard_digests)
+    snapshot_fields["policy"] = SdnValue.Dict({"sha256": SdnValue.String(policy.sha256), "length": SdnValue.Int(policy.bytes.len())})
+    val snapshot_record = SdnValue.Dict(snapshot_fields)
+    val snapshot_object = _snapshot_export_document(snapshot_record)?
+    val snapshot = PackageUnsignedRegistryObject(relative_path: "snapshot.sdn", sha256: snapshot_object.sha256, bytes: snapshot_object.bytes)
+    # Reuse client FIELD checks only. No signature verifier is bypassed to claim
+    # authentication: these unsigned references remain local and are not returned.
+    val trust = PackageSnapshotTrust(registry: input.registry, snapshot_key: input.snapshot_public_key,
+        release_shard_key: input.release_shard_public_key, now_unix_seconds: input.now_unix_seconds,
+        minimum_generation: input.previous_generation, previous_sha256: None, minimum_policy_revision: input.previous_policy_revision)
+    val reference = _bind_package_snapshot(snapshot_record, snapshot.sha256, trust)?
+    decode_package_registry_policy(policy.bytes, reference)?
+    var requests: [PackageSnapshotSigningRequest] = []
+    for shard in ordered_shards:
+        val shard_trust = bind_package_snapshot_shard(reference,
+            PackageShardRequest(shard: shard, minimum_generation: input.previous_generation, previous_sha256: None))?
+        _bind_release_shard_catalog(shard_records[shard], shard_objects[shard].sha256, shard_trust)?
+        requests.push(PackageSnapshotSigningRequest(role: PackageSnapshotSigningRole.ReleaseShard,
+            expected_public_key: input.release_shard_public_key, object: shard_objects[shard],
+            signature_path: "objects/sha256/" + shard_objects[shard].sha256 + ".ed25519"))
+    requests.push(PackageSnapshotSigningRequest(role: PackageSnapshotSigningRole.Snapshot,
+        expected_public_key: input.snapshot_public_key, object: snapshot, signature_path: "snapshot.ed25519"))
+    var ordered: [PackageUnsignedRegistryObject] = []
+    retained_bytes = snapshot.bytes.len()
+    for path in sdn_canonical_key_order(objects.keys()):
+        val object = objects[path]
+        retained_bytes = retained_bytes + object.bytes.len()
+        if retained_bytes > 16777216:
+            return Err("Snapshot export exceeds its 16 MiB metadata budget")
+        ordered.push(object)
+    Ok(PackageUnsignedSnapshotExport(objects: ordered, snapshot: snapshot, signing_requests: requests,
+        denial_content_sha256: denial_content_sha256))
+
+fn _validate_snapshot_export_input(input: PackageSnapshotExportInput) -> Result<(), text>:
+    validate_registration_registry_id(input.registry)?
+    if input.previous_generation < 0 or input.generation <= input.previous_generation:
+        return Err("Snapshot export requires a strictly advancing generation")
+    if input.previous_policy_revision < 0 or input.policy_revision < 1 or input.policy_revision < input.previous_policy_revision:
+        return Err("Snapshot export policy revision rolls back reviewed state")
+    if input.previous_generation > 0:
+        if not sha256_lower_hex_valid(input.previous_denial_content_sha256 ?? ""):
+            return Err("Snapshot export requires the previous canonical denial-content SHA-256")
+    elif input.previous_policy_revision != 0 or input.previous_denial_content_sha256.?:
+        return Err("Snapshot export initial generation cannot claim previous policy state")
+    if input.issued_unix_seconds <= 0 or input.issued_unix_seconds > input.now_unix_seconds or input.expires_unix_seconds <= input.now_unix_seconds:
+        return Err("Snapshot export requires an explicit valid issuance and expiry window")
+    if input.snapshot_public_key.len() != 32 or input.release_shard_public_key.len() != 32:
+        return Err("Snapshot export requires explicit 32-byte public keys for both signing roles")
+    val snapshot_key_digest = package_bytes_sha256(input.snapshot_public_key)?
+    val shard_key_digest = package_bytes_sha256(input.release_shard_public_key)?
+    if snapshot_key_digest == shard_key_digest:
+        return Err("Snapshot and release-shard signing roles require distinct public keys")
+    if input.releases.len() > 512 or input.denials.len() > 2048:
+        return Err("Snapshot export exceeds its release or denial count limit")
+    Ok(())
+
+fn _snapshot_export_locations(release: PackageReviewedReleaseExport,
+        candidates: [PackageArchiveCandidate]) -> Result<SdnValue, text>:
+    if release.locations.len() != candidates.len():
+        return Err("Every exported artifact requires exactly one reviewed location")
+    var locations: Dict<text, SdnValue> = {}
+    var variants: Dict<text, text> = {}
+    for candidate in candidates:
+        val key = _snapshot_export_variant_key(candidate.variant)
+        if variants.contains_key(key):
+            return Err("Snapshot export contains duplicate or conflicting artifact variants")
+        variants[key] = candidate.sha256
+        var selected: PackageReviewedArtifactLocation? = None
+        for location in release.locations:
+            if location.sha256 == candidate.sha256:
+                if selected.?:
+                    return Err("Snapshot export contains duplicate artifact locations")
+                selected = Some(location)
+        val location = match selected:
+            case Some(value): value
+            case None: return Err("Snapshot export has no reviewed location for an admitted artifact")
+        if not sha256_lower_hex_valid(location.sha256) or location.length != candidate.length:
+            return Err("Snapshot export location digest or length differs from its sidecar")
+        if location.https.byte_len() > 2048 or not location.https.starts_with("https://"):
+            return Err("Snapshot export artifact location requires bounded HTTPS")
+        # Parsing only: this address is never resolved, dialed, exported or trusted.
+        bounded_http_target_v1(location.https, "127.0.0.1", false)?
+        if locations.contains_key(location.sha256):
+            return Err("Snapshot export requires an unambiguous location per archive digest")
+        locations[location.sha256] = SdnValue.Dict({"https": SdnValue.String(location.https), "length": SdnValue.Int(location.length)})
+    Ok(SdnValue.Dict(locations))
+
+fn _snapshot_export_variant_key(variant: PackageDescriptorVariant) -> text:
+    val phase = match variant.phase:
+        case Some(value): SdnValue.Dict({"schema": SdnValue.String(value.schema), "number": SdnValue.Int(value.number)})
+        case None: SdnValue.Null
+    sdn_encode_canonical(SdnValue.Dict({"role": SdnValue.String(variant.role), "host": SdnValue.String(variant.host),
+        "profile": SdnValue.String(variant.profile), "phase": phase, "package_epoch": SdnValue.Int(variant.package_epoch),
+        "cpu_baseline": SdnValue.String(variant.cpu_baseline ?? ""), "libc": SdnValue.String(variant.libc ?? ""),
+        "minimum_libc": SdnValue.String(variant.minimum_libc ?? ""), "compiler_abi": SdnValue.Int(variant.compiler_abi ?? -1),
+        "runtime_abi": SdnValue.Int(variant.runtime_abi ?? -1), "plugin_abi": SdnValue.Int(variant.plugin_abi ?? -1)}))
+
+fn _snapshot_export_policy(input: PackageSnapshotExportInput) -> Result<SdnValue, text>:
+    validate_registry_install_denials(input.denials)?
+    var records: Dict<text, SdnValue> = {}
+    for denial in input.denials:
+        var fields: Dict<text, SdnValue> = {"kind": SdnValue.String(denial.kind), "subject": SdnValue.String(denial.subject),
+            "reason": SdnValue.String(denial.reason)}
+        if denial.kind == "version":
+            fields["version"] = SdnValue.String(denial.version ?? "")
+        val key = denial.kind + ":" + denial.subject + ":" + (denial.version ?? "")
+        records[key] = SdnValue.Dict(fields)
+    var denials: [SdnValue] = []
+    for key in sdn_canonical_key_order(records.keys()):
+        denials.push(records[key])
+    Ok(SdnValue.Dict({"schema": SdnValue.String("simple-registry-policy/1"), "registry": SdnValue.String(input.registry),
+        "revision": SdnValue.Int(input.policy_revision), "expires_unix_seconds": SdnValue.Int(input.expires_unix_seconds),
+        "install_denials": SdnValue.Array(denials)}))
+
+fn _validate_export_publisher(publisher: text) -> Result<(), text>:
+    if not registration_component(publisher, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-", 128):
+        return Err("Snapshot export requires a bounded stable publisher identifier")
+    Ok(())
+
+fn _snapshot_export_envelope(input: PackageSnapshotExportInput, schema: text) -> Dict<text, SdnValue>:
+    {"schema": SdnValue.String(schema), "registry": SdnValue.String(input.registry),
+        "generation": SdnValue.Int(input.generation), "policy_revision": SdnValue.Int(input.policy_revision),
+        "issued_unix_seconds": SdnValue.Int(input.issued_unix_seconds), "expires_unix_seconds": SdnValue.Int(input.expires_unix_seconds)}
+
+fn _snapshot_export_document(value: SdnValue) -> Result<PackageUnsignedRegistryObject, text>:
+    val object = _snapshot_export_object(text_to_bytes_linear(sdn_encode_canonical(value) + "\n"))?
+    val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 10, max_nodes: 32768,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(object.bytes, limits):
+        case Err(issue): return Err("Snapshot export emitted metadata outside the client parsing profile: {issue.message}")
+        case Ok(_): ()
+    Ok(object)
+
+fn _snapshot_export_object(bytes: [u8]) -> Result<PackageUnsignedRegistryObject, text>:
+    if bytes.len() == 0 or bytes.len() > 1048576:
+        return Err("Snapshot export metadata object must contain between 1 and 1048576 bytes")
+    val digest = package_bytes_sha256(bytes)?
+    Ok(PackageUnsignedRegistryObject(relative_path: "objects/sha256/" + digest + ".sdn", sha256: digest, bytes: bytes))

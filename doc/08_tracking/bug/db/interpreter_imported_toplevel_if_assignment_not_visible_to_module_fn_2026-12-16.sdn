@@ -1,0 +1,51 @@
+strings |id, value|
+
+
+bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, P3, closed, Interpreter: an imported module's top-level `if` body assignment to its own `var` is not seen by that module's functions, src/compiler_rust/compiler/src/interpreter_eval.rs, 0, test/01_unit/compiler/interpreter/imported_toplevel_if_assign_repro_spec.spl, 2026-12-16, 2026-12-17, true
+
+
+bug_descriptions |bug_id, line_num, content|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, 0, "hmod.spl: var hits: i64 = 0 / if hits == 0: hits = hits + 5 / fn hits_now() -> i64: hits. main.spl: use hmod.{hits_now} / print(\"hits {hits_now()}\"). SIMPLE_EXECUTION_MODE=interpret prints hits 0; the JIT lane (SIMPLE_JIT_STRICT=1) prints hits 5. A direct top-level assignment (hits = hits + 5, no `if`) prints 5 on both lanes. Measured 2026-12-16 on release tip 1ec2847548f (private release seed), found while writing the JIT prevention spec of jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16; not caused by that fix (base binary shows it)."
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, 1, "Suspected area: the flattened statement-owner view (interpreter_eval.rs, FLATTEN_STATEMENT_OWNER_MARKER_PREFIX handling) writes the nested assignment to a copy or to the entry view instead of the owner's module global."
+
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, configuration_specific, toolchain.bootstrap_seed, implementation, reviewed, src/compiler_rust/compiler/src/interpreter_eval.rs, doc/08_tracking/bug/db/interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16.sdn; src/compiler_rust/compiler/src/interpreter_eval.rs, 2026-12-17, p15-wave3b-todo-reconcile
+
+
+bug_scope_selectors |bug_id, group_id, dimension, value|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, primary, stage, seed
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, primary, execution, interpreter
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, rust_unit, toolchain, rust_seed
+
+bug_investigation_logs |bug_id, line_num, content|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, 0, "2026-12-17 rel100-opus-jitimp-review-fix: not limited to `if`. The same fault shows for `while` and `for` bodies at module top level of an imported module: hmod.spl var hits: i64 = 0 / for i in 0..3: hits = hits + 5 -> interpreter prints hits 0, JIT (SIMPLE_JIT_STRICT=1) hits 15; b.spl val X: i64 = 2000 / var w: i64 = 0 / while w < X: w = w + 700 / if w > 1500: break, with the entry importing another module's X -> interpreter b_w() 0, JIT 2100. Measured on the PR #17860 seed (interpreter lane unchanged by that PR). Any compound top-level statement body, not only an if body, loses its assignments to the module's own var."
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, 1, "2026-12-17 p15-wave3b (impl_sha=50b5ab4274a88e046a38c84023ec7badb63055de): ROOT CAUSE: (1) top-level assignments (`=`, `+=`, fast-path loops, functional updates) in `node_exec.rs` / `interpreter_control.rs` updated `env` and `MODULE_GLOBALS` but not `MODULE_GLOBALS_BY_OWNER[owner]`, and `interpreter_eval.rs` did not set `CURRENT_EXEC_MODULE` for `statement_owner` statements; (2) subsequent `Node::UseStmt` (`load_and_merge_module` -> `evaluate_module_exports` with `strict=false`) re-ran `Node::Let`/`Node::Assignment` only (skipping `If`/`While`/`For`) and overwrote `MODULE_GLOBALS_BY_OWNER[owner]` back to initial values. FIX: added `sync_module_global_write` in `node_exec.rs` (wired into `exec_assignment`, `exec_augmented_assignment`, `FunctionalUpdate`, and `interpreter_control.rs::fast_path_store`); in `interpreter_eval.rs`, sync owner globals into `env`, guard `CURRENT_EXEC_MODULE` per `statement_owner`, preserve `flattened_owners` live globals across `Node::UseStmt` export evaluation, and unpack live flattened exports; also set `CURRENT_EXEC_MODULE` for strict lazy top-level statements in `evaluation_helpers.rs`. RED->GREEN: `imported_toplevel_statement_tests` failed 3/4 (`if`, `while`, `for`) before fix, then `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib -j 4 interpreter` passed 1344/1344 (5/5 in `imported_toplevel_statement_tests`). Awaits rebuilt seed binary live spec verification."
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, 2, "2026-12-17 p15-seed-tip-verify (seed_source_sha=6fae148fe4e74ca4f85b745a8dd84c481a09c27c, seed_digest=706bbc9d00e6c299574ef4bcc35b77f8b8dad8ab4b6e218d5b5ac788e2f3b1c2, spec_sha=ea7d346b6e26f0a9a44a6b38c21e7e1b41edf4ae, linux_aarch64): live tip seed (--no-session-daemon) PASS: imported_toplevel_if_assign_repro_spec.spl 1/1 (224ms, 0.94s wall, 347232 KB RSS) and imported_toplevel_if_assign_prevention_spec.spl 2/2 (304ms, 1.04s wall, 347368 KB RSS, covering if/while+break/for/+=/push/same-name isolation + strict JIT parity). close_evidence reproducer=test/01_unit/compiler/interpreter/imported_toplevel_if_assign_repro_spec.spl prevention=test/01_unit/compiler/interpreter/imported_toplevel_if_assign_prevention_spec.spl"
+
+
+bug_fix_claims |bug_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, waiting_verify, p15-wave3b-todo-reconcile, 2026-12-17T05:25:00Z, 2026-12-17T05:25:00Z, open, "impl_sha=50b5ab4274a88e046a38c84023ec7badb63055de; cargo test interpreter 1344/1344 PASS (5/5 imported_toplevel_statement_tests); awaits rebuilt seed binary live spec"
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, done, p15-seed-tip-verify, 2026-12-17T08:15:00Z, 2026-12-17T08:15:00Z, verification_pending, "tip seed 6fae148fe4e verified repro 1/1 and prevention 2/2 PASS"
+
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, rust_interp_unit, src/compiler_rust/compiler/src/interpreter_eval.rs, rust_unit, one_eligible, doc/08_tracking/bug/db/interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16.sdn
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, seed_live_spec, test/01_unit/compiler/interpreter/imported_toplevel_if_assign_repro_spec.spl, primary, all_required_routes, doc/08_tracking/bug/db/interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16.sdn
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, seed_live_prevention_spec, test/01_unit/compiler/interpreter/imported_toplevel_if_assign_prevention_spec.spl, primary, all_required_routes, doc/08_tracking/bug/db/interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16.sdn
+
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, rust_interp_unit, rcpt_linux_rust_interp_20261217, pass, 1344, linux_aarch64, rust_cargo_test, rust_seed, seed, 50b5ab4274a88e046a38c84023ec7badb63055de, src/compiler_rust/compiler/src/interpreter_eval.rs, "cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib -j 4 interpreter (1344 passed; 5/5 imported_toplevel_statement_tests)", 2026-12-17
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, seed_live_spec, rcpt_linux_seed_tip_repro_1542_20261217, pass, 1, linux_aarch64, interpreter, rust_seed, seed, ea7d346b6e26f0a9a44a6b38c21e7e1b41edf4ae, 706bbc9d00e6c299574ef4bcc35b77f8b8dad8ab4b6e218d5b5ac788e2f3b1c2, test/01_unit/compiler/interpreter/imported_toplevel_if_assign_repro_spec.spl, 2026-12-17
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, seed_live_prevention_spec, rcpt_linux_seed_tip_prev_1542_20261217, pass, 2, linux_aarch64, interpreter, rust_seed, seed, ea7d346b6e26f0a9a44a6b38c21e7e1b41edf4ae, 706bbc9d00e6c299574ef4bcc35b77f8b8dad8ab4b6e218d5b5ac788e2f3b1c2, test/01_unit/compiler/interpreter/imported_toplevel_if_assign_prevention_spec.spl, 2026-12-17
+
+
+bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, fixed, rcpt_linux_rust_interp_20261217;rcpt_linux_seed_tip_repro_1542_20261217;rcpt_linux_seed_tip_prev_1542_20261217, doc/08_tracking/bug/db/interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16.sdn, 2026-12-17, p15-seed-tip-verify
+
+
+bug_closure |bug_id, reason, raw_status, recorded_at|
+    interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16, fixed, closed, 2026-12-17
+

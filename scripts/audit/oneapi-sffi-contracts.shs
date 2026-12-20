@@ -1,0 +1,87 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+owner="$root/src/lib/nogc_sync_mut/io/oneapi_sffi.spl"
+native="$root/src/runtime/runtime_native.c"
+seed="$root/src/runtime/runtime_native_gpu_stub.c"
+dispatcher="$root/src/compiler_rust/compiler/src/interpreter_extern/oneapi.rs"
+
+declarations=$(grep -c '^[[:space:]]*extern fn rt_oneapi_' "$owner")
+if [ "$declarations" -ne 24 ]; then
+    echo "oneAPI extern inventory changed without contract review" >&2
+    exit 1
+fi
+tagged=$(awk '
+    /@unsafe\(.*capabilities: \[.*ffi.*\]\)$/ { previous_is_ffi = 1; next }
+    /^[[:space:]]*extern fn rt_oneapi_/ { if (previous_is_ffi) tagged++ }
+    { previous_is_ffi = 0 }
+    END { print tagged + 0 }
+' "$owner")
+if [ "$tagged" -ne "$declarations" ]; then
+    echo "every oneAPI declaration must be explicitly unsafe(ffi)" >&2
+    exit 1
+fi
+awk '
+    function indent(line, copy) {
+        copy = line
+        sub(/[^ ].*$/, "", copy)
+        return length(copy)
+    }
+    /unsafe\(capabilities: \[.*ffi.*\]\):[[:space:]]*$/ {
+        unsafe_indent = indent($0)
+        inside_unsafe = 1
+        next
+    }
+    inside_unsafe && NF && indent($0) <= unsafe_indent { inside_unsafe = 0 }
+    /rt_oneapi_/ && !/^[[:space:]]*extern fn / && !inside_unsafe {
+        print "unscoped oneAPI call at line " FNR ": " $0 > "/dev/stderr"
+        failed = 1
+    }
+    END { if (failed) exit 1 }
+' "$owner"
+
+# Both translation units include one capability-unavailable implementation.
+provider="$root/src/runtime/runtime_hosted_backend_stubs_impl.h"
+for unit in "$native" "$seed"; do
+    grep -Fx '#include "runtime_hosted_backend_stubs_impl.h"' "$unit" >/dev/null || {
+        echo "missing shared oneAPI provider include in $unit" >&2
+        exit 1
+    }
+    if grep '^[a-z_][a-z_0-9 *]*rt_oneapi_[a-z_]*(' "$unit" >/dev/null; then
+        echo "unexpected local oneAPI provider in $unit" >&2
+        exit 1
+    elif [ "$?" -ne 1 ]; then
+        echo "oneAPI local provider scan failed" >&2
+        exit 2
+    fi
+done
+provider_symbols=$(grep -c '^[a-z_][a-z_0-9 *]*rt_oneapi_[a-z_]*(' "$provider")
+dispatcher_symbols=$(grep -c '^    ("rt_oneapi_' "$dispatcher")
+if [ "$provider_symbols" -ne 14 ] || [ "$dispatcher_symbols" -ne 14 ]; then
+    echo "oneAPI partial provider inventory changed; perform typed ABI review" >&2
+    exit 1
+fi
+grep -Fx 'bool rt_oneapi_is_available(void) { return false; }' "$provider" >/dev/null
+
+for symbol in device_name device_type device_memory set_device get_device malloc_shared memcpy_h2d memcpy_d2h synchronize get_last_error; do
+    if grep "^[a-z_][a-z_0-9 *]*rt_oneapi_${symbol}(" "$provider" >/dev/null; then
+        echo "new oneAPI symbol rt_oneapi_$symbol requires typed contract review" >&2
+        exit 1
+    elif [ "$?" -ne 1 ]; then
+        echo "oneAPI forbidden-symbol scan failed for rt_oneapi_$symbol" >&2
+        exit 2
+    fi
+done
+
+if grep '^[[:space:]]*true$' "$owner" >/dev/null; then
+    echo "oneAPI wrapper fabricates successful cleanup/wait for invalid handles" >&2
+    exit 1
+elif [ "$?" -ne 1 ]; then
+    echo "oneAPI wrapper success scan failed" >&2
+    exit 2
+fi
+grep -q 'if oneapi_copy_to_device(mem, data):' "$owner"
+grep -q 'oneapi_free(mem)' "$owner"
+
+echo "oneAPI SFFI contract audit: PASS (24 unsafe declarations; 14 unavailable stubs; 10 symbols unbacked)"

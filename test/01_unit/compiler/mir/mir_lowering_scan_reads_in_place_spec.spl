@@ -1,0 +1,118 @@
+# MIR lowering reads a local's short-borrow flag and a symbol's kind in place.
+#
+# `MirLowering.ownership_assignment_is_short` ran on every `val`/`var` binding
+# and bound every element of `builder.locals` to a `MirLocal`; it now resolves
+# the local through the dense LocalId position (`MirBuilder.local_short_borrow`).
+# `MirLowering.hir_type_mentions_type_param` ran per field of a method owner on
+# every method call and read each `Named` symbol through `get_symbol_raw`, an
+# Option box per read; it now asks `SymbolTable.symbol_is_type_param_scalar_raw`.
+# Both were the two largest live-heap owners while the full-CLI MIR shard worker
+# lowered `compiler.mir._MirLoweringExpr.switch_operators_calls`
+# (doc/08_tracking/bug/mir_shard_first_module_lowering_growth_2026-12-08.md).
+# The answers must not change: these are value checks, positive and negative.
+use std.spec.{describe, it, assert_equal}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{MirLocal, MirType, LocalKind, LocalId}
+use compiler.mir.mir_lowering_types.{MirLowering}
+
+fn short_builder() -> MirBuilder:
+    var builder = MirBuilder.new()
+    val a = builder.new_local(Some("a"), MirType.i64(), LocalKind.Var)
+    val b = builder.new_local(Some("b"), MirType.i64(), LocalKind.Var)
+    val c = builder.new_local(Some("c"), MirType.i64(), LocalKind.Var)
+    builder.locals[1] = MirLocal(id: b, name: Some("b"), type_: MirType.i64(),
+        kind: LocalKind.Var, is_ghost: false, short_borrow: true,
+        short_mutable: false, short_boundary: 3)
+    builder
+
+fn sparse_builder() -> MirBuilder:
+    # Directly constructed, out of dense order: ids 5 (short) and 2 (plain).
+    var builder = MirBuilder.new()
+    builder.locals = [
+        MirLocal(id: LocalId(id: 5), name: Some("p"), type_: MirType.i64(),
+            kind: LocalKind.Var, is_ghost: false, short_borrow: true,
+            short_mutable: false, short_boundary: 1),
+        MirLocal(id: LocalId(id: 2), name: Some("q"), type_: MirType.i64(),
+            kind: LocalKind.Var, is_ghost: false, short_borrow: false,
+            short_mutable: false, short_boundary: -1)]
+    builder
+
+fn lowering_with(builder: MirBuilder) -> MirLowering:
+    var lowering = MirLowering.new(SymbolTable.new())
+    lowering.builder = builder
+    lowering
+
+fn named(id: SymbolId, args: [HirType]) -> HirType:
+    HirType(kind: HirTypeKind.Named(id, args), span: Span.empty())
+
+fn i64_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+
+describe "MirBuilder.local_short_borrow":
+    it "reads the flag of a dense local":
+        val builder = short_builder()
+        assert_equal(builder.local_short_borrow(LocalId(id: 1)), true)
+        assert_equal(builder.local_short_borrow(LocalId(id: 0)), false)
+        assert_equal(builder.local_short_borrow(LocalId(id: 2)), false)
+
+    it "is false for an unknown or negative local":
+        val builder = short_builder()
+        assert_equal(builder.local_short_borrow(LocalId(id: 3)), false)
+        assert_equal(builder.local_short_borrow(LocalId(id: -1)), false)
+
+    it "falls back to the id search in a sparse builder":
+        val builder = sparse_builder()
+        assert_equal(builder.local_short_borrow(LocalId(id: 5)), true)
+        assert_equal(builder.local_short_borrow(LocalId(id: 2)), false)
+        assert_equal(builder.local_short_borrow(LocalId(id: 0)), false)
+        assert_equal(builder.local_short_borrow(LocalId(id: 1)), false)
+
+    it "leaves every local unchanged":
+        val builder = short_builder()
+        val _read = builder.local_short_borrow(LocalId(id: 1))
+        assert_equal(builder.locals.len(), 3)
+        assert_equal(builder.locals[1].short_boundary, 3)
+        assert_equal(builder.locals[1].name ?? "", "b")
+
+describe "MirLowering.ownership_assignment_is_short":
+    it "answers from the builder's local, dense or sparse":
+        assert_equal(lowering_with(short_builder()).ownership_assignment_is_short(LocalId(id: 1)), true)
+        assert_equal(lowering_with(short_builder()).ownership_assignment_is_short(LocalId(id: 2)), false)
+        assert_equal(lowering_with(sparse_builder()).ownership_assignment_is_short(LocalId(id: 5)), true)
+        assert_equal(lowering_with(sparse_builder()).ownership_assignment_is_short(LocalId(id: 9)), false)
+
+describe "SymbolTable.symbol_is_type_param_scalar_raw":
+    it "is true only for a type parameter symbol":
+        var symbols = SymbolTable.new()
+        val t = symbols.define("T", SymbolKind.TypeParam, None, Span.empty(), Visibility.Private, false, None)
+        val s = symbols.define("Point", SymbolKind.Struct, None, Span.empty(), Visibility.Private, false, None)
+        assert_equal(symbols.symbol_is_type_param_scalar_raw(t.id), true)
+        assert_equal(symbols.symbol_is_type_param_scalar_raw(s.id), false)
+        assert_equal(symbols.symbol_is_type_param_scalar_raw(999999), false)
+        assert_equal(symbols.symbol_is_type_param_scalar_raw(-1), false)
+
+describe "MirLowering.hir_type_mentions_type_param":
+    it "finds a type parameter under either spelling and through nesting":
+        var symbols = SymbolTable.new()
+        val t = symbols.define("T", SymbolKind.TypeParam, None, Span.empty(), Visibility.Private, false, None)
+        val s = symbols.define("Box", SymbolKind.Struct, None, Span.empty(), Visibility.Private, false, None)
+        val lowering = MirLowering.new(symbols)
+        assert_equal(lowering.hir_type_mentions_type_param(named(t, []), symbols), true)
+        assert_equal(lowering.hir_type_mentions_type_param(named(s, [named(t, [])]), symbols), true)
+        val dict_t = HirType(kind: HirTypeKind.Dict(i64_type(), named(t, [])), span: Span.empty())
+        assert_equal(lowering.hir_type_mentions_type_param(dict_t, symbols), true)
+        val opt_t = HirType(kind: HirTypeKind.Optional(named(s, [named(t, [])])), span: Span.empty())
+        assert_equal(lowering.hir_type_mentions_type_param(opt_t, symbols), true)
+
+    it "is false for concrete and unknown named types":
+        var symbols = SymbolTable.new()
+        val s = symbols.define("Box", SymbolKind.Struct, None, Span.empty(), Visibility.Private, false, None)
+        val lowering = MirLowering.new(symbols)
+        assert_equal(lowering.hir_type_mentions_type_param(named(s, []), symbols), false)
+        assert_equal(lowering.hir_type_mentions_type_param(named(s, [i64_type()]), symbols), false)
+        assert_equal(lowering.hir_type_mentions_type_param(named(SymbolId(id: 4242), []), symbols), false)
+        val arr = HirType(kind: HirTypeKind.Array(named(s, []), None), span: Span.empty())
+        assert_equal(lowering.hir_type_mentions_type_param(arr, symbols), false)

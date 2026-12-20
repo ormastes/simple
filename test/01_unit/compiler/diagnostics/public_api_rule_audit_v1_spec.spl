@@ -1,0 +1,233 @@
+"""
+## Purpose and audience
+Executable unit specification for `compiler.common.diagnostics.public_api_rule_audit_v1`
+(2026-11-16 B8-04): pure-Simple public API rule evaluation for `SPL-TEXT-001`
+and `SPL-BOOL-001` integrated with `DiagnosticRulePolicy` profiles
+(`moderate`, `strict`, `robust`, `critical`), honoring file-wide and
+per-declaration `@allow(primitive_api)`, `@allow(spl_text_001)`, and
+`@allow(spl_bool_001)` suppressions, silent private declarations, and
+deterministic canonical SDN audit reports + severity/exit decisions.
+Audience: diagnostics, policy, and lint maintainers.
+"""
+# @cover src/compiler/00.common/diagnostics/public_api_rule_audit_v1.spl
+# @cover src/compiler/00.common/diagnostics/diagnostic_rule_policy.spl
+
+use std.spec.*
+use std.nogc_sync_mut.fs.text_io.{file_read_text}
+use std.common.sdn.parser.{parse}
+use compiler.common.diagnostics.diagnostic_rule_policy.{
+    DiagnosticPolicySnapshot, DiagnosticRuleLevel,
+    diagnostic_policy_default_path, load_diagnostic_policy_text
+}
+use compiler.common.diagnostics.public_api_rule_audit_v1.{
+    PublicApiAuditOptionsV1, PublicApiRuleAuditReportV1,
+    PublicApiTextClassification, PublicApiSlotKind,
+    audit_public_api_rules_v1, audit_public_api_rules_with_policy_text_v1
+}
+
+fn shipped_snapshot() -> DiagnosticPolicySnapshot:
+    match load_diagnostic_policy_text(file_read_text(diagnostic_policy_default_path())):
+        Ok(s): s
+        Err(e):
+            panic("shipped diagnostic policy failed to load: " + e)
+
+fn audit_shipped(source: text, profile: text) -> PublicApiRuleAuditReportV1:
+    val snap = shipped_snapshot()
+    val opts = PublicApiAuditOptionsV1.for_profile(profile)
+    audit_public_api_rules_v1(snap, "sample_api.spl", source, opts)
+
+# @manual_section: public_api_rule_audit_v1
+describe "PublicApiRuleAuditV1 SPL-TEXT-001 & SPL-BOOL-001 (B8-04)":
+    """Verifies rule detection, profile severity resolution, suppressions, private silence, and SDN reports."""
+
+    it "flags domain-named public text as warn in moderate/strict and deny in robust/critical":
+        """Checks SPL-TEXT-001 domain-named parameters, returns, and pub struct fields across profiles."""
+        # @req REQ-DIAG-POLICY-002
+        val src = "pub struct Endpoint:\n    pub base_url: text\n\npub fn fetch(file_path: text) -> text:\n    file_path\n"
+        val m = audit_shipped(src, "moderate")
+        val s = audit_shipped(src, "strict")
+        val r = audit_shipped(src, "robust")
+        val c = audit_shipped(src, "critical")
+
+        expect(m.decision.finding_count).to_equal(3)
+        expect(m.decision.spl_text_count).to_equal(3)
+        expect(m.decision.spl_bool_count).to_equal(0)
+        # Endpoint.field.base_url (domain), fetch.param.file_path (domain), fetch.return (plain)
+        expect(m.decision.warn_count).to_equal(3)
+        expect(m.decision.deny_count).to_equal(0)
+        expect(m.decision.exit_code).to_equal(0)
+        expect(m.decision.should_fail).to_equal(false)
+        expect(m.decision.verdict).to_equal("warn")
+
+        expect(s.decision.warn_count).to_equal(3)
+        expect(s.decision.deny_count).to_equal(0)
+        expect(s.decision.exit_code).to_equal(0)
+
+        expect(r.decision.deny_count).to_equal(2)
+        expect(r.decision.warn_count).to_equal(1)
+        expect(r.decision.exit_code).to_equal(1)
+        expect(r.decision.should_fail).to_equal(true)
+        expect(r.decision.verdict).to_equal("fail")
+
+        expect(c.decision.deny_count).to_equal(2)
+        expect(c.decision.warn_count).to_equal(1)
+        expect(c.decision.exit_code).to_equal(1)
+        expect(c.decision.should_fail).to_equal(true)
+
+        expect(r.findings[0].rule_id).to_equal("SPL-TEXT-001")
+        expect(r.findings[0].lint_name).to_equal("bare_text_domain")
+        expect(r.findings[0].slot_path).to_equal("Endpoint.field.base_url")
+        expect(r.findings[0].suggested_type).to_equal("Url")
+        expect(r.findings[0].level.name()).to_equal("deny")
+        expect(r.findings[1].slot_path).to_equal("fetch.param.file_path")
+        expect(r.findings[1].suggested_type).to_equal("Path")
+        expect(r.findings[1].level.name()).to_equal("deny")
+        expect(r.findings[2].slot_path).to_equal("fetch.return")
+        expect(r.findings[2].lint_name).to_equal("bare_text")
+        expect(r.findings[2].level.name()).to_equal("warn")
+
+    it "keeps plain bare text at warn across moderate, strict, robust, and critical":
+        """Verifies plain text/str/String stay warning-only while optional and container types are exempt."""
+        val src = "pub fn greet(name: text, tag: str) -> String:\n    name\n\npub fn safe(opt: text?, items: List<text>):\n    pass\n"
+        for profile in ["moderate", "strict", "robust", "critical"]:
+            val rep = audit_shipped(src, profile)
+            expect(rep.decision.finding_count).to_equal(3)
+            expect(rep.decision.spl_text_count).to_equal(3)
+            expect(rep.decision.warn_count).to_equal(3)
+            expect(rep.decision.deny_count).to_equal(0)
+            expect(rep.decision.exit_code).to_equal(0)
+            expect(rep.decision.should_fail).to_equal(false)
+            expect(rep.decision.verdict).to_equal("warn")
+
+    it "flags bare bool on public signatures and pub struct fields without pure-math exemption":
+        """Verifies SPL-BOOL-001 covers params, returns, fields, and multi-line signatures."""
+        val src = "pub struct Flags:\n    pub active: bool\n\npub fn toggle(\n    flag: bool\n) -> bool:\n    flag\n\npub fn add(a: i64, b: i64) -> i64:\n    a + b\n"
+        val mod_rep = audit_shipped(src, "moderate")
+        val strict_rep = audit_shipped(src, "strict")
+        val rob_rep = audit_shipped(src, "robust")
+        val crit_rep = audit_shipped(src, "critical")
+
+        expect(mod_rep.decision.finding_count).to_equal(3)
+        expect(mod_rep.decision.spl_bool_count).to_equal(3)
+        expect(mod_rep.decision.warn_count).to_equal(3)
+        expect(mod_rep.decision.exit_code).to_equal(0)
+        expect(strict_rep.decision.warn_count).to_equal(3)
+        expect(strict_rep.decision.exit_code).to_equal(0)
+
+        expect(rob_rep.decision.deny_count).to_equal(3)
+        expect(rob_rep.decision.exit_code).to_equal(1)
+        expect(rob_rep.decision.should_fail).to_equal(true)
+        expect(rob_rep.decision.verdict).to_equal("fail")
+        expect(crit_rep.decision.deny_count).to_equal(3)
+        expect(crit_rep.decision.exit_code).to_equal(1)
+
+        expect(rob_rep.findings[0].rule_id).to_equal("SPL-BOOL-001")
+        expect(rob_rep.findings[0].slot_path).to_equal("Flags.field.active")
+        expect(rob_rep.findings[1].slot_path).to_equal("toggle.param.flag")
+        expect(rob_rep.findings[2].slot_path).to_equal("toggle.return")
+
+    it "honors per-declaration @allow(primitive_api), @allow(spl_text_001), and @allow(spl_bool_001)":
+        """Verifies rule-specific and family-wide declaration suppressions."""
+        val src = "@allow(spl_text_001)\npub fn keep_bool(name: text, strict: bool):\n    pass\n\n@allow(spl_bool_001)\npub fn keep_text(url: text, strict: bool):\n    pass\n\n@allow(primitive_api)\npub fn exempt_both(url: text, strict: bool) -> bool:\n    strict\n\npub struct Partial:\n    @allow(spl_bool_001)\n    pub ok: bool\n    pub host: text\n"
+        val rep = audit_shipped(src, "robust")
+        expect(rep.decision.finding_count).to_equal(3)
+        expect(rep.decision.suppressed_count).to_equal(6)
+        expect(rep.findings[0].slot_path).to_equal("keep_bool.param.strict")
+        expect(rep.findings[0].rule_id).to_equal("SPL-BOOL-001")
+        expect(rep.findings[1].slot_path).to_equal("keep_text.param.url")
+        expect(rep.findings[1].rule_id).to_equal("SPL-TEXT-001")
+        expect(rep.findings[2].slot_path).to_equal("Partial.field.host")
+        expect(rep.findings[2].rule_id).to_equal("SPL-TEXT-001")
+
+    it "honors file-wide #![allow(...)] suppressions selectively and via primitive_api":
+        """Verifies file-wide allow headers for spl_text_001, spl_bool_001, and primitive_api."""
+        val body = "\"\"\"Module doc\"\"\"\n#![allow(spl_text_001)]\npub fn f(url: text, ok: bool):\n    pass\n"
+        val text_suppressed = audit_shipped(body, "robust")
+        expect(text_suppressed.decision.finding_count).to_equal(1)
+        expect(text_suppressed.decision.suppressed_count).to_equal(1)
+        expect(text_suppressed.findings[0].rule_id).to_equal("SPL-BOOL-001")
+
+        val bool_suppressed = audit_shipped("#![allow(spl_bool_001)]\npub fn f(url: text, ok: bool):\n    pass\n", "robust")
+        expect(bool_suppressed.decision.finding_count).to_equal(1)
+        expect(bool_suppressed.decision.suppressed_count).to_equal(1)
+        expect(bool_suppressed.findings[0].rule_id).to_equal("SPL-TEXT-001")
+
+        val all_suppressed = audit_shipped("#![allow(primitive_api)]\npub fn f(url: text, ok: bool):\n    pass\n", "critical")
+        expect(all_suppressed.decision.finding_count).to_equal(0)
+        expect(all_suppressed.decision.suppressed_count).to_equal(2)
+        expect(all_suppressed.decision.exit_code).to_equal(0)
+        expect(all_suppressed.decision.verdict).to_equal("pass")
+
+    it "keeps private functions, extern fns, private structs, private fields, and local blocks silent":
+        """Ensures non-public items never emit SPL-TEXT-001 or SPL-BOOL-001 findings."""
+        val src = "extern fn rt_connect(url: text) -> bool\n\nfn helper(name: text, ok: bool) -> bool:\n    pub local_leak: text = name\n    ok\n\nstruct Internal:\n    pub token: text\n    pub ready: bool\n\npub struct Exposed:\n    secret: text\n    internal_flag: bool\n    fn hidden(url: text) -> bool:\n        true\n"
+        val rep = audit_shipped(src, "critical")
+        expect(rep.decision.finding_count).to_equal(0)
+        expect(rep.decision.suppressed_count).to_equal(0)
+        expect(rep.decision.exit_code).to_equal(0)
+        expect(rep.decision.should_fail).to_equal(false)
+        expect(rep.decision.verdict).to_equal("pass")
+
+    it "integrates with DiagnosticRulePolicy editions, warning_phase, fatal, and forbidden exceptions":
+        """Verifies policy edition promotion, warning-phase downgrade, fatal override, and exception policy."""
+        val policy_sdn = "diagnostic_policy:\n    version: 1\n    rules:\n        SPL-TEXT-001:\n            warn_since_lang_version: \"2026.11\"\n            error_since_lang_version: \"2027.2\"\n            exception_policy: reason_required\n            modes:\n                moderate: warn\n                strict: warn\n                robust: deny\n                critical: deny\n        SPL-BOOL-001:\n            exception_policy: forbidden\n            modes:\n                moderate: warn\n                robust: deny\n"
+        val src = "@allow(spl_bool_001)\npub fn check(url: text, ok: bool):\n    pass\n"
+
+        val cur_opts = PublicApiAuditOptionsV1.for_profile("moderate").with_language_edition("2026.11")
+        match audit_public_api_rules_with_policy_text_v1(policy_sdn, "mod.spl", src, cur_opts):
+            Ok(rep):
+                expect(rep.decision.finding_count).to_equal(2)
+                expect(rep.decision.warn_count).to_equal(2)
+                expect(rep.decision.deny_count).to_equal(0)
+                expect(rep.decision.exit_code).to_equal(0)
+            Err(e):
+                expect(e).to_equal("ok")
+
+        val next_opts = PublicApiAuditOptionsV1.for_profile("moderate").with_language_edition("2027.2")
+        match audit_public_api_rules_with_policy_text_v1(policy_sdn, "mod.spl", src, next_opts):
+            Ok(rep):
+                expect(rep.findings[0].rule_id).to_equal("SPL-TEXT-001")
+                expect(rep.findings[0].level.name()).to_equal("deny")
+                expect(rep.findings[0].stage).to_equal("edition")
+                expect(rep.findings[1].rule_id).to_equal("SPL-BOOL-001")
+                expect(rep.findings[1].level.name()).to_equal("warn")
+                expect(rep.decision.exit_code).to_equal(1)
+            Err(e):
+                expect(e).to_equal("ok")
+
+        val wp_opts = PublicApiAuditOptionsV1.for_profile("robust").with_warning_phase(true)
+        val wp_rep = audit_shipped("pub fn go(url: text, ok: bool):\n    pass\n", "robust")
+        val wp_rehearsal = audit_public_api_rules_v1(shipped_snapshot(), "go.spl", "pub fn go(url: text, ok: bool):\n    pass\n", wp_opts)
+        expect(wp_rep.decision.deny_count).to_equal(2)
+        expect(wp_rep.decision.exit_code).to_equal(1)
+        expect(wp_rehearsal.decision.deny_count).to_equal(0)
+        expect(wp_rehearsal.decision.warn_count).to_equal(2)
+        expect(wp_rehearsal.decision.exit_code).to_equal(0)
+        expect(wp_rehearsal.findings[0].rehearsal).to_equal(true)
+
+        val fatal_opts = PublicApiAuditOptionsV1.for_profile("moderate").with_fatal(true)
+        val fatal_rep = audit_public_api_rules_v1(shipped_snapshot(), "go.spl", "pub fn go(name: text):\n    pass\n", fatal_opts)
+        expect(fatal_rep.decision.deny_count).to_equal(1)
+        expect(fatal_rep.findings[0].stage).to_equal("fatal")
+        expect(fatal_rep.decision.exit_code).to_equal(1)
+
+    it "emits deterministic canonical SDN audit reports that parse cleanly":
+        """Proves repeated audits produce identical SDN text that round-trips through sdn.parser.parse."""
+        val src = "pub fn connect(host: text, use_tls: bool) -> bool:\n    use_tls\n"
+        val r1 = audit_shipped(src, "robust")
+        val r2 = audit_shipped(src, "robust")
+        expect(r1.sdn_text).to_equal(r2.sdn_text)
+        expect(r1.decision.policy_digest.starts_with("sha256:")).to_equal(true)
+        match parse(r1.sdn_text):
+            Ok(sdn_val):
+                match sdn_val.get("schema"):
+                    Some(v): expect(v.as_str() ?? "").to_equal("simple.diagnostics.public-api-rule-audit/v1")
+                    None: expect("missing schema").to_equal("present")
+                match sdn_val.get("verdict"):
+                    Some(v): expect(v.as_str() ?? "").to_equal("fail")
+                    None: expect("missing verdict").to_equal("present")
+                match sdn_val.get("exit_code"):
+                    Some(v): expect(v.as_i64() ?? -1).to_equal(1)
+                    None: expect("missing exit_code").to_equal("present")
+            Err(e):
+                expect(e).to_equal("parsed")

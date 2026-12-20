@@ -1,0 +1,42 @@
+# Pins the unified std.io_runtime.dir_walk contract (2026-12-06, resolving the
+# PR #14752 deferral): the whole io_runtime facade family (std.io_runtime, the
+# nogc_async_mut/gc_async_mut/gc_sync_mut io_runtime twins, and both
+# file_system.dir_ops re-exports) returns the SAME canonical walk as
+# std.nogc_sync_mut.io.dir_ops.dir_walk -- separator-normalized
+# (host_path_canonical: "\" -> "/" on Windows, identity elsewhere) and sorted --
+# not the raw provider's native spelling in enumeration order. The raw ABI
+# remains available as rt_dir_walk / io.dir_ops.dir_walk_native /
+# sffi.io.dir_walk.
+use std.spec
+use std.io_runtime.{dir_walk}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk as canonical_dir_walk}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write, dir_remove_all, getpid}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn dir_walk_contract_root() -> text:
+    "{TMP_ROOT}/simple_io_runtime_dir_walk_contract_{getpid()}"
+
+describe "std.io_runtime.dir_walk canonical contract":
+    it "returns sorted separator-normalized paths identical to io.dir_ops.dir_walk":
+        val root = dir_walk_contract_root()
+        val _clean = dir_remove_all(root)
+        expect(dir_create_all("{root}/nested")).to_equal(true)
+        # Creation order is deliberately NOT sorted order, so a raw
+        # enumeration-order walk cannot accidentally satisfy the assertions.
+        expect(file_write("{root}/zeta.txt", "z")).to_equal(true)
+        expect(file_write("{root}/nested/middle.txt", "m")).to_equal(true)
+        expect(file_write("{root}/alpha.txt", "a")).to_equal(true)
+
+        val walked = dir_walk(root)
+        expect(walked.len()).to_equal(3)
+        expect(walked[0].ends_with("/alpha.txt")).to_equal(true)
+        expect(walked[1].ends_with("/nested/middle.txt")).to_equal(true)
+        expect(walked[2].ends_with("/zeta.txt")).to_equal(true)
+        for path in walked:
+            expect(path.contains("\\")).to_equal(false)
+
+        # Facade parity: std.io_runtime and the canonical owner agree exactly.
+        expect(walked).to_equal(canonical_dir_walk(root))
+        val _done = dir_remove_all(root)

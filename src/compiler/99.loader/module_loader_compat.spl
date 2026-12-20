@@ -1,0 +1,2351 @@
+# Compatibility runtime module loader surface.
+#
+# This file preserves the older method/wrapper loader API re-exported by the
+# root `compiler.loader` package. Newer curated loader consumers should prefer
+# the `compiler.loader.runtime` package and its explicit surface.
+
+use compiler.loader.jit_instantiator.{JitCacheRecord, JitInstantiator, JitInstantiatorConfig, MappedRecord}
+use std.nogc_async_mut.io.file_meta.{file_exists}
+use compiler.loader.compiler_sffi.{TypeInfo, type_to_string}
+use compiler.loader.metadata_symbols.{loaded_metadata_instantiation_symbol_names, loaded_metadata_remove_path}
+use compiler.loader.unload_ownership.{
+    partition_global_symbols_by_owner, global_symbols_without_names,
+    symbol_matches_owner_path
+}
+use compiler.loader.module_loader_semantic.{
+    _semantic_dependents_from_paths,
+    _semantic_fingerprint_dependents_from_paths,
+    _semantic_cache_is_fresh_from_maps,
+    text_array_push_unique
+}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.backend.linker.obj_taker.{SymbolType, SymbolBinding}
+use compiler.loader.segment_mapper.{SegmentMapper}
+use compiler.loader.smf_segment_load.{SmfSectionExtent, smf_section_extent, smf_section_bytes, smf_section_kind, SMF_SECTION_KIND_CODE}
+use compiler.loader.smf_cache.{MappedSmf}
+use compiler.loader.smf_mmap_native.{native_alloc_exec_memory, native_alloc_rw_memory, native_write_exec_memory, native_make_executable, native_make_rw, native_flush_icache, native_mmap_read_bytes, native_reloc_write_i32, native_reloc_write_i64, native_call_function_0, native_free_exec_memory}
+export use compiler.loader.reloc_value.{loader_smf_reloc_value}
+use compiler.loader.aspect_pack_section.{smf_validate_optional_aspect_pack, smf_register_validated_aspect_pack}
+use compiler.loader.aspect_lifecycle_gate.{
+    AspectLifecycleGateAdmissionV1,
+    aspect_lifecycle_identity_new_v1,
+    aspect_lifecycle_gate_enter_v1,
+    aspect_lifecycle_gate_exit_v1
+}
+use std.common.aspect_pack.{
+    ApkFacetLoadV1, ApkUnloadResultV1, APK_ACT_OFF, APK_FC_BOUND, APK_FC_QUIESCING,
+    apk_loader_new, apk_loader_unregister_pack, apk_try_facet,
+    apk_facet_pin_v1, apk_facet_unpin_v1, apk_facet_state_v1,
+    apk_facet_generation_v1, apk_open_catalog_v1, apk_validate_catalog_v1,
+    apk_loader_invalidate_catalog_v1, apk_loader_catalog_invalidations_v1,
+    apk_unload_facet_v1, apk_activate_startup, apk_loader_last_error,
+    _ApkCatalogIndexV1, _apk_index_catalog_v1, _apk_load_facet_indexed_v1,
+    ApkFinalUnpinLeaseV2, apk_loader_owner_identity_v2,
+    apk_facet_prepare_unpin_v2, apk_facet_mark_final_unpin_release_started_v2,
+    apk_facet_commit_final_unpin_v2, apk_facet_abort_final_unpin_v2,
+    apk_loader_set_host_offer_v1, _apk_catalog_route_kind_indexed_v1,
+    APK_ENTRY_FACET
+}
+use std.common.aspect_dynload_lifecycle_v1.{
+    ASPECT_DYNLOAD_RETIRED_V1,
+    AspectDynloadLifecycleHandleV1, AspectDynloadExecutionLeaseV1,
+    aspect_dynload_lifecycle_create_v1, aspect_dynload_callback_begin_v1,
+    aspect_dynload_lifecycle_snapshot_v1, aspect_dynload_unload_v1,
+    aspect_dynload_lifecycle_reclaim_v1,
+    aspect_dynload_lease_complete_v1
+}
+use os.smf.dynsmf_owned_v2.{
+    DynSmfOwnedHandleV2, DynSmfOwnedQueryHandleV2,
+    DynSmfOwnedCloseReservationV3, dynsmf_owned_query_v2,
+    _dynsmf_owned_reserve_close_for_loader_v3,
+    _dynsmf_owned_commit_close_for_loader_v3,
+    dynsmf_owned_release_query_v3, dynsmf_owned_mapping_observe_v2
+}
+use os.smf.smf_dynlib.{
+    DynSmfReleaseAttemptV3, DynSmfReleaseAttemptObservationV3,
+    _smf_dynlib_release_attempt_for_loader_v3,
+    _smf_dynlib_release_for_handle_observe_for_loader_v3,
+    _smf_dynlib_ack_release_for_loader_v3
+}
+use common.plugin.iface_id.{IfaceId, ParamHeader}
+use common.plugin.negotiation.{HostOfferV1}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.io_runtime.{file_read_bytes}
+use compiler.loader.hot_swap_pin.{HotSwapSlot, HotSwapRead, hot_swap_slot_load, hot_swap_try, hot_swap_read_begin, hot_swap_reclaim, hot_swap_rollback, hot_swap_slot_release}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry}
+
+# Roll back a failed load transaction: unmap every candidate mapping exactly
+# once (ledger is flat [addr, size, ...]) and return the error. Global symbol
+# state is only mutated after the commit point, so there is nothing to unpublish.
+fn _compat_release_exec_mappings(allocs: [i64]):
+    var i = 0
+    while i + 1 < allocs.len():
+        unsafe(capabilities: [raw_ptr]):
+            _ = native_free_exec_memory(allocs[i], allocs[i + 1])
+        i = i + 2
+
+fn _compat_load_fail(allocs: [i64], message: text) -> LoadResult:
+    _compat_release_exec_mappings(allocs)
+    LoadResult.Error(message: message)
+
+fn _jit_cached_loaded_symbol(sym_name: text, rec_cache: JitCacheRecord) -> LoadedSymbol:
+    val code = rec_cache.code
+    val addr = rec_cache.address
+    LoadedSymbol(
+        name: sym_name,
+        address: addr,
+        size: code.len() as i64,
+        ty: LoaderSymbolType.Function,
+        is_jit: true,
+        file_offset: 0
+    )
+
+fn _collect_unload_jit_symbols(self: ModuleLoader, path: text) -> [text]:
+    var remove_jit: [text] = []
+    var remove_jit_set: Dict<text, bool> = {}
+    for sym_name in loaded_metadata_instantiation_symbol_names(
+            self.jit.loaded_metadata, path):
+        if not remove_jit_set.has(sym_name):
+            remove_jit.push(sym_name)
+            remove_jit_set[sym_name] = true
+
+    for sym_name in self.jit.jit_cache.keys():
+        val rec_cache = self.jit.jit_cache[sym_name]
+        val owner = rec_cache.owner
+
+        if owner == path or (owner == "__jit__" and symbol_matches_owner_path(sym_name, path)):
+            if not remove_jit_set.has(sym_name):
+                remove_jit.push(sym_name)
+                remove_jit_set[sym_name] = true
+    remove_jit
+
+enum LoaderSymbolType:
+    Function
+    Data
+
+fn _loader_symbol_type_from_smf(ty: SymbolType) -> LoaderSymbolType:
+    match ty:
+        case Function: LoaderSymbolType.Function
+        case _: LoaderSymbolType.Data
+
+struct LoadedSymbol:
+    name: text
+    address: i64
+    size: i64
+    ty: LoaderSymbolType
+    is_jit: bool
+    file_offset: i64
+
+struct LoadedModule:
+    path: text
+    reader: text
+    symbols: Dict<text, LoadedSymbol>
+    load_time: i64
+    version: i64
+    # Executable/GOT mappings this module owns, flat [addr, size, ...]. The
+    # load transaction's rollback ledger is handed over at the commit point
+    # and unmapped exactly once by `unload`.
+    exec_mappings: [i64]
+
+impl LoadedModule:
+    fn has_symbol(name: text) -> bool:
+        self.symbols.has(name)
+
+    fn get_symbol(name: text) -> LoadedSymbol?:
+        if self.symbols.has(name):
+            return Some(self.symbols[name])
+        None
+
+    fn exported_symbols() -> [LoadedSymbol]:
+        var out: [LoadedSymbol] = []
+        for item in self.symbols:
+            out.push(item[1])
+        out
+
+struct ModuleLoaderConfig:
+    enable_jit: bool
+    enable_cache: bool
+    max_cache_size: i64
+    verbose: bool
+    hot_reload: bool
+
+impl ModuleLoaderConfig:
+    static fn default() -> ModuleLoaderConfig:
+        moduleloaderconfig_default()
+
+struct LoaderStats:
+    module_count: i64
+    symbol_count: i64
+    jit_stats: Dict<text, i64>
+    cache_stats: Dict<text, i64>
+
+enum ModuleLoadIntent:
+    SmfArtifact
+    SourceMetadata
+
+enum LoadResult:
+    Success(module: LoadedModule)
+    AlreadyLoaded(module: LoadedModule)
+    Error(message: text)
+
+enum SymbolResult:
+    Found(symbol: LoadedSymbol, code: [u8])
+    JitCompiled(symbol: LoadedSymbol, code: [u8])
+    NotFound(name: text)
+    Error(message: text)
+
+struct _ModuleAspectCatalogSnapshotV1:
+    bytes: [u8]
+    digest: text
+    index: _ApkCatalogIndexV1
+
+val MODULE_ASPECT_MAX_RETAINED_SNAPSHOTS_V1: i64 = 64
+val MODULE_ASPECT_MAX_BOUND_ROWS_V3: i64 = 16384
+val MODULE_ASPECT_MAX_FINAL_UNPIN_ROWS_V3: i64 = 4096
+val MODULE_ASPECT_MAX_EXECUTION_ROWS_V3: i64 = 4096
+
+# V3 catalog admission contains only an already-admitted dynSMF owner and the
+# library identity selected by product configuration. `load_bound_facet_v3`
+# revalidates it through the canonical owner; a copied value cannot mint trust.
+struct ModuleDynSmfCatalogRefV3:
+    dynsmf_owner: DynSmfOwnedHandleV2
+    library_id: text
+
+struct AspectFinalUnpinHandleV3:
+    owner_identity: i64
+    opaque_handle: i64
+
+# Loader-scoped coordinate for one retained execution lease. The lifecycle
+# lease itself stays in the private owner row and cannot be supplied by a
+# caller during drain completion.
+struct AspectExecutionHandleV3:
+    owner_identity: i64
+    opaque_handle: i64
+
+class AspectFinalUnpinResultV3:
+    ok: bool
+    reason: text
+    handle: AspectFinalUnpinHandleV3
+    released: bool
+    retryable: bool
+    native_attempted: bool
+    acknowledged: bool
+
+# Internal owner continuation, deliberately absent from public loader exports.
+# The observation is evidence to correlate, never caller-authored release authority.
+struct _ModuleAspectReleaseDispatchV3:
+    handle: AspectFinalUnpinHandleV3
+    observed: DynSmfReleaseAttemptObservationV3
+    native_attempted: bool
+
+class _ModuleAspectBoundRowV3:
+    binding_key: text
+    query: DynSmfOwnedQueryHandleV2
+    dynsmf_owner_identity: i64
+    library_id: text
+    facet_key: text
+    generation: i64
+    lifecycle: AspectDynloadLifecycleHandleV1
+    dynsmf_released: bool
+    aspect_released: bool
+    active: bool
+
+class _ModuleAspectFinalUnpinRowV3:
+    handle_id: i64
+    binding_key: text
+    facet_lease: ApkFinalUnpinLeaseV2
+    lifecycle: AspectDynloadLifecycleHandleV1
+    close_reservation: DynSmfOwnedCloseReservationV3
+    native_handle: i64
+    attempt: DynSmfReleaseAttemptV3
+    release_started: bool
+    in_flight: bool
+    physical_complete: bool
+    dynsmf_committed: bool
+    aspect_committed: bool
+    released: bool
+    retryable: bool
+    acknowledged: bool
+
+class _ModuleAspectExecutionRowV3:
+    handle_id: i64
+    binding_key: text
+    lifecycle: AspectDynloadLifecycleHandleV1
+    lease: AspectDynloadExecutionLeaseV1
+    active: bool
+
+# Private immutable content-addressed publication owners. ModuleLoader keeps
+# its established public fields/layout; this registry correlates each digest
+# with the exact validated bytes and index used by the hot route.
+var _module_aspect_catalog_snapshots: Dict<text, _ModuleAspectCatalogSnapshotV1> = {}
+var _module_aspect_catalog_snapshot_refs: Dict<text, i64> = {}
+var _module_aspect_catalog_snapshot_count: i64 = 0
+
+fn _module_aspect_snapshot_retain(snapshot: _ModuleAspectCatalogSnapshotV1):
+    val digest = snapshot.digest
+    if _module_aspect_catalog_snapshot_refs.has(digest):
+        _module_aspect_catalog_snapshot_refs[digest] = _module_aspect_catalog_snapshot_refs[digest] + 1
+    else:
+        _module_aspect_catalog_snapshot_refs[digest] = 1
+    if not _module_aspect_catalog_snapshots.has(digest):
+        _module_aspect_catalog_snapshots[digest] = snapshot
+        _module_aspect_catalog_snapshot_count = _module_aspect_catalog_snapshot_count + 1
+
+fn _module_aspect_snapshot_release(digest: text):
+    if not _module_aspect_catalog_snapshot_refs.has(digest):
+        return
+    val refs = _module_aspect_catalog_snapshot_refs[digest]
+    if refs <= 1:
+        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+        # natively (rt_dict_remove); assigning it back destroys the map on the
+        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+        var _kept_module_aspect_catalog_snapshot_refs: Dict<text, i64> = {}
+        for _k in _module_aspect_catalog_snapshot_refs.keys():
+            if _k != digest:
+                _kept_module_aspect_catalog_snapshot_refs[_k] = _module_aspect_catalog_snapshot_refs[_k]
+        _module_aspect_catalog_snapshot_refs = _kept_module_aspect_catalog_snapshot_refs
+        if _module_aspect_catalog_snapshots.has(digest):
+            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+            # natively (rt_dict_remove); assigning it back destroys the map on the
+            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+            var _kept_module_aspect_catalog_snapshots: Dict<text, _ModuleAspectCatalogSnapshotV1> = {}
+            for _k in _module_aspect_catalog_snapshots.keys():
+                if _k != digest:
+                    _kept_module_aspect_catalog_snapshots[_k] = _module_aspect_catalog_snapshots[_k]
+            _module_aspect_catalog_snapshots = _kept_module_aspect_catalog_snapshots
+            _module_aspect_catalog_snapshot_count = _module_aspect_catalog_snapshot_count - 1
+    else:
+        _module_aspect_catalog_snapshot_refs[digest] = refs - 1
+
+fn _module_aspect_snapshot_can_retain(digest: text, replaced_digest: text) -> bool:
+    if _module_aspect_catalog_snapshots.has(digest):
+        return true
+    if _module_aspect_catalog_snapshot_count <
+            MODULE_ASPECT_MAX_RETAINED_SNAPSHOTS_V1:
+        return true
+    # A replacement may reuse the outgoing slot only when this loader owns
+    # its final reference.  Shared snapshots stay retained for their owners.
+    if (replaced_digest != "" and
+            _module_aspect_catalog_snapshot_refs.has(replaced_digest)):
+        return _module_aspect_catalog_snapshot_refs[replaced_digest] == 1
+    false
+
+fn _module_aspect_gate_key_v1(
+        loader_identity: i64, operation: text, identity: text = "") -> text:
+    "{loader_identity}\0{operation}\0{identity}"
+
+fn _module_aspect_gate_exit_v1(
+        admission: AspectLifecycleGateAdmissionV1) -> bool:
+    aspect_lifecycle_gate_exit_v1(
+        admission.owner_token)
+
+fn moduleloader_retained_aspect_snapshot_count_v1() -> i64:
+    val admission = aspect_lifecycle_gate_enter_v1(
+        _module_aspect_gate_key_v1(0, "snapshot-count"))
+    if not admission.acquired:
+        return -1
+    val count = _module_aspect_catalog_snapshot_count
+    if not _module_aspect_gate_exit_v1(admission):
+        return -1
+    count
+
+fn moduleloader_retained_aspect_snapshot_capacity_v1() -> i64:
+    MODULE_ASPECT_MAX_RETAINED_SNAPSHOTS_V1
+
+class _ModuleAspectOwnerV1:
+    """Reference-semantic owner shared by every value copy of ModuleLoader."""
+    identity: i64
+    loader_cell: Dict<i64, i64>
+    pack_paths: Dict<text, bool>
+    catalog_cell: Dict<i64, [u8]>
+    catalog_digest_cell: Dict<i64, text>
+    catalog_generation: i64
+    catalog_digest_computations: i64
+    # V3 rows are owned here, not by a public facet reference or a second
+    # loader object. Opaque handles resolve these exact private coordinates.
+    bound_rows_v3: [_ModuleAspectBoundRowV3]
+    execution_rows_v3: [_ModuleAspectExecutionRowV3]
+    final_unpin_rows_v3: [_ModuleAspectFinalUnpinRowV3]
+
+fn _module_aspect_owner_new_v1() -> _ModuleAspectOwnerV1:
+    _ModuleAspectOwnerV1(
+        identity: aspect_lifecycle_identity_new_v1(),
+        loader_cell: {}, pack_paths: {}, catalog_cell: {},
+        catalog_digest_cell: {}, catalog_generation: 0,
+        catalog_digest_computations: 0,
+        bound_rows_v3: [], execution_rows_v3: [], final_unpin_rows_v3: [])
+
+struct ModuleLoader:
+    config: ModuleLoaderConfig
+    modules: Dict<text, LoadedModule>
+    module_intents: Dict<text, text>
+    global_symbols: Dict<text, (text, LoadedSymbol)>
+    jit: JitInstantiator
+    semantic_exports: Dict<text, [text]>
+    semantic_dependencies: Dict<text, [text]>
+    semantic_fingerprints: Dict<text, text>
+    dependency_semantic_fingerprints: Dict<text, Dict<text, text>>
+    # Reference-semantic lifecycle owner. ModuleLoader itself is a value
+    # struct, so keeping these fields in a class prevents a copy from silently
+    # duplicating one snapshot lease without incrementing its global refcount.
+    aspect_owner: _ModuleAspectOwnerV1
+    # RB-LOAD-02: identity-pinned hot-swap slot per SMF module path. A
+    # pinned path reloads only through hot_swap_try (refusal keeps the old
+    # module loaded); per-call readers pin the slot image.
+    hot_swap_slots: Dict<text, HotSwapSlot>
+    # Segment-granular executable mapper (1 W^X mapping per Code section).
+    segment_mapper: SegmentMapper
+
+fn _moduleloader_aspect_result(found: bool, facet_key: text, code: text, message: text) -> ApkFacetLoadV1:
+    var empty: [u8] = []
+    ApkFacetLoadV1(ok: code == "", found: found, error_code: code, error_message: message,
+        facet_key: facet_key, pack_path: "", module_id: "", aspect_id: "",
+        activation: APK_ACT_OFF, from_cache: false, payload: empty, generation: 0)
+
+fn _moduleloader_unload_result_error(facet_key: text, code: text,
+        message: text) -> ApkUnloadResultV1:
+    ApkUnloadResultV1(ok: false, error_code: code, error_message: message,
+        facet_key: facet_key, quiescing: false, released: false,
+        refcount: -1, generation: 0)
+
+class ModuleFacetRefV1:
+    """Explicit lifetime token for one loader-owned facet generation.
+
+    A successful acquisition pins the binding until `release` is called.
+    `is_live` checks both the exact key and activation generation, so a released
+    handle cannot silently become valid again after unload/reload publishes a
+    newer generation. Product calls are serialized by the loader-owned
+    lifecycle gate. The lower aspect container remains a single-owner
+    implementation and compiler `facet<T>` lowering is a separate concern.
+    """
+    load: ApkFacetLoadV1
+    owner_handle: i64
+    active: bool
+    # Empty for all legacy/unbound acquisitions. V3 accepts only a key it
+    # created while loading its admitted dynSMF query.
+    bound_key_v3: text
+
+    fn is_live() -> bool:
+        if self.owner_handle < 0:
+            return false
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.owner_handle, "facet-ref-live", self.load.facet_key))
+        if not admission.acquired:
+            return false
+        if not self.active or not self.load.found:
+            _module_aspect_gate_exit_v1(admission)
+            return false
+        val state = apk_facet_state_v1(self.owner_handle, self.load.facet_key)
+        val live = (
+            (state == APK_FC_BOUND or state == APK_FC_QUIESCING) and
+            apk_facet_generation_v1(self.owner_handle, self.load.facet_key) ==
+                self.load.generation
+        )
+        if not _module_aspect_gate_exit_v1(admission):
+            return false
+        live
+
+    me release() -> bool:
+        # A V3 reference owns a paired dynSMF query. Only its ModuleLoader
+        # owner can drain both pins atomically through release_bound_facet_v3.
+        if self.bound_key_v3 != "":
+            return false
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.owner_handle, "facet-ref-release", self.load.facet_key))
+        if not admission.acquired:
+            return false
+        if not self.active or not self.load.found or self.owner_handle < 0:
+            _module_aspect_gate_exit_v1(admission)
+            return false
+        val released = apk_facet_unpin_v1(
+            self.owner_handle, self.load.facet_key)
+        if released:
+            self.active = false
+        if not _module_aspect_gate_exit_v1(admission):
+            return false
+        released
+
+fn _moduleloader_facet_ref(load: ApkFacetLoadV1, owner_handle: i64) -> ModuleFacetRefV1:
+    var pinned = false
+    if load.ok and load.found and owner_handle >= 0:
+        pinned = apk_facet_pin_v1(owner_handle, load.facet_key)
+    if load.ok and load.found and not pinned:
+        val failed = _moduleloader_aspect_result(false, load.facet_key,
+            "APK_FACET_PIN_FAILED", "facet binding could not be pinned")
+        return ModuleFacetRefV1(load: failed, owner_handle: owner_handle, active: false,
+            bound_key_v3: "")
+    ModuleFacetRefV1(load: load, owner_handle: owner_handle, active: pinned,
+        bound_key_v3: "")
+
+impl ModuleLoader:
+    static fn new(config: ModuleLoaderConfig) -> ModuleLoader:
+        moduleloader_new(config)
+
+    static fn with_defaults() -> ModuleLoader:
+        moduleloader_with_defaults()
+
+    fn stats() -> LoaderStats:
+        LoaderStats(
+            module_count: self.modules.len(),
+            symbol_count: self.global_symbols.len(),
+            jit_stats: {"cached_count": self.jit.stats().cached_count},
+            cache_stats: {"template_count": 0, "instance_count": 0}
+        )
+
+    fn is_loaded(path: text) -> bool:
+        self.modules.has(path)
+
+    fn loaded_modules() -> [text]:
+        var out: [text] = []
+        for path in self.modules.keys():
+            out.push(path)
+        out
+
+    fn try_aspect_facet(facet_key: text) -> ModuleFacetRefV1:
+        """Return only an already-resident binding for the exact catalog key.
+
+        This path never creates the lazy aspect owner, parses a catalog, scans
+        registered packs, opens a pack, or decompresses a module. A loader that
+        has admitted no aspect pack therefore returns a clean miss and leaves
+        the lazy owner absent. The result object itself is not claimed to be
+        allocation-free.
+        """
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.aspect_owner.identity, "facet-try", facet_key))
+        if not admission.acquired:
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key,
+                    "APK_LIFECYCLE_WAIT_TIMEOUT",
+                    "bounded wait for aspect lifecycle owner expired"), -1)
+        val result = self._try_aspect_facet_owned(facet_key)
+        if not _module_aspect_gate_exit_v1(admission):
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key,
+                    "APK_LIFECYCLE_OWNER_LOST",
+                    "aspect lifecycle owner token was lost before release"), -1)
+        result
+
+    fn _try_aspect_facet_owned(facet_key: text) -> ModuleFacetRefV1:
+        if not self.aspect_owner.loader_cell.has(0):
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key, "", ""), -1)
+        val owner = self.aspect_owner.loader_cell[0]
+        _moduleloader_facet_ref(apk_try_facet(owner, facet_key), owner)
+
+    me install_aspect_catalog(catalog: [u8]) -> Result<text, text>:
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.aspect_owner.identity, "catalog-install"))
+        if not admission.acquired:
+            return Err("bounded wait for aspect lifecycle owner expired")
+        val result = self._install_aspect_catalog_owned(catalog)
+        if not _module_aspect_gate_exit_v1(admission):
+            return Err("aspect lifecycle owner token was lost before release")
+        result
+
+    me _install_aspect_catalog_owned(catalog: [u8]) -> Result<text, text>:
+        """Validate and atomically install/update the visible aspect catalog.
+
+        SHA-256 is computed only at this explicit configuration boundary.
+        An unchanged digest is a true no-op. A changed digest first asks the
+        provider to prove every binding is safely releasable; a pin or active
+        acquisition refuses the update without changing catalog or bindings.
+        """
+        val opened = apk_open_catalog_v1(catalog)
+        if not opened.ok:
+            return Err("invalid visible aspect catalog: " + opened.error_message)
+        val validation_error = apk_validate_catalog_v1(catalog, opened)
+        if validation_error != "":
+            return Err("invalid visible aspect catalog: " + validation_error)
+        val digest = sha256_u8_hex(catalog)
+        self.aspect_owner.catalog_digest_computations =
+            self.aspect_owner.catalog_digest_computations + 1
+        var old_digest: text = ""
+        if self.aspect_owner.catalog_digest_cell.has(0):
+            old_digest = self.aspect_owner.catalog_digest_cell[0]
+            if old_digest == digest:
+                if (not _module_aspect_catalog_snapshots.has(digest) or
+                        not _module_aspect_catalog_snapshot_refs.has(digest)):
+                    return Err("visible aspect catalog snapshot ownership is inconsistent")
+                return Ok(digest)
+        if not _module_aspect_snapshot_can_retain(digest, old_digest):
+            return Err("visible aspect catalog snapshot capacity exhausted")
+        if old_digest != "" and self.aspect_owner.loader_cell.has(0):
+            if not apk_loader_invalidate_catalog_v1(
+                    self.aspect_owner.loader_cell[0]):
+                return Err("visible aspect catalog update refused while bindings are live")
+        val catalog_index = match _apk_index_catalog_v1(catalog, opened):
+            case Ok(index): index
+            case Err(e): return Err(e)
+        val snapshot = _ModuleAspectCatalogSnapshotV1(
+            bytes: catalog, digest: digest, index: catalog_index)
+        if old_digest != "":
+            _module_aspect_snapshot_release(old_digest)
+        _module_aspect_snapshot_retain(snapshot)
+        self.aspect_owner.catalog_cell[0] = catalog
+        self.aspect_owner.catalog_digest_cell[0] = digest
+        self.aspect_owner.catalog_generation =
+            self.aspect_owner.catalog_generation + 1
+        Ok(digest)
+
+    fn aspect_facet_visible(facet_key: text) -> ModuleFacetRefV1:
+        """Acquire through the installed catalog without hashing or copying it.
+
+        CAS elects one process-wide owner.  A waiter that observes the owner's
+        successful publication returns the resident binding; if that owner
+        failed, the waiter returns APK_SINGLEFLIGHT_RETRY and never performs an
+        implicit second load in the same call.
+        """
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.aspect_owner.identity, "facet-visible", facet_key))
+        if not admission.acquired:
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key,
+                    "APK_LIFECYCLE_WAIT_TIMEOUT",
+                    "bounded wait for aspect lifecycle owner expired"), -1)
+        if admission.waited_same_operation:
+            val resident = self._try_aspect_facet_owned(facet_key)
+            if resident.load.found:
+                if not _module_aspect_gate_exit_v1(admission):
+                    return _moduleloader_facet_ref(
+                        _moduleloader_aspect_result(false, facet_key,
+                            "APK_LIFECYCLE_OWNER_LOST",
+                            "aspect lifecycle owner token was lost before release"), -1)
+                return resident
+            if not _module_aspect_gate_exit_v1(admission):
+                return _moduleloader_facet_ref(
+                    _moduleloader_aspect_result(false, facet_key,
+                        "APK_LIFECYCLE_OWNER_LOST",
+                        "aspect lifecycle owner token was lost before release"), -1)
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key,
+                    "APK_SINGLEFLIGHT_RETRY",
+                    "the elected first-use owner did not publish this facet; retry explicitly"), -1)
+        val result = self._aspect_facet_visible_owned(facet_key)
+        if not _module_aspect_gate_exit_v1(admission):
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key,
+                    "APK_LIFECYCLE_OWNER_LOST",
+                    "aspect lifecycle owner token was lost before release"), -1)
+        result
+
+    fn _aspect_facet_visible_owned(facet_key: text) -> ModuleFacetRefV1:
+        if not self.aspect_owner.catalog_cell.has(0):
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key, "APK_CATALOG_MISSING",
+                    "no visible aspect catalog is installed"), -1)
+        if not self.aspect_owner.catalog_digest_cell.has(0):
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key, "APK_CATALOG_INDEX_MISSING",
+                    "visible aspect catalog digest is unavailable"), -1)
+        if not self.aspect_owner.loader_cell.has(0):
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key, "APK_PACK_MISSING",
+                    "no aspect pack has been admitted by this module loader"), -1)
+        val owner = self.aspect_owner.loader_cell[0]
+        val digest = self.aspect_owner.catalog_digest_cell[0]
+        if not _module_aspect_catalog_snapshots.has(digest):
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key, "APK_CATALOG_INDEX_MISSING",
+                    "visible aspect catalog index is unavailable"), -1)
+        val snapshot = _module_aspect_catalog_snapshots[digest]
+        val route = _apk_catalog_route_kind_indexed_v1(
+            snapshot.bytes, snapshot.index, facet_key, APK_ENTRY_FACET)
+        if not route.ok or not route.found or route.abi_hash == "":
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key,
+                    "PLUG-E-DIGEST",
+                    "installed aspect catalog route has no authoritative ABI identity"), -1)
+        apk_loader_set_host_offer_v1(owner, HostOfferV1(
+            ParamHeader("simple.plugin.HostOfferV1", 1, 0, 0),
+            0, true, self.aspect_owner.identity,
+            [IfaceId(route.facet_key, 1, 0, route.abi_hash)], [], [], []))
+        _moduleloader_facet_ref(_apk_load_facet_indexed_v1(
+            owner, snapshot.bytes, snapshot.index, facet_key), owner)
+
+    me load_bound_facet_v3(catalog_ref: ModuleDynSmfCatalogRefV3,
+            facet_key: text) -> ModuleFacetRefV1:
+        """Acquire an aspect facet and its dynSMF query as one loader binding.
+
+        Lock ordering is frozen as A(loader identity) -> B(library identity)
+        -> C(facet identity).  The global lifecycle gate is the concrete lock;
+        the ordered key makes every competing V3 acquisition use the same
+        order without nested gate acquisition.
+        """
+        if catalog_ref.library_id == "" or facet_key == "":
+            return _moduleloader_facet_ref(_moduleloader_aspect_result(
+                false, facet_key, "DYNSMF_V3_ARGUMENT", "bound facet arguments are empty"), -1)
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(self.aspect_owner.identity,
+                "v3-A-B-C-bound", catalog_ref.library_id + "\0" + facet_key))
+        if not admission.acquired:
+            return _moduleloader_facet_ref(_moduleloader_aspect_result(
+                false, facet_key, "DYNSMF_V3_GATE", "bound facet gate unavailable"), -1)
+        # Refuse before allocating a lifecycle or acquiring either lower pin.
+        if self.aspect_owner.bound_rows_v3.len() >=
+                MODULE_ASPECT_MAX_BOUND_ROWS_V3:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return _moduleloader_facet_ref(_moduleloader_aspect_result(
+                false, facet_key, "DYNSMF_V3_CAPACITY",
+                "bound facet owner capacity exhausted"), -1)
+        # Acquire the existing aspect pin first. If dynSMF admission then
+        # refuses, release that pin before returning; no unattached query is
+        # ever leaked by this path.
+        var reference = self._aspect_facet_visible_owned(facet_key)
+        if not reference.active or not reference.load.found:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return reference
+        val queried = dynsmf_owned_query_v2(
+            catalog_ref.dynsmf_owner, catalog_ref.library_id)
+        if queried.query.opaque_handle <= 0:
+            _ = apk_facet_unpin_v1(reference.owner_handle, facet_key)
+            reference.active = false
+            _ = _module_aspect_gate_exit_v1(admission)
+            return _moduleloader_facet_ref(_moduleloader_aspect_result(
+                false, facet_key, "DYNSMF_V3_QUERY", queried.reason), -1)
+        val observed = dynsmf_owned_mapping_observe_v2(queried.query)
+        if (not observed.ok or observed.facet_id != facet_key or
+                observed.library_id != catalog_ref.library_id):
+            _ = dynsmf_owned_release_query_v3(queried.query)
+            _ = apk_facet_unpin_v1(reference.owner_handle, facet_key)
+            reference.active = false
+            _ = _module_aspect_gate_exit_v1(admission)
+            return _moduleloader_facet_ref(_moduleloader_aspect_result(
+                false, facet_key, "DYNSMF_V3_BINDING", "dynsmf binding does not match facet"), -1)
+        val lifecycle = aspect_dynload_lifecycle_create_v1(
+            facet_key, reference.load.generation, 4096, false)
+        if lifecycle.is_err():
+            _ = dynsmf_owned_release_query_v3(queried.query)
+            _ = apk_facet_unpin_v1(reference.owner_handle, facet_key)
+            reference.active = false
+            _ = _module_aspect_gate_exit_v1(admission)
+            return _moduleloader_facet_ref(_moduleloader_aspect_result(
+                false, facet_key, "DYNSMF_V3_LIFECYCLE",
+                lifecycle.unwrap_err()), -1)
+        val binding_key = self.aspect_owner.identity.to_string() + "\0" +
+            queried.query.opaque_handle.to_string() + "\0" + facet_key + "\0" +
+            reference.load.generation.to_string()
+        self.aspect_owner.bound_rows_v3 = self.aspect_owner.bound_rows_v3.push(
+            _ModuleAspectBoundRowV3(binding_key: binding_key,
+                query: queried.query,
+                dynsmf_owner_identity: observed.owner_identity,
+                library_id: observed.library_id,
+                facet_key: facet_key, generation: reference.load.generation,
+                lifecycle: lifecycle.unwrap(),
+                dynsmf_released: false, aspect_released: false,
+                active: true))
+        reference.bound_key_v3 = binding_key
+        if not _module_aspect_gate_exit_v1(admission):
+            _ = dynsmf_owned_release_query_v3(queried.query)
+            _ = apk_facet_unpin_v1(reference.owner_handle, facet_key)
+            reference.active = false
+            return _moduleloader_facet_ref(_moduleloader_aspect_result(
+                false, facet_key, "DYNSMF_V3_GATE", "bound facet gate exit failed"), -1)
+        reference
+
+    me begin_bound_execution_v3(reference: ModuleFacetRefV1
+        ) -> Result<AspectExecutionHandleV3, text>:
+        """Retain one real callback lease in this loader's private owner.
+
+        Final association changes the lifecycle to Quiescing and prevents any
+        later begin. Already-issued handles remain completable so the final
+        physical release can wait for an actual in-flight drain.
+        """
+        if reference.bound_key_v3 == "" or not reference.active:
+            return Err("V3 execution requires a live bound facet reference")
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(self.aspect_owner.identity,
+                "v3-execution-begin", reference.bound_key_v3))
+        if not admission.acquired:
+            return Err("V3 execution begin gate unavailable")
+        if self.aspect_owner.execution_rows_v3.len() >=
+                MODULE_ASPECT_MAX_EXECUTION_ROWS_V3:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err("V3 execution owner capacity exhausted")
+        var bound_index: i64 = -1
+        var index: i64 = 0
+        while index < self.aspect_owner.bound_rows_v3.len():
+            val row = self.aspect_owner.bound_rows_v3[index]
+            if (row.binding_key == reference.bound_key_v3 and row.active and
+                    not row.dynsmf_released and not row.aspect_released and
+                    row.facet_key == reference.load.facet_key and
+                    row.generation == reference.load.generation):
+                bound_index = index
+            index = index + 1
+        if bound_index < 0:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err("V3 execution binding is unknown or inactive")
+        val bound = self.aspect_owner.bound_rows_v3[bound_index]
+        val issued = aspect_dynload_callback_begin_v1(bound.lifecycle)
+        if issued.is_err():
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err(issued.unwrap_err())
+        val handle_id = self.aspect_owner.execution_rows_v3.len() + 1
+        self.aspect_owner.execution_rows_v3 =
+            self.aspect_owner.execution_rows_v3.push(
+                _ModuleAspectExecutionRowV3(handle_id: handle_id,
+                    binding_key: bound.binding_key,
+                    lifecycle: bound.lifecycle, lease: issued.unwrap(),
+                    active: true))
+        if not _module_aspect_gate_exit_v1(admission):
+            return Err("V3 execution begin gate exit failed")
+        Ok(AspectExecutionHandleV3(
+            owner_identity: self.aspect_owner.identity,
+            opaque_handle: handle_id))
+
+    me complete_bound_execution_v3(handle: AspectExecutionHandleV3) -> bool:
+        """Complete one exact retained lease, including after Closing."""
+        if handle.owner_identity != self.aspect_owner.identity or
+                handle.opaque_handle <= 0 or
+                handle.opaque_handle > self.aspect_owner.execution_rows_v3.len():
+            return false
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(self.aspect_owner.identity,
+                "v3-execution-complete", handle.opaque_handle.to_string()))
+        if not admission.acquired:
+            return false
+        var row = self.aspect_owner.execution_rows_v3[handle.opaque_handle - 1]
+        if row.handle_id != handle.opaque_handle or not row.active:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return false
+        val completed = aspect_dynload_lease_complete_v1(
+            row.lifecycle, row.lease)
+        if completed.is_err():
+            _ = _module_aspect_gate_exit_v1(admission)
+            return false
+        row.active = false
+        self.aspect_owner.execution_rows_v3[handle.opaque_handle - 1] = row
+        _module_aspect_gate_exit_v1(admission)
+
+    me release_bound_facet_v3(reference: ModuleFacetRefV1) -> bool:
+        """Drain one V3 query and its matching aspect pin together."""
+        if reference.bound_key_v3 == "" or not reference.active:
+            return false
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(self.aspect_owner.identity,
+                "v3-A-B-C-bound-release", reference.bound_key_v3))
+        if not admission.acquired:
+            return false
+        var bound_index: i64 = -1
+        var index: i64 = 0
+        while index < self.aspect_owner.bound_rows_v3.len():
+            if (self.aspect_owner.bound_rows_v3[index].binding_key ==
+                    reference.bound_key_v3 and
+                    self.aspect_owner.bound_rows_v3[index].active):
+                bound_index = index
+            index = index + 1
+        if bound_index < 0:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return false
+        var mutable_bound = self.aspect_owner.bound_rows_v3[bound_index]
+        # Each bound reference owns its execution lifecycle. Preserve both
+        # pins until its executions drain, so another reference cannot become
+        # the final mapping owner while this reference still executes.
+        val lifecycle = aspect_dynload_lifecycle_snapshot_v1(mutable_bound.lifecycle)
+        if lifecycle.is_err() or lifecycle.unwrap().outstanding_count != 0:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return false
+        if not mutable_bound.dynsmf_released:
+            val drained = dynsmf_owned_release_query_v3(mutable_bound.query)
+            if not drained.ok:
+                _ = _module_aspect_gate_exit_v1(admission)
+                return false
+            mutable_bound.dynsmf_released = true
+            self.aspect_owner.bound_rows_v3[bound_index] = mutable_bound
+        if not mutable_bound.aspect_released:
+            if not apk_facet_unpin_v1(
+                    reference.owner_handle, mutable_bound.facet_key):
+                _ = _module_aspect_gate_exit_v1(admission)
+                return false
+            mutable_bound.aspect_released = true
+            self.aspect_owner.bound_rows_v3[bound_index] = mutable_bound
+        # Both lower pins are consumed. Keep their progress on any cleanup
+        # refusal so retry cannot drain either pin twice.
+        if lifecycle.unwrap().state != ASPECT_DYNLOAD_RETIRED_V1:
+            if aspect_dynload_unload_v1(mutable_bound.lifecycle).is_err():
+                _ = _module_aspect_gate_exit_v1(admission)
+                return false
+        if not aspect_dynload_lifecycle_reclaim_v1(mutable_bound.lifecycle):
+            _ = _module_aspect_gate_exit_v1(admission)
+            return false
+        mutable_bound.active = false
+        self.aspect_owner.bound_rows_v3[bound_index] = mutable_bound
+        reference.active = false
+        _module_aspect_gate_exit_v1(admission)
+
+    me associate_final_unpin_v3(reference: ModuleFacetRefV1
+        ) -> Result<AspectFinalUnpinHandleV3, text>:
+        if reference.bound_key_v3 == "" or not reference.active or
+                reference.owner_handle < 0:
+            return Err("V3 final unpin requires a loader-owned bound facet reference")
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(self.aspect_owner.identity,
+                "v3-A-B-C-associate", reference.bound_key_v3))
+        if not admission.acquired:
+            return Err("V3 final unpin gate unavailable")
+        var bound_index: i64 = -1
+        var index: i64 = 0
+        while index < self.aspect_owner.bound_rows_v3.len():
+            val row = self.aspect_owner.bound_rows_v3[index]
+            if row.binding_key == reference.bound_key_v3 and row.active:
+                bound_index = index
+            index = index + 1
+        if bound_index < 0:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err("V3 final unpin binding is unknown or inactive")
+        val bound = self.aspect_owner.bound_rows_v3[bound_index]
+        if (not self.aspect_owner.loader_cell.has(0) or
+                reference.load.facet_key != bound.facet_key or
+                reference.load.generation != bound.generation or
+                reference.owner_handle != self.aspect_owner.loader_cell[0]):
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err("V3 final unpin reference coordinates do not match owner binding")
+        val observed = dynsmf_owned_mapping_observe_v2(bound.query)
+        if (not observed.ok or
+                observed.owner_identity != bound.dynsmf_owner_identity or
+                observed.library_id != bound.library_id or
+                observed.facet_id != bound.facet_key):
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err("V3 final unpin dynsmf owner association is stale")
+        if self.aspect_owner.final_unpin_rows_v3.len() >=
+                MODULE_ASPECT_MAX_FINAL_UNPIN_ROWS_V3:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err("V3 final unpin owner capacity exhausted")
+        # Closing is published before any drain or native gate drop. New query
+        # acquisition is now refused by the dynSMF owner. Existing non-final
+        # query pins remain releasable and the caller retries association once
+        # this library reaches its one retained final pin.
+        val close = _dynsmf_owned_reserve_close_for_loader_v3(bound.query)
+        if not close.ok:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err(close.reason)
+        val unloaded = apk_unload_facet_v1(reference.owner_handle, bound.facet_key)
+        if not unloaded.quiescing:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err("V3 final unpin could not quiesce facet")
+        if unloaded.refcount != 1:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err("V3 final unpin waits for all non-final aspect pins")
+        val facet_lease = apk_facet_prepare_unpin_v2(
+            apk_loader_owner_identity_v2(reference.owner_handle),
+            reference.owner_handle, bound.facet_key, bound.generation)
+        if not facet_lease.ok or not facet_lease.final_reserved:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err("V3 final unpin reservation refused: " + facet_lease.error_code)
+        val retired = aspect_dynload_unload_v1(bound.lifecycle)
+        if retired.is_err():
+            _ = apk_facet_abort_final_unpin_v2(facet_lease.lease)
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err(retired.unwrap_err())
+        val handle_id = self.aspect_owner.final_unpin_rows_v3.len() + 1
+        self.aspect_owner.final_unpin_rows_v3 =
+            self.aspect_owner.final_unpin_rows_v3.push(_ModuleAspectFinalUnpinRowV3(
+                handle_id: handle_id, binding_key: bound.binding_key,
+                facet_lease: facet_lease.lease, lifecycle: bound.lifecycle,
+                close_reservation: close.reservation, native_handle: close.native_handle,
+                attempt: DynSmfReleaseAttemptV3(opaque_attempt: 0),
+                release_started: false, in_flight: false,
+                physical_complete: false, dynsmf_committed: false,
+                aspect_committed: false, released: false,
+                retryable: false, acknowledged: false))
+        var mutable_bound = bound
+        mutable_bound.active = false
+        self.aspect_owner.bound_rows_v3[bound_index] = mutable_bound
+        # The final reservation now owns this last aspect pin. The public
+        # reference remains inspectable but cannot reach the legacy V1 unpin
+        # escape hatch while V3 physical/logical completion is pending.
+        reference.active = false
+        if not _module_aspect_gate_exit_v1(admission):
+            return Err("V3 final unpin association gate exit failed")
+        Ok(AspectFinalUnpinHandleV3(
+            owner_identity: self.aspect_owner.identity,
+            opaque_handle: handle_id))
+
+    me _dispatch_final_unpin_v3(handle: AspectFinalUnpinHandleV3,
+            explicit_retry: bool) -> Result<_ModuleAspectReleaseDispatchV3, AspectFinalUnpinResultV3>:
+        if handle.owner_identity != self.aspect_owner.identity:
+            return Err(AspectFinalUnpinResultV3(ok: false,
+                reason: "V3 final unpin handle owner mismatch",
+                handle: handle, released: false, retryable: false,
+                native_attempted: false, acknowledged: false))
+        if handle.opaque_handle <= 0 or
+                handle.opaque_handle > self.aspect_owner.final_unpin_rows_v3.len():
+            return Err(AspectFinalUnpinResultV3(ok: false,
+                reason: "V3 final unpin handle unknown",
+                handle: handle, released: false, retryable: false,
+                native_attempted: false, acknowledged: false))
+        val admission = aspect_lifecycle_gate_enter_v1(_module_aspect_gate_key_v1(
+            self.aspect_owner.identity, "v3-A-B-C-release", handle.opaque_handle.to_string()))
+        if not admission.acquired:
+            return Err(AspectFinalUnpinResultV3(ok: false, reason: "V3 final unpin gate unavailable",
+                handle: handle, released: false, retryable: true,
+                native_attempted: false, acknowledged: false))
+        var row = self.aspect_owner.final_unpin_rows_v3[handle.opaque_handle - 1]
+        if row.handle_id != handle.opaque_handle:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err(AspectFinalUnpinResultV3(ok: false,
+                reason: "V3 final unpin private row mismatch",
+                handle: handle, released: false, retryable: false,
+                native_attempted: false, acknowledged: false))
+        if row.released:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err(AspectFinalUnpinResultV3(ok: true, reason: "V3 final unpin already released",
+                handle: handle, released: true, retryable: false,
+                native_attempted: false, acknowledged: row.acknowledged))
+        if explicit_retry and not row.retryable and not row.in_flight and
+                not row.physical_complete:
+            _ = _module_aspect_gate_exit_v1(admission)
+            return Err(AspectFinalUnpinResultV3(ok: false, reason: "V3 retry is not ready",
+                handle: handle, released: false, retryable: false,
+                native_attempted: false, acknowledged: false))
+
+        # Recover an owner-retained completion when the elected caller could
+        # not reacquire the lifecycle gate after native dispatch.
+        if row.in_flight:
+            val observed = _smf_dynlib_release_for_handle_observe_for_loader_v3(
+                row.native_handle)
+            if observed.attempt.opaque_attempt <= 0:
+                _ = _module_aspect_gate_exit_v1(admission)
+                return Err(AspectFinalUnpinResultV3(ok: false,
+                    reason: "V3 physical release remains in flight",
+                    handle: handle, released: false, retryable: true,
+                    native_attempted: false, acknowledged: false))
+            row.attempt = observed.attempt
+            row.in_flight = false
+            row.physical_complete = observed.physical_complete
+            row.retryable = observed.retryable
+            self.aspect_owner.final_unpin_rows_v3[handle.opaque_handle - 1] = row
+
+        if not row.physical_complete:
+            val lifecycle = aspect_dynload_lifecycle_snapshot_v1(row.lifecycle)
+            if lifecycle.is_err() or lifecycle.unwrap().state !=
+                    ASPECT_DYNLOAD_RETIRED_V1 or
+                    lifecycle.unwrap().outstanding_count != 0:
+                _ = _module_aspect_gate_exit_v1(admission)
+                return Err(AspectFinalUnpinResultV3(ok: false,
+                    reason: "V3 execution lifecycle remains live",
+                    handle: handle, released: false, retryable: false,
+                    native_attempted: false, acknowledged: false))
+            if row.retryable and not explicit_retry:
+                _ = _module_aspect_gate_exit_v1(admission)
+                return Err(AspectFinalUnpinResultV3(ok: false,
+                    reason: "V3 physical failure requires explicit retry",
+                    handle: handle, released: false, retryable: true,
+                    native_attempted: false, acknowledged: false))
+            if not row.release_started:
+                val started = apk_facet_mark_final_unpin_release_started_v2(
+                    row.facet_lease)
+                if not started.ok or not started.release_started:
+                    _ = _module_aspect_gate_exit_v1(admission)
+                    return Err(AspectFinalUnpinResultV3(ok: false,
+                        reason: started.error_code,
+                        handle: handle, released: false, retryable: false,
+                        native_attempted: false, acknowledged: false))
+                row.release_started = true
+            row.in_flight = true
+            row.retryable = false
+            self.aspect_owner.final_unpin_rows_v3[handle.opaque_handle - 1] = row
+            if not _module_aspect_gate_exit_v1(admission):
+                return Err(AspectFinalUnpinResultV3(ok: false,
+                    reason: "V3 gate exit failed",
+                    handle: handle, released: false, retryable: true,
+                    native_attempted: false, acknowledged: false))
+
+            # Native dispatch is serialized by the physical owner and occurs
+            # only after the lifecycle gate is released.
+            val observed = _smf_dynlib_release_attempt_for_loader_v3(
+                row.native_handle)
+            return Ok(_ModuleAspectReleaseDispatchV3(
+                handle: handle, observed: observed, native_attempted: true))
+        # A recovered physical completion follows the same resume path. Drop
+        # ownership before returning; resume must reload the canonical row.
+        val observed = _smf_dynlib_release_for_handle_observe_for_loader_v3(
+            row.native_handle)
+        if not _module_aspect_gate_exit_v1(admission):
+            return Err(AspectFinalUnpinResultV3(ok: false,
+                reason: "V3 recovered completion gate exit failed",
+                handle: handle, released: false, retryable: true,
+                native_attempted: false, acknowledged: false))
+        Ok(_ModuleAspectReleaseDispatchV3(
+            handle: handle, observed: observed, native_attempted: false))
+
+    me _resume_final_unpin_v3(dispatch: _ModuleAspectReleaseDispatchV3
+        ) -> AspectFinalUnpinResultV3:
+        val handle = dispatch.handle
+        val native_attempted = dispatch.native_attempted
+        if (handle.owner_identity != self.aspect_owner.identity or
+                handle.opaque_handle <= 0 or
+                handle.opaque_handle > self.aspect_owner.final_unpin_rows_v3.len()):
+            return AspectFinalUnpinResultV3(ok: false,
+                reason: "V3 completion handle owner or identity mismatch",
+                handle: handle, released: false, retryable: false,
+                native_attempted: native_attempted, acknowledged: false)
+        val logical_gate = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(self.aspect_owner.identity,
+                "v3-A-B-C-complete", handle.opaque_handle.to_string()))
+        if not logical_gate.acquired:
+            return AspectFinalUnpinResultV3(ok: false,
+                reason: "V3 completion gate unavailable",
+                handle: handle, released: false, retryable: true,
+                native_attempted: native_attempted, acknowledged: false)
+        var row = self.aspect_owner.final_unpin_rows_v3[handle.opaque_handle - 1]
+        # Another caller may have recovered the native completion and reclaimed
+        # this lifecycle while dispatch was outside the gate. Terminal state
+        # dominates the earlier observation; never reclaim its slot twice.
+        if row.released:
+            _ = _module_aspect_gate_exit_v1(logical_gate)
+            return AspectFinalUnpinResultV3(ok: true,
+                reason: "V3 final unpin already released",
+                handle: handle, released: true, retryable: false,
+                native_attempted: native_attempted, acknowledged: row.acknowledged)
+        if row.handle_id != handle.opaque_handle or not row.release_started:
+            _ = _module_aspect_gate_exit_v1(logical_gate)
+            return AspectFinalUnpinResultV3(ok: false,
+                reason: "V3 completion has no prepared release authority",
+                handle: handle, released: false, retryable: false,
+                native_attempted: native_attempted, acknowledged: false)
+        # Re-read the physical owner's retained receipt. Caller-provided flags
+        # cannot authorize physical completion or logical owner commits.
+        val observed = _smf_dynlib_release_for_handle_observe_for_loader_v3(
+            row.native_handle)
+        if (observed.attempt.opaque_attempt <= 0 and
+                dispatch.observed.attempt.opaque_attempt <= 0 and
+                dispatch.observed.handle_id == row.native_handle):
+            # Preserve the original negative native-attempt behavior. These
+            # refusal fields cannot authorize a commit or lifecycle reclaim.
+            row.in_flight = false
+            row.retryable = dispatch.observed.retryable
+            self.aspect_owner.final_unpin_rows_v3[handle.opaque_handle - 1] = row
+            _ = _module_aspect_gate_exit_v1(logical_gate)
+            return AspectFinalUnpinResultV3(ok: false,
+                reason: dispatch.observed.reason, handle: handle, released: false,
+                retryable: dispatch.observed.retryable,
+                native_attempted: native_attempted, acknowledged: false)
+        if (observed.attempt.opaque_attempt <= 0 or
+                observed.handle_id != row.native_handle or
+                dispatch.observed.handle_id != row.native_handle or
+                dispatch.observed.attempt.opaque_attempt != observed.attempt.opaque_attempt):
+            _ = _module_aspect_gate_exit_v1(logical_gate)
+            return AspectFinalUnpinResultV3(ok: false,
+                reason: "V3 completion receipt is unavailable or mismatched",
+                handle: handle, released: false, retryable: true,
+                native_attempted: native_attempted, acknowledged: false)
+        row.attempt = observed.attempt
+        row.in_flight = false
+        row.physical_complete = observed.physical_complete
+        row.retryable = observed.retryable
+        self.aspect_owner.final_unpin_rows_v3[handle.opaque_handle - 1] = row
+        if not row.physical_complete:
+            _ = _module_aspect_gate_exit_v1(logical_gate)
+            return AspectFinalUnpinResultV3(ok: false,
+                reason: observed.reason, handle: handle, released: false,
+                retryable: observed.retryable,
+                native_attempted: native_attempted, acknowledged: false)
+        if not row.dynsmf_committed:
+            val committed = _dynsmf_owned_commit_close_for_loader_v3(
+                row.close_reservation, row.attempt)
+            if not committed.committed:
+                row.retryable = true
+                self.aspect_owner.final_unpin_rows_v3[
+                    handle.opaque_handle - 1] = row
+                _ = _module_aspect_gate_exit_v1(logical_gate)
+                return AspectFinalUnpinResultV3(ok: false,
+                    reason: committed.reason, handle: handle,
+                    released: false, retryable: true,
+                    native_attempted: native_attempted, acknowledged: false)
+            row.dynsmf_committed = true
+        if not row.aspect_committed:
+            val aspect = apk_facet_commit_final_unpin_v2(row.facet_lease)
+            if not aspect.ok or not aspect.committed:
+                row.retryable = true
+                self.aspect_owner.final_unpin_rows_v3[
+                    handle.opaque_handle - 1] = row
+                _ = _module_aspect_gate_exit_v1(logical_gate)
+                return AspectFinalUnpinResultV3(ok: false,
+                    reason: aspect.error_code, handle: handle,
+                    released: false, retryable: true,
+                    native_attempted: native_attempted, acknowledged: false)
+            row.aspect_committed = true
+        row.acknowledged = _smf_dynlib_ack_release_for_loader_v3(row.attempt)
+        # Reuse is allowed only after physical and logical completion plus
+        # receipt acknowledgment. Terminal replay returns above without ever
+        # reclaiming this handle again after its slot has been reused.
+        var lifecycle_reclaimed = false
+        if row.acknowledged:
+            lifecycle_reclaimed = aspect_dynload_lifecycle_reclaim_v1(row.lifecycle)
+        row.released = row.acknowledged and lifecycle_reclaimed
+        row.retryable = not row.released
+        self.aspect_owner.final_unpin_rows_v3[
+            handle.opaque_handle - 1] = row
+        _ = _module_aspect_gate_exit_v1(logical_gate)
+        AspectFinalUnpinResultV3(ok: row.released,
+            reason: if row.released:
+                "V3 final unpin released"
+            elif row.acknowledged:
+                "V3 lifecycle reclaim refused"
+            else:
+                "V3 native ack refused",
+            handle: handle, released: row.released,
+            retryable: row.retryable,
+            native_attempted: native_attempted,
+            acknowledged: row.acknowledged)
+
+    me _release_final_unpin_v3(handle: AspectFinalUnpinHandleV3,
+            explicit_retry: bool) -> AspectFinalUnpinResultV3:
+        match self._dispatch_final_unpin_v3(handle, explicit_retry):
+            case Err(result): result
+            case Ok(dispatch): self._resume_final_unpin_v3(dispatch)
+
+    me release_final_unpin_v3(handle: AspectFinalUnpinHandleV3
+        ) -> AspectFinalUnpinResultV3:
+        self._release_final_unpin_v3(handle, false)
+
+    me retry_final_unpin_v3(handle: AspectFinalUnpinHandleV3
+        ) -> AspectFinalUnpinResultV3:
+        self._release_final_unpin_v3(handle, true)
+
+    fn unload_aspect_facet(facet_key: text) -> ApkUnloadResultV1:
+        """Owner-authoritative facet unload.
+
+        Publication and new pins are excluded by the lifecycle gate.  A live
+        pin therefore forces QUIESCING; byte-state reclamation occurs only
+        after the final gated ModuleFacetRef.release.
+
+        This releases only the payload bytes owned by std.common.aspect_pack.
+        It does NOT claim executable unmap.  Aspect-pack SMFs are currently
+        admitted only when non-executable, and no executable mapping receipt
+        crosses from SegmentMapper/SharedExecMapper into this owner.  Supporting
+        executable aspects requires a typed mapping receipt plus an existing-
+        direction owner callback that invokes mapper unmap after final unpin;
+        calling native_free_exec_memory here without that receipt is forbidden.
+        """
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.aspect_owner.identity, "facet-unload", facet_key))
+        if not admission.acquired:
+            return _moduleloader_unload_result_error(
+                facet_key, "APK_LIFECYCLE_WAIT_TIMEOUT",
+                "bounded wait for aspect lifecycle owner expired")
+        if not self.aspect_owner.loader_cell.has(0):
+            if not _module_aspect_gate_exit_v1(admission):
+                return _moduleloader_unload_result_error(
+                    facet_key, "APK_LIFECYCLE_OWNER_LOST",
+                    "aspect lifecycle owner token was lost before release")
+            return _moduleloader_unload_result_error(
+                facet_key, "APK_UNLOAD_NOT_BOUND",
+                "no aspect loader owns this facet")
+        val result = apk_unload_facet_v1(
+            self.aspect_owner.loader_cell[0], facet_key)
+        if not _module_aspect_gate_exit_v1(admission):
+            return _moduleloader_unload_result_error(
+                facet_key, "APK_LIFECYCLE_OWNER_LOST",
+                "aspect lifecycle owner token was lost before release")
+        result
+
+    me aspect_facet(catalog: [u8], facet_key: text) -> ModuleFacetRefV1:
+        """Acquire the exact catalog key through this loader's admitted packs.
+
+        Compatibility calls preserve the historical exact-supplied-catalog
+        semantics: every call installs or compares its catalog before lookup,
+        so a changed route cannot return a resident binding from the previous
+        catalog. This compatibility cost includes one catalog digest. Hot
+        callers install explicitly and use aspect_facet_visible instead.
+        """
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.aspect_owner.identity, "catalog-facet", facet_key))
+        if not admission.acquired:
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key,
+                    "APK_LIFECYCLE_WAIT_TIMEOUT",
+                    "bounded wait for aspect lifecycle owner expired"), -1)
+        match self._install_aspect_catalog_owned(catalog):
+            case Err(message):
+                if not _module_aspect_gate_exit_v1(admission):
+                    return _moduleloader_facet_ref(
+                        _moduleloader_aspect_result(false, facet_key,
+                            "APK_LIFECYCLE_OWNER_LOST",
+                            "aspect lifecycle owner token was lost before release"), -1)
+                return _moduleloader_facet_ref(
+                    _moduleloader_aspect_result(false, facet_key, "APK_CATALOG_INVALID", message), -1)
+            case Ok(_): pass
+        val result = self._aspect_facet_visible_owned(facet_key)
+        if not _module_aspect_gate_exit_v1(admission):
+            return _moduleloader_facet_ref(
+                _moduleloader_aspect_result(false, facet_key,
+                    "APK_LIFECYCLE_OWNER_LOST",
+                    "aspect lifecycle owner token was lost before release"), -1)
+        result
+
+    me activate_startup_aspects() -> Result<i64, text>:
+        """Publish every startup binding as one owner-authored transaction.
+
+        `apk_activate_startup` performs the byte-state rollback.  This product
+        bridge supplies the missing exclusion boundary so no lookup or unload
+        can observe the temporary bindings created before a later route fails.
+        """
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.aspect_owner.identity, "startup-activate"))
+        if not admission.acquired:
+            return Err("bounded wait for aspect lifecycle owner expired")
+        if not self.aspect_owner.catalog_cell.has(0):
+            if not _module_aspect_gate_exit_v1(admission):
+                return Err("aspect lifecycle owner token was lost before release")
+            return Err("no visible aspect catalog is installed")
+        if not self.aspect_owner.loader_cell.has(0):
+            if not _module_aspect_gate_exit_v1(admission):
+                return Err("aspect lifecycle owner token was lost before release")
+            return Err("no aspect pack has been admitted by this module loader")
+        val owner = self.aspect_owner.loader_cell[0]
+        val bound = apk_activate_startup(
+            owner, self.aspect_owner.catalog_cell[0])
+        val activation_error = apk_loader_last_error(owner)
+        if not _module_aspect_gate_exit_v1(admission):
+            return Err("aspect lifecycle owner token was lost before release")
+        if activation_error != "":
+            return Err(activation_error)
+        Ok(bound)
+
+    me close_aspect_state() -> bool:
+        """Release this loader's retained catalog and registered pack bytes.
+
+        The common aspect container has no destroy primitive, so the stable
+        loader handle is intentionally retained for reuse.  Snapshot bytes,
+        live facet payloads, and registered pack bytes are released only after
+        the lower owner proves there are no activations or pins.
+        """
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.aspect_owner.identity, "aspect-close"))
+        if not admission.acquired:
+            return false
+        if self.aspect_owner.loader_cell.has(0):
+            val owner = self.aspect_owner.loader_cell[0]
+            if not apk_loader_invalidate_catalog_v1(owner):
+                _module_aspect_gate_exit_v1(admission)
+                return false
+            val paths = self.aspect_owner.pack_paths.keys()
+            for path in paths:
+                if not apk_loader_unregister_pack(owner, path):
+                    _module_aspect_gate_exit_v1(admission)
+                    return false
+            self.aspect_owner.pack_paths = {}
+        if self.aspect_owner.catalog_digest_cell.has(0):
+            _module_aspect_snapshot_release(
+                self.aspect_owner.catalog_digest_cell[0])
+            self.aspect_owner.catalog_generation =
+                self.aspect_owner.catalog_generation + 1
+        self.aspect_owner.catalog_cell = {}
+        self.aspect_owner.catalog_digest_cell = {}
+        _module_aspect_gate_exit_v1(admission)
+
+    # NOTE: the body below is inlined directly (rather than delegating to a
+    # free helper function) because the interpreter used by `bin/simple`
+    # drops self-mutations that happen inside plain (non-`me`) functions once
+    # the call returns -- only mutations performed directly inside a `me`
+    # method body on `self` persist back to the caller's variable. Dict-typed
+    # struct fields (`self.modules`, `self.global_symbols`, ...) need that
+    # direct-mutation guarantee; `self.jit` is a class (reference type) so its
+    # own methods are safe to keep factored out.
+    me load(path: text) -> LoadResult:
+        self.load_with_intent(path, ModuleLoadIntent.SmfArtifact)
+
+    me load_with_intent(path: text, intent: ModuleLoadIntent) -> LoadResult:
+        if self.modules.has(path):
+            val requested_intent = match intent:
+                case SmfArtifact: "smf_artifact"
+                case SourceMetadata: "source_metadata"
+            if not self.module_intents.has(path) or self.module_intents[path] != requested_intent:
+                return LoadResult.Error(message: "module already loaded with a different intent: " + path)
+            return LoadResult.AlreadyLoaded(module: self.modules[path])
+        if not file_exists(path):
+            return LoadResult.Error(message: "module not found: " + path)
+
+        match intent:
+            case SourceMetadata:
+                # Source-only registration is an explicit caller decision. It
+                # does not probe the SMF parser, so malformed artifacts cannot
+                # silently downgrade to metadata modules. Metadata registration
+                # also avoids copying the full source into a temporary byte
+                # buffer; the JIT sidecar loader owns any data it actually needs.
+                val m = LoadedModule(path: path, reader: "", symbols: {}, load_time: 0, version: 1, exec_mappings: [])
+                self.modules[path] = m
+                self.module_intents[path] = "source_metadata"
+                val _ = self.jit.load_smf_metadata(path)
+                return LoadResult.Success(module: m)
+            case SmfArtifact:
+                pass
+
+        val smf_bytes = match MappedSmf.open(path):
+            case Ok(mapped):
+                val mapped_bytes = native_mmap_read_bytes(mapped.address, 0, mapped.size)
+                val _ = mapped.close()
+                if mapped_bytes.len() > 0:
+                    mapped_bytes
+                else:
+                    file_read_bytes(path)
+            case Err(_):
+                file_read_bytes(path)
+        if smf_bytes.len() == 0:
+            return LoadResult.Error(message: "failed to read module bytes: " + path)
+
+        val reader_result = SmfReaderMemory.from_data(smf_bytes)
+        match reader_result:
+            case Err(err):
+                return LoadResult.Error(message: "invalid SMF artifact {path}: {err}")
+            case Ok(reader):
+                # Validate the complete aspect contract before allocating or
+                # publishing executable symbols. This is the transaction's
+                # read-only admission phase.
+                val aspect_candidate = match smf_validate_optional_aspect_pack(reader):
+                    case Err(message):
+                        return LoadResult.Error(message: "invalid aspect-pack artifact {path}: {message}")
+                    case Ok(candidate):
+                        candidate
+                val exported_smf_symbols: [SmfSymbol] = reader.exported_symbols()
+                val ordered_symbols_result = reader.symbols_in_table_order()
+                val ordered_symbols = match ordered_symbols_result:
+                    case Ok(value):
+                        value
+                    case Err(err):
+                        return LoadResult.Error(message: err)
+                val relocs_result = reader.read_relocations()
+                val relocs = match relocs_result:
+                    case Ok(value):
+                        value
+                    case Err(err):
+                        return LoadResult.Error(message: err)
+
+                # Preflight all symbols, sections, and relocation bounds before
+                # allocating any executable segment.
+                var section_indexes: [i32] = []
+                var seen_sections: Dict<i64, bool> = {}
+                for smf_sym in exported_smf_symbols:
+                    if smf_sym.ty != SymbolType.Function:
+                        return LoadResult.Error(message: "SMF symbol {smf_sym.name} in {path} is a non-function symbol; refusing to load as executable")
+                    if smf_sym.size <= 0:
+                        return LoadResult.Error(message: "SMF symbol {smf_sym.name} in {path} has no code (size 0); refusing to load it as executable")
+                    val sec_key = smf_sym.section_index as i64
+                    if not seen_sections.has(sec_key):
+                        seen_sections[sec_key] = true
+                        section_indexes.push(smf_sym.section_index)
+
+                # Local-bound code symbols are relocation targets of this module
+                # only: map and bind them, never publish them (mirrors the lazy
+                # loader, loader/module_loader.spl). Resolving through the
+                # exported set + global_symbols alone made a Local target
+                # "Unresolved", or bound it to another module's same-named
+                # global (bug smf_reader_memory_binding_decode_changes_exported_set_2026-09-19).
+                # Locals are keyed by SYMBOL-TABLE INDEX, never by name: two
+                # Locals may share a name, and a relocation names its target
+                # by index. A Local target is resolved only through
+                # `local_addrs`; an unmappable one (size 0, or a type that is
+                # neither code nor data) fails unresolved, and one outside a
+                # Code section is refused.
+                var local_code_syms: [SmfSymbol] = []
+                var local_code_indexes: [i64] = []
+                # Every Local-bound name of this module: a non-Local target of
+                # that name never resolves through global_symbols. The reader's
+                # name-keyed symbol dict lets a later Local hide a same-named
+                # Global from the exported set, and the fallback would then
+                # bind another module's symbol.
+                var local_binding_names: Dict<text, bool> = {}
+                if relocs.len() > 0:
+                    var reloc_target_index: Dict<i64, bool> = {}
+                    for reloc in relocs:
+                        reloc_target_index[reloc.symbol_index as i64] = true
+                    # The reader's exported set is name-keyed, so a Local that
+                    # shares a Global/Weak name hides one of the two: refuse.
+                    var global_names: Dict<text, bool> = {}
+                    for smf_sym in ordered_symbols:
+                        if smf_sym.binding != SymbolBinding.Local:
+                            global_names[smf_sym.name] = true
+                        else:
+                            local_binding_names[smf_sym.name] = true
+                    var table_index = 0i64
+                    for smf_sym in ordered_symbols:
+                        val sym_index = table_index
+                        table_index = table_index + 1
+                        if not reloc_target_index.has(sym_index) or smf_sym.binding != SymbolBinding.Local or smf_sym.size <= 0:
+                            continue
+                        if smf_sym.ty != SymbolType.Function and smf_sym.ty != SymbolType.Data:
+                            continue
+                        if global_names.has(smf_sym.name):
+                            return LoadResult.Error(message: "SMF local symbol {smf_sym.name} shares a name with a global symbol in {path}")
+                        val local_kind = match smf_section_kind(reader, smf_sym.section_index):
+                            case Ok(value): value
+                            case Err(err): return LoadResult.Error(message: err)
+                        if local_kind != SMF_SECTION_KIND_CODE:
+                            return LoadResult.Error(message: "SMF local symbol {smf_sym.name} in {path} is in non-Code section {smf_sym.section_index} (kind {local_kind})")
+                        local_code_syms.push(smf_sym)
+                        local_code_indexes.push(sym_index)
+                        val local_sec_key = smf_sym.section_index as i64
+                        if not seen_sections.has(local_sec_key):
+                            seen_sections[local_sec_key] = true
+                            section_indexes.push(smf_sym.section_index)
+
+                var section_extents: [SmfSectionExtent] = []
+                var section_payloads: [[u8]] = []
+                var section_extent_map: Dict<i64, SmfSectionExtent> = {}
+                for sec_idx in section_indexes:
+                    val extent = match smf_section_extent(reader, sec_idx):
+                        case Ok(value): value
+                        case Err(err): return LoadResult.Error(message: err)
+                    val sec_bytes = match smf_section_bytes(reader, extent):
+                        case Ok(value): value
+                        case Err(err): return LoadResult.Error(message: err)
+                    section_extents.push(extent)
+                    section_payloads.push(sec_bytes)
+                    section_extent_map[sec_idx as i64] = extent
+
+                for smf_sym in exported_smf_symbols:
+                    val ext = section_extent_map[smf_sym.section_index as i64]
+                    if smf_sym.offset < 0 or smf_sym.size > ext.size - smf_sym.offset:
+                        return LoadResult.Error(message: "SMF symbol {smf_sym.name} in {path} exceeds section {smf_sym.section_index}")
+                for smf_sym in local_code_syms:
+                    val ext = section_extent_map[smf_sym.section_index as i64]
+                    if smf_sym.offset < 0 or smf_sym.size > ext.size - smf_sym.offset:
+                        return LoadResult.Error(message: "SMF local symbol {smf_sym.name} in {path} exceeds section {smf_sym.section_index}")
+
+                if relocs.len() > 0:
+                    if section_indexes.len() > 1:
+                        return LoadResult.Error(message: "Relocation target section is ambiguous across multiple Code sections in {path}")
+                    for reloc in relocs:
+                        val src_sec = reloc.source_section_index as i32
+                        if not section_extent_map.has(src_sec as i64):
+                            return LoadResult.Error(message: "Relocation source section {src_sec} is not a mapped executable section")
+                        val ext = section_extent_map[src_sec as i64]
+                        val write_width = if reloc.reloc_type == 1: 8 else: 4
+                        if reloc.offset < 0 or ext.size < write_width or reloc.offset > ext.size - write_width:
+                            return LoadResult.Error(message: "Relocation offset {reloc.offset} with width {write_width} escapes executable section {src_sec}")
+
+                var symbols: Dict<text, LoadedSymbol> = {}
+                # Rollback ledger: flat [addr, size, addr, size, ...] for GOT
+                # allocations; segment memory is owned and rolled back via SegmentMapper.
+                var allocs: [i64] = []
+                val has_relocs = relocs.len() > 0
+                var sec_pos = 0
+                while sec_pos < section_indexes.len():
+                    val sec_idx = section_indexes[sec_pos]
+                    val ext = section_extents[sec_pos]
+                    val sec_bytes = section_payloads[sec_pos]
+                    val map_res = if has_relocs:
+                        self.segment_mapper.map_segment_writable(path, sec_idx, sec_bytes, ext.alignment)
+                    else:
+                        self.segment_mapper.map_segment(path, sec_idx, sec_bytes, ext.alignment)
+                    match map_res:
+                        case Err(err):
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, err)
+                        case Ok(_):
+                            pass
+                    sec_pos = sec_pos + 1
+
+                for smf_sym in exported_smf_symbols:
+                    val bind_res = self.segment_mapper.bind_symbol(path, smf_sym.section_index, smf_sym.name, smf_sym.offset, smf_sym.size)
+                    val addr = match bind_res:
+                        case Ok(value):
+                            value
+                        case Err(err):
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, err)
+                    val symbol_size: i64 = smf_sym.size as i64
+                    val symbol_ty = _loader_symbol_type_from_smf(smf_sym.ty)
+                    val symbol_file_offset: i64 = smf_sym.offset as i64
+                    val loaded_sym = LoadedSymbol(
+                        name: smf_sym.name,
+                        address: addr,
+                        size: symbol_size,
+                        ty: symbol_ty,
+                        is_jit: false,
+                        file_offset: symbol_file_offset
+                    )
+                    symbols[smf_sym.name] = loaded_sym
+
+                # Module-private addresses of Local relocation targets; kept out
+                # of `symbols`, which is published to global_symbols at commit.
+                # Keyed by symbol-table index (see local_code_syms).
+                var local_addrs: Dict<i64, i64> = {}
+                var local_pos = 0
+                while local_pos < local_code_syms.len():
+                    val smf_sym = local_code_syms[local_pos]
+                    val sym_index = local_code_indexes[local_pos]
+                    local_pos = local_pos + 1
+                    val local_bind = self.segment_mapper.bind_symbol(path, smf_sym.section_index, "{path}#local:{sym_index}:{smf_sym.name}", smf_sym.offset, smf_sym.size)
+                    match local_bind:
+                        case Ok(value):
+                            local_addrs[sym_index] = value
+                        case Err(err):
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, err)
+
+                if has_relocs:
+                    # Synthesize a per-module GOT for wire-4 (GotRel32) sites
+                    # before patching anything: R_X86_64_GOTPCREL loads
+                    # *through* a GOT slot, so S must be the slot's address,
+                    # never the resolved symbol's own address (design §4;
+                    # doc/08_tracking/bug/smf_gotrel32_applied_as_symbol_value_2026-09-18.md).
+                    # One 8-byte RW slot per distinct GOT target, allocated
+                    # once for the whole module.
+                    # Slots live in two key spaces so a Global's name can never
+                    # collide with a Local's key: a Local target by its table
+                    # index, any other by name.
+                    var got_slot_by_name: Dict<text, i64> = {}
+                    var got_slot_by_index: Dict<i64, i64> = {}
+                    var got_target_indexes: [i64] = []
+                    for reloc in relocs:
+                        if reloc.reloc_type == 4 and reloc.symbol_index >= 0 and reloc.symbol_index < ordered_symbols.len():
+                            val got_idx = reloc.symbol_index as i64
+                            val got_sym = ordered_symbols[reloc.symbol_index]
+                            if got_sym.binding == SymbolBinding.Local:
+                                if not got_slot_by_index.has(got_idx):
+                                    got_slot_by_index[got_idx] = 0
+                                    got_target_indexes.push(got_idx)
+                            elif not got_slot_by_name.has(got_sym.name):
+                                got_slot_by_name[got_sym.name] = 0
+                                got_target_indexes.push(got_idx)
+                    if got_target_indexes.len() > 0:
+                        val got_base = native_alloc_rw_memory(got_target_indexes.len() as i64 * 8)
+                        if got_base == 0:
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, "Failed to allocate GOT for GotRel32 relocations")
+                        allocs.push(got_base)
+                        allocs.push(got_target_indexes.len() as i64 * 8)
+                        var got_index = 0i64
+                        while got_index < got_target_indexes.len():
+                            val slot_addr = got_base + got_index * 8
+                            val got_sym_index = got_target_indexes[got_index]
+                            val got_sym = ordered_symbols[got_sym_index]
+                            var got_target_addr = 0i64
+                            if got_sym.binding == SymbolBinding.Local:
+                                if local_addrs.has(got_sym_index):
+                                    got_target_addr = local_addrs[got_sym_index]
+                            elif symbols.has(got_sym.name):
+                                got_target_addr = symbols[got_sym.name].address
+                            elif not local_binding_names.has(got_sym.name):
+                                if self.global_symbols.has(got_sym.name):
+                                    got_target_addr = self.global_symbols[got_sym.name][1].address
+                            if got_target_addr == 0:
+                                _ = self.segment_mapper.unmap_owner(path)
+                                return _compat_load_fail(allocs, "Unresolved GOT symbol: {got_sym.name}")
+                            unsafe(capabilities: [raw_ptr]):
+                                native_reloc_write_i64(slot_addr, 0, got_target_addr)
+                            if got_sym.binding == SymbolBinding.Local:
+                                got_slot_by_index[got_sym_index] = slot_addr
+                            else:
+                                got_slot_by_name[got_sym.name] = slot_addr
+                            got_index = got_index + 1
+
+                    # Segments were mapped writable above; patch directly against
+                    # each section's segment base, then seal RW->RX once per owner.
+                    for reloc in relocs:
+                        val src_sec = reloc.source_section_index as i32
+                        val seg_base = self.segment_mapper.segment_base(path, src_sec)
+                        val seg_size = self.segment_mapper.segment_size(path, src_sec)
+                        val write_width = if reloc.reloc_type == 1: 8 else: 4
+                        if seg_base <= 0 or seg_size < write_width or reloc.offset < 0 or reloc.offset > seg_size - write_width:
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, "Relocation offset {reloc.offset} with width {write_width} out of bounds")
+                        if seg_base > 0x7FFFFFFFFFFFFFFF - reloc.offset:
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, "Relocation address overflow at offset {reloc.offset}")
+                        var target_addr = 0i64
+                        var target_name = ""
+                        var target_is_local = false
+                        if reloc.symbol_index >= 0 and reloc.symbol_index < ordered_symbols.len():
+                            val target_sym = ordered_symbols[reloc.symbol_index]
+                            target_name = target_sym.name
+                            target_is_local = target_sym.binding == SymbolBinding.Local
+                            if target_is_local:
+                                if local_addrs.has(reloc.symbol_index as i64):
+                                    target_addr = local_addrs[reloc.symbol_index as i64]
+                            elif symbols.has(target_name):
+                                target_addr = symbols[target_name].address
+                            elif not local_binding_names.has(target_name):
+                                if self.global_symbols.has(target_name):
+                                    target_addr = self.global_symbols[target_name][1].address
+                        if target_addr == 0:
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, "Unresolved symbol at index {reloc.symbol_index}")
+                        val place = seg_base + reloc.offset
+                        var reloc_s = target_addr
+                        if reloc.reloc_type == 4:
+                            var got_slot = 0i64
+                            if target_is_local:
+                                if got_slot_by_index.has(reloc.symbol_index as i64):
+                                    got_slot = got_slot_by_index[reloc.symbol_index as i64]
+                            else:
+                                if got_slot_by_name.has(target_name):
+                                    got_slot = got_slot_by_name[target_name]
+                            if got_slot == 0:
+                                _ = self.segment_mapper.unmap_owner(path)
+                                return _compat_load_fail(allocs, "GotRel32 requires GOT synthesis but no slot found for {target_name}")
+                            reloc_s = got_slot
+                        val computed = loader_smf_reloc_value(reloc.reloc_type, reloc_s, place, reloc.addend)
+                        match computed:
+                            case Ok(value):
+                                match reloc.reloc_type:
+                                    1:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i64(seg_base, reloc.offset, value)
+                                    2:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i32(seg_base, reloc.offset, value as i32)
+                                    3:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i32(seg_base, reloc.offset, value as i32)
+                                    4:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i32(seg_base, reloc.offset, value as i32)
+                                    5:
+                                        unsafe(capabilities: [raw_ptr]):
+                                            native_reloc_write_i32(seg_base, reloc.offset, value as i32)
+                                    _:
+                                        _ = self.segment_mapper.unmap_owner(path)
+                                        return _compat_load_fail(allocs, "Unknown relocation type: {reloc.reloc_type}")
+                            case Err(message):
+                                _ = self.segment_mapper.unmap_owner(path)
+                                return _compat_load_fail(allocs, message)
+
+                    match self.segment_mapper.seal_owner(path):
+                        case Err(err):
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, err)
+                        case Ok(_):
+                            pass
+
+                if not aspect_candidate.present:
+                    val metadata_result = self.jit.load_smf_metadata(path)
+                    match metadata_result:
+                        case Err(err):
+                            if symbols.is_empty():
+                                _ = self.segment_mapper.unmap_owner(path)
+                                return _compat_load_fail(allocs, err)
+                        case Ok(_):
+                            pass
+
+                if aspect_candidate.present:
+                    # Validation requires a standalone, non-executable aspect
+                    # SMF. Consequently `symbols` and the global-symbol publish
+                    # set are empty here: aspect registration cannot fail after
+                    # executable symbols were partially published. If combined
+                    # executable+aspect artifacts become legal, this point must
+                    # gain transaction rollback before that invariant changes.
+                    val admission = aspect_lifecycle_gate_enter_v1(
+                        _module_aspect_gate_key_v1(
+                            self.aspect_owner.identity, "pack-register", path))
+                    if not admission.acquired:
+                        _ = self.segment_mapper.unmap_owner(path)
+                        return _compat_load_fail(allocs,
+                            "aspect-pack commit timed out waiting for lifecycle owner: " + path)
+                    if not self.aspect_owner.loader_cell.has(0):
+                        self.aspect_owner.loader_cell[0] = apk_loader_new()
+                    var aspect_commit_error = ""
+                    match smf_register_validated_aspect_pack(
+                            self.aspect_owner.loader_cell[0], path, aspect_candidate):
+                        case Err(message):
+                            aspect_commit_error = message
+                        case Ok(_):
+                            self.aspect_owner.pack_paths[path] = true
+                    if not _module_aspect_gate_exit_v1(admission):
+                        _ = self.segment_mapper.unmap_owner(path)
+                        return _compat_load_fail(allocs,
+                            "aspect-pack commit lost lifecycle ownership: " + path)
+                    if aspect_commit_error != "":
+                        _ = self.segment_mapper.unmap_owner(path)
+                        return _compat_load_fail(allocs, "aspect-pack commit failed {path}: {aspect_commit_error}")
+
+                # Commit point: executable symbols + aspect pack all validated; no
+                # failure path remains, so publishing cannot dangle after a rollback.
+                for publish_name in symbols.keys():
+                    self.global_symbols[publish_name] = (path, symbols[publish_name])
+
+                val m = LoadedModule(path: path, reader: "", symbols: symbols, load_time: 0, version: 1, exec_mappings: allocs)
+                self.modules[path] = m
+                self.module_intents[path] = "smf_artifact"
+                return LoadResult.Success(module: m)
+
+    me reload(path: text) -> LoadResult:
+        self.reload_with_intent(path, ModuleLoadIntent.SmfArtifact)
+
+    me reload_with_intent(path: text, intent: ModuleLoadIntent) -> LoadResult:
+        # A pinned module is replaced only after the slot admits the new
+        # image; any refusal returns before unload, so the old module stays.
+        # If the load after an admitted swap fails, the swap is rolled back
+        # (one CAS) so the slot never ends a generation ahead of the module;
+        # old images are reclaimed only after a successful load.
+        var committed = -1
+        if self.hot_swap_slots.has(path):
+            val slot = self.hot_swap_slots[path]
+            val _stale = hot_swap_reclaim(slot)
+            val swapped = hot_swap_try(slot, slot.current_generation(), file_read_bytes(path))
+            if swapped.is_err():
+                return LoadResult.Error(message: swapped.unwrap_err())
+            committed = swapped.unwrap()
+        self.unload(path)
+        val result = if self.modules.has(path):
+            LoadResult.Error(message: "module unload blocked: " + path)
+        else:
+            self.load_with_intent(path, intent)
+        if committed >= 0:
+            val slot = self.hot_swap_slots[path]
+            match result:
+                case LoadResult.Success(_):
+                    val _freed = hot_swap_reclaim(slot)
+                case _:
+                    match hot_swap_rollback(slot, committed):
+                        case Err(message):
+                            return LoadResult.Error(message: message)
+                        case Ok(_):
+                            pass
+        result
+
+    me unload(path: text):
+        if not self.modules.has(path):
+            return
+        val admission = aspect_lifecycle_gate_enter_v1(
+            _module_aspect_gate_key_v1(
+                self.aspect_owner.identity, "pack-unregister", path))
+        if not admission.acquired:
+            return
+        if (self.aspect_owner.loader_cell.has(0) and
+                self.aspect_owner.pack_paths.has(path)):
+            val removed_pack = apk_loader_unregister_pack(
+                self.aspect_owner.loader_cell[0], path)
+            if not removed_pack:
+                _module_aspect_gate_exit_v1(admission)
+                return
+            self.aspect_owner.pack_paths =
+                self.aspect_owner.pack_paths.remove(path)
+        if not _module_aspect_gate_exit_v1(admission):
+            return
+        val remove_jit = _collect_unload_jit_symbols(self, path)
+        for sym_name in remove_jit:
+            self.jit.drop_cached_symbol(sym_name)
+
+        val (_owned_symbols, globals_without_owned) =
+            partition_global_symbols_by_owner(self.global_symbols, path)
+        var rebuilt_globals: Dict<text, (text, LoadedSymbol)> =
+            global_symbols_without_names(globals_without_owned, remove_jit)
+
+        for sym_name in self.jit.jit_cache.keys():
+            val rec_cache = self.jit.jit_cache[sym_name]
+            val mapped_owner = rec_cache.owner
+            rebuilt_globals[sym_name] = (mapped_owner, _jit_cached_loaded_symbol(sym_name, rec_cache))
+
+        self.global_symbols = rebuilt_globals
+        self.jit.loaded_metadata = loaded_metadata_remove_path(self.jit.loaded_metadata, path)
+        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+        # natively (rt_dict_remove); assigning it back destroys the map on the
+        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+        var _kept_self_semantic_exports: Dict<text, [text]> = {}
+        for _k in self.semantic_exports.keys():
+            if _k != path:
+                _kept_self_semantic_exports[_k] = self.semantic_exports[_k]
+        self.semantic_exports = _kept_self_semantic_exports
+        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+        # natively (rt_dict_remove); assigning it back destroys the map on the
+        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+        var _kept_self_semantic_dependencies: Dict<text, [text]> = {}
+        for _k in self.semantic_dependencies.keys():
+            if _k != path:
+                _kept_self_semantic_dependencies[_k] = self.semantic_dependencies[_k]
+        self.semantic_dependencies = _kept_self_semantic_dependencies
+        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+        # natively (rt_dict_remove); assigning it back destroys the map on the
+        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+        var _kept_self_semantic_fingerprints: Dict<text, text> = {}
+        for _k in self.semantic_fingerprints.keys():
+            if _k != path:
+                _kept_self_semantic_fingerprints[_k] = self.semantic_fingerprints[_k]
+        self.semantic_fingerprints = _kept_self_semantic_fingerprints
+        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+        # natively (rt_dict_remove); assigning it back destroys the map on the
+        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+        var _kept_self_dependency_semantic_fingerprints: Dict<text, Dict<text, text>> = {}
+        for _k in self.dependency_semantic_fingerprints.keys():
+            if _k != path:
+                _kept_self_dependency_semantic_fingerprints[_k] = self.dependency_semantic_fingerprints[_k]
+        self.dependency_semantic_fingerprints = _kept_self_dependency_semantic_fingerprints
+        if self.modules.has(path):
+            # Unmap the module's segment and GOT mappings exactly once, on the only
+            # path that drops the module record (the gate returns above keep
+            # the module and therefore its mappings). See doc/08_tracking/bug/
+            # compat_loader_unload_leaks_exec_mappings_2026-11-03.md
+            _ = self.segment_mapper.unmap_owner(path)
+            _compat_release_exec_mappings(self.modules[path].exec_mappings)
+            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+            # natively (rt_dict_remove); assigning it back destroys the map on the
+            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+            var _kept_self_modules: Dict<text, LoadedModule> = {}
+            for _k in self.modules.keys():
+                if _k != path:
+                    _kept_self_modules[_k] = self.modules[_k]
+            self.modules = _kept_self_modules
+        if self.module_intents.has(path):
+            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+            # natively (rt_dict_remove); assigning it back destroys the map on the
+            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+            var _kept_self_module_intents: Dict<text, text> = {}
+            for _k in self.module_intents.keys():
+                if _k != path:
+                    _kept_self_module_intents[_k] = self.module_intents[_k]
+            self.module_intents = _kept_self_module_intents
+    me record_semantic_export(path: text, key: text):
+        if not self.semantic_exports.has(path):
+            self.semantic_exports[path] = []
+        self.semantic_exports[path] = text_array_push_unique(self.semantic_exports[path], key)
+
+    me record_semantic_dependency(path: text, key: text):
+        if not self.semantic_dependencies.has(path):
+            self.semantic_dependencies[path] = []
+        self.semantic_dependencies[path] = text_array_push_unique(self.semantic_dependencies[path], key)
+
+    # Inlined directly on the `me` receiver (see the NOTE above `me load`):
+    # a plain free function mutating `self.semantic_fingerprints` /
+    # `self.dependency_semantic_fingerprints` would silently lose its writes
+    # once it returns under the interpreter used by `bin/simple`.
+    me record_semantic_fingerprint(path: text, fingerprint: text):
+        self.semantic_fingerprints[path] = fingerprint
+
+    me record_dependency_semantic_fingerprint(dependent_path: text, dependency_path: text, fingerprint: text):
+        var deps: Dict<text, text> = {}
+        if self.dependency_semantic_fingerprints.has(dependent_path):
+            deps = self.dependency_semantic_fingerprints[dependent_path]
+        deps[dependency_path] = fingerprint
+        self.dependency_semantic_fingerprints[dependent_path] = deps
+
+    fn semantic_cache_is_fresh(path: text, current_fingerprint: text, current_dependencies: Dict<text, text>) -> bool:
+        _semantic_cache_is_fresh_from_maps(
+            self.semantic_fingerprints, self.dependency_semantic_fingerprints,
+            path, current_fingerprint, current_dependencies)
+
+    fn semantic_dependents_of(changed_path: text) -> [text]:
+        self.semantic_fingerprint_dependents(changed_path)
+
+    fn semantic_dependents(changed_key: text) -> [text]:
+        _semantic_dependents_from_paths(
+            self.modules.keys(), self.semantic_exports,
+            self.semantic_dependencies, changed_key)
+
+    fn semantic_fingerprint_dependents(changed_path: text) -> [text]:
+        _semantic_fingerprint_dependents_from_paths(
+            self.dependency_semantic_fingerprints.keys(),
+            self.dependency_semantic_fingerprints, changed_path)
+
+    me invalidate_semantic_change(changed_key: text) -> [text]:
+        var affected = self.semantic_dependents(changed_key)
+        affected = text_array_push_unique(affected, changed_key)
+        for path in self.semantic_fingerprint_dependents(changed_key):
+            affected = text_array_push_unique(affected, path)
+        for path in affected:
+            if self.modules.has(path):
+                self.unload(path)
+            else:
+                # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+                # natively (rt_dict_remove); assigning it back destroys the map on the
+                # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+                # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+                var _kept_self_semantic_exports: Dict<text, [text]> = {}
+                for _k in self.semantic_exports.keys():
+                    if _k != path:
+                        _kept_self_semantic_exports[_k] = self.semantic_exports[_k]
+                self.semantic_exports = _kept_self_semantic_exports
+                # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+                # natively (rt_dict_remove); assigning it back destroys the map on the
+                # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+                # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+                var _kept_self_semantic_dependencies: Dict<text, [text]> = {}
+                for _k in self.semantic_dependencies.keys():
+                    if _k != path:
+                        _kept_self_semantic_dependencies[_k] = self.semantic_dependencies[_k]
+                self.semantic_dependencies = _kept_self_semantic_dependencies
+                # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+                # natively (rt_dict_remove); assigning it back destroys the map on the
+                # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+                # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+                var _kept_self_semantic_fingerprints: Dict<text, text> = {}
+                for _k in self.semantic_fingerprints.keys():
+                    if _k != path:
+                        _kept_self_semantic_fingerprints[_k] = self.semantic_fingerprints[_k]
+                self.semantic_fingerprints = _kept_self_semantic_fingerprints
+                # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+                # natively (rt_dict_remove); assigning it back destroys the map on the
+                # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+                # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+                var _kept_self_dependency_semantic_fingerprints: Dict<text, Dict<text, text>> = {}
+                for _k in self.dependency_semantic_fingerprints.keys():
+                    if _k != path:
+                        _kept_self_dependency_semantic_fingerprints[_k] = self.dependency_semantic_fingerprints[_k]
+                self.dependency_semantic_fingerprints = _kept_self_dependency_semantic_fingerprints
+        self.jit.invalidate_by_semantic_key(changed_key)
+        affected
+
+    me resolve_symbol(name: text) -> SymbolResult:
+        if self.global_symbols.has(name):
+            val pair = self.global_symbols[name]
+            return SymbolResult.Found(symbol: pair[1], code: [])
+
+        if self.jit.jit_cache.has(name):
+            val rec_cache = self.jit.jit_cache[name]
+            val code = rec_cache.code
+            val owner = rec_cache.owner
+            val sym = _jit_cached_loaded_symbol(name, rec_cache)
+            self.global_symbols[name] = (owner, sym)
+            return SymbolResult.JitCompiled(symbol: sym, code: code)
+
+        match self.jit.try_jit_instantiate(name):
+            case JitInstantiationResult.Success(code, sym_name, address):
+                val addr = match address:
+                    Some(value):
+                        value
+                    None:
+                        0
+                var owner = "__jit__"
+                val rec: MappedRecord? = self.jit.exec_mapper.lookup(sym_name)
+                match rec:
+                    Some(value):
+                        val rv: MappedRecord = value
+                        owner = rv.owner_id
+                    None:
+                        pass
+                val sym = LoadedSymbol(
+                    name: sym_name,
+                    address: addr,
+                    size: code.len() as i64,
+                    ty: LoaderSymbolType.Function,
+                    is_jit: true,
+                    file_offset: 0
+                )
+                self.global_symbols[sym_name] = (owner, sym)
+                return SymbolResult.JitCompiled(symbol: sym, code: code)
+            case JitInstantiationResult.NotFound(_):
+                return SymbolResult.NotFound(name: name)
+            case JitInstantiationResult.CompilationError(message):
+                return SymbolResult.Error(message: message)
+            case JitInstantiationResult.CircularDependency(cycle):
+                return SymbolResult.Error(message: "circular JIT dependency: " + cycle.join(","))
+            case JitInstantiationResult.UpdateFailed(symbol, error):
+                return SymbolResult.Error(message: "JIT update failed for {symbol}: {error}")
+
+        SymbolResult.NotFound(name: name)
+
+    fn resolve_generic(name: text, type_args: [TypeInfo]) -> SymbolResult:
+        self.resolve_symbol(mangle_name(name, type_args))
+
+    fn get_module(path: text) -> LoadedModule?:
+        if self.modules.has(path):
+            return Some(self.modules[path])
+        None
+
+fn moduleloaderconfig_default() -> ModuleLoaderConfig:
+    ModuleLoaderConfig(
+        enable_jit: true,
+        enable_cache: true,
+        max_cache_size: 100,
+        verbose: false,
+        hot_reload: false
+    )
+
+fn moduleloader_new(config: ModuleLoaderConfig) -> ModuleLoader:
+        ModuleLoader(
+            config: config,
+            modules: {},
+            module_intents: {},
+            global_symbols: {},
+            jit: JitInstantiator.new(JitInstantiatorConfig(
+                update_smf: config.enable_cache,
+                max_depth: 50,
+                enabled: config.enable_jit,
+                verbose: config.verbose
+            )),
+            semantic_exports: {},
+            semantic_dependencies: {},
+            semantic_fingerprints: {},
+            dependency_semantic_fingerprints: {},
+            aspect_owner: _module_aspect_owner_new_v1(),
+            hot_swap_slots: {},
+            segment_mapper: SegmentMapper.new()
+    )
+
+fn moduleloader_aspect_loader_handle(self: ModuleLoader) -> i64:
+    val admission = aspect_lifecycle_gate_enter_v1(
+        _module_aspect_gate_key_v1(
+            self.aspect_owner.identity, "loader-handle-read"))
+    if not admission.acquired:
+        return -1
+    var handle = -1
+    if self.aspect_owner.loader_cell.has(0):
+        handle = self.aspect_owner.loader_cell[0]
+    if not _module_aspect_gate_exit_v1(admission):
+        return -1
+    handle
+
+me moduleloader_install_aspect_catalog(self: ModuleLoader, catalog: [u8]) -> Result<text, text>:
+    self.install_aspect_catalog(catalog)
+
+fn moduleloader_visible_aspect_catalog_digest(self: ModuleLoader) -> text:
+    val admission = aspect_lifecycle_gate_enter_v1(
+        _module_aspect_gate_key_v1(
+            self.aspect_owner.identity, "catalog-digest-read"))
+    if not admission.acquired:
+        return ""
+    var digest = ""
+    if self.aspect_owner.catalog_digest_cell.has(0):
+        digest = self.aspect_owner.catalog_digest_cell[0]
+    if not _module_aspect_gate_exit_v1(admission):
+        return ""
+    digest
+
+fn moduleloader_visible_aspect_catalog_generation(self: ModuleLoader) -> i64:
+    val admission = aspect_lifecycle_gate_enter_v1(
+        _module_aspect_gate_key_v1(
+            self.aspect_owner.identity, "catalog-generation-read"))
+    if not admission.acquired:
+        return -1
+    val generation = self.aspect_owner.catalog_generation
+    if not _module_aspect_gate_exit_v1(admission):
+        return -1
+    generation
+
+fn moduleloader_aspect_catalog_digest_computations(self: ModuleLoader) -> i64:
+    val admission = aspect_lifecycle_gate_enter_v1(
+        _module_aspect_gate_key_v1(
+            self.aspect_owner.identity, "catalog-digest-count-read"))
+    if not admission.acquired:
+        return -1
+    val computations = self.aspect_owner.catalog_digest_computations
+    if not _module_aspect_gate_exit_v1(admission):
+        return -1
+    computations
+
+fn moduleloader_aspect_catalog_invalidations(self: ModuleLoader) -> i64:
+    val admission = aspect_lifecycle_gate_enter_v1(
+        _module_aspect_gate_key_v1(
+            self.aspect_owner.identity, "catalog-invalidations-read"))
+    if not admission.acquired:
+        return -1
+    var invalidations = 0
+    if self.aspect_owner.loader_cell.has(0):
+        invalidations = apk_loader_catalog_invalidations_v1(
+            self.aspect_owner.loader_cell[0])
+    if not _module_aspect_gate_exit_v1(admission):
+        return -1
+    invalidations
+
+fn moduleloader_try_aspect_facet(self: ModuleLoader, facet_key: text) -> ModuleFacetRefV1:
+    self.try_aspect_facet(facet_key)
+
+me moduleloader_aspect_facet(self: ModuleLoader, catalog: [u8], facet_key: text) -> ModuleFacetRefV1:
+    self.aspect_facet(catalog, facet_key)
+
+fn moduleloader_aspect_facet_visible(self: ModuleLoader, facet_key: text) -> ModuleFacetRefV1:
+    self.aspect_facet_visible(facet_key)
+
+me moduleloader_load_bound_facet_v3(self: ModuleLoader,
+        catalog_ref: ModuleDynSmfCatalogRefV3, facet_key: text
+    ) -> ModuleFacetRefV1:
+    self.load_bound_facet_v3(catalog_ref, facet_key)
+
+me moduleloader_release_bound_facet_v3(self: ModuleLoader,
+        reference: ModuleFacetRefV1) -> bool:
+    self.release_bound_facet_v3(reference)
+
+me moduleloader_begin_bound_execution_v3(self: ModuleLoader,
+        reference: ModuleFacetRefV1) -> Result<AspectExecutionHandleV3, text>:
+    self.begin_bound_execution_v3(reference)
+
+me moduleloader_complete_bound_execution_v3(self: ModuleLoader,
+        handle: AspectExecutionHandleV3) -> bool:
+    self.complete_bound_execution_v3(handle)
+
+me moduleloader_associate_final_unpin_v3(self: ModuleLoader,
+        reference: ModuleFacetRefV1
+    ) -> Result<AspectFinalUnpinHandleV3, text>:
+    self.associate_final_unpin_v3(reference)
+
+fn moduleloader_final_unpin_owner_identity_v3(self: ModuleLoader) -> i64:
+    self.aspect_owner.identity
+
+me moduleloader_release_final_unpin_v3(self: ModuleLoader,
+        handle: AspectFinalUnpinHandleV3
+    ) -> AspectFinalUnpinResultV3:
+    self.release_final_unpin_v3(handle)
+
+me moduleloader_retry_final_unpin_v3(self: ModuleLoader,
+        handle: AspectFinalUnpinHandleV3
+    ) -> AspectFinalUnpinResultV3:
+    self.retry_final_unpin_v3(handle)
+
+fn moduleloader_unload_aspect_facet(self: ModuleLoader,
+        facet_key: text) -> ApkUnloadResultV1:
+    self.unload_aspect_facet(facet_key)
+
+me moduleloader_activate_startup_aspects(
+        self: ModuleLoader) -> Result<i64, text>:
+    self.activate_startup_aspects()
+
+me moduleloader_close_aspect_state(self: ModuleLoader) -> bool:
+    self.close_aspect_state()
+
+fn modulefacetref_is_live(self: ModuleFacetRefV1) -> bool:
+    self.is_live()
+
+me modulefacetref_release(self: ModuleFacetRefV1) -> bool:
+    self.release()
+
+fn moduleloader_with_defaults() -> ModuleLoader:
+    moduleloader_new(moduleloaderconfig_default())
+
+me moduleloader_load(self: ModuleLoader, path: text) -> LoadResult:
+    self.load(path)
+
+me moduleloader_load_with_intent(self: ModuleLoader, path: text, intent: ModuleLoadIntent) -> LoadResult:
+    self.load_with_intent(path, intent)
+
+me moduleloader_reload(self: ModuleLoader, path: text) -> LoadResult:
+    self.reload(path)
+
+me moduleloader_reload_with_intent(self: ModuleLoader, path: text, intent: ModuleLoadIntent) -> LoadResult:
+    self.reload_with_intent(path, intent)
+
+# RB-LOAD-02 loader entry: pin a loaded SMF module to `row`; its current
+# artifact bytes become slot generation 0 (identity-admitted, no fallback).
+# Ok = the pinned generation; Err = the loader diagnostic text.
+me moduleloader_pin_hot_swap(self: ModuleLoader, path: text, row: SmfManifestEntry) -> Result<i64, text>:
+    if not self.modules.has(path):
+        return Err("SMF-E-HOTSWAP-NOT-LOADED: {path}")
+    if self.hot_swap_slots.has(path):
+        return _compat_hot_swap_repin(self, path, row)
+    val slot = hot_swap_slot_load(row, file_read_bytes(path))?
+    self.hot_swap_slots[path] = slot
+    Ok(slot.current_generation())
+
+# Re-pin of an already pinned module (same rule as LazyModuleLoader): the same
+# identity is a no-op (Ok = current generation); a different identity is
+# refused and the live slot kept, since readers may hold it.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn _compat_hot_swap_repin(self: ModuleLoader, path: text, row: SmfManifestEntry) -> Result<i64, text>:
+    val slot = self.hot_swap_slots[path]
+    val p = slot.pinned
+    if p.iface_digest != row.iface_digest or p.abi_digest != row.abi_digest or
+            p.native_target != row.native_target or p.profile != row.profile or
+            p.allowed_families != row.allowed_families:
+        return Err("SMF-E-HOTSWAP-ALREADY-PINNED: {path} is pinned to a different unit identity")
+    Ok(slot.current_generation())
+
+# Per-call reader pin on a pinned module's current image.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn moduleloader_hot_swap_read_begin(self: ModuleLoader, path: text) -> Result<HotSwapRead, text>:
+    if not self.hot_swap_slots.has(path):
+        return Err("SMF-E-HOTSWAP-NOT-PINNED: {path}")
+    hot_swap_read_begin(self.hot_swap_slots[path])
+
+# Public unload also releases the path's hot-swap slot (reload's internal
+# unload keeps it: the slot outlives the swap it admitted).
+me moduleloader_unload(self: ModuleLoader, path: text):
+    self.unload(path)
+    if not self.modules.has(path) and self.hot_swap_slots.has(path):
+        val _released = moduleloader_release_hot_swap(self, path)
+
+# RB-LOAD-02: retire a path's slot (one CAS, see hot_swap_slot_release) and
+# drop it from the table by rebuilding the dict without the key. An unknown
+# or already-released path fails closed.
+me moduleloader_release_hot_swap(self: ModuleLoader, path: text) -> Result<i64, text>:
+    if not self.hot_swap_slots.has(path):
+        return Err("SMF-E-HOTSWAP-NOT-PINNED: {path}")
+    val freed = hot_swap_slot_release(self.hot_swap_slots[path])?
+    var kept: Dict<text, HotSwapSlot> = {}
+    for k in self.hot_swap_slots.keys():
+        if k != path:
+            kept[k] = self.hot_swap_slots[k]
+    self.hot_swap_slots = kept
+    Ok(freed)
+
+me moduleloader_resolve_symbol(self: ModuleLoader, name: text) -> SymbolResult:
+    self.resolve_symbol(name)
+
+pub fn moduleloader_execute_smf(path: text, args: [text]) -> Result<i64, text>:
+    # The in-process loader calls main with no arguments; fail closed rather
+    # than silently dropping program args.
+    if args.len() > 0:
+        return Err("in-process SMF loader cannot forward program arguments; use the smf-run provider")
+    val loader = moduleloader_with_defaults()
+    match moduleloader_load(loader, path):
+        case Success(_):
+            moduleloader_execute_loaded_main(loader, path)
+        case AlreadyLoaded(_):
+            moduleloader_execute_loaded_main(loader, path)
+        case Error(message):
+            Err("SMF load failed for {path}: {message}")
+
+fn moduleloader_execute_loaded_main(loader: ModuleLoader, path: text) -> Result<i64, text>:
+    match moduleloader_resolve_symbol(loader, "main"):
+        case Found(symbol, _):
+            var called: Result<i64, text> = Err("native call was not attempted")
+            unsafe(capabilities: [raw_ptr]):
+                called = native_call_function_0(symbol.address)
+            called
+        case JitCompiled(symbol, _):
+            var called: Result<i64, text> = Err("native call was not attempted")
+            unsafe(capabilities: [raw_ptr]):
+                called = native_call_function_0(symbol.address)
+            called
+        case NotFound(_):
+            Err("SMF entry point 'main' not found in {path}")
+        case Error(message):
+            Err("SMF entry point 'main' resolution failed: {message}")
+
+me moduleloader_resolve_generic(self: ModuleLoader, name: text, type_args: [TypeInfo]) -> SymbolResult:
+    self.resolve_symbol(mangle_name(name, type_args))
+
+me moduleloader_record_semantic_export(self: ModuleLoader, path: text, key: text):
+    self.record_semantic_export(path, key)
+
+me moduleloader_record_semantic_dependency(self: ModuleLoader, path: text, key: text):
+    self.record_semantic_dependency(path, key)
+
+me moduleloader_record_semantic_fingerprint(self: ModuleLoader, path: text, fingerprint: text):
+    self.record_semantic_fingerprint(path, fingerprint)
+
+me moduleloader_record_dependency_semantic_fingerprint(self: ModuleLoader, dependent_path: text, dependency_path: text, fingerprint: text):
+    self.record_dependency_semantic_fingerprint(dependent_path, dependency_path, fingerprint)
+
+fn moduleloader_semantic_cache_is_fresh(self: ModuleLoader, path: text, current_fingerprint: text, current_dependencies: Dict<text, text>) -> bool:
+    self.semantic_cache_is_fresh(path, current_fingerprint, current_dependencies)
+
+fn moduleloader_semantic_dependents_of(self: ModuleLoader, changed_path: text) -> [text]:
+    self.semantic_fingerprint_dependents(changed_path)
+
+fn moduleloader_semantic_dependents(self: ModuleLoader, changed_key: text) -> [text]:
+    self.semantic_dependents(changed_key)
+
+me moduleloader_invalidate_semantic_change(self: ModuleLoader, changed_key: text) -> [text]:
+    self.invalidate_semantic_change(changed_key)
+
+fn mangle_name(base: text, type_args: [TypeInfo]) -> text:
+    if type_args.len() == 0:
+        return base
+
+    var names: [text] = []
+    for t in type_args:
+        names.push(type_to_string(t))
+    base + "$" + names.join("_")
+
+fn moduleloader_stats(self: ModuleLoader) -> LoaderStats:
+    self.stats()

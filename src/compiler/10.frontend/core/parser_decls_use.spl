@@ -1,0 +1,1114 @@
+# Parser — Use/Export/Binding and Impl Declarations
+#
+# Extracted from parser_decls.spl. Contains:
+# - parse_use_decl, parse_export_decl
+# - parse_val_decl, parse_lazy_val_decl, parse_var_decl
+# - parse_class_body_method, parse_impl_decl, parse_ce_decl
+
+use compiler.frontend.core.parser_use_path.{parse_use_decl, use_kw_segment_text, last_use_was_wildcard, consume_use_path_segment}
+use compiler.frontend.core.lexer.lex_mark_current_token_as_generic_close
+use compiler.core.tokens.{tok_kind_name, keyword_lookup}
+use compiler.core.tokens.{TOK_IDENT, TOK_STRING_LIT}
+use compiler.core.tokens.{TOK_KW_FN, TOK_KW_VAL, TOK_KW_VAR, TOK_KW_LAZY, TOK_KW_STATIC, TOK_KW_ME}
+use compiler.core.tokens.{TOK_KW_USE, TOK_KW_EXPORT}
+use compiler.core.tokens.{TOK_KW_FOR, TOK_KW_WHERE, TOK_KW_TYPE}
+use compiler.core.tokens.{TOK_STAR, TOK_PLUS, TOK_MINUS, TOK_SLASH, TOK_ASSIGN, TOK_ARROW, TOK_SHR}
+use compiler.core.tokens.{TOK_LT, TOK_GT, TOK_LT_GENERIC}
+use compiler.core.tokens.{TOK_LPAREN, TOK_RPAREN, TOK_LBRACKET, TOK_RBRACKET}
+use compiler.core.tokens.{TOK_LBRACE, TOK_RBRACE}
+use compiler.core.tokens.{TOK_COLON, TOK_COMMA, TOK_DOT, TOK_DOTDOT, TOK_DOTDOTDOT}
+use compiler.core.tokens.{TOK_INDENT, TOK_DEDENT, TOK_EOF}
+use compiler.core.tokens.{TOK_NEWLINE, TOK_SEMICOLON}
+use compiler.core.parser_decls.{parse_type_params, parse_type_params_with_trait_bounds, parse_type_param_constraint_list, parser_skip_mut_if_present}
+use compiler.core.parser_decls.{parser_expect_param_name}
+use compiler.core.parser_decls.{parser_parse_member_attribute, parser_is_class_decl_v1, parser_pending_member_asm_placement, parser_clear_pending_member_attrs_v1, parser_record_unsafe_annotation, parser_reset_pending_unsafe}
+use compiler.core.parser_decls.{parser_record_file_generic_constraint}
+use compiler.frontend.core.parser_expr.{parse_expr}
+use compiler.core.tokens.{TOK_KW_GENERIC, TOK_KW_LIMITS, TOK_KW_CANDIDATES}
+use compiler.core.tokens.{TOK_KW_AS}
+use compiler.core.types.{TYPE_VOID, TYPE_NAMED_BASE, named_type_find, named_type_register, flat_span_new, named_type_name}
+use compiler.core.types.{TYPE_ANY, named_generic_instance_register, TYPE_BOOL, TYPE_I64, TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64, TYPE_I8, TYPE_I16, TYPE_I32, TYPE_F64}
+use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get, parser_parse_type_with_union}
+use compiler.core.parser.{parser_advance, parser_expect, parser_error, parser_parse_type}
+use compiler.core.parser.{parser_fixed_array_elem, parser_fixed_array_size}
+use compiler.core.parser.{parser_legacy_let_decl_ahead, parser_consume_legacy_let_prefix}
+use compiler.core.parser.{par_prof_enabled}
+use compiler.core.parser.{parser_warn_bracket_generic}
+use compiler.frontend.core.lexer.{lex_token_start_get, lex_source_slice}
+use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_snapshot_rollback}
+use compiler.core.parser.{parser_tok_save, parser_tok_restore}
+use compiler.core.parser.{parser_skip_newlines, parser_skip_newlines_and_semicolons}
+use compiler.frontend.core.parser_stmts.{parse_block}
+use compiler.frontend.core.parser_stmts.{struct_zero_expr_v1, fixed_array_no_init_default_expr, var_no_init_default_expr, noinit_robust_mode_v1}
+use compiler.core.ast.{expr_int_lit}
+use compiler.core.ast.{decl_use_import, decl_set_lazy, decl_export_names, decl_set_asm_placement}
+use compiler.frontend.core.static_lock_level_metadata.{lock_level_pending_take, lock_level_record}
+use compiler.frontend.core.lock_level_parser.{lock_level_reject_non_function}
+use compiler.core.ast.{decl_get_imports, decl_get_name, module_add_decl}
+use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
+use compiler.core.ast.{decl_fn, decl_impl_block, decl_ce_block, decl_set_impl_trait_type, decl_set_type_params, decl_set_type_param_constraints}
+use compiler.frontend.core._Ast.decl_nodes.{decl_impl_block_typed}
+use compiler.core.ast.{decl_set_param_defaults, decl_set_param_muts, decl_encode_assoc_type_entry, decl_set_assoc_types}
+use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
+use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
+use std.string_core.{char_code}
+
+# ---------------------------------------------------------------------------
+# Per-declaration parse timing probe (level-gated, DEFAULT OFF).
+#
+# Parser initialization samples SIMPLE_PARSE_PROFILE once for both token and
+# declaration probes. With it unset, `parse_prof_now()` returns 0 and every
+# `parse_prof_mark()` short-circuits on `t0 == 0` — no clock read, no output,
+# no behaviour change. Set SIMPLE_PARSE_PROFILE=1 to emit one `PARSEPROF`
+# line per sub-phase of a method/fn declaration parse. Same idiom as
+# lint_prof_now/lint_prof_mark (lint_checks.spl); attach-based profiling is
+# refused on this host, so these counters are the only view inside a parse.
+#
+# Per .claude/rules/code-style.md these are level-gated diagnostics, NOT
+# throwaway probes: do not delete them during cleanup.
+# See doc/08_tracking/bug/lint_timeout_hwir_zca_rows_2026-08-17.md
+# ---------------------------------------------------------------------------
+fn parse_prof_now() -> i64:
+    if not par_prof_enabled():
+        return 0
+    time_now_unix_micros()
+
+fn parse_prof_mark(label: text, t0: i64) -> i64:
+    if t0 == 0:
+        return 0
+    val now = time_now_unix_micros()
+    print("PARSEPROF\t{label}\t{now - t0}")
+    now
+
+# ===== Use/Export Declarations =====
+
+# G22: keyword tokens (cli, match, …) are valid module-path segments and
+# import-list names. A kind is a textual keyword iff its canonical name
+# round-trips through keyword_lookup; returns "" for non-keywords.
+fn take_export_identifier() -> text:
+    val name = declaration_identifier_text(par_kind_get(), par_text_get())
+    if name == "":
+        parser_expect(TOK_IDENT)
+        return ""
+    parser_advance()
+    name
+
+fn take_export_path_segment() -> text:
+    val seg = consume_use_path_segment()
+    if seg != "":
+        return seg
+    take_export_identifier()
+
+fn parse_export_source_module() -> text:
+    var module_path = ""
+    if par_kind_get() == TOK_DOTDOTDOT:
+        module_path = "..."
+        parser_advance()
+    elif par_kind_get() == TOK_DOTDOT:
+        module_path = ".."
+        parser_advance()
+    elif par_kind_get() == TOK_DOT:
+        module_path = "."
+        parser_advance()
+
+    val first = take_export_path_segment()
+    module_path = module_path + first
+    var saw_dot = first.contains(".")
+    while par_kind_get() == TOK_DOT:
+        parser_advance()
+        module_path = module_path + "." + take_export_path_segment()
+        saw_dot = true
+    if not saw_dot and not module_path.starts_with("."):
+        module_path = "." + module_path
+    module_path
+
+fn _export_record_reexport_surface(reexport_decl: i64, is_wildcard: bool = false) -> i64:
+    """Record the EXPORT half of a re-export declaration.
+
+    DEFECT (fixed here): every `export`-form that names a source module —
+    `export use M.{A as B}`, `export M.{a, b}`, `export A from M` — is parsed
+    as a plain use-import (`decl_use_import`) so the names land in
+    Module.imports, and the export half was then SILENTLY DROPPED: the facade's
+    Module.exports stayed EMPTY. Verified by parsing
+    `export use common.ui.access_cli_grammar.{AccessResult as T32BridgeResult}`
+    (examples/10_tooling/trace32_tools/t32_cli/types.spl:4) through
+    flat_ast_to_module: imports=1 (name=AccessResult has_alias=true
+    alias=T32BridgeResult), exports=0.
+
+    Module.exports is the surface `register_glob_imported_symbols_depth` and
+    `find_reexport_source` (20.hir/hir_lowering/_Items/module_lowering.spl)
+    read to re-export a facade's names to glob importers and to the
+    directory-package sibling registration that rescues every other name in a
+    package. With it empty, an ALIASED re-export is reachable ONLY through the
+    facade's explicit-import chase — a name declared nowhere else then has a
+    single point of failure, and the stage-4 full-CLI build reported 38
+    "unresolved name: T32BridgeResult" (exactly the 25 + 13 expression uses in
+    t32_cli/bridge.spl and bridge_access.spl; the type-annotation-only files
+    stayed quiet because annotations do not go through lower_unresolved_ident).
+
+    The item list is passed through in its existing "name[:alias]" encoding —
+    module_lowering already splits on ':' for export items. A wildcard
+    (`export use M.*`) carries no item list, so retain its source module as
+    `M.*`. HIR's glob-facade expansion already understands that encoding and
+    can then register the complete defining surface, including dependencies of
+    enum payloads materialized through the facade.
+
+    Braced items are QUALIFIED with the source module (`export use M.{a, b}`
+    records `M.a`, `M.b`): recorded bare, the export route carries no target
+    module (module_lowering only derives a route target from a dotted
+    source), so find_reexport_source has nowhere to chase and every named
+    import through such a facade fails with "module M has no exported item
+    a" — surfaced by the full-CLI tool build on dormant spec modules
+    (compiler.mir_opt.optimization_passes / optimizer_manifest, 2026-10-15).
+    The dotted spelling is the one `export module.Name` already uses."""
+    val reexported_items = decl_get_imports(reexport_decl)
+    if reexported_items.len() > 0:
+        val reexport_source_module = decl_get_name(reexport_decl)
+        if reexport_source_module != "":
+            var qualified_items: [text] = []
+            for reexported_item in reexported_items:
+                # The unbraced `export use a.b.name [as alias]` records the
+                # whole path as both source and item; qualifying it again
+                # would double the path.
+                if reexported_item == reexport_source_module or reexported_item.starts_with(reexport_source_module + ":"):
+                    qualified_items.push(reexported_item)
+                else:
+                    qualified_items.push(reexport_source_module + "." + reexported_item)
+            module_add_decl(decl_export_names(qualified_items, 0))
+        else:
+            module_add_decl(decl_export_names(reexported_items, 0))
+    else:
+        val reexported_module = decl_get_name(reexport_decl)
+        if reexported_module != "":
+            if is_wildcard:
+                module_add_decl(decl_export_names([reexported_module + ".*"], 0))
+            else:
+                module_add_decl(decl_export_names([reexported_module], 0))
+    reexport_decl
+
+fn parse_export_decl() -> i64:
+    parser_advance()
+    # G13: export use path.{names} or export use path.*  — delegate to use-decl parser
+    if par_kind_get() == 27:
+        val use_d = parse_use_decl()
+        return _export_record_reexport_surface(use_d, last_use_was_wildcard())
+    if par_kind_get() == TOK_LPAREN:
+        parser_advance()
+        parser_expect(TOK_RPAREN)
+        return decl_export_names([], 0)
+    if par_kind_get() == TOK_STAR:
+        parser_advance()
+        val star_from = par_kind_get() == TOK_IDENT and par_text_get() == "from"
+        if star_from:
+            parser_advance()
+            return _export_record_reexport_surface(decl_use_import(parse_export_source_module(), [], 0), true)
+        return decl_export_names(["*"], 0)
+    if par_kind_get() == TOK_LBRACE:
+        parser_advance()
+        var brace_items: [text] = []
+        while par_kind_get() != TOK_RBRACE and par_kind_get() != TOK_EOF:
+            val item_name = take_export_identifier()
+            if item_name != "":
+                if par_kind_get() == TOK_KW_AS:
+                    parser_advance()
+                    val alias_name = take_export_identifier()
+                    brace_items.push(item_name + ":" + alias_name)
+                else:
+                    brace_items.push(item_name)
+            if par_kind_get() == TOK_COMMA:
+                parser_advance()
+            elif par_kind_get() != TOK_RBRACE:
+                parser_error("expected ',' or '}' in export list")
+                parser_advance()
+        parser_expect(TOK_RBRACE)
+        val brace_from = par_kind_get() == TOK_IDENT and par_text_get() == "from"
+        if brace_from:
+            parser_advance()
+            return _export_record_reexport_surface(decl_use_import(parse_export_source_module(), brace_items, 0))
+        return decl_export_names(brace_items, 0)
+    var names: [text] = []
+    val first_name = take_export_path_segment()
+    var export_name = first_name
+    while true:
+        if par_kind_get() != TOK_DOT:
+            break
+        parser_advance()  # consume '.'
+        # Wildcard: export foo.bar.*
+        if par_kind_get() == TOK_STAR:
+            parser_advance()  # consume '*'
+            names.push(export_name + ".*")
+            return decl_export_names(names, 0)
+        # Brace list: export X.{a, b}  (treat as export use X.{a,b})
+        if par_kind_get() == 142:
+            var brace_names: [text] = []
+            parser_advance()  # consume '{'
+            while true:
+                val at_rb: bool = par_kind_get() == 143
+                if at_rb:
+                    break
+                if par_kind_get() == 190:
+                    break
+                val bl_is_name: bool = par_kind_get() == 6
+                if bl_is_name:
+                    brace_names.push(par_text_get())
+                    parser_advance()
+                if par_kind_get() == 160:
+                    parser_advance()
+                elif not bl_is_name:
+                    # Termination witness -- see the note on the import-list
+                    # loop above. Neither a name nor a comma nor a terminator
+                    # would otherwise move the cursor.
+                    parser_advance()
+            if par_kind_get() == 143:
+                parser_advance()  # consume '}'
+            # `export sibling.{A, B}` names the facade's physical sibling, the
+            # same way `export A, B from sibling` does: parse_export_source_module
+            # spells a dotless source `.sibling`, and HIR's
+            # resolve_module_key_relative sends a dotless name to the ABSOLUTE
+            # resolver only. Emitting the bare `sibling` here left every braced
+            # facade re-export unresolved ("missing module surface for
+            # diagnostic_v1", src/lib/common/diagnostics/__init__.spl, run-16
+            # compiler_cli_build) even with the sibling's surface committed. Same
+            # `saw_dot` rule as parse_export_source_module: only a DOTLESS module
+            # part is a sibling and gets the `.` prefix; a dotted one -- rooted
+            # (`export std.database.vector.types.{...}`) or rootless
+            # (`export formatters.json_formatter.{...}`) -- is a module path
+            # taken as spelled.
+            val brace_module = if export_name.contains("."): export_name
+                else: "." + export_name
+            return _export_record_reexport_surface(decl_use_import(brace_module, brace_names, 0))
+        export_name = export_name + "." + take_export_path_segment()
+    # Support aliasing: name as alias
+    val first_is_as: bool = par_kind_get() == TOK_KW_AS
+    if first_is_as:
+        parser_advance()  # consume "as"
+        val first_alias = par_text_get()
+        parser_advance()  # consume alias
+        names.push(export_name + ":" + first_alias)
+    else:
+        names.push(export_name)
+    while true:
+        if par_kind_get() != 160:
+            break
+        parser_advance()
+        var loop_name = take_export_path_segment()
+        while true:
+            if par_kind_get() != TOK_DOT:
+                break
+            parser_advance()  # consume '.'
+            if par_kind_get() == TOK_STAR:
+                parser_advance()  # consume '*'
+                loop_name = loop_name + ".*"
+                break
+            loop_name = loop_name + "." + take_export_path_segment()
+        # Support aliasing: name as alias
+        val loop_is_as: bool = par_kind_get() == TOK_KW_AS
+        if loop_is_as:
+            parser_advance()  # consume "as"
+            val loop_alias = par_text_get()
+            parser_advance()  # consume alias
+            names.push(loop_name + ":" + loop_alias)
+        else:
+            names.push(loop_name)
+    # Re-export with an explicit source module: `export NAME[, NAME2] from MODULE`
+    #
+    # DEFECT (fixed here): this form was never parsed. After reading the name
+    # list the code checked for '.', 'as' and ',' — `from` is a plain
+    # identifier (it is NOT a keyword token; there is no TOK_KW_FROM in
+    # tokens.spl), so the loop simply exited and the declaration fell through
+    # to decl_export_names(names, 0). The SOURCE MODULE WAS SILENTLY DROPPED,
+    # so find_reexport_source (20.hir/hir_lowering/_Items/module_lowering.spl)
+    # could never chase the re-export. Measured impact: 223 such lines across
+    # 14 files — e.g. src/lib/nogc_sync_mut/tooling/easy_fix/__init__.spl
+    # lines 5-9 (`export FixConfidence from types`), which made
+    # `use std.tooling.easy_fix.{FixConfidence}` unresolvable while
+    # `use std.tooling.easy_fix.types.{FixConfidence}` worked; the stage-4
+    # full-CLI build showed ~110 "unresolved name" errors in the
+    # FixConfidence/Replacement/EasyFix family alone.
+    #
+    # Semantics: identical to `export use MODULE.{NAME, ...}`, i.e. a
+    # decl_use_import carrying the module and the (possibly aliased,
+    # "name:alias"-encoded) name list.
+    #
+    # Module path: in every real use the module is a BARE SIBLING name
+    # (`from types`) meaning "the sibling module inside this package". A bare
+    # name would not resolve as an absolute module key, so it is emitted as a
+    # RELATIVE path ("." + name) — resolve_import_symbols in module_lowering
+    # normalizes a leading-dot module against the importing module's own name.
+    # A path that already contains a '.' is passed through untouched (it is
+    # either already relative or already absolute).
+    val at_from: bool = par_kind_get() == TOK_IDENT and par_text_get() == "from"
+    if at_from:
+        parser_advance()  # consume 'from'
+        val from_module = parse_export_source_module()
+        return _export_record_reexport_surface(decl_use_import(from_module, names, 0))
+    decl_export_names(names, 0)
+
+use compiler.frontend.core.representation_declarations_v1.{representation_reject_pending_v1, representation_method_begin_v1, representation_declaration_begin_v1, representation_declaration_header_v1, representation_declaration_end_v1}
+
+fn parse_val_decl() -> i64:
+    val lock_rank = lock_level_pending_take()
+    representation_reject_pending_v1()
+    val decl_start = lex_token_start_get()
+    val decl_line = par_line_get()
+    val decl_col = par_col_get()
+    parser_advance()
+
+    # Check for `val generic T limits [f32, i32]` — module-level generic constraint
+    val is_generic_kw: bool = par_kind_get() == 213
+    val is_generic_ident: bool = par_kind_get() == 6 and par_text_get() == "generic"
+    if is_generic_kw or is_generic_ident:
+        parser_advance()
+        val param_name = par_text_get()
+        parser_expect(6)
+
+        # Optional constraint: limits [...] or candidates [...]
+        val is_limits: bool = par_kind_get() == 214
+        val is_limits_ident: bool = par_kind_get() == 6 and par_text_get() == "limits"
+        val is_candidates: bool = par_kind_get() == 215
+        val is_cand_ident: bool = par_kind_get() == 6 and par_text_get() == "candidates"
+        if is_limits or is_limits_ident or is_candidates or is_cand_ident:
+            parser_advance()
+            val constraint_types = parse_type_param_constraint_list()
+            val mode = if is_candidates or is_cand_ident: "candidate" else: "limit"
+            parser_record_file_generic_constraint(param_name, constraint_types, mode)
+        # No-op declaration: just registers the constraint for later use
+        # Create a placeholder DECL_VAL with no init expression
+        val placeholder_expr = expr_int_lit(0, 0)
+        val decl_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
+        val generic_decl = decl_val_binding("__generic_" + param_name, 0, placeholder_expr, decl_span)
+        if lock_rank >= 0: parser_error("[E-LOCK-LEVEL-001] file generic declarations cannot have lock levels")
+        return generic_decl
+
+    var name = par_text_get()
+    if par_kind_get() == 169:
+        # Module-scope discard `val _ = expr` (`_` is kind 169, not Ident).
+        # Name it as a parser-owned `_expr_` statement so the bridge runs it
+        # in source order and several discards never collide on "_".
+        name = "_expr_discard_{decl_start}"
+        parser_advance()
+    else:
+        parser_expect(6)
+
+    var annotation_continuation = false
+    var type_tag = 0
+    if par_kind_get() == 161:
+        parser_advance()
+        if par_kind_get() == 180:
+            parser_skip_newlines()
+            parser_expect(TOK_INDENT)
+            annotation_continuation = true
+        type_tag = parser_parse_type_with_union()
+
+    parser_expect(100)
+    val init = parse_expr()
+    if annotation_continuation:
+        parser_skip_newlines()
+        parser_expect(TOK_DEDENT)
+    val decl_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
+    val result = decl_val_binding(name, type_tag, init, decl_span)
+    lock_level_record(result, lock_rank)
+    result
+
+fn parse_lazy_val_decl() -> i64:
+    representation_reject_pending_v1()
+    val decl_start = lex_token_start_get()
+    val decl_line = par_line_get()
+    val decl_col = par_col_get()
+    parser_advance()
+    val name = par_text_get()
+    parser_expect(6)
+
+    var annotation_continuation = false
+    var type_tag = 0
+    if par_kind_get() == 161:
+        parser_advance()
+        if par_kind_get() == 180:
+            parser_skip_newlines()
+            parser_expect(TOK_INDENT)
+            annotation_continuation = true
+        type_tag = parser_parse_type_with_union()
+
+    parser_expect(100)
+    val init = parse_expr()
+    if annotation_continuation:
+        parser_skip_newlines()
+        parser_expect(TOK_DEDENT)
+    val decl_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
+    decl_lazy_val_binding(name, type_tag, init, decl_span)
+
+fn parse_var_decl() -> i64:
+    representation_reject_pending_v1()
+    val decl_start = lex_token_start_get()
+    val decl_line = par_line_get()
+    val decl_col = par_col_get()
+    # Legacy `let [mut]` prefix at module level (seed parity, same as
+    # parse_var_decl_stmt): `let mut g_gpu_accel_supported: bool = false` in
+    # src/os/drivers/gpu/gpu_accel.spl. `let` lexes as a plain identifier,
+    # so the declaration reading is gated on parser_legacy_let_decl_ahead().
+    var legacy_let = false
+    if par_kind_get() == TOK_IDENT and par_text_get() == "let" and parser_legacy_let_decl_ahead():
+        legacy_let = true
+    parser_advance()
+    if legacy_let:
+        parser_consume_legacy_let_prefix()
+    val name = par_text_get()
+    parser_expect(6)
+
+    var annotation_continuation = false
+    var type_tag = 0
+    var fixed_array_elem = 0
+    var fixed_array_size = -1
+    if par_kind_get() == 161:
+        parser_advance()
+        if par_kind_get() == 180:
+            parser_skip_newlines()
+            parser_expect(TOK_INDENT)
+            annotation_continuation = true
+        type_tag = parser_parse_type_with_union()
+        fixed_array_elem = parser_fixed_array_elem()
+        fixed_array_size = parser_fixed_array_size()
+
+    # Fixed-size array without initializer: `var g: [T; N]` at module level
+    # (46+ sites in src/os/sosix, e.g. share.spl's `var sosix_dataset_active:
+    # [bool; 64]`). The seed accepts this and lowers it to a zero-filled
+    # global (hir/lower/module_lowering/module_pass.rs turns an
+    # initializer-less `var name: [T; N]` into `vec![0; n]`); mirror that by
+    # synthesizing `= [zero; N]` from the par_fixed_array_* side-channel
+    # captured above. Only trigger on an actual declaration-end token so a
+    # genuinely malformed `=`-less declaration followed by garbage still
+    # falls through to the ordinary parser_expect(100) error below. Named
+    # bindings use the existing local nil-until-assignment meaning, preserving
+    # their annotation for downstream resolution. Other categories require `=`.
+    if type_tag != 0 and not annotation_continuation:
+        val at_decl_end = par_kind_get() == TOK_NEWLINE or par_kind_get() == TOK_SEMICOLON or par_kind_get() == TOK_DEDENT or par_kind_get() == TOK_EOF
+        if at_decl_end:
+            if noinit_robust_mode_v1():
+                parser_error("initializer required for module-level var in robust mode")
+            if type_tag >= TYPE_NAMED_BASE:
+                # Owner decision 2026-11-09 item 14: class and enum (and any
+                # named type with no compiler zero: imported, later-declared,
+                # kernel/noalloc) need an explicit initializer. No nil.
+                val noinit_tname = named_type_name(type_tag - TYPE_NAMED_BASE)
+                if parser_is_class_decl_v1(noinit_tname):
+                    parser_error("explicit initializer required for module-level var '{name}': class {noinit_tname} has no compiler default")
+                    return 0
+                val named_init = struct_zero_expr_v1(type_tag, 0)
+                if named_init == -1:
+                    return 0
+                if named_init == -2:
+                    parser_error("explicit initializer required for module-level var '{name}': type {noinit_tname} has no compiler default here")
+                    return 0
+                val noinit_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
+                return decl_var_binding(name, type_tag, named_init, noinit_span)
+            if fixed_array_elem >= TYPE_NAMED_BASE and parser_is_class_decl_v1(named_type_name(fixed_array_elem - TYPE_NAMED_BASE)):
+                parser_error("explicit initializer required for module-level var '{name}': class {named_type_name(fixed_array_elem - TYPE_NAMED_BASE)} has no compiler default (no nil slots)")
+                return 0
+            val arr_init = fixed_array_no_init_default_expr(type_tag, fixed_array_elem, fixed_array_size)
+            if arr_init == -1:
+                return 0
+            if arr_init != 0:
+                val noinit_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
+                return decl_var_binding(name, type_tag, arr_init, noinit_span)
+            if type_tag == TYPE_BOOL or type_tag == TYPE_I64 or type_tag == TYPE_U8 or type_tag == TYPE_U16 or type_tag == TYPE_U32 or type_tag == TYPE_U64 or type_tag == TYPE_I8 or type_tag == TYPE_I16 or type_tag == TYPE_I32 or type_tag == TYPE_F64:
+                val scalar_init = var_no_init_default_expr(type_tag, false, 0, -1)
+                val scalar_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
+                return decl_var_binding(name, type_tag, scalar_init, scalar_span)
+            parser_error("initializer required: this declared type (e.g. fn type, text, Option, dynamic array) has no safe zero value; nil is only allowed in unsafe")
+
+    parser_expect(100)
+    val init = parse_expr()
+    if annotation_continuation:
+        parser_skip_newlines()
+        parser_expect(TOK_DEDENT)
+    val decl_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
+    decl_var_binding(name, type_tag, init, decl_span)
+
+# ===== Class/Impl Method Parsing =====
+
+fn method_name_is_implicitly_static(name: text) -> bool:
+    # `with_*` and `init` are deliberately excluded: builders (`with_fix`) and
+    # initialisers are routinely called on an instance. Builders use
+    # `self`, and the body check below is the only guard against promotion.
+    name == "new" or name == "create" or name == "default" or name.starts_with("from_")
+
+fn source_mentions_self_word(source: text) -> bool:
+    # Conservative: `self` anywhere (code, comment or string) keeps the
+    # method an instance method, exactly as before this promotion existed.
+    var pos = source.find("self")
+    while pos >= 0:
+        val before = if pos == 0: " " else: source[pos - 1:pos]
+        val after = if pos + 4 >= source.len(): " " else: source[pos + 4:pos + 5]
+        if not text_is_ident_char(before) and not text_is_ident_char(after):
+            return true
+        val next = source[pos + 4:].find("self")
+        if next < 0:
+            return false
+        pos = pos + 4 + next
+    false
+
+fn text_is_ident_char(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+
+fn parse_class_body_method(struct_name: text, is_static: bool, is_me: bool) -> i64:
+    parse_class_body_method_typed(struct_name, is_static, is_me, -1)
+
+fn parse_class_body_method_typed(struct_name: text, is_static: bool, is_me: bool, self_type_override: i64) -> i64:
+    val lock_rank = lock_level_pending_take()
+    val representation_owner = representation_method_begin_v1()
+    var _pp = parse_prof_now()
+    # Advance past leading keyword (static fn / fn / me)
+    if is_static:
+        if par_kind_get() == 30:
+            parser_advance()
+        if par_kind_get() == 20:
+            parser_advance()
+    elif is_me:
+        parser_advance()
+        # `me fn name(...)` — accept the optional `fn` after `me` (81 lib
+        # files use this form; the deployed parser accepts it, the stage
+        # parser previously errored "unexpected token in class body").
+        if par_kind_get() == 20:
+            parser_advance()
+    else:
+        if par_kind_get() == 20:
+            parser_advance()
+
+    # G25: keyword tokens (bind, var, type, …) are valid method names, as are
+    # the contextual `nil` literal (static fn nil()) and the `xor` operator
+    # spelling (fn xor(self, ...)) — both lex as non-ident tokens whose text
+    # is the method name. `declaration_identifier_text` is the shared
+    # declaration-name helper used by parse_fn_decl/parse_extern_fn_decl.
+    var method_name = declaration_identifier_text(par_kind_get(), par_text_get())
+    if method_name == "":
+        parser_expect(6)
+    else:
+        parser_advance()
+
+    # Parse optional type parameters: fn map<U>(...)
+    val parsed_type_params = parse_type_params_with_trait_bounds()
+    val type_params = parsed_type_params.0
+    val type_param_constraints = parsed_type_params.1
+
+    parser_expect(140)
+
+    var param_names: [text] = []
+    var param_types: [i64] = []
+    var param_defaults: [i64] = []
+    var param_muts: [i64] = []
+
+    if par_kind_get() != 141:
+        val p_is_mut = parser_skip_mut_if_present()
+        val pname = par_text_get()
+        parser_expect_param_name()
+        param_names.push(pname)
+        param_muts.push(if p_is_mut: 1 else: 0)
+        var ptype = 0
+        if par_kind_get() == 161:
+            parser_advance()
+            ptype = parser_parse_type()
+        param_types.push(ptype)
+        # Optional default value: `= expr`
+        if par_kind_get() == 100:
+            parser_advance()
+            param_defaults.push(parse_expr())
+        else:
+            param_defaults.push(-1)
+
+        while true:
+            if par_kind_get() != 160:
+                break
+            parser_advance()
+            # Trailing comma before `)`: `me m(\n  a: text,\n)`. Without this
+            # guard the loop calls parser_expect_param_name() on the `)` and
+            # errors "expected parameter name". The three sibling param loops
+            # (parser_decls_fn.spl:210, fn_struct_decls.spl:598/683) all have it.
+            if par_kind_get() == 141:
+                break
+            val pn_is_mut = parser_skip_mut_if_present()
+            val pn = par_text_get()
+            parser_expect_param_name()
+            param_names.push(pn)
+            param_muts.push(if pn_is_mut: 1 else: 0)
+            var pt = 0
+            if par_kind_get() == 161:
+                parser_advance()
+                pt = parser_parse_type()
+            param_types.push(pt)
+            # Optional default value: `= expr`
+            if par_kind_get() == 100:
+                parser_advance()
+                param_defaults.push(parse_expr())
+            else:
+                param_defaults.push(-1)
+
+    parser_expect(141)
+
+    var ret_type = TYPE_VOID
+    if par_kind_get() == 167:
+        parser_advance()
+        ret_type = parser_parse_type()
+
+    # Signature-only methods (trait declarations) have no `:` body.
+    representation_declaration_header_v1(representation_owner)
+    _pp = parse_prof_mark("method:signature", _pp)
+    var body: [i64] = []
+    var body_mentions_self = true
+    if par_kind_get() == 161:
+        val body_source_start = lex_token_start_get()
+        parser_advance()
+        body = parse_block()
+        if method_name_is_implicitly_static(method_name):
+            body_mentions_self = source_mentions_self_word(lex_source_slice(body_source_start, lex_token_start_get()))
+    _pp = parse_prof_mark("method:body", _pp)
+
+    val mangled_name: text = struct_name + "__" + method_name
+    # static_flag: 0=fn (immutable self), 1=static (no self), 2=me (mutable self)
+    var static_flag: i64 = 0
+    # Implicitly static constructor names (doc/07_guide/language/syntax.md):
+    # `fn new(...)` in an impl with no explicit `self`/`me` and a body that
+    # never mentions `self` is a static method. Before this it got a
+    # synthesized `self` param (SymbolKind.Method), so `Type.new(...)` hit
+    # MIR's static-nominal arm, which only accepts a Function, and failed as
+    # "unresolved method call: new" -- and every builder chained on the
+    # const-0 placeholder (`.with_fix(..)`) failed with it.
+    var method_is_static = is_static
+    if not is_static and not is_me and not body_mentions_self:
+        val explicit_receiver = param_names.len() > 0 and (param_names[0] == "self" or param_names[0] == "me")
+        if not explicit_receiver:
+            method_is_static = true
+    if method_is_static:
+        static_flag = 1
+    if is_me:
+        static_flag = 2
+    if not method_is_static:
+        var self_type = 0
+        var self_type_id = named_type_find(struct_name)
+        # An extension `impl Imported:` names a type declared in ANOTHER file,
+        # so this file's registry has no entry and the receiver stayed untyped
+        # (tag 0). HIR then took the parser-synthesized `self`/`me` as a param
+        # of type Infer, and MIR died with `[infer-arm] unresolved inference
+        # variable reached lower_type` for every such method (qemu_broker_snapshot,
+        # database/test_extended/*), cascading into `unresolved method call`
+        # on every `self.field.m()`. Register the name (idempotent; a later
+        # local declaration fills the placeholder), exactly as `T?` and
+        # forward type names already do. Only capitalized user type names:
+        # builtin extension impls (`impl text:`, `impl i64:`) are lowercase and
+        # must never become named-struct placeholders.
+        if self_type_id < 0 and struct_name.len() > 0 and struct_name[0:1] >= "A" and struct_name[0:1] <= "Z":
+            self_type_id = named_type_register(struct_name, [], [])
+        if self_type_id >= 0:
+            self_type = TYPE_NAMED_BASE + self_type_id
+        if self_type_override >= 0:
+            self_type = self_type_override
+        # Bug #161: `self` is implicit in Simple methods, but a user may still
+        # write it explicitly (`fn get(self)`). The loop above already parsed
+        # that explicit `self` into `param_names[0]`, so prepending another
+        # synthetic `self` here unconditionally produced params=[self, self,
+        # ...] — every real param shifted by one, so native codegen read the
+        # wrong slot for `self` (and for every param after it). Only
+        # synthesize `self` when it wasn't already written explicitly; when it
+        # was, just backfill its type (the parser has no annotation syntax for
+        # an explicit `self`, so it always comes in untyped here).
+        # Bug (native_me_receiver_no_mutate): `me` is Simple's explicit
+        # MUTABLE receiver written in the parameter list (`fn selfset(me):
+        # me.x = 41`), the by-reference counterpart to an implicit/explicit
+        # `self`. It parsed into param_names[0] as an ordinary untyped param
+        # (par_text_get() == "me" for TOK_KW_ME), so the else-branch below
+        # prepended a SECOND synthetic `self`, leaving the real receiver
+        # `me` as a typeless trailing param that received no argument at the
+        # call site -- `c.selfset()` passed `c` into the synthetic self,
+        # `me` read undef, and `me.x = 41` stored into garbage (a READ
+        # `fn getx(me)` returned a wild pointer; the mutating form silently
+        # kept the caller's old value). Treat a leading `me` exactly like a
+        # leading `self`: backfill its receiver type and DON'T synthesize a
+        # duplicate self. Additionally promote static_flag to 2 (mutable
+        # self) so downstream HIR/MIR sees is_mutable -- the MIR receiver
+        # binding (function_lowering.spl) keys the by-reference (no
+        # defensive value-copy) receiver path off is_mutable, which is what
+        # makes `me.field = v` write through to the caller's struct.
+        if param_names.len() > 0 and (param_names[0] == "self" or param_names[0] == "me"):
+            if param_types[0] == 0:
+                param_types[0] = self_type
+            if param_names[0] == "me":
+                static_flag = 2
+        else:
+            var method_param_names: [text] = ["self"]
+            var method_param_types: [i64] = [self_type]
+            var method_param_defaults: [i64] = [-1]
+            var method_param_muts: [i64] = [0]
+            for pn in param_names:
+                method_param_names.push(pn)
+            for pt in param_types:
+                method_param_types.push(pt)
+            for pd in param_defaults:
+                method_param_defaults.push(pd)
+            for pm in param_muts:
+                method_param_muts.push(pm)
+            param_names = method_param_names
+            param_types = method_param_types
+            param_defaults = method_param_defaults
+            param_muts = method_param_muts
+    val mid = decl_fn(mangled_name, param_names, param_types, ret_type, body, static_flag, type_params, 0)
+    lock_level_record(mid, lock_rank)
+    decl_set_type_param_constraints(mid, type_param_constraints)
+    decl_set_param_defaults(mid, param_defaults)
+    decl_set_param_muts(mid, param_muts)
+    representation_declaration_end_v1(representation_owner, mid, method_name)
+    _pp = parse_prof_mark("method:declreg", _pp)
+    return mid
+
+fn skip_impl_where_clause() -> ():
+    if par_kind_get() != TOK_KW_WHERE:
+        return
+    parser_advance()
+
+    var generic_depth: i64 = 0
+    var needs_constraint_colon = true
+    while true:
+        val kind = par_kind_get()
+        if kind == TOK_EOF:
+            parser_error("unterminated where clause in impl header")
+            return
+        if kind == TOK_LT or kind == TOK_LT_GENERIC:
+            generic_depth = generic_depth + 1
+        elif kind == TOK_GT:
+            generic_depth = generic_depth - 1
+        elif kind == TOK_SHR:
+            generic_depth = generic_depth - 2
+        elif generic_depth == 0 and kind == TOK_COMMA:
+            needs_constraint_colon = true
+        elif generic_depth == 0 and kind == TOK_COLON:
+            if not needs_constraint_colon:
+                return
+            needs_constraint_colon = false
+        parser_advance()
+
+    parser_error("where clause in impl header is too long")
+
+# A type argument is treated as an impl-head type PARAMETER when it follows the
+# type-parameter naming convention (uppercase initial: `T`, `U`, `Item`).
+# Concrete builtins (`i64`, `f64`, `text`, `bool`, ...) start lowercase, so
+# `impl Box<i64>:` stays a concrete impl with zero type params.
+fn impl_type_arg_is_param(name: text) -> bool:
+    if name.len() == 0:
+        return false
+    val c = char_code(name[0:1])
+    c >= 65 and c <= 90
+
+# Parses an impl target type (`Name`, `a.b.Name`, `Name<T, U>`) and returns the
+# type-parameter names carried INSIDE it. `impl Box<T>:` declares `T` at the
+# impl head without using the `impl<T>` form; `parser_parse_type` merely
+# consumes those names, which left `Impl.type_params` permanently empty and made
+# the HIR generic-impl gate dead code (bug
+# hir_generic_templates_unconsumed_by_mono_pass_2026-08-21.md). Any target shape
+# other than an identifier path falls back to the general type parser.
+# Shape of the impl target most recently parsed at the top level (`Box<T>` in
+# `impl Box<T>:`): whether it applies type arguments at all, and whether those
+# arguments are exactly distinct bare type-parameter names (`Pair<A, B>`), as
+# opposed to `List<Option<T>>`, `Pair<T, T>` or `Pair<i64, T>`. Only the former
+# lets a receiver's type arguments bind the impl's parameters positionally.
+
+fn parse_impl_target_type(has_explicit_params: bool, collect_leaf: bool = false) -> [text]:
+    var params: [text] = []
+    if not collect_leaf:
+        impl_target_state.par_impl_target_applied = false
+        impl_target_state.par_impl_target_plain = true
+        impl_target_state.par_impl_target_arg_names = []
+    if par_kind_get() != TOK_IDENT:
+        parser_parse_type()
+        impl_target_state.par_impl_target_leaf_simple = false
+        return params
+    val name = par_text_get()
+    parser_advance()
+    var qualified = false
+    while par_kind_get() == TOK_DOT:
+        qualified = true
+        parser_advance()
+        if par_kind_get() != TOK_IDENT:
+            parser_error("expected type name after '.' in impl header")
+            return params
+        parser_advance()
+    val k = par_kind_get()
+    if k != TOK_LT and k != TOK_LT_GENERIC and k != TOK_LBRACKET:
+        if collect_leaf and not qualified and not has_explicit_params and impl_type_arg_is_param(name):
+            params.push(name)
+        impl_target_state.par_impl_target_leaf_simple = not qualified
+        return params
+    if not collect_leaf:
+        impl_target_state.par_impl_target_applied = true
+    # These are type APPLICATION arguments, not declaration parameters.
+    # parse_type_params only accepts names/constraints and stops at the '<'
+    # of a nested application such as Result<T, E>.
+    val square = k == TOK_LBRACKET
+    if square:
+        parser_warn_bracket_generic("type parameters", name)
+    parser_advance()
+    while true:
+        val arg_is_ident = par_kind_get() == TOK_IDENT
+        val arg_name = par_text_get()
+        val nested = parse_impl_target_type(has_explicit_params, true)
+        for parameter in nested:
+            if not params.contains(parameter):
+                params.push(parameter)
+        if not collect_leaf:
+            if not arg_is_ident or not impl_target_state.par_impl_target_leaf_simple or not impl_type_arg_is_param(arg_name) or impl_target_state.par_impl_target_arg_names.contains(arg_name):
+                impl_target_state.par_impl_target_plain = false
+            impl_target_state.par_impl_target_arg_names.push(arg_name)
+        if par_kind_get() != TOK_COMMA:
+            break
+        parser_advance()
+    if square:
+        parser_expect(TOK_RBRACKET)
+    else:
+        lex_mark_current_token_as_generic_close()
+        parser_expect(TOK_GT)
+    impl_target_state.par_impl_target_leaf_simple = false
+    params
+
+fn impl_target_binds_positionally(explicit_params: [text]) -> bool:
+    """True when the impl target just parsed lets a receiver's type arguments
+    bind the impl's type parameters in order: it applies no arguments, or its
+    arguments are distinct bare parameter names that -- when the impl also
+    writes `impl<...>` -- repeat that list exactly."""
+    if not impl_target_state.par_impl_target_applied:
+        return true
+    if not impl_target_state.par_impl_target_plain:
+        return false
+    if explicit_params.len() == 0:
+        return true
+    if explicit_params.len() != impl_target_state.par_impl_target_arg_names.len():
+        return false
+    var i = 0
+    while i < explicit_params.len():
+        if explicit_params[i] != impl_target_state.par_impl_target_arg_names[i]:
+            return false
+        i = i + 1
+    true
+
+fn parse_impl_decl() -> i64:
+    # impl StructName:  |  impl TraitName for StructName:
+    # The impl block is the lexical owner of its methods: push a frame named
+    # after the impl target so representation_method_begin_v1 binds them as
+    # methods (never nested_callable barriers). A pending @representation_boundary
+    # was already fail-closed by the module loop before this dispatch.
+    val representation_owner = representation_declaration_begin_v1("impl")
+    parser_advance()
+    val parsed_type_params = parse_type_params_with_trait_bounds()
+    val type_params = parsed_type_params.0
+    val type_param_constraints = parsed_type_params.1
+    var target_name = par_text_get()
+    var target_type: i64 = -1
+    var head_params: [text] = []
+    # Type tag recorded for the impl itself. A generic inherent target whose
+    # arguments are NOT its own parameter list (`impl<T> List<Option<T>>`,
+    # `impl<A, B> Pair<B, A>`) is recorded as an instance of its base with an
+    # opaque argument, so later stages can tell it from `impl Box<T>` -- whose
+    # target stays argless -- and never bind a receiver's type arguments to it
+    # positionally. Methods keep the plain target as their self type.
+    var impl_type_tag: i64 = -1
+    var inherent_target_opaque = false
+    # Checkpoint before the leading type: when it is an applied trait
+    # (`impl Owner<i64> for X:`) it is re-read below as a full type so its
+    # arguments survive (the target walk only consumes them).
+    val head_snap = lex_snapshot_save()
+    val (head_tok_nums, head_tok_text) = parser_tok_save()
+    var head_applied = false
+    if par_kind_get() == TOK_IDENT:
+        head_params = parse_impl_target_type(type_params.len() > 0)
+        head_applied = impl_target_state.par_impl_target_applied
+        inherent_target_opaque = not impl_target_binds_positionally(type_params)
+    else:
+        target_type = parser_parse_type()
+        impl_type_tag = target_type
+    var trait_name = ""
+    var trait_type_tag: i64 = -1
+    if par_kind_get() == TOK_KW_FOR:
+        # `impl Trait for Type:` — methods attach to the concrete type;
+        # trait conformance is not checked at this stage. The leading name
+        # was the trait; capture it (#157) so module_assembly can restore the
+        # impl->trait link and un-overridden trait default methods resolve on
+        # the native build path instead of failing "unresolved method call".
+        trait_name = target_name
+        if head_applied:
+            # A generic trait header kept only its bare name, which HIR then
+            # rejected ("type `Owner` expects 1 type arguments, got 0").
+            lex_snapshot_rollback(head_snap)
+            parser_tok_restore(head_tok_nums, head_tok_text)
+            trait_type_tag = parser_parse_type()
+            if par_kind_get() != TOK_KW_FOR:
+                parser_error("expected 'for' after impl trait type")
+        else:
+            lex_snapshot_commit(head_snap)
+        parser_advance()
+        target_name = par_text_get()
+        var self_params: [text] = []
+        if par_kind_get() == TOK_IDENT:
+            target_type = -1
+            impl_type_tag = -1
+            inherent_target_opaque = false
+            self_params = parse_impl_target_type(type_params.len() > 0)
+        else:
+            target_type = parser_parse_type()
+            impl_type_tag = target_type
+        for p in self_params:
+            head_params.push(p)
+    else:
+        lex_snapshot_commit(head_snap)
+    skip_impl_where_clause()
+    parser_expect(TOK_COLON)
+    parser_skip_newlines()
+    parser_expect(181)
+    representation_declaration_header_v1(representation_owner)
+
+    var method_ids: [i64] = []
+    var assoc_type_entries: [text] = []
+
+    while true:
+        parser_skip_newlines()
+        lock_level_reject_non_function(par_kind_get())
+        if par_kind_get() == 182:
+            parser_advance()
+            break
+        if par_kind_get() == 190:
+            break
+
+        # Skip docstrings in impl body
+        if par_kind_get() == 3:
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
+            parser_advance()
+            parser_skip_newlines_and_semicolons()
+            continue
+        if par_kind_get() == 30:
+            val sm_id = parse_class_body_method_typed(target_name, true, false, target_type)
+            if sm_id >= 0:
+                val sm_attrs = parser_pending_member_asm_placement()
+                if sm_attrs != "":
+                    decl_set_asm_placement(sm_id, sm_attrs)
+                method_ids.push(sm_id)
+                parser_record_unsafe_annotation(sm_id)
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
+        elif par_kind_get() == 20:
+            val fm_id = parse_class_body_method_typed(target_name, false, false, target_type)
+            if fm_id >= 0:
+                val fm_attrs = parser_pending_member_asm_placement()
+                if fm_attrs != "":
+                    decl_set_asm_placement(fm_id, fm_attrs)
+                method_ids.push(fm_id)
+                parser_record_unsafe_annotation(fm_id)
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
+        elif par_kind_get() == 34:
+            val mm_id = parse_class_body_method_typed(target_name, false, true, target_type)
+            if mm_id >= 0:
+                val mm_attrs = parser_pending_member_asm_placement()
+                if mm_attrs != "":
+                    decl_set_asm_placement(mm_id, mm_attrs)
+                method_ids.push(mm_id)
+                parser_record_unsafe_annotation(mm_id)
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
+        elif par_kind_get() == TOK_KW_TYPE:
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
+            parser_advance()
+            var at_name = ""
+            if par_kind_get() == TOK_IDENT:
+                at_name = par_text_get()
+                parser_advance()
+            var at_bounds: [i64] = []
+            if par_kind_get() == TOK_COLON:
+                parser_advance()
+                at_bounds.push(parser_parse_type())
+                while par_kind_get() == TOK_PLUS:
+                    parser_advance()
+                    at_bounds.push(parser_parse_type())
+            var at_default: i64 = -1
+            if par_kind_get() == TOK_ASSIGN:
+                parser_advance()
+                at_default = parser_parse_type()
+            if at_name != "":
+                assoc_type_entries.push(decl_encode_assoc_type_entry(at_name, at_bounds, at_default))
+            parser_skip_newlines_and_semicolons()
+            continue
+        elif par_kind_get() == 171:
+            # Member-position `@unsafe(reason: ..., capabilities: [...])` and
+            # friends before an impl method. The class-body loop has the same
+            # arm (fn_struct_decls.spl); without it the `@` fell through to
+            # "skip unknown tokens", the named argument colon then died as
+            # 'unexpected token in expression', and impls such as
+            # src/os/services/netstack/_NetstackService/ipc_handlers.spl
+            # could not parse. Impl methods go through the same
+            # parse_class_body_method_typed, so the PENDING_UNSAFE_* metadata
+            # records exactly as it does for class bodies.
+            if parser_parse_member_attribute():
+                continue
+        else:
+            # Skip unknown tokens in impl body gracefully
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
+            parser_advance()
+
+    parser_clear_pending_member_attrs_v1()
+    parser_reset_pending_unsafe()
+    if inherent_target_opaque and trait_name == "":
+        impl_type_tag = named_generic_instance_register(target_name, [TYPE_ANY])
+    val impl_idx = decl_impl_block_typed(target_name, method_ids, 0, impl_type_tag)
+    if assoc_type_entries.len() > 0:
+        decl_set_assoc_types(impl_idx, assoc_type_entries)
+    var all_params = type_params
+    var all_constraints = type_param_constraints
+    for hp in head_params:
+        var seen = false
+        for existing in all_params:
+            if existing == hp:
+                seen = true
+        if not seen:
+            all_params.push(hp)
+            all_constraints.push([])
+    decl_set_type_params(impl_idx, all_params)
+    decl_set_type_param_constraints(impl_idx, all_constraints)
+    if trait_name != "":
+        decl_set_impl_trait_type(impl_idx, trait_name, trait_type_tag)
+    representation_declaration_end_v1(representation_owner, impl_idx, target_name)
+    impl_idx
+
+fn parse_ce_decl() -> i64:
+    # Already consumed 'ce' keyword
+    val builder_name = par_text_get()
+    parser_expect(6)
+    parser_expect(161)
+    val body = parse_block()
+    decl_ce_block(builder_name, body, 0)
+
+export parse_use_decl, parse_export_decl, _export_record_reexport_surface
+export use_kw_segment_text
+export parse_val_decl, parse_lazy_val_decl, parse_var_decl
+export parse_class_body_method, parse_impl_decl, parse_ce_decl
+
+# ===== ImplTargetState snapshot (ParseContext stage 1) =====
+# See doc/05_design/compiler/frontend/parse_context_per_context_state.md.
+# take moves this file's parse state out and installs fresh initial
+# owners; install makes a taken snapshot active again.
+pub struct ImplTargetState:
+    par_impl_target_applied: bool
+    par_impl_target_plain: bool
+    par_impl_target_arg_names: [text]
+    par_impl_target_leaf_simple: bool
+
+fn impl_target_state_fresh() -> ImplTargetState:
+    ImplTargetState(par_impl_target_applied: false, par_impl_target_plain: true, par_impl_target_arg_names: [], par_impl_target_leaf_simple: false)
+
+var impl_target_state: ImplTargetState = impl_target_state_fresh()
+
+pub fn impl_target_state_take() -> ImplTargetState:
+    val s = impl_target_state
+    impl_target_state = impl_target_state_fresh()
+    s
+
+pub fn impl_target_state_install(s: ImplTargetState) -> ():
+    impl_target_state = s
+
+export ImplTargetState, impl_target_state_take, impl_target_state_install

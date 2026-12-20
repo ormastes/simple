@@ -1,0 +1,616 @@
+"""Pure crash-tolerant offline outbox model, backoff, reconciliation, and SDN codec (plan §9.1).
+
+Deterministic exponential backoff with FNV-1a jitter, fail-closed state
+transitions (`InFlightUncertain` always requires manual reconciliation before
+retry), and bounded fail-closed SDN encoding/decoding. Zero host I/O or FFI.
+"""
+
+use std.common.incident.model_v1.{OccurrenceIdV1}
+use std.common.redaction.secret_mask_v1.{RedactRawText, secret_mask_v1}
+
+pub struct OutboxEntryIdV1:
+    value: text
+
+pub struct IdempotencyKeyV1:
+    value: text
+
+pub struct OutboxAttemptCountV1:
+    value: i64
+
+pub struct OutboxMaxRetriesV1:
+    value: i64
+
+pub struct OutboxDelayMsV1:
+    value: i64
+
+pub struct OutboxBytesV1:
+    value: i64
+
+pub struct OutboxTimestampUsV1:
+    value: i64
+
+pub struct OutboxSchemaVersionV1:
+    value: i64
+
+pub struct OutboxJitterPctV1:
+    value: i64
+
+pub val OUTBOX_SCHEMA_VERSION_V1: OutboxSchemaVersionV1 = OutboxSchemaVersionV1(value: 1)
+pub val OUTBOX_MAX_ENTRY_BYTES_V1: OutboxBytesV1 = OutboxBytesV1(value: 32768)
+pub val OUTBOX_MAX_PAYLOAD_BYTES_V1: OutboxBytesV1 = OutboxBytesV1(value: 16384)
+pub val OUTBOX_MAX_TEXT_FIELD_BYTES_V1: OutboxBytesV1 = OutboxBytesV1(value: 1024)
+
+pub enum OutboxStatusV1:
+    Pending
+    InFlightUncertain
+    Acked
+    Exhausted
+
+pub enum OutboxReconcileDecisionV1:
+    ReadyToSend
+    WaitBackoff
+    RequiresManualReconcile
+    AlreadyTerminal
+
+pub struct OutboxBackoffPolicyV1:
+    base_delay_ms: OutboxDelayMsV1
+    max_delay_ms: OutboxDelayMsV1
+    max_retries: OutboxMaxRetriesV1
+    jitter_pct: OutboxJitterPctV1
+
+pub struct OutboxEntryV1:
+    schema_version: OutboxSchemaVersionV1
+    entry_id: OutboxEntryIdV1
+    idempotency_key: IdempotencyKeyV1
+    occurrence_id: OccurrenceIdV1
+    target: text
+    status: OutboxStatusV1
+    attempts: OutboxAttemptCountV1
+    max_retries: OutboxMaxRetriesV1
+    created_at_us: OutboxTimestampUsV1
+    updated_at_us: OutboxTimestampUsV1
+    next_attempt_at_us: OutboxTimestampUsV1
+    last_error: text
+    external_ref: text
+    payload_sdn: text
+
+const _HEADER_OUTBOX: text = "outbox_v1 |schema_version, entry_id, idempotency_key, occurrence_id, target, status, attempts, max_retries, created_at_us, updated_at_us, next_attempt_at_us, last_error, external_ref|"
+const _HEADER_PAYLOAD: text = "outbox_payload_v1 |payload_sdn|"
+const _I64_MAX: i64 = 9223372036854775807
+
+pub fn outbox_status_to_text(status: OutboxStatusV1) -> text:
+    match status:
+        case OutboxStatusV1.Pending: "pending"
+        case OutboxStatusV1.InFlightUncertain: "in_flight_uncertain"
+        case OutboxStatusV1.Acked: "acked"
+        case OutboxStatusV1.Exhausted: "exhausted"
+
+pub fn outbox_status_parse(raw: text) -> OutboxStatusV1?:
+    val low = raw.trim().lower()
+    for candidate in [
+        OutboxStatusV1.Pending,
+        OutboxStatusV1.InFlightUncertain,
+        OutboxStatusV1.Acked,
+        OutboxStatusV1.Exhausted
+    ]:
+        if outbox_status_to_text(candidate) == low:
+            return Some(candidate)
+    None
+
+pub fn default_outbox_backoff_policy_v1() -> OutboxBackoffPolicyV1:
+    OutboxBackoffPolicyV1(
+        base_delay_ms: OutboxDelayMsV1(value: 1000),
+        max_delay_ms: OutboxDelayMsV1(value: 300000),
+        max_retries: OutboxMaxRetriesV1(value: 5),
+        jitter_pct: OutboxJitterPctV1(value: 25)
+    )
+
+# FNV-1a/32 kept inside 32 bits at every step so products never overflow i64.
+fn _fnv1a32(value: text) -> i64:
+    var hash: i64 = 2166136261
+    for ch in value.chars():
+        val byte = ch.char_code_at(0) & 255
+        hash = (hash ^ byte) & 4294967295
+        hash = (hash * 16777619) & 4294967295
+    hash
+
+pub fn outbox_next_delay_ms_v1(
+    policy: OutboxBackoffPolicyV1,
+    attempt_count: OutboxAttemptCountV1,
+    key: IdempotencyKeyV1
+) -> OutboxDelayMsV1:
+    val base = if policy.base_delay_ms.value <= 0: 0 else: policy.base_delay_ms.value
+    val max_d = if policy.max_delay_ms.value < base: base else: policy.max_delay_ms.value
+    if base == 0 or max_d == 0:
+        return OutboxDelayMsV1(value: 0)
+    val exp = if attempt_count.value <= 0: 0 elif attempt_count.value > 30: 30 else: attempt_count.value
+    var delay = base
+    var step = 0
+    while step < exp:
+        if delay >= max_d:
+            delay = max_d
+            break
+        if delay > max_d / 2:
+            delay = max_d
+            break
+        delay = delay * 2
+        step = step + 1
+    val jp = if policy.jitter_pct.value <= 0: 0 elif policy.jitter_pct.value > 100: 100 else: policy.jitter_pct.value
+    if jp == 0:
+        return OutboxDelayMsV1(value: delay)
+    val max_jitter = if delay > _I64_MAX / jp: (delay / 100) * jp else: (delay * jp) / 100
+    if max_jitter <= 0:
+        return OutboxDelayMsV1(value: delay)
+    val digest = _fnv1a32(key.value)
+    val jitter = digest % (max_jitter + 1)
+    val total = if delay > max_d - jitter: max_d else: delay + jitter
+    OutboxDelayMsV1(value: total)
+
+fn _validate_text_field(name: text, value: text, required: bool, max_bytes: i64) -> Result<(), text>:
+    if required and value.trim() == "":
+        return Err("outbox missing required field '{name}'")
+    if value.byte_len() > max_bytes:
+        return Err("outbox field '{name}' exceeds {max_bytes} bytes")
+    if value.contains("\0"):
+        return Err("outbox field '{name}' contains NUL byte")
+    Ok(())
+
+fn _clip_masked_reason(reason: text) -> text:
+    val clean = secret_mask_v1(RedactRawText(body: reason.replace("\0", ""))).body
+    val cap = OUTBOX_MAX_TEXT_FIELD_BYTES_V1.value
+    if clean.byte_len() <= cap:
+        return clean
+    var out = ""
+    for ch in clean.chars():
+        if out.byte_len() + ch.byte_len() > cap:
+            break
+        out = out + ch
+    out
+
+fn _validate_entry(entry: OutboxEntryV1) -> Result<(), text>:
+    if entry.schema_version.value != OUTBOX_SCHEMA_VERSION_V1.value:
+        return Err("unsupported outbox schema_version {entry.schema_version.value}")
+    val max_field = OUTBOX_MAX_TEXT_FIELD_BYTES_V1.value
+    _validate_text_field("entry_id", entry.entry_id.value, true, max_field)?
+    _validate_text_field("idempotency_key", entry.idempotency_key.value, true, max_field)?
+    _validate_text_field("occurrence_id", entry.occurrence_id.value, true, max_field)?
+    _validate_text_field("target", entry.target, true, max_field)?
+    _validate_text_field("last_error", entry.last_error, false, max_field)?
+    _validate_text_field("external_ref", entry.external_ref, false, max_field)?
+    _validate_text_field("payload_sdn", entry.payload_sdn, false, OUTBOX_MAX_PAYLOAD_BYTES_V1.value)?
+    if entry.attempts.value < 0:
+        return Err("outbox attempts must be non-negative")
+    if entry.max_retries.value < 0:
+        return Err("outbox max_retries must be non-negative")
+    if entry.created_at_us.value < 0 or entry.updated_at_us.value < 0 or entry.next_attempt_at_us.value < 0:
+        return Err("outbox timestamps must be non-negative")
+    Ok(())
+
+pub fn outbox_new_pending_v1(
+    entry_id: OutboxEntryIdV1,
+    key: IdempotencyKeyV1,
+    occurrence_id: OccurrenceIdV1,
+    target: text,
+    payload_sdn: text,
+    now_us: OutboxTimestampUsV1,
+    max_retries: OutboxMaxRetriesV1
+) -> Result<OutboxEntryV1, text>:
+    val entry = OutboxEntryV1(
+        schema_version: OUTBOX_SCHEMA_VERSION_V1,
+        entry_id: entry_id,
+        idempotency_key: key,
+        occurrence_id: occurrence_id,
+        target: target,
+        status: OutboxStatusV1.Pending,
+        attempts: OutboxAttemptCountV1(value: 0),
+        max_retries: max_retries,
+        created_at_us: now_us,
+        updated_at_us: now_us,
+        next_attempt_at_us: now_us,
+        last_error: "",
+        external_ref: "",
+        payload_sdn: payload_sdn
+    )
+    _validate_entry(entry)?
+    Ok(entry)
+
+pub fn outbox_decide_v1(entry: OutboxEntryV1, now_us: OutboxTimestampUsV1) -> OutboxReconcileDecisionV1:
+    match entry.status:
+        case OutboxStatusV1.InFlightUncertain:
+            OutboxReconcileDecisionV1.RequiresManualReconcile
+        case OutboxStatusV1.Acked:
+            OutboxReconcileDecisionV1.AlreadyTerminal
+        case OutboxStatusV1.Exhausted:
+            OutboxReconcileDecisionV1.AlreadyTerminal
+        case OutboxStatusV1.Pending:
+            if entry.next_attempt_at_us.value > now_us.value:
+                OutboxReconcileDecisionV1.WaitBackoff
+            else:
+                OutboxReconcileDecisionV1.ReadyToSend
+
+pub fn outbox_mark_in_flight_v1(entry: OutboxEntryV1, now_us: OutboxTimestampUsV1) -> Result<OutboxEntryV1, text>:
+    if now_us.value < 0:
+        return Err("outbox now_us must be non-negative")
+    match entry.status:
+        case OutboxStatusV1.Pending:
+            if entry.attempts.value >= _I64_MAX:
+                return Err("outbox attempt counter overflow")
+            val next = OutboxEntryV1(
+                schema_version: entry.schema_version,
+                entry_id: entry.entry_id,
+                idempotency_key: entry.idempotency_key,
+                occurrence_id: entry.occurrence_id,
+                target: entry.target,
+                status: OutboxStatusV1.InFlightUncertain,
+                attempts: OutboxAttemptCountV1(value: entry.attempts.value + 1),
+                max_retries: entry.max_retries,
+                created_at_us: entry.created_at_us,
+                updated_at_us: now_us,
+                next_attempt_at_us: entry.next_attempt_at_us,
+                last_error: entry.last_error,
+                external_ref: entry.external_ref,
+                payload_sdn: entry.payload_sdn
+            )
+            _validate_entry(next)?
+            Ok(next)
+        case OutboxStatusV1.InFlightUncertain:
+            Err("outbox entry already in_flight_uncertain; requires manual reconcile")
+        case OutboxStatusV1.Acked:
+            Err("cannot mark acked outbox entry as in_flight_uncertain")
+        case OutboxStatusV1.Exhausted:
+            Err("cannot mark exhausted outbox entry as in_flight_uncertain")
+
+pub fn outbox_mark_acked_v1(
+    entry: OutboxEntryV1,
+    external_ref: text,
+    now_us: OutboxTimestampUsV1
+) -> Result<OutboxEntryV1, text>:
+    if now_us.value < 0:
+        return Err("outbox now_us must be non-negative")
+    match entry.status:
+        case OutboxStatusV1.Acked:
+            Err("outbox entry already acked")
+        case OutboxStatusV1.Exhausted:
+            Err("cannot ack exhausted outbox entry")
+        case OutboxStatusV1.Pending:
+            val next = OutboxEntryV1(
+                schema_version: entry.schema_version,
+                entry_id: entry.entry_id,
+                idempotency_key: entry.idempotency_key,
+                occurrence_id: entry.occurrence_id,
+                target: entry.target,
+                status: OutboxStatusV1.Acked,
+                attempts: entry.attempts,
+                max_retries: entry.max_retries,
+                created_at_us: entry.created_at_us,
+                updated_at_us: now_us,
+                next_attempt_at_us: entry.next_attempt_at_us,
+                last_error: "",
+                external_ref: external_ref,
+                payload_sdn: entry.payload_sdn
+            )
+            _validate_entry(next)?
+            Ok(next)
+        case OutboxStatusV1.InFlightUncertain:
+            val next = OutboxEntryV1(
+                schema_version: entry.schema_version,
+                entry_id: entry.entry_id,
+                idempotency_key: entry.idempotency_key,
+                occurrence_id: entry.occurrence_id,
+                target: entry.target,
+                status: OutboxStatusV1.Acked,
+                attempts: entry.attempts,
+                max_retries: entry.max_retries,
+                created_at_us: entry.created_at_us,
+                updated_at_us: now_us,
+                next_attempt_at_us: entry.next_attempt_at_us,
+                last_error: "",
+                external_ref: external_ref,
+                payload_sdn: entry.payload_sdn
+            )
+            _validate_entry(next)?
+            Ok(next)
+
+pub fn outbox_mark_retryable_failure_v1(
+    entry: OutboxEntryV1,
+    policy: OutboxBackoffPolicyV1,
+    reason: text,
+    now_us: OutboxTimestampUsV1
+) -> Result<OutboxEntryV1, text>:
+    if now_us.value < 0:
+        return Err("outbox now_us must be non-negative")
+    val next_attempts = match entry.status:
+        case OutboxStatusV1.Pending:
+            if entry.attempts.value >= _I64_MAX:
+                return Err("outbox attempt counter overflow")
+            entry.attempts.value + 1
+        case OutboxStatusV1.InFlightUncertain:
+            if entry.attempts.value > 0: entry.attempts.value else: 1
+        case OutboxStatusV1.Acked:
+            return Err("cannot fail acked outbox entry")
+        case OutboxStatusV1.Exhausted:
+            return Err("cannot fail exhausted outbox entry")
+    val safe_reason = _clip_masked_reason(reason)
+    if next_attempts >= entry.max_retries.value:
+        val exhausted = OutboxEntryV1(
+            schema_version: entry.schema_version,
+            entry_id: entry.entry_id,
+            idempotency_key: entry.idempotency_key,
+            occurrence_id: entry.occurrence_id,
+            target: entry.target,
+            status: OutboxStatusV1.Exhausted,
+            attempts: OutboxAttemptCountV1(value: next_attempts),
+            max_retries: entry.max_retries,
+            created_at_us: entry.created_at_us,
+            updated_at_us: now_us,
+            next_attempt_at_us: now_us,
+            last_error: safe_reason,
+            external_ref: entry.external_ref,
+            payload_sdn: entry.payload_sdn
+        )
+        _validate_entry(exhausted)?
+        return Ok(exhausted)
+    val delay = outbox_next_delay_ms_v1(policy, OutboxAttemptCountV1(value: next_attempts - 1), entry.idempotency_key)
+    val delay_us = if delay.value > (_I64_MAX - now_us.value) / 1000: _I64_MAX - now_us.value else: delay.value * 1000
+    val pending = OutboxEntryV1(
+        schema_version: entry.schema_version,
+        entry_id: entry.entry_id,
+        idempotency_key: entry.idempotency_key,
+        occurrence_id: entry.occurrence_id,
+        target: entry.target,
+        status: OutboxStatusV1.Pending,
+        attempts: OutboxAttemptCountV1(value: next_attempts),
+        max_retries: entry.max_retries,
+        created_at_us: entry.created_at_us,
+        updated_at_us: now_us,
+        next_attempt_at_us: OutboxTimestampUsV1(value: now_us.value + delay_us),
+        last_error: safe_reason,
+        external_ref: entry.external_ref,
+        payload_sdn: entry.payload_sdn
+    )
+    _validate_entry(pending)?
+    Ok(pending)
+
+pub fn outbox_mark_uncertain_v1(
+    entry: OutboxEntryV1,
+    reason: text,
+    now_us: OutboxTimestampUsV1
+) -> Result<OutboxEntryV1, text>:
+    if now_us.value < 0:
+        return Err("outbox now_us must be non-negative")
+    val next_attempts = match entry.status:
+        case OutboxStatusV1.Pending:
+            if entry.attempts.value >= _I64_MAX:
+                return Err("outbox attempt counter overflow")
+            entry.attempts.value + 1
+        case OutboxStatusV1.InFlightUncertain:
+            entry.attempts.value
+        case OutboxStatusV1.Acked:
+            return Err("cannot mark acked outbox entry as uncertain")
+        case OutboxStatusV1.Exhausted:
+            return Err("cannot mark exhausted outbox entry as uncertain")
+    val safe_reason = _clip_masked_reason(reason)
+    val uncertain = OutboxEntryV1(
+        schema_version: entry.schema_version,
+        entry_id: entry.entry_id,
+        idempotency_key: entry.idempotency_key,
+        occurrence_id: entry.occurrence_id,
+        target: entry.target,
+        status: OutboxStatusV1.InFlightUncertain,
+        attempts: OutboxAttemptCountV1(value: next_attempts),
+        max_retries: entry.max_retries,
+        created_at_us: entry.created_at_us,
+        updated_at_us: now_us,
+        next_attempt_at_us: entry.next_attempt_at_us,
+        last_error: safe_reason,
+        external_ref: entry.external_ref,
+        payload_sdn: entry.payload_sdn
+    )
+    _validate_entry(uncertain)?
+    Ok(uncertain)
+
+fn _sdn_quote(value: text) -> text:
+    val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"" + escaped + "\""
+
+fn _sdn_split_row(line: text) -> Result<[text], text>:
+    var fields: [text] = []
+    var current = ""
+    var quoted = false
+    var escaped = false
+    var closed = false
+    var started = false
+    for ch in line.chars():
+        if escaped:
+            match ch:
+                case "n": current = current + "\n"
+                case "r": current = current + "\r"
+                case "t": current = current + "\t"
+                case "\\": current = current + "\\"
+                case "\"": current = current + "\""
+                case _: return Err("invalid escape sequence in outbox SDN row")
+            escaped = false
+        elif quoted:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                quoted = false
+                closed = true
+            else:
+                current = current + ch
+        elif ch == ",":
+            fields.push(if closed: current else: current.trim())
+            current = ""
+            started = false
+            closed = false
+        elif ch == "\"":
+            if started or closed:
+                return Err("unexpected quote in outbox SDN row")
+            current = ""
+            started = true
+            quoted = true
+        elif closed:
+            if ch != " " and ch != "\t":
+                return Err("trailing characters after closing quote in outbox SDN row")
+        else:
+            current = current + ch
+            if ch != " " and ch != "\t":
+                started = true
+    if quoted or escaped:
+        return Err("unterminated string literal in outbox SDN row")
+    fields.push(if closed: current else: current.trim())
+    Ok(fields)
+
+fn _parse_nonneg_i64(raw: text, field: text) -> Result<i64, text>:
+    val t = raw.trim()
+    if t == "" or t.byte_len() > 20:
+        return Err("invalid integer for '{field}'")
+    for ch in t.chars():
+        if not "0123456789".contains(ch):
+            return Err("invalid integer for '{field}': '{t}'")
+    match t.parse_i64():
+        case Some(v):
+            if v < 0:
+                return Err("negative integer for '{field}'")
+            Ok(v)
+        case None:
+            Err("unparseable integer for '{field}'")
+
+pub fn outbox_encode_sdn_v1(entry: OutboxEntryV1) -> Result<text, text>:
+    """Encode an OutboxEntryV1 into bounded canonical SDN text."""
+    _validate_entry(entry)?
+    val row_cells: [text] = [
+        entry.schema_version.value.to_text(),
+        _sdn_quote(entry.entry_id.value),
+        _sdn_quote(entry.idempotency_key.value),
+        _sdn_quote(entry.occurrence_id.value),
+        _sdn_quote(entry.target),
+        _sdn_quote(outbox_status_to_text(entry.status)),
+        entry.attempts.value.to_text(),
+        entry.max_retries.value.to_text(),
+        entry.created_at_us.value.to_text(),
+        entry.updated_at_us.value.to_text(),
+        entry.next_attempt_at_us.value.to_text(),
+        _sdn_quote(entry.last_error),
+        _sdn_quote(entry.external_ref)
+    ]
+    val lines: [text] = [
+        _HEADER_OUTBOX,
+        "    " + row_cells.join(", "),
+        "",
+        _HEADER_PAYLOAD,
+        "    " + _sdn_quote(entry.payload_sdn),
+        ""
+    ]
+    val encoded = lines.join("\n")
+    if encoded.byte_len() > OUTBOX_MAX_ENTRY_BYTES_V1.value:
+        return Err("encoded outbox entry exceeds {OUTBOX_MAX_ENTRY_BYTES_V1.value} bytes")
+    Ok(encoded)
+
+fn _has_unquoted_pipe(line: text) -> bool:
+    var in_quotes = false
+    var escaped = false
+    for ch in line.chars():
+        if escaped:
+            escaped = false
+            continue
+        if in_quotes and ch == "\\":
+            escaped = true
+            continue
+        if ch == "\"":
+            in_quotes = not in_quotes
+            continue
+        if not in_quotes and ch == "|":
+            return true
+    false
+
+pub fn outbox_decode_sdn_v1(raw: text) -> Result<OutboxEntryV1, text>:
+    """Decode an OutboxEntryV1 from bounded SDN text; fails closed on any defect."""
+    if raw.byte_len() == 0:
+        return Err("empty outbox entry")
+    if raw.byte_len() > OUTBOX_MAX_ENTRY_BYTES_V1.value:
+        return Err("outbox entry exceeds {OUTBOX_MAX_ENTRY_BYTES_V1.value} bytes")
+    val lines = raw.replace("\r\n", "\n").split("\n")
+    var section = ""
+    var saw_main_header = false
+    var saw_main_row = false
+    var saw_payload_header = false
+    var saw_payload_row = false
+    var main_fields: [text] = []
+    var payload_sdn = ""
+    for raw_line in lines:
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed == _HEADER_OUTBOX:
+            if saw_main_header:
+                return Err("duplicate outbox_v1 header")
+            saw_main_header = true
+            section = "main"
+            continue
+        if trimmed == _HEADER_PAYLOAD:
+            if saw_payload_header:
+                return Err("duplicate outbox_payload_v1 header")
+            saw_payload_header = true
+            section = "payload"
+            continue
+        if _has_unquoted_pipe(trimmed):
+            return Err("unexpected outbox SDN table header: {trimmed}")
+        if section == "main":
+            if saw_main_row:
+                return Err("multiple rows in outbox_v1 table")
+            main_fields = _sdn_split_row(trimmed)?
+            if main_fields.len() != 13:
+                return Err("outbox_v1 row expected 13 columns, got {main_fields.len()}")
+            saw_main_row = true
+        elif section == "payload":
+            if saw_payload_row:
+                return Err("multiple rows in outbox_payload_v1 table")
+            val row = _sdn_split_row(trimmed)?
+            if row.len() != 1:
+                return Err("outbox_payload_v1 row expected 1 column")
+            payload_sdn = row[0]
+            saw_payload_row = true
+        else:
+            return Err("unexpected content before outbox_v1 header")
+    if not saw_main_header or not saw_main_row or not saw_payload_header or not saw_payload_row:
+        return Err("missing outbox_v1 or outbox_payload_v1 header/row")
+    val schema = _parse_nonneg_i64(main_fields[0], "schema_version")?
+    val status = match outbox_status_parse(main_fields[5]):
+        case Some(v): v
+        case None: return Err("unknown outbox status '{main_fields[5]}'")
+    val attempts = _parse_nonneg_i64(main_fields[6], "attempts")?
+    val max_retries = _parse_nonneg_i64(main_fields[7], "max_retries")?
+    val created_at = _parse_nonneg_i64(main_fields[8], "created_at_us")?
+    val updated_at = _parse_nonneg_i64(main_fields[9], "updated_at_us")?
+    val next_attempt = _parse_nonneg_i64(main_fields[10], "next_attempt_at_us")?
+    val entry = OutboxEntryV1(
+        schema_version: OutboxSchemaVersionV1(value: schema),
+        entry_id: OutboxEntryIdV1(value: main_fields[1]),
+        idempotency_key: IdempotencyKeyV1(value: main_fields[2]),
+        occurrence_id: OccurrenceIdV1(value: main_fields[3]),
+        target: main_fields[4],
+        status: status,
+        attempts: OutboxAttemptCountV1(value: attempts),
+        max_retries: OutboxMaxRetriesV1(value: max_retries),
+        created_at_us: OutboxTimestampUsV1(value: created_at),
+        updated_at_us: OutboxTimestampUsV1(value: updated_at),
+        next_attempt_at_us: OutboxTimestampUsV1(value: next_attempt),
+        last_error: main_fields[11],
+        external_ref: main_fields[12],
+        payload_sdn: payload_sdn
+    )
+    _validate_entry(entry)?
+    Ok(entry)
+
+export OUTBOX_SCHEMA_VERSION_V1, OUTBOX_MAX_ENTRY_BYTES_V1
+export OUTBOX_MAX_PAYLOAD_BYTES_V1, OUTBOX_MAX_TEXT_FIELD_BYTES_V1
+export OutboxEntryIdV1, IdempotencyKeyV1, OutboxAttemptCountV1, OutboxMaxRetriesV1
+export OutboxDelayMsV1, OutboxBytesV1, OutboxTimestampUsV1, OutboxSchemaVersionV1, OutboxJitterPctV1
+export OutboxStatusV1, OutboxReconcileDecisionV1, OutboxBackoffPolicyV1, OutboxEntryV1
+export outbox_status_to_text, outbox_status_parse
+export default_outbox_backoff_policy_v1, outbox_next_delay_ms_v1
+export outbox_new_pending_v1, outbox_decide_v1
+export outbox_mark_in_flight_v1, outbox_mark_acked_v1
+export outbox_mark_retryable_failure_v1, outbox_mark_uncertain_v1
+export outbox_encode_sdn_v1, outbox_decode_sdn_v1

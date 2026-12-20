@@ -1,0 +1,107 @@
+"""
+## Purpose and audience
+Purpose: Pin that the first and last ink columns of a text run are painted
+the way Chrome 159 paints them. Chrome does not clip a run's glyphs to the
+run's advance box: the LCD fringe at 1x and an overhanging outline (the hook
+of `f`, the descender of `j`) at any scale are drawn past it. The engine cut
+every resolved-advance run to a band of its laid-out width
+(`_engine2d_draw_ir_render_text_into_state`, draw_ir_adv.spl), so the column
+past either end of the run stayed white.
+Audience: web renderer / font rasteriser maintainers.
+
+Chrome oracle (Chrome for Testing 159, `--headless=new --disable-gpu
+--hide-scrollbars --window-size=400,300`, `--force-device-scale-factor` 1 and
+4, `color:#000` on white, `font-family:'Liberation Sans'`, `white-space:pre`,
+`line-height:20px`, each `<p>` absolutely positioned at `left:10px`).
+
+| k | top | size | text | px (x,y) | Chrome | base engine |
+|---|-----|------|------|----------|--------|-------------|
+| 1 | 6 | 16 px | `a b g m o p s y` | (115,12) end | cff7ff | ffffff |
+| 1 | 30 | 16 px | `employs gamma` | (127,44) end | 4f9fdf | ffffff |
+| 1 | 54 | 13 px | `a b g m o p s y  employs gamma` | (198,67) end | e7ffff | ffffff |
+| 1 | 78 | 14 px | same | (212,92) end | 67bfef | ffffff |
+| 1 | 102 | 16 px | `f` | (14,105) end, (9,108) start | 3787cf, fff7d7 | ffffff |
+| 1 | 126 | 16 px | `j` | (9,143) start | d79747 | ffffff |
+| 1 | 150 | 16 px | `A` | (9,164) start | fff7cf | ffffff |
+| 4 | 78 | 14 px | `... gamma` | (849,368) end | dbdbdb | ffffff |
+| 4 | 126 | 16 px | `j` | (38,575), (39,576) start | 727272, 000000 | ffffff |
+
+Mismatching px (> 8 levels per channel) over the whole frame, base -> fix:
+k=1 11 -> 0, k=4 263 -> 248 (the rest at 4x is glyph coverage inside runs).
+
+Tolerance: 8 levels per channel, the catalog differ's own tolerance
+(src/app/ui/chrome_showcase/pixel_diff.spl TOLERANCE).
+"""
+
+"""
+Traceability: REQ-WEB-TEXT-HINT-003 - Draw IR LCD text rasterises each glyph's coverage like Chrome's Skia LCD16 path.
+"""
+# @tag: unit, browser_engine, text, engine2d, chrome159
+# Tracks: doc/08_tracking/bug/db/web_render_lcd_run_end_ink_column_not_painted_2026-11-28.sdn
+use std.spec.*
+use std.io_runtime.{file_exists}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend,
+    simple_web_render_html_to_pixels_at_device_scale
+}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val W: i32 = 400
+val H: i32 = 300
+val TOL: i64 = 8
+
+fn _p(top: i32, size: i32, content: text) -> text:
+    "<p style=\"position:absolute;left:10px;top:{top}px;margin:0;white-space:pre;color:#000;font-size:{size}px;line-height:20px\">{content}</p>"
+
+fn _page() -> text:
+    "<!doctype html><html><body style=\"margin:0;background:#fff;font-family:'Liberation Sans'\">" + _p(6, 16, "a b g m o p s y") + _p(30, 16, "employs gamma") + _p(54, 13, "a b g m o p s y  employs gamma") + _p(78, 14, "a b g m o p s y  employs gamma") + _p(102, 16, "f") + _p(126, 16, "j") + _p(150, 16, "A") + "</body></html>"
+
+fn _chan(v: u32, shift: u32) -> i64:
+    ((v >> shift) & 0xFFu32).to_i64()
+
+# Every channel of pixel (x, y) of a `w`-wide frame is within TOL of Chrome's `want`.
+fn _near(px: [u32], w: i32, x: i32, y: i32, want: u32) -> bool:
+    val got = px[y * w + x] & 0xFFFFFFu32
+    var ok = true
+    var shift: u32 = 0u32
+    while shift <= 16u32:
+        var d = _chan(got, shift) - _chan(want, shift)
+        if d < 0: d = 0 - d
+        if d > TOL: ok = false
+        shift = shift + 8u32
+    ok
+
+describe "first and last ink column of a text run against Chrome 159":
+    it "AC-1: at 1x the last glyph of each run keeps its last ink column":
+        if not file_exists(SANS):
+            skip("lcd_run_end_ink_column_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px = simple_web_render_html_to_pixels_with_engine2d_backend(_page(), W, H, "cpu_simd")
+        expect(px.len()).to_equal((W * H).to_i64())
+        step("(115,12) cff7ff, (127,44) 4f9fdf, (198,67) e7ffff, (212,92) 67bfef, (14,105) 3787cf")
+        expect(_near(px, W, 115, 12, 0xcff7ffu32)).to_equal(true)
+        expect(_near(px, W, 127, 44, 0x4f9fdfu32)).to_equal(true)
+        expect(_near(px, W, 198, 67, 0xe7ffffu32)).to_equal(true)
+        expect(_near(px, W, 212, 92, 0x67bfefu32)).to_equal(true)
+        expect(_near(px, W, 14, 105, 0x3787cfu32)).to_equal(true)
+
+    it "AC-2: at 1x the first glyph of a run keeps its ink left of the run":
+        if not file_exists(SANS):
+            skip("lcd_run_end_ink_column_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px = simple_web_render_html_to_pixels_with_engine2d_backend(_page(), W, H, "cpu_simd")
+        step("(9,108) fff7d7 f, (9,143) d79747 j, (9,164) fff7cf A")
+        expect(_near(px, W, 9, 108, 0xfff7d7u32)).to_equal(true)
+        expect(_near(px, W, 9, 143, 0xd79747u32)).to_equal(true)
+        expect(_near(px, W, 9, 164, 0xfff7cfu32)).to_equal(true)
+
+    it "AC-3: at 4x the run's end and start columns past its box are painted":
+        if not file_exists(SANS):
+            skip("lcd_run_end_ink_column_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px = simple_web_render_html_to_pixels_at_device_scale(_page(), W, H, 4)
+        expect(px.len()).to_equal((W * H * 16).to_i64())
+        step("(849,368) dbdbdb gamma end, (38,575) 727272 and (39,576) 000000 j start")
+        expect(_near(px, W * 4, 849, 368, 0xdbdbdbu32)).to_equal(true)
+        expect(_near(px, W * 4, 38, 575, 0x727272u32)).to_equal(true)
+        expect(_near(px, W * 4, 39, 576, 0x000000u32)).to_equal(true)

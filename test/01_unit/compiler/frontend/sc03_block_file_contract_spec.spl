@@ -1,0 +1,299 @@
+# Purpose: SC-03 block/file extension contract & library-first V1/V2 verifier descriptor specification.
+# Verifies:
+# - Deterministic alias{...} block kind <-> registered file extension mapping & round-trip
+#   (sdn <-> .sdn, sh/shs <-> .shs, stile <-> .stile, sql <-> .sql, re/regex <-> .regex)
+# - SC-01 invariant: core built-ins remain only Simple, passive SDN, and SHS;
+#   optional DSL profiles stay descriptor-only without expanding default_composition
+# - Library-first V1/V2 verifier stages (syntax, typing, effects, safety, capability, lowering)
+#   and deterministic diagnostic codes wired through domain_verification_v1.spl
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.common.diagnostics.span.{Span}
+use compiler.common.extension_sdk.dsl_profile_catalog.{
+    dsl_normalize_extension, dsl_extension_from_path,
+    dsl_profile_for_block_kind, dsl_extension_for_block_kind,
+    dsl_block_kind_for_extension, dsl_block_aliases_for_extension,
+    dsl_round_trip_block_kind_via_extension, dsl_round_trip_extension_via_block_kind,
+    dsl_is_round_trip_equivalent_kind, dsl_block_file_mappings_v1,
+    dsl_is_core_builtin_profile, dsl_core_builtin_profiles,
+    dsl_optional_descriptor_profiles
+}
+use compiler.common.extension_sdk.domain_verification_v1.{
+    DOMAIN_VERIFICATION_CONTRACT_V1, domain_verification_helper_abi_v2,
+    DomainVerificationStageV1, verification_stage_from_text, all_verification_stages_v1,
+    DomainVerificationRuleKindV1, rule_kind_from_text,
+    DomainVerificationRuleV1, DomainVerificationSpecV1, DomainVerificationDiagnosticV1,
+    DomainVerificationInputV1, VerificationHelperDescriptorV2,
+    VerificationSessionV2, VerificationBatchItemV2, VerificationBatchReportV2,
+    DomainVerificationHelperV2,
+    describe_v1_rule, describe_v1_rule_descriptors,
+    load_domain_verification_v1_from_sdn, evaluate_domain_verification_v1,
+    verify_helper_contract_compatibility_v2,
+    build_profile_verification_contract_v1,
+    resolve_verification_contract_for_extension_v1,
+    resolve_verification_contract_for_block_kind_v1,
+    verification_block_extension_round_trip_v1
+}
+use compiler.blocks.default_composition.{default_block_registry}
+
+fn _sc03_all_stages_sdn() -> text:
+    "schema_version: 1\n" +
+    "contract: \"simple.domain-verification/v1\"\n" +
+    "profile_id: \"simple.domain.stile\"\n" +
+    "mandatory_helper: \"\"\n" +
+    "attachment:\n" +
+    "  kind: \"resolved_call\"\n" +
+    "  module: \"std.gc_async_mut.gpu.tile_domain\"\n" +
+    "  symbol: \"tiles\"\n" +
+    "limits:\n" +
+    "  max_nodes: 128\n" +
+    "  max_depth: 16\n" +
+    "rules:\n" +
+    "  z_lowering:\n" +
+    "    kind: \"lowering_contract\"\n" +
+    "    field: \"gpu.tiles\"\n" +
+    "    allowed: [\"cuda\", \"vulkan\"]\n" +
+    "    required: true\n" +
+    "  y_capability:\n" +
+    "    kind: \"required_capability\"\n" +
+    "    allowed: [\"simd\", \"gpu_tile\"]\n" +
+    "    required: true\n" +
+    "  d_safety:\n" +
+    "    kind: \"bounded_count\"\n" +
+    "    min_count: 1\n" +
+    "    max_count: 8\n" +
+    "  c_effects:\n" +
+    "    kind: \"declared_callback_contract\"\n" +
+    "    required: true\n" +
+    "    callback_param: \"tile\"\n" +
+    "  b_typing:\n" +
+    "    kind: \"typed_named_fields\"\n" +
+    "    field: \"tile_width\"\n" +
+    "    expected_type: \"i64\"\n" +
+    "  a_syntax:\n" +
+    "    kind: \"declared_constant_tag\"\n" +
+    "    allowed: [\"gemm\", \"reduce\"]\n"
+
+fn _sc03_input(
+    caps: [text],
+    lowering_target: text,
+    available_lowerings: [text]
+) -> DomainVerificationInputV1:
+    var fields: Dict<text, text> = {}
+    fields["tile_width"] = "16"
+    var field_types: Dict<text, text> = {}
+    field_types["tile_width"] = "i64"
+    DomainVerificationInputV1(
+        resolved_module: "std.gc_async_mut.gpu.tile_domain",
+        resolved_symbol: "tiles",
+        attachment_kind: "resolved_call",
+        is_local_shadow: false,
+        tag_is_constant: true,
+        tag_value: "gemm",
+        fields: fields,
+        field_types: field_types,
+        item_count: 2,
+        has_callback: true,
+        callback_executed: false,
+        callback_param_name: "tile",
+        span: Span.empty(),
+        granted_capabilities: caps,
+        lowering_target: lowering_target,
+        available_lowerings: available_lowerings
+    )
+
+fn _bad_stage_describe() -> VerificationHelperDescriptorV2:
+    VerificationHelperDescriptorV2(
+        helper_id: "stile.helper.v2",
+        profile_id: "simple.domain.stile",
+        abi_version: domain_verification_helper_abi_v2(),
+        supports_batch: true,
+        is_mandatory: false,
+        supported_stages: ["syntax", "bogus_stage"]
+    )
+
+fn _ok_open_session(spec: DomainVerificationSpecV1, session_epoch: i64) -> Result<VerificationSessionV2, DomainVerificationDiagnosticV1>:
+    Ok(VerificationSessionV2(
+        session_id: "s-" + session_epoch.to_text(),
+        helper_id: "stile.helper.v2",
+        profile_id: spec.profile_id,
+        session_epoch: session_epoch,
+        is_open: true,
+        items_verified: 0,
+        diagnostics: []
+    ))
+
+fn _ok_verify_batch(session: VerificationSessionV2, spec: DomainVerificationSpecV1, items: [VerificationBatchItemV2]) -> Result<VerificationBatchReportV2, DomainVerificationDiagnosticV1>:
+    Ok(VerificationBatchReportV2(
+        helper_id: "stile.helper.v2",
+        admitted: true,
+        checked_count: items.len(),
+        matched_count: items.len(),
+        diagnostics: []
+    ))
+
+fn _ok_close_session(session: VerificationSessionV2) -> VerificationSessionV2:
+    session
+
+fn _has_diag_code_stage(diags: [DomainVerificationDiagnosticV1], expected_code: text, expected_stage: text) -> bool:
+    for d in diags:
+        if d.code == expected_code and d.stage == expected_stage:
+            return true
+    false
+
+describe "SC-03 block/file extension contract and library-first verifier descriptors":
+    it "maps alias{...} block kinds deterministically to registered file extensions and round-trips":
+        step("verify canonical block <-> extension mappings")
+        expect(dsl_extension_for_block_kind("sdn")).to_equal(".sdn")
+        expect(dsl_block_kind_for_extension(".sdn")).to_equal("sdn")
+        expect(dsl_block_kind_for_extension("sdn")).to_equal("sdn")
+        expect(dsl_round_trip_block_kind_via_extension("sdn")).to_equal("sdn")
+        expect(dsl_round_trip_extension_via_block_kind(".sdn")).to_equal(".sdn")
+
+        expect(dsl_extension_for_block_kind("sh")).to_equal(".shs")
+        expect(dsl_extension_for_block_kind("shs")).to_equal(".shs")
+        expect(dsl_block_kind_for_extension(".shs")).to_equal("shs")
+        expect(dsl_round_trip_extension_via_block_kind(".shs")).to_equal(".shs")
+        expect(dsl_is_round_trip_equivalent_kind("sh", "shs")).to_equal(true)
+        val sh_aliases = dsl_block_aliases_for_extension(".shs")
+        expect(sh_aliases).to_contain("sh")
+        expect(sh_aliases).to_contain("shs")
+
+        expect(dsl_extension_for_block_kind("stile")).to_equal(".stile")
+        expect(dsl_block_kind_for_extension(".stile")).to_equal("stile")
+        expect(dsl_round_trip_block_kind_via_extension("stile")).to_equal("stile")
+        expect(dsl_round_trip_extension_via_block_kind(".stile")).to_equal(".stile")
+
+        expect(dsl_extension_for_block_kind("sql")).to_equal(".sql")
+        expect(dsl_block_kind_for_extension(".sql")).to_equal("sql")
+        expect(dsl_round_trip_block_kind_via_extension("sql")).to_equal("sql")
+
+        expect(dsl_extension_for_block_kind("re")).to_equal(".regex")
+        expect(dsl_extension_for_block_kind("regex")).to_equal(".regex")
+        expect(dsl_block_kind_for_extension(".regex")).to_equal("regex")
+        expect(dsl_round_trip_block_kind_via_extension("regex")).to_equal("regex")
+        expect(dsl_is_round_trip_equivalent_kind("re", "regex")).to_equal(true)
+        val re_aliases = dsl_block_aliases_for_extension(".regex")
+        expect(re_aliases).to_contain("re")
+        expect(re_aliases).to_contain("regex")
+
+        step("verify path extension extraction and unknown fail-closed lookups")
+        expect(dsl_normalize_extension(".stile")).to_equal("stile")
+        expect(dsl_extension_from_path("src/kernels/gemm.stile")).to_equal(".stile")
+        expect(dsl_extension_from_path("config/rules.sdn")).to_equal(".sdn")
+        expect(dsl_extension_for_block_kind("unknown_dsl")).to_equal("")
+        expect(dsl_block_kind_for_extension(".unknown_ext")).to_equal("")
+
+        val mappings = dsl_block_file_mappings_v1()
+        expect(mappings.len()).to_be_greater_than(4)
+
+    it "keeps SC-01 core built-ins restricted to Simple, passive SDN, and SHS while optional DSLs are descriptor-only":
+        val core_profiles = dsl_core_builtin_profiles()
+        expect(core_profiles.len()).to_equal(4)
+        expect(dsl_is_core_builtin_profile("simple.lang.simple")).to_equal(true)
+        expect(dsl_is_core_builtin_profile("simple.lang.sdn")).to_equal(true)
+        expect(dsl_is_core_builtin_profile("simple.domain.shell")).to_equal(true)
+        expect(dsl_is_core_builtin_profile("simple.lang.shs")).to_equal(true)
+
+        expect(dsl_is_core_builtin_profile("simple.domain.stile")).to_equal(false)
+        expect(dsl_is_core_builtin_profile("simple.domain.sql")).to_equal(false)
+        expect(dsl_is_core_builtin_profile("simple.domain.regex")).to_equal(false)
+        expect(dsl_is_core_builtin_profile("simple.domain.ui")).to_equal(false)
+        expect(dsl_optional_descriptor_profiles().len()).to_be_greater_than(10)
+
+        val reg = default_block_registry()
+        expect(reg.is_block_keyword("sh")).to_equal(true)
+        expect(reg.all_keywords().len()).to_equal(1)
+        expect(reg.is_block_keyword("sql")).to_equal(false)
+        expect(reg.is_block_keyword("stile")).to_equal(false)
+
+    it "orders library-first V1 verifier rule descriptors across all 6 stages with deterministic diagnostic codes":
+        val stages = all_verification_stages_v1()
+        expect(stages.len()).to_equal(6)
+        expect(stages[0].name()).to_equal("syntax")
+        expect(stages[1].name()).to_equal("typing")
+        expect(stages[2].name()).to_equal("effects")
+        expect(stages[3].name()).to_equal("safety")
+        expect(stages[4].name()).to_equal("capability")
+        expect(stages[5].name()).to_equal("lowering")
+        expect(verification_stage_from_text("capability").?.default_diagnostic_code()).to_equal("DSL-V1-CAPABILITY")
+        expect(verification_stage_from_text("lowering").?.default_diagnostic_code()).to_equal("DSL-V1-LOWERING")
+        expect(verification_stage_from_text("invalid_stage").is_none()).to_equal(true)
+
+        val spec = load_domain_verification_v1_from_sdn(_sc03_all_stages_sdn()).unwrap()
+        val descs = describe_v1_rule_descriptors(spec)
+        expect(descs.len()).to_equal(6)
+        expect(descs[0].stage_name).to_equal("syntax")
+        expect(descs[0].diagnostic_code).to_equal("DSL-V1-CONST-TAG")
+        expect(descs[1].stage_name).to_equal("typing")
+        expect(descs[1].diagnostic_code).to_equal("DSL-V1-FIELD-TYPE")
+        expect(descs[2].stage_name).to_equal("effects")
+        expect(descs[2].diagnostic_code).to_equal("DSL-V1-CALLBACK")
+        expect(descs[3].stage_name).to_equal("safety")
+        expect(descs[3].diagnostic_code).to_equal("DSL-V1-COUNT")
+        expect(descs[4].stage_name).to_equal("capability")
+        expect(descs[4].diagnostic_code).to_equal("DSL-V1-CAPABILITY")
+        expect(descs[5].stage_name).to_equal("lowering")
+        expect(descs[5].diagnostic_code).to_equal("DSL-V1-LOWERING")
+
+        val ok_res = evaluate_domain_verification_v1(spec, _sc03_input(["simd", "gpu_tile"], "cuda", ["gpu.tiles"]))
+        expect(ok_res.matched).to_equal(true)
+        expect(ok_res.admitted).to_equal(true)
+        expect(ok_res.diagnostics.len()).to_equal(0)
+
+        val bad_res = evaluate_domain_verification_v1(spec, _sc03_input(["simd"], "directx", []))
+        expect(bad_res.matched).to_equal(true)
+        expect(bad_res.admitted).to_equal(false)
+        expect(bad_res.diagnostics.len()).to_equal(3)
+        expect(_has_diag_code_stage(bad_res.diagnostics, "DSL-V1-LOWERING", "lowering")).to_equal(true)
+        expect(_has_diag_code_stage(bad_res.diagnostics, "DSL-V1-CAPABILITY", "capability")).to_equal(true)
+
+    it "resolves extension/block verification contracts fail-closed and avoids heavyweight imports":
+        val bad_stage_sdn = _sc03_all_stages_sdn() + "  bad_stage:\n    kind: \"required_field\"\n    field: \"x\"\n    stage: \"unknown_stage\"\n"
+        val bad_stage_res = load_domain_verification_v1_from_sdn(bad_stage_sdn)
+        expect(bad_stage_res.is_err()).to_equal(true)
+        expect(bad_stage_res.unwrap_err().code).to_equal("DSL-04")
+
+        val spec = load_domain_verification_v1_from_sdn(_sc03_all_stages_sdn()).unwrap()
+        val contract_res = build_profile_verification_contract_v1("simple.domain.stile", Some(spec))
+        expect(contract_res.is_ok()).to_equal(true)
+        val contract = contract_res.unwrap()
+        expect(contract.block_kind).to_equal("stile")
+        expect(contract.file_extension).to_equal(".stile")
+        expect(contract.is_core_builtin).to_equal(false)
+        expect(contract.stages.len()).to_equal(6)
+
+        val by_ext = resolve_verification_contract_for_extension_v1(".regex").unwrap()
+        expect(by_ext.profile_id).to_equal("simple.domain.regex")
+        expect(by_ext.block_kind).to_equal("regex")
+        expect(by_ext.block_aliases).to_contain("re")
+
+        val by_kind = resolve_verification_contract_for_block_kind_v1("sh").unwrap()
+        expect(by_kind.file_extension).to_equal(".shs")
+        expect(by_kind.is_core_builtin).to_equal(true)
+
+        val rt = verification_block_extension_round_trip_v1("sql")
+        expect(rt.0).to_equal(".sql")
+        expect(rt.1).to_equal("sql")
+
+        expect(resolve_verification_contract_for_extension_v1(".missing").is_err()).to_equal(true)
+        expect(resolve_verification_contract_for_block_kind_v1("missing").is_err()).to_equal(true)
+
+        val bad_helper = DomainVerificationHelperV2(
+            describe_fn: _bad_stage_describe,
+            open_session_fn: _ok_open_session,
+            verify_batch_fn: _ok_verify_batch,
+            close_session_fn: _ok_close_session
+        )
+        val helper_res = verify_helper_contract_compatibility_v2(spec, Some(bad_helper))
+        expect(helper_res.is_err()).to_equal(true)
+        expect(helper_res.unwrap_err().code).to_equal("DSL-04")
+
+        val catalog_src = file_read("src/compiler/00.common/extension_sdk/dsl_profile_catalog.spl")
+        expect(catalog_src.contains("builtin_blocks_")).to_equal(true)
+        expect(catalog_src.contains("use compiler.blocks.")).to_equal(false)
+        val dv_src = file_read("src/compiler/00.common/extension_sdk/domain_verification_v1.spl")
+        expect(dv_src.contains("use compiler.blocks.")).to_equal(false)
+        expect(dv_src.contains("use compiler.frontend.")).to_equal(false)

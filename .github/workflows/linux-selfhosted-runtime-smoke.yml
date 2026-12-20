@@ -1,0 +1,163 @@
+name: Linux Self-Hosted Runtime Smoke
+
+on:
+  push:
+    branches: [main, master, develop, 'release/**']
+    paths:
+      - 'src/lib/**'
+      - 'src/compiler_rust/**'
+      - 'src/runtime/**'
+      - 'bin/release/**'
+      - 'test/ci/normalize_path.spl'
+      - 'test/ci/shell_exec.spl'
+      - 'src/app/audit/orphan_extraction.spl'
+      - 'scripts/check/*orphan*extraction*'
+      - 'test/01_unit/app/audit/orphan_extraction_spec.spl'
+      - 'test/03_system/app/audit/feature/orphan_extraction_gate_spec.spl'
+      - 'scripts/ci/provision-cache-writer-runtime.shs'
+      - 'scripts/ci/report-linux-smoke-stage2.py'
+      - 'scripts/ci/install-selfhost-linux-llvm.shs'
+      - '.github/workflows/linux-selfhosted-runtime-smoke.yml'
+  pull_request:
+    branches: [main, master, develop, 'release/**']
+    types: [labeled]
+    paths:
+      - 'src/lib/**'
+      - 'src/compiler_rust/**'
+      - 'src/runtime/**'
+      - 'bin/release/**'
+      - 'test/ci/normalize_path.spl'
+      - 'test/ci/shell_exec.spl'
+      - 'src/app/audit/orphan_extraction.spl'
+      - 'scripts/check/*orphan*extraction*'
+      - 'test/01_unit/app/audit/orphan_extraction_spec.spl'
+      - 'test/03_system/app/audit/feature/orphan_extraction_gate_spec.spl'
+      - 'scripts/ci/provision-cache-writer-runtime.shs'
+      - 'scripts/ci/report-linux-smoke-stage2.py'
+      - 'scripts/ci/install-selfhost-linux-llvm.shs'
+      - '.github/workflows/linux-selfhosted-runtime-smoke.yml'
+  schedule:
+    - cron: '0 0 * * 0'
+  workflow_dispatch:
+    inputs:
+      retain_rejected_stage2:
+        description: Retain the rejected Stage 2 compiler for diagnostic inspection on a CLI timeout
+        type: boolean
+        default: false
+      retain_rejected_stage2_runtime:
+        description: Also retain verified standalone runtime archives for the rejected diagnostic compiler (requires retain_rejected_stage2)
+        type: boolean
+        default: false
+      continue_rejected_stage2_tests:
+        description: Retry the canonical Stage 2 compiler-test gate once after a full CLI timeout, using the same runner's retained cache (extra budget 90 min, no Stage 3)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  path-and-process:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install bootstrap Rust toolchain
+      uses: dtolnay/rust-toolchain@nightly
+      with:
+        toolchain: nightly-2026-09-15
+        components: rustfmt, clippy
+
+    - name: Install pinned bootstrap LLVM
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: sh scripts/ci/install-selfhost-linux-llvm.shs
+
+    - name: Cache bootstrap toolchain objects
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          src/compiler_rust/target
+        key: path-normalization-bootstrap-${{ runner.os }}-${{ hashFiles('src/compiler_rust/Cargo.lock', 'src/compiler_rust/**/*.toml', 'src/compiler_rust/**/*.rs', 'src/runtime/**') }}
+        restore-keys: |
+          path-normalization-bootstrap-${{ runner.os }}-
+
+    - name: Provision self-hosted bin/simple
+      id: provision
+      env:
+        SIMPLE_CI_TYPED_BOOTSTRAP_ERRORS: '1'
+        RETAIN_REJECTED_STAGE2: ${{ github.event_name == 'workflow_dispatch' && inputs.retain_rejected_stage2 && '1' || '0' }}
+        RETAIN_REJECTED_STAGE2_RUNTIME: ${{ github.event_name == 'workflow_dispatch' && inputs.retain_rejected_stage2 && inputs.retain_rejected_stage2_runtime && '1' || '0' }}
+        CONTINUE_REJECTED_STAGE2_TESTS: ${{ github.event_name == 'workflow_dispatch' && inputs.continue_rejected_stage2_tests && '1' || '0' }}
+      run: |
+        set -eu
+        export SIMPLE_WORKTREE_STORAGE_ROOT="$PWD/.simple/storage"
+        matrix="$SIMPLE_WORKTREE_STORAGE_ROOT/build/bootstrap/stage2-compiler-tests/x86_64-unknown-linux-gnu"
+        fresh=0
+        if [ ! -e "$matrix" ] && [ ! -L "$matrix" ]; then fresh=1; fi
+        if sh scripts/ci/provision-cache-writer-runtime.shs; then
+          :
+        else
+          status=$?
+          if [ "$fresh" = 1 ] && [ "$status" = 1 ]; then
+            python3 scripts/ci/report-linux-smoke-stage2.py "$matrix" || :
+          fi
+          exit "$status"
+        fi
+        test -x bin/simple
+        bin/simple --version
+
+    - name: Retain rejected Stage 2 diagnostic
+      if: failure() && github.event_name == 'workflow_dispatch' && inputs.retain_rejected_stage2 && steps.provision.outputs.retained_stage2 == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: unadmitted-stage2-linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/stage2-rejected-${{ github.run_id }}-${{ github.run_attempt }}/simple.rejected
+          ${{ runner.temp }}/stage2-rejected-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.sdn
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Retain rejected Stage 2 runtime diagnostic
+      if: failure() && github.event_name == 'workflow_dispatch' && inputs.retain_rejected_stage2 && inputs.retain_rejected_stage2_runtime && steps.provision.outputs.retained_stage2_runtime == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: unadmitted-stage2-runtime-linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/stage2-rejected-runtime-${{ github.run_id }}-${{ github.run_attempt }}/libsimple_native_all.a
+          ${{ runner.temp }}/stage2-rejected-runtime-${{ github.run_id }}-${{ github.run_attempt }}/libsimple_compiler_backfill.a
+          ${{ runner.temp }}/stage2-rejected-runtime-${{ github.run_id }}-${{ github.run_attempt }}/libspl_hosted_runtime*.rlib
+          ${{ runner.temp }}/stage2-rejected-runtime-${{ github.run_id }}-${{ github.run_attempt }}/runtime-diagnostic.sdn
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Test path normalization
+      run: |
+        set -eu
+        actual=$(bin/simple run test/ci/normalize_path.spl)
+        test "$actual" = '/usr/bin/local'
+
+    - name: Test process execution
+      run: |
+        set -eu
+        actual=$(bin/simple run test/ci/shell_exec.spl)
+        test "$actual" = 'test'
+
+    - name: Check tracked orphan extractions
+      timeout-minutes: 15
+      run: |
+        set -eu
+        SIMPLE_BIN="$PWD/bin/simple" sh scripts/check/check-orphan-extractions.shs
+
+    - name: Compile a frozen SCV entry after replacing the checkout source
+      if: github.event_name == 'workflow_dispatch'
+      timeout-minutes: 8
+      run: sh scripts/check/check-scv-frozen-diagnostic.shs "$PWD/bin/simple"

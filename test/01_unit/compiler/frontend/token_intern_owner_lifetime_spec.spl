@@ -1,0 +1,156 @@
+# The token interner's dictionary must never outlive its allocation owner.
+#
+# Since #15422 the dictionary is born under whatever owner allocates at the
+# time: a running transient scope, a build session (outside a running scope,
+# track_transient_heap gives every allocation to the live session), or the
+# process. Ending that scope or session frees the dictionary. A lexer created
+# afterwards, including a direct make_core_lexer user that never goes through
+# lex_init_with_path (core_reference_tokens_v1 here), must take a new
+# dictionary instead of inserting into the freed one.
+#
+# The owner is observed as the allocator's signed owner key
+# (allocation_owner_identity_v1): 0 process, +id transient scope, -id session.
+# The use-after-free itself is native-only; this spec pins the owner the
+# dictionary is recorded under and whether the old entries are still visible.
+# See doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md.
+use std.spec.*
+use compiler.frontend.core.lexer_struct.{core_reference_tokens_v1, core_token_text_intern_reset,
+    core_token_text_intern_owner_scope_v1, core_token_text_intern_size_v1}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_identity_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end,
+    transient_session_heap_begin_v1, transient_session_heap_end_v1,
+    transient_session_alloc_begin_v1, transient_session_alloc_end_v1}
+
+val TOKEN_SOURCE = "fn alpha(beta: i64) -> i64:\n    val gamma = beta + 41\n    gamma\n"
+val OTHER_SOURCE = "fn delta(epsilon: text) -> text:\n    epsilon\n"
+
+fn spellings(source: text) -> text:
+    var out = ""
+    for token in core_reference_tokens_v1(source, 1000).unwrap():
+        out = out + "{token.kind}:{token.spelling}|"
+    out
+
+# Entries a fresh process-owned dictionary holds after lexing `source` alone.
+fn interned_alone(source: text) -> i64:
+    core_token_text_intern_reset()
+    val _tokens = spellings(source)
+    val size = core_token_text_intern_size_v1()
+    core_token_text_intern_reset()
+    size
+
+describe "token interner owner lifetime":
+    it "does not reuse a scope's dictionary after the scope ends":
+        val plain = spellings(TOKEN_SOURCE)
+        val other = spellings(OTHER_SOURCE)
+        val other_alone = interned_alone(OTHER_SOURCE)
+        expect(other_alone > 0).to_equal(true)
+        expect(transient_scope_begin()).to_equal(true)
+        val scope = transient_array_scope_identity_v1()
+        expect(scope > 0).to_equal(true)
+        val in_scope = spellings(TOKEN_SOURCE)
+        val owner_in_scope = core_token_text_intern_owner_scope_v1()
+        expect(transient_scope_end()).to_equal(true)
+        expect(in_scope).to_equal(plain)
+        expect(owner_in_scope).to_equal(scope)
+        # No reset between: the next lexer must not insert into the scope's table.
+        expect(spellings(OTHER_SOURCE)).to_equal(other)
+        expect(core_token_text_intern_owner_scope_v1()).to_equal(0)
+        expect(core_token_text_intern_size_v1()).to_equal(other_alone)
+        core_token_text_intern_reset()
+
+    it "does not reuse a session's dictionary after the session ends":
+        val plain = spellings(TOKEN_SOURCE)
+        val other = spellings(OTHER_SOURCE)
+        val other_alone = interned_alone(OTHER_SOURCE)
+        val session = transient_session_heap_begin_v1()
+        expect(session != 0u32).to_equal(true)
+        # Outside a running scope a live session owns the allocation, so the
+        # dictionary is the session's, not the process's.
+        val in_session = spellings(TOKEN_SOURCE)
+        val owner_in_session = core_token_text_intern_owner_scope_v1()
+        expect(transient_session_heap_end_v1(session)).to_equal(true)
+        expect(in_session).to_equal(plain)
+        expect(owner_in_session).to_equal(0 - (session as i64))
+        expect(spellings(OTHER_SOURCE)).to_equal(other)
+        expect(core_token_text_intern_owner_scope_v1()).to_equal(0)
+        expect(core_token_text_intern_size_v1()).to_equal(other_alone)
+        core_token_text_intern_reset()
+
+    it "records the session, not the process, when reset under a live session":
+        val session = transient_session_heap_begin_v1()
+        expect(session != 0u32).to_equal(true)
+        core_token_text_intern_reset()
+        val owner_after_reset = core_token_text_intern_owner_scope_v1()
+        expect(transient_session_heap_end_v1(session)).to_equal(true)
+        expect(owner_after_reset).to_equal(0 - (session as i64))
+        core_token_text_intern_reset()
+        expect(core_token_text_intern_owner_scope_v1()).to_equal(0)
+
+    it "keeps one dictionary while the owner stays the same":
+        core_token_text_intern_reset()
+        val plain = spellings(TOKEN_SOURCE)
+        val first = core_token_text_intern_size_v1()
+        expect(first > 0).to_equal(true)
+        # Process to process: same table, a repeat adds nothing.
+        expect(spellings(TOKEN_SOURCE)).to_equal(plain)
+        expect(core_token_text_intern_size_v1()).to_equal(first)
+        expect(core_token_text_intern_owner_scope_v1()).to_equal(0)
+        # Two lexers in one scope share the scope's table.
+        expect(transient_scope_begin()).to_equal(true)
+        val scope = transient_array_scope_identity_v1()
+        val _a = spellings(TOKEN_SOURCE)
+        val in_scope = core_token_text_intern_size_v1()
+        val _b = spellings(TOKEN_SOURCE)
+        val again = core_token_text_intern_size_v1()
+        val owner = core_token_text_intern_owner_scope_v1()
+        expect(transient_scope_end()).to_equal(true)
+        expect(owner).to_equal(scope)
+        expect(in_scope).to_equal(first)
+        expect(again).to_equal(first)
+        core_token_text_intern_reset()
+
+    it "uses the process dictionary while a scope is paused":
+        val other = spellings(OTHER_SOURCE)
+        val other_alone = interned_alone(OTHER_SOURCE)
+        expect(transient_scope_begin()).to_equal(true)
+        val _in_scope = spellings(TOKEN_SOURCE)
+        expect(transient_scope_pause()).to_equal(true)
+        val paused = spellings(OTHER_SOURCE)
+        val owner_paused = core_token_text_intern_owner_scope_v1()
+        val size_paused = core_token_text_intern_size_v1()
+        expect(transient_scope_end()).to_equal(true)
+        expect(paused).to_equal(other)
+        expect(owner_paused).to_equal(0)
+        expect(size_paused).to_equal(other_alone)
+        # Paused-born entries are process-lived: kept after the scope ends.
+        expect(spellings(OTHER_SOURCE)).to_equal(other)
+        expect(core_token_text_intern_size_v1()).to_equal(other_alone)
+        core_token_text_intern_reset()
+
+    it "follows a session allocation window inside a scope":
+        val plain = spellings(TOKEN_SOURCE)
+        val token_alone = interned_alone(TOKEN_SOURCE)
+        val session = transient_session_heap_begin_v1()
+        expect(session != 0u32).to_equal(true)
+        expect(transient_scope_begin()).to_equal(true)
+        val scope = transient_array_scope_identity_v1()
+        val _in_scope = spellings(TOKEN_SOURCE)
+        val owner_scope = core_token_text_intern_owner_scope_v1()
+        expect(transient_session_alloc_begin_v1()).to_equal(true)
+        val in_window = spellings(TOKEN_SOURCE)
+        val owner_window = core_token_text_intern_owner_scope_v1()
+        val size_window = core_token_text_intern_size_v1()
+        expect(transient_session_alloc_end_v1()).to_equal(true)
+        val _back = spellings(TOKEN_SOURCE)
+        val owner_back = core_token_text_intern_owner_scope_v1()
+        val size_back = core_token_text_intern_size_v1()
+        expect(transient_scope_end()).to_equal(true)
+        expect(transient_session_heap_end_v1(session)).to_equal(true)
+        expect(owner_scope).to_equal(scope)
+        expect(in_window).to_equal(plain)
+        expect(owner_window).to_equal(0 - (session as i64))
+        expect(size_window).to_equal(token_alone)
+        # Back in the scope: a new scope table, the session window's is not reused.
+        expect(owner_back).to_equal(scope)
+        expect(size_back).to_equal(token_alone)
+        core_token_text_intern_reset()

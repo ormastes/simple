@@ -1,0 +1,115 @@
+# Compatibility facade over the canonical explicit Git/path package add core.
+use std.cli.cli_util.{get_cli_args}
+use std.cli.log_modes.{parse_log_options, log_options_help}
+use app.pkg.add_manifest.{package_add_request}
+use app.pkg.install.{PackageInstallLayout, add_package_layout}
+use std.nogc_sync_mut.io_runtime.{cwd}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.log.{error}
+
+fn print_help():
+    print "Usage: simple add <alias> (--path=<dir> | --git=<url>) [options]"
+    print "Add and install an explicit Git/path dependency using the shared package core."
+    print "Prefers package.sdn/packages; otherwise simple.sdn/simple_modules."
+    print "Registry and version selectors are not supported by add yet."
+    print "  --branch=<name>  Git branch (default main); exclusive with --tag"
+    print "  --tag=<name>     Git tag"
+    print "  --dev            Add a development dependency"
+    for line in log_options_help(): print "  {line}"
+    print "  -h, --help       Show this help"
+
+fn _is_log_option(arg: text) -> bool:
+    arg == "--human" or arg == "--llm" or arg == "--json" or
+        arg == "--tui" or arg == "--stdout" or arg == "--quiet" or
+        arg == "--verbose" or arg == "--dots" or arg == "--count" or
+        arg == "--no-progress" or arg == "--log-mode" or arg == "--surface" or
+        arg == "--progress" or arg.starts_with("--log-mode=") or
+        arg.starts_with("--surface=") or arg.starts_with("--progress=")
+
+fn main() -> i64:
+    val supplied = get_cli_args()
+    val args = if supplied.len() > 0 and supplied[0] == "add": supplied[1:] else: supplied
+    val logs = parse_log_options(args)
+    if not logs.valid:
+        error("add", logs.error)
+        return 1
+    var name = ""
+    var git = ""
+    var path = ""
+    var branch = ""
+    var tag = ""
+    var is_dev = false
+    var quiet = false
+    var as_json = logs.log_mode == "json"
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--help" or arg == "-h":
+            print_help()
+            return 0
+        elif arg == "--dev": is_dev = true
+        elif arg == "--quiet": quiet = true
+        elif arg == "--json" or arg == "--log-mode=json": as_json = true
+        elif arg.starts_with("--path="):
+            if path != "" or arg.byte_len() == 7:
+                error("add", "Empty or repeated --path")
+                return 1
+            path = arg.substring(7)
+        elif arg.starts_with("--git="):
+            if git != "" or arg.byte_len() == 6:
+                error("add", "Empty or repeated --git")
+                return 1
+            git = arg.substring(6)
+        elif arg.starts_with("--branch="):
+            if branch != "" or arg.byte_len() == 9:
+                error("add", "Empty or repeated --branch")
+                return 1
+            branch = arg.substring(9)
+        elif arg.starts_with("--tag="):
+            if tag != "" or arg.byte_len() == 6:
+                error("add", "Empty or repeated --tag")
+                return 1
+            tag = arg.substring(6)
+        elif arg == "--log-mode" or arg == "--surface" or arg == "--progress":
+            if index + 1 >= args.len():
+                error("add", "Missing log option value")
+                return 1
+            index = index + 1
+        elif _is_log_option(arg): ()
+        elif arg.starts_with("-"):
+            error("add", "Unsupported argument: {arg}")
+            return 1
+        else:
+            if name != "":
+                error("add", "Specify exactly one package alias")
+                return 1
+            name = arg
+        index = index + 1
+    val request = match package_add_request(name, git, branch, tag, path, is_dev):
+        case Ok(value): value
+        case Err(reason):
+            error("add", reason)
+            return 1
+    val project = cwd()
+    var manifest = project + "/package.sdn"
+    var view = project + "/packages"
+    if not file_exists(manifest):
+        manifest = project + "/simple.sdn"
+        view = project + "/simple_modules"
+        if not file_exists(manifest):
+            error("add", "No SDN manifest; simple.toml requires migration to explicit SDN Git/path dependencies")
+            return 1
+    val layout = PackageInstallLayout(manifest_path: manifest,
+        lock_path: project + "/package.lock.sdn", view_path: view)
+    match add_package_layout(layout, request, quiet or as_json):
+        case Err(reason):
+            error("add", reason)
+            1
+        case Ok(summary):
+            if as_json:
+                print json_value_serialize(json_value_object_from([
+                    ("command", JsonValue.Str("add")), ("status", JsonValue.Str("ok")),
+                    ("name", JsonValue.Str(request.dependency.name)),
+                    ("count", JsonValue.Int(summary.names.len()))]))
+            0

@@ -1,0 +1,104 @@
+name: Cortex-M33 Bare-Metal Smoke
+
+on:
+  push:
+    branches: [main, master, develop, 'release/**']
+    paths:
+      - 'src/compiler/70.backend/baremetal/cortex_m33/**'
+      - 'src/os/kernel/arch/cortex_m33/**'
+      - 'src/compiler/**'
+      - 'src/compiler_rust/**'
+      - 'src/lib/nogc_async_mut_noalloc/**'
+      - 'scripts/bootstrap/bootstrap-from-scratch.sh'
+      - 'scripts/ci/install-selfhost-linux-llvm.shs'
+      - 'scripts/os/run_simpleos_cortex_m33_qemu.shs'
+      - 'scripts/os/build-cortex-m-policy-objects.shs'
+      - 'test/01_unit/scripts/cortex_m33_runner_phase_test.shs'
+      - '.github/workflows/baremetal-tests.yml'
+  pull_request:
+    types: [labeled]
+    branches: [main, master, develop, 'release/**']
+    paths:
+      - 'src/compiler/70.backend/baremetal/cortex_m33/**'
+      - 'src/os/kernel/arch/cortex_m33/**'
+      - 'src/compiler/**'
+      - 'src/compiler_rust/**'
+      - 'src/lib/nogc_async_mut_noalloc/**'
+      - 'scripts/bootstrap/bootstrap-from-scratch.sh'
+      - 'scripts/ci/install-selfhost-linux-llvm.shs'
+      - 'scripts/os/run_simpleos_cortex_m33_qemu.shs'
+      - 'scripts/os/build-cortex-m-policy-objects.shs'
+      - 'test/01_unit/scripts/cortex_m33_runner_phase_test.shs'
+      - '.github/workflows/baremetal-tests.yml'
+  schedule:
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cortex-m33-smoke:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    name: Cortex-M33 SimpleOS QEMU Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify runner phase refusal contract
+        run: sh test/01_unit/scripts/cortex_m33_runner_phase_test.shs
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          components: rustfmt, clippy
+      - name: Install board emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm
+      - name: Install pinned LLVM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/install-selfhost-linux-llvm.shs
+      - name: Produce source-matched self-hosted native compiler
+        env:
+          SIMPLE_NO_STUB_FALLBACK: "1"
+          SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS: "2"
+          SIMPLE_BOOTSTRAP_LIVE_TREE: "1"
+          SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
+        run: |
+          set -eu
+          STORAGE_ROOTS_REPO_ROOT="$PWD"
+          export STORAGE_ROOTS_REPO_ROOT
+          . scripts/lib/storage-roots.shs
+          storage_roots_init
+          bootstrap_root="$SIMPLE_WORKTREE_STORAGE_ROOT/build/bootstrap"
+          if sh scripts/bootstrap/bootstrap-from-scratch.sh \
+            --backend=llvm --mode=dynload --full-bootstrap \
+            --stop-after-stage2 --no-mcp --jobs=2; then
+            :
+          else
+            bootstrap_status=$?
+            fingerprint_error="$bootstrap_root/rust-authority-fingerprint-error.log"
+            if [ -f "$fingerprint_error" ]; then
+              sed -n '1,80p' "$fingerprint_error" >&2
+            fi
+            exit "$bootstrap_status"
+          fi
+          stage2="$(find "$bootstrap_root/stage2" -type f -name simple -print -quit)"
+          test -n "$stage2" && test -x "$stage2"
+          sha256sum "$stage2"
+          echo "SIMPLE_BIN=$stage2" >> "$GITHUB_ENV"
+      - name: Build smoke image
+        env:
+          SIMPLEOS_CM33_ELF: ${{ runner.temp }}/cortex-m33-smoke.elf
+        run: timeout 180s sh scripts/os/run_simpleos_cortex_m33_qemu.shs --build-only --smoke
+      - name: Run strict VM smoke
+        env:
+          SIMPLEOS_CM33_ELF: ${{ runner.temp }}/cortex-m33-smoke.elf
+        run: |
+          set -euo pipefail
+          timeout 30s sh scripts/os/run_simpleos_cortex_m33_qemu.shs --no-build --smoke | tee "$RUNNER_TEMP/cortex-m33-smoke.log"
+          grep -Fq '[qemu-smoke] selftest=pass' "$RUNNER_TEMP/cortex-m33-smoke.log"

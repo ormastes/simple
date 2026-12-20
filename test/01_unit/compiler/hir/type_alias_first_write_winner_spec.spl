@@ -1,0 +1,135 @@
+# Regression coverage for bug type_alias_swapped_winner_is_inert_2026-08-01 (20.hir):
+# SymbolKind.TypeAlias must be first-write-wins in SymbolTable.define_with_binding,
+# retain non-alias symbol kinds safely on collisions, and allow a module's own
+# type alias declaration to shadow a prebound foreign symbol.
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.frontend.parser_types_expr.{Type, TypeKind}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.type_aliases.*
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+fn fww_named_type(name: text) -> Type:
+    Type(kind: TypeKind.Named(name, []), span: Span.empty())
+
+fn fww_is_i64(kind: HirTypeKind) -> bool:
+    match kind:
+        case HirTypeKind.Int(bits, signed): bits == 64 and signed
+        case _: false
+
+fn fww_is_text(kind: HirTypeKind) -> bool:
+    match kind:
+        case HirTypeKind.Str: true
+        case _: false
+
+fn fww_is_bool(kind: HirTypeKind) -> bool:
+    match kind:
+        case HirTypeKind.Bool: true
+        case _: false
+
+fn fww_named_id(kind: HirTypeKind) -> i64:
+    match kind:
+        case HirTypeKind.Named(sym, _): sym.id
+        case _: -1
+
+fn fww_run_cross_import(first_mod: text, second_mod: text) -> (HirTypeKind, i64):
+    val src_a = "pub type HandleId = i64\n"
+    val src_b = "pub type HandleId = text\n"
+    var modules: Dict<text, ParserModule> = {}
+    modules["pkg.mod_a"] = parse_and_build_module(src_a, "pkg/mod_a.spl")
+    modules["pkg.mod_b"] = parse_and_build_module(src_b, "pkg/mod_b.spl")
+    val registry = module_surfaces_from_modules(modules, [
+        SourceFile(path: "pkg/mod_a.spl", content: src_a, module_name: "pkg.mod_a"),
+        SourceFile(path: "pkg/mod_b.spl", content: src_b, module_name: "pkg.mod_b")
+    ]).unwrap()
+    val lowering = hirlowering_for_module("consumer.spl", registry)
+    val idx_first = lowering.surface_index_for_name(first_mod)
+    val idx_second = lowering.surface_index_for_name(second_mod)
+    lowering.register_imported_symbol(idx_first, first_mod, "HandleId", "HandleId", Span.empty(), false)
+    lowering.register_imported_symbol(idx_second, second_mod, "HandleId", "HandleId", Span.empty(), false)
+    val winner = lowering.lower_named_kind("HandleId", [], Span.empty())
+    val qual_b = lowering.symbols.lookup_qualified_type_raw("pkg.mod_b", "HandleId")
+    (winner, qual_b)
+
+describe "HIR type alias first-write-wins and retained-kind safety":
+    it "keeps first-write-wins for SymbolKind.TypeAlias in SymbolTable":
+        var lowering = HirLowering.with_filename("alias_dup.spl")
+        val first_id = lowering.symbols.define("DupAlias", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("pkg.a"))
+        val second_id = lowering.symbols.define("DupAlias", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("pkg.b"))
+        expect(second_id.id).to_equal(first_id.id)
+        lowering.register_type_alias_template(first_id, fww_named_type("i64"), [], "pkg.a")
+        lowering.register_type_alias_template(second_id, fww_named_type("text"), [], "pkg.b")
+        expect(fww_is_i64(lowering.lower_named_kind("DupAlias", [], Span.empty()))).to_equal(true)
+        expect(lowering.symbols.symbols[first_id.id].defining_module ?? "").to_equal("pkg.a")
+
+    it "retains Class, Struct, and Function kinds when TypeAlias collides later":
+        var lowering = HirLowering.with_filename("kind_safety.spl")
+        val cls_id = lowering.symbols.define("ClsSym", SymbolKind.Class, nil, Span.empty(), Visibility.Public, false, Some("pkg.a"))
+        val cls_alias = lowering.symbols.define("ClsSym", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("pkg.b"))
+        expect(cls_alias.id).to_equal(cls_id.id)
+        lowering.register_type_alias_template(cls_alias, fww_named_type("i64"), [], "pkg.b")
+        expect(lowering.symbols.symbols[cls_id.id].kind == SymbolKind.Class).to_equal(true)
+        expect(lowering.type_alias_position(cls_id)).to_equal(-1)
+        expect(fww_named_id(lowering.lower_named_kind("ClsSym", [], Span.empty()))).to_equal(cls_id.id)
+
+        val str_id = lowering.symbols.define("StrSym", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, Some("pkg.a"))
+        val str_alias = lowering.symbols.define("StrSym", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("pkg.b"))
+        expect(str_alias.id).to_equal(str_id.id)
+        lowering.register_type_alias_template(str_alias, fww_named_type("text"), [], "pkg.b")
+        expect(lowering.symbols.symbols[str_id.id].kind == SymbolKind.Struct).to_equal(true)
+        expect(lowering.type_alias_position(str_id)).to_equal(-1)
+
+        val fn_id = lowering.symbols.define("FnSym", SymbolKind.Function, nil, Span.empty(), Visibility.Public, false, Some("pkg.a"))
+        val fn_alias = lowering.symbols.define("FnSym", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("pkg.b"))
+        expect(fn_alias.id).to_equal(fn_id.id)
+        lowering.register_type_alias_template(fn_alias, fww_named_type("bool"), [], "pkg.b")
+        expect(lowering.symbols.symbols[fn_id.id].kind == SymbolKind.Function).to_equal(true)
+        expect(lowering.type_alias_position(fn_id)).to_equal(-1)
+
+    it "preserves an earlier TypeAlias winner against a later Struct or Class":
+        var lowering = HirLowering.with_filename("alias_first.spl")
+        val alias_for_str = lowering.symbols.define("AliasWinS", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("pkg.a"))
+        lowering.register_type_alias_template(alias_for_str, fww_named_type("i64"), [], "pkg.a")
+        val late_struct = lowering.symbols.define("AliasWinS", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, Some("pkg.b"))
+        expect(late_struct.id).to_equal(alias_for_str.id)
+        expect(fww_is_i64(lowering.lower_named_kind("AliasWinS", [], Span.empty()))).to_equal(true)
+
+        val alias_for_cls = lowering.symbols.define("AliasWinC", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("pkg.a"))
+        lowering.register_type_alias_template(alias_for_cls, fww_named_type("text"), [], "pkg.a")
+        val late_class = lowering.symbols.define("AliasWinC", SymbolKind.Class, nil, Span.empty(), Visibility.Public, false, Some("pkg.b"))
+        expect(late_class.id == alias_for_cls.id).to_equal(false)
+        expect(fww_is_text(lowering.lower_named_kind("AliasWinC", [], Span.empty()))).to_equal(true)
+        expect(lowering.symbols.lookup_qualified_type_raw("pkg.b", "AliasWinC")).to_equal(late_class.id)
+
+    it "selects first imported divergent alias winner regardless of order":
+        val (ab_kind, qual_b) = fww_run_cross_import("pkg.mod_a", "pkg.mod_b")
+        expect(fww_is_i64(ab_kind)).to_equal(true)
+        expect(qual_b >= 0).to_equal(true)
+
+        val (ba_kind, qual_a) = fww_run_cross_import("pkg.mod_b", "pkg.mod_a")
+        expect(fww_is_text(ba_kind)).to_equal(true)
+        expect(qual_a >= 0).to_equal(true)
+
+    it "allows own module alias to shadow a prebound foreign alias without clobbering own class":
+        var lowering = HirLowering.with_filename("own_mod.spl")
+        lowering.use_explicit_semantic_policy()
+        val foreign_id = lowering.symbols.define("HandleId", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("foreign.spl"))
+        lowering.register_type_alias_template(foreign_id, fww_named_type("i64"), [], "foreign.spl")
+        val parsed = parse_and_build_module("type HandleId = bool\nclass OwnCls:\n    v: i64\ntype OwnCls = i64\n", "own_mod.spl")
+        lowering.declare_module_symbols(parsed)
+        expect(fww_is_bool(lowering.lower_named_kind("HandleId", [], Span.empty()))).to_equal(true)
+        val own_cls = lowering.symbols.lookup_or_invalid("OwnCls")
+        expect(own_cls.is_valid()).to_equal(true)
+        expect(lowering.symbols.symbols[own_cls.id].kind == SymbolKind.Class).to_equal(true)
+        expect(lowering.type_alias_position(own_cls)).to_equal(-1)
+        expect(lowering.errors.len()).to_equal(0)

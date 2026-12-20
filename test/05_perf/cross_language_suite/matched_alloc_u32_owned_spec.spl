@@ -1,0 +1,52 @@
+# A12 native sole-owner buffer lifecycle. Run positive witness on compiled
+# admitted runtime, not interpreter fallback.
+use std.spec.{describe, it, expect, step}
+use app.compiler_perf.matched_alloc_u32_owned.{matched_alloc_u32_owned}
+
+@unsafe(reason: "native ownership regression: begin ambient transient scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_begin() -> bool
+@unsafe(reason: "native ownership regression: pause ambient transient scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_pause() -> bool
+@unsafe(reason: "native ownership regression: end ambient transient scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_end() -> bool
+
+describe "A12 explicit-owned u32 lifecycle":
+    it "rejects invalid counts without allocating":
+        step("Check bounds before entering the allocation loop")
+        expect(matched_alloc_u32_owned(-1, true)).to_equal((0, false))
+        expect(matched_alloc_u32_owned(1000001, true)).to_equal((0, false))
+
+    it "requires actual compiled ownership and verifies release before success":
+        step("Run the native ownership witness; an interpreter fallback must refuse")
+        val (digest, released) = matched_alloc_u32_owned(17, true)
+        expect(released).to_equal(true)
+        expect(digest).to_equal(853125421)
+        step("Compare ordinary complete-task digest against same independent oracle")
+        val (ordinary, supported) = matched_alloc_u32_owned(17, false)
+        expect(supported).to_equal(true)
+        expect(ordinary).to_equal(853125421)
+
+    it "refuses active and paused ambient transient scopes before allocation":
+        step("Open real native scope; collect scalar refusal results before ending it")
+        var began = false
+        var paused = false
+        var ended = false
+        var active_refused = false
+        var paused_refused = false
+        unsafe(capabilities: [ffi]):
+            began = rt_transient_array_scope_begin()
+        if began:
+            val (active_digest, active_supported) = matched_alloc_u32_owned(17, true)
+            active_refused = active_digest == 0 and not active_supported
+            unsafe(capabilities: [ffi]):
+                paused = rt_transient_array_scope_pause()
+            if paused:
+                val (paused_digest, paused_supported) = matched_alloc_u32_owned(17, true)
+                paused_refused = paused_digest == 0 and not paused_supported
+            unsafe(capabilities: [ffi]):
+                ended = rt_transient_array_scope_end()
+        expect(began).to_equal(true)
+        expect(paused).to_equal(true)
+        expect(ended).to_equal(true)
+        expect(active_refused).to_equal(true)
+        expect(paused_refused).to_equal(true)

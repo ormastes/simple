@@ -1,0 +1,391 @@
+#![allow(primitive_api)] # Login agent tracks session timestamps, ports, exit codes, and remote flags
+# Caret Multi-Subscription Login Handoff State Machine Agent
+#
+# Drives interactive login handoff across `agy`, `kimi`, `codex`, and `claude`
+# without ever storing plaintext tokens or bypassing OAuth / CAPTCHA / HW-key
+# gates. Captures URL / localhost callback port / device code / HW-key hints
+# via `login_challenge_parse_output_v1`, prepares loopback SSH tunnel
+# suggestions for remote browser OAuth, queues user input cleanly, verifies
+# status check exit codes, updates `CaretSubscriptionStoreV1`, and builds
+# `auto_open_session_plan` for local/remote `smux` launch.
+
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
+    SubscriptionAuthModeV1,
+    LoginBrowserBackendV1,
+    LoginHandoffStateV1,
+    LoginChallengeV1,
+    LoginEnvVarV1,
+    LoginEnvPlanV1,
+    subscription_provider_name_v1,
+    subscription_env_plan_v1,
+    login_challenge_parse_output_v1
+}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+
+pub struct CaretLoginSessionV1:
+    sub_id: text
+    provider: ProviderCliProviderV1
+    state: LoginHandoffStateV1
+    state_history: [LoginHandoffStateV1]
+    env_plan: LoginEnvPlanV1
+    is_remote: bool
+    ssh_target: text
+    challenge: LoginChallengeV1
+    tunnel_suggestion: text
+    tunnel_local_port: i64
+    tunnel_remote_port: i64
+    queued_inputs: [text]
+    output_buffer: text
+    status_summary: text
+    smux_session: text
+    started_at_ms: i64
+    updated_at_ms: i64
+
+fn _is_terminal_login_state(state: LoginHandoffStateV1) -> bool:
+    (state == LoginHandoffStateV1.Authenticated or
+        state == LoginHandoffStateV1.Failed or
+        state == LoginHandoffStateV1.Cancelled)
+
+fn _is_safe_ssh_target(target: text) -> bool:
+    val t = target.trim()
+    if t.byte_len() < 1 or t.byte_len() > 256 or t.starts_with("-"):
+        return false
+    for byte in t.bytes():
+        if byte <= 32 or byte > 126:
+            return false
+        # Reject shell metacharacters.
+        if (byte == 34 or byte == 36 or byte == 38 or byte == 39 or
+                byte == 40 or byte == 41 or byte == 59 or byte == 60 or
+                byte == 62 or byte == 92 or byte == 96 or byte == 124):
+            return false
+    true
+
+fn _is_safe_user_input(input_text: text) -> bool:
+    if input_text.trim() == "" or input_text.byte_len() > 512:
+        return false
+    for byte in input_text.bytes():
+        if byte < 32 or byte > 126:
+            return false
+    true
+
+fn _is_safe_smux_name(name: text) -> bool:
+    if name.byte_len() < 1 or name.byte_len() > 128 or name.starts_with("-"):
+        return false
+    for byte in name.bytes():
+        val ok = ((byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or
+            (byte >= 97 and byte <= 122) or byte == 45 or byte == 95 or byte == 46)
+        if not ok:
+            return false
+    true
+
+fn _default_smux_session(provider: ProviderCliProviderV1, sub_id: text) -> text:
+    "caret-" + subscription_provider_name_v1(provider) + "-" + sub_id
+
+fn _append_bounded_output(prev: text, chunk: text) -> text:
+    val combined = if prev == "": chunk else: prev + "\n" + chunk
+    val max_len: i64 = 16384
+    if combined.byte_len() <= max_len:
+        return combined
+    val start = combined.byte_len() - max_len
+    combined.slice(start, combined.byte_len())
+
+fn _append_env_var(vars: [LoginEnvVarV1], name: text, value: text) -> [LoginEnvVarV1]:
+    var out: [LoginEnvVarV1] = []
+    var replaced = false
+    for entry in vars:
+        if entry.name == name:
+            out.push(LoginEnvVarV1(name: name, value: value))
+            replaced = true
+        else:
+            out.push(entry)
+    if not replaced:
+        out.push(LoginEnvVarV1(name: name, value: value))
+    out
+
+pub class CaretLoginAgentV1:
+    store: CaretSubscriptionStoreV1
+    sessions: [CaretLoginSessionV1]
+
+    static fn new(store: CaretSubscriptionStoreV1) -> CaretLoginAgentV1:
+        CaretLoginAgentV1(
+            store: store,
+            sessions: []
+        )
+
+    static fn create_for_path(store_path: text) -> Result<CaretLoginAgentV1, text>:
+        val store = CaretSubscriptionStoreV1.load_or_new(store_path)?
+        Ok(CaretLoginAgentV1.new(store))
+
+    fn _find_session_index(self, sub_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.sessions.len():
+            if self.sessions[i].sub_id == sub_id:
+                return i
+            i = i + 1
+        -1
+
+    fn find_session(self, sub_id: text) -> CaretLoginSessionV1?:
+        val idx = self._find_session_index(sub_id)
+        if idx < 0:
+            return None
+        Some(self.sessions[idx])
+
+    fn list_sessions(self) -> [CaretLoginSessionV1]:
+        self.sessions
+
+    me set_smux_session(sub_id: text, smux_session: text) -> Result<bool, text>:
+        if not _is_safe_smux_name(smux_session):
+            return Err("login-invalid-smux-session-name")
+        val idx = self._find_session_index(sub_id)
+        if idx < 0:
+            return Err("login-session-not-found:" + sub_id)
+        var sess = self.sessions[idx]
+        sess.smux_session = smux_session
+        self.sessions[idx] = sess
+        Ok(true)
+
+    me begin_login(
+        profile: SubscriptionProfileV1,
+        is_remote: bool,
+        ssh_target: text,
+        browser_hook_path: text,
+        now_ms: i64
+    ) -> Result<CaretLoginSessionV1, text>:
+        if now_ms < 0:
+            return Err("login-invalid-timestamp")
+        if is_remote and not _is_safe_ssh_target(ssh_target):
+            return Err("login-remote-ssh-target-invalid")
+        if not is_remote and ssh_target != "" and not _is_safe_ssh_target(ssh_target):
+            return Err("login-ssh-target-invalid")
+
+        val existing_idx = self._find_session_index(profile.sub_id)
+        if existing_idx >= 0 and not _is_terminal_login_state(self.sessions[existing_idx].state):
+            return Err("login-session-already-active:" + profile.sub_id)
+
+        val plan = subscription_env_plan_v1(profile, is_remote, browser_hook_path)?
+        val empty_challenge = LoginChallengeV1(
+            provider: profile.provider,
+            sub_id: profile.sub_id,
+            state: LoginHandoffStateV1.CapturingChallenge
+        )
+        val session = CaretLoginSessionV1(
+            sub_id: profile.sub_id,
+            provider: profile.provider,
+            state: LoginHandoffStateV1.CapturingChallenge,
+            state_history: [LoginHandoffStateV1.LaunchingCli, LoginHandoffStateV1.CapturingChallenge],
+            env_plan: plan,
+            is_remote: is_remote,
+            ssh_target: ssh_target.trim(),
+            challenge: empty_challenge,
+            tunnel_suggestion: "",
+            tunnel_local_port: 0,
+            tunnel_remote_port: 0,
+            queued_inputs: [],
+            output_buffer: "",
+            status_summary: "capturing_challenge",
+            smux_session: _default_smux_session(profile.provider, profile.sub_id),
+            started_at_ms: now_ms,
+            updated_at_ms: now_ms
+        )
+
+        if existing_idx >= 0:
+            self.sessions[existing_idx] = session
+        else:
+            self.sessions.push(session)
+
+        if self.store.find_profile(profile.sub_id).?:
+            val _st = self.store.update_profile_status(profile.sub_id, LoginHandoffStateV1.CapturingChallenge, now_ms)
+
+        Ok(session)
+
+    me ingest_cli_output(
+        sub_id: text,
+        output_chunk: text,
+        now_ms: i64
+    ) -> Result<CaretLoginSessionV1, text>:
+        if now_ms < 0:
+            return Err("login-invalid-timestamp")
+        val idx = self._find_session_index(sub_id)
+        if idx < 0:
+            return Err("login-session-not-found:" + sub_id)
+        var sess = self.sessions[idx]
+        if _is_terminal_login_state(sess.state):
+            return Err("login-session-already-terminal:" + sub_id)
+
+        sess.output_buffer = _append_bounded_output(sess.output_buffer, output_chunk)
+        val parsed = login_challenge_parse_output_v1(sess.provider, sub_id, sess.output_buffer)
+        sess.challenge = parsed
+
+        if parsed.state == LoginHandoffStateV1.AwaitingUserBrowser or parsed.state == LoginHandoffStateV1.AwaitingUserInput:
+            if sess.state != parsed.state:
+                sess.state = parsed.state
+                sess.state_history.push(parsed.state)
+
+        if sess.is_remote and parsed.callback_port > 0:
+            sess.tunnel_local_port = parsed.callback_port
+            sess.tunnel_remote_port = parsed.callback_port
+            val p_str = parsed.callback_port.to_string()
+            sess.tunnel_suggestion = "ssh -N -L 127.0.0.1:" + p_str + ":127.0.0.1:" + p_str + " " + sess.ssh_target
+
+        sess.status_summary = parsed.summary
+        sess.updated_at_ms = now_ms
+        self.sessions[idx] = sess
+
+        if self.store.find_profile(sub_id).?:
+            val _st = self.store.update_profile_status(sub_id, sess.state, now_ms)
+
+        Ok(sess)
+
+    me submit_user_input(
+        sub_id: text,
+        input_text: text,
+        now_ms: i64
+    ) -> Result<CaretLoginSessionV1, text>:
+        if now_ms < 0:
+            return Err("login-invalid-timestamp")
+        if not _is_safe_user_input(input_text):
+            return Err("login-invalid-user-input")
+        val idx = self._find_session_index(sub_id)
+        if idx < 0:
+            return Err("login-session-not-found:" + sub_id)
+        var sess = self.sessions[idx]
+        if _is_terminal_login_state(sess.state):
+            return Err("login-session-already-terminal:" + sub_id)
+        if sess.queued_inputs.len() >= 16:
+            return Err("login-input-queue-full")
+
+        sess.queued_inputs.push(input_text.trim())
+        sess.status_summary = "user_input_queued"
+        sess.updated_at_ms = now_ms
+        self.sessions[idx] = sess
+        Ok(sess)
+
+    me confirm_browser_complete(sub_id: text, now_ms: i64) -> Result<CaretLoginSessionV1, text>:
+        if now_ms < 0:
+            return Err("login-invalid-timestamp")
+        val idx = self._find_session_index(sub_id)
+        if idx < 0:
+            return Err("login-session-not-found:" + sub_id)
+        var sess = self.sessions[idx]
+        if _is_terminal_login_state(sess.state) or sess.state == LoginHandoffStateV1.Idle:
+            return Err("login-invalid-state-for-confirm:" + sub_id)
+
+        sess.state = LoginHandoffStateV1.VerifyingStatus
+        sess.state_history.push(LoginHandoffStateV1.VerifyingStatus)
+        sess.status_summary = "verifying_status"
+        sess.updated_at_ms = now_ms
+        self.sessions[idx] = sess
+
+        if self.store.find_profile(sub_id).?:
+            val _st = self.store.update_profile_status(sub_id, LoginHandoffStateV1.VerifyingStatus, now_ms)
+
+        Ok(sess)
+
+    me complete_status_check(
+        sub_id: text,
+        status_exit_code: i64,
+        status_output: text,
+        now_ms: i64
+    ) -> Result<CaretLoginSessionV1, text>:
+        if now_ms < 0:
+            return Err("login-invalid-timestamp")
+        val idx = self._find_session_index(sub_id)
+        if idx < 0:
+            return Err("login-session-not-found:" + sub_id)
+        var sess = self.sessions[idx]
+        if _is_terminal_login_state(sess.state) or sess.state == LoginHandoffStateV1.Idle:
+            return Err("login-invalid-state-for-status-check:" + sub_id)
+
+        val final_state = if status_exit_code == 0:
+            LoginHandoffStateV1.Authenticated
+        else:
+            LoginHandoffStateV1.Failed
+        val summary = if status_exit_code == 0:
+            "authenticated"
+        else:
+            "status_check_failed:exit=" + status_exit_code.to_string()
+
+        # Never retain raw status_output (may carry external session lines).
+        val _checked_len = status_output.byte_len()
+        sess.state = final_state
+        sess.state_history.push(final_state)
+        sess.status_summary = summary
+        sess.updated_at_ms = now_ms
+        self.sessions[idx] = sess
+
+        if self.store.find_profile(sub_id).?:
+            self.store.update_profile_status(sub_id, final_state, now_ms)?
+
+        Ok(sess)
+
+    fn auto_open_session_plan(
+        self,
+        store: CaretSubscriptionStoreV1,
+        sub_id: text,
+        extra_args: [text]
+    ) -> Result<LoginEnvPlanV1, text>:
+        if extra_args.len() > 32:
+            return Err("login-auto-open-too-many-args")
+        for arg in extra_args:
+            for byte in arg.bytes():
+                if byte == 0 or byte == 10 or byte == 13:
+                    return Err("login-auto-open-invalid-arg")
+
+        val profile = match store.find_profile(sub_id):
+            case Some(p): p
+            case None: return Err("subscription-not-found:" + sub_id)
+
+        val sess_opt = self.find_session(sub_id)
+        val sess_auth = match sess_opt:
+            case Some(s): s.state == LoginHandoffStateV1.Authenticated
+            case None: false
+        val store_auth = store.profile_status(sub_id) == LoginHandoffStateV1.Authenticated or profile.last_verified_at_ms > 0
+        if not (sess_auth or store_auth):
+            return Err("login-not-authenticated:" + sub_id)
+
+        val is_remote = match sess_opt:
+            case Some(s): s.is_remote
+            case None: false
+        val smux_session = match sess_opt:
+            case Some(s):
+                if s.smux_session != "": s.smux_session else: _default_smux_session(profile.provider, profile.sub_id)
+            case None:
+                _default_smux_session(profile.provider, profile.sub_id)
+
+        var plan = subscription_env_plan_v1(profile, is_remote, "")?
+        var next_vars = _append_env_var(plan.env_vars, "CARET_SUB_ID", profile.sub_id)
+        next_vars = _append_env_var(next_vars, "CARET_SUB_PROVIDER", plan.program)
+        next_vars = _append_env_var(next_vars, "CARET_SMUX_SESSION", smux_session)
+
+        Ok(LoginEnvPlanV1(
+            provider: plan.provider,
+            sub_id: plan.sub_id,
+            program: plan.program,
+            isolated_dir: plan.isolated_dir,
+            env_vars: next_vars,
+            passthrough_secret_env_names: plan.passthrough_secret_env_names,
+            login_argv: extra_args,
+            status_argv: plan.status_argv,
+            logout_argv: plan.logout_argv,
+            requires_tunnel: plan.requires_tunnel,
+            browser_backend: plan.browser_backend
+        ))
+
+    me cancel(sub_id: text) -> Result<CaretLoginSessionV1, text>:
+        val idx = self._find_session_index(sub_id)
+        if idx < 0:
+            return Err("login-session-not-found:" + sub_id)
+        var sess = self.sessions[idx]
+        if _is_terminal_login_state(sess.state):
+            return Err("login-session-already-terminal:" + sub_id)
+        sess.state = LoginHandoffStateV1.Cancelled
+        sess.state_history.push(LoginHandoffStateV1.Cancelled)
+        sess.status_summary = "cancelled"
+        self.sessions[idx] = sess
+        if self.store.find_profile(sub_id).?:
+            val _st = self.store.update_profile_status(sub_id, LoginHandoffStateV1.Cancelled, sess.updated_at_ms)
+        Ok(sess)
+
+export CaretLoginSessionV1, CaretLoginAgentV1

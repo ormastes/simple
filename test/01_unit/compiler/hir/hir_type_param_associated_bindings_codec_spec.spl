@@ -1,0 +1,48 @@
+# @req REQ-SSPEC-COMPILER
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_codec_support.{HirCodecWriter}
+use compiler.frontend.core.flat_pool_codec.{FlatPoolReader}
+use compiler.hir.generated.hir_codec.{hc_enc_hir_associated_binding, hc_enc_hir_type_param, hc_dec_hir_type_param}
+
+describe "Associated type equalities through the HIR cache":
+    it "preserves Iterator<Item=T> and the following unconstrained parameter":
+        val span = Span.empty()
+        val owner = SymbolId.new(41)
+        val bound = HirType(kind: HirTypeKind.Named(owner, []), span: span)
+        val target = HirType(kind: HirTypeKind.TypeParam("T", []), span: span)
+        val binding = HirAssociatedBinding(trait_symbol: owner, member: "Item", target: target)
+        val unit_type = HirType(kind: HirTypeKind.Unit, span: span)
+        val constrained = HirTypeParam(symbol: SymbolId.new(42), name: "I", bounds: [bound],
+            has_default: false, default: unit_type, span: span, associated_bindings: [binding])
+        val plain = HirTypeParam(symbol: SymbolId.new(43), name: "T", bounds: [],
+            has_default: false, default: unit_type, span: span)
+        var writer = HirCodecWriter.create()
+        hc_enc_hir_type_param(writer, constrained)
+        hc_enc_hir_type_param(writer, plain)
+        expect(writer.ok).to_equal(true)
+        var reader = FlatPoolReader.new(writer.finish())
+        val decoded = hc_dec_hir_type_param(reader)
+        val following = hc_dec_hir_type_param(reader)
+        expect(reader.ok).to_equal(true)
+        expect(decoded.associated_bindings.len()).to_equal(1)
+        val restored: HirAssociatedBinding = decoded.associated_bindings[0]
+        expect(restored.trait_symbol.id).to_equal(41)
+        expect(restored.member).to_equal("Item")
+        match restored.target.kind:
+            case TypeParam(name, bounds):
+                expect(name).to_equal("T")
+                expect(bounds.len()).to_equal(0)
+            case _:
+                fail("associated type target lost its generic parameter")
+        expect(following.name).to_equal("T")
+        expect(following.associated_bindings.len()).to_equal(0)
+
+    it "refuses a missing binding before reading its fields":
+        var writer = HirCodecWriter.create()
+        unsafe:
+            hc_enc_hir_associated_binding(writer, nil)
+        expect(writer.ok).to_equal(false)
+        expect(writer.failure_kind).to_equal("unsupported")

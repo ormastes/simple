@@ -1,0 +1,214 @@
+# Strict Host-Default Static vs Highly-Dynloadable Provider Admission Policy.
+# Enforces that only host-default native AOT runs statically resident; every other
+# provider/target/role requires an explicit plugin_path and non-bridge-projected
+# provider-attested descriptor.
+
+#![allow(primitive_api)]
+# reason: Pure c-common policy verdict over backend plugin requests, descriptors, and residency contracts.
+
+use std.common.rt_base.codegen_contracts_v1.{
+    HostDefaultBinaryTargetV1, CodegenLoadResidencyV1, CodegenResidencyDecisionV1,
+    classify_codegen_residency_v1, codegen_load_residency_name_v1
+}
+use compiler.common.backend_plugin.model.{
+    BACKEND_PLUGIN_ABI_VERSION_V1,
+    BackendRole, BackendCapability, BackendCapabilityAttestationKindV2,
+    BackendPluginRequestV1, BackendPluginDescriptorV1,
+    backend_plugin_is_bridge_projected_v2, backend_plugin_is_provider_attested_v2
+}
+use compiler.common.backend_plugin.receipt.{
+    BackendPluginError, BackendProviderReceipt,
+    validate_backend_plugin_request, admit_backend_plugin_descriptor
+}
+
+pub struct DynloadAdmissionVerdictV1:
+    ok: bool
+    residency: CodegenLoadResidencyV1
+    error_opt: BackendPluginError?
+    receipt_opt: BackendProviderReceipt?
+    reason: text
+
+fn _request_has_capability_v1(request: BackendPluginRequestV1, target_cap: BackendCapability) -> bool:
+    for cap in request.required_capabilities:
+        if cap == target_cap:
+            return true
+    false
+
+fn _is_gpu_provider_name_v1(name: text) -> bool:
+    name == "cuda" or name == "vulkan" or name == "opencl" or name == "hip"
+
+fn _is_source_emit_provider_name_v1(name: text) -> bool:
+    (name == "wasm" or name == "c" or name == "lua" or
+        name == "vhdl" or name == "lean" or name == "byl")
+
+fn _target_matches_host_v1(host_default: HostDefaultBinaryTargetV1, target_name: text) -> bool:
+    if target_name == "host" or target_name == "native":
+        return true
+    if target_name == host_default.host_arch or target_name == host_default.default_target_triple:
+        return true
+    false
+
+pub fn classify_backend_request_residency_v1(
+    host_default: HostDefaultBinaryTargetV1,
+    request: BackendPluginRequestV1
+) -> CodegenResidencyDecisionV1:
+    val requires_gpu = (_is_gpu_provider_name_v1(request.backend_name) or
+        _request_has_capability_v1(request, BackendCapability.GpuEmit))
+    val requires_source = (_is_source_emit_provider_name_v1(request.backend_name) or
+        _request_has_capability_v1(request, BackendCapability.SourceEmit))
+    val requires_cross = (_request_has_capability_v1(request, BackendCapability.CrossTarget) or
+        not _target_matches_host_v1(host_default, request.target))
+    classify_codegen_residency_v1(
+        host_default,
+        request.backend_name,
+        request.target,
+        request.role.name(),
+        requires_gpu,
+        requires_source,
+        requires_cross
+    )
+
+fn _host_static_default_receipt_v1(
+    host_default: HostDefaultBinaryTargetV1,
+    request: BackendPluginRequestV1
+) -> BackendProviderReceipt:
+    val effective_cpu = if request.cpu == "": "generic" else: request.cpu
+    BackendProviderReceipt(
+        provider_identity: "native",
+        provider_version: "builtin-host-static-v1",
+        build_id: "host-static-" + host_default.default_target_triple,
+        abi_version: BACKEND_PLUGIN_ABI_VERSION_V1,
+        mir_abi_digest: request.mir_abi_digest,
+        target: request.target,
+        features: request.features,
+        role: request.role,
+        optimization: request.optimization,
+        plugin_path_policy: "builtin-host-static",
+        cpu: effective_cpu,
+        feature_acceptance: BackendCapabilityAttestationKindV2.ConfirmedBaseline,
+        accepted_features: []
+    )
+
+fn _reject_verdict_v1(
+    residency: CodegenLoadResidencyV1,
+    err: BackendPluginError
+) -> DynloadAdmissionVerdictV1:
+    DynloadAdmissionVerdictV1(
+        ok: false,
+        residency: residency,
+        error_opt: Some(err),
+        receipt_opt: None,
+        reason: err.diagnostic()
+    )
+
+pub fn admit_highly_dynloadable_request_v1(
+    host_default: HostDefaultBinaryTargetV1,
+    request: BackendPluginRequestV1,
+    descriptor_opt: BackendPluginDescriptorV1?,
+    strict_dynload_policy: bool
+) -> DynloadAdmissionVerdictV1:
+    val decision = classify_backend_request_residency_v1(host_default, request)
+    match validate_backend_plugin_request(request):
+        case Err(err):
+            return _reject_verdict_v1(decision.residency, err)
+        case Ok(_):
+            pass
+
+    val is_host_static = match decision.residency:
+        case CodegenLoadResidencyV1.HostDefaultStaticResident: true
+        case CodegenLoadResidencyV1.DynloadRequired: false
+
+    if not strict_dynload_policy:
+        if val desc = descriptor_opt:
+            match admit_backend_plugin_descriptor(request, desc):
+                case Err(err):
+                    return _reject_verdict_v1(decision.residency, err)
+                case Ok(receipt):
+                    return DynloadAdmissionVerdictV1(
+                        ok: true,
+                        residency: decision.residency,
+                        error_opt: None,
+                        receipt_opt: Some(receipt),
+                        reason: "admitted descriptor under permissive policy (" + codegen_load_residency_name_v1(decision.residency) + ")"
+                    )
+        return DynloadAdmissionVerdictV1(
+            ok: true,
+            residency: decision.residency,
+            error_opt: None,
+            receipt_opt: Some(_host_static_default_receipt_v1(host_default, request)),
+            reason: "admitted under permissive policy"
+        )
+
+    if is_host_static:
+        if val desc = descriptor_opt:
+            match admit_backend_plugin_descriptor(request, desc):
+                case Err(err):
+                    return _reject_verdict_v1(decision.residency, err)
+                case Ok(receipt):
+                    return DynloadAdmissionVerdictV1(
+                        ok: true,
+                        residency: decision.residency,
+                        error_opt: None,
+                        receipt_opt: Some(receipt),
+                        reason: "admitted host-default static resident native provider with descriptor"
+                    )
+        if request.has_plugin_path:
+            return _reject_verdict_v1(
+                decision.residency,
+                BackendPluginError.ProviderRejected(
+                    "explicit plugin_path on host-default native requires provider-attested descriptor"
+                )
+            )
+        return DynloadAdmissionVerdictV1(
+            ok: true,
+            residency: decision.residency,
+            error_opt: None,
+            receipt_opt: Some(_host_static_default_receipt_v1(host_default, request)),
+            reason: "admitted built-in host-default static native provider"
+        )
+
+    # DynloadRequired under strict_dynload_policy:
+    if not request.has_plugin_path:
+        return _reject_verdict_v1(
+            decision.residency,
+            BackendPluginError.ProviderRejected(
+                "strict dynload policy refuses built-in static admission for non-host-default provider: " + request.backend_name + " (" + request.target + ")"
+            )
+        )
+    match descriptor_opt:
+        case None:
+            return _reject_verdict_v1(
+                decision.residency,
+                BackendPluginError.ProviderRejected(
+                    "strict dynload policy requires provider-supplied attested descriptor for " + request.backend_name
+                )
+            )
+        case Some(desc):
+            if backend_plugin_is_bridge_projected_v2(desc):
+                return _reject_verdict_v1(
+                    decision.residency,
+                    BackendPluginError.ProviderRejected(
+                        "strict dynload policy rejects synthetic bridge-projected descriptor"
+                    )
+                )
+            if not backend_plugin_is_provider_attested_v2(desc):
+                return _reject_verdict_v1(
+                    decision.residency,
+                    BackendPluginError.ProviderRejected(
+                        "strict dynload policy requires provider-attested descriptor for dynloadable backend"
+                    )
+                )
+            match admit_backend_plugin_descriptor(request, desc):
+                case Err(err):
+                    return _reject_verdict_v1(decision.residency, err)
+                case Ok(receipt):
+                    return DynloadAdmissionVerdictV1(
+                        ok: true,
+                        residency: decision.residency,
+                        error_opt: None,
+                        receipt_opt: Some(receipt),
+                        reason: "admitted dynloadable provider: " + request.backend_name + " (" + request.target + ")"
+                    )
+
+export DynloadAdmissionVerdictV1
+export classify_backend_request_residency_v1, admit_highly_dynloadable_request_v1

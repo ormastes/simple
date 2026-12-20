@@ -1,0 +1,121 @@
+"""
+# Bare-Metal Build Checks
+
+Verifies that the checked-in bare-metal build path has a real compile pipeline
+and that the ARM support files can be linked into a valid ELF on hosts with the
+required LLVM tools installed.
+"""
+
+use app.io.{shell}
+use std.spec.{describe, it, expect, fail, skip}
+use compiler.driver.driver_source_llvm_ir.{compile_source_to_llvm_ir}
+use compiler.backend.llvm_target.{llvm_explicit_codegen_target, llvm_explicit_target_config}
+use compiler.backend.backend_types.{CodegenTarget}
+
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+fn command_available(cmd: text) -> bool:
+    val result = shell("command -v {cmd} >/dev/null 2>&1")
+    result.exit_code == 0
+
+fn cleanup_tmpdir(tmpdir: text):
+    if tmpdir != "":
+        shell("rm -rf '{tmpdir}' >/dev/null 2>&1 || true")
+
+fn arm_minimal_link_status() -> text:
+    if not command_available("clang"):
+        return "skip: clang unavailable"
+    if not command_available("llc"):
+        return "skip: llc unavailable"
+    if not command_available("ld.lld"):
+        return "skip: ld.lld unavailable"
+    if not command_available("llvm-readobj"):
+        return "skip: llvm-readobj unavailable"
+    if not command_available("llvm-objdump"):
+        return "skip: llvm-objdump unavailable"
+
+    val tmpdir = shell("mktemp -d").stdout.trim()
+    if tmpdir == "":
+        return "blocked: mktemp failed"
+
+    val ir_path = "{tmpdir}/minimal.ll"
+    val elf_path = "{tmpdir}/kernel.elf"
+    # Link the production C CRT. The fixture supplies a user main and the
+    # no-op thread/argument hooks of an otherwise freestanding program.
+    val ir = "; ModuleID = 'minimal'\n" +
+        "target triple = \"armv7m-none-eabi\"\n\n" +
+        "define i64 @__simple_main() {\n" +
+        "entry:\n" +
+        "  ret i64 0\n" +
+        "}\n" +
+        "define void @spl_thread_init() { ret void }\n" +
+        "define void @spl_init_args(i32 %argc, ptr %argv) { ret void }\n" +
+        "define i32 @main(i32 %argc, ptr %argv) {\n" +
+        "  %status = call i64 @__simple_main()\n" +
+        "  %exit_code = trunc i64 %status to i32\n" +
+        "  ret i32 %exit_code\n" +
+        "}\n"
+
+    if not rt_file_write_text(ir_path, ir):
+        cleanup_tmpdir(tmpdir)
+        return "blocked: failed to write temporary LLVM IR"
+
+    val c_flags = "clang --target=armv7m-none-eabi -mcpu=cortex-m4 -mthumb " +
+        "-ffreestanding -fno-builtin -fdata-sections -ffunction-sections -fno-stack-protector -fno-exceptions -c "
+    val cmd = "clang --target=armv7m-none-eabi -mcpu=cortex-m4 -mthumb -x assembler-with-cpp -c " +
+        "src/compiler/70.backend/baremetal/arm/crt0.s -o '{tmpdir}/crt0.o' && " +
+        c_flags + "src/runtime/startup/baremetal/runtime_minimal.c -o '{tmpdir}/runtime_minimal.o' && " +
+        c_flags + "src/runtime/startup/baremetal/crt_baremetal.c -o '{tmpdir}/crt_baremetal.o' && " +
+        c_flags + "src/runtime/startup/common/crt_common.c -o '{tmpdir}/crt_common.o' && " +
+        "llc --filetype=obj --relocation-model=static -mtriple armv7m-none-eabi " +
+        "'{ir_path}' -o '{tmpdir}/minimal.o' -mcpu=cortex-m4 -mattr=+thumb2 && " +
+        "ld.lld -T src/compiler/70.backend/baremetal/arm/linker.ld -nostdlib " +
+        "--entry=reset_handler --gc-sections " +
+        "--defsym=__init_array_start=0 --defsym=__init_array_end=0 " +
+        "--defsym=__fini_array_start=0 --defsym=__fini_array_end=0 " +
+        "'{tmpdir}/crt0.o' '{tmpdir}/runtime_minimal.o' '{tmpdir}/crt_baremetal.o' " +
+        "'{tmpdir}/crt_common.o' '{tmpdir}/minimal.o' -o '{elf_path}' && " +
+        "llvm-readobj -h '{elf_path}' && llvm-objdump -t '{elf_path}'"
+
+    val run = shell(cmd)
+    val output = (run.stdout + run.stderr).trim()
+    cleanup_tmpdir(tmpdir)
+
+    if run.exit_code != 0:
+        if output == "":
+            return "blocked: arm minimal link command failed without output"
+        return "blocked: {output}"
+
+    val has_machine = output.contains("Machine: EM_ARM")
+    val has_reset = output.contains("reset_handler")
+    val has_start = output.contains("__spl_start_bare")
+    val has_main = output.contains("__simple_main")
+    if has_machine and has_reset and has_start and has_main:
+        return "ok"
+
+    "blocked: arm link output missing expected symbols"
+
+describe "Bare-metal build readiness":
+    it "compiles an actual Simple entry into ARM bare-metal LLVM IR":
+        val target = "armv7-unknown-none"
+        val bundle = compile_source_to_llvm_ir("test/fixtures/compiler/source_llvm_ir/answer_7.spl", target, true)
+        if not bundle.is_success():
+            fail(bundle.error)
+            return
+        expect(bundle.bare_metal).to_equal(true)
+        expect(bundle.target_triple).to_equal(target)
+        expect(bundle.module_irs.join("\n")).to_contain("target triple = \"armv7-unknown-none\"")
+        expect(bundle.module_irs.join("\n")).to_contain("define ")
+
+    it "selects ARM, RISC-V32 and x86_64 LLVM targets and rejects hosted mode":
+        expect(llvm_explicit_codegen_target("armv7-unknown-none").unwrap()).to_equal(CodegenTarget.Arm)
+        expect(llvm_explicit_codegen_target("riscv32-unknown-none").unwrap()).to_equal(CodegenTarget.Riscv32)
+        expect(llvm_explicit_codegen_target("x86_64-unknown-none").unwrap()).to_equal(CodegenTarget.X86_64)
+        expect(llvm_explicit_target_config("riscv32-unknown-none", false).is_err()).to_equal(true)
+
+    it "links a minimal ARM bare-metal ELF with the checked-in support files":
+        val status = arm_minimal_link_status()
+        if status.starts_with("skip:"):
+            skip("links a minimal ARM bare-metal ELF with the checked-in support files", status)
+            return
+        expect(status).to_equal("ok")

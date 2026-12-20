@@ -1,0 +1,251 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (Option A, slices S1/S2)
+# bug: doc/08_tracking/bug/seed_jit_annotated_array_let_never_freed_2026-12-05.md (todo 878)
+#
+# `dst.write_span(src, dst_off, src_off, count)` on an array receiver copies
+# elements out of `src` and keeps no reference to it. A scalar-array local or
+# parameter passed as that source is therefore only lent. Before todo 878 the
+# source counted as a keeping use: a method that wrote its `span` parameter
+# with `write_span` was summarized as keeping it, so a caller's `[c; n]` span
+# was never released (368 B per call for the 46-pixel rect of the software
+# backend's `draw_rect_filled`).
+#
+# Positive examples: 1,000 calls leave at most 2 live arrays and perform at
+# least 1,000 frees, and the destination holds the written values. Negative
+# examples: the source is also stored, returned, or handed to a user-defined
+# `write_span` that keeps it, so 1,000 calls still hold at least 1,000 arrays
+# and every holder reads its own values after the allocator is churned.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+extern fn rt_heap_free_count() -> i64
+
+val HEAP_KIND_ARRAY: i64 = 2
+
+var g_keep: [u32] = [0u32]
+
+fn live_arrays() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+
+# Reuses freed blocks with other values, so a read of a wrongly freed buffer
+# shows different bytes.
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = [7u32; 46]
+        acc = acc + (junk[45] as i64)
+        k = k + 1
+    acc
+
+class Surface:
+    buf: [u32]
+    width: i64
+
+    # Writes `span[0, count)` to `rows` rows. `span` is only read.
+    me put_rows(span: [u32], rows: i64, count: i64):
+        var row = 0
+        while row < rows:
+            self.buf.write_span(span, row * self.width, 0, count)
+            row = row + 1
+
+    me fill(color: u32, rows: i64, count: i64):
+        val span = [color; count]
+        self.put_rows(span, rows, count)
+
+    # The taken-surface form: the receiver is a local.
+    me put_rows_taken(span: [u32], rows: i64, count: i64):
+        var surface = self.buf
+        self.buf = []
+        var row = 0
+        while row < rows:
+            surface.write_span(span, row * self.width, 0, count)
+            row = row + 1
+        self.buf = surface
+
+    me fill_taken(color: u32, rows: i64, count: i64):
+        val span = [color; count]
+        self.put_rows_taken(span, rows, count)
+
+    me fill_and_keep(color: u32, count: i64):
+        val span = [color; count]
+        self.put_rows(span, 1, count)
+        g_keep = span
+
+# A user type whose own `write_span` keeps its source.
+class Keeper:
+    kept: [[u32]]
+
+    me write_span(src: [u32], dst_off: i64, src_off: i64, count: i64) -> i64:
+        self.kept.push(src)
+        count
+
+fn new_surface() -> Surface:
+    Surface(buf: [0u32; 256], width: 64)
+
+# ---- positive ------------------------------------------------------------------
+
+fn p_direct(c: u32) -> i64:
+    var dst = [0u32; 64]
+    val span = [c; 46]
+    dst.write_span(span, 8, 0, 46)
+    (dst[8] as i64) + (dst[53] as i64) + (dst[54] as i64)
+
+fn p_two_sources(c: u32) -> i64:
+    var dst = [0u32; 64]
+    val head = [c; 8]
+    val tail = [c + 1u32; 8]
+    dst.write_span(head, 0, 0, 8)
+    dst.write_span(tail, 8, 0, 8)
+    (dst[7] as i64) + (dst[8] as i64)
+
+fn lend_span(dst: [u32], span: [u32], count: i64) -> i64:
+    dst.write_span(span, 0, 0, count)
+    (dst[0] as i64) + span.len()
+
+fn p_free_fn(c: u32) -> i64:
+    val dst = [0u32; 64]
+    val span = [c; 46]
+    lend_span(dst, span, 46)
+
+# ---- negative ------------------------------------------------------------------
+
+fn n_returned(c: u32) -> [u32]:
+    var dst = [0u32; 64]
+    val span = [c; 46]
+    dst.write_span(span, 0, 0, 46)
+    span
+
+fn n_user_write_span(k: Keeper, c: u32) -> i64:
+    val span = [c; 4]
+    k.write_span(span, 0, 0, 4)
+
+describe "JIT block-end array release: write_span source is a lend (todo 878)":
+    it "a method that writes its span parameter with write_span only borrows it":
+        step("Verify: the caller's [c; n] span is released and the rows are written")
+        var s = new_surface()
+        s.fill(1u32, 2, 46)
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var i = 0
+        while i < 1000:
+            s.fill((i + 2) as u32, 3, 46)
+            i = i + 1
+        expect(s.buf[0] as i64).to_equal(1001)
+        expect(s.buf[64 + 45] as i64).to_equal(1001)
+        expect(s.buf[128 + 45] as i64).to_equal(1001)
+        expect(s.buf[46] as i64).to_equal(0)
+        expect(s.buf[192] as i64).to_equal(0)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "the taken-surface form with a local receiver":
+        step("Verify: the span is released and the surface keeps the values")
+        var s = new_surface()
+        s.fill_taken(1u32, 2, 46)
+        val before = live_arrays()
+        var i = 0
+        while i < 1000:
+            s.fill_taken((i + 2) as u32, 2, 46)
+            i = i + 1
+        expect(s.buf.len()).to_equal(256)
+        expect(s.buf[64 + 45] as i64).to_equal(1001)
+        expect(s.buf[128] as i64).to_equal(0)
+        # `self.buf = []` leaves one placeholder per call (todo 611/878);
+        # the span itself must not add a second array per call.
+        expect(live_arrays() - before <= 1002).to_equal(true)
+
+    it "a local passed straight to write_span on a local receiver":
+        step("Verify: the source is released; the written destination is the one array left per call")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_direct(3u32)
+            i = i + 1
+        expect(acc).to_equal(6000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "two sources written to one destination":
+        step("Verify: both sources are released")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_two_sources(5u32)
+            i = i + 1
+        expect(acc).to_equal(11000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 2000).to_equal(true)
+
+    it "a free function that writes its span parameter with write_span":
+        step("Verify: the caller's span is released")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_free_fn(9u32)
+            i = i + 1
+        expect(acc).to_equal(55000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "negative: the span is stored in a global after the write":
+        step("Verify: the global reads the stored span after churn")
+        var s = new_surface()
+        var bad = 0
+        var i = 0
+        while i < 200:
+            s.fill_and_keep((i + 1) as u32, 46)
+            churn()
+            if g_keep.len() != 46 or (g_keep[0] as i64) != i + 1 or (g_keep[45] as i64) != i + 1:
+                bad = bad + 1
+            i = i + 1
+        expect(bad).to_equal(0)
+
+    it "negative: the span is returned after the write":
+        step("Verify: every returned span keeps its values")
+        var rows: [[u32]] = []
+        val before = live_arrays()
+        var i = 0
+        while i < 1000:
+            rows.push(n_returned((i + 1) as u32))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 1000:
+            if rows[j].len() != 46 or (rows[j][0] as i64) != j + 1 or (rows[j][45] as i64) != j + 1:
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "negative: a user-defined write_span that keeps its source":
+        step("Verify: the keeper reads every kept source after churn")
+        var k = Keeper(kept: [])
+        val before = live_arrays()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + n_user_write_span(k, (i + 1) as u32)
+            i = i + 1
+        churn()
+        expect(acc).to_equal(4000)
+        expect(k.kept.len()).to_equal(1000)
+        var bad = 0
+        var j = 0
+        while j < 1000:
+            if k.kept[j].len() != 4 or (k.kept[j][0] as i64) != j + 1 or (k.kept[j][3] as i64) != j + 1:
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+        expect(live_arrays() - before >= 1000).to_equal(true)

@@ -1,0 +1,144 @@
+# Purpose and audience: executable unit specification for the library-first STile V1/V2 typed frontend verifier.
+# @req REQ-STILE-TYPED-VERIFIER-V1
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use std.common.tile.stile_domain.{
+    parse_stile_kernel,
+    STILE_DIAG_SHAPE, STILE_DIAG_MASK, STILE_DIAG_ALIAS, STILE_DIAG_SYNC, STILE_DIAG_MEM, STILE_DIAG_CAP,
+    TileMemorySpace, TileSyncScope, TileBarrierOrder, TileMaskPolicy, TileComputePrecision,
+    TileDimSpec, TileBufferSpec, TileBarrierRule, TileKernelSpec, TileTargetCaps,
+    verify_stile_kernel_v1, verify_stile_target_caps_v1
+}
+
+fn _valid_gemm_spec() -> TileKernelSpec:
+    val dims = TileDimSpec.tile_2d(16, 16, 4, 4, 32, 32)
+    TileKernelSpec.create("tiled_gemm", dims, 128, 128)
+        .with_mask_policy(TileMaskPolicy.ExactMultiple, false)
+        .with_shared_mem(4096, 16)
+        .with_precision(TileComputePrecision.Fp32Accumulate)
+        .with_buffer(TileBufferSpec.global_ro("a", 2, 128, 128, 16))
+        .with_buffer(TileBufferSpec.global_ro("b", 2, 128, 128, 16))
+        .with_buffer(TileBufferSpec.global_rw("c", 4, 128, 128, 16))
+        .with_buffer(TileBufferSpec.shared_rw("tile_a", 2, 32, 32, 16))
+        .with_barrier(TileBarrierRule.block_acq_rel("tile_load_sync"))
+        .with_required_cap("tile.shared_mem")
+        .with_required_cap("tile.fp32_accum")
+
+fn _portable_target_caps() -> TileTargetCaps:
+    TileTargetCaps.new(
+        "portable.gpu.v1",
+        1024, 1024, 1024, 64,
+        49152,
+        128, 128,
+        16,
+        ["tile.shared_mem", "tile.fp32_accum", "tile.predicated_load"]
+    )
+
+describe "STile V1/V2 library-first typed frontend verifier":
+    it "admits a well-formed backend-agnostic kernel and matching target capabilities":
+        val spec = _valid_gemm_spec()
+        val res = verify_stile_kernel_v1(spec)
+        expect(res.admitted).to_equal(true)
+        expect(res.diagnostics.len()).to_equal(0)
+
+        val cap_res = verify_stile_target_caps_v1(spec, _portable_target_caps())
+        expect(cap_res.admitted).to_equal(true)
+        expect(cap_res.diagnostics.len()).to_equal(0)
+
+    it "rejects invalid thread/block/tile shapes and buffer strides (STILE-SHAPE-001)":
+        val bad_dims = TileDimSpec.tile_2d(0, 16, 4, 4, -8, 32)
+        val bad_buf = TileBufferSpec.new("x", TileMemorySpace.Global, 4, 16, 16, 8, 16, false, "")
+        val spec = TileKernelSpec.create("", bad_dims, 64, 64).with_buffer(bad_buf)
+        val res = verify_stile_kernel_v1(spec)
+        expect(res.admitted).to_equal(false)
+        expect(res.has_code(STILE_DIAG_SHAPE)).to_equal(true)
+
+    it "rejects unmasked non-divisible tails and missing explicit tail masks (STILE-MASK-002)":
+        val dims = TileDimSpec.tile_2d(16, 16, 2, 2, 32, 32)
+        val unmasked = TileKernelSpec.create("odd_tail", dims, 70, 64)
+            .with_mask_policy(TileMaskPolicy.ExactMultiple, false)
+        val res1 = verify_stile_kernel_v1(unmasked)
+        expect(res1.admitted).to_equal(false)
+        expect(res1.has_code(STILE_DIAG_MASK)).to_equal(true)
+
+        val missing_flag = TileKernelSpec.create("odd_tail_explicit", dims, 70, 64)
+            .with_mask_policy(TileMaskPolicy.ExplicitMask, false)
+        val res2 = verify_stile_kernel_v1(missing_flag)
+        expect(res2.admitted).to_equal(false)
+        expect(res2.has_code(STILE_DIAG_MASK)).to_equal(true)
+
+        val predicated = TileKernelSpec.create("odd_tail_ok", dims, 70, 64)
+            .with_mask_policy(TileMaskPolicy.PredicatedTail, true)
+        val res3 = verify_stile_kernel_v1(predicated)
+        expect(res3.admitted).to_equal(true)
+
+    it "rejects aliased mutable buffers and duplicate buffer names (STILE-ALIAS-003)":
+        val dims = TileDimSpec.tile_2d(16, 16, 1, 1, 16, 16)
+        val b1 = TileBufferSpec.new("in_buf", TileMemorySpace.Global, 4, 16, 16, 64, 16, false, "g0")
+        val b2 = TileBufferSpec.new("out_buf", TileMemorySpace.Global, 4, 16, 16, 64, 16, true, "g0")
+        val spec = TileKernelSpec.create("alias_kernel", dims, 16, 16)
+            .with_buffer(b1)
+            .with_buffer(b2)
+        val res = verify_stile_kernel_v1(spec)
+        expect(res.admitted).to_equal(false)
+        expect(res.has_code(STILE_DIAG_ALIAS)).to_equal(true)
+
+    it "rejects divergent, under-scoped, relaxed, or missing shared-memory barriers (STILE-SYNC-004)":
+        val dims = TileDimSpec.tile_2d(16, 16, 1, 1, 16, 16)
+        step("reject conditional barrier")
+        val cond_rule = TileBarrierRule.new("cond_sync", TileSyncScope.Block, TileBarrierOrder.AcqRel, true, true)
+        val spec_cond = TileKernelSpec.create("cond_barrier", dims, 16, 16)
+            .with_shared_mem(1024, 16)
+            .with_buffer(TileBufferSpec.shared_rw("s", 4, 16, 16, 16))
+            .with_barrier(cond_rule)
+        val res_cond = verify_stile_kernel_v1(spec_cond)
+        expect(res_cond.admitted).to_equal(false)
+        expect(res_cond.has_code(STILE_DIAG_SYNC)).to_equal(true)
+
+        step("reject warp-only barrier touching shared memory with relaxed ordering")
+        val weak_rule = TileBarrierRule.new("weak_sync", TileSyncScope.Warp, TileBarrierOrder.Relaxed, false, true)
+        val spec_weak = TileKernelSpec.create("weak_barrier", dims, 16, 16)
+            .with_shared_mem(1024, 16)
+            .with_buffer(TileBufferSpec.shared_rw("s", 4, 16, 16, 16))
+            .with_barrier(weak_rule)
+        val res_weak = verify_stile_kernel_v1(spec_weak)
+        expect(res_weak.admitted).to_equal(false)
+        expect(res_weak.has_code(STILE_DIAG_SYNC)).to_equal(true)
+
+    it "rejects shared memory overflow and non-power-of-two alignment (STILE-MEM-005)":
+        val dims = TileDimSpec.tile_2d(16, 16, 1, 1, 32, 32)
+        val spec = TileKernelSpec.create("mem_overflow", dims, 32, 32)
+            .with_shared_mem(512, 12)
+            .with_buffer(TileBufferSpec.shared_rw("s", 4, 32, 32, 16))
+            .with_barrier(TileBarrierRule.block_acq_rel("sync"))
+        val res = verify_stile_kernel_v1(spec)
+        expect(res.admitted).to_equal(false)
+        expect(res.has_code(STILE_DIAG_MEM)).to_equal(true)
+
+    it "rejects hardcoded concrete backends and mismatched hardware limits before lowering (STILE-CAP-006)":
+        val dims = TileDimSpec.tile_2d(16, 16, 1, 1, 32, 32)
+        val hardcoded = TileKernelSpec.create("bad_backend", dims, 32, 32)
+            .with_required_cap("cuda.tma")
+        val fe_res = verify_stile_kernel_v1(hardcoded)
+        expect(fe_res.admitted).to_equal(false)
+        expect(fe_res.has_code(STILE_DIAG_CAP)).to_equal(true)
+
+        step("refuse target lacking required abstract cap or smaller shared mem/threads")
+        val tiny_caps = TileTargetCaps.new(
+            "small.simd.v1",
+            128, 128, 128, 1,
+            1024,
+            16, 16,
+            32,
+            ["tile.shared_mem"]
+        )
+        val cap_res = verify_stile_target_caps_v1(_valid_gemm_spec(), tiny_caps)
+        expect(cap_res.admitted).to_equal(false)
+        expect(cap_res.has_code(STILE_DIAG_CAP)).to_equal(true)
+
+    it "preserves legacy parse_stile_kernel DSL-09 compatibility":
+        val legacy = parse_stile_kernel("legacy_copy", "compute.tile.ext.nvidia", "tile.load dst\n").unwrap()
+        expect(legacy.kernel_name).to_equal("legacy_copy")
+        expect(legacy.ops.len()).to_equal(1)

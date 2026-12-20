@@ -1,0 +1,233 @@
+# CapabilityGate — the enforcement point for the default-deny security model.
+#
+# This module provides the runtime enforcement functions that AOP advice
+# and business code use to check and enforce permissions. Every access
+# check flows through the PermissionResolver, which implements the
+# direct grant -> role-based -> DENY chain.
+
+use std.security.types.{SecurityContext, SecurityEvent, AuditEntry, AuditConfig}
+use std.security.audit_log.{log_security_event}
+use std.security.enforcement.capability.{Capability, CapabilityStore, parse_capability}
+use std.security.enforcement.resolver.{PermissionResolver, PermissionResult, is_granted}
+use std.common.contracts.security.authority_v1.{
+    ExecutionPermitV1, AuthorizationDenialV1, AuditDurabilityObligation,
+    PrincipalId, SessionId
+}
+
+# The enforcement gate combining resolver + audit integration.
+#
+# check_access returns a Result without logging; enforce also returns a Result
+# but is intended as the primary enforcement point; check_and_log adds
+# audit trail for both success and failure.
+class CapabilityGate:
+    resolver: PermissionResolver
+
+    # Create a gate with the given resolver.
+    static fn new(resolver: PermissionResolver) -> CapabilityGate:
+        CapabilityGate(resolver: resolver)
+
+    # Check whether the security context has the required capability.
+    #
+    # Returns Ok(()) if granted, Err with reason if denied.
+    # Does NOT log — use check_and_log for audited access checks.
+    fn check_access(ctx: SecurityContext, required: Capability) -> Result<(), text>:
+        self.check_access_with_roles(ctx, ctx.capabilities, required)
+
+    # Role-separated access check: keeps principal roles separate from capability strings.
+    fn check_access_with_roles(ctx: SecurityContext, roles: List<text>, required: Capability) -> Result<(), text>:
+        if not ctx.is_authenticated():
+            return Err("authentication required")
+
+        val validation = _validate_context_capabilities(ctx)
+        match validation:
+            Err(reason): return Err(reason)
+            Ok(_): pass_do_nothing
+
+        if _context_covers_capability(ctx, required):
+            return Ok(())
+
+        val result = self.resolver.resolve(ctx.user_id, required, roles)
+        if is_granted(result):
+            Ok(())
+        else:
+            match result:
+                Denied(reason): Err(reason)
+                _: Err("access denied")
+
+    # Admit an operation and issue an ExecutionPermitV1 bound to operation,
+    # resource, session generation, policy revision, expiry, and durability.
+    fn admit_operation(
+        ctx: SecurityContext,
+        roles: List<text>,
+        required: Capability,
+        operation: text,
+        resource: text,
+        session_generation: i64,
+        policy_revision: i64,
+        expiry_ms: i64,
+        now_ms: i64,
+        durability: AuditDurabilityObligation
+    ) -> Result<ExecutionPermitV1, AuthorizationDenialV1>:
+        if not ctx.is_authenticated():
+            return Err(AuthorizationDenialV1(
+                code: "UNAUTHENTICATED",
+                reason: "authentication required",
+                operation: operation,
+                resource: resource,
+                policy_revision: policy_revision
+            ))
+        if expiry_ms <= now_ms:
+            return Err(AuthorizationDenialV1(
+                code: "EXPIRED_PERMIT_REQUEST",
+                reason: "permit expiry must be in the future",
+                operation: operation,
+                resource: resource,
+                policy_revision: policy_revision
+            ))
+        val access = self.check_access_with_roles(ctx, roles, required)
+        match access:
+            Err(reason):
+                Err(AuthorizationDenialV1(
+                    code: "ACCESS_DENIED",
+                    reason: reason,
+                    operation: operation,
+                    resource: resource,
+                    policy_revision: policy_revision
+                ))
+            Ok(_):
+                Ok(ExecutionPermitV1(
+                    permit_id: "{ctx.session_id}:{session_generation}:{policy_revision}:{operation}",
+                    operation: operation,
+                    resource: resource,
+                    principal: PrincipalId(value: ctx.user_id),
+                    session_id: SessionId(value: ctx.session_id),
+                    session_generation: session_generation,
+                    policy_revision: policy_revision,
+                    expires_at_ms: expiry_ms,
+                    durability: durability
+                ))
+
+    # Enforce that the security context holds the required capability.
+    #
+    # Functionally identical to check_access — provided as a distinct
+    # entry point for semantic clarity in enforcement paths.
+    fn enforce(ctx: SecurityContext, required: Capability) -> Result<(), text>:
+        self.check_access(ctx, required)
+
+    # Check access and log the result to the audit trail.
+    #
+    # Logs AccessDenied or CapabilityDenied events on failure.
+    fn check_and_log(ctx: SecurityContext, required: Capability, config: AuditConfig) -> Result<(), text>:
+        val result = self.check_access(ctx, required)
+
+        match result:
+            Err(reason):
+                val event = SecurityEvent.AccessDenied(
+                    resource: required.to_string(),
+                    capability: required.to_string(),
+                    peer: ctx.peer_addr
+                )
+
+                val entry = AuditEntry.new(
+                    event: event,
+                    correlation_id: ctx.correlation_id,
+                    module_path: "security.enforcement.gate"
+                )
+
+                log_security_event(entry, config)
+                Err(reason)
+
+            Ok(_):
+                Ok(())
+
+# Validate all capability strings in a SecurityContext against parse_capability.
+#
+# Returns Err if ANY entry is malformed or unrecognised. Fail-closed: a context
+# containing a forged or invalid capability string is rejected entirely rather
+# than silently granting or skipping the bad entry.
+fn _validate_context_capabilities(ctx: SecurityContext) -> Result<(), text>:
+    var i = 0
+    while i < ctx.capabilities.len():
+        val cap_str = ctx.capabilities[i]
+        i = i + 1
+        val parsed = parse_capability(cap_str)
+        if parsed.is_err():
+            return Err("malformed capability in context: '{cap_str}'")
+    Ok(())
+
+fn _context_covers_capability(ctx: SecurityContext, required: Capability) -> bool:
+    var i = 0
+    while i < ctx.capabilities.len():
+        val cap_str = ctx.capabilities[i]
+        i = i + 1
+        match parse_capability(cap_str):
+            Ok(granted_cap):
+                if granted_cap.covers(required):
+                    return true
+            Err(_):
+                return false
+    false
+
+# Convenience: check capability by SecurityContext and text-format capability string.
+#
+# Uses directional containment (grant.covers(request)) over the context's
+# validated capabilities list.
+# Fail-closed: returns false if any capability string in the context or request is malformed.
+pub fn check_capability(ctx: SecurityContext, capability_str: text) -> bool:
+    """
+    Check capability from SecurityContext's text-based capabilities list.
+
+    Validates all capability strings in the context via parse_capability before
+    performing directional containment check. Returns false (deny) if any string is malformed.
+
+    sdoctest:
+        val ctx = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "s1",
+            user_id: "alice",
+            correlation_id: "c1",
+            capabilities: ["read:users", "write:posts"]
+        )
+        expect(check_capability(ctx, "read:users")).to_equal(true)
+        expect(check_capability(ctx, "admin:*")).to_equal(false)
+    """
+    enforce_permission(ctx, capability_str).is_ok()
+
+# Convenience: enforce a text-format capability, returning Err on denial.
+# Fail-closed: returns Err if any capability string in the context or request is malformed.
+pub fn enforce_permission(ctx: SecurityContext, capability_str: text) -> Result<(), text>:
+    """
+    Enforce permission using SecurityContext's text-based capabilities list.
+
+    Validates all capability strings in the context and the required capability
+    via parse_capability before checking directional containment. Returns Err (deny)
+    if any string is malformed or uncovered.
+
+    sdoctest:
+        val ctx = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "s1",
+            user_id: "alice",
+            correlation_id: "c1",
+            capabilities: ["read:users"]
+        )
+        expect(enforce_permission(ctx, "read:users").is_ok()).to_equal(true)
+        expect(enforce_permission(ctx, "admin:*").is_err()).to_equal(true)
+    """
+    if not ctx.is_authenticated():
+        return Err("authentication required")
+    val validation = _validate_context_capabilities(ctx)
+    match validation:
+        Err(message):
+            return Err(message)
+        Ok(_):
+            pass_do_nothing
+    val parsed_req = parse_capability(capability_str)
+    match parsed_req:
+        Err(message):
+            return Err("malformed required capability '{capability_str}': {message}")
+        Ok(required):
+            if _context_covers_capability(ctx, required):
+                Ok(())
+            else:
+                Err("capability '{capability_str}' not held by user '{ctx.user_id}'")

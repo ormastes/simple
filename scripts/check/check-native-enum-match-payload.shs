@@ -1,0 +1,166 @@
+#!/bin/sh
+# Regression gate for AOT (`--native` / LLVM) payload-bearing enum `match`.
+#
+# WHY THIS EXISTS: `bin/simple test` hard-defaults to the tree-walk interpreter
+# and has no AOT mode (TestIsolationMode has Native/Process/Safe/Container
+# variants but "Native" there means unsandboxed *process execution*, not the
+# LLVM AOT backend) -- so no `*_spec.spl` can ever observe this lane. Only a
+# script that actually drives `simple compile --native` can fence it.
+#
+# Bug: doc/08_tracking/bug/match_on_enum_native_lowering_status_2026-08-07.md
+# Fix (identifier payload bindings): doc/08_tracking/bug/native_match_enum_payload_binding_2026-08-11.md
+# Fix (guards + nested destructuring): same doc, updated 2026-08-11.
+#
+# Payload-FREE enum match, and payload-BEARING enum match with plain
+# identifier/wildcard bindings, `case ... if guard:` arms, and nested
+# tuple/array/struct destructuring INSIDE the payload (as long as every leaf
+# of that nesting is itself a plain identifier/wildcard) all compile and run
+# correctly under `--native`. Each case below asserts real per-variant /
+# per-guard dispatch (not "always take the first arm") via a negative control
+# baked into the fixture's own PASS/FAIL check.
+set -u
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+DEFAULT_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
+ROOT_DIR="${ROOT_DIR:-$DEFAULT_ROOT}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT_DIR=$2; shift 2 ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+[ -d "$ROOT_DIR" ] || { echo "ERROR — nothing was checked (missing root dir: $ROOT_DIR)"; exit 2; }
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
+
+SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
+[ -x "$SIMPLE_BINARY" ] || { echo "ERROR — nothing was checked (missing executable binary: $SIMPLE_BINARY)"; exit 2; }
+command -v timeout >/dev/null 2>&1 || { echo "ERROR — nothing was checked (missing required tool: timeout)"; exit 2; }
+
+FIXTURES="
+test/fixtures/native_enum_match_payload/payload_free.spl
+test/fixtures/native_enum_match_payload/main.spl
+test/fixtures/native_match_enum_payload/repro.spl
+test/fixtures/native_match_enum_payload/guard_repro.spl
+test/fixtures/native_match_enum_payload/nested_repro.spl
+test/fixtures/native_match_enum_payload/nested_struct_repro.spl
+"
+for req_fixture in $FIXTURES; do
+    [ -f "$req_fixture" ] || { echo "ERROR — nothing was checked (missing fixture: $req_fixture)"; exit 2; }
+done
+
+WORK_DIR="${WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/check-native-enum-match-payload.XXXXXX" 2>/dev/null || true)}"
+[ -n "$WORK_DIR" ] || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+mkdir -p "$WORK_DIR" || { echo "ERROR — nothing was checked (cannot create work dir: $WORK_DIR)"; exit 2; }
+trap 'rm -rf "$WORK_DIR"' EXIT HUP INT TERM
+
+fail=0
+fail_reason=""
+checked=0
+
+# Compile+run one fixture under --native, check exit status and compare stdout to $2.
+# $1 = fixture path, $2 = expected stdout, $3 = human label for messages.
+check_native_fixture() {
+    fixture="$1"
+    expected="$2"
+    label="$3"
+    bin="$WORK_DIR/$label"
+    log="$WORK_DIR/$label.log"
+    run_out="$WORK_DIR/$label.out"
+    compile_rc=0
+    env -u SIMPLE_BOOTSTRAP "$SIMPLE_BINARY" compile "$fixture" --native -o "$bin" >"$log" 2>&1 || compile_rc=$?
+    if [ "$compile_rc" -eq 126 ] || [ "$compile_rc" -eq 127 ]; then
+        echo "ERROR — nothing was checked (compiler failed to execute, rc=$compile_rc)"
+        exit 2
+    fi
+    if [ "$compile_rc" -ne 0 ]; then
+        sed -n '1,20p' "$log"
+        echo "INFO — $label: no longer compiles under --native (rc=$compile_rc)"
+        fail=$((fail + 1))
+        fail_reason="${fail_reason:+$fail_reason, }$label(compile rc=$compile_rc)"
+        return
+    fi
+    if [ ! -s "$bin" ] || [ ! -x "$bin" ]; then
+        echo "INFO — $label: compiled artifact missing or not executable: $bin"
+        fail=$((fail + 1))
+        fail_reason="${fail_reason:+$fail_reason, }$label(missing artifact)"
+        return
+    fi
+    run_rc=0
+    timeout 20 "$bin" >"$run_out" 2>>"$log" || run_rc=$?
+    if [ "$run_rc" -ne 0 ]; then
+        echo "INFO — $label: compiled binary exited non-zero (rc=$run_rc)"
+        fail=$((fail + 1))
+        fail_reason="${fail_reason:+$fail_reason, }$label(runtime rc=$run_rc)"
+        return
+    fi
+    actual="$(cat "$run_out")"
+    if [ "$actual" != "$expected" ]; then
+        echo "INFO — $label: --native output wrong"
+        echo "  expected: $expected"
+        echo "  actual:   $actual"
+        fail=$((fail + 1))
+        fail_reason="${fail_reason:+$fail_reason, }$label(output mismatch)"
+        return
+    fi
+    checked=$((checked + 1))
+}
+
+# --- Control: payload-free enum match must still compile and run correctly.
+check_native_fixture \
+    "test/fixtures/native_enum_match_payload/payload_free.spl" \
+    "$(printf 'kind-A\nkind-B\nkind-C')" \
+    "payload-free"
+
+# --- Payload-bearing, plain identifier bindings (fixed 2026-08-11).
+check_native_fixture \
+    "test/fixtures/native_enum_match_payload/main.spl" \
+    "$(printf 'kind-A\nkind-B\nkind-C\ncircle:2.5\nrect:3.0x4.0\npoint')" \
+    "payload-bearing-identifier"
+
+check_native_fixture \
+    "test/fixtures/native_match_enum_payload/repro.spl" \
+    "$(printf 'ok:42\nerr:boom\nPASS')" \
+    "payload-bearing-result"
+
+# --- Guarded arms (`case ... if cond:`). Fixture asserts per-value dispatch:
+# a big Ok(v) takes the guarded arm, a small Ok(v) falls through to the next
+# arm, and Err never matches either Ok arm — a guard that "always fires" or
+# "never fires" would flip one of these three outcomes.
+check_native_fixture \
+    "test/fixtures/native_match_enum_payload/guard_repro.spl" \
+    "$(printf 'big-ok:42\nsmall-ok:3\nerr:boom\nPASS')" \
+    "guarded-arm"
+
+# --- Nested tuple destructuring inside the payload (`Two((a, b))`). Fixture
+# checks both fields land in the right slot and the no-payload variant is
+# still reachable (negative control: a binder bug that always reads slot 0
+# would print "two:3,3" instead of "two:3,40").
+check_native_fixture \
+    "test/fixtures/native_match_enum_payload/nested_repro.spl" \
+    "$(printf 'two:3,40\nnone\nPASS')" \
+    "nested-tuple-payload"
+
+# --- Nested struct destructuring inside the payload (`Dot(Point { x: a, y: b })`).
+check_native_fixture \
+    "test/fixtures/native_match_enum_payload/nested_struct_repro.spl" \
+    "$(printf 'dot:7,9\nnowhere\nPASS')" \
+    "nested-struct-payload"
+
+if [ "$fail" -ne 0 ]; then
+    echo "FAIL — $fail of $((checked + fail)) native enum-match payload fixture(s) failed: $fail_reason"
+    exit 1
+fi
+
+if [ "$checked" -eq 0 ]; then
+    echo "ERROR — nothing was checked (0 fixtures processed)"
+    exit 2
+fi
+
+echo "PASS — $checked checked: native-build enum match payload-free, identifier-bound, guarded, and nested-destructured payloads all correct"

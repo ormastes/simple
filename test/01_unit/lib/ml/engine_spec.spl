@@ -1,0 +1,79 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# Training Engine Unit Tests
+# Feature: ML Training Engine
+# Category: ML, Training
+# Status: Active
+#
+# Exercises pure training loss functions, gradient control, TrainingHistory
+# tracking, LinearModel / compute_gradients, and async data pipeline prefetch_batches.
+
+use std.spec.*
+use std.spec.step
+use std.pure.tensor.{tensor_from_data}
+use std.pure.data.dataset.{ArrayDataset, LabeledDataset}
+use std.pure.training.{
+    mse_loss, mae_loss, compute_mse, LinearModel, compute_gradients,
+    no_grad_begin, no_grad_end, is_grad_enabled, TrainingHistory
+}
+use std.nogc_async_mut.ml.data_pipeline.{prefetch_batches}
+
+describe "Training Engine":
+    # @manual scenario evidence
+    it "computes exact MSE and MAE losses for predictions":
+        # @req REQ-SSPEC-LIB
+        step("Compute MSE and MAE between prediction and target tensors")
+        val pred = tensor_from_data([2.0, 4.0], [2])
+        val target = tensor_from_data([1.0, 2.0], [2])
+        expect(mse_loss(pred, target)).to_equal(2.5)
+        expect(compute_mse(pred, target)).to_equal(2.5)
+        expect(mae_loss(pred, target)).to_equal(1.5)
+
+    it "toggles gradient tracking state via no_grad_begin and no_grad_end":
+        # @req REQ-SSPEC-LIB
+        step("Disable gradient tracking, verify state, then restore it")
+        expect(is_grad_enabled()).to_equal(true)
+        no_grad_begin()
+        expect(is_grad_enabled()).to_equal(false)
+        no_grad_end()
+        expect(is_grad_enabled()).to_equal(true)
+
+    it "prefetches flat batches from an ArrayDataset":
+        # @req REQ-SSPEC-LIB
+        step("Prefetch two batches of size 2 from a 3-sample dataset")
+        val ds = ArrayDataset(data: [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+        val batches = prefetch_batches(ds, 2, 3)
+        expect(batches.len()).to_equal(2)
+        expect(batches[0].len()).to_equal(4)
+        expect(batches[0][0]).to_equal(1.0)
+        expect(batches[0][3]).to_equal(4.0)
+        expect(batches[1].len()).to_equal(2)
+        expect(batches[1][0]).to_equal(5.0)
+        expect(batches[1][1]).to_equal(6.0)
+
+    it "evaluates LinearModel predictions and analytical gradients":
+        # @req REQ-SSPEC-LIB
+        step("Compute LinearModel.predict and compute_gradients on y = 2x + 1")
+        val model = LinearModel(w: 0.0, b: 0.0)
+        expect(model.predict(3.0)).to_equal(0.0)
+        val fitted = LinearModel(w: 2.0, b: 1.0)
+        expect(fitted.predict(3.0)).to_equal(7.0)
+        val x = tensor_from_data([1.0, 2.0], [2])
+        val y = tensor_from_data([3.0, 5.0], [2])
+        val grads = compute_gradients(model, x, y)
+        # pred=[0,0], err=[-3,-5]: grad_w = 2*(-3*1 + -5*2)/2 = -13.0, grad_b = 2*(-3 + -5)/2 = -8.0
+        expect(grads.0).to_equal(-13.0)
+        expect(grads.1).to_equal(-8.0)
+
+    it "tracks epoch metrics in TrainingHistory":
+        # @req REQ-SSPEC-LIB
+        step("Record two epochs in TrainingHistory and verify stored history")
+        var history = TrainingHistory.create()
+        history.add_epoch(1, 0.8)
+        history.add_epoch(2, 0.3)
+        expect(history.epochs.len()).to_equal(2)
+        expect(history.losses[0]).to_equal(0.8)
+        expect(history.losses[1]).to_equal(0.3)
+        expect(history.get_final_loss()).to_equal(0.3)

@@ -1,0 +1,157 @@
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parser_has_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_types.{HirModule}
+
+fn narrow_slot_frontend_errors(source: text) -> [text]:
+    val file = "testdata/narrow_integer_slot_validation.spl"
+    val parsed = parse_full_frontend(source, file, "narrow_integer_slot_validation", Logger(level: 0))
+    if parser_has_errors():
+        return ["PARSE-FAILED"]
+    var lowering = HirLowering.with_filename(file)
+    val module: HirModule = lowering.lower_module(parsed)
+    var errors: [text] = []
+    for error in lowering.errors:
+        errors.push(error.message)
+    errors
+
+fn narrow_slot_cross_file_errors(defs_source: text, main_source: text) -> [text]:
+    val defs_ast = parse_full_frontend(defs_source, "app/defs.spl", "app.defs", Logger(level: 0))
+    if parser_has_errors():
+        return ["PARSE-FAILED-DEFS"]
+    val main_ast = parse_full_frontend(main_source, "app/main.spl", "app.main", Logger(level: 0))
+    if parser_has_errors():
+        return ["PARSE-FAILED-MAIN"]
+    var modules: Dict<text, Module> = {}
+    modules["app.defs"] = defs_ast
+    modules["app.main"] = main_ast
+    val sources = [
+        SourceFile(path: "app/defs.spl", content: defs_source, module_name: "app.defs"),
+        SourceFile(path: "app/main.spl", content: main_source, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val _module: HirModule = lowering.lower_module(main_ast)
+    var errors: [text] = []
+    for error in lowering.errors:
+        errors.push(error.message)
+    errors
+
+val receiver_method_source = "struct Meter:\n    value: i64\n\nimpl Meter:\n    fn sample(wide: u16, narrow: u8) -> i64:\n        self.value\n\nfn main() -> i64:\n    val meter = Meter(value: 0)\n"
+
+describe "mandatory contextual integer range validation":
+    it "checks written module and local slots before interpreting bodies":
+        step("Lower overflowing module, optional, and array declarations")
+        val errors = narrow_slot_frontend_errors("val T: i32 = 3000000000\nfn main() -> i64:\n    val x: u8? = -1\n    var xs: [i16] = [32767, 32768]\n    0\n")
+        expect(errors).to_contain("E1003: literal 3000000000 is out of range for i32")
+        expect(errors).to_contain("E1003: literal -1 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 32768 is out of range for i16")
+
+    it "checks the declared return in an uncalled function":
+        step("Lower an uncalled narrow-returning function whose tail overflows")
+        val errors = narrow_slot_frontend_errors("fn unused() -> i8:\n    128\nfn main() -> i64:\n    0\n")
+        expect(errors).to_contain("E1003: literal 128 is out of range for i8")
+
+    it "checks a nested explicit return in an uncalled function":
+        step("Lower a dead branch whose explicit return cannot fit the declaration")
+        val errors = narrow_slot_frontend_errors("fn unused() -> u8:\n    if false:\n        return -1\n    255\nfn main() -> i64:\n    0\n")
+        expect(errors).to_equal(["E1003: literal -1 is out of range for u8"])
+
+    it "restores the declared return after lowering nested lambdas":
+        step("Lower independent lambda returns followed by a narrow enclosing return")
+        val source = "fn narrow() -> i8:\n    val factory = \\:\n        val produce = \\:\n            return 300\n        return 256\n    if false:\n        return 128\n    return 127\nfn main() -> i64:\n    0\n"
+        val errors = narrow_slot_frontend_errors(source)
+        expect(errors).to_equal(["E1003: literal 128 is out of range for i8"])
+
+    it "checks the implicit and explicit results of separately typed lambdas":
+        step("Lower typed val and var lambdas and then a return in the enclosing declaration")
+        val source = "fn outer() -> i8:\n    val implicit_cb: fn(i64) -> u8 = \\x: 256\n    var explicit_cb: fn(i64) -> i16 = \\x:\n        if false:\n            return 32768\n        return -32768\n    if false:\n        return 128\n    127\nfn main() -> i64:\n    0\n"
+        val errors = narrow_slot_frontend_errors(source)
+        expect(errors).to_equal([
+            "E1003: literal 256 is out of range for u8",
+            "E1003: literal 32768 is out of range for i16",
+            "E1003: literal 128 is out of range for i8"
+        ])
+
+    it "accepts the lambda's own boundary and leaves an untyped nested lambda unconstrained":
+        step("Lower a u8 lambda within an i8 function and an untyped lambda within the u8 lambda")
+        val source = "fn outer() -> i8:\n    val tail: fn(i64) -> u8 = \\x: 255\n    val callback: fn(i64) -> u8 = \\x:\n        val untyped = \\n:\n            return 300\n        return 255\n    return 127\n"
+        expect(narrow_slot_frontend_errors(source)).to_equal([])
+
+    it "checks the signature destination of a direct named argument":
+        step("Lower a call binding an overflowing argument to a named parameter")
+        val errors = narrow_slot_frontend_errors("fn take(x: u8) -> i64:\n    0\nfn main() -> i64:\n    take(x: 256)\n")
+        expect(errors).to_contain("E1003: literal 256 is out of range for u8")
+
+    it "uses the method parameter after its receiver for a positional argument":
+        step("Pass a valid u16 literal and an overflowing u8 literal through a bound method")
+        val errors = narrow_slot_frontend_errors(receiver_method_source + "    meter.sample(1024, 256)\n")
+        expect(errors).to_equal(["E1003: literal 256 is out of range for u8"])
+
+    it "uses named method slots independently of argument order":
+        step("Bind method arguments in reverse order and accept an explicit narrowing cast")
+        val invalid = narrow_slot_frontend_errors(receiver_method_source + "    meter.sample(narrow: 256, wide: 1024)\n")
+        val valid = narrow_slot_frontend_errors(receiver_method_source + "    meter.sample(narrow: 256 as u8, wide: 1024)\n")
+        expect(invalid).to_equal(["E1003: literal 256 is out of range for u8"])
+        expect(valid).to_equal([])
+
+    it "checks writes to a declared local and preserves compound operators":
+        step("Lower a plain overflowing assignment and a compound assignment to an i8 local")
+        val errors = narrow_slot_frontend_errors("fn main() -> i64:\n    var x: i8 = 0\n    x = 128\n    x -= 200\n    0\n")
+        expect(errors).to_equal(["E1003: literal 128 is out of range for i8"])
+
+    it "checks the element width on plain writes to an annotated array":
+        step("Write a boundary value, an overflow, an explicit cast and a compound operand")
+        val errors = narrow_slot_frontend_errors("fn main() -> i64:\n    var xs: [u8] = [0]\n    xs[0] = 255\n    xs[0] = 256\n    xs[0] = 257 as u8\n    xs[0] += 258\n    0\n")
+        expect(errors).to_equal(["E1003: literal 256 is out of range for u8"])
+
+    it "leaves inferred arrays and dictionary writes outside the array slot check":
+        step("Write through an inferred array and a declared dictionary")
+        val errors = narrow_slot_frontend_errors("fn main() -> i64:\n    var xs = [0 as u8]\n    xs[0] = 256\n    var lookup: Dict<i64, u8> = {{}}\n    lookup[1] = 257\n    0\n")
+        expect(errors).to_equal([])
+
+    it "allows contextual values at the boundary and explicit casts":
+        step("Lower in-range optional, array, named call, and return values")
+        val errors = narrow_slot_frontend_errors("fn take(x: u8) -> i8:\n    -128\nfn main() -> i64:\n    val x: u8? = 255\n    var xs: [i16] = [-32768, 32767]\n    val wrapped: i8 = 200 as i8\n    take(x: 255)\n    0\n")
+        expect(errors).to_equal([])
+
+    it "checks module globals, Some wrappers, and slice or field indexed writes":
+        step("Lower module-level i32 overflow, Optional Some, array reassignment, and param/field/range slice writes")
+        val source = "val BIG: i32 = 5000000000\nvar G_BYTE: u8 = 0\nstruct Bucket:\n    bytes: [u8]\nfn mutate(mut param_xs: [u8], mut b: Bucket) -> i64:\n    val o1: u8? = 300\n    val o2: u8? = Some(301)\n    val o3: Option<u8> = Some(255)\n    var arr: [u8] = [0]\n    arr = [302]\n    param_xs[0] = 256\n    param_xs[0..1] = [257]\n    b.bytes[0] = 258\n    G_BYTE = 259\n    0\n"
+        val errors = narrow_slot_frontend_errors(source)
+        expect(errors.len()).to_equal(8)
+        expect(errors).to_contain("E1003: literal 5000000000 is out of range for i32")
+        expect(errors).to_contain("E1003: literal 300 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 301 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 302 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 256 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 257 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 258 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 259 is out of range for u8")
+
+    it "checks static and trait method arguments including named slots and bounds":
+        step("Lower static method calls, trait receiver calls, trait self-calls, associated-type traits, and bounded generic calls")
+        val source = "trait Probe:\n    type Item\n    fn item_or_zero() -> Self.Item?\n    fn check(wide: u16, narrow: u8) -> i64\n    fn check_self() -> i64:\n        self.check(narrow: 256, wide: 1024)\nstruct S:\n    v: i64\nimpl S:\n    static fn build(wide: u16, narrow: u8) -> S:\n        S(v: narrow as i64)\nfn via_trait(p: Probe) -> i64:\n    p.check(1024, 257)\nfn via_bound<T: Probe>(p: T) -> i64:\n    p.check(narrow: 258, wide: 1024)\nfn main() -> i64:\n    val s = S.build(narrow: 259, wide: 1024)\n    val ok = S.build(1024, 255)\n    0\n"
+        val errors = narrow_slot_frontend_errors(source)
+        expect(errors.len()).to_equal(4)
+        expect(errors).to_contain("E1003: literal 256 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 257 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 258 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 259 is out of range for u8")
+
+    it "checks cross-file free, static, instance, and trait calls including unit returns":
+        step("Lower cross-file calls across module surfaces")
+        val defs_source = "pub trait RemoteProbe:\n    type Item\n    fn get_item() -> Self.Item?\n    fn check(wide: u16, narrow: u8) -> i64\npub struct RemoteMeter:\n    value: i64\nimpl RemoteMeter:\n    pub static fn make(narrow: u8) -> RemoteMeter:\n        RemoteMeter(value: narrow as i64)\n    pub fn sample(wide: u16, narrow: u8):\n        val _x = wide\npub fn remote_take(x: u8):\n    val _x = x\n"
+        val main_source = "use app.defs.{{RemoteProbe, RemoteMeter, remote_take}}\nfn call_trait(p: RemoteProbe) -> i64:\n    p.check(narrow: 256, wide: 1024)\nfn main() -> i64:\n    remote_take(257)\n    val m = RemoteMeter.make(258)\n    m.sample(narrow: 259, wide: 1024)\n    m.sample(1024, 255)\n    0\n"
+        val errors = narrow_slot_cross_file_errors(defs_source, main_source)
+        expect(errors.len()).to_equal(4)
+        expect(errors).to_contain("E1003: literal 256 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 257 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 258 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 259 is out of range for u8")

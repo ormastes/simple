@@ -1,0 +1,59 @@
+use std.spec.*
+use std.database.core.{SdnRow, SdnTable}
+use std.database.test_extended.database.{TestDatabaseExtended}
+use std.database.test_extended.{load_test_database_extended, TestDbSaveOutcome}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestEventAtMicros}
+
+describe "Trace case fact persistence":
+    it "reloads worker attempt identity and ordered module hits with the stored event":
+        val scratch = "target/trace-worker-fact-persistence"
+        dir_remove_all(scratch)
+        dir_create_all(scratch)
+        val path = scratch + "/test_db.sdn"
+        val spec_path = "test/probe_spec.spl"
+        var db = TestDatabaseExtended.create(path)
+        val run_id = db.start_run()
+        val facts = TraceCaseFacts(at: Some(TestEventAtMicros(value: 12345)),
+            attempt_id: Some("worker-42"), parameter_digest: Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            capture_completeness: Some("complete"), module_hits: ["std.zeta", "app.alpha"])
+        val started = TraceCaseEvent(case_name: "probe", phase: "started", outcome: "not_finished", facts: Some(facts))
+        match db.record_trace_case_events(run_id, spec_path, [started]):
+            case Ok(_): pass
+            case Err(reason): fail("record failed: {reason}")
+        expect(db.save()).to_equal(TestDbSaveOutcome.Saved)
+        val loaded = load_test_database_extended(path).unwrap()
+        val events = loaded.get_trace_case_events(run_id, spec_path).unwrap()
+        dir_remove_all(scratch)
+        expect(events.len()).to_equal(1)
+        val actual = events[0].facts.unwrap()
+        expect(actual.at.unwrap().value).to_equal(12345)
+        expect(actual.attempt_id).to_equal(facts.attempt_id)
+        expect(actual.parameter_digest).to_equal(facts.parameter_digest)
+        expect(actual.capture_completeness).to_equal(facts.capture_completeness)
+        expect(actual.module_hits).to_equal(facts.module_hits)
+
+    it "reads legacy rows without inventing coverage and rejects corrupt hit lists":
+        var db = TestDatabaseExtended.create("target/legacy-fact-probe.sdn")
+        val run_id = db.start_run()
+        val path = "test/legacy_spec.spl"
+        val started = TraceCaseEvent(case_name: "legacy", phase: "started", outcome: "not_finished",
+            facts: Some(TraceCaseFacts(at: Some(TestEventAtMicros(value: 42)))))
+        db.record_trace_case_events(run_id, path, [started]).unwrap()
+        val stored = db.db.get_table("trace_case_event_facts").unwrap()
+        var legacy = SdnTable.new("trace_case_event_facts", ["event_id", "at_micros"])
+        val row = SdnRow.empty()
+        row.set("event_id", stored.rows[0].get("event_id").unwrap())
+        row.set("at_micros", "42")
+        legacy.add_row(row)
+        db.db.set_table("trace_case_event_facts", legacy)
+        val facts = db.get_trace_case_events(run_id, path).unwrap()[0].facts.unwrap()
+        expect(facts.at.unwrap().value).to_equal(42)
+        expect(facts.attempt_id.?).to_equal(false)
+        expect(facts.capture_completeness.?).to_equal(false)
+        expect(facts.module_hits.len()).to_equal(0)
+        var broken = SdnTable.new("trace_case_event_facts", ["event_id", "at_micros", "module_hits"])
+        row.set("module_hits", "trace-utf8-hex/v1:41.invalid")
+        broken.add_row(row)
+        db.db.set_table("trace_case_event_facts", broken)
+        expect(db.get_trace_case_events(run_id, path).is_err()).to_equal(true)

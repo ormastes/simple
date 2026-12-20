@@ -1,0 +1,108 @@
+# @req REQ-SPK-012 REQ-SPK-013
+# @manual_section Streaming SHA-512 release verification, dual signing, and v2 policy floors
+
+use std.spec.*
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed}
+use std.common.crypto.ml_dsa.{ml_dsa_keygen_87}
+use std.common.crypto.purpose.{
+    TaggedDigest, tagged_digest_valid, tagged_digest_format, tagged_digest_parse,
+    ReleaseManifestV1, VerifyReleaseResult,
+    streaming_release_digest_new, release_digest_sha512,
+    sign_release_manifest_ed25519, sign_release_manifest_ml_dsa_87,
+    sign_release_manifest_dual_ed25519_mldsa87,
+    verify_release_manifest_ed25519_digest,
+    verify_release_manifest_ml_dsa_87_digest,
+    verify_release_manifest_dual_ed25519_mldsa87_digest
+}
+
+fn _list_to_u8(lst: list) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < (lst.len() as i64):
+        out.push(((lst[i] as i64) & 0xFF).to_u8())
+        i = i + 1
+    out
+
+describe "Purpose facade streaming SHA-512 and ML-DSA-87 / dual verification":
+    it "matches one-shot SHA-512 via multi-chunk StreamingReleaseDigest512":
+        val c1 = text_to_bytes_linear("simple-spk-chunk-1-")
+        val c2 = text_to_bytes_linear("simple-spk-chunk-2")
+        val full = text_to_bytes_linear("simple-spk-chunk-1-simple-spk-chunk-2")
+
+        var streamer = streaming_release_digest_new()
+        streamer.update(c1)
+        streamer.update(c2)
+        val streamed = streamer.finalize()
+        val oneshot = release_digest_sha512(full)
+
+        expect(streamer.total_bytes()).to_equal(full.len() as i64)
+        expect(streamed.hex).to_equal(oneshot.hex)
+        val td = TaggedDigest(algo: "sha512", hex: streamed.hex)
+        expect(tagged_digest_valid(td)).to_equal(true)
+        val formatted = tagged_digest_format(td).unwrap()
+        val parsed = tagged_digest_parse(formatted).unwrap()
+        expect(parsed.hex).to_equal(oneshot.hex)
+
+    it "signs and verifies dual Ed25519 + ML-DSA-87 manifests and rejects truncation":
+        val payload = text_to_bytes_linear("release-sdk-image-v2")
+        var streamer = streaming_release_digest_new()
+        streamer.update(payload)
+        val digest = streamer.finalize()
+
+        val ed_seed = [3u8; 32]
+        val ed_pair = pure_ed25519_keypair_from_seed(ed_seed)
+        val ed_pk = ed_pair.1
+
+        var xi = []
+        var i = 0
+        while i < 32:
+            xi.push(i + 5)
+            i = i + 1
+        val mldsa_kp = ml_dsa_keygen_87(xi)
+        val mldsa_pk = _list_to_u8(mldsa_kp.0)
+        val mldsa_sk = _list_to_u8(mldsa_kp.1)
+
+        val manifest = ReleaseManifestV1(
+            schema_version: 2,
+            product: "simple.official/@alice/sdk",
+            release_version: "1.0.0",
+            rollback_epoch: 10,
+            digest_algo: "sha512",
+            digest_hex: digest.hex,
+            byte_length: payload.len() as i64,
+            signer_role: "release-signer",
+            sig_algo: "ed25519+ml-dsa-87",
+            key_id: "dual-key-2026"
+        )
+        val rnd = [9u8; 32]
+        val dual_sig = sign_release_manifest_dual_ed25519_mldsa87(
+            ed_seed, ed_pk, mldsa_sk, manifest, rnd
+        ).unwrap()
+
+        val ok_res = verify_release_manifest_dual_ed25519_mldsa87_digest(
+            ed_pk, mldsa_pk, "dual-key-2026", 10, manifest,
+            dual_sig.ed25519_sig, dual_sig.ml_dsa_87_sig, digest, payload.len() as i64
+        )
+        match ok_res:
+            case VerifyReleaseResult.Ok(rel):
+                expect(rel.sig_algo).to_equal("ed25519+ml-dsa-87")
+                expect(rel.digest_hex).to_equal(digest.hex)
+            case VerifyReleaseResult.Err(r):
+                fail("Expected dual verification pass, got: {r}")
+
+        # Truncated ML-DSA-87 signature must fail closed
+        var trunc_sig: [u8] = []
+        var j = 0
+        while j < 4626:
+            trunc_sig.push(dual_sig.ml_dsa_87_sig[j])
+            j = j + 1
+        val bad_res = verify_release_manifest_dual_ed25519_mldsa87_digest(
+            ed_pk, mldsa_pk, "dual-key-2026", 10, manifest,
+            dual_sig.ed25519_sig, trunc_sig, digest, payload.len() as i64
+        )
+        match bad_res:
+            case VerifyReleaseResult.Err(r):
+                expect(r).to_contain("4627")
+            case VerifyReleaseResult.Ok(_):
+                fail("Truncated ML-DSA-87 signature must fail")

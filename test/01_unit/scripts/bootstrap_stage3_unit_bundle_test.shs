@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+. "$root/scripts/check/lib/bootstrap-stage3/authority.shs"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+printf 'candidate' > simple
+mkdir lib
+printf 'runtime' > lib/libsimple-a.so
+chmod 644 lib/libsimple-a.so
+sha() { perl -MDigest::SHA -e 'print Digest::SHA->new(256)->addfile($ARGV[0])->hexdigest' "$1"; }
+receipt=simple.unit-libraries.sdn
+write_inventory() {
+    printf 'schema: simple-unit-libraries-v1\noutput_sha256: %s\nlibraries |path, sha256|\n' "$(sha simple)" > "$receipt"
+    for path in "$@"; do printf '    %s, %s\n' "$path" "$(sha "$path")" >> "$receipt"; done
+}
+digest() { bootstrap_stage3_unit_bundle_digest "$PWD/simple" "$PWD" "$PWD/$receipt" simple; }
+reject() { if digest >/dev/null 2>&1; then echo "accepted $1" >&2; exit 1; fi; }
+write_inventory lib/libsimple-a.so
+first=$(digest)
+test "${#first}" = 64
+chmod 600 lib/libsimple-a.so
+test "$first" != "$(digest)"
+mv lib/libsimple-a.so orig
+reject missing
+ln -s ../orig lib/libsimple-a.so
+reject symlink
+rm lib/libsimple-a.so
+mv orig lib/libsimple-a.so
+touch lib/stale
+reject extra
+rm lib/stale
+write_inventory lib/libsimple-a.so lib/libsimple-a.so
+reject duplicate
+write_inventory lib/libsimple-a.so
+printf '.' >> lib/libsimple-a.so
+reject modified
+rm -r lib
+write_inventory
+digest >/dev/null
+printf 'changed' > simple
+reject misbound
+echo 'PASS Stage 3 inventory validation'

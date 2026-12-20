@@ -1,0 +1,93 @@
+#!/bin/sh
+
+if ! command -v host_symlink >/dev/null 2>&1; then
+  _rp_self="${BASH_SOURCE:-$0}"
+  _rp_dir=$(CDPATH= cd -- "$(dirname -- "${_rp_self}")" 2>/dev/null && pwd) || _rp_dir=""
+  for _rp_cand in \
+    "${SIMPLE_HOST_SHS_PATH:-}" \
+    "${_rp_dir:+${_rp_dir}/../lib/host.shs}" \
+    "${repo_root:-}/scripts/lib/host.shs" \
+    "${root:-}/scripts/lib/host.shs" \
+    "${ROOT:-}/scripts/lib/host.shs" \
+    "${REPO_ROOT:-}/scripts/lib/host.shs" \
+    "./scripts/lib/host.shs"; do
+    if [ -n "${_rp_cand}" ] && [ -r "${_rp_cand}" ]; then
+      . "${_rp_cand}"
+      break
+    fi
+  done
+  unset _rp_self _rp_dir _rp_cand
+fi
+
+simple_release_platform_dir() {
+  [ "$#" -eq 1 ] || return 1
+  case "$1" in
+    aarch64-apple-darwin|x86_64-apple-darwin)
+      printf '%s-macho\n' "$1"
+      ;;
+    *-apple-darwin-macho|*-unknown-linux-gnu|*-unknown-freebsd-elf|*-pc-windows-gnu|*-pc-windows-msvc|test-platform)
+      printf '%s\n' "$1"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+simple_release_write_generation_launcher() {
+  [ "$#" -eq 3 ] || return 1
+  output=$1
+  program=$2
+  version=$3
+  case "$program" in simple|simple.exe|simple-debug|simple-debug.exe|simple_seed|simple_seed.exe|simple_ui_backend|simple_ui_backend.exe|simple_mcp_server|simple_mcp_server.exe|simple_lsp_mcp_server|simple_lsp_mcp_server.exe) ;; *) return 1 ;; esac
+  case "$version" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  cat >"$output" <<EOF
+#!/bin/sh
+set -eu
+self=\$0
+while [ -L "\$self" ]; do
+  self_dir=\$(CDPATH= cd -- "\$(dirname -- "\$self")" && pwd -P)
+  link_target=\$(readlink "\$self")
+  case "\$link_target" in
+    /*) self=\$link_target ;;
+    *) self=\$self_dir/\$link_target ;;
+  esac
+done
+generation_dir=\$(CDPATH= cd -- "\$(dirname -- "\$self")" && pwd -P)
+exec "\$generation_dir/$program" "\$@"
+EOF
+  chmod 755 "$output"
+}
+
+simple_release_bind_generation_launchers() {
+  [ "$#" -eq 3 ] || return 1
+  repo_root=$1
+  platform=$2
+  suffix=$3
+  bin_dir="$repo_root/bin"
+  mkdir -p "$bin_dir" || return 1
+  for pair in \
+    "simple:launcher.simple${suffix}" \
+    "simple_seed:launcher.simple_seed${suffix}" \
+    "simple_ui_backend:launcher.simple_ui_backend${suffix}" \
+    "simple_mcp_server:launcher.simple_mcp_server${suffix}" \
+    "simple_lsp_mcp_server:launcher.simple_lsp_mcp_server${suffix}"; do
+    stable=${pair%%:*}
+    launcher=${pair#*:}
+    target="release/$platform/$launcher"
+    tmp="$bin_dir/.${stable}.launcher.$$"
+    rm -f "$tmp" 2>/dev/null || :
+    host_symlink "$target" "$tmp" || return 1
+    mv -f "$tmp" "$bin_dir/$stable" || return 1
+  done
+  debug_launcher="launcher.simple-debug${suffix}"
+  if { [ -n "${bootstrap_deploy_tx_final_dir:-}" ] && [ -e "${bootstrap_deploy_tx_final_dir}/$debug_launcher" ]; } ||
+     { [ -z "${bootstrap_deploy_tx_final_dir:-}" ] && [ -e "$repo_root/bin/release/$platform/$debug_launcher" ]; }; then
+    tmp="$bin_dir/.simple-debug.launcher.$$"
+    rm -f "$tmp" 2>/dev/null || :
+    host_symlink "release/$platform/$debug_launcher" "$tmp" || return 1
+    mv -f "$tmp" "$bin_dir/simple-debug" || return 1
+  elif [ -n "${bootstrap_deploy_tx_final_dir:-}" ] && [ -L "$bin_dir/simple-debug" ]; then
+    rm -f "$bin_dir/simple-debug" || return 1
+  fi
+}

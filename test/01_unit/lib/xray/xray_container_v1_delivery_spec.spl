@@ -1,0 +1,144 @@
+# @cover src/lib/nogc_sync_mut/trace/xray_container_v1.spl
+# @req REQ-XRAY-V1-API-01
+
+## Purpose and audience
+"""
+# XRay aspect containers: delivery rules at the edges of a session
+
+## Purpose and audience
+
+The sibling spec shows the containers working on a clean program. This one pins
+the delivery rules that only matter when something is odd: an Off container
+that is still fed by a spy, an exit that does not close the innermost logged
+entry, a control event that is not an edge, a function id with no name, and a
+swap that must (or must not) forget the open logging stack.
+
+Audience: maintainers of aspect containers. The rule being protected is that a
+container only ever shows what it can honestly pair, and counts what it cannot.
+Events reach the container through `XraySpyV1.ingest`, so no patched sled is
+needed and every outcome is deterministic.
+"""
+use std.spec.*
+use std.common.trace.observer_contract_v1.*
+use std.nogc_sync_mut.trace.xray_llvm_adapter_v1.*
+use std.nogc_sync_mut.trace.observer_native_channel_v1.*
+use std.nogc_sync_mut.trace.xray_spy_v1.*
+use std.nogc_sync_mut.trace.xray_container_v1.*
+
+val NAMES: [text] = ["main", "work"]
+
+# The spy never patches anything here: events arrive through ingest.
+class IdleLeaf:
+    slots: [i64]
+
+impl XrayLlvmLeafV1 for IdleLeaf:
+    fn sled_kind() -> TraceBackendV1:
+        TraceBackendV1.Llvm
+    fn max_function_id() -> i64:
+        self.slots.len()
+    me install(arena: i64, generation: u64, context: u64, module_instance: u64) -> i64:
+        1
+    me patch_function(id: i64) -> i64:
+        XRAY_LLVM_STATUS_SUCCESS_V1
+    me unpatch_function(id: i64) -> i64:
+        XRAY_LLVM_STATUS_SUCCESS_V1
+    me close(arena: i64) -> i64:
+        0
+
+fn new_spy() -> XraySpyV1:
+    XraySpyV1.create(XrayBackendV1.linux(IdleLeaf(slots: [0, 0]), NAMES), 1u64, 64)
+
+fn edge(kind: TraceEventKindV1, function_id: u32, sequence: u64) -> TraceEventV1:
+    TraceEventV1(kind: kind, flags: 0, generation: 7u64, module_instance: 3u64,
+        function_id: function_id, site_id: function_id, context_id: 1u64,
+        sequence: sequence, timestamp: sequence * 10u64, span_token: 0u64,
+        payload0: 0u64, payload1: 0u64, payload2: 0u64)
+
+fn loss_event(sequence: u64) -> TraceEventV1:
+    TraceEventV1(kind: TraceEventKindV1.Loss, flags: 0, generation: 7u64, module_instance: 3u64,
+        function_id: 0u32, site_id: 0u32, context_id: 1u64, sequence: sequence,
+        timestamp: 0u64, span_token: 0u64, payload0: 2u64, payload1: 0u64, payload2: 0u64)
+
+fn feed(spy: XraySpyV1, events: [TraceEventV1]):
+    expect(spy.ingest(events).is_ok()).to_equal(true)
+
+describe "a container that is Off":
+    it "consumes spy events without keeping any of them":
+        # @req REQ-XRAY-V1-API-01
+        var spy = new_spy()
+        var sw = XrayContainerSwitchV1.create(XrayContainerModeV1.Dynamic, NAMES)
+        feed(spy, [edge(TraceEventKindV1.Entry, 1u32, 1u64), edge(TraceEventKindV1.Exit, 1u32, 2u64)])
+        expect(sw.is_on()).to_equal(false)
+        expect(sw.pump(spy)).to_equal(0)
+        step("the cursor moved past both events, so turning logging on later does not replay them")
+        sw.switch_to(XrayContainerKindV1.Logging)
+        expect(sw.pump(spy)).to_equal(0)
+        expect(sw.log_lines()).to_equal([])
+        expect(sw.profile().events).to_equal(0u64)
+
+describe "logging pairs exits with the innermost logged entry":
+    it "counts an exit that closes a different function as unpaired and logs nothing for it":
+        var spy = new_spy()
+        var sw = XrayContainerSwitchV1.create(XrayContainerModeV1.Dynamic, NAMES)
+        sw.switch_to(XrayContainerKindV1.Logging)
+        feed(spy, [edge(TraceEventKindV1.Entry, 1u32, 1u64), edge(TraceEventKindV1.Exit, 2u32, 2u64)])
+        expect(sw.pump(spy)).to_equal(1)
+        expect(sw.unpaired_exits).to_equal(1)
+        expect(sw.log_lines()).to_equal(["enter main"])
+
+    it "counts an exit with no logged entry at all as unpaired":
+        var spy = new_spy()
+        var sw = XrayContainerSwitchV1.create(XrayContainerModeV1.Dynamic, NAMES)
+        sw.switch_to(XrayContainerKindV1.Logging)
+        feed(spy, [edge(TraceEventKindV1.Exit, 1u32, 1u64)])
+        expect(sw.pump(spy)).to_equal(0)
+        expect(sw.unpaired_exits).to_equal(1)
+
+    it "logs a tail exit as the exit of the innermost entry":
+        var spy = new_spy()
+        var sw = XrayContainerSwitchV1.create(XrayContainerModeV1.Dynamic, NAMES)
+        sw.switch_to(XrayContainerKindV1.Logging)
+        feed(spy, [edge(TraceEventKindV1.Entry, 2u32, 1u64), edge(TraceEventKindV1.TailExit, 2u32, 2u64)])
+        expect(sw.pump(spy)).to_equal(2)
+        expect(sw.log_lines()).to_equal(["enter work", "exit work"])
+        expect(sw.unpaired_exits).to_equal(0)
+
+    it "ignores a disclosed loss: it is not an edge, so it is neither logged nor counted":
+        var spy = new_spy()
+        var sw = XrayContainerSwitchV1.create(XrayContainerModeV1.Dynamic, NAMES)
+        sw.switch_to(XrayContainerKindV1.Logging)
+        feed(spy, [edge(TraceEventKindV1.Entry, 1u32, 1u64), loss_event(2u64), edge(TraceEventKindV1.Exit, 1u32, 3u64)])
+        expect(sw.pump(spy)).to_equal(2)
+        expect(sw.log_lines()).to_equal(["enter main", "exit main"])
+        expect(sw.unpaired_exits).to_equal(0)
+
+describe "static hooks and names":
+    it "logs an empty name for a function id outside the name table":
+        var sw = XrayContainerSwitchV1.create(XrayContainerModeV1.Static, NAMES)
+        sw.switch_to(XrayContainerKindV1.Logging)
+        sw.hook_enter(0u32, 10u64)
+        sw.hook_exit(0u32, 20u64)
+        sw.hook_enter(9u32, 30u64)
+        sw.hook_exit(9u32, 40u64)
+        expect(sw.log_lines()).to_equal(["enter ", "exit ", "enter ", "exit "])
+
+describe "switching containers":
+    it "keeps the open logging stack when the same container is selected again":
+        var sw = XrayContainerSwitchV1.create(XrayContainerModeV1.Static, NAMES)
+        sw.switch_to(XrayContainerKindV1.Logging)
+        sw.hook_enter(1u32, 10u64)
+        sw.switch_to(XrayContainerKindV1.Logging)
+        sw.hook_exit(1u32, 20u64)
+        expect(sw.log_lines()).to_equal(["enter main", "exit main"])
+        expect(sw.unpaired_exits).to_equal(0)
+
+    it "forgets the open stack when logging is re-entered after another container":
+        var sw = XrayContainerSwitchV1.create(XrayContainerModeV1.Static, NAMES)
+        sw.switch_to(XrayContainerKindV1.Logging)
+        sw.hook_enter(1u32, 10u64)
+        sw.switch_to(XrayContainerKindV1.Profile)
+        sw.switch_to(XrayContainerKindV1.Logging)
+        sw.hook_exit(1u32, 20u64)
+        step("the exit belongs to a segment the new logging run never saw")
+        expect(sw.log_lines()).to_equal(["enter main"])
+        expect(sw.unpaired_exits).to_equal(1)

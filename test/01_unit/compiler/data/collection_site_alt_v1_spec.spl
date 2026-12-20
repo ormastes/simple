@@ -1,0 +1,421 @@
+# @cover src/compiler/00.common/data/collection_site_alt_v1.spl 95%
+"""
+## Purpose and audience
+A compiler collection site that the config selected does not use its builtin
+Dict. At construction it opens one alternative map here, pinned to the selected
+algorithm (linear, hash or ordered), and keeps the returned i64 handle in a
+plain field. A site that is not selected gets handle -1 and its use sites test
+`handle < 0` inline and run the original Dict code, so an unselected site IS
+its Dict and never calls this module again. The maps live in three pools, one
+per key and value shape: i64 to bool, text to bool and text to text. Readers
+are compiler authors who convert a Dict field to a site and need to know what
+the handle API promises, and operators who want to know what a selected
+algorithm changes. This spec states that a selected map answers has, get, set,
+remove and len exactly like a builtin Dict on every algorithm, that the
+algorithm is fixed when the map is opened, that clear and pool promotion behave as the
+sites rely on, and that maps never share entries.
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/data/collection_site_alt_v1_spec.spl
+The selection is process state kept in collection_site_select_v1 (see its
+spec); every example installs the selection it needs and clears it at the end.
+## Compatibility and limitations
+Interpreter lane. Only point operations exist, so a site that iterates its Dict
+depends on insertion order, which the algorithms do not all keep, and must not
+be converted. A pool only grows: handles are indexes, so the absolute value of
+a handle depends on how many maps the process opened before, and the examples
+compare handles only relative to each other. Handle arguments are not checked:
+a handle that no open returned is a bug in the caller, not an input.
+## Verification guidance and troubleshooting
+If a converted site answers differently from its Dict, run the parity example
+of its pool and read the first differing step of the transcript: the step names
+say which operation diverged and for which algorithm. If an open returns -1 the
+site was not selected when the map was built; ask `collection_site_token_v1`.
+"""
+# Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# test/01_unit/compiler/data/collection_site_select_v1_spec.spl ;
+# test/01_unit/compiler/driver/driver_collection_policy_latch_spec.spl
+# @req REQ-COLLALT-01 REQ-COLLALT-02 REQ-COLLALT-03 REQ-COLLALT-04 REQ-COLLALT-05 REQ-COLLALT-06
+# @manual_section: Alternative maps for selected collection sites
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
+use compiler.common.data.collection_site_select_v1.{collection_site_select_install_v1, collection_site_select_clear_v1}
+use compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_has_v1, site_alt_i64_bool_set_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_len_v1, site_alt_i64_bool_algorithm_v1, site_alt_text_bool_open_v1, site_alt_text_bool_has_v1, site_alt_text_bool_get_v1, site_alt_text_bool_set_v1, site_alt_text_bool_len_v1, site_alt_text_bool_algorithm_v1, site_alt_text_text_open_v1, site_alt_text_text_has_v1, site_alt_text_text_get_v1, site_alt_text_text_set_v1, site_alt_text_text_remove_v1, site_alt_text_text_len_v1, site_alt_text_text_algorithm_v1, site_alt_pools_promote_v1}
+
+val SITE = "ast://spec/alt_site_a"
+val OTHER_SITE = "ast://spec/alt_site_b"
+val ALGORITHMS: [text] = ["linear", "hash", "ordered"]
+
+# Select `token` for SITE and nothing else.
+fn select_only(token: text):
+    collection_site_select_clear_v1()
+    val r = collection_site_select_install_v1([SITE], [token])
+    match r:
+        case Ok(n): expect(n).to_equal(1)  # oracle: exactly one site was installed
+        case Err(e): expect(e).to_equal("the selection installs")
+
+fn bool_text(o: bool?) -> text:
+    match o:
+        case Some(v): "{v}"
+        case None: "none"
+
+fn text_text_of(o: text?) -> text:
+    match o:
+        case Some(v): v
+        case None: "none"
+
+# --- i64 -> bool: the same steps on a builtin Dict and on a handle -----------
+
+fn i64_bool_dict() -> text:
+    var d: Dict<i64, bool> = {}
+    var out = "empty len={d.len()} has1={d.contains_key(1)}"
+    d[1] = true
+    d[2] = false
+    d[-5] = true
+    out = out + " | three len={d.len()} has1={d.contains_key(1)} has2={d.contains_key(2)} hasneg={d.contains_key(-5)} has9={d.contains_key(9)}"
+    d[1] = false
+    out = out + " | overwrite len={d.len()} has1={d.contains_key(1)}"
+    var i = 0
+    while i < 300:
+        d[i * 7 - 100] = (i % 3 == 0)
+        i = i + 1
+    var present = 0
+    i = -200
+    while i < 2100:
+        if d.contains_key(i):
+            present = present + 1
+        i = i + 1
+    out = out + " | bulk len={d.len()} present={present}"
+    out
+
+fn i64_bool_alt(h: i64) -> text:
+    var out = "empty len={site_alt_i64_bool_len_v1(h)} has1={site_alt_i64_bool_has_v1(h, 1)}"
+    site_alt_i64_bool_set_v1(h, 1, true)
+    site_alt_i64_bool_set_v1(h, 2, false)
+    site_alt_i64_bool_set_v1(h, -5, true)
+    out = out + " | three len={site_alt_i64_bool_len_v1(h)} has1={site_alt_i64_bool_has_v1(h, 1)} has2={site_alt_i64_bool_has_v1(h, 2)} hasneg={site_alt_i64_bool_has_v1(h, -5)} has9={site_alt_i64_bool_has_v1(h, 9)}"
+    site_alt_i64_bool_set_v1(h, 1, false)
+    out = out + " | overwrite len={site_alt_i64_bool_len_v1(h)} has1={site_alt_i64_bool_has_v1(h, 1)}"
+    var i = 0
+    while i < 300:
+        site_alt_i64_bool_set_v1(h, i * 7 - 100, (i % 3 == 0))
+        i = i + 1
+    var present = 0
+    i = -200
+    while i < 2100:
+        if site_alt_i64_bool_has_v1(h, i):
+            present = present + 1
+        i = i + 1
+    out = out + " | bulk len={site_alt_i64_bool_len_v1(h)} present={present}"
+    out
+
+# --- text -> bool ----------------------------------------------------------
+
+fn text_bool_dict() -> text:
+    var d: Dict<text, bool> = {}
+    var out = "empty len={d.len()} has={d.contains_key("a")} get={bool_text(d.get("a"))}"
+    d["b"] = true
+    d["a"] = false
+    d["c"] = true
+    out = out + " | three len={d.len()} a={bool_text(d.get("a"))} b={bool_text(d.get("b"))} c={bool_text(d.get("c"))} has_a={d.contains_key("a")} has_z={d.contains_key("z")}"
+    d["b"] = false
+    out = out + " | overwrite len={d.len()} b={bool_text(d.get("b"))}"
+    var i = 0
+    while i < 120:
+        d["k{i}"] = (i % 2 == 0)
+        i = i + 1
+    var present = 0
+    i = 0
+    while i < 150:
+        if d.contains_key("k{i}"):
+            present = present + 1
+        i = i + 1
+    out = out + " | bulk len={d.len()} present={present} k7={bool_text(d.get("k7"))} k8={bool_text(d.get("k8"))} k130={bool_text(d.get("k130"))}"
+    out
+
+fn text_bool_alt(h: i64) -> text:
+    var out = "empty len={site_alt_text_bool_len_v1(h)} has={site_alt_text_bool_has_v1(h, "a")} get={bool_text(site_alt_text_bool_get_v1(h, "a"))}"
+    site_alt_text_bool_set_v1(h, "b", true)
+    site_alt_text_bool_set_v1(h, "a", false)
+    site_alt_text_bool_set_v1(h, "c", true)
+    out = out + " | three len={site_alt_text_bool_len_v1(h)} a={bool_text(site_alt_text_bool_get_v1(h, "a"))} b={bool_text(site_alt_text_bool_get_v1(h, "b"))} c={bool_text(site_alt_text_bool_get_v1(h, "c"))} has_a={site_alt_text_bool_has_v1(h, "a")} has_z={site_alt_text_bool_has_v1(h, "z")}"
+    site_alt_text_bool_set_v1(h, "b", false)
+    out = out + " | overwrite len={site_alt_text_bool_len_v1(h)} b={bool_text(site_alt_text_bool_get_v1(h, "b"))}"
+    var i = 0
+    while i < 120:
+        site_alt_text_bool_set_v1(h, "k{i}", (i % 2 == 0))
+        i = i + 1
+    var present = 0
+    i = 0
+    while i < 150:
+        if site_alt_text_bool_has_v1(h, "k{i}"):
+            present = present + 1
+        i = i + 1
+    out = out + " | bulk len={site_alt_text_bool_len_v1(h)} present={present} k7={bool_text(site_alt_text_bool_get_v1(h, "k7"))} k8={bool_text(site_alt_text_bool_get_v1(h, "k8"))} k130={bool_text(site_alt_text_bool_get_v1(h, "k130"))}"
+    out
+
+# --- text -> text ----------------------------------------------------------
+
+fn text_text_dict() -> text:
+    var d: Dict<text, text> = {}
+    var out = "empty len={d.len()} has={d.contains_key("a")} get={text_text_of(d.get("a"))}"
+    d["a"] = "1"
+    d["b"] = "2"
+    d["c"] = "3"
+    out = out + " | three len={d.len()} a={text_text_of(d.get("a"))} c={text_text_of(d.get("c"))} has_b={d.contains_key("b")}"
+    d["b"] = "20"
+    out = out + " | overwrite len={d.len()} b={text_text_of(d.get("b"))}"
+    d.remove("a")
+    out = out + " | removed len={d.len()} has_a={d.contains_key("a")} get_a={text_text_of(d.get("a"))}"
+    d.remove("a")
+    d.remove("never")
+    out = out + " | absent-remove len={d.len()}"
+    d["a"] = "7"
+    d["empty"] = ""
+    out = out + " | reinsert len={d.len()} a={text_text_of(d.get("a"))} empty={text_text_of(d.get("empty"))} has_empty={d.contains_key("empty")}"
+    var i = 0
+    while i < 120:
+        d["k{i}"] = "v{i}"
+        i = i + 1
+    i = 0
+    while i < 120:
+        if i % 2 == 1:
+            d.remove("k{i}")
+        i = i + 1
+    var present = 0
+    i = 0
+    while i < 120:
+        if d.contains_key("k{i}"):
+            present = present + 1
+        i = i + 1
+    out = out + " | bulk len={d.len()} present={present} k4={text_text_of(d.get("k4"))} k5={text_text_of(d.get("k5"))}"
+    out
+
+fn text_text_alt(h: i64) -> text:
+    var out = "empty len={site_alt_text_text_len_v1(h)} has={site_alt_text_text_has_v1(h, "a")} get={text_text_of(site_alt_text_text_get_v1(h, "a"))}"
+    site_alt_text_text_set_v1(h, "a", "1")
+    site_alt_text_text_set_v1(h, "b", "2")
+    site_alt_text_text_set_v1(h, "c", "3")
+    out = out + " | three len={site_alt_text_text_len_v1(h)} a={text_text_of(site_alt_text_text_get_v1(h, "a"))} c={text_text_of(site_alt_text_text_get_v1(h, "c"))} has_b={site_alt_text_text_has_v1(h, "b")}"
+    site_alt_text_text_set_v1(h, "b", "20")
+    out = out + " | overwrite len={site_alt_text_text_len_v1(h)} b={text_text_of(site_alt_text_text_get_v1(h, "b"))}"
+    site_alt_text_text_remove_v1(h, "a")
+    out = out + " | removed len={site_alt_text_text_len_v1(h)} has_a={site_alt_text_text_has_v1(h, "a")} get_a={text_text_of(site_alt_text_text_get_v1(h, "a"))}"
+    site_alt_text_text_remove_v1(h, "a")
+    site_alt_text_text_remove_v1(h, "never")
+    out = out + " | absent-remove len={site_alt_text_text_len_v1(h)}"
+    site_alt_text_text_set_v1(h, "a", "7")
+    site_alt_text_text_set_v1(h, "empty", "")
+    out = out + " | reinsert len={site_alt_text_text_len_v1(h)} a={text_text_of(site_alt_text_text_get_v1(h, "a"))} empty={text_text_of(site_alt_text_text_get_v1(h, "empty"))} has_empty={site_alt_text_text_has_v1(h, "empty")}"
+    var i = 0
+    while i < 120:
+        site_alt_text_text_set_v1(h, "k{i}", "v{i}")
+        i = i + 1
+    i = 0
+    while i < 120:
+        if i % 2 == 1:
+            site_alt_text_text_remove_v1(h, "k{i}")
+        i = i + 1
+    var present = 0
+    i = 0
+    while i < 120:
+        if site_alt_text_text_has_v1(h, "k{i}"):
+            present = present + 1
+        i = i + 1
+    out = out + " | bulk len={site_alt_text_text_len_v1(h)} present={present} k4={text_text_of(site_alt_text_text_get_v1(h, "k4"))} k5={text_text_of(site_alt_text_text_get_v1(h, "k5"))}"
+    out
+
+describe "an unselected site is not given a map":
+    it "returns -1 from every pool and creates nothing":
+        # @req REQ-COLLALT-01
+        select_only("hash")
+        step("A selected site gets the next handle of each pool")
+        val first_ib = site_alt_i64_bool_open_v1(SITE)
+        val first_tb = site_alt_text_bool_open_v1(SITE)
+        val first_tt = site_alt_text_text_open_v1(SITE)
+        expect(first_ib >= 0).to_equal(true)  # oracle: a handle is an index into its pool
+        expect(first_tb >= 0).to_equal(true)  # oracle: a handle is an index into its pool
+        expect(first_tt >= 0).to_equal(true)  # oracle: a handle is an index into its pool
+        step("A site the registry does not hold is -1 in every pool")
+        expect(site_alt_i64_bool_open_v1(OTHER_SITE)).to_equal(-1)  # oracle: -1 is the unselected handle the sites test with handle < 0
+        expect(site_alt_text_bool_open_v1(OTHER_SITE)).to_equal(-1)  # oracle: -1 is the unselected handle the sites test with handle < 0
+        expect(site_alt_text_text_open_v1(OTHER_SITE)).to_equal(-1)  # oracle: -1 is the unselected handle the sites test with handle < 0
+        step("The refused opens added nothing: the next handle follows the previous one directly")
+        expect(site_alt_i64_bool_open_v1(SITE)).to_equal(first_ib + 1)  # oracle: pools only grow by one per selected open
+        expect(site_alt_text_bool_open_v1(SITE)).to_equal(first_tb + 1)  # oracle: pools only grow by one per selected open
+        expect(site_alt_text_text_open_v1(SITE)).to_equal(first_tt + 1)  # oracle: pools only grow by one per selected open
+        collection_site_select_clear_v1()
+
+    it "returns -1 for every site once the registry is cleared":
+        # @req REQ-COLLALT-01
+        step("With the registry cleared every pool refuses")
+        collection_site_select_clear_v1()
+        expect(site_alt_i64_bool_open_v1(SITE)).to_equal(-1)  # oracle: nothing is selected
+        expect(site_alt_text_bool_open_v1(SITE)).to_equal(-1)  # oracle: nothing is selected
+        expect(site_alt_text_text_open_v1(SITE)).to_equal(-1)  # oracle: nothing is selected
+
+describe "a selected map answers like a builtin Dict":
+    it "matches the Dict for i64 keys and bool values on linear, hash and ordered":
+        # @req REQ-COLLALT-02
+        val reference = i64_bool_dict()
+        step("Read the Dict transcript once as the reference")
+        expect(reference.contains("empty len=0 has1=false")).to_equal(true)  # oracle: a new Dict is empty
+        expect(reference.contains("three len=3 has1=true has2=true hasneg=true has9=false")).to_equal(true)  # oracle: a key holding false is still present
+        expect(reference.contains("overwrite len=3 has1=true")).to_equal(true)  # oracle: rewriting key 1 adds no entry
+        expect(reference.contains("bulk len=303")).to_equal(true)  # oracle: 3 small keys plus 300 distinct keys i*7-100; none of them equals 1, 2 or -5 (7 does not divide 101, 102 or 95)
+        for token in ALGORITHMS:
+            step("Same steps on {token}")
+            select_only(token)
+            val h = site_alt_i64_bool_open_v1(SITE)
+            expect(i64_bool_alt(h)).to_equal(reference)
+        collection_site_select_clear_v1()
+
+    it "matches the Dict for text keys and bool values on linear, hash and ordered":
+        # @req REQ-COLLALT-02
+        val reference = text_bool_dict()
+        step("Read the Dict transcript once as the reference")
+        expect(reference.contains("empty len=0 has=false get=none")).to_equal(true)  # oracle: a new Dict is empty
+        expect(reference.contains("a=false b=true c=true has_a=true has_z=false")).to_equal(true)  # oracle: values as set; false is a stored value, none is absence
+        expect(reference.contains("bulk len=123 present=120 k7=false k8=true k130=none")).to_equal(true)  # oracle: a, b, c plus 120 k-keys; odd i stores false, even i stores true
+        for token in ALGORITHMS:
+            step("Same steps on {token}")
+            select_only(token)
+            val h = site_alt_text_bool_open_v1(SITE)
+            expect(text_bool_alt(h)).to_equal(reference)
+        collection_site_select_clear_v1()
+
+    it "matches the Dict for text keys and text values on linear, hash and ordered, remove included":
+        # @req REQ-COLLALT-02
+        val reference = text_text_dict()
+        step("Read the Dict transcript once as the reference")
+        expect(reference.contains("removed len=2 has_a=false get_a=none")).to_equal(true)  # oracle: b and c remain after a is removed
+        expect(reference.contains("absent-remove len=2")).to_equal(true)  # oracle: removing a missing key changes nothing
+        expect(reference.contains("reinsert len=4 a=7 empty= has_empty=true")).to_equal(true)  # oracle: b, c, a and empty; an empty text value is present
+        expect(reference.contains("bulk len=64 present=60 k4=v4 k5=none")).to_equal(true)  # oracle: b, c, a, empty plus the 60 even k-keys left after the 60 odd ones were removed
+        for token in ALGORITHMS:
+            step("Same steps on {token}")
+            select_only(token)
+            val h = site_alt_text_text_open_v1(SITE)
+            expect(text_text_alt(h)).to_equal(reference)
+        collection_site_select_clear_v1()
+
+describe "the algorithm is fixed when the map is opened":
+    it "reports the selected algorithm from every pool":
+        # @req REQ-COLLALT-03
+        for token in ALGORITHMS:
+            select_only(token)
+            step("{token}: each pool reports what the registry said at open time")
+            expect(site_alt_i64_bool_algorithm_v1(site_alt_i64_bool_open_v1(SITE))).to_equal(token)
+            expect(site_alt_text_bool_algorithm_v1(site_alt_text_bool_open_v1(SITE))).to_equal(token)
+            expect(site_alt_text_text_algorithm_v1(site_alt_text_text_open_v1(SITE))).to_equal(token)
+        collection_site_select_clear_v1()
+
+    it "does not move an open map when the selection changes or is cleared":
+        # @req REQ-COLLALT-03
+        select_only("hash")
+        val ib = site_alt_i64_bool_open_v1(SITE)
+        val tb = site_alt_text_bool_open_v1(SITE)
+        val tt = site_alt_text_text_open_v1(SITE)
+        site_alt_i64_bool_set_v1(ib, 1, true)
+        site_alt_text_bool_set_v1(tb, "k", true)
+        site_alt_text_text_set_v1(tt, "k", "kept")
+        step("A later install of another algorithm leaves the open maps on hash")
+        select_only("linear")
+        expect(site_alt_i64_bool_algorithm_v1(ib)).to_equal("hash")
+        expect(site_alt_text_bool_algorithm_v1(tb)).to_equal("hash")
+        expect(site_alt_text_text_algorithm_v1(tt)).to_equal("hash")
+        step("A clear of the registry does not touch them either, and their entries stay")
+        collection_site_select_clear_v1()
+        expect(site_alt_i64_bool_algorithm_v1(ib)).to_equal("hash")
+        expect(site_alt_i64_bool_has_v1(ib, 1)).to_equal(true)  # oracle: key 1 was set before the selection changed
+        expect(bool_text(site_alt_text_bool_get_v1(tb, "k"))).to_equal("true")  # oracle: value set before the selection changed
+        expect(text_text_of(site_alt_text_text_get_v1(tt, "k"))).to_equal("kept")  # oracle: value set before the selection changed
+        step("A map opened after the clear is refused, a map opened after a new install gets the new algorithm")
+        expect(site_alt_text_text_open_v1(SITE)).to_equal(-1)  # oracle: nothing selected
+        select_only("ordered")
+        expect(site_alt_text_text_algorithm_v1(site_alt_text_text_open_v1(SITE))).to_equal("ordered")
+        collection_site_select_clear_v1()
+
+describe "clearing a map":
+    it "empties it and keeps the handle and the algorithm":
+        # @req REQ-COLLALT-04
+        for token in ALGORITHMS:
+            select_only(token)
+            val h = site_alt_i64_bool_open_v1(SITE)
+            site_alt_i64_bool_set_v1(h, 1, true)
+            site_alt_i64_bool_set_v1(h, 2, false)
+            expect(site_alt_i64_bool_len_v1(h)).to_equal(2)  # oracle: two keys were set
+            step("{token}: clear drops the entries")
+            site_alt_i64_bool_clear_v1(h)
+            expect(site_alt_i64_bool_len_v1(h)).to_equal(0)  # oracle: clear leaves no entry
+            expect(site_alt_i64_bool_has_v1(h, 1)).to_equal(false)
+            expect(site_alt_i64_bool_has_v1(h, 2)).to_equal(false)
+            step("{token}: the same handle still names a map of the same algorithm, and it takes new entries")
+            expect(site_alt_i64_bool_algorithm_v1(h)).to_equal(token)
+            site_alt_i64_bool_set_v1(h, 3, true)
+            expect(site_alt_i64_bool_len_v1(h)).to_equal(1)  # oracle: only the entry set after the clear
+        collection_site_select_clear_v1()
+
+    it "keeps the algorithm it was opened with even if the selection moved meanwhile":
+        # @req REQ-COLLALT-04
+        select_only("ordered")
+        val h = site_alt_i64_bool_open_v1(SITE)
+        site_alt_i64_bool_set_v1(h, 1, true)
+        step("Move the selection, then clear the open map")
+        select_only("linear")
+        site_alt_i64_bool_clear_v1(h)
+        expect(site_alt_i64_bool_algorithm_v1(h)).to_equal("ordered")
+        collection_site_select_clear_v1()
+
+describe "publishing the pools from a transient scope":
+    it "promotes every pool inside a paused scope and refuses outside one":
+        # @req REQ-COLLALT-05
+        select_only("hash")
+        val ib = site_alt_i64_bool_open_v1(SITE)
+        val tb = site_alt_text_bool_open_v1(SITE)
+        val tt = site_alt_text_text_open_v1(SITE)
+        step("Outside a scope there is nothing to publish into: promotion fails closed")
+        expect(site_alt_pools_promote_v1()).to_equal(false)
+        step("Write inside a scope, pause it and promote, as the MIR scoped lowering does")
+        expect(transient_scope_begin()).to_equal(true)
+        site_alt_i64_bool_clear_v1(ib)
+        site_alt_i64_bool_set_v1(ib, 7, true)
+        site_alt_text_bool_set_v1(tb, "k", true)
+        site_alt_text_text_set_v1(tt, "k", "v")
+        expect(transient_scope_pause()).to_equal(true)
+        val promoted = site_alt_pools_promote_v1()
+        expect(transient_scope_end()).to_equal(true)
+        expect(promoted).to_equal(true)
+        step("After the scope ends every map still answers")
+        expect(site_alt_i64_bool_has_v1(ib, 7)).to_equal(true)
+        expect(bool_text(site_alt_text_bool_get_v1(tb, "k"))).to_equal("true")
+        expect(text_text_of(site_alt_text_text_get_v1(tt, "k"))).to_equal("v")
+        collection_site_select_clear_v1()
+
+describe "two opens of one site":
+    it "give independent maps in every pool":
+        # @req REQ-COLLALT-06
+        select_only("linear")
+        val ib1 = site_alt_i64_bool_open_v1(SITE)
+        val ib2 = site_alt_i64_bool_open_v1(SITE)
+        val tb1 = site_alt_text_bool_open_v1(SITE)
+        val tb2 = site_alt_text_bool_open_v1(SITE)
+        val tt1 = site_alt_text_text_open_v1(SITE)
+        val tt2 = site_alt_text_text_open_v1(SITE)
+        step("Distinct handles in each pool")
+        expect(ib1 != ib2).to_equal(true)  # oracle: every selected open creates its own map
+        expect(tb1 != tb2).to_equal(true)  # oracle: every selected open creates its own map
+        expect(tt1 != tt2).to_equal(true)  # oracle: every selected open creates its own map
+        step("An entry in the first map is not in the second")
+        site_alt_i64_bool_set_v1(ib1, 1, true)
+        site_alt_text_bool_set_v1(tb1, "k", true)
+        site_alt_text_text_set_v1(tt1, "k", "v")
+        expect(site_alt_i64_bool_has_v1(ib2, 1)).to_equal(false)
+        expect(site_alt_text_bool_has_v1(tb2, "k")).to_equal(false)
+        expect(site_alt_text_text_has_v1(tt2, "k")).to_equal(false)
+        expect(site_alt_i64_bool_len_v1(ib2)).to_equal(0)  # oracle: nothing was written to the second map
+        expect(site_alt_text_bool_len_v1(tb2)).to_equal(0)  # oracle: nothing was written to the second map
+        expect(site_alt_text_text_len_v1(tt2)).to_equal(0)  # oracle: nothing was written to the second map
+        collection_site_select_clear_v1()

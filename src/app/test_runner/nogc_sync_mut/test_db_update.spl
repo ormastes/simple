@@ -1,0 +1,157 @@
+# Test Database Update
+#
+# Records one finished run into the test database. Split out of
+# test_runner_helpers.spl (TODO 510) so the test-db lane child
+# (src/app/test_runner_new/test_db_lane_main.spl) can import it without the
+# helpers' other imports: test_runner_files (which reaches the doctest runner
+# and the compiler lexer) and compiler closure/call-graph analysis.
+# Keep this module off compiler.* and the runner's front half.
+
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use app.test_runner.nogc_sync_mut.test_db_types.{TestStatus}
+use std.database.test_extended.{TestRunCount, TestRunAgeHours, TestDurationMs, TestSourceRevision, current_test_source_revision}
+use app.test_runner.nogc_sync_mut.test_db_record.{TestDbRunRecord}
+use std.common.traceability.case_events.{decode_trace_case_events}
+use std.common.traceability.run_plan.{TraceCaseEventFile, TraceRunPlan, trace_plan_with_sources}
+use std.common.traceability.sspec_inventory.{prepared_sspec_digests}
+use std.common.traceability.run_plan_codec.{encode_trace_run_plan}
+use app.test_runner.nogc_sync_mut.trace_summary.{validate_trace_summary}
+use std.common.perf.execution_metrics.{ResourcePresence}
+
+# Internal typed handoff from the verified parent only. There is deliberately
+# no codec or command-line flag for assigning source revisions to existing runs.
+pub struct VerifiedTraceCompletion:
+    plan: TraceRunPlan
+    inventory_digest: text
+    revision: TestSourceRevision
+
+pub fn update_verified_trace_record(record: TestDbRunRecord, binding: VerifiedTraceCompletion,
+        base: text = "doc/08_tracking/test/test_db") -> Result<RunnerTestDb, text>:
+    if binding.plan.run_id == "":
+        return Err("verified completion requires a prepared run")
+    apply_test_database_record(record, binding.plan.run_id, "", base, Some(binding))
+
+pub fn update_test_database_from_record(record: TestDbRunRecord, trace_run_id: text = "", trace_input_error: text = "", base: text = "doc/08_tracking/test/test_db") -> Result<RunnerTestDb, text>:
+    """Record one run into the test database. The core runner reaches this
+    through src/app/test_runner_new/test_db_lane_main.spl (a child process) so
+    the database modules stay out of its static closure; the row status
+    (in_development / passed / failed) was classified from the full
+    TestFileResult by test_db_record.test_db_file_row_from_result."""
+    apply_test_database_record(record, trace_run_id, trace_input_error, base, None)
+
+# Use the same active-run and frozen plan checks for both terminal paths.
+fn resume_bound_trace(binding: VerifiedTraceCompletion, base: text) -> Result<RunnerTestDb, text>:
+    val run_id = binding.plan.run_id
+    val db = RunnerTestDb.resume_trace_owner(run_id, true, base)?
+    val saved = match db.db.get_trace_run_plan(run_id)?:
+        case Some(plan): plan
+        case None: return Err("verified trace plan missing")
+    val metadata = match db.db.get_trace_sspec_metadata(run_id)?:
+        case Some(value): value
+        case None: return Err("verified trace metadata missing")
+    val expected_plan = encode_trace_run_plan(binding.plan)?
+    # Persisted SSpec plans omit the file hashes. Reconstruct the exact
+    # projection that the worker received after checking its acknowledgment.
+    val restored = trace_plan_with_sources(saved, prepared_sspec_digests(metadata))
+    val saved_plan = encode_trace_run_plan(restored)?
+    if saved_plan != expected_plan or metadata.inventory_digest != binding.inventory_digest:
+        return Err("trace completion differs from the acknowledged SSpec run")
+    val previous = db.db.get_trace_case_events_by_path(run_id)?
+    if previous.len() != 0:
+        return Err("verified completion refuses pre-existing case observations")
+    Ok(db)
+
+pub fn interrupt_verified_trace(binding: VerifiedTraceCompletion, base: text) -> Result<(), text>:
+    var db = resume_bound_trace(binding, base)?
+    db.db.interrupt_trace_run(binding.plan.run_id)?
+    db.save()
+
+fn apply_test_database_record(record: TestDbRunRecord, trace_run_id: text, trace_input_error: text,
+        base: text, verified: VerifiedTraceCompletion?) -> Result<RunnerTestDb, text>:
+    val db_result = match verified:
+        case Some(bound): resume_bound_trace(bound, base)
+        case None: if trace_run_id == "": RunnerTestDb.load_at(base) else: RunnerTestDb.resume_trace_owner(trace_run_id, false, base)
+    var db = match db_result:
+        case Ok(loaded): loaded
+        case Err(reason):
+            print "Warning: Could not load test database: {reason}"
+            return Err(reason)
+    val run_id = if trace_run_id == "": db.start_run(current_test_source_revision()) else: trace_run_id
+    if run_id == "":
+        return Err("cannot start a test run without a run table")
+    var trace_errors: [text] = []
+    if trace_input_error != "":
+        trace_errors.push(trace_input_error)
+    if trace_run_id != "" and record.timed_out.value > 0:
+        trace_errors.push("planned execution contains timed-out workers")
+    var actual_files: [TraceCaseEventFile] = []
+
+    for row in record.files:
+        if row.trace_case_events_sdn != "":
+            if trace_run_id != "":
+                match decode_trace_case_events(row.trace_case_events_sdn):
+                    case Ok(events): actual_files.push(TraceCaseEventFile(test_path: row.path, events: events))
+                    case Err(reason): trace_errors.push("{row.path}: {reason}")
+            match db.record_trace_case_events(run_id, row.path, row.trace_case_events_sdn):
+                case Ok(_): pass
+                case Err(reason): trace_errors.push("{row.path}: {reason}")
+
+    if trace_run_id != "":
+        match db.db.get_trace_run_plan(run_id):
+            case Ok(Some(plan)):
+                val expected = if val binding = verified: binding.plan else: plan
+                match validate_trace_summary(record, expected, actual_files):
+                    case Ok(_): pass
+                    case Err(reason): trace_errors.push(reason)
+            case Ok(_): trace_errors.push("frozen execution plan is missing")
+            case Err(reason): trace_errors.push(reason)
+    # A verified parent either commits the complete evidence and revision
+    # together or discards this in-memory owner. An interruption can then
+    # safely terminate the untouched prepared run using a fresh snapshot.
+    if verified.? and trace_errors.len() > 0:
+        return Err("verified trace rejected: " + trace_errors.join("; "))
+    # Unverified worker events still belong in the trace ledger. A prepared
+    # summary must reconcile before it can change ordinary verdict history,
+    # counters, or the timing baseline.
+    if trace_run_id == "" or trace_errors.len() == 0:
+        for row in record.files:
+            val status = if row.status == "in_development":
+                TestStatus.InDevelopment
+            elif row.status == "blocked":
+                TestStatus.Blocked
+            elif row.status == "feature_gated":
+                TestStatus.FeatureGated
+            elif row.status == "passed":
+                TestStatus.Passed
+            else:
+                TestStatus.Failed
+            db.update_test_result(
+                test_name: row.path,
+                test_file: row.path,
+                suite_name: "spec",
+                category: "",
+                status: status,
+                duration_ms: TestDurationMs(value: row.duration_ms.value.to_f64()),
+                cohort_id: row.cohort_id
+            )
+            if row.has_resource == ResourcePresence.Present:
+                db.record_resource_row(run_id, row)
+        val count = TestRunCount(value: record.test_count.value)
+        val passed = TestRunCount(value: record.passed.value)
+        val failed = TestRunCount(value: record.failed.value)
+        val timed_out = TestRunCount(value: record.timed_out.value)
+        if val binding = verified:
+            db.db.complete_verified_trace_run(run_id, count, passed, failed, timed_out, binding.revision)?
+        else:
+            db.complete_run(run_id, count, passed, failed, timed_out)
+    db.cleanup_stale_runs(TestRunAgeHours(value: 48))
+    val save_result = db.save()
+    match save_result:
+        case Ok(_):
+            if trace_errors.len() > 0:
+                val message = if trace_run_id == "": "trace event persistence failed after summary save: " else: "prepared trace summary was not recorded: "
+                return Err(message + trace_errors.join("; "))
+            Ok(db)
+        case Err(reason):
+            print "Warning: Could not save test database: {reason}"
+            Err(reason)

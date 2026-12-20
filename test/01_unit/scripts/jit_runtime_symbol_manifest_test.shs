@@ -1,0 +1,93 @@
+#!/bin/sh
+# Source-fixture controls for the JIT runtime manifest gate.
+set -eu
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+guard="$repo/scripts/check/check-jit-runtime-symbol-manifest.shs"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT INT TERM
+root="$work/repo with spaces"
+manifest="$root/src/compiler_rust/common/src/runtime_symbols.rs"
+codegen="$root/src/compiler_rust/compiler/src/codegen"
+runtime="$root/src/compiler_rust/runtime/src"
+mkdir -p "$(dirname "$manifest")" "$codegen" "$runtime" "$work/error-bin"
+
+cat > "$manifest" <<'EOF'
+pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
+    "rt_covered",
+];
+EOF
+cat > "$runtime/lib.rs" <<'EOF'
+#[no_mangle]
+pub extern "C" fn rt_covered() {}
+#[no_mangle]
+pub extern "C" fn rt_required() {}
+EOF
+
+scan_path=$PATH
+run_case() {
+    label=$1
+    expected=$2
+    verdict=$3
+    rc=0
+    PATH="$scan_path" sh "$guard" "$root" > "$work/out" 2> "$work/err" || rc=$?
+    last=$(tail -1 "$work/out")
+    if [ "$rc" -ne "$expected" ]; then
+        printf 'FAIL — %s: exit %s, expected %s\n' "$label" "$rc" "$expected" >&2
+        cat "$work/out" "$work/err" >&2
+        exit 1
+    fi
+    case "$last" in
+        "$verdict"*) ;;
+        *)
+            printf 'FAIL — %s: last line "%s" missing "%s"\n' "$label" "$last" "$verdict" >&2
+            cat "$work/out" "$work/err" >&2
+            exit 1
+            ;;
+    esac
+}
+
+printf '%s\n' 'const EMITTED: &[&str] = &["rt_covered", "rt_required"];' > "$codegen/emits.rs"
+run_case ungated-missing 1 'FAIL — '
+grep -Fqx '  rt_required' "$work/out"
+
+printf '%s\n' 'const EMITTED: &str = "rt_covered";' > "$codegen/emits.rs"
+run_case ungated-covered 0 'PASS — '
+
+cat > "$manifest" <<'EOF'
+pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
+    // An extern "C" comment names no symbol.
+    // A commented terminator: ];
+    "rt_covered",
+];
+EOF
+run_case manifest-line-comments 0 'PASS — '
+
+cat >> "$runtime/lib.rs" <<'EOF'
+#[cfg(feature = "optional")]
+mod optional;
+EOF
+cat > "$runtime/optional.rs" <<'EOF'
+#[no_mangle]
+pub extern "C" fn rt_optional() {}
+EOF
+printf '%s\n' 'const EMITTED: &[&str] = &["rt_covered", "rt_optional"];' > "$codegen/emits.rs"
+run_case gated-definition-exempt 0 'PASS — '
+
+printf '%s\n' 'const UNRELATED: &str = "no runtime symbol";' > "$codegen/emits.rs"
+run_case no-emitted-symbols 0 'PASS — '
+
+printf '#!/bin/sh\nexit 2\n' > "$work/error-bin/grep"
+chmod +x "$work/error-bin/grep"
+scan_path="$work/error-bin:$PATH"
+run_case codegen-reader-error 2 'ERROR — nothing was checked'
+scan_path=$PATH
+
+mv "$codegen/emits.rs" "$work/emits.rs"
+run_case no-codegen-sources 2 'ERROR — nothing was checked'
+mv "$work/emits.rs" "$codegen/emits.rs"
+
+printf '%s\n' 'pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[' > "$manifest"
+run_case unterminated-manifest 2 'ERROR — nothing was checked'
+
+echo 'PASS — 8 JIT runtime manifest controls'

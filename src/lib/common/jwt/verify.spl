@@ -1,0 +1,53 @@
+# JWT Verify — Real JWKS-based Signature Verification (Phase 3)
+#
+# Supports EdDSA (Ed25519 OKP), ES256 (EC P-256), and RS256 (RSA PKCS#1 v1.5 SHA-256).
+# Enforces RFC 8725 JWT best practices:
+#   - Rejects alg:"none" and missing/mismatched alg
+#   - Rejects untrusted remote key header URLs (jku, x5u)
+#   - Enforces algorithm <-> JWK key-type/curve consistency
+#   - Matches `kid` when present in JWT header (never picks a wrong key silently)
+
+use std.common.jwt.encode.jwt_signing_input_bytes_v1
+use std.common.jwt.jwks.{JwkEntryV1, jwk_ec_p256_to_spki, jwk_rsa_to_spki}
+use std.common.jwt.eddsa.verify_eddsa_jwk_v1
+use std.common.jwt.verify_policy_v1.{verify_jwk_metadata_v1, verify_jwt_with_jwks_policy_v1}
+use std.common.crypto.ecdsa_p256.{ecdsa_p256_verify}
+use std.common.crypto.signature_sffi.{rsa_sha256_verify_checked}
+
+pub fn verify_with_jwk_entry(
+    signing_input_text: text,
+    sig_bytes: [u8],
+    alg: text,
+    entry: JwkEntryV1
+) -> Result<bool, text>:
+    if alg == "EdDSA":
+        return verify_eddsa_jwk_v1(signing_input_text, sig_bytes, alg, entry)
+    verify_jwk_metadata_v1(entry, alg)?
+    val msg = jwt_signing_input_bytes_v1(signing_input_text)
+
+    if alg == "ES256":
+        val spki = jwk_ec_p256_to_spki(entry)?
+        if sig_bytes.len() != 64u64:
+            return Ok(false)
+        return ecdsa_p256_verify(spki, msg, sig_bytes)
+
+    if alg == "RS256":
+        val spki = jwk_rsa_to_spki(entry)?
+        val ok = rsa_sha256_verify_checked(spki, msg, sig_bytes)?
+        return Ok(ok)
+
+    Err("unsupported JWT signature algorithm '{alg}'")
+
+pub fn verify_jwt_with_jwks(
+    token: text,
+    jwks_json: text,
+    allowed_algs: [text]
+) -> Result<text, text>:
+    verify_jwt_with_jwks_policy_v1(token, jwks_json, allowed_algs, verify_with_jwk_entry)
+
+# Verify the JWT signature against a JWKS JSON document.
+# alg: expected signing algorithm string, e.g. "EdDSA", "ES256", "RS256".
+pub fn verify_signature(token: text, jwks_json: text, alg: text) -> bool:
+    if alg == "" or alg == "none":
+        return false
+    verify_jwt_with_jwks(token, jwks_json, [alg]).is_ok()

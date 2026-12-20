@@ -1,0 +1,79 @@
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 40%
+# @tag: unit, gui, ui, memory
+"""Regression spec for Bug 2: software GUI content frames reuse spare CPU engine & font owner without 26 MB/frame RSS growth."""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent, UITree}
+use nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    gui_content_frame_cache_clear, gui_content_has_spare_font_owner,
+    gui_content_has_spare_cpu_engine, gui_session_content_frame_selected
+}
+
+fn _make_tree(checked: bool) -> UITree:
+    build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", checked),
+    ]))
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+describe "gui_session_content_frame_selected software RSS regression":
+    it "reuses spare CPU engine and font owner across repeated frames with bounded RSS growth":
+        gui_content_frame_cache_clear()
+        expect(gui_content_has_spare_cpu_engine()).to_equal(false)
+        expect(gui_content_has_spare_font_owner()).to_equal(false)
+
+        var baseline_on: [u32] = []
+        var baseline_off: [u32] = []
+        var rss_after_warmup: i64 = -1
+        var i: i64 = 0
+        while i < 3:
+            val rev = i + 1
+            val checked = (i % 2) == 0
+            var s = UISession.new(_make_tree(checked))
+            s.dispatch(UIEvent.Resize(40, 24))
+            val f = gui_session_content_frame_selected(
+                s, "1", "", 0, 0, 40, 24, rev, rev, [], "software")
+            expect(f.fallback_reason).to_equal("")
+            expect(f.resolved_backend).to_equal("cpu")
+            expect(f.frame.pixels.len()).to_equal(40 * 24)
+            expect(gui_content_has_spare_cpu_engine()).to_equal(true)
+            expect(gui_content_has_spare_font_owner()).to_equal(true)
+            if i == 0:
+                baseline_on = f.frame.pixels
+            elif i == 1:
+                baseline_off = f.frame.pixels
+                expect(baseline_off == baseline_on).to_equal(false)
+            else:
+                expect(f.frame.pixels == baseline_on).to_equal(true)
+            if i == 1:
+                rss_after_warmup = _rss_kb()
+            i = i + 1
+
+        val rss_end = _rss_kb()
+        if rss_after_warmup > 0 and rss_end > 0:
+            # Bug 2 grew ~26 MB/frame. Steady-state growth with spare engine +
+            # font reuse must stay far below 5 MB/frame.
+            val delta_kb = rss_end - rss_after_warmup
+            expect(delta_kb < 5_000).to_equal(true)
+
+        # Size change replaces the spare CPU engine cleanly without breaking parity.
+        var s_wide = UISession.new(_make_tree(true))
+        s_wide.dispatch(UIEvent.Resize(48, 24))
+        val f_wide = gui_session_content_frame_selected(
+            s_wide, "1", "", 0, 0, 48, 24, 99, 99, [], "software")
+        expect(f_wide.fallback_reason).to_equal("")
+        expect(f_wide.frame.pixels.len()).to_equal(48 * 24)
+        expect(gui_content_has_spare_cpu_engine()).to_equal(true)
+
+        gui_content_frame_cache_clear()
+        expect(gui_content_has_spare_cpu_engine()).to_equal(false)
+        expect(gui_content_has_spare_font_owner()).to_equal(false)

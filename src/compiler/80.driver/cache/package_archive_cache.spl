@@ -1,0 +1,465 @@
+# Pinned package archive admission and atomic SCC publication.
+
+use compiler.driver.cache.cas_store.{cas_blob_path, cas_put}
+use compiler.driver.cache.cache_text_join.{cache_text_join_v1}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+use compiler.driver.cache.cas_batch_transaction.{
+    cas_batch_abort_v1, cas_batch_begin_v1, cas_batch_current_v1,
+    cas_batch_lookup_receipt_digest_v1, cas_batch_publish_v1,
+    cas_batch_stage_object_v1
+}
+use compiler.driver.cache.package_archive_types.{
+    PackageActionKeyV1, PackageArchiveMemberReceiptV1,
+    PackageArchiveReceiptV1, package_archive_receipt_canonical_fields_v1,
+    package_archive_receipt_digest_v1
+}
+use compiler.driver.cache.package_module_index.{PackageModuleIndexEntryV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.string_core.{text_validate_utf8}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_async_mut.io.file_meta.{file_size}
+use compiler.hir.archive.interface_action_archive.{
+    interface_action_archive_payloads_decode_v1
+}
+
+val PACKAGE_ARCHIVE_MANIFEST_V1: text = "simple-interface-action-archive-v1"
+val PACKAGE_ARCHIVE_MAX_BYTES_V1: i64 = 1073741824
+val PACKAGE_ARCHIVE_RECEIPT_MAX_BYTES_V1: i64 = 4 * 1024 * 1024
+
+struct PackageArchiveAuthorityV1:
+    producer_digest: text
+    root_generation: text
+    variant_digest: text
+    scv_revision_id: text
+    scv_tree_id: text
+    inventory_digest: text
+
+struct PackageArchiveLoadV1:
+    valid: bool
+    reason: text
+    source_required: bool
+    archive_path: text
+    receipt: PackageArchiveReceiptV1?
+
+struct PackageArchivePublishInputV1:
+    entry: PackageModuleIndexEntryV1
+    dependency_interface_digests: [text]
+    interface_content: text
+    action_content: text
+    success: bool
+
+fn package_archive_aggregate_entry_v1(
+    entries: [PackageModuleIndexEntryV1]
+) -> PackageModuleIndexEntryV1?:
+    if entries.len() == 0:
+        return None
+    val package_identity = entries[0].package_identity
+    val scc_identity = entries[0].scc_identity
+    var module_identities: [text] = []
+    var metadata_digests: [text] = []
+    var action_digests: [text] = []
+    var dependency_modules: [text] = []
+    for entry in entries:
+        if (entry.package_identity != package_identity or
+                entry.scc_identity != scc_identity or
+                module_identities.contains(entry.module_identity)):
+            return None
+        module_identities.push(entry.module_identity)
+        metadata_digests.push(entry.smf_metadata_digest)
+        action_digests.push(entry.action_digest)
+        for imported in entry.direct_imports:
+            if not dependency_modules.contains(imported):
+                dependency_modules.push(imported)
+    module_identities = canonical_identity_sort_texts(module_identities)
+    metadata_digests = canonical_identity_sort_texts(metadata_digests)
+    action_digests = canonical_identity_sort_texts(action_digests)
+    dependency_modules = canonical_identity_sort_texts(dependency_modules)
+    val module_names = cache_text_join_v1(module_identities, ",")
+    val metadata = cache_text_join_v1(metadata_digests, "|")
+    val actions = cache_text_join_v1(action_digests, "|")
+    if module_names.is_none() or metadata.is_none() or actions.is_none():
+        return None
+    val module_name_text = module_names.unwrap()
+    val metadata_text = metadata.unwrap()
+    val action_text = actions.unwrap()
+    Some(PackageModuleIndexEntryV1(
+        package_identity, module_name_text, "", "",
+        sha256_text(metadata_text), "", "", "", "",
+        sha256_text(action_text), "", scc_identity,
+        dependency_modules, []))
+
+fn package_archive_digest_valid_v1(value: text) -> bool:
+    if value.byte_len() != 64:
+        return false
+    var index = 0
+    while index < 64:
+        val code = value.byte_at(index) as i64
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
+            return false
+        index = index + 1
+    true
+
+fn package_archive_token_valid_v1(value: text) -> bool:
+    value != "" and not value.contains("\n") and not value.contains("\r") and
+        not value.contains(":") and not value.contains("|")
+
+# Both receipt and payload reads use this budgeted no-follow CAS boundary.
+# A size preflight bounds allocation only, never admission: the no-follow reader
+# checks the opened handle again and refuses growth beyond that exact budget.
+# SHA verification happens before callers decode or admit any returned bytes.
+fn package_archive_read_verified_v1(
+    root: text, digest: text, max_bytes: i64
+) -> Result<text, text>:
+    if root == "" or not package_archive_digest_valid_v1(digest) or
+            max_bytes <= 0 or max_bytes > PACKAGE_ARCHIVE_MAX_BYTES_V1:
+        return Err("archive-read-authority-invalid")
+    val path = cas_blob_path(root, digest)
+    val extent = file_size(path)
+    if extent <= 0 or extent > max_bytes:
+        return Err("archive-object-extent-invalid")
+    # The current facade allocates its requested bound. Pass the observed file
+    # extent rather than allocating the full 1 GiB policy cap for small hits.
+    val read = file_read_regular_no_follow_bounded(path, extent)
+    if read.is_err():
+        return Err("archive-object-unavailable")
+    val content = read.unwrap()
+    if content.len() != extent:
+        return Err("archive-object-oversized")
+    if sha256_text(content) != digest:
+        return Err("archive-object-digest-mismatch")
+    Ok(content)
+
+fn package_archive_sorted_dependencies_v1(values: [text]) -> [text]?:
+    val sorted = canonical_identity_sort_texts(values)
+    var previous = ""
+    for digest in sorted:
+        if not package_archive_digest_valid_v1(digest) or digest == previous:
+            return None
+        previous = digest
+    Some(sorted)
+
+fn package_archive_field_v1(line: text, prefix: text) -> text?:
+    if not line.starts_with(prefix):
+        return None
+    Some(line.substring(prefix.byte_len()))
+
+struct PackageArchiveDecimalU64V1:
+    valid: bool
+    value: u64
+
+fn package_archive_decimal_u64_v1(value: text) -> PackageArchiveDecimalU64V1:
+    if value == "" or (value.len() > 1 and value.starts_with("0")):
+        return PackageArchiveDecimalU64V1(false, 0u64)
+    var number = 0u64
+    var index = 0
+    while index < value.byte_len():
+        val code = value.byte_at(index) as i64
+        if code < 48 or code > 57:
+            return PackageArchiveDecimalU64V1(false, 0u64)
+        val digit = (code - 48).to_u64()
+        if number > 1844674407370955161u64 or
+                (number == 1844674407370955161u64 and digit > 5u64):
+            return PackageArchiveDecimalU64V1(false, 0u64)
+        number = number * 10u64 + digit
+        index = index + 1
+    PackageArchiveDecimalU64V1(true, number)
+
+fn package_archive_manifest_v1(
+    entry: PackageModuleIndexEntryV1, authority: PackageArchiveAuthorityV1,
+    dependency_interface_digests: [text], interface_digest: text,
+    action_digest: text
+) -> text:
+    val dependencies = package_archive_sorted_dependencies_v1(
+        dependency_interface_digests)
+    if (dependencies.is_none() or
+            not package_archive_token_valid_v1(entry.package_identity) or
+            authority.root_generation == "" or authority.root_generation.contains("\n") or
+            authority.root_generation.contains("\r") or
+            not package_archive_digest_valid_v1(entry.action_digest) or
+            not package_archive_digest_valid_v1(entry.smf_metadata_digest) or
+            not package_archive_digest_valid_v1(authority.producer_digest) or
+            not package_archive_digest_valid_v1(authority.variant_digest) or
+            not package_archive_digest_valid_v1(interface_digest) or
+            not package_archive_digest_valid_v1(action_digest)):
+        return ""
+    val dependency_list = dependencies.unwrap()
+    val dependency_text = cache_text_join_v1(dependency_list, ",")
+    if dependency_text.is_none():
+        return ""
+    val dependency_text_value = dependency_text.unwrap()
+    cache_text_join_v1([PACKAGE_ARCHIVE_MANIFEST_V1,
+        "package={entry.package_identity}",
+        "variant={authority.variant_digest}",
+        "producer={authority.producer_digest}",
+        "dependencies={dependency_list.len()};{dependency_text_value}",
+        "interface={interface_digest}",
+        "action={action_digest}"], "\n") ?? ""
+
+fn package_archive_build_receipt_v1(
+    entry: PackageModuleIndexEntryV1, authority: PackageArchiveAuthorityV1,
+    dependencies: [text], manifest: text, interface_content: text,
+    action_content: text
+) -> (text, PackageArchiveReceiptV1):
+    val action_bytes = action_content.bytes().len().to_u64()
+    val interface_bytes = interface_content.bytes().len().to_u64()
+    val manifest_bytes = manifest.bytes().len().to_u64()
+    val archive_content = action_content + interface_content + manifest
+    val members: [PackageArchiveMemberReceiptV1] = [
+        PackageArchiveMemberReceiptV1(
+            "actions.smf", 0, action_bytes, sha256_text(action_content)),
+        PackageArchiveMemberReceiptV1(
+            "interface.smf", action_bytes, interface_bytes,
+            sha256_text(interface_content)),
+        PackageArchiveMemberReceiptV1(
+            "manifest.sdn", action_bytes + interface_bytes, manifest_bytes,
+            sha256_text(manifest))]
+    val provisional = PackageArchiveReceiptV1(
+        entry.package_identity, entry.action_digest,
+        sha256_text(archive_content), entry.smf_metadata_digest,
+        authority.root_generation, authority.producer_digest,
+        authority.variant_digest, dependencies, members, "")
+    val receipt = PackageArchiveReceiptV1(
+        provisional.package_key, provisional.action_key,
+        provisional.archive_digest, provisional.normalized_metadata_digest,
+        provisional.producer_identity, provisional.producer_digest,
+        provisional.variant_digest, provisional.dependency_interface_digests,
+        provisional.members, package_archive_receipt_digest_v1(provisional))
+    (archive_content, receipt)
+
+fn package_archive_receipt_decode_v1(content: text) -> PackageArchiveReceiptV1?:
+    val lines = content.split("\n")
+    if lines.len() < 10 or lines[0] != "simple-package-archive-receipt-v1":
+        return None
+    val package_key = package_archive_field_v1(lines[1], "package=") ?? ""
+    val action_key = package_archive_field_v1(lines[2], "action=") ?? ""
+    val archive_digest = package_archive_field_v1(lines[3], "archive=") ?? ""
+    val metadata_digest = package_archive_field_v1(lines[4], "metadata=") ?? ""
+    val producer_identity = package_archive_field_v1(
+        lines[5], "producer-identity=") ?? ""
+    val producer_digest = package_archive_field_v1(lines[6], "producer=") ?? ""
+    val variant_digest = package_archive_field_v1(lines[7], "variant=") ?? ""
+    val dependency_text = package_archive_field_v1(
+        lines[8], "dependencies=") ?? ""
+    var dependencies: [text] = []
+    if dependency_text != "":
+        dependencies = dependency_text.split(",")
+    val member_count = (package_archive_field_v1(
+        lines[9], "members=") ?? "").to_int() ?? -1
+    var members: [PackageArchiveMemberReceiptV1] = []
+    var index = 10
+    while index < lines.len() and lines[index] != "":
+        val fields = package_archive_field_v1(lines[index], "member=") ?? ""
+        val parts = fields.split(":")
+        if parts.len() != 5:
+            return None
+        val name_length = parts[0].to_int() ?? -1
+        val offset_parsed = package_archive_decimal_u64_v1(parts[2])
+        val extent_parsed = package_archive_decimal_u64_v1(parts[3])
+        if not offset_parsed.valid or not extent_parsed.valid:
+            return None
+        val offset = offset_parsed.value
+        val extent = extent_parsed.value
+        if name_length != parts[1].len() or extent == 0:
+            return None
+        members = members.push(PackageArchiveMemberReceiptV1(
+            parts[1], offset, extent, parts[4]))
+        index = index + 1
+    if members.len() != member_count or
+            not package_archive_token_valid_v1(package_key) or producer_identity == "" or
+            not package_archive_digest_valid_v1(action_key) or
+            not package_archive_digest_valid_v1(archive_digest) or
+            not package_archive_digest_valid_v1(metadata_digest) or
+            not package_archive_digest_valid_v1(producer_digest) or
+            not package_archive_digest_valid_v1(variant_digest):
+        return None
+    val provisional = PackageArchiveReceiptV1(
+        package_key, action_key, archive_digest, metadata_digest,
+        producer_identity, producer_digest, variant_digest, dependencies,
+        members, "")
+    Some(PackageArchiveReceiptV1(
+        package_key, action_key, archive_digest, metadata_digest,
+        producer_identity, producer_digest, variant_digest, dependencies,
+        members, package_archive_receipt_digest_v1(provisional)))
+
+# Shared warm/cold admission for the archive whose whole digest the CAS owner
+# already verified. Offsets are byte offsets, not character positions.
+fn package_archive_payloads_v1(
+    archive_content: text, receipt: PackageArchiveReceiptV1
+) -> Result<(text, text, text, text), text>:
+    val size = archive_content.len().to_u64()
+    if size == 0 or size > 1073741824u64 or receipt.members.len() != 3:
+        return Err("archive-layout-invalid")
+    val names: [text] = ["actions.smf", "interface.smf", "manifest.sdn"]
+    var previous_end: u64 = 0
+    var payloads: [text] = []
+    var index = 0
+    while index < 3:
+        val member = receipt.members[index]
+        if member.name != names[index] or member.offset != previous_end or
+                member.extent == 0 or member.offset > size or
+                member.extent > size - member.offset:
+            return Err("archive-layout-invalid")
+        val end = member.offset + member.extent
+        val payload = archive_content.slice(member.offset.to_i64(), end.to_i64())
+        if payload.len().to_u64() != member.extent:
+            return Err("archive-layout-invalid")
+        if not text_validate_utf8(payload):
+            return Err("archive-member-utf8-invalid")
+        if sha256_text(payload) != member.payload_digest:
+            return Err("archive-member-digest-mismatch")
+        payloads.push(payload)
+        previous_end = end
+        index = index + 1
+    if previous_end != size:
+        return Err("archive-layout-invalid")
+    val dependencies = package_archive_sorted_dependencies_v1(receipt.dependency_interface_digests)
+    if dependencies.is_none() or dependencies.unwrap() != receipt.dependency_interface_digests:
+        return Err("archive-manifest-invalid")
+    val dependency_text = cache_text_join_v1(receipt.dependency_interface_digests, ",") ?? ""
+    val manifest = cache_text_join_v1([PACKAGE_ARCHIVE_MANIFEST_V1,
+        "package={receipt.package_key}", "variant={receipt.variant_digest}",
+        "producer={receipt.producer_digest}",
+        "dependencies={receipt.dependency_interface_digests.len()};{dependency_text}",
+        "interface={receipt.members[1].payload_digest}",
+        "action={receipt.members[0].payload_digest}"], "\n") ?? ""
+    if manifest == "" or payloads[2] != manifest:
+        return Err("archive-manifest-invalid")
+    Ok((receipt.members[1].payload_digest, receipt.members[0].payload_digest,
+        payloads[1], payloads[0]))
+
+fn package_archive_load_v1(
+    root: text, entry: PackageModuleIndexEntryV1,
+    authority: PackageArchiveAuthorityV1,
+    dependency_interface_digests: [text]
+) -> PackageArchiveLoadV1:
+    val receipt_digest = cas_batch_lookup_receipt_digest_v1(
+        root, entry.package_identity, entry.action_digest)
+    if receipt_digest.is_none():
+        return PackageArchiveLoadV1(false, "archive-missing", true, "", None)
+    val receipt_digest_value = receipt_digest.unwrap()
+    if not package_archive_digest_valid_v1(receipt_digest_value):
+        return PackageArchiveLoadV1(false, "archive-receipt-invalid", false, "", None)
+    val receipt_content = package_archive_read_verified_v1(
+        root, receipt_digest_value, PACKAGE_ARCHIVE_RECEIPT_MAX_BYTES_V1)
+    if receipt_content.is_err():
+        return PackageArchiveLoadV1(
+            false, "archive-receipt-missing", false, "", None)
+    val receipt_content_value = receipt_content.unwrap()
+    val receipt = package_archive_receipt_decode_v1(receipt_content_value)
+    if receipt.is_none():
+        return PackageArchiveLoadV1(
+            false, "archive-receipt-invalid", false, "", None)
+    val receipt_value = receipt.unwrap()
+    if receipt_value.receipt_digest != receipt_digest_value:
+        return PackageArchiveLoadV1(
+            false, "archive-receipt-invalid", false, "", None)
+    val dependencies = package_archive_sorted_dependencies_v1(
+        dependency_interface_digests)
+    if dependencies.is_none():
+        return PackageArchiveLoadV1(
+            false, "archive-provenance-mismatch", false, "", None)
+    val dependency_values = dependencies.unwrap()
+    if (receipt_value.package_key != entry.package_identity or
+            receipt_value.action_key != entry.action_digest or
+            receipt_value.normalized_metadata_digest != entry.smf_metadata_digest or
+            receipt_value.producer_digest != authority.producer_digest or
+            receipt_value.producer_identity != authority.root_generation or
+            receipt_value.variant_digest != authority.variant_digest or
+            receipt_value.dependency_interface_digests != dependency_values):
+        return PackageArchiveLoadV1(
+            false, "archive-provenance-mismatch", false, "", None)
+    # Mapping/receipt admission is insufficient: the archive itself may have
+    # disappeared or been corrupted after publication. CAS verifies its hash;
+    # shared layout admission proves every member and manifest binding.
+    val archive = package_archive_read_verified_v1(
+        root, receipt_value.archive_digest, PACKAGE_ARCHIVE_MAX_BYTES_V1)
+    if archive.is_err():
+        return PackageArchiveLoadV1(false, "archive-content-unavailable", false, "", None)
+    val payloads = package_archive_payloads_v1(archive.unwrap(), receipt_value)
+    val decoded = match payloads:
+        case Ok(value): value
+        case Err(reason):
+            return PackageArchiveLoadV1(false, reason, false, "", None)
+    if interface_action_archive_payloads_decode_v1(decoded.2, decoded.3).is_err():
+        return PackageArchiveLoadV1(false, "archive-semantic-invalid", false, "", None)
+    # The path is not a lifetime capability. Consumers must still pin and
+    # revalidate before installing or executing members after this return.
+    PackageArchiveLoadV1(
+        true, "ok", false, cas_blob_path(root, receipt_value.archive_digest), receipt)
+
+fn package_archive_publish_scc_v1(
+    root: text, scc_identity: text, authority: PackageArchiveAuthorityV1,
+    inputs: [PackageArchivePublishInputV1]
+) -> bool:
+    if scc_identity == "" or inputs.len() == 0:
+        return false
+    var required: [text] = []
+    for input in inputs:
+        if not input.success or input.entry.scc_identity != scc_identity:
+            return false
+        if not required.contains(input.entry.package_identity):
+            required = required.push(input.entry.package_identity)
+    val begun = cas_batch_begin_v1(
+        root, cas_batch_current_v1(root), scc_identity, required)
+    if begun.is_err():
+        return false
+    var transaction = begun.unwrap()
+    for package_identity in required:
+        var package_entries: [PackageModuleIndexEntryV1] = []
+        var dependencies_all: [text] = []
+        var interfaces: [text] = []
+        var actions: [text] = []
+        for raw_input in inputs:
+            val input: PackageArchivePublishInputV1 = raw_input
+            if input.entry.package_identity != package_identity:
+                continue
+            package_entries.push(input.entry)
+            for dep_digest in input.dependency_interface_digests:
+                dependencies_all = dependencies_all.push(dep_digest)
+            interfaces.push(input.interface_content)
+            actions.push(input.action_content)
+        val aggregate = package_archive_aggregate_entry_v1(package_entries)
+        if aggregate.is_none():
+            _ = cas_batch_abort_v1(transaction)
+            return false
+        val aggregate_entry = aggregate.unwrap()
+        val dependencies = package_archive_sorted_dependencies_v1(
+            dependencies_all)
+        val interface_content = cache_text_join_v1(interfaces, "\n")
+        val action_content = cache_text_join_v1(actions, "\n")
+        if interface_content.is_none() or action_content.is_none():
+            _ = cas_batch_abort_v1(transaction)
+            return false
+        val interface_text = interface_content.unwrap()
+        val action_text = action_content.unwrap()
+        val interface_digest = sha256_text(interface_text)
+        val manifest = package_archive_manifest_v1(
+            aggregate_entry, authority, dependencies_all,
+            interface_digest, sha256_text(action_text))
+        if dependencies.is_none() or manifest == "":
+            _ = cas_batch_abort_v1(transaction)
+            return false
+        val dependency_digests = dependencies.unwrap()
+        val (archive_content, receipt) = package_archive_build_receipt_v1(
+            aggregate_entry, authority, dependency_digests, manifest,
+            interface_text, action_text)
+        if (cas_put(root, archive_content) != receipt.archive_digest or
+                cas_put(root, package_archive_receipt_canonical_fields_v1(receipt)) !=
+                    receipt.receipt_digest):
+            _ = cas_batch_abort_v1(transaction)
+            return false
+        if cas_batch_stage_object_v1(
+                transaction, package_identity,
+                PackageActionKeyV1(aggregate_entry.action_digest), receipt).is_err():
+            _ = cas_batch_abort_v1(transaction)
+            return false
+    cas_batch_publish_v1(transaction).is_ok()
+
+export PackageArchiveAuthorityV1, PackageArchiveLoadV1
+export PackageArchivePublishInputV1
+export package_archive_aggregate_entry_v1
+export package_archive_manifest_v1
+export package_archive_receipt_decode_v1
+export package_archive_load_v1, package_archive_publish_scc_v1
+export package_archive_payloads_v1
+export package_archive_read_verified_v1

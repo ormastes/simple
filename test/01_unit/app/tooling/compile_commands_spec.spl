@@ -1,0 +1,95 @@
+# Module: compile_commands_spec
+#
+# Feature: Compile & Check Command Option Handling
+# Category: Tooling
+# Status: Active
+#
+# Exercises compiler.common.driver_compile_options target-profile normalization,
+# compiler.common.build_mode_resolver target capability resolution, and
+# app.check.check_options validation and source-root extraction.
+
+use std.spec.*
+use std.spec.step
+use compiler.common.driver_compile_options.{
+    TargetBuildProfileV1, TargetDebugRequestV1, TargetTraceCapabilityV1,
+    TargetTraceResolutionV1, target_profile_normalize_v1, target_profile_identity_fields_v1
+}
+use compiler.common.build_mode_resolver.{BuildModeCapabilityV1}
+use app.check.check_options.{
+    check_option_value_error, check_option_error, check_source_roots
+}
+
+describe "target profile normalization":
+    # @manual scenario evidence
+    it "enables available trace in development debug mode":
+        # @req REQ-APP-TOOLING-001
+        step("Normalize development profile with DebugRequest.Enabled and Available trace")
+        match target_profile_normalize_v1(
+            TargetBuildProfileV1.Development,
+            TargetDebugRequestV1.Enabled,
+            false,
+            TargetTraceCapabilityV1.Available
+        ):
+            case Ok(norm):
+                expect(norm.trace_resolution == TargetTraceResolutionV1.Available).to_equal(true)
+                val fields = target_profile_identity_fields_v1(norm)
+                expect(fields.len()).to_equal(5)
+                expect(fields[1]).to_equal("target_profile=development")
+                expect(fields[3]).to_equal("target_trace_resolution=available")
+            case Err(_):
+                expect(false).to_equal(true)
+
+    it "rejects debug tracing in release profile":
+        # @req REQ-APP-TOOLING-001
+        step("Verify Release + DebugRequest.Enabled fails closed with conflict error")
+        match target_profile_normalize_v1(
+            TargetBuildProfileV1.Release,
+            TargetDebugRequestV1.Enabled,
+            false,
+            TargetTraceCapabilityV1.Available
+        ):
+            case Err(msg):
+                expect(msg).to_contain("TARGET-PROFILE-E-CONFLICT")
+            case Ok(_):
+                expect(false).to_equal(true)
+
+describe "build mode target capability resolution":
+    it "derives platform linker and relocation support for linux vs windows":
+        # @req REQ-APP-TOOLING-001
+        step("Check BuildModeCapabilityV1.for_target for Linux and Windows triples")
+        val linux_cap = BuildModeCapabilityV1.for_target("x86_64-unknown-linux-gnu", "linux")
+        expect(linux_cap.internal_elf_qualified).to_equal("true")
+        expect(linux_cap.mold_available).to_equal("true")
+        expect(linux_cap.dt_relr_supported).to_equal("true")
+
+        val win_cap = BuildModeCapabilityV1.for_target("x86_64-pc-windows-msvc", "windows")
+        expect(win_cap.internal_elf_qualified).to_equal("false")
+        expect(win_cap.mold_available).to_equal("false")
+        expect(win_cap.dt_relr_supported).to_equal("false")
+
+describe "check_options validation and source roots":
+    it "validates --log-mode, --surface, and --progress values":
+        # @req REQ-APP-TOOLING-001
+        step("Verify valid and invalid option values via check_option_value_error")
+        expect(check_option_value_error("--log-mode", "json")).to_equal("")
+        expect(check_option_value_error("--log-mode", "bad")).to_contain("invalid --log-mode")
+        expect(check_option_value_error("--surface", "tui")).to_equal("")
+        expect(check_option_value_error("--surface", "web")).to_contain("invalid --surface")
+        expect(check_option_value_error("--progress", "dot")).to_equal("")
+        expect(check_option_value_error("--progress", "")).to_contain("requires a value")
+
+    it "rejects unknown flags and help combined with files":
+        # @req REQ-APP-TOOLING-001
+        step("Verify fail-closed check_option_error diagnostics")
+        expect(check_option_error(["check", "--json", "src/main.spl"])).to_equal("")
+        expect(check_option_error(["check", "--help", "src/main.spl"])).to_contain("help cannot be combined")
+        expect(check_option_error(["check", "--bogus"])).to_contain("unknown option")
+        expect(check_option_error(["check", "--surface"])).to_contain("use --surface=")
+
+    it "normalizes source roots with trailing slashes":
+        # @req REQ-APP-TOOLING-001
+        step("Extract normalized --source-root paths via check_source_roots")
+        val roots = check_source_roots(["--source-root", "src/app", "--source-root=src/lib/"])
+        expect(roots.len()).to_equal(2)
+        expect(roots[0]).to_equal("src/app/")
+        expect(roots[1]).to_equal("src/lib/")

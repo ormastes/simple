@@ -1,0 +1,47 @@
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn float_bits_run(src: text) -> text:
+    val module = parse_full_frontend(src, "float_bits_main.spl", "float_bits_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("float_bits_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter f64 bit conversions":
+    it "preserves signed zero, a subnormal and noncanonical NaN payloads":
+        val program = r"""extern fn spl_f64_to_bits(value: f64) -> i64
+extern fn spl_bits_to_f64(bits: i64) -> f64
+
+fn same_bits(bits: i64) -> bool:
+    spl_f64_to_bits(spl_bits_to_f64(bits)) == bits
+
+fn main() -> i64:
+    if spl_f64_to_bits(-0.0) >= 0:
+        return 1
+    if not same_bits(1):
+        return 2
+    if not same_bits(9221120237041090565):
+        return 3
+    if not same_bits(-2251799813685243):
+        return 4
+    0
+"""
+        expect(float_bits_run(program)).to_equal("int:0")
+
+    it "rejects a numeric conversion in place of a bitcast":
+        expect(float_bits_run("extern fn spl_bits_to_f64(bits: f64) -> f64\nfn main() -> i64:\n    val bad = spl_bits_to_f64(1.5)\n    0\n")).to_equal("err:spl_bits_to_f64 requires i64")
+
+    it "rejects a bitcast with no operand":
+        expect(float_bits_run("extern fn spl_f64_to_bits() -> i64\nfn main() -> i64:\n    spl_f64_to_bits()\n")).to_equal("err:spl_f64_to_bits takes one argument")

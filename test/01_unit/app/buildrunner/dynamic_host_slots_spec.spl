@@ -1,0 +1,38 @@
+use std.spec.{describe, it, expect, step}
+use app.buildrunner.host_slots_v1.{build_runner_dynamic_host_slots_v1}
+
+val GIB: i64 = 1048576
+
+describe "BuildRunner dynamic host core & memory slot scaling":
+    it "scales up to host CPUs / host config when RAM and cgroup spare are plentiful":
+        step("20 cores, 0 active, 72 GiB MemAvailable, 17 GiB cgroup spare, 8 GiB reserve, 512 MiB worker, host max 20 -> 20 slots")
+        val slots = build_runner_dynamic_host_slots_v1(
+            20, 0, 20, -1, 20, 72 * GIB, 17 * GIB, 8 * GIB, 524288, 20)
+        expect(slots).to_equal(20)
+
+    it "scales down when MemAvailable or cgroup spare or idle CPU drops, keeping >= 1 when 0 active":
+        step("Low MemAvailable (9 GiB, 8 GiB reserve -> 1 GiB headroom at 512 MiB/worker) scales down to 2")
+        val low_mem = build_runner_dynamic_host_slots_v1(
+            20, 0, 20, -1, 20, 9 * GIB, 17 * GIB, 8 * GIB, 524288, 20)
+        expect(low_mem).to_equal(2)
+        step("Already 2 active when memory drops to 2 spare slots -> 0 additional slots")
+        val saturated = build_runner_dynamic_host_slots_v1(
+            20, 2, 20, -1, 20, 9 * GIB, 17 * GIB, 8 * GIB, 524288, 20)
+        expect(saturated).to_equal(0)
+        step("Tight cgroup spare (1.5 GiB at 512 MiB/worker) clamps total active to 3")
+        val tight_cg = build_runner_dynamic_host_slots_v1(
+            20, 1, 20, -1, 20, 72 * GIB, 3 * 524288, 8 * GIB, 524288, 20)
+        expect(tight_cg).to_equal(2)
+        step("Cpu quota (cpu.max = 6) bounds slots to 6")
+        val quota_cap = build_runner_dynamic_host_slots_v1(
+            20, 0, 20, 6, 20, 72 * GIB, 17 * GIB, 8 * GIB, 524288, 20)
+        expect(quota_cap).to_equal(6)
+        step("Host max_build_jobs (10) bounds slots to 10")
+        val host_cap = build_runner_dynamic_host_slots_v1(
+            20, 0, 20, -1, 20, 72 * GIB, 17 * GIB, 8 * GIB, 524288, 10)
+        expect(host_cap).to_equal(10)
+
+    it "scales back up when memory headroom and idle CPUs recover":
+        val recovered = build_runner_dynamic_host_slots_v1(
+            20, 2, 20, -1, 14, 60 * GIB, 17 * GIB, 8 * GIB, 524288, 20)
+        expect(recovered > 2).to_equal(true)

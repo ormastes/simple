@@ -1,0 +1,122 @@
+# Native Vulkan (MoltenVK on macOS) reproducer for
+# doc/08_tracking/bug/macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26.md:
+# an empty / degenerate vector-font batch, an empty draw_text, and an
+# empty-title taskbar on a live Vulkan Engine2D must not fault and must fail
+# closed, while a non-empty draw still reaches the device framebuffer.
+# On a host where no Vulkan device initializes, each example asserts the honest
+# non-vulkan fallback instead (never a "vulkan" label over CPU pixels) and still
+# checks the fail-closed contract on that backend.
+
+use std.spec.{describe, it, expect, step}
+use std.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad}
+use common.ui.wm_chrome_theme.{wm_chrome_theme}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.compositor.host_compositor_core.{HostedWindow, host_compositor_draw_taskbar}
+
+val W = 16
+val H = 12
+
+fn _batch(quads: [FontRenderQuad]) -> FontRenderBatch:
+    FontRenderBatch(
+        program_version: 1, font_identity: "test", face_generation: 1, valid: true,
+        atlas_width: 2, atlas_height: 2,
+        atlas_pixels: [0xffffffffu32, 0xffffffffu32, 0xffffffffu32, 0xffffffffu32],
+        quads: quads, atlas_generation: 1, dirty_rects: [],
+        transform_identity: "uniform-scale;translate-late"
+    )
+
+fn _quad(w: i32, h: i32) -> FontRenderQuad:
+    FontRenderQuad(codepoint: 65, byte_offset: 0, dst_x: 0, dst_y: 0,
+        width: w, height: h, atlas_x: 0, atlas_y: 0, color: 0xffffffffu32)
+
+fn _target(engine: Engine2D) -> text:
+    if engine.backend_name().contains("vulkan"):
+        return "vulkan"
+    "cpu"
+
+fn _expected_source(target: text) -> text:
+    if target == "vulkan":
+        return "device_readback"
+    "cpu_mirror"
+
+fn _nonblack(px: [u32]) -> i64:
+    var n: i64 = 0
+    for p in px:
+        if p != 0xff000000u32:
+            n = n + 1
+    n
+
+describe "Vulkan Engine2D vector-font empty batch (native device)":
+    it "fails closed on empty and zero-area batches without entering the backend":
+        # @req REQ-SSPEC-LIB
+        var engine = Engine2D.create_with_backend(W, H, "vulkan")
+        val target = _target(engine)
+        print "[vkfont-probe] backend={engine.backend_name()}"
+        val before = engine.read_pixels_with_source()
+        print "[vkfont-probe] before source={before.source} count={before.pixel_count} handle={before.backend_handle}"
+        expect(before.source).to_equal(_expected_source(target))
+        expect(engine._draw_font_batch_plan(0, 0, _batch([]), [target])).to_be(false)
+        expect(engine.font_backend_dispatch_count()).to_equal(0)
+        expect(engine.font_skip_reason()).to_equal("empty-quads")
+        expect(engine.font_execution_attempts()).to_equal(["nothing-to-draw:empty-quads"])
+        expect(engine._draw_font_batch_plan(0, 0, _batch([_quad(0, 0), _quad(1, 0)]), [target])).to_be(false)
+        expect(engine.font_backend_dispatch_count()).to_equal(0)
+        expect(engine.font_skip_reason()).to_equal("zero-area-quads")
+        step("empty draw_text is a no-op on the live device")
+        engine.draw_text(0, 0, "", 0xffffffffu32, 12)
+        expect(engine.font_backend_dispatch_count()).to_equal(0)
+        val after = engine.read_pixels_with_source()
+        print "[vkfont-probe] after-empty source={after.source} count={after.pixel_count}"
+        expect(after.pixels).to_equal(before.pixels)
+        engine.shutdown()
+
+    it "still dispatches a drawable batch and reads it back":
+        # @req REQ-SSPEC-LIB
+        var engine = Engine2D.create_with_backend(W, H, "vulkan")
+        val target = _target(engine)
+        engine.clear(0xff000000u32)
+        val before = engine.read_pixels_with_source()
+        expect(engine._draw_font_batch_plan(0, 0, _batch([_quad(1, 1)]), [target])).to_be(true)
+        expect(engine.font_backend_dispatch_count()).to_equal(1)
+        print "[vkfont-probe] drawable target={engine.font_execution_target()} attempts={engine.font_execution_attempts()}"
+        expect(engine.font_execution_target()).to_equal(target)
+        val rb = engine.read_pixels_with_source()
+        print "[vkfont-probe] drawable source={rb.source} count={rb.pixel_count} handle={rb.backend_handle} p0={rb.pixels[0]} before_p0={before.pixels[0]}"
+        expect(rb.source).to_equal(_expected_source(target))
+        expect(rb.pixel_count).to_equal((W * H).to_i64())
+        expect(rb.pixels[0]).to_not_equal(before.pixels[0])
+        engine.shutdown()
+
+    it "renders real vector-font text at 24 pt / 300 DPI after empty text":
+        # @req REQ-SSPEC-LIB
+        var engine = Engine2D.create_with_backend(160, 120, "vulkan")
+        val target = _target(engine)
+        engine.clear(0xff000000u32)
+        expect(engine.draw_text_points_dpi(4, 4, "", 0xffffffffu32, 24, 300)).to_be(false)
+        val before = engine.read_pixels_with_source()
+        val drew = engine.draw_text_points_dpi(4, 4, "A", 0xffffffffu32, 24, 300)
+        val rb = engine.read_pixels_with_source()
+        val lit = _nonblack(rb.pixels)
+        print "[vkfont-probe] text drew={drew} target={engine.font_execution_target()} attempts={engine.font_execution_attempts()} source={rb.source} count={rb.pixel_count} lit={lit} before_lit={_nonblack(before.pixels)}"
+        expect(drew).to_be(true)
+        expect(engine.font_execution_target()).to_equal(target)
+        expect(rb.source).to_equal(_expected_source(target))
+        expect(lit).to_be_greater_than(_nonblack(before.pixels))
+        engine.shutdown()
+
+    it "compositor skips empty draw_text and empty taskbar titles, still draws text":
+        # @req REQ-SSPEC-LIB
+        var raster = Engine2dCompositorBackend.create_named(240, 160, "vulkan")
+        print "[vkfont-probe] compositor provenance={raster.frame_provenance()}"
+        val win = HostedWindow(id: 1, owner_port: 0, title: "", x: 10, y: 10, w: 100, h: 80,
+            content: "", process_id: 0, app_id: "/sys/apps/empty", minimized: false, focused: true)
+        host_compositor_draw_taskbar(raster, [win], 240, 160, wm_chrome_theme())
+        raster.draw_text(4, 4, "", 0xFFFFFFFFu32, 0xFF000000u32)
+        val px_empty = raster.get_pixel_buffer()
+        expect(px_empty.len()).to_equal(240 * 160)
+        raster.draw_text(4, 4, "A", 0xFFFFFFFFu32, 0xFF000000u32)
+        val px_text = raster.get_pixel_buffer()
+        expect(px_text.len()).to_equal(240 * 160)
+        expect(px_text).to_not_equal(px_empty)
+        raster.shutdown()

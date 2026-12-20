@@ -1,0 +1,48 @@
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.nogc_sync_mut.spec.env_detect.{SpecRuntimeSelectors, spec_runtime_mode}
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, TraceSpecSource, capture_trace_execution_configuration, verify_trace_worker_binding}
+use std.common.process.observation_v4.{ProcessObservationEnvironmentV4}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+fn verify_mode_environment(env: [ProcessObservationEnvironmentV4]) -> Result<(), text>:
+    var options = parse_test_args(["--mode=interpreter", "--timeout=90", "--no-cache", "--sequential", "--no-session-daemon", "--no-session-share", "--no-limits"])
+    options.native_backend = "llvm"
+    val path = "test/one_spec.spl"
+    val content = "use std.spec.*\ndescribe \"one\":\n    it \"runs\":\n        assert(false)\n"
+    val source = TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+    val args = ["test", path, "ab", "c"]
+    val launch = TraceWorkerLaunch(environment: env, directory: "/work", args: args)
+    val captured = capture_trace_execution_configuration(options, [path], "lane", "one", 0, 1, [source], Some(launch)).unwrap()
+    val id = captured.configuration_id
+    verify_trace_worker_binding(captured, id, env, "/work", args)
+
+describe "Trace worker runtime mode selection":
+    it "refuses matching launch digests that would label the interpreter as another backend":
+        val jit = ProcessObservationEnvironmentV4(key: "SIMPLE_JIT", value: "1")
+        val aot = ProcessObservationEnvironmentV4(key: "SIMPLE_RUNTIME_MODE", value: "aot")
+        expect(verify_mode_environment([jit]).unwrap_err()).to_contain("runtime mode differs")
+        expect(verify_mode_environment([aot]).unwrap_err()).to_contain("runtime mode differs")
+
+    it "accepts defaults and respects explicit mode and interpreter precedence":
+        val interp = ProcessObservationEnvironmentV4(key: "SIMPLE_INTERPRETER", value: "1")
+        val jit = ProcessObservationEnvironmentV4(key: "SIMPLE_JIT", value: "1")
+        val mode = ProcessObservationEnvironmentV4(key: "SIMPLE_RUNTIME_MODE", value: "INTERPRETER")
+        expect(verify_mode_environment([]).is_ok()).to_equal(true)
+        expect(verify_mode_environment([interp, jit]).is_ok()).to_equal(true)
+        expect(verify_mode_environment([jit, mode]).is_ok()).to_equal(true)
+
+    it "uses the SSpec fallback when a runtime override is empty":
+        val empty = SpecRuntimeSelectors(mode: "", interpreter: "", jit: "")
+        val inherited = SpecRuntimeSelectors(mode: "", interpreter: "0", jit: "1")
+        expect(spec_runtime_mode(empty)).to_equal("interpreter")
+        expect(spec_runtime_mode(inherited)).to_equal("jit")
+
+    it "rejects a panic child selector that suppresses worker evidence":
+        val child = ProcessObservationEnvironmentV4(key: "SIMPLE_SPEC_PANIC_TARGET", value: "1")
+        val cleared = ProcessObservationEnvironmentV4(key: "SIMPLE_SPEC_PANIC_TARGET", value: "")
+        expect(verify_mode_environment([cleared]).is_ok()).to_equal(true)
+        match verify_mode_environment([child]):
+            case Ok(_): fail("accepted a panic child as a trace worker")
+            case Err(reason): expect(reason).to_contain("panic child")

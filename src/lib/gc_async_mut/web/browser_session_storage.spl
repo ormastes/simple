@@ -1,0 +1,216 @@
+# Browser session — storage and JS runtime setup helpers.
+#
+# Free functions for:
+# - JsRuntime storage object creation from/to Pair lists
+# - Storage API installation (getItem/setItem/etc.)
+# - Browser fetch API stub
+# - Storage/browser runtime state synchronisation
+# - Pair list helpers (pair_value, upsert_pair)
+# - JsValue → text conversion
+# - User-agent / navigator-platform strings
+# - URL normalisation (normalize_browser_url, resolve_relative_url)
+
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime, NATIVE_STORAGE_GET_ITEM, NATIVE_STORAGE_SET_ITEM, NATIVE_STORAGE_REMOVE_ITEM, NATIVE_STORAGE_CLEAR, NATIVE_STORAGE_KEY}
+use lib.js.types.js_types.{JsValue}
+use std.common.js.types.pair.{Pair}
+use std.platform.{get_host_os}
+
+fn blank_page_html() -> text:
+    "<!DOCTYPE html><html><head><title>about:blank</title></head><body></body></html>"
+
+fn storage_object_from_pairs(runtime: JsRuntime, pairs: [Pair<text, text>]) -> (JsRuntime, i64):
+    val storage_id = runtime.create_host_object()
+    for pair in pairs:
+        val key = if is_storage_api_property(pair.first):
+            storage_internal_key(pair.first)
+        else:
+            pair.first
+        runtime.set_host_property(
+            storage_id,
+            key,
+            JsValue.String(v: pair.second)
+        )
+    (runtime, storage_id)
+
+fn install_storage_methods(runtime: JsRuntime, storage_id: i64) -> JsRuntime:
+    var rt = runtime
+    rt._define_method_on(storage_id, "getItem", NATIVE_STORAGE_GET_ITEM)
+    rt._define_method_on(storage_id, "setItem", NATIVE_STORAGE_SET_ITEM)
+    rt._define_method_on(storage_id, "removeItem", NATIVE_STORAGE_REMOVE_ITEM)
+    rt._define_method_on(storage_id, "clear", NATIVE_STORAGE_CLEAR)
+    rt._define_method_on(storage_id, "key", NATIVE_STORAGE_KEY)
+    rt
+
+fn install_storage_worker_api(runtime: JsRuntime) -> JsRuntime:
+    var rt = runtime
+    val _worker_api_res = rt.eval(
+        r"if (typeof window !== 'undefined' && typeof window.Worker !== 'function') { (function() { " +
+        r"function Blob(parts, options) { var out = ''; if (parts && parts.length) { for (var i = 0; i < parts.length; i = i + 1) { var p = parts[i]; if (p && p._text !== undefined) { out = out + p._text; } else if (p !== undefined && p !== null) { out = out + String(p); } } } this._text = out; this.size = out.length; this.type = (options && options.type !== undefined && options.type !== null) ? String(options.type) : ''; } Blob.prototype.text = function() { var txt = this._text; return typeof Promise === 'function' ? Promise.resolve(txt) : txt; }; Blob.prototype.slice = function(start, end, contentType) { return new Blob([this._text.slice(start, end)], { type: contentType || '' }); }; " +
+        r"function URL(input, base) { var raw = String(input); if (base !== undefined && base !== null && raw.indexOf('://') < 0 && raw.indexOf('blob:') !== 0 && raw.indexOf('data:') !== 0) { var b = String(base); var sl = b.indexOf('://'); if (sl >= 0) { var rest = b.slice(sl + 3); var p = rest.indexOf('/'); var orig = p >= 0 ? b.slice(0, sl + 3 + p) : b; raw = raw.slice(0, 1) === '/' ? (orig + raw) : (orig + '/' + raw); } } this.href = raw; var qIdx = raw.indexOf('?'); var hIdx = raw.indexOf('#'); var endPath = qIdx >= 0 ? qIdx : (hIdx >= 0 ? hIdx : raw.length); var search = qIdx >= 0 ? raw.slice(qIdx, hIdx >= 0 ? hIdx : raw.length) : ''; this.search = search; this.searchParams = typeof URLSearchParams === 'function' ? new URLSearchParams(search) : null; this.hash = hIdx >= 0 ? raw.slice(hIdx) : ''; var schemeEnd = raw.indexOf(':'); this.protocol = schemeEnd >= 0 ? raw.slice(0, schemeEnd + 1) : ''; var authIdx = raw.indexOf('://'); if (authIdx >= 0) { var afterAuth = raw.slice(authIdx + 3, endPath); var slashIdx = afterAuth.indexOf('/'); var host = slashIdx >= 0 ? afterAuth.slice(0, slashIdx) : afterAuth; this.host = host; var colIdx = host.indexOf(':'); this.hostname = colIdx >= 0 ? host.slice(0, colIdx) : host; this.origin = this.protocol + '//' + host; this.pathname = slashIdx >= 0 ? afterAuth.slice(slashIdx) : '/'; } else { this.host = ''; this.hostname = ''; this.origin = 'null'; this.pathname = raw.slice(0, endPath); } } URL.prototype.toString = function() { return this.href; }; URL.__blobStore = {}; URL.__blobSeq = 0; URL.createObjectURL = function(blob) { URL.__blobSeq = URL.__blobSeq + 1; var id = 'blob:https://simple.local/' + URL.__blobSeq; URL.__blobStore[id] = (blob && blob._text !== undefined) ? blob._text : String(blob); return id; }; URL.revokeObjectURL = function(url) { URL.__blobStore[String(url)] = undefined; }; " +
+        r"function __decodePct(s) { var out = ''; for (var i = 0; i < s.length; i = i + 1) { var c = s.slice(i, i + 1); if (c === '%' && i + 2 < s.length) { var code = parseInt(s.slice(i + 1, i + 3), 16); if (!isNaN(code)) { out = out + String.fromCharCode(code); i = i + 2; continue; } } out = out + c; } return out; } " +
+        r"function __atob(b64) { var alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; var clean = ''; for (var k = 0; k < b64.length; k = k + 1) { if (b64.charCodeAt(k) > 32) { clean = clean + b64.slice(k, k + 1); } } var out = ''; for (var i = 0; i < clean.length; i = i + 4) { var c1 = alpha.indexOf(clean.slice(i, i + 1)); var c2 = alpha.indexOf(clean.slice(i + 1, i + 2)); var p3 = clean.slice(i + 2, i + 3); var p4 = clean.slice(i + 3, i + 4); var c3 = p3 === '=' ? 0 : alpha.indexOf(p3); var c4 = p4 === '=' ? 0 : alpha.indexOf(p4); var bits = (c1 << 18) | (c2 << 12) | (c3 << 6) | c4; out = out + String.fromCharCode((bits >> 16) & 255); if (p3 !== '=' && p3 !== '') { out = out + String.fromCharCode((bits >> 8) & 255); } if (p4 !== '=' && p4 !== '') { out = out + String.fromCharCode(bits & 255); } } return out; } " +
+        r"function __resolveWorkerScript(scriptUrl) { var u = String(scriptUrl); var stored = URL.__blobStore[u]; if (stored !== undefined && stored !== null) { return String(stored); } if (u.indexOf('data:') === 0) { var comma = u.indexOf(','); if (comma < 0) { throw new Error('Invalid data: URL for Worker'); } var meta = u.slice(5, comma).toLowerCase(); var payload = u.slice(comma + 1); if (meta.indexOf(';base64') >= 0) { return typeof atob === 'function' ? atob(payload) : __atob(payload); } return typeof decodeURIComponent === 'function' ? decodeURIComponent(payload) : __decodePct(payload); } throw new Error('Unsupported Worker script URL: ' + u); } " +
+        r"function __cloneMsg(x) { return x === undefined ? undefined : JSON.parse(JSON.stringify(x)); } " +
+        r"function __dispatchWorkerListeners(target, evType, ev) { var list = target._listeners[evType]; if (!list) { return; } var snap = list.slice(0); for (var i = 0; i < snap.length; i = i + 1) { if (target._terminated) { return; } snap[i].call(target, ev); } } " +
+        r"function Worker(scriptUrl) { var hostWorker = this; hostWorker.onmessage = null; hostWorker.onerror = null; hostWorker._terminated = false; hostWorker._listeners = { message: [], error: [] }; var workerSelf = { onmessage: null, onerror: null, _terminated: false, _listeners: { message: [], error: [] }, addEventListener: function(t, fn) { if (typeof fn === 'function' && workerSelf._listeners[t]) { workerSelf._listeners[t].push(fn); } }, removeEventListener: function(t, fn) { var arr = workerSelf._listeners[t]; if (!arr) { return; } var next = []; for (var i = 0; i < arr.length; i = i + 1) { if (arr[i] !== fn) { next.push(arr[i]); } } workerSelf._listeners[t] = next; }, postMessage: function(data) { if (workerSelf._terminated || hostWorker._terminated) { return; } var cloned = __cloneMsg(data); setTimeout(function() { if (hostWorker._terminated || workerSelf._terminated) { return; } var ev = { data: cloned, type: 'message', target: hostWorker }; if (typeof hostWorker.onmessage === 'function') { hostWorker.onmessage(ev); } __dispatchWorkerListeners(hostWorker, 'message', ev); }, 0); }, close: function() { workerSelf._terminated = true; hostWorker._terminated = true; } }; workerSelf.self = workerSelf; hostWorker._workerSelf = workerSelf; var src = __resolveWorkerScript(scriptUrl); var nl = String.fromCharCode(10); var wrapped = 'var onmessage = self.onmessage;' + nl + src + nl + 'if (typeof onmessage === typeof self.postMessage && self.onmessage === null) { self.onmessage = onmessage; }'; try { var fn = new Function('self', 'postMessage', 'addEventListener', 'removeEventListener', 'close', wrapped); fn.call(workerSelf, workerSelf, function(d) { return workerSelf.postMessage(d); }, function(t, l) { return workerSelf.addEventListener(t, l); }, function(t, l) { return workerSelf.removeEventListener(t, l); }, function() { return workerSelf.close(); }); } catch (err) { if (typeof hostWorker.onerror === 'function') { hostWorker.onerror({ message: String(err), error: err, type: 'error' }); } } } " +
+        r"Worker.prototype.postMessage = function(data) { if (this._terminated || this._workerSelf._terminated) { return; } var hostWorker = this; var workerSelf = this._workerSelf; var cloned = __cloneMsg(data); setTimeout(function() { if (hostWorker._terminated || workerSelf._terminated) { return; } var ev = { data: cloned, type: 'message', target: workerSelf }; if (typeof workerSelf.onmessage === 'function') { workerSelf.onmessage(ev); } __dispatchWorkerListeners(workerSelf, 'message', ev); }, 0); }; " +
+        r"Worker.prototype.addEventListener = function(t, fn) { if (typeof fn === 'function' && this._listeners[t]) { this._listeners[t].push(fn); } }; " +
+        r"Worker.prototype.removeEventListener = function(t, fn) { var arr = this._listeners[t]; if (!arr) { return; } var next = []; for (var i = 0; i < arr.length; i = i + 1) { if (arr[i] !== fn) { next.push(arr[i]); } } this._listeners[t] = next; }; " +
+        r"Worker.prototype.terminate = function() { this._terminated = true; if (this._workerSelf) { this._workerSelf._terminated = true; } }; " +
+        r"window.Blob = Blob; window.URL = URL; window.Worker = Worker; " +
+        r"})(); } var Blob = window.Blob; var URL = window.URL; var Worker = window.Worker;"
+    )
+    rt
+
+fn install_storage_api(runtime: JsRuntime, storage_id: i64) -> JsRuntime:
+    var rt = install_storage_methods(runtime, storage_id)
+    install_storage_worker_api(rt)
+
+fn install_browser_fetch_api(runtime: JsRuntime):
+    # Browser fetch host bindings are deferred: there are no NATIVE_FETCH_* method
+    # constants defined for the JsRuntime layer yet, and the URL/Body/Response
+    # marshalling required by the WHATWG fetch spec lives in milestones beyond
+    # the current browser-session B5 scope. Tracked in:
+    # doc/08_tracking/bug/browser_fetch_api_deferred_2026-04-28.md
+    pass_dn("native runtime fetch host bindings deferred — see doc/08_tracking/bug/browser_fetch_api_deferred_2026-04-28.md")
+
+fn sync_storage_runtime_state(runtime: JsRuntime, object_id: i64, pairs: [Pair<text, text>]) -> JsRuntime:
+    runtime.set_host_property(
+        object_id,
+        "length",
+        JsValue.Number(v: pairs.len().to_f64())
+    )
+    runtime
+
+fn storage_pairs_enforce_quota(pairs: [Pair<text, text>], max_bytes: i64) -> [Pair<text, text>]:
+    if max_bytes <= 0 or pairs.len() == 0:
+        return pairs
+    var total_bytes: i64 = 0
+    for p in pairs:
+        total_bytes = total_bytes + p.first.byte_len() + p.second.byte_len()
+    if total_bytes <= max_bytes:
+        return pairs
+    var kept_rev: [Pair<text, text>] = []
+    var running: i64 = 0
+    var i = pairs.len()
+    while i > 0:
+        i = i - 1
+        val p = pairs[i]
+        val entry_bytes = p.first.byte_len() + p.second.byte_len()
+        if entry_bytes <= max_bytes - running:
+            kept_rev.push(p)
+            running = running + entry_bytes
+    var out: [Pair<text, text>] = []
+    var j = kept_rev.len()
+    while j > 0:
+        j = j - 1
+        out.push(kept_rev[j])
+    out
+
+fn is_storage_api_property(key: text) -> bool:
+    key == "__proto__" or
+    key == "getItem" or
+    key == "setItem" or
+    key == "removeItem" or
+    key == "clear" or
+    key == "key" or
+    key == "length"
+
+fn storage_internal_prefix() -> text:
+    "__simple_storage_data:"
+
+fn storage_internal_key(key: text) -> text:
+    storage_internal_prefix() + key
+
+fn is_storage_internal_property(key: text) -> bool:
+    key.starts_with(storage_internal_prefix())
+
+fn storage_public_key_from_internal(key: text) -> text:
+    val prefix = storage_internal_prefix()
+    if key.starts_with(prefix):
+        return key.slice(prefix.byte_len(), key.byte_len())
+    key
+
+fn browser_fetch_bootstrap_js() -> text:
+    ""
+
+fn pair_value(pairs: [Pair<text, text>], key: text) -> text?:
+    var i = 0
+    val pair_count = pairs.len()
+    while i < pair_count:
+        val pair = pairs[i]
+        if pair.first == key:
+            return Some(pair.second)
+        i = i + 1
+    nil
+
+fn upsert_pair(pairs: [Pair<text, text>], key: text, value: text) -> [Pair<text, text>]:
+    val pair_count = pairs.len()
+    val found_index = pair_index(pairs, key)
+    val out_count = if found_index >= 0: pair_count else: pair_count + 1
+    val seed = if pair_count > 0:
+        pairs[0]
+    else:
+        Pair(first: key, second: value)
+    var out: [Pair<text, text>] = [seed; out_count]
+    var found = false
+    var i = 0
+    var out_idx = 0
+    while i < pair_count:
+        val pair = pairs[i]
+        if pair.first == key:
+            out[out_idx] = Pair(first: key, second: value)
+            found = true
+        else:
+            out[out_idx] = pair
+        out_idx = out_idx + 1
+        i = i + 1
+    if not found:
+        out[out_idx] = Pair(first: key, second: value)
+    out
+
+fn pair_index(pairs: [Pair<text, text>], key: text) -> i32:
+    var i = 0
+    val pair_count = pairs.len()
+    while i < pair_count:
+        if pairs[i].first == key:
+            return i
+        i = i + 1
+    -1
+
+fn js_value_to_storage_text(value: JsValue) -> text:
+    match value:
+        JsValue.String(v): v
+        JsValue.Number(v):
+            var s = "{v}"
+            if s.ends_with(".0"):
+                return s.slice(0, s.byte_len() - 2)
+            s
+        JsValue.Boolean(v): if v: "true" else: "false"
+        JsValue.Null: "null"
+        JsValue.Undefined: "undefined"
+        JsValue.Object(id): "[object Object]"
+        JsValue.Array(id): "[object Array]"
+        JsValue.Function(id): "[Function]"
+
+fn chrome_user_agent() -> text:
+    val host_os = get_host_os()
+    if host_os == "macos":
+        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    if host_os == "windows":
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+fn guest_runtime_user_agent() -> text:
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+fn navigator_platform() -> text:
+    val host_os = get_host_os()
+    if host_os == "macos":
+        return "MacIntel"
+    if host_os == "windows":
+        return "Win32"
+    "Linux x86_64"
+
+fn guest_runtime_platform() -> text:
+    "Linux x86_64"

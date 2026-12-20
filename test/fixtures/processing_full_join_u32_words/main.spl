@@ -1,0 +1,108 @@
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir, processing_db_join_u32_cpu}
+use std.common.processing.db_full_join_u32_word_abi.{
+    processing_db_full_join_u32_freeze_and_preflight, processing_db_full_join_u32_readback_count, processing_db_full_join_u32_decode_words,
+    processing_db_full_join_u32_layout, processing_db_full_join_u32_groups, processing_db_full_join_u32_push
+}
+
+fn request(left: ProcessingDbJoinU32Column, right: ProcessingDbJoinU32Column, missing: bool, limit: i64) -> ProcessingDbJoinU32Ir:
+    ProcessingDbJoinU32Ir(left: left, right: right, match_missing: missing, max_pairs: limit, kind: ProcessingDbJoinKind.Full)
+
+fn ordinal(value: i64?) -> u32:
+    match value:
+        case Some(row): row.to_u32()
+        case None: 0xffffffffu32
+
+fn main() -> i64:
+    val x = 0xffffffffu32
+    for missing in [false,true]:
+        var left_keys: [u32] = [x,91u32,x,2u32]
+        var right_present: [bool] = [true,true,false,true,true]
+        val left = ProcessingDbJoinU32Column(values: left_keys, present: [true,false,true,true])
+        val right = ProcessingDbJoinU32Column(values: [x,7u32,12u32,x,7u32], present: right_present)
+        val ir = request(left,right,missing,10)
+        val oracle = processing_db_join_u32_cpu(ir).unwrap()
+        val s = processing_db_full_join_u32_freeze_and_preflight(ir).unwrap()
+        left_keys[0] = 7u32
+        right_present[2] = true
+        assert(s.prefix.probe.values[0] == x and not s.prefix.build.present[2])
+        var words: [u32] = if missing:
+            [0u32,0u32,0u32,3u32,1u32,2u32,2u32,0u32,2u32,3u32,3u32,x,x,1u32,x,4u32]
+        else:
+            [0u32,0u32,0u32,3u32,1u32,x,2u32,0u32,2u32,3u32,3u32,x,x,1u32,x,2u32,x,4u32]
+        assert(not s.no_work() and s.prefix.pair_count == 6)
+        assert(processing_db_full_join_u32_readback_count([oracle.len().to_u32()],s).unwrap() == oracle.len())
+        assert(processing_db_full_join_u32_readback_count([6u32],s).is_err())
+        val layout = processing_db_full_join_u32_layout(s).unwrap()
+        val flags = if missing: 1u32 else: 0u32
+        assert(layout.marks_offset == 29 and layout.rank.passes == 1)
+        for phase in 7..13:
+            val expected = if phase <= 9: 6u32 else: oracle.len().to_u32()
+            assert(processing_db_full_join_u32_push(layout,phase) ==
+                [phase.to_u32(),4u32,5u32,flags,6u32,16u32,20u32,21u32,25u32,34u32,36u32,37u32,expected])
+            assert(processing_db_full_join_u32_groups(layout,phase) == 1)
+        assert(layout.total_words == 37 + 2*oracle.len())
+        val pairs = processing_db_full_join_u32_decode_words(words,s).unwrap()
+        assert(pairs.len() == oracle.len())
+        for i in 0..pairs.len():
+            assert(ordinal(pairs[i].left) == ordinal(oracle[i].left) and ordinal(pairs[i].right) == ordinal(oracle[i].right))
+        val suffix = 2*s.prefix.pair_count
+        words[suffix] = 0u32
+        assert(processing_db_full_join_u32_decode_words(words,s).is_err())
+        words[suffix] = x
+        words[suffix+1] = 0u32
+        assert(processing_db_full_join_u32_decode_words(words,s).is_err())
+        words[suffix+1] = words[suffix+3]
+        words[suffix+3] = 1u32
+        assert(processing_db_full_join_u32_decode_words(words,s).is_err())
+        var truncated: [u32] = []
+        for i in 0..words.len()-2: truncated.push(words[i])
+        assert(processing_db_full_join_u32_decode_words(truncated,s).is_err())
+    val empty = ProcessingDbJoinU32Column(values: [],present: [])
+    val one = ProcessingDbJoinU32Column(values: [4u32],present: [true])
+    for has_left in [false,true]:
+        val s = processing_db_full_join_u32_freeze_and_preflight(request(if has_left: one else: empty, if has_left: empty else: one, false,1)).unwrap()
+        assert(not s.no_work() and s.pair_count == 1)
+        val layout = processing_db_full_join_u32_layout(s).unwrap()
+        assert(layout.rank.passes == 0 and layout.rank.output_offset == 0)
+        val groups = if has_left: [1,1,1,0,1,0] else: [1,1,0,1,1,1]
+        for index in 0..6:
+            val phase = 7 + index
+            assert(processing_db_full_join_u32_groups(layout,phase) == groups[index])
+            val packet = processing_db_full_join_u32_push(layout,phase)
+            if groups[index] == 0:
+                assert(packet.len() == 0)
+            else:
+                val expected = if has_left or phase >= 10: 1u32 else: 0u32
+                val wanted = if has_left:
+                    [phase.to_u32(),1u32,0u32,0u32,0u32,0u32,1u32,2u32,3u32,4u32,6u32,7u32,expected]
+                else:
+                    [phase.to_u32(),0u32,1u32,0u32,0u32,0u32,0u32,0u32,0u32,1u32,3u32,4u32,expected]
+                assert(packet == wanted)
+        val words = if has_left: [0u32,x] else: [x,0u32]
+        val pairs = processing_db_full_join_u32_decode_words(words,s).unwrap()
+        assert(pairs.len() == 1 and pairs[0].left.is_none() == (not has_left) and pairs[0].right.is_none() == has_left)
+    val zero = processing_db_full_join_u32_freeze_and_preflight(request(empty,empty,true,0)).unwrap()
+    assert(zero.no_work() and processing_db_full_join_u32_decode_words([],zero).unwrap().len() == 0)
+    val no_layout = processing_db_full_join_u32_layout(zero).unwrap()
+    assert(no_layout.total_words == 0 and no_layout.rank.passes == 0)
+    for phase in 7..13: assert(processing_db_full_join_u32_push(no_layout,phase).len() == 0)
+    var keys: [u32] = []
+    var present: [bool] = []
+    var more_keys: [u32] = []
+    var more_present: [bool] = []
+    for i in 0..128:
+        keys.push(7u32)
+        present.push(true)
+        more_keys.push(7u32)
+        more_present.push(true)
+    val dense = ProcessingDbJoinU32Column(values: keys,present: present)
+    val cap = processing_db_full_join_u32_layout(processing_db_full_join_u32_freeze_and_preflight(request(dense,dense,false,16384)).unwrap()).unwrap()
+    assert(cap.prefix_count == 16384 and cap.expected_pairs == 16384 and cap.total_words == 32768 + 907)
+    assert(processing_db_full_join_u32_groups(cap,9) == 128 and processing_db_full_join_u32_groups(cap,12) == 0)
+    more_keys.push(8u32)
+    more_present.push(true)
+    val suffix_over = ProcessingDbJoinU32Column(values: more_keys,present: more_present)
+    assert(processing_db_full_join_u32_freeze_and_preflight(request(dense,suffix_over,false,16384)).unwrap_err() == "db-join-output-limit")
+    assert(processing_db_full_join_u32_freeze_and_preflight(request(dense,suffix_over,false,16385)).unwrap_err() == "db-full-join-u32-output-capacity")
+    print("PASS bounded Full join frozen Left prefix and stable unmatched right suffix")
+    0

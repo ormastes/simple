@@ -1,0 +1,154 @@
+"""Prepared Tile row reductions on CPU and hybrid host routes."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.gpu.tile.{
+    ProcessingTileF16View, ProcessingTileRowReductionIr, ProcessingTileRowReductionKind,
+    ProcessingTileRowReductionResult, reduce_rows_ready
+}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+
+fn complete(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32,
+        logical_bytes: u64, origin: ProcessingBackendOrigin) -> ProcessingSosixResult:
+    assert(ticket.operation.slot == 3u32 and ticket.operation.generation == generation)
+    assert(ticket.binding.session.slot == 41u32 and ticket.binding.session.generation == 1u32)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt): assert(processing_tickets_match(ticket, receipt.ticket))
+        case _: panic("Tile row reduction was not terminal")
+    val done = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(ticket, done.completion.ticket))
+    assert(done.origin == origin and done.completion.completion.transferred == logical_bytes)
+    assert(done.device_readback_bytes.unwrap() == 0u64)
+    match done.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("CPU Tile row reduction reported a device")
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    done
+
+fn check_sum(done: ProcessingSosixResult):
+    match done.output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Sum(rows)):
+            assert(rows.len() == 3)
+            assert(rows[0].observations == 3 and f32_to_bits(rows[0].sum.unwrap()) == 0x40c00000u32)
+            assert(rows[1].observations == 3 and f32_to_bits(rows[1].sum.unwrap()) == 0x80000000u32)
+            assert(rows[2].observations == 0 and rows[2].sum.is_none())
+        case _: panic("missing Tile row sum result")
+
+fn check_numeric_edges(ready: ProcessingReadyOperationsV1, first_generation: u32):
+    val input = ProcessingTileF16View(values: [0xfc01u16, 0x3c00u16, 0x7c00u16, 0xfc00u16],
+        rows: 2, cols: 2, offset: 0, row_stride: 2)
+    val loaded = input.load_tile_cpu(0, 0, 3, 3, pad: 0x7e55u16).unwrap()
+    val observed = ProcessingTileRowReductionIr(
+        tile: loaded, min_observations: 2, kind: ProcessingTileRowReductionKind.Sum)
+    val observed_ticket = reduce_rows_ready(ready, observed).unwrap()
+    match complete(ready, observed_ticket, first_generation, 36u64, ProcessingBackendOrigin.Host).output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Sum(rows)):
+            assert(rows.len() == 3)
+            assert(rows[0].observations == 2 and f32_to_bits(rows[0].sum.unwrap()) == 0x7fc00000u32)
+            assert(rows[1].observations == 2 and f32_to_bits(rows[1].sum.unwrap()) == 0x7fc00000u32)
+            assert(rows[2].observations == 0 and rows[2].sum.is_none())
+        case _: panic("missing Tile sums for NaN and opposing infinities")
+
+    val suppressed = ProcessingTileRowReductionIr(
+        tile: loaded, min_observations: 3, kind: ProcessingTileRowReductionKind.Sum)
+    val suppressed_ticket = reduce_rows_ready(ready, suppressed).unwrap()
+    match complete(ready, suppressed_ticket, first_generation + 1u32, 36u64, ProcessingBackendOrigin.Host).output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Sum(rows)):
+            assert(rows.len() == 3)
+            assert(rows[0].observations == 2 and rows[0].sum.is_none())
+            assert(rows[1].observations == 2 and rows[1].sum.is_none())
+            assert(rows[2].observations == 0 and rows[2].sum.is_none())
+        case _: panic("missing Tile rows below the observation threshold")
+
+fn check_hybrid(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
+        request: ProcessingTileRowReductionIr, empty: ProcessingTileRowReductionIr):
+    val owner = ConfiguredSosixProcessingExecutor.open(session, profile, 3u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val host_ticket = reduce_rows_ready(ready, request).unwrap()
+    check_sum(complete(ready, host_ticket, 1u32, 36u64, ProcessingBackendOrigin.Host))
+    val empty_ticket = reduce_rows_ready(ready, empty).unwrap()
+    match complete(ready, empty_ticket, 2u32, 0u64, ProcessingBackendOrigin.NoWork).output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Sum(rows)): assert(rows.len() == 0)
+        case _: panic("missing hybrid empty Tile row sum result")
+    check_numeric_edges(ready, 3u32)
+    assert(control.revoke() and owner.shutdown())
+
+fn check_strict_refusal(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
+        request: ProcessingTileRowReductionIr, empty: ProcessingTileRowReductionIr):
+    val owner = ConfiguredSosixProcessingExecutor.open(session, profile, 3u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    for rejected in [request, empty]:
+        assert(reduce_rows_ready(control.operations, rejected).unwrap_err() == "processing-tile-row-reduction-profile-unsupported")
+    assert(control.revoke() and owner.shutdown())
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 41u32, generation: 1u32)
+    val cpu = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 3u32).unwrap()
+    val access = processing_ready_direct_v1(cpu).unwrap()
+    val ready = access.operations
+    val matrix = ProcessingTileF16View(values: [0x3c00u16, 0x4200u16, 0x4000u16,
+        0x8000u16, 0x8000u16, 0x8000u16], rows: 2, cols: 3, offset: 0, row_stride: 3)
+    var loaded = matrix.load_tile_cpu(0, 0, 3, 4, pad: 0x7e55u16).unwrap()
+    val max_request = ProcessingTileRowReductionIr(tile: loaded, min_observations: 3, kind: ProcessingTileRowReductionKind.Maximum)
+    val sum_request = ProcessingTileRowReductionIr(tile: loaded, min_observations: 3, kind: ProcessingTileRowReductionKind.Sum)
+    val bad_request = ProcessingTileRowReductionIr(tile: loaded, min_observations: 5, kind: ProcessingTileRowReductionKind.Sum)
+    assert(reduce_rows_ready(ready, bad_request).unwrap_err() == "tile-row-sum-invalid-min-observations")
+
+    val max_plan = ready.prepare(ProcessingCpuOperation.TileRowReduction(max_request)).unwrap()
+    val sum_plan = ready.prepare(ProcessingCpuOperation.TileRowReduction(sum_request)).unwrap()
+    loaded.values[1] = 0x4800u16
+    assert(loaded.values[1] == 0x4800u16)
+    val first = ready.submit(max_plan).unwrap()
+    assert(ready.submit(sum_plan).is_err())
+    val maximum = complete(ready, first, 1u32, 36u64, ProcessingBackendOrigin.Host)
+    match maximum.output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Maximum(rows)):
+            assert(rows.len() == 3)
+            assert(rows[0].observations == 3 and f32_to_bits(rows[0].maximum.unwrap()) == 0x40400000u32)
+            assert(rows[1].observations == 3 and f32_to_bits(rows[1].maximum.unwrap()) == 0x80000000u32)
+            assert(rows[2].observations == 0 and rows[2].maximum.is_none())
+        case _: panic("missing Tile row maximum result")
+    val second = ready.submit(sum_plan).unwrap()
+    check_sum(complete(ready, second, 2u32, 36u64, ProcessingBackendOrigin.Host))
+    val reused = ready.submit(sum_plan).unwrap()
+    check_sum(complete(ready, reused, 3u32, 36u64, ProcessingBackendOrigin.Host))
+
+    val no_rows = matrix.load_tile_cpu(0, 0, 0, 0, pad: 0u16).unwrap()
+    val empty = ProcessingTileRowReductionIr(tile: no_rows, min_observations: 0, kind: ProcessingTileRowReductionKind.Sum)
+    val empty_ticket = reduce_rows_ready(ready, empty).unwrap()
+    match complete(ready, empty_ticket, 4u32, 0u64, ProcessingBackendOrigin.NoWork).output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Sum(rows)): assert(rows.len() == 0)
+        case _: panic("missing empty Tile row sum result")
+    val no_columns = matrix.load_tile_cpu(0, 0, 2, 0, pad: 0u16).unwrap()
+    val zero_width = ProcessingTileRowReductionIr(tile: no_columns, min_observations: 0, kind: ProcessingTileRowReductionKind.Maximum)
+    val zero_ticket = reduce_rows_ready(ready, zero_width).unwrap()
+    match complete(ready, zero_ticket, 5u32, 24u64, ProcessingBackendOrigin.Host).output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Maximum(rows)):
+            assert(rows.len() == 2)
+            for row in rows:
+                assert(row.observations == 0 and row.maximum.is_none())
+        case _: panic("missing zero-width Tile row maximum result")
+    val hybrid_tile = matrix.load_tile_cpu(0, 0, 3, 4, pad: 0x7e55u16).unwrap()
+    val hybrid_request = ProcessingTileRowReductionIr(tile: hybrid_tile, min_observations: 3, kind: ProcessingTileRowReductionKind.Sum)
+    val cpu_ticket = reduce_rows_ready(ready, hybrid_request).unwrap()
+    check_sum(complete(ready, cpu_ticket, 6u32, 36u64, ProcessingBackendOrigin.Host))
+    check_numeric_edges(ready, 7u32)
+    assert(access.revoke() and cpu.shutdown())
+
+    check_hybrid(session, ProcessingBackendProfile.CudaHybrid, hybrid_request, empty)
+    if get_args().contains("--vulkan"):
+        assert(vulkan_init())
+        check_hybrid(session, ProcessingBackendProfile.VulkanHybrid, hybrid_request, empty)
+        assert(vulkan_shutdown())
+    print("PASS prepared Tile row reductions through the selected host routes")
+    0

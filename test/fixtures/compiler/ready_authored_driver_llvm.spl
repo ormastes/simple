@@ -1,0 +1,54 @@
+use compiler.driver.driver_source_llvm_ir.{compile_source_to_llvm_ir}
+fn check_calls(ir: text, site: text, expected: text) -> bool:
+    var active = false
+    var found = 0
+    var calls = 0
+    for line in ir.split("\n"):
+        if line.starts_with("define "):
+            val symbol = line.split("(")[0]
+            active = symbol.ends_with(site) or symbol.ends_with(site + "\"")
+            if active: found = found + 1
+        elif line == "}":
+            active = false
+        elif active and (line.contains("call ") or line.contains("invoke ")):
+            if line.contains("processing_submit_u32_query"): return false
+            if line.contains("processing_submit_u32_record_scan") or line.contains("processing_submit_u32_empty_record_scan"):
+                if not line.contains(expected + "(") and not line.contains(expected + "\"("): return false
+                calls = calls + 1
+    found == 1 and calls == 1
+
+fn main() -> i64:
+    val result = compile_source_to_llvm_ir("test/fixtures/compiler/authored_prepared_u32_query_native.spl",
+        "aarch64-unknown-linux-gnu", false)
+    if not result.is_success():
+        print(result.error)
+        return 1
+    var owner_found = false
+    var entry_found = false
+    for i in 0..result.module_count():
+        val name = result.module_names[i]
+        val ir = result.module_irs[i]
+        if name == result.entry_module_name:
+            if not check_calls(ir, "submit_batch", "processing_submit_u32_record_scan"): return 2
+            if not check_calls(ir, "submit_again", "processing_submit_u32_record_scan_ready"): return 3
+            if not check_calls(ir, "submit_local", "processing_submit_u32_record_scan_ready"): return 6
+            if not check_calls(ir, "submit_overlap", "processing_submit_u32_record_scan_ready"): return 7
+            if not check_calls(ir, "submit_disjoint", "processing_submit_u32_empty_record_scan_ready"): return 9
+            entry_found = true
+        if name.ends_with("processing.dataframe_u32_scan"):
+            var direct = false
+            var ready = false
+            for line in ir.split("\n"):
+                if line.starts_with("define ") and line.contains("processing_submit_u32_record_scan"):
+                    if line.contains("processing_submit_u32_record_scan_ready"): ready = true
+                    else: direct = true
+            if not direct or not ready: return 4
+            owner_found = true
+    if not entry_found or not owner_found: return 5
+    val mixed = compile_source_to_llvm_ir("test/fixtures/compiler/authored_u32_chain_different_fields.spl", "aarch64-unknown-linux-gnu", false)
+    if mixed.is_success() or not mixed.error.contains("prepared-query-range-chain-requires-one-declared-field"): return 8
+    val mutable_capture = compile_source_to_llvm_ir("test/fixtures/compiler/typed_bracket_mutable_capture.spl",
+        "aarch64-unknown-linux-gnu", false)
+    if mutable_capture.is_success() or not mutable_capture.error.contains("immutable same-type local captures"): return 9
+    print("PASS authored U32 range uses the canonical direct and ready record-stage helpers")
+    0

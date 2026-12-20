@@ -1,0 +1,138 @@
+# @cover src/app/cli_debug/evidence_write_v1.spl 80%
+# @cover src/app/cli_debug/main.spl 30%
+# @tag: integration, debug, evidence
+# @req REQ-DEBUG-EVIDENCE-CLI-001 REQ-DEBUG-EVIDENCE-CLI-002
+
+"""# CLI debug write, readback, and inspect integration
+
+Exercises `src/app/cli_debug/main.spl` (`write <root> --build-id ... <artifact>...`
+followed by disk readback and `inspect <root>`) as a real child CLI process.
+The admitted-binary system gate remains `cli_debug_write_inspect_acceptance_spec.spl`
+(pending `SIMPLE_ADMITTED_RUNTIME`); this spec verifies the CLI write/inspect/readback
+contract directly against `src/app/cli_debug/main.spl`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{
+    host_os, cwd, dir_create_all, dir_remove_all, file_write, file_read,
+    file_exists, process_run, env_get, getpid, time_now_unix_micros,
+}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.io.mod.{file_hash_sha256}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+
+val BUILD_ID = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+val MAIN_SPL = "src/app/cli_debug/main.spl"
+
+fn _simple_bin() -> text:
+    val e = env_get("SIMPLE_BIN") ?? ""
+    if e != "":
+        return e
+    if host_os() == "windows":
+        val local = "{cwd()}/bin/simple.exe"
+        if file_exists(local):
+            return local
+    self_exe_path() ?? "bin/simple"
+
+fn _run_cli_debug(args: [text]) -> (text, text, i64):
+    process_run(_simple_bin(), ["run", MAIN_SPL] + args)
+
+fn _scratch_dir() -> text:
+    "{cwd()}/build/test-artifacts/cli_debug_write_inspect/{getpid()}_{time_now_unix_micros()}"
+
+describe "cli_debug write -> readback -> inspect":
+    it "writes a bundle via CLI, verifies retained artifacts and capsule, and inspects it":
+        val scratch = _scratch_dir()
+        val bundle = "{scratch}/bundle"
+        val src_a = "{scratch}/alpha.bin"
+        val src_b = "{scratch}/beta.txt"
+        val content_a = "alpha-evidence-payload\n"
+        val content_b = "beta-evidence-notes\n"
+
+        step("create scratch artifacts")
+        expect(dir_create_all(scratch)).to_equal(true)
+        expect(file_write(src_a, content_a)).to_equal(true)
+        expect(file_write(src_b, content_b)).to_equal(true)
+
+        step("invoke cli_debug write <bundle> --build-id <id> <artifacts...>")
+        val (w_out, w_err, w_code) = _run_cli_debug([
+            "write", bundle, "--build-id", BUILD_ID, src_a, src_b,
+        ])
+        val w_all = w_out + w_err
+        expect(w_code).to_equal(0)
+        expect(w_all).to_contain("Evidence bundle: " + bundle)
+        expect(w_all).to_contain("Manifest digest: sha256:")
+        expect(w_all).to_contain("Artifacts: 2")
+        expect(w_all).to_contain("Receipt: ")
+
+        step("read back manifest, receipts, retained artifacts, and unverified state capsule")
+        expect(file_exists(bundle + "/manifest.sdn")).to_equal(true)
+        expect(file_exists(bundle + "/receipts.sdn")).to_equal(true)
+        val manifest = file_read(bundle + "/manifest.sdn")
+        expect(manifest).to_contain("schema: debug-evidence-bundle-v1")
+        expect(manifest).to_contain("build_id: \"" + BUILD_ID + "\"")
+        expect(manifest).to_contain("artifacts/alpha.bin")
+        expect(manifest).to_contain("artifacts/beta.txt")
+        expect(manifest).to_contain("receipts_digest: \"sha256:")
+
+        val retained_a = bundle + "/artifacts/alpha.bin"
+        val retained_b = bundle + "/artifacts/beta.txt"
+        expect(file_read(retained_a)).to_equal(content_a)
+        expect(file_read(retained_b)).to_equal(content_b)
+        val sha_a = file_hash_sha256(src_a).unwrap()
+        val sha_b = file_hash_sha256(src_b).unwrap()
+        expect(sha256_lower_hex_valid(sha_a)).to_equal(true)
+        expect(file_hash_sha256(retained_a).unwrap()).to_equal(sha_a)
+        expect(file_hash_sha256(retained_b).unwrap()).to_equal(sha_b)
+
+        val capsule = file_read(bundle + "/normalized/state_capsule.sdn")
+        expect(capsule).to_contain("analyze: Unverified(")
+        expect(capsule).to_contain("resume_forward: Unverified(")
+        expect(capsule).to_contain("exact_replay: Unverified(")
+        expect(capsule).to_contain("reverse_execution: Unverified(")
+        expect(capsule).to_contain("counterfactual_fork: Unverified(")
+        expect(capsule).to_contain("profile_correlation: Unverified(")
+        expect(capsule).to_contain("proof_receipts: []")
+
+        step("invoke cli_debug inspect <bundle>")
+        val (i_out, i_err, i_code) = _run_cli_debug(["inspect", bundle])
+        val i_all = i_out + i_err
+        expect(i_code).to_equal(0)
+        expect(i_all).to_contain("Evidence bundle: " + bundle)
+        expect(i_all).to_contain("Build ID: " + BUILD_ID)
+        expect(i_all).to_contain("Artifacts: 2")
+
+        step("reject overwrite of existing bundle and detect tampered artifact on inspect")
+        val (dup_out, dup_err, dup_code) = _run_cli_debug([
+            "write", bundle, "--build-id", BUILD_ID, src_a,
+        ])
+        expect(dup_code != 0).to_equal(true)
+        expect(dup_out + dup_err).to_contain("evidence bundle already exists")
+
+        expect(file_write(retained_a, "tampered-bytes\n")).to_equal(true)
+        val (tamper_out, tamper_err, tamper_code) = _run_cli_debug(["inspect", bundle])
+        expect(tamper_code != 0).to_equal(true)
+        expect(tamper_out + tamper_err).to_contain("artifact digest mismatch")
+
+        dir_remove_all(scratch)
+
+    it "fails closed when --build-id is missing or malformed":
+        val scratch = _scratch_dir()
+        val bundle = "{scratch}/bad_bundle"
+        val src_a = "{scratch}/alpha.bin"
+        expect(dir_create_all(scratch)).to_equal(true)
+        expect(file_write(src_a, "x\n")).to_equal(true)
+
+        val (bad_flag_out, bad_flag_err, bad_flag_code) = _run_cli_debug([
+            "write", bundle, "--wrong-flag", BUILD_ID, src_a,
+        ])
+        expect(bad_flag_code != 0).to_equal(true)
+        expect(bad_flag_out + bad_flag_err).to_contain("invalid debug command")
+
+        val (bad_id_out, bad_id_err, bad_id_code) = _run_cli_debug([
+            "write", bundle, "--build-id", "sha256:nothex", src_a,
+        ])
+        expect(bad_id_code != 0).to_equal(true)
+        expect(bad_id_out + bad_id_err).to_contain("sha256:<64 lowercase hex>")
+
+        dir_remove_all(scratch)

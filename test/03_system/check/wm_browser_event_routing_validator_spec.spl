@@ -1,0 +1,1287 @@
+# @cover scripts/check/check-simple-web-browser-conformance-contract.shs 80%
+# @cover scripts/check/check-wm-browser-event-routing-evidence.shs 80%
+# @req: REQ-CHECK-001
+"""
+## Purpose and audience
+Purpose: accepts complete event timing animation payload and UI proof
+Audience: compiler and tooling engineers who maintain this spec
+
+# WM browser event-routing proof validator
+
+## Overview
+
+Validates the standalone WM browser event-routing proof validator. The
+validator consumes the raw Electron probe JSON and fails closed when a stale or
+forged `pass=true` row omits Chromium event, timing, animation, payload, or UI
+details.
+
+**Plan:** doc/03_plan/ui/tui/production_gui_web_renderer_parity_hardening.md
+**Requirements:** doc/02_requirements/feature/simple_web_browser_engine_production_hardening.md
+**NFR:** doc/02_requirements/nfr/simple_web_browser_engine_production_hardening.md
+**Research:** N/A
+**Design:** doc/07_guide/tooling/renderdoc_capture_infra.md
+
+## Syntax
+
+```sh
+SIMPLE_LIB=src bin/simple test test/03_system/check/wm_browser_event_routing_validator_spec.spl --mode=interpreter --clean --fail-fast
+```
+
+## Acceptance
+
+- Complete Electron WM event-routing JSON validates and emits normalized
+  `wm_browser_event_routing_*` rows.
+- `pass=true` JSON still fails when event counts, Chromium timing, animation,
+  payload details, or UI proof rows are missing or malformed.
+- The raw frame stream must include the canonical event sequence from host pointer, focus,
+  drag move, title command, maximize, text input, pointer down, and pointer up;
+  counts alone are not enough event-routing proof.
+- Aggregate window-command and input-event counts must match the canonical
+  frame stream so a forged proof cannot hide dropped or extra frames behind a
+  matching event sequence.
+- The internal window panel must expose a real vertical scroll policy, content
+  taller than its viewport, a 0-to-40 scroll transition, and a delivered DOM
+  scroll event.
+- Chromium timing must include an explicit positive `performance.now()` delta;
+  `0` does not prove distinct timing samples, and multi-second timing does not
+  prove responsive event-loop progress.
+- Input handling must include an explicit positive input-to-paint measurement
+  sampled after a dispatched DOM interaction and a following animation frame;
+  multi-second latency fails the event contract.
+- Boolean readiness, timing, animation, and CSS probe fields must be real JSON
+  booleans; string values like `"true"` are not structured event proof and are
+  not re-emitted as normalized boolean rows.
+- Event counts, animation frame counts, traffic button counts, timing deltas,
+  and dispatched move coordinates must be real JSON numbers; stringified,
+  fractional, unsafe, or exponential integer values are not valid DOM
+  event-routing proof and are not re-emitted as normalized numeric rows.
+- Live numeric UI readback rows such as title font weight and title input width
+  must be real JSON numbers; stringified CSS measurements are not valid browser
+  style proof.
+- The proof must carry the live WM browser event-check surface identity and
+  source marker; a hand-authored JSON object with matching counters is not
+  sufficient.
+- The proof source marker must resolve to a single-link regular nonempty
+  producer source file with expected event, timing, and animation markers so
+  stale JSON cannot be paired with a missing, substituted, or aliased
+  event-check script.
+- The proof source validator must report both the expected producer `lstat`
+  size and the actual bytes read from that producer, and fail closed if those
+  sizes diverge.
+- The proof source validator and live shell wrapper must emit normalized
+  source artifact reason/status rows so production gates can distinguish a
+  valid producer file from substituted, missing, or aliased event-check source.
+- The proof must carry live Electron/Chromium runtime identity, including browser
+  engine, Electron user-agent, Electron process version, and Chrome process
+  version.
+- The proof JSON path itself must be a single regular file, never a symlink or
+  hardlink to stale or attacker-controlled event-routing evidence.
+- The live shell evidence wrapper consumes the standalone validator instead of
+  trusting only the probe's top-level `pass` flag.
+
+## Operator workflow
+
+Run the spec with the command in the Syntax section. Each scenario builds a
+fixture proof JSON under `build/test-wm-browser-event-validator-*`, invokes the
+standalone validator via `node scripts/check/validate-wm-browser-event-routing-proof.js`,
+and asserts on the normalized evidence rows the validator emits.
+
+## Compatibility and limitations
+
+Requires `node` on PATH and write access to `build/`. Reject scenarios assert
+exit code 1 from the validator, so any validator crash (not clean reject) also
+fails the scenario. Browser runtime fields are fixture-stamped; only the
+producer source contract is read from the real tree.
+
+## Verification guidance and troubleshooting
+
+A failed `accepts complete...` scenario means the happy-path fixture was
+rejected: read the retained `evidence.env` capture for the failing
+`wm_browser_event_routing_validation_reason` row. A failed `rejects...`
+scenario means the validator accepted forged evidence — treat as a real
+product defect and file it; never soften the assertion.
+"""
+
+# Lifecycle: doc/01_research/domain/chromium_web_renderer_primitive_differential.md ;
+# doc/03_plan/ui/tui/production_gui_web_renderer_parity_hardening.md ;
+# doc/04_architecture/chromium_web_renderer_primitive_differential.md ;
+# doc/05_design/browser_wasm_webgpu_infra.md
+
+# @tag: system, gui, renderer, event-routing, electron, evidence, unix
+# Reason: Runs POSIX /bin/sh -c wrapper commands for WM browser event routing validator.
+
+use std.io_runtime.{dir_create_all, dir_remove_all, file_copy, file_exists, file_read, file_write_bytes, file_write_exact, process_run}
+use std.spec.*
+
+struct KV:
+    key: text
+    value: text
+
+fn _kv(key: text, value: text) -> KV:
+    KV(key: key, value: value)
+
+fn _aetheric_html_text() -> text:
+    "<html><body><main data-aetheric-production-surface=\"true\"></main></body></html>"
+
+fn _simple_argb_text() -> text:
+    "{{\"width\":1,\"height\":1,\"format\":\"argb-u32\",\"producer\":\"pure-simple-html-webir-drawir-engine2d\",\"pixels\":[1]}}"
+
+fn _ensure_meta() -> [text]:
+    val meta_path = "build/.tmp_wm_browser_meta.txt"
+    if not file_exists(meta_path):
+        expect(dir_create_all("build")).to_equal(true)
+        val ah_tmp = "build/.tmp_wm_browser_aetheric.html"
+        val sa_tmp = "build/.tmp_wm_browser_simple.argb.json"
+        expect(file_write_exact(ah_tmp, _aetheric_html_text())).to_equal(true)
+        expect(file_write_exact(sa_tmp, _simple_argb_text())).to_equal(true)
+        val js = "const fs=require('fs'),path=require('path'),crypto=require('crypto');const snap=fs.readFileSync('src/lib/common/ui/generated/aetheric_dark_theme_snapshot.spl','utf8');const m1=(snap.match(/source_manifest_sha256: .([0-9a-f]+)/)||[])[1]||'';const m2=(snap.match(/material_sha256: .([0-9a-f]+)/)||[])[1]||'';const ah=crypto.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex');const sab=fs.readFileSync(process.argv[2]);const sash=crypto.createHash('sha256').update(sab).digest('hex');fs.writeFileSync(process.argv[3],[process.cwd(),path.sep,m1,m2,ah,String(sab.length),sash].join('\\n'));"
+        val (_out, _err, code) = process_run("node", ["-e", js, ah_tmp, sa_tmp, meta_path])
+        expect(code).to_equal(0)
+    file_read(meta_path).split("\n")
+
+fn _json_escape(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+
+fn _prepare_dir(root: text) -> (text, text, text, text, text, text):
+    val _removed = dir_remove_all(root)
+    expect(dir_create_all(root)).to_equal(true)
+    val meta = _ensure_meta()
+    val cwd = meta[0].trim()
+    val sep = meta[1].trim()
+    val manifest = meta[2].trim()
+    val material = meta[3].trim()
+    val ahs = meta[4].trim()
+    val sab_len = meta[5].trim()
+    val sash = meta[6].trim()
+    val norm_root = if sep == "\\": root.replace("/", "\\") else: root
+    val abs_dir = cwd + sep + norm_root
+    val ah = abs_dir + sep + "aetheric.html"
+    val ae = abs_dir + sep + "aetheric.env"
+    val sap = abs_dir + sep + "simple-frame.argb.json"
+    val srp = abs_dir + sep + "simple-composition.env"
+    val frame_path = abs_dir + sep + "wm-font-frame.bgra"
+
+    expect(file_write_exact(root + "/aetheric.html", _aetheric_html_text())).to_equal(true)
+    val aetheric_env = "schema=aetheric-host-web-gui-v1\nstatus=pass\nproducer=production-html-webir-drawir-electron\ntheme_id=aetheric_dark\ntheme_source_manifest_sha256=" + manifest + "\ntheme_material_sha256=" + material + "\nhtml_path=" + ah + "\nhtml_sha256=" + ahs + "\npost_action_semantic_state=text-mutated-and-focused\nblur_or_tolerance_used=false\nsynthetic_fixture=false\nraw_source_execution=false\ncompatibility_renderer=false\ncomputed_window_background=rgba(31, 31, 33, 0.8)\ncomputed_window_border_color=rgba(139, 144, 160, 0.2)\ncomputed_window_border_radius=18px\ncomputed_window_box_shadow=0 28px 76px rgba(0, 0, 0, 0.46)\ncomputed_titlebar_backdrop_filter=blur(30px) saturate(170%)\ncomputed_titlebar_webkit_backdrop_filter=blur(30px) saturate(170%)\ncomputed_inactive_border=rgba(139, 144, 160, 0.2)\ncomputed_inactive_shadow=0 18px 46px rgba(0, 0, 0, 0.34)\ncomputed_active_border=rgba(193, 198, 215, 0.3)\ncomputed_active_shadow=0 28px 76px rgba(0, 0, 0, 0.46)\n"
+    expect(file_write_exact(root + "/aetheric.env", aetheric_env)).to_equal(true)
+    expect(file_write_exact(root + "/simple-frame.argb.json", _simple_argb_text())).to_equal(true)
+    val comp_env = "schema=simple-web-font-composition-v1\nstatus=pass\nrun_id=fixture-run\nproducer=pure-simple-html-webir-drawir-engine2d\nsurface_id=simple-web-font-proof\ncomposition_id=html-layout\ntext=WEB\nfont_identity=sha256=2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081;axes=wght=400,wdth=100\nfont_advance_widths=1,1,1\nviewport_width=1\nviewport_height=1\npixel_count=1\npixel_checksum=1\npixel_artifact_path=" + sap + "\npixel_artifact_size_bytes=" + sab_len + "\npixel_artifact_sha256=" + sash + "\n"
+    expect(file_write_exact(root + "/simple-composition.env", comp_env)).to_equal(true)
+    expect(file_write_bytes(root + "/wm-font-frame.bgra", [0u8, 0u8, 0u8, 255u8])).to_equal(true)
+    (abs_dir, sep, manifest, material, ahs, sab_len + "|" + sash)
+
+fn _find_override(overrides: [KV], key: text) -> text:
+    for item in overrides:
+        if item.key == key:
+            return item.value
+    "__DEFAULT__"
+
+fn _write_proof(root_info: (text, text, text, text, text, text), proof_path: text, overrides: [KV]):
+    val abs_dir = root_info.0
+    val sep = root_info.1
+    val manifest = root_info.2
+    val material = root_info.3
+    val ahs = root_info.4
+    val sab_parts = root_info.5.split("|")
+    val sab_len = sab_parts[0]
+    val sash = sab_parts[1]
+    val ah = _json_escape(abs_dir + sep + "aetheric.html")
+    val ae = _json_escape(abs_dir + sep + "aetheric.env")
+    val sap = _json_escape(abs_dir + sep + "simple-frame.argb.json")
+    val srp = _json_escape(abs_dir + sep + "simple-composition.env")
+    val frame_path = _json_escape(abs_dir + sep + "wm-font-frame.bgra")
+
+    val defaults = [
+        "pass", "true",
+        "target", "\"electron\"",
+        "surface_id", "\"wm-browser-event-routing\"",
+        "proof_source", "\"tools/web-render-backend/wm_event_check.js\"",
+        "browser_engine", "\"chromium\"",
+        "electron_user_agent", "\"Mozilla/5.0 Chrome/142.0.0.0 Electron/42.5.0 Safari/537.36\"",
+        "electron_process_version", "\"42.5.0\"",
+        "chrome_process_version", "\"142.0.0.0\"",
+        "renderer_sandboxed", "true",
+        "gpu_feature_status", "{{\"gpu_compositing\":\"enabled\",\"webgl\":\"enabled\"}}",
+        "ready", "true",
+        "wm_found", "true",
+        "window_cmd_count", "4",
+        "input_event_count", "3",
+        "focus_count", "1",
+        "move_count", "1",
+        "maximize_count", "1",
+        "title_command_count", "1",
+        "text_input_count", "1",
+        "pointer_down_count", "1",
+        "pointer_up_count", "1",
+        "scroll_panel_overflow_y", "\"scroll\"",
+        "scroll_panel_client_height", "48",
+        "scroll_panel_scroll_height", "160",
+        "scroll_panel_before", "0",
+        "scroll_panel_after", "40",
+        "scroll_panel_event_count", "1",
+        "event_sequence", "[\"host_wm_pointer:down\",\"window_cmd:focus\",\"window_cmd:move\",\"window_cmd:title_command\",\"window_cmd:maximize\",\"input_event:text_input\",\"input_event:pointer_down\",\"input_event:pointer_up\"]",
+        "performance_now_available", "true",
+        "performance_now_delta_ms", "16.7",
+        "input_to_paint_ms", "18.4",
+        "animation_frame_available", "true",
+        "animation_frame_count", "2",
+        "css_animation_initial_opacity", "0.25",
+        "css_animation_final_opacity", "0.5",
+        "css_animation_initial_current_time_ms", "0",
+        "css_animation_final_current_time_ms", "32",
+        "css_animation_motion_observed", "true",
+        "css_animation_probe", "true",
+        "title_text", "\"Terminal\"",
+        "title_context_text", "\"terminal\"",
+        "traffic_button_count", "3",
+        "title_input_tag", "\"input\"",
+        "titlebar_height", "\"34px\"",
+        "titlebar_display", "\"flex\"",
+        "titlebar_cursor", "\"grab\"",
+        "titlebar_background", "\"rgb(229, 231, 235)\"",
+        "title_color", "\"rgb(17, 24, 39)\"",
+        "title_font_weight", "700",
+        "title_input_min_width", "\"142px\"",
+        "title_input_width", "\"158px\"",
+        "title_input_width_px", "158",
+        "title_input_height", "\"24px\"",
+        "title_input_cursor", "\"text\"",
+        "title_input_background", "\"rgb(241, 245, 249)\"",
+        "close_button_background", "\"rgb(239, 68, 68)\"",
+        "minimize_button_background", "\"rgb(234, 179, 8)\"",
+        "maximize_button_background", "\"rgb(34, 197, 94)\"",
+        "expected_move_x", "86",
+        "expected_move_y", "86",
+        "move_payload", "{{\"window_id_hint\":\"win1\",\"source\":\"native_event\",\"x\":86,\"y\":86}}",
+        "title_payload", "{{\"command_text\":\"/tmp/project\"}}",
+        "text_payload", "{{\"event\":{{\"text\":\"Hello Simple\"}}}}",
+        "font_text", "\"WEB\"",
+        "font_composition_id", "\"html-layout\"",
+        "font_identity", "\"sha256=2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081;axes=wght=400,wdth=100\"",
+        "font_family", "\"SimplePinnedMono, monospace\"",
+        "font_loaded", "true",
+        "font_frame_event_count", "8",
+        "font_frame_correlation_id", "\"wm-browser-event-routing|fixture-run|html-layout|sha256=2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081;axes=wght=400,wdth=100|WEB|1|8\"",
+        "font_frame_path", "\"" + frame_path + "\"",
+        "font_frame_width", "1",
+        "font_frame_height", "1",
+        "font_frame_byte_count", "4",
+        "font_frame_pixel_checksum", "1785",
+        "font_frame_nonbackground_pixels", "1",
+        "simple_composition_receipt_path", "\"" + srp + "\"",
+        "simple_composition_run_id", "\"fixture-run\"",
+        "simple_composition_artifact_path", "\"" + sap + "\"",
+        "simple_composition_pixel_count", "1",
+        "simple_composition_pixel_checksum", "1",
+        "simple_composition_artifact_size_bytes", sab_len,
+        "simple_composition_artifact_sha256", "\"" + sash + "\"",
+        "production_envelope_schema", "\"aetheric-host-web-gui-v1\"",
+        "production_envelope_producer", "\"production-html-webir-drawir-electron\"",
+        "production_envelope_path", "\"" + ae + "\"",
+        "production_html_path", "\"" + ah + "\"",
+        "production_html_sha256", "\"" + ahs + "\"",
+        "theme_id", "\"aetheric_dark\"",
+        "theme_source_manifest_sha256", "\"" + manifest + "\"",
+        "theme_material_sha256", "\"" + material + "\"",
+        "production_post_action_semantic_state", "\"text-mutated-and-focused\"",
+        "post_action_semantic_state", "\"maximized-and-text-input\"",
+        "production_blur_or_tolerance_used", "\"false\"",
+        "production_synthetic_fixture", "\"false\"",
+        "production_raw_source_execution", "\"false\"",
+        "production_compatibility_renderer", "\"false\"",
+        "computed_window_background", "\"rgba(31, 31, 33, 0.8)\"",
+        "computed_window_border_color", "\"rgba(139, 144, 160, 0.2)\"",
+        "computed_window_border_radius", "\"18px\"",
+        "computed_window_box_shadow", "\"0 28px 76px rgba(0, 0, 0, 0.46)\"",
+        "computed_titlebar_backdrop_filter", "\"blur(30px) saturate(170%)\"",
+        "computed_titlebar_webkit_backdrop_filter", "\"blur(30px) saturate(170%)\"",
+        "computed_inactive_border", "\"rgba(139, 144, 160, 0.2)\"",
+        "computed_inactive_shadow", "\"0 18px 46px rgba(0, 0, 0, 0.34)\"",
+        "computed_active_border", "\"rgba(193, 198, 215, 0.3)\"",
+        "computed_active_shadow", "\"0 28px 76px rgba(0, 0, 0, 0.46)\""
+    ]
+    var parts: [text] = []
+    val n_ov = overrides.len()
+    val n_def = defaults.len()
+    var i = 0
+    if n_ov == 0:
+        while i < n_def:
+            parts.push("\"" + defaults[i] + "\":" + defaults[i + 1])
+            i = i + 2
+    else if n_ov == 1:
+        val k0 = overrides[0].key
+        val v0 = overrides[0].value
+        while i < n_def:
+            val dk = defaults[i]
+            if dk == k0:
+                if v0 != "__OMIT__":
+                    parts.push("\"" + dk + "\":" + v0)
+            else:
+                parts.push("\"" + dk + "\":" + defaults[i + 1])
+            i = i + 2
+    else:
+        while i < n_def:
+            val dk = defaults[i]
+            val ov = _find_override(overrides, dk)
+            if ov != "__OMIT__":
+                val value = if ov == "__DEFAULT__": defaults[i + 1] else: ov
+                parts.push("\"" + dk + "\":" + value)
+            i = i + 2
+    val out = "{{" + parts.join(",") + "}}"
+    expect(file_write_exact(proof_path, out)).to_equal(true)
+
+fn _ensure_batch_runner() -> text:
+    val runner = "build/.tmp_val_batch_runner.js"
+    if not file_exists(runner):
+        expect(dir_create_all("build")).to_equal(true)
+        val raw = "const fs=require('fs'),path=require('path'),Module=require('module');const script=path.resolve(process.argv[2]);const origCwd=process.cwd();const src=fs.readFileSync(script,'utf8').replace(/^#![^\\n]*\\n/,'');const fn=new Function('require','process','console','__filename','__dirname',src);const req=Module.createRequire(script);const results=[];for(const raw of process.argv.slice(3))__LB__ const parts=raw.split('@@SEP@@');const workDir=parts[0];const envSpec=parts[1];const args=parts.slice(2);let out='';let code=0;const fakeEnv=Object.assign(__LB____RB__,process.env);if(envSpec)for(const kv of envSpec.split(';'))__LB__ const eq=kv.indexOf('=');if(eq>0)__LB__ const k=kv.slice(0,eq),v=kv.slice(eq+1);if(v)fakeEnv[k]=v;else delete fakeEnv[k];__RB__ __RB__;const fakeProc=Object.create(process);fakeProc.env=fakeEnv;fakeProc.argv=[process.execPath,script,...args];fakeProc.exit=(c=0)=>__LB__ code=c;throw __LB____exit:true__RB__;__RB__;const fakeCon=__LB__ log:(...a)=>__LB__ out+=a.map(String).join(' ')+'\\n';__RB__,error:()=>__LB____RB__ __RB__;try__LB__ if(workDir)process.chdir(workDir);fn(req,fakeProc,fakeCon,script,path.dirname(script));__RB__ catch(e)__LB__ if(!e||!e.__exit)code=1;__RB__ finally__LB__ if(workDir)process.chdir(origCwd);__RB__;results.push(String(code)+'<<<CODE_END>>>'+out);__RB__;process.stdout.write(results.join('<<<BATCH_SEP>>>'));"
+        val js = raw.replace("__LB__", "{{").replace("__RB__", "}}")
+        expect(file_write_exact(runner, js)).to_equal(true)
+    runner
+
+fn _run_validator_many(proof_paths: [text]) -> [(text, i64)]:
+    val runner = _ensure_batch_runner()
+    var cmd_args = [runner, "scripts/check/validate-wm-browser-event-routing-proof.js"]
+    for p in proof_paths:
+        cmd_args.push("@@SEP@@SIMPLE_WEB_FONT_RUN_ID=fixture-run@@SEP@@" + p)
+    val (stdout, _stderr, _code) = process_run("node", cmd_args)
+    var out: [(text, i64)] = []
+    for chunk in stdout.split("<<<BATCH_SEP>>>"):
+        val pair = chunk.split("<<<CODE_END>>>")
+        val c = if pair[0].trim() == "0": 0 else: 1
+        val body = if pair.len() > 1: pair[1] else: ""
+        out.push((body, c))
+    out
+
+fn _run_validator_env(proof_path: text, receipt_env: text) -> (text, i64):
+    val js = "process.env.SIMPLE_WEB_FONT_RUN_ID='fixture-run';if(process.argv[2])process.env.SIMPLE_WEB_FONT_COMPOSITION_RECEIPT=process.argv[2];process.argv=[process.argv[0],process.argv[1],process.argv[3]];require('./scripts/check/validate-wm-browser-event-routing-proof.js')"
+    val (stdout, _stderr, code) = process_run("node", ["-e", js, "scripts/check/validate-wm-browser-event-routing-proof.js", receipt_env, proof_path])
+    (stdout, code)
+
+fn _run_validator(proof_path: text) -> (text, i64):
+    _run_validator_env(proof_path, "")
+
+fn _run_validator_in_dir(work_dir: text, proof_name: text) -> (text, i64):
+    val js = "const path=require('path');process.env.SIMPLE_WEB_FONT_RUN_ID='fixture-run';const s=path.resolve(process.argv[2]);process.chdir(process.argv[1]);process.argv=[process.argv[0],s,process.argv[3]];require(s)"
+    val (stdout, _stderr, code) = process_run("node", ["-e", js, work_dir, "scripts/check/validate-wm-browser-event-routing-proof.js", proof_name])
+    (stdout, code)
+
+fn _create_symlink(target: text, link_path: text) -> i64:
+    val (_out, _err, code) = process_run("node", ["-e", "require('fs').symlinkSync(process.argv[1], process.argv[2])", target, link_path])
+    code
+
+fn _create_hardlink(existing_path: text, link_path: text) -> i64:
+    val (_out, _err, code) = process_run("node", ["-e", "require('fs').linkSync(process.argv[1], process.argv[2])", existing_path, link_path])
+    code
+
+fn expect_motion_evidence(evidence: text):
+    expect(evidence).to_contain("wm_browser_event_routing_css_animation_initial_opacity=0.25")
+    expect(evidence).to_contain("wm_browser_event_routing_css_animation_final_opacity=0.5")
+    expect(evidence).to_contain("wm_browser_event_routing_css_animation_initial_current_time_ms=0")
+    expect(evidence).to_contain("wm_browser_event_routing_css_animation_final_current_time_ms=32")
+    expect(evidence).to_contain("wm_browser_event_routing_css_animation_motion_observed=true")
+
+# @manual_section: WM browser event-routing proof validation
+
+describe "WM browser event-routing proof validator":
+
+    it "accepts complete event timing animation payload and UI proof":
+        # @req: REQ-CHECK-001
+        # @capture(protocol_json): validator evidence.env rows for the accepted full proof fixture
+        step("Verify: accepts complete event timing animation payload and UI proof")
+        # @req: REQ-CHECK-WmBrowEvenRoutVali-001
+        step("Accept current Stage4 motion evidence")
+        val root = "build/test-wm-browser-event-validator-pass"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [])
+        val (evidence, code) = _run_validator(root + "/proof.json")
+        expect(code).to_equal(0)  # oracle: harness exit 0 proves the wrapper ran; the verdict is asserted from the evidence rows
+
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_symlink_status=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_hardlink_status=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_target=electron")
+        expect(evidence).to_contain("wm_browser_event_routing_surface_id=wm-browser-event-routing")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source=tools/web-render-backend/wm_event_check.js")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_file_status=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_scroll_panel_overflow_y=scroll")
+        expect(evidence).to_contain("wm_browser_event_routing_scroll_panel_before=0")
+        expect(evidence).to_contain("wm_browser_event_routing_scroll_panel_after=40")
+        expect(evidence).to_contain("wm_browser_event_routing_scroll_panel_event_count=1")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_size_bytes=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_actual_size_bytes=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_file_reason=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_artifact_status=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_browser_engine=chromium")
+        expect(evidence).to_contain("wm_browser_event_routing_electron_user_agent=Mozilla/5.0 Chrome/142.0.0.0 Electron/42.5.0 Safari/537.36")
+        expect(evidence).to_contain("wm_browser_event_routing_electron_process_version=42.5.0")
+        expect(evidence).to_contain("wm_browser_event_routing_chrome_process_version=142.0.0.0")
+        expect(evidence).to_contain("wm_browser_event_routing_renderer_sandboxed=true")
+        expect(evidence).to_contain("wm_browser_event_routing_gpu_compositing_status=enabled")
+        expect(evidence).to_contain("wm_browser_event_routing_webgl_status=enabled")
+        expect(evidence).to_contain("wm_browser_event_routing_production_envelope_schema=aetheric-host-web-gui-v1")
+        expect(evidence).to_contain("wm_browser_event_routing_production_envelope_producer=production-html-webir-drawir-electron")
+        expect(evidence).to_contain("wm_browser_event_routing_theme_id=aetheric_dark")
+        expect(evidence).to_contain("wm_browser_event_routing_production_envelope_artifact_status=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_post_action_semantic_state=maximized-and-text-input")
+        expect(evidence).to_contain("wm_browser_event_routing_window_cmd_count=4")
+        expect(evidence).to_contain("wm_browser_event_routing_input_event_count=3")
+        expect(evidence).to_contain("wm_browser_event_routing_performance_now_available=true")
+        expect(evidence).to_contain("wm_browser_event_routing_performance_now_delta_ms=16.7")
+        expect(evidence).to_contain("wm_browser_event_routing_animation_frame_count=2")
+        expect_motion_evidence(evidence)
+        expect(evidence).to_contain("wm_browser_event_routing_css_animation_probe=true")
+        expect(evidence).to_contain("wm_browser_event_routing_move_payload_source=native_event")
+        expect(evidence).to_contain("wm_browser_event_routing_title_command_text=/tmp/project")
+        expect(evidence).to_contain("wm_browser_event_routing_text_input_text=Hello Simple")
+        expect(evidence).to_contain("wm_browser_event_routing_font_text=WEB")
+        expect(evidence).to_contain("wm_browser_event_routing_font_composition_id=html-layout")
+        expect(evidence).to_contain("wm_browser_event_routing_font_identity=sha256=2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081;axes=wght=400,wdth=100")
+        expect(evidence).to_contain("wm_browser_event_routing_font_loaded=true")
+        expect(evidence).to_contain("wm_browser_event_routing_font_frame_event_count=8")
+        expect(evidence).to_contain("wm_browser_event_routing_font_frame_pixel_checksum=1785")
+        expect(evidence).to_contain("wm_browser_event_routing_font_frame_nonbackground_pixels=1")
+        expect(evidence).to_contain("wm_browser_event_routing_font_frame_artifact_status=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_simple_composition_run_id=fixture-run")
+
+    it "rejects animation metadata without motion":
+        # @capture(protocol_json): evidence rows for animation metadata rejected without motion
+        step("Reject animation metadata without motion")
+        val root = "build/test-wm-browser-event-validator-no-motion"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [
+            _kv("css_animation_final_opacity", "0.25"),
+            _kv("css_animation_final_current_time_ms", "0"),
+            _kv("css_animation_motion_observed", "true"),
+            _kv("css_animation_probe", "true")
+        ])
+        val (evidence, code) = _run_validator(root + "/proof.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-performance-animation-contract-missing")
+
+    it "rejects a composition receipt from a different run":
+        # @capture(protocol_json): evidence rows for the stale-run composition receipt rejection
+        step("Reject a composition receipt whose run id does not match the event stream")
+        val root = "build/test-wm-browser-event-validator-stale-run"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [_kv("simple_composition_run_id", "\"older-run\"")])
+        val (evidence, code) = _run_validator(root + "/proof.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-simple-composition-artifact-invalid")
+
+    it "rejects duplicate Simple composition receipt keys":
+        # @capture(protocol_json): evidence rows for the duplicate-receipt-key rejection
+        step("Reject a receipt file that declares its status key twice")
+        val root = "build/test-wm-browser-event-validator-duplicate-receipt"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [])
+        val orig_receipt = file_read(root + "/simple-composition.env")
+        expect(file_write_exact(root + "/simple-composition.env", "status=fail\n" + orig_receipt)).to_equal(true)
+        val (evidence, code) = _run_validator(root + "/proof.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-simple-composition-artifact-invalid")
+
+    it "rejects a valid alternate receipt outside the configured proof path":
+        # @capture(protocol_json): evidence rows for the receipt-path-pin rejection
+        step("Create a valid alternate receipt beside the configured receipt")
+        val root = "build/test-wm-browser-event-validator-receipt-path"
+        val info = _prepare_dir(root)
+        val abs_alt = _json_escape(info.0 + info.1 + "alternate.env")
+        expect(file_copy(root + "/simple-composition.env", root + "/alternate.env")).to_equal(true)
+        _write_proof(info, root + "/proof.json", [_kv("simple_composition_receipt_path", "\"" + abs_alt + "\"")])
+        val (evidence, code) = _run_validator_env(root + "/proof.json", root + "/simple-composition.env")
+        step("Reject the proof when its receipt path differs from the configured path")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-simple-composition-artifact-invalid")
+
+    it "rejects a font frame receipt that is not correlated with the event stream":
+        # @capture(protocol_json): evidence rows for the font-frame correlation rejection
+        step("Reject a font frame receipt whose event count diverges from the stream")
+        val root = "build/test-wm-browser-event-validator-font-frame"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [_kv("font_frame_event_count", "7")])
+        val (evidence, code) = _run_validator(root + "/proof.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-font-frame-correlation-missing")
+
+    it "rejects pass true proof when required event counts are missing":
+        # @capture(protocol_json): evidence rows for focus, window-command, and input-count rejections
+        step("Reject pass proofs whose focus, window-command, or input counts are missing")
+        val root = "build/test-wm-browser-event-validator-counts"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [_kv("focus_count", "0")])
+        _write_proof(info, root + "/window-count.json", [_kv("window_cmd_count", "3")])
+        _write_proof(info, root + "/input-count.json", [_kv("input_event_count", "4")])
+        val res = _run_validator_many([root + "/proof.json", root + "/window-count.json", root + "/input-count.json"])
+        val evidence = res[0].0
+        val c1 = res[0].1
+        val window_count = res[1].0
+        val c2 = res[1].1
+        val input_count = res[2].0
+        val c3 = res[2].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+        expect(c3).to_equal(1)
+
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-contract-missing")
+        expect(evidence).to_contain("wm_browser_event_routing_focus_count=0")
+        expect(window_count).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(window_count).to_contain("wm_browser_event_routing_validation_reason=event-routing-contract-missing")
+        expect(window_count).to_contain("wm_browser_event_routing_window_cmd_count=3")
+        expect(input_count).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(input_count).to_contain("wm_browser_event_routing_validation_reason=event-routing-contract-missing")
+        expect(input_count).to_contain("wm_browser_event_routing_input_event_count=4")
+
+    it "rejects pass true proof without an observed internal panel scroll":
+        # @capture(protocol_json): evidence rows for the scroll-panel contract rejection
+        step("Reject a proof whose internal panel reports zero delivered scroll events")
+        val root = "build/test-wm-browser-event-validator-scroll-panel"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [_kv("scroll_panel_event_count", "0")])
+        val (evidence, code) = _run_validator(root + "/proof.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-scroll-panel-contract-missing")
+        expect(evidence).to_contain("wm_browser_event_routing_scroll_panel_event_count=0")
+
+    it "rejects pass true proof without the live event surface identity":
+        # @capture(protocol_json): evidence rows for missing, wrong-target, and wrong-surface rejections
+        val root = "build/test-wm-browser-event-validator-surface"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/missing-target.json", [_kv("target", "__OMIT__")])
+        _write_proof(info, root + "/wrong-target.json", [_kv("target", "\"browser\"")])
+        _write_proof(info, root + "/wrong-surface.json", [_kv("surface_id", "\"electron-live-smoke\"")])
+        val res = _run_validator_many([root + "/missing-target.json", root + "/wrong-target.json", root + "/wrong-surface.json"])
+        val missing_target = res[0].0
+        val c1 = res[0].1
+        val wrong_target = res[1].0
+        val c2 = res[1].1
+        val wrong_surface = res[2].0
+        val c3 = res[2].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+        expect(c3).to_equal(1)
+
+        step("Confirm WM event proof is tied to the Electron event-routing surface")
+        expect(missing_target).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(missing_target).to_contain("wm_browser_event_routing_validation_reason=event-routing-surface-identity-missing")
+        expect(missing_target).to_contain("wm_browser_event_routing_target=")
+        expect(wrong_target).to_contain("wm_browser_event_routing_validation_reason=event-routing-surface-identity-missing")
+        expect(wrong_target).to_contain("wm_browser_event_routing_target=browser")
+        expect(wrong_surface).to_contain("wm_browser_event_routing_validation_reason=event-routing-surface-identity-missing")
+        expect(wrong_surface).to_contain("wm_browser_event_routing_surface_id=electron-live-smoke")
+
+    it "rejects a forged or unmirrored Aetheric production envelope":
+        # @capture(protocol_json): evidence rows for the forged and missing production envelope rejections
+        step("Reject a proof whose production envelope is forged or absent")
+        val root = "build/test-wm-browser-event-validator-production-envelope"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/wrong-theme.json", [_kv("theme_id", "\"forged_theme\"")])
+        _write_proof(info, root + "/missing-envelope.json", [_kv("production_envelope_path", "__OMIT__")])
+        val res = _run_validator_many([root + "/wrong-theme.json", root + "/missing-envelope.json"])
+        val wrong_theme = res[0].0
+        val c1 = res[0].1
+        val missing_envelope = res[1].0
+        val c2 = res[1].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+
+        expect(wrong_theme).to_contain("wm_browser_event_routing_validation_reason=event-routing-production-envelope-mismatch")
+        expect(missing_envelope).to_contain("wm_browser_event_routing_validation_reason=event-routing-production-envelope-missing")
+
+    it "rejects pass true proof without the live event-check source marker":
+        # @capture(protocol_json): evidence rows for missing and substituted proof-source markers
+        val root = "build/test-wm-browser-event-validator-source"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/missing.json", [_kv("proof_source", "__OMIT__")])
+        _write_proof(info, root + "/wrong.json", [_kv("proof_source", "\"tools/manual/event.json\"")])
+        val res = _run_validator_many([root + "/missing.json", root + "/wrong.json"])
+        val missing = res[0].0
+        val c1 = res[0].1
+        val wrong = res[1].0
+        val c2 = res[1].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+
+        step("Confirm WM event proof must identify the live Chromium producer")
+        expect(missing).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(missing).to_contain("wm_browser_event_routing_validation_reason=event-routing-proof-source-missing")
+        expect(missing).to_contain("wm_browser_event_routing_proof_source=")
+        expect(wrong).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(wrong).to_contain("wm_browser_event_routing_validation_reason=event-routing-proof-source-missing")
+        expect(wrong).to_contain("wm_browser_event_routing_proof_source=tools/manual/event.json")
+
+    it "rejects pass true proof when the live event-check source artifact is missing":
+        # @capture(protocol_json): evidence rows for the missing producer source artifact
+        val root = "build/test-wm-browser-event-validator-source-artifact"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [])
+        val (evidence, code) = _run_validator_in_dir(root, "proof.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+
+        step("Confirm event proof source markers are bound to the producer source file")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-proof-source-missing")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source=tools/web-render-backend/wm_event_check.js")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_file_status=missing")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_size_bytes=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_actual_size_bytes=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_file_reason=missing")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_artifact_status=fail")
+
+    it "rejects substituted live event-check source artifacts":
+        # @capture(protocol_json): evidence rows for hardlink, non-regular, and markerless producer rejections
+        val root = "build/test-wm-browser-event-validator-source-artifact-substituted"
+        val info = _prepare_dir(root)
+        expect(dir_create_all(root + "/directory/tools/web-render-backend/wm_event_check.js")).to_equal(true)
+        expect(dir_create_all(root + "/markerless/tools/web-render-backend")).to_equal(true)
+        expect(dir_create_all(root + "/hardlink/tools/web-render-backend")).to_equal(true)
+
+        _write_proof(info, root + "/directory/proof.json", [])
+        val (directory, c_dir) = _run_validator_in_dir(root + "/directory", "proof.json")
+        expect(c_dir).to_equal(1)
+
+        _write_proof(info, root + "/markerless/proof.json", [])
+        expect(file_write_exact(root + "/markerless/tools/web-render-backend/wm_event_check.js", "module.exports = {{}};\n")).to_equal(true)
+        val (markerless, c_mark) = _run_validator_in_dir(root + "/markerless", "proof.json")
+        expect(c_mark).to_equal(1)
+
+        step("Confirm event proof source evidence cannot be hardlinked, non-regular, or markerless")
+        expect(directory).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(directory).to_contain("wm_browser_event_routing_validation_reason=event-routing-proof-source-not-regular")
+        expect(directory).to_contain("wm_browser_event_routing_proof_source_file_status=not-regular")
+        expect(directory).to_contain("wm_browser_event_routing_proof_source_file_reason=not-regular")
+        expect(directory).to_contain("wm_browser_event_routing_proof_source_artifact_status=fail")
+        expect(markerless).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(markerless).to_contain("wm_browser_event_routing_validation_reason=event-routing-proof-source-marker-missing")
+        expect(markerless).to_contain("wm_browser_event_routing_proof_source_file_status=marker-missing")
+        expect(markerless).to_contain("wm_browser_event_routing_proof_source_file_reason=marker-missing")
+        expect(markerless).to_contain("wm_browser_event_routing_proof_source_artifact_status=fail")
+
+        _write_proof(info, root + "/hardlink/proof.json", [])
+        val producer_src = file_read("tools/web-render-backend/wm_event_check.js")
+        expect(file_write_exact(root + "/hardlink/original-wm-event-check.js", producer_src)).to_equal(true)
+        expect(_create_hardlink(root + "/hardlink/original-wm-event-check.js", root + "/hardlink/tools/web-render-backend/wm_event_check.js")).to_equal(0)
+        val (hardlink, c_hl) = _run_validator_in_dir(root + "/hardlink", "proof.json")
+        expect(c_hl).to_equal(1)
+
+        expect(hardlink).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(hardlink).to_contain("wm_browser_event_routing_validation_reason=event-routing-proof-source-hardlink")
+        expect(hardlink).to_contain("wm_browser_event_routing_proof_source_file_status=hardlink")
+        expect(hardlink).to_contain("wm_browser_event_routing_proof_source_file_reason=hardlink")
+        expect(hardlink).to_contain("wm_browser_event_routing_proof_source_artifact_status=fail")
+
+    it "rejects pass true proof without live Electron Chromium runtime evidence":
+        # @capture(protocol_json): evidence rows for engine, user-agent, and version runtime rejections
+        val root = "build/test-wm-browser-event-validator-runtime"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/engine.json", [_kv("browser_engine", "\"webkit\"")])
+        _write_proof(info, root + "/ua.json", [_kv("electron_user_agent", "\"Mozilla/5.0 Chrome/142.0.0.0 Safari/537.36\"")])
+        _write_proof(info, root + "/electron-version.json", [_kv("electron_process_version", "\"\"")])
+        _write_proof(info, root + "/wrong-electron-version.json", [_kv("electron_process_version", "\"43.0.0\"")])
+        _write_proof(info, root + "/chrome-version.json", [_kv("chrome_process_version", "\"Chrome/142\"")])
+        val res = _run_validator_many([
+            root + "/engine.json",
+            root + "/ua.json",
+            root + "/electron-version.json",
+            root + "/wrong-electron-version.json",
+            root + "/chrome-version.json"
+        ])
+        val engine = res[0].0
+        val c1 = res[0].1
+        val ua = res[1].0
+        val c2 = res[1].1
+        val electron_version = res[2].0
+        val c3 = res[2].1
+        val wrong_electron_version = res[3].0
+        val c4 = res[3].1
+        val chrome_version = res[4].0
+        val c5 = res[4].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+        expect(c3).to_equal(1)
+        expect(c4).to_equal(1)
+        expect(c5).to_equal(1)
+
+        step("Confirm event routing proof identifies the live Electron Chromium runtime")
+        expect(engine).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(engine).to_contain("wm_browser_event_routing_validation_reason=event-routing-browser-runtime-missing")
+        expect(engine).to_contain("wm_browser_event_routing_browser_engine=webkit")
+        expect(ua).to_contain("wm_browser_event_routing_validation_reason=event-routing-browser-runtime-missing")
+        expect(ua).to_contain("wm_browser_event_routing_electron_user_agent=Mozilla/5.0 Chrome/142.0.0.0 Safari/537.36")
+        expect(electron_version).to_contain("wm_browser_event_routing_validation_reason=event-routing-browser-runtime-missing")
+        expect(electron_version).to_contain("wm_browser_event_routing_electron_process_version=")
+        expect(wrong_electron_version).to_contain("wm_browser_event_routing_validation_reason=event-routing-browser-runtime-missing")
+        expect(wrong_electron_version).to_contain("wm_browser_event_routing_electron_process_version=43.0.0")
+        expect(chrome_version).to_contain("wm_browser_event_routing_validation_reason=event-routing-browser-runtime-missing")
+        expect(chrome_version).to_contain("wm_browser_event_routing_chrome_process_version=Chrome/142")
+
+    it "rejects missing or tampered runtime sandbox and GPU evidence":
+        # @capture(protocol_json): evidence rows for sandbox and GPU feature status rejections
+        step("Reject proofs whose renderer sandbox or GPU compositing evidence is absent or downgraded")
+        val root = "build/test-wm-browser-event-validator-sandbox-gpu"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/sandbox-missing.json", [_kv("renderer_sandboxed", "__OMIT__")])
+        _write_proof(info, root + "/sandbox-false.json", [_kv("renderer_sandboxed", "false")])
+        _write_proof(info, root + "/gpu-missing.json", [_kv("gpu_feature_status", "__OMIT__")])
+        _write_proof(info, root + "/gpu-software.json", [_kv("gpu_feature_status", "{{\"gpu_compositing\":\"disabled_software\",\"webgl\":\"enabled\"}}")])
+        val res = _run_validator_many([
+            root + "/sandbox-missing.json",
+            root + "/sandbox-false.json",
+            root + "/gpu-missing.json",
+            root + "/gpu-software.json"
+        ])
+        val sandbox_missing = res[0].0
+        val c1 = res[0].1
+        val sandbox_false = res[1].0
+        val c2 = res[1].1
+        val gpu_missing = res[2].0
+        val c3 = res[2].1
+        val gpu_software = res[3].0
+        val c4 = res[3].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+        expect(c3).to_equal(1)
+        expect(c4).to_equal(1)
+
+        expect(sandbox_missing).to_contain("wm_browser_event_routing_validation_reason=event-routing-renderer-sandbox-missing")
+        expect(sandbox_missing).to_contain("wm_browser_event_routing_renderer_sandboxed=")
+        expect(sandbox_false).to_contain("wm_browser_event_routing_validation_reason=event-routing-renderer-sandbox-missing")
+        expect(sandbox_false).to_contain("wm_browser_event_routing_renderer_sandboxed=false")
+        expect(gpu_missing).to_contain("wm_browser_event_routing_validation_reason=event-routing-gpu-runtime-missing")
+        expect(gpu_missing).to_contain("wm_browser_event_routing_gpu_compositing_status=")
+        expect(gpu_software).to_contain("wm_browser_event_routing_validation_reason=event-routing-gpu-runtime-missing")
+        expect(gpu_software).to_contain("wm_browser_event_routing_gpu_compositing_status=disabled_software")
+
+    it "rejects pass true proof when the frame sequence is missing or reordered":
+        # @capture(protocol_json): evidence rows for reordered and string-typed event sequences
+        val root = "build/test-wm-browser-event-validator-sequence"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/reordered.json", [_kv("event_sequence", "[\"host_wm_pointer:down\",\"window_cmd:focus\",\"window_cmd:title_command\",\"window_cmd:move\",\"window_cmd:maximize\",\"input_event:text_input\",\"input_event:pointer_down\",\"input_event:pointer_up\"]")])
+        _write_proof(info, root + "/string.json", [_kv("event_sequence", "\"window_cmd:focus,window_cmd:move\"")])
+        val res = _run_validator_many([root + "/reordered.json", root + "/string.json"])
+        val reordered = res[0].0
+        val c1 = res[0].1
+        val string_sequence = res[1].0
+        val c2 = res[1].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+
+        step("Confirm event routing proof requires structured frame order")
+        expect(reordered).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(reordered).to_contain("wm_browser_event_routing_validation_reason=event-routing-sequence-contract-missing")
+        expect(reordered).to_contain("wm_browser_event_routing_event_sequence=host_wm_pointer:down,window_cmd:focus,window_cmd:title_command,window_cmd:move")
+        expect(string_sequence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(string_sequence).to_contain("wm_browser_event_routing_validation_reason=event-routing-sequence-contract-missing")
+        expect(string_sequence).to_contain("wm_browser_event_routing_event_sequence=")
+
+    it "rejects pass true proof when Chromium timing or animation is malformed":
+        # @capture(protocol_json): evidence rows for the malformed timing and animation count rejection
+        step("Reject a proof whose Chromium timing delta is not a JSON number")
+        val root = "build/test-wm-browser-event-validator-animation"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [_kv("performance_now_delta_ms", "\"not-a-number\""), _kv("animation_frame_count", "1")])
+        val (evidence, code) = _run_validator(root + "/proof.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-performance-animation-contract-missing")
+        expect(evidence).to_contain("wm_browser_event_routing_performance_now_delta_ms=")
+        expect_not(evidence.contains("wm_browser_event_routing_performance_now_delta_ms=not-a-number"))
+        expect(evidence).to_contain("wm_browser_event_routing_animation_frame_count=1")
+
+    it "rejects pass true proof when Chromium timing does not advance or exceeds budget":
+        # @capture(protocol_json): evidence rows for zero and multi-second timing rejections
+        step("Reject zero and multi-second Chromium timing deltas as non-proof")
+        val root = "build/test-wm-browser-event-validator-zero-timing"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [_kv("performance_now_delta_ms", "0")])
+        _write_proof(info, root + "/slow.json", [_kv("performance_now_delta_ms", "1001")])
+        val res = _run_validator_many([root + "/proof.json", root + "/slow.json"])
+        val evidence = res[0].0
+        val c1 = res[0].1
+        val slow = res[1].0
+        val c2 = res[1].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-performance-animation-contract-missing")
+        expect(evidence).to_contain("wm_browser_event_routing_performance_now_available=true")
+        expect(evidence).to_contain("wm_browser_event_routing_performance_now_delta_ms=0")
+        expect(slow).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(slow).to_contain("wm_browser_event_routing_validation_reason=event-routing-performance-animation-contract-missing")
+        expect(slow).to_contain("wm_browser_event_routing_performance_now_delta_ms=1001")
+
+    it "rejects pass true proof when input-to-paint latency is missing or malformed":
+        # @capture(protocol_json): evidence rows for missing, zero, string, and slow latency rejections
+        val root = "build/test-wm-browser-event-validator-input-latency"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/missing.json", [_kv("input_to_paint_ms", "__OMIT__")])
+        _write_proof(info, root + "/zero.json", [_kv("input_to_paint_ms", "0")])
+        _write_proof(info, root + "/string.json", [_kv("input_to_paint_ms", "\"18.4\"")])
+        _write_proof(info, root + "/slow.json", [_kv("input_to_paint_ms", "1001")])
+        val res = _run_validator_many([
+            root + "/missing.json",
+            root + "/zero.json",
+            root + "/string.json",
+            root + "/slow.json"
+        ])
+        val missing = res[0].0
+        val c1 = res[0].1
+        val zero = res[1].0
+        val c2 = res[1].1
+        val string_latency = res[2].0
+        val c3 = res[2].1
+        val slow = res[3].0
+        val c4 = res[3].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+        expect(c3).to_equal(1)
+        expect(c4).to_equal(1)
+
+        step("Confirm event routing proof requires structured input-to-paint timing")
+        expect(missing).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(missing).to_contain("wm_browser_event_routing_validation_reason=event-routing-interaction-latency-contract-missing")
+        expect(missing).to_contain("wm_browser_event_routing_input_to_paint_ms=")
+        expect(zero).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(zero).to_contain("wm_browser_event_routing_validation_reason=event-routing-interaction-latency-contract-missing")
+        expect(zero).to_contain("wm_browser_event_routing_input_to_paint_ms=0")
+        expect(string_latency).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(string_latency).to_contain("wm_browser_event_routing_validation_reason=event-routing-interaction-latency-contract-missing")
+        expect(string_latency).to_contain("wm_browser_event_routing_input_to_paint_ms=")
+        expect_not(string_latency.contains("wm_browser_event_routing_input_to_paint_ms=18.4"))
+        expect(slow).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(slow).to_contain("wm_browser_event_routing_validation_reason=event-routing-interaction-latency-contract-missing")
+        expect(slow).to_contain("wm_browser_event_routing_input_to_paint_ms=1001")
+
+    it "rejects string booleans for readiness timing and animation proof":
+        # @capture(protocol_json): evidence rows for string-typed boolean probe rejections
+        val root = "build/test-wm-browser-event-validator-string-booleans"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/ready.json", [_kv("ready", "\"true\"")])
+        _write_proof(info, root + "/perf.json", [
+            _kv("performance_now_available", "\"true\""),
+            _kv("animation_frame_available", "\"true\""),
+            _kv("css_animation_probe", "\"true\"")
+        ])
+        val res = _run_validator_many([root + "/ready.json", root + "/perf.json"])
+        val ready = res[0].0
+        val c1 = res[0].1
+        val perf = res[1].0
+        val c2 = res[1].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+
+        step("Confirm string booleans do not satisfy structured Electron event proof")
+        expect(ready).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(ready).to_contain("wm_browser_event_routing_validation_reason=event-routing-ready-missing")
+        expect(ready).to_contain("wm_browser_event_routing_ready=")
+        expect_not(ready.contains("wm_browser_event_routing_ready=true"))
+        expect(perf).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(perf).to_contain("wm_browser_event_routing_validation_reason=event-routing-performance-animation-contract-missing")
+        expect(perf).to_contain("wm_browser_event_routing_performance_now_available=")
+        expect(perf).to_contain("wm_browser_event_routing_animation_frame_available=")
+        expect(perf).to_contain("wm_browser_event_routing_css_animation_probe=")
+        expect_not(perf.contains("wm_browser_event_routing_performance_now_available=true"))
+        expect_not(perf.contains("wm_browser_event_routing_animation_frame_available=true"))
+        expect_not(perf.contains("wm_browser_event_routing_css_animation_probe=true"))
+
+    it "rejects stringified numeric event timing animation UI and payload proof":
+        # @capture(protocol_json): evidence rows for string-typed numeric proof rejections
+        val root = "build/test-wm-browser-event-validator-string-numbers"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/count.json", [_kv("focus_count", "\"1\"")])
+        _write_proof(info, root + "/aggregate.json", [_kv("window_cmd_count", "\"4\"")])
+        _write_proof(info, root + "/perf.json", [_kv("performance_now_delta_ms", "\"16.7\"")])
+        _write_proof(info, root + "/frame.json", [_kv("animation_frame_count", "\"2\"")])
+        _write_proof(info, root + "/ui.json", [_kv("traffic_button_count", "\"3\"")])
+        _write_proof(info, root + "/font.json", [_kv("title_font_weight", "\"700\"")])
+        _write_proof(info, root + "/width.json", [_kv("title_input_width_px", "\"158\"")])
+        _write_proof(info, root + "/payload.json", [_kv("move_payload", "{{\"window_id_hint\":\"win1\",\"source\":\"native_event\",\"x\":\"86\",\"y\":86}}")])
+        val res = _run_validator_many([
+            root + "/count.json",
+            root + "/aggregate.json",
+            root + "/perf.json",
+            root + "/frame.json",
+            root + "/ui.json",
+            root + "/font.json",
+            root + "/width.json",
+            root + "/payload.json"
+        ])
+        val count = res[0].0
+        val c1 = res[0].1
+        val aggregate = res[1].0
+        val c2 = res[1].1
+        val perf = res[2].0
+        val c3 = res[2].1
+        val frame = res[3].0
+        val c4 = res[3].1
+        val ui = res[4].0
+        val c5 = res[4].1
+        val font = res[5].0
+        val c6 = res[5].1
+        val width = res[6].0
+        val c7 = res[6].1
+        val payload = res[7].0
+        val c8 = res[7].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+        expect(c3).to_equal(1)
+        expect(c4).to_equal(1)
+        expect(c5).to_equal(1)
+        expect(c6).to_equal(1)
+        expect(c7).to_equal(1)
+        expect(c8).to_equal(1)
+
+        step("Confirm stringified numeric evidence is not accepted as live browser proof")
+        expect(count).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(count).to_contain("wm_browser_event_routing_validation_reason=event-routing-contract-missing")
+        expect(count).to_contain("wm_browser_event_routing_focus_count=")
+        expect_not(count.contains("wm_browser_event_routing_focus_count=1"))
+        expect(aggregate).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(aggregate).to_contain("wm_browser_event_routing_validation_reason=event-routing-contract-missing")
+        expect(aggregate).to_contain("wm_browser_event_routing_window_cmd_count=")
+        expect_not(aggregate.contains("wm_browser_event_routing_window_cmd_count=4"))
+        expect(perf).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(perf).to_contain("wm_browser_event_routing_validation_reason=event-routing-performance-animation-contract-missing")
+        expect(perf).to_contain("wm_browser_event_routing_performance_now_delta_ms=")
+        expect_not(perf.contains("wm_browser_event_routing_performance_now_delta_ms=16.7"))
+        expect(frame).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(frame).to_contain("wm_browser_event_routing_validation_reason=event-routing-performance-animation-contract-missing")
+        expect(frame).to_contain("wm_browser_event_routing_animation_frame_count=")
+        expect_not(frame.contains("wm_browser_event_routing_animation_frame_count=2"))
+        expect(ui).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(ui).to_contain("wm_browser_event_routing_validation_reason=event-routing-ui-contract-missing")
+        expect(ui).to_contain("wm_browser_event_routing_traffic_button_count=")
+        expect_not(ui.contains("wm_browser_event_routing_traffic_button_count=3"))
+        expect(font).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(font).to_contain("wm_browser_event_routing_validation_reason=event-routing-ui-contract-missing")
+        expect(font).to_contain("wm_browser_event_routing_title_font_weight=")
+        expect_not(font.contains("wm_browser_event_routing_title_font_weight=700"))
+        expect(width).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(width).to_contain("wm_browser_event_routing_validation_reason=event-routing-ui-contract-missing")
+        expect(width).to_contain("wm_browser_event_routing_title_input_width_px=")
+        expect_not(width.contains("wm_browser_event_routing_title_input_width_px=158"))
+        expect(payload).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(payload).to_contain("wm_browser_event_routing_validation_reason=event-routing-payload-contract-missing")
+        expect(payload).to_contain("wm_browser_event_routing_move_payload_x=")
+        expect_not(payload.contains("wm_browser_event_routing_move_payload_x=86"))
+
+    it "rejects pass true proof when payload details do not match dispatched DOM events":
+        # @capture(protocol_json): evidence rows for the synthetic payload rejection
+        step("Reject payloads whose source or text diverges from dispatched DOM events")
+        val root = "build/test-wm-browser-event-validator-payload"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [
+            _kv("move_payload", "{{\"window_id_hint\":\"win1\",\"source\":\"synthetic\",\"x\":86,\"y\":86}}"),
+            _kv("text_payload", "{{\"event\":{{\"text\":\"\"}}}}")
+        ])
+        val (evidence, code) = _run_validator(root + "/proof.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-payload-contract-missing")
+        expect(evidence).to_contain("wm_browser_event_routing_move_payload_source=synthetic")
+
+    it "rejects pass true proof when UI readback details are missing":
+        # @capture(protocol_json): evidence rows for the UI contract rejection
+        step("Reject UI readback rows whose display policy contradicts the panel contract")
+        val root = "build/test-wm-browser-event-validator-ui"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/proof.json", [_kv("titlebar_display", "\"block\""), _kv("traffic_button_count", "2")])
+        val (evidence, code) = _run_validator(root + "/proof.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=event-routing-ui-contract-missing")
+        expect(evidence).to_contain("wm_browser_event_routing_titlebar_display=block")
+
+    it "rejects pass true proof when event counts or move coordinates are fractional":
+        # @capture(protocol_json): evidence rows for fractional count and payload rejections
+        val root = "build/test-wm-browser-event-validator-fractional"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/counts.json", [_kv("pointer_down_count", "1.5")])
+        _write_proof(info, root + "/payload.json", [_kv("move_payload", "{{\"window_id_hint\":\"win1\",\"source\":\"native_event\",\"x\":86.5,\"y\":86}}")])
+        val res = _run_validator_many([root + "/counts.json", root + "/payload.json"])
+        val counts = res[0].0
+        val c1 = res[0].1
+        val payload = res[1].0
+        val c2 = res[1].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+
+        step("Confirm fractional event count and move payload values are rejected")
+        expect(counts).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(counts).to_contain("wm_browser_event_routing_validation_reason=event-routing-contract-missing")
+        expect(counts).to_contain("wm_browser_event_routing_pointer_down_count=")
+        expect_not(counts.contains("wm_browser_event_routing_pointer_down_count=1.5"))
+        expect(payload).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(payload).to_contain("wm_browser_event_routing_validation_reason=event-routing-payload-contract-missing")
+        expect(payload).to_contain("wm_browser_event_routing_move_payload_x=")
+        expect_not(payload.contains("wm_browser_event_routing_move_payload_x=86.5"))
+
+    it "rejects unsafe exponential integer event animation UI and payload proof without crashing":
+        # @capture(protocol_json): evidence rows for the 1e21 integer rejections without BigInt crashes
+        val root = "build/test-wm-browser-event-validator-unsafe-integers"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/count.json", [_kv("focus_count", "1e21")])
+        _write_proof(info, root + "/frame.json", [_kv("animation_frame_count", "1e21")])
+        _write_proof(info, root + "/ui.json", [_kv("traffic_button_count", "1e21")])
+        _write_proof(info, root + "/payload.json", [_kv("move_payload", "{{\"window_id_hint\":\"win1\",\"source\":\"native_event\",\"x\":1e21,\"y\":86}}")])
+        val res = _run_validator_many([root + "/count.json", root + "/frame.json", root + "/ui.json", root + "/payload.json"])
+        val count = res[0].0
+        val c1 = res[0].1
+        val frame = res[1].0
+        val c2 = res[1].1
+        val ui = res[2].0
+        val c3 = res[2].1
+        val payload = res[3].0
+        val c4 = res[3].1
+        expect(c1).to_equal(1)
+        expect(c2).to_equal(1)
+        expect(c3).to_equal(1)
+        expect(c4).to_equal(1)
+
+        step("Confirm unsafe exponential integers fail as structured evidence, not BigInt crashes")
+        expect(count).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(count).to_contain("wm_browser_event_routing_validation_reason=event-routing-contract-missing")
+        expect(count).to_contain("wm_browser_event_routing_focus_count=")
+        expect_not(count.contains("Cannot convert"))
+        expect(frame).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(frame).to_contain("wm_browser_event_routing_validation_reason=event-routing-performance-animation-contract-missing")
+        expect(frame).to_contain("wm_browser_event_routing_animation_frame_count=")
+        expect_not(frame.contains("Cannot convert"))
+        expect(ui).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(ui).to_contain("wm_browser_event_routing_validation_reason=event-routing-ui-contract-missing")
+        expect(ui).to_contain("wm_browser_event_routing_traffic_button_count=")
+        expect_not(ui.contains("Cannot convert"))
+        expect(payload).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(payload).to_contain("wm_browser_event_routing_validation_reason=event-routing-payload-contract-missing")
+        expect(payload).to_contain("wm_browser_event_routing_move_payload_x=")
+        expect_not(payload.contains("Cannot convert"))
+
+    it "rejects symlinked WM event-routing proof JSON before reading event evidence":
+        # @capture(protocol_json): evidence rows for the symlink proof-path rejection
+        val root = "build/test-wm-browser-event-validator-symlink"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/real.json", [])
+        expect(_create_symlink("real.json", root + "/proof-link.json")).to_equal(0)
+        val (evidence, code) = _run_validator(root + "/proof-link.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+
+        step("Confirm event routing proof path cannot be a symlink")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=proof-json-symlink")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_symlink_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_hardlink_status=unknown")
+        expect_not(evidence.contains("wm_browser_event_routing_target=electron"))
+
+    it "rejects hardlinked WM event-routing proof JSON before reading event evidence":
+        # @capture(protocol_json): evidence rows for the hardlink proof-path rejection
+        val root = "build/test-wm-browser-event-validator-hardlink"
+        val info = _prepare_dir(root)
+        _write_proof(info, root + "/real.json", [])
+        expect(_create_hardlink(root + "/real.json", root + "/proof-link.json")).to_equal(0)
+        val (evidence, code) = _run_validator(root + "/proof-link.json")
+        expect(code).to_equal(1)  # oracle: validator exit 1 is the fail-closed reject signal for forged evidence
+
+        step("Confirm event routing proof path cannot be a hardlink")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=proof-json-hardlink")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_symlink_status=pass")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_hardlink_status=fail")
+        expect_not(evidence.contains("wm_browser_event_routing_target=electron"))
+
+    it "keeps the live shell wrapper wired to the validator result":
+        # @capture(protocol_binary): wrapper and producer source contracts pinned by token checks
+        step("Pin the wrapper and producer source to the validator's normalized row names")
+        val script = file_read("scripts/check/check-wm-browser-event-routing-evidence.shs")
+        val validator = file_read("scripts/check/validate-wm-browser-event-routing-proof.js")
+        val producer = file_read("tools/web-render-backend/wm_event_check.js")
+        expect(script).to_contain("validate-wm-browser-event-routing-proof.js")
+        expect(script).to_contain("validator_code")
+        expect(script).to_contain("wm_browser_event_routing_validation_status")
+        expect(script).to_contain("wm_browser_event_routing_validation_reason")
+        expect(script).to_contain("wm_browser_event_routing_proof_symlink_status")
+        expect(script).to_contain("wm_browser_event_routing_proof_hardlink_status")
+        expect(script).to_contain("proof-json-hardlink-status-not-pass")
+        expect(script).to_contain("wm_browser_event_routing_target")
+        expect(script).to_contain("wm_browser_event_routing_surface_id")
+        expect(script).to_contain("wm_browser_event_routing_proof_source")
+        expect(script).to_contain("wm_browser_event_routing_proof_source_actual_size_bytes")
+        expect(script).to_contain("wm_browser_event_routing_proof_source_file_reason")
+        expect(script).to_contain("wm_browser_event_routing_proof_source_artifact_status")
+        expect(script).to_contain("proof source artifact:")
+        expect(script).to_contain("event-routing-proof-source-artifact-status-not-pass")
+        expect(script).to_contain("wm_browser_event_routing_browser_engine")
+        expect(script).to_contain("wm_browser_event_routing_electron_user_agent")
+        expect(script).to_contain("wm_browser_event_routing_electron_process_version")
+        expect(script).to_contain("wm_browser_event_routing_chrome_process_version")
+        expect(script).to_contain("wm_browser_event_routing_event_sequence")
+        expect(script).to_contain("wm_browser_event_routing_focus_count")
+        expect(script).to_contain("wm_browser_event_routing_input_to_paint_ms")
+        expect(script).to_contain("wm_browser_event_routing_move_payload_source")
+        expect(script).to_contain("wm_browser_event_routing_title_input_width_px")
+        expect(script).to_contain("wm_browser_event_routing_close_button_background")
+        expect(validator).to_contain("proof-json-hardlink")
+        expect(validator).to_contain("event-routing-proof-source-${{proofSource.status}}")
+        expect(validator).to_contain("status: 'marker-missing'")
+        expect(validator).to_contain("status: 'size-mismatch'")
+        expect(validator).to_contain("out.input_to_paint_ms = inputToPaintMs")
+        expect(producer).to_contain("target: 'electron'")
+        expect(producer).to_contain("surface_id: 'wm-browser-event-routing'")
+        expect(producer).to_contain("browser_engine: 'chromium'")
+        expect(producer).to_contain("electron_user_agent: navigator.userAgent")
+        expect(producer).to_contain("result.electron_process_version = process.versions.electron")
+        expect(producer).to_contain("result.chrome_process_version = process.versions.chrome")
+        expect(producer).to_contain("out.title_font_weight = Number.parseFloat(titleStyle.fontWeight)")
+        expect_not(producer.contains("out.title_font_weight = titleStyle.fontWeight"))
+
+    it "keeps production launch policy and conformance contracts fail closed":
+        # @capture(protocol_binary): wrapper launch-flag contract and conformance stdout rows
+        step("Verify the wrapper forbids diagnostic launch flags and the conformance contract passes")
+        val wrapper = file_read("scripts/check/check-wm-browser-event-routing-evidence.shs")
+        expect_not(wrapper.contains("\"$ELECTRON_RESOLVED_BIN\" --no-sandbox"))
+        expect_not(wrapper.contains("\"$ELECTRON_RESOLVED_BIN\" --disable-gpu"))
+        expect_not(wrapper.contains("ELECTRON_DISABLE_SANDBOX=1 xvfb-run"))
+        expect(wrapper).to_contain("diagnostic-launch-flags-not-production")
+        expect(wrapper).to_contain("wm_browser_event_routing_renderer_sandboxed=$renderer_sandboxed")
+        expect(wrapper).to_contain("wm_browser_event_routing_gpu_compositing_status=$gpu_compositing_status")
+        expect(wrapper).to_contain("wm_browser_event_routing_webgl_status=$webgl_status")
+        val command = "sh scripts/check/check-simple-web-browser-conformance-contract.shs"
+        val (stdout, _stderr, code) = process_run("/bin/sh", ["-c", command])
+        expect(code).to_equal(0)  # oracle: harness exit 0 proves the wrapper ran; the verdict is asserted from the evidence rows
+        expect(stdout).to_contain("simple_web_browser_conformance_accounted_case_count=1")
+        expect(stdout).to_contain("simple_web_browser_conformance_executed_case_count=0")
+        expect(stdout).to_contain("simple_web_browser_conformance_status=not-run")
+        expect(stdout).to_contain("simple_web_browser_conformance_contract=pass")
+
+    it "rejects a browser inventory with zero pinned cases":
+        step("Declare zero cases in an isolated manifest")
+        val command = "set -e; manifest=$(mktemp); trap 'rm -f \"$manifest\"' EXIT; " +
+            "sed 's/^claimed_case_count=.*/claimed_case_count=0/' test/fixtures/browser/conformance/pinned_manifest.env > \"$manifest\"; " +
+            "SIMPLE_WEB_CONFORMANCE_CONTRACT_TEST_MODE=1 SIMPLE_WEB_CONFORMANCE_TEST_MANIFEST=$manifest " +
+            "sh scripts/check/check-simple-web-browser-conformance-contract.shs"
+        val (stdout, _stderr, code) = process_run("/bin/sh", ["-c", command])
+        step("Require a distinct empty-inventory error")
+        expect(code).to_equal(2)
+        expect(stdout).to_contain("manifest declares 0 pinned case(s)")
+        expect_not(stdout.contains("simple_web_browser_conformance_contract=pass"))
+
+    it "rejects an incomplete pinned conformance row without promoting accounted coverage":
+        # @capture(statistics): conformance accounted vs executed case counts for the incomplete row
+        step("Remove one required evidence binding from the pinned case row")
+        val root = "build/test-simple-web-conformance-incomplete-row"
+        val command = "rm -rf " + root + " && mkdir -p " + root +
+            " && sed '/^case_001_evidence_spec_path=/d' test/fixtures/browser/conformance/pinned_manifest.env > " +
+            root + "/manifest.env && SIMPLE_WEB_CONFORMANCE_CONTRACT_TEST_MODE=1 SIMPLE_WEB_CONFORMANCE_TEST_MANIFEST=" +
+            root + "/manifest.env sh scripts/check/check-simple-web-browser-conformance-contract.shs || true"
+        val (stdout, _stderr, code) = process_run("/bin/sh", ["-c", command])
+        expect(code).to_equal(0)  # oracle: harness exit 0 proves the wrapper ran; the verdict is asserted from the evidence rows
+
+        step("Keep incomplete inventory distinct from executed conformance")
+        expect(stdout).to_contain("simple_web_browser_conformance_contract=fail")
+        expect(stdout).to_contain("reason=incomplete-case-row:1")
+        expect_not(stdout.contains("simple_web_browser_conformance_contract=pass"))
+
+    it "rejects a forged conformance PASS receipt until trusted execution admission exists":
+        # @capture(statistics): conformance contract stdout rows for the forged PASS receipt
+        step("Forge PASS status and a hash-consistent receipt around the pinned RED row")
+        val root = "build/test-simple-web-conformance-forged-pass"
+        val command = "rm -rf " + root + " && mkdir -p " + root +
+            " && printf 'forged-pass-receipt\\n' > " + root + "/receipt.env" +
+            " && receipt_sha=$(sha256sum " + root + "/receipt.env | cut -d' ' -f1)" +
+            " && sed -e 's/^case_001_status=red-not-run$/case_001_status=pass/'" +
+            " -e 's/^case_001_execution_status=not-run$/case_001_execution_status=pass/'" +
+            " test/fixtures/browser/conformance/pinned_manifest.env > " + root + "/manifest.env" +
+            " && printf 'case_001_receipt_path=%s\\ncase_001_receipt_sha256=%s\\n' '" +
+            root + "/receipt.env' \"$receipt_sha\" >> " + root + "/manifest.env" +
+            " && SIMPLE_WEB_CONFORMANCE_CONTRACT_TEST_MODE=1 SIMPLE_WEB_CONFORMANCE_TEST_MANIFEST=" +
+            root + "/manifest.env sh scripts/check/check-simple-web-browser-conformance-contract.shs || true"
+        val (stdout, _stderr, code) = process_run("/bin/sh", ["-c", command])
+        expect(code).to_equal(0)  # oracle: harness exit 0 proves the wrapper ran; the verdict is asserted from the evidence rows
+
+        step("Keep claimed PASS unpromotable without a trusted fresh-run receipt schema")
+        expect(stdout).to_contain("simple_web_browser_conformance_contract=fail")
+        expect(stdout).to_contain("reason=conformance-pass-unpromotable:1")
+        expect_not(stdout.contains("simple_web_browser_conformance_contract=pass"))
+
+    it "serializes the admitted envelope into the renderer without main-process captures":
+        # @capture(protocol_json): renderer envelope serialization contract pinned by the node probe
+        step("Verify the renderer slice serializes a frozen envelope without main-process captures")
+        val js = "const fs=require('fs');const source=fs.readFileSync('tools/web-render-backend/wm_event_check.js','utf8');const start=source.indexOf('const result = await win.webContents.executeJavaScript');const end=source.indexOf('const frameDir',start);const renderer=source.slice(start,end);if(start<0||end<0||/\\benvelope\\./.test(renderer)||!source.includes('function serializeForRenderer(value)')||!source.includes('serializeForRenderer(rendererEnvelope)')||!renderer.includes('const productionEnvelope = Object.freeze(')||!renderer.includes('productionEnvelope.theme_id'))process.exit(1);"
+        val (_stdout, _stderr, code) = process_run("node", ["-e", js])
+        expect(code).to_equal(0)  # oracle: harness exit 0 proves the wrapper ran; the verdict is asserted from the evidence rows
+
+    it "rejects an override of the canonical Aetheric admission checker":
+        # @capture(protocol_json): wrapper stdout rows for the env-override rejection
+        step("Reject an environment override of the canonical admission checker")
+        val root = "build/test-wm-browser-event-wrapper-checker-override"
+        val command = "rm -rf " + root + " && mkdir -p " + root + " && " +
+            "AETHERIC_HOST_WEB_GUI_CHECK_SCRIPT=/bin/true BUILD_DIR=" + root + "/out REPORT_PATH=" + root + "/report.md " +
+            "sh scripts/check/check-wm-browser-event-routing-evidence.shs > " + root + "/stdout.env 2> " + root + "/stderr.log; exit 0"
+        val (_stdout, _stderr, code) = process_run("/bin/sh", ["-c", command])
+        expect(code).to_equal(0)  # oracle: harness exit 0 proves the wrapper ran; the verdict is asserted from the evidence rows
+        val evidence = file_read(root + "/stdout.env")
+        expect(evidence).to_contain("wm_browser_event_routing_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_reason=aetheric-production-checker-override-not-allowed")
+
+    it "keeps wrapper diagnostics on early dependency failures":
+        # @capture(protocol_json): wrapper stdout and report rows for the missing-node early failure
+        val root = "build/test-wm-browser-event-wrapper-early-fail"
+        val command = "rm -rf " + root + " && mkdir -p " + root + " && " +
+            "PATH=/bin:/usr/bin BUILD_DIR=" + root + "/out REPORT_PATH=" + root + "/report.md sh scripts/check/check-wm-browser-event-routing-evidence.shs > " + root + "/stdout.env 2> " + root + "/stderr.log; exit 0"
+        val (_stdout, _stderr, code) = process_run("/bin/sh", ["-c", command])
+        expect(code).to_equal(0)  # oracle: harness exit 0 proves the wrapper ran; the verdict is asserted from the evidence rows
+
+        val evidence = file_read(root + "/stdout.env")
+        step("Confirm early WM event wrapper failure preserves normalized diagnostics")
+        expect(evidence).to_contain("wm_browser_event_routing_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_reason=missing-command:node")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_status=fail")
+        expect(evidence).to_contain("wm_browser_event_routing_validation_reason=missing-command:node")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_symlink_status=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_hardlink_status=")
+        expect(evidence).to_contain("wm_browser_event_routing_target=")
+        expect(evidence).to_contain("wm_browser_event_routing_surface_id=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_file_status=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_size_bytes=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_actual_size_bytes=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_file_reason=")
+        expect(evidence).to_contain("wm_browser_event_routing_proof_source_artifact_status=")
+        expect(evidence).to_contain("wm_browser_event_routing_browser_engine=")
+        expect(evidence).to_contain("wm_browser_event_routing_electron_user_agent=")
+        expect(evidence).to_contain("wm_browser_event_routing_electron_process_version=")
+        expect(evidence).to_contain("wm_browser_event_routing_chrome_process_version=")
+        expect(evidence).to_contain("wm_browser_event_routing_focus_count=")
+        expect(evidence).to_contain("wm_browser_event_routing_move_count=")
+        expect(evidence).to_contain("wm_browser_event_routing_title_command_count=")
+        expect(evidence).to_contain("wm_browser_event_routing_text_input_count=")
+        expect(evidence).to_contain("wm_browser_event_routing_pointer_down_count=")
+        expect(evidence).to_contain("wm_browser_event_routing_pointer_up_count=")
+        expect(evidence).to_contain("wm_browser_event_routing_event_sequence=")
+        expect(evidence).to_contain("wm_browser_event_routing_performance_now_delta_ms=")
+        expect(evidence).to_contain("wm_browser_event_routing_input_to_paint_ms=")
+        expect(evidence).to_contain("wm_browser_event_routing_animation_frame_count=")
+        expect(evidence).to_contain("wm_browser_event_routing_title_text=")
+        expect(evidence).to_contain("wm_browser_event_routing_traffic_button_count=")
+
+        val report = file_read(root + "/report.md")
+        step("Confirm early WM event report surfaces artifact gate details")
+        expect(report).to_contain("- proof source artifact:  /  / ")
+        expect(evidence).to_contain("wm_browser_event_routing_title_input_width_px=")
+        expect(evidence).to_contain("wm_browser_event_routing_close_button_background=")
+        expect(evidence).to_contain("wm_browser_event_routing_expected_move_x=")
+        expect(evidence).to_contain("wm_browser_event_routing_move_payload_x=")
+        expect(evidence).to_contain("wm_browser_event_routing_move_payload_source=")
+        expect(evidence).to_contain("wm_browser_event_routing_title_command_text=")
+        expect(evidence).to_contain("wm_browser_event_routing_text_input_text=")

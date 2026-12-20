@@ -1,0 +1,753 @@
+# Purpose and audience: executable SPipe specification evidence for Wave 3 (BP-W3-FASTPATH).
+# @req REQ-BP-W3-001
+# @req REQ-BP-W3-002
+# @req REQ-BP-W3-003
+# @req REQ-BP-W3-004
+# @cover src/compiler/80.driver/driver_build/direct_fast_path_v1.spl 80%
+# @cover src/compiler/80.driver/driver_build/phase_span_profiler_v1.spl 80%
+# @cover src/compiler/80.driver/driver_build/retained_variant_registry_v1.spl 80%
+# @cover src/compiler/80.driver/cache/package_scc_scheduler.spl 80%
+# @cover src/compiler/80.driver/cache/package_tldr_metadata.spl 80%
+# @cover src/compiler/70.backend/linker/link_recipe_cache.spl 80%
+"""
+# Build Performance Wave 3: Direct Fast Path, O(V+E) SCC, Phase Spans, Link Recipe Cache & Retained Variants
+
+**Category:** Compiler / build performance
+**Doc:** [direct_fast_path_and_variants_spec.md](doc/06_spec/03_system/compiler/build_perf/direct_fast_path_and_variants_spec.md)
+
+## Purpose and Audience
+
+Verifies Wave 3 (`BP-W3-FASTPATH`) end-to-end across:
+1. Direct fast-path auto-routing vs worker pool flag/output parity and exact-hit 0-worker dispatch.
+2. O(V+E) indexed Tarjan SCC wave ordering on diamond/cyclic graphs and extended TLDR invalidation.
+3. Correlated 10-stage monotonic phase spans with `<= 5%` unattributed wall budget and link-recipe/archive/section-GC reuse.
+4. Retained optimization variant registry (`ON`/`OFF`/`AUTO`) with crossover hysteresis and reason codes.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, file_write, file_read, file_exists, getpid}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+use compiler.driver.driver_build.native_file_worker_v1.{NativeFileWorkerReceiptV1}
+use compiler.driver.driver_build.direct_fast_path_v1.{
+    DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1,
+    DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1,
+    DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
+    DIRECT_FAST_PATH_ROUTE_WHOLE_PROGRAM_V1,
+    DirectFastPathRequestV1,
+    direct_fast_path_default_policy_v1,
+    direct_fast_path_canonical_flags_v1,
+    direct_fast_path_decide_v1,
+    direct_fast_path_execute_v1,
+    normal_build_plan_with_scc_and_fast_path_v1
+}
+use compiler.driver.driver_build.phase_span_profiler_v1.{
+    PHASE_STAGE_STARTUP_V1, PHASE_STAGE_RESOLUTION_V1, PHASE_STAGE_PARSE_V1,
+    PHASE_STAGE_TYPE_BORROW_EFFECT_V1, PHASE_STAGE_MACRO_AOP_TLDR_V1,
+    PHASE_STAGE_HIR_V1, PHASE_STAGE_MIR_V1, PHASE_STAGE_CODEGEN_V1,
+    PHASE_STAGE_OBJECT_WRITE_V1, PHASE_STAGE_LINK_V1,
+    PhaseSpanTrackerV1, phase_span_all_stages_v1,
+    phase_spans_from_worker_receipts_v1, phase_span_summary_to_sdn_v1
+}
+use compiler.driver.driver_build.retained_variant_registry_v1.{
+    VariantControlModeV1, VariantApplicabilityV1, VariantCrossoverPolicyV1,
+    RetainedOptimizationVariantV1, VariantSelectionInputV1,
+    RetainedVariantRegistryV1, retained_variant_default_registry_v1,
+    retained_variant_decisions_to_sdn_v1
+}
+use compiler.driver.cache.package_tldr_metadata.{
+    ConfigVariantKeyV1, PackageSmfSectionV1, PackageTldrHeaderV1,
+    PackageTldrNegativeQueryV1, PackageTldrIoInputV1, PackageTldrGenericDepV1,
+    PackageTldrExtendedFactsV1,
+    config_variant_digest_v1, package_tldr_admit_extended_v1,
+    package_tldr_extended_facts_digest_v1
+}
+use compiler.driver.cache.package_scc_scheduler.{
+    package_scc_schedule_with_metrics_v1,
+    package_scc_schedule_from_index_v1
+}
+use compiler.driver.cache.package_module_index.{
+    PACKAGE_MODULE_INDEX_SCHEMA_V4,
+    PackageModuleIndexEntryV1, PackageModuleIndexGenerationV1,
+    package_module_index_entry_action_digest_v1
+}
+use compiler.backend.linker.link_recipe_cache.{
+    LINKER_KIND_SIMPLE_INTERNAL_V1, LINKER_KIND_LLD_V1,
+    LINKER_KIND_MOLD_V1, LINKER_KIND_NATIVE_V1,
+    LinkRecipeKeyInputV1, LinkRecipeCacheStoreV1,
+    link_recipe_build_v1, link_recipe_gc_flags_for_linker_v1,
+    link_recipe_write_sdn_v1, link_recipe_matches_sdn_v1
+}
+use compiler.backend.linker.elf_inspect.{
+    ElfHeader, ElfSectionHeader,
+    ET_REL, EM_X86_64, SHT_NULL, SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB
+}
+use compiler.backend.linker.elf_parser.{
+    ElfObject, ElfSymbol, ElfRelocation, ElfStringTable,
+    SHT_RELA, SHN_UNDEF, STB_GLOBAL, STT_FUNC
+}
+use compiler.backend.linker.sym_resolver.{sym_resolve_objects}
+use compiler.backend.linker.elf.section_gc.{elf_section_gc, elf_section_gc_cached}
+use compiler.backend.linker.elf.archive_closure.{elf_archive_closure_with_cache}
+use compiler.backend.linker.archive_writer.{archive_write, ArchiveMemberInput}
+use compiler.backend.linker.link_engine_external.{
+    link_request_classify_linker_kind_v1,
+    link_request_recipe_resolve_v1, link_request_recipe_record_v1,
+    link_request_to_native_config,
+    LINK_ARCH_X86_64, LINK_OS_LINUX, LINK_ABI_GNU, LINK_OBJECT_FORMAT_ELF, LINK_ENDIAN_LITTLE
+}
+use std.common.linker.link_request_v1.{LinkTargetV1, LinkRequestV1}
+use std.common.linker.link_policy_v1.{LinkExecutionPolicyV1, LinkExecutionModeV1}
+use std.common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.kernel_plugin.schema_header.{KpfSchemaHeaderV1, KPF_ABI_VERSION_V1, KPF_SCHEMA_HEADER_V1_SIZE}
+
+extern fn rt_dir_remove_all(path: text) -> bool
+
+var _spec_in_proc_flags: [text] = []
+var _spec_pool_flags: [text] = []
+
+fn _bp_variant() -> ConfigVariantKeyV1:
+    ConfigVariantKeyV1(
+        target_triple: "x86_64-unknown-linux-gnu",
+        backend: "cranelift",
+        features: ["gc"],
+        build_mode: "debug",
+        language_abi: "abi-v1",
+        normalized_options: ["-O1"],
+        environment_inputs: []
+    )
+
+fn _bp_header(
+    pkg: text,
+    mod_id: text,
+    imports: [text],
+    rev_deps: [text],
+    scc_id: text,
+    scc_members: [text]
+) -> PackageTldrHeaderV1:
+    val d = sha256_text("hdr:" + mod_id)
+    PackageTldrHeaderV1(
+        schema_version: 1,
+        producer_digest: sha256_text("producer"),
+        package_identity: pkg,
+        module_identity: mod_id,
+        source_identity: "src/{pkg}/{mod_id}.spl",
+        variant: _bp_variant(),
+        source_digest: d,
+        source_witness_digest: d,
+        smf_digest: d,
+        smf_sections: [PackageSmfSectionV1(kind: "exports", offset: 0, extent: 4, digest: d)],
+        export_digest: d,
+        abi_digest: d,
+        initializer_digest: d,
+        provider_digest: d,
+        generated_source_digest: d,
+        reverse_projection_digest: d,
+        direct_imports: imports,
+        reverse_dependents: rev_deps,
+        scc_identity: scc_id,
+        scc_members: scc_members,
+        interface_archive_digest: d,
+        action_archive_digest: d
+    )
+
+fn _bp_index_entry(
+    generation: PackageModuleIndexGenerationV1,
+    pkg: text,
+    mod_id: text,
+    imports: [text],
+    rev_deps: [text],
+    scc_id: text
+) -> PackageModuleIndexEntryV1:
+    val d = sha256_text("idx:" + mod_id)
+    val base = PackageModuleIndexEntryV1(
+        package_identity: pkg,
+        module_identity: mod_id,
+        source_identity: "src/{pkg}/{mod_id}.spl",
+        source_digest: d,
+        smf_metadata_digest: d,
+        export_digest: d,
+        abi_digest: d,
+        initializer_digest: d,
+        provider_digest: d,
+        action_digest: d,
+        manifest_digest: d,
+        scc_identity: scc_id,
+        direct_imports: imports,
+        reverse_dependents: rev_deps,
+        generated_source_digest: d
+    )
+    PackageModuleIndexEntryV1(
+        package_identity: base.package_identity,
+        module_identity: base.module_identity,
+        source_identity: base.source_identity,
+        source_digest: base.source_digest,
+        smf_metadata_digest: base.smf_metadata_digest,
+        export_digest: base.export_digest,
+        abi_digest: base.abi_digest,
+        initializer_digest: base.initializer_digest,
+        provider_digest: base.provider_digest,
+        action_digest: package_module_index_entry_action_digest_v1(generation, base),
+        manifest_digest: base.manifest_digest,
+        scc_identity: base.scc_identity,
+        direct_imports: base.direct_imports,
+        reverse_dependents: base.reverse_dependents,
+        generated_source_digest: base.generated_source_digest
+    )
+
+fn _bp_make_elf_obj(
+    text_bytes: [u8],
+    symbols: [ElfSymbol],
+    relocs: [ElfRelocation],
+    sec_names: [text]
+) -> ElfObject:
+    var raw: [u8] = []
+    # Minimal 64-byte ELF64 little-endian header followed by section headers
+    raw.push(0x7fu8); raw.push(0x45u8); raw.push(0x4cu8); raw.push(0x46u8)
+    raw.push(2u8); raw.push(1u8); raw.push(1u8)
+    while raw.len() < 64:
+        raw.push(0u8)
+    val shoff = 64
+    var raw_sh_i = 0
+    while raw_sh_i < sec_names.len() * 64:
+        raw.push(0u8)
+        raw_sh_i = raw_sh_i + 1
+    for b in text_bytes:
+        raw.push(b)
+    val hdr = ElfHeader(
+        e_type: ET_REL,
+        e_machine: EM_X86_64,
+        e_entry: 0,
+        e_phoff: 0,
+        e_phnum: 0,
+        e_shoff: shoff,
+        e_shnum: sec_names.len(),
+        e_shstrndx: 0
+    )
+    var sections: [ElfSectionHeader] = []
+    var str_bytes: [u8] = [0u8]
+    var name_offsets: [i64] = []
+    for sname in sec_names:
+        name_offsets.push(str_bytes.len())
+        for b in sname.bytes():
+            str_bytes.push(b)
+        str_bytes.push(0u8)
+    var i = 0
+    while i < sec_names.len():
+        val sname = sec_names[i]
+        val stype = if sname == "": SHT_NULL elif sname == ".symtab": SHT_SYMTAB elif sname == ".strtab": SHT_STRTAB elif sname.starts_with(".rela"): SHT_RELA else: SHT_PROGBITS
+        val sflags = if sname.starts_with(".text"): 6 else: 0
+        sections.push(ElfSectionHeader(
+            sh_name: name_offsets[i],
+            sh_type: stype,
+            sh_flags: sflags,
+            sh_addr: 0,
+            sh_size: if sname.starts_with(".text"): text_bytes.len() else: 8,
+            sh_info: 0
+        ))
+        i = i + 1
+    val shstr = ElfStringTable(data: str_bytes, offset: 0, win_start: 0, win_len: str_bytes.len())
+    val strtab = ElfStringTable(data: [0u8], offset: 0, win_start: 0, win_len: 1)
+    ElfObject(
+        header: hdr,
+        sections: sections,
+        symbols: symbols,
+        relocations: relocs,
+        strtab: strtab,
+        shstrtab: shstr,
+        raw: raw
+    )
+
+fn _bp_link_req_and_policy() -> (LinkRequestV1, LinkExecutionPolicyV1):
+    val hdr = KpfSchemaHeaderV1(
+        abi_version: KPF_ABI_VERSION_V1,
+        struct_size: KPF_SCHEMA_HEADER_V1_SIZE,
+        schema_id: KpfId128(hi: 1, lo: 1),
+        schema_major: 1,
+        schema_minor: 0,
+        schema_digest: KpfDigest256(w0: 1, w1: 2, w2: 3, w3: 4),
+        reserved0: 0
+    )
+    val target = LinkTargetV1(
+        arch: LINK_ARCH_X86_64,
+        os: LINK_OS_LINUX,
+        abi: LINK_ABI_GNU,
+        object_format: LINK_OBJECT_FORMAT_ELF,
+        endian: LINK_ENDIAN_LITTLE,
+        address_width: 64
+    )
+    val req = LinkRequestV1(
+        header: hdr,
+        target: target,
+        inputs_manifest_digest: KpfDigest256(w0: 9, w1: 9, w2: 9, w3: 9),
+        output_contract: 0,
+        semantic_profile_digest: KpfDigest256(w0: 1, w1: 1, w2: 1, w3: 1),
+        runtime_sysroot_digest: KpfDigest256(w0: 2, w1: 2, w2: 2, w3: 2),
+        required_features: 0,
+        layout_handle: 0,
+        debug_handle: 0,
+        reproducibility: 0
+    )
+    val policy = LinkExecutionPolicyV1(
+        header: hdr,
+        mode: LinkExecutionModeV1.Auto,
+        job_memory_limit_bytes: 0,
+        scratch_limit_bytes: 0,
+        max_workers: 1,
+        allowed_placements: 0,
+        enforcement_requirement: 0
+    )
+    (req, policy)
+
+describe "REQ-BP-W3-001: Direct Fast Path Auto-Routing & Parity":
+    it "auto-routes exact cache hits with zero worker launches and places cached output":
+        step("Create temporary cached output and target output paths")
+        val tmp_dir = get_temp_dir().replace("\\", "/") + "/bp_w3_fastpath_{getpid()}"
+        expect(dir_create_all(tmp_dir)).to_equal(true)
+        val cached_out = tmp_dir + "/cached.bin"
+        val target_out = tmp_dir + "/app.bin"
+        expect(file_write(cached_out, "elf-binary-payload-v1")).to_equal(true)
+
+        val req = DirectFastPathRequestV1(
+            total_modules: 24,
+            reused_modules: 24,
+            dirty_modules: 0,
+            dirty_bytes: 0,
+            cached_output_present: true,
+            explicit_file_workers_env: "",
+            whole_program_env: "",
+            requested_threads: 0,
+            direct_fast_path_env: "",
+            base_args: ["native-build", "--backend=cranelift", "-O2", "-o", target_out, "src/main.spl"],
+            output_path: target_out
+        )
+        val res = direct_fast_path_execute_v1(
+            "trace-exact-hit",
+            req,
+            direct_fast_path_default_policy_v1(),
+            cached_out,
+            fn(args: [text], out: text) -> i64: 99,
+            fn(args: [text], out: text, w: i64) -> (i64, i64): (99, 99)
+        )
+        expect(res.decision.route).to_equal(DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1)
+        expect(res.decision.reason_code).to_equal("exact-cache-hit")
+        expect(res.decision.skip_compile).to_equal(true)
+        expect(res.worker_launches).to_equal(0)
+        expect(res.rebuilt_count).to_equal(0)
+        expect(res.reused_count).to_equal(24)
+        expect(res.exit_code).to_equal(0)
+        expect(file_exists(target_out)).to_equal(true)
+        expect(file_read(target_out)).to_equal("elf-binary-payload-v1")
+        val _cleaned = rt_dir_remove_all(tmp_dir)
+
+    it "maintains flag/output parity between direct in-process and worker-pool routes while honoring overrides":
+        step("Verify small closure auto-routes in-process with identical canonical flags")
+        val raw_args = ["native-build", "--file-worker=0/2", "--backend=llvm", "--threads=1", "-o", "build/app", "src/app.spl"]
+        val small_req = DirectFastPathRequestV1(
+            total_modules: 10,
+            reused_modules: 7,
+            dirty_modules: 3,
+            dirty_bytes: 4096,
+            cached_output_present: false,
+            explicit_file_workers_env: "",
+            whole_program_env: "",
+            requested_threads: 0,
+            direct_fast_path_env: "",
+            base_args: raw_args,
+            output_path: "build/app"
+        )
+        _spec_in_proc_flags = []
+        _spec_pool_flags = []
+        val direct_res = direct_fast_path_execute_v1(
+            "trace-small",
+            small_req,
+            direct_fast_path_default_policy_v1(),
+            "",
+            fn(args: [text], out: text) -> i64:
+                _spec_in_proc_flags = args
+                0,
+            fn(args: [text], out: text, w: i64) -> (i64, i64):
+                (99, 99)
+        )
+        expect(direct_res.decision.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+        expect(direct_res.executed_in_process).to_equal(true)
+        expect(direct_res.worker_launches).to_equal(0)
+        expect(direct_res.exit_code).to_equal(0)
+
+        step("Verify explicit SIMPLE_FILE_WORKERS=1 override forces worker pool with identical forwarded flags")
+        var override_req = small_req
+        override_req.explicit_file_workers_env = "1"
+        val pool_res = direct_fast_path_execute_v1(
+            "trace-override",
+            override_req,
+            direct_fast_path_default_policy_v1(),
+            "",
+            fn(args: [text], out: text) -> i64: 99,
+            fn(args: [text], out: text, w: i64) -> (i64, i64):
+                _spec_pool_flags = args
+                (0, w)
+        )
+        expect(pool_res.decision.route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
+        expect(pool_res.decision.reason_code).to_equal("explicit-file-workers-override")
+        expect(pool_res.worker_launches).to_equal(2)
+        expect(_spec_in_proc_flags).to_equal(_spec_pool_flags)
+        val forwarded = direct_res.decision.forwarded_args
+        expect(forwarded.contains("--file-worker=0/2")).to_equal(false)
+        expect(forwarded.contains("--backend=llvm")).to_equal(true)
+        expect(direct_res.output_path).to_equal(pool_res.output_path)
+
+        step("Verify large closure routes to worker pool and explicit opt-outs are honored")
+        var large_req = small_req
+        large_req.dirty_modules = 12
+        val large_dec = direct_fast_path_decide_v1(large_req, direct_fast_path_default_policy_v1())
+        expect(large_dec.route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
+        expect(large_dec.reason_code).to_equal("closure-above-threshold")
+
+        var opt_out_req = large_req
+        opt_out_req.explicit_file_workers_env = "0"
+        val opt_out_dec = direct_fast_path_decide_v1(opt_out_req, direct_fast_path_default_policy_v1())
+        expect(opt_out_dec.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+        expect(opt_out_dec.reason_code).to_equal("explicit-file-workers-opt-out")
+
+        var wp_req = small_req
+        wp_req.whole_program_env = "1"
+        val wp_dec = direct_fast_path_decide_v1(wp_req, direct_fast_path_default_policy_v1())
+        expect(wp_dec.route).to_equal(DIRECT_FAST_PATH_ROUTE_WHOLE_PROGRAM_V1)
+        expect(wp_dec.reason_code).to_equal("whole-program-override")
+
+describe "REQ-BP-W3-002: O(V+E) SCC Scheduling & Extended TLDR Invalidation":
+    it "produces identical canonical wave ordering on diamond and cyclic package graphs in O(V+E)":
+        step("Build diamond + cyclic package graph: core -> {{left, right}}; cycA <-> cycB -> core; app -> {{left, right, cycA}}")
+        val v = _bp_variant()
+        val vd = config_variant_digest_v1(v)
+        val headers = [
+            _bp_header("app", "app.main", ["cycA.mod", "left.mod", "right.mod"], [], "scc.app", ["app.main"]),
+            _bp_header("left", "left.mod", ["core.mod"], ["app.main"], "scc.left", ["left.mod"]),
+            _bp_header("right", "right.mod", ["core.mod"], ["app.main"], "scc.right", ["right.mod"]),
+            _bp_header("cycA", "cycA.mod", ["core.mod", "cycB.mod"], ["app.main", "cycB.mod"], "scc.cyc", ["cycA.mod", "cycB.mod"]),
+            _bp_header("cycB", "cycB.mod", ["cycA.mod"], ["cycA.mod"], "scc.cyc", ["cycA.mod", "cycB.mod"]),
+            _bp_header("core", "core.mod", [], ["cycA.mod", "left.mod", "right.mod"], "scc.core", ["core.mod"])
+        ]
+        val (sched_hdr, metrics_hdr) = package_scc_schedule_with_metrics_v1(headers, v, ["core.mod"])
+        expect(sched_hdr.valid).to_equal(true)
+        expect(sched_hdr.dirty_packages).to_equal(["app", "core", "cycA", "cycB", "left", "right"])
+        expect(sched_hdr.waves.len()).to_equal(3)
+        expect(sched_hdr.waves[0].groups[0].members).to_equal(["core"])
+        expect(sched_hdr.waves[1].groups.len()).to_equal(3)
+        expect(sched_hdr.waves[1].groups[0].members).to_equal(["cycA", "cycB"])
+        expect(sched_hdr.waves[1].groups[1].members).to_equal(["left"])
+        expect(sched_hdr.waves[1].groups[2].members).to_equal(["right"])
+        expect(sched_hdr.waves[2].groups[0].members).to_equal(["app"])
+        expect(metrics_hdr.scc_count).to_equal(5)
+        expect(metrics_hdr.graph_visits).to_be_less_than(64)
+
+        step("Verify index-based Tarjan SCC scheduler matches header-based wave schedule identically")
+        val dummy_gen = PackageModuleIndexGenerationV1(
+            schema_version: PACKAGE_MODULE_INDEX_SCHEMA_V4,
+            producer_digest: sha256_text("producer"),
+            root_generation: "gen-1",
+            scv_revision_id: "rev-1",
+            scv_commit_id: "commit-1",
+            scv_tree_id: "tree-1",
+            inventory_digest: sha256_text("inv"),
+            entries: [],
+            variant_digest: vd,
+            scope_entry_source_identity: ""
+        )
+        val entries = [
+            _bp_index_entry(dummy_gen, "app", "app.main", ["cycA.mod", "left.mod", "right.mod"], [], "scc.app"),
+            _bp_index_entry(dummy_gen, "core", "core.mod", [], ["cycA.mod", "left.mod", "right.mod"], "scc.core"),
+            _bp_index_entry(dummy_gen, "cycA", "cycA.mod", ["core.mod", "cycB.mod"], ["app.main", "cycB.mod"], "scc.cyc"),
+            _bp_index_entry(dummy_gen, "cycB", "cycB.mod", ["cycA.mod"], ["cycA.mod"], "scc.cyc"),
+            _bp_index_entry(dummy_gen, "left", "left.mod", ["core.mod"], ["app.main"], "scc.left"),
+            _bp_index_entry(dummy_gen, "right", "right.mod", ["core.mod"], ["app.main"], "scc.right")
+        ]
+        val gen = PackageModuleIndexGenerationV1(
+            schema_version: dummy_gen.schema_version,
+            producer_digest: dummy_gen.producer_digest,
+            root_generation: dummy_gen.root_generation,
+            scv_revision_id: dummy_gen.scv_revision_id,
+            scv_commit_id: dummy_gen.scv_commit_id,
+            scv_tree_id: dummy_gen.scv_tree_id,
+            inventory_digest: dummy_gen.inventory_digest,
+            entries: entries,
+            variant_digest: vd,
+            scope_entry_source_identity: ""
+        )
+        val (sched_idx, _metrics_idx) = package_scc_schedule_from_index_v1(gen, ["core.mod"], v)
+        expect(sched_idx.valid).to_equal(true)
+        expect(sched_idx.waves.len()).to_equal(sched_hdr.waves.len())
+        expect(sched_idx.waves[0].groups[0].members).to_equal(sched_hdr.waves[0].groups[0].members)
+        expect(sched_idx.waves[1].groups[0].members).to_equal(sched_hdr.waves[1].groups[0].members)
+        expect(sched_idx.waves[2].groups[0].members).to_equal(sched_hdr.waves[2].groups[0].members)
+
+        step("Wire normal build plan with SCC and Direct Fast Path")
+        val plan = normal_build_plan_with_scc_and_fast_path_v1(
+            "trace-norm", headers, v, ["core.mod"], false,
+            ["native-build", "src/app/main.spl"], "build/app"
+        )
+        expect(plan.schedule.valid).to_equal(true)
+        expect(plan.fast_path.route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
+        expect(plan.phase_summary.within_budget).to_equal(true)
+
+    it "invalidates TLDR admission on negative matches, new declarations, expanded I/O, and generic deps":
+        val hdr = _bp_header("pkg", "pkg.consumer", [], [], "scc.pkg", ["pkg.consumer"])
+        val facts = PackageTldrExtendedFactsV1(
+            module_identity: "pkg.consumer",
+            declared_symbols: ["ConsumerFn"],
+            wildcard_consumers: ["pkg.downstream"],
+            negative_queries: [
+                PackageTldrNegativeQueryV1(scope_or_module: "pkg.provider", symbol_name: "InjectedHook", query_kind: "symbol")
+            ],
+            expanded_io_inputs: [
+                PackageTldrIoInputV1(path: "config/embed.sdn", content_digest: sha256_text("v1"), kind: "embed")
+            ],
+            generic_deps: [
+                PackageTldrGenericDepV1(provider_module: "pkg.generics", symbol_id: "Box::map", body_digest: sha256_text("gen-v1"))
+            ]
+        )
+        expect(package_tldr_extended_facts_digest_v1(facts).len()).to_equal(64)
+
+        var decls_clean: Dict<text, [text]> = {}
+        decls_clean["pkg.provider"] = ["ExistingFn"]
+        var io_clean: Dict<text, text> = {}
+        io_clean["config/embed.sdn"] = sha256_text("v1")
+        var gen_clean: Dict<text, text> = {}
+        gen_clean["pkg.generics::Box::map"] = sha256_text("gen-v1")
+
+        step("Admit when negative match stays absent, declarations stable, I/O and generic body unchanged")
+        val ok_adm = package_tldr_admit_extended_v1(
+            Some(hdr), hdr.variant, hdr.source_digest, false, [],
+            facts, ["ConsumerFn"], decls_clean, io_clean, gen_clean)
+        expect(ok_adm.admitted).to_equal(true)
+        expect(ok_adm.early_cutoff_allowed).to_equal(true)
+
+        step("Invalidate when a negative-match query now resolves")
+        var decls_hit: Dict<text, [text]> = {}
+        decls_hit["pkg.provider"] = ["ExistingFn", "InjectedHook"]
+        val neg_adm = package_tldr_admit_extended_v1(
+            Some(hdr), hdr.variant, hdr.source_digest, false, [],
+            facts, ["ConsumerFn"], decls_hit, io_clean, gen_clean)
+        expect(neg_adm.admitted).to_equal(false)
+        expect(neg_adm.reason).to_start_with("negative-match-hit:")
+
+        step("Invalidate and report wildcard consumers when a new declaration appears")
+        val new_decl_adm = package_tldr_admit_extended_v1(
+            Some(hdr), hdr.variant, hdr.source_digest, false, [],
+            facts, ["ConsumerFn", "NewExportedApi"], decls_clean, io_clean, gen_clean)
+        expect(new_decl_adm.admitted).to_equal(false)
+        expect(new_decl_adm.affected_wildcard_consumers).to_equal(["pkg.downstream"])
+        expect(new_decl_adm.invalidated_reasons.contains("new-declaration:NewExportedApi")).to_equal(true)
+
+        step("Invalidate on expanded I/O digest change and generic dependency body change")
+        var io_dirty: Dict<text, text> = {}
+        io_dirty["config/embed.sdn"] = sha256_text("v2")
+        val io_adm = package_tldr_admit_extended_v1(
+            Some(hdr), hdr.variant, hdr.source_digest, false, [],
+            facts, ["ConsumerFn"], decls_clean, io_dirty, gen_clean)
+        expect(io_adm.admitted).to_equal(false)
+        expect(io_adm.reason).to_start_with("expanded-io-changed:")
+
+        var gen_dirty: Dict<text, text> = {}
+        gen_dirty["pkg.generics::Box::map"] = sha256_text("gen-v2")
+        val gen_adm = package_tldr_admit_extended_v1(
+            Some(hdr), hdr.variant, hdr.source_digest, false, [],
+            facts, ["ConsumerFn"], decls_clean, io_clean, gen_dirty)
+        expect(gen_adm.admitted).to_equal(false)
+        expect(gen_adm.reason).to_start_with("generic-dep-changed:")
+
+describe "REQ-BP-W3-003: Correlated Phase Spans & Link-Recipe / Archive / Section-GC Cache":
+    it "tracks all 10 correlated stages within <=5% unattributed wall budget and imports worker receipts":
+        step("Record monotonic spans across all 10 compiler build stages")
+        var tracker = PhaseSpanTrackerV1.start("trace-10-stages", 1000)
+        val stages = phase_span_all_stages_v1()
+        expect(stages.len()).to_equal(10)
+        var cursor: i64 = 1000
+        for st in stages:
+            val sid = tracker.begin_span(st, "unit-main", "in-process", -1, cursor)
+            cursor = cursor + 1000
+            expect(tracker.end_span(sid, "ok", cursor)).to_equal(true)
+        # Add 200us unattributed tail out of 10200us total (~1.96% <= 5%)
+        val summary = tracker.finish(cursor + 200)
+        expect(summary.within_budget).to_equal(true)
+        expect(summary.invalid_spans).to_equal(0)
+        expect(summary.missing_stages.len()).to_equal(0)
+        expect(summary.unattributed_us).to_equal(200)
+        expect(summary.unattributed_bps).to_be_less_than(501)
+        expect(phase_span_summary_to_sdn_v1(summary)).to_contain("within_budget: true")
+
+        step("Verify budget failure when unattributed gap exceeds 5% and worker receipt correlation")
+        var gap_tracker = PhaseSpanTrackerV1.start("trace-gap", 0)
+        val s1 = gap_tracker.begin_span(PHASE_STAGE_PARSE_V1, "a", "w0", -1, 0)
+        expect(gap_tracker.end_span(s1, "miss", 8000)).to_equal(true)
+        val gap_summary = gap_tracker.finish(10000)
+        expect(gap_summary.unattributed_bps).to_equal(2000)
+        expect(gap_summary.within_budget).to_equal(false)
+
+        val worker_spans = phase_spans_from_worker_receipts_v1("trace-w", [
+            NativeFileWorkerReceiptV1(
+                module: "pkg.a", hir_start_ms: 10, hir_done_ms: 25,
+                deps_ready_ms: 26, mir_done_ms: 40, obj_done_ms: 55,
+                status: "PASS", object: "a.o", worker_pid: 42, cache_result: "miss"
+            )
+        ])
+        expect(worker_spans.len()).to_equal(3)
+        expect(worker_spans[0].stage).to_equal(PHASE_STAGE_HIR_V1)
+        expect(worker_spans[1].stage).to_equal(PHASE_STAGE_MIR_V1)
+        expect(worker_spans[2].stage).to_equal(PHASE_STAGE_CODEGEN_V1)
+
+    it "caches link recipes across linkers and reuses archive indices and section-GC results soundly":
+        step("Test link-recipe cache hit and explicit invalidation across linker engines")
+        val (req, _pol) = _bp_link_req_and_policy()
+        val cfg = link_request_to_native_config(req, _pol)
+        var store = LinkRecipeCacheStoreV1.new()
+        val lld_kind = link_request_classify_linker_kind_v1("lld", "ld.lld")
+        expect(lld_kind).to_equal(LINKER_KIND_LLD_V1)
+        expect(link_recipe_gc_flags_for_linker_v1(LINKER_KIND_MOLD_V1, "x86_64-unknown-linux-gnu", true)).to_equal(["--gc-sections"])
+        expect(link_recipe_gc_flags_for_linker_v1(LINKER_KIND_LLD_V1, "x86_64-pc-windows-msvc", true)).to_equal(["/OPT:REF"])
+        expect(link_recipe_gc_flags_for_linker_v1(LINKER_KIND_NATIVE_V1, "aarch64-apple-darwin", true)).to_equal(["-dead_strip"])
+
+        val rec = link_request_recipe_record_v1(
+            req, cfg, LINKER_KIND_LLD_V1, "/usr/bin/ld.lld", sha256_text("lld-v1"),
+            true, ["libcore.a=" + sha256_text("ar-v1")], sha256_text("graph-v1"),
+            ["-pie", "--as-needed"], store)
+        expect(rec.gc_flags).to_equal(["--gc-sections"])
+
+        val hit = link_request_recipe_resolve_v1(
+            req, cfg, LINKER_KIND_LLD_V1, "/usr/bin/ld.lld", sha256_text("lld-v1"),
+            true, ["libcore.a=" + sha256_text("ar-v1")], sha256_text("graph-v1"), store)
+        expect(hit.hit).to_equal(true)
+        expect(hit.reason).to_equal("hit")
+
+        val lld_upgrade = link_request_recipe_resolve_v1(
+            req, cfg, LINKER_KIND_LLD_V1, "/usr/bin/ld.lld", sha256_text("lld-v2"),
+            true, ["libcore.a=" + sha256_text("ar-v1")], sha256_text("graph-v1"), store)
+        expect(lld_upgrade.hit).to_equal(false)
+        expect(lld_upgrade.reason).to_equal("linker-digest-changed")
+
+        val ar_upgrade = link_request_recipe_resolve_v1(
+            req, cfg, LINKER_KIND_LLD_V1, "/usr/bin/ld.lld", sha256_text("lld-v1"),
+            true, ["libcore.a=" + sha256_text("ar-v2")], sha256_text("graph-v1"), store)
+        expect(ar_upgrade.hit).to_equal(false)
+        expect(ar_upgrade.reason).to_equal("archive-digest-changed")
+
+        val tmp_dir = get_temp_dir().replace("\\", "/") + "/bp_w3_recipe_{getpid()}"
+        expect(dir_create_all(tmp_dir)).to_equal(true)
+        val sdn_path = tmp_dir + "/recipe.sdn"
+        expect(link_recipe_write_sdn_v1(sdn_path, rec)).to_equal(true)
+        expect(link_recipe_matches_sdn_v1(sdn_path, rec.recipe_key)).to_equal(true)
+        val _cleaned = rt_dir_remove_all(tmp_dir)
+
+        step("Test archive index cache reuse across consecutive archive closure runs")
+        val ar_bytes = archive_write([ArchiveMemberInput(name: "stub.o", data: [1u8, 2u8, 3u8, 4u8], defined_symbols: ["stub_fn"])])
+        val ar_r1 = elf_archive_closure_with_cache([], [ar_bytes], [], [], store)
+        expect(ar_r1.is_ok()).to_equal(true)
+        expect(ar_r1.unwrap().1).to_equal(0)
+        expect(ar_r1.unwrap().2).to_equal(1)
+        val ar_r2 = elf_archive_closure_with_cache([], [ar_bytes], [], [], store)
+        expect(ar_r2.is_ok()).to_equal(true)
+        expect(ar_r2.unwrap().1).to_equal(1)
+        expect(ar_r2.unwrap().2).to_equal(0)
+
+        step("Test sound section-GC cache hit on instruction-only edit and miss on reloc-graph change")
+        val syms = [
+            ElfSymbol(st_name: 0, st_info: 0, st_other: 0, st_shndx: SHN_UNDEF, st_value: 0, st_size: 0, name: ""),
+            ElfSymbol(st_name: 1, st_info: (STB_GLOBAL << 4) | STT_FUNC, st_other: 0, st_shndx: 1, st_value: 0, st_size: 4, name: "_start"),
+            ElfSymbol(st_name: 8, st_info: (STB_GLOBAL << 4) | STT_FUNC, st_other: 0, st_shndx: 2, st_value: 0, st_size: 4, name: "dead_fn")
+        ]
+        val sec_names = ["", ".text._start", ".text.dead"]
+        val obj_v1 = _bp_make_elf_obj([0xc3u8, 0x90u8, 0x90u8, 0x90u8], syms, [], sec_names)
+        val res_v1 = sym_resolve_objects([obj_v1])
+        val (gc1, hit1) = elf_section_gc_cached([obj_v1], res_v1, "_start", [], [], store)
+        expect(hit1).to_equal(false)
+        expect(gc1.live[0][1]).to_equal(true)
+        expect(gc1.live[0][2]).to_equal(false)
+
+        # Instruction-only byte edit inside .text (reloc/symbol graph identical) -> sound cache hit!
+        val obj_v2 = _bp_make_elf_obj([0xc3u8, 0xccu8, 0x90u8, 0x90u8], syms, [], sec_names)
+        val res_v2 = sym_resolve_objects([obj_v2])
+        val (gc2, hit2) = elf_section_gc_cached([obj_v2], res_v2, "_start", [], [], store)
+        expect(hit2).to_equal(true)
+        expect(gc2.live[0][1]).to_equal(true)
+        expect(gc2.live[0][2]).to_equal(false)
+
+        # Add a relocation from _start -> dead_fn -> graph digest changes -> recomputes and keeps dead_fn!
+        val rel_to_dead = ElfRelocation(r_offset: 0, r_info: (2 << 32) | 2, r_addend: 0, section_idx: 3, target_section_idx: 1)
+        val obj_v3 = _bp_make_elf_obj([0xe8u8, 0x00u8, 0x00u8, 0x00u8], syms, [rel_to_dead], sec_names)
+        val res_v3 = sym_resolve_objects([obj_v3])
+        val (gc3, hit3) = elf_section_gc_cached([obj_v3], res_v3, "_start", [], [], store)
+        expect(hit3).to_equal(false)
+        expect(gc3.live[0][1]).to_equal(true)
+        expect(gc3.live[0][2]).to_equal(true)
+
+describe "REQ-BP-W3-004: Retained Optimization Variant Registry (§9)":
+    it "retains OFF variants, honors ON/OFF/AUTO modes, and enforces crossover hysteresis and dependency gating":
+        val reg = retained_variant_default_registry_v1()
+        step("Verify disabled legacy variant is retained in registry with mode-off-retained")
+        expect(reg.contains("bp.legacy_two_pass_shard.v1")).to_equal(true)
+        var metrics: Dict<text, i64> = {}
+        metrics["module_count"] = 20
+        metrics["dirty_count"] = 6
+        metrics["object_count"] = 10
+        metrics["archive_count"] = 2
+        var prev_active: Dict<text, bool> = {}
+        prev_active["bp.direct_fast_path.v1"] = true
+        prev_active["bp.file_worker_pool.v1"] = false
+        val input_held = VariantSelectionInputV1(
+            target: "x86_64-unknown-linux-gnu",
+            profile: "debug",
+            metrics: metrics,
+            previous_active: prev_active,
+            mode_overrides: {}
+        )
+        val decs = reg.evaluate_all(input_held)
+        expect(decs.len()).to_equal(reg.count())
+        expect(retained_variant_decisions_to_sdn_v1(decs)).to_contain("bp.legacy_two_pass_shard.v1")
+
+        val legacy = reg.evaluate_one("bp.legacy_two_pass_shard.v1", input_held)
+        expect(legacy.active).to_equal(false)
+        expect(legacy.reason_code).to_equal("mode-off-retained")
+
+        step("Verify hysteresis holds direct_fast_path active and file_worker_pool inactive at dirty_count=6")
+        val direct_held = reg.evaluate_one("bp.direct_fast_path.v1", input_held)
+        expect(direct_held.active).to_equal(true)
+        expect(direct_held.reason_code).to_equal("auto-hysteresis-held-active")
+        val pool_held = reg.evaluate_one("bp.file_worker_pool.v1", input_held)
+        expect(pool_held.active).to_equal(false)
+        expect(pool_held.reason_code).to_equal("auto-hysteresis-held-inactive")
+
+        step("Verify threshold exit when dirty_count crosses exit=8 for direct_fast_path and enter=9 for pool")
+        var high_metrics = metrics
+        high_metrics["dirty_count"] = 9
+        val input_high = VariantSelectionInputV1(
+            target: "x86_64-unknown-linux-gnu",
+            profile: "debug",
+            metrics: high_metrics,
+            previous_active: prev_active,
+            mode_overrides: {}
+        )
+        val direct_exit = reg.evaluate_one("bp.direct_fast_path.v1", input_high)
+        expect(direct_exit.active).to_equal(false)
+        expect(direct_exit.reason_code).to_equal("auto-exited-above-threshold")
+        val pool_enter = reg.evaluate_one("bp.file_worker_pool.v1", input_high)
+        expect(pool_enter.active).to_equal(true)
+        expect(pool_enter.reason_code).to_equal("auto-entered-above-threshold")
+
+        step("Verify dependency gating and target applicability reason codes")
+        var overrides: Dict<text, VariantControlModeV1> = {}
+        overrides["bp.link_recipe_cache.v1"] = VariantControlModeV1.Off
+        val input_dep_off = VariantSelectionInputV1(
+            target: "x86_64-pc-windows-msvc",
+            profile: "debug",
+            metrics: metrics,
+            previous_active: prev_active,
+            mode_overrides: overrides
+        )
+        val ar_cache_dec = reg.evaluate_one("bp.archive_index_cache.v1", input_dep_off)
+        expect(ar_cache_dec.active).to_equal(false)
+        expect(ar_cache_dec.reason_code).to_equal("dependency-inactive:bp.link_recipe_cache.v1")
+        val sec_gc_dec = reg.evaluate_one("bp.section_gc_reuse.v1", input_dep_off)
+        expect(sec_gc_dec.active).to_equal(false)
+        expect(sec_gc_dec.reason_code).to_equal("target-inapplicable")

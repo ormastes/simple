@@ -1,0 +1,165 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# guide: doc/07_guide/quick_reference/syntax_quick_reference.md ("defer Statement": runs when the scope exits)
+#
+# A `defer` inside a loop body or an if/else branch belongs to that block: it runs at the
+# end of every iteration, and on a `break`/`continue` out of that iteration,
+# as on the interpreter lane (each block is a defer scope). The seed MIR kept
+# one function-wide defer stack, so a loop-body defer ran once at function
+# exit (and an empty loop still ran it once), and a `break`/`continue` also
+# ran the function's own defers early.
+#
+# @jit_spec_entry
+# The defer scoping under test is the JIT lowering; the interpreter is the reference.
+
+use std.spec.step
+
+var g_trace: text = ""
+var g_runs: i64 = 0
+
+fn mark(tag: text):
+    g_trace = g_trace + tag
+    g_runs = g_runs + 1
+
+fn reset():
+    g_trace = ""
+    g_runs = 0
+
+fn chars_loop(s: text) -> i64:
+    var n = 0
+    for c in s.chars():
+        defer mark("d")
+        g_trace = g_trace + c
+        n = n + 1
+    n
+
+fn text_loop(s: text) -> i64:
+    var n = 0
+    for c in s:
+        defer mark("d")
+        g_trace = g_trace + c
+        n = n + 1
+    n
+
+fn while_loop(k: i64) -> i64:
+    var i = 0
+    while i < k:
+        defer mark("d")
+        i = i + 1
+    i
+
+fn range_loop(k: i64) -> i64:
+    var n = 0
+    for i in 0..k:
+        defer mark("d")
+        n = n + 1
+    n
+
+fn array_loop(xs: [i64]) -> i64:
+    var n = 0
+    for x in xs:
+        defer mark("d")
+        n = n + x
+    n
+
+fn reads_body_local(s: text) -> i64:
+    var n = 0
+    for c in s.chars():
+        val piece = c + c
+        defer:
+            g_trace = g_trace + piece
+        n = n + 1
+    n
+
+fn outer_defer_with_continue(k: i64) -> i64:
+    defer mark("F")
+    var i = 0
+    while i < k:
+        i = i + 1
+        if i == 2:
+            continue
+        g_trace = g_trace + "b"
+    i
+
+fn outer_defer_with_break(s: text) -> i64:
+    defer mark("F")
+    var n = 0
+    for c in s.chars():
+        defer mark("d")
+        if c == "y":
+            break
+        n = n + 1
+    n
+
+fn if_body(b: bool) -> i64:
+    if b:
+        defer mark("d")
+        g_trace = g_trace + "t"
+    else:
+        defer mark("x")
+        g_trace = g_trace + "f"
+    g_trace = g_trace + "e"
+    0
+
+describe "a defer runs at the end of its own block (JIT matches interpreter)":
+    it "an if/else branch is its own defer scope":
+        step("Verify: only the taken branch's defer runs, at the end of that branch")
+        reset()
+        if_body(true)
+        expect(g_trace).to_equal("tde")
+        reset()
+        if_body(false)
+        expect(g_trace).to_equal("fxe")
+        expect(g_runs).to_equal(1)
+
+    it "for c in s.chars()":
+        step("Verify: the defer runs after each iteration's body")
+        reset()
+        expect(chars_loop("abc")).to_equal(3)
+        expect(g_runs).to_equal(3)
+        expect(g_trace).to_equal("adbdcd")
+
+    it "for c in s (text iteration)":
+        step("Verify: same per-iteration order for a bare text")
+        reset()
+        expect(text_loop("éü")).to_equal(2)
+        expect(g_runs).to_equal(2)
+        expect(g_trace).to_equal("édüd")
+
+    it "an empty text runs no defer":
+        step("Verify: zero iterations, zero defers")
+        reset()
+        expect(chars_loop("")).to_equal(0)
+        expect(g_runs).to_equal(0)
+        expect(g_trace).to_equal("")
+
+    it "while, range and array loops":
+        step("Verify: one defer run per iteration in each loop form")
+        reset()
+        expect(while_loop(4)).to_equal(4)
+        expect(g_runs).to_equal(4)
+        reset()
+        expect(range_loop(5)).to_equal(5)
+        expect(g_runs).to_equal(5)
+        reset()
+        expect(array_loop([1, 2, 3])).to_equal(6)
+        expect(g_runs).to_equal(3)
+
+    it "a deferred body reads the iteration's own local":
+        step("Verify: each iteration's defer sees that iteration's value")
+        reset()
+        expect(reads_body_local("xyz")).to_equal(3)
+        expect(g_trace).to_equal("xxyyzz")
+
+    it "continue does not run the function's own defer early":
+        step("Verify: the function-level defer runs exactly once, at return")
+        reset()
+        expect(outer_defer_with_continue(3)).to_equal(3)
+        expect(g_trace).to_equal("bbF")
+        expect(g_runs).to_equal(1)
+
+    it "break runs the iteration's defer, then the function's once":
+        step("Verify: break leaves through the body scope only")
+        reset()
+        expect(outer_defer_with_break("xyz")).to_equal(1)
+        expect(g_trace).to_equal("ddF")
+        expect(g_runs).to_equal(3)

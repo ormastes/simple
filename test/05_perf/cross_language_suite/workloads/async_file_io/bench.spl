@@ -1,0 +1,56 @@
+use std.nogc_sync_mut.concurrent.thread.{thread_spawn_with_i64_args_id, thread_join_by_id}
+
+extern fn rt_env_get(key: text) -> text?
+extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
+@unsafe(reason: "raw extern ABI; contract: the result array, empty when the operation failed", capabilities: [ffi])
+extern fn rt_file_read_bytes(path: text) -> [u8]?
+extern fn rt_file_delete(path: text) -> bool
+extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
+extern fn rt_bytes_u64_le_at(arr: [u8], idx: i64) -> i64
+
+fn sum_bytes(buf: [u8]) -> i64:
+    val n = buf.len()
+    var sum: i64 = 0
+    var i: i64 = 0
+    val limit8 = n - 7
+    val mask_even: i64 = 71777214294589695
+    while i < limit8:
+        var end = i + 1016
+        if end > limit8:
+            end = limit8
+        var acc: i64 = 0
+        while i < end:
+            val w = rt_bytes_u64_le_at(buf, i)
+            acc = acc + (w & mask_even) + ((w >> 8) & mask_even)
+            i = i + 8
+        sum = sum + (acc & 65535) + ((acc >> 16) & 65535) + ((acc >> 32) & 65535) + ((acc >> 48) & 65535)
+    while i < n:
+        sum = sum + rt_bytes_u8_at(buf, i)
+        i = i + 1
+    sum
+
+fn io_worker(wid: i64, chunks: i64) -> i64:
+    var dir = rt_env_get("BENCH_ASYNC_DIR") ?? ""
+    if dir.byte_len() == 0:
+        dir = "/tmp"
+    val path = "{dir}/async_io_w{wid}.dat"
+    val target_len = 1024 * chunks
+    var payload = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    while payload.byte_len() < target_len:
+        payload = payload + payload
+    if payload.byte_len() > target_len:
+        payload = payload.slice(0, target_len)
+    rt_file_write_text_at(path, 0, payload)
+    unsafe(capabilities: [ffi]):
+        val data = rt_file_read_bytes(path) ?? []
+    rt_file_delete(path)
+    sum_bytes(data)
+
+fn main():
+    val chunks = 16
+    val h0 = thread_spawn_with_i64_args_id(0, chunks, \a, b: io_worker(a, b))
+    val h1 = thread_spawn_with_i64_args_id(1, chunks, \a, b: io_worker(a, b))
+    val h2 = thread_spawn_with_i64_args_id(2, chunks, \a, b: io_worker(a, b))
+    val h3 = thread_spawn_with_i64_args_id(3, chunks, \a, b: io_worker(a, b))
+    val total = (thread_join_by_id(h0) ?? 0) + (thread_join_by_id(h1) ?? 0) + (thread_join_by_id(h2) ?? 0) + (thread_join_by_id(h3) ?? 0)
+    print "async_io={total}"

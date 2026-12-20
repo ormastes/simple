@@ -1,0 +1,74 @@
+use std.common.processing.arrow_owned_stream.{ProcessingArrowOwnedStream}
+use std.common.processing.arrow_record_batch.{processing_arrow_selection_tile_ir, processing_arrow_read_u32_field}
+use std.common.processing.selection_tile_ir.{processing_selection_tile_cpu_copy}
+use std.nogc_sync_mut.ptr.raw.{spl_f64_to_bits}
+use std.nogc_sync_mut.sffi.arrow_c_stream.{processing_arrow_open_native_stream}
+
+extern fn rt_fixture_arrow_c_packet_lease(mode: i64) -> i64
+extern fn rt_fixture_arrow_c_packet_acquisition_releases(lease: i64) -> i64
+extern fn rt_fixture_arrow_c_packet_discard(lease: i64)
+extern fn rt_fixture_arrow_c_packet_releases() -> i64
+
+fn trusted_open(lease: i64) -> Result<ProcessingArrowOwnedStream, text>:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        processing_arrow_open_native_stream(lease)
+
+fn main() -> i64:
+    var stream = trusted_open(rt_fixture_arrow_c_packet_lease(0)).unwrap()
+    var first = stream.next().unwrap().unwrap()
+    val ir = processing_arrow_selection_tile_ir(first, "key", "weight", 1u32, 1u32, [16384u16], false).unwrap()
+    val result = processing_selection_tile_cpu_copy(ir.scan, ir.left, ir.right, ir.relu).unwrap()
+    assert(result.row_ids == [0, 2] and result.values == [4.0f32, 6.0f32])
+    first.fields[0] = first.fields[1]
+    val second = stream.next().unwrap().unwrap()
+    assert(processing_arrow_read_u32_field(second, "key").unwrap().values == [1u32, 4u32, 1u32])
+    assert(stream.next().unwrap().is_none() and stream.close())
+    assert(rt_fixture_arrow_c_packet_releases() == 112)
+    assert(processing_arrow_read_u32_field(second, "key").unwrap().values == [1u32, 4u32, 1u32])
+
+    var floating = trusted_open(rt_fixture_arrow_c_packet_lease(7)).unwrap()
+    val negative = floating.next_f64_column("key").unwrap().unwrap()
+    val positive = floating.next_f64_column("key").unwrap().unwrap()
+    assert(floating.next_f64_column("key").unwrap().is_none() and rt_fixture_arrow_c_packet_releases() == 112)
+    assert(negative.len() == 3 and positive.len() == 3 and negative[1].is_none() and positive[1].is_none())
+    assert((spl_f64_to_bits(negative[0].unwrap()) as u64) == 0x8000000000000000u64)
+    assert((spl_f64_to_bits(positive[0].unwrap()) as u64) == 0u64)
+    assert((spl_f64_to_bits(negative[2].unwrap()) as u64) == 0x7ff8000000001234u64)
+    assert((spl_f64_to_bits(positive[2].unwrap()) as u64) == 0xfff8000000004321u64)
+    var truncated = trusted_open(rt_fixture_arrow_c_packet_lease(8)).unwrap()
+    assert(truncated.next_f64_column("key").unwrap_err() == "arrow-native-batch-copy")
+    assert(truncated.close() and rt_fixture_arrow_c_packet_releases() == 111)
+
+    var short = trusted_open(rt_fixture_arrow_c_packet_lease(1)).unwrap()
+    assert(short.next().unwrap_err() == "arrow-native-batch-copy")
+    assert(short.close() and short.next().unwrap().is_none())
+    assert(rt_fixture_arrow_c_packet_releases() == 111)
+
+    var changed = trusted_open(rt_fixture_arrow_c_packet_lease(2)).unwrap()
+    assert(changed.next().unwrap().is_some())
+    assert(changed.next().unwrap_err() == "arrow-stream-schema-changed")
+    assert(changed.close() and rt_fixture_arrow_c_packet_releases() == 112)
+
+    var wrong_field = trusted_open(rt_fixture_arrow_c_packet_lease(0)).unwrap()
+    assert(wrong_field.next_u32_column("missing").unwrap_err() == "arrow-record-field-missing:missing")
+    assert(wrong_field.next_u32_column("key").unwrap().is_none() and wrong_field.close())
+    assert(rt_fixture_arrow_c_packet_releases() == 111)
+    var partial = trusted_open(rt_fixture_arrow_c_packet_lease(3)).unwrap()
+    assert(partial.next_u32_column("key").unwrap_err() == "arrow-native-batch-copy")
+    assert(partial.close() and rt_fixture_arrow_c_packet_releases() == 111)
+    var unopened = trusted_open(rt_fixture_arrow_c_packet_lease(0)).unwrap()
+    assert(unopened.close() and unopened.next().unwrap().is_none())
+    assert(rt_fixture_arrow_c_packet_releases() == 110)
+    val rejected_lease = rt_fixture_arrow_c_packet_lease(4)
+    assert(trusted_open(rejected_lease).unwrap_err() == "arrow-native-stream-open")
+    assert(rt_fixture_arrow_c_packet_acquisition_releases(rejected_lease) == 10)
+    rt_fixture_arrow_c_packet_discard(rejected_lease)
+    assert(rt_fixture_arrow_c_packet_releases() == 110)
+    val empty_error_lease = rt_fixture_arrow_c_packet_lease(5)
+    assert(trusted_open(empty_error_lease).unwrap_err() == "arrow-native-stream-open")
+    assert(rt_fixture_arrow_c_packet_acquisition_releases(empty_error_lease) == 0)
+    rt_fixture_arrow_c_packet_discard(empty_error_lease)
+    assert(rt_fixture_arrow_c_packet_releases() == 100)
+    assert(trusted_open(0).unwrap_err() == "arrow-native-stream-open")
+    print("PASS native Arrow C Stream to typed SelectionTile, packet schema, and exact releases")
+    return 0

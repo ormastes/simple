@@ -1,0 +1,234 @@
+"""
+## Purpose and audience
+Purpose: Pin that the HTML `dir` attribute sets the CSS direction, as in
+Chrome 159's UA stylesheet (`[dir=rtl i] { direction: rtl }`,
+`[dir=ltr i] { direction: ltr }`). The engine ignored the attribute, so a
+`<div dir="rtl">` with `text-align:start` (or no text-align) painted at the
+LEFT edge, and `text-align:end` at the right. CSS `direction:rtl` already
+behaved (rtl_run_pen_phase_chrome159_spec).
+Audience: web renderer / style cascade maintainers.
+
+8 px Liberation Sans, `color:#111827`, a 96 px wide div holding `ABC`.
+Per-glyph `Range` rects in Chrome 159:
+
+| page | Chrome `A` x |
+|------|--------------|
+| `dir="rtl"`, `text-align:start` | 79.546875 |
+| `dir="rtl"`, no text-align | 79.546875 |
+| `dir="rtl"`, `text-align:end` | 0 |
+| `direction:rtl` (CSS), `text-align:start` | 79.546875 |
+
+Chrome oracle (Chrome for Testing 159, `--headless=new --disable-gpu
+--hide-scrollbars --window-size=400,300`, `--force-device-scale-factor` 1 and
+4, a 96x32 crop of each page).
+
+Mismatching px (> 8 levels per channel) against the capture, base -> fix:
+
+| page | k=1 | k=4 |
+|------|-----|-----|
+| `dir="rtl"` start | 159 -> 20 | 1244 -> 235 |
+| `dir="rtl"` no text-align | 159 -> 20 | 1244 -> 235 |
+| `dir="rtl"` end | 163 -> 29 | 1262 -> 319 |
+| CSS `direction:rtl` start (control) | 20 -> 20 | 235 -> 235 |
+| `dir=" rtl "` (invalid, ltr; red while trimmed) | 163 -> 25 | 1262 -> 319 |
+
+The CSS-direction line's 20 / 235 and the ltr left line's 29 / 319 are the
+glyph-coverage floor.
+
+Tolerance: 8 levels per channel, the catalog differ's own tolerance
+(src/app/ui/chrome_showcase/pixel_diff.spl TOLERANCE).
+"""
+
+"""
+Traceability: REQ-LIB-GC-ASYNC-MUT-001 - the HTML dir attribute sets direction like Chrome 159's UA stylesheet.
+"""
+# @tag: unit, browser_engine, text, engine2d, chrome159
+# Tracks: doc/08_tracking/bug/db/web_render_dir_attr_rtl_ignored_2026-11-29.sdn
+use std.spec.*
+use std.io_runtime.{file_exists}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixels_with_viewport}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_at_device_scale}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    parse_html, build_child_index, extract_css_vw, compute_styles
+}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val TOL: i64 = 8
+
+fn _page(style: text, attrs: text) -> text:
+    "<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; " + style + " }</style></head><body><div class='label'" + attrs + ">ABC</div></body></html>"
+
+fn _chan(v: u32, shift: u32) -> i64:
+    ((v >> shift) & 0xFFu32).to_i64()
+
+# Every channel of pixel (x, y) is within TOL of Chrome's `want`.
+fn _near(px: [u32], w: i32, x: i32, y: i32, want: u32) -> bool:
+    val got = px[y * w + x] & 0xFFFFFFu32
+    var ok = true
+    var shift: u32 = 0u32
+    while shift <= 16u32:
+        var d = _chan(got, shift) - _chan(want, shift)
+        if d < 0: d = 0 - d
+        if d > TOL: ok = false
+        shift = shift + 8u32
+    ok
+
+fn _render(style: text, attrs: text, k: i32) -> [u32]:
+    if k == 1:
+        return render_html_to_pixels_with_viewport(_page(style, attrs), 96, 32).pixel_data
+    simple_web_render_html_to_pixels_at_device_scale(_page(style, attrs), 96, 32, k)
+
+val RTL: text = " dir='rtl'"
+
+describe "HTML dir attribute direction against Chrome 159":
+    it "AC-1: dir=rtl with text-align:start starts at 79.55 at 1x":
+        if not file_exists(SANS):
+            skip("rtl_dir_attr_align_start_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px = _render("text-align: start;", RTL, 1)
+        expect(px.len()).to_equal(96 * 32)
+        step("(79,6) f7e2c2, (82,3) e1c599, (86,1) 6a4a4f, (88,4) 625863")
+        expect(_near(px, 96, 79, 6, 0xf7e2c2u32)).to_equal(true)
+        expect(_near(px, 96, 82, 3, 0xe1c599u32)).to_equal(true)
+        expect(_near(px, 96, 86, 1, 0x6a4a4fu32)).to_equal(true)
+        expect(_near(px, 96, 88, 4, 0x625863u32)).to_equal(true)
+
+    it "AC-2: dir=rtl with text-align:start at 4x starts at device 318.19":
+        if not file_exists(SANS):
+            skip("rtl_dir_attr_align_start_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px = _render("text-align: start;", RTL, 4)
+        expect(px.len()).to_equal(384 * 128)
+        step("(318,28) e1a86a, (322,23) c37d48, (324,16) ffe2b4, (326,12) c37d42")
+        expect(_near(px, 384, 318, 28, 0xe1a86au32)).to_equal(true)
+        expect(_near(px, 384, 322, 23, 0xc37d48u32)).to_equal(true)
+        expect(_near(px, 384, 324, 16, 0xffe2b4u32)).to_equal(true)
+        expect(_near(px, 384, 326, 12, 0xc37d42u32)).to_equal(true)
+
+    it "AC-3: dir=rtl with no text-align aligns right like start (1x and 4x)":
+        if not file_exists(SANS):
+            skip("rtl_dir_attr_align_start_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px1 = _render("", RTL, 1)
+        step("1x (79,6) f7e2c2, (86,1) 6a4a4f")
+        expect(_near(px1, 96, 79, 6, 0xf7e2c2u32)).to_equal(true)
+        expect(_near(px1, 96, 86, 1, 0x6a4a4fu32)).to_equal(true)
+        val px4 = _render("", RTL, 4)
+        step("4x (318,28) e1a86a, (326,12) c37d42")
+        expect(_near(px4, 384, 318, 28, 0xe1a86au32)).to_equal(true)
+        expect(_near(px4, 384, 326, 12, 0xc37d42u32)).to_equal(true)
+
+    it "AC-4: dir=rtl with text-align:end paints at the left edge (1x and 4x)":
+        if not file_exists(SANS):
+            skip("rtl_dir_attr_align_start_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px1 = _render("text-align: end;", RTL, 1)
+        step("1x (2,4) 797d85, (7,3) 6aa8dd, (9,3) b47d71, (11,4) bc7d6a")
+        expect(_near(px1, 96, 2, 4, 0x797d85u32)).to_equal(true)
+        expect(_near(px1, 96, 7, 3, 0x6aa8ddu32)).to_equal(true)
+        expect(_near(px1, 96, 9, 3, 0xb47d71u32)).to_equal(true)
+        expect(_near(px1, 96, 11, 4, 0xbc7d6au32)).to_equal(true)
+        val px4 = _render("text-align: end;", RTL, 4)
+        step("4x (2,28) 111827, (12,11) 111827, (15,19) 111827, (17,24) 111827")
+        expect(_near(px4, 384, 2, 28, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 12, 11, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 15, 19, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 17, 24, 0x111827u32)).to_equal(true)
+
+    it "AC-5: dir=' rtl ' (padded) is not a valid keyword and stays ltr (1x and 4x)":
+        # Chrome 159 computes `direction: ltr` for dir=" rtl " (A at 0): the
+        # attribute value is matched as a whole, ASCII case-insensitively,
+        # never trimmed. Mismatch px vs Chrome while it was trimmed: 163 / 1262.
+        if not file_exists(SANS):
+            skip("rtl_dir_attr_align_start_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px1 = _render("", " dir=' rtl '", 1)
+        step("1x (2,4) 797d85, (10,2) 79beea, (13,6) 9eafbb")
+        expect(_near(px1, 96, 2, 4, 0x797d85u32)).to_equal(true)
+        expect(_near(px1, 96, 10, 2, 0x79beeau32)).to_equal(true)
+        expect(_near(px1, 96, 13, 6, 0x9eafbbu32)).to_equal(true)
+        val px4 = _render("", " dir=' rtl '", 4)
+        step("4x (2,28), (13,14), (17,23), (25,28) 111827")
+        expect(_near(px4, 384, 2, 28, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 13, 14, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 17, 23, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 25, 28, 0x111827u32)).to_equal(true)
+
+fn _page_auto(inner: text) -> text:
+    "<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div dir='rtl'><div class='label' dir='auto'>" + inner + "</div></div></body></html>"
+
+fn _render_auto(inner: text, k: i32) -> [u32]:
+    if k == 1:
+        return render_html_to_pixels_with_viewport(_page_auto(inner), 96, 32).pixel_data
+    simple_web_render_html_to_pixels_at_device_scale(_page_auto(inner), 96, 32, k)
+
+fn _label_direction_rtl(html: text) -> bool:
+    val nodes = parse_html(html)
+    val child_index = build_child_index(nodes)
+    val styles = compute_styles(nodes, extract_css_vw(html, 96, false), child_index, false, false)
+    var i = 0
+    while i < nodes.len():
+        if nodes[i].id_attr == "t":
+            return styles[i].direction_rtl
+        i = i + 1
+    false
+
+fn _same(a: [u32], b: [u32]) -> bool:
+    if a.len() != b.len(): return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]: return false
+        i = i + 1
+    true
+
+describe "HTML dir=auto takes the first strong character (Chrome 159)":
+    it "AC-6: dir=auto over ABC inside a dir=rtl parent is ltr (1x and 4x)":
+        # Chrome 159: A at x=0, the same ink as dir=' rtl ' (AC-5).
+        if not file_exists(SANS):
+            skip("rtl_dir_attr_align_start_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px1 = _render_auto("ABC", 1)
+        step("1x (2,4) 797d85, (10,2) 79beea, (13,6) 9eafbb")
+        expect(_near(px1, 96, 2, 4, 0x797d85u32)).to_equal(true)
+        expect(_near(px1, 96, 10, 2, 0x79beeau32)).to_equal(true)
+        expect(_near(px1, 96, 13, 6, 0x9eafbbu32)).to_equal(true)
+        val px4 = _render_auto("ABC", 4)
+        step("4x (2,28), (13,14), (17,23), (25,28) 111827")
+        expect(_near(px4, 384, 2, 28, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 13, 14, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 17, 23, 0x111827u32)).to_equal(true)
+        expect(_near(px4, 384, 25, 28, 0x111827u32)).to_equal(true)
+
+    it "AC-7: dir=auto with a leading Hebrew letter resolves rtl like dir=rtl (1x and 4x)":
+        if not file_exists(SANS):
+            skip("rtl_dir_attr_align_start_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val he = "\u{5D0}\u{5D1} AB"
+        val rtl1 = render_html_to_pixels_with_viewport("<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div class='label' dir='rtl'>" + he + "</div></body></html>", 96, 32).pixel_data
+        expect(_same(_render_auto(he, 1), rtl1)).to_equal(true)
+        # No strong character (digits, punctuation) is ltr, not the rtl parent.
+        val plain = render_html_to_pixels_with_viewport("<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div class='label'>12 -</div></body></html>", 96, 32).pixel_data
+        expect(_same(_render_auto("12 -", 1), plain)).to_equal(true)
+
+    it "AC-8: dir=auto skips nested dir=ltr/rtl/auto, <bdi>, and <textarea> subtrees (HTML 3.2.6.1)":
+        val he = "\u{5D0}\u{5D1}"
+        val skip_dir_rtl = "<div id='t' dir='auto'><span dir='rtl'>" + he + "</span>ABC</div>"
+        val skip_dir_ltr = "<div id='t' dir='auto'><span dir='ltr'>AB</span>" + he + "</div>"
+        val skip_dir_auto = "<div id='t' dir='auto'><span dir='auto'><b>" + he + "</b></span>ABC</div>"
+        val skip_bdi = "<div id='t' dir='auto'><bdi><span>" + he + "</span></bdi>ABC</div>"
+        val skip_textarea = "<div id='t' dir='auto'><textarea>" + he + "</textarea>ABC</div>"
+        val invalid_dir = "<div id='t' dir='auto'><span dir=' rtl '>" + he + "</span>ABC</div>"
+        expect(_label_direction_rtl(skip_dir_rtl)).to_equal(false)
+        expect(_label_direction_rtl(skip_dir_ltr)).to_equal(true)
+        expect(_label_direction_rtl(skip_dir_auto)).to_equal(false)
+        expect(_label_direction_rtl(skip_bdi)).to_equal(false)
+        expect(_label_direction_rtl(skip_textarea)).to_equal(false)
+        expect(_label_direction_rtl(invalid_dir)).to_equal(true)
+        if not file_exists(SANS):
+            return
+        val auto_bdi = _render_auto("<bdi>" + he + "</bdi>ABC", 1)
+        val ltr_bdi = render_html_to_pixels_with_viewport("<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div class='label' dir='ltr'><bdi>" + he + "</bdi>ABC</div></body></html>", 96, 32).pixel_data
+        expect(_same(auto_bdi, ltr_bdi)).to_equal(true)
+        val auto_nested = _render_auto("<span dir='ltr'>AB</span>" + he, 1)
+        val rtl_nested = render_html_to_pixels_with_viewport("<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div class='label' dir='rtl'><span dir='ltr'>AB</span>" + he + "</div></body></html>", 96, 32).pixel_data
+        expect(_same(auto_nested, rtl_nested)).to_equal(true)

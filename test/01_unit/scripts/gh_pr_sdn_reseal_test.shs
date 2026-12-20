@@ -1,0 +1,87 @@
+#!/bin/sh
+# Compare the complete output tree against independently staged sidecars.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+. "$root/scripts/check/sdn-seal-lib.shs"
+sed -n '/^reseal_tree() (/p; /^reseal_tree() (/,$ { /^reseal_tree() (/d; p; /^)/q; }' "$root/scripts/vcs/gh-pr-sdn-sync.shs" >"$tmp/reseal"
+. "$tmp/reseal"
+mkdir "$tmp/repo" "$tmp/bin"
+cd "$tmp/repo"
+git init -q
+git config core.autocrlf false
+mkdir -p config/check data
+policy=config/check/sdn_seal_policy.sdn
+printf 'seal_policy |glob, algo|\n    *.sdn, xxh3\n' >"$policy"
+# Empty blobs, no final newline, embedded NUL, prefix collisions and spaces.
+: >data/empty.sdn
+printf 'raw\000bytes' >data/a.sdn
+printf 'tail' >'data/space name.sdn'
+echo preserve >data/a.other.xxh3_0000000000000000.csm
+echo preserve >data/a.notes.csm
+echo 'data/deleted.sdn' >"$tmp/list"
+for file in data/*.sdn; do
+    echo "$file" >>"$tmp/list"
+    hex=$(csm_hash_hex xxh3 "$file")
+    : >"${file%.sdn}.xxh3_$hex.csm"
+done
+i=0
+while [ "$i" -lt 2493 ]; do
+    i=$((i + 1))
+    : >"data/item$i.sdn"
+    : >"data/item$i.xxh3_$CSM_KAT_XXH3_EMPTY.csm"
+    echo "data/item$i.sdn" >>"$tmp/list"
+done
+# reseal_tree keeps an existing seal's bytes and writes the csm_anchor line
+# into a seal it creates (67a0c4adde3); item123's seal is the one it recreates.
+csm_anchor_rel data/item123.sdn >"data/item123.xxh3_$CSM_KAT_XXH3_EMPTY.csm"
+git add -A
+expected=$(git write-tree)
+: >data/a.crc32_deadbeef.csm
+: >data/a.xxh3_0000000000000000.csm
+rm "data/item123.xxh3_$CSM_KAT_XXH3_EMPTY.csm"
+git add -A
+before=$(git write-tree)
+echo dirty >data/a.sdn
+export REAL_GIT=$(command -v git) TRACE="$tmp/calls"
+cat >"$tmp/bin/git" <<'GIT'
+#!/bin/sh
+echo "$1" >>"$TRACE"
+[ "$1" != "${FAULT:-}" ] || exit 9
+exec "$REAL_GIT" "$@"
+GIT
+chmod +x "$tmp/bin/git"
+export PATH="$tmp/bin:$PATH"
+actual=$(reseal_tree "$before" "$tmp/list" "$tmp")
+[ "$actual" = "$expected" ] || { git diff --stat "$expected" "$actual" | head; exit 1; }
+calls=$(wc -l <"$TRACE")
+[ "$(grep -c '^update-index$' "$TRACE")" -eq 1 ]
+if command -v perl >/dev/null 2>&1; then [ "$calls" -le 10 ]; fi
+[ "$(git write-tree)" = "$before" ]
+[ "$(cat data/a.sdn)" = dirty ]
+for fault in cat-file update-index; do
+    if FAULT=$fault reseal_tree "$before" "$tmp/list" "$tmp" >/dev/null; then
+        echo "FAIL: ignored $fault error" >&2
+        exit 1
+    fi
+done
+
+# Ordered suffix policy and CRLF normalization with a different algorithm.
+printf '    space*.sdn, crc32\n    *.sdn, xxh3\n' >"$policy"
+printf '123456789\r' >'data/space name.sdn'
+printf '%s\n' 'data/space name.sdn' data/empty.sdn >"$tmp/mixed"
+git add "$policy" 'data/space name.sdn'
+mixed=$(git write-tree)
+rm data/space*.csm
+csm_anchor_rel 'data/space name.sdn' >'data/space name.crc32_cbf43926.csm'
+git add -A -- data/space*.csm
+git add -u -- data/space*.sdn
+git add -u -- 'data/space*.csm'
+[ "$(reseal_tree "$mixed" "$tmp/mixed" "$tmp")" = "$(git write-tree)" ]
+# Exercise the small raw-blob fallback without depending on host packages.
+sed 's/if command -v perl .*; then/if false; then/' "$tmp/reseal" >"$tmp/fallback"
+. "$tmp/fallback"
+[ "$(reseal_tree "$mixed" "$tmp/mixed" "$tmp")" = "$(git write-tree)" ]
+echo "PASS — 2496 sealed rows in $calls Git calls, mixed policy, private index and failure controls"

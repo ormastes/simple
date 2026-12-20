@@ -1,0 +1,152 @@
+"""Exercise the real seven-export prepared Tile binding without CUDA submission."""
+
+use common.kernel_plugin.ids.{KpfDigest256, KpfId128}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.tile_aot_admission_v1.*
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.processing.tile_aot_binding_v1.*
+use std.gc_async_mut.processing.tile_aot_call_v1.{ProcessingTileAotCallOutcomeV1, ProcessingTileAotInvocationV1}
+use std.nogc_sync_mut.composition.abi_digest.{simple_abi_digest_parse_hex_v1}
+use std.nogc_sync_mut.composition.environment_variants.artifact_admission_v1.*
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.*
+use std.nogc_sync_mut.composition.environment_variants.publication_admission_v1.*
+use std.nogc_sync_mut.composition.environment_variants.receipt_v1.*
+use std.nogc_sync_mut.composition.environment_variants.signed_native_publication_v1.{environment_signed_native_binding_evidence_v1}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.kernel_plugin.generation.{KpfGenerationTable}
+use std.nogc_sync_mut.kernel_plugin.status.{KpfSyncStatus}
+use std.nogc_sync_mut.sffi.admission.{SFFI_ADMISSION_MAX_TEXT, SffiAdmissionTrustRootV1, SffiExpectedNativeImageV1, SffiSignedNativeDeploymentV1}
+use std.nogc_sync_mut.sffi.dynlib_generation_v1.{DynlibGenerationHostV1}
+
+fn d(value: u64) -> EnvironmentDigest256V1:
+    EnvironmentDigest256V1(w0: value, w1: 0u64, w2: 0u64, w3: 0u64)
+
+pub fn image_from(prefix: text) -> SffiSignedNativeDeploymentV1:
+    val path = file_read_regular_no_follow_bounded("image.path", 4096).unwrap().trim()
+    val manifest = prefix + ".tsv"
+    val evidence = file_read_regular_no_follow_bounded(manifest, SFFI_ADMISSION_MAX_TEXT).unwrap()
+    SffiSignedNativeDeploymentV1(path: path, evidence: evidence,
+        signature: file_read_regular_no_follow_bounded_bytes(prefix + ".sig", 64).unwrap(),
+        expected: SffiExpectedNativeImageV1(provider_identity: "test.tile-aot.cublas",
+            target_identity: "linux-aarch64-cuda-sm121", artifact_sha256: file_hash_sha256(path).unwrap(),
+            abi_registry_sha256: file_hash_sha256("abi.tsv").unwrap(),
+            signed_evidence_sha256: file_hash_sha256(manifest).unwrap(),
+            verification_report_sha256: file_hash_sha256("report.sdn").unwrap()))
+
+pub fn deployment(image: SffiSignedNativeDeploymentV1) -> ProcessingTileAotDeploymentV1:
+    val decoded = simple_abi_digest_parse_hex_v1(image.expected.artifact_sha256).value
+    val digest = EnvironmentDigest256V1(w0: decoded.w0, w1: decoded.w1, w2: decoded.w2, w3: decoded.w3)
+    val identity = EnvironmentVariantReceiptIdentityV1(provider_identity: d(1u64), variant_identity: d(2u64),
+        artifact_digest: digest, environment_identity: d(4u64), environment_generation: 7u64, provider_generation: 11u64)
+    var receipt = environment_variant_receipt_create_v1(identity).unwrap()
+    receipt = environment_variant_receipt_metadata_validate_v1(receipt, identity, d(30u64)).unwrap()
+    receipt = environment_variant_receipt_self_check_v1(receipt, identity, d(31u64)).unwrap()
+    # The fixture runner checks all listed dependency bytes before launch.
+    val closure = simple_abi_digest_parse_hex_v1(file_hash_sha256("dependencies.sha256").unwrap()).value
+    val dependencies = EnvironmentDigest256V1(w0: closure.w0, w1: closure.w1, w2: closure.w2, w3: closure.w3)
+    val verification = environment_signed_native_binding_evidence_v1(identity.provider_identity,
+        identity.variant_identity, digest, dependencies, image.expected.signed_evidence_sha256).unwrap()
+    val trust = ArtifactTrustVerificationReceiptV1(descriptor_size: ENV_ARTIFACT_TRUST_RECEIPT_BYTES_V1,
+        schema_version: ENV_VARIANT_SCHEMA_V1, authentication_status: ENV_ARTIFACT_TRUST_AUTHENTICATED_V1,
+        receipt_identity: d(5u64), artifact_digest: digest, trust_policy_digest: d(6u64),
+        verifier_identity: d(7u64), verifier_generation: 12u64, verification_evidence_digest: verification)
+    val artifact = PublicationArtifactEvidenceV1(provider_identity: identity.provider_identity,
+        variant_identity: identity.variant_identity, artifact_digest: digest, provider_generation: 11u64,
+        observed_artifact_digest: digest, required_trust_policy_digest: d(6u64), required_verifier_identity: d(7u64),
+        minimum_verifier_generation: 12u64, trust_receipt: trust)
+    val selected = EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)
+    val plan = BindingPlanV1(descriptor_size: 224u32, schema_version: ENV_VARIANT_SCHEMA_V1,
+        plan_digest: d(20u64), environment_identity: identity.environment_identity,
+        environment_generation: 7u64, catalog_digest: d(21u64), catalog_generation: 1u64,
+        policy_digest: d(22u64), dependency_lock_digest: d(23u64), publication_generation: 1u64,
+        facet_bindings: selected, selected_variant_identities: selected,
+        rejections: EnvironmentArenaRangeV1(offset: 0u32, count: 0u32))
+    val publication = EnvironmentPublicationAdmissionV1(schema_version: ENV_PUBLICATION_ADMISSION_SCHEMA_V1,
+        plan: plan, root_provider_identity: identity.provider_identity, root_variant_identity: identity.variant_identity,
+        dependency_closure_digest: dependencies, admitted_artifacts: [artifact])
+    val capability = ProcessingTileAotCapabilityV1(schema_version: 1u32, producer_identity: image.expected.provider_identity,
+        target_identity: image.expected.target_identity, operation: ProcessingTileAotOperationV1.F16F16F32GemmWithRelu,
+        layout: ProcessingTileAotLayoutV1.CompactRowMajor, numerics: ProcessingTileAotNumericsV1.IntegralF32AnyOrder,
+        zero: ProcessingTileAotZeroV1.CanonicalPositive, tile_rows: 64, tile_cols: 64, inner_step: 32,
+        max_rows: 32768, max_cols: 32768, max_depth: 32768, prepared_executor: true)
+    ProcessingTileAotDeploymentV1(receipt: receipt, identity: identity, publication: publication,
+        image: image, capability: capability)
+
+pub fn check_missing(prefix: text, symbol: text, request: ProcessingTileGemmIr,
+        root: SffiAdmissionTrustRootV1, host: DynlibGenerationHostV1,
+        provider: KpfId128, composition: KpfDigest256):
+    val refused = unsafe(capabilities: [ffi]):
+        processing_prepare_tile_aot_binding_v1(ProcessingBackendProfile.CudaStrict, request,
+            deployment(image_from(prefix)), [root], host, provider, composition, 1u64)
+    match refused:
+        case Err(reason):
+            if reason != "E-SFFI-003: required signed symbol absent: {symbol}":
+                panic("wrong signed prepared refusal: {reason}")
+        case Ok(_):
+            panic("signed prepared image published without {symbol}")
+    assert(host.entries.len() == 0)
+
+pub fn fixture_require_bound(attempt: ProcessingTileAotBindAttemptV1) -> ProcessingTileAotInvocationV1:
+    match attempt:
+        case ProcessingTileAotBindAttemptV1.Bound(invocation): return invocation
+        case ProcessingTileAotBindAttemptV1.Refused(reason):
+            panic("signed prepared image admission refused: {reason}")
+        case ProcessingTileAotBindAttemptV1.Retained(cleanup, reason):
+            val retired = unsafe(capabilities: [ffi]):
+                processing_retry_tile_aot_bind_cleanup_v1(cleanup)
+            if not retired:
+                # Stop the isolated fixture with the candidate still quarantined.
+                # Binding never accepted device work.
+                panic("signed prepared image rollback still retained: {reason}")
+            panic("signed prepared image admission failed after rollback: {reason}")
+
+fn main() -> i32:
+    val root = SffiAdmissionTrustRootV1.create("tile-relu-fixture",
+        file_read_regular_no_follow_bounded_bytes("deployer.pub", 32).unwrap()).unwrap()
+    val host = DynlibGenerationHostV1.create(KpfGenerationTable.create(4u32, 4u32))
+    val provider = KpfId128(hi: 1u64, lo: 2u64)
+    val composition = KpfDigest256(w0: 1u64, w1: 2u64, w2: 3u64, w3: 4u64)
+    val left = ProcessingTileF16View(values: [0x3c00u16, 0x4200u16, 0xc000u16],
+        rows: 3, cols: 1, offset: 0, row_stride: 1)
+    val right = ProcessingTileF16View(values: [0x4000u16], rows: 1, cols: 1, offset: 0, row_stride: 1)
+    val request = ProcessingTileGemmIr(left: left, right: right, tile_rows: 64, tile_cols: 64, inner_step: 32, relu: true)
+    check_missing("missing-prepare", "rt_tile_aot_executor_prepare_v1", request, root, host, provider, composition)
+    check_missing("missing-retire", "rt_tile_aot_executor_retire_v1", request, root, host, provider, composition)
+    check_missing("missing-begin-capture", "rt_tile_aot_executor_begin_capture_v1", request, root, host, provider, composition)
+
+    val chosen = deployment(image_from("complete"))
+    val bound = unsafe(capabilities: [ffi, raw_ptr]):
+        processing_prepare_tile_aot_invocation_v1(ProcessingBackendProfile.CudaStrict, request,
+            chosen, [root], host, provider, composition, 1u64)
+    var invocation = fixture_require_bound(bound)
+    val generation = invocation.lease.generation
+    val mapped = host.table.view(generation)
+    assert(mapped.status == KpfSyncStatus.Ok and mapped.active and mapped.pin_count == 1u32)
+    assert(invocation.validate(request) == "ok" and invocation.capability.prepared_executor)
+    assert(invocation.prepare_address > 0 and invocation.retire_address > 0)
+    assert(not invocation.needs_native_retirement())
+    # A genuine signed image is still unprepared. This must stop before
+    # invoking any CUDA callback, even when the caller has device-looking data.
+    val outcome = unsafe(capabilities: [ffi, raw_ptr]):
+        invocation.submit(request, 1, 2, 3, 4, 1)
+    match outcome:
+        case ProcessingTileAotCallOutcomeV1.Rejected(reason):
+            assert(reason == "tile-aot-executor-preparation-changed")
+        case _:
+            panic("unprepared signed image accepted submission")
+    val too_wide = ProcessingTileF16View(values: [], rows: 1, cols: 2147483648,
+        offset: 0, row_stride: 2147483648)
+    val malformed = ProcessingTileGemmIr(left: left, right: too_wide,
+        tile_rows: 64, tile_cols: 64, inner_step: 32, relu: true)
+    val rejected = unsafe(capabilities: [ffi, raw_ptr]):
+        invocation.submit(malformed, 1, 2, 3, 4, 1)
+    match rejected:
+        case ProcessingTileAotCallOutcomeV1.Rejected(reason):
+            assert(reason == "tile-aot-executor-shape-unsupported")
+        case _:
+            panic("oversized signed GEMM wire dimension accepted")
+    assert(invocation.retire())
+    assert(invocation.validate(request) == "tile-aot-generation-retired")
+    assert(host.table.view(generation).status == KpfSyncStatus.StaleHandle)
+    print("PASS signed prepared cuBLAS binding, omission refusals, cold submission refusal, and generation retirement")
+    0

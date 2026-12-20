@@ -1,0 +1,82 @@
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for case_none_on_scalar_subject_silent_2026-11-03:
+verifies that `case None` on non-Option scalar subjects defaults to a fatal
+(non-recovered) HIR lowering error, while `SIMPLE_CASE_NONE_SCALAR=warn`
+downgrades to a recovered warning (overridden back to fatal by critical/verified
+safety profiles) and Option subjects emit zero diagnostics.
+"""
+
+# @tag: system, compiler, hir, match
+
+use std.spec
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+
+val CODE: text = "W-MATCH-NONE-SCALAR"
+
+fn lower_scalar_case_none(param_ty: text, arms: text, mode: text, profile: text) -> (i64, bool, bool):
+    val saved_mode = env_get("SIMPLE_CASE_NONE_SCALAR")
+    val saved_profile = env_get("SIMPLE_SAFETY_PROFILE")
+    val _a = env_set("SIMPLE_CASE_NONE_SCALAR", mode)
+    val _b = env_set("SIMPLE_SAFETY_PROFILE", profile)
+    val src = "fn f(s: " + param_ty + ") -> i64:\n    val x = match s:\n" + arms + "    x\n"
+    val parsed = parse_full_frontend(src, "testdata/case_none_prev.spl", "case_none_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/case_none_prev.spl")
+    val _hir = hir_lowering.lower_module(parsed)
+    var count = 0
+    var saw_error_prefix = false
+    var saw_recovered = false
+    var i = 0
+    while i < hir_lowering.diagnostic_messages.len():
+        val msg = hir_lowering.diagnostic_messages[i]
+        if msg.contains(CODE):
+            count = count + 1
+            if msg.contains("HIR lowering error"):
+                saw_error_prefix = true
+            if i < hir_lowering.diagnostic_recovered.len() and hir_lowering.diagnostic_recovered[i]:
+                saw_recovered = true
+        i = i + 1
+    val _c = env_set("SIMPLE_CASE_NONE_SCALAR", saved_mode)
+    val _d = env_set("SIMPLE_SAFETY_PROFILE", saved_profile)
+    (count, saw_error_prefix, saw_recovered)
+
+val INT_ARMS: text = "        case 1:\n            10\n        case None:\n            0\n"
+val FLOAT_ARMS: text = "        case 1.0:\n            10\n        case None:\n            0\n"
+val CHAR_ARMS: text = "        case 'a':\n            10\n        case None:\n            0\n"
+val OPT_ARMS: text = "        case Some(v):\n            v\n        case None:\n            0\n"
+
+describe "case None scalar fatal error default":
+    it "fails fatally by default for i64, f64, and char subjects":
+        val r_i64 = lower_scalar_case_none("i64", INT_ARMS, "", "")
+        expect(r_i64[0]).to_equal(1)
+        expect(r_i64[1]).to_be(true)
+        expect(r_i64[2]).to_be(false)
+
+        val r_f64 = lower_scalar_case_none("f64", FLOAT_ARMS, "", "")
+        expect(r_f64[0]).to_equal(1)
+        expect(r_f64[1]).to_be(true)
+        expect(r_f64[2]).to_be(false)
+
+        val r_char = lower_scalar_case_none("char", CHAR_ARMS, "", "")
+        expect(r_char[0]).to_equal(1)
+        expect(r_char[1]).to_be(true)
+        expect(r_char[2]).to_be(false)
+
+    it "allows explicit warn opt-down unless safety profile is critical or verified":
+        val r_warn = lower_scalar_case_none("i64", INT_ARMS, "warn", "")
+        expect(r_warn[0]).to_equal(1)
+        expect(r_warn[1]).to_be(false)
+        expect(r_warn[2]).to_be(true)
+
+        val r_crit = lower_scalar_case_none("i64", INT_ARMS, "warn", "critical")
+        expect(r_crit[0]).to_equal(1)
+        expect(r_crit[1]).to_be(true)
+        expect(r_crit[2]).to_be(false)
+
+    it "never flags Option<T> subjects":
+        val r_opt = lower_scalar_case_none("i64?", OPT_ARMS, "", "")
+        expect(r_opt[0]).to_equal(0)

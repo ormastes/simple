@@ -1,0 +1,170 @@
+# @cover src/compiler/90.tools/lint/_LintMain/gpu_2d_perf_lints.spl
+# @req NFR-2DP-001
+"""
+# G2DP: where the 2D/GPU per-frame cost lint must stay quiet, and how it parses
+
+**Requirements:** doc/02_requirements/nfr/engine2d_vulkan_2d_perf.md NFR-2DP-001
+**Research:** doc/01_research/local/2d_rendering_perf_dma_alignment_soa_async.md
+**Plan:** N/A
+**Architecture:** N/A
+**Design:** doc/05_design/compiler/simd/simd_lint_design.md (line-oriented lint style)
+**Sibling:** test/01_unit/compiler/lint/gpu_2d_perf_spec.spl (the shapes the rule exists for)
+
+## Purpose and audience
+
+The sibling spec proves the rule fires on the three measured shapes. A lint that
+cries wolf gets switched off, so this spec pins the other half: the text shapes
+that resemble a tuple-with-array return, an element copy or a 1x1 draw but are
+not one, plus how the line walker opens and closes loops. Audience: compiler
+tooling maintainers tuning the heuristics.
+
+Each scenario feeds one signature, one assignment line or one small fixture to
+the real parser helpers and states the exact verdict.
+"""
+use std.spec.*
+use compiler.tools.lint._LintMain.gpu_2d_perf_lints.{gpu_2d_perf_codes, gpu_2d_perf_in_scope, lint_gpu_2d_perf_lines, _g2d_return_type, _g2d_tuple_carries_array, _g2d_copy_loop_pair, _g2d_indent, _g2d_is_unit_draw}
+
+const LANE: text = "src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl"
+
+describe "return type extraction":
+    it "reads the type after the arrow for every function header kind":
+        # @req NFR-2DP-001
+        # oracle: a header may be fn, pub fn, me or an annotation line; all carry a return type
+        step("fn, pub fn, me and an annotation prefix")
+        expect(_g2d_return_type("fn f() -> ([u8], i64):")).to_equal("([u8], i64)")
+        expect(_g2d_return_type("pub fn f() -> ([u8], i64):")).to_equal("([u8], i64)")
+        expect(_g2d_return_type("me f() -> ([u8], i64):")).to_equal("([u8], i64)")
+        expect(_g2d_return_type("@allow(gpu_2d_perf) fn f() -> ([u8], i64):")).to_equal("([u8], i64)")
+
+    it "treats any line that merely starts with fn as a header":
+        # @req NFR-2DP-001
+        # oracle: the guard is a prefix test, so `fn(` style text reaches the arrow search
+        step("Feed a header whose first token is fn( rather than fn ")
+        expect(_g2d_return_type("fn(x) -> ([u8], i64)")).to_equal("([u8], i64)")
+
+    it "returns empty for non-headers and for headers without an arrow":
+        # @req NFR-2DP-001
+        step("a plain statement, a header with no return type")
+        expect(_g2d_return_type("val x = 1")).to_equal("")
+        expect(_g2d_return_type("fn f():")).to_equal("")
+
+    it "strips every trailing colon and tolerates an empty type":
+        # @req NFR-2DP-001
+        # oracle: the colon loop must stop at an empty remainder instead of reading before the text
+        step("Strip a doubled colon, then a colon-only remainder")
+        expect(_g2d_return_type("fn f() -> i64::")).to_equal("i64")
+        expect(_g2d_return_type("fn f() -> :")).to_equal("")
+
+describe "tuple-carries-array predicate":
+    it "accepts only a closed tuple containing an array":
+        # @req NFR-2DP-001
+        step("closed tuple with array, scalar tuple, bare array, unclosed tuple")
+        expect(_g2d_tuple_carries_array("([u32], i64)")).to_equal(true)
+        expect(_g2d_tuple_carries_array("(i64, i64)")).to_equal(false)
+        expect(_g2d_tuple_carries_array("[u32]")).to_equal(false)
+        expect(_g2d_tuple_carries_array("([u32], i64")).to_equal(false)
+
+describe "copy-loop pair parser":
+    it "reports the destination and source containers of a same-index copy":
+        # @req NFR-2DP-001
+        step("Parse a plain and an offset-index copy")
+        expect(_g2d_copy_loop_pair("copy[i] = self.host_buf[i]")).to_equal("copy = self.host_buf")
+        expect(_g2d_copy_loop_pair("a[i + 1] = b[i + 1]")).to_equal("a = b")
+
+    it "returns empty when the line is not an element assignment":
+        # @req NFR-2DP-001
+        step("no `] = `, a right side that is not an index, a right side with no bracket")
+        expect(_g2d_copy_loop_pair("val x = 1")).to_equal("")
+        expect(_g2d_copy_loop_pair("dst[i] = x + 1")).to_equal("")
+        expect(_g2d_copy_loop_pair("dst[i] = f(x)")).to_equal("")
+
+    it "returns empty when a bracket is missing on either side":
+        # @req NFR-2DP-001
+        # oracle: `x] = y]` satisfies the `] = ` and `]` tests but has no opening bracket on a side
+        expect(_g2d_copy_loop_pair("x] = y[i]")).to_equal("")
+        expect(_g2d_copy_loop_pair("x[i] = y]")).to_equal("")
+
+    it "returns empty when a container name is missing or both sides name the same one":
+        # @req NFR-2DP-001
+        step("empty destination, empty source, in-place self copy")
+        expect(_g2d_copy_loop_pair("[i] = src[i]")).to_equal("")
+        expect(_g2d_copy_loop_pair("dst[i] = [i]")).to_equal("")
+        expect(_g2d_copy_loop_pair("a[i] = a[i]")).to_equal("")
+
+    it "returns empty for an empty or differing index, and for a literal digit index":
+        # @req NFR-2DP-001
+        step("empty index, different index, single-digit literal, multi-digit literal")
+        expect(_g2d_copy_loop_pair("dst[] = src[]")).to_equal("")
+        expect(_g2d_copy_loop_pair("dst[i] = src[j]")).to_equal("")
+        expect(_g2d_copy_loop_pair("dst[7] = src[7]")).to_equal("")
+        expect(_g2d_copy_loop_pair("dst[10] = src[10]")).to_equal("")
+
+    it "still reports an index that sorts below the digits":
+        # @req NFR-2DP-001
+        # oracle: only an index starting in 0..9 is treated as a constant; -1 and (i) are expressions
+        step("Parse negative and parenthesised indexes")
+        expect(_g2d_copy_loop_pair("dst[-1] = src[-1]")).to_equal("dst = src")
+        expect(_g2d_copy_loop_pair("dst[(i)] = src[(i)]")).to_equal("dst = src")
+
+describe "indent and unit-draw helpers":
+    it "counts leading spaces only":
+        # @req NFR-2DP-001
+        step("indented text, unindented text, an all-space line, a tab")
+        # oracle: indent is the count of leading space characters only; a tab is not a space
+        expect(_g2d_indent("    x")).to_equal(4)
+        expect(_g2d_indent("x")).to_equal(0)
+        expect(_g2d_indent("   ")).to_equal(3)
+        expect(_g2d_indent("\tx")).to_equal(0)
+
+    it "recognises a 1x1 draw_rect_filled and nothing else":
+        # @req NFR-2DP-001
+        step("the 1x1 form, a wider run, a different call with the same arguments")
+        expect(_g2d_is_unit_draw("core.draw_rect_filled(x, y, 1, 1, c)")).to_equal(true)
+        expect(_g2d_is_unit_draw("core.draw_rect_filled(x, y, w, 1, c)")).to_equal(false)
+        expect(_g2d_is_unit_draw("core.draw_pixel(x, y, 1, 1, c)")).to_equal(false)
+
+describe "line walker":
+    it "ignores blank lines and comments":
+        # @req NFR-2DP-001
+        step("Feed blanks and commented-out offending lines")
+        val lines = ["", "# fn f() -> ([u8], i64):", "    ", "# dst[i] = src[i]"]
+        # oracle: blank lines and comments never open a loop or match a rule, so zero findings
+        expect(lint_gpu_2d_perf_lines(LANE, lines).len()).to_equal(0)
+
+    it "flags a 1x1 draw in a for loop and stops flagging after the loop ends":
+        # @req NFR-2DP-001
+        step("draw inside the for body, same draw after the dedent")
+        val src = "fn f(core: B, n: i32):\n    for i in 0..n:\n        core.draw_rect_filled(i, 0, 1, 1, 0)\n    core.draw_rect_filled(0, 0, 1, 1, 0)\n"
+        expect(gpu_2d_perf_codes(LANE, src)).to_equal(["G2DP003"])
+
+    it "keeps the outer loop open across a nested loop":
+        # @req NFR-2DP-001
+        # oracle: the inner loop must not replace the outer indent, so a draw after the inner loop is still in the outer one
+        step("Draw after an inner loop closes inside an outer while")
+        val src = "fn f(core: B, n: i32):\n    while n > 0:\n        for j in 0..n:\n            pass\n        core.draw_rect_filled(0, 0, 1, 1, 0)\n"
+        expect(gpu_2d_perf_codes(LANE, src)).to_equal(["G2DP003"])
+
+    it "reports nothing for a header whose return type is a plain scalar":
+        # @req NFR-2DP-001
+        step("scalar and bare-array return types reach the tuple predicate and are rejected")
+        expect(gpu_2d_perf_codes(LANE, "fn f() -> i64:\n")).to_equal([])
+        expect(gpu_2d_perf_codes(LANE, "fn f() -> [u32]:\n")).to_equal([])
+
+    it "returns nothing outside the lane even for offending text":
+        # @req NFR-2DP-001
+        step("same offending lines under a non-lane path")
+        val lines = ["fn f() -> ([u8], i64):", "dst[i] = src[i]"]
+        # oracle: scope gating returns before any line is read, so zero findings
+        expect(lint_gpu_2d_perf_lines("src/app/cli/main.spl", lines).len()).to_equal(0)
+        expect(gpu_2d_perf_in_scope("src/lib/common/ui/x.spl")).to_equal(true)
+        expect(gpu_2d_perf_in_scope("src/lib/nogc_sync_mut/gpu/x.spl")).to_equal(true)
+
+    it "reports the three codes with one-based line numbers":
+        # @req NFR-2DP-001
+        step("one fixture that triggers G2DP001, G2DP002 and G2DP003")
+        val lines = ["fn f(c: B) -> ([u8], i64):", "    while true:", "        dst[i] = src[i]", "        c.draw_rect_filled(0, 0, 1, 1, 0)"]
+        val ws = lint_gpu_2d_perf_lines(LANE, lines)
+        var summary: [text] = []
+        for w in ws:
+            summary.push("{w.code}@{w.line}")
+        expect(summary).to_equal(["G2DP001@1", "G2DP002@3", "G2DP003@4"])

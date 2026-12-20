@@ -1,0 +1,140 @@
+#!/bin/sh
+# Phase 2/3 LLVM 23.1.1 provisioning, dispatched on host_os (merged from the
+# per-OS install-linux-/install-macos-phase23-llvm23.shs twins).
+#  linux: immutable official Linux X64 release; archive cache is rehashed before use.
+#  macos: refresh the runner image's Homebrew metadata, then admit only reviewed bottles.
+#   Bottle authority: Homebrew/homebrew-core@7383a810b541351e197e114b3de06490b5357dbc
+#   Formula/l/{llvm,lld}.rb; arm64_sequoia is the macos-15 runner platform.
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+fail() { echo "LLVM provisioning: $*" >&2; exit 1; }
+
+_install_linux() {
+    asset=LLVM-23.1.1-Linux-X64.tar.xz
+    required_sha=832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c
+    required_size=2014958380
+    [ "$(host_os):$(host_arch)" = linux:x86_64 ] || fail 'Linux x86_64 required'
+    prefix=${SIMPLE_LINUX_PHASE23_LLVM_PREFIX:?explicit installation prefix required}
+    case $prefix in /*) ;; *) fail 'absolute installation prefix required' ;; esac
+    [ ! -e "$prefix" ] || fail 'installation prefix already exists'
+    cache=${SIMPLE_LLVM23_ARCHIVE_CACHE:?explicit archive cache required}
+    case $cache in /*) ;; *) fail 'absolute archive cache required' ;; esac
+    mkdir -p "$cache" "$(dirname "$prefix")"
+    tmp=$(mktemp -d "$cache/.llvm-download.XXXXXX")
+    staging=""
+    trap 'rm -rf "$tmp"; [ -z "$staging" ] || rm -rf "$staging"' EXIT HUP INT TERM
+    archive=$cache/$asset
+    if [ ! -f "$archive" ]; then
+        available=$(df -Pk "$cache" | awk 'END {print $4}')
+        [ "$available" -ge 2097152 ] || fail 'insufficient disk for bounded release download'
+        # Limit only the downloader's output file, not extracted tool/library sizes.
+        (ulimit -f $(((required_size + 511) / 512));
+         gh release download llvmorg-23.1.1 --repo llvm/llvm-project --pattern "$asset" --dir "$tmp")
+        archive=$tmp/$asset
+    fi
+    [ "$(wc -c <"$archive" | tr -d ' ')" = "$required_size" ] || fail 'archive byte count differs from official asset'
+    actual_sha=$(host_sha256_file "$archive") || fail 'unable to compute archive sha256'
+    [ "$actual_sha" = "$required_sha" ] || fail 'archive digest differs from admitted release'
+    # Inspect only the authenticated archive. Account for expanded files before use.
+    tar -tvJf "$archive" >"$tmp/archive-list"
+    expanded_kib=$(awk '{if ($3 ~ /^[0-9]+$/) n += $3} END {printf "%.0f\n", (n + 1023) / 1024}' "$tmp/archive-list")
+    [ "$expanded_kib" -gt 0 ] || fail 'archive has no file-size manifest'
+    available=$(df -Pk "$(dirname "$prefix")" | awk 'END {print $4}')
+    [ "$available" -ge $((expanded_kib + 1048576)) ] || fail "insufficient disk for expanded release: ${expanded_kib} KiB plus reserve"
+    staging=$(mktemp -d "$(dirname "$prefix")/.llvm-install.XXXXXX")
+    tar -xJf "$archive" --strip-components=1 -C "$staging"
+    [ -x "$staging/bin/llvm-config" ] || fail 'authenticated archive lacks llvm-config'
+    [ -f "$staging/lib/libPolly.a" ] || fail 'authenticated archive lacks static Polly'
+    [ -f "$staging/lib/libPollyISL.a" ] || fail 'authenticated archive lacks static PollyISL'
+    set -- "$staging"/lib/libLLVM*.a
+    [ -f "$1" ] || fail 'authenticated archive lacks static LLVM libraries'
+    # The official tarball's lld/ld.lld is linked against ICU 70 (jammy); on newer
+    # distros (e.g. Ubuntu 24.04 noble) it cannot run and fails at first link.
+    # Execute it now and fail closed. Nothing is auto-installed.
+    lld_rc=0
+    "$staging/bin/ld.lld" --version >/dev/null 2>"$tmp/lld-err" || lld_rc=$?
+    if [ "$lld_rc" -ne 0 ]; then
+        missing=""
+        if command -v ldd >/dev/null 2>&1; then
+            if ! ldd "$staging/bin/ld.lld" >"$tmp/ldd-out" 2>&1; then :; fi
+            missing=$(awk '/not found/' "$tmp/ldd-out")
+        fi
+        [ -n "$missing" ] || missing=$(cat "$tmp/lld-err")
+        fail "ld.lld cannot run (exit $lld_rc); missing shared library: ${missing:-unknown}. The official tarball links ICU 70 (libicui18n.so.70, a jammy library). Remediation: provide ICU 70 libs (e.g. under /usr/local/lib/icu70), add that dir to /etc/ld.so.conf.d/icu70.conf and run ldconfig, then re-run."
+    fi
+    printf '%s\n' "$required_sha" >"$staging/.simple-llvm-release-sha256"
+    if [ "$archive" != "$cache/$asset" ]; then mv "$archive" "$cache/$asset"; fi
+    mv "$staging" "$prefix"
+    staging=""
+    printf 'installed_official_llvm=23.1.1 sha256=%s prefix=%s\n' "$required_sha" "$prefix"
+}
+
+_install_macos() {
+    core_commit=7383a810b541351e197e114b3de06490b5357dbc
+    [ "$(host_os):$(host_arch)" = macos:aarch64 ] || fail 'macOS arm64 required'
+    case $(sw_vers -productVersion) in 15.*) ;; *) fail 'macOS 15 required' ;; esac
+    [ "$(brew --prefix)" = /opt/homebrew ] || fail 'standard Homebrew prefix required'
+    available_kib=$(df -Pk /opt/homebrew | awk 'END {print $4}')
+    [ "$available_kib" -ge 6291456 ] || fail 'at least 6 GiB free disk required for bottles'
+
+    # GitHub runner images can disable auto-update and ship stale formula metadata.
+    # Update once explicitly, then prevent an implicit update between admission and install.
+    export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+    unset HOMEBREW_NO_INSTALL_UPGRADE HOMEBREW_FORCE_API_AUTO_UPDATE
+    brew update
+    # Formula API responses track current Homebrew/core and can move independently
+    # of the bottle authority above. Resolve formula metadata from the reviewed commit.
+    core_repo=$(brew --repo homebrew/core)
+    case $core_repo in /*) ;; *) fail 'Homebrew/core tap path must be absolute' ;; esac
+    git -C "$core_repo" fetch --depth=1 origin "$core_commit"
+    git -C "$core_repo" checkout --detach FETCH_HEAD
+    export HOMEBREW_NO_INSTALL_FROM_API=1
+    metadata=$(mktemp "${TMPDIR:-/tmp}/simple-llvm-bottles.XXXXXX")
+    trap 'rm -f "$metadata"' EXIT HUP INT TERM
+    brew info --json=v2 llvm lld >"$metadata"
+    ruby -rjson - "$metadata" <<'RUBY'
+metadata = JSON.parse(File.read(ARGV.fetch(0)))
+expected = {
+  'llvm' => [1, '4ca75cd24ea8f06f85ad16113dc274bbd2496e3330cb0765e69b142a39749876'],
+  'lld' => [0, '0a3b3975ef21e47f18f7c20823f3e927bf006d92483733bea8434cf8c981efe2']
+}
+formulae = metadata.fetch('formulae')
+abort 'expected exactly LLVM and LLD metadata' unless formulae.size == 2
+expected.each do |name, (revision, digest)|
+  matches = formulae.select { |f| f['name'] == name }
+  abort "missing or duplicate #{name} metadata" unless matches.size == 1
+  formula = matches.first
+  abort "unadmitted #{name} source/version" unless formula['tap'] == 'homebrew/core' &&
+    formula.dig('versions', 'stable') == '23.1.1' && formula['revision'] == revision
+  bottle = formula.dig('bottle', 'stable', 'files', 'arm64_sequoia')
+  abort "unadmitted #{name} bottle" unless bottle && bottle['sha256'] == digest &&
+    bottle['url'] == "https://ghcr.io/v2/homebrew/core/#{name}/blobs/sha256:#{digest}"
+  puts "admitted_bottle=#{name} version=23.1.1 revision=#{revision} sha256=#{digest}"
+end
+RUBY
+    # Bind installation to the admitted bytes, even if formula metadata later changes.
+    brew fetch --bottle-tag=arm64_sequoia llvm lld
+    for name in llvm lld; do
+        bottle=$(brew --cache --bottle-tag=arm64_sequoia "$name")
+        case $bottle in /*.tar.gz) ;; *) fail "invalid $name cache path" ;; esac
+        digest=$(ruby -rjson -e '
+          f = JSON.parse(File.read(ARGV[0])).fetch("formulae").find { |x| x["name"] == ARGV[1] }
+          puts f.fetch("bottle").fetch("stable").fetch("files").fetch("arm64_sequoia").fetch("sha256")
+        ' "$metadata" "$name")
+        actual=$(host_sha256_file "$bottle") || fail "downloaded $name bottle hash differs from admission"
+        [ "$actual" = "$digest" ] || fail "downloaded $name bottle hash differs from admission"
+    done
+    # Reinstall prevents a preinstalled same-version source build being accepted.
+    # Homebrew's reinstall command accepts formula names, not cached bottle paths.
+    # The pinned formula supplies the admitted SHA and the verified bottles remain
+    # cached with auto-update and install cleanup disabled.
+    brew reinstall --force-bottle llvm lld
+}
+
+host_os_val=$(host_os) || fail 'unsupported host OS (linux or macos required)'
+case "$host_os_val" in
+    linux) _install_linux "$@" ;;
+    macos) _install_macos "$@" ;;
+    *) fail "unsupported host OS: $host_os_val (linux or macos required)" ;;
+esac

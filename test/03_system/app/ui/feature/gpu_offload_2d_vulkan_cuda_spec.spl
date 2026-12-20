@@ -1,0 +1,200 @@
+# @req REQ-2D-OFFLOAD-001 REQ-2D-OFFLOAD-002 REQ-2D-OFFLOAD-003
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_cuda.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_cuda_vulkan.spl 80%
+# @tag: system, engine2d, vulkan, cuda, cuda_vulkan, gpu_offload
+"""Simple 2D Vulkan & Zero-Copy CUDA/Vulkan Offload System Specification.
+
+Verifies backend canonicalization, viability probing, bit-exact pixel parity
+against SoftwareBackend (Chrome 159 blend rules), zero-copy CUDA/Vulkan
+external-FD interop handoffs with lazy host mirrors, and shared session reuse
+across create/shutdown transitions.
+"""
+
+use std.spec.{describe, it, expect, fail_test}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{
+    BACKEND_CUDA_VULKAN, BackendProbeResult, backend_probe_initialized_or_note, backend_status_text
+}
+use std.gc_async_mut.gpu.engine2d.helpers_availability.{
+    backend_canonical_name, backend_display_name
+}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{
+    CudaVulkanBackend, probe_cuda_vulkan_2d
+}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+
+fn make_2d_patch(w: i32, h: i32) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val r = ((x * 255) / (if w > 1: w - 1 else: 1)) as u32
+            val g = ((y * 255) / (if h > 1: h - 1 else: 1)) as u32
+            val b = 0x88u32
+            val a = if ((x + y) % 5) == 0: 0xAAu32 else: 0xFFu32
+            px.push((a << 24) | (r << 16) | (g << 8) | b)
+            x = x + 1
+        y = y + 1
+    px
+
+fn render_2d_parity_scene(eng: Engine2D, patch: [u32]):
+    eng.clear(0xFF101824u32)
+    eng.draw_rect_filled(12, 12, 100, 64, 0xFF3B82F6u32)
+    eng.draw_rect_filled(60, 40, 120, 72, 0x80EF4444u32)
+    eng.draw_rounded_rect(20, 130, 110, 56, 12, 0xFF10B981u32)
+    eng.draw_rounded_rect(80, 148, 120, 60, 14, 0xCC8B5CF6u32)
+    eng.set_clip(40, 30, 170, 180)
+    eng.draw_rect_filled(0, 0, 256, 48, 0x60F59E0Bu32)
+    eng.draw_rounded_rect(30, 20, 90, 60, 10, 0xB0EC4899u32)
+    eng.draw_circle_filled(190, 90, 28, 0xFF22D3EEu32)
+    eng.draw_circle(190, 90, 32, 0xFFFACC15u32)
+    eng.draw_triangle_filled(120, 110, 168, 172, 92, 178, 0xCC34D399u32)
+    eng.clear_clip()
+    eng.draw_gradient_rect(180, 170, 64, 64, 0xFF1D4ED8u32, 0xFF9333EAu32)
+    eng.draw_image(140, 16, 32, 32, patch)
+    eng.draw_image_blend(156, 32, 32, 32, patch)
+    eng.submit_batch()
+    eng.present()
+
+fn count_pixel_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            diff = diff + 1
+        i = i + 1
+    diff
+
+describe "Simple 2D Vulkan and zero-copy CUDA/Vulkan GPU offload":
+    it "normalizes hybrid cuda_vulkan backend aliases and display metadata":
+        # @req REQ-2D-OFFLOAD-001
+        step("Resolve cuda_vulkan canonical name from supported aliases")
+        expect(backend_canonical_name("cuda_vulkan")).to_equal(BACKEND_CUDA_VULKAN)
+        expect(backend_canonical_name("cuda-vulkan")).to_equal("cuda_vulkan")
+        expect(backend_canonical_name("cuda+vulkan")).to_equal("cuda_vulkan")
+        expect(backend_canonical_name("cuda/vulkan")).to_equal("cuda_vulkan")
+        expect(backend_canonical_name("hybrid")).to_equal("cuda_vulkan")
+        expect(backend_display_name("cuda_vulkan")).to_contain("Zero-Copy")
+
+    it "maintains bit-exact 2D parity against SoftwareBackend on available GPU lanes":
+        # @req REQ-2D-OFFLOAD-002
+        step("Render reference 2D scene with SoftwareBackend oracle")
+        val patch = make_2d_patch(32, 32)
+        var sw = Engine2D.create_with_backend(256, 256, "software")
+        render_2d_parity_scene(sw, patch)
+        val oracle = sw.read_pixels()
+        sw.shutdown()
+        expect(oracle.len()).to_equal(65536)
+
+        step("Verify initialized GPU backends match oracle bit-for-bit")
+        for bname in ["vulkan", "cuda", "cuda_vulkan"]:
+            val pr = Engine2D.probe_backend_viable(bname)
+            if backend_probe_initialized_or_note(pr):
+                val created = Engine2D.create_requested_backend(256, 256, bname)
+                var eng: Engine2D? = nil
+                match created:
+                    Ok(e): eng = Some(e)
+                    Err(reason):
+                        fail_test("Expected initialized " + bname + " backend but got: " + reason)
+                if val Some(live) = eng:
+                    expect(live.backend_name()).to_equal(bname)
+                    render_2d_parity_scene(live, patch)
+                    val rb = live.read_pixels_with_source()
+                    live.shutdown()
+                    expect(rb.pixels.len()).to_equal(65536)
+                    expect(count_pixel_mismatches(rb.pixels, oracle)).to_equal(0)
+                    print "[lane] {bname}: exercised source={rb.source} handle={rb.backend_handle}"
+            else:
+                print "[lane] {bname}: not exercised (probe not initialized: {pr.reason})"
+
+    it "proves the cuda_vulkan lane after present: device provenance, real handle, 0 px vs software":
+        # @req REQ-2D-OFFLOAD-002
+        step("A natively initialized interop probe must make the lane viable")
+        val native = probe_cuda_vulkan_2d()
+        if backend_probe_initialized_or_note(native):
+            val viable = Engine2D.probe_backend_viable("cuda_vulkan")
+            print "[lane] cuda_vulkan viability: " + viable.reason
+            expect(backend_probe_initialized_or_note(viable)).to_equal(true)
+            val patch = make_2d_patch(32, 32)
+            var sw = Engine2D.create_with_backend(256, 256, "software")
+            render_2d_parity_scene(sw, patch)
+            val oracle = sw.read_pixels()
+            sw.shutdown()
+            var cv = CudaVulkanBackend.create()
+            expect(cv.init(256, 256)).to_equal(true)
+            cv.clear(0xFF101824u32)
+            cv.draw_rect_filled(12, 12, 100, 64, 0xFF3B82F6u32)
+            cv.submit_batch()
+            cv.present()
+            val rb = cv.read_pixels_with_source()
+            expect(rb.source).to_equal("host_cache_after_device_copy")
+            expect(rb.backend_handle).to_equal(cv.vk_ext_fb)
+            expect(rb.device_identity).to_be_greater_than(0)
+            step("A second read with nothing drawn stays attested and unchanged")
+            val rb_again = cv.read_pixels_with_source()
+            expect(rb_again.source).to_equal("host_cache_after_device_copy")
+            expect(rb_again.backend_handle).to_equal(cv.vk_ext_fb)
+            expect(count_pixel_mismatches(rb_again.pixels, rb.pixels)).to_equal(0)
+            cv.shutdown()
+            step("The engine lane renders the parity scene bit-exact on-device")
+            val created = Engine2D.create_requested_backend(256, 256, "cuda_vulkan")
+            var eng: Engine2D? = None
+            match created:
+                Ok(e): eng = Some(e)
+                Err(reason): fail_test("Expected initialized cuda_vulkan backend but got: " + reason)
+            if val Some(live) = eng:
+                render_2d_parity_scene(live, patch)
+                val erb = live.read_pixels_with_source()
+                live.shutdown()
+                expect(erb.source).to_equal("host_cache_after_device_copy")
+                expect(erb.backend_handle).to_be_greater_than(0)
+                expect(erb.device_identity).to_be_greater_than(0)
+                expect(count_pixel_mismatches(erb.pixels, oracle)).to_equal(0)
+                print "[lane] cuda_vulkan: exercised source={erb.source} handle={erb.backend_handle}"
+        else:
+            print "[lane] cuda_vulkan: not exercised (probe not initialized: {native.reason})"
+
+    it "synchronizes zero-copy CUDA/Vulkan external FD ownership without host mirror":
+        # @req REQ-2D-OFFLOAD-003
+        step("Probe CUDA/Vulkan external memory and semaphore interop")
+        val probe = probe_cuda_vulkan_2d()
+        if backend_probe_initialized_or_note(probe):
+            var cv = CudaVulkanBackend.create()
+            expect(cv.init(256, 256)).to_equal(true)
+            val patch = make_2d_patch(32, 32)
+            cv.clear(0xFF0F172Au32)
+            cv.draw_rect_filled(16, 16, 120, 80, 0xFF38BDF8u32)
+            cv.draw_image(48, 32, 32, 32, patch)
+            cv.draw_rounded_rect(64, 96, 128, 64, 12, 0xCC22C55Eu32)
+            cv.draw_image_blend(80, 112, 32, 32, patch)
+            val rb = cv.read_pixels_with_source()
+            expect(cv.get_handoff_count()).to_be_greater_than(2)
+            expect(cv.get_vk_to_cuda_handoffs()).to_be_greater_than(0)
+            expect(cv.get_cuda_to_vk_handoffs()).to_be_greater_than(1)
+            expect(cv.cuda.mirror_initialized).to_equal(false)
+            expect(cv.device_uuid_identity()).to_be_greater_than(0)
+            expect(rb.source).to_equal("device_readback")
+            expect(rb.backend_handle).to_be_greater_than(0)
+            expect(rb.pixels.len()).to_equal(65536)
+            cv.shutdown()
+
+            step("Re-initialize Vulkan after CudaVulkanBackend teardown via shared session")
+            var vk = VulkanBackend.create()
+            expect(vk.init_shared(128, 128)).to_equal(true)
+            vk.clear(0xFF112233u32)
+            vk.submit_batch()
+            vk.present()
+            val vk_rb = vk.read_pixels_with_source()
+            vk.shutdown()
+            expect(vk_rb.pixels.len()).to_equal(16384)
+            expect(vk_rb.pixels[0]).to_equal(0xFF112233u32)
+            print "[lane] cuda_vulkan zero-copy: exercised source={rb.source}"
+        else:
+            print "[lane] cuda_vulkan zero-copy: not exercised (probe not initialized: {probe.reason})"

@@ -1,0 +1,117 @@
+#!/bin/sh
+# Live kernel component evidence; caller supplies delegated cgroup-v2 memory.
+# Never modifies the host/root controller configuration to make a test pass.
+set -u
+
+_hs_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+root=${ROOT_DIR:-$(CDPATH= cd -- "$_hs_dir/../.." && pwd -P)}
+
+error_exit() {
+    printf 'ERROR — nothing was checked (%s)\n' "$1"
+    exit 2
+}
+
+fail_exit() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || error_exit "missing --root value"
+            root=$2; shift 2 ;;
+        --root=*)
+            root=${1#--root=}
+            [ -n "$root" ] || error_exit "empty --root value"
+            shift ;;
+        *)
+            error_exit "unknown argument: $1" ;;
+    esac
+done
+
+[ -r "$root/scripts/lib/host.shs" ] || error_exit "missing host library: $root/scripts/lib/host.shs"
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$root/scripts/lib/host.shs" || error_exit "cannot load host library"
+
+_cur_os=$(host_os 2>/dev/null || printf unknown)
+if [ "$_cur_os" != linux ]; then
+    error_exit "linux-capacity-containment requires Linux host (got $_cur_os)"
+fi
+
+cgroup_root=${LINUX_CAPACITY_CGROUP_ROOT:-/sys/fs/cgroup}
+if [ ! -w "$cgroup_root" ]; then
+    error_exit "delegated cgroup-v2 root not writable: $cgroup_root"
+fi
+[ -r "$cgroup_root/cgroup.subtree_control" ] || error_exit "missing $cgroup_root/cgroup.subtree_control"
+_cg_rc=0
+grep -qw memory "$cgroup_root/cgroup.subtree_control" || _cg_rc=$?
+if [ "$_cg_rc" -gt 1 ]; then
+    error_exit "cannot read $cgroup_root/cgroup.subtree_control"
+elif [ "$_cg_rc" -ne 0 ]; then
+    error_exit "delegated memory controller required in $cgroup_root/cgroup.subtree_control"
+fi
+
+cc=${CC:-clang}
+timeout_bin=${TIMEOUT_BIN:-timeout}
+command -v "$cc" >/dev/null 2>&1 || error_exit "C compiler not found: $cc"
+command -v "$timeout_bin" >/dev/null 2>&1 || error_exit "timeout tool not found: $timeout_bin"
+
+owner_src="$root/test/fixtures/bootstrap_builder/linux_capacity_containment.c"
+child_src="$root/test/fixtures/bootstrap_builder/linux_capacity_hostile_child.c"
+[ -r "$owner_src" ] || error_exit "missing owner fixture source: $owner_src"
+[ -r "$child_src" ] || error_exit "missing child fixture source: $child_src"
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/linux-capacity-containment.XXXXXX" 2>/dev/null) || error_exit "mktemp failed"
+cleanup() {
+    status=$?
+    trap - EXIT HUP INT TERM
+    # A failed assertion or timeout must not leave a live workload behind.
+    # These names bind only this invocation's fresh private scratch paths.
+    for scenario in orphan memory; do
+        identity=$(printf '%s' "$scratch/$scenario" | sha256sum | cut -d ' ' -f 1)
+        parent=$cgroup_root/simple-parent-$identity
+        child=$parent/simple-native-$identity
+        if [ -d "$child" ]; then
+            printf '1\n' > "$child/cgroup.kill" || status=1
+            attempts=0
+            while grep -qx 'populated 1' "$child/cgroup.events" 2>/dev/null && [ "$attempts" -lt 200 ]; do
+                sleep 0.01
+                attempts=$((attempts + 1))
+            done
+            rmdir "$child" || status=1
+        fi
+        if [ -d "$parent" ]; then rmdir "$parent" || status=1; fi
+    done
+    rm -rf "$scratch"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+
+"$cc" -D_GNU_SOURCE -std=c11 -O1 -Wall -Wextra \
+    -I "$root/src/runtime" \
+    "$owner_src" \
+    -lcrypto -o "$scratch/owner" || fail_exit "failed to compile owner fixture"
+[ -x "$scratch/owner" ] && [ -s "$scratch/owner" ] || fail_exit "owner binary missing or empty"
+
+"$cc" -std=c11 -O1 -Wall -Wextra -Werror \
+    "$child_src" \
+    -o "$scratch/child" || fail_exit "failed to compile hostile child fixture"
+[ -x "$scratch/child" ] && [ -s "$scratch/child" ] || fail_exit "child binary missing or empty"
+
+mkdir "$scratch/orphan" "$scratch/memory" || error_exit "cannot create scenario directories"
+
+checked=0
+for scenario in orphan memory; do
+    rc=0
+    "$timeout_bin" 25 "$scratch/owner" "$scratch/$scenario" "$scratch/child" "$scenario" || rc=$?
+    case "$rc" in
+        0) checked=$((checked + 1)) ;;
+        124|126|127) error_exit "scenario $scenario execution error (rc=$rc)" ;;
+        *) fail_exit "linux-capacity-containment scenario $scenario failed (rc=$rc)" ;;
+    esac
+done
+
+[ "$checked" -gt 0 ] || error_exit "0 cgroup containment scenarios checked"
+echo "PASS — $checked live cgroup containment scenario(s) checked (no Simple ABI or BuildRunner admission)"
+exit 0

@@ -1,0 +1,92 @@
+"""
+## Purpose and audience
+Executable specification of COLL013 (`sort_in_loop`), the sort-inside-a-loop
+perf lint, for compiler-tooling maintainers. Scope: which sort calls inside a
+`for` / `while` body are reported, and the look-alikes that must stay silent
+(a sort outside a loop, a sort of per-iteration data declared in the loop,
+text in a string or a comment). Out of scope: the CLI level mapping and the
+static-table registration, which `static_rule_dispatch_identity_spec` pins.
+## Operator workflow
+Run: `<seed> test test/01_unit/compiler/lint/sort_in_loop_spec.spl`. Each
+scenario feeds a short source text to `check_sort_in_loop` and asserts the
+finding count, and for positives the code and line.
+## Compatibility and limitations
+Line-based source pattern, no types: the receiver's type, whether the loop
+mutates it between sorts, the comparator's effects and aliasing are
+unresolved, and every finding message says so.
+## Verification guidance and troubleshooting
+A failure names one contract: a sort in a loop was missed (count 0), a sort of
+loop-local data or a sort outside any loop fired (count above 0), or the
+finding lost its code, line or unresolved-facts note.
+"""
+# Lifecycle: research doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# requirements doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# plan doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# architecture doc/04_architecture/compiler/00_compiler_architecture.md ;
+# design doc/05_design/compiler/lint_suppression_profile.md
+# @manual_section: sort-in-loop
+
+use std.spec.*
+use compiler.semantics.lint.sort_in_loop.{check_sort_in_loop, sort_in_loop_method_names}
+
+fn src(lines: [text]) -> text:
+    lines.join("\n") + "\n"
+
+describe "COLL013 sort inside a loop":
+
+    context "Reported shapes":
+        it "reports sorting a long-lived array on every iteration":
+            # @req REQ-010
+            # @capture(statistics): finding count, code and line for the fixture
+            step("Feed a loop that inserts and re-sorts a parameter each step")
+            val found = check_sort_in_loop(src(["fn add_all(sorted: [i64], xs: [i64]):", "    for x in xs:", "        sorted.push(x)", "        sorted.sort()"]), "f.spl")
+            expect(found.len()).to_equal(1)  # oracle: one sort call inside the loop
+            expect(found[0].code).to_equal("COLL013")  # oracle: the rule's pinned code
+            expect(found[0].line_num).to_equal(4)  # oracle: the sort sits on the fourth line
+            step("Check the finding names the receiver and what is unresolved")
+            expect(found[0].message.contains("`sorted`")).to_equal(true)  # oracle: the receiver is named
+            expect(found[0].message.contains("unresolved")).to_equal(true)  # oracle: the source-pattern limits are stated
+
+        it "reports every sort method name, in while loops and nested loops":
+            # @req REQ-010
+            # @capture(statistics): finding count for four sort spellings
+            step("Feed sort, sorted, sort_by and sort_by_key calls under while and nested for loops")
+            val found = check_sort_in_loop(src(["fn f(self, xs: [i64]):", "    while self.dirty:", "        self.items.sort()", "        val ys = xs.sorted()", "    for a in xs:", "        for b in xs:", "            xs.sort_by(\\p, q: p < q)", "        xs.sort_by_key(\\p: p)"]), "f.spl")
+            expect(found.len()).to_equal(4)  # oracle: four sorts, each inside a loop body
+            expect(sort_in_loop_method_names().len()).to_equal(4)  # oracle: the rule matches exactly the four spellings
+
+    context "Silent shapes":
+        it "stays silent on a sort outside any loop and after the loop closes":
+            # @req REQ-010
+            # @capture(statistics): finding count for the hoisted-sort fixture
+            step("Feed a function that sorts once before and once after its loop")
+            val found = check_sort_in_loop(src(["fn f(xs: [i64]):", "    xs.sort()", "    for x in xs:", "        print x", "    xs.sort()"]), "f.spl")
+            expect(found.len()).to_equal(0)  # oracle: each sort runs once
+
+        it "stays silent on a sort of data declared inside the loop":
+            # @req REQ-010
+            # @capture(statistics): finding count for the per-iteration-data fixture
+            step("Feed loops that sort a row declared in the same or an enclosing loop body")
+            val found = check_sort_in_loop(src(["fn f(rows: [[i64]]):", "    for r in rows:", "        var row = r", "        row.sort()", "        for c in r:", "            row.sort()"]), "f.spl")
+            expect(found.len()).to_equal(0)  # oracle: fresh per-iteration data must be sorted per iteration
+
+        it "stays silent on a sort of the loop's own bound names":
+            # @req REQ-010
+            # @capture(statistics): finding count for loop-variable sorts
+            step("Feed loops that sort the element they bind, including a tuple binding")
+            val found = check_sort_in_loop(src(["fn f(rows: [[i64]], pairs: [([i64], [i64])]):", "    for row in rows:", "        row.sort()", "    for (k, v) in pairs:", "        v.sort()", "        k.sort()", "    for ever:", "        rows.sort()"]), "f.spl")
+            expect(found.len()).to_equal(1)  # oracle: each bound element is fresh per iteration; only the outer `rows` sort repeats
+
+        it "forgets loop-local names once their loop closes":
+            # @req REQ-010
+            # @capture(statistics): finding count when a name is reused after its loop
+            step("Feed loop-local row and cell values, then sorts of same-named parameters after their loops close")
+            val found = check_sort_in_loop(src(["fn f(rows: [[i64]], row: [i64], cell: [i64]):", "    for r in rows:", "        var row = r", "    for r in rows:", "        row.sort()", "        for c in r:", "            var cell = c", "        cell.sort()"]), "f.spl")
+            expect(found.len()).to_equal(2)  # oracle: both sorts reach a parameter once the loop that declared the local has closed
+
+        it "stays silent on sort text in strings and comments, and resets at function headers":
+            # @req REQ-010
+            # @capture(statistics): finding count for the non-code and cross-function fixture
+            step("Feed a loop whose sort appears only in a literal and a comment, then a new function")
+            val found = check_sort_in_loop(src(["fn f(xs: [i64]):", "    for x in xs:", "        print \"xs.sort()\"", "        # xs.sort()", "", "        .sort()", "fn g(xs: [i64]):", "    xs.sort()"]), "f.spl")
+            expect(found.len()).to_equal(0)  # oracle: no code sort inside a loop, and g's sort is outside any loop

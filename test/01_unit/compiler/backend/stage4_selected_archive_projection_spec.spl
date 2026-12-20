@@ -1,0 +1,251 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+
+
+use std.spec.step
+
+use test.helpers.compiler_native_link_source.{compiler_native_link_source}
+# codex-system-test
+use compiler.backend.llvm_native_link_stage4_projection.{llvm_stage4_project_selected_archives}
+use compiler.backend.stage4_symbol_closure.{stage4_expand_argv_provider_roots, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_requested_from_nm_output}
+use compiler.backend.runtime_compiler.{find_c_compiler, _get_temp_dir}
+use compiler.backend.llvm_capability.{find_nm_portable, find_objcopy_portable, find_archive_portable}
+use std.io_runtime.{host_os}
+use std.nogc_sync_mut.io_runtime.{process_run, file_write, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.spec.{describe, it, expect}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+use std.spec.step
+
+describe "Stage4 selected archive projection":
+    it "expands every argv entry root to one canonical provider family":
+        # @req REQ-SSPEC-COMPILER
+        step("expands every argv entry root to one canonical provider family")
+        val expected = [
+            "rt_cli_arg_at", "rt_cli_arg_count", "rt_cli_get_args",
+            "rt_get_argc", "rt_get_args", "rt_set_args",
+            "spl_arg_count", "spl_get_arg", "spl_init_args", "sys_get_args"
+        ]
+        val expected_with_unrelated = [
+            "rt_cli_arg_at", "rt_cli_arg_count", "rt_cli_get_args",
+            "rt_get_argc", "rt_get_args", "rt_set_args", "rt_unrelated",
+            "spl_arg_count", "spl_get_arg", "spl_init_args", "sys_get_args"
+        ]
+        for root in expected:
+            expect(stage4_expand_argv_provider_roots(["rt_unrelated", root])).to_equal(expected_with_unrelated)
+
+    it "keeps the complete C argv provider global before localization":
+        # @req REQ-SSPEC-COMPILER
+        step("keeps the complete C argv provider global before localization")
+        val nm = (
+            "00000000 T spl_init_args\n00000010 T spl_arg_count\n00000020 T spl_get_arg\n" +
+            "00000030 T rt_set_args\n00000040 T rt_get_argc\n00000050 T rt_get_args\n" +
+            "00000060 T sys_get_args\n00000070 T rt_cli_get_args\n" +
+            "00000080 T rt_cli_arg_count\n00000090 T rt_cli_arg_at\n000000a0 T rt_unrelated\n"
+        )
+        expect(stage4_projection_localization_symbols(nm, "elf", ["rt_set_args"]).unwrap()).to_equal(["rt_unrelated"])
+
+    it "keeps entry runtime intrinsics and memtrack state in the requested closure":
+        # @req REQ-SSPEC-COMPILER
+        step("keeps entry runtime intrinsics and memtrack state in the requested closure")
+        val elf = "00000000 T __simple_main\n         U __simple_runtime_shutdown\n         U __simple_runtime_init\n         U __simple_pow\n         U g_memtrack_enabled\n"
+        expect(stage4_requested_from_nm_output(elf, false)).to_equal([
+            "__simple_pow", "__simple_runtime_init", "__simple_runtime_shutdown", "g_memtrack_enabled"
+        ])
+        val macho = elf.replace(" T __simple_main", " T ___simple_main").replace(" U __simple_", " U ___simple_").replace(" U g_memtrack_enabled", " U _g_memtrack_enabled")
+        expect(stage4_requested_from_nm_output(macho, true)).to_equal([
+            "__simple_pow", "__simple_runtime_init", "__simple_runtime_shutdown", "g_memtrack_enabled"
+        ])
+
+    it "localizes every transitive and non-runtime definition outside the requested roots":
+        # @req REQ-SSPEC-COMPILER
+        step("localizes every transitive and non-runtime definition outside the requested roots")
+        val nm = "00000000 T rt_root\n00000010 T rt_dependency\n00000020 T helper_private\n         U malloc\n"
+        val symbols = stage4_projection_localization_symbols(nm, "elf", ["rt_root"]).unwrap()
+        expect(symbols).to_equal(["helper_private", "rt_dependency"])
+
+    it "preserves raw Mach-O names in the localization list":
+        # @req REQ-SSPEC-COMPILER
+        step("preserves raw Mach-O names in the localization list")
+        val nm = "00000000 T _spl_root\n00000010 T _rt_dependency\n00000020 T _helper_private\n         U _malloc\n"
+        val symbols = stage4_projection_localization_symbols(nm, "macho", ["spl_root"]).unwrap()
+        expect(symbols).to_equal(["_helper_private", "_rt_dependency"])
+
+    it "accepts an exact projected global ABI with system dependencies only":
+        # @req REQ-SSPEC-COMPILER
+        step("accepts an exact projected global ABI with system dependencies only")
+        val nm = "00000000 T rt_root\n00000010 T spl_other_root\n         U malloc\n"
+        expect(stage4_validate_projection_symbol_contract(nm, "elf", ["rt_root", "spl_other_root"]).is_ok()).to_be(true)
+
+    it "rejects missing duplicate repeated and non-runtime roots":
+        # @req REQ-SSPEC-COMPILER
+        step("rejects missing duplicate repeated and non-runtime roots")
+        val missing = stage4_projection_localization_symbols("00000000 T rt_other\n", "elf", ["rt_root"])
+        val duplicate_definition = stage4_projection_localization_symbols("00000000 T rt_root\n00000010 T rt_root\n", "elf", ["rt_root"])
+        val duplicate_root = stage4_projection_localization_symbols("00000000 T rt_root\n", "elf", ["rt_root", "rt_root"])
+        val non_runtime = stage4_projection_localization_symbols("00000000 T helper\n", "elf", ["helper"])
+        expect(missing.is_err()).to_be(true)
+        expect(duplicate_definition.is_err()).to_be(true)
+        expect(duplicate_root.is_err()).to_be(true)
+        expect(non_runtime.is_err()).to_be(true)
+
+    it "rejects unresolved runtime dependencies and unsupported object formats":
+        # @req REQ-SSPEC-COMPILER
+        step("rejects unresolved runtime dependencies and unsupported object formats")
+        val unresolved = stage4_projection_localization_symbols("00000000 T rt_root\n         U spl_missing\n", "elf", ["rt_root"])
+        val unsupported = stage4_projection_localization_symbols("00000000 T rt_root\n", "coff-msvc", ["rt_root"])
+        val empty = stage4_projection_localization_symbols("00000000 T rt_root\n", "elf", [])
+        expect(unresolved.is_err()).to_be(true)
+        expect(unsupported.is_err()).to_be(true)
+        expect(empty.is_err()).to_be(true)
+
+    it "rejects globals retained after localization":
+        # @req REQ-SSPEC-COMPILER
+        step("rejects globals retained after localization")
+        val nm = "00000000 T rt_root\n00000010 T rt_extra\n"
+        expect(stage4_validate_projection_symbol_contract(nm, "elf", ["rt_root"]).is_err()).to_be(true)
+
+    it "wires roots through a cycle-safe localized one-member capsule before strict linking":
+        # @req REQ-SSPEC-COMPILER
+        step("wires roots through a cycle-safe localized one-member capsule before strict linking")
+        val source = compiler_native_link_source()
+        val project_pos = source.find("llvm_stage4_project_selected_archives(candidate_labels, candidate_paths, selected_archive_indices, stage4_requested_symbols")
+        val step3_pos = source.find("# Step 3: Combine all objects and link")
+        val link_pos = source.find("val link_result = link_to_native_with_engine(all_objects, output, link_config)")
+        expect(project_pos).to_be_greater_than(-1)
+        expect(step3_pos).to_be_greater_than(project_pos)
+        expect(link_pos).to_be_greater_than(step3_pos)
+        expect(source).to_contain("closure_args = closure_args.push(\"-Wl,--start-group\")")
+        expect(source).to_contain("closure_args = closure_args.push(\"-Wl,--end-group\")")
+        expect(source).to_contain("val closure_root_symbols = stage4_expand_argv_provider_roots(requested_symbols)")
+        expect(source).to_contain("for symbol in closure_root_symbols:")
+        expect(source).to_contain("closure_args = closure_args.push(\"-Wl,-u,_{{symbol}}\")")
+        expect(source).to_contain("closure_args = closure_args.push(\"-Wl,-force_load,\" + path)")
+        expect(source).to_contain("stage4_projection_localization_symbols(closure_nm_out, object_format, requested_symbols)")
+        expect(source).to_contain("stage4_validate_projection_symbol_contract(scans[0], object_format, requested_symbols)")
+        expect(source).to_contain("members_out.replace(\"\\r\", \"\").trim() != \"stage4_selected_local.o\"")
+        expect(source).to_contain("all_objects = all_objects.push(entry_obj_path)\n        all_objects = all_objects.push(stage4_projection_capsule)")
+        expect(source).to_contain("allow_duplicate_definitions: not allocation_observer and llvm_hosted_allow_duplicate_definitions(hosted_os, hosted_target, stage4_requested)")  # 2b57215ae2d
+        expect(source).to_contain("allow_cc_fallback: not allocation_observer and not stage4_requested")
+        expect(source).to_not_contain("Stage4 strict archive projection is unavailable")
+
+    it "materializes miniaudio atomic lock out of Mach-O COMMON so localization strips it":
+        # @req REQ-SSPEC-COMPILER
+        step("materializes miniaudio atomic lock out of Mach-O COMMON so localization strips it")
+        val audio_src = rt_file_read_text("src/runtime/runtime_audio.c") ?? ""
+        val include_pos = audio_src.find("#include \"miniaudio.h\"")
+        val lock_pos = audio_src.find("ma_atomic_spinlock ma_atomic_global_lock = 0;")
+        expect(include_pos).to_be_greater_than(-1)
+        expect(lock_pos).to_be_greater_than(include_pos)
+        val os = host_os()
+        if os == "macos" or os == "linux":
+            val cc = find_c_compiler()
+            val nm = find_nm_portable()
+            val objcopy = find_objcopy_portable()
+            expect(cc != "").to_be(true)
+            expect(nm != "").to_be(true)
+            expect(objcopy != "").to_be(true)
+            val stage_dir = "{_get_temp_dir()}/stage4_audio_common_spec_{getpid()}"
+            dir_remove_all(stage_dir)
+            expect(dir_create_all(stage_dir)).to_be(true)
+            val raw_obj = stage_dir + "/runtime_audio.o"
+            val deps_src = stage_dir + "/audio_deps.c"
+            val deps_obj = stage_dir + "/audio_deps.o"
+            val combined_obj = stage_dir + "/runtime_audio_combined.o"
+            val loc_obj = stage_dir + "/runtime_audio_local.o"
+            val loc_syms_path = stage_dir + "/localize.syms"
+            val (_, cc_err, cc_code) = process_run(cc, ["-c", "-fPIC", "-O2", "-std=gnu11", "-fcommon", "-I", "src/runtime", "-o", raw_obj, "src/runtime/runtime_audio.c"])
+            expect(cc_code).to_equal(0)
+            expect(cc_err.contains("error:")).to_be(false)
+            val (nm_out, _, nm_code) = process_run(nm, ["-g", "-p", raw_obj])
+            expect(nm_code).to_equal(0)
+            expect(nm_out.contains(" C ma_atomic_global_lock")).to_be(false)
+            expect(nm_out.contains(" C _ma_atomic_global_lock")).to_be(false)
+            expect(nm_out.contains(" B ma_atomic_global_lock") or nm_out.contains(" B _ma_atomic_global_lock")).to_be(true)
+            val deps_code_text = (
+                "#include \"runtime.h\"\n" +
+                "SplValue spl_array_get(SplArray* a, int64_t idx) {{\n" +
+                "    (void)a;\n" +
+                "    (void)idx;\n" +
+                "    SplValue v;\n" +
+                "    v.tag = SPL_NIL;\n" +
+                "    v.as_int = 0;\n" +
+                "    return v;\n" +
+                "}}\n" +
+                "double spl_as_float(SplValue v) {{\n" +
+                "    (void)v;\n" +
+                "    return 0.0;\n" +
+                "}}\n"
+            )
+            expect(file_write(deps_src, deps_code_text)).to_be(true)
+            val (_, deps_err, deps_code) = process_run(cc, ["-c", "-fPIC", "-O2", "-std=gnu11", "-I", "src/runtime", "-o", deps_obj, deps_src])
+            expect(deps_code).to_equal(0)
+            expect(deps_err.contains("error:")).to_be(false)
+            val (_, link_err, link_code) = process_run(cc, ["-r", "-nostdlib", "-o", combined_obj, raw_obj, deps_obj])
+            expect(link_code).to_equal(0)
+            expect(link_err.contains("error:")).to_be(false)
+            val (combined_nm_out, _, combined_nm_code) = process_run(nm, ["-g", "-p", combined_obj])
+            expect(combined_nm_code).to_equal(0)
+            expect(combined_nm_out.contains(" U rt_") or combined_nm_out.contains(" U _rt_")).to_be(false)
+            expect(combined_nm_out.contains(" U spl_") or combined_nm_out.contains(" U _spl_")).to_be(false)
+            val obj_fmt = if os == "macos": "macho" else: "elf"
+            val loc_res = stage4_projection_localization_symbols(combined_nm_out, obj_fmt, ["rt_audio_init"])
+            expect(loc_res.is_ok()).to_be(true)
+            val loc_syms = loc_res.unwrap()
+            expect(loc_syms.contains("ma_atomic_global_lock") or loc_syms.contains("_ma_atomic_global_lock")).to_be(true)
+            expect(file_write(loc_syms_path, loc_syms.join("\n") + "\n")).to_be(true)
+            val (_, objcopy_err, objcopy_code) = process_run(objcopy, ["--localize-symbols=" + loc_syms_path, combined_obj, loc_obj])
+            expect(objcopy_code).to_equal(0)
+            expect(objcopy_err.trim()).to_equal("")
+            val (loc_nm_out, _, loc_nm_code) = process_run(nm, ["-g", "-p", loc_obj])
+            expect(loc_nm_code).to_equal(0)
+            expect(stage4_validate_projection_symbol_contract(loc_nm_out, obj_fmt, ["rt_audio_init"]).is_ok()).to_be(true)
+            dir_remove_all(stage_dir)
+
+    it "retains expanded argv provider siblings under Linux --gc-sections during selected archive projection":
+        # @req REQ-SSPEC-COMPILER
+        step("retains expanded argv provider siblings under Linux --gc-sections during selected archive projection")
+        val os = host_os()
+        if os == "linux":
+            val cc = find_c_compiler()
+            val ar = find_archive_portable()
+            expect(cc != "").to_be(true)
+            expect(ar != "").to_be(true)
+            val stage_dir = "{_get_temp_dir()}/stage4_argv_gc_spec_{getpid()}"
+            dir_remove_all(stage_dir)
+            expect(dir_create_all(stage_dir)).to_be(true)
+            val c_src = stage_dir + "/argv_provider.c"
+            val obj_path = stage_dir + "/argv_provider.o"
+            val archive_path = stage_dir + "/libnative_argv.a"
+            val out_stub = stage_dir + "/out_bin"
+            val argv_c_code = (
+                "void rt_cli_arg_at(void) {{}}\n" +
+                "void rt_cli_arg_count(void) {{}}\n" +
+                "void rt_cli_get_args(void) {{}}\n" +
+                "void rt_get_argc(void) {{}}\n" +
+                "void rt_get_args(void) {{}}\n" +
+                "void rt_set_args(void) {{}}\n" +
+                "void spl_arg_count(void) {{}}\n" +
+                "void spl_get_arg(void) {{}}\n" +
+                "void spl_init_args(void) {{}}\n" +
+                "void sys_get_args(void) {{}}\n"
+            )
+            expect(file_write(c_src, argv_c_code)).to_be(true)
+            val (_, cc_err, cc_code) = process_run(cc, ["-c", "-fPIC", "-O2", "-ffunction-sections", "-fdata-sections", "-o", obj_path, c_src])
+            expect(cc_code).to_equal(0)
+            expect(cc_err.contains("error:")).to_be(false)
+            val (_, ar_err, ar_code) = process_run(ar, ["rcsD", archive_path, obj_path])
+            expect(ar_code).to_equal(0)
+            expect(ar_err.trim()).to_equal("")
+            val proj_res = llvm_stage4_project_selected_archives(["runtime_native"], [archive_path], [0], ["rt_cli_get_args"], os, cc, getpid(), out_stub)
+            expect(proj_res.is_ok()).to_be(true)
+            if proj_res.is_ok():
+                val (_, proj_stage_dir) = proj_res.unwrap()
+                dir_remove_all(proj_stage_dir)
+            dir_remove_all(stage_dir)

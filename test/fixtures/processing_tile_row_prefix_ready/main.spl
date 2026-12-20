@@ -1,0 +1,180 @@
+"""Prepared Tile prefixes freeze values and participation across host routes."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.gpu.tile.{ProcessingTileF16View, ProcessingTileF32RowPrefix, ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, row_prefix_ready}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+
+fn complete(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32,
+        logical_bytes: u64, origin: ProcessingBackendOrigin) -> ProcessingTileF32RowPrefix:
+    assert(ticket.operation.slot == 3u32 and ticket.operation.generation == generation)
+    assert(ticket.binding.session.slot == 41u32 and ticket.binding.session.generation == 1u32)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt):
+            assert(processing_tickets_match(ticket, receipt.ticket) and receipt.completion.status == 0i32)
+        case _: panic("Tile prefix did not reach terminal completion")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(ticket, result.completion.ticket))
+    assert(result.origin == origin and result.completion.completion.transferred == logical_bytes)
+    assert(result.device_readback_bytes.unwrap() == 0u64)
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("host Tile prefix reported a device")
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    match result.output:
+        case ProcessingCpuOutput.TileRowPrefix(prefix): prefix
+        case _: panic("missing typed Tile prefix")
+
+fn operand() -> ProcessingTileF16View:
+    ProcessingTileF16View(values: [0x3c00u16, 0xfc01u16, 0x4000u16],
+        rows: 1, cols: 3, offset: 0, row_stride: 3)
+
+fn empty_request(source: ProcessingTileF16View) -> ProcessingTileRowPrefixIr:
+    val tile = source.load_tile_cpu(0, 0, 1, 0, pad: 0u16).unwrap()
+    ProcessingTileRowPrefixIr(tile: tile, participating: Some([]))
+
+fn minimum_request() -> ProcessingTileRowPrefixIr:
+    val source = ProcessingTileF16View(
+        values: [0x8000u16, 0x0000u16, 0xfc01u16, 0xc000u16, 0x3c00u16,
+            0x0000u16, 0x8000u16, 0xfe55u16, 0xfc00u16, 0x7c00u16],
+        rows: 2, cols: 5, offset: 0, row_stride: 5)
+    val tile = source.load_tile_cpu(0, 0, 3, 6, pad: 0x7e55u16).unwrap()
+    val selected = [true, true, false, true, true, true,
+        true, true, true, true, true, true,
+        true, true, true, true, true, true]
+    ProcessingTileRowPrefixIr(tile: tile, participating: Some(selected), kind: ProcessingTileRowPrefixKind.Minimum)
+
+fn verify_minimum(result: ProcessingTileF32RowPrefix):
+    assert(result.geometry.rows == 3 and result.geometry.cols == 6)
+    assert(result.geometry.valid_rows == 2 and result.geometry.valid_cols == 5)
+    assert(result.values.len() == 18)
+    assert(f32_to_bits(result.values[0].unwrap()) == 0x80000000u32)
+    assert(f32_to_bits(result.values[1].unwrap()) == 0x80000000u32)
+    assert(result.values[2].is_none())
+    assert(f32_to_bits(result.values[3].unwrap()) == 0xc0000000u32)
+    assert(f32_to_bits(result.values[4].unwrap()) == 0xc0000000u32)
+    assert(result.values[5].is_none())
+    assert(f32_to_bits(result.values[6].unwrap()) == 0x00000000u32)
+    assert(f32_to_bits(result.values[7].unwrap()) == 0x00000000u32)
+    for index in 8..11:
+        assert(f32_to_bits(result.values[index].unwrap()) == 0x7fc00000u32)
+    for index in 11..18:
+        assert(result.values[index].is_none())
+
+fn segmented_source() -> ProcessingTileF16View:
+    ProcessingTileF16View(values: [0xfe55u16, 0x3c00u16, 0xfc01u16, 0x8000u16, 0x0000u16, 0xc000u16,
+        0x3c00u16, 0x4000u16, 0x4400u16, 0x7c00u16, 0xfc00u16, 0x4800u16],
+        rows: 2, cols: 6, offset: 0, row_stride: 6)
+
+fn empty_segment_starts(request: ProcessingTileRowPrefixIr) -> ProcessingTileRowPrefixIr:
+    ProcessingTileRowPrefixIr(tile: request.tile, participating: request.participating, segment_starts: Some([]))
+
+fn check_segmented(ready: ProcessingReadyOperationsV1):
+    val tile = segmented_source().load_tile_cpu(0, 0, 3, 7, pad: 0xfc01u16).unwrap()
+    var participating = [true, true, false, true, true, true, true,
+        true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+    var starts = [true, false, true, false, false, true, true,
+        false, false, true, false, false, true, true, true, true, true, true, true, true, true]
+    val request = ProcessingTileRowPrefixIr(tile: tile, participating: Some(participating), segment_starts: Some(starts))
+    assert(row_prefix_ready(ready, empty_segment_starts(request)).unwrap_err() == "tile-row-prefix-invalid-segment-starts")
+    val maximum = tile.row_prefix_segmented_cpu(request.participating,
+        ProcessingTileRowPrefixKind.Maximum, request.segment_starts).unwrap()
+    val minimum = tile.row_prefix_segmented_cpu(request.participating,
+        ProcessingTileRowPrefixKind.Minimum, request.segment_starts).unwrap()
+    assert(f32_to_bits(maximum.values[4].unwrap()) == 0x80000000u32)
+    assert(f32_to_bits(minimum.values[4].unwrap()) == 0x80000000u32)
+    assert(f32_to_bits(maximum.values[11].unwrap()) == 0x7f800000u32)
+    assert(f32_to_bits(minimum.values[11].unwrap()) == 0xff800000u32)
+    assert(f32_to_bits(maximum.values[12].unwrap()) == 0x41000000u32)
+    assert(f32_to_bits(minimum.values[12].unwrap()) == 0x41000000u32)
+    val plan = ready.prepare(ProcessingCpuOperation.TileRowPrefix(request)).unwrap()
+    starts[2] = false
+    participating[2] = true
+    assert(not starts[2] and participating[2])
+    val result = complete(ready, ready.submit(plan).unwrap(), 6u32, 105u64, ProcessingBackendOrigin.Host)
+    assert(result.geometry.rows == 3 and result.geometry.cols == 7)
+    assert(result.geometry.valid_rows == 2 and result.geometry.valid_cols == 6)
+    assert(result.values.len() == 21)
+    val expected = [0x7fc00000u32, 0x7fc00000u32, 0u32, 0x80000000u32, 0u32, 0xc0000000u32, 0u32,
+        0x3f800000u32, 0x40400000u32, 0x40800000u32, 0x7f800000u32, 0x7fc00000u32, 0x41000000u32]
+    for index in 0..13:
+        if index == 2 or index == 6:
+            assert(result.values[index].is_none())
+        else:
+            assert(f32_to_bits(result.values[index].unwrap()) == expected[index])
+    for index in 13..21:
+        assert(result.values[index].is_none())
+
+    val empty = empty_request(segmented_source())
+    val empty_segmented = row_prefix_ready(ready, empty_segment_starts(empty)).unwrap()
+    val no_work = complete(ready, empty_segmented, 7u32, 0u64, ProcessingBackendOrigin.NoWork)
+    assert(no_work.geometry.rows == 1 and no_work.geometry.cols == 0 and no_work.values.len() == 0)
+
+fn check_host(session: SosixCapabilityRef, profile: ProcessingBackendProfile):
+    val owner = ConfiguredSosixProcessingExecutor.open(session, profile, 3u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val source = operand()
+    var tile = source.load_tile_cpu(0, 0, 2, 4, pad: 0x7e55u16).unwrap()
+    var mask = [true, false, true, true, true, true, true, true]
+    val invalid = ProcessingTileRowPrefixIr(tile: tile, participating: Some([true]))
+    assert(row_prefix_ready(ready, invalid).unwrap_err() == "tile-row-prefix-invalid-participation")
+    val request = ProcessingTileRowPrefixIr(tile: tile, participating: Some(mask))
+    val plan = ready.prepare(ProcessingCpuOperation.TileRowPrefix(request)).unwrap()
+    tile.values[0] = 0x4800u16
+    mask[1] = true
+    assert(tile.values[0] == 0x4800u16 and mask[1])
+
+    val ticket = ready.submit(plan).unwrap()
+    val frozen = complete(ready, ticket, 1u32, 40u64, ProcessingBackendOrigin.Host)
+    assert(frozen.geometry.rows == 2 and frozen.geometry.cols == 4)
+    assert(frozen.geometry.valid_rows == 1 and frozen.geometry.valid_cols == 3)
+    assert(frozen.values.len() == 8)
+    assert(f32_to_bits(frozen.values[0].unwrap()) == 0x3f800000u32)
+    assert(frozen.values[1].is_none())
+    assert(f32_to_bits(frozen.values[2].unwrap()) == 0x40400000u32)
+    for index in 3..8:
+        assert(frozen.values[index].is_none())
+
+    val masked = ProcessingTileRowPrefixIr(tile: tile,
+        participating: Some([false, false, false, false, false, false, false, false]))
+    val masked_ticket = row_prefix_ready(ready, masked).unwrap()
+    val all_absent = complete(ready, masked_ticket, 2u32, 40u64, ProcessingBackendOrigin.Host)
+    assert(all_absent.values.len() == 8)
+    for value in all_absent.values:
+        assert(value.is_none())
+
+    val empty_ticket = row_prefix_ready(ready, empty_request(source)).unwrap()
+    val empty = complete(ready, empty_ticket, 3u32, 0u64, ProcessingBackendOrigin.NoWork)
+    assert(empty.geometry.rows == 1 and empty.geometry.cols == 0 and empty.values.len() == 0)
+
+    val minimum = minimum_request()
+    verify_minimum(minimum.tile.row_prefix_min_cpu(minimum.participating).unwrap())
+    val minimum_ticket = row_prefix_ready(ready, minimum).unwrap()
+    verify_minimum(complete(ready, minimum_ticket, 4u32, 90u64, ProcessingBackendOrigin.Host))
+    val empty_source = empty_request(source)
+    val empty_minimum = ProcessingTileRowPrefixIr(tile: empty_source.tile, participating: empty_source.participating,
+        kind: ProcessingTileRowPrefixKind.Minimum)
+    val empty_minimum_ticket = row_prefix_ready(ready, empty_minimum).unwrap()
+    val no_work = complete(ready, empty_minimum_ticket, 5u32, 0u64, ProcessingBackendOrigin.NoWork)
+    assert(no_work.geometry.rows == 1 and no_work.geometry.cols == 0 and no_work.values.len() == 0)
+    check_segmented(ready)
+    assert(control.revoke() and owner.shutdown())
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 41u32, generation: 1u32)
+    check_host(session, ProcessingBackendProfile.CpuReference)
+    check_host(session, ProcessingBackendProfile.CudaHybrid)
+    if get_args().contains("--vulkan"):
+        assert(vulkan_init())
+        check_host(session, ProcessingBackendProfile.VulkanHybrid)
+        assert(vulkan_shutdown())
+    print("PASS prepared Tile prefix masks, frozen values, Host and zero-position NoWork")
+    0

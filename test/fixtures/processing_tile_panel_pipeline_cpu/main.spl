@@ -1,0 +1,121 @@
+"""Two real CPU panel slots, clipped tails and ordered scalar Tile parity."""
+
+use std.common.binary_io.{f32_from_bits, f32_to_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileF32Accumulator, ProcessingTileF32OutputView,
+    ProcessingTileGemmIr, ProcessingTileOutputRegion, processing_tile_gemm_cpu_execute
+}
+use std.common.processing.tile_panel_pipeline_cpu.{
+    ProcessingTilePanelAction, ProcessingTilePanelEvent, processing_tile_panel_verify_trace,
+    processing_tile_panel_pipeline_cpu_execute
+}
+
+fn event(slot: i64, generation: i64, action: ProcessingTilePanelAction) -> ProcessingTilePanelEvent:
+    ProcessingTilePanelEvent(slot: slot, generation: generation, action: action)
+
+fn transitions() -> bool:
+    val issue0 = event(0, 0, ProcessingTilePanelAction.Issue)
+    val publish0 = event(0, 0, ProcessingTilePanelAction.Publish)
+    val acquire0 = event(0, 0, ProcessingTilePanelAction.Acquire)
+    val retire0 = event(0, 0, ProcessingTilePanelAction.Retire)
+    val hold = [issue0, publish0, acquire0]
+    val closed = [issue0, publish0, acquire0, retire0]
+    if processing_tile_panel_verify_trace([publish0]).unwrap_err() != "tile-panel-slot-not-issuing": return false
+    if processing_tile_panel_verify_trace([issue0, acquire0]).unwrap_err() != "tile-panel-slot-not-visible": return false
+    if processing_tile_panel_verify_trace(hold).unwrap_err() != "tile-panel-live-at-exit": return false
+    if processing_tile_panel_verify_trace([issue0, publish0, acquire0, issue0]).unwrap_err() !=
+            "tile-panel-slot-not-empty": return false
+    if processing_tile_panel_verify_trace([issue0, publish0, acquire0, retire0, retire0]).unwrap_err() !=
+            "tile-panel-generation-mismatch": return false
+    if processing_tile_panel_verify_trace([issue0, publish0, acquire0,
+            event(0, 1, ProcessingTilePanelAction.Issue)]).unwrap_err() != "tile-panel-generation-mismatch":
+        return false
+    if processing_tile_panel_verify_trace([event(2, 0, ProcessingTilePanelAction.Issue)]).unwrap_err() !=
+            "tile-panel-slot-out-of-range": return false
+    if not processing_tile_panel_verify_trace(closed).unwrap(): return false
+    processing_tile_panel_verify_trace([issue0, publish0,
+        event(1, 0, ProcessingTilePanelAction.Issue), event(1, 0, ProcessingTilePanelAction.Publish),
+        acquire0, retire0, event(0, 1, ProcessingTilePanelAction.Issue), event(0, 1, ProcessingTilePanelAction.Publish),
+        event(1, 0, ProcessingTilePanelAction.Acquire), event(1, 0, ProcessingTilePanelAction.Retire),
+        event(0, 1, ProcessingTilePanelAction.Acquire), event(0, 1, ProcessingTilePanelAction.Retire)]).unwrap()
+
+fn check_strided_store(fragment: ProcessingTileF32Accumulator) -> bool:
+    val poison = 0x4badc0deu32
+    var backing: [f32] = []
+    for index in 0..22:
+        backing.push(f32_from_bits(poison))
+    val destination = ProcessingTileF32OutputView(values: backing, rows: 4, cols: 4, offset: 1, row_stride: 5)
+    val region = ProcessingTileOutputRegion(row: 1, col: 1, rows: 3, cols: 3)
+    val stored = destination.store_region_cpu(fragment, region).unwrap()
+    for offset in 0..22:
+        var expected = poison
+        for row in 0..3:
+            for col in 0..3:
+                if offset == 7 + row * 5 + col:
+                    expected = f32_to_bits(fragment.values[row * 3 + col])
+        if f32_to_bits(stored.values[offset]) != expected or f32_to_bits(backing[offset]) != poison:
+            return false
+    true
+
+fn main() -> i64:
+    if not transitions(): return 1
+    val pad = 0x7e55u16
+    val one = 0x3c00u16
+    val minus_one = 0xbc00u16
+    val minus_zero = 0x8000u16
+    val left = ProcessingTileF16View(values: [pad,
+        one, 0x4000u16, 0x4200u16, 0x4400u16, 0x4500u16, pad,
+        minus_zero, minus_zero, minus_zero, minus_zero, minus_zero, pad,
+        0x7e00u16, 0u16, 0u16, 0u16, 0u16, pad],
+        rows: 3, cols: 5, offset: 1, row_stride: 6)
+    val right = ProcessingTileF16View(values: [pad, pad,
+        one, 0u16, minus_one, pad,
+        0u16, one, minus_one, pad,
+        one, one, minus_one, pad,
+        0u16, 0u16, minus_one, pad,
+        one, 0u16, minus_one, pad],
+        rows: 5, cols: 3, offset: 2, row_stride: 4)
+    for relu in [false, true]:
+        val ir = ProcessingTileGemmIr(left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: relu)
+        val oracle = processing_tile_gemm_cpu_execute(ir)
+        val run = processing_tile_panel_pipeline_cpu_execute(ir, trace_limit: 3).unwrap()
+        val steps = run.first_tile_consumptions
+        if steps.len() != 3 or run.gemm.rows != 3 or run.gemm.cols != 3 or run.gemm.values.len() != 9: return 2
+        for ordinal in 0..3:
+            val panel = steps[ordinal]
+            val end = if ordinal == 2: 5 else: (ordinal + 1) * 2
+            if panel.slot != ordinal % 2 or panel.generation != ordinal / 2 or
+                    panel.begin != ordinal * 2 or panel.end != end: return 3
+        for index in 0..9:
+            if f32_to_bits(run.gemm.values[index]) != f32_to_bits(oracle.values[index]): return 4
+        if run.gemm.values[0] != 9.0 or run.gemm.values[1] != 5.0: return 5
+        val last = if relu: 0.0 else: -15.0
+        if run.gemm.values[2] != last or f32_to_bits(run.gemm.values[3]) != 0u32: return 6
+        if (f32_to_bits(run.gemm.values[6]) & 0x7fffffffu32) <= 0x7f800000u32: return 7
+        if not check_strided_store(ProcessingTileF32Accumulator(rows: 3, cols: 3, values: run.gemm.values)): return 8
+
+    val no_k_left = ProcessingTileF16View(values: [], rows: 3, cols: 0, offset: 0, row_stride: 0)
+    val no_k_right = ProcessingTileF16View(values: [], rows: 0, cols: 3, offset: 0, row_stride: 3)
+    val no_k = ProcessingTileGemmIr(left: no_k_left, right: no_k_right,
+        tile_rows: 2, tile_cols: 2, inner_step: 2, relu: true)
+    val zero = processing_tile_panel_pipeline_cpu_execute(no_k, trace_limit: 3).unwrap()
+    if zero.gemm.rows != 3 or zero.gemm.cols != 3 or zero.gemm.values.len() != 9: return 9
+    if zero.first_tile_consumptions.len() != 0: return 10
+    for value in zero.gemm.values:
+        if f32_to_bits(value) != 0u32: return 11
+    val no_rows = left.tile(3, 0, 0, 5).unwrap()
+    val empty = ProcessingTileGemmIr(left: no_rows, right: right, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: true)
+    val no_output = processing_tile_panel_pipeline_cpu_execute(empty, trace_limit: 3).unwrap()
+    if no_output.gemm.rows != 0 or no_output.gemm.cols != 3 or no_output.gemm.values.len() != 0 or
+            no_output.first_tile_consumptions.len() != 0: return 12
+
+    var axis: [u16] = []
+    for index in 0..4096:
+        axis.push(one)
+    val tall = ProcessingTileF16View(values: axis, rows: 4096, cols: 1, offset: 0, row_stride: 1)
+    val wide = ProcessingTileF16View(values: axis, rows: 1, cols: 4096, offset: 0, row_stride: 4096)
+    val too_large = ProcessingTileGemmIr(left: tall, right: wide, tile_rows: 4096, tile_cols: 4096,
+        inner_step: 1, relu: false)
+    if processing_tile_panel_pipeline_cpu_execute(too_large).unwrap_err() != "tile-panel-storage-limit": return 13
+    print("PASS paired CPU Tile panel lifetime, clipped tails and exact GEMM")
+    0

@@ -1,0 +1,51 @@
+#!/bin/sh
+# A copied Rust seed must be refused before receiver evidence is modified.
+# A non-seed version response must allow the native-build attempt to proceed.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+temp_base=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+work=$(mktemp -d "$temp_base/native-receiver-identity.XXXXXX")
+case "$work" in "$temp_base"/native-receiver-identity.??????) ;; *) exit 1 ;; esac
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+cat >"$work/copied-simple" <<'SEED'
+#!/bin/sh
+if [ "$1" = --version ]; then
+    if [ "${RECEIVER_IDENTITY:-seed}" = seed ]; then
+        echo 'Rust-built Simple binary is a bootstrap seed only' >&2
+    else
+        echo 'Simple receiver test fixture'
+    fi
+    exit 0
+fi
+printf '%s\n' "$1" >"$RECEIVER_LAUNCH"
+exit 73
+SEED
+chmod +x "$work/copied-simple"
+
+printf 'retained build log\n' >"$work/prior-log"
+printf 'retained receiver output\n' >"$work/prior-probe"
+for wrapper in check-native-immutable-fn-receiver.shs check-native-consecutive-zero-arg-receiver.shs; do
+    out="$work/$wrapper"
+    mkdir "$out"
+    cp "$work/prior-log" "$out/native-build.log"
+    cp "$work/prior-probe" "$out/probe"
+    status=0
+    RECEIVER_IDENTITY=seed RECEIVER_LAUNCH="$out/launch" SIMPLE_BIN="$work/copied-simple" BUILD_DIR="$out" \
+        sh "$repo/scripts/check/$wrapper" >"$out/stdout" 2>&1 || status=$?
+    [ "$status" -eq 2 ] || { cat "$out/stdout" >&2; exit 1; }
+    grep -Fq 'Rust bootstrap SEED (banner present)' "$out/stdout"
+    [ ! -e "$out/launch" ]
+    [ ! -e "$out/cache" ]
+    cmp "$work/prior-log" "$out/native-build.log"
+    cmp "$work/prior-probe" "$out/probe"
+    printf 'PASS: %s refused the copied seed and preserved evidence\n' "$wrapper"
+
+    control="$work/control-$wrapper"
+    status=0
+    RECEIVER_IDENTITY=control RECEIVER_LAUNCH="$control/launch" SIMPLE_BIN="$work/copied-simple" \
+        BUILD_DIR="$control" sh "$repo/scripts/check/$wrapper" >"$out/control-stdout" 2>&1 || status=$?
+    [ "$status" -eq 73 ] || { cat "$out/control-stdout" >&2; exit 1; }
+    [ "$(cat "$control/launch")" = native-build ]
+    printf 'PASS: %s attempted native-build and propagated its failure\n' "$wrapper"
+done

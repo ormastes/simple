@@ -1,0 +1,210 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-APP
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-APP
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-APP
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# Regression test for the bug-resolve CLI against the tracked split-schema bug DB.
+
+use std.spec.step
+
+use std.spec (describe, it, expect)
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+use std.common.spec.evidence.untyped_capture.{UntypedCapture, untyped_capture_to_canonical}
+use std.common.spec.evidence.model.{EvidenceStatus, oracle_spec, check_exact}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.database.test_extended.database.{TestDatabaseExtended}
+use std.database.test_extended.source_revision.{TestSourceRevision}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use test.helpers.closure_worker_fixture.{record_closure_worker_fixture}
+use app.bug.workaround_index.{WorkaroundIndex, WorkaroundCompleteness, encode_workaround_index}
+
+extern fn rt_getpid() -> i64
+extern fn rt_file_read_text(path: text) -> text?
+
+fn _spec_file_read(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+fn bug_resolve_cli_fixture_root() -> text:
+    "build/bug_resolve_cli_spec_{rt_getpid()}"
+
+val FIXTURE_GIT_REDIRECTS = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM", "GIT_DIR", "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_TEMPLATE_DIR", "GIT_WORK_TREE"
+]
+
+fn _fixture_exec(root: text, command: text, args: [text]) -> (text, text, i64):
+    val body = "unset " + FIXTURE_GIT_REDIRECTS.join(" ") +
+        "; cd \"$1\" || exit 2; export SIMPLE_LIB=\"$2\"; shift 2; exec \"$@\""
+    process_run_bounded("/bin/sh", ["-c", body, "bug-resolve-fixture", root, cwd() + "/src", command] + args,
+        120000, 16777216)
+
+fn _fixture_git(root: text, args: [text]) -> text:
+    val (out, err, code) = _fixture_exec(root, "git", ["--no-replace-objects",
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=.simple/no-hooks"] + args)
+    if code != 0:
+        fail("fixture git " + args.join(" ") + " failed: " + err)
+    out.trim()
+
+fn _prepare_fixture(root: text, repro: text, prevention: text):
+    val _removed = dir_remove_all(root)
+    if not dir_create_all(root + "/doc/08_tracking/bug") or
+            not dir_create_all(root + "/.simple") or not dir_create_all(root + "/t"):
+        fail("could not create bug resolve fixture directories")
+    if not file_create_exclusive(root + "/" + repro, "# reproducer fixture\n") or
+            not file_create_exclusive(root + "/" + prevention, "# prevention fixture\n"):
+        fail("could not write bug resolve fixture test files")
+    _fixture_git(root, ["init", "--quiet", "--template="])
+    _fixture_git(root, ["add", "--", repro, prevention])
+    _fixture_git(root, ["commit", "--quiet", "-m", "Pre-fix fixture"])
+    if not file_create_exclusive(root + "/fix_marker", "fixed\n"):
+        fail("could not write bug resolve fixture fix marker")
+    _fixture_git(root, ["add", "--", "fix_marker"])
+    _fixture_git(root, ["commit", "--quiet", "-m", "Post-fix fixture"])
+    val head = _fixture_git(root, ["rev-parse", "--verify", "HEAD"])
+    val index = WorkaroundIndex(revision: head, complete: WorkaroundCompleteness.Complete, links: [])
+    if not file_create_exclusive(root + "/.simple/workarounds.sdn", encode_workaround_index(index)):
+        fail("could not write bug resolve fixture workaround index")
+
+fn _setup_observed_testdb(root: text, repro_path: text, prevent_path: text, db_name: text) -> [text]:
+    val pre_head = _fixture_git(root, ["rev-parse", "--verify", "HEAD^"])
+    val post_head = _fixture_git(root, ["rev-parse", "--verify", "HEAD"])
+    var owner = RunnerTestDb(db: TestDatabaseExtended.create(root + "/" + db_name), current_run_id: "")
+    val pre_run = owner.start_run(Some(TestSourceRevision(value: pre_head)))
+    val post_run = owner.start_run(Some(TestSourceRevision(value: post_head)))
+    if pre_run == "" or post_run == "" or pre_run == post_run:
+        fail("bug resolve fixture run IDs are missing or duplicated")
+    record_closure_worker_fixture(owner, pre_run, [(repro_path, "reproduces", "failed", "interpreter")])
+    record_closure_worker_fixture(owner, post_run, [(repro_path, "reproduces", "passed", "interpreter"),
+        (prevent_path, "prevents", "passed", "interpreter")])
+    match owner.save():
+        case Ok(_): pass
+        case Err(reason): fail("bug resolve fixture TestDB save failed: " + reason)
+    ["--pre-fix-run=" + pre_run, "--post-fix-run=" + post_run, "--required-backend=interpreter",
+        "--test-db=" + db_name, "--source-head=" + post_head]
+
+fn bug_resolve_cli_fixture_db_path(root: text) -> text:
+    "{root}/doc/08_tracking/bug/bug_db.sdn"
+
+fn _fixture_cli(root: text, script: text, args: [text]) -> i64:
+    val repo = cwd()
+    val (_, _, status) = _fixture_exec(root, repo + "/bin/simple", ["run", repo + "/src/app/" + script] + args)
+    status
+
+fn bug_resolve_cli_add_bug(root: text, id: text, file: text) -> i64:
+    _fixture_cli(root, "bug_add/main.spl", ["--id=" + id, "--severity=p2", "--title=token receipt bug",
+        "--file=" + file, "--repro=bin/simple test"])
+
+fn bug_resolve_cli_resolve(root: text, id: text, tokens: text, knowledge: text) -> i64:
+    val obs_flags = _setup_observed_testdb(root, "r_spec.spl", "p_spec.spl", "test_db_" + id + ".sdn")
+    val token_flags = if tokens == "": [] else: tokens.split(" ")
+    _fixture_cli(root, "bug_resolve/main.spl", ["--id=" + id, "--date=2026-11-14",
+        "--token-provider=test-provider", "--token-source=test-session", "--knowledge=" + knowledge,
+        "--reproducer=r_spec.spl", "--prevention=p_spec.spl"] + token_flags + obs_flags)
+
+describe "bug-resolve CLI":
+    # @manual scenario evidence
+    it "resolves a bug row loaded from the tracked split-schema bug DB":
+        # @req REQ-SSPEC-APP
+        step("resolves a bug row loaded from the tracked split-schema bug DB")
+        val root = bug_resolve_cli_fixture_root()
+        val db_path = bug_resolve_cli_fixture_db_path(root)
+        _prepare_fixture(root, "t/r_spec.spl", "t/p_spec.spl")
+        val added = _fixture_cli(root, "bug_add/main.spl", ["--id=bug_resolve_cli_fix_001", "--severity=p2",
+            "--title=CLI bug resolve fix", "--file=src/app/dashboard/assistant_collectors.spl",
+            "--repro=bin/simple dashboard assistant"])
+        expect(added).to_equal(0)
+
+        val obs_flags = _setup_observed_testdb(root, "t/r_spec.spl", "t/p_spec.spl", "test_db.sdn")
+        val resolved = _fixture_cli(root, "bug_resolve/main.spl", ["--id=bug_resolve_cli_fix_001",
+            "--date=2026-04-15", "--input-tokens=100", "--output-tokens=50", "--cache-read-tokens=25",
+            "--cache-create-tokens=5", "--token-provider=test-provider", "--token-source=test-session",
+            "--knowledge=none", "--reproducer=t/r_spec.spl", "--prevention=t/p_spec.spl"] + obs_flags)
+        expect(resolved).to_equal(0)
+
+        val content = _spec_file_read(db_path)
+        expect(content.contains("bug_resolve_cli_fix_001, P2, closed")).to_equal(true)
+        expect(content.contains("2026-04-15")).to_equal(true)
+        expect(content.contains("token_usage category=application provider=test-provider input=100 output=50 cache_read=25 cache_create=5 total=180 source=test-session")).to_equal(true)
+
+        val marker = "bug_resolve_cli_fix_001, P2, closed"
+        val marker_at = content.index_of(marker)
+        val extracted = if marker_at >= 0: content.substring(marker_at, marker_at + marker.len()) else: ""
+        val capture = UntypedCapture(label: "bug-resolve-cli-db-row-status", raw_value: extracted, source_kind: "log_line")
+        val evidence = untyped_capture_to_canonical(capture, "bug_resolve_cli_spec/db-row-status")
+        val comparison = compare_evidence(evidence, oracle_spec("bug_resolve_cli_spec/db-row-status", [
+            check_exact("value", marker)
+        ]))
+        expect(comparison.status).to_equal(EvidenceStatus.passed)
+
+        val _removed = dir_remove_all(root)
+
+    it "persists a structured token receipt that survives a fresh load":
+        # @req REQ-SSPEC-APP
+        step("resolve a bug and reload the database from disk")
+        val root = "{bug_resolve_cli_fixture_root()}_rt"
+        val db_path = bug_resolve_cli_fixture_db_path(root)
+        _prepare_fixture(root, "r_spec.spl", "p_spec.spl")
+        expect(bug_resolve_cli_add_bug(root, "tok_rt_001", "src/compiler/x.spl")).to_equal(0)
+
+        expect(bug_resolve_cli_resolve(root, "tok_rt_001", "--input-tokens=10 --output-tokens=20 --cache-read-tokens=3 --cache-create-tokens=2", "none")).to_equal(0)
+
+        step("the bug_token_usage row carries category, total and provider")
+        val content = _spec_file_read(db_path)
+        expect(content.contains("bug_token_usage")).to_equal(true)
+        expect(content.contains("tok_rt_001, compiler, test-provider, 10, 20, 3, 2, 35, test-session, none, 2026-11-14")).to_equal(true)
+
+        step("a second resolve in the same category sees the first as its comparable cohort")
+        expect(bug_resolve_cli_add_bug(root, "tok_rt_002", "src/compiler/y.spl")).to_equal(0)
+        expect(bug_resolve_cli_resolve(root, "tok_rt_002", "--input-tokens=100 --output-tokens=100 --cache-read-tokens=0 --cache-create-tokens=0", "none")).to_equal(1)
+        val after_reject = _spec_file_read(db_path)
+        expect(after_reject.contains("tok_rt_002, compiler")).to_equal(false)
+        expect(after_reject.contains("tok_rt_002, P2, closed")).to_equal(false)
+        val _removed = dir_remove_all(root)
+
+    it "rejects an unknown bug id and writes nothing":
+        # @req REQ-SSPEC-APP
+        step("resolve an id that was never added")
+        val root = "{bug_resolve_cli_fixture_root()}_unk"
+        val db_path = bug_resolve_cli_fixture_db_path(root)
+        _prepare_fixture(root, "r_spec.spl", "p_spec.spl")
+        expect(bug_resolve_cli_add_bug(root, "tok_unk_seed", "src/lib/x.spl")).to_equal(0)
+        val before = _spec_file_read(db_path)
+
+        val code = bug_resolve_cli_resolve(root, "no_such_bug", "--input-tokens=1 --output-tokens=1 --cache-read-tokens=1 --cache-create-tokens=1", "none")
+        expect(code).to_equal(1)
+
+        step("the database file is byte-identical")
+        expect(_spec_file_read(db_path)).to_equal(before)
+        val _removed = dir_remove_all(root)
+
+    it "rejects a missing token receipt and writes nothing":
+        # @req REQ-SSPEC-APP
+        step("resolve without any token flags")
+        val root = "{bug_resolve_cli_fixture_root()}_nr"
+        val db_path = bug_resolve_cli_fixture_db_path(root)
+        _prepare_fixture(root, "r_spec.spl", "p_spec.spl")
+        expect(bug_resolve_cli_add_bug(root, "tok_nr_001", "src/lib/x.spl")).to_equal(0)
+        val before = _spec_file_read(db_path)
+
+        val code = bug_resolve_cli_resolve(root, "tok_nr_001", "", "none")
+        expect(code).to_equal(1)
+
+        step("the bug stays open and no token row exists")
+        val after = _spec_file_read(db_path)
+        expect(after).to_equal(before)
+        expect(after.contains("tok_nr_001, P2, closed")).to_equal(false)
+        val _removed = dir_remove_all(root)

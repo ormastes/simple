@@ -1,0 +1,86 @@
+# @cover src/compiler/35.semantics/perf/collection_static_select_v1.spl 95%
+"""
+## Purpose and audience
+collection_static_select_{map,set}_v1 apply an SDN data_policy rule to a freshly
+built adaptive container: off for an empty source, an error message for any
+failure, and never a half-switched container. Readers are compiler authors who
+wire per-site container selection.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/35.semantics/coverage/collection_static_select_mcdc_spec.spl
+## Compatibility and limitations
+The rule loader reports only SDN diagnostics; the first failing stage decides the message.
+## Verification guidance and troubleshooting
+A RED off-by-default scenario means an empty SDN source started loading rules.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Static container selection
+
+use std.spec.*
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.src.collections.adaptive_set.AdaptiveSet
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetAlgorithm, AdaptiveSetAttribute}
+use compiler.semantics.perf_facts.collection_contracts.{CollectionOriginV1, CollectionCreationKind}
+use compiler.semantics.perf.collection_static_select_v1.*
+
+fn origin() -> CollectionOriginV1:
+    CollectionOriginV1(legacy_site_id: "ast://compiler/resolve#symbols#1", module_key: "compiler.resolve",
+        owner_path: "resolve", binding_name: "symbols", creation_kind: CollectionCreationKind.Local,
+        token_fingerprint: "tok-v1-fnv64:1", type_fingerprint: "ctype-fnv64:2", origin_id: "corigin-v1:77")
+
+fn sdn_for(algorithm: text) -> text:
+    "data_policy:\n    rules:\n        symbols:\n            site: \"ast://compiler/resolve#symbols#1\"\n            algorithm: \"{algorithm}\"\n            pin: true\n"
+
+describe "Static container selection from SDN rules":
+    it "leaves a set untouched when the SDN source is empty":
+        # @req REQ-PSC-005
+        step("Select with an empty source for a set")
+        val set: AdaptiveSet<i64> = AdaptiveSet.new()
+        val out = collection_static_select_set_v1(set, origin(), "", "config/data_policy.sdn", "compiler.resolve", "next_instance").unwrap()
+        val map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+        val map_out = collection_static_select_map_v1(map, origin(), "", "config/data_policy.sdn", "compiler.resolve", "next_instance").unwrap()
+        # @capture(exec): the attribute is still auto
+        step("Verify the attribute is still auto")
+        expect(out.algorithm_attribute()).to_equal(AdaptiveSetAttribute.Auto)
+        expect(map_out.algorithm_attribute()).to_equal(AdaptiveSetAttribute.Auto)
+
+    it "reports a malformed SDN document as an error message":
+        # @req REQ-PSC-005
+        step("Select with text that is not an SDN mapping")
+        val map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+        val outcome = collection_static_select_map_v1(map, origin(), "data_policy: [unclosed", "config/data_policy.sdn", "compiler.resolve", "next_instance")
+        # @capture(exec): an error with a non-empty message
+        step("Verify an error with a non-empty message")
+        expect(outcome.is_err()).to_be(true)
+        expect(outcome.unwrap_err().len()).to_be_greater_than(0)
+
+    it "reports an unknown switch policy from the resolved policy":
+        # @req REQ-PSC-005
+        step("Select with a switch policy the policy record does not know")
+        val map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+        val outcome = collection_static_select_map_v1(map, origin(), sdn_for("hash"), "config/data_policy.sdn", "compiler.resolve", "whenever")
+        # @capture(exec): the policy error names the switch policy
+        step("Verify the policy error names the switch policy")
+        expect(outcome.unwrap_err()).to_contain("switch policy")
+
+    it "applies a pin to a map and a set when the switch policy admits it":
+        # @req REQ-PSC-005
+        step("Select a hash pin for a map and an ordered pin for a set")
+        val map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+        val set: AdaptiveSet<i64> = AdaptiveSet.new()
+        val m = collection_static_select_map_v1(map, origin(), sdn_for("hash"), "config/data_policy.sdn", "compiler.resolve", "next_instance").unwrap()
+        val s = collection_static_select_set_v1(set, origin(), sdn_for("ordered"), "config/data_policy.sdn", "compiler.resolve", "exclusive_live").unwrap()
+        # @capture(exec): the physical algorithm each container now uses
+        step("Verify the physical algorithm each container now uses")
+        expect(m.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        expect(s.inner.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+
+    it "fails a set selection when the policy cannot be decided":
+        # @req REQ-PSC-005
+        step("Select with a switch policy the adapter does not admit")
+        val set: AdaptiveSet<i64> = AdaptiveSet.new()
+        val outcome = collection_static_select_set_v1(set, origin(), sdn_for("hash"), "config/data_policy.sdn", "compiler.resolve", "next_build")
+        # @capture(exec): the adapter refusal is returned
+        step("Verify the adapter refusal is returned")
+        expect(outcome.unwrap_err()).to_contain("switch-policy-not-admitted")

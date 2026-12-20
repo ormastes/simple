@@ -1,0 +1,267 @@
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io_runtime.{host_os, dir_exists, dir_list_or_empty}
+use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
+use std.nogc_async_mut.io.file_meta.{file_exists}
+use std.nogc_sync_mut.sffi.fs.{file_mode}
+
+# Was: read the `OS` env var directly and default to "not Windows" when unset
+# -- fail-open under a stripped bootstrap environment (its captured command
+# transcript carries no `OS` entry at all). Also traced NOT reachable via
+# std.nogc_sync_mut.env.platform.is_windows(): live inside the Stage 2
+# bootstrap sanity harness, that resolver answered false while host_os() (used
+# below) answered "windows" correctly in the very same process -- two
+# disagreeing OS detectors. Compare host_os() directly, matching every other
+# current call site in this compiler that already relies on it (e.g.
+# runtime_compiler.spl's _is_windows). POSIX (`/bin/sh -c`) branch unchanged.
+pub fn backend_shell_tuple(command: text) -> (text, text, i64):
+    if host_os() == "windows":
+        return process_run("cmd.exe", ["/c", command])
+    process_run("/bin/sh", ["-c", command])
+
+# In-process answer to "which of these tool names would the host run by bare
+# name?" -- the question `where <name>` (Windows) and `command -v <name>`
+# (POSIX) answer, without a process spawn per candidate.
+#
+# Perf bug (2026-10-09): detect_llvm_capabilities() asked that question
+# through backend_shell_tuple once per candidate (28 `where` lookups plus
+# 20 `<tool>-NN --version` probes that mostly named absent tools). A cmd.exe
+# spawn costs ~1 s on a Windows host with a long PATH, and the report is
+# computed just to read MirTargetContext.version at the start of MIR lowering,
+# so a one-module hello world spent 66-99 s in the `mir` phase before
+# lower_module() ran (32 ms). Same host rules as the shells, applied here:
+#   Windows: the working directory first, then each PATH entry (`;`
+#            separated, taken verbatim except for the quotes cmd strips);
+#            in each directory the exact name as written, then name + each
+#            PATHEXT extension in PATHEXT order (default .COM;.EXE;.BAT;.CMD
+#            when unset) -- the order `where` reports. A hit is reported
+#            with the file name's ON-DISK case (what `where` prints), read
+#            from one directory listing of the hit's directory.
+#   POSIX:   each PATH entry (`:` separated, verbatim, an empty entry
+#            meaning the working directory), plain name only, and only a
+#            regular file with an executable bit set -- `command -v` skips a
+#            non-executable file. PATH absent (not merely empty) searches
+#            the sh default `/usr/local/bin:/usr/bin:/bin`.
+# A candidate written with a directory component is checked as given, like
+# `command -v /abs/tool`. A host with no PATH and none of those directories
+# (SimpleOS, scrubbed bootstrap environment) yields "" -- the same "not
+# detected" answer the shells gave, with no spawn attempted.
+pub fn backend_tool_on_path(candidates: [text]) -> text:
+    if candidates.len() == 0:
+        return ""
+    val windows = host_os() == "windows"
+    val raw_dirs = _backend_tool_search_dirs(windows)
+    if not windows and candidates.len() == 1:
+        # Each file probe already rejects a missing parent. Stop at the first
+        # executable without inspecting later directories on this PATH.
+        return _backend_tool_resolve(candidate: candidates[0], dirs: raw_dirs, exts: [""], windows: false)
+    var dirs: [text] = []
+    for dir in raw_dirs:
+        if dir == "." or dir_exists(dir):
+            dirs.push(dir)
+    val exts = if windows: _backend_tool_path_exts() else: [""]
+    if windows:
+        return _backend_tool_on_path_windows(candidates, dirs, exts)
+    for candidate in candidates:
+        val found = _backend_tool_resolve(candidate: candidate, dirs: dirs, exts: exts, windows: false)
+        if found != "":
+            return found
+    ""
+
+fn _backend_tool_ascii_lower_byte(b: i64) -> i64:
+    if b >= 65 and b <= 90: b + 32 else: b
+
+fn _backend_tool_initial_wanted(b: i64, initials: [i64], allow_non_ascii: bool) -> bool:
+    if b >= 128:
+        return allow_non_ascii
+    val low = _backend_tool_ascii_lower_byte(b)
+    for w in initials:
+        if w == low:
+            return true
+    false
+
+fn _backend_tool_on_path_windows(candidates: [text], dirs: [text], exts: [text]) -> text:
+    val n = candidates.len()
+    var results: [text] = []
+    var is_direct: [bool] = []
+    var cand_lowers: [text] = []
+    var want_initials: [i64] = []
+    var want_non_ascii = false
+    var limit = n
+    var has_bare_before_limit = false
+    var k = 0
+    while k < n:
+        val cand = candidates[k]
+        results.push("")
+        cand_lowers.push(cand.lower())
+        val direct = cand.contains("/") or cand.contains("\\")
+        is_direct.push(direct)
+        if cand != "" and k < limit:
+            if direct:
+                val hit = _backend_tool_resolve(candidate: cand, dirs: [], exts: exts, windows: true)
+                if hit != "":
+                    results[k] = hit
+                    limit = k
+            else:
+                has_bare_before_limit = true
+                val b0 = cand.byte_at(0)
+                if b0 >= 128:
+                    want_non_ascii = true
+                else:
+                    val ch = _backend_tool_ascii_lower_byte(b0)
+                    if not want_initials.contains(ch):
+                        want_initials.push(ch)
+        k = k + 1
+    if not has_bare_before_limit or limit == 0:
+        var i = 0
+        while i < n:
+            if results[i] != "":
+                return results[i]
+            i = i + 1
+        return ""
+    var exts_lower: [text] = []
+    for ext in exts:
+        exts_lower.push(ext.lower())
+    for dir in dirs:
+        var any_hit = false
+        var chk = 0
+        while chk < limit and not any_hit:
+            if not is_direct[chk] and results[chk] == "" and candidates[chk] != "":
+                val cand = candidates[chk]
+                if _backend_tool_file(path: _backend_tool_join(dir: dir, name: cand, windows: true), windows: true):
+                    any_hit = true
+                    break
+                var ei_chk = 0
+                while ei_chk < exts.len():
+                    if _backend_tool_file(path: _backend_tool_join(dir: dir, name: cand + exts[ei_chk], windows: true), windows: true):
+                        any_hit = true
+                        break
+                    ei_chk = ei_chk + 1
+            chk = chk + 1
+        if not any_hit:
+            continue
+        val entries = dir_list_or_empty(dir)
+        if entries.len() == 0:
+            continue
+        var exact_names: Dict<text, bool> = {}
+        var lower_first: Dict<text, text> = {}
+        for entry in entries:
+            if entry.byte_len() > 0 and _backend_tool_initial_wanted(entry.byte_at(0), want_initials, want_non_ascii):
+                exact_names[entry] = true
+                val low = entry.lower()
+                if not lower_first.contains_key(low):
+                    lower_first[low] = entry
+        if exact_names.keys().len() == 0:
+            continue
+        var unresolved_bare = 0
+        var c = 0
+        while c < limit:
+            if not is_direct[c] and results[c] == "" and candidates[c] != "":
+                val cand = candidates[c]
+                val cand_low = cand_lowers[c]
+                var matched = ""
+                var disk_name = ""
+                if exact_names.contains_key(cand):
+                    disk_name = cand
+                elif lower_first.contains_key(cand_low):
+                    disk_name = lower_first[cand_low]
+                if disk_name != "":
+                    val probe = _backend_tool_join(dir: dir, name: disk_name, windows: true)
+                    if _backend_tool_file(path: probe, windows: true):
+                        matched = probe
+                if matched == "":
+                    var ei = 0
+                    while ei < exts.len() and matched == "":
+                        val ext_name = cand + exts[ei]
+                        val ext_low = cand_low + exts_lower[ei]
+                        var ext_disk = ""
+                        if exact_names.contains_key(ext_name):
+                            ext_disk = ext_name
+                        elif lower_first.contains_key(ext_low):
+                            ext_disk = lower_first[ext_low]
+                        if ext_disk != "":
+                            val probe_ext = _backend_tool_join(dir: dir, name: ext_disk, windows: true)
+                            if _backend_tool_file(path: probe_ext, windows: true):
+                                matched = probe_ext
+                        ei = ei + 1
+                if matched != "":
+                    results[c] = matched
+                    if c == 0:
+                        return matched
+                    if c < limit:
+                        limit = c
+                else:
+                    unresolved_bare = unresolved_bare + 1
+            c = c + 1
+        if unresolved_bare == 0:
+            break
+    var i = 0
+    while i < n:
+        if results[i] != "":
+            return results[i]
+        i = i + 1
+    ""
+
+fn _backend_tool_search_dirs(windows: bool) -> [text]:
+    val path_env = sosix_env_get_nullable("PATH")
+    val raw = if path_env.is_some(): path_env! elif windows: "" else: "/usr/local/bin:/usr/bin:/bin"
+    var dirs: [text] = []
+    var seen: Dict<text, bool> = {}
+    if windows:
+        dirs.push(".")
+        seen["."] = true
+    for entry in raw.split(if windows: ";" else: ":"):
+        val dir = if windows: _backend_tool_strip_quotes(entry) else: entry
+        val resolved_dir = if dir == "" and not windows: "." else: dir
+        if resolved_dir != "":
+            val key = if windows: resolved_dir.lower() else: resolved_dir
+            if not seen.contains_key(key):
+                seen[key] = true
+                dirs.push(resolved_dir)
+    dirs
+
+fn _backend_tool_strip_quotes(entry: text) -> text:
+    if not entry.contains("\""):
+        return entry
+    entry.replace("\"", "")
+
+fn _backend_tool_path_exts() -> [text]:
+    val raw = sosix_env_get_nullable("PATHEXT") ?? ""
+    val source = if raw.trim() == "": ".COM;.EXE;.BAT;.CMD" else: raw
+    var exts: [text] = []
+    for entry in source.split(";"):
+        if entry != "":
+            exts.push(entry)
+    exts
+
+fn _backend_tool_file(path: text, windows: bool) -> bool:
+    if not file_exists(path) or dir_exists(path):
+        return false
+    if windows:
+        return true
+    # `command -v` only reports a file the caller may execute; mode -1 means
+    # the bits could not be read and is treated as not executable.
+    val mode = file_mode(path)
+    mode >= 0 and (mode & 73) != 0
+
+fn _backend_tool_join(dir: text, name: text, windows: bool) -> text:
+    if dir.ends_with("/") or (windows and dir.ends_with("\\")):
+        return dir + name
+    dir + (if windows: "\\" else: "/") + name
+
+fn _backend_tool_resolve(candidate: text, dirs: [text], exts: [text], windows: bool) -> text:
+    if candidate == "":
+        return ""
+    if candidate.contains("/") or candidate.contains("\\"):
+        if _backend_tool_file(path: candidate, windows: windows):
+            return candidate
+        if windows:
+            for ext in exts:
+                if _backend_tool_file(path: candidate + ext, windows: true):
+                    return candidate + ext
+        return ""
+    # Windows bare-name lookups route through `_backend_tool_on_path_windows`.
+    for dir in dirs:
+        val full = _backend_tool_join(dir: dir, name: candidate, windows: false)
+        if _backend_tool_file(path: full, windows: false):
+            return full
+    ""

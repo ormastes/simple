@@ -1,0 +1,1103 @@
+# Pure SoSix-only worker inventory, launch plan, receipt verification, and
+# bounded framed TCP dispatch for Simple Orchestrator <-> Caret Suite.
+#
+# Leaf module on purpose: imports only `std.common.*`, `caret_session_codec_v1`,
+# and `std.nogc_sync_mut.io.tcp.TcpStream` (< 180 module closure, zero `app.io.*`,
+# zero `server_command_v1`/`validation`/`cs_dashboard`, zero `extern fn` / `rt_*`).
+
+use app.orchestrator.caret_session_codec_v1.{
+    orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
+    orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
+use app.orchestrator.caret_session_protocol_v1.orchestrator_caret_loopback_addr_valid_v1
+use std.common.crypto.sha256.sha256_text
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
+use std.nogc_sync_mut.io.tcp.TcpStream
+use std.io.types.IoError
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
+
+# reason: Wire inventory fields mirror worker heartbeat timestamps, capacity quotas, and boolean lifecycle flags directly.
+@allow(primitive_api)
+pub struct CaretWorkerInventoryRecordV1:
+    worker_id: text
+    listen_addr: text
+    token: text
+    capability_rev: i64
+    last_heartbeat_ms: i64
+    stale_after_ms: i64
+    placement_expires_at_ms: i64
+    arch: text
+    os_name: text
+    runtime_class: text
+    cpu_capacity_millis: i64
+    cpu_reserved_millis: i64
+    mem_capacity_mib: i64
+    mem_reserved_mib: i64
+    max_concurrent_launches: i64
+    active_launches: i64
+    provider_checks: Dict<text, text>
+    draining: bool
+    revoked: bool
+
+# reason: Launch plan carries integer resource/PTY geometry quotas and explicit opt-in auto_place flag across wire serialization.
+@allow(primitive_api)
+pub struct CaretLaunchPlanV1:
+    group_id: text
+    row_index: i64
+    request_uid: text
+    controller_id: text
+    worker_id: text
+    auto_place: bool = false
+    environment_kind: text
+    image_ref: text
+    image_digest: text
+    image_arch: text
+    project_snapshot_digest: text
+    revision_ref: text
+    patch_digest: text
+    role: text
+    provider: text
+    profile_ref: text
+    cpu_millis: i64
+    memory_mib: i64
+    pty_cols: i64
+    pty_rows: i64
+    plan_digest: text = ""
+
+# reason: Worker receipt carries wire booleans and generation/PID scalars distinguishing intent_retained, process_started, and provider_answered.
+@allow(primitive_api)
+pub struct CaretWorkerReceiptV1:
+    request_uid: text
+    plan_digest: text
+    worker_id: text
+    allocation_id: text
+    container_id: text
+    image_digest: text
+    workspace_digest: text
+    worktree_path: text
+    read_only_mount: bool
+    provider_pid: i64
+    smux_session: text
+    smux_pane: text
+    generation: i64
+    intent_retained: bool
+    process_started: bool
+    provider_answered: bool
+    provider_state: text
+    error_code: text
+
+# reason: Allocation record tracks monotonic generation counter and dirty_worktree flag across restart reconciliation.
+@allow(primitive_api)
+pub struct CaretSessionAllocationV1:
+    request_uid: text
+    group_id: text
+    worker_id: text
+    plan: CaretLaunchPlanV1
+    receipt: Option<CaretWorkerReceiptV1>
+    state: text
+    generation: i64
+    dirty_worktree: bool
+
+# reason: Controller dispatch registry exposes direct_local_disabled policy toggle directly to service admission gates.
+@allow(primitive_api)
+pub struct CaretControllerDispatchRegistryV1:
+    direct_local_disabled: bool
+    workers: Dict<text, CaretWorkerInventoryRecordV1>
+    allocations: Dict<text, CaretSessionAllocationV1>
+    reservations_by_uid: Dict<text, text>
+
+# reason: Host probe view surfaces computed availability scalars and boolean liveness flags to UI and service callers.
+@allow(primitive_api)
+pub struct CaretHostProbeResultV1:
+    worker_id: text
+    listen_addr: text
+    arch: text
+    os_name: text
+    runtime_class: text
+    healthy: bool
+    status_reason: text
+    cpu_available_millis: i64
+    mem_available_mib: i64
+    active_launches: i64
+    max_concurrent_launches: i64
+    stale: bool
+    placement_expired: bool
+    capability_rev: i64
+
+# reason: Registry constructor takes boolean direct_local_disabled policy toggle.
+@allow(primitive_api)
+pub fn caret_dispatch_registry_new_v1(direct_local_disabled: bool) -> CaretControllerDispatchRegistryV1:
+    CaretControllerDispatchRegistryV1(
+        direct_local_disabled: direct_local_disabled,
+        workers: {},
+        allocations: {},
+        reservations_by_uid: {}
+    )
+
+fn _caret_safe_ref_v1(value: text, max_len: i64) -> bool:
+    if value == "" or value.byte_len() > max_len:
+        return false
+    if value.trim() != value:
+        return false
+    if (value.contains("\0") or value.contains("\n") or
+            value.contains("\r") or value.contains("\t")):
+        return false
+    true
+
+fn _caret_sort_text_keys_v1(keys: [text]) -> [text]:
+    var out: [text] = []
+    for k in keys:
+        out.push(k)
+    var i = 1
+    while i < out.len():
+        val cur = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > cur:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = cur
+        i = i + 1
+    out
+
+fn _caret_launch_plan_fields_v1(plan: CaretLaunchPlanV1, include_digest: bool) -> Dict<text, SdnValue>:
+    var fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("caret-launch-plan-v1"),
+        "groupId": SdnValue.String(plan.group_id),
+        "rowIndex": SdnValue.Int(plan.row_index),
+        "requestUid": SdnValue.String(plan.request_uid),
+        "controllerId": SdnValue.String(plan.controller_id),
+        "workerId": SdnValue.String(plan.worker_id),
+        "autoPlace": SdnValue.Bool(plan.auto_place),
+        "environmentKind": SdnValue.String(plan.environment_kind),
+        "imageRef": SdnValue.String(plan.image_ref),
+        "imageDigest": SdnValue.String(plan.image_digest),
+        "imageArch": SdnValue.String(plan.image_arch),
+        "projectSnapshotDigest": SdnValue.String(plan.project_snapshot_digest),
+        "revisionRef": SdnValue.String(plan.revision_ref),
+        "patchDigest": SdnValue.String(plan.patch_digest),
+        "role": SdnValue.String(plan.role),
+        "provider": SdnValue.String(plan.provider),
+        "profileRef": SdnValue.String(plan.profile_ref),
+        "cpuMillis": SdnValue.Int(plan.cpu_millis),
+        "memoryMib": SdnValue.Int(plan.memory_mib),
+        "ptyCols": SdnValue.Int(plan.pty_cols),
+        "ptyRows": SdnValue.Int(plan.pty_rows)
+    }
+    if include_digest:
+        fields["planDigest"] = SdnValue.String(plan.plan_digest)
+    fields
+
+pub fn caret_launch_plan_canonical_sdn_v1(plan: CaretLaunchPlanV1) -> text:
+    sdn_encode_canonical(SdnValue.Dict(_caret_launch_plan_fields_v1(plan, false)))
+
+pub fn caret_launch_plan_encode_v1(plan: CaretLaunchPlanV1) -> text:
+    sdn_encode_canonical(SdnValue.Dict(_caret_launch_plan_fields_v1(plan, true))) + "\n"
+
+pub fn caret_launch_plan_finalize_v1(plan: CaretLaunchPlanV1) -> Result<CaretLaunchPlanV1, text>:
+    if not builder_identifier_valid_v1(plan.group_id):
+        return Err("launch-plan-group-id-invalid")
+    if plan.row_index < 0:
+        return Err("launch-plan-row-index-invalid")
+    if not builder_identifier_valid_v1(plan.request_uid):
+        return Err("launch-plan-request-uid-invalid")
+    if not builder_identifier_valid_v1(plan.controller_id):
+        return Err("launch-plan-controller-id-invalid")
+    if plan.worker_id != "" and not builder_identifier_valid_v1(plan.worker_id):
+        return Err("launch-plan-worker-id-invalid")
+    if plan.environment_kind != "container" and plan.environment_kind != "native":
+        return Err("launch-plan-environment-invalid")
+    if plan.role != "writer" and plan.role != "reviewer":
+        return Err("launch-plan-role-invalid")
+    if not builder_identifier_valid_v1(plan.provider):
+        return Err("launch-plan-provider-invalid")
+    if not builder_digest_valid_v1(plan.project_snapshot_digest):
+        return Err("launch-plan-snapshot-digest-invalid")
+    if plan.patch_digest != "" and not builder_digest_valid_v1(plan.patch_digest):
+        return Err("launch-plan-patch-digest-invalid")
+    if not _caret_safe_ref_v1(plan.revision_ref, 256):
+        return Err("launch-plan-revision-ref-invalid")
+    if plan.profile_ref != "" and not _caret_safe_ref_v1(plan.profile_ref, 256):
+        return Err("launch-plan-profile-ref-invalid")
+    if plan.environment_kind == "container":
+        if not _caret_safe_ref_v1(plan.image_ref, 512):
+            return Err("launch-plan-image-ref-invalid")
+        if not builder_digest_valid_v1(plan.image_digest):
+            return Err("launch-plan-image-digest-invalid")
+        if not builder_identifier_valid_v1(plan.image_arch):
+            return Err("launch-plan-image-arch-invalid")
+    else:
+        if plan.image_ref != "" and not _caret_safe_ref_v1(plan.image_ref, 512):
+            return Err("launch-plan-image-ref-invalid")
+        if plan.image_digest != "" and not builder_digest_valid_v1(plan.image_digest):
+            return Err("launch-plan-image-digest-invalid")
+        if plan.image_arch != "" and not builder_identifier_valid_v1(plan.image_arch):
+            return Err("launch-plan-image-arch-invalid")
+    if plan.cpu_millis <= 0 or plan.cpu_millis > 128000:
+        return Err("launch-plan-cpu-invalid")
+    if plan.memory_mib <= 0 or plan.memory_mib > 1048576:
+        return Err("launch-plan-memory-invalid")
+    if plan.pty_cols <= 0 or plan.pty_cols > 512 or plan.pty_rows <= 0 or plan.pty_rows > 256:
+        return Err("launch-plan-pty-invalid")
+
+    val digest = sha256_text("caret-launch-plan-v1\n" + caret_launch_plan_canonical_sdn_v1(plan))
+    Ok(CaretLaunchPlanV1(
+        group_id: plan.group_id,
+        row_index: plan.row_index,
+        request_uid: plan.request_uid,
+        controller_id: plan.controller_id,
+        worker_id: plan.worker_id,
+        auto_place: plan.auto_place,
+        environment_kind: plan.environment_kind,
+        image_ref: plan.image_ref,
+        image_digest: plan.image_digest,
+        image_arch: plan.image_arch,
+        project_snapshot_digest: plan.project_snapshot_digest,
+        revision_ref: plan.revision_ref,
+        patch_digest: plan.patch_digest,
+        role: plan.role,
+        provider: plan.provider,
+        profile_ref: plan.profile_ref,
+        cpu_millis: plan.cpu_millis,
+        memory_mib: plan.memory_mib,
+        pty_cols: plan.pty_cols,
+        pty_rows: plan.pty_rows,
+        plan_digest: digest
+    ))
+
+pub fn caret_launch_plan_decode_v1(source: text) -> Result<CaretLaunchPlanV1, text>:
+    val d = orchestrator_caret_parse_dict_v1(source)?
+    if (orchestrator_caret_int_v1(d, "version", 0) != 1 or
+            orchestrator_caret_str_v1(d, "kind") != "caret-launch-plan-v1"):
+        return Err("launch-plan-sdn-invalid")
+    val raw = CaretLaunchPlanV1(
+        group_id: orchestrator_caret_str_v1(d, "groupId"),
+        row_index: orchestrator_caret_int_v1(d, "rowIndex", -1),
+        request_uid: orchestrator_caret_str_v1(d, "requestUid"),
+        controller_id: orchestrator_caret_str_v1(d, "controllerId"),
+        worker_id: orchestrator_caret_str_v1(d, "workerId"),
+        auto_place: orchestrator_caret_bool_v1(d, "autoPlace"),
+        environment_kind: orchestrator_caret_str_v1(d, "environmentKind"),
+        image_ref: orchestrator_caret_str_v1(d, "imageRef"),
+        image_digest: orchestrator_caret_str_v1(d, "imageDigest"),
+        image_arch: orchestrator_caret_str_v1(d, "imageArch"),
+        project_snapshot_digest: orchestrator_caret_str_v1(d, "projectSnapshotDigest"),
+        revision_ref: orchestrator_caret_str_v1(d, "revisionRef"),
+        patch_digest: orchestrator_caret_str_v1(d, "patchDigest"),
+        role: orchestrator_caret_str_v1(d, "role"),
+        provider: orchestrator_caret_str_v1(d, "provider"),
+        profile_ref: orchestrator_caret_str_v1(d, "profileRef"),
+        cpu_millis: orchestrator_caret_int_v1(d, "cpuMillis", -1),
+        memory_mib: orchestrator_caret_int_v1(d, "memoryMib", -1),
+        pty_cols: orchestrator_caret_int_v1(d, "ptyCols", -1),
+        pty_rows: orchestrator_caret_int_v1(d, "ptyRows", -1),
+        plan_digest: orchestrator_caret_str_v1(d, "planDigest")
+    )
+    val finalized = caret_launch_plan_finalize_v1(raw)?
+    if raw.plan_digest != "" and raw.plan_digest != finalized.plan_digest:
+        return Err("launch-plan-digest-mismatch")
+    Ok(finalized)
+
+pub fn caret_worker_receipt_encode_v1(receipt: CaretWorkerReceiptV1) -> text:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("caret-worker-receipt-v1"),
+        "requestUid": SdnValue.String(receipt.request_uid),
+        "planDigest": SdnValue.String(receipt.plan_digest),
+        "workerId": SdnValue.String(receipt.worker_id),
+        "allocationId": SdnValue.String(receipt.allocation_id),
+        "containerId": SdnValue.String(receipt.container_id),
+        "imageDigest": SdnValue.String(receipt.image_digest),
+        "workspaceDigest": SdnValue.String(receipt.workspace_digest),
+        "worktreePath": SdnValue.String(receipt.worktree_path),
+        "readOnlyMount": SdnValue.Bool(receipt.read_only_mount),
+        "providerPid": SdnValue.Int(receipt.provider_pid),
+        "smuxSession": SdnValue.String(receipt.smux_session),
+        "smuxPane": SdnValue.String(receipt.smux_pane),
+        "generation": SdnValue.Int(receipt.generation),
+        "intentRetained": SdnValue.Bool(receipt.intent_retained),
+        "processStarted": SdnValue.Bool(receipt.process_started),
+        "providerAnswered": SdnValue.Bool(receipt.provider_answered),
+        "providerState": SdnValue.String(receipt.provider_state),
+        "errorCode": SdnValue.String(receipt.error_code)
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+pub fn caret_worker_receipt_decode_v1(source: text) -> Result<CaretWorkerReceiptV1, text>:
+    val d = orchestrator_caret_parse_dict_v1(source)?
+    if (orchestrator_caret_int_v1(d, "version", 0) != 1 or
+            orchestrator_caret_str_v1(d, "kind") != "caret-worker-receipt-v1"):
+        return Err("worker-receipt-sdn-invalid")
+    Ok(CaretWorkerReceiptV1(
+        request_uid: orchestrator_caret_str_v1(d, "requestUid"),
+        plan_digest: orchestrator_caret_str_v1(d, "planDigest"),
+        worker_id: orchestrator_caret_str_v1(d, "workerId"),
+        allocation_id: orchestrator_caret_str_v1(d, "allocationId"),
+        container_id: orchestrator_caret_str_v1(d, "containerId"),
+        image_digest: orchestrator_caret_str_v1(d, "imageDigest"),
+        workspace_digest: orchestrator_caret_str_v1(d, "workspaceDigest"),
+        worktree_path: orchestrator_caret_str_v1(d, "worktreePath"),
+        read_only_mount: orchestrator_caret_bool_v1(d, "readOnlyMount"),
+        provider_pid: orchestrator_caret_int_v1(d, "providerPid", -1),
+        smux_session: orchestrator_caret_str_v1(d, "smuxSession"),
+        smux_pane: orchestrator_caret_str_v1(d, "smuxPane"),
+        generation: orchestrator_caret_int_v1(d, "generation", 0),
+        intent_retained: orchestrator_caret_bool_v1(d, "intentRetained"),
+        process_started: orchestrator_caret_bool_v1(d, "processStarted"),
+        provider_answered: orchestrator_caret_bool_v1(d, "providerAnswered"),
+        provider_state: orchestrator_caret_str_v1(d, "providerState"),
+        error_code: orchestrator_caret_str_v1(d, "errorCode")
+    ))
+
+pub fn caret_worker_inventory_encode_v1(worker: CaretWorkerInventoryRecordV1) -> text:
+    var checks_dict: Dict<text, SdnValue> = {}
+    for k in _caret_sort_text_keys_v1(worker.provider_checks.keys()):
+        checks_dict[k] = SdnValue.String(worker.provider_checks[k])
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("caret-worker-inventory-v1"),
+        "workerId": SdnValue.String(worker.worker_id),
+        "listenAddr": SdnValue.String(worker.listen_addr),
+        "token": SdnValue.String(worker.token),
+        "capabilityRev": SdnValue.Int(worker.capability_rev),
+        "lastHeartbeatMs": SdnValue.Int(worker.last_heartbeat_ms),
+        "staleAfterMs": SdnValue.Int(worker.stale_after_ms),
+        "placementExpiresAtMs": SdnValue.Int(worker.placement_expires_at_ms),
+        "arch": SdnValue.String(worker.arch),
+        "osName": SdnValue.String(worker.os_name),
+        "runtimeClass": SdnValue.String(worker.runtime_class),
+        "cpuCapacityMillis": SdnValue.Int(worker.cpu_capacity_millis),
+        "cpuReservedMillis": SdnValue.Int(worker.cpu_reserved_millis),
+        "memCapacityMib": SdnValue.Int(worker.mem_capacity_mib),
+        "memReservedMib": SdnValue.Int(worker.mem_reserved_mib),
+        "maxConcurrentLaunches": SdnValue.Int(worker.max_concurrent_launches),
+        "activeLaunches": SdnValue.Int(worker.active_launches),
+        "providerChecks": SdnValue.Dict(checks_dict),
+        "draining": SdnValue.Bool(worker.draining),
+        "revoked": SdnValue.Bool(worker.revoked)
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+pub fn caret_worker_inventory_decode_v1(source: text) -> Result<CaretWorkerInventoryRecordV1, text>:
+    val d = orchestrator_caret_parse_dict_v1(source)?
+    if (orchestrator_caret_int_v1(d, "version", 0) != 1 or
+            orchestrator_caret_str_v1(d, "kind") != "caret-worker-inventory-v1"):
+        return Err("worker-inventory-sdn-invalid")
+    var checks: Dict<text, text> = {}
+    if d.contains_key("providerChecks"):
+        match d["providerChecks"]:
+            case SdnValue.Dict(raw_checks):
+                for k in raw_checks.keys():
+                    match raw_checks[k]:
+                        case SdnValue.String(v): checks[k] = v
+                        case _: pass
+            case _: pass
+    Ok(CaretWorkerInventoryRecordV1(
+        worker_id: orchestrator_caret_str_v1(d, "workerId"),
+        listen_addr: orchestrator_caret_str_v1(d, "listenAddr"),
+        token: orchestrator_caret_str_v1(d, "token"),
+        capability_rev: orchestrator_caret_int_v1(d, "capabilityRev", 0),
+        last_heartbeat_ms: orchestrator_caret_int_v1(d, "lastHeartbeatMs", 0),
+        stale_after_ms: orchestrator_caret_int_v1(d, "staleAfterMs", 0),
+        placement_expires_at_ms: orchestrator_caret_int_v1(d, "placementExpiresAtMs", 0),
+        arch: orchestrator_caret_str_v1(d, "arch"),
+        os_name: orchestrator_caret_str_v1(d, "osName"),
+        runtime_class: orchestrator_caret_str_v1(d, "runtimeClass"),
+        cpu_capacity_millis: orchestrator_caret_int_v1(d, "cpuCapacityMillis", 0),
+        cpu_reserved_millis: orchestrator_caret_int_v1(d, "cpuReservedMillis", 0),
+        mem_capacity_mib: orchestrator_caret_int_v1(d, "memCapacityMib", 0),
+        mem_reserved_mib: orchestrator_caret_int_v1(d, "memReservedMib", 0),
+        max_concurrent_launches: orchestrator_caret_int_v1(d, "maxConcurrentLaunches", 0),
+        active_launches: orchestrator_caret_int_v1(d, "activeLaunches", 0),
+        provider_checks: checks,
+        draining: orchestrator_caret_bool_v1(d, "draining"),
+        revoked: orchestrator_caret_bool_v1(d, "revoked")
+    ))
+
+# Marks a known worker alive at now_ms: heartbeat and placement lease only;
+# reservations, active launches, drain and revoke state are kept. An unknown
+# worker id leaves the registry unchanged.
+# reason: Heartbeat refresh takes wall-clock epoch millisecond now_ms and a lease length in milliseconds.
+@allow(primitive_api)
+pub fn caret_registry_refresh_worker_heartbeat_v1(reg: CaretControllerDispatchRegistryV1,
+        worker_id: text, now_ms: i64, lease_ms: i64) -> CaretControllerDispatchRegistryV1:
+    if not reg.workers.contains_key(worker_id):
+        return reg
+    var w = reg.workers[worker_id]
+    w.last_heartbeat_ms = now_ms
+    w.placement_expires_at_ms = now_ms + lease_ms
+    caret_registry_register_worker_v1(reg, w)
+
+# Records the controller's live probe of a registered worker, its only
+# liveness signal (workers push no heartbeat). Alive: heartbeat and placement
+# lease renewed as by caret_registry_refresh_worker_heartbeat_v1, capability
+# revision bumped. Not alive: heartbeat cleared, so placement fails closed with
+# worker-stale. An unknown worker id leaves the registry unchanged.
+# reason: Live probe recording takes wall-clock epoch millisecond now_ms and a lease length in milliseconds.
+@allow(primitive_api)
+pub fn caret_registry_record_live_probe_v1(reg: CaretControllerDispatchRegistryV1,
+        worker_id: text, alive: bool, now_ms: i64, lease_ms: i64) -> CaretControllerDispatchRegistryV1:
+    if not reg.workers.contains_key(worker_id):
+        return reg
+    var w = reg.workers[worker_id]
+    if not alive:
+        w.last_heartbeat_ms = 0
+        return caret_registry_register_worker_v1(reg, w)
+    w.capability_rev = w.capability_rev + 1
+    caret_registry_refresh_worker_heartbeat_v1(caret_registry_register_worker_v1(reg, w), worker_id, now_ms, lease_ms)
+
+# A registrable worker address is `127.0.0.1:<port 1..65535>`: every
+# caret-serve binds loopback only, and the controller sends the worker's
+# bearer token in plaintext to this address. The address is stored as given
+# and compared byte-for-byte (the controller's self-test), so the port must be
+# its canonical spelling: ASCII digits only, no sign, space or leading zero.
+pub fn caret_worker_listen_addr_check_v1(listen_addr: text) -> Result<text, text>:
+    if not orchestrator_caret_loopback_addr_valid_v1(listen_addr):
+        return Err("worker-addr-not-loopback")
+    Ok(listen_addr)
+
+pub fn caret_registry_register_worker_v1(reg: CaretControllerDispatchRegistryV1,
+        worker: CaretWorkerInventoryRecordV1) -> CaretControllerDispatchRegistryV1:
+    if not builder_identifier_valid_v1(worker.worker_id):
+        return reg
+    var workers = reg.workers
+    workers[worker.worker_id] = worker
+    CaretControllerDispatchRegistryV1(
+        direct_local_disabled: reg.direct_local_disabled,
+        workers: workers,
+        allocations: reg.allocations,
+        reservations_by_uid: reg.reservations_by_uid
+    )
+
+fn _caret_worker_stale_v1(worker: CaretWorkerInventoryRecordV1, now_ms: i64) -> bool:
+    if worker.stale_after_ms <= 0:
+        return true
+    now_ms - worker.last_heartbeat_ms > worker.stale_after_ms
+
+fn _caret_worker_placement_expired_v1(worker: CaretWorkerInventoryRecordV1, now_ms: i64) -> bool:
+    now_ms >= worker.placement_expires_at_ms
+
+fn _caret_probe_worker_record_v1(worker: CaretWorkerInventoryRecordV1, now_ms: i64) -> CaretHostProbeResultV1:
+    val stale = _caret_worker_stale_v1(worker, now_ms)
+    val expired = _caret_worker_placement_expired_v1(worker, now_ms)
+    val cpu_avail = if worker.cpu_capacity_millis > worker.cpu_reserved_millis:
+        worker.cpu_capacity_millis - worker.cpu_reserved_millis else: 0
+    val mem_avail = if worker.mem_capacity_mib > worker.mem_reserved_mib:
+        worker.mem_capacity_mib - worker.mem_reserved_mib else: 0
+    var status = "ready"
+    var healthy = true
+    if worker.revoked:
+        status = "worker-revoked"
+        healthy = false
+    elif worker.draining:
+        status = "worker-draining"
+        healthy = false
+    elif stale:
+        status = "worker-stale"
+        healthy = false
+    elif expired:
+        status = "worker-placement-expired"
+        healthy = false
+    elif worker.active_launches >= worker.max_concurrent_launches or cpu_avail <= 0 or mem_avail <= 0:
+        status = "worker-quota-exhausted"
+        healthy = false
+    CaretHostProbeResultV1(
+        worker_id: worker.worker_id,
+        listen_addr: worker.listen_addr,
+        arch: worker.arch,
+        os_name: worker.os_name,
+        runtime_class: worker.runtime_class,
+        healthy: healthy,
+        status_reason: status,
+        cpu_available_millis: cpu_avail,
+        mem_available_mib: mem_avail,
+        active_launches: worker.active_launches,
+        max_concurrent_launches: worker.max_concurrent_launches,
+        stale: stale,
+        placement_expired: expired,
+        capability_rev: worker.capability_rev
+    )
+
+# reason: Host probe takes wall-clock epoch millisecond timestamp now_ms to evaluate heartbeat staleness and lease expiry.
+@allow(primitive_api)
+pub fn caret_registry_probe_host_v1(reg: CaretControllerDispatchRegistryV1,
+        worker_id: text, now_ms: i64) -> Result<CaretHostProbeResultV1, text>:
+    if not reg.workers.contains_key(worker_id):
+        return Err("worker-unknown")
+    Ok(_caret_probe_worker_record_v1(reg.workers[worker_id], now_ms))
+
+# reason: Host listing takes wall-clock epoch millisecond timestamp now_ms to evaluate worker freshness consistently.
+@allow(primitive_api)
+pub fn caret_registry_list_hosts_v1(reg: CaretControllerDispatchRegistryV1,
+        now_ms: i64) -> [CaretHostProbeResultV1]:
+    var out: [CaretHostProbeResultV1] = []
+    for worker_id in _caret_sort_text_keys_v1(reg.workers.keys()):
+        out.push(_caret_probe_worker_record_v1(reg.workers[worker_id], now_ms))
+    out
+
+fn _caret_check_worker_eligible_v1(worker: CaretWorkerInventoryRecordV1,
+        plan: CaretLaunchPlanV1, now_ms: i64) -> Result<bool, text>:
+    if worker.revoked:
+        return Err("worker-revoked")
+    if worker.draining:
+        return Err("worker-draining")
+    if _caret_worker_stale_v1(worker, now_ms):
+        return Err("worker-stale")
+    if _caret_worker_placement_expired_v1(worker, now_ms):
+        return Err("worker-placement-expired")
+    _caret_check_worker_fit_v1(worker, plan)
+
+# Eligibility with liveness waived: what a successful live probe would leave
+# placeable (a probe renews only the heartbeat and the placement lease).
+fn _caret_check_worker_eligible_ignoring_liveness_v1(worker: CaretWorkerInventoryRecordV1,
+        plan: CaretLaunchPlanV1) -> Result<bool, text>:
+    if worker.revoked:
+        return Err("worker-revoked")
+    if worker.draining:
+        return Err("worker-draining")
+    _caret_check_worker_fit_v1(worker, plan)
+
+fn _caret_check_worker_fit_v1(worker: CaretWorkerInventoryRecordV1,
+        plan: CaretLaunchPlanV1) -> Result<bool, text>:
+    if plan.environment_kind == "container" and plan.image_arch != worker.arch:
+        return Err("worker-image-arch-mismatch")
+    if (worker.cpu_reserved_millis + plan.cpu_millis > worker.cpu_capacity_millis or
+            worker.mem_reserved_mib + plan.memory_mib > worker.mem_capacity_mib or
+            worker.active_launches >= worker.max_concurrent_launches):
+        return Err("worker-quota-exhausted")
+    Ok(true)
+
+# Workers an autoPlace plan should live-probe before placement, in the order
+# caret_registry_prepare_launch_v1 walks candidates: those placed ahead of the
+# first already-eligible worker (the walk stops there) that have an address,
+# fail only on liveness (worker-stale / worker-placement-expired), and would
+# be eligible once a probe renews them. Empty for a plan that names a worker.
+# reason: Candidate selection compares wall-clock now_ms against worker heartbeat and placement lease deadlines.
+@allow(primitive_api)
+pub fn caret_registry_auto_place_probe_candidates_v1(reg: CaretControllerDispatchRegistryV1,
+        plan: CaretLaunchPlanV1, now_ms: i64) -> [text]:
+    var out: [text] = []
+    if plan.worker_id != "" or not plan.auto_place:
+        return out
+    for cand_id in _caret_sort_text_keys_v1(reg.workers.keys()):
+        if cand_id == "local" and reg.direct_local_disabled:
+            continue
+        val cand = reg.workers[cand_id]
+        match _caret_check_worker_eligible_v1(cand, plan, now_ms):
+            case Ok(_):
+                return out
+            case Err(e):
+                if (e == "worker-stale" or e == "worker-placement-expired") and cand.listen_addr != "" and _caret_check_worker_eligible_ignoring_liveness_v1(cand, plan).is_ok():
+                    out.push(cand_id)
+    out
+
+fn _caret_reserve_worker_v1(worker: CaretWorkerInventoryRecordV1,
+        plan: CaretLaunchPlanV1) -> CaretWorkerInventoryRecordV1:
+    CaretWorkerInventoryRecordV1(
+        worker_id: worker.worker_id,
+        listen_addr: worker.listen_addr,
+        token: worker.token,
+        capability_rev: worker.capability_rev,
+        last_heartbeat_ms: worker.last_heartbeat_ms,
+        stale_after_ms: worker.stale_after_ms,
+        placement_expires_at_ms: worker.placement_expires_at_ms,
+        arch: worker.arch,
+        os_name: worker.os_name,
+        runtime_class: worker.runtime_class,
+        cpu_capacity_millis: worker.cpu_capacity_millis,
+        cpu_reserved_millis: worker.cpu_reserved_millis + plan.cpu_millis,
+        mem_capacity_mib: worker.mem_capacity_mib,
+        mem_reserved_mib: worker.mem_reserved_mib + plan.memory_mib,
+        max_concurrent_launches: worker.max_concurrent_launches,
+        active_launches: worker.active_launches + 1,
+        provider_checks: worker.provider_checks,
+        draining: worker.draining,
+        revoked: worker.revoked
+    )
+
+fn _caret_release_worker_v1(worker: CaretWorkerInventoryRecordV1,
+        plan: CaretLaunchPlanV1) -> CaretWorkerInventoryRecordV1:
+    val next_cpu = if worker.cpu_reserved_millis > plan.cpu_millis:
+        worker.cpu_reserved_millis - plan.cpu_millis else: 0
+    val next_mem = if worker.mem_reserved_mib > plan.memory_mib:
+        worker.mem_reserved_mib - plan.memory_mib else: 0
+    val next_active = if worker.active_launches > 0:
+        worker.active_launches - 1 else: 0
+    CaretWorkerInventoryRecordV1(
+        worker_id: worker.worker_id,
+        listen_addr: worker.listen_addr,
+        token: worker.token,
+        capability_rev: worker.capability_rev,
+        last_heartbeat_ms: worker.last_heartbeat_ms,
+        stale_after_ms: worker.stale_after_ms,
+        placement_expires_at_ms: worker.placement_expires_at_ms,
+        arch: worker.arch,
+        os_name: worker.os_name,
+        runtime_class: worker.runtime_class,
+        cpu_capacity_millis: worker.cpu_capacity_millis,
+        cpu_reserved_millis: next_cpu,
+        mem_capacity_mib: worker.mem_capacity_mib,
+        mem_reserved_mib: next_mem,
+        max_concurrent_launches: worker.max_concurrent_launches,
+        active_launches: next_active,
+        provider_checks: worker.provider_checks,
+        draining: worker.draining,
+        revoked: worker.revoked
+    )
+
+fn _caret_release_reservation_if_held_v1(reg: CaretControllerDispatchRegistryV1,
+        request_uid: text, plan: CaretLaunchPlanV1) -> (Dict<text, CaretWorkerInventoryRecordV1>, Dict<text, text>):
+    var workers = reg.workers
+    var reservations = reg.reservations_by_uid
+    if reservations.contains_key(request_uid):
+        val reserved_worker_id = reservations[request_uid]
+        if workers.contains_key(reserved_worker_id):
+            workers[reserved_worker_id] = _caret_release_worker_v1(workers[reserved_worker_id], plan)
+        var next_res: Dict<text, text> = {}
+        for k in reservations.keys():
+            if k != request_uid:
+                next_res[k] = reservations[k]
+        reservations = next_res
+    (workers, reservations)
+
+# reason: Launch preparation compares wall-clock now_ms against worker heartbeat and placement lease deadlines.
+@allow(primitive_api)
+pub fn caret_registry_prepare_launch_v1(reg: CaretControllerDispatchRegistryV1,
+        raw_plan: CaretLaunchPlanV1, now_ms: i64) -> Result<(CaretControllerDispatchRegistryV1, CaretLaunchPlanV1), text>:
+    val plan = caret_launch_plan_finalize_v1(raw_plan)?
+    var next_generation: i64 = 1
+    var prev_dirty = false
+    if reg.allocations.contains_key(plan.request_uid):
+        val existing = reg.allocations[plan.request_uid]
+        if existing.plan.plan_digest != plan.plan_digest:
+            return Err("launch-uid-content-changed")
+        if existing.state == "Running" or existing.state == "IntentRetained":
+            return Ok((reg, existing.plan))
+        if existing.state == "Uncertain":
+            return Err("launch-allocation-uncertain-reconcile-required")
+        if existing.state == "Closed":
+            return Err("launch-allocation-closed")
+        next_generation = existing.generation + 1
+        prev_dirty = existing.dirty_worktree
+
+    if plan.worker_id == "local" and reg.direct_local_disabled:
+        return Err("direct-local-launch-disabled")
+
+    var target_worker_id = plan.worker_id
+    if target_worker_id == "":
+        if not plan.auto_place:
+            return Err("worker-unknown")
+        var picked = ""
+        for cand_id in _caret_sort_text_keys_v1(reg.workers.keys()):
+            if cand_id == "local" and reg.direct_local_disabled:
+                continue
+            val cand = reg.workers[cand_id]
+            if _caret_check_worker_eligible_v1(cand, plan, now_ms).is_ok():
+                picked = cand_id
+                break
+        if picked == "":
+            return Err("worker-no-eligible-host")
+        target_worker_id = picked
+    else:
+        if not reg.workers.contains_key(target_worker_id):
+            return Err("worker-unknown")
+        val _ok = _caret_check_worker_eligible_v1(reg.workers[target_worker_id], plan, now_ms)?
+
+    val target_worker = reg.workers[target_worker_id]
+    var workers = reg.workers
+    workers[target_worker_id] = _caret_reserve_worker_v1(target_worker, plan)
+
+    val alloc = CaretSessionAllocationV1(
+        request_uid: plan.request_uid,
+        group_id: plan.group_id,
+        worker_id: target_worker_id,
+        plan: plan,
+        receipt: None,
+        state: "IntentRetained",
+        generation: next_generation,
+        dirty_worktree: prev_dirty
+    )
+    var allocations = reg.allocations
+    allocations[plan.request_uid] = alloc
+    var reservations = reg.reservations_by_uid
+    reservations[plan.request_uid] = target_worker_id
+
+    val next_reg = CaretControllerDispatchRegistryV1(
+        direct_local_disabled: reg.direct_local_disabled,
+        workers: workers,
+        allocations: allocations,
+        reservations_by_uid: reservations
+    )
+    Ok((next_reg, plan))
+
+fn _caret_mark_alloc_uncertain_v1(reg: CaretControllerDispatchRegistryV1,
+        request_uid: text) -> CaretControllerDispatchRegistryV1:
+    if not reg.allocations.contains_key(request_uid):
+        return reg
+    val alloc = reg.allocations[request_uid]
+    var allocations = reg.allocations
+    allocations[request_uid] = CaretSessionAllocationV1(
+        request_uid: alloc.request_uid,
+        group_id: alloc.group_id,
+        worker_id: alloc.worker_id,
+        plan: alloc.plan,
+        receipt: alloc.receipt,
+        state: "Uncertain",
+        generation: alloc.generation,
+        dirty_worktree: alloc.dirty_worktree
+    )
+    CaretControllerDispatchRegistryV1(
+        direct_local_disabled: reg.direct_local_disabled,
+        workers: reg.workers,
+        allocations: allocations,
+        reservations_by_uid: reg.reservations_by_uid
+    )
+
+pub fn caret_registry_apply_receipt_checked_v1(reg: CaretControllerDispatchRegistryV1,
+        request_uid: text, receipt: CaretWorkerReceiptV1) -> (CaretControllerDispatchRegistryV1, Result<CaretSessionAllocationV1, text>):
+    if not reg.allocations.contains_key(request_uid):
+        return (reg, Err("launch-allocation-unknown"))
+    val alloc = reg.allocations[request_uid]
+    if (receipt.request_uid != request_uid or
+            receipt.worker_id != alloc.worker_id or
+            receipt.plan_digest != alloc.plan.plan_digest):
+        return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-receipt-mismatch"))
+
+    if receipt.error_code != "":
+        val (workers, reservations) = _caret_release_reservation_if_held_v1(reg, request_uid, alloc.plan)
+        val failed_alloc = CaretSessionAllocationV1(
+            request_uid: alloc.request_uid,
+            group_id: alloc.group_id,
+            worker_id: alloc.worker_id,
+            plan: alloc.plan,
+            receipt: Some(receipt),
+            state: "Failed",
+            generation: alloc.generation,
+            dirty_worktree: alloc.dirty_worktree
+        )
+        var allocations = reg.allocations
+        allocations[request_uid] = failed_alloc
+        val next_reg = CaretControllerDispatchRegistryV1(
+            direct_local_disabled: reg.direct_local_disabled,
+            workers: workers,
+            allocations: allocations,
+            reservations_by_uid: reservations
+        )
+        return (next_reg, Ok(failed_alloc))
+
+    if receipt.generation > 0 and receipt.generation != alloc.generation:
+        return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-receipt-stale-generation"))
+    if alloc.plan.environment_kind == "container" and receipt.container_id == "":
+        return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-container-required"))
+    if alloc.plan.role == "writer":
+        if receipt.read_only_mount:
+            return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-writer-readonly-forbidden"))
+        if receipt.worktree_path == "":
+            return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-writer-worktree-required"))
+        for other_uid in reg.allocations.keys():
+            if other_uid == request_uid:
+                continue
+            val other = reg.allocations[other_uid]
+            if other.state != "Running" and other.state != "IntentRetained":
+                continue
+            match other.receipt:
+                case Some(other_rec):
+                    if other_rec.worktree_path == receipt.worktree_path and other_rec.worktree_path != "":
+                        return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-writer-worktree-collision"))
+                case None:
+                    pass
+    elif alloc.plan.role == "reviewer":
+        if not receipt.read_only_mount:
+            return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-reviewer-must-be-readonly"))
+
+    if not ["unprobed", "ready", "login-required", "unavailable"].contains(receipt.provider_state):
+        return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-provider-state-invalid"))
+
+    val next_state = if receipt.process_started and receipt.smux_pane != "":
+        "Running"
+    elif receipt.intent_retained:
+        "IntentRetained"
+    else:
+        "Uncertain"
+
+    val updated_alloc = CaretSessionAllocationV1(
+        request_uid: alloc.request_uid,
+        group_id: alloc.group_id,
+        worker_id: alloc.worker_id,
+        plan: alloc.plan,
+        receipt: Some(receipt),
+        state: next_state,
+        generation: alloc.generation,
+        dirty_worktree: alloc.dirty_worktree
+    )
+    var allocations = reg.allocations
+    allocations[request_uid] = updated_alloc
+    val next_reg = CaretControllerDispatchRegistryV1(
+        direct_local_disabled: reg.direct_local_disabled,
+        workers: reg.workers,
+        allocations: allocations,
+        reservations_by_uid: reg.reservations_by_uid
+    )
+    (next_reg, Ok(updated_alloc))
+
+pub fn caret_registry_apply_receipt_v1(reg: CaretControllerDispatchRegistryV1,
+        request_uid: text, receipt: CaretWorkerReceiptV1) -> Result<(CaretControllerDispatchRegistryV1, CaretSessionAllocationV1), text>:
+    val (next_reg, outcome) = caret_registry_apply_receipt_checked_v1(reg, request_uid, receipt)
+    match outcome:
+        case Ok(alloc): Ok((next_reg, alloc))
+        case Err(code): Err(code)
+
+pub fn caret_registry_mark_uncertain_v1(reg: CaretControllerDispatchRegistryV1,
+        request_uid: text) -> CaretControllerDispatchRegistryV1:
+    _caret_mark_alloc_uncertain_v1(reg, request_uid)
+
+# reason: Marks dirty_worktree boolean flag for an existing session allocation prior to restart reconciliation tests.
+@allow(primitive_api)
+pub fn caret_registry_mark_dirty_worktree_v1(reg: CaretControllerDispatchRegistryV1,
+        request_uid: text, dirty: bool) -> CaretControllerDispatchRegistryV1:
+    if not reg.allocations.contains_key(request_uid):
+        return reg
+    val alloc = reg.allocations[request_uid]
+    var allocations = reg.allocations
+    allocations[request_uid] = CaretSessionAllocationV1(
+        request_uid: alloc.request_uid,
+        group_id: alloc.group_id,
+        worker_id: alloc.worker_id,
+        plan: alloc.plan,
+        receipt: alloc.receipt,
+        state: alloc.state,
+        generation: alloc.generation,
+        dirty_worktree: dirty
+    )
+    CaretControllerDispatchRegistryV1(
+        direct_local_disabled: reg.direct_local_disabled,
+        workers: reg.workers,
+        allocations: allocations,
+        reservations_by_uid: reg.reservations_by_uid
+    )
+
+pub fn caret_registry_reconcile_restart_v1(reg: CaretControllerDispatchRegistryV1,
+        worker_id: text, live_allocations: [text]) -> CaretControllerDispatchRegistryV1:
+    var workers = reg.workers
+    var allocations = reg.allocations
+    var reservations = reg.reservations_by_uid
+    for uid in reg.allocations.keys():
+        val alloc = allocations[uid]
+        if alloc.worker_id != worker_id:
+            continue
+        if alloc.state != "Running" and alloc.state != "IntentRetained" and alloc.state != "Uncertain":
+            continue
+        if live_allocations.contains(uid):
+            var restored_state = alloc.state
+            if alloc.state == "Uncertain":
+                match alloc.receipt:
+                    case Some(r):
+                        if r.process_started and r.smux_pane != "":
+                            restored_state = "Running"
+                        else:
+                            restored_state = "IntentRetained"
+                    case None:
+                        restored_state = "IntentRetained"
+            allocations[uid] = CaretSessionAllocationV1(
+                request_uid: alloc.request_uid,
+                group_id: alloc.group_id,
+                worker_id: alloc.worker_id,
+                plan: alloc.plan,
+                receipt: alloc.receipt,
+                state: restored_state,
+                generation: alloc.generation,
+                dirty_worktree: alloc.dirty_worktree
+            )
+        else:
+            val temp_reg = CaretControllerDispatchRegistryV1(
+                direct_local_disabled: reg.direct_local_disabled,
+                workers: workers,
+                allocations: allocations,
+                reservations_by_uid: reservations
+            )
+            val (next_w, next_r) = _caret_release_reservation_if_held_v1(temp_reg, uid, alloc.plan)
+            workers = next_w
+            reservations = next_r
+            allocations[uid] = CaretSessionAllocationV1(
+                request_uid: alloc.request_uid,
+                group_id: alloc.group_id,
+                worker_id: alloc.worker_id,
+                plan: alloc.plan,
+                receipt: alloc.receipt,
+                state: "RecoveryRequired",
+                generation: alloc.generation,
+                dirty_worktree: alloc.dirty_worktree
+            )
+    CaretControllerDispatchRegistryV1(
+        direct_local_disabled: reg.direct_local_disabled,
+        workers: workers,
+        allocations: allocations,
+        reservations_by_uid: reservations
+    )
+
+# reason: Relaunch helper passes wall-clock timestamp now_ms into prepare_launch_v1 for an allocation in RecoveryRequired or Failed state.
+@allow(primitive_api)
+pub fn caret_registry_relaunch_v1(reg: CaretControllerDispatchRegistryV1,
+        request_uid: text, now_ms: i64) -> Result<(CaretControllerDispatchRegistryV1, CaretLaunchPlanV1), text>:
+    if not reg.allocations.contains_key(request_uid):
+        return Err("launch-allocation-unknown")
+    val alloc = reg.allocations[request_uid]
+    if alloc.state != "RecoveryRequired" and alloc.state != "Failed":
+        if alloc.state == "Uncertain":
+            return Err("launch-allocation-uncertain-reconcile-required")
+        if alloc.state == "Closed":
+            return Err("launch-allocation-closed")
+        return Ok((reg, alloc.plan))
+    caret_registry_prepare_launch_v1(reg, alloc.plan, now_ms)
+
+# reason: Bounded frame write matches orchestrator_caret_write_frame_v1 Result<bool, text> return signature.
+@allow(primitive_api)
+pub fn caret_worker_rpc_write_frame_v1(stream: TcpStream, payload: text) -> Result<bool, text>:
+    val normalized = if payload.ends_with("\n"): payload else: payload + "\n"
+    var line_count = 0
+    var line_bytes = 0
+    for idx in 0..normalized.byte_len():
+        if normalized.byte_at(idx) == 10u8:
+            if line_bytes + 1 > 65536:
+                return Err("worker-rpc-frame-line-too-long")
+            line_count = line_count + 1
+            line_bytes = 0
+        else:
+            line_bytes = line_bytes + 1
+    if line_count <= 0 or line_count > 4096:
+        return Err("worker-rpc-frame-lines-invalid")
+    val frame = line_count.to_text() + "\n" + normalized
+    val total = frame.byte_len()
+    var offset: i64 = 0
+    while offset < total:
+        match stream.write_text_partial(frame.substring(offset, total)):
+            case Ok(written):
+                if written <= 0:
+                    return Err("worker-rpc-write-failed")
+                offset = offset + written
+            case Err(_):
+                return Err("worker-rpc-write-failed")
+    Ok(true)
+
+pub fn caret_worker_rpc_read_frame_v1(stream: TcpStream) -> Result<text, text>:
+    _caret_worker_rpc_read_frame_until_v1(stream, 0)
+
+# Arms the write timeout of a deadline-bounded call to the time remaining:
+# false once the deadline (epoch microseconds; 0 = none) has passed.
+fn _caret_worker_rpc_arm_deadline_v1(stream: TcpStream, deadline_us: i64) -> bool:
+    if deadline_us <= 0:
+        return true
+    val remaining_ms = (deadline_us - sosix_time_now_unix_micros()) / 1000
+    if remaining_ms <= 0:
+        return false
+    val _wt = stream.set_write_timeout(Some(remaining_ms))
+    true
+
+# A frame line: read_line_bounded with no deadline, else read_line_until,
+# which checks the clock before every byte (a trickling peer cannot stretch
+# the call past its deadline one per-read timeout at a time).
+fn _caret_worker_rpc_read_line_v1(stream: TcpStream, max_bytes: i64, deadline_us: i64) -> Result<text, IoError>:
+    if deadline_us <= 0:
+        return stream.read_line_bounded(max_bytes)
+    stream.read_line_until(max_bytes, deadline_us)
+
+fn _caret_worker_rpc_read_frame_until_v1(stream: TcpStream, deadline_us: i64) -> Result<text, text>:
+    val header = match _caret_worker_rpc_read_line_v1(stream, 64, deadline_us):
+        case Ok(line): line.trim()
+        case Err(_): return Err("worker-rpc-read-header-failed")
+    val count = header.to_int() ?? 0
+    if count <= 0 or count > 4096 or header != count.to_text():
+        return Err("worker-rpc-frame-count-invalid")
+    var out = ""
+    var total_bytes: i64 = 0
+    var i = 0
+    while i < count:
+        match _caret_worker_rpc_read_line_v1(stream, 65536, deadline_us):
+            case Ok(line):
+                total_bytes = total_bytes + line.byte_len()
+                if total_bytes > 262144:
+                    return Err("worker-rpc-frame-too-large")
+                out = out + line
+            case Err(_):
+                return Err("worker-rpc-read-body-failed")
+        i = i + 1
+    Ok(out)
+
+pub fn caret_worker_rpc_encode_request_v1(token: text, controller_id: text,
+        action: text, target: text, args: [text]) -> text:
+    var arg_vals: [SdnValue] = []
+    for a in args:
+        arg_vals.push(SdnValue.String(a))
+    val req_fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-caret-request"),
+        "token": SdnValue.String(token),
+        "controllerId": SdnValue.String(controller_id),
+        "action": SdnValue.String(action),
+        "target": SdnValue.String(target),
+        "args": SdnValue.Array(arg_vals)
+    }
+    sdn_encode_canonical(SdnValue.Dict(req_fields)) + "\n"
+
+pub fn caret_worker_rpc_call_v1(listen_addr: text, token: text, controller_id: text,
+        action: text, target: text, args: [text]) -> Result<text, text>:
+    if listen_addr == "" or token == "" or controller_id == "" or action == "":
+        return Err("worker-rpc-invalid-request")
+    val stream = match TcpStream.connect_timeout(listen_addr, 10000):
+        case Ok(s): s
+        case Err(_): return Err("worker-rpc-connect-failed")
+    val _rt = stream.set_read_timeout(Some(10000))
+    val _wt = stream.set_write_timeout(Some(10000))
+    val payload = caret_worker_rpc_encode_request_v1(token, controller_id, action, target, args)
+    val wrote = caret_worker_rpc_write_frame_v1(stream, payload)
+    if wrote.is_err():
+        val _c = stream.close()
+        return Err(wrote.unwrap_err())
+    val reply = caret_worker_rpc_read_frame_v1(stream)
+    val _c = stream.close()
+    reply
+
+# The same RPC under one overall budget shared by connect, write and read, for
+# a caller on the single-threaded serve loop (the pre-placement live probe):
+# a worker that accepts and never answers costs at most budget_ms, not 10 s
+# per blocking read.
+# reason: The overall RPC budget is a millisecond duration, as connect_timeout takes.
+@allow(primitive_api)
+pub fn caret_worker_rpc_call_within_v1(listen_addr: text, token: text, controller_id: text,
+        action: text, target: text, args: [text], budget_ms: i64) -> Result<text, text>:
+    if listen_addr == "" or token == "" or controller_id == "" or action == "" or budget_ms <= 0:
+        return Err("worker-rpc-invalid-request")
+    val deadline_us = sosix_time_now_unix_micros() + budget_ms * 1000
+    val stream = match TcpStream.connect_timeout(listen_addr, budget_ms):
+        case Ok(s): s
+        case Err(_): return Err("worker-rpc-connect-failed")
+    if not _caret_worker_rpc_arm_deadline_v1(stream, deadline_us):
+        val _c = stream.close()
+        return Err("worker-rpc-deadline-exceeded")
+    val payload = caret_worker_rpc_encode_request_v1(token, controller_id, action, target, args)
+    val wrote = caret_worker_rpc_write_frame_v1(stream, payload)
+    if wrote.is_err():
+        val _c = stream.close()
+        return Err(wrote.unwrap_err())
+    val reply = _caret_worker_rpc_read_frame_until_v1(stream, deadline_us)
+    val _c = stream.close()
+    reply
+
+export CaretWorkerInventoryRecordV1, CaretLaunchPlanV1, CaretWorkerReceiptV1
+export CaretSessionAllocationV1, CaretControllerDispatchRegistryV1, CaretHostProbeResultV1
+export caret_dispatch_registry_new_v1
+export caret_launch_plan_canonical_sdn_v1, caret_launch_plan_encode_v1
+export caret_launch_plan_finalize_v1, caret_launch_plan_decode_v1
+export caret_worker_receipt_encode_v1, caret_worker_receipt_decode_v1
+export caret_worker_inventory_encode_v1, caret_worker_inventory_decode_v1
+export caret_registry_register_worker_v1, caret_registry_list_hosts_v1, caret_registry_probe_host_v1
+export caret_registry_refresh_worker_heartbeat_v1
+export caret_registry_record_live_probe_v1, caret_worker_listen_addr_check_v1
+export caret_registry_auto_place_probe_candidates_v1
+export caret_registry_prepare_launch_v1, caret_registry_apply_receipt_checked_v1
+export caret_registry_apply_receipt_v1, caret_registry_mark_uncertain_v1
+export caret_registry_mark_dirty_worktree_v1, caret_registry_reconcile_restart_v1
+export caret_registry_relaunch_v1
+export caret_worker_rpc_write_frame_v1, caret_worker_rpc_read_frame_v1
+export caret_worker_rpc_encode_request_v1, caret_worker_rpc_call_v1, caret_worker_rpc_call_within_v1

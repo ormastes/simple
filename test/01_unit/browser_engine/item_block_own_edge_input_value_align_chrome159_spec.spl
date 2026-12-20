@@ -1,0 +1,98 @@
+"""
+## Purpose and audience
+Purpose: Pin the second round of review follow-ups of the aligned-line pen
+(#14506) and the centred input value against Chrome 159:
+- A block in a flex item whose exact width the row did not keep (a
+  whole-px `flex:1` item) aligns from its own recorded edge: a centred
+  `<p style="padding-left:10.25px">` keeps its padding fraction.
+- Whole-px margins between the block and the item come off the item's
+  exact width (`<p style="margin:0 5px">` in thirds of 1000 px).
+- An absolutely placed child of a flex container is not a flex item: a
+  centred `<p>` in a `left:10.5px;width:200px` box centres in 10.5..210.5.
+- A `justify-self` grid item ends at its exact fit-content right edge.
+- Grid tracks are floored onto the LayoutUnit grid one by one: three `1fr`
+  tracks in 1000 px start at 333.328125 and 666.65625 (a flex row's thirds
+  round the cumulative edge: 666.671875).
+- A centred or right-aligned text `<input>` value aligns its exact width in
+  the content box (`Alpha`, 34.09 px, in 177 px pens 71.453 px in, not
+  71); at k = 4 that box is the control's device width (719 device px,
+  not 4 x 185).
+Audience: web renderer Draw IR text pen (aligned lines, control values).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, k = 1 and 4). Probes are the first and
+last pixel of each 30 px row where base eec00b898b6 differed from Chrome;
+the expected (r,g,b) is Chrome's at that device pixel. Tolerance 8 per
+channel (the catalog's mismatch threshold).
+
+| AC | page | base px (1x / 4x) |
+|----|------|-------------------|
+| 1-2 | blocks in flex / grid items, abspos child, justify-self, grid thirds | 704 / 10391 (4x: 1546 left, rows 4-6 not pinned) |
+| 3-4 | centred / right text input values | 977 / 12294 |
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-007 — an aligned line in a block uses the nearest known exact edge (the flex or grid item's kept width, else the block's own recorded edge); a text input's aligned value uses its exact width in the control's exact content box.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_BLOCKS: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} p{{margin:0}} .h{{height:30px}} .f{{display:flex;height:30px}}</style></head><body><div class=f style=\"width:900px\"><div style=\"flex:1\"><p style=\"text-align:center;padding-left:10.25px\">Alpha</p></div><div style=\"flex:1\"><p style=\"text-align:right;padding-left:10.25px\">Alpha</p></div><div style=\"flex:1\"><p style=\"text-align:center;margin-left:10.25px\">Alpha</p></div></div><div class=f style=\"width:1000px\"><div style=\"flex:1\"><p style=\"text-align:center;margin:0 5px\">Alpha</p></div><div style=\"flex:1\"><p style=\"text-align:center;margin:0 5px\">Alpha</p></div><div style=\"flex:1\"><p style=\"text-align:right;margin:0 5px\">Alpha</p></div></div><div class=f style=\"width:1000px;position:relative\"><div style=\"position:absolute;left:10.5px;width:200px\"><p style=\"text-align:center\">Alpha</p></div><div style=\"position:absolute;left:300.25px;width:200px\"><p style=\"text-align:right\">Alpha</p></div></div><div class=h style=\"display:grid;grid-template-columns:99.25px 1fr;width:1000px\"><div></div><div style=\"justify-self:center\"><p style=\"text-align:right\">Alpha</p><p>Alpha Bravo Charlie</p></div></div><div class=h style=\"display:grid;grid-template-columns:repeat(3,1fr);width:1000px\"><div style=\"text-align:center\">Alpha</div><div style=\"text-align:center\">Alpha</div><div style=\"text-align:right\">Alpha</div></div><div class=h style=\"display:grid;grid-template-columns:repeat(3,1fr);width:1000px\"><div><p style=\"text-align:center\">Alpha</p></div><div><p style=\"text-align:center\">Alpha</p></div><div><p style=\"text-align:right\">Alpha</p></div></div></body></html>"
+
+val PAGE_INPUTS: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} .r{{height:30px}}</style></head><body><div class=r><input style=\"text-align:center\" value=\"Alpha\"></div><div class=r><input style=\"text-align:right\" value=\"Alpha\"></div><div class=r><input style=\"text-align:center;width:100px\" value=\"Wi Delta\"></div><div class=r>ll <input style=\"margin-left:10.5px;text-align:center\" value=\"Alpha\"></div><div class=r><input style=\"text-align:center;width:99px\" value=\"Beta\"></div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_w: i32, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, css_w, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((css_w * k * css_h * k) as i64)
+    expect(_probe_text(px, css_w * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "An aligned line in a block uses the nearest known exact edge (Chrome 159)":
+    it "AC-1: 1x, whole-px flex items, margins in thirds, abspos child, justify-self, grid thirds":
+        _check(PAGE_BLOCKS, 1000, 180, 1, [[147, 3], [752, 14], [158, 33], [497, 44], [577, 93], [601, 101], [510, 125], [517, 131], [510, 155], [517, 161]], [[247, 207, 143], [151, 215, 247], [255, 255, 231], [207, 247, 255], [255, 247, 223], [239, 255, 247], [255, 239, 215], [215, 247, 255], [255, 239, 215], [215, 247, 255]])
+
+    it "AC-2: 4x, whole-px flex items and margins in thirds":
+        _check(PAGE_BLOCKS, 1000, 180, 4, [[2991, 9], [3008, 58], [636, 129], [3899, 178]], [[150, 150, 150], [247, 247, 247], [255, 255, 255], [184, 184, 184]])
+
+describe "A text input's aligned value uses its exact width in the exact content box (Chrome 159)":
+    it "AC-3: 1x, centred / right values, default and sized inputs, after a fractional pen":
+        _check(PAGE_INPUTS, 400, 160, 1, [[78, 6], [89, 17], [156, 36], [180, 44], [28, 66], [79, 74], [98, 96], [110, 107], [40, 126], [67, 134]], [[255, 231, 183], [87, 167, 231], [223, 159, 79], [39, 87, 159], [247, 223, 159], [175, 223, 247], [255, 231, 183], [239, 255, 255], [247, 199, 119], [175, 223, 247]])
+
+    it "AC-4: 4x, the same values in the device content box":
+        _check(PAGE_INPUTS, 400, 160, 4, [[330, 21], [355, 70], [605, 141], [643, 190], [169, 261], [314, 300], [411, 381], [436, 430], [163, 503], [267, 540]], [[150, 150, 150], [255, 255, 255], [230, 230, 230], [255, 255, 255], [80, 80, 80], [244, 244, 244], [111, 111, 111], [255, 255, 255], [184, 184, 184], [255, 255, 255]])

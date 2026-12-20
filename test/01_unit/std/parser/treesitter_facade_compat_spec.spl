@@ -1,0 +1,347 @@
+# Parser facade compatibility on the owned pure-Simple parser (std.common.parser).
+#
+# These cases replace the arena/handle checks of the retired tree-sitter
+# snapshot facade. std.common.parser returns plain enum values (no arena, no
+# node handles, no spans), so each case checks the closest property of the
+# enum AST: statement order, owned child edges, fail-closed errors, and
+# top-level statement structure. Cases marked RED pin a known gap or defect
+# (bug id in the comment) and are expected to fail until it is fixed.
+# Source spans do not exist on the enum AST; positions are only reported on
+# parse errors (line/column).
+use std.spec.{describe, it, expect}
+use std.common.parser.parser.{parse, parse_expr}
+use std.common.parser.ast.{Expr, Stmt, Literal, BinOp, UnaryOp, TypeExpr, PureAstModule, LetKind}
+use test.01_unit.app.interpreter.support.ast_convert.{tree_to_module}
+use test.01_unit.app.interpreter.support.ast_types.{Statement}
+
+fn module_of(source: text) -> PureAstModule:
+    match parse(source):
+        case Ok(m): m
+        case Err(e):
+            fail("unexpected parse error: {e.message}")
+            PureAstModule(statements: [])
+
+fn int_value(e: Expr) -> i64:
+    match e:
+        case Expr.Literal(Literal.Int(n)): n
+        case _: -1
+
+# Converts a one-statement module and renders its Let binding, one match
+# level at a time (the seed run lane misses nested cross-module patterns).
+fn converted_let(source: text) -> text:
+    match tree_to_module(module_of(source)):
+        case Err(msg): "Err({msg})"
+        case Ok(converted):
+            if converted.statements.len() != 1:
+                return "statements={converted.statements.len()}"
+            match converted.statements[0]:
+                case Statement.Let(b): "Let({b.name}, mutable={b.mutable})"
+                case _: "not a Let"
+
+describe "parser facade compatibility (std.common.parser)":
+    # Replaces the arena-handle stability case: statements come back as values
+    # in source order, each with its own child expressions.
+    it "parses a multi-statement module in source order":
+        val m = module_of("val a = 1\na + 2\nf(a)\n")
+        expect(m.statements.len()).to_equal(3)
+        match m.statements[0]:
+            case Stmt.Let(LetKind.Val, name, _, value):
+                expect(name).to_equal("a")
+                expect(int_value(value)).to_equal(1)
+            case _: fail("expected let statement a")
+        match m.statements[1]:
+            case Stmt.Expr(Expr.Binary(op, Expr.Identifier(l), r)):
+                expect(op == BinOp.Add).to_be(true)
+                expect(l).to_equal("a")
+                expect(int_value(r)).to_equal(2)
+            case _: fail("expected binary expression a + 2")
+        match m.statements[2]:
+            case Stmt.Expr(Expr.Call(Expr.Identifier(callee), args)):
+                expect(callee).to_equal("f")
+                expect(args.len()).to_equal(1)
+            case _: fail("expected call f(a)")
+
+    # old: stale and foreign node values are rejected at the child-edge boundary
+    it "owns each child edge inside its parent value":
+        val sum = module_of("1+2")
+        val unrelated = module_of("3")
+        expect(sum.statements.len()).to_equal(1)
+        match sum.statements[0]:
+            case Stmt.Expr(Expr.Binary(op, left, right)):
+                expect(op == BinOp.Add).to_be(true)
+                expect(int_value(left)).to_equal(1)
+                expect(int_value(right)).to_equal(2)
+            case _: fail("expected binary expression statement")
+        match unrelated.statements[0]:
+            case Stmt.Expr(e): expect(int_value(e)).to_equal(3)
+            case _: fail("expected expression statement 3")
+
+    # old: malformed flat child edges fail closed instead of being exposed
+    it "fails closed on malformed source":
+        match parse("1 +"):
+            case Ok(m): fail("expected parse error, got {m.statements}")
+            case Err(e):
+                expect(e.message).to_equal("Expected expression")
+                expect(e.line.value).to_equal(1)
+                expect(e.column.value).to_equal(4)
+        # Postfix `?` is a Try expression (parser_pure_gap_expressions_2026_12_11).
+        match parse("x?"):
+            case Err(e): fail("unexpected parse error for 'x?': {e.message}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                match m.statements[0]:
+                    case Stmt.Expr(Expr.Try(Expr.Identifier(name))): expect(name).to_equal("x")
+                    case _: fail("expected Try(Identifier(x)) for 'x?'")
+        # An unmatched closing delimiter fails at its own position.
+        match parse("x )"):
+            case Ok(m): fail("expected parse error for 'x )', got {m.statements}")
+            case Err(e):
+                expect(e.message).to_equal("Expected expression")
+                expect(e.line.value).to_equal(1)
+                expect(e.column.value).to_equal(3)
+
+    # old: root lookup and source text through the canonical tree owner
+    it "exposes the module root and its single statement":
+        val m = module_of("val answer = 42")
+        expect(m.statements.len()).to_equal(1)
+        match m.statements[0]:
+            case Stmt.Let(LetKind.Val, name, ty, value):
+                expect(name).to_equal("answer")
+                expect(ty.is_none()).to_be(true)
+                expect(int_value(value)).to_equal(42)
+            case _: fail("expected let statement")
+        # Stmt.Let carries LetKind, so the module converts to an immutable binding.
+        expect(converted_let("val answer = 42")).to_equal("Let(answer, mutable=false)")
+
+    it "converts val and var lets with their mutability":
+        expect(converted_let("val x = 1")).to_equal("Let(x, mutable=false)")
+        expect(converted_let("var y = 2")).to_equal("Let(y, mutable=true)")
+
+    # old: one node per top-level source line; indented lines are skipped
+    it "nests indented lines in their block and reports error positions":
+        val m = module_of("fn answer():\n    42\nval ready = true\n")
+        expect(m.statements.len()).to_equal(2)
+        match m.statements[0]:
+            case Stmt.Function(name, params, ret, body):
+                expect(name).to_equal("answer")
+                expect(params.len()).to_equal(0)
+                expect(ret.is_none()).to_be(true)
+                expect(body.len()).to_equal(1)
+            case _: fail("expected function statement")
+        match m.statements[1]:
+            case Stmt.Let(LetKind.Val, name, _, Expr.Literal(Literal.Bool(b))):
+                expect(name).to_equal("ready")
+                expect(b).to_be(true)
+            case _: fail("expected let statement ready")
+        # No spans on the enum AST: positions exist only on parse errors.
+        match parse("fn answer():\n    42\nval = true\n"):
+            case Ok(bad): fail("expected parse error, got {bad.statements}")
+            case Err(e):
+                expect(e.message).to_equal("Expected variable name")
+                expect(e.line.value).to_equal(3)
+                expect(e.column.value).to_equal(5)
+
+    # old: classifies complete top-level tokens without prefix collisions
+    it "classifies top-level statements without keyword prefix collisions":
+        val m = module_of("use beta\nfn visible():\n    1\n# note\nreturn value\nreturning\n")
+        expect(m.statements.len()).to_equal(4)
+        match m.statements[0]:
+            case Stmt.Import(path, names):
+                expect(path).to_equal("beta")
+                expect(names.len()).to_equal(0)
+            case _: fail("expected import statement")
+        match m.statements[1]:
+            case Stmt.Function(name, _, _, _): expect(name).to_equal("visible")
+            case _: fail("expected function statement")
+        match m.statements[2]:
+            case Stmt.Return(Some(Expr.Identifier(v))): expect(v).to_equal("value")
+            case _: fail("expected return statement")
+        match m.statements[3]:
+            case Stmt.Expr(Expr.Identifier(id)): expect(id).to_equal("returning")
+            case _: fail("expected expression statement returning")
+
+    # RED (parser_pure_gap_statements_2026_12_11): `import` keyword form.
+    it "parses the import keyword form as an import statement":
+        match parse("import alpha\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                if m.statements.len() == 1:
+                    match m.statements[0]:
+                        case Stmt.Import(path, names):
+                            expect(path).to_equal("alpha")
+                            expect(names.len()).to_equal(0)
+                        case _: fail("expected import statement alpha, got {m.statements}")
+
+    # parser_pure_gap_statements_2026_12_11: `pub` wraps the declaration in
+    # Stmt.Public so the inner Stmt.Function keeps its 4-field shape.
+    it "parses pub fn as a single function statement":
+        match parse("pub fn visible():\n    1\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                if m.statements.len() == 1:
+                    match m.statements[0]:
+                        case Stmt.Public(inner):
+                            match inner:
+                                case Stmt.Function(name, _, _, _): expect(name).to_equal("visible")
+                                case _: fail("expected function statement inside Stmt.Public, got {inner}")
+                        case _: fail("expected Stmt.Public function statement visible, got {m.statements}")
+
+    # RED (parser_pure_gap_statements_2026_12_11): no class declaration; the
+    # enum AST has no class variant yet, so assert one non-expression statement.
+    it "parses a class declaration as one declaration statement":
+        match parse("class Widget:\n    x: i64\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                if m.statements.len() == 1:
+                    match m.statements[0]:
+                        case Stmt.Expr(e): fail("expected a class declaration, got expression {e}")
+                        case decl: expect("{decl}".contains("Widget")).to_be(true)
+
+    # RED (parser_pure_gap_statements_2026_12_11): no trait declaration; the
+    # enum AST has no trait variant yet, so assert one non-expression statement.
+    it "parses a trait declaration as one declaration statement":
+        match parse("trait Render:\n    fn draw()\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                if m.statements.len() == 1:
+                    match m.statements[0]:
+                        case Stmt.Expr(e): fail("expected a trait declaration, got expression {e}")
+                        case decl: expect("{decl}".contains("Render")).to_be(true)
+
+    # RED (std_common_parser_defects_2026_12_11): bare `return` fails with
+    # "Expected expression" instead of producing Return(None).
+    it "parses a bare return as a return without value":
+        match parse("return\nreturn value\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(2)
+                if m.statements.len() == 2:
+                    match m.statements[0]:
+                        case Stmt.Return(v): expect(v.is_none()).to_be(true)
+                        case _: fail("expected bare return, got {m.statements}")
+                    match m.statements[1]:
+                        case Stmt.Return(Some(Expr.Identifier(v))): expect(v).to_equal("value")
+                        case _: fail("expected return value, got {m.statements}")
+
+    # old: builds a recursively traversable binary CST without nested child arrays
+    it "builds a recursively traversable binary tree and converts it":
+        val m = module_of("1+2")
+        match m.statements[0]:
+            case Stmt.Expr(Expr.Binary(_, Expr.Literal(Literal.Int(l)), Expr.Literal(Literal.Int(r)))):
+                expect(l).to_equal(1)
+                expect(r).to_equal(2)
+            case _: fail("expected 1+2 binary tree")
+        match tree_to_module(m):
+            case Ok(converted):
+                expect(converted.statements.len()).to_equal(1)
+                expect(converted.imports.len()).to_equal(0)
+                val shown = "{converted.statements[0]}"
+                expect(shown.starts_with("Statement::Expression(Binary(")).to_be(true)
+                expect(shown.contains("op: BinaryOp::Add")).to_be(true)
+            case Err(msg): fail("conversion failed: {msg}")
+
+    # std_common_parser_defects_2026_12_11: `~` is bitwise not, never logical not.
+    it "parses ~ as UnaryOp.BitNot distinct from logical not":
+        match parse_expr("~1"):
+            case Err(e): fail("parse error: {e.message}")
+            case Ok(e):
+                match e:
+                    case Expr.Unary(op, operand):
+                        expect(op == UnaryOp.BitNot).to_be(true)
+                        expect(op == UnaryOp.Not).to_be(false)
+                        expect(int_value(operand)).to_equal(1)
+                    case _: fail("expected unary expression for ~1")
+        match parse_expr("not 1"):
+            case Err(e): fail("parse error: {e.message}")
+            case Ok(e):
+                match e:
+                    case Expr.Unary(op, _): expect(op == UnaryOp.Not).to_be(true)
+                    case _: fail("expected unary expression for not 1")
+
+    # std_common_parser_defects_2026_12_11: bare return before a newline or dedent.
+    it "parses bare return in a function body with and without trailing newline":
+        for src in ["fn f():\n    return\n", "fn f():\n    return"]:
+            match parse(src):
+                case Err(e): fail("parse error for {src}: {e.message}")
+                case Ok(m):
+                    expect(m.statements.len()).to_equal(1)
+                    match m.statements[0]:
+                        case Stmt.Function(_, _, _, body):
+                            expect(body.len()).to_equal(1)
+                            match body[0]:
+                                case Stmt.Return(v): expect(v.is_none()).to_be(true)
+                                case _: fail("expected bare return in body")
+                        case _: fail("expected function statement")
+
+    # std_common_parser_defects_2026_12_11: unclosed delimiters fail closed.
+    it "rejects unclosed parentheses, calls, indexes and slices":
+        for src in ["(1 + 2", "f(1", "a.m(1", "a[0", "a[0:1", "a[0:1:"]:
+            match parse(src):
+                case Ok(m): fail("expected unclosed delimiter error for {src}, got {m.statements}")
+                case Err(e): expect(e.message.contains("Expected")).to_be(true)
+
+    # std_common_parser_defects_2026_12_11: parse_expr rejects trailing tokens.
+    it "rejects trailing tokens in parse_expr":
+        for src in ["1 2", "1 + 2 3"]:
+            match parse_expr(src):
+                case Ok(e): fail("expected trailing-token error for {src}, got {e}")
+                case Err(e):
+                    expect(e.message).to_equal("Unexpected trailing token after expression")
+                    expect(e.line.value).to_equal(1)
+        match parse_expr("1 + 2\n"):
+            case Err(e): fail("trailing newline should be accepted: {e.message}")
+            case Ok(e): expect("{e}".contains("BinOp::Add")).to_be(true)
+
+    # std_common_parser_defects_2026_12_11: statement-level `fn(...):` is a lambda.
+    it "parses statement-level fn(a, b): 1 as a lambda expression statement":
+        match parse("fn(a, b): 1\nfn named(a):\n    a\n"):
+            case Err(e): fail("parse error: {e.message}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(2)
+                match m.statements[0]:
+                    case Stmt.Expr(Expr.Lambda(params, body)):
+                        expect(params.len()).to_equal(2)
+                        expect(params[0]).to_equal("a")
+                        expect(params[1]).to_equal("b")
+                        expect(int_value(body)).to_equal(1)
+                    case _: fail("expected lambda expression statement")
+                match m.statements[1]:
+                    case Stmt.Function(name, params, _, _):
+                        expect(name).to_equal("named")
+                        expect(params.len()).to_equal(1)
+                    case _: fail("expected named function statement")
+
+    # std_common_parser_defects_2026_12_11: struct and enum bodies are parsed.
+    it "parses struct fields and enum variants with payload types":
+        val src = "struct Point:\n    x: i64\n    label: text\nenum Shape:\n    Dot\n    Circle(f64)\n"
+        match parse(src):
+            case Err(e): fail("parse error: {e.message}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(2)
+                match m.statements[0]:
+                    case Stmt.Struct(name, fields):
+                        expect(name).to_equal("Point")
+                        expect(fields.len()).to_equal(2)
+                        val (f0_name, f0_type) = fields[0]
+                        val (f1_name, f1_type) = fields[1]
+                        expect(f0_name).to_equal("x")
+                        expect("{f0_type}".contains("i64")).to_be(true)
+                        expect(f1_name).to_equal("label")
+                        expect("{f1_type}".contains("text")).to_be(true)
+                    case _: fail("expected struct statement")
+                match m.statements[1]:
+                    case Stmt.Enum(name, variants):
+                        expect(name).to_equal("Shape")
+                        expect(variants.len()).to_equal(2)
+                        val (v0_name, v0_types) = variants[0]
+                        val (v1_name, v1_types) = variants[1]
+                        expect(v0_name).to_equal("Dot")
+                        expect(v0_types.len()).to_equal(0)
+                        expect(v1_name).to_equal("Circle")
+                        expect(v1_types.len()).to_equal(1)
+                        expect("{v1_types[0]}".contains("f64")).to_be(true)
+                    case _: fail("expected enum statement")

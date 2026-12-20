@@ -1,0 +1,96 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec for BUG-MODULE-STATIC-REGISTER-ARRAY-INFERENCE-20261011
+
+Verifies that:
+1. Unannotated module-static register arrays initialized solely from typed
+   `i64` register constants (matching all eleven declarations in `mach_inst.spl`:
+   `X86_ARG_REGS`, `X86_CALLEE_SAVED`, `X86_CALLER_SAVED`, `X86_ALLOCATABLE`,
+   `X86_XMM_ALLOCATABLE`, `X86_YMM_ALLOCATABLE`, `AARCH64_ARG_REGS`,
+   `AARCH64_CALLEE_SAVED`, `AARCH64_Q_ALLOCATABLE`, `RV_ARG_REGS`,
+   `RV_CALLEE_SAVED`) infer `Array(I64)` cleanly in both `HirLowering` and
+   `MirLowering` without `: [i64]` workaround annotations.
+2. `src/compiler/70.backend/backend/native/mach_inst.spl` contains zero
+   explicit `: [i64]` annotations on those eleven register-array constants and
+   their runtime lengths/elements match their definitions.
+"""
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read_nullable}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.native.mach_inst.{
+    X86_ARG_REGS, X86_CALLEE_SAVED, X86_ALLOCATABLE,
+    X86_XMM_ALLOCATABLE, X86_YMM_ALLOCATABLE,
+    AARCH64_ARG_REGS, AARCH64_CALLEE_SAVED, AARCH64_Q_ALLOCATABLE,
+    RV_ARG_REGS, RV_CALLEE_SAVED,
+    X86_RDI, X86_R9, AARCH64_X0, AARCH64_X7, RV_X10, RV_X27
+}
+
+val UNANNOTATED_REG_SET = """
+pub val R_A: i64 = 10
+pub val R_B: i64 = 11
+pub val R_C: i64 = 17
+pub val ARG_REGS = [R_A, R_B, R_C]
+val CALLER_REGS = [R_C, R_A]
+pub val XMM_REGS = [
+    R_A, R_B
+]
+"""
+
+describe "mach_inst unannotated register array static inference":
+    it "MIR-lowers unannotated constant-identifier arrays with zero static-type errors":
+        step("Parse, HIR-lower, and MIR-lower unannotated single- and multi-line register arrays")
+        val ast = parse_full_frontend(UNANNOTATED_REG_SET, "mach_reg_probe.spl", "mach_reg_probe", Logger(level: 0))
+        var hl = HirLowering.with_filename("mach_reg_probe.spl")
+        val hir = hl.lower_module(ast)
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        expect(ml.errors.len()).to_equal(0)
+        var arr_count = 0
+        for st in mir.statics.values():
+            match st.type_.kind:
+                case MirTypeKind.Array(_, _): arr_count = arr_count + 1
+                case _: ()
+        expect(arr_count).to_equal(3)
+
+    it "keeps all eleven mach_inst register arrays free of explicit : [i64] workarounds and values intact":
+        step("Inspect mach_inst.spl declarations and verify exported register array contents")
+        val src = file_read_nullable("src/compiler/70.backend/backend/native/mach_inst.spl") ?? ""
+        expect(src.len() > 0).to_equal(true)
+        for decl in [
+            "pub val X86_ARG_REGS = ",
+            "pub val X86_CALLEE_SAVED = ",
+            "val X86_CALLER_SAVED = ",
+            "pub val X86_ALLOCATABLE = ",
+            "pub val X86_XMM_ALLOCATABLE = ",
+            "pub val X86_YMM_ALLOCATABLE = ",
+            "pub val AARCH64_ARG_REGS = ",
+            "pub val AARCH64_CALLEE_SAVED = ",
+            "pub val AARCH64_Q_ALLOCATABLE = ",
+            "pub val RV_ARG_REGS = ",
+            "pub val RV_CALLEE_SAVED = "
+        ]:
+            expect(src.contains(decl)).to_equal(true)
+        expect(X86_ARG_REGS.len()).to_equal(6)
+        expect(X86_ARG_REGS[0]).to_equal(X86_RDI)
+        expect(X86_ARG_REGS[5]).to_equal(X86_R9)
+        expect(X86_CALLEE_SAVED.len()).to_equal(5)
+        expect(X86_ALLOCATABLE.len()).to_equal(14)
+        expect(X86_XMM_ALLOCATABLE.len()).to_equal(8)
+        expect(X86_YMM_ALLOCATABLE.len()).to_equal(8)
+        expect(AARCH64_ARG_REGS.len()).to_equal(8)
+        expect(AARCH64_ARG_REGS[0]).to_equal(AARCH64_X0)
+        expect(AARCH64_ARG_REGS[7]).to_equal(AARCH64_X7)
+        expect(AARCH64_CALLEE_SAVED.len()).to_equal(10)
+        expect(AARCH64_Q_ALLOCATABLE.len()).to_equal(8)
+        expect(RV_ARG_REGS.len()).to_equal(8)
+        expect(RV_ARG_REGS[0]).to_equal(RV_X10)
+        expect(RV_CALLEE_SAVED.len()).to_equal(12)
+        expect(RV_CALLEE_SAVED[11]).to_equal(RV_X27)

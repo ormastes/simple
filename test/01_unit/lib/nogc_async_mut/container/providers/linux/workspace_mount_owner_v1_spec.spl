@@ -1,0 +1,114 @@
+# AUTHORED_NOT_RUN: pure request correspondence only, not capability fixtures.
+use std.spec.*
+use std.io.{file_read_text}
+use std.nogc_async_mut.container.providers.linux.workspace_mount_owner_v1.{linux_workspace_source_request_match_v1,
+    linux_workspace_source_authorized_cleanup_check_v1}
+use std.nogc_async_mut.container.providers.linux.workspace_installed_profile_v1.*
+use std.nogc_async_mut.container.providers.linux.request_v1.LinuxOciRequestV1
+use std.common.contracts.container.execution_v2.ContainerMountProjectionV2
+use test.fixtures.orchestration.simple_container_linux_adapter_fixture_v2.linux_container_leaf_fixture_v2
+
+fn source_profile_fixture_v1() -> LinuxWorkspaceInstalledProfileV1:
+    LinuxWorkspaceInstalledProfileV1(machine_policy_digest: "a".repeat(64), provider_policy_digest: "b".repeat(64),
+        containment_profile_digest: "c".repeat(64), protected_parent: "/srv/simple-workspaces", leaf_name: "fixed",
+        expected_pool_id: "xfs:pool", expected_workspace_id: "inode:workspace", quota_id: 42,
+        hard_bytes: 1048576, guest_root: "/work", read_only: false)
+
+fn source_request_fixture_v1() -> LinuxOciRequestV1:
+    var request = linux_container_leaf_fixture_v2()
+    # milestone_0047: the run's own child of the provisioned leaf.
+    request.mounts = [ContainerMountProjectionV2(host_root: linux_workspace_run_root_v1(source_profile_fixture_v1(), request.operation_id),
+        guest_root: "/work", read_only: false)]
+    request.containment_profile_digest = "c".repeat(64)
+    request.user_uid = 1000
+    request.user_gid = 1001
+    request.user_namespace_mode = "keep-id"
+    request.replace_entrypoint = true
+    request.working_directory = "/work"
+    request
+
+describe "supporting workspace source request correspondence":
+    it "matches the exact configured root and mapping as data":
+        val digest = linux_workspace_source_request_match_v1(source_profile_fixture_v1(), source_request_fixture_v1(), 1000).unwrap()
+        expect(digest.len()).to_equal(64)
+
+    it "rejects nested sources, changed permissions, and extra mounts":
+        var request = source_request_fixture_v1()
+        request.mounts = [ContainerMountProjectionV2(host_root: "/srv/simple-workspaces/fixed/nested", guest_root: "/work", read_only: false)]
+        expect(linux_workspace_source_request_match_v1(source_profile_fixture_v1(), request, 1000).unwrap_err()).to_equal("workspace-source-request-mapping-mismatch")
+        step("milestone_0047: the shared provisioned leaf itself is never a run's mount")
+        request.mounts = [ContainerMountProjectionV2(host_root: "/srv/simple-workspaces/fixed", guest_root: "/work", read_only: false)]
+        expect(linux_workspace_source_request_match_v1(source_profile_fixture_v1(), request, 1000).unwrap_err()).to_equal("workspace-source-request-mapping-mismatch")
+        request = source_request_fixture_v1()
+        request.mounts = [ContainerMountProjectionV2(host_root: linux_workspace_run_root_v1(source_profile_fixture_v1(), request.operation_id),
+            guest_root: "/work", read_only: true)]
+        expect(linux_workspace_source_request_match_v1(source_profile_fixture_v1(), request, 1000).unwrap_err()).to_equal("workspace-source-request-mapping-mismatch")
+        request.mounts = []
+        expect(linux_workspace_source_request_match_v1(source_profile_fixture_v1(), request, 1000).unwrap_err()).to_equal("workspace-source-one-exact-root-required")
+
+    it "rejects host networking, wrong user, image command fallback and foreign containment":
+        var request = source_request_fixture_v1()
+        request.network_policy = "bridge"
+        expect(linux_workspace_source_request_match_v1(source_profile_fixture_v1(), request, 1000).unwrap_err()).to_equal("workspace-source-request-profile-unsupported")
+        request = source_request_fixture_v1()
+        expect(linux_workspace_source_request_match_v1(source_profile_fixture_v1(), request, 1002).unwrap_err()).to_equal("workspace-source-request-profile-unsupported")
+        request.replace_entrypoint = false
+        expect(linux_workspace_source_request_match_v1(source_profile_fixture_v1(), request, 1000).unwrap_err()).to_equal("workspace-source-exact-command-required")
+        request = source_request_fixture_v1()
+        request.containment_profile_digest = "d".repeat(64)
+        expect(linux_workspace_source_request_match_v1(source_profile_fixture_v1(), request, 1000).unwrap_err()).to_equal("workspace-source-containment-binding-mismatch")
+
+describe "authorized slot reclamation after retained or failed staging":
+    it "admits terminal native-retired-retained and unbound retained-failed slots matching the original request":
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "native-retired-retained", true, true, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "native-retired-retained").unwrap()).to_equal("agent")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "retained-failed", false, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "retained-failed").unwrap()).to_equal("agent")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            false, "", false, false, "",
+            true, "native-retired-retained", true, true, "req-build",
+            "req-build", "native-retired-retained").unwrap()).to_equal("remote-build")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            false, "", false, false, "",
+            true, "retained-failed", false, false, "req-build",
+            "req-build", "retained-failed").unwrap()).to_equal("remote-build")
+
+    it "refuses non-terminal staging phases, live bindings, missing retirement metadata, and mismatched requests":
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            false, "", false, false, "",
+            false, "", false, false, "",
+            "req", "retained-failed").unwrap_err()).to_equal("workspace-source-authorized-cleanup-no-effect")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "staged", false, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "staged").unwrap_err()).to_equal("workspace-source-authorized-cleanup-phase-unsupported")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "staged", false, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "native-retired-retained").unwrap_err()).to_equal("workspace-source-authorized-cleanup-stage-phase-mismatch")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "native-retired-retained", true, true, "req-agent",
+            false, "", false, false, "",
+            "other-req", "native-retired-retained").unwrap_err()).to_equal("workspace-source-authorized-cleanup-request-mismatch")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "native-retired-retained", true, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "native-retired-retained").unwrap_err()).to_equal("workspace-source-authorized-cleanup-retirement-metadata-missing")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "retained-failed", true, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "retained-failed").unwrap_err()).to_equal("workspace-source-authorized-cleanup-runtime-binding-active")
+
+    it "reclaims descriptors, exclusion, and active slot count only through close_authorized_retained_v1 while close_v1 still refuses":
+        val source = file_read_text("src/lib/nogc_async_mut/container/providers/linux/workspace_mount_owner_v1.spl")
+        val auth = source.split("    pub fn close_authorized_retained_v1(")[1].split("\n# Pure decision")[0]
+        val check_pos = auth.index_of("linux_workspace_source_authorized_cleanup_check_v1(")
+        val closing_pos = auth.index_of("workspace_source_states_v1[self.slot].phase = \"closing\"")
+        val run_pos = auth.index_of("workspace_source_states_v1[self.slot].run_directory")
+        val dec_pos = auth.index_of("workspace_source_active_v1 = workspace_source_active_v1 - 1")
+        expect(check_pos > 0 and closing_pos > check_pos and run_pos > closing_pos and dec_pos > run_pos).to_equal(true)
+

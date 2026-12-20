@@ -1,0 +1,2787 @@
+# Explicit payload owners survive import-surface projection.
+use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
+use compiler.common.layout_attributes.{layoutattr_default_}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.bracket_local_capture.{bracket_predicate_captures, bracket_presence_comparison, bracket_default_kind, bracket_comparison_types, bracket_negated_literal_kind}
+# HIR lowering - Core expression dispatch.
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.assurance.unsafe_capabilities.{UnsafeCapability, unsafe_capability_set_contains, unknown_unsafe_capability_names, valid_unsafe_capability_names_help}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_disc, is_tuple_positional_field, parse_tuple_field_index, primitive_cast_type_kind, _hir_expr_symbol_or_invalid}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_lowering._Expressions.unit_cast_target.{unit_cast_symbol_is_unit, unit_cast_symbol_is_unit_owned}
+use compiler.hir.hir_lowering._Expressions.type_test_operand.{binary_is_type_operand}
+use compiler.hir.hir_lowering._Expressions.source_union_pattern_v1.*
+use compiler.hir.hir_lowering._Expressions.declared_enum_constructor.*
+use compiler.hir.hir_lowering._Expressions.accessor_forwarding.*
+use compiler.hir.hir_lowering._Expressions.collection_factory_types.{collection_factory_type_concrete}
+use compiler.hir.hir_lowering.pattern_enum_substitution.{substitute_declared_pattern_type, declared_pattern_slot_type_is_concrete, declared_pattern_slot_type_is_resolved}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_lowering._Expressions.cfg_when_marker.{cfg_when_marker_cond, cfg_when_chain_is_marker}
+use compiler.hir.hir_lowering._Expressions.call_arity.*
+use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_root_kind, receiver_copy_write_match_mut_arg_root, receiver_copy_write_arg_warning, receiver_copy_write_method_warning}
+
+# A concrete parameter retains the symbol owner after optional extraction.
+fn _hir_callable_named_var_payload(symbol: SymbolId, name: text) -> HirExprKind:
+    HirExprKind.NamedVar(symbol, name)
+
+# True when a call argument list carries a `capabilities:`-named argument.
+# Private predicate for the unsafe-header misuse guard in lower_hir_expr's
+# Call arm; the spelling is conclusive there because `unsafe`/`danger` name
+# no callable builtin.
+fn call_args_have_capabilities_name(args: [CallArg]) -> bool:
+    for raw_arg in args:
+        val arg_t: CallArg = raw_arg
+        if arg_t.has_name and arg_t.name == "capabilities":
+            return true
+    false
+
+impl HirLowering:
+
+    me query_operand_type(expr: HirExpr, row: SymbolId) -> HirType:
+        val span = expr.span
+        match expr.kind:
+            case HirExprKind.Field(base, name, _):
+                if expr.has_type_ and expr.type_.kind != HirTypeKind.Error: return expr.type_
+                val ty = self.binding_field_type(base.kind, name, span)
+                if ty.kind == HirTypeKind.Error:
+                    self.error("collection query field '" + name + "' is not a declared record field", span)
+                return ty
+            case HirExprKind.NullCoalesce(field, fallback):
+                return HirType(kind: bracket_default_kind(field, fallback, row), span: span)
+            case HirExprKind.BoolLit(_): return HirType(kind: HirTypeKind.Bool, span: span)
+            case HirExprKind.IntLit(_, _): return HirType(kind: HirTypeKind.Int(64, true), span: span)
+            case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): return HirType(kind: HirTypeKind.Float(64), span: span)
+            case HirExprKind.StringLit(_, _): return HirType(kind: HirTypeKind.Str, span: span)
+            case HirExprKind.CharLit(_): return HirType(kind: HirTypeKind.Char, span: span)
+            case HirExprKind.Unary(HirUnaryOp.Neg, value):
+                val literal = bracket_negated_literal_kind(value)
+                if literal != HirTypeKind.Error: return HirType(kind: literal, span: span)
+                return self.binding_kind_type(expr.kind, span)
+            case HirExprKind.Unary(HirUnaryOp.Not, value):
+                val operand = self.query_operand_type(value, row)
+                if operand.kind != HirTypeKind.Bool:
+                    self.error("collection query 'not' requires a Boolean operand", span)
+                return HirType(kind: HirTypeKind.Bool, span: span)
+            case HirExprKind.Binary(operation, left, right):
+                if bracket_presence_comparison(operation, left, right, row):
+                    return HirType(kind: HirTypeKind.Bool, span: span)
+                val left_type = self.query_operand_type(left, row)
+                val right_type = self.query_operand_type(right, row)
+                match operation:
+                    case HirBinOp.And | HirBinOp.Or:
+                        if left_type.kind != HirTypeKind.Bool or right_type.kind != HirTypeKind.Bool:
+                            self.error("collection query Boolean operator requires Boolean operands", span)
+                    case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq:
+                        if not bracket_comparison_types(operation, left_type.kind, right_type.kind):
+                            self.error("collection query comparison requires compatible primitive operands", span)
+                    case _:
+                        self.error("collection query does not support this predicate operator", span)
+                return HirType(kind: HirTypeKind.Bool, span: span)
+            case _:
+                return self.binding_kind_type(expr.kind, span)
+
+    # Retain declaration-resolved field widths for ordinary MIR comparison lowering.
+    # Leave literals, casts and operators in their original representation.
+    me query_typed_predicate_fields(expr: HirExpr, row: SymbolId) -> HirExpr:
+        match expr.kind:
+            case HirExprKind.Field(base, name, symbol):
+                val bound_base: HirExpr = self.query_typed_predicate_fields(base, row)
+                val base_kind: HirExprKind = base.kind
+                var ty: HirType = self.binding_field_type(base_kind, name, expr.span)
+                if bound_base.has_type_:
+                    val bt: HirType = bound_base.type_
+                    match bt.kind:
+                        case HirTypeKind.Named(owner, _):
+                            ty = self.binding_declared_field_type(owner.id, name, expr.span)
+                        case _: ()
+                if ty.kind == HirTypeKind.Error: return expr
+                return HirExpr(kind: HirExprKind.Field(bound_base, name, symbol),
+                    has_type_: true, type_: ty, span: expr.span)
+            case HirExprKind.NullCoalesce(left, fallback):
+                val field = self.query_typed_predicate_fields(left, row)
+                val kind = bracket_default_kind(field, fallback, row)
+                if kind != HirTypeKind.Error:
+                    return HirExpr(kind: HirExprKind.NullCoalesce(field, fallback), has_type_: true,
+                        type_: HirType(kind: kind, span: expr.span), span: expr.span)
+                return expr
+            case HirExprKind.Unary(op, value):
+                return HirExpr(kind: HirExprKind.Unary(op, self.query_typed_predicate_fields(value, row)),
+                    has_type_: expr.has_type_, type_: expr.type_, span: expr.span)
+            case HirExprKind.Binary(op, left, right):
+                val bound_left = self.query_typed_predicate_fields(left, row)
+                val bound_right = self.query_typed_predicate_fields(right, row)
+                return HirExpr(kind: HirExprKind.Binary(op, bound_left, bound_right),
+                    has_type_: expr.has_type_, type_: expr.type_, span: expr.span)
+            case _: return expr
+
+    fn ordered_query_rows_call_v1(receiver: HirExpr, receiver_type: HirType, span: Span) -> HirExpr?:
+        match receiver_type.kind:
+            case HirTypeKind.Named(owner, type_args):
+                val method_name = "ordered_query_rows_v1"
+                val id = self.symbols.lookup_method_in_type_raw(owner.id, method_name) ?? SymbolId(id: -1)
+                if not id.is_valid() or not self.ordered_query_row_methods_v1.has(id.id): return None
+                if not self.ordered_query_row_methods_v1[id.id]: return None
+                if val method = self.symbols.get_symbol_raw(id.id):
+                    if method.kind != SymbolKind.Method or method.name != self.symbols.method_symbol_name_raw(owner.id, method_name): return None
+                else:
+                    return None
+                if val signature = self.symbols.get_symbol_type_raw(id.id):
+                    match signature.kind:
+                        case HirTypeKind.Function(params, result, _):
+                            if params.len() != 1: return None
+                            match params[0].kind:
+                                case HirTypeKind.Named(self_id, _):
+                                    if self_id.id != owner.id: return None
+                                case _: return None
+                            var output = result
+                            if type_args.len() > 0:
+                                val names = self.owner_type_param_names_raw(owner.id)
+                                if names.len() != type_args.len(): return None
+                                output = substitute_declared_pattern_type(result, names, type_args)
+                            match output.kind:
+                                case HirTypeKind.Array(_, size):
+                                    if size.?: return None
+                                    return Some(HirExpr(kind: HirExprKind.MethodCall(receiver, method_name, [],
+                                        MethodResolution.InstanceMethod(owner, id)), has_type_: true, type_: output, span: span))
+                                case _: ()
+                        case _: ()
+            case _: ()
+        None
+
+    me lower_query_bracket(receiver_src: Expr, args: [CallArg], marker: text, span: Span) -> HirExpr:
+        var receiver: HirExpr = self.lower_hir_expr(receiver_src)
+        var receiver_type: HirType = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
+        receiver.has_type_ = true
+        receiver.type_ = receiver_type
+        if val rows = self.ordered_query_rows_call_v1(receiver, receiver_type, span):
+            receiver = rows
+            receiver_type = rows.type_
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        val row_type: HirType = match receiver_type.kind:
+            case HirTypeKind.Array(element, _): element
+            case _: unknown
+        val record_type = match row_type.kind:
+            case HirTypeKind.Named(symbol, _):
+                if val info = self.symbols.get_symbol_raw(symbol.id):
+                    info.kind == SymbolKind.Struct
+                else:
+                    false
+            case _: false
+        if not record_type:
+            self.error("collection query bracket requires an array with a declared record element type", span)
+            return HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: unknown, span: span)
+        if args.len() != 1:
+            self.error("collection query bracket requires one field path or Boolean predicate", span)
+            return HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: unknown, span: span)
+        receiver.has_type_ = true
+        receiver.type_ = receiver_type
+        val operand_src: Expr = args[0].value
+        self.stage_lambda_param_hint(operand_src, row_type)
+        val lambda = self.lower_hir_expr(operand_src)
+        if marker == ":collection:project":
+            if val projected = self.lower_named_projection(receiver, row_type, lambda, span): return projected
+            return HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: unknown, span: span)
+        val filter = marker == ":collection:filter"
+        var typed_predicate: HirExpr? = None
+        val body_type = match lambda.kind:
+            case HirExprKind.Lambda(params, body, _):
+                if params.len() != 1: unknown
+                else:
+                    val operand = if filter: self.query_typed_predicate_fields(body, params[0].symbol) else: body
+                    if filter: typed_predicate = Some(operand)
+                    self.query_operand_type(operand, params[0].symbol)
+            case _: unknown
+        if body_type.kind == HirTypeKind.Error or (filter and body_type.kind != HirTypeKind.Bool):
+            self.error("collection query bracket requires a known field type or a Boolean predicate", span)
+        val result_element = if filter: row_type else: body_type
+        val result_type = HirType(kind: HirTypeKind.Array(result_element, None), span: span)
+        val method = if filter: "filter" else: "map"
+        # The canonical resolver admits the builtin identity once it has
+        # checked the concrete receiver and closure capture shape.
+        var callback = lambda
+        if filter and body_type.kind == HirTypeKind.Bool:
+            match lambda.kind:
+                case HirExprKind.Lambda(params, _, _):
+                    val predicate = typed_predicate.unwrap()
+                    val declared = match bracket_predicate_captures(predicate, params[0], Some(self.symbols)):
+                        case Some(captures): captures
+                        case None:
+                            self.error("collection query predicate requires supported row comparisons and immutable same-type local captures", predicate.span)
+                            return HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: unknown, span: span)
+                    var lexical: [SymbolId] = []
+                    for parameter in declared:
+                        lexical.push(parameter.symbol)
+                    callback = HirExpr(kind: HirExprKind.Lambda(params, predicate, lexical),
+                        has_type_: lambda.has_type_, type_: lambda.type_, span: lambda.span)
+                case _: ()
+        val call_arg = HirCallArg(has_name: false, name: "", value: callback, span: span)
+        HirExpr(kind: HirExprKind.MethodCall(receiver, method, [call_arg], MethodResolution.Unresolved),
+            has_type_: true, type_: result_type, span: span)
+
+    me lower_named_projection(receiver: HirExpr, row_type: HirType, lambda: HirExpr, span: Span) -> HirExpr?:
+        val source_symbol = match row_type.kind:
+            case HirTypeKind.Named(sym, args):
+                if args.len() != 0:
+                    self.error("collection projection requires a concrete non-generic record", span)
+                    return None
+                sym
+            case _: return None
+        val info = self.symbols.get_symbol_raw(source_symbol.id)
+        if info.is_none():
+            self.error("collection projection requires a declared source record", span)
+            return None
+        val source_info = info.unwrap()
+        if source_info.defining_module.is_none():
+            self.error("collection projection requires a module-owned record declaration", span)
+            return None
+        val source_module: text = source_info.defining_module.unwrap()
+        # Length prefixes distinguish module, declaration and selector boundaries.
+        var key_parts: [text] = [":collection-project:", source_module.len().to_text(), ":", source_module,
+            source_info.name.len().to_text(), ":", source_info.name]
+        match lambda.kind:
+            case HirExprKind.Lambda(params, body, captures):
+                if params.len() != 1 or captures.len() != 0:
+                    self.error("collection projection requires one implicit row without captures", span)
+                    return None
+                val row: HirParam = params[0]
+                val body_expr: HirExpr = body
+                var values: [(text, HirExpr)] = []
+                var names: Dict<text, bool> = {}
+                match body_expr.kind:
+                    case HirExprKind.TupleLit(selectors):
+                        if selectors.len() < 2:
+                            self.error("collection projection requires at least two selectors", span)
+                            return None
+                        for raw_selector in selectors:
+                            val selector: HirExpr = raw_selector
+                            match selector.kind:
+                                case HirExprKind.Field(_, name, _):
+                                    if names.has(name):
+                                        self.error("collection projection requires distinct output field names", selector.span)
+                                        return None
+                                    var path: [HirExpr] = []
+                                    var cursor: HirExpr = selector
+                                    var walking = true
+                                    while walking:
+                                        match cursor.kind:
+                                            case HirExprKind.Field(parent, _, _):
+                                                path.push(cursor)
+                                                val parent_expr: HirExpr = parent
+                                                cursor = parent_expr
+                                            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                                                if sym.id != row.symbol.id:
+                                                    self.error("collection projection requires a path from the implicit row", selector.span)
+                                                    return None
+                                                walking = false
+                                            case _:
+                                                self.error("collection projection requires a path from the implicit row", selector.span)
+                                                return None
+                                    var typed: HirExpr = HirExpr(kind: cursor.kind, has_type_: true, type_: row_type, span: cursor.span)
+                                    if path.len() > 1: key_parts.push("/")
+                                    var index = path.len()
+                                    while index > 0:
+                                        index = index - 1
+                                        val step: HirExpr = path[index]
+                                        match step.kind:
+                                            case HirExprKind.Field(_, member, symbol):
+                                                val typed_type: HirType = typed.type_
+                                                val owner = match typed_type.kind:
+                                                    case HirTypeKind.Named(id, args):
+                                                        if args.len() != 0:
+                                                            self.error("collection projection requires concrete record field owners", step.span)
+                                                            return None
+                                                        id.id
+                                                    case _: -1
+                                                val ty: HirType = self.binding_declared_field_type(owner, member, step.span)
+                                                if ty.kind == HirTypeKind.Error:
+                                                    self.error("unknown collection projection field '" + member + "'", step.span)
+                                                    return None
+                                                typed = HirExpr(kind: HirExprKind.Field(typed, member, symbol),
+                                                    has_type_: true, type_: ty, span: step.span)
+                                                key_parts.push(member.len().to_text())
+                                                key_parts.push(":")
+                                                key_parts.push(member)
+                                            case _: return None
+                                    if path.len() > 1: key_parts.push(";")
+                                    values = values.push((name, typed))
+                                    names[name] = true
+                                case _:
+                                    self.error("collection projection requires row field paths", selector.span)
+                                    return None
+                    case _:
+                        self.error("collection projection requires ordered selectors", span)
+                        return None
+                val key = key_parts.join("")
+                if not self.projection_records.has(key):
+                    val symbol = self.symbols.define_with_binding(key, SymbolKind.Struct, None, span,
+                        Visibility.Private, false, Some(self.module_filename), false)
+                    var fields: [HirField] = []
+                    for (name, value) in values:
+                        val val_expr: HirExpr = value
+                        val field = self.symbols.define_with_binding(name, SymbolKind.Field, Some(val_expr.type_),
+                            val_expr.span, Visibility.Public, false, Some(self.module_filename), false)
+                        fields = fields.push(HirField(symbol: field, name: name, type_: val_expr.type_,
+                            has_default: false, default: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: val_expr.type_, span: val_expr.span),
+                            visibility: Visibility.Public, is_public: true, is_volatile: false, has_bits_attr: false,
+                            bits_width: 0, has_fixed_address: false, fixed_address: 0, span: val_expr.span))
+                    val record = HirStruct(symbol: symbol, name: key, type_params: [], fields: fields,
+                        visibility: Visibility.Private, is_public: false, has_doc_comment: false, doc_comment: "",
+                        span: span, has_layout_attr: false, layout_attr: layoutattr_default_(), has_platform_attr: false,
+                        platform_has_error: false, platform_has_warning: false, platform_diagnostic_message: "",
+                        platform_diagnostic_line: 0, is_generic_template: false, has_specialization_of: false,
+                        specialization_of: "", type_bindings: {})
+                    self.projection_records[key] = record
+                    self.register_struct_field_types(record)
+                val record: HirStruct = self.projection_records[key]
+                val ty = HirType(kind: HirTypeKind.Named(record.symbol, []), span: span)
+                val created = HirExpr(kind: HirExprKind.StructLit(ty, values), has_type_: true, type_: ty, span: body_expr.span)
+                val projected = HirExpr(kind: HirExprKind.Lambda(params, created, captures), has_type_: false,
+                    type_: lambda.type_, span: lambda.span)
+                val arg = HirCallArg(has_name: false, name: "", value: projected, span: span)
+                return Some(HirExpr(kind: HirExprKind.MethodCall(receiver, "map", [arg], MethodResolution.Unresolved),
+                    has_type_: true, type_: HirType(kind: HirTypeKind.Array(ty, None), span: span), span: span))
+            case _:
+                self.error("collection projection requires an implicit row selector", span)
+                return None
+
+    # Preprocessor cfg-select marker chain -> target-neutral CfgSelect: every
+    # arm is kept with its condition text; MIR picks the arm for its target.
+    me lower_cfg_when_chain(arms: [IfArm], else_block: Block?, span: Span) -> HirExpr:
+        var conds: [text] = []
+        var hir_arms: [HirBlock] = []
+        for arm in arms:
+            val arm_t: IfArm = arm
+            val marker = cfg_when_marker_cond(arm_t.cond)
+            conds = conds.push(marker ?? "")
+            hir_arms = hir_arms.push(self.lower_hir_block(arm_t.then_))
+        var hir_else: HirBlock? = None
+        if val else_src = else_block:
+            hir_else = Some(self.lower_hir_block(else_src))
+        HirExpr(kind: HirExprKind.CfgSelect(conds, hir_arms, hir_else), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+
+    fn attributed_collection_family_identity(name: text, owner: text) -> text:
+        # A local type may reuse an adaptive leaf name. Only the stdlib type's
+        # defining module grants this compiler-owned attribute admission.
+        val module_name = owner.replace("\\", "/")
+        if name == "AdaptiveTextSet" and (
+                module_name == "lib.nogc_sync_mut.src.collections.adaptive_text_set" or
+                module_name == "std.nogc_sync_mut.src.collections.adaptive_text_set" or
+                module_name == "src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl"):
+            return "AdaptiveTextSet"
+        if name == "AdaptiveTextMap" and (
+                module_name == "lib.nogc_sync_mut.src.collections.adaptive_text_map" or
+                module_name == "std.nogc_sync_mut.src.collections.adaptive_text_map" or
+                module_name == "src/lib/nogc_sync_mut/src/collections/adaptive_text_map.spl"):
+            return "AdaptiveTextMap"
+        if name == "AdaptiveSet" and (
+                module_name == "lib.nogc_sync_mut.src.collections.adaptive_set" or
+                module_name == "std.nogc_sync_mut.src.collections.adaptive_set" or
+                module_name == "src/lib/nogc_sync_mut/src/collections/adaptive_set.spl"):
+            return "AdaptiveSet"
+        if name == "AdaptiveMap" and (
+                module_name == "lib.nogc_sync_mut.src.collections.adaptive_map" or
+                module_name == "std.nogc_sync_mut.src.collections.adaptive_map" or
+                module_name == "src/lib/nogc_sync_mut/src/collections/adaptive_map.spl"):
+            return "AdaptiveMap"
+        ""
+
+    fn attributed_collection_family(type_: HirType) -> text:
+        match type_.kind:
+            case HirTypeKind.Named(owner, _):
+                if val symbol = self.symbols.get_symbol_raw(owner.id):
+                    if val module_name = symbol.defining_module:
+                        return self.attributed_collection_family_identity(symbol.name, module_name)
+            case _: ()
+        ""
+
+    # Bug: unit_decl_table_name_keyed_2026-11-16 -- judge the RESOLVED target
+    # symbol, never the bare spelling, so a same-named class elsewhere is not a unit.
+    fn cast_target_resolves_to_unit(cast_target: HirType) -> bool:
+        match cast_target.kind:
+            case HirTypeKind.Named(tg_sym, tg_args):
+                if tg_args.len() != 0:
+                    return false
+                if val present = self.symbols.get_symbol_raw(tg_sym.id):
+                    val sym: HirSymbol = present
+                    return unit_cast_symbol_is_unit_owned(sym.kind, sym.name, sym.declaration_source_path_v1)
+                false
+            case _: false
+
+    fn cast_operand_declared_type(operand: Expr) -> HirType?:
+        """Declared static type of an `as` operand, for the two shapes this
+        lowerer can resolve without inference: a named local/parameter
+        (`symbols.define(..., binding_type, ...)`) and a call of a named
+        function (the `ret` of its `HirTypeKind.Function`). Anything else is
+        nil -- never guessed. Used by the `T? as <numeric>` diagnostic
+        (optional_as_cast_yields_zero_2026_11_09)."""
+        match operand.kind:
+            case ExprKind.Ident(name):
+                val ident_t: text = name
+                val raw: i64 = self.symbols.lookup_or_invalid(ident_t).id
+                if raw < 0:
+                    return None
+                self.symbols.get_symbol_type_raw(raw)
+            case ExprKind.Call(callee, _):
+                match callee.kind:
+                    case ExprKind.Ident(fname):
+                        val fname_t: text = fname
+                        val fraw: i64 = self.symbols.lookup_or_invalid(fname_t).id
+                        if fraw < 0:
+                            return None
+                        if val fn_type = self.symbols.get_symbol_type_raw(fraw):
+                            match fn_type.kind:
+                                case HirTypeKind.Function(_, ret, _): ret
+                                case _: None
+                        else:
+                            None
+                    case _: None
+            case _: None
+
+    me mark_optional_call_init(symbol_id: i64, init: Expr, has_annotation: bool, bind_optional_payload: bool, sym_type: HirType?):
+        """Record an unannotated local whose initialiser is a direct call of a
+        function declared to return `T?` and whose symbol type stayed
+        unknown, so `[E-OPT-CAST-001]` sees it as optional (bug
+        pure_err01_untyped_local_of_optional_call_not_rejected_2026-11-13).
+        An `if val`/`while val` binder (bind_optional_payload) binds the
+        payload and is never marked."""
+        if has_annotation or bind_optional_payload or sym_type.is_some():
+            return
+        match init.kind:
+            case ExprKind.Call(_, _): ()
+            case _: return
+        if val declared = self.cast_operand_declared_type(init):
+            match declared.kind:
+                case HirTypeKind.Optional(_):
+                    self.local_optional_call_init[symbol_id] = true
+                case _: ()
+
+    fn cast_operand_is_optional_call_local(operand: Expr) -> bool:
+        match operand.kind:
+            case ExprKind.Ident(name):
+                val ident_t: text = name
+                val raw: i64 = self.symbols.lookup_or_invalid(ident_t).id
+                if raw < 0:
+                    return false
+                self.local_optional_call_init.contains_key(raw)
+            case _: false
+
+    fn attributed_factory_return_type(source: HirExpr) -> HirType?:
+        if source.has_type_:
+            return source.type_
+        var callable = SymbolId(id: -1)
+        match source.kind:
+            case HirExprKind.Call(callee, _, _):
+                callable = _hir_expr_symbol_or_invalid(callee.kind)
+            case HirExprKind.MethodCall(_, _, _, resolution):
+                match resolution:
+                    case MethodResolution.StaticMethod(_, method_id): callable = method_id
+                    case _: ()
+            case _: ()
+        if not callable.is_valid():
+            return None
+        if val symbol = self.symbols.get_symbol_raw(callable.id):
+            if val signature = symbol.type_:
+                match signature.kind:
+                    case HirTypeKind.Function(_, returned, _): return returned
+                    case _: ()
+        None
+
+    fn attributed_factory_return_name(source: HirExpr) -> text:
+        if val returned = self.attributed_factory_return_type(source):
+            match returned.kind:
+                case HirTypeKind.Named(owner, _):
+                    if val returned_symbol = self.symbols.get_symbol_raw(owner.id):
+                        val family = self.attributed_collection_family(returned)
+                        if family != "": return family
+                        if returned_symbol.name == "AdaptiveTextSet" or
+                                returned_symbol.name == "AdaptiveTextMap" or
+                                returned_symbol.name == "AdaptiveSet" or
+                                returned_symbol.name == "AdaptiveMap":
+                            return "non-stdlib {returned_symbol.name}"
+                        return returned_symbol.name
+                case HirTypeKind.Str: return "text"
+                case HirTypeKind.Int(_, _): return "integer"
+                case HirTypeKind.Bool: return "bool"
+                case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _): return ""
+                case _: return "non-adaptive value"
+        ""
+
+    me validate_attributed_collection_factory(
+        receiver: HirExpr, method: text, args: [HirCallArg], span: Span
+    ):
+        # The parser carries the site and target as literal arguments to this
+        # wrapper. Validate a *resolved* factory signature before MIR erases
+        # the declared return family; an unresolved native fast-path call is
+        # not treated as proof of a matching factory.
+        if method != "attributed_at_site" and method != "attributed_with_prior_at_site":
+            return
+        if args.len() < 3:
+            return
+        val owner = _hir_expr_symbol_or_invalid(receiver.kind)
+        if not owner.is_valid():
+            return
+        val expected = self.attributed_collection_family(
+            HirType(kind: HirTypeKind.Named(owner, []), span: span))
+        if expected == "":
+            return
+        val found = self.attributed_factory_return_name(args[0].value)
+        if found != "" and found != expected:
+            self.error("attributed collection factory returns {found}, expected {expected}", span)
+            return
+        if receiver.has_type_ and (expected == "AdaptiveSet" or expected == "AdaptiveMap"):
+            if val returned = self.attributed_factory_return_type(args[0].value):
+                match (receiver.type_.kind, returned.kind):
+                    case (HirTypeKind.Named(expected_owner, expected_args), HirTypeKind.Named(found_owner, found_args)):
+                        # Bare generic receivers carry no instantiation. They
+                        # cannot prove a mismatch; inference still owns them.
+                        val arity = if expected == "AdaptiveSet": 1 else: 2
+                        if expected_owner.id == owner.id and found_owner.id == owner.id and
+                                expected_args.len() == arity and found_args.len() == arity and
+                                collection_factory_type_concrete(receiver.type_) and
+                                collection_factory_type_concrete(returned) and
+                                not hir_types_equal(receiver.type_, returned):
+                            self.error("attributed collection factory generic arguments do not match {expected}", span)
+                    case _: ()
+
+    me retain_attributed_collection_type(initializer: HirExpr, declared: HirType?) -> HirExpr:
+        """Carry a written instance type through the compiler-owned wrapper."""
+        if declared.is_none():
+            return initializer
+        val family = self.attributed_collection_family(declared)
+        if family == "": return initializer
+        match initializer.kind:
+            case HirExprKind.MethodCall(receiver, method, args, resolution):
+                if method != "attributed_at_site" and method != "attributed_with_prior_at_site":
+                    return initializer
+                val owner = _hir_expr_symbol_or_invalid(receiver.kind)
+                # HirExpr.type_ is a non-optional HirType; unwrap `declared`
+                # into a bare HirType before constructing typed_receiver.
+                var declared_type: HirType = HirType(kind: HirTypeKind.Error, span: receiver.span)
+                if val declared_unwrapped = declared:
+                    match declared_unwrapped.kind:
+                        case HirTypeKind.Named(declared_owner, declared_args):
+                            if owner.id != declared_owner.id: return initializer
+                            declared_type = HirType(kind: HirTypeKind.Named(declared_owner, declared_args), span: receiver.span)
+                        case _: return initializer
+                else:
+                    return initializer
+                val typed_receiver = HirExpr(kind: receiver.kind, has_type_: true,
+                    type_: declared_type, span: receiver.span, bracket_slice: receiver.bracket_slice)
+                # The ordinary expression path already checks family errors.
+                # Recheck only matching/unknown families for generic arguments.
+                if args.len() >= 3:
+                    val found = self.attributed_factory_return_name(args[0].value)
+                    if found == "" or found == family:
+                        self.validate_attributed_collection_factory(typed_receiver, method, args, initializer.span)
+                return HirExpr(kind: HirExprKind.MethodCall(typed_receiver, method, args, resolution),
+                    has_type_: initializer.has_type_, type_: initializer.type_, span: initializer.span)
+            case _: initializer
+
+    fn declared_static_method_resolution(receiver_kind: HirExprKind, method: text) -> MethodResolution:
+        # Keep the declared owner while HIR still owns the receiver expression.
+        # Native MIR cannot reconstruct this from a nested MethodCall payload;
+        # a leaf-name fallback is ambiguous when two types declare the method.
+        val owner = _hir_expr_symbol_or_invalid(receiver_kind)
+        if not owner.is_valid():
+            return MethodResolution.Unresolved
+        if val owner_symbol = self.symbols.get_symbol_raw(owner.id):
+            match owner_symbol.kind:
+                case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum | SymbolKind.Trait:
+                    if val declared_method = self.symbols.lookup_static_method_raw(owner.id, method):
+                        if declared_method.is_valid():
+                            return MethodResolution.StaticMethod(owner, declared_method)
+                case _: ()
+        MethodResolution.Unresolved
+
+    fn declared_instance_method_owner_raw_v1(receiver_kind: HirExprKind, method: text, static_resolution: MethodResolution) -> i64:
+        """Owner symbol id when `receiver` is a Variable/Parameter whose declared
+        type is a Struct/Class that itself declares `method` as an instance
+        Method; -1 otherwise. A static, enum-constructor, Optional, generic,
+        trait or UFCS shape keeps its existing resolution path."""
+        match static_resolution:
+            case MethodResolution.Unresolved: ()
+            case _: return -1
+        val receiver_symbol = _hir_expr_symbol_or_invalid(receiver_kind)
+        if not receiver_symbol.is_valid(): return -1
+        var owner_raw: i64 = self.symbols.binding_declared_record_owner_scalar_raw(receiver_symbol.id)
+        if owner_raw < 0:
+            # `var w = Widget(...)` has no declared type yet at HIR time (the
+            # binding is Infer until 30.types). The Let lowering already
+            # recorded the constructor's spelling for this binding symbol
+            # (try_register_local_struct_type); resolve that name in the
+            # current scope and let the owner-qualified registry decide.
+            if not self.local_struct_types.has(receiver_symbol.id): return -1
+            val constructed_name: text = self.local_struct_types[receiver_symbol.id]
+            val constructed_owner = self.symbols.lookup_or_invalid(constructed_name)
+            if not constructed_owner.is_valid(): return -1
+            owner_raw = constructed_owner.id
+        if self.symbols.record_instance_method_scalar_raw(owner_raw, method) < 0: return -1
+        owner_raw
+
+    fn immutable_receiver_root_kind(expr: HirExpr) -> text:
+        receiver_copy_write_root_kind(expr, self.immutable_receiver_symbol_id)
+
+    me flag_immutable_receiver_call_symbol_args(callee_id: i64, callee_name: text, args: [HirCallArg], check_free_me: bool, span: Span):
+        if self.immutable_receiver_symbol_id < 0 or callee_id < 0 or args.len() == 0:
+            return
+        var warned_arg_0 = false
+        if check_free_me and self.free_me_function_symbols.contains_key(callee_id):
+            if not args[0].has_name:
+                val free_msg = receiver_copy_write_arg_warning(callee_name, "", true, receiver_copy_write_root_kind(args[0].value, self.immutable_receiver_symbol_id))
+                if free_msg != "":
+                    self.warning(free_msg, span)
+                    warned_arg_0 = true
+        if not self.has_callable_mut_params(callee_id):
+            return
+        val mut_indices = self.get_callable_mut_param_indices(callee_id)
+        val mut_names = self.get_callable_mut_param_names(callee_id)
+        var mi = 0
+        while mi < mut_indices.len():
+            val target_pos = mut_indices[mi]
+            val target_name = if mi < mut_names.len(): mut_names[mi] else: ""
+            val (matched, matched_is_first, root_kind) = receiver_copy_write_match_mut_arg_root(args, target_pos, target_name, self.immutable_receiver_symbol_id)
+            if matched and not (warned_arg_0 and matched_is_first):
+                val mut_msg = receiver_copy_write_arg_warning(callee_name, target_name, false, root_kind)
+                if mut_msg != "":
+                    self.warning(mut_msg, span)
+            mi = mi + 1
+
+    me flag_immutable_receiver_call_args(callee: HirExpr, args: [HirCallArg], span: Span):
+        if self.immutable_receiver_symbol_id < 0 or args.len() == 0:
+            return
+        val callee_symbol = _hir_expr_symbol_or_invalid(callee.kind)
+        if not callee_symbol.is_valid():
+            return
+        val callee_name = self.symbols.symbol_display_name(callee_symbol, "callee")
+        self.flag_immutable_receiver_call_symbol_args(callee_symbol.id, callee_name, args, true, span)
+
+    me flag_immutable_receiver_method_call(recv: HirExpr, method_name: text, resolution: MethodResolution, args: [HirCallArg], span: Span):
+        if self.immutable_receiver_symbol_id < 0:
+            return
+        var method_sym_id = self.resolve_method_call_arity_symbol_id(resolution, recv, method_name)
+        var resolved_ufcs_free = false
+        if method_sym_id < 0:
+            match resolution:
+                case MethodResolution.FreeFunction(func_id):
+                    if func_id.is_valid():
+                        method_sym_id = func_id.id
+                        resolved_ufcs_free = true
+                case MethodResolution.Unresolved:
+                    if val free_sym = self.symbols.lookup(method_name):
+                        if free_sym.is_valid() and (self.free_me_function_symbols.contains_key(free_sym.id) or self.has_callable_mut_params(free_sym.id)):
+                            method_sym_id = free_sym.id
+                            resolved_ufcs_free = true
+                case _: ()
+        if resolved_ufcs_free:
+            if not self.free_me_function_symbols.contains_key(method_sym_id):
+                var ufcs_args: [HirCallArg] = [HirCallArg(has_name: false, name: "", value: recv, span: span)]
+                for a in args:
+                    ufcs_args = ufcs_args.push(a)
+                self.flag_immutable_receiver_call_symbol_args(method_sym_id, method_name, ufcs_args, false, span)
+        else:
+            self.flag_immutable_receiver_call_symbol_args(method_sym_id, method_name, args, false, span)
+        val root_kind = self.immutable_receiver_root_kind(recv)
+        if root_kind == "":
+            return
+        var is_mutable_method = false
+        if method_sym_id >= 0:
+            if self.receiver_copy_mutable_method_symbols.contains_key(method_sym_id) or self.mutable_method_symbols.contains_key(method_sym_id) or self.free_me_function_symbols.contains_key(method_sym_id):
+                is_mutable_method = true
+        if not is_mutable_method:
+            val owner_id = self.field_owner_for_hir_expr(recv)
+            if owner_id >= 0:
+                if val owner_sym = self.symbols.get_symbol_raw(owner_id):
+                    val owner_key = owner_sym.name + "::" + method_name
+                    if self.receiver_copy_mutable_method_keys.contains_key(owner_key) or self.mutable_method_keys.contains_key(owner_key):
+                        is_mutable_method = true
+        if not is_mutable_method and recv.has_type_:
+            match recv.type_.kind:
+                case HirTypeKind.Named(recv_owner, _):
+                    if val owner_sym2 = self.symbols.get_symbol_raw(recv_owner.id):
+                        val recv_key = owner_sym2.name + "::" + method_name
+                        if self.receiver_copy_mutable_method_keys.contains_key(recv_key) or self.mutable_method_keys.contains_key(recv_key):
+                            is_mutable_method = true
+                case _: ()
+        if is_mutable_method:
+            val method_msg = receiver_copy_write_method_warning(method_name, root_kind)
+            if method_msg != "":
+                self.warning(method_msg, span)
+
+    me flag_immutable_view_method_call(recv: HirExpr, method_name: text, resolution: MethodResolution, span: Span):
+        if self.immutable_view_symbols.len() == 0:
+            return
+        var cursor = recv
+        var through_member = false
+        var root_sym_id: i64 = -1
+        var root_name = ""
+        var steps = 0
+        while steps < 64:
+            steps = steps + 1
+            match cursor.kind:
+                case HirExprKind.Field(fbase, _, _):
+                    cursor = fbase
+                    through_member = true
+                case HirExprKind.Index(ibase, _):
+                    cursor = ibase
+                    through_member = true
+                case HirExprKind.NamedVar(rsym, rname):
+                    root_sym_id = rsym.id
+                    root_name = rname
+                    break
+                case HirExprKind.Var(rsym2):
+                    root_sym_id = rsym2.id
+                    root_name = ""
+                    break
+                case _:
+                    return
+        if root_sym_id < 0 or not self.immutable_view_symbols.contains_key(root_sym_id):
+            return
+        var is_mutable_call = false
+        match resolution:
+            case MethodResolution.InstanceMethod(_, m_sym):
+                if self.mutable_method_symbols.contains_key(m_sym.id):
+                    is_mutable_call = true
+            case MethodResolution.StaticMethod(_, m_sym2):
+                if self.mutable_method_symbols.contains_key(m_sym2.id):
+                    is_mutable_call = true
+            case _: ()
+        if not is_mutable_call and not through_member and self.immutable_view_inner_types.contains_key(root_sym_id):
+            val inner_name = self.immutable_view_inner_types[root_sym_id]
+            if self.mutable_method_keys.contains_key(inner_name + "::" + method_name):
+                is_mutable_call = true
+        if not is_mutable_call:
+            return
+        val handle = self.immutable_view_symbols[root_sym_id]
+        val subj = if root_name != "": "`{root_name}: {handle}<T>`" else: "a `{handle}<T>` handle"
+        self.error("E_IMMUTABLE_WRITE: cannot call mutable `me` method `{method_name}` on read-only view {subj}; use a `fn` method or `->` update instead", span)
+
+    me lower_static_owner_receiver(receiver: Expr) -> HirExpr:
+        var lowered = self.lower_hir_expr(receiver)
+        if receiver.explicit_call_types.len() == 0:
+            return lowered
+        val owner = _hir_expr_symbol_or_invalid(lowered.kind)
+        if not owner.is_valid(): return lowered
+        val declared = self.symbols.get_symbol_raw(owner.id)
+        if declared.is_none(): return lowered
+        match declared.kind:
+            case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum:
+                var arguments: [HirType] = []
+                for argument in receiver.explicit_call_types:
+                    arguments.push(self.lower_type(argument))
+                lowered.has_type_ = true
+                lowered.type_ = HirType(kind: HirTypeKind.Named(owner, arguments), span: receiver.span)
+            case _: ()
+        lowered
+
+    fn named_owner_for_hir_type(type_: HirType) -> i64:
+        match type_.kind:
+            case HirTypeKind.Named(owner, _): owner.id
+            case _: -1
+
+    fn named_element_owner_for_hir_type(type_: HirType) -> i64:
+        match type_.kind:
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                self.named_owner_for_hir_type(element)
+            case _: -1
+
+    fn array_record_element_type(kind: HirExprKind, span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        var owner = SymbolId(id: -1)
+        match kind:
+            case HirExprKind.StructLit(declared, _):
+                match declared.kind:
+                    case HirTypeKind.Named(record, arguments):
+                        if arguments.len() == 0: owner = record
+                    case _: ()
+            case HirExprKind.Call(callee, _, arguments):
+                if arguments.len() == 0:
+                    owner = _hir_expr_symbol_or_invalid(callee.kind)
+            case _: ()
+        if not owner.is_valid() or not self.nongeneric_record_owners.has(owner.id): return unknown
+        if val declaration = self.symbols.get_symbol_raw(owner.id):
+            if declaration.kind == SymbolKind.Struct:
+                return HirType(kind: HirTypeKind.Named(owner, []), span: span)
+        unknown
+
+    me homogeneous_typed_array_element_type(elements: [HirExpr], span: Span) -> HirType:
+        # Propagate a type only when every lowered element has the same
+        # concrete type or enough declaration evidence to recover it.
+        #
+        # HIR literals are lowered `has_type_: false`, so an unannotated
+        # `val paths = ["/a", root + "/b"]` used to stay untyped: its binding
+        # settled with no element type, and the element read by for-in or
+        # index reached the MIR enum-payload check as a settled no-shape type
+        # and was rejected from a `text` slot (bug
+        # untyped_text_array_element_rejected_as_enum_payload_2026-11-21).
+        # An untyped element whose KIND proves `text` (string literal, a
+        # binding declared `text`, a `+` of two such) is typed `text` here,
+        # at the literal's producer. Record literals and directly resolved
+        # monomorphic constructors also have a known element type before
+        # query lowering. Numeric widths still come from context.
+        if elements.is_empty(): return HirType(kind: HirTypeKind.Error, span: span)
+        var first_type = HirType(kind: HirTypeKind.Error, span: span)
+        var first_seen = false
+        for raw_element in elements:
+            # ANY-transport hazard sweep round 3: annotated rebind.
+            val element: HirExpr = raw_element
+            # Read `type_` only when `has_type_` is true (the authoritative
+            # presence bit on HirExpr).
+            var element_type = HirType(kind: HirTypeKind.Error, span: span)
+            if element.has_type_:
+                element_type = element.type_
+            elif self.hir_kind_proves_text(element.kind):
+                element_type = HirType(kind: HirTypeKind.Str, span: element.span)
+            else:
+                element_type = self.array_record_element_type(element.kind, element.span)
+            match element_type.kind:
+                case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Any | HirTypeKind.Never:
+                    return HirType(kind: HirTypeKind.Error, span: span)
+                case _: ()
+            if not first_seen:
+                first_type = element_type
+                first_seen = true
+            elif not hir_types_equal(first_type, element_type):
+                return HirType(kind: HirTypeKind.Error, span: span)
+        first_type
+
+    fn hir_kind_proves_text(kind: HirExprKind) -> bool:
+        # Positive `text` evidence for an untyped array-literal element. A
+        # string literal (plain or interpolated) is text; a variable is text
+        # only when its symbol is DECLARED `text`; `a + b` is text only when
+        # both operands are. Anything else is not evidence.
+        match kind:
+            case HirExprKind.StringLit(_, _): return true
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                if val declared = self.symbols.get_symbol_type_raw(symbol.id):
+                    match declared.kind:
+                        case HirTypeKind.Str: return true
+                        case _: ()
+                return false
+            case HirExprKind.Binary(op, left, right):
+                match op:
+                    case HirBinOp.Add:
+                        var left_text = false
+                        if left.has_type_:
+                            match left.type_.kind:
+                                case HirTypeKind.Str: left_text = true
+                                case _: ()
+                        else:
+                            left_text = self.hir_kind_proves_text(left.kind)
+                        if not left_text: return false
+                        if right.has_type_:
+                            match right.type_.kind:
+                                case HirTypeKind.Str: return true
+                                case _: return false
+                        return self.hir_kind_proves_text(right.kind)
+                    case _: return false
+            case _: return false
+
+    me field_owner_for_hir_expr(base: HirExpr) -> i64:
+        # Preserve the explicit HIR type when one is already attached (for
+        # nested fields and typed index expressions). Otherwise recover only
+        # from declared symbol/call signatures or collection element types;
+        # this never guesses from a constructor's leaf name.
+        if base.has_type_:
+            val typed_owner = self.named_owner_for_hir_type(base.type_)
+            if typed_owner >= 0:
+                return typed_owner
+
+        match base.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                if val declared_type = self.symbols.get_symbol_type_raw(symbol.id):
+                    return self.named_owner_for_hir_type(declared_type)
+            case HirExprKind.Call(callee, _, call_type_args):
+                val applied_args: [HirType] = call_type_args
+                if applied_args.len() > 0:
+                    if val inst_ret = self.instantiated_direct_call_return_kind(base.kind):
+                        return self.named_owner_for_hir_type(inst_ret)
+                    return -1
+                val callee_symbol = _hir_expr_symbol_or_invalid(callee.kind)
+                if callee_symbol.is_valid():
+                    if val signature = self.symbols.get_symbol_type_raw(callee_symbol.id):
+                        match signature.kind:
+                            case HirTypeKind.Function(_, returned, _):
+                                return self.named_owner_for_hir_type(returned)
+                            case _: ()
+            case HirExprKind.Index(index_base, _):
+                if index_base.has_type_:
+                    val element_owner = self.named_element_owner_for_hir_type(index_base.type_)
+                    if element_owner >= 0:
+                        return element_owner
+                val index_base_symbol = _hir_expr_symbol_or_invalid(index_base.kind)
+                if index_base_symbol.is_valid():
+                    if val declared_array_type = self.symbols.get_symbol_type_raw(index_base_symbol.id):
+                        return self.named_element_owner_for_hir_type(declared_array_type)
+            case _: ()
+        -1
+
+    me declared_exists_check_type(source: HirExpr) -> HirType:
+        # if-val becomes ExistsCheck before HIR. Recover only a declared
+        # optional type, never an owner inferred from the binding's spelling.
+        var source_type = HirType(kind: HirTypeKind.Error, span: source.span)
+        if source.has_type_:
+            source_type = source.type_ ?? source_type
+        else:
+            val source_symbol = _hir_expr_symbol_or_invalid(source.kind)
+            if source_symbol.is_valid():
+                source_type = self.symbols.get_symbol_type_raw(source_symbol.id) ?? source_type
+            var callable = SymbolId(id: -1)
+            match source.kind:
+                case HirExprKind.Call(callee, _, call_type_args):
+                    # Bug p2_generic_t_return_of_if_val_unwrapped_erased_record_int_boxed_2026_11_24:
+                    # a turbofish call whose actual is itself an erased binder
+                    # (`tuple_at<T>(..)` inside `fn get<T>`) has no concrete
+                    # instantiation; keep the callee's declared `TElement?`
+                    # so the binder stays an erased Optional word and the
+                    # `-> T` return does not int-box the record handle.
+                    callable = _hir_expr_symbol_or_invalid(callee.kind)
+                    val applied_args: [HirType] = call_type_args
+                    if applied_args.len() > 0:
+                        if val inst_ret = self.instantiated_direct_call_return_kind(source.kind):
+                            source_type = inst_ret
+                            callable = SymbolId(id: -1)
+                case HirExprKind.MethodCall(receiver, method_name, _, resolution):
+                    match resolution:
+                        case MethodResolution.StaticMethod(_, method_id):
+                            callable = method_id
+                        case MethodResolution.InstanceMethod(_, method_id):
+                            # HIR now resolves same-owner instance methods on
+                            # declared-type bindings; keep the declared return
+                            # type reachable for `if val x = w.find()`.
+                            callable = method_id
+                        case MethodResolution.Unresolved:
+                            val receiver_owner = self.field_owner_for_hir_expr(receiver)
+                            if receiver_owner >= 0:
+                                callable = self.symbols.lookup_method_in_type_raw(receiver_owner, method_name) ?? callable
+                        case _: ()
+                case _: ()
+            if callable.is_valid():
+                if val signature = self.symbols.get_symbol_type_raw(callable.id):
+                    match signature.kind:
+                        case HirTypeKind.Function(_, returned, _): source_type = returned
+                        case _: ()
+        match source_type.kind:
+            case HirTypeKind.Optional(_): return source_type
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: source.span)
+
+    me field_type_for_hir_base(base: HirExpr, field_name: text) -> HirType:
+        # Keep the existing symbol/local-constructor and qualified owner-table
+        # lookup as the first authority. Expression-derived owners extend that
+        # same canonical table lookup for chained/call/index receivers.
+        val base_symbol = _hir_expr_symbol_or_invalid(base.kind)
+        if base_symbol.is_valid():
+            val direct = self.field_type_for_base_raw(base_symbol.id, field_name)
+            match direct.kind:
+                case HirTypeKind.Error: ()
+                case _: return self.instantiate_field_type_for_base(base, direct)
+        val owner_id = self.field_owner_for_hir_expr(base)
+        if owner_id >= 0:
+            return self.instantiate_field_type_for_base(base, self.field_type_for_owner_raw(owner_id, field_name))
+        HirType(kind: HirTypeKind.Error, span: base.span)
+
+    me instantiate_field_type_for_base(base: HirExpr, declared: HirType) -> HirType:
+        # Bug tldr_future_static_owner_typeparam_2026_10_25: the field table
+        # holds the DECLARED field type (`poll_result: Poll<T>`). A read on an
+        # instantiated receiver (`b: Box<text?>`) must see `Poll<text?>`, or a
+        # `match b.poll_result: case Poll.Ready(v)` binds `v: T` and every use
+        # of `v` is lowered as an erased i64 word (native: `{v ?? "nil"}`
+        # printed the text handle as a decimal). Substitute only with a fully
+        # resolved, declaration-ordered argument list; otherwise keep the
+        # declared type unchanged (the pre-existing behaviour).
+        match declared.kind:
+            case HirTypeKind.Error: return declared
+            case _: ()
+        var base_type = base.type_
+        if not base.has_type_:
+            val base_symbol = _hir_expr_symbol_or_invalid(base.kind)
+            if not base_symbol.is_valid():
+                return declared
+            val symbol_type = self.symbols.get_symbol_type_raw(base_symbol.id)
+            if not symbol_type.?:
+                return declared
+            base_type = symbol_type.unwrap()
+        match base_type.kind:
+            case HirTypeKind.Named(owner, arguments):
+                if arguments.len() == 0:
+                    return declared
+                val names = self.owner_type_param_names_raw(owner.id)
+                if names.len() != arguments.len():
+                    return declared
+                val substituted = substitute_declared_pattern_type(declared, names, arguments)
+                match substituted.kind:
+                    case HirTypeKind.Error: return declared
+                    case _: return substituted
+            case _: return declared
+
+    fn hir_infer_type_param_bindings(formal: HirType, actual: HirType, names: [text], bindings: Dict<text, HirType>) -> Dict<text, HirType>:
+        var out = bindings
+        match actual.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _):
+                return out
+            case _: ()
+        match formal.kind:
+            case HirTypeKind.TypeParam(name, _):
+                for expected_name in names:
+                    if expected_name == name and not out.has(name):
+                        out[name] = actual
+                        return out
+                out
+            case HirTypeKind.Optional(f_inner) | HirTypeKind.Array(f_inner, _) | HirTypeKind.Slice(f_inner) | HirTypeKind.Unique(f_inner) | HirTypeKind.Shared(f_inner) | HirTypeKind.Weak(f_inner) | HirTypeKind.Isolated(f_inner) | HirTypeKind.Ref(f_inner, _) | HirTypeKind.Ptr(f_inner, _):
+                match actual.kind:
+                    case HirTypeKind.Optional(a_inner) | HirTypeKind.Array(a_inner, _) | HirTypeKind.Slice(a_inner) | HirTypeKind.Unique(a_inner) | HirTypeKind.Shared(a_inner) | HirTypeKind.Weak(a_inner) | HirTypeKind.Isolated(a_inner) | HirTypeKind.Ref(a_inner, _) | HirTypeKind.Ptr(a_inner, _):
+                        return self.hir_infer_type_param_bindings(f_inner, a_inner, names, out)
+                    case _: ()
+            case HirTypeKind.Dict(fk, fv) | HirTypeKind.Result(fk, fv):
+                match actual.kind:
+                    case HirTypeKind.Dict(ak, av) | HirTypeKind.Result(ak, av):
+                        out = self.hir_infer_type_param_bindings(fk, ak, names, out)
+                        return self.hir_infer_type_param_bindings(fv, av, names, out)
+                    case _: ()
+            case HirTypeKind.Tuple(felems) | HirTypeKind.Union(felems):
+                match actual.kind:
+                    case HirTypeKind.Tuple(aelems) | HirTypeKind.Union(aelems):
+                        if felems.len() == aelems.len():
+                            var ti = 0
+                            while ti < felems.len():
+                                out = self.hir_infer_type_param_bindings(felems[ti], aelems[ti], names, out)
+                                ti = ti + 1
+                    case _: ()
+            case HirTypeKind.Named(f_owner, f_args):
+                match actual.kind:
+                    case HirTypeKind.Named(_, a_args):
+                        if f_args.len() == a_args.len():
+                            var ni = 0
+                            while ni < f_args.len():
+                                out = self.hir_infer_type_param_bindings(f_args[ni], a_args[ni], names, out)
+                                ni = ni + 1
+                    case _: ()
+            case HirTypeKind.Function(f_params, f_ret, _):
+                match actual.kind:
+                    case HirTypeKind.Function(a_params, a_ret, _):
+                        if f_params.len() == a_params.len():
+                            var fi = 0
+                            while fi < f_params.len():
+                                out = self.hir_infer_type_param_bindings(f_params[fi], a_params[fi], names, out)
+                                fi = fi + 1
+                        out = self.hir_infer_type_param_bindings(f_ret, a_ret, names, out)
+                    case _: ()
+            case _: ()
+        out
+
+    fn hir_arg_inferred_type_for_static_call(arg_expr: HirExpr) -> HirType:
+        if arg_expr.has_type_:
+            match arg_expr.type_.kind:
+                case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                case _: return arg_expr.type_
+        val bound = self.binding_kind_type(arg_expr.kind, arg_expr.span)
+        match bound.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+            case _: return bound
+        match arg_expr.kind:
+            case HirExprKind.IntLit(_, _): HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span)
+            case HirExprKind.FloatLit(_, _): HirType(kind: HirTypeKind.Float(64), span: arg_expr.span)
+            case HirExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: arg_expr.span)
+            case HirExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: arg_expr.span)
+            case _: HirType(kind: HirTypeKind.Error, span: arg_expr.span)
+
+    fn hir_collect_type_param_names(ty: HirType, names: [text]) -> [text]:
+        var out = names
+        match ty.kind:
+            case HirTypeKind.TypeParam(name, _):
+                for existing in out:
+                    if existing == name:
+                        return out
+                return out.push(name)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Unique(inner) | HirTypeKind.Shared(inner) | HirTypeKind.Weak(inner) | HirTypeKind.Isolated(inner) | HirTypeKind.Ref(inner, _) | HirTypeKind.Ptr(inner, _) | HirTypeKind.Tensor(inner, _, _):
+                return self.hir_collect_type_param_names(inner, out)
+            case HirTypeKind.Dict(k, v) | HirTypeKind.Result(k, v):
+                out = self.hir_collect_type_param_names(k, out)
+                return self.hir_collect_type_param_names(v, out)
+            case HirTypeKind.Tuple(elems) | HirTypeKind.Union(elems):
+                for e in elems:
+                    out = self.hir_collect_type_param_names(e, out)
+                return out
+            case HirTypeKind.Named(_, args):
+                for a in args:
+                    out = self.hir_collect_type_param_names(a, out)
+                return out
+            case HirTypeKind.Function(params, ret, _):
+                for p in params:
+                    out = self.hir_collect_type_param_names(p, out)
+                return self.hir_collect_type_param_names(ret, out)
+            case _: ()
+        out
+
+    fn callable_has_leading_self_param(callee_sym: SymbolId) -> bool:
+        if not callee_sym.is_valid():
+            return false
+        if self.lowered_impl_functions.contains_key(callee_sym.id):
+            val impl_fn: HirFunction = self.lowered_impl_functions[callee_sym.id]
+            if impl_fn.params.len() > 0 and (impl_fn.params[0].name == "self" or impl_fn.params[0].name == "me"):
+                return true
+            return false
+        if val sym = self.symbols.get_symbol_raw(callee_sym.id):
+            return sym.kind == SymbolKind.Method
+        false
+
+    fn infer_generic_callable_return_from_args(fn_type: HirType, type_param_names: [text], args: [HirCallArg], callee_sym: SymbolId = SymbolId(id: -1), declared_ret_override: HirType? = None) -> HirType?:
+        match fn_type.kind:
+            case HirTypeKind.Function(params, ret_raw, _):
+                val ret = declared_ret_override ?? ret_raw
+                var names = type_param_names
+                if names.len() == 0:
+                    for p in params:
+                        names = self.hir_collect_type_param_names(p, names)
+                    names = self.hir_collect_type_param_names(ret, names)
+                if names.len() == 0:
+                    return None
+                var bindings: Dict<text, HirType> = {}
+                val offset = if self.callable_has_leading_self_param(callee_sym) and params.len() > args.len(): 1 else: 0
+                var ai = 0
+                while ai < args.len() and (ai + offset) < params.len():
+                    val arg_t: HirCallArg = args[ai]
+                    val actual_arg_ty = self.hir_arg_inferred_type_for_static_call(arg_t.value)
+                    bindings = self.hir_infer_type_param_bindings(params[ai + offset], actual_arg_ty, names, bindings)
+                    ai = ai + 1
+                var actuals: [HirType] = []
+                for tp_name in names:
+                    if not bindings.has(tp_name):
+                        return None
+                    actuals = actuals.push(bindings[tp_name])
+                val substituted = substitute_declared_pattern_type(ret, names, actuals)
+                if not declared_pattern_slot_type_is_resolved(substituted):
+                    return None
+                return Some(substituted)
+            case _: ()
+        None
+
+    fn owner_type_param_names_raw(raw_owner_symbol_id: i64) -> [text]:
+        # Same key order as field_type_for_owner_raw: module-qualified first.
+        var empty: [text] = []
+        if val owner_symbol = self.symbols.get_symbol_raw(raw_owner_symbol_id):
+            val owner_name: text = owner_symbol.name
+            if val owner_module = owner_symbol.defining_module:
+                val canonical_name: text = owner_module + "." + owner_name
+                if self.struct_type_param_names_by_name.has(canonical_name):
+                    return self.struct_type_param_names_by_name[canonical_name]
+            if self.struct_type_param_names_by_name.has(owner_name):
+                return self.struct_type_param_names_by_name[owner_name]
+        empty
+
+    fn instantiated_direct_call_return_kind(kind: HirExprKind) -> HirType?:
+        """Instantiate a generic free/extern function's declared return type with explicit turbofish type_args or inferred argument types."""
+        match kind:
+            case HirExprKind.Call(callee, args, call_type_args):
+                val callee_symbol = _hir_expr_symbol_or_invalid(callee.kind)
+                if not callee_symbol.is_valid():
+                    return None
+                val applied: [HirType] = call_type_args
+                val sym_key = callee_symbol.id.to_text()
+                val tp_key = "#fn_tp#" + sym_key
+                val ret_key = "#fn_ret#" + sym_key
+                if applied.len() > 0:
+                    if not self.struct_type_param_names_by_name.has(tp_key) or not self.class_method_return_types_by_name.has(ret_key):
+                        return None
+                    val names = self.struct_type_param_names_by_name[tp_key]
+                    if names.len() != applied.len():
+                        return None
+                    val declared = self.class_method_return_types_by_name[ret_key]
+                    val substituted = substitute_declared_pattern_type(declared, names, applied)
+                    if not declared_pattern_slot_type_is_concrete(substituted):
+                        return None
+                    return Some(substituted)
+            case _: ()
+        None
+
+    fn instantiated_method_call_return_kind(kind: HirExprKind) -> HirType?:
+        # Bug generic_method_return_subst_2026_11_09: method-call sibling of
+        # instantiate_field_type_for_base. `b.poll()` on `b: Box<text?>` must
+        # see the declared `Poll<T>` as `Poll<text?>`, or `match b.poll():
+        # case Poll.Ready(v)` has no subject owner. Also handles imported generic
+        # classes (lookup_method_in_type_raw) and static generic calls such as
+        # `Future.from_value(task())` when the receiver is the type symbol.
+        match kind:
+            case HirExprKind.MethodCall(receiver, method, args, resolution):
+                var receiver_type: HirType? = None
+                if receiver.has_type_:
+                    match receiver.type_.kind:
+                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                        case _: receiver_type = Some(receiver.type_)
+                if receiver_type == None:
+                    val receiver_symbol = _hir_expr_symbol_or_invalid(receiver.kind)
+                    if receiver_symbol.is_valid():
+                        if val sym_rec = self.symbols.get_symbol_raw(receiver_symbol.id):
+                            if sym_rec.kind == SymbolKind.Class or sym_rec.kind == SymbolKind.Struct or sym_rec.kind == SymbolKind.Enum:
+                                val names = self.owner_type_param_names_raw(receiver_symbol.id)
+                                if val static_sym = self.symbols.lookup_static_method_raw(receiver_symbol.id, method):
+                                    if val fn_sym_ty = self.symbols.get_symbol_type_raw(static_sym.id):
+                                        return self.infer_generic_callable_return_from_args(fn_sym_ty, names, args, static_sym)
+                            receiver_type = sym_rec.type_
+                if receiver_type == None:
+                    val bound_rec = self.binding_kind_type(receiver.kind, receiver.span)
+                    match bound_rec.kind:
+                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                        case _: receiver_type = Some(bound_rec)
+                if val owner_type = receiver_type:
+                    match owner_type.kind:
+                        case HirTypeKind.Named(owner, arguments):
+                            if arguments.len() == 0:
+                                val names = self.owner_type_param_names_raw(owner.id)
+                                if val static_sym = self.symbols.lookup_static_method_raw(owner.id, method):
+                                    if val fn_sym_ty = self.symbols.get_symbol_type_raw(static_sym.id):
+                                        return self.infer_generic_callable_return_from_args(fn_sym_ty, names, args, static_sym)
+                                return None
+                            val names = self.owner_type_param_names_raw(owner.id)
+                            if names.len() != arguments.len():
+                                return None
+                            if val declared = self.class_method_return_type_raw(owner.id, method):
+                                val substituted = substitute_declared_pattern_type(declared, names, arguments)
+                                match substituted.kind:
+                                    case HirTypeKind.Error: return None
+                                    case _: return Some(substituted)
+                        case _: ()
+                match resolution:
+                    case MethodResolution.StaticMethod(owner_id, static_method_id):
+                        if owner_id.is_valid() and static_method_id.is_valid():
+                            val names = self.owner_type_param_names_raw(owner_id.id)
+                            if val fn_sym_ty = self.symbols.get_symbol_type_raw(static_method_id.id):
+                                return self.infer_generic_callable_return_from_args(fn_sym_ty, names, args, static_method_id)
+                    case _: ()
+            case _: ()
+        None
+
+    fn class_method_return_type_raw(raw_owner_symbol_id: i64, method: text) -> HirType?:
+        # Same key order as owner_type_param_names_raw: module-qualified first.
+        if val owner_symbol = self.symbols.get_symbol_raw(raw_owner_symbol_id):
+            val owner_name: text = owner_symbol.name
+            if val owner_module = owner_symbol.defining_module:
+                val canonical_key: text = owner_module + "." + owner_name + "::" + method
+                if self.class_method_return_types_by_name.has(canonical_key):
+                    return Some(self.class_method_return_types_by_name[canonical_key])
+            val bare_key: text = owner_name + "::" + method
+            if self.class_method_return_types_by_name.has(bare_key):
+                return Some(self.class_method_return_types_by_name[bare_key])
+        if val method_id = self.symbols.lookup_method_in_type_raw(raw_owner_symbol_id, method):
+            if val method_sym_ty = self.symbols.get_symbol_type_raw(method_id.id):
+                match method_sym_ty.kind:
+                    case HirTypeKind.Function(_, ret, _):
+                        return Some(ret)
+                    case _: ()
+        None
+
+    fn resolve_self_trait_method_v1(static_resolution: MethodResolution, receiver: HirExpr, method_name: text) -> MethodResolution:
+        if val trait_self_type = self.current_method_self_type:
+            match static_resolution:
+                case MethodResolution.Unresolved:
+                    match trait_self_type.kind:
+                        case HirTypeKind.Named(trait_sym, _):
+                            if val trait_sym_info = self.symbols.get_symbol_raw(trait_sym.id):
+                                if trait_sym_info.kind == SymbolKind.Trait:
+                                    val recv_sym = _hir_expr_symbol_or_invalid(receiver.kind)
+                                    if recv_sym.is_valid():
+                                        if val recv_info = self.symbols.get_symbol_raw(recv_sym.id):
+                                            if recv_info.name == "self" or recv_info.name == "me":
+                                                if val trait_method = self.symbols.lookup_trait_method_raw(trait_sym.id, method_name):
+                                                    return MethodResolution.TraitMethod(trait_sym, trait_method)
+                        case _: ()
+                case _: ()
+        static_resolution
+
+    fn resolve_trait_method_arity_symbol_id(owner_id: i64, method_name: text) -> i64:
+        if owner_id < 0:
+            return -1
+        if val owner_sym = self.symbols.get_symbol_raw(owner_id):
+            match owner_sym.kind:
+                case SymbolKind.Trait:
+                    if val trait_method = self.symbols.lookup_trait_method_raw(owner_id, method_name):
+                        if trait_method.is_valid():
+                            return trait_method.id
+                    if val static_method = self.symbols.lookup_static_method_raw(owner_id, method_name):
+                        if static_method.is_valid():
+                            return static_method.id
+                case _: ()
+        -1
+
+    fn resolve_method_call_arity_symbol_id(resolution: MethodResolution, receiver: HirExpr, method_name: text) -> i64:
+        match resolution:
+            case MethodResolution.StaticMethod(_, method_id):
+                if method_id.is_valid():
+                    return method_id.id
+            case MethodResolution.InstanceMethod(_, method_id):
+                if method_id.is_valid():
+                    return method_id.id
+            case MethodResolution.TraitMethod(_, method_id):
+                if method_id.is_valid():
+                    return method_id.id
+            case _: ()
+        val receiver_owner = self.field_owner_for_hir_expr(receiver)
+        if receiver_owner >= 0:
+            val instance_id = self.symbols.record_instance_method_scalar_raw(receiver_owner, method_name)
+            if instance_id >= 0:
+                return instance_id
+            val trait_id = self.resolve_trait_method_arity_symbol_id(receiver_owner, method_name)
+            if trait_id >= 0:
+                return trait_id
+        var bound_type: HirType? = if receiver.has_type_: Some(receiver.type_) else: None
+        if bound_type.is_none():
+            val recv_sym = _hir_expr_symbol_or_invalid(receiver.kind)
+            if recv_sym.is_valid():
+                bound_type = self.symbols.get_symbol_type_raw(recv_sym.id)
+        if val recv_type = bound_type:
+            match recv_type.kind:
+                case HirTypeKind.TypeParam(_, bounds):
+                    var matched_id = -1
+                    var match_count = 0
+                    for bound in bounds:
+                        match bound.kind:
+                            case HirTypeKind.Named(bound_sym, _):
+                                val candidate = self.resolve_trait_method_arity_symbol_id(bound_sym.id, method_name)
+                                if candidate >= 0:
+                                    matched_id = candidate
+                                    match_count = match_count + 1
+                            case _: ()
+                    if match_count == 1:
+                        return matched_id
+                case _: ()
+        -1
+
+    me lower_hir_if_chain_arms(arms: [IfArm]) -> [HirIfArm]:
+        # Iterate through a typed parameter so native lowering reads the
+        # runtime array elements rather than indexing the enum binder.
+        var hir_arms: [HirIfArm] = []
+        for arm_value in arms:
+            val arm: IfArm = arm_value
+            val arm_hir_cond = self.lower_hir_expr(arm.cond)
+            self.check_char_condition(arm_hir_cond)
+            hir_arms = hir_arms.push(HirIfArm(
+                cond: arm_hir_cond,
+                then_: self.lower_hir_block(arm.then_),
+                span: arm.span
+            ))
+        hir_arms
+
+    me lower_hir_expr(e: Expr) -> HirExpr:
+        if e == nil:
+            val missing_span = Span.empty()
+            self.error("missing AST expression during HIR lowering", missing_span)
+            return HirExpr(
+                kind: HirExprKind.Error,
+                has_type_: false,
+                type_: HirType(kind: HirTypeKind.Unit, span: missing_span),
+                span: missing_span
+            )
+        if e.bracket_slice:
+            # Lower the bracket slice exactly as its `.slice` call, then carry
+            # the marker on the HIR node for MIR's text code-point cut.
+            var marked = self.lower_hir_expr(Expr(kind: e.kind, span: e.span, explicit_call_types: e.explicit_call_types))
+            marked.bracket_slice = true
+            return marked
+        # Value position `val y = x->m(a)`: the parser's `x = x.m(a)` becomes
+        # `{ x = x.m(a); x }`, yielding the updated place (seed parity, #14125).
+        # The place is var-rooted and already stabilized, so re-reading it is
+        # side-effect free; the method still runs exactly once.
+        if hir_expr_kind_disc(e.kind) == hir_expr_kind_disc(ExprKind.Assign(e, None, e)):
+            match e.kind:
+                case ExprKind.Assign(av_target, av_op, av_value):
+                    val av_target_e: Expr = av_target
+                    val av_value_e: Expr = av_value
+                    if not av_op.? and arrow_update_value_expr(av_value_e):
+                        val av_stmt = HirStmt(kind: self.lower_hir_assignment_kind(av_target_e, av_op, av_value_e, e.span), span: e.span)
+                        val av_place = self.lower_hir_expr(av_target_e)
+                        val av_block = HirBlock(stmts: [av_stmt], has: true, value: av_place, span: e.span)
+                        return HirExpr(kind: HirExprKind.Block(av_block), has_type_: av_place.has_type_, type_: av_place.type_, span: e.span)
+                case _: ()
+        if e.arrow_update:
+            # `x->m()` lowers exactly as `x.m()`; the marker only lets the
+            # checker name `->` on a receiver/return type mismatch.
+            var arrow_marked = self.lower_hir_expr(Expr(kind: e.kind, span: e.span, explicit_call_types: e.explicit_call_types))
+            arrow_marked.arrow_update = true
+            return arrow_marked
+        # Probes UNGATED: Trap D (iteration 17) — env-gated probes are mute in
+        # hir_lowering modules. Remove before deploy.
+        # DIRECT typed field read, NOT `match e: case Expr(k, _): k`: the struct
+        # pattern "matches" on stage4 but destructures a GARBAGE payload (observed
+        # kind_disc=823890719) — and the direct read shows the same garbage, so
+        # `e` itself is corrupted upstream (bug doc iteration 17).
+        val expr_kind_value: ExprKind = e.kind
+        val expr_kind_discriminant: i64 = hir_expr_kind_disc(expr_kind_value)
+        val host_gpu_lane = self.try_lower_host_gpu_lane_expr(e)
+        if val lowered_host_gpu_lane = host_gpu_lane:
+            return lowered_host_gpu_lane
+        match expr_kind_value:
+            case ExprKind.Call(callee, args):
+                val call_callee_t: Expr = callee
+                val call_args_t: [CallArg] = args
+                # `i32(x)` / `f64(x)`: fixed-width primitive type name used as
+                # a callee is a numeric CAST (see primitive_cast_type_kind).
+                # Lower it as HirExprKind.ConvertCall -- the callee name would
+                # otherwise fail symbol lookup and become HirExprKind.Error.
+                match call_callee_t.kind:
+                    case ExprKind.Ident(callee_ident):
+                        val callee_ident_t: text = callee_ident
+                        if call_args_t.len() == 1 and not call_args_t[0].has_name:
+                            val prim_kind = primitive_cast_type_kind(callee_ident_t)
+                            if prim_kind.?:
+                                val cast_arg_t: CallArg = call_args_t[0]
+                                val cast_target = HirType(kind: prim_kind.unwrap(), span: e.span)
+                                return HirExpr(
+                                    kind: HirExprKind.ConvertCall(self.lower_hir_expr(cast_arg_t.value), cast_target),
+                                    has_type_: true,
+                                    type_: cast_target,
+                                    span: e.span
+                                )
+                        if callee_ident_t == "unsafe" or callee_ident_t == "danger":
+                            # Misuse guard (bug unsafe_capabilities_block_
+                            # unsupported_in_expression_position_2026-08-30):
+                            # an unsafe-block header written in value position
+                            # WITHOUT its trailing `: block` cannot be
+                            # rejected by the parser alone - a function or
+                            # variable genuinely named `unsafe` must keep
+                            # working as an ordinary call - so the shape used
+                            # to decay into a call to an undeclared callee and
+                            # fail, when it failed at all, as a bare
+                            # "unresolved name" at HIR (warning-only on lenient
+                            # lanes, an LLVM codegen failure on strict ones).
+                            # A `capabilities:`-named argument on a callee
+                            # that no surface declares is conclusive: fail
+                            # fast here and name the block form.
+                            if call_args_have_capabilities_name(call_args_t):
+                                var unsafe_callee_is_declared = false
+                                if val candidate = self.symbols.lookup(callee_ident_t):
+                                    if candidate.is_valid() and candidate.id < self.symbols.next_symbol_id:
+                                        unsafe_callee_is_declared = true
+                                if not unsafe_callee_is_declared:
+                                    if self.try_register_bootstrap_global_symbol(callee_ident_t, e.span):
+                                        unsafe_callee_is_declared = true
+                                if not unsafe_callee_is_declared:
+                                    self.error("`" + callee_ident_t + "(capabilities: ...)` is an unsafe block header without its `: block`; `unsafe`/`danger` are block keywords, not functions - write `" + callee_ident_t + "(capabilities: [...]): <expr>`", e.span)
+                                    return HirExpr(
+                                        kind: HirExprKind.Error,
+                                        has_type_: false,
+                                        type_: HirType(kind: HirTypeKind.Error, span: e.span),
+                                        span: e.span
+                                    )
+                    case ExprKind.OptionalChain(oc_receiver, oc_method):
+                        # `recv?.m(args)` parses as Call(OptionalChain(recv, m), args).
+                        return self.lower_hir_expr(optional_chain_desugar(oc_receiver, oc_method, true, call_args_t, e.explicit_call_types, e.span, self.optional_chain_receiver_is_result(oc_receiver)))
+                    case _:
+                        pass
+                var hir_args: [HirCallArg] = []
+                for arg in call_args_t:
+                    val arg_t: CallArg = arg
+                    hir_args = hir_args.push(HirCallArg(
+                        has_name: arg_t.has_name,
+                        name: arg_t.name,
+                        value: self.lower_hir_expr(arg_t.value),
+                        span: arg_t.span
+                    ))
+                var hir_type_args: [HirType] = []
+                for call_type in e.explicit_call_types:
+                    val call_type_t: Type = call_type
+                    hir_type_args = hir_type_args.push(self.lower_type(call_type_t))
+                val lowered_call_callee = self.lower_hir_expr(call_callee_t)
+                # `IDENT<types>(` is always a generic call (one parse rule).
+                # Explicit type arguments on a value -- a local, parameter,
+                # constant or field -- mean the source was a comparison chain
+                # such as `a < xs[i] > (c)`; fail closed instead of calling it.
+                # Fable ruling 2026-12-11 item 1, bug
+                # pure_parser_comparison_chain_index_confirmed_as_generic_call_2026-12-11.
+                if e.explicit_call_types.len() > 0:
+                    val ta_sym = _hir_expr_symbol_or_invalid(lowered_call_callee.kind)
+                    if ta_sym.is_valid():
+                        if val ta_info = self.symbols.get_symbol_raw(ta_sym.id):
+                            if ta_info.kind == SymbolKind.Variable or ta_info.kind == SymbolKind.Parameter or ta_info.kind == SymbolKind.Const or ta_info.kind == SymbolKind.Field or _hir_symbol_is_nongeneric_declared_fn(ta_info):
+                                self.error("explicit type arguments on `" + ta_info.name + "`, which is not a generic function or constructor; comparison chain? write `a < xs[i] and xs[i] > c` or drop the parentheses", e.span)
+                                return HirExpr(kind: HirExprKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: e.span), span: e.span)
+                if e.explicit_call_types.len() > 0:
+                    val value_arg = self._explicit_type_arg_value_name(e.explicit_call_types)
+                    if value_arg != "":
+                        self.error("type argument `" + value_arg + "` names a value, not a type; comparison chain? write `a < xs[i] and xs[i] > c` or drop the parentheses", e.span)
+                        return HirExpr(kind: HirExprKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: e.span), span: e.span)
+                self.check_aggregate_constructor_visible(call_callee_t, lowered_call_callee, e.span)
+                self.check_call_arity(lowered_call_callee, hir_args, e.span)
+                if self.immutable_receiver_symbol_id >= 0:
+                    self.flag_immutable_receiver_call_args(lowered_call_callee, hir_args, e.span)
+                return HirExpr(kind: HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+            case ExprKind.OptionalChain(oc_base, oc_field):
+                return self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))
+            case _:
+                pass
+        # SEED PATTERN HAZARD (bug doc iteration 18): when a variant pattern's
+        # name is ALSO a struct name in scope (`struct Field` in
+        # parser_types.spl, `struct Block` in parser_types_expr.spl), the seed
+        # compiles the `case ExprKind.Field(...)` TEST as a struct pattern =
+        # ALWAYS TRUE (compiler_rust codegen/instr/pattern.rs struct/tuple
+        # fallback is `iconst 1`), while payload bindings still extract enum
+        # payloads. Such an arm swallows every value that reaches it in the big
+        # match below (proven: a Call landed in the Field arm, [LHE-ARMX]
+        # Field). Pre-dispatch these variants by explicit discriminant
+        # (rt_enum_discriminant = DefaultHasher(variant name) truncated to u32)
+        # and keep them OUT of the big match.
+        val kind_disc_v: i64 = expr_kind_discriminant
+        val kind_disc_dummy = Expr(kind: ExprKind.NilLit, span: e.span)
+        if kind_disc_v == hir_expr_kind_disc(ExprKind.MethodCall(kind_disc_dummy, "", [])):
+            match expr_kind_value:
+                case ExprKind.MethodCall(receiver, method, args):
+                    val method_receiver_t: Expr = receiver
+                    val method_name_t: text = method
+                    val method_args_t: [CallArg] = args
+                    if method_name_t == ":collection:column" or method_name_t == ":collection:filter" or method_name_t == ":collection:project":
+                        return self.lower_query_bracket(method_receiver_t, method_args_t, method_name_t, e.span)
+                    self.check_qualified_constructor_visible(method_receiver_t, method_name_t, e.span)
+                    # Consume the receiver payload before recursively lowering
+                    # arguments; nested lowering may advance interpreter-owned
+                    # enum payload storage.
+                    val mc_lowered_receiver = self.lower_static_owner_receiver(method_receiver_t)
+                    self.check_char_int_method(mc_lowered_receiver, method_name_t, e.span)
+                    val mc_static_resolution = self.declared_static_method_resolution(mc_lowered_receiver.kind, method_name_t)
+                    val mc_enum_owner = self.declared_enum_constructor_owner(mc_lowered_receiver, mc_static_resolution)
+                    # Same-owner instance method on a declared-type binding:
+                    # statement-shaped rebuild from raw ids (no enum through an
+                    # if-expression result boundary, see 35.semantics/resolve.spl).
+                    var mc_resolution: MethodResolution = mc_static_resolution
+                    val mc_instance_owner_raw = self.declared_instance_method_owner_raw_v1(mc_lowered_receiver.kind, method_name_t, mc_static_resolution)
+                    if mc_instance_owner_raw >= 0:
+                        val mc_instance_method_raw: i64 = self.symbols.record_instance_method_scalar_raw(mc_instance_owner_raw, method_name_t)
+                        mc_resolution = MethodResolution.InstanceMethod(SymbolId(id: mc_instance_owner_raw), SymbolId(id: mc_instance_method_raw))
+                    else:
+                        mc_resolution = self.resolve_self_trait_method_v1(mc_static_resolution, mc_lowered_receiver, method_name_t)
+                    var hir_args: [HirCallArg] = []
+                    val mc_lambda_hint: HirType = self.lambda_element_hint_for_method(mc_lowered_receiver.kind, method_name_t, e.span)
+                    for arg in method_args_t:
+                        val marg_t: CallArg = arg
+                        self.stage_lambda_param_hint(marg_t.value, mc_lambda_hint)
+                        hir_args = hir_args.push(HirCallArg(
+                            has_name: marg_t.has_name,
+                            name: marg_t.name,
+                            value: self.lower_hir_expr(marg_t.value),
+                            span: marg_t.span
+                        ))
+                    if val enum_constructor = self.declared_enum_constructor_expr(mc_enum_owner, method_name_t, hir_args, e.span):
+                        return enum_constructor
+                    # Module-qualified call written in method-call syntax
+                    # (`provider.answer()` reached via `import provider` --
+                    # the parser emits ExprKind.MethodCall for ANY
+                    # `recv.name(args)` form, not just ExprKind.Call(Field(
+                    # ...)); the sibling Field arm above already redirects a
+                    # module-qualified BARE field access to the defining
+                    # function's NamedVar, but this MethodCall arm never
+                    # special-cased a module-namespace receiver at all, so a
+                    # qualified call written with call-parens silently
+                    # lowered to HirExprKind.MethodCall on a Module symbol --
+                    # which has no runtime receiver value and no class
+                    # method named `method`, so MIR method-call lowering can
+                    # never resolve it. The call survives structurally (as
+                    # the block's tail `.value`, so `body.stmts.len()==0` is
+                    # normal tail-value desugaring, not itself a drop) but
+                    # was semantically dead: no diagnostic, no callable code
+                    # emitted. Mirror the Field arm's intent: if the receiver
+                    # is a symbol that came from a cross-module import
+                    # registration (`defining_module` set -- an ordinary
+                    # local variable/parameter never has one) AND that
+                    # module has a matching callable named `method`, lower
+                    # to a plain qualified Call instead.
+                    #
+                    # Deliberately does NOT gate on `receiver symbol.kind ==
+                    # SymbolKind.Module` (unlike a first version of this
+                    # fix): that comparison was found to NEVER match at
+                    # runtime here (see field_module_callable's doc comment
+                    # for the full cross-module symbol-kind investigation),
+                    # so field_module_callable's own (defining_module, name)
+                    # match is the sole -- and sufficient -- gate for the
+                    # module's OWN members. A member the module re-exports
+                    # is a second, kind-gated route: module_member_callable_v1.
+                    # Skip type declarations (`Class | Struct | Enum`) so
+                    # `StmtKind.Expr(e)` is never hijacked into calling a
+                    # same-module `struct Expr` / fn.
+                    # Falls
+                    # through to the original MethodCall lowering (no error)
+                    # when no match is found, so ordinary method calls
+                    # (`arr.push(x)`, a struct instance method, ...) are
+                    # unaffected.
+                    val mc_base_sym = _hir_expr_symbol_or_invalid(mc_lowered_receiver.kind)
+                    if mc_base_sym.is_valid():
+                        if not self.symbols.symbol_is_type_declaration_scalar_raw(mc_base_sym.id):
+                            if val mc_base_symbol = self.symbols.get_symbol_raw(mc_base_sym.id):
+                                if val mc_module_name = mc_base_symbol.defining_module:
+                                    val mc_module_callable = self.module_member_callable_v1(mc_base_symbol, mc_module_name, method_name_t)
+                                    if val mc_resolved_callable = mc_module_callable:
+                                        val mc_callable_name = self.symbols.symbol_display_name(mc_resolved_callable, method_name_t)
+                                        self.check_call_arity_by_symbol_id(mc_resolved_callable.id, hir_args, e.span, false)
+                                        self.flag_immutable_receiver_call_symbol_args(mc_resolved_callable.id, mc_callable_name, hir_args, true, e.span)
+                                        return HirExpr(
+                                            kind: HirExprKind.Call(
+                                                HirExpr(kind: _hir_callable_named_var_payload(mc_resolved_callable, mc_callable_name), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span),
+                                                hir_args,
+                                                []
+                                            ),
+                                            has_type_: false,
+                                            type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                                            span: e.span
+                                        )
+                        # A call through a struct FIELD that holds a function
+                        # value (`port.current_owner_fn()` where
+                        # `current_owner_fn: fn() -> i64` is a field, not a
+                        # method) is syntactically identical to an ordinary
+                        # method call, so the parser always emits
+                        # ExprKind.MethodCall for it -- there is no dedicated
+                        # "field-then-call" grammar production. Left as a plain
+                        # MethodCall, later resolution (35.semantics) tries
+                        # instance-method / trait-method / UFCS lookups, all of
+                        # which fail (the name is a FIELD, not a method), and a
+                        # lenient fallback elsewhere synthesizes a bogus
+                        # `Type.field_fn` symbol call -- producing an undefined
+                        # link symbol instead of an indirect call through the
+                        # field's runtime value (P2, undefined-symbol audit
+                        # `stage2_cli_link_undefined.md`: `RtHalIsolatedHostPort
+                        # .*_fn`, `UiAccessPersistence.*_fn`).
+                        #
+                        # PRECEDENCE: a real instance method with the same name
+                        # must always win over a same-named function-typed
+                        # field -- this rewrite only fires when the receiver's
+                        # type has NO method called `method_name_t`, checked
+                        # via the same `lookup_method_in_type_raw` the later
+                        # 35.semantics resolution pass uses
+                        # (`resolve_strategies.try_instance_method`), so this
+                        # arm's outcome matches what normal method resolution
+                        # would have chosen first. Struct field types are known
+                        # statically at HIR-lowering time via
+                        # `field_type_for_base` (built from each struct's
+                        # declaration, independent of type inference), so
+                        # resolve this here and rewrite to a plain indirect
+                        # Call over a Field access -- `lower_call`'s existing
+                        # is_direct==false path already lowers an arbitrary
+                        # function-valued callee expression (including a Field
+                        # read) to `emit_call_indirect`, so no MIR change is
+                        # needed once the HIR shape is corrected.
+                        val mc_owner_type_id = self.owner_type_id_for_base_raw(mc_base_sym.id)
+                        val mc_has_same_named_method = (
+                            mc_owner_type_id >= 0 and
+                            self.symbols.lookup_method_in_type_raw(mc_owner_type_id, method_name_t).?
+                        )
+                        if not mc_has_same_named_method:
+                            val mc_field_type = self.field_type_for_base(mc_base_sym, method_name_t)
+                            if val mc_fn_field_type = mc_field_type:
+                                match mc_fn_field_type.kind:
+                                    case HirTypeKind.Function(_, _, _):
+                                        return HirExpr(
+                                            kind: HirExprKind.Call(
+                                                HirExpr(
+                                                    kind: HirExprKind.Field(mc_lowered_receiver, method_name_t, None),
+                                                    has_type_: true,
+                                                    type_: mc_fn_field_type,
+                                                    span: e.span
+                                                ),
+                                                hir_args,
+                                                []
+                                            ),
+                                            has_type_: false,
+                                            type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                                            span: e.span
+                                        )
+                                    case _:
+                                        ()
+                    self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t), hir_args, e.span, true)
+                    self.flag_immutable_view_method_call(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
+                    self.flag_immutable_receiver_method_call(mc_lowered_receiver, method_name_t, mc_resolution, hir_args, e.span)
+                    # Type `Dict<K,V>.keys()` as `[K]` and `.values()` as `[V]`
+                    # while the freshly lowered receiver is still local. The
+                    # pure-Simple layer had NO per-method result-type table at
+                    # all -- grepping 20.hir/30.types/35.semantics for "keys"
+                    # or "values" returned zero matches -- so `d.keys()` came
+                    # out of HIR with `type_: nil`, the `for` loop variable got
+                    # no element type, and MIR fell back to i64. On arm64 that
+                    # is the i32-truncated heap ref recorded in
+                    # doc/08_tracking/bug/stage2_hir_codec_segv_is_i32_truncated_heap_ref_2026-08-24.md:
+                    # `for dk3 in node.functions.keys()` unboxed a SymbolId
+                    # struct as an int, so the nil test and the CoW-clone guard
+                    # were emitted at 32-bit width and `and x9, x23, #0xfffffff8`
+                    # destroyed the high half of a live pointer.
+                    #
+                    # Mirrors the Rust seed's own arms at
+                    # src/compiler_rust/compiler/src/hir/lower/expr/mod.rs:1615-1625
+                    # ("keys" -> Array{element:k}, "values" -> Array{element:v},
+                    # ANY when the receiver is not a typed dict) and the Index
+                    # arm's idiom further down this same function, including its
+                    # load-bearing caveat: `has_type_` is the AUTHORITATIVE
+                    # presence bit. Testing `type_ != nil` alone lets a zeroed
+                    # placeholder be interpreted, whose extracted payload is
+                    # stored back as a real type and SIGSEGVs later in the
+                    # 16-byte HirType clone in `lower_hir_block`. Both bits are
+                    # required here, and `has_type_: true` is set on the result.
+                    #
+                    # Written as two returns rather than one with a
+                    # value-position `if` on the element type: that exact shape
+                    # is the defect being fixed in ba3efbee19e / b1225ed14b8
+                    # (a value-position `if` typed from the then arm alone drops
+                    # the array element type), and reintroducing it here would
+                    # undo the fix at the moment of using it.
+                    # MEASURED 2026-08-24: the `has_type_` route alone is DEAD here.
+                    # Instrumenting this exact gate and native-building two
+                    # fixtures through the interpreted pure-Simple compiler
+                    # showed `has_type_=false` for BOTH a local-variable
+                    # receiver (`d.keys()`) and a field receiver
+                    # (`n.functions.keys()`), so the arm added by c9da626ec1c
+                    # never opened and its binaries were byte-identical to the
+                    # unpatched ones. `lower_hir_expr` simply does not populate
+                    # expression types for receivers at this stage.
+                    #
+                    # The declared type IS available, one lookup away: the same
+                    # `_hir_expr_symbol_or_invalid` + `get_symbol_raw` route the
+                    # module-callable check above already uses. For
+                    # `var d: Dict<SymbolId, i64>` it yields
+                    # `HirTypeKind::Dict(Named(...), Int(64, true))` — measured,
+                    # printed from the running compiler, not inferred. So the
+                    # expression type is preferred when present and the symbol's
+                    # declared type is the fallback.
+                    if method_name_t == "keys" or method_name_t == "values":
+                        if hir_args.len() == 0:
+                            var mc_recv_type_opt: HirType? = None
+                            if mc_lowered_receiver.has_type_:
+                                mc_recv_type_opt = mc_lowered_receiver.type_
+                            else:
+                                val mc_recv_sym = _hir_expr_symbol_or_invalid(mc_lowered_receiver.kind)
+                                if mc_recv_sym.is_valid():
+                                    if val mc_recv_symbol = self.symbols.get_symbol_raw(mc_recv_sym.id):
+                                        mc_recv_type_opt = mc_recv_symbol.type_
+                            val mc_recv_type = mc_recv_type_opt ?? HirType(kind: HirTypeKind.Error, span: e.span)
+                            match mc_recv_type.kind:
+                                case HirTypeKind.Dict(mc_dict_key, mc_dict_value):
+                                    if method_name_t == "keys":
+                                        return HirExpr(
+                                            kind: HirExprKind.MethodCall(mc_lowered_receiver, method_name_t, hir_args, mc_resolution),
+                                            has_type_: true,
+                                            type_: HirType(kind: HirTypeKind.Array(mc_dict_key, None), span: e.span),
+                                            span: e.span)
+                                    return HirExpr(
+                                        kind: HirExprKind.MethodCall(mc_lowered_receiver, method_name_t, hir_args, mc_resolution),
+                                        has_type_: true,
+                                        type_: HirType(kind: HirTypeKind.Array(mc_dict_value, None), span: e.span),
+                                        span: e.span)
+                                case _: ()
+                    # Fast-path guard: skip by-value receiver copy for ordinary method calls.
+                    if method_name_t == "attributed_at_site" or method_name_t == "attributed_with_prior_at_site":
+                        self.validate_attributed_collection_factory(
+                            mc_lowered_receiver, method_name_t, hir_args, e.span)
+                    return HirExpr(
+                        kind: HirExprKind.MethodCall(mc_lowered_receiver, method_name_t, hir_args, mc_resolution),
+                        has_type_: false,
+                        type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                        span: e.span
+                    )
+                case _:
+                    pass
+        if kind_disc_v == hir_expr_kind_disc(ExprKind.IfChain([], None)):
+            match expr_kind_value:
+                case ExprKind.IfChain(arms, else_):
+                    val if_arms_t: [IfArm] = arms
+                    if cfg_when_chain_is_marker(if_arms_t):
+                        val marker_else: Block? = else_
+                        return self.lower_cfg_when_chain(if_arms_t, marker_else, e.span)
+                    val hir_arms = self.lower_hir_if_chain_arms(if_arms_t)
+                    # ANY-transport: else_ is Block? (composite option); rebind
+                    # before the if-val destructure (p2_add cycle-65/66 class).
+                    val else_opt: Block? = else_
+                    if val else_block_src = else_opt:
+                        return HirExpr(
+                            kind: HirExprKind.IfChain(hir_arms, self.lower_hir_block(else_block_src)),
+                            has_type_: false,
+                            type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                            span: e.span
+                        )
+                    return HirExpr(kind: HirExprKind.IfChain(hir_arms, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+                case _:
+                    pass
+        if kind_disc_v == hir_expr_kind_disc(ExprKind.If(kind_disc_dummy, Block(stmts: [], span: e.span), None)):
+            match expr_kind_value:
+                case ExprKind.If(cond, then_, else_):
+                    val marker_cond_expr: Expr = cond
+                    val single_arm = IfArm(cond: marker_cond_expr, then_: then_, span: e.span)
+                    if cfg_when_chain_is_marker([single_arm]):
+                        val single_else: Block? = else_
+                        return self.lower_cfg_when_chain([single_arm], single_else, e.span)
+                    val hir_cond = self.lower_hir_expr(cond)
+                    self.check_char_condition(hir_cond)
+                    val hir_then = self.lower_hir_block(then_)
+                    val else_opt: Block? = else_
+                    if val else_block_src = else_opt:
+                        return HirExpr(
+                            kind: HirExprKind.If(hir_cond, hir_then, self.lower_hir_block(else_block_src)),
+                            has_type_: false,
+                            type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                            span: e.span
+                        )
+                    return HirExpr(
+                        kind: HirExprKind.If(hir_cond, hir_then, None),
+                        has_type_: false,
+                        type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                        span: e.span
+                    )
+                case _:
+                    pass
+        if kind_disc_v == hir_expr_kind_disc(ExprKind.Field(kind_disc_dummy, "")):
+            match expr_kind_value:
+                case ExprKind.Field(base, field):
+                    val fld_base_t: Expr = base
+                    val fld_name_t: text = field
+                    val fld_lowered_base = self.lower_hir_expr(fld_base_t)
+                    val fld_enum_owner = _hir_expr_symbol_or_invalid(fld_lowered_base.kind)
+                    if fld_enum_owner.is_valid():
+                        if val unit_enum_value = self.declared_enum_unit_value_expr(fld_enum_owner.id, fld_name_t, e.span):
+                            return unit_enum_value
+                    # Module imports are namespaces, not runtime values. A
+                    # qualified imported function must lower to its defining
+                    # function symbol before MIR call lowering.
+                    #
+                    # Deliberately does NOT gate on `fld_base_symbol.kind ==
+                    # SymbolKind.Module` (see field_module_callable's doc
+                    # comment): that comparison never matches at runtime for
+                    # a symbol whose SymbolKind value crossed from a
+                    # different module's import spelling of the symlinked
+                    # `compiler.hir` / `compiler.20.hir` path, so this arm
+                    # was silently dead code prior to this fix.
+                    # field_module_callable's own (defining_module, name)
+                    # match is the sole -- and sufficient -- gate for the
+                    # module's OWN members; re-exported members take the
+                    # kind-gated route in module_member_callable_v1.
+                    # Skip type declarations (`Class | Struct | Enum`) so
+                    # `Enum.Variant` is never hijacked by a same-module symbol.
+                    val fld_base_sym = _hir_expr_symbol_or_invalid(fld_lowered_base.kind)
+                    if fld_base_sym.is_valid():
+                        if not self.symbols.symbol_is_type_declaration_scalar_raw(fld_base_sym.id):
+                            if val fld_base_symbol = self.symbols.get_symbol_raw(fld_base_sym.id):
+                                if val module_name = fld_base_symbol.defining_module:
+                                    val module_callable = self.module_member_callable_v1(fld_base_symbol, module_name, fld_name_t)
+                                    if val resolved_callable = module_callable:
+                                        val callable_name = self.symbols.symbol_display_name(resolved_callable, fld_name_t)
+                                        return HirExpr(kind: _hir_callable_named_var_payload(resolved_callable, callable_name), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+                    # Numeric tuple positional access (`t.0`, `t.1`, ...):
+                    # route through HirExprKind.Index (rt_array_get at
+                    # runtime) instead of the generic struct-field path
+                    # below. Tuples are rt_arrays at runtime (see
+                    # lower_tuple_destructure in statements.spl) and
+                    # resolve_field_index (MIR function_lowering.spl) has no
+                    # notion of a tuple's positional layout -- left to fall
+                    # through to the struct-field path it silently defaults
+                    # the field index and native codegen emits a
+                    # struct-shaped GEP with the wrong (or a fixed) index,
+                    # which either reads the wrong element or crashes the
+                    # LLVM backend outright ("invalid getelementptr
+                    # indices" -- reproduced with `val t = (3, 5);
+                    # print(t.0 + t.1)` on the native `--entry` path before
+                    # this fix). Index codegen is already proven correct
+                    # for tuple values by the existing (non-literal-init)
+                    # tuple-destructure desugar, which binds a temp tuple
+                    # and reads elements via the same rt_array_get path.
+                    if is_tuple_positional_field(fld_name_t):
+                        val fld_tuple_idx = parse_tuple_field_index(fld_name_t)
+                        # Recover the element's real type from local_tuple_types
+                        # (see doc comment in types.spl) when the base is a
+                        # plain variable bound to a tracked tuple literal --
+                        # without this, a mixed-type tuple's non-i64 element
+                        # (e.g. text) reads back as raw i64 bits downstream
+                        # (MIR's Index case has no per-index element-type table
+                        # for MirTypeKind.Tuple and defaults to i64).
+                        val fld_tuple_elem_type = self.field_tuple_element_type(fld_lowered_base.kind, fld_tuple_idx)
+                        # Tuple-returning calls need MIR's declared-return
+                        # fallback; an absent local annotation is not a type.
+                        # HirExpr.type_ is a non-optional HirType; unwrap
+                        # fld_tuple_elem_type (`HirType?`) before storing.
+                        var fld_tuple_has_type = false
+                        var fld_tuple_type: HirType = HirType(kind: HirTypeKind.Unit, span: e.span)
+                        if val fld_tuple_found = fld_tuple_elem_type:
+                            fld_tuple_has_type = true
+                            fld_tuple_type = HirType(kind: fld_tuple_found.kind, span: e.span)
+                        # The index literal carries the BASE's span: MIR
+                        # (index_is_tuple_positional) reads that as "positional
+                        # `t.N`", so an `Any` receiver keeps the native tuple
+                        # word read instead of rt_index_get. A source `x[N]`
+                        # literal always has its own token span.
+                        return HirExpr(
+                            kind: HirExprKind.Index(fld_lowered_base, HirExpr(kind: HirExprKind.IntLit(fld_tuple_idx, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: fld_lowered_base.span)),
+                            has_type_: fld_tuple_has_type,
+                            type_: fld_tuple_type,
+                            span: e.span
+                        )
+                    # Nested-field-access support (native --entry path bug --
+                    # see struct_field_types_by_name / local_struct_types doc
+                    # comments in types.spl). Without this, `type_` stays nil
+                    # here (no inference pass on this path) and MIR defaults
+                    # the field's MirType to i64 -- silently wrong for a
+                    # non-i64 field (observed: an array-typed struct field
+                    # read as raw i64 -> garbage GEP instead of the runtime
+                    # array accessor). It resolves the existing symbol-table
+                    # shape or an owner proven by HIR/call/index type metadata;
+                    # unresolved bases retain the pre-existing fallback.
+                    self.check_member_field_visible(fld_lowered_base, fld_name_t, e.span)
+                    val fld_field_type = self.field_type_for_hir_base(fld_lowered_base, fld_name_t)
+                    match fld_field_type.kind:
+                        case HirTypeKind.Error: ()
+                        case _:
+                            # The field table owns the semantic kind, but
+                            # its diagnostic Span is a rich aggregate that
+                            # may have crossed HIR safepoints. Re-root the
+                            # type with this live expression's span before
+                            # constructing another aggregate.
+                            val live_field_type = HirType(
+                                kind: fld_field_type.kind,
+                                span: e.span)
+                            return HirExpr(
+                                kind: HirExprKind.Field(fld_lowered_base, fld_name_t, None),
+                                has_type_: true,
+                                type_: live_field_type,
+                                span: e.span)
+                    # Accessor forwarding (REQ-SELFHOST-ACCESSOR-001): no real field.
+                    var fld_acc_owner = self.field_owner_for_hir_expr(fld_lowered_base)
+                    if fld_acc_owner < 0 and fld_base_sym.is_valid():
+                        fld_acc_owner = self.owner_type_id_for_base_raw(fld_base_sym.id)
+                    if val fld_forwarded = self.lower_accessor_read(fld_lowered_base, fld_name_t, fld_acc_owner, e.span):
+                        return fld_forwarded
+                    return HirExpr(kind: HirExprKind.Field(fld_lowered_base, fld_name_t, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+                case _:
+                    pass
+        if kind_disc_v == hir_expr_kind_disc(ExprKind.Block(Block(stmts: [], span: e.span))):
+            match expr_kind_value:
+                case ExprKind.Block(block):
+                    return HirExpr(kind: HirExprKind.Block(self.lower_hir_block(block)), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+                case _:
+                    pass
+        val kind = match expr_kind_value:
+            case ExprKind.IntLit(value):
+                HirExprKind.IntLit(value, None)
+
+            case ExprKind.FloatLit(value):
+                HirExprKind.FloatLit(value, None)
+
+            case ExprKind.FloatLexeme(value):
+                HirExprKind.FloatLexeme(value, None)
+
+            case ExprKind.StringLit(value, interps):
+                # Bug bootstrap_mir_interpolation_literal_braces: same #130
+                # fix as the Call/MethodCall arms above -- the former
+                # SIMPLE_BOOTSTRAP branch unconditionally wiped an
+                # already-parsed `interps` list to `nil`, so the MIR layer
+                # never saw any interpolation parts and emitted the raw
+                # `"text {n}"` literal verbatim in bootstrap-compiled
+                # binaries. The parser has already built `interps` correctly
+                # by this point regardless of SIMPLE_BOOTSTRAP; always lower
+                # it when present.
+                var hir_interps: [HirInterpolation]? = None
+                if val parsed_interps = interps:
+                    val interpolation_parts: [Interpolation] = parsed_interps
+                    val lowered_interps: [HirInterpolation] = self.lower_interpolation_list(interpolation_parts)
+                    hir_interps = Some(lowered_interps)
+                HirExprKind.StringLit(value, hir_interps)
+
+            case ExprKind.BoolLit(value):
+                HirExprKind.BoolLit(value)
+
+            case ExprKind.ArrayLit(elements):
+                val hir_elements = self.lower_expr_list(elements)
+                if not hir_elements.is_empty():
+                    val homogeneous_element_type = self.homogeneous_typed_array_element_type(hir_elements, e.span)
+                    match homogeneous_element_type.kind:
+                        case HirTypeKind.Error: ()
+                        case _:
+                            val homogeneous_array_type = HirType(
+                                kind: HirTypeKind.Array(homogeneous_element_type, None),
+                                span: e.span)
+                            return HirExpr(
+                                kind: HirExprKind.ArrayLit(hir_elements, Some(homogeneous_element_type)),
+                                has_type_: true,
+                                type_: homogeneous_array_type,
+                                span: e.span)
+                # For empty arrays, use configured default element type
+                val elem_type: HirType? = if hir_elements.is_empty():
+                    if self.is_strict_empty_collections():
+                        self.error("empty array requires explicit type annotation", e.span)
+                        nil
+                    else:
+                        Some(self.get_empty_array_default())
+                else:
+                    nil
+                HirExprKind.ArrayLit(hir_elements, elem_type)
+
+            case ExprKind.ArrayRepeat(value, count):
+                # [value; count] -- repeat `value` `count` times. Element type is
+                # inferred from `value` downstream, so leave it nil here.
+                val hir_value = self.lower_hir_expr(value)
+                val hir_count = self.lower_hir_expr(count)
+                HirExprKind.ArrayRepeat(hir_value, hir_count, None)
+
+            case ExprKind.TupleLit(elements):
+                HirExprKind.TupleLit(self.lower_expr_list(elements))
+
+            case ExprKind.DictLit(entries):
+                # DictLit requires a concrete key-type slot. Infer(0, 0)
+                # denotes an unannotated type for downstream inference.
+                val dict_entries: [(HirExpr, HirExpr)] = self.lower_dict_entries(entries)
+                val dict_key_type: HirType = HirType(kind: HirTypeKind.Infer(0, 0), span: e.span)
+                HirExprKind.DictLit(dict_entries, dict_key_type, None)
+
+            case ExprKind.SetLit(elements):
+                HirExprKind.SetLit(self.lower_expr_list(elements), None)
+
+            case ExprKind.Ident(name):
+                # Typed rebind: extracted ANY-ish payload misreads on stage4
+                # when consumed directly (bug doc iteration 18).
+                val ident_name_t: text = name
+                # Cycle-160 (v21, 2026-10-18): the `if val` presence bind of
+                # this lookup optional copied the Some payload from an
+                # erased-draw optional and SIGSEGV'd inside lower_hir_expr
+                # (instrumented run: last [unbox] site before the crash; wild
+                # word 0x...577128 on the payload copy). Guard on nil BEFORE
+                # any unbox, then bind the payload ONCE into an annotated
+                # concrete local (the codec-pool single-read class) and use
+                # that word for both consumers. Outcomes are unchanged:
+                # absent (either level of nil) -> lower_unresolved_ident;
+                # present -> NamedVar. (The older NOTE's nil-recheck is
+                # subsumed by the pre-guard.)
+                var resolved_ident_symbol: SymbolId? = None
+                if val candidate_symbol = self.symbols.lookup(ident_name_t):
+                    if candidate_symbol.is_valid() and candidate_symbol.id < self.symbols.next_symbol_id:
+                        resolved_ident_symbol = Some(candidate_symbol)
+                if val found_symbol = resolved_ident_symbol:
+                    # Under a --entry-closure bootstrap build, a
+                    # cross-module imported (or same-module,
+                    # non-entry-module) function's stored symbol name may
+                    # have been rewritten to a qualified `module.function`
+                    # form (qualify_imported_function_symbol /
+                    # bootstrap_decl_idx's rename_symbol call, both in
+                    # this file's `impl HirLowering` block) so it stays
+                    # distinct from a same-named function in a DIFFERENT
+                    # module -- the flat MIR accumulator
+                    # (bootstrap_lower_extra_hir_module_to_mir,
+                    # bootstrap_globals.spl) keys/emits every closure
+                    # helper module's functions the same qualified way.
+                    # Bake the CURRENT stored name into this NamedVar's
+                    # payload text HERE (same HIR-lowering pass as the
+                    # rename, so the mutation is still visible) rather
+                    # than deferring to a fresh `self.symbols` lookup at
+                    # MIR-lowering time: a symbol-table rename applied
+                    # during HIR lowering does not survive the trip
+                    # through the bootstrap entry-HIR-module global into
+                    # that later, separate pass (the interpreter's known
+                    # "mutating a class held inside a value-type struct
+                    # across a pass boundary" landmine) even though it IS
+                    # visible to a same-pass lookup like this one (bug
+                    # bootstrap_stage2_empty_mir_bodies_2026-07-05, Probe
+                    # B). A name that was never rewritten (the common
+                    # case: normal compiles, single-entry bootstrap
+                    # builds, and the entry closure module's own
+                    # same-module calls) round-trips to `ident_name_t`
+                    # unchanged, so this is a no-op there.
+                    val display_name = self.symbols.symbol_display_name(found_symbol, ident_name_t)
+                    # A found symbol that is NOT a local/parameter while the
+                    # enclosing class declares a same-named field is a bare
+                    # field reference binding to the module-level name
+                    # (W-HIR-BAREFIELD-001, warning stage).
+                    if val found_def = self.symbols.get_symbol_raw(found_symbol.id):
+                        match found_def.kind:
+                            case SymbolKind.Variable | SymbolKind.Parameter: ()
+                            case _: self.warn_bare_field_shadowed_by_global(ident_name_t, e.span)
+                    val named_var_kind = HirExprKind.NamedVar(found_symbol, display_name)
+                    named_var_kind
+                else:
+                    self.lower_unresolved_ident(ident_name_t, e.span)
+
+            # NOTE: ExprKind.Field and ExprKind.Block arms are handled by the
+            # discriminant pre-dispatch above (seed always-true struct-pattern
+            # hazard) and MUST NOT appear in this match.
+            case ExprKind.Index(base, index):
+                val index_base_t: Expr = base
+                val index_t: Expr = index
+                val lowered_index = self.lower_hir_expr(index_t)
+                match index_base_t.kind:
+                    case ExprKind.ExistsCheck(exists_base):
+                        val exists_base_t: Expr = exists_base
+                        val indexed = HirExpr(
+                            kind: HirExprKind.Index(self.lower_hir_expr(exists_base_t), lowered_index),
+                            has_type_: false,
+                            type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                            span: e.span
+                        )
+                        HirExprKind.ExistsCheck(indexed)
+                    case _:
+                        val lowered_base = self.lower_hir_expr(index_base_t)
+                        # Preserve an element type while the freshly lowered
+                        # base is still local.  Reconstructing it later in the
+                        # semantic pass requires extracting nested HirType enum
+                        # payloads after collection transfer, which is unsafe on
+                        # the staged native ABI and left `row.values[0]`
+                        # untyped even though `row.values` was `[Cell]`.
+                        # `has_type_` is the AUTHORITATIVE presence bit (see
+                        # HirExpr's docstring). `type_ != nil` is not the same
+                        # test: when `has_type_` is false the `type_` word is a
+                        # placeholder — commonly a freshly allocated, zeroed
+                        # HirType, which is non-nil — so testing nil alone lets
+                        # a placeholder be INTERPRETED. `base_type.kind` is then
+                        # read out of that placeholder and its enum payload
+                        # extracted, yielding a garbage `element`/`value` that
+                        # is stored back as a real `type_` with `has_type_:
+                        # true`. That malformed word later reaches the 16-byte
+                        # HirType clone in `lower_hir_block`'s HirBlock
+                        # construction and SIGSEGVs.
+                        # A Var/NamedVar base (a parameter or an inferred
+                        # local such as `val param = params[i]`) carries no
+                        # `type_` on the expression itself; its declared or
+                        # inferred type lives in the symbol table (same
+                        # fallback as declared_exists_check_type). Without it
+                        # `params[i]` and `param[0]` both lowered untyped
+                        # (bug native_tuple_array_local_text_provenance_2026-10-30).
+                        var index_base_type: HirType? = None
+                        if lowered_base.has_type_:
+                            index_base_type = lowered_base.type_
+                        else:
+                            val index_base_symbol = _hir_expr_symbol_or_invalid(lowered_base.kind)
+                            if index_base_symbol.is_valid():
+                                index_base_type = self.symbols.get_symbol_type_raw(index_base_symbol.id)
+                        # `xs[1..]` is a sub-array, not an element: a range
+                        # index never names the element type.
+                        val index_is_range = match lowered_index.kind:
+                            case HirExprKind.Range(_, _, _, _): true
+                            case _: false
+                        if val base_type = index_base_type:
+                            match base_type.kind:
+                                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                                    if index_is_range:
+                                        return HirExpr(
+                                            kind: HirExprKind.Index(lowered_base, lowered_index),
+                                            has_type_: false,
+                                            type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                                            span: e.span)
+                                    return HirExpr(
+                                        kind: HirExprKind.Index(lowered_base, lowered_index),
+                                        has_type_: true,
+                                        type_: element,
+                                        span: e.span)
+                                case HirTypeKind.Dict(_, value):
+                                    return HirExpr(
+                                        kind: HirExprKind.Index(lowered_base, lowered_index),
+                                        has_type_: true,
+                                        type_: value,
+                                        span: e.span)
+                                case HirTypeKind.Tuple(tuple_elements):
+                                    # `t[0]` on a tuple: only a literal slot
+                                    # names one element type; a runtime index
+                                    # over a mixed tuple stays untyped.
+                                    match lowered_index.kind:
+                                        case HirExprKind.IntLit(tuple_slot, _):
+                                            if tuple_slot >= 0 and tuple_slot < tuple_elements.len():
+                                                return HirExpr(
+                                                    kind: HirExprKind.Index(lowered_base, lowered_index),
+                                                    has_type_: true,
+                                                    type_: tuple_elements[tuple_slot],
+                                                    span: e.span)
+                                        case _: ()
+                                case _: ()
+                        HirExprKind.Index(lowered_base, lowered_index)
+
+            case ExprKind.NullCoalesce(left, right):
+                HirExprKind.NullCoalesce(self.lower_hir_expr(left), self.lower_hir_expr(right))
+
+            case ExprKind.ExistsCheck(base):
+                val checked = self.lower_hir_expr(base)
+                val optional_type = self.declared_exists_check_type(checked)
+                match optional_type.kind:
+                    case HirTypeKind.Error: ()
+                    case _:
+                        return HirExpr(kind: HirExprKind.ExistsCheck(checked),
+                            has_type_: true, type_: optional_type, span: e.span)
+                HirExprKind.ExistsCheck(checked)
+
+            case ExprKind.ForceUnwrap(base):
+                HirExprKind.Unwrap(self.lower_hir_expr(base))
+
+            case ExprKind.Cast(operand, target_type):
+                val cast_operand = self.lower_hir_expr(operand)
+                val cast_target = self.lower_type(target_type)
+                # `raw as Unit` for a declared `unit Name: T as sfx`: a unit is
+                # lowered to the one-field record `Name { value: T }`, so the cast
+                # is that record's construction, the same value `Name(raw)` builds.
+                # Bug: unit_from_primitive_construction_unsupported_runtime_2026-11-15.
+                match target_type.kind:
+                    case TypeKind.Named(_, unit_args):
+                        if unit_args.len() == 0 and self.cast_target_resolves_to_unit(cast_target):
+                            # `u as Unit` where `u` is ALREADY that unit is the
+                            # identity (seed parity); wrapping again would build
+                            # `Unit { value: Unit {...} }`.
+                            # Bug: unit_cast_identity_double_wrap_2026-11-16.
+                            var operand_type: HirType? = None
+                            if cast_operand.has_type_:
+                                operand_type = Some(cast_operand.type_)
+                            else:
+                                operand_type = self.cast_operand_declared_type(operand)
+                            if val ot = operand_type:
+                                val same_unit = match ot.kind:
+                                    case HirTypeKind.Named(op_sym, op_args):
+                                        match cast_target.kind:
+                                            case HirTypeKind.Named(tg_sym, _): op_args.len() == 0 and op_sym.id == tg_sym.id
+                                            case _: false
+                                    case _: false
+                                if same_unit:
+                                    return cast_operand
+                            val unit_fields: [(text, HirExpr)] = [("value", cast_operand)]
+                            return HirExpr(kind: HirExprKind.StructLit(cast_target, unit_fields),
+                                has_type_: true, type_: cast_target, span: e.span)
+                    case _: ()
+                # `T? as <numeric>` outside `unsafe` is a type error, never a
+                # value (nil-only-in-unsafe, ERR-01). The seed produced a
+                # silent 0 / garbage for it; the seed's HIR lowerer now
+                # rejects it (LowerError::OptionalCast) and this is the
+                # self-hosted twin. Only fires when the operand is KNOWN to be
+                # Optional: its HIR type, its declared symbol/return type, or
+                # an unannotated local initialised from a call declared to
+                # return `T?`. Any other untyped operand is not guessed at.
+                # Bug: optional_as_cast_yields_zero_2026_11_09.
+                if self.unsafe_block_depth == 0:
+                    var operand_is_optional = false
+                    if cast_operand.has_type_:
+                        operand_is_optional = match cast_operand.type_.kind:
+                            case HirTypeKind.Optional(_): true
+                            case _: false
+                    if not operand_is_optional:
+                        # This lowerer types few expressions itself; for a
+                        # named local/parameter or a call of a named function
+                        # the DECLARED type is in the symbol table.
+                        if val declared = self.cast_operand_declared_type(operand):
+                            operand_is_optional = match declared.kind:
+                                case HirTypeKind.Optional(_): true
+                                case _: false
+                    if not operand_is_optional:
+                        # An unannotated local of a `T?`-returning call whose
+                        # symbol type stayed unknown (generic `T?`), marked at
+                        # its `val`/`var` (mark_optional_call_init).
+                        operand_is_optional = self.cast_operand_is_optional_call_local(operand)
+                    val target_is_numeric = match cast_target.kind:
+                        case HirTypeKind.Int(_, _): true
+                        case HirTypeKind.Float(_): true
+                        case _: false
+                    if operand_is_optional and target_is_numeric:
+                        self.error("[E-OPT-CAST-001] cannot cast an optional `T?` to a numeric type with `as` outside `unsafe`; narrow it first with `?? <default>`, `if val x = ...`, or `match`", e.span)
+                HirExprKind.Cast(cast_operand, cast_target)
+
+            case ExprKind.Binary(op, left, right):
+                # Typed rebinds: extracted ANY-ish payloads misread on stage4
+                # when consumed directly (bug doc iteration 18).
+                val bin_op_t: BinOp = op
+                val bin_left_t: Expr = left
+                val bin_right_t: Expr = right
+                val hir_op: HirBinOp = self.lower_binop(bin_op_t, e.span)
+                # `x is i64` / `x is not i64`: when the RIGHT side NAMES A
+                # TYPE it is a type TEST, not a value comparison. Lowering it
+                # as a value is the recorded defect (bug doc
+                # union_narrowing_has_no_grammar_or_runtime_2026-08-21.md:
+                # "GlobalLoad: unresolved identifier 'i64'"). Only a bare
+                # identifier that looks like a type is taken; anything else
+                # keeps the existing Binary lowering, so `x is y` over two
+                # values is untouched.
+                val is_type_name = binary_is_type_operand(bin_op_t, bin_right_t)
+                if is_type_name != "":
+                    val tested = HirExpr(kind: HirExprKind.TypeTest(self.lower_hir_expr(bin_left_t), is_type_name), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+                    match bin_op_t:
+                        case BinOp.IsNot: HirExprKind.Unary(HirUnaryOp.Not, tested)
+                        case _: HirExprKind.TypeTest(self.lower_hir_expr(bin_left_t), is_type_name)
+                else:
+                    val lowered_left: HirExpr = self.lower_hir_expr(bin_left_t)
+                    val lowered_right: HirExpr = self.lower_hir_expr(bin_right_t)
+                    match hir_op:
+                        case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow:
+                            # The direct HIR path can reach codegen without HM inference.
+                            if self.known_bool_operand(lowered_left) or self.known_bool_operand(lowered_right):
+                                self.error("arithmetic is not defined for bool operands", e.span)
+                        case HirBinOp.And | HirBinOp.Or:
+                            self.check_char_condition(lowered_left)
+                            self.check_char_condition(lowered_right)
+                        case _: pass
+                    self.check_char_int_binary(hir_op, lowered_left, lowered_right, e.span)
+                    HirExprKind.Binary(hir_op, lowered_left, lowered_right)
+
+            case ExprKind.Unary(op, operand):
+                val un_op_t: UnaryOp = op
+                val un_operand_t: Expr = operand
+                val hir_op = self.lower_unaryop(un_op_t)
+                val un_lowered: HirExpr = self.lower_hir_expr(un_operand_t)
+                match hir_op:
+                    case HirUnaryOp.Not: self.check_char_condition(un_lowered)
+                    case _: pass
+                HirExprKind.Unary(hir_op, un_lowered)
+
+            case ExprKind.MethodCall(receiver, method, args):
+                # Same #130 fix as the Call arm: the former SIMPLE_BOOTSTRAP branch
+                # wiped method-call args to `[]`. Always run the safe loop.
+                val method_receiver_t: Expr = receiver
+                val method_name_t: text = method
+                val method_args_t: [CallArg] = args
+                if method_name_t == ":collection:column" or method_name_t == ":collection:filter" or method_name_t == ":collection:project":
+                    return self.lower_query_bracket(method_receiver_t, method_args_t, method_name_t, e.span)
+                # Lower the receiver while its extracted MethodCall payload is
+                # still authoritative. Lowering argument expressions can
+                # advance interpreter-owned enum payload storage.
+                val lowered_method_receiver = self.lower_static_owner_receiver(method_receiver_t)
+                self.check_char_int_method(lowered_method_receiver, method_name_t, e.span)
+                val fallback_static_resolution = self.declared_static_method_resolution(lowered_method_receiver.kind, method_name_t)
+                val fallback_enum_owner = self.declared_enum_constructor_owner(lowered_method_receiver, fallback_static_resolution)
+                # Same instance-method resolution as arm A above (both arms are
+                # patched because the discriminant pre-dispatch is not
+                # guaranteed to fire on Stage 2).
+                var fallback_resolution: MethodResolution = fallback_static_resolution
+                val fallback_instance_owner_raw = self.declared_instance_method_owner_raw_v1(lowered_method_receiver.kind, method_name_t, fallback_static_resolution)
+                if fallback_instance_owner_raw >= 0:
+                    val fallback_instance_method_raw: i64 = self.symbols.record_instance_method_scalar_raw(fallback_instance_owner_raw, method_name_t)
+                    fallback_resolution = MethodResolution.InstanceMethod(SymbolId(id: fallback_instance_owner_raw), SymbolId(id: fallback_instance_method_raw))
+                else:
+                    fallback_resolution = self.resolve_self_trait_method_v1(fallback_static_resolution, lowered_method_receiver, method_name_t)
+                var hir_args: [HirCallArg] = []
+                val fb_lambda_hint: HirType = self.lambda_element_hint_for_method(lowered_method_receiver.kind, method_name_t, e.span)
+                for arg in method_args_t:
+                    val marg_t: CallArg = arg
+                    self.stage_lambda_param_hint(marg_t.value, fb_lambda_hint)
+                    # All-four-fields construction: see Call arm above.
+                    hir_args = hir_args.push(HirCallArg(
+                        has_name: marg_t.has_name,
+                        name: marg_t.name,
+                        value: self.lower_hir_expr(marg_t.value),
+                        span: marg_t.span
+                    ))
+                if val enum_constructor = self.declared_enum_constructor_expr(fallback_enum_owner, method_name_t, hir_args, e.span):
+                    return enum_constructor
+                self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t), hir_args, e.span, true)
+                self.flag_immutable_view_method_call(lowered_method_receiver, method_name_t, fallback_resolution, e.span)
+                self.flag_immutable_receiver_method_call(lowered_method_receiver, method_name_t, fallback_resolution, hir_args, e.span)
+                # Same Dict<K,V>.keys()/.values() typing as the pre-dispatch
+                # MethodCall arm above -- see the full rationale there. Both
+                # arms are patched because the discriminant-gated pre-dispatch
+                # is not guaranteed to fire: a defeated kind pre-dispatch is
+                # exactly what
+                # doc/08_tracking/bug/bootstrap_stage2_empty_mir_bodies_2026-07-05.md
+                # localises for statements on Stage 2, and typing that depends
+                # on which of two duplicated arms happens to run is not typing.
+                # Same expression-type-then-symbol-table lookup as arm A above;
+                # see the measurement recorded there for why `has_type_` alone
+                # is not sufficient.
+                if method_name_t == "keys" or method_name_t == "values":
+                    if hir_args.len() == 0:
+                        var fb_recv_type_opt: HirType? = None
+                        if lowered_method_receiver.has_type_:
+                            fb_recv_type_opt = lowered_method_receiver.type_
+                        else:
+                            val fb_recv_sym = _hir_expr_symbol_or_invalid(lowered_method_receiver.kind)
+                            if fb_recv_sym.is_valid():
+                                if val fb_recv_symbol = self.symbols.get_symbol_raw(fb_recv_sym.id):
+                                    fb_recv_type_opt = fb_recv_symbol.type_
+                        val fb_recv_type = fb_recv_type_opt ?? HirType(kind: HirTypeKind.Error, span: e.span)
+                        match fb_recv_type.kind:
+                            case HirTypeKind.Dict(fb_dict_key, fb_dict_value):
+                                if method_name_t == "keys":
+                                    return HirExpr(
+                                        kind: HirExprKind.MethodCall(lowered_method_receiver, method_name_t, hir_args, fallback_resolution),
+                                        has_type_: true,
+                                        type_: HirType(kind: HirTypeKind.Array(fb_dict_key, None), span: e.span),
+                                        span: e.span)
+                                return HirExpr(
+                                    kind: HirExprKind.MethodCall(lowered_method_receiver, method_name_t, hir_args, fallback_resolution),
+                                    has_type_: true,
+                                    type_: HirType(kind: HirTypeKind.Array(fb_dict_value, None), span: e.span),
+                                    span: e.span)
+                            case _: ()
+                HirExprKind.MethodCall(lowered_method_receiver, method_name_t, hir_args, fallback_resolution)
+
+            case ExprKind.MatchCase(scrutinee, arms):
+                # The scrutinee is lowered FIRST and OUTSIDE every arm scope:
+                # it is evaluated before any pattern matches, so it must never
+                # see an arm's pattern bindings.
+                val hir_scrutinee = self.lower_hir_expr(scrutinee)
+                val match_subject_type = self.declared_match_subject_type(hir_scrutinee)
+                # One invocation-owned description, shared by all arm/Or
+                # binders. Recursive matches prepare their own local value.
+                val union_pattern_context = self.prepare_source_union_match_v1(match_subject_type, arms)
+                var hir_arms: [HirMatchArm] = []
+                for arm in arms:
+                    # Typed rebind: without it the deployed seed interpreter
+                    # treats `arm` as ANY and field reads mis-decode (a list
+                    # field comes back as a scalar handle, so a later `.len()`
+                    # crashes with "len on i64"). Every other arm-iterating pass
+                    # (30.types) does the same rebind. guard is a
+                    # DESUGARED (has_guard, guard) pair — not an Option.
+                    val typed_arm: MatchArm = arm
+
+                    # Every arm gets its OWN scope. `lower_pattern` calls
+                    # `symbols.define` for each `Binding` sub-pattern, so the
+                    # arm's bindings land in THIS scope and are therefore
+                    # visible to the arm's guard and body — and only to them.
+                    # Without the scope the bindings leaked into (or were lost
+                    # from) the enclosing function scope, and an arm body that
+                    # referenced its own binding failed HIR lowering with
+                    # "unresolved name: <binding>" unless a same-named
+                    # parameter or outer local happened to exist. Popping the
+                    # scope keeps arm N's bindings out of arm N+1.
+                    self.symbols.push_scope(ScopeKind.Block)
+
+                    # Pattern, guard and body are lowered as SEQUENCED
+                    # STATEMENTS rather than as sibling named arguments of the
+                    # `HirMatchArm(...)` literal. Struct-literal arguments are
+                    # not a reliable sequence point here: each argument
+                    # expression can be evaluated more than once, so the
+                    # `define` side effects of `lower_pattern` were not
+                    # dependably ordered before the body's name lookups.
+                    # Lowering in explicit order makes "pattern binds, then
+                    # guard and body resolve" the only possible schedule.
+                    val arm_pattern = self.lower_match_pattern_with_union_v1(typed_arm.pattern, match_subject_type, union_pattern_context)
+                    val arm_guard = self.lower_hir_expr(typed_arm.guard)
+                    if typed_arm.has_guard:
+                        self.check_char_condition(arm_guard)
+                    val arm_body = self.lower_hir_block(typed_arm.body)
+
+                    self.symbols.pop_scope()
+
+                    hir_arms = hir_arms.push(HirMatchArm(
+                        pattern: arm_pattern,
+                        has_guard: typed_arm.has_guard,
+                        guard: arm_guard,
+                        body: arm_body,
+                        span: typed_arm.span
+                    ))
+                self.build_match_expr(hir_scrutinee, hir_arms, scrutinee.span)
+
+            case ExprKind.Lambda(params, body):
+                val lam_params_t: [LambdaParam] = params
+                val lambda_return_type = self.staged_lambda_integer_return_type
+                self.staged_lambda_integer_return_type = None
+                # The closure may escape its enclosing unsafe block, so an
+                # outer type_erasure grant cannot authorize its stored types.
+                val enclosing_any_unsafe_depth = self.written_any_unsafe_depth
+                self.written_any_unsafe_depth = 0
+                # Consume the element hint staged by an element-wise array
+                # method call (lambda_element_hint_for_method); clear it so no
+                # nested lambda inherits it.
+                val lam_elem_hint: HirType = self.lambda_param_hint
+                self.lambda_param_hint = HirType(kind: HirTypeKind.Error, span: e.span)
+                var lam_has_hint = false
+                match lam_elem_hint.kind:
+                    case HirTypeKind.Error: ()
+                    case _: lam_has_hint = lam_params_t.len() == 1
+                self.symbols.push_scope(ScopeKind.Function)
+                var hir_params: [HirParam] = []
+                # Cycle-161 (v22, 2026-10-18): NO for-in element rebind --
+                # the `val p: Param = raw_p` bind drew erased and the
+                # p.type_/p.span reads faulted at base+0x4577128 inside
+                # lower_hir_expr (bracketed trace run: T1-T4 of the child
+                # Ident printed, crash followed in THIS loop). Index loop
+                # with per-field single annotated binds (the cycle-117/
+                # codec-pool class); outcomes unchanged.
+                var lam_param_i = 0
+                while lam_param_i < lam_params_t.len():
+                    val lam_p_name: text = lam_params_t[lam_param_i].name
+                    val lam_p_type_raw: Type = lam_params_t[lam_param_i].type_
+                    val lam_p_annotated: bool = lam_params_t[lam_param_i].has_type_
+                    val lam_p_span: Span = lam_params_t[lam_param_i].span
+                    var type_: HirType = HirType(kind: HirTypeKind.Infer(0, 0), span: lam_p_span)
+                    if lam_has_hint and not lam_p_annotated:
+                        type_ = lam_elem_hint
+                    elif lam_p_type_raw.?:
+                        type_ = self.lower_type(lam_p_type_raw)
+                    val symbol = self.symbols.define(lam_p_name, SymbolKind.Parameter, Some(type_), lam_p_span, Visibility.Private, false, nil)
+                    hir_params = hir_params.push(HirParam(
+                        symbol: symbol,
+                        name: lam_p_name,
+                        type_: type_,
+                        has_default: false,
+                        default: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: lam_p_span), span: lam_p_span),
+                        span: lam_p_span,
+                        is_mutable: false
+                    ))
+                    lam_param_i = lam_param_i + 1
+                # Only this lambda's own annotation may constrain its result.
+                val enclosing_return_type = self.contextual_integer_return_type
+                self.contextual_integer_return_type = lambda_return_type
+                val hir_body = self.lower_hir_expr(body)
+                if val declared = lambda_return_type:
+                    self.validate_contextual_integer_slot(hir_body, declared)
+                self.contextual_integer_return_type = enclosing_return_type
+                self.symbols.pop_scope()
+                self.written_any_unsafe_depth = enclosing_any_unsafe_depth
+                HirExprKind.Lambda(hir_params, hir_body, [])
+
+            case ExprKind.Return(value):
+                val rv = self.lower_hir_expr(value)
+                self.validate_contextual_integer_return(rv)
+                HirExprKind.Return(rv)
+
+            case ExprKind.Break(label):
+                # HIR Break.label is `text` ("" = unlabeled); the AST label is `text?`.
+                val break_label: text = label ?? ""
+                HirExprKind.Break(break_label, None)
+
+            case ExprKind.Continue(label):
+                HirExprKind.Continue(label)
+
+            case ExprKind.Yield(value):
+                # if-val + bare-lift: value-if-nil and optional-in-arg are
+                # miscompiled on the stage4 native lane (bug doc 2026-07-23).
+                val yv: HirExpr? = match value:
+                    case Some(yv_src): self.lower_hir_expr(yv_src)
+                    case _: nil
+                HirExprKind.Yield(yv)
+
+            case ExprKind.Await(expr):
+                HirExprKind.Await(self.lower_hir_expr(expr))
+
+            case ExprKind.New(_, constructed):
+                # `new(&) X` / `new* X` ...: Stage 1 lowers to the constructed
+                # value in every mode (before this lane the bridge dropped the
+                # node to nil). Strict-mode ownership typing of the result is
+                # Stage 2 (doc/05_design/language/misc/memory.md).
+                self.lower_hir_expr(constructed).kind
+
+            case ExprKind.Try(expr):
+                HirExprKind.Try(self.lower_hir_expr(expr))
+
+            case ExprKind.Range(start, end, inclusive, step):
+                # if-val + bare-lift: value-if-nil and optional-in-arg are
+                # miscompiled on the stage4 native lane (bug doc 2026-07-23).
+                val rstart: HirExpr? = match start:
+                    case Some(rstart_src): self.lower_hir_expr(rstart_src)
+                    case _: nil
+                # if-val + bare-lift: value-if-nil and optional-in-arg are
+                # miscompiled on the stage4 native lane (bug doc 2026-07-23).
+                val rend: HirExpr? = match end:
+                    case Some(rend_src): self.lower_hir_expr(rend_src)
+                    case _: nil
+                # if-val + bare-lift: value-if-nil and optional-in-arg are
+                # miscompiled on the stage4 native lane (bug doc 2026-07-23).
+                val rstep: HirExpr? = match step:
+                    case Some(rstep_src): self.lower_hir_expr(rstep_src)
+                    case _: nil
+                HirExprKind.Range(rstart, rend, inclusive, rstep)
+
+            case ExprKind.ListComprehension(expr, clauses):
+                var hir_clauses: [HirCompClause] = []
+                for raw_clause in clauses:
+                    val clause: ComprehensionClause = raw_clause
+                    val hir_kind = match clause.kind:
+                        case For(var_, iter):
+                            val symbol = self.symbols.define(var_, SymbolKind.Variable, nil, clause.span, Visibility.Private, false, nil)
+                            HirCompClauseKind.For(symbol, self.lower_hir_expr(iter))
+                        case If(cond):
+                            val hir_cond = self.lower_hir_expr(cond)
+                            self.check_char_condition(hir_cond)
+                            HirCompClauseKind.If(hir_cond)
+                    hir_clauses = hir_clauses.push(HirCompClause(kind: hir_kind, span: clause.span))
+                HirExprKind.Comprehension(HirComprehensionKind.List, self.lower_hir_expr(expr), hir_clauses)
+
+            case ExprKind.StructLit(type_, fields):
+                var hir_fields: [(text, HirExpr)] = []
+                for (name, value) in fields:
+                    hir_fields = hir_fields.push((name, self.lower_hir_expr(value)))
+                val symbol = self.symbols.lookup_or_invalid(type_)
+                val hir_type = if symbol.is_valid():
+                    HirType(kind: HirTypeKind.Named(symbol, []), span: e.span)
+                else:
+                    HirType(kind: HirTypeKind.Error, span: e.span)
+                HirExprKind.StructLit(hir_type, hir_fields)
+
+            case ExprKind.EnumLit(enum_, variant, payload):
+                val symbol = self.symbols.lookup_or_invalid(enum_)
+                val hir_type = if symbol.is_valid():
+                    HirType(kind: HirTypeKind.Named(symbol, []), span: e.span)
+                else:
+                    HirType(kind: HirTypeKind.Error, span: e.span)
+                val hir_payload: HirEnumPayload? = match payload:
+                    case Some(p):
+                        val lowered_payload: HirEnumPayload = match p:
+                            case Tuple(values):
+                                var hir_values: [HirExpr] = []
+                                for v in values:
+                                    hir_values = hir_values.push(self.lower_hir_expr(v))
+                                HirEnumPayload.Tuple(hir_values)
+                            case Struct(fields):
+                                var hir_fields: [(text, HirExpr)] = []
+                                for (fname, fvalue) in fields:
+                                    hir_fields = hir_fields.push((fname, self.lower_hir_expr(fvalue)))
+                                HirEnumPayload.Struct(hir_fields)
+                        Some(lowered_payload)
+                    case None:
+                        nil
+                HirExprKind.EnumLit(hir_type, variant, hir_payload)
+
+            # Custom blocks (user-defined: sh{}, sql{}, re{}, etc.)
+            case ExprKind.CustomBlock(kind, value):
+                HirExprKind.CustomBlock(kind, value)
+
+            # Math/DL blocks with special semantics
+            case ExprKind.LossBlock(body):
+                HirExprKind.LossBlock(self.lower_hir_block(body))
+
+            case ExprKind.NogradBlock(body):
+                HirExprKind.NogradBlock(self.lower_hir_block(body))
+
+            # Unsafe block for raw pointer ops, SFFI, inline assembly
+            # `unsafe(capabilities: [...]):` — the capability names ride on the
+            # lowered body (`HirBlock.unsafe_caps`) so 35.semantics can ask
+            # "does THIS region carry type_erasure?" without a source lookup.
+            # Unknown names are a diagnostic here, never silently dropped.
+            case ExprKind.UnsafeBlock(body, caps):
+                val unknown_caps = unknown_unsafe_capability_names(caps)
+                if unknown_caps.len() > 0:
+                    self.error("unknown unsafe capability `" + unknown_caps[0] + "`; " + valid_unsafe_capability_names_help(), e.span)
+                val grants_type_erasure = unknown_caps.len() == 0 and
+                    unsafe_capability_set_contains(caps, UnsafeCapability.TypeErasure)
+                if grants_type_erasure:
+                    self.written_any_unsafe_depth = self.written_any_unsafe_depth + 1
+                # Capability-agnostic depth: any `unsafe:` admits `T? as <numeric>`
+                # (see the Cast arm above).
+                self.unsafe_block_depth = self.unsafe_block_depth + 1
+                var unsafe_hir_body = self.lower_hir_block(body)
+                self.unsafe_block_depth = self.unsafe_block_depth - 1
+                if grants_type_erasure:
+                    self.written_any_unsafe_depth = self.written_any_unsafe_depth - 1
+                unsafe_hir_body.unsafe_caps = caps
+                HirExprKind.UnsafeBlock(unsafe_hir_body)
+
+            # Inline assembly
+            case ExprKind.AsmBlock(asm_node):
+                HirExprKind.InlineAsm(self.lower_asm(asm_node))
+
+            # Target-qualified inline assembly
+            case ExprKind.AsmMatch(arms):
+                val hir_arms = self.lower_asm_match_arms(arms)
+                HirExprKind.InlineAsmMatch(hir_arms)
+
+            # Keep this seed-irrefutable no-payload pattern after every real arm.
+            case ExprKind.NilLit:
+                HirExprKind.NilLit
+
+            case ExprKind.Error:
+                HirExprKind.Error
+
+            case _:
+                self.error("unsupported expression kind", e.span)
+                HirExprKind.Error
+        val wrapped_expr = HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+        wrapped_expr
+
+
+# ---------------------------------------------------------------------------
+# Safe navigation (`recv?.f`, `recv?.m(args)`) -- syntax_quick_reference.md
+# § Safe Navigation: a present receiver (Some/Ok payload, or any non-nil
+# value) is accessed, an absent one (nil/None/Err) yields nil, and a chain
+# short-circuits on the first absent link.
+#
+# Desugared here into the exact shape the flat-AST bridge emits for
+# `if val` (convert_nodes.spl STMT_VAL_DECL, bind_optional_payload), which is
+# already lowered on every lane:
+#
+#     { val __optchain_<line>_<col>_<depth> = recv.?
+#       if __optchain_.. != nil: __optchain_...f  else: nil }
+#
+# so `tmp` is bound to the PAYLOAD with its payload type and the access
+# resolves exactly like a hand-written if-val body. Before this, HIR kept an
+# OptionalChain node that native MIR rejects (E-MIR-EXPR-OptionalChain), and
+# the method form reached MIR as an indirect Call through it.
+# ---------------------------------------------------------------------------
+
+fn optional_chain_spine_depth(e: Expr) -> i64:
+    """Number of `?.` links under `e`, so nested links get distinct temps
+    (`a?.b?.c` puts both links at the same source position)."""
+    match e.kind:
+        case ExprKind.OptionalChain(inner, _): return 1 + optional_chain_spine_depth(inner)
+        case ExprKind.Call(callee, _): return optional_chain_spine_depth(callee)
+        case ExprKind.MethodCall(recv, _, _): return optional_chain_spine_depth(recv)
+        # No `Field`/`Block` arms: both are also struct names, and the seed
+        # compiles such a variant test as always-true (see lower_hir_expr's
+        # SEED PATTERN HAZARD note). Spine depth only needs `?.` links.
+        case _: return 0
+
+# A declared function with a signature and no type parameters takes no explicit
+# type arguments. An imported generic without a signature type, or anything
+# unresolved, is not judged (Fable ruling 2026-12-11 item 1).
+fn _hir_symbol_is_nongeneric_declared_fn(info: HirSymbol) -> bool:
+    if info.kind != SymbolKind.Function or info.generic_param_count != 0:
+        return false
+    if val signature = info.type_:
+        match signature.kind:
+            case HirTypeKind.Function(_, _, _): return true
+            case _: return false
+    false
+
+impl HirLowering:
+    # First explicit type argument (or bracketed head/argument) that names a
+    # local, parameter or constant, or "" (Fable ruling 2026-12-11 item 1).
+    fn _explicit_type_arg_value_name(types: [Type]) -> text:
+        for t in types:
+            match t.kind:
+                case TypeKind.Named(type_name, type_args):
+                    if self._name_is_value_binding(type_name):
+                        return type_name
+                    val inner = self._explicit_type_arg_value_name(type_args)
+                    if inner != "":
+                        return inner
+                case _: ()
+        ""
+
+    fn _name_is_value_binding(name: text) -> bool:
+        if val symbol = self.symbols.lookup(name):
+            if val info = self.symbols.get_symbol_raw(symbol.id):
+                return info.kind == SymbolKind.Variable or info.kind == SymbolKind.Parameter or info.kind == SymbolKind.Const
+        false
+
+    me optional_chain_receiver_is_result(receiver: Expr) -> bool:
+        """True when `receiver` is statically a `Result`. `.?`/`if val` keep a
+        Result opaque-present on every lane (docs: `if val v = r.ok.?`), so
+        `?.` alone must project `Ok(v)` -> v and `Err(_)` -> absent, as the
+        seed interpreter (try_unwrap_option_or_result) and seed JIT
+        (lower_optional_chain, static Result) do. A nested `?.` link yields a
+        flattened value-or-nil, never a Result, so it is not probed. The probe
+        lowering is discarded; its diagnostics are rolled back so the real
+        lowering of the desugared form reports each one once."""
+        if optional_chain_spine_depth(receiver) > 0:
+            return false
+        val saved_errors = self.errors
+        val saved_messages = self.diagnostic_messages
+        val probe = self.lower_hir_expr(receiver)
+        self.errors = saved_errors
+        self.diagnostic_messages = saved_messages
+        val probe_type = self.binding_source_type(probe)
+        match probe_type.kind:
+            case HirTypeKind.Result(_, _): return true
+            case _: return false
+
+fn optional_chain_desugar(receiver: Expr, member: text, is_call: bool, args: [CallArg], call_types: [Type], span: Span, receiver_is_result: bool = false) -> Expr:
+    val tmp = "__optchain_{span.line}_{span.col}_{optional_chain_spine_depth(receiver)}"
+    val tmp_ref = Expr(kind: ExprKind.Ident(tmp), span: span)
+    # A static Result receiver goes through its `.ok` projection (Ok(v) ->
+    # Some(v), Err -> None; lowered natively by lower_result_projection), so
+    # the shared if-val shape below binds the Ok payload and treats Err as
+    # absent instead of binding the Result itself.
+    val present_source = if receiver_is_result:
+        Expr(kind: ExprKind.Field(receiver, "ok"), span: span)
+    else:
+        receiver
+    val bind = Stmt(kind: StmtKind.Val(tmp, None, Expr(kind: ExprKind.ExistsCheck(present_source), span: span)), span: span, bind_optional_payload: true)
+    val present_test = Expr(kind: ExprKind.Binary(BinOp.NotEq, tmp_ref, Expr(kind: ExprKind.NilLit, span: span)), span: span)
+    val access = if is_call:
+        Expr(kind: ExprKind.MethodCall(tmp_ref, member, args), span: span, explicit_call_types: call_types)
+    else:
+        Expr(kind: ExprKind.Field(tmp_ref, member), span: span)
+    val then_block = Block(stmts: [Stmt(kind: StmtKind.Expr(access), span: span)], span: span)
+    val else_block = Block(stmts: [Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.NilLit, span: span)), span: span)], span: span)
+    val select = Expr(kind: ExprKind.If(present_test, then_block, Some(else_block)), span: span)
+    Expr(kind: ExprKind.Block(Block(stmts: [bind, Stmt(kind: StmtKind.Expr(select), span: span)], span: span)), span: span)
+
+# Arrow provenance of an assignment RHS, looking through the `?` layers the
+# parser wraps around the call for `x->m()?` (ROB-ARR-06).
+fn arrow_update_value_expr(value: Expr) -> bool:
+    if value.arrow_update:
+        return true
+    match value.kind:
+        case ExprKind.Try(inner): arrow_update_value_expr(inner)
+        case _: false

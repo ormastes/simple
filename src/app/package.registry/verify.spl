@@ -1,0 +1,231 @@
+"""Package Verification — signature and checksum verification for packages
+
+Fail-closed verification: packages without valid signatures are rejected
+unless the user explicitly opts in to untrusted packages.
+
+Usage:
+    val trust = TrustStore.default()
+    val result = full_verify("pkg-1.0.0.spk", signature, checksum, trust)?
+    if result.valid and result.trust_level == TrustLevel.RegistryTrusted:
+        install_package(...)
+"""
+
+use std.crypto.{sha256_text}
+use std.common.crypto.types.{bytes_to_hex}
+use std.fs.{read_file, is_file}
+use std.nogc_sync_mut.io.signature_sffi.{ed25519_verify_native_checked}
+
+use app.package.registry.signing.{PackageSignature, pkg_hex_to_bytes, pkg_hex_digit_value}
+use app.package.registry.trust.{TrustStore, TrustLevel, TrustedSigner}
+
+# --- Data Types ---
+
+pub class VerificationResult:
+    """Result of package signature verification."""
+    @allow(primitive_api) # reason: verification verdict flag
+    valid: bool
+    signer_fingerprint: text
+    trust_level: TrustLevel
+    message: text
+
+# --- Public API ---
+
+pub fn verify_package(package_path: text, signature: PackageSignature, trust_store: TrustStore) -> VerificationResult:
+    """Verify a package's signature against the trust store.
+
+    Args:
+        package_path: Path to the .spk file
+        signature: The signature metadata from the registry
+        trust_store: Trusted signer database
+
+    Returns: VerificationResult with validity, trust level, and message.
+    """
+    # Check if signer is revoked first (fail-closed)
+    if trust_store.is_revoked(signature.signer_fingerprint):
+        return VerificationResult(
+            valid: false,
+            signer_fingerprint: signature.signer_fingerprint,
+            trust_level: TrustLevel.Revoked,
+            message: "signer has been revoked: {signature.signer_fingerprint}"
+        )
+
+    # Read package content
+    if not is_file(package_path):
+        return VerificationResult(
+            valid: false,
+            signer_fingerprint: signature.signer_fingerprint,
+            trust_level: TrustLevel.Untrusted,
+            message: "package file not found: {package_path}"
+        )
+
+    val content = read_file(package_path)
+    if content == "":
+        return VerificationResult(
+            valid: false,
+            signer_fingerprint: signature.signer_fingerprint,
+            trust_level: TrustLevel.Untrusted,
+            message: "package file is empty"
+        )
+
+    # Hash the package
+    val content_hash = sha256_text(content)
+
+    # Get signer's public key from trust store
+    val trust_level = trust_store.get_trust_level(signature.signer_fingerprint)
+
+    # Verify signature
+    val sig_valid = verify_signature(
+        pkg_hex_to_bytes(content_hash),
+        signature.signature,
+        get_public_key_for(signature.signer_fingerprint, trust_store)
+    )
+
+    if not sig_valid:
+        return VerificationResult(
+            valid: false,
+            signer_fingerprint: signature.signer_fingerprint,
+            trust_level: trust_level,
+            message: "signature verification failed"
+        )
+
+    VerificationResult(
+        valid: true,
+        signer_fingerprint: signature.signer_fingerprint,
+        trust_level: trust_level,
+        message: "signature valid"
+    )
+
+@allow(primitive_api) # reason: signature verification predicate
+pub fn verify_signature(data: [u8], signature: text, public_key: [u8]) -> bool:
+    """Verify a raw Ed25519/HMAC signature against data.
+
+    Args:
+        data: The data that was signed (typically a hash)
+        signature: Hex-encoded signature
+        public_key: Raw public key bytes
+
+    Returns: true if the signature is valid, false otherwise.
+    """
+    if public_key.len() == 0:
+        return false
+
+    if public_key.len() != 32 or signature.len() != 128:
+        return false
+    val signature_bytes = pkg_hex_to_bytes(signature)
+    if signature_bytes.len() != 64:
+        return false
+    match ed25519_verify_native_checked(public_key, data, signature_bytes):
+        case Ok(valid): valid
+        case Err(_): false
+
+@allow(primitive_api) # reason: checksum verification verdict
+pub fn verify_checksum(package_path: text, expected_checksum: text) -> Result<bool, text>:
+    """Verify a package file's SHA-256 checksum.
+
+    Args:
+        package_path: Path to the .spk file
+        expected_checksum: Expected hex-encoded SHA-256 hash
+
+    Returns: true if checksum matches, false otherwise.
+    """
+    if not is_file(package_path):
+        return Err("package file not found: {package_path}")
+
+    val content = read_file(package_path)
+    if content == "":
+        return Err("package file is empty")
+
+    val actual = sha256_text(content)
+    Ok(actual == expected_checksum)
+
+pub fn full_verify(package_path: text, signature: PackageSignature, checksum: text, trust_store: TrustStore) -> Result<VerificationResult, text>:
+    """Combined verification: signature + checksum + trust.
+
+    Performs all three verification steps:
+    1. Checksum verification (integrity)
+    2. Signature verification (authenticity)
+    3. Trust level check (authorization)
+
+    This is the recommended entry point for package install verification.
+
+    Args:
+        package_path: Path to the .spk file
+        signature: Signature metadata from the registry index
+        checksum: Expected SHA-256 checksum from the registry index
+        trust_store: Trusted signer database
+
+    Returns: VerificationResult with combined status.
+    """
+    # Step 1: Checksum
+    val checksum_ok = verify_checksum(package_path, checksum)?
+    if not checksum_ok:
+        return Ok(VerificationResult(
+            valid: false,
+            signer_fingerprint: signature.signer_fingerprint,
+            trust_level: TrustLevel.Untrusted,
+            message: "checksum mismatch — package may have been tampered with"
+        ))
+
+    # Step 2: Signature + trust
+    val sig_result = verify_package(package_path, signature, trust_store)
+    if not sig_result.valid:
+        return Ok(sig_result)
+
+    # Step 3: Trust level assessment
+    match sig_result.trust_level:
+        TrustLevel.Revoked:
+            return Ok(VerificationResult(
+                valid: false,
+                signer_fingerprint: signature.signer_fingerprint,
+                trust_level: TrustLevel.Revoked,
+                message: "signer has been revoked — do not install"
+            ))
+        TrustLevel.RegistryTrusted:
+            return Ok(VerificationResult(
+                valid: true,
+                signer_fingerprint: signature.signer_fingerprint,
+                trust_level: TrustLevel.RegistryTrusted,
+                message: "verified — signed by registry-trusted signer"
+            ))
+        TrustLevel.UserTrusted:
+            return Ok(VerificationResult(
+                valid: true,
+                signer_fingerprint: signature.signer_fingerprint,
+                trust_level: TrustLevel.UserTrusted,
+                message: "verified — signed by user-trusted signer"
+            ))
+        TrustLevel.Untrusted:
+            return Ok(VerificationResult(
+                valid: true,
+                signer_fingerprint: signature.signer_fingerprint,
+                trust_level: TrustLevel.Untrusted,
+                message: "signature valid but signer is not trusted — use 'simple trust add' to trust"
+            ))
+
+    Ok(sig_result)
+
+# --- Internal Helpers ---
+
+pub fn get_public_key_for(fingerprint: text, trust_store: TrustStore) -> [u8]:
+    """Look up a signer's public key from the trust store.
+
+    The current trust-store schema does not retain public keys. Returning an
+    empty key deliberately fails closed until the schema binds signer identity
+    to the exact Ed25519 public key.
+    """
+    val trusted = trust_store.list_trusted()
+    for signer in trusted:
+        if signer.fingerprint == fingerprint:
+            return []
+    []
+
+pub fn format_verification_result(result: VerificationResult) -> text:
+    """Format a verification result for CLI display."""
+    val status = if result.valid: "PASS" else: "FAIL"
+    val trust_label = match result.trust_level:
+        TrustLevel.RegistryTrusted: "registry-trusted"
+        TrustLevel.UserTrusted: "user-trusted"
+        TrustLevel.Untrusted: "untrusted"
+        TrustLevel.Revoked: "REVOKED"
+
+    "[{status}] {trust_label} | signer: {result.signer_fingerprint[0:16]}... | {result.message}"

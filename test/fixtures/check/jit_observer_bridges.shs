@@ -1,0 +1,42 @@
+#!/bin/sh
+# Mutate an isolated copy of the production observer and JIT bridges.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+rust="$tmp/src/compiler_rust"
+cg="$rust/compiler/src/codegen"
+rt="$rust/runtime/src"
+src=src/compiler_rust/compiler/src/codegen
+mkdir -p "$cg" "$rt" "$rust/common/src"
+cp src/compiler_rust/runtime/src/piped_process_observer.rs "$rt/"
+cp "$src/jit.rs" "$src/jit_sffi_bridges.rs" "$cg/"
+printf '%s\n' 'pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[' '    "rt_ordinary",' '];' >"$rust/common/src/runtime_symbols.rs"
+printf '%s\n' '#[no_mangle]' 'pub extern "C" fn rt_ordinary() {}' >"$rt/ordinary.rs"
+echo 'const ORDINARY: &str = "rt_ordinary";' >"$cg/ordinary.rs"
+checks=0
+check() {
+    rc=0
+    sh scripts/check/check-jit-runtime-symbol-manifest.shs "$tmp" >"$tmp/log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$1" ] || ! grep -Fq "$2" "$tmp/log"; then
+        echo "case $checks unexpected exit $rc" >&2
+        cat "$tmp/log" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+check 0 'PASS — 3 codegen file(s) and 2 runtime file(s) checked'
+sed 's/Some(jit_rt_process_stdout_state as/Some(jit_rt_process_stdout_state_ref_v1 as/' "$src/jit.rs" >"$cg/jit.rs"
+check 1 rt_process_stdout_state
+sed 's/^    "rt_process_close_stdin_v1",/    \/\/ "rt_process_close_stdin_v1",/' "$src/jit.rs" >"$cg/jit.rs"
+check 1 rt_process_close_stdin_v1
+cp "$src/jit.rs" "$cg/"
+sed 's/fn jit_rt_process_wait_readable_v1(/fn jit_rt_process_wait_readable_v1_extra(/' "$src/jit_sffi_bridges.rs" >"$cg/jit_sffi_bridges.rs"
+check 1 rt_process_wait_readable_v1
+sed 's/system::rt_process_read_stderr(/system::rt_process_read_stderr_bytes_v1(/' "$src/jit_sffi_bridges.rs" >"$cg/jit_sffi_bridges.rs"
+check 1 rt_process_read_stderr
+cp "$src/jit_sffi_bridges.rs" "$cg/"
+printf '%s\n' '#[no_mangle]' 'pub extern "C" fn rt_process_stdout_state() {}' >>"$rt/ordinary.rs"
+check 1 '  rt_process_stdout_state'
+grep -Fxq 'MISSING from RUNTIME_SYMBOL_NAMES in' "$tmp/log"
+echo "PASS $checks JIT observer bridge controls"

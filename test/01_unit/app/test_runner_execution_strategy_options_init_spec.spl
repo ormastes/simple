@@ -1,0 +1,43 @@
+# Contract: `strategy_from_mode` in src/app/test_runner_new/execution_strategy.spl
+# builds a TestOptions for the auto-select fallback. It used to name 32 of the
+# struct's fields and leave 48 required ones out, so HIR lowering failed with
+# E_ATTR_REQUIRED_UNINIT and blocked the full-CLI native build (Stage 2,
+# release/1.0.0). Every field of TestOptions that declares no default and is
+# not optional must be named at that construction.
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+fn required_test_options_fields() -> [text]:
+    val src = file_read("src/lib/nogc_sync_mut/test_runner/test_runner_types.spl")
+    var names: [text] = []
+    var inside = false
+    for line in src.split("\n"):
+        if line.starts_with("pub struct TestOptions:"):
+            inside = true
+        elif inside and line.len() > 0 and not line.starts_with(" "):
+            inside = false
+        elif inside and line.starts_with("    ") and not line.starts_with("     "):
+            val body = line.trim()
+            if not body.starts_with("#") and body.contains(": ") and not body.contains(" = ") and not body.ends_with("?"):
+                names.push(body.split(":")[0])
+    names
+
+describe "test_runner_new execution strategy TestOptions construction":
+    it "finds the required fields of TestOptions":
+        step("Parse the struct declaration")
+        val names = required_test_options_fields()
+        expect(names.len() > 60).to_equal(true)
+        expect(names.contains("path")).to_equal(true)
+        expect(names.contains("session_reset")).to_equal(true)
+        expect(names.contains("paths")).to_equal(false)
+
+    it "names every required field at the fallback construction":
+        step("Read the construction site")
+        val src = file_read("src/app/test_runner_new/execution_strategy.spl")
+        expect(src.contains("strategy_auto_select(test_file, TestOptions(")).to_equal(true)
+        var missing: [text] = []
+        for name in required_test_options_fields():
+            if not src.contains("\n            " + name + ": "):
+                missing.push(name)
+        expect(missing.len()).to_equal(0)

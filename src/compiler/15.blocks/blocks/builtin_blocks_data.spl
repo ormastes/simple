@@ -1,0 +1,248 @@
+use compiler.blocks.definition.{HoverInfo, SignatureHelp, block_default_lex_v1, block_default_skip_policy_v1, block_default_highlight_v1, block_default_completions_v1, block_default_hover_v1, block_default_signature_help_v1, block_default_validate_v1, block_default_eval_const_v1, block_default_result_type_v1, block_default_outline_kind_v1, block_default_examples_v1}
+# Builtin Data Block Definitions
+#
+# Data-format block types:
+# - (SQL block moved to builtin_blocks_sql.spl)
+# - Regex blocks (re{...}): Regular expression patterns
+# - JSON blocks (json{...}): JSON parsing
+
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.blocks.value.{BlockValue, RegexPattern}
+use compiler.frontend.block_types.{LexerMode, SyntaxFeatures, PreLexInfo, BlockSkipPolicy, BlockOutlineInfo, BlockToken, BlockTokenKind, TextSpan}
+use compiler.blocks.context.{BlockContext, BlockError}
+use compiler.blocks.definition.{ConstValue}
+# Explicit named imports: these are used in declaration position (method
+# return/param types and constructor calls) but were reachable only
+# through `BlockDefinition`'s own module surface, which the cross-module
+# dependency-materialization walk does not follow. The miss surfaced as
+# `[hir-callable-dep-origin-unresolved] owner=compiler.blocks.builtin_blocks_data`
+# and then as hard `unresolved type:`/`unresolved name:` errors against
+# importing modules (Stage 3 log, 2026-08-24).
+use compiler.blocks.definition.{BlockExample, HighlightToken, HighlightKind, BlockType}
+use compiler.blocks.builtin_blocks_helpers.{validate_regex, parse_json, json_to_const}
+
+# ============================================================================
+# Regex Block (re{})
+# ============================================================================
+
+struct RegexBlockDef:
+    r"""Regular expression block: compile regex patterns.
+
+    Features:
+    - Raw text capture
+    - Compile-time regex validation
+    - Regex syntax highlighting
+
+    Example:
+        val pattern = re{ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ }
+        val ip = re{ \d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3} }
+    """
+
+pub fn regex_block_def_new() -> RegexBlockDef:
+    RegexBlockDef()
+
+impl RegexBlockDef:
+    static fn new() -> RegexBlockDef:
+        RegexBlockDef()
+
+impl BlockDefinition for RegexBlockDef:
+    fn kind() -> text:
+        "re"
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        val trimmed = payload.trim()
+        if trimmed.is_empty():
+            return Err(BlockError.parse("Empty regex pattern"))
+
+        # Validate regex syntax
+        match validate_regex(trimmed):
+            case Ok(_):
+                Ok(BlockValue.Regex(RegexPattern(raw: trimmed, _handle: 0)))
+            case Err(msg):
+                Err(BlockError.parse("Invalid regex: {msg}"))
+
+    fn lexer_mode() -> LexerMode:
+        LexerMode.Raw
+
+    fn syntax_features() -> SyntaxFeatures:
+        SyntaxFeatures.default()
+
+    fn description() -> text:
+        "Compiled regular expression"
+
+    fn examples() -> [BlockExample]:
+        [
+            BlockExample(
+                code: "re\{ [a-z]+ }",
+                description: "Match lowercase letters",
+                output: None
+            ),
+            BlockExample(
+                code: "re\{ ^\\d\{4}-\\d\{2}-\\d\{2}$ }",
+                description: "Match date format YYYY-MM-DD",
+                output: None
+            ),
+            BlockExample(
+                code: "re\{ (?P<name>\\w+)@(?P<domain>\\w+\\.\\w+) }",
+                description: "Named capture groups",
+                output: None
+            )
+        ]
+
+    fn eval_const(value: BlockValue) -> ConstValue?:
+        # Regex can be evaluated at compile time
+        match value:
+            case Regex(pattern):
+                Some(ConstValue.Regex(pattern.raw))
+            case _:
+                None
+
+    fn result_type(value: BlockValue) -> BlockType?:
+        Some(BlockType(name: "Regex", args: []))
+
+    fn highlight(payload: text) -> [HighlightToken]:
+        var tokens: [HighlightToken] = []
+        var i = 0
+
+        while i < payload.len():
+            val c = payload[i]
+
+            # Character classes
+            if c == '[':
+                val start = i
+                i = i + 1
+                while i < payload.len() and payload[i] != ']':
+                    i = i + 1
+                tokens = tokens.push(HighlightToken(
+                    start: start,
+                    end: i + 1,
+                    kind: HighlightKind.String
+                ))
+                i = i + 1
+                continue
+
+            # Groups
+            if c == '(':
+                tokens = tokens.push(HighlightToken(
+                    start: i,
+                    end: i + 1,
+                    kind: HighlightKind.Keyword
+                ))
+                # Check for named group
+                if i + 2 < payload.len() and payload[i+1] == '?' and payload[i+2] == 'P':
+                    val group_start = i
+                    while i < payload.len() and payload[i] != '>':
+                        i = i + 1
+                    tokens = tokens.push(HighlightToken(
+                        start: group_start,
+                        end: i + 1,
+                        kind: HighlightKind.Variable
+                    ))
+                i = i + 1
+                continue
+
+            if c == ')':
+                tokens = tokens.push(HighlightToken(
+                    start: i,
+                    end: i + 1,
+                    kind: HighlightKind.Keyword
+                ))
+                i = i + 1
+                continue
+
+            # Quantifiers and anchors
+            if c == '*' or c == '+' or c == '?' or c == '{' or c == '}' or c == '^' or c == '$':
+                tokens = tokens.push(HighlightToken(
+                    start: i,
+                    end: i + 1,
+                    kind: HighlightKind.Operator
+                ))
+                i = i + 1
+                continue
+
+            # Escape sequences
+            if c == '\\' and i + 1 < payload.len():
+                tokens = tokens.push(HighlightToken(
+                    start: i,
+                    end: i + 2,
+                    kind: HighlightKind.Constant
+                ))
+                i = i + 2
+                continue
+
+            i = i + 1
+
+        tokens
+
+# ============================================================================
+# JSON Block (json{})
+# ============================================================================
+
+struct JsonBlockDef:
+    r"""JSON literal block: embed JSON data.
+
+    Features:
+    - Raw text capture
+    - JSON syntax validation
+    - Parsed to native Simple values
+
+    Example:
+        val config = json{
+            "name": "myapp",
+            "version": "1.0.0",
+            "features": ["logging", "metrics"]
+        }
+    """
+
+pub fn json_block_def_new() -> JsonBlockDef:
+    JsonBlockDef()
+
+impl JsonBlockDef:
+    static fn new() -> JsonBlockDef:
+        JsonBlockDef()
+
+impl BlockDefinition for JsonBlockDef:
+    fn kind() -> text:
+        "json"
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        val trimmed = payload.trim()
+        if trimmed.is_empty():
+            return Err(BlockError.parse("Empty JSON"))
+
+        # Parse JSON
+        match parse_json(trimmed):
+            case Ok(value):
+                Ok(BlockValue.Json(value))
+            case Err(msg):
+                Err(BlockError.parse("Invalid JSON: {msg}"))
+
+    fn lexer_mode() -> LexerMode:
+        LexerMode.Raw
+
+    fn syntax_features() -> SyntaxFeatures:
+        SyntaxFeatures.default()
+
+    fn description() -> text:
+        "JSON literal"
+
+    fn examples() -> [BlockExample]:
+        [
+            BlockExample(
+                code: "json\{ \{\"key\": \"value\"} }",
+                description: "Object literal",
+                output: None
+            ),
+            BlockExample(
+                code: "json\{ [1, 2, 3] }",
+                description: "Array literal",
+                output: None
+            )
+        ]
+
+    fn eval_const(value: BlockValue) -> ConstValue?:
+        match value:
+            case Json(jv):
+                json_to_const(jv)
+            case _:
+                None

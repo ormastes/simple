@@ -1,0 +1,144 @@
+"""
+## Purpose and audience
+Purpose: Pin auto-table column edges and cell text pen origins at 1x and 4x
+against Chrome 159 when exact fractional text columns (`bb`, `15.574px`) are
+mixed with whole-px constrained columns (`<div style="min-width:120px">aa</div>`,
+`<div style="max-width:50px">alpha beta gamma delta</div>`, `<td style="width:120px">aa</td>`)
+in both shrink-to-fit (`width: auto`) and stretched (`width: 210px`) tables.
+`table_column_edge_frac_milli` previously bailed out whenever any column had
+`col_exact = false` and omitted the table's trailing right edge on `width: auto`
+tables, shifting inner/outer rules by 1-2 device px and cell text centroids by
+~0.7-1.4 device px at 4x.
+Audience: web renderer table layout (`explicit_auto_table_column_offsets`,
+`table_column_edge_frac_milli`).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6, `--headless=new --no-sandbox
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--window-size=260,440 --force-device-scale-factor=K --screenshot`), 14px Arial,
+`border-collapse: collapse` (`t1`..`t7`, `t9`) and `border-collapse: separate;
+border-spacing: 4px` (`t8`):
+
+| case | 1x border runs (y) | 4x border runs (yd = 4*y) |
+|------|--------------------|---------------------------|
+| t1 min-w:120 + bb + cc | 2: 10..10 131..131 148..148 163..163 | 8: 40..43 524..527 590..593 650..653 |
+| t2 bb + min-w:120 + cc | 32: 10..10 27..27 148..148 163..163 | 128: 40..43 106..109 590..593 650..653 |
+| t3 max-w:50 + bb | 62: 10..10 61..61 78..78 | 248: 40..43 244..247 310..313 |
+| t4 w:210 min-w:120 + bb | 142: 10..10 194..194 219..219 | 568: 40..43 775..778 876..879 |
+| t5 w:210 max-w:50 + bb | 172: 10..10 168..168 219..219 | 688: 40..43 671..674 876..879 |
+| t6 w:210 bb + max-w:50 | 252: 10..10 61..61 219..219 | 1008: 40..43 245..248 876..879 |
+| t7 td w:120 + bb + cc | 332: 10..10 131..131 148..148 163..163 | 1328: 40..43 524..527 590..593 650..653 |
+| t9 non-exact + bb (neg) | 392: 10..10 76..76 93..93 | 1568: 40..43 306..309 372..375 |
+
+4x cell text ink centroids (milli device px, green channel over interior rows):
+| case | window x | band y | Chrome 159 |
+|------|----------|--------|------------|
+| t1 col2 `cc` | 594..649 | 16..56 | 620432 |
+| t2 col1 `aa` | 110..200 | 136..176 | 141725 |
+| t2 col2 `cc` | 594..649 | 136..176 | 620432 |
+| t4 col1 `bb` | 779..875 | 576..616 | 808608 |
+| t6 col1 `alpha` | 249..440 | 1016..1056 | 316410 |
+| t7 col2 `cc` | 594..649 | 1336..1376 | 620432 |
+| t8 col1 `aa` (sep) | 148..240 | 1476..1516 | 177709 |
+"""
+
+"""
+Traceability: REQ-WEB-TABLE-MIXED-EXACT-COLUMN-EDGE-4X-001 - mixed exact whole-px and fractional auto-table columns preserve Chrome 159 column edges and text pen origins at 1x and 4x.
+"""
+# @tag: unit, browser_engine, text, table, device_scale, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 260
+val CSS_H: i32 = 440
+val TOL_MILLI: i64 = 250
+
+val PAGE_MIXED: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:14px Arial}}table{{border-collapse:collapse;border-spacing:0}}td{{padding:0;border:1px solid #000}}.sep{{border-collapse:separate;border-spacing:4px}}.w{{position:absolute;left:10px}}</style></head><body><div class=w style=\"top:0\"><table><tr><td><div style=\"min-width:120px\">aa</div></td><td>bb</td><td>cc</td></tr></table></div><div class=w style=\"top:30px\"><table><tr><td>bb</td><td><div style=\"min-width:120px\">aa</div></td><td>cc</td></tr></table></div><div class=w style=\"top:60px\"><table><tr><td><div style=\"max-width:50px\">alpha beta gamma delta</div></td><td>bb</td></tr></table></div><div class=w style=\"top:140px\"><table style=\"width:210px\"><tr><td><div style=\"min-width:120px\">aa</div></td><td>bb</td></tr></table></div><div class=w style=\"top:170px\"><table style=\"width:210px\"><tr><td><div style=\"max-width:50px\">alpha beta gamma delta</div></td><td>bb</td></tr></table></div><div class=w style=\"top:250px\"><table style=\"width:210px\"><tr><td>bb</td><td><div style=\"max-width:50px\">alpha beta gamma delta</div></td></tr></table></div><div class=w style=\"top:330px\"><table><tr><td style=\"width:120px\">aa</td><td>bb</td><td>cc</td></tr></table></div><div class=w style=\"top:360px\"><table class=sep><tr><td>bb</td><td><div style=\"min-width:120px\">aa</div></td></tr></table></div><div class=w style=\"top:390px\"><table><tr><td><div>alpha beta</div><div>gamma</div></td><td>bb</td></tr></table></div></body></html>"
+
+fn _border_runs(px: [u32], w: i32, y: i32) -> text:
+    var out = ""
+    var in_run = false
+    var start = 0
+    var x = 0
+    while x < w:
+        val p = px[y * w + x]
+        val r = (p >> 16u32) & 0xFFu32
+        val g = (p >> 8u32) & 0xFFu32
+        val b = p & 0xFFu32
+        val dark = r < 250u32 or g < 250u32 or b < 250u32
+        if dark and not in_run:
+            in_run = true
+            start = x
+        elif not dark and in_run:
+            in_run = false
+            out = out + " {start}..{x - 1}"
+        x = x + 1
+    if in_run:
+        out = out + " {start}..{w - 1}"
+    out
+
+fn _centroid_milli(px: [u32], dev_w: i32, x0: i32, x1: i32, y0: i32, y1: i32) -> i64:
+    var ink: i64 = 0
+    var mx: i64 = 0
+    var y = y0
+    while y < y1:
+        var x = x0
+        while x < x1:
+            val g = 255 - (((px[y * dev_w + x] >> 8u32) & 0xFFu32) as i64)
+            ink = ink + g
+            mx = mx + g * (x as i64)
+            x = x + 1
+        y = y + 1
+    if ink > 0: mx * 1000 / ink else: 0
+
+fn _near(got: i64, chrome: i64) -> i64:
+    val d = got - chrome
+    if d <= TOL_MILLI and d >= 0 - TOL_MILLI: chrome else: got
+
+describe "mixed exact and constrained auto-table column edges at 1x and 4x (Chrome 159)":
+    it "AC-1: 1x border positions match Chrome 159 across shrink-to-fit and stretched tables":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_MIXED, CSS_W, CSS_H, 1, "cpu_simd")
+        expect(px.len()).to_equal(CSS_W * CSS_H)
+        expect(_border_runs(px, CSS_W, 2)).to_equal(" 10..10 131..131 148..148 163..163")
+        expect(_border_runs(px, CSS_W, 32)).to_equal(" 10..10 27..27 148..148 163..163")
+        expect(_border_runs(px, CSS_W, 62)).to_equal(" 10..10 61..61 78..78")
+        expect(_border_runs(px, CSS_W, 142)).to_equal(" 10..10 194..194 219..219")
+        expect(_border_runs(px, CSS_W, 172)).to_equal(" 10..10 168..168 219..219")
+        expect(_border_runs(px, CSS_W, 252)).to_equal(" 10..10 61..61 219..219")
+        expect(_border_runs(px, CSS_W, 332)).to_equal(" 10..10 131..131 148..148 163..163")
+        expect(_border_runs(px, CSS_W, 366)).to_equal(" 14..14 31..31 36..36 157..157")
+        expect(_border_runs(px, CSS_W, 392)).to_equal(" 10..10 76..76 93..93")
+
+    it "AC-2: 4x shrink-to-fit mixed tables keep Chrome fractional inner and outer borders":
+        val dev_w = CSS_W * 4
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_MIXED, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal(dev_w * CSS_H * 4)
+        expect(_border_runs(px, dev_w, 8)).to_equal(" 40..43 524..527 590..593 650..653")
+        expect(_border_runs(px, dev_w, 128)).to_equal(" 40..43 106..109 590..593 650..653")
+        expect(_border_runs(px, dev_w, 248)).to_equal(" 40..43 244..247 310..313")
+        expect(_border_runs(px, dev_w, 1328)).to_equal(" 40..43 524..527 590..593 650..653")
+
+    it "AC-3: 4x stretched mixed tables keep Chrome fractional inner borders":
+        val dev_w = CSS_W * 4
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_MIXED, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(_border_runs(px, dev_w, 568)).to_equal(" 40..43 775..778 876..879")
+        expect(_border_runs(px, dev_w, 688)).to_equal(" 40..43 671..674 876..879")
+        expect(_border_runs(px, dev_w, 1008)).to_equal(" 40..43 245..248 876..879")
+
+    it "AC-4: 4x cell text pen origins match Chrome centroids in mixed columns":
+        val dev_w = CSS_W * 4
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_MIXED, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(_near(_centroid_milli(px, dev_w, 594, 649, 16, 56), 620432)).to_equal(620432)
+        expect(_near(_centroid_milli(px, dev_w, 110, 200, 136, 176), 141725)).to_equal(141725)
+        expect(_near(_centroid_milli(px, dev_w, 594, 649, 136, 176), 620432)).to_equal(620432)
+        expect(_near(_centroid_milli(px, dev_w, 779, 875, 576, 616), 808608)).to_equal(808608)
+        expect(_near(_centroid_milli(px, dev_w, 249, 440, 1016, 1056), 316410)).to_equal(316410)
+        expect(_near(_centroid_milli(px, dev_w, 594, 649, 1336, 1376), 620432)).to_equal(620432)
+        expect(_near(_centroid_milli(px, dev_w, 148, 240, 1476, 1516), 177709)).to_equal(177709)
+
+    it "AC-5: genuinely non-exact multi-block column keeps whole-px right edge (negative)":
+        val dev_w = CSS_W * 4
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_MIXED, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(_border_runs(px, dev_w, 1568)).to_equal(" 40..43 304..307 372..375")

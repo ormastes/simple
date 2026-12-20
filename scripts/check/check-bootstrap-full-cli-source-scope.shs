@@ -1,0 +1,46 @@
+#!/bin/sh
+# Exercise the real Stage4 argv owner without invoking a compiler or watchdog.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+owner="$root/scripts/bootstrap/bootstrap-from-scratch.sh"
+[ -r "$owner" ] || { echo "ERROR — missing build owner $owner"; exit 2; }
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+sed -n '/^bootstrap_native_build_main() {$/,/^}$/p' \
+  "$owner" >"$scratch/owner"
+[ -s "$scratch/owner" ] || { echo "ERROR — missing bootstrap_native_build_main"; exit 2; }
+. "$scratch/owner"
+# Capture the process-owner boundary; no compiler/runtime result is simulated.
+perl() { printf '%s\n' "$@" >"$scratch/argv"; }
+bootstrap_tree_rss_resolve() {
+  bootstrap_tree_rss_summary=test-only
+  bootstrap_tree_rss_cap_kib=1048576
+  bootstrap_tree_rss_source=contract
+  bootstrap_tree_rss_bound=contract
+}
+absolute_path() { printf '%s\n' "$1"; }
+PLATFORM=x86_64-pc-windows-msvc backend=llvm cuda_source_root=src/compositions/cuda_static
+plugin_policy_source_root=src/plugins NATIVE_FILE_TIMEOUT_SECONDS=1200 NATIVE_LOW_MEMORY=1
+selfhost_jobs=1 repo_root=$root native_cache_dir="$scratch/cache" log_dir=$scratch
+bootstrap_runtime_authority_path="$scratch/runtime" build_progress_events=1
+bootstrap_stream_batch=32 bootstrap_go_to_end=0 stage4_cache_scope=stage4 stage4_frontend_cache=1
+bootstrap_native_build_main /genuine/compiler "$scratch/output"
+for source in src/compositions/cuda_static src/compositions/core_host_slim src/compiler src/app src/lib; do
+  awk -v expected="$source" 'previous == "--source" && $0 == expected {found=1}
+    {previous=$0} END {exit !found}' "$scratch/argv" || {
+    echo "FAIL — full-cli-source-scope: missing admitted root $source" >&2; exit 1;
+  }
+done
+for forbidden in src/os src/plugins; do
+  if awk -v bad="$forbidden" 'previous == "--source" && $0 == bad {found=1}
+    {previous=$0} END {exit !found}' "$scratch/argv"; then
+    echo "FAIL — full-cli-source-scope: unexpected non-slim root $forbidden" >&2; exit 1
+  fi
+done
+grep -Fxq -- '--entry-closure' "$scratch/argv" || { echo 'FAIL — missing entry closure'; exit 1; }
+awk 'previous == "--entry" && $0 == "src/app/cli/main.spl" {found=1}
+  {previous=$0} END {exit !found}' "$scratch/argv" || {
+  echo 'FAIL — missing CLI entry'
+  exit 1
+}
+echo 'PASS — verified full CLI source roots, exclusions, entry and closure'

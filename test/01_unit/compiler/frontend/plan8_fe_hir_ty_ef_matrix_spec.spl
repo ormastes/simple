@@ -1,0 +1,180 @@
+"""
+# Plan 8 Wave 3 Frontend, HIR, Type, and Effect Contract Matrix (FE-01..06, HIR-01, TY-01..05, EF-01..02)
+
+Exercises the real compiler frontend (`lex_init`, `lex_next_snapshot`,
+`lex_tokenize_all`, `parse_full_frontend`), `HirLowering`, `HmInferContext`,
+`infer_param_effects`, and strict ownership preflight over realistic positive
+and negative controls.
+"""
+# @req REQ-PLAN8-W3-FE-HIR-TY-EF
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.frontend.core.lexer.{lex_init, lex_next_snapshot, lex_tokenize_all}
+use compiler.frontend.core.lexer_types.{lex_span_empty}
+use compiler.core.parser.{parser_has_errors, parser_error_count}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer_types.{HmInferContext, TypeInferError}
+use compiler.types.type_infer.context.*
+use compiler.types.type_infer.core.*
+use compiler.types.type_infer.generalization.*
+use compiler.driver.driver_hir_pipeline_support.{driver_admit_nogc_param_effects_v1}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_module_v1}
+use compiler.semantics.param_effects.infer.{infer_param_effects}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+fn _sp() -> Span:
+    lex_span_empty()
+
+fn _ty_i64() -> HirType:
+    HirType(kind: HirTypeKind.Int(bits: 64, signed: true), span: _sp())
+
+fn _ty_str() -> HirType:
+    HirType(kind: HirTypeKind.Str, span: _sp())
+
+fn _ty_bool() -> HirType:
+    HirType(kind: HirTypeKind.Bool, span: _sp())
+
+fn _ty_fn(params: [HirType], ret: HirType) -> HirType:
+    HirType(kind: HirTypeKind.Function(params, ret, []), span: _sp())
+
+fn _ty_opt(inner: HirType) -> HirType:
+    HirType(kind: HirTypeKind.Optional(inner), span: _sp())
+
+fn _ty_tag(ty: HirType) -> text:
+    match ty.kind:
+        case HirTypeKind.Int(_, _): "int"
+        case HirTypeKind.Str: "text"
+        case HirTypeKind.Bool: "bool"
+        case HirTypeKind.Function(_, _, _): "fn"
+        case HirTypeKind.Optional(_): "opt"
+        case HirTypeKind.Infer(_, _): "var"
+        case _: "other"
+
+fn _err_tag(e: TypeInferError) -> text:
+    match e:
+        case TypeInferError.Mismatch(_, _, _): "Mismatch"
+        case TypeInferError.OccursCheck(_, _, _): "OccursCheck"
+        case TypeInferError.Undefined(_, _): "Undefined"
+        case TypeInferError.DimensionError(_): "DimensionError"
+        case TypeInferError.TraitNotImplemented(_, _, _): "TraitNotImplemented"
+        case TypeInferError.Other(_, _): "Other"
+
+fn _parse_mod(source: text, name: text) -> ParserModule:
+    parse_full_frontend(source, "testdata/" + name + ".spl", name, Logger(level: 0))
+
+fn _compile_hir_ctx(source: text, strict: bool, name: text) -> CompileContext:
+    val full_src = (if strict: "@no_gc(strict)\n" else: "") + source
+    val path = "testdata/" + name + ".spl"
+    val parsed = parse_full_frontend(full_src, path, name, Logger(level: 0))
+    val row = SourceFile(path: path, content: full_src, module_name: name)
+    var mods: Dict<text, ParserModule> = {}
+    mods[name] = parsed
+    val registry = module_surfaces_from_test_modules(mods, [row]).unwrap()
+    var lowering = HirLowering.with_filename(path)
+    lowering.module_surfaces = registry
+    val lowered = lowering.lower_module(parsed)
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Interpret
+    val ctx = CompileContext.create(opts)
+    ctx.hir_modules[name] = lowered
+    ctx.validation_module_array = [lowered]
+    driver_admit_nogc_param_effects_v1(ctx, registry.surfaces)
+    ctx
+
+describe "Plan 8 Wave 3 Frontend, HIR, Type and Effect Matrix":
+
+    it "covers FE-01 and FE-02 lexical tokens, UTF-8 text, numeric literals, precedence and comparison chains":
+        step("Tokenize numeric boundaries, escaped string literals and UTF-8 identifier lines")
+        lex_init("val n = 0x1A + 42\nval s = \"alpha\\nbeta\"\n")
+        val t1 = lex_next_snapshot()
+        val t2 = lex_next_snapshot()
+        val t3 = lex_next_snapshot()
+        val t4 = lex_next_snapshot()
+        expect(t1.token_text).to_equal("val")
+        expect(t2.token_text).to_equal("n")
+        expect(t3.token_text).to_equal("=")
+        expect(t4.token_text).to_equal("0x1A")
+        expect(lex_tokenize_all("val a = 1_000\nval b = 0b1010\n")).to_be_greater_than(6)
+
+        step("Parse precedence, comparison chains, and generic disambiguation cleanly")
+        val valid_src = "fn poly<T>(x: T) -> T:\n    x\n\nfn calc(a: i64, b: i64, c: i64) -> bool:\n    val r = poly<i64>(a + b * c)\n    r >= a and (a < b and b <= c)\n"
+        val pm = _parse_mod(valid_src, "fe_prec")
+        expect(parser_has_errors()).to_equal(false)
+        expect(pm.functions.contains_key("poly")).to_equal(true)
+        expect(pm.functions.contains_key("calc")).to_equal(true)
+
+    it "covers FE-03 bounded parser error recovery with multiple independent errors and no hang":
+        step("Feed malformed indentation and missing delimiter syntax across multiple functions")
+        val broken_src = "fn broken_one(x: i64 -> i64:\n    val a = (1 + 2\n    a\n\nfn broken_two(\n"
+        val pm = _parse_mod(broken_src, "fe_recovery")
+        expect(parser_has_errors()).to_equal(true)
+        expect(parser_error_count() > 0).to_equal(true)
+
+        step("Verify negative control: valid sibling module still parses with 0 errors")
+        val ok_pm = _parse_mod("fn healthy(x: i64) -> i64:\n    x + 1\n", "fe_healthy")
+        expect(ok_pm.functions.contains_key("healthy")).to_equal(true)
+        expect(parser_has_errors()).to_equal(false)
+
+    it "covers FE-04, FE-05, FE-06 and HIR-01 module resolution, lowering, and strict vs legacy profile selection":
+        step("Verify strict and legacy profile admission flags parse and lower without spurious lowering errors")
+        val mod_src = "enum Tag:\n    Empty\n    Val(i64)\n\nfn unwrap_or_zero(t: Tag) -> i64:\n    match t:\n        case Tag.Empty: 0\n        case Tag.Val(n): n\n"
+        val strict_pm = _parse_mod("@no_gc(strict)\n" + mod_src, "fe_strict")
+        val legacy_pm = _parse_mod(mod_src, "fe_legacy")
+        expect(strict_pm.nogc_strict).to_equal(true)
+        expect(legacy_pm.nogc_strict).to_equal(false)
+
+        step("Lower real module through HIR and validate module surface ownership consistency")
+        val ctx = _compile_hir_ctx(mod_src, true, "hir_lower_ok")
+        expect(ctx.error_count_value).to_equal(0)
+        expect(ctx.hir_modules.contains_key("hir_lower_ok")).to_equal(true)
+
+    it "covers TY-01..05 HM unification, occurs check, ADTs, Option, copy vs move, and traits/dispatch":
+        step("Exercise real HmInferContext generalization, unification, and occurs-check failure")
+        var hm = HmInferContext.new()
+        hm.enter_level()
+        val a = hm.fresh_var(_sp())
+        val b = hm.fresh_var(_sp())
+        val id_ty = _ty_fn([a], a)
+        hm.exit_level()
+        val scheme = hm.generalize(id_ty)
+        expect(scheme.vars.len()).to_equal(1)
+
+        val bad_occurs = hm.unify(b, _ty_fn([b], _ty_i64()))
+        expect(bad_occurs.is_ok()).to_equal(false)
+        expect(_err_tag(bad_occurs.err.unwrap())).to_equal("OccursCheck")
+
+        val bad_mismatch = hm.unify(_ty_opt(_ty_i64()), _ty_str())
+        expect(bad_mismatch.is_ok()).to_equal(false)
+        expect(_err_tag(bad_mismatch.err.unwrap())).to_equal("Mismatch")
+
+        var hm2 = HmInferContext.new()
+        val c = hm2.fresh_var(_sp())
+        expect(hm2.unify(_ty_opt(c), _ty_opt(_ty_bool())).is_ok()).to_equal(true)
+        expect(_ty_tag(hm2.resolve(c))).to_equal("bool")
+
+    it "covers EF-01 and EF-02 effect fixpoint monotonicity and strict capture/use-after-move rejection":
+        step("Verify strict effect inference admits safe helper chains and preserves fixpoint")
+        val safe_src = "fn peek_pair(a: [i64], b: [i64]) -> i64:\n    a[0] + b[0]\n\nfn main_ok() -> i64:\n    val xs = [1, 2]\n    val ys = [3, 4]\n    peek_pair(xs, ys) + peek_pair(xs, ys)\n"
+        val safe_ctx = _compile_hir_ctx(safe_src, true, "ef_safe")
+        expect(safe_ctx.error_count_value).to_equal(0)
+        val safe_hir: HirModule = safe_ctx.hir_modules["ef_safe"]
+        val safe_diags = check_hir_ownership_module_v1(safe_hir)
+        expect(safe_diags.len()).to_equal(0)
+        val report = infer_param_effects(safe_hir, {}, {})
+        expect(report.diags.len()).to_equal(0)
+
+        step("Verify negative control: strict transfer-then-reuse fails closed in HIR/effect ownership check")
+        val bad_src = "fn bad_use() -> i64:\n    val owner = [9, 10]\n    val moved = owner\n    moved[0] + owner[0]\n"
+        val bad_ctx = _compile_hir_ctx(bad_src, true, "ef_bad")
+        val bad_hir: HirModule = bad_ctx.hir_modules["ef_bad"]
+        val bad_diags = check_hir_ownership_module_v1(bad_hir)
+        expect(bad_diags.len() > 0).to_equal(true)

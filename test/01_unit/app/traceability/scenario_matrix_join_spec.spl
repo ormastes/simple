@@ -1,0 +1,95 @@
+# Purpose: verify runner attempt observations, legacy SDN decoding, and bounded scenario matrix join (S1).
+# @req REQ-TRC-MATRIX-001
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.common.traceability.model.*
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.case_events.{
+    TraceCaseEvent, TraceCaseFacts, TraceCaptureCompletenessV1, TraceTransitionEventV1,
+    TestBackendName, encode_trace_case_event, decode_trace_case_events,
+    build_attempt_observation_bundles_v1
+}
+use app.traceability.query_scenario_matrix_v1.{
+    CellHitStatusV1, ModuleArchitectureMembershipV1,
+    query_scenario_matrix_v1, query_reverse_module_impact_v1
+}
+
+fn _sample_graph() -> TraceGraph:
+    val subj = SnapshotSubject(
+        repository_id: "repo", snapshot_id: "snap-1", kind: "committed",
+        revision_id: "r1", tree_id: "tree-1", object_format: "sha1"
+    )
+    TraceGraph(
+        subject: subj, input_manifest_id: "inputs-1",
+        nodes: [
+            TraceNode(id: "publication", kind: TraceNodeKind.Feature, title: "Evidence publication"),
+            TraceNode(id: "review", kind: TraceNodeKind.Feature, title: "Task review"),
+            TraceNode(id: "traceability", kind: TraceNodeKind.Layer, title: "Traceability"),
+            TraceNode(id: "presentation", kind: TraceNodeKind.Layer, title: "Presentation"),
+            TraceNode(id: "result_store", kind: TraceNodeKind.SourceFile, title: "Result Store"),
+            TraceNode(id: "caret_inspector", kind: TraceNodeKind.SourceFile, title: "Caret Inspector")
+        ],
+        test_definitions: [], claims: [], edges: [], edge_origins: [], origins: [],
+        locators: [], diagnostics: [], generation_id: "gen-1", complete: TraceCompletenessV1.Complete
+    )
+
+describe "Scenario observation & matrix join (S1)":
+    it "decodes legacy case-events without module hits as not_collected":
+        step("read frozen M0 legacy fixture and verify backward compatibility")
+        val raw = file_read("test/fixtures/scenario_quality_evidence/baseline/legacy_case_events.sdnstream")
+        var docs: [text] = []
+        for line in raw.split("\n"):
+            if line.trim() != "":
+                docs.push(line.trim())
+        val decoded = decode_trace_case_events("[" + docs.join(", ") + "]")
+        expect(decoded.is_ok()).to_equal(true)
+        val bundles = build_attempt_observation_bundles_v1(decoded.unwrap(), "run-legacy", "r0", "linux-x86_64")
+        expect(bundles.len()).to_equal(1)
+        expect(bundles[0].capture_completeness == TraceCaptureCompletenessV1.NotCollected).to_equal(true)
+
+    it "isolates overlapping parameterized attempts and flags lost events or unmapped hits":
+        step("encode two attempts with distinct parameter digests and deduplicated hits")
+        val ev1 = TraceCaseEvent(
+            case_name: "late_result",
+            phase: "finished",
+            outcome: "passed",
+            facts: Some(TraceCaseFacts(
+                backend: Some(TestBackendName(value: "interpreter")),
+                attempt_id: Some("att-1"),
+                parameter_digest: Some("param-a"),
+                capture_completeness: Some("complete"),
+                module_hits: ["result_store", "result_store"]
+            ))
+        )
+        val ev2 = TraceCaseEvent(
+            case_name: "late_result",
+            phase: "finished",
+            outcome: "passed",
+            facts: Some(TraceCaseFacts(
+                backend: Some(TestBackendName(value: "native")),
+                attempt_id: Some("att-2"),
+                parameter_digest: Some("param-b"),
+                capture_completeness: Some("complete"),
+                module_hits: ["result_store", "unregistered_worker"]
+            ))
+        )
+        val bundles = build_attempt_observation_bundles_v1([ev1, ev2], "run-2", "r1", "linux-x86_64", [], 1, 0)
+        expect(bundles.len()).to_equal(2)
+        expect(bundles[0].attempt_id).to_equal("att-1")
+        expect(bundles[0].parameter_digest).to_equal("param-a")
+        expect(bundles[0].module_hits).to_equal(["result_store"])
+        expect(bundles[0].capture_completeness == TraceCaptureCompletenessV1.Partial).to_equal(true)
+
+        val memberships = [
+            ModuleArchitectureMembershipV1(module_id: "result_store", title: "Result Store", feature_id: "publication", layer_id: "traceability", source_locator: "src/store.spl:1"),
+            ModuleArchitectureMembershipV1(module_id: "result_store", title: "Result Store", feature_id: "review", layer_id: "traceability", source_locator: "src/store.spl:1")
+        ]
+        val proj = query_scenario_matrix_v1(_sample_graph(), bundles[1], memberships, ["result_store"], [], [], "model_proven")
+        expect(proj.unique_executed_ids.len()).to_equal(2)
+        expect(proj.cell("unmapped", "unmapped").executed_ids()).to_equal(["unregistered_worker"])
+        expect(proj.diagnostics.len()).to_be_greater_than(0)
+
+        val rev = query_reverse_module_impact_v1([proj], "result_store", 50)
+        expect(rev.matches.len()).to_equal(2)
+        expect(rev.page_complete).to_equal(true)

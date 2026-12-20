@@ -1,0 +1,161 @@
+use std.spec.*
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader, ustar_write, ustar_read, ustar_decode_header}
+use std.common.archive.ustar_stream.{UstarStreamReader, UstarStreamEvent}
+use std.common.archive.ustar_stream_writer.{UstarStreamWriter}
+
+fn write_fragmented_ustar(files: [UstarFile], limit: i64) -> Result<[u8], text>:
+    var writer = UstarStreamWriter.create(limit, files.len(), 1)?
+    var archive: [u8] = []
+    for file in files:
+        val entry = UstarEntryHeader(path: file.path, mode: file.mode, size: file.data.len())
+        for byte in writer.begin_entry(entry)?: archive.push(byte)
+        for byte in file.data:
+            for accepted in writer.append([byte])?: archive.push(accepted)
+        for byte in writer.end_entry()?: archive.push(byte)
+    for byte in writer.finish()?: archive.push(byte)
+    Ok(archive)
+
+describe "bounded USTAR stream writer":
+    it "preserves canonical buffered bytes across one-byte payload chunks":
+        val files = [UstarFile(path: "metadata/empty", mode: 420, data: []),
+            UstarFile(path: "directory/" + "a".repeat(84) + "/payload.bin", mode: 493, data: [0u8, 128u8, 255u8])]
+        val buffered = ustar_write(files, 2560).unwrap()
+        val streamed = write_fragmented_ustar(files, 2560).unwrap()
+        expect(streamed).to_equal(buffered)
+        expect(ustar_read(streamed, 2560, 2).unwrap()).to_equal(files)
+
+    it "accounts for headers, padding and the terminator before admitting a member":
+        val entry = UstarEntryHeader(path: "a", mode: 420, size: 1)
+        var small = UstarStreamWriter.create(2047, 1, 1).unwrap()
+        expect(small.begin_entry(entry).is_err()).to_equal(true)
+        expect(small.finish().unwrap().len()).to_equal(1024)
+        var writer = UstarStreamWriter.create(4096, 2, 1).unwrap()
+        expect(writer.begin_entry(entry).unwrap().len()).to_equal(512)
+        expect(writer.append([1u8, 2u8]).is_err()).to_equal(true)
+        expect(writer.end_entry().is_err()).to_equal(true)
+        expect(writer.finish().is_err()).to_equal(true)
+        expect(writer.append([255u8]).unwrap()).to_equal([255u8])
+        expect(writer.end_entry().unwrap().len()).to_equal(511)
+        expect(writer.begin_entry(entry).is_err()).to_equal(true)
+        expect(writer.finish().unwrap().len()).to_equal(1024)
+        expect(writer.finish().is_err()).to_equal(true)
+
+fn stream_bytes(data: [u8], chunk_size: i64, max_bytes: i64, max_files: i64,
+        max_entry: i64) -> Result<[UstarFile], text>:
+    var reader = UstarStreamReader.create(max_bytes, max_files, max_entry, chunk_size)?
+    var files: [UstarFile] = []
+    var path = ""
+    var mode = 0
+    var size = 0
+    var payload: [u8] = []
+    var offset = 0
+    while offset < data.len():
+        var chunk: [u8] = []
+        var count = 0
+        while offset < data.len() and count < chunk_size:
+            chunk.push(data[offset])
+            offset = offset + 1
+            count = count + 1
+        for event in reader.feed(chunk)?:
+            match event:
+                case UstarStreamEvent.Start(header):
+                    if path != "": return Err("Overlapping member events")
+                    path = header.path
+                    mode = header.mode
+                    size = header.size
+                    payload = []
+                case UstarStreamEvent.Data(bytes):
+                    if path == "" or bytes.len() == 0 or bytes.len() > chunk_size:
+                        return Err("Unbounded or unordered payload event")
+                    for byte in bytes: payload.push(byte)
+                case UstarStreamEvent.End:
+                    if path == "" or payload.len() != size:
+                        return Err("Unordered or incomplete end event")
+                    files.push(UstarFile(path: path, mode: mode, data: payload))
+                    path = ""
+    reader.finish()?
+    if path != "": return Err("Unclosed entry event")
+    Ok(files)
+
+fn stream_test_archive() -> [u8]:
+    var payload: [u8] = []
+    for index in 0..1031:
+        payload.push((index % 256) as u8)
+    ustar_write([UstarFile(path: "metadata/empty", mode: 420, data: []),
+        UstarFile(path: "bin/binary", mode: 493, data: payload)], 4096).unwrap()
+
+fn stream_slice(data: [u8], start: i64, end: i64) -> [u8]:
+    var out: [u8] = []
+    for index in start..end: out.push(data[index])
+    out
+
+describe "bounded incremental USTAR reader":
+    it "preserves all byte values and ordered empty/binary entry events at adversarial boundaries":
+        val data = stream_test_archive()
+        val expected = ustar_read(data, 4096, 2).unwrap()
+        for chunk in [1, 7, 511, 512, 513, 1024]:
+            val files = stream_bytes(data, chunk, 4096, 2, 1031).unwrap()
+            expect(files.len()).to_equal(2)
+            for index in 0..files.len():
+                expect(files[index].path).to_equal(expected[index].path)
+                expect(files[index].mode).to_equal(expected[index].mode)
+                expect(files[index].data).to_equal(expected[index].data)
+
+    it "rejects truncated headers, payloads, padding and terminators with sticky failure":
+        val data = stream_test_archive()
+        for length in [0, 1, 511, 512, 1023, 1024, 1030, 2055, 2559, 3071, 3583]:
+            expect(stream_bytes(stream_slice(data, 0, length), 127, 4096, 2, 1031).is_err()).to_be(true)
+        var reader = UstarStreamReader.create(4096, 2, 1031, 512).unwrap()
+        assert(reader.feed(stream_slice(data, 0, 512)).is_ok())
+        expect(reader.finish().is_err()).to_be(true)
+        expect(reader.feed(stream_slice(data, 512, 1024)).is_err()).to_be(true)
+        expect(reader.finish().is_err()).to_be(true)
+
+    it "enforces archive, per-entry, member and input chunk budgets":
+        val data = stream_test_archive()
+        expect(stream_bytes(data, 512, 3072, 2, 1031).is_err()).to_be(true)
+        expect(stream_bytes(data, 512, 4096, 1, 1031).is_err()).to_be(true)
+        expect(stream_bytes(data, 512, 4096, 2, 1030).is_err()).to_be(true)
+        var reader = UstarStreamReader.create(4096, 2, 1031, 511).unwrap()
+        expect(reader.feed(stream_slice(data, 0, 512)).is_err()).to_be(true)
+        expect(reader.feed([]).is_err()).to_be(true)
+        expect(UstarStreamReader.create(1023, 1, 0, 1).is_err()).to_be(true)
+        expect(UstarStreamReader.create(4096, 1, 4097, 1).is_err()).to_be(true)
+        expect(UstarStreamReader.create(4096, 1, 1, 0).is_err()).to_be(true)
+
+    it "shares strict header validation and rejects nonzero padding or trailing junk":
+        val data = stream_test_archive()
+        val header = ustar_decode_header(stream_slice(data, 512, 1024)).unwrap()
+        expect(header.path).to_equal("bin/binary")
+        expect(header.mode).to_equal(493)
+        expect(header.size).to_equal(1031)
+        expect(ustar_decode_header(stream_slice(data, 512, 1023)).is_err()).to_be(true)
+        var corrupt = data
+        corrupt[512] = 120u8
+        expect(stream_bytes(corrupt, 73, 4096, 2, 1031).is_err()).to_be(true)
+        var padding = stream_test_archive()
+        padding[2055] = 1u8
+        expect(stream_bytes(padding, 73, 4096, 2, 1031).is_err()).to_be(true)
+        var trailing = stream_test_archive()
+        trailing.push(1u8)
+        expect(stream_bytes(trailing, 73, 4096, 2, 1031).is_err()).to_be(true)
+
+    it "accepts only full zero record trailers and refuses post-finish feeds":
+        var data = stream_test_archive()
+        for index in 0..512: data.push(0u8)
+        expect(stream_bytes(data, 117, 4096, 2, 1031).unwrap().len()).to_equal(2)
+        data.push(0u8)
+        expect(stream_bytes(data, 117, 4096, 2, 1031).is_err()).to_be(true)
+        var empty: [u8] = []
+        for index in 0..1024: empty.push(0u8)
+        var reader = UstarStreamReader.create(1024, 0, 0, 1024).unwrap()
+        expect(reader.feed(empty).unwrap().len()).to_equal(0)
+        expect(reader.finish().is_ok()).to_be(true)
+        expect(reader.feed([]).is_err()).to_be(true)
+        expect(reader.finish().is_err()).to_be(true)
+
+    it "rejects repeated member paths across chunk boundaries":
+        val single = ustar_write([UstarFile(path: "same", mode: 420, data: [])], 1536).unwrap()
+        var duplicate = stream_slice(single, 0, 512)
+        for byte in single: duplicate.push(byte)
+        expect(stream_bytes(duplicate, 31, 2048, 2, 0).is_err()).to_be(true)

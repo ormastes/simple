@@ -1,0 +1,214 @@
+"""
+## Purpose and audience
+
+Pure-Simple HM parity for the owner-confirmed 2026-12-09 Optional equality rule
+(`T? == T` / `T? != T` is E1003, never an implicit unwrap), closing the
+self-hosted gap in
+`doc/08_tracking/bug/seed_option_equality_unwraps_inconsistently_2026-12-09.md`.
+
+Covers `HmInferContext.unify`'s explicit `Optional(T)` vs `T` arm, equality
+inference (`==` / `!=` and `expect(x).to_equal` / `.to_be` / `.to_not_equal`)
+against the Rust seed's `reject_option_vs_bare_eq` accept/reject matrix
+(`hir/lower/expr/operators.rs`), the `.? == true/false` presence exemption
+(direct and via an unannotated immutable `val` bound to `.?`), diagnostic
+anchoring/coding, and driver typecheck severity parity.
+
+Run:
+  simple test test/01_unit/compiler/type_infer/option_bare_equality_e1003_spec.spl --mode=interpreter
+"""
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source, SimpleSemanticCheckResult}
+use compiler.types.type_infer_types.{HmInferContext, TypeInferError}
+use compiler.types.type_infer.context.*
+use compiler.types.type_infer.core.*
+use compiler.types.type_infer.inference.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+fn obe_prelude() -> text:
+    "fn expect<T>(v: T) -> i64:\n    1\n" +
+    "fn oi() -> i64?:\n    Some(3)\n" +
+    "fn ob() -> bool?:\n    Some(false)\n" +
+    "fn ot() -> text?:\n    Some(\"abc\")\n" +
+    "fn of() -> f64?:\n    Some(1.5)\n" +
+    "fn none_i() -> i64?:\n    None\n" +
+    "fn otx() -> Option<text>:\n    Some(\"abc\")\n"
+
+fn obe_check(body: text) -> SimpleSemanticCheckResult:
+    simple_semantic_check_source(obe_prelude() + "fn main() -> i64:\n" + body, "obe_probe.spl")
+
+fn obe_e1003(r: SimpleSemanticCheckResult) -> [text]:
+    var out: [text] = []
+    for rec in r.diagnostic_records:
+        if rec.code == "E1003":
+            out = out.push(rec.message)
+    out
+
+fn obe_is_option_bare_error(body: text) -> bool:
+    val r = obe_check(body)
+    val es = obe_e1003(r)
+    es.len() == 1 and es[0].contains("cannot compare an optional") and r.diagnostics.len() == 1
+
+fn obe_is_clean(body: text) -> bool:
+    val r = obe_check(body)
+    r.diagnostics.len() == 0
+
+describe "unify Optional(T) vs T arm":
+    it "rejects Optional(i64) vs i64 and i64 vs Optional(i64) with Mismatch":
+        var ctx = HmInferContext.with_builtins()
+        val sp = Span.empty()
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val opt_ty = HirType(kind: HirTypeKind.Optional(i64_ty), span: sp)
+        match ctx.unify(opt_ty, i64_ty):
+            case Err(TypeInferError.Mismatch(_, _, _)): pass
+            case _: expect("expected Mismatch for i64? vs i64").to_equal("")
+        match ctx.unify(i64_ty, opt_ty):
+            case Err(TypeInferError.Mismatch(_, _, _)): pass
+            case _: expect("expected Mismatch for i64 vs i64?").to_equal("")
+
+    it "still unifies Optional(i64) with Optional(i64) and Optional(fresh)":
+        var ctx = HmInferContext.with_builtins()
+        val sp = Span.empty()
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val opt_ty = HirType(kind: HirTypeKind.Optional(i64_ty), span: sp)
+        val nil_ty = HirType(kind: HirTypeKind.Optional(ctx.fresh_var(sp)), span: sp)
+        expect(ctx.unify(opt_ty, opt_ty).is_ok()).to_equal(true)
+        expect(ctx.unify(opt_ty, nil_ty).is_ok()).to_equal(true)
+
+    it "registers Some and None as polymorphic Option constructors":
+        val r = simple_semantic_check_source("fn f() -> i64?:\n    Some(3)\nfn g() -> bool:\n    f() == None\n", "obe_some.spl")
+        expect(r.diagnostics.len()).to_equal(0)
+
+describe "Optional-vs-bare equality rejects with canonical E1003 (seed matrix)":
+    it "rejects i64? == int":
+        val r = obe_check("    if oi() == 3:\n        return 1\n    0\n")
+        val es = obe_e1003(r)
+        expect(es.len()).to_equal(1)
+        expect(es[0]).to_contain("cannot compare an optional `i64?` (`oi`) with a bare `i64`")
+        expect(r.diagnostics.len()).to_equal(1)
+
+    it "rejects bool? == bool (only `.?` gets the bool presence exemption)":
+        expect(obe_is_option_bare_error("    if ob() == false:\n        return 1\n    0\n")).to_equal(true)
+
+    it "rejects text? == text and text? != text":
+        expect(obe_is_option_bare_error("    if ot() == \"abc\":\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_option_bare_error("    if ot() != \"abc\":\n        return 1\n    0\n")).to_equal(true)
+
+    it "rejects Option<text> == text":
+        expect(obe_is_option_bare_error("    if otx() == \"abc\":\n        return 1\n    0\n")).to_equal(true)
+
+    it "rejects bare == optional (reversed operands)":
+        expect(obe_is_option_bare_error("    if 3 == oi():\n        return 1\n    0\n")).to_equal(true)
+
+    it "rejects Some(literal) == literal":
+        expect(obe_is_option_bare_error("    if Some(3) == 3:\n        return 1\n    0\n")).to_equal(true)
+
+    it "rejects typed optional local == literal":
+        expect(obe_is_option_bare_error("    val a: i64? = oi()\n    if a == 3:\n        return 1\n    0\n")).to_equal(true)
+
+    it "rejects to_equal, to_not_equal, and to_be matchers":
+        expect(obe_is_option_bare_error("    expect(ot()).to_equal(\"abc\")\n    0\n")).to_equal(true)
+        expect(obe_is_option_bare_error("    expect(oi()).to_not_equal(4)\n    0\n")).to_equal(true)
+        expect(obe_is_option_bare_error("    expect(ot()).to_be(\"abc\")\n    0\n")).to_equal(true)
+
+    it "rejects .? == non-bool scalar (direct, typed var, bound, and matcher)":
+        expect(obe_is_option_bare_error("    if oi().? == 3:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_option_bare_error("    val bare: text = \"abc\"\n    if ot().? != bare:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_option_bare_error("    val e = oi().?\n    if e == 3:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_option_bare_error("    expect(oi().?).to_equal(3)\n    0\n")).to_equal(true)
+
+    it "rejects float? == float in the same scalar class":
+        expect(obe_is_option_bare_error("    if of() == 1.5:\n        return 1\n    0\n")).to_equal(true)
+
+    it "rejects var-bound .? == bool because a var can be reassigned":
+        expect(obe_is_option_bare_error("    var e = ob().?\n    e = true\n    if e == false:\n        return 1\n    0\n")).to_equal(true)
+
+    it "rejects annotated `val e: bool? = ob().?` == bool":
+        expect(obe_is_option_bare_error("    val e: bool? = ob().?\n    if e == false:\n        return 1\n    0\n")).to_equal(true)
+
+    it "anchors the diagnostic at the comparison line, not 0:0":
+        val r = obe_check("    val a: i64? = oi()\n    if a == 3:\n        return 1\n    0\n")
+        expect(r.diagnostic_records.len()).to_equal(1)
+        expect(r.diagnostic_records[0].line).to_equal(obe_prelude().split("\n").len() + 2)
+
+describe "Optional equality accepts Option-vs-Option, unwrapped, and presence forms":
+    it "accepts Option-vs-Option with Some constructors":
+        expect(obe_is_clean("    if oi() == Some(3):\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    if ot() == Some(\"abc\"):\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    if oi() != Some(4):\n        return 1\n    0\n")).to_equal(true)
+
+    it "accepts list last() != Some(..) and does not flag Some(..) == non-literal as Option-vs-bare":
+        expect(obe_is_clean("    val xs: [text] = [\"a\"]\n    if xs.last() != Some(\"..\"):\n        return 1\n    0\n")).to_equal(true)
+        # Seed exemption: `Some(..)` is only judged against a literal. Pure-Simple
+        # `unify` still rejects `i64?` vs `i64` here with an ordinary Mismatch,
+        # never the optional-vs-bare diagnostic.
+        val r = obe_check("    val n = 3\n    if Some(3) == n:\n        return 1\n    0\n")
+        for rec in r.diagnostic_records:
+            expect(rec.message.contains("cannot compare an optional")).to_equal(false)
+
+    it "accepts two declared optionals, including bare literal boxed into T?":
+        expect(obe_is_clean("    val a: i64? = 3\n    if a == oi():\n        return 1\n    0\n")).to_equal(true)
+
+    it "accepts None and nil absence checks":
+        expect(obe_is_clean("    if none_i() == None:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    if oi() == nil:\n        return 1\n    0\n")).to_equal(true)
+
+    it "accepts ?? unwrapped comparisons and matchers":
+        expect(obe_is_clean("    if (oi() ?? -1) == 3:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    if (otx() ?? \"\") == \"abc\":\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    expect(ot() ?? \"\").to_equal(\"abc\")\n    0\n")).to_equal(true)
+
+    it "accepts .is_some() / .is_none() presence checks":
+        expect(obe_is_clean("    if oi().is_some():\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    if ot().is_none():\n        return 1\n    0\n")).to_equal(true)
+
+    it "accepts x.? == true/false and bound val e = x.? == bool (direct and reversed)":
+        expect(obe_is_clean("    if ob().? == false:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    if false != ob().?:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    val e = ob().?\n    if e == false:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    val e = ob().?\n    if e != true:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    expect(ob().?).to_equal(false)\n    0\n")).to_equal(true)
+
+    it "accepts x.? == None and x.? == Some(v)":
+        expect(obe_is_clean("    if none_i().? == None:\n        return 1\n    0\n")).to_equal(true)
+        expect(obe_is_clean("    if ob().? == Some(false):\n        return 1\n    0\n")).to_equal(true)
+
+    it "does not treat a single-part f-string of .? as an exists-check":
+        expect(obe_is_clean("    val s = \"{{oi().?}}\"\n    if s == \"3\":\n        return 1\n    0\n")).to_equal(true)
+
+    it "keeps different-scalar-class mismatch as an ordinary Mismatch (not Option-vs-bare E1003)":
+        val r = obe_check("    if ot() == 3:\n        return 1\n    0\n")
+        val es = obe_e1003(r)
+        expect(es.len()).to_equal(1)
+        expect(es[0].contains("cannot compare an optional")).to_equal(false)
+
+fn obe_deny_errors(body: text) -> i64:
+    val src = obe_prelude() + "fn main() -> i64:\n" + body
+    val module = parse_full_frontend(src, "obe.spl", "obe.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("obe.spl")
+    val hir = hl.lower_module(module)
+    val receipt = collect_module_typecheck_receipt_v1("obe", hir, TypecheckPassSeverity.Deny)
+    var n = 0
+    for e in receipt.errors:
+        if e.contains("cannot compare an optional"):
+            n = n + 1
+    n
+
+describe "driver typecheck severity parity":
+    it "reports E1003 optional-vs-bare under Deny and stays Advisory-silent like the prior Mismatch":
+        val src = obe_prelude() + "fn main() -> i64:\n    if oi() == 3:\n        return 1\n    0\n"
+        val module = parse_full_frontend(src, "obe.spl", "obe.spl", Logger(level: 0))
+        var hl = HirLowering.with_filename("obe.spl")
+        val hir = hl.lower_module(module)
+        val advisory = collect_module_typecheck_receipt_v1("obe", hir, TypecheckPassSeverity.Advisory)
+        expect(advisory.errors.len()).to_equal(0)
+        expect(advisory.warnings.len()).to_equal(0)
+        expect(obe_deny_errors("    if oi() == 3:\n        return 1\n    0\n")).to_equal(1)
+        expect(obe_deny_errors("    if (oi() ?? -1) == 3:\n        return 1\n    0\n")).to_equal(0)

@@ -1,0 +1,61 @@
+#!/bin/sh
+# check-rt-pointer-ref-map.shs: SRT004 C pointer-return and SRT003/SNULL parameter map.
+# POSIX sh + one awk (scripts/check/lib/rt-scan.awk); replaces check-rt-pointer-ref-map.py.
+# Usage: check-rt-pointer-ref-map.shs [--root DIR] [--regen-baseline] [--regen-param-baseline] [--selftest]
+# Last stdout line is the verdict: PASS (0), FAIL (1), ERROR nothing checked (2).
+# Deliberate deviations from the Python original: see the header of lib/rt-scan.awk.
+LC_ALL=C; export LC_ALL
+error() { echo "ERROR — nothing was checked ($1)"; exit 2; }
+here=$(cd "$(dirname "$0")" && pwd) || error "cannot locate scanner"
+root=$(cd "$here/../.." && pwd) || error "cannot locate scanner"
+selftest=0; regen=0; regen_param=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --selftest) selftest=1 ;;
+    --regen-baseline) regen=1 ;;
+    --regen-param-baseline) regen_param=1 ;;
+    --root) shift; root=${1:-}; [ -n "$root" ] || error "--root needs a value" ;;
+    *) ;;
+  esac
+  shift
+done
+work=$(mktemp -d) || error "mktemp failed"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+
+# Validate the final scanner verdict, not just awk's exit status. A missing
+# or zero-count verdict must never grant a clean scan.
+scan() {
+  expected=$1
+  shift
+  rc=0
+  awk -v MODE=ptr "$@" -f "$here/lib/rt-scan.awk" >"$work/report" || rc=$?
+  verdict=$(tail -n 1 "$work/report") || error "cannot read verdict"
+  case "$rc:$verdict" in
+    0:*) printf '%s\n' "$verdict" | grep -Eq "^PASS — $expected" || error "missing positive scanner count" ;;
+    1:FAIL*) ;;
+    2:ERROR*"nothing was checked"*) ;;
+    *) cat "$work/report" >&2; error "scanner failed with status $rc" ;;
+  esac
+  cat "$work/report" || error "cannot read report"
+  return "$rc"
+}
+if [ "$selftest" = 1 ]; then
+  RT_ROOT= scan 'selftest [1-9][0-9]* return, [1-9][0-9]* enforced, [1-9][0-9]* parameter cases' -v SELFTEST=1 </dev/null
+  exit $?
+fi
+RT_ROOT=$root
+export RT_ROOT
+set --
+for d in src/runtime src/compiler src/lib src/app src/os; do
+  [ -d "$root/$d" ] && set -- "$@" "$root/$d"
+done
+[ "$#" -gt 0 ] || error "no source roots"
+# Finish enumeration before scanning so a failed find cannot publish a
+# partial result or regenerate a baseline from a truncated inventory.
+find "$@" -type f \( -name '*.c' -o -name '*.h' -o -name '*.spl' \) >"$work/files" || error "source enumeration failed"
+[ -s "$work/files" ] || error "empty source inventory"
+while IFS= read -r path; do
+  [ -f "$path" ] && [ -r "$path" ] || error "unreadable source: $path"
+done <"$work/files"
+scan '[1-9][0-9]* edge[(]s[)] ' -v REGEN="$regen" -v REGEN_PARAM="$regen_param" <"$work/files"

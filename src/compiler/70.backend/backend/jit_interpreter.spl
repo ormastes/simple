@@ -1,0 +1,1061 @@
+#![allow(primitive_api)]
+# JIT-Enabled Interpreter Backend - Hybrid Interpreter with JIT Compilation
+# (COMPILED-ONLY — requires generics, traits, Result<>)
+#
+# This module implements a hybrid interpreter that can:
+# 1. Use JIT compilation (Cranelift/LLVM) for hot functions
+# 2. Fall back to tree-walking for complex/dynamic code with a negative cache
+# 3. Share backend infrastructure with the compiler
+#
+# Architecture:
+# - Hot path: Compile HIR → MIR → native code (via ExecutionManager)
+# - Cold/fallback path: Reusable InterpreterBackendImpl + negative `jit_failed` cache
+
+use compiler.hir.hir.*
+use compiler.mir.mir.*
+use compiler.mir.mir_types.{MirType}
+use compiler.backend.backend_types.*
+use compiler.backend.backend_types.{BackendResult, BackendError, Value}
+use compiler.backend.env.{EvalContext, Environment, register_jit_dispatch_fn}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_calls.{interp_build_module_index}
+use compiler.interp.execution.mod.{LocalExecutionManager, get_jit_backend}
+use compiler.mir.mir_lowering.MirLowering
+use compiler.mir.mir_serialization.serialize_mir_function
+use compiler.backend.backend_helpers.{get_effective_backend_name}
+use compiler.backend.mir_target_context_provider.{backend_mir_target_context}
+use compiler.common.mir_target_context.{MirTargetContext}
+use compiler.hir.hir_types.{HirModule, HirSymbol, HirType, HirTypeKind}  # explicit: a glob is not an import-origin for surface projection
+use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirEnum, HirClass, HirTrait, HirImpl, HirExpr, HirStmt}
+
+# ============================================================================
+# JIT Interpreter Configuration
+# ============================================================================
+
+pub enum JitMode:
+    """JIT compilation mode."""
+    Auto                    # Auto-select (JIT when possible, interpret fallback)
+    AlwaysJit               # Always use JIT (error if not possible)
+    AlwaysInterpret         # Never use JIT (pure tree-walking)
+    Hybrid                  # Smart hybrid (JIT hot paths, interpret cold)
+
+pub struct JitInterpreterConfig:
+    """Configuration for JIT-enabled interpreter."""
+    mode: JitMode
+    backend: text          # "auto", "cranelift", "llvm"
+    jit_threshold: i32     # Function call count before JIT compilation
+    verbose: bool
+
+impl JitInterpreterConfig:
+    pub static fn default() -> JitInterpreterConfig:
+        """Create default configuration (auto mode, auto backend)."""
+        JitInterpreterConfig(
+            mode: JitMode.Auto,
+            backend: "auto",
+            jit_threshold: 10,
+            verbose: false
+        )
+
+    pub static fn auto_jit() -> JitInterpreterConfig:
+        """Auto JIT mode - compile when possible, interpret otherwise."""
+        JitInterpreterConfig(
+            mode: JitMode.Auto,
+            backend: "auto",
+            jit_threshold: 1,
+            verbose: false
+        )
+
+    pub static fn hybrid(threshold: i32) -> JitInterpreterConfig:
+        """Hybrid mode - JIT compile after `threshold` calls, interpret cold/failed."""
+        JitInterpreterConfig(
+            mode: JitMode.Hybrid,
+            backend: "auto",
+            jit_threshold: threshold,
+            verbose: false
+        )
+
+    pub static fn always_jit() -> JitInterpreterConfig:
+        """Always JIT - error if compilation fails."""
+        JitInterpreterConfig(
+            mode: JitMode.AlwaysJit,
+            backend: "auto",
+            jit_threshold: 0,
+            verbose: false
+        )
+
+    pub static fn interpret_only() -> JitInterpreterConfig:
+        """Never JIT - pure tree-walking interpreter."""
+        JitInterpreterConfig(
+            mode: JitMode.AlwaysInterpret,
+            backend: "auto",
+            jit_threshold: 999999,
+            verbose: false
+        )
+
+fn _mir_return_type_name(ret_type: MirType) -> text:
+    match ret_type.kind:
+        case I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64: "i64"
+        case F32 | F64: "f64"
+        case Bool: "bool"
+        case Char: "char"
+        case Unit | Nil: "unit"
+        case _: "i64"
+
+fn _ret_type_kind_code(ret_type: text) -> i64:
+    """Map return type name to integer kind tag (1=i64, 2=f64, 3=bool, 4=text, 5=char, 6=unit/nil)."""
+    match ret_type:
+        case "i64" | "int": 1
+        case "f64" | "float": 2
+        case "bool": 3
+        case "text" | "string": 4
+        case "char": 5
+        case "nil" | "()" | "unit": 6
+        case _: 1
+
+# ============================================================================
+# JIT Interpreter Backend Implementation
+# ============================================================================
+
+pub struct JitInterpreterBackend:
+    """Hybrid interpreter backend with JIT compilation and negative caching.
+
+    Strategy:
+    1. Start with tree-walking interpretation via reusable `self.interp`
+    2. Count function calls
+    3. When threshold reached, try to JIT compile the function at most once
+    4. Subsequent calls use JIT-compiled code when available
+    5. Cache failed functions in `jit_failed` in Auto/Hybrid modes so repeated
+       calls skip recompilation (`compile_attempts == 1`)
+    """
+    config: JitInterpreterConfig
+    exec_manager: LocalExecutionManager?
+    call_counts: Dict<text, i32>      # Function name → call count
+    jit_compiled: Set<text>           # Functions that are JIT-compiled
+    jit_failed: Dict<text, text>      # Negative cache: fn_name → failure reason
+    jit_ret_kinds: Dict<text, i64>    # Cached return kind tags (1..6) for JIT-compiled fns
+    compile_attempts: i64             # Number of JIT compilation attempts
+    fallback_calls: i64               # Number of calls routed to interpreter fallback
+    interp: InterpreterBackendImpl    # Reusable tree-walking fallback backend
+    jit_cfg_winners_cache: Dict<text, Dict<i64, i64>>
+    jit_cfg_error_cache: Dict<text, text>
+    jit_prescan_cache: Dict<text, MirLowering>
+    module_prescans: i64
+
+val _JIT_HASH_M1: i64 = 16777619
+val _JIT_HASH_M2: i64 = 65599
+
+fn _jit_hash_step(h: i64, x: i64, mult: i64) -> i64:
+    val lo = x & 0xFFFFFFFF
+    val hi = (x >> 32) & 0xFFFFFFFF
+    val h1 = ((h * mult) + lo + 1) & 0x7FFFFFFF
+    ((h1 * mult) + hi + 17) & 0x7FFFFFFF
+
+fn _jit_hash_text(h: i64, s: text, mult: i64) -> i64:
+    val blen = s.byte_len()
+    var acc = ((h * mult) + blen + 1) & 0x7FFFFFFF
+    var bi: i64 = 0
+    while bi < blen:
+        acc = ((acc * mult) + (s.byte_at(bi) as i64) + 17) & 0x7FFFFFFF
+        bi = bi + 1
+    acc
+
+fn _jit_hash_text_pair(h1: i64, h2: i64, s: text) -> (i64, i64):
+    val blen = s.byte_len()
+    var a1 = ((h1 * _JIT_HASH_M1) + blen + 1) & 0x7FFFFFFF
+    var a2 = ((h2 * _JIT_HASH_M2) + blen + 1) & 0x7FFFFFFF
+    var bi: i64 = 0
+    while bi < blen:
+        val b = s.byte_at(bi) as i64
+        a1 = ((a1 * _JIT_HASH_M1) + b + 17) & 0x7FFFFFFF
+        a2 = ((a2 * _JIT_HASH_M2) + b + 17) & 0x7FFFFFFF
+        bi = bi + 1
+    (a1, a2)
+
+fn _jit_hash_text_list(h: i64, items: [text], mult: i64) -> i64:
+    var acc = _jit_hash_step(h, items.len(), mult)
+    for item in items:
+        acc = _jit_hash_text(acc, item, mult)
+    acc
+
+fn _jit_hash_hir_type_list(h: i64, tys: [HirType], mult: i64) -> i64:
+    var acc = _jit_hash_step(h, tys.len(), mult)
+    for t in tys:
+        acc = _jit_hash_hir_type(acc, t, mult)
+    acc
+
+fn _jit_hash_hir_type(h: i64, ty: HirType, mult: i64) -> i64:
+    match ty.kind:
+        case HirTypeKind.Int(bits, signed):
+            var acc = _jit_hash_step(h, 101, mult)
+            acc = _jit_hash_step(acc, bits, mult)
+            _jit_hash_step(acc, if signed: 1 else: 0, mult)
+        case HirTypeKind.Float(bits):
+            var acc = _jit_hash_step(h, 102, mult)
+            _jit_hash_step(acc, bits, mult)
+        case HirTypeKind.Bool: _jit_hash_step(h, 103, mult)
+        case HirTypeKind.Char: _jit_hash_step(h, 104, mult)
+        case HirTypeKind.Str: _jit_hash_step(h, 105, mult)
+        case HirTypeKind.Unit: _jit_hash_step(h, 106, mult)
+        case HirTypeKind.Tuple(elems):
+            var acc = _jit_hash_step(h, 107, mult)
+            _jit_hash_hir_type_list(acc, elems, mult)
+        case HirTypeKind.Array(elem, size):
+            var acc = _jit_hash_step(h, 108, mult)
+            acc = _jit_hash_step(acc, size ?? -1, mult)
+            _jit_hash_hir_type(acc, elem, mult)
+        case HirTypeKind.Slice(elem):
+            var acc = _jit_hash_step(h, 109, mult)
+            _jit_hash_hir_type(acc, elem, mult)
+        case HirTypeKind.Dict(k, v):
+            var acc = _jit_hash_step(h, 110, mult)
+            acc = _jit_hash_hir_type(acc, k, mult)
+            _jit_hash_hir_type(acc, v, mult)
+        case HirTypeKind.Ref(inner, mut_):
+            var acc = _jit_hash_step(h, 111, mult)
+            acc = _jit_hash_step(acc, if mut_: 1 else: 0, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Ptr(inner, mut_):
+            var acc = _jit_hash_step(h, 112, mult)
+            acc = _jit_hash_step(acc, if mut_: 1 else: 0, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Optional(inner):
+            var acc = _jit_hash_step(h, 113, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Result(ok_t, err_t):
+            var acc = _jit_hash_step(h, 114, mult)
+            acc = _jit_hash_hir_type(acc, ok_t, mult)
+            _jit_hash_hir_type(acc, err_t, mult)
+        case HirTypeKind.Named(sym, args):
+            var acc = _jit_hash_step(h, 115, mult)
+            acc = _jit_hash_step(acc, sym.id, mult)
+            _jit_hash_hir_type_list(acc, args, mult)
+        case HirTypeKind.TypeParam(name, bounds):
+            var acc = _jit_hash_step(h, 116, mult)
+            acc = _jit_hash_text(acc, name, mult)
+            _jit_hash_hir_type_list(acc, bounds, mult)
+        case HirTypeKind.Union(members):
+            var acc = _jit_hash_step(h, 117, mult)
+            _jit_hash_hir_type_list(acc, members, mult)
+        case HirTypeKind.DynTrait(tr):
+            var acc = _jit_hash_step(h, 118, mult)
+            _jit_hash_step(acc, tr.id, mult)
+        case HirTypeKind.Function(ps, ret, _):
+            var acc = _jit_hash_step(h, 119, mult)
+            acc = _jit_hash_hir_type_list(acc, ps, mult)
+            _jit_hash_hir_type(acc, ret, mult)
+        case HirTypeKind.Projection(base, assoc):
+            var acc = _jit_hash_step(h, 120, mult)
+            acc = _jit_hash_text(acc, assoc, mult)
+            _jit_hash_hir_type(acc, base, mult)
+        case HirTypeKind.Isolated(inner):
+            var acc = _jit_hash_step(h, 121, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Infer(id, level):
+            var acc = _jit_hash_step(h, 122, mult)
+            acc = _jit_hash_step(acc, id, mult)
+            _jit_hash_step(acc, level, mult)
+        case HirTypeKind.Error: _jit_hash_step(h, 123, mult)
+        case HirTypeKind.Never: _jit_hash_step(h, 124, mult)
+        case HirTypeKind.Any: _jit_hash_step(h, 125, mult)
+        case HirTypeKind.Tensor(elem, dims, _):
+            var acc = _jit_hash_step(h, 126, mult)
+            acc = _jit_hash_step(acc, dims.len(), mult)
+            _jit_hash_hir_type(acc, elem, mult)
+        case HirTypeKind.Layer(inp, outp):
+            var acc = _jit_hash_step(h, 127, mult)
+            acc = _jit_hash_step(acc, inp.len(), mult)
+            _jit_hash_step(acc, outp.len(), mult)
+        case HirTypeKind.Unique(inner):
+            var acc = _jit_hash_step(h, 128, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Shared(inner):
+            var acc = _jit_hash_step(h, 129, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Weak(inner):
+            var acc = _jit_hash_step(h, 130, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Nil: _jit_hash_step(h, 131, mult)
+        case _: _jit_hash_step(h, 132, mult)
+
+fn _jit_hash_fields(h: i64, fields: [HirField], mult: i64) -> i64:
+    var acc = _jit_hash_step(h, fields.len(), mult)
+    for fld in fields:
+        acc = _jit_hash_text(acc, fld.name, mult)
+        acc = _jit_hash_hir_type(acc, fld.type_, mult)
+        acc = _jit_hash_step(acc, if fld.has_default: 1 else: 0, mult)
+    acc
+
+fn _jit_hash_fn(h: i64, f: HirFunction, mult: i64) -> i64:
+    var acc = _jit_hash_step(h, f.symbol.id, mult)
+    acc = _jit_hash_text(acc, f.name, mult)
+    acc = _jit_hash_step(acc, f.params.len(), mult)
+    for p in f.params:
+        acc = _jit_hash_text(acc, p.name, mult)
+        acc = _jit_hash_hir_type(acc, p.type_, mult)
+    acc = _jit_hash_hir_type(acc, f.return_type, mult)
+    acc = _jit_hash_step(acc, f.cfg_group, mult)
+    acc = _jit_hash_step(acc, f.cfg_arm, mult)
+    _jit_hash_text_list(acc, f.cfg, mult)
+
+fn _jit_hash_enum_variant(h: i64, v: HirVariant, mult: i64) -> i64:
+    var acc = _jit_hash_text(h, v.name, mult)
+    acc = match v.kind:
+        case HirVariantKind.Unit:
+            _jit_hash_step(acc, 201, mult)
+        case HirVariantKind.Tuple(tys):
+            _jit_hash_hir_type_list(_jit_hash_step(acc, 202, mult), tys, mult)
+        case HirVariantKind.Struct(flds):
+            _jit_hash_fields(_jit_hash_step(acc, 203, mult), flds, mult)
+        case _:
+            _jit_hash_step(acc, 204, mult)
+    if v.has_discriminant:
+        acc = _jit_hash_step(acc, 1, mult)
+        acc = match v.discriminant.kind:
+            case HirExprKind.IntLit(val_, _):
+                _jit_hash_step(_jit_hash_step(acc, 210, mult), val_, mult)
+            case _:
+                _jit_hash_step(_jit_hash_step(_jit_hash_step(acc, 211, mult), v.discriminant.span.start, mult), v.discriminant.span.end, mult)
+    else:
+        acc = _jit_hash_step(acc, 0, mult)
+    acc
+
+fn _jit_hash_unordered_keys(h: i64, keys: [text], mult: i64) -> i64:
+    var x: i64 = 0
+    var s: i64 = 0
+    var n: i64 = 0
+    for k in keys:
+        val hk = _jit_hash_text(31, k, mult)
+        x = x xor hk
+        s = (s + hk) & 0x7FFFFFFF
+        n = n + 1
+    _jit_hash_step(_jit_hash_step(_jit_hash_step(h, n, mult), x, mult), s, mult)
+
+fn _jit_module_cache_key(module: HirModule, backend: text) -> text:
+    """Compact structural fingerprint for HirModule prescan caching (zero sorting/stringification)."""
+    var h1: i64 = _jit_hash_text(_jit_hash_text(_jit_hash_text(17, backend, _JIT_HASH_M1), module.name, _JIT_HASH_M1), module.path, _JIT_HASH_M1)
+    var h2: i64 = _jit_hash_text(_jit_hash_text(_jit_hash_text(53, backend, _JIT_HASH_M2), module.name, _JIT_HASH_M2), module.path, _JIT_HASH_M2)
+
+    # Symbols (unordered Dict -> commutative xor+sum combination)
+    var sym_x1: i64 = 0
+    var sym_s1: i64 = 0
+    var sym_x2: i64 = 0
+    var sym_s2: i64 = 0
+    var sym_n: i64 = 0
+    for raw_sym in module.symbols.symbols.values():
+        val sym: HirSymbol = raw_sym
+        val dmod = sym.defining_module ?? ""
+        val p1 = _jit_hash_text_pair(_jit_hash_step(11, sym.id.id, _JIT_HASH_M1), _jit_hash_step(13, sym.id.id, _JIT_HASH_M2), sym.name)
+        val p2 = _jit_hash_text_pair(p1.0, p1.1, dmod)
+        sym_x1 = sym_x1 xor p2.0
+        sym_s1 = (sym_s1 + p2.0) & 0x7FFFFFFF
+        sym_x2 = sym_x2 xor p2.1
+        sym_s2 = (sym_s2 + p2.1) & 0x7FFFFFFF
+        sym_n = sym_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, sym_n, _JIT_HASH_M1), sym_x1, _JIT_HASH_M1), sym_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, sym_n, _JIT_HASH_M2), sym_x2, _JIT_HASH_M2), sym_s2, _JIT_HASH_M2)
+
+    # Functions
+    var fn_x1: i64 = 0
+    var fn_s1: i64 = 0
+    var fn_x2: i64 = 0
+    var fn_s2: i64 = 0
+    var fn_n: i64 = 0
+    for raw_fn in module.functions.values():
+        val f: HirFunction = raw_fn
+        val i1 = _jit_hash_fn(17, f, _JIT_HASH_M1)
+        val i2 = _jit_hash_fn(19, f, _JIT_HASH_M2)
+        fn_x1 = fn_x1 xor i1
+        fn_s1 = (fn_s1 + i1) & 0x7FFFFFFF
+        fn_x2 = fn_x2 xor i2
+        fn_s2 = (fn_s2 + i2) & 0x7FFFFFFF
+        fn_n = fn_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, fn_n, _JIT_HASH_M1), fn_x1, _JIT_HASH_M1), fn_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, fn_n, _JIT_HASH_M2), fn_x2, _JIT_HASH_M2), fn_s2, _JIT_HASH_M2)
+
+    # Structs
+    var st_x1: i64 = 0
+    var st_s1: i64 = 0
+    var st_x2: i64 = 0
+    var st_s2: i64 = 0
+    var st_n: i64 = 0
+    for raw_st in module.structs.values():
+        val s: HirStruct = raw_st
+        var i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_fields(_jit_hash_text(_jit_hash_step(23, s.symbol.id, _JIT_HASH_M1), s.name, _JIT_HASH_M1), s.fields, _JIT_HASH_M1), s.cfg_group, _JIT_HASH_M1), s.cfg_arm, _JIT_HASH_M1), s.cfg, _JIT_HASH_M1)
+        var i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_fields(_jit_hash_text(_jit_hash_step(29, s.symbol.id, _JIT_HASH_M2), s.name, _JIT_HASH_M2), s.fields, _JIT_HASH_M2), s.cfg_group, _JIT_HASH_M2), s.cfg_arm, _JIT_HASH_M2), s.cfg, _JIT_HASH_M2)
+        st_x1 = st_x1 xor i1
+        st_s1 = (st_s1 + i1) & 0x7FFFFFFF
+        st_x2 = st_x2 xor i2
+        st_s2 = (st_s2 + i2) & 0x7FFFFFFF
+        st_n = st_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, st_n, _JIT_HASH_M1), st_x1, _JIT_HASH_M1), st_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, st_n, _JIT_HASH_M2), st_x2, _JIT_HASH_M2), st_s2, _JIT_HASH_M2)
+
+    # Classes
+    var cl_x1: i64 = 0
+    var cl_s1: i64 = 0
+    var cl_x2: i64 = 0
+    var cl_s2: i64 = 0
+    var cl_n: i64 = 0
+    for raw_cl in module.classes.values():
+        val c: HirClass = raw_cl
+        val mkeys = c.methods.keys()
+        var i1 = _jit_hash_fields(_jit_hash_text(_jit_hash_step(31, c.symbol.id, _JIT_HASH_M1), c.name, _JIT_HASH_M1), c.fields, _JIT_HASH_M1)
+        i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_unordered_keys(i1, mkeys, _JIT_HASH_M1), c.cfg_group, _JIT_HASH_M1), c.cfg_arm, _JIT_HASH_M1), c.cfg, _JIT_HASH_M1)
+        var i2 = _jit_hash_fields(_jit_hash_text(_jit_hash_step(37, c.symbol.id, _JIT_HASH_M2), c.name, _JIT_HASH_M2), c.fields, _JIT_HASH_M2)
+        i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_unordered_keys(i2, mkeys, _JIT_HASH_M2), c.cfg_group, _JIT_HASH_M2), c.cfg_arm, _JIT_HASH_M2), c.cfg, _JIT_HASH_M2)
+        cl_x1 = cl_x1 xor i1
+        cl_s1 = (cl_s1 + i1) & 0x7FFFFFFF
+        cl_x2 = cl_x2 xor i2
+        cl_s2 = (cl_s2 + i2) & 0x7FFFFFFF
+        cl_n = cl_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, cl_n, _JIT_HASH_M1), cl_x1, _JIT_HASH_M1), cl_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, cl_n, _JIT_HASH_M2), cl_x2, _JIT_HASH_M2), cl_s2, _JIT_HASH_M2)
+
+    # Enums
+    var en_x1: i64 = 0
+    var en_s1: i64 = 0
+    var en_x2: i64 = 0
+    var en_s2: i64 = 0
+    var en_n: i64 = 0
+    for raw_en in module.enums.values():
+        val e: HirEnum = raw_en
+        var i1 = _jit_hash_text(_jit_hash_text(_jit_hash_step(41, e.symbol.id, _JIT_HASH_M1), e.name, _JIT_HASH_M1), e.runtime_name, _JIT_HASH_M1)
+        var i2 = _jit_hash_text(_jit_hash_text(_jit_hash_step(43, e.symbol.id, _JIT_HASH_M2), e.name, _JIT_HASH_M2), e.runtime_name, _JIT_HASH_M2)
+        i1 = _jit_hash_step(i1, e.variants.len(), _JIT_HASH_M1)
+        i2 = _jit_hash_step(i2, e.variants.len(), _JIT_HASH_M2)
+        for v in e.variants:
+            i1 = _jit_hash_enum_variant(i1, v, _JIT_HASH_M1)
+            i2 = _jit_hash_enum_variant(i2, v, _JIT_HASH_M2)
+        i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(i1, e.cfg_group, _JIT_HASH_M1), e.cfg_arm, _JIT_HASH_M1), e.cfg, _JIT_HASH_M1)
+        i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(i2, e.cfg_group, _JIT_HASH_M2), e.cfg_arm, _JIT_HASH_M2), e.cfg, _JIT_HASH_M2)
+        en_x1 = en_x1 xor i1
+        en_s1 = (en_s1 + i1) & 0x7FFFFFFF
+        en_x2 = en_x2 xor i2
+        en_s2 = (en_s2 + i2) & 0x7FFFFFFF
+        en_n = en_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, en_n, _JIT_HASH_M1), en_x1, _JIT_HASH_M1), en_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, en_n, _JIT_HASH_M2), en_x2, _JIT_HASH_M2), en_s2, _JIT_HASH_M2)
+
+    # Traits
+    var tr_x1: i64 = 0
+    var tr_s1: i64 = 0
+    var tr_x2: i64 = 0
+    var tr_s2: i64 = 0
+    var tr_n: i64 = 0
+    for raw_tr in module.traits.values():
+        val t: HirTrait = raw_tr
+        var i1 = _jit_hash_step(_jit_hash_text(_jit_hash_step(47, t.symbol.id, _JIT_HASH_M1), t.name, _JIT_HASH_M1), t.methods.len(), _JIT_HASH_M1)
+        var i2 = _jit_hash_step(_jit_hash_text(_jit_hash_step(53, t.symbol.id, _JIT_HASH_M2), t.name, _JIT_HASH_M2), t.methods.len(), _JIT_HASH_M2)
+        for tm in t.methods:
+            i1 = _jit_hash_fn(i1, tm, _JIT_HASH_M1)
+            i2 = _jit_hash_fn(i2, tm, _JIT_HASH_M2)
+        i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(i1, t.cfg_group, _JIT_HASH_M1), t.cfg_arm, _JIT_HASH_M1), t.cfg, _JIT_HASH_M1)
+        i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(i2, t.cfg_group, _JIT_HASH_M2), t.cfg_arm, _JIT_HASH_M2), t.cfg, _JIT_HASH_M2)
+        tr_x1 = tr_x1 xor i1
+        tr_s1 = (tr_s1 + i1) & 0x7FFFFFFF
+        tr_x2 = tr_x2 xor i2
+        tr_s2 = (tr_s2 + i2) & 0x7FFFFFFF
+        tr_n = tr_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, tr_n, _JIT_HASH_M1), tr_x1, _JIT_HASH_M1), tr_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, tr_n, _JIT_HASH_M2), tr_x2, _JIT_HASH_M2), tr_s2, _JIT_HASH_M2)
+
+    # Constants
+    var co_x1: i64 = 0
+    var co_s1: i64 = 0
+    var co_x2: i64 = 0
+    var co_s2: i64 = 0
+    var co_n: i64 = 0
+    for raw_co in module.constants.values():
+        val k: HirConst = raw_co
+        val i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_hir_type(_jit_hash_text(_jit_hash_step(59, k.symbol.id, _JIT_HASH_M1), k.name, _JIT_HASH_M1), k.type_, _JIT_HASH_M1), k.cfg_group, _JIT_HASH_M1), k.cfg_arm, _JIT_HASH_M1), k.cfg, _JIT_HASH_M1)
+        val i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_hir_type(_jit_hash_text(_jit_hash_step(61, k.symbol.id, _JIT_HASH_M2), k.name, _JIT_HASH_M2), k.type_, _JIT_HASH_M2), k.cfg_group, _JIT_HASH_M2), k.cfg_arm, _JIT_HASH_M2), k.cfg, _JIT_HASH_M2)
+        co_x1 = co_x1 xor i1
+        co_s1 = (co_s1 + i1) & 0x7FFFFFFF
+        co_x2 = co_x2 xor i2
+        co_s2 = (co_s2 + i2) & 0x7FFFFFFF
+        co_n = co_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, co_n, _JIT_HASH_M1), co_x1, _JIT_HASH_M1), co_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, co_n, _JIT_HASH_M2), co_x2, _JIT_HASH_M2), co_s2, _JIT_HASH_M2)
+
+    # Impls (ordered array)
+    h1 = _jit_hash_step(h1, module.impls.len(), _JIT_HASH_M1)
+    h2 = _jit_hash_step(h2, module.impls.len(), _JIT_HASH_M2)
+    for raw_im in module.impls:
+        val im: HirImpl = raw_im
+        val im_keys = im.methods.keys()
+        h1 = _jit_hash_hir_type(h1, im.type_, _JIT_HASH_M1)
+        h2 = _jit_hash_hir_type(h2, im.type_, _JIT_HASH_M2)
+        if im.has_trait_:
+            h1 = _jit_hash_hir_type(_jit_hash_step(h1, 1, _JIT_HASH_M1), im.trait_, _JIT_HASH_M1)
+            h2 = _jit_hash_hir_type(_jit_hash_step(h2, 1, _JIT_HASH_M2), im.trait_, _JIT_HASH_M2)
+        else:
+            h1 = _jit_hash_step(h1, 0, _JIT_HASH_M1)
+            h2 = _jit_hash_step(h2, 0, _JIT_HASH_M2)
+        h1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_unordered_keys(h1, im_keys, _JIT_HASH_M1), im.cfg_group, _JIT_HASH_M1), im.cfg_arm, _JIT_HASH_M1), im.cfg, _JIT_HASH_M1)
+        h2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_unordered_keys(h2, im_keys, _JIT_HASH_M2), im.cfg_group, _JIT_HASH_M2), im.cfg_arm, _JIT_HASH_M2), im.cfg, _JIT_HASH_M2)
+
+    "{backend}|{module.name}|{module.path}|{h1}_{h2}"
+
+fn _jit_clone_dict<K, V>(src: Dict<K, V>) -> Dict<K, V>:
+    if src.len() == 0:
+        return {}
+    var copy: Dict<K, V> = {}
+    for k in src.keys():
+        copy[k] = src[k]
+    copy
+
+fn _seed_lowering_prescan_v1(dst: MirLowering, src: MirLowering) -> MirLowering:
+    # Only clone prescan tables that `lower_function(fn_)` can mutate
+    # (`struct_field_type_name` on struct literals, `enum_payload_struct_names`
+    # on enum payload literals, and `enum_variant_*` only if "Option" was not
+    # seeded). All remaining module-inventory prescan dicts are read-only
+    # during single-function JIT lowering and can be shared safely.
+    var out = dst
+    out.composite_layout_digests = src.composite_layout_digests
+    out.composite_layout_owner_counts = src.composite_layout_owner_counts
+    out.struct_field_order = src.struct_field_order
+    out.struct_field_order_conflict_warned = src.struct_field_order_conflict_warned
+    out.struct_field_has_default = src.struct_field_has_default
+    out.struct_field_default_expr = src.struct_field_default_expr
+    out.class_type_names = src.class_type_names
+    out.struct_field_type_ownership_key = src.struct_field_type_ownership_key
+    out.struct_field_type_name = _jit_clone_dict(src.struct_field_type_name)
+    out.struct_field_type_param = src.struct_field_type_param
+    out.struct_field_over_type_param = src.struct_field_over_type_param
+    out.struct_type_param_names = src.struct_type_param_names
+    out.struct_field_repr_name = src.struct_field_repr_name
+    out.struct_field_hir_type = src.struct_field_hir_type
+    out.struct_bare_layout_owner = src.struct_bare_layout_owner
+    out.struct_identity_layout_key = src.struct_identity_layout_key
+    out.struct_field_array_element_type_name = src.struct_field_array_element_type_name
+    out.struct_field_array_elem_type = src.struct_field_array_elem_type
+    out.result_err_layout_types = src.result_err_layout_types
+    out.fn_return_types = src.fn_return_types
+    out.extern_fn_symbols = src.extern_fn_symbols
+    out.struct_method_syms = src.struct_method_syms
+    out.struct_method_ambiguous = src.struct_method_ambiguous
+    out.struct_method_return_names = src.struct_method_return_names
+    out.struct_method_return_is_array = src.struct_method_return_is_array
+    out.struct_method_return_is_optional = src.struct_method_return_is_optional
+    out.enum_payload_struct_names = _jit_clone_dict(src.enum_payload_struct_names)
+    out.enum_single_payload_types = src.enum_single_payload_types
+    out.enum_variant_payload_types = src.enum_variant_payload_types
+    out.enum_variant_payload_names = src.enum_variant_payload_names
+    out.enum_variant_payload_kind = src.enum_variant_payload_kind
+    out.generic_enum_constructor_owners = src.generic_enum_constructor_owners
+    out.enum_type_param_names = src.enum_type_param_names
+    if src.enum_variant_index.has("Option"):
+        out.enum_variant_index = src.enum_variant_index
+        out.enum_variant_discriminants = src.enum_variant_discriminants
+    else:
+        out.enum_variant_index = _jit_clone_dict(src.enum_variant_index)
+        out.enum_variant_discriminants = _jit_clone_dict(src.enum_variant_discriminants)
+    out.enum_variant_owners = src.enum_variant_owners
+    out.enum_bare_name_collisions = src.enum_bare_name_collisions
+    out.enum_variant_index_q = src.enum_variant_index_q
+    out.enum_variant_discriminants_q = src.enum_variant_discriminants_q
+    out.enum_runtime_id_index_q = src.enum_runtime_id_index_q
+    out.enum_runtime_to_bare = src.enum_runtime_to_bare
+    out.enum_bare_ambiguous = src.enum_bare_ambiguous
+    out.enum_runtime_id_index = src.enum_runtime_id_index
+    out.enum_runtime_id_names = src.enum_runtime_id_names
+    out.callable_link_names = src.callable_link_names
+    out.callable_text_value_abi = src.callable_text_value_abi
+    out.declaration_enum_payload_owner = src.declaration_enum_payload_owner
+    out.rti = src.rti
+    out
+
+impl JitInterpreterBackend:
+    pub static fn new(config: JitInterpreterConfig) -> JitInterpreterBackend:
+        """Create new JIT interpreter backend."""
+        JitInterpreterBackend(
+            config: config,
+            exec_manager: None,
+            call_counts: {},
+            jit_compiled: {},
+            jit_failed: {},
+            jit_ret_kinds: {},
+            compile_attempts: 0,
+            fallback_calls: 0,
+            interp: InterpreterBackendImpl.new(),
+            jit_cfg_winners_cache: {},
+            jit_cfg_error_cache: {},
+            jit_prescan_cache: {},
+            module_prescans: 0
+        )
+
+    pub static fn default() -> JitInterpreterBackend:
+        """Create with default configuration."""
+        JitInterpreterBackend.new(JitInterpreterConfig.default())
+
+    pub me ensure_exec_manager() -> Result<LocalExecutionManager, BackendError>:
+        """Ensure execution manager is initialized and owns a valid handle (`handle > 0`)."""
+        if self.exec_manager.?:
+            val existing = self.exec_manager.unwrap()
+            if existing.is_valid():
+                return Ok(existing)
+            self.exec_manager = None
+            self.jit_compiled = {}
+            self.jit_ret_kinds = {}
+
+        # Create execution manager based on backend config
+        val em = match self.config.backend:
+            case "cranelift": LocalExecutionManager.cranelift()
+            case "llvm": LocalExecutionManager.llvm()
+            case "auto": LocalExecutionManager.auto_select()
+            case _: LocalExecutionManager.auto_select()
+
+        if not em.is_valid():
+            return Err(BackendError.compile_error(
+                "JIT execution manager unavailable for backend '{self.config.backend}'",
+                None
+            ))
+
+        self.exec_manager = Some(em)
+        Ok(em)
+
+    # reason: JIT policy predicate checks function symbol name and returns compilation eligibility boolean
+    # @allow(primitive_api)
+    pub me should_jit_compile(fn_name: text) -> bool:
+        """Check if function should be JIT-compiled."""
+        if self.config.mode == JitMode.AlwaysInterpret:
+            return false
+        if self.jit_compiled.len() > 0 and self.jit_compiled.contains(fn_name):
+            return false
+        match self.config.mode:
+            case AlwaysInterpret:
+                false
+            case AlwaysJit:
+                true
+            case Auto | Hybrid:
+                if self.jit_failed.len() > 0 and self.jit_failed.has(fn_name):
+                    return false
+                # Check call count threshold
+                val count = self.call_counts[fn_name] ?? 0
+                count >= self.config.jit_threshold
+
+    # reason: JIT hotness tracker increments call counter keyed by function symbol name
+    # @allow(primitive_api)
+    pub me record_call(fn_name: text):
+        """Record a function call for JIT threshold tracking (O(1) single dict update)."""
+        val count = (self.call_counts[fn_name] ?? 0) + 1
+        self.call_counts[fn_name] = count
+
+        if self.config.verbose:
+            if self.should_jit_compile(fn_name):
+                print "[jit] Function {fn_name} reached threshold, will JIT compile"
+
+    me _new_seeded_module_lowering(module: HirModule, backend: text) -> (MirLowering, Dict<i64, i64>, text):
+        val cache_key = _jit_module_cache_key(module, backend)
+        val target_context = backend_mir_target_context(backend)
+        val cached_prescan_opt = self.jit_prescan_cache.get(cache_key)
+        if cached_prescan_opt.is_some():
+            val cached_winners_opt = self.jit_cfg_winners_cache.get(cache_key)
+            if cached_winners_opt.is_some():
+                val cached_cfg_err = if self.jit_cfg_error_cache.len() > 0:
+                    self.jit_cfg_error_cache.get(cache_key) ?? ""
+                else:
+                    ""
+                val fresh_lowering = _seed_lowering_prescan_v1(
+                    MirLowering.new_for_target(module.symbols, target_context),
+                    cached_prescan_opt.unwrap())
+                return (fresh_lowering, cached_winners_opt.unwrap(), cached_cfg_err)
+
+        var prescan_lowering = MirLowering.new_for_target(module.symbols, target_context)
+        # Decl-level @cfg: a guard that is off for this target is not compiled (the interpreter owns it).
+        # Cross-kind winners, same as lower_module (a group may mix types and functions).
+        val jit_cfg_winners = prescan_lowering.cfg_group_winners(
+            module.functions.values(), module.classes.values(),
+            module.structs.values(), module.enums.values(),
+            module.traits.values(), module.constants.values(), module.impls)
+        var cfg_err = ""
+        if prescan_lowering.errors.len() > 0:
+            cfg_err = prescan_lowering.errors[0].message
+            self.jit_cfg_error_cache[cache_key] = cfg_err
+            prescan_lowering.errors = []
+        # Registry parity with the AOT lane (driver mir_setup)
+        var jit_registry_modules: Dict<text, HirModule> = {}
+        jit_registry_modules["jit"] = module
+        prescan_lowering.prescan_module_struct_names(jit_registry_modules, "jit")
+        prescan_lowering.register_module_enum_bootstrap_inventory_v1([module])
+        prescan_lowering.register_module_composite_inventory_v1([module])
+        self.jit_cfg_winners_cache[cache_key] = jit_cfg_winners
+        self.jit_prescan_cache[cache_key] = prescan_lowering
+        self.module_prescans = self.module_prescans + 1
+        val fresh_lowering = _seed_lowering_prescan_v1(
+            MirLowering.new_for_target(module.symbols, target_context),
+            prescan_lowering)
+        (fresh_lowering, jit_cfg_winners, cfg_err)
+
+    pub me try_jit_compile(fn_: HirFunction, module: HirModule) -> Result<(), BackendError>:
+        """Try to JIT compile a function.
+
+        In Auto/Hybrid modes, failures in `@cfg` filtering, MIR lowering,
+        execution-manager initialization, or `em.compile` are recorded in
+        `self.jit_failed` so subsequent calls never retry compilation.
+        In AlwaysJit mode, failures surface `Err(BackendError)`.
+        """
+        if self.jit_compiled.contains(fn_.name):
+            return Ok(())  # Already compiled
+
+        if self.config.mode != JitMode.AlwaysJit and self.jit_failed.has(fn_.name):
+            return Ok(())  # Cached negative result
+
+        if not self.should_jit_compile(fn_.name):
+            return Ok(())  # Not ready yet
+
+        self.compile_attempts = self.compile_attempts + 1
+
+        if self.config.verbose:
+            print "[jit] Compiling function: {fn_.name}"
+
+        # Step 1: Lower HIR to MIR (fresh MirLowering seeded from cached module prescan + cfg_winners)
+        val backend = get_effective_backend_name(self.config.backend, false)
+        val (seeded_lowering, jit_cfg_winners, cfg_err) = self._new_seeded_module_lowering(module, backend)
+        var lowering = seeded_lowering
+        if not lowering.decl_cfg_keep(fn_.name, fn_.cfg, fn_.cfg_group, fn_.cfg_arm, jit_cfg_winners):
+            # A malformed guard is an error in every mode, never a silent interpreter fallback.
+            if lowering.errors.len() > 0 or cfg_err != "":
+                val raw_err = if lowering.errors.len() > 0: lowering.errors[0].message else: cfg_err
+                val malformed_msg = "malformed @cfg guard: {raw_err}"
+                self.jit_failed[fn_.name] = malformed_msg
+                return Err(BackendError.compile_error(malformed_msg, Some(fn_.span)))
+            val cfg_msg = "@cfg-disabled function {fn_.name} for this target"
+            if self.config.mode == JitMode.AlwaysJit:
+                return Err(BackendError.compile_error(cfg_msg, Some(fn_.span)))
+            self.jit_failed[fn_.name] = cfg_msg
+            return Ok(())
+        val mir_fn = lowering.lower_function(fn_)
+        val lower_err_msg = if lowering.errors.len() > 0:
+            lowering.errors[0].message
+        elif cfg_err != "":
+            cfg_err
+        else:
+            ""
+
+        if lower_err_msg != "":
+            val full_mir_err = "MIR lowering failed: {lower_err_msg}"
+            if self.config.mode == JitMode.AlwaysJit:
+                return Err(BackendError.compile_error(full_mir_err, Some(fn_.span)))
+            else:
+                self.jit_failed[fn_.name] = full_mir_err
+                if self.config.verbose:
+                    print "[jit] MIR lowering failed for {fn_.name}, will interpret: {lower_err_msg}"
+                return Ok(())
+
+        # Step 2: Serialize MIR to JSON
+        val mir_data = serialize_mir_function(mir_fn)
+
+        if self.config.verbose:
+            print "[jit] Serialized MIR for {fn_.name} ({mir_data.len()} bytes)"
+
+        # Step 3: Get execution manager and compile
+        var em = match self.ensure_exec_manager():
+            case Ok(mgr):
+                mgr
+            case Err(err):
+                if self.config.mode == JitMode.AlwaysJit:
+                    return Err(err)
+                self.jit_failed[fn_.name] = err.message
+                if self.config.verbose:
+                    print "[jit] Execution manager unavailable for {fn_.name}, will interpret: {err.message}"
+                return Ok(())
+
+        val compile_result = em.compile(mir_data)
+
+        match compile_result:
+            case Ok(_):
+                val ret_name = _mir_return_type_name(mir_fn.signature.return_type)
+                em.set_return_type(fn_.name, ret_name)
+                self.jit_ret_kinds[fn_.name] = _ret_type_kind_code(ret_name)
+                self.exec_manager = Some(em)
+                self.jit_compiled = self.jit_compiled.insert(fn_.name)
+                if self.config.verbose:
+                    print "[jit] Successfully compiled: {fn_.name}"
+                Ok(())
+            case Err(msg):
+                val full_compile_err = "JIT compilation failed: {msg}"
+                if self.config.mode == JitMode.AlwaysJit:
+                    Err(BackendError.compile_error(full_compile_err, Some(fn_.span)))
+                else:
+                    self.jit_failed[fn_.name] = full_compile_err
+                    if self.config.verbose:
+                        print "[jit] Compilation failed for {fn_.name}, will interpret: {msg}"
+                    Ok(())
+
+    # reason: JIT dispatch probes compiled symbol by function name and marshals runtime Value arguments
+    # @allow(primitive_api)
+    pub me try_jit_execute(fn_name: text, args: [Value]) -> Option<Result<Value, BackendError>>:
+        """Try to execute via JIT. Returns None if not JIT-compiled."""
+        if not self.exec_manager.? or self.jit_compiled.len() == 0:
+            return None
+        if not self.jit_compiled.contains(fn_name):
+            return None
+
+        val em = self.exec_manager.unwrap()
+        if not em.is_valid():
+            self.exec_manager = None
+            self.jit_compiled = {}
+            self.jit_ret_kinds = {}
+            return None
+
+        # Convert args to i64 array for JIT calling convention
+        var arg_vals: [i64] = []
+        for arg in args:
+            match arg:
+                case Int(i):
+                    arg_vals.push(i)
+                case Float(f):
+                    arg_vals.push(f.to_bits())
+                case Bool(b):
+                    arg_vals.push(if b: 1 else: 0)
+                case String(s):
+                    arg_vals.push(s.ptr_as_i64())
+                case Char(c):
+                    arg_vals.push(c.to_i64())
+                case Nil:
+                    arg_vals.push(0)
+                case Unit:
+                    arg_vals.push(0)
+                case _:
+                    # Complex types (structs, arrays, dicts) fall back to interpretation
+                    return None
+
+        # Execute via JIT
+        val exec_result = em.execute(fn_name, arg_vals)
+        match exec_result:
+            case Ok(result_val):
+                var ret_kind: i64 = 0
+                # rc.75/rc.76 Stage-2/3 bootstrap compat (native_option_method_ignores_dict_get_presence_bit_2026-12-04):
+                # avoid `Dict<text, i64>.get(...)` + `.is_some()`/`.unwrap()` under pre-2026-12-04 producers.
+                if self.jit_ret_kinds.contains_key(fn_name):
+                    ret_kind = self.jit_ret_kinds[fn_name]
+                else:
+                    ret_kind = _ret_type_kind_code(em.get_return_type(fn_name))
+                    self.jit_ret_kinds[fn_name] = ret_kind
+                val result = match ret_kind:
+                    case 1:
+                        backend_value_int_v1(result_val)
+                    case 2:
+                        backend_value_float_v1(f64.from_bits(result_val))
+                    case 3:
+                        backend_value_bool_v1(result_val != 0)
+                    case 4:
+                        val s = text.from_ptr(result_val)
+                        backend_value_string_v1(s)
+                    case 5:
+                        Value.Char(char.from_code_point(result_val))
+                    case 6:
+                        Value.Nil
+                    case _:
+                        backend_value_int_v1(result_val)
+                Some(Ok(result))
+            case Err(msg):
+                Some(Err(BackendError.runtime_error("JIT execution failed: {msg}", None)))
+
+var _jit_backends: [JitInterpreterBackend] = []
+var _jit_backend_active: [i64] = []
+
+fn _jit_register_backend(b: JitInterpreterBackend) -> i64:
+    var i = 0
+    while i < _jit_backend_active.len():
+        if _jit_backend_active[i] == 0:
+            _jit_backend_active[i] = 1
+            _jit_backends[i] = b
+            return i
+        i = i + 1
+    _jit_backend_active.push(1)
+    _jit_backends.push(b)
+    _jit_backends.len() - 1
+
+fn _jit_release_backend(slot: i64) -> JitInterpreterBackend:
+    val b = _jit_backends[slot]
+    _jit_backend_active[slot] = 0
+    b
+
+fn _jit_dispatch_step(slot: i64, fn_: HirFunction, args: [Value], ctx: EvalContext, module: HirModule) -> Result<Value, BackendError>:
+    var b = _jit_backends[slot]
+    b.record_call(fn_.name)
+    if b.config.mode != JitMode.AlwaysInterpret:
+        if b.jit_compiled.len() > 0:
+            val jit_result = b.try_jit_execute(fn_.name, args)
+            if jit_result.?:
+                _jit_backends[slot] = b
+                return jit_result.unwrap()
+        if b.should_jit_compile(fn_.name):
+            match b.try_jit_compile(fn_, module):
+                case Ok(_): ()
+                case Err(e):
+                    _jit_backends[slot] = b
+                    return Err(e)
+            if b.jit_compiled.len() > 0:
+                val jit_result2 = b.try_jit_execute(fn_.name, args)
+                if jit_result2.?:
+                    _jit_backends[slot] = b
+                    return jit_result2.unwrap()
+    if b.config.verbose:
+        print "[jit] Interpreting function: {fn_.name}"
+    b.fallback_calls = b.fallback_calls + 1
+    _jit_backends[slot] = b
+    b.interp.call_hir_function(fn_, args, ctx)
+
+fn _jit_dispatch_trampoline(dispatch_id: i64, fn_: HirFunction, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
+    if dispatch_id < 0 or dispatch_id >= _jit_backends.len():
+        return Err(BackendError.runtime_error("invalid JIT dispatch slot", Some(fn_.span)))
+    _jit_dispatch_step(dispatch_id, fn_, args, ctx, ctx.module)
+
+impl JitInterpreterBackend:
+    # reason: backend trait contract exposes canonical backend identifier text
+    # @allow(primitive_api)
+    pub fn name() -> text:
+        "jit-interpreter"
+
+    pub fn kind() -> BackendKind:
+        match self.config.mode:
+            case AlwaysJit: BackendKind.CraneliftJit
+            case _: BackendKind.Interpreter
+
+    pub fn make_eval_context(module: HirModule) -> EvalContext:
+        """Build a module evaluation context backed by reusable `self.interp`."""
+        val env = Environment.new()
+        val idx = interp_build_module_index(module)
+        env.cache_module_index(module.name, idx)
+        env.register_module(module)
+        for fn_item in module.functions.values():
+            val fn_: HirFunction = fn_item
+            val fv = FunctionValue(symbol: fn_.symbol, name: fn_.name)
+            env.define_global(fn_.name, backend_value_function_v1(fv))
+        EvalContext(
+            env: env,
+            module: module,
+            backend: self.interp,
+            names: idx.names,
+            fn_by_name: idx.fn_by_name,
+            has_fn_index: true,
+            fn_by_id: idx.fn_by_id,
+            has_fn_by_id: true,
+            method_by_key: idx.method_by_key,
+            has_method_index: true,
+            struct_by_name: idx.struct_by_name,
+            class_by_name: idx.class_by_name,
+            has_struct_index: true,
+            scope_owner: idx.scope_owner,
+            scope_unbound: idx.scope_unbound,
+            scope_type_owner: idx.scope_type_owner,
+            scope_type_unbound: idx.scope_type_unbound,
+            strict_mem: false
+        )
+
+    pub me process_module(module: HirModule) -> Result<BackendResult, BackendError>:
+        var main_fn: HirFunction? = None
+        for fn_item in module.functions.values():
+            val fn_: HirFunction = fn_item
+            if fn_.name == "main":
+                main_fn = Some(fn_)
+
+        # Try to JIT compile main function eagerly only in AlwaysJit mode;
+        # cold single-shot Auto/Hybrid scripts defer Cranelift initialization
+        # until hot callees cross threshold.
+        if main_fn.? and self.config.mode == JitMode.AlwaysJit and self.should_jit_compile("main"):
+            self.try_jit_compile(main_fn.unwrap(), module)?
+
+        # Execute main (routing outer and inner HIR calls through JitInterpreterBackend)
+        if main_fn.?:
+            val mfn = main_fn.unwrap()
+            # The interpreter's own entry context: module `val`/`var` bound as
+            # globals, and the synthetic script main armed to write them
+            # (interpreter.spl arm_script_main_v1). Built before the backend
+            # slot is taken so a failing initializer leaves no slot behind.
+            val no_providers: Dict<text, HirModule> = {}
+            val ctx = self.interp.init_hir_eval_context_and_consts_v1(module, no_providers, false)?
+            self.interp.arm_script_main_v1(module, mfn, ctx)
+            val slot = _jit_register_backend(self)
+            register_jit_dispatch_fn(_jit_dispatch_trampoline)
+            ctx.strict_mem = false
+            ctx.has_jit_dispatch = true
+            ctx.jit_dispatch_id = slot
+            val call_res = _jit_dispatch_step(slot, mfn, [], ctx, module)
+            self = _jit_release_backend(slot)
+            match call_res:
+                case Ok(result): Ok(BackendResult.Value(result))
+                case Err(e): Err(e)
+        else:
+            Ok(BackendResult.Unit)
+
+    pub fn process_function(fn_: HirFunction) -> Result<BackendResult, BackendError>:
+        val _ = fn_
+        Ok(BackendResult.Unit)
+
+    pub fn process_class(class_: HirClass) -> Result<BackendResult, BackendError>:
+        val _ = class_
+        Ok(BackendResult.Unit)
+
+    pub fn process_struct(struct_: HirStruct) -> Result<BackendResult, BackendError>:
+        val _ = struct_
+        Ok(BackendResult.Unit)
+
+    pub fn process_enum(enum_: HirEnum) -> Result<BackendResult, BackendError>:
+        val _ = enum_
+        Ok(BackendResult.Unit)
+
+    pub fn process_trait(trait_: HirTrait) -> Result<BackendResult, BackendError>:
+        val _ = trait_
+        Ok(BackendResult.Unit)
+
+    pub fn process_impl(impl_: HirImpl) -> Result<BackendResult, BackendError>:
+        val _ = impl_
+        Ok(BackendResult.Unit)
+
+    pub fn eval_expr(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
+        # Delegate to reusable tree-walking interpreter for expressions
+        self.interp.eval_expr(expr, ctx)
+
+    pub fn exec_stmt(stmt: HirStmt, ctx: EvalContext) -> Result<(), BackendError>:
+        # Delegate to reusable tree-walking interpreter for statements
+        self.interp.exec_stmt(stmt, ctx)
+
+    # reason: backend policy check returns expression admission boolean
+    # @allow(primitive_api)
+    pub fn is_allowed(expr: HirExpr) -> bool:
+        val _ = expr
+        true
+
+    # reason: backend policy check returns statement admission boolean
+    # @allow(primitive_api)
+    pub fn is_allowed_stmt(stmt: HirStmt) -> bool:
+        val _ = stmt
+        true
+
+impl JitInterpreterBackend:
+    pub me call_hir_function(fn_: HirFunction, args: [Value], ctx: EvalContext, module: HirModule) -> Result<Value, BackendError>:
+        """Call a HIR function - try JIT first, fall back to reusable `self.interp`."""
+        # Record call for threshold tracking
+        self.record_call(fn_.name)
+
+        if self.config.mode != JitMode.AlwaysInterpret:
+            # Try JIT execution first
+            if self.jit_compiled.len() > 0:
+                val jit_result = self.try_jit_execute(fn_.name, args)
+                if jit_result.?:
+                    return jit_result.unwrap()
+
+            # Try to JIT compile if threshold reached
+            if self.should_jit_compile(fn_.name):
+                self.try_jit_compile(fn_, module)?
+
+                # Try JIT execution again
+                if self.jit_compiled.len() > 0:
+                    val jit_result2 = self.try_jit_execute(fn_.name, args)
+                    if jit_result2.?:
+                        return jit_result2.unwrap()
+
+        # Fall back to reusable tree-walking interpreter
+        if self.config.verbose:
+            print "[jit] Interpreting function: {fn_.name}"
+
+        self.fallback_calls = self.fallback_calls + 1
+        self.interp.call_hir_function(fn_, args, ctx)
+
+# ============================================================================
+# Exports
+# ============================================================================

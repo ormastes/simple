@@ -1,0 +1,186 @@
+# @cover src/compiler/35.semantics/perf/resolved_data_policy.spl 95%
+"""
+## Purpose and audience
+The resolved data-policy envelope binds a physical layout plan or a collection
+decision to the resolved rule choice, the schema digest and the rule provenance, and
+refuses a plan that contradicts an explicit choice. Readers are compiler authors who
+consume the envelope instead of re-reading rules.
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/35.semantics/coverage/resolved_data_policy_mcdc_spec.spl
+## Compatibility and limitations
+The envelope adds no planner; it only validates and digests what the family owner
+produced, so it never invents a layout or an algorithm.
+## Verification guidance and troubleshooting
+A RED well-formedness scenario names the field that was damaged; a RED digest scenario
+means provenance leaked into the semantic digest.
+"""
+# Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+# @manual_section: Resolved data policy envelope
+
+use std.spec.*
+use std.common.structural.storage_layout.storage_layout_contracts.*
+use compiler.common.data.data_schema_contracts.*
+use compiler.common.data.data_schema_resolver.*
+use compiler.semantics.perf.collection_plan_selection.{CollectionPlanAlgorithm, CollectionPlanDecision}
+use compiler.semantics.perf.resolved_data_policy.*
+
+fn prov(path: text, line: i64) -> DataDeclProvenanceV1:
+    data_decl_provenance_v1(DataDeclOriginV1.Sdn, path, line, "compiler.ast")
+
+fn soa_plan() -> StorageLayoutPlanV1:
+    storage_layout_plan_v1(41, StorageLayoutKind.SoA, 1, 8, false, StorageConversionPolicy.OnDemand, "policy-h", "rule")
+
+fn hash_decision() -> CollectionPlanDecision:
+    CollectionPlanDecision(selected: CollectionPlanAlgorithm.Hash, evidence: "e", reason: "r",
+        linear_rejection: "", hash_rejection: "", ordered_rejection: "")
+
+fn digest(ch: text) -> text:
+    ch.repeat(64)
+
+fn layout_choice(name: text) -> DataPolicyChoiceV1:
+    val rule = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.Node", DataRuleSpecificityV1.ExactSite,
+        DataRuleStrengthV1.Pin, name, false, prov("a.sdn", 1))
+    data_policy_resolve_rules_v1(DataPolicyKindV1.Layout, [rule], "auto").unwrap()
+
+fn collection_choice(name: text) -> DataPolicyChoiceV1:
+    val rule = data_policy_rule_v1(DataPolicyKindV1.Collection, "compiler.resolve.symbols", DataRuleSpecificityV1.ExactSite,
+        DataRuleStrengthV1.Pin, name, false, prov("a.sdn", 1))
+    data_policy_resolve_rules_v1(DataPolicyKindV1.Collection, [rule], "auto").unwrap()
+
+fn layout_policy() -> ResolvedDataPolicyV1:
+    resolved_data_policy_layout_v1("compiler.ast.Node", digest("1"), layout_choice("soa"), soa_plan()).unwrap()
+
+fn collection_policy() -> ResolvedDataPolicyV1:
+    resolved_data_policy_collection_v1("compiler.resolve.symbols", digest("1"), collection_choice("hash"), hash_decision()).unwrap()
+
+describe "Owner tokens":
+    it "names every layout kind and collection algorithm":
+        # @req REQ-ATTR-05
+        step("Ask for the token of each layout kind and each collection algorithm")
+        val layouts = [(StorageLayoutKind.AoS, "aos"), (StorageLayoutKind.SoA, "soa"), (StorageLayoutKind.AoSoA, "aosoa"),
+            (StorageLayoutKind.Grouped, "grouped"), (StorageLayoutKind.Tiled, "tiled"), (StorageLayoutKind.Packed, "packed"),
+            (StorageLayoutKind.FactoredIndex, "factored_index"), (StorageLayoutKind.ExternalFixed, "external_fixed")]
+        val algorithms = [(CollectionPlanAlgorithm.Original, "original"), (CollectionPlanAlgorithm.Linear, "linear"),
+            (CollectionPlanAlgorithm.Hash, "hash"), (CollectionPlanAlgorithm.Ordered, "ordered")]
+        step("Verify the tokens match the rule vocabulary")
+        # @capture(exec): token per kind
+        for pair in layouts:
+            expect(resolved_layout_token_v1(pair.0)).to_equal(pair.1)
+        for pair in algorithms:
+            expect(resolved_collection_token_v1(pair.0)).to_equal(pair.1)
+
+describe "Layout envelope":
+    it "refuses a missing subject, a bad schema digest, a collection choice and a malformed plan":
+        # @req REQ-ATTR-05
+        step("Compose with each wrong input")
+        val no_subject = resolved_data_policy_layout_v1("", digest("1"), layout_choice("soa"), soa_plan())
+        val short_digest = resolved_data_policy_layout_v1("s", "abc", layout_choice("soa"), soa_plan())
+        val wrong_kind = resolved_data_policy_layout_v1("s", digest("1"), collection_choice("hash"), soa_plan())
+        val bad_plan = storage_layout_plan_v1(41, StorageLayoutKind.SoA, 4, 8, false, StorageConversionPolicy.OnDemand, "policy-h", "rule")
+        val malformed = resolved_data_policy_layout_v1("s", digest("1"), layout_choice("soa"), bad_plan)
+        val contradicts = resolved_data_policy_layout_v1("s", digest("1"), layout_choice("aos"), soa_plan())
+        step("Verify each message")
+        # @capture(exec): refusal message per input
+        expect(no_subject.unwrap_err()).to_contain("subject")
+        expect(short_digest.unwrap_err()).to_contain("64-hex")
+        expect(wrong_kind.unwrap_err()).to_contain("not a layout policy")
+        expect(malformed.unwrap_err()).to_contain("not well formed")
+        expect(contradicts.unwrap_err()).to_contain("contradicts")
+
+    it "keeps provenance out of the semantic digest and sorts the receipt":
+        # @req REQ-ATTR-05
+        step("Compose the same choice from two provenance sets in opposite order and from different paths")
+        val first = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.Node", DataRuleSpecificityV1.ExactSite,
+            DataRuleStrengthV1.Hint, "soa", false, prov("a.sdn", 1))
+        val second = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.Node", DataRuleSpecificityV1.Module,
+            DataRuleStrengthV1.Hint, "soa", false, prov("b.sdn", 2))
+        val forward = data_policy_resolve_rules_v1(DataPolicyKindV1.Layout, [first, second], "auto").unwrap()
+        val backward = data_policy_resolve_rules_v1(DataPolicyKindV1.Layout, [second, first], "auto").unwrap()
+        val a = resolved_data_policy_layout_v1("compiler.ast.Node", digest("1"), forward, soa_plan()).unwrap()
+        val b = resolved_data_policy_layout_v1("compiler.ast.Node", digest("1"), backward, soa_plan()).unwrap()
+        val other_schema = resolved_data_policy_layout_v1("compiler.ast.Node", digest("2"), forward, soa_plan()).unwrap()
+        step("Verify equal receipts for equal sets, equal identity, and a schema change that forks identity")
+        # @capture(exec): digests
+        expect(resolved_provenance_receipt_v1(forward)).to_equal(resolved_provenance_receipt_v1(backward))  # oracle: order of rules does not change the receipt
+        expect(a.resolved_policy_digest).to_equal(b.resolved_policy_digest)
+        expect(a.resolved_policy_digest).to_not_equal(other_schema.resolved_policy_digest)
+        expect(a.provenance_receipt_digest.len()).to_equal(64)  # oracle: SHA-256 lower hex
+
+    it "sorts provenance entries that arrive in descending order":
+        # @req REQ-ATTR-05
+        step("Build a receipt from three provenances given from the highest path to the lowest")
+        val base = layout_choice("soa")
+        var descending = base
+        descending.provenances = [prov("c.sdn", 3), prov("b.sdn", 2), prov("a.sdn", 1)]
+        var ascending = base
+        ascending.provenances = [prov("a.sdn", 1), prov("b.sdn", 2), prov("c.sdn", 3)]
+        step("Verify the receipt does not depend on the order")
+        # @capture(exec): receipts
+        expect(resolved_provenance_receipt_v1(descending)).to_equal(resolved_provenance_receipt_v1(ascending))  # oracle: entries are sorted before hashing
+
+describe "Collection envelope":
+    it "refuses a missing subject, a bad digest, a layout choice and a contradicting decision":
+        # @req REQ-ATTR-05
+        step("Compose with each wrong input")
+        val no_subject = resolved_data_policy_collection_v1("", digest("1"), collection_choice("hash"), hash_decision())
+        val short_digest = resolved_data_policy_collection_v1("s", "abc", collection_choice("hash"), hash_decision())
+        val wrong_kind = resolved_data_policy_collection_v1("s", digest("1"), layout_choice("soa"), hash_decision())
+        val contradicts = resolved_data_policy_collection_v1("s", digest("1"), collection_choice("linear"), hash_decision())
+        val auto = data_policy_resolve_rules_v1(DataPolicyKindV1.Collection, [], "auto").unwrap()
+        val admitted = resolved_data_policy_collection_v1("s", digest("1"), auto, hash_decision())
+        step("Verify each message and that auto admits any decision")
+        # @capture(exec): refusal message per input
+        expect(no_subject.unwrap_err()).to_contain("subject")
+        expect(short_digest.unwrap_err()).to_contain("64-hex")
+        expect(wrong_kind.unwrap_err()).to_contain("not a collection policy")
+        expect(contradicts.unwrap_err()).to_contain("contradicts")
+        expect(admitted.is_ok()).to_be(true)
+
+describe "Envelope well-formedness":
+    it "accepts a freshly composed layout and collection envelope":
+        # @req REQ-ATTR-05
+        step("Check both envelopes")
+        step("Verify both are well formed")
+        # @capture(exec): verdict per envelope
+        expect(resolved_data_policy_well_formed_v1(layout_policy())).to_be(true)
+        expect(resolved_data_policy_well_formed_v1(collection_policy())).to_be(true)
+
+    it "rejects each damaged field":
+        # @req REQ-ATTR-05
+        step("Damage the contract version, subject, three digests and the kind pairing, one at a time")
+        var version = layout_policy()
+        version.contract_version = 2
+        var subject = layout_policy()
+        subject.subject = ""
+        var schema = layout_policy()
+        schema.schema_digest = "abc"
+        var resolved = layout_policy()
+        resolved.resolved_policy_digest = "abc"
+        var receipt = layout_policy()
+        receipt.provenance_receipt_digest = "abc"
+        var kind = layout_policy()
+        kind.policy_kind = DataPolicyKindV1.Collection
+        step("Verify every one is rejected")
+        # @capture(exec): verdict per damaged field
+        for policy in [version, subject, schema, resolved, receipt, kind]:
+            expect(resolved_data_policy_well_formed_v1(policy)).to_be(false)
+
+    it "rejects a slot that does not match the policy kind":
+        # @req REQ-ATTR-05
+        step("Remove the layout slot, add a collection slot to a layout, remove the collection slot, add a layout slot to a collection, and break the plan")
+        var no_layout = layout_policy()
+        no_layout.layout = None
+        var layout_with_collection = layout_policy()
+        layout_with_collection.collection = Some(hash_decision())
+        var no_collection = collection_policy()
+        no_collection.collection = None
+        var collection_with_layout = collection_policy()
+        collection_with_layout.layout = Some(soa_plan())
+        var broken_plan = layout_policy()
+        broken_plan.layout = Some(storage_layout_plan_v1(41, StorageLayoutKind.SoA, 4, 8, false, StorageConversionPolicy.OnDemand, "policy-h", "rule"))
+        step("Verify every one is rejected")
+        # @capture(exec): verdict per mismatched slot
+        for policy in [no_layout, layout_with_collection, no_collection, collection_with_layout, broken_plan]:
+            expect(resolved_data_policy_well_formed_v1(policy)).to_be(false)

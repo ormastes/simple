@@ -1,0 +1,80 @@
+# Ruling A (2026-12-15): parameter 0 of a free, non-static `me` function is its
+# receiver by POSITION, whatever it is named. Self-hosted backend interpreter.
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# doc/08_tracking/bug/backend_interp_free_me_receiver_not_named_self_2026-12-15.md
+
+use std.spec.{describe, it, expect, fail}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.backend_types.{Value}
+use compiler.hir.hir.*
+use compiler.common.diagnostics.span.{Span}
+
+fn positional_setter(receiver_name: text, is_method: bool) -> HirFunction:
+    val span = Span.default()
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    val recv_var = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 2), receiver_name), has_type_: false, type_: ty, span: span)
+    val field = HirExpr(kind: HirExprKind.Field(recv_var, "n", None), has_type_: false, type_: ty, span: span)
+    val seven = HirExpr(kind: HirExprKind.IntLit(7, None), has_type_: false, type_: ty, span: span)
+    val nil_value = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: ty, span: span)
+    HirFunction(
+        symbol: SymbolId(id: 3), name: "bump", type_params: [],
+        params: [HirParam(symbol: SymbolId(id: 2), name: receiver_name, type_: ty, has_default: false, default: nil_value, span: span, is_mutable: false)],
+        return_type: ty, body: HirBlock(stmts: [HirStmt(kind: HirStmtKind.Assign(field, None, seven), span: span)], has: true, value: seven, span: span),
+        effects: [], visibility: Visibility.Public, is_async: false, is_static: false, is_public: true, is_method: is_method,
+        is_mutable: true, is_const: false, is_extern: false, func_attr: FunctionAttr.default(), has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: span, is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false
+    )
+
+fn positional_ctx(backend: InterpreterBackendImpl) -> EvalContext:
+    val hir = HirModule(name: "receiver_positional", path: "receiver_positional.spl", imports: [], exports: [],
+        domain_blocks: [], symbols: SymbolTable.new(), functions: {},
+        gpu_function_targets: {}, gpu_function_backend_orders: {}, classes: {},
+        structs: {}, enums: {}, bitfields: {}, traits: {}, impls: [], constants: {},
+        static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [],
+        mock_decls: [], types: [])
+    EvalContext(env: Environment.new(), module: hir, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+
+describe "free me receiver by position (self-hosted backend)":
+    it "gates copy-out on a free me function whose receiver is not named self":
+        expect(interp_fn_has_copyout_param(positional_setter("w", false))).to_equal(true)
+
+    it "writes a store through a receiver named w back to the caller":
+        val span = Span.default()
+        val ty = HirType(kind: HirTypeKind.Unit, span: span)
+        val caller = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 1), "owner"), has_type_: false, type_: ty, span: span)
+        val backend = InterpreterBackendImpl.new()
+        val ctx = positional_ctx(backend)
+        val original = Value.Struct("W", {"n": Value.Int(0)})
+        ctx.env.define("owner", original)
+        val depth = backend.copyout_begin(ctx)
+        val result = backend.call_hir_function(positional_setter("w", false), [original], ctx)
+        val args = [HirCallArg(has_name: false, name: "", value: caller, span: span)]
+        val finished = backend.copyout_finish(result, false, caller, args, depth, ctx, span)
+        # A match, not to_equal(Ok(..)): stage2_result_equality_always_false_2026-12-15.
+        match finished:
+            case Ok(Value.Int(n)): expect(n).to_equal(7)
+            case Ok(_): fail("free me call returned a non-int value")
+            case Err(error): fail("free me call failed: " + error.message)
+        expect(ctx.env.lookup("owner")).to_equal(Some(Value.Struct("W", {"n": Value.Int(7)})))
+
+    it "keeps a method's receiver keyed on self, not on its first parameter":
+        # HIR always puts the receiver of a method at params[0] named self/me;
+        # a method whose params[0] has another name is an ordinary parameter.
+        val fn_ = positional_setter("item", true)
+        val span = Span.default()
+        val ty = HirType(kind: HirTypeKind.Unit, span: span)
+        val caller = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 1), "owner"), has_type_: false, type_: ty, span: span)
+        val backend = InterpreterBackendImpl.new()
+        val ctx = positional_ctx(backend)
+        val original = Value.Struct("W", {"n": Value.Int(0)})
+        ctx.env.define("owner", original)
+        val depth = backend.copyout_begin(ctx)
+        val result = backend.call_hir_function(fn_, [original], ctx)
+        val args = [HirCallArg(has_name: false, name: "", value: caller, span: span)]
+        match backend.copyout_finish(result, false, caller, args, depth, ctx, span):
+            case Ok(_): ()
+            case Err(error): fail("method call failed: " + error.message)
+        expect(ctx.env.lookup("owner")).to_equal(Some(original))

@@ -1,0 +1,236 @@
+# Transient allocation identities for the Linux AArch64 pure runtime.
+# Every recorded allocation must claim before physical free. Drain callers
+# supply the ledger's exact generation; direct frees may claim by address.
+# Keep a claimed record until physical free finishes. A newly allocated
+# object may reuse the address before the old completion removes that record.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate raw metadata storage without entering runtime allocation tracking", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, bytes: u64) -> *mut u8
+@unsafe(reason: "release only private raw metadata backing", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "read one aligned field of the lock-owned allocation identity table", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "write one aligned field of the lock-owned allocation identity table", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+extern fn core_runtime_metadata_publish_process_origin_v1() -> bool
+extern fn core_runtime_metadata_require_original_process_v1()
+extern fn core_runtime_metadata_lock_v1(slot: i64) -> bool
+@unsafe(reason: "release allocator metadata only after acquiring it", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_metadata_unlock_v1(slot: i64) -> bool
+@unsafe(reason: "fail closed when the lock owner cannot release a metadata critical section", capabilities: [ffi])
+extern fn _exit(code: i32)
+
+val ALLOCATION_GENERATION_STRIDE = 16
+val ALLOCATION_GENERATION_TOMBSTONE = 1
+val ALLOCATION_GENERATION_LIMIT = 9223372036854775807
+var allocation_generation_next: i64 = 0
+var allocation_generation_items: i64 = 0
+var allocation_generation_cap: i64 = 0
+var allocation_generation_live: i64 = 0
+var allocation_generation_occupied: i64 = 0
+var allocation_generation_published = false
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_allocation_generation_ready_v1() -> bool:
+    if allocation_generation_published:
+        core_runtime_metadata_require_original_process_v1()
+    allocation_generation_published
+
+# Metadata locks can be ready while the runtime is still in its single-thread
+# startup path. Only the completed ownership coordinator publishes this mode.
+@unsafe(reason: "publish before workers or fork and only after TLS and all required owners have initialized", capabilities: [ffi])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_allocation_generation_publish_v1() -> bool:
+    if not core_runtime_metadata_publish_process_origin_v1():
+        return false
+    allocation_generation_published = true
+    true
+
+fn allocation_generation_valid_address(address: i64) -> bool:
+    address >= 4096 and (address & 7) == 0
+
+# Return the matching record, or the first insertable record for an absent
+# address. Empty slots end the search; tombstones do not.
+@representation_boundary(kind: "layout", reason: "probe the caller-locked aligned identity records without returning raw storage", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn allocation_generation_find(items: i64, cap: i64, address: i64) -> i64:
+    val mask = cap - 1
+    var slot = ((address >> 3) ^ (address >> 17) ^ (address >> 31)) & mask
+    var first_deleted = -1
+    var observed = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        while observed < cap:
+            val offset = slot * ALLOCATION_GENERATION_STRIDE
+            val key = spl_load_i64(items, offset)
+            if key == address: return offset
+            if key == 0:
+                return if first_deleted >= 0: first_deleted else: offset
+            if key == ALLOCATION_GENERATION_TOMBSTONE and first_deleted < 0:
+                first_deleted = offset
+            slot = (slot + 1) & mask
+            observed = observed + 1
+    first_deleted
+
+@representation_boundary(kind: "layout", reason: "copy live and claimed records before publishing and retiring table storage", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn allocation_generation_rebuild(cap: i64) -> bool:
+    if cap < 1 or cap > ALLOCATION_GENERATION_LIMIT / ALLOCATION_GENERATION_STRIDE:
+        return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val next = calloc(cap as u64, ALLOCATION_GENERATION_STRIDE as u64) as i64
+        if next == 0: return false
+        val old = allocation_generation_items
+        var slot = 0
+        while slot < allocation_generation_cap:
+            val offset = slot * ALLOCATION_GENERATION_STRIDE
+            val address = spl_load_i64(old, offset)
+            if address > ALLOCATION_GENERATION_TOMBSTONE:
+                val target = allocation_generation_find(next, cap, address)
+                if target < 0:
+                    free(next as *mut u8)
+                    return false
+                spl_store_i64(next, target, address)
+                spl_store_i64(next, target + 8, spl_load_i64(old, offset + 8))
+            slot = slot + 1
+        allocation_generation_items = next
+        allocation_generation_cap = cap
+        allocation_generation_occupied = allocation_generation_live
+        if old != 0: free(old as *mut u8)
+    true
+
+@representation_boundary(kind: "layout", reason: "publish a positive identity in the locked address table", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn allocation_generation_register_locked(address: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if allocation_generation_cap > 0:
+            val offset = allocation_generation_find(allocation_generation_items, allocation_generation_cap, address)
+            if offset >= 0 and spl_load_i64(allocation_generation_items, offset) == address:
+                val current = spl_load_i64(allocation_generation_items, offset + 8)
+                if current > 0: return current
+                if allocation_generation_next == ALLOCATION_GENERATION_LIMIT: return 0
+                allocation_generation_next = allocation_generation_next + 1
+                spl_store_i64(allocation_generation_items, offset + 8, allocation_generation_next)
+                return allocation_generation_next
+        if allocation_generation_next == ALLOCATION_GENERATION_LIMIT: return 0
+        if allocation_generation_cap == 0:
+            if not allocation_generation_rebuild(16): return 0
+        elif allocation_generation_occupied >= allocation_generation_cap - allocation_generation_cap / 4:
+            var replacement = allocation_generation_cap
+            if allocation_generation_live >= allocation_generation_cap / 2:
+                if replacement > ALLOCATION_GENERATION_LIMIT / 2: return 0
+                replacement = replacement * 2
+            if not allocation_generation_rebuild(replacement): return 0
+        val offset = allocation_generation_find(allocation_generation_items, allocation_generation_cap, address)
+        if offset < 0: return 0
+        if spl_load_i64(allocation_generation_items, offset) == 0:
+            allocation_generation_occupied = allocation_generation_occupied + 1
+        allocation_generation_live = allocation_generation_live + 1
+        allocation_generation_next = allocation_generation_next + 1
+        spl_store_i64(allocation_generation_items, offset, address)
+        spl_store_i64(allocation_generation_items, offset + 8, allocation_generation_next)
+        return allocation_generation_next
+
+@representation_boundary(kind: "layout", reason: "validate the matched address before looking up its existing generation", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn allocation_generation_lookup_locked(address: i64) -> i64:
+    if allocation_generation_cap == 0: return -1
+    val offset = allocation_generation_find(allocation_generation_items, allocation_generation_cap, address)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if offset < 0 or spl_load_i64(allocation_generation_items, offset) != address: return -1
+    offset
+
+# Re-noting a live allocation returns its current generation. Replacing a
+# claimed record requires fresh storage allocated after the prior owner freed it.
+@unsafe(reason: "this invocation owns a freshly allocated or already tracked live object", capabilities: [ffi, raw_ptr])
+@representation_boundary(kind: "layout", reason: "serialize generation publication with the allocator metadata owner", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+pub fn core_runtime_allocation_generation_register_v1(address: i64) -> i64:
+    if not allocation_generation_valid_address(address) or not core_runtime_metadata_lock_v1(0): return 0
+    val generation = allocation_generation_register_locked(address)
+    unsafe(capabilities: [ffi]):
+        if not core_runtime_metadata_unlock_v1(0): _exit(127)
+    generation
+
+fn allocation_generation_live_locked(address: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val offset = allocation_generation_lookup_locked(address)
+        if offset >= 0:
+            val generation = spl_load_i64(allocation_generation_items, offset + 8)
+            if generation > 0: return generation
+    return 0
+
+# A family owner already holding slot zero can validate and mutate a header
+# atomically. Claimed (negative), absent and untracked identities never match.
+@unsafe(reason: "caller must hold metadata slot zero across validation and publication", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_allocation_generation_matches_locked_v1(address: i64, expected: i64) -> bool:
+    if expected <= 0 or not allocation_generation_valid_address(address): return false
+    return allocation_generation_live_locked(address) == expected
+
+# Ledger admission borrows an existing identity. It must not resurrect a
+# claimed entry by calling register to find its generation.
+@representation_boundary(kind: "layout", reason: "read a live generation while holding the allocation metadata lock", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "observe an identity only while the caller holds the allocation live", capabilities: [ffi, raw_ptr])
+pub fn core_runtime_allocation_generation_live_v1(address: i64) -> i64:
+    if not allocation_generation_valid_address(address) or not core_runtime_metadata_lock_v1(0): return 0
+    val live = allocation_generation_live_locked(address)
+    unsafe(capabilities: [ffi]):
+        if not core_runtime_metadata_unlock_v1(0): _exit(127)
+    live
+
+# Positive grants a tracked claim. Zero permits a direct free of an
+# untracked address to its exclusive direct owner. -1 refuses a stale,
+# invalid, or already claimed free.
+@unsafe(reason: "claim before freeing, with an exact generation for ledger-driven reclamation", capabilities: [ffi, raw_ptr])
+@representation_boundary(kind: "layout", reason: "claim the still-live generation before allowing physical free", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+pub fn core_runtime_allocation_generation_claim_v1(address: i64, expected: i64) -> i64:
+    if expected < 0 or not allocation_generation_valid_address(address) or not core_runtime_metadata_lock_v1(0): return -1
+    var result = -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val offset = allocation_generation_lookup_locked(address)
+        if offset < 0:
+            if expected == 0: result = 0
+        else:
+            val current = spl_load_i64(allocation_generation_items, offset + 8)
+            if current > 0 and (expected == 0 or current == expected):
+                spl_store_i64(allocation_generation_items, offset + 8, 0 - current)
+                result = current
+        if not core_runtime_metadata_unlock_v1(0): _exit(127)
+    result
+
+# Each claim has one completion. Cancel restores a live generation only
+# when the underlying allocation remained intact, such as after failed realloc.
+@representation_boundary(kind: "layout", reason: "retire or restore a matching claimed generation without touching a reuse", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "complete or restore only this owner's exact still-matching claim", capabilities: [ffi, raw_ptr])
+fn allocation_generation_complete(address: i64, claimed: i64, retire: bool) -> bool:
+    if claimed <= 0 or not allocation_generation_valid_address(address) or not core_runtime_metadata_lock_v1(0): return false
+    var finished = false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val offset = allocation_generation_lookup_locked(address)
+        if offset >= 0 and spl_load_i64(allocation_generation_items, offset + 8) == 0 - claimed:
+            if retire:
+                spl_store_i64(allocation_generation_items, offset, ALLOCATION_GENERATION_TOMBSTONE)
+                spl_store_i64(allocation_generation_items, offset + 8, 0)
+                allocation_generation_live = allocation_generation_live - 1
+            else:
+                spl_store_i64(allocation_generation_items, offset + 8, claimed)
+            finished = true
+        if not core_runtime_metadata_unlock_v1(0): _exit(127)
+    finished
+
+# A false result is expected when malloc reused the address and the new
+# allocation registered before the old free completed its metadata update.
+@unsafe(reason: "retire a still-matching claim only after physical free", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_allocation_generation_finish_v1(address: i64, claimed: i64) -> bool:
+    allocation_generation_complete(address, claimed, true)
+
+@unsafe(reason: "restore tracking after a failed native operation left the allocation intact", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_allocation_generation_cancel_v1(address: i64, claimed: i64) -> bool:
+    allocation_generation_complete(address, claimed, false)
+
+@end
+@end

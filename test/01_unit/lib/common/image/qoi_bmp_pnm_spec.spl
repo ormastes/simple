@@ -1,0 +1,78 @@
+# @cover src/lib/common/image/qoi.spl 90%
+# @cover src/lib/common/image/bmp.spl 90%
+# @cover src/lib/common/image/pnm.spl 90%
+# @cover src/lib/common/image/image_decode.spl 85%
+# @tag: image, qoi, bmp, pnm
+#
+# QOI, BMP, and PNM Image Codec Unit Specifications
+
+use std.spec.{describe, it, expect}
+use std.common.image.qoi.{encode_qoi_from_argb, decode_qoi_to_argb_bounded, qoi_signature_valid}
+use std.common.image.bmp.{encode_bmp_24, encode_bmp_32, decode_bmp_to_argb_bounded, bmp_signature_valid}
+use std.common.image.pnm.{encode_ppm_p6, encode_pgm_p5, decode_pnm_to_argb_bounded, pnm_signature_valid}
+use std.common.image.image_decode.{image_decoder_format, image_signature_valid, decode_image_to_argb_bounded}
+
+describe "QOI image codec":
+    it "round-trips RGBA image exercising RUN, INDEX, DIFF, LUMA, RGB, and RGBA opcodes":
+        val pixels: [u32] = [
+            0xFF000000u32, 0xFF000000u32, 0xFF000000u32,  # RUN
+            0xFF0100FFu32,                                # DIFF (dr=+1, dg=0, db=-1)
+            0xFF0604FEu32,                                # LUMA
+            0xFF80C040u32,                                # RGB
+            0x7F80C040u32,                                # RGBA (alpha changed)
+            0xFF80C040u32                                 # INDEX hit
+        ]
+        val enc_r = encode_qoi_from_argb(pixels, 4i32, 2i32, 4u8, 0u8)
+        var ok = false
+        if val Ok(bytes) = enc_r:
+            val sig = qoi_signature_valid(bytes) and image_signature_valid("qoi", bytes)
+            val dec_r = decode_qoi_to_argb_bounded(bytes, 1024)
+            val disp_r = decode_image_to_argb_bounded("qoi", bytes, 1024)
+            val budget_err = decode_qoi_to_argb_bounded(bytes, 4).is_err()
+            if val Ok(img) = dec_r:
+                if val Ok(dimg) = disp_r:
+                    ok = sig and img.width == 4i32 and img.height == 2i32 and img.pixels == pixels and dimg.pixels == pixels and budget_err
+        expect(ok).to_equal(true)
+
+    it "rejects truncated QOI streams with invalid end marker":
+        val bad: [u8] = [113u8, 111u8, 105u8, 102u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        expect(decode_qoi_to_argb_bounded(bad, 16).is_err()).to_equal(true)
+
+describe "BMP image codec":
+    it "round-trips 24-bit odd-width BMP (with 4-byte row padding) and 32-bit BGRA BMP":
+        val px3x2: [u32] = [
+            0xFFFF0000u32, 0xFF00FF00u32, 0xFF0000FFu32,
+            0xFF123456u32, 0xFFABCDEFu32, 0xFFFFFFFFu32
+        ]
+        val px_alpha: [u32] = [
+            0x80FF1020u32, 0x40304050u32, 0xFF607080u32,
+            0x00112233u32, 0xCC445566u32, 0xFF778899u32
+        ]
+        var ok24 = false
+        if val Ok(b24) = encode_bmp_24(px3x2, 3i32, 2i32):
+            if val Ok(dec) = decode_bmp_to_argb_bounded(b24, 64):
+                ok24 = bmp_signature_valid(b24) and dec.width == 3i32 and dec.height == 2i32 and dec.pixels == px3x2
+        var ok32 = false
+        if val Ok(b32) = encode_bmp_32(px_alpha, 3i32, 2i32):
+            val budget_err = decode_bmp_to_argb_bounded(b32, 2).is_err()
+            if val Ok(dec) = decode_image_to_argb_bounded("bmp", b32, 64):
+                ok32 = dec.pixels == px_alpha and budget_err
+        expect(ok24 and ok32).to_equal(true)
+
+describe "PNM image codec":
+    it "round-trips P6 binary PPM, P5 binary PGM, and parses P3 ASCII with comments":
+        val rgb: [u32] = [0xFFFF0000u32, 0xFF00FF00u32, 0xFF0000FFu32, 0xFF808080u32]
+        var ok_p6 = false
+        if val Ok(p6) = encode_ppm_p6(rgb, 2i32, 2i32):
+            if val Ok(dec) = decode_pnm_to_argb_bounded(p6, 64):
+                ok_p6 = pnm_signature_valid(p6) and dec.magic == "P6" and dec.pixels == rgb
+        var ok_p5 = false
+        if val Ok(p5) = encode_pgm_p5([0xFF000000u32, 0xFFFFFFFFu32], 2i32, 1i32):
+            if val Ok(dec) = decode_pnm_to_argb_bounded(p5, 64):
+                ok_p5 = dec.magic == "P5" and dec.pixels == [0xFF000000u32, 0xFFFFFFFFu32]
+        val p3_ascii = "P3\n# comment line\n2 1\n255\n255 0 0  0 255 0\n".bytes()
+        var ok_p3 = false
+        if val Ok(dec) = decode_image_to_argb_bounded("pnm", p3_ascii, 64):
+            ok_p3 = dec.width == 2i32 and dec.height == 1i32 and dec.pixels == [0xFFFF0000u32, 0xFF00FF00u32]
+        val mime_ok = image_decoder_format("image/qoi") == "qoi" and image_decoder_format("image/bmp") == "bmp" and image_decoder_format("image/x-portable-pixmap") == "pnm"
+        expect(ok_p6 and ok_p5 and ok_p3 and mime_ok).to_equal(true)

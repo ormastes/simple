@@ -1,0 +1,107 @@
+#![allow(primitive_api)] # Slop traceability summary exposes module, feature, and recurrence counts
+"""Shared Slop / Caret Traceability Bridge: canonical module dedup, matrix join, and BugDB recurrence."""
+# @req REQ-CARET-TRC-V2-002
+
+use std.common.traceability.model.{TraceGraph, TraceNodeKind}
+use std.common.traceability.model_v2.{TraceDefectSummaryEntryV1}
+use std.common.traceability.selection_v1.{
+    TraceSelectionV1, trace_selection_accepts_attempt_v1
+}
+use std.common.traceability.coverage_v1.{TraceCoverageRecordV1, trace_coverage_format_v1}
+use app.traceability.query_scenario_matrix_v1.{
+    ScenarioMatrixProjectionV1, CellHitStatusV1, cell_hit_status_name
+}
+use app.slop.defect_lifecycle_v1.{DefectLifecycleEntryV1}
+
+pub struct SlopTraceSummaryV1:
+    selection: TraceSelectionV1
+    feature_count: i64
+    unique_executed_module_count: i64
+    declared_module_count: i64
+    reopened_bug_count: i64
+    total_recurrences: i64
+    coverage_lines: [text]
+    lines: [text]
+
+pub fn slop_trace_dedup_executed_modules_v1(projections: [ScenarioMatrixProjectionV1]) -> [text]:
+    """Deduplicate executed canonical module IDs across shared features (counted once in aggregate)."""
+    var unique: [text] = []
+    for proj in projections:
+        for cid in proj.unique_executed_ids:
+            if cid != "" and not unique.contains(cid):
+                unique.push(cid)
+        for cell in proj.cells:
+            for m in cell.modules:
+                if m.executed and m.canonical_id != "" and not unique.contains(m.canonical_id):
+                    unique.push(m.canonical_id)
+    unique
+
+pub fn slop_trace_project_summary_v1(
+    sel: TraceSelectionV1,
+    projections: [ScenarioMatrixProjectionV1],
+    cov_records: [TraceCoverageRecordV1],
+    defects: [DefectLifecycleEntryV1]
+) -> SlopTraceSummaryV1:
+    val unique_mods = slop_trace_dedup_executed_modules_v1(projections)
+    var declared_mods: [text] = []
+    var feature_ids: [text] = []
+    for proj in projections:
+        for fid in proj.features:
+            if not feature_ids.contains(fid):
+                feature_ids.push(fid)
+        for cell in proj.cells:
+            for m in cell.modules:
+                if m.declared and not declared_mods.contains(m.canonical_id):
+                    declared_mods.push(m.canonical_id)
+
+    var reopened_cnt: i64 = 0
+    var rec_sum: i64 = 0
+    for d in defects:
+        if d.reopened:
+            reopened_cnt = reopened_cnt + 1
+        rec_sum = rec_sum + d.recurrence_count
+
+    var cov_lines: [text] = []
+    for rec in cov_records:
+        cov_lines.push(trace_coverage_format_v1(rec))
+
+    var lines: [text] = [
+        "selection: " + sel.entity_id + " @ " + sel.snapshot_id + " (gen=" + sel.graph_generation_id + ")",
+        "unique_executed_modules: " + unique_mods.len().to_text() + " (declared=" + declared_mods.len().to_text() + ")",
+        "defects_reopened: " + reopened_cnt.to_text() + " (recurrences=" + rec_sum.to_text() + ")"
+    ]
+    for cl in cov_lines:
+        lines.push("coverage: " + cl)
+
+    SlopTraceSummaryV1(
+        selection: sel,
+        feature_count: feature_ids.len(),
+        unique_executed_module_count: unique_mods.len(),
+        declared_module_count: declared_mods.len(),
+        reopened_bug_count: reopened_cnt,
+        total_recurrences: rec_sum,
+        coverage_lines: cov_lines,
+        lines: lines
+    )
+
+pub fn slop_trace_filter_attempts_for_selection_v1(
+    sel: TraceSelectionV1,
+    projections: [ScenarioMatrixProjectionV1],
+    attempt_agent_id: text
+) -> [ScenarioMatrixProjectionV1]:
+    """Keep only attempts matching the active pinned selection snapshot/agent."""
+    var kept: [ScenarioMatrixProjectionV1] = []
+    for p in projections:
+        if trace_selection_accepts_attempt_v1(sel, attempt_agent_id, p.revision_id):
+            kept.push(p)
+    kept
+
+pub fn slop_defect_entries_to_trace_summaries_v1(defects: [DefectLifecycleEntryV1]) -> [TraceDefectSummaryEntryV1]:
+    var out: [TraceDefectSummaryEntryV1] = []
+    for d in defects:
+        out.push(TraceDefectSummaryEntryV1(bug_id: d.defect_id, reopened: d.reopened, recurrence_count: d.recurrence_count))
+    out
+
+export SlopTraceSummaryV1, slop_trace_dedup_executed_modules_v1
+export slop_trace_project_summary_v1, slop_trace_filter_attempts_for_selection_v1
+export slop_defect_entries_to_trace_summaries_v1

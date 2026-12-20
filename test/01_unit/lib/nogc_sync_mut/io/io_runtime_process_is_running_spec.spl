@@ -1,0 +1,46 @@
+# @tag: unit, io, process
+"""Regression and prevention spec for std.io_runtime.process_is_running.
+
+Bug: doc/08_tracking/bug/db/BUG-WIN-PROCESS-IS-RUNNING-FALSE-LIVE-PID-20261209.sdn
+Ensures process_is_running returns true for live non-child PIDs (such as getpid()
+or detached daemons) and live spawned children, and false for exited/invalid PIDs.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{
+    getpid, process_spawn_async, process_is_running, process_kill, file_read_text
+}
+use std.nogc_sync_mut.io.process_ops.{process_wait}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+
+describe "std.io_runtime.process_is_running":
+    it "returns false for non-positive and nonexistent pids":
+        expect(process_is_running(0)).to_equal(false)
+        expect(process_is_running(-1)).to_equal(false)
+        expect(process_is_running(999999999)).to_equal(false)
+
+    it "returns true for the live self pid without requiring child ownership":
+        val self_pid = getpid()
+        expect(self_pid > 0).to_equal(true)
+        expect(process_is_running(self_pid)).to_equal(true)
+
+    it "tracks a spawned child from alive to terminated":
+        val windows = host_is_windows_host()
+        val cmd = if windows: "C:/WINDOWS/system32/cmd.exe" else: "/bin/sh"
+        val args: [text] = if windows:
+            ["/c", "ping -n 11 127.0.0.1 >nul"]
+        else:
+            ["-c", "sleep 10"]
+        val pid = process_spawn_async(cmd, args)
+        expect(pid > 0).to_equal(true)
+        expect(process_is_running(pid)).to_equal(true)
+        val killed = process_kill(pid)
+        val _reaped = process_wait(pid, 5000)
+        expect(killed).to_equal(true)
+        expect(process_is_running(pid)).to_equal(false)
+
+    it "retains the _process_exists_raw fallback in io_runtime.process_is_running":
+        val src = file_read_text("src/lib/nogc_sync_mut/io_runtime.spl") ?? ""
+        expect(src).to_contain("pub fn process_is_running(pid: i64) -> bool:")
+        expect(src).to_contain("_io_runtime_process_is_running_raw(pid)")
+        expect(src).to_contain("_process_exists_raw(pid)")

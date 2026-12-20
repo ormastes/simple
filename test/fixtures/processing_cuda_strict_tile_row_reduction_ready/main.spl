@@ -1,0 +1,161 @@
+"""Qualify CUDA Tile row reductions through the configured SOSIX ready scope."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{processing_tile_row_reduction_cpu_execute}
+use std.common.processing.tile_row_reduction_word_abi.{processing_tile_row_reduction_decode_words}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu.tile.{
+    ProcessingTileF16View, ProcessingTileRowReductionIr, ProcessingTileRowReductionKind,
+    ProcessingTileRowReductionResult, reduce_rows_ready
+}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn complete(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32) -> ProcessingSosixResult:
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.slot == 3u32)
+    assert(ticket.binding.session.slot == 55u32 and ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt): assert(processing_tickets_match(ticket, receipt.ticket))
+        case _: panic("strict CUDA Tile rows did not become terminal")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(ticket, result.completion.ticket))
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    result
+
+fn check_report(result: ProcessingSosixResult, origin: ProcessingBackendOrigin, rows: u64, expected_identity: i64):
+    assert(result.origin == origin and result.completion.completion.transferred == rows * 12u64)
+    val physical_bytes = if origin == ProcessingBackendOrigin.Cuda: rows * 4u64 else: 0u64
+    assert(result.device_readback_bytes.unwrap() == physical_bytes)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity):
+            assert(origin == ProcessingBackendOrigin.Cuda and identity == expected_identity)
+        case ProcessingDeviceEvidence.NoDevice:
+            assert(origin != ProcessingBackendOrigin.Cuda)
+        case _: panic("Tile row result has an unexpected device")
+
+fn check_value(actual: f32?, expected: f32?):
+    match expected:
+        case Some(value): assert(f32_to_bits(actual.unwrap()) == f32_to_bits(value))
+        case None: assert(actual.is_none())
+
+fn check_output(result: ProcessingSosixResult, expected: ProcessingTileRowReductionResult):
+    match expected:
+        case ProcessingTileRowReductionResult.Maximum(oracle):
+            match result.output:
+                case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Maximum(rows)):
+                    assert(rows.len() == oracle.len())
+                    for row in 0..rows.len():
+                        assert(rows[row].observations == oracle[row].observations)
+                        check_value(rows[row].maximum, oracle[row].maximum)
+                case _: panic("Tile row maximum returned the wrong typed output")
+        case ProcessingTileRowReductionResult.Sum(oracle):
+            match result.output:
+                case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Sum(rows)):
+                    assert(rows.len() == oracle.len())
+                    for row in 0..rows.len():
+                        assert(rows[row].observations == oracle[row].observations)
+                        check_value(rows[row].sum, oracle[row].sum)
+                case _: panic("Tile row sum returned the wrong typed output")
+        case ProcessingTileRowReductionResult.Minimum(_): panic("unexpected minimum in row maximum/sum fixture")
+
+fn check_sum_bits(result: ProcessingSosixResult):
+    match result.output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Sum(rows)):
+            assert(f32_to_bits(rows[0].sum.unwrap()) == 0u32)
+            assert(f32_to_bits(rows[1].sum.unwrap()) == 0x80000000u32)
+            assert(f32_to_bits(rows[2].sum.unwrap()) == 0x7fc00000u32)
+            assert(f32_to_bits(rows[3].sum.unwrap()) == 0x7fc00000u32)
+            assert(f32_to_bits(rows[4].sum.unwrap()) == 0x33800000u32)
+            assert(f32_to_bits(rows[5].sum.unwrap()) == 0u32)
+            assert(rows[130].observations == 0 and rows[130].sum.is_none())
+        case _: panic("missing strict CUDA Tile sum")
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 55u32, generation: 1u32)
+    val strict = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 3u32).unwrap()
+    val control = processing_ready_direct_v1(strict).unwrap()
+    val ready = control.operations
+    val matrix = ProcessingTileF16View(values: [
+        0x8000u16, 0x0000u16, 0x8000u16,
+        0x8000u16, 0x8000u16, 0x8000u16,
+        0x7c00u16, 0xfc00u16, 0x0000u16,
+        0xfc01u16, 0x3c00u16, 0x0000u16,
+        0x7bffu16, 0xfbffu16, 0x0001u16,
+        0x7bffu16, 0x0001u16, 0xfbffu16],
+        rows: 6, cols: 3, offset: 0, row_stride: 3)
+    val oversized_rows = ProcessingTileRowReductionIr(
+        tile: matrix.load_tile_cpu(0, 0, 65537, 0, pad: 0u16).unwrap(),
+        min_observations: 0, kind: ProcessingTileRowReductionKind.Maximum)
+    assert(ready.prepare(ProcessingCpuOperation.TileRowReduction(oversized_rows)).unwrap_err() ==
+        "tile-row-reduction-device-row-limit")
+    var wide: [u16] = []
+    for col in 0..4097: wide.push(0u16)
+    val wide_matrix = ProcessingTileF16View(values: wide, rows: 1, cols: 4097, offset: 0, row_stride: 4097)
+    val oversized_cols = ProcessingTileRowReductionIr(
+        tile: wide_matrix.load_tile_cpu(0, 0, 1, 4097, pad: 0u16).unwrap(),
+        min_observations: 1, kind: ProcessingTileRowReductionKind.Maximum)
+    assert(ready.prepare(ProcessingCpuOperation.TileRowReduction(oversized_cols)).unwrap_err() ==
+        "tile-row-reduction-device-column-limit")
+    val empty = ProcessingTileRowReductionIr(tile: matrix.load_tile_cpu(0, 0, 0, 4, pad: 0u16).unwrap(),
+        min_observations: 0, kind: ProcessingTileRowReductionKind.Sum)
+    val no_work = complete(ready, reduce_rows_ready(ready, empty).unwrap(), 1u32)
+    check_report(no_work, ProcessingBackendOrigin.NoWork, 0u64, 0)
+    check_output(no_work, processing_tile_row_reduction_cpu_execute(empty).unwrap())
+
+    var loaded = matrix.load_tile_cpu(0, 0, 131, 4, pad: 0x7e55u16).unwrap()
+    val sum = ProcessingTileRowReductionIr(tile: loaded, min_observations: 3, kind: ProcessingTileRowReductionKind.Sum)
+    val maximum_request = ProcessingTileRowReductionIr(tile: loaded, min_observations: 3, kind: ProcessingTileRowReductionKind.Maximum)
+    val bad_min = ProcessingTileRowReductionIr(tile: loaded, min_observations: 5, kind: ProcessingTileRowReductionKind.Sum)
+    assert(ready.prepare(ProcessingCpuOperation.TileRowReduction(bad_min)).unwrap_err() == "tile-row-sum-invalid-min-observations")
+    val sum_oracle = processing_tile_row_reduction_cpu_execute(sum).unwrap()
+    val max_oracle = processing_tile_row_reduction_cpu_execute(maximum_request).unwrap()
+    val sum_plan = ready.prepare(ProcessingCpuOperation.TileRowReduction(sum)).unwrap()
+    val max_plan = ready.prepare(ProcessingCpuOperation.TileRowReduction(maximum_request)).unwrap()
+    loaded.values[0] = 0x3c00u16
+    val first = ready.submit(sum_plan).unwrap()
+    assert(ready.submit(max_plan).is_err())
+    val summed = complete(ready, first, 2u32)
+    val identity = cuda_device_identity(cuda_device_get(0))
+    assert(identity > 0)
+    check_report(summed, ProcessingBackendOrigin.Cuda, 131u64, identity)
+    check_output(summed, sum_oracle)
+    check_sum_bits(summed)
+    val maximum = complete(ready, ready.submit(max_plan).unwrap(), 3u32)
+    check_report(maximum, ProcessingBackendOrigin.Cuda, 131u64, identity)
+    check_output(maximum, max_oracle)
+    val repeated = complete(ready, ready.submit(sum_plan).unwrap(), 4u32)
+    check_report(repeated, ProcessingBackendOrigin.Cuda, 131u64, identity)
+    check_output(repeated, sum_oracle)
+
+    val zero_width = ProcessingTileRowReductionIr(tile: matrix.load_tile_cpu(0, 0, 3, 0, pad: 0u16).unwrap(),
+        min_observations: 0, kind: ProcessingTileRowReductionKind.Maximum)
+    val zero_width_result = complete(ready, reduce_rows_ready(ready, zero_width).unwrap(), 5u32)
+    check_report(zero_width_result, ProcessingBackendOrigin.Cuda, 3u64, identity)
+    check_output(zero_width_result, processing_tile_row_reduction_cpu_execute(zero_width).unwrap())
+    assert(processing_tile_row_reduction_decode_words([0x7fc0deadu32, 0xffffffffu32, 0xffffffffu32],
+        zero_width).unwrap_err() == "tile-row-reduction-invalid-readback-value")
+
+    val suppressed = ProcessingTileRowReductionIr(tile: loaded, min_observations: 4, kind: ProcessingTileRowReductionKind.Sum)
+    val suppressed_result = complete(ready, reduce_rows_ready(ready, suppressed).unwrap(), 6u32)
+    check_report(suppressed_result, ProcessingBackendOrigin.Cuda, 131u64, identity)
+    check_output(suppressed_result, processing_tile_row_reduction_cpu_execute(suppressed).unwrap())
+    assert(control.revoke() and strict.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaHybrid, 3u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    val host_ready = hybrid_control.operations
+    val host = complete(host_ready, reduce_rows_ready(host_ready, suppressed).unwrap(), 1u32)
+    check_report(host, ProcessingBackendOrigin.Host, 131u64, 0)
+    check_output(host, processing_tile_row_reduction_cpu_execute(suppressed).unwrap())
+    assert(hybrid_control.revoke() and hybrid.shutdown())
+    print("PASS strict CUDA Tile row reductions with exact FP32 words, absences, and SOSIX receipts")
+    0

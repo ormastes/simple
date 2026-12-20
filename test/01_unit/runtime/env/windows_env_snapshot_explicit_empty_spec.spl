@@ -1,0 +1,82 @@
+# Purpose and audience: runtime maintainers verify that the process environment
+# snapshot reports every variable the process actually holds, including values
+# that are explicitly empty.
+# @req REQ-RT-ENV-SNAPSHOT-001 REQ-RT-ENV-SNAPSHOT-002
+# @manual_section: Environment snapshot completeness
+# Bug: windows_env_snapshot_drops_explicit_empty_2026_11_10
+"""Tools that copy the environment into a child process read the whole
+snapshot. On Windows the snapshot used to come from the CRT `_environ`, which
+drops explicitly empty values and misses direct Win32 writes. These scenarios
+set variables through the Simple environment API and read them back through
+the snapshot.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_async_mut.io.env_ops.{env_set, env_unset, env_vars}
+
+fn snapshot_lookup(key: text) -> (bool, text):
+    val maybe = unsafe(capabilities: [ffi]): env_vars()
+    var found = false
+    var value = ""
+    if val pairs = maybe:
+        for pair in pairs:
+            if pair.0 == key:
+                found = true
+                value = pair.1
+    (found, value)
+
+fn snapshot_count(key: text) -> i64:
+    val maybe = unsafe(capabilities: [ffi]): env_vars()
+    var count = 0
+    if val pairs = maybe:
+        for pair in pairs:
+            if pair.0 == key:
+                count = count + 1
+    count
+
+describe "environment snapshot keeps explicitly empty values":
+    it "should list a variable that was set to the empty string":
+        # @req REQ-RT-ENV-SNAPSHOT-001
+        step("Set a fresh variable to an explicitly empty value")
+        val key = "SIMPLE_ENV_SNAPSHOT_EMPTY_REPRO"
+        expect(env_set(key, "")).to_equal(true)
+        step("Read the whole environment snapshot")
+        val probe = snapshot_lookup(key)
+        step("Verify the empty variable is present with an empty value")
+        expect(probe.0).to_equal(true)
+        expect(probe.1).to_equal("")
+        env_unset(key)
+
+describe "environment snapshot matches the live process environment":
+    it "should report a non-empty value exactly once with its exact text":
+        # @req REQ-RT-ENV-SNAPSHOT-002
+        step("Set a variable with spaces, '=' and non-ASCII text")
+        val key = "SIMPLE_ENV_SNAPSHOT_VALUE_PREVENT"
+        val value = "a b=c é"
+        expect(env_set(key, value)).to_equal(true)
+        step("Verify the snapshot has one entry with the exact value")
+        expect(snapshot_count(key)).to_equal(1)
+        expect(snapshot_lookup(key).1).to_equal(value)
+        env_unset(key)
+
+    it "should drop a variable after it is removed":
+        # @req REQ-RT-ENV-SNAPSHOT-002
+        step("Set a variable, then remove it")
+        val key = "SIMPLE_ENV_SNAPSHOT_REMOVED_PREVENT"
+        expect(env_set(key, "x")).to_equal(true)
+        expect(snapshot_lookup(key).0).to_equal(true)
+        env_unset(key)
+        step("Verify the snapshot no longer lists it")
+        expect(snapshot_lookup(key).0).to_equal(false)
+
+    it "should turn a non-empty value into an empty one without losing the entry":
+        # @req REQ-RT-ENV-SNAPSHOT-001
+        step("Set a value, then overwrite it with the empty string")
+        val key = "SIMPLE_ENV_SNAPSHOT_CLEARED_PREVENT"
+        expect(env_set(key, "before")).to_equal(true)
+        expect(env_set(key, "")).to_equal(true)
+        step("Verify exactly one empty entry remains")
+        expect(snapshot_count(key)).to_equal(1)
+        expect(snapshot_lookup(key).1).to_equal("")
+        env_unset(key)

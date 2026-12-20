@@ -1,0 +1,204 @@
+# Shared line helpers for the source-pattern perf rules
+#
+# COLL013 (sort_in_loop), PERF-LOOKUP-001 (duplicate_lookup), PERF-IO-001
+# (blocking_io_in_loop), PERF-RESERVE-001 (missing_reserve) and PERF-ENUM-001
+# (multiple_enumeration) all read one file as lines, once, the same way
+# PERF-SCAN-001 does (linear_scan_in_loop.spl): a stack of loop-header indents,
+# reset at every function header. This module holds the pieces they share so
+# each rule file only states its own shape.
+#
+# Every helper is a single left-to-right pass over one line. None of them
+# allocates per byte except `perf_line_code`, which builds one copy of the line.
+
+use compiler.semantics.lint.lint_text.{code_line_snapshot, CodeLineSnapshot}
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub struct PerfLineFinding:
+    code: text
+    message: text
+    hint: text
+    line_num: i64
+
+pub fn perf_line_snapshot(source: text) -> CodeLineSnapshot:
+    """Docstring-free code lines of one file (shared lint_text projection)."""
+    code_line_snapshot(source)
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_line_indent(raw: text) -> i64:
+    """Count of leading spaces."""
+    var n = 0
+    while n < raw.byte_len() and raw.byte_at(n) == 32:
+        n = n + 1
+    n
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_is_ident_byte(b: i64) -> bool:
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+
+pub fn perf_line_code(raw: text) -> text:
+    """The line with the BODY of every string literal blanked to spaces and any
+    trailing `#` comment removed, so a pattern inside a literal or a comment
+    never matches. Quotes are kept, byte offsets are preserved."""
+    var out: [text] = []
+    val n = raw.byte_len()
+    var i = 0
+    var quote = 0
+    var start = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if quote != 0:
+            if b == 92 and i + 1 < n:
+                i = i + 2
+                continue
+            if b == quote:
+                out.push(" ".repeat(i - start))
+                out.push(raw.substring(i, i + 1))
+                quote = 0
+                start = i + 1
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            out.push(raw.substring(start, i + 1))
+            quote = b
+            start = i + 1
+        elif b == 35:
+            out.push(raw.substring(start, i))
+            return out.join("")
+        i = i + 1
+    if quote != 0:
+        out.push(" ".repeat(n - start))
+    else:
+        out.push(raw.substring(start, n))
+    out.join("")
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_line_is_fn_header(code: text) -> bool:
+    """A function or method header: loop and lookup state never crosses it."""
+    val t = code.trim()
+    t.starts_with("fn ") or t.starts_with("pub fn ") or t.starts_with("me ") or t.starts_with("pub me ") or t.starts_with("static fn ") or t.starts_with("pub static fn ")
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_line_opens_loop(code: text) -> bool:
+    val t = code.trim()
+    t.starts_with("for ") or t.starts_with("while ")
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_pop_closed_loops(stack: [i64], indent: i64) -> [i64]:
+    """Drop the loop headers this line has dedented out of."""
+    var n = stack.len()
+    while n > 0 and indent <= stack[n - 1]:
+        n = n - 1
+    stack[0:n]
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_ident_before(code: text, at: i64) -> text:
+    """The dotted identifier chain that ends just before byte `at`
+    (`self.items` for `self.items.sort(` with `at` on the second `.`)."""
+    var start = at
+    while start > 0 and (perf_is_ident_byte(code.byte_at(start - 1)) or code.byte_at(start - 1) == 46):
+        start = start - 1
+    while start < at and code.byte_at(start) == 46:
+        start = start + 1
+    code.substring(start, at)
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_call_args_at(code: text, open: i64) -> text:
+    """Trimmed text between the `(` at `open` and its matching `)`, or "" when
+    the call does not close on this line."""
+    var depth = 0
+    var i = open
+    while i < code.byte_len():
+        val b = code.byte_at(i)
+        if b == 40 or b == 91:
+            depth = depth + 1
+        elif b == 41 or b == 93:
+            depth = depth - 1
+            if depth == 0:
+                return code.substring(open + 1, i).trim()
+        i = i + 1
+    ""
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_find(code: text, needle: text, from: i64) -> i64:
+    """Byte offset of the first `needle` at or after byte `from`, else -1.
+    Byte-based on purpose: every other offset in these rules is a byte offset."""
+    val n = code.byte_len()
+    val m = needle.byte_len()
+    var i = if from < 0: 0 else: from
+    while i + m <= n:
+        var j = 0
+        while j < m and code.byte_at(i + j) == needle.byte_at(j):
+            j = j + 1
+        if j == m:
+            return i
+        i = i + 1
+    -1
+
+pub fn perf_first_segment(chain: text) -> text:
+    """`self` for `self.items`, `xs` for `xs`."""
+    val dot = perf_find(chain, ".", 0)
+    if dot < 0:
+        return chain
+    chain.substring(0, dot)
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_ident_end(code: text, from: i64) -> i64:
+    """Byte offset just past the identifier that starts at `from`."""
+    var end = from
+    while end < code.byte_len() and perf_is_ident_byte(code.byte_at(end)):
+        end = end + 1
+    end
+
+pub fn perf_declared_name(code: text) -> text:
+    """Name introduced by a `val NAME` / `var NAME` line, else ""."""
+    val t = code.trim()
+    if not t.starts_with("val ") and not t.starts_with("var "):
+        return ""
+    t.substring(4, perf_ident_end(t, 4))
+
+pub fn perf_assigned_name(code: text) -> text:
+    """Name on the left of a plain `NAME = value` reassignment, else ""."""
+    val t = code.trim()
+    val end = perf_ident_end(t, 0)
+    if end == 0:
+        return ""
+    val after = t.substring(end, t.byte_len()).trim()
+    if after.starts_with("=") and not after.starts_with("=="):
+        return t.substring(0, end)
+    ""
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_name_starts_at(code: text, at: i64) -> bool:
+    """True when byte `at` begins a name: it is not the tail of a longer
+    identifier (`.name` and `mod.name` begin one; `xname` does not)."""
+    at == 0 or not perf_is_ident_byte(code.byte_at(at - 1))
+
+# reason: line-local byte offset / indent / match verdict inside the lint line reader, not a domain value
+@allow(primitive_api)
+pub fn perf_chain_starts_at(code: text, at: i64) -> bool:
+    """True when byte `at` begins a whole receiver chain: not preceded by an
+    identifier byte or a `.` (`d[k]` begins one; `x.d[k]` does not)."""
+    perf_name_starts_at(code, at) and (at == 0 or code.byte_at(at - 1) != 46)
+
+pub fn perf_call_sites(code: text, name: text) -> [i64]:
+    """Byte offsets of each `name(` call whose name is not the tail of a longer
+    identifier (`.name(` and `mod.name(` count; `xname(` does not)."""
+    var sites: [i64] = []
+    val needle = name + "("
+    var at = perf_find(code, needle, 0)
+    while at >= 0:
+        if perf_name_starts_at(code, at):
+            sites.push(at)
+        at = perf_find(code, needle, at + 1)
+    sites

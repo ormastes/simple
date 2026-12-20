@@ -1,0 +1,2613 @@
+# Interpreter Backend - Function Calls and Builtins
+#
+# Extracted from interpreter.spl. Contains InterpreterBackendImpl methods for:
+# - call_function, call_hir_function, call_function_by_id, call_closure
+# - apply_assign_op
+# - try_call_builtin (SFFI dispatch)
+# - value_to_string
+
+use compiler.hir.hir.*
+use compiler.hir.hir_enum_discriminant_v1.{enum_semantic_checked_discriminant_v1}
+use compiler.hir.hir_types.{HirSymbol, HirModule, HirType, HirTypeKind, SymbolId, SymbolKind}
+use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.backend_types.*
+use compiler.backend.backend_types.{BackendError, Value}
+use compiler.backend.env.{
+    EvalContext,
+    ResolvedBinding,
+    Environment,
+    InterpModuleIndex,
+    SymbolNameMap,
+    FnByNameMap,
+    FnByIdMap,
+    StructByNameMap,
+    ClassByNameMap,
+    ModuleIndexMap,
+    ModuleByNameMap,
+    invoke_jit_dispatch
+}
+use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot}
+
+extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
+use compiler.backend.spy_hir_interp_hook_v1.{
+    spy_hir_record_fn_enter_v1, spy_hir_family_enabled_v1,
+    spy_hir_pool_acquire_v1, spy_hir_pool_release_v1, spy_hir_check_pool_read_v1
+}
+use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
+use compiler.backend.interpreter_aop_weave.*
+use compiler.hir.generated.hir_visitor.{HirWalkNode, walk_hir_block}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
+use compiler.backend.interpreter_place_args.{
+    interp_plain_var_arg, interp_pure_place_arg, interp_xfer_simple_arg, interp_pure_or_lit_arg,
+    interp_extract_place_chain_v1, interp_format_place_chain_key_v1, interp_step_struct_field_v1,
+    interp_prepare_deferred_mut_array_args_v1,
+    interp_alias_merge_eligible_key_v1, interp_struct_has_container_field_v1
+}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.fault_detection.{
+    increment_recursion_depth,
+    decrement_recursion_depth,
+    get_max_recursion_depth
+}
+# DHR P2 assert hook: present only in a SIMPLE_FEATURES=dhr build, so the
+# default kernel closure gains no import (DHR OFF-01).
+@when(feature = "dhr"):
+use std.nogc_sync_mut.crash.failure_slot_v1.{publish_assert_failure}
+@end
+
+extern fn rt_print_value(value: i64)
+extern fn rt_println_value(value: i64)
+# Raw enum discriminant introspection for BuiltinTag.EnvGet error diagnostics.
+# Typed enum argument, same ABI pattern as interpreter.spl's
+# rt_enum_discriminant(HirExprKind).
+extern fn rt_enum_discriminant(value: Value) -> i64
+extern fn rt_file_exists(path: text) -> bool
+extern fn rt_file_exists_probe_begin() -> i64
+extern fn rt_file_exists_probe_end(token: i64) -> i64
+extern fn rt_file_is_regular_no_follow(path: text) -> bool
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_write_text(path: text, content: text) -> bool
+@unsafe(reason: "raw borrowed filesystem path pointer/length delete ABI", capabilities: [ffi])
+extern fn rt_file_delete(path: text) -> bool
+extern fn rt_env_get(name: text) -> text?
+extern fn rt_env_set(name: text, value: text) -> bool
+
+# itrace is imported from interpreter.spl: the ptr-based rt_env_get here
+# returns a non-zero runtime value even for an UNSET env var, so a local
+# `ptr != 0` gate leaks probes on every run (iteration 18).
+
+# ============================================================================
+# Builtin dispatch table (optimization: avoid per-call string comparison chain)
+# D-6: linear scan of a small static table to get a tag; then match tag.
+# D-6b: HIR-level tag caching is a follow-up; this pass eliminates the nested
+#        if-chain that existed before the match, keeping a single linear scan.
+# ============================================================================
+
+enum BuiltinTag:
+    Print
+    Println
+    ToString
+    TypeOf
+    Clone
+    FileExists
+    FileExistsProbeBegin
+    FileExistsProbeEnd
+    FileIsRegularNoFollow
+    FileRead
+    FileWrite
+    FileDelete
+    EnvGet
+    EnvSet
+    Assert
+    Panic
+    Unknown
+
+# ============================================================================
+# `mut` parameter copy-out (seed parity: write_back_mutable_arguments
+# in src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs).
+# A callee binds arguments by value. Assigning a scalar or updating a field
+# or index of a mutable parameter creates a new value in the
+# callee's own binding. `call_hir_function` publishes the final value of each
+# such parameter here, tagged with the callee's frame depth (the caller's
+# `scope_depth()` at dispatch, since every EvalContext shares one Environment).
+# A consuming call site clears the slot before dispatch and applies it only
+# when the tag matches its own depth, so a publication left by a deeper call or
+# by a non-consuming dispatch path can never be applied to unrelated arguments.
+# bug: doc/08_tracking/bug/backend_interp_mut_array_param_index_store_lost_2026-12-12.md
+# ============================================================================
+
+# Shared empty results for the per-call slot helpers (the native runtime does
+# not free, so a fresh `[]` per call is a leak per call).
+var _interp_empty_i64: [i64] = []
+var _interp_empty_bool: [bool] = []
+# The shared-group params of the last mut_args_prepare (read right after it).
+var _interp_margs_owned: [i64] = []
+var _interp_empty_values: [Value] = []
+var _interp_empty_text: [text] = []
+var _interp_empty_call_args: [HirCallArg] = []
+
+var _interp_copyout_depth: i64 = -1
+var _interp_copyout_idx: [i64] = []
+var _interp_copyout_vals: [Value] = []
+# A published index also carries two flags (interp_copyout_pack): the callee
+# still owned the array on exit, and its body's tail push returned it.
+
+pub fn interp_empty_values_v1() -> [Value]:
+    _interp_empty_values
+
+pub fn interp_empty_call_args_v1() -> [HirCallArg]:
+    _interp_empty_call_args
+
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter hot-path copyout guard
+pub fn interp_copyout_pending_v1(depth: i64) -> bool:
+    _interp_copyout_depth == depth or _interp_xfer_depth >= 0 or _interp_cs_depth >= 0
+
+fn interp_copyout_clear():
+    if _interp_copyout_depth >= 0:
+        _interp_copyout_depth = -1
+        _interp_copyout_idx = []
+        _interp_copyout_vals = []
+
+fn interp_copyout_publish(depth: i64, idx: [i64], vals: [Value]):
+    _interp_copyout_depth = depth
+    _interp_copyout_idx = idx
+    _interp_copyout_vals = vals
+
+val INTERP_COPYOUT_OWNED_FLAG: i64 = 1048576
+val INTERP_COPYOUT_LENT_FLAG: i64 = 2097152
+val INTERP_COPYOUT_VAL_CARRY_FLAG: i64 = 4194304
+
+# Value-type struct parameter / plain-`fn` `self` receiver container carry
+# and replacement isolation (see seed_plain_fn_receiver_hop_propagates_to_caller
+# and seed_plain_fn_receiver_container_replacement_reaches_caller).
+struct InterpValStructSlot:
+    param_idx: i64
+    param_name: text
+    entry_val: Value
+    replaced_paths: [text]
+    carried_snapshots: Dict<text, Value>
+
+struct InterpValStructFrame:
+    frame_depth: i64
+    slots: [InterpValStructSlot]
+
+var _interp_vs_frames: [InterpValStructFrame] = []
+var _interp_empty_vs_slots: [InterpValStructSlot] = []
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter hot-path val-struct frame guard
+pub fn interp_has_vs_frames_v1() -> bool:
+    _interp_vs_frames.len() > 0
+
+fn interp_vs_frame_pop(frame_depth: i64):
+    while _interp_vs_frames.len() > 0:
+        val last_idx = _interp_vs_frames.len() - 1
+        if _interp_vs_frames[last_idx].frame_depth < frame_depth:
+            break
+        _interp_vs_frames.pop()
+
+fn _interp_vs_format_field_path(fields: [text]) -> text:
+    if fields.len() == 0:
+        return ""
+    var parts: [text] = []
+    var k = fields.len() - 1
+    while k >= 0:
+        parts.push(fields[k])
+        k = k - 1
+    parts.join(".")
+
+fn _interp_vs_same_fields(a: [text], b: [text]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+# reason: internal HIR interpreter hook marking compound-op vs replacement before writeback
+@allow(primitive_api)
+pub fn interp_note_val_struct_replacement(target: HirExpr, rhs_expr: HirExpr?, is_compound_op: bool, ctx: EvalContext):
+    """Record the pre-overwrite value of a container/struct slot on an active
+    by-value struct parameter (e.g. plain `fn` method `self`) right before a
+    replacement assignment or `.clear()`, so subsequent mutations stay isolated
+    while earlier in-place container writes still carry to the caller."""
+    if _interp_vs_frames.len() == 0:
+        return
+    val top_idx = _interp_vs_frames.len() - 1
+    if _interp_vs_frames[top_idx].frame_depth != ctx.env.frame_base:
+        return
+    val chain = interp_extract_place_chain_v1(target)
+    if not chain.valid:
+        return
+    val root_name = if chain.named_root != "":
+        chain.named_root
+    else:
+        resolve_sym_name(SymbolId(id: chain.var_sym_id), ctx)
+    if root_name == "":
+        return
+    var frame = _interp_vs_frames[top_idx]
+    var slots = frame.slots
+    var si = -1
+    var k = 0
+    while k < slots.len():
+        if slots[k].param_name == root_name:
+            si = k
+            break
+        k = k + 1
+    if si < 0:
+        return
+    val rb: ResolvedBinding = ctx.env.resolve_binding_peek(root_name)
+    if rb.scope_index != ctx.env.frame_base:
+        return
+    if not is_compound_op and chain.fields.len() > 0:
+        if val rhs = rhs_expr:
+            match rhs.kind:
+                case HirExprKind.MethodCall(rhs_recv, rhs_mname, rhs_args, _):
+                    if (rhs_mname == "push" or rhs_mname == "append") and rhs_args.len() == 1:
+                        val rhs_chain = interp_extract_place_chain_v1(rhs_recv)
+                        if rhs_chain.valid:
+                            val rhs_root = if rhs_chain.named_root != "":
+                                rhs_chain.named_root
+                            else:
+                                resolve_sym_name(SymbolId(id: rhs_chain.var_sym_id), ctx)
+                            if rhs_root == root_name and _interp_vs_same_fields(rhs_chain.fields, chain.fields):
+                                return
+                case _: ()
+    val field_path = _interp_vs_format_field_path(chain.fields)
+    var slot = slots[si]
+    for existing in slot.replaced_paths:
+        if existing == "" or existing == field_path or (field_path != "" and field_path.starts_with(existing + ".")):
+            return
+    var cur: Value = rb.value ?? Value.Nil
+    var fi = chain.fields.len() - 1
+    while fi >= 0:
+        val fname = chain.fields[fi]
+        match cur:
+            case Value.Struct(_, sfields):
+                val sf: Dict<text, Value> = sfields
+                match interp_step_struct_field_v1(sf, fname):
+                    case Some(nv): cur = nv
+                    case None: return
+            case _:
+                return
+        fi = fi - 1
+    val is_container_or_struct = match cur:
+        case Value.Array(_): true
+        case Value.Dict(_): true
+        case Value.Struct(_, _): true
+        case _: false
+    if not is_container_or_struct:
+        return
+    var rep = slot.replaced_paths
+    rep.push(field_path)
+    var snaps = slot.carried_snapshots
+    snaps[field_path] = cur
+    slot.replaced_paths = rep
+    slot.carried_snapshots = snaps
+    slots[si] = slot
+    frame.slots = slots
+    _interp_vs_frames[top_idx] = frame
+
+fn interp_copyout_pack(param_idx: i64, owned: bool, lent: bool) -> i64:
+    var packed = param_idx
+    if owned:
+        packed = packed + INTERP_COPYOUT_OWNED_FLAG
+    if lent:
+        packed = packed + INTERP_COPYOUT_LENT_FLAG
+    packed
+
+# ============================================================================
+# Call ownership transfer for `mut` array params. A call site whose plain
+# local argument owns its array (Environment.owns_array), and is named by no
+# other argument, hands that ownership to the callee: the argument is read
+# without forgetting ownership, kept only if still owned after every argument
+# was evaluated (an argument like `wrap(a)` reads `a` and revokes it), then
+# forgotten by the caller and published here, tagged with the callee's frame
+# depth. call_hir_function takes the slot first thing and marks the matching
+# eligible `mut` param owned, so its pushes and index stores write in place.
+# On exit it reports whether each param still owned its array; copyout_finish
+# makes the caller own the stored array again. Globals never transfer.
+# On an Err exit there is no copy-out: in-place growth made by the callee stays
+# visible in the caller's binding (it shared the handle).
+# ============================================================================
+
+
+var _interp_xfer_depth: i64 = -1
+var _interp_xfer_idx: [i64] = []
+
+fn interp_xfer_clear():
+    """Clears both call-site slots (transfer and argument expressions)."""
+    if _interp_xfer_depth >= 0:
+        _interp_xfer_depth = -1
+        _interp_xfer_idx = _interp_empty_i64
+    interp_callsite_clear()
+
+fn interp_xfer_publish(depth: i64, idx: [i64]):
+    if idx.len() > 0:
+        _interp_xfer_depth = depth
+        _interp_xfer_idx = idx
+
+fn interp_call_publish(depth: i64, idx: [i64], has_recv: bool, recv: HirExpr, call_args: [HirCallArg]):
+    """Both call-site slots for the dispatch entering at `depth`."""
+    interp_xfer_publish(depth, idx)
+    interp_callsite_publish(depth, has_recv, recv, call_args)
+
+fn interp_no_plan() -> [text]:
+    """The empty transfer plan (call sites skip xfer_plan, and its HirExpr
+    argument, when nothing is owned)."""
+    _interp_empty_text
+
+fn interp_publish_wanted(idx: [i64], vals: [Value]) -> bool:
+    """Pre-check with no HirExpr argument: a transfer or an array argument is
+    the only case a callee reads the call-site slots. Otherwise clears any
+    slot a builtin left untaken and answers false."""
+    if idx.len() > 0:
+        return true
+    for v in vals:
+        match v:
+            case Value.Array(_): return true
+            case _: ()
+    if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
+        interp_xfer_clear()
+    false
+
+fn interp_call_publish_args(depth: i64, idx: [i64], call_args: [HirCallArg], vals: [Value]):
+    """interp_call_publish_vals for a call without a receiver (no receiver
+    HirExpr argument)."""
+    if idx.len() == 0:
+        var arrays = 0
+        for v in vals:
+            match v:
+                case Value.Array(_): arrays = arrays + 1
+                case _: ()
+        var needed = arrays >= 2
+        if arrays == 1:
+            for ca in call_args:
+                if not needed and not interp_xfer_simple_arg(ca.value):
+                    needed = true
+        if not needed:
+            if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
+                interp_xfer_clear()
+            return
+    interp_xfer_publish(depth, idx)
+    _interp_cs_depth = depth
+    _interp_cs_has_recv = false
+    _interp_cs_args = call_args
+
+fn interp_call_publish_vals(depth: i64, idx: [i64], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], vals: [Value]):
+    """interp_call_publish when the argument values (receiver first) are known:
+    with nothing transferred and no array argument the callee has nothing to
+    read, so both slots stay empty and the callee skips its prologue."""
+    if idx.len() == 0:
+        # The callee re-reads or shares only array arguments, and only after
+        # an argument ran code (one array) or when two arrays may share a name.
+        var arrays = 0
+        for v in vals:
+            match v:
+                case Value.Array(_): arrays = arrays + 1
+                case _: ()
+        var needed = arrays >= 2
+        if arrays == 1:
+            if has_recv and not interp_xfer_simple_arg(recv):
+                needed = true
+            for ca in call_args:
+                if not needed and not interp_xfer_simple_arg(ca.value):
+                    needed = true
+        if not needed:
+            # A slot a builtin left untaken must not reach this callee.
+            if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
+                interp_xfer_clear()
+            return
+    interp_xfer_publish(depth, idx)
+    interp_callsite_publish(depth, has_recv, recv, call_args)
+
+# The call site's argument expressions, for the callee to read its `mut`
+# array params after every argument was evaluated (a later argument may have
+# changed the variable through its own copy-out: `add(b, addlen(b, 40))`).
+# Published with the same depth tag as the transfer slot; taken first thing.
+var _interp_cs_depth: i64 = -1
+var _interp_cs_has_recv: bool = false
+var _interp_cs_recv: [HirExpr] = []
+var _interp_cs_args: [HirCallArg] = []
+
+fn interp_callsite_publish(depth: i64, has_recv: bool, recv: HirExpr, call_args: [HirCallArg]):
+    _interp_cs_depth = depth
+    _interp_cs_has_recv = has_recv
+    if has_recv:
+        # One reused slot: no per-call allocation.
+        if _interp_cs_recv.len() == 0:
+            _interp_cs_recv.push(recv)
+        else:
+            _interp_cs_recv[0] = recv
+    _interp_cs_args = call_args
+
+fn interp_callsite_clear():
+    if _interp_cs_depth >= 0:
+        _interp_cs_depth = -1
+
+# Place-arg predicates (interp_plain_var_arg, interp_pure_place_arg,
+# interp_xfer_simple_arg, interp_pure_or_lit_arg) are imported from
+# compiler.backend.interpreter_place_args.
+
+fn interp_xfer_take(depth: i64) -> [i64]:
+    """The param indices handed over to the call entering at `depth`; always
+    clears the slot."""
+    if _interp_xfer_depth < 0:
+        return _interp_empty_i64
+    val idx = if _interp_xfer_depth == depth: _interp_xfer_idx else: _interp_empty_i64
+    _interp_xfer_depth = -1
+    _interp_xfer_idx = _interp_empty_i64
+    idx
+
+# A discarded call whose callee's body tail pushed onto a transferred param:
+# copyout_finish records the caller's place and the call's span here;
+# eval_discarded_expr gives the place ownership back only for its own span.
+var _interp_lent_tail_name: text = ""
+var _interp_lent_tail_start: i64 = -1
+var _interp_lent_tail_end: i64 = -1
+var _interp_lent_tail_line: i64 = -1
+var _interp_lent_tail_col: i64 = -1
+
+fn interp_lent_tail_record(name: text, span: Span):
+    _interp_lent_tail_name = name
+    _interp_lent_tail_start = span.start
+    _interp_lent_tail_end = span.end
+    _interp_lent_tail_line = span.line
+    _interp_lent_tail_col = span.col
+
+fn interp_lent_tail_clear():
+    if _interp_lent_tail_name != "":
+        _interp_lent_tail_name = ""
+
+fn interp_lent_tail_take(span: Span) -> text:
+    """The recorded place when the record was made for this very call
+    expression (same non-empty span); always clears the record."""
+    if _interp_lent_tail_name == "":
+        return ""
+    val name = _interp_lent_tail_name
+    _interp_lent_tail_name = ""
+    if span.end > 0 and _interp_lent_tail_start == span.start and _interp_lent_tail_end == span.end and _interp_lent_tail_line == span.line and _interp_lent_tail_col == span.col:
+        return name
+    ""
+
+fn interp_copyout_supported_value(v: Value) -> bool:
+    match v:
+        case Value.Int(_): true
+        case Value.Float(_): true
+        case Value.Bool(_): true
+        case Value.Char(_): true
+        case Value.String(_): true
+        case Value.Array(_): true
+        case Value.Dict(_): true
+        case Value.Struct(_, _): true
+        case Value.Tuple(_): true
+        case _: false
+
+fn interp_copyout_copy_values(xs: [Value]) -> [Value]:
+    var out: [Value] = []
+    for v in xs:
+        out.push(v)
+    out
+
+fn interp_copyout_pin_candidate(e: HirExpr) -> bool:
+    """Only a Field/Index chain can carry a module-level index to pin; every
+    other argument shape costs this one match."""
+    match e.kind:
+        case HirExprKind.Index(_, _): true
+        case HirExprKind.Field(_, _, _): true
+        case _: false
+
+fn interp_copyout_is_index(e: HirExpr) -> bool:
+    """Gate for copyout_computed_index at every call argument. Discriminant
+    only, so the seed keeps this a read-only leaf (no entry copy of `e`);
+    copyout_computed_index binds the Index payload and deep-copies its
+    HirExpr argument on entry, which every argument paid before."""
+    match e.kind:
+        case HirExprKind.Index(_, _): true
+        case _: false
+
+# ---- Does a callee write a parameter? (transfer only into writers) ----
+# A transferred array is marked owned in the callee only when the callee may
+# write that parameter. "Write" is conservative: any use of the name other than
+# `name.len()` / `name.is_empty()` counts (index or field stores, any other
+# method, passing it on, a closure capture, aliasing, iteration), as does an
+# assignment rooted at it and any name the walk cannot resolve. An untouched
+# parameter still holds the caller's unique array on return, so the caller
+# keeps owning it (interp_copyout_pack owned flag) without the callee paying
+# the owned-mark and scope-pop bookkeeping.
+
+struct InterpParamUse:
+    name: text
+    total: i64
+    safe: i64
+    written: bool
+    ctx: EvalContext
+
+fn interp_expr_names(e: HirExpr, name: text, ctx: EvalContext) -> bool:
+    match e.kind:
+        case HirExprKind.NamedVar(_, n): n == name
+        case HirExprKind.Var(sym): resolve_sym_name(sym, ctx) == name
+        case _: false
+
+fn interp_expr_rooted_at(e: HirExpr, name: text, ctx: EvalContext) -> bool:
+    match e.kind:
+        case HirExprKind.NamedVar(_, n): n == name
+        case HirExprKind.Var(sym): resolve_sym_name(sym, ctx) == name
+        case HirExprKind.Field(b, _, _): interp_expr_rooted_at(b, name, ctx)
+        case HirExprKind.Index(b, _): interp_expr_rooted_at(b, name, ctx)
+        case _: false
+
+fn interp_param_use_visit(node: HirWalkNode, state: InterpParamUse) -> InterpParamUse:
+    var st = state
+    match node:
+        case HirWalkNode.Expr(e):
+            match e.kind:
+                case HirExprKind.NamedVar(_, n):
+                    if n == st.name:
+                        st.total = st.total + 1
+                case HirExprKind.Var(sym):
+                    val vn = resolve_sym_name(sym, st.ctx)
+                    if vn == st.name or vn == "":
+                        st.total = st.total + 1
+                case HirExprKind.MethodCall(recv, mname, margs, _):
+                    if margs.len() == 0 and (mname == "len" or mname == "is_empty") and interp_expr_names(recv, st.name, st.ctx):
+                        st.safe = st.safe + 1
+                case _: ()
+        case HirWalkNode.Stmt(stmt):
+            match stmt.kind:
+                case HirStmtKind.Assign(target, _, _):
+                    if interp_expr_rooted_at(target, st.name, st.ctx):
+                        st.written = true
+                case _: ()
+        case _: ()
+    st
+
+struct InterpParamWrites:
+    """One function's verdicts, keyed by its defining module and symbol.
+    Identity is checked on every hit (module path, name, span) so two
+    same-named functions in different modules never share a verdict."""
+    module_path: text
+    name: text
+    start: i64
+    end: i64
+    written: [bool]
+
+# Symbol id -> verdicts of every function with that id (ids repeat across modules).
+var _interp_param_writes: Dict<i64, [InterpParamWrites]> = {}
+
+fn interp_param_writes_hit(sym: i64, module_path: text, name: text, start: i64, end: i64) -> [bool]:
+    """A cached verdict for exactly this function, else empty."""
+    if val bucket = _interp_param_writes.get(sym):
+        for e in bucket:
+            if e.module_path == module_path and e.name == name and e.start == start and e.end == end:
+                return e.written
+    _interp_empty_bool
+
+fn interp_param_writes(fn_: HirFunction, ctx: EvalContext) -> [bool]:
+    """Per parameter: the body may write it. Computed once per function and
+    cached under (defining module, symbol). The defining module is ctx.module
+    only when that module's own table holds this exact function; otherwise
+    (a call dispatched under another module's context) every parameter counts
+    as written and nothing is cached, which keeps the transfer sound."""
+    var all_written: [bool] = []
+    for p0 in fn_.params:
+        all_written.push(true)
+    val sym = fn_.symbol.id
+    if sym < 0:
+        return all_written
+    if val own = ctx.module.functions.get(fn_.symbol):
+        if own.name != fn_.name or own.span.start != fn_.span.start or own.span.end != fn_.span.end or own.params.len() != fn_.params.len():
+            return all_written
+    else:
+        return all_written
+    var written: [bool] = []
+    for p in fn_.params:
+        val use0 = InterpParamUse(name: p.name, total: 0, safe: 0, written: false, ctx: ctx)
+        val use1 = walk_hir_block<InterpParamUse>(fn_.body, use0, interp_param_use_visit)
+        written.push(use1.written or use1.total > use1.safe)
+    var bucket: [InterpParamWrites] = []
+    if val old = _interp_param_writes.get(sym):
+        for e in old:
+            bucket.push(e)
+    bucket.push(InterpParamWrites(module_path: ctx.module.path, name: fn_.name, start: fn_.span.start, end: fn_.span.end, written: written))
+    _interp_param_writes[sym] = bucket
+    written
+
+fn interp_copyout_struct_receiver(is_method: bool, name: text, value: Value) -> bool:
+    # A method binds its receiver as self/me. Param 0 of a free me fn is the
+    # receiver whatever its name (Ruling A, seed param_writes_back twin):
+    # backend_interp_free_me_receiver_not_named_self_2026-12-15.
+    if is_method and name != "self" and name != "me":
+        return false
+    match value:
+        case Value.Struct(_, _): true
+        case _: false
+
+fn interp_copyout_index_is_plain(ix: HirExpr) -> bool:
+    """An index copy-out never pins: a literal or a variable (re-read or
+    pinned by copyout_pin_index), or a range (a slice is a copy, never a
+    copy-out place, so its bounds keep their own evaluation)."""
+    match ix.kind:
+        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) |
+                HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None) |
+                HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) |
+                HirExprKind.Range(_, _, _, _): true
+        case _: false
+
+fn interp_copyout_prepin_needed(e: HirExpr) -> bool:
+    """A Field/Index chain rooted at a variable with an index that is neither
+    a literal nor a variable (e.g. the receiver `ps[pick()]`): copy-out cannot
+    re-evaluate that index, so it must be evaluated once and pinned before the
+    place is read (copyout_prepin_place). A chain rooted elsewhere is never a
+    copy-out place, so its evaluation order is left alone."""
+    var cur = e
+    var impure = false
+    var steps = 0
+    while steps < 64:
+        steps = steps + 1
+        match cur.kind:
+            case HirExprKind.NamedVar(_, _): return impure
+            case HirExprKind.Var(_): return impure
+            case HirExprKind.Field(fb, _, _):
+                cur = fb
+            case HirExprKind.Index(ib, ix):
+                if not interp_copyout_index_is_plain(ix):
+                    impure = true
+                cur = ib
+            case _: return false
+    false
+
+fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
+    if fn_.is_mutable and not fn_.is_static:
+        if fn_.is_method:
+            return true
+        if fn_.params.len() > 0:
+            return true
+    for p in fn_.params:
+        if interp_copyout_param_eligible(p):
+            return true
+    false
+
+fn interp_copyout_param_eligible(param: HirParam) -> bool:
+    # Both parameter spellings bind plain argument values in this interpreter.
+    # Explicit runtime references are excluded by interp_copyout_supported_value.
+    if param.name == "self" or param.name == "me":
+        return false
+    match param.type_.kind:
+        case HirTypeKind.Ref(_, mutable): mutable
+        case _: param.is_mutable
+
+fn interp_binop_disc(op: HirBinOp) -> i64:
+    match op:
+        case HirBinOp.Add: 0
+        case HirBinOp.Sub: 1
+        case HirBinOp.Mul: 2
+        case HirBinOp.Div: 3
+        case HirBinOp.Mod: 4
+        case HirBinOp.Pow: 5
+        case HirBinOp.MatMul: 6
+        case HirBinOp.Eq: 7
+        case HirBinOp.NotEq: 8
+        case HirBinOp.Lt: 9
+        case HirBinOp.LtEq: 10
+        case HirBinOp.Gt: 11
+        case HirBinOp.GtEq: 12
+        case HirBinOp.And: 13
+        case HirBinOp.Or: 14
+        case HirBinOp.BitAnd: 15
+        case HirBinOp.BitOr: 16
+        case HirBinOp.BitXor: 17
+        case HirBinOp.Shl: 18
+        case HirBinOp.Shr: 19
+        case HirBinOp.BroadcastAdd: 20
+        case HirBinOp.BroadcastSub: 21
+        case HirBinOp.BroadcastMul: 22
+        case HirBinOp.BroadcastDiv: 23
+        case HirBinOp.BroadcastPow: 24
+        case HirBinOp.PipeForward: 25
+        case HirBinOp.Compose: 26
+        case HirBinOp.ComposeBack: 27
+        case HirBinOp.Parallel: 28
+        case HirBinOp.LayerConnect: 29
+        case HirBinOp.In: 30
+        case HirBinOp.NotIn: 31
+        case HirBinOp.Is: 32
+        case HirBinOp.IsNot: 33
+        case HirBinOp.Concat: 34
+
+fn spec_panic_message(e: BackendError) -> text?:
+    """Original message of a `panic(...)` error (BuiltinTag.Panic below), else
+    None. Structural, like the seed's codes::PANIC match: it reads the
+    `panic_message` field, so a wrapper that rewrites `message` cannot hide a
+    panic and an error that merely says "panic: " is not one. A bare `panic()`
+    reads as "panic"."""
+    e.panic_message
+
+var _builtin_tag_map: Dict<text, i64> = {}
+var _builtin_tag_map_ready: i64 = 0
+
+fn _init_builtin_tag_map():
+    _builtin_tag_map["__assert"] = 1
+    _builtin_tag_map["panic"] = 2
+    _builtin_tag_map["print"] = 3
+    _builtin_tag_map["println"] = 4
+    _builtin_tag_map["to_string"] = 5
+    _builtin_tag_map["str"] = 5
+    _builtin_tag_map["text"] = 5
+    _builtin_tag_map["type_of"] = 6
+    _builtin_tag_map["clone"] = 7
+    _builtin_tag_map["file_exists"] = 8
+    _builtin_tag_map["rt_file_exists_probe_begin"] = 9
+    _builtin_tag_map["rt_file_exists_probe_end"] = 10
+    _builtin_tag_map["file_is_regular_no_follow"] = 11
+    _builtin_tag_map["file_read"] = 12
+    _builtin_tag_map["file_write"] = 13
+    _builtin_tag_map["file_delete"] = 14
+    _builtin_tag_map["env_get"] = 15
+    _builtin_tag_map["env_set"] = 16
+    _builtin_tag_map["spec_catch_panic"] = 17
+    _builtin_tag_map["Some"] = 18
+    _builtin_tag_map["Ok"] = 19
+    _builtin_tag_map["Err"] = 20
+    _builtin_tag_map_ready = 1
+
+fn lookup_builtin_or_special_code(name: text) -> i64:
+    """Single-probe code lookup: 0=user fn, 1..16=builtin, 17=spec_catch_panic, 18..20=Some/Ok/Err."""
+    if _builtin_tag_map_ready == 0:
+        _init_builtin_tag_map()
+    # rc.75/rc.76 Stage-2/3 bootstrap compat (native_option_method_ignores_dict_get_presence_bit_2026-12-04):
+    # pre-2026-12-04 producers miscompile `.is_none()`/`.unwrap()` on `Dict<text, i64>.get(...)`
+    # (stored 3 "print" collides with RT_NIL=3; other ints double-decode via `>> 3`).
+    if not _builtin_tag_map.contains_key(name):
+        return 0
+    _builtin_tag_map[name]
+
+fn lookup_builtin_tag(name: text) -> BuiltinTag:
+    """Map a function name to its BuiltinTag via an O(1) lookup table."""
+    val code = lookup_builtin_or_special_code(name)
+    if code == 0 or code > 16:
+        return BuiltinTag.Unknown
+    match code:
+        case 1: BuiltinTag.Assert
+        case 2: BuiltinTag.Panic
+        case 3: BuiltinTag.Print
+        case 4: BuiltinTag.Println
+        case 5: BuiltinTag.ToString
+        case 6: BuiltinTag.TypeOf
+        case 7: BuiltinTag.Clone
+        case 8: BuiltinTag.FileExists
+        case 9: BuiltinTag.FileExistsProbeBegin
+        case 10: BuiltinTag.FileExistsProbeEnd
+        case 11: BuiltinTag.FileIsRegularNoFollow
+        case 12: BuiltinTag.FileRead
+        case 13: BuiltinTag.FileWrite
+        case 14: BuiltinTag.FileDelete
+        case 15: BuiltinTag.EnvGet
+        case 16: BuiltinTag.EnvSet
+        case _: BuiltinTag.Unknown
+
+fn interp_method_key(qualified: text) -> text:
+    """`Type::method` of a method symbol name, dropping any module prefix
+    (`a.b.Type::method` -> `Type::method`); "" when it is not a method name."""
+    val sep = qualified.index_of("::")
+    if sep < 0:
+        return ""
+    val owner = qualified.substring(0, sep)
+    val dot = owner.last_index_of(".")
+    val type_name = if dot >= 0: owner.substring(dot + 1, owner.byte_len()) else: owner
+    "{type_name}{qualified.substring(sep, qualified.byte_len())}"
+
+fn interp_const_indexes(m: HirModule) -> [i64]:
+    """0..n-1 over `m`'s module constants (all still to bind)."""
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < m.constants.len():
+        out.push(i)
+        i = i + 1
+    out
+
+fn interp_key_matches(qualified: text, key: text) -> bool:
+    """`qualified` names `key`'s method, allowing a trait segment between
+    type and method (`m.i64::m.Trait::to_equal` matches `i64::to_equal`)."""
+    val c = interp_method_key(qualified)
+    if c == "" or c == key:
+        return c == key
+    val ks = key.index_of("::")
+    val cs = c.index_of("::")
+    if ks < 0 or cs < 0 or c.substring(0, cs) != key.substring(0, ks):
+        return false
+    c.ends_with(key.substring(ks, key.byte_len()))
+
+fn interp_find_method(pm: HirModule, key: text) -> HirFunction?:
+    """The function of `pm` whose symbol or own name has method key `key`."""
+    for pf_ in pm.functions.values():
+        val pf: HirFunction = pf_
+        if interp_key_matches(pf.name, key):
+            return Some(pf)
+        if val psym = pm.symbols.get_symbol_raw(pf.symbol.id):
+            if interp_key_matches(psym.name, key):
+                return Some(pf)
+    None
+
+fn interp_short_method_key(c: text) -> text:
+    """Collapse `Type::Trait::method` to `Type::method`; returns `c` when
+    there is only one `::` separator."""
+    val first_sep = c.index_of("::")
+    if first_sep < 0:
+        return ""
+    val last_sep = c.last_index_of("::")
+    if last_sep <= first_sep:
+        return c
+    "{c.substring(0, first_sep)}{c.substring(last_sep, c.byte_len())}"
+
+var _interp_module_index_rebuild_count: i64 = 0
+
+# reason: diagnostic counter exposing module-index rebuilds to hotpath unit specs
+@allow(primitive_api)
+pub fn interp_module_index_rebuild_count() -> i64:
+    _interp_module_index_rebuild_count
+
+pub fn interp_reset_module_index_rebuild_count():
+    _interp_module_index_rebuild_count = 0
+
+pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
+    """Build `(names, fn_by_name, fn_by_id, method_by_key)` once for `m`."""
+    _interp_module_index_rebuild_count = _interp_module_index_rebuild_count + 1
+    var names_map: SymbolNameMap = {}
+    for nsym_ in m.symbols.symbols.values():
+        val ns: HirSymbol = nsym_
+        val ns_id: i64 = ns.id.id
+        names_map[ns_id] = ns.name
+    var fn_index: FnByNameMap = {}
+    var fn_by_id: FnByIdMap = {}
+    var method_by_key: FnByNameMap = {}
+    for fidx_fn_ in m.functions.values():
+        val pf: HirFunction = fidx_fn_
+        fn_index[pf.name] = pf
+        val fid: i64 = pf.symbol.id
+        if not fn_by_id.has(fid):
+            fn_by_id[fid] = pf
+        val c_own = interp_method_key(pf.name)
+        if c_own != "":
+            if not method_by_key.has(c_own):
+                method_by_key[c_own] = pf
+            val s_own = interp_short_method_key(c_own)
+            if s_own != "" and s_own != c_own and not method_by_key.has(s_own):
+                method_by_key[s_own] = pf
+        if val psym = m.symbols.get_symbol_raw(fid):
+            val c_sym = interp_method_key(psym.name)
+            if c_sym != "":
+                if not method_by_key.has(c_sym):
+                    method_by_key[c_sym] = pf
+                val s_sym = interp_short_method_key(c_sym)
+                if s_sym != "" and s_sym != c_sym and not method_by_key.has(s_sym):
+                    method_by_key[s_sym] = pf
+    var struct_by_name: StructByNameMap = {}
+    for s_ in m.structs.values():
+        val s: HirStruct = s_
+        if not struct_by_name.has(s.name):
+            struct_by_name[s.name] = s
+    var scope_owner_map: ModuleByNameMap = {}
+    var scope_unbound_map: Dict<text, bool> = {}
+    var scope_type_owner_map: ModuleByNameMap = {}
+    var scope_type_unbound_map: Dict<text, bool> = {}
+    var class_by_name: ClassByNameMap = {}
+    for c_ in m.classes.values():
+        val c: HirClass = c_
+        if not class_by_name.has(c.name):
+            class_by_name[c.name] = c
+    InterpModuleIndex(
+        names: names_map,
+        fn_by_name: fn_index,
+        fn_by_id: fn_by_id,
+        method_by_key: method_by_key,
+        struct_by_name: struct_by_name,
+        class_by_name: class_by_name,
+        scope_owner: scope_owner_map,
+        scope_unbound: scope_unbound_map,
+        scope_type_owner: scope_type_owner_map,
+        scope_type_unbound: scope_type_unbound_map,
+        ready: true
+    )
+
+fn interp_scope_binding_owner(m: HirModule, name: text) -> text:
+    """Defining module of the symbol `m`'s module scope binds `name` to, or
+    "" when `name` is unbound there or carries no owner."""
+    val roots: Dict<text, i64> = m.symbols.root_scope_symbols
+    if not roots.has(name):
+        return ""
+    val sid: i64 = roots[name]
+    if val sym_ = m.symbols.get_symbol_raw(sid):
+        val sym: HirSymbol = sym_
+        return sym.defining_module ?? ""
+    ""
+
+fn interp_cache_scope_owner(cache: ModuleByNameMap, name: text, owner: HirModule):
+    """Record `owner` in a module's shared `scope_owner` Dict."""
+    cache[name] = owner
+
+fn interp_cache_scope_unbound(cache: Dict<text, bool>, name: text):
+    """Record that a module's scope gives `name` no owner."""
+    cache[name] = true
+
+fn interp_guest_enum_identity(type_name: text, symbol: SymbolId, ctx: EvalContext) -> text:
+    if type_name == "": return type_name
+    if val declared = ctx.module.symbols.get_symbol_raw(symbol.id):
+        if declared.kind == SymbolKind.Enum:
+            var owner = declared.defining_module ?? ""
+            if owner == "": owner = ctx.module.name
+            val normalized = hir_symbol_owner_module(owner)
+            if normalized != "": return type_name + "\u001f" + normalized
+    type_name
+
+# Value.Enum stores the guest's names. The host Value tag identifies only
+# the wrapper and cannot distinguish variants of the interpreted enum.
+fn interp_guest_discriminant(args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_enum_discriminant expects one argument", None))
+    match args[0]:
+        case Value.Option(inner):
+            if inner.?: return Ok(Value.Int(0))
+            return Ok(Value.Int(1))
+        case Value.Result(ok, _):
+            if ok.?: return Ok(Value.Int(0))
+            return Ok(Value.Int(1))
+        case Value.Enum(type_identity, variant, _):
+            val identity_parts = type_identity.split("\u001f")
+            val type_name = identity_parts[0]
+            if type_name == "Option" and variant == "Some": return Ok(Value.Int(0))
+            if type_name == "Option" and variant == "None": return Ok(Value.Int(1))
+            if type_name == "Result" and variant == "Ok": return Ok(Value.Int(0))
+            if type_name == "Result" and variant == "Err": return Ok(Value.Int(1))
+            var declaration_module = ctx.module
+            if identity_parts.len() > 1:
+                val owner = identity_parts[1]
+                if owner != hir_symbol_owner_module(ctx.module.name):
+                    match ctx.env.modules_by_name.get(owner):
+                        case Some(provider): declaration_module = provider
+                        case None:
+                            return Err(BackendError.runtime_error("missing enum declaration owner for {type_name}.{variant}", None))
+            for e_ in declaration_module.enums.values():
+                val e: HirEnum = e_
+                if e.name == type_name:
+                    var tag: i64 = 0
+                    var selected_tag: i64 = -1
+                    var seen_tags: Dict<i64, bool> = {}
+                    for v_ in e.variants:
+                        val v: HirVariant = v_
+                        if v.has_discriminant:
+                            match enum_semantic_checked_discriminant_v1(v.discriminant, 0, 0):
+                                case Ok(checked): tag = checked.0
+                                case Err(reason):
+                                    return Err(BackendError.runtime_error(reason, Some(v.span)))
+                        if tag < 0 or tag > 2147483647:
+                            return Err(BackendError.runtime_error("discriminant for {type_name}.{v.name} outside portable runtime range 0..2147483647", Some(v.span)))
+                        if seen_tags.contains_key(tag):
+                            return Err(BackendError.runtime_error("EE-01: duplicate enum discriminant", Some(v.span)))
+                        seen_tags[tag] = true
+                        if v.name == variant: selected_tag = tag
+                        tag = tag + 1
+                    # Validate the declaration even when the requested variant
+                    # precedes a malformed implicit tag or a duplicate.
+                    if selected_tag >= 0: return Ok(Value.Int(selected_tag))
+            return Err(BackendError.runtime_error("missing enum declaration for {type_name}.{variant}", None))
+        case _: return Ok(Value.Int(-1))
+
+# Keep guest values in the interpreter. Even when declared as i64, the
+# compiler's multi-field payload is a tuple consumed by rt_tuple_get.
+fn interp_guest_payload(value: Value) -> Result<Value, BackendError>:
+    match value:
+        case Value.Option(inner):
+            if val x = inner: return Ok(x)
+        case Value.Result(ok, err):
+            if val x = ok: return Ok(x)
+            if val y = err: return Ok(y)
+        case Value.Enum(_, _, payload):
+            if val fields = payload:
+                match fields:
+                    case EnumPayloadValue.Tuple(items):
+                        val slots: [Value] = items
+                        if slots.len() == 1: return Ok(slots[0])
+                        if slots.len() > 1: return Ok(backend_value_tuple_v1(slots))
+                    case EnumPayloadValue.Struct(_):
+                        return Err(BackendError.runtime_error("rt_enum_payload requires a positional variant", None))
+        case _: ()
+    Ok(Value.Nil)
+
+fn interp_guest_tuple_get(value: Value, index: Value) -> Result<Value, BackendError>:
+    var slots: [Value] = []
+    match value:
+        case Value.Tuple(items): slots = items
+        case Value.Array(items): slots = items
+        case _: return Ok(Value.Nil)
+    match index:
+        case Value.Int(n):
+            if n >= 0 and n < slots.len(): return Ok(slots[n])
+            Ok(Value.Nil)
+        case _: Err(BackendError.runtime_error("rt_tuple_get expects an integer index", None))
+
+impl InterpreterBackendImpl:
+    fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
+        val hit: HirFunction? = ctx.fn_by_name.get(name)
+        if hit.is_some():
+            return hit
+        if ctx.has_fn_index:
+            return None
+        val candidates = ctx.module.functions.values()
+        var found_index = -1
+        var i = 0
+        val n = candidates.len()
+        while i < n:
+            val candidate: HirFunction = candidates[i]
+            if candidate.name == name:
+                found_index = i
+            i = i + 1
+        if found_index >= 0:
+            Some(candidates[found_index])
+        else:
+            None
+
+    fn ensure_module_index(m: HirModule, ctx: EvalContext) -> InterpModuleIndex:
+        """Return pre-indexed lookup tables for `m` in O(1), lazily building and
+        caching in `ctx.env` only when `ctx` omitted pre-built indexes."""
+        val env_opt: InterpModuleIndex? = ctx.env.module_indexes.get(m.name)
+        if env_opt.is_some():
+            return env_opt.unwrap()
+        val ctx_opt: InterpModuleIndex? = ctx.module_indexes.get(m.name)
+        if ctx_opt.is_some():
+            return ctx_opt.unwrap()
+        val built = interp_build_module_index(m)
+        ctx.env.cache_module_index(m.name, built)
+        built
+
+    fn provider_context_for(name: text, ctx: EvalContext) -> EvalContext?:
+        """Context of the imported module that defines `name`, sharing the caller's env.
+
+        The calling module's own scope decides, as the HIR resolver did: the
+        module-scope binding of `name` names its defining module. Only a name
+        that binding does not answer falls back to the first provider that
+        defines it (`fn_owner`), which depends on load order."""
+        if not ctx.has_fn_owner:
+            return None
+        if val scoped = self.scoped_owner_module(name, ctx):
+            return Some(self.module_context(scoped, ctx))
+        val owner_opt: HirModule? = ctx.fn_owner.get(name)
+        if owner_opt.is_none():
+            return None
+        val owner: HirModule = owner_opt.unwrap()
+        Some(self.module_context(owner, ctx))
+
+    fn scoped_owner_module(name: text, ctx: EvalContext) -> HirModule?:
+        """The loaded module that defines function `name`, as the calling
+        module's own scope binds it. Import registration records the
+        declaring module as the bound symbol's `defining_module` for explicit
+        and glob imports and through `pub use` / `export use` re-exports.
+        Cached in the calling module's `scope_owner` / `scope_unbound` Dicts:
+        a repeat call costs one get, like a `fn_owner` hit."""
+        # Read and write through the `ctx` fields themselves. On the Rust seed
+        # a typed rebind `val c: Dict<..> = ctx.scope_owner` does not alias
+        # the field: writes through it were lost and every call re-walked
+        # (measured 200 walks for 200 calls; 1 walk this way).
+        val cached_opt: HirModule? = ctx.scope_owner.get(name)
+        if cached_opt.is_some():
+            return cached_opt
+        if ctx.scope_unbound.has(name):
+            return None
+        if val bound_mod = self.scope_bound_module(name, ctx):
+            if self.ensure_module_index(bound_mod, ctx).fn_by_name.has(name):
+                interp_cache_scope_owner(ctx.scope_owner, name, bound_mod)
+                ctx.env.cache_scope_binding(ctx.module.name, name, Some(bound_mod), false)
+                return Some(bound_mod)
+        interp_cache_scope_unbound(ctx.scope_unbound, name)
+        ctx.env.cache_scope_binding(ctx.module.name, name, None, false)
+        None
+
+    fn alias_target_module(name: text, sid: i64, ctx: EvalContext) -> HirModule?:
+        """The loaded module another module defines the call-site symbol `sid`
+        in, when `ctx.module` reaches it through an import alias
+        (`use m.{f as g}`). HIR keeps the physical name `f` on the call site and
+        only the scope key says `g`, so the name cannot identify the binding;
+        the call site's SymbolId can. None for an own or unresolvable symbol."""
+        if sid < 0:
+            return None
+        if val sym_ = ctx.module.symbols.get_symbol_raw(sid):
+            val sym: HirSymbol = sym_
+            if sym.name != name or sym.kind != SymbolKind.Function:
+                return None
+            val owner_raw = sym.defining_module ?? ""
+            if owner_raw == "":
+                return None
+            val owner_name = hir_symbol_owner_module(owner_raw)
+            if owner_name != hir_symbol_owner_module(ctx.module.name):
+                val mod_opt: HirModule? = ctx.env.modules_by_name.get(owner_name)
+                if mod_opt.is_some():
+                    return mod_opt
+        None
+
+    fn function_value_owner(name: text, sid: i64, ctx: EvalContext) -> HirModule?:
+        """Use the call-site function symbol before resolving its physical name.
+        A plain import and a renamed import can have the same physical name."""
+        if val aliased = self.alias_target_module(name, sid, ctx):
+            return Some(aliased)
+        if ctx.fn_by_name.has(name):
+            return Some(ctx.module)
+        if ctx.has_fn_owner:
+            return self.scoped_owner_module(name, ctx)
+        None
+
+    fn scoped_type_owner_module(name: text, ctx: EvalContext) -> HirModule?:
+        """`scoped_owner_module` for a struct or class name: the loaded module
+        the calling module's scope binds type `name` to. Import registration
+        binds an imported type in the module scope with the declaring module
+        as `defining_module`, exactly as it does a function. Cached in the
+        separate `scope_type_owner` / `scope_type_unbound` Dicts (written
+        through the ctx fields, see `scoped_owner_module`)."""
+        val cached_opt: HirModule? = ctx.scope_type_owner.get(name)
+        if cached_opt.is_some():
+            return cached_opt
+        if ctx.scope_type_unbound.has(name):
+            return None
+        if val bound_mod = self.scope_bound_module(name, ctx):
+            val bidx = self.ensure_module_index(bound_mod, ctx)
+            if bidx.struct_by_name.has(name) or bidx.class_by_name.has(name):
+                interp_cache_scope_owner(ctx.scope_type_owner, name, bound_mod)
+                ctx.env.cache_scope_binding(ctx.module.name, name, Some(bound_mod), true)
+                return Some(bound_mod)
+        interp_cache_scope_unbound(ctx.scope_type_unbound, name)
+        ctx.env.cache_scope_binding(ctx.module.name, name, None, true)
+        None
+
+    fn scope_bound_module(name: text, ctx: EvalContext) -> HirModule?:
+        """The loaded module, other than the caller's, that the calling
+        module's scope binding of `name` names as its `defining_module`.
+        Uncached; callers cache per kind."""
+        val bound_raw = interp_scope_binding_owner(ctx.module, name)
+        if bound_raw == "":
+            return None
+        # `defining_module` is the module name; `HirModule.name` is often
+        # the source path. They meet only after owner-name normalization.
+        val bound_to = hir_symbol_owner_module(bound_raw)
+        if bound_to != hir_symbol_owner_module(ctx.module.name):
+            val mod_opt: HirModule? = ctx.env.modules_by_name.get(bound_to)
+            if mod_opt.is_some():
+                return mod_opt
+        None
+
+    fn module_context(owner: HirModule, ctx: EvalContext) -> EvalContext:
+        """Context that evaluates in `owner`, reusing pre-indexed module tables in O(1)."""
+        val oidx = self.ensure_module_index(owner, ctx)
+        EvalContext(
+            env: ctx.env,
+            module: owner,
+            backend: ctx.backend,
+            names: oidx.names,
+            fn_by_name: oidx.fn_by_name,
+            has_fn_index: true,
+            fn_by_id: oidx.fn_by_id,
+            has_fn_by_id: true,
+            method_by_key: oidx.method_by_key,
+            has_method_index: true,
+            struct_by_name: oidx.struct_by_name,
+            class_by_name: oidx.class_by_name,
+            scope_owner: oidx.scope_owner,
+            scope_unbound: oidx.scope_unbound,
+            scope_type_owner: oidx.scope_type_owner,
+            scope_type_unbound: oidx.scope_type_unbound,
+            has_struct_index: true,
+            module_indexes: ctx.module_indexes,
+            provider_method_by_key: ctx.provider_method_by_key,
+            provider_method_owner: ctx.provider_method_owner,
+            provider_method_collisions: ctx.provider_method_collisions,
+            has_provider_method_index: ctx.has_provider_method_index,
+            fn_owner: ctx.fn_owner,
+            has_fn_owner: ctx.has_fn_owner,
+            type_owner: ctx.type_owner,
+            has_type_owner: ctx.has_type_owner,
+            strict_mem: ctx.strict_mem,
+            has_jit_dispatch: ctx.has_jit_dispatch,
+            jit_dispatch_id: ctx.jit_dispatch_id,
+            spy_session: ctx.spy_session
+        )
+
+    fn _spy_arg_int_v1(args: [Value], idx: i64, default_val: i64) -> i64:
+        if idx >= 0 and idx < args.len():
+            match args[idx]:
+                case Value.Int(v): return v
+                case _: return default_val
+        default_val
+
+    fn try_dispatch_spy_pool_intrinsic_v1(name: text, args: [Value], mut ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
+        if name != "__spy_pool_acquire_v1" and name != "__spy_pool_release_v1" and name != "__spy_pool_read_v1":
+            return None
+        val slot_id = self._spy_arg_int_v1(args, 0, 0)
+        val tracked = spy_hir_family_enabled_v1(
+            ctx.spy_session,
+            ctx.module.name,
+            ctx.env.spy_active_fn,
+            SanitizerFamilyV1.Address,
+            false
+        )
+        if name == "__spy_pool_acquire_v1":
+            val payload = self._spy_arg_int_v1(args, 1, 0)
+            val extent = self._spy_arg_int_v1(args, 2, 8)
+            if tracked:
+                if val sess = ctx.spy_session:
+                    val g = spy_hir_pool_acquire_v1(sess, slot_id as u64, payload, extent)
+                    return Some(Ok(Value.Int(g as i64)))
+            var next_g: i64 = 1
+            if ctx.env.spy_unmonitored_pool_gens.has(slot_id):
+                next_g = ctx.env.spy_unmonitored_pool_gens[slot_id] + 1
+            ctx.env.spy_unmonitored_pool_gens[slot_id] = next_g
+            ctx.env.spy_unmonitored_pool_vals[slot_id] = payload
+            return Some(Ok(Value.Int(next_g)))
+        elif name == "__spy_pool_release_v1":
+            val expected_g = self._spy_arg_int_v1(args, 1, 0)
+            if tracked:
+                if val sess = ctx.spy_session:
+                    val ok_r = spy_hir_pool_release_v1(sess, slot_id as u64, expected_g as u64)
+                    return Some(Ok(Value.Int(if ok_r: 1 else: 0)))
+            return Some(Ok(Value.Int(1)))
+        elif name == "__spy_pool_read_v1":
+            val expected_g = self._spy_arg_int_v1(args, 1, 0)
+            val off = self._spy_arg_int_v1(args, 2, 0)
+            val wid = self._spy_arg_int_v1(args, 3, 8)
+            if tracked:
+                if val sess = ctx.spy_session:
+                    val (chk, val_opt) = spy_hir_check_pool_read_v1(
+                        sess,
+                        slot_id as u64,
+                        expected_g as u64,
+                        off,
+                        wid,
+                        ctx.module.name,
+                        ctx.env.spy_active_fn,
+                        span.file,
+                        span.line,
+                        span.col
+                    )
+                    if not chk.ok and sess.stop_before_effect:
+                        return Some(Err(BackendError.runtime_error("spy pre-effect pool read fault", Some(span))))
+                    if val pv = val_opt:
+                        return Some(Ok(Value.Int(pv)))
+                    return Some(Ok(Value.Int(0)))
+            if ctx.env.spy_unmonitored_pool_vals.has(slot_id):
+                return Some(Ok(Value.Int(ctx.env.spy_unmonitored_pool_vals[slot_id])))
+            return Some(Ok(Value.Int(0)))
+        None
+
+    fn linked_runtime_alias(name: text, owner: HirModule, ctx: EvalContext) -> HirFunction?:
+        val index = self.ensure_module_index(owner, ctx)
+        if val target = index.fn_by_name.get(name):
+            if target.is_extern and target.extern_link_name != "" and target.extern_link_name != name:
+                return Some(target)
+        None
+
+    fn call_function(fn_value: Value, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        self.call_function_with_hir_args(fn_value, [], false, args, ctx, span)
+
+    fn dispatch_hir_call_with_hir_args(fn_: HirFunction, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
+        if has_hir_args:
+            self.validate_call_args_contextual_integers(fn_, hir_args, param_offset, caller_ctx)?
+        self.dispatch_hir_call(fn_, args, callee_ctx)
+
+    fn call_function_with_hir_args(fn_value: Value, hir_args: [HirCallArg], has_hir_args: bool, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        val tracing = interp_trace_enabled()
+        if tracing:
+            itrace("[CF] call_function enter")
+        match fn_value:
+            case Value.Function(f):
+                if tracing:
+                    itrace("[CF] Function arm f_nil={f == nil}")
+                # Typed rebind (stage4 extracted-payload hazard, iteration 18).
+                val f_t: FunctionValue = f
+                if tracing:
+                    itrace("[CF] name={f_t.name}")
+                if val spy_res = self.try_dispatch_spy_pool_intrinsic_v1(f_t.name, args, ctx, span):
+                    return spy_res
+                # Check for builtin functions first (single lookup)
+                val bcode = lookup_builtin_or_special_code(f_t.name)
+                if bcode != 0:
+                    if val owner = f_t.owner:
+                        if val target = self.linked_runtime_alias(f_t.name, owner, ctx):
+                            return self.dispatch_hir_call_with_hir_args(target, hir_args, has_hir_args, 0, args, ctx, self.module_context(owner, ctx))
+                    if bcode == 17:
+                        return self.call_spec_catch_panic(args, ctx, span)
+                    if bcode <= 16:
+                        val builtin_result = self.try_call_builtin(f_t.name, args)
+                        if builtin_result.?:
+                            return builtin_result.unwrap()
+
+                # Resolve the HirFunction by NAME, not by symbol key. The HIR
+                # `functions` Dict is keyed by a synthetic per-index SymbolId
+                # (module_lowering iteration 19: the real per-function SymbolId
+                # returned by SymbolTable.lookup is a shared/corrupt struct on
+                # stage4, so struct-keyed insert collapses 2+ functions). The
+                # Function value carries the same corrupt `symbol`, so a
+                # symbol-keyed `.has()/[]` here would miss or nil-deref. Iterate
+                # `.values()` and match on the populated `name` text instead —
+                # the same robust idiom process_module uses to find `main`.
+                # O(1) resolve via the prebuilt name index (perf); fall back to
+                # the linear scan only when the index is absent (non-process_module
+                # entry points). Last-writer-wins matches the old no-break loop.
+                # A value made in another module runs in that module (its
+                # `owner`), not as the invoking module's same-named function.
+                if val f_owner = f_t.owner:
+                    val f_owner_mod: HirModule = f_owner
+                    if f_owner_mod.name != ctx.module.name:
+                        val f_owner_ctx = self.module_context(f_owner_mod, ctx)
+                        if val f_owner_fn = self.resolve_function_by_name(f_t.name, f_owner_ctx):
+                            return self.dispatch_hir_call_with_hir_args(f_owner_fn, hir_args, has_hir_args, 0, args, ctx, f_owner_ctx)
+                val cf_target_hit = self.resolve_function_by_name(f_t.name, ctx)
+                if cf_target_hit.?:
+                    return self.dispatch_hir_call_with_hir_args(cf_target_hit.unwrap(), hir_args, has_hir_args, 0, args, ctx, ctx)
+                # Imported function: run it in its defining module's context
+                # so its own locals, calls and types resolve there.
+                if val owner_ctx = self.provider_context_for(f_t.name, ctx):
+                    if val owner_fn = self.resolve_function_by_name(f_t.name, owner_ctx):
+                        return self.dispatch_hir_call_with_hir_args(owner_fn, hir_args, has_hir_args, 0, args, ctx, owner_ctx)
+                Err(BackendError.runtime_error("function '{f_t.name}' not found", Some(span)))
+
+            case Value.Closure(c):
+                if tracing:
+                    itrace("[CF] Closure arm")
+                val c_t: ClosureValue = c
+                if has_hir_args:
+                    self.validate_param_args_contextual_integers(c_t.params, hir_args, 0, ctx)?
+                self.call_closure(c_t, args, ctx)
+
+            case _:
+                if tracing:
+                    itrace("[CF] default arm (not callable)")
+                Err(BackendError.type_error("value is not callable", Some(span)))
+
+    fn dispatch_hir_call(fn_: HirFunction, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
+        if ctx.has_jit_dispatch:
+            return invoke_jit_dispatch(ctx, fn_, args)
+        self.call_hir_function(fn_, args, ctx)
+
+    fn call_hir_function(fn_: HirFunction, args: [Value], mut ctx: EvalContext) -> Result<Value, BackendError>:
+        # First: params whose caller handed over its owned array (call
+        # ownership transfer); taken before advice or defaults can call.
+        var xfer_idx: [i64] = _interp_empty_i64
+        var cs_names: [text] = _interp_empty_text
+        if _interp_cs_depth >= 0 or _interp_xfer_depth >= 0:
+            xfer_idx = interp_xfer_take(ctx.env.scope_depth())
+            cs_names = self.callsite_take_names(ctx, args)
+            if cs_names.len() > 0:
+                # Only now (an argument can change something): does the callee
+                # have a `mut` param (inline: no HirFunction entry copy).
+                var cs_wants = false
+                for cs_p in fn_.params:
+                    var cs_mut = cs_p.is_mutable
+                    match cs_p.type_.kind:
+                        case HirTypeKind.Ref(_, cs_ref_mut): cs_mut = cs_ref_mut
+                        case _: ()
+                    if cs_mut and cs_p.name != "self" and cs_p.name != "me":
+                        cs_wants = true
+                if not cs_wants:
+                    cs_names = _interp_empty_text
+        # `mut` array params read their argument place key now, after every
+        # argument was evaluated, in the caller's scope (before enter_frame).
+        # Two `mut` params naming the same place share one copy of it.
+        val call_vals: [Value] = if cs_names.len() > 0: self.mut_args_prepare(fn_, args, cs_names, xfer_idx, ctx) else: args
+        val m_owned: [i64] = if cs_names.len() > 0: _interp_margs_owned else: _interp_empty_i64
+        if not increment_recursion_depth():
+            val depth_limit = get_max_recursion_depth()
+            return Err(BackendError.runtime_error("stack overflow: recursion depth exceeded limit ({depth_limit}) in {fn_.name}", Some(fn_.span)))
+        # Advice observes owned extern calls just as it observes HIR bodies.
+        val has_aop = ctx.module.aop_advices.len() > 0
+        if has_aop:
+            self.interp_aop_run_before(fn_, ctx)
+        if fn_.is_extern:
+            # Many ABI bindings match by name only, so a missed symbol lookup
+            # still consults the table with an empty owner.
+            var owner = ""
+            if val symbol = ctx.module.symbols.get_symbol_raw(fn_.symbol.id):
+                owner = symbol.defining_module ?? ""
+            var optional_return = false
+            match fn_.return_type.kind:
+                case HirTypeKind.Optional(_): optional_return = true
+                case _: ()
+            # Todo 1138: a body-less `@extern("runtime", "rt_x")` alias binds `rt_x`.
+            val abi_name = if fn_.extern_link_name != "": fn_.extern_link_name else: fn_.name
+            if val spy_ext = self.try_dispatch_spy_pool_intrinsic_v1(abi_name, args, ctx, fn_.span):
+                decrement_recursion_depth()
+                return spy_ext
+            if val result = self.try_extern_run_abi(abi_name, owner, args, optional_return, ctx):
+                if has_aop:
+                    match result:
+                        case Ok(value): self.interp_aop_run_after(fn_, ctx, value)
+                        # Backend execution errors propagate without after
+                        # advice, matching eval_block(...)? below. after_error
+                        # advice applies to a returned Value.Result error.
+                        case Err(_): ()
+                decrement_recursion_depth()
+                return result
+            # Owner decision 2026-12-04: an extern has no Simple body, so a
+            # missing runtime binding is an error, never a silent nil.
+            decrement_recursion_depth()
+            return Err(BackendError.runtime_error("unbound extern function: {abi_name} (no runtime binding)", Some(fn_.span)))
+        # AOP hook (task #31): weave declarative `on pc{...} use ... before`
+        # advice for interpreted calls. See interpreter_aop_weave.spl.
+        val frame_depth = ctx.env.scope_depth()
+        val caller_base = ctx.env.enter_frame()
+        val prev_spy_fn = ctx.env.spy_active_fn
+        ctx.env.spy_active_fn = fn_.name
+        if ctx.spy_session.is_some():
+            spy_hir_record_fn_enter_v1(ctx.spy_session, ctx.module.name, fn_.name)
+
+        # Bind parameters
+        val n_params = fn_.params.len()
+        val n_args = args.len()
+        # Copy-out gate, computed in the bind loop so ordinary calls pay one
+        # bool read per parameter and nothing after the body.
+        var has_mut_param = false
+        var copy_receiver = false
+        var xfer_untouched: [i64] = _interp_empty_i64
+        var vs_slots: [InterpValStructSlot] = _interp_empty_vs_slots
+        var i = 0
+        while i < n_params:
+            val param = fn_.params[i]
+            if i < n_args and not has_mut_param:
+                # Same answer as interp_copyout_param_eligible, read inline:
+                # its `Ref(_, mutable)` payload binding is not a read-only leaf
+                # for the seed's site-J gate, so each call there deep-copied
+                # the HirParam on entry (~8 never-freed blocks per parameter).
+                var copyout_candidate = param.is_mutable
+                match param.type_.kind:
+                    case HirTypeKind.Ref(_, ref_mutable): copyout_candidate = ref_mutable
+                    case _: ()
+                if copyout_candidate:
+                    has_mut_param = param.name != "self" and param.name != "me"
+            val value = if i < n_args:
+                call_vals[i]
+            elif param.has_default:
+                val def_chk = if (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance) or hir_local_annotation_state(ctx.module, param.symbol) != 0):
+                    self.validate_contextual_integer_slot(param.default, param.type_, ctx)
+                else:
+                    Ok(())
+                if def_chk.is_err():
+                    interp_vs_frame_pop(frame_depth)
+                    ctx.env.spy_active_fn = prev_spy_fn
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    decrement_recursion_depth()
+                    return Err(def_chk.unwrap_err())
+                match self.eval_expr(param.default, ctx):
+                    case Ok(dv): dv
+                    case Err(e):
+                        interp_vs_frame_pop(frame_depth)
+                        ctx.env.spy_active_fn = prev_spy_fn
+                        ctx.env.leave_frame(frame_depth, caller_base)
+                        decrement_recursion_depth()
+                        return Err(e)
+            else:
+                interp_vs_frame_pop(frame_depth)
+                ctx.env.spy_active_fn = prev_spy_fn
+                ctx.env.leave_frame(frame_depth, caller_base)
+                decrement_recursion_depth()
+                return Err(BackendError.runtime_error("missing argument for parameter {param.name}", Some(fn_.span)))
+
+            # Env is name-keyed (iteration 21, target (a)); HirParam.name is
+            # reliable while param.symbol is a corrupt looked-up handle.
+            ctx.env.define(param.name, value)
+            val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
+            val tracked_param_ty: HirType? = if param_has_decl and rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
+            ctx.env.set_declared_type(param.name, tracked_param_ty)
+            # Same answer as interp_copyout_param_eligible, read inline (no
+            # HirParam entry copy), and only when a transfer or a shared group
+            # names this position.
+            var bind_mut = false
+            if (xfer_idx.len() > 0 and xfer_idx.contains(i)) or (m_owned.len() > 0 and m_owned.contains(i)):
+                bind_mut = param.is_mutable
+                match param.type_.kind:
+                    case HirTypeKind.Ref(_, bind_ref_mut): bind_mut = bind_ref_mut
+                    case _: ()
+                bind_mut = bind_mut and param.name != "self" and param.name != "me"
+            if bind_mut and xfer_idx.len() > 0 and xfer_idx.contains(i):
+                var xfer_writes = interp_param_writes_hit(fn_.symbol.id, ctx.module.path, fn_.name, fn_.span.start, fn_.span.end)
+                if xfer_writes.len() == 0:
+                    xfer_writes = interp_param_writes(fn_, ctx)
+                if i < xfer_writes.len() and not xfer_writes[i]:
+                    if xfer_untouched.len() == 0:
+                        xfer_untouched = []
+                    xfer_untouched.push(i)
+                else:
+                    ctx.env.mark_owned_array(param.name, frame_depth)
+            if bind_mut and m_owned.len() > 0 and m_owned.contains(i):
+                ctx.env.mark_shared_mut(param.name, frame_depth)
+            # HIR carries me on the function for implicit and explicit receivers.
+            var is_me_recv = false
+            if i == 0 and i < n_args and fn_.is_mutable and not fn_.is_static:
+                copy_receiver = interp_copyout_struct_receiver(fn_.is_method, param.name, value)
+                is_me_recv = copy_receiver
+                if copy_receiver:
+                    # A non-source binding scoped to this frame authorizes self stores.
+                    ctx.env.define("<me:struct>", Value.Bool(true))
+                    has_mut_param = true
+            if not is_me_recv and i < n_args:
+                val arg_is_struct = match value:
+                    case Value.Struct(_, _): true
+                    case _: false
+                if arg_is_struct and interp_struct_has_container_field_v1(value):
+                    var param_copyout = false
+                    if param.name != "self" and param.name != "me":
+                        param_copyout = param.is_mutable
+                        match param.type_.kind:
+                            case HirTypeKind.Ref(_, vs_ref_mut): param_copyout = vs_ref_mut
+                            case _: ()
+                    if not param_copyout:
+                        if vs_slots.len() == 0:
+                            vs_slots = []
+                        vs_slots.push(InterpValStructSlot(
+                            param_idx: i,
+                            param_name: param.name,
+                            entry_val: value,
+                            replaced_paths: [],
+                            carried_snapshots: {}
+                        ))
+            i = i + 1
+
+        if vs_slots.len() > 0:
+            _interp_vs_frames.push(InterpValStructFrame(frame_depth: frame_depth, slots: vs_slots))
+
+        # Validate implicit narrow return tail before body execution, and track active return type.
+        val tail_chk = if interp_admits_narrow_int_slot(fn_.return_type):
+            self.validate_contextual_integer_tail(fn_.body, fn_.return_type, ctx)
+        else:
+            Ok(())
+        if tail_chk.is_err():
+            if vs_slots.len() > 0:
+                interp_vs_frame_pop(frame_depth)
+            ctx.env.spy_active_fn = prev_spy_fn
+            ctx.env.leave_frame(frame_depth, caller_base)
+            decrement_recursion_depth()
+            return Err(tail_chk.unwrap_err())
+        val active_ret_ty: HirType? = if rt_heap_ref_wellformed(fn_.return_type) and interp_admits_narrow_int_slot(fn_.return_type): Some(fn_.return_type) else: None
+        ctx.env.push_return_type(active_ret_ty)
+
+        # Execute body directly in the parameter frame scope (no redundant second scope).
+        # A `return` arrives as a ControlFlow error carrying its value on the env.
+        var result: Value = Value.Nil
+        match self.eval_block_body(fn_.body, ctx):
+            case Ok(v): result = v
+            case Err(e):
+                if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
+                    result = e.ctl_value ?? Value.Nil
+                else:
+                    if vs_slots.len() > 0:
+                        interp_vs_frame_pop(frame_depth)
+                    ctx.env.pop_return_type()
+                    ctx.env.spy_active_fn = prev_spy_fn
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    decrement_recursion_depth()
+                    return Err(e)
+
+        ctx.env.pop_return_type()
+
+        if ctx.env.scope_depth() != frame_depth + 1:
+            ctx.env.truncate_scopes(frame_depth + 1)
+        # Read `mut` params from the parameter frame itself (after
+        # unwinding any early-return blocks, before the frame is popped), so a
+        # shadowing inner local is never mistaken for the parameter.
+        var out_idx: [i64] = _interp_empty_i64
+        var out_vals: [Value] = _interp_empty_values
+        # "Lent" only for the push that IS the body's tail expression (its value
+        # is the call's result), never a mark left by an earlier statement.
+        if has_mut_param:
+            val tail_push = if ctx.env.lent_array != "": interp_block_tail_push_name(fn_.body, ctx) else: ""
+            var j = 0
+            while j < n_params and j < n_args:
+                val mp = fn_.params[j]
+                var mp_copyout = false
+                if j == 0 and copy_receiver:
+                    mp_copyout = true
+                elif mp.name != "self" and mp.name != "me":
+                    mp_copyout = mp.is_mutable
+                    match mp.type_.kind:
+                        case HirTypeKind.Ref(_, mp_ref_mut): mp_copyout = mp_ref_mut
+                        case _: ()
+                if mp_copyout:
+                    # Peeked before resolve_binding forgets it.
+                    val mp_owned = ctx.env.owns_array(mp.name, frame_depth) or (xfer_untouched.len() > 0 and xfer_untouched.contains(j))
+                    val mp_lent = tail_push != "" and tail_push == mp.name and ctx.env.lent_is(mp.name)
+                    if val final_v = ctx.env.resolve_binding(mp.name).value:
+                        if interp_copyout_supported_value(final_v):
+                            if out_idx.len() == 0:
+                                out_idx = []
+                                out_vals = []
+                            out_idx.push(interp_copyout_pack(j, mp_owned, mp_lent))
+                            out_vals.push(final_v)
+                j = j + 1
+        if vs_slots.len() > 0:
+            if _interp_vs_frames.len() > 0 and _interp_vs_frames[_interp_vs_frames.len() - 1].frame_depth == frame_depth:
+                val done_frame = _interp_vs_frames[_interp_vs_frames.len() - 1]
+                for slot in done_frame.slots:
+                    if val cur_vs = ctx.env.resolve_binding_peek(slot.param_name).value:
+                        val (merged_vs, vs_changed) = self.merge_val_struct_containers(slot.entry_val, cur_vs, "", slot.replaced_paths, slot.carried_snapshots)
+                        if vs_changed:
+                            if out_idx.len() == 0:
+                                out_idx = []
+                                out_vals = []
+                            out_idx.push(slot.param_idx + INTERP_COPYOUT_VAL_CARRY_FLAG)
+                            out_vals.push(merged_vs)
+            interp_vs_frame_pop(frame_depth)
+        ctx.env.spy_active_fn = prev_spy_fn
+        ctx.env.leave_frame(frame_depth, caller_base)
+        decrement_recursion_depth()
+        # AOP hook (task #31): weave after_success/after_error advice.
+        if has_aop:
+            self.interp_aop_run_after(fn_, ctx, result)
+        # Published last: advice above may itself run calls that use the slot.
+        if out_idx.len() > 0:
+            interp_copyout_publish(frame_depth, out_idx, out_vals)
+        Ok(result)
+
+    # ---- call ownership transfer (see interp_xfer_take) ----
+
+    fn callsite_place_chain_key(e: HirExpr, ctx: EvalContext) -> text:
+        """Dot-separated place key for a variable or pure field chain, including `self`/`me` bases."""
+        val extracted = interp_extract_place_chain_v1(e)
+        if not extracted.valid:
+            return ""
+        val root = if extracted.named_root != "":
+            extracted.named_root
+        else:
+            resolve_sym_name(SymbolId(id: extracted.var_sym_id), ctx)
+        interp_format_place_chain_key_v1(root, extracted.fields)
+
+    fn callsite_place_key(e: HirExpr, ctx: EvalContext) -> text:
+        """Canonical key for deferred `mut` array re-read / alias merging:
+        bare locals (excluding bare `self`/`me`, matching copyout_bare_name)
+        or pure field chains such as `self.items` / `s.box.items`."""
+        val bare = self.copyout_bare_name(e, ctx)
+        if bare != "":
+            return bare
+        if interp_plain_var_arg(e):
+            return ""
+        self.callsite_place_chain_key(e, ctx)
+
+    fn read_place_key(key: text, ctx: EvalContext) -> Value?:
+        """Re-read a variable or field-chain place key in `ctx.env`."""
+        if not key.contains("."):
+            return ctx.env.lookup(key)
+        val parts = key.split(".")
+        if parts.len() == 0:
+            return None
+        var cur: Value = Value.Nil
+        match ctx.env.lookup(parts[0]):
+            case Some(rv): cur = rv
+            case None: return None
+        var idx = 1
+        while idx < parts.len():
+            val fname = parts[idx]
+            val target = match cur:
+                case Value.Ref(_, _): self.deref_value(cur, ctx)
+                case _: cur
+            var next_opt: Value? = None
+            match target:
+                case Value.Struct(_, sfields):
+                    val sf: Dict<text, Value> = sfields
+                    next_opt = interp_step_struct_field_v1(sf, fname)
+                case Value.Object(objv):
+                    val ov: ObjectValue = objv
+                    next_opt = ctx.env.store.get_field(ov.handle, fname)
+                case _:
+                    return None
+            match next_opt:
+                case Some(nv): cur = nv
+                case None: return None
+            idx = idx + 1
+        Some(cur)
+
+    fn callsite_take_names(ctx: EvalContext, args: [Value]) -> [text]:
+        """The place key each argument names (receiver first), when the
+        call-site slot was published for this call, the callee has `mut`
+        params, and mut_args_prepare can change something: an argument ran
+        code after an earlier argument was read, or one place is named
+        twice. Empty otherwise (no allocation); always clears the slot."""
+        if _interp_cs_depth < 0:
+            return _interp_empty_text
+        if _interp_cs_depth != ctx.env.scope_depth():
+            interp_callsite_clear()
+            return _interp_empty_text
+        # Only an array argument can be re-read or shared: none, nothing to do.
+        var arrays = 0
+        for av in args:
+            match av:
+                case Value.Array(_): arrays = arrays + 1
+                case _: ()
+        if arrays == 0:
+            interp_callsite_clear()
+            return _interp_empty_text
+        val has_recv = _interp_cs_has_recv and _interp_cs_recv.len() > 0
+        var runs_code = has_recv and not interp_pure_or_lit_arg(_interp_cs_recv[0])
+        var plain = if has_recv and interp_pure_place_arg(_interp_cs_recv[0]): 1 else: 0
+        for sa in _interp_cs_args:
+            if not runs_code and not interp_pure_or_lit_arg(sa.value):
+                runs_code = true
+            if interp_pure_place_arg(sa.value):
+                plain = plain + 1
+        if not runs_code and (arrays < 2 or plain < 2 or not self.callsite_names_repeat(has_recv, ctx)):
+            interp_callsite_clear()
+            return _interp_empty_text
+        var names: [text] = []
+        if has_recv:
+            names.push(self.callsite_place_key(_interp_cs_recv[0], ctx))
+        for ca in _interp_cs_args:
+            names.push(self.callsite_place_key(ca.value, ctx))
+        interp_callsite_clear()
+        names
+
+    fn callsite_names_repeat(has_recv: bool, ctx: EvalContext) -> bool:
+        """Some caller place reaches two argument positions (no allocation)."""
+        val n = _interp_cs_args.len() + (if has_recv: 1 else: 0)
+        var i = 0
+        while i < n:
+            val ei = if has_recv and i == 0: _interp_cs_recv[0] else: _interp_cs_args[i - (if has_recv: 1 else: 0)].value
+            if interp_pure_place_arg(ei):
+                val ni = self.callsite_place_key(ei, ctx)
+                if interp_alias_merge_eligible_key_v1(ni):
+                    var j = i + 1
+                    while j < n:
+                        val ej: HirExpr = _interp_cs_args[j - (if has_recv: 1 else: 0)].value
+                        if interp_pure_place_arg(ej) and self.callsite_place_key(ej, ctx) == ni:
+                            return true
+                        j = j + 1
+            i = i + 1
+        false
+
+    fn mut_args_prepare(fn_: HirFunction, args: [Value], names: [text], xfer_idx: [i64], ctx: EvalContext) -> [Value]:
+        """Each eligible `mut` array param named by a place key reads that
+        place now (in the caller's scope, after every argument ran), so a
+        later argument's own copy-out is not lost. Two `mut` params naming the
+        same place share one copy of it and own it together (both publish;
+        copyout_merge_aliases merges identical forks once). Returns `args`
+        itself, and allocates nothing, when no argument changes."""
+        var latest_keys: [text] = []
+        var latest_vals: [Value] = []
+        val n = if fn_.params.len() < args.len(): fn_.params.len() else: args.len()
+        var i = 0
+        while i < n:
+            val nm = if i < names.len(): names[i] else: ""
+            if nm != "" and not xfer_idx.contains(i) and not latest_keys.contains(nm):
+                match args[i]:
+                    case Value.Array(_):
+                        if val cur = self.read_place_key(nm, ctx):
+                            latest_keys.push(nm)
+                            latest_vals.push(cur)
+                    case _: ()
+            i = i + 1
+        val prep = interp_prepare_deferred_mut_array_args_v1(fn_.params, args, names, xfer_idx, latest_keys, latest_vals)
+        _interp_margs_owned = prep.owned
+        if prep.changed: prep.args else: args
+
+    fn xfer_plan(has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext) -> [text]:
+        """Per param position (the receiver first when `has_recv`): the plain
+        local argument that owns its array and is named by no other plain
+        argument, else "". Empty when nothing is owned (the common case)."""
+        if not ctx.env.has_owned_arrays():
+            return _interp_empty_text
+        # Only when every argument is a literal or a plain variable: any other
+        # argument (a call, a push, a field read) runs code after a peeked
+        # argument was read and could grow or alias it.
+        if has_recv and not interp_xfer_simple_arg(recv):
+            return _interp_empty_text
+        for sa in call_args:
+            if not interp_xfer_simple_arg(sa.value):
+                return _interp_empty_text
+        # One pass, no allocation until a position is picked: a position names
+        # an owned array that no other argument names.
+        val n_pos = call_args.len() + (if has_recv: 1 else: 0)
+        var plan: [text] = _interp_empty_text
+        var p = 0
+        while p < n_pos:
+            val nm = self.copyout_bare_name(self.xfer_pos_expr(has_recv, recv, call_args, p), ctx)
+            if nm != "" and ctx.env.owned_name(nm):
+                var unique = true
+                var q = 0
+                while q < n_pos and unique:
+                    if q != p and self.copyout_bare_name(self.xfer_pos_expr(has_recv, recv, call_args, q), ctx) == nm:
+                        unique = false
+                    q = q + 1
+                if unique:
+                    val b: ResolvedBinding = ctx.env.resolve_binding_peek(nm)
+                    if b.scope_index >= 0 and ctx.env.owns_array(nm, b.scope_index):
+                        if plan.len() == 0:
+                            plan = []
+                            var f = 0
+                            while f < n_pos:
+                                plan.push("")
+                                f = f + 1
+                        plan[p] = nm
+            p = p + 1
+        plan
+
+    fn xfer_pos_expr(has_recv: bool, recv: HirExpr, call_args: [HirCallArg], p: i64) -> HirExpr:
+        if has_recv:
+            if p == 0:
+                return recv
+            return call_args[p - 1].value
+        call_args[p].value
+
+    fn xfer_arg_value(plan: [text], pos: i64, ctx: EvalContext) -> Value:
+        """A planned argument's value (plan[pos] != ""), read without
+        forgetting its ownership."""
+        ctx.env.resolve_binding_peek(plan[pos]).value ?? Value.Nil
+
+    fn xfer_release(plan: [text], ctx: EvalContext) -> [i64]:
+        """After every argument was evaluated: the planned positions whose
+        binding still owns its array. The caller forgets each (the callee owns
+        it for the call, or the value escaped into a non-call use)."""
+        if plan.len() == 0:
+            return _interp_empty_i64
+        var kept: [i64] = []
+        var p = 0
+        while p < plan.len():
+            val nm = plan[p]
+            if nm != "":
+                val b: ResolvedBinding = ctx.env.resolve_binding_peek(nm)
+                if b.scope_index >= 0 and ctx.env.owns_array(nm, b.scope_index):
+                    kept.push(p)
+                ctx.env.forget_owned_array(nm)
+            p = p + 1
+        kept
+
+    fn copyout_begin(ctx: EvalContext) -> i64:
+        """Call-site half of `mut` param copy-out: drop any stale publication
+        and return the depth tag the immediate callee will publish under."""
+        interp_copyout_clear()
+        ctx.env.scope_depth()
+
+    fn copyout_finish(result: Result<Value, BackendError>, has_recv: bool, recv: HirExpr, call_args: [HirCallArg], depth: i64, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """Store each `mut` param the immediate callee published back
+        into the caller's argument place (best-effort: never fails the call). Parameter 0 maps to `recv` when the
+        call has a receiver (instance method / UFCS), else to `call_args[0]`.
+        Non-place arguments (literals, calls) are skipped."""
+        # A transfer the callee never took (builtin, closure, extern, JIT)
+        # must not reach a later call at this depth.
+        if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
+            interp_xfer_clear()
+        if _interp_copyout_depth != depth:
+            return result
+        # Flags are decoded where used (interp_copyout_pack): no per-call lists.
+        val idx = _interp_copyout_idx
+        val vals = _interp_copyout_vals
+        interp_copyout_clear()
+        if result.is_err():
+            return result
+        val shift = if has_recv: 1 else: 0
+        var targets: [HirExpr] = []
+        var has_target: [bool] = []
+        var k = 0
+        while k < idx.len():
+            val pi = idx[k] % INTERP_COPYOUT_OWNED_FLAG
+            if has_recv and pi == 0:
+                targets.push(recv)
+                has_target.push(true)
+            elif pi - shift < call_args.len():
+                val ca: HirCallArg = call_args[pi - shift]
+                targets.push(ca.value)
+                has_target.push(true)
+            else:
+                targets.push(recv)
+                has_target.push(false)
+            k = k + 1
+        # Aliased `mut` array params (`two(z, z)`): each fork is merged against
+        # the caller's pristine value and ONE reconciled value is stored.
+        var merged_into: [bool] = []
+        if idx.len() > 1:
+            merged_into = self.copyout_merge_aliases(targets, has_target, vals, has_recv, recv, call_args, ctx, span)
+        var has_val_carry = false
+        for raw_idx in idx:
+            if (raw_idx / INTERP_COPYOUT_VAL_CARRY_FLAG) % 2 == 1:
+                has_val_carry = true
+        var mut_written_keys: [text] = []
+        k = 0
+        while k < idx.len():
+            val k_val_carry = (idx[k] / INTERP_COPYOUT_VAL_CARRY_FLAG) % 2 == 1
+            val skip = k_val_carry or (merged_into.len() > k and merged_into[k])
+            # Best-effort, like the seed's write_back_mutable_arguments: a
+            # place that cannot take the store never changes the call result.
+            if not skip and has_target[k] and self.copyout_place_kind(targets[k], ctx) != 0:
+                if has_val_carry:
+                    val wkey = self.callsite_place_key(targets[k], ctx)
+                    if wkey != "":
+                        mut_written_keys.push(wkey)
+                match self.write_back(targets[k], vals[k], ctx, span):
+                    case Ok(_):
+                        # The callee's frame is gone: a plain local that took
+                        # an array the callee still owned holds it alone.
+                        val k_owned = (idx[k] / INTERP_COPYOUT_OWNED_FLAG) % 2 == 1
+                        val k_lent = (idx[k] / INTERP_COPYOUT_LENT_FLAG) % 2 == 1
+                        if k_owned or k_lent:
+                            val back_name = self.copyout_bare_name(targets[k], ctx)
+                            if back_name != "":
+                                val back_idx = ctx.env.resolve_scope_index_peek(back_name)
+                                if back_idx >= 0:
+                                    if k_owned:
+                                        ctx.env.mark_owned_array(back_name, back_idx)
+                                    elif k_lent:
+                                        interp_lent_tail_record(back_name, span)
+                    case Err(_): ()
+            k = k + 1
+        if has_val_carry:
+            k = 0
+            while k < idx.len():
+                val k_val_carry = (idx[k] / INTERP_COPYOUT_VAL_CARRY_FLAG) % 2 == 1
+                if k_val_carry and has_target[k] and self.copyout_place_kind(targets[k], ctx) != 0:
+                    val vkey = self.callsite_place_key(targets[k], ctx)
+                    if vkey == "" or not mut_written_keys.contains(vkey):
+                        match self.write_back(targets[k], vals[k], ctx, span):
+                            case Ok(_): ()
+                            case Err(_): ()
+                k = k + 1
+        result
+
+    fn merge_val_struct_containers(entry_val: Value, cur_val: Value, path_prefix: text, replaced_paths: [text], snapshots: Dict<text, Value>) -> (Value, bool):
+        """Merge only un-replaced container fields (`Array`/`Dict`, recursively
+        through nested `Value.Struct`s) from `cur_val` (or its pre-replacement
+        snapshot) onto `entry_val`. Scalars and replaced containers keep `entry_val`."""
+        var effective_cur = cur_val
+        if replaced_paths.contains(path_prefix):
+            if snapshots.contains_key(path_prefix):
+                effective_cur = snapshots[path_prefix]
+            else:
+                return (entry_val, false)
+        match entry_val:
+            case Value.Struct(etype, efields):
+                match effective_cur:
+                    case Value.Struct(ctype, cfields):
+                        if etype != ctype:
+                            return (entry_val, false)
+                        val ef: Dict<text, Value> = efields
+                        val cf: Dict<text, Value> = cfields
+                        var out_fields: Dict<text, Value> = {}
+                        var any_changed = false
+                        for fname in ef.keys():
+                            val ef_val = ef[fname]
+                            val child_path = if path_prefix == "": fname else: path_prefix + "." + fname
+                            if cf.contains_key(fname):
+                                val (merged_f, f_changed) = self.merge_val_struct_containers(ef_val, cf[fname], child_path, replaced_paths, snapshots)
+                                out_fields[fname] = merged_f
+                                if f_changed:
+                                    any_changed = true
+                            else:
+                                out_fields[fname] = ef_val
+                        if any_changed:
+                            return (Value.Struct(etype, out_fields), true)
+                        return (entry_val, false)
+                    case _:
+                        return (entry_val, false)
+            case Value.Array(_):
+                match effective_cur:
+                    case Value.Array(_):
+                        if not self.values_equal(entry_val, effective_cur):
+                            return (effective_cur, true)
+                        return (entry_val, false)
+                    case _:
+                        return (entry_val, false)
+            case Value.Dict(_):
+                match effective_cur:
+                    case Value.Dict(_):
+                        if not self.values_equal(entry_val, effective_cur):
+                            return (effective_cur, true)
+                        return (entry_val, false)
+                    case _:
+                        return (entry_val, false)
+            case _:
+                return (entry_val, false)
+
+    fn copyout_merge_aliases(targets: [HirExpr], has_target: [bool], vals: [Value], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext, span: Span) -> [bool]:
+        """Seed parity (merge_aliased_mut_array_group, function_exec.rs): when
+        the SAME caller place (variable or pure field chain) reaches two or more `mut` params and every
+        argument naming it is such a param, merge the published array forks
+        against the caller's still-unwritten value -- a fork that extends the
+        base appends its tail, a same-length fork overrides the indices it
+        changed (a later param wins a shared index), any other fork replaces
+        the merge so far -- and store the result once. Returns, per published
+        param, whether it was consumed by a merge. A group whose caller value
+        is not an array, or that also feeds a non-`mut` param, keeps the
+        per-param last-wins store (the seed does the same)."""
+        val n = targets.len()
+        var consumed: [bool] = []
+        var k = 0
+        while k < n:
+            consumed.push(false)
+            k = k + 1
+        var gi = 0
+        while gi < n:
+            val raw_name = if has_target[gi]: self.callsite_place_key(targets[gi], ctx) else: ""
+            val name = if interp_alias_merge_eligible_key_v1(raw_name): raw_name else: ""
+            if name == "" or consumed[gi]:
+                gi = gi + 1
+                continue
+            var members: [i64] = [gi]
+            var gj = gi + 1
+            while gj < n:
+                if has_target[gj] and self.callsite_place_key(targets[gj], ctx) == name:
+                    members.push(gj)
+                gj = gj + 1
+            if members.len() < 2:
+                gi = gi + 1
+                continue
+            # Every argument naming `name` must be one of the published params.
+            var arg_uses = 0
+            if has_recv and self.callsite_place_key(recv, ctx) == name:
+                arg_uses = arg_uses + 1
+            for ca in call_args:
+                if self.callsite_place_key(ca.value, ctx) == name:
+                    arg_uses = arg_uses + 1
+            if arg_uses != members.len():
+                gi = gi + 1
+                continue
+            val base_opt = self.read_place_key(name, ctx)
+            var base: [Value] = []
+            var base_ok = false
+            if val bv = base_opt:
+                match bv:
+                    case Value.Array(be):
+                        base = be
+                        base_ok = true
+                    case _: ()
+            if not base_ok:
+                gi = gi + 1
+                continue
+            val base_len = base.len()
+            # Explicit copies: the merge must never write through to `base` or a fork.
+            var merged: [Value] = interp_copyout_copy_values(base)
+            var changed = false
+            var seen_forks: [i64] = []
+            for m in members:
+                # Two `mut` params bound to one shared copy (mut_args_prepare)
+                # publish the same array twice: merge it once.
+                var dup_fork = false
+                for sm in seen_forks:
+                    if self.copyout_same_array(vals[sm], vals[m]):
+                        dup_fork = true
+                seen_forks.push(m)
+                if dup_fork:
+                    continue
+                match vals[m]:
+                    case Value.Array(fe):
+                        var prefix_same = fe.len() >= base_len
+                        var t = 0
+                        while prefix_same and t < base_len:
+                            if not self.values_equal(fe[t], base[t]):
+                                prefix_same = false
+                            t = t + 1
+                        if prefix_same:
+                            var u = base_len
+                            while u < fe.len():
+                                merged.push(fe[u])
+                                u = u + 1
+                        elif fe.len() == base_len:
+                            var u = 0
+                            while u < base_len:
+                                if not self.values_equal(fe[u], base[u]):
+                                    merged[u] = fe[u]
+                                u = u + 1
+                        else:
+                            merged = interp_copyout_copy_values(fe)
+                        changed = true
+                    case _: ()
+            if changed:
+                match self.write_back(targets[gi], Value.Array(merged), ctx, span):
+                    case Ok(_): ()
+                    case Err(_): ()
+            for m in members:
+                consumed[m] = true
+            gi = gi + 1
+        consumed
+
+    fn copyout_same_array(a: Value, b: Value) -> bool:
+        """Element-wise equal arrays."""
+        match a:
+            case Value.Array(ae):
+                match b:
+                    case Value.Array(be):
+                        if ae.len() != be.len():
+                            return false
+                        var t = 0
+                        while t < ae.len():
+                            if not self.values_equal(ae[t], be[t]):
+                                return false
+                            t = t + 1
+                        true
+                    case _: false
+            case _: false
+
+    fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        self.call_function_by_id_with_hir_args(method_id, [], false, 0, args, ctx, span)
+
+    fn call_function_by_id_with_hir_args(method_id: SymbolId, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """Look up function by symbol ID and call it."""
+        val raw_id: i64 = method_id.id
+        if ctx.has_fn_by_id:
+            val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
+            if hit_opt.is_some():
+                return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+        val mod_hit: HirFunction? = ctx.module.functions.get(method_id)
+        if mod_hit.is_some():
+            return self.dispatch_hir_call_with_hir_args(mod_hit.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+        if not ctx.has_fn_by_id:
+            val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
+            if hit_opt.is_some():
+                return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+            val lazy_idx = self.ensure_module_index(ctx.module, ctx)
+            val lazy_opt: HirFunction? = lazy_idx.fn_by_id.get(raw_id)
+            if lazy_opt.is_some():
+                return self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
+        # SymbolIds are per module: a method of an imported type carries the
+        # caller module's id for it, never the provider's. Resolve it by its
+        # `Type::method` name in the module that defines it instead.
+        var qname = ""
+        var defining = ""
+        if val sym = ctx.module.symbols.get_symbol_raw(raw_id):
+            qname = sym.name
+            defining = sym.defining_module ?? ""
+        if val found = self.call_method_by_key_with_hir_args(interp_method_key(qname), hir_args, has_hir_args, param_offset, args, ctx):
+            return found
+        val shown = if qname != "": qname else: "<unnamed>"
+        Err(BackendError.runtime_error("function '{shown}' not found by symbol ID {method_id.id} (defined in '{defining}') at {span.file}:{span.line}:{span.col}", Some(span)))
+
+    fn call_method_by_key(key: text, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
+        self.call_method_by_key_with_hir_args(key, [], false, 0, args, ctx)
+
+    fn call_method_by_key_with_hir_args(key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
+        """Call the `Type::method` function from the entry module or the
+        imported module that defines it; None when no module has it."""
+        if key == "":
+            return None
+        val own_opt: HirFunction? = ctx.method_by_key.get(key)
+        if own_opt.is_some():
+            return Some(self.dispatch_hir_call_with_hir_args(own_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
+        if not ctx.has_method_index:
+            val own_idx = self.ensure_module_index(ctx.module, ctx)
+            val lazy_opt: HirFunction? = own_idx.method_by_key.get(key)
+            if lazy_opt.is_some():
+                return Some(self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
+            if val fallback_own = interp_find_method(ctx.module, key):
+                return Some(self.dispatch_hir_call_with_hir_args(fallback_own, hir_args, has_hir_args, param_offset, args, ctx, ctx))
+        if not ctx.has_fn_owner:
+            return None
+        if ctx.has_provider_method_index:
+            val pfn_opt: HirFunction? = ctx.provider_method_by_key.get(key)
+            if pfn_opt.is_some():
+                val pmod_opt: HirModule? = ctx.provider_method_owner.get(key)
+                if pmod_opt.is_some():
+                    return Some(self.dispatch_hir_call_with_hir_args(pfn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pmod_opt.unwrap(), ctx)))
+            return None
+        var seen: Dict<text, bool> = {}
+        for pm_ in ctx.fn_owner.values():
+            val pm: HirModule = pm_
+            if not seen.has(pm.name):
+                seen[pm.name] = true
+                val pm_idx = self.ensure_module_index(pm, ctx)
+                val pm_opt: HirFunction? = pm_idx.method_by_key.get(key)
+                if pm_opt.is_some():
+                    return Some(self.dispatch_hir_call_with_hir_args(pm_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pm, ctx)))
+                if val owner_fn = interp_find_method(pm, key):
+                    return Some(self.dispatch_hir_call_with_hir_args(owner_fn, hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pm, ctx)))
+        None
+
+    fn call_closure(closure: ClosureValue, args: [Value], caller_ctx: EvalContext) -> Result<Value, BackendError>:
+        # Run in the defining module's scope (shares the caller's env).
+        val ctx = if closure.owner.name == caller_ctx.module.name: caller_ctx else: self.module_context(closure.owner, caller_ctx)
+        val n_params = closure.params.len()
+        if args.len() < n_params:
+            return Err(BackendError.runtime_error("missing argument for parameter", None))
+        val frame_depth = ctx.env.scope_depth()
+        val caller_base = ctx.env.enter_frame()
+
+        # Captures already use the environment's stable text keys.
+        if closure.captures.len() > 0:
+            for name in closure.captures.keys():
+                ctx.env.define(name, closure.captures[name])
+
+        # Bind parameters
+        var i = 0
+        while i < n_params:
+            val param = closure.params[i]
+            ctx.env.define(param.name, args[i])
+            val tracked_param_ty: HirType? = if rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
+            ctx.env.set_declared_type(param.name, tracked_param_ty)
+            i = i + 1
+
+        # Evaluate body. A `return` (or a `?` early exit) inside the body ends
+        # the closure itself, not the function that called it.
+        ctx.env.push_return_type(None)
+        var result: Value = Value.Nil
+        match self.eval_expr(closure.body, ctx):
+            case Ok(v): result = v
+            case Err(e):
+                if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
+                    result = e.ctl_value ?? Value.Nil
+                else:
+                    ctx.env.pop_return_type()
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    return Err(e)
+
+        ctx.env.pop_return_type()
+        ctx.env.leave_frame(frame_depth, caller_base)
+        Ok(result)
+
+    fn call_spec_catch_panic(args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """Panic capture boundary behind std.spec.expect_panic; twin of the seed's
+        `spec_catch_panic` arm (interpreter_call/bdd.rs). Calls args[0]() and
+        returns Some(message) for a `panic(...)`, None when the block completes;
+        every other error propagates so it still fails the example."""
+        if args.len() != 1:
+            return Err(BackendError.runtime_error("spec_catch_panic expects one block argument", Some(span)))
+        val depth = ctx.env.scope_depth()
+        match self.call_function(args[0], [], ctx, span):
+            case Ok(_):
+                val none_v: Value? = None
+                Ok(backend_value_option_v1(none_v))
+            case Err(e):
+                if val message = spec_panic_message(e):
+                    # Frames the panic unwound through never popped their scopes.
+                    ctx.env.truncate_scopes(depth)
+                    val some_v: Value? = Some(Value.String(message))
+                    return Ok(backend_value_option_v1(some_v))
+                Err(e)
+
+    fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+        # Compound-assign operands arrive as bare Values with no static type, so
+        # unsigned-ness is unknown here; pass signed (false/false) — matches the
+        # pre-existing behavior. Mixed u64/float compound assignment is not part
+        # of the u64_to_f64 comparison bug's scope.
+        # A struct/class left operand dispatches its user dunder (`v += a` ->
+        # `V::__add__`), like the binary operator does; a dunder never copies
+        # out its `mut` params (seed parity, see interpreter_mut_param_copyout_spec).
+        # Scalar compound assigns (`i += 1`) pay only this one match.
+        val user_left = match left:
+            case Value.Struct(_, _): true
+            case Value.Object(_): true
+            case _: false
+        if user_left:
+            val bin_op: HirBinOp? = match op:
+                case HirAssignOp.Add: Some(HirBinOp.Add)
+                case HirAssignOp.Sub: Some(HirBinOp.Sub)
+                case HirAssignOp.Mul: Some(HirBinOp.Mul)
+                case HirAssignOp.Div: Some(HirBinOp.Div)
+                case HirAssignOp.Mod: Some(HirBinOp.Mod)
+                case _: None
+            if val bop = bin_op:
+                if val dunder_res = self.eval_binop_dunder(bop, left, right, ctx):
+                    return dunder_res
+        match op:
+            case HirAssignOp.Add: self.eval_binop(HirBinOp.Add, left, right, span, false, false)
+            case HirAssignOp.Sub: self.eval_binop(HirBinOp.Sub, left, right, span, false, false)
+            case HirAssignOp.Mul: self.eval_binop(HirBinOp.Mul, left, right, span, false, false)
+            case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, false, false)
+            case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, false, false)
+            case _: Err(BackendError.not_implemented("assignment operator not implemented"))
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn try_call_builtin(name: text, args: [Value]) -> Result<Value, BackendError>?:
+        """Try to call a builtin function. Returns None if not a builtin.
+        Optimization D-6: resolves name to BuiltinTag via lookup_builtin_tag (one linear
+        scan of BUILTIN_TABLE), then dispatches via match tag — avoids per-call string
+        comparison chain in the common path.
+        """
+        val tracing = interp_trace_enabled()
+        if tracing:
+            itrace("[TCB0] try_call_builtin enter")
+        val code = lookup_builtin_or_special_code(name)
+        if code == 0 or code > 16:
+            if tracing:
+                itrace("[TCB] try_call_builtin name={name}")
+            return None
+        val tag = lookup_builtin_tag(name)
+        if tracing:
+            itrace("[TCB] try_call_builtin name={name}")
+        match tag:
+            case BuiltinTag.Print:
+                if tracing:
+                    itrace("[BUILTIN] Print reached args_len={args.len()}")
+                if args.len() > 0:
+                    # Typed rebind (stage4 ANY-erased list element).
+                    val arg: Value = args[0]
+                    if tracing:
+                        itrace("[BUILTIN] Print arg bound nil={arg == nil}")
+                    # `print` ends the line like the language statement does;
+                    # rt_print_value wrote no newline, so native runs printed
+                    # every line glued together.
+                    match arg:
+                        case Value.RuntimeValue(ptr):
+                            if tracing:
+                                itrace("[BUILTIN] Print RuntimeValue case")
+                            rt_println_value(ptr)
+                        # Pure-Simple print path for scalars: the
+                        # rt_value_int -> rt_print_value pointer round-trip
+                        # SEGVs on stage4 ("[BUILTIN] Print ptr done" then
+                        # crash, iteration 18); value_to_string + print is
+                        # equivalent and stays in Simple.
+                        case Value.Int(iv):
+                            if tracing:
+                                itrace("[BUILTIN] Print Int case")
+                            print "{iv}"
+                        case Value.Float(fv):
+                            print "{fv}"
+                        case Value.Bool(bv):
+                            if bv:
+                                print "true"
+                            else:
+                                print "false"
+                        case Value.String(sv):
+                            val sv_t: text = sv
+                            print sv_t
+                        case Value.Nil:
+                            print "nil"
+                        case _:
+                            val msg = self.value_to_string(arg)
+                            print msg
+                else:
+                    print ""
+                Some(Ok(Value.Nil))
+            case BuiltinTag.Assert:
+                # A false condition must RAISE. Returning the condition (the
+                # old parser behaviour) made every `assert` a silent no-op.
+                var assert_ok = false
+                if args.len() > 0:
+                    match args[0]:
+                        case Value.Bool(bv): assert_ok = bv
+                        case Value.Int(iv): assert_ok = iv != 0
+                        case Value.Nil: assert_ok = false
+                        case _: assert_ok = true
+                if assert_ok:
+                    Some(Ok(Value.Nil))
+                else:
+                    var assert_msg = "assertion failed"
+                    if args.len() > 1:
+                        assert_msg = "assertion failed: " + self.value_to_string(args[1])
+                    @when(feature = "dhr"):
+                    publish_assert_failure("interpreter:assert", assert_msg)
+                    @end
+                    Some(Err(BackendError.runtime_error(assert_msg, None)))
+            case BuiltinTag.Panic:
+                # `panic(msg)` must raise with its message, not "function 'panic' not found".
+                var panic_msg = "panic"
+                var panic_original = "panic"
+                if args.len() > 0:
+                    panic_original = self.value_to_string(args[0])
+                    panic_msg = "panic: " + panic_original
+                Some(Err(BackendError.panic_raised(panic_msg, panic_original, None)))
+            case BuiltinTag.Println:
+                if args.len() > 0:
+                    val arg: Value = args[0]
+                    match arg:
+                        case Value.RuntimeValue(ptr):
+                            rt_println_value(ptr)
+                        case Value.String(sv):
+                            val sv_t: text = sv
+                            print sv_t
+                        case _:
+                            val msg = self.value_to_string(arg)
+                            print msg
+                else:
+                    print ""
+                Some(Ok(Value.Nil))
+            case BuiltinTag.ToString:
+                if args.len() > 0:
+                    Some(Ok(Value.String(self.value_to_string(args[0]))))
+                else:
+                    Some(Ok(Value.String("")))
+
+            case BuiltinTag.TypeOf:
+                if args.len() > 0:
+                    val arg = args[0]
+                    match arg:
+                        case Value.RuntimeValue(ptr):
+                            val _ = ptr
+                            Some(Ok(Value.String("runtime_value")))
+                        case _:
+                            Some(Ok(Value.String(arg.type_name())))
+                else:
+                    Some(Err(BackendError.runtime_error("type_of requires value argument", None)))
+
+            case BuiltinTag.Clone:
+                if args.len() > 0:
+                    val arg = args[0]
+                    match arg:
+                        case Value.RuntimeValue(ptr):
+                            # Bootstrap interpreter fallback treats the runtime
+                            # pointer as an opaque refcounted handle.
+                            Some(Ok(Value.RuntimeValue(ptr)))
+                        case _:
+                            Some(Ok(arg))
+                else:
+                    Some(Err(BackendError.runtime_error("clone requires value argument", None)))
+
+            # File I/O operations
+            case BuiltinTag.FileExists:
+                if args.len() > 0:
+                    match args[0]:
+                        case Value.String(path):
+                            val result = rt_file_exists(path)
+                            Some(Ok(Value.Bool(result)))
+                        case _:
+                            Some(Err(BackendError.type_error("file_exists requires string path", None)))
+                else:
+                    Some(Err(BackendError.runtime_error("file_exists requires path argument", None)))
+
+            case BuiltinTag.FileExistsProbeBegin:
+                if args.len() == 0:
+                    Some(Ok(Value.Int(rt_file_exists_probe_begin())))
+                else:
+                    Some(Err(BackendError.runtime_error("rt_file_exists_probe_begin takes no arguments", None)))
+
+            case BuiltinTag.FileExistsProbeEnd:
+                if args.len() == 1:
+                    match args[0]:
+                        case Value.Int(token):
+                            Some(Ok(Value.Int(rt_file_exists_probe_end(token))))
+                        case _:
+                            Some(Err(BackendError.type_error("rt_file_exists_probe_end requires integer token", None)))
+                else:
+                    Some(Err(BackendError.runtime_error("rt_file_exists_probe_end requires one token", None)))
+
+            case BuiltinTag.FileIsRegularNoFollow:
+                if args.len() > 0:
+                    match args[0]:
+                        case Value.String(path):
+                            val result = rt_file_is_regular_no_follow(path)
+                            Some(Ok(Value.Bool(result)))
+                        case _:
+                            Some(Err(BackendError.type_error("file_is_regular_no_follow requires string path", None)))
+                else:
+                    Some(Err(BackendError.runtime_error("file_is_regular_no_follow requires path argument", None)))
+
+            case BuiltinTag.FileRead:
+                if args.len() > 0:
+                    match args[0]:
+                        case Value.String(path):
+                            val read_opt = rt_file_read_text(path)
+                            if read_opt == nil:
+                                Some(Err(BackendError.runtime_error("file_read: cannot read {path}", None)))
+                            elif read_opt.unwrap() == "":
+                                Some(Ok(Value.String("")))
+                            else:
+                                Some(Ok(Value.String(read_opt.unwrap())))
+                        case _:
+                            Some(Err(BackendError.type_error("file_read requires string path", None)))
+                else:
+                    Some(Err(BackendError.runtime_error("file_read requires path argument", None)))
+
+            case BuiltinTag.FileWrite:
+                if args.len() >= 2:
+                    match args[0]:
+                        case Value.String(path):
+                            match args[1]:
+                                case Value.String(content):
+                                    val result = rt_file_write_text(path, content)
+                                    Some(Ok(Value.Bool(result)))
+                                case _:
+                                    Some(Err(BackendError.type_error("file_write requires string path and content", None)))
+                        case _:
+                            Some(Err(BackendError.type_error("file_write requires string path and content", None)))
+                else:
+                    Some(Err(BackendError.runtime_error("file_write requires path and content arguments", None)))
+
+            case BuiltinTag.FileDelete:
+                if args.len() > 0:
+                    match args[0]:
+                        case Value.String(path):
+                            val result = unsafe(capabilities: [ffi]):
+                                rt_file_delete(path)
+                            Some(Ok(Value.Bool(result)))
+                        case _:
+                            Some(Err(BackendError.type_error("file_delete requires string path", None)))
+                else:
+                    Some(Err(BackendError.runtime_error("file_delete requires path argument", None)))
+
+            # Environment variable operations
+            case BuiltinTag.EnvGet:
+                if args.len() > 0:
+                    match args[0]:
+                        case Value.String(name):
+                            val ptr_opt = rt_env_get(name)
+                            # absent: an unset variable is the empty string under this
+                            # backend's env_get contract, exactly like the set-but-empty case.
+                            val ptr = if ptr_opt == nil: "" else: ptr_opt.unwrap()
+                            if ptr == "":
+                                Some(Ok(Value.String("")))
+                            else:
+                                Some(Ok(Value.String(ptr)))
+                        case Value.Function(fv):
+                            Some(Err(BackendError.type_error("env_get requires string name (got function '" + fv.name + "')", None)))
+                        case _:
+                            Some(Err(BackendError.type_error("env_get requires string name (got Value tag " + rt_enum_discriminant(args[0]).to_text() + ")", None)))
+                else:
+                    Some(Err(BackendError.runtime_error("env_get requires name argument", None)))
+
+            case BuiltinTag.EnvSet:
+                if args.len() >= 2:
+                    match args[0]:
+                        case Value.String(name):
+                            match args[1]:
+                                case Value.String(value):
+                                    val result = rt_env_set(name, value)
+                                    Some(Ok(Value.Bool(result)))
+                                case _:
+                                    Some(Err(BackendError.type_error("env_set requires string name and value", None)))
+                        case _:
+                            Some(Err(BackendError.type_error("env_set requires string name and value", None)))
+                else:
+                    Some(Err(BackendError.runtime_error("env_set requires name and value arguments", None)))
+
+            case BuiltinTag.Unknown:
+                None
+
+    fn try_extern_run_abi(name: text, owner: text, args: [Value], optional_return: bool, ctx: EvalContext) -> Result<Value, BackendError>?:
+        if name == "rt_enum_payload":
+            if args.len() != 1:
+                return Some(Err(BackendError.runtime_error("rt_enum_payload expects one argument", None)))
+            return Some(interp_guest_payload(args[0]))
+        if name == "rt_tuple_get":
+            if args.len() != 2:
+                return Some(Err(BackendError.runtime_error("rt_tuple_get expects two arguments", None)))
+            return Some(interp_guest_tuple_get(args[0], args[1]))
+        if name == "rt_enum_discriminant":
+            return Some(interp_guest_discriminant(args, ctx))
+        self.try_owned_run_abi_typed(name, owner, true, args, optional_return)
+
+    fn try_owned_run_abi(name: text, owner: text, external: bool, args: [Value]) -> Result<Value, BackendError>?:
+        interpreter_run_abi_typed(name, owner, external, args, self.program_args, false)
+
+    fn try_owned_run_abi_typed(name: text, owner: text, external: bool, args: [Value], optional_return: bool) -> Result<Value, BackendError>?:
+        interpreter_run_abi_typed(name, owner, external, args, self.program_args, optional_return)
+
+    # ========================================================================
+    # SFFI RuntimeValue Conversion Helpers
+    # ========================================================================
+
+    fn value_to_string(value: Value) -> text:
+        """Convert a Value to its string representation."""
+        match value:
+            case Value.String(s): s
+            case Value.Nil: "nil"
+            case Value.Unit: "()"
+            case Value.Bool(b): if b: "true" else: "false"
+            case Value.Int(i): "{i}"
+            case Value.Float(f): "{f}"
+            case Value.Char(c): "{c}"
+            case Value.Array(elements):
+                var parts: [text] = []
+                for elem in elements:
+                    parts.push(self.value_to_string(elem))
+                "[{parts.join(\", \")}]"
+            # Same text as the compiled lanes (rt_opt_value_to_string, owner
+            # rule 2026-11-06): `Option::Some(v)` / `Option::None`.
+            case Value.Option(inner):
+                if val payload = inner:
+                    "Option::Some({self.value_to_string(payload)})"
+                else:
+                    "Option::None"
+            # A user enum prints its VARIANT (owner decision 2026-12-07), the
+            # seed's text: `Color::Red`, payload slots positional in
+            # parentheses `Shape::Circle(2.0)` / `Fig::Box(3, 4)` (named
+            # slots drop their labels, like the seed).
+            case Value.Enum(_, variant, payload):
+                var short = value.type_name()
+                val dot = short.last_index_of(".")
+                if dot >= 0:
+                    short = short.substring(dot + 1, short.byte_len())
+                val head = "{short}::{variant}"
+                var slots: [text] = []
+                if val p = payload:
+                    match p:
+                        case EnumPayloadValue.Tuple(values):
+                            for slot in values:
+                                slots.push(self.value_to_string(slot))
+                        case EnumPayloadValue.Struct(fields):
+                            for slot in fields.values():
+                                slots.push(self.value_to_string(slot))
+                if slots.len() == 0:
+                    head
+                else:
+                    "{head}({slots.join(\", \")})"
+            case Value.RuntimeValue(_): "<runtime_value>"
+            case _: "<{value.type_name()}>"

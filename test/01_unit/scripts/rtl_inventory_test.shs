@@ -1,0 +1,68 @@
+#!/bin/sh
+# Only the static truth checker runs, on a scratch VHDL lane and Git index.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+gate=scripts/check/check-riscv-rtl-truth.shs
+mkdir -p "$tmp/scripts/check" "$tmp/bin" "$tmp/generated lane" "$tmp/lib"
+cp "$gate" "$tmp/$gate"
+cd "$tmp"
+git init -q
+cat >"generated lane/unit file.vhd" <<'VHDL'
+entity unit is
+end entity unit;
+architecture rtl of unit is
+begin
+  value <= '1';
+end architecture rtl;
+VHDL
+export REAL_FIND="$(command -v find)" REAL_RG="$(command -v rg)" REAL_GIT="$(command -v git)"
+cat >bin/find <<'SH'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit $?
+if [ "$FAULT" = find ]; then exit 9; fi
+SH
+cat >bin/git <<'SH'
+#!/bin/sh
+"$REAL_GIT" "$@" || exit $?
+if [ "$FAULT" = git ] && [ "$1" = ls-files ]; then exit 9; fi
+SH
+cat >bin/rg <<'SH'
+#!/bin/sh
+case "$FAULT:$*" in
+    refs:*work*|entities:*) exit 2 ;;
+esac
+exec "$REAL_RG" "$@"
+SH
+chmod +x bin/*
+checks=0
+check() {
+    rc=0
+    PATH="$tmp/bin:$PATH" FAULT=$1 sh "$gate" --lane 'generated lane' >result 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -Fq "$3" result; then
+        cat result >&2
+        echo "unexpected $1 result (exit $rc)" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+check untracked 0 'PASS: checked 1 VHDL'
+echo 'entity worker is' >'lib/provider file.vhd'
+git add lib
+sed 's/value <=/u: entity work.worker; value <=/' 'generated lane/unit file.vhd' > unit
+mv unit 'generated lane/unit file.vhd'
+check external 0 'riscv_rtl_truth_ok=true'
+check find 2 'cannot enumerate generated lane'
+check git 2 'cannot enumerate tracked entities'
+check entities 2 'cannot read entity definitions'
+check refs 2 'cannot read entity references'
+rm 'lib/provider file.vhd'
+check missing 2 'missing entity source'
+git rm -q --cached 'lib/provider file.vhd'
+check undefined 1 'undefined entity work.worker'
+touch 'generated lane/two
+lines.vhd'
+check newline 2 'invalid paths'
+echo "PASS $checks RTL inventory controls"

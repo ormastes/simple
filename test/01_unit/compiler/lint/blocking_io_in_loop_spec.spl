@@ -1,0 +1,80 @@
+"""
+## Purpose and audience
+Executable specification of PERF-IO-001 (`blocking_io_in_loop`), the
+synchronous-I/O-inside-a-loop lint, for compiler-tooling maintainers. Scope:
+which listed file, directory, process and network calls are reported inside a
+`for` / `while` body or a `while` condition, and the look-alikes that must
+stay silent. Out of scope: CLI level mapping and table registration.
+## Operator workflow
+Run: `<seed> test test/01_unit/compiler/lint/blocking_io_in_loop_spec.spl`.
+Each scenario feeds a short source text to `check_blocking_io_in_loop` and
+asserts the finding count, and for positives the code, line and call name.
+## Compatibility and limitations
+Line-based source pattern: the callee is matched by its NAME against a short
+list, so a local function shadowing a listed name is reported; whether the
+call reaches the OS or a cache, and whether the trip count is small, are
+unresolved, and the message says so.
+## Verification guidance and troubleshooting
+A failure names one contract: a listed call in a loop was missed, a call
+outside a loop or a longer look-alike name fired, or the finding lost its
+code, line or unresolved-facts note.
+"""
+# Lifecycle: research doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# requirements doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# plan doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# architecture doc/04_architecture/compiler/00_compiler_architecture.md ;
+# design doc/05_design/compiler/lint_suppression_profile.md
+# @manual_section: blocking-io-in-loop
+
+use std.spec.*
+use compiler.semantics.lint.blocking_io_in_loop.{check_blocking_io_in_loop, blocking_io_call_names, blocking_io_extern_prefixes}
+
+fn src(lines: [text]) -> text:
+    lines.join("\n") + "\n"
+
+fn found_in(lines: [text]) -> i64:
+    check_blocking_io_in_loop(src(lines), "f.spl").len()
+
+describe "PERF-IO-001 blocking I/O inside a loop":
+
+    context "Reported shapes":
+        it "reports a file read once per loop item":
+            # @req REQ-008
+            # @capture(statistics): finding count, code, line and call name for the fixture
+            step("Feed a loop that reads one file per path")
+            val found = check_blocking_io_in_loop(src(["fn load(paths: [text]) -> [text]:", "    var out: [text] = []", "    for p in paths:", "        out.push(file_read(p))", "    out"]), "f.spl")
+            expect(found.len()).to_equal(1)  # oracle: one read inside the loop
+            expect(found[0].code).to_equal("PERF-IO-001")  # oracle: the rule's pinned code
+            expect(found[0].line_num).to_equal(4)  # oracle: the read sits on the fourth line
+            expect(found[0].message.contains("`file_read(`")).to_equal(true)  # oracle: the call is named
+            expect(found[0].message.contains("unresolved")).to_equal(true)  # oracle: the source-pattern limits are stated
+
+        it "reports process, shell, network, module-qualified and raw-extern calls":
+            # @req REQ-008
+            # @capture(statistics): finding count for six blocking call shapes
+            step("Feed one loop body that spawns, shells, fetches and calls two raw externs")
+            val n = found_in(["fn f(xs: [text]):", "    for x in xs:", "        process_run(x, [])", "        shell(x)", "        http_get(x)", "        io.file_write(x, \"\")", "        rt_file_stat(x)", "        val pid = rt_process_spawn_v2(x)"])
+            expect(n).to_equal(6)  # oracle: six lines, each with one blocking call
+            expect(blocking_io_call_names().contains("dir_list")).to_equal(true)  # oracle: directory listing is listed
+            expect(blocking_io_extern_prefixes().len()).to_equal(3)  # oracle: three raw-extern families
+
+        it "reports a blocking call in a while condition":
+            # @req REQ-008
+            # @capture(statistics): finding count for the polling loop
+            step("Feed a loop that polls a file in its condition")
+            expect(found_in(["fn wait(p: text):", "    while not file_exists(p):", "        sleep_ms(10)"])).to_equal(1)  # oracle: the condition runs every iteration
+
+    context "Silent shapes":
+        it "stays silent outside loops, in for headers and after the loop closes":
+            # @req REQ-008
+            # @capture(statistics): finding count for the hoisted-I/O fixture
+            step("Feed a read before the loop, a listing in the for header, and a write after it")
+            val n = found_in(["fn f(dir: text):", "    val text_all = file_read(dir)", "    for name in dir_list(dir):", "        print name", "    file_write(dir, text_all)", "    while true:", "        break"])
+            expect(n).to_equal(0)  # oracle: each call runs once
+
+        it "stays silent on longer names, non-calls, strings and comments, and resets per function":
+            # @req REQ-008
+            # @capture(statistics): finding count for the look-alike fixture
+            step("Feed look-alike names, a name without a call, literals, comments and an open-ended raw prefix")
+            val n = found_in(["fn f(xs: [text]):", "    for x in xs:", "        my_file_read(x)", "        val g = file_read", "        print \"file_read(x)\"", "        # shell(x)", "        val h = rt_file_", "        val i = rt_file_x + 1", "        val j = my_rt_file_stat(x)", "fn g(p: text):", "    file_read(p)"])
+            expect(n).to_equal(0)  # oracle: no listed call is made inside a loop

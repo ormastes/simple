@@ -1,0 +1,96 @@
+"""STile artifact manifest, source digest binding, and SDN round-trip tests (TL2-E)."""
+
+use std.spec.*
+use std.common.processing.tile_contracts.{
+    TILE_ARTIFACT_MANIFEST_VERSION,
+    TileArtifactSpanEntry, TileArtifactManifest,
+    tile_artifact_manifest_validate, tile_artifact_manifest_binds_source,
+    tile_artifact_manifest_to_sdn, tile_artifact_manifest_from_sdn
+}
+
+fn _sample_manifest() -> TileArtifactManifest:
+    val spans = [
+        TileArtifactSpanEntry(
+            generated_op: "tile_load_a_0",
+            generated_line: 14,
+            source_file: "src/app/gemm_relu.spl",
+            source_line: 6,
+            source_column: 13),
+        TileArtifactSpanEntry(
+            generated_op: "tile_mma_0",
+            generated_line: 22,
+            source_file: "src/app/gemm_relu.spl",
+            source_line: 9,
+            source_column: 13)
+    ]
+    TileArtifactManifest(
+        version: TILE_ARTIFACT_MANIFEST_VERSION,
+        source_digest: "sha256:9f86d081884c7d659a2feaa0c55ad015",
+        semantic_key: "tile-gemm-ir-v1|m=128|n=128|k=64",
+        producer: "cutlass_aot",
+        producer_lock: "cutlass-4.3.5-cuda-13.0.88-sm121",
+        target: "cuda-ptx",
+        span_map: spans)
+
+describe "STile artifact manifest":
+    it "round-trips through SDN and preserves span map and lock":
+        val manifest = _sample_manifest()
+        val encoded = tile_artifact_manifest_to_sdn(manifest)
+        expect(encoded.is_ok()).to_equal(true)
+        val sdn = encoded.unwrap()
+        val decoded = tile_artifact_manifest_from_sdn(sdn)
+        expect(decoded.is_ok()).to_equal(true)
+        val round_trip = decoded.unwrap()
+        expect(round_trip.version).to_equal(TILE_ARTIFACT_MANIFEST_VERSION)
+        expect(round_trip.source_digest).to_equal(manifest.source_digest)
+        expect(round_trip.semantic_key).to_equal(manifest.semantic_key)
+        expect(round_trip.producer).to_equal("cutlass_aot")
+        expect(round_trip.producer_lock).to_equal("cutlass-4.3.5-cuda-13.0.88-sm121")
+        expect(round_trip.target).to_equal("cuda-ptx")
+        expect(round_trip.span_map.len()).to_equal(2)
+        expect(round_trip.span_map[0].generated_op).to_equal("tile_load_a_0")
+        expect(round_trip.span_map[0].generated_line).to_equal(14)
+        expect(round_trip.span_map[0].source_file).to_equal("src/app/gemm_relu.spl")
+        expect(round_trip.span_map[1].generated_op).to_equal("tile_mma_0")
+        expect(round_trip.span_map[1].source_line).to_equal(9)
+        expect(round_trip.span_map[1].source_column).to_equal(13)
+
+    it "binds the manifest to its exact source digest":
+        val manifest = _sample_manifest()
+        val decoded = tile_artifact_manifest_from_sdn(tile_artifact_manifest_to_sdn(manifest).unwrap()).unwrap()
+        expect(tile_artifact_manifest_binds_source(decoded, manifest.source_digest)).to_equal(true)
+        expect(tile_artifact_manifest_binds_source(decoded, "sha256:0000000000000000")).to_equal(false)
+        expect(tile_artifact_manifest_binds_source(decoded, "")).to_equal(false)
+
+    it "rejects missing source digest, producer, lock, or version mismatch":
+        val base = _sample_manifest()
+        val missing_digest = TileArtifactManifest(
+            version: base.version, source_digest: "", semantic_key: base.semantic_key,
+            producer: base.producer, producer_lock: base.producer_lock, target: base.target,
+            span_map: base.span_map)
+        expect(tile_artifact_manifest_validate(missing_digest).reason).to_equal("tile-manifest-missing-source-digest")
+        expect(tile_artifact_manifest_to_sdn(missing_digest).is_err()).to_equal(true)
+
+        val missing_lock = TileArtifactManifest(
+            version: base.version, source_digest: base.source_digest, semantic_key: base.semantic_key,
+            producer: base.producer, producer_lock: "", target: base.target,
+            span_map: base.span_map)
+        expect(tile_artifact_manifest_validate(missing_lock).reason).to_equal("tile-manifest-missing-lock")
+
+        val bad_version = TileArtifactManifest(
+            version: TILE_ARTIFACT_MANIFEST_VERSION + 1, source_digest: base.source_digest,
+            semantic_key: base.semantic_key, producer: base.producer, producer_lock: base.producer_lock,
+            target: base.target, span_map: base.span_map)
+        expect(tile_artifact_manifest_validate(bad_version).reason).to_equal("tile-manifest-version-mismatch")
+
+    it "rejects invalid span entries and malformed SDN":
+        val base = _sample_manifest()
+        val bad_span = TileArtifactManifest(
+            version: base.version, source_digest: base.source_digest, semantic_key: base.semantic_key,
+            producer: base.producer, producer_lock: base.producer_lock, target: base.target,
+            span_map: [TileArtifactSpanEntry(
+                generated_op: "mma", generated_line: -1, source_file: "a.spl",
+                source_line: 1, source_column: 1)])
+        expect(tile_artifact_manifest_validate(bad_span).reason).to_equal("tile-manifest-invalid-span-coords")
+        expect(tile_artifact_manifest_from_sdn("not_a_dict").is_err()).to_equal(true)
+        expect(tile_artifact_manifest_from_sdn("{{version: 1}}").is_err()).to_equal(true)

@@ -1,0 +1,104 @@
+# @cover src/lanes/hr.spl 80%
+"""
+# HR & Payroll Lane
+
+Employees, leave requests, PTO balances, timesheets, payroll gross-to-net,
+and guarded employee writes.
+"""
+
+use std.spec
+use framework.guarded.{Tenant, Actor, Session}
+use framework.registry.{erp_lanes}
+use lanes.hr.{
+    Employee, LeaveRequest, Timesheet, PayrollRun,
+    validate_employee, validate_leave_request, can_approve_leave,
+    approve_leave, deduct_pto, reject_leave, run_payroll,
+    timesheet_cost_minor, submit_hr_write
+}
+
+describe "HR lane — guarded writes":
+    it "accepts a valid employee write through erp_lanes":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val emp = Employee { id: 1, name: "Ara Kim", department: "Engineering", role_title: "Staff Engineer", base_salary_minor: 400000, pto_balance_hours: 80, active: true }
+        var used: [text] = []
+        val res = submit_hr_write(lanes, session, tenant, user, emp, "hr-1", used)
+        expect(res.ok).to_equal(true)
+        expect(res.reason).to_equal("accepted")
+
+    it "denies an inactive session":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: false }
+        val emp = Employee { id: 1, name: "Ara Kim", department: "Engineering", role_title: "Staff Engineer", base_salary_minor: 400000, pto_balance_hours: 80, active: true }
+        var used: [text] = []
+        val res = submit_hr_write(lanes, session, tenant, user, emp, "hr-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-session")
+
+    it "forbids an auditor from writing":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 3, name: "Jae", role: "auditor" }
+        val session = Session { token: "sess-3", user_id: 3, tenant_id: "t1", active: true }
+        val emp = Employee { id: 1, name: "Ara Kim", department: "Engineering", role_title: "Staff Engineer", base_salary_minor: 400000, pto_balance_hours: 80, active: true }
+        var used: [text] = []
+        val res = submit_hr_write(lanes, session, tenant, user, emp, "hr-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("forbidden")
+
+    it "rejects an invalid employee":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val bad = Employee { id: 0, name: "", department: "", role_title: "", base_salary_minor: -100, pto_balance_hours: -1, active: true }
+        var used: [text] = []
+        val res = submit_hr_write(lanes, session, tenant, user, bad, "hr-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-record")
+
+    it "rejects a duplicate idempotency key":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val emp = Employee { id: 1, name: "Ara Kim", department: "Engineering", role_title: "Staff Engineer", base_salary_minor: 400000, pto_balance_hours: 80, active: true }
+        var used: [text] = []
+        used.push("hr-1")
+        val res = submit_hr_write(lanes, session, tenant, user, emp, "hr-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("duplicate-key")
+
+describe "HR lane — leave, timesheets, and payroll":
+    it "approves valid leave, deducts PTO, and rejects insufficient PTO":
+        val emp = Employee { id: 1, name: "Ara", department: "Eng", role_title: "Dev", base_salary_minor: 400000, pto_balance_hours: 16, active: true }
+        assert_true(validate_employee(emp))
+        val req_ok = LeaveRequest { id: 1, employee_id: 1, hours: 8, leave_type: "annual", status: "pending" }
+        val req_too_much = LeaveRequest { id: 2, employee_id: 1, hours: 24, leave_type: "annual", status: "pending" }
+        assert_true(validate_leave_request(req_ok))
+        assert_true(can_approve_leave(emp, req_ok))
+        assert_false(can_approve_leave(emp, req_too_much))
+
+        val approved = approve_leave(emp, req_ok)
+        expect(approved.status).to_equal("approved")
+        val emp_after = deduct_pto(emp, req_ok.hours)
+        expect(emp_after.pto_balance_hours).to_equal(8)
+        expect(reject_leave(req_too_much).status).to_equal("rejected")
+
+    it "computes timesheet cost and gross-to-net payroll for active employees":
+        val ts = Timesheet { id: 1, employee_id: 1, project_id: 7, hours: 10, hourly_rate_minor: 15000, billable: true }
+        expect(timesheet_cost_minor(ts)).to_equal(150000)
+
+        var emps: [Employee] = []
+        emps.push(Employee { id: 1, name: "Ara", department: "Eng", role_title: "Dev", base_salary_minor: 300000, pto_balance_hours: 40, active: true })
+        emps.push(Employee { id: 2, name: "Joon", department: "Ops", role_title: "Mgr", base_salary_minor: 200000, pto_balance_hours: 40, active: true })
+        emps.push(Employee { id: 3, name: "Former", department: "Ops", role_title: "Ex", base_salary_minor: 999999, pto_balance_hours: 0, active: false })
+        val pr = run_payroll(1, "2026-11", emps, 2000)
+        expect(pr.employee_count).to_equal(2)
+        expect(pr.gross_minor).to_equal(500000)
+        expect(pr.tax_withheld_minor).to_equal(100000)
+        expect(pr.net_minor).to_equal(400000)

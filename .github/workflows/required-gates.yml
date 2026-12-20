@@ -1,0 +1,799 @@
+name: Required Gates
+
+# The ONE job carrying the ruleset-required context "Code Idiom & Structural
+# Ratchet Gates" (job id `fast-gates`, referenced by ci_job= in
+# config/check/must_check_gates.sdn). Split out of repo-hygiene.yml on
+# 2026-09-27: that workflow launched 7 jobs (2 on macOS) on every PR, even
+# docs-only ones, and the required job queued behind its own advisory
+# siblings in a starved runner pool. Advisory hygiene jobs now run on push
+# to main / dispatch only; the PR pays for this one job.
+
+on:
+  pull_request:
+    branches: [main, master, develop, release_windows, release_phase3, 'release/**']
+  merge_group:
+    branches: [main, master, develop, release_windows, release_phase3, 'release/**']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # REQUIRED fast lane (2026-09-23). The ruleset spipe-vcs-v3-main requires the
+  # status context "Code Idiom & Structural Ratchet Gates"; this job carries
+  # that name so a PR can land in about a minute (user order: required checks
+  # < 1 min, pre-push < 20 s). It runs the SAME fast, diff-scoped set the
+  # pre-push hook runs, against the PR's own base..head range, so enforcement
+  # does not depend on local hooks (pushes bypassed the hook that day). The
+  # release lane also verifies all SDN seals in the combined tree.
+  # The 47-step ratchet lane below keeps running on every PR and on main as the
+  # NON-required "(extended)" job; heavy proofs (cargo check, C compile, test
+  # sweeps, advisory gates) belong there or post-merge, never here.
+  #
+  # Checkout is sparse (scripts/check, bootstrap, config/check, and the hosted
+  # runtime probe source reach the working tree) and depth 1; the PR endpoints
+  # are fetched at PR_COMMITS+41 depth (the rewind gate reads a 40-commit
+  # window), then scripts/check/pr-range-exact-fetch.shs makes BASE..HEAD exact
+  # for a PR that merges another line.
+  fast-gates:
+    name: Code Idiom & Structural Ratchet Gates
+    # Hosted (free CI plan, doc/03_plan/infra/bootstrap/free_github_actions_ci_plan_2026-10-22.md
+    # 2.1): the self-hosted ARM64 runner left this required check queued and
+    # blocked every PR on 2026-10-25. The check name is unchanged.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # This repo also has a persistent Linux runner labelled ubuntu-latest.
+      # Earlier jobs on it (M5 advisory evidence, bootstrap stage3
+      # stage2-runtime-authority/deps, build/phase_snapshots) leave read-only
+      # entries in the checkout; checkout cannot remove them (EACCES) until
+      # their parent dirs are owner-writable again. Unlinking only needs the
+      # parent dir u+wx, so only runner-owned dirs lacking it are touched
+      # (pre-order `\;` so a dir without u+x is fixed before find reads it);
+      # .git is skipped (its 0444 loose objects are git's own).
+      - name: Restore checkout access to read-only leftovers
+        shell: sh
+        run: |
+          if [ -d "$GITHUB_WORKSPACE" ]; then
+            find "$GITHUB_WORKSPACE" -xdev -name .git -prune -o -type d -user "$(id -u)" ! -perm -u+wx -exec chmod u+wx {} \; || true
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          # The local tier below runs gate scripts that read tracked files
+          # OUTSIDE the original fast-lane set (wired 2026-11-09, PR #7973):
+          #   scripts/resource        process-tree-rss-watchdog.pl — local-
+          #                           bootstrap-ceiling-headroom/transport,
+          #                           local-watchdog-monotonic-budget,
+          #                           local-item5-app-runner-preflight
+          #   scripts/os              simpleos-native-build.shs —
+          #                           local-fast-verify-bootstrap-scripts
+          #   .github/workflows       simpleos-build.yml — local-bootstrap-slim-
+          #                           verification-cli
+          #   cmake                   SimpleClangPolicy.cmake — local-clang-
+          #                           policy-native-dependency
+          #   examples/09_embedded    riscv arch trees — local-riscv-text-eq-any
+          #   release                 version.sdn — local-stage2-candidate-
+          #                           requalification (canonical version)
+          #   doc/04_architecture/compiler/plugin_arch
+          #                           kernel_closure.sdn — local-stage2-
+          #                           candidate-requalification (ABI policy)
+          #   src/compiler_rust/compiler  hir/lower/type_resolver.rs — local-hir-
+          #                               lower-list-generic-not-any
+          #   src/os/libc             simpleos_simple_runtime.c + include/ —
+          #                           local-simpleos-module-init-stub-weak
+          #   src/app                 cli/hash sffi decls + all network servers
+          #                           scanned by local-no-unbounded-tcp-read-line
+          #   test/05_perf/ctype and test/perf/ctype — canonical and legacy
+          #                           owners compared by local-ctype-benchmark-enforcement
+          # These rows are honest static/contract checks over tracked content;
+          # keep the checkout sparse, but materialize exactly the roots they
+          # read so the checks genuinely run here instead of failing on absent
+          # inputs.
+          sparse-checkout: |
+            bin
+            scripts/check
+            scripts/audit
+            scripts/vcs
+            scripts/bootstrap
+            scripts/setup
+            scripts/lib
+            scripts/resource
+            scripts/os
+            config
+            config/check
+            config/traceability
+            .github/workflows
+            cmake
+            release
+            doc/04_architecture/compiler/plugin_arch
+            examples/09_embedded
+            src/runtime/startup/common
+            src/runtime/test
+            src/runtime
+            src/compiler
+            src/compiler_rust/compiler
+            src/compiler_rust/parser
+            src/compiler_rust/lib/std/src/spec
+            src/compiler_rust/lib/std/src/sys/sffi
+            src/compiler_rust/lib/std/src/tooling/testing
+            src/compiler_rust/driver
+            src/compiler_rust/runtime
+            src/compiler_rust/native_all
+            src/compiler_rust/native_loader
+            src/compositions
+            src/plugins
+            src/lib
+            src/app
+            src/os/libc
+            src/os/kernel/scheduler
+            src/os/kernel/arch/riscv32
+            src/os/port/llvm
+            test/01_unit/app/ui
+            test/03_system/app/nvme_firmware
+            test/03_system/gui
+            test/fixtures/html_css
+            test/fixtures/check
+            test/fixtures/native_object_cache_granularity
+            test/fixtures/native_extern_fabrication_probe
+            test/fixtures/browser/conformance
+            test/03_system/feature/web_platform/css
+            test/01_unit/runtime
+            test/09_baselines/engine2d_simd
+            test/01_unit/scripts
+            test/helpers
+            test/01_unit/os/port
+            test/fixtures/llm_acceptance
+            test/fixtures/xray
+            test/05_perf/ctype
+            test/perf/ctype
+            tools/counterpart/sdk/c
+          sparse-checkout-cone-mode: true
+
+      # Release promotion (2026-11-27): a PR based on main whose head is already
+      # published on a versioned release/<x.y> line, with main an ancestor of
+      # it, carries no content that was not already gated by this same
+      # job when it landed on the release line. Scanning base..head instead
+      # (21,916 commits on the first promotion) cannot pass the 64-commit
+      # bound or the +-0.15% size band, and the depth fetch below would pull
+      # most of the repository. release-promotion-admission.shs decides, fail
+      # closed, in a private commit-only scratch repository (this clone is not
+      # touched), by the predicate as committed at the BASE; exit 0 is the only
+      # admission. --expect-tree binds the verdict to the tree checked out
+      # here, so the tree checks in the gate step are checks of the promoted
+      # tree. Decided BEFORE the endpoint fetch.
+      - name: Release promotion admission
+        shell: sh
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          rm -f "$RUNNER_TEMP/release-promotion-admitted"
+          sh scripts/check/release-promotion-admission.shs --selftest ||
+              { echo "fast-gates: release-promotion-admission selftest failed"; exit 1; }
+          if [ "$BASE_REF" = main ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            # The predicate that admits the PR is read from the BASE commit,
+            # not from the PR's checkout, so a PR cannot edit the script that
+            # admits it (same trust root as --manifest-rev "$BASE_SHA" below).
+            # It is read through a private blob-less depth-1 repository; this
+            # clone is not touched. ONE stated exception: while the base does
+            # not carry the script at all (the first promotion, which is what
+            # brings it to main), the checked-out copy runs and the log says
+            # so. A base that cannot be fetched admits nothing.
+            _pin="$RUNNER_TEMP/release-promotion-pin.git"
+            _promo_script=""
+            rm -rf "$_pin" "$RUNNER_TEMP/release-promotion-admission.base.shs"
+            if git init -q --bare "$_pin" &&
+                git -C "$_pin" remote add origin "$(git config --get remote.origin.url)" &&
+                git -C "$_pin" fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$BASE_SHA"; then
+              # ls-tree's exit status is read, never just its output: an
+              # errored listing has empty output too, and must not be taken
+              # for "the base has no predicate" (that would run the PR's copy).
+              _pin_rc=0
+              _pin_ls=$(git -C "$_pin" ls-tree --name-only "$BASE_SHA" scripts/check/release-promotion-admission.shs) || _pin_rc=$?
+              if [ "$_pin_rc" -ne 0 ]; then
+                echo "fast-gates: could not list base $BASE_SHA (ls-tree exit $_pin_rc); nothing is admitted"
+              elif [ "$_pin_ls" = scripts/check/release-promotion-admission.shs ]; then
+                if git -C "$_pin" show "$BASE_SHA:scripts/check/release-promotion-admission.shs" > "$RUNNER_TEMP/release-promotion-admission.base.shs" &&
+                    [ -s "$RUNNER_TEMP/release-promotion-admission.base.shs" ]; then
+                  _promo_script="$RUNNER_TEMP/release-promotion-admission.base.shs"
+                  echo "fast-gates: release-promotion predicate pinned to base $BASE_SHA"
+                else
+                  echo "fast-gates: could not read the base's release-promotion predicate; nothing is admitted"
+                fi
+              elif [ -z "$_pin_ls" ]; then
+                _promo_script=scripts/check/release-promotion-admission.shs
+                echo "fast-gates: NOTE — base $BASE_SHA has no release-promotion predicate (first promotion); using the checked-out copy"
+              else
+                echo "fast-gates: unexpected listing for the base's release-promotion predicate; nothing is admitted"
+              fi
+            else
+              echo "fast-gates: could not fetch base $BASE_SHA to pin the release-promotion predicate; nothing is admitted"
+            fi
+            rm -rf "$_pin"
+            _promo_rc=1
+            : > "$RUNNER_TEMP/release-promotion.out"
+            if [ -n "$_promo_script" ]; then
+              _promo_rc=0
+              sh "$_promo_script" --base-ref "$BASE_REF" \
+                  --base "$BASE_SHA" --head "$HEAD_SHA" --remote origin \
+                  --expect-tree "$(git rev-parse 'HEAD^{tree}')" --scratch-fetch \
+                  > "$RUNNER_TEMP/release-promotion.out" || _promo_rc=$?
+            fi
+            cat "$RUNNER_TEMP/release-promotion.out"
+            if [ "$_promo_rc" -eq 0 ]; then
+              tail -n 1 "$RUNNER_TEMP/release-promotion.out" > "$RUNNER_TEMP/release-promotion-admitted"
+            else
+              echo "fast-gates: not a release promotion (exit $_promo_rc); the normal range gates apply"
+            fi
+          fi
+
+      - name: Provision guard tools and verify LLVM toolchain
+        shell: sh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          _fetch_pid=""
+          _fetch_rc=0
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] && [ ! -s "$RUNNER_TEMP/release-promotion-admitted" ]; then
+            case "$PR_COMMITS" in ''|*[!0-9]*) PR_COMMITS=1 ;; esac
+            (
+              git fetch --no-tags --no-recurse-submodules --quiet --depth="$(( PR_COMMITS + 41 ))" origin "$BASE_SHA" "$HEAD_SHA"
+            ) >"$RUNNER_TEMP/pr-fetch.log" 2>&1 </dev/null &
+            _fetch_pid=$!
+          fi
+          _llvm_dir=""
+          _best_ver=0
+          for _d in /usr/lib/llvm-*/bin; do
+            [ -d "$_d" ] || continue
+            _v=${_d#/usr/lib/llvm-}; _v=${_v%/bin}
+            case "$_v" in ''|*[!0-9]*) continue ;; esac
+            if [ "$_v" -gt "$_best_ver" ] && [ -x "$_d/llvm-nm" ]; then
+              _best_ver=$_v
+              _llvm_dir=$_d
+            fi
+          done
+          if [ -n "$_llvm_dir" ]; then
+            case ":$PATH:" in *":$_llvm_dir:"*) ;; *) PATH="$_llvm_dir:$PATH" ;; esac
+            printf '%s\n' "$_llvm_dir" >> "$GITHUB_PATH"
+            export PATH
+          fi
+          pkgs=""
+          command -v xxhsum >/dev/null 2>&1 || pkgs="$pkgs xxhash"
+          command -v rg >/dev/null 2>&1 || pkgs="$pkgs ripgrep"
+          command -v clang >/dev/null 2>&1 || pkgs="$pkgs clang"
+          command -v ld.lld >/dev/null 2>&1 || pkgs="$pkgs lld"
+          sh scripts/check/check-runtime-link-completeness.shs --resolve-only >/dev/null 2>&1 || pkgs="$pkgs llvm"
+          if [ -n "$pkgs" ]; then
+            if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+              ( sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- &&
+                sudo apt-get install -y -qq --no-install-recommends $pkgs ) ||
+              ( sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $pkgs )
+            else
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends $pkgs
+            fi
+          fi
+          xxhsum -V
+          sh scripts/check/check-runtime-link-completeness.shs --resolve-only
+          if [ -n "$_fetch_pid" ]; then
+            wait "$_fetch_pid" || _fetch_rc=$?
+            if [ "$_fetch_rc" -ne 0 ]; then
+              cat "$RUNNER_TEMP/pr-fetch.log" 2>/dev/null || true
+              echo "fast-gates: could not fetch the PR endpoints"
+              exit 1
+            fi
+            : > "$RUNNER_TEMP/pr-endpoints-fetched"
+          fi
+
+      - name: Exercise sealed database sync against isolated repositories
+        shell: sh
+        run: |
+          timeout 30 sh test/01_unit/scripts/seal_committed_inventory_test.shs
+          timeout 30 sh test/01_unit/scripts/seal_hash_verdict_test.shs
+          timeout 30 sh test/01_unit/scripts/release_merge_seal_tree_test.shs
+          timeout 30 sh test/01_unit/scripts/gh_pr_sdn_inventory_test.shs
+          timeout 30 sh test/01_unit/scripts/gh_pr_sdn_sync_seals_test.shs
+          timeout 30 sh test/01_unit/scripts/gh_pr_sdn_race_test.shs
+          timeout 60 sh test/01_unit/scripts/gh_pr_sdn_reseal_test.shs
+
+      - name: Verify seals in the release merge tree
+        if: >-
+          (github.event_name == 'pull_request' &&
+            (startsWith(github.base_ref, 'release/') || github.base_ref == 'release_phase3')) ||
+          (github.event_name == 'merge_group' &&
+            (startsWith(github.event.merge_group.base_ref, 'refs/heads/release/') ||
+              github.event.merge_group.base_ref == 'refs/heads/release_phase3'))
+        shell: sh
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -eu
+          # Event checkout is GitHub's synthetic PR or merge-group commit.
+          # Individually valid heads can merge cleanly and leave two .csm files.
+          _merge=$(git rev-parse HEAD)
+          [ "$_merge" = "$GITHUB_SHA" ]
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # A depth-1 checkout can read the recorded parents without having
+            # either commit available locally yet.
+            _parents=$(git cat-file -p "$_merge" | sed -n '/^$/q; s/^parent //p')
+            _base=$(printf '%s\n' "$_parents" | sed -n '1p')
+            _head=$(printf '%s\n' "$_parents" | sed -n '2p')
+            if [ -z "$PR_HEAD" ] || [ "$_head" != "$PR_HEAD" ]; then
+              echo "Release seal check expected a merge of PR head $PR_HEAD, checked out $_merge"
+              exit 1
+            fi
+          else
+            _base=$QUEUE_BASE
+          fi
+          [ -n "$_base" ]
+          if ! git cat-file -e "$_base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$_base"
+          fi
+          # Compare committed records in the actual merge, including changes
+          # to Markdown alone. An empty range is outside this guard's scope.
+          _bug_changes=$(git diff --no-renames --diff-filter=MDT --name-only "$_base" "$_merge" -- ':(top,glob)doc/08_tracking/bug/**/*.md')
+          if [ -n "$_bug_changes" ]; then
+            sh scripts/check/check-bug-records-not-truncated.shs "$_base" "$_merge"
+          fi
+          # Even a merge with no SDN changes can inherit a stale seal.
+          _seal=$(mktemp -d "$RUNNER_TEMP/merge-seals.XXXXXX")
+          trap 'rm -rf "$_seal"' EXIT
+          git show "$_base:scripts/check/check-sdn-crc32-sealed.shs" > "$_seal/check-sdn-crc32-sealed.shs"
+          git show "$_base:scripts/check/sdn-seal-lib.shs" > "$_seal/sdn-seal-lib.shs"
+          # A sparse clone can fetch all SDN blobs needed by the checker in
+          # one request instead of letting each git grep read fetch separately.
+          git ls-tree -r "$_merge" > "$_seal/tree"
+          awk '$2 == "blob" && $0 ~ /\.(sdn|csm)$/ { print $3 }' "$_seal/tree" | sort -u > "$_seal/want"
+          git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' > "$_seal/objects"
+          sort -u "$_seal/objects" > "$_seal/have"
+          comm -23 "$_seal/want" "$_seal/have" > "$_seal/missing"
+          if [ -s "$_seal/missing" ]; then
+            git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
+              --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_seal/missing"
+          fi
+          sh "$_seal/check-sdn-crc32-sealed.shs" --root "$PWD" --rev "$_merge"
+          git show "$_merge:doc/08_tracking/todo/todo_db.sdn" > "$_seal/todo_db.sdn"
+          sh scripts/check/check-todo-db-ids.shs "$_seal/todo_db.sdn"
+
+      # Only the gate's diagnostic and control-flow fixtures run here.
+      # The full native compiler probe needs a separately built compiler.
+      - name: Check native extern guard behavior with small fixtures
+        shell: sh
+        run: timeout 30 sh scripts/check/check-native-extern-fabrication.shs --selftest
+
+      - name: Verify browser manifest pins and ledger without running browser cases
+        shell: sh
+        run: timeout 30 sh scripts/check/check-simple-web-browser-conformance-contract.shs
+
+      - name: Check core library purity against the existing baseline
+        shell: sh
+        run: timeout 30 sh scripts/check/check-core-lib-purity.shs
+
+      - name: Verify NVMe boot wrapper coverage with simulated QEMU
+        shell: sh
+        run: |
+          set -eu
+          timeout 30 sh scripts/check/check-nvme-baremetal-wrapper-coverage.shs --self-test
+          timeout 30 sh scripts/check/check-nvme-baremetal-wrapper-coverage.shs --strict
+
+      - name: Verify Codex resume ownership with isolated fake processes
+        shell: sh
+        run: timeout 30 sh scripts/check/codex-run-guard-test.shs
+
+      - name: Verify GUI widget coverage and reject incomplete inventories
+        shell: sh
+        env:
+          REPORT_PATH: build/gui_widget_rendering_fixture_coverage/report.md
+        run: |
+          timeout 30 sh scripts/check/check-gui-widget-rendering-fixture-coverage.shs
+          timeout 30 sh test/01_unit/scripts/gui_widget_inventory_test.shs
+
+      - name: Verify guarded child cleanup after parent death
+        shell: sh
+        run: timeout 60 sh scripts/check/check-process-parent-death-c.shs
+
+      - name: Verify Engine2D SIMD C kernels
+        shell: sh
+        env:
+          ENGINE2D_ROW_SCHEDULING_SKIP_PERF: '1'
+        run: timeout 60 sh scripts/check/check-engine2d-simd-c-kernels.shs
+
+      - name: Verify bootstrap compiler timeout overrides
+        shell: sh
+        run: timeout 45 sh scripts/check/check-bootstrap-timeout-env-overridable.shs
+
+      - name: Verify host ROCm provider against the mock library
+        shell: sh
+        run: timeout 30 sh scripts/check/check-runtime-rocm-provider.shs
+
+      - name: Check bug record preservation and evidence digests
+        shell: sh
+        run: |
+          # The acceptance matrix hashes every spec the SimpleOS case registry
+          # names (70 files across 39 test dirs). Materialize exactly those
+          # files from HEAD, blobs fetched in one batch, instead of widening
+          # the cone (~1.7k files) or letting the matrix fail on absent inputs.
+          _reg_files=$(grep -o 'test/[^|]*\.spl' scripts/check/simpleos-nonbootstrap-case-registry.shs | sort -u)
+          _reg_pf=$(mktemp -d "$RUNNER_TEMP/case-registry.XXXXXX")
+          git ls-tree HEAD -- $_reg_files | awk '$2 == "blob" { print $3 }' | sort -u > "$_reg_pf/want"
+          git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' | sort -u > "$_reg_pf/have"
+          comm -23 "$_reg_pf/want" "$_reg_pf/have" > "$_reg_pf/missing"
+          if [ -s "$_reg_pf/missing" ]; then
+            git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
+                --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_reg_pf/missing"
+          fi
+          for _f in $_reg_files; do
+            mkdir -p "$(dirname "$_f")"
+            git cat-file blob "HEAD:$_f" > "$_f"
+          done
+          rm -rf "$_reg_pf"
+          timeout 30 sh test/01_unit/scripts/bug_record_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/sosix_evidence_failures_test.shs
+          timeout 180 sh test/01_unit/scripts/simpleos_acceptance_failures_test.shs --with-matrix
+          timeout 30 sh test/01_unit/scripts/host_digest_exit_test.shs
+
+      - name: Verify bootstrap receipt refusal and Stage 2 candidate checks
+        shell: sh
+        timeout-minutes: 3
+        run: |
+          sh scripts/check/check-bootstrap-reason-receipt-guard.shs
+          sh scripts/check/check-bootstrap-stage2-sanity-gate.shs
+          sh scripts/check/check-bootstrap-native-build-timeout-contract.shs
+          sh test/01_unit/scripts/bootstrap_stage2_hir_vector_test.shs
+          sh test/01_unit/scripts/bootstrap_cold_stage3_receipt_test.shs
+
+      - name: Verify scan coverage and incomplete inventory handling
+        shell: sh
+        run: |
+          timeout 60 sh scripts/check/check-scan-guard-vacuity.shs
+          timeout 60 sh test/01_unit/scripts/fpga_freshness_test.shs
+          timeout 60 sh test/01_unit/scripts/simpleos_matrix_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/spec_layout_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/tool_lookup_test.shs
+          timeout 60 sh test/01_unit/scripts/wm_provider_freshness_test.shs
+          timeout 60 sh test/01_unit/scripts/wm_manifest_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/evidence_failure_test.shs
+          timeout 60 sh test/01_unit/scripts/todo_db_ids_test.shs
+          timeout 30 sh scripts/check/check-open-bug-todos.shs --selftest
+          timeout 60 sh test/01_unit/scripts/rtl_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/nand_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/rv32_nand_link_test.shs
+          timeout 60 sh test/01_unit/scripts/renderdoc_inventory_test.shs scripts/check/check-renderdoc-capture-inventory.shs
+          timeout 60 sh test/01_unit/scripts/freebsd_hash_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/fpga_manifest_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/render_inventory_test.shs scripts/check/check-render-evidence-inventory.shs
+          timeout 60 sh test/01_unit/scripts/mci_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/gui_artifact_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/gtk_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/bootstrap_portability_scan_test.shs
+          timeout 60 sh test/01_unit/scripts/div_geometry_scan_test.shs
+          timeout 60 sh test/01_unit/scripts/web_size_scan_test.shs
+          timeout 60 sh test/fixtures/check/api_seed_inventories.shs
+          timeout 60 sh test/fixtures/check/caret_plan_inventory.shs
+          timeout 60 sh test/fixtures/check/extern_inventory.shs
+          timeout 60 sh test/fixtures/check/jit_observer_bridges.shs
+          timeout 60 sh test/fixtures/check/llm_public_inventory.shs
+          timeout 60 sh test/fixtures/check/native_cache_inventory.shs
+          timeout 60 sh test/fixtures/check/portability_inventory.shs
+          timeout 60 sh test/fixtures/check/bodyless_block_parity.shs
+          timeout 60 sh test/fixtures/check/sffi_io_owners.shs
+          timeout 60 sh test/fixtures/check/sffi_cache_owners.shs
+          timeout 60 sh test/fixtures/check/sffi_clock_owners.shs
+          timeout 60 sh test/fixtures/check/sffi_child_verdicts.shs
+          timeout 60 sh test/fixtures/check/sffi_revision_inventory.shs
+
+      - name: Fast push-tier and contract gates on the PR range
+        shell: sh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT: ${{ vars.ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT }}
+        run: |
+          # `shell: sh` is `sh -e`; without this a red runner exit aborts the
+          # step before background subshells are waited and checked below.
+          set +e
+          _promoted=0
+          [ ! -s "$RUNNER_TEMP/release-promotion-admitted" ] || _promoted=1
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] && [ "$_promoted" -eq 0 ]; then
+            case "$PR_COMMITS" in ''|*[!0-9]*) PR_COMMITS=1 ;; esac
+            if [ ! -f "$RUNNER_TEMP/pr-endpoints-fetched" ]; then
+              git fetch --no-tags --no-recurse-submodules --quiet --depth="$(( PR_COMMITS + 41 ))" origin "$BASE_SHA" "$HEAD_SHA" ||
+                  { echo "fast-gates: could not fetch the PR endpoints"; exit 1; }
+            fi
+            # A PR that merges another line makes the depth-bounded clone
+            # over-count BASE..HEAD (5,094 vs 61 on #12180); every range gate
+            # below would scan the excess. No fetch when the count is exact.
+            sh scripts/check/pr-range-exact-fetch.shs --selftest ||
+                { echo "fast-gates: pr-range-exact-fetch selftest failed"; exit 1; }
+            sh scripts/check/pr-range-exact-fetch.shs "$BASE_SHA" "$HEAD_SHA" "$PR_COMMITS" ||
+                { echo "fast-gates: could not make the PR range exact"; exit 1; }
+            if [ ! -s scripts/check/private_import_baseline.txt ]; then
+              echo "fast-gates: private-import baseline is missing or empty"
+              exit 1
+            fi
+          fi
+
+          _bg_fail=0
+          _unified_pid=""
+          _perm_pid=""
+          _pid_frozen=""
+
+          if [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            (
+              set -e
+              sh scripts/check/check-protected-bootstrap-user-permission.shs --selftest
+              _perm_script="scripts/check/check-protected-bootstrap-user-permission.shs"
+              if git cat-file -e "$BASE_SHA:scripts/check/check-protected-bootstrap-user-permission.shs" 2>/dev/null; then
+                git show "$BASE_SHA:scripts/check/check-protected-bootstrap-user-permission.shs" > "$RUNNER_TEMP/check-protected-bootstrap-user-permission.base.shs"
+                _perm_script="$RUNNER_TEMP/check-protected-bootstrap-user-permission.base.shs"
+              fi
+              sh "$_perm_script" --root "$PWD" \
+                --base "$BASE_SHA" --head "$HEAD_SHA" --require-permission
+            ) >"$RUNNER_TEMP/fg-bootstrap-perm.log" 2>&1 </dev/null &
+            _perm_pid=$!
+          elif [ "$_promoted" -eq 0 ]; then
+            (
+              sh scripts/check/check-protected-bootstrap-user-permission.shs --selftest
+            ) >"$RUNNER_TEMP/fg-bootstrap-perm.log" 2>&1 </dev/null &
+            _perm_pid=$!
+          fi
+
+          if [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            (
+              set -e
+              sh scripts/check/check-frozen-migrated-sources.shs --selftest
+              _frozen_script="scripts/check/check-frozen-migrated-sources.shs"
+              _frozen_manifest="config/check/frozen_migrated_sources.sdn"
+              if git cat-file -e "$BASE_SHA:scripts/check/check-frozen-migrated-sources.shs" 2>/dev/null; then
+                git show "$BASE_SHA:scripts/check/check-frozen-migrated-sources.shs" > "$RUNNER_TEMP/check-frozen-migrated-sources.base.shs"
+                _frozen_script="$RUNNER_TEMP/check-frozen-migrated-sources.base.shs"
+              fi
+              if git cat-file -e "$BASE_SHA:config/check/frozen_migrated_sources.sdn" 2>/dev/null; then
+                git show "$BASE_SHA:config/check/frozen_migrated_sources.sdn" > "$RUNNER_TEMP/frozen_migrated_sources.base.sdn"
+                _frozen_manifest="$RUNNER_TEMP/frozen_migrated_sources.base.sdn"
+              fi
+              sh "$_frozen_script" --root "$PWD" --manifest "$_frozen_manifest" \
+                --range "$BASE_SHA..$HEAD_SHA"
+            ) >"$RUNNER_TEMP/fg-frozen-migrated.log" 2>&1 </dev/null &
+            _pid_frozen=$!
+          elif [ "$_promoted" -eq 0 ]; then
+            (
+              sh scripts/check/check-frozen-migrated-sources.shs --selftest
+            ) >"$RUNNER_TEMP/fg-frozen-migrated.log" 2>&1 </dev/null &
+            _pid_frozen=$!
+          fi
+
+          (
+            sh scripts/check/check-llvm-nm-resolve-selftest.shs &&
+            sh test/fixtures/check/runtime_link_inputs.shs &&
+            sh test/fixtures/check/partial_guard_inventory.shs &&
+            sh test/fixtures/check/runtime_inventory.shs
+          ) >"$RUNNER_TEMP/fg-llvm-nm.log" 2>&1 </dev/null &
+          _pid_llvm_nm=$!
+
+          (
+            sh scripts/check/check-pure-provider-runtime-capsule.shs --selftest
+          ) >"$RUNNER_TEMP/fg-capsule.log" 2>&1 </dev/null &
+          _pid_capsule=$!
+
+          (
+            sh scripts/check/check-bootstrap-sandbox-copy-closure.shs
+          ) >"$RUNNER_TEMP/fg-copy-closure.log" 2>&1 </dev/null &
+          _pid_copy_closure=$!
+
+          (
+            sh scripts/check/check-land-target-range.shs
+          ) >"$RUNNER_TEMP/fg-land-range.log" 2>&1 </dev/null &
+          _pid_land_range=$!
+
+          (
+            sh scripts/check/trace-enforce-gate.shs --selftest
+            if [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+              sh scripts/check/trace-enforce-gate.shs --range "$BASE_SHA..$HEAD_SHA"
+            fi
+          ) >"$RUNNER_TEMP/fg-trace-enforce.log" 2>&1 </dev/null &
+          _pid_trace_enforce=$!
+
+          _run_unified=0
+          if [ "$_promoted" -eq 1 ]; then
+            # The PR endpoints are not fetched for an admitted promotion, and
+            # the bootstrap paths it carries were swept on the release line.
+            _run_unified=2
+          elif [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            _run_unified=1
+          elif git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -Eq '^(scripts/bootstrap/|scripts/check/check-bootstrap-unified-scripts-contract\.shs$|scripts/check/fast-verify-bootstrap-scripts\.shs$|scripts/check/check-protected-bootstrap-user-permission\.shs$)'; then
+            _run_unified=1
+          fi
+          if [ "$_run_unified" -eq 1 ]; then
+            if [ -n "$BASE_SHA" ] && git show "$BASE_SHA:config/check/must_check_gates.sdn" 2>/dev/null | grep -q 'local-bootstrap-unified-scripts-contract'; then
+              (
+                sh scripts/check/check-bootstrap-unified-scripts-contract.shs --selftest
+              ) >"$RUNNER_TEMP/fg-unified.log" 2>&1 </dev/null &
+              _unified_pid=$!
+            else
+              (
+                set -e
+                sh scripts/check/check-bootstrap-unified-scripts-contract.shs --selftest
+                sh scripts/check/check-bootstrap-unified-scripts-contract.shs --require-unit-suites
+              ) >"$RUNNER_TEMP/fg-unified.log" 2>&1 </dev/null &
+              _unified_pid=$!
+            fi
+          elif [ "$_run_unified" -eq 2 ]; then
+            echo "fast-gates: release promotion; the unified-contract sweep ran on the release line and is not repeated"
+          else
+            echo "fast-gates: no bootstrap unified-contract paths changed in range; skipping standalone duplicate unified-contract sweep"
+          fi
+
+          # One runner, one manifest, for both local and remote (goal item 5,
+          # WP3): this used to be 9 hardcoded `run_gate` lines that had
+          # drifted from the pre-push `local` tier (rust-dup --rev vs --range,
+          # no linux-phase2). --manifest-rev "$BASE_SHA" reads
+          # config/check/must_check_gates.sdn from BASE, not from the PR's
+          # own head, so a PR cannot rewrite the manifest ROW LIST or its
+          # command TEXT (which script to run, with which placeholders) to
+          # admit itself. Same trust root check-pr-fast.shs already uses for
+          # its own manifest row (its V5 selftest fixture) and the same
+          # shape as code-idiom-receipt.yml's pull_request_target-from-BASE
+          # receipt-skip decision.
+          #
+          # RESIDUAL GAP, stated plainly rather than implied away (2026-09-24
+          # review finding): pinning the MANIFEST to BASE does not pin the
+          # CODE that executes it. actions/checkout above checks out the
+          # PR's HEAD (the whole point of testing the PR), so
+          # run-gate-tier.shs itself and every `sh scripts/check/<gate>.shs`
+          # the manifest's command text names are read from the WORKING TREE
+          # at HEAD, not from BASE. A PR can still weaken a gate SCRIPT
+          # (make check-no-conflict-tree-push.shs a no-op, or edit
+          # run-gate-tier.shs to always report pass) even though it cannot
+          # touch which rows run or their command text. This mirrors the
+          # same gap in the existing pre-push hook (check-push-must-pass.shs
+          # also runs from the working tree) and is not new here -- it is
+          # NOT closed by this step, and this comment must not be read as
+          # claiming "a PR cannot edit the gate that admits it": it can edit
+          # the gate, just not the manifest that selects which gates run.
+          # Closing the script-side gap would need materializing
+          # scripts/check/*.shs from BASE too (like pr-fast-check.yml does
+          # for check-pr-fast.shs itself) -- left as follow-up, not done
+          # here.
+          #
+          # Consequence of the manifest-side pin, stated rather than hidden:
+          # a PR that itself edits must_check_gates.sdn (such as the WP3
+          # landing PR that introduced this step) is checked against the
+          # PRE-CHANGE manifest at its own base and may still show the
+          # base's failure mode; that PR lands like any other required-check
+          # exception (documented admin-bypass merge path,
+          # .claude/rules/vcs.md), not by weakening this trust root. Every
+          # ORDINARY PR after that lands sees the fixed manifest already in
+          # place at its base and is unaffected.
+          #
+          # --tier local selects the 6 local rows plus the push tier's 4
+          # blocking rows — exactly the "local tier == required remote check"
+          # rule (see the runner's header and must_check_gates.sdn's `local`
+          # tier comment). --range/--ref/--base are always the live PR
+          # endpoints from THIS event, never from the manifest file, so a row
+          # runs against the real PR content even though its COMMAND TEXT
+          # came from BASE.
+          #
+          # Release promotion: the range-bound rows are not run (see the
+          # admission step). The promoted TREE is still checked here, on the
+          # checked-out merge ref whose tree the admission bound with
+          # --expect-tree: no conflict tree; the tree-size guard's absolute
+          # band, duplicate-entry, src/ band and path-floor checks; every
+          # sealed *.sdn against its seal; and no conflict markers in any
+          # file that differs from the base (the base's trees are fetched
+          # blob-less at depth 1 for that diff).
+          _tier_rc=0
+          if [ "$_promoted" -eq 1 ]; then
+            sh scripts/check/check-no-conflict-tree-push.shs --rev-list-args-or-tips HEAD -- HEAD --not HEAD || _tier_rc=1
+            sh scripts/check/check-tree-size-push.shs --push-tip "HEAD..HEAD" || _tier_rc=1
+            if git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$BASE_SHA"; then
+              # This clone is blob-less (sparse checkout): fetch the blobs
+              # the two content checks read in ONE batch (28,342 blobs / 23 s
+              # measured) instead of one lazy fetch per file.
+              _pf="$RUNNER_TEMP/release-promotion-prefetch"
+              rm -rf "$_pf"; mkdir -p "$_pf"
+              {
+                git diff --raw --no-abbrev --no-renames "$BASE_SHA" HEAD | awk '$2 != "160000" && $4 !~ /^0+$/ { print $4 }'
+                git ls-tree -r HEAD | awk '$2 == "blob" && $0 ~ /\.(sdn|csm)$/ { print $3 }'
+              } | sort -u > "$_pf/want"
+              git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' | sort -u > "$_pf/have"
+              comm -23 "$_pf/want" "$_pf/have" > "$_pf/missing"
+              if [ -s "$_pf/missing" ]; then
+                git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
+                    --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_pf/missing" ||
+                    echo "fast-gates: NOTE — batched blob prefetch failed; the checks below fall back to per-blob fetches"
+              fi
+              echo "fast-gates: release promotion: $(wc -l < "$_pf/want" | tr -d ' ') blob(s) needed by the seal and conflict-marker checks, $(wc -l < "$_pf/missing" | tr -d ' ') fetched in one batch"
+              sh scripts/check/check-sdn-crc32-sealed.shs --rev HEAD || _tier_rc=1
+              sh scripts/check/check-no-conflict-markers-push.shs "$BASE_SHA..HEAD" || _tier_rc=1
+            else
+              echo "fast-gates: could not fetch base $BASE_SHA for the seal and conflict-marker checks"
+              _tier_rc=1
+            fi
+            if [ "$_tier_rc" -eq 0 ]; then
+              echo "fast-gates: $(cat "$RUNNER_TEMP/release-promotion-admitted")"
+              echo "fast-gates: PASS — release promotion: range gates not run; conflict-tree, tree-size, SDN seal and conflict-marker checks of the promoted tree passed"
+            fi
+          elif [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            # Trust closure (§18.3): extract run-trusted-base-gate.shs (and all
+            # scripts/check + config/check) from BASE_SHA when present on BASE so
+            # candidate HEAD cannot weaken the dispatcher or checker scripts.
+            if git cat-file -e "$BASE_SHA:scripts/check/run-trusted-base-gate.shs" 2>/dev/null; then
+              _trusted_launcher="$RUNNER_TEMP/run-trusted-base-gate.shs"
+              git show "$BASE_SHA:scripts/check/run-trusted-base-gate.shs" > "$_trusted_launcher"
+              sh "$_trusted_launcher" --base "$BASE_SHA" --ref "$HEAD_SHA" \
+                  --tier local --range "$BASE_SHA..$HEAD_SHA" --jobs 8 --budget 240
+              _tier_rc=$?
+            else
+              PRIVATE_IMPORT_BASE="$BASE_SHA" sh scripts/check/run-gate-tier.shs --tier local \
+                  --range "$BASE_SHA..$HEAD_SHA" --ref "$HEAD_SHA" --base "$BASE_SHA" \
+                  --manifest-rev "$BASE_SHA" --jobs 8 --budget 240
+              _tier_rc=$?
+            fi
+          else
+            echo "fast-gates: not a pull_request event, no PR range; the extended job is the lane for push/main"
+          fi
+
+          wait_bg() {
+            _wb_pid=$1; _wb_name=$2; _wb_log=$3
+            [ -n "$_wb_pid" ] || return 0
+            wait "$_wb_pid"
+            _wb_rc=$?
+            echo "=== $_wb_name (exit $_wb_rc) ==="
+            cat "$_wb_log" 2>/dev/null || true
+            if [ "$_wb_rc" -ne 0 ]; then
+              _bg_fail=1
+            fi
+          }
+
+          wait_bg "$_pid_llvm_nm" "LLVM nm resolver self-test" "$RUNNER_TEMP/fg-llvm-nm.log"
+          wait_bg "$_pid_capsule" "Pure provider runtime capsule admission contract controls" "$RUNNER_TEMP/fg-capsule.log"
+          wait_bg "$_pid_copy_closure" "Bootstrap sandbox copy-list closure gate" "$RUNNER_TEMP/fg-copy-closure.log"
+          wait_bg "$_pid_land_range" "Landing target range regression" "$RUNNER_TEMP/fg-land-range.log"
+          wait_bg "$_pid_trace_enforce" "Traceability enforcement gate" "$RUNNER_TEMP/fg-trace-enforce.log"
+          wait_bg "$_perm_pid" "Protected bootstrap script user-permission gate" "$RUNNER_TEMP/fg-bootstrap-perm.log"
+          wait_bg "$_unified_pid" "Unified bootstrap build-scripts contract gate" "$RUNNER_TEMP/fg-unified.log"
+          wait_bg "$_pid_frozen" "Frozen migrated legacy sources guard" "$RUNNER_TEMP/fg-frozen-migrated.log"
+
+          if [ "$_tier_rc" -ne 0 ]; then
+            echo "fast-gates: one or more fast gates failed or errored (exit $_tier_rc)"
+            exit 1
+          fi
+          if [ "$_bg_fail" -ne 0 ]; then
+            echo "fast-gates: one or more background contract gates failed"
+            exit 1
+          fi
+
+      - name: Exercise concurrent release seal updates
+        shell: sh
+        run: timeout 60 sh test/01_unit/scripts/release_seal_race_test.shs
+
+      - name: Refuse a stale release PR merge candidate
+        if: github.event_name == 'pull_request' && (startsWith(github.base_ref, 'release/') || github.base_ref == 'release_phase3')
+        shell: sh
+        env:
+          RELEASE_REF: ${{ github.base_ref }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          # Bind the seal verdict to the merge's first parent, even in a
+          # depth-one checkout. A slow job may have outlived its base.
+          _checked=$(git cat-file -p "$GITHUB_SHA" | sed -n '/^$/q; /^parent /{s/^parent //;p;q;}')
+          git check-ref-format "refs/heads/$RELEASE_REF"
+          _remote=$(git ls-remote --exit-code --refs origin "refs/heads/$RELEASE_REF")
+          _live=$(printf '%s\n' "$_remote" | cut -f1)
+          if [ -z "$_checked" ] || [ "$_checked" != "$EVENT_BASE" ] || [ "$_checked" != "$_live" ]; then
+            echo "Release base changed during validation. Sync the PR and validate the new merge tree."
+            exit 1
+          fi

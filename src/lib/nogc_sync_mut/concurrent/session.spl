@@ -1,0 +1,95 @@
+# Protocol Session Types over Channels (Stronger Types P5 optional session layer)
+# Encodes SendStep<T, Next>, RecvStep<T, Next>, and SessionEnd continuation markers
+# with runtime single-use continuation enforcement so stale handles return AlreadyConsumed.
+
+use std.nogc_sync_mut.concurrent.channel.{Channel, channel_new}
+
+pub struct SessionEnd:
+    _marker: text
+
+pub struct SendStep<T, Next>:
+    _marker: text
+
+pub struct RecvStep<T, Next>:
+    _marker: text
+
+pub enum SessionError:
+    AlreadyConsumed
+    Closed
+    Empty
+
+pub class SessionEndpoint<P>:
+    _out: Channel
+    _in: Channel
+    _consumed: bool
+    _closed: bool
+
+    me mark_consumed():
+        self._consumed = true
+
+    me mark_closed():
+        self._consumed = true
+        self._closed = true
+
+    # @allow(primitive_api): boolean predicate checking single-use session step consumption
+    pub fn is_consumed() -> bool:
+        self._consumed
+
+    # @allow(primitive_api): boolean predicate checking whether the underlying session transport is closed
+    pub fn is_closed() -> bool:
+        self._closed or self._out.is_closed()
+
+pub fn session_single<P>() -> SessionEndpoint<P>:
+    val ch = channel_new()
+    SessionEndpoint(_out: ch, _in: ch, _consumed: false, _closed: false)
+
+pub fn session_pair<ClientProto, ServerProto>() -> (SessionEndpoint<ClientProto>, SessionEndpoint<ServerProto>):
+    val c2s = channel_new()
+    val s2c = channel_new()
+    val client = SessionEndpoint(_out: c2s, _in: s2c, _consumed: false, _closed: false)
+    val server = SessionEndpoint(_out: s2c, _in: c2s, _consumed: false, _closed: false)
+    (client, server)
+
+pub fn session_send<T, Next>(ep: SessionEndpoint<SendStep<T, Next>>, value: T) -> Result<SessionEndpoint<Next>, SessionError>:
+    if ep._consumed:
+        return Err(SessionError.AlreadyConsumed)
+    if ep._closed or ep._out.is_closed():
+        ep.mark_closed()
+        return Err(SessionError.Closed)
+    if not ep._out.try_send(value):
+        ep.mark_closed()
+        return Err(SessionError.Closed)
+    ep.mark_consumed()
+    Ok(SessionEndpoint(_out: ep._out, _in: ep._in, _consumed: false, _closed: false))
+
+pub fn session_try_recv<T, Next>(ep: SessionEndpoint<RecvStep<T, Next>>) -> Result<(T, SessionEndpoint<Next>), SessionError>:
+    if ep._consumed:
+        return Err(SessionError.AlreadyConsumed)
+    val item: T? = ep._in.try_recv()
+    if val v = item:
+        ep.mark_consumed()
+        val next = SessionEndpoint(_out: ep._out, _in: ep._in, _consumed: false, _closed: false)
+        return Ok((v, next))
+    if ep._closed or ep._in.is_closed():
+        ep.mark_closed()
+        return Err(SessionError.Closed)
+    Err(SessionError.Empty)
+
+pub fn session_recv<T, Next>(ep: SessionEndpoint<RecvStep<T, Next>>) -> Result<(T, SessionEndpoint<Next>), SessionError>:
+    if ep._consumed:
+        return Err(SessionError.AlreadyConsumed)
+    val item: T? = ep._in.recv()
+    if val v = item:
+        ep.mark_consumed()
+        val next = SessionEndpoint(_out: ep._out, _in: ep._in, _consumed: false, _closed: false)
+        return Ok((v, next))
+    ep.mark_closed()
+    Err(SessionError.Closed)
+
+pub fn session_close(ep: SessionEndpoint<SessionEnd>) -> Result<(), SessionError>:
+    if ep._consumed:
+        return Err(SessionError.AlreadyConsumed)
+    ep.mark_closed()
+    ep._out.close()
+    ep._in.close()
+    Ok(())

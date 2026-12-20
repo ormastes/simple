@@ -1,0 +1,318 @@
+# MCP read-only health & incident diagnostic tools (plan §7, §9, §10).
+#
+# Five strictly read-only, bounded, fail-closed tools:
+#   execution_health(format?, spool_dir?, bug_db?)
+#   runtime_metrics(format?, spool_dir?, bug_db?)
+#   incident_list(limit?, category?, severity?, fingerprint?, format?, spool_dir?, bug_db?)
+#   incident_get(occurrence_id, format?, spool_dir?)
+#   regression_status(format?, spool_dir?, bug_db?)
+#
+# Never creates directories or files when stores are absent: returns explicit
+# `status: "unavailable"`. Supports `format: "sdn" | "json"` (SDN default).
+# Zero `extern fn rt_*`.
+
+use .main_lazy_json.{extract_field, make_tool_error, make_tool_result_status}
+use std.common.incident.model_v1.{
+    IncidentCategory, IncidentSeverity, IncidentCountV1, OccurrenceIdV1,
+    incident_category_parse, incident_severity_parse
+}
+use std.common.incident.health_v1.{
+    HealthRenderFormatV1, health_format_parse_v1,
+    ExecutionHealthSummaryV1, RuntimeMetricsSummaryV1, RegressionStatusSummaryV1,
+    IncidentListItemV1, IncidentListResponseV1, IncidentDetailResponseV1,
+    incident_list_item_from_record_v1,
+    render_execution_health_v1, render_runtime_metrics_v1, render_regression_status_v1,
+    render_incident_list_v1, render_incident_detail_v1
+}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{SpoolPresenceV1}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+
+const HEALTH_TOOL_DEFAULT_LIMIT: i64 = 50
+const HEALTH_TOOL_MAX_LIMIT: i64 = 200
+const DEFAULT_INCIDENT_SPOOL_DIR: text = ".simple/incidents"
+const DEFAULT_BUG_DB_PATH: text = "doc/08_tracking/bug/bug_db.sdn"
+
+pub struct HealthToolBody:
+    value: text
+
+pub enum HealthToolErrorKind:
+    MissingArgument
+    InvalidArgument
+    StoreCorrupt
+    NotFound
+
+pub struct HealthToolError:
+    kind: HealthToolErrorKind
+    message: text
+
+pub struct HealthStoreTargets:
+    spool_dir: text
+    bug_db_path: text
+
+pub struct HealthSummaryRequest:
+    format: HealthRenderFormatV1
+    targets: HealthStoreTargets
+
+pub struct IncidentListRequest:
+    limit: IncidentCountV1
+    category: IncidentCategory?
+    severity: IncidentSeverity?
+    fingerprint: text
+    format: HealthRenderFormatV1
+    targets: HealthStoreTargets
+
+pub struct IncidentGetRequest:
+    occurrence_id: OccurrenceIdV1
+    format: HealthRenderFormatV1
+    spool_dir: text
+
+pub enum HealthOutcomeStatusV1:
+    Ok
+    Error
+
+pub struct HealthToolOutcome:
+    rendered: text
+    status: HealthOutcomeStatusV1
+
+fn _arg_err(kind: HealthToolErrorKind, message: text) -> HealthToolError:
+    HealthToolError(kind: kind, message: message)
+
+fn _is_digits(value: text) -> bool:
+    if value == "":
+        return false
+    for ch in value.chars():
+        if not "0123456789".contains(ch):
+            return false
+    true
+
+fn _is_safe_path_override(path: text) -> bool:
+    not path.contains("\0") and not path.contains("..")
+
+fn _resolve_targets(body: HealthToolBody) -> Result<HealthStoreTargets, HealthToolError>:
+    var spool_dir = extract_field(body.value, "spool_dir")
+    if spool_dir == "":
+        spool_dir = env_get("SIMPLE_INCIDENT_DIR")
+    if spool_dir == "":
+        spool_dir = DEFAULT_INCIDENT_SPOOL_DIR
+    var bug_db = extract_field(body.value, "bug_db")
+    if bug_db == "":
+        bug_db = env_get("SIMPLE_BUG_DB")
+    if bug_db == "":
+        bug_db = DEFAULT_BUG_DB_PATH
+    if not _is_safe_path_override(spool_dir):
+        return Err(_arg_err(HealthToolErrorKind.InvalidArgument, "invalid spool_dir path"))
+    if not _is_safe_path_override(bug_db):
+        return Err(_arg_err(HealthToolErrorKind.InvalidArgument, "invalid bug_db path"))
+    Ok(HealthStoreTargets(spool_dir: spool_dir, bug_db_path: bug_db))
+
+fn _parse_format(body: HealthToolBody) -> Result<HealthRenderFormatV1, HealthToolError>:
+    val raw = extract_field(body.value, "format")
+    match health_format_parse_v1(raw):
+        case Ok(fmt): Ok(fmt)
+        case Err(msg): Err(_arg_err(HealthToolErrorKind.InvalidArgument, msg))
+
+fn _parse_limit(body: HealthToolBody) -> Result<i64, HealthToolError>:
+    val raw = extract_field(body.value, "limit")
+    if raw == "":
+        return Ok(HEALTH_TOOL_DEFAULT_LIMIT)
+    if raw.byte_len() > 6 or not _is_digits(raw):
+        return Err(_arg_err(HealthToolErrorKind.InvalidArgument,
+            "limit must be an integer between 1 and {HEALTH_TOOL_MAX_LIMIT}"))
+    val n = raw.parse_i64() ?? -1
+    if n < 1 or n > HEALTH_TOOL_MAX_LIMIT:
+        return Err(_arg_err(HealthToolErrorKind.InvalidArgument,
+            "limit must be between 1 and {HEALTH_TOOL_MAX_LIMIT}"))
+    Ok(n)
+
+pub fn health_summary_parse_request(body: HealthToolBody) -> Result<HealthSummaryRequest, HealthToolError>:
+    val fmt = _parse_format(body)?
+    val targets = _resolve_targets(body)?
+    Ok(HealthSummaryRequest(format: fmt, targets: targets))
+
+pub fn incident_list_parse_request(body: HealthToolBody) -> Result<IncidentListRequest, HealthToolError>:
+    val fmt = _parse_format(body)?
+    val targets = _resolve_targets(body)?
+    val limit = _parse_limit(body)?
+    val cat_raw = extract_field(body.value, "category")
+    var category: IncidentCategory? = None
+    if cat_raw != "":
+        match incident_category_parse(cat_raw):
+            case Some(c): category = Some(c)
+            case None: return Err(_arg_err(HealthToolErrorKind.InvalidArgument, "unknown incident category '{cat_raw}'"))
+    val sev_raw = extract_field(body.value, "severity")
+    var severity: IncidentSeverity? = None
+    if sev_raw != "":
+        match incident_severity_parse(sev_raw):
+            case Some(s): severity = Some(s)
+            case None: return Err(_arg_err(HealthToolErrorKind.InvalidArgument, "unknown incident severity '{sev_raw}'"))
+    val fingerprint = extract_field(body.value, "fingerprint")
+    Ok(IncidentListRequest(
+        limit: IncidentCountV1(value: limit),
+        category: category,
+        severity: severity,
+        fingerprint: fingerprint,
+        format: fmt,
+        targets: targets
+    ))
+
+pub fn incident_get_parse_request(body: HealthToolBody) -> Result<IncidentGetRequest, HealthToolError>:
+    val occ_raw = extract_field(body.value, "occurrence_id")
+    if occ_raw.trim() == "":
+        return Err(_arg_err(HealthToolErrorKind.MissingArgument, "Missing required parameter: occurrence_id"))
+    if occ_raw.contains("/") or occ_raw.contains("\\") or occ_raw.contains("..") or occ_raw.contains("\0"):
+        return Err(_arg_err(HealthToolErrorKind.InvalidArgument, "invalid occurrence_id '{occ_raw}'"))
+    val fmt = _parse_format(body)?
+    val targets = _resolve_targets(body)?
+    Ok(IncidentGetRequest(
+        occurrence_id: OccurrenceIdV1(value: occ_raw),
+        format: fmt,
+        spool_dir: targets.spool_dir
+    ))
+
+pub fn execution_health_run(request: HealthSummaryRequest) -> HealthToolOutcome:
+    use std.nogc_sync_mut.incident.projector_v1.{IncidentProjectorV1}
+    val projector = IncidentProjectorV1.new(request.targets.spool_dir, request.targets.bug_db_path)
+    val summary = projector.execution_health_readonly()
+    val outcome_status = if summary.note.starts_with("bug_db error:"): HealthOutcomeStatusV1.Error else: HealthOutcomeStatusV1.Ok
+    HealthToolOutcome(rendered: render_execution_health_v1(summary, request.format), status: outcome_status)
+
+pub fn runtime_metrics_run(request: HealthSummaryRequest) -> HealthToolOutcome:
+    use std.nogc_sync_mut.incident.projector_v1.{IncidentProjectorV1}
+    val projector = IncidentProjectorV1.new(request.targets.spool_dir, request.targets.bug_db_path)
+    val summary = projector.runtime_metrics_readonly()
+    val outcome_status = if summary.note.starts_with("bug_db error:"): HealthOutcomeStatusV1.Error else: HealthOutcomeStatusV1.Ok
+    HealthToolOutcome(rendered: render_runtime_metrics_v1(summary, request.format), status: outcome_status)
+
+pub fn regression_status_run(request: HealthSummaryRequest) -> HealthToolOutcome:
+    use std.nogc_sync_mut.incident.projector_v1.{IncidentProjectorV1}
+    val projector = IncidentProjectorV1.new(request.targets.spool_dir, request.targets.bug_db_path)
+    val summary = projector.regression_status_readonly()
+    val outcome_status = if summary.note.starts_with("bug_db error:"): HealthOutcomeStatusV1.Error else: HealthOutcomeStatusV1.Ok
+    HealthToolOutcome(rendered: render_regression_status_v1(summary, request.format), status: outcome_status)
+
+pub fn incident_list_run(request: IncidentListRequest) -> HealthToolOutcome:
+    use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceStoreV1}
+    val store = OccurrenceStoreV1.default_at(request.targets.spool_dir)
+    val read_res = store.list_occurrences_readonly(IncidentCountV1(value: 0))
+    if read_res.presence == SpoolPresenceV1.Missing:
+        val resp = IncidentListResponseV1(
+            status: "unavailable",
+            source: "none",
+            total_matching: IncidentCountV1(value: 0),
+            returned: IncidentCountV1(value: 0),
+            dropped_count: IncidentCountV1(value: 0),
+            quarantined_count: IncidentCountV1(value: 0),
+            items: [],
+            note: "incident spool directory is absent"
+        )
+        return HealthToolOutcome(rendered: render_incident_list_v1(resp, request.format), status: HealthOutcomeStatusV1.Ok)
+    var items: [IncidentListItemV1] = []
+    var total_matching: i64 = 0
+    for rec in read_res.records:
+        if val Some(cat) = request.category:
+            if rec.category != cat:
+                continue
+        if val Some(sev) = request.severity:
+            if rec.severity != sev:
+                continue
+        if request.fingerprint != "" and rec.fingerprint.value != request.fingerprint:
+            continue
+        total_matching = total_matching + 1
+        if items.len() < request.limit.value:
+            items.push(incident_list_item_from_record_v1(rec))
+    val quarantined = read_res.stats.quarantined_count.value + read_res.corrupt_count.value
+    val degraded = read_res.stats.dropped_count.value > 0 or quarantined > 0
+    val status = if degraded: "degraded" else: "ok"
+    val note = if quarantined > 0: "{quarantined} corrupt or quarantined spool record(s)" else: ""
+    val resp = IncidentListResponseV1(
+        status: status,
+        source: "spool",
+        total_matching: IncidentCountV1(value: total_matching),
+        returned: IncidentCountV1(value: items.len()),
+        dropped_count: read_res.stats.dropped_count,
+        quarantined_count: IncidentCountV1(value: quarantined),
+        items: items,
+        note: note
+    )
+    HealthToolOutcome(rendered: render_incident_list_v1(resp, request.format), status: HealthOutcomeStatusV1.Ok)
+
+pub fn incident_get_run(request: IncidentGetRequest) -> HealthToolOutcome:
+    use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceStoreV1, OccurrenceReadOneStatusV1}
+    val store = OccurrenceStoreV1.default_at(request.spool_dir)
+    match store.get_occurrence_readonly(request.occurrence_id):
+        case OccurrenceReadOneStatusV1.MissingStore:
+            val resp = IncidentDetailResponseV1(
+                status: "unavailable",
+                source: "none",
+                record: None,
+                note: "incident spool directory is absent"
+            )
+            HealthToolOutcome(rendered: render_incident_detail_v1(resp, request.format), status: HealthOutcomeStatusV1.Ok)
+        case OccurrenceReadOneStatusV1.NotFound:
+            val resp = IncidentDetailResponseV1(
+                status: "not_found",
+                source: "spool",
+                record: None,
+                note: "incident occurrence not found: {request.occurrence_id.value}"
+            )
+            HealthToolOutcome(rendered: render_incident_detail_v1(resp, request.format), status: HealthOutcomeStatusV1.Error)
+        case OccurrenceReadOneStatusV1.Corrupt(reason):
+            val resp = IncidentDetailResponseV1(
+                status: "corrupt",
+                source: "spool",
+                record: None,
+                note: "incident occurrence unreadable or corrupt: {reason}"
+            )
+            HealthToolOutcome(rendered: render_incident_detail_v1(resp, request.format), status: HealthOutcomeStatusV1.Error)
+        case OccurrenceReadOneStatusV1.Found(rec):
+            val resp = IncidentDetailResponseV1(
+                status: "ok",
+                source: "spool",
+                record: Some(rec),
+                note: ""
+            )
+            HealthToolOutcome(rendered: render_incident_detail_v1(resp, request.format), status: HealthOutcomeStatusV1.Ok)
+
+pub fn handle_execution_health(id: text, body: text) -> text:
+    val req = match health_summary_parse_request(HealthToolBody(value: body)):
+        case Ok(r): r
+        case Err(err): return make_tool_error(id, -32602, err.message)
+    val outcome = execution_health_run(req)
+    make_tool_result_status(id, outcome.rendered, outcome.status == HealthOutcomeStatusV1.Error)
+
+pub fn handle_runtime_metrics(id: text, body: text) -> text:
+    val req = match health_summary_parse_request(HealthToolBody(value: body)):
+        case Ok(r): r
+        case Err(err): return make_tool_error(id, -32602, err.message)
+    val outcome = runtime_metrics_run(req)
+    make_tool_result_status(id, outcome.rendered, outcome.status == HealthOutcomeStatusV1.Error)
+
+pub fn handle_incident_list(id: text, body: text) -> text:
+    val req = match incident_list_parse_request(HealthToolBody(value: body)):
+        case Ok(r): r
+        case Err(err): return make_tool_error(id, -32602, err.message)
+    val outcome = incident_list_run(req)
+    make_tool_result_status(id, outcome.rendered, outcome.status == HealthOutcomeStatusV1.Error)
+
+pub fn handle_incident_get(id: text, body: text) -> text:
+    val req = match incident_get_parse_request(HealthToolBody(value: body)):
+        case Ok(r): r
+        case Err(err): return make_tool_error(id, -32602, err.message)
+    val outcome = incident_get_run(req)
+    make_tool_result_status(id, outcome.rendered, outcome.status == HealthOutcomeStatusV1.Error)
+
+pub fn handle_regression_status(id: text, body: text) -> text:
+    val req = match health_summary_parse_request(HealthToolBody(value: body)):
+        case Ok(r): r
+        case Err(err): return make_tool_error(id, -32602, err.message)
+    val outcome = regression_status_run(req)
+    make_tool_result_status(id, outcome.rendered, outcome.status == HealthOutcomeStatusV1.Error)
+
+export HealthToolBody, HealthToolErrorKind, HealthToolError, HealthStoreTargets
+export HealthSummaryRequest, IncidentListRequest, IncidentGetRequest
+export HealthOutcomeStatusV1, HealthToolOutcome
+export health_summary_parse_request, incident_list_parse_request, incident_get_parse_request
+export execution_health_run, runtime_metrics_run, regression_status_run
+export incident_list_run, incident_get_run
+export handle_execution_health, handle_runtime_metrics, handle_incident_list
+export handle_incident_get, handle_regression_status

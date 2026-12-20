@@ -1,0 +1,66 @@
+#!/bin/sh
+# Fake callbacks verify owner cancellation without launching a compiler.
+set -eu
+repo_root=${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)}
+lib="$repo_root/scripts/bootstrap/bootstrap-module-collection.shs"
+[ "$#" -eq 1 ] || { echo "ERROR — nothing was checked (expected 1 destination path argument)"; exit 2; }
+root=$1
+case "$root" in /*) ;; *) echo "ERROR — nothing was checked (destination must be an absolute path: $root)"; exit 2;; esac
+[ -r "$lib" ] || { echo "ERROR — nothing was checked (missing $lib)"; exit 2; }
+mkdir "$root" 2>/dev/null || { echo "ERROR — nothing was checked (cannot create fresh root $root)"; exit 2; }
+. "$lib"
+hash_stream() { sha256sum | cut -d ' ' -f 1; }
+fake_validate() { :; }
+fail_case() { echo "FAIL — $*"; exit 1; }
+cases=0
+fake_object() {
+  # Minimal COFF AMD64 relocatable header accepted by the object-kind check.
+  printf '\144\206\001\000' >"$1"
+  dd if=/dev/zero bs=1 count=16 2>/dev/null >>"$1"
+}
+fake_run() {
+  entry=$1 output=$3
+  printf '%s\n' "$entry" >>"$TEST_RUNS"
+  case "$TEST_MODE:$entry" in
+    cancel:first) fake_object "$output"; : >"$SIMPLE_MODULE_COLLECTION_STOP_REQUEST_FILE" ;;
+    ordinary:bad1) return 1 ;;
+    ordinary:bad139) return 139 ;;
+    systemic:first) fake_object "$output"; : >"$SIMPLE_MODULE_SYSTEMIC_STOP_FILE" ;;
+    *) fake_object "$output" ;;
+  esac
+}
+run_case() {
+  mode=$1 expected_rc=$2 expected_calls=$3 expected_rows=$4
+  dir=$root/$mode
+  mkdir -p "$dir/work" "$dir/cache"
+  printf 'first\nsecond\nthird\n' >"$dir/manifest"
+  if [ "$mode" = ordinary ]; then printf 'bad1\nbad139\ngood\n' >"$dir/manifest"; fi
+  export TEST_MODE=$mode TEST_RUNS=$dir/runs
+  export SIMPLE_MODULE_COLLECTION_STOP_REQUEST_FILE=$dir/stop-requested
+  export SIMPLE_MODULE_SYSTEMIC_STOP_FILE=$dir/systemic-stop
+  export SIMPLE_COMPILE_FAIL_FAST=0 MODULE_COMPILE_PRIOR_FAILURE=0
+  : >"$dir/summary"
+  set +e
+  run_module_compile_inventory "$dir/manifest" "$dir/work" "$dir/cache" 1 1 \
+    fake_run fake_validate "$dir/summary"
+  rc=$?
+  set -e
+  [ "$rc" -eq "$expected_rc" ] || fail_case "$mode rc=$rc expected=$expected_rc"
+  [ "$(wc -l <"$TEST_RUNS")" -eq "$expected_calls" ] || fail_case "$mode calls != $expected_calls"
+  [ "$(wc -l <"$dir/summary")" -eq "$expected_rows" ] || fail_case "$mode summary rows != $expected_rows"
+  if [ "$mode" != ordinary ]; then
+    [ ! -d "$dir/work/attempt."*/2 ] || fail_case "$mode scheduled next entry"
+    grep -q 'task=module_compile_1|entry=first|result=PASS|status=0' "$dir/summary" || fail_case "$mode missing pass row"
+  else
+    grep -q 'entry=bad1|result=FAIL|status=1' "$dir/summary" || fail_case "$mode missing bad1 row"
+    grep -q 'entry=bad139|result=FAIL|status=139' "$dir/summary" || fail_case "$mode missing bad139 row"
+    grep -q 'entry=good|result=PASS|status=0' "$dir/summary" || fail_case "$mode missing good row"
+  fi
+  cases=$((cases + 1))
+}
+run_case cancel 143 1 1
+run_case systemic 74 1 1
+run_case ordinary 1 3 3
+[ "$cases" -gt 0 ] || { echo "ERROR — nothing was checked (0 cases executed)"; exit 2; }
+printf 'format=SIMPLE-MODULE-COLLECTION-CANCEL-TEST-1\nstatus=pass\ncancel_rows=1\nsystemic_rows=1\nordinary_rows=3\n' >"$root/result.env"
+echo "PASS — $cases module-collection cancel case(s) checked, 0 failures"

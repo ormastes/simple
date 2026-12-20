@@ -1,0 +1,131 @@
+"""
+## Purpose and audience
+Purpose: Pin where an end-anchored `direction:rtl` line starts its pen against
+Chrome 159. Chrome right-aligns the line by its exact width rounded up to a
+LayoutUnit: `ABC` at 8 px is 16.453125 px, so in a 96 px rtl div the pen
+starts at 79.546875 (per-glyph `Range` rects: A 79.546875, B 85.3125, C
+90.65625). The engine anchored the line by its whole-px width (16) and put
+every glyph at 80.0, 0.45 px late, at 1x and 4x alike.
+Audience: web renderer / text layout maintainers.
+
+Chrome oracle (Chrome for Testing 159, `--headless=new --disable-gpu
+--hide-scrollbars --window-size=400,300`, `--force-device-scale-factor` 1 and
+4, the `browser_renderer_spec` rtl page with `.label` at `width:96px`, and a
+`width:40px` rtl div holding `ABC ABC ABC`, which wraps into two lines).
+
+Mismatching px (> 8 levels per channel) against the capture, base -> fix:
+
+| page | k=1 | k=4 |
+|------|-----|-----|
+| rtl `ABC`, 96 px | 82 -> 20 | 765 -> 235 |
+| rtl `ABC ABC ABC`, 40 px | 253 -> 0 | 2404 -> 1181 |
+| ltr `ABC` (floor, unchanged) | 29 | 319 |
+
+What is left is glyph coverage, the same as on the ltr line.
+
+Tolerance: 8 levels per channel, the catalog differ's own tolerance
+(src/app/ui/chrome_showcase/pixel_diff.spl TOLERANCE).
+"""
+
+"""
+Traceability: REQ-LIB-GC-ASYNC-MUT-001 - an rtl Latin run is end-anchored at Chrome 159's sub-pixel pen.
+"""
+# @tag: unit, browser_engine, text, engine2d, chrome159
+use std.spec.*
+use std.io_runtime.{file_exists}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixels_with_viewport}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_at_device_scale}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val TOL: i64 = 8
+
+fn _page(width: i32, content: text) -> text:
+    "<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: {width}px; direction: rtl; }</style></head><body><div class='label'>" + content + "</div></body></html>"
+
+fn _chan(v: u32, shift: u32) -> i64:
+    ((v >> shift) & 0xFFu32).to_i64()
+
+# Every channel of pixel (x, y) is within TOL of Chrome's `want`.
+fn _near(px: [u32], w: i32, x: i32, y: i32, want: u32) -> bool:
+    val got = px[y * w + x] & 0xFFFFFFu32
+    var ok = true
+    var shift: u32 = 0u32
+    while shift <= 16u32:
+        var d = _chan(got, shift) - _chan(want, shift)
+        if d < 0: d = 0 - d
+        if d > TOL: ok = false
+        shift = shift + 8u32
+    ok
+
+fn _render(content_w: i32, content: text, k: i32) -> [u32]:
+    if k == 1:
+        return render_html_to_pixels_with_viewport(_page(content_w, content), 96, 32).pixel_data
+    simple_web_render_html_to_pixels_at_device_scale(_page(content_w, content), 96, 32, k)
+
+describe "end-anchored rtl run pen phase against Chrome 159":
+    it "AC-1: rtl ABC in a 96 px div at 1x starts at 79.55":
+        if not file_exists(SANS):
+            skip("rtl_run_pen_phase_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px = _render(96, "ABC", 1)
+        expect(px.len()).to_equal(96 * 32)
+        step("(82,1) 535885, (83,1) c3f0ff, (86,4) 805856, (89,2) 6267a7")
+        expect(_near(px, 96, 82, 1, 0x535885u32)).to_equal(true)
+        expect(_near(px, 96, 83, 1, 0xc3f0ffu32)).to_equal(true)
+        expect(_near(px, 96, 86, 4, 0x805856u32)).to_equal(true)
+        expect(_near(px, 96, 89, 2, 0x6267a7u32)).to_equal(true)
+
+    it "AC-2: rtl ABC in a 96 px div at 4x starts at device 318.19":
+        if not file_exists(SANS):
+            skip("rtl_run_pen_phase_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px = _render(96, "ABC", 4)
+        expect(px.len()).to_equal(384 * 128)
+        step("(322,26) 112656, (358,20) 111827, (358,23) 2e1827, (361,25) f0ffff")
+        expect(_near(px, 384, 322, 26, 0x112656u32)).to_equal(true)
+        expect(_near(px, 384, 358, 20, 0x111827u32)).to_equal(true)
+        expect(_near(px, 384, 358, 23, 0x2e1827u32)).to_equal(true)
+        expect(_near(px, 384, 361, 25, 0xf0ffffu32)).to_equal(true)
+
+    it "AC-3: wrapped rtl lines at 1x: each line takes its own exact pen":
+        if not file_exists(SANS):
+            skip("rtl_run_pen_phase_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px = _render(40, "ABC ABC ABC", 1)
+        step("line 1 (9,1) c3f0ff, (12,4) 805856; line 2 (27,10) c3f0ff, (30,13) 805856, (33,11) 6267a7")
+        expect(_near(px, 96, 9, 1, 0xc3f0ffu32)).to_equal(true)
+        expect(_near(px, 96, 12, 4, 0x805856u32)).to_equal(true)
+        expect(_near(px, 96, 27, 10, 0xc3f0ffu32)).to_equal(true)
+        expect(_near(px, 96, 30, 13, 0x805856u32)).to_equal(true)
+        expect(_near(px, 96, 33, 11, 0x6267a7u32)).to_equal(true)
+
+    it "AC-4: wrapped rtl lines at 4x":
+        if not file_exists(SANS):
+            skip("rtl_run_pen_phase_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val px = _render(40, "ABC ABC ABC", 4)
+        step("line 1 (70,24) 111827, (98,26) 112656; line 2 (141,57) 111827, (142,60) 111827, (146,61) ffffff")
+        expect(_near(px, 384, 70, 24, 0x111827u32)).to_equal(true)
+        expect(_near(px, 384, 98, 26, 0x112656u32)).to_equal(true)
+        expect(_near(px, 384, 141, 57, 0x111827u32)).to_equal(true)
+        expect(_near(px, 384, 142, 60, 0x111827u32)).to_equal(true)
+        expect(_near(px, 384, 146, 61, 0xffffffu32)).to_equal(true)
+
+    it "AC-5: an inline direction:rtl span on an ltr line keeps its ltr pen":
+        # Chrome 159 does not move Latin text for an inline `direction`: the
+        # span paints exactly like a plain `<span>ABC</span>` (ink from x 25).
+        # The run is not end-anchored -- its box is its own width -- so no
+        # end-pen fraction applies.
+        if not file_exists(SANS):
+            skip("rtl_run_pen_phase_chrome159_spec", "Liberation Sans font file not present on this host")
+            return
+        val rtl_html = "<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div class='label'>hello <span style='direction: rtl'>ABC</span> world</div></body></html>"
+        val plain_html = "<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div class='label'>hello <span>ABC</span> world</div></body></html>"
+        val rtl1 = render_html_to_pixels_with_viewport(rtl_html, 96, 32).pixel_data
+        val plain1 = render_html_to_pixels_with_viewport(plain_html, 96, 32).pixel_data
+        step("1x frames equal")
+        expect(rtl1 == plain1).to_equal(true)
+        val rtl4 = simple_web_render_html_to_pixels_at_device_scale(rtl_html, 96, 32, 4)
+        val plain4 = simple_web_render_html_to_pixels_at_device_scale(plain_html, 96, 32, 4)
+        step("4x frames equal")
+        expect(rtl4 == plain4).to_equal(true)

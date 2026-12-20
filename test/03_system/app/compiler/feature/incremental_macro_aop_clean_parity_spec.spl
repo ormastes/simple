@@ -1,0 +1,385 @@
+# @manual_section: primary
+# @req REQ-PROD-004
+"""
+# Incremental Macro/AOP Rebuild & Interrupted Worker Clean-Build Parity
+
+**Feature ID:** #PROD-004
+**Category:** Compiler & Incremental Build
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_1_0_production_readiness.md
+**Plan:** doc/03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md
+**Design:** doc/05_design/simple_1_0_production_readiness_design.md
+**Research:** N/A
+
+## Overview
+Verifies Gate 2 incremental build correctness and clean-build output parity
+when exported macros or AOP aspects change across a multi-package workspace:
+1. Changing an exported macro invalidates dependent consumer directories while
+   leaving unaffected library directories reusable, and produces byte-for-byte
+   identical output to a fresh clean build.
+2. Changing an exported AOP aspect updates `DirWeavePlanDeltaV1` for matched
+   join-point directories, reuses unaffected directories, and matches clean
+   build output byte-for-byte.
+3. Interrupting a worker mid-compile isolates any partial staging object from
+   admitted cache visibility so a scheduled retry cleans up the partial file,
+   recompiles only the failed directory job, reuses unaffected jobs, and
+   matches a clean build byte-for-byte.
+
+## Syntax
+```simple
+val jobs = dir_job_plan_v1(inputs, budget)
+val delta = plugin.visit(dir_tldr_view_from_v2(view), pointcut_selector_parse_v1("attr(logged)"))
+```
+
+## Operator workflow
+```bash
+bin/simple test test/03_system/app/compiler/feature/incremental_macro_aop_clean_parity_spec.spl
+```
+
+## Compatibility and limitations
+Exercises the pure-Simple per-directory job scheduler (`dir_job_plan_v1`),
+directory TLDR cache contract (`package_init_directory_produce_v3` /
+`package_init_directory_compare_v3`), AOP traversal plugin
+(`StandardTraversalPluginV1`), and atomic workspace artifact publication on
+real temporary workspace files.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect, fail}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_write, file_read, file_exists, file_delete, dir_create_all, dir_remove_all, getpid}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use app.build.scheduler.dir_job_policy_v1.{
+    DirMemberCostV1,
+    DirJobInputV1,
+    DirJobBudgetV1,
+    DirCompileJobV1,
+    dir_job_plan_v1
+}
+use compiler.common.cache_contract.package_init_tld_v1.{PackageInitTldV1}
+use compiler.common.cache_contract.package_init_directory_v2.{
+    FileTldrDigestV2,
+    DirectoryTldrViewV2,
+    package_init_directory_produce_v3,
+    package_init_directory_compare_v3
+}
+use compiler.common.cache_contract.aspect_match_shard_v1.{
+    DirectoryJoinPointFactsV1,
+    JoinPointFactV1,
+    directory_join_point_facts_v1,
+    pointcut_selector_parse_v1
+}
+use compiler.semantics.aspect_object_model_v1.{Placement, AspectPriorityV1, AdviceSpecV1}
+use compiler.semantics.traversal_plugin_v1.{
+    dir_tldr_view_from_v2,
+    StandardTraversalPluginV1,
+    DirWeavePlanDeltaV1,
+    TraversalPlugin
+}
+
+struct DirSnapshot:
+    scope_id: text
+    member_file: text
+    source_bytes: i64
+    pkg: PackageInitTldV1
+    facts: DirectoryJoinPointFactsV1
+    view: DirectoryTldrViewV2
+    weave_delta: DirWeavePlanDeltaV1
+    artifact_key: text
+
+struct BuildOutcome:
+    linked_output: text
+    recompiled_scopes: [text]
+    reused_scopes: [text]
+    interrupted_scope: text
+    planned_job_count: i64
+
+fn _d(ch: text) -> text:
+    ch.repeat(64)
+
+fn _scope_slug(scope_id: text) -> text:
+    scope_id.replace("/", "_")
+
+fn _make_workspace(tag: text) -> text:
+    val root = "/tmp/simple_inc_macro_aop_{tag}_{getpid()}"
+    val _rm = dir_remove_all(root)
+    val _mk1 = dir_create_all("{root}/src/pkg/macros")
+    val _mk2 = dir_create_all("{root}/src/pkg/consumer_a")
+    val _mk3 = dir_create_all("{root}/src/pkg/consumer_b")
+    val _mk4 = dir_create_all("{root}/src/pkg/unaffected")
+    val _mk5 = dir_create_all("{root}/obj_inc")
+    val _mk6 = dir_create_all("{root}/obj_clean")
+    val _w1 = file_write("{root}/src/pkg/macros/lib.spl", "pub macro expand_tag() -> text: \"macro-v1\"\n")
+    val _w2 = file_write("{root}/src/pkg/consumer_a/app.spl", "@logged\npub fn run_a() -> text: expand_tag()\n")
+    val _w3 = file_write("{root}/src/pkg/consumer_b/app.spl", "@logged\npub fn run_b() -> text: expand_tag()\n")
+    val _w4 = file_write("{root}/src/pkg/unaffected/util.spl", "pub fn helper_sum(x: i64) -> i64: x + 1\n")
+    root
+
+fn _build_dir_snapshot(
+    root: text,
+    scope_id: text,
+    rel_member: text,
+    macro_root_digest: text,
+    aspect_root_digest: text,
+    symbol_name: text,
+    attrs: [text],
+    plugin: StandardTraversalPluginV1,
+    selector_text: text
+) -> DirSnapshot:
+    val src_path = "{root}/src/{rel_member}"
+    val src_text = file_read(src_path)
+    val member_digest = sha256_text(src_text)
+    val members = [FileTldrDigestV2(member_id: rel_member, tldr_digest: member_digest)]
+    val base = PackageInitTldV1(
+        package_id: scope_id,
+        parent_scope_digest: None,
+        membership_root_digest: sha256_text("members:" + rel_member),
+        ordered_member_ids: [rel_member],
+        aspect_root_digest: aspect_root_digest,
+        trait_root_digest: _d("3"),
+        macro_root_digest: macro_root_digest,
+        extension_root_digest: _d("5"),
+        template_root_digest: _d("6"),
+        initializer_contract_digest: _d("7"),
+        ordered_initializer_refs: []
+    )
+    val facts = directory_join_point_facts_v1(
+        scope_id,
+        [rel_member],
+        [JoinPointFactV1(
+            id: "{scope_id}.{symbol_name}",
+            kind: "forward",
+            symbol: symbol_name,
+            attrs: attrs,
+            owner_file: rel_member,
+            base_body_digest: "sha256:" + member_digest
+        )],
+        [],
+        true
+    )
+    val pkg = package_init_directory_produce_v3(base, members, facts, "compiler/p1").unwrap()
+    val view = package_init_directory_compare_v3(pkg, pkg, facts).unwrap()
+    val delta = plugin.visit(dir_tldr_view_from_v2(view), pointcut_selector_parse_v1(selector_text))
+    val effective_weave_key = if delta.complete_flag == "complete" and delta.actions.len() == 0:
+        "no-weave"
+    else:
+        delta.delta_digest
+    val key = sha256_text("{scope_id}|{view.output_digest}|{effective_weave_key}")
+    DirSnapshot(
+        scope_id: scope_id,
+        member_file: rel_member,
+        source_bytes: src_text.byte_len(),
+        pkg: pkg,
+        facts: facts,
+        view: view,
+        weave_delta: delta,
+        artifact_key: key
+    )
+
+fn _workspace_snapshots(
+    root: text,
+    advice_target: text,
+    placement: Placement
+) -> [DirSnapshot]:
+    val macro_src = file_read("{root}/src/pkg/macros/lib.spl")
+    val macro_digest = sha256_text("macro:" + macro_src)
+    val aspect_digest = sha256_text("aspect:{advice_target}")
+    val unaffected_macro_digest = _d("4")
+    val unaffected_aspect_digest = _d("2")
+    val plugin = StandardTraversalPluginV1.create(
+        "audit-weave",
+        AdviceSpecV1(
+            advice_name: "audit_advice",
+            placement: placement,
+            target_fn: advice_target,
+            activation: "static",
+            priority: AspectPriorityV1(rank: 100)
+        )
+    )
+    val snap_a = _build_dir_snapshot(
+        root, "pkg/consumer_a", "pkg/consumer_a/app.spl",
+        macro_digest, aspect_digest, "run_a", ["logged"], plugin, "attr(logged)"
+    )
+    val snap_b = _build_dir_snapshot(
+        root, "pkg/consumer_b", "pkg/consumer_b/app.spl",
+        macro_digest, aspect_digest, "run_b", ["logged"], plugin, "attr(logged)"
+    )
+    val snap_u = _build_dir_snapshot(
+        root, "pkg/unaffected", "pkg/unaffected/util.spl",
+        unaffected_macro_digest, unaffected_aspect_digest, "helper_sum", [], plugin, "attr(logged)"
+    )
+    [snap_a, snap_b, snap_u]
+
+fn _find_snapshot(snaps: [DirSnapshot], scope_id: text) -> DirSnapshot:
+    for s in snaps:
+        if s.scope_id == scope_id:
+            return s
+    snaps[0]
+
+fn _render_object_payload(snap: DirSnapshot) -> text:
+    var action_summary = "none"
+    var effective_delta = "no-weave"
+    if snap.weave_delta.actions.len() > 0:
+        val a0 = snap.weave_delta.actions[0]
+        action_summary = "{a0.symbol}:{a0.inject_kind}:{a0.target_fn}"
+        effective_delta = snap.weave_delta.delta_digest
+    "OBJ|scope={snap.scope_id}|key={snap.artifact_key}|tldr={snap.view.output_digest}|delta={effective_delta}|weave={action_summary}\n"
+
+fn _execute_scheduled_build(
+    obj_dir: text,
+    snaps: [DirSnapshot],
+    clean: bool,
+    fail_scope: text
+) -> BuildOutcome:
+    if clean:
+        val _rm = dir_remove_all(obj_dir)
+    val _mk = dir_create_all(obj_dir)
+    var inputs: [DirJobInputV1] = []
+    for s in snaps:
+        inputs.push(DirJobInputV1(
+            scope_id: s.scope_id,
+            dir_tldr_digest: s.artifact_key,
+            members: [DirMemberCostV1(member_path: s.member_file, file_bytes: s.source_bytes)],
+            history_ns_per_byte: 500,
+            tldr_ready: true,
+            tldr_check_est_ms: 4
+        ))
+    val budget = DirJobBudgetV1(
+        max_jobs: 4,
+        mem_budget_mb: 4096,
+        per_job_rss_est_mb: 256,
+        min_chunk_files: 4,
+        first_obj_wall_budget_ms: 10000,
+        first_tldr_check_budget_ms: 2000
+    )
+    val plan: [DirCompileJobV1] = dir_job_plan_v1(inputs, budget)
+    var recompiled: [text] = []
+    var reused: [text] = []
+    var interrupted = ""
+    for job in plan:
+        val snap = _find_snapshot(snaps, job.scope_id)
+        val slug = _scope_slug(job.scope_id)
+        val obj_path = "{obj_dir}/{slug}.obj"
+        val partial_path = "{obj_dir}/{slug}.obj.tmp.partial"
+        val expected_header = "OBJ|scope={snap.scope_id}|key={snap.artifact_key}|"
+        val can_reuse = (not clean) and file_exists(obj_path) and file_read(obj_path).starts_with(expected_header)
+        if can_reuse:
+            reused.push(job.scope_id)
+        elif fail_scope != "" and job.scope_id == fail_scope:
+            # Simulate a killed worker leaving a truncated staging file without atomic publish.
+            val _pw = file_write(partial_path, "PARTIAL_TRUNCATED_OBJECT|scope={snap.scope_id}")
+            interrupted = job.scope_id
+        else:
+            if file_exists(partial_path):
+                val _cl = file_delete(partial_path)
+            val payload = _render_object_payload(snap)
+            val _aw = file_atomic_write(obj_path, payload)
+            recompiled.push(job.scope_id)
+    var linked_lines: [text] = []
+    for scope_name in ["pkg/consumer_a", "pkg/consumer_b", "pkg/unaffected"]:
+        val obj_path = "{obj_dir}/{_scope_slug(scope_name)}.obj"
+        if file_exists(obj_path):
+            linked_lines.push(file_read(obj_path).trim())
+        else:
+            linked_lines.push("MISSING:" + scope_name)
+    val linked = linked_lines.join("\n") + "\n"
+    BuildOutcome(
+        linked_output: linked,
+        recompiled_scopes: recompiled,
+        reused_scopes: reused,
+        interrupted_scope: interrupted,
+        planned_job_count: plan.len()
+    )
+
+fn _contains_text(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+describe "Incremental macro and AOP rebuild parity with clean builds":
+    context "exported macro invalidation and clean-build parity":
+        it "rebuilds both affected consumers, reuses unaffected libraries, and matches clean output after an exported macro edit":
+            step("Create a multi-package temporary workspace and run the initial warm build")
+            val root = _make_workspace("macro_parity")
+            val snaps_v1 = _workspace_snapshots(root, "emit_log_v1", Placement.Before)
+            val initial_build = _execute_scheduled_build("{root}/obj_inc", snaps_v1, false, "")
+            expect(initial_build.planned_job_count).to_equal(3)
+            expect(initial_build.recompiled_scopes.len()).to_equal(3)
+            expect(initial_build.reused_scopes.len()).to_equal(0)
+
+            step("Modify the exported macro file and verify directory TLDR invalidation scope")
+            val _edit = file_write("{root}/src/pkg/macros/lib.spl", "pub macro expand_tag() -> text: \"macro-v2-changed\"\n")
+            val snaps_v2 = _workspace_snapshots(root, "emit_log_v1", Placement.Before)
+            expect(package_init_directory_compare_v3(snaps_v1[0].pkg, snaps_v2[0].pkg, snaps_v2[0].facts).is_none()).to_equal(true)
+            expect(package_init_directory_compare_v3(snaps_v1[1].pkg, snaps_v2[1].pkg, snaps_v2[1].facts).is_none()).to_equal(true)
+            expect(package_init_directory_compare_v3(snaps_v1[2].pkg, snaps_v2[2].pkg, snaps_v2[2].facts).is_some()).to_equal(true)
+
+            step("Run an incremental rebuild and compare byte-for-byte against a fresh clean build")
+            val inc_v2 = _execute_scheduled_build("{root}/obj_inc", snaps_v2, false, "")
+            val clean_v2 = _execute_scheduled_build("{root}/obj_clean", snaps_v2, true, "")
+            expect(inc_v2.recompiled_scopes.len()).to_equal(2)
+            expect(_contains_text(inc_v2.recompiled_scopes, "pkg/consumer_a")).to_equal(true)
+            expect(_contains_text(inc_v2.recompiled_scopes, "pkg/consumer_b")).to_equal(true)
+            expect(inc_v2.reused_scopes.len()).to_equal(1)
+            expect(inc_v2.reused_scopes[0]).to_equal("pkg/unaffected")
+            expect(inc_v2.linked_output).to_equal(clean_v2.linked_output)
+            expect(inc_v2.linked_output == initial_build.linked_output).to_equal(false)
+            val _cleanup = dir_remove_all(root)
+
+    context "exported AOP aspect invalidation and clean-build parity":
+        it "updates weave plan deltas on aspect changes while reusing unaffected directories and matching clean output":
+            step("Build the workspace with the baseline Before audit aspect")
+            val root = _make_workspace("aspect_parity")
+            val snaps_v1 = _workspace_snapshots(root, "emit_log_v1", Placement.Before)
+            val initial_build = _execute_scheduled_build("{root}/obj_inc", snaps_v1, false, "")
+            expect(initial_build.recompiled_scopes.len()).to_equal(3)
+
+            step("Change the exported aspect target and placement to AfterSuccess and compare weave deltas")
+            val snaps_v2 = _workspace_snapshots(root, "emit_log_v2", Placement.AfterSuccess)
+            expect(snaps_v1[0].weave_delta.delta_digest == snaps_v2[0].weave_delta.delta_digest).to_equal(false)
+            expect(snaps_v1[1].weave_delta.delta_digest == snaps_v2[1].weave_delta.delta_digest).to_equal(false)
+            expect(snaps_v2[0].weave_delta.actions.len()).to_equal(1)
+            expect(snaps_v2[0].weave_delta.actions[0].inject_kind).to_equal("inject_after_success")
+            expect(snaps_v2[2].weave_delta.actions.len()).to_equal(0)
+
+            step("Verify incremental rebuild matches clean build output and reuses pkg/unaffected")
+            val inc_v2 = _execute_scheduled_build("{root}/obj_inc", snaps_v2, false, "")
+            val clean_v2 = _execute_scheduled_build("{root}/obj_clean", snaps_v2, true, "")
+            expect(inc_v2.recompiled_scopes.len()).to_equal(2)
+            expect(inc_v2.reused_scopes.len()).to_equal(1)
+            expect(inc_v2.reused_scopes[0]).to_equal("pkg/unaffected")
+            expect(inc_v2.linked_output).to_equal(clean_v2.linked_output)
+            expect(inc_v2.linked_output).to_contain("inject_after_success:emit_log_v2")
+            val _cleanup = dir_remove_all(root)
+
+    context "interrupted worker and partial object isolation":
+        it "isolates truncated staging objects on worker interruption and converges to clean-build parity on retry":
+            step("Seed a warm workspace cache and trigger a macro edit that invalidates both consumers")
+            val root = _make_workspace("worker_interrupt")
+            val snaps_v1 = _workspace_snapshots(root, "emit_log_v1", Placement.Before)
+            val _warm = _execute_scheduled_build("{root}/obj_inc", snaps_v1, false, "")
+            val _edit = file_write("{root}/src/pkg/macros/lib.spl", "pub macro expand_tag() -> text: \"macro-v3-retry\"\n")
+            val snaps_v2 = _workspace_snapshots(root, "emit_log_v1", Placement.Before)
+
+            step("Interrupt the worker compiling pkg/consumer_b so only a truncated staging file is written")
+            val interrupted_run = _execute_scheduled_build("{root}/obj_inc", snaps_v2, false, "pkg/consumer_b")
+            val partial_file = "{root}/obj_inc/pkg_consumer_b.obj.tmp.partial"
+            val admitted_b = "{root}/obj_inc/pkg_consumer_b.obj"
+            expect(interrupted_run.interrupted_scope).to_equal("pkg/consumer_b")
+            expect(file_exists(partial_file)).to_equal(true)
+            expect(file_read(admitted_b).contains("PARTIAL_TRUNCATED_OBJECT")).to_equal(false)
+            expect(_contains_text(interrupted_run.recompiled_scopes, "pkg/consumer_a")).to_equal(true)
+            expect(_contains_text(interrupted_run.reused_scopes, "pkg/unaffected")).to_equal(true)
+
+            step("Retry the scheduled build and confirm partial cleanup, reuse of unaffected jobs, and clean parity")
+            val retry_run = _execute_scheduled_build("{root}/obj_inc", snaps_v2, false, "")
+            val clean_run = _execute_scheduled_build("{root}/obj_clean", snaps_v2, true, "")
+            expect(file_exists(partial_file)).to_equal(false)
+            expect(retry_run.recompiled_scopes.len()).to_equal(1)
+            expect(retry_run.recompiled_scopes[0]).to_equal("pkg/consumer_b")
+            expect(retry_run.reused_scopes.len()).to_equal(2)
+            expect(_contains_text(retry_run.reused_scopes, "pkg/unaffected")).to_equal(true)
+            expect(_contains_text(retry_run.reused_scopes, "pkg/consumer_a")).to_equal(true)
+            expect(retry_run.linked_output).to_equal(clean_run.linked_output)
+            val _cleanup = dir_remove_all(root)

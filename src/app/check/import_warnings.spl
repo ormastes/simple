@@ -1,0 +1,75 @@
+use compiler.tools.lint.check_diagnostic.{CheckDiagnostic}
+use std.io_runtime.{file_exists, dir_exists}
+
+fn import_module_path(trimmed: text) -> text:
+    # A trailing comment belongs to the source line, never the module name.
+    var rest = trimmed.slice(4, trimmed.byte_len()).split("#")[0].trim()
+    if rest.starts_with("lazy "):
+        rest = rest.slice(5, rest.byte_len()).trim()
+    if rest.contains("{"):
+        rest = rest.split("{")[0]
+    if rest.contains(" as "):
+        rest = rest.split(" as ")[0]
+    if rest.ends_with(".*"):
+        rest = rest.slice(0, rest.byte_len() - 2)
+    rest = rest.trim()
+    while rest.ends_with("."):
+        rest = rest.slice(0, rest.byte_len() - 1)
+    rest
+
+fn import_root_exists(path: text, segment: text, source_roots: [text]) -> bool:
+    if segment == "std" or segment == "lib" or segment == "super" or segment == "self" or segment == "crate" or segment == "":
+        return true
+    val path_parts = path.split("/")
+    var dir_part = ""
+    var pi = 0
+    while pi < path_parts.len() - 1:
+        dir_part = dir_part + path_parts[pi] + "/"
+        pi = pi + 1
+    var roots: [text] = ["", "src/", "src/lib/", "src/compiler/", dir_part]
+    val src_parts = path.split("/src/")
+    if src_parts.len() >= 2:
+        roots.push(src_parts[0] + "/src/")
+        roots.push(src_parts[0] + "/src/lib/")
+    for extra in source_roots:
+        roots.push(extra)
+    for root in roots:
+        if dir_exists(root + segment) or file_exists(root + segment + ".spl"):
+            return true
+    false
+
+# W0410: cheap first-segment probe. A module whose top-level segment names no
+# directory or file under any known source root cannot resolve; deeper-segment
+# resolution stays with the module loader.
+pub fn unresolved_import_diagnostics(source: text, path: text, source_roots: [text]) -> [CheckDiagnostic]:
+    var out: [CheckDiagnostic] = []
+    var line_no = 0
+    var in_triple = false
+    for line in source.split("\n"):
+        line_no = line_no + 1
+        # A comment may show a triple-quote delimiter. Ignore it outside
+        # docstrings, but allow headings beginning with # inside a docstring.
+        val was_in_triple = in_triple
+        if line.contains("\"\"\""):
+            val parts = line.split("\"\"\"")
+            var i = 0
+            while i + 1 < parts.len():
+                if not in_triple and parts[i].contains("#"):
+                    break
+                in_triple = not in_triple
+                i = i + 1
+        if was_in_triple or in_triple:
+            continue
+        val trimmed = line.trim()
+        if not trimmed.starts_with("use "):
+            continue
+        val module_path = import_module_path(trimmed)
+        if module_path == "":
+            continue
+        val first = module_path.split(".")[0]
+        if not import_root_exists(path, first, source_roots):
+            out.push(CheckDiagnostic(path: path, code: "W0410", severity: "warning",
+                message: "unresolved import '{module_path}'",
+                line: line_no, column: 1,
+                help: "check the module path or add the source root with --source-root"))
+    out

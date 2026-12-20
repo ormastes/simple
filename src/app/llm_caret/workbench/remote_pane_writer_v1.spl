@@ -1,0 +1,227 @@
+# Pure client-side remote pane writer and link-loss degradation state machine.
+#
+# Immediately transitions to DegradedReadOnly on link loss, drops pending raw bytes
+# without replaying uncertain keystrokes/pastes, formats last-frame age labels,
+# computes bounded reconnect backoff (250..8000ms), and refuses writer input until
+# a post-reconnect snapshot resync AND a fresh writer lease grant are complete.
+
+pub enum CaretRemoteLinkStateV1:
+    Connected
+    DegradedReadOnly
+    Reconnecting
+    Disconnected
+
+# reason: generation/epoch/holds_write/last_frame_at_ms/last_seq/next_input_seq/backoff_attempt/display_synced track client lease fencing, age, and sync gates
+@allow(primitive_api)
+pub struct CaretRemoteClientSessionV1:
+    session_id: text
+    worker_id: text
+    client_id: text
+    generation: i64
+    lease_id: text
+    epoch: i64
+    holds_write: bool
+    link_state: CaretRemoteLinkStateV1
+    last_frame: text
+    last_frame_at_ms: i64
+    last_seq: i64
+    next_input_seq: i64
+    pending_raw_carry: [u8]
+    backoff_attempt: i64
+    display_synced: bool
+    degraded_reason: text
+
+# reason: generation and now_ms initialize client cursor generation and frame timestamp
+@allow(primitive_api)
+pub fn remote_client_session_new_v1(
+    session_id: text,
+    worker_id: text,
+    client_id: text,
+    generation: i64,
+    now_ms: i64
+) -> CaretRemoteClientSessionV1:
+    CaretRemoteClientSessionV1(
+        session_id: session_id,
+        worker_id: worker_id,
+        client_id: client_id,
+        generation: generation,
+        lease_id: "",
+        epoch: 0,
+        holds_write: false,
+        link_state: CaretRemoteLinkStateV1.Connected,
+        last_frame: "",
+        last_frame_at_ms: now_ms,
+        last_seq: 0,
+        next_input_seq: 1,
+        pending_raw_carry: [],
+        backoff_attempt: 0,
+        display_synced: true,
+        degraded_reason: ""
+    )
+
+# reason: now_ms records link-loss evaluation instant while retaining last_frame_at_ms
+@allow(primitive_api)
+pub fn remote_client_on_link_loss_v1(
+    c: CaretRemoteClientSessionV1,
+    now_ms: i64,
+    reason: text
+) -> CaretRemoteClientSessionV1:
+    var next = c
+    next.link_state = CaretRemoteLinkStateV1.DegradedReadOnly
+    next.holds_write = false
+    next.lease_id = ""
+    next.display_synced = false
+    next.pending_raw_carry = []
+    next.degraded_reason = reason
+    if next.last_frame_at_ms <= 0:
+        next.last_frame_at_ms = now_ms
+    next
+
+# reason: now_ms records disconnect instant while dropping uncertain input and retaining last frame
+@allow(primitive_api)
+pub fn remote_client_on_disconnect_v1(
+    c: CaretRemoteClientSessionV1,
+    now_ms: i64,
+    reason: text
+) -> CaretRemoteClientSessionV1:
+    var next = c
+    next.link_state = CaretRemoteLinkStateV1.Disconnected
+    next.holds_write = false
+    next.lease_id = ""
+    next.display_synced = false
+    next.pending_raw_carry = []
+    next.degraded_reason = reason
+    if next.last_frame_at_ms <= 0:
+        next.last_frame_at_ms = now_ms
+    next
+
+# reason: new_generation updates cursor generation and forces read-only snapshot resync on restart
+@allow(primitive_api)
+pub fn remote_client_on_restart_generation_v1(
+    c: CaretRemoteClientSessionV1,
+    new_generation: i64
+) -> CaretRemoteClientSessionV1:
+    var next = c
+    next.generation = new_generation
+    next.link_state = CaretRemoteLinkStateV1.DegradedReadOnly
+    next.holds_write = false
+    next.lease_id = ""
+    next.display_synced = false
+    next.pending_raw_carry = []
+    next.degraded_reason = "service-restarted"
+    next
+
+# reason: now_ms computes whole-second elapsed age since last retained frame
+@allow(primitive_api)
+pub fn remote_client_age_label_v1(c: CaretRemoteClientSessionV1, now_ms: i64) -> text:
+    val elapsed_ms = if now_ms > c.last_frame_at_ms: now_ms - c.last_frame_at_ms else: 0
+    val secs = elapsed_ms / 1000
+    if c.link_state == CaretRemoteLinkStateV1.Connected:
+        if c.holds_write and c.display_synced:
+            return "WRITER · connected"
+        return "READ-ONLY · viewer"
+    "READ-ONLY · link lost " + secs.to_text() + "s ago"
+
+# reason: returns bounded exponential reconnect delay in milliseconds (250..8000)
+@allow(primitive_api)
+pub fn remote_client_next_backoff_ms_v1(c: CaretRemoteClientSessionV1) -> i64:
+    if c.backoff_attempt <= 0:
+        return 250
+    if c.backoff_attempt == 1:
+        return 500
+    if c.backoff_attempt == 2:
+        return 1000
+    if c.backoff_attempt == 3:
+        return 2000
+    if c.backoff_attempt == 4:
+        return 4000
+    8000
+
+pub fn remote_client_begin_reconnect_v1(c: CaretRemoteClientSessionV1) -> CaretRemoteClientSessionV1:
+    var next = c
+    next.link_state = CaretRemoteLinkStateV1.Reconnecting
+    next.holds_write = false
+    next.lease_id = ""
+    next.display_synced = false
+    next.pending_raw_carry = []
+    next.backoff_attempt = if c.backoff_attempt < 6: c.backoff_attempt + 1 else: 6
+    next
+
+# reason: seq and now_ms advance the synced display cursor and last_frame timestamp
+@allow(primitive_api)
+pub fn remote_client_apply_snapshot_v1(
+    c: CaretRemoteClientSessionV1,
+    seq: i64,
+    snapshot: text,
+    now_ms: i64
+) -> CaretRemoteClientSessionV1:
+    var next = c
+    next.link_state = CaretRemoteLinkStateV1.Connected
+    next.last_seq = seq
+    next.last_frame = snapshot
+    next.last_frame_at_ms = now_ms
+    next.display_synced = true
+    next.backoff_attempt = 0
+    next.degraded_reason = ""
+    next.pending_raw_carry = []
+    next
+
+# reason: epoch identifies the granted writer lease fencing counter
+@allow(primitive_api)
+pub fn remote_client_grant_writer_v1(
+    c: CaretRemoteClientSessionV1,
+    lease_id: text,
+    epoch: i64
+) -> Result<CaretRemoteClientSessionV1, text>:
+    if not c.display_synced or c.link_state != CaretRemoteLinkStateV1.Connected:
+        return Err("remote-client-snapshot-sync-required")
+    if lease_id == "" or epoch <= 0:
+        return Err("remote-client-invalid-lease")
+    if epoch < c.epoch:
+        return Err("remote-client-epoch-stale")
+
+    var next = c
+    next.lease_id = lease_id
+    next.epoch = epoch
+    next.holds_write = true
+    Ok(next)
+
+# reason: returns true only when connected, display-synced, and holding an active writer lease
+@allow(primitive_api)
+pub fn remote_client_can_write_v1(c: CaretRemoteClientSessionV1) -> bool:
+    c.display_synced and c.holds_write and c.link_state == CaretRemoteLinkStateV1.Connected and c.lease_id != "" and c.epoch > 0
+
+pub fn remote_client_queue_raw_bytes_v1(
+    c: CaretRemoteClientSessionV1,
+    raw: [u8]
+) -> CaretRemoteClientSessionV1:
+    var next = c
+    if not remote_client_can_write_v1(c):
+        next.pending_raw_carry = []
+        return next
+    var buf = next.pending_raw_carry
+    for b in raw:
+        buf.push(b)
+    next.pending_raw_carry = buf
+    next
+
+# reason: returns the allocated i64 input_seq when writable or fails closed without replay
+@allow(primitive_api)
+pub fn remote_client_prepare_input_v1(
+    c: CaretRemoteClientSessionV1
+) -> Result<(CaretRemoteClientSessionV1, i64), text>:
+    if not remote_client_can_write_v1(c):
+        return Err("remote-client-read-only")
+    val seq = c.next_input_seq
+    var next = c
+    next.next_input_seq = seq + 1
+    next.pending_raw_carry = []
+    Ok((next, seq))
+
+export CaretRemoteLinkStateV1, CaretRemoteClientSessionV1
+export remote_client_session_new_v1, remote_client_on_link_loss_v1
+export remote_client_on_disconnect_v1, remote_client_on_restart_generation_v1
+export remote_client_age_label_v1, remote_client_next_backoff_ms_v1
+export remote_client_begin_reconnect_v1, remote_client_apply_snapshot_v1
+export remote_client_grant_writer_v1, remote_client_can_write_v1
+export remote_client_queue_raw_bytes_v1, remote_client_prepare_input_v1

@@ -1,0 +1,134 @@
+"""
+# Reproducer & verification spec for stage2_cache_idle_writer_repair_unavailable_2026-10-12
+
+Verifies that:
+1. `bootstrap_cache_prepare ... invalidate` reclaims a stale `.writer` lock and
+   cleans the cache when the recorded wrapper + process group (`process.env`)
+   are confirmed dead, while refusing when an orphan child in that group lives.
+2. `clean-bootstrap-cache.shs --repair-idle-writer=NONCE` repairs an idle
+   `.writer` lock when an `execution.env` receipt proves the execution owner
+   and its group are dead, while refusing wrapper-only locks and live owners.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "Stage2 cache idle-writer repair":
+    it "reclaims dead-group writer on invalidate and refuses live orphan child":
+        # @req REQ-SSPEC-UNIT
+        val root = secure_temp_dir(get_temp_dir(), "stage2-idle-writer-inv-").unwrap()
+        val script = root + "/run_test.shs"
+        val body = "#!/bin/sh\n" +
+            "set -eu\n" +
+            "repo=\"$(pwd)\"\n" +
+            ". \"$repo/scripts/bootstrap/bootstrap-cache-lineage.shs\"\n" +
+            "export BOOTSTRAP_CACHE_PROCESS_HELPER_PATH=\"$repo/scripts/check/lib/portable-hardlink-lock.pl\"\n" +
+            "work=\"" + root + "/work\"\n" +
+            "mkdir -p \"$work/cache\"\n" +
+            "sha=\"0000000000000000000000000000000000000000000000000000000000000001\"\n" +
+            "lineage=\"$work/cache/stage2/$sha/bootstrap-main\"\n" +
+            "cat > \"$work/crash.shs\" <<'EOF'\n" +
+            "#!/bin/sh\n" +
+            "set -eu\n" +
+            ". \"$1\"\n" +
+            "export BOOTSTRAP_CACHE_PROCESS_HELPER_PATH=\"$2\"\n" +
+            "bootstrap_cache_prepare \"$3\" \"$4\" stage2 \"$5\" \"$5\" bootstrap-main reuse\n" +
+            "printf 'partial\\n' > \"$4/partial.o\"\n" +
+            "sleep 20 &\n" +
+            "child=$!\n" +
+            "printf '%s\\n' \"$child\" > \"$6\"\n" +
+            "wait \"$child\"\n" +
+            "EOF\n" +
+            "perl \"$repo/scripts/check/lib/portable-session-exec.pl\" /bin/sh \"$work/crash.shs\" \"$repo/scripts/bootstrap/bootstrap-cache-lineage.shs\" \"$BOOTSTRAP_CACHE_PROCESS_HELPER_PATH\" \"$work/cache\" \"$lineage\" \"$sha\" \"$work/ready\" &\n" +
+            "wpid=$!\n" +
+            "poll=0\n" +
+            "while [ ! -f \"$work/ready\" ] && [ \"$poll\" -lt 200 ]; do sleep 0.05; poll=$((poll+1)); done\n" +
+            "[ -f \"$work/ready\" ] || { echo 'FAIL: crash worker never ready'; exit 1; }\n" +
+            "cpid=$(cat \"$work/ready\")\n" +
+            "kill -KILL \"$wpid\"; wait \"$wpid\" 2>/dev/null || true\n" +
+            "if bootstrap_cache_prepare \"$work/cache\" \"$lineage\" stage2 \"$sha\" \"$sha\" bootstrap-main invalidate > \"$work/live_inv.log\" 2>&1; then\n" +
+            "  echo 'FAIL: invalidate reclaimed while orphan child lived'; exit 1\n" +
+            "fi\n" +
+            "kill -TERM \"$cpid\" 2>/dev/null || true\n" +
+            "np=$(sed -n 's/^pid=//p' \"$lineage.writer/process.env\")\n" +
+            "ns=$(sed -n 's/^start_hex=//p' \"$lineage.writer/process.env\")\n" +
+            "ng=$(sed -n 's/^pgid=//p' \"$lineage.writer/process.env\")\n" +
+            "poll=0\n" +
+            "while [ \"$poll\" -lt 200 ]; do\n" +
+            "  st=$(perl \"$BOOTSTRAP_CACHE_PROCESS_HELPER_PATH\" claim-state \"$np\" \"$ns\" \"$ng\" 2>/dev/null || true)\n" +
+            "  [ \"$st\" = dead ] && break\n" +
+            "  sleep 0.05; poll=$((poll+1))\n" +
+            "done\n" +
+            "[ \"$st\" = dead ] || { echo 'FAIL: group did not die'; exit 1; }\n" +
+            "if bootstrap_cache_prepare \"$work/cache\" \"$lineage\" stage2 \"$sha\" \"$sha\" bootstrap-main reuse > \"$work/reuse.log\" 2>&1; then\n" +
+            "  echo 'FAIL: reuse silently repaired wrapper-only lock'; exit 1\n" +
+            "fi\n" +
+            "bootstrap_cache_prepare \"$work/cache\" \"$lineage\" stage2 \"$sha\" \"$sha\" bootstrap-main invalidate > \"$work/inv.log\" 2>&1\n" +
+            "[ ! -e \"$lineage/partial.o\" ] || { echo 'FAIL: invalidate did not clear partial object'; exit 1; }\n" +
+            "bootstrap_cache_writer_release \"$lineage\"\n" +
+            "echo 'INV_REPAIR_OK'\n"
+        expect(file_write(script, body)).to_equal(true)
+        val (stdout, stderr, status) = process_run_bounded("sh", [script], 30000, 1048576)
+        val _ = dir_remove_all(root)
+        if status != 0:
+            print "invalidate repair failed: {stdout}{stderr}"
+        expect(status).to_equal(0)
+        expect(stdout).to_contain("INV_REPAIR_OK")
+
+    it "repairs idle writer lock via clean-bootstrap-cache when execution.env confirms dead owner":
+        # @req REQ-SSPEC-UNIT
+        val root = secure_temp_dir(get_temp_dir(), "stage2-idle-writer-exec-").unwrap()
+        val script = root + "/run_exec_repair.shs"
+        val body = "#!/bin/sh\n" +
+            "set -eu\n" +
+            "repo=\"$(pwd)\"\n" +
+            ". \"$repo/scripts/bootstrap/bootstrap-cache-lineage.shs\"\n" +
+            "export BOOTSTRAP_CACHE_PROCESS_HELPER_PATH=\"$repo/scripts/check/lib/portable-hardlink-lock.pl\"\n" +
+            "work=\"" + root + "/work\"\n" +
+            "mkdir -p \"$work/cache\"\n" +
+            "sha=\"0000000000000000000000000000000000000000000000000000000000000002\"\n" +
+            "lineage=\"$work/cache/stage2/$sha/bootstrap-main\"\n" +
+            "cat > \"$work/exec_owner.shs\" <<'EOF'\n" +
+            "#!/bin/sh\n" +
+            "set -eu\n" +
+            ". \"$1\"\n" +
+            "export BOOTSTRAP_CACHE_PROCESS_HELPER_PATH=\"$2\"\n" +
+            "bootstrap_cache_prepare \"$3\" \"$4\" stage2 \"$5\" \"$5\" bootstrap-main reuse\n" +
+            "bootstrap_cache_writer_register_execution_owner \"$4\"\n" +
+            ": > \"$6\"\n" +
+            "exec sleep 20\n" +
+            "EOF\n" +
+            "perl \"$repo/scripts/check/lib/portable-session-exec.pl\" /bin/sh \"$work/exec_owner.shs\" \"$repo/scripts/bootstrap/bootstrap-cache-lineage.shs\" \"$BOOTSTRAP_CACHE_PROCESS_HELPER_PATH\" \"$work/cache\" \"$lineage\" \"$sha\" \"$work/ready\" &\n" +
+            "epid=$!\n" +
+            "poll=0\n" +
+            "while [ ! -f \"$work/ready\" ] && [ \"$poll\" -lt 200 ]; do sleep 0.05; poll=$((poll+1)); done\n" +
+            "[ -f \"$work/ready\" ] || { echo 'FAIL: exec owner never ready'; exit 1; }\n" +
+            "[ -f \"$lineage.writer/execution.env\" ] || { echo 'FAIL: execution.env not written'; exit 1; }\n" +
+            "nonce=$(cat \"$lineage.writer/nonce\")\n" +
+            "if sh \"$repo/scripts/bootstrap/clean-bootstrap-cache.shs\" --root \"$work/cache\" --lineage \"$lineage\" --repair-idle-writer=\"$nonce\" > \"$work/live.log\" 2>&1; then\n" +
+            "  echo 'FAIL: repaired live execution owner'; exit 1\n" +
+            "fi\n" +
+            "kill -KILL \"$epid\"; wait \"$epid\" 2>/dev/null || true\n" +
+            "ep=$(sed -n 's/^pid=//p' \"$lineage.writer/execution.env\")\n" +
+            "es=$(sed -n 's/^start_hex=//p' \"$lineage.writer/execution.env\")\n" +
+            "eg=$(sed -n 's/^pgid=//p' \"$lineage.writer/execution.env\")\n" +
+            "poll=0\n" +
+            "while [ \"$poll\" -lt 200 ]; do\n" +
+            "  st=$(perl \"$BOOTSTRAP_CACHE_PROCESS_HELPER_PATH\" claim-state \"$ep\" \"$es\" \"$eg\" 2>/dev/null || true)\n" +
+            "  [ \"$st\" = dead ] && break\n" +
+            "  sleep 0.05; poll=$((poll+1))\n" +
+            "done\n" +
+            "[ \"$st\" = dead ] || { echo 'FAIL: exec owner did not die'; exit 1; }\n" +
+            "sh \"$repo/scripts/bootstrap/clean-bootstrap-cache.shs\" --root \"$work/cache\" --lineage \"$lineage\" --repair-idle-writer=\"$nonce\" > \"$work/repair.log\" 2>&1\n" +
+            "[ ! -d \"$lineage.writer\" ] || { echo 'FAIL: writer lock still exists'; exit 1; }\n" +
+            "echo 'EXEC_REPAIR_OK'\n"
+        expect(file_write(script, body)).to_equal(true)
+        val (stdout, stderr, status) = process_run_bounded("sh", [script], 30000, 1048576)
+        val _ = dir_remove_all(root)
+        if status != 0:
+            print "exec repair failed: {stdout}{stderr}"
+        expect(status).to_equal(0)
+        expect(stdout).to_contain("EXEC_REPAIR_OK")

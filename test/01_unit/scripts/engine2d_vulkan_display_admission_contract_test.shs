@@ -1,0 +1,74 @@
+#!/bin/sh
+# Physical display admission contract. No GPU, X server, or runtime build.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/scripts/check" "$work/src/compiler_rust" "$work/bin"
+guard="$work/scripts/check/check-engine2d-vulkan-window-8k.shs"
+cp "$root/scripts/check/check-engine2d-vulkan-window-8k.shs" "$guard"
+
+cat > "$work/bin/xdpyinfo" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$work/bin/xrandr" <<'EOF'
+#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = --props ] || exit 3
+cat "$XRANDR_FIXTURE"
+exit "$XRANDR_FIXTURE_RC"
+EOF
+cat > "$work/bin/cargo" <<'EOF'
+#!/bin/sh
+touch "$CARGO_STARTED"
+exit 88
+EOF
+chmod +x "$work/bin/xdpyinfo" "$work/bin/xrandr" "$work/bin/cargo"
+cat > "$work/active-mode" <<'EOF'
+DP-0 connected primary 7680x4320+0+0
+    EDID:
+        00ffffffffffff0010ac123456789abc
+    7680x4320     80.00*+ 60.00
+EOF
+sed 's/80.00\*+/60.00*+/g' "$work/active-mode" > "$work/slow-mode"
+printf '{}\n' > "$work/fixture-icd.json"
+PATH="$work/bin:$PATH"
+DISPLAY=:97
+ENGINE2D_VULKAN_PHYSICAL=1
+VK_ICD_FILENAMES="$work/fixture-icd.json"
+BUILD_DIR="$work/build"
+CARGO_STARTED="$work/cargo-started"
+export PATH DISPLAY ENGINE2D_VULKAN_PHYSICAL VK_ICD_FILENAMES BUILD_DIR CARGO_STARTED
+
+assert_probe() {
+    label=$1
+    expected_rc=$2
+    expected_verdict=$3
+    shift 3
+    actual_rc=0
+    sh "$guard" "$@" > "$work/stdout" || actual_rc=$?
+    if [ "$actual_rc" -ne "$expected_rc" ] || ! grep -Fxq "$expected_verdict" "$work/stdout"; then
+        printf 'FAIL — %s: exit %s, expected %s\n' "$label" "$actual_rc" "$expected_rc" >&2
+        cat "$work/stdout" >&2
+        exit 1
+    fi
+}
+
+XRANDR_FIXTURE="$work/active-mode"
+XRANDR_FIXTURE_RC=0
+export XRANDR_FIXTURE XRANDR_FIXTURE_RC
+assert_probe complete-active 0 'engine2d_vulkan_window_8k_display_admission=pass' --admit-physical-display
+
+XRANDR_FIXTURE="$work/slow-mode"
+assert_probe complete-slow 2 'engine2d_vulkan_window_8k_display_admission=blocked reason=physical-edid-8k80-mode-not-active' --admit-physical-display
+
+XRANDR_FIXTURE="$work/active-mode"
+XRANDR_FIXTURE_RC=1
+assert_probe failed-query-admission 2 'engine2d_vulkan_window_8k_display_admission=blocked reason=physical-xrandr-query-failed' --admit-physical-display
+assert_probe failed-query-full-route 2 'engine2d_vulkan_window_8k_evidence_status=blocked reason=physical-xrandr-query-failed'
+if [ -e "$CARGO_STARTED" ]; then
+    echo 'FAIL — failed display probe reached the capture command' >&2
+    exit 1
+fi
+echo 'PASS — 4 Engine2D physical display admission controls'

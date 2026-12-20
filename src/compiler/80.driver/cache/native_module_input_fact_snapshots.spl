@@ -1,0 +1,94 @@
+# Compact native dependency/resolution facts survive source/surface eviction.
+# The source index is a projection of the admitted phase-1 owner, not a new
+# admission authority. MIR/layout/provider/config are added by native output.
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfacesByName}
+use compiler.driver.cache.native_source_interface_index.{
+    NativeSourceInterfaceIndexV1, native_direct_dependency_facts_from_index_v1}
+use compiler.driver.cache.native_module_witness_facts.{
+    NativeModuleCacheFactSetV1, native_resolution_facts_v1,
+    native_module_cache_fact_set_invalid_v1}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.hir.hir_lowering.module_surface_registry_index.{module_surface_registry_index}
+
+var _g_input_fact_scratch_sha256_warm: bool = false
+
+fn _native_module_input_fact_set_v1(
+    module_name: text, surfaces: ModuleSurfacesByName, index: NativeSourceInterfaceIndexV1
+) -> NativeModuleCacheFactSetV1:
+    val dependencies = native_direct_dependency_facts_from_index_v1(
+        module_name, surfaces, index)
+    if not dependencies.valid:
+        return dependencies
+    val resolutions = native_resolution_facts_v1(module_name, surfaces)
+    if not resolutions.valid:
+        return resolutions
+    if dependencies.module_id != resolutions.module_id:
+        return native_module_cache_fact_set_invalid_v1(
+            module_name, "misaligned-retained-input-module")
+    NativeModuleCacheFactSetV1(
+        module_id: module_name, dependencies: dependencies.dependencies,
+        resolutions: resolutions.resolutions, layouts: [],
+        valid: true, reason: "ok")
+
+# One module's fact set, built in its own transient scratch scope. Each
+# imported target costs a slice digest (seed and selection dicts, the joined
+# slice text and its SHA-256 byte array); unscoped, all of that stayed for the
+# life of the process. Only the fact set (ids, digests, probes) is promoted.
+# A caller's own scope is kept. Bug:
+# doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md
+fn _native_module_input_fact_set_scratch_v1(
+    module_name: text, surfaces: ModuleSurfacesByName, index: NativeSourceInterfaceIndexV1
+) -> NativeModuleCacheFactSetV1:
+    # The slice digests can take sha256's pure-Simple fallback, which fills a
+    # process-wide table on first use: fill it before scratch.
+    if not _g_input_fact_scratch_sha256_warm and transient_array_scope_state_v1() == 0:
+        val _warm = sha256_text("")
+        _g_input_fact_scratch_sha256_warm = true
+    val scoped = transient_array_scope_state_v1() == 0 and transient_scope_begin()
+    val facts = _native_module_input_fact_set_v1(module_name, surfaces, index)
+    if not scoped:
+        return facts
+    if not transient_scope_pause(): panic("native module input fact scratch pause failed")
+    val owned = transient_promote(facts)
+    if not transient_scope_end(): panic("native module input fact scratch end failed")
+    if owned:
+        return facts
+    # The fact set was released with the scope; build it again unscoped.
+    _native_module_input_fact_set_v1(module_name, surfaces, index)
+
+fn _native_module_input_fact_snapshots_filtered_v1(
+    surfaces: ModuleSurfacesByName, index: NativeSourceInterfaceIndexV1,
+    filter_targets: bool, target_modules: Dict<text, bool>
+) -> Dict<text, NativeModuleCacheFactSetV1>:
+    var snapshots: Dict<text, NativeModuleCacheFactSetV1> = {}
+    if not surfaces.frozen or surfaces.generation <= 0:
+        for module_name in surfaces.ordered_names:
+            if filter_targets and not target_modules.contains_key(module_name): continue
+            snapshots[module_name] = native_module_cache_fact_set_invalid_v1(
+                module_name, "unfrozen-native-input-surfaces")
+        return snapshots
+    # The registry lookup keeps a bucket memo tied to the scope it was built
+    # in. Built inside a module scope it is rebuilt for every module; built
+    # here, outside any scope, it serves them all.
+    if transient_array_scope_state_v1() == 0 and surfaces.ordered_names.len() > 0:
+        val _warm_index = module_surface_registry_index(surfaces, surfaces.ordered_names[0])
+    for module_name in surfaces.ordered_names:
+        if filter_targets and not target_modules.contains_key(module_name): continue
+        if snapshots.contains_key(module_name): continue
+        snapshots[module_name] = _native_module_input_fact_set_scratch_v1(
+            module_name, surfaces, index)
+    snapshots
+
+fn native_module_input_fact_snapshots_v1(
+    surfaces: ModuleSurfacesByName, index: NativeSourceInterfaceIndexV1
+) -> Dict<text, NativeModuleCacheFactSetV1>:
+    _native_module_input_fact_snapshots_filtered_v1(surfaces, index, false, {})
+
+fn native_module_input_fact_snapshots_for_modules_v1(
+    surfaces: ModuleSurfacesByName, index: NativeSourceInterfaceIndexV1,
+    target_modules: Dict<text, bool>
+) -> Dict<text, NativeModuleCacheFactSetV1>:
+    _native_module_input_fact_snapshots_filtered_v1(surfaces, index, true, target_modules)
+
+export native_module_input_fact_snapshots_v1, native_module_input_fact_snapshots_for_modules_v1

@@ -1,0 +1,114 @@
+# @req REQ-SSPEC-APP
+# Review P2 cleanup for `simple debug --bg`: a failed file sink and a reached capture cap are
+# reported (never silent), an NTSTATUS crash maps to the CI exit code 134 with the raw value
+# kept, and the launch renderer builds its defaults without re-parsing argv.
+use std.spec.{describe, it, expect}
+use std.common.text_bytes.{text_to_bytes}
+use std.io_runtime.{dir_remove_all, dir_create_all, file_write, file_delete, is_dir}
+use app.cli_debug.output_journal_v1.{JournalStreamV1, JournalSinkModeV1, output_journal_new_v1}
+use app.cli_debug.debug_child_v1.{debug_tail_capped_v1}
+use app.cli_debug.debug_broker_adapter_v1.{debug_capture_note_v1}
+use app.cli_debug.debug_bg_cli_v1.{debug_session_out_for_v1, debug_bg_args_default_v1, parse_debug_bg_args}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{record_new, record_on_resume, record_on_exit_code, record_with_capture, exit_code_ci_v1, record_encode, record_decode}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_reply_v1}
+
+val ROOT: text = "build/tmp/debug_p2_cleanup_spec"
+
+fn exited_record(code: i64):
+    val id = QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d1", incarnation: 1)
+    record_on_exit_code(record_on_resume(record_new(id, "service-v1", 1), 2), code, 3)
+
+describe "output journal file sink failure":
+    it "records a sink error when an append to the file sink fails":
+        dir_remove_all(ROOT)
+        dir_create_all(ROOT)
+        val sink = "{ROOT}/sink.jsonl"
+        val j = output_journal_new_v1(65536, 4096)
+        expect(j.configure_sink(JournalSinkModeV1.File, sink).is_ok()).to_equal(true)
+        j.append(JournalStreamV1.Stdout, text_to_bytes("ok\n"))
+        expect(j.sink_failure()).to_equal("")
+        # the sink path becomes unwritable: a directory now sits where the file was
+        file_delete(sink)
+        dir_create_all(sink)
+        expect(is_dir(sink)).to_equal(true)
+        j.append(JournalStreamV1.Stdout, text_to_bytes("lost\n"))
+        expect(j.sink_failure() != "").to_equal(true)
+
+    it "puts the capture status on the record and surfaces it in wait":
+        expect(debug_capture_note_v1(false, "")).to_equal("")
+        expect(debug_capture_note_v1(true, "")).to_equal("truncated")
+        val note = debug_capture_note_v1(true, "append failed")
+        expect(note.contains("truncated")).to_equal(true)
+        expect(note.contains("sink_error")).to_equal(true)
+        val rec = record_with_capture(exited_record(0), note)
+        val reply = broker_reply_v1("r1", BrokerStatusV1.Ok, "", Some(rec), 3, 4, "")
+        val text_out = debug_session_out_for_v1(reply, "", false)
+        expect(text_out.lines[0].contains("rc=0")).to_equal(true)
+        expect(text_out.lines[1]).to_start_with("Capture: incomplete")
+        val json_out = debug_session_out_for_v1(reply, "", true)
+        expect(json_out.lines[0].contains("\"capture_incomplete\":")).to_equal(true)
+        val clean = debug_session_out_for_v1(broker_reply_v1("r2", BrokerStatusV1.Ok, "", Some(exited_record(0)), 3, 4, ""), "", false)
+        expect(clean.lines[1]).to_start_with("Next:")
+
+    it "round-trips capture and raw exit code through the record encoding":
+        val rec = record_with_capture(exited_record(3221225477), "truncated")
+        val back = record_decode(record_encode(rec)).unwrap()
+        expect(back.capture).to_equal("truncated")
+        expect(back.raw_exit_code).to_equal(3221225477)
+        expect(back.exit_code).to_equal(134)
+
+describe "capture size cap on every platform":
+    it "never reads past the limit and reports that the cap was reached":
+        dir_remove_all(ROOT)
+        dir_create_all(ROOT)
+        val p = "{ROOT}/cap.raw"
+        file_write(p, "0123456789ABCDEFGHIJ")
+        val first = debug_tail_capped_v1(p, 0, 10)
+        expect(first.0.len()).to_equal(10)
+        expect(first.1).to_equal(10)
+        expect(first.2).to_equal(true)
+        val again = debug_tail_capped_v1(p, first.1, 10)
+        expect(again.0.len()).to_equal(0)
+        expect(again.1).to_equal(10)
+        expect(again.2).to_equal(true)
+
+    it "is not truncated below the limit":
+        dir_remove_all(ROOT)
+        dir_create_all(ROOT)
+        val p = "{ROOT}/small.raw"
+        file_write(p, "01234")
+        val t = debug_tail_capped_v1(p, 0, 10)
+        expect(t.0.len()).to_equal(5)
+        expect(t.2).to_equal(false)
+
+describe "NTSTATUS crash exit code":
+    it "maps an NTSTATUS code to 134 and keeps the raw value":
+        expect(exit_code_ci_v1(3221225477)).to_equal(134)
+        expect(exit_code_ci_v1(3)).to_equal(3)
+        expect(exit_code_ci_v1(137)).to_equal(137)
+        val rec = exited_record(3221225477)
+        expect(rec.exit_code).to_equal(134)
+        expect(rec.raw_exit_code).to_equal(3221225477)
+
+    it "shows both values in wait":
+        val reply = broker_reply_v1("r1", BrokerStatusV1.Ok, "", Some(exited_record(3221225477)), 3, 4, "")
+        val t = debug_session_out_for_v1(reply, "", false)
+        expect(t.lines[0].contains("rc=134")).to_equal(true)
+        expect(t.lines[0].contains("raw_rc=3221225477")).to_equal(true)
+        val j = debug_session_out_for_v1(reply, "", true)
+        expect(j.lines[0].contains("\"exit_code\":134")).to_equal(true)
+        expect(j.lines[0].contains("\"raw_exit_code\":3221225477")).to_equal(true)
+
+describe "launch renderer defaults":
+    it "builds its defaults without parsing argv":
+        val d = debug_bg_args_default_v1()
+        val p = parse_debug_bg_args(["--bg", "program"]).unwrap()
+        expect(d.flag_bg).to_equal(p.flag_bg)
+        expect(d.output).to_equal(p.output)
+        expect(d.output_file).to_equal(p.output_file)
+        expect(d.output_given).to_equal(p.output_given)
+        expect(d.after).to_equal(p.after)
+        expect(d.timeout_ms).to_equal(p.timeout_ms)
+        expect(d.stop_gen).to_equal(p.stop_gen)
+        expect(d.daemon).to_equal(p.daemon)

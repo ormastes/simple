@@ -1,0 +1,94 @@
+# @manual_section: Phase 2 HIR lowering regression for io.thread and hir_match_coverage
+# @tag: unit, compiler, hir, bootstrap
+# @req phase_ladder_linux_phase2_stage1_sigsegv_hir_2026-11-26
+"""Verify parsing and HIR lowering of `src/lib/nogc_sync_mut/io/thread.spl`
+(the module-480 crash site from Phase Ladder run 45659415417) and
+`src/compiler/35.semantics/enum_contract/hir_match_coverage.spl` (plus
+`src/compiler/20.hir/match_coverage.spl`) via `HirLowering` with zero crashes
+and zero lowering errors."""
+
+use std.spec.{describe, it, step, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.statements.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+
+val io_runtime_surface_src = "pub fn getpid() -> i64:\n    0\n"
+
+val policy_schema_surface_src = "pub enum AssuranceStrictness:\n    Moderate\n    Strict\n    Robust\n    Critical\n\nimpl AssuranceStrictness:\n    pub fn at_least(other: AssuranceStrictness) -> bool:\n        true\n"
+
+val hir_types_surface_src = "pub struct SymbolId:\n    id: i64\n\npub enum HirTypeKind:\n    Named(symbol: SymbolId, args: [i64])\n    Unit\n\npub struct HirType:\n    kind: HirTypeKind\n\npub struct HirModule:\n    enums: Dict<i64, i64>\n    functions: Dict<i64, i64>\n"
+
+val hir_defs_surface_src = "use compiler.hir.hir_types.\{HirType, SymbolId\}\n\npub struct HirSpan:\n    line: i64\n\npub struct HirVariant:\n    name: text\n\npub struct HirEnum:\n    symbol: SymbolId\n    name: text\n    variants: [HirVariant]\n\npub enum HirPatternKind:\n    Enum(type_: HirType, variant: text, payload: i64)\n    Wildcard\n    Binding(symbol: SymbolId, mutable: bool)\n    Or(patterns: [i64])\n    Tuple(elements: [i64])\n    Array(elements: [i64], rest: i64)\n    Struct(type_: HirType, fields: [i64])\n    Literal(value: i64)\n    Range(start: i64, end: i64, inclusive: bool)\n    Error\n    CompleteRegion(binder: SymbolId)\n    DynRegion(binder: SymbolId)\n    TypeTest(tt_type: HirType, tt_binder: SymbolId)\n\npub struct HirPattern:\n    kind: HirPatternKind\n    span: HirSpan\n\npub struct HirMatchArm:\n    pattern: HirPattern\n\npub enum HirExprKind:\n    MatchCase(scrutinee: i64, arms: [HirMatchArm])\n    UnitLit\n\npub struct HirExpr:\n    kind: HirExprKind\n    span: HirSpan\n\npub enum HirStmtKind:\n    Expr(e: HirExpr)\n    Let(symbol: SymbolId, type_: HirType, init: HirExpr)\n    Assign(target: HirExpr, op: i64, value: HirExpr)\n    Block(block: i64)\n\npub struct HirStmt:\n    kind: HirStmtKind\n\npub struct HirBlock:\n    stmts: [HirStmt]\n    has: bool\n    value: HirExpr\n\npub struct HirFunction:\n    name: text\n    is_extern: bool\n    body: HirBlock\n"
+
+val hir_visitor_surface_src = "use compiler.hir.hir_definitions.\{HirExpr, HirStmt, HirPattern\}\nuse compiler.hir.hir_types.\{HirType\}\n\npub enum HirWalkNode:\n    Expr(node: HirExpr)\n    Stmt(node: HirStmt)\n    Type_(node: HirType)\n    Pattern(node: HirPattern)\n\npub fn walk_hir_expr<T>(node: HirExpr, acc: T, f: fn(HirWalkNode, T) -> T) -> T:\n    acc\n"
+
+fn build_surfaces(entries: [(text, text, text)]) -> (Dict<text, ParserModule>, ModuleSurfacesByName):
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    for entry in entries:
+        val (module_name, path, src) = entry
+        expect(src.len()).to_be_greater_than(0)
+        modules[module_name] = parse_full_frontend(src, path, module_name, log)
+        sources.push(SourceFile(path: path, content: src, module_name: module_name))
+    val surfaces_res = module_surfaces_from_modules(modules, sources)
+    expect(surfaces_res.is_ok()).to_equal(true)
+    (modules, surfaces_res.unwrap())
+
+describe "Phase 2 HIR lowering for io.thread and hir_match_coverage":
+    it "parses and HIR-lowers src/lib/nogc_sync_mut/io/thread.spl without crashes or errors":
+        step("Build surfaces for io.thread and its std.io_runtime provider")
+        val path = "src/lib/nogc_sync_mut/io/thread.spl"
+        val thread_src = file_read(path)
+        val (modules, surfaces) = build_surfaces([
+            ("std.io_runtime", "src/lib/io_runtime.spl", io_runtime_surface_src),
+            ("lib.nogc_sync_mut.io.thread", path, thread_src)
+        ])
+
+        step("Lower src/lib/nogc_sync_mut/io/thread.spl via hirlowering_for_module")
+        var hl = hirlowering_for_module(path, surfaces)
+        val hir_mod = hl.lower_module(modules["lib.nogc_sync_mut.io.thread"])
+        for err in hl.errors:
+            print("thread error: " + err.message)
+        expect(hl.errors.len()).to_equal(0)
+        expect(hir_mod.functions.len()).to_be_greater_than(0)
+        expect(hl.symbols.lookup_or_invalid("thread_available_parallelism").is_valid()).to_equal(true)
+        expect(hl.symbols.lookup_or_invalid("atomic_i64_compare_exchange").is_valid()).to_equal(true)
+
+    it "parses and HIR-lowers hir_match_coverage.spl and match_coverage.spl without crashes or errors":
+        step("Build module surfaces for match_coverage.spl and hir_match_coverage.spl")
+        val mc_path = "src/compiler/20.hir/match_coverage.spl"
+        val hmc_path = "src/compiler/35.semantics/enum_contract/hir_match_coverage.spl"
+        val mc_src = file_read(mc_path)
+        val hmc_src = file_read(hmc_path)
+        val (modules, surfaces) = build_surfaces([
+            ("compiler.common.assurance.policy_schema", "src/compiler/00.common/assurance/policy_schema.spl", policy_schema_surface_src),
+            ("compiler.hir.hir_types", "src/compiler/20.hir/hir_types.spl", hir_types_surface_src),
+            ("compiler.hir.hir_definitions", "src/compiler/20.hir/hir_definitions.spl", hir_defs_surface_src),
+            ("compiler.hir.match_coverage", mc_path, mc_src),
+            ("compiler.hir.generated.hir_visitor", "src/compiler/20.hir/generated/hir_visitor.spl", hir_visitor_surface_src),
+            ("compiler.semantics.enum_contract.hir_match_coverage", hmc_path, hmc_src)
+        ])
+
+        step("Lower match_coverage.spl and hir_match_coverage.spl via hirlowering_for_module")
+        var mc_hl = hirlowering_for_module(mc_path, surfaces)
+        val mc_hir = mc_hl.lower_module(modules["compiler.hir.match_coverage"])
+        for err in mc_hl.errors:
+            print("match_coverage error: " + err.message)
+        expect(mc_hl.errors.len()).to_equal(0)
+        expect(mc_hir.structs.len()).to_be_greater_than(0)
+
+        var hmc_hl = hirlowering_for_module(hmc_path, surfaces)
+        val hmc_hir = hmc_hl.lower_module(modules["compiler.semantics.enum_contract.hir_match_coverage"])
+        for err in hmc_hl.errors:
+            print("hir_match_coverage error: " + err.message)
+        expect(hmc_hl.errors.len()).to_equal(0)
+        expect(hmc_hir.functions.len()).to_be_greater_than(0)
+        expect(hmc_hl.symbols.lookup_or_invalid("walk_expr").is_valid()).to_equal(true)
+        expect(hmc_hl.symbols.lookup_or_invalid("hir_enum_match_sites").is_valid()).to_equal(true)

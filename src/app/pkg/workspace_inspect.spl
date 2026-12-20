@@ -1,0 +1,196 @@
+# Read-only workspace observations. No storage-root resolution or install calls.
+use app.pkg.manifest.{Dependency, PackageManifest, parse_manifest}
+use app.pkg.lock.{LockEntry, LockFile, parse_lock}
+use app.pkg.install.{valid_package_view_name, frozen_input_error, package_link_matches, windows_path_view_matches}
+use app.pkg.resolver.{locked_git_dependency, confirm_git_origin}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present, path_final_existing, path_identity_same}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.io_runtime.{host_os}
+use std.log.{error}
+
+struct WorkspacePackageObservation:
+    name: text
+    source: text
+    version: text
+    status: text
+    proof: text
+
+struct WorkspacePackageReport:
+    manifest: text
+    lock_status: text
+    selection: text
+    packages: [WorkspacePackageObservation]
+
+fn workspace_observation(name: text, source: text, version: text, status: text, proof: text) -> WorkspacePackageObservation:
+    WorkspacePackageObservation(name: name, source: source, version: version, status: status, proof: proof)
+
+# Pure binding classifier shared by listing and verification.
+@allow(primitive_api) # reason: dev dependency selection is an existing CLI/lock input.
+fn workspace_lock_status(lock: LockFile?, manifest_source: text, include_dev: bool) -> text:
+    match lock:
+        case None: "missing"
+        case Some(value):
+            if value.version != 2 or value.input_source == "": return "unbound_legacy"
+            if frozen_input_error(value, manifest_source, include_dev) != "": return "stale_inputs"
+            "matching"
+
+fn workspace_git_observation(view: text, dep: Dependency, entry: LockEntry) -> text:
+    if locked_git_dependency(dep, entry).is_err(): return "source_mismatch"
+    if host_os() == "windows":
+        if not dir_is_real_no_follow(view): return "view_mismatch"
+    elif not package_link_matches(view, view):
+        return "view_mismatch"
+    if not dir_is_real_no_follow(view + "/.git"): return "view_mismatch"
+    val (head, _, head_code) = process_run_bounded("git", ["--no-optional-locks", "-C", view, "rev-parse", "HEAD"], 10000, 1048576)
+    if head_code != 0 or head.trim() != entry.git_commit: return "commit_mismatch"
+    val (binding, _, binding_code) = process_run_bounded("git", ["--no-optional-locks", "-C", view,
+        "config", "--local", "--get-all", "simple.packageSource"], 10000, 1048576)
+    if binding_code == 0:
+        val expected_binding = sha256_text("simple-package-git-view-source/1:" + entry.git_url)
+        if not sha256_lower_hex_valid(expected_binding) or binding.trim() != expected_binding: return "source_mismatch"
+    elif binding_code == 1:
+        if confirm_git_origin(view, entry.git_url).is_err(): return "source_mismatch"
+    else:
+        return "source_unknown"
+    # Skip-worktree and assume-unchanged would invalidate the clean-tree claim.
+    val (flags, _, flags_code) = process_run_bounded("git", ["--no-optional-locks", "-C", view,
+        "-c", "core.fsmonitor=false", "ls-files", "-v"], 10000, 1048576)
+    if flags_code != 0: return "tree_unknown"
+    for line in flags.split("\n"):
+        if line != "" and not line.starts_with("H "): return "tree_unknown"
+    val (changes, _, status_code) = process_run_bounded("git", ["--no-optional-locks", "-C", view,
+        "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"], 10000, 1048576)
+    if status_code != 0: return "tree_unknown"
+    if changes != "": return "dirty"
+    "git_identity_clean"
+
+fn workspace_path_observation(project: text, view: text, dep: Dependency, entry: LockEntry) -> text:
+    if entry.source_type != "path": return "source_mismatch"
+    val requested = if is_absolute_path(dep.path): dep.path else: project + "/" + dep.path
+    val expected = match path_final_existing(requested):
+        case Ok(value): value
+        case Err(_): return "path_unavailable"
+    val locked = match path_final_existing(entry.path):
+        case Ok(value): value
+        case Err(_): return "path_unavailable"
+    if not path_identity_same(expected, locked): return "source_mismatch"
+    if host_os() == "windows":
+        if not windows_path_view_matches(view, requested): return "view_mismatch"
+    elif not package_link_matches(view, requested):
+        return "view_mismatch"
+    "mutable_link_identity"
+
+@allow(primitive_api) # reason: explicit CLI dev-selection input.
+fn workspace_selected_dependencies(manifest: PackageManifest, include_dev: bool) -> Result<[Dependency], text>:
+    var dependencies = manifest.dependencies
+    if include_dev:
+        for dep in manifest.dev_dependencies: dependencies.push(dep)
+    var names: [text] = []
+    for dep in dependencies:
+        if not valid_package_view_name(dep.name): return Err("Unsupported workspace alias: " + dep.name)
+        if names.contains(dep.name): return Err("Duplicate selected dependency alias: " + dep.name)
+        names.push(dep.name)
+    Ok(dependencies)
+
+@allow(primitive_api) # reason: explicit existing CLI dev-selection input.
+fn inspect_workspace_packages(project: text, include_dev: bool, selected_name: text = "") -> Result<WorkspacePackageReport, text>:
+    var manifest_path = project + "/package.sdn"
+    var view_parent = project + "/packages"
+    if not path_entry_present(manifest_path)?:
+        manifest_path = project + "/simple.sdn"
+        view_parent = project + "/simple_modules"
+    val source = file_read_regular_no_follow_bounded(manifest_path, 1048576)?
+    val manifest = parse_manifest(source, true)?
+    val lock_path = project + "/package.lock.sdn"
+    var lock: LockFile? = None
+    if path_entry_present(lock_path)?:
+        lock = Some(parse_lock(file_read_regular_no_follow_bounded(lock_path, 4194304)?)?)
+    val binding = workspace_lock_status(lock, source, include_dev)
+    val dependencies = workspace_selected_dependencies(manifest, include_dev)?
+    var observations: [WorkspacePackageObservation] = []
+    for dep in dependencies:
+        if selected_name != "" and dep.name != selected_name: continue
+        val kind = if dep.is_git(): "git" elif dep.is_path(): "path" else: "registry"
+        val version = dep.version_constraint
+        if binding != "matching":
+            observations.push(workspace_observation(dep.name, kind, version, "lock_" + binding, "none"))
+            continue
+        val current_lock = match lock:
+            case Some(value): value
+            case None: return Err("Matching workspace lock disappeared")
+        val entry = match current_lock.find_entry(dep.name):
+            case Some(value): value
+            case None:
+                observations.push(workspace_observation(dep.name, kind, version, "lock_entry_missing", "none"))
+                continue
+        val view = view_parent + "/" + dep.name
+        if not path_entry_present(view)?:
+            observations.push(workspace_observation(dep.name, kind, entry.version, "view_missing", "none"))
+            continue
+        var status = "unsupported_registry_workspace"
+        var proof = "none"
+        if dep.is_git():
+            status = workspace_git_observation(view, dep, entry)
+            if status == "git_identity_clean": proof = "exact_commit_source_and_git_status_not_payload_rehash"
+        elif dep.is_path():
+            status = workspace_path_observation(project, view, dep, entry)
+            if status == "mutable_link_identity": proof = "mutable_link_identity_only"
+        observations.push(workspace_observation(dep.name, kind, entry.version, status, proof))
+    if selected_name != "" and observations.len() == 0:
+        return Err("Unknown or excluded workspace dependency '{selected_name}'")
+    Ok(WorkspacePackageReport(manifest: manifest_path, lock_status: binding,
+        selection: if include_dev: "production_and_dev" else: "production", packages: observations))
+
+@allow(primitive_api) # reason: report predicate, not a substitute for byte integrity verification.
+fn workspace_report_matches(report: WorkspacePackageReport) -> bool:
+    if report.lock_status != "matching": return false
+    for entry in report.packages:
+        if entry.status != "git_identity_clean" and entry.status != "mutable_link_identity": return false
+    true
+
+@allow(primitive_api) # reason: explicit JSON interoperability output selector.
+fn render_workspace_packages(report: WorkspacePackageReport, as_json: bool) -> text:
+    if as_json:
+        var rows: [JsonValue] = []
+        for entry in report.packages:
+            rows.push(json_value_object_from([("name", JsonValue.Str(entry.name)), ("source", JsonValue.Str(entry.source)),
+                ("version", JsonValue.Str(entry.version)), ("status", JsonValue.Str(entry.status)), ("proof", JsonValue.Str(entry.proof))]))
+        return json_value_serialize(json_value_object_from([("scope", JsonValue.Str("workspace")),
+            ("manifest", JsonValue.Str(report.manifest)), ("lock_status", JsonValue.Str(report.lock_status)),
+            ("selection", JsonValue.Str(report.selection)), ("packages", JsonValue.Array(rows))]))
+    var rows: [SdnValue] = []
+    for entry in report.packages:
+        rows.push(SdnValue.Dict({"name": SdnValue.String(entry.name), "source": SdnValue.String(entry.source),
+            "version": SdnValue.String(entry.version), "status": SdnValue.String(entry.status), "proof": SdnValue.String(entry.proof)}))
+    sdn_encode_canonical(SdnValue.Dict({"scope": SdnValue.String("workspace"), "manifest": SdnValue.String(report.manifest),
+        "lock_status": SdnValue.String(report.lock_status), "selection": SdnValue.String(report.selection), "packages": SdnValue.Array(rows)}))
+
+@allow(primitive_api) # reason: public CLI selectors and conventional process exit code.
+fn run_workspace_inspect_command(project: text, command: text, args: [text], as_json: bool) -> i64:
+    var include_dev = false
+    var json = as_json
+    var selected_name = ""
+    for argument in args:
+        if argument == "--dev" and not include_dev: include_dev = true
+        elif argument == "--json": json = true
+        elif command == "verify" and selected_name == "" and not argument.starts_with("-") and valid_package_view_name(argument):
+            selected_name = argument
+        else:
+            error("pkg", "pkg {command}: unsupported workspace option: {argument}")
+            return 1
+    val report = match inspect_workspace_packages(project, include_dev, selected_name):
+        case Ok(value): value
+        case Err(reason):
+            error("pkg", "pkg {command}: {reason}")
+            return 1
+    print render_workspace_packages(report, json)
+    if command == "verify" and not workspace_report_matches(report): return 1
+    0

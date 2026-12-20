@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+bootstrap_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+. "$bootstrap_dir/lib/stage3-hir-parallelism.shs"
+
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/clean.log" "$tmp/serial.log" "$tmp/diagnostic"; rmdir "$tmp"' EXIT
+printf '%s\n' '[hir-shard] launched 2 HIR workers' >"$tmp/clean.log"
+printf '%s\r\n' '[hir-shard] WARNING: HIR warm-up pool refused before any worker started (worker-profile-denied); the final worker lowers HIR serially in process, 2-worker HIR parallelism lost' >"$tmp/serial.log"
+
+for task in native-build compiler_cli_build test_runner_build mcp_build lsp_build; do
+  bootstrap_stage3_require_parallel_hir stage3 "$task" "$tmp/clean.log"
+  status=0
+  bootstrap_stage3_require_parallel_hir stage3 "$task" "$tmp/serial.log" 2>"$tmp/diagnostic" || status=$?
+  [ "$status" -eq 1 ]
+  grep -F "Stage 3 $task lost HIR parallelism:" "$tmp/diagnostic" | grep -qF 'worker-profile-denied'
+done
+
+bootstrap_stage3_require_parallel_hir stage2 compiler_cli_build "$tmp/serial.log"
+bootstrap_stage3_require_parallel_hir stage3 module_compile_1 "$tmp/serial.log"
+status=0
+bootstrap_stage3_require_parallel_hir stage3 native-build "$tmp/missing.log" 2>"$tmp/diagnostic" || status=$?
+[ "$status" -eq 2 ]
+grep -qF 'cannot check HIR parallelism' "$tmp/diagnostic"
+
+printf '%s\n' 'PASS Stage 3 builds and Phase C tool rows reject serial HIR with the refusal reason'

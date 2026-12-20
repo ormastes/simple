@@ -1,0 +1,1122 @@
+# Test Runner File Discovery and Utilities
+#
+# File discovery, filtering, shuffling, and skip feature tracking.
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{SkipFeatureInfo, TestExecutionMode, TestLevel, TestOptions, execution_mode_is_composite, execution_mode_target_arch}
+use std.nogc_sync_mut.test_runner.test_cache_entry.{TestCacheEntry}
+use std.nogc_sync_mut.io.sysinfo_ops.{path_basename}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+use std.io_runtime.{cwd, dir_walk, read_file_text_result}
+use std.spec.platform_os.{is_os_platform_tag}
+use std.nogc_sync_mut.path.{normalize_path}
+use std.common.path_pure.{to_slash}
+use std.nogc_sync_mut.test_runner.fixture_discovery.{fixture_directory_is_selected, fixture_path_is_excluded}
+use std.nogc_sync_mut.test_runner.test_manifest.{
+    TestManifest, TestManifestEntry,
+    MANIFEST_PATH, manifest_load, manifest_save, manifest_is_fresh, manifest_covers
+}
+use std.nogc_sync_mut.test_runner.test_manifest_scanner.{manifest_full_scan, manifest_incremental_update}
+use std.nogc_sync_mut.test_runner.test_level_detect.{
+    test_level_matches,
+    TEST_LEVEL_UNIT, TEST_LEVEL_INTEGRATION, TEST_LEVEL_SYSTEM, TEST_LEVEL_SMOKE
+}
+use std.nogc_sync_mut.test_runner.test_runner_coverage.{extract_cover_annotations_for_coverage}
+
+use std.io_runtime.{time_now_unix_micros}
+
+# =========================================================================
+# Legacy Mirror Exclusion
+# =========================================================================
+#
+# `test/unit/` is a FROZEN legacy mirror of the maintained `test/01_unit/`
+# tree, and both used to be discovered on every directory run. The two never
+# agreed: 874 of the shared pairs differ, sampling found ~33% with differing
+# example counts, and cases where the same spec is GREEN under `01_unit` and
+# RED under `unit`. It carries no unique spec content — the only 3 real specs
+# it still held were migrated in fb742496235 — so discovering it produced
+# duplicate and contradictory verdicts rather than extra coverage.
+#
+# `test/integration/` is the same situation for `test/02_integration/`: every
+# one of its 978 files exists at the same relative path under
+# `test/02_integration/` (0 files unique to `test/integration/`), 91 of the
+# 978 shared paths diverge in content, and every sampled divergence shows
+# `test/02_integration/` as the actively-edited successor (equal-or-more
+# lines, modernized syntax) — never the other way around.
+#
+# Both are excluded from DIRECTORY discovery only. Nothing is deleted, and
+# explicitly naming a path under `test/unit/` or `test/integration/` still
+# runs it. This mirrors the existing path-based `/fuzz/`, `/chaos/`,
+# `/deploy/` and `/security/` filters: skipped by default, reachable when
+# asked for by name.
+#
+# Both discovery paths must apply this. `discover_test_files` defaults to
+# `discover_test_files_fast`, which filters manifest entries in memory and
+# never reaches the `discover_test_files_slow` walk — so guarding only the
+# walk would leave the exclusion inert on every warm-manifest run.
+#
+# Detail: doc/08_tracking/bug/test_unit_legacy_mirror_divergence_2026-08-04.md
+# and doc/08_tracking/bug/network_coverage_illusion_and_spec_tree_duplication_2026-08-05.md
+
+fn is_legacy_mirror_path(path: text) -> bool:
+    """True when `path` lies inside a frozen legacy mirror (`test/unit/` or
+    `test/integration/`) of a maintained numbered tree.
+
+    Anchored on a whole path segment so an unrelated `.../mytest/unit/` is
+    not swept in by a loose substring match.
+    """
+    if path.starts_with("test/unit/") or path.contains("/test/unit/"):
+        return true
+    path.starts_with("test/integration/") or path.contains("/test/integration/")
+
+fn targets_legacy_mirror(base_path: text) -> bool:
+    """True when the run explicitly names a legacy mirror, or a path inside one."""
+    if is_legacy_mirror_path(base_path):
+        return true
+    if base_path == "test/unit" or base_path.ends_with("/test/unit"):
+        return true
+    base_path == "test/integration" or base_path.ends_with("/test/integration")
+
+# =========================================================================
+# ANSI Stripping
+# =========================================================================
+
+pub fn strip_ansi(s: text) -> text:
+    # Strip ANSI escape sequences by scanning for ESC[ ... m patterns.
+    # ESC character is \x1b (27). We detect it by checking for the two-char
+    # sequence that starts ANSI codes: ESC followed by '['.
+    # Fast path: the per-character scan below costs ~0.5 us/char in the
+    # interpreter, and callers strip every line of a captured output several
+    # times (extract_error_message and friends). Most lines carry no ESC, so
+    # return them unchanged with one native search instead of the scan.
+    if not s.contains("\u{1b}"):
+        return s
+    var parts: [text] = []
+    var i = 0
+    var in_escape = false
+    while i < s.len():
+        val ch = s[i:i + 1]
+        if in_escape:
+            # Inside escape sequence - skip until we hit a letter terminator
+            if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z"):
+                in_escape = false  # End of escape sequence
+            i = i + 1
+            continue
+        # Only ESC starts an ANSI sequence. Ordinary brackets (error[E1002],
+        # indexed values, and labels) must remain intact.
+        if ch == "\u{1b}" and i + 1 < s.len():
+            val next = s[i + 1:i + 2]
+            if next == "[":
+                # Could be ESC[, check if followed by digits and letter
+                var j = i + 2
+                var looks_like_ansi = false
+                while j < s.len():
+                    val c = s[j:j + 1]
+                    if (c >= "0" and c <= "9") or c == ";" or c == "?":
+                        j = j + 1
+                    elif (c >= "a" and c <= "z") or (c >= "A" and c <= "Z"):
+                        looks_like_ansi = true
+                        j = j + 1
+                        break
+                    else:
+                        break
+                if looks_like_ansi:
+                    i = j
+                    continue
+        parts.push(ch)
+        i = i + 1
+    parts.join("")
+
+# =========================================================================
+# File Type Checking
+# =========================================================================
+
+pub fn is_test_file(path: text) -> bool:
+    val name = path_basename(path)
+    if name.starts_with("."):
+        return false
+    if not name.ends_with(".spl"):
+        return false
+    name.contains("_spec.") or name.contains("_test.")
+
+# An explicitly named source file is an owner-requested target. Keep this
+# separate from `is_test_file`: directory and manifest discovery must retain
+# the conventional `_spec.spl` / `_test.spl` boundary.
+fn is_explicit_spl_target(path: text) -> bool:
+    val name = path_basename(path)
+    not name.starts_with(".") and path.ends_with(".spl") and file_exists(path)
+
+# True only when a manifest path is inside the requested directory. A plain
+# string-prefix check also admits siblings such as `target-shadow/` when the
+# caller requests `target/`.
+pub fn path_is_within_normalized_directory(path: text, normalized_directory: text) -> bool:
+    if normalized_directory == "":
+        return true
+    if has_parent_path_component(path):
+        return false
+    val normalized_path = normalize_path(path)
+    if normalized_directory == ".":
+        return normalized_path != ".." and not normalized_path.starts_with("../") and not normalized_path.starts_with("/")
+    if normalized_directory == "/":
+        return normalized_path.starts_with("/")
+    normalized_path.starts_with(normalized_directory + "/")
+
+pub fn path_is_within_directory(path: text, directory: text) -> bool:
+    # Historically the empty directory prefix admitted every manifest entry;
+    # keep that public behavior while canonicalizing non-empty paths.
+    if directory == "":
+        return true
+    if has_parent_path_component(directory):
+        return false
+    path_is_within_normalized_directory(path, normalize_path(directory))
+
+fn has_parent_path_component(path: text) -> bool:
+    if not path.contains(".."):
+        return false
+    for part in path.replace("\\", "/").split("/"):
+        if part == "..":
+            return true
+    false
+
+pub fn is_skip_marker_file(path: text) -> bool:
+    val name = path_basename(path)
+    name.ends_with(".spl.skip") and (name.contains("_spec.") or name.contains("_test."))
+
+pub fn count_skip_marker_cases(path: text) -> i64:
+    val content = read_file_content(path)
+    var count = 0
+    val lines = content.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("skip \"") or trimmed.starts_with("skip '"):
+            count = count + 1
+    if count > 0:
+        return count
+    1
+
+# =========================================================================
+# Degraded git-symlink placeholders (Windows, core.symlinks=false)
+# =========================================================================
+#
+# A git symlink (mode 120000) checked out on a Windows box without
+# SeCreateSymbolicLinkPrivilege lands as a PLAIN FILE whose entire content is
+# the link target path. `test/` carries 23 such tracked symlinks, six of them
+# DIRECTORY aliases inside the trees dir-mode walks
+# (`test/01_unit/compiler/compiler`, `test/01_unit/lib/database/lib`,
+# `test/03_system/feature/lib/{app,compiler,lib}`, ...). Degraded, they stop
+# being directories, so `dir_walk` never descends into the aliased subtree and
+# a directory-mode run silently under-collects with no error at all — the
+# "a scan that found nothing may have scanned nothing" trap. A degraded `.spl`
+# alias is worse: it reaches the compiler, which reports the bewildering
+# `Unexpected token: expected expression, found Slash` on the target's first
+# `/`.
+#
+# The remedy is `scripts/setup/materialize-symlinks-windows.shs`. This code
+# deliberately does NOT follow a placeholder — a silent path redirect was
+# rejected in
+# doc/08_tracking/bug/windows_git_symlinks_materialize_as_path_text_2026-09-02.md
+# — it only refuses to walk a tree it cannot see all of.
+
+val SYMLINK_PLACEHOLDER_MAX_BYTES: i64 = 4096
+
+fn is_symlink_placeholder(path: text) -> bool:
+    """True when `path` is a git symlink degraded into path TEXT by a
+    `core.symlinks=false` checkout.
+
+    Shape mirrors `placeholder_looks_like_target` in
+    scripts/setup/materialize-symlinks-windows.shs (small, single line), then
+    tightens it so real source can never match: a placeholder holds one bare
+    relative path, so it carries a separator and NO whitespace at all, and no
+    valid `.spl` source file is a single whitespace-free line."""
+    val name = path_basename(path)
+    # Only an extensionless entry can be a degraded DIRECTORY alias, and only a
+    # `.spl` entry a degraded module/spec alias. Skip everything else so the
+    # walk stays cheap.
+    if name.contains(".") and not name.ends_with(".spl"):
+        return false
+    val content = file_read(path) ?? ""
+    if content == "" or content.len() >= SYMLINK_PLACEHOLDER_MAX_BYTES:
+        return false
+    if content.contains("\n") or content.contains("\r") or content.contains(" ") or content.contains("\t"):
+        return false
+    content.contains("/") or content.contains("\\")
+
+fn symlink_placeholder_report(paths: [text]) -> text:
+    """Operator-facing diagnostic for a tree that cannot be walked correctly.
+
+    Pure, so a spec can pin the wording without touching the filesystem."""
+    var out = "error: {paths.len()} unmaterialized git symlink(s) in the walked tree —\n"
+    out = out + "       directory-mode discovery cannot see the aliased subtree(s), so this run\n"
+    out = out + "       would silently under-collect. Refusing to report a result.\n"
+    for p in paths:
+        out = out + "  placeholder: {p}\n"
+    out + "  remedy: sh scripts/setup/materialize-symlinks-windows.shs\n"
+
+fn find_symlink_placeholders(all_files: [text], include_spl: bool) -> [text]:
+    """Placeholders among `all_files`.
+
+    `include_spl` false checks only EXTENSIONLESS entries — the degraded
+    DIRECTORY aliases, which are the silent hazard (dir_walk skips the subtree
+    and nothing complains). The manifest fast path passes false so it stays
+    free of per-spec content reads; a degraded `.spl` alias there is not silent
+    anyway, the compiler rejects it loudly."""
+    var found: [text] = []
+    for f in all_files:
+        if not include_spl and path_basename(f).ends_with(".spl"):
+            continue
+        if is_symlink_placeholder(f):
+            found.push(f)
+    found
+
+pub fn matches_level(path: text, level: TestLevel) -> bool:
+    # Segment-based classification: matches BOTH the maintained numbered tree
+    # (`test/01_unit/`, `test/02_integration/`, `test/03_system/`) and the
+    # legacy bare mirror (`test/unit/`, ...). See std.nogc_sync_mut.test_runner.test_level_detect.
+    match level:
+        case TestLevel.All:
+            true
+        case TestLevel.Unit:
+            test_level_matches(path, TEST_LEVEL_UNIT)
+        case TestLevel.Integration:
+            test_level_matches(path, TEST_LEVEL_INTEGRATION)
+        case TestLevel.System:
+            test_level_matches(path, TEST_LEVEL_SYSTEM)
+        case TestLevel.Smoke:
+            test_level_matches(path, TEST_LEVEL_SMOKE)
+
+# =========================================================================
+# File Content Utilities
+# =========================================================================
+
+pub fn read_file_content(file_path: text) -> text:
+    val result = file_read(file_path)
+    result ?? ""
+
+pub fn file_has_slow_test(file_path: text) -> bool:
+    val content = read_file_content(file_path)
+    content.contains("slow_it ")
+
+pub fn file_has_skip_tag(file_path: text) -> bool:
+    if is_skip_marker_file(file_path):
+        return true
+    val content = read_file_content(file_path)
+    content.contains("tag: \"skip\"") or content.contains("tag: 'skip'")
+
+pub fn file_has_pending_tag(file_path: text) -> bool:
+    val content = read_file_content(file_path)
+    content.contains("# @pending") or content.contains("tag: \"pending\"") or content.contains("tag: 'pending'")
+
+pub fn file_has_ignored_test(file_path: text) -> bool:
+    # slow_it now runs (session sharing), so not ignored
+    val content = read_file_content(file_path)
+    content.contains("tag: \"skip\"") or content.contains("tag: 'skip'") or content.contains("# @pending") or content.contains("tag: \"pending\"") or content.contains("tag: 'pending'")
+
+fn content_has_tag(content: text, tag: text) -> bool:
+    """True when the spec source carries `tag` via `tag: "x"`, `tag("x")`,
+    `# @x`, or `# @tag: ...` / `@tag: ...` header directives (exact name, not a prefix)."""
+    if content.contains("tag: \"{tag}\"") or content.contains("tag: '{tag}'"):
+        return true
+    if content.contains("tag(\"{tag}\")"):
+        return true
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t == "# @{tag}" or t == "# @tag:{tag}" or t.starts_with("# @{tag} ") or t.starts_with("# @tag:{tag} "):
+            return true
+        var rest = ""
+        if t.starts_with("# @tag:"):
+            rest = t[7:].trim()
+        elif t.starts_with("@tag:"):
+            rest = t[5:].trim()
+        if rest != "":
+            for part in rest.split(","):
+                var inner = part.trim()
+                if inner.starts_with("["):
+                    inner = inner[1:].trim()
+                if inner.ends_with("]"):
+                    inner = inner[0:inner.len() - 1].trim()
+                if inner.len() >= 2:
+                    val q = inner[0:1]
+                    val last = inner[inner.len() - 1:inner.len()]
+                    if (q == "\"" or q == "'") and last == q:
+                        inner = inner[1:inner.len() - 1]
+                if inner == tag:
+                    return true
+    false
+
+pub fn file_has_tag(file_path: text, tag: text) -> bool:
+    if tag == "":
+        return true
+    content_has_tag(read_file_content(file_path), tag)
+
+# reason: spec header tag predicate returning boolean for @serial opt-out
+@allow(primitive_api)
+pub fn file_has_serial_tag(file_path: text) -> bool:
+    """True when a spec opts out of concurrent execution via @serial / tag:serial."""
+    content_has_tag(read_file_content(file_path), "serial")
+
+pub fn partition_serial_test_files(files: [text]) -> ([text], [text]):
+    """Split test files into (parallel_eligible, serial_only) while preserving order."""
+    var parallel_files: [text] = []
+    var serial_files: [text] = []
+    for f in files:
+        if file_has_serial_tag(f):
+            serial_files.push(f)
+        else:
+            parallel_files.push(f)
+    (parallel_files, serial_files)
+
+pub fn file_has_di_test_tag(file_path: text) -> bool:
+    """Check if file has # @di_test tag, allowing DI modifications in system tests."""
+    val content = read_file_content(file_path)
+    content.contains("# @di_test")
+
+pub fn extract_cover_annotations(file_path: text) -> [text]:
+    """Extract # @cover annotations from a spec's header (everything before
+    the first `use`/`describe` line -- see extract_cover_annotations_for_coverage)."""
+    if not file_exists(file_path):
+        return []
+    extract_cover_annotations_for_coverage(file_path)
+
+# Legacy exemption list: checked-in, reviewed, sorted, shrink-only. Specs on it
+# run without a header `# @cover`; every other system spec still needs one.
+val COVER_EXEMPTIONS_PATH = "config/test/cover_exemptions.txt"
+
+# Exemptions belong to the checkout containing the loaded configuration.
+# A different tree may have the same test/... suffix.
+fn cover_selection_path(norm: text, root: text) -> text:
+    val path = normalize_path(norm)
+    if path.starts_with(root):
+        return path.slice(root.byte_len(), path.byte_len())
+    path
+
+fn cover_policy_applies(path: text) -> bool:
+    val scoped = "/" + path
+    if not scoped.contains("/system/") and not scoped.contains("/03_system/"):
+        return false
+    # Preserve the exclusion for test/fixtures and test/helpers as well
+    # as helper directories within the selected system suite.
+    if path.starts_with("test/"):
+        return not scoped.contains("/helpers/") and not scoped.contains("/fixtures/")
+    var system = false
+    for part in path.split("/"):
+        if part == "system" or part == "03_system":
+            system = true
+        elif system and (part == "helpers" or part == "fixtures"):
+            return false
+    system
+
+fn load_cover_exemptions() -> Dict<text, bool>:
+    var set: Dict<text, bool> = {}
+    # Standalone projects need not ship the repository legacy list.
+    if not file_exists(COVER_EXEMPTIONS_PATH):
+        return set
+    val content = file_read(COVER_EXEMPTIONS_PATH) ?? ""
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t != "" and not t.starts_with("#"):
+            set[t] = true
+    set
+
+pub fn validate_system_test_covers(files: [text]) -> [text]:
+    """Return system test files missing required # @cover annotations,
+    excluding the legacy exemption list (config/test/cover_exemptions.txt)."""
+    var missing: [text] = []
+    val exempt = load_cover_exemptions()
+    val base = normalize_path(cwd())
+    val root = if base == "/": "/" else: base + "/"
+    for f in files:
+        val path = cover_selection_path(f, root)
+        if not cover_policy_applies(path):
+            continue
+        if not has_parent_path_component(f) and exempt.contains_key(path):
+            continue
+        val covers = extract_cover_annotations(f)
+        if covers.len() == 0:
+            missing.push(f)
+    missing
+
+# =========================================================================
+# Platform Tag Functions
+# =========================================================================
+
+pub fn file_get_platform_tags(content: text) -> [text]:
+    """Extract # @platform: tags from file content."""
+    val lines = content.split("\n")
+    var tags: [text] = []
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("# @platform:"):
+            val tag = trimmed[12:].trim()
+            if tag != "":
+                tags.push(tag)
+    tags
+
+fn has_skip_directive(content: text) -> bool:
+    """True when a line IS a `# @skip`/`# @pending` directive.
+
+    Must be line-anchored: a whole-file `contains` match also fires on the
+    string appearing inside a comment or a string literal, which silently
+    dropped 8 passing specs (incl. the specs covering this very feature)
+    from default discovery.
+    """
+    val lines = content.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed == "# @skip" or trimmed == "# @pending":
+            return true
+        if trimmed.starts_with("# @skip(") or trimmed.starts_with("# @pending("):
+            return true
+    false
+
+pub fn platform_tag_matches(tag: text, mode: TestExecutionMode) -> bool:
+    """Check if a single platform tag matches the current mode."""
+    if tag == "host" or tag == "all":
+        return true
+    match mode:
+        case TestExecutionMode.Interpreter: tag == "interpreter"
+        case TestExecutionMode.Smf: tag == "smf"
+        case TestExecutionMode.Native: tag == "native"
+        case TestExecutionMode.Compile: tag == "compile"
+        case TestExecutionMode.Composite(spec):
+            spec.contains(tag) or tag == "composite"
+
+# =========================================================================
+# Fast Test File Discovery (manifest-based)
+# =========================================================================
+
+fn print_convention_exclusions(fuzz: i64, chaos: i64, deploy: i64, security: i64, remote: i64, baremetal: i64):
+    """Say out loud which spec files directory discovery left out by convention.
+
+    `/fuzz/`, `/resilience/`, `/deploy/`, `/security/`, `/remote/` and
+    `/baremetal/` specs are skipped on a host directory run. Dropping them with
+    no trace made a directory run read "N discovered, N executed" while whole
+    subtrees never ran. Name each class and how to run it.
+    """
+    val total = fuzz + chaos + deploy + security + remote + baremetal
+    if total == 0:
+        return
+    var parts: [text] = []
+    if fuzz > 0:
+        parts.push("fuzz={fuzz} (--fuzz)")
+    if chaos > 0:
+        parts.push("resilience={chaos} (--chaos)")
+    if deploy > 0:
+        parts.push("deploy={deploy} (--deploy)")
+    if security > 0:
+        parts.push("security={security} (--security)")
+    if remote > 0:
+        parts.push("remote={remote} (name the .../remote directory)")
+    if baremetal > 0:
+        parts.push("baremetal={baremetal} (name the .../baremetal directory or use a baremetal mode)")
+    print "  Excluded by directory convention, NOT run: {total} file(s): {parts.join(', ')}"
+
+pub fn discover_test_files_fast(base_path: text, options: TestOptions, use_cache: bool) -> [text]:
+    discover_test_files_fast_with_manifest_path(base_path, options, use_cache, MANIFEST_PATH)
+
+# Narrow injection point for isolated callers and tests. The public runner keeps
+# using `MANIFEST_PATH` through `discover_test_files_fast` above.
+pub fn discover_test_files_fast_with_manifest_path(
+    base_path: text, options: TestOptions, use_cache: bool, manifest_path: text
+) -> [text]:
+    # Normalize path separators for Windows compatibility
+    var base_path = base_path.replace("\\", "/")
+    # Single file — no manifest needed
+    if base_path.ends_with(".spl"):
+        if is_explicit_spl_target(base_path):
+            if not options.only_skipped and file_has_pending_tag(base_path):
+                return []
+            # --tag applies to an explicit path too: a file that does not carry
+            # the tag is an empty selection (exit 4), not a silent full run.
+            if options.tag != "" and not file_has_tag(base_path, options.tag):
+                return []
+            return [base_path]
+        return []
+
+    # Keep filesystem `..` resolution intact; the fast manifest branch uses
+    # lexical matching, which cannot distinguish paths crossing symlinks.
+    if has_parent_path_component(base_path):
+        return discover_test_files_slow(base_path, options)
+
+    # The manifest does not record spec tags, so a tag filter must scan content.
+    if not use_cache or options.tag != "":
+        return discover_test_files_slow(base_path, options)
+
+    # Try loading manifest
+    val manifest = manifest_load(manifest_path)
+    if not manifest_is_fresh(manifest) or not manifest_covers(manifest, base_path):
+        # Manifest missing, stale, or built from a walk that never visited
+        # `base_path` — fall back to a full scan, then save. Filtering an index
+        # that never indexed this subtree yields zero files and reads as
+        # "No test files found" even when the directory is full of specs.
+        val result = discover_test_files_slow(base_path, options)
+        # Never cache a scan of a tree the slow path refused to trust: a
+        # manifest built from a degraded checkout would make the NEXT run take
+        # the fast branch below and silently return the under-collected set.
+        if result.len() > 0:
+            # Build manifest in background for next run
+            save_manifest_to_path(base_path, manifest_path)
+        return result
+
+    # An already-fresh manifest skips the walk entirely, so the slow path's
+    # refusal never fires. Re-check the tree for degraded DIRECTORY aliases
+    # here — extensionless entries only, so the fast path keeps its "no
+    # per-spec content reads" property.
+    val cached_placeholders = find_symlink_placeholders(dir_walk(base_path), false)
+    if cached_placeholders.len() > 0:
+        print symlink_placeholder_report(cached_placeholders)
+        return []
+
+    # Fast path: filter manifest entries in-memory
+    val start = time_now_unix_micros()
+    val normalized_base = normalize_path(base_path)
+    val keep_legacy_mirror = targets_legacy_mirror(base_path)
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
+    val explicit_target = base_path.contains("/baremetal") or base_path.contains("/remote")
+    val is_host_mode = not execution_mode_is_composite(options.mode)
+    var test_files: [text] = []
+    var excluded_fixtures = 0
+    var ex_fuzz = 0
+    var ex_chaos = 0
+    var ex_deploy = 0
+    var ex_security = 0
+    var ex_remote = 0
+    var ex_baremetal = 0
+
+    for entry in manifest.entries:
+        # Path prefix filter
+        if not path_is_within_normalized_directory(entry.path, normalized_base):
+            continue
+
+        # Legacy mirror is excluded from directory discovery (see above).
+        if not keep_legacy_mirror and is_legacy_mirror_path(entry.path):
+            continue
+
+        # Level filter
+        if not manifest_entry_matches_level(entry, options.level):
+            continue
+
+        if fixture_path_is_excluded(entry.path, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
+            continue
+
+        # Skip @skip/@pending unless --only-skipped
+        if not options.only_skipped:
+            if entry.skip_tag or entry.pending_tag:
+                # Raw manifest flags also match examples and quoted markers.
+                # Default warm discovery must use the same anchored predicate
+                # as the cold path, reading only potentially excluded files.
+                match read_file_text_result(entry.path):
+                    case Ok(flagged_content):
+                        if has_skip_directive(flagged_content):
+                            continue
+                    case Err(error):
+                        print "warning: cannot read flagged spec {entry.path}: {error}; retained for a runnable failure"
+
+        # Advanced directory filters
+        if not options.fuzz_mode and entry.is_fuzz:
+            ex_fuzz = ex_fuzz + 1
+            continue
+        if not options.chaos_mode and entry.is_chaos:
+            ex_chaos = ex_chaos + 1
+            continue
+        if not options.deploy_mode and entry.is_deploy:
+            ex_deploy = ex_deploy + 1
+            continue
+        if not options.security_mode and entry.is_security:
+            ex_security = ex_security + 1
+            continue
+
+        # Baremetal/remote filtering
+        if is_host_mode and not explicit_target:
+            if entry.is_baremetal or entry.path.contains("/remote/"):
+                if entry.path.contains("/remote/"):
+                    ex_remote = ex_remote + 1
+                else:
+                    ex_baremetal = ex_baremetal + 1
+                continue
+
+        # Platform tag filtering
+        if not explicit_target and entry.platform_tags != "":
+            val ptags = entry.platform_tags.split(",")
+            var tag_matched = false
+            var mode_tag_seen = false
+            # OS tags (windows/macos/linux/freebsd/unix) are NOT filtered here: a
+            # host-OS mismatch is a counted platform skip in the runner, never silent.
+            for ptag in ptags:
+                if not is_os_platform_tag(ptag):
+                    mode_tag_seen = true
+                    if platform_tag_matches(ptag, options.mode):
+                        tag_matched = true
+            if mode_tag_seen and not tag_matched:
+                continue
+
+        # Content-based filters (from manifest metadata, no file I/O)
+        if options.list_ignored:
+            if not entry.slow_tag and not entry.skip_tag and not entry.pending_tag:
+                continue
+
+        if options.only_slow and not options.run_all:
+            if not entry.slow_tag:
+                continue
+
+        if options.only_skipped:
+            if not entry.skip_tag:
+                continue
+
+        if options.tag != "":
+            if not entry.tags.contains(options.tag):
+                continue
+
+        # Slow tests now run by default (session sharing makes them fast)
+
+        test_files.push(entry.path)
+
+    # Apply seed shuffle
+    if options.seed_set:
+        test_files = shuffle_files(test_files, options.seed)
+
+    val elapsed = time_now_unix_micros() - start
+    val elapsed_ms = elapsed / 1000
+
+    # Fail-closed: an empty fast-path result is never authoritative. The
+    # manifest may be truncated, or simply not cover `base_path` at all, and
+    # both look identical to "this directory has no tests". Prove it with a
+    # real filesystem walk before reporting zero tests, and re-index so the
+    # next run is fast again.
+    if test_files.len() == 0:
+        val verified = discover_test_files_slow(base_path, options)
+        save_manifest_to_path(base_path, manifest_path)
+        return verified
+
+    print "  Discovery: {elapsed_ms}ms (from manifest, {manifest.entries.len()} indexed)"
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
+    print_convention_exclusions(ex_fuzz, ex_chaos, ex_deploy, ex_security, ex_remote, ex_baremetal)
+
+    test_files
+
+pub fn manifest_entry_matches_level(entry: TestManifestEntry, level: TestLevel) -> bool:
+    match level:
+        case TestLevel.All: true
+        case TestLevel.Unit: entry.test_level == 1
+        case TestLevel.Integration: entry.test_level == 2
+        case TestLevel.System: entry.test_level == 3
+        case TestLevel.Smoke: entry.test_level == 4
+
+fn save_manifest_to_path(base_path: text, manifest_path: text):
+    # Determine scan directories based on base_path
+    var dirs: [text] = []
+    if base_path == "test/" or base_path == "test":
+        dirs = ["test/"]
+    else:
+        dirs = [base_path]
+    # Use incremental update when an existing manifest is available —
+    # only re-reads files whose size or mtime changed.
+    val old = manifest_load(manifest_path)
+    var manifest = old
+    if old.entries.len() > 0:
+        manifest = manifest_incremental_update(old, dirs)
+    else:
+        manifest = manifest_full_scan(dirs)
+    manifest_save(manifest, manifest_path)
+
+pub fn save_manifest_from_discovery(base_path: text):
+    save_manifest_to_path(base_path, MANIFEST_PATH)
+
+# =========================================================================
+# Test File Discovery (original full-scan path)
+# =========================================================================
+
+pub fn discover_test_files(base_path: text, options: TestOptions) -> [text]:
+    return discover_test_files_fast(base_path, options, true)
+
+# The walker returns host-native paths (backslashes on Windows) while every
+# convention filter in discover_test_files_slow tests forward-slash segments
+# ("/fuzz/", "/deploy/", "/baremetal/", "/test/unit/", ...). Unnormalized, none
+# of them matched on Windows, so --fuzz/--chaos/--deploy/--security gated
+# nothing. Each walked path is normalized once through this function, as the
+# manifest scanner already does for its entries.
+# reason: a walked path is opaque host path text in, canonical path text out.
+@allow(primitive_api)
+pub fn discovery_walked_path(walked_path: text) -> text:
+    to_slash(walked_path)
+
+pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]:
+    # Normalize path separators for Windows compatibility
+    var base_path = base_path.replace("\\", "/")
+    # If path is a single file, use it directly
+    if base_path.ends_with(".spl"):
+        if is_explicit_spl_target(base_path):
+            return [base_path]
+        return []
+    val all_files = dir_walk(base_path)
+    # Fail closed on a tree we cannot fully see: an unmaterialized git symlink
+    # makes dir_walk skip a whole aliased subtree with no error at all.
+    # Returning [] here is deliberate — for an explicit path, empty selection is
+    # already a failure (test_empty_selection_is_success), so the run cannot go
+    # green on a tree that was never fully walked.
+    val placeholders = find_symlink_placeholders(all_files, true)
+    if placeholders.len() > 0:
+        print symlink_placeholder_report(placeholders)
+        return []
+    # Check if we need content-based filtering at all
+    # Always need content if filtering slow tests (default behavior)
+    val needs_content = options.list_ignored or options.only_slow or options.only_skipped or options.tag != "" or not options.run_all
+    val keep_legacy_mirror = targets_legacy_mirror(base_path)
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
+    val explicit_target = base_path.contains("/baremetal") or base_path.contains("/remote")
+    val is_host_mode = not execution_mode_is_composite(options.mode)
+    var test_files: [text] = []
+    var excluded_fixtures = 0
+    var ex_fuzz = 0
+    var ex_chaos = 0
+    var ex_deploy = 0
+    var ex_security = 0
+    var ex_remote = 0
+    var ex_baremetal = 0
+    for raw_f in all_files:
+        val f = discovery_walked_path(raw_f)
+        if not is_test_file(f):
+            continue
+        # Legacy mirror is excluded from directory discovery (see above).
+        if not keep_legacy_mirror and is_legacy_mirror_path(f):
+            continue
+
+        if not matches_level(f, options.level):
+            continue
+        if fixture_path_is_excluded(f, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
+            continue
+        # Read file content once for @skip check and content-based filters
+        val content = read_file_content(f)
+        # Skip files with # @skip or # @pending unless running --only-skipped
+        if not options.only_skipped:
+            if has_skip_directive(content):
+                continue
+        # Skip advanced test directories unless their mode flag is set
+        if not options.fuzz_mode and f.contains("/fuzz/"):
+            ex_fuzz = ex_fuzz + 1
+            continue
+        if not options.chaos_mode and f.contains("/resilience/"):
+            ex_chaos = ex_chaos + 1
+            continue
+        if not options.deploy_mode and f.contains("/deploy/"):
+            ex_deploy = ex_deploy + 1
+            continue
+        if not options.security_mode and f.contains("/security/"):
+            ex_security = ex_security + 1
+            continue
+        # Option C: Directory convention filtering
+        # Skip if user explicitly targeted baremetal/remote directory
+        if is_host_mode and not explicit_target:
+            if f.contains("/baremetal/") or f.contains("/remote/"):
+                if f.contains("/remote/"):
+                    ex_remote = ex_remote + 1
+                else:
+                    ex_baremetal = ex_baremetal + 1
+                continue
+        elif not is_host_mode:
+            # Composite mode: filter arch-specific baremetal dirs
+            val arch = execution_mode_target_arch(options.mode)
+            if f.contains("/baremetal/riscv32/") and arch != "riscv32":
+                continue
+            if f.contains("/baremetal/arm32/") and arch != "arm32":
+                continue
+            if f.contains("/baremetal/x86/") and arch != "x86":
+                continue
+        # Option B: Platform tag filtering (skip when user explicitly targets dir)
+        if not explicit_target:
+            val ptags = file_get_platform_tags(content)
+            if ptags.len() > 0:
+                var tag_matched = false
+                var mode_tag_seen = false
+                # OS tags (windows/macos/linux/freebsd/unix) are NOT filtered here: a
+                # host-OS mismatch is a counted platform skip in the runner, never silent.
+                for ptag in ptags:
+                    if not is_os_platform_tag(ptag):
+                        mode_tag_seen = true
+                        if platform_tag_matches(ptag, options.mode):
+                            tag_matched = true
+                if mode_tag_seen and not tag_matched:
+                    continue
+        # Content-based filters
+        if needs_content:
+            # --list-ignored: only show files with ignored tests
+            if options.list_ignored:
+                val has_ignored = content.contains("slow_it ") or content.contains("tag: \"skip\"") or content.contains("tag: 'skip'") or content.contains("# @pending") or content.contains("tag: \"pending\"") or content.contains("tag: 'pending'")
+                if not has_ignored:
+                    continue
+            # Filter by --only-slow (unless --all)
+            if options.only_slow and not options.run_all:
+                if not content.contains("slow_it "):
+                    continue
+            # Filter by --only-skipped
+            if options.only_skipped:
+                if not (content.contains("tag: \"skip\"") or content.contains("tag: 'skip'")):
+                    continue
+            # Filter by --tag
+            if options.tag != "":
+                if not content_has_tag(content, options.tag):
+                    continue
+
+        # Slow tests now run by default (session sharing makes them fast)
+
+        test_files.push(f)
+
+    # Apply seed shuffle
+    if options.seed_set:
+        test_files = shuffle_files(test_files, options.seed)
+
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
+    print_convention_exclusions(ex_fuzz, ex_chaos, ex_deploy, ex_security, ex_remote, ex_baremetal)
+    test_files
+
+# =========================================================================
+# Deterministic Shuffle (hash-based, matches Rust runner)
+# =========================================================================
+
+pub fn simple_hash(s: text, seed: i64) -> i64:
+    # Simple hash using small multipliers to avoid overflow
+    var hash = seed * 31 + 7
+    var i = 0
+    while i < s.len():
+        val ch = s[i:i + 1]
+        var byte_val = 0
+        if ch >= "a" and ch <= "z":
+            byte_val = 97
+        elif ch >= "A" and ch <= "Z":
+            byte_val = 65
+        elif ch >= "0" and ch <= "9":
+            byte_val = 48
+        elif ch == "/":
+            byte_val = 47
+        elif ch == "_":
+            byte_val = 95
+        elif ch == ".":
+            byte_val = 46
+        else:
+            byte_val = 42
+        hash = (hash * 31 + byte_val) % 1000000007
+        i = i + 1
+    hash
+
+pub fn shuffle_files(files: [text], seed: i64) -> [text]:
+    # Compute hashes for each file
+    var hashes: [i64] = []
+    for f in files:
+        hashes.push(simple_hash(f, seed))
+
+    # Build index array
+    var n = files.len()
+    var idx: [i64] = []
+    var j = 0
+    while j < n:
+        idx.push(j)
+        j = j + 1
+
+    # Shell sort by hash - O(n log²n) instead of O(n²)
+    var gap = n / 2
+    while gap > 0:
+        var i = gap
+        while i < n:
+            val tmp_idx = idx[i]
+            val tmp_hash = hashes[tmp_idx]
+            var k = i
+            while k >= gap and hashes[idx[k - gap]] > tmp_hash:
+                idx[k] = idx[k - gap]
+                k = k - gap
+            idx[k] = tmp_idx
+            i = i + 1
+        gap = gap / 2
+
+    var result: [text] = []
+    var k = 0
+    while k < n:
+        result.push(files[idx[k]])
+        k = k + 1
+    result
+
+# =========================================================================
+# Skip Features
+# =========================================================================
+
+pub fn extract_skip_feature_info(file_path: text) -> SkipFeatureInfo:
+    val content = read_file_content(file_path)
+    val lines = content.split("\n")
+    var title = ""
+    var feature_ids = ""
+    var category = ""
+    var status = "Unknown"
+
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("# ") and title == "":
+            title = trimmed.replace("# ", "")
+        elif trimmed.starts_with("**Feature IDs:**"):
+            feature_ids = trimmed.replace("**Feature IDs:**", "").trim()
+        elif trimmed.starts_with("**Category:**"):
+            category = trimmed.replace("**Category:**", "").trim()
+        elif trimmed.starts_with("**Status:**"):
+            status = trimmed.replace("**Status:**", "").trim()
+
+    SkipFeatureInfo(
+        file_path: file_path,
+        title: title,
+        feature_ids: feature_ids,
+        category: category,
+        status: status
+    )
+
+pub fn print_skip_features(files: [text], planned_only: bool):
+    var features: [SkipFeatureInfo] = []
+    for f in files:
+        # Annotated binding: an unannotated local holding an imported-struct
+        # call result loses field provenance on the strict native lane
+        # (unresolved method call: lower/contains on info.status).
+        val info: SkipFeatureInfo = extract_skip_feature_info(f)
+        if planned_only:
+            val s = info.status.lower()
+            if s.contains("planned") or s.contains("tbd") or s == "unknown":
+                features.push(info)
+        else:
+            features.push(info)
+
+    var label = "Skipped Features"
+    if planned_only:
+        label = "Planned Features"
+    print ""
+    print "{label} ({features.len()} of {files.len()} files)"
+    print "==============================================================="
+    print ""
+
+    for feat in features:
+        var line = "  {feat.title}"
+        if feat.feature_ids != "":
+            line = line + " ({feat.feature_ids})"
+        print line
+        print "    File:     {feat.file_path}"
+        if feat.category != "":
+            print "    Category: {feat.category}"
+        print "    Status:   {feat.status}"
+        print ""
+
+    print "Total: {features.len()} features"
+
+# =========================================================================
+# Smart Test Ordering (Longest-First)
+# =========================================================================
+
+pub fn order_tests_by_duration(files: [text], entries: {text: TestCacheEntry}) -> [text]:
+    """Sort test files by last known duration (longest first).
+    Files with no cached duration get median estimated duration.
+    This prevents a single slow test from being a tail blocker in parallel mode."""
+    if files.len() <= 1:
+        return files
+
+    # Collect durations from cache
+    var durations: [i64] = []
+    var known_durations: [i64] = []
+    var i = 0
+    while i < files.len():
+        val path = files[i]
+        val entry: TestCacheEntry? = entries[path]
+        if entry.?:
+            val dur = entry.duration_ms
+            durations.push(dur)
+            known_durations.push(dur)
+        else:
+            durations.push(-1)
+        i = i + 1
+
+    # Compute median for files without cached duration
+    var median_duration = 500
+    if known_durations.len() > 0:
+        known_durations = _sort_i64(known_durations)
+        median_duration = known_durations[known_durations.len() / 2]
+
+    # Replace unknowns with median
+    i = 0
+    while i < durations.len():
+        if durations[i] == -1:
+            durations[i] = median_duration
+        i = i + 1
+
+    # Shell sort by duration descending (longest first)
+    var n = files.len()
+    var idx: [i64] = []
+    var j = 0
+    while j < n:
+        idx.push(j)
+        j = j + 1
+
+    var gap = n / 2
+    while gap > 0:
+        i = gap
+        while i < n:
+            val tmp_idx = idx[i]
+            val tmp_dur = durations[tmp_idx]
+            var k = i
+            while k >= gap and durations[idx[k - gap]] < tmp_dur:
+                idx[k] = idx[k - gap]
+                k = k - gap
+            idx[k] = tmp_idx
+            i = i + 1
+        gap = gap / 2
+
+    var result: [text] = []
+    var k = 0
+    while k < n:
+        result.push(files[idx[k]])
+        k = k + 1
+    result
+
+pub fn _sort_i64(arr: [i64]) -> [i64]:
+    """Simple shell sort for i64 array (ascending)."""
+    var n = arr.len()
+    var result = arr
+    var gap = n / 2
+    while gap > 0:
+        var i = gap
+        while i < n:
+            val tmp = result[i]
+            var k = i
+            while k >= gap and result[k - gap] > tmp:
+                result[k] = result[k - gap]
+                k = k - gap
+            result[k] = tmp
+            i = i + 1
+        gap = gap / 2
+    result
+
+# =========================================================================
+# Discovery Summary / List Mode
+# =========================================================================
+
+pub fn print_discovery_summary(files: [text], options: TestOptions):
+    if options.list_skip_features:
+        print_skip_features(files, options.planned_only)
+        return
+
+    print "Discovered {files.len()} test file(s)"
+    for f in files:
+        if options.show_tags:
+            # Read file content ONCE for all tag checks
+            val content = read_file_content(f)
+            var tags: [text] = []
+            if content.contains("slow_it "):
+                tags.push("slow")
+            if content.contains("tag: \"skip\"") or content.contains("tag: 'skip'"):
+                tags.push("skip")
+            if content.contains("# @pending") or content.contains("tag: \"pending\"") or content.contains("tag: 'pending'"):
+                tags.push("pending")
+            if tags.len() > 0:
+                val tag_str = tags.join(", ")
+                print "  {f}  [{tag_str}]"
+            else:
+                print "  {f}"
+        else:
+            print "  {f}"
+
+# =========================================================================
+# Exports
+# =========================================================================

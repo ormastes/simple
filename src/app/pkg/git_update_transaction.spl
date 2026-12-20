@@ -1,0 +1,274 @@
+# Single-alias workspace transaction. The exact lock bytes decide recovery.
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.git_update_plan.{GitUpdateDevSelection, GitUpdateInputs, GitUpdateMode, GitUpdateResolutionPlan,
+    prepare_git_update_inputs, resolve_git_update_plan}
+use app.pkg.install.{create_package_link, package_link_matches, valid_package_view_name}
+use app.pkg.lock.{parse_lock, GIT_UPDATE_JOURNAL}
+use app.pkg.release_sidecar.{_release_text}
+use app.pkg.resolver.{confirm_git_origin, git_commit_at, is_git_commit_id}
+use std.common.base_encoding.utilities.{text_to_bytes_linear, validated_utf8_bytes_to_text_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.io_runtime.{host_os}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{directory_fsync, file_delete, file_is_regular_no_follow, file_lock,
+    file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes, file_unlock,
+    file_write_bytes_under_root}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+
+val GIT_UPDATE_JOURNAL_MAX = 65536
+
+pub enum GitUpdateTransactionResult:
+    Unchanged
+    Updated
+    CommittedNeedsRecovery(text)
+
+pub enum GitUpdateRecoveryResult:
+    NoPendingUpdate
+    RestoredOldView
+    CompletedNewView
+
+struct GitUpdateJournal:
+    alias: text
+    source: text
+    old_commit: text
+    new_commit: text
+    old_target: text
+    new_target: text
+    old_lock_sha256: text
+    new_lock_sha256: text
+
+fn _git_update_encode_journal(journal: GitUpdateJournal) -> [u8]:
+    val record = SdnValue.Dict({
+        "schema": SdnValue.String("simple-workspace-git-update/1"),
+        "alias": SdnValue.String(journal.alias),
+        "source": SdnValue.String(journal.source),
+        "old_commit": SdnValue.String(journal.old_commit),
+        "new_commit": SdnValue.String(journal.new_commit),
+        "old_target": SdnValue.String(journal.old_target),
+        "new_target": SdnValue.String(journal.new_target),
+        "old_lock_sha256": SdnValue.String(journal.old_lock_sha256),
+        "new_lock_sha256": SdnValue.String(journal.new_lock_sha256)})
+    text_to_bytes_linear(sdn_encode_canonical(record) + "\n")
+
+fn _git_update_decode_journal(bytes: [u8]) -> Result<GitUpdateJournal, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: GIT_UPDATE_JOURNAL_MAX, max_depth: 4,
+        max_nodes: 32, max_rows: 0, max_cells: 0, max_columns: 0)
+    val record = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid Git update journal ({issue.code})")
+    if _release_text(record, "schema")? != "simple-workspace-git-update/1":
+        return Err("Unsupported Git update journal")
+    val journal = GitUpdateJournal(alias: _release_text(record, "alias")?, source: _release_text(record, "source")?,
+        old_commit: _release_text(record, "old_commit")?, new_commit: _release_text(record, "new_commit")?,
+        old_target: _release_text(record, "old_target")?, new_target: _release_text(record, "new_target")?,
+        old_lock_sha256: _release_text(record, "old_lock_sha256")?,
+        new_lock_sha256: _release_text(record, "new_lock_sha256")?)
+    if not valid_package_view_name(journal.alias) or journal.source == "" or
+            not is_git_commit_id(journal.old_commit) or not is_git_commit_id(journal.new_commit) or
+            journal.old_commit == journal.new_commit or not is_absolute_path(journal.old_target) or
+            not is_absolute_path(journal.new_target) or journal.old_target == journal.new_target or
+            not sha256_lower_hex_valid(journal.old_lock_sha256) or not sha256_lower_hex_valid(journal.new_lock_sha256) or
+            journal.old_lock_sha256 == journal.new_lock_sha256 or _git_update_encode_journal(journal) != bytes:
+        return Err("Git update journal has invalid or non-canonical witnesses")
+    Ok(journal)
+
+fn _git_update_recovery_decision(journal: GitUpdateJournal, digest: text) -> Result<GitUpdateRecoveryResult, text>:
+    if digest == journal.old_lock_sha256: return Ok(GitUpdateRecoveryResult.RestoredOldView)
+    if digest == journal.new_lock_sha256: return Ok(GitUpdateRecoveryResult.CompletedNewView)
+    Err("Git update journal conflicts with the current lock bytes. Preserve the journal for recovery")
+
+fn _git_update_verified_target(path: text, source: text, commit: text) -> Result<(), text>:
+    if not is_absolute_path(path) or (file_canonicalize(path) ?? "") != path or
+            not dir_is_real_no_follow(path) or not dir_is_real_no_follow(path + "/.git"):
+        return Err("Git update requires a canonical real checkout")
+    confirm_git_origin(path, source)?
+    if git_commit_at(path, "HEAD")? != commit: return Err("Git update checkout does not match its exact commit")
+    val (flags, _, flags_code) = process_run_bounded("git", ["--no-optional-locks", "-C", path,
+        "-c", "core.fsmonitor=false", "ls-files", "-v"], 10000, 1048576)
+    if flags_code != 0: return Err("Cannot verify Git update index")
+    for line in flags.split("\n"):
+        if line != "" and not line.starts_with("H "): return Err("Git update refuses hidden Git index changes")
+    val (status, _, code) = process_run_bounded("git", ["--no-optional-locks", "-C", path,
+        "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--untracked-files=all",
+        "--ignored=matching"], 10000, 1048576)
+    if code != 0 or status != "": return Err("Git update checkout is dirty or cannot be inspected")
+    Ok(())
+
+fn _git_update_read_lock(project: text) -> Result<[u8], text>:
+    file_read_regular_no_follow_bounded_bytes(project + "/package.lock.sdn", 4194304)
+
+fn _git_update_real_roots(project: text) -> Result<(), text>:
+    if host_os() == "windows": return Err("Git update transaction requires POSIX symlink views")
+    # Use exact real workspace/view parents before examining or replacing views.
+    val packages = project + "/packages"
+    if (file_canonicalize(project) ?? "") != project or not dir_is_real_no_follow(project) or
+            (file_canonicalize(packages) ?? "") != packages or not dir_is_real_no_follow(packages):
+        return Err("Git update requires canonical real workspace and package directories")
+    Ok(())
+
+fn _git_update_require_sync(project: text) -> Result<(), text>:
+    _git_update_real_roots(project)?
+    if not directory_fsync(project) or not directory_fsync(project + "/packages"):
+        return Err("Git update requires durable workspace directory synchronization")
+    Ok(())
+
+# All other workspace writers must call this while holding the same writer lock.
+pub fn recover_git_update_under_writer_lock(project: text) -> Result<GitUpdateRecoveryResult, text>:
+    if not is_absolute_path(project) or not dir_is_real_no_follow(project):
+        return Err("Git update recovery requires an absolute real workspace")
+    val journal_path = project + "/" + GIT_UPDATE_JOURNAL
+    if not path_entry_present(journal_path)?: return Ok(GitUpdateRecoveryResult.NoPendingUpdate)
+    _git_update_require_sync(project)?
+    val envelope = file_read_regular_no_follow_bounded_bytes(journal_path, GIT_UPDATE_JOURNAL_MAX)?
+    val journal = _git_update_decode_journal(envelope)?
+    val lock_bytes = _git_update_read_lock(project)?
+    val digest = package_bytes_sha256(lock_bytes)?
+    val decision = _git_update_recovery_decision(journal, digest)?
+    val target = if decision == GitUpdateRecoveryResult.RestoredOldView: journal.old_target else: journal.new_target
+    val commit = if decision == GitUpdateRecoveryResult.RestoredOldView: journal.old_commit else: journal.new_commit
+    val prior_target = if decision == GitUpdateRecoveryResult.RestoredOldView: journal.new_target else: journal.old_target
+    val prior_commit = if decision == GitUpdateRecoveryResult.RestoredOldView: journal.new_commit else: journal.old_commit
+    val lock = parse_lock(validated_utf8_bytes_to_text_linear(lock_bytes)?)?
+    val entry = match lock.find_entry(journal.alias):
+        case Some(value): value
+        case None: return Err("Git update recovery requires the journal's lock entry")
+    if entry.source_type != "git" or entry.git_url != journal.source or entry.git_commit != commit:
+        return Err("Git update recovery lock entry differs from its witness")
+    _git_update_verified_target(target, journal.source, commit)?
+    val packages = project + "/packages"
+    val view = packages + "/" + journal.alias
+    if not package_link_matches(view, target):
+        if not package_link_matches(view, prior_target):
+            return Err("Git update recovery refuses an unknown package view")
+        _git_update_verified_target(prior_target, journal.source, prior_commit)?
+        if not create_package_link(packages, journal.alias, target, prior_target):
+            return Err("Cannot recover Git update view. Preserve the journal")
+    _git_update_require_sync(project)?
+    if not file_delete(journal_path) or not directory_fsync(project):
+        return Err("Git update view matches its lock. Journal cleanup needs recovery")
+    Ok(decision)
+
+fn _git_update_rollback(project: text, reason: text) -> Result<GitUpdateTransactionResult, text>:
+    match recover_git_update_under_writer_lock(project):
+        case Ok(GitUpdateRecoveryResult.RestoredOldView):
+            Err(reason + ". Previous Git view and lock restored")
+        case Ok(GitUpdateRecoveryResult.CompletedNewView):
+            Ok(GitUpdateTransactionResult.Updated)
+        case Ok(GitUpdateRecoveryResult.NoPendingUpdate):
+            Err(reason + ". Git update journal disappeared")
+        case Err(recovery):
+            Err(reason + ". Git update needs recovery. " + recovery)
+
+fn _git_update_check_inputs(project: text, manifest: [u8], lock: [u8]) -> Result<(), text>:
+    if _git_update_read_lock(project)? != lock or
+            file_read_regular_no_follow_bounded_bytes(project + "/package.sdn", 1048576)? != manifest:
+        return Err("Workspace manifest or lock changed during Git update")
+    Ok(())
+
+fn _git_update_commit(project: text, plan: GitUpdateResolutionPlan, old_target: text) -> Result<GitUpdateTransactionResult, text>:
+    val replacement = plan.replacements[0]
+    val prior = replacement.prior
+    val candidate = replacement.candidate
+    val packages = project + "/packages"
+    val view = packages + "/" + prior.name
+    val old_lock = text_to_bytes_linear(plan.inputs.lock_source)
+    val new_lock = text_to_bytes_linear(plan.proposed_lock_source)
+    val manifest = text_to_bytes_linear(plan.inputs.manifest_source)
+    _git_update_check_inputs(project, manifest, old_lock)?
+    _git_update_verified_target(old_target, prior.git_url, prior.git_commit)?
+    if not package_link_matches(view, old_target): return Err("Git update view changed during resolution")
+    if candidate.git_commit == prior.git_commit: return Ok(GitUpdateTransactionResult.Unchanged)
+    val new_target = file_canonicalize(candidate.cache_path) ?? ""
+    _git_update_verified_target(new_target, prior.git_url, candidate.git_commit)?
+    val journal = GitUpdateJournal(alias: prior.name, source: prior.git_url, old_commit: prior.git_commit,
+        new_commit: candidate.git_commit, old_target: old_target, new_target: new_target,
+        old_lock_sha256: package_bytes_sha256(old_lock)?, new_lock_sha256: package_bytes_sha256(new_lock)?)
+    val envelope = _git_update_encode_journal(journal)
+    _git_update_decode_journal(envelope)?
+    if not publish_package_bytes_noreplace(project, GIT_UPDATE_JOURNAL, envelope)?:
+        return Err("An existing Git update journal needs recovery")
+    if not directory_fsync(project): return Err("Unable to sync Git update journal. Recover before writing")
+    if not create_package_link(packages, prior.name, new_target, old_target) or not directory_fsync(packages):
+        return _git_update_rollback(project, "Cannot publish and sync Git update view")
+    match _git_update_check_inputs(project, manifest, old_lock):
+        case Ok(_): ()
+        case Err(reason): return _git_update_rollback(project, reason)
+    if not file_write_bytes_under_root(project, "package.lock.sdn", new_lock):
+        return _git_update_rollback(project, "Cannot publish Git update lock")
+    match recover_git_update_under_writer_lock(project):
+        case Ok(GitUpdateRecoveryResult.CompletedNewView): Ok(GitUpdateTransactionResult.Updated)
+        case Ok(_): Ok(GitUpdateTransactionResult.CommittedNeedsRecovery("Git update commit state changed unexpectedly"))
+        case Err(reason): Ok(GitUpdateTransactionResult.CommittedNeedsRecovery(reason))
+
+fn _git_update_snapshot(project: text, alias: text, dev: GitUpdateDevSelection, mode: GitUpdateMode) -> Result<GitUpdateInputs, text>:
+    val manifest = file_read_regular_no_follow_bounded(project + "/package.sdn", 1048576)?
+    val lock = file_read_regular_no_follow_bounded(project + "/package.lock.sdn", 4194304)?
+    prepare_git_update_inputs(manifest, lock, [alias], dev, mode)
+
+fn _update_workspace_git_alias_locked(project: text, alias: text,
+        dev: GitUpdateDevSelection, mode: GitUpdateMode) -> Result<GitUpdateTransactionResult, text>:
+    recover_git_update_under_writer_lock(project)?
+    val inputs = _git_update_snapshot(project, alias, dev, mode)?
+    val prior = match inputs.prior_lock.find_entry(alias):
+        case Some(value): value
+        case None: return Err("Git update requires an existing locked view")
+    val view = project + "/packages/" + alias
+    val old_target = file_canonicalize(view) ?? ""
+    if not package_link_matches(view, old_target): return Err("Git update requires an existing owned package symlink")
+    _git_update_verified_target(old_target, prior.git_url, prior.git_commit)?
+    _git_update_commit(project, resolve_git_update_plan(inputs)?, old_target)
+
+fn _git_update_writer_lock(project: text) -> Result<i64, text>:
+    val lock_path = project + "/package.lock.sdn.view-writer"
+    if path_entry_present(lock_path)? and not file_is_regular_no_follow(lock_path):
+        return Err("Package writer lock is not a real regular file")
+    val lock = file_lock(lock_path, 10)
+    if lock < 0: return Err("Cannot acquire package view writer lock")
+    Ok(lock)
+
+# An explicit recovery invocation does not resolve versions, fetch, or mutate
+# manifests. A present journal must survive all evidence failures.
+pub fn recover_workspace_git_update(project: text) -> Result<GitUpdateRecoveryResult, text>:
+    if not is_absolute_path(project) or not dir_is_real_no_follow(project):
+        return Err("Git update recovery requires an absolute real workspace")
+    # No journal is a read-only no-op. An update beginning after this absence
+    # observation becomes the next transaction and can be recovered separately.
+    if not path_entry_present(project + "/" + GIT_UPDATE_JOURNAL)?:
+        return Ok(GitUpdateRecoveryResult.NoPendingUpdate)
+    _git_update_real_roots(project)?
+    val lock = _git_update_writer_lock(project)?
+    val outcome = recover_git_update_under_writer_lock(project)
+    if not file_unlock(lock):
+        match outcome:
+            case Ok(_): return Err("Package recovery finished but writer lock release failed")
+            case Err(reason): return Err(reason + ". Package writer lock release failed")
+    outcome
+
+pub fn update_workspace_git_alias(project: text, alias: text,
+        dev: GitUpdateDevSelection, mode: GitUpdateMode) -> Result<GitUpdateTransactionResult, text>:
+    if mode != GitUpdateMode.FollowBranches: return Err("Git update requires explicit online branch resolution")
+    if not valid_package_view_name(alias): return Err("Invalid Git update alias")
+    if not is_absolute_path(project) or not dir_is_real_no_follow(project):
+        return Err("Git update requires an absolute real workspace")
+    _git_update_require_sync(project)?
+    if not path_entry_present(project + "/" + GIT_UPDATE_JOURNAL)?:
+        _git_update_snapshot(project, alias, dev, mode)?
+    val lock = _git_update_writer_lock(project)?
+    val outcome = _update_workspace_git_alias_locked(project, alias, dev, mode)
+    if not file_unlock(lock):
+        match outcome:
+            case Ok(GitUpdateTransactionResult.Updated):
+                return Ok(GitUpdateTransactionResult.CommittedNeedsRecovery("Package writer lock release failed"))
+            case Ok(GitUpdateTransactionResult.CommittedNeedsRecovery(reason)):
+                return Ok(GitUpdateTransactionResult.CommittedNeedsRecovery(reason + ". Package writer lock release failed"))
+            case Ok(_): return Err("Package writer lock release failed after an unchanged Git update")
+            case Err(reason): return Err(reason + ". Package writer lock release failed")
+    outcome

@@ -1,0 +1,236 @@
+"""
+# One invoker interface for compile units: process or in-process
+
+## Purpose and audience
+Purpose: A per-file compile unit can run in a child process or inside the
+current process on a scheduler fiber. Callers must not care which: they are
+written once against one interface, `CompileInvoker`. This manual states that
+interface's contract, shows the in-process implementation `FiberInvoker`, and
+shows the per-file worker loop giving the same verdict under either.
+Audience: build-runner and compiler-driver engineers.
+
+## What the reader can rely on
+- `spawn(task)` returns a handle. An invoker that runs a unit to its end
+  (the process lane) returns it Finished with the unit's exit code. The
+  in-process `FiberInvoker` returns it Spawned: nothing has run yet.
+- `compile_unit_fiber_step_v1` is the step of the fiber that carries a unit:
+  it runs a Spawned unit in this process and ends the fiber.
+- `await_unit(handle)` gives the unit's final state. A Spawned unit awaited by
+  a synchronous caller runs at once; a Finished unit is not run again.
+- `cancel(handle)` abandons a unit that has not run; it then never runs. A
+  Finished unit keeps its result.
+- `compile_unit_future_v1(handle)` is pending while the unit is Spawned and
+  resolved once it finished or was cancelled.
+- The per-file worker loop ends with the same exit code and seals the same
+  ledger row under the in-process invoker as under a run-to-end invoker.
+
+## Compatibility and limitations
+Design step: section 19, row S2-1 (requirement R05, one invoker interface), of
+doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md.
+Plan: doc/03_plan/compiler/cache/pseudo_immutable_cache_impl_plan.md.
+Concurrency rule: doc/04_architecture/language/concurrency/concurrency_architecture.md
+(a handle is a value; the fiber that carries a unit is its only writer).
+`CompileInvoker` is the per-file lane's existing worker role under its design
+name, with spawn, await and cancel added; the process invoker of the native
+build is unchanged. The unit body here is a stand-in that writes the ledger
+rows a real unit writes. No in-process body for the native per-file lane
+exists yet, because parser state is still per process.
+"""
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, file_exists, file_read, file_write}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
+use std.common.task_runner.fiber_scheduler.{FIBER_STEP_DONE, fiber_sched_new, fiber_sched_submit, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_all_done}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_drained_path_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker, CompileUnitTaskV1,
+    CompileUnitExitV1, CompileUnitStateV1, CompileUnitHandleV1, native_file_worker_error_reason_read_v1}
+use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_worker_loop_v1}
+use compiler.driver.driver_build.compile_invoker_v1.{FiberInvoker, fiber_invoker_v1,
+    compile_unit_fiber_step_v1, compile_unit_future_v1}
+
+# Exit code of a unit that compiled its modules.
+val UNIT_OK: i64 = 0
+# Exit code of a unit whose process crashed.
+val UNIT_CRASHED: i64 = -1
+# Exit code the stand-in unit body of the handle scenarios returns.
+val STAND_IN_EXIT: i64 = 7
+# Exit codes of the worker loop.
+val LOOP_OK: i64 = 0
+val LOOP_FAILED: i64 = 1
+# The worker's owner name in the ledgers.
+val WORKER_OWNER: text = "0/2"
+# The one module the stand-in unit compiles.
+val MODULE_PATH: text = "a.spl"
+
+fn fresh_dir(name: text) -> text:
+    val root = "build/test_tmp/compile_invoker_{name}_{getpid()}_{time_now_unix_micros()}"
+    val _made = dir_create_all(root)
+    root
+
+fn state_name(state: CompileUnitStateV1) -> text:
+    match state:
+        case CompileUnitStateV1.Spawned: "spawned"
+        case CompileUnitStateV1.Finished(exit): "finished:{exit.code}"
+        case CompileUnitStateV1.Cancelled: "cancelled"
+
+# Stand-in unit body for the handle scenarios: records each run in `log_path`
+# and exits with STAND_IN_EXIT.
+fn logged_unit(log_path: text, task: CompileUnitTaskV1) -> CompileUnitExitV1:
+    val before = if file_exists(log_path): file_read(log_path) else: ""
+    val _logged = file_write(log_path, before + task.hir_owner + "\n")
+    CompileUnitExitV1(code: STAND_IN_EXIT)
+
+fn runs_of(log_path: text) -> i64:
+    if not file_exists(log_path):
+        return 0
+    file_read(log_path).split("\n").len() - 1
+
+# Stand-in unit body for the worker loop: the first unit claims MODULE_PATH and
+# passes it; the next unit finds nothing left and writes the drained proof.
+fn ledger_unit(hir_queue: text, crash: bool, task: CompileUnitTaskV1) -> CompileUnitExitV1:
+    if file_exists("{hir_queue}/{sha256_text(MODULE_PATH)}.claim"):
+        val _drained = file_write(worker_unit_drained_path_v1(hir_queue, task.hir_owner), task.hir_owner)
+        return CompileUnitExitV1(code: UNIT_OK)
+    val _claimed = hir_shard_recovery_claim(hir_queue, task.hir_owner, MODULE_PATH, "k")
+    if crash:
+        return CompileUnitExitV1(code: UNIT_CRASHED)
+    val _passed = hir_shard_recovery_terminal(hir_queue, task.hir_owner, MODULE_PATH, "PASS", true)
+    CompileUnitExitV1(code: UNIT_OK)
+
+# An invoker with only the run-to-end role, like the process invoker: it keeps
+# the interface defaults for spawn, await_unit and cancel.
+struct RunToEndInvoker:
+    hir_queue: text
+    crash: bool
+    log_path: text
+
+impl CompileInvoker for RunToEndInvoker:
+    fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        val task = CompileUnitTaskV1(hir_owner: hir_owner, mir_owner: mir_owner)
+        if self.log_path != "":
+            return logged_unit(self.log_path, task).code
+        ledger_unit(self.hir_queue, self.crash, task).code
+
+fn logging_fiber_invoker(log_path: text) -> FiberInvoker:
+    fiber_invoker_v1(\task: logged_unit(log_path, task))
+
+fn ledger_fiber_invoker(hir_queue: text, crash: bool) -> FiberInvoker:
+    fiber_invoker_v1(\task: ledger_unit(hir_queue, crash, task))
+
+fn stand_in_task() -> CompileUnitTaskV1:
+    CompileUnitTaskV1(hir_owner: "unit~h0", mir_owner: "unit-m0")
+
+# First line of the module's terminal ledger row (its sealed status).
+fn sealed_status(hir_queue: text) -> text:
+    file_read("{hir_queue}/{sha256_text(MODULE_PATH)}.terminal").split("\n")[0]
+
+describe "Worker loop written once against the invoker interface":
+    # @manual_section("The same loop under both invokers")
+    context "when the unit compiles its module":
+        it "the loop ends with the same exit code and sealed row under the in-process invoker":
+            step("Run the worker loop with a run-to-end invoker")
+            val process_root = fresh_dir("loop_process")
+            expect(dir_create_all(process_root + "/hir")).to_equal(true)
+            expect(dir_create_all(process_root + "/mir")).to_equal(true)
+            val process_code = native_file_unit_worker_loop_v1(
+                RunToEndInvoker(hir_queue: process_root + "/hir", crash: false, log_path: ""),
+                WORKER_OWNER, process_root + "/mir", process_root + "/hir")
+            step("Run the same loop with the in-process invoker and the same unit body")
+            val fiber_root = fresh_dir("loop_fiber")
+            expect(dir_create_all(fiber_root + "/hir")).to_equal(true)
+            expect(dir_create_all(fiber_root + "/mir")).to_equal(true)
+            val fiber_code = native_file_unit_worker_loop_v1(
+                ledger_fiber_invoker(fiber_root + "/hir", false),
+                WORKER_OWNER, fiber_root + "/mir", fiber_root + "/hir")
+            step("Observe the same loop exit code and the same sealed status for the module")
+            expect(process_code).to_equal(LOOP_OK)
+            expect(fiber_code).to_equal(process_code)
+            expect(sealed_status(fiber_root + "/hir")).to_equal(sealed_status(process_root + "/hir"))
+            expect(sealed_status(fiber_root + "/hir")).to_equal("PASS")
+
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when the in-process unit crashes":
+        it "fails the worker and records the crash, as it does for a crashed child":
+            step("Run the worker loop with an in-process unit that returns the crash code")
+            val root = fresh_dir("loop_crash")
+            expect(dir_create_all(root + "/hir")).to_equal(true)
+            expect(dir_create_all(root + "/mir")).to_equal(true)
+            val code = native_file_unit_worker_loop_v1(ledger_fiber_invoker(root + "/hir", true),
+                WORKER_OWNER, root + "/mir", root + "/hir")
+            expect(code).to_equal(LOOP_FAILED)
+            expect(sealed_status(root + "/hir")).to_equal("CRASH")
+            expect(native_file_worker_error_reason_read_v1(root + "/mir", WORKER_OWNER)).to_contain("unit exit={UNIT_CRASHED}")
+
+describe "Unit handles":
+    # @manual_section("Spawning and awaiting a unit")
+    context "when a run-to-end invoker spawns a unit":
+        it "the unit has run once and the handle is finished with its exit code":
+            step("Spawn a unit through an invoker that has only the run-to-end role")
+            val log = fresh_dir("eager") + "/runs.log"
+            val invoker = RunToEndInvoker(hir_queue: "", crash: false, log_path: log)
+            val handle = invoker.spawn(stand_in_task())
+            expect(runs_of(log)).to_equal(1)  # oracle: spawn ran the unit once
+            expect(state_name(handle.state)).to_equal("finished:{STAND_IN_EXIT}")
+            step("Awaiting the finished unit gives the same result without running it again")
+            expect(state_name(invoker.await_unit(handle))).to_equal("finished:{STAND_IN_EXIT}")
+            expect(runs_of(log)).to_equal(1)  # oracle: still one run
+            expect(compile_unit_future_v1(handle).is_ready()).to_equal(true)
+
+    context "when the in-process invoker spawns a unit":
+        it "nothing runs until the fiber that carries the unit is stepped":
+            step("Spawn a unit through the in-process invoker")
+            val log = fresh_dir("deferred") + "/runs.log"
+            val invoker = logging_fiber_invoker(log)
+            val handle = invoker.spawn(stand_in_task())
+            expect(state_name(handle.state)).to_equal("spawned")
+            expect(runs_of(log)).to_equal(0)  # oracle: nothing has run
+            expect(compile_unit_future_v1(handle).is_ready()).to_equal(false)
+            step("Admit one fiber for the unit and step it")
+            var sched = fiber_sched_new([0], 100)
+            sched = fiber_sched_submit(sched, 10)
+            sched = fiber_sched_admit(sched)
+            val picked = fiber_sched_pick(sched, 0)
+            val stepped = compile_unit_fiber_step_v1(invoker, handle)
+            sched = fiber_sched_complete(picked.sched, 0, picked.fiber, stepped.step)
+            step("Observe that the unit ran once in this process and the fiber is done")
+            expect(stepped.step.kind).to_equal(FIBER_STEP_DONE)
+            expect(runs_of(log)).to_equal(1)  # oracle: the step ran the unit once
+            expect(state_name(stepped.handle.state)).to_equal("finished:{STAND_IN_EXIT}")
+            expect(compile_unit_future_v1(stepped.handle).is_ready()).to_equal(true)
+            expect(fiber_sched_all_done(sched)).to_equal(true)
+
+        it "a synchronous caller that awaits a spawned unit runs it at once":
+            step("Spawn through the in-process invoker, then await without a fiber")
+            val log = fresh_dir("sync_await") + "/runs.log"
+            val invoker = logging_fiber_invoker(log)
+            val handle = invoker.spawn(stand_in_task())
+            expect(state_name(invoker.await_unit(handle))).to_equal("finished:{STAND_IN_EXIT}")
+            expect(runs_of(log)).to_equal(1)  # oracle: the await ran the unit once
+
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when a spawned unit is cancelled before it runs":
+        it "rejects running it: await and the fiber step both leave it cancelled":
+            step("Spawn through the in-process invoker and cancel")
+            val log = fresh_dir("cancel") + "/runs.log"
+            val invoker = logging_fiber_invoker(log)
+            val cancelled = invoker.cancel(invoker.spawn(stand_in_task()))
+            expect(state_name(cancelled.state)).to_equal("cancelled")
+            step("Await it and step its fiber")
+            expect(state_name(invoker.await_unit(cancelled))).to_equal("cancelled")
+            val stepped = compile_unit_fiber_step_v1(invoker, cancelled)
+            expect(state_name(stepped.handle.state)).to_equal("cancelled")
+            expect(stepped.step.kind).to_equal(FIBER_STEP_DONE)
+            step("Observe that the unit never ran and its Future is resolved")
+            expect(runs_of(log)).to_equal(0)  # oracle: a cancelled unit never runs
+            expect(compile_unit_future_v1(cancelled).is_ready()).to_equal(true)
+
+    context "when a finished unit is cancelled":
+        it "fails to cancel: the unit keeps its result":
+            step("Spawn through a run-to-end invoker, then cancel the finished handle")
+            val log = fresh_dir("cancel_finished") + "/runs.log"
+            val invoker = RunToEndInvoker(hir_queue: "", crash: false, log_path: log)
+            val kept = invoker.cancel(invoker.spawn(stand_in_task()))
+            expect(state_name(kept.state)).to_equal("finished:{STAND_IN_EXIT}")

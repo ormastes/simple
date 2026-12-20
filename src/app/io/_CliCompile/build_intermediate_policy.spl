@@ -1,0 +1,89 @@
+use app.io.file_ops.{file_exists, file_modified_time, file_remove}
+use app.io.time_ops.{current_time_unix}
+use std.io_runtime.{platform_name}
+
+extern fn rt_dir_list(path: text) -> [text]?
+
+const NATIVE_BUILD_STALE_INTERMEDIATE_AGE_SECONDS: i64 = 86400
+
+pub fn native_build_output_parent(path: text) -> text:
+    native_build_output_parent_for_platform(path, platform_name() == "windows")
+
+pub fn native_build_output_parent_for_platform(path: text, windows: bool) -> text:
+    val normalized = if windows: path.replace("\\", "/") else: path
+    val slash = normalized.rfind("/")
+    if slash == 0:
+        return "/"
+    if windows and slash == 2 and normalized.substring(1, 2) == ":":
+        return normalized.substring(0, 3)
+    if slash > 0:
+        normalized.substring(0, slash)
+    else:
+        "."
+
+pub fn native_build_output_name(path: text) -> text:
+    native_build_output_name_for_platform(path, platform_name() == "windows")
+
+pub fn native_build_output_name_for_platform(path: text, windows: bool) -> text:
+    val normalized = if windows: path.replace("\\", "/") else: path
+    val slash = normalized.rfind("/")
+    if slash >= 0:
+        normalized.substring(slash + 1)
+    else:
+        normalized
+
+pub fn native_build_intermediate_name(output_name: text, pid: i64, micros: i64) -> text:
+    "{output_name}.simple-native-build-{pid}-{micros}.tmp"
+
+pub fn native_build_join_output_parent(parent: text, name: text) -> text:
+    if parent.ends_with("/"): parent + name else: parent + "/" + name
+
+pub fn native_build_is_managed_intermediate(entry: text, output_name: text) -> bool:
+    val prefix = output_name + ".simple-native-build-"
+    if not entry.starts_with(prefix) or not entry.ends_with(".tmp"):
+        return false
+    val fields = entry.slice(prefix.byte_len(), entry.byte_len() - 4).split("-")
+    if fields.len() != 2:
+        return false
+    # Only canonical names emitted by the compiler are eligible for removal.
+    val pid = fields[0].to_int() ?? -1
+    val micros = fields[1].to_int() ?? -1
+    pid >= 0 and micros >= 0 and entry == native_build_intermediate_name(output_name, pid, micros)
+
+pub fn native_build_intermediate_is_stale(
+    entry: text, output_name: text, modified_seconds: i64, now_seconds: i64
+) -> bool:
+    native_build_is_managed_intermediate(entry, output_name) and modified_seconds > 0 and
+        modified_seconds <= now_seconds - NATIVE_BUILD_STALE_INTERMEDIATE_AGE_SECONDS
+
+pub fn native_build_stale_intermediate_paths(output: text, now_seconds: i64) -> [text]:
+    val parent = native_build_output_parent(output)
+    val output_name = native_build_output_name(output)
+    var paths: [text] = []
+    val entries_opt = rt_dir_list(parent)
+    if entries_opt == nil:
+        # Unreadable output parent: nothing can be proven stale.
+        return paths
+    for entry in entries_opt.unwrap():
+        if native_build_is_managed_intermediate(entry, output_name):
+            val path = if parent == ".": entry else: native_build_join_output_parent(parent, entry)
+            val modified = file_modified_time(path)
+            if native_build_intermediate_is_stale(
+                entry, output_name, modified, now_seconds):
+                paths.push(path)
+    paths
+
+pub fn native_build_cleanup_stale_intermediates(output: text) -> Result<[text], text>:
+    var removed: [text] = []
+    for path in native_build_stale_intermediate_paths(output, current_time_unix()):
+        if file_exists(path) and not file_remove(path):
+            return Err("could not remove stale native-build intermediate {path}")
+        removed.push(path)
+    Ok(removed)
+
+pub fn native_build_finish_intermediate(path: text, keep: bool, print_path: bool) -> bool:
+    if keep:
+        if print_path:
+            eprint("[native-build] retained intermediate: {path}")
+        return true
+    not file_exists(path) or file_remove(path)

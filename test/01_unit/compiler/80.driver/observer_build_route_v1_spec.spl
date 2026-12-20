@@ -1,0 +1,268 @@
+"""Wave 0 observer build route, shared LLVM-XRay plugin policy, and XrayBackendV1 constructors."""
+use std.spec.*
+use std.common.trace.observer_contract_v1.*
+use std.common.trace.observer_build_route_v1.*
+use std.nogc_sync_mut.trace.xray_llvm_adapter_v1.{XrayLlvmLeafV1, XRAY_LLVM_STATUS_SUCCESS_V1, XRAY_LLVM_STATUS_INVALID_ID_V1}
+use std.nogc_sync_mut.trace.xray_win_flag_leaf_v1.{XrayWinFlagLeafV1, XrayWinModulePortV1, XRAY_WIN_DESCRIPTOR_SYMBOL_V1, XRAY_WIN_NAMES_SYMBOL_V1, XRAY_WIN_HOOK_SYMBOL_V1, XRAY_WIN_RING_SYMBOL_V1}
+use std.nogc_sync_mut.trace.xray_spy_v1.{XrayBackendV1, XraySpyV1}
+use std.nogc_sync_mut.trace.observer_native_channel_v1.{trace_native_channel_close_v1}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_ptr_write_i64, rt_ptr_write_u8}
+use compiler.driver.driver_xray_llvm_link.{
+    xray_llvm_target_is_bsd_v1,
+    xray_llvm_link_needed_v1,
+    xray_llvm_link_needed_for_plugin_v1,
+    xray_llvm_route_link_needed_v1,
+    xray_llvm_link_libraries_for_target_v1
+}
+
+class StubLlvmLeaf:
+    slots: [i64]
+    kind: TraceBackendV1
+
+impl XrayLlvmLeafV1 for StubLlvmLeaf:
+    fn sled_kind() -> TraceBackendV1:
+        self.kind
+    fn max_function_id() -> i64:
+        self.slots.len()
+    me install(arena: i64, generation: u64, context: u64, module_instance: u64) -> i64:
+        1
+    me patch_function(id: i64) -> i64:
+        if id < 1 or id > self.slots.len(): return XRAY_LLVM_STATUS_INVALID_ID_V1
+        self.slots[id - 1] = 1
+        XRAY_LLVM_STATUS_SUCCESS_V1
+    me unpatch_function(id: i64) -> i64:
+        if id < 1 or id > self.slots.len(): return XRAY_LLVM_STATUS_INVALID_ID_V1
+        self.slots[id - 1] = 0
+        XRAY_LLVM_STATUS_SUCCESS_V1
+    me close(arena: i64) -> i64:
+        unsafe(capabilities: [ffi]): trace_native_channel_close_v1(arena)
+
+class StubWinPort:
+    descriptor: i64
+    names: i64
+    hook: i64
+    ring: i64
+
+impl XrayWinModulePortV1 for StubWinPort:
+    fn symbol(name: text) -> i64:
+        if name == XRAY_WIN_DESCRIPTOR_SYMBOL_V1: return self.descriptor
+        if name == XRAY_WIN_NAMES_SYMBOL_V1: return self.names
+        if name == XRAY_WIN_HOOK_SYMBOL_V1: return self.hook
+        if name == XRAY_WIN_RING_SYMBOL_V1: return self.ring
+        0
+    fn handler_address() -> i64:
+        0
+
+fn make_stub_win_port() -> StubWinPort:
+    val descriptor = rt_alloc(16)
+    val names = rt_alloc(16)
+    val hook = rt_alloc(8)
+    val ring = rt_alloc(56)
+    val slot = rt_alloc(8)
+    val cname = rt_alloc(8)
+    unsafe(capabilities: [ffi]):
+        rt_ptr_write_u8(cname, 0, 102)
+        rt_ptr_write_u8(cname, 1, 0)
+        rt_ptr_write_u8(slot, 0, 0)
+        rt_ptr_write_i64(descriptor, 0, 1)
+        rt_ptr_write_i64(descriptor, 8, slot)
+        rt_ptr_write_i64(names, 0, 1)
+        rt_ptr_write_i64(names, 8, cname)
+        rt_ptr_write_i64(hook, 0, 0)
+        rt_ptr_write_i64(ring, 0, 1)
+        for i in 0..6:
+            rt_ptr_write_i64(ring, 8 + i * 8, 0)
+    StubWinPort(descriptor: descriptor, names: names, hook: hook, ring: ring)
+
+describe "Wave 0 TraceBuildRouteKindV1 frozen variants and P3/P4a/P4b route resolver":
+    it "exposes all 7 frozen TraceBuildRouteKindV1 variants":
+        val variants = [
+            TraceBuildRouteKindV1.Off,
+            TraceBuildRouteKindV1.LinuxLlvmCandidate,
+            TraceBuildRouteKindV1.LinuxSimpleCandidate,
+            TraceBuildRouteKindV1.WindowsLlvmFlagGuardCandidate,
+            TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate,
+            TraceBuildRouteKindV1.BsdLlvmFlagGuardCandidate,
+            TraceBuildRouteKindV1.SimpleOsBmSpyCandidate
+        ]
+        expect(variants.len()).to_equal(7)
+        expect(variants[0]).to_equal(TraceBuildRouteKindV1.Off)
+        expect(variants[1]).to_equal(TraceBuildRouteKindV1.LinuxLlvmCandidate)
+        expect(variants[2]).to_equal(TraceBuildRouteKindV1.LinuxSimpleCandidate)
+        expect(variants[3]).to_equal(TraceBuildRouteKindV1.WindowsLlvmFlagGuardCandidate)
+        expect(variants[4]).to_equal(TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate)
+        expect(variants[5]).to_equal(TraceBuildRouteKindV1.BsdLlvmFlagGuardCandidate)
+        expect(variants[6]).to_equal(TraceBuildRouteKindV1.SimpleOsBmSpyCandidate)
+
+    it "resolves P3 static host + spy debug across Linux, Windows, Darwin, BSD, and SimpleOS":
+        val linux_llvm = observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P3, "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "llvm", false, false, true).unwrap()
+        expect(linux_llvm.kind).to_equal(TraceBuildRouteKindV1.LinuxLlvmCandidate)
+        expect(linux_llvm.xray_enabled).to_equal(true)
+        expect(linux_llvm.llvm_compile_flags.contains("-fxray-instrument")).to_equal(true)
+        expect(linux_llvm.link_libraries.contains("dl")).to_equal(true)
+
+        val linux_simple = observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P3, "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "native", false, false, true).unwrap()
+        expect(linux_simple.kind).to_equal(TraceBuildRouteKindV1.LinuxSimpleCandidate)
+        expect(linux_simple.backend).to_equal(TraceBackendV1.Simple)
+        expect(linux_simple.llvm_compile_flags).to_equal([])
+
+        val linux_musl = observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P3, "x86_64-unknown-linux-musl", "x86_64-unknown-linux-musl", "llvm", false, false, true).unwrap()
+        expect(linux_musl.kind).to_equal(TraceBuildRouteKindV1.LinuxLlvmCandidate)
+        expect(linux_musl.link_libraries.contains("dl")).to_equal(false)
+
+        val linux_rv = observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P3, "riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu", "llvm", false, false, true).unwrap()
+        expect(linux_rv.kind).to_equal(TraceBuildRouteKindV1.LinuxLlvmCandidate)
+
+        for win in ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc", "aarch64-pc-windows-gnu", "aarch64-pc-windows-msvc"]:
+            val w_route = observer_resolve_phase_build_route_v1(
+                ObserverBuildPhaseV1.P3, win, win, "llvm", false, false, true).unwrap()
+            expect(w_route.kind).to_equal(TraceBuildRouteKindV1.WindowsLlvmFlagGuardCandidate)
+            expect(w_route.llvm_compile_flags).to_equal([])
+
+        for mac in ["aarch64-apple-darwin", "arm64-apple-darwin", "x86_64-apple-darwin", "aarch64-apple-macosx14.0", "arm64-apple-darwin23.0"]:
+            expect(observer_target_os_family_v1(mac)).to_equal("darwin")
+            val d_route = observer_resolve_phase_build_route_v1(
+                ObserverBuildPhaseV1.P3, mac, mac, "llvm", false, false, true).unwrap()
+            expect(d_route.kind).to_equal(TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate)
+            expect(d_route.runtime_c_source).to_equal("src/runtime/xray/xray_llvm_runtime_darwin.c")
+        for bad_mac in ["aarch64-apple-macosx14.", "aarch64-apple-macosx14..0", "x86_64-apple-darwin-windows"]:
+            expect(observer_target_os_family_v1(bad_mac)).to_equal("")
+            expect(observer_resolve_phase_build_route_v1(
+                ObserverBuildPhaseV1.P3, bad_mac, bad_mac, "llvm", false, false, true).is_err()).to_equal(true)
+
+        for bsd in ["x86_64-unknown-freebsd", "aarch64-unknown-freebsd", "x86_64-unknown-openbsd", "aarch64-unknown-openbsd", "x86_64-unknown-netbsd", "aarch64-unknown-netbsd"]:
+            val b_route = observer_resolve_phase_build_route_v1(
+                ObserverBuildPhaseV1.P3, bsd, bsd, "llvm", false, false, true).unwrap()
+            expect(b_route.kind).to_equal(TraceBuildRouteKindV1.BsdLlvmFlagGuardCandidate)
+            expect(b_route.link_libraries.contains("dl")).to_equal(false)
+            expect(b_route.link_libraries.contains("rt")).to_equal(false)
+            expect(b_route.link_libraries.contains("pthread")).to_equal(true)
+            expect(b_route.runtime_c_source).to_equal("src/runtime/xray/xray_llvm_runtime_bsd.c")
+
+        for sos in ["x86_64-unknown-simpleos", "aarch64-unknown-simpleos", "riscv64gc-unknown-simpleos"]:
+            val s_route = observer_resolve_phase_build_route_v1(
+                ObserverBuildPhaseV1.P3, sos, sos, "llvm", false, false, true).unwrap()
+            expect(s_route.kind).to_equal(TraceBuildRouteKindV1.SimpleOsBmSpyCandidate)
+            expect(s_route.runtime_c_source).to_contain("bm_spy_emitter")
+
+    it "resolves P4a debug CLI and cross-target debug spy backend dynlibs":
+        val p4a_linux_dyn = observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P4a, "x86_64-unknown-linux-gnu", "aarch64-unknown-simpleos", "llvm", false, true, true).unwrap()
+        expect(p4a_linux_dyn.kind).to_equal(TraceBuildRouteKindV1.LinuxLlvmCandidate)
+        expect(p4a_linux_dyn.shared).to_equal(true)
+        expect(p4a_linux_dyn.llvm_compile_flags.contains("-fPIC")).to_equal(true)
+        expect(p4a_linux_dyn.llvm_compile_flags.contains("-fxray-instrument")).to_equal(true)
+
+        val p4a_darwin_dyn = observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P4a, "aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "llvm", false, true, true).unwrap()
+        expect(p4a_darwin_dyn.kind).to_equal(TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate)
+        expect(p4a_darwin_dyn.llvm_compile_flags).to_equal(["-fPIC"])
+
+        val p4a_bsd_dyn = observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P4a, "x86_64-unknown-openbsd", "aarch64-unknown-freebsd", "llvm", false, true, true).unwrap()
+        expect(p4a_bsd_dyn.kind).to_equal(TraceBuildRouteKindV1.BsdLlvmFlagGuardCandidate)
+        expect(p4a_bsd_dyn.link_libraries).to_equal(["pthread", "m"])
+
+    it "enforces P4b release zero-xray invariant and fails closed on conflicts":
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-unknown-freebsd", "riscv64gc-unknown-simpleos"]:
+            val p4b_cli = observer_resolve_phase_build_route_v1(
+                ObserverBuildPhaseV1.P4b, triple, triple, "llvm", true, false, false).unwrap()
+            expect(p4b_cli.kind).to_equal(TraceBuildRouteKindV1.Off)
+            expect(observer_is_release_zero_xray_v1(p4b_cli)).to_equal(true)
+
+            val p4b_dyn = observer_resolve_phase_build_route_v1(
+                ObserverBuildPhaseV1.P4b, triple, "x86_64-unknown-linux-gnu", "llvm", true, true, false).unwrap()
+            expect(p4b_dyn.kind).to_equal(TraceBuildRouteKindV1.Off)
+            expect(observer_is_release_zero_xray_v1(p4b_dyn)).to_equal(true)
+
+            val p4b_conflict = observer_resolve_phase_build_route_v1(
+                ObserverBuildPhaseV1.P4b, triple, triple, "llvm", true, false, true)
+            expect(p4b_conflict.is_err()).to_equal(true)
+            expect(p4b_conflict.unwrap_err()).to_contain("TARGET-PROFILE-E-CONFLICT")
+
+    it "fails closed on unsupported host/target combinations, non-static P3, and invalid backends":
+        expect(observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P3, "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "llvm", false, true, true).is_err()).to_equal(true)
+        expect(observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P3, "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "llvm", false, false, true).is_err()).to_equal(true)
+        expect(observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P3, "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "llvm", true, false, true).is_err()).to_equal(true)
+        expect(observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P3, "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "cranelift", false, false, true).is_err()).to_equal(true)
+        expect(observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P3, "x86_64-pc-windows-msvc", "x86_64-pc-windows-msvc", "native", false, false, true).is_err()).to_equal(true)
+        expect(observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P4a, "", "x86_64-unknown-linux-gnu", "llvm", false, true, true).is_err()).to_equal(true)
+        expect(observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P4a, "wasm32-unknown-unknown", "x86_64-unknown-linux-gnu", "llvm", false, true, true).is_err()).to_equal(true)
+        expect(observer_resolve_phase_build_route_v1(
+            ObserverBuildPhaseV1.P4a, "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "llvm", false, false, false).is_err()).to_equal(true)
+
+describe "Wave 0 driver_xray_llvm_link shared debug-spy policy and BSD libc link":
+    it "lifts shared == true refusal only for debug spy plugins while preserving legacy fail-closed behavior":
+        expect(xray_llvm_link_needed_v1(true, "llvm", "aarch64-unknown-linux-gnu", true).is_err()).to_equal(true)
+        # Darwin dual-mode flag-guard runtime supports Mach-O shared .dylib builds too.
+        expect(xray_llvm_link_needed_v1(true, "llvm", "aarch64-apple-darwin", true).unwrap()).to_equal(true)
+
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "x86_64-unknown-linux-gnu", true, true).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "riscv64gc-unknown-linux-musl", true, true).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "aarch64-apple-darwin", true, true).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "x86_64-pc-windows-msvc", true, true).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "x86_64-unknown-openbsd", true, true).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "riscv64gc-unknown-simpleos", true, true).unwrap()).to_equal(false)
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "aarch64-unknown-linux-gnu", true, false).is_err()).to_equal(true)
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "aarch64-apple-darwin", true, false).is_err()).to_equal(true)
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "x86_64-unknown-openbsd", true, false).is_err()).to_equal(true)
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "x86_64-pc-windows-msvc", true, false).unwrap()).to_equal(false)
+
+        expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", "aarch64-apple-macosx14.0", true, true).unwrap()).to_equal(true)
+        for bad_mac in ["x86_64-apple-darwin-windows", "aarch64-apple-macosx14.", "aarch64-apple-macosx14..0"]:
+            expect(xray_llvm_link_needed_v1(true, "llvm", bad_mac, false).is_err()).to_equal(true)
+            expect(xray_llvm_link_needed_v1(true, "llvm", bad_mac, true).is_err()).to_equal(true)
+            expect(xray_llvm_link_needed_for_plugin_v1(true, "llvm", bad_mac, true, true).is_err()).to_equal(true)
+
+        expect(xray_llvm_route_link_needed_v1(TraceBuildRouteKindV1.Off, true, true).unwrap()).to_equal(false)
+        expect(xray_llvm_route_link_needed_v1(TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate, true, true).unwrap()).to_equal(true)
+        expect(xray_llvm_route_link_needed_v1(TraceBuildRouteKindV1.BsdLlvmFlagGuardCandidate, true, true).unwrap()).to_equal(true)
+        expect(xray_llvm_route_link_needed_v1(TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate, true, false).is_err()).to_equal(true)
+
+    it "links BSD targets through libc without -ldl or -lrt":
+        expect(xray_llvm_target_is_bsd_v1("x86_64-unknown-freebsd")).to_equal(true)
+        expect(xray_llvm_target_is_bsd_v1("aarch64-unknown-openbsd")).to_equal(true)
+        expect(xray_llvm_target_is_bsd_v1("x86_64-unknown-netbsd")).to_equal(true)
+        expect(xray_llvm_target_is_bsd_v1("x86_64-unknown-linux-gnu")).to_equal(false)
+
+        val bsd_libs = xray_llvm_link_libraries_for_target_v1(["custom"], "x86_64-unknown-openbsd")
+        expect(bsd_libs).to_equal(["custom", "pthread", "m"])
+        expect(bsd_libs.contains("dl")).to_equal(false)
+        expect(bsd_libs.contains("rt")).to_equal(false)
+
+describe "Wave 0 XrayBackendV1 constructors (.linux, .windows, .darwin, .bsd)":
+    it "constructs XrayBackendV1 across all four host/platform constructors":
+        val names = ["alpha", "beta"]
+        val linux_backend = XrayBackendV1.linux(StubLlvmLeaf(slots: [0, 0], kind: TraceBackendV1.Llvm), names)
+        expect(linux_backend.edges.site_name(1)).to_equal("alpha")
+        expect(linux_backend.edges.tick_hz()).to_equal(0)
+
+        val darwin_backend = XrayBackendV1.darwin(StubLlvmLeaf(slots: [0, 0], kind: TraceBackendV1.Llvm), names)
+        expect(darwin_backend.edges.site_name(2)).to_equal("beta")
+        expect(darwin_backend.edges.drain()).to_equal(0)
+        expect(darwin_backend.edges.tick_hz()).to_equal(0)
+
+        val bsd_backend = XrayBackendV1.bsd(StubLlvmLeaf(slots: [0, 0], kind: TraceBackendV1.Llvm), names)
+        expect(bsd_backend.edges.site_name(1)).to_equal("alpha")
+        expect(bsd_backend.edges.drain()).to_equal(0)
+        expect(bsd_backend.edges.tick_hz()).to_equal(0)
+
+        val win_leaf = XrayWinFlagLeafV1.bind(make_stub_win_port())
+        val win_backend = XrayBackendV1.windows(win_leaf)
+        expect(win_backend.edges.site_name(1)).to_equal("f")
+
+        var darwin_spy = XraySpyV1.create(darwin_backend, 1u64, 16)
+        expect(darwin_spy.lost()).to_equal(0u64)
+        var bsd_spy = XraySpyV1.create(bsd_backend, 1u64, 16)
+        expect(bsd_spy.lost()).to_equal(0u64)

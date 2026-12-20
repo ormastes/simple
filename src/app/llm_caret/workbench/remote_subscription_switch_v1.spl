@@ -1,0 +1,201 @@
+#![allow(primitive_api)] # Remote subscription table and smux env builder expose timestamps and active flags
+# Caret Remote Multi-Subscription Switcher & Safe POSIX smux Env Command
+#
+# Tracks multiple subscriptions per `(host_id, provider)` with explicit active
+# selection and builds safely single-quoted POSIX `env ...` launch commands for
+# remote `smux` panes without leaking secret values or allowing shell split.
+
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
+    LoginEnvVarV1,
+    LoginEnvPlanV1,
+    subscription_provider_name_v1,
+    subscription_env_plan_v1
+}
+
+pub struct RemoteSubscriptionBindingV1:
+    host_id: text
+    provider: ProviderCliProviderV1
+    sub_id: text
+    profile: SubscriptionProfileV1
+    remote_smux_session: text
+    is_active: bool
+    registered_at_ms: i64
+
+fn _is_valid_host_id(host_id: text) -> bool:
+    if host_id.byte_len() < 1 or host_id.byte_len() > 128 or host_id.starts_with("-"):
+        return false
+    if host_id.contains("..") or host_id.starts_with("."):
+        return false
+    for byte in host_id.bytes():
+        val ok = ((byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or
+            (byte >= 97 and byte <= 122) or byte == 45 or byte == 95 or byte == 46)
+        if not ok:
+            return false
+    true
+
+fn _is_valid_smux_session(session_name: text) -> bool:
+    if session_name.byte_len() < 1 or session_name.byte_len() > 128 or session_name.starts_with("-"):
+        return false
+    for byte in session_name.bytes():
+        if byte <= 32 or byte > 126:
+            return false
+        if byte == 34 or byte == 39 or byte == 92 or byte == 96:
+            return false
+    true
+
+fn _is_safe_arg_bytes(arg: text) -> bool:
+    for byte in arg.bytes():
+        if byte == 0 or byte == 10 or byte == 13:
+            return false
+    true
+
+# Strict POSIX single-quoting: every character inside '...' is literal except ',
+# which is escaped as '\''.
+fn _posix_single_quote(arg: text) -> text:
+    "'" + arg.replace("'", "'\\''") + "'"
+
+pub fn remote_smux_env_command_v1(
+    profile: SubscriptionProfileV1,
+    remote_smux_session: text,
+    extra_args: [text]
+) -> Result<text, text>:
+    if extra_args.len() > 64:
+        return Err("remote-smux-too-many-args")
+    for arg in extra_args:
+        if not _is_safe_arg_bytes(arg):
+            return Err("remote-smux-invalid-arg")
+
+    val plan = subscription_env_plan_v1(profile, true, "")?
+    val resolved_session = if remote_smux_session.trim() != "":
+        remote_smux_session.trim()
+    else:
+        "caret-" + plan.program + "-" + profile.sub_id
+    if not _is_valid_smux_session(resolved_session):
+        return Err("remote-smux-invalid-session")
+
+    var tokens: [text] = ["env"]
+    for entry in plan.env_vars:
+        tokens.push(_posix_single_quote(entry.name + "=" + entry.value))
+    tokens.push(_posix_single_quote("CARET_SUB_ID=" + profile.sub_id))
+    tokens.push(_posix_single_quote("CARET_SUB_PROVIDER=" + plan.program))
+    tokens.push(_posix_single_quote("CARET_SMUX_SESSION=" + resolved_session))
+    tokens.push(_posix_single_quote(plan.program))
+    for arg in extra_args:
+        tokens.push(_posix_single_quote(arg))
+
+    Ok(tokens.join(" "))
+
+pub class RemoteHostSubscriptionTableV1:
+    bindings: [RemoteSubscriptionBindingV1]
+
+    static fn new() -> RemoteHostSubscriptionTableV1:
+        RemoteHostSubscriptionTableV1(bindings: [])
+
+    fn _find_binding_index(self, host_id: text, provider: ProviderCliProviderV1, sub_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.bindings.len():
+            val b = self.bindings[i]
+            if b.host_id == host_id and b.provider == provider and b.sub_id == sub_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _has_active_for(self, host_id: text, provider: ProviderCliProviderV1) -> bool:
+        for b in self.bindings:
+            if b.host_id == host_id and b.provider == provider and b.is_active:
+                return true
+        false
+
+    me register_remote_subscription(
+        host_id: text,
+        profile: SubscriptionProfileV1,
+        remote_smux_session: text,
+        make_active: bool,
+        now_ms: i64
+    ) -> Result<RemoteSubscriptionBindingV1, text>:
+        if now_ms < 0:
+            return Err("remote-sub-invalid-timestamp")
+        if not _is_valid_host_id(host_id):
+            return Err("remote-sub-invalid-host-id")
+        val plan = subscription_env_plan_v1(profile, true, "")?
+        val resolved_session = if remote_smux_session.trim() != "":
+            remote_smux_session.trim()
+        else:
+            "caret-" + plan.program + "-" + profile.sub_id
+        if not _is_valid_smux_session(resolved_session):
+            return Err("remote-smux-invalid-session")
+        if self._find_binding_index(host_id, profile.provider, profile.sub_id) >= 0:
+            return Err("remote-sub-already-registered:" + host_id + ":" + profile.sub_id)
+
+        val should_activate = make_active or not self._has_active_for(host_id, profile.provider)
+        if should_activate:
+            var i: i64 = 0
+            while i < self.bindings.len():
+                var b = self.bindings[i]
+                if b.host_id == host_id and b.provider == profile.provider and b.is_active:
+                    b.is_active = false
+                    self.bindings[i] = b
+                i = i + 1
+
+        val binding = RemoteSubscriptionBindingV1(
+            host_id: host_id,
+            provider: profile.provider,
+            sub_id: profile.sub_id,
+            profile: profile,
+            remote_smux_session: resolved_session,
+            is_active: should_activate,
+            registered_at_ms: now_ms
+        )
+        self.bindings.push(binding)
+        Ok(binding)
+
+    me switch_remote_subscription(
+        host_id: text,
+        provider: ProviderCliProviderV1,
+        sub_id: text
+    ) -> Result<RemoteSubscriptionBindingV1, text>:
+        if not _is_valid_host_id(host_id):
+            return Err("remote-sub-invalid-host-id")
+        val target_idx = self._find_binding_index(host_id, provider, sub_id)
+        if target_idx < 0:
+            return Err("remote-sub-not-found:" + host_id + ":" + sub_id)
+
+        var i: i64 = 0
+        while i < self.bindings.len():
+            var b = self.bindings[i]
+            if b.host_id == host_id and b.provider == provider:
+                b.is_active = (i == target_idx)
+                self.bindings[i] = b
+            i = i + 1
+
+        Ok(self.bindings[target_idx])
+
+    fn active_remote_subscription(
+        self,
+        host_id: text,
+        provider: ProviderCliProviderV1
+    ) -> RemoteSubscriptionBindingV1?:
+        for b in self.bindings:
+            if b.host_id == host_id and b.provider == provider and b.is_active:
+                return Some(b)
+        None
+
+    fn list_remote_subscriptions(
+        self,
+        host_id: text,
+        provider_filter: ProviderCliProviderV1?
+    ) -> [RemoteSubscriptionBindingV1]:
+        var out: [RemoteSubscriptionBindingV1] = []
+        for b in self.bindings:
+            if b.host_id == host_id:
+                match provider_filter:
+                    case None:
+                        out.push(b)
+                    case Some(pf):
+                        if b.provider == pf:
+                            out.push(b)
+        out
+
+export RemoteSubscriptionBindingV1, RemoteHostSubscriptionTableV1, remote_smux_env_command_v1

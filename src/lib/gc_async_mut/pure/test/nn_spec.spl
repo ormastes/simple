@@ -1,0 +1,101 @@
+# Exact regression and adjacent graph contracts for the bounded Linear repair.
+# Runtime execution is pending an admitted self-hosted CLI; no bridge detaches.
+use std.pure.autograd.{Tensor, backward, tensor_sum, tensor_linear}
+use std.pure.nn.{Linear, ReLU, Sigmoid, Tanh, Sequential, count_parameters, zero_grad}
+
+describe "p2_p3_bug_reproduction":
+    it "accepts the original Tensor input and preserves its batch axis":
+        val layer = Linear.create(3, 2, bias: true)
+        assert_equal(layer.weight.shape(), [2, 3])
+        assert_equal(layer.bias.unwrap().shape(), [2])
+        val input = Tensor.from_data([1.0, 2.0, 3.0], [1, 3])
+        val output = layer.forward(input)
+        assert_equal(output.shape(), [1, 2])
+        assert output.value.data[0] > 0.599 and output.value.data[0] < 0.601
+        assert output.value.data[1] > 0.599 and output.value.data[1] < 0.601
+        assert output.requires_grad
+        assert output.inputs.?
+        assert_equal(count_parameters(layer), 8)
+
+    it "backpropagates exact input weight and reduced bias gradients":
+        var layer = Linear.create(3, 2, bias: true)
+        layer.weight = Tensor.from_data([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], requires_grad: true)
+        val input = Tensor.from_data([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], requires_grad: true)
+        val output = layer.forward(input)
+        assert_equal(output.value.data, [14.0, 32.0, 32.0, 77.0])
+        backward(tensor_sum(output))
+        assert_equal(input.grad.unwrap().data, [5.0, 7.0, 9.0, 5.0, 7.0, 9.0])
+        assert_equal(layer.weight.grad.unwrap().shape, [2, 3])
+        assert_equal(layer.weight.grad.unwrap().data, [5.0, 7.0, 9.0, 5.0, 7.0, 9.0])
+        assert_equal(layer.bias.unwrap().grad.unwrap().data, [2.0, 2.0])
+        zero_grad(layer)
+        assert not layer.weight.grad.?
+        assert not layer.bias.unwrap().grad.?
+
+describe "p2_p3_adjacent_regression":
+    it "preserves vector and multiple leading dimensions without bias":
+        var layer = Linear.create(2, 1, bias: false)
+        layer.weight = Tensor.from_data([2.0, 3.0], [1, 2], requires_grad: true)
+        val vector = Tensor.from_data([4.0, 5.0], [2])
+        val vector_output = layer.forward(vector)
+        assert_equal(vector_output.shape(), [1])
+        assert_equal(vector_output.value.data, [23.0])
+        val input = Tensor.from_data([1.0, 2.0, 3.0, 4.0], [1, 2, 2], requires_grad: true)
+        val output = layer.forward(input)
+        assert_equal(output.shape(), [1, 2, 1])
+        assert_equal(output.value.data, [8.0, 18.0])
+        backward(output)
+        assert_equal(input.grad.unwrap().data, [2.0, 3.0, 2.0, 3.0])
+        assert_equal(layer.weight.grad.unwrap().data, [4.0, 6.0])
+        val parameters = layer.parameters()
+        assert_equal(parameters.len(), 1)
+
+    it "retains the graph through Sequential and rejects negative ReLU gradients":
+        var layer = Linear.create(1, 1, bias: true)
+        layer.weight = Tensor.from_data([2.0], [1, 1], requires_grad: true)
+        val model = Sequential.create([layer, ReLU.create()])
+        val input = Tensor.from_data([-1.0, 1.0], [2, 1], requires_grad: true)
+        val output = model.forward(input)
+        assert_equal(output.value.data, [0.0, 2.0])
+        backward(output)
+        assert_equal(input.grad.unwrap().data, [0.0, 2.0])
+        assert_equal(layer.weight.grad.unwrap().data, [1.0])
+        assert_equal(layer.bias.unwrap().grad.unwrap().data, [1.0])
+        val parameters = model.parameters()
+        assert_equal(parameters.len(), 2)
+
+    it "retains sigmoid and tanh derivatives at zero":
+        val sigmoid_input = Tensor.from_data([0.0], [1], requires_grad: true)
+        val sigmoid_layer = Sigmoid.create()
+        val sigmoid_output = sigmoid_layer.forward(sigmoid_input)
+        backward(sigmoid_output)
+        assert_equal(sigmoid_output.value.data, [0.5])
+        assert_equal(sigmoid_input.grad.unwrap().data, [0.25])
+        val tanh_input = Tensor.from_data([0.0], [1], requires_grad: true)
+        val tanh_layer = Tanh.create()
+        val tanh_output = tanh_layer.forward(tanh_input)
+        backward(tanh_output)
+        assert_equal(tanh_input.grad.unwrap().data, [1.0])
+
+    it "does not fabricate a graph when all operands are frozen":
+        val input = Tensor.from_data([2.0, 4.0], [1, 2])
+        val weight = Tensor.from_data([3.0, 5.0], [1, 2])
+        val output = tensor_linear(input, weight, nil)
+        assert_equal(output.value.data, [26.0])
+        assert not output.requires_grad
+        assert not output.inputs.?
+
+    it "keeps empty batches empty and accumulates repeated backward contributions":
+        val layer = Linear.create(2, 1, bias: true)
+        val empty = Tensor.from_data([], [0, 2], requires_grad: true)
+        val empty_output = layer.forward(empty)
+        assert_equal(empty_output.shape(), [0, 1])
+        assert_equal(empty_output.value.data, [])
+        backward(empty_output)
+        assert_equal(layer.bias.unwrap().grad.unwrap().data, [0.0])
+        val input = Tensor.from_data([1.0, 2.0], [1, 2])
+        val output = layer.forward(input)
+        backward(output)
+        backward(output)
+        assert_equal(layer.weight.grad.unwrap().data, [2.0, 4.0])
+        assert_equal(layer.bias.unwrap().grad.unwrap().data, [2.0])

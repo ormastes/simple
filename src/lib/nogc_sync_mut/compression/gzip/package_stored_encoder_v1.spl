@@ -1,0 +1,140 @@
+# Explicit deterministic RFC1952/RFC1951 stored-block streaming profile.
+# This encoder performs no compression and never replaces buffered defaults.
+# The caller owns every returned chunk and writes it exactly once to a private
+# sink; sink failures abandon this encoder. No callback or payload-wide buffer.
+use std.nogc_sync_mut.compression.gzip.header.{gzip_header_create, gzip_footer_create}
+use std.common.crypto.crc32.{crc32_init, crc32_update_portable, crc32_finalize}
+
+pub enum GzipStoredEncodeErrorV1:
+    InvalidLimits
+    NotStarted
+    AlreadyStarted
+    AlreadyFinished
+    Failed
+    ChunkLimit
+    InputLimit
+    OutputLimit
+
+pub enum GzipStoredEncodePhaseV1:
+    Initial
+    Encoding
+    Finished
+    Failed
+
+# reason: operator byte ceilings are explicit binary codec resource budgets.
+@allow(primitive_api)
+pub struct GzipStoredEncodeLimitsV1:
+    max_input_bytes: i64
+    max_output_bytes: i64
+    max_chunk_bytes: i64
+
+# reason: exact gzip wire and source byte counters form an encoding receipt.
+@allow(primitive_api)
+pub struct GzipStoredEncodeReceiptV1:
+    input_bytes: i64
+    output_bytes: i64
+
+# Fixed32768-byte blocks, including an empty final block after an exact full
+# block boundary, make output independent of update call boundaries.
+# reason: counters and CRC register are bounded binary-format state.
+@allow(primitive_api)
+pub class GzipStoredEncoderV1:
+    limits: GzipStoredEncodeLimitsV1
+    var phase: GzipStoredEncodePhaseV1
+    var pending: [u8]
+    var crc: u32
+    var input_bytes: i64
+    var output_bytes: i64
+
+    static fn create(limits: GzipStoredEncodeLimitsV1) -> Result<GzipStoredEncoderV1, GzipStoredEncodeErrorV1>:
+        if limits.max_input_bytes < 0 or limits.max_input_bytes > 1099511627776 or
+                limits.max_output_bytes < 23 or limits.max_output_bytes > 2199023255552 or
+                limits.max_chunk_bytes < 1 or limits.max_chunk_bytes > 8192:
+            return Err(GzipStoredEncodeErrorV1.InvalidLimits)
+        Ok(GzipStoredEncoderV1(limits: limits, phase: GzipStoredEncodePhaseV1.Initial,
+            pending: [], crc: crc32_init(), input_bytes: 0, output_bytes: 0))
+
+    me reject(issue: GzipStoredEncodeErrorV1) -> Result<[u8], GzipStoredEncodeErrorV1>:
+        self.phase = GzipStoredEncodePhaseV1.Failed
+        self.pending = []
+        Err(issue)
+
+    me start() -> Result<[u8], GzipStoredEncodeErrorV1>:
+        if self.phase == GzipStoredEncodePhaseV1.Failed: return Err(GzipStoredEncodeErrorV1.Failed)
+        if self.phase == GzipStoredEncodePhaseV1.Finished: return Err(GzipStoredEncodeErrorV1.AlreadyFinished)
+        if self.phase == GzipStoredEncodePhaseV1.Encoding: return self.reject(GzipStoredEncodeErrorV1.AlreadyStarted)
+        self.phase = GzipStoredEncodePhaseV1.Encoding
+        self.output_bytes = 10
+        # CM8,FLG0,MTIME0,XFL0,OS255: no wall clock or host identity.
+        Ok(gzip_header_create(None, 0, 0, 255))
+
+    me update(chunk: [u8]) -> Result<[u8], GzipStoredEncodeErrorV1>:
+        if self.phase == GzipStoredEncodePhaseV1.Failed: return Err(GzipStoredEncodeErrorV1.Failed)
+        if self.phase == GzipStoredEncodePhaseV1.Finished: return Err(GzipStoredEncodeErrorV1.AlreadyFinished)
+        if self.phase != GzipStoredEncodePhaseV1.Encoding: return self.reject(GzipStoredEncodeErrorV1.NotStarted)
+        val count = chunk.len() as i64
+        if count > self.limits.max_chunk_bytes: return self.reject(GzipStoredEncodeErrorV1.ChunkLimit)
+        if count > self.limits.max_input_bytes - self.input_bytes: return self.reject(GzipStoredEncodeErrorV1.InputLimit)
+        val combined = self.pending.len() + count
+        val flush = combined >= 32768
+        val emitted = if flush: 32773 else: 0
+        val retained = if flush: combined - 32768 else: combined
+        # Reserve exact final-block+footer bytes before consuming this input.
+        if emitted + retained + 13 > self.limits.max_output_bytes - self.output_bytes:
+            return self.reject(GzipStoredEncodeErrorV1.OutputLimit)
+        var output: [u8] = []
+        var block = self.pending
+        for byte in chunk:
+            block.push(byte)
+            if block.len() == 32768:
+                output = _gzip_stored_block_v1(block, false)
+                block = []
+        self.pending = block
+        self.crc = crc32_update_portable(self.crc, chunk)
+        # @workaround collection_desugar_scalar_merge_rewrite_2026-07-29:
+        # RC71 predates the resolved scalar-addend gate; reverse commutative
+        # operands so that older diagnostic producer cannot rewrite to merge.
+        self.input_bytes = count + self.input_bytes
+        self.output_bytes = output.len() + self.output_bytes
+        Ok(output)
+
+    me finish() -> Result<[u8], GzipStoredEncodeErrorV1>:
+        if self.phase == GzipStoredEncodePhaseV1.Failed: return Err(GzipStoredEncodeErrorV1.Failed)
+        if self.phase == GzipStoredEncodePhaseV1.Finished: return Err(GzipStoredEncodeErrorV1.AlreadyFinished)
+        if self.phase != GzipStoredEncodePhaseV1.Encoding: return self.reject(GzipStoredEncodeErrorV1.NotStarted)
+        val needed = self.pending.len() + 13
+        if needed > self.limits.max_output_bytes - self.output_bytes:
+            return self.reject(GzipStoredEncodeErrorV1.OutputLimit)
+        var output = _gzip_stored_block_v1(self.pending, true)
+        val checksum = crc32_finalize(self.crc) as i64
+        for byte in gzip_footer_create(checksum, self.input_bytes): output.push(byte)
+        self.output_bytes = output.len() + self.output_bytes
+        self.pending = []
+        self.phase = GzipStoredEncodePhaseV1.Finished
+        Ok(output)
+
+    fn receipt() -> Result<GzipStoredEncodeReceiptV1, GzipStoredEncodeErrorV1>:
+        if self.phase != GzipStoredEncodePhaseV1.Finished: return Err(GzipStoredEncodeErrorV1.Failed)
+        Ok(GzipStoredEncodeReceiptV1(input_bytes: self.input_bytes, output_bytes: self.output_bytes))
+
+# reason: LEN/NLEN and fixed block sizing are RFC1951 wire quantities.
+@allow(primitive_api)
+fn _gzip_stored_block_v1(payload: [u8], final_block: bool) -> [u8]:
+    val count = payload.len() as i64
+    val inverse = count ^ 65535
+    # Three block bits then five zero alignment bits, followed by little-endian
+    # LEN and one's-complement NLEN. Caller guarantees count <=32768.
+    var out: [u8] = [if final_block: 1u8 else: 0u8,
+        (count & 255) as u8, ((count >> 8) & 255) as u8,
+        (inverse & 255) as u8, ((inverse >> 8) & 255) as u8]
+    for byte in payload: out.push(byte)
+    out
+
+# Exact wire length for this profile, not a compressed-size prediction.
+# reason: input/output are bounded gzip wire byte budgets.
+@allow(primitive_api)
+pub fn gzip_stored_encoded_size_v1(input_bytes: i64) -> Result<i64, GzipStoredEncodeErrorV1>:
+    if input_bytes < 0 or input_bytes > 1099511627776: return Err(GzipStoredEncodeErrorV1.InvalidLimits)
+    Ok(input_bytes + 5 * (input_bytes / 32768 + 1) + 18)
+
+export GzipStoredEncodeErrorV1, GzipStoredEncodePhaseV1

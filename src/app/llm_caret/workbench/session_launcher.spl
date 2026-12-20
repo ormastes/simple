@@ -1,0 +1,424 @@
+# Caret TUI workbench — New CLI sessions dialog (Lane P1a).
+#
+# Pure leaf module consumed by the cs dashboard (`cs_launch_modal`): the dialog
+# state, its keyboard focus order and key -> CaretUiActionV1 mapping, the
+# action reducer, the confirm -> `/launch <spec> [--container <img>]` lines,
+# the cell-exact renderer, and the overlay that paints a modal over plain rows.
+# Every value is immutable; each transition returns a new state.
+
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.common.layout.text_metrics.{codepoint_cells}
+use app.llm_caret.workbench.mouse_router.{
+    CaretRectV1, CaretUiActionV1, CaretHitControlV1, caret_rect_v1
+}
+use app.llm_caret.workbench.host_picker.{
+    CaretHostPickerStateV1, host_target_requires_orchestration_v1, clip_and_pad_cells_v1
+}
+
+# reason: provider launch slot toggle and instance count
+@allow(primitive_api)
+pub struct CaretProviderSlotV1:
+    provider: text
+    enabled: bool
+    count: i64
+
+# reason: dialog open flag and focus index
+@allow(primitive_api)
+pub struct CaretSessionLauncherStateV1:
+    environment: text
+    image_ref: text
+    provider_slots: [CaretProviderSlotV1]
+    dialog_open: bool
+    dialog_focus_index: i64
+
+pub fn default_provider_slots_v1() -> [CaretProviderSlotV1]:
+    [
+        CaretProviderSlotV1(provider: "codex", enabled: true, count: 1),
+        CaretProviderSlotV1(provider: "claude", enabled: false, count: 1),
+        CaretProviderSlotV1(provider: "gemini", enabled: false, count: 1),
+        CaretProviderSlotV1(provider: "opencode", enabled: false, count: 1)
+    ]
+
+# `image_ref` is the container image the Environment toggle launches into;
+# "" disables the toggle (the dialog is native-only).
+pub fn new_session_launcher_state_v1(image_ref: text) -> CaretSessionLauncherStateV1:
+    CaretSessionLauncherStateV1(
+        environment: "native",
+        image_ref: image_ref,
+        provider_slots: default_provider_slots_v1(),
+        dialog_open: false,
+        dialog_focus_index: 0
+    )
+
+fn _with(state: CaretSessionLauncherStateV1, environment: text, slots: [CaretProviderSlotV1],
+        dialog_open: bool, focus: i64) -> CaretSessionLauncherStateV1:
+    CaretSessionLauncherStateV1(
+        environment: environment,
+        image_ref: state.image_ref,
+        provider_slots: slots,
+        dialog_open: dialog_open,
+        dialog_focus_index: focus
+    )
+
+# ============================================================================
+# Carbon 2-char provider badges (icon_guide.md §2.1)
+# ============================================================================
+
+pub fn carbon_badge_glyph_v1(subject: text) -> text:
+    if subject == "local":
+        return "Lc"
+    if subject == "worker" or subject == "sim-a":
+        return "Wk"
+    if subject == "codex":
+        return "Cx"
+    if subject == "claude":
+        return "Cl"
+    if subject == "gemini":
+        return "Gm"
+    if subject == "opencode":
+        return "Oc"
+    if subject == "alert" or subject == "degraded":
+        return "!!"
+    "Wk"
+
+# ============================================================================
+# Open / focus order / keyboard
+# ============================================================================
+
+# Opens the dialog. A target that needs orchestration forces the container
+# environment; otherwise the current environment is kept.
+pub fn launcher_open_new_session_dialog_v1(
+    state: CaretSessionLauncherStateV1,
+    picker: CaretHostPickerStateV1
+) -> CaretSessionLauncherStateV1:
+    val env = if host_target_requires_orchestration_v1(picker): "container" else: state.environment
+    _with(state, env, state.provider_slots, true, 0)
+
+pub fn launcher_dialog_control_ids_v1(state: CaretSessionLauncherStateV1) -> [text]:
+    var ids: [text] = []
+    if state.image_ref != "":
+        ids.push("dlg:env_toggle")
+    var i = 0
+    while i < state.provider_slots.len():
+        val p = state.provider_slots[i].provider
+        ids.push("dlg:provider:" + p + ":check")
+        ids.push("dlg:provider:" + p + ":count")
+        i = i + 1
+    ids.push("dlg:cancel")
+    ids.push("dlg:submit")
+    ids
+
+fn _action_for_control_id(control_id: text) -> CaretUiActionV1:
+    if control_id == "dlg:cancel":
+        return CaretUiActionV1.CancelDialog
+    if control_id == "dlg:submit":
+        return CaretUiActionV1.SubmitLaunchPlan
+    CaretUiActionV1.ToggleDialogCheck(control_id)
+
+fn _is_count_control_id(control_id: text) -> bool:
+    control_id.starts_with("dlg:provider:") and control_id.ends_with(":count")
+
+fn _focused_provider_name(control_id: text) -> text:
+    if control_id.starts_with("dlg:provider:"):
+        val parts = control_id.split(":")
+        if parts.len() >= 3:
+            return parts[2]
+    ""
+
+pub fn launcher_dialog_key_action_v1(state: CaretSessionLauncherStateV1, key: text) -> (CaretSessionLauncherStateV1, CaretUiActionV1):
+    if not state.dialog_open:
+        return (state, CaretUiActionV1.NoOp)
+    val ids = launcher_dialog_control_ids_v1(state)
+    val n = ids.len()
+    var cur = state.dialog_focus_index
+    if cur < 0 or cur >= n:
+        cur = 0
+    val focused_id = ids[cur]
+
+    if key == "Escape":
+        return (state, CaretUiActionV1.CancelDialog)
+    if key == "Tab" or key == "Down":
+        return (_with(state, state.environment, state.provider_slots, true, (cur + 1) % n), CaretUiActionV1.NoOp)
+    if key == "Shift+Tab" or key == "Up":
+        return (_with(state, state.environment, state.provider_slots, true, (cur + n - 1) % n), CaretUiActionV1.NoOp)
+    if key == "Left":
+        if _is_count_control_id(focused_id):
+            return (state, CaretUiActionV1.AdjustCount(-1))
+        if focused_id == "dlg:env_toggle":
+            return (state, CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle"))
+        return (_with(state, state.environment, state.provider_slots, true, (cur + n - 1) % n), CaretUiActionV1.NoOp)
+    if key == "Right":
+        if _is_count_control_id(focused_id):
+            return (state, CaretUiActionV1.AdjustCount(1))
+        if focused_id == "dlg:env_toggle":
+            return (state, CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle"))
+        return (_with(state, state.environment, state.provider_slots, true, (cur + 1) % n), CaretUiActionV1.NoOp)
+    if key == "Space":
+        if focused_id == "dlg:cancel" or focused_id == "dlg:submit":
+            return (state, CaretUiActionV1.NoOp)
+        if _is_count_control_id(focused_id):
+            return (state, CaretUiActionV1.AdjustCount(1))
+        return (state, CaretUiActionV1.ToggleDialogCheck(focused_id))
+    if key == "Enter":
+        if _is_count_control_id(focused_id) or focused_id.ends_with(":check") or focused_id == "dlg:env_toggle":
+            # Enter on any field starts the launch; Space edits the field.
+            return (state, CaretUiActionV1.SubmitLaunchPlan)
+        return (state, _action_for_control_id(focused_id))
+    (state, CaretUiActionV1.NoOp)
+
+# ============================================================================
+# Reducer
+# ============================================================================
+
+fn _toggle_provider_slot(slots: [CaretProviderSlotV1], provider: text) -> [CaretProviderSlotV1]:
+    var out: [CaretProviderSlotV1] = []
+    for s in slots:
+        if s.provider == provider:
+            out.push(CaretProviderSlotV1(provider: s.provider, enabled: not s.enabled, count: s.count))
+        else:
+            out.push(s)
+    out
+
+fn _adjust_provider_count(slots: [CaretProviderSlotV1], target_provider: text, delta: i64) -> [CaretProviderSlotV1]:
+    var out: [CaretProviderSlotV1] = []
+    for s in slots:
+        if s.provider == target_provider:
+            var nc = s.count + delta
+            if nc < 1:
+                nc = 1
+            if nc > 8:
+                nc = 8
+            out.push(CaretProviderSlotV1(provider: s.provider, enabled: s.enabled, count: nc))
+        else:
+            out.push(s)
+    out
+
+# SubmitLaunchPlan and CancelDialog close the dialog; the caller reads the
+# launch lines from the state BEFORE applying SubmitLaunchPlan.
+pub fn launcher_apply_action_v1(state: CaretSessionLauncherStateV1, action: CaretUiActionV1) -> CaretSessionLauncherStateV1:
+    match action:
+        case CaretUiActionV1.ToggleDialogCheck(control_id):
+            if control_id == "dlg:env_toggle":
+                if state.image_ref == "":
+                    return state
+                val next_env = if state.environment == "native": "container" else: "native"
+                return _with(state, next_env, state.provider_slots, state.dialog_open, state.dialog_focus_index)
+            if control_id.starts_with("dlg:provider:") and control_id.ends_with(":check"):
+                val slots = _toggle_provider_slot(state.provider_slots, _focused_provider_name(control_id))
+                return _with(state, state.environment, slots, state.dialog_open, state.dialog_focus_index)
+            if control_id.starts_with("dlg:provider:") and control_id.ends_with(":dec"):
+                val slots = _adjust_provider_count(state.provider_slots, _focused_provider_name(control_id), -1)
+                return _with(state, state.environment, slots, state.dialog_open, state.dialog_focus_index)
+            if control_id.starts_with("dlg:provider:") and control_id.ends_with(":inc"):
+                val slots = _adjust_provider_count(state.provider_slots, _focused_provider_name(control_id), 1)
+                return _with(state, state.environment, slots, state.dialog_open, state.dialog_focus_index)
+            return state
+        case CaretUiActionV1.AdjustCount(delta):
+            val ids = launcher_dialog_control_ids_v1(state)
+            if state.dialog_focus_index < 0 or state.dialog_focus_index >= ids.len():
+                return state
+            val target = _focused_provider_name(ids[state.dialog_focus_index])
+            val slots = _adjust_provider_count(state.provider_slots, target, delta)
+            return _with(state, state.environment, slots, state.dialog_open, state.dialog_focus_index)
+        case CaretUiActionV1.SubmitLaunchPlan:
+            return _with(state, state.environment, state.provider_slots, false, state.dialog_focus_index)
+        case CaretUiActionV1.CancelDialog:
+            return _with(state, state.environment, state.provider_slots, false, state.dialog_focus_index)
+        case _:
+            return state
+
+# The dashboard command lines a confirmed dialog runs: one
+# `/launch <provider>` per enabled slot instance, with `--container <image>`
+# when the environment is container. Empty when nothing is enabled, and when
+# the environment is container with no image (never fall back to native).
+pub fn launcher_launch_lines_v1(state: CaretSessionLauncherStateV1) -> [text]:
+    if state.environment == "container" and state.image_ref == "":
+        return []
+    val suffix = if state.environment == "container": " --container " + state.image_ref else: ""
+    var out: [text] = []
+    for s in state.provider_slots:
+        if s.enabled:
+            var k = 0
+            while k < s.count:
+                out.push("/launch " + s.provider + suffix)
+                k = k + 1
+    out
+
+# ============================================================================
+# Rendering (Unicode/CJK cell-safe)
+# ============================================================================
+
+fn _repeat_ch(ch: text, count: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+fn _overlay_row_cells(base: text, x: i64, overlay: text, total_w: i64) -> text:
+    val base_cps = text_codepoints(base)
+    val ov_cps = text_codepoints(overlay)
+
+    var ov_w: i64 = 0
+    var oi: i64 = 0
+    while oi < ov_cps.len():
+        val cp = ov_cps[oi]
+        if cp >= 32 and cp != 127 and not (cp >= 0x80 and cp <= 0x9F):
+            ov_w = ov_w + codepoint_cells(cp)
+        oi = oi + 1
+
+    var prefix = ""
+    var col: i64 = 0
+    var bi: i64 = 0
+    while bi < base_cps.len() and col < x:
+        val cp = base_cps[bi]
+        if cp < 32 or cp == 127 or (cp >= 0x80 and cp <= 0x9F):
+            bi = bi + 1
+            continue
+        val w = codepoint_cells(cp)
+        if w == 0:
+            if col > 0:
+                prefix = prefix + char_from_codepoint(cp)
+        elif col + w > x:
+            prefix = prefix + " "
+            col = col + 1
+            bi = bi + 1
+            break
+        else:
+            prefix = prefix + char_from_codepoint(cp)
+            col = col + w
+        bi = bi + 1
+    while col < x:
+        prefix = prefix + " "
+        col = col + 1
+
+    val end_ov = x + ov_w
+    while bi < base_cps.len() and col < end_ov:
+        val cp = base_cps[bi]
+        if cp < 32 or cp == 127 or (cp >= 0x80 and cp <= 0x9F):
+            bi = bi + 1
+            continue
+        val w = codepoint_cells(cp)
+        if w > 0:
+            if col + w > end_ov:
+                # Wide char straddles end of overlay; keep trailing cell as space.
+                col = col + w
+                bi = bi + 1
+                break
+            col = col + w
+        bi = bi + 1
+
+    var suffix = ""
+    while col > end_ov:
+        suffix = suffix + " "
+        col = col - 1
+    while bi < base_cps.len():
+        suffix = suffix + char_from_codepoint(base_cps[bi])
+        bi = bi + 1
+
+    clip_and_pad_cells_v1(prefix + overlay + suffix, total_w)
+
+# Paints `modal_rows` over `rows` at `bounds`. `rows` must be PLAIN text (no
+# ANSI escapes): only C0/C1 control code points are skipped, so the rest of an
+# escape sequence would be counted as cells.
+# reason: total_w is a plain terminal cell count
+@allow(primitive_api)
+pub fn launcher_overlay_rows_v1(rows: [text], bounds: CaretRectV1, modal_rows: [text], total_w: i64) -> [text]:
+    var out: [text] = []
+    var r = 0
+    while r < rows.len():
+        if r >= bounds.y and r < bounds.y + modal_rows.len():
+            out.push(_overlay_row_cells(rows[r], bounds.x, modal_rows[r - bounds.y], total_w))
+        else:
+            out.push(rows[r])
+        r = r + 1
+    out
+
+pub fn render_new_session_dialog_v1(
+    state: CaretSessionLauncherStateV1,
+    picker: CaretHostPickerStateV1,
+    bounds: CaretRectV1
+) -> ([text], [CaretHitControlV1]):
+    val w = if bounds.w < 40: 40 else: bounds.w
+    val h = if bounds.h < 10: 10 else: bounds.h
+    val ids = launcher_dialog_control_ids_v1(state)
+    val focused = if state.dialog_focus_index >= 0 and state.dialog_focus_index < ids.len(): ids[state.dialog_focus_index] else: ""
+    var rows: [text] = []
+    var controls: [CaretHitControlV1] = []
+
+    val border = "+" + _repeat_ch("-", w - 2) + "+"
+    rows.push(border)
+    rows.push("| " + clip_and_pad_cells_v1("New CLI sessions   [Host: " + picker.creation_target_id + "]", w - 4) + " |")
+
+    if state.image_ref != "":
+        val env_label = if state.environment == "container": "[Container]" else: "[Native]"
+        val env_mark = if focused == "dlg:env_toggle": ">" else: " "
+        val env_y = bounds.y + rows.len()
+        rows.push("| " + clip_and_pad_cells_v1(env_mark + "Environment " + env_label + "  Image [" + state.image_ref + "]", w - 4) + " |")
+        controls.push(CaretHitControlV1(
+            control_id: "dlg:env_toggle",
+            rect: caret_rect_v1(bounds.x + 15, env_y, env_label.len(), 1),
+            action: CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle"),
+            enabled: true
+        ))
+    else:
+        rows.push("| " + clip_and_pad_cells_v1(" Environment [Native]", w - 4) + " |")
+
+    var si = 0
+    while si < state.provider_slots.len() and rows.len() < h - 2:
+        val slot = state.provider_slots[si]
+        val py = bounds.y + rows.len()
+        val chk = if slot.enabled: "[x]" else: "[ ]"
+        val pid = "dlg:provider:" + slot.provider
+        val mark = if focused == pid + ":check" or focused == pid + ":count": ">" else: " "
+        val line = (mark + chk + " " + carbon_badge_glyph_v1(slot.provider) + " " +
+            clip_and_pad_cells_v1(slot.provider, 9) + " [-] " + slot.count.to_text() + " [+]")
+        rows.push("| " + clip_and_pad_cells_v1(line, w - 4) + " |")
+        controls.push(CaretHitControlV1(
+            control_id: pid + ":check",
+            rect: caret_rect_v1(bounds.x + 3, py, 3, 1),
+            action: CaretUiActionV1.ToggleDialogCheck(pid + ":check"),
+            enabled: true
+        ))
+        controls.push(CaretHitControlV1(
+            control_id: pid + ":dec",
+            rect: caret_rect_v1(bounds.x + 20, py, 3, 1),
+            action: CaretUiActionV1.ToggleDialogCheck(pid + ":dec"),
+            enabled: true
+        ))
+        controls.push(CaretHitControlV1(
+            control_id: pid + ":inc",
+            rect: caret_rect_v1(bounds.x + 26, py, 3, 1),
+            action: CaretUiActionV1.ToggleDialogCheck(pid + ":inc"),
+            enabled: true
+        ))
+        si = si + 1
+
+    while rows.len() < h - 2:
+        rows.push("| " + clip_and_pad_cells_v1("", w - 4) + " |")
+
+    val fy = bounds.y + rows.len()
+    val cancel_mark = if focused == "dlg:cancel": ">" else: " "
+    val submit_mark = if focused == "dlg:submit": ">" else: " "
+    rows.push("| " + clip_and_pad_cells_v1("Space toggle  Enter start  Esc close " + cancel_mark + "[Cancel] " + submit_mark + "[Start]", w - 4) + " |")
+    controls.push(CaretHitControlV1(
+        control_id: "dlg:cancel",
+        rect: caret_rect_v1(bounds.x + 40, fy, 8, 1),
+        action: CaretUiActionV1.CancelDialog,
+        enabled: true
+    ))
+    controls.push(CaretHitControlV1(
+        control_id: "dlg:submit",
+        rect: caret_rect_v1(bounds.x + 50, fy, 7, 1),
+        action: CaretUiActionV1.SubmitLaunchPlan,
+        enabled: true
+    ))
+    rows.push(border)
+    (rows, controls)
+
+export CaretProviderSlotV1, CaretSessionLauncherStateV1,
+    default_provider_slots_v1, new_session_launcher_state_v1, carbon_badge_glyph_v1,
+    launcher_open_new_session_dialog_v1, launcher_dialog_control_ids_v1,
+    launcher_dialog_key_action_v1, launcher_apply_action_v1, launcher_launch_lines_v1,
+    launcher_overlay_rows_v1, render_new_session_dialog_v1

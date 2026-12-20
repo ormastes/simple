@@ -1,0 +1,79 @@
+#!/bin/sh
+# Host-safe contract check wrapper for the native-Linux Phase 2 test runner.
+# Delegates to check-phase2-test-runner-contract.shs --target linux and
+# enforces a fail-closed canonical em-dash verdict on every exit path.
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+root_dir=${ROOT_DIR:-$(CDPATH= cd -- "$script_dir/../.." && pwd -P)}
+
+orig_n=$#
+i=0
+skip_next=0
+while [ "$i" -lt "$orig_n" ]; do
+    arg=$1
+    shift
+    i=$((i + 1))
+    if [ "$skip_next" -eq 1 ]; then
+        root_dir=$arg
+        [ -n "$root_dir" ] || { echo "ERROR — nothing was checked (empty --root value)"; exit 2; }
+        skip_next=0
+        continue
+    fi
+    case "$arg" in
+        --root)
+            [ "$i" -lt "$orig_n" ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            skip_next=1
+            ;;
+        --root=*)
+            root_dir=${arg#--root=}
+            [ -n "$root_dir" ] || { echo "ERROR — nothing was checked (empty --root value)"; exit 2; }
+            ;;
+        *)
+            set -- "$@" "$arg"
+            ;;
+    esac
+done
+
+delegate=${PHASE2_CONTRACT_DELEGATE:-$root_dir/scripts/check/check-phase2-test-runner-contract.shs}
+if [ ! -r "$delegate" ]; then
+    echo "ERROR — nothing was checked (missing contract delegate: $delegate)"
+    exit 2
+fi
+
+out_file=$(mktemp "${TMPDIR:-/tmp}/linux-phase2-contract.XXXXXX" 2>/dev/null) || {
+    echo "ERROR — nothing was checked (mktemp failed)"
+    exit 2
+}
+trap 'rm -f -- "$out_file"' EXIT HUP INT TERM
+
+rc=0
+sh "$delegate" --target linux "$@" >"$out_file" 2>&1 || rc=$?
+cat "$out_file"
+last_line=$(tail -n 1 "$out_file" 2>/dev/null || printf '')
+
+if [ "$rc" -eq 0 ]; then
+    case "$last_line" in
+        "PASS — "*) exit 0 ;;
+        *)
+            echo "ERROR — nothing was checked (delegate exited 0 without canonical PASS verdict)"
+            exit 2
+            ;;
+    esac
+elif [ "$rc" -eq 1 ]; then
+    case "$last_line" in
+        "FAIL — "*) exit 1 ;;
+        *)
+            echo "FAIL — linux phase2 test runner contract check failed (rc=$rc)"
+            exit 1
+            ;;
+    esac
+else
+    case "$last_line" in
+        "ERROR — "*) exit 2 ;;
+        *)
+            echo "ERROR — nothing was checked (delegate failed with rc=$rc)"
+            exit 2
+            ;;
+    esac
+fi

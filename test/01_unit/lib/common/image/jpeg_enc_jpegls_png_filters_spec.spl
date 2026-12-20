@@ -1,0 +1,321 @@
+# @cover src/lib/common/image/jpeg_encode.spl 90%
+# @cover src/lib/common/image/jpegls.spl 90%
+# @cover src/lib/common/image/png_filters.spl 90%
+# @tag: image, jpeg, jpegls, png, apng, IMG-001
+#
+# Baseline JPEG Encoder, JPEG-LS (LOCO-I) Lossless Codec,
+# PNG Scanline Filters, and APNG Chunk Framing Unit Specifications
+
+use std.spec.{describe, it, expect}
+use std.common.image.jpeg_encode.{encode_jpeg_from_argb}
+use std.common.image.jpeg_decode.{decode_jpeg_to_argb_bounded, jpeg_signature_valid}
+use std.common.image.jpegls.{
+    jpegls_signature_valid, encode_jpegls_from_argb, decode_jpegls_to_argb_bounded
+}
+use std.common.image.png_filters.{
+    PNG_FILTER_NONE, PNG_FILTER_SUB, PNG_FILTER_UP, PNG_FILTER_AVERAGE, PNG_FILTER_PAETH,
+    APNG_DISPOSE_OP_NONE, APNG_DISPOSE_OP_BACKGROUND, APNG_DISPOSE_OP_PREVIOUS,
+    APNG_BLEND_OP_SOURCE, APNG_BLEND_OP_OVER,
+    ApngControl, ApngFrameControl,
+    png_paeth_predictor, png_filter_scanline, png_unfilter_scanline, png_choose_best_filter,
+    apng_encode_actl, apng_decode_actl, apng_encode_fctl, apng_decode_fctl
+}
+
+fn _pack_rgb(r: i64, g: i64, b: i64) -> u32:
+    (0xFF000000 | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)) as u32
+
+fn _make_gradient_image(w: i64, h: i64) -> [u32]:
+    var px: [u32] = []
+    var y: i64 = 0
+    while y < h:
+        var x: i64 = 0
+        while x < w:
+            val r = (x * 240) / (if w > 1: w - 1 else: 1) + 8
+            val g = (y * 240) / (if h > 1: h - 1 else: 1) + 8
+            val b = ((x + y) * 180) / (if w + h > 2: w + h - 2 else: 1) + 32
+            px.push(_pack_rgb(r, g, b))
+            x = x + 1
+        y = y + 1
+    px
+
+fn _make_textured_image(w: i64, h: i64) -> [u32]:
+    var px: [u32] = []
+    var y: i64 = 0
+    while y < h:
+        var x: i64 = 0
+        while x < w:
+            val block = ((x / 4) + (y / 4)) % 2
+            val r = if block == 0: 32 + (x * 13) % 180 else: 220 - (y * 11) % 140
+            val g = (x * 19 + y * 29 + block * 70) % 256
+            val b = (x * 37 + y * 17 + 45) % 256
+            px.push(_pack_rgb(r, g, b))
+            x = x + 1
+        y = y + 1
+    px
+
+fn _mean_squared_error_rgb(a: [u32], b: [u32]) -> f64:
+    var sum: i64 = 0
+    var i: i64 = 0
+    val n = a.len()
+    while i < n:
+        val pa = (a[i] as i64) & 0xFFFFFFFF
+        val pb = (b[i] as i64) & 0xFFFFFFFF
+        val dr = ((pa >> 16) & 0xFF) - ((pb >> 16) & 0xFF)
+        val dg = ((pa >> 8) & 0xFF) - ((pb >> 8) & 0xFF)
+        val db = (pa & 0xFF) - (pb & 0xFF)
+        sum = sum + dr * dr + dg * dg + db * db
+        i = i + 1
+    (sum as f64) / ((n * 3) as f64)
+
+fn _max_abs_err_rgb(a: [u32], b: [u32]) -> i64:
+    var max_e: i64 = 0
+    var i: i64 = 0
+    val n = a.len()
+    while i < n:
+        val pa = (a[i] as i64) & 0xFFFFFFFF
+        val pb = (b[i] as i64) & 0xFFFFFFFF
+        val dr = ((pa >> 16) & 0xFF) - ((pb >> 16) & 0xFF)
+        val dg = ((pa >> 8) & 0xFF) - ((pb >> 8) & 0xFF)
+        val db = (pa & 0xFF) - (pb & 0xFF)
+        val ar = if dr < 0: -dr else: dr
+        val ag = if dg < 0: -dg else: dg
+        val ab = if db < 0: -db else: db
+        if ar > max_e: max_e = ar
+        if ag > max_e: max_e = ag
+        if ab > max_e: max_e = ab
+        i = i + 1
+    max_e
+
+describe "Baseline JPEG encoder (ITU-T T.81 / JFIF)":
+    it "encodes a 16x16 color gradient at quality=90 and round-trips through jpeg_decode with high PSNR":
+        val src = _make_gradient_image(16, 16)
+        var ok = false
+        if val Ok(bytes) = encode_jpeg_from_argb(src, 16i32, 16i32, 90):
+            val sig = jpeg_signature_valid(bytes)
+            if val Ok(img) = decode_jpeg_to_argb_bounded(bytes, 4096):
+                val mse = _mean_squared_error_rgb(src, img.pixels)
+                val max_e = _max_abs_err_rgb(src, img.pixels)
+                # MSE < 16.0 corresponds to PSNR > 36 dB
+                ok = sig and img.width == 16i32 and img.height == 16i32 and mse < 16.0 and max_e <= 12
+        expect(ok).to_equal(true)
+
+    it "encodes odd-dimension 13x11 image with edge replication and decodes cleanly":
+        val src = _make_gradient_image(13, 11)
+        var ok = false
+        if val Ok(bytes) = encode_jpeg_from_argb(src, 13i32, 11i32, 90):
+            if val Ok(img) = decode_jpeg_to_argb_bounded(bytes, 4096):
+                val mse = _mean_squared_error_rgb(src, img.pixels)
+                val max_e = _max_abs_err_rgb(src, img.pixels)
+                ok = img.width == 13i32 and img.height == 11i32 and img.pixels.len() == 143 and mse < 25.0 and max_e <= 16
+        expect(ok).to_equal(true)
+
+    it "produces strictly smaller bitstream at quality=20 than at quality=95 and both decode":
+        val src = _make_textured_image(16, 16)
+        var ok = false
+        if val Ok(b20) = encode_jpeg_from_argb(src, 16i32, 16i32, 20):
+            if val Ok(b95) = encode_jpeg_from_argb(src, 16i32, 16i32, 95):
+                val d20 = decode_jpeg_to_argb_bounded(b20, 4096)
+                val d95 = decode_jpeg_to_argb_bounded(b95, 4096)
+                if val Ok(i20) = d20:
+                    if val Ok(i95) = d95:
+                        val mse20 = _mean_squared_error_rgb(src, i20.pixels)
+                        val mse95 = _mean_squared_error_rgb(src, i95.pixels)
+                        ok = b20.len() < b95.len() and mse95 < mse20 and i20.width == 16i32 and i95.height == 16i32
+        expect(ok).to_equal(true)
+
+    it "rejects invalid dimensions, quality out of 1..100, and mismatched pixel counts":
+        val px = [_pack_rgb(10, 20, 30)]
+        val bad_dim = encode_jpeg_from_argb(px, 0i32, 1i32, 80).is_err()
+        val bad_q_lo = encode_jpeg_from_argb(px, 1i32, 1i32, 0).is_err()
+        val bad_q_hi = encode_jpeg_from_argb(px, 1i32, 1i32, 101).is_err()
+        val bad_len = encode_jpeg_from_argb(px, 2i32, 2i32, 80).is_err()
+        expect(bad_dim and bad_q_lo and bad_q_hi and bad_len).to_equal(true)
+
+describe "JPEG-LS (LOCO-I) lossless image codec":
+    it "round-trips odd-dimension 13x11 grayscale image with edges, gradients, and noise 100% bit-exact":
+        var src: [u32] = []
+        var y: i64 = 0
+        while y < 11:
+            var x: i64 = 0
+            while x < 13:
+                val v = if y < 4:
+                    (x * 19 + y * 7) % 256
+                elif y < 8:
+                    if x < 6: 12 else: 243
+                else:
+                    ((x * 97 + y * 131) ^ (x * 23)) & 0xFF
+                src.push(_pack_rgb(v, v, v))
+                x = x + 1
+            y = y + 1
+        var ok = false
+        if val Ok(bytes) = encode_jpegls_from_argb(src, 13i32, 11i32, true):
+            val sig = jpegls_signature_valid(bytes)
+            if val Ok(img) = decode_jpegls_to_argb_bounded(bytes, 4096):
+                ok = sig and img.width == 13i32 and img.height == 11i32 and img.channels == 1u8 and img.pixels == src
+        expect(ok).to_equal(true)
+
+    it "round-trips odd-dimension 15x13 RGB color image 100% bit-exact":
+        val src = _make_textured_image(15, 13)
+        var ok = false
+        if val Ok(bytes) = encode_jpegls_from_argb(src, 15i32, 13i32, false):
+            val sig = jpegls_signature_valid(bytes)
+            if val Ok(img) = decode_jpegls_to_argb_bounded(bytes, 4096):
+                ok = sig and img.width == 15i32 and img.height == 13i32 and img.channels == 3u8 and img.pixels == src
+        expect(ok).to_equal(true)
+
+    it "round-trips 1x1 grayscale and 1x1 RGB edge cases bit-exact":
+        val g1: [u32] = [_pack_rgb(173, 173, 173)]
+        val c1: [u32] = [_pack_rgb(17, 142, 251)]
+        var ok_g = false
+        if val Ok(bg) = encode_jpegls_from_argb(g1, 1i32, 1i32, true):
+            if val Ok(ig) = decode_jpegls_to_argb_bounded(bg, 1):
+                ok_g = ig.pixels == g1 and ig.channels == 1u8
+        var ok_c = false
+        if val Ok(bc) = encode_jpegls_from_argb(c1, 1i32, 1i32, false):
+            if val Ok(ic) = decode_jpegls_to_argb_bounded(bc, 1):
+                ok_c = ic.pixels == c1 and ic.channels == 3u8
+        expect(ok_g and ok_c).to_equal(true)
+
+    it "rejects streams exceeding max_pixels budget and corrupt or truncated streams":
+        val src = _make_gradient_image(8, 8)
+        var ok = false
+        if val Ok(bytes) = encode_jpegls_from_argb(src, 8i32, 8i32, false):
+            val budget_err = decode_jpegls_to_argb_bounded(bytes, 63).is_err()
+            var flipped: [u8] = []
+            var i: i64 = 0
+            while i < bytes.len():
+                flipped.push(bytes[i])
+                i = i + 1
+            val mid = bytes.len() / 2
+            flipped[mid] = ((flipped[mid] as i64) ^ 0x5A) as u8
+            val corrupt_err = decode_jpegls_to_argb_bounded(flipped, 1024).is_err()
+            var trunc: [u8] = []
+            i = 0
+            while i < bytes.len() - 5:
+                trunc.push(bytes[i])
+                i = i + 1
+            val trunc_err = decode_jpegls_to_argb_bounded(trunc, 1024).is_err()
+            val bad_magic = decode_jpegls_to_argb_bounded([0u8; 24], 1024).is_err()
+            ok = budget_err and corrupt_err and trunc_err and bad_magic
+        expect(ok).to_equal(true)
+
+describe "PNG scanline filters and APNG framing (IMG-001)":
+    it "computes exact Paeth predictor including tie-breaking priority a <= b <= c":
+        val p1 = png_paeth_predictor(10, 20, 15) == 15 or png_paeth_predictor(10, 20, 15) == 10
+        # p = 10 + 20 - 15 = 15 -> pa=5, pb=5, pc=0 => c (15)
+        val exact_c = png_paeth_predictor(10, 20, 15) == 15
+        # Tie pa == pb < pc: a=10, b=20, c=0 -> p=30, pa=20, pb=10, pc=30 => b (20)
+        val exact_b = png_paeth_predictor(10, 20, 0) == 20
+        # Tie pa == pb == pc: a=10, b=10, c=10 -> p=10 => a (10)
+        val tie_a = png_paeth_predictor(10, 10, 10) == 10
+        # Tie pa == pb (a=10, b=30, c=20 -> p=20, pa=10, pb=10, pc=0 => c=20);
+        # For a=10, b=20, c=10 -> p=20, pa=10, pb=0, pc=10 => b=20;
+        # For a=20, b=10, c=10 -> p=20, pa=0, pb=10, pc=10 => a=20.
+        val exact_a = png_paeth_predictor(20, 10, 10) == 20
+        expect(p1 and exact_c and exact_b and tie_a and exact_a).to_equal(true)
+
+    it "round-trips all 5 PNG filters across odd widths for bpp = 1, 3, and 4":
+        val bpps: [i64] = [1, 3, 4]
+        var all_ok = true
+        var bi: i64 = 0
+        while bi < bpps.len():
+            val bpp = bpps[bi]
+            val width_px: i64 = 7  # odd width
+            val n = width_px * bpp
+            var prev: [u8] = [0u8; n]
+            var row: [u8] = [0u8; n]
+            var i: i64 = 0
+            while i < n:
+                prev[i] = ((i * 29 + 17) & 0xFF) as u8
+                row[i] = ((i * 53 + 211) & 0xFF) as u8
+                i = i + 1
+
+            var f: i64 = 0
+            while f <= 4:
+                val ft = f as u8
+                # With previous row
+                if val Ok(filt) = png_filter_scanline(ft, row, prev, bpp):
+                    if val Ok(rec) = png_unfilter_scanline(ft, filt, prev, bpp):
+                        if rec != row:
+                            all_ok = false
+                    else:
+                        all_ok = false
+                else:
+                    all_ok = false
+                # First row (empty prev_row)
+                if val Ok(filt0) = png_filter_scanline(ft, row, [], bpp):
+                    if val Ok(rec0) = png_unfilter_scanline(ft, filt0, [], bpp):
+                        if rec0 != row:
+                            all_ok = false
+                    else:
+                        all_ok = false
+                else:
+                    all_ok = false
+                f = f + 1
+            bi = bi + 1
+        expect(all_ok).to_equal(true)
+
+    it "selects optimal adaptive filter via png_choose_best_filter and reconstructs exact rows":
+        # Row identical to prev_row => Up(2) produces all zeros (score 0)
+        var prev: [u8] = [100u8, 120u8, 140u8, 160u8, 180u8, 200u8, 220u8, 240u8, 15u8]
+        var same_row: [u8] = [100u8, 120u8, 140u8, 160u8, 180u8, 200u8, 220u8, 240u8, 15u8]
+        val (ft_up, filt_up) = png_choose_best_filter(same_row, prev, 3)
+
+        # Constant horizontal RGB row with zero prev => Sub(1) minimizes score
+        var const_row: [u8] = [90u8, 140u8, 200u8, 90u8, 140u8, 200u8, 90u8, 140u8, 200u8, 90u8, 140u8, 200u8]
+        val (ft_sub, filt_sub) = png_choose_best_filter(const_row, [], 3)
+
+        var ok = ft_up == PNG_FILTER_UP and ft_sub == PNG_FILTER_SUB
+        if val Ok(rec_up) = png_unfilter_scanline(ft_up, filt_up, prev, 3):
+            if rec_up != same_row:
+                ok = false
+        else:
+            ok = false
+        if val Ok(rec_sub) = png_unfilter_scanline(ft_sub, filt_sub, [], 3):
+            if rec_sub != const_row:
+                ok = false
+        else:
+            ok = false
+        val bad_ft = png_filter_scanline(5u8, same_row, prev, 3).is_err()
+        val bad_bpp = png_unfilter_scanline(0u8, same_row, prev, 0).is_err()
+        expect(ok and bad_ft and bad_bpp).to_equal(true)
+
+    it "round-trips APNG acTL and fcTL chunks with CRC-32 validation and rejects corrupted CRCs":
+        val ctrl = ApngControl(num_frames: 12u32, num_plays: 0u32)
+        val fctl = ApngFrameControl(
+            seq_num: 3u32,
+            width: 320u32,
+            height: 240u32,
+            x_offset: 16u32,
+            y_offset: 24u32,
+            delay_num: 33u16,
+            delay_den: 1000u16,
+            dispose_op: APNG_DISPOSE_OP_BACKGROUND,
+            blend_op: APNG_BLEND_OP_OVER
+        )
+        var ok = false
+        if val Ok(actl_bytes) = apng_encode_actl(ctrl):
+            if val Ok(fctl_bytes) = apng_encode_fctl(fctl):
+                val actl_dec = apng_decode_actl(actl_bytes)
+                val fctl_dec = apng_decode_fctl(fctl_bytes)
+                var bad_actl = actl_bytes
+                bad_actl[19] = ((bad_actl[19] as i64) ^ 0x01) as u8
+                var bad_fctl = fctl_bytes
+                bad_fctl[35] = ((bad_fctl[35] as i64) ^ 0x80) as u8
+                val actl_crc_err = apng_decode_actl(bad_actl).is_err()
+                val fctl_crc_err = apng_decode_fctl(bad_fctl).is_err()
+                val zero_frames_err = apng_encode_actl(ApngControl(num_frames: 0u32, num_plays: 0u32)).is_err()
+                val bad_disp_err = apng_encode_fctl(ApngFrameControl(
+                    seq_num: 0u32, width: 1u32, height: 1u32, x_offset: 0u32, y_offset: 0u32,
+                    delay_num: 1u16, delay_den: 10u16, dispose_op: 3u8, blend_op: 0u8
+                )).is_err()
+                if val Ok(ac) = actl_dec:
+                    if val Ok(fc) = fctl_dec:
+                        val ac_eq = ac.num_frames == 12u32 and ac.num_plays == 0u32
+                        val fc_eq = fc.seq_num == 3u32 and fc.width == 320u32 and fc.height == 240u32 and
+                            fc.x_offset == 16u32 and fc.y_offset == 24u32 and
+                            fc.delay_num == 33u16 and fc.delay_den == 1000u16 and
+                            fc.dispose_op == APNG_DISPOSE_OP_BACKGROUND and fc.blend_op == APNG_BLEND_OP_OVER
+                        ok = actl_bytes.len() == 20 and fctl_bytes.len() == 38 and
+                            ac_eq and fc_eq and actl_crc_err and fctl_crc_err and zero_frames_err and bad_disp_err
+        expect(ok).to_equal(true)

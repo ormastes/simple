@@ -1,0 +1,52 @@
+"""
+## Purpose and audience
+Purpose: Prove the Windows native std.sys.pty overlay exports every name the
+SOSIX PTY facades import from std.sys.pty, including the renamed
+pty_read/pty_write/pty_close.
+Audience: runtime and stdlib engineers maintaining the PTY provider family.
+## Operator workflow
+Run with the test runner and read the per-scenario verdict lines.
+## Compatibility and limitations
+Text check over the three sources. A Windows native product selects
+src/providers/windows_native/lib before src/lib, so a name the facades import
+but the overlay does not export breaks that build only.
+"""
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+val OVERLAY = "src/providers/windows_native/lib/sys/pty.spl"
+
+fn _facade_imports(path: text) -> [text]:
+    var names: [text] = []
+    var inside = false
+    for raw in file_read(path).split("\n"):
+        val line = raw.trim()
+        if line.starts_with("export use std.sys.pty.{"):
+            inside = true
+        elif inside and line.starts_with("}"):
+            inside = false
+        elif inside and line != "":
+            names.push(line.split(" ")[0].replace(",", ""))
+    names
+
+fn _overlay_exports(name: text) -> bool:
+    val src = file_read(OVERLAY)
+    src.contains(" as " + name + ",") or src.contains(" as " + name + "\n") or src.contains("pub fn " + name + "(")
+
+describe "Windows native PTY overlay export parity":
+    it "exports the renamed pty_read, pty_write and pty_close":
+        expect(_overlay_exports("pty_read")).to_equal(true)
+        expect(_overlay_exports("pty_write")).to_equal(true)
+        expect(_overlay_exports("pty_close")).to_equal(true)
+        expect(_overlay_exports("read")).to_equal(false)
+        expect(_overlay_exports("close")).to_equal(false)
+
+    it "exports every name the sync and async SOSIX facades import":
+        for path in ["src/lib/nogc_sync_mut/sosix/pty.spl", "src/lib/nogc_async_mut/sosix/pty.spl"]:
+            val names = _facade_imports(path)
+            expect(names.len() > 10).to_equal(true)
+            var missing: [text] = []
+            for n in names:
+                if not _overlay_exports(n):
+                    missing.push(n)
+            expect(missing).to_equal([])

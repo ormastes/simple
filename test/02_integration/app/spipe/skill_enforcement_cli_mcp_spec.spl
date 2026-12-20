@@ -1,0 +1,62 @@
+# Purpose: integration test for SPipe MCP v2 tools, native SDN CLI, inspect CLI, and TestDB bridge.
+# @req REQ-SUE-001 REQ-SUE-004 REQ-SUE-008 REQ-SUE-009 REQ-SUE-010 REQ-SUE-012
+
+use std.spec.*
+use test.helpers.simple_cli_spawn_fixture.{simple_cli_run}
+use app.spipe_mcp.main.{spipe_mcp_handle_message}
+use app.inspect.main.{inspect_file_static}
+use std.nogc_sync_mut.spipe.testdb_reader_bridge.{spipe_bridge_test_query_outcome}
+
+describe "SPipe skill enforcement CLI & MCP integration":
+    it "advertises and executes v2 SPipe MCP enforcement and file-inspect tools":
+        val list_resp = spipe_mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        expect(list_resp).to_contain("spipe_hook_event_v2")
+        expect(list_resp).to_contain("spipe_skill_enforce")
+        expect(list_resp).to_contain("spipe_file_inspect")
+        expect(list_resp).to_contain("spipe_doctor_skills")
+        expect(list_resp).to_contain("spipe_status_skills")
+
+        val enf_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"spipe_skill_enforce\",\"arguments\":{\"provider\":\"codex\",\"event\":\"PreToolUse\",\"tool_name\":\"Read\",\"run_id\":\"r-it\",\"parent_id\":\"main\",\"child_id\":\"c1\",\"path\":\"doc/08_tracking/test/test_db.sdn\",\"mode\":\"managed\",\"bound_child\":\"c1\"}}}"
+        val enf_resp = spipe_mcp_handle_message(enf_req)
+        expect(enf_resp).to_contain("deny")
+        expect(enf_resp).to_contain("testdb-readonly-query")
+
+        val insp_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"spipe_file_inspect\",\"arguments\":{\"path\":\"config/check/sdn_seal_policy.sdn\",\"operation\":\"rows\",\"table\":\"seal_policy\",\"eq_col\":\"glob\",\"eq_val\":\"doc/08_tracking/test/test_db.sdn\",\"columns\":\"algo\"}}}"
+        val insp_resp = spipe_mcp_handle_message(insp_req)
+        expect(insp_resp).to_contain("completed")
+        expect(insp_resp).to_contain("xxh3")
+
+        val doc_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"spipe_doctor_skills\",\"arguments\":{\"provider\":\"claude\",\"exercise_child\":\"true\"}}}"
+        val doc_resp = spipe_mcp_handle_message(doc_req)
+        expect(doc_resp).to_contain("deny_exercised_ok=true")
+        expect(doc_resp).to_contain("reader_result_ok=true")
+
+    it "runs real SDN CLI queries against config/check/sdn_seal_policy.sdn":
+        val (out1, _, code1) = simple_cli_run(["src/app/sdn/main.spl", "tables", "config/check/sdn_seal_policy.sdn", "--format", "json"], 120000)
+        expect(code1).to_equal(0)
+        expect(out1).to_contain("\"seal_policy\"")
+
+        val (out2, _, code2) = simple_cli_run(["src/app/sdn/main.spl", "rows", "config/check/sdn_seal_policy.sdn", "seal_policy", "--eq", "glob", "doc/08_tracking/test/test_db.sdn", "--columns", "algo", "--format", "json"], 120000)
+        expect(code2).to_equal(0)
+        expect(out2).to_contain("\"xxh3\"")
+
+        val (out3, _, code3) = simple_cli_run(["src/app/sdn/main.spl", "set", "config/check/sdn_seal_policy.sdn", "a", "b", "--format", "json"], 120000)
+        expect(code3).to_equal(1)
+        expect(out3).to_contain("\"unsupported\"")
+
+    it "runs static inspect without executing scripts or resealing .csm sidecars":
+        val shs_res = inspect_file_static(".claude/hooks/read_analysis_hint.shs", "#!/bin/sh\nexit 99\n", "")
+        expect(shs_res.status).to_equal("completed")
+        expect(shs_res.kind).to_equal("shell.script")
+
+        val csm_res = inspect_file_static("doc/08_tracking/test/test_db.sdn.csm", "", "")
+        expect(csm_res.status).to_equal("completed")
+        expect(csm_res.kind).to_equal("sdn.seal_sidecar")
+        expect(csm_res.rows[0][1]).to_equal("doc/08_tracking/test/test_db.sdn")
+
+    it "bridges TestDB exit 1 NoRows into completed empty page while preserving original_exit_code":
+        val bridged = spipe_bridge_test_query_outcome(1, "", "", "doc/08_tracking/test/test_db.sdn", "snap-18", "inv-1", "idem-1", "r-it", "main", "c1", 1, 1)
+        expect(bridged.status).to_equal("empty_completed")
+        expect(bridged.returned).to_equal(0)
+        expect(bridged.original_exit_code).to_equal(1)
+        expect(bridged.receipt.evidence_source).to_equal("trusted_reader")

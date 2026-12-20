@@ -1,0 +1,88 @@
+#!/bin/sh
+# Verify a normal, source-matched Stage 2 admission before or after a capped run.
+set -eu
+
+die() { printf '%s\n' "library activation admission: $*" >&2; exit 1; }
+
+[ "$#" -eq 2 ] || die 'usage: RECEIPT EMPTY_SCRATCH_DIR'
+. ./scripts/lib/host.shs
+# Admission must identify this host even when the caller selects a target.
+unset SIMPLE_HOST_OS SIMPLE_HOST_ARCH SIMPLE_HOST_FIXTURE
+[ "$(host_os)" = linux ] || die 'Linux host required'
+arch=$(host_arch) || die 'host architecture unavailable'
+case "$arch" in
+    x86_64|aarch64|riscv64) platform="$arch-unknown-linux-gnu" ;;
+    *) die 'unsupported Linux Stage 2 architecture' ;;
+esac
+
+root=$(pwd -P) || die 'repository root unavailable'
+[ -f "$1" ] && [ ! -L "$1" ] || die 'admission receipt is missing or symlinked'
+receipt_dir=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P) || die 'admission directory unavailable'
+case "$receipt_dir" in
+    */stage3/"$platform"/stage2-admitted) ;;
+    *) die 'expected the host Stage 2 admission directory' ;;
+esac
+[ "$(basename -- "$1")" = admission.env ] || die 'expected admission.env'
+admission="$receipt_dir/admission.env"
+candidate="$receipt_dir/simple"
+[ -f "$candidate" ] && [ ! -L "$candidate" ] && [ -x "$candidate" ] ||
+    die 'admitted compiler is missing, symlinked or not executable'
+
+[ -d "$2" ] && [ ! -L "$2" ] || die 'scratch directory is missing or symlinked'
+scratch=$(CDPATH= cd -- "$2" && pwd -P) || die 'scratch directory unavailable'
+for entry in "$scratch"/* "$scratch"/.[!.]* "$scratch"/..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+        die 'scratch directory must be empty'
+    fi
+done
+
+unset BOOTSTRAP_STAGE3_DESCRIPTOR_CAPSULE
+BOOTSTRAP_STAGE3_FACADE_PATH="$root/scripts/check/lib/bootstrap-stage3-provenance.shs"
+[ -f "$BOOTSTRAP_STAGE3_FACADE_PATH" ] || die 'run from the repository root'
+abi="$root/doc/04_architecture/compiler/plugin_arch/kernel_closure.sdn"
+SIMPLE_ABI_POLICY=$(awk '$1 == "simple_abi_policy:" { count++; value=$2 }
+    END { if (count != 1 || value == "") exit 1; print value }' "$abi") ||
+    die 'canonical ABI policy unavailable'
+export BOOTSTRAP_STAGE3_FACADE_PATH SIMPLE_ABI_POLICY
+. "$BOOTSTRAP_STAGE3_FACADE_PATH" || die 'Stage 2 admission facade unavailable'
+
+field() { bootstrap_stage3_manifest_value "$1" "$admission"; }
+hash_file() { bootstrap_stage3_hash_file "$1"; }
+admission_sha=$(hash_file "$admission") || die 'admission digest unavailable'
+candidate_sha=$(field candidate_sha256) || die 'candidate digest absent'
+source_snapshot=$(field source_snapshot_path) || die 'source snapshot absent'
+source_sha=$(field source_snapshot_sha256) || die 'source digest absent'
+runtime_snapshot=$(field runtime_snapshot_path) || die 'runtime snapshot absent'
+runtime_root=$(field runtime_authority_path) || die 'runtime authority absent'
+tool_authority=$(field tool_authority_path) || die 'tool authority absent'
+args_sha=$(field build_args_sha256) || die 'build arguments digest absent'
+sanity=$(field sanity_evidence_path) || die 'sanity receipt absent'
+receiver=$(field receiver_evidence_path) || die 'receiver receipt absent'
+receiver_log=$(field receiver_log_path) || die 'receiver log absent'
+
+[ "$(bootstrap_stage3_manifest_value schema "$sanity")" = simple-bootstrap-sanity-evidence-v1 ] ||
+    die 'normal Stage 2 sanity evidence required'
+bootstrap_stage3_verify_stage2_admission_receipt \
+    "$admission" "$admission" "$candidate" "$candidate" "$source_snapshot" "$source_snapshot" \
+    "$runtime_snapshot" "$runtime_snapshot" "$runtime_root" "$runtime_root" \
+    "$tool_authority" "$tool_authority" "$args_sha" "$sanity" "$sanity" \
+    "$(dirname -- "$sanity")" "$receiver" "$receiver" "$receiver_log" "$receiver_log" "$root" ||
+    die 'typed Stage 2 admission replay failed'
+
+observed="$scratch/source-observed"
+trap 'rm -f "$observed" "$observed.first.$$" "$observed.second.$$"' EXIT
+trap 'exit 1' HUP INT TERM
+bootstrap_stage3_source_snapshot "$observed" "$root" || die 'current source snapshot unavailable'
+cmp -s "$observed" "$source_snapshot" || die 'current checkout differs from admitted source'
+[ "$(hash_file "$observed")" = "$source_sha" ] &&
+    [ "$(hash_file "$candidate")" = "$candidate_sha" ] &&
+    [ "$(hash_file "$admission")" = "$admission_sha" ] || die 'Stage 2 authority changed during verification'
+
+if ! {
+    printf '%s\n' "$candidate" >"$scratch/candidate.path" &&
+        printf 'candidate_sha256=%s\nsource_snapshot_sha256=%s\nadmission_sha256=%s\n' \
+            "$candidate_sha" "$source_sha" "$admission_sha" >"$scratch/admission.fields"
+}; then
+    rm -f "$scratch/candidate.path" "$scratch/admission.fields"
+    die 'could not publish admission evidence'
+fi

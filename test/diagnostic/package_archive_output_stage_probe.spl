@@ -1,0 +1,69 @@
+# Run with SIMPLE_PACKAGE_OUTPUT_PROBE_ROOT naming an owned empty directory.
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_output_stream.{PackageArchiveOutputStageV1}
+use app.pkg.archive_stream_writer.{PackageStoredArchiveReceiptV1}
+use std.common.simd_scan.{scalar_bytes_equal}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+use std.io_runtime.{file_exists}
+
+fn output_stage_roundtrip(root: text) -> Result<(), text>:
+    var data: [u8] = []
+    for index in 0..65549:
+        data.push((index % 256) as u8)
+    val digest = package_bytes_sha256(data)?
+    val receipt = PackageStoredArchiveReceiptV1(sha256: digest, length: data.len())
+    var output: PackageArchiveOutputStageV1 = PackageArchiveOutputStageV1.create(root, "verified.spk", 131072)?
+    val stage = output.root
+    val destination = output.destination
+    assert(not file_exists(destination))
+    var cursor = 0
+    while cursor < data.len():
+        var chunk: [u8] = []
+        val remaining = data.len() - cursor
+        val count = if remaining < 4096: remaining else: 4096
+        for index in 0..count:
+            chunk.push(data[cursor + index])
+        output.append(chunk)?
+        cursor = count + cursor
+    assert(not file_exists(destination))
+    val committed = output.publish(receipt)?
+    output.close()?
+    assert(committed)
+    assert(not file_exists(stage + "/object"))
+
+    var alternate: [u8] = []
+    for _ in 0..32: alternate.push(42u8)
+    val alternate_receipt = PackageStoredArchiveReceiptV1(sha256: package_bytes_sha256(alternate)?, length: alternate.len())
+    var conflicting: PackageArchiveOutputStageV1 = PackageArchiveOutputStageV1.create(root, "verified.spk", 131072)?
+    conflicting.append(alternate)?
+    val replaced = conflicting.publish(alternate_receipt)?
+    conflicting.close()?
+    assert(not replaced)
+    val observed = file_read_under_root_bytes(root, "verified.spk", data.len())?
+    assert(observed.len() == data.len())
+    assert(scalar_bytes_equal(observed, 0, data, 0, data.len()))
+
+    var wrong: PackageArchiveOutputStageV1 = PackageArchiveOutputStageV1.create(root, "wrong.spk", 131072)?
+    wrong.append(data)?
+    val wrong_digest = PackageStoredArchiveReceiptV1(sha256: "a".repeat(64), length: data.len())
+    match wrong.publish(wrong_digest):
+        case Ok(_): panic("Mismatched staged digest was accepted")
+        case Err(_): ()
+    wrong.close()?
+    assert(not file_exists(root + "/wrong.spk"))
+
+    var quota: PackageArchiveOutputStageV1 = PackageArchiveOutputStageV1.create(root, "quota.spk", 23)?
+    match quota.append(alternate):
+        case Ok(_): panic("Staging accepted bytes beyond its limit")
+        case Err(_): ()
+    quota.close()?
+    assert(not file_exists(root + "/quota.spk"))
+    print "PASS verified private stage, exact output, no replacement, digest and quota refusal"
+    Ok(())
+
+fn main() -> i64:
+    val root = env_get("SIMPLE_PACKAGE_OUTPUT_PROBE_ROOT") ?? ""
+    match output_stage_roundtrip(root):
+        case Ok(_): 0
+        case Err(reason): panic(reason)

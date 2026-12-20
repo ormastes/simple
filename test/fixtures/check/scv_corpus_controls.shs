@@ -1,0 +1,34 @@
+#!/bin/sh
+# Driver control only. The fake CLI never evaluates merge semantics.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+case_dir="$work/corpus/a case"
+mkdir -p "$case_dir/base" "$case_dir/left" "$case_dir/right"
+export SIMPLE_BINARY="$work/driver"
+cat >"$SIMPLE_BINARY" <<'SH'
+#!/bin/sh
+set -eu
+case "$3" in
+  init) mkdir .scv; echo op >.scv/HEAD_OP ;;
+  snapshot) echo 'commit id'; [ "$MODE" != snapshot ] ;;
+  restore-op) : ;;
+  merge-commits) echo 'conflicts=0' ;;
+  export-tree) mkdir "$4"; echo content >"$4/a"; [ "$MODE" != export ] ;;
+  *) exit 9 ;;
+esac
+SH
+chmod +x "$SIMPLE_BINARY"
+check() {
+    rc=0
+    MODE=$1 sh "$root/scripts/check/check-scv-merge-corpus.shs" --no-selftest --no-bounds --corpus-root "$work/corpus" >"$work/log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -Fq "$3" "$work/log"; then cat "$work/log" >&2; exit 1; fi
+}
+echo 'expect: clean-contains' >"$case_dir/truth.sdn"
+check empty 2 'no usable contains rows'
+echo 'contains: a|content' >>"$case_dir/truth.sdn"
+check good 0 '1 case(s) checked'
+check snapshot 2 'drive failed'
+check export 2 'drive failed'
+echo 'PASS — 4 SCV harness controls'

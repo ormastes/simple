@@ -1,0 +1,111 @@
+# ---------------------------------------------------------------------------
+# Offline / vendored-sources configuration
+# ---------------------------------------------------------------------------
+# SimpleOS does NOT provide fork/exec, so cargo cannot spawn git/curl at
+# build time. All dependencies must be resolved from ./vendor/. Populate
+# it on the host with `cargo vendor --respect-source-config` BEFORE any
+# cross-build targeting x86_64-unknown-simpleos (or any other SimpleOS
+# triple). Commit the contents of vendor/ to the repo so CI and SimpleOS
+# self-builds stay hermetic.
+# ---------------------------------------------------------------------------
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+[build]
+# Build configuration for Simple language
+# Note: Test thread limits are managed dynamically by scripts/cpu-aware-test.sh
+# based on CPU_THROTTLE_THRESHOLD (default 70%) in simple.test.toml
+
+# Limit parallel jobs to prevent resource exhaustion on high-core-count systems
+# Without this, cargo test --workspace on 32+ core systems can hang at 100% CPU
+jobs = 8
+
+# Default to single-threaded Rust tests for deterministic behavior
+# Use RUST_TEST_THREADS=N or cargo test -- --test-threads=N to override
+[env]
+RUST_TEST_THREADS = "1"
+
+[target.x86_64-unknown-linux-gnu]
+# Startup optimization linker flags (#1992, #1995)
+rustflags = [
+    # #1995: Section GC - remove unused sections
+    "-C", "link-arg=-Wl,--gc-sections",
+    # Keep binaries runnable on glibc 2.35: RELR requires GLIBC_ABI_DT_RELR.
+    # Export runtime symbols so the SMF loader can resolve them from the main binary.
+    "-C", "link-arg=-Wl,--export-dynamic",
+]
+
+[target.aarch64-apple-darwin]
+# ld64's --export-dynamic equivalent (single-dash; the GNU spelling is an
+# ELF flag ld64 silently ignores). Export the runtime/contract symbols so
+# cranelift JIT code resolves them from the main binary — same contract the
+# Linux section above documents for the SMF loader. Without this, macOS
+# JIT-finalize cannot resolve e.g. simple_contract_check and every caller
+# needs a preloaded runtime dylib, which switches the JIT's whole rt-symbol
+# surface to that second (stale) runtime copy:
+# doc/08_tracking/bug/seed_scv_cold_init_second_file_event_fails_2026-11-05.md
+rustflags = [
+    "-C", "link-arg=-Wl,-export_dynamic",
+]
+
+[target.x86_64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-Wl,-export_dynamic",
+]
+
+[target.x86_64-pc-windows-msvc]
+# clang-only policy (.claude/rules/code-style.md, 2026-09-24): never `cl`,
+# never MSVC `link.exe`. `lld-link` is LLD's COFF linker driver -- it accepts
+# the same /OPT:REF, /OPT:ICF and other MSVC-flavour flags `link.exe` does
+# (it is a drop-in linker.exe-CLI-compatible replacement), so it is NOT the
+# same risk the old comment warned about for clang-cl-as-linker: clang-cl is a
+# C COMPILER DRIVER that reinterprets argv before invoking a linker, which is
+# what could mis-pass Rust's raw `-C link-arg=...` flags; `lld-link` IS the
+# linker itself, with no driver translation step in front of it, so Cargo's
+# linker-argv contract holds. scripts/setup/windows-msvc-bootstrap-env.shs
+# puts the LLVM 23 `bin/` directory (which ships `lld-link.exe`) on PATH and
+# no longer puts the MSVC `VC/Tools/.../bin/Hostx64/x64` directory on PATH, so
+# a bare `link.exe`/`cl.exe` cannot shadow this even by accident.
+linker = "lld-link"
+# Size optimization linker flags (Windows MSVC equivalent of --gc-sections)
+rustflags = [
+    # Remove unreferenced functions/data
+    "-C", "link-arg=/OPT:REF",
+    # Fold identical COMDATs (identical function folding)
+    "-C", "link-arg=/OPT:ICF",
+    # Reproducible link (bug seed_rust_build_not_reproducible_2026-11-02):
+    # without /Brepro lld-link stamps the COFF TimeDateStamp from the wall
+    # clock, so identical source never hashes equal and the native object
+    # cache (keyed on the compiler binary) misses on every reseed. The PDB
+    # half is handled in driver/build.rs (/DEBUG:NONE for bootstrap bins).
+    "-C", "link-arg=/Brepro",
+]
+
+# Cross-compilation linker configs for non-Windows targets. clang-only policy:
+# these used to invoke a GCC cross toolchain (`*-gcc`) by name, in violation
+# of "never gcc" (.claude/rules/code-style.md). clang is a native cross
+# compiler/linker driver -- one binary handles every target via `--target=`,
+# so no per-arch GCC cross-toolchain package is required at all. Not
+# verified on this Windows host: it has no aarch64/riscv64 Linux cross
+# sysroot installed, so `cargo check --target aarch64-unknown-linux-gnu`
+# cannot be exercised here. Verify on a Linux host with those cross sysroots
+# before relying on this for an actual cross-build.
+[target.aarch64-unknown-linux-gnu]
+linker = "clang"
+# --export-dynamic: same contract as the x86_64 Linux section above. The
+# interpreter resolves the rt_vulkan_* family table (interpreter_extern/vulkan.rs)
+# and the SMF loader resolves runtime symbols with dlsym(RTLD_DEFAULT) on the
+# main binary. A seed linked without it has an empty dynamic symbol table and every
+# such call fails with "is not linked into this binary".
+rustflags = [
+    "-C", "link-arg=--target=aarch64-linux-gnu",
+    "-C", "link-arg=-Wl,--export-dynamic",
+]
+
+[target.riscv64gc-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=--target=riscv64-linux-gnu"]

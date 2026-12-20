@@ -1,0 +1,3141 @@
+use compiler.mir.mir_instruction_support.{MirCallOrigin, mir_call_origin_uses_local_symbols, mir_call_origin_uses_local_symbols_named}
+use compiler.backend.float_literal_owner.{float_literal_scalar}
+use std.common.binary_io.{f64_to_bits, f32_to_bits}
+use std.common.text_bytes.{text_to_utf8_bytes}
+# Cranelift Codegen Adapter
+#
+# Implements the Codegen trait for the Cranelift backend.
+# Translates MIR to native object code via Cranelift SFFI calls.
+#
+# Architecture:
+#   MirModule -> for each MirFunction -> build Cranelift function -> emit .o file
+#
+# The adapter calls SFFI functions defined in src/lib/nogc_sync_mut/sffi/codegen.spl
+# which delegate to Rust code in src/compiler_rust/compiler/src/codegen/cranelift_sffi.rs.
+
+use compiler.mir.mir_types.{MirType, MirTypeKind, MirSignature, MirConstValue, MirStatic, LocalId, LocalKind, MirLocal}
+use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBody, MirBlock, BlockId, MirInst, MirInstKind, MirBinOp, MirUnaryOp,
+    MirOperand, MirOperandKind, MirTerminator, SwitchCase}
+use compiler.backend.backend.backend_types.{BackendKind, CodegenTarget, BackendCompileOptions, OptimizationLevel, CompileError, compileerror_backend_error, compileerror_target_unsupported}
+use compiler.backend.codegen_types.{Codegen, CodegenOutput, CodegenOutputKind}
+use compiler.backend.runtime_compiler.{_get_temp_dir}
+use compiler.backend.cranelift_gemm_fusion.{GemmAddFusion, detect_gemm_add_pair}
+use compiler.backend.cranelift_global_address.*
+use compiler.backend.cranelift_runtime_imports.{translate_runtime_import_call_f64_i64, translate_runtime_import_call_i64_f64, translate_runtime_import_call_i64_i64_f64_i64, translate_runtime_import_call_i64, translate_runtime_import_call_i8, translate_runtime_import_call_void, cl_declare_import_function, cl_import_ledger_begin, cl_import_ledger_end, cl_jit_refuse_call_abi, cl_jit_import_refused, cl_aot_call_abi_begin, cl_aot_call_abi_end, cl_aot_refuse_call_abi}
+use compiler.backend.mir_target_context_provider.{backend_requested_aot_target_triple}
+use compiler.backend.aot_target_normalization.{backend_normalize_requested_aot_target}
+use compiler.backend.linker.platform_defaults.{resolve_hardening}
+use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted, mir_module_statics_sorted}
+use compiler.mir.mir_call_ownership.{mir_runtime_owned_call_name, mir_runtime_owned_local_symbol}
+use compiler.mir.text_extern_abi.{runtime_tuple_result_facade}
+use compiler.common.dependency.visibility.{Visibility}
+use std.nogc_sync_mut.sffi.codegen.*
+use compiler.mir.mir_instruction_support.{mir_operand_const_int}
+use compiler.backend.common.mir_inst_variant_name.{mir_instkind_variant_name}
+use compiler.backend.jit_extern_resolution.{jit_module_extern_errors, jit_callee_names, jit_refused_import_errors, jit_i64_entry_error}
+use std.nogc_sync_mut.io.file_ops.{file_delete}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
+
+@unsafe(reason: "raw file-read ABI; contract: nil means the read failed", capabilities: [ffi])
+extern fn rt_file_read_bytes(path: text) -> [u8]?
+@unsafe(reason: "raw backend-policy environment read; empty text conflates unset input with provider failure", capabilities: [ffi])
+extern fn rt_env_get(key: text) -> text?  # nil when unset; callers here use `?? ""` because unset == empty is the intended semantics
+extern fn rt_enum_discriminant(value: MirInstKind) -> i64
+extern fn rt_enum_payload(value: MirInstKind) -> i64
+extern fn rt_tuple_get(tuple: i64, index: i64) -> i64
+
+fn cranelift_file_read_bytes(path: text) -> [u8]:
+    # nil on an unreadable file; both call sites already treat an empty result as
+    # "empty or unreadable", so collapsing keeps the wrapper total (E-SFFI-016).
+    unsafe(capabilities: [ffi]):
+        rt_file_read_bytes(path) ?? []
+
+var _cranelift_temp_seq: i64 = 0
+
+# Provider `spl_cranelift_new_aot_module_config_v2` rejects module names longer
+# than 256 bytes via `strict_abi_text(..., 256)`, and POSIX/Linux filenames are
+# limited to 255 bytes (`NAME_MAX`). Deep worktree + SCV snapshot paths easily
+# exceed both limits; bound labels deterministically with an FNV-1a digest.
+val CRANELIFT_AOT_MODULE_NAME_MAX_LEN: i64 = 200
+val CRANELIFT_TEMP_OBJECT_NAME_MAX_LEN: i64 = 160
+val _CRANELIFT_HEX_DIGITS: text = "0123456789abcdef"
+
+fn _cranelift_fnv1a_hex16(input: text) -> text:
+    val bytes = text_to_utf8_bytes(input)
+    var hash: u64 = 14695981039346656037
+    val prime: u64 = 1099511628211
+    for b in bytes:
+        hash = (hash xor (b as u64)) * prime
+    var hex_parts: [text] = []
+    var shift: i64 = 60
+    while shift >= 0:
+        val nibble = ((hash >> (shift as u64)) & 15) as i64
+        hex_parts.push(_CRANELIFT_HEX_DIGITS.substring(nibble, nibble + 1))
+        shift = shift - 4
+    hex_parts.join("")
+
+fn _cranelift_bound_module_label(raw_name: text, max_len: i64) -> text:
+    val clean = if raw_name == "": "module" else: raw_name
+    val utf8_bytes = text_to_utf8_bytes(clean)
+    if utf8_bytes.len() <= max_len:
+        return clean
+    val digest = _cranelift_fnv1a_hex16(clean)
+    val tail_budget = max_len - 17
+    if tail_budget <= 0:
+        return digest.substring(0, max_len)
+    var tail_bytes: [u8] = []
+    val start_idx = if utf8_bytes.len() > tail_budget: utf8_bytes.len() - tail_budget else: 0
+    var i = start_idx
+    while i < utf8_bytes.len():
+        val b = utf8_bytes[i]
+        val bi = b as i64
+        if (bi >= 48 and bi <= 57) or (bi >= 65 and bi <= 90) or (bi >= 97 and bi <= 122) or bi == 46 or bi == 45 or bi == 95:
+            tail_bytes.push(b)
+        else:
+            tail_bytes.push(95 as u8)
+        i = i + 1
+    var tail_parts: [text] = []
+    for tb in tail_bytes:
+        val code = tb as i64
+        tail_parts.push(_cranelift_ascii_char(code))
+    val tail = tail_parts.join("")
+    "{digest}_{tail}"
+
+fn _cranelift_ascii_char(code: i64) -> text:
+    if code >= 48 and code <= 57:
+        val digits = "0123456789"
+        val idx = code - 48
+        return digits.substring(idx, idx + 1)
+    if code >= 65 and code <= 90:
+        val upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        val idx = code - 65
+        return upper.substring(idx, idx + 1)
+    if code >= 97 and code <= 122:
+        val lower = "abcdefghijklmnopqrstuvwxyz"
+        val idx = code - 97
+        return lower.substring(idx, idx + 1)
+    if code == 46:
+        return "."
+    if code == 45:
+        return "-"
+    "_"
+
+pub fn cranelift_aot_module_name(module_name: text) -> text:
+    """Return a non-empty Cranelift AOT module label bounded within the provider's 256-byte ABI cap."""
+    _cranelift_bound_module_label(module_name, CRANELIFT_AOT_MODULE_NAME_MAX_LEN)
+
+pub fn cranelift_sanitize_module_name(module_name: text) -> text:
+    """Replace path separators in a module name so temp object filenames stay flat."""
+    val clean = module_name.replace("/", "_").replace("\\", "_").replace(":", "_")
+    if clean == "": "module" else: clean
+
+pub fn cranelift_temp_object_path(module_name: text) -> text:
+    """Build a collision-free temporary .o path scoped to this PID, timestamp, and sequence."""
+    _cranelift_temp_seq = _cranelift_temp_seq + 1
+    val safe_name = _cranelift_bound_module_label(
+        cranelift_sanitize_module_name(module_name),
+        CRANELIFT_TEMP_OBJECT_NAME_MAX_LEN)
+    "{_get_temp_dir()}/simple_cranelift_{safe_name}_{getpid()}_{time_now_unix_micros()}_{_cranelift_temp_seq}.o"
+
+var _cl_trace_cached: i64 = -1
+var _cl_inst_disc_ready: bool = false
+var _cl_const_disc: i64 = 0
+var _cl_copy_disc: i64 = 0
+
+fn _cl_direct_trace_enabled() -> bool:
+    if _cl_trace_cached < 0:
+        val enabled = ((rt_env_get("SIMPLE_CRANELIFT_TRACE") ?? "") == "1") or ((rt_env_get("SIMPLE_COMPILER_TRACE") ?? "") == "1")
+        _cl_trace_cached = if enabled: 1 else: 0
+    _cl_trace_cached == 1
+
+fn _cl_ensure_inst_discs():
+    if not _cl_inst_disc_ready:
+        _cl_const_disc = rt_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
+        _cl_copy_disc = rt_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
+        _cl_inst_disc_ready = true
+
+fn cranelift_emit_and_read_object_bytes(cl_module: i64, module_name: text, log_emit: bool) -> Result<CodegenOutput, CompileError>:
+    """Emit a Cranelift module to a unique temp .o path, read its bytes, and always unlink it."""
+    val output_path = cranelift_temp_object_path(module_name)
+    if log_emit and _cl_direct_trace_enabled():
+        print "[cranelift-direct] emit {output_path}"
+    val ok = cranelift_emit_object(cl_module, output_path)
+    cranelift_free_module(cl_module)
+
+    if not ok:
+        val _deleted = file_delete(output_path)
+        return Err(compileerror_backend_error(BackendKind.Cranelift,
+            "Failed to emit object file"))
+
+    val object_bytes = cranelift_file_read_bytes(output_path)
+    val _deleted = file_delete(output_path)
+    if object_bytes.len() == 0:
+        return Err(compileerror_backend_error(BackendKind.Cranelift,
+            "Emitted object file was empty or unreadable: {output_path}"))
+    Ok(CodegenOutput.object(module_name, object_bytes))
+
+# ============================================================================
+# Cranelift Type Constants (must match cranelift_sffi.rs)
+# ============================================================================
+
+val CL_TYPE_I8: i64 = 1
+val CL_TYPE_I16: i64 = 2
+val CL_TYPE_I32: i64 = 3
+val CL_TYPE_I64: i64 = 4
+val CL_TYPE_F32: i64 = 5
+val CL_TYPE_F64: i64 = 6
+val CL_TYPE_B1: i64 = 7
+val CL_TYPE_PTR: i64 = 8
+
+# Comparison condition codes
+val CL_CMP_EQ: i64 = 0
+val CL_CMP_NE: i64 = 1
+val CL_CMP_SLT: i64 = 2
+val CL_CMP_SLE: i64 = 3
+val CL_CMP_SGT: i64 = 4
+val CL_CMP_SGE: i64 = 5
+val CL_CMP_ULT: i64 = 6
+val CL_CMP_ULE: i64 = 7
+val CL_CMP_UGT: i64 = 8
+val CL_CMP_UGE: i64 = 9
+
+# Float comparison condition codes
+val CL_FCMP_EQ: i64 = 0
+val CL_FCMP_NE: i64 = 1
+val CL_FCMP_LT: i64 = 2
+val CL_FCMP_LE: i64 = 3
+val CL_FCMP_GT: i64 = 4
+val CL_FCMP_GE: i64 = 5
+
+# Linkage
+val CL_LINKAGE_EXPORT: i64 = 0
+val CL_LINKAGE_IMPORT: i64 = 1
+val CL_LINKAGE_LOCAL: i64 = 2
+val CL_LINKAGE_HIDDEN: i64 = 3
+# module-scoped instance (`MirFunction.is_comdat`): every requesting object
+# carries its own copy and the linker keeps one -- the cranelift analogue of the
+# `linkonce_odr` + `comdat any` MirToLlvm emits. The SFFI places it in a
+# COMDAT(any) group (ELF: weak in a group; COFF: IMAGE_COMDAT_SELECT_ANY) or,
+# on Mach-O, marks it N_WEAK_DEF. See comdat_instance_linkage in cranelift_sffi.rs.
+val CL_LINKAGE_COMDAT: i64 = 4
+
+fn cranelift_function_linkage(func: MirFunction) -> i64:
+    if func.is_comdat: CL_LINKAGE_COMDAT else: CL_LINKAGE_EXPORT
+val CRANELIFT_STATIC_MAX_ALIGNMENT: i64 = 4096
+
+# Takes the MirStatic (both callers pass one): the original signature took a
+# bare Visibility, so matching a MirStatic against it fell through every arm.
+pub fn cranelift_static_linkage(static_: MirStatic) -> i64:
+    if static_.is_external: return CL_LINKAGE_IMPORT
+    match static_.visibility:
+        case Visibility.Public: CL_LINKAGE_EXPORT
+        case Visibility.Private: CL_LINKAGE_LOCAL
+        case Visibility.Peer | Visibility.Up | Visibility.Internal | Visibility.Package: CL_LINKAGE_HIDDEN
+
+pub fn cranelift_static_alignment(static_: MirStatic) -> i64:
+    if static_.alignment == 0:
+        return static_.type_.alignment()
+    if static_.alignment < 0 or static_.alignment > CRANELIFT_STATIC_MAX_ALIGNMENT:
+        return -1
+    if (static_.alignment & (static_.alignment - 1)) != 0:
+        return -1
+    static_.alignment
+
+# Calling convention
+val CL_CC_PLATFORM: i64 = -1
+
+# Target
+val CL_TARGET_X86_64: i64 = 0
+val CL_TARGET_AARCH64: i64 = 1
+val CL_TARGET_RISCV64: i64 = 2
+
+# ============================================================================
+# Cranelift Codegen Adapter
+# ============================================================================
+
+class CraneliftCodegenAdapter:
+    """Adapts Cranelift backend to the Codegen trait interface."""
+    options: BackendCompileOptions
+    retained_target_triple: text? = None
+    retained_cpu_v2: text? = None
+    retained_features_v2: [text] = []
+    bare_metal: bool = false
+    hardening_preset: text = "hosted"
+
+pub struct CraneliftSimpleOsSspPolicy:
+    """Explicit SimpleOS SSP admission verdict for the Cranelift backend."""
+    target_os: text
+    bare_metal: bool
+    hardening_preset: text
+    ssp_required: bool
+    allowed: bool
+    refusal_reason: text
+
+pub fn cranelift_simpleos_ssp_enabled(target_os: text, bare_metal: bool, hardening_preset: text) -> bool:
+    """Return true when SimpleOS SSP is required for this target/preset, matching MirToLlvm."""
+    val normalized_os = target_os.trim().lower()
+    normalized_os == "simpleos" and not bare_metal and resolve_hardening(hardening_preset).ssp
+
+pub fn cranelift_simpleos_ssp_refusal_error(target_os: text, bare_metal: bool, hardening_preset: text) -> text:
+    """Return an explicit fail-closed refusal message when hosted SimpleOS requires SSP on Cranelift."""
+    val normalized_os = target_os.trim().lower()
+    if not cranelift_simpleos_ssp_enabled(normalized_os, bare_metal, hardening_preset):
+        return ""
+    val preset_label = if hardening_preset.trim() == "": "hosted" else: hardening_preset.trim()
+    "E-BACKEND-CRANELIFT-SSP: hosted SimpleOS target requires stack-smashing protector (hardening_preset='{preset_label}'), which Cranelift lacks (no stack-canary prologue/epilogue codegen); use LLVM backend or opt out via bare_metal=true or hardening_preset='embedded_with_heap'"
+
+pub fn cranelift_simpleos_ssp_policy(target_os: text, bare_metal: bool, hardening_preset: text) -> CraneliftSimpleOsSspPolicy:
+    """Resolve explicit SimpleOS SSP policy and fail-closed Cranelift admission verdict."""
+    val normalized_os = target_os.trim().lower()
+    val ssp_required = cranelift_simpleos_ssp_enabled(normalized_os, bare_metal, hardening_preset)
+    val refusal_reason = cranelift_simpleos_ssp_refusal_error(normalized_os, bare_metal, hardening_preset)
+    CraneliftSimpleOsSspPolicy(
+        target_os: normalized_os,
+        bare_metal: bare_metal,
+        hardening_preset: hardening_preset,
+        ssp_required: ssp_required,
+        allowed: not ssp_required,
+        refusal_reason: refusal_reason
+    )
+
+fn cranelift_is_simpleos_triple(triple: text) -> bool:
+    val lower = triple.trim().lower()
+    lower == "simpleos" or lower.contains("-simpleos") or lower.starts_with("simpleos-")
+
+fn cranelift_effective_target_os(target: CodegenTarget, retained_target_triple: text?) -> text:
+    if target == CodegenTarget.SimpleOS_X86_64:
+        return "simpleos"
+    if val triple = retained_target_triple:
+        if cranelift_is_simpleos_triple(triple):
+            return "simpleos"
+        if triple.trim() != "":
+            return ""
+    val env_target = unsafe(capabilities: [ffi]):
+        (rt_env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? "").trim().lower()
+    if cranelift_is_simpleos_triple(env_target):
+        return "simpleos"
+    ""
+
+pub fn cranelift_simpleos_ssp_compile_guard(
+    target: CodegenTarget,
+    retained_target_triple: text?,
+    bare_metal: bool,
+    hardening_preset: text
+) -> Result<bool, CompileError>:
+    """Refuse silent unguarded Cranelift emission when hosted SimpleOS requires SSP."""
+    val target_os = cranelift_effective_target_os(target, retained_target_triple)
+    val policy = cranelift_simpleos_ssp_policy(target_os, bare_metal, hardening_preset)
+    if not policy.allowed:
+        return Err(compileerror_backend_error(BackendKind.Cranelift, policy.refusal_reason))
+    Ok(true)
+
+fn cranelift_resolve_aot_target_triple(target: CodegenTarget, retained_target_triple: text?) -> text:
+    if val triple = retained_target_triple:
+        return backend_normalize_requested_aot_target(triple)
+    backend_requested_aot_target_triple(target.to_text())
+
+pub fn cranelift_isa_opt_level_v2(options: BackendCompileOptions) -> i64:
+    match options.opt_level:
+        case OptimizationLevel.None_ | OptimizationLevel.Debug: 0
+        # Cranelift 0.116 has no distinct O1/Basic mode; fail closed rather
+        # than substitute its size-oriented mode for the retained request.
+        case OptimizationLevel.Basic: -1
+        case OptimizationLevel.Size: 1
+        case OptimizationLevel.Standard | OptimizationLevel.Speed: 2
+        # Aggressive still selects the aggressive MIR pipeline. Cranelift's
+        # ISA has no O3 setting: its maximum supported setting is speed (2),
+        # which the provider validates and reports back without substitution.
+        case OptimizationLevel.Aggressive: 2
+
+fn cranelift_new_aot_for_request_v2(
+    name: text, target: text, options: BackendCompileOptions,
+    cpu: text?, features: [text]
+) -> i64:
+    val bounded_name = cranelift_aot_module_name(name)
+    if val requested_cpu = cpu:
+        val expected_opt = cranelift_isa_opt_level_v2(options)
+        val module = cranelift_new_aot_module_config_v2(
+            bounded_name, target, requested_cpu, expected_opt, features)
+        if module == 0: return 0
+        if cranelift_aot_opt_level_v2(module) != expected_opt:
+            cranelift_free_module(module)
+            return 0
+        for feature in features:
+            if cranelift_aot_isa_feature_v2(module, feature) != 1:
+                cranelift_free_module(module)
+                return 0
+        return module
+    cranelift_new_aot_module(bounded_name, target)
+
+fn cranelift_declare_and_compile_functions(cl_module: i64, module: MirModule,
+    global_handles: Dict<i64, CraneliftGlobalBinding>, jit: bool) -> text:
+    """Lower every function of `module` into `cl_module` (AOT or JIT).
+    Returns the name of the function that failed, or "" when all compiled."""
+    val functions = mir_module_functions_sorted(module)
+    var func_handles: Dict<text, i64> = {}
+    val trace_direct = _cl_direct_trace_enabled()
+    for func in functions:
+        val emit_name = cl_function_emit_name(func.name)
+        if not jit and trace_direct:
+            print "[cranelift-direct] declare {emit_name}"
+        val sig = build_signature(func.signature, func.name == "main")
+        val handle = cranelift_declare_function(cl_module, emit_name, sig, cranelift_function_linkage(func))
+        func_handles[func.name] = handle
+
+    for func in functions:
+        if not jit and trace_direct:
+            print "[cranelift-direct] compile {func.name}"
+        if not compile_function(cl_module, func, func_handles, global_handles, jit):
+            return func.name
+    ""
+
+# Any code outside the provider's explicit CL_TARGET_* set selects the host
+# triple. A callable JIT module must match the host; cross targets are AOT.
+val CL_TARGET_HOST: i64 = -1
+
+pub fn cranelift_jit_run_main(module: MirModule) -> Result<i64, text>:
+    """Compile `module` into a host JIT module and call its `main`.
+
+    Same lowering as the AOT lane. Callees that cannot be bound are refused by
+    name before any code is generated (jit_extern_resolution); every import the
+    lowering declares is admitted or refused by the provider at declaration,
+    and a refused one is reported by name before finalize."""
+    val refusals = jit_module_extern_errors(module)
+    if refusals.len() > 0:
+        return Err(refusals.join("; "))
+    val entry_error = jit_i64_entry_error(module)
+    if entry_error != "":
+        return Err(entry_error)
+
+    val cl_module = cranelift_new_module(module.name, CL_TARGET_HOST)
+    if cl_module == 0:
+        return Err("E-JIT-MODULE: the Cranelift provider refused a host JIT module for {module.name}")
+    val global_handles = declare_module_statics(cl_module, module)
+    if global_handles.has(STATICS_FAILED_KEY):
+        cranelift_free_module(cl_module)
+        return Err("E-JIT-STATICS: failed to declare statics of {module.name}")
+    cl_import_ledger_begin(cl_module, jit_callee_names(module, MirCallOrigin.Foreign))
+    val failed_function = cranelift_declare_and_compile_functions(cl_module, module, global_handles, true)
+    val ledger = cl_import_ledger_end()
+    # Reported before a function failure: a refused import latches the
+    # provider module, so the function that declared it fails too.
+    var unbound: [text] = ledger.abi_errors
+    for refusal in jit_refused_import_errors(module, ledger.refused):
+        unbound = unbound.push(refusal)
+    if unbound.len() > 0:
+        cranelift_free_module(cl_module)
+        return Err(unbound.join("; "))
+    if failed_function != "":
+        cranelift_free_module(cl_module)
+        return Err("E-JIT-COMPILE: failed to compile function {failed_function}")
+    if cranelift_finalize_module(cl_module) == 0:
+        cranelift_free_module(cl_module)
+        return Err("E-JIT-FINALIZE: the Cranelift provider rejected {module.name}")
+    val entry = cranelift_get_function_ptr(cl_module, cl_function_emit_name("main"))
+    if entry == 0:
+        cranelift_free_module(cl_module)
+        return Err("E-JIT-ENTRY: no native address for main of {module.name}")
+    val result = cranelift_call_function_ptr(entry, 0, 0)
+    cranelift_free_module(cl_module)
+    Ok(result)
+
+pub fn cranelift_compile_module_direct(options: BackendCompileOptions, module: MirModule,
+    retained_target_triple: text? = None, retained_cpu_v2: text? = None,
+    retained_features_v2: [text] = [],
+    bare_metal: bool = false, hardening_preset: text = "hosted") -> Result<CodegenOutput, CompileError>:
+    val trace_direct = _cl_direct_trace_enabled()
+    if trace_direct:
+        print "[cranelift-direct] start"
+    val target_code = codegen_target_to_cl(options.target)
+    if target_code < 0:
+        return Err(compileerror_target_unsupported(BackendKind.Cranelift, options.target))
+    match cranelift_simpleos_ssp_compile_guard(
+        options.target, retained_target_triple, bare_metal, hardening_preset):
+        case Err(err): return Err(err)
+        case Ok(_): ()
+    val target_triple = cranelift_resolve_aot_target_triple(options.target, retained_target_triple)
+    if trace_direct:
+        print "[cranelift-direct] target"
+
+    val cl_module = cranelift_new_aot_for_request_v2(
+        "bootstrap_main", target_triple, options, retained_cpu_v2, retained_features_v2)
+    if cl_module == 0:
+        return Err(compileerror_backend_error(BackendKind.Cranelift,
+            "Failed to create Cranelift AOT module"))
+    if trace_direct:
+        print "[cranelift-direct] module"
+
+    val global_handles = declare_module_statics(cl_module, module)
+    if global_handles.has(STATICS_FAILED_KEY):
+        cranelift_free_module(cl_module)
+        return Err(compileerror_backend_error(BackendKind.Cranelift,
+            "Failed to declare module statics"))
+
+    cl_aot_call_abi_begin(cl_module)
+    val failed_function = cranelift_declare_and_compile_functions(cl_module, module, global_handles, false)
+    # Reported before a function failure: the placeholder a refused call
+    # leaves behind may be what failed that function.
+    val call_abi_refusals = cl_aot_call_abi_end()
+    if call_abi_refusals.len() > 0:
+        cranelift_free_module(cl_module)
+        return Err(compileerror_backend_error(BackendKind.Cranelift,
+            call_abi_refusals.join("; ")))
+    if failed_function != "":
+        cranelift_free_module(cl_module)
+        return Err(compileerror_backend_error(BackendKind.Cranelift,
+            "Failed to compile function: {failed_function}"))
+
+    cranelift_emit_and_read_object_bytes(cl_module, module.name, true)
+
+impl Codegen for CraneliftCodegenAdapter:
+    fn backend_kind() -> BackendKind: BackendKind.Cranelift
+    fn backend_name() -> text: "cranelift"
+
+    fn supports_target(target: CodegenTarget) -> bool:
+        codegen_target_to_cl(target) >= 0
+
+    fn output_kind() -> CodegenOutputKind: CodegenOutputKind.ObjectCode
+
+    fn compile_module(module: MirModule) -> Result<CodegenOutput, CompileError>:
+        val target_code = codegen_target_to_cl(self.options.target)
+        if target_code < 0:
+            return Err(compileerror_target_unsupported(BackendKind.Cranelift, self.options.target))
+        match cranelift_simpleos_ssp_compile_guard(
+            self.options.target, self.retained_target_triple, self.bare_metal, self.hardening_preset):
+            case Err(err): return Err(err)
+            case Ok(_): ()
+        val target_triple = cranelift_resolve_aot_target_triple(self.options.target, self.retained_target_triple)
+
+        # Create AOT module
+        val cl_module = cranelift_new_aot_for_request_v2(
+            module.name, target_triple, self.options,
+            self.retained_cpu_v2, self.retained_features_v2)
+        if cl_module == 0:
+            return Err(compileerror_backend_error(BackendKind.Cranelift,
+                "Failed to create Cranelift AOT module"))
+
+        val global_handles = declare_module_statics(cl_module, module)
+        if global_handles.has(STATICS_FAILED_KEY):
+            cranelift_free_module(cl_module)
+            return Err(compileerror_backend_error(BackendKind.Cranelift,
+                "Failed to declare module statics"))
+
+        # First pass: declare all functions so forward references work
+        var func_handles: Dict<text, i64> = {}
+        for func in mir_module_functions_sorted(module):
+            val sig = build_signature(func.signature, func.name == "main")
+            val emit_name = cl_function_emit_name(func.name)
+            val handle = cranelift_declare_function(cl_module, emit_name, sig, cranelift_function_linkage(func))
+            func_handles[func.name] = handle
+
+        # Second pass: compile each function. A refused cross-module call is
+        # recorded, not fatal: every function is still lowered so the module
+        # reports all of its refusals, and the module fails below -- before
+        # any object is emitted -- instead of aborting the codegen worker.
+        cl_aot_call_abi_begin(cl_module)
+        var failed_function = ""
+        for func in mir_module_functions_sorted(module):
+            if failed_function == "":
+                if not compile_function(cl_module, func, func_handles, global_handles, false):
+                    failed_function = func.name
+        # Reported before a function failure: the placeholder a refused call
+        # leaves behind may be what failed that function.
+        val call_abi_refusals = cl_aot_call_abi_end()
+        if call_abi_refusals.len() > 0:
+            cranelift_free_module(cl_module)
+            return Err(compileerror_backend_error(BackendKind.Cranelift,
+                call_abi_refusals.join("; ")))
+        if failed_function != "":
+            cranelift_free_module(cl_module)
+            return Err(compileerror_backend_error(BackendKind.Cranelift,
+                "Failed to compile function: {failed_function}"))
+
+        # Emit object file
+        cranelift_emit_and_read_object_bytes(cl_module, module.name, false)
+
+# ============================================================================
+# Target Mapping
+# ============================================================================
+
+fn codegen_target_to_cl(target: CodegenTarget) -> i64:
+    match target:
+        case X86_64 | SimpleOS_X86_64: CL_TARGET_X86_64
+        case AArch64: CL_TARGET_AARCH64
+        case Riscv64: CL_TARGET_RISCV64
+        case Host: CL_TARGET_X86_64
+        case _: -1
+
+# ============================================================================
+# MIR Type → Cranelift Type Code
+# ============================================================================
+
+fn mir_type_to_cl(ty: MirType) -> i64:
+    match ty.kind:
+        case I8 | U8: CL_TYPE_I8
+        case I16 | U16: CL_TYPE_I16
+        case I32 | U32: CL_TYPE_I32
+        case I64 | U64: CL_TYPE_I64
+        case F32: CL_TYPE_F32
+        case F64: CL_TYPE_F64
+        # Bool is uniformly I64 in this backend (2026-07-13, whole-compiler
+        # redeploy): every cross-module/extern call site uses the all-i64
+        # fallback signature in cl_translate_call, bool values flow as i64
+        # (consts, call results, icmp/fcmp FFI results are ALREADY i64), and
+        # mapping Bool to B1/i8 only in build_signature made signatures
+        # disagree with both bodies and callers ("return v15: result 0 has
+        # type i64, must match function signature of i8" / "arg 1 (v12) has
+        # type i8, expected i64"). Slot sizes get an 8-byte floor below.
+        case Bool: CL_TYPE_I64
+        case Ptr(_, _) | Ref(_, _) | FuncPtr(_) | Opaque(_): CL_TYPE_PTR
+        case Struct(_) | Enum(_) | Array(_, _) | Dict(_, _) | Slice(_) | Tuple(_): CL_TYPE_PTR
+        case Unit: CL_TYPE_I64
+        case _: CL_TYPE_I64
+
+# ============================================================================
+# Signature Building
+# ============================================================================
+
+# Sub-64 int types widen to I64 in signatures: the lane is uniformly i64
+# (loads, consts, cmp results all produce I64), so a narrow declared
+# param/return width can never be satisfied by a produced value
+# (probe_enum6: `return v21: result 0 has type i64, must match function
+# signature of i16`).
+fn sig_type_to_cl(ty: MirType) -> i64:
+    val cl = mir_type_to_cl(ty)
+    if cl == CL_TYPE_I8 or cl == CL_TYPE_I16 or cl == CL_TYPE_I32:
+        return CL_TYPE_I64
+    return cl
+
+pub fn build_signature(sig: MirSignature, is_main: bool) -> i64:
+    # Fail closed on nil signature fields instead of the unguarded-deref SEGV
+    # recorded in doc/08_tracking/bug/
+    # stage2_cranelift_direct_segv_nil_struct_fields_2026-08-24: a
+    # stage2-generated compiler can hold a MirSignature whose params or
+    # return_type read back nil at runtime, and both reads below would
+    # otherwise dereference address 0.
+    if sig == nil or sig.params == nil or sig.return_type == nil:
+        panic("compile error: E-BACKEND-CRANELIFT-NIL-SIG: function signature is nil or has nil params/return_type; refusing to build a Cranelift signature")
+    val cl_sig = cranelift_new_signature(CL_CC_PLATFORM)
+    for param in sig.params:
+        cranelift_sig_add_param(cl_sig, sig_type_to_cl(param))
+    if is_main:
+        cranelift_sig_set_return(cl_sig, CL_TYPE_I64)
+    elif sig.return_type.kind != MirTypeKind.Unit:
+        cranelift_sig_set_return(cl_sig, sig_type_to_cl(sig.return_type))
+    cl_sig
+
+# Split supported/value pair instead of one `-> i64?` accessor: Option
+# returns from live-interpreted compiler code are unreliable (same seed
+# interpreter bug as STATICS_FAILED_KEY above).
+pub fn cranelift_static_init_supported(static_: MirStatic) -> bool:
+    # Imported declarations never own initial storage bytes.
+    if static_.is_external and static_.init.?: return false
+    match static_.type_.kind:
+        case F32 | F64:
+            if not static_.init.?:
+                return true
+            match static_.init.unwrap().value:
+                case Zero: return true
+                case Float(_): return true
+                case FloatLexeme(_): return true
+                case _: return false
+        case I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64 | Bool:
+            ()
+        case Ptr(_, _) | Ref(_, _) | FuncPtr(_) | Opaque(_) |
+                Struct(_) | Enum(_) | Array(_, _) | Dict(_, _) | Slice(_) | Tuple(_):
+            # These MIR values use one runtime handle, matching mir_type_to_cl.
+            # Their guarded module initializer stores the actual value later.
+            return not static_.init.?
+        case _:
+            return false
+    if not static_.init.?:
+        return true
+    match static_.init.unwrap().value:
+        case Int(_): true
+        case Bool(_): true
+        case Zero: true
+        case _: false
+
+pub fn cranelift_static_init_bits_value(static_: MirStatic) -> i64:
+    if not static_.init.?:
+        return 0
+    match static_.init.unwrap().value:
+        case Int(value): value
+        case Bool(value): if value: 1 else: 0
+        case Float(value): cranelift_float_static_bits(static_.type_, value)
+        case FloatLexeme(text_value): cranelift_float_static_bits(static_.type_, float_literal_scalar(text_value))
+        case _: 0
+
+# IEEE-754 bit pattern, zero-extended: F32 -> low 32 bits (the provider writes
+# 4 bytes for CL_TYPE_F32), F64 -> all 64 bits.
+fn cranelift_float_static_bits(type_: MirType, value: f64) -> i64:
+    match type_.kind:
+        case F32: (f32_to_bits(value as f32) as i64) & 0xFFFFFFFF
+        case _: f64_to_bits(value) as i64
+
+# Sentinel key marking declare_module_statics failure. Real symbol ids are
+# non-negative, so -1 never collides. This avoids returning Dict<i64,i64>?:
+# in the live-interpreted native-build context an Option<Dict> return is
+# erased to nil even when the callee returns Some (seed interpreter bug —
+# see doc/08_tracking/bug/interp_option_dict_return_erased.md).
+val STATICS_FAILED_KEY: i64 = -1
+
+fn declare_module_statics(cl_module: i64, module: MirModule) -> Dict<i64, CraneliftGlobalBinding>:
+    var handles: Dict<i64, CraneliftGlobalBinding> = {}
+    val failed = CraneliftGlobalBinding(data_handle: 0, accessor_handle: 0)
+    for static_ in mir_module_statics_sorted(module):
+        if not cranelift_static_init_supported(static_):
+            print "[cranelift] unsupported module static '{static_.name}' (non-scalar type or non-const init)"
+            handles[STATICS_FAILED_KEY] = failed
+            return handles
+        if static_.is_external:
+            if not static_.visibility.is_public():
+                print "[cranelift] imported non-public module static '{static_.name}' requires visibility-preserving accessor support"
+                handles[STATICS_FAILED_KEY] = failed
+                return handles
+            # No data definition in the consumer: bind the provider's address
+            # through the existing function-import ABI.
+            val accessor = cranelift_import_global_accessor_v1(cl_module, static_.name)
+            if accessor == 0:
+                handles[STATICS_FAILED_KEY] = failed
+                return handles
+            handles[static_.symbol.id] = CraneliftGlobalBinding(data_handle: 0, accessor_handle: accessor)
+            continue
+        val initial_bits = cranelift_static_init_bits_value(static_)
+        # `static_.name` is the stable owner-qualified link identity.  A
+        # SymbolId is local to one HIR lowering, so suffixing it here split an
+        # imported module global into multiple physical slots.
+        val name = "__simple_global_{static_.name}"
+        val alignment = cranelift_static_alignment(static_)
+        if alignment <= 0:
+            print "[cranelift] invalid module static alignment for '{name}': {static_.alignment}"
+            handles[STATICS_FAILED_KEY] = failed
+            return handles
+        val handle = cranelift_declare_global_data_with_metadata(
+            cl_module, name, mir_type_to_cl(static_.type_), initial_bits,
+            cranelift_static_linkage(static_), alignment)
+        if handle == 0:
+            print "[cranelift] declare_global_data failed for '{name}'"
+            handles[STATICS_FAILED_KEY] = failed
+            return handles
+        # The native function-definition API always exports its result. Do not
+        # create accessors for private or scoped data: their local uses already
+        # have a direct data handle and must not acquire an exported address.
+        if static_.visibility.is_public():
+            if not cranelift_define_global_accessor_v1(cl_module, static_.name, handle,
+                    CL_LINKAGE_EXPORT):
+                print "[cranelift] global address accessor failed for '{name}'"
+                handles[STATICS_FAILED_KEY] = failed
+                return handles
+        handles[static_.symbol.id] = CraneliftGlobalBinding(data_handle: handle, accessor_handle: 0)
+    handles
+
+# ============================================================================
+# Function Compilation
+# ============================================================================
+
+pub fn cranelift_ssa_phi_dest_ids(func: MirFunction) -> Dict<i64, bool>:
+    # __simple_ssa_phi destinations must always carry a stack slot: incoming
+    # values are stored per predecessor edge (store_phi_incomings_for_edge)
+    # and the join reloads the slot -- that path is arity-agnostic and is the
+    # only correct N-ary lowering. Unit-typed locals otherwise get size 0 and
+    # would fall into the degenerate no-slot fallbacks / the N-ary trap
+    # (bug cranelift_ssa_phi_nary_join_guard_now_fires_2026-08-17). Plain-i64
+    # dict, no LocalId? arguments: stage4-lane ABI (see compile_function).
+    var ids: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Intrinsic(dest, name, _):
+                    if name == "__simple_ssa_phi":
+                        if val d = dest:
+                            ids[d.id] = true
+                case _:
+                    ()
+    ids
+
+fn cranelift_mark_local_block(local_id: i64, block_id: i64, mut seen_block: Dict<i64, i64>):
+    if local_id < 0:
+        return
+    if not seen_block.has(local_id):
+        seen_block[local_id] = block_id
+    elif seen_block[local_id] != block_id:
+        seen_block[local_id] = -2
+
+fn cranelift_mark_operand_block(op: MirOperand, block_id: i64, mut seen_block: Dict<i64, i64>):
+    match op.kind:
+        case Copy(local):
+            val lv = local ?? LocalId(id: -1)
+            cranelift_mark_local_block(lv.id, block_id, seen_block)
+        case Move(local):
+            val lv = local ?? LocalId(id: -1)
+            cranelift_mark_local_block(lv.id, block_id, seen_block)
+        case _:
+            ()
+
+pub fn cranelift_address_taken_locals(func: MirFunction) -> Dict<i64, bool>:
+    """Scan a MIR function for locals whose address escapes (Alloc/Ref) or are aggregates."""
+    var address_taken: Dict<i64, bool> = {}
+    for local in func.locals:
+        if not type_is_slot_scalar(local.type_):
+            address_taken[local.id.id] = true
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Alloc(dest, _):
+                    address_taken[dest.id] = true
+                case Ref(dest, _, place):
+                    address_taken[place.local.id] = true
+                    address_taken[dest.id] = true
+                case Aggregate(dest, _, _):
+                    address_taken[dest.id] = true
+                case _:
+                    ()
+    address_taken
+
+pub fn cranelift_promoted_scalar_locals(func: MirFunction) -> Dict<i64, bool>:
+    """Return scalar locals eligible for intra-block SSA register promotion in value_map."""
+    val address_taken = cranelift_address_taken_locals(func)
+    var promoted: Dict<i64, bool> = {}
+    for local in func.locals:
+        if type_is_slot_scalar(local.type_) and not address_taken.has(local.id.id):
+            promoted[local.id.id] = true
+    promoted
+
+pub fn cranelift_cross_block_locals(func: MirFunction) -> Dict<i64, bool>:
+    """Return locals accessed across more than one MIR block (requiring slot persistence)."""
+    var seen_block: Dict<i64, i64> = {}
+    val entry_block_id = if func.blocks.len() > 0: func.blocks[0].id.id else: 0
+    for local in func.locals:
+        match local.kind:
+            case Arg(_):
+                cranelift_mark_local_block(local.id.id, entry_block_id, seen_block)
+            case _:
+                ()
+    val const_disc = rt_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
+    val copy_disc = rt_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
+    for block in func.blocks:
+        val bid = block.id.id
+        for inst in block.instructions:
+            val kind = inst.kind
+            if rt_enum_discriminant(kind) == const_disc:
+                val payload = rt_enum_payload(kind)
+                val dest: LocalId = rt_tuple_get(payload, 0)
+                cranelift_mark_local_block(dest.id, bid, seen_block)
+                continue
+            if rt_enum_discriminant(kind) == copy_disc:
+                val payload = rt_enum_payload(kind)
+                val dest: LocalId = rt_tuple_get(payload, 0)
+                val src: LocalId = rt_tuple_get(payload, 1)
+                cranelift_mark_local_block(dest.id, bid, seen_block)
+                cranelift_mark_local_block(src.id, bid, seen_block)
+                continue
+            match kind:
+                case Move(dest, src):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_local_block(src.id, bid, seen_block)
+                case BinOp(dest, _, left, right) | CheckedBinOp(dest, _, left, right):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(left, bid, seen_block)
+                    cranelift_mark_operand_block(right, bid, seen_block)
+                case UnaryOp(dest, _, operand):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(operand, bid, seen_block)
+                case Alloc(dest, _):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                case Load(dest, ptr):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(ptr, bid, seen_block)
+                case Store(ptr, value):
+                    cranelift_mark_operand_block(ptr, bid, seen_block)
+                    cranelift_mark_operand_block(value, bid, seen_block)
+                case LoadGlobal(dest, _) | GlobalAddr(dest, _, _):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                case StoreGlobal(_, value):
+                    cranelift_mark_operand_block(value, bid, seen_block)
+                case GetElementPtr(dest, base, indices):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(base, bid, seen_block)
+                    for idx_op in indices:
+                        cranelift_mark_operand_block(idx_op, bid, seen_block)
+                case GetField(dest, base, _):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(base, bid, seen_block)
+                case SetField(base, _, value):
+                    cranelift_mark_operand_block(base, bid, seen_block)
+                    cranelift_mark_operand_block(value, bid, seen_block)
+                case Aggregate(dest, _, operands):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    for op in operands:
+                        cranelift_mark_operand_block(op, bid, seen_block)
+                case Cast(dest, operand, _) | Bitcast(dest, operand, _):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_operand_block(operand, bid, seen_block)
+                case Call(dest, func_op, args):
+                    if dest.?:
+                        if val d = dest:
+                            cranelift_mark_local_block(d.id, bid, seen_block)
+                    cranelift_mark_operand_block(func_op, bid, seen_block)
+                    for arg in args:
+                        cranelift_mark_operand_block(arg, bid, seen_block)
+                case CallIndirect(dest, ptr, args, _):
+                    if dest.?:
+                        if val d = dest:
+                            cranelift_mark_local_block(d.id, bid, seen_block)
+                    cranelift_mark_operand_block(ptr, bid, seen_block)
+                    for arg in args:
+                        cranelift_mark_operand_block(arg, bid, seen_block)
+                case Intrinsic(dest, name, args):
+                    if dest.?:
+                        if val d = dest:
+                            if name == "__simple_ssa_phi":
+                                seen_block[d.id] = -2
+                            else:
+                                cranelift_mark_local_block(d.id, bid, seen_block)
+                    for arg in args:
+                        cranelift_mark_operand_block(arg, bid, seen_block)
+                case Ref(dest, _, place):
+                    cranelift_mark_local_block(dest.id, bid, seen_block)
+                    cranelift_mark_local_block(place.local.id, bid, seen_block)
+                case DebugValue(local, _):
+                    cranelift_mark_local_block(local.id, bid, seen_block)
+                case _:
+                    ()
+        match block.terminator:
+            case Ret(value):
+                if value.?:
+                    val rv = value ?? mir_operand_const_int(0)
+                    cranelift_mark_operand_block(rv, bid, seen_block)
+            case If(cond, _, _):
+                cranelift_mark_operand_block(cond, bid, seen_block)
+            case Switch(value, _, _):
+                cranelift_mark_operand_block(value, bid, seen_block)
+            case CallTerminator(dest, func_op, args, _, _, _, _):
+                if dest.?:
+                    if val d = dest:
+                        cranelift_mark_local_block(d.id, bid, seen_block)
+                cranelift_mark_operand_block(func_op, bid, seen_block)
+                for arg in args:
+                    cranelift_mark_operand_block(arg, bid, seen_block)
+            case _:
+                ()
+    var cross_block: Dict<i64, bool> = {}
+    for local_id in seen_block.keys():
+        if seen_block[local_id] == -2:
+            cross_block[local_id] = true
+    cross_block
+
+fn cl_record_local_write(
+    ctx: i64,
+    dest_id: i64,
+    value: i64,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    cross_block_scalars: Dict<i64, bool>,
+    mut dirty_scalars: Dict<i64, i64>,
+    func: MirFunction
+):
+    value_map[dest_id] = value
+    if promoted_scalars.has(dest_id):
+        if cross_block_scalars.has(dest_id):
+            dirty_scalars[dest_id] = value
+        return
+    val ty = local_type(dest_id, func)
+    if slot_map.has(dest_id) and (not type_is_aggregate(ty) or type_is_runtime_handle(ty)):
+        val addr = cranelift_stack_addr(ctx, slot_map[dest_id], 0)
+        cranelift_store(ctx, value, addr, 0)
+
+fn cl_flush_dirty_scalars(
+    ctx: i64,
+    slot_map: Dict<i64, i64>,
+    dirty_scalars: Dict<i64, i64>
+):
+    for local_id in dirty_scalars.keys():
+        if slot_map.has(local_id):
+            val addr = cranelift_stack_addr(ctx, slot_map[local_id], 0)
+            cranelift_store(ctx, dirty_scalars[local_id], addr, 0)
+
+pub fn cranelift_local_slot_sizes(func: MirFunction) -> Dict<i64, i64>:
+    # Stack-slot size per local id; compile_function allocates exactly these.
+    # 8-byte floor: Bool lowers to i64 (mir_type_to_cl), so a 1-byte slot would
+    # be overflowed by i64 stores. Kind-based sizing, no method calls
+    # (`size_bytes()` on a loop-bound field returned 0 on the stage4 lane).
+    var sizes: Dict<i64, i64> = {}
+    for local in func.locals:
+        var size = 8
+        match local.type_.kind:
+            case Unit:
+                size = 0
+            case _:
+                ()
+        if size > 0:
+            sizes[local.id.id] = size
+    # Every __simple_ssa_phi destination needs a slot -- Unit-typed ones AND
+    # ones with no MirLocal entry at all: the per-edge store/reload lowering
+    # (store_phi_incomings_for_edge) is the only arity-agnostic join lowering;
+    # without a slot an N-ary join hits the trap guard in
+    # cl_translate_instruction (cranelift_ssa_phi_nary_join_guard_now_fires_2026-08-17).
+    val phi_dest_ids = cranelift_ssa_phi_dest_ids(func)
+    for phi_id in phi_dest_ids.keys():
+        if not sizes.has(phi_id):
+            sizes[phi_id] = 8
+    # The catch-all Aggregate arm (Enum) stores one word per operand into the
+    # destination's own slot (cl_translate_instruction), so the slot must hold
+    # every word, not just the 8-byte floor. Slots are packed at 8-byte
+    # alignment, so an undersized slot overwrites its neighbour.
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Aggregate(dest, kind, operands):
+                    match kind:
+                        case Enum(_, _):
+                            val need = operands.len() * 8
+                            if sizes.has(dest.id) and need > sizes[dest.id]:
+                                sizes[dest.id] = need
+                        case _:
+                            ()
+                case _:
+                    ()
+    sizes
+
+fn compile_function(cl_module: i64, func: MirFunction, func_handles: Dict<text, i64>, global_handles: Dict<i64, CraneliftGlobalBinding>, jit: bool) -> bool:
+    val emit_name = cl_function_emit_name(func.name)
+    val sig = build_signature(func.signature, func.name == "main")
+    val ctx = cranelift_begin_function(cl_module, emit_name, sig)
+    if ctx == 0:
+        return false
+
+    # Map MIR block IDs to Cranelift block handles
+    var block_map: Dict<i64, i64> = {}
+
+    # Entry block is block 0 - create it
+    val entry_block = cranelift_create_block(ctx)
+    block_map[0] = entry_block
+
+    # Append function params to entry block
+    cranelift_append_func_params(ctx, entry_block)
+
+    # Create blocks for all non-entry blocks
+    for block in func.blocks:
+        if block.id.id != 0:
+            val cl_block = cranelift_create_block(ctx)
+            block_map[block.id.id] = cl_block
+
+    # Map locals to Cranelift values
+    # Locals are represented as stack slots for addressable vars,
+    # or as SSA values for temps
+    var value_map: Dict<i64, i64> = {}
+    var slot_map: Dict<i64, i64> = {}
+    var alloc_addresses: Dict<i64, i64> = {}
+    var dirty_scalars: Dict<i64, i64> = {}
+
+    val promoted_scalars = cranelift_promoted_scalar_locals(func)
+    val cross_block_scalars = cranelift_cross_block_locals(func)
+    val phi_dest_ids = cranelift_ssa_phi_dest_ids(func)
+
+    # Allocate stack slots for non-promoted or cross-block locals
+    val slot_sizes = cranelift_local_slot_sizes(func)
+    for slot_id in slot_sizes.keys():
+        if promoted_scalars.has(slot_id) and not cross_block_scalars.has(slot_id) and not phi_dest_ids.has(slot_id):
+            continue
+        slot_map[slot_id] = cranelift_stack_slot(ctx, slot_sizes[slot_id], 8)
+
+    # Switch to entry block and process
+    cranelift_switch_to_block(ctx, entry_block)
+
+    # Record function params in value_map; cross-block scalar args flush at exit
+    var param_idx = 0
+    for local in func.locals:
+        # (vestigial local.? gate removed: `.?` on a loop-bound plain
+        # struct is FALSE on the stage4 lane and skipped EVERY local.)
+        match local.kind:
+            case Arg(index):
+                val param_val = cranelift_block_param(ctx, entry_block, index)
+                cl_record_local_write(ctx, local.id.id, param_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+                param_idx = param_idx + 1
+            case _:
+                ()
+
+    # Compile each block
+    for i in 0..func.blocks.len():
+        val block = func.blocks[i]
+        val cl_block = block_map[block.id.id]
+
+        if i > 0:
+            # value_map is compile-order state, not SSA across CFG edges. Keep
+            # only Alloc addresses (their slot is the allocation itself); all
+            # cross-block locals reload from slot_map.
+            var block_values: Dict<i64, i64> = {}
+            for alloc_id in alloc_addresses.keys():
+                block_values[alloc_id] = alloc_addresses[alloc_id]
+            value_map = block_values
+            dirty_scalars = {}
+            cranelift_switch_to_block(ctx, cl_block)
+
+        # Compile instructions. Keep a small adjacent-pattern window so
+        # MatMul followed by BroadcastAdd can lower as one fused GEMM-add call.
+        var inst_index = 0
+        while inst_index < block.instructions.len():
+            val inst = block.instructions[inst_index]
+            if inst_index + 1 < block.instructions.len():
+                val next_inst = block.instructions[inst_index + 1]
+                val fusion = detect_gemm_add_pair(func, inst, next_inst)
+                if fusion.?:
+                    val plan: GemmAddFusion = fusion.unwrap()
+                    val a = cl_translate_operand_promoted(ctx, cl_module, plan.matmul_left, value_map, slot_map, promoted_scalars, func)
+                    val b = cl_translate_operand_promoted(ctx, cl_module, plan.matmul_right, value_map, slot_map, promoted_scalars, func)
+                    val c = cl_translate_operand_promoted(ctx, cl_module, plan.addend, value_map, slot_map, promoted_scalars, func)
+                    val result = translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_gemm_add", [a, b, c])
+                    cl_record_local_write(ctx, plan.dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+                    inst_index = inst_index + 2
+                    continue
+            cl_translate_instruction_with_promotion(ctx, inst, value_map, slot_map, block_map, cl_module, func_handles, global_handles, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+            inst_index = inst_index + 1
+
+        for inst in block.instructions:
+            match inst.kind:
+                case Alloc(dest, _):
+                    if value_map.has(dest.id):
+                        alloc_addresses[dest.id] = value_map[dest.id]
+                case _:
+                    pass
+
+        # Compile terminator
+        cl_translate_terminator_with_promotion(ctx, cl_module, block.id, block.terminator, value_map, slot_map, block_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+    # Seal all blocks and finalize
+    cranelift_seal_all_blocks(ctx)
+    val finished = cranelift_end_function(ctx)
+    if finished == 0:
+        return false
+
+    # Define function in module
+    # A JIT module defines through the JIT entry; the AOT entry only knows
+    # object modules and returns false for a JIT handle.
+    val ok = if jit: cranelift_define_function(cl_module, 0, finished) else: cranelift_aot_define_function(cl_module, finished)
+    ok
+
+# ============================================================================
+# Instruction Translation
+# ============================================================================
+
+fn store_local_result(ctx: i64, dest: LocalId, value: i64, slot_map: Dict<i64, i64>, func: MirFunction):
+    val type_ = local_type(dest.id, func)
+    if slot_map.has(dest.id) and (not type_is_aggregate(type_) or type_is_runtime_handle(type_)):
+        val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
+        cranelift_store(ctx, value, addr, 0)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in cl_translate_instruction", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn cl_translate_instruction(
+    ctx: i64,
+    inst: MirInst,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    block_map: Dict<i64, i64>,
+    cl_module: i64,
+    func_handles: Dict<text, i64>,
+    global_handles: Dict<i64, CraneliftGlobalBinding>,
+    func: MirFunction
+):
+    var dummy_dirty: Dict<i64, i64> = {}
+    cl_translate_instruction_with_promotion(ctx, inst, value_map, slot_map, block_map, cl_module, func_handles, global_handles, {}, {}, dummy_dirty, func)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in cl_translate_instruction_with_promotion", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn cl_translate_instruction_with_promotion(
+    ctx: i64,
+    inst: MirInst,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    block_map: Dict<i64, i64>,
+    cl_module: i64,
+    func_handles: Dict<text, i64>,
+    global_handles: Dict<i64, CraneliftGlobalBinding>,
+    promoted_scalars: Dict<i64, bool>,
+    cross_block_scalars: Dict<i64, bool>,
+    mut dirty_scalars: Dict<i64, i64>,
+    func: MirFunction
+):
+    _cl_ensure_inst_discs()
+    val inst_kind = inst.kind
+    val inst_disc = rt_enum_discriminant(inst_kind)
+    if inst_disc == _cl_const_disc:
+        val payload = rt_enum_payload(inst_kind)
+        val dest: LocalId = rt_tuple_get(payload, 0)
+        val value: MirConstValue = rt_tuple_get(payload, 1)
+        val type_: MirType = rt_tuple_get(payload, 2)
+        val cl_val = cl_translate_const_value(ctx, cl_module, value, type_, func.name, MirCallOrigin.Source)
+        cl_record_local_write(ctx, dest.id, cl_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+        return
+
+    if inst_disc == _cl_copy_disc:
+        val payload = rt_enum_payload(inst_kind)
+        val dest: LocalId = rt_tuple_get(payload, 0)
+        val src: LocalId = rt_tuple_get(payload, 1)
+        val src_val = load_local_promoted(ctx, src.id, value_map, slot_map, promoted_scalars, func)
+        cl_record_local_write(ctx, dest.id, src_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+        return
+
+    match inst_kind:
+        case Move(dest, src):
+            val src_val = load_local_promoted(ctx, src.id, value_map, slot_map, promoted_scalars, func)
+            cl_record_local_write(ctx, dest.id, src_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case BinOp(dest, op, left, right):
+            val a = cl_translate_operand_promoted(ctx, cl_module, left, value_map, slot_map, promoted_scalars, func)
+            val b = cl_translate_operand_promoted(ctx, cl_module, right, value_map, slot_map, promoted_scalars, func)
+            val dest_type = local_type(dest.id, func)
+            val raw_result = cl_translate_binop(ctx, cl_module, op, a, b, left, right, func, dest_type)
+            val signed_result = cl_canonicalize_signed_narrow(ctx, raw_result, dest_type)
+            val result = cl_canonicalize_unsigned_narrow(ctx, signed_result, dest_type)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case CheckedBinOp(dest, op, left, right):
+            val a = cl_translate_operand_promoted(ctx, cl_module, left, value_map, slot_map, promoted_scalars, func)
+            val b = cl_translate_operand_promoted(ctx, cl_module, right, value_map, slot_map, promoted_scalars, func)
+            val result = cl_translate_binop(ctx, cl_module, op, a, b, left, right, func, local_type(dest.id, func))
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case UnaryOp(dest, op, operand):
+            val a = cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, promoted_scalars, func)
+            val raw_result = cl_translate_unaryop(ctx, op, a, operand, func)
+            val result = cl_canonicalize_unsigned_narrow(ctx, raw_result, local_type(dest.id, func))
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case Alloc(dest, type_):
+            # Alloc is handled by stack slot
+            if slot_map.has(dest.id):
+                val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
+                value_map[dest.id] = addr
+
+        case Load(dest, ptr):
+            val addr = cl_translate_operand_promoted(ctx, cl_module, ptr, value_map, slot_map, promoted_scalars, func)
+            # Ints/bool load as I64: the lane is uniformly i64 (see the Bool
+            # note in mir_type_to_cl) — a typed sub-64 load fed i16 values
+            # into i64-signature calls (probe_enum6 inst91 verifier reject).
+            val result = load_uniform_i64(ctx, dest.id, addr, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case Store(ptr, value):
+            val addr = cl_translate_operand_promoted(ctx, cl_module, ptr, value_map, slot_map, promoted_scalars, func)
+            val val_ = cl_translate_operand_promoted(ctx, cl_module, value, value_map, slot_map, promoted_scalars, func)
+            cranelift_store(ctx, val_, addr, 0)
+
+        case LoadGlobal(dest, symbol):
+            val addr = cl_global_address(ctx, cl_module, global_handles, symbol.id, "load", func)
+            # Globals are declared at their true width (rt_cranelift_declare_
+            # global_data sizes the data object from the type code), so the
+            # load must stay typed — but the uniformly-i64 lane requires
+            # canonical I64 SSA values, so narrow int loads extend back up.
+            val g_ty = local_type(dest.id, func)
+            val g_cl = mir_type_to_cl(g_ty)
+            var result = cranelift_load(ctx, g_cl, addr, 0)
+            if g_cl == CL_TYPE_I8 or g_cl == CL_TYPE_I16 or g_cl == CL_TYPE_I32:
+                match g_ty.kind:
+                    case U8 | U16 | U32 | Char:
+                        result = cranelift_uextend(ctx, CL_TYPE_I64, result)
+                    case _:
+                        result = cranelift_sextend(ctx, CL_TYPE_I64, result)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case StoreGlobal(symbol, value):
+            val addr = cl_global_address(ctx, cl_module, global_handles, symbol.id, "store", func)
+            val value_ = cl_translate_operand_promoted(ctx, cl_module, value, value_map, slot_map, promoted_scalars, func)
+            cranelift_store(ctx, value_, addr, 0)
+
+        case GlobalAddr(dest, symbol, _):
+            val addr = cl_global_address(ctx, cl_module, global_handles, symbol.id, "address", func)
+            cl_record_local_write(ctx, dest.id, addr, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case GetElementPtr(dest, base, indices):
+            # GEP: base + index * element_size
+            var addr = cl_translate_operand_promoted(ctx, cl_module, base, value_map, slot_map, promoted_scalars, func)
+            for idx_op in indices:
+                val idx = cl_translate_operand_promoted(ctx, cl_module, idx_op, value_map, slot_map, promoted_scalars, func)
+                val eight = cranelift_iconst(ctx, CL_TYPE_I64, 8)
+                val offset = cranelift_imul(ctx, idx, eight)
+                addr = cranelift_iadd(ctx, addr, offset)
+            cl_record_local_write(ctx, dest.id, addr, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case GetField(dest, base, field):
+            val tagged_addr = cl_translate_operand_promoted(ctx, cl_module, base, value_map, slot_map, promoted_scalars, func)
+            val addr = cranelift_band(ctx, tagged_addr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+            val offset = field * 8
+            val field_addr = cranelift_iadd(ctx, addr, cranelift_iconst(ctx, CL_TYPE_I64, offset))
+            # Fields sit at an 8-byte stride (offset above), so an I64 load is
+            # size-safe; ints/bool load as I64 to keep the lane uniformly i64.
+            val result = load_uniform_i64(ctx, dest.id, field_addr, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case SetField(base, field, value):
+            val tagged_addr = cl_translate_operand_promoted(ctx, cl_module, base, value_map, slot_map, promoted_scalars, func)
+            val addr = cranelift_band(ctx, tagged_addr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+            val val_ = cl_translate_operand_promoted(ctx, cl_module, value, value_map, slot_map, promoted_scalars, func)
+            val offset = field * 8
+            val field_addr = cranelift_iadd(ctx, addr, cranelift_iconst(ctx, CL_TYPE_I64, offset))
+            cranelift_store(ctx, val_, field_addr, 0)
+
+        case Aggregate(dest, kind, operands):
+            match kind:
+                case Array(_):
+                    val capacity = cranelift_iconst(ctx, CL_TYPE_I64, operands.len())
+                    val array = translate_runtime_import_call_i64(ctx, cl_module, "rt_array_new", [capacity])
+                    for op in operands:
+                        val value = cl_translate_operand_promoted(ctx, cl_module, op, value_map, slot_map, promoted_scalars, func)
+                        translate_runtime_import_call_i64(ctx, cl_module, "rt_array_push", [array, value])
+                    value_map[dest.id] = array
+                    if slot_map.has(dest.id):
+                        val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
+                        cranelift_store(ctx, array, addr, 0)
+                case Struct(_):
+                    val alloc_bytes = if operands.len() > 0: operands.len() * 8 else: 8
+                    val size = cranelift_iconst(ctx, CL_TYPE_I64, alloc_bytes)
+                    val base = translate_runtime_import_call_i64(ctx, cl_module, "rt_alloc", [size])
+                    var offset = 0
+                    for op in operands:
+                        val value = cl_translate_operand_promoted(ctx, cl_module, op, value_map, slot_map, promoted_scalars, func)
+                        cranelift_store(ctx, value, base, offset)
+                        offset = offset + 8
+                    val heap_tag = cranelift_iconst(ctx, CL_TYPE_I64, 1)
+                    val tagged = cranelift_bor(ctx, base, heap_tag)
+                    value_map[dest.id] = tagged
+                    if slot_map.has(dest.id):
+                        val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
+                        cranelift_store(ctx, tagged, addr, 0)
+                case Tuple:
+                    # Tuple values can escape through returns, so their storage
+                    # must outlive the callee frame. Structs use the same word
+                    # layout above but add a heap tag; tuples stay raw pointers.
+                    val tup_alloc_bytes = if operands.len() > 0: operands.len() * 8 else: 8
+                    val size = cranelift_iconst(ctx, CL_TYPE_I64, tup_alloc_bytes)
+                    val base = translate_runtime_import_call_i64(ctx, cl_module, "rt_alloc", [size])
+                    var offset = 0
+                    for op in operands:
+                        val value = cl_translate_operand_promoted(ctx, cl_module, op, value_map, slot_map, promoted_scalars, func)
+                        cranelift_store(ctx, value, base, offset)
+                        offset = offset + 8
+                    value_map[dest.id] = base
+                    if slot_map.has(dest.id):
+                        val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
+                        cranelift_store(ctx, base, addr, 0)
+                case _:
+                    if slot_map.has(dest.id):
+                        val base = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
+                        var offset = 0
+                        for op in operands:
+                            val value = cl_translate_operand_promoted(ctx, cl_module, op, value_map, slot_map, promoted_scalars, func)
+                            cranelift_store(ctx, value, base, offset)
+                            offset = offset + 8
+                        value_map[dest.id] = base
+
+        case Cast(dest, operand, target):
+            val src_val = cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, promoted_scalars, func)
+            val result = cl_translate_cast(ctx, cl_module, src_val, operand, target, func)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case Bitcast(dest, operand, target):
+            val src_val = cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, promoted_scalars, func)
+            val to_ty = mir_type_to_cl(target)
+            val result = cranelift_bitcast(ctx, to_ty, src_val)
+            cl_record_local_write(ctx, dest.id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case Call(dest, func_op, args):
+            var call_ret_type = MirType.i64()
+            var call_has_dest = false
+            if val call_dest_l = dest:
+                call_ret_type = local_type(call_dest_l.id, func)
+                call_has_dest = true
+            val result = cl_translate_call(ctx, func_op, args, value_map, slot_map, cl_module, func_handles, func, call_ret_type, call_has_dest, promoted_scalars)
+            if dest.?:
+                # Inline extraction: calling a helper with a LocalId? ARGUMENT is
+                # miscompiled on the stage4 lane (callee never runs, garbage
+                # return); if-val at the use site extracts correctly.
+                var dest_id = -1
+                if val dest_id_l = dest:
+                    dest_id = dest_id_l.id
+                cl_record_local_write(ctx, dest_id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case CallIndirect(dest, ptr, args, sig):
+            val addr = cl_translate_operand_promoted(ctx, cl_module, ptr, value_map, slot_map, promoted_scalars, func)
+            val cl_sig = build_signature(sig, false)
+            var arg_vals: [i64] = []
+            for arg in args:
+                arg_vals = arg_vals.push(cl_translate_operand_promoted(ctx, cl_module, arg, value_map, slot_map, promoted_scalars, func))
+            val result = cranelift_call_indirect(ctx, cl_sig, addr, arg_vals)
+            if dest.?:
+                # Inline extraction: calling a helper with a LocalId? ARGUMENT is
+                # miscompiled on the stage4 lane (callee never runs, garbage
+                # return); if-val at the use site extracts correctly.
+                var dest_id = -1
+                if val dest_id_l = dest:
+                    dest_id = dest_id_l.id
+                cl_record_local_write(ctx, dest_id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case Intrinsic(dest, name, args):
+            if name == "bounds_check" and args.len() >= 2:
+                val index = cl_translate_operand_promoted(ctx, cl_module, args[0], value_map, slot_map, promoted_scalars, func)
+                val len = cl_translate_operand_promoted(ctx, cl_module, args[1], value_map, slot_map, promoted_scalars, func)
+                translate_runtime_import_call_i64(ctx, cl_module, "__simple_intrinsic_bounds_check", [index, len])
+            elif (name == "bit_rotate_left" or name == "bit_rotate_right") and args.len() >= 2:
+                if val bm_dest = dest:
+                    val bm_val = cl_translate_operand_promoted(ctx, cl_module, args[0], value_map, slot_map, promoted_scalars, func)
+                    val bm_cnt = cl_translate_operand_promoted(ctx, cl_module, args[1], value_map, slot_map, promoted_scalars, func)
+                    val bm_res = cl_translate_rotate_intrinsic(ctx, bm_val, bm_cnt, operand_type(args[0], func), name == "bit_rotate_left")
+                    cl_record_local_write(ctx, bm_dest.id, bm_res, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+            elif name == "bit_bswap" and args.len() >= 1:
+                if val bm_dest = dest:
+                    val bm_val = cl_translate_operand_promoted(ctx, cl_module, args[0], value_map, slot_map, promoted_scalars, func)
+                    val bm_res = cl_translate_bswap_intrinsic(ctx, bm_val, operand_type(args[0], func))
+                    cl_record_local_write(ctx, bm_dest.id, bm_res, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+            elif name == "__simple_ssa_phi" and dest.?:
+                # bug #135 (opus review Finding 3) +
+                # cranelift_ssa_phi_nary_join_guard_now_fires_2026-08-17:
+                # compile_function guarantees every __simple_ssa_phi
+                # destination a stack slot (even Unit-typed), and the slot
+                # path is arity-agnostic: incoming values are stored per
+                # predecessor edge in store_phi_incomings_for_edge and the
+                # join just reloads the slot. The two elif fallbacks below
+                # (no slot registered) only ever look at args[0] / args[1]
+                # and cannot represent an N-ary join (elif-ladder, more than
+                # one incoming pair), so if that combination is ever reached
+                # we fail closed — trap plus a defined value_map entry in the
+                # unreachable continuation — rather than silently using the
+                # first pair.
+                var phi_guard_id = -1
+                if val phi_guard_l = dest:
+                    phi_guard_id = phi_guard_l.id
+                if args.len() > 4 and not slot_map.has(phi_guard_id):
+                    eprint("[cranelift] ERROR: __simple_ssa_phi has {args.len()} args (N-ary join) with no stack slot; this fallback only supports a single then/else pair")
+                    # Fail closed: trap here and give the phi dest a defined
+                    # value in the (unreachable) continuation, so later uses
+                    # never read an unset value_map entry.
+                    cranelift_trap(ctx, 0)
+                    val phi_continuation = cranelift_create_block(ctx)
+                    cranelift_switch_to_block(ctx, phi_continuation)
+                    value_map[phi_guard_id] = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                    return
+                # Inline extraction: calling a helper with a LocalId? ARGUMENT is
+                # miscompiled on the stage4 lane (callee never runs, garbage
+                # return); if-val at the use site extracts correctly.
+                var dest_id = -1
+                if val dest_id_l = dest:
+                    dest_id = dest_id_l.id
+                if slot_map.has(dest_id):
+                    val addr = cranelift_stack_addr(ctx, slot_map[dest_id], 0)
+                    # Slots have an 8-byte floor; ints/bool reload as I64 to
+                    # keep the lane uniformly i64 (see load_local).
+                    value_map[dest_id] = load_uniform_i64(ctx, dest_id, addr, func)
+                elif args.len() >= 4:
+                    value_map[dest_id] = cl_translate_operand_promoted(ctx, cl_module, args[1], value_map, slot_map, promoted_scalars, func)
+                elif args.len() > 0:
+                    value_map[dest_id] = cl_translate_operand_promoted(ctx, cl_module, args[0], value_map, slot_map, promoted_scalars, func)
+            else:
+                eprint("[cranelift] unsupported intrinsic: {name}")
+                cranelift_trap(ctx, 0)
+                val continuation = cranelift_create_block(ctx)
+                cranelift_switch_to_block(ctx, continuation)
+
+        case Ref(dest, _, place):
+            # A borrow (`&x` / `&mut x`) lowers to the identity on the borrowed
+            # place's value, exactly as the LLVM backend's llvm_ref_impl does
+            # (and with the same Copy store discipline). Missing here, the
+            # catch-all panicked and aborted MIR shard workers in codegen.
+            # See doc/08_tracking/bug/cranelift_ref_unlowered_shard_abort_2026-10-24.md
+            val src_val = load_local_promoted(ctx, place.local.id, value_map, slot_map, promoted_scalars, func)
+            cl_record_local_write(ctx, dest.id, src_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+
+        case Nop:
+            ()
+
+        case ResultMatchSemantic(_, _, _, _, _, _, _):
+            # Ghost witness: lower_match_expr has already emitted the actual
+            # discriminator branches, payload extraction, and merge copies.
+            # Preserve that executable CFG; erase only this verification marker,
+            # as the LLVM and native x86 backends do.
+            ()
+
+        case DebugValue(local, name):
+            ()
+
+        case _:
+            # POLICY (2026-08-23): an unimplemented backend path must ASSERT, or be
+            # explicitly disabled with a TODO -- never silently emit something
+            # plausible. This arm used to drop the instruction and let the build
+            # report success. Same shape as the C and LLVM backends
+            # (`emit_unsupported_panic`), including their
+            # `SIMPLE_ALLOW_UNLOWERED_MIR=1` escape hatch.
+            # The kind comes from the module being lowered, so on the AOT lane
+            # it fails that module (cl_module_codegen_error), not the worker;
+            # the instruction is dropped and the module never emits an object.
+            val cl_unlowered_name = mir_instkind_variant_name(inst_kind)
+            var allow_unlowered = false
+            unsafe(capabilities: [ffi]):
+                allow_unlowered = (rt_env_get("SIMPLE_ALLOW_UNLOWERED_MIR") ?? "") == "1"
+            if allow_unlowered:
+                eprint("[cranelift] E-BACKEND-CRANELIFT-INST-{cl_unlowered_name}: Cranelift backend does not lower {cl_unlowered_name}")
+            else:
+                cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-INST-{cl_unlowered_name}: in {func.name}: Cranelift backend does not lower {cl_unlowered_name}")
+
+# A condition of the module being lowered that the lowering cannot translate
+# is a compile error of THAT module, like a refused call ABI
+# (cl_aot_refuse_call_abi): recorded into the open AOT module record, so the
+# AOT entry fails the module before any object is emitted, and the caller
+# emits a placeholder to keep the IR well formed. A panic here used to abort
+# the codegen worker and fail every module of its Stage 3 claim. With no AOT
+# record open for this module (the JIT lane, or a caller outside both AOT
+# entries) it stays the fail-closed panic.
+fn cl_module_codegen_error(cl_module: i64, message: text):
+    if cl_aot_refuse_call_abi(cl_module, message):
+        eprint("[cranelift] {message}")
+        return
+    panic("compile error: {message}")
+
+# Address of a module global for `use` (load/store/address) in `func`. A global
+# with no declaration in this module, or one the provider gives no address
+# for, is the module's compile error; the placeholder address is never
+# emitted (the module fails before its object is written).
+fn cl_global_address(ctx: i64, cl_module: i64, global_handles: Dict<i64, CraneliftGlobalBinding>,
+        symbol_id: i64, use_: text, func: MirFunction) -> i64:
+    if not global_handles.has(symbol_id):
+        cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-GLOBAL-UNDECLARED: global {symbol_id}: {use_} in {func.name}: no declaration in this module")
+        return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    val addr = cranelift_bound_global_address_v1(ctx, global_handles[symbol_id])
+    if addr == 0:
+        cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-GLOBAL-ADDRESS: global {symbol_id}: {use_} in {func.name}: the Cranelift provider gave no address")
+        return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    # EXPLICIT return: mixed-return/tail rule (see cl_translate_operand).
+    return addr
+
+# ============================================================================
+# Terminator Translation
+# ============================================================================
+
+fn cranelift_phi_const_block_arg(arg: MirOperand) -> i64?:
+    match arg.kind:
+        case Const(value, _):
+            match value:
+                case Int(v): Some(v)
+                case _: None
+        case _: None
+
+fn cranelift_phi_incoming_for_predecessor(pred_id: i64, args: [MirOperand]) -> MirOperand?:
+    # NOTE: explicit match, not `if block.?:` -- a const block-id operand can
+    # legitimately be 0 (the entry block id); truthiness on the boxed i64?
+    # here would silently skip the incoming value for predecessor block 0,
+    # leaving the phi's stack slot un-stored on that edge (silent-wrong).
+    var i = 0
+    while i + 1 < args.len():
+        val block = cranelift_phi_const_block_arg(args[i])
+        match block:
+            case Some(block_id):
+                if block_id == pred_id:
+                    return Some(args[i + 1])
+            case None:
+                pass_do_nothing
+        i = i + 2
+    None
+
+fn store_phi_incomings_for_edge(
+    ctx: i64,
+    cl_module: i64,
+    pred: BlockId,
+    target: BlockId,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    func: MirFunction
+):
+    store_phi_incomings_for_edge_promoted(ctx, cl_module, pred, target, value_map, slot_map, {}, func)
+
+fn store_phi_incomings_for_edge_promoted(
+    ctx: i64,
+    cl_module: i64,
+    pred: BlockId,
+    target: BlockId,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    func: MirFunction
+):
+    for block in func.blocks:
+        if block.id.id == target.id:
+            for inst in block.instructions:
+                match inst.kind:
+                    case Intrinsic(dest, name, args):
+                        if name == "__simple_ssa_phi" and dest.?:
+                            val incoming = cranelift_phi_incoming_for_predecessor(pred.id, args)
+                            # Inline extraction: calling a helper with a LocalId? ARGUMENT is
+                            # miscompiled on the stage4 lane (callee never runs, garbage
+                            # return); if-val at the use site extracts correctly.
+                            var phi_dest_id = -1
+                            if val phi_dest_id_l = dest:
+                                phi_dest_id = phi_dest_id_l.id
+                            if val incoming_op = incoming:
+                                if slot_map.has(phi_dest_id):
+                                    val val_ = cl_translate_operand_promoted(ctx, cl_module, incoming_op, value_map, slot_map, promoted_scalars, func)
+                                    val addr = cranelift_stack_addr(ctx, slot_map[phi_dest_id], 0)
+                                    cranelift_store(ctx, val_, addr, 0)
+                    case _:
+                        ()
+
+pub fn cl_translate_terminator(
+    ctx: i64,
+    cl_module: i64,
+    current_block: BlockId,
+    term: MirTerminator,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    block_map: Dict<i64, i64>,
+    func: MirFunction
+):
+    var dummy_dirty: Dict<i64, i64> = {}
+    cl_translate_terminator_with_promotion(ctx, cl_module, current_block, term, value_map, slot_map, block_map, {}, {}, dummy_dirty, func)
+
+fn cl_translate_terminator_with_promotion(
+    ctx: i64,
+    cl_module: i64,
+    current_block: BlockId,
+    term: MirTerminator,
+    mut value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    block_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    cross_block_scalars: Dict<i64, bool>,
+    mut dirty_scalars: Dict<i64, i64>,
+    func: MirFunction
+):
+    match term:
+        case Goto(target):
+            if block_map.has(target.id):
+                cl_flush_dirty_scalars(ctx, slot_map, dirty_scalars)
+                store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, target, value_map, slot_map, promoted_scalars, func)
+                cranelift_jump(ctx, block_map[target.id])
+
+        case Ret(value):
+            # Boxed-pairing consumer: ALL live Ret(MirOperand?) producers are
+            # Some-boxed (terminate_return(Some(...)) sites) — if-val here
+            # bound the BOX un-unwrapped and cl_translate_operand ud2'd on the
+            # box header (0x100000004). `.?` + `.unwrap()` is the correct
+            # idiom for a boxed payload (pairing rule, bug doc 2026-07-23);
+            # do NOT bare-lift the producers — 8+ case-Some/.unwrap consumers
+            # depend on the boxed repr.
+            if value.?:
+                # `.unwrap()` here returned the raw box (match on the payload's
+                # .kind hit a nil receiver); `??` with a hoisted fallback is the
+                # extraction shape verified working on this lane.
+                val ret_fallback = mir_operand_const_int(0)
+                val ret_operand = value ?? ret_fallback
+                val ret_val = cl_translate_operand_promoted(ctx, cl_module, ret_operand, value_map, slot_map, promoted_scalars, func)
+                cranelift_return(ctx, ret_val)
+            elif func.name == "main":
+                cranelift_return(ctx, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+            else:
+                cranelift_return_void(ctx)
+
+        case If(cond, then_, else_):
+            val cond_val = cl_translate_operand_promoted(ctx, cl_module, cond, value_map, slot_map, promoted_scalars, func)
+            cl_flush_dirty_scalars(ctx, slot_map, dirty_scalars)
+            val then_edge = cranelift_create_block(ctx)
+            val else_edge = cranelift_create_block(ctx)
+            cranelift_brif(ctx, cond_val, then_edge, else_edge)
+            cranelift_switch_to_block(ctx, then_edge)
+            store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, then_, value_map, slot_map, promoted_scalars, func)
+            cranelift_jump(ctx, block_map[then_.id])
+            cranelift_switch_to_block(ctx, else_edge)
+            store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, else_, value_map, slot_map, promoted_scalars, func)
+            cranelift_jump(ctx, block_map[else_.id])
+
+        case Switch(value, targets, default):
+            # Switch: emit chain of if-else comparisons
+            val switch_val = cl_translate_operand_promoted(ctx, cl_module, value, value_map, slot_map, promoted_scalars, func)
+            cl_flush_dirty_scalars(ctx, slot_map, dirty_scalars)
+            val default_edge = cranelift_create_block(ctx)
+
+            if targets.len() == 0:
+                cranelift_jump(ctx, default_edge)
+                cranelift_switch_to_block(ctx, default_edge)
+            else:
+                # For each case, compare and branch
+                for i in 0..targets.len():
+                    val case_ = targets[i]
+                    val case_val = cranelift_iconst(ctx, CL_TYPE_I64, case_.value)
+                    # rt_cranelift_icmp widens its result to I64 in the linked
+                    # runtime (cranelift_sffi.rs); a second uextend here would be
+                    # an invalid same-width widen (verifier reject).
+                    val cmp = cranelift_icmp(ctx, CL_CMP_EQ, switch_val, case_val)
+                    val target_edge = cranelift_create_block(ctx)
+                    if i == targets.len() - 1:
+                        cranelift_brif(ctx, cmp, target_edge, default_edge)
+                        cranelift_switch_to_block(ctx, target_edge)
+                        store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, case_.target, value_map, slot_map, promoted_scalars, func)
+                        cranelift_jump(ctx, block_map[case_.target.id])
+                        cranelift_switch_to_block(ctx, default_edge)
+                    else:
+                        val next_test = cranelift_create_block(ctx)
+                        cranelift_brif(ctx, cmp, target_edge, next_test)
+                        cranelift_switch_to_block(ctx, target_edge)
+                        store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, case_.target, value_map, slot_map, promoted_scalars, func)
+                        cranelift_jump(ctx, block_map[case_.target.id])
+                        cranelift_switch_to_block(ctx, next_test)
+            store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, default, value_map, slot_map, promoted_scalars, func)
+            cranelift_jump(ctx, block_map[default.id])
+
+        case Unreachable:
+            cranelift_trap(ctx, 0)
+
+        case Abort(message):
+            cranelift_trap(ctx, 1)
+
+        case Throw(_, _):
+            cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-UNSUPPORTED-EXCEPTION: in {func.name}: Simple does not support exceptions (MirTerminator.Throw); use Result/Option")
+            cranelift_trap(ctx, 1)
+
+        case Resume(_, _):
+            cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-UNSUPPORTED-EXCEPTION: in {func.name}: Simple does not support exceptions (MirTerminator.Resume); use Result/Option")
+            cranelift_trap(ctx, 1)
+
+        case CallTerminator(dest, func_op, args, normal, unwind, _, _):
+            if unwind.?:
+                cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-UNSUPPORTED-EXCEPTION: in {func.name}: Simple does not support exceptions (MirTerminator.CallTerminator.unwind); use Result/Option")
+                cranelift_trap(ctx, 1)
+            else:
+                var term_ret_type = MirType.i64()
+                var term_has_dest = false
+                if val term_dest_l = dest:
+                    term_ret_type = local_type(term_dest_l.id, func)
+                    term_has_dest = true
+                val result = cl_translate_call(ctx, func_op, args, value_map, slot_map, cl_module, {}, func, term_ret_type, term_has_dest, promoted_scalars)
+                if dest.?:
+                    # Inline extraction: calling a helper with a LocalId? ARGUMENT is
+                    # miscompiled on the stage4 lane (callee never runs, garbage
+                    # return); if-val at the use site extracts correctly.
+                    var dest_id = -1
+                    if val dest_id_l = dest:
+                        dest_id = dest_id_l.id
+                    cl_record_local_write(ctx, dest_id, result, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+                if block_map.has(normal.id):
+                    cl_flush_dirty_scalars(ctx, slot_map, dirty_scalars)
+                    store_phi_incomings_for_edge_promoted(ctx, cl_module, current_block, normal, value_map, slot_map, promoted_scalars, func)
+                    cranelift_jump(ctx, block_map[normal.id])
+
+# ============================================================================
+# Operand Translation
+# ============================================================================
+
+fn cl_translate_operand(
+    ctx: i64,
+    cl_module: i64,
+    operand: MirOperand,
+    value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    func: MirFunction
+) -> i64:
+    cl_translate_operand_promoted(ctx, cl_module, operand, value_map, slot_map, {}, func)
+
+fn cl_translate_operand_promoted(
+    ctx: i64,
+    cl_module: i64,
+    operand: MirOperand,
+    value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    func: MirFunction
+) -> i64:
+    # EXPLICIT returns throughout: a function that mixes explicit `return`
+    # with implicit match-arm tail values loses the tail value (returns 0)
+    # on the stage4 native lane — rt_print received a NULL handle through
+    # exactly this path.
+    match operand.kind:
+        case Copy(local):
+            val local_value = local ?? LocalId(id: -1)
+            if local_value.id >= 0:
+                return load_local_promoted(ctx, local_value.id, value_map, slot_map, promoted_scalars, func)
+            return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+        case Move(local):
+            val local_value = local ?? LocalId(id: -1)
+            if local_value.id >= 0:
+                return load_local_promoted(ctx, local_value.id, value_map, slot_map, promoted_scalars, func)
+            return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+        case Const(value, type_):
+            return cl_translate_const_value(ctx, cl_module, value, type_, func.name, operand.call_origin)
+
+# Uniform-i64 memory load for a local's value: floats keep their typed
+# load, everything else loads as I64 (the lane is uniformly i64 — see the
+# Bool note in mir_type_to_cl and the slot-scalar note in load_local).
+fn load_uniform_i64(ctx: i64, local_id: i64, addr: i64, func: MirFunction) -> i64:
+    val local_ty = local_type(local_id, func)
+    match local_ty.kind:
+        case F32 | F64:
+            return cranelift_load(ctx, mir_type_to_cl(local_ty), addr, 0)
+        case _:
+            return cranelift_load(ctx, CL_TYPE_I64, addr, 0)
+
+fn load_local(
+    ctx: i64,
+    local_id: i64,
+    value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    func: MirFunction
+) -> i64:
+    load_local_promoted(ctx, local_id, value_map, slot_map, {}, func)
+
+fn load_local_promoted(
+    ctx: i64,
+    local_id: i64,
+    value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    promoted_scalars: Dict<i64, bool>,
+    func: MirFunction
+) -> i64:
+    val local_ty = local_type(local_id, func)
+    # Runtime handles may be assigned on multiple control-flow edges. Their
+    # slot contains the value selected at runtime; value_map reflects only the
+    # backend's block compilation order.
+    if type_is_runtime_handle(local_ty) and slot_map.has(local_id):
+        val handle_addr = cranelift_stack_addr(ctx, slot_map[local_id], 0)
+        return cranelift_load(ctx, CL_TYPE_PTR, handle_addr, 0)
+    # Non-address-taken scalar locals stay in value_map SSA registers within a
+    # block (value_map is reset on block entry so intra-block entries dominate).
+    if promoted_scalars.has(local_id) and value_map.has(local_id):
+        return value_map[local_id]
+    # Fallback for cross-block reads or address-taken locals: reload from slot_map.
+    if type_is_slot_scalar(local_ty) and slot_map.has(local_id):
+        val scalar_addr = cranelift_stack_addr(ctx, slot_map[local_id], 0)
+        match local_ty.kind:
+            case F32 | F64:
+                return cranelift_load(ctx, mir_type_to_cl(local_ty), scalar_addr, 0)
+            case _:
+                return cranelift_load(ctx, CL_TYPE_I64, scalar_addr, 0)
+    if slot_map.has(local_id):
+        var is_opaque = false
+        match local_ty.kind:
+            case Opaque(_):
+                is_opaque = true
+            case _:
+                ()
+        if is_opaque:
+            val opq_addr = cranelift_stack_addr(ctx, slot_map[local_id], 0)
+            return cranelift_load(ctx, CL_TYPE_PTR, opq_addr, 0)
+    # Prefer SSA value if available
+    if value_map.has(local_id):
+        return value_map[local_id]
+    # Fall back to loading from stack slot
+    if slot_map.has(local_id):
+        val addr = cranelift_stack_addr(ctx, slot_map[local_id], 0)
+        if type_is_aggregate(local_ty) and not type_is_runtime_handle(local_ty):
+            return addr
+        val ty = mir_type_to_cl(local_ty)
+        return cranelift_load(ctx, ty, addr, 0)
+    # Default: zero (explicit return — mixed-return/tail rule)
+    return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+
+# ============================================================================
+# Constant Translation
+# ============================================================================
+
+fn cl_translate_const_value(ctx: i64, cl_module: i64, value: MirConstValue, type_: MirType, func_name: text, origin: MirCallOrigin = MirCallOrigin.Source) -> i64:
+    # EXPLICIT returns: mixed-return/tail rule (see cl_translate_operand).
+    match value:
+        case Int(_):
+            return cl_emit_scalar_const_plan(ctx, cl_scalar_const_plan(value, type_), type_)
+        case FloatLexeme(v):
+            return cranelift_fconst(ctx, mir_type_to_cl(type_), float_literal_scalar(v))
+        case Float(v):
+            return cranelift_fconst(ctx, mir_type_to_cl(type_), v)
+        case Bool(v):
+            # i64, not i8: Bool is uniformly i64 in this backend (mir_type_to_cl)
+            return cranelift_iconst(ctx, CL_TYPE_I64, if v: 1 else: 0)
+        case Str(v):
+            match type_.kind:
+                case FuncPtr(_):
+                    # Unknown authority is the module's compile error, checked
+                    # before the origin helper (which panics on it).
+                    if origin == MirCallOrigin.Unknown:
+                        cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-CALL-ORIGIN: {v}: function value in {func_name}: callee lacks proven source/runtime/foreign origin")
+                        return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                    val source_call = mir_call_origin_uses_local_symbols_named(origin, v)
+                    val symbol = if source_call and mir_runtime_owned_call_name(v): mir_runtime_owned_local_symbol(v) else: v
+                    var address = cranelift_function_addr_in_func(ctx, symbol)
+                    if address == 0:
+                        # A function VALUE naming an imported function: only
+                        # this module's own functions are pre-declared, so
+                        # declare the import from the declared FuncPtr
+                        # signature, as cl_translate_call does for calls.
+                        val import_sig = cl_import_call_signature(type_, cl_declared_callee_params(type_).len())
+                        cl_declare_import_function(cl_module, symbol, import_sig)
+                        address = cranelift_function_addr_in_func(ctx, symbol)
+                    if address == 0:
+                        if cl_jit_refuse_call_abi(cl_module, "E-JIT-FUNCTION-ADDRESS-UNBOUND: {v}: the Cranelift JIT provider has no address for this function value"):
+                            return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                        cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-FUNCTION-ADDRESS: '{v}': function value in {func_name}: no declaration or import for this function")
+                        return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                    return address
+                case Ptr(_, _):
+                    # MIR's literal-print fast path passes raw UTF-8 bytes
+                    # together with their length. No NUL terminator or boxed
+                    # RuntimeValue is needed by rt_*print*_str.
+                    val raw_data = cranelift_declare_string_data(cl_module, v)
+                    return cranelift_data_addr_in_func(ctx, raw_data)
+                case _: pass
+            # String constants: place the literal's raw UTF-8 bytes in the
+            # module's rodata (a Cranelift `data` object), materialize its
+            # address, then box (ptr, len) into a tagged `text` RuntimeValue.
+            # Uses the INTERNED literal variant: this instruction re-executes
+            # on every evaluation of the literal expression and the no-GC
+            # tier never frees, so per-eval rt_string_new leaked one
+            # registered heap string per execution (~9 live objects per
+            # source char during self-hosted parse). The rodata (ptr, len)
+            # is stable, so rt_string_new_literal returns one shared box. See
+            # doc/08_tracking/bug/cranelift_direct_string_constant_null_pointer_2026-07-12.md
+            # and bootstrap_stage4_selfhost_parse_memory_blowup_2026-07-20.md.
+            val data_id = cranelift_declare_string_data(cl_module, v)
+            val ptr_val = cranelift_data_addr_in_func(ctx, data_id)
+            val len_val = cranelift_iconst(ctx, CL_TYPE_I64, v.byte_len())
+            val strnew_vreg = translate_runtime_import_call_i64(ctx, cl_module, "rt_string_new_literal", [ptr_val, len_val])
+            return strnew_vreg
+        case Zero:
+            # `x!` / `x.unwrap()` on an `f64?` emits Zero typed F64 on the nil
+            # (panic) arm; a float zero must be fconst, never iconst.f64.
+            return cl_emit_scalar_const_plan(ctx, cl_scalar_const_plan(value, type_), type_)
+        case _:
+            return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+
+# ============================================================================
+# Binary Operation Translation
+# ============================================================================
+
+fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, left_value: i64, right_value: i64, left_operand: MirOperand, right_operand: MirOperand, func: MirFunction, result_type: MirType) -> i64:
+    val left_type = operand_type(left_operand, func)
+    val right_type = operand_type(right_operand, func)
+    val left_is_float = type_is_float(left_type)
+    val right_is_float = type_is_float(right_type)
+    val is_float = left_is_float or right_is_float
+    var a = left_value
+    var b = right_value
+    var float_type = left_type
+    # MIR retains each operand's numeric type. Cranelift requires equal SSA
+    # types, so promote before choosing the floating instruction. In particular,
+    # both 5 / 2.0 and 5.0 / 2 must divide as floats rather than emit an invalid
+    # sdiv(i64, f64) or fdiv(f64, i64). Reuse cast signedness and width handling.
+    match op:
+        case Add | Sub | Mul | Div | Rem | Pow | Eq | Ne | Lt | Le | Gt | Ge:
+            if is_float:
+                if not left_is_float:
+                    float_type = right_type
+                elif right_is_float and right_type.size_bytes() > left_type.size_bytes():
+                    float_type = right_type
+                a = cl_translate_cast(ctx, cl_module, a, left_operand, float_type, func)
+                b = cl_translate_cast(ctx, cl_module, b, right_operand, float_type, func)
+        case _: pass
+    val left_is_unsigned = operand_is_unsigned(left_operand, func)
+    val is_unsigned = left_is_unsigned or operand_is_unsigned(right_operand, func)
+    match op:
+        case Add:
+            if is_float: cranelift_fadd(ctx, a, b) else: cranelift_iadd(ctx, a, b)
+        case Sub:
+            if is_float: cranelift_fsub(ctx, a, b) else: cranelift_isub(ctx, a, b)
+        case Mul:
+            if is_float: cranelift_fmul(ctx, a, b) else: cranelift_imul(ctx, a, b)
+        case Div:
+            if is_float: cranelift_fdiv(ctx, a, b) elif is_unsigned: cranelift_udiv(ctx, a, b) else: cl_translate_signed_div_or_rem(ctx, a, b, result_type, false)
+        case Rem:
+            if is_float:
+                cl_translate_float_binary_import(ctx, cl_module, "fmod", a, b, float_type)
+            elif is_unsigned:
+                cranelift_urem(ctx, a, b)
+            else:
+                cl_translate_signed_div_or_rem(ctx, a, b, result_type, true)
+        case Pow:
+            if is_float:
+                cl_translate_float_binary_import(ctx, cl_module, "rt_math_pow", a, b, float_type)
+            else:
+                cl_translate_integer_power(ctx, a, b, operand_is_unsigned(right_operand, func))
+        case BitAnd:
+            cranelift_band(ctx, a, b)
+        case BitOr:
+            cranelift_bor(ctx, a, b)
+        case BitXor:
+            cranelift_bxor(ctx, a, b)
+        case Shl:
+            val count = cl_mask_shift_count(ctx, b, result_type)
+            cranelift_ishl(ctx, a, count)
+        case Shr:
+            val count = cl_mask_shift_count(ctx, b, result_type)
+            if left_is_unsigned: cranelift_ushr(ctx, a, count) else: cranelift_sshr(ctx, a, count)
+        # NOTE: the cranelift_icmp/cranelift_fcmp FFI wrappers already return
+        # i64 results (verified empirically: wrapping them in uextend.i64
+        # fails verification with "arg 0 with type i64 failed to satisfy type
+        # set" — uextend requires a narrower source). This matches the
+        # uniform-i64 Bool convention (see mir_type_to_cl) with no extra
+        # widening here.
+        case Eq:
+            if is_float: cranelift_fcmp(ctx, CL_FCMP_EQ, a, b) else: cranelift_icmp(ctx, CL_CMP_EQ, a, b)
+        case Ne:
+            if is_float: cranelift_fcmp(ctx, CL_FCMP_NE, a, b) else: cranelift_icmp(ctx, CL_CMP_NE, a, b)
+        case Lt:
+            if is_float: cranelift_fcmp(ctx, CL_FCMP_LT, a, b) elif is_unsigned: cranelift_icmp(ctx, CL_CMP_ULT, a, b) else: cranelift_icmp(ctx, CL_CMP_SLT, a, b)
+        case Le:
+            if is_float: cranelift_fcmp(ctx, CL_FCMP_LE, a, b) elif is_unsigned: cranelift_icmp(ctx, CL_CMP_ULE, a, b) else: cranelift_icmp(ctx, CL_CMP_SLE, a, b)
+        case Gt:
+            if is_float: cranelift_fcmp(ctx, CL_FCMP_GT, a, b) elif is_unsigned: cranelift_icmp(ctx, CL_CMP_UGT, a, b) else: cranelift_icmp(ctx, CL_CMP_SGT, a, b)
+        case Ge:
+            if is_float: cranelift_fcmp(ctx, CL_FCMP_GE, a, b) elif is_unsigned: cranelift_icmp(ctx, CL_CMP_UGE, a, b) else: cranelift_icmp(ctx, CL_CMP_SGE, a, b)
+        case Offset:
+            cranelift_iadd(ctx, a, b)
+        case MatMul:
+            translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_matmul", [a, b])
+        case BroadcastAdd:
+            translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_broadcast_add", [a, b])
+        case BroadcastSub:
+            translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_broadcast_sub", [a, b])
+        case BroadcastMul:
+            translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_broadcast_mul", [a, b])
+        case BroadcastDiv:
+            translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_broadcast_div", [a, b])
+        case BroadcastPow:
+            translate_runtime_import_call_i64(ctx, cl_module, "__simple_runtime_broadcast_pow", [a, b])
+        case _:
+            # Every MirBinOp variant has an arm above; reached only through a
+            # corrupted operator value of the function being lowered.
+            cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-BINOP: in {func.name}: unsupported binary operation")
+            cranelift_iconst(ctx, CL_TYPE_I64, 0)
+
+fn cl_translate_signed_div_or_rem(ctx: i64, a: i64, b: i64, result_type: MirType, is_rem: bool) -> i64:
+    """Lower signed Div/Rem with an INT_MIN / -1 wrap guard matching seed core.rs.
+
+    Hardware x86 idiv raises #DE (SIGFPE) on INT64_MIN / -1 and INT64_MIN % -1,
+    whereas the interpreter wraps Div to INT64_MIN and yields 0 for Rem. Branch
+    on b == -1 so the -1 path computes two's-complement negation (div) or 0
+    (rem) without executing sdiv/srem on -1."""
+    val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    val neg_one = cranelift_iconst(ctx, CL_TYPE_I64, -1)
+    val is_neg_one = cranelift_icmp(ctx, CL_CMP_EQ, b, neg_one)
+    val result_slot = cranelift_stack_slot(ctx, 8, 8)
+    val result_addr = cranelift_stack_addr(ctx, result_slot, 0)
+    val neg_one_block = cranelift_create_block(ctx)
+    val normal_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+    cranelift_brif(ctx, is_neg_one, neg_one_block, normal_block)
+    cranelift_switch_to_block(ctx, neg_one_block)
+    val neg_one_val = if is_rem: zero else: cl_normalize_cast_integer(ctx, cranelift_isub(ctx, zero, a), result_type)
+    cranelift_store(ctx, neg_one_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+    cranelift_switch_to_block(ctx, normal_block)
+    val normal_val = if is_rem: cranelift_srem(ctx, a, b) else: cranelift_sdiv(ctx, a, b)
+    cranelift_store(ctx, normal_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
+
+fn cl_mask_shift_count(ctx: i64, count: i64, result_type: MirType) -> i64:
+    # SSA uses I64 even for narrow destinations, so the hardware's implicit
+    # 63 mask is insufficient. Match the declared result width, as LLVM does.
+    val mask = match result_type.kind:
+        case I8 | U8: 7
+        case I16 | U16: 15
+        case I32 | U32 | Char: 31
+        case _: 63
+    cranelift_band(ctx, count, cranelift_iconst(ctx, CL_TYPE_I64, mask))
+
+fn cl_translate_integer_power(ctx: i64, base: i64, exponent: i64, unsigned_exponent: bool) -> i64:
+    # Emit wrapping I64 multiplication, avoiding the signed C intrinsic's
+    # overflow and signed-exponent ABI. Unsigned exponents consume all 64 bits.
+    val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    val one = cranelift_iconst(ctx, CL_TYPE_I64, 1)
+    val base_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val exponent_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    cranelift_store(ctx, base, base_addr, 0)
+    cranelift_store(ctx, exponent, exponent_addr, 0)
+    cranelift_store(ctx, one, result_addr, 0)
+    val header = cranelift_create_block(ctx)
+    val body = cranelift_create_block(ctx)
+    val multiply = cranelift_create_block(ctx)
+    val advance = cranelift_create_block(ctx)
+    val done = cranelift_create_block(ctx)
+    if not unsigned_exponent:
+        val negative = cranelift_create_block(ctx)
+        val is_negative = cranelift_icmp(ctx, CL_CMP_SLT, exponent, zero)
+        cranelift_brif(ctx, is_negative, negative, header)
+        cranelift_switch_to_block(ctx, negative)
+        cranelift_store(ctx, zero, result_addr, 0)
+        cranelift_jump(ctx, done)
+    else:
+        cranelift_jump(ctx, header)
+    cranelift_switch_to_block(ctx, header)
+    val remaining = cranelift_load(ctx, CL_TYPE_I64, exponent_addr, 0)
+    val has_bits = cranelift_icmp(ctx, CL_CMP_NE, remaining, zero)
+    cranelift_brif(ctx, has_bits, body, done)
+    cranelift_switch_to_block(ctx, body)
+    val factor = cranelift_load(ctx, CL_TYPE_I64, base_addr, 0)
+    val odd = cranelift_band(ctx, remaining, one)
+    cranelift_brif(ctx, odd, multiply, advance)
+    cranelift_switch_to_block(ctx, multiply)
+    val accumulated = cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
+    cranelift_store(ctx, cranelift_imul(ctx, accumulated, factor), result_addr, 0)
+    cranelift_jump(ctx, advance)
+    cranelift_switch_to_block(ctx, advance)
+    cranelift_store(ctx, cranelift_imul(ctx, factor, factor), base_addr, 0)
+    cranelift_store(ctx, cranelift_ushr(ctx, remaining, one), exponent_addr, 0)
+    cranelift_jump(ctx, header)
+    cranelift_switch_to_block(ctx, done)
+    cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
+
+fn cl_translate_float_binary_import(ctx: i64, cl_module: i64, name: text, left: i64, right: i64, float_type: MirType) -> i64:
+    # Existing runtime/platform math providers use the F64 ABI. Promote F32
+    # arguments before the call and demote its result back to the MIR width.
+    val narrow = float_type.size_bytes() == 4
+    val a = if narrow: cranelift_fpromote(ctx, CL_TYPE_F64, left) else: left
+    val b = if narrow: cranelift_fpromote(ctx, CL_TYPE_F64, right) else: right
+    val sig = cranelift_new_signature(CL_CC_PLATFORM)
+    cranelift_sig_add_param(sig, CL_TYPE_F64)
+    cranelift_sig_add_param(sig, CL_TYPE_F64)
+    cranelift_sig_set_return(sig, CL_TYPE_F64)
+    val handle = cl_declare_import_function(cl_module, name, sig)
+    if cl_jit_import_refused(cl_module, handle):
+        return cranelift_fconst(ctx, if narrow: CL_TYPE_F32 else: CL_TYPE_F64, 0.0)
+    val func_ref = cranelift_import_function(ctx, handle)
+    val result = cranelift_call(ctx, func_ref, [a, b])
+    if narrow: cranelift_fdemote(ctx, CL_TYPE_F32, result) else: result
+
+# ============================================================================
+# Unary Operation Translation
+# ============================================================================
+
+fn cl_translate_unaryop(ctx: i64, op: MirUnaryOp, a: i64, operand: MirOperand, func: MirFunction) -> i64:
+    match op:
+        case Neg:
+            if operand_is_float(operand, func):
+                # IEEE negation flips only the sign bit. Subtracting from a
+                # host f64 zero also loses -0 and transports a compiler-owned
+                # float constant through the bootstrap ABI unnecessarily.
+                val float_type = mir_type_to_cl(operand_type(operand, func))
+                val narrow = operand_size(operand, func) == 4
+                val integer_type = if narrow: CL_TYPE_I32 else: CL_TYPE_I64
+                val bits = cranelift_bitcast(ctx, integer_type, a)
+                val sign = if narrow: 2147483648 else: -9223372036854775807 - 1
+                val mask = cranelift_iconst(ctx, integer_type, sign)
+                val negated = cranelift_bxor(ctx, bits, mask)
+                cranelift_bitcast(ctx, float_type, negated)
+            else:
+                # Integer SSA values are uniformly I64 in this lane, so the
+                # zero must be I64 too: an I32 zero against the I64 operand
+                # failed the verifier (`isub.i32 0, v: arg 1 has type i64`).
+                # A signed narrow result is re-sign-extended so that negating
+                # the minimum wraps at its declared width (-(-2^31) == -2^31).
+                # Unsigned narrow results are canonicalized by the caller.
+                val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                val negated = cranelift_isub(ctx, zero, a)
+                val neg_type = operand_type(operand, func)
+                cl_canonicalize_signed_narrow(ctx, negated, neg_type)
+        case Not:
+            # i64 mask, not i8: bool values (cmp results, bool locals, consts)
+            # are uniformly i64 in this backend (see mir_type_to_cl).
+            val one = cranelift_iconst(ctx, CL_TYPE_I64, 1)
+            cranelift_bxor(ctx, a, one)
+        case BitNot:
+            cranelift_bnot(ctx, a)
+        case _:
+            a
+
+# ============================================================================
+# Cast Translation
+# ============================================================================
+
+fn cl_translate_cast(ctx: i64, cl_module: i64, src_val: i64, operand: MirOperand, target: MirType, func: MirFunction) -> i64:
+    val to_cl = mir_type_to_cl(target)
+    val src_type = operand_type(operand, func)
+    val is_src_float = operand_is_float(operand, func)
+    val is_dst_float = type_is_float(target)
+
+    if type_is_text(operand_type(operand, func)) and not is_dst_float:
+        # `int(text_expr)` (and any other numeric Cast of a `text` value)
+        # lowers to this generic Cast instruction with a `text` (fat
+        # pointer: {ptr, len}) source operand. Falling through to the
+        # "Int to int" branch below treats the fat pointer's STACK
+        # ADDRESS as a scalar to sign-extend/truncate/passthrough,
+        # yielding a pointer-ish garbage value instead of the parsed
+        # number (task #94: stage4 int(text) hazard). `src_val` here is
+        # the address of the {ptr, len} tuple (see load_local's aggregate
+        # branch) - load both fields and route through a decimal-parse
+        # runtime path: rt_string_new boxes the fat pointer into a tagged
+        # Value, then rt_string_to_int_lenient() parses it.
+        #
+        # Task #118 correction: this used to call `rt_string_to_int`, on the
+        # (incorrect) assumption it was strtoll-based/leading-prefix lenient
+        # like its C (`runtime_native.c`) and self-hosted
+        # (`simple_core/core_string.spl`) namesakes. The Rust-native
+        # `simple-runtime` crate's `rt_string_to_int` is actually a *strict
+        # whole-string* parse (0 on any partial match) — it also backs
+        # `.to_int()`/`.parse_int()`, which must reject partial matches, so it
+        # is intentionally left strict. `int(text_expr)` now routes through
+        # the sibling `rt_string_to_int_lenient` (added for task #118): a
+        # leading-digit-run parse that stops at the first non-digit
+        # ("4.2" -> 4), returning 0 if no digits at all ("abc"/"" -> 0). This
+        # is the task #118 canonical `int(text)` semantics, matching
+        # eval_builtins.spl's `eval_int_parse_lenient` (flat-AST interpreter)
+        # and interpreter_call/builtins.rs's `parse_int_lenient` (seed
+        # tree-walk interpreter). Requires a redeploy of bin/release/<triple>/
+        # simple to take effect for the self-hosted binary — verify with the
+        # matrix in doc/07_guide/quick_reference/syntax_quick_reference.md
+        # "int(text) Semantics" after rebuilding.
+        val ptr_val = cranelift_load(ctx, CL_TYPE_I64, src_val, 0)
+        val len_val = cranelift_load(ctx, CL_TYPE_I64, src_val, 8)
+        val boxed = translate_runtime_import_call_i64(ctx, cl_module, "rt_string_new", [ptr_val, len_val])
+        val parsed = translate_runtime_import_call_i64(ctx, cl_module, "rt_string_to_int_lenient", [boxed])
+        return cl_normalize_cast_integer(ctx, parsed, target)
+
+    if is_src_float and not is_dst_float:
+        # The pinned x64 provider lowers float conversions only to I32/I64.
+        # Convert small targets through I32, then check their truncated
+        # integer against the normalized destination before returning I64.
+        # fcvt itself retains the NaN/infinity and I32/I64 overflow traps.
+        val narrow_cl = cl_cast_narrow_int_type(target)
+        val small_target = narrow_cl == CL_TYPE_I8 or narrow_cl == CL_TYPE_I16
+        val integer_cl = if narrow_cl == 0:
+            CL_TYPE_I64
+        elif small_target:
+            CL_TYPE_I32
+        else:
+            narrow_cl
+        val converted = if cl_cast_zero_extends(target):
+            cranelift_fcvt_to_uint(ctx, integer_cl, src_val)
+        else:
+            cranelift_fcvt_to_sint(ctx, integer_cl, src_val)
+        val extended = if narrow_cl == 0:
+            converted
+        elif cl_cast_zero_extends(target):
+            cranelift_uextend(ctx, CL_TYPE_I64, converted)
+        else:
+            cranelift_sextend(ctx, CL_TYPE_I64, converted)
+        if small_target:
+            val normalized = cl_normalize_cast_integer(ctx, extended, target)
+            val in_range = cranelift_icmp(ctx, CL_CMP_EQ, extended, normalized)
+            val valid_block = cranelift_create_block(ctx)
+            val overflow_block = cranelift_create_block(ctx)
+            cranelift_brif(ctx, in_range, valid_block, overflow_block)
+            cranelift_switch_to_block(ctx, overflow_block)
+            cranelift_trap(ctx, 2)
+            cranelift_switch_to_block(ctx, valid_block)
+            normalized
+        else:
+            extended
+    elif not is_src_float and is_dst_float:
+        # Int to float
+        match src_type.kind:
+            case U8 | U16 | U32 | U64: cranelift_fcvt_from_uint(ctx, to_cl, src_val)
+            case _: cranelift_fcvt_from_sint(ctx, to_cl, src_val)
+    elif is_src_float and is_dst_float:
+        val src_size = operand_size(operand, func)
+        val dst_size = target.size_bytes()
+        if dst_size > src_size:
+            cranelift_fpromote(ctx, to_cl, src_val)
+        elif dst_size < src_size:
+            cranelift_fdemote(ctx, to_cl, src_val)
+        else:
+            src_val
+    else:
+        # Normalize by destination, even for equal/wider MIR widths:
+        # u8(255) as i8 must sign-extend -1, and i8(-1) as u16 must
+        # zero-extend 65535. Only 64-bit destinations are already canonical.
+        cl_normalize_cast_integer(ctx, src_val, target)
+
+fn cl_cast_zero_extends(target: MirType) -> bool:
+    match target.kind:
+        case U8 | U16 | U32 | U64 | Bool | Char: true
+        case _: false
+
+fn cl_normalize_cast_integer(ctx: i64, value: i64, target: MirType) -> i64:
+    """Normalize an I64 input to the target integer's canonical I64 value.
+    Bool stays I64 and Char reduces to I32; no same-width reduce is emitted.
+    Float conversion results must first be extended to I64 before use here."""
+    val narrow_cl = cl_cast_narrow_int_type(target)
+    if narrow_cl == 0:
+        return value
+    val reduced = cranelift_ireduce(ctx, narrow_cl, value)
+    if cl_cast_zero_extends(target):
+        cranelift_uextend(ctx, CL_TYPE_I64, reduced)
+    else:
+        cranelift_sextend(ctx, CL_TYPE_I64, reduced)
+
+# ============================================================================
+# Function Call Translation
+# ============================================================================
+
+fn cl_translate_call(
+    ctx: i64,
+    func_op: MirOperand,
+    args: [MirOperand],
+    value_map: Dict<i64, i64>,
+    slot_map: Dict<i64, i64>,
+    cl_module: i64,
+    func_handles: Dict<text, i64>,
+    func: MirFunction,
+    ret_type: MirType,
+    has_ret_dest: bool,
+    promoted_scalars: Dict<i64, bool>
+) -> i64:
+    # Build argument values
+    var arg_vals: [i64] = []
+    for arg in args:
+        arg_vals = arg_vals.push(cl_translate_operand_promoted(ctx, cl_module, arg, value_map, slot_map, promoted_scalars, func))
+
+    # Determine callee
+    match func_op.kind:
+        case Const(value, type_):
+            match value:
+                case Str(name):
+                    # Unknown authority is the module's compile error, checked
+                    # before the origin helper (which panics on it).
+                    if func_op.call_origin == MirCallOrigin.Unknown:
+                        cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-CALL-ORIGIN: {name}: call in {func.name}: callee lacks proven source/runtime/foreign origin")
+                        return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                    val source_call = mir_call_origin_uses_local_symbols_named(func_op.call_origin, name)
+                    # Source authority wins before runtime-specific ABI rewrites.
+                    # Runtime and Foreign must never use this local handle table.
+                    if source_call and func_handles.has(name):
+                        val source_ref = cranelift_import_function(ctx, func_handles[name])
+                        return cranelift_call(ctx, source_ref, arg_vals)
+                    # Tuple-result owners (process-run, cpuid) -> raw-block
+                    # facade for runtime AND foreign (stdlib extern) origin.
+                    val tuple_facade = if source_call: "" else: runtime_tuple_result_facade(name, arg_vals.len())
+                    if tuple_facade != "":
+                        return translate_runtime_import_call_i64(ctx, cl_module, tuple_facade, arg_vals)
+                    if func_op.call_origin != MirCallOrigin.Runtime:
+                        val external_name = if source_call and mir_runtime_owned_call_name(name): mir_runtime_owned_local_symbol(name) else: name
+                        val abi_error = cl_import_call_abi_error(type_, args, ret_type, has_ret_dest, func)
+                        if abi_error != "":
+                            if cl_jit_refuse_call_abi(cl_module, "E-BACKEND-CRANELIFT-CALL-ABI: {external_name}: {abi_error}"):
+                                return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                            # AOT: this module's compile error, reported by
+                            # the AOT entry; the build goes on to the next.
+                            # Printed here as well: the error text crosses
+                            # several Result/diagnostic-file hops to the driver.
+                            if cl_aot_refuse_call_abi(cl_module, "E-BACKEND-CRANELIFT-CALL-ABI: {external_name}: call in {func.name}: {abi_error}"):
+                                eprint("[cranelift] E-BACKEND-CRANELIFT-CALL-ABI: {external_name}: call in {func.name}: {abi_error}")
+                                return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                            panic("E-BACKEND-CRANELIFT-CALL-ABI: {external_name}: call in {func.name}: {abi_error}")
+                        val signature = cl_import_call_signature(type_, args.len())
+                        val handle = cl_declare_import_function(cl_module, external_name, signature)
+                        if cl_jit_import_refused(cl_module, handle):
+                            return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                        val reference = cranelift_import_function(ctx, handle)
+                        return cl_normalize_import_result(ctx, type_, cranelift_call(ctx, reference, arg_vals))
+                    if name == "rt_array_new" or name == "rt_array_push" or name == "rt_array_new_with_cap_f64" or name == "rt_typed_words_u32_at" or name == "rt_typed_words_u64_at" or name == "rt_typed_words_i64_at":
+                        return translate_runtime_import_call_i64(ctx, cl_module, name, arg_vals)
+                    if name == "rt_bytes_u8_at" and arg_vals.len() == 2:
+                        return cl_inline_bytes_u8_at(ctx, cl_module, arg_vals[0], arg_vals[1])
+                    if name == "rt_typed_f64_at" and arg_vals.len() == 2:
+                        return cl_inline_typed_f64_at(ctx, cl_module, arg_vals[0], arg_vals[1])
+                    if name == "rt_typed_f64_set" and arg_vals.len() == 3:
+                        return cl_inline_typed_f64_set(ctx, cl_module, arg_vals[0], arg_vals[1], arg_vals[2])
+                    if name == "rt_typed_f64_push" and arg_vals.len() == 2:
+                        val raw_push_i8 = cl_call_rt_i64_f64_ret_i8(ctx, cl_module, name, arg_vals[0], arg_vals[1])
+                        return cranelift_uextend(ctx, CL_TYPE_I64, raw_push_i8)
+                    if name == "rt_typed_words_u32_push" or name == "rt_typed_words_u64_push" or name == "rt_typed_words_i64_push" or name == "rt_typed_words_u32_set" or name == "rt_typed_words_u64_set" or name == "rt_typed_words_i64_set":
+                        val raw_word_i8 = translate_runtime_import_call_i8(ctx, cl_module, name, arg_vals)
+                        return cranelift_uextend(ctx, CL_TYPE_I64, raw_word_i8)
+                    val method = method_leaf_name(name)
+                    if (method == "unwrap" or method == "unwrap_err" or method == "unwrap_or") and arg_vals.len() > 0:
+                        return arg_vals[0]
+                    if name == "rt_raw_f64_to_string" and arg_vals.len() == 1:
+                        return translate_runtime_import_call_f64_i64(ctx, cl_module, name, arg_vals[0])
+                    if name == "rt_raw_f32_to_string" and arg_vals.len() == 1:
+                        return translate_runtime_import_call_f64_i64(ctx, cl_module, name, arg_vals[0])
+                    # Bug (native_typed_array_f64_element_fails_cranelift_
+                    # verifier_2026-08-24): `rt_value_float`'s C parameter is a
+                    # `double` (bug native_lane_prints_every_f64_as_denormal_
+                    # garbage_2026-08-10 corrected it from int64_t), and MIR
+                    # box_runtime_value's F64 arm correctly passes the DOUBLE.
+                    # With no case here the call fell through to the all-i64
+                    # runtime import below, so cranelift declared
+                    # `rt_value_float(i64)` and rejected the function:
+                    # "inst18 (v14 = call fn1(v13)): arg 0 (v13) has type f64,
+                    # expected i64". Every `[f64]` element store therefore
+                    # failed to BUILD. Same f64->i64 shape as
+                    # rt_raw_f64_to_string above; do NOT "fix" this by
+                    # bitcasting to i64 at the call site -- that is exactly the
+                    # %rdi/%xmm0 register mismatch 5fc2a871e35 fixed.
+                    if name == "rt_value_float" and arg_vals.len() == 1:
+                        return translate_runtime_import_call_f64_i64(ctx, cl_module, name, arg_vals[0])
+                    if name == "rt_value_as_float" and arg_vals.len() == 1:
+                        return translate_runtime_import_call_i64_f64(ctx, cl_module, name, arg_vals[0])
+                    if (name == "rt_value_is_float" or name == "rt_value_is_nil" or name == "rt_value_is_int" or name == "rt_value_is_bool") and arg_vals.len() == 1:
+                        val raw_i8 = translate_runtime_import_call_i8(ctx, cl_module, name, arg_vals)
+                        return cranelift_sextend(ctx, CL_TYPE_I64, raw_i8)
+                    if (name == "cranelift_fconst" or name == "rt_cranelift_fconst") and arg_vals.len() == 3:
+                        return translate_runtime_import_call_i64_i64_f64_i64(ctx, cl_module, name, arg_vals[0], arg_vals[1], arg_vals[2])
+                    # rt_free is `(i64) -> ()` in the provider table (literal-bound
+                    # object release, todo 611): the i64-returning default below
+                    # is refused as E-JIT-RUNTIME-EXTERN-UNBOUND.
+                    if (name == "rt_free" and arg_vals.len() == 1) or name == "rt_array_free" or name == "rt_print_str" or name == "rt_println_str" or name == "rt_eprintln_str" or (name == "rt_panic" and arg_vals.len() == 2) or (name == "rt_trap_div_zero" and arg_vals.len() == 1):
+                        translate_runtime_import_call_void(ctx, cl_module, name, arg_vals)
+                        return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                    # rt_string_free is i64 -> i64 (1 = reclaimed, 0 = refused),
+                    # NOT the void/ptr shape rt_array_free above uses: route it
+                    # through the i64-returning runtime import so the result is
+                    # a real value, never a synthesized iconst 0.
+                    if name == "rt_string_free":
+                        return translate_runtime_import_call_i64(ctx, cl_module, name, arg_vals)
+                    # rt_array_free_deep shares rt_string_free's i64 -> i64
+                    # value shape (1 = whole structure reclaimed, 0 = refused
+                    # having freed nothing), so it must NOT take the
+                    # rt_array_free void/ptr branch above -- that would discard
+                    # the all-or-nothing verdict the caller has to read.
+                    if name == "rt_array_free_deep":
+                        return translate_runtime_import_call_i64(ctx, cl_module, name, arg_vals)
+                    if name == "rt_object_unscoped" or name == "rt_object_release_ok":
+                        return translate_runtime_import_call_i64(ctx, cl_module, name, arg_vals)
+                    if name == "rt_process_spawn_guarded":
+                        return translate_runtime_import_call_i64(ctx, cl_module, "rt_process_spawn_guarded_value", arg_vals)
+                    if name == "rt_env_get" and arg_vals.len() == 1:
+                        return translate_runtime_import_call_i64(ctx, cl_module, "rt_env_get_value", arg_vals)
+                    if name == "__simple_rt_string_char_code_at" and arg_vals.len() == 2:
+                        return translate_runtime_import_call_i64(ctx, cl_module, "rt_string_char_code_at", arg_vals)
+                    # MIR currently represents compiler-generated collection
+                    # helpers and source calls with the same string operand.
+                    # Keep the lowering-owned primitives on the runtime ABI so
+                    # a coincidentally named local body cannot capture them.
+                    val owned_rt = cl_is_lowering_owned_runtime(name)
+                    if owned_rt and not source_call:
+                        if name == "rt_array_len" and arg_vals.len() == 1:
+                            return cl_inline_array_len(ctx, cl_module, arg_vals[0])
+                        return translate_runtime_import_call_i64(ctx, cl_module, name, arg_vals)
+                    # Named function call. EXPLICIT returns: the implicit
+                    # tail-value through match->if nesting yields 0 on the
+                    # stage4 native lane (rt_print received a NULL handle).
+                    if source_call and func_handles.has(name):
+                        val handle = func_handles[name]
+                        val func_ref = cranelift_import_function(ctx, handle)
+                        return cranelift_call(ctx, func_ref, arg_vals)
+                    else:
+                        # External function - declare the import from the
+                        # CALLEE's declared signature (the FuncPtr type MIR
+                        # carries from the callee's symbol: imported summary or
+                        # extern declaration), never from the caller's operand
+                        # types. A caller/callee register-class disagreement, or
+                        # a float crossing a callee whose signature is unknown,
+                        # is a compile error (cl_import_call_abi_error).
+                        val abi_error = cl_import_call_abi_error(type_, args, ret_type, has_ret_dest, func)
+                        if abi_error != "":
+                            if cl_jit_refuse_call_abi(cl_module, "E-BACKEND-CRANELIFT-CALL-ABI: {name}: call in {func.name}: {abi_error}"):
+                                return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                            if cl_aot_refuse_call_abi(cl_module, "E-BACKEND-CRANELIFT-CALL-ABI: {name}: call in {func.name}: {abi_error}"):
+                                eprint("[cranelift] E-BACKEND-CRANELIFT-CALL-ABI: {name}: call in {func.name}: {abi_error}")
+                                return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                            eprint("[cranelift] E-BACKEND-CRANELIFT-CALL-ABI: call to {name} in {func.name}: {abi_error}")
+                            panic("compile error: E-BACKEND-CRANELIFT-CALL-ABI: call to {name} in {func.name}: {abi_error}")
+                        val sig = cl_import_call_signature(type_, args.len())
+                        val handle = cl_declare_import_function(cl_module, name, sig)
+                        if cl_jit_import_refused(cl_module, handle):
+                            return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+                        val func_ref = cranelift_import_function(ctx, handle)
+                        return cl_normalize_import_result(ctx, type_, cranelift_call(ctx, func_ref, arg_vals))
+                case _:
+                    return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+        case Copy(local):
+            val local_value = local ?? LocalId(id: -1)
+            val lid = local_value.id
+            if lid < 0:
+                return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+            val addr = load_local_promoted(ctx, lid, value_map, slot_map, promoted_scalars, func)
+            val sig = cranelift_new_signature(CL_CC_PLATFORM)
+            for arg in args:
+                cranelift_sig_add_param(sig, CL_TYPE_I64)
+            cranelift_sig_set_return(sig, CL_TYPE_I64)
+            return cranelift_call_indirect(ctx, sig, addr, arg_vals)
+        case Move(local):
+            val local_value = local ?? LocalId(id: -1)
+            val mlid = local_value.id
+            if mlid < 0:
+                return cranelift_iconst(ctx, CL_TYPE_I64, 0)
+            val addr = load_local_promoted(ctx, mlid, value_map, slot_map, promoted_scalars, func)
+            val sig = cranelift_new_signature(CL_CC_PLATFORM)
+            for arg in args:
+                cranelift_sig_add_param(sig, CL_TYPE_I64)
+            cranelift_sig_set_return(sig, CL_TYPE_I64)
+            cranelift_call_indirect(ctx, sig, addr, arg_vals)
+
+fn cl_is_lowering_owned_runtime(name: text) -> bool:
+    name == "rt_array_len" or name == "rt_array_get" or name == "rt_array_get_text" or name == "rt_array_set" or name == "rt_array_set_text" or name == "rt_bytes_u8_at"
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in cl_function_emit_name", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn cl_function_emit_name(name: text) -> text:
+    if name == "main":
+        return "__simple_main"
+    var no_mangle = false
+    unsafe(capabilities: [ffi]):
+        no_mangle = (rt_env_get("SIMPLE_NATIVE_BUILD_NO_MANGLE") ?? "") == "1"
+    # `--no-mangle` builds the C-ABI runtime provider: its `rt_*` definitions
+    # ARE the runtime symbols and keep the bare name (same rule as
+    # MirToLlvm.llvm_function_symbol_name). MIR already stripped the module
+    # prefix and fails closed on leaf collisions (mir_no_mangle_claim_leaf).
+    # See doc/08_tracking/bug/no_mangle_emits_module_qualified_symbols_2026-11-16.md
+    if no_mangle and not cl_is_lowering_owned_runtime(name):
+        return name
+    # cl_is_lowering_owned_runtime names are unconditionally runtime-routed
+    # in cl_translate_call above -- a same-named local body is unreachable
+    # by any ordinary call, so it only needs a private symbol to avoid a
+    # module-level declaration clash (never a call-resolution decision).
+    #
+    # mir_runtime_owned_call_name (rt_array_new/rt_array_push) is NOT added
+    # to that unconditional list: the array-literal lowering path
+    # (Aggregate case below) calls the bare runtime name directly, outside
+    # func_handles entirely, while an ORDINARY named call to the same bare
+    # name (e.g. an explicit source `rt_array_new(0)`) must still resolve
+    # through the normal func_handles lookup below and reach its own local
+    # body -- see mir_call_ownership.spl. Mangling only the local
+    # DEFINITION's emitted symbol here (not the call-routing decision)
+    # keeps both interpretations coexisting in one module.
+    if cl_is_lowering_owned_runtime(name) or mir_runtime_owned_call_name(name):
+        return "__simple_local_{name}"
+    name
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+fn method_leaf_name(name: text) -> text:
+    val idx = name.rfind(".")
+    if idx < 0:
+        return name
+    name.substring(idx + 1)
+
+fn cl_call_rt_i64_i64_ret_f64(ctx: i64, cl_module: i64, name: text, arg0: i64, arg1: i64) -> i64:
+    val sig = cranelift_new_signature(CL_CC_PLATFORM)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_set_return(sig, CL_TYPE_F64)
+    val handle = cl_declare_import_function(cl_module, name, sig)
+    if cl_jit_import_refused(cl_module, handle):
+        return cranelift_fconst(ctx, CL_TYPE_F64, 0.0)
+    val func_ref = cranelift_import_function(ctx, handle)
+    cranelift_call(ctx, func_ref, [arg0, arg1])
+
+fn cl_call_rt_i64_i64_f64_ret_i8(ctx: i64, cl_module: i64, name: text, arg0: i64, arg1: i64, arg2: i64) -> i64:
+    val sig = cranelift_new_signature(CL_CC_PLATFORM)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_add_param(sig, CL_TYPE_F64)
+    cranelift_sig_set_return(sig, CL_TYPE_I8)
+    val handle = cl_declare_import_function(cl_module, name, sig)
+    if cl_jit_import_refused(cl_module, handle):
+        return cranelift_iconst(ctx, CL_TYPE_I8, 0)
+    val func_ref = cranelift_import_function(ctx, handle)
+    cranelift_call(ctx, func_ref, [arg0, arg1, arg2])
+
+fn cl_call_rt_i64_f64_ret_i8(ctx: i64, cl_module: i64, name: text, arg0: i64, arg1: i64) -> i64:
+    val sig = cranelift_new_signature(CL_CC_PLATFORM)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_add_param(sig, CL_TYPE_F64)
+    cranelift_sig_set_return(sig, CL_TYPE_I8)
+    val handle = cl_declare_import_function(cl_module, name, sig)
+    if cl_jit_import_refused(cl_module, handle):
+        return cranelift_iconst(ctx, CL_TYPE_I8, 0)
+    val func_ref = cranelift_import_function(ctx, handle)
+    cranelift_call(ctx, func_ref, [arg0, arg1])
+
+fn cl_inline_typed_f64_at(ctx: i64, cl_module: i64, arr: i64, idx: i64) -> i64:
+    val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val hdr_block = cranelift_create_block(ctx)
+    val bounds_block = cranelift_create_block(ctx)
+    val fast_block = cranelift_create_block(ctx)
+    val load_block = cranelift_create_block(ctx)
+    val slow_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+
+    val tag = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, 7))
+    val istag = cranelift_icmp(ctx, CL_CMP_EQ, tag, cranelift_iconst(ctx, CL_TYPE_I64, 1))
+    val big = cranelift_icmp(ctx, CL_CMP_UGE, arr, cranelift_iconst(ctx, CL_TYPE_I64, 4096))
+    val ptr_ok = cranelift_band(ctx, istag, big)
+    cranelift_brif(ctx, ptr_ok, hdr_block, slow_block)
+
+    cranelift_switch_to_block(ctx, hdr_block)
+    val hp = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+    val kind = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 0))
+    val isarr = cranelift_icmp(ctx, CL_CMP_EQ, kind, cranelift_iconst(ctx, CL_TYPE_I64, 2))
+    val flags = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 1))
+    val f64_bit = cranelift_band(ctx, flags, cranelift_iconst(ctx, CL_TYPE_I64, 128))
+    val is_f64 = cranelift_icmp(ctx, CL_CMP_NE, f64_bit, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    val packed_ok = cranelift_band(ctx, isarr, is_f64)
+    cranelift_brif(ctx, packed_ok, bounds_block, slow_block)
+
+    cranelift_switch_to_block(ctx, bounds_block)
+    val len = cranelift_load(ctx, CL_TYPE_I64, hp, 8)
+    # Unsigned < checks both 0 <= idx and idx < len; negative indices go to slow_block.
+    val inb = cranelift_icmp(ctx, CL_CMP_ULT, idx, len)
+    cranelift_brif(ctx, inb, fast_block, slow_block)
+
+    cranelift_switch_to_block(ctx, fast_block)
+    val dp = cranelift_load(ctx, CL_TYPE_I64, hp, 24)
+    val dp_ok = cranelift_icmp(ctx, CL_CMP_NE, dp, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    cranelift_brif(ctx, dp_ok, load_block, slow_block)
+
+    cranelift_switch_to_block(ctx, load_block)
+    val byte_off = cranelift_ishl(ctx, idx, cranelift_iconst(ctx, CL_TYPE_I64, 3))
+    val elem_addr = cranelift_iadd(ctx, dp, byte_off)
+    val elem_val = cranelift_load(ctx, CL_TYPE_F64, elem_addr, 0)
+    cranelift_store(ctx, elem_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, slow_block)
+    val fb_val = cl_call_rt_i64_i64_ret_f64(ctx, cl_module, "rt_typed_f64_at", arr, idx)
+    cranelift_store(ctx, fb_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_F64, result_addr, 0)
+
+fn cl_inline_typed_f64_set(ctx: i64, cl_module: i64, arr: i64, idx: i64, val_: i64) -> i64:
+    val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val hdr_block = cranelift_create_block(ctx)
+    val bounds_block = cranelift_create_block(ctx)
+    val fast_block = cranelift_create_block(ctx)
+    val store_block = cranelift_create_block(ctx)
+    val slow_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+
+    val tag = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, 7))
+    val istag = cranelift_icmp(ctx, CL_CMP_EQ, tag, cranelift_iconst(ctx, CL_TYPE_I64, 1))
+    val big = cranelift_icmp(ctx, CL_CMP_UGE, arr, cranelift_iconst(ctx, CL_TYPE_I64, 4096))
+    val ptr_ok = cranelift_band(ctx, istag, big)
+    cranelift_brif(ctx, ptr_ok, hdr_block, slow_block)
+
+    cranelift_switch_to_block(ctx, hdr_block)
+    val hp = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+    val kind = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 0))
+    val isarr = cranelift_icmp(ctx, CL_CMP_EQ, kind, cranelift_iconst(ctx, CL_TYPE_I64, 2))
+    val flags = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 1))
+    val f64_bit = cranelift_band(ctx, flags, cranelift_iconst(ctx, CL_TYPE_I64, 128))
+    val is_f64 = cranelift_icmp(ctx, CL_CMP_NE, f64_bit, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    val packed_ok = cranelift_band(ctx, isarr, is_f64)
+    cranelift_brif(ctx, packed_ok, bounds_block, slow_block)
+
+    cranelift_switch_to_block(ctx, bounds_block)
+    val len = cranelift_load(ctx, CL_TYPE_I64, hp, 8)
+    val inb = cranelift_icmp(ctx, CL_CMP_ULT, idx, len)
+    cranelift_brif(ctx, inb, fast_block, slow_block)
+
+    cranelift_switch_to_block(ctx, fast_block)
+    val dp = cranelift_load(ctx, CL_TYPE_I64, hp, 24)
+    val dp_ok = cranelift_icmp(ctx, CL_CMP_NE, dp, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    cranelift_brif(ctx, dp_ok, store_block, slow_block)
+
+    cranelift_switch_to_block(ctx, store_block)
+    val byte_off = cranelift_ishl(ctx, idx, cranelift_iconst(ctx, CL_TYPE_I64, 3))
+    val elem_addr = cranelift_iadd(ctx, dp, byte_off)
+    cranelift_store(ctx, val_, elem_addr, 0)
+    cranelift_store(ctx, cranelift_iconst(ctx, CL_TYPE_I64, 1), result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, slow_block)
+    val fb_i8 = cl_call_rt_i64_i64_f64_ret_i8(ctx, cl_module, "rt_typed_f64_set", arr, idx, val_)
+    val fb_val = cranelift_uextend(ctx, CL_TYPE_I64, fb_i8)
+    cranelift_store(ctx, fb_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
+
+fn cl_inline_bytes_u8_at(ctx: i64, cl_module: i64, arr: i64, idx: i64) -> i64:
+    val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val hdr_block = cranelift_create_block(ctx)
+    val bounds_block = cranelift_create_block(ctx)
+    val fast_block = cranelift_create_block(ctx)
+    val load_block = cranelift_create_block(ctx)
+    val slow_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+
+    val tag = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, 7))
+    val istag = cranelift_icmp(ctx, CL_CMP_EQ, tag, cranelift_iconst(ctx, CL_TYPE_I64, 1))
+    val big = cranelift_icmp(ctx, CL_CMP_UGE, arr, cranelift_iconst(ctx, CL_TYPE_I64, 4096))
+    val ptr_ok = cranelift_band(ctx, istag, big)
+    cranelift_brif(ctx, ptr_ok, hdr_block, slow_block)
+
+    cranelift_switch_to_block(ctx, hdr_block)
+    val hp = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+    val kind = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 0))
+    val isarr = cranelift_icmp(ctx, CL_CMP_EQ, kind, cranelift_iconst(ctx, CL_TYPE_I64, 2))
+    val flags = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 1))
+    val bytes_bit = cranelift_band(ctx, flags, cranelift_iconst(ctx, CL_TYPE_I64, 8))
+    val is_bytes = cranelift_icmp(ctx, CL_CMP_NE, bytes_bit, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    val packed_ok = cranelift_band(ctx, isarr, is_bytes)
+    cranelift_brif(ctx, packed_ok, bounds_block, slow_block)
+
+    cranelift_switch_to_block(ctx, bounds_block)
+    val len = cranelift_load(ctx, CL_TYPE_I64, hp, 8)
+    val inb = cranelift_icmp(ctx, CL_CMP_ULT, idx, len)
+    cranelift_brif(ctx, inb, fast_block, slow_block)
+
+    cranelift_switch_to_block(ctx, fast_block)
+    val dp = cranelift_load(ctx, CL_TYPE_I64, hp, 24)
+    val dp_ok = cranelift_icmp(ctx, CL_CMP_NE, dp, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    cranelift_brif(ctx, dp_ok, load_block, slow_block)
+
+    cranelift_switch_to_block(ctx, load_block)
+    val elem_addr = cranelift_iadd(ctx, dp, idx)
+    val elem_val = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, elem_addr, 0))
+    cranelift_store(ctx, elem_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, slow_block)
+    val fb_val = translate_runtime_import_call_i64(ctx, cl_module, "rt_bytes_u8_at", [arr, idx])
+    cranelift_store(ctx, fb_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
+
+fn cl_inline_array_len(ctx: i64, cl_module: i64, arr: i64) -> i64:
+    val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val hdr_block = cranelift_create_block(ctx)
+    val fast_block = cranelift_create_block(ctx)
+    val slow_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+
+    val tag = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, 7))
+    val istag = cranelift_icmp(ctx, CL_CMP_EQ, tag, cranelift_iconst(ctx, CL_TYPE_I64, 1))
+    val big = cranelift_icmp(ctx, CL_CMP_UGE, arr, cranelift_iconst(ctx, CL_TYPE_I64, 4096))
+    val ptr_ok = cranelift_band(ctx, istag, big)
+    cranelift_brif(ctx, ptr_ok, hdr_block, slow_block)
+
+    cranelift_switch_to_block(ctx, hdr_block)
+    val hp = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+    val kind = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 0))
+    val isarr = cranelift_icmp(ctx, CL_CMP_EQ, kind, cranelift_iconst(ctx, CL_TYPE_I64, 2))
+    cranelift_brif(ctx, isarr, fast_block, slow_block)
+
+    cranelift_switch_to_block(ctx, fast_block)
+    val len = cranelift_load(ctx, CL_TYPE_I64, hp, 8)
+    cranelift_store(ctx, len, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, slow_block)
+    val fb_val = translate_runtime_import_call_i64(ctx, cl_module, "rt_array_len", [arr])
+    cranelift_store(ctx, fb_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
+
+fn cl_translate_rotate_intrinsic(ctx: i64, val_: i64, cnt: i64, op_type: MirType, is_left: bool) -> i64:
+    val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    match op_type.kind:
+        case I32 | U32:
+            val mask32 = cranelift_iconst(ctx, CL_TYPE_I64, 4294967295)
+            val mask31 = cranelift_iconst(ctx, CL_TYPE_I64, 31)
+            val x = cranelift_band(ctx, val_, mask32)
+            val s = cranelift_band(ctx, cnt, mask31)
+            val inv = cranelift_band(ctx, cranelift_isub(ctx, zero, s), mask31)
+            val lo = if is_left: cranelift_ishl(ctx, x, s) else: cranelift_ushr(ctx, x, s)
+            val hi = if is_left: cranelift_ushr(ctx, x, inv) else: cranelift_ishl(ctx, x, inv)
+            return cranelift_band(ctx, cranelift_bor(ctx, lo, hi), mask32)
+        case _:
+            val mask63 = cranelift_iconst(ctx, CL_TYPE_I64, 63)
+            val s = cranelift_band(ctx, cnt, mask63)
+            val inv = cranelift_band(ctx, cranelift_isub(ctx, zero, s), mask63)
+            val lo = if is_left: cranelift_ishl(ctx, val_, s) else: cranelift_ushr(ctx, val_, s)
+            val hi = if is_left: cranelift_ushr(ctx, val_, inv) else: cranelift_ishl(ctx, val_, inv)
+            return cranelift_bor(ctx, lo, hi)
+
+fn cl_translate_bswap_intrinsic(ctx: i64, val_: i64, op_type: MirType) -> i64:
+    match op_type.kind:
+        case I8 | U8:
+            return val_
+        case I16 | U16:
+            val m_ff = cranelift_iconst(ctx, CL_TYPE_I64, 255)
+            val c8 = cranelift_iconst(ctx, CL_TYPE_I64, 8)
+            val b0 = cranelift_ishl(ctx, cranelift_band(ctx, val_, m_ff), c8)
+            val b1 = cranelift_band(ctx, cranelift_ushr(ctx, val_, c8), m_ff)
+            return cranelift_bor(ctx, b0, b1)
+        case I32 | U32:
+            val m_ff = cranelift_iconst(ctx, CL_TYPE_I64, 255)
+            val m_ff00 = cranelift_iconst(ctx, CL_TYPE_I64, 65280)
+            val c8 = cranelift_iconst(ctx, CL_TYPE_I64, 8)
+            val c24 = cranelift_iconst(ctx, CL_TYPE_I64, 24)
+            val b0 = cranelift_ishl(ctx, cranelift_band(ctx, val_, m_ff), c24)
+            val b1 = cranelift_ishl(ctx, cranelift_band(ctx, val_, m_ff00), c8)
+            val b2 = cranelift_band(ctx, cranelift_ushr(ctx, val_, c8), m_ff00)
+            val b3 = cranelift_band(ctx, cranelift_ushr(ctx, val_, c24), m_ff)
+            return cranelift_bor(ctx, cranelift_bor(ctx, b0, b1), cranelift_bor(ctx, b2, b3))
+        case _:
+            # 64-bit SWAR byte swap: swap adjacent bytes -> 16-bit pairs -> 32-bit halves.
+            val m8 = cranelift_iconst(ctx, CL_TYPE_I64, 71777214294589695)
+            val m16 = cranelift_iconst(ctx, CL_TYPE_I64, 281470681808895)
+            val c8 = cranelift_iconst(ctx, CL_TYPE_I64, 8)
+            val c16 = cranelift_iconst(ctx, CL_TYPE_I64, 16)
+            val c32 = cranelift_iconst(ctx, CL_TYPE_I64, 32)
+            val s1 = cranelift_bor(ctx, cranelift_ishl(ctx, cranelift_band(ctx, val_, m8), c8), cranelift_band(ctx, cranelift_ushr(ctx, val_, c8), m8))
+            val s2 = cranelift_bor(ctx, cranelift_ishl(ctx, cranelift_band(ctx, s1, m16), c16), cranelift_band(ctx, cranelift_ushr(ctx, s1, c16), m16))
+            return cranelift_bor(ctx, cranelift_ishl(ctx, s2, c32), cranelift_ushr(ctx, s2, c32))
+
+fn local_type(local_id: i64, func: MirFunction) -> MirType:
+    if local_id >= 0 and local_id < func.locals.len():
+        val direct = func.locals[local_id]
+        if direct.id.id == local_id:
+            return direct.type_
+    for local in func.locals:
+        # (vestigial local.? gate removed: `.?` on a loop-bound plain
+        # struct is FALSE on the stage4 lane and skipped EVERY local.)
+        if local.id.id == local_id:
+            return local.type_
+    return MirType.i64()
+
+fn operand_type(operand: MirOperand, func: MirFunction) -> MirType:
+    # Coalesce the optional local before lookup; Stage4 `if val` can lose the
+    # LocalId payload and silently classify an F64 operand as I64.
+    match operand.kind:
+        case Copy(local):
+            val local_value = local ?? LocalId(id: -1)
+            return local_type(local_value.id, func)
+        case Move(local):
+            val local_value = local ?? LocalId(id: -1)
+            return local_type(local_value.id, func)
+        case Const(value, type_):
+            return type_
+
+fn operand_is_float(operand: MirOperand, func: MirFunction) -> bool:
+    type_is_float(operand_type(operand, func))
+
+fn operand_is_unsigned(operand: MirOperand, func: MirFunction) -> bool:
+    type_is_unsigned(operand_type(operand, func))
+
+fn type_is_float(ty: MirType) -> bool:
+    match ty.kind:
+        case F32 | F64: true
+        case _: false
+
+fn type_is_unsigned(ty: MirType) -> bool:
+    match ty.kind:
+        case U8 | U16 | U32 | U64: true
+        case _: false
+
+fn type_is_slot_scalar(ty: MirType) -> bool:
+    """True for plain machine scalars whose def sites always store to their
+    stack slot (see load_local slot preference)."""
+    match ty.kind:
+        case I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | Bool:
+            return true
+        case _:
+            return false
+
+pub fn cl_cast_narrow_int_type(ty: MirType) -> i64:
+    """Cranelift type a Cast must `ireduce` to for a sub-64 integer target,
+    or 0 when the target is already 64 bits wide in this lane.
+
+    Not `mir_type_to_cl(target)`: that maps Char (and every other kind it
+    does not list) to I64, so `x as char` emitted `ireduce.i64` of an i64 --
+    a same-width reduce the verifier rejects ("arg 0 (vN) with type i64
+    failed to satisfy type set"; unicode_scalar_to_char, external_text).
+    Char is a Unicode scalar and is 32 bits wide, as in the LLVM backend
+    (`MirTypeKind.Char: "i32"`), not MirType.size_bytes()'s 2."""
+    match ty.kind:
+        case I8 | U8: return CL_TYPE_I8
+        case I16 | U16: return CL_TYPE_I16
+        case I32 | U32 | Char: return CL_TYPE_I32
+        case _: return 0
+
+pub fn cl_cast_int_width_bytes(ty: MirType) -> i64:
+    """Integer value width for Cast width decisions in this uniformly-i64
+    lane: Bool is materialized as i64 (see mir_type_to_cl) and Char is a
+    32-bit Unicode scalar (see cl_cast_narrow_int_type)."""
+    match ty.kind:
+        case Bool: return 8
+        case Char: return 4
+        case _: return ty.size_bytes()
+
+pub fn cl_fallback_abi_type(ty: MirType) -> i64:
+    """Register class of a CALLER-side value at an imported call: F32/F64
+    stay float, everything else is the uniform i64 lane. Used only to CHECK
+    the caller against the callee's declared signature -- never to build the
+    import signature (that made `take(2.0)` declare `take(f64)` while `take`
+    is defined `(i64)`, passing 2.0 in a float register the callee never
+    reads: a silent miscompile)."""
+    match ty.kind:
+        case F32: return CL_TYPE_F32
+        case F64: return CL_TYPE_F64
+        case _: return CL_TYPE_I64
+
+fn cl_abi_class(cl_type: i64) -> i64:
+    """Collapse a Cranelift ABI type to its register class (I64, F32, F64)."""
+    if cl_type == CL_TYPE_F32 or cl_type == CL_TYPE_F64:
+        return cl_type
+    CL_TYPE_I64
+
+fn cl_abi_class_name(cl_class: i64) -> text:
+    if cl_class == CL_TYPE_F32: return "f32"
+    if cl_class == CL_TYPE_F64: return "f64"
+    "i64"
+
+fn cl_declared_callee_signature_known(callee_type: MirType, arg_count: i64) -> bool:
+    """True when the call operand carries the callee's declared signature.
+
+    MIR records the callee's declared parameter types in
+    `declared_params` (callee symbol's HIR function type or the cross-module
+    prescan registry); fixed `extern fn` declarations carry them in
+    `params` (exact_extern_signatures). Anything else -- an empty legacy
+    list with arguments, or an arity that differs from the call -- is
+    UNKNOWN. A zero-argument call to a zero-parameter (or unrecorded)
+    callee is decidable: its return type is either declared or the i64
+    default, the old all-i64 import."""
+    return cl_declared_callee_params(callee_type).len() == arg_count
+
+fn cl_declared_callee_params(callee_type: MirType) -> [MirType]:
+    match callee_type.kind:
+        case FuncPtr(sig):
+            if sig.declared_params_known:
+                return sig.declared_params
+            if sig.params.len() > 0 or sig.params_known:
+                return sig.params
+            return []
+        case _: return []
+
+fn cl_declared_callee_return(callee_type: MirType) -> MirType:
+    match callee_type.kind:
+        case FuncPtr(sig): return sig.return_type
+        case _: return MirType.i64()
+
+fn cl_declared_callee_int_literal_coerced_params(callee_type: MirType) -> [bool]:
+    """Per-parameter int-literal -> declared-float-slot coercion provenance
+    recorded by MIR lowering (MirSignature.int_literal_coerced_params). The
+    coercion runs before any module split, so the caller's operand types at
+    an imported call already read f64; only this pin preserves the source
+    int -> float crossing for the no-implicit-coercion import check."""
+    match callee_type.kind:
+        case FuncPtr(sig): return sig.int_literal_coerced_params
+        case _: return []
+
+fn cl_import_call_abi_error(callee_type: MirType, args: [MirOperand], ret_type: MirType, has_ret_dest: bool, func: MirFunction) -> text:
+    var arg_types: [MirType] = []
+    for arg in args:
+        arg_types = arg_types.push(operand_type(arg, func))
+    cl_call_abi_mismatch(callee_type, arg_types, ret_type, has_ret_dest)
+
+pub fn cl_call_abi_mismatch(callee_type: MirType, arg_types: [MirType], ret_type: MirType, has_ret_dest: bool) -> text:
+    """Empty when an imported call is ABI-sound; otherwise why it is not.
+
+    Known callee signature: every argument's register class must equal the
+    declared parameter's, and a used result's class the declared return's.
+    There is no implicit coercion here -- an int passed to an f64 parameter
+    or an f64 passed to an i64/untyped parameter is rejected, because the
+    two sides read different registers. Unknown signature: any float
+    argument or float result is rejected rather than guessed (the import
+    would be all-i64, i.e. the wrong register class)."""
+    if not cl_declared_callee_signature_known(callee_type, arg_types.len()):
+        var unknown_index = 0
+        for unknown_arg_type in arg_types:
+            val unknown_cls = cl_fallback_abi_type(unknown_arg_type)
+            if unknown_cls != CL_TYPE_I64:
+                return "callee signature unknown; arg {unknown_index} is {cl_abi_class_name(unknown_cls)} and cannot be passed through the all-i64 import"
+            unknown_index = unknown_index + 1
+        if has_ret_dest and cl_fallback_abi_type(ret_type) != CL_TYPE_I64:
+            return "callee signature unknown; result is {cl_abi_class_name(cl_fallback_abi_type(ret_type))} and cannot be read from the all-i64 import"
+        return ""
+    val params = cl_declared_callee_params(callee_type)
+    val coerced_params = cl_declared_callee_int_literal_coerced_params(callee_type)
+    var index = 0
+    for arg_type in arg_types:
+        val caller_cls = cl_fallback_abi_type(arg_type)
+        val callee_cls = cl_abi_class(sig_type_to_cl(params[index]))
+        # The source argument was an unsuffixed int literal that MIR lowering
+        # coerced into this declared float slot. The operand already reads
+        # f64 here (the coercion runs before the module split), but the
+        # crossing is int -> f64: per the cross-module contract there is no
+        # implicit coercion, so reject it instead of admitting it.
+        if index < coerced_params.len() and coerced_params[index]:
+            return "arg {index} is i64 but the callee declares {cl_abi_class_name(callee_cls)}; convert it explicitly at the call site"
+        if caller_cls != callee_cls:
+            return "arg {index} is {cl_abi_class_name(caller_cls)} but the callee declares {cl_abi_class_name(callee_cls)}; convert it explicitly at the call site"
+        index = index + 1
+    val declared_ret = cl_declared_callee_return(callee_type)
+    if has_ret_dest and declared_ret.kind != MirTypeKind.Unit:
+        val caller_ret_cls = cl_fallback_abi_type(ret_type)
+        val callee_ret_cls = cl_abi_class(sig_type_to_cl(declared_ret))
+        if caller_ret_cls != callee_ret_cls:
+            return "result is read as {cl_abi_class_name(caller_ret_cls)} but the callee declares {cl_abi_class_name(callee_ret_cls)}"
+    ""
+
+fn cl_import_call_signature(callee_type: MirType, arg_count: i64) -> i64:
+    """Import signature from the callee's DECLARED types (sig_type_to_cl,
+    the same mapping its definition uses in build_signature). Unknown
+    signature, and a Unit return, keep the historical all-i64 shape;
+    cl_import_call_abi_error has already rejected any float crossing it."""
+    val sig = cranelift_new_signature(CL_CC_PLATFORM)
+    if not cl_declared_callee_signature_known(callee_type, arg_count):
+        var unknown_i = 0
+        while unknown_i < arg_count:
+            cranelift_sig_add_param(sig, CL_TYPE_I64)
+            unknown_i = unknown_i + 1
+        cranelift_sig_set_return(sig, CL_TYPE_I64)
+        return sig
+    for param in cl_declared_callee_params(callee_type):
+        cranelift_sig_add_param(sig, sig_type_to_cl(param))
+    val declared_ret = cl_declared_callee_return(callee_type)
+    if declared_ret.kind == MirTypeKind.Unit:
+        cranelift_sig_set_return(sig, CL_TYPE_I64)
+    else:
+        cranelift_sig_set_return(sig, sig_type_to_cl(declared_ret))
+    sig
+
+pub fn cl_import_result_narrow_plan(declared_ret: MirType) -> (i64, bool):
+    """(narrow cl type, signed) an imported call's i64 result must be
+    re-extended from, or (0, false) when the declared return is already a
+    full machine word.
+
+    The import signature keeps sub-64 returns as I64 (sig_type_to_cl), but a
+    C callee returning `bool`/`int8_t`/`int32_t` only defines the low bits of
+    RAX (x86-64 SysV and Win64 alike): clang's rt_io_file_write_all ends
+    `setbe %bpl; movl %ebp, %eax`, leaving the caller's saved-RBP bits 8..31
+    in EAX. `not` lowers to `xor 1`, so a true result with garbage upper bits
+    read as false (bug cranelift_lsp_mcp_stdout_write_failed_2026-11-13).
+    Bool is unsigned 0/1 like LLVM's `zext i1`."""
+    match declared_ret.kind:
+        case Bool | U8: return (CL_TYPE_I8, false)
+        case I8: return (CL_TYPE_I8, true)
+        case U16: return (CL_TYPE_I16, false)
+        case I16: return (CL_TYPE_I16, true)
+        case U32 | Char: return (CL_TYPE_I32, false)
+        case I32: return (CL_TYPE_I32, true)
+        case _: return (0, false)
+
+pub fn cl_import_call_result_narrow_plan(callee_type: MirType) -> (i64, bool):
+    """Narrow plan for the result of an imported call, from the return type
+    the call operand records -- whatever the argument arity.
+
+    The return type must not be gated on cl_declared_callee_signature_known:
+    MIR splits a `text` argument of a (ptr, len) runtime extern into two
+    operands (text_extern_abi.text_arg_indices), so `rt_file_exists(text) ->
+    bool` reaches the backend with 2 arguments against 1 declared parameter.
+    That arity gate left every such bool result as the raw register (bug
+    phase2_cranelift_extern_bool_return_upper_bits_2026-11-18). A callee with
+    no recorded return is I64 here and stays untouched."""
+    cl_import_result_narrow_plan(cl_declared_callee_return(callee_type))
+
+fn cl_normalize_import_result(ctx: i64, callee_type: MirType, value: i64) -> i64:
+    val (narrow, signed) = cl_import_call_result_narrow_plan(callee_type)
+    if narrow == 0: return value
+    val low = cranelift_ireduce(ctx, narrow, value)
+    if signed: return cranelift_sextend(ctx, CL_TYPE_I64, low)
+    cranelift_uextend(ctx, CL_TYPE_I64, low)
+
+pub fn const_int_cl_type(ty: MirType) -> i64:
+    """Int consts emit as I64 regardless of declared width: the lane is
+    uniformly i64 and sub-64 iconst types leaked i16 args into i64-signature
+    calls (probe_enum6 verifier reject). Never a float type: `iconst` is integer-only (float consts go through
+    cl_scalar_const_plan)."""
+    CL_TYPE_I64
+
+pub fn cl_const_is_float(ty: MirType) -> bool:
+    match ty.kind:
+        case F32 | F64: true
+        case _: false
+
+pub fn cl_scalar_const_plan(value: MirConstValue, type_: MirType) -> (text, i64, i64):
+    """Instruction selection for an Int/Zero MIR const: (opcode, cl type, operand).
+
+    - "iconst"         integer-typed: iconst.<cl type> operand.
+    - "fconst_zero"    float-typed Zero: fconst.<cl type> 0.0.
+    - "iconst_bitcast" float-typed Int(v): v is a BIT PATTERN (a raw word such
+      as the nil sentinel 3), never a number -- numeric float constants are
+      MirConstValue.Float. Emit iconst.<cl type> of the bits, then bitcast to
+      the float type. A numeric `v as f64` here turned sentinel 3 into 3.0
+      (bits 0x4008...), which rt_is_none no longer recognises. Cranelift's
+      iconst only admits I8..I64 (verifier iconst_bounds unreachable!() on
+      F32/F64), hence the integer carrier."""
+    match value:
+        case Int(v):
+            match type_.kind:
+                case F64: return ("iconst_bitcast", CL_TYPE_I64, v)
+                case F32: return ("iconst_bitcast", CL_TYPE_I32, v & 4294967295)
+                case _: return ("iconst", const_int_cl_type(type_), v)
+        case Zero:
+            if cl_const_is_float(type_):
+                return ("fconst_zero", mir_type_to_cl(type_), 0)
+            return ("iconst", mir_type_to_cl(type_), 0)
+        case _:
+            return ("iconst", CL_TYPE_I64, 0)
+
+fn cl_emit_scalar_const_plan(ctx: i64, plan: (text, i64, i64), type_: MirType) -> i64:
+    val (opcode, cl_type, operand) = plan
+    if opcode == "fconst_zero":
+        return cranelift_fconst(ctx, cl_type, 0.0)
+    val word = cranelift_iconst(ctx, cl_type, operand)
+    if opcode == "iconst_bitcast":
+        return cranelift_bitcast(ctx, mir_type_to_cl(type_), word)
+    word
+
+fn type_is_aggregate(ty: MirType) -> bool:
+    match ty.kind:
+        case Struct(_) | Enum(_) | Array(_, _) | Dict(_, _) | Slice(_) | Tuple(_): true
+        case _: false
+
+fn type_is_runtime_handle(ty: MirType) -> bool:
+    match ty.kind:
+        case Struct(_) | Array(_, _) | Dict(_, _) | Slice(_) | Tuple(_): true
+        case _: false
+
+fn operand_size(operand: MirOperand, func: MirFunction) -> i64:
+    operand_type(operand, func).size_bytes()
+
+fn mir_type_is_ptr_u8(ty: MirType) -> bool:
+    match ty.kind:
+        case Ptr(pointee, _):
+            match pointee.kind:
+                case U8: true
+                case _: false
+        case _: false
+
+fn type_is_text(ty: MirType) -> bool:
+    """Detect the `text` fat-pointer MIR shape: Tuple[Ptr(U8), U64].
+    See HIR->MIR lower_type (_MirLowering/function_lowering.spl):
+    `case Str: # String is a fat pointer (ptr, len) -> Tuple([Ptr(U8), U64])`.
+    There is no dedicated MirTypeKind.Text tag, so this shape match is the
+    only way to recognize a text operand at the MIR/backend layer."""
+    match ty.kind:
+        case Tuple(elements):
+            if elements.len() != 2:
+                return false
+            if not mir_type_is_ptr_u8(elements[0]):
+                return false
+            match elements[1].kind:
+                case U64 | I64: true
+                case _: false
+        case _: false
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+fn cl_canonicalize_signed_narrow(ctx: i64, value: i64, dest_type: MirType) -> i64:
+    """Restore a signed narrow result's sign-extended I64 representation.
+
+    Ordinary BinOp arithmetic executes in I64, but its declared I8/I16/I32
+    result wraps at that width before a widening cast can expose it. Reuse
+    the unary-negation rule; do not narrow floats, pointers or Bool values.
+    CheckedBinOp has a separate overflow contract and does not use this path.
+    """
+    match dest_type.kind:
+        case I8 | I16 | I32:
+            val narrow_cl = cl_cast_narrow_int_type(dest_type)
+            val reduced = cranelift_ireduce(ctx, narrow_cl, value)
+            return cranelift_sextend(ctx, CL_TYPE_I64, reduced)
+        case _: return value
+
+fn cl_canonicalize_unsigned_narrow(ctx: i64, value: i64, dest_type: MirType) -> i64:
+    """Re-establish the canonical zero-extended I64 form of a U8/U16/U32 result.
+
+    The lane keeps every int SSA value as I64 and treats casts to I64 as
+    no-ops (see cl_translate_cast), so an Add/Sub/Mul/Shl/Neg/BitNot result
+    typed U32 can carry bits above its width (`~x`, `a - b` wrap, `a << 8`),
+    which a later `.to_i64()` then exposes as a value off by 2^32 (bug
+    phase2_crc32_i64_width_spill_2026_10_27). Float and 64-bit results are
+    returned unchanged."""
+    match dest_type.kind:
+        case U8 | U16 | U32:
+            val narrow_cl = cl_cast_narrow_int_type(dest_type)
+            if narrow_cl == 0:
+                return value
+            val reduced = cranelift_ireduce(ctx, narrow_cl, value)
+            return cranelift_uextend(ctx, CL_TYPE_I64, reduced)
+        case _:
+            return value

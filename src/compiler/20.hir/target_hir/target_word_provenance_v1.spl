@@ -1,0 +1,206 @@
+# TargetHIR TargetWord 32/64 Provenance & Cutover Gate (B2-09).
+# Keeps HIR target-neutral while resolving word-sized scalars (isize/usize/ptr)
+# and fixed scalars against an explicit TargetHIR snapshot/target view, verifying
+# 32/64 cross-target invariance, and gating typed TargetHIR cutover readiness.
+# Lives in 20.hir and MUST NOT import compiler.types.*.
+
+use compiler.common.mir_target_context.{MirTargetContext}
+use compiler.common.target_scalar_alignment.{target_scalar_alignment}
+use compiler.hir.target_hir.hir_snapshot.{HirSnapshotId, hir_snapshot_id_equals, hir_snapshot_id_text}
+use compiler.hir.target_hir.target_hir.{TargetHIR, target_hir_target_id}
+
+pub enum TargetWordKindV1:
+    SignedWord
+    UnsignedWord
+    PointerWord
+    FixedScalar
+
+pub enum TargetWordWidthV1:
+    Bits32
+    Bits64
+
+# @allow(primitive_api): byte_size and align report resolved target scalar byte size and ABI alignment
+@allow(primitive_api)
+pub struct TargetWordProvenanceV1:
+    type_name: text
+    word_kind: TargetWordKindV1
+    width: TargetWordWidthV1
+    byte_size: i64
+    align: i64
+    snapshot_id: text
+    target_id: text
+
+pub enum TargetHirCutoverStatusV1:
+    Ready
+    Blocked
+
+# @allow(primitive_api): shadow_mismatches and raw_hir_adapter_calls represent cutover gate counter values
+@allow(primitive_api)
+pub struct TargetHirCutoverCheckV1:
+    status: TargetHirCutoverStatusV1
+    mode: text
+    shadow_mismatches: i64
+    raw_hir_adapter_calls: i64
+    reason: text
+
+fn _width_bytes(w: TargetWordWidthV1) -> i64:
+    match w:
+        case TargetWordWidthV1.Bits32: 4
+        case TargetWordWidthV1.Bits64: 8
+
+fn _is_bits32(w: TargetWordWidthV1) -> bool:
+    match w:
+        case TargetWordWidthV1.Bits32: true
+        case _: false
+
+fn _is_bits64(w: TargetWordWidthV1) -> bool:
+    match w:
+        case TargetWordWidthV1.Bits64: true
+        case _: false
+
+fn _word_kind_tag(k: TargetWordKindV1) -> text:
+    match k:
+        case TargetWordKindV1.SignedWord: "SignedWord"
+        case TargetWordKindV1.UnsignedWord: "UnsignedWord"
+        case TargetWordKindV1.PointerWord: "PointerWord"
+        case TargetWordKindV1.FixedScalar: "FixedScalar"
+
+fn _is_word_kind(k: TargetWordKindV1) -> bool:
+    match k:
+        case TargetWordKindV1.FixedScalar: false
+        case _: true
+
+fn _cutover_is_ready(s: TargetHirCutoverStatusV1) -> bool:
+    match s:
+        case TargetHirCutoverStatusV1.Ready: true
+        case _: false
+
+fn _cutover_status_text(s: TargetHirCutoverStatusV1) -> text:
+    match s:
+        case TargetHirCutoverStatusV1.Ready: "ready"
+        case TargetHirCutoverStatusV1.Blocked: "blocked"
+
+fn _sdn_quote_v1(value: text) -> text:
+    val escaped = value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    "\"" + escaped + "\""
+
+pub fn target_word_kind_from_hir_name_v1(type_name: text) -> TargetWordKindV1:
+    if type_name == "isize":
+        return TargetWordKindV1.SignedWord
+    if type_name == "usize":
+        return TargetWordKindV1.UnsignedWord
+    if type_name == "ptr":
+        return TargetWordKindV1.PointerWord
+    TargetWordKindV1.FixedScalar
+
+pub fn target_word_width_for_context_v1(target: MirTargetContext) -> Result<TargetWordWidthV1, text>:
+    if target.arch == "x86" or target.arch == "arm" or target.arch == "riscv32":
+        return Ok(TargetWordWidthV1.Bits32)
+    if target.arch == "x86_64" or target.arch == "aarch64" or target.arch == "riscv64":
+        return Ok(TargetWordWidthV1.Bits64)
+    Err("target_word_unsupported_arch: " + target.arch)
+
+pub fn target_word_resolve_provenance_v1(view: TargetHIR, snapshot: HirSnapshotId, type_name: text) -> Result<TargetWordProvenanceV1, text>:
+    if not hir_snapshot_id_equals(view.snapshot, snapshot):
+        return Err("target_word_snapshot_mismatch: view=" + hir_snapshot_id_text(view.snapshot) + " read=" + hir_snapshot_id_text(snapshot))
+    val width_res = target_word_width_for_context_v1(view.target)
+    if width_res.is_err():
+        return Err(width_res.unwrap_err())
+    val width = width_res.unwrap()
+    val word_bytes = _width_bytes(width)
+    var byte_size: i64 = -1
+    if type_name == "bool" or type_name == "i8" or type_name == "u8":
+        byte_size = 1
+    elif type_name == "i16" or type_name == "u16":
+        byte_size = 2
+    elif type_name == "i32" or type_name == "u32" or type_name == "f32" or type_name == "char":
+        byte_size = 4
+    elif type_name == "i64" or type_name == "u64" or type_name == "f64":
+        byte_size = 8
+    elif type_name == "isize" or type_name == "usize" or type_name == "ptr":
+        byte_size = word_bytes
+    if byte_size < 0:
+        return Err("target_word_unresolved_type: " + type_name)
+    var base_align = byte_size
+    if byte_size == 8 and view.target.arch == "x86":
+        base_align = 4
+    val align = target_scalar_alignment(type_name, view.target.arch, view.target.os, base_align)
+    Ok(TargetWordProvenanceV1(
+        type_name: type_name,
+        word_kind: target_word_kind_from_hir_name_v1(type_name),
+        width: width,
+        byte_size: byte_size,
+        align: align,
+        snapshot_id: hir_snapshot_id_text(snapshot),
+        target_id: target_hir_target_id(view)
+    ))
+
+pub fn target_word_verify_cross_target_invariance_v1(snapshot: HirSnapshotId, type_name: text, view_32: TargetHIR, view_64: TargetHIR) -> Result<TargetHirCutoverStatusV1, text>:
+    val r32 = target_word_resolve_provenance_v1(view_32, snapshot, type_name)
+    if r32.is_err():
+        return Err(r32.unwrap_err())
+    val r64 = target_word_resolve_provenance_v1(view_64, snapshot, type_name)
+    if r64.is_err():
+        return Err(r64.unwrap_err())
+    val p32 = r32.unwrap()
+    val p64 = r64.unwrap()
+    if not _is_bits32(p32.width):
+        return Err("target_word_expected_32bit: " + view_32.target.arch)
+    if not _is_bits64(p64.width):
+        return Err("target_word_expected_64bit: " + view_64.target.arch)
+    if _word_kind_tag(p32.word_kind) != _word_kind_tag(p64.word_kind):
+        return Err("target_word_kind_mismatch: " + type_name)
+    if _is_word_kind(p32.word_kind):
+        if p32.byte_size != 4 or p64.byte_size != 8:
+            return Err("target_word_size_invariant_failed: " + type_name + " p32=" + p32.byte_size.to_string() + " p64=" + p64.byte_size.to_string())
+    else:
+        if p32.byte_size != p64.byte_size:
+            return Err("target_word_fixed_scalar_size_mismatch: " + type_name + " p32=" + p32.byte_size.to_string() + " p64=" + p64.byte_size.to_string())
+    Ok(TargetHirCutoverStatusV1.Ready)
+
+# @allow(primitive_api): shadow_mismatches and raw_hir_adapter_calls are explicit cutover gate counter inputs
+@allow(primitive_api)
+pub fn target_hir_cutover_readiness_v1(mode: text, shadow_mismatches: i64, raw_hir_adapter_calls: i64, provenance_status: TargetHirCutoverStatusV1) -> TargetHirCutoverCheckV1:
+    var blockers: [text] = []
+    if mode != "typed":
+        blockers.push("mode_not_typed:" + mode)
+    if shadow_mismatches != 0:
+        blockers.push("shadow_mismatches:" + shadow_mismatches.to_string())
+    if raw_hir_adapter_calls != 0:
+        blockers.push("raw_hir_adapter_calls:" + raw_hir_adapter_calls.to_string())
+    if not _cutover_is_ready(provenance_status):
+        blockers.push("provenance_blocked")
+    if blockers.len() == 0:
+        return TargetHirCutoverCheckV1(
+            status: TargetHirCutoverStatusV1.Ready,
+            mode: mode,
+            shadow_mismatches: shadow_mismatches,
+            raw_hir_adapter_calls: raw_hir_adapter_calls,
+            reason: "ready"
+        )
+    TargetHirCutoverCheckV1(
+        status: TargetHirCutoverStatusV1.Blocked,
+        mode: mode,
+        shadow_mismatches: shadow_mismatches,
+        raw_hir_adapter_calls: raw_hir_adapter_calls,
+        reason: blockers.join("; ")
+    )
+
+pub fn target_hir_cutover_check_to_sdn_v1(check: TargetHirCutoverCheckV1) -> text:
+    val status_text = _cutover_status_text(check.status)
+    "status: " + _sdn_quote_v1(status_text) + "\n" +
+        "mode: " + _sdn_quote_v1(check.mode) + "\n" +
+        "shadow_mismatches: " + check.shadow_mismatches.to_string() + "\n" +
+        "raw_hir_adapter_calls: " + check.raw_hir_adapter_calls.to_string() + "\n" +
+        "reason: " + _sdn_quote_v1(check.reason)
+
+export TargetWordKindV1, TargetWordWidthV1, TargetWordProvenanceV1
+export TargetHirCutoverStatusV1, TargetHirCutoverCheckV1
+export target_word_kind_from_hir_name_v1, target_word_width_for_context_v1
+export target_word_resolve_provenance_v1, target_word_verify_cross_target_invariance_v1
+export target_hir_cutover_readiness_v1, target_hir_cutover_check_to_sdn_v1

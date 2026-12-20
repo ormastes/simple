@@ -1,0 +1,88 @@
+# @manual: primary
+"""
+## Purpose and audience
+Engine-parity regression for
+`doc/08_tracking/bug/db/seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27.sdn`:
+a typed `Q?` holding a user-declared `Q.None` must take the flat `None` arm of
+a `Some`/`None` match on EVERY engine. The tree-walk interpreter reads a flat
+`None`/`nil`/`Some` arm by the payload variant's NAME: a present `Q.None` is
+not `Some`, while staying present for `.?` and `if val` (presence is a
+different predicate).
+
+Before the fix the seed JIT answered `u(a)=1` (Some arm) where the interpreter
+answered `u(a)=0` (None arm).
+
+## Operator workflow
+`bin/simple test test/02_integration/app/run/typed_optional_user_none_flat_arm_parity_spec.spl`
+(set `SIMPLE_BINARY` to the binary under test; each example spawns
+`<binary> run --mode=<engine> <fixture>` and verifies the runtime marker).
+
+Re-verification recipe after the seed fix lands
+(`hir/lower/expr/control.rs` + `hir/lower/stmt_lowering.rs`,
+`optional_payload_declares_none` -> `rt_is_none_variant` flat-arm probes):
+
+    SIMPLE_BINARY=build/p3cache/fresh-seed/simple.exe \
+      bin/simple test test/02_integration/app/run/typed_optional_user_none_flat_arm_parity_spec.spl
+    # both examples must pass; before the fix the `jit` example fails with
+    # `u(a)=1` in the output where `u(a)=0` is expected. If the binary under
+    # test is a scratch cargo build rather than the canonical seed/self-hosted
+    # binary, the scratch binary must ALSO be the test runner (the runner
+    # rejects a non-canonical SIMPLE_BINARY child):
+    SIMPLE_BINARY=build/p3cache/typednone/cargo-target/release/simple.exe \
+      build/p3cache/typednone/cargo-target/release/simple.exe \
+      test test/02_integration/app/run/typed_optional_user_none_flat_arm_parity_spec.spl
+
+Scratch-build recipe (verified during the fix; do not overwrite
+build/p3cache/fresh-seed/simple.exe):
+
+    git worktree add --detach build/p3cache/typednone/scratch-wt <tip-sha>
+    # apply the control.rs + stmt_lowering.rs hunks there
+    (cd build/p3cache/typednone/scratch-wt/src/compiler_rust && \
+      CC="$HOME/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/clang.exe" \
+      CARGO_TARGET_DIR=$PWD/build/p3cache/typednone/cargo-target \
+      cargo build --release -p simple-driver)
+"""
+# @timeout_secs 300
+
+use std.spec.{step, expect}
+use std.io.{dir_create_all, file_exists}
+use std.io.{env_get}
+use std.io_runtime.{getpid, time_now_unix_micros}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
+
+val FIXTURE: text = "enum Q:\n    None\n    Here(i64)\n\nfn u(x: Q?) -> i64:\n    match x:\n        case Some(v):\n            return 1\n        case None:\n            return 0\n\nfn ifval(x: Q?) -> i64:\n    if val v = x:\n        return 1\n    return 0\n\nfn main() -> i64:\n    val a: Q? = Q.None\n    val c: Q? = nil\n    var r = \"u(a)=\{u(a)} u(c)=\{u(c)} ifval(a)=\{ifval(a)}\"\n    if a.?:\n        r = r + \" dotq=1\"\n    else:\n        r = r + \" dotq=0\"\n    print(r)\n    return 0\n"
+
+# Interpreter-canonical answers: the flat None arm matches the present
+# Q.None (u(a)=0); nil is absent (u(c)=0); presence predicates are untouched
+# (ifval(a)=1, dotq=1). A `Q.Here(3)` payload is deliberately NOT asserted
+# here: for payload enums that declare `None`/`Some` the interpreter reads
+# flat arms purely by variant name and `Q.Here(3)` falls through, while the
+# JIT keeps presence semantics -- that adjacent disagreement is the open
+# residual recorded in
+# doc/08_tracking/bug/optional_enum_some_variant_match_engine_divergence_2026-11-14.md,
+# outside this bug's scope.
+val EXPECTED: text = "u(a)=0 u(c)=0 ifval(a)=1 dotq=1"
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    "bin/simple"
+
+fn fixture_path() -> text:
+    val d = "build/test_fixtures/typed_optional_user_none_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(d)
+    val p = d + "/typed_optional_user_none.spl"
+    p
+
+fn run_in_mode(mode: text) -> text:
+    run_bounded_backend_probe(simple_binary(), fixture_path(), FIXTURE, mode)
+
+describe "typed Q? holding a user Q.None takes the None arm on every engine":
+    it "interpreter mode matches the flat None arm":
+        step("Run the fixture with --mode=interpreter")
+        expect(run_in_mode("interpreter")).to_contain(EXPECTED)
+
+    it "jit mode matches the flat None arm":
+        step("Run the fixture with --mode=jit")
+        expect(run_in_mode("jit")).to_contain(EXPECTED)

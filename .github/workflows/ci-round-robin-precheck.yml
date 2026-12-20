@@ -1,0 +1,157 @@
+name: CI Round-Robin Precheck
+
+on:
+  pull_request:
+    types: [labeled]  # PR runs only when the ci:full label is added
+    branches: [main, 'release/**']
+  push:
+    branches: [main, 'release/**']
+  schedule:
+    - cron: '15 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: Bin/lib rotation slot (auto or 0..5)
+        type: string
+        default: auto
+      spm_slot:
+        description: SPM ecosystem check scope (auto, all, or 0..7)
+        type: string
+        default: auto
+      profile:
+        description: Build profile override (auto, debug, or release)
+        type: choice
+        options: [auto, debug, release]
+        default: auto
+      phase_floor:
+        description: Minimum compiler phase floor (3 or 4)
+        type: choice
+        options: ['3', '4']
+        default: '3'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-round-robin-precheck-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  round-robin-precheck:
+    name: Round-Robin Build, Test & SPM Check (<5 min)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve or download attested linux-x86_64 RC compiler
+        id: compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          sdk_dir="$RUNNER_TEMP/rr-sdk"
+          mkdir -p "$sdk_dir"
+
+          if [ -x "bin/release/x86_64-unknown-linux-gnu/simple" ]; then
+            echo "path=$PWD/bin/release/x86_64-unknown-linux-gnu/simple" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -x "scripts/release/deploy-gh-rc-local.shs" ]; then
+            if sh scripts/release/deploy-gh-rc-local.shs \
+                --platform linux-x86_64 \
+                --dest "$sdk_dir" \
+                --cache-dir "$RUNNER_TEMP/rc-cache" \
+                --fallback-dir "$PWD/bin/release/x86_64-unknown-linux-gnu" 2>/dev/null; then
+              if [ -x "$sdk_dir/simple" ]; then
+                echo "path=$sdk_dir/simple" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+
+          # Fallback: resolve newest attested linux-x86_64 .spk from ormastes/simple RC releases
+          mkdir -p "$RUNNER_TEMP/rc-cache"
+          tag=""
+          asset=""
+          sha_asset=""
+          tags=$(gh release list --repo ormastes/simple --limit 40 --json tagName --jq '.[].tagName' 2>/dev/null || true)
+          if [ -z "$tags" ]; then
+            tags=$(curl -fsSL "https://api.github.com/repos/ormastes/simple/releases?per_page=40" | python3 -c 'import json,sys; print("\n".join(r["tag_name"] for r in json.load(sys.stdin)))')
+          fi
+          for cand_tag in $tags; do
+            case "$cand_tag" in
+              rc-*|compiler-v*)
+                assets=$(gh release view "$cand_tag" --repo ormastes/simple --json assets --jq '.assets[].name' 2>/dev/null || \
+                  curl -fsSL "https://api.github.com/repos/ormastes/simple/releases/tags/$cand_tag" | python3 -c 'import json,sys; print("\n".join(a["name"] for a in json.load(sys.stdin).get("assets",[])))')
+                cand_spk=$(printf '%s\n' "$assets" | grep -E '^simple-bootstrap-.*-linux-x86_64\.spk$' | head -n 1 || true)
+                if [ -n "$cand_spk" ] && printf '%s\n' "$assets" | grep -Fx "${cand_spk}.sha256" >/dev/null 2>&1; then
+                  tag="$cand_tag"
+                  asset="$cand_spk"
+                  sha_asset="${cand_spk}.sha256"
+                  break
+                fi
+                ;;
+            esac
+          done
+          [ -n "$tag" ] && [ -n "$asset" ] || { echo "ERROR: no attested linux-x86_64 RC .spk found" >&2; exit 1; }
+          echo "Resolved RC compiler: $tag ($asset)"
+
+          if command -v gh >/dev/null 2>&1 && gh release download "$tag" --repo ormastes/simple -p "$asset" -p "$sha_asset" -D "$RUNNER_TEMP/rc-cache" --clobber 2>/dev/null; then
+            :
+          else
+            base_url="https://github.com/ormastes/simple/releases/download/$tag"
+            curl -fsSL "$base_url/$asset" -o "$RUNNER_TEMP/rc-cache/$asset"
+            curl -fsSL "$base_url/$sha_asset" -o "$RUNNER_TEMP/rc-cache/$sha_asset"
+          fi
+          (cd "$RUNNER_TEMP/rc-cache" && sha256sum -c "$sha_asset")
+          tar -xzf "$RUNNER_TEMP/rc-cache/$asset" -C "$sdk_dir" --strip-components=1
+          simple_bin=$(find "$sdk_dir" -maxdepth 3 -type f -name 'simple' | head -n 1)
+          [ -n "$simple_bin" ] && [ -x "$simple_bin" ] || { echo "ERROR: simple binary not found in $asset" >&2; exit 1; }
+          "$simple_bin" --version
+          echo "path=$simple_bin" >> "$GITHUB_OUTPUT"
+
+      - name: Run Round-Robin Precheck (<5 min)
+        env:
+          RR_SLOT: ${{ inputs.slot || 'auto' }}
+          RR_SPM_SLOT: ${{ inputs.spm_slot || 'auto' }}
+          RR_PROFILE: ${{ inputs.profile || 'auto' }}
+          RR_PHASE_FLOOR: ${{ inputs.phase_floor || '3' }}
+        run: |
+          set -eu
+          sh scripts/ci/check-round-robin-build-test-spm.shs \
+            --compiler "${{ steps.compiler.outputs.path }}" \
+            --slot "$RR_SLOT" \
+            --spm-slot "$RR_SPM_SLOT" \
+            --profile "$RR_PROFILE" \
+            --phase-floor "$RR_PHASE_FLOOR" \
+            --budget-sec 270 \
+            --output build/ci/round_robin_receipt.sdn
+
+      - name: Summarize Round-Robin Receipt
+        if: always()
+        run: |
+          {
+            echo "### Round-Robin Precheck Receipt"
+            if [ -f build/ci/round_robin_receipt.sdn ]; then
+              echo '```sdn'
+              cat build/ci/round_robin_receipt.sdn
+              echo '```'
+            else
+              echo "No receipt generated."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Round-Robin Receipt Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: round-robin-precheck-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci/round_robin_receipt.sdn
+          if-no-files-found: warn
+          retention-days: 14

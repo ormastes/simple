@@ -1,0 +1,98 @@
+# @req REQ-TRC-ENSURE-001
+# @cover src/app/spipe/artifact_ensure/allocator_v1.spl
+# @cover src/app/spipe/artifact_ensure/main.spl
+"""
+# SPipe Artifact Ensure: Idempotency, Leased/Provisional IDs, and Tombstones
+
+Verifies:
+- Retrying the same `(feature, kind, request_key)` returns the exact existing owner ID & path.
+- Subsequent requirements under the same feature reuse the existing owner file and allocate a section anchor.
+- Offline agents use disjoint leased blocks or provisional IDs that settle transactionally with aliases.
+- Retired IDs become tombstones and are never recycled.
+"""
+
+use std.spec.*
+use std.common.traceability.model_v2.{TraceArtifactKindV2}
+use std.common.traceability.enforce_types_v1.{TraceArtifactEnsureRequestV1}
+use app.spipe.artifact_ensure.allocator_v1.{
+    spipe_allocator_new_v1, spipe_allocator_with_lease_v1,
+    spipe_artifact_ensure_v1, spipe_settle_provisional_v1, spipe_retire_id_v1
+}
+use app.spipe.artifact_ensure.main.{format_artifact_ensure_sdn_v1}
+
+describe "spipe artifact ensure allocator":
+    it "is idempotent on retries and reuses existing feature owner document for second section":
+        var state = spipe_allocator_new_v1("QUEUE", 42)
+        val req1 = TraceArtifactEnsureRequestV1(
+            feature: "queue_ctrl",
+            kind: TraceArtifactKindV2.Requirement,
+            owner: "agt-1",
+            purpose: "reset idle",
+            request_key: "key-q1",
+            parent_id: None,
+            mode: "online"
+        )
+        val r1_pair = spipe_artifact_ensure_v1(state, req1).unwrap()
+        state = r1_pair.0
+        val res1 = r1_pair.1
+        expect(res1.status).to_equal("reserved")
+        expect(res1.human_id).to_equal("REQ-QUEUE-0042")
+        expect(res1.canonical_path).to_equal("doc/02_requirements/feature/queue_ctrl.md")
+
+        val retry_pair = spipe_artifact_ensure_v1(state, req1).unwrap()
+        expect(retry_pair.1.status).to_equal("existing")
+        expect(retry_pair.1.human_id).to_equal("REQ-QUEUE-0042")
+
+        val req2 = TraceArtifactEnsureRequestV1(
+            feature: "queue_ctrl",
+            kind: TraceArtifactKindV2.Requirement,
+            owner: "agt-2",
+            purpose: "pending drain",
+            request_key: "key-q2",
+            parent_id: None,
+            mode: "online"
+        )
+        val r2_pair = spipe_artifact_ensure_v1(state, req2).unwrap()
+        expect(r2_pair.1.human_id).to_equal("REQ-QUEUE-0043")
+        expect(r2_pair.1.canonical_path).to_equal(res1.canonical_path)
+        expect(r2_pair.1.section_anchor).to_equal("#pending-drain")
+
+    it "supports disjoint leased blocks and provisional ID settlement with alias retention":
+        var state = spipe_allocator_new_v1("QUEUE", 50)
+        state = spipe_allocator_with_lease_v1(state, "agt-a", 900, 905)
+        state = spipe_allocator_with_lease_v1(state, "agt-b", 910, 915)
+
+        val la = spipe_artifact_ensure_v1(state, TraceArtifactEnsureRequestV1(
+            feature: "queue_ctrl", kind: TraceArtifactKindV2.Requirement,
+            owner: "agt-a", purpose: "lease a", request_key: "ka", parent_id: None, mode: "leased"
+        )).unwrap()
+        state = la.0
+        val lb = spipe_artifact_ensure_v1(state, TraceArtifactEnsureRequestV1(
+            feature: "queue_ctrl", kind: TraceArtifactKindV2.Requirement,
+            owner: "agt-b", purpose: "lease b", request_key: "kb", parent_id: None, mode: "leased"
+        )).unwrap()
+        state = lb.0
+        expect(la.1.human_id).to_equal("REQ-QUEUE-0900")
+        expect(lb.1.human_id).to_equal("REQ-QUEUE-0910")
+
+        val prov = spipe_artifact_ensure_v1(state, TraceArtifactEnsureRequestV1(
+            feature: "queue_ctrl", kind: TraceArtifactKindV2.DesignDoc,
+            owner: "agt-c", purpose: "reset fsm", request_key: "kc", parent_id: None, mode: "provisional"
+        )).unwrap()
+        state = prov.0
+        expect(prov.1.human_id).to_start_with("PROV-agt-c-")
+
+        val settled = spipe_settle_provisional_v1(state, prov.1.human_id).unwrap()
+        expect(settled.1.status).to_equal("settled")
+        expect(settled.1.human_id).to_equal("REQ-QUEUE-0050")
+        expect(settled.1.alias_of).to_equal(Some(prov.1.human_id))
+        expect(format_artifact_ensure_sdn_v1(settled.1)).to_contain("simple.spipe-artifact-ensure/v1")
+
+    it "never recycles retired tombstoned IDs":
+        var state = spipe_allocator_new_v1("QUEUE", 100)
+        state = spipe_retire_id_v1(state, "REQ-QUEUE-0100")
+        val next_res = spipe_artifact_ensure_v1(state, TraceArtifactEnsureRequestV1(
+            feature: "queue_ctrl", kind: TraceArtifactKindV2.Requirement,
+            owner: "agt-1", purpose: "after retire", request_key: "kr", parent_id: None, mode: "online"
+        )).unwrap()
+        expect(next_res.1.human_id).to_equal("REQ-QUEUE-0101")

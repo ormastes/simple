@@ -1,0 +1,39 @@
+# @req REQ-SSPEC-COMPILER
+# Prevention spec for selfhosted_interpreter_io_arms_sentinel_vs_seed_raise_2026-12-09:
+# owner decision 2026-12-09 — a contract violation in an interpreted file
+# operation raises with the seed's io_file.rs text; it never returns -1.
+# OS failures on well-formed calls keep the runtime's sentinel.
+#
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+use std.spec.{describe, it, expect, fail, step}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+
+fn _io_contract_err(result: Result<Value, BackendError>?) -> text:
+    match result:
+        case Some(Err(error)): error.message
+        case _: ""
+
+describe "Self-hosted interpreter rt_io_file_* contract violations":
+    it "raise the seed's errors for bad fd, read size and open mode; OS failures keep the sentinel":
+        val parent = "build/test-artifacts/interpreter-io-file-contract"
+        if not dir_create_all(parent):
+            fail("Cannot create rt_io_file contract fixture parent")
+            return
+        val owner = "lib.nogc_sync_mut.sffi.fs"
+        val missing = "{parent}/does-not-exist/missing.txt"
+        step("rt_io_file_read: negative fd and negative size")
+        expect(_io_contract_err(interpreter_run_abi("rt_io_file_read", owner, true, [Value.Int(-1), Value.Int(4)], []))).to_equal("rt_io_file_read: argument 0 must be a valid file descriptor")
+        expect(_io_contract_err(interpreter_run_abi("rt_io_file_read", owner, true, [Value.Int(0), Value.Int(-4)], []))).to_equal("rt_io_file_read: size must be non-negative, got -4")
+        step("rt_io_file_read_all / _binary: negative fd")
+        expect(_io_contract_err(interpreter_run_abi("rt_io_file_read_all", owner, true, [Value.Int(-1)], []))).to_equal("rt_io_file_read_all: argument 0 must be a valid file descriptor")
+        expect(_io_contract_err(interpreter_run_abi("rt_io_file_read_all_binary", owner, true, [Value.Int(-1)], []))).to_equal("rt_io_file_read_all: argument 0 must be a valid file descriptor")
+        step("rt_io_file_open: mode outside 0..3")
+        expect(_io_contract_err(interpreter_run_abi("rt_io_file_open", owner, true, [Value.String(missing), Value.Int(7)], []))).to_equal("rt_io_file_open: invalid mode 7")
+        expect(_io_contract_err(interpreter_run_abi("rt_io_file_open", owner, true, [Value.String(missing), Value.Int(-1)], []))).to_equal("rt_io_file_open: invalid mode -1")
+        step("rt_io_file_close / _value: negative fd")
+        expect(_io_contract_err(interpreter_run_abi("rt_io_file_close", owner, true, [Value.Int(-1)], []))).to_equal("rt_io_file_close: argument 0 must be a valid file descriptor")
+        expect(_io_contract_err(interpreter_run_abi("rt_io_file_close_value", owner, true, [Value.Int(-1)], []))).to_equal("rt_io_file_close: argument 0 must be a valid file descriptor")
+        step("OS failure on a well-formed open still returns -1")
+        expect(interpreter_run_abi("rt_io_file_open", owner, true, [Value.String(missing), Value.Int(0)], [])).to_equal(Some(Ok(Value.Int(-1))))

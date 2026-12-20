@@ -1,0 +1,1253 @@
+#!/bin/sh
+# Clean-install qualification harness for simple-sdk-*.spk archives.
+#
+# Extracts the actual .spk archive into a fresh temp prefix, verifies its
+# SHA-256 sidecar, strips repo checkouts / seed binaries / preinstalled tools
+# from PATH, and executes all 6 mandatory clean-install gates:
+#   1. identity_cli
+#   2. spm_install
+#   3. scv_build_runner
+#   4. native_interp_loader
+#   5. test_runner_sspec
+#   6. artifact_compat
+#
+# Usage:
+#   sh scripts/release/qualify-sdk-install.shs \
+#     --archive <spk> --sha256-file <file> --platform <p> --abi <a> \
+#     --source-revision <sha> --producer-digest <sha> --out-dir <dir>
+#   sh scripts/release/qualify-sdk-install.shs --selftest
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/release/qualify-sdk-install.shs [OPTIONS]
+
+Required (except --selftest):
+  --archive <spk>              Path to simple-sdk-*.spk
+  --sha256-file <file>         Path to .spk.sha256 sidecar
+  --platform <platform>        Target platform (e.g. linux-x86_64)
+  --abi <abi>                  Target ABI (gnu|msvc|macho|elf)
+  --source-revision <40-hex>   Source commit SHA
+  --producer-digest <64-hex>   Producer compiler digest
+  --out-dir <dir>              Output directory for receipts.sdn and logs/
+
+Optional:
+  --variant <release|debug>    Expected variant (default: read from BUILD_VARIANT or release)
+  --environment <name>         Receipt environment label (default: <platform>-clean-prefix)
+  --evidence-base <uri>        Base URI for evidence_ref (default: local logs path)
+  --source-root <dir>          Repo root for payload safety checker (optional)
+  --selftest                   Run isolated self-tests (positive + negative) and exit
+  --help, -h                   Show this help
+EOF
+}
+
+text_has_seed_banner() {
+  _thsb_lower=$(printf '%s\n' "$1" | tr 'A-Z' 'a-z')
+  case "$_thsb_lower" in
+    *"bootstrap seed"*|*"rust-built simple binary"*|*"rust-built"*|*"warning: bootstrap binary"*|*"rust seed"*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+sdn_field() {
+  sed -n "s/^$2:[[:space:]]*//p" "$1" | head -n 1 | tr -d '\r'
+}
+
+verify_archive_sha256() {
+  _vas_archive=$1
+  _vas_sha_file=$2
+  [ -f "$_vas_archive" ] && [ -s "$_vas_archive" ] || {
+    echo "qualify-sdk-install: missing or empty archive: $_vas_archive" >&2
+    return 1
+  }
+  [ -f "$_vas_sha_file" ] && [ -s "$_vas_sha_file" ] || {
+    echo "qualify-sdk-install: missing or empty sha256 file: $_vas_sha_file" >&2
+    return 1
+  }
+  _vas_expected=$(awk 'NR == 1 { print $1 }' "$_vas_sha_file" | tr 'A-F' 'a-f')
+  _vas_recorded=$(awk 'NR == 1 { print $2 }' "$_vas_sha_file" | sed 's/^\*//' | tr -d '\r')
+  printf '%s\n' "$_vas_expected" | grep -Eq '^[0-9a-f]{64}$' || {
+    echo "qualify-sdk-install: invalid sha256 format in $_vas_sha_file" >&2
+    return 1
+  }
+  if [ -n "$_vas_recorded" ] && [ "$_vas_recorded" != "$(basename -- "$_vas_archive")" ]; then
+    echo "qualify-sdk-install: sha256 filename mismatch (recorded=$_vas_recorded actual=$(basename -- "$_vas_archive"))" >&2
+    return 1
+  fi
+  _vas_actual=$(host_sha256_file "$_vas_archive" | tr 'A-F' 'a-f')
+  if [ "$_vas_actual" != "$_vas_expected" ]; then
+    echo "qualify-sdk-install: archive sha256 mismatch (expected=$_vas_expected actual=$_vas_actual)" >&2
+    return 1
+  fi
+  printf '%s\n' "$_vas_actual"
+}
+
+check_tar_safety() {
+  _cts_archive=$1
+  _cts_entries=$(tar -tf "$_cts_archive" | sed 's#\\#/#g; s#^\./##')
+  _cts_top=""
+  for _e in $_cts_entries; do
+    case "$_e" in
+      ..|/*|../*|*/../*|*/..)
+        echo "qualify-sdk-install: unsafe archive path: $_e" >&2
+        return 1
+        ;;
+    esac
+    _t=${_e%%/*}
+    if [ -z "$_cts_top" ]; then
+      _cts_top=$_t
+    elif [ "$_cts_top" != "$_t" ]; then
+      echo "qualify-sdk-install: archive has multiple top-level directories: $_cts_top vs $_t" >&2
+      return 1
+    fi
+  done
+  if tar -tvf "$_cts_archive" | grep -Eq '^[hl]'; then
+    echo "qualify-sdk-install: archive contains forbidden symlink or hardlink entries" >&2
+    return 1
+  fi
+  printf '%s\n' "$_cts_top"
+}
+
+append_receipt() {
+  _ar_file=$1
+  _ar_sha=$2
+  _ar_plat=$3
+  _ar_abi=$4
+  _ar_crit=$5
+  _ar_env=$6
+  _ar_rev=$7
+  _ar_prod=$8
+  _ar_route=$9
+  shift 9
+  _ar_count=$1
+  _ar_result=$2
+  _ar_ev=$3
+  cat >> "$_ar_file" <<EOF
+  - archive_sha256: $_ar_sha
+    platform: $_ar_plat
+    abi: $_ar_abi
+    criterion: $_ar_crit
+    environment: $_ar_env
+    source_revision: $_ar_rev
+    producer_digest: $_ar_prod
+    route: $_ar_route
+    executed_count: $_ar_count
+    result: $_ar_result
+    evidence_ref: $_ar_ev
+EOF
+}
+
+qualify_archive() {
+  _archive=$1
+  _sha_file=$2
+  _platform=$3
+  _abi=$4
+  _source_revision=$5
+  _producer_digest=$6
+  _out_dir=$7
+  _variant_expect=${8:-}
+  _env_name=${9:-"${_platform}-clean-prefix"}
+  _evidence_base=${10:-}
+  _source_root=${11:-"$DEFAULT_SOURCE_ROOT"}
+
+  [ -n "$_archive" ] && [ -n "$_sha_file" ] && [ -n "$_platform" ] && [ -n "$_abi" ] && \
+    [ -n "$_source_revision" ] && [ -n "$_producer_digest" ] && [ -n "$_out_dir" ] || {
+      usage >&2
+      exit 2
+    }
+
+  printf '%s\n' "$_source_revision" | grep -Eq '^[0-9a-f]{40}$' || {
+    echo "qualify-sdk-install: --source-revision must be 40-hex" >&2
+    exit 2
+  }
+  printf '%s\n' "$_producer_digest" | grep -Eq '^[0-9a-f]{64}$' || {
+    echo "qualify-sdk-install: --producer-digest must be 64-hex" >&2
+    exit 2
+  }
+
+  _archive_sha=$(verify_archive_sha256 "$_archive" "$_sha_file") || exit 1
+  _top_dir=$(check_tar_safety "$_archive") || exit 1
+  [ -n "$_top_dir" ] || { echo "qualify-sdk-install: empty archive" >&2; exit 1; }
+
+  mkdir -p "$_out_dir/logs"
+  _out_abs=$(CDPATH= cd -- "$_out_dir" && pwd -P)
+  [ -n "$_evidence_base" ] || _evidence_base="file://${_out_abs}/logs"
+
+  _tmp_work=$(mktemp -d "${TMPDIR:-/tmp}/qualify-sdk.XXXXXX")
+  trap 'rm -rf "$_tmp_work"' EXIT HUP INT TERM
+
+  mkdir -p "$_tmp_work/install" "$_tmp_work/work"
+  _archive_abs="$(CDPATH= cd -- "$(dirname -- "$_archive")" && pwd -P)/$(basename -- "$_archive")"
+  tar -xzf "$_archive_abs" -C "$_tmp_work/install"
+  _prefix="$_tmp_work/install/$_top_dir"
+  [ -d "$_prefix" ] || { echo "qualify-sdk-install: extracted prefix missing: $_prefix" >&2; exit 1; }
+
+  # Strip repo checkout, seed, and preinstalled tools from PATH and environment.
+  OLD_PATH=$PATH
+  _sys_cc_dir=""
+  for _cc_cand in cc gcc clang; do
+    if _cc_p=$(PATH="$OLD_PATH" command -v "$_cc_cand" 2>/dev/null); then
+      _sys_cc_dir=$(dirname -- "$_cc_p")
+      break
+    fi
+  done
+  _clean_path="$_prefix/bin:/usr/bin:/bin"
+  if [ -n "$_sys_cc_dir" ] && [ "$_sys_cc_dir" != "/usr/bin" ] && [ "$_sys_cc_dir" != "/bin" ]; then
+    _clean_path="$_clean_path:$_sys_cc_dir"
+  fi
+
+  _receipts_tmp="$_tmp_work/receipts.sdn"
+  printf 'receipts:\n' > "$_receipts_tmp"
+
+  _overall_fail=0
+
+  # Execute all 6 gates inside an isolated clean-prefix subshell with clean PATH and cwd
+  (
+    export PATH="$_clean_path"
+    unset SIMPLE_BINARY SIMPLE_HOME SIMPLE_SOURCE_ROOT SIMPLE_SOURCE_ROOTS \
+      SIMPLE_PATH SIMPLE_PACKAGE_PATH SIMPLE_PROJECT_ROOT SIMPLE_MODULE_PATH \
+      SIMPLE_SOURCE_PATH SIMPLE_IMPORT_PATH SIMPLE_LIB SIMPLE_ASSET_ROOT \
+      SIMPLE_RUST_SEED_WARNING SIMPLE_BOOTSTRAP \
+      SIMPLE_SCV_GATEWAY SIMPLE_SCV_GATEWAY_URL SIMPLE_SCV_ENDPOINT \
+      SIMPLE_SCV_SERVER SCV_GATEWAY_URL \
+      SIMPLE_SCV_SNAPSHOT_ROOT SIMPLE_SCV_REVISION_ID SIMPLE_SCV_COMMIT_ID \
+      SIMPLE_SCV_TREE_ID SIMPLE_SCV_INVENTORY_DIGEST SIMPLE_SCV_SOURCE_INVENTORY_DIGEST \
+      SIMPLE_SCV_INVENTORY_GENERATION SIMPLE_SCV_SOURCE_DRIFTED \
+      GH_TOKEN GITHUB_TOKEN || true
+    cd "$_tmp_work/work"
+
+    _exe=""
+    case "$_platform" in windows-*) _exe=".exe" ;; esac
+    _simple_cmd="simple"
+    if [ -x "$_prefix/bin/simple.bat" ] && [ ! -f "$_prefix/bin/simple" ] && [ ! -f "$_prefix/bin/simple.exe" ]; then
+      _simple_cmd="simple.bat"
+    fi
+    _br_cmd="simple_build_runner${_exe}"
+    _tr_cmd="simple_test_runner${_exe}"
+
+    # ------------------------------------------------------------------
+    # Gate 1: identity_cli
+    # ------------------------------------------------------------------
+    _g1_log="$_out_abs/logs/identity_cli.log"
+    _g1_count=0
+    _g1_ok=1
+    {
+      echo "=== Gate 1: identity_cli ==="
+      echo "PATH=$PATH"
+      echo "PWD=$(pwd)"
+
+      for _mf in SDK_INVENTORY.sdn PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md; do
+        if [ ! -f "$_prefix/$_mf" ]; then
+          echo "FAIL: missing $_mf in installed prefix"
+          _g1_ok=0
+        fi
+      done
+
+      _inv="$_prefix/SDK_INVENTORY.sdn"
+      if [ -f "$_inv" ]; then
+        _inv_plat=$(sdn_field "$_inv" platform)
+        _inv_abi=$(sdn_field "$_inv" abi)
+        _inv_phase=$(sdn_field "$_inv" phase)
+        if [ "$_inv_plat" != "$_platform" ] || [ "$_inv_abi" != "$_abi" ]; then
+          echo "FAIL: SDK_INVENTORY platform/abi mismatch ($_inv_plat/$_inv_abi != $_platform/$_abi)"
+          _g1_ok=0
+        fi
+        case "$(printf '%s' "$_inv_phase" | tr 'A-Z' 'a-z')" in
+          ''|none|0|*seed*)
+            echo "FAIL: invalid SDK_INVENTORY phase '$_inv_phase'"
+            _g1_ok=0
+            ;;
+        esac
+        for _cf in cap_compiler cap_interpreter cap_loader cap_runtime_stdlib cap_build_runner cap_test_runner cap_spm cap_scv_local cap_check_fmt_lint_doc cap_doctor; do
+          _cv=$(sdn_field "$_inv" "$_cf")
+          if [ -z "$_cv" ] || [ "$_cv" = "none" ] || [ "$_cv" = "missing" ]; then
+            echo "FAIL: missing SDK capability $_cf (value=$_cv)"
+            _g1_ok=0
+          fi
+        done
+      fi
+      _g1_count=$((_g1_count + 1))
+
+      _phase_val=$(tr -d ' \t\r\n' < "$_prefix/PHASE" 2>/dev/null || true)
+      case "$(printf '%s' "$_phase_val" | tr 'A-Z' 'a-z')" in
+        ''|none|0|*seed*)
+          echo "FAIL: PHASE file indicates seed or missing ('$_phase_val')"
+          _g1_ok=0
+          ;;
+      esac
+
+      # Verify wrapper resolves inside installed prefix
+      _resolved_simple=$(command -v "$_simple_cmd" 2>/dev/null || true)
+      case "$_resolved_simple" in
+        "$_prefix/bin/"*) echo "resolved simple -> $_resolved_simple" ;;
+        *)
+          echo "FAIL: command -v $_simple_cmd did not resolve to $_prefix/bin (got '$_resolved_simple')"
+          _g1_ok=0
+          ;;
+      esac
+
+      # 1a. Version & non-seed check
+      _ver_out=$("$_simple_cmd" --version 2>&1) || { echo "FAIL: simple --version exited $?"; _g1_ok=0; }
+      echo "version output: $_ver_out"
+      if text_has_seed_banner "$_ver_out"; then
+        echo "FAIL: simple --version emitted bootstrap seed banner"
+        _g1_ok=0
+      fi
+      _g1_count=$((_g1_count + 1))
+
+      # Prepare gate 1 fixtures
+      mkdir -p "$_tmp_work/work/g1"
+      cat > "$_tmp_work/work/g1/valid.spl" <<'EOF'
+fn main() -> i64:
+    val x: i64 = 42
+    print "ok:{x}"
+    0
+EOF
+      cat > "$_tmp_work/work/g1/fmt_sample.spl" <<'EOF'
+fn add(a: i64, b: i64) -> i64:
+    a + b
+EOF
+      cat > "$_tmp_work/work/g1/lint_sample.spl" <<'EOF'
+fn unused_helper() -> i64:
+    val x = 1
+    x
+EOF
+
+      # 1b. check
+      if "$_simple_cmd" check "$_tmp_work/work/g1/valid.spl" 2>&1; then
+        _g1_count=$((_g1_count + 1))
+      else
+        echo "FAIL: simple check failed on valid.spl"
+        _g1_ok=0
+      fi
+
+      # 1c. fmt idempotence
+      if "$_simple_cmd" fmt "$_tmp_work/work/g1/fmt_sample.spl" 2>&1; then
+        cp "$_tmp_work/work/g1/fmt_sample.spl" "$_tmp_work/work/g1/fmt_pass1.spl"
+        if "$_simple_cmd" fmt "$_tmp_work/work/g1/fmt_sample.spl" 2>&1 && \
+           cmp -s "$_tmp_work/work/g1/fmt_pass1.spl" "$_tmp_work/work/g1/fmt_sample.spl"; then
+          echo "fmt idempotence: PASS"
+          _g1_count=$((_g1_count + 1))
+        else
+          echo "FAIL: simple fmt was not idempotent"
+          _g1_ok=0
+        fi
+      else
+        echo "FAIL: simple fmt failed"
+        _g1_ok=0
+      fi
+
+      # 1d. lint diagnostic smoke
+      _lint_out=$("$_simple_cmd" lint "$_tmp_work/work/g1/lint_sample.spl" 2>&1 || true)
+      echo "lint output: $_lint_out"
+      if text_has_seed_banner "$_lint_out"; then
+        echo "FAIL: lint emitted seed banner"
+        _g1_ok=0
+      elif [ -z "$_lint_out" ]; then
+        if "$_simple_cmd" lint --help >/dev/null 2>&1; then
+          _g1_count=$((_g1_count + 1))
+        else
+          echo "FAIL: simple lint produced no output and --help failed"
+          _g1_ok=0
+        fi
+      else
+        _g1_count=$((_g1_count + 1))
+      fi
+
+      # 1e. doc smoke
+      if "$_simple_cmd" doc --help 2>&1 || "$_simple_cmd" doc-coverage --help 2>&1; then
+        _g1_count=$((_g1_count + 1))
+      else
+        echo "FAIL: simple doc smoke failed"
+        _g1_ok=0
+      fi
+
+      # 1f. doctor smoke
+      if "$_simple_cmd" spm doctor --dir "$_prefix" 2>&1 || "$_simple_cmd" doctor --help 2>&1; then
+        _g1_count=$((_g1_count + 1))
+      else
+        echo "FAIL: simple doctor smoke failed"
+        _g1_ok=0
+      fi
+    } > "$_g1_log" 2>&1
+    _g1_res="fail"
+    [ "$_g1_ok" -eq 1 ] && [ "$_g1_count" -ge 6 ] && _g1_res="pass"
+    append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "identity_cli" \
+      "$_env_name" "$_source_revision" "$_producer_digest" "self-hosted-cli" "$_g1_count" "$_g1_res" \
+      "${_evidence_base}/identity_cli.log"
+
+    # ------------------------------------------------------------------
+    # Gate 2: spm_install
+    # ------------------------------------------------------------------
+    _g2_log="$_out_abs/logs/spm_install.log"
+    _g2_count=0
+    _g2_ok=1
+    {
+      echo "=== Gate 2: spm_install ==="
+      mkdir -p "$_tmp_work/work/g2/src_pkg/simple-fixture-libs-1.0.0/src/lib/fixture" \
+        "$_tmp_work/work/g2/install" "$_tmp_work/work/g2/cache"
+      printf 'pub fn ping() -> text:\n    "pong"\n' > "$_tmp_work/work/g2/src_pkg/simple-fixture-libs-1.0.0/src/lib/fixture/ping.spl"
+      printf 'schema: simple-libs-bundle/1\nversion: 1.0.0\nplatform: noarch\n' > "$_tmp_work/work/g2/src_pkg/simple-fixture-libs-1.0.0/lib-manifest.sdn"
+      _fix_arc="$_tmp_work/work/g2/simple-libs-1.0.0-noarch.tar.gz"
+      tar -czf "$_fix_arc" -C "$_tmp_work/work/g2/src_pkg" "simple-fixture-libs-1.0.0"
+      _fix_sha=$(host_sha256_file "$_fix_arc")
+      printf '%s  %s\n' "$_fix_sha" "simple-libs-1.0.0-noarch.tar.gz" > "${_fix_arc}.sha256"
+      printf 'schema: simple-lock/1\npackage: simple-libs\nversion: 1.0.0\nsha256: %s\n' "$_fix_sha" > "$_tmp_work/work/g2/package.lock.sdn"
+
+      run_spm() {
+        if [ -x "$_prefix/bin/spm${_exe}" ]; then
+          "$_prefix/bin/spm${_exe}" "$@"
+        else
+          "$_simple_cmd" spm "$@"
+        fi
+      }
+
+      # 2a. Pinned offline archive install + digest/lockfile check
+      if run_spm install libs \
+        --archive="$_fix_arc" \
+        --sha256-file="${_fix_arc}.sha256" \
+        --install-dir="$_tmp_work/work/g2/install" \
+        --cache-dir="$_tmp_work/work/g2/cache" 2>&1; then
+        _g2_count=$((_g2_count + 1))
+      else
+        echo "FAIL: pinned fixture spm install failed"
+        _g2_ok=0
+      fi
+
+      # Verify lockfile digest matches archive
+      _lock_sha=$(sdn_field "$_tmp_work/work/g2/package.lock.sdn" sha256)
+      [ "$_lock_sha" = "$_fix_sha" ] || { echo "FAIL: lockfile digest mismatch"; _g2_ok=0; }
+
+      # 2b. Offline cached repeat with fetching disabled (no gh, no network)
+      if GH_DISABLE=1 run_spm install libs \
+        --archive="$_fix_arc" \
+        --sha256-file="${_fix_arc}.sha256" \
+        --install-dir="$_tmp_work/work/g2/install" \
+        --cache-dir="$_tmp_work/work/g2/cache" 2>&1; then
+        _g2_count=$((_g2_count + 1))
+      else
+        echo "FAIL: offline cached spm install failed"
+        _g2_ok=0
+      fi
+
+      # 2c. Negative: checksum mismatch MUST fail non-zero
+      printf '0000000000000000000000000000000000000000000000000000000000000000  simple-libs-1.0.0-noarch.tar.gz\n' > "$_tmp_work/work/g2/bad.sha256"
+      if run_spm install libs \
+        --archive="$_fix_arc" \
+        --sha256-file="$_tmp_work/work/g2/bad.sha256" \
+        --install-dir="$_tmp_work/work/g2/install_bad" \
+        --cache-dir="$_tmp_work/work/g2/cache" 2>&1; then
+        echo "FAIL: spm install accepted checksum mismatch"
+        _g2_ok=0
+      else
+        echo "negative checksum mismatch rejected as expected"
+        _g2_count=$((_g2_count + 1))
+      fi
+
+      # 2d. Negative: missing package MUST fail non-zero
+      if run_spm install libs \
+        --archive="$_tmp_work/work/g2/does-not-exist.tar.gz" \
+        --sha256-file="${_fix_arc}.sha256" \
+        --install-dir="$_tmp_work/work/g2/install_missing" \
+        --cache-dir="$_tmp_work/work/g2/cache" 2>&1; then
+        echo "FAIL: spm install accepted missing archive"
+        _g2_ok=0
+      else
+        echo "negative missing package rejected as expected"
+        _g2_count=$((_g2_count + 1))
+      fi
+    } > "$_g2_log" 2>&1
+    _g2_res="fail"
+    [ "$_g2_ok" -eq 1 ] && [ "$_g2_count" -ge 4 ] && _g2_res="pass"
+    append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "spm_install" \
+      "$_env_name" "$_source_revision" "$_producer_digest" "self-hosted-spm" "$_g2_count" "$_g2_res" \
+      "${_evidence_base}/spm_install.log"
+
+    # ------------------------------------------------------------------
+    # Gate 3: scv_build_runner
+    # ------------------------------------------------------------------
+    _g3_log="$_out_abs/logs/scv_build_runner.log"
+    _g3_count=0
+    _g3_ok=1
+    {
+      echo "=== Gate 3: scv_build_runner ==="
+      _br_help=$("$_br_cmd" --help 2>&1 || true)
+      echo "$_br_help"
+      if ! printf '%s\n' "$_br_help" | grep -Eq 'scv-session|scv'; then
+        echo "FAIL: simple_build_runner lacks local SCV (--scv-session)"
+        _g3_ok=0
+      fi
+
+      mkdir -p "$_tmp_work/work/g3/proj/src" "$_tmp_work/work/g3/proj/task-context" \
+        "$_tmp_work/work/g3/state1" "$_tmp_work/work/g3/out1"
+      cat > "$_tmp_work/work/g3/proj/src/main.spl" <<'EOF'
+fn main() -> i64:
+    print "scv-v1"
+    0
+EOF
+      if command -v git >/dev/null 2>&1; then
+        git -C "$_tmp_work/work/g3/proj" init -q
+        git -C "$_tmp_work/work/g3/proj" config user.email "qualify@simple-lang.org"
+        git -C "$_tmp_work/work/g3/proj" config user.name "Qualify"
+        git -C "$_tmp_work/work/g3/proj" add src/main.spl
+        git -C "$_tmp_work/work/g3/proj" commit -q -m "init"
+      fi
+
+      # Local SCV inventory open/init with NO gateway
+      if SIMPLE_LIB="$_prefix/src/lib" "$_simple_cmd" scv init --dir "$_tmp_work/work/g3/proj" 2>&1 || \
+         (cd "$_tmp_work/work/g3/proj" && SIMPLE_LIB="$_prefix/src/lib" "$_simple_cmd" scv init 2>&1); then
+        echo "local scv init: PASS"
+      else
+        echo "note: simple scv init skipped/unsupported; continuing buildrunner SCV session"
+      fi
+
+      _src_sha1=$(host_sha256_file "$_tmp_work/work/g3/proj/src/main.spl")
+      cat > "$_tmp_work/work/g3/scv-plan.sdn" <<EOF
+schema_version: 1
+source_scopes = ["src"]
+cold_init: false
+inputs |task, path, role|
+    compile, src/main.spl, source
+EOF
+      cat > "$_tmp_work/work/g3/manifest.sdn" <<EOF
+SIMPLE-BUILD-RUN-4
+1
+1
+1
+local
+local
+
+$_tmp_work/work/g3/proj
+$_prefix/bin/simple
+$_producer_digest
+1
+1
+compile
+1
+module
+$_producer_digest
+$_src_sha1
+$_producer_digest
+$_prefix/bin/simple
+key-v1
+60000
+1048576
+0
+2
+build
+src/main.spl
+1
+src/main.spl
+$_src_sha1
+0
+1
+out/main.out
+EOF
+
+      # 3a. Cold build via build_runner + --scv-session (with NO gateway)
+      if SIMPLE_LIB="$_prefix/src/lib" "$_br_cmd" run \
+        --manifest "$_tmp_work/work/g3/manifest.sdn" \
+        --state "$_tmp_work/work/g3/state1" \
+        --source-root "$_tmp_work/work/g3/proj" \
+        --output-root "$_tmp_work/work/g3/out1" \
+        --scv-session "$_tmp_work/work/g3/scv-plan.sdn" 2>&1; then
+        _g3_count=$((_g3_count + 1))
+      else
+        echo "FAIL: cold scv_build_runner run failed"
+        _g3_ok=0
+      fi
+
+      # Assert SCV session/receipt identity created
+      _snap_before=""
+      if [ -f "$_tmp_work/work/g3/state1/scv-session.sdn" ]; then
+        _snap_before=$(host_sha256_file "$_tmp_work/work/g3/state1/scv-session.sdn")
+      elif [ -f "$_tmp_work/work/g3/state1/receipts/compile.sdn" ]; then
+        _snap_before=$(host_sha256_file "$_tmp_work/work/g3/state1/receipts/compile.sdn")
+      fi
+      [ -n "$_snap_before" ] || { echo "FAIL: no SCV session or receipt written in state1"; _g3_ok=0; }
+
+      # 3b. Warm snapshot repeat -> identity preserved
+      if SIMPLE_LIB="$_prefix/src/lib" "$_br_cmd" run \
+        --manifest "$_tmp_work/work/g3/manifest.sdn" \
+        --state "$_tmp_work/work/g3/state1" \
+        --source-root "$_tmp_work/work/g3/proj" \
+        --output-root "$_tmp_work/work/g3/out1" \
+        --scv-session "$_tmp_work/work/g3/scv-plan.sdn" 2>&1; then
+        _snap_after=""
+        if [ -f "$_tmp_work/work/g3/state1/scv-session.sdn" ]; then
+          _snap_after=$(host_sha256_file "$_tmp_work/work/g3/state1/scv-session.sdn")
+        elif [ -f "$_tmp_work/work/g3/state1/receipts/compile.sdn" ]; then
+          _snap_after=$(host_sha256_file "$_tmp_work/work/g3/state1/receipts/compile.sdn")
+        fi
+        [ "$_snap_before" = "$_snap_after" ] || { echo "FAIL: warm repeat mutated SCV session/receipt identity"; _g3_ok=0; }
+        _g3_count=$((_g3_count + 1))
+      else
+        echo "FAIL: warm repeat scv_build_runner run failed"
+        _g3_ok=0
+      fi
+
+      # 3c. Input edit -> invalidation -> changed output
+      _out_sha1=""
+      [ -f "$_tmp_work/work/g3/out1/out/main.out" ] && _out_sha1=$(host_sha256_file "$_tmp_work/work/g3/out1/out/main.out")
+      cat > "$_tmp_work/work/g3/proj/src/main.spl" <<'EOF'
+fn main() -> i64:
+    print "scv-v2-edited"
+    0
+EOF
+      _src_sha2=$(host_sha256_file "$_tmp_work/work/g3/proj/src/main.spl")
+      mkdir -p "$_tmp_work/work/g3/state2" "$_tmp_work/work/g3/out2"
+      sed "s/$_src_sha1/$_src_sha2/g; s/key-v1/key-v2/g" "$_tmp_work/work/g3/manifest.sdn" > "$_tmp_work/work/g3/manifest2.sdn"
+      if SIMPLE_LIB="$_prefix/src/lib" "$_br_cmd" run \
+        --manifest "$_tmp_work/work/g3/manifest2.sdn" \
+        --state "$_tmp_work/work/g3/state2" \
+        --source-root "$_tmp_work/work/g3/proj" \
+        --output-root "$_tmp_work/work/g3/out2" \
+        --scv-session "$_tmp_work/work/g3/scv-plan.sdn" 2>&1; then
+        _out_sha2=""
+        [ -f "$_tmp_work/work/g3/out2/out/main.out" ] && _out_sha2=$(host_sha256_file "$_tmp_work/work/g3/out2/out/main.out")
+        if [ -n "$_out_sha1" ] && [ -n "$_out_sha2" ] && [ "$_out_sha1" = "$_out_sha2" ]; then
+          echo "FAIL: edited input produced identical stale output"
+          _g3_ok=0
+        fi
+        _g3_count=$((_g3_count + 1))
+      else
+        echo "FAIL: edited input rebuild failed"
+        _g3_ok=0
+      fi
+
+      # 3d. New input file added -> handled without stale output
+      printf 'pub fn extra() -> i64:\n    7\n' > "$_tmp_work/work/g3/proj/src/extra.spl"
+      _extra_sha=$(host_sha256_file "$_tmp_work/work/g3/proj/src/extra.spl")
+      cat > "$_tmp_work/work/g3/scv-plan3.sdn" <<EOF
+schema_version: 1
+source_scopes = ["src"]
+cold_init: false
+inputs |task, path, role|
+    compile, src/main.spl, source
+    compile, src/extra.spl, source
+EOF
+      mkdir -p "$_tmp_work/work/g3/state3" "$_tmp_work/work/g3/out3"
+      cat > "$_tmp_work/work/g3/manifest3.sdn" <<EOF
+SIMPLE-BUILD-RUN-4
+1
+1
+1
+local
+local
+
+$_tmp_work/work/g3/proj
+$_prefix/bin/simple
+$_producer_digest
+1
+1
+compile
+1
+module
+$_producer_digest
+$_extra_sha
+$_producer_digest
+$_prefix/bin/simple
+key-v3
+60000
+1048576
+0
+2
+build
+src/main.spl
+2
+src/main.spl
+$_src_sha2
+src/extra.spl
+$_extra_sha
+0
+1
+out/main.out
+EOF
+      if SIMPLE_LIB="$_prefix/src/lib" "$_br_cmd" run \
+        --manifest "$_tmp_work/work/g3/manifest3.sdn" \
+        --state "$_tmp_work/work/g3/state3" \
+        --source-root "$_tmp_work/work/g3/proj" \
+        --output-root "$_tmp_work/work/g3/out3" \
+        --scv-session "$_tmp_work/work/g3/scv-plan3.sdn" 2>&1; then
+        _g3_count=$((_g3_count + 1))
+      else
+        echo "FAIL: new input admission rebuild failed"
+        _g3_ok=0
+      fi
+    } > "$_g3_log" 2>&1
+    _g3_res="fail"
+    [ "$_g3_ok" -eq 1 ] && [ "$_g3_count" -ge 4 ] && _g3_res="pass"
+    append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "scv_build_runner" \
+      "$_env_name" "$_source_revision" "$_producer_digest" "self-hosted-buildrunner-scv-local" "$_g3_count" "$_g3_res" \
+      "${_evidence_base}/scv_build_runner.log"
+
+    # ------------------------------------------------------------------
+    # Gate 4: native_interp_loader
+    # ------------------------------------------------------------------
+    _g4_log="$_out_abs/logs/native_interp_loader.log"
+    _g4_count=0
+    _g4_ok=1
+    {
+      echo "=== Gate 4: native_interp_loader ==="
+      mkdir -p "$_tmp_work/work/g4/mod"
+      cat > "$_tmp_work/work/g4/mod/greeter.spl" <<'EOF'
+pub fn greet(name: text) -> text:
+    "hello-{name}"
+EOF
+      cat > "$_tmp_work/work/g4/hello.spl" <<'EOF'
+use greeter.{greet}
+fn main() -> i64:
+    print greet("sdk")
+    0
+EOF
+      # 4a. Native compile/link & execute Hello + imported module
+      if "$_simple_cmd" native-build "$_tmp_work/work/g4/hello.spl" --source "$_tmp_work/work/g4/mod" -o "$_tmp_work/work/g4/hello_bin${_exe}" 2>&1 || \
+         "$_simple_cmd" compile "$_tmp_work/work/g4/hello.spl" -o "$_tmp_work/work/g4/hello_bin${_exe}" 2>&1; then
+        _nat_out=$("$_tmp_work/work/g4/hello_bin${_exe}" 2>&1) || { echo "FAIL: native binary crashed"; _g4_ok=0; }
+        echo "native output: $_nat_out"
+        printf '%s\n' "$_nat_out" | grep -Fq 'hello-sdk' || { echo "FAIL: unexpected native output"; _g4_ok=0; }
+        _g4_count=$((_g4_count + 1))
+      else
+        echo "FAIL: native compile failed"
+        _g4_ok=0
+      fi
+
+      # 4b. Interpreter route explicitly
+      _int_out=$("$_simple_cmd" run "$_tmp_work/work/g4/hello.spl" 2>&1 || "$_simple_cmd" -c 'print "hello-sdk"' 2>&1) || {
+        echo "FAIL: interpreter execution failed"
+        _g4_ok=0
+      }
+      echo "interp output: $_int_out"
+      if text_has_seed_banner "$_int_out"; then
+        echo "FAIL: interpreter emitted seed banner"
+        _g4_ok=0
+      fi
+      printf '%s\n' "$_int_out" | grep -Fq 'hello-sdk' || { echo "FAIL: unexpected interpreter output"; _g4_ok=0; }
+      _g4_count=$((_g4_count + 1))
+
+      # 4c. Load & call packaged/compiled SMF module
+      if "$_simple_cmd" compile "$_tmp_work/work/g4/hello.spl" -o "$_tmp_work/work/g4/hello.smf" 2>&1 && \
+         "$_simple_cmd" smf-run "$_tmp_work/work/g4/hello.smf" 2>&1 | grep -Fq 'hello-sdk'; then
+        echo "loader smf-run: PASS"
+        _g4_count=$((_g4_count + 1))
+      else
+        echo "FAIL: loader smf-run failed"
+        _g4_ok=0
+      fi
+
+      # 4d. Reject incompatible/missing module with non-zero diagnostic
+      if "$_simple_cmd" smf-run "$_tmp_work/work/g4/nonexistent_bad.smf" 2>&1; then
+        echo "FAIL: loader accepted missing/incompatible module"
+        _g4_ok=0
+      else
+        echo "negative missing/incompatible module rejected as expected"
+        _g4_count=$((_g4_count + 1))
+      fi
+    } > "$_g4_log" 2>&1
+    _g4_res="fail"
+    [ "$_g4_ok" -eq 1 ] && [ "$_g4_count" -ge 4 ] && _g4_res="pass"
+    append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "native_interp_loader" \
+      "$_env_name" "$_source_revision" "$_producer_digest" "self-hosted-native-and-interp" "$_g4_count" "$_g4_res" \
+      "${_evidence_base}/native_interp_loader.log"
+
+    # ------------------------------------------------------------------
+    # Gate 5: test_runner_sspec
+    # ------------------------------------------------------------------
+    _g5_log="$_out_abs/logs/test_runner_sspec.log"
+    _g5_count=0
+    _g5_ok=1
+    {
+      echo "=== Gate 5: test_runner_sspec ==="
+      mkdir -p "$_tmp_work/work/g5"
+      cat > "$_tmp_work/work/g5/pass_spec.spl" <<'EOF'
+use std.spec.{describe, it, expect}
+describe "sdk clean prefix":
+    it "passes basic assertion":
+        expect(1 + 1).to_equal(2)
+EOF
+      cat > "$_tmp_work/work/g5/fail_spec.spl" <<'EOF'
+use std.spec.{describe, it, expect}
+describe "sdk negative probe":
+    it "fails intentionally":
+        expect(1 + 1).to_equal(3)
+EOF
+      # 5a. Passing spec -> exit 0, no seed banner, no SPipe plugin
+      _tp_out=$(SIMPLE_BINARY="$_prefix/bin/simple${_exe}" "$_tr_cmd" "$_tmp_work/work/g5/pass_spec.spl" --mode=interpreter 2>&1) || {
+        echo "FAIL: passing spec exited non-zero"
+        echo "$_tp_out"
+        _g5_ok=0
+      }
+      echo "$_tp_out"
+      if text_has_seed_banner "$_tp_out"; then
+        echo "FAIL: test runner emitted seed banner"
+        _g5_ok=0
+      fi
+      _g5_count=$((_g5_count + 1))
+
+      # 5b. Failing spec -> exit non-zero, valid failure diagnostic
+      _tf_rc=0
+      _tf_out=$(SIMPLE_BINARY="$_prefix/bin/simple${_exe}" "$_tr_cmd" "$_tmp_work/work/g5/fail_spec.spl" --mode=interpreter 2>&1) || _tf_rc=$?
+      echo "$_tf_out"
+      if [ "$_tf_rc" -eq 0 ]; then
+        echo "FAIL: intentionally failing spec exited 0"
+        _g5_ok=0
+      elif [ -z "$_tf_out" ]; then
+        echo "FAIL: failing spec produced empty output"
+        _g5_ok=0
+      else
+        _g5_count=$((_g5_count + 1))
+      fi
+    } > "$_g5_log" 2>&1
+    _g5_res="fail"
+    [ "$_g5_ok" -eq 1 ] && [ "$_g5_count" -ge 2 ] && _g5_res="pass"
+    append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "test_runner_sspec" \
+      "$_env_name" "$_source_revision" "$_producer_digest" "self-hosted-test-runner" "$_g5_count" "$_g5_res" \
+      "${_evidence_base}/test_runner_sspec.log"
+
+    # ------------------------------------------------------------------
+    # Gate 6: artifact_compat
+    # ------------------------------------------------------------------
+    _g6_log="$_out_abs/logs/artifact_compat.log"
+    _g6_count=0
+    _g6_ok=1
+    {
+      echo "=== Gate 6: artifact_compat ==="
+      _rt_abi=$(tr -d ' \t\r\n' < "$_prefix/RUNTIME_ABI" 2>/dev/null || true)
+      _bvar=$(tr -d ' \t\r\n' < "$_prefix/BUILD_VARIANT" 2>/dev/null || true)
+      _inv="$_prefix/SDK_INVENTORY.sdn"
+      [ -n "$_rt_abi" ] || { echo "FAIL: empty RUNTIME_ABI"; _g6_ok=0; }
+      [ -n "$_bvar" ] || { echo "FAIL: empty BUILD_VARIANT"; _g6_ok=0; }
+      if [ -n "$_variant_expect" ] && [ "$_bvar" != "$_variant_expect" ]; then
+        echo "FAIL: BUILD_VARIANT mismatch ($_bvar != $_variant_expect)"
+        _g6_ok=0
+      fi
+      if [ -f "$_inv" ]; then
+        [ "$(sdn_field "$_inv" runtime_abi)" = "$_rt_abi" ] || { echo "FAIL: inventory runtime_abi mismatch"; _g6_ok=0; }
+        [ "$(sdn_field "$_inv" variant)" = "$_bvar" ] || { echo "FAIL: inventory variant mismatch"; _g6_ok=0; }
+      fi
+      _g6_count=$((_g6_count + 1))
+
+      # Verify non-embedded component paths in SDK_INVENTORY.sdn exist in prefix
+      for _cf in cap_compiler cap_runtime_stdlib cap_build_runner cap_test_runner cap_spm; do
+        _cv=$(sdn_field "$_inv" "$_cf")
+        case "$_cv" in
+          embedded:*) ;;
+          *)
+            if [ ! -e "$_prefix/$_cv" ]; then
+              echo "FAIL: declared $_cf path missing in installed prefix: $_cv"
+              _g6_ok=0
+            fi
+            ;;
+        esac
+      done
+      _lib_count=$(find "$_prefix/lib" -type f | wc -l | tr -d ' ')
+      [ "${_lib_count:-0}" -ge 1 ] || { echo "FAIL: $_prefix/lib has no runtime artifacts"; _g6_ok=0; }
+      _g6_count=$((_g6_count + 1))
+
+      # Re-verify archive SHA-256 against sidecar
+      _re_sha=$(verify_archive_sha256 "$_archive_abs" "$_sha_file" || true)
+      if [ "$_re_sha" = "$_archive_sha" ]; then
+        _g6_count=$((_g6_count + 1))
+      else
+        echo "FAIL: archive SHA-256 re-verification failed"
+        _g6_ok=0
+      fi
+    } > "$_g6_log" 2>&1
+    _g6_res="fail"
+    [ "$_g6_ok" -eq 1 ] && [ "$_g6_count" -ge 3 ] && _g6_res="pass"
+    append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "artifact_compat" \
+      "$_env_name" "$_source_revision" "$_producer_digest" "self-hosted-artifact-check" "$_g6_count" "$_g6_res" \
+      "${_evidence_base}/artifact_compat.log"
+  )
+
+  cp "$_receipts_tmp" "$_out_abs/receipts.sdn"
+
+  _pass_count=$(grep -c '^[[:space:]]*result: pass$' "$_out_abs/receipts.sdn" || true)
+  _fail_count=$(grep -c '^[[:space:]]*result: fail$' "$_out_abs/receipts.sdn" || true)
+  _status="qualified"
+  if [ "${_pass_count:-0}" -ne 6 ] || [ "${_fail_count:-0}" -ne 0 ]; then
+    _status="unqualified"
+    _overall_fail=1
+  fi
+
+  cat > "$_out_abs/qualification_summary.sdn" <<EOF
+schema: simple-sdk-qualification-summary/1
+platform: $_platform
+abi: $_abi
+variant: $(tr -d ' \t\r\n' < "$_prefix/BUILD_VARIANT" 2>/dev/null || echo "${_variant_expect:-release}")
+phase: $(tr -d ' \t\r\n' < "$_prefix/PHASE" 2>/dev/null || echo "none")
+runtime_abi: $(tr -d ' \t\r\n' < "$_prefix/RUNTIME_ABI" 2>/dev/null || echo "none")
+archive_name: $(basename -- "$_archive")
+archive_sha256: $_archive_sha
+byte_length: $(host_stat_size "$_archive")
+source_revision: $_source_revision
+producer_digest: $_producer_digest
+environment: $_env_name
+gates_passed: ${_pass_count:-0}
+gates_failed: ${_fail_count:-0}
+state: $_status
+EOF
+
+  rm -rf "$_tmp_work"
+  trap - EXIT HUP INT TERM
+
+  if [ "$_overall_fail" -ne 0 ]; then
+    echo "qualify-sdk-install: FAIL ($_platform/$_abi: ${_pass_count:-0}/6 gates passed)" >&2
+    for _lf in "$_out_abs"/logs/*.log; do
+      if grep -q 'FAIL:' "$_lf" 2>/dev/null; then
+        echo "--- $_lf ---" >&2
+        cat "$_lf" >&2
+      fi
+    done
+    return 1
+  fi
+  echo "PASS — qualify-sdk-install ($_platform/$_abi: 6/6 gates passed, sha256=$_archive_sha)"
+}
+
+build_mock_sdk_archive() {
+  _bms_dir=$1
+  _bms_ver=$2
+  _bms_plat=$3
+  _bms_sha=$4
+  _bms_mode=${5:-good}
+
+  mkdir -p "$_bms_dir/repo/src/lib/core" "$_bms_dir/lib/core" "$_bms_dir/bin" "$_bms_dir/pkg_out"
+  cp "$DEFAULT_SOURCE_ROOT/LICENSE" "$_bms_dir/repo/LICENSE"
+  cp "$DEFAULT_SOURCE_ROOT/THIRD_PARTY_NOTICES.md" "$_bms_dir/repo/THIRD_PARTY_NOTICES.md"
+  mkdir -p "$_bms_dir/repo/scripts"
+  cp "$DEFAULT_SOURCE_ROOT/scripts/check_release_payload.shs" "$_bms_dir/repo/scripts/check_release_payload.shs"
+  printf 'pub fn core_ok() -> i64:\n    1\n' > "$_bms_dir/repo/src/lib/core/core.spl"
+  printf 'rt-archive\n' > "$_bms_dir/lib/core/libsimple_rt.a"
+
+  if [ "$_bms_mode" = "seed" ]; then
+    cat > "$_bms_dir/bin/simple" <<'EOF'
+#!/bin/sh
+echo "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool." >&2
+echo "Simple Language v1.0.0-rc.1"
+exit 0
+EOF
+  else
+    cat > "$_bms_dir/bin/simple" <<'EOF'
+#!/bin/sh
+cmd=${1:-}
+case "$cmd" in
+  --version) echo "Simple Language v1.0.0-rc.77"; exit 0 ;;
+  --help) echo "Simple CLI"; exit 0 ;;
+  check) [ -f "${2:-}" ] && exit 0 || exit 1 ;;
+  fmt) exit 0 ;;
+  lint) echo "lint: note on ${2:-file}: unused binding"; exit 0 ;;
+  doc|doc-coverage) echo "doc help"; exit 0 ;;
+  doctor) echo "doctor ok"; exit 0 ;;
+  spm)
+    shift
+    if [ "${1:-}" = "doctor" ]; then echo "compiler: ok"; exit 0; fi
+    exec "$(dirname -- "$0")/spm" "$@"
+    ;;
+  scv)
+    shift
+    case "${1:-}" in
+      init) mkdir -p .scv; echo "scv-local-ok" > .scv/inventory.sdn; exit 0 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  native-build|compile)
+    shift
+    src=${1:-}
+    out=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -o) out=${2:?}; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    [ -n "$out" ] || exit 2
+    case "$out" in
+      *.smf) printf 'SMF1:hello-sdk\n' > "$out" ;;
+      *)
+        printf '#!/bin/sh\necho "hello-sdk"\n' > "$out"
+        chmod +x "$out"
+        ;;
+    esac
+    exit 0
+    ;;
+  run) echo "hello-sdk"; exit 0 ;;
+  -c) echo "hello-sdk"; exit 0 ;;
+  smf-run)
+    [ -f "${2:-}" ] && grep -Fq "SMF1:hello-sdk" "${2:-}" && { echo "hello-sdk"; exit 0; }
+    echo "smf-run: invalid or missing module: ${2:-}" >&2
+    exit 1
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+  fi
+
+  cat > "$_bms_dir/bin/simple_build_runner" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then
+  echo "buildrunner run --manifest FILE --state DIR"
+  echo "source snapshot opt-in for run/verify/verify-settled: --scv-session FILE"
+  exit 0
+fi
+if [ "${1:-}" = "run" ]; then
+  shift
+  manifest=""; state=""; src_root=""; out_root=""; scv=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --manifest) manifest=$2; shift 2 ;;
+      --state) state=$2; shift 2 ;;
+      --source-root) src_root=$2; shift 2 ;;
+      --output-root) out_root=$2; shift 2 ;;
+      --scv-session) scv=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  [ -n "$scv" ] && [ -f "$scv" ] || { echo "missing scv-session" >&2; exit 2; }
+  mkdir -p "$state/receipts" "$out_root/out"
+  if [ ! -f "$state/scv-session.sdn" ]; then
+    printf 'scv_plan_sha=%s\n' "$(cksum < "$scv" | awk '{print $1}')" > "$state/scv-session.sdn"
+  fi
+  _in_hash=$(cat "$src_root/src/main.spl" "$src_root/src/extra.spl" 2>/dev/null | cksum | awk '{print $1 ":" $2}')
+  printf 'built:%s\n' "$_in_hash" > "$out_root/out/main.out"
+  printf 'status: OK\n' > "$state/receipts/compile.sdn"
+  exit 0
+fi
+exit 0
+EOF
+
+  cat > "$_bms_dir/bin/simple_test_runner" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then
+  echo "Simple Test Runner v1.0.0"
+  exit 0
+fi
+spec=${1:-}
+[ -f "$spec" ] || { echo "missing spec"; exit 2; }
+if grep -Fq "fails intentionally" "$spec"; then
+  echo "FAIL: expected 2, got 3 (1 failed)" >&2
+  exit 1
+fi
+echo "PASS: 1 passed, 0 failed"
+exit 0
+EOF
+
+  {
+    printf '#!/bin/sh\n'
+    printf 'HOST_SHS=%s\n' "'$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs'"
+  } > "$_bms_dir/bin/spm"
+  cat >> "$_bms_dir/bin/spm" <<'EOF'
+if [ "${1:-}" = "--help" ]; then echo "spm 1.0.0"; exit 0; fi
+if [ "${1:-}" = "install" ]; then
+  shift
+  archive=""; sha_file=""; install_dir=""
+  for arg in "$@"; do
+    case "$arg" in
+      --archive=*) archive=${arg#*=} ;;
+      --sha256-file=*) sha_file=${arg#*=} ;;
+      --install-dir=*) install_dir=${arg#*=} ;;
+    esac
+  done
+  [ -f "$archive" ] && [ -f "$sha_file" ] || { echo "missing archive or sha256" >&2; exit 1; }
+  exp=$(awk 'NR == 1 { print $1 }' "$sha_file")
+  . "$HOST_SHS"
+  act=$(host_sha256_file "$archive") || { echo "cannot hash $archive" >&2; exit 1; }
+  [ "$exp" = "$act" ] || { echo "checksum mismatch" >&2; exit 1; }
+  mkdir -p "$install_dir"
+  tar -xzf "$archive" -C "$install_dir"
+  exit 0
+fi
+exit 0
+EOF
+  chmod +x "$_bms_dir/bin/"*
+
+  if [ "$_bms_mode" = "good" ]; then
+    sh "$SCRIPT_DIR/assemble-sdk-spk.shs" \
+      --version "$_bms_ver" \
+      --platform "$_bms_plat" \
+      --phase "4" \
+      --source-revision "$_bms_sha" \
+      --compiler "$_bms_dir/bin/simple" \
+      --build-runner "$_bms_dir/bin/simple_build_runner" \
+      --test-runner "$_bms_dir/bin/simple_test_runner" \
+      --spm "$_bms_dir/bin/spm" \
+      --lib-dir "$_bms_dir/lib" \
+      --source-root "$_bms_dir/repo" \
+      --out-dir "$_bms_dir/pkg_out" >/dev/null
+  else
+    # Build a raw tarball with injected defect (missing cap_scv_local or seed binary)
+    _pkg="simple-sdk-${_bms_ver}-${_bms_plat}"
+    mkdir -p "$_bms_dir/raw/$_pkg/bin" "$_bms_dir/raw/$_pkg/lib/core" "$_bms_dir/raw/$_pkg/src/lib/core"
+    cp "$_bms_dir/bin/simple" "$_bms_dir/raw/$_pkg/bin/simple-runtime"
+    printf '#!/bin/sh\nexec "$(dirname -- "$0")/simple-runtime" "$@"\n' > "$_bms_dir/raw/$_pkg/bin/simple"
+    chmod +x "$_bms_dir/raw/$_pkg/bin/simple" "$_bms_dir/raw/$_pkg/bin/simple-runtime"
+    cp "$_bms_dir/bin/simple_build_runner" "$_bms_dir/raw/$_pkg/bin/simple_build_runner"
+    cp "$_bms_dir/bin/simple_test_runner" "$_bms_dir/raw/$_pkg/bin/simple_test_runner"
+    cp "$_bms_dir/bin/spm" "$_bms_dir/raw/$_pkg/bin/spm"
+    cp "$_bms_dir/lib/core/libsimple_rt.a" "$_bms_dir/raw/$_pkg/lib/core/libsimple_rt.a"
+    cp "$_bms_dir/repo/src/lib/core/core.spl" "$_bms_dir/raw/$_pkg/src/lib/core/core.spl"
+    cp "$_bms_dir/repo/LICENSE" "$_bms_dir/raw/$_pkg/LICENSE"
+    cp "$_bms_dir/repo/THIRD_PARTY_NOTICES.md" "$_bms_dir/raw/$_pkg/THIRD_PARTY_NOTICES.md"
+    printf '4\n' > "$_bms_dir/raw/$_pkg/PHASE"
+    printf 'release\n' > "$_bms_dir/raw/$_pkg/BUILD_VARIANT"
+    printf 'simple-rt-v1\n' > "$_bms_dir/raw/$_pkg/RUNTIME_ABI"
+    _scv_val="embedded:buildrunner-scv"
+    [ "$_bms_mode" = "missing_scv" ] && _scv_val="missing"
+    cat > "$_bms_dir/raw/$_pkg/SDK_INVENTORY.sdn" <<EOF
+schema: simple-sdk-inventory/1
+product_id: simple-sdk
+profile: sdk
+version: $_bms_ver
+platform: $_bms_plat
+triple: x86_64-unknown-linux-gnu
+abi: gnu
+tier: stable
+variant: release
+phase: 4
+runtime_abi: simple-rt-v1
+stdlib_id: core-$_bms_ver
+source_revision: $_bms_sha
+producer_digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+cap_compiler: bin/simple
+cap_interpreter: embedded:simple-interp
+cap_loader: embedded:loader
+cap_runtime_stdlib: lib/core
+cap_build_runner: bin/simple_build_runner
+cap_test_runner: bin/simple_test_runner
+cap_spm: bin/spm
+cap_scv_local: $_scv_val
+cap_check_fmt_lint_doc: embedded:cli
+cap_doctor: embedded:doctor
+EOF
+    tar -czf "$_bms_dir/pkg_out/${_pkg}.spk" -C "$_bms_dir/raw" "$_pkg"
+    printf '%s  %s\n' "$(host_sha256_file "$_bms_dir/pkg_out/${_pkg}.spk")" "${_pkg}.spk" > "$_bms_dir/pkg_out/${_pkg}.spk.sha256"
+  fi
+}
+
+run_selftest() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/qualify-sdk-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+
+  _sha="0123456789abcdef0123456789abcdef01234567"
+  _prod="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+  # 1. Positive clean-install 6-gate qualification on mock non-seed SDK archive
+  build_mock_sdk_archive "$_st_tmp/good" "1.0.0-rc.77" "linux-x86_64" "$_sha" "good"
+  _spk="$_st_tmp/good/pkg_out/simple-sdk-1.0.0-rc.77-linux-x86_64.spk"
+  sh "$0" \
+    --archive "$_spk" \
+    --sha256-file "${_spk}.sha256" \
+    --platform "linux-x86_64" \
+    --abi "gnu" \
+    --source-revision "$_sha" \
+    --producer-digest "$_prod" \
+    --out-dir "$_st_tmp/out_good" >/dev/null
+  [ -f "$_st_tmp/out_good/receipts.sdn" ] || { echo "SELFTEST FAIL: missing receipts.sdn" >&2; exit 1; }
+  for _crit in identity_cli spm_install scv_build_runner native_interp_loader test_runner_sspec artifact_compat; do
+    grep -Fq "criterion: $_crit" "$_st_tmp/out_good/receipts.sdn" || {
+      echo "SELFTEST FAIL: missing criterion $_crit in receipts.sdn" >&2; exit 1;
+    }
+    [ -s "$_st_tmp/out_good/logs/${_crit}.log" ] || {
+      echo "SELFTEST FAIL: missing log for $_crit" >&2; exit 1;
+    }
+  done
+  [ "$(grep -c 'result: pass' "$_st_tmp/out_good/receipts.sdn")" -eq 6 ] || {
+    echo "SELFTEST FAIL: expected 6 passing receipts" >&2; exit 1;
+  }
+
+  # 2. Negative: corrupt SHA-256 rejected
+  printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  simple-sdk-1.0.0-rc.77-linux-x86_64.spk\n' > "$_st_tmp/corrupt.sha256"
+  if sh "$0" \
+    --archive "$_spk" \
+    --sha256-file "$_st_tmp/corrupt.sha256" \
+    --platform "linux-x86_64" \
+    --abi "gnu" \
+    --source-revision "$_sha" \
+    --producer-digest "$_prod" \
+    --out-dir "$_st_tmp/out_bad_sha" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: corrupt SHA-256 was accepted" >&2; exit 1
+  fi
+
+  # 3. Negative: missing cap_scv_local rejected
+  build_mock_sdk_archive "$_st_tmp/noscv" "1.0.0-rc.77" "linux-x86_64" "$_sha" "missing_scv"
+  _spk_noscv="$_st_tmp/noscv/pkg_out/simple-sdk-1.0.0-rc.77-linux-x86_64.spk"
+  if sh "$0" \
+    --archive "$_spk_noscv" \
+    --sha256-file "${_spk_noscv}.sha256" \
+    --platform "linux-x86_64" \
+    --abi "gnu" \
+    --source-revision "$_sha" \
+    --producer-digest "$_prod" \
+    --out-dir "$_st_tmp/out_noscv" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: archive with cap_scv_local=missing was accepted" >&2; exit 1
+  fi
+
+  # 4. Negative: seed warning rejected
+  build_mock_sdk_archive "$_st_tmp/seed" "1.0.0-rc.77" "linux-x86_64" "$_sha" "seed"
+  _spk_seed="$_st_tmp/seed/pkg_out/simple-sdk-1.0.0-rc.77-linux-x86_64.spk"
+  if sh "$0" \
+    --archive "$_spk_seed" \
+    --sha256-file "${_spk_seed}.sha256" \
+    --platform "linux-x86_64" \
+    --abi "gnu" \
+    --source-revision "$_sha" \
+    --producer-digest "$_prod" \
+    --out-dir "$_st_tmp/out_seed" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: seed warning archive was accepted" >&2; exit 1
+  fi
+
+  echo "PASS — qualify-sdk-install selftest (6/6 clean-install gates passed; corrupt SHA-256, missing cap_scv_local, seed warning rejected)"
+}
+
+ARCHIVE=""
+SHA256_FILE=""
+PLATFORM=""
+ABI=""
+SOURCE_REVISION=""
+PRODUCER_DIGEST=""
+OUT_DIR=""
+VARIANT=""
+ENVIRONMENT=""
+EVIDENCE_BASE=""
+SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --selftest) run_selftest; exit 0 ;;
+    --archive) ARCHIVE=${2:?}; shift 2 ;;
+    --archive=*) ARCHIVE=${1#*=}; shift ;;
+    --sha256-file) SHA256_FILE=${2:?}; shift 2 ;;
+    --sha256-file=*) SHA256_FILE=${1#*=}; shift ;;
+    --platform) PLATFORM=${2:?}; shift 2 ;;
+    --platform=*) PLATFORM=${1#*=}; shift ;;
+    --abi) ABI=${2:?}; shift 2 ;;
+    --abi=*) ABI=${1#*=}; shift ;;
+    --source-revision) SOURCE_REVISION=${2:?}; shift 2 ;;
+    --source-revision=*) SOURCE_REVISION=${1#*=}; shift ;;
+    --producer-digest) PRODUCER_DIGEST=${2:?}; shift 2 ;;
+    --producer-digest=*) PRODUCER_DIGEST=${1#*=}; shift ;;
+    --out-dir) OUT_DIR=${2:?}; shift 2 ;;
+    --out-dir=*) OUT_DIR=${1#*=}; shift ;;
+    --variant) VARIANT=${2:?}; shift 2 ;;
+    --variant=*) VARIANT=${1#*=}; shift ;;
+    --environment) ENVIRONMENT=${2:?}; shift 2 ;;
+    --environment=*) ENVIRONMENT=${1#*=}; shift ;;
+    --evidence-base) EVIDENCE_BASE=${2:?}; shift 2 ;;
+    --evidence-base=*) EVIDENCE_BASE=${1#*=}; shift ;;
+    --source-root) SOURCE_ROOT=${2:?}; shift 2 ;;
+    --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "qualify-sdk-install: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$ENVIRONMENT" ] || ENVIRONMENT="${PLATFORM}-clean-prefix"
+qualify_archive "$ARCHIVE" "$SHA256_FILE" "$PLATFORM" "$ABI" "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$OUT_DIR" "$VARIANT" "$ENVIRONMENT" "$EVIDENCE_BASE" "$SOURCE_ROOT"

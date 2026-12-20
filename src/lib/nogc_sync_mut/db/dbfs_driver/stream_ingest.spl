@@ -1,0 +1,222 @@
+# DBFS bounded, staged, atomic streaming ingest.
+#
+# A session stages bytes in a private DBFS inode (`/.dbfs-ingest/<session>`),
+# accepts strictly sequential bounded chunks, and publishes by one atomic
+# rename onto the target path only after the exact size and SHA-256 were
+# verified by re-reading the staged inode in bounded chunks. Abort unlinks the
+# staging inode. The target path is never visible with partial content.
+#
+# `expected_sha256` is compared as-is and must be lower-case hex.
+#
+# Like namespace_io, public methods acquire the shared namespace/device owner
+# exactly once; `_locked` methods never reacquire it.
+
+use nogc_sync_mut.db.dbfs_driver.dbfs_driver.{
+    DbFsDriver, DbFsKind, _dbfs_inodes, _dbfs_canonical_path, _find_inode_idx_locked
+}
+use nogc_sync_mut.db.dbfs_driver.namespace_io.{_namespace_finish}
+use nogc_sync_mut.db.dbfs_driver.device_commit_owner.{dbfs_owner_transaction_begin}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.types.{FileHandle, Path, OpenFlags}
+
+val DBFS_STREAM_INGEST_CAPACITY: i32 = 64
+val DBFS_STREAM_INGEST_MAX_CHUNK_BYTES: i64 = 65536
+val DBFS_STREAM_INGEST_STAGE_DIR: text = "/.dbfs-ingest"
+
+struct DbfsStreamIngestLease:
+    inst_id: i64
+    session_id: u64
+
+struct DbfsStreamIngestReceipt:
+    object_size: i64
+    written: i64
+    sha256: text
+
+struct DbfsIngestSession:
+    inst_id: i64
+    session_id: u64
+    stage_path: text
+    target_path: text
+    handle: FileHandle
+    expected_size: i64
+    written: i64
+
+# Session ids are never reused, so a finished or aborted lease stays stale.
+var _dbfs_ingest_sessions: [DbfsIngestSession] = []
+var _dbfs_next_ingest_session: u64 = 1u64
+
+fn _find_ingest_session_idx(inst_id: i64, lease: DbfsStreamIngestLease) -> i32:
+    # A lease is honoured only by the driver instance that issued it.
+    if lease.inst_id != inst_id:
+        return -1
+    var i: i32 = 0
+    while i < _dbfs_ingest_sessions.len() as i32:
+        val session = _dbfs_ingest_sessions[i]
+        if session.inst_id == lease.inst_id and session.session_id == lease.session_id:
+            return i
+        i = i + 1
+    -1
+
+fn _count_ingest_sessions(inst_id: i64) -> i32:
+    var count: i32 = 0
+    for session in _dbfs_ingest_sessions:
+        if session.inst_id == inst_id:
+            count = count + 1
+    count
+
+impl DbFsDriver:
+    fn _stream_ingest_begin_locked(
+        target: text, expected_size: i64
+    ) -> Result<DbfsStreamIngestLease, FsError>:
+        if expected_size < 0 or target == "" or target == "/":
+            return Err(FsError.InvalidArg)
+        val target_path = _dbfs_canonical_path(target)
+        if target_path == DBFS_STREAM_INGEST_STAGE_DIR or
+                target_path.starts_with(DBFS_STREAM_INGEST_STAGE_DIR + "/"):
+            return Err(FsError.InvalidArg)
+        val existing = _find_inode_idx_locked(self.inst_id, target_path)
+        if existing >= 0 and _dbfs_inodes[existing].kind == DbFsKind.Dir:
+            return Err(FsError.InvalidArg)
+        if _count_ingest_sessions(self.inst_id) >= DBFS_STREAM_INGEST_CAPACITY:
+            return Err(FsError.TooLarge)
+        # The id counter is process-local, so a staging inode persisted by an
+        # earlier run can collide: skip past it, bounded, then fail closed.
+        var session_id: u64 = 0u64
+        var stage_path = ""
+        var staged: Option<FileHandle> = None
+        var attempt: i32 = 0
+        while attempt < DBFS_STREAM_INGEST_CAPACITY and staged.is_none():
+            session_id = _dbfs_next_ingest_session
+            if session_id == 0xFFFFFFFFFFFFFFFFu64:
+                return Err(FsError.TooLarge)
+            _dbfs_next_ingest_session = session_id + 1u64
+            stage_path = DBFS_STREAM_INGEST_STAGE_DIR + "/" + session_id.to_text()
+            match self._open_path_locked(
+                    Path(raw: stage_path), OpenFlags.create_write().with_excl()):
+                Ok(opened): staged = Some(opened)
+                Err(FsError.AlreadyExists): attempt = attempt + 1
+                Err(error): return Err(error)
+        if staged.is_none():
+            return Err(FsError.AlreadyExists)
+        val handle = staged.unwrap()
+        _dbfs_ingest_sessions.push(DbfsIngestSession(
+            inst_id: self.inst_id, session_id: session_id,
+            stage_path: stage_path, target_path: target_path,
+            handle: handle, expected_size: expected_size, written: 0))
+        Ok(DbfsStreamIngestLease(inst_id: self.inst_id, session_id: session_id))
+
+    fn _stream_ingest_append_locked(
+        lease: DbfsStreamIngestLease, offset: i64, bytes: [u8]
+    ) -> Result<i64, FsError>:
+        val idx = _find_ingest_session_idx(self.inst_id, lease)
+        if idx < 0:
+            return Err(FsError.StaleHandle)
+        val session = _dbfs_ingest_sessions[idx]
+        val length = bytes.len() as i64
+        if offset != session.written or length > DBFS_STREAM_INGEST_MAX_CHUNK_BYTES:
+            return Err(FsError.InvalidArg)
+        if length > session.expected_size - session.written:
+            return Err(FsError.InvalidArg)
+        if length == 0:
+            return Ok(0)
+        val wrote = match self._pwrite_bytes_handle_locked(session.handle, offset, bytes):
+            Ok(count): count
+            Err(error): return Err(error)
+        _dbfs_ingest_sessions[idx] = DbfsIngestSession(
+            inst_id: session.inst_id, session_id: session.session_id,
+            stage_path: session.stage_path, target_path: session.target_path,
+            handle: session.handle, expected_size: session.expected_size,
+            written: session.written + wrote)
+        Ok(wrote)
+
+    fn _stream_ingest_staged_sha256_locked(session: DbfsIngestSession) -> Result<text, FsError>:
+        val hasher = sha256_stream_v1_new()
+        var offset: i64 = 0
+        while offset < session.written:
+            val remaining = session.written - offset
+            val want = if remaining < DBFS_STREAM_INGEST_MAX_CHUNK_BYTES:
+                remaining
+            else:
+                DBFS_STREAM_INGEST_MAX_CHUNK_BYTES
+            val chunk = match self._pread_bytes_handle_locked(session.handle, offset, want):
+                Ok(read): read
+                Err(error): return Err(error)
+            if chunk.len() as i64 != want or not hasher.update(chunk):
+                return Err(FsError.Corrupt)
+            offset = offset + want
+        match hasher.finish_hex():
+            Some(hex): Ok(hex)
+            None: Err(FsError.Corrupt)
+
+    fn _stream_ingest_finish_locked(
+        lease: DbfsStreamIngestLease, expected_sha256: text
+    ) -> Result<DbfsStreamIngestReceipt, FsError>:
+        val idx = _find_ingest_session_idx(self.inst_id, lease)
+        if idx < 0:
+            return Err(FsError.StaleHandle)
+        val session = _dbfs_ingest_sessions[idx]
+        if session.written != session.expected_size:
+            return Err(FsError.InvalidArg)
+        val staged_idx = _find_inode_idx_locked(self.inst_id, session.stage_path)
+        if staged_idx < 0 or _dbfs_inodes[staged_idx].size != session.expected_size:
+            return Err(FsError.Corrupt)
+        val actual = match self._stream_ingest_staged_sha256_locked(session):
+            Ok(hex): hex
+            Err(error): return Err(error)
+        # A mismatch publishes nothing and leaves the session open for abort.
+        if actual != expected_sha256:
+            return Err(FsError.Corrupt)
+        # A directory may have appeared at the target since begin.
+        val target_idx = _find_inode_idx_locked(self.inst_id, session.target_path)
+        if target_idx >= 0 and _dbfs_inodes[target_idx].kind == DbFsKind.Dir:
+            return Err(FsError.InvalidArg)
+        val renamed = self._rename_path_locked(session.stage_path, session.target_path)
+        if renamed.is_err():
+            return Err(renamed.unwrap_err())
+        _dbfs_ingest_sessions.remove(idx)
+        # Published: a failed descriptor close cannot un-publish the object.
+        match self._close_handle_locked(session.handle):
+            Ok(_): ()
+            Err(_): ()
+        Ok(DbfsStreamIngestReceipt(
+            object_size: session.expected_size, written: session.written, sha256: actual))
+
+    fn _stream_ingest_abort_locked(lease: DbfsStreamIngestLease) -> Result<bool, FsError>:
+        val idx = _find_ingest_session_idx(self.inst_id, lease)
+        if idx < 0:
+            return Err(FsError.StaleHandle)
+        val session = _dbfs_ingest_sessions[idx]
+        match self._close_handle_locked(session.handle):
+            Ok(_): ()
+            Err(error): return Err(error)
+        val unlinked = self._unlink_path_locked(session.stage_path)
+        if unlinked.is_err():
+            return Err(unlinked.unwrap_err())
+        _dbfs_ingest_sessions.remove(idx)
+        Ok(true)
+
+    fn stream_ingest_begin(
+        target: text, expected_size: i64
+    ) -> Result<DbfsStreamIngestLease, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._stream_ingest_begin_locked(target, expected_size))
+
+    fn stream_ingest_append(
+        lease: DbfsStreamIngestLease, offset: i64, bytes: [u8]
+    ) -> Result<i64, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._stream_ingest_append_locked(lease, offset, bytes))
+
+    fn stream_ingest_finish(
+        lease: DbfsStreamIngestLease, expected_sha256: text
+    ) -> Result<DbfsStreamIngestReceipt, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._stream_ingest_finish_locked(lease, expected_sha256))
+
+    fn stream_ingest_abort(lease: DbfsStreamIngestLease) -> Result<bool, FsError>:
+        if not dbfs_owner_transaction_begin(): return Err(FsError.Unsupported)
+        _namespace_finish(self._stream_ingest_abort_locked(lease))
+
+export DBFS_STREAM_INGEST_CAPACITY, DBFS_STREAM_INGEST_MAX_CHUNK_BYTES
+export DbfsStreamIngestLease, DbfsStreamIngestReceipt

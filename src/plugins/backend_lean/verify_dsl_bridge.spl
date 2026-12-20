@@ -1,0 +1,75 @@
+# Lean Proof Binding & Canonical Proposition Audit Bridge (M5b, LEAN-01..04)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §8
+# Binds VerifyUnitIr theorems & model safety obligations to exact elaborated proposition
+# identities (not display names), audits transitive sorry/admit/native assumptions, and
+# preserves FormalStatus boundaries (model proof != source/backend/artifact refinement).
+
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.assurance.formal_status.{FormalStatus}
+use std.common.verification.transition_ir.{VerifyUnitIr, TheoremIr, TransitionModelIr}
+
+struct LeanObligationUnit:
+    obligation_name: text
+    canonical_proposition: text
+    proposition_digest: text
+    lean_source: text
+    source_span: text
+
+struct LeanProofAuditInput:
+    expected_proposition_digest: text
+    elaborated_proposition_digest: text
+    transitive_sorry_count: i64
+    unapproved_native_axioms: [text]
+    has_source_refinement_proof: bool
+    has_backend_refinement_proof: bool
+    has_artifact_closure: bool
+
+struct LeanProofQualification:
+    qualified: bool
+    resulting_status: FormalStatus
+    reasons: [text]
+
+fn lower_theorem_to_lean_obligation(thm: TheoremIr) -> LeanObligationUnit:
+    val prop = "(" + thm.params.join(", ") + ") : " + thm.body_expr.replace("==", "=")
+    val prop_digest = sha256_text(thm.name + "|" + prop + "|" + thm.numeric_mode.name())
+    val lean_src = "theorem " + thm.name + " " + prop + " := by\n  sorry -- proof body bound separately\n"
+    LeanObligationUnit(
+        obligation_name: thm.name,
+        canonical_proposition: prop,
+        proposition_digest: prop_digest,
+        lean_source: lean_src,
+        source_span: thm.source_span
+    )
+
+fn lower_model_safety_to_lean_obligations(model: TransitionModelIr) -> [LeanObligationUnit]:
+    """Generate Init + Preservation proof obligations for every declared state invariant."""
+    var out: [LeanObligationUnit] = []
+    for inv in model.invariants:
+        val prop = "Init -> " + inv.expr + " /\\ (Next -> " + inv.expr + "')"
+        val digest = sha256_text(model.name + "." + inv.name + "|" + prop)
+        val src = "-- Obligation for " + model.name + "." + inv.name + "\n-- " + prop + "\n"
+        out.push(LeanObligationUnit(model.name + "." + inv.name, prop, digest, src, model.name))
+    out
+
+fn qualify_lean_proof_audit(audit: LeanProofAuditInput) -> LeanProofQualification:
+    """LEAN-02/03/04: validate exact proposition digest, transitive holes/axioms, and status rank."""
+    var reasons: [text] = []
+    if audit.expected_proposition_digest == "" or audit.elaborated_proposition_digest != audit.expected_proposition_digest:
+        reasons.push("LEAN-02: elaborated proposition/definitions digest mismatch despite theorem name")
+    if audit.transitive_sorry_count > 0:
+        reasons.push("LEAN-03: transitive sorry/admitted proof hole detected")
+    if not audit.unapproved_native_axioms.is_empty():
+        reasons.push("LEAN-03: unapproved native/axiom assumption: " + audit.unapproved_native_axioms.join(", "))
+
+    if not reasons.is_empty():
+        return LeanProofQualification(false, FormalStatus.Failed, reasons)
+
+    # LEAN-04: model proof alone stops at ModelProven; promotion requires explicit refinement & artifact closure.
+    if audit.has_source_refinement_proof and audit.has_backend_refinement_proof and audit.has_artifact_closure:
+        return LeanProofQualification(true, FormalStatus.ArtifactVerified, [])
+    if audit.has_source_refinement_proof and audit.has_backend_refinement_proof:
+        return LeanProofQualification(true, FormalStatus.BackendRefined, [])
+    if audit.has_source_refinement_proof:
+        return LeanProofQualification(true, FormalStatus.SourceRefined, [])
+    LeanProofQualification(true, FormalStatus.ModelProven, [])

@@ -1,0 +1,60 @@
+"""
+# Unknown pointcut atom forms fail closed
+
+Reproducer and prevention for
+doc/08_tracking/bug/aspect_match_shard_unknown_atom_fail_open_2026-11-28.md:
+a `supported` selector carrying an atom form the evaluator does not know used
+to yield an empty shard with `complete = true`, which the cache admitted as
+"matches nothing, proven".
+"""
+
+use std.spec.*
+use compiler.common.cache_contract.aspect_match_shard_v1.{
+    JoinPointFactV1, DirectoryJoinPointFactsV1, PointcutSelectorV1, PointcutSelNodeV1,
+    directory_join_point_facts_v1, pointcut_selector_parse_v1,
+    pointcut_match_cache_new_v1, pointcut_match_cache_acquire_v1,
+    pointcut_match_shard_compute_v1, pointcut_match_universe_v1}
+
+fn facts() -> DirectoryJoinPointFactsV1:
+    directory_join_point_facts_v1("a", ["a/x.spl"],
+        [JoinPointFactV1(id: "a/x.spl::foo", kind: "forward", symbol: "foo", attrs: ["logged"],
+            owner_file: "a/x.spl", base_body_digest: "b1")], [], true)
+
+fn atom(form: text) -> PointcutSelNodeV1:
+    PointcutSelNodeV1(op: "atom", form: form, operand: "m", left: -1, right: -1)
+
+fn hand_built(nodes: [PointcutSelNodeV1], root: i64) -> PointcutSelectorV1:
+    val known = pointcut_selector_parse_v1("attr(logged)")
+    PointcutSelectorV1(source: "mystery", form: "expr", operand: "m", supported: true,
+        nodes: nodes, root: root, needs_universe: false, selector_digest: known.selector_digest)
+
+describe "unknown pointcut atom form":
+    it "does not report a complete shard or admit it to the cache":
+        val sel = hand_built([atom("mystery")], 0)
+        val shard = pointcut_match_shard_compute_v1(sel, facts())
+        expect(shard.complete).to_equal(false)
+        expect(shard.sorted_matching_ids).to_equal([])
+        val got = pointcut_match_cache_acquire_v1(pointcut_match_cache_new_v1(), sel, facts())
+        expect(got.cacheable).to_equal(false)
+        expect(got.cache.computations).to_equal(0)
+
+    it "does not turn into a match-everything selector under negation":
+        val negated = PointcutSelNodeV1(op: "not", form: "", operand: "", left: 0, right: -1)
+        val sel = hand_built([atom("mystery"), negated], 1)
+        val shard = pointcut_match_shard_compute_v1(sel, facts())
+        expect(shard.complete).to_equal(false)
+        expect(shard.sorted_matching_ids).to_equal([])
+
+    it "reports the selector as unsupported across a directory universe":
+        val r = pointcut_match_universe_v1(hand_built([atom("mystery")], 0), [facts()], true)
+        expect(r.complete).to_equal(false)
+        expect(r.reason).to_equal("unsupported-selector")
+
+    it "keeps every parser-produced form complete and cacheable":
+        for source in ["execution(foo)", "execution(f*)", "attr(logged)", "within(a)",
+                "within(a.*)", "!attr(logged) | execution(foo) & within(a)"]:
+            val sel = pointcut_selector_parse_v1(source)
+            expect(sel.supported).to_equal(true)
+            val got = pointcut_match_cache_acquire_v1(pointcut_match_cache_new_v1(), sel, facts())
+            expect(got.shard.complete).to_equal(true)
+            expect(got.cacheable).to_equal(true)

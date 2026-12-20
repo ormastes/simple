@@ -1,0 +1,93 @@
+#![allow(primitive_api)] # Android safe-area insets and DPI helpers operate on pixel/DPI integers
+# Pure Android WindowInsets, DPI Scale & FormFactor Helpers
+#
+# Computes safe viewport bounds (respecting status bar, display cutout,
+# navigation bars, and IME overlap), density-to-permille / integer device
+# scaling factors, and density-independent Phone/Tablet classification.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.android.types.{
+    AndroidDisplayMetrics,
+    AndroidWindowInsets
+}
+use common.ui.form_factor.{
+    FormFactorProfile,
+    compute_form_factor
+}
+use common.ui.viewport.{new_viewport}
+
+# Baseline Android mdpi density (160 dpi = 1.0x = 1000 permille) and 48dp touch target.
+pub val ANDROID_MDPI_DPI: i64 = 160
+pub val ANDROID_MIN_SCALE_PERMILLE: i64 = 1000
+pub val ANDROID_MIN_TOUCH_DP: i64 = 48
+
+# ============================================================================
+# Safe Viewport Contract
+# ============================================================================
+
+pub struct AndroidSafeViewport:
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+    scale_permille: i64
+    device_scale_int: i64
+    min_touch_dp: i64
+    ime_active: bool
+
+fn _max_i64(a: i64, b: i64) -> i64:
+    if a >= b: a else: b
+
+fn _clamp_nonneg(v: i64) -> i64:
+    if v > 0: v else: 0
+
+# ============================================================================
+# DPI & Form Factor Helpers
+# ============================================================================
+
+pub fn density_to_scale_permille(density_dpi: i64) -> i64:
+    """Convert Android density_dpi to integer permille scale (minimum clamped to 1000)."""
+    if density_dpi <= 0:
+        return ANDROID_MIN_SCALE_PERMILLE
+    val scaled = (density_dpi * 1000) / ANDROID_MDPI_DPI
+    if scaled < ANDROID_MIN_SCALE_PERMILLE:
+        return ANDROID_MIN_SCALE_PERMILLE
+    scaled
+
+pub fn density_to_integer_device_scale(density_dpi: i64) -> i64:
+    """Convert Android density_dpi to integer device scale k >= 1 for DrawIR device scaling."""
+    val permille = density_to_scale_permille(density_dpi)
+    val rounded = (permille + 500) / 1000
+    if rounded < 1: 1 else: rounded
+
+pub fn android_form_factor(metrics: AndroidDisplayMetrics) -> FormFactorProfile:
+    """Compute density-independent FormFactorProfile (>= 600dp shortest side -> Tablet, else Phone)."""
+    val scale_permille = density_to_scale_permille(metrics.density_dpi)
+    val dp_w = _clamp_nonneg((metrics.width_px * 1000) / scale_permille)
+    val dp_h = _clamp_nonneg((metrics.height_px * 1000) / scale_permille)
+    val vp = new_viewport(dp_w as i32, dp_h as i32, "android")
+    compute_form_factor(vp, "android", true, scale_permille as i32)
+
+pub fn compute_safe_viewport(metrics: AndroidDisplayMetrics, insets: AndroidWindowInsets) -> AndroidSafeViewport:
+    """Compute safe content viewport after applying system bars, cutout, and IME insets."""
+    val left_inset = _clamp_nonneg(insets.left)
+    val right_inset = _clamp_nonneg(insets.right)
+    val top_inset = _clamp_nonneg(_max_i64(insets.top, insets.cutout_top))
+    val bottom_inset = _clamp_nonneg(_max_i64(insets.bottom, insets.ime_bottom))
+    val width = _clamp_nonneg(metrics.width_px - left_inset - right_inset)
+    val height = _clamp_nonneg(metrics.height_px - top_inset - bottom_inset)
+    val scale_permille = density_to_scale_permille(metrics.density_dpi)
+    val device_scale_int = density_to_integer_device_scale(metrics.density_dpi)
+    val min_touch_dp = ANDROID_MIN_TOUCH_DP
+    val ime_active = insets.ime_bottom > insets.bottom
+    AndroidSafeViewport(
+        x: left_inset,
+        y: top_inset,
+        width: width,
+        height: height,
+        scale_permille: scale_permille,
+        device_scale_int: device_scale_int,
+        min_touch_dp: min_touch_dp,
+        ime_active: ime_active
+    )

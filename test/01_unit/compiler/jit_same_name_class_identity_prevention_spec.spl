@@ -1,0 +1,35 @@
+# Prevention spec for jit_pattern_same_name_class_identity_unchecked_2026_11_27.
+#
+# Pins runtime owner-type identity checking for JIT/AOT struct patterns and verifies
+# interpreter parity for alias/entry same-name class negative fixtures.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, process_run, env_get}
+
+fn _simple_bin() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn _run_interp_fixture(fixture: text) -> text:
+    val cmd = "SIMPLE_EXECUTION_MODE=interpret " + _simple_bin() + " run test/fixtures/same_name_class/body/" + fixture
+    val (stdout, stderr, _code) = process_run("/bin/sh", ["-c", cmd])
+    stdout + stderr
+
+describe "JIT struct pattern owner-identity enforcement":
+    it "rejects wrong-owner and unimported same-name instances in interpreter reference fixtures":
+        expect(_run_interp_fixture("main_alias_neg.spl")).to_contain("aliasneg pa=3 pb=-1 qa=-1 qb=5")
+        expect(_run_interp_fixture("main_entry_neg.spl")).to_contain("entryneg a_entry=-1 e_a=-1 e_e=9 a_a=3")
+        expect(_run_interp_fixture("main_noimport_neg.spl")).to_contain("noimport d=-9 e=-9")
+
+    it "pins rt_struct_alloc_typed, rt_struct_check_type, and HIR struct_pattern_owner_check":
+        val control_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/control.rs")
+        val control_tests = file_read("src/compiler_rust/compiler/src/hir/lower/tests/control_flow_tests.rs")
+        val exec_rs = file_read("src/compiler_rust/driver/src/exec_core.rs")
+        val registry_h = file_read("src/runtime/struct_type_registry_impl.h")
+        expect(control_rs).to_contain("fn struct_pattern_owner_check")
+        expect(control_rs).to_contain("\"rt_struct_check_type\"")
+        expect(control_tests).to_contain("test_any_struct_pattern_emits_rt_struct_check_type")
+        expect(exec_rs).to_contain("jit_struct_patterns_enforce_same_name_class_owner_identity")
+        expect(registry_h).to_contain("rt_struct_type_register")

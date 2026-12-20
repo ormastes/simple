@@ -1,0 +1,109 @@
+use std.spec.{describe, expect, it}
+use std.common.sdn.value.{SdnValue}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_instruction_graph.{MirBlock, MirInst}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{BlockId, MirCallOrigin, MirOperand, MirOperandKind,
+    MirPlace, MirProjection, MirTerminator}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirLocal, MirType}
+use compiler.mir.portable_mir_operands_codec_v1.{
+    portable_mir_local_decode_v1, portable_mir_local_encode_v1,
+    portable_mir_operand_decode_v1, portable_mir_operand_encode_v1,
+    portable_mir_place_decode_v1, portable_mir_place_encode_v1,
+    portable_mir_span_decode_v1, portable_mir_span_encode_v1}
+use compiler.mir.portable_mir_terminators_codec_v1.{
+    portable_mir_terminator_decode_v1, portable_mir_terminator_encode_v1}
+use compiler.mir.portable_mir_block_codec_v1.{portable_mir_block_decode_v1, portable_mir_block_encode_v1}
+use compiler.mir.portable_mir_opcode_decode_v1.{portable_mir_opcode_decode_v1}
+use compiler.mir.portable_mir_opcode_encode_v1.{portable_mir_opcode_encode_v1}
+
+describe "portable backend MIR operand records":
+    it "preserves VHDL entity and instance names and ordered port bindings":
+        val input = MirOperand(kind: MirOperandKind.Copy(LocalId(id: 4)))
+        val output = MirOperand(kind: MirOperandKind.Copy(LocalId(id: 9)))
+        val mapping = MirInstKind.VhdlPortMap("counter", "counter_left", [("clock", input), ("count", output)])
+        val wire = portable_mir_opcode_encode_v1(mapping).unwrap()
+        expect(portable_mir_opcode_decode_v1(wire).unwrap()).to_equal(mapping)
+        val malformed = SdnValue.Array([SdnValue.String("VhdlPortMap"), SdnValue.String("counter"),
+            SdnValue.String("counter_left"), SdnValue.Array([SdnValue.Array([SdnValue.String("clock")])])])
+        expect(portable_mir_opcode_decode_v1(malformed).unwrap_err()).to_contain("VHDL port connection")
+
+    it "uses recorded call authority when source and runtime operands have the same name":
+        for origin in [MirCallOrigin.Source, MirCallOrigin.Runtime, MirCallOrigin.Foreign, MirCallOrigin.Unknown]:
+            val kind = MirOperandKind.Const(MirConstValue.Str("rt_print"), MirType.i64())
+            val operand = MirOperand(kind: kind, call_origin: origin)
+            val restored = portable_mir_operand_decode_v1(portable_mir_operand_encode_v1(operand).unwrap()).unwrap()
+            expect(restored.call_origin).to_equal(origin)
+            expect(restored.kind).to_equal(kind)
+
+    it "refuses copy operands with an omitted or unrecognized origin":
+        val missing = SdnValue.Array([SdnValue.String("copy"), SdnValue.Int(2)])
+        val unknown = SdnValue.Array([SdnValue.String("copy"), SdnValue.String("external"), SdnValue.Int(2)])
+        expect(portable_mir_operand_decode_v1(missing).is_err()).to_equal(true)
+        expect(portable_mir_operand_decode_v1(unknown).is_err()).to_equal(true)
+
+    it "preserves place projection order and local provenance":
+        val projection = [MirProjection.Deref, MirProjection.Field(1),
+            MirProjection.Index(LocalId(id: 3)), MirProjection.Downcast(4)]
+        val place = MirPlace(local: LocalId(id: 2), projection: projection)
+        val restored_place = portable_mir_place_decode_v1(portable_mir_place_encode_v1(place)).unwrap()
+        expect(restored_place.local.id).to_equal(2)
+        expect(restored_place.projection).to_equal(projection)
+        val local = MirLocal(id: LocalId(id: 4), name: Some("borrowed"), type_: MirType.i64(),
+            kind: LocalKind.Arg(1), is_ghost: false, short_borrow: true,
+            short_mutable: true, short_boundary: 8)
+        val restored_local = portable_mir_local_decode_v1(portable_mir_local_encode_v1(local).unwrap()).unwrap()
+        expect(restored_local.name.unwrap()).to_equal("borrowed")
+        expect(restored_local.kind).to_equal(LocalKind.Arg(1))
+        expect(restored_local.short_borrow).to_equal(true)
+        expect(restored_local.short_mutable).to_equal(true)
+        expect(restored_local.short_boundary).to_equal(8)
+
+    it "preserves the full source position for debug and XRay":
+        val span = Span(start: 60, end: 73, line: 6, col: 4, file: "fixture.spl", length: 13)
+        val restored = portable_mir_span_decode_v1(portable_mir_span_encode_v1(span)).unwrap()
+        expect(restored.file).to_equal("fixture.spl")
+        expect(restored.start).to_equal(60)
+        expect(restored.end).to_equal(73)
+        expect(restored.line).to_equal(6)
+        expect(restored.col).to_equal(4)
+        expect(restored.length).to_equal(13)
+
+    it "restores normal and unwind targets with distinct typed exception slots":
+        val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("callback"), MirType.i64()),
+            call_origin: MirCallOrigin.Foreign)
+        val argument = MirOperand(kind: MirOperandKind.Copy(LocalId(id: 3)))
+        val original = MirTerminator.CallTerminator(Some(LocalId(id: 6)), callee, [argument],
+            BlockId(id: 2), Some(BlockId(id: 4)), Some(LocalId(id: 7)), Some(LocalId(id: 8)))
+        val restored = portable_mir_terminator_decode_v1(portable_mir_terminator_encode_v1(original).unwrap()).unwrap()
+        expect(restored).to_equal(original)
+
+    it "refuses a return with trailing values":
+        val invalid = SdnValue.Array([SdnValue.String("return"), SdnValue.Null, SdnValue.Int(1)])
+        expect(portable_mir_terminator_decode_v1(invalid).is_err()).to_equal(true)
+
+    it "round-trips a global read and a runtime call in a labeled debug block":
+        val local = LocalId(id: 7)
+        val location = Span(start: 60, end: 73, line: 6, col: 4, file: "fixture.spl", length: 13)
+        val load = MirInst(kind: MirInstKind.LoadGlobal(local, SymbolId(id: 8)), span: Some(location))
+        val callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_print"), MirType.i64()),
+            call_origin: MirCallOrigin.Runtime)
+        val argument = MirOperand(kind: MirOperandKind.Copy(local))
+        val call = MirInst(kind: MirInstKind.Call(None, callee, [argument]), span: None)
+        val block = MirBlock(id: BlockId(id: 3), label: Some("entry"),
+            instructions: [load, call], terminator: MirTerminator.Ret(None))
+        val restored = portable_mir_block_decode_v1(portable_mir_block_encode_v1(block).unwrap()).unwrap()
+        expect(restored.id.id).to_equal(3)
+        expect(restored.label.unwrap()).to_equal("entry")
+        expect(restored.instructions.len()).to_equal(2)
+        expect(restored.instructions[0].kind).to_equal(load.kind)
+        expect(restored.instructions[0].span.unwrap().file).to_equal("fixture.spl")
+        expect(restored.instructions[1].kind).to_equal(call.kind)
+        expect(restored.terminator).to_equal(block.terminator)
+
+    it "refuses an opcode with missing operands or trailing fields":
+        val incomplete = SdnValue.Array([SdnValue.String("LoadGlobal"), SdnValue.Int(7)])
+        val trailing = SdnValue.Array([SdnValue.String("Nop"), SdnValue.Null])
+        expect(portable_mir_opcode_decode_v1(incomplete).is_err()).to_equal(true)
+        expect(portable_mir_opcode_decode_v1(trailing).is_err()).to_equal(true)

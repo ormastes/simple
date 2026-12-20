@@ -1,0 +1,179 @@
+# @cover src/compiler/35.semantics/perf/resolved_collection_policy.spl 95%
+"""
+## Purpose and audience
+ResolvedCollectionPolicyV1 is the immutable record per collection creation origin
+that both the source @collection_algorithm attribute and an SDN rule lower to. This
+spec pins every refusal of the record builder, the source-attribute binding and the
+rule-to-origin matching. Readers are compiler authors consuming the record.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/35.semantics/coverage/resolved_collection_policy_mcdc_spec.spl
+## Compatibility and limitations
+The record carries rule-level provenance only; constraint semantics belong to the adapter.
+## Verification guidance and troubleshooting
+A RED refusal scenario names the argument that stopped being validated; a RED rule
+matching scenario names the specificity level whose subject test changed.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Resolved collection policy refusals
+
+use std.spec.*
+use compiler.common.data.data_schema_contracts.*
+use compiler.common.data.data_schema_resolver.*
+use compiler.semantics.perf.collection_plan_selection.{CollectionPlanAlgorithm}
+use compiler.semantics.perf_facts.collection_contracts.{CollectionOriginV1, CollectionCreationKind}
+use compiler.semantics.perf.resolved_collection_policy.*
+
+fn origin(id: text) -> CollectionOriginV1:
+    CollectionOriginV1(legacy_site_id: "ast://compiler/resolve#symbols#1", module_key: "compiler.resolve",
+        owner_path: "resolve", binding_name: "symbols", creation_kind: CollectionCreationKind.Local,
+        token_fingerprint: "tok-v1-fnv64:1", type_fingerprint: "ctype-fnv64:2", origin_id: id)
+
+fn prov() -> DataDeclProvenanceV1:
+    data_decl_provenance_v1(DataDeclOriginV1.Sdn, "c.sdn", 3, "compiler.resolve")
+
+fn rule(subject: text, specificity: DataRuleSpecificityV1, strength: DataRuleStrengthV1, algorithm: text) -> DataPolicyRuleV1:
+    data_policy_rule_v1(DataPolicyKindV1.Collection, subject, specificity, strength, algorithm, false, prov())
+
+fn choice_of(algorithm: text) -> DataPolicyChoiceV1:
+    data_policy_resolve_rules_v1(DataPolicyKindV1.Collection,
+        [rule("compiler.resolve.symbols", DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, algorithm)], "auto").unwrap()
+
+fn auto_choice() -> DataPolicyChoiceV1:
+    data_policy_resolve_rules_v1(DataPolicyKindV1.Collection, [], "auto").unwrap()
+
+fn all_three() -> [CollectionPlanAlgorithm]:
+    [CollectionPlanAlgorithm.Linear, CollectionPlanAlgorithm.Hash, CollectionPlanAlgorithm.Ordered]
+
+describe "Resolved collection policy builder":
+    it "refuses an origin without an id":
+        # @req REQ-ATTR-05
+        step("Build a policy for an origin whose id is empty")
+        val outcome = resolved_collection_policy_v1(origin(""), auto_choice(), all_three(), [], [], "next_instance", "")
+        # @capture(exec): the origin message
+        step("Verify the origin message")
+        expect(outcome.unwrap_err()).to_contain("creation origin")
+
+    it "refuses a choice of the wrong policy kind":
+        # @req REQ-ATTR-05
+        step("Offer a layout choice")
+        val layout_rule = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast", DataRuleSpecificityV1.Module,
+            DataRuleStrengthV1.Hint, "soa", false, prov())
+        val layout = data_policy_resolve_rules_v1(DataPolicyKindV1.Layout, [layout_rule], "auto").unwrap()
+        val outcome = resolved_collection_policy_v1(origin("o"), layout, all_three(), [], [], "next_instance", "")
+        # @capture(exec): the kind message
+        step("Verify the kind message")
+        expect(outcome.unwrap_err()).to_contain("not a collection policy")
+
+    it "refuses an empty or duplicated representation list":
+        # @req REQ-ATTR-05
+        step("Offer no representation and a repeated one")
+        val none = resolved_collection_policy_v1(origin("o"), auto_choice(), [], [], [], "next_instance", "")
+        val twice = resolved_collection_policy_v1(origin("o"), auto_choice(),
+            [CollectionPlanAlgorithm.Linear, CollectionPlanAlgorithm.Linear], [], [], "next_instance", "")
+        # @capture(exec): both refusals
+        step("Verify both refusals")
+        expect(none.unwrap_err()).to_contain("no allowed")
+        expect(twice.unwrap_err()).to_contain("listed twice")
+
+    it "admits a pin only inside the allowed representations":
+        # @req REQ-ATTR-05
+        step("Pin hash while only linear and ordered are allowed, then while hash is allowed")
+        val outside = resolved_collection_policy_v1(origin("o"), choice_of("hash"),
+            [CollectionPlanAlgorithm.Linear, CollectionPlanAlgorithm.Ordered], [], [], "next_instance", "")
+        val inside = resolved_collection_policy_v1(origin("o"), choice_of("hash"), all_three(), [], [], "next_instance", "")
+        # @capture(exec): only the second is built
+        step("Verify only the second is built")
+        expect(outside.unwrap_err()).to_contain("not an allowed representation")
+        expect(inside.is_ok()).to_be(true)
+
+    it "accepts exactly the six switch policies":
+        # @req REQ-ATTR-05
+        step("Offer each valid mode and two invalid ones")
+        for mode in ["report_only", "next_build", "next_instance", "new_snapshot", "exclusive_live", "shared_safe_point"]:
+            expect(resolved_collection_switch_policy_valid_v1(mode)).to_be(true)
+            expect(resolved_collection_policy_v1(origin("o"), auto_choice(), all_three(), [], [], mode, "").is_ok()).to_be(true)
+        # @capture(exec): the invalid ones are refused
+        step("Verify the invalid ones are refused")
+        expect(resolved_collection_switch_policy_valid_v1("whenever")).to_be(false)
+        expect(resolved_collection_switch_policy_valid_v1("")).to_be(false)
+        expect(resolved_collection_policy_v1(origin("o"), auto_choice(), all_three(), [], [], "whenever", "").unwrap_err()).to_contain("unknown switch policy")
+
+    it "sorts constraints and hints and refuses duplicates":
+        # @req REQ-ATTR-05
+        step("Build with unsorted constraints and hints, then with a repeated constraint and a repeated hint")
+        val built = resolved_collection_policy_v1(origin("o"), auto_choice(), all_three(), ["b", "a"], ["y=1", "x=1"], "next_instance", "layout-ref").unwrap()
+        val dup_constraint = resolved_collection_policy_v1(origin("o"), auto_choice(), all_three(), ["a", "a"], [], "next_instance", "")
+        val dup_hint = resolved_collection_policy_v1(origin("o"), auto_choice(), all_three(), [], ["x=1", "x=1"], "next_instance", "")
+        # @capture(exec): the order, the layout reference and the refusals
+        step("Verify the order, the layout reference and the refusals")
+        expect(built.hard_constraints).to_equal(["a", "b"])  # oracle: constraints are stored sorted
+        expect(built.workload_hints).to_equal(["x=1", "y=1"])
+        expect(built.layout_policy_ref).to_equal("layout-ref")
+        expect(built.canonical_policy_digest.len()).to_equal(64)  # oracle: SHA-256 lower hex
+        expect(dup_constraint.unwrap_err()).to_contain("hard constraint")
+        expect(dup_hint.unwrap_err()).to_contain("workload hint")
+
+describe "Source attribute binding":
+    it "turns a pin into one exact-site rule and auto into none":
+        # @req REQ-PSC-001
+        step("Bind each algorithm name at a parser site")
+        val auto = collection_source_rules_v1("ast://m#s#1", "auto", "a.spl", 4, "m").unwrap()
+        val linear = collection_source_rules_v1("ast://m#s#1", "linear", "a.spl", 4, "m").unwrap()
+        val hash = collection_source_rules_v1("ast://m#s#1", "hash", "a.spl", 4, "m").unwrap()
+        val ordered = collection_source_rules_v1("ast://m#s#1", "ordered", "a.spl", 4, "m").unwrap()
+        # @capture(exec): the rule counts
+        step("Verify the rule counts")
+        expect(auto.len()).to_equal(0)  # oracle: auto states no preference
+        expect(linear.len()).to_equal(1)
+        expect(hash.len()).to_equal(1)
+        expect(ordered.len()).to_equal(1)
+
+    it "refuses an unknown algorithm or a site that is not a parser site":
+        # @req REQ-PSC-001
+        step("Bind an unknown algorithm and a plain site name")
+        val unknown = collection_source_rules_v1("ast://m#s#1", "btree", "a.spl", 4, "m")
+        val plain = collection_source_rules_v1("symbols", "hash", "a.spl", 4, "m")
+        # @capture(exec): both messages
+        step("Verify both messages")
+        expect(unknown.unwrap_err()).to_contain("unknown collection algorithm")
+        expect(plain.unwrap_err()).to_contain("not a parser site ID")
+
+describe "Rule matching for one creation origin":
+    it "applies exact-site, module and project rules and never owning-type rules":
+        # @req REQ-ATTR-04
+        step("Resolve against a rule of each specificity that names this origin")
+        val o = origin("o")
+        val exact = resolved_collection_policy_for_site_v1(o, [rule("ast://compiler/resolve#symbols#1", DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "hash")], "next_instance").unwrap()
+        val module = resolved_collection_policy_for_site_v1(o, [rule("compiler.resolve", DataRuleSpecificityV1.Module, DataRuleStrengthV1.Pin, "linear")], "next_instance").unwrap()
+        val project = resolved_collection_policy_for_site_v1(o, [rule("", DataRuleSpecificityV1.ProjectDefault, DataRuleStrengthV1.Hint, "ordered")], "next_instance").unwrap()
+        val owning = resolved_collection_policy_for_site_v1(o, [rule("resolve", DataRuleSpecificityV1.OwningType, DataRuleStrengthV1.Pin, "hash")], "next_instance").unwrap()
+        # @capture(exec): the chosen representation and that the owning-type rule was ignored
+        step("Verify the chosen representation and that the owning-type rule was ignored")
+        expect(exact.choice.choice).to_equal("hash")
+        expect(module.choice.choice).to_equal("linear")
+        expect(project.choice.choice).to_equal("ordered")
+        expect(owning.choice.choice).to_equal("auto")  # oracle: no owning-type collection subject is defined
+
+    it "ignores rules for other sites and modules":
+        # @req REQ-ATTR-04
+        step("Resolve against rules whose subjects name another site and another module")
+        val o = origin("o")
+        val other_site = resolved_collection_policy_for_site_v1(o, [rule("ast://other#1", DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "hash")], "next_instance").unwrap()
+        val other_module = resolved_collection_policy_for_site_v1(o, [rule("other.module", DataRuleSpecificityV1.Module, DataRuleStrengthV1.Pin, "hash")], "next_instance").unwrap()
+        # @capture(exec): both resolve to auto
+        step("Verify both resolve to auto")
+        expect(other_site.choice.choice).to_equal("auto")
+        expect(other_module.choice.choice).to_equal("auto")
+
+    it "returns the resolver message when pins conflict":
+        # @req REQ-ATTR-04
+        step("Resolve against two exact-site pins that disagree")
+        val site = "ast://compiler/resolve#symbols#1"
+        val outcome = resolved_collection_policy_for_site_v1(origin("o"), [
+            rule(site, DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "hash"),
+            rule(site, DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "linear")], "next_instance")
+        # @capture(exec): an error is returned
+        step("Verify an error is returned")
+        expect(outcome.is_err()).to_be(true)

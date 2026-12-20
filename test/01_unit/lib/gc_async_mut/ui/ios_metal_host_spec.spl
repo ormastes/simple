@@ -1,0 +1,163 @@
+# @cover src/lib/gc_async_mut/ui/ios_metal_host.spl 85%
+# @tag: unit, ui, ios, metal, host
+
+use std.spec.{describe, context, it, expect, step}
+use common.ui.ios.types.{
+    IosDisplayMetrics,
+    IosImeEvent,
+    IosLifecycleState,
+    IosMetalPresentationMode,
+    IosSafeAreaInsets,
+    IosScenePhase,
+    IosSurfaceProvenance,
+    IosTouchPhase,
+    ios_touch_point_new,
+    ios_surface_descriptor_new
+}
+use std.common.display_protocol.display_protocol.{DamageRect}
+use std.common.ui.widget.{UITree}
+use std.common.ui.builder.{panel, label, button}
+use std.common.ui.a2ui.catalog.{a2ui_basic_catalog}
+use std.common.ui.a2ui.surface_state.{A2uiSurfaceRegistry}
+use std.common.ui.a2ui.types.{A2uiObjectEntry, A2uiSurfaceOp, A2uiValue, a2ui_basic_catalog_id, a2ui_component_def}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.ui.ios_metal_host.{IosMetalGuiHost}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_pixel_checksum}
+
+fn _make_ios_test_session() -> UISession:
+    val root = panel("ios-root", "iOS Metal Host Test", [
+        label("ios-title", "Carbon Wave MOB-L2"),
+        button("ios-ok", "Continue", "action_ok")
+    ])
+    val tree = UITree.new(root).with_theme("glass_dark")
+    UISession.new(tree)
+
+fn _make_test_a2ui_registry() -> A2uiSurfaceRegistry:
+    var reg = A2uiSurfaceRegistry.new(a2ui_basic_catalog())
+    val op_create = A2uiSurfaceOp.CreateSurface(
+        surface_id: "ios-a2ui-main",
+        catalog_id: a2ui_basic_catalog_id(),
+        send_data_model: false,
+        root_id: "root"
+    )
+    var root_comp = a2ui_component_def("root", "Column")
+    root_comp.children = ["a2ui-heading"]
+    var heading_comp = a2ui_component_def("a2ui-heading", "Text")
+    heading_comp.props = [
+        A2uiObjectEntry(key: "text", value: A2uiValue.Text(value: "A2UI on iOS Metal"))
+    ]
+    val op_update = A2uiSurfaceOp.UpdateComponents(
+        surface_id: "ios-a2ui-main",
+        components: [root_comp, heading_comp]
+    )
+    _ = reg.apply_op("ios-owner", op_create)
+    _ = reg.apply_op("ios-owner", op_update)
+    reg
+
+describe "IosMetalGuiHost":
+    context "UISession / DrawIR rendering and honest Linux provenance":
+        it "renders UISession via DrawIR with HostSimulatedNoMetal fallback and skips detached/clean frames":
+            step("Create IosMetalGuiHost with simulated fallback and attach MTKView descriptor")
+            var gui = IosMetalGuiHost.create_simulated_fallback()
+            val session = _make_ios_test_session()
+            val desc = ios_surface_descriptor_new(7001, 180, 120, 2, IosMetalPresentationMode.MtkView)
+            val prov = gui.attach_surface(desc).unwrap()
+            if not is_apple_metal_platform():
+                expect(prov == IosSurfaceProvenance.HostSimulatedNoMetal).to_equal(true)
+                expect(gui.provenance() == IosSurfaceProvenance.HostSimulatedNoMetal).to_equal(true)
+
+            val r1_opt = gui.render_if_dirty(session, 100000000).unwrap()
+            expect(r1_opt.is_some()).to_equal(true)
+            val r1 = r1_opt.unwrap()
+            expect(r1.width_px).to_equal(180)
+            expect(r1.height_px).to_equal(120)
+            expect(r1.non_empty).to_equal(true)
+            expect(r1.checksum > 0u64).to_equal(true)
+            expect(gui.rendered_frames).to_equal(1)
+
+            step("Skip clean frame when not dirty")
+            val clean = gui.render_if_dirty(session, 120000000).unwrap()
+            expect(clean.is_none()).to_equal(true)
+            expect(gui.rendered_frames).to_equal(1)
+
+            step("Detach surface and verify frames are skipped cleanly")
+            gui.detach_surface()
+            expect(gui.is_attached()).to_equal(false)
+            val skipped = gui.render_if_dirty(session, 140000000).unwrap()
+            expect(skipped.is_none()).to_equal(true)
+            expect(gui.skipped_frames).to_equal(1)
+            expect(gui.render_session(session, 160000000).is_err()).to_equal(true)
+            expect(gui.skipped_frames).to_equal(2)
+            gui.shutdown()
+
+    context "safe-area + keyboard insets, display scale, scene phase, touch/IME":
+        it "computes safe viewport from UIKit safe-area + keyboard insets at @2x scale":
+            step("Attach 200x160 @2x surface and apply safe-area + keyboard insets")
+            var gui = IosMetalGuiHost.create_simulated_fallback()
+            val session = _make_ios_test_session()
+            val desc = ios_surface_descriptor_new(7002, 200, 160, 2, IosMetalPresentationMode.CaMetalLayer)
+            expect(gui.attach_surface(desc).is_ok()).to_equal(true)
+
+            val metrics = IosDisplayMetrics(width_pt: 100, height_pt: 80, scale_factor: 2, refresh_hz: 60)
+            gui.set_display_metrics(metrics)
+            expect(gui.device_scale).to_equal(2)
+
+            val insets = IosSafeAreaInsets(top: 10, bottom: 8, left: 4, right: 4, keyboard_bottom: 20)
+            gui.set_insets(insets)
+            expect(gui.safe_x).to_equal(8)
+            expect(gui.safe_y).to_equal(20)
+            expect(gui.safe_w).to_equal(184)
+            expect(gui.safe_h).to_equal(100)
+
+            val receipt = gui.render_session(session, 100000000).unwrap()
+            expect(receipt.non_empty).to_equal(true)
+            val px = gui.read_pixels()
+            expect(px.len().to_i64()).to_equal(200 * 160)
+            expect(gui.pixel_checksum()).to_equal(engine2d_pixel_checksum(px, 200).to_u64())
+            expect(gui.pixel_checksum()).to_equal(receipt.checksum)
+            gui.shutdown()
+
+        it "handles UIScenePhase, UITouch, and UITextInput IME events":
+            step("Dispatch UITouch and UITextInput IME events and cycle UIScenePhase")
+            var gui = IosMetalGuiHost.create_simulated_fallback()
+            var session = _make_ios_test_session()
+            val desc = ios_surface_descriptor_new(7003, 160, 120, 2, IosMetalPresentationMode.MtkView)
+            expect(gui.attach_surface(desc).is_ok()).to_equal(true)
+
+            val t_began = ios_touch_point_new(1, 20, 24, IosTouchPhase.Began, 500)
+            expect(gui.dispatch_touch(session, t_began).unwrap()).to_equal(true)
+            expect(gui.touch_events_processed).to_equal(1)
+
+            expect(gui.dispatch_ime(session, IosImeEvent.Show).unwrap()).to_equal(true)
+            expect(gui.ime_visible).to_equal(true)
+            expect(gui.dispatch_ime(session, IosImeEvent.SetMarkedText(text_val: "ni", selected_location: 0, selected_length: 2)).unwrap()).to_equal(true)
+            expect(gui.ime_marked_text).to_equal("ni")
+            expect(gui.dispatch_ime(session, IosImeEvent.InsertText(text_val: "nihao")).unwrap()).to_equal(true)
+            expect(gui.ime_marked_text).to_equal("")
+            expect(gui.ime_events_processed).to_equal(3)
+
+            expect(gui.handle_scene_phase(IosScenePhase.Inactive).unwrap()).to_equal("scene-inactive")
+            expect(gui.is_paused()).to_equal(true)
+            expect(gui.handle_scene_phase(IosScenePhase.Active).unwrap()).to_equal("scene-active")
+            expect(gui.is_paused()).to_equal(false)
+            expect(gui.handle_scene_phase(IosScenePhase.Background).unwrap()).to_equal("scene-background")
+            expect(gui.is_paused()).to_equal(true)
+            expect(gui.lifecycle_state == IosLifecycleState.Background).to_equal(true)
+            gui.shutdown()
+
+    context "A2UI surface lowering onto UISession/UITree/DrawIR":
+        it "lowers A2uiSurfaceState onto UISession and renders non-empty pixels":
+            step("Build A2uiSurfaceState, sync onto UISession, and render via IosMetalGuiHost")
+            var gui = IosMetalGuiHost.create_simulated_fallback()
+            var session = _make_ios_test_session()
+            val desc = ios_surface_descriptor_new(7004, 180, 140, 2, IosMetalPresentationMode.MtkView)
+            expect(gui.attach_surface(desc).is_ok()).to_equal(true)
+
+            val reg = _make_test_a2ui_registry()
+            val surf = reg.get_surface("ios-owner", "ios-a2ui-main").unwrap()
+            val receipt = gui.render_a2ui_surface(session, surf, 100000000).unwrap()
+            expect(receipt.non_empty).to_equal(true)
+            expect(receipt.checksum > 0u64).to_equal(true)
+            expect(session.state.tree.root_node().children.len() > 0).to_equal(true)
+            gui.shutdown()

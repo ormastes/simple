@@ -1,0 +1,191 @@
+# @cover src/app/browser/bounded_byte_lru_cache.spl 90%
+"""
+# Bounded-Byte LRU Cache & Studio Catalog Cached Search Spec
+
+Covers REQ-SBVP-018:
+1. Strict entry-count and total-byte eviction invariants (`current_bytes <= max_total_bytes`).
+2. `RejectedInvalid` for empty keys and `RejectedOversize` when entry exceeds `max_total_bytes`.
+3. LRU promotion on `get` and miss accounting.
+4. Update-in-place byte recalculation (growth triggering eviction, shrinkage freeing bytes), `remove`, and `clear`.
+5. `hit_rate_bps()` basis-point math and canonical SDN telemetry emission (`format_bounded_cache_telemetry_sdn`).
+6. `search_studio_catalog_cached` miss-then-hit parity across app, action, and theme queries.
+"""
+
+use std.spec.*
+use std.common.sdn.parser.{parse as sdn_parse}
+use std.common.sdn.value.{SdnValue}
+use app.browser.bounded_byte_lru_cache.{
+    BOUNDED_CACHE_TELEMETRY_SCHEMA,
+    BoundedByteLruCache,
+    CachePutOutcome
+}
+use app.liquid_showcase.theme_scale_matrix.{
+    ShowcaseCatalogSearchResult,
+    search_studio_catalog_cached
+}
+
+describe "BoundedByteLruCache":
+    it "enforces strict entry-count and byte-size eviction invariants":
+        var cache = BoundedByteLruCache.create(3, 100)
+        expect(cache.put("k1", "a", 40) == CachePutOutcome.Inserted).to_equal(true)
+        expect(cache.put("k2", "b", 40) == CachePutOutcome.Inserted).to_equal(true)
+        expect(cache.count()).to_equal(2)
+        expect(cache.current_bytes).to_equal(80)
+        expect(cache.current_bytes <= cache.max_total_bytes).to_equal(true)
+
+        # Adding 30 bytes exceeds 100 bytes (80 + 30 = 110), so k1 (40B) must be evicted.
+        expect(cache.put("k3", "c", 30) == CachePutOutcome.Inserted).to_equal(true)
+        expect(cache.contains("k1")).to_equal(false)
+        expect(cache.contains("k2")).to_equal(true)
+        expect(cache.contains("k3")).to_equal(true)
+        expect(cache.current_bytes).to_equal(70)
+        expect(cache.evictions).to_equal(1)
+        expect(cache.peak_bytes).to_equal(80)
+        expect(cache.current_bytes <= cache.max_total_bytes).to_equal(true)
+
+        # Adding two small entries triggers entry-count eviction (max_entries = 3).
+        expect(cache.put("k4", "d", 10) == CachePutOutcome.Inserted).to_equal(true)
+        expect(cache.put("k5", "e", 10) == CachePutOutcome.Inserted).to_equal(true)
+        expect(cache.count()).to_equal(3)
+        expect(cache.contains("k2")).to_equal(false)
+        expect(cache.contains("k3")).to_equal(true)
+        expect(cache.contains("k4")).to_equal(true)
+        expect(cache.contains("k5")).to_equal(true)
+        expect(cache.current_bytes).to_equal(50)
+        expect(cache.evictions).to_equal(2)
+
+    it "rejects empty keys and oversize payloads without corrupting state":
+        var cache = BoundedByteLruCache.create(4, 32)
+        expect(cache.put("", "hello", 0) == CachePutOutcome.RejectedInvalid).to_equal(true)
+        expect(cache.put("ok", "hello", 0) == CachePutOutcome.Inserted).to_equal(true)
+        expect(cache.current_bytes).to_equal(5)
+
+        expect(cache.put("too_big", "x", 64) == CachePutOutcome.RejectedOversize).to_equal(true)
+        expect(cache.rejected_oversize).to_equal(1)
+        expect(cache.count()).to_equal(1)
+        expect(cache.current_bytes).to_equal(5)
+        expect(cache.contains("too_big")).to_equal(false)
+        expect(cache.contains("ok")).to_equal(true)
+
+    it "promotes hit entries to MRU on get and tracks misses":
+        var cache = BoundedByteLruCache.create(2, 100)
+        val _ = cache.put("a", "alpha", 10)
+        val _ = cache.put("b", "beta", 10)
+
+        # Touch "a" so "b" becomes the LRU victim.
+        val hit_a = cache.get("a")
+        expect(hit_a.is_some()).to_equal(true)
+        expect(hit_a.unwrap()).to_equal("alpha")
+
+        val miss_z = cache.get("missing")
+        expect(miss_z.is_none()).to_equal(true)
+        expect(cache.hits).to_equal(1)
+        expect(cache.misses).to_equal(1)
+        expect(cache.hit_rate_bps()).to_equal(5000)
+
+        val _ = cache.put("c", "gamma", 10)
+        expect(cache.contains("a")).to_equal(true)
+        expect(cache.contains("b")).to_equal(false)
+        expect(cache.contains("c")).to_equal(true)
+
+    it "recalculates bytes accurately on update-in-place, remove, and clear":
+        var cache = BoundedByteLruCache.create(4, 100)
+        expect(cache.put("a", "v1", 30) == CachePutOutcome.Inserted).to_equal(true)
+        expect(cache.put("b", "v1", 50) == CachePutOutcome.Inserted).to_equal(true)
+        expect(cache.current_bytes).to_equal(80)
+
+        # Growing "a" to 60 bytes promotes it and evicts "b" (50 bytes) to stay <= 100.
+        expect(cache.put("a", "v2", 60) == CachePutOutcome.Updated).to_equal(true)
+        expect(cache.current_bytes).to_equal(60)
+        expect(cache.peak_bytes).to_equal(80)
+        expect(cache.contains("b")).to_equal(false)
+        expect(cache.evictions).to_equal(1)
+
+        # Shrinking "a" updates byte_size down to 12.
+        expect(cache.put("a", "twelve_bytes", 0) == CachePutOutcome.Updated).to_equal(true)
+        expect(cache.current_bytes).to_equal(12)
+        expect(cache.get("a").unwrap()).to_equal("twelve_bytes")
+
+        expect(cache.remove("a")).to_equal(true)
+        expect(cache.remove("a")).to_equal(false)
+        expect(cache.count()).to_equal(0)
+        expect(cache.current_bytes).to_equal(0)
+
+        val _ = cache.put("x", "12345", 0)
+        expect(cache.count()).to_equal(1)
+        cache.clear()
+        expect(cache.count()).to_equal(0)
+        expect(cache.current_bytes).to_equal(0)
+
+    it "computes hit_rate_bps and emits parseable canonical SDN telemetry":
+        var empty_cache = BoundedByteLruCache.create(4, 128)
+        expect(empty_cache.hit_rate_bps()).to_equal(0)
+
+        var cache = BoundedByteLruCache.create(3, 64)
+        val _ = cache.put("p1", "abcd", 0)
+        val _ = cache.put("p2", "efgh", 0)
+        val _ = cache.get("p1")
+        val _ = cache.get("p1")
+        val _ = cache.get("p2")
+        val _ = cache.get("nope")
+        val _ = cache.put("oversize", "z", 128)
+
+        expect(cache.hit_rate_bps()).to_equal(7500)
+        val sdn = cache.format_bounded_cache_telemetry_sdn()
+        expect(sdn).to_contain(BOUNDED_CACHE_TELEMETRY_SCHEMA)
+        expect(sdn).to_contain("max_entries: 3")
+        expect(sdn).to_contain("max_total_bytes: 64")
+        expect(sdn).to_contain("current_bytes: 8")
+        expect(sdn).to_contain("peak_bytes: 8")
+        expect(sdn).to_contain("entry_count: 2")
+        expect(sdn).to_contain("hits: 3")
+        expect(sdn).to_contain("misses: 1")
+        expect(sdn).to_contain("evictions: 0")
+        expect(sdn).to_contain("rejected_oversize: 1")
+        expect(sdn).to_contain("hit_rate_bps: 7500")
+
+        val parsed = sdn_parse(sdn)
+        expect(parsed.is_ok()).to_equal(true)
+        val root_dict = parsed.unwrap().as_dict().unwrap()
+        expect(root_dict["schema"].as_str().unwrap()).to_equal(BOUNDED_CACHE_TELEMETRY_SCHEMA)
+        expect(root_dict["hit_rate_bps"].as_i64().unwrap()).to_equal(7500)
+
+describe "search_studio_catalog_cached":
+    it "searches themes, apps, and actions via BMH with miss-then-hit cache parity":
+        val c0 = BoundedByteLruCache.create(8, 4096)
+
+        # App query matching app_id and display_name
+        val (c1, app_miss) = search_studio_catalog_cached(c0, "browser")
+        expect(app_miss.cache_hit).to_equal(false)
+        expect(app_miss.matched_ids).to_contain("browser")
+        expect(app_miss.match_count).to_be_greater_than(0)
+        expect(c0.count()).to_equal(0)
+
+        val (c2, app_hit) = search_studio_catalog_cached(c1, "browser")
+        expect(app_hit.cache_hit).to_equal(true)
+        expect(app_hit.matched_ids).to_equal(app_miss.matched_ids)
+        expect(app_hit.match_count).to_equal(app_miss.match_count)
+
+        # Display-name match ("File Vault" -> app_id "files")
+        val (c3, vault_miss) = search_studio_catalog_cached(c2, "File Vault")
+        expect(vault_miss.cache_hit).to_equal(false)
+        expect(vault_miss.matched_ids).to_contain("files")
+
+        # Action query ("bookmark" -> "bookmark" + "bookmark_filled")
+        val (c4, act_miss) = search_studio_catalog_cached(c3, "bookmark")
+        expect(act_miss.cache_hit).to_equal(false)
+        expect(act_miss.matched_ids).to_contain("bookmark")
+        expect(act_miss.matched_ids).to_contain("bookmark_filled")
+        val (c5, act_hit) = search_studio_catalog_cached(c4, "bookmark")
+        expect(act_hit.cache_hit).to_equal(true)
+        expect(act_hit.matched_ids).to_equal(act_miss.matched_ids)
+
+        # Theme query ("aetheric" -> "aetheric_dark")
+        val (c6, theme_miss) = search_studio_catalog_cached(c5, "aetheric")
+        expect(theme_miss.cache_hit).to_equal(false)
+        expect(theme_miss.matched_ids).to_contain("aetheric_dark")
+        val (c7, theme_hit) = search_studio_catalog_cached(c6, "aetheric")
+        expect(theme_hit.cache_hit).to_equal(true)
+        expect(theme_hit.matched_ids).to_equal(theme_miss.matched_ids)
+        expect(c7.hits).to_equal(3)
+        expect(c7.misses).to_equal(4)

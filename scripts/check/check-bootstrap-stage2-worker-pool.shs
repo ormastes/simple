@@ -1,0 +1,31 @@
+#!/bin/sh
+# Validate real verifier admission without executing a compiler or native build.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+owner="$root/scripts/bootstrap/bootstrap-phase-verification.shs"
+[ -r "$owner" ] || { echo "ERROR — missing verification owner $owner"; exit 2; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+probe() {
+  phase=$1 tests=$2 modules=$3 expected=$4
+  status=0
+  BOOTSTRAP_VERIFY_TEST_WORKERS=$tests BOOTSTRAP_VERIFY_MODULE_WORKERS=$modules \
+    BOOTSTRAP_VERIFY_BUILD_THREADS=80 BOOTSTRAP_VERIFY_DIAGNOSTIC=0 sh "$owner" \
+    --phase="$phase" --backend=llvm --compiler="$work/missing" >"$work/log" 2>&1 || status=$?
+  if [ "$status" -ne 2 ] || ! grep -Fq -- "$expected" "$work/log"; then
+    cat "$work/log"
+    echo "FAIL — $phase tests=$tests modules=$modules expected exit 2 and '$expected', got $status"
+    exit 1
+  fi
+}
+invalid='invalid verification resource policy'
+probe stage2 80 80 'compiler is not executable'
+probe stage2 81 1 "$invalid"
+probe stage2 1 81 "$invalid"
+probe stage2 0 1 "$invalid"
+probe stage2 bad 1 "$invalid"
+probe stage2 1 00 "$invalid"
+probe stage1 13 1 "$invalid"
+probe stage1 1 13 "$invalid"
+probe stage1 12 12 'compiler is not executable'
+echo 'PASS — 9 worker pool admission probes checked across Stage1 and Stage2'

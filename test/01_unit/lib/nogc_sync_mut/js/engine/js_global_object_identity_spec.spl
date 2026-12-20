@@ -1,0 +1,96 @@
+# Differential unit tests for JS `window` / global object identity,
+# global lexical bindings vs `var`, non-configurable globals, host shadowing,
+# introspection, and `delete` semantics across tree-walker and bytecode tiers.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{JsValue, js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.interpreter_object.*
+use std.nogc_sync_mut.js.engine.interpreter_eval.*
+
+fn make_window_interpreter(bytecode: bool) -> JsInterpreter:
+    val logger = JsLogger.new("js-global-obj-spec", LogLevel.Error)
+    var interp = JsInterpreter.new(logger)
+    var cache = interp.bytecode
+    cache.enabled = bytecode
+    interp.bytecode = cache
+    val win_id = interp.create_object()
+    val doc_id = interp.create_object()
+    interp.set_object_property(win_id, "window", JsValue.Object(id: win_id))
+    interp.set_object_property(win_id, "self", JsValue.Object(id: win_id))
+    interp.set_object_property(win_id, "globalThis", JsValue.Object(id: win_id))
+    interp.set_object_property(win_id, "document", JsValue.Object(id: doc_id))
+    interp.define_global_value("window", JsValue.Object(id: win_id))
+    interp.define_global_value("self", JsValue.Object(id: win_id))
+    interp.define_global_value("globalThis", JsValue.Object(id: win_id))
+    interp.define_global_value("document", JsValue.Object(id: doc_id))
+    interp.host_window_id = win_id
+    interp.host_document_id = doc_id
+    interp
+
+fn eval_scripts_r(scripts: [text], bytecode: bool, gc_between: bool) -> text:
+    var interp = make_window_interpreter(bytecode)
+    for src in scripts:
+        match JsParser.new(src, interp.logger).parse_program():
+            Ok(stmts):
+                match interp.execute(stmts):
+                    Ok(_): pass_dn
+                    Err(e): return "ERR: {e.message}"
+            Err(e):
+                return "PARSE: {e.message}"
+        if gc_between:
+            interp.collect_garbage()
+    match interp.env_stack.get_var(interp.global_env, "r"):
+        Some(v): js_to_string(v)
+        nil: "NIL"
+
+fn parity_multi(scripts: [text], gc_between: bool) -> text:
+    val walked = eval_scripts_r(scripts, false, gc_between)
+    val compiled = eval_scripts_r(scripts, true, gc_between)
+    if walked == compiled:
+        return walked
+    "DIFF walker={walked} bytecode={compiled}"
+
+fn parity(source: text) -> text:
+    parity_multi([source], false)
+
+describe "JS global object identity and window scope semantics":
+    it "preserves window, self, globalThis, and this === window identity":
+        val src = r"var r = (this === window) + ':' + (window.window === window) + ':' + (window.self === window) + ':' + (globalThis === window) + ':' + (window.document === document);"
+        expect(parity(src)).to_equal("true:true:true:true:true")
+
+    it "prevents var or property writes from breaking window or document identity":
+        val src = r"var window = 5; var document = 5; window.window = 7; window.document = 9; var r = (typeof window) + ':' + (typeof document) + ':' + (window.window === window) + ':' + (window.document === document);"
+        expect(parity(src)).to_equal("object:object:true:true")
+
+    it "keeps top-level let, const, and class out of window and enforces const":
+        val src = r"let lx = 1; const cx = 2; class Kl {} var err = ''; try { cx = 9; } catch (e) { err = 'caught'; } var r = (window.lx === undefined) + ':' + ('lx' in window) + ':' + window.hasOwnProperty('lx') + ':' + (window.cx === undefined) + ':' + ('cx' in window) + ':' + (window.Kl === undefined) + ':' + ('Kl' in window) + ':' + err + ':' + cx + ':' + lx;"
+        expect(parity(src)).to_equal("true:false:false:true:false:true:false:caught:2:1")
+
+    it "keeps top-level destructured let distinct from var on window":
+        val src = r"let {da} = {da: 7}; var {vb} = {vb: 8}; var r = da + ':' + (window.da === undefined) + ':' + ('da' in window) + ':' + vb + ':' + window.vb + ':' + window.hasOwnProperty('vb');"
+        expect(parity(src)).to_equal("7:true:false:8:8:true")
+
+    it "shadows window properties with top-level let without clobbering window":
+        val src = r"let sh = 1; window.sh = 2; var r = sh + ':' + window.sh;"
+        expect(parity(src)).to_equal("1:2")
+
+    it "clears window.gv when gv is assigned undefined after window.gv write":
+        val src = r"var gv = 1; window.gv = 5; gv = undefined; var gu; var Number; var r = (gv === undefined) + ':' + (window.gv === undefined) + ':' + ('gu' in window) + ':' + window.hasOwnProperty('gu') + ':' + (typeof Number);"
+        expect(parity(src)).to_equal("true:true:true:true:function")
+
+    it "enforces non-configurable globals and Object.defineProperty on delete":
+        val src = r"var gx = 1; function gf() {} zz = 5; Object.defineProperty(window, 'nc', { value: 42, configurable: false }); var d_gx = delete window.gx; var d_gf = delete window.gf; var d_win = delete window.window; var d_doc = delete window.document; var d_nc = delete window.nc; var d_zz = delete window.zz; var d_gx_desc = Object.getOwnPropertyDescriptor(window, 'gx'); var d_nc_desc = Object.getOwnPropertyDescriptor(window, 'nc'); var r = d_gx + ':' + d_gf + ':' + d_win + ':' + d_doc + ':' + d_nc + ':' + d_zz + ':' + gx + ':' + (typeof gf) + ':' + (typeof zz) + ':' + ('zz' in window) + ':' + d_gx_desc.configurable + ':' + d_nc_desc.configurable;"
+        expect(parity(src)).to_equal("false:false:false:false:false:true:1:function:undefined:false:false:false")
+
+    it "aligns Object.keys, hasOwnProperty, WeakSet, and window builtin writes":
+        val src = r"var ka = 1; function kf() {} let kl = 2; var keys = Object.keys(window); var has_ka = keys.indexOf('ka') >= 0; var has_kf = keys.indexOf('kf') >= 0; var no_kl = keys.indexOf('kl') < 0; var ws_ok = typeof window.WeakSet === 'function' && window.WeakSet === WeakSet; window.String = 42; var r = has_ka + ':' + has_kf + ':' + no_kl + ':' + window.hasOwnProperty('ka') + ':' + window.hasOwnProperty('kf') + ':' + ws_ok + ':' + (String === 42) + ':' + (window.String === 42);"
+        expect(parity(src)).to_equal("true:true:true:true:true:true:true:true")
+
+    it "preserves top-level let object graphs across multiple scripts and GC":
+        val s1 = r"let kept = { tag: 'ok', v: 77 }; var gshared = 10;"
+        val s2 = r"window.gshared = 20; var r = kept.tag + ':' + kept.v + ':' + (window.kept === undefined) + ':' + gshared + ':' + window.gshared;"
+        expect(parity_multi([s1, s2], true)).to_equal("ok:77:true:20:20")

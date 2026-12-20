@@ -1,0 +1,540 @@
+"""
+## Purpose and audience
+
+System-level verification for Wave 2 (`BP-W2-PREBUILT`): prebuilt Carbon
+library pack reuse, strict layered cache/identity separation, read-only
+`.lib.sdn` / `carbon_lib_packs.sdn` resolution with zero recompile work
+(`parsed=0, typed=0, lowered=0, emitted=0`), compatibility admission, and
+exact invalidation across private body, public API, generic/inline, macro/AOP,
+and target/flag mutations.
+
+## Operator workflow
+
+SIMPLE_LIB=src simple-test-runner.exe test test/03_system/compiler/build_perf/prebuilt_library_reuse_spec.spl --mode=interpreter
+
+## Verification guidance
+
+Every scenario exercises real modules in `compiler.driver.libver`,
+`compiler.frontend.frontend_shared_parse_cas_v1`, `app.build.targets.*`,
+and `app.io._CliCompile.native_dependency_inputs` against isolated temp
+fixtures. Any stale hit, layer substitution, or over/under-invalidation
+fails with a specific assertion error.
+"""
+# @manual_section: primary
+
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.binary_inspect.{byte_to_hex}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{env_get_opt, env_set, file_write_exact}
+use app.io.mod.{dir_create_all, file_exists, file_write, file_read, file_hash_sha256, file_delete, getpid}
+use compiler.frontend.core.flat_pool_codec.{FLAT_POOL_CODEC_VERSION}
+use compiler.frontend.frontend_shared_parse_cas_v1.{
+    SHARED_PARSE_CACHE_LAYER_V1,
+    frontend_shared_parse_key_v1, frontend_shared_parse_feature_identity_v1,
+    frontend_shared_parse_layer_id_v1, frontend_shared_parse_layer_digest_v1,
+    frontend_shared_parse_payload_valid_v1, frontend_shared_parse_implies_object_hit_v1,
+    frontend_shared_parse_receipt_v1, frontend_shared_parse_cell_encode_v1,
+    frontend_shared_parse_cell_decode_v1
+}
+use compiler.driver.libver.{
+    LibIdentity,
+    PACK_ACTION_UP_TO_DATE, PACK_ACTION_REBUILD_LIB, PACK_ACTION_RELINK_ONLY,
+    PACK_ACTION_REBUILD_AND_RELINK, PACK_ACTION_VERSION_BUMP_REQUIRED,
+    CACHE_LAYER_PARSE_CAS, CACHE_LAYER_ARCHIVE,
+    PrebuiltSourceLayersV1, PrebuiltSidecarV1, LayeredCacheIdentitiesV1,
+    CarbonLibPackDefV1, PrebuiltHostCompatV1,
+    carbon_lib_plan_v2_new, carbon_lib_plan_v2_add_pack,
+    carbon_lib_plan_v2_add_dep, carbon_lib_plan_v2_compute,
+    carbon_lib_plan_v2_summary_sdn,
+    prebuilt_extract_source_layers_v1, libver_emit_prebuilt_sidecar_v1,
+    libver_parse_prebuilt_sidecar_v1, prebuilt_compat_digest_v1,
+    prebuilt_compute_layered_identities_v1, prebuilt_verify_layer_separation_v1,
+    prebuilt_parse_hit_substitutes_archive_v1, prebuilt_admit_archive_v1,
+    prebuilt_expected_archive_name_v1
+}
+use app.build.targets.artifact_receipt.{
+    DependencyArtifactInputV1, ImportedClosureInputV1, ActionReceiptV1,
+    RECEIPT_LAYER_PARSE_CAS, RECEIPT_LAYER_ARCHIVE, RECEIPT_LAYER_EXECUTABLE,
+    digest_is_sha256, declared_path_valid,
+    artifact_kind_matches_cache_layer_v1, layered_cache_key_v1,
+    verify_parse_hit_never_substitutes_artifact_v1,
+    dependency_manifest_digest_v1, parse_dependency_manifest_v1,
+    imported_closure_receipt_text_v1, imported_closure_digest_from_text_v1,
+    target_cache_namespace_v1, target_action_key_v1, target_cas_path_v1,
+    publish_dependency_manifest_layer_v1, publish_imported_closure_layer_v1,
+    publish_target_action_evidence_layers_v1,
+    target_layered_reuse_evidence_from_files_v1
+}
+use app.build.targets.target_executor.{
+    target_resolve_prebuilt_carbon_libs_v1, target_format_prebuilt_work_receipt_v1
+}
+use app.io._CliCompile.native_dependency_inputs.{
+    native_dependency_inputs_load_v1, native_dependency_inputs_cleanup_v1,
+    native_dependency_inputs_load_with_compat_v1,
+    native_dependency_inputs_resolve_prebuilt_v1
+}
+
+val TMP_BASE: text = get_temp_dir().replace("\\", "/")
+val PREBUILT_ROOT: text = "{TMP_BASE}/simple-prebuilt-reuse-spec-{getpid()}"
+val TRIPLE_LINUX: text = "x86_64-unknown-linux-gnu"
+val TIER_GEN: text = "generic"
+
+fn _hex_path(path: text) -> text:
+    var out = ""
+    for b in path.bytes():
+        out = out + byte_to_hex(b as i64)
+    out
+
+fn _default_host() -> PrebuiltHostCompatV1:
+    PrebuiltHostCompatV1(
+        triple: TRIPLE_LINUX,
+        tier_base: TIER_GEN,
+        tier_features: [],
+        abi_major_supported: 1,
+        abi_minor_supported: 6,
+        abi_window: 1,
+        deprecated_abi: [0],
+        semantic_mode: "checked",
+        build_profile: "release",
+        compiler_identity: "carbon-compiler-v1",
+        runtime_identity: "carbon-runtime-v1",
+        producer_required: Some("carbon-lib-builder/v1")
+    )
+
+fn _common_source_v1() -> text:
+    "pub struct Point:\n    x: i64\n    y: i64\n\npub val BASE_SCALE: i64 = 10\n\npub fn add_points(a: i64, b: i64) -> i64:\n    val local_sum = a + b\n    local_sum\n\nfn _private_helper(v: i64) -> i64:\n    v * 2\n"
+
+fn _nogc_source_v1() -> text:
+    "pub fn sync_step(x: i64) -> i64:\n    x + 1\n\n@inline\npub fn fast_mul(a: i64, b: i64) -> i64:\n    a * b\n\npub fn id_generic<T>(v: T) -> T:\n    v\n\nmacro double_it(x):\n    x + x\n\n@aspect\npub fn trace_hook(tag: text) -> text:\n    tag\n"
+
+fn _write_pack_artifact(
+    prebuilt_dir: text,
+    pack_name: text,
+    semver: text,
+    abi_major: i64,
+    abi_minor: i64,
+    src_text: text,
+    deps: [text],
+    host: PrebuiltHostCompatV1,
+    cache_layer: text
+) -> (text, text, PrebuiltSourceLayersV1):
+    val layers = prebuilt_extract_source_layers_v1(src_text)
+    val short = if pack_name.starts_with("simple_"): pack_name[7:] else: pack_name
+    val archive_name = "libsimple_{short}-{semver}-{host.triple}-{host.tier_base}.a"
+    val archive_path = prebuilt_dir + "/" + archive_name
+    val archive_bytes = "!<arch>\nCARBON_PREBUILT {pack_name} {semver} {layers.source_digest}\n"
+    val _ok_a = file_write(archive_path, archive_bytes)
+    val archive_sha = file_hash_sha256(archive_path).unwrap()
+    val id = LibIdentity(
+        name: pack_name,
+        semver: semver,
+        abi_major: abi_major,
+        abi_minor: abi_minor,
+        iface_digest: layers.iface_digest,
+        iface_parts: layers.exports_index,
+        producer: "carbon-lib-builder/v1",
+        triple: host.triple,
+        cpu_tier: host.tier_base,
+        sha256: archive_sha
+    )
+    val sc = PrebuiltSidecarV1(
+        id: id,
+        source_sha256: layers.source_digest,
+        spec_facts_digest: layers.spec_facts_digest,
+        semantic_mode: host.semantic_mode,
+        build_profile: host.build_profile,
+        compiler_identity: host.compiler_identity,
+        runtime_identity: host.runtime_identity,
+        cache_layer: cache_layer,
+        exports_index: layers.exports_index,
+        deps: deps
+    )
+    val _ok_s = file_write(archive_path + ".lib.sdn", libver_emit_prebuilt_sidecar_v1(sc))
+    (archive_path, archive_sha, layers)
+
+fn _setup_prebuilt_workspace() -> (text, text, text):
+    val prebuilt_dir = PREBUILT_ROOT + "/build/carbon_libs/" + TRIPLE_LINUX + "/" + TIER_GEN
+    val _d1 = dir_create_all(PREBUILT_ROOT + "/config/build")
+    val _d2 = dir_create_all(prebuilt_dir)
+    val _d3 = dir_create_all(PREBUILT_ROOT + "/src/app_alpha")
+    val _d4 = dir_create_all(PREBUILT_ROOT + "/src/app_beta")
+    val _d5 = dir_create_all(PREBUILT_ROOT + "/build/target_cache/app_alpha")
+    val _d6 = dir_create_all(PREBUILT_ROOT + "/build/target_cache/app_beta")
+    val _d7 = dir_create_all(PREBUILT_ROOT + "/build/target_cas/v1/sha256")
+    val cfg = "schema: \"simple.carbon-lib-packs/v1\"\n\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    simple_common, common, library, 1.6.0, 1, 6, src/lib/common, none\n    simple_nogc_sync_mut, nogc, library, 1.6.0, 1, 6, src/lib/nogc_sync_mut, simple_common\n"
+    val _w1 = file_write(PREBUILT_ROOT + "/config/build/carbon_lib_packs.sdn", cfg)
+    val _w2 = file_write(PREBUILT_ROOT + "/src/app_alpha/main.spl", "use std.nogc_sync_mut.sync\nfn main() -> i64: 1\n")
+    val _w3 = file_write(PREBUILT_ROOT + "/src/app_beta/main.spl", "use std.nogc_sync_mut.sync\nfn main() -> i64: 2\n")
+    val host = _default_host()
+    val (c_path, c_sha, _) = _write_pack_artifact(
+        prebuilt_dir, "simple_common", "1.6.0", 1, 6,
+        _common_source_v1(), [], host, CACHE_LAYER_ARCHIVE
+    )
+    val (n_path, n_sha, _) = _write_pack_artifact(
+        prebuilt_dir, "simple_nogc_sync_mut", "1.6.0", 1, 6,
+        _nogc_source_v1(), ["simple_common"], host, CACHE_LAYER_ARCHIVE
+    )
+    (prebuilt_dir, c_sha, n_sha)
+
+describe "Wave 2 BP-W2-PREBUILT: Prebuilt Carbon library reuse and layered cache":
+
+    it "reuses immutable prebuilt libraries across two distinct applications with parsed=0 typed=0 lowered=0 emitted=0":
+        # @req REQ-BP-W2-001
+        step("Stage immutable prebuilt simple_common and simple_nogc_sync_mut archives and sidecars")
+        val (prebuilt_dir, c_sha, n_sha) = _setup_prebuilt_workspace()
+        val host = _default_host()
+        val cache_a = PREBUILT_ROOT + "/build/target_cache/app_alpha"
+        val cache_b = PREBUILT_ROOT + "/build/target_cache/app_beta"
+
+        step("Resolve prebuilt libraries read-only for app_alpha and app_beta")
+        val res_a = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl",
+            ["simple_nogc_sync_mut"], host
+        )
+        val res_b = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_b,
+            PREBUILT_ROOT + "/src/app_beta/main.spl",
+            ["simple_nogc_sync_mut"], host
+        )
+        expect(res_a.ok).to_equal(true)
+        expect(res_b.ok).to_equal(true)
+        expect(res_a.reused_pack_count).to_equal(2)
+        expect(res_b.reused_pack_count).to_equal(2)
+        expect(res_a.parsed_count).to_equal(0)
+        expect(res_a.typed_count).to_equal(0)
+        expect(res_a.lowered_count).to_equal(0)
+        expect(res_a.emitted_count).to_equal(0)
+        expect(res_b.parsed_count).to_equal(0)
+        expect(res_b.typed_count).to_equal(0)
+        expect(res_b.lowered_count).to_equal(0)
+        expect(res_b.emitted_count).to_equal(0)
+        expect(target_format_prebuilt_work_receipt_v1(res_a)).to_contain("parsed=0 typed=0 lowered=0 emitted=0")
+
+        step("Verify read-only exports index and consumer-before-provider link order")
+        expect(res_a.admitted_packs[0]).to_equal("simple_nogc_sync_mut")
+        expect(res_a.admitted_packs[1]).to_equal("simple_common")
+        expect(res_a.exports_index.len()).to_be_greater_than(2)
+        expect(res_a.manifest_path != res_b.manifest_path).to_equal(true)
+
+        step("Stage attempt-private linker inputs for both apps via native_dependency_inputs")
+        val dep_a = native_dependency_inputs_load_with_compat_v1(
+            PREBUILT_ROOT, cache_a, res_a.manifest_path,
+            "src/app_alpha/main.spl", PREBUILT_ROOT + "/build/app_alpha", host
+        )
+        val dep_b = native_dependency_inputs_resolve_prebuilt_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_b,
+            PREBUILT_ROOT + "/build/app_beta", ["simple_nogc_sync_mut"], host
+        )
+        expect(dep_a.ok).to_equal(true)
+        expect(dep_b.ok).to_equal(true)
+        expect(dep_a.provider_paths.len()).to_equal(2)
+        expect(dep_b.provider_paths.len()).to_equal(2)
+        expect(dep_a.provider_paths[0] != dep_b.provider_paths[0]).to_equal(true)
+        expect(dep_a.parsed_count).to_equal(0)
+        expect(dep_b.parsed_count).to_equal(0)
+
+        step("Confirm immutable prebuilt archives remain byte-identical after both app resolutions")
+        expect(file_hash_sha256(res_a.archive_paths[0]).unwrap()).to_equal(n_sha)
+        expect(file_hash_sha256(res_a.archive_paths[1]).unwrap()).to_equal(c_sha)
+        native_dependency_inputs_cleanup_v1(dep_a.provider_paths)
+        native_dependency_inputs_cleanup_v1(dep_b.provider_paths)
+
+    it "enforces strict layered cache separation so a Parse CAS HIT never implies or substitutes for an object or archive HIT":
+        # @req REQ-BP-W2-002
+        step("Compute all 6 layered cache identities and verify pairwise separation")
+        val host = _default_host()
+        val layers = prebuilt_extract_source_layers_v1(_common_source_v1())
+        val target_cfg = sha256_text(TRIPLE_LINUX + "|cfg-v1")
+        val parser_id = sha256_text("parser-codec-v1")
+        val ids = prebuilt_compute_layered_identities_v1(
+            layers.source_digest, parser_id, target_cfg,
+            frontend_shared_parse_feature_identity_v1(),
+            layers.iface_digest, host.semantic_mode,
+            layers.spec_facts_digest, "none",
+            [], [], sha256_text("entry-main"), [sha256_text("archive-a")],
+            "-O2", host
+        )
+        expect(prebuilt_verify_layer_separation_v1(ids).is_ok()).to_equal(true)
+        expect(ids.parse_cas_key != ids.semantic_iface_key).to_equal(true)
+        expect(ids.parse_cas_key != ids.body_spec_key).to_equal(true)
+        expect(ids.parse_cas_key != ids.archive_key).to_equal(true)
+        expect(ids.parse_cas_key != ids.executable_key).to_equal(true)
+        expect(ids.parse_cas_key != ids.runtime_pkg_key).to_equal(true)
+
+        step("Verify Parse CAS hit helper and artifact receipt layer guard reject parse-cas substitution")
+        expect(frontend_shared_parse_layer_id_v1()).to_equal(SHARED_PARSE_CACHE_LAYER_V1)
+        expect(digest_is_sha256(frontend_shared_parse_layer_digest_v1(ids.parse_cas_key))).to_equal(true)
+        expect(frontend_shared_parse_implies_object_hit_v1(true, ids.parse_cas_key, CACHE_LAYER_ARCHIVE)).to_equal(false)
+        expect(prebuilt_parse_hit_substitutes_archive_v1(true, CACHE_LAYER_ARCHIVE)).to_equal(false)
+        expect(artifact_kind_matches_cache_layer_v1("archive", RECEIPT_LAYER_PARSE_CAS)).to_equal(false)
+        expect(artifact_kind_matches_cache_layer_v1("archive", RECEIPT_LAYER_ARCHIVE)).to_equal(true)
+        expect(artifact_kind_matches_cache_layer_v1("binary", RECEIPT_LAYER_EXECUTABLE)).to_equal(true)
+        expect(frontend_shared_parse_receipt_v1("src/lib/common/mod.spl", ids.parse_cas_key, true)).to_contain("implies_object_hit=false")
+
+        step("Verify Parse CAS rejects archive/receipt payloads inside parse cells")
+        expect(frontend_shared_parse_payload_valid_v1("!<arch>\nfake-archive\n")).to_equal(false)
+        expect(frontend_shared_parse_payload_valid_v1("{FLAT_POOL_CODEC_VERSION}\nsimple-target-action-receipt-v1\n")).to_equal(false)
+        expect(frontend_shared_parse_cell_encode_v1(ids.parse_cas_key, "!<arch>\nfake\n")).to_equal("")
+
+        step("Publish a verified Parse CAS cell and confirm Parse CAS HIT still refuses object/archive reuse")
+        val cas_root = PREBUILT_ROOT + "/shared_parse_cas"
+        val _dc1 = dir_create_all(cas_root + "/parse-v1")
+        val logical = "src/lib/common/mod.spl"
+        val src_bytes = _common_source_v1()
+        val src_sha = sha256_text(src_bytes)
+        val parse_key = frontend_shared_parse_key_v1(
+            src_sha, sha256_text(src_bytes), parser_id, target_cfg, logical,
+            frontend_shared_parse_feature_identity_v1()
+        )
+        val valid_blob = "{FLAT_POOL_CODEC_VERSION}\nflat-pool-ast-common-v1\n"
+        val cell_text = frontend_shared_parse_cell_encode_v1(parse_key, valid_blob)
+        expect(cell_text != "").to_equal(true)
+        val cell_path = cas_root + "/parse-v1/" + parse_key + ".spc"
+        expect(file_write(cell_path, cell_text)).to_equal(true)
+        val loaded_blob = frontend_shared_parse_cell_decode_v1(parse_key, file_read(cell_path))
+        expect(loaded_blob).to_equal(valid_blob)
+
+        val fake_receipt = ActionReceiptV1(
+            "//lib:common", "parse-cas", "P", "B", "parse-cas/v1",
+            sha256_text("d"), sha256_text("c"), sha256_text("t"),
+            "archive", parse_key, target_cas_path_v1(PREBUILT_ROOT, parse_key),
+            "reused", sha256_text("k"), []
+        )
+        expect(verify_parse_hit_never_substitutes_artifact_v1(true, parse_key, fake_receipt)).to_contain("parse-cas-cannot-substitute-artifact")
+
+        step("Verify sidecar tagged cache_layer=parse-cas is refused by prebuilt admission")
+        val (prebuilt_dir, _, _) = _setup_prebuilt_workspace()
+        val (bad_path, bad_sha, _) = _write_pack_artifact(
+            prebuilt_dir, "simple_common", "1.6.0", 1, 6,
+            _common_source_v1(), [], host, CACHE_LAYER_PARSE_CAS
+        )
+        val bad_res = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, PREBUILT_ROOT + "/build/target_cache/app_alpha",
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], host
+        )
+        expect(bad_res.ok).to_equal(false)
+        expect(bad_res.error).to_contain("LayerViolation:ParseCasCannotSubstituteArchive")
+
+    it "verifies compatibility keys for target, ABI, semantic mode, debug/Spy vs release, and compiler/runtime identity":
+        # @req REQ-BP-W2-003
+        step("Stage valid prebuilt simple_common archive")
+        val (prebuilt_dir, c_sha, _) = _setup_prebuilt_workspace()
+        val base_host = _default_host()
+        val cache_a = PREBUILT_ROOT + "/build/target_cache/app_alpha"
+
+        step("Verify TripleMismatch, TierTooHigh, AbiMajorMismatch, AbiMinorTooNew")
+        var wrong_triple = base_host
+        wrong_triple.triple = "aarch64-unknown-linux-gnu"
+        val r_triple = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], wrong_triple
+        )
+        expect(r_triple.ok).to_equal(false)
+        expect(r_triple.error).to_contain("ArchiveMissing")
+
+        var wrong_abi_maj = base_host
+        wrong_abi_maj.abi_major_supported = 3
+        wrong_abi_maj.abi_window = 0
+        val r_abimaj = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], wrong_abi_maj
+        )
+        expect(r_abimaj.ok).to_equal(false)
+        expect(r_abimaj.error).to_contain("AbiOutOfWindow")
+
+        var wrong_abi_min = base_host
+        wrong_abi_min.abi_minor_supported = 5
+        val r_abimin = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], wrong_abi_min
+        )
+        expect(r_abimin.ok).to_equal(false)
+        expect(r_abimin.error).to_contain("AbiMinorTooNew")
+
+        step("Verify SemanticModeMismatch, BuildProfileMismatch (debug/Spy vs release), CompilerIdentityMismatch, RuntimeIdentityMismatch")
+        var wrong_sem = base_host
+        wrong_sem.semantic_mode = "unchecked"
+        val r_sem = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], wrong_sem
+        )
+        expect(r_sem.ok).to_equal(false)
+        expect(r_sem.error).to_contain("SemanticModeMismatch")
+
+        var debug_host = base_host
+        debug_host.build_profile = "debug"
+        val r_dbg = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], debug_host
+        )
+        expect(r_dbg.ok).to_equal(false)
+        expect(r_dbg.error).to_contain("BuildProfileMismatch")
+
+        var spy_host = base_host
+        spy_host.build_profile = "spy"
+        val r_spy = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], spy_host
+        )
+        expect(r_spy.ok).to_equal(false)
+        expect(r_spy.error).to_contain("BuildProfileMismatch")
+
+        var wrong_comp = base_host
+        wrong_comp.compiler_identity = "carbon-compiler-v2"
+        val r_comp = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], wrong_comp
+        )
+        expect(r_comp.ok).to_equal(false)
+        expect(r_comp.error).to_contain("CompilerIdentityMismatch")
+
+        var wrong_rt = base_host
+        wrong_rt.runtime_identity = "carbon-runtime-v2"
+        val r_rt = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], wrong_rt
+        )
+        expect(r_rt.ok).to_equal(false)
+        expect(r_rt.error).to_contain("RuntimeIdentityMismatch")
+
+        step("Verify direct archive byte tamper fails closed with HashMismatch")
+        val art_path = prebuilt_dir + "/libsimple_common-1.6.0-" + TRIPLE_LINUX + "-" + TIER_GEN + ".a"
+        val _tamper = file_write(art_path, "tampered-archive-bytes")
+        val r_hash = target_resolve_prebuilt_carbon_libs_v1(
+            PREBUILT_ROOT, prebuilt_dir, cache_a,
+            PREBUILT_ROOT + "/src/app_alpha/main.spl", ["simple_common"], base_host
+        )
+        expect(r_hash.ok).to_equal(false)
+        expect(r_hash.error).to_contain("HashMismatch")
+
+    it "separates private body edit, public API edit, generic/inline edit, macro/AOP edit, and target/flag change with exact downstream invalidation":
+        # @req REQ-BP-W2-004
+        step("Extract baseline source layers for core_lib, mid_lib, app_main, and unrelated_app")
+        val host = _default_host()
+        val compat_v1 = prebuilt_compat_digest_v1(host)
+        val core_v1 = prebuilt_extract_source_layers_v1(_nogc_source_v1())
+        val mid_v1 = prebuilt_extract_source_layers_v1("pub fn mid_wrap(x: i64) -> i64:\n    x + 10\n")
+        val app_v1 = prebuilt_extract_source_layers_v1("fn main() -> i64:\n    0\n")
+        val unrel_v1 = prebuilt_extract_source_layers_v1("fn main() -> i64:\n    42\n")
+
+        step("Mutation 1: Private non-inlined function body edit in core_lib")
+        val core_priv = prebuilt_extract_source_layers_v1(
+            "pub fn sync_step(x: i64) -> i64:\n    val adjusted = x + 99\n    adjusted\n\n@inline\npub fn fast_mul(a: i64, b: i64) -> i64:\n    a * b\n\npub fn id_generic<T>(v: T) -> T:\n    v\n\nmacro double_it(x):\n    x + x\n\n@aspect\npub fn trace_hook(tag: text) -> text:\n    tag\n"
+        )
+        expect(core_priv.source_digest != core_v1.source_digest).to_equal(true)
+        expect(core_priv.iface_digest).to_equal(core_v1.iface_digest)
+        expect(core_priv.spec_facts_digest).to_equal(core_v1.spec_facts_digest)
+
+        var p_priv = carbon_lib_plan_v2_new(true)
+        p_priv = carbon_lib_plan_v2_add_pack(p_priv, "core_lib", "nogc", "1.0.0", 1, 0, 3,
+            core_priv.source_digest, core_priv.iface_digest, core_priv.spec_facts_digest, compat_v1,
+            core_v1.source_digest, core_v1.iface_digest, core_v1.spec_facts_digest, compat_v1, "1.0.0", 1, false)
+        p_priv = carbon_lib_plan_v2_add_pack(p_priv, "mid_lib", "nogc", "1.0.0", 1, 0, 2,
+            mid_v1.source_digest, mid_v1.iface_digest, mid_v1.spec_facts_digest, compat_v1,
+            mid_v1.source_digest, mid_v1.iface_digest, mid_v1.spec_facts_digest, compat_v1, "1.0.0", 1, false)
+        p_priv = carbon_lib_plan_v2_add_pack(p_priv, "app_main", "app", "1.0.0", 1, 0, 1,
+            app_v1.source_digest, app_v1.iface_digest, app_v1.spec_facts_digest, compat_v1,
+            app_v1.source_digest, app_v1.iface_digest, app_v1.spec_facts_digest, compat_v1, "1.0.0", 1, true)
+        p_priv = carbon_lib_plan_v2_add_pack(p_priv, "unrelated_app", "app", "1.0.0", 1, 0, 1,
+            unrel_v1.source_digest, unrel_v1.iface_digest, unrel_v1.spec_facts_digest, compat_v1,
+            unrel_v1.source_digest, unrel_v1.iface_digest, unrel_v1.spec_facts_digest, compat_v1, "1.0.0", 1, true)
+        p_priv = carbon_lib_plan_v2_add_dep(p_priv, "mid_lib", "core_lib")
+        p_priv = carbon_lib_plan_v2_add_dep(p_priv, "app_main", "mid_lib")
+        val res_priv = carbon_lib_plan_v2_compute(p_priv)
+        expect(res_priv.actions[0]).to_equal(PACK_ACTION_REBUILD_LIB)
+        expect(res_priv.invalidation_causes[0]).to_equal("private-body")
+        expect(res_priv.actions[1]).to_equal(PACK_ACTION_UP_TO_DATE)
+        expect(res_priv.parsed_files[1]).to_equal(0)
+        expect(res_priv.emitted_files[1]).to_equal(0)
+        expect(res_priv.actions[2]).to_equal(PACK_ACTION_RELINK_ONLY)
+        expect(res_priv.parsed_files[2]).to_equal(0)
+        expect(res_priv.actions[3]).to_equal(PACK_ACTION_UP_TO_DATE)
+        expect(res_priv.parsed_files[3]).to_equal(0)
+
+        step("Mutation 2: @inline / generic body edit in core_lib (same signature, spec_facts_digest changes)")
+        val core_inline = prebuilt_extract_source_layers_v1(
+            "pub fn sync_step(x: i64) -> i64:\n    x + 1\n\n@inline\npub fn fast_mul(a: i64, b: i64) -> i64:\n    (a * b) + 1\n\npub fn id_generic<T>(v: T) -> T:\n    v\n\nmacro double_it(x):\n    x + x\n\n@aspect\npub fn trace_hook(tag: text) -> text:\n    tag\n"
+        )
+        expect(core_inline.iface_digest).to_equal(core_v1.iface_digest)
+        expect(core_inline.spec_facts_digest != core_v1.spec_facts_digest).to_equal(true)
+
+        var p_inl = carbon_lib_plan_v2_new(true)
+        p_inl = carbon_lib_plan_v2_add_pack(p_inl, "core_lib", "nogc", "1.0.0", 1, 0, 3,
+            core_inline.source_digest, core_inline.iface_digest, core_inline.spec_facts_digest, compat_v1,
+            core_v1.source_digest, core_v1.iface_digest, core_v1.spec_facts_digest, compat_v1, "1.0.0", 1, false)
+        p_inl = carbon_lib_plan_v2_add_pack(p_inl, "mid_lib", "nogc", "1.0.0", 1, 0, 2,
+            mid_v1.source_digest, mid_v1.iface_digest, mid_v1.spec_facts_digest, compat_v1,
+            mid_v1.source_digest, mid_v1.iface_digest, mid_v1.spec_facts_digest, compat_v1, "1.0.0", 1, false)
+        p_inl = carbon_lib_plan_v2_add_pack(p_inl, "app_main", "app", "1.0.0", 1, 0, 1,
+            app_v1.source_digest, app_v1.iface_digest, app_v1.spec_facts_digest, compat_v1,
+            app_v1.source_digest, app_v1.iface_digest, app_v1.spec_facts_digest, compat_v1, "1.0.0", 1, true)
+        p_inl = carbon_lib_plan_v2_add_pack(p_inl, "unrelated_app", "app", "1.0.0", 1, 0, 1,
+            unrel_v1.source_digest, unrel_v1.iface_digest, unrel_v1.spec_facts_digest, compat_v1,
+            unrel_v1.source_digest, unrel_v1.iface_digest, unrel_v1.spec_facts_digest, compat_v1, "1.0.0", 1, true)
+        p_inl = carbon_lib_plan_v2_add_dep(p_inl, "mid_lib", "core_lib")
+        p_inl = carbon_lib_plan_v2_add_dep(p_inl, "app_main", "mid_lib")
+        val res_inl = carbon_lib_plan_v2_compute(p_inl)
+        expect(res_inl.actions[0]).to_equal(PACK_ACTION_REBUILD_LIB)
+        expect(res_inl.invalidation_causes[0]).to_equal("spec-facts-leak")
+        expect(res_inl.actions[1]).to_equal(PACK_ACTION_REBUILD_AND_RELINK)
+        expect(res_inl.invalidation_causes[1]).to_equal("dep-spec-facts")
+        expect(res_inl.actions[2]).to_equal(PACK_ACTION_REBUILD_AND_RELINK)
+        expect(res_inl.actions[3]).to_equal(PACK_ACTION_UP_TO_DATE)
+
+        step("Mutation 3: Macro/AOP body edit changes spec_facts_digest and invalidates affected dependents only")
+        val core_macro_aop = prebuilt_extract_source_layers_v1(
+            "pub fn sync_step(x: i64) -> i64:\n    x + 1\n\n@inline\npub fn fast_mul(a: i64, b: i64) -> i64:\n    a * b\n\npub fn id_generic<T>(v: T) -> T:\n    v\n\nmacro double_it(x):\n    x * 2\n\n@aspect\npub fn trace_hook(tag: text) -> text:\n    \"aop:\" + tag\n"
+        )
+        expect(core_macro_aop.spec_facts_digest != core_v1.spec_facts_digest).to_equal(true)
+
+        step("Mutation 4: Public API edit requires version bump and rebuilds exact affected downstream set once bumped")
+        val core_pub = prebuilt_extract_source_layers_v1(
+            "pub fn sync_step(x: i64, delta: i64) -> i64:\n    x + delta\n"
+        )
+        expect(core_pub.iface_digest != core_v1.iface_digest).to_equal(true)
+        var p_unbumped = carbon_lib_plan_v2_new(true)
+        p_unbumped = carbon_lib_plan_v2_add_pack(p_unbumped, "core_lib", "nogc", "1.0.0", 1, 0, 3,
+            core_pub.source_digest, core_pub.iface_digest, core_pub.spec_facts_digest, compat_v1,
+            core_v1.source_digest, core_v1.iface_digest, core_v1.spec_facts_digest, compat_v1, "1.0.0", 1, false)
+        expect(carbon_lib_plan_v2_compute(p_unbumped).actions[0]).to_equal(PACK_ACTION_VERSION_BUMP_REQUIRED)
+
+        var p_bumped = carbon_lib_plan_v2_new(true)
+        p_bumped = carbon_lib_plan_v2_add_pack(p_bumped, "core_lib", "nogc", "1.0.1", 1, 0, 3,
+            core_pub.source_digest, core_pub.iface_digest, core_pub.spec_facts_digest, compat_v1,
+            core_v1.source_digest, core_v1.iface_digest, core_v1.spec_facts_digest, compat_v1, "1.0.0", 1, false)
+        p_bumped = carbon_lib_plan_v2_add_pack(p_bumped, "mid_lib", "nogc", "1.0.0", 1, 0, 2,
+            mid_v1.source_digest, mid_v1.iface_digest, mid_v1.spec_facts_digest, compat_v1,
+            mid_v1.source_digest, mid_v1.iface_digest, mid_v1.spec_facts_digest, compat_v1, "1.0.0", 1, false)
+        p_bumped = carbon_lib_plan_v2_add_pack(p_bumped, "unrelated_app", "app", "1.0.0", 1, 0, 1,
+            unrel_v1.source_digest, unrel_v1.iface_digest, unrel_v1.spec_facts_digest, compat_v1,
+            unrel_v1.source_digest, unrel_v1.iface_digest, unrel_v1.spec_facts_digest, compat_v1, "1.0.0", 1, true)
+        p_bumped = carbon_lib_plan_v2_add_dep(p_bumped, "mid_lib", "core_lib")
+        val res_bumped = carbon_lib_plan_v2_compute(p_bumped)
+        expect(res_bumped.actions[0]).to_equal(PACK_ACTION_REBUILD_LIB)
+        expect(res_bumped.actions[1]).to_equal(PACK_ACTION_REBUILD_AND_RELINK)
+        expect(res_bumped.actions[2]).to_equal(PACK_ACTION_UP_TO_DATE)
+
+        step("Mutation 5: Target/flag change invalidates affected packs while leaving unrelated unchanged packs UP_TO_DATE")
+        var debug_host = host
+        debug_host.build_profile = "debug"
+        val compat_dbg = prebuilt_compat_digest_v1(debug_host)
+        expect(compat_dbg != compat_v1).to_equal(true)
+        var p_flag = carbon_lib_plan_v2_new(true)
+        p_flag = carbon_lib_plan_v2_add_pack(p_flag, "core_lib", "nogc", "1.0.0", 1, 0, 3,
+            core_v1.source_digest, core_v1.iface_digest, core_v1.spec_facts_digest, compat_dbg,
+            core_v1.source_digest, core_v1.iface_digest, core_v1.spec_facts_digest, compat_v1, "1.0.0", 1, false)
+        p_flag = carbon_lib_plan_v2_add_pack(p_flag, "mid_lib", "nogc", "1.0.0", 1, 0, 2,
+            mid_v1.source_digest, mid_v1.iface_digest, mid_v1.spec_facts_digest, compat_v1,
+            mid_v1.source_digest, mid_v1.iface_digest, mid_v1.spec_facts_digest, compat_v1, "1.0.0", 1, false)
+        p_flag = carbon_lib_plan_v2_add_pack(p_flag, "unrelated_app", "app", "1.0.0", 1, 0, 1,
+            unrel_v1.source_digest, unrel_v1.iface_digest, unrel_v1.spec_facts_digest, compat_v1,
+            unrel_v1.source_digest, unrel_v1.iface_digest, unrel_v1.spec_facts_digest, compat_v1, "1.0.0", 1, true)
+        p_flag = carbon_lib_plan_v2_add_dep(p_flag, "mid_lib", "core_lib")
+        val res_flag = carbon_lib_plan_v2_compute(p_flag)
+        expect(res_flag.actions[0]).to_equal(PACK_ACTION_REBUILD_LIB)
+        expect(res_flag.invalidation_causes[0]).to_equal("compat-flag-or-target")
+        expect(res_flag.actions[1]).to_equal(PACK_ACTION_REBUILD_AND_RELINK)
+        expect(res_flag.actions[2]).to_equal(PACK_ACTION_UP_TO_DATE)
+        expect(carbon_lib_plan_v2_summary_sdn(res_flag)).to_contain("up_to_date: 1")

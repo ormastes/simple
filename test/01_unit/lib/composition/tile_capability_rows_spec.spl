@@ -1,0 +1,175 @@
+"""Unit specs for negotiated tile f16 GEMM, cooperative matrix, and async copy capability rows (TL2-C)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
+    ENV_ARCH_AARCH64_V1,
+    ENV_TILE_CAP_ASYNC_COPY_V1, ENV_TILE_CAP_COOP_MATRIX_V1, ENV_TILE_CAP_F16_GEMM_V1,
+    EnvironmentArenaRangeV1, EnvironmentDigest256V1, EnvironmentFeatureSetV1,
+    TileCapabilityAdmissionOutcomeV1, TileCapabilityKindV1,
+    TileCapabilityMaskV1, TileCapabilityRequirementLevelV1,
+    TileCapabilitySupportStatusV1, tile_capability_kind_bit_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.target_codegen_profile_v1.{
+    TARGET_CODEGEN_PROFILE_DESCRIPTOR_BYTES_V1, TARGET_CODEGEN_PROFILE_SCHEMA_V1,
+    TargetCodegenProfileV1, TargetTileCapabilityProfileV1,
+    TileCapabilityFactV1, TileCapabilityNegotiatedRowV1, TileCapabilityRowV1,
+    target_codegen_tile_capability_admit_v1, tile_capability_kind_name_v1,
+    tile_capability_mask_from_facts_v1, tile_capability_rows_negotiate_v1
+}
+
+fn _digest(value: u64) -> EnvironmentDigest256V1:
+    EnvironmentDigest256V1(w0: value, w1: 0u64, w2: 0u64, w3: 0u64)
+
+fn _base_profile() -> TargetCodegenProfileV1:
+    TargetCodegenProfileV1(
+        descriptor_size: TARGET_CODEGEN_PROFILE_DESCRIPTOR_BYTES_V1,
+        schema_version: TARGET_CODEGEN_PROFILE_SCHEMA_V1,
+        profile_identity: _digest(1u64),
+        target_identity: _digest(2u64),
+        target_architecture: ENV_ARCH_AARCH64_V1,
+        target_abi_id: 1u32,
+        target_object_format_id: 1u32,
+        target_endian_id: 1u16,
+        target_pointer_width_bits: 64u16,
+        requested_features: EnvironmentFeatureSetV1(
+            architecture: ENV_ARCH_AARCH64_V1,
+            words: EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)),
+        strict_requested_features: true,
+        backend_identity: _digest(3u64),
+        semantic_identity: _digest(4u64),
+        numerical_contract_id: 1u32
+    )
+
+describe "Tile capability rows negotiation (TL2-C)":
+    it "assigns distinct capability bits and canonical names for f16 GEMM, cooperative matrix, and async copy":
+        expect(tile_capability_kind_bit_v1(TileCapabilityKindV1.TileF16Gemm)).to_equal(
+            TileCapabilityMaskV1(bits: ENV_TILE_CAP_F16_GEMM_V1))
+        expect(tile_capability_kind_bit_v1(TileCapabilityKindV1.CooperativeMatrix)).to_equal(
+            TileCapabilityMaskV1(bits: ENV_TILE_CAP_COOP_MATRIX_V1))
+        expect(tile_capability_kind_bit_v1(TileCapabilityKindV1.AsyncCopy)).to_equal(
+            TileCapabilityMaskV1(bits: ENV_TILE_CAP_ASYNC_COPY_V1))
+        expect(tile_capability_kind_name_v1(TileCapabilityKindV1.TileF16Gemm)).to_equal("tile.f16_gemm")
+        expect(tile_capability_kind_name_v1(TileCapabilityKindV1.CooperativeMatrix)).to_equal("tile.cooperative_matrix")
+        expect(tile_capability_kind_name_v1(TileCapabilityKindV1.AsyncCopy)).to_equal("tile.async_copy")
+
+    it "rejects admission when a required capability row is missing or unsupported":
+        # @req REQ-TILE-009 REQ-TILE-006
+        step("Require TileF16Gemm and CooperativeMatrix while provider only offers TileF16Gemm")
+        val requested = [
+            TileCapabilityRowV1(
+                capability: TileCapabilityKindV1.TileF16Gemm,
+                requirement: TileCapabilityRequirementLevelV1.Required,
+                provenance: "kernel:gemm_relu:tile_f16"
+            ),
+            TileCapabilityRowV1(
+                capability: TileCapabilityKindV1.CooperativeMatrix,
+                requirement: TileCapabilityRequirementLevelV1.Required,
+                provenance: "sdn:profile:strict_tensorop"
+            )
+        ]
+        val offered = [
+            TileCapabilityFactV1(
+                capability: TileCapabilityKindV1.TileF16Gemm,
+                support: TileCapabilitySupportStatusV1.Native,
+                provider_provenance: "provider:vulkan_ring"
+            )
+        ]
+        val profile = TargetTileCapabilityProfileV1(base: _base_profile(), rows: requested)
+        val res = target_codegen_tile_capability_admit_v1(profile, [1u64], offered)
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("tile-capability-required-missing: tile.cooperative_matrix")
+        expect(res.unwrap_err()).to_contain("sdn:profile:strict_tensorop")
+
+        val unsupported_offered = [
+            TileCapabilityFactV1(
+                capability: TileCapabilityKindV1.TileF16Gemm,
+                support: TileCapabilitySupportStatusV1.Native,
+                provider_provenance: "provider:cpu_ref"
+            ),
+            TileCapabilityFactV1(
+                capability: TileCapabilityKindV1.CooperativeMatrix,
+                support: TileCapabilitySupportStatusV1.Unsupported,
+                provider_provenance: "provider:cpu_ref"
+            )
+        ]
+        val res2 = target_codegen_tile_capability_admit_v1(profile, [1u64], unsupported_offered)
+        expect(res2.is_err()).to_equal(true)
+        expect(res2.unwrap_err()).to_contain("tile-capability-required-missing: tile.cooperative_matrix")
+
+    it "admits with provenance when a preferred capability row is missing or unsupported":
+        # @req REQ-TILE-009 REQ-TILE-006
+        step("Require TileF16Gemm and prefer CooperativeMatrix + AsyncCopy; omit AsyncCopy from provider")
+        val requested = [
+            TileCapabilityRowV1(
+                capability: TileCapabilityKindV1.TileF16Gemm,
+                requirement: TileCapabilityRequirementLevelV1.Required,
+                provenance: "kernel:gemm:req"
+            ),
+            TileCapabilityRowV1(
+                capability: TileCapabilityKindV1.CooperativeMatrix,
+                requirement: TileCapabilityRequirementLevelV1.Preferred,
+                provenance: "schedule:prefer_mma"
+            ),
+            TileCapabilityRowV1(
+                capability: TileCapabilityKindV1.AsyncCopy,
+                requirement: TileCapabilityRequirementLevelV1.Preferred,
+                provenance: "schedule:prefer_cp_async"
+            )
+        ]
+        val offered = [
+            TileCapabilityFactV1(
+                capability: TileCapabilityKindV1.TileF16Gemm,
+                support: TileCapabilitySupportStatusV1.EmulatedReference,
+                provider_provenance: "provider:cpu_reference"
+            ),
+            TileCapabilityFactV1(
+                capability: TileCapabilityKindV1.CooperativeMatrix,
+                support: TileCapabilitySupportStatusV1.Unsupported,
+                provider_provenance: "provider:cpu_reference"
+            )
+        ]
+        val profile = TargetTileCapabilityProfileV1(base: _base_profile(), rows: requested)
+        val admitted = target_codegen_tile_capability_admit_v1(profile, [1u64], offered).unwrap()
+        expect(admitted.required_mask).to_equal(TileCapabilityMaskV1(bits: ENV_TILE_CAP_F16_GEMM_V1))
+        expect(admitted.preferred_mask).to_equal(
+            TileCapabilityMaskV1(bits: ENV_TILE_CAP_COOP_MATRIX_V1 | ENV_TILE_CAP_ASYNC_COPY_V1))
+        expect(admitted.admitted_mask).to_equal(TileCapabilityMaskV1(bits: ENV_TILE_CAP_F16_GEMM_V1))
+        expect(admitted.negotiated_rows[0].outcome).to_equal(TileCapabilityAdmissionOutcomeV1.AdmittedEmulated)
+        expect(admitted.negotiated_rows[0].provenance).to_contain("provider:cpu_reference")
+        expect(admitted.negotiated_rows[1].outcome).to_equal(TileCapabilityAdmissionOutcomeV1.DeclinedPreferredMissing)
+        expect(admitted.negotiated_rows[1].provenance).to_contain("schedule:prefer_mma")
+        expect(admitted.negotiated_rows[1].provenance).to_contain("declined=unsupported-preferred")
+        expect(admitted.negotiated_rows[2].outcome).to_equal(TileCapabilityAdmissionOutcomeV1.DeclinedPreferredMissing)
+        expect(admitted.negotiated_rows[2].provenance).to_contain("schedule:prefer_cp_async")
+        expect(admitted.negotiated_rows[2].provenance).to_contain("declined=missing-preferred")
+
+    it "computes capability bitmask across all offered native and emulated facts":
+        val offered = [
+            TileCapabilityFactV1(
+                capability: TileCapabilityKindV1.TileF16Gemm,
+                support: TileCapabilitySupportStatusV1.Native,
+                provider_provenance: "gb10:sm121"
+            ),
+            TileCapabilityFactV1(
+                capability: TileCapabilityKindV1.CooperativeMatrix,
+                support: TileCapabilitySupportStatusV1.Native,
+                provider_provenance: "gb10:sm121"
+            ),
+            TileCapabilityFactV1(
+                capability: TileCapabilityKindV1.AsyncCopy,
+                support: TileCapabilitySupportStatusV1.Native,
+                provider_provenance: "gb10:sm121"
+            )
+        ]
+        val mask = tile_capability_mask_from_facts_v1(offered)
+        expect(mask).to_equal(TileCapabilityMaskV1(
+            bits: ENV_TILE_CAP_F16_GEMM_V1 | ENV_TILE_CAP_COOP_MATRIX_V1 | ENV_TILE_CAP_ASYNC_COPY_V1))
+        val rows = tile_capability_rows_negotiate_v1([
+            TileCapabilityRowV1(
+                capability: TileCapabilityKindV1.AsyncCopy,
+                requirement: TileCapabilityRequirementLevelV1.Required,
+                provenance: "kernel:pipelined_gemm"
+            )
+        ], offered).unwrap()
+        expect(rows[0].outcome).to_equal(TileCapabilityAdmissionOutcomeV1.AdmittedNative)

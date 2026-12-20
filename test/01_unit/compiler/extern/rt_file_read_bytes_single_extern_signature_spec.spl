@@ -1,0 +1,133 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+"""
+## Purpose and audience
+Purpose: Prove that rt_file_read_bytes has a single extern signature.
+Audience: compiler and tooling engineers who maintain this spec.
+"""
+# @req: REQ-COMPILER-EXTERN-001 — stable requirement identity for this spec.
+
+use std.io_runtime.{shell_output}
+
+# Guards the nullable packed-byte ABI, including failure as nil.
+# runtime_native.c rt_file_read_bytes returns 0 on failure and allocates with
+# rt_byte_array_new_len on success. simple_core/core_fs.spl uses tagged nil
+# on failure and the same byte-array constructor. Thus the Simple declaration
+# is [u8]?: optionality preserves the failure channel, and u8 preserves width.
+# A successful empty array remains distinct from an unreadable file.
+# Guard: doc/08_tracking/bug/rt_file_read_bytes_declared_with_six_return_types_2026-08-09.md
+
+# Scan roots are named explicitly. A recursive grep from the repo root walks
+# `build/`, `.git/`, and `src/compiler_rust/target/` and does NOT finish inside
+# a 120s budget -- and a TIMED-OUT grep returns EMPTY, which reads as "no
+# declarations, all clean". Measured on 2026-08-09: root scan killed at 120s
+# with empty output; these four roots complete in seconds. Never widen this to
+# `.` without re-checking the wall time.
+val SCAN_ROOTS = "src test scripts examples"
+
+val ANCHOR = "^[[:space:]]*extern fn rt_file_read_bytes\\("
+
+fn decl_return_types() -> text:
+    # Distinct return types of anchored top-level `extern fn` declarations.
+    # The anchor is what keeps the two in-string occurrences in
+    # test/*/sffi/rsa_sha512_reference_import_spec.spl (a source fixture the
+    # spec compiles at runtime) out of the count -- they are preceded by a
+    # quote, not by whitespace.
+    # Deduplicate in Simple instead of piping through `sort` (which resolves to
+    # Windows system32 sort.exe on Windows hosts and fails on `-u`).
+    val cmd = "/usr/bin/grep -rh --include='*.spl' --exclude-dir=vendor -E '" + ANCHOR + "' src test scripts examples"
+    var seen: [text] = []
+    for raw_line in shell_output(cmd).split("\n"):
+        val line = raw_line.trim()
+        val arrow_idx = line.find("-> ")
+        if arrow_idx >= 0:
+            val ret_ty = line.slice(arrow_idx + 3).trim()
+            if ret_ty != "" and not seen.contains(ret_ty):
+                seen = seen.push(ret_ty)
+    seen.sort()
+    seen.join(" ")
+
+fn decl_type_count() -> i64:
+    val types = decl_return_types()
+    if types == "":
+        return 0
+    types.split(" ").len()
+
+fn decls_with_return(ret: text) -> i64:
+    val cmd = "/usr/bin/grep -rh --include='*.spl' --exclude-dir=vendor -E '" + ANCHOR + ".*-> " + ret + "$' src test scripts examples "
+        + "| wc -l"
+    shell_output(cmd).trim().to_i64()
+
+use std.spec.step
+
+describe "rt_file_read_bytes has a single extern signature":
+    # @manual scenario evidence
+
+    # --- Oracle self-checks -------------------------------------------------
+    # A symbol-sweep oracle in this repo fails open three ways: the scan can
+    # silently match nothing, match everything, or return empty because the
+    # command errored (a TIMED-OUT grep returns empty and reads as "clean").
+    # These three examples close those holes, so a green verdict below means
+    # something.
+
+    it "positive control: the scanner finds the declarations that certainly exist":
+        # @req REQ-SSPEC-COMPILER
+        step("positive control: the scanner finds the declarations that certainly exist")
+        step("Verify: positive control: the scanner finds the declarations that certainly exist")
+        # @req: REQ-COMPILER-EXTERN-001
+        # There are dozens of `-> [u8]?` declarations. Zero means the scan
+        # broke, not that the repo is clean.
+        expect(decls_with_return("\\[u8\\]\\?") >= 20).to_equal(true)
+
+    it "negative control: the anchor does not match a return type nobody uses":
+        # @req REQ-SSPEC-COMPILER
+        step("negative control: the anchor does not match a return type nobody uses")
+        step("Verify: negative control: the anchor does not match a return type nobody uses")
+        expect(decls_with_return("NoSuchReturnTypeXyzzy")).to_equal(0)
+
+    it "control: the scan produces a non-empty type set":
+        # @req REQ-SSPEC-COMPILER
+        step("control: the scan produces a non-empty type set")
+        step("Verify: control: the scan produces a non-empty type set")
+        # Distinguishes "clean" from "the command errored and printed nothing".
+        expect(decl_return_types() == "").to_equal(false)
+
+    # --- Shapes that were converged away ------------------------------------
+
+    it "no module declares the raw i64 handle form":
+        # @req REQ-SSPEC-COMPILER
+        step("no module declares the raw i64 handle form")
+        step("Verify: no module declares the raw i64 handle form")
+        # `-> i64` skipped array decoding entirely and exposed the tagged
+        # pointer. Removed from src/compiler_rust/lib/std/src/sys/sffi/io.spl.
+        expect(decls_with_return("i64")).to_equal(0)
+
+    it "no module declares a List<i32> element width":
+        # @req REQ-SSPEC-COMPILER
+        step("no module declares a List<i32> element width")
+        step("Verify: no module declares a List<i32> element width")
+        # `List<i32>` decodes 4-byte elements out of a 1-byte-element array.
+        # Converged in src/compiler_rust/lib/std/src/infra/file_io.spl.
+        expect(decls_with_return("List<i32>")).to_equal(0)
+
+    # --- The actual property ------------------------------------------------
+
+    it "declares exactly one return type repo-wide":
+        # @req REQ-SSPEC-COMPILER
+        step("declares exactly one return type repo-wide")
+        step("Verify: declares exactly one return type repo-wide")
+        # Surfacing the type set makes a failure self-diagnosing: it names the
+        # shapes that are still disagreeing.
+        expect(decl_return_types()).to_equal("[u8]?")
+        expect(decl_type_count()).to_equal(1)  # oracle: 1 — named expected value from the requirement
+
+    it "the one return type matches the C runtime ABI":
+        # @req REQ-SSPEC-COMPILER
+        step("the one return type matches the C runtime ABI")
+        step("Verify: the one return type matches the C runtime ABI")
+        # Not "whatever the declarations agree on" -- what the C actually
+        # returns. `rt_byte_array_new_len` is the byte-array constructor.
+        val cmd = "/usr/bin/grep -c 'rt_byte_array_new_len' src/runtime/runtime_native.c"
+        expect(shell_output(cmd).trim().to_i64() >= 1).to_equal(true)

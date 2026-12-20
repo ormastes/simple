@@ -1,0 +1,110 @@
+# @req REQ-SSPEC-COMPILER
+# Reproducer for doc/08_tracking/bug/if_chain_match_no_arm_matched_is_silent_2026-10-10.md:
+# In HirLowering.build_if_chain:
+#   1. A refutable last arm (e.g. `case (2, y): 2`) must test its pattern and
+#      trap in the else branch instead of running unconditionally.
+#   2. A guarded last arm whose guard is false must trap in the else branch
+#      instead of yielding an uninitialized/placeholder value.
+use std.spec.{describe, it, expect}
+use compiler.common.config.Logger
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.expressions.*
+use compiler.mir.mir.*
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+fn _lower_mir(src: text) -> MirModule:
+    val parsed = parse_full_frontend(src, "testdata/if_chain_panic.spl", "if_chain_panic", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/if_chain_panic.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    lowering.lower_module(hir)
+
+fn _find_mir_fn(mir: MirModule, name: text) -> MirFunction?:
+    for function in mir.functions.values():
+        if function.name == name or function.name.ends_with("." + name):
+            return Some(function)
+    nil
+
+fn _exec_mir(mir: MirModule, name: text) -> (i64?, text?):
+    var table: {text: MirFunction} = {}
+    for function in mir.functions.values():
+        table[function.name] = function
+    val f = _find_mir_fn(mir, name)
+    if not f.?:
+        return (None, Some("missing function"))
+    var interp = MirInterpreter.create()
+    interp.set_function_table(table)
+    interp.execute_function(f.unwrap())
+
+fn _block_calls_panic(blk: HirBlock) -> bool:
+    if not blk.has:
+        return false
+    match blk.value.kind:
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.NamedVar(_, name):
+                    return name == "panic"
+                case _:
+                    return false
+        case _:
+            return false
+
+describe "if-chain match traps when no arm matches":
+    it "emits an If with a panic else branch for a refutable or guarded last arm":
+        val sp = Span.default()
+        var hl = HirLowering.with_filename("testdata/if_chain_last.spl")
+        val s_sym = hl.symbols.define("__s", SymbolKind.Variable, nil, sp, Visibility.Private, false, nil)
+        val scrut = HirExpr(kind: HirExprKind.Var(s_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val one = HirExpr(kind: HirExprKind.IntLit(1, nil), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val two = HirExpr(kind: HirExprKind.IntLit(2, nil), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val body = HirBlock(stmts: [], has: true, value: two, span: sp)
+        val lit_pat = HirPattern(kind: HirPatternKind.Literal(one), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val refutable_arm = HirMatchArm(pattern: lit_pat, has_guard: false, guard: nil, body: body, span: sp)
+        val ref_expr = hl.build_if_chain(scrut, [refutable_arm], 0, sp)
+        var ref_has_panic_else = false
+        match ref_expr.kind:
+            case HirExprKind.If(_, _, else_opt):
+                if val eb = else_opt:
+                    ref_has_panic_else = _block_calls_panic(eb)
+            case _:
+                ()
+        expect(ref_has_panic_else).to_equal(true)
+
+        val wild_pat = HirPattern(kind: HirPatternKind.Wildcard, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val cond_false = HirExpr(kind: HirExprKind.BoolLit(false), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val guarded_arm = HirMatchArm(pattern: wild_pat, has_guard: true, guard: cond_false, body: body, span: sp)
+        val guard_expr = hl.build_if_chain(scrut, [guarded_arm], 0, sp)
+        var guard_has_panic_else = false
+        match guard_expr.kind:
+            case HirExprKind.If(_, _, else_opt2):
+                if val eb2 = else_opt2:
+                    guard_has_panic_else = _block_calls_panic(eb2)
+            case _:
+                ()
+        expect(guard_has_panic_else).to_equal(true)
+
+    it "traps in MIR when a tuple match misses a refutable last arm":
+        val src = "fn hit() -> i64:\n    val a = 2\n    val b = 9\n    match (a, b):\n        case (1, y): 1\n        case (2, y): 2\n\nfn miss() -> i64:\n    val a = 3\n    val b = 0\n    match (a, b):\n        case (1, y): 1\n        case (2, y): 2\n"
+        val mir = _lower_mir(src)
+        val (hit_val, hit_err) = _exec_mir(mir, "hit")
+        expect(hit_err ?? "").to_equal("")
+        expect(hit_val ?? -1).to_equal(2)
+        val (_, miss_err) = _exec_mir(mir, "miss")
+        expect(miss_err.is_some()).to_equal(true)
+
+    it "traps in MIR when a guarded last tuple arm fails its guard":
+        val src = "fn hit_guarded() -> i64:\n    val a = 1\n    val b = 20\n    match (a, b):\n        case (1, y) if y > 10: 1\n\nfn miss_guarded() -> i64:\n    val a = 1\n    val b = 5\n    match (a, b):\n        case (1, y) if y > 10: 1\n"
+        val mir = _lower_mir(src)
+        val (hit_val, hit_err) = _exec_mir(mir, "hit_guarded")
+        expect(hit_err ?? "").to_equal("")
+        expect(hit_val ?? -1).to_equal(1)
+        val (_, miss_err) = _exec_mir(mir, "miss_guarded")
+        expect(miss_err.is_some()).to_equal(true)

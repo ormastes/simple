@@ -1,0 +1,150 @@
+# HTTP/2 request field-section validation — RFC 9113 sections 8.2-8.3.
+
+use std.common.hpack.encoder.{HpackHeader}
+
+val H2_MAX_HEADER_LIST_BYTES: i64 = 65536
+
+class H2RequestHeaderValidation:
+    valid: bool
+    reason: text
+
+fn _h2_is_lower_token_char(c: i64) -> bool:
+    if c >= 97 and c <= 122: return true
+    if c >= 48 and c <= 57: return true
+    c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42 or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96 or c == 124 or c == 126
+
+pub fn h2_validate_request_headers(headers: [HpackHeader]) -> H2RequestHeaderValidation:
+    var saw_regular = false
+    var saw_method = false
+    var saw_scheme = false
+    var saw_path = false
+    var saw_authority = false
+    var method = ""
+    var header_list_size: i64 = 0
+    var i = 0
+    while i < headers.len():
+        val h = headers[i]
+        header_list_size = header_list_size + h.name.byte_len() + h.value.byte_len() + 32
+        if header_list_size > H2_MAX_HEADER_LIST_BYTES:
+            return H2RequestHeaderValidation(valid: false, reason: "header list exceeds connection limit")
+        if h.name.len() == 0:
+            return H2RequestHeaderValidation(valid: false, reason: "empty header name")
+        var ni = 0
+        while ni < h.name.byte_len():
+            val c = h.name.byte_at(ni)
+            if not (ni == 0 and c == 58) and not _h2_is_lower_token_char(c):
+                return H2RequestHeaderValidation(valid: false, reason: "invalid or uppercase header name")
+            ni = ni + 1
+        var vi = 0
+        while vi < h.value.byte_len():
+            val c = h.value.byte_at(vi)
+            if c == 0 or c == 10 or c == 13:
+                return H2RequestHeaderValidation(valid: false, reason: "invalid header value byte")
+            vi = vi + 1
+        val pseudo = h.name.byte_at(0) == 58
+        if pseudo:
+            if saw_regular:
+                return H2RequestHeaderValidation(valid: false, reason: "pseudo-header after regular header")
+            if h.name == ":method":
+                if saw_method: return H2RequestHeaderValidation(valid: false, reason: "duplicate :method")
+                if h.value.len() == 0: return H2RequestHeaderValidation(valid: false, reason: "empty :method")
+                saw_method = true
+                method = h.value
+            elif h.name == ":scheme":
+                if saw_scheme: return H2RequestHeaderValidation(valid: false, reason: "duplicate :scheme")
+                if h.value.len() == 0: return H2RequestHeaderValidation(valid: false, reason: "empty :scheme")
+                saw_scheme = true
+            elif h.name == ":path":
+                if saw_path: return H2RequestHeaderValidation(valid: false, reason: "duplicate :path")
+                saw_path = true
+                if h.value.len() == 0: return H2RequestHeaderValidation(valid: false, reason: "empty :path")
+            elif h.name == ":authority":
+                if saw_authority: return H2RequestHeaderValidation(valid: false, reason: "duplicate :authority")
+                if h.value.len() == 0: return H2RequestHeaderValidation(valid: false, reason: "empty :authority")
+                saw_authority = true
+            else:
+                return H2RequestHeaderValidation(valid: false, reason: "unknown request pseudo-header")
+        else:
+            saw_regular = true
+            if h.name == "connection" or h.name == "proxy-connection" or h.name == "keep-alive" or h.name == "upgrade" or h.name == "transfer-encoding":
+                return H2RequestHeaderValidation(valid: false, reason: "connection-specific header")
+            if h.name == "te" and h.value != "trailers":
+                return H2RequestHeaderValidation(valid: false, reason: "invalid TE value")
+        i = i + 1
+    if not saw_method:
+        return H2RequestHeaderValidation(valid: false, reason: "missing :method")
+    if method == "CONNECT":
+        if not saw_authority or saw_scheme or saw_path:
+            return H2RequestHeaderValidation(valid: false, reason: "invalid CONNECT pseudo-headers")
+    elif not saw_scheme or not saw_path:
+        return H2RequestHeaderValidation(valid: false, reason: "missing :scheme or :path")
+    H2RequestHeaderValidation(valid: true, reason: "")
+
+# ---------------------------------------------------------------------------
+# Strict authority-source validation — RFC 9113 §8.3.1 / RFC 7540 §8.1.2.3.
+#
+# `h2_validate_request_headers` above is the tolerant wire gate: it admits
+# host-only sections, matching and conflicting :authority/Host pairs, and
+# requests with no authority, because the connection layer canonicalizes
+# Host fields to a single authoritative value downstream (see
+# `_decode_and_buffer_request`). This function is the strict policy a server
+# applies when it must reject rather than canonicalize:
+#
+# - An ordinary request needs exactly one authority source: :authority or a
+#   single Host field. Neither source is "missing request authority".
+# - :authority and Host may both be present only when they identify the same
+#   entity; comparison is ASCII case-insensitive (no default-port
+#   normalization, parity with the HTTP/1 Host policy).
+# - Duplicate Host fields are never valid (Host is not list-based).
+# - CONNECT requires :authority (RFC 9113 §8.5); an accompanying Host must
+#   still agree with it.
+# - OPTIONS * does not require an authority, but a conflicting pair is still
+#   rejected.
+#
+# Returns "" when the authority sources are well-formed, else a short reason.
+# Callers map a nonempty result to a malformed-request rejection.
+# ---------------------------------------------------------------------------
+
+fn _h2_normalized_authority(value: text) -> text:
+    value.lower()
+
+pub fn h2_request_authority_error(headers: [HpackHeader]) -> text:
+    var method = ""
+    var path = ""
+    var authority = ""
+    var saw_authority = false
+    var host_count = 0
+    var host_value = ""
+    var i = 0
+    while i < headers.len():
+        val h = headers[i]
+        if h.name == ":method":
+            method = h.value
+        elif h.name == ":path":
+            path = h.value
+        elif h.name == ":authority":
+            saw_authority = true
+            authority = h.value
+        elif h.name == "host":
+            host_count = host_count + 1
+            host_value = h.value
+        i = i + 1
+    if host_count > 1:
+        return "multiple host fields"
+    if method == "CONNECT":
+        if not saw_authority:
+            return "CONNECT requires :authority"
+        if host_count == 1 and _h2_normalized_authority(authority) != _h2_normalized_authority(host_value):
+            return ":authority and host mismatch"
+        return ""
+    if method == "OPTIONS" and path == "*":
+        if saw_authority and host_count == 1 and _h2_normalized_authority(authority) != _h2_normalized_authority(host_value):
+            return ":authority and host mismatch"
+        return ""
+    if not saw_authority and host_count == 0:
+        return "missing request authority"
+    if saw_authority and host_count == 1 and _h2_normalized_authority(authority) != _h2_normalized_authority(host_value):
+        return ":authority and host mismatch"
+    ""
+
+export H2RequestHeaderValidation, H2_MAX_HEADER_LIST_BYTES, h2_request_authority_error

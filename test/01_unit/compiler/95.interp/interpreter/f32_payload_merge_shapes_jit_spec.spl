@@ -1,0 +1,113 @@
+# @jit_spec_entry
+"""Mixed f32/f64 merge shapes keep their values under the seed JIT.
+
+## Purpose and audience
+
+For seed JIT maintainers guarding the tail-merge slot type rule
+(`if_merge_local_ty`): when one arm yields `f32` and another yields `f64`
+the merge slot must widen to `f64`, never fall back to `i64` (which zeroes
+both arms). This spec covers shapes next to the original
+BUG-CRANELIFT-F32-ENUM-PAYLOAD-ZERO-20261210 reproducer: an `f32` field in
+a multi-field variant, an `f32` payload returned through `Option`, and an
+`f64` payload neighbour that must stay exact.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+
+extern fn rt_is_jit_runtime() -> bool
+
+enum Shape:
+    Rect(i64, f32, f64)
+    Dot(f64)
+    Empty
+
+fn rect_width(s: Shape) -> f32:
+    match s:
+        Shape.Rect(_, w, _): w
+        Shape.Dot(_): 0.25
+        Shape.Empty: 0.75
+
+fn wide(s: Shape) -> f64:
+    match s:
+        Shape.Rect(_, _, h): h
+        Shape.Dot(r): r
+        Shape.Empty: 0.125
+
+fn width_opt(s: Shape) -> Option<f32>:
+    match s:
+        Shape.Rect(_, w, _): Some(w)
+        _: None
+
+enum Tri:
+    A(f32)
+    C(f32)
+    B
+
+fn tri_payloads_first(t: Tri) -> f32:
+    match t:
+        Tri.A(v): v
+        Tri.C(w): w
+        Tri.B: 0.5
+
+fn tri_literal_first(t: Tri) -> f32:
+    match t:
+        Tri.B: 0.5
+        Tri.A(v): v
+        Tri.C(w): w
+
+fn pick(flag: bool, x: f32) -> f32:
+    if flag:
+        x
+    else:
+        2.5
+
+describe "mixed f32/f64 merge shapes under the seed JIT":
+    it "runs on the JIT runtime":
+        # @req REQ-SSPEC-UNIT
+        step("runs on the JIT runtime")
+        expect(rt_is_jit_runtime()).to_equal(true)
+
+    it "returns an f32 field of a multi-field variant from a tail match":
+        # @req REQ-SSPEC-UNIT
+        step("returns an f32 field of a multi-field variant from a tail match")
+        val w: f32 = 3.5
+        expect(rect_width(Shape.Rect(7, w, 9.75)) as f64).to_equal(3.5)
+        expect(rect_width(Shape.Dot(1.0)) as f64).to_equal(0.25)
+        expect(rect_width(Shape.Empty) as f64).to_equal(0.75)
+
+    it "keeps the f64 neighbour payload exact":
+        # @req REQ-SSPEC-UNIT
+        step("keeps the f64 neighbour payload exact")
+        val w: f32 = 3.5
+        expect(wide(Shape.Rect(7, w, 9.75))).to_equal(9.75)
+        expect(wide(Shape.Dot(1.0625))).to_equal(1.0625)
+        expect(wide(Shape.Empty)).to_equal(0.125)
+
+    it "returns an f32 payload through Option":
+        # @req REQ-SSPEC-UNIT
+        step("returns an f32 payload through Option")
+        val w: f32 = 3.5
+        val got = width_opt(Shape.Rect(7, w, 9.75))
+        expect(got.is_some()).to_equal(true)
+        expect(got.unwrap() as f64).to_equal(3.5)
+        expect(width_opt(Shape.Empty).is_none()).to_equal(true)
+
+    it "merges an f32 parameter with an f64 literal in a tail if":
+        # @req REQ-SSPEC-UNIT
+        step("merges an f32 parameter with an f64 literal in a tail if")
+        val x: f32 = 1.75
+        expect(pick(true, x) as f64).to_equal(1.75)
+        expect(pick(false, x) as f64).to_equal(2.5)
+
+    it "returns every arm of a three-arm f32/f64 tail match in either order":
+        # @req REQ-SSPEC-UNIT
+        step("returns every arm of a three-arm f32/f64 tail match in either order")
+        val g: f32 = 1.25
+        val h: f32 = 2.75
+        expect(tri_payloads_first(Tri.A(g)) as f64).to_equal(1.25)
+        expect(tri_payloads_first(Tri.C(h)) as f64).to_equal(2.75)
+        expect(tri_payloads_first(Tri.B) as f64).to_equal(0.5)
+        expect(tri_literal_first(Tri.A(g)) as f64).to_equal(1.25)
+        expect(tri_literal_first(Tri.C(h)) as f64).to_equal(2.75)
+        expect(tri_literal_first(Tri.B) as f64).to_equal(0.5)

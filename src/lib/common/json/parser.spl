@@ -1,0 +1,287 @@
+# JSON Parser
+#
+# Purpose: Tokenization and parsing of JSON text into JSON values
+#
+# Contains:
+# - Tokenization (re-exported from tokenizer.spl): json_tokenize, json_skip_whitespace
+# - Parsing: json_parse, json_parse_with_error, json_parse_tokens
+# - Value parsing: json_parse_value_at, json_parse_object_at, json_parse_array_at
+#
+# NOTE (bug json-parser-nested-object-nil, re-diagnosed): a directly nested
+# object value, e.g. json_parse("{\"a\": {\"b\": 1}}"), was reported to return
+# nil while the same nesting through an intermediate array,
+# json_parse("{\"a\": [{\"b\": 1}]}"), parsed fine -- appearing to be a
+# recursive-descent bug in json_parse_object_at/json_parse_value_at below.
+# It is NOT: this parser handles arbitrary object nesting correctly (see
+# regression cases in test/01_unit/lib/common/parsers_json_core_spec.spl,
+# context "nested object parsing"). The nil is produced by a separate,
+# already-filed language/interpreter defect: Simple's string-literal lexer
+# treats `{{`/`}}` as escapes for a literal `{`/`}` (needed for `{expr}`
+# interpolation) and silently collapses ANY `}}`/`{{` pair to one brace, even
+# with no interpolation intent -- so a hand-written .spl literal ending a
+# directly-nested JSON object in `}}` loses its final brace before json_parse
+# ever runs. See doc/08_tracking/bug/string_literal_double_brace_collapse_2026-06-16.md
+# (open; not fixable in this module). If you build JSON text as an .spl string
+# literal, prefer `+` concatenation over embedding a raw `}}`/`{{` sequence.
+
+
+
+use std.common.json.tokenizer.{json_tokenize, json_tokenize_bounded, json_unescape_string, json_token_depth_error}
+
+export use std.common.json.tokenizer.{json_skip_whitespace, json_string_escapes_are_valid, json_number_is_valid, json_tokenize, json_tokenize_bounded, json_unescape_string}
+
+# @allow(primitive_api): byte/token/depth limit counts
+pub struct JsonParseLimits:
+    max_source_bytes: i64
+    max_tokens: i64
+    max_depth: i64
+
+pub fn json_parse_limits_default() -> JsonParseLimits:
+    JsonParseLimits(max_source_bytes: 1048576, max_tokens: 65536, max_depth: 64)
+
+fn json_parser_null():
+    ("null", nil)
+
+fn json_parser_boolean(value: bool):
+    ("boolean", value)
+
+fn json_parser_number(value: f64):
+    ("number", value)
+
+fn json_parser_string(value: text):
+    ("string", value)
+
+fn json_parser_array(values: [any]):
+    ("array", values)
+
+fn json_parser_object(pairs: {text: any}):
+    ("object", pairs)
+
+fn _json_parse_value_at(tokens: [(text, text)], pos: i64, reject_duplicate_keys: bool) -> (bool, any, text, i64):
+    """Parse value at token position.
+
+    Args:
+        tokens: Token array
+        pos: Current position
+
+    Returns:
+        (success, value, error_message, next_position)
+    """
+    if pos >= tokens.len():
+        return (false, nil, "Unexpected end of input", pos)
+    val token = tokens[pos]
+    val token_type = token.0
+    val token_value = token.1
+    if token_type == "STRING":
+        val unescaped = json_unescape_string(token_value)
+        return (true, json_parser_string(unescaped), "", pos + 1)
+    if token_type == "NUMBER":
+        val num = token_value.to_float()
+        return (true, json_parser_number(num), "", pos + 1)
+    if token_type == "TRUE":
+        return (true, json_parser_boolean(true), "", pos + 1)
+    if token_type == "FALSE":
+        return (true, json_parser_boolean(false), "", pos + 1)
+    if token_type == "NULL":
+        return (true, json_parser_null(), "", pos + 1)
+    if token_type == "LBRACKET":
+        return _json_parse_array_at(tokens, pos, reject_duplicate_keys)
+    if token_type == "LBRACE":
+        return _json_parse_object_at(tokens, pos, reject_duplicate_keys)
+    if token_type == "INVALID":
+        return (false, nil, "Unexpected token: {token_value}", pos)
+    (false, nil, "Unexpected token: {token_type}", pos)
+
+fn _json_parse_array_at(tokens: [(text, text)], pos: i64, reject_duplicate_keys: bool) -> (bool, any, text, i64):
+    """Parse array at token position.
+
+    Args:
+        tokens: Token array
+        pos: Current position (should be at LBRACKET)
+
+    Returns:
+        (success, array_value, error_message, next_position)
+    """
+    var p = pos + 1
+    var elements: [any] = []
+    while p < tokens.len():
+        val token = tokens[p]
+        val token_type = token.0
+        if token_type == "RBRACKET":
+            return (true, json_parser_array(elements), "", p + 1)
+        if elements.len() > 0:
+            if token_type != "COMMA":
+                return (false, nil, "Expected comma in array", p)
+            p = p + 1
+        val result = _json_parse_value_at(tokens, p, reject_duplicate_keys)
+        val success = result.0
+        val value = result.1
+        val error_msg = result.2
+        val next_pos = result.3
+        if not success:
+            return (false, nil, error_msg, next_pos)
+        elements.push(value)
+        p = next_pos
+    (false, nil, "Unclosed array", p)
+
+fn _json_parse_object_at(tokens: [(text, text)], pos: i64, reject_duplicate_keys: bool) -> (bool, any, text, i64):
+    """Parse object at token position.
+
+    Args:
+        tokens: Token array
+        pos: Current position (should be at LBRACE)
+
+    Returns:
+        (success, object_value, error_message, next_position)
+    """
+    var p = pos + 1
+    var pairs: {text: any} = {}
+    # Dict.len() returns -1 under native codegen — track the member count
+    # explicitly. See doc/07_guide/language/dict_native_pitfalls.md
+    var pair_count = 0
+    while p < tokens.len():
+        val token = tokens[p]
+        val token_type = token.0
+        if token_type == "RBRACE":
+            return (true, json_parser_object(pairs), "", p + 1)
+        if pair_count > 0:
+            if token_type != "COMMA":
+                return (false, nil, "Expected comma in object", p)
+            p = p + 1
+            if p >= tokens.len():
+                return (false, nil, "Unexpected end in object", p)
+            val next_token = tokens[p]
+            val next_type = next_token.0
+            if next_type == "RBRACE":
+                return (false, nil, "Trailing comma in object", p)
+        if p >= tokens.len():
+            return (false, nil, "Unexpected end in object", p)
+        val key_token = tokens[p]
+        val key_type = key_token.0
+        val key_value = key_token.1
+        if key_type != "STRING":
+            return (false, nil, "Expected string key in object", p)
+        val key = json_unescape_string(key_value)
+        if reject_duplicate_keys and pairs.has(key):
+            return (false, nil, "Duplicate object key", p)
+        p = p + 1
+        if p >= tokens.len():
+            return (false, nil, "Unexpected end after key", p)
+        val colon_token = tokens[p]
+        val colon_type = colon_token.0
+        if colon_type != "COLON":
+            return (false, nil, "Expected colon after key", p)
+        p = p + 1
+        val result = _json_parse_value_at(tokens, p, reject_duplicate_keys)
+        val success = result.0
+        val value = result.1
+        val error_msg = result.2
+        val next_pos = result.3
+        if not success:
+            return (false, nil, error_msg, next_pos)
+        pairs[key] = value
+        pair_count = pair_count + 1
+        p = next_pos
+    (false, nil, "Unclosed object", p)
+
+fn _json_parse_tokens(tokens: [(text, text)], reject_duplicate_keys: bool) -> (bool, any, text, i64):
+    """Parse tokens into JSON value.
+
+    Args:
+        tokens: Array of tokens from json_tokenize
+
+    Returns:
+        (success, value, error_message, position)
+
+    Example:
+        json_parse_tokens(json_tokenize("{\"key\": 42}"))
+    """
+    if tokens.len() == 0:
+        return (false, nil, "Empty input", 0)
+    val result = _json_parse_value_at(tokens, 0, reject_duplicate_keys)
+    if not result.0:
+        return result
+    if result.3 != tokens.len():
+        return (false, nil, "Unexpected trailing tokens", result.3)
+    result
+
+# Return type deliberately UNANNOTATED (bug: llm_caret_json_parse_nil_contract_and_any_option_wrap_2026-08-25).
+# On the strict seed `-> any` traps the documented nil-on-failure path
+# ("nil is forbidden by the non-optional return contract") and `-> any?`
+# Option-wraps the (tag, payload) tuple so `.0`/`.1` and json_is_*() break
+# (see doc/08_tracking/bug/free_fn_optional_wrap_2026-06-26.md). An untyped
+# return is the only shape that passes both legs, measured 2026-08-25.
+pub fn json_parse(text: text) -> any?:
+    """Parse JSON text to value.
+
+    Args:
+        text: JSON text
+
+    Returns:
+        JSON value if successful, nil otherwise
+
+    Example:
+        val data = json_parse("{\"name\": \"Alice\"}")
+    """
+    val tokens = json_tokenize(text)
+    val result = json_parse_tokens(tokens)
+    if result.0:
+        return result.1
+    nil
+
+fn json_parse_with_error(text: text) -> (any, text):
+    """Parse JSON text with error message.
+
+    Args:
+        text: JSON text
+
+    Returns:
+        (value, error_message) - value is nil if error occurred
+
+    Example:
+        val (data, error) = json_parse_with_error(json_text)
+        if error != "":
+            print "Parse error: {error}"
+    """
+    val tokens = json_tokenize(text)
+    val result = json_parse_tokens(tokens)
+    if result.0:
+        return (result.1, "")
+    (nil, result.2)
+
+fn json_parse_strict_with_error(text: text) -> (any, text):
+    """Reject duplicate decoded object names at every nesting level.
+
+    Existing permissive entrypoints retain last-value-wins behavior. Callers
+    handling untrusted large inputs must impose their own byte/depth quotas.
+    """
+    val result = _json_parse_tokens(json_tokenize(text), true)
+    if result.0:
+        return (result.1, "")
+    (nil, result.2)
+
+# Preserve the original public function arities, including first-class uses.
+fn json_parse_value_at(tokens: [(text, text)], pos: i64) -> (bool, any, text, i64):
+    _json_parse_value_at(tokens, pos, false)
+
+fn json_parse_array_at(tokens: [(text, text)], pos: i64) -> (bool, any, text, i64):
+    _json_parse_array_at(tokens, pos, false)
+
+fn json_parse_object_at(tokens: [(text, text)], pos: i64) -> (bool, any, text, i64):
+    _json_parse_object_at(tokens, pos, false)
+
+fn json_parse_tokens(tokens: [(text, text)]) -> (bool, any, text, i64):
+    _json_parse_tokens(tokens, false)
+
+pub fn json_parse_strict_bounded_with_error(text: text, limits: JsonParseLimits) -> (any, text):
+    """Strict JSON parsing with pre-allocation byte, token, and nesting depth budgets."""
+    val tok_res = json_tokenize_bounded(text, limits.max_source_bytes, limits.max_tokens)
+    if not tok_res.0:
+        return (None, tok_res.2)
+    val depth_err = json_token_depth_error(tok_res.1, limits.max_depth)
+    if depth_err != "":
+        return (None, depth_err)
+    val result = _json_parse_tokens(tok_res.1, true)
+    if result.0:
+        return (result.1, "")
+    (None, result.2)

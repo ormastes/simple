@@ -1,0 +1,153 @@
+"""Strict Vulkan Tile row reductions through the configured public ready path."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.common.processing.tile_ir.{processing_tile_row_reduction_cpu_execute}
+use std.gc_async_mut.gpu.tile.{
+    ProcessingTileF16View, ProcessingTileLoadedF16, ProcessingTileRowReductionIr, ProcessingTileRowReductionKind,
+    ProcessingTileRowReductionResult, ProcessingTileValidityMask, reduce_rows_ready
+}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_last_error, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_selected_device_identity_v1, vulkan_sffi_selected_device_tile_fp32_admitted_v1
+}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn compare_optional(got: f32?, expected: f32?):
+    assert(got.is_some() == expected.is_some())
+    if got.is_some():
+        assert(f32_to_bits(got.unwrap()) == f32_to_bits(expected.unwrap()))
+
+fn check_rows(actual: ProcessingTileRowReductionResult, expected: ProcessingTileRowReductionResult):
+    match actual:
+        case ProcessingTileRowReductionResult.Maximum(rows):
+            match expected:
+                case ProcessingTileRowReductionResult.Maximum(oracle):
+                    assert(rows.len() == oracle.len())
+                    for row in 0..oracle.len():
+                        assert(rows[row].observations == oracle[row].observations)
+                        compare_optional(rows[row].maximum, oracle[row].maximum)
+                case _: assert(false)
+        case ProcessingTileRowReductionResult.Sum(rows):
+            match expected:
+                case ProcessingTileRowReductionResult.Sum(oracle):
+                    assert(rows.len() == oracle.len())
+                    for row in 0..oracle.len():
+                        assert(rows[row].observations == oracle[row].observations)
+                        compare_optional(rows[row].sum, oracle[row].sum)
+                case _: assert(false)
+        case ProcessingTileRowReductionResult.Minimum(_): panic("unexpected minimum in row maximum/sum fixture")
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+    for attempt in 0..200000:
+        match ready.observe(ticket):
+            case Ok(ProcessingObservation.Pending): pass
+            case Ok(ProcessingObservation.Terminal(receipt)):
+                if not processing_tickets_match(ticket, receipt.ticket): return Err("tile-row-reduction-ticket-mismatch")
+                return ready.take_result(ticket)
+            case Ok(ProcessingObservation.Unknown): return Err("tile-row-reduction-completion-unknown")
+            case Err(reason): return Err(reason)
+    Err("tile-row-reduction-completion-timeout")
+
+fn check_run(ready: ProcessingReadyOperationsV1, ir: ProcessingTileRowReductionIr, generation: u32,
+        origin: ProcessingBackendOrigin, device_uuid: text, driver_uuid: text):
+    val oracle = processing_tile_row_reduction_cpu_execute(ir).unwrap()
+    val ticket = reduce_rows_ready(ready, ir).unwrap()
+    val rows = ir.tile.validity.rows
+    assert(ticket.operation.slot == 5u32 and ticket.operation.generation == generation)
+    if origin == ProcessingBackendOrigin.Vulkan:
+        match ready.take_result_with_disposition(ticket):
+            case ProcessingTakeDisposition.Retained(_): pass
+            case _: assert(false)
+    val result = finish(ready, ticket).unwrap()
+    val logical_bytes: u64 = rows.to_u64() * 12u64
+    val physical_bytes: u64 = if origin == ProcessingBackendOrigin.Vulkan: rows.to_u64() * 4u64 else: 0u64
+    assert(result.origin == origin and result.completion.completion.transferred == logical_bytes)
+    assert(result.device_readback_bytes.unwrap() == physical_bytes)
+    match result.device:
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            assert(origin == ProcessingBackendOrigin.Vulkan)
+            assert(identity.device_uuid == device_uuid and identity.driver_uuid == driver_uuid)
+        case ProcessingDeviceEvidence.NoDevice: assert(origin != ProcessingBackendOrigin.Vulkan)
+        case _: assert(false)
+    match result.output:
+        case ProcessingCpuOutput.TileRowReduction(reduction): check_rows(reduction, oracle)
+        case _: assert(false)
+    assert(ready.take_result(ticket).is_err() and ready.observe(ticket).is_err())
+
+fn reduction(tile: ProcessingTileLoadedF16, minimum: i64, kind: ProcessingTileRowReductionKind) -> ProcessingTileRowReductionIr:
+    ProcessingTileRowReductionIr(tile: tile, min_observations: minimum, kind: kind)
+
+fn main() -> i64:
+    if processing_selected_backend() != ProcessingBackendProfile.VulkanStrict: return 1
+    if not vulkan_init():
+        val reason = vulkan_last_error()
+        print("Vulkan initialization failed: {reason}")
+        return 2
+    val device_token = vulkan_get_device()
+    val identity = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_identity_v1(device_token).unwrap()
+    val controls = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_tile_fp32_admitted_v1(device_token)
+    val false_controls = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_tile_fp32_admitted_v1(device_token + 1)
+    assert(controls and not false_controls)
+    val session = SosixCapabilityRef(slot: 58u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 5u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val input = ProcessingTileF16View(values: [0x8000u16, 0u16, 0x8000u16,
+        0x8000u16, 0x8000u16, 0x8000u16, 0x7c00u16, 0xfc00u16, 1u16,
+        0x3c00u16, 0x7c01u16, 0u16, 0x7bffu16, 1u16, 0xfbffu16],
+        rows: 5, cols: 3, offset: 0, row_stride: 3)
+    val loaded = input.load_tile_cpu(0, 0, 131, 4, pad: 0xfe55u16).unwrap()
+    val empty = reduction(input.load_tile_cpu(0, 0, 0, 4, pad: 0u16).unwrap(), 0, ProcessingTileRowReductionKind.Sum)
+    val width_zero = reduction(input.load_tile_cpu(0, 0, 3, 0, pad: 0u16).unwrap(), 0, ProcessingTileRowReductionKind.Maximum)
+    val sum = reduction(loaded, 3, ProcessingTileRowReductionKind.Sum)
+    val maximum = reduction(loaded, 3, ProcessingTileRowReductionKind.Maximum)
+    val unmet = reduction(loaded, 4, ProcessingTileRowReductionKind.Sum)
+
+    val fake = ProcessingTileLoadedF16(values: [], validity: ProcessingTileValidityMask(rows: 1, cols: 0,
+        valid_rows: 2, valid_cols: 0))
+    assert(reduce_rows_ready(ready, reduction(fake, 0, ProcessingTileRowReductionKind.Maximum)).unwrap_err() == "tile-row-max-invalid-input")
+    assert(reduce_rows_ready(ready, reduction(loaded, 5, ProcessingTileRowReductionKind.Sum)).unwrap_err() == "tile-row-sum-invalid-min-observations")
+    val rows_over = reduction(input.load_tile_cpu(0, 0, 65537, 0, pad: 0u16).unwrap(), 0, ProcessingTileRowReductionKind.Maximum)
+    assert(reduce_rows_ready(ready, rows_over).unwrap_err() == "tile-row-reduction-device-row-limit")
+    var wide_values: [u16] = []
+    for col in 0..4097:
+        wide_values.push(if col % 2 == 0: 1u16 else: 0x8000u16)
+    val wide_input = ProcessingTileF16View(values: wide_values, rows: 1, cols: 4097, offset: 0, row_stride: 4097)
+    val wide_over = reduction(wide_input.load_tile_cpu(0, 0, 1, 4097, pad: 0u16).unwrap(), 1, ProcessingTileRowReductionKind.Sum)
+    assert(reduce_rows_ready(ready, wide_over).unwrap_err() == "tile-row-reduction-device-column-limit")
+    val wide_at_cap = reduction(wide_input.load_tile_cpu(0, 0, 1, 4096, pad: 0u16).unwrap(), 1, ProcessingTileRowReductionKind.Sum)
+
+    check_run(ready, empty, 1u32, ProcessingBackendOrigin.NoWork, "", "")
+    check_run(ready, sum, 2u32, ProcessingBackendOrigin.Vulkan, identity.device_uuid, identity.driver_uuid)
+    check_run(ready, maximum, 3u32, ProcessingBackendOrigin.Vulkan, identity.device_uuid, identity.driver_uuid)
+    check_run(ready, width_zero, 4u32, ProcessingBackendOrigin.Vulkan, identity.device_uuid, identity.driver_uuid)
+    check_run(ready, unmet, 5u32, ProcessingBackendOrigin.Vulkan, identity.device_uuid, identity.driver_uuid)
+    check_run(ready, wide_at_cap, 6u32, ProcessingBackendOrigin.Vulkan, identity.device_uuid, identity.driver_uuid)
+    val rows_at_cap = reduction(input.load_tile_cpu(0, 0, 65536, 0, pad: 0u16).unwrap(), 0,
+        ProcessingTileRowReductionKind.Maximum)
+    check_run(ready, rows_at_cap, 7u32, ProcessingBackendOrigin.Vulkan, identity.device_uuid, identity.driver_uuid)
+    assert(control.revoke() and owner.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 5u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    check_run(hybrid_control.operations, sum, 1u32, ProcessingBackendOrigin.Host, "", "")
+    check_run(hybrid_control.operations, width_zero, 2u32, ProcessingBackendOrigin.Host, "", "")
+    check_run(hybrid_control.operations, empty, 3u32, ProcessingBackendOrigin.NoWork, "", "")
+    assert(hybrid_control.revoke() and hybrid.shutdown() and vulkan_shutdown())
+    print("PASS configured strict Vulkan Tile row reductions")
+    0

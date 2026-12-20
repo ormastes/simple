@@ -1,0 +1,328 @@
+# Noalloc manifest scan — populates a real NoallocCapabilityManifest from
+# source text under src/lib/nogc_async_mut_noalloc and runs it through
+# noalloc_checker.check_all_noalloc_fns for real.
+#
+# This is the first genuinely-reachable driver for check_all_noalloc_fns.
+# Before this file, the only two tree-wide hits for that function name were
+# its own definition and its export (see noalloc_checker.spl survey note).
+#
+# SCOPE (stated plainly, do not overclaim):
+#   - This is a TEXT-based fact extractor, not an AST/HIR/MIR pass. There is
+#     no self-hosted Simple binary in this tree to drive a real parse (see
+#     effect_verifier.spl's own "Deferred" note — same constraint applies
+#     here), so direct-alloc detection is line-pattern matching, same tier of
+#     honesty as noalloc_reachable.spl's import-prefix scan.
+#   - Direct-alloc detection covers exactly two patterns it can recognize
+#     reliably from text alone, reusing noalloc_checker's own tag vocabulary:
+#       "new"           — ` new `, `= new `, `(new ` on a line
+#       "interpolation" — a `{` appearing inside a `"..."` text literal
+#     It deliberately does NOT attempt array/dict-literal or string-concat
+#     detection from text alone — `[` and `{` are used for far too many
+#     non-allocating constructs (type annotations, blocks, indexing) to
+#     classify safely without a real parser. That gap is real; it is not
+#     hidden.
+#   - Transitive-call detection only sees allocation status for functions
+#     this same scan registered (i.e. other @noalloc fns under the same
+#     root). It cannot see across the wider call graph without a link to
+#     alloc_inference over full HIR, which does not run standalone here.
+#
+# Any @noalloc function this scan finds with a real "new" or "interpolation"
+# site in its body is a genuine, non-fabricated violation.
+
+use compiler.semantics.noalloc_checker.{
+    NoallocCapabilityManifest, check_all_noalloc_fns, format_noalloc_violations,
+    SteadyStateFinding, steady_state_findings, format_steady_state_finding,
+    steady_state_gate_active
+}
+# Direct module path, NOT the `compiler.common.mission_critical` package
+# `__init__.spl`: that file is currently unparseable on the deployed seed
+# ("Unexpected token: expected expression, found Dedent" on its multi-line
+# `export use` blocks) — a pre-existing defect recorded in doc/08_tracking/bug/mission_critical_init_unparseable_multiline_export_use_2026-08-24.md, that
+# `35.semantics/noalloc_checker.spl:47` already routes around the same way.
+use compiler.common.mission_critical.alloc_diagnostic_config.{
+    parse_alloc_allowances, mc_alloc_toolchain_allowances, mc_alloc_merge
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+val NOALLOC_ROOT = "src/lib/nogc_async_mut_noalloc"
+
+struct ScannedFn:
+    """One function found by the text scan (not only @noalloc ones — every
+    function under NOALLOC_ROOT is scanned so its module/family is known and
+    can be looked up when it turns up as a CALLEE of an @noalloc function).
+    """
+    name: text
+    module_path: text
+    is_noalloc: bool
+    expr_tags: [text]
+    callees: [text]
+
+fn _module_path_from_file(path: text) -> text:
+    """Derive a RUNTIME_FAMILY_MANIFEST-shaped dotted module path from a file
+    path under NOALLOC_ROOT, e.g. "src/lib/nogc_async_mut_noalloc/mimalloc.spl"
+    -> "nogc_async_mut_noalloc.mimalloc", and
+    "src/lib/nogc_async_mut_noalloc/baremetal/allocator.spl" ->
+    "nogc_async_mut_noalloc.baremetal.allocator". A trailing "__init__"
+    segment (the package's own module) collapses onto its directory, matching
+    the family-level manifest row.
+    """
+    var p = path
+    if p.starts_with("src/lib/"):
+        p = p[8:p.len()]
+    if p.ends_with(".spl"):
+        p = p[0:p.len() - 4]
+    p = p.replace("/", ".")
+    if p.ends_with(".__init__"):
+        p = p[0:p.len() - 9]
+    p
+
+fn _indent_of(line: text) -> i64:
+    var n = 0
+    while n < line.len() and line[n:n + 1] == " ":
+        n = n + 1
+    n
+
+fn _is_fn_decl(line: text) -> bool:
+    val t = line.trim()
+    t.starts_with("fn ") or t.starts_with("me ") or t.starts_with("static fn ")
+
+fn _fn_name(line: text) -> text:
+    val t = line.trim()
+    var rest = t
+    if rest.starts_with("static fn "):
+        rest = rest[10:rest.len()]
+    else if rest.starts_with("fn "):
+        rest = rest[3:rest.len()]
+    else if rest.starts_with("me "):
+        rest = rest[3:rest.len()]
+    var idx = 0
+    while idx < rest.len() and rest[idx:idx + 1] != "(":
+        idx = idx + 1
+    rest[0:idx]
+
+fn _has_interpolation(line: text) -> bool:
+    """Detect a '{' inside a quoted text literal (crude but reusable)."""
+    var in_str = false
+    var i = 0
+    while i < line.len():
+        val ch = line[i:i + 1]
+        if ch == "\"":
+            in_str = not in_str
+        else if ch == "{" and in_str:
+            return true
+        i = i + 1
+    false
+
+fn _has_new_call(line: text) -> bool:
+    line.contains(" new ") or line.starts_with("new ") or line.contains("(new ")
+
+fn _extract_callees(line: text) -> [text]:
+    var callees: [text] = []
+    var ident = ""
+    var i = 0
+    while i < line.len():
+        val ch = line[i:i + 1]
+        val is_alpha = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+        val is_digit = ch >= "0" and ch <= "9"
+        if is_alpha or (is_digit and ident != ""):
+            ident = ident + ch
+        else:
+            if ch == "(" and ident != "":
+                callees.push(ident)
+            ident = ""
+        i = i + 1
+    callees
+
+pub fn scan_noalloc_functions() -> [ScannedFn]:
+    """Walk NOALLOC_ROOT, recording EVERY function (not only @noalloc ones).
+
+    Every function is kept — not just @noalloc-annotated ones — so a callee
+    reached from an @noalloc function's body can be looked up by name and
+    resolved to the module/family it actually lives in. Restricting this to
+    @noalloc fns only (the previous behaviour) left every callee unregistered,
+    which made `NoallocViolationKind.FamilyImport` structurally unreachable
+    through this driver — see
+    doc/08_tracking/bug/noalloc_family_manifest_prefix_match_exempts_its_own_allocators_2026-08-07.md
+    "New gap found while landing this fix".
+    """
+    var results: [ScannedFn] = []
+    for path in dir_walk(NOALLOC_ROOT):
+        if not path.ends_with(".spl"):
+            continue
+        if path.ends_with("_spec.spl"):
+            continue
+        val module_path = _module_path_from_file(path)
+        val content = file_read(path)
+        val lines = content.split("\n")
+        var i = 0
+        var pending_noalloc = false
+        while i < lines.len():
+            val line = lines[i]
+            val trimmed = line.trim()
+            if trimmed.starts_with("@noalloc"):
+                pending_noalloc = true
+                i = i + 1
+                continue
+            if _is_fn_decl(line):
+                val is_noalloc = pending_noalloc
+                pending_noalloc = false
+                val name = _fn_name(line)
+                val header_indent = _indent_of(line)
+                var expr_tags: [text] = []
+                var callees: [text] = []
+                var j = i + 1
+                while j < lines.len():
+                    val body_line = lines[j]
+                    val body_trim = body_line.trim()
+                    if body_trim != "" and _indent_of(body_line) <= header_indent:
+                        break
+                    if _has_new_call(body_line):
+                        expr_tags.push("new")
+                    if _has_interpolation(body_line):
+                        expr_tags.push("interpolation")
+                    for callee in _extract_callees(body_line):
+                        callees.push(callee)
+                    j = j + 1
+                results.push(ScannedFn(
+                    name: name,
+                    module_path: module_path,
+                    is_noalloc: is_noalloc,
+                    expr_tags: expr_tags,
+                    callees: callees
+                ))
+                i = j
+                continue
+            pending_noalloc = false
+            i = i + 1
+    results
+
+fn _manifest_from_scan(scanned: [ScannedFn]) -> NoallocCapabilityManifest:
+    """Register every scanned function (not only @noalloc ones) so a callee
+    defined elsewhere under NOALLOC_ROOT resolves to its real family_module
+    and its own direct-alloc status."""
+    val manifest = NoallocCapabilityManifest.new()
+    for entry in scanned:
+        val allocates = entry.expr_tags.len() > 0
+        manifest.register(entry.name, entry.is_noalloc, allocates, entry.module_path)
+    manifest
+
+# ============================================================================
+# Mission-critical steady-state gate driver (WP-12 wiring)
+# ============================================================================
+#
+# WHY THIS EXISTS
+# ---------------
+# `35.semantics/noalloc_checker.spl`'s steady-state gate and
+# `00.common/mission_critical/alloc_diagnostic_config.spl`'s scoped allowance
+# config both landed with ZERO production call sites: the independent review
+# `doc/09_report/mission_critical_warning_phase_review_2026-08-23.md` recorded
+# `SIMPLE_MC_ALLOC_ALLOW` as "read nowhere in src/", i.e. the opt-out changed
+# no compiler behaviour as landed. This module is the first genuinely reachable
+# driver of `check_all_noalloc_fns`, so it is also the honest place to make the
+# gate and its allowance config reachable.
+#
+# HONEST SCOPE — do not overclaim: the symbol universe here is exactly what
+# `scan_noalloc_functions` finds under NOALLOC_ROOT by text scan, with the
+# fidelity limits this file's header already states. It is NOT a whole-program
+# sealed-closure symbol set. Porting the compiler/loader/interpreter symbol
+# universe under this gate is the follow-on work, not something this driver
+# claims to have done.
+
+fn steady_state_scan_findings(raw_allowances: text) -> [SteadyStateFinding]:
+    """Every scanned symbol whose `AllocClass` is not steady-state safe, each
+    tagged allowed/rejected by the allowance config parsed from
+    `raw_allowances` (the `SIMPLE_MC_ALLOC_ALLOW` grammar).
+
+    Takes the RAW STRING, not the environment: the env read stays in the
+    caller, preserving `alloc_diagnostic_config.spl`'s stated discipline (no
+    module-level state, no env access below the entry point) and letting a
+    spec drive this without injecting environment.
+
+    The BASE config is critical mode's shipped toolchain allowance set
+    (`mc_alloc_toolchain_allowances`), which permits allocation in the
+    `compiler.*` namespace -- the self-hosted compiler, loader and interpreter
+    -- and nothing else; `raw_allowances` merges on top. Symbols under
+    `src/lib/nogc_async_mut_noalloc` are outside that namespace and stay
+    hard-rejected."""
+    val scanned = scan_noalloc_functions()
+    val manifest = _manifest_from_scan(scanned)
+    var names: [text] = []
+    for entry in scanned:
+        names.push(entry.name)
+    val config = mc_alloc_merge(
+        mc_alloc_toolchain_allowances(), parse_alloc_allowances(raw_allowances))
+    steady_state_findings(manifest, names, config)
+
+fn format_steady_state_scan(findings: [SteadyStateFinding]) -> [text]:
+    """Format every finding — allowed ones included. An allowance suppresses
+    the REJECTION, never the report: `allowed[steady-state]: ...` lines keep
+    each tolerated allocation enumerable by an audit."""
+    var out: [text] = []
+    for f in findings:
+        out.push(format_steady_state_finding(f))
+    out
+
+fn steady_state_scan_rejected(findings: [SteadyStateFinding]) -> i64:
+    """How many findings are still rejections after allowances are applied."""
+    var n = 0
+    for f in findings:
+        if not f.allowed:
+            n = n + 1
+    n
+
+fn steady_state_scan_enabled(safety_profile: text, no_stub_fallback: bool) -> bool:
+    """Is the mission-critical steady-state gate live for this build? Reuses
+    `noalloc_checker.steady_state_gate_active` verbatim — no second severity
+    or profile table is introduced here."""
+    steady_state_gate_active(safety_profile, no_stub_fallback)
+
+pub fn run_noalloc_manifest_scan() -> [text]:
+    """Build a real NoallocCapabilityManifest from scanned source and check it.
+
+    Every scanned function (not only @noalloc ones) is registered so that
+    when an @noalloc function calls a non-@noalloc function defined elsewhere
+    under NOALLOC_ROOT (e.g. mimalloc_alloc, heap_init), the checker can look
+    that callee up and see its real family_module — making
+    NoallocViolationKind.FamilyImport reachable through this driver.
+
+    Returns formatted violation strings (empty means clean or no @noalloc fns
+    found at all — both are reported distinctly by print_noalloc_manifest_scan).
+    """
+    val scanned = scan_noalloc_functions()
+    val manifest = _manifest_from_scan(scanned)
+
+    var fn_bodies: [{text: [text]}] = []
+    var fn_callees: [{text: [text]}] = []
+    for entry in scanned:
+        if not entry.is_noalloc:
+            continue
+        var body_map: {text: [text]} = {}
+        body_map[entry.name] = entry.expr_tags
+        fn_bodies.push(body_map)
+
+        var callee_map: {text: [text]} = {}
+        callee_map[entry.name] = entry.callees
+        fn_callees.push(callee_map)
+
+    val violations = check_all_noalloc_fns(fn_bodies, fn_callees, manifest)
+    format_noalloc_violations(violations)
+
+extern fn rt_exit(code: i64)
+
+fn main():
+    val scanned = scan_noalloc_functions()
+    var noalloc_count = 0
+    for entry in scanned:
+        if entry.is_noalloc:
+            noalloc_count = noalloc_count + 1
+    val messages = run_noalloc_manifest_scan()
+    if noalloc_count == 0:
+        print "noalloc manifest scan: found 0 @noalloc-annotated functions under {NOALLOC_ROOT}"
+        return
+    if messages.len() == 0:
+        print "noalloc manifest scan: {noalloc_count} @noalloc fn(s) checked, 0 violations"
+        return
+    for message in messages:
+        print message
+    rt_exit(1)

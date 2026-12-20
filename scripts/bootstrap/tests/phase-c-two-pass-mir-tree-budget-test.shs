@@ -1,0 +1,82 @@
+#!/bin/sh
+# Phase C one-build-thread route on a non-fanout (Windows) host: threads=1
+# selects the two-pass route (SIMPLE_FILE_WORKERS=0), whose product frontend
+# share is the historical one-frontend 3000000 KiB. The row owner also enables
+# SIMPLE_MIR_SHARDING=1, and the compiler's MIR pool admits against the same
+# SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB, so a 3 GB tree budget could never fit
+# one ~26 GiB MIR worker beside the coordinator: "[mir-shard] memory budget
+# cannot fit a MIR worker alongside the coordinator" on every stage-2 tool row
+# (bug phase2_one_thread_mir_admission_frontend_share_2026-12-15). The row
+# must hand the compiler the enforced tree cap (the stricter of the cap and an
+# inherited enclosing budget), so exactly one MIR worker is admissible within
+# it, while a cap too small for one worker still leaves the compiler refusing.
+# No compiler is launched; run_matrix_task is stubbed.
+set -eu
+# This test exercises the debug-only phased (two-pass) route on purpose.
+SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1; export SIMPLE_ALLOW_PHASED_DEBUG_BUILD
+source_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+. "$source_root/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
+. "$source_root/scripts/bootstrap/phase-c-backend-commands.shs"
+. "$source_root/scripts/bootstrap/lib/tree-rss-policy.shs"
+. "$source_root/scripts/bootstrap/lib/product-frontend-policy.shs"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+unset SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB SIMPLE_SHARD_MEM_CLAMP \
+  SIMPLE_PARSE_SHARD_MAX SIMPLE_PARSE_SHARD_WORKER_KB SIMPLE_HIR_SHARD_WORKER_KB \
+  SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB \
+  SIMPLE_BOOTSTRAP_TREE_RSS_CLI_ROW_CAP_KIB SIMPLE_FILE_WORKERS SIMPLE_MIR_SHARDING \
+  SIMPLE_BOOTSTRAP_TREE_RSS_PER_JOB_MIB SIMPLE_HOST_TREE_RSS_PER_JOB_MIB
+# Force the Windows (non-fanout) policy branch on every host.
+bootstrap_product_frontend_fanout_host() { return 1; }
+# Measured on the failing row (2026-12-15): coordinator peak and MIR price.
+coordinator_peak_kib=1117200
+mir_worker_kib=$BOOTSTRAP_TREE_RSS_FLOOR_MIR_WORKER_KB
+# Replays the real row owner: bootstrap-phase-verification.shs run_matrix_task
+# re-applies the product frontend policy INSIDE the row (subshell, line ~1163)
+# after bootstrap_phase_c_run_tool_build exported the lifted budget. Stubbing
+# that call away is how the first fix (PR #17594) passed this test while
+# Phase 2 still logged tree budget=3000000 (reopened 2026-12-16).
+run_matrix_task() (
+  bootstrap_phase_c_apply_frontend_policy >/dev/null || exit 88
+  sh -c 'printf "%s\n" "$SIMPLE_FILE_WORKERS" "$SIMPLE_MIR_SHARDING" "$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB"'
+)
+# One-thread admission is shard_threads_guarded_floor_v1 (requested 1, enforcing
+# guard; its Simple twin is pinned in test/01_unit/app/cli/shard_mem_clamp_spec.spl):
+# one worker iff the estimate fits in (tree budget - coordinator peak). The plain
+# 60/40 reserve (shard_threads_parent_cap_for) admits 0 at these figures.
+mir_workers() { [ $(( $1 - coordinator_peak_kib )) -ge "$mir_worker_kib" ] && echo 1 || echo 0; }
+
+row() { # cap threads [inherited]
+  (
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=$1
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB
+    [ -z "${3:-}" ] || { SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$3; export SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB; }
+    pure_tool_threads=$2
+    # No phase-level policy call: the real route applies it only inside the row.
+    bootstrap_phase_c_run_tool_build llvm compiler_cli_build producer entry.spl output "$scratch/cache" "$2"
+    # The lift is scoped to the row: the phase environment keeps its share.
+    printf '%s\n' "after=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB-unset}"
+  )
+}
+
+# 1. The failing shape: cap 32505856 KiB, one build thread.
+row 32505856 1 >"$scratch/one"
+[ "$(sed -n 1p "$scratch/one")" = 0 ]
+[ "$(sed -n 2p "$scratch/one")" = 1 ]
+budget=$(sed -n 3p "$scratch/one")
+[ "$(mir_workers "$budget")" -eq 1 ] || {
+  echo "FAIL: one-thread two-pass MIR route exports tree budget $budget KiB; admits $(mir_workers "$budget") MIR worker(s) of $mir_worker_kib KiB beside a $coordinator_peak_kib KiB coordinator, need exactly 1" >&2
+  exit 1
+}
+[ "$budget" = 32505856 ]
+grep -qx "after=unset" "$scratch/one"
+# 2. Fail-closed: a cap that cannot fit one MIR worker still admits none.
+row 20000000 1 >"$scratch/small"
+[ "$(mir_workers "$(sed -n 3p "$scratch/small")")" -eq 0 ]
+# 3. A stricter inherited enclosing budget still wins over the cap.
+row 32505856 1 2000000 >"$scratch/inherited"
+[ "$(sed -n 3p "$scratch/inherited")" = 2000000 ]
+# 4. The per-file route (threads > 1) is unchanged: its share is the cap.
+row 32505856 2 >"$scratch/perfile"
+[ "$(sed -n 1p "$scratch/perfile")" = 1 ]
+printf '%s\n' 'PASS Phase C two-pass MIR tree budget: one thread admits exactly 1 MIR worker within the enforced cap; small cap refuses; inherited budget binds; per-file unchanged'

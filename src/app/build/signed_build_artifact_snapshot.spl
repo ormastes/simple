@@ -1,0 +1,258 @@
+# Copy a downloaded artifact into a private controller-owned directory before
+# verifying it. The caller must own both source and destination directories.
+# Right after the copy the facade opens the copy once as a retained descriptor
+# (SignedBuildSnapshotHandleV1). Linux hashes through that descriptor
+# (/proc/self/fd). Windows and macOS hash the pinned path natively, bracketed by
+# before/after identity checks against the retained handle (see
+# _snapshot_digest_pinned_path_v1 for the remaining race). Other hosts use the
+# pure-Simple chunk loop, capped at 1 MiB (larger is refused, caller does a full
+# build). A consuming child process still receives the path
+# (signed_build_snapshot_path_v1). consume_signed_build_private_decision_v2
+# (signed_build_verifier) is the only REUSE consumer: it calls
+# signed_build_snapshot_confirm_v1 before and after the consumer, falls back to
+# a full build when it returns false, and calls
+# signed_build_snapshot_release_v1 exactly once on every path.
+# Limit: the handle keeps the private root as text, not a retained directory
+# descriptor, so a same-uid process that renames the whole 0700 root away,
+# puts a different directory at that name and renames it back is not
+# detected; confirm only pins the artifact file under whatever the root
+# pathname names at the time.
+use app.io.mod.{secure_temp_dir, dir_remove_all, directory_fsync,
+    file_is_regular_no_follow, file_size_raw, file_copy, file_fsync,
+    file_hash_sha256}
+use app.build.host_path_policy.{build_host_abs_path_valid_v1}
+use app.build.signed_build_stream.{SIGNED_BUILD_ARTIFACT_MAX_CHUNK_BYTES_V2}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile,
+    retained_file_open_under_root_v1, retained_file_identity_unchanged,
+    retained_file_read_exact_at, retained_file_sync}
+
+val SIGNED_BUILD_PRIVATE_MAX_BYTES_V2: i64 = 1073741824
+val SIGNED_BUILD_SNAPSHOT_LEAF_V1: text = "artifact"
+
+struct SignedBuildSnapshotHandleV1:
+    root: text
+    file: RetainedFile
+    digest: text
+    length: i64
+
+struct SignedBuildPrivateArtifactV2:
+    ready: bool
+    reason: text
+    snapshot_root: text
+    snapshot_path: text
+    digest: text
+    length: i64
+    handle: SignedBuildSnapshotHandleV1?
+
+fn _private_snapshot_reject_v2(reason: text,
+        root: text) -> SignedBuildPrivateArtifactV2:
+    if root != "" and not dir_remove_all(root):
+        return SignedBuildPrivateArtifactV2(false, reason + "-cleanup-failed",
+            root, "", "", 0, None)
+    SignedBuildPrivateArtifactV2(false, reason, "", "", "", 0, None)
+
+fn _private_snapshot_path_v2(path: text) -> bool:
+    build_host_abs_path_valid_v1(path, false, false, 4096, 4096)
+
+fn _snapshot_chunk_v1(file: RetainedFile, offset: i64,
+        length: i64) -> Result<[u8], text>:
+    var count = length - offset
+    if count > SIGNED_BUILD_ARTIFACT_MAX_CHUNK_BYTES_V2:
+        count = SIGNED_BUILD_ARTIFACT_MAX_CHUNK_BYTES_V2
+    retained_file_read_exact_at(file, offset as u64, count)
+
+fn _snapshot_digest_v1(file: RetainedFile, root: text,
+        length: i64) -> Result<text, text>:
+    @when(os="linux"):
+    return _snapshot_digest_descriptor_v1(file)
+    @else:
+    @when(os="windows"):
+    return _snapshot_digest_pinned_path_v1(file, root)
+    @else:
+    @when(os="macos"):
+    return _snapshot_digest_pinned_path_v1(file, root)
+    @else:
+    return _snapshot_digest_chunks_v1(file, length)
+    @end
+    @end
+    @end
+
+# True while the retained descriptor is unchanged AND a fresh no-follow open of
+# <root>/artifact resolves to the same size and file identity.
+fn _snapshot_path_pins_file_v1(file: RetainedFile, root: text) -> bool:
+    match retained_file_identity_unchanged(file):
+        case Ok(same):
+            if not same: return false
+        case Err(_): return false
+    match retained_file_open_under_root_v1(root,
+            SIGNED_BUILD_SNAPSHOT_LEAF_V1, file.maximum):
+        case Ok(current):
+            val same_file = current.size == file.size and
+                current.identity == file.identity
+            _snapshot_close_v1(current)
+            same_file
+        case Err(_): false
+
+# Windows and macOS: no native API hashes an open handle (no rt_fd_* hash
+# exists), so the native whole-file hash runs on the PATH <root>/artifact. To
+# make that safe the path is re-resolved no-follow under the root and compared to
+# the retained handle (size + file identity) immediately before AND after the
+# hash; any mismatch fails closed. On Windows the retained handle also denies
+# write and delete sharing, so the file itself cannot be rewritten or replaced
+# while open.
+# Remaining race: the root is held as text, not a directory handle, so a
+# same-uid process that swaps a symlink/junction/directory at the root name only
+# for the duration of the hash and restores it before the second check is not
+# detected. Closing it needs a native handle-based hash (filed in the bug).
+# Replaces the 1 MiB-capped pure-Simple chunk loop on Windows and macOS.
+fn _snapshot_digest_pinned_path_v1(file: RetainedFile,
+        root: text) -> Result<text, text>:
+    if not _snapshot_path_pins_file_v1(file, root): return Err("snapshot-changed")
+    val digest = file_hash_sha256(root + "/" + SIGNED_BUILD_SNAPSHOT_LEAF_V1)
+    if not _snapshot_path_pins_file_v1(file, root): return Err("snapshot-changed")
+    if val hex = digest:
+        return Ok(hex)
+    Err("snapshot-hash-unavailable")
+
+# Linux: /proc/self/fd/<n> resolves to the open file the retained descriptor
+# already pins (the same inode even after a rename or unlink of the path), so
+# the native whole-file hash reads only the admitted file, not a pathname. The
+# descriptor identity is checked before and after; any change fails closed.
+# Measured 2026-12-11 (seed c51f041049ac5486): per-chunk retained reads +
+# Simple SHA-256 took >868 s for 4 MiB; this path hashes 256 MiB in 1.94 s.
+fn _snapshot_digest_descriptor_v1(file: RetainedFile) -> Result<text, text>:
+    if not retained_file_identity_unchanged(file)?: return Err("snapshot-changed")
+    val digest = file_hash_sha256("/proc/self/fd/" + file.handle.to_text())
+    if not retained_file_identity_unchanged(file)?: return Err("snapshot-changed")
+    if val hex = digest:
+        return Ok(hex)
+    Err("snapshot-hash-unavailable")
+
+# Non-Linux fallback. Chunked retained reads + pure-Simple SHA-256 are ~800x
+# slower than native (bug signed_build_snapshot_chunked_hash_no_native_fd_stream_2026-12-11),
+# so above this cap the facade refuses (caller does FULL_BUILD).
+val SIGNED_BUILD_SNAPSHOT_CHUNKED_HASH_CAP_V1: i64 = 1048576
+
+fn _snapshot_digest_chunks_v1(file: RetainedFile, length: i64) -> Result<text, text>:
+    if length > SIGNED_BUILD_SNAPSHOT_CHUNKED_HASH_CAP_V1:
+        return Err("snapshot-hash-unavailable")
+    var sha = sha256_stream_v1_new()
+    var offset: i64 = 0
+    while offset < length:
+        val chunk = _snapshot_chunk_v1(file, offset, length)?
+        if not sha.update(chunk): return Err("snapshot-hash-rejected")
+        offset = offset + chunk.len()
+    val finished = sha.finish_hex()
+    if finished.is_none(): return Err("snapshot-hash-rejected")
+    Ok(finished.unwrap())
+
+fn _snapshot_close_v1(file: RetainedFile):
+    var owned = file
+    val closed = owned.close()
+
+fn signed_build_snapshot_path_v1(handle: SignedBuildSnapshotHandleV1) -> text:
+    """The pathname a child consumer is given; confirm the handle around it."""
+    handle.root + "/" + SIGNED_BUILD_SNAPSHOT_LEAF_V1
+
+fn signed_build_snapshot_confirm_v1(handle: SignedBuildSnapshotHandleV1) -> bool:
+    """True only while the consumer path still names the admitted bytes.
+
+    The retained descriptor must be unchanged, and a fresh open of
+    <root>/artifact must resolve to the same file identity and size; a rename
+    or replacement of the path after admission returns false (FULL_BUILD).
+    """
+    match retained_file_identity_unchanged(handle.file):
+        case Ok(same):
+            if not same: return false
+        case Err(_): return false
+    match retained_file_open_under_root_v1(handle.root,
+            SIGNED_BUILD_SNAPSHOT_LEAF_V1, handle.file.maximum):
+        case Ok(current):
+            val same_file = current.size == handle.file.size and
+                current.identity == handle.file.identity
+            _snapshot_close_v1(current)
+            same_file
+        case Err(_): false
+
+fn signed_build_snapshot_release_v1(handle: SignedBuildSnapshotHandleV1) -> bool:
+    """Close the descriptor and remove the private root.
+
+    Idempotent: once the descriptor is closed a later call does nothing and
+    returns false (no second dir_remove_all). Returns false when the native
+    close or the root removal fails. If dir_remove_all fails on the first call
+    the private root leaks: the descriptor is already closed, so later calls
+    return false without retrying the removal.
+    """
+    if handle.file.closed: return false
+    var owned = handle.file
+    val closed = owned.close()
+    val removed = dir_remove_all(handle.root)
+    closed and removed
+
+fn snapshot_signed_build_artifact_v2(source_path: text,
+        private_parent: text, max_bytes: i64) -> SignedBuildPrivateArtifactV2:
+    """Return a durable private copy, bounded and hashed through its handle."""
+    if not _private_snapshot_path_v2(source_path) or
+       not _private_snapshot_path_v2(private_parent) or
+       max_bytes <= 0 or max_bytes > SIGNED_BUILD_PRIVATE_MAX_BYTES_V2 or
+       not file_is_regular_no_follow(source_path):
+        return _private_snapshot_reject_v2("source-or-policy-invalid", "")
+    val source_size = file_size_raw(source_path)
+    if source_size <= 0 or source_size > max_bytes:
+        return _private_snapshot_reject_v2("source-size-invalid", "")
+    val created = secure_temp_dir(private_parent, "signed-build-artifact")
+    if created.is_err():
+        return _private_snapshot_reject_v2("snapshot-directory-unavailable", "")
+    val root = created.unwrap()
+    val output = root + "/" + SIGNED_BUILD_SNAPSHOT_LEAF_V1
+    if not directory_fsync(private_parent) or
+       not file_copy(source_path, output):
+        return _private_snapshot_reject_v2("snapshot-copy-failed", root)
+    if not file_is_regular_no_follow(output):
+        return _private_snapshot_reject_v2("snapshot-not-durable", root)
+    @when(os="linux"):
+    val path_flushed = true
+    @else:
+    # retained_file_sync refuses read-only descriptors off Linux: flush the
+    # private copy by path before the retained open.
+    val path_flushed = file_fsync(output)
+    @end
+    if not path_flushed:
+        return _private_snapshot_reject_v2("snapshot-not-durable", root)
+    val opened = retained_file_open_under_root_v1(root,
+        SIGNED_BUILD_SNAPSHOT_LEAF_V1, max_bytes as u64)
+    if opened.is_err():
+        return _private_snapshot_reject_v2("snapshot-handle-unavailable", root)
+    val file = opened.unwrap()
+    @when(os="linux"):
+    # Flush the exact retained descriptor (Linux permits read-only fsync).
+    val descriptor_flushed = retained_file_sync(file)
+    @else:
+    val descriptor_flushed = true
+    @end
+    if not descriptor_flushed or not directory_fsync(root):
+        _snapshot_close_v1(file)
+        return _private_snapshot_reject_v2("snapshot-not-durable", root)
+    val copied_size = file.size as i64
+    if copied_size <= 0 or copied_size > max_bytes or copied_size != source_size:
+        _snapshot_close_v1(file)
+        return _private_snapshot_reject_v2("snapshot-size-invalid", root)
+    val digest_result = _snapshot_digest_v1(file, root, copied_size)
+    if digest_result.is_err():
+        _snapshot_close_v1(file)
+        return _private_snapshot_reject_v2("snapshot-hash-unavailable", root)
+    val digest = digest_result.unwrap()
+    if digest.len() != 64:
+        _snapshot_close_v1(file)
+        return _private_snapshot_reject_v2("snapshot-hash-unavailable", root)
+    val handle = SignedBuildSnapshotHandleV1(root: root, file: file,
+        digest: digest, length: copied_size)
+    SignedBuildPrivateArtifactV2(true, "", root, output, digest, copied_size,
+        Some(handle))
+
+export SIGNED_BUILD_PRIVATE_MAX_BYTES_V2, SignedBuildPrivateArtifactV2
+export SignedBuildSnapshotHandleV1
+export snapshot_signed_build_artifact_v2
+export signed_build_snapshot_path_v1, signed_build_snapshot_confirm_v1
+export signed_build_snapshot_release_v1

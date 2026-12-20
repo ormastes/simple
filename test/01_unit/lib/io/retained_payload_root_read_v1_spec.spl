@@ -1,0 +1,37 @@
+# @platform: windows, linux
+# AUTHORED_UNRUN Simple wrapper tests; native owner proofs are separate.
+use std.spec.*
+use std.nogc_sync_mut.io.retained_file.{retained_file_open_under_root_v1, retained_file_identity_unchanged}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.io_runtime.{cwd}
+
+fn _payload_root_fixture() -> text:
+    val parent = cwd().replace("\\", "/") + "/build/test-artifacts/payload-root"
+    assert(dir_create_all(parent))
+    val root = secure_temp_dir(parent, "case-").unwrap()
+    assert(dir_create_all(root + "/nested"))
+    assert(file_write_bytes(root + "/nested/data", [0u8,255u8,128u8,1u8,2u8,3u8,4u8]))
+    root
+
+describe "retained payload-root input":
+    it "reads actual binary chunks from one retained descriptor and closes exactly once":
+        val root = _payload_root_fixture()
+        var file = retained_file_open_under_root_v1(root, "nested/data", 7u64).unwrap()
+        expect(file.size).to_equal(7u64)
+        expect(file.read(3).unwrap()).to_equal([0u8,255u8,128u8])
+        expect(file.read(3).unwrap()).to_equal([1u8,2u8,3u8])
+        expect(file.read(3).unwrap()).to_equal([4u8])
+        expect(file.read(1).unwrap().len()).to_equal(0)
+        expect(retained_file_identity_unchanged(file).unwrap()).to_be(true)
+        expect(file.close()).to_be(true)
+        expect(file.close()).to_be(false)
+        expect(file.read(1).is_err()).to_be(true)
+
+    it "refuses traversal, non-regular paths and oversize admission without retaining the refused leaf":
+        val root = _payload_root_fixture()
+        for rel in ["../outside", "/absolute", "nested/../data", "nested", "nested/missing", "nested//data"]:
+            expect(retained_file_open_under_root_v1(root, rel, 7u64).is_err()).to_be(true)
+        expect(retained_file_open_under_root_v1(root, "nested/data", 6u64).is_err()).to_be(true)
+        # Windows would reject this write if size refusal leaked a deny-write handle.
+        expect(file_write_bytes(root + "/nested/data", [9u8])).to_be(true)

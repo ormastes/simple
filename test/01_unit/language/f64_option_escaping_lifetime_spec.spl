@@ -1,0 +1,133 @@
+# Purpose and audience: language/compiler engineers verifying bounded RSS
+# for f32? inline locals, reassigned escaping f64? locals, and unpacked
+# fresh-return f64?/f32? boxes under strict JIT execution.
+# @req REQ-SSPEC-UNIT
+# Tracks: seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27
+"""
+# Bounded lifetime RSS for `f32?` inline, escaping `f64?` overwrites, and fresh `mk(x)` unpacks
+
+Verifies three lifetime invariants under strict JIT mode:
+1. Typed `f32?` inline `(tag, bits)` locals allocate zero per-`Some` boxes across
+   high-iteration loops while preserving exact `f32` values.
+2. Reassigned escaping `f64?` locals passed to non-escaping callees reclaim
+   their hidden `$word` cache slot on overwrite and exit (`< 32 MB` RSS growth).
+3. Fresh call-returned `f64?` / `f32?` boxes unpacked into inline `(tag, bits)`
+   locals are reclaimed immediately after unpacking (`< 32 MB` RSS growth).
+"""
+use std.spec
+use std.io_runtime.{env_get, file_exists}
+use test.helpers.strict_backend_mode_probe.{run_strict_backend_probe}
+
+val F32_INLINE = """extern fn rt_process_hwm_kib() -> i64
+
+fn hwm_kb() -> i64:
+    rt_process_hwm_kib()
+
+fn run_f32(n: i64) -> f32:
+    var acc: f32 = 0.0
+    var i = 0
+    while i < n:
+        val x: f32 = (i % 17).to_f32() * 0.25
+        val c: f32? = Some(x)
+        var d: f32? = nil
+        if i % 2 == 0:
+            d = c
+        acc = acc + (c ?? 1.0) + (d ?? 0.5)
+        i = i + 1
+    acc
+
+fn main():
+    val a = run_f32(500000)
+    val h1 = hwm_kb()
+    val b = run_f32(8000000)
+    val h2 = hwm_kb()
+    val delta_mb_ok = (h2 - h1) < 32768
+    print("f32_flat {delta_mb_ok} ok {h1 > 0 and a + b > 0.0}")
+"""
+
+val REASSIGN_ESCAPING = """extern fn rt_process_hwm_kib() -> i64
+
+fn hwm_kb() -> i64:
+    rt_process_hwm_kib()
+
+fn read_opt(c: f64?) -> f64:
+    c ?? 9.0
+
+fn run_reassign(n: i64) -> f64:
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        var c: f64? = Some(i.to_f64() * 0.5 + 0.1)
+        acc = acc + read_opt(c)
+        c = Some(i.to_f64() * 0.25 + 0.3)
+        acc = acc + read_opt(c)
+        i = i + 1
+    acc
+
+fn main():
+    val a = run_reassign(100000)
+    val h1 = hwm_kb()
+    val b = run_reassign(2000000)
+    val h2 = hwm_kb()
+    val delta_mb_ok = (h2 - h1) < 32768
+    print("reassign_flat {delta_mb_ok} ok {h1 > 0 and a + b > 0.0}")
+"""
+
+val FRESH_RETURN = """extern fn rt_process_hwm_kib() -> i64
+
+fn hwm_kb() -> i64:
+    rt_process_hwm_kib()
+
+fn mk(x: f64) -> f64?:
+    return Some(x)
+
+fn mk32(x: f32) -> f32?:
+    return Some(x)
+
+fn run_fresh(n: i64) -> f64:
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        val a: f64? = mk(i.to_f64() * 0.5 + 0.1)
+        val b: f32? = mk32((i % 31).to_f32() * 0.25)
+        acc = acc + (a ?? 0.0) + (b ?? 0.0).to_f64()
+        i = i + 1
+    acc
+
+fn main():
+    val a = run_fresh(100000)
+    val h1 = hwm_kb()
+    val b = run_fresh(2000000)
+    val h2 = hwm_kb()
+    val delta_mb_ok = (h2 - h1) < 32768
+    print("fresh_flat {delta_mb_ok} ok {h1 > 0 and a + b > 0.0}")
+"""
+
+fn simple_binary() -> text:
+    for key in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
+        val v = env_get(key)
+        if v != "" and file_exists(v):
+            return v
+    for candidate in ["bin/local/simple.exe", "bin/local/simple", "bin/simple.exe", "bin/simple"]:
+        if file_exists(candidate):
+            return candidate
+    "bin/simple"
+
+fn run_jit(name: text, source: text) -> (text, i64):
+    run_strict_backend_probe(simple_binary(), name, source, "jit")
+
+describe "typed float optional escaping and fresh-return lifetime":
+    it "keeps RSS bounded for f32? inline (tag, bits) locals":
+        val (out, rc) = run_jit("f32_inline", F32_INLINE)
+        assert_equal(rc, 0)
+        assert_equal(out, "f32_flat true ok true")
+
+    it "keeps RSS bounded when reassigned escaping f64? locals are read by non-escaping callees":
+        val (out, rc) = run_jit("reassign_escaping", REASSIGN_ESCAPING)
+        assert_equal(rc, 0)
+        assert_equal(out, "reassign_flat true ok true")
+
+    it "keeps RSS bounded when unpacking fresh-return mk(x) f64?/f32? boxes":
+        val (out, rc) = run_jit("fresh_return", FRESH_RETURN)
+        assert_equal(rc, 0)
+        assert_equal(out, "fresh_flat true ok true")

@@ -1,0 +1,193 @@
+# Debug broker worker isolation (plan section 4, R25): the owner resolves sessions and serializes
+# control; a session's backend lives in an isolated worker. A worker that dies reports
+# `worker_lost_error(..)`; the owner then marks only that session Lost and stays up.
+# This wrapper is the owner-side proxy: once a session's worker is lost it is never called again.
+use app.debug_broker.ids.{QualifiedSessionId}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1}
+use std.io_runtime.{process_spawn_async, process_is_running, process_kill}
+
+val WORKER_LOST_PREFIX: text = "worker-lost:"
+
+pub fn worker_lost_error(detail: text) -> text:
+    WORKER_LOST_PREFIX + detail
+
+# reason: predicate over the worker-lost error-text convention.
+@allow(primitive_api)
+pub fn is_worker_lost(e: text) -> bool:
+    e.starts_with(WORKER_LOST_PREFIX)
+
+# A worker-lost error embedded in a wrapped message ("continue failed: worker-lost:..."),
+# normalized so the prefix leads again; None when the text carries no worker loss.
+# reason: scans the worker-lost error-text convention (same as is_worker_lost).
+@allow(primitive_api)
+pub fn worker_lost_in(t: text) -> Option<text>:
+    val i = t.index_of(WORKER_LOST_PREFIX) ?? -1
+    if i < 0:
+        return None
+    Some(t.substring(i, t.byte_len()))
+
+# `e` with any embedded worker loss normalized; other errors unchanged.
+# reason: worker-lost error-text convention.
+@allow(primitive_api)
+pub fn worker_lost_normalize(e: text) -> text:
+    match worker_lost_in(e):
+        case Some(l): l
+        case None: e
+
+# Text after the prefix; the whole text when it is not a worker-lost error.
+pub fn worker_lost_detail(e: text) -> text:
+    if is_worker_lost(e):
+        return e.substring(WORKER_LOST_PREFIX.byte_len(), e.byte_len())
+    e
+
+pub class WorkerIsolatedBackendV1:
+    inner: BrokerBackendV1
+    lost: [QualifiedSessionId] = []
+
+pub fn worker_isolated(inner: BrokerBackendV1) -> WorkerIsolatedBackendV1:
+    WorkerIsolatedBackendV1(inner: inner, lost: [])
+
+# Lost sessions are keyed by the full qualified id (daemon, sid, incarnation): a later owner
+# incarnation or another daemon reusing the same sid text is not gated by an old loss.
+fn same_session(a: QualifiedSessionId, b: QualifiedSessionId) -> bool:
+    a.daemon.value == b.daemon.value and a.sid == b.sid and a.incarnation == b.incarnation
+
+# reason: membership predicate over the lost-session set.
+@allow(primitive_api)
+pub fn lost_contains(lost: [QualifiedSessionId], id: QualifiedSessionId) -> bool:
+    for l in lost:
+        if same_session(l, id):
+            return true
+    false
+
+fn gate(lost: [QualifiedSessionId], id: QualifiedSessionId) -> Option<text>:
+    if lost_contains(lost, id):
+        return Some(worker_lost_error("worker for {id.sid} already lost"))
+    None
+
+# `self.inner.<op>(..)` needs no copy-back: native trait dispatch passes the object's data
+# pointer to the concrete `me` method (native_trait_thunks.spl method thunk), so a struct inner
+# is mutated in place. Trait objects are copied only at parameter entry, assignment and struct
+# copy, and every owner path returns the backend it was given (OwnerStepBV1.backend).
+# Pinned by test/01_unit/app/debug_broker/owner_backend_state_spec.spl.
+impl BrokerBackendV1 for WorkerIsolatedBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        self.track(id, self.inner.launch(spec, id))
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match gate(self.lost, id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.track(id, self.inner.observe(id, core))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        match gate(self.lost, id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.track(id, self.inner.resume(id, core, step))
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match gate(self.lost, id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.track(id, self.inner.close(id, core))
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match gate(self.lost, id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.track(id, self.inner.detach(id, core))
+    # reason: frozen BrokerBackendV1 contract (design section 8) fixes i64 cursor params.
+    @allow(primitive_api)
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        if lost_contains(self.lost, id):
+            return ""
+        self.inner.output_after(id, after, max)
+
+impl WorkerIsolatedBackendV1:
+    me fn track(id: QualifiedSessionId, r: Result<SessionObservationV1, text>) -> Result<SessionObservationV1, text>:
+        match r:
+            case Err(e):
+                if is_worker_lost(e):
+                    self.lost.push(id)
+            case Ok(_): ()
+        r
+
+# R25: one real OS worker process per session. `launch` spawns `worker_cmd worker_args` and
+# binds the session to its PID; before every later op the PID must still be running, else the
+# op fails with worker_lost_error (the owner then marks that session alone Lost). `close`
+# reaps the worker. Wrap in worker_isolated(..) so a lost session is never called again.
+pub class ProcessWorkerBackendV1:
+    inner: BrokerBackendV1
+    worker_cmd: text
+    worker_args: [text]
+    ids: [QualifiedSessionId] = []
+    pids: [i64] = []
+
+pub fn process_workers(inner: BrokerBackendV1, worker_cmd: text, worker_args: [text]) -> ProcessWorkerBackendV1:
+    ProcessWorkerBackendV1(inner: inner, worker_cmd: worker_cmd, worker_args: worker_args, ids: [], pids: [])
+
+# reason: OS PIDs are host integers.
+@allow(primitive_api)
+pub fn process_worker_pid(be: ProcessWorkerBackendV1, id: QualifiedSessionId) -> i64:
+    var i = 0
+    while i < be.ids.len():
+        if same_session(be.ids[i], id):
+            return be.pids[i]
+        i = i + 1
+    0
+
+# reason: OS PIDs are host integers.
+@allow(primitive_api)
+fn worker_alive_gate(pid: i64, id: QualifiedSessionId) -> Option<text>:
+    if pid <= 0:
+        return Some(worker_lost_error("no worker process for {id.sid}"))
+    if not process_is_running(pid):
+        return Some(worker_lost_error("worker process {pid} for {id.sid} exited"))
+    None
+
+impl BrokerBackendV1 for ProcessWorkerBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        val pid = process_spawn_async(self.worker_cmd, self.worker_args)
+        if pid <= 0:
+            return Err("could not spawn a worker process for {id.sid}")
+        val r = self.inner.launch(spec, id)
+        if r.is_err():
+            val _k = process_kill(pid)
+            return r
+        self.ids.push(id)
+        self.pids.push(pid)
+        r
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match worker_alive_gate(process_worker_pid(self, id), id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.inner.observe(id, core)
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        match worker_alive_gate(process_worker_pid(self, id), id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.inner.resume(id, core, step)
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        val pid = process_worker_pid(self, id)
+        match worker_alive_gate(pid, id):
+            case Some(e): return Err(e)
+            case None: ()
+        val r = self.inner.close(id, core)
+        val _k = process_kill(pid)
+        var keep_ids: [QualifiedSessionId] = []
+        var keep_pids: [i64] = []
+        var i = 0
+        while i < self.ids.len():
+            if not same_session(self.ids[i], id):
+                keep_ids.push(self.ids[i])
+                keep_pids.push(self.pids[i])
+            i = i + 1
+        self.ids = keep_ids
+        self.pids = keep_pids
+        r
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match worker_alive_gate(process_worker_pid(self, id), id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.inner.detach(id, core)
+    # reason: frozen BrokerBackendV1 contract (design section 8) fixes i64 cursor params.
+    @allow(primitive_api)
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        self.inner.output_after(id, after, max)

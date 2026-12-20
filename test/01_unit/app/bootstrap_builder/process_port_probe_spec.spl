@@ -1,0 +1,74 @@
+# @cover src/app/bootstrap_builder/process_port.spl
+# @cover src/app/buildrunner/remote_test_runner_v1.spl
+# @req REQ-RUNNER-PROBE-NONBLOCKING
+"""Prevention spec: the BuildRunner's portable process port answers a 1 ms
+observation with the non-blocking `process_poll_exit_v1` probe, so one
+coordinator round over N live workers no longer blocks N Windows timer quanta.
+
+Bug: doc/08_tracking/bug/coordinator_per_child_blocking_probe_16ms_round_2026-12-16.md
+
+`builder_transport_poll_v1` calls `wait_operation(pid, 1)` for every live
+attempt per round (transport.spl). The portable port forwarded that to
+`process_wait(token, 1)` = WaitForSingleObject(h, 1) = ~16 ms measured per
+child. Bounded waits (`wait_operation(pid, 30000)`) keep their blocking path.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait, process_kill}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use app.bootstrap_builder.process_port.{builder_process_portable_v1}
+
+fn _src(path: text) -> text:
+    file_read(path) ?? ""
+
+describe "builder portable port 1 ms observation is a non-blocking probe":
+    it "routes the 1 ms observation through process_poll_exit_v1 (static pin)":
+        val src = _src("src/app/bootstrap_builder/process_port.spl")
+        expect(src).to_contain("if timeout_ms > 0 and timeout_ms <= 1: process_poll_exit_v1(token)")
+        val remote = _src("src/app/buildrunner/remote_test_runner_v1.spl")
+        expect(remote).to_contain("val rc = process_poll_exit_v1(cpid)")
+        expect(remote.contains("val rc = process_wait(cpid, 1)")).to_equal(false)
+
+    it "rejects a non-positive token as an unavailable observation":
+        val port = builder_process_portable_v1()
+        expect(port.wait_operation(0, 1).is_err()).to_equal(true)
+        expect(port.wait_operation(-3, 1).is_err()).to_equal(true)
+
+    it "reports a running worker as -2 ten times without blocking a quantum each":
+        val windows = host_is_windows_host()
+        val cmd = if windows: "C:/WINDOWS/system32/cmd.exe" else: "/bin/sh"
+        val args: [text] = if windows: ["/c", "ping -n 11 127.0.0.1 >nul"] else: ["-c", "sleep 10"]
+        val pid = process_spawn_async(cmd, args)
+        expect(pid > 0).to_equal(true)
+        val port = builder_process_portable_v1()
+        val started = time_now_unix_micros()
+        var running = 0
+        for _i in 0..10:
+            match port.wait_operation(pid, 1):
+                Ok(code): if code == -2: running = running + 1
+                Err(_m): running = running
+        val elapsed_ms = (time_now_unix_micros() - started) / 1000
+        val _k = process_kill(pid)
+        val _w = process_wait(pid, 5000)
+        expect(running).to_equal(10)
+        # 10 x process_wait(pid, 1) measured ~161 ms on Windows. POSIX still pays
+        # the C usleep(10 ms) per probe until the wait contract changes.
+        if windows:
+            expect(elapsed_ms < 80).to_equal(true)
+
+    it "a bounded wait still collects the real exit code":
+        val windows = host_is_windows_host()
+        val cmd = if windows: "C:/WINDOWS/system32/cmd.exe" else: "/bin/sh"
+        val args: [text] = if windows: ["/c", "exit 7"] else: ["-c", "exit 7"]
+        val pid = process_spawn_async(cmd, args)
+        expect(pid > 0).to_equal(true)
+        val port = builder_process_portable_v1()
+        var code = -2
+        match port.wait_operation(pid, 5000):
+            Ok(value): code = value
+            Err(_m): code = -1
+        if code > 2147483647:
+            code = code - 4294967296
+        expect(code).to_equal(7)

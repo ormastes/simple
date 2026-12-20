@@ -1,0 +1,242 @@
+# MDSOC: feature dimension
+# D2 site->plan capture map (OBS plan).
+#
+# Reuses and aligns with observer_contract_v1 (TraceInstrumentationV1,
+# TraceSiteV1, TraceFailureV1). Provides:
+# - SiteCaptureModeV1 (ERASED / DYNAMIC_READY / STATIC_ON)
+# - Epoch-checked capture plan lookup (stale epoch -> InvalidHandle)
+# - Bounded site table updates (capacity overflow -> ResourceExhausted)
+# - Fail-closed unknown site handling (unknown site -> InvalidMap)
+# - Deterministic sorted SDN snapshot export (site_plan_map_to_sdn)
+
+use std.common.trace.observer_contract_v1.{
+    TraceInstrumentationV1,
+    TraceSiteV1,
+    TraceFailureV1
+}
+
+pub const SITE_PLAN_MAP_SCHEMA_V1: i64 = 1
+pub const SITE_PLAN_MAP_MAX_SITES_V1: i64 = 4096
+const SITE_PLAN_EPOCH_MAX_V1: u64 = 18446744073709551615u64
+
+pub enum SiteCaptureModeV1:
+    ERASED
+    DYNAMIC_READY
+    STATIC_ON
+
+pub fn site_capture_mode_from_instrumentation_v1(inst: TraceInstrumentationV1) -> SiteCaptureModeV1:
+    match inst:
+        case TraceInstrumentationV1.Off: SiteCaptureModeV1.ERASED
+        case TraceInstrumentationV1.Dynamic: SiteCaptureModeV1.DYNAMIC_READY
+        case TraceInstrumentationV1.AlwaysOn: SiteCaptureModeV1.STATIC_ON
+
+pub fn site_capture_mode_to_instrumentation_v1(mode: SiteCaptureModeV1) -> TraceInstrumentationV1:
+    match mode:
+        case SiteCaptureModeV1.ERASED: TraceInstrumentationV1.Off
+        case SiteCaptureModeV1.DYNAMIC_READY: TraceInstrumentationV1.Dynamic
+        case SiteCaptureModeV1.STATIC_ON: TraceInstrumentationV1.AlwaysOn
+
+pub fn site_capture_mode_name_v1(mode: SiteCaptureModeV1) -> text:
+    match mode:
+        case SiteCaptureModeV1.ERASED: "erased"
+        case SiteCaptureModeV1.DYNAMIC_READY: "dynamic_ready"
+        case SiteCaptureModeV1.STATIC_ON: "static_on"
+
+# @allow(primitive_api): mode ordinal mirrors observer_contract_v1 numeric code convention
+pub fn site_capture_mode_code_v1(mode: SiteCaptureModeV1) -> u32:
+    match mode:
+        case SiteCaptureModeV1.ERASED: 0u32
+        case SiteCaptureModeV1.DYNAMIC_READY: 1u32
+        case SiteCaptureModeV1.STATIC_ON: 2u32
+
+# @allow(primitive_api): pure mode transition admissibility predicate
+pub fn site_capture_mode_can_transition_v1(from_mode: SiteCaptureModeV1, to_mode: SiteCaptureModeV1) -> bool:
+    match from_mode:
+        case SiteCaptureModeV1.ERASED:
+            to_mode == SiteCaptureModeV1.ERASED
+        case SiteCaptureModeV1.DYNAMIC_READY:
+            true
+        case SiteCaptureModeV1.STATIC_ON:
+            to_mode == SiteCaptureModeV1.STATIC_ON
+
+# @allow(primitive_api): D2 capture plan carries u64 plan_id, event_mask, sample_rate and redaction flag aligned with TraceConfigV1
+pub struct CapturePlanV1:
+    plan_id: u64
+    mode: SiteCaptureModeV1
+    aspect_kind: text
+    event_mask: u64
+    sample_rate: u64
+    redaction_required: bool
+
+# @allow(primitive_api): D2 site->plan entry records u64 bound_epoch alongside TraceSiteV1 and CapturePlanV1
+pub struct SitePlanEntryV1:
+    site: TraceSiteV1
+    plan: CapturePlanV1
+    bound_epoch: u64
+
+# @allow(primitive_api): D2 bounded site->plan capture table carries u64 epoch and i64 max_sites bound
+pub struct SitePlanMapV1:
+    epoch: u64
+    max_sites: i64
+    entries: [SitePlanEntryV1]
+
+fn _site_valid_v1(site: TraceSiteV1) -> bool:
+    site.module_instance != 0u64 and site.site_id != 0u32
+
+fn _site_cmp_v1(left: TraceSiteV1, right: TraceSiteV1) -> i64:
+    if left.module_instance < right.module_instance: return -1
+    if left.module_instance > right.module_instance: return 1
+    if left.site_id < right.site_id: return -1
+    if left.site_id > right.site_id: return 1
+    0
+
+fn _validate_plan_v1(plan: CapturePlanV1) -> Result<bool, TraceFailureV1>:
+    if plan.plan_id == 0u64 or plan.aspect_kind == "":
+        return Err(TraceFailureV1.InvalidArgument)
+    if plan.mode != SiteCaptureModeV1.ERASED:
+        if plan.event_mask == 0u64 or plan.sample_rate == 0u64:
+            return Err(TraceFailureV1.InvalidArgument)
+    Ok(true)
+
+fn _transition_failure_v1(from_mode: SiteCaptureModeV1, to_mode: SiteCaptureModeV1) -> TraceFailureV1:
+    match from_mode:
+        case SiteCaptureModeV1.ERASED: TraceFailureV1.InstrumentationAbsent
+        case SiteCaptureModeV1.STATIC_ON: TraceFailureV1.UnsupportedConsistency
+        case SiteCaptureModeV1.DYNAMIC_READY: TraceFailureV1.InvalidArgument
+
+fn _find_site_index_v1(entries: [SitePlanEntryV1], site: TraceSiteV1) -> i64:
+    for index in 0..entries.len():
+        if _site_cmp_v1(entries[index].site, site) == 0:
+            return index
+    -1
+
+fn _sort_entries_v1(entries: [SitePlanEntryV1]) -> [SitePlanEntryV1]:
+    var sorted: [SitePlanEntryV1] = []
+    for item in entries:
+        sorted.push(item)
+    var i = 1
+    while i < sorted.len():
+        val current = sorted[i]
+        var j = i - 1
+        while j >= 0 and _site_cmp_v1(sorted[j].site, current.site) > 0:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = current
+        i = i + 1
+    sorted
+
+# @allow(primitive_api): SitePlanMapV1 methods expose epoch u64 and bounded capacity i64 consistent with observer_contract_v1
+impl SitePlanMapV1:
+    static fn create(max_sites: i64) -> Result<SitePlanMapV1, TraceFailureV1>:
+        if max_sites <= 0 or max_sites > SITE_PLAN_MAP_MAX_SITES_V1:
+            return Err(TraceFailureV1.InvalidArgument)
+        Ok(SitePlanMapV1(epoch: 1u64, max_sites: max_sites, entries: []))
+
+    fn current_epoch() -> u64:
+        self.epoch
+
+    fn site_count() -> i64:
+        self.entries.len()
+
+    me register_site(site: TraceSiteV1, plan: CapturePlanV1, expected_epoch: u64) -> Result<u64, TraceFailureV1>:
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return Err(TraceFailureV1.InvalidHandle)
+        if not _site_valid_v1(site):
+            return Err(TraceFailureV1.InvalidArgument)
+        _validate_plan_v1(plan)?
+        if _find_site_index_v1(self.entries, site) >= 0:
+            return Err(TraceFailureV1.Busy)
+        if self.entries.len() >= self.max_sites:
+            return Err(TraceFailureV1.ResourceExhausted)
+        if self.epoch == SITE_PLAN_EPOCH_MAX_V1:
+            return Err(TraceFailureV1.ResourceExhausted)
+        val next_epoch = self.epoch + 1u64
+        var next_entries = self.entries
+        next_entries.push(SitePlanEntryV1(site: site, plan: plan, bound_epoch: next_epoch))
+        self.entries = _sort_entries_v1(next_entries)
+        self.epoch = next_epoch
+        Ok(next_epoch)
+
+    me update_plan(site: TraceSiteV1, plan: CapturePlanV1, expected_epoch: u64) -> Result<u64, TraceFailureV1>:
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return Err(TraceFailureV1.InvalidHandle)
+        if not _site_valid_v1(site):
+            return Err(TraceFailureV1.InvalidArgument)
+        _validate_plan_v1(plan)?
+        val index = _find_site_index_v1(self.entries, site)
+        if index < 0:
+            return Err(TraceFailureV1.InvalidMap)
+        val current_mode = self.entries[index].plan.mode
+        if not site_capture_mode_can_transition_v1(current_mode, plan.mode):
+            return Err(_transition_failure_v1(current_mode, plan.mode))
+        if self.epoch == SITE_PLAN_EPOCH_MAX_V1:
+            return Err(TraceFailureV1.ResourceExhausted)
+        val next_epoch = self.epoch + 1u64
+        self.entries[index] = SitePlanEntryV1(site: site, plan: plan, bound_epoch: next_epoch)
+        self.epoch = next_epoch
+        Ok(next_epoch)
+
+    me transition_mode(site: TraceSiteV1, next_mode: SiteCaptureModeV1, expected_epoch: u64) -> Result<u64, TraceFailureV1>:
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return Err(TraceFailureV1.InvalidHandle)
+        if not _site_valid_v1(site):
+            return Err(TraceFailureV1.InvalidArgument)
+        val index = _find_site_index_v1(self.entries, site)
+        if index < 0:
+            return Err(TraceFailureV1.InvalidMap)
+        val current_entry = self.entries[index]
+        val current_mode = current_entry.plan.mode
+        if current_mode == next_mode:
+            return Ok(self.epoch)
+        if not site_capture_mode_can_transition_v1(current_mode, next_mode):
+            return Err(_transition_failure_v1(current_mode, next_mode))
+        var next_plan = current_entry.plan
+        next_plan.mode = next_mode
+        _validate_plan_v1(next_plan)?
+        if self.epoch == SITE_PLAN_EPOCH_MAX_V1:
+            return Err(TraceFailureV1.ResourceExhausted)
+        val next_epoch = self.epoch + 1u64
+        self.entries[index] = SitePlanEntryV1(site: site, plan: next_plan, bound_epoch: next_epoch)
+        self.epoch = next_epoch
+        Ok(next_epoch)
+
+    fn lookup(site: TraceSiteV1, expected_epoch: u64) -> Result<SitePlanEntryV1, TraceFailureV1>:
+        if not _site_valid_v1(site):
+            return Err(TraceFailureV1.InvalidArgument)
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return Err(TraceFailureV1.InvalidHandle)
+        val index = _find_site_index_v1(self.entries, site)
+        if index < 0:
+            return Err(TraceFailureV1.InvalidMap)
+        Ok(self.entries[index])
+
+    fn lookup_capturing(site: TraceSiteV1, expected_epoch: u64) -> Result<SitePlanEntryV1?, TraceFailureV1>:
+        val entry = self.lookup(site, expected_epoch)?
+        if entry.plan.mode == SiteCaptureModeV1.ERASED:
+            return Ok(None)
+        Ok(Some(entry))
+
+    fn to_sdn() -> text:
+        site_plan_map_to_sdn(self)
+
+pub fn site_plan_map_to_sdn(map: SitePlanMapV1) -> text:
+    val sorted = _sort_entries_v1(map.entries)
+    var out = "site_plan_map:\n" +
+        "  schema: " + SITE_PLAN_MAP_SCHEMA_V1.to_string() + "\n" +
+        "  epoch: " + map.epoch.to_string() + "\n" +
+        "  max_sites: " + map.max_sites.to_string() + "\n" +
+        "  site_count: " + sorted.len().to_string() + "\n" +
+        "  sites:\n"
+    for entry in sorted:
+        val redaction = if entry.plan.redaction_required: "true" else: "false"
+        out = out +
+            "    - module_instance: " + entry.site.module_instance.to_string() + "\n" +
+            "      site_id: " + entry.site.site_id.to_string() + "\n" +
+            "      plan_id: " + entry.plan.plan_id.to_string() + "\n" +
+            "      mode: " + site_capture_mode_name_v1(entry.plan.mode) + "\n" +
+            "      aspect_kind: " + entry.plan.aspect_kind + "\n" +
+            "      event_mask: " + entry.plan.event_mask.to_string() + "\n" +
+            "      sample_rate: " + entry.plan.sample_rate.to_string() + "\n" +
+            "      redaction_required: " + redaction + "\n" +
+            "      bound_epoch: " + entry.bound_epoch.to_string() + "\n"
+    out

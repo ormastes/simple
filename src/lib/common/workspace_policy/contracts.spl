@@ -1,0 +1,136 @@
+"""
+# Workspace Policy Contracts
+
+Pure, platform-neutral contracts for the unified workspace layout, protection
+profiles, capability status, and audit evaluation model. This module performs
+no environment reads and no filesystem operations.
+
+See `doc/03_plan/infra/workspace/workspace_directory_release_architecture.md`.
+"""
+
+use std.common.storage_roots.{CanonicalPath, Digest256, StorageRoots}
+
+pub val WORKSPACE_POLICY_SCHEMA_V1: text = "simple-workspace-policy/1"
+
+pub enum ProtectionProfile:
+    Developer
+    Build
+    ManagedEdit
+    Maintenance
+    Release
+
+pub enum ProtectionStatus:
+    Validated
+    Confined
+    Immutable
+    Degraded
+
+pub enum WorkspaceOperation:
+    Read
+    Write
+    Create
+    Delete
+    Rename
+    Lock
+
+pub enum SnapshotKind:
+    Worktree
+    Index
+    CommitRef
+
+pub struct WorkspaceSnapshot:
+    kind: SnapshotKind
+    ref_name: text
+    root: CanonicalPath
+
+pub enum PolicyDecision:
+    Allow
+    Deny(code: text, reason: text)
+    DeclaredRedirect(target: CanonicalPath, reason: text)
+    ManagedAtomicPublish(reason: text)
+
+pub enum PolicyError:
+    MissingRootManifest(path: text)
+    MissingChildManifest(path: text)
+    MalformedManifest(path: text, detail: text)
+    DuplicateEntry(path: text, entry: text)
+    PathEscape(path: text)
+    ManifestCycle(path: text)
+    UnsupportedSchema(schema: text)
+    IoFailure(detail: text)
+
+pub struct WorkspacePolicy:
+    schema: text
+    policy_digest: text
+    allowed_roots: [text]
+    allowed_root_children: [text]
+    manifest_dirs: [text]
+    manifest_entries: [text]
+    mutable_subtrees: [text]
+    lock_exempt_roots: [text]
+    spipe_scopes: [text]
+
+pub struct PolicyEvaluationContext:
+    profile: ProtectionProfile
+    snapshot: WorkspaceSnapshot
+
+pub struct CapabilityReport:
+    backend: text
+    status: ProtectionStatus
+    detail: text
+    abi_version: i64
+
+pub struct WorkspaceReceipt:
+    worktree_root: CanonicalPath
+    user_storage_root: CanonicalPath
+    worktree_storage_root: CanonicalPath
+    policy_digest: text
+    capability: CapabilityReport
+
+pub struct SetupError:
+    code: text
+    detail: text
+
+pub struct WorkerLease:
+    profile: ProtectionProfile
+    status: ProtectionStatus
+    session_dir: CanonicalPath
+    lease_file: CanonicalPath
+
+pub struct AuditViolation:
+    code: text
+    path: text
+    message: text
+
+pub enum AuditVerdict:
+    Clean
+    Violations
+    PolicyOrInfraError
+
+pub struct AuditResult:
+    verdict: AuditVerdict
+    violations: [AuditViolation]
+    baselined_count: i64
+    error_detail: text
+
+pub fn audit_exit_code(result: AuditResult) -> i64:
+    match result.verdict:
+        case AuditVerdict.Clean: 0
+        case AuditVerdict.Violations: 1
+        case AuditVerdict.PolicyOrInfraError: 2
+
+pub trait WorkspacePolicyLoader:
+    fn load(snapshot: WorkspaceSnapshot) -> Result<WorkspacePolicy, PolicyError>
+
+pub trait WorkspacePolicyEvaluator:
+    fn evaluate(policy: WorkspacePolicy, operation: WorkspaceOperation, path: text, context: PolicyEvaluationContext) -> PolicyDecision
+
+pub trait WorkspaceInitializer:
+    fn ensure(context: PolicyEvaluationContext, policy: WorkspacePolicy) -> Result<WorkspaceReceipt, SetupError>
+
+pub trait WorkerProtection:
+    fn probe(profile: ProtectionProfile) -> CapabilityReport
+    fn spawn(profile: ProtectionProfile, policy: WorkspacePolicy, storage: StorageRoots, command: [text]) -> Result<WorkerLease, SetupError>
+
+pub trait WorkspaceAudit:
+    fn check(snapshot: WorkspaceSnapshot, changed_paths: [text], baseline_keys: [text]) -> AuditResult

@@ -1,0 +1,99 @@
+# @cover src/app/io/cli_lint_commands.spl 80%
+"""
+## Purpose and audience
+Proves that `simple lint` directory and multi-file runs batch contiguous file
+chunks per worker process so each child reuses a single `Linter` session and
+package `__init__.spl` manifest parse while producing byte-identical stdout and
+exit codes to `--jobs 1`. Audience: CLI lint maintainers and release QA.
+Feature IDs: #912. Category: Tooling.
+
+## Operator workflow
+Run `simple test test/03_system/compiler/lint/cli_lint_chunk_fanout_acceptance_spec.spl`
+(or `simple lint <dir> --jobs 2`).
+
+## Compatibility and limitations
+Requires the host `sh` wrapper used by `cli_run_children_ordered` when `--jobs`
+exceeds 1 and assumes `--lint-child-stats` is restricted to internal fan-out.
+
+## Verification guidance and troubleshooting
+A failure in manifest parse reuse indicates per-file `Linter` re-instantiation or
+broken `semantic_api_manifest_parse_cached` retention; a stdout mismatch indicates
+non-contiguous chunking or missing child-stats aggregation.
+"""
+# @manual_section: primary
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+use app.io.cli_ops.{cli_kernel_executable_path}
+use app.io.cli_lint_commands.{run_lint_command}
+use compiler.semantics.lint.semantic_api.package_manifest.{semantic_api_manifest_parse_runs}
+
+fn prepare_package_directory(base: text, count: i64, include_violation: bool) -> [text]:
+    dir_create_all(base)
+    file_write("{base}/__init__.spl", "mod m0\nexport use m0.pkg_fn\n")
+    var paths: [text] = []
+    var i = 0
+    while i < count:
+        val p = "{base}/m{i}.spl"
+        if include_violation and i == count / 2:
+            file_write(p, "fn bad_pkg_write():\n    file_write(\"doc/08_tracking/bug/bug_db.sdn\", \"x\")\n")
+        else:
+            file_write(p, "fn pkg_fn_{i}(x: i64) -> i64:\n    x + {i}\n")
+        paths.push(p)
+        i = i + 1
+    paths
+
+fn run_lint_cli(args: [text]) -> (text, text, i64):
+    process_run_timeout(cli_kernel_executable_path(), args, 280000)
+
+fn run_chunk_child_in_process(files: [text]) -> i64:
+    var args: [text] = ["lint", "--lint-child-stats", "--jobs", "1"]
+    for f in files:
+        args.push(f)
+    run_lint_command(args)
+
+describe "cli lint chunk fan-out acceptance":
+    it "reuses one package manifest parse across all files in a chunk and matches serial directory lint":
+        # @req REQ-LINT-SCAN-001
+        step("Create a 6-file package directory with a shared __init__.spl manifest")
+        val dir = "build/tmp_lint_chunk_acc_ok_{getpid()}"
+        val files = prepare_package_directory(dir, 6, false)
+
+        # @capture(exec): semantic_api_manifest_parse_runs delta across 6-file chunk
+        step("Execute a 6-file chunk in-process via --lint-child-stats --jobs 1 and measure manifest parses")
+        val before = semantic_api_manifest_parse_runs()
+        val chunk_rc = run_chunk_child_in_process(files)
+        val parse_delta = semantic_api_manifest_parse_runs() - before
+        expect(chunk_rc).to_equal(0) # oracle: 6 clean package files exit 0
+        expect(parse_delta <= 1).to_equal(true)
+
+        # @capture(exec): stdout and exit code from --jobs 1 and --jobs 2 on the package directory
+        step("Compare directory lint output and exit code between --jobs 1 and --jobs 2")
+        val (so1, _e1, c1) = run_lint_cli(["lint", dir, "--jobs", "1"])
+        val (so2, _e2, c2) = run_lint_cli(["lint", dir, "--jobs", "2"])
+        expect(so2).to_equal(so1)
+        expect(c2).to_equal(c1)
+        expect(c1).to_equal(0) # oracle: clean directory exits 0
+
+        dir_remove_all(dir)
+
+    it "rejects a directory containing a lint violation with identical chunked and serial failure output":
+        # @req REQ-LINT-SCAN-002
+        step("Create a 5-file package directory where the middle file contains a D001 violation")
+        val dir = "build/tmp_lint_chunk_acc_bad_{getpid()}"
+        val _files = prepare_package_directory(dir, 5, true)
+
+        # @capture(exec): stdout and exit code for --jobs 1 and --jobs 2 on the violating directory
+        step("Verify --jobs 2 rejects the violating directory with exact --jobs 1 stdout and exit parity")
+        val (so1, _e1, c1) = run_lint_cli(["lint", dir, "--jobs", "1"])
+        val (so2, _e2, c2) = run_lint_cli(["lint", dir, "--jobs", "2"])
+        expect(so2).to_equal(so1)
+        expect(c2).to_equal(c1)
+        expect(c1).to_equal(1) # oracle: D001 violation exits 1
+        expect(so2).to_contain("D001")
+
+        dir_remove_all(dir)

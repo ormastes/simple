@@ -1,0 +1,68 @@
+# Unit + live CUDA driver API spec for std.nogc_sync_mut.cuda.peer and io/cuda_sffi peer wrappers (TODO #30).
+
+use std.spec.*
+use std.nogc_sync_mut.cuda.peer.{
+    cuda_driver_peer_symbols_available, cuda_driver_can_access_peer,
+    cuda_driver_ctx_enable_peer_access, cuda_driver_ctx_disable_peer_access,
+    cuda_driver_memcpy_peer, cuda_driver_memcpy_peer_async
+}
+use std.nogc_sync_mut.cuda.mod.{cuda_init, cuda_device_get, cuda_ctx_create, cuda_ctx_set_current, cuda_ctx_destroy}
+use std.nogc_sync_mut.io.cuda_sffi.{
+    cuda_available, cuda_alloc, cuda_free, cuda_copy_to_device, cuda_copy_from_device,
+    cuda_can_access_peer, cuda_enable_peer_access, cuda_disable_peer_access,
+    cuda_copy_peer, cuda_copy_peer_async, cuda_stream_create, cuda_stream_sync
+}
+
+describe "CUDA peer transfer SFFI (TODO #30)":
+    it "fails closed on invalid inputs":
+        expect(cuda_driver_can_access_peer(-1, 0) < 0).to_equal(true)
+        expect(cuda_driver_can_access_peer(0, -1) < 0).to_equal(true)
+        expect(cuda_driver_ctx_enable_peer_access(0, 0) < 0).to_equal(true)
+        expect(cuda_driver_ctx_disable_peer_access(0) < 0).to_equal(true)
+        expect(cuda_driver_memcpy_peer(0, 1, 1, 1, 8) < 0).to_equal(true)
+        expect(cuda_driver_memcpy_peer(1, 0, 1, 1, 8) < 0).to_equal(true)
+        expect(cuda_driver_memcpy_peer(1, 1, 1, 1, -1) < 0).to_equal(true)
+        expect(cuda_driver_memcpy_peer_async(1, 1, 1, 1, 8, -1) < 0).to_equal(true)
+
+    it "resolves peer symbols and executes cuMemcpyPeer round-trip when CUDA is present":
+        if not cuda_available():
+            return
+        expect(cuda_driver_peer_symbols_available()).to_equal(true)
+        # Self-peer capability check: cuDeviceCanAccessPeer(0, 0) succeeds with 0 (false) per CUDA driver spec.
+        expect(cuda_driver_can_access_peer(0, 0)).to_equal(0)
+        expect(cuda_can_access_peer(0, 0)).to_equal(false)
+
+        expect(cuda_init()).to_equal(0)
+        val dev = cuda_device_get(0)
+        expect(dev >= 0).to_equal(true)
+        val ctx = cuda_ctx_create(dev)
+        expect(ctx > 0).to_equal(true)
+        expect(cuda_ctx_set_current(ctx)).to_equal(0)
+
+        val payload: [u8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+        val src = cuda_alloc(8)
+        val dst = cuda_alloc(8)
+        val dst_async = cuda_alloc(8)
+        expect(src.is_valid).to_equal(true)
+        expect(dst.is_valid).to_equal(true)
+        expect(dst_async.is_valid).to_equal(true)
+
+        expect(cuda_copy_to_device(src, payload)).to_equal(true)
+        expect(cuda_copy_peer(dst, ctx, src, ctx, 8)).to_equal(true)
+        val out_sync = cuda_copy_from_device(dst, 8)
+        expect(out_sync.len()).to_equal(8)
+        expect(out_sync[0]).to_equal(0x11u8)
+        expect(out_sync[7]).to_equal(0xDDu8)
+
+        val stream = cuda_stream_create()
+        expect(cuda_copy_peer_async(dst_async, ctx, src, ctx, 8, stream)).to_equal(true)
+        expect(cuda_stream_sync(stream)).to_equal(true)
+        val out_async = cuda_copy_from_device(dst_async, 8)
+        expect(out_async.len()).to_equal(8)
+        expect(out_async[3]).to_equal(0x44u8)
+        expect(out_async[4]).to_equal(0xAAu8)
+
+        expect(cuda_free(src)).to_equal(true)
+        expect(cuda_free(dst)).to_equal(true)
+        expect(cuda_free(dst_async)).to_equal(true)
+        _ = cuda_ctx_destroy(ctx)

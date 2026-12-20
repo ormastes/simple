@@ -1,0 +1,17 @@
+# Native file-lock facade export has no resolved origin
+
+Status: open (facade origin fixed 2026-12-17; native Stage2/Stage3 typed-wrapper conformance pending). A7 direct native history diagnostic at source `3fb562664da` uses the admitted attempt-six Stage2 compiler. The `std.nogc_sync_mut.io.{file_lock_acquire}` import produces the actual HIR error `unresolved name: file_lock_acquire` / undeclared import from `lib.nogc_sync_mut.io.file_lock_acquire`, both history lock call sites. The compiler also reports an unresolved re-export chase from that facade.
+
+The facade's `src/lib/nogc_sync_mut/io/__init__.spl` has an `export SffiFileLock, file_lock_acquire` declaration but no explicit origin for the sibling SFFI module. The existing [resource wrapper spec](../../../test/01_unit/io/file_lock_resource_wrapper_spec.spl) imports the checked wrapper directly from `std.nogc_sync_mut.sffi.io`. The A7 history diagnostic uses that existing resource-owning wrapper rather than introducing raw runtime calls or changing lock semantics. Direct wrapper native qualification is a separate test; this source observation alone does not prove it works.
+
+Fix the owning facade origin and run the public import/typed wrapper conformance matrix when the compiler is available. Do not infer the facade's ABI or interpreter support from the direct wrapper. See also the [existing wrapper verification remainder](image_wrapper_close_needs_live_handle_fixture_2026-08-07.md).
+
+The same complete-worktree attempt exited 1, with file-worker aggregate blocked modules including the history owner and diagnostic; no executable or run assertion. Build log SHA-256 `04909dd548768366e9a12b1309915f4ffab0b6f85c4bf767893d72f54294e53c`. The earlier sparse-worktree attempt at the same source exited 1 during SCV directory-alias inventory admission (`src/app/cmm_lsp`, `PATH_IDENTITY_OPEN`), not compiler lowering; log SHA-256 `67af23251f47fccde3fa75819ee338c5659ecaad8176f61b1d718aca3218312e`. Neither qualifies the history owner. A complete-worktree retry now uses the explicit resource-owner import.
+
+## 2026-12-17 Facade Origin Fix
+
+- `src/lib/nogc_sync_mut/io.spl` (the `std.nogc_sync_mut.io` facade module resolved by callers): added `export use std.nogc_sync_mut.sffi.io.{SffiFileLock, file_lock_acquire}` so both symbols re-export from their canonical sibling owner (`std.nogc_sync_mut.sffi.io`, matching `std.nogc_sync_mut.ffi.io`).
+- `src/lib/nogc_sync_mut/io/__init__.spl`: replaced bare `export SffiFileLock, file_lock_acquire` (which had no local definition and caused `[hir-reexport-chase-unresolved]`) with `export use std.nogc_sync_mut.sffi.io.{SffiFileLock, file_lock_acquire}`.
+- `src/lib/nogc_sync_mut/__init__.spl`: replaced dangling `export SffiFileLock` under `# Re-exported from db_atomic.spl` (`db_atomic.spl` defines neither `SffiFileLock` nor `file_lock_acquire`) with `export use std.nogc_sync_mut.sffi.io.{SffiFileLock, file_lock_acquire}`.
+- Added regression spec `test/01_unit/io/file_lock_facade_origin_spec.spl`: `simple_test_runner.exe test\01_unit\io\file_lock_facade_origin_spec.spl --mode=interpreter` passes **2 passed, 0 failed** (`1403ms`, zero `[use-warning]`), and `file_lock_resource_wrapper_spec.spl --mode=interpreter` passes **6 passed, 0 failed** (`952ms`).
+- Remaining to close: native Stage2/Stage3 compilation and runtime conformance of the public `std.nogc_sync_mut.io.{SffiFileLock, file_lock_acquire}` import (kept `open` until confirmed on a Stage2/Stage3 binary).

@@ -1,0 +1,61 @@
+"""
+# QEMU RV64 Collections Semihost ELF Lane (#RJE-019)
+
+Builds the guest from the RV64 adaptation of the collection algorithm fixture
+and exercises QEMU semihosting. The shared Simple workload entry is retained
+for the other transport lanes.
+"""
+
+use std.spec.{describe, it, expect, fail, skip}
+use std.io_runtime.{file_exists, file_read_bytes}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+
+val COLLECTIONS_ASM = "test/fixtures/remote_jit/collections_rv64_semihost.s"
+val QEMU_BIN = "qemu-system-riscv64"
+val SHARED_WORKLOAD = "test/fixtures/remote_jit/baremetal_lib_workload_main.spl"
+
+describe "QEMU RV64 Semihost (#RJE-019)":
+    it "keeps the shared Simple workload entry available to the transport lanes":
+        expect(file_exists(SHARED_WORKLOAD)).to_equal(true)
+
+    it "builds a fresh RV64 ELF and runs the collection workload":
+        val root = secure_temp_dir(get_temp_dir(), "qemu-rv64-collections-").unwrap()
+        val elf_path = root + "/collections.elf"
+        val (build_stdout, build_stderr, build_status) = process_run_timeout("clang",
+            ["-target", "riscv64-unknown-none", "-march=rv64im", "-mabi=lp64", "-nostdlib",
+             "-static", "-Wl,-Ttext=0x80000000", "-Wl,--no-relax", "-fuse-ld=lld",
+             COLLECTIONS_ASM, "-o", elf_path], 15000)
+        if build_status != 0 or not file_exists(elf_path):
+            val _ = dir_remove_all(root)
+            fail("RV64 collections ELF build failed (exit {build_status}): {build_stdout}{build_stderr}")
+            return
+        val bytes = file_read_bytes(elf_path)
+        val elf64_riscv = bytes.len() >= 20 and bytes[0] == 127 and bytes[1] == 69 and
+            bytes[2] == 76 and bytes[3] == 70 and bytes[4] == 2 and bytes[5] == 1 and
+            bytes[16] == 2 and bytes[17] == 0 and bytes[18] == 243 and bytes[19] == 0
+        if not elf64_riscv:
+            val _ = dir_remove_all(root)
+            fail("clang produced an invalid RV64 executable ELF header")
+            return
+        val (_, _, lookup_status) = process_run_timeout("which", [QEMU_BIN], 3000)
+        if lookup_status != 0:
+            val _ = dir_remove_all(root)
+            skip("builds a fresh RV64 ELF and runs the collection workload", "qemu-system-riscv64 is unavailable")
+            return
+        val (stdout, stderr, status) = process_run_timeout(QEMU_BIN,
+            ["-M", "virt", "-bios", "none", "-kernel", elf_path, "-nographic", "-net", "none",
+             "-semihosting-config", "enable=on,target=native"], 10000)
+        val _ = dir_remove_all(root)
+        val output = stdout + stderr
+        if status != 0:
+            fail("RV64 semihost guest failed (exit {status}): {output}")
+            return
+        expect(output).to_contain("=== Collection Algorithm Tests (RISC-V 64) ===")
+        expect(output).to_contain("PASS: FixedArray push/pop order correct")
+        expect(output).to_contain("PASS: FixedMap hash/put/get correct")
+        expect(output).to_contain("PASS: RingBuffer enqueue/dequeue with wrap-around correct")
+        expect(output).to_contain("=== Collection Tests Complete ===")
+        expect(output).to_not_contain("FAIL:")

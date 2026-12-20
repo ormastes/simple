@@ -1,0 +1,155 @@
+#!/bin/sh
+# Static regression for clean-checkout cache workflow runtime provisioning.
+# All three cache workflows (main writer, branch writer, and promotion gateway)
+# execute bin/simple on clean checkouts (cache-promote.shs runs
+# src/app/cache_gateway/main.spl), so all three must install the pinned Rust
+# nightly-2026-09-15 toolchain and pinned LLVM 23.1.1 before invoking the
+# canonical self-hosted bootstrap provisioner.
+set -eu
+
+root=${ROOT_DIR:-}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root)
+      [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }
+      root=$2; shift 2 ;;
+    --root=*) root=${1#--root=}; shift ;;
+    *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+  esac
+done
+if [ -z "$root" ]; then
+  root=$(git rev-parse --show-toplevel 2>/dev/null || (CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P))
+fi
+[ -d "$root" ] && cd "$root" || { echo "ERROR — nothing was checked (invalid root: $root)"; exit 2; }
+
+main=.github/workflows/cache-main-writer.yml
+branch=.github/workflows/cache-branch-ci.yml
+promotion=.github/workflows/cache-promotion.yml
+provisioner=scripts/ci/provision-cache-writer-runtime.shs
+llvm_installer=scripts/ci/install-selfhost-linux-llvm.shs
+
+fail() {
+  echo "FAIL — $*"
+  exit 1
+}
+
+checks=0
+for file in "$main" "$branch" "$promotion" "$provisioner" "$llvm_installer"; do
+  [ -f "$file" ] && [ -r "$file" ] || { echo "ERROR — nothing was checked (missing or unreadable file: $file)"; exit 2; }
+  checks=$((checks + 1))
+done
+
+step_contains() {
+  awk -v step="$2" -v token="$3" '
+    $0 == "      - name: " step { inside = 1; next }
+    inside && $0 ~ /^      - name:/ { exit }
+    inside && index($0, token) { found = 1 }
+    END { exit !found }
+  ' "$1"
+}
+
+step_line() {
+  line=$(grep -nF -- "- name: $2" "$1" | head -n 1 | cut -d: -f1)
+  [ -n "$line" ] || fail "$1 is missing step: $2"
+  printf '%s\n' "$line"
+}
+
+for workflow in "$main" "$branch" "$promotion"; do
+  grep -Fq -- 'runs-on: ubuntu-24.04' "$workflow" ||
+    fail "$workflow must pin runs-on: ubuntu-24.04 for Linux x64 LLVM provisioning"
+
+  for token in \
+    'uses: dtolnay/rust-toolchain@nightly' \
+    'toolchain: nightly-2026-09-15' \
+    'components: rustfmt, clippy'; do
+    step_contains "$workflow" 'Install bootstrap Rust toolchain' "$token" ||
+      fail "$workflow is missing pinned bootstrap Rust toolchain contract: $token"
+  done
+
+  step_contains "$workflow" 'Install pinned bootstrap LLVM' \
+    'run: sh scripts/ci/install-selfhost-linux-llvm.shs' ||
+    fail "$workflow is missing pinned LLVM installer step"
+
+  for token in \
+    'uses: actions/cache@v4' \
+    "hashFiles('src/compiler_rust/Cargo.lock'," \
+    "'src/compiler_rust/**/*.rs'"; do
+    grep -Fq -- "$token" "$workflow" ||
+      fail "$workflow is missing cache identity: $token"
+  done
+
+  for token in \
+    'sh scripts/ci/provision-cache-writer-runtime.shs' \
+    'test -x bin/simple' \
+    'bin/simple --version'; do
+    step_contains "$workflow" 'Provision self-hosted bin/simple' "$token" ||
+      fail "$workflow does not provision the canonical self-hosted runtime: $token"
+  done
+
+  if grep -Eq -- 'cargo build|bin/release/simple|target/bootstrap/simple' "$workflow"; then
+    fail "$workflow must not bypass canonical bootstrap or install the help-only Rust seed as bin/simple"
+  fi
+
+  rust_line=$(step_line "$workflow" 'Install bootstrap Rust toolchain')
+  llvm_line=$(step_line "$workflow" 'Install pinned bootstrap LLVM')
+  provision_line=$(step_line "$workflow" 'Provision self-hosted bin/simple')
+  test "$rust_line" -lt "$provision_line" ||
+    fail "$workflow must install pinned Rust toolchain before provisioning bin/simple"
+  test "$llvm_line" -lt "$provision_line" ||
+    fail "$workflow must install pinned LLVM before provisioning bin/simple"
+done
+
+for token in \
+  '--full-bootstrap' \
+  '--stop-after-stage2' \
+  '--target=//bootstrap:stage4' \
+  '--reason=self-host-convergence-check' \
+  '--bootstrap-receipt="$receipt"' \
+  '--deploy' \
+  '--no-mcp' \
+  '--jobs=2' \
+  'SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS=2'; do
+  grep -Fq -- "$token" "$provisioner" ||
+    fail "provisioner is missing admitted bootstrap contract: $token"
+done
+
+if grep -Eq -- '--resume-stage[34]-from-admitted|ln -s.*target/bootstrap/simple' "$provisioner"; then
+  fail "provisioner must use normal admitted scheduling and never deploy the Rust seed"
+fi
+
+for step in \
+  'Install bootstrap Rust toolchain' \
+  'Install pinned bootstrap LLVM' \
+  'Cache bootstrap toolchain objects' \
+  'Provision self-hosted bin/simple' \
+  'Build' \
+  'Publish branch action mappings (TTL, branch quota)'; do
+  step_contains "$branch" "$step" "if: steps.preflight.outputs.writer == 'true'" ||
+    fail "branch step is not guarded by the writer verdict: $step"
+done
+
+main_provision_line=$(step_line "$main" 'Provision self-hosted bin/simple')
+main_build_line=$(step_line "$main" 'Build the exact main commit')
+test "$main_provision_line" -lt "$main_build_line" ||
+  fail "main runtime must be provisioned before the exact-commit build"
+
+branch_provision_line=$(step_line "$branch" 'Provision self-hosted bin/simple')
+branch_build_line=$(step_line "$branch" 'Build')
+test "$branch_provision_line" -lt "$branch_build_line" ||
+  fail "branch runtime must be provisioned before the branch build"
+
+promotion_provision_line=$(step_line "$promotion" 'Provision self-hosted bin/simple')
+promotion_validate_line=$(step_line "$promotion" 'Validate promotion requests')
+test "$promotion_provision_line" -lt "$promotion_validate_line" ||
+  fail "promotion runtime must be provisioned before validating promotion requests"
+
+step_contains "$promotion" 'Guard — refuse to run from a non-main ref' 'refs/heads/main' ||
+  fail "cache promotion must keep the fail-closed main-only ref guard"
+step_contains "$promotion" 'Validate promotion requests' 'sh scripts/ci/cache-promote.shs' ||
+  fail "cache promotion must invoke scripts/ci/cache-promote.shs"
+if grep -Fq -- 'secrets.' "$promotion"; then
+  fail "cache promotion policy gateway must not reference secrets"
+fi
+checks=$((checks + 9))
+[ "$checks" -gt 0 ] || { echo "ERROR — nothing was checked (0 checks ran)"; exit 2; }
+echo "PASS — $checks cache-writer runtime provisioning check(s) checked, 0 failures"

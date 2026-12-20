@@ -1,0 +1,130 @@
+# Functional disk fixture. Requires an explicitly trusted stable parent and a
+# retained-file-capable native execution provider. No HTTP/install claim.
+use app.pkg.archive_spool.{PackageArchiveSpoolV1, create_package_archive_spool_v1}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveSelection}
+use app.pkg.storage.{PackageStorageSelection}
+use std.common.storage_roots.{CanonicalPath}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.io_runtime.{dir_exists}
+
+fn _spool_fixture_selection(digest: text) -> PackageArchiveSelection:
+    val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@test/spool", version: "1.0.0", kind: "library")
+    val variant = PackageDescriptorVariant(role: "distribution", host: "x86_64-pc-windows-msvc", profile: "release",
+        package_epoch: 3, cpu_baseline: None, libc: None, minimum_libc: None,
+        compiler_abi: None, runtime_abi: None, plugin_abi: None, phase: None)
+    PackageArchiveSelection(identity: identity, sidecar_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        artifact: PackageArchiveCandidate(variant: variant, sha256: digest, length: 256))
+
+fn _spool_fixture_create(parent: text, digest: text) -> Result<PackageArchiveSpoolV1, text>:
+    val storage = PackageStorageSelection(path: CanonicalPath(value: parent), receipts: [])
+    create_package_archive_spool_v1(_spool_fixture_selection(digest), storage, 256)
+
+fn _spool_fixture_positive(parent: text) -> bool:
+    # SHA-256 of bytes 0..255, independently confirmed with the host .NET SHA256
+    # oracle; the production path uses only Simple's incremental SHA owner.
+    val digest = "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880"
+    var spool = match _spool_fixture_create(parent, digest):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL spool create: {reason}"
+            return false
+    val root = spool.diagnostic_stage_root()
+    var good = true
+    match spool.read_at(0, 1):
+        case Ok(_): good = false
+        case Err(reason):
+            if reason != "package-spool-not-verified": good = false
+    var chunk: [u8] = []
+    for index in 0..256:
+        chunk.push(index as u8)
+        if chunk.len() == 31 or index == 255:
+            if good:
+                match spool.append(chunk):
+                    case Ok(_): ()
+                    case Err(reason):
+                        print "FAIL bounded spool append: {reason}"
+                        good = false
+            chunk = []
+    if good:
+        match spool.verify_finish():
+            case Ok(_): ()
+            case Err(reason):
+                print "FAIL exact spool verification: {reason}"
+                good = false
+    if good:
+        match spool.read_at(0, 256):
+            case Ok(bytes):
+                if bytes.len() != 256: good = false
+                for index in 0..bytes.len():
+                    if bytes[index] != index as u8: good = false
+            case Err(reason):
+                print "FAIL verified binary read: {reason}"
+                good = false
+        match spool.read_at(64, 32):
+            case Ok(bytes):
+                if bytes.len() != 32: good = false
+                for index in 0..bytes.len():
+                    if bytes[index] != (index + 64) as u8: good = false
+            case Err(reason):
+                print "FAIL retained positional read: {reason}"
+                good = false
+        match spool.append([1u8]):
+            case Ok(_): good = false
+            case Err(reason):
+                if reason != "package-spool-not-writing": good = false
+    match spool.close():
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL spool cleanup: {reason}"
+            good = false
+    if dir_exists(root): good = false
+    if good: print "PASS real disk spool: all bytes, exact SHA, verified-only reads, retained ranges and cleanup"
+    good
+
+fn _spool_fixture_refusal(parent: text, kind: text) -> bool:
+    val valid_digest = "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880"
+    val digest = if kind == "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" else: valid_digest
+    var spool = match _spool_fixture_create(parent, digest):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL refusal fixture create: {reason}"
+            return false
+    val root = spool.diagnostic_stage_root()
+    val count = if kind == "short": 255 else: (if kind == "overflow": 257 else: 256)
+    var bytes: [u8] = []
+    for index in 0..count:
+        bytes.push((index % 256) as u8)
+    var reason = ""
+    match spool.append(bytes):
+        case Err(failure): reason = failure
+        case Ok(_):
+            match spool.verify_finish():
+                case Ok(_): ()
+                case Err(failure): reason = failure
+    val expected = if kind == "short": "package-spool-length-mismatch" else:
+        (if kind == "overflow": "package-spool-byte-limit" else: "package-spool-sha256-mismatch")
+    var good = reason.starts_with(expected) and not dir_exists(root)
+    match spool.read_at(0, 1):
+        case Ok(_): good = false
+        case Err(_): ()
+    match spool.close():
+        case Ok(_): ()
+        case Err(cleanup):
+            print "FAIL refusal cleanup: {cleanup}"
+            good = false
+    if good: print "PASS real disk refusal and cleanup: {kind}"
+    else: print "FAIL real disk refusal {kind}: {reason}; stage: {root}"
+    good
+
+fn main() -> i64:
+    val parent = env_get("SIMPLE_PACKAGE_SPOOL_FIXTURE_PARENT")
+    if parent == "" or not dir_is_real_no_follow(parent):
+        print "FAIL provide SIMPLE_PACKAGE_SPOOL_FIXTURE_PARENT as an existing trusted stable directory"
+        return 1
+    if not _spool_fixture_positive(parent): return 1
+    for kind in ["digest", "short", "overflow"]:
+        if not _spool_fixture_refusal(parent, kind): return 1
+    print "PASS package archive disk-spool functional fixture"
+    0

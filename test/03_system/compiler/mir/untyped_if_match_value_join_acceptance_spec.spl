@@ -1,0 +1,182 @@
+"""
+# Untyped If/Match Value-Join Acceptance Specification
+
+Exercises MIR value-join lowering (`compiler.mir.mir_lowering_stmts`,
+`compiler.mir._MirLoweringExpr.switch_operators_calls`,
+`compiler.mir._MirLoweringExpr.expr_dispatch`) on the driver shape that caused
+`E-BACKEND-LLVM-CONST-TYPE` ("integer constant cannot define void") in
+`native_const_type_void_untyped_if_match_value_join_2026-12-03`: an untyped
+`val result = if .. else: match ..` join followed by side-effect cleanup and a
+value return.
+
+## Compatibility and limitations
+Runs full frontend parse -> HIR lowering -> MIR lowering in-process and checks
+MIR local types and Const/Copy destinations directly. Native P3 -> P3 bootstrap
+verification without the temporary driver workaround (`TODO-F1-WA-REMOVE`) is
+tracked separately as `BG3`/`BG4` after Stage III build promotion.
+
+## Verification guidance and troubleshooting
+RED means a `Const` or `Copy` instruction defined a `Unit`/`Never` (`void`) MIR
+local, an unsettled `Infer`/`Error` expected type leaked into join lowering, or
+an untyped `if`/`match` value join lost its concrete `Result` type.
+"""
+
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl 80%
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl 80%
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl 80%
+# @req native_const_type_void_untyped_if_match_value_join_2026-12-03
+# @manual_section: primary
+# @manual: show
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_lowering_stmts.{mir_join_slot_is_unit, mir_join_slot_is_payloadless, mir_expected_join_type_v1, mir_merge_arm_types}
+use compiler.mir._MirLowering.module_lowering.*
+
+struct MirJoinCheckReport:
+    errors: text
+    fn_found: bool
+    void_word_defs: i64
+    result_locals: i64
+    value_returns: i64
+
+val fixture_data_module = "pub struct ParsedModule:\n    path: text\n    count: i64\n\npub fn advisory_parse(path: text) -> Result<ParsedModule, text>:\n    if path == \"missing\":\n        return Err(\"provider refused\")\n    Ok(ParsedModule(path: path, count: 2))\n"
+
+fn lower_and_audit_join(consumer_body: text, target_fn: text) -> MirJoinCheckReport:
+    val consumer_source = "use lib.data.*\n\n" + consumer_body
+    val log = Logger(level: 0)
+    val data_ast = parse_full_frontend(fixture_data_module, "lib/data.spl", "lib.data", log)
+    val consumer_ast = parse_full_frontend(consumer_source, "app/driver.spl", "app.driver", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.data"] = data_ast
+    modules["app.driver"] = consumer_ast
+    val sources = [
+        SourceFile(path: "lib/data.spl", content: fixture_data_module, module_name: "lib.data"),
+        SourceFile(path: "app/driver.spl", content: consumer_source, module_name: "app.driver")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var data_lowering = hirlowering_for_module(data_ast.name, surfaces)
+    var consumer_lowering = hirlowering_for_module(consumer_ast.name, surfaces)
+    val data_hir = data_lowering.lower_module(data_ast)
+    val consumer_hir = consumer_lowering.lower_module(consumer_ast)
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["data_hir"] = data_hir
+    prescan_mods["consumer_hir"] = consumer_hir
+    mir_lowering.prescan_module_struct_names(prescan_mods, "data_hir")
+    mir_lowering.prescan_module_struct_names(prescan_mods, "consumer_hir")
+    val mir_mod = mir_lowering.lower_module(consumer_hir, [data_hir, consumer_hir])
+    var fn_found = false
+    var void_word_defs = 0
+    var result_locals = 0
+    var value_returns = 0
+    for function in mir_mod.functions.values():
+        if function.name == target_fn or function.name.ends_with("." + target_fn):
+            fn_found = true
+            var payloadless_ids: Dict<i64, bool> = {}
+            for local in function.locals:
+                match local.type_.kind:
+                    case MirTypeKind.Unit | MirTypeKind.Never:
+                        payloadless_ids[local.id.id] = true
+                    case MirTypeKind.Result(_, _):
+                        result_locals = result_locals + 1
+                    case _: pass
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Const(dest, _, _):
+                            if payloadless_ids.contains(dest.id):
+                                void_word_defs = void_word_defs + 1
+                        case MirInstKind.Copy(dest, _):
+                            if payloadless_ids.contains(dest.id):
+                                void_word_defs = void_word_defs + 1
+                        case _: pass
+                match block.terminator:
+                    case MirTerminator.Ret(Some(_)):
+                        value_returns = value_returns + 1
+                    case _: pass
+    var errors = ""
+    for e in consumer_lowering.errors:
+        errors = errors + "hir: " + e.message + "\n"
+    for e in mir_lowering.errors:
+        errors = errors + "mir: " + e.message + "\n"
+    MirJoinCheckReport(
+        errors: errors,
+        fn_found: fn_found,
+        void_word_defs: void_word_defs,
+        result_locals: result_locals,
+        value_returns: value_returns
+    )
+
+val driver_unscoped_join_source = "struct SelectedDriver:\n    selection: i64?\n\nimpl SelectedDriver:\n    me parse_selected(path: text) -> Result<ParsedModule, text>:\n        Ok(ParsedModule(path: path, count: 1))\n\n    me parse_unscoped(path: text, scratch: [text]) -> Result<ParsedModule, text>:\n        val result = if self.selection.is_some():\n            self.parse_selected(path)\n        else:\n            match advisory_parse(path):\n                case Ok(module): Ok(module)\n                case Err(_): Err(\"provider unavailable for {{path}}\")\n        if scratch.len() == 0:\n            scratch.push(path)\n        result\n"
+
+val reversed_if_chain_source = "fn parse_selected(path: text) -> Result<ParsedModule, text>:\n    Ok(ParsedModule(path: path, count: 1))\n\nfn parse_chain(mode: i64, path: text) -> Result<ParsedModule, text>:\n    val result = if mode == 0:\n        match advisory_parse(path):\n            case Ok(module): Ok(module)\n            case Err(_): Err(\"provider unavailable for {{path}}\")\n    elif mode == 1:\n        parse_selected(path)\n    else:\n        Ok(ParsedModule(path: path, count: 3))\n    result\n"
+
+val unit_tail_control_source = "fn unit_tail_if(flag: bool):\n    if flag:\n        print \"selected\"\n    else:\n        print \"advisory\"\n"
+
+describe "Driver untyped if/match value join acceptance":
+    it "lowers the parse_full_frontend_unscoped_selected_v1 if/match join without void Const or Copy defs":
+        # @req native_const_type_void_untyped_if_match_value_join_2026-12-03
+        step("Lower the CompilerDriver untyped val result = if .. else: match .. method shape to MIR")
+        val report = lower_and_audit_join(driver_unscoped_join_source, "parse_unscoped")
+        step("Verify zero HIR/MIR errors, zero void-slot Const/Copy defs, and a concrete Result join")
+        expect(report.errors).to_equal("")
+        expect(report.fn_found).to_equal(true)
+        expect(report.void_word_defs).to_equal(0)
+        expect(report.result_locals).to_be_greater_than(0)
+        expect(report.value_returns).to_be_greater_than(0)
+
+    it "preserves non-void Result typing across reversed if/elif/else chains with a leading match arm":
+        # @req native_const_type_void_untyped_if_match_value_join_2026-12-03
+        step("Lower an untyped if/elif/else value join whose first arm is an Ok/Err match")
+        val report = lower_and_audit_join(reversed_if_chain_source, "parse_chain")
+        step("Verify zero errors, zero void-slot defs, and concrete Result join locals")
+        expect(report.errors).to_equal("")
+        expect(report.fn_found).to_equal(true)
+        expect(report.void_word_defs).to_equal(0)
+        expect(report.result_locals).to_be_greater_than(0)
+        expect(report.value_returns).to_be_greater_than(0)
+
+describe "Unsettled expected type normalization and unit-tail safety":
+    it "keeps unit-function tail if/else free of void Const or Copy defs":
+        # @req native_const_type_void_untyped_if_match_value_join_2026-12-03
+        step("Lower a unit-returning function whose tail is an if/else of print arms")
+        val report = lower_and_audit_join(unit_tail_control_source, "unit_tail_if")
+        step("Verify zero errors and zero Const/Copy definitions into Unit locals")
+        expect(report.errors).to_equal("")
+        expect(report.fn_found).to_equal(true)
+        expect(report.void_word_defs).to_equal(0)
+
+    it "normalizes unsettled Infer/Error expected join types and merges enum-opaque with concrete Result":
+        # @req native_const_type_void_untyped_if_match_value_join_2026-12-03
+        step("Normalize unsettled HIR Infer and Error expected join types")
+        val infer_expected: HirType? = Some(HirType(kind: HirTypeKind.Infer(7, 0), span: Span.empty()))
+        val error_expected: HirType? = Some(HirType(kind: HirTypeKind.Error, span: Span.empty()))
+        expect(mir_expected_join_type_v1(infer_expected).?).to_equal(false)
+        expect(mir_expected_join_type_v1(error_expected).?).to_equal(false)
+        step("Merge untyped enum-opaque and I64 fallback arms with a concrete Result arm")
+        val concrete_result = MirType.result(MirType.i64(), MirType(kind: MirTypeKind.Opaque("str")))
+        val enum_opaque = MirType(kind: MirTypeKind.Opaque("enum"))
+        val merged_opaque = mir_merge_arm_types(enum_opaque, concrete_result)
+        val merged_i64 = mir_merge_arm_types(MirType.i64(), concrete_result)
+        expect(mir_join_slot_is_unit(merged_opaque)).to_equal(false)
+        expect(mir_join_slot_is_payloadless(merged_opaque)).to_equal(false)
+        expect(mir_join_slot_is_payloadless(merged_i64)).to_equal(false)
+        val opaque_upgraded = match merged_opaque.kind:
+            case MirTypeKind.Result(_, _): true
+            case _: false
+        val i64_upgraded = match merged_i64.kind:
+            case MirTypeKind.Result(_, _): true
+            case _: false
+        expect(opaque_upgraded).to_equal(true)
+        expect(i64_upgraded).to_equal(true)

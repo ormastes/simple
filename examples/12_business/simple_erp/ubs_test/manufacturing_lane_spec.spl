@@ -1,0 +1,97 @@
+# @cover src/lanes/manufacturing.spl 80%
+"""
+# Manufacturing / MRP Lane
+
+Multi-component BOMs, unit cost rollup, component MRP demand, work order
+lifecycle (planned -> in_progress -> completed), yield bps, and guarded writes.
+"""
+
+use std.spec
+use framework.guarded.{Tenant, Actor, Session}
+use framework.registry.{erp_lanes}
+use lanes.manufacturing.{
+    BomLine, Bom, WorkOrder, validate_bom, validate_work_order,
+    bom_unit_cost_minor, required_component_qty, start_work_order,
+    complete_work_order, yield_bps, submit_work_order_write
+}
+
+describe "Manufacturing lane — guarded writes":
+    it "accepts a valid work order write through erp_lanes":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val wo = WorkOrder { id: 1, finished_sku: "LATTE-BAG", qty_planned: 100, qty_produced: 0, qty_scrap: 0, status: "planned" }
+        var used: [text] = []
+        val res = submit_work_order_write(lanes, session, tenant, user, wo, "mfg-1", used)
+        expect(res.ok).to_equal(true)
+        expect(res.reason).to_equal("accepted")
+
+    it "denies an inactive session":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: false }
+        val wo = WorkOrder { id: 1, finished_sku: "LATTE-BAG", qty_planned: 100, qty_produced: 0, qty_scrap: 0, status: "planned" }
+        var used: [text] = []
+        val res = submit_work_order_write(lanes, session, tenant, user, wo, "mfg-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-session")
+
+    it "forbids an auditor from writing":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 3, name: "Jae", role: "auditor" }
+        val session = Session { token: "sess-3", user_id: 3, tenant_id: "t1", active: true }
+        val wo = WorkOrder { id: 1, finished_sku: "LATTE-BAG", qty_planned: 100, qty_produced: 0, qty_scrap: 0, status: "planned" }
+        var used: [text] = []
+        val res = submit_work_order_write(lanes, session, tenant, user, wo, "mfg-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("forbidden")
+
+    it "rejects an invalid work order":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val bad = WorkOrder { id: 0, finished_sku: "", qty_planned: 0, qty_produced: -1, qty_scrap: 0, status: "planned" }
+        var used: [text] = []
+        val res = submit_work_order_write(lanes, session, tenant, user, bad, "mfg-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-record")
+
+    it "rejects a duplicate idempotency key":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val wo = WorkOrder { id: 1, finished_sku: "LATTE-BAG", qty_planned: 100, qty_produced: 0, qty_scrap: 0, status: "planned" }
+        var used: [text] = []
+        used.push("mfg-1")
+        val res = submit_work_order_write(lanes, session, tenant, user, wo, "mfg-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("duplicate-key")
+
+describe "Manufacturing lane — BOM and work orders":
+    it "calculates BOM unit cost and component demand":
+        var lines: [BomLine] = []
+        lines.push(BomLine { component_sku: "BEANS", qty_per_unit: 2, unit_cost_minor: 500 })
+        lines.push(BomLine { component_sku: "BAG", qty_per_unit: 1, unit_cost_minor: 150 })
+        val bom = Bom { id: 1, finished_sku: "COFFEE-PACK", lines: lines }
+        assert_true(validate_bom(bom))
+        expect(bom_unit_cost_minor(bom)).to_equal(1150)
+        expect(required_component_qty(bom, "BEANS", 50)).to_equal(100)
+        expect(required_component_qty(bom, "MISSING", 50)).to_equal(0)
+
+    it "transitions work order forward-only and computes yield bps":
+        val wo0 = WorkOrder { id: 10, finished_sku: "COFFEE-PACK", qty_planned: 100, qty_produced: 0, qty_scrap: 0, status: "planned" }
+        assert_true(validate_work_order(wo0))
+        # Cannot complete before starting
+        expect(complete_work_order(wo0, 95, 5).status).to_equal("planned")
+        val wo1 = start_work_order(wo0)
+        expect(wo1.status).to_equal("in_progress")
+        val wo2 = complete_work_order(wo1, 95, 5)
+        expect(wo2.status).to_equal("completed")
+        expect(wo2.qty_produced).to_equal(95)
+        expect(wo2.qty_scrap).to_equal(5)
+        expect(yield_bps(wo2)).to_equal(9500)

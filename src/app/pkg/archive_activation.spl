@@ -1,0 +1,128 @@
+# Atomically publish one prepared package generation under an owned store root.
+use app.pkg.archive_generation.{PreparedPackageGeneration, prepare_package_generation}
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_stage.{StagedPackageArchive, _package_stage_bytes_equal}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use app.pkg.registry_state.{lock_current_registry_snapshot}
+use app.pkg.release_sidecar.{_release_integer, _release_text}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.file_ops.{directory_fsync, file_lock, file_unlock, file_read_under_root_bytes, file_write_bytes_under_root}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+val PACKAGE_ACTIVE_POINTER = "active.sdn"
+val PACKAGE_ACTIVE_POINTER_MAX = 8192
+
+pub struct ActivatedPackageGeneration:
+    prepared: PreparedPackageGeneration
+    pointer_sha256: text
+    @allow(primitive_api) # reason: preserves the host directory_fsync result as durability evidence after pointer publication
+    pointer_directory_synced: bool
+    @allow(primitive_api) # reason: preserves the combined host file_unlock results as activation cleanup evidence
+    lock_released: bool
+
+pub fn activate_package_generation(stage: StagedPackageArchive, plan: PackageRegistryInstallPlan,
+        owned_parent: text, expected_active_sha256: text?) -> Result<ActivatedPackageGeneration, text>:
+    val prepared = prepare_package_generation(stage, plan, time_now_unix_micros() / 1000000, owned_parent)?
+    val policy = plan.policy_context.policy
+    val registry_lock = lock_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
+    val outcome = _activate_package_pointer(owned_parent, prepared, plan, expected_active_sha256)
+    val released = file_unlock(registry_lock)
+    match outcome:
+        case Err(reason): Err(reason)
+        case Ok(activated):
+            Ok(ActivatedPackageGeneration(prepared: activated.prepared, pointer_sha256: activated.pointer_sha256,
+                pointer_directory_synced: activated.pointer_directory_synced, lock_released: released and activated.lock_released))
+
+fn _activate_package_pointer(owned_parent: text, prepared: PreparedPackageGeneration, plan: PackageRegistryInstallPlan,
+        expected_active_sha256: text?) -> Result<ActivatedPackageGeneration, text>:
+    val lock = file_lock(owned_parent + "/.activation.lock", 0)
+    if lock < 0:
+        return Err("Cannot acquire the package generation activation lock")
+    val outcome = _commit_package_active_pointer(owned_parent, prepared, plan, expected_active_sha256)
+    val released = file_unlock(lock)
+    match outcome:
+        case Err(reason): Err(reason)
+        case Ok(pointer):
+            Ok(ActivatedPackageGeneration(prepared: prepared, pointer_sha256: pointer.sha256,
+                pointer_directory_synced: pointer.directory_synced, lock_released: released))
+
+struct PackagePointerCommit:
+    sha256: text
+    directory_synced: bool
+
+fn _commit_package_active_pointer(parent: text, prepared: PreparedPackageGeneration, plan: PackageRegistryInstallPlan,
+        expected_active_sha256: text?) -> Result<PackagePointerCommit, text>:
+    if val expected = expected_active_sha256:
+        _require_previous_package_pointer(parent, plan, expected)?
+    val source = _package_active_pointer_source(prepared, plan, time_now_unix_micros() / 1000000)?
+    val bytes = text_to_bytes_linear(source)
+    val digest = package_bytes_sha256(bytes)?
+    match expected_active_sha256:
+        case None:
+            if not publish_package_bytes_noreplace(parent, PACKAGE_ACTIVE_POINTER, bytes)?:
+                return Err("Package already has an active generation")
+        case Some(_):
+            if not file_write_bytes_under_root(parent, PACKAGE_ACTIVE_POINTER, bytes):
+                return Err("Atomic package activation failed")
+    val observed = file_read_under_root_bytes(parent, PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX)?
+    if not _package_stage_bytes_equal(bytes, observed):
+        return Err("Package pointer readback is inconsistent after publication")
+    Ok(PackagePointerCommit(sha256: digest, directory_synced: directory_fsync(parent)))
+
+fn _require_previous_package_pointer(parent: text, plan: PackageRegistryInstallPlan, expected: text) -> Result<(), text>:
+    if not sha256_lower_hex_valid(expected):
+        return Err("Activation requires the exact prior pointer digest")
+    val bytes = file_read_under_root_bytes(parent, PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX)?
+    val actual = package_bytes_sha256(bytes)?
+    if actual != expected:
+        return Err("Active package pointer changed since planning")
+    val pointer = _parse_package_active_pointer(bytes)?
+    _require_monotonic_package_pointer(pointer, plan)
+
+fn _parse_package_active_pointer(bytes: [u8]) -> Result<SdnValue, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: PACKAGE_ACTIVE_POINTER_MAX, max_depth: 4, max_nodes: 64,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): Ok(document.value)
+        case Err(issue): Err("Invalid active package pointer ({issue.code})")
+
+fn _require_monotonic_package_pointer(pointer: SdnValue, plan: PackageRegistryInstallPlan) -> Result<(), text>:
+    val identity = plan.selection.identity
+    val policy = plan.policy_context.policy
+    if _release_text(pointer, "schema")? != "simple-package-active/1" or
+            _release_text(pointer, "registry")? != identity.registry or _release_text(pointer, "package")? != identity.name:
+        return Err("Prior active pointer belongs to a different package authority")
+    val generation = _release_integer(pointer, "snapshot_generation")?
+    val revision = _release_integer(pointer, "policy_revision")?
+    if generation > policy.generation or revision > policy.revision:
+        return Err("Package activation would roll back registry metadata or policy")
+    if generation == policy.generation and _release_text(pointer, "snapshot_sha256")? != policy.snapshot_sha256:
+        return Err("Package activation changes the accepted registry snapshot at the same generation")
+    Ok(())
+
+fn _package_active_pointer_source(prepared: PreparedPackageGeneration, plan: PackageRegistryInstallPlan, now: i64) -> Result<text, text>:
+    val prior = plan.policy_context
+    if now < prior.now_unix_seconds:
+        return Err("Registry install clock moved backwards since package planning")
+    val current = PackageInstallPolicyContext(policy: prior.policy, release: prior.release, now_unix_seconds: now)
+    require_registry_install_policy(plan.selection, current)?
+    if prepared.archive_sha256 != plan.selection.artifact.sha256 or not sha256_lower_hex_valid(prepared.receipt_sha256):
+        return Err("Activation requires a receipt for the exact staged archive")
+    val identity = plan.selection.identity
+    val pointer = SdnValue.Dict({"schema": SdnValue.String("simple-package-active/1"),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version), "generation": SdnValue.String(prepared.generation),
+        "archive_sha256": SdnValue.String(prepared.archive_sha256), "receipt_sha256": SdnValue.String(prepared.receipt_sha256),
+        "snapshot_generation": SdnValue.Int(prior.policy.generation), "policy_revision": SdnValue.Int(prior.policy.revision),
+        "snapshot_sha256": SdnValue.String(prior.policy.snapshot_sha256)})
+    val text = sdn_encode_canonical(pointer)
+    if text.byte_len() > PACKAGE_ACTIVE_POINTER_MAX:
+        return Err("Active package pointer exceeds its byte limit")
+    Ok(text)

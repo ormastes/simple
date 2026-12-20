@@ -1,0 +1,109 @@
+# Native RC stage 3 leak gaps (rc_text_release_v1 level 3). A clean local
+# array (born here, used only as an array receiver) releases the element
+# rt_array_set displaces, and a pushed fresh copy is born an rc root owned by
+# its slot; a discarded generic `T` result drops the callee's Ret count; a
+# param array and a sliced copy keep leaking instead of freeing; a lambda
+# nested in a lambda is instrumented. Run under MallocScribble, so a
+# premature free shows up as a wrong value. Driven by
+# native_rc_level3_gaps_spec.spl.
+extern fn rt_rc_count(v: text) -> i64
+
+fn first<T>(xs: [T]) -> T:
+    xs[0]
+
+fn discard_first(a: [text]) -> i64:
+    first(a)
+    first(a)
+    0
+
+fn id<T>(x: T) -> T:
+    x
+
+fn discard_id(s: text) -> i64:
+    id(s)
+    id(s)
+    0
+
+fn set_param(mut a: [text], s: text):
+    a[0] = s
+
+fn fresh(i: i64) -> text:
+    (i * 3 + 700000).to_string()
+
+fn pop_checks(mut a: [text]) -> text:
+    # pop / remove live in their own function: a function that pops does
+    # not root its pushed copies (rt_enum_new boxes the popped element).
+    a.push(fresh(3))
+    val p = a.pop()
+    val head = "pop {p} {a.len()}"
+    var bad = 0
+    var i = 0
+    var b: [text] = ["a", "b"]
+    while i < 300:
+        val keep = fresh(i)
+        b[0] = keep
+        b[1] = b[0]
+        b[1] = fresh(i + 1)
+        val junk = fresh(i + 2)
+        if keep != fresh(i) or b[0] != fresh(i) or b[1] != fresh(i + 1):
+            bad = bad + 1
+        b.push(fresh(i))
+        val q = b.pop()
+        # "{q}": a popped erased word compares by identity in native code.
+        if "{q}" != fresh(i):
+            bad = bad + 1
+        i = i + 1
+    head + "\nloop bad={bad} {b.len()}"
+
+fn main() -> i64:
+    var a: [text] = []
+    a.push(fresh(1))
+    val e = a[0]
+    val held = rt_rc_count(e)
+    a[0] = fresh(2)
+    val displaced = rt_rc_count(e)
+    print "set {held} {displaced} {e} {a[0]}"
+    var g: [text] = []
+    g.push(fresh(6))
+    val f = g[0]
+    val before = rt_rc_count(f)
+    discard_first(g)
+    val after = rt_rc_count(f)
+    print "generic {before} {after} {f}"
+    val rooted = fresh(8) + "z"
+    val r0 = rt_rc_count(rooted)
+    discard_id(rooted)
+    val r1 = rt_rc_count(rooted)
+    print "id {r1 - r0} {rooted}"
+    var pa: [text] = []
+    print pop_checks(pa)
+    var set_bad = 0
+    var c: [text] = ["a", "b"]
+    var k = 0
+    while k < 300:
+        val keep = fresh(k)
+        c[0] = keep
+        c[1] = c[0]
+        c[1] = fresh(k + 1)
+        val junk = fresh(k + 2)
+        if keep != fresh(k) or c[0] != fresh(k) or c[1] != fresh(k + 1):
+            set_bad = set_bad + 1
+        k = k + 1
+    print "set loop bad={set_bad}"
+    var shared: [text] = ["x"]
+    set_param(shared, fresh(4))
+    val sliced = shared[0:1]
+    shared[0] = "y"
+    val junk2 = fresh(5)
+    print "param {sliced[0]} {shared[0]}"
+    val outer = \n: (\m: fresh(m))(n)
+    var lam_bad = 0
+    var j = 0
+    while j < 300:
+        val v = outer(j)
+        val junk3 = fresh(j + 1)
+        if v != fresh(j):
+            lam_bad = lam_bad + 1
+        j = j + 1
+    print "nested bad={lam_bad}"
+    0

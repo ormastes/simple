@@ -1,0 +1,76 @@
+use std.spec.{describe, it, expect, step}
+use compiler.driver.scv.db_admission.*
+use compiler.driver.scv.db_patch.*
+use compiler.driver.scv.db_signature_memo.{db_ed25519_verify_once}
+use compiler.driver.scv.distributed_identity.{ActorIncarnation, EntityUid, entity_ref_provisional}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use test.fixtures.scv.db_metadata_fixture.{setup_item2_reviewed_metadata}
+
+# Regression for the verify-once memos: every rejection below runs AFTER the
+# same policy, patch and signature were accepted once (a warm memo entry), so a
+# memo that answered from a claim instead of the exact input would pass them.
+
+fn memo_seed() -> [u8]:
+    [7u8;32]
+
+fn memo_patch(value: text) -> DbPatch:
+    val (seed, public_key) = pure_ed25519_keypair_from_seed(memo_seed())
+    val entity = entity_ref_provisional(EntityUid(database_namespace: "00112233445566778899aabbccddeeff", entity_kind: "bug", actor: ActorIncarnation(hex: "ffeeddccbbaa99887766554433221100"), counter: 1))
+    var patch = DbPatch(batch_id: "", repository: "repo-a", namespace: "00112233445566778899aabbccddeeff", epoch: 1, actor: "ffeeddccbbaa99887766554433221100", actor_counter: 1, base_revision: "", causal_dependencies: [], schema_revision: "schema-1", reducer_revision: "reducer-1", operations: [DbOperation.Create(entity, "bug", [DbField(name: "title", value: DbValue.Text(value))])], payload_digest: "", digest_algorithm: "sha256", digest_version: 1, signer: "memo-key", signature_algorithm: "ed25519", signature_version: 1, signature: [], provenance: "memo regression")
+    patch = db_patch_seal(patch).unwrap()
+    patch.signature = pure_ed25519_sign(seed, public_key, db_patch_signing_bytes(patch).unwrap())
+    patch
+
+fn memo_policy(reviewed: [DbPatch]) -> DbAdmissionPolicy:
+    val (_seed, public_key) = pure_ed25519_keypair_from_seed(memo_seed())
+    val key = DbSignerKey(key_id: "memo-key", public_key: public_key, role: "user", valid_from: 10, valid_until: 100, revoked: false, permissions: [DbPermission(operation: "create", kind: "bug", field: "title")])
+    var policy = DbAdmissionPolicy(revision: "", repository: "repo-a", namespace: "00112233445566778899aabbccddeeff", epoch: 1, schema_revision: "schema-1", reducer_revision: "reducer-1", keys: [key], metadata: setup_item2_reviewed_metadata(reviewed))
+    policy.revision = db_admission_policy_digest(policy).unwrap()
+    policy
+
+describe "SCV verify-once memos keep every rejection after a warm hit":
+    it "rejects a tampered signature, patch, policy, key state and metadata after the same inputs were accepted":
+        step("Warm every memo with one accepted authorization")
+        val patch = memo_patch("title")
+        val policy = memo_policy([patch])
+        expect(db_authorize_patch(patch, policy, [], 50).is_ok()).to_equal(true)
+        expect(db_authorize_patch(patch, policy, [], 50).is_ok()).to_equal(true)
+
+        step("Tampered signature bytes")
+        var bad_sig = patch
+        var sig = patch.signature
+        sig[5] = sig[5] ^ 1u8
+        bad_sig.signature = sig
+        expect(db_authorize_patch(bad_sig, policy, [], 50)).to_equal(Err("SCVDB_SIGNATURE_INVALID"))
+
+        step("Tampered patch payload: unsealed and resealed-but-unsigned")
+        var bad_patch = patch
+        bad_patch.provenance = "changed after signing"
+        expect(db_authorize_patch(bad_patch, policy, [], 50).is_err()).to_equal(true)
+        bad_patch = db_patch_seal(bad_patch).unwrap()
+        bad_patch.signature = patch.signature
+        expect(db_authorize_patch(bad_patch, policy, [], 50)).to_equal(Err("SCVDB_SIGNATURE_INVALID"))
+
+        step("Tampered policy without repin, then revoked/expired keys with a valid repin")
+        var bad_policy = policy
+        bad_policy.keys[0].revoked = true
+        expect(db_authorize_patch(patch, bad_policy, [], 50)).to_equal(Err("SCVDB_POLICY_REVISION"))
+        bad_policy.revision = db_admission_policy_digest(bad_policy).unwrap()
+        expect(db_authorize_patch(patch, bad_policy, [], 50)).to_equal(Err("SCVDB_KEY_REVOKED"))
+        expect(db_authorize_patch(patch, policy, [], 100)).to_equal(Err("SCVDB_KEY_TIME"))
+
+        step("Unreviewed metadata value under the warm policy")
+        val other = memo_patch("unreviewed")
+        expect(db_authorize_patch(other, policy, [], 50).is_err()).to_equal(true)
+
+        step("The signature memo itself answers only for exact bytes")
+        val (_seed, public_key) = pure_ed25519_keypair_from_seed(memo_seed())
+        val message = db_patch_signing_bytes(patch).unwrap()
+        expect(db_ed25519_verify_once(public_key, message, patch.signature)).to_equal(true)
+        var other_message = message
+        other_message[0] = other_message[0] ^ 1u8
+        expect(db_ed25519_verify_once(public_key, other_message, patch.signature)).to_equal(false)
+        var other_key = public_key
+        other_key[3] = other_key[3] ^ 1u8
+        expect(db_ed25519_verify_once(other_key, message, patch.signature)).to_equal(false)
+        expect(db_ed25519_verify_once(public_key, message, sig)).to_equal(false)

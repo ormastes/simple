@@ -1,0 +1,97 @@
+"""Physical trailing-window parity through the selected strict ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_window_u32_ir.{ProcessingDbWindowU32SumIr, processing_db_window_u32_sum_cpu}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, processing_open_configured_sosix}
+use std.gc_async_mut.processing.dataframe_u32_window_sum.{processing_submit_u32_window_sum_ready}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn check_frame(ready: ProcessingReadyOperationsV1, ir: ProcessingDbWindowU32SumIr,
+        device_uuid: text, driver_uuid: text, previous: ProcessingTicket?) -> ProcessingTicket:
+    val expected = processing_db_window_u32_sum_cpu(ir).unwrap()
+    val stage = processing_submit_u32_window_sum_ready(ready, ir).unwrap()
+    val ticket = stage.ticket()
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.slot == 5u32)
+    assert(ticket.binding.session.slot == 45u32 and ticket.binding.session.generation == 1u32)
+    if val old = previous:
+        assert(old.binding.provider_generation == ticket.binding.provider_generation)
+        assert(old.operation.generation + 1u32 == ticket.operation.generation)
+        assert(ready.observe(old).is_err() and ready.take_result(old).is_err())
+    else:
+        assert(ticket.operation.generation == 1u32)
+
+    var terminal = false
+    for attempt in 0..200000:
+        match stage.observe().unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: panic("Vulkan window completion unknown")
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(receipt.ticket, ticket))
+                terminal = true
+                break
+    assert(terminal)
+    val actual = stage.take().unwrap()
+    val count = expected.len().to_u64()
+    assert(processing_tickets_match(actual.completion.ticket, ticket))
+    assert(actual.completion.completion.transferred == count * 16u64)
+    assert(actual.device_readback_bytes.unwrap() == count * 12u64)
+    if expected.len() == 0:
+        assert(actual.origin == ProcessingBackendOrigin.NoWork)
+        match actual.device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: panic("empty window reported a device")
+    else:
+        assert(actual.origin == ProcessingBackendOrigin.Vulkan)
+        match actual.device:
+            case ProcessingDeviceEvidence.Vulkan(identity):
+                assert(identity.device_uuid == device_uuid and identity.driver_uuid == driver_uuid)
+            case _: panic("missing Vulkan identity")
+    assert(actual.rows.len() == expected.len())
+    for i in 0..expected.len():
+        val observed = actual.rows[i]
+        val reference = expected[i]
+        assert(observed.observations == reference.observations)
+        assert(observed.sum.is_some() == reference.sum.is_some())
+        if val value = reference.sum:
+            val actual_sum = observed.sum.unwrap()
+            if actual_sum != value:
+                print("window row {i} expected sum {value}, observed {actual_sum}")
+                panic("Vulkan window sum differs from the CPU oracle")
+    assert(stage.take().is_err() and stage.observe().is_err())
+    ticket
+
+fn window_input(rows: i64, width: i64, minimum: i64) -> ProcessingDbWindowU32SumIr:
+    var words: [u32] = []
+    var present: [bool] = []
+    for i in 0..rows:
+        # Maximal neighbors force carries and low-word borrows when they expire.
+        # A long masked run crosses a workgroup, then a present zero opens the tail.
+        words.push(if i == 258: 0u32 else: 0xffffffffu32)
+        present.push(i < 126 or i >= 258)
+    ProcessingDbWindowU32SumIr(column: ProcessingDbJoinU32Column(values: words, present: present),
+        width: width, min_observations: minimum)
+
+fn main() -> i64:
+    if processing_selected_backend() != ProcessingBackendProfile.VulkanStrict: return 1
+    if not vulkan_init(): return 2
+    val token = vulkan_get_device()
+    val identity = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_identity_v1(token).unwrap()
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 45u32, generation: 1u32), 5u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val short_frame = check_frame(ready, window_input(257, 2, 2), identity.device_uuid, identity.driver_uuid, None)
+    val wide_frame = check_frame(ready, window_input(513, 131, 0), identity.device_uuid, identity.driver_uuid, Some(short_frame))
+    val clipped = check_frame(ready, window_input(3, 131, 4), identity.device_uuid, identity.driver_uuid, Some(wide_frame))
+    _ = check_frame(ready, window_input(0, 1, 0), identity.device_uuid, identity.driver_uuid, Some(clipped))
+    assert(control.revoke() and owner.shutdown() and vulkan_shutdown())
+    print("PASS strict Vulkan ready U32 window sums, physical readback, exact tickets and CPU parity")
+    0

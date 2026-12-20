@@ -1,0 +1,645 @@
+# Driver — Logging Helpers
+#
+# Lightweight logging free functions shared across driver modules.
+# Extracted from driver.spl.
+
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io.file_ops.{file_append}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.build_progress.{publish_build_progress}
+use std.common.build_progress.{BUILD_PROGRESS_SCHEMA_V1, BuildProgressSnapshot,
+    BuildProgressState, BuildLinkState, build_progress_state_text}
+use std.env.{env_get, env_get_or}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.io_runtime.{time_now_monotonic_ms}
+use std.io_runtime.{file_read_nullable}
+use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_end}
+use compiler.common.build_phase_accounting.{build_phase_succeeded_units_v1,
+    build_phase_snapshot_compiled_units_v1, build_phase_terminal_known_failures_v1}
+
+extern fn rt_stdout_flush()
+extern fn rt_heap_registry_count() -> i64
+# Text expansion belongs to the compiler, as in driver_mem_snapshot.spl.
+extern fn rt_mem_snapshot_open(path: text) -> i64
+extern fn rt_mem_snapshot_record(
+    fd: i64, seq: i64, event: text, phase: text, source_index: i64,
+    source_path: text,
+    retained_modules: i64, validation_keys: i64,
+    validation_values: i64, shared_traits: i64, hir_names: i64,
+    hir_symbols: i64, hir_functions: i64, hir_constants: i64,
+    hir_enums: i64, hir_structs: i64, hir_classes: i64
+) -> bool
+
+pub fn driver_phase_trace_enabled() -> bool:
+    (env_get("SIMPLE_COMPILER_PHASE_PROFILE") == "1") or (env_get("SIMPLE_COMPILER_TRACE") == "1")
+
+# --- Native build trace (SIMPLE_BUILD_TRACE=1, default OFF) -------------------
+# One narrow switch for the native build path: phase boundaries in the build
+# coordinator, worker and driver (discovery, parse, HIR, MIR, codegen, link,
+# worker dispatch) with module names, counts, paths, sizes and exit codes.
+# Deliberately NOT tied to SIMPLE_COMPILER_TRACE, which fans out into
+# per-receipt MIR/AST tracing and is neither bounded nor cheap. The gate is
+# read once per process; callers on per-module paths test
+# `build_trace_enabled()` before interpolating so an OFF build builds no text.
+# Format: `[build-trace] +<ms>ms <site> key=value ...`, stdout (the
+# worker's stderr is dropped by the parent's relay chain), flushed per line, and
+# also teed to `<SIMPLE_BUILD_TRACE_FILE>.<pid>` when that variable is set.
+var _g_build_trace_state: i64 = -1
+var _g_build_trace_file: text = ""
+var _g_build_trace_file_set: bool = false
+
+# Per-process file: file_append is size+positioned write, not O_APPEND, so
+# processes sharing one path (parse shards inherit the env) would overwrite
+# each other.
+fn _build_trace_file_path(origin_ms: i64) -> text:
+    if not _g_build_trace_file_set:
+        val base = env_get("SIMPLE_BUILD_TRACE_FILE") ?? ""
+        if base != "":
+            val pid = getpid()
+            _g_build_trace_file = base + "." + "{pid}"
+            val clock = "[build-trace-clock] pid={pid} origin_monotonic_ms={origin_ms}\n"
+            val _ = file_append(_g_build_trace_file, clock)
+        _g_build_trace_file_set = true
+    _g_build_trace_file
+
+pub fn build_trace_enabled() -> bool:
+    if _g_build_trace_state < 0:
+        _g_build_trace_state = if env_get("SIMPLE_BUILD_TRACE") == "1": 1 else: 0
+    _g_build_trace_state == 1
+
+pub const BUILD_TRACE_LIST_CAP: i64 = 16
+pub const BUILD_TRACE_DETAIL_CAP: i64 = 240
+
+pub fn build_trace_list(items: [text]) -> text:
+    """Bounded `a,b,c,+N more` rendering for name/path lists."""
+    var out = ""
+    var idx = 0
+    while idx < items.len() and idx < BUILD_TRACE_LIST_CAP:
+        if idx > 0: out = out + ","
+        out = out + items[idx]
+        idx = idx + 1
+    if items.len() > BUILD_TRACE_LIST_CAP:
+        out = out + ",+{items.len() - BUILD_TRACE_LIST_CAP} more"
+    out
+
+pub fn build_trace_detail(detail: text) -> text:
+    """First line of a failure detail, limited to BUILD_TRACE_DETAIL_CAP UTF-8 bytes before the ellipsis."""
+    val size = detail.byte_len()
+    var end = 0
+    while end < size and end < BUILD_TRACE_DETAIL_CAP and detail.byte_at(end) != 10:
+        end = end + 1
+    if end == size:
+        return detail
+    val truncated = detail.byte_at(end) != 10
+    if truncated:
+        # A continuation byte at the cut means its code point is incomplete.
+        while end > 0 and detail.byte_at(end) >= 128 and detail.byte_at(end) < 192:
+            end = end - 1
+    var bytes: [u8] = []
+    for index in 0..end:
+        bytes.push(detail.byte_at(index) as u8)
+    val first = match bytes_to_text_checked(bytes):
+        case Ok(value): value
+        case Err(_): "<invalid UTF-8>"
+    if truncated: first + "..." else: first
+
+# Use absolute monotonic timestamps so the runner can merge coordinator
+# and worker intervals without depending on their separate log origins.
+# reason: Internal monotonic millisecond timestamp boundary returns -1 when trace is disabled.
+@allow(primitive_api)
+pub fn native_build_coordinator_span_start_v1() -> i64:
+    if build_trace_enabled(): time_now_monotonic_ms() else: -1
+
+# reason: Internal monotonic millisecond timestamp boundary pairs directly with native_build_coordinator_span_start_v1.
+@allow(primitive_api)
+pub fn native_build_coordinator_span_end_v1(phase: text, start_ms: i64):
+    if start_ms >= 0:
+        val end_ms = time_now_monotonic_ms()
+        val pid = getpid()
+        log_build_trace("coordinator:span phase={phase} pid={pid} start_ms={start_ms} end_ms={end_ms}")
+
+# reason: Compiler trace text/channel boundary preserves per-invocation stderr routing and the native-worker stdout default.
+@allow(primitive_api)
+pub fn log_build_trace(msg: text, diagnostics_to_stderr: bool = false):
+    if build_trace_enabled():
+        val line = "[build-trace] +{_phase_elapsed_ms()}ms {msg}"
+        log_compiler_message_v1(line, diagnostics_to_stderr)
+        rt_stdout_flush()
+        # Windows relays the worker's stdout only at exit, and drops it when the
+        # timeout kills the worker. SIMPLE_BUILD_TRACE_FILE tees each line to a
+        # per-process file (appended per line) so a stuck worker's phase is observable live.
+        val trace_file = _build_trace_file_path(_g_phase_t0_ms)
+        if trace_file != "":
+            val _ = file_append(trace_file, line + "\n")
+
+# Monotonic base captured at the first log_phase call, so every phase marker
+# carries a wall-clock delta. This is what turns the [BOOTSTRAP-PHASE] trail
+# into a usable profile: the stage-4 graph-load wall
+# (doc/08_tracking/bug/bootstrap_stage4_graph_load_timeout_2026-07-05.md) was
+# root-caused to interpreted parse (phase2) using exactly these deltas.
+var _g_phase_t0_ms: i64 = 0
+var _g_phase_t0_set: bool = false
+var _g_progress_path: text = ""
+var _g_progress_path_set: bool = false
+var _g_progress_snapshot_path: text = ""
+var _g_progress_snapshot_path_set: bool = false
+var _g_progress_build_id: text = ""
+var _g_progress_snapshot_seq: i64 = 0
+# Wall-clock of the previous log_build_progress line, so every [build] receipt
+# carries the cost of the unit that just finished. Without this a stage log
+# names the slow file but never says how slow: the parse phase emits one line
+# per file (662 in stage 1) with no timestamps at all, so "phase 1 is the
+# bottleneck" could only ever be established by sampling the log from outside
+# with `date`. `dt=` makes each file self-timing, which is the input any
+# front-end caching/sharding work has to be judged against.
+var _g_progress_prev_ms: i64 = -1
+# This is the parent process's last actual row, not a shared worker total.
+var _g_progress_scope_phase: text = ""
+var _g_progress_scope_unit: text = ""
+var _g_progress_scope_done: i64 = -1
+var _g_progress_scope_total: i64 = -1
+var _g_progress_scope_failed: i64 = -1
+var _g_progress_scope_cached: i64 = -1
+var _g_phase_profile_fd: i64 = -2
+var _g_phase_profile_seq: i64 = 0
+var _g_execution_metrics_path: text = ""
+var _g_execution_metrics_run_id: text = ""
+var _g_execution_metrics_set: bool = false
+var _g_execution_metrics_header_written: bool = false
+var _g_execution_metrics_seq: i64 = 0
+
+fn _append_phase_profile(msg: text):
+    if _g_phase_profile_fd == -2:
+        val sink = env_get("SIMPLE_COMPILER_PHASE_PROFILE_FILE")
+        val opened = if sink != "": rt_mem_snapshot_open(sink) else: -1
+        _g_phase_profile_fd = if opened >= 0: opened else: -1
+    if _g_phase_profile_fd < 0:
+        return
+    if rt_mem_snapshot_record(
+        _g_phase_profile_fd, _g_phase_profile_seq,
+        "phase", msg, -1, "",
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
+        _g_phase_profile_seq = _g_phase_profile_seq + 1
+    else:
+        _g_phase_profile_fd = -1
+
+fn _phase_elapsed_ms() -> i64:
+    val now = time_now_monotonic_ms()
+    if not _g_phase_t0_set:
+        _g_phase_t0_ms = now
+        _g_phase_t0_set = true
+    now - _g_phase_t0_ms
+
+# reason: monotonic millisecond phase offset for compiler trace log lines, same shape as codegen_progress_line_v1
+@allow(primitive_api)
+pub fn phase_elapsed_ms_v1() -> i64:
+    _phase_elapsed_ms()
+
+pub fn log_debug(msg: text):
+    val _ = msg
+    ()
+pub fn log_trace(msg: text):
+    val _ = msg
+    ()
+pub fn log_info(msg: text):
+    val _ = msg
+    ()
+# Policy belongs to the invocation, never ambient process state. Native workers
+# keep stdout as their relayed diagnostic stream through the default argument.
+# reason: Compiler CLI diagnostic text/channel boundary mirrors the invocation stderr bit; native workers retain stdout by default.
+@allow(primitive_api)
+pub fn log_compiler_message_v1(msg: text, diagnostics_to_stderr: bool = false):
+    if diagnostics_to_stderr:
+        eprint(msg)
+    else:
+        print msg
+
+# reason: WARN diagnostic text/channel boundary preserves the invocation stderr selection without changing warning policy.
+@allow(primitive_api)
+pub fn log_warn(msg: text, diagnostics_to_stderr: bool = false):
+    log_compiler_message_v1("[WARN] {msg}", diagnostics_to_stderr)
+# reason: ERROR diagnostic text/channel boundary preserves the invocation stderr selection without changing error state.
+@allow(primitive_api)
+pub fn log_error(msg: text, diagnostics_to_stderr: bool = false):
+    log_compiler_message_v1("[ERROR] {msg}", diagnostics_to_stderr)
+
+pub fn log_error_flushed(msg: text):
+    # Native workers relay stdout. Flush before later work can be killed; a
+    # newline alone does not flush stdout when redirected to a build log.
+    log_error(msg)
+    rt_stdout_flush()
+
+# Bug (2026-08-01): a bootstrap-flat stage3 build (SIMPLE_BOOTSTRAP=1,
+# SIMPLE_BOOTSTRAP_STAGE4 unset) skips MIR-lowering, borrow-check, and the
+# flat MIR passes for every module except the bootstrap entry, but its own
+# "728/0/0, 0 unresolved" summary is indistinguishable from a real full
+# analysis unless SIMPLE_COMPILER_PHASE_PROFILE/SIMPLE_COMPILER_TRACE happen
+# to be set (log_phase is silent otherwise). Three lanes cited that number as
+# tree-clean evidence before this was caught: see
+# doc/08_tracking/bug/stage3_clean_baseline_is_bootstrap_flat_artifact_2026-08-01.md.
+# This banner uses log_warn (always prints, no gating) so a stage3 log can
+# never again look like a clean-tree result without also carrying the
+# caveat that borrow-check/full MIR passes were skipped.
+var _g_bootstrap_flat_warning_emitted: bool = false
+
+pub fn log_bootstrap_flat_warning(site: text):
+    if not _g_bootstrap_flat_warning_emitted:
+        _g_bootstrap_flat_warning_emitted = true
+        log_warn(
+            "stage3 bootstrap-flat pipeline active at {site}: MIR lowering, " +
+            "borrow-check, and the flat MIR passes are SKIPPED for all but " +
+            "the bootstrap entry module. A clean count here (e.g. 0 failed, " +
+            "0 unresolved) is NOT evidence the tree is clean — re-run as a " +
+            "stage4 build (--entry src/app/cli/main.spl --mode one-binary, " +
+            "SIMPLE_BOOTSTRAP_STAGE4=1) before citing it. See " +
+            "doc/08_tracking/bug/stage3_clean_baseline_is_bootstrap_flat_artifact_2026-08-01.md")
+
+# Opt-in per-phase RSS instrumentation (SIMPLE_PHASE_RSS=1): every log_phase
+# line gains current RSS, process peak RSS and the retained native-object
+# count, so growth can be isolated per phase (item5_native_object_resource_growth).
+extern fn rt_process_rss_kib() -> i64
+extern fn rt_process_hwm_kib() -> i64
+
+var _g_phase_retained_objects: i64 = 0
+
+pub fn phase_rss_enabled_v1(raw: text) -> bool:
+    raw == "1"
+
+pub fn phase_rss_suffix_v1(rss_kib: i64, peak_kib: i64, retained_objs: i64) -> text:
+    " rss_kib={rss_kib} peak_kib={peak_kib} retained_objs={retained_objs}"
+
+# The process's own VmSwap, appended AFTER the existing fields so parsers that
+# read rss_kib/peak_kib/retained_objs see the same bytes as before. A page
+# that was swapped out is not resident: with swap in use RSS undercounts, and
+# a run read 1346 MiB of parse growth where 2140 is the level (bug
+# doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md). The RSS gates
+# refuse any line with a non-zero value, and a line that says `unknown`.
+# reason: KiB count read from the /proc status table; negative is a failed read
+@allow(primitive_api)
+pub fn phase_swap_suffix_v1(swap_kib: i64) -> text:
+    if swap_kib < 0: " swap_kib=unknown" else: " swap_kib={swap_kib}"
+
+# reason: decodes the VmSwap row of a /proc status table; -1 when absent
+@allow(primitive_api)
+pub fn phase_status_swap_kib_v1(table: text) -> i64:
+    proc_status_kib(table, "VmSwap:")
+
+# Reads without a scope of their own leak the status table (about 1.5 KiB of
+# text plus the file layer's buffers) for the life of the process. At most
+# this many are made; past the limit the line says `unknown`, which the gates
+# refuse, rather than leak without bound or repeat an old value.
+const PHASE_SWAP_UNSCOPED_READ_LIMIT: i64 = 256
+
+var _g_phase_swap_warm: bool = false
+var _g_phase_swap_unscoped_reads: i64 = 0
+
+# Reads /proc/self/status now, on every call: a mark logged while a scope is
+# paused (phase2:surface:registry:freeze:done, the in-phase peak) must carry
+# its own value, not the one read before the work it closes.
+# The table text is scratch. Outside a scope it is read in its own transient
+# scope; inside a running scope the owner frees it. While a scope is PAUSED,
+# or when a scope cannot be opened, the read is unscoped and counted against
+# PHASE_SWAP_UNSCOPED_READ_LIMIT. Negative is a failed or refused read.
+fn _phase_swap_kib_now_v1() -> i64:
+    val state = transient_array_scope_state_v1()
+    # First read outside any scope: whatever the file layer initialises once
+    # per process must not be allocated in scratch.
+    val warming = state == 0 and not _g_phase_swap_warm
+    if warming:
+        _g_phase_swap_warm = true
+    val scoped = state == 0 and not warming and transient_scope_begin()
+    if state != 1 and not scoped and not warming:
+        if _g_phase_swap_unscoped_reads >= PHASE_SWAP_UNSCOPED_READ_LIMIT:
+            return -1
+        _g_phase_swap_unscoped_reads = _g_phase_swap_unscoped_reads + 1
+    val table = file_read_nullable("/proc/self/status") ?? ""
+    val swap = if table == "": -1 else: phase_status_swap_kib_v1(table)
+    if scoped and not transient_scope_end(): panic("phase swap scratch end failed")
+    swap
+
+pub fn phase_rss_set_retained_objects_v1(n: i64):
+    _g_phase_retained_objects = n
+
+pub fn phase_rss_retained_objects_v1() -> i64:
+    _g_phase_retained_objects
+
+# reason: Bootstrap phase/RSS text serialization boundary preserves stderr selection and native-worker stdout relay compatibility.
+@allow(primitive_api)
+pub fn log_phase(msg: text, diagnostics_to_stderr: bool = false):
+    val rss_on = phase_rss_enabled_v1(env_get("SIMPLE_PHASE_RSS"))
+    if driver_phase_trace_enabled() or rss_on:
+        val rss_part = if rss_on: phase_rss_suffix_v1(rt_process_rss_kib(), rt_process_hwm_kib(), _g_phase_retained_objects) + phase_swap_suffix_v1(_phase_swap_kib_now_v1()) else: ""
+        val line = "[BOOTSTRAP-PHASE] +{_phase_elapsed_ms()}ms {msg}{rss_part}"
+        eprint(line)
+        # The native-build worker's stderr is dropped by the parent's
+        # capture/relay chain (see memory: native-build eprint lost), so the
+        # eprint above never reaches the user on the native-build path. Emit a
+        # stdout twin so phase profiling works there too (stdout IS relayed).
+        if not diagnostics_to_stderr:
+            print line
+        if build_trace_enabled():
+            val phase_trace_file = _build_trace_file_path(_g_phase_t0_ms)
+            if phase_trace_file != "":
+                val _ = file_append(phase_trace_file, line + "\n")
+        # The durable phase sink shares the descriptor-safe runtime writer,
+        # absolute monotonic clock, PID, and SIMPLE_EVIDENCE_RUN_ID used by
+        # HIR memory snapshots. This makes process/phase/boundary correlation
+        # explicit instead of relying on line order or approximate wall time.
+        _append_phase_profile(msg)
+
+fn _build_progress_path() -> text:
+    if not _g_progress_path_set:
+        _g_progress_path = env_get("SIMPLE_BUILD_PROGRESS_EVENTS")
+        _g_progress_path_set = true
+    _g_progress_path
+
+fn _build_progress_snapshot_path() -> text:
+    if not _g_progress_snapshot_path_set:
+        _g_progress_snapshot_path = env_get("SIMPLE_BUILD_PROGRESS_SNAPSHOT")
+        _g_progress_build_id = env_get_or("SIMPLE_BUILD_ID", env_get_or("SIMPLE_EVIDENCE_RUN_ID", "unassigned"))
+        _g_progress_snapshot_path_set = true
+    _g_progress_snapshot_path
+
+fn _snapshot_state(terminal: text, failed: i64) -> BuildProgressState:
+    if terminal == "cancelled": return BuildProgressState.Cancelled
+    if failed > 0 or terminal == "failure" or terminal == "failed": return BuildProgressState.Failed
+    if terminal == "complete": return BuildProgressState.Complete
+    BuildProgressState.Running
+
+fn _snapshot_link_state(phase: text, terminal: text, failed: i64) -> BuildLinkState:
+    if phase != "link": return BuildLinkState.NotStarted
+    if failed > 0 or terminal == "failure" or terminal == "failed": return BuildLinkState.Failed
+    if terminal == "complete": return BuildLinkState.Complete
+    BuildLinkState.Running
+
+fn _publish_progress_snapshot(
+    phase: text, unit_kind: text, done: i64, total: i64, current: text,
+    tasks_done: i64, tasks_total: i64, failed: i64, cached: i64,
+    terminal: text, now_ms: i64
+):
+    val path = _build_progress_snapshot_path()
+    if path == "" or _g_progress_build_id == "":
+        return
+    val remaining = build_progress_remaining_units(done, total)
+    val rate = if done > 0 and now_ms > 0: done * 1000000 / now_ms else: -1
+    val eta = if remaining > 0 and rate > 0: remaining * 1000000 / rate else: -1
+    val state = _snapshot_state(terminal, failed)
+    val snapshot = BuildProgressSnapshot(
+        schema: BUILD_PROGRESS_SCHEMA_V1, build_id: _g_progress_build_id,
+        sequence: _g_progress_snapshot_seq, phase: phase, subphase: unit_kind,
+        state: state, verdict: build_progress_state_text(state),
+        total_files: total, discovered_files: total, planned_files: total,
+        queued_files: remaining, compiling_files: if state == BuildProgressState.Running: 1 else: 0,
+        compiled_files: build_phase_snapshot_compiled_units_v1(phase, done, cached, failed),
+        cached_files: cached, failed_files: failed,
+        remaining_files: remaining, current_files: if current == "": [] else: [current],
+        last_completed_file: if done > 0: current else: "",
+        error_count: failed, error_summary: if state == BuildProgressState.Failed: "build phase reported failure" else: "",
+        link_state: _snapshot_link_state(phase, terminal, failed),
+        link_input_count: if phase == "link": total else: 0,
+        link_output: if phase == "link": current else: "",
+        elapsed_ms: now_ms, heartbeat_ms: now_ms,
+        files_per_second_milli: rate, eta_ms: eta,
+        eta_confidence: if done >= 4 and total > 0: "medium" else: "low",
+        cancellation_requested: terminal == "cancelled",
+        receipt_path: env_get_or("SIMPLE_BUILD_RECEIPT_PATH", ""),
+        evidence_path: env_get_or("SIMPLE_BUILD_PROGRESS_EVENTS", ""),
+    )
+    match publish_build_progress(path, snapshot):
+        Ok(_): _g_progress_snapshot_seq = _g_progress_snapshot_seq + 1
+        Err(_): ()
+
+fn _build_progress_number(value: i64) -> text:
+    if value < 0: "unknown" else: value.to_string()
+
+fn _build_progress_token(value: text) -> text:
+    value.replace("%", "%25").replace(" ", "%20").replace("=", "%3D").replace("\n", "%0A")
+
+pub fn build_progress_succeeded_units(done: i64, cached: i64) -> i64:
+    if done < 0 or cached < 0:
+        -1
+    else:
+        val succeeded = done - cached
+        if succeeded > 0: succeeded else: 0
+
+pub fn build_progress_remaining_units(done: i64, total: i64) -> i64:
+    if done < 0 or total < 0:
+        -1
+    else:
+        val remaining = total - done
+        if remaining > 0: remaining else: 0
+
+fn _build_progress_phase_succeeded_units(phase: text, done: i64, cached: i64, failed: i64) -> i64:
+    # MIR done is the processed count. Other phase callers already exclude
+    # failures from done and keep their existing accounting contract.
+    if phase == "mir": return build_phase_succeeded_units_v1(done, cached, failed)
+    build_progress_succeeded_units(done, cached)
+
+pub fn log_build_progress_failure(phase: text, unit_kind: text, current: text,
+        tasks_done: i64, tasks_total: i64):
+    val failures = if phase == _g_progress_scope_phase and unit_kind == _g_progress_scope_unit:
+        build_phase_terminal_known_failures_v1(_g_progress_scope_done,
+            _g_progress_scope_total, _g_progress_scope_failed)
+    else:
+        -1
+    if failures > 0:
+        log_build_progress(phase, unit_kind, _g_progress_scope_done,
+            _g_progress_scope_total, current, tasks_done, tasks_total,
+            failures, _g_progress_scope_cached, "failed")
+    else:
+        log_build_progress(phase, unit_kind, -1, -1, current,
+            tasks_done, tasks_total, -1, -1, "failed")
+
+fn _execution_metrics_configure():
+    if not _g_execution_metrics_set:
+        _g_execution_metrics_path = env_get("SIMPLE_EXECUTION_METRICS_FILE")
+        _g_execution_metrics_run_id = env_get_or("SIMPLE_EVIDENCE_RUN_ID", "unassigned")
+        _g_execution_metrics_set = true
+
+fn _stable_build_phase_ids(phase: text) -> [text]:
+    if phase == "source_closure": return ["SourceClosure"]
+    if phase == "load_sources": return ["LoadSources"]
+    if phase == "parse": return ["Parse"]
+    if phase == "hir": return ["HirLower", "TypeCheck"]
+    if phase == "mir": return ["MirLower", "BorrowCheck", "MirOptimize"]
+    if phase == "native_compile": return ["BackendCodegen", "Assemble"]
+    if phase == "link": return ["Link"]
+    if phase == "native_cache": return ["ArtifactValidation"]
+    if phase == "aop_weave": return ["AopWeave"]
+    if phase == "smf_package": return ["SmfPackage", "ManifestWrite"]
+    if phase == "surface_alias" or phase == "surface_build" or phase == "surface_freeze":
+        return ["HirLower"]
+    if phase == "export_origins": return ["ManifestWrite"]
+    ["Unknown"]
+
+fn _append_execution_metric(
+    phase: text, unit_kind: text, done: i64, total: i64, current: text,
+    failed: i64, cached: i64, terminal: text, now_ms: i64, dt_ms: i64
+):
+    _execution_metrics_configure()
+    if _g_execution_metrics_path == "":
+        return
+    if not _g_execution_metrics_header_written:
+        val header = "# version: execution-metrics-2\nspans |run_id, span_id, parent_span_id, phase_id, unit_id, started_ms, ended_ms, status, work_name, work_done, work_total, cached|\n"
+        if not file_append(_g_execution_metrics_path, header):
+            _g_execution_metrics_path = ""
+            return
+        _g_execution_metrics_header_written = true
+    val started_ms = if now_ms >= dt_ms: now_ms - dt_ms else: 0
+    val status = if failed > 0: "failure" elif terminal == "complete": "complete" else: "running"
+    for phase_id in _stable_build_phase_ids(phase):
+        val span_id = "build-{_g_execution_metrics_seq}"
+        val line = "    {_build_progress_token(_g_execution_metrics_run_id)}, {span_id}, build-root, {phase_id}, {_build_progress_token(current)}, {started_ms}, {now_ms}, {status}, {_build_progress_token(unit_kind)}, {_build_progress_number(done)}, {_build_progress_number(total)}, {_build_progress_number(cached)}\n"
+        if file_append(_g_execution_metrics_path, line):
+            _g_execution_metrics_seq = _g_execution_metrics_seq + 1
+        else:
+            _g_execution_metrics_path = ""
+            return
+
+fn _log_build_progress_event(path: text, phase: text, unit_kind: text, done: i64,
+        total: i64, current: text, tasks_done: i64, tasks_total: i64,
+        failed: i64, cached: i64, terminal: text, now_ms: i64, dt_ms: i64):
+    val succeeded = _build_progress_phase_succeeded_units(phase, done, cached, failed)
+    val remaining = build_progress_remaining_units(done, total)
+    val tasks_remaining = if tasks_done >= 0 and tasks_total >= 0:
+        val delta = tasks_total - tasks_done
+        if delta > 0: delta else: 0
+    else:
+        -1
+    val line = "event=build_progress phase={_build_progress_token(phase)} unit_kind={_build_progress_token(unit_kind)} done={_build_progress_number(done)} total={_build_progress_number(total)} remaining={_build_progress_number(remaining)} succeeded={_build_progress_number(succeeded)} tasks_done={_build_progress_number(tasks_done)} tasks_total={_build_progress_number(tasks_total)} tasks_remaining={_build_progress_number(tasks_remaining)} failed={_build_progress_number(failed)} cached={_build_progress_number(cached)} elapsed_ms={_build_progress_number(now_ms)} dt_ms={_build_progress_number(dt_ms)} current={_build_progress_token(current)} terminal={_build_progress_token(terminal)}\n"
+    val _ = file_append(path, line)
+
+# reason: Compiler progress text serialization boundary carries existing counters and the per-invocation output-channel bit.
+@allow(primitive_api)
+pub fn log_build_progress(
+    phase: text,
+    unit_kind: text,
+    done: i64,
+    total: i64,
+    current: text,
+    tasks_done: i64,
+    tasks_total: i64,
+    failed: i64,
+    cached: i64,
+    terminal: text,
+    diagnostics_to_stderr: bool = false
+):
+    _g_progress_scope_phase = phase
+    _g_progress_scope_unit = unit_kind
+    _g_progress_scope_done = done
+    _g_progress_scope_total = total
+    _g_progress_scope_failed = failed
+    _g_progress_scope_cached = cached
+    val path = _build_progress_path()
+    # Stdout twin, same reasoning as _append_phase_profile above: the events
+    # file is opt-in via SIMPLE_BUILD_PROGRESS_EVENTS, so without this every
+    # one of these call sites is silent and a native-build writes a 0-byte
+    # stage log for its whole run -- a stage that dies leaves no trail at all.
+    # Emitted BEFORE the path check so progress does not depend on the env var,
+    # and flushed because stage logs are files (block-buffered), not terminals.
+    val now_ms = _phase_elapsed_ms()
+    val dt_ms = if _g_progress_prev_ms >= 0: now_ms - _g_progress_prev_ms else: 0
+    _g_progress_prev_ms = now_ms
+    _publish_progress_snapshot(phase, unit_kind, done, total, current,
+        tasks_done, tasks_total, failed, cached, terminal, now_ms)
+    val succeeded = _build_progress_phase_succeeded_units(phase, done, cached, failed)
+    val remaining = build_progress_remaining_units(done, total)
+    _append_execution_metric(phase, unit_kind, done, total, current, failed, cached, terminal, now_ms, dt_ms)
+    log_compiler_message_v1("[build] phase={phase} state={terminal} unit_kind={unit_kind} done={_build_progress_number(done)} total={_build_progress_number(total)} remaining={_build_progress_number(remaining)} succeeded={_build_progress_number(succeeded)} cached={_build_progress_number(cached)} failed={_build_progress_number(failed)} task_done={_build_progress_number(tasks_done)} task_total={_build_progress_number(tasks_total)} elapsed_ms={now_ms} dt_ms={dt_ms} current={current}", diagnostics_to_stderr)
+    rt_stdout_flush()
+    # The events-file tail lives in its own function and the early-return is
+    # expressed as a positive call guard (not `if path == "": return`):
+    # doc/08_tracking/bug/stage2_positional_entry_hello_world_sigill_log_build_progress_2026-09-19.md
+    # -- the 2026-09-19 stage-2 candidate inverted that early-return into a
+    # jump-to-ud2 (the equal arm compiled as unreachable), and only the
+    # positional-entry smoke (the pure-Simple driver path) ever executes this
+    # function in an AOT candidate. The split changes the codegen shape and
+    # dodges the defect; semantics are identical.
+    if path != "":
+        _log_build_progress_event(path, phase, unit_kind, done, total, current,
+            tasks_done, tasks_total, failed, cached, terminal, now_ms, dt_ms)
+
+pub fn log_module_surface_released(path: text, seq: i64):
+    eprint("phase2:surface:file:released path={path} seq={seq}\n")
+    val sink = env_get("SIMPLE_COMPILER_PHASE_PROFILE_FILE")
+    if sink != "":
+        val heap_registry = rt_heap_registry_count()
+        val line = "phase2:surface:release path={path} seq={seq} heap_registry={heap_registry}\n"
+        val _ = file_append(sink, line)
+
+pub fn log_module_surface_stage(path: text, stage: text):
+    eprint("phase2:surface:file:{stage} path={path}\n")
+
+# --- Stage-4 memory snapshot (lane L5, append-only region) -------------------
+# One fixed-format line per phase, correlated with the out-of-process memstat
+# sampler (src/app/memstat). Gated by SIMPLE_MEM_SNAPSHOT=1 (default OFF); no
+# per-event string building happens in loops — call once at phase boundaries.
+
+extern fn rt_heap_live_bytes() -> i64
+extern fn rt_heap_peak_bytes() -> i64
+
+fn mem_snapshot_enabled() -> bool:
+    env_get("SIMPLE_MEM_SNAPSHOT") == "1"
+
+pub fn log_mem_snapshot(phase: text):
+    if mem_snapshot_enabled():
+        eprint("[MEM-SNAPSHOT] phase={phase} t_ms={_phase_elapsed_ms()} heap_live_bytes={rt_heap_live_bytes()} heap_peak_bytes={rt_heap_peak_bytes()}")
+
+# Structured completion counts include failed modules. Publish the first
+# completion before the usual periodic and final worker-local records.
+# reason: mirror the module counts and shard-local first flag held by the logging caller.
+@allow(primitive_api)
+pub fn mir_module_completion_progress_due(done: i64, total: i64, first_owned: bool = false) -> bool:
+    done > 0 and (first_owned or done == 1 or done % 64 == 0 or done == total)
+
+# --- In-process MIR liveness line ---------------------------------------------
+# Unsharded MIR lowering is a single long loop (phase 3: ~1350 modules, hours)
+# that printed nothing between the HIR summary and the end of MIR, so a stalled
+# worker and a slowly growing one looked identical. One line every
+# MIR_PROGRESS_INTERVAL modules (and at the end): position, the process's own
+# resident set and wall time since the loop began. stdout is the stream the
+# parent relays; the same line also goes to SIMPLE_COMPILER_PHASE_PROFILE_FILE
+# when set, which is the only live channel on Windows, where the parent
+# captures the worker's stdout until it exits.
+pub const MIR_PROGRESS_INTERVAL: i64 = 50
+
+pub fn mir_progress_due(done: i64, total: i64) -> bool:
+    done > 0 and (done % MIR_PROGRESS_INTERVAL == 0 or done == total)
+
+pub fn log_mir_progress(done: i64, total: i64, started_ms: i64, module_name: text):
+    val line = "[mir] {done}/{total} rss_mib={rt_process_rss_kib() / 1024} elapsed_s={(time_now_monotonic_ms() - started_ms) / 1000} module={module_name}"
+    print line
+    rt_stdout_flush()
+    _append_phase_profile(line)
+
+# --- In-process serial codegen liveness line ----------------------------------
+# Serial native codegen is the other long silent loop: a 1601-module build grew
+# from 21 GB at the end of MIR to >44 GB with nothing between the two readings
+# (bug serial_codegen_retains_optimized_mir_2026-11-21). Same line shape and
+# interval as [mir]. The count is per process, so forked codegen workers (one
+# module each) stay silent.
+var _g_codegen_progress_done: i64 = 0
+var _g_codegen_progress_total: i64 = 0
+var _g_codegen_progress_started_ms: i64 = 0
+
+# @allow(primitive_api) log-line counters, same shape as log_mir_progress
+pub fn codegen_progress_begin(total: i64):
+    _g_codegen_progress_done = 0
+    _g_codegen_progress_total = total
+    _g_codegen_progress_started_ms = time_now_monotonic_ms()
+
+# @allow(primitive_api) log-line counters, same shape as log_mir_progress
+pub fn codegen_progress_line_v1(done: i64, total: i64, rss_mib: i64, elapsed_s: i64, module_name: text) -> text:
+    "[codegen] {done}/{total} rss_mib={rss_mib} elapsed_s={elapsed_s} module={module_name}"
+
+pub fn log_codegen_progress_module_done(module_name: text):
+    _g_codegen_progress_done = _g_codegen_progress_done + 1
+    if _g_codegen_progress_total > 0 and
+            mir_progress_due(_g_codegen_progress_done, _g_codegen_progress_total):
+        val line = codegen_progress_line_v1(_g_codegen_progress_done, _g_codegen_progress_total,
+            rt_process_rss_kib() / 1024,
+            (time_now_monotonic_ms() - _g_codegen_progress_started_ms) / 1000, module_name)
+        print line
+        rt_stdout_flush()
+        _append_phase_profile(line)

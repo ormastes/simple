@@ -1,0 +1,36 @@
+#!/bin/sh
+# Comprehensive unit + end-to-end tests for Host-Signed CI Check Attestation v2.
+set -eu
+ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+
+sh "$ROOT/scripts/setup/setup-ci-host-key.shs" --selftest
+sh "$ROOT/scripts/check/ci-host-attest.shs" --selftest
+sh "$ROOT/scripts/check/verify-ci-host-attest.shs" --selftest
+
+# Verify every command sha256 in committed config/check/ci_attest_checks.sdn matches sha256(command)
+_tmp=$(mktemp -d 2>/dev/null || mktemp -d -t ci-attest-catalog)
+trap "rm -rf '$_tmp'" EXIT INT TERM
+
+awk -F, '
+    function trim(v) { gsub(/^[ \t]+|[ \t]+$/, "", v); return v }
+    BEGIN { in_t = 0 }
+    /^[ \t]*attest_checks[ \t]*\|/ { in_t = 1; next }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    in_t && /^[ \t]+[^ \t]+,/ {
+        cmd = $4
+        for (i = 5; i <= NF; i++) cmd = cmd "," $i
+        printf("%s\t%s\t%s\n", trim($1), trim($3), trim(cmd))
+        next
+    }
+    in_t && /^[^ \t]/ { in_t = 0 }
+' "$ROOT/config/check/ci_attest_checks.sdn" > "$_tmp/rows"
+
+while IFS="$(printf '\t')" read -r _cid _exp _cmd; do
+    _got=$(printf '%s' "$_cmd" | sha256sum | awk '{print $1}')
+    [ "$_got" = "$_exp" ] || {
+        echo "FAIL — ci_attest_checks.sdn $_cid sha256 mismatch (got=$_got exp=$_exp)" >&2
+        exit 1
+    }
+done < "$_tmp/rows"
+
+echo "PASS — all ci_host_attest selftests and catalog sha256 checks passed"

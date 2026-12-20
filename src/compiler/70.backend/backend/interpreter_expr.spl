@@ -1,0 +1,785 @@
+use compiler.backend.backend_types.{BackendError, Value, backend_value_option_v1, backend_dict_key_encode_v1}
+# Interpreter Backend - expression evaluation extension
+#
+# Split from interpreter.spl to bound the largest physical parser surface.
+
+use compiler.hir.hir.*
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.backend_types.*
+use compiler.backend.env.{EvalContext}
+use compiler.backend.interpreter.{
+    InterpreterBackendImpl,
+    interp_hir_expr_unsigned,
+    itrace,
+    interp_trace_enabled,
+    resolve_sym_name,
+    interp_enum_discriminant_raw
+}
+use compiler.backend.interpreter_calls.*
+use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
+
+# `Enum.Unit` as the EnumLit arm would build it, for an enum the current module
+# carries (an imported enum's declaration is lowered into the importing module
+# too); nil when it has no such payload-free variant. Reached only on the
+# former error path, so it costs nothing otherwise.
+fn interp_enum_unit_value(enum_name: text, variant: text, ctx: EvalContext) -> Value?:
+    # A generic enum qualifies too: `Value.Enum` carries no type arguments, so
+    # `Hold.Empty` instantiates nothing (TODO 1007).
+    for e_ in ctx.module.enums.values():
+        val e: HirEnum = e_
+        if e.name == enum_name:
+            for v_ in e.variants:
+                val v: HirVariant = v_
+                if v.name == variant:
+                    # A unit variant lowers as Tuple([]) as well as Unit.
+                    match v.kind:
+                        case HirVariantKind.Unit:
+                            val no_payload: EnumPayloadValue? = None
+                            return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, no_payload))
+                        case HirVariantKind.Tuple(types):
+                            if types.len() == 0:
+                                val no_payload: EnumPayloadValue? = None
+                                return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, no_payload))
+                            return None
+                        case HirVariantKind.Struct(_): return None
+    None
+
+impl InterpreterBackendImpl:
+    fn interp_lookup_checked(name: text, symbol: SymbolId, allow_fn_fallback: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        val hit = ctx.env.lookup(name)
+        if hit.?:
+            # Entry globals use physical names. A renamed function symbol can
+            # originate in a different module than the global at that name.
+            if allow_fn_fallback and ctx.has_fn_owner:
+                if val owner = self.alias_target_module(name, symbol.id, ctx):
+                    val bound = FunctionValue(symbol: symbol, name: name, owner: Some(owner))
+                    return Ok(Value.Function(bound))
+            if ctx.strict_mem and ctx.env.is_uninit(name):
+                return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{name}'", Some(span)))
+            if allow_fn_fallback and interp_trace_enabled():
+                itrace("[EE] NamedVar env-hit")
+            return Ok(hit.unwrap())
+        if allow_fn_fallback:
+            if interp_trace_enabled():
+                itrace("[EE] NamedVar fallback")
+            # Stamp the module this scope resolves the name in, so the
+            # value runs there wherever it is invoked.
+            val nv_fv: FunctionValue = FunctionValue(symbol: symbol, name: name, owner: self.function_value_owner(name, symbol.id, ctx))
+            if interp_trace_enabled():
+                itrace("[EE] NamedVar fv_nil={nv_fv == nil}")
+            val nv_fn_value: Value = Value.Function(nv_fv)
+            return Ok(nv_fn_value)
+        Err(BackendError.runtime_error("undefined variable", Some(span)))
+
+    fn eval_expr(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
+        val tracing = interp_trace_enabled()
+        val ee_disc: i64 = interp_enum_discriminant_raw(expr.kind)
+        if tracing:
+            itrace("[EE] eval_expr entry disc={ee_disc}")
+        # DISC PRE-DISPATCH for struct-shadowed variant `Field` (bug doc
+        # iteration 21, target (c)). `struct Field` (parser_types.spl:232) exists,
+        # so a `case HirExprKind.Field(...)` TEST compiles ALWAYS-TRUE on stage4
+        # (seed struct/tuple pattern fallback = iconst 1) and would swallow every
+        # expression that reaches it in the big match. Handle it here, keyed on
+        # the discriminant (rt_enum_discriminant = DefaultHasher(variant name)
+        # truncated u32: hash("Field")=21232742), and keep it OUT of the match.
+        if ee_disc == 21232742 or ee_disc == 14:  # hash("Field") | native index
+            match expr.kind:
+                case HirExprKind.Field(base, field, _):
+                    val fld_base_t: HirExpr = base
+                    val fld_name_t: text = field
+                    val raw_base_val = self.eval_expr(fld_base_t, ctx)?
+                    val base_val = match raw_base_val:
+                        case Value.Ref(_, _): self.deref_value(raw_base_val, ctx)
+                        case _: raw_base_val
+                    # Task #112: a CLASS instance is a `Value.Object(handle)`.
+                    # Its arm MUST precede the `Value.Struct` arm: `Value.Struct`
+                    # is struct-shadowed (`struct Struct`) so its TEST compiles
+                    # ALWAYS-TRUE on stage4 and would swallow an Object. `Object`
+                    # is NOT struct-shadowed, so its test is genuinely refutable —
+                    # it matches only real Objects and lets Structs fall through.
+                    # Field reads dereference the shared store (reference sem).
+                    match base_val:
+                        case Value.Object(objv):
+                            val ov: ObjectValue = objv
+                            val fld_opt = ctx.env.store.get_field(ov.handle, fld_name_t)
+                            if fld_opt.?:
+                                return Ok(fld_opt.unwrap())
+                            return Err(BackendError.runtime_error("no such field: {fld_name_t}", Some(expr.span)))
+                        # `Value.Struct` is itself struct-shadowed (`struct Struct`),
+                        # so this arm compiles always-true and acts as the struct
+                        # extractor; the payload binding still uses rt_enum_payload
+                        # (correct). For `p.x`, base_val is genuinely a Struct.
+                        case Value.Struct(_stype, sfields):
+                            val sf: Dict<text, Value> = sfields
+                            val fv_opt: Value? = sf.get(fld_name_t)
+                            if fv_opt.is_some():
+                                return Ok(fv_opt.unwrap())
+                            return Err(BackendError.runtime_error("no such field: {fld_name_t}", Some(expr.span)))
+                        case _:
+                            # `use m.Enum` (no braces) leaves `Enum.Unit` as a
+                            # Field over the type's NamedVar, whose value is not
+                            # a record (a function value on P4, an env binding
+                            # on the seed): skip_governance's
+                            # `AssuranceStrictness.Critical` stopped P4 with
+                            # "field access on non-struct value".
+                            match fld_base_t.kind:
+                                case HirExprKind.NamedVar(_, base_name):
+                                    if val unit_v = interp_enum_unit_value(enum_name: base_name, variant: fld_name_t, ctx: ctx):
+                                        return Ok(unit_v)
+                                case _: ()
+                            return Err(BackendError.runtime_error("field access on non-struct value", Some(expr.span)))
+                case _:
+                    pass
+        if ee_disc == 1138084884:  # hash("Block")
+            match expr.kind:
+                case HirExprKind.Block(block):
+                    return self.eval_block(block, ctx)
+                case _:
+                    pass
+        match expr.kind:
+            case HirExprKind.IntLit(value, _):
+                if tracing:
+                    itrace("[EE] IntLit arm")
+                Ok(Value.Int(value))
+
+            case HirExprKind.FloatLit(value, _):
+                if tracing:
+                    itrace("[EE] FloatLit arm")
+                Ok(Value.Float(value))
+
+            case HirExprKind.FloatLexeme(value, _):
+                if tracing:
+                    itrace("[EE] FloatLexeme arm")
+                Ok(Value.Float(value.to_float()))
+
+            case HirExprKind.StringLit(value, interps_opt):
+                if tracing:
+                    itrace("[EE] StringLit arm")
+                val interpolations: [HirInterpolation]? = interps_opt
+                if val present = interpolations:
+                    val interp_list: [HirInterpolation] = present
+                    if interp_list.len() > 0:
+                        return self.eval_interpolated_string(value, interp_list, ctx)
+                # Hoist nested enum construction: direct Ok(Value.String(...))
+                # loses the inner payload on the current stage4 AOT path.
+                val string_value: Value = Value.String(value)
+                Ok(string_value)
+
+            case HirExprKind.BoolLit(value):
+                if tracing:
+                    itrace("[EE] BoolLit arm")
+                Ok(Value.Bool(value))
+
+            case HirExprKind.Var(symbol):
+                # Env is name-keyed (iteration 21, target (a)); resolve the
+                # SymbolId to its name via ctx.names.
+                val var_name = resolve_sym_name(symbol, ctx)
+                if tracing:
+                    itrace("[EE] Var arm name={var_name}")
+                self.interp_lookup_checked(var_name, symbol, false, ctx, expr.span)
+
+            case HirExprKind.NamedVar(symbol, name):
+                # Typed rebinds (stage4 extracted-payload hazard, iteration 18).
+                val nv_name_t: text = name
+                if tracing:
+                    itrace("[EE] NamedVar arm name={nv_name_t}")
+                # `None` is the empty Option. Test it before the lookup: the
+                # env was seen answering it with a Function value.
+                if nv_name_t == "None":
+                    val none_v: Value? = None
+                    return Ok(backend_value_option_v1(none_v))
+                # Name-keyed lookup (iteration 21): the NamedVar's `symbol` is a
+                # corrupt looked-up handle on stage4, but `name` is reliable.
+                self.interp_lookup_checked(nv_name_t, symbol, true, ctx, expr.span)
+
+            case HirExprKind.ArrayLit(elements, _):
+                if tracing:
+                    itrace("[EE] ArrayLit arm")
+                var values: [Value] = []
+                for elem in elements:
+                    val v = self.eval_expr(elem, ctx)?
+                    values.push(v)
+                Ok(Value.Array(values))
+
+            case HirExprKind.ArrayRepeat(value, count, _):
+                if tracing:
+                    itrace("[EE] ArrayRepeat arm")
+                val repeat_val = self.eval_expr(value, ctx)?
+                val count_val = self.eval_expr(count, ctx)?
+                val n = match count_val:
+                    case Value.Int(cv): cv
+                    case _: 0
+                var repeated: [Value] = []
+                var ri: i64 = 0
+                while ri < n:
+                    repeated.push(repeat_val)
+                    ri = ri + 1
+                Ok(Value.Array(repeated))
+
+            case HirExprKind.TupleLit(elements):
+                if tracing:
+                    itrace("[EE] TupleLit arm")
+                var values: [Value] = []
+                for elem in elements:
+                    val v = self.eval_expr(elem, ctx)?
+                    values.push(v)
+                Ok(Value.Tuple(values))
+
+            case HirExprKind.Index(base, index):
+                if tracing:
+                    itrace("[EE] Index arm")
+                self.eval_index_expr(base, index, expr.span, ctx)
+
+            case HirExprKind.DictLit(entries, _, _):
+                if tracing:
+                    itrace("[EE] DictLit arm")
+                # Typed rebind: extracted ANY-ish payload array misreads on stage4
+                # when indexed directly (see Call/TupleIndex arms below).
+                val entries_t: [(HirExpr, HirExpr)] = entries
+                var dict: Dict<text, Value> = {}
+                val n_entries = entries_t.len()
+                var di = 0
+                while di < n_entries:
+                    val entry = entries_t[di]
+                    val key_expr: HirExpr = entry[0]
+                    val value_expr: HirExpr = entry[1]
+                    val key = self.eval_expr(key_expr, ctx)?
+                    val value = self.eval_expr(value_expr, ctx)?
+                    val enc_key: text? = backend_dict_key_encode_v1(key)
+                    if enc_key.is_none():
+                        return Err(BackendError.type_error("dict key must be text or int", Some(expr.span)))
+                    dict[enc_key.unwrap()] = value
+                    di = di + 1
+                Ok(Value.Dict(dict))
+
+            case HirExprKind.Binary(op, left, right):
+                if tracing:
+                    itrace("[EE] Binary arm")
+                val bin_op_t: HirBinOp = op
+                val raw_lv = self.eval_expr(left, ctx)?
+                val lv = match raw_lv:
+                    case Value.Ref(_, _): self.deref_value(raw_lv, ctx)
+                    case _: raw_lv
+                match bin_op_t:
+                    case HirBinOp.And:
+                        if not lv.is_truthy():
+                            return Ok(Value.Bool(false))
+                        val raw_rv_and = self.eval_expr(right, ctx)?
+                        val rv_and = match raw_rv_and:
+                            case Value.Ref(_, _): self.deref_value(raw_rv_and, ctx)
+                            case _: raw_rv_and
+                        return Ok(Value.Bool(rv_and.is_truthy()))
+                    case HirBinOp.Or:
+                        if lv.is_truthy():
+                            return Ok(Value.Bool(true))
+                        val raw_rv_or = self.eval_expr(right, ctx)?
+                        val rv_or = match raw_rv_or:
+                            case Value.Ref(_, _): self.deref_value(raw_rv_or, ctx)
+                            case _: raw_rv_or
+                        return Ok(Value.Bool(rv_or.is_truthy()))
+                    case _:
+                        pass
+                val raw_rv = self.eval_expr(right, ctx)?
+                val rv = match raw_rv:
+                    case Value.Ref(_, _): self.deref_value(raw_rv, ctx)
+                    case _: raw_rv
+                if tracing:
+                    itrace("[EE] Binary lv_nil={lv == nil} rv_nil={rv == nil}")
+                val is_shr = match bin_op_t:
+                    case HirBinOp.Shr: true
+                    case _: false
+                val need_left_u = is_shr or (lv.is_int() and not rv.is_int())
+                val need_right_u = rv.is_int() and not lv.is_int()
+                val left_u = if need_left_u: interp_hir_expr_unsigned(left) else: false
+                val right_u = if need_right_u: interp_hir_expr_unsigned(right) else: false
+                val bo_res = self.eval_binop_values(bin_op_t, lv, rv, left_u, right_u, ctx, expr.span)
+                if tracing:
+                    itrace("[EE] Binary eval_binop returned nil={bo_res == nil}")
+                bo_res
+
+            case HirExprKind.Unary(op, operand):
+                if tracing:
+                    itrace("[EE] Unary arm")
+                val op_t: HirUnaryOp = op
+                match op_t:
+                    case HirUnaryOp.Ref:
+                        return self.eval_ref_expr(operand, false, ctx, expr.span)
+                    case HirUnaryOp.RefMut:
+                        return self.eval_ref_expr(operand, true, ctx, expr.span)
+                    case HirUnaryOp.Deref:
+                        val rv = self.eval_expr(operand, ctx)?
+                        match rv:
+                            case Value.Ref(_, _):
+                                return Ok(self.deref_value(rv, ctx))
+                            case _:
+                                return Err(BackendError.type_error("cannot dereference non-reference value", Some(expr.span)))
+                    case _:
+                        val raw_u = self.eval_expr(operand, ctx)?
+                        val v = match raw_u:
+                            case Value.Ref(_, _): self.deref_value(raw_u, ctx)
+                            case _: raw_u
+                        return self.eval_unaryop(op_t, v, expr.span)
+
+            case HirExprKind.If(cond, then_, else_):
+                if tracing:
+                    itrace("[EE] If arm")
+                val cv = self.eval_expr(cond, ctx)?
+                if cv.is_truthy():
+                    self.eval_block(then_, ctx)
+                elif else_.?:
+                    self.eval_block(else_.unwrap(), ctx)
+                else:
+                    Ok(Value.Nil)
+
+            case HirExprKind.IfChain(arms, else_):
+                if tracing:
+                    itrace("[EE] IfChain arm")
+                for arm in arms:
+                    val cv = self.eval_expr(arm.cond, ctx)?
+                    if cv.is_truthy():
+                        return self.eval_block(arm.then_, ctx)
+                if val else_block = else_:
+                    self.eval_block(else_block, ctx)
+                else:
+                    Ok(Value.Nil)
+
+            case HirExprKind.Call(callee, args, _):
+                if tracing:
+                    itrace("[EE] Call arm")
+                # Typed rebinds: extracted ANY-ish payloads misread on stage4
+                # when consumed directly — `arg.value` on the untyped list
+                # element read disc=-1 garbage (bug doc iteration 18).
+                val call_callee_t: HirExpr = callee
+                val call_args_t: [HirCallArg] = args
+                var arg_values: [Value] = if call_args_t.len() == 0: interp_empty_values_v1() else: []
+                # `mut` copy-out: module-level place indices pinned per argument
+                # right after it is evaluated (copyout_pin_arg_at); the callee
+                # gate is consulted lazily, on the first Field/Index argument.
+                var cp_pargs: [HirCallArg] = interp_empty_call_args_v1()
+                var cp_gate = 0
+                var cp_i = 0
+                # Call ownership transfer: owned plain local arguments are read
+                # without forgetting ownership (interp_xfer_take).
+                val cp_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(false, call_callee_t, call_args_t, ctx) else: interp_no_plan()
+                for arg in call_args_t:
+                    val arg_t: HirCallArg = arg
+                    val arg_value_t: HirExpr = arg_t.value
+                    if interp_copyout_is_index(arg_value_t) and self.copyout_computed_index(arg_value_t):
+                        val captured = self.eval_computed_index_arg(arg_value_t, ctx)?
+                        arg_values.push(captured.value)
+                        cp_pargs = self.copyout_replace_arg(cp_pargs, call_args_t, cp_i, captured.place)
+                    elif cp_xfer.len() > 0 and cp_xfer[cp_i] != "":
+                        arg_values.push(self.xfer_arg_value(cp_xfer, cp_i, ctx))
+                    else:
+                        # Keep the nested Result<Value> payload typed across the
+                        # stage4 boundary.  The `?` lowering can substitute NIL
+                        # when the Ok payload is itself an enum value.
+                        val evaluated_arg: Result<Value, BackendError> = self.eval_expr(arg_value_t, ctx)
+                        if evaluated_arg.is_err():
+                            return Err(evaluated_arg.unwrap_err())
+                        val v: Value = evaluated_arg.unwrap()
+                        arg_values.push(v)
+                        if interp_copyout_pin_candidate(arg_value_t):
+                            if cp_gate == 0:
+                                cp_gate = if self.copyout_pin_gate(call_callee_t, ctx): 1 else: 2
+                            if cp_gate == 1:
+                                cp_pargs = self.copyout_pin_arg_at(cp_pargs, call_args_t, cp_i, ctx)
+                    cp_i = cp_i + 1
+                val cp_args: [HirCallArg] = if cp_pargs.len() > 0: cp_pargs else: call_args_t
+                val cp_kept = self.xfer_release(cp_xfer, ctx)
+                # Builtin fast-path keyed on the callee NAME: the Value.Function
+                # payload channel loses its FunctionValue on stage4 ([CF]
+                # f_nil=true even for a freshly constructed global — enum
+                # construction with a struct payload stores nil), so dispatch
+                # builtins directly from the HIR callee (iteration 18).
+                val callee_kind_v: HirExprKind = call_callee_t.kind
+                match callee_kind_v:
+                    case HirExprKind.NamedVar(cs_sym, cname):
+                        val cname_t: text = cname
+                        if tracing:
+                            itrace("[EE] Call builtin fast-path name={cname_t}")
+                        val special_code = lookup_builtin_or_special_code(cname_t)
+                        if special_code != 0:
+                            val imported = self.alias_target_module(cname_t, cs_sym.id, ctx)
+                            val owner = imported ?? ctx.module
+                            if val target = self.linked_runtime_alias(cname_t, owner, ctx):
+                                # A local name alone cannot distinguish a declaration from a shadow.
+                                if imported.is_some() or (cs_sym.is_valid() and target.symbol.id == cs_sym.id):
+                                    val target_ctx = if imported.is_some(): self.module_context(owner, ctx) else: ctx
+                                    self.validate_call_args_contextual_integers(target, cp_args, 0, ctx)?
+                                    val depth = self.copyout_begin(ctx)
+                                    val result = self.dispatch_hir_call(target, arg_values, target_ctx)
+                                    return self.copyout_finish(result, false, call_callee_t, cp_args, depth, ctx, expr.span)
+                            if special_code == 17:
+                                return self.call_spec_catch_panic(arg_values, ctx, expr.span)
+                            elif special_code <= 16:
+                                val builtin_result = self.try_call_builtin(cname_t, arg_values)
+                                if builtin_result.?:
+                                    return builtin_result.unwrap()
+                            else:
+                                val wrapper_result = self.construct_wrapper(cname_t, arg_values)
+                                if wrapper_result.?:
+                                    return Ok(wrapper_result.unwrap())
+                        # User-defined function fast-path keyed on the callee NAME.
+                        # The `Value.Function` payload channel loses its
+                        # FunctionValue on stage4 (env-hit yields f_nil=true, so
+                        # call_function's `f_t.name` nil-derefs — iteration 18/19).
+                        # Resolve the HirFunction straight from the module by name
+                        # (same robust idiom process_module uses for `main`) and
+                        # call it directly, bypassing the nil-payload Function value.
+                        # O(1) resolve via the prebuilt name index (perf). The
+                        # index is populated by process_module; when absent (other
+                        # EvalContext entry points) fall back to the linear scan
+                        # so behavior is unchanged. Last-writer-wins in the index
+                        # matches the old no-break loop.
+                        val cf_named_hit = self.resolve_function_by_name(cname_t, ctx)
+                        if cf_named_hit.?:
+                            if tracing:
+                                itrace("[EE] Call user-fn fast-path name={cname_t}")
+                            val named_fn: HirFunction = cf_named_hit.unwrap()
+                            # One int compare on the hot path: a call site whose
+                            # SymbolId is not this function's names an import
+                            # alias of a same-named function elsewhere.
+                            if named_fn.symbol.id != cs_sym.id:
+                                if val alias_mod = self.alias_target_module(cname_t, cs_sym.id, ctx):
+                                    val alias_ctx = self.module_context(alias_mod, ctx)
+                                    if val alias_fn = self.resolve_function_by_name(cname_t, alias_ctx):
+                                        self.validate_call_args_contextual_integers(alias_fn, cp_args, 0, ctx)?
+                                        val alias_depth = self.copyout_begin(ctx)
+                                        if interp_publish_wanted(cp_kept, arg_values):
+                                            interp_call_publish_args(alias_depth, cp_kept, call_args_t, arg_values)
+                                        val alias_res = self.dispatch_hir_call(alias_fn, arg_values, alias_ctx)
+                                        return self.copyout_finish(alias_res, false, call_callee_t, cp_args, alias_depth, ctx, expr.span)
+                            if cp_args.len() > 0:
+                                self.validate_param_args_contextual_integers(named_fn.params, cp_args, 0, ctx)?
+                            val named_depth = self.copyout_begin(ctx)
+                            if interp_publish_wanted(cp_kept, arg_values):
+                                interp_call_publish_args(named_depth, cp_kept, call_args_t, arg_values)
+                            val named_res = self.dispatch_hir_call(named_fn, arg_values, ctx)
+                            if interp_copyout_pending_v1(named_depth):
+                                return self.copyout_finish(named_res, false, call_callee_t, cp_args, named_depth, ctx, expr.span)
+                            return named_res
+                        # Struct/class construction (bug doc iteration 21, target
+                        # (b)): `P(x: 5)` lowers to a Call whose callee names a
+                        # declared struct/class. After builtin + user-fn misses,
+                        # build a Value.Struct from the args.
+                        val struct_result = self.try_construct_struct(cname_t, call_args_t, arg_values, ctx)
+                        if struct_result.?:
+                            if tracing:
+                                itrace("[EE] Call struct-construct name={cname_t}")
+                            return struct_result.unwrap()
+                    case _:
+                        pass
+                val fn_value = self.eval_expr(call_callee_t, ctx)?
+                # Owner-module / provider dispatches inside call_function run on
+                # the same Environment, so they publish under this depth too.
+                val cf_depth = self.copyout_begin(ctx)
+                if interp_publish_wanted(cp_kept, arg_values):
+                    interp_call_publish_args(cf_depth, cp_kept, call_args_t, arg_values)
+                val cf_res = self.call_function_with_hir_args(fn_value, cp_args, true, arg_values, ctx, expr.span)
+                self.copyout_finish(cf_res, false, call_callee_t, cp_args, cf_depth, ctx, expr.span)
+
+            # Qualified pattern: bare `MethodCall` collides with a global class of
+            # the same name; the seed's unqualified-pattern heuristic would then
+            # extract the payload as a struct FieldAccess at offset 0 (garbage)
+            # instead of rt_enum_payload (stage4 iteration 15). Same for the
+            # Block/Expr arms below.
+            case HirExprKind.MethodCall(receiver, method_name, args, resolution):
+                match resolution:
+                    case MethodResolution.BuiltinCollection(operation):
+                        val admitted = resolve_builtin_collection_operation(receiver, method_name, args)
+                        if admitted.is_none() or admitted.unwrap() != resolution:
+                            return Err(BackendError.type_error("invalid builtin collection identity", Some(expr.span)))
+                        val source = self.deref_value(self.eval_expr(receiver, ctx)?, ctx)
+                        val callback = self.eval_expr(args[0].value, ctx)?
+                        match source:
+                            case Value.Array(elements):
+                                var output: [Value] = []
+                                for element in elements:
+                                    val result = self.call_function(callback, [element], ctx, expr.span)?
+                                    match operation:
+                                        case CollectionBuiltinOperation.ArrayMap: output.push(result)
+                                        case CollectionBuiltinOperation.ArrayFilter:
+                                            match result:
+                                                case Value.Bool(keep):
+                                                    if keep: output.push(element)
+                                                case _:
+                                                    return Err(BackendError.type_error("Array filter predicate must return bool", Some(expr.span)))
+                                Ok(Value.Array(output))
+                            case _:
+                                Err(BackendError.type_error("builtin collection receiver must be Array", Some(expr.span)))
+                    case MethodResolution.StaticMethod(_, method_id):
+                        # Static method: ClassName.method(args) - no receiver needed
+                        val sm_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(false, expr, args, ctx) else: interp_no_plan()
+                        val sm_shift = 0
+                        var arg_values: [Value] = []
+                        var sm_pargs: [HirCallArg] = []
+                        var sm_i = 0
+                        for arg in args:
+                            if interp_copyout_is_index(arg.value) and self.copyout_computed_index(arg.value):
+                                val captured = self.eval_computed_index_arg(arg.value, ctx)?
+                                arg_values.push(captured.value)
+                                sm_pargs = self.copyout_replace_arg(sm_pargs, args, sm_i, captured.place)
+                            elif sm_xfer.len() > 0 and sm_xfer[sm_i + sm_shift] != "":
+                                arg_values.push(self.xfer_arg_value(sm_xfer, sm_i + sm_shift, ctx))
+                            else:
+                                val v = self.eval_expr(arg.value, ctx)?
+                                arg_values.push(v)
+                                if interp_copyout_pin_candidate(arg.value):
+                                    sm_pargs = self.copyout_pin_arg_at(sm_pargs, args, sm_i, ctx)
+                            sm_i = sm_i + 1
+                        val sm_args: [HirCallArg] = if sm_pargs.len() > 0: sm_pargs else: args
+                        val sm_kept = self.xfer_release(sm_xfer, ctx)
+
+                        # Look up method by symbol ID
+                        val sm_depth = self.copyout_begin(ctx)
+                        if interp_publish_wanted(sm_kept, arg_values):
+                            interp_call_publish_args(sm_depth, sm_kept, args, arg_values)
+                        val sm_res = self.call_function_by_id_with_hir_args(method_id, sm_args, true, 0, arg_values, ctx, expr.span)
+                        self.copyout_finish(sm_res, false, expr, sm_args, sm_depth, ctx, expr.span)
+
+                    case MethodResolution.InstanceMethod(_, method_id):
+                        # Instance method: receiver.method(args)
+                        # A call-computed receiver index runs once (copy-back place).
+                        var im_prec: HirExpr = receiver
+                        if interp_copyout_pin_candidate(receiver):
+                            im_prec = self.copyout_prepin_expr(receiver, ctx)?
+                        val im_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(true, im_prec, args, ctx) else: interp_no_plan()
+                        val im_shift = 1
+                        var raw_receiver: Value = Value.Nil
+                        if im_xfer.len() > 0 and im_xfer[0] != "":
+                            raw_receiver = self.xfer_arg_value(im_xfer, 0, ctx)
+                        else:
+                            raw_receiver = self.eval_expr(im_prec, ctx)?
+                        val receiver_val: Value = match raw_receiver:
+                            case Value.Ref(_, _): self.deref_value(raw_receiver, ctx)
+                            case _: raw_receiver
+
+                        var arg_values: [Value] = []
+                        arg_values.push(receiver_val)  # Receiver as first arg
+                        val im_recv = self.copyout_pin_place(im_prec, ctx) ?? im_prec
+                        var im_pargs: [HirCallArg] = []
+                        var im_i = 0
+                        for arg in args:
+                            if interp_copyout_is_index(arg.value) and self.copyout_computed_index(arg.value):
+                                val captured = self.eval_computed_index_arg(arg.value, ctx)?
+                                arg_values.push(captured.value)
+                                im_pargs = self.copyout_replace_arg(im_pargs, args, im_i, captured.place)
+                            elif im_xfer.len() > 0 and im_xfer[im_i + im_shift] != "":
+                                arg_values.push(self.xfer_arg_value(im_xfer, im_i + im_shift, ctx))
+                            else:
+                                val v = self.eval_expr(arg.value, ctx)?
+                                arg_values.push(v)
+                                if interp_copyout_pin_candidate(arg.value):
+                                    im_pargs = self.copyout_pin_arg_at(im_pargs, args, im_i, ctx)
+                            im_i = im_i + 1
+                        val im_args: [HirCallArg] = if im_pargs.len() > 0: im_pargs else: args
+                        val im_kept = self.xfer_release(im_xfer, ctx)
+                        val im_depth = self.copyout_begin(ctx)
+                        if interp_publish_wanted(im_kept, arg_values):
+                            interp_call_publish_vals(im_depth, im_kept, true, receiver, args, arg_values)
+                        val im_res = self.call_function_by_id_with_hir_args(method_id, im_args, true, 1, arg_values, ctx, expr.span)
+                        self.copyout_finish(im_res, true, im_recv, im_args, im_depth, ctx, expr.span)
+
+                    case MethodResolution.FreeFunction(func_id):
+                        # UFCS: receiver.func(args) → func(receiver, args)
+                        var ufcs_prec: HirExpr = receiver
+                        if interp_copyout_pin_candidate(receiver):
+                            ufcs_prec = self.copyout_prepin_expr(receiver, ctx)?
+                        val ufcs_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(true, ufcs_prec, args, ctx) else: interp_no_plan()
+                        val ufcs_shift = 1
+                        var receiver_val: Value = Value.Nil
+                        if ufcs_xfer.len() > 0 and ufcs_xfer[0] != "":
+                            receiver_val = self.xfer_arg_value(ufcs_xfer, 0, ctx)
+                        else:
+                            receiver_val = self.eval_expr(ufcs_prec, ctx)?
+                        # Pinned now: an argument evaluated below may change a module index.
+                        val ufcs_precv = self.copyout_pin_place(ufcs_prec, ctx) ?? ufcs_prec
+
+                        var arg_values: [Value] = []
+                        arg_values.push(receiver_val)
+                        var ufcs_pargs: [HirCallArg] = []
+                        var ufcs_i = 0
+                        for arg in args:
+                            if interp_copyout_is_index(arg.value) and self.copyout_computed_index(arg.value):
+                                val captured = self.eval_computed_index_arg(arg.value, ctx)?
+                                arg_values.push(captured.value)
+                                ufcs_pargs = self.copyout_replace_arg(ufcs_pargs, args, ufcs_i, captured.place)
+                            elif ufcs_xfer.len() > 0 and ufcs_xfer[ufcs_i + ufcs_shift] != "":
+                                arg_values.push(self.xfer_arg_value(ufcs_xfer, ufcs_i + ufcs_shift, ctx))
+                            else:
+                                val v = self.eval_expr(arg.value, ctx)?
+                                arg_values.push(v)
+                                if interp_copyout_pin_candidate(arg.value):
+                                    ufcs_pargs = self.copyout_pin_arg_at(ufcs_pargs, args, ufcs_i, ctx)
+                            ufcs_i = ufcs_i + 1
+                        val ufcs_args: [HirCallArg] = if ufcs_pargs.len() > 0: ufcs_pargs else: args
+                        var ufcs_full_args: [HirCallArg] = [HirCallArg(has_name: false, name: "", value: receiver, span: receiver.span)]
+                        for uarg in ufcs_args:
+                            ufcs_full_args.push(uarg)
+                        val ufcs_kept = self.xfer_release(ufcs_xfer, ctx)
+                        val ufcs_depth = self.copyout_begin(ctx)
+                        if interp_publish_wanted(ufcs_kept, arg_values):
+                            interp_call_publish_vals(ufcs_depth, ufcs_kept, true, receiver, args, arg_values)
+                        val ufcs_res = self.call_function_by_id_with_hir_args(func_id, ufcs_full_args, true, 0, arg_values, ctx, expr.span)
+                        self.copyout_finish(ufcs_res, true, ufcs_precv, ufcs_args, ufcs_depth, ctx, expr.span)
+
+                    case MethodResolution.TraitMethod(_, _):
+                        self.call_trait_method(receiver, method_name, args, ctx, expr.span)
+
+                    case MethodResolution.Unresolved:
+                        self.eval_builtin_method(receiver, method_name, args, ctx, expr.span)
+
+            case HirExprKind.StaticCall(type_, method_name, args, resolution):
+                # Static call: Type.method(args) - similar to StaticMethod variant
+                match resolution:
+                    case MethodResolution.StaticMethod(_, method_id):
+                        val sc_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(false, expr, args, ctx) else: interp_no_plan()
+                        val sc_shift = 0
+                        var arg_values: [Value] = []
+                        var sc_pargs: [HirCallArg] = []
+                        var sc_i = 0
+                        for arg in args:
+                            if interp_copyout_is_index(arg.value) and self.copyout_computed_index(arg.value):
+                                val captured = self.eval_computed_index_arg(arg.value, ctx)?
+                                arg_values.push(captured.value)
+                                sc_pargs = self.copyout_replace_arg(sc_pargs, args, sc_i, captured.place)
+                            elif sc_xfer.len() > 0 and sc_xfer[sc_i + sc_shift] != "":
+                                arg_values.push(self.xfer_arg_value(sc_xfer, sc_i + sc_shift, ctx))
+                            else:
+                                val v = self.eval_expr(arg.value, ctx)?
+                                arg_values.push(v)
+                                if interp_copyout_pin_candidate(arg.value):
+                                    sc_pargs = self.copyout_pin_arg_at(sc_pargs, args, sc_i, ctx)
+                            sc_i = sc_i + 1
+                        val sc_args: [HirCallArg] = if sc_pargs.len() > 0: sc_pargs else: args
+                        val sc_kept = self.xfer_release(sc_xfer, ctx)
+
+                        val sc_depth = self.copyout_begin(ctx)
+                        if interp_publish_wanted(sc_kept, arg_values):
+                            interp_call_publish_args(sc_depth, sc_kept, args, arg_values)
+                        val sc_res = self.call_function_by_id_with_hir_args(method_id, sc_args, true, 0, arg_values, ctx, expr.span)
+                        self.copyout_finish(sc_res, false, expr, sc_args, sc_depth, ctx, expr.span)
+
+                    case _:
+                        Err(BackendError.runtime_error("invalid static call resolution", Some(expr.span)))
+
+            case HirExprKind.Lambda(params, body, _):
+                val captures = ctx.env.snapshot_locals()
+                Ok(Value.Closure(ClosureValue(
+                    params: params,
+                    body: body,
+                    captures: captures,
+                    owner: ctx.module
+                )))
+
+            case HirExprKind.HostGpuLane(lane_code, payload_size, marker, body):
+                self.eval_expr(marker, ctx)?
+                if lane_code == 2:
+                    return Err(BackendError.not_implemented(
+                        "GPU target.later is unavailable in the SimpleOS standalone interpreter"))
+                val _ = payload_size
+                self.eval_block(body, ctx)?
+                Ok(Value.Nil)
+
+            case HirExprKind.While(cond, body, _):
+                self.eval_while(Some(cond), body, ctx)
+
+            case HirExprKind.Loop(body, _):
+                self.eval_while(None, body, ctx)
+
+            case HirExprKind.For(var_, iter, body, _):
+                self.eval_for(var_, iter, body, ctx)
+
+            case HirExprKind.Range(start, end, inclusive, step):
+                self.eval_range(start, end, inclusive, step, expr.span, ctx)
+
+            case HirExprKind.MatchCase(scrutinee, arms):
+                self.eval_match(scrutinee, arms, ctx, expr.span, false)
+
+            case HirExprKind.Return(value):
+                self.eval_return(value, ctx)
+
+            case HirExprKind.Break(_, _):
+                Err(BackendError.control_flow("break", None))
+
+            case HirExprKind.Continue(_):
+                Err(BackendError.control_flow("continue", None))
+
+            case HirExprKind.NullCoalesce(left, right):
+                self.eval_null_coalesce(left, right, ctx)
+
+            case HirExprKind.ExistsCheck(base):
+                self.eval_exists(base, ctx)
+
+            case HirExprKind.Unwrap(base):
+                self.eval_unwrap(base, ctx, expr.span)
+
+            case HirExprKind.Try(inner):
+                self.eval_try(inner, ctx)
+
+            case HirExprKind.OptionalChain(base, field):
+                self.eval_optional_chain(base, field, ctx, expr.span)
+
+            case HirExprKind.StructLit(type_, fields):
+                self.eval_struct_lit(type_, fields, ctx)
+
+            case HirExprKind.EnumLit(type_, variant, payload):
+                self.eval_enum_lit(type_, variant, payload, ctx)
+
+            case HirExprKind.Cast(inner, target):
+                self.eval_cast(inner, target, ctx, expr.span)
+
+            case HirExprKind.ConvertCall(inner, target):
+                self.eval_convert_call(inner, target, ctx, expr.span)
+
+            case HirExprKind.Comprehension(_, comp_expr, comp_clauses):
+                self.eval_comprehension(comp_expr, comp_clauses, ctx)
+
+            case HirExprKind.TupleIndex(base, index):
+                val tb = self.eval_expr(base, ctx)?
+                match tb:
+                    case Value.Tuple(tes):
+                        val tes_t: [Value] = tes
+                        if index < 0 or index >= tes_t.len():
+                            Err(BackendError.runtime_error("tuple index out of bounds", Some(expr.span)))
+                        else:
+                            Ok(tes_t[index])
+                    case _:
+                        Err(BackendError.type_error("tuple index on a non-tuple value", Some(expr.span)))
+
+            # Seed treats these no-payload patterns as irrefutable, so they must
+            # remain after every payload-bearing expression arm.
+            case HirExprKind.NilLit:
+                Ok(Value.Nil)
+
+            case HirExprKind.UnitLit:
+                Ok(Value.Nil)
+
+            # Native builds report index discriminants (Block = 34), so the
+            # hash("Block") fast path above never fires there.
+            case HirExprKind.Block(block):
+                self.eval_block(block, ctx)
+
+            # unsafe:/nograd{}/loss{} wrappers carry no runtime semantics in
+            # the interpreter; evaluate the body block as its value.
+            case HirExprKind.UnsafeBlock(body):
+                self.eval_block(body, ctx)
+            case HirExprKind.NogradBlock(body):
+                self.eval_block(body, ctx)
+            case HirExprKind.LossBlock(body):
+                self.eval_block(body, ctx)
+
+            # Host interpreter treats inline assembly intrinsics as no-ops
+            # (matching core/interpreter/eval.spl and baremetal barrier contracts).
+            case HirExprKind.InlineAsm(_):
+                Ok(Value.Nil)
+            case HirExprKind.InlineAsmMatch(_):
+                Ok(Value.Nil)
+
+            case _:
+                if tracing:
+                    itrace("[EE] catch-all arm")
+                Err(BackendError.not_implemented("expression kind not implemented (disc {ee_disc}) at {expr.span.file}:{expr.span.line}:{expr.span.col}"))

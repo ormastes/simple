@@ -1,0 +1,113 @@
+"""Physical CUDA distinct qualification through the configured SOSIX ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_distinct_u32_ir.{ProcessingDbDistinctU32Ir, processing_db_distinct_u32_cpu}
+use std.common.processing.db_group_u32_word_abi.{processing_db_distinct_u32_group_request}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn execute(ready: ProcessingReadyOperationsV1, operation: ProcessingCpuOperation, generation: u32) -> ProcessingSosixResult:
+    val ticket = ready.submit(ready.prepare(operation).unwrap()).unwrap()
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.slot == 7u32)
+    assert(ticket.binding.session.slot == 52u32 and ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(completion): assert(processing_tickets_match(completion.ticket, ticket))
+        case _: panic("strict CUDA operation failed to reach terminal completion")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    result
+
+fn distinct_rows(result: ProcessingSosixResult) -> [i64]:
+    match result.output:
+        case ProcessingCpuOutput.DistinctU32(rows): rows
+        case _: panic("CUDA distinct returned the wrong operation output")
+
+fn unique_input(count: i64) -> ProcessingDbDistinctU32Ir:
+    var keys: [u32] = []
+    var present: [bool] = []
+    for row in 0..count:
+        keys.push(row.to_u32())
+        present.push(true)
+    ProcessingDbDistinctU32Ir(keys: ProcessingDbJoinU32Column(values: keys, present: present),
+        include_missing: false, max_rows: count)
+
+fn check_cuda(result: ProcessingSosixResult, expected_identity: i64, logical_bytes: u64, readback_bytes: u64):
+    assert(result.origin == ProcessingBackendOrigin.Cuda)
+    assert(result.completion.completion.transferred == logical_bytes)
+    assert(result.device_readback_bytes.unwrap() == readback_bytes)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity): assert(identity == expected_identity)
+        case _: panic("strict CUDA distinct has no CUDA device identity")
+
+fn check_host(result: ProcessingSosixResult, origin: ProcessingBackendOrigin, logical_bytes: u64):
+    assert(result.origin == origin and result.completion.completion.transferred == logical_bytes)
+    assert(result.device_readback_bytes.unwrap() == 0u64)
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("host or empty distinct reported a physical device")
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 52u32, generation: 1u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    assert(ready.prepare(ProcessingCpuOperation.DistinctU32(unique_input(4097))).unwrap_err() ==
+        "cuda-distinct-u32-capacity")
+    val empty = execute(ready, ProcessingCpuOperation.DistinctU32(unique_input(0)), 1u32)
+    check_host(empty, ProcessingBackendOrigin.NoWork, 0u64)
+    assert(distinct_rows(empty).len() == 0)
+
+    val keys = ProcessingDbJoinU32Column(values: [0xffffffffu32, 123u32, 0u32, 0xffffffffu32, 77u32, 0u32],
+        present: [true, false, true, true, false, true])
+    val capped = ProcessingDbDistinctU32Ir(keys: keys, include_missing: true, max_rows: 2)
+    val capped_plan = ready.prepare(ProcessingCpuOperation.DistinctU32(capped)).unwrap()
+    assert(ready.submit(capped_plan).unwrap_err() == "db-distinct-output-limit")
+
+    val expected_identity = cuda_device_identity(cuda_device_get(0))
+    assert(expected_identity > 0)
+    val ir = ProcessingDbDistinctU32Ir(keys: keys, include_missing: true, max_rows: 3)
+    val operation = ProcessingCpuOperation.DistinctU32(ir)
+    val success = execute(ready, operation, 2u32)
+    check_cuda(success, expected_identity, 24u64, 68u64)
+    val expected = processing_db_distinct_u32_cpu(ir).unwrap()
+    assert(distinct_rows(success) == expected and expected == [0, 1, 2])
+
+    val grouped = execute(ready, ProcessingCpuOperation.GroupU32Count(processing_db_distinct_u32_group_request(ir)), 3u32)
+    check_cuda(grouped, expected_identity, 84u64, 68u64)
+    match grouped.output:
+        case ProcessingCpuOutput.GroupU32Count(groups):
+            assert(groups.len() == 3 and groups[0].first_row == 0 and groups[1].first_row == 1 and groups[2].first_row == 2)
+        case _: panic("strict CUDA group returned the wrong operation output")
+
+    val absent = ProcessingDbJoinU32Column(values: [0xffffffffu32, 9u32], present: [false, false])
+    val excluded = ProcessingDbDistinctU32Ir(keys: absent, include_missing: false, max_rows: 0)
+    val no_match = execute(ready, ProcessingCpuOperation.DistinctU32(excluded), 4u32)
+    check_cuda(no_match, expected_identity, 0u64, 8u64)
+    assert(distinct_rows(no_match).len() == 0)
+
+    val full = execute(ready, ProcessingCpuOperation.DistinctU32(unique_input(4096)), 5u32)
+    check_cuda(full, expected_identity, 32768u64, 81928u64)
+    val rows = distinct_rows(full)
+    assert(rows.len() == 4096)
+    for row in 0..rows.len(): assert(rows[row] == row)
+    assert(control.revoke() and owner.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaHybrid, 7u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    val host = execute(hybrid_control.operations, operation, 1u32)
+    check_host(host, ProcessingBackendOrigin.Host, 24u64)
+    assert(distinct_rows(host) == expected)
+    assert(hybrid_control.revoke() and hybrid.shutdown())
+    print("PASS strict CUDA distinct and group with exact ticket, typed result and physical readback")
+    0

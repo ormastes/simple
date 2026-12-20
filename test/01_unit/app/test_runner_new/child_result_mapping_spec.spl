@@ -1,0 +1,168 @@
+"""Mapping a child's output and exit code to a TestFileResult, and a run's verdict.
+
+One behaviour per example. Pass/fail counts come from the child's summary;
+the exit code can only make a result worse, never better.
+"""
+
+use std.spec.*
+use app.test_runner.nogc_async_mut.test_executor_parsing.{make_result_from_output}
+use app.test_runner.nogc_async_mut.test_runner_output.{run_aborted_before_execution, aggregate_failed_count}
+use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestRunResult}
+
+val GREEN: text = "Results: 3 total, 3 passed, 0 failed"
+val RED: text = "Results: 3 total, 2 passed, 1 failed"
+
+fn map_out(out: text, err: text, code: i32) -> TestFileResult:
+    make_result_from_output("/x/a_spec.spl", out, err, code, 5, 60)
+
+fn file_of(passed: i64, failed: i64, error: text) -> TestFileResult:
+    TestFileResult(path: "f_spec.spl", passed: passed, failed: failed, skipped: 0, pending: 0, duration_ms: 1, setup_ms: 0, error: error, timed_out: false, cached: false)
+
+fn run_of(files: [TestFileResult], passed: i64, failed: i64, timed_out: i64) -> TestRunResult:
+    TestRunResult(files: files, total_passed: passed, total_failed: failed, total_skipped: 0, total_pending: 0, total_timed_out: timed_out, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+
+describe "make_result_from_output counts":
+    it "reads passed from a green summary with exit 0":
+        expect(map_out(GREEN, "", 0).passed).to_equal(3)
+    it "reads zero failed from a green summary with exit 0":
+        expect(map_out(GREEN, "", 0).failed).to_equal(0)
+    it "leaves the error empty for a green child":
+        expect(map_out(GREEN, "", 0).error).to_equal("")
+    it "reads failed from a red summary":
+        expect(map_out(RED, "", 1).failed).to_equal(1)
+    it "reads passed from a red summary":
+        expect(map_out(RED, "", 1).passed).to_equal(2)
+    it "reports a red child as not ok":
+        expect(map_out(RED, "", 1).is_ok()).to_equal(false)
+    it "reports a green child as ok":
+        expect(map_out(GREEN, "", 0).is_ok()).to_equal(true)
+
+describe "make_result_from_output exit code":
+    it "fails a child that printed green but exited non-zero":
+        expect(map_out(GREEN, "", 1).failed).to_equal(1)
+    it "names the exit code when a green child exited non-zero":
+        expect(map_out(GREEN, "", 3).error).to_contain("exited with code 3")
+    it "fails a child with no summary and a non-zero exit":
+        expect(map_out("", "", 1).failed).to_equal(1)
+    it "refuses a synthetic pass when exit 0 has no parseable summary":
+        val r = map_out("hello\n", "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.error).to_contain("refusing synthetic pass")
+
+# The pure-Simple interpreter's std.spec prints only per-example
+# `it <name> ... ok` / `it <name> ... FAILED` rows and no summary line.
+# Bug: doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md
+val SELF_HOSTED_GREEN: text = "p4 tiny\n    it adds ... ok\n    it compares ... ok\n"
+val SELF_HOSTED_RED: text = "p4 tiny\n    it adds ... ok\n    it compares ... FAILED\n"
+
+describe "make_result_from_output self-hosted per-example markers":
+    it "counts ok markers as passed when no summary line is present":
+        val r = map_out(SELF_HOSTED_GREEN, "", 0)
+        expect(r.passed).to_equal(2)
+        expect(r.failed).to_equal(0)
+        expect(r.error).to_equal("")
+    it "counts a FAILED marker as failed":
+        val r = map_out(SELF_HOSTED_RED, "", 1)
+        expect(r.passed).to_equal(1)
+        expect(r.failed).to_equal(1)
+    it "still counts a FAILED marker when the child exited 0":
+        val r = map_out(SELF_HOSTED_RED, "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.is_ok()).to_equal(false)
+    it "fails ok markers when the child exited non-zero":
+        val r = map_out(SELF_HOSTED_GREEN, "", 1)
+        expect(r.failed).to_equal(1)
+        expect(r.is_ok()).to_equal(false)
+    it "refuses a synthetic pass when only pending and skipped markers are present":
+        val r = map_out("p4 tiny\n    it later ... pending\n    it gated ... skipped\n", "", 0)
+        expect(r.passed).to_equal(0)
+        expect(r.failed).to_equal(1)
+    it "does not count prose ending in ... ok without an it row":
+        val r = map_out("connecting ... ok\nloading ... ok\n", "", 0)
+        expect(r.passed).to_equal(0)
+        expect(r.failed).to_equal(1)
+    it "does not count bare pass glyphs as executed examples":
+        val r = map_out("p4 tiny\n  ✓ looks green\n", "", 0)
+        expect(r.passed).to_equal(0)
+        expect(r.failed).to_equal(1)
+    it "fails ok markers followed by a crash line even when the child exited 0":
+        val r = map_out(SELF_HOSTED_GREEN + "thread 'main' panicked at src/x.rs:1:1\n", "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.is_ok()).to_equal(false)
+    it "fails ok markers followed by an interpreter runtime error even when the child exited 0":
+        val r = map_out(SELF_HOSTED_GREEN + "Runtime error in x_spec.spl: Interpret error\n", "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.is_ok()).to_equal(false)
+    it "fails closed on ok markers in truncated output":
+        val r = map_out(SELF_HOSTED_GREEN + "[output truncated: 99 bytes omitted]\n", "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.error).to_contain("truncated")
+    it "does not let ok markers override a malformed Results line":
+        val r = map_out("Results: 9 total, 1 passed, 1 failed\n" + SELF_HOSTED_GREEN, "", 0)
+        expect(r.passed).to_equal(0)
+        expect(r.failed).to_equal(1)
+    it "does not let ok markers override a zero-total Results line":
+        val r = map_out(SELF_HOSTED_GREEN + "Results: 0 total, 0 passed, 0 failed\n", "", 0)
+        expect(r.passed).to_equal(0)
+    it "does not let ok markers override an explicit zero Passed and Failed summary":
+        val r = map_out(SELF_HOSTED_GREEN + "Passed: 0\nFailed: 0\n", "", 0)
+        expect(r.passed).to_equal(0)
+
+describe "make_result_from_output unverified and truncated":
+    it "marks a trailing TIMEOUT marker as timed out":
+        val r = map_out("", "\nTIMEOUT\n", -1)
+        expect(r.timed_out).to_equal(true)
+    it "does not count a timeout as a failure":
+        expect(map_out("", "\nTIMEOUT\n", -1).failed).to_equal(0)
+    it "keeps a timeout not-ok":
+        expect(map_out("", "\nTIMEOUT\n", -1).is_ok()).to_equal(false)
+    it "treats exit -1 without a marker as a spawn failure, not a timeout":
+        val r = map_out("", "", -1)
+        expect(r.timed_out).to_equal(false)
+        expect(r.error).to_contain("TERMINATED")
+    it "fails closed on truncated child output":
+        val r = map_out(GREEN + "\n[output truncated: 99 bytes omitted]\n", "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.error).to_contain("truncated")
+
+describe "run verdict":
+    it "is ok for one green file":
+        expect(run_of([file_of(2, 0, "")], 2, 0, 0).is_ok()).to_equal(true)
+    it "is not ok when total_failed is non-zero":
+        expect(run_of([file_of(1, 1, "boom")], 1, 1, 0).is_ok()).to_equal(false)
+    it "is not ok when a file timed out":
+        expect(run_of([file_of(0, 0, "")], 0, 0, 1).is_ok()).to_equal(false)
+    it "is not ok when a file has no examples and no error":
+        expect(run_of([file_of(0, 0, "")], 0, 0, 0).is_ok()).to_equal(false)
+    it "is not ok when a file carries an unrecognised error with failed 0":
+        expect(run_of([file_of(2, 0, "weird: something")], 2, 0, 0).is_ok()).to_equal(false)
+
+describe "run totals":
+    it "reports the real failed count for an ordinary red run":
+        expect(aggregate_failed_count(run_of([file_of(1, 1, "boom")], 1, 1, 0))).to_equal(1)
+    it "reports zero failed for a green run":
+        expect(aggregate_failed_count(run_of([file_of(2, 0, "")], 2, 0, 0))).to_equal(0)
+    it "detects an abort with failures but no files":
+        expect(run_aborted_before_execution(run_of([], 0, 5, 0))).to_equal(true)
+    it "does not call an empty selection an abort":
+        expect(run_aborted_before_execution(run_of([], 0, 0, 0))).to_equal(false)
+    it "does not call a run with files an abort":
+        expect(run_aborted_before_execution(run_of([file_of(0, 1, "boom")], 0, 1, 0))).to_equal(false)
+
+# Bug test_runner_child_exit1_no_diagnostic_rc71_2026-12-16: a non-zero child
+# exit with no assertion line must surface a bounded tail of the child's stderr.
+describe "make_result_from_output child exit diagnostics":
+    it "surfaces the child stderr tail on a silent exit 1":
+        val r = map_out("", "SCV-E-ADMISSION snapshot-index-drift\n", 1)
+        expect(r.error).to_contain("Process exited with code 1")
+        expect(r.error).to_contain("SCV-E-ADMISSION snapshot-index-drift")
+    it "caps the stderr tail so a huge stream stays bounded":
+        var big = ""
+        for i in 0..400:
+            big = big + "noise line {i}\n"
+        big = big + "LAST-LINE-MARKER"
+        val r = map_out("", big, 1)
+        expect(r.error).to_contain("LAST-LINE-MARKER")
+        expect(r.error.len() < 800).to_equal(true)
+    it "says the child produced no output when both streams are empty":
+        expect(map_out("", "", 1).error).to_contain("child produced no output")

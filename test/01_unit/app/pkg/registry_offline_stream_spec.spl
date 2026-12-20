@@ -1,0 +1,56 @@
+# @platform: windows, linux
+# AUTHORED_UNRUN: retained rooted input tests; signed large-install execution is separate.
+use std.spec.*
+use app.pkg.registry_offline.{open_offline_registry_archive}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveCandidate}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_read_at}
+use std.io_runtime.{cwd, dir_create_all}
+
+fn _offline_stream_selection(digest: text) -> PackageArchiveSelection:
+    val variant = PackageDescriptorVariant(role: "distribution", host: "x86_64-pc-windows-msvc", profile: "release", package_epoch: 3,
+        cpu_baseline: None, libc: None, minimum_libc: None, compiler_abi: None, runtime_abi: None, plugin_abi: None, phase: None)
+    PackageArchiveSelection(identity: PackageDescriptorIdentity(registry: "simple.fixture", name: "@fixture/offline", version: "1.0.0", kind: "library"),
+        sidecar_sha256: "b".repeat(64), artifact: PackageArchiveCandidate(sha256: digest, length: 18, variant: variant))
+
+fn _offline_stream_root() -> text:
+    val parent = cwd() + "/build/test-artifacts/pkg-offline-stream"
+    assert(dir_create_all(parent))
+    val root = secure_temp_dir(parent, "case-").unwrap()
+    assert(dir_create_all(root + "/objects/sha256"))
+    root
+
+describe "offline retained archive source":
+    it "selects only the exact digest object and preserves arbitrary bytes under bounded reads":
+        val root = _offline_stream_root()
+        val selected = _offline_stream_selection("a".repeat(64))
+        var bytes: [u8] = [0u8,255u8,128u8]
+        for index in 0..15: bytes.push(index as u8)
+        assert(file_write_bytes(root + "/objects/sha256/" + selected.artifact.sha256 + ".spk", bytes))
+        var source: RetainedFile = open_offline_registry_archive(root, selected, 18).unwrap()
+        val first = retained_file_read_at(source, 0u64, 3)
+        val rest = retained_file_read_at(source, 3u64, 15)
+        assert(source.close())
+        expect(first.unwrap()).to_equal([0u8,255u8,128u8])
+        expect(rest.unwrap().len()).to_equal(15)
+        expect(open_offline_registry_archive(root, _offline_stream_selection("c".repeat(64)), 18).is_err()).to_be(true)
+
+    it "refuses invalid digest paths, insufficient budget and oversized objects":
+        val root = _offline_stream_root()
+        val selected = _offline_stream_selection("a".repeat(64))
+        expect(open_offline_registry_archive(root, _offline_stream_selection("../escape"), 18).is_err()).to_be(true)
+        expect(open_offline_registry_archive(root, selected, 17).is_err()).to_be(true)
+        var bytes: [u8] = []
+        for index in 0..19: bytes.push(0u8)
+        assert(file_write_bytes(root + "/objects/sha256/" + selected.artifact.sha256 + ".spk", bytes))
+        expect(open_offline_registry_archive(root, selected, 1024).is_err()).to_be(true)
+
+    it "does not treat a truncated bounded owner as a verified artifact":
+        val root = _offline_stream_root()
+        val selected = _offline_stream_selection("a".repeat(64))
+        assert(file_write_bytes(root + "/objects/sha256/" + selected.artifact.sha256 + ".spk", [0u8]))
+        var source: RetainedFile = open_offline_registry_archive(root, selected, 18).unwrap()
+        val outcome = retained_file_read_at(source, 0u64, 18)
+        assert(source.close())
+        expect(outcome.is_err()).to_be(true)

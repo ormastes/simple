@@ -1,0 +1,41 @@
+# @req TESTDB-003
+use std.spec.{describe, it, expect, step}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestEventAtMicros, TestDefinitionDigest, TestBinaryDigest}
+use app.test_runner.nogc_sync_mut.trace_digests.{trace_events_for_recording, trace_digest_attempts, trace_digests_reset}
+
+fn worker_event(binary: text) -> TraceCaseEvent:
+    val facts = TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: binary)),
+        attempt_id: Some("attempt"), parameter_digest: Some("params"),
+        capture_completeness: Some("partial"), module_hits: ["worker"])
+    TraceCaseEvent(case_name: "case", phase: "finished", outcome: "passed", facts: Some(facts))
+
+describe "Recording worker facts":
+    val planned = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val worker = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    it "preserves child provenance without hashing recorder files":
+        trace_digests_reset()
+        val events = trace_events_for_recording([worker_event(worker)], planned).unwrap()
+        val facts = events[0].facts.unwrap()
+        expect(facts.binary_digest.unwrap().value).to_equal(worker)
+        expect(facts.definition_digest.unwrap().value).to_equal(planned)
+        expect(facts.attempt_id.unwrap()).to_equal("attempt")
+        expect(facts.parameter_digest.unwrap()).to_equal("params")
+        expect(facts.capture_completeness.unwrap()).to_equal("partial")
+        expect(facts.module_hits[0]).to_equal("worker")
+        expect(trace_digest_attempts().binary.value).to_equal(0)
+        expect(trace_digest_attempts().definition.value).to_equal(0)
+
+    it "keeps unknown identities absent for legacy runs":
+        val raw = TraceCaseEvent(case_name: "case", phase: "started", outcome: "not_finished")
+        val events = trace_events_for_recording([raw], "").unwrap()
+        val facts = events[0].facts.unwrap()
+        expect(facts.binary_digest.?).to_equal(false)
+        expect(facts.definition_digest.?).to_equal(false)
+
+    it "rejects malformed and inconsistent worker evidence":
+        val raw = TraceCaseEvent(case_name: "case", phase: "started", outcome: "not_finished",
+            facts: Some(TraceCaseFacts(definition_digest: Some(TestDefinitionDigest(value: worker)))))
+        expect(trace_events_for_recording([raw], planned).is_err()).to_equal(true)
+        expect(trace_events_for_recording([worker_event(worker), worker_event(planned)], planned).is_err()).to_equal(true)
+        expect(trace_events_for_recording([worker_event("x")], planned).is_err()).to_equal(true)

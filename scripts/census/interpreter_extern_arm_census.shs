@@ -1,0 +1,136 @@
+#!/bin/sh
+# Census: externs reachable from a spec set that the self-hosted HIR
+# interpreter has no arm for.
+#
+# An `extern fn` with no arm in interpreter_run_abi.spl runs its empty body in
+# the pure-Simple interpreter and returns nil; the failure shows up one call
+# later as a type error (unregistered_extern_silent_nil class). This lists
+# those externs for the `use` import closure of a set of specs.
+#
+# Usage:
+#   sh scripts/census/interpreter_extern_arm_census.shs [--list] [spec.spl ...]
+# With no spec arguments, the default set is the orchestrator/container/caret
+# specs: test/**/{*orchestrator*,oci*,caret*,pipeline_runner*,host_identity*}_spec.spl
+#
+# Output: one unbound extern name per line (with --list), then a verdict line:
+#   CENSUS — <s> spec(s), <m> module(s) in closure, <d> extern name(s) declared, <u> unbound
+#
+# Handled set (read statically from the interpreter source):
+#   * every quoted "rt_*" / "sys_*" / "spl_*" literal in backend/interpreter*.spl
+#   * every _builtin_tag_map key in interpreter_calls.spl (intercepted by name)
+#   * every `name == "<x>"` arm in interpreter_run_abi.spl (catches libc names such as getpid)
+#   * the prefix families dispatched by starts_with in interpreter_run_abi.spl
+#     (counted as fully handled although each helper returns None for a
+#     family member it does not know)
+# Known limits, stated rather than hidden:
+#   * Resolution covers `use std.*` (src/lib) and `use app.*` (src/app) only;
+#     `compiler.*` imports are not followed.
+#   * An arm that is gated on the declaring module still counts as handled for
+#     every module declaring that name.
+#   * An extern reached only through a std wrapper that lookup_builtin_tag
+#     intercepts by wrapper name (file_exists, env_get, ...) is safe in
+#     practice but is still listed; this is a declaration census, not a
+#     call-path trace.
+# Exit: 0 with a CENSUS line; 2 when nothing was scanned.
+
+set -eu
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+
+list=0
+if [ "${1:-}" = "--list" ]; then list=1; shift; fi
+
+wd=$(mktemp -d "${TMPDIR:-/tmp}/interp_extern_census.XXXXXX")
+trap 'rm -rf "$wd"' EXIT INT TERM
+
+if [ "$#" -gt 0 ]; then
+    for s in "$@"; do printf '%s\n' "$s"; done > "$wd/specs"
+else
+    find test -type f \( -name '*orchestrator*_spec.spl' -o -name 'oci*_spec.spl' \
+        -o -name 'caret*_spec.spl' -o -name 'pipeline_runner*_spec.spl' \
+        -o -name 'host_identity*_spec.spl' \) -print | sort > "$wd/specs"
+fi
+nspecs=$(wc -l < "$wd/specs" | tr -d ' ')
+if [ "$nspecs" -eq 0 ]; then
+    echo "ERROR — nothing was checked (no specs)"
+    exit 2
+fi
+
+# resolve <dotted module path> -> file, trying the full path then dropping one
+# trailing component (a `use std.a.b.sym` import names a symbol, not a module).
+resolve() {
+    _p=$1
+    case "$_p" in
+        std.*) _base=src/lib; _rest=${_p#std.} ;;
+        app.*) _base=src/app; _rest=${_p#app.} ;;
+        *) echo "$_p" >> "$wd/unresolved"; return 0 ;;
+    esac
+    _try=0
+    while [ "$_try" -lt 2 ] && [ -n "$_rest" ]; do
+        _rel=$(printf '%s' "$_rest" | tr '.' '/')
+        if [ -f "$_base/$_rel.spl" ]; then echo "$_base/$_rel.spl"; return 0; fi
+        if [ -f "$_base/$_rel/__init__.spl" ]; then echo "$_base/$_rel/__init__.spl"; return 0; fi
+        case "$_rest" in *.*) _rest=${_rest%.*} ;; *) _rest= ;; esac
+        _try=$((_try + 1))
+    done
+    return 0
+}
+
+cp "$wd/specs" "$wd/queue"
+: > "$wd/unresolved"
+: > "$wd/seen"
+while [ -s "$wd/queue" ]; do
+    : > "$wd/next"
+    while IFS= read -r f; do
+        grep -qxF "$f" "$wd/seen" && continue
+        [ -f "$f" ] || continue
+        echo "$f" >> "$wd/seen"
+        # `use X.{...}`, `use X.*`, `use X`, `export use X...`
+        sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}use[[:space:]]\{1,\}\([A-Za-z0-9_.]*\).*/\2/p' "$f" \
+            | sed 's/\.$//' | sort -u | while IFS= read -r m; do
+                r=$(resolve "$m")
+                if [ -n "$r" ]; then echo "$r"; fi
+            done >> "$wd/next"
+    done < "$wd/queue"
+    sort -u "$wd/next" > "$wd/queue"
+done
+nmods=$(wc -l < "$wd/seen" | tr -d ' ')
+
+xargs grep -hoE '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' < "$wd/seen" 2>/dev/null \
+    | sed -E 's/.*fn[[:space:]]+//' | sort -u > "$wd/declared" || true
+ndecl=$(wc -l < "$wd/declared" | tr -d ' ')
+if [ "$ndecl" -eq 0 ]; then
+    echo "ERROR — nothing was checked (0 extern declarations in closure)"
+    exit 2
+fi
+
+abi=src/compiler/70.backend/backend/interpreter_run_abi.spl
+calls=src/compiler/70.backend/backend/interpreter_calls.spl
+{
+    cat src/compiler/70.backend/backend/interpreter*.spl | grep -oE '"(rt|sys|spl)_[A-Za-z0-9_]*"' | tr -d '"'
+    grep -oE '_builtin_tag_map\["[A-Za-z0-9_]+"\]' "$calls" | sed -E 's/.*\["([^"]*)"\]/\1/'
+    grep -oE 'name == "[A-Za-z_][A-Za-z0-9_]*"' "$abi" | sed -E 's/.*"([^"]*)"/\1/'
+} | sort -u > "$wd/handled"
+grep -oE 'name\.starts_with\("(rt|sys|spl)_[A-Za-z0-9_]*"\)' "$abi" \
+    | sed -E 's/.*\("([^"]*)"\)/\1/' | sort -u > "$wd/prefixes"
+
+: > "$wd/unbound"
+while IFS= read -r n; do
+    grep -qxF "$n" "$wd/handled" && continue
+    hit=0
+    while IFS= read -r p; do
+        case "$n" in "$p"*) hit=1; break ;; esac
+    done < "$wd/prefixes"
+    [ "$hit" -eq 1 ] && continue
+    echo "$n" >> "$wd/unbound"
+done < "$wd/declared"
+nunb=$(wc -l < "$wd/unbound" | tr -d ' ')
+nunres=$(sort -u "$wd/unresolved" | wc -l | tr -d ' ')
+ior=src/lib/nogc_sync_mut/io_runtime.spl
+grep -oE '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' "$ior" \
+    | sed -E 's/.*fn[[:space:]]+//' | sort -u > "$wd/ior"
+nior=$(grep -cxFf "$wd/ior" "$wd/unbound" || true)
+
+if [ "$list" -eq 1 ]; then cat "$wd/unbound"; fi
+echo "CENSUS — $nspecs spec(s), $nmods module(s) in closure, $ndecl extern name(s) declared, $nunb unbound ($nior of them declared in io_runtime.spl); $nunres non-std/app use root(s) not followed"

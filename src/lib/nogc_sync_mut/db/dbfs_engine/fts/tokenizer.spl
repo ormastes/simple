@@ -1,0 +1,144 @@
+# FTS Tokenizer — converts text to lowercase tokens, filters stop words.
+# Non-ASCII input is NFC-normalized and case-folded with the shared UCD-17
+# tables (std.common.search.generated); CJK runs become overlapping bigrams.
+#
+# Exports: FtsToken, fts_tokenize, fts_tokenize_raw
+
+use std.io_runtime
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.common.search.generated.unicode_17_0_0.{unicode_is_token_code_point, unicode_normalize_nfc, unicode_default_lowercase}
+
+# ── Stop words ─────────────────────────────────────────────────────────────────
+
+val _STOP_WORDS: [text] = [
+    "a", "an", "the", "is", "are", "was", "were",
+    "in", "on", "at", "to", "for", "of",
+    "and", "or", "not", "with", "by", "from", "as",
+    "it", "this", "that", "be", "has", "have", "had",
+    "do", "does", "did", "will", "can", "could", "would", "should"
+]
+
+fn _is_stop_word(word: text) -> bool:
+    var i: i32 = 0
+    while i < _STOP_WORDS.len() as i32:
+        if _STOP_WORDS[i] == word:
+            return true
+        i = i + 1
+    false
+
+# ── Character helpers ──────────────────────────────────────────────────────────
+
+fn _is_alnum(ch: text) -> bool:
+    if ch == "a" or ch == "b" or ch == "c" or ch == "d" or ch == "e":
+        return true
+    if ch == "f" or ch == "g" or ch == "h" or ch == "i" or ch == "j":
+        return true
+    if ch == "k" or ch == "l" or ch == "m" or ch == "n" or ch == "o":
+        return true
+    if ch == "p" or ch == "q" or ch == "r" or ch == "s" or ch == "t":
+        return true
+    if ch == "u" or ch == "v" or ch == "w" or ch == "x" or ch == "y":
+        return true
+    if ch == "z":
+        return true
+    if ch == "0" or ch == "1" or ch == "2" or ch == "3" or ch == "4":
+        return true
+    if ch == "5" or ch == "6" or ch == "7" or ch == "8" or ch == "9":
+        return true
+    if ch == "_":
+        # Treat underscore as a word character, not a separator: splitting
+        # compound identifiers like "fresh_12" into "fresh" + "12" makes the
+        # shared "fresh" token OR-match every sibling row that also contains
+        # it, over-matching unrelated documents in BM25 search (see
+        # doc/08_tracking/bug/pure_db_fts5_incremental_mix_query_overmatch_2026-07-20.md).
+        return true
+    false
+
+# ── FtsToken ───────────────────────────────────────────────────────────────────
+
+struct FtsToken:
+    term: text
+    position: i64
+
+# ── Tokenize (raw — no stop-word filtering) ────────────────────────────────────
+
+fn _is_cjk(cp: i64) -> bool:
+    # Hiragana/Katakana, CJK Ext A, CJK Unified, Hangul syllables,
+    # CJK compatibility ideographs, supplementary ideograph planes.
+    (cp >= 0x3040 and cp <= 0x30FF) or (cp >= 0x3400 and cp <= 0x4DBF) or
+        (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0xAC00 and cp <= 0xD7AF) or
+        (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0x20000 and cp <= 0x3FFFF)
+
+fn _push_cjk_run(tokens: [text], run: [text]) -> [text]:
+    var out = tokens
+    if run.len() == 1:
+        out.push(run[0])
+    var j = 0
+    while j + 1 < run.len():
+        out.push(run[j] + run[j + 1])
+        j = j + 1
+    out
+
+fn _tokenize_unicode(input: text) -> [text]:
+    val norm = unicode_normalize_nfc(unicode_default_lowercase(unicode_normalize_nfc(input)))
+    val cps = text_codepoints(norm)
+    var tokens: [text] = []
+    var word: [text] = []
+    var run: [text] = []
+    var i = 0
+    while i <= cps.len():
+        var cp: i64 = -1
+        if i < cps.len():
+            cp = cps[i]
+        if cp >= 0 and _is_cjk(cp):
+            if word.len() > 0:
+                tokens.push(word.join(""))
+                word = []
+            run.push(char_from_codepoint(cp))
+        elif cp >= 0 and unicode_is_token_code_point(cp):
+            if run.len() > 0:
+                tokens = _push_cjk_run(tokens, run)
+                run = []
+            word.push(char_from_codepoint(cp))
+        else:
+            if word.len() > 0:
+                tokens.push(word.join(""))
+                word = []
+            if run.len() > 0:
+                tokens = _push_cjk_run(tokens, run)
+                run = []
+        i = i + 1
+    tokens
+
+fn fts_tokenize_raw(input: text) -> [text]:
+    for cp in text_codepoints(input):
+        if cp >= 128:
+            return _tokenize_unicode(input)
+    val lowered = input.to_lower()
+    var tokens: [text] = []
+    var current: text = ""
+    for ch in lowered.chars():
+        if _is_alnum(ch):
+            current = current + ch
+        else:
+            if current.len() > 0:
+                tokens.push(current)
+                current = ""
+    if current.len() > 0:
+        tokens.push(current)
+    tokens
+
+# ── Tokenize (with stop-word filtering + positions) ────────────────────────────
+
+fn fts_tokenize(input: text) -> [FtsToken]:
+    val raw = fts_tokenize_raw(input)
+    var result: [FtsToken] = []
+    var pos: i64 = 0
+    var i: i32 = 0
+    while i < raw.len() as i32:
+        val term = raw[i]
+        if not _is_stop_word(term):
+            result.push(FtsToken(term: term, position: pos))
+            pos = pos + 1
+        i = i + 1
+    result

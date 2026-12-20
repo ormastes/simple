@@ -1,0 +1,247 @@
+# @manual_section: primary
+# @req REQ-PROD-007
+"""
+# Robustness Fresh vs. Cached Admission Parity & Strict No-GC Borrow Gate
+
+**Feature ID:** #PROD-007
+**Category:** Compiler
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_1_0_production_readiness.md
+**Plan:** doc/03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md
+**Design:** doc/05_design/simple_1_0_production_readiness_design.md
+**Research:** N/A
+
+## Overview
+Verifies Gate 2 robustness policy visibility, fresh-versus-cached admission
+parity, and strict no-GC borrow-check preservation:
+1. Evaluates `extreme_public_api_active_v1()`, `extreme_public_api_warn_only_v1()`,
+   `extreme_public_api_denies_cached_admission_v1()`, and
+   `extreme_public_api_effective_profile_summary_v1()` across subprocess-isolated
+   environments (`SIMPLE_EXTREME_PUBLIC_API=1`, unset, and `=0` at
+   `SIMPLE_SAFETY_PROFILE=robust`, plus `=1` at `strict`).
+2. Confirms fresh publication denial (`decide_api_publication_v1`) agrees with
+   cached SMF (`driver_api_interpret.spl`) and native no-op
+   (`driver_orchestration.spl`) admission refusal so cached builds never bypass
+   an active `deny` rule.
+3. Confirms `src/compiler/80.driver/driver_pipeline_passes.spl` preserves
+   `NOGC-POLICY-002` rejection when `--no-borrow-check` is requested for
+   admitted strict no-GC modules.
+
+## Syntax
+```simple
+use compiler.common.api_publication_activation_v1.{
+    extreme_public_api_active_v1,
+    extreme_public_api_warn_only_v1,
+    extreme_public_api_denies_cached_admission_v1,
+    extreme_public_api_effective_profile_summary_v1
+}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+```
+
+## Operator workflow
+```bash
+SIMPLE_LIB=src bin/local/simple test test/03_system/compiler/robustness_cached_admission_parity_spec.spl
+```
+
+## Compatibility and limitations
+Spawns isolated child processes via `env` and `std.nogc_sync_mut.io.process_ops.process_run`
+to test environment-variable combinations without mutating the parent runner's
+process environment.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_exists, file_delete}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use compiler.common.api_publication_decision_v1.{
+    ApiPublicationDispositionV1,
+    api_publication_disposition_v1,
+    decide_api_publication_v1
+}
+use compiler.common.api_exposure_result_v1.{
+    ApiExposureVerdictV1,
+    ApiExposureFindingV1,
+    ApiCallableExposureV1,
+    ApiModuleExposureV1
+}
+use compiler.common.api_export_route_facts_v1.{
+    ApiExportJoinV1,
+    ApiExportRouteFactV1,
+    ApiExportRouteFactsV1
+}
+use compiler.common.api_signature_facts_v1.{ApiSignatureKindV1}
+use compiler.common.dependency.visibility.{Visibility}
+
+val PROBE_SCRIPT_PATH: text = "/tmp/simple_robustness_cached_admission_probe.spl"
+
+fn resolve_simple_binary() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    val bin_env = env_get("SIMPLE_BIN") ?? ""
+    if bin_env != "" and file_exists(bin_env):
+        return bin_env
+    if val Some(exe) = self_exe_path():
+        return exe
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    "bin/simple"
+
+fn activation_probe_source() -> text:
+    "use compiler.common.api_publication_activation_v1.{{extreme_public_api_active_v1, extreme_public_api_warn_only_v1, extreme_public_api_denies_cached_admission_v1, extreme_public_api_effective_profile_summary_v1}}\n" +
+    "fn main():\n" +
+    "    val active = extreme_public_api_active_v1()\n" +
+    "    val warn_only = extreme_public_api_warn_only_v1()\n" +
+    "    val denies_cache = extreme_public_api_denies_cached_admission_v1()\n" +
+    "    val summary = extreme_public_api_effective_profile_summary_v1()\n" +
+    "    print \"active={{active}}\"\n" +
+    "    print \"warn_only={{warn_only}}\"\n" +
+    "    print \"denies_cached_admission={{denies_cache}}\"\n" +
+    "    print \"summary={{summary}}\"\n"
+
+fn run_activation_probe(flag_mode: text, safety_profile: text) -> (text, i64):
+    file_write(PROBE_SCRIPT_PATH, activation_probe_source())
+    val simple_bin = resolve_simple_binary()
+    var env_args: [text] = [
+        "-u", "SIMPLE_EXTREME_PUBLIC_API",
+        "-u", "SIMPLE_SAFETY_PROFILE",
+        "SIMPLE_LIB=src",
+        "SIMPLE_SAFETY_PROFILE=" + safety_profile
+    ]
+    if flag_mode != "unset":
+        env_args.push("SIMPLE_EXTREME_PUBLIC_API=" + flag_mode)
+    env_args.push(simple_bin)
+    env_args.push("run")
+    env_args.push(PROBE_SCRIPT_PATH)
+    val (stdout, stderr, code) = process_run("env", env_args)
+    if file_exists(PROBE_SCRIPT_PATH):
+        file_delete(PROBE_SCRIPT_PATH)
+    (stdout + "\n" + stderr, code)
+
+fn violating_public_exposure(module_name: text, symbol: i64) -> Dict<text, ApiModuleExposureV1>:
+    val callables: [ApiCallableExposureV1] = [
+        ApiCallableExposureV1(0, symbol, module_name, "exported_flag", Visibility.Public, ApiExposureVerdictV1.Violates, 1, 0)
+    ]
+    val findings: [ApiExposureFindingV1] = [
+        ApiExposureFindingV1(0, ApiExposureVerdictV1.Violates, 1, ApiSignatureKindV1.Bool, [0, 1], [-1], "bare-builtin-exposed")
+    ]
+    val mod_exp = ApiModuleExposureV1(
+        module_name,
+        module_name + ".spl",
+        ApiExposureVerdictV1.Violates,
+        callables,
+        findings,
+        [],
+        false
+    )
+    {module_name: mod_exp}
+
+fn joined_public_routes(module_name: text, symbol: i64) -> ApiExportRouteFactsV1?:
+    val route = ApiExportRouteFactV1(
+        0,
+        module_name + ".spl",
+        module_name,
+        "exported_flag",
+        1,
+        module_name + ".spl",
+        module_name,
+        "exported_flag",
+        symbol,
+        Visibility.Public,
+        ApiExportJoinV1.Joined,
+        ""
+    )
+    Some(ApiExportRouteFactsV1(1, [route], [], false))
+
+describe "Robustness fresh vs cached admission parity and strict no-GC borrow gate":
+    context "subprocess-isolated activation and cached admission refusal matrix":
+        it "refuses cached admission when SIMPLE_EXTREME_PUBLIC_API=1 at robust profile":
+            step("Run isolated activation probe with SIMPLE_EXTREME_PUBLIC_API=1 and SIMPLE_SAFETY_PROFILE=robust")
+            val (out, code) = run_activation_probe("1", "robust")
+            expect(code).to_equal(0)
+
+            step("Verify active=true, warn_only=false, denies_cached_admission=true, and deny summary")
+            expect(out).to_contain("active=true")
+            expect(out).to_contain("warn_only=false")
+            expect(out).to_contain("denies_cached_admission=true")
+            expect(out).to_contain("summary=profile=robust flag=1 disposition=deny denies_cached_admission=true")
+
+        it "stays warn-only and permits cached admission when SIMPLE_EXTREME_PUBLIC_API is unset at robust profile":
+            step("Run isolated activation probe with SIMPLE_EXTREME_PUBLIC_API unset and SIMPLE_SAFETY_PROFILE=robust")
+            val (out, code) = run_activation_probe("unset", "robust")
+            expect(code).to_equal(0)
+
+            step("Verify active=true, warn_only=true, denies_cached_admission=false, and warn_only summary")
+            expect(out).to_contain("active=true")
+            expect(out).to_contain("warn_only=true")
+            expect(out).to_contain("denies_cached_admission=false")
+            expect(out).to_contain("summary=profile=robust flag=unset disposition=warn_only denies_cached_admission=false")
+
+        it "disables enforcement and permits cached admission when SIMPLE_EXTREME_PUBLIC_API=0 at robust profile":
+            step("Run isolated activation probe with SIMPLE_EXTREME_PUBLIC_API=0 and SIMPLE_SAFETY_PROFILE=robust")
+            val (out, code) = run_activation_probe("0", "robust")
+            expect(code).to_equal(0)
+
+            step("Verify active=false, warn_only=false, denies_cached_admission=false, and off summary")
+            expect(out).to_contain("active=false")
+            expect(out).to_contain("warn_only=false")
+            expect(out).to_contain("denies_cached_admission=false")
+            expect(out).to_contain("summary=profile=robust flag=0 disposition=off denies_cached_admission=false")
+
+        it "does not refuse cached admission when SIMPLE_EXTREME_PUBLIC_API=1 at non-denying strict profile":
+            step("Run isolated activation probe with SIMPLE_EXTREME_PUBLIC_API=1 and SIMPLE_SAFETY_PROFILE=strict")
+            val (out, code) = run_activation_probe("1", "strict")
+            expect(code).to_equal(0)
+
+            step("Verify active=true, warn_only=false, denies_cached_admission=false, and warn summary")
+            expect(out).to_contain("active=true")
+            expect(out).to_contain("warn_only=false")
+            expect(out).to_contain("denies_cached_admission=false")
+            expect(out).to_contain("summary=profile=strict flag=1 disposition=warn denies_cached_admission=false")
+
+    context "fresh compilation vs cached SMF and native no-op admission parity":
+        it "aligns fresh publication denial with cached SMF and native no-op admission gates":
+            step("Evaluate fresh publication decision for a violating exported root under robust modes")
+            val exposure = violating_public_exposure("parity_fixture", 11)
+            val routes = joined_public_routes("parity_fixture", 11)
+
+            val fresh_deny = decide_api_publication_v1(true, "robust", exposure, routes, nil, false)
+            expect(api_publication_disposition_v1("robust")).to_equal(ApiPublicationDispositionV1.Deny)
+            expect(fresh_deny.allowed).to_equal(false)
+            expect(fresh_deny.violating_roots).to_equal(1)
+
+            val fresh_warn = decide_api_publication_v1(true, "robust", exposure, routes, nil, true)
+            expect(fresh_warn.allowed).to_equal(true)
+            expect(fresh_warn.disposition).to_equal(ApiPublicationDispositionV1.Warn)
+
+            val fresh_off = decide_api_publication_v1(false, "robust", exposure, routes, nil, false)
+            expect(fresh_off.allowed).to_equal(true)
+            expect(fresh_off.unknown_reasons).to_contain("rule-inactive")
+
+            step("Confirm cached SMF admission in driver_api_interpret.spl refuses cache when predicate is true")
+            val interp_src = file_read("src/compiler/80.driver/driver_api_interpret.spl")
+            expect(interp_src).to_contain("extreme_public_api_denies_cached_admission_v1")
+            expect(interp_src).to_contain("not extreme_public_api_denies_cached_admission_v1()")
+            expect(interp_src).to_contain("try_load_smf_cached(path)")
+
+            step("Confirm native no-op admission in driver_orchestration.spl refuses cache when predicate is true")
+            val orch_src = file_read("src/compiler/80.driver/driver_orchestration.spl")
+            expect(orch_src).to_contain("extreme_public_api_denies_cached_admission_v1")
+            expect(orch_src).to_contain("not extreme_public_api_denies_cached_admission_v1()")
+            expect(orch_src).to_contain("native_noop_admit_v1")
+
+    context "strict no-GC mandatory borrow and ownership check gate":
+        it "rejects --no-borrow-check in driver_pipeline_passes.spl for admitted strict no-GC modules":
+            step("Inspect borrow_check() in src/compiler/80.driver/driver_pipeline_passes.spl")
+            val passes_src = file_read("src/compiler/80.driver/driver_pipeline_passes.spl")
+            expect(passes_src).to_contain("me borrow_check() -> bool:")
+            expect(passes_src).to_contain("if self.ctx.options.no_borrow_check:")
+            expect(passes_src).to_contain("if self.ctx.nogc_ownership_required:")
+
+            step("Confirm NOGC-POLICY-002 fatal error is recorded and borrow_check returns false")
+            expect(passes_src).to_contain("NOGC-POLICY-002: --no-borrow-check cannot disable mandatory ownership checking for admitted strict no-GC modules")
+            expect(passes_src).to_contain("return false")

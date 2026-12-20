@@ -1,0 +1,159 @@
+"""
+# MCP Read-Only Health and Incident Diagnostic Tools Specification
+
+**Requirements:** MCP-HEALTH-001 (execution_health, runtime_metrics, incident_list, incident_get, regression_status: read-only, absent-store unavailable, SDN/JSON formats, bounded/fail-closed)
+"""
+
+# @feature mcp_health_tools
+# tag: unit
+
+use std.spec.*
+use std.io_runtime.{is_dir, dir_create_all, dir_remove_all, file_write, time_now_unix_micros}
+use std.common.incident.model_v1.{
+    INCIDENT_SCHEMA_VERSION_V1,
+    IncidentCategory, IncidentSeverity, IncidentEvidenceQuality, IncidentStatus,
+    IncidentIdV1, OccurrenceIdV1, IncidentComponentV1, IncidentRuleV1,
+    IncidentMicrosV1, IncidentRecordV1
+}
+use std.common.incident.fingerprint_v1.{INCIDENT_FINGERPRINT_VERSION_V1, incident_fingerprint_v1}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceStoreV1}
+use std.database.bug.{Bug, BugSeverity, BugStatus, create_bug_database}
+use app.mcp.main_static_tools.{_mcp_static_tools_result, _mcp_probe_tool_count}
+use app.mcp.main_dispatch.{dispatch_tool}
+use app.mcp.main_lazy_health_tools.{
+    HealthToolBody, HealthToolErrorKind, HealthOutcomeStatusV1,
+    health_summary_parse_request, incident_list_parse_request, incident_get_parse_request,
+    execution_health_run, runtime_metrics_run, regression_status_run,
+    incident_list_run, incident_get_run
+}
+
+fn _tmp_dir(tag: text) -> text:
+    val dir = "build/tmp_mcp_health_{tag}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(dir)
+    dir
+
+fn _sample_occ(occ_id: text, cat: IncidentCategory, sev: IncidentSeverity, bug_id: text) -> IncidentRecordV1:
+    val comp = IncidentComponentV1(value: "runtime.watchdog")
+    val rule = IncidentRuleV1(value: "WATCH-01")
+    val fp = incident_fingerprint_v1(cat, comp, rule, "reap", "timeout exceeded", ["frame_x"])
+    IncidentRecordV1(
+        schema_version: INCIDENT_SCHEMA_VERSION_V1,
+        incident_id: IncidentIdV1(value: "inc-{occ_id}"),
+        occurrence_id: OccurrenceIdV1(value: occ_id),
+        fingerprint: fp,
+        fingerprint_version: INCIDENT_FINGERPRINT_VERSION_V1,
+        build_id: "b1",
+        source_revision: "rev1",
+        target_triple: "x86_64-linux",
+        runtime_family: "nogc_sync_mut",
+        requested_engine: "native",
+        actual_engine: "native",
+        provider: "aot",
+        component: comp,
+        rule: rule,
+        category: cat,
+        severity: sev,
+        status: IncidentStatus.Observed,
+        evidence_quality: IncidentEvidenceQuality.Complete,
+        observed_at: "2026-12-02T03:00:00Z",
+        monotonic_elapsed_us: IncidentMicrosV1(value: 2500),
+        exit_reason: "timeout",
+        last_stage: "reap",
+        summary: "timeout exceeded",
+        normalized_frames: ["frame_x"],
+        event_tail: ["start", "timeout"],
+        bug_id: bug_id
+    )
+
+describe "MCP health tool registration and schema":
+    it "advertises all 5 health tools with readOnlyHint=true and destructiveHint=false":
+        # @req MCP-HEALTH-001
+        step("Check static tools list and annotations")
+        val listing = _mcp_static_tools_result()
+        for name in ["execution_health", "runtime_metrics", "incident_list", "incident_get", "regression_status"]:
+            expect(listing).to_contain("\"name\":\"" + name + "\"")
+        expect(_mcp_probe_tool_count()).to_be_greater_than(185)
+
+describe "MCP health tool argument validation":
+    it "defaults to sdn and rejects invalid format, bad limit, and missing occurrence_id":
+        # @req MCP-HEALTH-001
+        step("Parse valid requests and invalid controls")
+        expect(health_summary_parse_request(HealthToolBody(value: "{\"arguments\":{}}")).is_ok()).to_equal(true)
+        expect(health_summary_parse_request(HealthToolBody(value: "{\"arguments\":{\"format\":\"yaml\"}}")).is_err()).to_equal(true)
+        expect(incident_list_parse_request(HealthToolBody(value: "{\"arguments\":{\"limit\":500}}")).is_err()).to_equal(true)
+        expect(incident_list_parse_request(HealthToolBody(value: "{\"arguments\":{\"category\":\"bogus\"}}")).is_err()).to_equal(true)
+        val missing = incident_get_parse_request(HealthToolBody(value: "{\"arguments\":{}}"))
+        expect(missing.is_err()).to_equal(true)
+        expect(missing.unwrap_err().kind == HealthToolErrorKind.MissingArgument).to_equal(true)
+        val traversal = incident_get_parse_request(HealthToolBody(value: "{\"arguments\":{\"occurrence_id\":\"../etc/passwd\"}}"))
+        expect(traversal.is_err()).to_equal(true)
+
+describe "MCP health tools absent-store and populated execution":
+    it "reports unavailable without creating directories when stores are absent":
+        # @req MCP-HEALTH-001
+        step("Run all 5 tools against nonexistent paths")
+        val base = _tmp_dir("absent")
+        val spool = base + "/spool"
+        val bug_db = base + "/bug_db.sdn"
+        val args = "\"spool_dir\":\"" + spool + "\",\"bug_db\":\"" + bug_db + "\""
+
+        val h = execution_health_run(health_summary_parse_request(HealthToolBody(value: "{\"arguments\":{" + args + "}}")).unwrap())
+        expect(h.status == HealthOutcomeStatusV1.Ok).to_equal(true)
+        expect(h.rendered).to_contain("unavailable")
+
+        val m = runtime_metrics_run(health_summary_parse_request(HealthToolBody(value: "{\"arguments\":{" + args + ",\"format\":\"json\"}}")).unwrap())
+        expect(m.rendered).to_contain("\"status\":\"unavailable\"")
+
+        val l = incident_list_run(incident_list_parse_request(HealthToolBody(value: "{\"arguments\":{" + args + "}}")).unwrap())
+        expect(l.rendered).to_contain("unavailable")
+
+        val g = incident_get_run(incident_get_parse_request(HealthToolBody(value: "{\"arguments\":{\"occurrence_id\":\"occ_1\"," + args + "}}")).unwrap())
+        expect(g.rendered).to_contain("unavailable")
+
+        val r = regression_status_run(health_summary_parse_request(HealthToolBody(value: "{\"arguments\":{" + args + "}}")).unwrap())
+        expect(r.rendered).to_contain("unavailable")
+
+        expect(is_dir(base)).to_equal(false)
+        expect(is_dir(spool)).to_equal(false)
+
+    it "dispatches populated stores in SDN and JSON and fails closed on corrupt bug_db":
+        # @req MCP-HEALTH-001
+        step("Populate scratch spool and bug database")
+        val base = _tmp_dir("live")
+        expect(dir_create_all(base)).to_equal(true)
+        val spool = base + "/spool"
+        val bug_db = base + "/bug_db.sdn"
+
+        var store = OccurrenceStoreV1.default_at(spool)
+        expect(store.write_occurrence(_sample_occ("occ_live_1", IncidentCategory.Timeout, IncidentSeverity.High, "bug_1")).is_ok()).to_equal(true)
+        expect(store.write_occurrence(_sample_occ("occ_live_2", IncidentCategory.Crash, IncidentSeverity.Critical, "")).is_ok()).to_equal(true)
+
+        var db = create_bug_database(bug_db)
+        expect(db.add_bug(Bug(
+            id: "bug_1", severity: BugSeverity.P1, status: BugStatus.Open, title: "Open P1",
+            description: ["d"], file: "src/a.spl", line: 1, reproducible_by: "test/a_spec.spl",
+            fix_strategy: [], investigation_log: [], created_at: "2026-12-02", updated_at: "2026-12-02", valid: true
+        ))).to_equal(true)
+        expect(db.save()).to_equal(true)
+
+        val d_health = dispatch_tool("1", "execution_health", "{\"arguments\":{\"spool_dir\":\"" + spool + "\",\"bug_db\":\"" + bug_db + "\"}}")
+        expect(d_health).to_contain("execution_health |")
+        expect(d_health).to_contain("spool+bug_db")
+
+        val d_list = dispatch_tool("2", "incident_list", "{\"arguments\":{\"spool_dir\":\"" + spool + "\",\"bug_db\":\"" + bug_db + "\",\"category\":\"crash\",\"format\":\"json\"}}")
+        expect(d_list).to_contain("occ_live_2")
+        expect(d_list.contains("occ_live_1")).to_equal(false)
+
+        val d_get = dispatch_tool("3", "incident_get", "{\"arguments\":{\"occurrence_id\":\"occ_live_1\",\"spool_dir\":\"" + spool + "\"}}")
+        expect(d_get).to_contain("occ_live_1")
+        expect(d_get).to_contain("bug_1")
+
+        val d_reg = dispatch_tool("4", "regression_status", "{\"arguments\":{\"spool_dir\":\"" + spool + "\",\"bug_db\":\"" + bug_db + "\",\"format\":\"json\"}}")
+        expect(d_reg).to_contain("open_p1")
+
+        step("Adverse: corrupt bug_db fails closed with isError=true")
+        expect(file_write(bug_db, "bugs |id, severity|\n    bad_row\n")).to_equal(true)
+        val d_corrupt = dispatch_tool("5", "regression_status", "{\"arguments\":{\"spool_dir\":\"" + spool + "\",\"bug_db\":\"" + bug_db + "\"}}")
+        expect(d_corrupt).to_contain("\"isError\":true")
+        expect(d_corrupt).to_contain("degraded")
+        val _rm = dir_remove_all(base)

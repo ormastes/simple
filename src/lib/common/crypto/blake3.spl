@@ -1,0 +1,468 @@
+# BLAKE3 (https://github.com/BLAKE3-team/BLAKE3-specs, section 2): hash, keyed
+# hash, key derivation, and extendable output for inputs of any length.
+#
+# Structure (spec 2.1-2.6): input is split into 1024-byte chunks of up to 16
+# 64-byte blocks. Each chunk is compressed into a chaining value (CV); CVs are
+# merged as a binary tree whose shape is driven by the trailing zeros of the
+# chunk count; the root node is compressed with the ROOT flag once per 64-byte
+# output block, counting output blocks from 0 (that counter is the XOF).
+#
+# There is ONE compression function (_b3_compress). It works on u32 words,
+# which wrap naturally. Array parameters are never mutated (W1006).
+#
+# Usage: use std.common.crypto.blake3.{blake3_hash, blake3_hash_xof,
+#            blake3_keyed_hash, blake3_derive_key, blake3_hex}
+# Legacy callers: blake3_bytes([u8]) -> [u8] and blake3_text(text) -> text.
+
+use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
+
+# ---------------------------------------------------------------------------
+# Domain separation flags (spec 2.1) and sizes
+# ---------------------------------------------------------------------------
+
+val _B3_CHUNK_START: u32 = 1u32
+val _B3_CHUNK_END: u32 = 2u32
+val _B3_PARENT: u32 = 4u32
+val _B3_ROOT: u32 = 8u32
+val _B3_KEYED_HASH: u32 = 16u32
+val _B3_DERIVE_KEY_CONTEXT: u32 = 32u32
+val _B3_DERIVE_KEY_MATERIAL: u32 = 64u32
+
+val _B3_BLOCK_LEN: i64 = 64
+val _B3_CHUNK_LEN: i64 = 1024
+
+# IV = SHA-256 IV (spec 2.2); the compression function inlines the same words.
+fn _b3_iv() -> [u32]:
+    [1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32,
+     1359893119u32, 2600822924u32, 528734635u32, 1541459225u32]
+
+# Little-endian u32 at byte offset `off` of `data`; bytes at or past `end` are 0.
+fn _b3_word_le(data: [u8], off: i64, end: i64) -> u32:
+    var w: u32 = 0u32
+    var k = 0
+    while k < 4:
+        if off + k < end:
+            w = w | (data[off + k].to_u32() << (8 * k).to_u32())
+        k = k + 1
+    w
+
+# 16 message words for the block at data[off .. off+len], zero padded.
+fn _b3_block_words(data: [u8], off: i64, len: i64) -> [u32]:
+    var m: [u32] = []
+    var i = 0
+    if len == 64:
+        while i < 16:
+            val o = off + 4 * i
+            m.push(data[o].to_u32() | (data[o + 1].to_u32() << 8u32) |
+                   (data[o + 2].to_u32() << 16u32) | (data[o + 3].to_u32() << 24u32))
+            i = i + 1
+        return m
+    while i < 16:
+        m.push(_b3_word_le(data, off + 4 * i, off + len))
+        i = i + 1
+    m
+
+# ---------------------------------------------------------------------------
+# The compression function (spec 2.2). Returns all 16 output words; the first
+# 8 are the new chaining value when not at the root. State and message words
+# are scalar locals (no per-call or per-round allocation); the message
+# permutation between rounds is a scalar re-binding.
+# ---------------------------------------------------------------------------
+
+fn _b3_compress(cv: [u32], block: [u32], counter: u64, block_len: u32, flags: u32) -> [u32]:
+    var v0: u32 = cv[0]
+    var v1: u32 = cv[1]
+    var v2: u32 = cv[2]
+    var v3: u32 = cv[3]
+    var v4: u32 = cv[4]
+    var v5: u32 = cv[5]
+    var v6: u32 = cv[6]
+    var v7: u32 = cv[7]
+    var v8: u32 = 1779033703u32
+    var v9: u32 = 3144134277u32
+    var v10: u32 = 1013904242u32
+    var v11: u32 = 2773480762u32
+    var v12: u32 = (counter & 0xFFFFFFFFu64).to_u32()
+    var v13: u32 = (counter >> 32u64).to_u32()
+    var v14: u32 = block_len
+    var v15: u32 = flags
+    var m0: u32 = block[0]
+    var m1: u32 = block[1]
+    var m2: u32 = block[2]
+    var m3: u32 = block[3]
+    var m4: u32 = block[4]
+    var m5: u32 = block[5]
+    var m6: u32 = block[6]
+    var m7: u32 = block[7]
+    var m8: u32 = block[8]
+    var m9: u32 = block[9]
+    var m10: u32 = block[10]
+    var m11: u32 = block[11]
+    var m12: u32 = block[12]
+    var m13: u32 = block[13]
+    var m14: u32 = block[14]
+    var m15: u32 = block[15]
+    var r = 0
+    while r < 7:
+        v0 = v0 + v4 + m0
+        v12 = ((v12 ^ v0) >> 16u32) | ((v12 ^ v0) << 16u32)
+        v8 = v8 + v12
+        v4 = ((v4 ^ v8) >> 12u32) | ((v4 ^ v8) << 20u32)
+        v0 = v0 + v4 + m1
+        v12 = ((v12 ^ v0) >> 8u32) | ((v12 ^ v0) << 24u32)
+        v8 = v8 + v12
+        v4 = ((v4 ^ v8) >> 7u32) | ((v4 ^ v8) << 25u32)
+        v1 = v1 + v5 + m2
+        v13 = ((v13 ^ v1) >> 16u32) | ((v13 ^ v1) << 16u32)
+        v9 = v9 + v13
+        v5 = ((v5 ^ v9) >> 12u32) | ((v5 ^ v9) << 20u32)
+        v1 = v1 + v5 + m3
+        v13 = ((v13 ^ v1) >> 8u32) | ((v13 ^ v1) << 24u32)
+        v9 = v9 + v13
+        v5 = ((v5 ^ v9) >> 7u32) | ((v5 ^ v9) << 25u32)
+        v2 = v2 + v6 + m4
+        v14 = ((v14 ^ v2) >> 16u32) | ((v14 ^ v2) << 16u32)
+        v10 = v10 + v14
+        v6 = ((v6 ^ v10) >> 12u32) | ((v6 ^ v10) << 20u32)
+        v2 = v2 + v6 + m5
+        v14 = ((v14 ^ v2) >> 8u32) | ((v14 ^ v2) << 24u32)
+        v10 = v10 + v14
+        v6 = ((v6 ^ v10) >> 7u32) | ((v6 ^ v10) << 25u32)
+        v3 = v3 + v7 + m6
+        v15 = ((v15 ^ v3) >> 16u32) | ((v15 ^ v3) << 16u32)
+        v11 = v11 + v15
+        v7 = ((v7 ^ v11) >> 12u32) | ((v7 ^ v11) << 20u32)
+        v3 = v3 + v7 + m7
+        v15 = ((v15 ^ v3) >> 8u32) | ((v15 ^ v3) << 24u32)
+        v11 = v11 + v15
+        v7 = ((v7 ^ v11) >> 7u32) | ((v7 ^ v11) << 25u32)
+        v0 = v0 + v5 + m8
+        v15 = ((v15 ^ v0) >> 16u32) | ((v15 ^ v0) << 16u32)
+        v10 = v10 + v15
+        v5 = ((v5 ^ v10) >> 12u32) | ((v5 ^ v10) << 20u32)
+        v0 = v0 + v5 + m9
+        v15 = ((v15 ^ v0) >> 8u32) | ((v15 ^ v0) << 24u32)
+        v10 = v10 + v15
+        v5 = ((v5 ^ v10) >> 7u32) | ((v5 ^ v10) << 25u32)
+        v1 = v1 + v6 + m10
+        v12 = ((v12 ^ v1) >> 16u32) | ((v12 ^ v1) << 16u32)
+        v11 = v11 + v12
+        v6 = ((v6 ^ v11) >> 12u32) | ((v6 ^ v11) << 20u32)
+        v1 = v1 + v6 + m11
+        v12 = ((v12 ^ v1) >> 8u32) | ((v12 ^ v1) << 24u32)
+        v11 = v11 + v12
+        v6 = ((v6 ^ v11) >> 7u32) | ((v6 ^ v11) << 25u32)
+        v2 = v2 + v7 + m12
+        v13 = ((v13 ^ v2) >> 16u32) | ((v13 ^ v2) << 16u32)
+        v8 = v8 + v13
+        v7 = ((v7 ^ v8) >> 12u32) | ((v7 ^ v8) << 20u32)
+        v2 = v2 + v7 + m13
+        v13 = ((v13 ^ v2) >> 8u32) | ((v13 ^ v2) << 24u32)
+        v8 = v8 + v13
+        v7 = ((v7 ^ v8) >> 7u32) | ((v7 ^ v8) << 25u32)
+        v3 = v3 + v4 + m14
+        v14 = ((v14 ^ v3) >> 16u32) | ((v14 ^ v3) << 16u32)
+        v9 = v9 + v14
+        v4 = ((v4 ^ v9) >> 12u32) | ((v4 ^ v9) << 20u32)
+        v3 = v3 + v4 + m15
+        v14 = ((v14 ^ v3) >> 8u32) | ((v14 ^ v3) << 24u32)
+        v9 = v9 + v14
+        v4 = ((v4 ^ v9) >> 7u32) | ((v4 ^ v9) << 25u32)
+        if r < 6:
+            val t0: u32 = m2
+            val t1: u32 = m6
+            val t2: u32 = m3
+            val t3: u32 = m10
+            val t4: u32 = m7
+            val t5: u32 = m0
+            val t6: u32 = m4
+            val t7: u32 = m13
+            val t8: u32 = m1
+            val t9: u32 = m11
+            val t10: u32 = m12
+            val t11: u32 = m5
+            val t12: u32 = m9
+            val t13: u32 = m14
+            val t14: u32 = m15
+            val t15: u32 = m8
+            m0 = t0
+            m1 = t1
+            m2 = t2
+            m3 = t3
+            m4 = t4
+            m5 = t5
+            m6 = t6
+            m7 = t7
+            m8 = t8
+            m9 = t9
+            m10 = t10
+            m11 = t11
+            m12 = t12
+            m13 = t13
+            m14 = t14
+            m15 = t15
+        r = r + 1
+    [v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15,
+     v8 ^ cv[0], v9 ^ cv[1], v10 ^ cv[2], v11 ^ cv[3], v12 ^ cv[4], v13 ^ cv[5], v14 ^ cv[6], v15 ^ cv[7]]
+
+# ---------------------------------------------------------------------------
+# Output nodes (spec 2.4/2.5): the inputs of a not-yet-run compression, packed
+# as 8 cv + 16 block words + [counter_lo, counter_hi, block_len, flags] so that
+# the same node can be compressed as an interior node (CV) or as the root.
+# ---------------------------------------------------------------------------
+
+fn _b3_node(cv: [u32], block: [u32], counter: u64, block_len: u32, flags: u32) -> [u32]:
+    var n: [u32] = []
+    var i = 0
+    while i < 8:
+        n.push(cv[i])
+        i = i + 1
+    i = 0
+    while i < 16:
+        n.push(block[i])
+        i = i + 1
+    n.push((counter & 0xFFFFFFFFu64).to_u32())
+    n.push((counter >> 32u64).to_u32())
+    n.push(block_len)
+    n.push(flags)
+    n
+
+fn _b3_node_run(n: [u32], counter: u64, extra_flags: u32) -> [u32]:
+    _b3_compress(n[0:8], n[8:24], counter, n[26], n[27] | extra_flags)
+
+fn _b3_node_cv(n: [u32]) -> [u32]:
+    val out = _b3_node_run(n, (n[24].to_u64()) | (n[25].to_u64() << 32u64), 0u32)
+    out[0:8]
+
+# Parent node over two child CVs (spec 2.4).
+fn _b3_parent(key: [u32], left: [u32], right: [u32], flags: u32) -> [u32]:
+    _b3_node(key, left + right, 0u64, 64u32, flags | _B3_PARENT)
+
+# Node for the last block of one chunk; earlier blocks are compressed into a CV
+# along the way (spec 2.3).
+fn _b3_chunk_node(key: [u32], data: [u8], off: i64, len: i64, counter: u64, flags: u32) -> [u32]:
+    var cv = key
+    var blocks = (len + _B3_BLOCK_LEN - 1) / _B3_BLOCK_LEN
+    if blocks == 0:
+        blocks = 1
+    var b = 0
+    while b < blocks - 1:
+        var f = flags
+        if b == 0:
+            f = f | _B3_CHUNK_START
+        val words = _b3_block_words(data, off + b * _B3_BLOCK_LEN, _B3_BLOCK_LEN)
+        cv = _b3_compress(cv, words, counter, 64u32, f)[0:8]
+        b = b + 1
+    var lf = flags | _B3_CHUNK_END
+    if b == 0:
+        lf = lf | _B3_CHUNK_START
+    val last_off = off + b * _B3_BLOCK_LEN
+    val last_len = len - b * _B3_BLOCK_LEN
+    _b3_node(cv, _b3_block_words(data, last_off, last_len), counter, last_len.to_u32(), lf)
+
+# ---------------------------------------------------------------------------
+# Tree + extendable output (spec 2.5, 2.6)
+# ---------------------------------------------------------------------------
+
+fn _b3_core(key: [u32], flags: u32, data: [u8], out_len: i64) -> [u8]:
+    var out: [u8] = []
+    if out_len <= 0:
+        return out
+    val n = data.len()
+    var nchunks = (n + _B3_CHUNK_LEN - 1) / _B3_CHUNK_LEN
+    if nchunks == 0:
+        nchunks = 1
+    # Left subtrees waiting for a right sibling; merge by trailing zeros of
+    # the number of chunks consumed so far.
+    var stack: [[u32]] = []
+    var i = 0
+    while i < nchunks - 1:
+        var cv = _b3_node_cv(_b3_chunk_node(key, data, i * _B3_CHUNK_LEN, _B3_CHUNK_LEN, i.to_u64(), flags))
+        var total = i + 1
+        while total % 2 == 0:
+            cv = _b3_node_cv(_b3_parent(key, stack.pop().unwrap(), cv, flags))
+            total = total / 2
+        stack.push(cv)
+        i = i + 1
+    val last_off = (nchunks - 1) * _B3_CHUNK_LEN
+    var node = _b3_chunk_node(key, data, last_off, n - last_off, (nchunks - 1).to_u64(), flags)
+    while stack.len() > 0:
+        node = _b3_parent(key, stack.pop().unwrap(), _b3_node_cv(node), flags)
+    var blk = 0
+    while out.len() < out_len:
+        val words = _b3_node_run(node, blk.to_u64(), _B3_ROOT)
+        var w = 0
+        while w < 16:
+            val x = words[w]
+            out.push((x & 255u32).to_u8())
+            out.push(((x >> 8u32) & 255u32).to_u8())
+            out.push(((x >> 16u32) & 255u32).to_u8())
+            out.push((x >> 24u32).to_u8())
+            w = w + 1
+        blk = blk + 1
+    out[0:out_len]
+
+fn _b3_key_words(key: [u8]) -> [u32]:
+    var w: [u32] = []
+    var i = 0
+    while i < 8:
+        w.push(_b3_word_le(key, 4 * i, 32))
+        i = i + 1
+    w
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+# 32-byte BLAKE3 digest.
+pub fn blake3_hash(data: [u8]) -> [u8]:
+    _b3_core(_b3_iv(), 0u32, data, 32)
+
+# Extendable output of `out_len` bytes (the first 32 equal blake3_hash).
+fn blake3_hash_xof(data: [u8], out_len: i64) -> [u8]:
+    _b3_core(_b3_iv(), 0u32, data, out_len)
+
+# Keyed hash; the key must be exactly 32 bytes, otherwise returns [] (fail closed).
+fn blake3_keyed_hash(key: [u8], data: [u8]) -> [u8]:
+    if key.len() != 32:
+        return []
+    _b3_core(_b3_key_words(key), _B3_KEYED_HASH, data, 32)
+
+# Key derivation: hash the context string, then use it as the key for the material.
+fn blake3_derive_key(context: text, material: [u8]) -> [u8]:
+    val ctx_key = _b3_core(_b3_iv(), _B3_DERIVE_KEY_CONTEXT, crypto_text_to_bytes(context), 32)
+    _b3_core(_b3_key_words(ctx_key), _B3_DERIVE_KEY_MATERIAL, material, 32)
+
+# Lowercase hex of a byte list.
+pub fn blake3_hex(data: [u8]) -> text:
+    bytes_to_hex(data)
+
+# Legacy API: 32-byte digest of a byte list.
+fn blake3_bytes(data: [u8]) -> [u8]:
+    blake3_hash(data)
+
+# Legacy API: 64-char lowercase hex digest of text.
+pub fn blake3_text(data: text) -> text:
+    bytes_to_hex(blake3_bytes(crypto_text_to_bytes(data)))
+
+# 64-char lowercase hex BLAKE3 digest of the UTF-8 bytes of `s`.
+fn blake3_hex_text(s: text) -> text:
+    blake3_hex(blake3_hash(crypto_text_to_bytes(s)))
+
+# As blake3_hex_text, with every CR (0x0D) removed first (CRLF == LF).
+pub fn blake3_hex_lf(s: text) -> text:
+    val raw = crypto_text_to_bytes(s)
+    var out: [u8] = []
+    var i = 0
+    while i < raw.len():
+        if raw[i] != 13:
+            out.push(raw[i])
+        i = i + 1
+    blake3_hex(blake3_hash(out))
+
+# ---------------------------------------------------------------------------
+# Incremental Streaming Hasher
+# ---------------------------------------------------------------------------
+
+pub struct Blake3Hasher:
+    key: [u32]
+    flags: u32
+    cv_stack: [[u32]]
+    chunk_cv: [u32]
+    chunk_counter: u64
+    chunk_blocks_compressed: i64
+    buf: [u8]
+    buf_len: i64
+
+    me reset():
+        self.cv_stack = []
+        self.chunk_cv = self.key
+        self.chunk_counter = 0u64
+        self.chunk_blocks_compressed = 0
+        var i = 0
+        while i < _B3_BLOCK_LEN:
+            self.buf[i] = 0u8
+            i = i + 1
+        self.buf_len = 0
+
+    me update(data: [u8]):
+        val n = data.len() as i64
+        var i = 0
+        while i < n:
+            if self.buf_len == _B3_BLOCK_LEN:
+                val block_words = _b3_block_words(self.buf, 0, _B3_BLOCK_LEN)
+                if self.chunk_blocks_compressed < 15:
+                    var bf = self.flags
+                    if self.chunk_blocks_compressed == 0:
+                        bf = bf | _B3_CHUNK_START
+                    self.chunk_cv = _b3_compress(self.chunk_cv, block_words, self.chunk_counter, 64u32, bf)[0:8]
+                    self.chunk_blocks_compressed = self.chunk_blocks_compressed + 1
+                else:
+                    val lf = self.flags | _B3_CHUNK_END
+                    var cv = _b3_compress(self.chunk_cv, block_words, self.chunk_counter, 64u32, lf)[0:8]
+                    self.chunk_counter = self.chunk_counter + 1u64
+                    var stack: [[u32]] = []
+                    var si = 0
+                    val slen = self.cv_stack.len() as i64
+                    while si < slen:
+                        stack.push(self.cv_stack[si])
+                        si = si + 1
+                    var total = self.chunk_counter
+                    while total % 2u64 == 0u64:
+                        val left = stack.pop().unwrap()
+                        cv = _b3_node_cv(_b3_parent(self.key, left, cv, self.flags))
+                        total = total / 2u64
+                    stack.push(cv)
+                    self.cv_stack = stack
+                    self.chunk_cv = self.key
+                    self.chunk_blocks_compressed = 0
+                self.buf_len = 0
+            var room = _B3_BLOCK_LEN - self.buf_len
+            if room > n - i:
+                room = n - i
+            var j = 0
+            while j < room:
+                self.buf[self.buf_len + j] = data[i + j]
+                j = j + 1
+            self.buf_len = self.buf_len + room
+            i = i + room
+
+    fn finalize() -> [u8]:
+        var lf = self.flags | _B3_CHUNK_END
+        if self.chunk_blocks_compressed == 0:
+            lf = lf | _B3_CHUNK_START
+        var node = _b3_node(
+            self.chunk_cv,
+            _b3_block_words(self.buf, 0, self.buf_len),
+            self.chunk_counter,
+            self.buf_len.to_u32(),
+            lf
+        )
+        var idx = (self.cv_stack.len() as i64) - 1
+        while idx >= 0:
+            node = _b3_parent(self.key, self.cv_stack[idx], _b3_node_cv(node), self.flags)
+            idx = idx - 1
+        val words = _b3_node_run(node, 0u64, _B3_ROOT)
+        var out: [u8] = []
+        var w = 0
+        while w < 8:
+            val x = words[w]
+            out.push((x & 255u32).to_u8())
+            out.push(((x >> 8u32) & 255u32).to_u8())
+            out.push(((x >> 16u32) & 255u32).to_u8())
+            out.push((x >> 24u32).to_u8())
+            w = w + 1
+        out
+
+pub fn blake3_hasher_new() -> Blake3Hasher:
+    val iv = _b3_iv()
+    Blake3Hasher(
+        key: iv,
+        flags: 0u32,
+        cv_stack: [],
+        chunk_cv: iv,
+        chunk_counter: 0u64,
+        chunk_blocks_compressed: 0,
+        buf: [0u8; 64],
+        buf_len: 0
+    )

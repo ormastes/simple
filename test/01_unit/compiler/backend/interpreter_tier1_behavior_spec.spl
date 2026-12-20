@@ -1,0 +1,150 @@
+# Behavioral regression spec for Tier 1 HIR interpreter fixes:
+# - integer dictionary keys (literal, lookup, assignment, compound assign,
+#   membership, `.get`, `.keys`, `for` iteration, NUL-prefixed string isolation,
+#   and clean diagnostic display)
+# - logical `and` / `or` short-circuiting
+# - `.length` alias on text and Array
+# - enum equality with tuple payloads
+# - `rt_text_to_bytes` and `rt_tls13_sha256` HIR interpreter ABI
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.common.config.{Logger}
+
+fn t1_run(src: text) -> text:
+    val module = parse_full_frontend(src, "t1_main.spl", "t1_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("t1_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "string:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.Bool(b))): "bool:" + b.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter Tier 1 behavioral fixes":
+    it "supports integer dictionary keys without colliding with text or NUL-prefixed text keys":
+        val src =
+            "fn main() -> text:\n" +
+            "    var d = {{1: \"one\", -5: \"neg\", 0: \"zero\", \"1\": \"str_one\", \"\": \"empty_str\", \"\\u0000int:1\": \"nul_int\", \"\\u0000str:1\": \"nul_str\"}}\n" +
+            "    d[2] = \"two\"\n" +
+            "    var counts = {{7: 10}}\n" +
+            "    counts[7] += 5\n" +
+            "    val g1 = d.get(1) ?? \"miss\"\n" +
+            "    val g2 = d.get(-5, \"miss\")\n" +
+            "    val g_miss = d.get(99, \"fallback\")\n" +
+            "    val has_neg = -5 in d\n" +
+            "    val no_99 = 99 not in d\n" +
+            "    val has_m = d.contains_key(0)\n" +
+            "    var key_sum = 0\n" +
+            "    var seen_str = 0\n" +
+            "    for k in d:\n" +
+            "        if k == 1 or k == -5 or k == 0 or k == 2:\n" +
+            "            key_sum = key_sum + k\n" +
+            "        elif k == \"1\" or k == \"\" or k == \"\\u0000int:1\" or k == \"\\u0000str:1\":\n" +
+            "            seen_str = seen_str + 1\n" +
+            "    \"{{d[1]}}|{{d[-5]}}|{{d[\"1\"]}}|{{d[\"\"]}}|{{d[\"\\u0000int:1\"]}}|{{d[\"\\u0000str:1\"]}}|{{counts[7]}}|{{g1}}|{{g2}}|{{g_miss}}|{{has_neg}}|{{no_99}}|{{has_m}}|{{key_sum}}|{{seen_str}}|{{d.keys().len()}}\"\n"
+        expect(t1_run(src)).to_equal("string:one|neg|str_one|empty_str|nul_int|nul_str|15|one|neg|fallback|true|true|true|-2|4|8")
+
+    it "formats integer dictionary keys cleanly in missing-key errors":
+        val miss_src =
+            "fn main() -> i64:\n" +
+            "    val d = {{1: 10}}\n" +
+            "    d[42]\n"
+        expect(t1_run(miss_src)).to_equal("error:dict key not found: 42")
+
+        val compound_miss_src =
+            "fn main() -> i64:\n" +
+            "    var d = {{1: 10}}\n" +
+            "    d[42] += 1\n" +
+            "    0\n"
+        expect(t1_run(compound_miss_src)).to_equal("error:no such key: 42")
+
+    it "short-circuits logical and/or before evaluating RHS":
+        val src =
+            "var hits = 0\n" +
+            "fn bump(res: bool) -> bool:\n" +
+            "    hits = hits + 1\n" +
+            "    res\n" +
+            "\n" +
+            "fn main() -> i64:\n" +
+            "    val a = false and bump(true)\n" +
+            "    val b = true or bump(false)\n" +
+            "    val c = true and bump(true)\n" +
+            "    val d = false or bump(false)\n" +
+            "    val bits = (if a: 1 else: 0) + (if b: 2 else: 0) + (if c: 4 else: 0) + (if d: 8 else: 0)\n" +
+            "    hits * 100 + bits\n"
+        expect(t1_run(src)).to_equal("int:206")
+
+    it "supports length alias on text and arrays and enum tuple payload equality":
+        val src =
+            "enum PairBox:\n" +
+            "    Pair(i64, text)\n" +
+            "    Empty\n" +
+            "\n" +
+            "fn main() -> i64:\n" +
+            "    val s = \"abcd\"\n" +
+            "    val xs = [10, 20, 30]\n" +
+            "    val eq1 = PairBox.Pair(3, \"ok\") == PairBox.Pair(3, \"ok\")\n" +
+            "    val eq2 = PairBox.Pair(3, \"ok\") == PairBox.Pair(4, \"ok\")\n" +
+            "    val eq3 = PairBox.Empty == PairBox.Empty\n" +
+            "    if eq1 and not eq2 and eq3:\n" +
+            "        s.length() + xs.length()\n" +
+            "    else:\n" +
+            "        -1\n"
+        expect(t1_run(src)).to_equal("int:7")
+
+    it "backs rt_text_to_bytes and rt_tls13_sha256 in interpreter_run_abi":
+        val bytes_res = interpreter_run_abi("rt_text_to_bytes", "lib.common.crypto.types", true, [Value.String("abc")], [])
+        expect(bytes_res.?).to_equal(true)
+        var ok_bytes = false
+        match bytes_res.unwrap():
+            case Ok(Value.Array(items)):
+                ok_bytes = items.len() == 3
+            case _: ()
+        expect(ok_bytes).to_equal(true)
+        val non_str_res = interpreter_run_abi("rt_text_to_bytes", "lib.common.crypto.types", true, [Value.Int(1)], [])
+        expect(non_str_res.?).to_equal(true)
+        var ok_empty = false
+        match non_str_res.unwrap():
+            case Ok(Value.Array(items)):
+                ok_empty = items.len() == 0
+            case _: ()
+        expect(ok_empty).to_equal(true)
+
+        val sha_input = Value.Array([Value.Int(97), Value.Int(98), Value.Int(99)])
+        val sha_res = interpreter_run_abi("rt_tls13_sha256", "std.common.crypto.sha256", true, [sha_input], [])
+        expect(sha_res.?).to_equal(true)
+        var sha_len = -1
+        var first_byte = -1
+        var last_byte = -1
+        match sha_res.unwrap():
+            case Ok(Value.Array(digest)):
+                sha_len = digest.len()
+                if digest.len() == 32:
+                    match digest[0]:
+                        case Value.Int(b0): first_byte = b0
+                        case _: ()
+                    match digest[31]:
+                        case Value.Int(b31): last_byte = b31
+                        case _: ()
+            case _: ()
+        # SHA-256("abc") = ba7816bf...15ad
+        expect(sha_len).to_equal(32)
+        expect(first_byte).to_equal(0xba)
+        expect(last_byte).to_equal(0xad)
+
+        val bad_sha = interpreter_run_abi("rt_tls13_sha256", "std.common.crypto.sha256", true, [Value.Array([Value.Int(256)])], [])
+        var bad_empty = false
+        match bad_sha.unwrap():
+            case Ok(Value.Array(items)): bad_empty = items.len() == 0
+            case _: ()
+        expect(bad_empty).to_equal(true)

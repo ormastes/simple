@@ -1,0 +1,98 @@
+"""
+## Purpose and audience
+
+Integration specification verifying multi-file `--lint-child-stats --jobs 1`
+chunk execution in `run_lint_command`, multi-file stats aggregation, and
+byte-identical stdout/exit-code parity between `--jobs 2` chunk fan-out and
+`--jobs 1` serial execution. Audience: CLI lint and parallel fan-out maintainers.
+"""
+# @cover src/app/io/cli_lint_commands.spl 80%
+# @req REQ-LINT-SCAN-001
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+use app.io.cli_ops.{cli_kernel_executable_path}
+use app.io.cli_lint_commands.{run_lint_command, cli_lint_parse_child_stats_v1}
+
+val CLEAN_SRC = "fn chunk_ok(x: i64) -> i64:\n    x + 1\n"
+val BAD_SRC = "fn bad_direct_db_write():\n    file_write(\"doc/08_tracking/bug/bug_db.sdn\", \"x\")\n"
+
+fn run_cli(args: [text]) -> (text, text, i64):
+    process_run_timeout(cli_kernel_executable_path(), args, 280000)
+
+describe "cli lint chunk fan-out integration":
+    it "runs multi-file --lint-child-stats --jobs 1 in-process and aggregates chunk counts":
+        # @req REQ-LINT-SCAN-001
+        val dir = "build/tmp_lint_chunk_int_{getpid()}"
+        dir_create_all(dir)
+        val f0 = "{dir}/c0.spl"
+        val f1 = "{dir}/c1.spl"
+        val f2 = "{dir}/c2.spl"
+        val bad = "{dir}/bad.spl"
+        file_write(f0, CLEAN_SRC)
+        file_write(f1, CLEAN_SRC)
+        file_write(f2, CLEAN_SRC)
+        file_write(bad, BAD_SRC)
+
+        step("Invoke run_lint_command in-process for a 3-file clean chunk")
+        val clean_rc = run_lint_command(["lint", "--lint-child-stats", "--jobs", "1", f0, f1, f2])
+        expect(clean_rc).to_equal(0)
+
+        step("Invoke run_lint_command in-process when 1 of 3 files has a lint violation")
+        val bad_rc = run_lint_command(["lint", "--lint-child-stats", "--jobs", "1", f0, bad, f2])
+        expect(bad_rc).to_equal(1)
+
+        step("Verify child-stats output reports completed_files == 3 for clean chunk")
+        val (so_clean, _e_clean, rc_clean) = run_cli(["lint", "--lint-child-stats", "--jobs", "1", f0, f1, f2])
+        val parsed_clean = cli_lint_parse_child_stats_v1(so_clean, rc_clean)
+        expect(parsed_clean.has_stats).to_equal(true)
+        expect(parsed_clean.completed_files).to_equal(3u32)
+        expect(parsed_clean.failed_files).to_equal(0)
+        expect(parsed_clean.not_linted_files).to_equal(0)
+        expect(parsed_clean.child_exit).to_equal(0)
+
+        step("Verify child-stats output aggregates error when 1 of 3 files has a violation")
+        val (so_bad, _e_bad, rc_bad) = run_cli(["lint", "--lint-child-stats", "--jobs", "1", f0, bad, f2])
+        val parsed_bad = cli_lint_parse_child_stats_v1(so_bad, rc_bad)
+        expect(parsed_bad.has_stats).to_equal(true)
+        expect(parsed_bad.completed_files).to_equal(3u32)
+        expect(parsed_bad.failed_files).to_equal(1)
+        expect(parsed_bad.error_files >= 1u32).to_equal(true)
+        expect(parsed_bad.child_exit).to_equal(1)
+
+        dir_remove_all(dir)
+
+    it "matches serial stdout order and exit code across chunked --jobs 2 runs":
+        # @req REQ-LINT-SCAN-001
+        val dir = "build/tmp_lint_chunk_parity_{getpid()}"
+        dir_create_all(dir)
+        val f0 = "{dir}/f0.spl"
+        val f1 = "{dir}/f1.spl"
+        val f2 = "{dir}/f2.spl"
+        val f3 = "{dir}/f3.spl"
+        val f4 = "{dir}/f4.spl"
+        file_write(f0, CLEAN_SRC)
+        file_write(f1, CLEAN_SRC)
+        file_write(f2, BAD_SRC)
+        file_write(f3, CLEAN_SRC)
+        file_write(f4, CLEAN_SRC)
+
+        step("Compare --jobs 1 vs --jobs 2 on 5 files with a mid-list violation in text mode")
+        val (so1, _e1, c1) = run_cli(["lint", f0, f1, f2, f3, f4, "--jobs", "1"])
+        val (so2, _e2, c2) = run_cli(["lint", f0, f1, f2, f3, f4, "--jobs", "2"])
+        expect(so2).to_equal(so1)
+        expect(c2).to_equal(c1)
+        expect(c1).to_equal(1)
+
+        step("Compare --jobs 1 vs --jobs 2 on 5 files in --json mode")
+        val (jso1, _je1, jc1) = run_cli(["lint", f0, f1, f2, f3, f4, "--json", "--jobs", "1"])
+        val (jso2, _je2, jc2) = run_cli(["lint", f0, f1, f2, f3, f4, "--json", "--jobs", "2"])
+        expect(jso2).to_equal(jso1)
+        expect(jc2).to_equal(jc1)
+        expect(jc1).to_equal(1)
+
+        dir_remove_all(dir)

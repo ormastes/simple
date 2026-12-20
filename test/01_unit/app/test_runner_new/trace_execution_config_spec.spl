@@ -1,0 +1,172 @@
+# @tag:in-development
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner.nogc_async_mut.test_runner_types.{TestExecutionMode, TestOptions}
+use app.test_runner_new.trace_execution_config.{capture_trace_execution_configuration}
+use std.common.traceability.execution_config.{validate_trace_execution_configuration}
+use std.common.traceability.envelope_types_v1.{TraceSeedStateV1, TraceFailFastV1, TraceParallelismV1}
+
+fn _capture_options() -> TestOptions:
+    var options = parse_test_args([
+        "--mode=interpreter", "--timeout=90", "--fail-fast", "--seed=123",
+        "--parallel", "--threads=4", "--no-cache"
+    ])
+    # Keep interpreter mode to exercise capture independently of CLI backend normalization.
+    options.native_backend = "llvm"
+    options
+
+describe "runner execution configuration capture":
+    it "copies supplied options and exact selected path membership without I/O":
+        val captured = capture_trace_execution_configuration(
+            _capture_options(), ["test/日本_spec.spl", "test/runner_spec.spl"],
+            "lane-native-parent", "shard-2-of-3", 1, 3)
+        match captured:
+            case Err(reason): fail("capture failed: {reason}")
+            case Ok(result):
+                expect(result.configuration.execution_mode).to_equal("interpreter")
+                expect(result.configuration.backend).to_equal("llvm")
+                expect(result.configuration.lane_id).to_equal("lane-native-parent")
+                expect(result.configuration.timeout_secs.value).to_equal(90)
+                expect(result.configuration.seed.value).to_equal(123)
+                expect(result.configuration.seed_set == TraceSeedStateV1.Set).to_equal(true)
+                expect(result.configuration.fail_fast == TraceFailFastV1.FailFast).to_equal(true)
+                expect(result.configuration.parallel == TraceParallelismV1.Parallel).to_equal(true)
+                expect(result.configuration.worker_count.value).to_equal(4)
+                expect(result.configuration.shard_index.value).to_equal(1)
+                expect(result.configuration.shard_count.value).to_equal(3)
+                expect(result.configuration.shard_membership[0]).to_equal("test/日本_spec.spl")
+                expect(result.configuration.shard_membership[1]).to_equal("test/runner_spec.spl")
+                expect(result.configuration_id.starts_with("sha256:")).to_equal(true)
+
+    it "retains unresolved runner behavior instead of admitting default options":
+        val captured = capture_trace_execution_configuration(
+            _capture_options(), ["test/a_spec.spl"], "lane-1", "shard-1", 0, 1)
+        match captured:
+            case Err(reason): fail("capture failed: {reason}")
+            case Ok(result):
+                expect(result.configuration.timeout_binding).to_equal("per_file_unresolved")
+                expect(result.configuration.cache_policy).to_equal("disabled")
+                expect(result.configuration.unresolved_fields.contains("effective_cache_policy")).to_equal(false)
+                expect(result.configuration.unresolved_fields).to_contain("effective_timeout_per_file")
+                expect(result.configuration.unresolved_fields).to_contain("feature_gate_disposition")
+                match validate_trace_execution_configuration(result.configuration):
+                    case Ok(_): fail("unresolved options were admitted")
+                    case Err(reason): expect(reason).to_contain("timeout")
+
+    it "binds the explicit cache bypass into the configuration identity":
+        var options = _capture_options()
+        expect(options.no_cache).to_equal(true)
+        val paths = ["test/a_spec.spl"]
+        val fresh = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        options.no_cache = false
+        val replayable = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(replayable.configuration.cache_policy).to_equal("unresolved")
+        expect(replayable.configuration.unresolved_fields).to_contain("effective_cache_policy")
+        expect(fresh.configuration_id == replayable.configuration_id).to_equal(false)
+        expect(validate_trace_execution_configuration(fresh.configuration).is_err()).to_equal(true)
+
+    it "marks unmodeled active filters as unsupported":
+        var options = _capture_options()
+        options.tag = "critical"
+        options.only_skipped = true
+        match capture_trace_execution_configuration(options, ["test/a_spec.spl"], "lane-1", "shard-1", 0, 1):
+            case Err(reason): fail("capture should preserve unsupported options: {reason}")
+            case Ok(result):
+                expect(result.configuration.unsupported_fields).to_contain("tag_filter")
+                expect(result.configuration.unsupported_fields).to_contain("only_skipped_filter")
+
+    it "rejects missing lane, empty paths, and duplicate selected paths":
+        match capture_trace_execution_configuration(_capture_options(), [], "lane-1", "shard-1", 0, 1):
+            case Ok(_): fail("empty path inventory was accepted")
+            case Err(reason): expect(reason).to_contain("selected paths")
+        match capture_trace_execution_configuration(_capture_options(), ["test/a_spec.spl"], "", "shard-1", 0, 1):
+            case Ok(_): fail("empty lane identity was accepted")
+            case Err(reason): expect(reason).to_contain("identity")
+        match capture_trace_execution_configuration(_capture_options(), ["test/a_spec.spl", "test/a_spec.spl"], "lane-1", "shard-1", 0, 1):
+            case Ok(_): fail("duplicate path inventory was accepted")
+            case Err(reason): expect(reason).to_contain("duplicate")
+
+    it "preserves composite mode as unsupported rather than flattening it":
+        var options = _capture_options()
+        options.mode = TestExecutionMode.Composite("jit(remote(linux))")
+        match capture_trace_execution_configuration(options, ["test/a_spec.spl"], "lane-1", "shard-1", 0, 1):
+            case Err(reason): fail("composite snapshot failed: {reason}")
+            case Ok(result):
+                expect(result.configuration.execution_mode).to_equal("composite:jit(remote(linux))")
+                expect(result.configuration.unsupported_fields).to_contain("composite_execution_mode")
+
+    it "keeps host-capped worker requests unresolved until admission":
+        var options = _capture_options()
+        val paths = ["test/a_spec.spl", "test/b_spec.spl"]
+        val parallel = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(parallel.configuration.worker_count.value).to_equal(4)
+        expect(parallel.configuration.unresolved_fields).to_contain("effective_worker_count")
+        options.sequential = true
+        val serial = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(serial.configuration.worker_count.value).to_equal(1)
+        expect(serial.configuration.unresolved_fields.contains("effective_worker_count")).to_equal(false)
+
+    it "distinguishes checkpoint resume from running the whole inventory":
+        var options = _capture_options()
+        options.sequential = true
+        val paths = ["test/a_spec.spl"]
+        val fresh = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        options.resume = true
+        val resumed = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(resumed.configuration.unsupported_fields).to_contain("checkpoint_resume")
+        expect(fresh.configuration_id == resumed.configuration_id).to_equal(false)
+
+fn _check_trace_option(flag: text, field: text,
+    args: [text] = ["--mode=native", "--native-backend=llvm", "--no-cache"]):
+    val paths = ["test/a_spec.spl"]
+    val base = parse_test_args(args)
+    val changed = parse_test_args(args + [flag])
+    val normal = capture_trace_execution_configuration(base, paths, "lane-1", "shard-1", 0, 1).unwrap()
+    val selected = capture_trace_execution_configuration(changed, paths, "lane-1", "shard-1", 0, 1).unwrap()
+    expect(normal.configuration.unsupported_fields.contains(field)).to_equal(false)
+    expect(selected.configuration.unsupported_fields).to_contain(field)
+    expect(normal.configuration_id == selected.configuration_id).to_equal(false)
+
+describe "Trace configuration for native worker overrides":
+    it "distinguishes explicit source roots from default resolution":
+        _check_trace_option("--native-source=src/lib", "native_source_roots")
+
+    it "distinguishes the selected library family from the default":
+        _check_trace_option("--library-mode=gc-sync-mut", "library_mode")
+
+    it "distinguishes instrumented execution from a normal build":
+        _check_trace_option("--coverage", "coverage")
+
+describe "Trace structured evidence policy":
+    it "distinguishes workers that require structured execution evidence":
+        _check_trace_option("--assert-ran", "assert_ran", ["--mode=interpreter", "--no-cache"])
+
+describe "Trace worker resource caps":
+    it "distinguishes different numeric memory and process caps":
+        val args = ["--mode=interpreter", "--no-cache"]
+        val paths = ["test/a_spec.spl"]
+        val base = parse_test_args(args + ["--max-mem=2", "--max-procs=3"])
+        val more_memory = parse_test_args(args + ["--max-mem=4", "--max-procs=3"])
+        val more_processes = parse_test_args(args + ["--max-mem=2", "--max-procs=5"])
+        val first = capture_trace_execution_configuration(base, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        val memory = capture_trace_execution_configuration(more_memory, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        val processes = capture_trace_execution_configuration(more_processes, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(first.configuration.unsupported_fields).to_contain("worker_max_memory_gib=2")
+        expect(first.configuration.unsupported_fields).to_contain("worker_max_processes=3")
+        expect(first.configuration_id == memory.configuration_id).to_equal(false)
+        expect(first.configuration_id == processes.configuration_id).to_equal(false)
+
+    it "ignores inactive caps but distinguishes disabled limits from active limits":
+        val paths = ["test/a_spec.spl"]
+        var options = parse_test_args(["--mode=interpreter", "--no-cache", "--max-mem=2", "--max-procs=3"])
+        val limited = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        options.no_limits = true
+        val disabled = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        options.max_mem_gb = 0
+        options.max_procs = 0
+        val zero_caps = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(disabled.configuration.unsupported_fields.contains("worker_max_memory_gib=2")).to_equal(false)
+        expect(disabled.configuration.unsupported_fields.contains("worker_max_processes=3")).to_equal(false)
+        expect(disabled.configuration_id).to_equal(zero_caps.configuration_id)
+        expect(disabled.configuration_id == limited.configuration_id).to_equal(false)

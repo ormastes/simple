@@ -1,0 +1,296 @@
+# @platform: windows
+# @cover src/app/pkg/registry_apply.spl 80%
+# codex-system-test
+# @req INSTALL-01 PERF-01
+# @manual_section Install and repeat an exact signed offline package
+# @user_facing
+# @evidence-display: links
+"""
+Explicit opt-in Windows AOT signed offline installation manual.
+
+## Overview
+
+Select this suite by its exact path; it fails when fixture configuration is absent.
+Independent fixtures come from test/fixtures/pkg/signed_registry.py plus original
+publisher bytes and independently calculated SHA-256 oracle values.
+An earlier Windows native run activated the package before its receipt lookup
+failed. Independent checks confirmed the payload and unchanged active pointer.
+This revised fixture requires a passing scenario receipt.
+
+## Examples
+
+Prepare a fresh fixture following the test plan, set its absolute path in
+`SIMPLE_PKG_SIGNED_FIXTURE_ROOT`, independently pin `SIMPLE_PKG_SIGNED_EXPECTED_SHA256`,
+and select only this suite under the fixture exclusion directory.
+
+**Requirements:** doc/03_plan/sys_test/package_manager_manual.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+use std.spec.*
+use std.spec.step
+use app.pkg.archive_active_state.{read_active_package_generation}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.sdn.{parse, SdnValue}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_environment_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded,
+    file_read_regular_no_follow_bounded_bytes, file_read_under_root_bytes}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.io_runtime.{dir_create_all, file_write, file_exists, cwd, getpid, time_now_unix_micros, thread_sleep}
+
+val MANUAL_ARTIFACT_ROOT = "build/test-artifacts/03_system/app/pkg/feature/package_manager_manual"
+
+# Same package_manual_cli selection contract as the main manual suite. Keep this
+# tiny helper local: importing another executable spec could register its cases.
+fn package_manual_cli() -> text:
+    val preview = env_get("SIMPLE_PACKAGE_CLI")
+    if preview != "":
+        return preview
+    env_get("SIMPLE_BINARY")
+
+# @inline
+fn prepare_signed_install_store() -> Result<text, text>:
+    val workspace = cwd().replace("\\", "/")
+    val root = "{workspace}/{MANUAL_ARTIFACT_ROOT}/signed-offline-{getpid()}-{time_now_unix_micros()}"
+    if not dir_create_all(root):
+        return Err("Cannot create a unique signed-install artifact directory")
+    Ok(root)
+
+# @inline
+fn signed_manual_text(record: SdnValue, field: text) -> text:
+    if val Some(value) = record.get(field):
+        match value:
+            case SdnValue.String(content): return content
+            case _: return ""
+    ""
+
+# @inline
+fn signed_manual_environment(root: text) -> [(text, text)]:
+    var environment: [(text, text)] = [
+        ("SIMPLE_USER_STORAGE_ROOT", "{root}/user-store"),
+        ("SIMPLE_WORKTREE_STORAGE_ROOT", "{root}/worktree-store")
+    ]
+    # Copy only host necessities; never mutate the test runner's environment.
+    for name in ["SystemRoot", "WINDIR", "PATH", "TEMP", "TMP"]:
+        val value = env_get(name)
+        if value != "":
+            environment.push((name, value))
+    environment
+
+# Windows test oracle for a long path. Pass the path as data, never as script text.
+fn signed_manual_pointer_mtime(root: text, path: text) -> Result<text, text>:
+    var environment = signed_manual_environment(root)
+    environment.push(("SIMPLE_TEST_PACKAGE_POINTER", path))
+    val command = "[Console]::WriteLine((Get-Item -LiteralPath $env:SIMPLE_TEST_PACKAGE_POINTER -ErrorAction Stop).LastWriteTimeUtc.Ticks)"
+    val system_root = env_get("SystemRoot")
+    if not is_absolute_path(system_root):
+        return Err("Windows SystemRoot is required for the timestamp oracle")
+    val powershell = "{system_root}/System32/WindowsPowerShell/v1.0/powershell.exe"
+    val result = process_run_bounded_environment_v1(powershell,
+        ["-NoProfile", "-NonInteractive", "-Command", command], environment, 10000, 4096)?
+    if result.limit_exceeded or result.exit_code != 0:
+        return Err("Cannot read long-path activation write time: " + result.stderr)
+    val ticks = result.stdout.trim()
+    if ticks == "" or ticks == "0":
+        return Err("Windows activation write time was unavailable")
+    for digit in ticks.chars():
+        if not "0123456789".contains(digit):
+            return Err("Windows activation write time was invalid")
+    Ok(ticks)
+
+# @inline
+fn signed_manual_record(root: text, expected_sha256: text) -> Result<SdnValue, text>:
+    if not is_absolute_path(root) or not dir_is_real_no_follow(root):
+        return Err("SIMPLE_PKG_SIGNED_FIXTURE_ROOT must name an existing absolute real directory")
+    if not sha256_lower_hex_valid(expected_sha256):
+        return Err("Require independent SIMPLE_PKG_SIGNED_EXPECTED_SHA256 pin")
+    val wire = file_read_under_root_bytes(root, "expected.sdn", 8192)?
+    val wire_digest = package_bytes_sha256(wire)?
+    if wire_digest != expected_sha256:
+        return Err("Signed manual expected.sdn differs from independent pin")
+    val source = file_read_regular_no_follow_bounded("{root}/expected.sdn", 8192)?
+    val source_digest = package_bytes_sha256(text_to_bytes_linear(source))?
+    if source_digest != expected_sha256:
+        return Err("Signed manual expected.sdn changed during read")
+    val record = match parse(source):
+        case Ok(value): value
+        case Err(_): return Err("Signed manual expected.sdn is not valid SDN")
+    if signed_manual_text(record, "schema") != "simple-package-signed-manual-fixture/1":
+        return Err("Signed manual expected.sdn has an unsupported fixture schema")
+    Ok(record)
+
+describe "Signed offline package installation manual":
+    # @manual: show
+    it "should activate an exact signed offline package and retain its pointer on a no-op repeat":
+        # @req INSTALL-01 PERF-01
+        val selected_fixture = env_get("SIMPLE_PKG_SIGNED_FIXTURE_ROOT")
+        if selected_fixture == "":
+            fail("Explicit signed offline suite requires an absolute SIMPLE_PKG_SIGNED_FIXTURE_ROOT")
+            return
+        val fixture = selected_fixture.replace("\\", "/")
+        step("Reject an absent or mismatched independent fixture pin before installation")
+        expect(signed_manual_record(fixture, "").is_err()).to_be(true)
+        expect(signed_manual_record(fixture, "0000000000000000000000000000000000000000000000000000000000000000").is_err()).to_be(true)
+        val oracle = match signed_manual_record(fixture, env_get("SIMPLE_PKG_SIGNED_EXPECTED_SHA256")):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val binary = package_manual_cli()
+        if binary == "" or not is_absolute_path(binary) or not file_exists(binary):
+            fail("Signed manual requires an explicit absolute native package client")
+            return
+        val digest = signed_manual_text(oracle, "archive_sha256")
+        val payload_digest = signed_manual_text(oracle, "payload_sha256")
+        val payload_path = signed_manual_text(oracle, "payload_relative_path")
+        val slot = signed_manual_text(oracle, "generation_slot")
+        val snapshot_digest = signed_manual_text(oracle, "snapshot_sha256")
+        val binding_digest = signed_manual_text(oracle, "binding_sha256")
+        val toolchain_digest = signed_manual_text(oracle, "toolchain_sha256")
+        if not sha256_lower_hex_valid(digest) or not sha256_lower_hex_valid(payload_digest) or not sha256_lower_hex_valid(slot) or payload_path != "lib/greeting/greeting.spl":
+            fail("Signed manual fixture must declare archive/payload SHA-256, a generation slot, and a relative payload path")
+            return
+        step("Check the independently generated signed fixture and expected payload")
+        val expected_payload = match file_read_regular_no_follow_bounded_bytes("{fixture}/expected-payload.bin", 65536):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val checked_expected = match package_bytes_sha256(expected_payload):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(checked_expected).to_equal(payload_digest)
+        if checked_expected != payload_digest:
+            return
+        val snapshot = "{fixture}/snapshot"
+        step("Check independently pinned trust binding, snapshot and toolchain bytes")
+        for (relative, pin) in [("snapshot/binding.sdn", binding_digest),
+                                ("snapshot/snapshot.sdn", snapshot_digest),
+                                ("toolchain-version.sdn", toolchain_digest)]:
+            if not sha256_lower_hex_valid(pin):
+                fail("Missing independently pinned fixture digest: {relative}")
+                return
+            val checked = match file_read_under_root_bytes(fixture, relative, 65536):
+                case Ok(value): value
+                case Err(message):
+                    fail(message)
+                    return
+            if package_bytes_sha256(checked) != Ok(pin):
+                fail("Fixture bytes differ from independent pin: {relative}")
+                return
+        val archive = match file_read_under_root_bytes(snapshot, "objects/sha256/{digest}.spk", 3145728):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val checked_archive = match package_bytes_sha256(archive):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(checked_archive).to_equal(digest)
+        if checked_archive != digest:
+            return
+        val root = match prepare_signed_install_store():
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        if not dir_create_all("{root}/user-store") or not dir_create_all("{root}/worktree-store"):
+            fail("Cannot create isolated signed-install stores")
+            return
+        val environment = signed_manual_environment(root)
+        val arguments = ["pkg", "install", "@ormastes/greeting@1.0.0", "--kind=library",
+            "--registry=simple.fixture", "--registry-binding={snapshot}/binding.sdn",
+            "--toolchain-version={fixture}/toolchain-version.sdn", "--registry-snapshot-dir={snapshot}"]
+        # @capture(exec)
+        step("Install the signed offline package into an empty isolated store")
+        val first = match process_run_bounded_environment_v1(binary, arguments, environment, 45000, 65536):
+            case Ok(value): value
+            case Err(message):
+                fail("Signed manual requires the supported Windows native child-environment provider: {message}")
+                return
+        expect(first.limit_exceeded).to_be(false)
+        expect(first.exit_code).to_equal(0)
+        if first.limit_exceeded or first.exit_code != 0:
+            fail(first.stdout + first.stderr)
+            return
+        expect(first.stdout).to_contain("activated")
+        expect(first.stdout).to_contain(digest)
+        if not file_write("{root}/install-output.sdn", first.stdout):
+            fail("Cannot retain signed-install command evidence")
+            return
+        step("Read the committed activation receipt and exact installed source bytes")
+        # The fixture independently computes the exact expected generation slot.
+        val parent = "{root}/user-store/packages/simple-pkg/registry-generations-v1/{slot}"
+        val pointer_path = "{parent}/active.sdn"
+        val active = match read_active_package_generation(parent, "simple.fixture", "@ormastes/greeting"):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(active.pointer.archive_sha256).to_equal(digest)
+        expect(active.pointer.version).to_equal("1.0.0")
+        expect(active.pointer.snapshot_sha256).to_equal(snapshot_digest)
+        val payload = match file_read_under_root_bytes(active.payload_root, payload_path, 65536):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(payload).to_equal(expected_payload)
+        expect(package_bytes_sha256(payload)).to_equal(Ok(payload_digest))
+        val pointer_before = match file_read_under_root_bytes(parent, "active.sdn", 8192):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val modified_before = match signed_manual_pointer_mtime(root, pointer_path):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        # Leave enough time for a replacement to change the observed write time.
+        thread_sleep(1100)
+        # @capture(exec)
+        step("Repeat the signed offline install without rewriting the active generation")
+        val repeated = match process_run_bounded_environment_v1(binary, arguments, environment, 45000, 65536):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(repeated.limit_exceeded).to_be(false)
+        expect(repeated.exit_code).to_equal(0)
+        if repeated.limit_exceeded or repeated.exit_code != 0:
+            fail(repeated.stdout + repeated.stderr)
+            return
+        expect(repeated.stdout).to_contain("already_active")
+        expect(repeated.stdout).to_contain(digest)
+        val pointer_after = match file_read_under_root_bytes(parent, "active.sdn", 8192):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(pointer_after).to_equal(pointer_before)
+        expect(signed_manual_pointer_mtime(root, pointer_path)).to_equal(Ok(modified_before))
+        val current = match read_active_package_generation(parent, "simple.fixture", "@ormastes/greeting"):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(current.pointer_sha256).to_equal(active.pointer_sha256)
+        expect(current.payload_root).to_equal(active.payload_root)
+        val repeated_payload = match file_read_under_root_bytes(current.payload_root, payload_path, 65536):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(repeated_payload).to_equal(expected_payload)
+        if not file_write("{root}/repeat-output.sdn", repeated.stdout):
+            fail("Cannot retain no-op command evidence")

@@ -1,0 +1,241 @@
+# Paired micro-benchmark for Web JS Engine, SimpleScript VM, and BrowserSession DOM/events
+use std.io_runtime.{time_now_unix_micros}
+use std.gc_async_mut.gpu.browser_js_host.{js_runtime_with_default_logger, js_to_string}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_text_content, be_dom_get_attr}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+
+fn _sort_i64(xs: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in xs:
+        out.push(v)
+    var i: i64 = 0
+    while i < out.len():
+        var j = i + 1
+        while j < out.len():
+            if out[j] < out[i]:
+                val tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            j = j + 1
+        i = i + 1
+    out
+
+fn _report_series(name: text, samples_us: [i64], check_ok: bool):
+    val sorted = _sort_i64(samples_us)
+    val n = sorted.len()
+    val p50 = if n > 0: sorted[n / 2] else: 0
+    val p95_idx = if n > 1: (n * 95) / 100 else: 0
+    val safe_p95_idx = if p95_idx >= n: n - 1 else: p95_idx
+    val p95 = if n > 0: sorted[safe_p95_idx] else: 0
+    var sum: i64 = 0
+    for s in sorted:
+        sum = sum + s
+    val avg = if n > 0: sum / n else: 0
+    print "BENCH|{name}|ok={check_ok}|avg_us={avg}|p50_us={p50}|p95_us={p95}|samples={sorted}"
+
+fn _route_for(session: BrowserSession, id_val: text) -> DomNodeRoute:
+    val gen = session.document_generation()
+    val node = be_dom_find_by_id(session.current_dom, id_val).unwrap()
+    DomNodeRoute(generation: gen, node_id: node.node_id)
+
+fn _bench_js_eval() -> (i64, bool):
+    val t0 = time_now_unix_micros()
+    var rt = js_runtime_with_default_logger("bench-js")
+    val code =
+        "function stepCalc(seed, n) {{ " +
+        "var acc = 0; var arr = []; " +
+        "for (var i = 0; i < n; i++) {{ " +
+        "var v = (i * 3 + seed) % 17; " +
+        "if (v > 5) {{ acc += v * 2 - 1; }} else {{ acc += v + 1; }} " +
+        "arr.push(v); }} " +
+        "var obj = {{ total: acc, tag: 'ok-' + String(arr.length) }}; " +
+        "return obj.tag + ':' + String(obj.total); }} " +
+        "var res = ''; " +
+        "for (var k = 0; k < 4; k++) {{ res = stepCalc(k + 1, 25); }} " +
+        "res;"
+    var ok = false
+    match rt.eval(code):
+        Ok(v):
+            ok = js_to_string(v).starts_with("ok-25:")
+        Err(_):
+            ok = false
+    val dt = time_now_unix_micros() - t0
+    (dt, ok)
+
+fn _bench_ss_eval() -> (i64, bool):
+    var cards = ""
+    var idx = 0
+    while idx < 20:
+        cards = cards + "<div id='item-{idx}' class='item'><span>Item {idx}</span></div>"
+        idx = idx + 1
+    val html = "<html><body><div id='win' style='left:10px;top:10px;'>Header</div><div id='out'>0</div><div id='wrap'>{cards}</div><button id='btn'>Go</button></body></html>"
+    val script =
+        "var counter = 0\n" +
+        "val out = document.getElementById(\"out\")\n" +
+        "val win = document.getElementById(\"win\")\n" +
+        "val btn = document.getElementById(\"btn\")\n" +
+        "var i = 0\n" +
+        "while i < 12:\n" +
+        "    counter = counter + (i * 2 + 1)\n" +
+        "    val x = 20 + i * 5\n" +
+        "    val y = 30 + i * 3\n" +
+        "    win.style.left = \"{{x}}px\"\n" +
+        "    win.style.top = \"{{y}}px\"\n" +
+        "    i += 1\n" +
+        "out.textContent = \"c={{counter}}\"\n" +
+        "btn.addEventListener(\"click\", fn(ev):\n" +
+        "    counter = counter + 10\n" +
+        "    out.textContent = \"c={{counter}}\"\n" +
+        ")\n"
+    val dom = html_tree_builder_build(html)
+    val t0 = time_now_unix_micros()
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(dom, true)
+    val r1 = vm.execute(script)
+    val btn_node = be_dom_find_by_id(vm.dom, "btn").unwrap()
+    var ci = 0
+    while ci < 5:
+        val _ = vm.dispatch_event("click", btn_node.node_id, [btn_node.node_id], true, 10, 10, 2, 2, "", "", "", false, false)
+        ci = ci + 1
+    val final_txt = be_dom_get_text_content(be_dom_find_by_id(vm.dom, "out").unwrap())
+    val ok = r1 and final_txt == "c=194"
+    val dt = time_now_unix_micros() - t0
+    (dt, ok)
+
+fn _bench_session_open_multi() -> (i64, bool):
+    var rows = ""
+    var i = 0
+    while i < 16:
+        rows = rows + "<div id='row-{i}' class='row'><span id='lbl-{i}'>Row {i}</span></div>"
+        i = i + 1
+    val html = "<html><body><div id='status'>init</div><div id='ss-out'>0</div>{rows}" +
+        "<script>var el = document.getElementById('status'); if (el) {{ el.textContent = 'js-ready'; }}</script>" +
+        "<script type='text/simple'>\nval s = document.getElementById(\"ss-out\")\ns.textContent = \"ss-ready\"\n</script>" +
+        "</body></html>"
+    val t0 = time_now_unix_micros()
+    var session = BrowserSession.new()
+    val res = session.open_html("https://bench.local/multi", html)
+    val ok = res.is_ok() and
+        be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "status").unwrap()) == "js-ready" and
+        be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "ss-out").unwrap()) == "ss-ready"
+    val dt = time_now_unix_micros() - t0
+    (dt, ok)
+
+fn _bench_session_drag_js() -> (i64, bool):
+    var cards = ""
+    var i = 0
+    while i < 12:
+        cards = cards + "<div id='card-{i}' class='card'>Card {i}</div>"
+        i = i + 1
+    val html = "<html><body><div id='win' style='position:absolute;left:20px;top:20px;'>Win</div><div id='cnt'>0</div><button id='btn'>Inc</button>{cards}" +
+        "<script>" +
+        "var n = 0; var dragging = false; var ox = 0; var oy = 0;" +
+        "var win = document.getElementById('win'); var cnt = document.getElementById('cnt'); var btn = document.getElementById('btn');" +
+        "btn.addEventListener('click', function() {{ n = n + 1; cnt.textContent = String(n); }});" +
+        "win.addEventListener('mousedown', function(e) {{ dragging = true; ox = e.clientX; oy = e.clientY; }});" +
+        "document.addEventListener('mousemove', function(e) {{ if (dragging) {{ win.style.left = String(20 + e.clientX - ox) + 'px'; win.style.top = String(20 + e.clientY - oy) + 'px'; }} }});" +
+        "document.addEventListener('mouseup', function(e) {{ dragging = false; }});" +
+        "</script></body></html>"
+    var session = BrowserSession.new()
+    val _ = session.open_html("https://bench.local/js-drag", html)
+    val btn_route = _route_for(session, "btn")
+    val win_route = _route_for(session, "win")
+    val t0 = time_now_unix_micros()
+    val _ = session.dispatch_dom_event_route_with_pointer(btn_route, "click", true, true, 10, 10, 10, 10, 10, 10, 2, 2, 0, 0, true)
+    val _ = session.dispatch_dom_event_route_with_pointer(win_route, "mousedown", true, true, 25, 25, 25, 25, 25, 25, 5, 5, 0, 1, true)
+    var step_i: i32 = 1
+    while step_i <= 8:
+        val _ = session.dispatch_dom_event_route_with_pointer(win_route, "mousemove", true, true, 25 + step_i * 5, 25 + step_i * 3, 25 + step_i * 5, 25 + step_i * 3, 25 + step_i * 5, 25 + step_i * 3, 5, 5, 0, 1, false)
+        step_i = step_i + 1
+    val _ = session.dispatch_dom_event_route_with_pointer(win_route, "mouseup", true, true, 65, 49, 65, 49, 65, 49, 5, 5, 0, 0, false)
+    val cnt_txt = be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "cnt").unwrap())
+    val win_style = be_dom_get_attr(be_dom_find_by_id(session.current_dom, "win").unwrap(), "style")
+    val ok = cnt_txt == "1" and win_style.contains("60px")
+    val dt = time_now_unix_micros() - t0
+    (dt, ok)
+
+fn _bench_session_drag_ss() -> (i64, bool):
+    var cards = ""
+    var i = 0
+    while i < 12:
+        cards = cards + "<div id='card-{i}' class='card'>Card {i}</div>"
+        i = i + 1
+    val html = "<html><body><div id='win' style='position:absolute;left:20px;top:20px;'>Win</div><div id='cnt'>0</div><button id='btn'>Inc</button>{cards}" +
+        "<script type='text/simple'>\n" +
+        "var n = 0\nvar dragging = 0\n" +
+        "val win = document.getElementById(\"win\")\nval cnt = document.getElementById(\"cnt\")\nval btn = document.getElementById(\"btn\")\n" +
+        "btn.addEventListener(\"click\", fn(e):\n    n = n + 1\n    cnt.textContent = \"{{n}}\"\n)\n" +
+        "win.addEventListener(\"mousedown\", fn(e):\n    dragging = 1\n)\n" +
+        "document.addEventListener(\"mousemove\", fn(e):\n    if dragging == 1:\n        val nx = e.clientX\n        val ny = e.clientY\n        win.style.left = \"{{nx}}px\"\n        win.style.top = \"{{ny}}px\"\n)\n" +
+        "document.addEventListener(\"mouseup\", fn(e):\n    dragging = 0\n)\n" +
+        "</script></body></html>"
+    var session = BrowserSession.new()
+    val _ = session.open_html("https://bench.local/ss-drag", html)
+    val btn_route = _route_for(session, "btn")
+    val win_route = _route_for(session, "win")
+    val t0 = time_now_unix_micros()
+    val _ = session.dispatch_dom_event_route_with_pointer(btn_route, "click", true, true, 10, 10, 10, 10, 10, 10, 2, 2, 0, 0, true)
+    val _ = session.dispatch_dom_event_route_with_pointer(win_route, "mousedown", true, true, 25, 25, 25, 25, 25, 25, 5, 5, 0, 1, true)
+    var step_i: i32 = 1
+    while step_i <= 8:
+        val _ = session.dispatch_dom_event_route_with_pointer(win_route, "mousemove", true, true, 25 + step_i * 5, 25 + step_i * 3, 25 + step_i * 5, 25 + step_i * 3, 25 + step_i * 5, 25 + step_i * 3, 5, 5, 0, 1, false)
+        step_i = step_i + 1
+    val _ = session.dispatch_dom_event_route_with_pointer(win_route, "mouseup", true, true, 65, 49, 65, 49, 65, 49, 5, 5, 0, 0, false)
+    val cnt_txt = be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "cnt").unwrap())
+    val win_style = be_dom_get_attr(be_dom_find_by_id(session.current_dom, "win").unwrap(), "style")
+    val ok = cnt_txt == "1" and win_style.contains("65px")
+    val dt = time_now_unix_micros() - t0
+    (dt, ok)
+
+fn main():
+    val iters = 3
+    var s_js: [i64] = []
+    var s_ss: [i64] = []
+    var s_open: [i64] = []
+    var s_drag_js: [i64] = []
+    var s_drag_ss: [i64] = []
+    var ok_js = true
+    var ok_ss = true
+    var ok_open = true
+    var ok_djs = true
+    var ok_dss = true
+
+    # Warmup once outside timing
+    val _ = _bench_js_eval()
+    val _ = _bench_ss_eval()
+
+    var i = 0
+    while i < iters:
+        val r1 = _bench_js_eval()
+        s_js.push(r1.0)
+        if not r1.1: ok_js = false
+
+        val r2 = _bench_ss_eval()
+        s_ss.push(r2.0)
+        if not r2.1: ok_ss = false
+
+        val r3 = _bench_session_open_multi()
+        s_open.push(r3.0)
+        if not r3.1: ok_open = false
+
+        val r4 = _bench_session_drag_js()
+        s_drag_js.push(r4.0)
+        if not r4.1: ok_djs = false
+
+        val r5 = _bench_session_drag_ss()
+        s_drag_ss.push(r5.0)
+        if not r5.1: ok_dss = false
+
+        i = i + 1
+
+    _report_series("js_eval_workload", s_js, ok_js)
+    _report_series("ss_eval_workload", s_ss, ok_ss)
+    _report_series("session_open_multi", s_open, ok_open)
+    _report_series("session_event_drag_js", s_drag_js, ok_djs)
+    _report_series("session_event_drag_ss", s_drag_ss, ok_dss)

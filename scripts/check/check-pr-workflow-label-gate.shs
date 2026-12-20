@@ -1,0 +1,415 @@
+#!/bin/sh
+# PR-path CI is required checks only (policy of 2026-09-27,
+# doc/07_guide/infra/vcs/pr_landing_timing_race.md): a workflow that listens
+# for `pull_request` / `pull_request_target` must listen for `types: [labeled]`
+# ONLY, and each of its jobs must state when it runs (the `ci:full` label, a
+# dedicated label, or dispatch only). The required workflows and a short
+# reviewed list of PR-only workflows are named in
+# pr_workflow_label_gate_exempt.txt.
+#
+# Why this guard exists (measured 2026-11-30): nothing enforced the policy, and
+# 13 workflows had drifted back to plain `pull_request`. Over 153 minutes their
+# PR-event jobs took 386 hosted runner-minutes and 152 of 485 job starts, while
+# the required `fast-gates` job (median 145 s of work) waited a median 1144 s
+# for a hosted runner.
+#
+# Checks, per workflow file with a PR trigger that is not exempt:
+#   1. the trigger is a mapping that carries `types: [labeled]` and no other
+#      type (an inline `on: pull_request` or `on: [push, pull_request]` cannot
+#      carry one and is an offender);
+#   2. no job runs for ANY label: every job has a job-level `if:` that reads
+#      the event (`ci:full`, `github.event...`, `github.head_ref`, `inputs.`)
+#      or is `false`, or it `needs:` a job (a job whose needed job is skipped
+#      is skipped too, unless it opts out with `always()`/`failure()`/
+#      `cancelled()` — such a job needs its own condition). This is a
+#      presence check: it does not prove the condition is the right one.
+# An exempt entry whose file is gone, has no PR trigger, or already complies
+# is STALE. It is named in the verdict but does not fail: the required job reads
+# scripts/check from the PR BASE (run-trusted-base-gate.shs), so a failing stale
+# entry would block the very PR that gates the workflow and drops the entry.
+#
+# Usage:
+#   sh check-pr-workflow-label-gate.shs [--root DIR] [--exempt FILE]
+#   sh check-pr-workflow-label-gate.shs --selftest
+#
+# Verdict (last line of stdout):
+#   PASS — <n> PR-triggered workflow(s) checked, <g> label-gated, <e> exempt, 0 ungated, <s> stale   exit 0
+#   FAIL — ... <u> ungated, <s> stale; ungated: <file (reason)> ...; stale exempt: ...          exit 1
+#   ERROR — nothing was checked (<reason>)                                                          exit 2
+# The selftest runs before every scan and is fatal.
+set -u
+
+ROOT=""
+EXEMPT=""
+SELFTEST_ONLY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--root needs a value)"; exit 2; }; ROOT=$2; shift 2 ;;
+        --exempt) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--exempt needs a value)"; exit 2; }; EXEMPT=$2; shift 2 ;;
+        --selftest) SELFTEST_ONLY=1; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+# Prints one line per workflow file: `<status>\t<basename>\t<reason>` where
+# status is none (no PR trigger), gated, or ungated.
+classify_workflow() {
+    awk -v name="$2" -v COND="ci:full|github[.]event|github[.]head_ref|inputs[.]|(^|[ \t])false([ \t]|$)" '
+    function finish_job() {
+        if (job == "") return
+        njobs++
+        if (job_ci) return
+        if (job_needs && !job_optout) return
+        if (bad_jobs != "") bad_jobs = bad_jobs ","
+        bad_jobs = bad_jobs job
+    }
+    { sub(/\r$/, "") }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    # top-level key
+    /^[^ \t]/ {
+        in_on = 0; in_pr = 0
+        if (in_jobs) { finish_job(); job = "" }
+        in_jobs = 0
+        if ($0 ~ /^("on"|on|\x27on\x27):/) {
+            rest = $0; sub(/^[^:]*:/, "", rest); sub(/#.*/, "", rest)
+            if (rest ~ /pull_request/) { has_pr = 1; inline = 1 }
+            in_on = 1
+        } else if ($0 ~ /^jobs:/) {
+            in_jobs = 1
+        }
+        next
+    }
+    in_on {
+        if ($0 ~ /^  [A-Za-z_]+:/) {
+            in_pr = 0
+            if ($0 ~ /^  pull_request(_target)?:/) {
+                has_pr = 1; in_pr = 1; ntrig++
+                rest = $0; sub(/^[^:]*:/, "", rest); sub(/#.*/, "", rest)
+                gsub(/[ \t]/, "", rest)
+                if (rest != "") inline = 1
+            }
+            next
+        }
+        if (in_pr && $0 ~ /^    types:/) {
+            v = $0; sub(/^    types:/, "", v); sub(/#.*/, "", v); gsub(/[ \t"\x27]/, "", v)
+            if (v == "[labeled]") ok_types++
+            else if (v == "") block_types = 1
+            else bad_types = 1
+            next
+        }
+        if (in_pr && block_types && $0 ~ /^      - /) {
+            v = $0; sub(/^      - /, "", v); sub(/#.*/, "", v); gsub(/[ \t"\x27]/, "", v)
+            if (v == "labeled" && !block_seen) { block_seen = 1; ok_types++ }
+            else bad_types = 1
+            next
+        }
+        if ($0 !~ /^      /) block_types = 0
+        next
+    }
+    in_jobs {
+        if ($0 ~ /^  [A-Za-z0-9_-]+:/) {
+            finish_job()
+            job = $0; sub(/^  /, "", job); sub(/:.*/, "", job)
+            job_ci = 0; job_needs = 0; job_optout = 0; in_if = 0
+            next
+        }
+        if ($0 ~ /^    [A-Za-z_-]+:/) {
+            in_if = 0
+            if ($0 ~ /^    if:/) {
+                in_if = 1
+                if ($0 ~ COND) job_ci = 1
+                if ($0 ~ /always\(\)|failure\(\)|cancelled\(\)/) job_optout = 1
+            } else if ($0 ~ /^    needs:/) {
+                job_needs = 1
+            }
+            next
+        }
+        # continuation lines of a folded/multi-line job-level `if:`
+        if (in_if && $0 ~ /^      /) {
+            if ($0 ~ COND) job_ci = 1
+            if ($0 ~ /always\(\)|failure\(\)|cancelled\(\)/) job_optout = 1
+        }
+        next
+    }
+    END {
+        if (in_jobs) finish_job()
+        if (!has_pr) { printf "none\t%s\t-\n", name; exit }
+        reason = ""
+        if (inline) reason = "inline pull_request trigger cannot carry types: [labeled]"
+        else if (bad_types) reason = "pull_request types is not exactly [labeled]"
+        else if (ok_types != ntrig) reason = "pull_request trigger has no types: [labeled]"
+        else if (njobs == 0) reason = "no job found under jobs:"
+        else if (bad_jobs != "") reason = "job(s) that run for any label: " bad_jobs
+        if (reason == "") printf "gated\t%s\t-\n", name
+        else printf "ungated\t%s\t%s\n", name, reason
+    }' "$1"
+}
+
+# scan <root> <exempt-file>; prints the verdict line, returns the exit code.
+scan() {
+    _root=$1; _exempt=$2
+    _wf="$_root/.github/workflows"
+    [ -d "$_wf" ] || { echo "ERROR — nothing was checked (no .github/workflows under $_root)"; return 2; }
+    [ -f "$_exempt" ] || { echo "ERROR — nothing was checked (exempt list $_exempt is missing)"; return 2; }
+    _tmp=$(mktemp -d "${TMPDIR:-/tmp}/pr-label-gate.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    : > "$_tmp/class"
+    _files=0
+    for _f in "$_wf"/*.yml "$_wf"/*.yaml; do
+        [ -f "$_f" ] || continue
+        _files=$((_files + 1))
+        classify_workflow "$_f" "$(basename "$_f")" >> "$_tmp/class" || {
+            rm -rf "$_tmp"; echo "ERROR — nothing was checked (could not read $_f)"; return 2; }
+    done
+    if [ "$_files" -eq 0 ] || [ "$(wc -l < "$_tmp/class" | tr -d ' ')" -ne "$_files" ]; then
+        rm -rf "$_tmp"; echo "ERROR — nothing was checked (0 workflow files classified under $_wf)"; return 2
+    fi
+    # exempt list: `<file> <reason...>`; `#` comments and blank lines ignored.
+    awk '!/^[ \t]*(#|$)/ { print $1 }' "$_exempt" | sort -u > "$_tmp/exempt"
+    _out=$(awk -F'\t' -v exf="$_tmp/exempt" '
+        FILENAME == exf { ex[$1] = 1; next }
+        { seen[$2] = $1 }
+        $1 == "none" { next }
+        { checked++ }
+        ($2 in ex) { if ($1 == "ungated") exempt++; next }
+        $1 == "gated" { gated++; next }
+        { ungated++; ul = ul " " $2 " (" $3 ");" }
+        END {
+            for (e in ex) {
+                if (!(e in seen)) { stale++; sl = sl " " e " (no such workflow);" }
+                else if (seen[e] == "none") { stale++; sl = sl " " e " (no PR trigger);" }
+                else if (seen[e] == "gated") { stale++; sl = sl " " e " (already label-gated);" }
+            }
+            printf "%d\t%d\t%d\t%d\t%d\t%s\t%s\n", checked, gated, exempt, ungated, stale, ul, sl
+        }' "$_tmp/exempt" "$_tmp/class")
+    rm -rf "$_tmp"
+    _checked=$(printf '%s' "$_out" | cut -f1); _gated=$(printf '%s' "$_out" | cut -f2)
+    _ex=$(printf '%s' "$_out" | cut -f3); _un=$(printf '%s' "$_out" | cut -f4)
+    _st=$(printf '%s' "$_out" | cut -f5)
+    case "$_checked" in ''|*[!0-9]*) echo "ERROR — nothing was checked (classifier produced no counts)"; return 2 ;; esac
+    if [ "$_checked" -eq 0 ]; then
+        echo "ERROR — nothing was checked (no PR-triggered workflow among $_files file(s))"; return 2
+    fi
+    if [ "$_un" -ne 0 ]; then
+        echo "FAIL — $_checked PR-triggered workflow(s) checked, $_gated label-gated, $_ex exempt, $_un ungated, $_st stale; ungated:$(printf '%s' "$_out" | cut -f6) stale exempt:$(printf '%s' "$_out" | cut -f7)"
+        return 1
+    fi
+    _note=""
+    [ "$_st" -eq 0 ] || _note="; stale exempt (remove):$(printf '%s' "$_out" | cut -f7)"
+    echo "PASS — $_checked PR-triggered workflow(s) checked, $_gated label-gated, $_ex exempt, 0 ungated, $_st stale$_note"
+    return 0
+}
+
+selftest() {
+    _st=$(mktemp -d "${TMPDIR:-/tmp}/pr-label-gate-st.XXXXXX") || { echo "selftest: mktemp failed"; return 1; }
+    _fail=0; _n=0
+    IFC="    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')"
+    # mk <case> <file> — body on stdin
+    mk() { mkdir -p "$_st/$1/.github/workflows"; cat > "$_st/$1/.github/workflows/$2"; }
+    ex() { mkdir -p "$_st/$1"; cat > "$_st/$1/exempt.txt"; }
+    # expect <case> <rc> <substring>
+    expect() {
+        _n=$((_n + 1))
+        _o=$(scan "$_st/$1" "$_st/$1/exempt.txt"); _rc=$?
+        if [ "$_rc" -ne "$2" ]; then echo "selftest $1: exit $_rc, want $2: $_o"; _fail=$((_fail + 1)); return; fi
+        case "$_o" in *"$3"*) ;; *) echo "selftest $1: verdict lacks '$3': $_o"; _fail=$((_fail + 1)) ;; esac
+    }
+
+    # 1. compliant: labeled trigger, gated job, dependent job, push-only sibling.
+    mk ok a.yml <<EOF
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [labeled]  # ci:full only
+    branches: [main]
+jobs:
+  plan:
+$IFC
+    runs-on: ubuntu-24.04
+  build:
+    needs: plan
+    runs-on: ubuntu-24.04
+EOF
+    mk ok pushonly.yml <<EOF
+on:
+  push:
+jobs:
+  j:
+    runs-on: ubuntu-24.04
+EOF
+    ex ok </dev/null
+    expect ok 0 "PASS — 1 PR-triggered workflow(s) checked, 1 label-gated, 0 exempt, 0 ungated, 0 stale"
+
+    # 2. the measured regression: plain pull_request with paths, no types.
+    mk plain heavy.yml <<EOF
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+jobs:
+  j:
+    runs-on: ubuntu-24.04
+EOF
+    ex plain </dev/null
+    expect plain 1 "heavy.yml (pull_request trigger has no types: [labeled])"
+
+    # 3. labeled trigger but a job with no ci:full condition (any label fires it).
+    mk nojobif w.yml <<EOF
+on:
+  pull_request:
+    types: [labeled]
+jobs:
+  j:
+    runs-on: ubuntu-24.04
+EOF
+    ex nojobif </dev/null
+    expect nojobif 1 "job(s) that run for any label: j"
+
+    # 4. extra event types next to labeled.
+    mk extra w.yml <<EOF
+on:
+  pull_request:
+    types: [opened, labeled, synchronize]
+jobs:
+  j:
+$IFC
+    runs-on: ubuntu-24.04
+EOF
+    ex extra </dev/null
+    expect extra 1 "pull_request types is not exactly [labeled]"
+
+    # 5. inline triggers cannot carry types.
+    mk inline w.yml <<EOF
+on: [push, pull_request]
+jobs:
+  j:
+$IFC
+    runs-on: ubuntu-24.04
+EOF
+    ex inline </dev/null
+    expect inline 1 "inline pull_request trigger"
+
+    # 6. pull_request_target is held to the same rule.
+    mk target w.yml <<EOF
+on:
+  pull_request_target:
+jobs:
+  j:
+    runs-on: ubuntu-24.04
+EOF
+    ex target </dev/null
+    expect target 1 "w.yml (pull_request trigger has no types: [labeled])"
+
+    # 7. an exempt ungated workflow passes and is counted as exempt.
+    mk exempt required.yml <<EOF
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  j:
+    runs-on: ubuntu-24.04
+EOF
+    ex exempt <<EOF
+# comment
+required.yml carries the required status context
+EOF
+    expect exempt 0 "PASS — 1 PR-triggered workflow(s) checked, 0 label-gated, 1 exempt, 0 ungated, 0 stale"
+
+    # 8. stale exempt entries are named, not failed: missing file, compliant file.
+    mk stale a.yml <<EOF
+on:
+  pull_request:
+    types: [labeled]
+jobs:
+  j:
+$IFC
+    runs-on: ubuntu-24.04
+EOF
+    ex stale <<EOF
+a.yml now compliant
+gone.yml deleted
+EOF
+    expect stale 0 "0 ungated, 2 stale; stale exempt (remove):"
+
+    # 9. a needs-job that opts out of skip propagation needs its own condition.
+    mk always w.yml <<EOF
+on:
+  pull_request:
+    types: [labeled]
+jobs:
+  a:
+$IFC
+    runs-on: ubuntu-24.04
+  report:
+    needs: a
+    if: always()
+    runs-on: ubuntu-24.04
+EOF
+    ex always </dev/null
+    expect always 1 "job(s) that run for any label: report"
+
+    # 10. block-list form of types, and a folded multi-line if.
+    mk block w.yml <<EOF
+on:
+  pull_request:
+    types:
+      - labeled
+jobs:
+  j:
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'ci:full')
+    runs-on: ubuntu-24.04
+EOF
+    ex block </dev/null
+    expect block 0 "1 label-gated"
+
+    # 11. block-list with a second type is not labeled-only.
+    mk block2 w.yml <<EOF
+on:
+  pull_request:
+    types:
+      - labeled
+      - synchronize
+jobs:
+  j:
+$IFC
+    runs-on: ubuntu-24.04
+EOF
+    ex block2 </dev/null
+    expect block2 1 "pull_request types is not exactly [labeled]"
+
+    # 12. nothing to check is ERROR, never a pass.
+    mkdir -p "$_st/empty/.github/workflows"; ex empty </dev/null
+    expect empty 2 "ERROR — nothing was checked"
+    mk nopr w.yml <<EOF
+on:
+  push:
+jobs:
+  j:
+    runs-on: ubuntu-24.04
+EOF
+    ex nopr </dev/null
+    expect nopr 2 "ERROR — nothing was checked (no PR-triggered workflow"
+    mkdir -p "$_st/noexempt/.github/workflows"; cp "$_st/ok/.github/workflows/a.yml" "$_st/noexempt/.github/workflows/"
+    expect noexempt 2 "exempt list"
+
+    rm -rf "$_st"
+    if [ "$_fail" -ne 0 ]; then
+        echo "selftest FAIL — $_n fixture(s), $_fail failure(s)"
+        return 1
+    fi
+    echo "selftest PASS — $_n fixture(s)"
+    return 0
+}
+
+selftest || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+[ "$SELFTEST_ONLY" -eq 0 ] || exit 0
+
+if [ -z "$ROOT" ]; then
+    ROOT=$(cd "$(dirname "$0")/../.." && pwd) || { echo "ERROR — nothing was checked (cannot resolve the repo root)"; exit 2; }
+fi
+[ -n "$EXEMPT" ] || EXEMPT="$ROOT/scripts/check/pr_workflow_label_gate_exempt.txt"
+scan "$ROOT" "$EXEMPT"
+exit $?

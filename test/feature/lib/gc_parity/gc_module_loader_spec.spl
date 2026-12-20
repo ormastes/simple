@@ -1,0 +1,110 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-FEATURE
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+"""
+# GC-Mode Module Resolution
+
+**Feature IDs:** N/A
+**Category:** Infrastructure
+**Difficulty:** 4/5
+**Status:** Implemented
+**Requirements:** N/A
+**Plan:** N/A
+**Design:** N/A
+**Research:** N/A
+
+## Overview
+
+Verifies that the module loader resolves modules from the correct
+variant directories. Tests that common/ modules are accessible
+and that the fallback chain works after migration.
+"""
+
+use std.spec.step
+
+use std.spec
+use std.gc_sync_mut.gc.{GcConfig}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_walk}
+
+# Returns the number of `*.spl` files under `dir`, or -1 if `dir` does not
+# exist. A missing directory must never read as "zero files, therefore fine" —
+# a vanished tree has to fail differently from a merely small one.
+fn _spl_file_count(dir: text) -> i64:
+    if not is_dir(dir):
+        return -1
+    var count = 0
+    for path in dir_walk(dir):
+        if path.ends_with(".spl"):
+            count = count + 1
+    count
+
+# ============================================================================
+# Module Resolution Verification
+# ============================================================================
+
+describe "Module Resolution Fallback":
+    # @manual scenario evidence
+    """
+    ## Fallback Chain
+
+    Modules in common/ should be accessible from any variant context.
+    Modules migrated from nogc_sync_mut to common/ must still resolve.
+    """
+
+    context "when importing array utilities from common":
+        """
+        ### Migrated Module Access
+
+        array.spl was moved from nogc_sync_mut to common/.
+        It should still be importable via the standard path.
+        """
+
+        it "accesses array utilities after migration":
+            # @req REQ-SSPEC-FEATURE
+            step("accesses array utilities after migration")
+            """
+            Basic array operations should work after migration.
+            """
+            val items = [3, 1, 2]
+            expect(items[0]).to_equal(3)
+            expect(items.len()).to_equal(3)
+
+    context "when verifying the realized sync GC family":
+        """
+        ### Realized Variant Directory
+
+        gc_sync_mut/ is a realized runtime-family directory, resolved through
+        `std` from `src/lib/` the same way every other variant family is.
+        This gate used to assert the directory's ABSENCE (a "not yet
+        designed" stub fence); the tree outgrew that fence long ago
+        (866+ `.spl` files under `src/lib/gc_sync_mut`), so the gate now
+        checks the invariant that actually matters: the family is real
+        source, not an empty placeholder, and it is importable through
+        `std` (which resolves directly from `src/lib/`).
+        """
+
+        it "exposes gc_sync_mut as a realized variant family":
+            # @req REQ-SSPEC-FEATURE
+            step("exposes gc_sync_mut as a realized variant family")
+            """
+            The family must contain substantially more than a handful of
+            placeholder files. `_spl_file_count` returns -1 for a missing
+            directory, so a vanished tree can never read as "empty but
+            fine".
+            """
+            val lib_count = _spl_file_count("src/lib/gc_sync_mut")
+            expect(lib_count > 100).to_equal(true)
+
+        it "resolves gc_sync_mut through std directly from src/lib":
+            # @req REQ-SSPEC-FEATURE
+            step("resolves gc_sync_mut through std directly from src/lib")
+            """
+            `use std.X` resolves from `src/lib/` (the old `src/std/` mirror
+            was consolidated away by aeb9856b234). The family must be
+            importable through `std`, and no stale `src/std/` mirror may
+            exist to shadow the real source.
+            """
+            val cfg = GcConfig.default()
+            expect(cfg.young_size).to_equal(1024 * 1024)
+            expect(_spl_file_count("src/std/gc_sync_mut")).to_equal(-1)

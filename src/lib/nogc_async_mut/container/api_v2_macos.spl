@@ -1,0 +1,315 @@
+# Helper module split from api_v2.spl so api_v2.spl stays below 800 lines.
+# Owns shared request/scope/observation validation helpers and macOS Seatbelt
+# owner-open and receipt validation without circular dependency on api_v2.spl.
+
+use std.common.contracts.container.execution_v2.*
+use std.common.contracts.container.execution_configuration_v1.{
+    ContainerExecutionConfigurationObservationV1, container_execution_configuration_decode_v1}
+use std.common.contracts.container.execution_input_configuration_v1.{
+    ContainerExecutionInputConfigurationObservationV1, container_execution_input_configuration_decode_v1}
+use std.common.contracts.container.execution_stats_v1.{
+    ContainerExecutionStatsObservationV1, container_execution_stats_observation_validate_v1}
+use std.common.contracts.container.execution_evidence_v2.{
+    ContainerAbsenceReceiptV2, ContainerExecutionUserReceiptV2,
+    container_absence_receipt_encode_v2, container_execution_user_receipt_encode_v2}
+use std.common.contracts.container.runtime_v1.{
+    RuntimeIdentityV1, RuntimeIntentV1}
+use std.common.contracts.container.backend_identity_v1.*
+use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
+use std.common.string_core.str_len
+use std.nogc_async_mut.container.observation_v2.container_observation_validate_v2
+use std.nogc_async_mut.container.providers.macos.seatbelt_provider_v1.{
+    MacOsSeatbeltAdapterV1, MACOS_SEATBELT_BACKEND_V1, MACOS_SEATBELT_ENGINE_V1}
+
+# reason: split from api_v2.spl (#![allow(primitive_api)]); returns container text validity flag
+@allow(primitive_api)
+pub fn container_api_text_v2(value: text) -> bool:
+    str_len(value) > 0 and str_len(value) <= 4096 and not value.contains("\0") and
+        not value.contains("\n") and not value.contains("\r") and not value.contains("\t")
+
+# reason: split from api_v2.spl (#![allow(primitive_api)]); returns host scope validity flag
+@allow(primitive_api)
+pub fn container_api_scope_v2(scope: ContainerHostScopeV2) -> bool:
+    container_scope_fence_id_v2(scope).is_ok()
+
+# reason: split from api_v2.spl (#![allow(primitive_api)]); validates host observation against scope and pin
+@allow(primitive_api)
+pub fn container_api_open_observation_v2(backend: text, scope: ContainerHostScopeV2,
+        pin: text, observed: ContainerHostObservationV2) -> Result<bool, text>:
+    val valid = container_observation_validate_v2(backend, observed)?
+    val caller_scope = backend == CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1 and
+        observed.continuity_assurance == "caller-scope-v1" and scope.continuity_mode == "caller-scope-v1"
+    if observed.continuity_assurance != "native-boot-incarnation-v1" and not caller_scope:
+        return Err("container-api-continuity-unproven")
+    if observed.native_machine_id != scope.native_machine_id or observed.native_boot_id != scope.boot_id or
+            observed.provider_identity_digest != pin:
+        return Err("container-api-open-observation-mismatch")
+    Ok(true)
+
+# reason: validates Seatbelt host observation against scope and pin across provider boundary
+@allow(primitive_api)
+pub fn macos_seatbelt_open_observation_v2(scope: ContainerHostScopeV2,
+        pin: text, observed: ContainerHostObservationV2) -> Result<bool, text>:
+    if observed.backend != MACOS_SEATBELT_BACKEND_V1 or observed.execution_os != "macos":
+        return Err("container-api-host-os-mismatch")
+    if observed.continuity_assurance != "native-boot-incarnation-v1" or scope.continuity_mode != "native-boot-incarnation-v1":
+        return Err("container-api-continuity-unproven")
+    if observed.native_machine_id != scope.native_machine_id or observed.native_boot_id != scope.boot_id or
+            not builder_digest_valid_v1(pin) or observed.provider_identity_digest != pin:
+        return Err("container-api-open-observation-mismatch")
+    Ok(true)
+
+# reason: split from api_v2.spl (#![allow(primitive_api)]); validates request scope binding
+@allow(primitive_api)
+pub fn container_api_request_scope_v2(backend: text, scope: ContainerHostScopeV2,
+        request: ContainerExecutionRequestV2) -> Result<bool, text>:
+    val plan = request.plan
+    val valid = container_execution_plan_bytes_v2(plan)?
+    if str_len(request.request_bytes) == 0 or str_len(request.request_bytes) > 1048576:
+        return Err("container-api-body-size")
+    if plan.backend != backend: return Err("container-api-backend-mismatch")
+    if plan.physical_host_id != scope.physical_host_id or plan.service_scope_id != scope.service_scope_id or
+            plan.boot_id != scope.boot_id or plan.provider_generation != scope.provider_generation or
+            plan.native_machine_id != scope.native_machine_id or plan.continuity_mode != scope.continuity_mode or
+            plan.continuity_id != scope.continuity_id:
+        return Err("container-api-scope-mismatch")
+    Ok(true)
+
+pub fn container_api_projection_v2(request: ContainerExecutionRequestV2,
+        projection: ContainerRequestProjectionV2) -> Result<ContainerRequestProjectionV2, text>:
+    val plan = request.plan
+    if projection.workload_uid != plan.workload_uid or projection.attempt != plan.attempt or
+            projection.operation_id != plan.operation_id or projection.request_digest != plan.request_digest or
+            projection.cpu_millis < 0 or projection.memory_bytes < 0 or projection.timeout_ms <= 0:
+        return Err("container-api-projection-mismatch")
+    Ok(projection)
+
+pub fn container_api_intent_v2(request: ContainerExecutionRequestV2,
+        intent: RuntimeIntentV1) -> Result<RuntimeIntentV1, text>:
+    val plan = request.plan
+    val scope = ContainerHostScopeV2(physical_host_id: plan.physical_host_id, service_scope_id: plan.service_scope_id,
+        boot_id: plan.boot_id, provider_generation: plan.provider_generation, native_machine_id: plan.native_machine_id,
+        continuity_mode: plan.continuity_mode, continuity_id: plan.continuity_id)
+    val fence = container_scope_fence_id_v2(scope)?
+    if intent.pod_uid != plan.workload_uid or intent.attempt != plan.attempt or intent.operation_id != plan.operation_id or
+            intent.provider_generation != plan.provider_generation or intent.node_boot_id != fence:
+        return Err("container-api-intent-mismatch")
+    Ok(intent)
+
+# reason: split from api_v2.spl (#![allow(primitive_api)]); compares runtime identity tuples
+@allow(primitive_api)
+pub fn container_logs_identity_equal_v1(left: RuntimeIdentityV1, right: RuntimeIdentityV1) -> bool:
+    left.native_id == right.native_id and left.pod_uid == right.pod_uid and left.attempt == right.attempt and
+        left.operation_id == right.operation_id and left.engine == right.engine and left.node_boot_id == right.node_boot_id and
+        left.provider_generation == right.provider_generation
+
+# reason: validates Seatbelt runtime identity against scope fence
+@allow(primitive_api)
+pub fn macos_seatbelt_runtime_identity_check_v2(scope: ContainerHostScopeV2,
+        request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1) -> Result<bool, text>:
+    val plan = request.plan
+    if plan.backend != MACOS_SEATBELT_BACKEND_V1 or expected.engine != MACOS_SEATBELT_ENGINE_V1 or
+            expected.pod_uid != plan.workload_uid or expected.attempt != plan.attempt or
+            expected.operation_id != plan.operation_id or expected.provider_generation != scope.provider_generation or
+            expected.node_boot_id != container_scope_fence_id_v2(scope)? or not builder_digest_valid_v1(expected.native_id):
+        return Err("container-api-absence-identity-mismatch")
+    Ok(true)
+
+pub fn macos_seatbelt_absence_receipt_valid_v2(scope: ContainerHostScopeV2, observed: ContainerHostObservationV2,
+        request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1,
+        receipt: ContainerAbsenceReceiptV2) -> Result<ContainerAbsenceReceiptV2, text>:
+    val _ok = macos_seatbelt_runtime_identity_check_v2(scope, request, receipt.identity)?
+    val scope_bytes = container_host_scope_bytes_v2(scope)
+    val receipt_scope = container_host_scope_bytes_v2(receipt.scope)
+    if scope_bytes.is_err() or receipt_scope.is_err():
+        return Err("container-api-absence-scope-invalid")
+    if receipt.proof_kind != "exact-native-object-absence-v1" or receipt.observed_unix_ms <= 0 or
+            scope_bytes.unwrap() != receipt_scope.unwrap() or receipt.backend != request.plan.backend or
+            receipt.identity.native_id != expected.native_id or receipt.request_digest != request.plan.request_digest or
+            receipt.provider_identity_digest != observed.provider_identity_digest or
+            not builder_digest_valid_v1(receipt.query_digest) or not builder_digest_valid_v1(receipt.evidence_digest):
+        return Err("container-api-absence-receipt-mismatch")
+    Ok(receipt)
+
+pub fn macos_seatbelt_user_receipt_valid_v2(scope: ContainerHostScopeV2, observed: ContainerHostObservationV2,
+        request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1,
+        receipt: ContainerExecutionUserReceiptV2) -> Result<ContainerExecutionUserReceiptV2, text>:
+    val _ok = macos_seatbelt_runtime_identity_check_v2(scope, request, receipt.identity)?
+    val scope_bytes = container_host_scope_bytes_v2(scope)
+    val receipt_scope = container_host_scope_bytes_v2(receipt.scope)
+    if scope_bytes.is_err() or receipt_scope.is_err():
+        return Err("container-api-execution-user-scope-invalid")
+    if receipt.proof_kind != "exact-native-execution-user-v1" or receipt.observed_unix_ms <= 0 or
+            receipt.selected_user == "" or scope_bytes.unwrap() != receipt_scope.unwrap() or
+            receipt.backend != request.plan.backend or receipt.identity.native_id != expected.native_id or
+            receipt.request_digest != request.plan.request_digest or
+            receipt.provider_identity_digest != observed.provider_identity_digest or
+            not builder_digest_valid_v1(receipt.query_digest) or not builder_digest_valid_v1(receipt.evidence_digest):
+        return Err("container-api-execution-user-receipt-mismatch")
+    Ok(receipt)
+
+# reason: container API open boundary accepts timeout_ms i64 matching api_v2.simple_container_open_v2
+@allow(primitive_api)
+pub fn macos_seatbelt_open_adapter_v2(policy_bytes: text, state_root: text,
+        scope: ContainerHostScopeV2, expected_provider_identity_digest: text,
+        timeout_ms: i64) -> Result<MacOsSeatbeltAdapterV1, text>:
+    if str_len(policy_bytes) == 0 or str_len(policy_bytes) > 1048576: return Err("container-api-policy-size")
+    if not container_api_text_v2(state_root) or not container_api_scope_v2(scope) or
+            not builder_digest_valid_v1(expected_provider_identity_digest) or timeout_ms <= 0:
+        return Err("container-api-open-invalid")
+    if scope.continuity_mode != "native-boot-incarnation-v1": return Err("container-api-continuity-unproven")
+    val adapter = MacOsSeatbeltAdapterV1.open(policy_bytes, state_root, scope, expected_provider_identity_digest, timeout_ms)?
+    val _obs = macos_seatbelt_open_observation_v2(scope, expected_provider_identity_digest, adapter.observation())?
+    Ok(adapter)
+
+pub struct MacOsSeatbeltAbsenceTurnDataV2:
+    adapter: MacOsSeatbeltAdapterV1
+    receipt: ContainerAbsenceReceiptV2?
+    error: text
+
+pub struct MacOsSeatbeltUserTurnDataV2:
+    adapter: MacOsSeatbeltAdapterV1
+    receipt: ContainerExecutionUserReceiptV2?
+    error: text
+
+pub fn simple_container_observe_macos_seatbelt_v2(policy_bytes: text) -> Result<ContainerHostObservationV2, text>:
+    if str_len(policy_bytes) == 0 or str_len(policy_bytes) > 1048576: return Err("container-api-policy-size")
+    MacOsSeatbeltAdapterV1.observe(policy_bytes)
+
+pub fn macos_seatbelt_project_check_v2(scope: ContainerHostScopeV2, adapter: MacOsSeatbeltAdapterV1,
+        request: ContainerExecutionRequestV2) -> Result<ContainerRequestProjectionV2, text>:
+    val _scoped = container_api_request_scope_v2(MACOS_SEATBELT_BACKEND_V1, scope, request)?
+    if not adapter.validate(request)?: return Err("container-api-leaf-validation-refused")
+    val projection = adapter.project(request)?
+    container_api_projection_v2(request, projection)
+
+pub fn macos_seatbelt_absence_turn_data_v2(scope: ContainerHostScopeV2, adapter: MacOsSeatbeltAdapterV1,
+        request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1) -> MacOsSeatbeltAbsenceTurnDataV2:
+    val ok_id = macos_seatbelt_runtime_identity_check_v2(scope, request, expected)
+    if ok_id.is_err(): return MacOsSeatbeltAbsenceTurnDataV2(adapter: adapter, receipt: None, error: ok_id.unwrap_err())
+    var active = adapter
+    val res = active.absence(request, expected)
+    val obs = active.observation()
+    if res.is_err(): return MacOsSeatbeltAbsenceTurnDataV2(adapter: active, receipt: None, error: res.unwrap_err())
+    val checked = macos_seatbelt_absence_receipt_valid_v2(scope, obs, request, expected, res.unwrap())
+    if checked.is_err(): return MacOsSeatbeltAbsenceTurnDataV2(adapter: active, receipt: None, error: checked.unwrap_err())
+    MacOsSeatbeltAbsenceTurnDataV2(adapter: active, receipt: Some(checked.unwrap()), error: "")
+
+pub fn macos_seatbelt_user_turn_data_v2(scope: ContainerHostScopeV2, adapter: MacOsSeatbeltAdapterV1,
+        request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1) -> MacOsSeatbeltUserTurnDataV2:
+    val ok_id = macos_seatbelt_runtime_identity_check_v2(scope, request, expected)
+    if ok_id.is_err(): return MacOsSeatbeltUserTurnDataV2(adapter: adapter, receipt: None, error: ok_id.unwrap_err())
+    var active = adapter
+    val res = active.execution_user(request, expected)
+    val obs = active.observation()
+    if res.is_err(): return MacOsSeatbeltUserTurnDataV2(adapter: active, receipt: None, error: res.unwrap_err())
+    val checked = macos_seatbelt_user_receipt_valid_v2(scope, obs, request, expected, res.unwrap())
+    if checked.is_err(): return MacOsSeatbeltUserTurnDataV2(adapter: active, receipt: None, error: checked.unwrap_err())
+    MacOsSeatbeltUserTurnDataV2(adapter: active, receipt: Some(checked.unwrap()), error: "")
+
+pub fn container_api_backend_v2(backend: text) -> Result<ContainerBackendIdentityV1, text>:
+    match container_backend_admit_owner_v1(backend):
+        case Ok(identity): Ok(identity)
+        case Err(reason): Err("container-api-" + reason)
+
+pub fn macos_seatbelt_intent_check_v2(adapter: MacOsSeatbeltAdapterV1, request: ContainerExecutionRequestV2) -> Result<RuntimeIntentV1, text>:
+    val intent = adapter.intent(request)?
+    container_api_intent_v2(request, intent)
+
+pub fn container_api_configuration_decode_checked_v1(stdout: text, scope: ContainerHostScopeV2,
+        identity: RuntimeIdentityV1, original_request: ContainerExecutionRequestV2) -> Result<ContainerExecutionConfigurationObservationV1, text>:
+    val observed = container_execution_configuration_decode_v1(stdout)?
+    val plan = original_request.plan
+    val actual = observed.runtime
+    if (observed.request_digest != plan.request_digest or actual.pod_uid != plan.workload_uid or
+            actual.attempt != plan.attempt or actual.operation_id != plan.operation_id or
+            actual.provider_generation != plan.provider_generation or actual.native_id == "" or
+            actual.native_id != identity.native_id or actual.pod_uid != identity.pod_uid or
+            actual.attempt != identity.attempt or actual.operation_id != identity.operation_id or
+            actual.provider_generation != identity.provider_generation or actual.node_boot_id != identity.node_boot_id or
+            actual.engine != identity.engine):
+        return Err("container-configuration-request-runtime-mismatch")
+    val expected_scope = container_host_scope_bytes_v2(scope)
+    val found_scope = container_host_scope_bytes_v2(observed.scope)
+    if expected_scope.is_err() or found_scope.is_err() or expected_scope.unwrap() != found_scope.unwrap():
+        return Err("container-configuration-scope-mismatch")
+    Ok(observed)
+
+pub fn container_api_input_configuration_decode_checked_v1(stdout: text, scope: ContainerHostScopeV2,
+        identity: RuntimeIdentityV1, original_request: ContainerExecutionRequestV2) -> Result<ContainerExecutionInputConfigurationObservationV1, text>:
+    val observed = container_execution_input_configuration_decode_v1(stdout)?
+    val core = observed.configuration
+    val actual = core.runtime
+    val plan = original_request.plan
+    if (core.request_digest != plan.request_digest or actual.pod_uid != plan.workload_uid or
+            actual.attempt != plan.attempt or actual.operation_id != plan.operation_id or
+            actual.provider_generation != plan.provider_generation or actual.native_id == "" or
+            not container_logs_identity_equal_v1(actual, identity)):
+        return Err("container-input-configuration-request-runtime-mismatch")
+    val expected_scope = container_host_scope_bytes_v2(scope)
+    val found_scope = container_host_scope_bytes_v2(core.scope)
+    if expected_scope.is_err() or found_scope.is_err() or expected_scope.unwrap() != found_scope.unwrap():
+        return Err("container-input-configuration-scope-mismatch")
+    Ok(observed)
+
+# reason: split from api_v2.spl (#![allow(primitive_api)]); verifies admitted engine/runtime identity against scope
+@allow(primitive_api)
+pub fn container_api_runtime_identity_scope_v2(scope: ContainerHostScopeV2,
+        request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1) -> Result<bool, text>:
+    val plan = request.plan
+    if not container_backend_admitted_engine_matches_v1(plan.backend, expected.engine) or expected.pod_uid != plan.workload_uid or expected.attempt != plan.attempt or
+            expected.operation_id != plan.operation_id or expected.provider_generation != scope.provider_generation or
+            expected.node_boot_id != container_scope_fence_id_v2(scope)? or not builder_digest_valid_v1(expected.native_id):
+        return Err("container-api-absence-identity-mismatch")
+    Ok(true)
+
+pub fn container_api_absence_receipt_check_v2(scope: ContainerHostScopeV2, observed: ContainerHostObservationV2,
+        request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1,
+        receipt: ContainerAbsenceReceiptV2) -> Result<ContainerAbsenceReceiptV2, text>:
+    val _encoded = container_absence_receipt_encode_v2(receipt)?
+    val _matching = container_api_runtime_identity_scope_v2(scope, request, receipt.identity)?
+    val scope_bytes = container_host_scope_bytes_v2(scope)
+    val receipt_scope = container_host_scope_bytes_v2(receipt.scope)
+    if scope_bytes.is_err() or receipt_scope.is_err():
+        return Err("container-api-absence-scope-invalid")
+    if scope_bytes.unwrap() != receipt_scope.unwrap() or receipt.backend != request.plan.backend or
+            receipt.identity.native_id != expected.native_id or receipt.request_digest != request.plan.request_digest or
+            receipt.provider_identity_digest != observed.provider_identity_digest:
+        return Err("container-api-absence-receipt-mismatch")
+    Ok(receipt)
+
+pub fn container_api_execution_user_receipt_check_v2(scope: ContainerHostScopeV2, observed: ContainerHostObservationV2,
+        request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1,
+        receipt: ContainerExecutionUserReceiptV2) -> Result<ContainerExecutionUserReceiptV2, text>:
+    val _encoded = container_execution_user_receipt_encode_v2(receipt)?
+    val _matching = container_api_runtime_identity_scope_v2(scope, request, receipt.identity)?
+    val scope_bytes = container_host_scope_bytes_v2(scope)
+    val receipt_scope = container_host_scope_bytes_v2(receipt.scope)
+    if scope_bytes.is_err() or receipt_scope.is_err():
+        return Err("container-api-execution-user-scope-invalid")
+    if scope_bytes.unwrap() != receipt_scope.unwrap() or receipt.backend != request.plan.backend or
+            receipt.identity.native_id != expected.native_id or receipt.request_digest != request.plan.request_digest or
+            receipt.provider_identity_digest != observed.provider_identity_digest:
+        return Err("container-api-execution-user-receipt-mismatch")
+    Ok(receipt)
+
+# reason: split from api_v2.spl (#![allow(primitive_api)]); monotonic nanosecond timestamps across stats sample boundary
+@allow(primitive_api)
+pub fn container_api_stats_validate_v1(scope: ContainerHostScopeV2, original_request: ContainerExecutionRequestV2,
+        started: i64, finished: i64, value: ContainerExecutionStatsObservationV1) -> Result<ContainerExecutionStatsObservationV1, text>:
+    var observed = value
+    val expected_scope = container_host_scope_bytes_v2(scope)
+    val actual_scope = container_host_scope_bytes_v2(observed.scope)
+    if (expected_scope.is_err() or actual_scope.is_err() or expected_scope.unwrap() != actual_scope.unwrap() or
+            observed.request_digest != original_request.plan.request_digest or
+            observed.runtime.pod_uid != original_request.plan.workload_uid or
+            observed.runtime.attempt != original_request.plan.attempt or
+            observed.runtime.operation_id != original_request.plan.operation_id):
+        return Err("container-stats-api-binding")
+    if (observed.sample_started_monotonic_ns < started or finished < observed.sample_finished_monotonic_ns or
+            finished < started):
+        return Err("container-stats-monotonic-clock")
+    observed.sample_started_monotonic_ns = started
+    observed.sample_finished_monotonic_ns = finished
+    val _shape = container_execution_stats_observation_validate_v1(observed)?
+    Ok(observed)

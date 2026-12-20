@@ -1,0 +1,94 @@
+name: Pure-Simple SHS Clean-Room Gate
+
+on:
+  push:
+    branches:
+      - release/1.0.0
+  pull_request:
+    types: [labeled]  # ci:full only
+    branches:
+      - release/1.0.0
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  pure-simple-shs-cleanroom-gate:
+    name: Pure-Simple SHS Clean-Room & Disposition Gate
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xxhash for .csm seal verification
+        shell: bash
+        run: |
+          if ! command -v xxhsum >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends xxhash
+          fi
+          xxhsum -V
+
+      - name: Resolve platform-conditional shs 0.2 binary
+        id: resolve_shs
+        shell: bash
+        env:
+          CONFIGURED_SHS_BIN: ${{ vars.SIMPLE_SHS_BIN }}
+        run: |
+          arch=$(uname -m)
+          os_name=$(uname -s)
+          case "$os_name" in
+            Linux)  triple="${arch}-unknown-linux-gnu" ;;
+            Darwin) triple="${arch}-apple-darwin" ;;
+            *)      triple="${arch}-unknown-linux-gnu" ;;
+          esac
+
+          resolved=""
+          for cand in \
+            "$CONFIGURED_SHS_BIN" \
+            "$PWD/bin/release/$triple/shs" \
+            "$PWD/bin/release/aarch64-unknown-linux-gnu/shs" \
+            "$PWD/bin/release/x86_64-unknown-linux-gnu/shs"; do
+            [ -n "$cand" ] && [ -x "$cand" ] || continue
+            if env -i PATH=/nonexistent "$cand" --version >/dev/null 2>&1; then
+              resolved="$cand"
+              break
+            fi
+          done
+
+          if [ -n "$resolved" ]; then
+            echo "SHS_BIN=$resolved" >> "$GITHUB_ENV"
+            echo "shs_available=true" >> "$GITHUB_OUTPUT"
+            echo "Resolved clean-room shs binary: $resolved"
+          else
+            echo "shs_available=false" >> "$GITHUB_OUTPUT"
+            echo "No host-executable shs binary found for $triple (bin/release/$triple/shs not present or not host-arch); shs clean-room steps will be skipped unless SIMPLE_SHS_BIN or release artifact is provided."
+          fi
+
+      - name: Verify PRSB script & workflow disposition registry (unclassified == 0)
+        shell: bash
+        run: |
+          sh scripts/check/generate-prsb-script-disposition.shs --check
+
+      - name: Verify sealed protected bootstrap scripts (xxh3 .csm + SHA-256 + path-check)
+        shell: bash
+        run: |
+          sh scripts/check/fast-verify-bootstrap-scripts.shs
+
+      - name: Run clean-room shs 0.2 bootstrap & trust-anchor gate
+        if: steps.resolve_shs.outputs.shs_available == 'true'
+        shell: bash
+        run: |
+          sh scripts/check/check-shs-clean-room-bootstrap.shs --no-write-evidence
+
+      - name: Run POSIX bootstrap-session-exec supervisor parity & clean-room authority check
+        if: steps.resolve_shs.outputs.shs_available == 'true'
+        shell: bash
+        run: |
+          sh scripts/check/check-session-supervisor-parity.shs --no-write-evidence

@@ -1,0 +1,225 @@
+# SDN Encode — canonical serializer for SdnValue.
+#
+# Provides: sdn_encode_canonical.
+#
+# Canonical form (stable across runs — suitable for hashing manifests):
+#   - dict keys sorted bytewise ascending, dicts/arrays rendered inline
+#     ("{a: 1, b: [2, 3]}"), one space after ":" and ", "
+#   - strings quoted only when required, with \\ \" \n \t \r escapes
+#     (matching the parser's unescape)
+#   - floats always carry a decimal point ("1.0", not "1")
+#   - tables: header line "|h1, h2|" then one comma-joined row per line
+#
+# Round-trip guarantee: parse(sdn_encode_canonical(v)) reproduces v, with
+# these documented caveats:
+#   - Table round-trips at top level only (tables cannot nest inside inline
+#     dicts/arrays in the current grammar)
+#   - floats whose to_text uses exponent notation, and dict keys / table
+#     headers containing structural characters, are emitted best-effort but
+#     may not round-trip
+#
+# Quoting/escaping adapted from the legacy serializer
+# (src/compiler_rust/lib/std/src/sdn/serializer.spl).
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.structural_scalar_value_v1.{sdn_float_spelling_v1}
+
+# Serialize an SdnValue to canonical SDN text.
+pub fn sdn_encode_canonical(v: SdnValue) -> text:
+    _sdn_enc(v)
+
+# Exact byte count using the same quote decision as the writer. Callers can
+# enforce output bounds before allocating escaped strings or table rows.
+pub fn sdn_encoded_text_size_v1(s: text) -> i64:
+    if _sdn_enc_bare_ok(s): return s.byte_len()
+    var size = s.byte_len() + 2
+    var index = 0
+    while index < s.byte_len():
+        val ch = s.byte_at(index)
+        if ch == 92 or ch == 34 or ch == 10 or ch == 9 or ch == 13:
+            size = size + 1
+        index = index + 1
+    size
+
+fn _sdn_enc(v: SdnValue) -> text:
+    match v:
+        case SdnValue.Null:
+            "null"
+        case SdnValue.Bool(b):
+            if b: "true" else: "false"
+        case SdnValue.Int(i):
+            i.to_text()
+        case SdnValue.Float(f):
+            _sdn_enc_float(f)
+        case SdnValue.String(s):
+            _sdn_enc_string(s)
+        case SdnValue.Array(items):
+            var parts: [text] = []
+            for item in items:
+                parts.push(_sdn_enc(item))
+            "[" + parts.join(", ") + "]"
+        case SdnValue.Dict(d):
+            var parts: [text] = []
+            for k in sdn_canonical_key_order(d.keys()):
+                parts.push(_sdn_enc_key(k) + ": " + _sdn_enc(d[k]))
+            "{{" + parts.join(", ") + "}}"
+        case SdnValue.Table(headers, rows):
+            _sdn_enc_table(headers, rows)
+
+fn _sdn_enc_float(f: f64) -> text:
+    val t = f.to_text()
+    if t.contains(".") or t.contains("e") or t.contains("E"):
+        t
+    else:
+        t + ".0"
+
+fn _sdn_enc_string(s: text) -> text:
+    if _sdn_enc_bare_ok(s):
+        s
+    else:
+        "\"" + _sdn_enc_escape(s) + "\""
+
+fn _sdn_enc_key(k: text) -> text:
+    # Keys are emitted bare whenever structurally safe. A pathological key is
+    # quoted so the output stays parseable (documented round-trip caveat).
+    if k != "" and _sdn_enc_all_safe_chars(k):
+        k
+    else:
+        "\"" + _sdn_enc_escape(k) + "\""
+
+fn _sdn_enc_table(headers: [text], rows: [[SdnValue]]) -> text:
+    var parts: [text] = ["|" + headers.join(", ") + "|"]
+    for row in rows:
+        var cells: [text] = []
+        for cell in row:
+            cells.push(_sdn_enc(cell))
+        parts.push(cells.join(", "))
+    parts.join("\n")
+
+# ---- quoting decisions ----
+
+# A string may be emitted bare only if the parser will read it back as the
+# same String: not empty, not a keyword, not number-shaped, no structural or
+# whitespace characters, and not starting with a table pipe.
+fn _sdn_enc_bare_ok(s: text) -> bool:
+    if s == "" or s == "null" or s == "true" or s == "false":
+        return false
+    if _sdn_enc_is_int(s) or sdn_float_spelling_v1(s):
+        return false
+    _sdn_enc_all_safe_chars(s)
+
+fn _sdn_enc_all_safe_chars(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 46 or b == 45 or b == 47
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _sdn_enc_is_int(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    if s.byte_at(0) == 45:
+        i = 1
+    if i >= n:
+        return false
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+
+# Linear: unescaped runs are copied as one slice and all pieces joined once.
+# Appending per byte (`out = out + ch`) re-copied the whole prefix every
+# step — quadratic time and memory, OOM-killed on a 2 MB string
+# (doc/08_tracking/bug/sdn_encode_escape_quadratic_2mb_string_2026-11-15.md).
+fn _sdn_enc_escape(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var run_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        var esc = ""
+        if b == 92:
+            esc = "\\\\"
+        elif b == 34:
+            esc = "\\\""
+        elif b == 10:
+            esc = "\\n"
+        elif b == 9:
+            esc = "\\t"
+        elif b == 13:
+            esc = "\\r"
+        if esc != "":
+            if i > run_start:
+                parts.push(s.substring(run_start, i))
+            parts.push(esc)
+            run_start = i + 1
+        i = i + 1
+    if run_start == 0:
+        return s
+    if n > run_start:
+        parts.push(s.substring(run_start, n))
+    parts.join("")
+
+# ---- key ordering ----
+
+# Bytewise text comparison. Deliberately NOT the `<` operator: native codegen
+# compares text by raw pointer, which would make key order nondeterministic.
+fn _sdn_enc_text_lt(a: text, b: text) -> bool:
+    val alen = a.byte_len()
+    val blen = b.byte_len()
+    val min_len = if alen < blen: alen else: blen
+    var i = 0
+    while i < min_len:
+        val ca = a.byte_at(i)
+        val cb = b.byte_at(i)
+        if ca < cb:
+            return true
+        if ca > cb:
+            return false
+        i = i + 1
+    alen < blen
+
+pub fn sdn_canonical_key_order(keys: [text]) -> [text]:
+    """Order text keys by their exact UTF-8 bytes, independent of locale."""
+    _sdn_merge_keys(keys, 0, keys.len())
+
+# Merge into a fresh array. Indexed writes to a text array lose the assigned
+# values in the rc.71 interpreter. This also avoids quadratic insertion sort.
+fn _sdn_merge_keys(keys: [text], start: i64, stop: i64) -> [text]:
+    val count = stop - start
+    if count == 0:
+        return []
+    if count == 1:
+        return [keys[start]]
+    val middle = start + count / 2
+    val left = _sdn_merge_keys(keys, start, middle)
+    val right = _sdn_merge_keys(keys, middle, stop)
+    var out: [text] = []
+    var i = 0
+    var j = 0
+    while i < left.len() and j < right.len():
+        val left_key: text = left[i]
+        val right_key: text = right[j]
+        if _sdn_enc_text_lt(right_key, left_key):
+            out.push(right_key)
+            j = j + 1
+        else:
+            out.push(left_key)
+            i = i + 1
+    while i < left.len():
+        out.push(left[i])
+        i = i + 1
+    while j < right.len():
+        out.push(right[j])
+        j = j + 1
+    out

@@ -1,0 +1,232 @@
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_map.spl 95% (target; combined measured 86.7% decisions / 83.7% conditions with the panic spec, seed 20261129b)
+"""
+## Purpose and audience
+Second coverage spec for AdaptiveMap: the transitions that need a particular
+starting state (large rebuilds, rejected ordered storage, fallback iteration
+order, no-hash profiles, live preferences). Readers are collection authors who
+change promotion, demotion or the unorderable-key fallback.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_map_paths_mcdc_spec.spl
+## Compatibility and limitations
+NaN is the only key in this lane with no native order; it never equals itself, so it
+can be inserted but never found or removed. Branches that need a removable
+unorderable key stay uncovered and are listed in the lane report.
+## Verification guidance and troubleshooting
+A RED scenario names the state it forces through public fields; if a field was
+renamed the scenario fails at construction, not at the assertion.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Adaptive map transitions
+
+use std.spec.*
+use std.common.math.ieee754_bits.{f64_from_bits}
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile
+}
+
+fn small() -> AdaptiveSetProfile:
+    AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: true)
+
+fn no_hash() -> AdaptiveSetProfile:
+    AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: false)
+
+fn nan() -> f64:
+    f64_from_bits(0x7ff8000000000000u64)
+
+fn prior(lookups: i64, size: i64, probes: i64, collisions: i64) -> AdaptiveSetWorkloadProfile:
+    AdaptiveSetWorkloadProfile(site_id: "ast://am#1", target_profile_id: "t", sample_count: 1,
+        size_p95: size, lookup_count_p95: lookups, hit_count_p95: lookups, miss_count_p95: 0,
+        hash_probe_count_p95: probes, hash_collision_count_p95: collisions)
+
+fn sited(profile: AdaptiveSetProfile) -> AdaptiveMap<i64, i64>:
+    AdaptiveMap.with_site_and_target(profile, "ast://am#1", "t")
+
+fn linear_with(count: i64) -> AdaptiveMap<i64, i64>:
+    var map: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(small())
+    map.set_attribute(AdaptiveSetAttribute.Linear)
+    for i in 0..count:
+        map.put(i, i)
+    map
+
+describe "Adaptive map rebuilds and preferences":
+    it "sizes the hash table from the entry count when the map is large":
+        # @req REQ-PSC-001
+        step("Fill a linear pin with nine entries and then pin hash")
+        var map = linear_with(9)
+        map.set_attribute(AdaptiveSetAttribute.Hash)
+        # @capture(exec): every entry moved
+        step("Verify every entry moved")
+        expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        expect(map.len()).to_equal(9)  # oracle: nine entries survive the rebuild
+        expect(map.get(8)).to_equal(Some(8))
+
+    it "keeps an auto map linear below the promotion threshold and unpromoted when already hash":
+        # @req REQ-PSC-001
+        step("Set auto on a two-entry map, then promote an already-hash map again")
+        var small_map = linear_with(2)
+        small_map.set_attribute(AdaptiveSetAttribute.Auto)
+        var hashed = linear_with(3)
+        hashed.set_attribute(AdaptiveSetAttribute.Hash)
+        hashed.promote_if_useful()
+        # @capture(exec): the small map stayed linear and the hash map stayed hash
+        step("Verify the small map stayed linear and the hash map stayed hash")
+        expect(small_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+        expect(hashed.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+
+    it "starts hash storage for an empty auto map that prefers hash":
+        # @req REQ-PSC-004
+        step("Apply a heavy prior to an empty auto map and a size-only prior to another")
+        var heavy = sited(small())
+        heavy.apply_workload_profile(prior(40, 1, -1, -1))
+        var wide = sited(small())
+        wide.apply_workload_profile(prior(1, 5, -1, -1))
+        # @capture(exec): both start in hash storage
+        step("Verify both start in hash storage")
+        expect(heavy.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        expect(wide.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)  # oracle: size 5 exceeds the limit 2
+
+    it "keeps an empty auto map linear when it has no preference":
+        # @req REQ-PSC-004
+        step("Apply a light prior and promote an empty auto map")
+        var map = sited(small())
+        map.apply_workload_profile(prior(1, 1, -1, -1))
+        map.promote_if_useful()
+        # @capture(exec): it stayed linear
+        step("Verify it stayed linear")
+        expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+
+    it "does nothing when hash is not allowed or a linear pin is set":
+        # @req REQ-PSC-001
+        step("Promote under a no-hash profile and a linear pin")
+        var denied: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(no_hash())
+        denied.promote_if_useful()
+        var pin = linear_with(5)
+        pin.promote_if_useful()
+        # @capture(exec): both stayed linear
+        step("Verify both stayed linear")
+        expect(denied.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+        expect(pin.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+
+    it "reconciles an attribute change under a no-hash profile":
+        # @req REQ-PSC-001
+        step("Set auto and linear on a no-hash map holding three entries")
+        var map: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(no_hash())
+        for i in 0..3:
+            map.put(i, i)
+        map.set_attribute(AdaptiveSetAttribute.Auto)
+        val auto = map.selected_algorithm()
+        map.set_attribute(AdaptiveSetAttribute.Linear)
+        # @capture(exec): storage stayed linear in both
+        step("Verify storage stayed linear in both")
+        expect(auto).to_equal(AdaptiveSetAlgorithm.Linear)  # oracle: hash is not allowed
+        expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+
+    it "prefers ordered for a no-hash profile under heavy size or lookups":
+        # @req REQ-PSC-004
+        step("Apply a size-heavy prior and a lookup-heavy prior to no-hash maps")
+        var by_size = sited(no_hash())
+        by_size.apply_workload_profile(prior(1, 9, -1, -1))
+        var by_lookups = sited(no_hash())
+        by_lookups.apply_workload_profile(prior(40, 1, -1, -1))
+        var light = sited(no_hash())
+        light.apply_workload_profile(prior(1, 1, -1, -1))
+        # @capture(exec): the heavy ones chose ordered and the light one stayed linear
+        step("Verify the heavy ones chose ordered and the light one stayed linear")
+        expect(by_size.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        expect(by_lookups.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        expect(light.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+
+    it "applies a size-only prior that is below the limit without leaving hash":
+        # @req REQ-PSC-004
+        step("Move a map to hash by a prior, then apply a light prior with a larger map")
+        var map = sited(small())
+        for i in 0..5:
+            map.put(i, i)
+        map.apply_workload_profile(prior(1, 1, -1, -1))
+        # @capture(exec): a map above the limit is not demoted by a light prior
+        step("Verify a map above the limit is not demoted by a light prior")
+        expect(map.len()).to_equal(5)
+        expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)  # oracle: it grew past the limit of 2 before the prior
+
+    it "re-promotes to ordered after a removal when ordered is preferred":
+        # @req REQ-PSC-001
+        step("Prefer ordered from a prior, fill the map and remove one key")
+        var map = sited(small())
+        map.apply_workload_profile(prior(40, 1, 40, 40))
+        for i in 0..4:
+            map.put(i, i)
+        map.remove(0)
+        # @capture(exec): ordered storage and the remaining keys
+        step("Verify ordered storage and the remaining keys")
+        expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        expect(map.keys()).to_equal([1, 2, 3])
+
+    it "does not demote an ordered-preferring map just because it is small":
+        # @req REQ-PSC-001
+        step("Prefer ordered, insert one key and remove it")
+        var map = sited(small())
+        map.apply_workload_profile(prior(40, 1, 40, 40))
+        map.put(1, 1)
+        map.remove(1)
+        # @capture(exec): storage stayed ordered
+        step("Verify storage stayed ordered")
+        expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+
+    it "promotes an already-ordered map to ordered as a no-op":
+        # @req REQ-PSC-001
+        step("Pin ordered and ask for ordered again")
+        var map: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(small())
+        map.set_attribute(AdaptiveSetAttribute.Ordered)
+        map.promote_to_ordered()
+        # @capture(exec): it is unchanged
+        step("Verify it is unchanged")
+        expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+
+    it "refuses ordered storage for an auto map that already rejected an unorderable key":
+        # @req REQ-PSC-002
+        step("Mark ordered as rejected on an auto map and ask for ordered")
+        var map: AdaptiveMap<i64, i64> = AdaptiveMap.with_profile(small())
+        map.put(1, 1)
+        map.ordered_key_rejected = true
+        map.promote_to_ordered()
+        # @capture(exec): the algorithm did not change
+        step("Verify the algorithm did not change")
+        expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+
+describe "Adaptive map removal bookkeeping":
+    it "rescans for unsupported keys when ordered was rejected":
+        # @req REQ-PSC-002
+        step("Mark ordered as rejected and remove one of three keys, then the rest")
+        var map = linear_with(3)
+        map.set_attribute(AdaptiveSetAttribute.Auto)
+        map.ordered_key_rejected = true
+        val removed = map.remove(1)
+        val missing = map.remove(7)
+        map.remove(0)
+        map.remove(2)
+        # @capture(exec): the values and that emptying the map clears the rejection
+        step("Verify the values and that emptying the map clears the rejection")
+        expect(removed).to_equal(Some(1))
+        expect(missing.is_none()).to_be(true)
+        expect(map.ordered_key_rejected).to_be(false)  # oracle: an empty map holds no unsupported key
+
+    it "keeps the arrival order of a NaN map while ordinary keys come and go":
+        # @req REQ-PSC-002
+        step("Insert 1.0, NaN and 2.0, replace 2.0, then remove 1.0 and an absent key")
+        var map: AdaptiveMap<f64, i64> = AdaptiveMap.with_profile(small())
+        map.put(1.0, 1)
+        map.put(nan(), 2)
+        map.put(2.0, 3)
+        val replaced = map.put(2.0, 4)
+        val removed = map.remove(1.0)
+        val absent = map.remove(5.0)
+        # @capture(exec): replacement, removal and the surviving arrival order
+        step("Verify replacement, removal and the surviving arrival order")
+        expect(replaced).to_be(false)  # oracle: 2.0 already present
+        expect(removed).to_equal(Some(1))
+        expect(absent.is_none()).to_be(true)
+        expect(map.len()).to_equal(2)
+        expect(map.entries().len()).to_equal(2)

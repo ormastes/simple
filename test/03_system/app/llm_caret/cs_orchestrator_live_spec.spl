@@ -1,0 +1,257 @@
+"""
+# cs -> Simple Orchestrator, live through a real pty
+
+Drives the real `cs` process under a pty (std.ui_test.tui_pty_driver):
+`/orchestrator start` -> `status` -> wait past the self worker's 60 s stale
+window -> `launch-plan <file>` launching a stub `claude` (no paid CLI) ->
+`stop`, then asserts the orchestrator server pid is gone within 2 s while cs
+is still running (cs is its parent, so only a cs-side reap makes it vanish).
+
+Runs cs on SIMPLE_BINARY when set, else on the binary running the spec.
+Cost: cs start (~20-90 s on the Rust seed) + ~65 s stale wait; worst case
+~9 min of waits, so it is `slow_it`. Missing prerequisites are reported
+BLOCKED (pending), never a pass. Teardown runs before any assertion.
+
+The second case runs a CONTAINER plan (`environmentKind: "container"`,
+alpine) through the orchestrator's own worker path: the server turns it into
+cs `/launch claude --container <image> --container-network none`, the stub's
+host path is bind-mounted read-only into the container, and `stop` must
+remove the container. Opt-in: SIMPLE_PODMAN_SMOKE=1 + rootless podman with
+docker.io/library/alpine:latest present.
+"""
+# @cover src/app/llm_caret/cs_orchestrator_v1.spl
+# @cover src/app/orchestrator/caret_session_service_v1.spl
+use std.spec.*
+use std.common.crypto.sha256.sha256_text
+use std.sosix.process.{sosix_process_exists}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.ui_test.tui_pty_driver.{TuiSession, tui_spawn, tui_send_text, tui_send_key, tui_wait_for, tui_screen, tui_close}
+use app.io.mod.{file_write, file_exists, dir_create_all, dir_remove_all, env_get, process_run, process_kill, cwd}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.io_runtime.{host_arch}
+
+val ALPINE = "docker.io/library/alpine:latest"
+
+# The runtime cs (and the orchestrator server it spawns) run on: SIMPLE_BINARY
+# when it names a file, else the binary running this spec.
+fn _simple_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    ""
+
+# Empty when the test can run; else why it cannot (reported as pending).
+fn _blocked_reason() -> text:
+    val bin = _simple_bin()
+    if bin == "": return "no Simple runtime: SIMPLE_BINARY unset and self_exe_path unknown"
+    if not file_exists(cwd() + "/src/app/llm_caret/cs_main.spl"): return "run from the repo root (cs_main.spl not under cwd)"
+    for tool in ["/bin/sh", "chmod", "pgrep", "kill"]:
+        val (_o, _e, rc) = process_run("/bin/sh", ["-c", "command -v " + tool])
+        if rc != 0: return "stub prerequisite missing: " + tool
+    ""
+
+# Kills every process running this run's stub `claude` (path unique per run).
+fn _kill_stubs(work: text):
+    val _k = process_run("/bin/sh", ["-c", "pgrep -f '" + work + "/claude' | xargs -r kill"])
+
+# The LOG column's text with every space removed: wrapped LOG rows join back
+# into the reply they came from.
+fn _left_compact(s: TuiSession) -> text:
+    var out = ""
+    for row in tui_screen(s):
+        val left = if row.contains("│"): row.split("│")[0] else: row
+        out = out + left.replace(" ", "")
+    out
+
+fn _wait_log(s: TuiSession, needle: text, budget_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + budget_ms
+    while sosix_time_now_monotonic_ms() < deadline:
+        if _left_compact(s).contains(needle):
+            return true
+        sosix_sleep_ms(200)
+    _left_compact(s).contains(needle)
+
+fn _command(s: TuiSession, line: text):
+    tui_send_text(s, line)
+    tui_send_key(s, "Enter")
+
+fn _server_pid(s: TuiSession) -> i64:
+    val flat = _left_compact(s)
+    if not flat.contains("orchestratorstartedpid="):
+        return -1
+    flat.split("orchestratorstartedpid=")[1].split("addr=")[0].to_int() ?? -1
+
+fn _plan_sdn(uid: text, controller: text) -> text:
+    _plan_sdn_env(uid, controller, "native", "", "", "")
+
+fn _plan_sdn_env(uid: text, controller: text, env_kind: text, image: text, digest: text, arch: text) -> text:
+    "{version: 1, kind: \"caret-launch-plan-v1\", groupId: \"l6grp\", rowIndex: 0, " +
+        "requestUid: \"" + uid + "\", controllerId: \"" + controller + "\", workerId: \"local\", " +
+        "autoPlace: false, environmentKind: \"" + env_kind + "\", imageRef: \"" + image + "\", " +
+        "imageDigest: \"" + digest + "\", imageArch: \"" + arch + "\", " +
+        "projectSnapshotDigest: \"" + sha256_text("l6-live") + "\", revisionRef: \"release/1.0.0\", " +
+        "patchDigest: \"\", role: \"reviewer\", provider: \"claude\", profileRef: \"\", " +
+        "cpuMillis: 500, memoryMib: 512, ptyCols: 80, ptyRows: 24}\n"
+
+fn _sh(cmd: text) -> (text, text, i64):
+    process_run("/bin/sh", ["-c", cmd])
+
+# Empty when the container case can run; else why it cannot (pending).
+fn _container_blocked_reason() -> text:
+    if env_get("SIMPLE_PODMAN_SMOKE") != "1": return "set SIMPLE_PODMAN_SMOKE=1 to run the live podman orchestrator test"
+    val base = _blocked_reason()
+    if base != "": return base
+    val (_o, _e, rc) = _sh("podman image exists " + ALPINE)
+    if rc != 0: return "podman or " + ALPINE + " unavailable"
+    ""
+
+# The image id as bare lowercase sha256 hex (the plan's imageDigest form).
+fn _image_digest(image: text) -> text:
+    val (o, _e, rc) = _sh(r"podman image inspect --format '{{.Id}}' " + image)
+    if rc != 0: return ""
+    o.trim().replace("sha256:", "")
+
+# Names of containers (any state) whose name starts with `prefix`.
+fn _containers(prefix: text) -> [text]:
+    val (o, _e, rc) = _sh(r"podman ps -a --format '{{.Names}}' --filter name=^" + prefix)
+    if rc != 0: return ["<podman-ps-failed>"]
+    o.trim().split("\n").filter(\l: l.trim() != "")
+
+describe "cs /orchestrator live":
+    slow_it "starts, reports status, launches a plan after the stale window, and stop leaves no server":
+        val why = _blocked_reason()
+        if why != "":
+            pending("BLOCKED: " + why)
+        else:
+            val simple_bin = _simple_bin()
+            val tag = "l6live" + sosix_time_now_monotonic_ms().to_text()
+            val work = "/tmp/" + tag
+            dir_create_all(work)
+            # No `exec`: the stub keeps its own cmdline so teardown can find it.
+            file_write(work + "/claude", "#!/bin/sh\necho L6_STUB_UP\nwhile :; do sleep 1; done\n")
+            val _chmod = process_run("chmod", ["+x", work + "/claude"])
+            file_write(work + "/plan.sdn", _plan_sdn(tag + "-req", "caret-controller-" + tag))
+            val env = ["PATH=" + work + ":" + env_get("PATH"), "SIMPLE_RUST_SEED_WARNING=0",
+                "SIMPLE_BINARY=" + simple_bin, "SIMPLE_CS_REPO_ROOT=" + cwd()]
+            val spawned = tui_spawn(simple_bin, ["run", cwd() + "/src/app/llm_caret/cs_main.spl", tag], env, 50, 200)
+            var cs_up = false
+            var started = false
+            var pid: i64 = -1
+            var status_ok = false
+            var launched = false
+            var launch_outcome = false
+            var stopped = false
+            var server_gone = false
+            if spawned.is_ok():
+                val s = spawned.unwrap()
+                cs_up = tui_wait_for(s, "connected:", 240000)
+                if cs_up:
+                    _command(s, "/orchestrator start --runtime-dir " + work + "/rt")
+                    started = _wait_log(s, "orchestratorstartedpid=", 120000)
+                    pid = _server_pid(s)
+                if started and pid > 0:
+                    _command(s, "/orchestrator status")
+                    status_ok = _wait_log(s, "agentCount:0", 30000)
+                    # The in-process self worker used to go stale 60 s after start.
+                    sosix_sleep_ms(65000)
+                    _command(s, "/orchestrator launch-plan " + work + "/plan.sdn")
+                    launched = _wait_log(s, "status:Running", 60000)
+                    launch_outcome = _left_compact(s).contains("outcome:\"launcheda1")
+                    _command(s, "/orchestrator stop")
+                    stopped = _wait_log(s, "status:stopped", 30000)
+                    # cs is still running here: only a cs-side reap removes the pid.
+                    val deadline = sosix_time_now_monotonic_ms() + 2000
+                    while sosix_process_exists(pid) and sosix_time_now_monotonic_ms() < deadline:
+                        sosix_sleep_ms(50)
+                    server_gone = not sosix_process_exists(pid)
+                if cs_up:
+                    _command(s, "/quit")
+                val _closed = tui_close(s)
+            # Teardown before asserting: nothing this run started may outlive it.
+            if pid > 0 and sosix_process_exists(pid):
+                val _kp = process_kill(pid)
+            _kill_stubs(work)
+            dir_remove_all(work)
+            expect(spawned.is_ok()).to_equal(true)
+            expect(cs_up).to_equal(true)
+            expect(started).to_equal(true)
+            expect(pid > 0).to_equal(true)
+            expect(status_ok).to_equal(true)
+            expect(launched).to_equal(true)
+            expect(launch_outcome).to_equal(true)
+            expect(stopped).to_equal(true)
+            expect(server_gone).to_equal(true)
+
+    slow_it "launch-plan with environmentKind container runs the stub in podman and stop removes it":
+        val why = _container_blocked_reason()
+        if why != "":
+            pending("BLOCKED: " + why)
+        else:
+            val simple_bin = _simple_bin()
+            val tag = "l11ctr" + sosix_time_now_monotonic_ms().to_text()
+            val prefix = "cs-" + tag + "-"
+            val work = "/tmp/" + tag
+            dir_create_all(work)
+            # The worker resolves `claude` on PATH and bind-mounts that file
+            # read-only into the container; /etc/alpine-release proves where it ran.
+            file_write(work + "/claude", "#!/bin/sh\n[ -f /etc/alpine-release ] && echo L11_IN_ALPINE\nwhile :; do sleep 1; done\n")
+            val _chmod = process_run("chmod", ["+x", work + "/claude"])
+            val digest = _image_digest(ALPINE)
+            file_write(work + "/plan.sdn", _plan_sdn_env(tag + "-req", "caret-controller-" + tag,
+                "container", ALPINE, digest, host_arch()))
+            val env = ["PATH=" + work + ":" + env_get("PATH"), "SIMPLE_RUST_SEED_WARNING=0",
+                "SIMPLE_BINARY=" + simple_bin, "SIMPLE_CS_REPO_ROOT=" + cwd()]
+            val spawned = tui_spawn(simple_bin, ["run", cwd() + "/src/app/llm_caret/cs_main.spl", tag], env, 50, 200)
+            var cs_up = false
+            var started = false
+            var pid: i64 = -1
+            var launched = false
+            var running: [text] = []
+            var stub_in_container = false
+            var no_network = false
+            var stopped = false
+            var after_stop: [text] = ["<not-checked>"]
+            if spawned.is_ok():
+                val s = spawned.unwrap()
+                cs_up = tui_wait_for(s, "connected:", 240000)
+                if cs_up:
+                    _command(s, "/orchestrator start --runtime-dir " + work + "/rt")
+                    started = _wait_log(s, "orchestratorstartedpid=", 120000)
+                    pid = _server_pid(s)
+                if started and pid > 0:
+                    _command(s, "/orchestrator launch-plan " + work + "/plan.sdn")
+                    launched = _wait_log(s, "status:Running", 90000) and _left_compact(s).contains("containerId:" + prefix)
+                    running = _containers(prefix)
+                    if running.len() == 1:
+                        val deadline = sosix_time_now_monotonic_ms() + 30000
+                        while not stub_in_container and sosix_time_now_monotonic_ms() < deadline:
+                            val (logs, _le, _lrc) = _sh("podman logs " + running[0] + " 2>&1")
+                            stub_in_container = logs.contains("L11_IN_ALPINE")
+                            if not stub_in_container:
+                                sosix_sleep_ms(500)
+                        val (net, _ne, _nrc) = _sh(r"podman inspect --format '{{.HostConfig.NetworkMode}}' " + running[0])
+                        no_network = net.trim() == "none"
+                    _command(s, "/orchestrator stop")
+                    stopped = _wait_log(s, "status:stopped", 30000)
+                    after_stop = _containers(prefix)
+                if cs_up:
+                    _command(s, "/quit")
+                val _closed = tui_close(s)
+            # Teardown before asserting: nothing this run started may outlive it.
+            val _rm = _sh("podman ps -a -q --filter name=^" + prefix + " | xargs -r podman rm -f")
+            if pid > 0 and sosix_process_exists(pid):
+                val _kp = process_kill(pid)
+            _kill_stubs(work)
+            dir_remove_all(work)
+            expect(digest.len()).to_equal(64)
+            expect(spawned.is_ok()).to_equal(true)
+            expect(cs_up).to_equal(true)
+            expect(started).to_equal(true)
+            expect(launched).to_equal(true)
+            expect(running.len()).to_equal(1)
+            expect(stub_in_container).to_equal(true)
+            expect(no_network).to_equal(true)
+            expect(stopped).to_equal(true)
+            expect(after_stop.len()).to_equal(0)

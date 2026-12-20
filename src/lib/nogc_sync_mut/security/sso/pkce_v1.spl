@@ -1,0 +1,54 @@
+# PKCE S256 & Loopback / Callback Transaction Binding (Phase 3, RFC 7636 + RFC 8252)
+
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.jwt.encode.{base64url_encode_bytes}
+
+pub struct PkcePairV1:
+    code_verifier: text
+    code_challenge: text
+    method: text
+
+pub struct OAuthLoginTransactionV1:
+    tx_id: text
+    client_id: text
+    redirect_uri: text
+    state: text
+    nonce: text
+    code_challenge: text
+    code_challenge_method: text
+    expires_at_sec: i64
+    consumed: bool
+
+pub fn compute_pkce_s256_challenge(code_verifier: text) -> Result<text, text>:
+    # RFC 7636 Section 4.1: verifier length 43..128 chars
+    val len = code_verifier.byte_len()
+    if len < 43 or len > 128:
+        return Err("PKCE code_verifier length must be 43..128 bytes")
+    val digest = sha256_bytes(crypto_text_to_bytes(code_verifier))
+    Ok(base64url_encode_bytes(digest))
+
+pub fn create_pkce_pair(code_verifier: text) -> Result<PkcePairV1, text>:
+    val ch = compute_pkce_s256_challenge(code_verifier)?
+    Ok(PkcePairV1(
+        code_verifier: code_verifier,
+        code_challenge: ch,
+        method: "S256"
+    ))
+
+pub fn verify_pkce_s256(code_verifier: text, expected_challenge: text, method: text) -> Result<(), text>:
+    if method != "S256":
+        return Err("only PKCE S256 is permitted (plain method rejected)")
+    val actual = compute_pkce_s256_challenge(code_verifier)?
+    if actual != expected_challenge:
+        return Err("PKCE code_verifier does not match code_challenge")
+    Ok(())
+
+pub fn validate_loopback_redirect_uri(registered_uri: text, callback_uri: text) -> Result<(), text>:
+    if registered_uri == "" or callback_uri == "":
+        return Err("empty redirect URI")
+    if registered_uri != callback_uri:
+        return Err("redirect_uri mismatch: expected '{registered_uri}', got '{callback_uri}'")
+    if not (callback_uri.starts_with("http://127.0.0.1:") or callback_uri.starts_with("http://[::1]:") or callback_uri.starts_with("https://")):
+        return Err("redirect_uri must be HTTPS or explicit loopback IP")
+    Ok(())

@@ -1,0 +1,227 @@
+"""
+## Purpose and audience
+System acceptance specification and scenario manual for Simple Browser Vulkan Production, Pure-Simple Studio UI layers (tabs, overflow, 7 Aqua/Liquid/Fluid/Aetheric themes, OpenType CFF/.ttc Hangul fonts, BMH Ctrl+F search), Headless LLM Agent `run-steps` CLI, History Scroll/Form restoration, Dec-14 15-market 1,600-slot corpus qualification, and hardware Vulkan 4-tier provenance.
+Audience: Browser shell, Simple Web, Engine2D Vulkan, font/search library, agent automation CLI, and release engineering maintainers.
+Requirements covered: REQ-SBVP-001, REQ-SBVP-002, REQ-SBVP-003, REQ-SBVP-004, REQ-SBVP-005, REQ-SBVP-006, REQ-SBVP-007, REQ-SBVP-008.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.spl --mode=interpreter` and confirm `SIMPLE_SEED=bin/simple sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.spl` achieves `GATE >= 95` and `SCAN >= 95` with zero blockers.
+
+## Compatibility and limitations
+Deterministic headless suites verify Pure-Simple Studio chrome layouts, 7 themes, `.ttc`/CFF Hangul glyphs, BMH UTF-8 search, Korean IME pilot history restoration, secret redaction, CAPTCHA `EXTERNAL_BLOCK` halts, and Dec-14 qualification policy/CAS/negative-control gates locally. Physical multi-OS GPU window sweeps and 1,600 live-site network traversals require dedicated OS/GPU runners.
+
+## Verification guidance and troubleshooting
+Inspect `config/ui/browser_vulkan_live_site_qual_policy.sdn`, `config/ui/browser_vulkan_pilot_corpus_manifest.sdn`, `src/app/browser/service/agent_steps_runner.spl`, and `src/app/browser_qual/vulkan_live_qual_gate.spl` if any check diverges.
+"""
+# Lifecycle: doc/01_research/local/simple_browser_vulkan_pure_ui_production.md ; doc/03_plan/sys_test/simple_browser_vulkan_pure_ui_production.md ; doc/04_architecture/simple_browser_vulkan_pure_ui_production.md ; doc/05_design/simple_browser_vulkan_pure_ui_production.md
+# @manual_section: browser-vulkan-pure-ui-production
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.common.text_search_bmh.{
+    TextSearchCasePolicy, TextSearchLimit, bmh_search_text
+}
+use nogc_sync_mut.ui.studio_font_kit.{
+    studio_resolve_multiscript_fonts, studio_select_font_for_codepoint,
+    studio_multiscript_text_width_px
+}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserPixelSize, BrowserPixelCoord,
+    BrowserViewportExtent, BrowserTabItem, BrowserFindBarState
+}
+use app.browser.gui_theme_v1.{resolve_browser_gui_theme_v1}
+use app.browser.interactive_shell.{browser_compute_studio_chrome_layout}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_CPU_UPLOAD, BROWSER_GPU_TIER_GPU_READBACK,
+    BROWSER_GPU_TIER_GPU_DIRECT
+}
+use app.browser.service.agent_steps_runner.{
+    AgentStepOptions, execute_agent_step_script, format_agent_run_report_sdn,
+    format_agent_run_report_json, agent_scrub_sensitive_url
+}
+use app.browser_qual.vulkan_live_qual_gate.{
+    BROWSER_VULKAN_LIVE_QUAL_POLICY_PATH, BROWSER_VULKAN_LIVE_QUAL_POLICY_SCHEMA,
+    BROWSER_VULKAN_PILOT_CORPUS_PATH, BROWSER_VULKAN_PILOT_CORPUS_SCHEMA,
+    load_vulkan_live_qual_policy, load_vulkan_pilot_corpus_manifest,
+    verify_vulkan_pilot_corpus_digests, evaluate_vulkan_hardware_release_gate,
+    evaluate_country_slot_ledger, verify_all_nine_negative_controls
+}
+
+# @step: Compute 50-tab and narrow-overflow Pure-Simple Studio chrome layouts across all 7 themes
+fn verify_studio_ui_tabs_themes_and_fonts() -> (i64, i64, i64, i64, i64):
+    var tabs: [BrowserTabItem] = []
+    var i: i32 = 0
+    while i < 50:
+        tabs.push(BrowserTabItem(
+            tab_id: "tab-{i}",
+            title: "Site {i}",
+            url: "https://example.org/{i}",
+            pinned: if i < 2: BrowserFlag.On else: BrowserFlag.Off,
+            active: if i == 0: BrowserFlag.On else: BrowserFlag.Off
+        ))
+        i = i + 1
+    val wide = BrowserViewportExtent(width: BrowserPixelSize(value: 1440), height: BrowserPixelSize(value: 900))
+    val layout_50 = browser_compute_studio_chrome_layout(
+        wide, tabs, [], BrowserFlag.Off, BrowserFindBarState.hidden(), BrowserPixelCoord(value: 0)
+    )
+    val narrow = BrowserViewportExtent(width: BrowserPixelSize(value: 520), height: BrowserPixelSize(value: 720))
+    val layout_narrow = browser_compute_studio_chrome_layout(
+        narrow, [tabs[0], tabs[2]], [], BrowserFlag.Off, BrowserFindBarState.hidden(), BrowserPixelCoord(value: 0)
+    )
+    val theme_ids = ["aqua_light", "aqua_dark", "liquid_light", "liquid_dark", "fluid_light", "fluid_dark", "aetheric_dark"]
+    var valid_themes: i64 = 0
+    for tid in theme_ids:
+        val prof = resolve_browser_gui_theme_v1(tid, BrowserFlag.Off)
+        if prof.theme_id == tid:
+            valid_themes = valid_themes + 1
+    val fonts = studio_resolve_multiscript_fonts()
+    val kr_font = studio_select_font_for_codepoint(0xD55C, fonts)
+    val hangul_w = if kr_font != "": studio_multiscript_text_width_px("Simple Web • 한국어 문서", fonts, 14) else: 0
+    val bmh = bmh_search_text("Simple 한국어 검색 및 한국어 복원", "한국어", TextSearchCasePolicy.Exact, TextSearchLimit(value: 16))
+    (layout_50.tab_rects.len().to_i64(), layout_narrow.address_rect.width.value.to_i64(), valid_themes, hangul_w.to_i64(), bmh.total_matches.value.to_i64())
+
+# @step: Execute the Dec-14 Korean IME search, scroll, link click, and Back/Forward history restoration pilot
+fn run_korean_pilot_vertical_journey() -> text:
+    val opts = AgentStepOptions(
+        script_path: "pilot.sdn",
+        output_format: "sdn",
+        render_mode: "none",
+        capture_path: "",
+        theme_id: "aqua_light",
+        width: 1280,
+        height: 720,
+        show_help: false
+    )
+    val lines = [
+        "steps:",
+        "  register_fixture url=\"https://kr.twin.test/search\" title=\"KR Search\" html=\"<html><head><title>KR Search</title></head><body><form action=\\\"https://kr.twin.test/results\\\"><input id=\\\"q\\\" name=\\\"q\\\" value=\\\"\\\" /></form></body></html>\"",
+        "  register_fixture url=\"https://kr.twin.test/results?q=한국어\" title=\"KR Results\" html=\"<html><head><title>KR Results</title></head><body><h1>한국어 검색 결과</h1><a id=\\\"res1\\\" href=\\\"https://kr.twin.test/detail\\\">Result Detail</a><div style=\\\"height: 2400px;\\\"><p>Row 01</p><p>Row 02</p><p>Row 03</p><p>Row 04</p><p>Row 05</p><p>Row 06</p><p>Row 07</p><p>Row 08</p><p>Row 09</p><p>Row 10</p><p>Row 11</p><p>Row 12</p><p>Row 13</p><p>Row 14</p><p>Row 15</p><p>Row 16</p><p>Row 17</p><p>Row 18</p><p>Row 19</p><p>Row 20</p><p>Row 21</p><p>Row 22</p><p>Row 23</p><p>Row 24</p><p>Row 25</p><p>Row 26</p><p>Row 27</p><p>Row 28</p><p>Row 29</p><p>Row 30</p><p>Row 31</p><p>Row 32</p><p>Row 33</p><p>Row 34</p><p>Row 35</p></div></body></html>\"",
+        "  register_fixture url=\"https://kr.twin.test/detail\" title=\"KR Detail\" html=\"<html><head><title>KR Detail</title></head><body><h2>Detail Page</h2></body></html>\"",
+        "  open url=\"https://kr.twin.test/search\"",
+        "  focus target=\"q\"",
+        "  ime_compose target=\"q\" text=\"한국\"",
+        "  ime_commit target=\"q\" text=\"한국어\"",
+        "  assert_commit_count expected=1",
+        "  press target=\"q\" key=\"Enter\"",
+        "  assert_url expected=\"https://kr.twin.test/results?q=한국어\"",
+        "  assert_text target=\"page\" contains=\"한국어 검색 결과\"",
+        "  scroll y=240",
+        "  click target=\"res1\"",
+        "  back",
+        "  assert_url expected=\"https://kr.twin.test/results?q=한국어\"",
+        "  back",
+        "  assert_url expected=\"https://kr.twin.test/search\"",
+        "  assert_value target=\"q\" expected=\"한국어\"",
+        "  forward",
+        "  assert_url expected=\"https://kr.twin.test/results?q=한국어\"",
+        "  find query=\"한국어\""
+    ]
+    val report = execute_agent_step_script(lines.join("\n"), opts)
+    "{report.verdict}|commits={report.commit_count}|submits={report.submit_count}|scroll={report.scroll_y}|find={report.find_matches}"
+
+# @step: Verify headless agent secret redaction, offscreen honesty, SDN/JSON formatting, and CAPTCHA halt
+fn verify_agent_cli_security_and_redaction() -> (text, bool, text, text):
+    val scrubbed = agent_scrub_sensitive_url("https://kr.twin.test/auth?q=한국어&token=secret999")
+    val opts = AgentStepOptions(
+        script_path: "sec.sdn",
+        output_format: "sdn",
+        render_mode: "none",
+        capture_path: "",
+        theme_id: "aqua_light",
+        width: 1280,
+        height: 720,
+        show_help: false
+    )
+    val secret_res = execute_agent_step_script([
+        "register_fixture url=\"https://auth.twin.test/\" title=\"Login\" html=\"<html><body><input id=\\\"pw\\\" type=\\\"password\\\" value=\\\"\\\" /></body></html>\"",
+        "open url=\"https://auth.twin.test/\"",
+        "type target=\"pw\" text=\"HiddenPass!42\""
+    ].join("\n"), opts)
+    val sdn = format_agent_run_report_sdn(secret_res)
+    val json = format_agent_run_report_json(secret_res)
+    val redacted_ok = (sdn.contains("[REDACTED]") and not sdn.contains("HiddenPass!42") and not json.contains("HiddenPass!42"))
+    val cap_res = execute_agent_step_script([
+        "register_fixture url=\"https://gate.twin.test/\" title=\"Challenge\" html=\"<html><body><div class=\\\"cf-turnstile\\\">Verify you are human</div><button id=\\\"next\\\">Next</button></body></html>\"",
+        "open url=\"https://gate.twin.test/\"",
+        "click target=\"next\""
+    ].join("\n"), opts)
+    (scrubbed, redacted_ok, secret_res.presentation_mode, "{cap_res.verdict}:{cap_res.step_count}")
+
+# @step: Verify Dec-14 policy, 25-fixture 15-market CAS manifest, 1600-slot ledger, Vulkan hardware gate, and 9 negative controls
+fn verify_dec14_vulkan_qualification_suite() -> (text, text, text, text, i64, text):
+    val pol = load_vulkan_live_qual_policy(BROWSER_VULKAN_LIVE_QUAL_POLICY_PATH)
+    val man = load_vulkan_pilot_corpus_manifest(BROWSER_VULKAN_PILOT_CORPUS_PATH)
+    val cas_res = verify_vulkan_pilot_corpus_digests(man)
+    val hw_ok = evaluate_vulkan_hardware_release_gate(
+        "native_os_window", "NVIDIA GeForce RTX 4080", BROWSER_GPU_TIER_GPU_DIRECT, false, 48, 0
+    )
+    val sw_rej = evaluate_vulkan_hardware_release_gate(
+        "native_os_window", "llvmpipe (LLVM 19.1.0)", BROWSER_GPU_TIER_GPU_DIRECT, false, 48, 0
+    )
+    val mkts = ["KR", "JP", "TW", "IN", "TH", "SA", "DE", "FR", "BR", "US", "CN", "ID", "MX", "GB", "TR"]
+    var p15: [i64] = []
+    var f15: [i64] = []
+    var z15: [i64] = []
+    var idx = 0
+    while idx < 15:
+        p15.push(97)
+        f15.push(3)
+        z15.push(0)
+        idx = idx + 1
+    val ledger = evaluate_country_slot_ledger(98, 2, 0, 0, 0, mkts, p15, f15, z15, z15, z15)
+    val neg = verify_all_nine_negative_controls()
+    ("{pol.schema}:{pol.market_count}:{pol.total_core_slots}", cas_res, hw_ok, sw_rej, ledger.total_slots, "{ledger.verdict}:{neg}")
+
+describe "Simple Browser Vulkan Production & Pure-Simple UI":
+
+    context "Studio UI chrome, 7 themes, CFF/.ttc Hangul fonts, and BMH search":
+        it "maintains 50-tab layout, narrow overflow >= 180px address, 7 themes, Hangul glyphs, and UTF-8 BMH search":
+            # @req REQ-SBVP-001
+            # @req REQ-SBVP-002
+            step("Compute 50-tab/narrow Studio layouts, resolve 7 themes, measure Hangul glyph width, and run BMH search")
+            val (tab_count, narrow_addr_w, theme_count, hangul_w, bmh_hits) = verify_studio_ui_tabs_themes_and_fonts()
+            # @capture(protocol_text): 50 tabs laid out, >=180px narrow address field, 7/7 themes, non-zero Hangul width, 2 BMH matches
+            step("Assert layout, theme count, Hangul font width, and exact UTF-8 match count")
+            expect(tab_count).to_equal(50)  # oracle: 50 Stress tabs laid out cleanly in tab strip
+            expect(narrow_addr_w).to_be_greater_than(179)  # oracle: Section 3 requires address bar >= 180px before overflow
+            expect(theme_count).to_equal(7)  # oracle: all 7 Aqua/Liquid/Fluid/Aetheric themes resolve
+            expect(hangul_w).to_be_greater_than(30)  # oracle: multi-script Hangul title renders non-zero width
+            expect(bmh_hits).to_equal(2)  # oracle: two UTF-8 "한국어" occurrences in haystack
+
+    context "Dec-14 Korean IME vertical pilot and Back/Forward history restoration":
+        it "commits Hangul once, navigates, scrolls 240px, and restores both scroll and search input across back/forward":
+            # @req REQ-SBVP-003
+            # @req REQ-SBVP-004
+            step("Run Dec-14 Korean IME pilot journey with scroll and Back/Forward restoration assertions")
+            val summary = run_korean_pilot_vertical_journey()
+            # @capture(protocol_text): PASS|commits=1|submits=1|scroll=240|find=1
+            step("Confirm PASS verdict, 1 commit, 1 submit, scroll 240 restored, and BMH find hit")
+            expect(summary).to_equal("PASS|commits=1|submits=1|scroll=240|find=1")
+
+    context "Agent CLI secret redaction, offscreen honesty, and anti-CAPTCHA block":
+        it "scrubs tokens/passwords to [REDACTED], declares headless_offscreen, and halts on Turnstile challenge":
+            # @req REQ-SBVP-005
+            step("Execute sensitive query scrubbing, password input redaction, and cf-turnstile anti-bot challenge probe")
+            val (scrubbed, redacted_ok, pres_mode, cap_res) = verify_agent_cli_security_and_redaction()
+            # @capture(protocol_text): token=[REDACTED], password scrubbed, headless_offscreen, EXTERNAL_BLOCK:2
+            step("Assert secret scrubbing, non-window provenance, and immediate step-2 EXTERNAL_BLOCK halt")
+            expect(scrubbed).to_contain("token=[REDACTED]")
+            expect(redacted_ok).to_be(true)
+            expect(pres_mode).to_equal("headless_offscreen")
+            expect(cap_res).to_equal("EXTERNAL_BLOCK:2")
+
+    context "Dec-14 15-market 1600-slot CAS qualification, 4-tier Vulkan gate, and 9 negative controls":
+        it "verifies 15 markets, 25 SHA-256 twin fixtures, 1600-slot ledger, hardware Vulkan gate, and all 9 controls":
+            # @req REQ-SBVP-006
+            # @req REQ-SBVP-007
+            # @req REQ-SBVP-008
+            step("Load Dec-14 policy and 25-fixture CAS manifest, evaluate hardware Vulkan gate, 1600-slot ledger, and 9 controls")
+            val (pol_tag, cas_tag, hw_tag, sw_tag, slots, ledger_neg) = verify_dec14_vulkan_qualification_suite()
+            # @capture(protocol_text): policy 15:1600, CAS PASS, hw PASS, llvmpipe rejected, 1600 slots, PASS:PASS
+            step("Confirm policy schema, SHA-256 CAS PASS, hardware vs software gate split, 1600 slots, and 9/9 negative controls")
+            expect(pol_tag).to_equal("simple.browser-vulkan-live-qual-policy:15:1600")
+            expect(cas_tag).to_equal("PASS")
+            expect(hw_tag).to_equal("PASS")
+            expect(sw_tag).to_equal("FAIL_SOFTWARE_VULKAN_ICD")
+            expect(slots).to_equal(1600)  # oracle: 100 global + 15 * 100 country slots = 1600
+            expect(ledger_neg).to_equal("PASS:PASS")

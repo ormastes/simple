@@ -1,0 +1,97 @@
+#!/bin/sh
+# Native-build route marker consumer (bootstrap-phase-verification.shs run_task).
+#
+# Bug win32_process_observation_v4_unimplemented_hir_warmup_pool_refused_
+# stage2_timeout_2026-12-16: the planner scales a verification row's timeout
+# only by its requested-vs-admitted worker cut (tree-rss-policy.shs
+# bootstrap_tree_rss_scaled_timeout), an explicit BOOTSTRAP_VERIFY_TIMEOUT_
+# SECONDS bypasses scaling, and the compiler decides the serial-HIR fallback
+# AFTER planning -- so a 21600 s row died ~9.6 h into 4456 x 7.8 s of serial
+# lowering the script never saw. The deadline is NOT extended (the watchdog's
+# absolute deadline stays the safety net). Instead:
+#   * run_task publishes the row budget to the compiler
+#     (SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS = the row timeout);
+#   * the compiler (src/app/cli/native_build_hir_warmup_outcome.spl) prints ONE
+#     machine-readable stderr line before any serial fallback, and fails fast
+#     (exit 97) when modules x secs_per_module exceeds that budget:
+#       native_build_route: hir_workers=<n> requested=<n> modules=<n|unknown>
+#         reason=<token> estimate_s=<n|unknown> budget_s=<n|none> verdict=<v>
+#     verdict: admitted | continue | unbudgeted | refuse;
+#   * this file reads the marker back out of the row log and appends
+#     route_* facts plus a one-line diagnostic to the verification summary, so
+#     a TIMEOUT on the serial route is attributed instead of looking like a
+#     slow build, and a fast refusal names the formula that refused it.
+# A log without a marker (compiler built before this change, a non-tool row,
+# a pool skipped by design -- no --entry-closure -- or the Stage 3 capsule
+# route, which has no marker yet) yields route_marker=absent and nothing else
+# changes. Facts go to <logs>/<task>.route.env, never into the summary rows.
+
+BOOTSTRAP_NATIVE_BUILD_ROUTE_REFUSED_EXIT=97
+
+# bootstrap_native_build_route_export_budget SECONDS
+# Publishes the row budget for the compiler's fail-fast verdict. Only a
+# canonical positive integer is published; anything else exports nothing so
+# the compiler stays "unbudgeted" (legacy behaviour) rather than guessing.
+bootstrap_native_build_route_export_budget() {
+  case "$1" in
+    ''|0*|*[!0-9]*) unset SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS; return 1 ;;
+  esac
+  SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS=$1
+  export SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS
+}
+
+# bootstrap_native_build_route_field MARKER KEY -> value ("" when absent)
+bootstrap_native_build_route_field() {
+  printf '%s\n' "$1" | LC_ALL=C awk -v key="$2" '{
+    for (i = 1; i <= NF; i++) { n = index($i, "="); if (n > 1 && substr($i, 1, n - 1) == key) { print substr($i, n + 1); exit } }
+  }'
+}
+
+# bootstrap_native_build_route_report LOG STATUS
+# Prints `route_*` summary lines (always route_marker=...; the rest only when a
+# marker exists) and, when the evidence calls for it, one
+# `route_diagnostic=...` line. Never changes STATUS; exit 0 unless LOG is
+# unreadable (exit 2, route_marker=unreadable).
+bootstrap_native_build_route_report() {
+  route_log=$1 route_status=$2
+  [ -r "$route_log" ] || { echo 'route_marker=unreadable'; return 2; }
+  route_marker=$(LC_ALL=C grep -a -m 1 '^native_build_route: ' "$route_log" 2>/dev/null) || route_marker=
+  if [ -z "$route_marker" ]; then
+    echo 'route_marker=absent'
+    if [ "$route_status" = "$BOOTSTRAP_NATIVE_BUILD_ROUTE_REFUSED_EXIT" ]; then
+      echo "route_diagnostic=exit $route_status is the serial-HIR route refusal code but the log carries no native_build_route marker"
+    fi
+    return 0
+  fi
+  echo 'route_marker=present'
+  route_workers=$(bootstrap_native_build_route_field "$route_marker" hir_workers)
+  route_requested=$(bootstrap_native_build_route_field "$route_marker" requested)
+  route_modules=$(bootstrap_native_build_route_field "$route_marker" modules)
+  route_reason=$(bootstrap_native_build_route_field "$route_marker" reason)
+  route_estimate=$(bootstrap_native_build_route_field "$route_marker" estimate_s)
+  route_budget=$(bootstrap_native_build_route_field "$route_marker" budget_s)
+  route_verdict=$(bootstrap_native_build_route_field "$route_marker" verdict)
+  echo "route_hir_workers=${route_workers:-unknown}"
+  echo "route_hir_requested=${route_requested:-unknown}"
+  echo "route_modules=${route_modules:-unknown}"
+  echo "route_reason=${route_reason:-unknown}"
+  echo "route_estimate_s=${route_estimate:-unknown}"
+  echo "route_budget_s=${route_budget:-unknown}"
+  echo "route_verdict=${route_verdict:-unknown}"
+  case "$route_verdict:$route_status" in
+    refuse:*)
+      echo "route_diagnostic=serial HIR fallback refused before the deadline: ${route_modules} modules x documented per-module cost = ${route_estimate} s > ${route_budget} s row budget (exit ${route_status}; reason=${route_reason}); fix the HIR worker refusal or raise BOOTSTRAP_VERIFY_TIMEOUT_SECONDS -- the planner's worker-fit scale cannot see this route"
+      ;;
+    *:124)
+      if [ "${route_workers:-}" = 0 ]; then
+        echo "route_diagnostic=row timed out on the serial HIR route (hir_workers=0 of ${route_requested} requested, modules=${route_modules}, estimate_s=${route_estimate}, budget_s=${route_budget}, reason=${route_reason}); the planner's worker-fit timeout scale cannot see this route"
+      fi
+      ;;
+    unbudgeted:*)
+      if [ "${route_workers:-}" = 0 ]; then
+        echo "route_diagnostic=serial HIR route taken with no row budget published (modules=${route_modules}); the deadline alone protects this row"
+      fi
+      ;;
+  esac
+  return 0
+}

@@ -1,0 +1,314 @@
+#![allow(primitive_api)] # pure embedded runtime ABI contract
+# Pure Embedded Runtime ABI Contract
+#
+# Shared versioned contract for embedding Simple GUI applications across
+# Tauri 2 (in-process), Pure Simple Vulkan/Metal native hosts, and WASM hosts.
+#
+# Execution Policy Note:
+#   - Production default on Android and iOS is AotCompiled (static linkage).
+#   - InProcessInterpreter is supported on Android and iOS (with JIT disabled
+#     for ordinary iOS distribution).
+#   - SubprocessInterpreter is development/compatibility only (and simulator-only
+#     on iOS) — never permitted for iOS App Store distribution.
+#   - Downloadable executable modules and JIT on iOS are restricted/disabled by
+#     store distribution policies.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+pub val EMBEDDED_RUNTIME_ABI_VERSION: i64 = 1
+
+# ============================================================================
+# Execution Mode, Platform Target & GUI Backend Contracts
+# ============================================================================
+
+enum EmbeddedExecutionMode:
+    SubprocessInterpreter
+    InProcessInterpreter
+    AotCompiled
+    WasmInterpreter
+
+enum MobilePlatformTarget:
+    Android
+    Ios
+    Desktop
+    SimpleOs
+
+enum MobileGuiBackendKind:
+    TauriWebView
+    PureSimpleVulkan
+    PureSimpleMetal
+    PureSimpleWasm
+    SoftwareCpu
+
+# ============================================================================
+# Lifecycle, Event & Frame ABI Structs
+# ============================================================================
+
+struct AppConfig:
+    app_id: text
+    entry_module: text
+    platform: MobilePlatformTarget
+    gui_backend: MobileGuiBackendKind
+    execution_mode: EmbeddedExecutionMode
+    width: i64
+    height: i64
+    scale_permille: i64
+    initial_state: text
+
+struct AppSession:
+    session_id: i64
+    abi_version: i64
+    config: AppConfig
+    initialized: bool
+    suspended: bool
+
+struct AppEvent:
+    event_kind: text
+    target_id: text
+    payload: text
+    x: i64
+    y: i64
+    timestamp_ms: i64
+
+struct EventResult:
+    handled: bool
+    dirty: bool
+    next_state: text
+    action_name: text
+
+struct FrameRequest:
+    session_id: i64
+    frame_index: i64
+    width: i64
+    height: i64
+    scale_permille: i64
+    timestamp_ms: i64
+
+struct FrameResult:
+    rendered: bool
+    frame_index: i64
+    dirty_rects: i64
+    draw_commands: i64
+    error_message: text
+
+struct SuspendResult:
+    suspended: bool
+    state_saved: bool
+    snapshot_token: text
+
+struct ResumeResult:
+    resumed: bool
+    needs_redraw: bool
+    restored_token: text
+
+struct StateSnapshot:
+    abi_version: i64
+    app_id: text
+    revision: i64
+    payload: text
+
+# ============================================================================
+# Embeddable Application Trait
+# ============================================================================
+
+pub trait EmbeddedApplication:
+    fn initialize(config: AppConfig) -> AppSession
+    fn dispatch(event: AppEvent) -> EventResult
+    fn render(request: FrameRequest) -> FrameResult
+    fn suspend() -> SuspendResult
+    fn resume() -> ResumeResult
+    fn save_state() -> StateSnapshot
+    fn shutdown()
+
+# ============================================================================
+# Pure Constructors & Policy Helpers
+# ============================================================================
+
+pub fn app_config_new(
+    app_id: text,
+    entry_module: text,
+    platform: MobilePlatformTarget,
+    gui_backend: MobileGuiBackendKind,
+    execution_mode: EmbeddedExecutionMode,
+    width: i64,
+    height: i64,
+    scale_permille: i64
+) -> AppConfig:
+    """Create an AppConfig with valid positive dimensions and scale defaulted to 1000 permille (1x)."""
+    val safe_w = if width > 0: width else: 1
+    val safe_h = if height > 0: height else: 1
+    val safe_scale = if scale_permille > 0: scale_permille else: 1000
+    AppConfig(
+        app_id: app_id,
+        entry_module: entry_module,
+        platform: platform,
+        gui_backend: gui_backend,
+        execution_mode: execution_mode,
+        width: safe_w,
+        height: safe_h,
+        scale_permille: safe_scale,
+        initial_state: ""
+    )
+
+pub fn app_session_new(session_id: i64, config: AppConfig, initialized: bool) -> AppSession:
+    """Construct an AppSession pinned to EMBEDDED_RUNTIME_ABI_VERSION."""
+    AppSession(
+        session_id: session_id,
+        abi_version: EMBEDDED_RUNTIME_ABI_VERSION,
+        config: config,
+        initialized: initialized,
+        suspended: false
+    )
+
+pub fn app_event_new(event_kind: text, target_id: text, payload: text, x: i64, y: i64, timestamp_ms: i64) -> AppEvent:
+    """Construct an AppEvent for dispatch through EmbeddedApplication."""
+    AppEvent(
+        event_kind: event_kind,
+        target_id: target_id,
+        payload: payload,
+        x: x,
+        y: y,
+        timestamp_ms: timestamp_ms
+    )
+
+pub fn event_result_new(handled: bool, dirty: bool, next_state: text, action_name: text) -> EventResult:
+    """Construct an EventResult."""
+    EventResult(
+        handled: handled,
+        dirty: dirty,
+        next_state: next_state,
+        action_name: action_name
+    )
+
+pub fn frame_request_new(session_id: i64, frame_index: i64, width: i64, height: i64, scale_permille: i64, timestamp_ms: i64) -> FrameRequest:
+    """Construct a FrameRequest for EmbeddedApplication.render."""
+    FrameRequest(
+        session_id: session_id,
+        frame_index: frame_index,
+        width: width,
+        height: height,
+        scale_permille: scale_permille,
+        timestamp_ms: timestamp_ms
+    )
+
+pub fn frame_result_ok(frame_index: i64, dirty_rects: i64, draw_commands: i64) -> FrameResult:
+    """Construct a successful FrameResult."""
+    FrameResult(
+        rendered: true,
+        frame_index: frame_index,
+        dirty_rects: dirty_rects,
+        draw_commands: draw_commands,
+        error_message: ""
+    )
+
+pub fn frame_result_err(frame_index: i64, error_message: text) -> FrameResult:
+    """Construct a failed FrameResult with an explicit error diagnostic."""
+    FrameResult(
+        rendered: false,
+        frame_index: frame_index,
+        dirty_rects: 0,
+        draw_commands: 0,
+        error_message: error_message
+    )
+
+pub fn suspend_result_new(suspended: bool, state_saved: bool, snapshot_token: text) -> SuspendResult:
+    """Construct a SuspendResult."""
+    SuspendResult(
+        suspended: suspended,
+        state_saved: state_saved,
+        snapshot_token: snapshot_token
+    )
+
+pub fn resume_result_new(resumed: bool, needs_redraw: bool, restored_token: text) -> ResumeResult:
+    """Construct a ResumeResult."""
+    ResumeResult(
+        resumed: resumed,
+        needs_redraw: needs_redraw,
+        restored_token: restored_token
+    )
+
+pub fn state_snapshot_new(app_id: text, revision: i64, payload: text) -> StateSnapshot:
+    """Construct a StateSnapshot stamped with EMBEDDED_RUNTIME_ABI_VERSION."""
+    StateSnapshot(
+        abi_version: EMBEDDED_RUNTIME_ABI_VERSION,
+        app_id: app_id,
+        revision: revision,
+        payload: payload
+    )
+
+pub fn embedded_execution_allowed_for_store(platform: MobilePlatformTarget, mode: EmbeddedExecutionMode) -> bool:
+    """Enforce store-distribution policy per target platform.
+
+    iOS App Store distribution forbids SubprocessInterpreter (simulator dev only)
+    and requires JIT to remain disabled for ordinary distribution; only
+    InProcessInterpreter (no JIT), AotCompiled (production default), and
+    WasmInterpreter (subject to store rules) are permitted. Android store
+    releases likewise disallow SubprocessInterpreter.
+    """
+    match platform:
+        case MobilePlatformTarget.Ios:
+            match mode:
+                case EmbeddedExecutionMode.SubprocessInterpreter:
+                    false
+                case EmbeddedExecutionMode.InProcessInterpreter:
+                    true
+                case EmbeddedExecutionMode.AotCompiled:
+                    true
+                case EmbeddedExecutionMode.WasmInterpreter:
+                    true
+        case MobilePlatformTarget.Android:
+            match mode:
+                case EmbeddedExecutionMode.SubprocessInterpreter:
+                    false
+                case EmbeddedExecutionMode.InProcessInterpreter:
+                    true
+                case EmbeddedExecutionMode.AotCompiled:
+                    true
+                case EmbeddedExecutionMode.WasmInterpreter:
+                    true
+        case MobilePlatformTarget.Desktop:
+            true
+        case MobilePlatformTarget.SimpleOs:
+            match mode:
+                case EmbeddedExecutionMode.SubprocessInterpreter:
+                    false
+                case _:
+                    true
+
+pub fn embedded_execution_mode_label(mode: EmbeddedExecutionMode) -> text:
+    """Return stable lowercase label for EmbeddedExecutionMode."""
+    match mode:
+        case EmbeddedExecutionMode.SubprocessInterpreter:
+            "subprocess-interpreter"
+        case EmbeddedExecutionMode.InProcessInterpreter:
+            "in-process-interpreter"
+        case EmbeddedExecutionMode.AotCompiled:
+            "aot-compiled"
+        case EmbeddedExecutionMode.WasmInterpreter:
+            "wasm-interpreter"
+
+pub fn mobile_platform_target_label(platform: MobilePlatformTarget) -> text:
+    """Return stable lowercase label for MobilePlatformTarget."""
+    match platform:
+        case MobilePlatformTarget.Android:
+            "android"
+        case MobilePlatformTarget.Ios:
+            "ios"
+        case MobilePlatformTarget.Desktop:
+            "desktop"
+        case MobilePlatformTarget.SimpleOs:
+            "simpleos"
+
+pub fn mobile_gui_backend_label(backend: MobileGuiBackendKind) -> text:
+    """Return stable lowercase label for MobileGuiBackendKind."""
+    match backend:
+        case MobileGuiBackendKind.TauriWebView:
+            "tauri-webview"
+        case MobileGuiBackendKind.PureSimpleVulkan:
+            "pure-simple-vulkan"
+        case MobileGuiBackendKind.PureSimpleMetal:
+            "pure-simple-metal"
+        case MobileGuiBackendKind.PureSimpleWasm:
+            "pure-simple-wasm"
+        case MobileGuiBackendKind.SoftwareCpu:
+            "software-cpu"

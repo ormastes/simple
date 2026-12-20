@@ -1,0 +1,1061 @@
+# Office Macro API
+#
+# Simple IS the office suite's macro language (its "VBA"). A macro is a plain
+# Simple script that imports this module and drives documents, sheets, and
+# decks through a small, stable object model:
+#
+#     use app.office.office_api.{macro_open_sheet, macro_set_cell, macro_recalc,
+#                                macro_save_sheet, macro_export_html}
+#
+#     fn main() -> i64:
+#         var sh = macro_open_sheet("budget.csv")
+#         sh = macro_set_cell(sh, "D1", "=SUM(B1:C1)")
+#         sh = macro_recalc(sh)
+#         macro_save_sheet(sh, "budget_out.csv")
+#         macro_export_html("sheets", "budget_out.csv", "budget.html")
+#         0
+#
+# Run with `bin/simple run my_macro.spl` — no separate engine, no sandboxed
+# dialect: the full language, stdlib, and office model are the macro surface.
+# Every mutator RETURNS the updated object; callers must reassign (the
+# interpreter can pass aggregates by copy).
+
+use std.io_runtime.{read_file, write_file, file_exists}
+use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle}
+use app.office.file_formats.{parse_markdown_document, document_to_markdown, document_to_txt, parse_csv_sheet, sheet_to_csv, recalculate_formula_cells, parse_inline_spans}
+use app.office.sheets.spreadsheet.{Sheet, Workbook}
+use app.office.sheets.cell.{Cell, cell_display_text, CellValue, default_style}
+use app.office.sheets.workbook_codec.{workbook_save}
+use app.office.slides.slide.{Slide, SlideElementKind, SlideLayout, blank_slide, add_text_box}
+use app.office.slides.deck_format.{parse_deck, deck_to_text, deck_geometry_lossless}
+use app.office.pptx_export.{deck_to_pptx_bytes}
+use app.office.render_adapter.{office_render_source}
+use app.office.sheets.chart.{sheet_bar_chart_svg}
+use app.office.sheets.data_ops.{sheet_sort_range, sheet_filter_rows}
+use app.office.sheets.query.{sheet_select, sheet_sort_by, sheet_join, sheet_group_agg}
+use app.office.sheets.pivot.{pivot_build, pivot_to_sheet}
+use app.office.word.edit_ops.{document_find, document_replace, document_stats, document_word_count_new, document_character_count, document_paragraph_count}
+use app.office.word.mail_merge.{merge_fields, merge_all_markdown}
+use common.rich_text.track_changes.{tracked_insert, tracked_delete, accept_revision, reject_revision, accept_all, reject_all, revisions_summary, final_text}
+use app.office.mail.message.{Email}
+use app.office.mail.rules.{parse_rules, apply_rules}
+use app.office.sheets.cond_format.{CondRule, cond_css_for_cell}
+use app.office.sheets.cell_format.{FormatSpec, SheetFormats, empty_sheet_formats, formats_set, sheet_set_number_format}
+use app.office.sheets.number_format.{cell_display_formatted}
+use app.office.sheets.validation.{ValidationRules, ValidationViolation, empty_validation_rules, validation_add, validation_check, validate_sheet}
+use app.office.odf_ooxml.{sheet_to_xlsx_bytes_formatted, sheet_to_xlsx_bytes, sheet_to_ods_bytes, document_to_docx_bytes, document_to_odt_bytes}
+use app.office.odf_export.{sheet_to_fods_formatted, sheet_to_fods, document_to_fodt}
+use app.office.word.html_render.{render_document_html}
+use std.nogc_sync_mut.sffi.io.{file_write_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status, file_atomic_write_bytes_durable}
+use app.office.erp_bridge.{erp_records_to_sheet, erp_invoice_from_sheet, default_invoice_template}
+use app.office.sheets.merge.{MergeResult, sheet_merge3, conflict_report}
+use app.office.sheets.sync.{sheet_diff, sheet_apply, ops_to_lines, lines_to_ops}
+use app.office.notes.notebook.{Notebook, notebook_new, add_page}
+use app.office.notes.search.{notes_search}
+
+# =========================================================================
+# Writer documents (markdown-backed)
+# =========================================================================
+
+fn macro_open_document(path: text) -> RichDocument:
+    """Open a markdown document; a missing file yields an empty document."""
+    if not file_exists(path):
+        return RichDocument.new(path)
+    parse_markdown_document(read_file(path), path)
+
+fn macro_new_document(title: text) -> RichDocument:
+    RichDocument.new(title)
+
+fn _doc_push(doc: RichDocument, kind: BlockKind, content: text) -> RichDocument:
+    var d = doc
+    val r = parse_inline_spans(content, d.comments.len() + 1)
+    d.blocks.push(DocBlock(kind: kind, spans: r.spans))
+    for c in r.comments:
+        d.comments.push(c)
+    d
+
+fn macro_add_heading(doc: RichDocument, level: i32, content: text) -> RichDocument:
+    """Append a heading (level 1-3). Inline **bold**/*italic*/`code` parse."""
+    if level <= 1:
+        return _doc_push(doc, BlockKind.Heading1, content)
+    if level == 2:
+        return _doc_push(doc, BlockKind.Heading2, content)
+    _doc_push(doc, BlockKind.Heading3, content)
+
+fn macro_add_paragraph(doc: RichDocument, content: text) -> RichDocument:
+    _doc_push(doc, BlockKind.Paragraph, content)
+
+fn macro_add_bullet(doc: RichDocument, content: text) -> RichDocument:
+    _doc_push(doc, BlockKind.BulletItem, content)
+
+fn macro_save_document(doc: RichDocument, path: text) -> bool:
+    """Serialize the document to markdown and write it to disk."""
+    write_file(path, document_to_markdown(doc))
+
+# -------------------------------------------------------------------------
+# Writer save-as with a lossy-save contract (plan 2026-12-08 §7.1 Writer:
+# "retain unsupported elements or explicitly warn/deny lossy saves").
+# Each export format declares the document features it can represent;
+# `writer_save_as` computes the features the document uses that the format
+# cannot carry and refuses the save unless the caller opts in.
+# -------------------------------------------------------------------------
+
+enum WriterSaveError:
+    LossySave(dropped: [text])
+    UnsupportedFormat(format: text)
+    WriteFailed(path: text)
+
+fn writer_all_features() -> [text]:
+    """Every Writer model feature, in the fixed order dropped lists use."""
+    ["bold", "italic", "underline", "strike", "inline_code", "link", "footnote", "comment", "revision", "heading", "bullet_list", "ordered_list", "quote", "code_block"]
+
+fn writer_native_format() -> text:
+    """DOCX is the Writer format that carries every model feature."""
+    "docx"
+
+fn writer_export_formats() -> [text]:
+    ["docx", "md", "html", "odt", "fodt", "txt"]
+
+fn writer_format_features(format: text) -> [text]:
+    """Features the format's exporter represents; [] for txt and unknown."""
+    if format == "docx":
+        return writer_all_features()
+    if format == "md":
+        return ["bold", "italic", "inline_code", "link", "footnote", "comment", "heading", "bullet_list", "ordered_list", "quote", "code_block"]
+    if format == "html":
+        return ["bold", "italic", "underline", "strike", "inline_code", "link", "footnote", "comment", "heading", "bullet_list", "ordered_list", "quote", "code_block"]
+    if format == "odt" or format == "fodt":
+        return ["heading", "bullet_list"]
+    []
+
+fn _writer_span_features(span: TextSpan) -> [text]:
+    var out: [text] = []
+    match span.style:
+        case Bold: out.push("bold")
+        case Italic: out.push("italic")
+        case Underline: out.push("underline")
+        case Strike: out.push("strike")
+        case Code: out.push("inline_code")
+        case Normal: out.push("")
+    if span.link_url != "":
+        out.push("link")
+    if span.footnote_id != "":
+        out.push("footnote")
+    if span.comment_id != "":
+        out.push("comment")
+    if span.revision_id != "":
+        out.push("revision")
+    out
+
+fn _writer_block_feature(kind: BlockKind) -> text:
+    match kind:
+        case Heading1: return "heading"
+        case Heading2: return "heading"
+        case Heading3: return "heading"
+        case BulletItem: return "bullet_list"
+        case OrderedItem: return "ordered_list"
+        case Quote: return "quote"
+        case CodeBlock: return "code_block"
+        case FootnoteDef: return "footnote"
+        case Paragraph: return ""
+
+fn writer_document_features(doc: RichDocument) -> [text]:
+    """Features the document actually uses, in `writer_all_features` order."""
+    var used: [text] = []
+    for block in doc.blocks:
+        used.push(_writer_block_feature(block.kind))
+        for span in block.spans:
+            for f in _writer_span_features(span):
+                used.push(f)
+    if doc.comments.len() > 0:
+        used.push("comment")
+    if doc.revisions.len() > 0:
+        used.push("revision")
+    var out: [text] = []
+    for f in writer_all_features():
+        if used.contains(f):
+            out.push(f)
+    out
+
+fn writer_lost_combinations(format: text) -> [text]:
+    """Span combinations `format` flattens although it carries each part
+    alone. Only formats that support the parts list them — elsewhere the
+    part itself is already reported dropped. md/html write a link or a
+    footnote reference without its style, and the definition / code-block
+    body as plain text (md) or one plain run (html/docx footnotes)."""
+    if format == "md":
+        return ["styled_link", "styled_footnote", "styled_code_block"]
+    if format == "html":
+        return ["styled_link", "styled_footnote"]
+    if format == "docx":
+        return ["styled_footnote"]
+    []
+
+fn _span_decorated(span: TextSpan) -> bool:
+    span.style != InlineStyle.Normal or span.link_url != "" or span.comment_id != "" or span.revision_id != ""
+
+fn writer_document_combinations(doc: RichDocument) -> [text]:
+    """Span combinations `doc` uses, in fixed order: `styled_link` (a styled
+    hyperlink), `styled_footnote` (a footnote reference with a style or
+    link, or a definition span with a style, link, comment or revision),
+    `styled_code_block` (a code-block span with any of those)."""
+    var styled_link = false
+    var styled_footnote = false
+    var styled_code = false
+    for block in doc.blocks:
+        for span in block.spans:
+            if span.link_url != "" and span.style != InlineStyle.Normal and span.footnote_id == "":
+                styled_link = true
+            if block.kind == BlockKind.FootnoteDef:
+                if _span_decorated(span):
+                    styled_footnote = true
+            elif span.footnote_id != "" and (span.style != InlineStyle.Normal or span.link_url != ""):
+                styled_footnote = true
+            if block.kind == BlockKind.CodeBlock and _span_decorated(span):
+                styled_code = true
+    var out: [text] = []
+    if styled_link:
+        out.push("styled_link")
+    if styled_footnote:
+        out.push("styled_footnote")
+    if styled_code:
+        out.push("styled_code_block")
+    out
+
+fn writer_dropped_features(doc: RichDocument, format: text) -> [text]:
+    """Features `doc` uses that `format` cannot represent, then the span
+    combinations it flattens (see `writer_lost_combinations`)."""
+    val supported = writer_format_features(format)
+    var dropped: [text] = []
+    for f in writer_document_features(doc):
+        if not supported.contains(f):
+            dropped.push(f)
+    val lost = writer_lost_combinations(format)
+    for c in writer_document_combinations(doc):
+        if lost.contains(c):
+            dropped.push(c)
+    dropped
+
+fn _writer_write(doc: RichDocument, path: text, format: text) -> bool:
+    """Stage beside `path` and rename over it, so a failed save leaves any
+    existing file exactly as it was."""
+    if format == "docx":
+        return file_atomic_write_bytes_durable(path, document_to_docx_bytes(doc))
+    if format == "odt":
+        return file_atomic_write_bytes_durable(path, document_to_odt_bytes(doc))
+    var content = ""
+    if format == "fodt":
+        content = document_to_fodt(doc)
+    elif format == "md":
+        content = document_to_markdown(doc)
+    elif format == "html":
+        content = render_document_html(doc)
+    else:
+        content = document_to_txt(doc)
+    file_atomic_write_status(path, content) == 0
+
+fn writer_save_as(doc: RichDocument, path: text, format: text, allow_lossy: bool) -> Result<[text], WriterSaveError>:
+    """Export `doc` to `path` as `format`. Returns Ok(dropped) — the features
+    lost in the export, [] for a lossless save. A lossy export is refused with
+    Err(LossySave(dropped)) and NOTHING is written unless `allow_lossy` is
+    true, in which case the file is written and the same list is returned as
+    the warning. Formats with no exporter (e.g. rtf) are UnsupportedFormat."""
+    if not writer_export_formats().contains(format):
+        return Err(WriterSaveError.UnsupportedFormat(format: format))
+    val dropped = writer_dropped_features(doc, format)
+    if dropped.len() > 0 and not allow_lossy:
+        return Err(WriterSaveError.LossySave(dropped: dropped))
+    if not _writer_write(doc, path, format):
+        return Err(WriterSaveError.WriteFailed(path: path))
+    Ok(dropped)
+
+# =========================================================================
+# Calc sheets (CSV-backed)
+# =========================================================================
+
+fn macro_open_sheet(path: text) -> Sheet:
+    """Open a CSV sheet (formulas compute); missing file yields an empty sheet."""
+    if not file_exists(path):
+        return Sheet.new(path)
+    parse_csv_sheet(read_file(path), path)
+
+fn macro_new_sheet(name: text) -> Sheet:
+    Sheet.new(name)
+
+fn macro_set_cell(sheet: Sheet, ref_str: text, value: text) -> Sheet:
+    """Set a cell ('=SUM(A1:A3)' formulas, numbers, text). Returns the sheet."""
+    var sh = sheet
+    sh.set_value(ref_str, value)
+    sh
+
+fn macro_get_cell(sheet: Sheet, ref_str: text) -> text:
+    """The display text of a cell (computed value for recalced formulas)."""
+    cell_display_text(sheet.get_cell(ref_str))
+
+fn macro_recalc(sheet: Sheet) -> Sheet:
+    """Recompute every formula cell. Reassign the result."""
+    recalculate_formula_cells(sheet)
+
+fn macro_save_sheet(sheet: Sheet, path: text) -> bool:
+    """Serialize the sheet's used range to CSV and write it to disk."""
+    write_file(path, sheet_to_csv(sheet))
+
+# =========================================================================
+# Impress decks (deck-format-backed)
+# =========================================================================
+
+fn macro_open_deck(path: text) -> [Slide]:
+    """Open a '---'-separated deck file; missing file yields an empty deck."""
+    if not file_exists(path):
+        return []
+    parse_deck(read_file(path))
+
+fn macro_add_slide(deck: [Slide], title: text, body: text) -> [Slide]:
+    """Append a slide with a title box and one body box. Returns the deck."""
+    var slides = deck
+    var s = blank_slide("slide{slides.len() + 1}")
+    s = add_text_box(s, "title", title, 60, 60, 840, 120)
+    if body != "":
+        s = add_text_box(s, "body1", body, 60, 220, 840, 80)
+    slides.push(s)
+    slides
+
+fn macro_save_deck(deck: [Slide], path: text) -> bool:
+    """Serialize the deck back to deck-format text and write it to disk."""
+    write_file(path, deck_to_text(deck))
+
+# -------------------------------------------------------------------------
+# Calc and Slides save-as: the Writer lossy-save contract (WP-15, plan §7.1
+# "format round-trip; never silently lossy"). Same shape as `writer_save_as`
+# and the same `WriterSaveError`: each format declares the model features
+# its exporter carries; a save that would drop a used feature is refused
+# with LossySave(dropped), writing nothing, unless `allow_lossy`.
+# -------------------------------------------------------------------------
+
+fn calc_all_features() -> [text]:
+    """Every Calc model feature, in the fixed order dropped lists use.
+    Detected from content actually present: `workbook_title` = a title other
+    than "" / the "Untitled Spreadsheet" default; `sheet_name` = a sheet name
+    other than the one the CSV reader assigns on load (the file path or its
+    basename); `cell_types` = a text/number/bool cell whose type or text would
+    not survive a CSV reload (`Sheet.set_value` re-inference: text such as
+    "007" / "true" that reloads as a number / bool); `error_cells` = an
+    ErrorVal cell, which every single-sheet writer emits as a plain string."""
+    ["multiple_sheets", "formulas", "cell_styles", "hidden_rows", "workbook_title", "sheet_name", "cell_types", "error_cells"]
+
+fn calc_native_format() -> text:
+    """The SDN workbook codec (.swbk) keeps every sheet and formula text."""
+    "swbk"
+
+fn calc_export_formats() -> [text]:
+    ["swbk", "xlsx", "ods", "fods", "csv"]
+
+fn calc_format_features(format: text) -> [text]:
+    """Features the format's exporter represents. xlsx/ods/fods write one
+    sheet (the active one, under its name) with typed text/number/bool cells
+    and <f>/table:formula, but no workbook title, and error cells as strings
+    (`_xlsx_cell_xml` inlineStr, ODF string cells); none of the exporters
+    reached here writes CellStyle or hidden rows; csv writes display text
+    only (no title, sheet name, cell types or error cells)."""
+    if format == "swbk":
+        return ["multiple_sheets", "formulas", "workbook_title", "sheet_name", "cell_types", "error_cells"]
+    if format == "xlsx" or format == "ods" or format == "fods":
+        return ["formulas", "sheet_name", "cell_types"]
+    []
+
+fn _cell_kind_tag(v: CellValue) -> text:
+    match v:
+        CellValue.Empty: return "empty"
+        CellValue.TextVal(value): return "text"
+        CellValue.NumberVal(value): return "number"
+        CellValue.BoolVal(value): return "bool"
+        CellValue.FormulaVal(expr, cached_display): return "formula"
+        CellValue.ErrorVal(message): return "error"
+
+fn _csv_reload_keeps_cell(cell: Cell) -> bool:
+    """True when the cell's display text, re-read the way parse_csv_sheet
+    reads it, yields the same type and text."""
+    val display = cell_display_text(cell)
+    if display == "":
+        return true
+    var probe = Sheet.new("probe")
+    probe.set_value("A1", display)
+    val back = probe.get_cell("A1")
+    _cell_kind_tag(back.value) == _cell_kind_tag(cell.value) and cell_display_text(back) == display
+
+fn _path_basename(path: text) -> text:
+    """Last component of `path`, splitting on both slash and backslash."""
+    val parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1]
+
+fn calc_workbook_features(workbook: Workbook, path: text) -> [text]:
+    """Features the workbook actually uses, in `calc_all_features` order.
+    `path` is the save target: the CSV reader names the reloaded sheet after
+    it, so a sheet already carrying that name loses nothing."""
+    var used: [text] = []
+    if workbook.sheets.len() > 1:
+        used.push("multiple_sheets")
+    if workbook.title != "" and workbook.title != "Untitled Spreadsheet":
+        used.push("workbook_title")
+    val plain = default_style()
+    for sheet in workbook.sheets:
+        if sheet.name != path and sheet.name != _path_basename(path):
+            used.push("sheet_name")
+        if sheet.hidden_rows.len() > 0:
+            used.push("hidden_rows")
+        for key in sheet.cells.keys():
+            val cell = sheet.get_cell(key)
+            match cell.value:
+                CellValue.FormulaVal(expr, cached_display): used.push("formulas")
+                CellValue.ErrorVal(message): used.push("error_cells")
+                _:
+                    if not _csv_reload_keeps_cell(cell):
+                        used.push("cell_types")
+            val st = cell.style
+            if st.bold != plain.bold or st.italic != plain.italic or st.align != plain.align or st.format != plain.format:
+                used.push("cell_styles")
+    var out: [text] = []
+    for f in calc_all_features():
+        if used.contains(f):
+            out.push(f)
+    out
+
+fn calc_dropped_features(workbook: Workbook, format: text, path: text) -> [text]:
+    val supported = calc_format_features(format)
+    var dropped: [text] = []
+    for f in calc_workbook_features(workbook, path):
+        if not supported.contains(f):
+            dropped.push(f)
+    dropped
+
+fn _calc_write(workbook: Workbook, path: text, format: text) -> bool:
+    """Atomic: stage beside `path`, rename over it. Single-sheet formats
+    write the active sheet."""
+    if format == "swbk":
+        return file_atomic_write_status(path, workbook_save(workbook)) == 0
+    val sheet = workbook.active()
+    if format == "xlsx":
+        return file_atomic_write_bytes_durable(path, sheet_to_xlsx_bytes(sheet))
+    if format == "ods":
+        return file_atomic_write_bytes_durable(path, sheet_to_ods_bytes(sheet))
+    if format == "fods":
+        return file_atomic_write_status(path, sheet_to_fods(sheet)) == 0
+    file_atomic_write_status(path, sheet_to_csv(sheet)) == 0
+
+fn calc_save_as(workbook: Workbook, path: text, format: text, allow_lossy: bool) -> Result<[text], WriterSaveError>:
+    """Export `workbook` to `path` as `format`; same contract as
+    `writer_save_as`: Ok(dropped) ([] = lossless), Err(LossySave(dropped))
+    with nothing written unless `allow_lossy`, UnsupportedFormat for formats
+    with no exporter (e.g. pdf)."""
+    if not calc_export_formats().contains(format):
+        return Err(WriterSaveError.UnsupportedFormat(format: format))
+    val dropped = calc_dropped_features(workbook, format, path)
+    if dropped.len() > 0 and not allow_lossy:
+        return Err(WriterSaveError.LossySave(dropped: dropped))
+    if not _calc_write(workbook, path, format):
+        return Err(WriterSaveError.WriteFailed(path: path))
+    Ok(dropped)
+
+fn slides_all_features() -> [text]:
+    """Every Slides model feature, then the pptx-only flattenings, in the
+    fixed order dropped lists use. `free_text_box` = a text box whose id is
+    not title/body*/bullet* (the deck text format has no line for it);
+    `unmapped_transition` = a transition other than fade/wipe/push;
+    `non_png_image` = an image pptx cannot embed (alt text is written);
+    `layout_body` = body elements on a title-only/section slide, which pptx
+    renders as the title alone. `layout` = title-only/section slides;
+    `two_column_layout` has no writer in either format (Blank is written
+    as the default title-body arrangement, which it equals in both).
+    `element_geometry` = a title/body/bullet/image/table element the deck
+    text cannot reproduce as its own element (empty or multi-line text box,
+    empty title), so its geometry cannot be keyed by an `@geom:` line.
+    `animation_builds` = on-slide element builds (deck `@build:` lines;
+    the pptx exporter writes no `<p:timing>`).
+    `transition_timing` = a non-default transition duration/easing (deck
+    `@transition-timing:` lines; pptx `_transition_xml` writes the kind only)."""
+    ["notes", "transition", "layout", "two_column_layout", "image", "table", "shape", "background", "free_text_box", "unmapped_transition", "non_png_image", "layout_body", "element_geometry", "animation_builds", "transition_timing"]
+
+fn slides_native_format() -> text:
+    """The deck text format is the native Slides file."""
+    "deck"
+
+fn slides_export_formats() -> [text]:
+    ["deck", "pptx"]
+
+fn slides_format_features(format: text) -> [text]:
+    if format == "deck":
+        return ["notes", "transition", "layout", "image", "table", "unmapped_transition", "non_png_image", "layout_body", "animation_builds", "transition_timing"]
+    if format == "pptx":
+        return ["notes", "transition", "layout", "image", "table", "free_text_box", "element_geometry"]
+    []
+
+fn slides_deck_features(deck: [Slide]) -> [text]:
+    """Features the deck actually uses, in `slides_all_features` order."""
+    var used: [text] = []
+    for slide in deck:
+        if slide.notes != "":
+            used.push("notes")
+        if slide.builds.steps.len() > 0:
+            used.push("animation_builds")
+        if slide.transition_timing.duration_ms != 0 or slide.transition_timing.easing != "linear":
+            used.push("transition_timing")
+        if slide.transition != "":
+            used.push("transition")
+            if slide.transition != "fade" and slide.transition != "wipe" and slide.transition != "push":
+                used.push("unmapped_transition")
+        # "#FFFFFF" is the model default (`slide_with_elements`), which both
+        # formats reproduce on load.
+        if slide.background != "" and slide.background.to_upper() != "#FFFFFF":
+            used.push("background")
+        match slide.layout:
+            SlideLayout.TitleSlide: used.push("layout")
+            SlideLayout.SectionHeader: used.push("layout")
+            SlideLayout.TwoColumn: used.push("two_column_layout")
+            SlideLayout.Blank: used.push("")
+            SlideLayout.TitleContent: used.push("")
+        match slide.layout:
+            SlideLayout.TitleSlide:
+                if slide.elements.len() > 1:
+                    used.push("layout_body")
+            SlideLayout.SectionHeader:
+                if slide.elements.len() > 1:
+                    used.push("layout_body")
+            _: used.push("")
+        if not deck_geometry_lossless(slide):
+            used.push("element_geometry")
+        for el in slide.elements:
+            match el.kind:
+                SlideElementKind.TextBox(content):
+                    if el.id != "title" and not el.id.starts_with("body") and not el.id.starts_with("bullet"):
+                        used.push("free_text_box")
+                SlideElementKind.ImageEl(src, alt):
+                    used.push("image")
+                    if not (src.ends_with(".png") and file_exists(src)):
+                        used.push("non_png_image")
+                SlideElementKind.TableEl(rows): used.push("table")
+                SlideElementKind.ShapeEl(shape_type, fill_color): used.push("shape")
+    var out: [text] = []
+    for f in slides_all_features():
+        if used.contains(f):
+            out.push(f)
+    out
+
+fn slides_dropped_features(deck: [Slide], format: text) -> [text]:
+    val supported = slides_format_features(format)
+    var dropped: [text] = []
+    for f in slides_deck_features(deck):
+        if not supported.contains(f):
+            dropped.push(f)
+    dropped
+
+fn slides_save_as(deck: [Slide], path: text, format: text, allow_lossy: bool) -> Result<[text], WriterSaveError>:
+    """Export `deck` to `path` as `format`; same contract as
+    `writer_save_as` (LossySave refusal writes nothing unless
+    `allow_lossy`; odp/pdf have no exporter -> UnsupportedFormat)."""
+    if not slides_export_formats().contains(format):
+        return Err(WriterSaveError.UnsupportedFormat(format: format))
+    val dropped = slides_dropped_features(deck, format)
+    if dropped.len() > 0 and not allow_lossy:
+        return Err(WriterSaveError.LossySave(dropped: dropped))
+    var ok = false
+    if format == "pptx":
+        ok = file_atomic_write_bytes_durable(path, deck_to_pptx_bytes(deck))
+    else:
+        ok = file_atomic_write_status(path, deck_to_text(deck)) == 0
+    if not ok:
+        return Err(WriterSaveError.WriteFailed(path: path))
+    Ok(dropped)
+
+fn macro_chart_svg(sheet: Sheet, label_range: text, value_range: text, title: text) -> text:
+    """An SVG bar chart from two sheet ranges (labels, values)."""
+    sheet_bar_chart_svg(sheet, label_range, value_range, title)
+
+fn macro_export_chart(sheet: Sheet, label_range: text, value_range: text, title: text, out_path: text) -> bool:
+    """Write an SVG bar chart built from sheet ranges to disk."""
+    write_file(out_path, sheet_bar_chart_svg(sheet, label_range, value_range, title))
+
+fn macro_sort_range(sheet: Sheet, range_a1: text, key_col: i32, ascending: bool, has_header: bool) -> Sheet:
+    """Sort a range of cells by a key column. Returns the updated sheet.
+
+    Example macro: `sh = macro_sort_range(sh, "A1:C10", 0, true, true)`
+    """
+    sheet_sort_range(sheet, range_a1, key_col, ascending, has_header)
+
+fn macro_filter_rows(sheet: Sheet, range_a1: text, col: i32, criteria: text) -> [i64]:
+    """Filter rows in a range by criteria in a column. Returns 1-based row numbers.
+
+    Example macro: `rows = macro_filter_rows(sh, "A1:C10", 1, ">100")`
+    """
+    sheet_filter_rows(sheet, range_a1, col, criteria)
+
+fn macro_pivot(sheet: Sheet, range_a1: text, row_key_col: i32, col_key_col: i32, value_col: i32, agg: text) -> Sheet:
+    """Group a range by one or two key columns, aggregate a value column
+    (sum|count|average|min|max), and return the pivot result as a new Sheet
+    (via pivot_to_sheet) ready for macro_save_sheet/macro_export_html.
+    `col_key_col = -1` selects the one-dimensional form. A bad range/column/
+    agg fails closed to an empty Sheet (pivot_build returns `[]`).
+
+    Example macro: `piv = macro_pivot(sh, "A1:C6", 0, 1, 2, "sum")`
+    """
+    val result = pivot_build(sheet, range_a1, row_key_col, col_key_col, value_col, agg)
+    pivot_to_sheet(result, "pivot")
+
+fn macro_cond_css(sheet: Sheet, rules: [CondRule], cell_a1: text) -> text:
+    """Evaluate conditional formatting rules for a cell. Returns CSS string.
+
+    Example macro:
+    ```
+    val rule = CondRule(range: "A1:C10", kind: "cell_value", criteria: ">50",
+                        n: 0i64, css: "background:#fde7e9")
+    val css = macro_cond_css(sh, [rule], "A1")
+    ```
+    """
+    cond_css_for_cell(sheet, rules, cell_a1)
+
+# =========================================================================
+# Writer documents (extended)
+# =========================================================================
+
+fn macro_find(doc: RichDocument, needle: text) -> [text]:
+    """Search document for text. Returns hit locations as 'blockIndex:offset' strings.
+
+    Example macro: `hits = macro_find(doc, "invoice")`
+    """
+    document_find(doc, needle)
+
+fn macro_replace(doc: RichDocument, needle: text, replacement: text) -> RichDocument:
+    """Replace all occurrences of text in a document. Returns updated document.
+
+    Example macro: `doc = macro_replace(doc, "2025", "2026")`
+    """
+    document_replace(doc, needle, replacement)
+
+fn macro_word_count(doc: RichDocument) -> i64:
+    """Count words in a document (whitespace-separated tokens).
+
+    Example macro: `count = macro_word_count(doc)`
+    """
+    document_word_count_new(doc)
+
+fn macro_character_count(doc: RichDocument) -> i64:
+    """Count characters in a document (excluding newlines).
+
+    Example macro: `count = macro_character_count(doc)`
+    """
+    document_character_count(doc)
+
+fn macro_paragraph_count(doc: RichDocument) -> i64:
+    """Count paragraphs in a document (non-empty text blocks).
+
+    Example macro: `count = macro_paragraph_count(doc)`
+    """
+    document_paragraph_count(doc)
+
+fn macro_merge_fields(doc: RichDocument) -> [text]:
+    """Extract mail-merge field names ({{name}}) from document.
+
+    Example macro: `fields = macro_merge_fields(doc)`
+    """
+    merge_fields(doc)
+
+fn macro_merge_all_markdown(doc: RichDocument, sheet: Sheet) -> text:
+    """Merge document against all data rows in sheet, return markdown.
+
+    Example macro: `merged_text = macro_merge_all_markdown(doc, sheet_data)`
+    """
+    merge_all_markdown(doc, sheet)
+
+# =========================================================================
+# Writer documents: track changes
+# =========================================================================
+
+fn macro_track_insert(doc: RichDocument, block_idx: i32, offset: i32, text_: text, author: text) -> RichDocument:
+    """Insert text at a character offset within one block, tracked as an
+    insert-revision by author (splits spans as needed). Returns updated
+    document.
+
+    Example macro: `doc = macro_track_insert(doc, 0, 5, " there", "Alice")`
+    """
+    tracked_insert(doc, block_idx, offset, text_, author)
+
+fn macro_track_delete(doc: RichDocument, block_idx: i32, from: i32, to: i32, author: text) -> RichDocument:
+    """Mark a character range within one block as deleted by author — the
+    text stays in the document (Office semantics) until accepted. Returns
+    updated document.
+
+    Example macro: `doc = macro_track_delete(doc, 0, 0, 5, "Carol")`
+    """
+    tracked_delete(doc, block_idx, from, to, author)
+
+fn macro_accept_revision(doc: RichDocument, id: text) -> RichDocument:
+    """Accept one pending revision by id (insert: keep text, strip mark;
+    delete: remove the marked spans). Returns updated document.
+
+    Example macro: `doc = macro_accept_revision(doc, "1")`
+    """
+    accept_revision(doc, id)
+
+fn macro_reject_revision(doc: RichDocument, id: text) -> RichDocument:
+    """Reject one pending revision by id — the inverse of accept (insert:
+    remove the inserted spans; delete: restore the text, strip mark).
+    Returns updated document.
+
+    Example macro: `doc = macro_reject_revision(doc, "1")`
+    """
+    reject_revision(doc, id)
+
+fn macro_accept_all_revisions(doc: RichDocument) -> RichDocument:
+    """Accept every pending revision in the document. Returns updated document.
+
+    Example macro: `doc = macro_accept_all_revisions(doc)`
+    """
+    accept_all(doc)
+
+fn macro_reject_all_revisions(doc: RichDocument) -> RichDocument:
+    """Reject every pending revision in the document. Returns updated document.
+
+    Example macro: `doc = macro_reject_all_revisions(doc)`
+    """
+    reject_all(doc)
+
+fn macro_track_changes_summary(doc: RichDocument) -> [text]:
+    """One "<id>|<author>|<kind>|<affected text>" line per pending revision.
+
+    Example macro: `lines = macro_track_changes_summary(doc)`
+    """
+    revisions_summary(doc)
+
+fn macro_final_text(doc: RichDocument) -> text:
+    """The accepted-preview reading of the document (Show Markup off):
+    delete-marked text excluded, insert-marked text included.
+
+    Example macro: `text_ = macro_final_text(doc)`
+    """
+    final_text(doc)
+
+# =========================================================================
+# Mail rules
+# =========================================================================
+
+fn macro_mail_rules(emails: [Email], rules_text: text) -> [Email]:
+    """Parse a rules spec and apply it to a mailbox (first-matching-rule-wins
+    per email). Returns the NEW email list; reassign.
+
+    Example macro:
+        val rules_text = "ToArchive | from contains \"alex\" | move Archive"
+        var inbox = my_emails()
+        inbox = macro_mail_rules(inbox, rules_text)
+    """
+    val rules = parse_rules(rules_text)
+    apply_rules(emails, rules)
+
+# =========================================================================
+# Cell formats (styled exports)
+# =========================================================================
+
+fn macro_set_format(formats: SheetFormats, cell_a1: text, num_fmt: text, bold: bool, bg: text, fg: text) -> SheetFormats:
+    """Set one cell's display format. Returns the updated container; reassign.
+
+    Pass "" for num_fmt/bg/fg attributes you do not want to set.
+
+    Example macro:
+        var fmts = empty_sheet_formats()
+        fmts = macro_set_format(fmts, "B2", "0.00", true, "#ffe4b5", "#7a2e00")
+    """
+    val spec = FormatSpec(num_fmt: num_fmt, bold: bold, bg: bg, fg: fg)
+    formats_set(formats, cell_a1, spec)
+
+fn macro_parse_formats(spec_text: text) -> SheetFormats:
+    """Parse a plain-text format spec into a SheetFormats container.
+
+    One cell per line: an A1 ref followed by space-separated attributes —
+    `bold`, `num_fmt=<excel-fmt>`, `bg=<#rrggbb>`, `fg=<#rrggbb>`:
+
+        B2 num_fmt=0.00 bold bg=#ffe4b5 fg=#7a2e00
+        B3 num_fmt=0.0%
+
+    Blank lines and lines starting with '#' are skipped; unknown attributes
+    are ignored; a line needs a ref plus at least one attribute. This is the
+    format the CLI's `convert ... --styles <file>` flag reads.
+
+    Example macro: `val fmts = macro_parse_formats(read_file("fmt.txt"))`
+    """
+    var formats = empty_sheet_formats()
+    val lines = spec_text.split("\n")
+    var li = 0
+    while li < lines.len():
+        val line = lines[li].trim()
+        li = li + 1
+        if line != "" and not line.starts_with("#"):
+            val parts = line.split(" ")
+            if parts.len() >= 2:
+                var num_fmt = ""
+                var bold = false
+                var bg = ""
+                var fg = ""
+                var pi = 1
+                while pi < parts.len():
+                    val tok = parts[pi]
+                    if tok == "bold":
+                        bold = true
+                    elif tok.starts_with("num_fmt="):
+                        num_fmt = tok.substring(8)
+                    elif tok.starts_with("bg="):
+                        bg = tok.substring(3)
+                    elif tok.starts_with("fg="):
+                        fg = tok.substring(3)
+                    pi = pi + 1
+                val spec = FormatSpec(num_fmt: num_fmt, bold: bold, bg: bg, fg: fg)
+                formats = formats_set(formats, parts[0], spec)
+    formats
+
+fn macro_save_xlsx_formatted(sheet: Sheet, formats: SheetFormats, path: text) -> bool:
+    """Write the sheet as a styled .xlsx (number formats, bold, colors).
+
+    Example macro: `macro_save_xlsx_formatted(sh, fmts, "out.xlsx")`
+    """
+    val bytes = sheet_to_xlsx_bytes_formatted(sheet, formats)
+    file_write_bytes(path, bytes)
+
+fn macro_save_fods_formatted(sheet: Sheet, formats: SheetFormats, path: text) -> bool:
+    """Write the sheet as a styled flat-ODF .fods (automatic styles + data styles).
+
+    Example macro: `macro_save_fods_formatted(sh, fmts, "out.fods")`
+    """
+    val xml = sheet_to_fods_formatted(sheet, formats)
+    write_file(path, xml)
+
+# =========================================================================
+# Data Validation
+# =========================================================================
+
+fn macro_validation_add(rules: ValidationRules, target_ref: text, kind: text,
+                        list_values: text, min: f64, max: f64,
+                        formula_text: text, message: text) -> ValidationRules:
+    """Add or update a data validation rule for a cell or column.
+
+    Example macro:
+        var rules = empty_validation_rules()
+        rules = macro_validation_add(rules, "A1", "list", "Yes,No,Maybe",
+                                     0.0, 0.0, "", "Select Yes, No, or Maybe")
+        rules = macro_validation_add(rules, "B1", "whole_number",
+                                     "", 0.0, 100.0, "", "Must be 0-100")
+    """
+    validation_add(rules, target_ref, kind, list_values, min, max, formula_text, message)
+
+fn macro_validation_check(rules: ValidationRules, sheet: Sheet, cell_a1: text,
+                          proposed_text: text) -> (bool, text):
+    """Validate a proposed cell value against applicable rules.
+
+    Returns (true, "") if valid, or (false, error_message) if not.
+
+    Example macro:
+        val result = macro_validation_check(rules, sh, "A1", "Yes")
+        if not result.0:
+            println("Validation failed: {result.1}")
+    """
+    validation_check(rules, sheet, cell_a1, proposed_text)
+
+fn macro_validate_sheet(rules: ValidationRules, sheet: Sheet) -> [ValidationViolation]:
+    """Validate all cells in a sheet against applicable rules.
+
+    Returns ValidationViolation records containing ref and message for failed cells.
+
+    Example macro:
+        val violations = macro_validate_sheet(rules, sh)
+        for v in violations:
+            println("{v.ref}: {v.message}")
+    """
+    validate_sheet(rules, sheet)
+
+# =========================================================================
+# Export
+# =========================================================================
+
+fn macro_export_html(surface: text, in_path: text, out_path: text) -> bool:
+    """Render a document/sheet/deck file to a styled HTML page on disk."""
+    if not file_exists(in_path):
+        return false
+    val result = office_render_source(surface, in_path, read_file(in_path))
+    write_file(out_path, result.html_output)
+
+# =========================================================================
+# Simple-ERP bridge
+# =========================================================================
+
+fn macro_erp_to_sheet(records_text: text, name: text) -> Sheet:
+    """Parse a Simple-ERP ubslog v1 records file (sale.write events) into a
+    Calc Sheet (header id/channel/subtotal/tax/paid/status/audit_note) so the
+    full sheet toolchain (formulas, pivot, charts, xlsx/fods export, sort/
+    find) applies. See app.office.erp_bridge module docstring for the ERP
+    schema/format findings this bridge is based on.
+
+    Example macro:
+        val records_text = read_file("erp_sales.ubslog")
+        var sh = macro_erp_to_sheet(records_text, "sales")
+        sh = macro_recalc(sh)
+    """
+    erp_records_to_sheet(records_text, name)
+
+fn macro_erp_invoice_md(sheet: Sheet, row: i32) -> text:
+    """Render one ERP Sale row (1-based data row; row 1 reads sheet row 2)
+    from a Sheet built by macro_erp_to_sheet into invoice markdown, using the
+    bridge's default_invoice_template and the mail-merge machinery. Returns
+    markdown ready for macro_save_document or the .docx/.odt converters.
+
+    Example macro:
+        val sh = macro_erp_to_sheet(records_text, "sales")
+        val invoice_md = macro_erp_invoice_md(sh, 1)
+        write_file("invoice_1.md", invoice_md)
+    """
+    val doc = erp_invoice_from_sheet(sheet, row, default_invoice_template())
+    document_to_markdown(doc)
+
+fn macro_set_number_format(formats: SheetFormats, cell_a1: text, code: text) -> SheetFormats:
+    """Set a cell's Excel-style number-format code only ("0.00", "#,##0.00",
+    "0.0%", "$#,##0.00", "0.00E+00", "yyyy-mm-dd", ...), preserving any
+    bold/bg/fg already recorded for it. Returns the updated container;
+    reassign.
+
+    Example macro:
+        var fmts = empty_sheet_formats()
+        fmts = macro_set_number_format(fmts, "B2", "#,##0.00")
+    """
+    sheet_set_number_format(formats, cell_a1, code)
+
+fn macro_get_cell_formatted(sheet: Sheet, formats: SheetFormats, cell_a1: text) -> text:
+    """Read a cell's display text honoring its number-format code, falling
+    back to plain display when unformatted or non-numeric.
+
+    Example macro: `val shown = macro_get_cell_formatted(sh, fmts, "B2")`
+    """
+    cell_display_formatted(sheet, formats, cell_a1)
+
+# =========================================================================
+# Collaboration: three-way sheet merge
+# =========================================================================
+
+fn macro_sheet_merge3(base: Sheet, mine: Sheet, theirs: Sheet) -> MergeResult:
+    """Three-way merge of a common ancestor (base) against two independently
+    edited copies (mine, theirs). Mine wins when both sides changed the same
+    cell to different values (conflicts are still recorded); see
+    app.office.sheets.merge module docstring for the full merge-rule table.
+
+    Example macro:
+        val result = macro_sheet_merge3(base_sheet, mine_sheet, theirs_sheet)
+        macro_save_sheet(result.merged, "merged.csv")
+    """
+    sheet_merge3(base, mine, theirs)
+
+fn macro_merge_conflicts(result: MergeResult) -> [text]:
+    """One "<ref>|base=<b>|mine=<m>|theirs=<t>" line per merge conflict.
+
+    Example macro:
+        for line in macro_merge_conflicts(result):
+            println(line)
+    """
+    conflict_report(result)
+
+fn macro_sheet_diff(base: Sheet, current: Sheet) -> [text]:
+    """Change list from `base` to `current` as shippable "op|<kind>|<ref>|
+    <text>" lines: set/clear cell ops in row-major order, then hide/unhide
+    row-visibility ops. Ship the lines to a peer holding the same base and
+    replay with macro_sheet_apply; reconcile overlaps with
+    macro_sheet_merge3. See app.office.sheets.sync for the op model.
+
+    Example macro:
+        for line in macro_sheet_diff(base_sheet, edited_sheet):
+            println(line)
+    """
+    val ops = sheet_diff(base, current)
+    ops_to_lines(ops)
+
+fn macro_sheet_apply(sheet: Sheet, lines: [text]) -> Sheet:
+    """Replay "op|<kind>|<ref>|<text>" lines (from macro_sheet_diff) onto a
+    sheet; formulas are recalculated when any applied op sets formula text.
+    Returns the updated sheet — reassign.
+
+    Example macro:
+        sh = macro_sheet_apply(sh, diff_lines)
+    """
+    val ops = lines_to_ops(lines)
+    sheet_apply(sheet, ops)
+
+# =========================================================================
+# Table queries: select / sort / join / group-by
+# =========================================================================
+
+fn macro_sheet_select(sheet: Sheet, header_row: i64, cols: [text], criteria_col: text, criteria: text) -> Sheet:
+    """SELECT `cols` FROM `sheet` WHERE `criteria_col` matches `criteria`
+    (header NAMES, resolved against the 1-based `header_row`; pass ""
+    for `criteria_col` to select every row unfiltered). See
+    app.office.sheets.query module docstring for full criteria semantics.
+
+    Example macro:
+        val projected = macro_sheet_select(sh, 1, ["Region", "Qty"], "Region", "East")
+    """
+    sheet_select(sheet, header_row, cols, criteria_col, criteria)
+
+fn macro_sheet_sort_by(sheet: Sheet, header_row: i64, keys: [text], ascending: [bool]) -> Sheet:
+    """ORDER BY `keys` (header names) with per-key `ascending` flags: a
+    stable, numeric-aware multi-key sort of the sheet's data rows.
+
+    Example macro:
+        val sorted = macro_sheet_sort_by(sh, 1, ["Region", "Qty"], [true, false])
+    """
+    sheet_sort_by(sheet, header_row, keys, ascending)
+
+fn macro_sheet_join(left: Sheet, right: Sheet, header_row: i64, left_key: text, right_key: text, join_kind: text) -> Sheet:
+    """JOIN `left` and `right` on `left_key` = `right_key` (header names);
+    `join_kind` is "inner" or "left". Honest nested-loop join — see
+    app.office.sheets.query module docstring for output-column and
+    unmatched-row semantics.
+
+    Example macro:
+        val joined = macro_sheet_join(orders, products, 1, "Product", "Product", "left")
+    """
+    sheet_join(left, right, header_row, left_key, right_key, join_kind)
+
+fn macro_sheet_group_agg(sheet: Sheet, header_row: i64, group_col: text, value_col: text, agg: text) -> Sheet:
+    """GROUP BY `group_col`, aggregate `value_col` with `agg`
+    ("sum"/"count"/"average"/"min"/"max"); result sheet is
+    [group, agg] rows plus a final "Total" row (the aggregate over every
+    value, not an aggregate-of-aggregates).
+
+    Example macro:
+        val totals = macro_sheet_group_agg(sh, 1, "Region", "Qty", "sum")
+    """
+    sheet_group_agg(sheet, header_row, group_col, value_col, agg)
+
+# =========================================================================
+# Notes notebooks (notebook -> sections -> pages)
+# =========================================================================
+
+fn macro_notes_new(name: text) -> Notebook:
+    """A new, empty notes notebook. Every notes mutator RETURNS the updated
+    notebook; reassign it.
+
+    Example macro:
+        var nb = macro_notes_new("Project X")
+    """
+    notebook_new(name)
+
+fn macro_notes_add_page(nb: Notebook, section: text, title: text, markdown_text: text) -> Notebook:
+    """Add a markdown page to `section` (auto-created). Re-adding an
+    existing (section, title) replaces that page's body.
+
+    Example macro:
+        nb = macro_notes_add_page(nb, "Meetings", "Kickoff", "# Kickoff\\n\\nAgenda...")
+    """
+    add_page(nb, section, title, markdown_text)
+
+fn macro_notes_search(nb: Notebook, query: text) -> [text]:
+    """Case-insensitive full-text search; one "section|title|<matching line>"
+    hit per matching page (title matches count).
+
+    Example macro:
+        for hit in macro_notes_search(nb, "agenda"):
+            println(hit)
+    """
+    notes_search(nb, query)

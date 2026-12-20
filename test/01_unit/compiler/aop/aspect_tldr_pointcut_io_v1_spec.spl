@@ -1,0 +1,401 @@
+# @req REQ-ASPECT-TLDR-POINTCUT-001
+# @req REQ-ASPECT-TLDR-POINTCUT-002
+"""
+# Aspect TLDR publication and incremental pointcut IO
+
+## Purpose and audience
+
+Purpose: document and pin the file-facing half of
+`src/compiler/80.driver/cache/aspect_tldr_section_writer_v1.spl`:
+
+- `aspect_tldr_publish_sections_v1` writes a module's `.tldr` companion with
+  its base sections plus the `aspect-decl|` and `join-point|` sections;
+- `aspect_tldr_read_sections_v1` reads those two sections back;
+- `aspect_tldr_persist_pointcuts_v1` records a digest baseline of a
+  directory's pointcut facts next to the cache;
+- `aspect_tldr_pointcut_changes_from_dir_v1` compares the baseline with the
+  current sections and tells the incremental planner which module files a
+  pointcut edit can change.
+
+Every scenario compiles real aspect modules in memory, writes real companion
+files under `build/test_tmp`, and judges the result through the same
+`pointcut_affected_files_v1` the incremental planner uses.
+
+Audience: compiler engineers who maintain the incremental aspect cache and
+reviewers deciding what an aspect edit is allowed to rebuild.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/aop/aspect_tldr_pointcut_io_v1_spec.spl`
+   from the repository root. Each scenario writes below
+   `build/test_tmp/aspect_tldr_io_<microseconds>_<tag>`, a directory of its own.
+2. Measure coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/dir_tldr_aspect.md
+Plan: doc/03_plan/compiler/aspect_cache/aspect_tldr_async_trace_plan.md (AW-1, AW-2)
+Architecture: doc/04_architecture/compiler/aspect_dynload/typed_facet_pipeline_2026-08-22.md
+Design: doc/05_design/compiler/cache/aspect_tldr_async_trace.md (sections 3 and 7)
+
+## Assumptions and preconditions
+
+A module's companion lives at `<tldr root>/<logical path without .spl>.tldr`.
+The baseline file is `<cache dir>/pointcuts.tldr`; its first line is
+`pointcuts-v1` and its second line `digest=<sha256>`. A section that does not
+decode is never trusted: the directory's facts become incomplete, and an
+incomplete answer makes every member file affected.
+
+## Decision inventory (MC/DC)
+
+| Function | Decision | Covering scenario |
+|----------|----------|-------------------|
+| `aspect_tldr_publish_sections_v1` | root or path empty | "publication refuses what it cannot write" |
+| | aspect entry or join-point entry refused | same |
+| | publish failed | same |
+| `join_point_tldr_entry_v2` | module path empty: use the module key | "a module without a path is owned by its key" |
+| `aspect_tldr_read_sections_v1` | root or path empty; companion missing | "reading finds nothing where nothing was written" |
+| | source given: checked read; source empty: raw read; raw read refused | "both sections are read back", "reading finds nothing ..." |
+| | entry is neither kind | "both sections are read back" (base sections are skipped) |
+| `_aspect_tldr_snapshot_eval_v1` | no path; section missing, refused, first profile, later profile | "the baseline reflects ...", "a directory with ..." scenarios |
+| | selector taken from the first row only | "the baseline reflects every module" |
+| `aspect_tldr_persist_pointcuts_v1` | cache dir or root empty; no aspect section | "the baseline is written only for aspect directories" |
+| `aspect_tldr_pointcut_changes_from_dir_v1` | root empty; neither side has aspects | "an unchanged directory ...", "the baseline is written ..." |
+| | recorded digest absent, equal and complete, equal and incomplete, different | "an unchanged ...", "a selector edit ...", "an unreadable section ..." |
+| digest sort | keys already ordered, keys out of order | "the baseline reflects every module" |
+
+Exclusions: the `row.selector != ""` condition of the first-selector rule is not driven false: no compiled `@advice` fixture yields a declaration row with an empty selector, and the codec itself does not forbid one. It is the only undriven condition of this module and stays inside the 5 percent allowance.
+
+## Compatibility and limitations
+
+The baseline is advisory: a missing or stale baseline never hides a change,
+it only makes the planner treat the directory as changed.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:aop
+# @tag:cache
+# @tag:coverage
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, file_write, file_read, file_exists}
+use app.io.time_ops.{time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.core.parser.{parser_initialization_generation_v1}
+use compiler.frontend.aspect_registry.{aspect_registry_seal_parser_inventory_v2}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.module_surface_declarations.{ModuleSurfaceParserOwner}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{
+    module_surface_trait_root_v2, module_surface_extension_root_v2
+}
+use compiler.common.cache_contract.directory_source_epoch_v2.{DirectorySourceEpochV2}
+use compiler.common.cache_contract.directory_category_projection_v2.{DirectoryCategoryProjectionV2}
+use compiler.common.cache_contract.directory_aspect_projection_v2.{DirectoryAspectSemanticV2}
+use compiler.common.cache_contract.join_point_section_v2.{join_point_section_of_entries_v2}
+use compiler.driver.cache.directory_aspect_capture_v2.{directory_aspect_capture_v2}
+use compiler.driver.cache.directory_aspect_semantic_v2.{directory_aspect_semantic_capture_v2}
+use compiler.driver.cache.module_artifacts_v1.{
+    module_tldr_companion_path_v1, module_tldr_companion_render_sections_v1
+}
+use compiler.driver.cache.aspect_tldr_section_writer_v1.{
+    aspect_tldr_publish_sections_v1, aspect_tldr_read_sections_v1,
+    aspect_tldr_persist_pointcuts_v1, aspect_tldr_pointcut_changes_from_dir_v1
+}
+use compiler.driver.cache.incremental_rebuild_plan_v1.{pointcut_affected_files_v1}
+
+val LOGICAL_ADVICE = "@advice(forward, submit)\n@readonly\n@noalloc\n@bounded_time\nfn observe():\n    return\n"
+val LOGICAL_SELECTOR_EDIT = "@advice(forward, pay)\n@readonly\n@noalloc\n@bounded_time\nfn observe():\n    return\n"
+val LOGICAL_WITH_CONST = LOGICAL_ADVICE + "\nval LIMIT: i64 = 3\n"
+val PLAIN_SOURCE = "fn ordinary() -> i64:\n    7\n"
+val PROFILE = "linux/x86_64"
+
+fn compile_aspect_mod(path: text, source: text) -> (DirectoryAspectSemanticV2, HirModule):
+    val before = parser_initialization_generation_v1()
+    val parsed = parse_and_build_module_checked_reference_v1(source, path).unwrap()
+    val after = parser_initialization_generation_v1()
+    expect(aspect_registry_seal_parser_inventory_v2(path, true)).to_equal(true)
+    val category = DirectoryCategoryProjectionV2(
+        canonical_path: path, source_identity: path,
+        source_digest: sha256_text(source), target_triple: "aarch64-unknown-linux-gnu",
+        preprocessed_digest: sha256_text(source),
+        cfg_decision_digest: sha256_text("fixture-without-cfg"),
+        environment_policy_digest: sha256_text("fixture-policy"),
+        trait_root: module_surface_trait_root_v2(parsed.traits),
+        extension_root: module_surface_extension_root_v2(parsed.impls, parsed.extend_enums))
+    val epoch = DirectorySourceEpochV2(driver_identity: 1, generation: 1)
+    val draft = directory_aspect_capture_v2(ModuleSurfaceParserOwner.new(parsed), path, category,
+        epoch, before, after).unwrap()
+    var lowering = HirLowering.with_filename(path)
+    val module = lowering.lower_parser_module_unstub(parsed, false)
+    val semantic = directory_aspect_semantic_capture_v2(draft, category, epoch, module, path).unwrap()
+    (semantic, module)
+
+# One scenario's private directory tree: <root>/tldr, <root>/cache, <root>/src.
+struct Dirs:
+    root: text
+    tldr: text
+    cache: text
+    src: text
+
+fn make_dirs(tag: text) -> Dirs:
+    val root = "build/test_tmp/aspect_tldr_io_{time_now_unix_micros()}_{tag}"
+    val dirs = Dirs(root: root, tldr: root + "/tldr", cache: root + "/cache", src: root + "/src")
+    expect(dir_create_all(dirs.tldr)).to_equal(true)
+    expect(dir_create_all(dirs.cache)).to_equal(true)
+    expect(dir_create_all(dirs.src)).to_equal(true)
+    dirs
+
+# Writes `source` as <src>/<name>.spl and publishes its companion; returns the module path.
+fn publish_module(dirs: Dirs, name: text, source: text) -> text:
+    val path = dirs.src + "/" + name + ".spl"
+    expect(file_write(path, source)).to_equal(true)
+    val (semantic, module) = compile_aspect_mod(path, source)
+    val published = aspect_tldr_publish_sections_v1(dirs.tldr, path, path, semantic, module, source, PROFILE, [])
+    expect(published.is_ok()).to_equal(true)
+    path
+
+# Replaces the companion of `path` by one that carries exactly `sections`.
+fn rewrite_companion(dirs: Dirs, path: text, source: text, sections: [text]):
+    val companion = module_tldr_companion_path_v1(dirs.tldr, path)
+    val rendered = module_tldr_companion_render_sections_v1(path, source, sections)
+    expect(file_write(companion, rendered)).to_equal(true)
+
+fn baseline_lines(dirs: Dirs) -> [text]:
+    file_read(dirs.cache + "/pointcuts.tldr").split("\n")
+
+fn count_prefixed(lines: [text], prefix: text) -> i64:
+    var n = 0
+    for line in lines:
+        if line.starts_with(prefix):
+            n = n + 1
+    n
+
+# @manual_section: Publishing
+describe "aspect_tldr_publish_sections_v1":
+    it "writes one companion carrying the base, aspect-decl and join-point sections":
+        # @req REQ-ASPECT-TLDR-POINTCUT-001
+        step("Compile a module with one `@advice` function and publish its companion")
+        val dirs = make_dirs("publish")
+        val path = dirs.src + "/aspects.spl"
+        val (semantic, module) = compile_aspect_mod(path, LOGICAL_ADVICE)
+        val published = aspect_tldr_publish_sections_v1(dirs.tldr, path, path, semantic, module,
+            LOGICAL_ADVICE, PROFILE, [])
+        # @capture(exec): companion path and file
+        step("The companion sits at the root plus the logical path without .spl, and exists")
+        expect(published.unwrap()).to_equal(dirs.tldr + "/" + dirs.src + "/aspects.tldr")
+        expect(file_exists(published.unwrap())).to_equal(true)
+
+    it "refuses what it cannot write":
+        # @req REQ-ASPECT-TLDR-POINTCUT-001
+        step("Publish with an empty root, an empty path, a foreign source, an owner-less module and a root that is a file")
+        val dirs = make_dirs("refuse")
+        val path = dirs.src + "/aspects.spl"
+        val (semantic, module) = compile_aspect_mod(path, LOGICAL_ADVICE)
+        val no_root = aspect_tldr_publish_sections_v1("", path, path, semantic, module, LOGICAL_ADVICE, PROFILE, [])
+        val no_path = aspect_tldr_publish_sections_v1(dirs.tldr, "", path, semantic, module, LOGICAL_ADVICE, PROFILE, [])
+        val foreign = aspect_tldr_publish_sections_v1(dirs.tldr, path, path, semantic, module, PLAIN_SOURCE, PROFILE, [])
+        val no_owner = aspect_tldr_publish_sections_v1(dirs.tldr, path, "", semantic, module, LOGICAL_ADVICE, PROFILE, [])
+        val blocker = dirs.root + "/blocker"
+        expect(file_write(blocker, "not a directory")).to_equal(true)
+        val unwritable = aspect_tldr_publish_sections_v1(blocker, path, path, semantic, module, LOGICAL_ADVICE, PROFILE, [])
+        # @capture(exec): refusal reasons
+        step("Each call is refused with its own reason and writes no companion")
+        expect(no_root.unwrap_err()).to_equal("aspect-tldr-path-empty")
+        expect(no_path.unwrap_err()).to_equal("aspect-tldr-path-empty")
+        expect(foreign.unwrap_err()).to_equal("advice-body-unavailable")  # oracle: the handler span is not in the foreign text
+        expect(no_owner.unwrap_err()).to_equal("join-point-owner-missing")
+        expect(unwritable.unwrap_err().starts_with("aspect-tldr-publish-failed:")).to_equal(true)
+        expect(file_exists(module_tldr_companion_path_v1(dirs.tldr, path))).to_equal(false)
+
+    it "a module without a path is owned by its key":
+        # @req REQ-ASPECT-TLDR-POINTCUT-001
+        step("Publish a module whose HIR carries no path, under a module key")
+        val dirs = make_dirs("nopath")
+        val path = dirs.src + "/aspects.spl"
+        val (semantic, module) = compile_aspect_mod(path, LOGICAL_ADVICE)
+        var pathless = module
+        pathless.path = ""
+        val published = aspect_tldr_publish_sections_v1(dirs.tldr, path, "keyed/module", semantic, pathless,
+            LOGICAL_ADVICE, PROFILE, [])
+        val (_aspects, joins) = aspect_tldr_read_sections_v1(dirs.tldr, path, LOGICAL_ADVICE)
+        val section = join_point_section_of_entries_v2(joins).section
+        # @capture(exec): owner file of the join-point section
+        step("The section's owner file is the module key")
+        expect(published.is_ok()).to_equal(true)
+        expect(section.owner_file).to_equal("keyed/module")
+
+# @manual_section: Reading
+describe "aspect_tldr_read_sections_v1":
+    it "both sections are read back, with or without the source check":
+        # @req REQ-ASPECT-TLDR-POINTCUT-001
+        step("Publish a module, then read it with its source, with no source and with another source")
+        val dirs = make_dirs("read")
+        val path = publish_module(dirs, "aspects", LOGICAL_WITH_CONST)
+        val (checked_aspect, checked_join) = aspect_tldr_read_sections_v1(dirs.tldr, path, LOGICAL_WITH_CONST)
+        val (raw_aspect, raw_join) = aspect_tldr_read_sections_v1(dirs.tldr, path, "")
+        val (stale_aspect, stale_join) = aspect_tldr_read_sections_v1(dirs.tldr, path, PLAIN_SOURCE)
+        # @capture(exec): section counts of each read
+        step("The companion also holds a base const section; both reads give only the two aspect sections; a foreign source gives none")
+        expect([checked_aspect.len(), checked_join.len()]).to_equal([1, 1])
+        expect(checked_aspect[0].starts_with("aspect-decl|")).to_equal(true)
+        expect(checked_join[0].starts_with("join-point|")).to_equal(true)
+        expect([raw_aspect.len(), raw_join.len()]).to_equal([1, 1])
+        expect(raw_aspect[0]).to_equal(checked_aspect[0])
+        expect(file_read(module_tldr_companion_path_v1(dirs.tldr, path)).contains("section: const ")).to_equal(true)  # oracle: the base const section was written and is skipped by the read
+        expect([stale_aspect.len(), stale_join.len()]).to_equal([0, 0])  # oracle: the source digest does not match
+
+    it "finds nothing where nothing was written":
+        # @req REQ-ASPECT-TLDR-POINTCUT-001
+        step("Read with an empty root, an empty path, no companion, and a companion that is not a companion")
+        val dirs = make_dirs("readnone")
+        val path = dirs.src + "/aspects.spl"
+        val (no_root_a, no_root_j) = aspect_tldr_read_sections_v1("", path, LOGICAL_ADVICE)
+        val (no_path_a, no_path_j) = aspect_tldr_read_sections_v1(dirs.tldr, "", LOGICAL_ADVICE)
+        val (missing_a, missing_j) = aspect_tldr_read_sections_v1(dirs.tldr, path, LOGICAL_ADVICE)
+        expect(file_write(dirs.root + "/junk.spl", "junk")).to_equal(true)
+        val junk_companion = module_tldr_companion_path_v1(dirs.tldr, dirs.root + "/junk.spl")
+        expect(dir_create_all(dirs.tldr + "/" + dirs.root)).to_equal(true)
+        expect(file_write(junk_companion, "not a tldr companion")).to_equal(true)
+        val (junk_raw_a, junk_raw_j) = aspect_tldr_read_sections_v1(dirs.tldr, dirs.root + "/junk.spl", "")
+        val (junk_checked_a, junk_checked_j) = aspect_tldr_read_sections_v1(dirs.tldr, dirs.root + "/junk.spl", "junk")
+        # @capture(exec): section counts of each read
+        step("Every read returns two empty lists")
+        expect([no_root_a.len(), no_root_j.len(), no_path_a.len(), no_path_j.len()]).to_equal([0, 0, 0, 0])
+        expect([missing_a.len(), missing_j.len(), junk_raw_a.len(), junk_raw_j.len()]).to_equal([0, 0, 0, 0])
+        expect([junk_checked_a.len(), junk_checked_j.len()]).to_equal([0, 0])
+
+# @manual_section: Baseline and change detection
+describe "aspect_tldr_persist_pointcuts_v1 and aspect_tldr_pointcut_changes_from_dir_v1":
+    it "the baseline is written only for aspect directories":
+        # @req REQ-ASPECT-TLDR-POINTCUT-002
+        step("Persist with an empty cache dir, an empty root, a module that was never published and an aspect module")
+        val dirs = make_dirs("baseline")
+        val aspect_path = publish_module(dirs, "aspects", LOGICAL_ADVICE)
+        val no_cache = aspect_tldr_persist_pointcuts_v1("", dirs.tldr, [aspect_path])
+        val no_root = aspect_tldr_persist_pointcuts_v1(dirs.cache, "", [aspect_path])
+        val nothing_to_do = aspect_tldr_persist_pointcuts_v1(dirs.cache, dirs.tldr, [dirs.src + "/never_published.spl"])
+        val after_noop = file_exists(dirs.cache + "/pointcuts.tldr")
+        val written = aspect_tldr_persist_pointcuts_v1(dirs.cache, dirs.tldr, [aspect_path])
+        val lines = baseline_lines(dirs)
+        # @capture(exec): baseline file after each call
+        step("Only the last call writes the file, with its header, a 64-hex digest, and complete=1")
+        expect([no_cache, no_root, nothing_to_do]).to_equal([true, true, true])
+        expect(after_noop).to_equal(false)  # oracle: no aspect section, no baseline
+        expect(written).to_equal(true)
+        expect(lines[0]).to_equal("pointcuts-v1")
+        expect(lines[1].starts_with("digest=")).to_equal(true)
+        expect(lines[1].byte_len()).to_equal(7 + 64)  # oracle: "digest=" plus a sha256 hex
+        expect(count_prefixed(lines, "complete=1")).to_equal(1)
+
+    it "an unchanged directory has no affected files and a selector edit affects the edited module":
+        # @req REQ-ASPECT-TLDR-POINTCUT-002
+        step("Persist the baseline, ask for changes, then republish the module with an edited selector and ask again")
+        val dirs = make_dirs("edit")
+        val path = publish_module(dirs, "aspects", LOGICAL_ADVICE)
+        expect(aspect_tldr_persist_pointcuts_v1(dirs.cache, dirs.tldr, [path])).to_equal(true)
+        val unchanged = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, [path], [path])
+        step("Republish the selector-edited module")
+        val edited_path = publish_module(dirs, "aspects", LOGICAL_SELECTOR_EDIT)
+        val changed = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, [path], [edited_path])
+        # @capture(exec): one change per ask and the files each affects
+        step("The unchanged ask affects no file; the edited ask affects the module")
+        expect(unchanged.len()).to_equal(1)
+        expect(pointcut_affected_files_v1(unchanged).len()).to_equal(0)  # oracle: same digest, nothing to rebuild
+        expect(changed.len()).to_equal(1)
+        expect(pointcut_affected_files_v1(changed).contains(path)).to_equal(true)
+
+    it "asks for nothing without a root or without aspects and trusts no missing baseline":
+        # @req REQ-ASPECT-TLDR-POINTCUT-002
+        step("Ask with an empty root, over a module that was never published, with no baseline, with a baseline holding no digest, and with an empty previous set")
+        val dirs = make_dirs("nobaseline")
+        val path = publish_module(dirs, "aspects", LOGICAL_ADVICE)
+        val plain_path = dirs.src + "/plain.spl"
+        val no_root = aspect_tldr_pointcut_changes_from_dir_v1("", dirs.cache, [path], [path])
+        val plain = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, [plain_path], [plain_path])
+        val no_baseline = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, [path], [path])
+        expect(file_write(dirs.cache + "/pointcuts.tldr", "pointcuts-v1\ncomplete=1\n")).to_equal(true)
+        val no_digest = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, [path], [path])
+        val first_time = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, "", [], [path])
+        # @capture(exec): changes and affected files of each ask
+        step("No root and no aspects give no change; the other asks give one, and a first-time build affects the module")
+        expect(no_root.len()).to_equal(0)
+        expect(plain.len()).to_equal(0)
+        expect(no_baseline.len()).to_equal(1)
+        expect(pointcut_affected_files_v1(no_baseline).len()).to_equal(0)  # oracle: both sides read the same sections
+        expect(no_digest.len()).to_equal(1)
+        expect(pointcut_affected_files_v1(no_digest).len()).to_equal(0)
+        expect(first_time.len()).to_equal(1)
+        expect(pointcut_affected_files_v1(first_time).contains(path)).to_equal(true)  # oracle: nothing was known before, so the module is affected
+
+    it "the baseline reflects every module and a selector is taken from the first declaration":
+        # @req REQ-ASPECT-TLDR-POINTCUT-002
+        step("Publish two modules in reverse name order under one profile and persist their baseline")
+        val dirs = make_dirs("two")
+        val zeta = publish_module(dirs, "zeta", LOGICAL_ADVICE)
+        val alpha = publish_module(dirs, "alpha", LOGICAL_SELECTOR_EDIT)
+        val persisted = aspect_tldr_persist_pointcuts_v1(dirs.cache, dirs.tldr, [zeta, alpha])
+        val lines = baseline_lines(dirs)
+        val again = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, [zeta, alpha], [zeta, alpha])
+        # @capture(exec): baseline lines and affected files
+        step("The baseline holds one declaration line per module, and neither a repeat nor a reorder affects a file")
+        expect(persisted).to_equal(true)
+        expect(count_prefixed(lines, "apply=decl:")).to_equal(2)  # oracle: one leaf digest per module
+        expect(count_prefixed(lines, "complete=1")).to_equal(1)
+        expect(pointcut_affected_files_v1(again).len()).to_equal(0)
+
+    it "a directory with one kind of section is incomplete":
+        # @req REQ-ASPECT-TLDR-POINTCUT-002
+        step("Rewrite one module's companion to keep only its join-point section, and another's to keep only its aspect-decl section")
+        val dirs = make_dirs("onekind")
+        val only_join = publish_module(dirs, "only_join", LOGICAL_ADVICE)
+        val only_decl = publish_module(dirs, "only_decl", LOGICAL_SELECTOR_EDIT)
+        val (_unused_decl, join_join) = aspect_tldr_read_sections_v1(dirs.tldr, only_join, LOGICAL_ADVICE)
+        val (decl_decl, _unused_join) = aspect_tldr_read_sections_v1(dirs.tldr, only_decl, LOGICAL_SELECTOR_EDIT)
+        rewrite_companion(dirs, only_join, LOGICAL_ADVICE, join_join)
+        rewrite_companion(dirs, only_decl, LOGICAL_SELECTOR_EDIT, decl_decl)
+        val persisted_join = aspect_tldr_persist_pointcuts_v1(dirs.cache, dirs.tldr, [only_join])
+        val join_lines = baseline_lines(dirs)
+        val asked_join = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, [only_join], [only_join])
+        val persisted_decl = aspect_tldr_persist_pointcuts_v1(dirs.cache, dirs.tldr, [only_decl])
+        val decl_lines = baseline_lines(dirs)
+        # @capture(exec): completeness and declaration lines of each baseline
+        step("A join-point-only directory has no declaration line and an incomplete shard (the current, unintended behaviour of the fallback selector); a declaration-only directory lacks its join-point section and is incomplete")
+        expect([persisted_join, persisted_decl]).to_equal([true, true])
+        expect(count_prefixed(join_lines, "complete=0")).to_equal(1)  # oracle: observed, not intended. The writer falls back to `execution(*)` when no declaration exists and the selector parser rejects it, so the shard is incomplete (doc/08_tracking/bug/aspect_tldr_writer_fallback_selector_never_parses_2026-12-01.md); flip this to complete=1 when that bug is fixed
+        expect(asked_join.len()).to_equal(1)
+        expect(count_prefixed(join_lines, "apply=decl:")).to_equal(0)  # oracle: no declaration section was written
+        expect(count_prefixed(decl_lines, "complete=0")).to_equal(1)  # oracle: the member has no join-point section
+        expect(count_prefixed(decl_lines, "apply=decl:")).to_equal(1)
+
+    it "an unreadable section makes the directory incomplete and every member affected":
+        # @req REQ-ASPECT-TLDR-POINTCUT-002
+        step("Rewrite one module's companion with a corrupt aspect-decl section and another's with a corrupt join-point section")
+        val dirs = make_dirs("corrupt")
+        val bad_decl = publish_module(dirs, "bad_decl", LOGICAL_ADVICE)
+        val bad_join = publish_module(dirs, "bad_join", LOGICAL_SELECTOR_EDIT)
+        val good = publish_module(dirs, "good", LOGICAL_ADVICE)
+        val (_unused_a, decl_j) = aspect_tldr_read_sections_v1(dirs.tldr, bad_decl, LOGICAL_ADVICE)
+        val (join_a, _unused_j) = aspect_tldr_read_sections_v1(dirs.tldr, bad_join, LOGICAL_SELECTOR_EDIT)
+        rewrite_companion(dirs, bad_decl, LOGICAL_ADVICE, ["aspect-decl|garbage", decl_j[0]])
+        rewrite_companion(dirs, bad_join, LOGICAL_SELECTOR_EDIT, [join_a[0], "join-point|garbage"])
+        val paths = [bad_decl, bad_join, good]
+        val persisted = aspect_tldr_persist_pointcuts_v1(dirs.cache, dirs.tldr, paths)
+        val lines = baseline_lines(dirs)
+        val recorded_incomplete = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, paths, paths)
+        step("Replace the baseline by one with another digest and ask again over the same paths")
+        expect(file_write(dirs.cache + "/pointcuts.tldr", "pointcuts-v1\ndigest=stale\n")).to_equal(true)
+        val stale = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, paths, paths)
+        # @capture(exec): baseline completeness and affected files
+        step("The baseline says complete=0, and a stale baseline over incomplete facts affects every member")
+        expect(persisted).to_equal(true)
+        expect(count_prefixed(lines, "complete=0")).to_equal(1)
+        expect(recorded_incomplete.len()).to_equal(1)
+        expect(stale.len()).to_equal(1)
+        val affected = pointcut_affected_files_v1(stale)
+        expect([affected.contains(bad_decl), affected.contains(bad_join), affected.contains(good)]).to_equal([true, true, true])

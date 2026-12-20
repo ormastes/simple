@@ -1,0 +1,98 @@
+# @req DF-01
+# @req DF-03
+# Run the same source in interpreter and native modes.
+
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.pure.collections.{flatten}
+
+struct QueryAddress:
+    region: i64
+
+struct QueryRow:
+    id: i64
+    age: i64
+    active: bool
+    address: QueryAddress
+
+struct QueryValue:
+    row_id: i64
+    children: [i64]
+    score: u32?
+    initial: char?
+
+fn query_rows() -> [QueryRow]:
+    [
+        QueryRow(id: 11, age: 22, active: true, address: QueryAddress(region: 9)),
+        QueryRow(id: 12, age: 48, active: false, address: QueryAddress(region: 4)),
+        QueryRow(id: 13, age: 17, active: true, address: QueryAddress(region: 5)),
+        QueryRow(id: 14, age: 42, active: true, address: QueryAddress(region: 4))
+    ]
+
+fn active_adult_ids(rows: [QueryRow], adult_age: i64) -> [i64]:
+    rows[(.age >= adult_age) and .active][.id]
+
+describe "typed collection query brackets":
+    it "filters typed records with a captured value and preserves order":
+        val rows = query_rows()
+        val ids = active_adult_ids(rows, 18)
+        expect(ids).to_equal([11, 14])
+        expect(rows.len()).to_equal(4)
+
+    it "extracts a nested typed column and keeps its sequence behavior":
+        val rows: [QueryRow] = query_rows()
+        val regions: [i64] = rows[.address.region]
+        expect(regions).to_equal([9, 4, 5, 4])
+        expect(regions[1]).to_equal(4)
+
+    it "returns an empty column for no matching records":
+        val rows: [QueryRow] = query_rows()
+        val ids: [i64] = rows[.age > 150][.id]
+        expect(ids.len()).to_equal(0)
+
+    it "keeps indexing and slicing an ordinary array":
+        val ordinary = [10, 20, 30, 40]
+        expect(ordinary[1 + 1]).to_equal(30)
+        expect(ordinary[1:3]).to_equal([20, 30])
+
+    it "projects a declared array field and flattens in source order":
+        step("Flatten only the selected declaration and preserve duplicates")
+        val rows: [QueryValue] = [
+            QueryValue(row_id: 5, children: [2, 1], score: nil, initial: nil),
+            QueryValue(row_id: 4, children: [], score: Some(0u32), initial: nil),
+            QueryValue(row_id: 3, children: [1, 3], score: Some(6u32), initial: nil)
+        ]
+        val values: [i64] = flatten(rows[.children])
+        expect(values).to_equal([2, 1, 1, 3])
+
+    it "keeps optional U32 values in named projections after a coalesced filter":
+        step("Use the coalesced value to filter and the original value in the result")
+        val rows: [QueryValue] = [
+            QueryValue(row_id: 5, children: [], score: nil, initial: nil),
+            QueryValue(row_id: 4, children: [], score: Some(0u32), initial: nil),
+            QueryValue(row_id: 3, children: [], score: Some(6u32), initial: nil)
+        ]
+        val selected = rows[(.score ?? 0u32) == 0u32][.row_id, .score]
+        expect(selected.len()).to_equal(2)
+        expect(selected[0].row_id).to_equal(5)
+        expect(selected[0].score.?).to_equal(false)
+        expect(selected[1].row_id).to_equal(4)
+        expect(selected[1].score.?).to_equal(true)
+        expect(selected[1].score ?? 99u32).to_equal(0u32)
+
+    it "keeps absent, zero and non-ASCII character values distinct":
+        step("Project the declared optional character field from the selected rows")
+        val zero: char = 0 as char
+        val unicode: char = 955 as char
+        val fallback: char = 120 as char
+        val rows: [QueryValue] = [
+            QueryValue(row_id: 5, children: [], score: nil, initial: nil),
+            QueryValue(row_id: 4, children: [], score: nil, initial: Some(zero)),
+            QueryValue(row_id: 3, children: [], score: nil, initial: Some(unicode)),
+            QueryValue(row_id: 2, children: [], score: nil, initial: Some(fallback))
+        ]
+        val selected: [char?] = rows[.row_id > 2][.initial]
+        expect(selected.len()).to_equal(3)
+        expect(selected[0].?).to_equal(false)
+        expect(selected[1].?).to_equal(true)
+        expect(selected[1] ?? fallback).to_equal(zero)
+        expect(selected[2] ?? fallback).to_equal(unicode)

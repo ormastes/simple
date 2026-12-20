@@ -1,0 +1,96 @@
+# Purpose and audience: executable specification for verify{} DSL parsing, Transition IR rules 1..10, and finite reference evaluation.
+# @req REQ-DET-ARCH-DSL-01 REQ-DET-ARCH-IR-01 REQ-DET-ARCH-TLA-06
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use std.common.verification.transition_ir.{
+    validate_transition_model_ir, canonical_transition_model_text
+}
+use std.common.verification.verify_dsl_parser.{parse_verify_region}
+use std.common.verification.reference_eval.{evaluate_finite_model_reference}
+
+val BOUNDED_COUNTER_SRC = """
+model BoundedCounter:
+    const limit: Nat
+    assume positive_limit: limit > 0
+    state count: Nat = 0
+    action increment:
+        require count < limit
+        next count = count + 1
+    invariant bounded: count <= limit
+    terminal done: count == limit
+    temporal complete: eventually count == limit
+    fair weak increment
+theorem add_zero(n: Nat): n + 0 == n
+"""
+
+val RESOURCE_POOL_SRC = """
+model ResourcePool:
+    const capacity: Nat
+    const requests: Set<Nat>
+    state used: Nat = 0
+    action acquire(n: Nat):
+        require used + n <= capacity
+        next used = used + n
+    action release(n: Nat):
+        require n <= used
+        next used = used - n
+    step:
+        choose n in requests
+        any:
+            acquire(n)
+            release(n)
+    invariant valid_capacity: used <= capacity
+"""
+
+describe "Common verification DSL, Transition IR & finite reference evaluator":
+    it "parses BoundedCounter & theorem with explicit frame conditions and validates all rules":
+        step("parse BoundedCounter verify region")
+        val parsed = parse_verify_region("demo/counter.spl", BOUNDED_COUNTER_SRC)
+        expect(parsed.is_ok()).to_equal(true)
+        val unit_ir = parsed.unwrap()
+        expect(unit_ir.models.len()).to_equal(1)
+        expect(unit_ir.theorems.len()).to_equal(1)
+        val m = unit_ir.models[0]
+        expect(validate_transition_model_ir(m).is_empty()).to_equal(true)
+        expect(canonical_transition_model_text(m)).to_contain("terminal:done:count == limit")
+
+        step("evaluate BoundedCounter with limit=3 via native finite reference evaluator")
+        val eval_res = evaluate_finite_model_reference(m, {"limit": 3}, {}, 100)
+        expect(eval_res.all_invariants_hold).to_equal(true)
+        expect(eval_res.distinct_states).to_equal(4)
+        expect(eval_res.terminal_reached).to_equal(true)
+
+    it "parses ResourcePool step/choose/any and evaluates finite instance":
+        step("parse ResourcePool with parameterized acquire/release and step block")
+        val parsed = parse_verify_region("demo/pool.spl", RESOURCE_POOL_SRC)
+        expect(parsed.is_ok()).to_equal(true)
+        val m = parsed.unwrap().models[0]
+        expect(validate_transition_model_ir(m).is_empty()).to_equal(true)
+        val res = evaluate_finite_model_reference(m, {"capacity": 2}, {"requests": [0, 1, 2]}, 100)
+        expect(res.all_invariants_hold).to_equal(true)
+        expect(res.distinct_states).to_equal(3)
+
+    it "rejects rule violations: cyclic init, conflicting writes, uninstantiated parameterized action, unsupported":
+        step("reject uninstantiated parameterized action without step:")
+        val bad_param = """
+model BadParam:
+    state used: Nat = 0
+    action acquire(n: Nat):
+        require n > 0
+        next used = used + n
+"""
+        val u1 = parse_verify_region("bad.spl", bad_param).unwrap()
+        expect(validate_transition_model_ir(u1.models[0]).is_empty()).to_equal(false)
+
+        step("reject duplicate conflicting field write in one action")
+        val bad_dup = """
+model BadDup:
+    state x: Nat = 0
+    action step1:
+        next x = x + 1
+        next x = x + 2
+"""
+        val u2 = parse_verify_region("bad2.spl", bad_dup).unwrap()
+        expect(validate_transition_model_ir(u2.models[0]).is_empty()).to_equal(false)

@@ -1,0 +1,120 @@
+"""
+The typed (`[u32]`) font-atlas and image uploads are the DEFAULT, not opt-in.
+
+Measured 2026-11-30 on web_catalog/html.html 900x760 (interim seed,
+interpreter mode): with the byte lane as default, `font_atlas_pack_u32_to_u8`
+cost 22.2 s over 3 frames (4 full repacks of the 1024x1024 atlas, up to 5.7 s
+each) and `image_pack_u32_to_u8` cost 3.0 s over 339 composites. Both loops
+exist only because the byte marshaller masks each element to one byte; the
+typed lane hands the caller's own words to `rt_vulkan_copy_to_buffer_u32`,
+which widens them to four little-endian bytes on the runtime side.
+
+The old-binary hazard that made the lanes opt-in
+(`doc/08_tracking/bug/typed_vulkan_upload_no_fallback_on_old_binary_2026-09-11.md`)
+no longer gates anything: `_draw_shadow_rect_device` and
+`draw_gradient_layer_device` already call the same extern unconditionally on
+the default path. `SIMPLE_VK_FONT_UPLOAD=bytes` / `SIMPLE_VK_IMAGE_UPLOAD=bytes`
+keep the byte lane reachable as an A/B control.
+
+The device case REQUIRES a real Vulkan device and fails (never skips) when the
+engine falls back: a CPU lane would report zero packs because it never reached
+the upload at all.
+"""
+
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_native_readback_opt_in, vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer,
+    vulkan_sffi_copy_to_buffer_u32, vulkan_sffi_read_buffer_bytes}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{
+    vulkan_font_pack_full_count, vulkan_font_pack_incremental_count, vulkan_font_pack_reset}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{
+    vulkan_font_upload_u32_requested, vulkan_image_upload_u32_requested,
+    vulkan_font_upload_last_mode}
+
+fn font_bytes_forced() -> bool:
+    (env_get("SIMPLE_VK_FONT_UPLOAD") ?? "") == "bytes"
+
+fn image_bytes_forced() -> bool:
+    (env_get("SIMPLE_VK_IMAGE_UPLOAD") ?? "") == "bytes"
+
+fn surface_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var bad: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
+
+describe "typed vulkan upload default":
+    it "the typed extern puts each word on the device little-endian":
+        # Hand-written oracle: what `rt_vulkan_copy_to_buffer_u32` must put on
+        # the device for these words, byte for byte, read back from the buffer.
+        val e = Engine2D.create_with_backend_fast(8, 8, "vulkan")
+        expect(e.backend_name()).to_equal("vulkan")
+        val words: [u32] = [0x11223344u32, 0xAABBCCDDu32, 0u32, 0xFFFFFFFFu32, 0x80000001u32]
+        val expected: [u8] = [0x44u8, 0x33u8, 0x22u8, 0x11u8,
+            0xDDu8, 0xCCu8, 0xBBu8, 0xAAu8,
+            0u8, 0u8, 0u8, 0u8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0x01u8, 0u8, 0u8, 0x80u8]
+        val buf = vulkan_sffi_alloc_buffer(expected.len().to_i64(), 3)
+        expect(buf > 0).to_equal(true)
+        expect(vulkan_sffi_copy_to_buffer_u32(buf, words, 0)).to_equal(true)
+        val got = vulkan_sffi_read_buffer_bytes(buf, expected.len().to_i64(), 0)
+        vulkan_sffi_free_buffer(buf)
+        e.shutdown()
+        expect(got.len()).to_equal(expected.len())
+        var bad = 0
+        var i = 0
+        while i < expected.len():
+            if got[i] != expected[i]:
+                bad = bad + 1
+            i = i + 1
+        expect(bad).to_equal(0)
+
+    it "takes the typed font-atlas lane unless bytes is forced":
+        expect(vulkan_font_upload_u32_requested()).to_equal(not font_bytes_forced())
+
+    it "takes the typed image lane unless bytes is forced":
+        expect(vulkan_image_upload_u32_requested()).to_equal(not image_bytes_forced())
+
+    it "draws text twice on the default lane without packing the atlas on the host":
+        # Odd width and two colours, so a stride or channel error cannot hide.
+        var cpu = Engine2D.create_with_backend_fast(257, 64, "cpu_simd")
+        cpu.clear(0xFFFFFFFFu32)
+        cpu.draw_text(4, 4, "Hamburgefonstiv", 0xFF000000u32, 16)
+        cpu.draw_text(5, 30, "Hamburgefonstiv", 0xFF2266AAu32, 16)
+        val want = cpu.read_pixels()
+        cpu.shutdown()
+        val e = Engine2D.create_with_backend_fast(257, 64, "vulkan")
+        expect(e.backend_name()).to_equal("vulkan")
+        vulkan_font_pack_reset()
+        e.clear(0xFFFFFFFFu32)
+        e.draw_text(4, 4, "Hamburgefonstiv", 0xFF000000u32, 16)
+        e.draw_text(5, 30, "Hamburgefonstiv", 0xFF2266AAu32, 16)
+        e.finalize_compute_frame_no_readback()
+        val packs = vulkan_font_pack_full_count() + vulkan_font_pack_incremental_count()
+        val mode = vulkan_font_upload_last_mode()
+        # The typed lane parks the atlas and copies it at submit; a copy that
+        # declines there draws NO text while mode/packs still look right, so
+        # the surface must equal the cpu_simd raster byte for byte.
+        val px = e.read_pixels_with_source().pixels
+        e.shutdown()
+        expect(surface_mismatches(px, want)).to_equal(0)
+        if font_bytes_forced():
+            expect(mode).to_equal("bytes")
+            expect(packs > 0).to_equal(true)
+        else:
+            expect(mode).to_equal("u32")
+            expect(packs).to_equal(0)
+
+    it "reads the surface back with the native bulk unpack unless loop is forced":
+        # The interpreted readback unpack was ~3.7 s of each 6.4 s warm vulkan
+        # frame on web_catalog/html.html 900x760 (684,000 px per readback).
+        val forced = (env_get("SIMPLE_VK_READBACK") ?? "") == "loop"
+        expect(vulkan_sffi_native_readback_opt_in()).to_equal(not forced)

@@ -1,0 +1,78 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# Bug: option_arg_guard_sites_access_ui_2026-12-16 (doc/08_tracking/bug/db/)
+#
+# A Rust seed built from release/1.0.0 rejects an Option local passed to a
+# non-Option parameter (E1003 E-OPTION-ARG) unless the HIR lowerer sees a
+# presence guard. `if root == nil: "" else: f(root)` (an if-EXPRESSION) is
+# never seen as a guard, and the statement guards in
+# access_validate_snapshot_action / win_text_route_action were not honoured
+# either, so the whole module failed to lower and every spec that reached it
+# through a JIT/compiled lane failed to compile. The single-file lane pins
+# the interpreter, which never runs that check, so this spec opts into the
+# JIT to see it.
+#
+# Positive examples: present roots/targets keep their values.
+# Negative examples: a missing root/target keeps the old fallback text and
+# error codes.
+#
+# @jit_spec_entry
+
+use std.spec.{describe, it, expect, step}
+use common.ui.access_cli_grammar.{access_validate_snapshot_action, access_result_from_snapshot, ACCESS_OPERATION_LIST}
+use common.ui.access_types.{UiAccessNode, UiAccessSurface, UiAccessSnapshot}
+use common.ui.win_text_access.{win_text_route_action, WinTextSnapshot, WinTextActionRequest}
+
+fn _root(id: text, surface: text, enabled: bool, actions: [text]) -> UiAccessNode:
+    UiAccessNode(canonical_id: id, surface_id: surface, widget_id: "root", kind: "gui", visible: true, focused: false, enabled: enabled, selected: false, text_value: surface, props: [], child_ids: [], action_names: actions)
+
+fn _snapshot() -> UiAccessSnapshot:
+    UiAccessSnapshot(
+        protocol_version: 1,
+        snapshot_revision: 3,
+        mode: "NORMAL",
+        active_surface: "a",
+        surfaces: [
+            UiAccessSurface(surface_id: "a", title: "Alpha", active: true, window_id: "1", app_id: "app.a", root_canonical_id: "a#root"),
+            UiAccessSurface(surface_id: "m", title: "Missing", active: false, window_id: "2", app_id: "", root_canonical_id: "m#root")
+        ],
+        nodes: [_root("a#root", "a", true, ["click"])],
+        recent_events: []
+    )
+
+describe "Option-returning node lookups lower under the JIT (E-OPTION-ARG)":
+    it "validates a present target and reports a missing one":
+        step("present target with an advertised action")
+        match access_validate_snapshot_action(_snapshot(), "a#root", "click"):
+            case Ok(node): expect(node.canonical_id).to_equal("a#root")
+            case Err(e): expect(e.code).to_equal("unexpected")
+        step("missing target keeps target_not_found")
+        match access_validate_snapshot_action(_snapshot(), "x#root", "click"):
+            case Ok(_): expect("ok").to_equal("target_not_found")
+            case Err(e): expect(e.code).to_equal("target_not_found")
+        step("present target without the action keeps unsupported_action")
+        match access_validate_snapshot_action(_snapshot(), "a#root", "drag"):
+            case Ok(_): expect("ok").to_equal("unsupported_action")
+            case Err(e): expect(e.code).to_equal("unsupported_action")
+
+    it "lists a window whose root node is missing with fallback cells":
+        val result = access_result_from_snapshot(ACCESS_OPERATION_LIST, "src", "sess", _snapshot(), 0)
+        expect(result.rows.len()).to_equal(3)
+        step("present root fills kind/state/focus")
+        expect(result.rows[1][3]).to_equal("gui")
+        expect(result.rows[1][4]).to_equal("ready")
+        expect(result.rows[1][9]).to_equal("click")
+        step("missing root keeps the '-' fallbacks")
+        expect(result.rows[2][3]).to_equal("-")
+        expect(result.rows[2][4]).to_equal("-")
+        expect(result.rows[2][9]).to_equal("-")
+        step("JSON items keep null for the missing root")
+        expect(result.payload_json.contains("\"state\":null")).to_equal(true)
+
+    it "routes an action to a present target and refuses a missing one":
+        val snap = WinTextSnapshot(access: _snapshot(), sources: [])
+        val ok = win_text_route_action(snap, WinTextActionRequest(target_id: "a#root", action: "", text_value: "", x: 0, y: 0))
+        expect(ok.ok).to_equal(true)
+        expect(ok.action).to_equal("click")
+        val missing = win_text_route_action(snap, WinTextActionRequest(target_id: "x#root", action: "click", text_value: "", x: 0, y: 0))
+        expect(missing.ok).to_equal(false)
+        expect(missing.code).to_equal("target_not_found")

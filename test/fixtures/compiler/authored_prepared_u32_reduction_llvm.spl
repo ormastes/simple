@@ -1,0 +1,50 @@
+use compiler.driver.driver_source_llvm_ir.{compile_source_to_llvm_ir}
+
+fn has_exact_reduction_calls(ir: text, site: text, projection: text) -> bool:
+    var active = false
+    var found = 0
+    var calls = 0
+    var projections = 0
+    for line in ir.split("\n"):
+        if line.starts_with("define "):
+            val symbol = line.split("(")[0]
+            active = symbol.ends_with(site) or symbol.ends_with(site + "\"")
+            if active: found = found + 1
+        elif line == "}":
+            active = false
+        elif active and (line.contains("call ") or line.contains("invoke ")):
+            if line.contains("processing_submit_u32_reduction_query_ready"): return false
+            if line.contains("processing_submit_u32_reduce_projection_ready"): calls = calls + 1
+            if projection != "" and (line.contains("." + projection + "(") or line.contains("." + projection + "\"(")):
+                projections = projections + 1
+    val expected_projections = if projection == "": 0 else: 1
+    found == 1 and calls == 1 and projections == expected_projections
+
+fn main() -> i64:
+    val target = "aarch64-unknown-linux-gnu"
+    val built = compile_source_to_llvm_ir("test/fixtures/compiler/authored_prepared_u32_reduction_native.spl", target, false)
+    if not built.is_success():
+        print(built.error)
+        return 1
+    var entry_found = false
+    var owner_found = false
+    for i in 0..built.module_count():
+        val name = built.module_names[i]
+        val ir = built.module_irs[i]
+        if name == built.entry_module_name:
+            if not has_exact_reduction_calls(ir, "submit_batch", "projected"): return 2
+            if not has_exact_reduction_calls(ir, "submit_empty", "projected"): return 3
+            if not has_exact_reduction_calls(ir, "submit_filtered", "projected_in_range"): return 7
+            if not has_exact_reduction_calls(ir, "submit_inline", ""): return 8
+            entry_found = true
+        if name.ends_with("processing.dataframe_u32_reduce"):
+            for line in ir.split("\n"):
+                if line.starts_with("define ") and line.contains("processing_submit_u32_reduce_projection_ready"):
+                    owner_found = true
+    if not entry_found or not owner_found: return 4
+    val bad = compile_source_to_llvm_ir("test/fixtures/compiler/authored_prepared_u32_reduction_effectful.spl", target, false)
+    if bad.is_success(): return 5
+    if not bad.error.contains("collection-query-requires-single-tail") and
+            not bad.error.contains("collection-query-requires-plain-unary-function"): return 6
+    print("PASS authored ready reduction call identity and effectful projection rejection")
+    0

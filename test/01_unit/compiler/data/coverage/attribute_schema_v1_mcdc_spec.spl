@@ -1,0 +1,241 @@
+# @cover src/compiler/00.common/data/attribute_schema_v1.spl 95%
+"""
+## Purpose and audience
+AttributeStoreV1, AttrI64StoreV1 and AttrGroupStoreV1 keep one node attribute on the
+main node, in an id-indexed array, in an array reached through a per-node index, or in
+a hash, and they must answer the same presence, value and retirement questions on every
+placement. This spec pins the refusals and the edge cases the placement parity specs
+do not reach. Readers are compiler authors who apply a node attribute to a pool.
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/data/coverage/attribute_schema_v1_mcdc_spec.spl
+## Compatibility and limitations
+Pointer placements are rejected at construction, so the pointer arms inside the store
+methods cannot be reached through the public API.
+## Verification guidance and troubleshooting
+A RED scenario names the placement it ran on; compare the same operation on the other
+placements before changing a store.
+"""
+# Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+# @manual_section: Attribute store edge cases
+
+use std.spec.*
+use compiler.common.data.attribute_schema_v1.*
+
+class Cells:
+    cells: [i64?]
+
+impl Cells:
+    static fn create() -> Cells:
+        Cells(cells: [])
+
+impl AttrOwnerV1<i64> for Cells:
+    fn owner_read(node: i64) -> i64?:
+        if node < 0 or node >= self.cells.len():
+            return None
+        self.cells[node]
+    me owner_write(node: i64, value: i64?):
+        while self.cells.len() <= node:
+            self.cells = self.cells.push(None)
+        self.cells[node] = value
+
+fn store_for(token: text) -> AttributeStoreV1<i64>:
+    attr_store_for_token_v1("op", token, Cells.create()).unwrap()
+
+describe "Attribute tokens":
+    it "maps every placement token both ways and refuses an unknown one":
+        # @req NODEATTR-SCHEMA-01
+        step("Parse each placement token and print each placement back")
+        val tokens = [("direct", "direct"), ("embed", "direct"), ("embedded", "direct"), ("column", "column"),
+            ("sparse_hash", "sparse_hash"), ("array_index", "array_index"), ("array_ptr", "array_ptr"), ("hash_ptr", "hash_ptr")]
+        step("Verify the round trip and the refusal")
+        # @capture(exec): token round trip and refusal message
+        for pair in tokens:
+            expect(attr_placement_token_v1(attr_placement_from_token_v1(pair.0).unwrap())).to_equal(pair.1)
+        expect(attr_placement_from_token_v1("btree").unwrap_err()).to_contain("unknown attribute storage token")
+
+    it "maps layout tokens with soa as the default":
+        # @req NODEATTR-SCHEMA-01
+        step("Parse soa, the empty token, aos and an unknown one")
+        step("Verify the layouts and the refusal")
+        # @capture(exec): layout tokens
+        expect(attr_layout_token_v1(attr_layout_from_token_v1("soa").unwrap())).to_equal("soa")
+        expect(attr_layout_token_v1(attr_layout_from_token_v1("").unwrap())).to_equal("soa")  # oracle: an absent token means the default layout
+        expect(attr_layout_token_v1(attr_layout_from_token_v1("aos").unwrap())).to_equal("aos")
+        expect(attr_layout_from_token_v1("tiled").unwrap_err()).to_contain("unknown attribute data layout")
+
+describe "Attribute store edge cases":
+    it "refuses a negative node id on every placement":
+        # @req NODEATTR-SCHEMA-02
+        step("Set a negative node on embedded, column, array_index and sparse_hash stores")
+        step("Verify each refusal names the node")
+        # @capture(exec): refusal per placement
+        for token in ["direct", "column", "array_index", "sparse_hash"]:
+            var store = store_for(token)
+            expect(store.set(-1, 5).unwrap_err()).to_contain("negative node id")
+            expect(store.has(-1)).to_be(false)
+
+    it "answers absent for a node that was never written, on every placement":
+        # @req NODEATTR-SCHEMA-02
+        step("Read a node beyond what any placement has stored")
+        step("Verify the absent error and a false presence")
+        # @capture(exec): absent answers
+        for token in ["direct", "column", "array_index", "sparse_hash"]:
+            val store = store_for(token)
+            expect(store.has(9)).to_be(false)
+            expect(store.get(9).unwrap_err()).to_contain("absent")
+            expect(store.len()).to_equal(0)
+
+    it "retires present nodes and ignores absent ones, on every placement":
+        # @req NODEATTR-SCHEMA-02
+        step("Set two nodes, retire one, retire it again, retire an unknown node")
+        step("Verify counts and that the other node survives")
+        # @capture(exec): counts after retirement
+        for token in ["direct", "column", "array_index", "sparse_hash"]:
+            var store = store_for(token)
+            store.set(2, 20)
+            store.set(5, 50)
+            expect(store.retire(2)).to_be(true)
+            expect(store.retire(2)).to_be(false)  # oracle: already retired
+            expect(store.retire(77)).to_be(false)
+            expect(store.len()).to_equal(1)
+            expect(store.has(5)).to_be(true)
+            expect(store.get(5).unwrap()).to_equal(50)
+
+    it "overwrites in place without growing the count":
+        # @req NODEATTR-SCHEMA-02
+        step("Set the same node twice on every placement")
+        step("Verify the latest value and a count of one")
+        # @capture(exec): value and count
+        for token in ["direct", "column", "array_index", "sparse_hash"]:
+            var store = store_for(token)
+            store.set(3, 1)
+            store.set(3, 2)
+            expect(store.get(3).unwrap()).to_equal(2)
+            expect(store.len()).to_equal(1)  # oracle: an overwrite is not a new entry
+
+    it "reuses the side slot of a retired node on array_index":
+        # @req NODEATTR-SCHEMA-02
+        step("Set, retire, then set another node")
+        var store = store_for("array_index")
+        store.set(1, 10)
+        val first_slots = store.side_slots()
+        store.retire(1)
+        store.set(8, 80)
+        step("Verify no extra slot was added and the slot lookup is consistent")
+        # @capture(exec): slot counts
+        expect(first_slots).to_equal(1)
+        expect(store.side_slots()).to_equal(1)  # oracle: the freed slot is reused
+        expect(store.get(8).unwrap()).to_equal(80)
+        expect(store.placement_token()).to_equal("array_index")
+        expect(store.slot_of(8)).to_equal(0)
+        expect(store.slot_of(99)).to_equal(-1)
+
+describe "Detached and indexed stores":
+    it "builds each supported detached placement and refuses the rest":
+        # @req NODEATTR-SCHEMA-03
+        step("Build a detached store for every placement")
+        val column = attr_store_detached_v1("a", AttrPlacementV1.Column)
+        val hash = attr_store_detached_v1("a", AttrPlacementV1.SparseHash)
+        val index = attr_store_detached_v1("a", AttrPlacementV1.ArrayIndex)
+        val embedded = attr_store_detached_v1("a", AttrPlacementV1.Embedded)
+        val array_ptr = attr_store_detached_v1("a", AttrPlacementV1.ArrayPointer)
+        val hash_ptr = attr_store_detached_v1("a", AttrPlacementV1.HashPointer)
+        step("Verify which succeed and the refusal messages")
+        # @capture(exec): result per placement
+        expect(column.is_ok()).to_be(true)
+        expect(hash.is_ok()).to_be(true)
+        expect(index.is_ok()).to_be(true)
+        expect(embedded.unwrap_err()).to_contain("needs an owner")
+        expect(array_ptr.unwrap_err()).to_contain("unsupported")
+        expect(hash_ptr.unwrap_err()).to_contain("unsupported")
+
+    it "refuses pointer tokens at construction and builds an indexed store over a caller index":
+        # @req NODEATTR-SCHEMA-03
+        step("Build from pointer tokens and from an explicit index owner")
+        val array_ptr = attr_store_for_token_v1("op", "array_ptr", Cells.create())
+        val hash_ptr = attr_store_for_token_v1("op", "hash_ptr", Cells.create())
+        var indexed: AttributeStoreV1<i64> = attr_store_indexed_v1("op", Cells.create())
+        indexed.set(4, 40)
+        step("Verify the refusals and that the indexed store works")
+        # @capture(exec): results
+        expect(array_ptr.unwrap_err()).to_contain("unsupported")
+        expect(hash_ptr.unwrap_err()).to_contain("unsupported")
+        expect(indexed.get(4).unwrap()).to_equal(40)
+        expect(indexed.len()).to_equal(1)
+
+describe "Scalar i64 store":
+    it "stores, overwrites, reuses slots and retires on every supported placement":
+        # @req NODEATTR-SCHEMA-03
+        step("Run the same sequence on column, sparse_hash and array_index")
+        for placement in [AttrPlacementV1.Column, AttrPlacementV1.SparseHash, AttrPlacementV1.ArrayIndex]:
+            var store = attr_i64_store_v1("n", placement).unwrap()
+            expect(store.set(-1, 1)).to_be(false)
+            expect(store.has(4)).to_be(false)
+            expect(store.get(4).is_err()).to_be(true)
+            expect(store.set(4, 40)).to_be(true)
+            expect(store.set(4, 41)).to_be(true)
+            expect(store.set(1, 10)).to_be(true)
+            expect(store.get(4).unwrap()).to_equal(41)
+            expect(store.len()).to_equal(2)
+            expect(store.retire(1)).to_be(true)
+            expect(store.retire(1)).to_be(false)
+            expect(store.set(6, 60)).to_be(true)
+            expect(store.get(6).unwrap()).to_equal(60)
+            expect(store.placement_token().len()).to_be_greater_than(0)
+        step("Verify the refusals for placements without a scalar array")
+        # @capture(exec): refusals
+        expect(attr_i64_store_v1("n", AttrPlacementV1.Embedded).unwrap_err()).to_contain("needs an owner")
+        expect(attr_i64_store_v1("n", AttrPlacementV1.ArrayPointer).unwrap_err()).to_contain("unsupported")
+        expect(attr_i64_store_v1("n", AttrPlacementV1.HashPointer).unwrap_err()).to_contain("unsupported")
+
+describe "Grouped attribute store":
+    it "refuses a group with no side array or no fields":
+        # @req NODEATTR-SCHEMA-04
+        step("Build groups on embedded and hash placements and with zero fields")
+        val embedded = attr_group_store_v1("g", AttrPlacementV1.Embedded, 2, AttrLayoutV1.Soa)
+        val hash = attr_group_store_v1("g", AttrPlacementV1.SparseHash, 2, AttrLayoutV1.Aos)
+        val empty = attr_group_store_v1("g", AttrPlacementV1.Column, 0, AttrLayoutV1.Soa)
+        step("Verify each refusal")
+        # @capture(exec): refusal messages
+        expect(embedded.unwrap_err()).to_contain("no side array")
+        expect(hash.unwrap_err()).to_contain("no side array")
+        expect(empty.unwrap_err()).to_contain("at least one field")
+
+    it "validates node and field ranges on set and get":
+        # @req NODEATTR-SCHEMA-04
+        step("Set and get with a negative node, a negative field and a field past the end")
+        var group: AttrGroupStoreV1<i64> = attr_group_store_v1("g", AttrPlacementV1.Column, 2, AttrLayoutV1.Soa).unwrap()
+        step("Verify each refusal")
+        # @capture(exec): refusal messages
+        expect(group.set(-1, 0, 1).unwrap_err()).to_contain("negative node id")
+        expect(group.set(0, -1, 1).unwrap_err()).to_contain("out of range")
+        expect(group.set(0, 2, 1).unwrap_err()).to_contain("out of range")
+        expect(group.get(0, -1).unwrap_err()).to_contain("out of range")
+        expect(group.get(0, 2).unwrap_err()).to_contain("out of range")
+        expect(group.get(0, 0).unwrap_err()).to_contain("absent")
+
+    it "keeps rows apart, reuses retired rows and ignores retiring an absent node":
+        # @req NODEATTR-SCHEMA-04
+        step("Run the same sequence for each placement and layout pairing")
+        for placement in [AttrPlacementV1.Column, AttrPlacementV1.ArrayIndex]:
+            for layout in [AttrLayoutV1.Aos, AttrLayoutV1.Soa]:
+                var group: AttrGroupStoreV1<i64> = attr_group_store_v1("g", placement, 2, layout).unwrap()
+                expect(group.set(3, 0, 30).is_ok()).to_be(true)
+                expect(group.set(3, 1, 31).is_ok()).to_be(true)
+                expect(group.set(5, 0, 50).is_ok()).to_be(true)
+                expect(group.has(3)).to_be(true)
+                expect(group.has(4)).to_be(false)
+                expect(group.rows()).to_equal(2)
+                expect(group.get(3, 1).unwrap()).to_equal(31)
+                expect(group.get(5, 1).unwrap_err()).to_contain("absent")  # oracle: field 1 of node 5 was never written
+                expect(group.retire(3)).to_be(true)
+                expect(group.retire(3)).to_be(false)
+                expect(group.retire(40)).to_be(false)
+                expect(group.set(7, 0, 70).is_ok()).to_be(true)
+                expect(group.rows()).to_equal(2)
+                expect(group.layout_token().len()).to_equal(3)
+        step("Verify the loop ran every pairing without failure")
+        # @capture(exec): row counts per pairing
+        expect(attr_layout_token_v1(AttrLayoutV1.Aos)).to_equal("aos")

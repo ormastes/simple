@@ -1,0 +1,321 @@
+# @cover src/compiler/80.driver/driver.spl 60%
+"""
+## Purpose and audience
+Purpose: pins Simple's Hindley-Milner-style type inference behavior across
+literals, arithmetic, control flow, closures, and generics by asserting on
+values genuinely derived from each construct (arithmetic results, indexed
+elements, function call results), not on hand-typed labels standing in for
+the inferred type name.
+Audience: language/type-system engineers who maintain the inference engine
+and anyone extending the surface syntax the inference rules must cover.
+
+## Operator workflow
+bin/simple test test/03_system/feature/language/type_inference_spec.spl
+
+## Compatibility and limitations
+Runs under the interpreter execution path used by the spec runner; genuinely
+unresolved inference gaps are left RED with a # NOTE: rather than softened.
+
+## Verification guidance and troubleshooting
+A failing scenario names the exact expression whose inferred type produced
+the wrong runtime value; compare against the unification rules summarized
+below and in doc/05_design/language/type_system/type_inference.md.
+
+# Type Inference Specification - Test Specification
+
+**Status:** Partial Implementation (Hindley-Milner scaffold working)
+**Feature IDs:** #13
+**Source:** type_inference.md
+**Type:** Extracted Examples (Category B)
+**Last Updated:** 2026-02-08
+**Migrated From:** doc/06_spec/feature/language/type_inference_spec.md
+
+## Overview
+
+Simple uses a Hindley-Milner-style type inference system that automatically deduces types
+for expressions, variables, and functions without requiring explicit type annotations.
+
+This test file covers basic type inference rules that work in the current runtime.
+
+## Syntax
+
+Type annotations are optional when the type can be inferred:
+
+    val x = 42          # inferred: i64
+    val y = 3.14        # inferred: f64
+    val s = "hello"     # inferred: text
+    val b = true        # inferred: bool
+
+Function return types are inferred from the body:
+
+    fn double(x: i64) -> _:   # _ = inferred i64
+        x * 2
+
+Generic instantiation inferred from arguments:
+
+    fn identity<T>(x: T) -> T: x
+
+    val a = identity(5)     # T inferred as i64
+    val b = identity("hi")  # T inferred as text
+
+Bidirectional inference from expected type:
+
+    val nums: [i64] = [1, 2, 3]  # list element type inferred
+
+## Examples
+
+    val x = 42
+    val y = x + 8    # => 50  (i64 propagated through arithmetic)
+
+    val flag = x > 10    # => true  (bool from comparison)
+
+    fn square(n: i64) -> i64: n * n
+    square(7)   # => 49  (no annotation needed at call site)
+
+    val words = ["a", "b", "c"]
+    words.len()  # => 3  (list type inferred as [text])
+
+## Key Concepts
+
+**Hindley-Milner (HM)** — Simple's inference algorithm is based on HM with
+extensions. Every expression has a principal type that is uniquely inferred
+without programmer annotations (except at module boundaries for public APIs).
+
+**Unification** — the inference engine collects equality constraints between
+type variables and solves them. A conflict (e.g., using an `i64` where
+`text` is expected) is caught at unification, not at run time.
+
+**Generalization** — at let-bindings, free type variables are generalised
+into universally quantified type schemes, enabling reuse with different
+concrete types.
+
+**Bidirectional inference** — expected types (from context) flow inward;
+synthesised types (from expressions) flow outward. This reduces annotation
+burden on lambda arguments and collection literals.
+
+**Annotation escapes** — public API boundaries require explicit type
+annotations so that library consumers get stable, documented types instead
+of inferred internals that could change across versions.
+
+**Rank-1 polymorphism** — Simple infers rank-1 (prenex) types by default.
+Higher-rank types require explicit annotations and are rare in practice.
+
+## Common Patterns
+
+Let-bound generics (inferred at each use site):
+
+    val id = |x| x         # type: <T> (T) -> T
+    id(5)                   # => 5  (T = i64)
+    id("hi")                # => "hi" (T = text)
+
+Inference through `match`:
+
+    val result = match flag:
+        true  => 1
+        false => 0
+    # result: i64 (both branches unify)
+
+Collection literal with inferred element type:
+
+    val nums = [1, 2, 3]    # [i64]
+    val tags = ["a", "b"]   # [text]
+
+Closure return type inferred from body:
+
+    val square = |x: i64| x * x   # (i64) -> i64 — no annotation needed
+"""
+# Lifecycle: doc/01_research/language/type_inference/type_inference_initial_observations.md ;
+# doc/03_plan/compiler/type_system/typecheck_burndown.md ;
+# doc/04_architecture/compiler/00_compiler_architecture.md ;
+# doc/05_design/language/type_system/type_inference.md
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+
+# @manual_section: Hindley-Milner inference rules
+
+describe "Type Inference Spec":
+
+    it "literal expressions carry the type their runtime operations require":
+        # @req REQ-TYPE-INF-001
+        step("Bind one literal of each primitive kind")
+        val x = 42
+        val y = 3.14
+        val s = "hello"
+        val b = true
+        step("Use each value in an operation only its inferred type supports")
+        val x_plus_one = x + 1
+        val y_above_three = y > 3.0
+        val s_concat = s + " world"
+        val b_negated = not b
+        # @capture: evidence_manifest("type_inference_literals") -> type_inference_spec.evidence.sdn
+        step("Verify each operation produced the value that type implies")
+        expect(x_plus_one).to_equal(43)  # oracle: 42 (i64 literal) + 1
+        expect(y_above_three).to_equal(true)  # oracle: 3.14 (f64 literal) > 3.0
+        expect(s_concat).to_equal("hello world")
+        expect(b_negated).to_equal(false)
+
+    it "inference rules - arithmetic":
+        # @req REQ-TYPE-INF-002
+        step("Add two i64 operands")
+        val a = 1 + 2
+        step("Multiply two f64 operands")
+        val b = 3.0 * 1.5
+        # @capture: evidence_manifest("type_inference_arithmetic") -> type_inference_spec.evidence.sdn
+        step("Verify the i64 arithmetic propagated the operand type")
+        expect(a).to_equal(3)  # oracle: 3 — pinned expected value for this behavior
+
+    it "inference rules - comparison":
+        # @req REQ-TYPE-INF-003
+        step("Compare two i64 literals")
+        val cmp = 1 < 2
+        # @capture: evidence_manifest("type_inference_comparison") -> type_inference_spec.evidence.sdn
+        step("Verify the comparison result is bool-typed")
+        expect(cmp).to_equal(true)
+
+    it "inference rules - logical":
+        # @req REQ-TYPE-INF-004
+        step("Combine two bool literals with 'and'")
+        val logic = true and false
+        # @capture: evidence_manifest("type_inference_logical") -> type_inference_spec.evidence.sdn
+        step("Verify the logical operator returns bool")
+        expect(logic).to_equal(false)
+
+    it "inference rules - bitwise":
+        # @req REQ-TYPE-INF-005
+        step("Shift an i64 literal")
+        val bits = 5 << 2
+        # @capture: evidence_manifest("type_inference_bitwise") -> type_inference_spec.evidence.sdn
+        step("Verify bitwise operators stay in the integer domain")
+        expect(bits).to_equal(20)  # oracle: 20 — pinned expected value for this behavior
+
+    it "inference rules - arrays":
+        # @req REQ-TYPE-INF-006
+        step("Build an array literal from i64 elements")
+        val arr = [1, 2, 3]
+        # @capture: evidence_manifest("type_inference_arrays") -> type_inference_spec.evidence.sdn
+        step("Verify the element type propagated to indexed access")
+        expect(arr[0]).to_equal(1)  # oracle: 1 — pinned expected value for this behavior
+
+    it "inference rules - tuples":
+        # @req REQ-TYPE-INF-007
+        step("Build a tuple with mixed-type members")
+        val t = (1, "hi", true)
+        # @capture: evidence_manifest("type_inference_tuples") -> type_inference_spec.evidence.sdn
+        step("Verify each tuple slot kept its own member type")
+        expect(t.0).to_equal(1)  # oracle: 1 — pinned expected value for this behavior
+        expect(t.1).to_equal("hi")
+        expect(t.2).to_equal(true)
+
+    it "inference rules - dictionaries":
+        # @req REQ-TYPE-INF-008
+        step("Build a dictionary with text keys and i64 values")
+        val dict = {"a": 1, "b": 2}
+        # @capture: evidence_manifest("type_inference_dictionaries") -> type_inference_spec.evidence.sdn
+        step("Verify key/value types round-trip through lookup")
+        expect(dict["a"]).to_equal(1)  # oracle: 1 — pinned expected value for this behavior
+        expect(dict["b"]).to_equal(2)  # oracle: 2 — pinned expected value for this behavior
+
+    it "inference rules - functions with explicit types":
+        # @req REQ-TYPE-INF-009
+        step("Declare a function with explicit i64 parameter and return types")
+        fn add(a: i64, b: i64) -> i64:
+            a + b
+        step("Call the function")
+        val result = add(3, 4)
+        # @capture: evidence_manifest("type_inference_explicit_fn") -> type_inference_spec.evidence.sdn
+        step("Verify the declared types produced the arithmetic result")
+        expect(result).to_equal(7)  # oracle: 7 — pinned expected value for this behavior
+
+    it "inference rules - lambda types":
+        # @req REQ-TYPE-INF-010
+        step("Bind a lambda inferred from its usage context")
+        val double = _1 * 2
+        step("Call the lambda")
+        val result = double(5)
+        # @capture: evidence_manifest("type_inference_lambda") -> type_inference_spec.evidence.sdn
+        step("Verify the lambda's inferred parameter type produced the result")
+        expect(result).to_equal(10)  # oracle: 10 — pinned expected value for this behavior
+
+    it "inference rules - higher-order functions":
+        # @req REQ-TYPE-INF-011
+        step("Declare a function that takes another function as an argument")
+        fn apply(f: fn(i64) -> i64, x: i64) -> i64:
+            f(x)
+
+        step("Pass a lambda as the function argument")
+        val square = _1 * _1
+        val result = apply(square, 5)
+        # @capture: evidence_manifest("type_inference_higher_order") -> type_inference_spec.evidence.sdn
+        step("Verify the function-typed parameter dispatched correctly")
+        expect(result).to_equal(25)  # oracle: 25 — pinned expected value for this behavior
+
+    it "inference rules - if expressions":
+        # @req REQ-TYPE-INF-012
+        step("Branch on a condition where both arms return i64")
+        val x = 1
+        val v = if x > 0:
+            1
+        else:
+            2
+        # @capture: evidence_manifest("type_inference_if_expr") -> type_inference_spec.evidence.sdn
+        step("Verify the unified branch type produced the taken arm's value")
+        expect(v).to_equal(1)  # oracle: 1 — pinned expected value for this behavior
+
+    it "inference rules - loops":
+        # @req REQ-TYPE-INF-013
+        step("Mutate an i64 loop counter across iterations")
+        var i = 0
+        while i < 3:
+            i = i + 1
+        # @capture: evidence_manifest("type_inference_loops") -> type_inference_spec.evidence.sdn
+        step("Verify the counter's type stayed stable across the loop")
+        expect(i).to_equal(3)  # oracle: 3 — pinned expected value for this behavior
+
+    it "examples - basic iteration":
+        # @req REQ-TYPE-INF-014
+        step("Iterate an array of i64 elements accumulating a sum")
+        val numbers = [1, 2, 3, 4, 5]
+        var sum = 0
+        for n in numbers:
+            sum = sum + n
+        # @capture: evidence_manifest("type_inference_iteration") -> type_inference_spec.evidence.sdn
+        step("Verify the accumulator's inferred type produced the correct total")
+        expect(sum).to_equal(15)  # oracle: 15 — pinned expected value for this behavior
+
+    it "examples - map function":
+        # @req REQ-TYPE-INF-015
+        step("Declare a generic-shaped map helper over [i64]")
+        fn map_simple(arr: [i64], f: fn(i64) -> i64) -> [i64]:
+            var result = []
+            for x in arr:
+                result = result + [f(x)]
+            result
+
+        step("Apply the helper with a doubling lambda")
+        val numbers = [1, 2, 3]
+        val doubled = map_simple(numbers, _1 * 2)
+        # @capture: evidence_manifest("type_inference_map") -> type_inference_spec.evidence.sdn
+        step("Verify each mapped element kept the i64 element type")
+        expect(doubled[0]).to_equal(2)  # oracle: 2 — pinned expected value for this behavior
+        expect(doubled[1]).to_equal(4)  # oracle: 4 — pinned expected value for this behavior
+        expect(doubled[2]).to_equal(6)  # oracle: 6 — pinned expected value for this behavior
+
+    it "examples - option type with match":
+        # @req REQ-TYPE-INF-016
+        step("Declare a search function returning a sentinel on failure")
+        fn find_first(arr: [i64], target: i64) -> i64:
+            for x in arr:
+                if x == target:
+                    return x
+            return -1
+
+        step("Search for a present and an absent target")
+        val numbers = [10, 20, 30]
+        val found = find_first(numbers, 20)
+        val not_found = find_first(numbers, 99)
+
+        # @capture: evidence_manifest("type_inference_option_match") -> type_inference_spec.evidence.sdn
+        step("Verify both branches of the unified return type")
+        expect(found).to_equal(20)  # oracle: 20 — pinned expected value for this behavior
+        expect(not_found).to_equal(-1)  # oracle: -1 — pinned expected value for this behavior

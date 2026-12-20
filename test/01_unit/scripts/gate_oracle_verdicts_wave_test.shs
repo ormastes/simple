@@ -1,0 +1,548 @@
+#!/bin/sh
+# Hermetic unit suite for Wave 4 Lane M gate-oracle and em-dash verdict hardening.
+# Exercises clean PASS (rc=0), sabotage FAIL (rc=1), and missing/unreadable input
+# ERROR (rc=2) across all 10 hardened scripts using controlled temporary shims
+# and fixtures (no host simple.exe or external toolchains required).
+set -eu
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/gate-oracle-wave.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+PASSED=0
+FAILED=0
+
+assert_case() {
+    label=$1
+    want_rc=$2
+    want_pat=$3
+    shift 3
+
+    out="$WORK/case_${PASSED}_${FAILED}.out"
+    got_rc=0
+    "$@" >"$out" 2>&1 || got_rc=$?
+    if [ "$got_rc" -ne "$want_rc" ]; then
+        echo "CASE FAIL [$label]: expected rc=$want_rc, got rc=$got_rc" >&2
+        cat "$out" >&2
+        FAILED=$((FAILED + 1))
+        return 1
+    fi
+    if ! grep -Fq -- "$want_pat" "$out"; then
+        echo "CASE FAIL [$label]: missing expected text '$want_pat'" >&2
+        cat "$out" >&2
+        FAILED=$((FAILED + 1))
+        return 1
+    fi
+    PASSED=$((PASSED + 1))
+    return 0
+}
+
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/timeout" <<'SH'
+#!/bin/sh
+shift
+exec "$@"
+SH
+chmod +x "$WORK/bin/timeout"
+
+# ---------------------------------------------------------------------------
+# 1. check-jit-array-oob-nil-sentinel.shs
+# ---------------------------------------------------------------------------
+G1="$REPO_ROOT/scripts/check/check-jit-array-oob-nil-sentinel.shs"
+mkdir -p "$WORK/g1/test/fixtures/jit_array_oob_nil_sentinel"
+printf 'fn main():\n    pass\n' > "$WORK/g1/test/fixtures/jit_array_oob_nil_sentinel/main.spl"
+cat > "$WORK/g1/simple_pass" <<'SH'
+#!/bin/sh
+printf 'miss=nil\ninbounds_get=3\ninbounds_idx=3\narray index out of bounds: index is 9 but length is 3\n'
+exit 1
+SH
+cat > "$WORK/g1/simple_sabotage_zero" <<'SH'
+#!/bin/sh
+printf 'miss=nil\ninbounds_get=3\ninbounds_idx=3\n'
+exit 0
+SH
+cat > "$WORK/g1/simple_sabotage_zero_with_msg" <<'SH'
+#!/bin/sh
+printf 'miss=nil\ninbounds_get=3\ninbounds_idx=3\narray index out of bounds: index is 9 but length is 3\n'
+exit 0
+SH
+cat > "$WORK/g1/simple_sabotage_timeout" <<'SH'
+#!/bin/sh
+exit 124
+SH
+chmod +x "$WORK/g1/simple_pass" "$WORK/g1/simple_sabotage_zero" "$WORK/g1/simple_sabotage_zero_with_msg" "$WORK/g1/simple_sabotage_timeout"
+
+assert_case "g1-pass" 0 "PASS — 2 engine mode(s) checked" \
+    env PATH="$WORK/bin:$PATH" ROOT_DIR="$WORK/g1" SIMPLE_BINARY="$WORK/g1/simple_pass" sh "$G1"
+assert_case "g1-fail-rc0" 1 "FAIL — " \
+    env PATH="$WORK/bin:$PATH" ROOT_DIR="$WORK/g1" SIMPLE_BINARY="$WORK/g1/simple_sabotage_zero" sh "$G1"
+assert_case "g1-fail-rc0-with-msg" 1 "FAIL — " \
+    env PATH="$WORK/bin:$PATH" ROOT_DIR="$WORK/g1" SIMPLE_BINARY="$WORK/g1/simple_sabotage_zero_with_msg" sh "$G1"
+assert_case "g1-error-timeout" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/bin:$PATH" ROOT_DIR="$WORK/g1" SIMPLE_BINARY="$WORK/g1/simple_sabotage_timeout" sh "$G1"
+assert_case "g1-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/bin:$PATH" ROOT_DIR="$WORK/g1" SIMPLE_BINARY="$WORK/g1/no-such-bin" sh "$G1"
+assert_case "g1-error-missing-fixture" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/bin:$PATH" ROOT_DIR="$WORK/g1" SIMPLE_BINARY="$WORK/g1/simple_pass" FIXTURE="$WORK/g1/missing.spl" sh "$G1"
+
+# ---------------------------------------------------------------------------
+# 2. check-process-parent-death.shs
+# ---------------------------------------------------------------------------
+G2="$REPO_ROOT/scripts/check/check-process-parent-death.shs"
+mkdir -p "$WORK/g2/src/app/test" "$WORK/g2/proc"
+printf 'fn main():\n    pass\n' > "$WORK/g2/src/app/test/process_parent_death_timeout.spl"
+
+cat > "$WORK/g2/simple_pass" <<'SH'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--output" ]; then out=$2; shift 2; continue; fi
+    shift
+done
+cat > "$out" <<'PROBE'
+#!/bin/sh
+d="$SIMPLE_PARENT_DEATH_DIR"
+p="$PROC_ROOT"
+wp=91001
+cp=91002
+mkdir -p "$p/$wp" "$p/$cp"
+printf '%s\0' "probe" "$d" > "$p/$wp/cmdline"
+printf '%s\0' "child" "$d" > "$p/$cp/cmdline"
+printf '%d (sh) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1 1 0\n' "$wp" > "$p/$wp/stat"
+printf '%d (sh) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1 1 0\n' "$cp" > "$p/$cp/stat"
+printf '%s\n' "$wp" > "$d/wrapper.pid"
+printf '%s\n' "$cp" > "$d/child.pid"
+parent=$$
+(
+    while kill -0 "$parent" 2>/dev/null; do
+        sleep 0.05
+    done
+    rm -rf "$p/$wp" "$p/$cp"
+) &
+while :; do sleep 0.1; done
+PROBE
+chmod +x "$out"
+SH
+
+cat > "$WORK/g2/simple_survive" <<'SH'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--output" ]; then out=$2; shift 2; continue; fi
+    shift
+done
+cat > "$out" <<'PROBE'
+#!/bin/sh
+d="$SIMPLE_PARENT_DEATH_DIR"
+p="$PROC_ROOT"
+wp=92001
+cp=92002
+mkdir -p "$p/$wp" "$p/$cp"
+printf '%s\0' "probe" "$d" > "$p/$wp/cmdline"
+printf '%s\0' "child" "$d" > "$p/$cp/cmdline"
+printf '%d (sh) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1 1 0\n' "$wp" > "$p/$wp/stat"
+printf '%d (sh) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1 1 0\n' "$cp" > "$p/$cp/stat"
+printf '%s\n' "$wp" > "$d/wrapper.pid"
+printf '%s\n' "$cp" > "$d/child.pid"
+while :; do sleep 0.1; done
+PROBE
+chmod +x "$out"
+SH
+
+cat > "$WORK/g2/simple_empty_art" <<'SH'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--output" ]; then out=$2; shift 2; continue; fi
+    shift
+done
+: > "$out"
+chmod +x "$out"
+SH
+chmod +x "$WORK/g2/simple_pass" "$WORK/g2/simple_survive" "$WORK/g2/simple_empty_art"
+
+assert_case "g2-pass" 0 "PASS — 2 descendant process(es) checked" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g2" PROC_ROOT="$WORK/g2/proc" SIMPLE_RUNTIME="$WORK/g2/simple_pass" sh "$G2"
+assert_case "g2-fail-empty-art" 1 "FAIL — native probe was not produced or is empty" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g2" PROC_ROOT="$WORK/g2/proc" SIMPLE_RUNTIME="$WORK/g2/simple_empty_art" sh "$G2"
+assert_case "g2-fail-survive" 1 "FAIL — wrapper survived parent death" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g2" PROC_ROOT="$WORK/g2/proc" SIMPLE_RUNTIME="$WORK/g2/simple_survive" sh "$G2"
+assert_case "g2-error-nonlinux" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=windows ROOT_DIR="$WORK/g2" SIMPLE_RUNTIME="$WORK/g2/simple_pass" sh "$G2"
+assert_case "g2-error-missing-runtime" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g2" SIMPLE_RUNTIME="$WORK/g2/missing" sh "$G2"
+assert_case "g2-error-missing-entry" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g2" SIMPLE_RUNTIME="$WORK/g2/simple_pass" PROCESS_PARENT_DEATH_ENTRY="$WORK/g2/nope.spl" sh "$G2"
+
+# ---------------------------------------------------------------------------
+# 3. check-clang-policy-native-dependency.shs
+# ---------------------------------------------------------------------------
+G3="$REPO_ROOT/scripts/check/check-clang-policy-native-dependency.shs"
+mkdir -p "$WORK/g3/cmake" "$WORK/g3/bin" "$WORK/g3/emptybin"
+printf '# policy\n' > "$WORK/g3/cmake/SimpleClangPolicy.cmake"
+cat > "$WORK/g3/bin/cmake" <<'SH'
+#!/bin/sh
+if [ "$1" = "-S" ]; then
+    src=$2; bld=$4
+    mkdir -p "$bld"
+    printf '%s\n' "$src" > "$bld/src_dir"
+    exit 0
+fi
+if [ "$1" = "--build" ]; then
+    bld=$2
+    src=$(cat "$bld/src_dir")
+    cp "$src/policy.stamp" "$bld/built.stamp"
+    exit 0
+fi
+exit 1
+SH
+cat > "$WORK/g3/bin/ninja" <<'SH'
+#!/bin/sh
+bld=$2
+src=$(cat "$bld/src_dir")
+if cmp -s "$src/policy.stamp" "$bld/built.stamp"; then
+    echo "ninja: no work to do."
+else
+    if [ "${SABOTAGE_NINJA:-}" = "noop" ]; then
+        echo "ninja: no work to do."
+    elif [ "${SABOTAGE_NINJA:-}" = "fail" ]; then
+        echo "ninja error" >&2
+        exit 2
+    else
+        echo "[1/2] Building C object CMakeFiles/policy_fixture.dir/main.c.o"
+        echo "[2/2] Building CXX object CMakeFiles/policy_fixture.dir/custom.src.o"
+    fi
+fi
+SH
+chmod +x "$WORK/g3/bin/cmake" "$WORK/g3/bin/ninja"
+
+assert_case "g3-pass" 0 "PASS — 4 policy-stamp invariance check(s) passed" \
+    env PATH="$WORK/g3/bin:$PATH" ROOT_DIR="$WORK/g3" sh "$G3"
+assert_case "g3-fail-noop" 1 "FAIL — policy-only change did not schedule C compilation" \
+    env PATH="$WORK/g3/bin:$PATH" ROOT_DIR="$WORK/g3" SABOTAGE_NINJA=noop sh "$G3"
+assert_case "g3-fail-ninja-rc" 1 "FAIL — ninja dry-run failed after policy stamp change" \
+    env PATH="$WORK/g3/bin:$PATH" ROOT_DIR="$WORK/g3" SABOTAGE_NINJA=fail sh "$G3"
+assert_case "g3-error-missing-policy" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/g3/bin:$PATH" ROOT_DIR="$WORK/g3/missing" sh "$G3"
+assert_case "g3-error-missing-tools" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/g3/bin:$PATH" CMAKE_BIN="$WORK/g3/no_cmake" ROOT_DIR="$WORK/g3" sh "$G3"
+assert_case "g3-error-missing-ninja" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/g3/bin:$PATH" NINJA_BIN="$WORK/g3/no_ninja" ROOT_DIR="$WORK/g3" sh "$G3"
+
+# ---------------------------------------------------------------------------
+# 4. check-core-c-thread-packing-hook.shs
+# ---------------------------------------------------------------------------
+G4="$REPO_ROOT/scripts/check/check-core-c-thread-packing-hook.shs"
+mkdir -p "$WORK/g4/src/runtime"
+printf '/* h */\n' > "$WORK/g4/src/runtime/runtime_value.h"
+printf '/* c */\n' > "$WORK/g4/src/runtime/runtime_thread.c"
+cat > "$WORK/g4/cc_shim" <<'SH'
+#!/bin/sh
+out=""
+compile_only=0
+is_core=0
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; prev=""; continue; fi
+    case "$a" in
+        -o) prev="-o" ;;
+        -c) compile_only=1 ;;
+        -DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1) is_core=1 ;;
+    esac
+done
+if [ "$compile_only" -eq 1 ]; then
+    printf 'OBJ:%s\n' "$is_core" > "$out"
+else
+    printf '#!/bin/sh\nexit 0\n' > "$out"
+    chmod +x "$out"
+fi
+SH
+cat > "$WORK/g4/nm_shim" <<'SH'
+#!/bin/sh
+undef=0
+file=""
+for a in "$@"; do
+    if [ "$a" = "-u" ]; then undef=1; else file=$a; fi
+done
+if [ "$undef" -eq 0 ]; then
+    [ "${SABOTAGE_NM:-}" = "empty" ] && exit 0
+    echo "0000000000000000 T simple_thread_create"
+    exit 0
+fi
+if grep -q 'OBJ:1' "$file"; then
+    if [ "${SABOTAGE_NM:-}" = "core_leak" ]; then
+        echo "                 U simple_note_user_threads_started"
+    else
+        echo "                 U pthread_create"
+    fi
+else
+    if [ "${SABOTAGE_NM:-}" = "mixed_drop" ]; then
+        echo "                 U pthread_create"
+    else
+        echo "                 U simple_note_user_threads_started"
+    fi
+fi
+SH
+chmod +x "$WORK/g4/cc_shim" "$WORK/g4/nm_shim"
+
+assert_case "g4-pass" 0 "PASS — 4 thread-packing check(s) passed" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g4" CC="$WORK/g4/cc_shim" NM="$WORK/g4/nm_shim" sh "$G4"
+assert_case "g4-fail-nm-empty" 1 "FAIL — " \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g4" CC="$WORK/g4/cc_shim" NM="$WORK/g4/nm_shim" SABOTAGE_NM=empty sh "$G4"
+assert_case "g4-fail-core-leak" 1 "FAIL — C-only thread runtime still requires Rust packing" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g4" CC="$WORK/g4/cc_shim" NM="$WORK/g4/nm_shim" SABOTAGE_NM=core_leak sh "$G4"
+assert_case "g4-fail-mixed-drop" 1 "FAIL — mixed thread runtime lost its Rust packing callback" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g4" CC="$WORK/g4/cc_shim" NM="$WORK/g4/nm_shim" SABOTAGE_NM=mixed_drop sh "$G4"
+assert_case "g4-error-missing-cc" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g4" CC="$WORK/g4/no_cc" NM="$WORK/g4/nm_shim" sh "$G4"
+assert_case "g4-error-missing-header" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g4/missing" CC="$WORK/g4/cc_shim" NM="$WORK/g4/nm_shim" sh "$G4"
+
+# ---------------------------------------------------------------------------
+# 5. check-windows-msvc-prefix-selection.shs
+# ---------------------------------------------------------------------------
+G5="$REPO_ROOT/scripts/check/check-windows-msvc-prefix-selection.shs"
+mkdir -p "$WORK/g5"
+cat > "$WORK/g5/bad_env.shs" <<'SH'
+simple_msvc_llvm_prefix="${LLVM_SYS_231_PREFIX:-${SIMPLE_LLVM_WIN_ROOT_23:-$HOME/.simple/toolchains/llvm-msvc-23.1.1/clang+llvm-23.1.1-x86_64-pc-windows-msvc}}"
+if [ ! -x "$simple_msvc_llvm_prefix/bin/clang-cl.exe" ]; then
+    simple_msvc_llvm_prefix="$HOME/.simple/toolchains/llvm-msvc-23.1.1/clang+llvm-23.1.1-x86_64-pc-windows-msvc"
+fi
+LLVM_HOME="$simple_msvc_llvm_prefix"
+SH
+
+assert_case "g5-pass" 0 "PASS — 7 explicit Windows LLVM prefix selection case(s) checked" \
+    sh "$G5"
+assert_case "g5-fail-sabotage" 1 "FAIL — missing-primary" \
+    env MSVC_PREFIX_ENV_SCRIPT="$WORK/g5/bad_env.shs" sh "$G5"
+assert_case "g5-error-missing" 2 "ERROR — nothing was checked" \
+    env MSVC_PREFIX_ENV_SCRIPT="$WORK/g5/absent.shs" sh "$G5"
+
+# ---------------------------------------------------------------------------
+# 6. check-windows-llvm-prefix-diagnostic.shs
+# ---------------------------------------------------------------------------
+G6="$REPO_ROOT/scripts/check/check-windows-llvm-prefix-diagnostic.shs"
+mkdir -p "$WORK/g6"
+cat > "$WORK/g6/bad_detect.shs" <<'SH'
+LLVM_FOUND=1
+LLVM_PREFIX="$LLVM_SYS_231_PREFIX"
+SH
+
+assert_case "g6-pass" 0 "PASS — 4 Windows LLVM prefix diagnostic case(s) checked" \
+    sh "$G6"
+assert_case "g6-fail-sabotage" 1 "FAIL — missing-import-lib" \
+    env PLATFORM_DETECT_SCRIPT="$WORK/g6/bad_detect.shs" sh "$G6"
+assert_case "g6-error-missing" 2 "ERROR — nothing was checked" \
+    env PLATFORM_DETECT_SCRIPT="$WORK/g6/absent.shs" sh "$G6"
+
+# ---------------------------------------------------------------------------
+# 7. check-rust-llvm23-binding.shs
+# ---------------------------------------------------------------------------
+G7="$REPO_ROOT/scripts/check/check-rust-llvm23-binding.shs"
+mkdir -p "$WORK/g7/src/compiler_rust" "$WORK/g7/llvm/bin" "$WORK/g7/llvm/lib" "$WORK/g7/tools"
+cat > "$WORK/g7/llvm/bin/llvm-config" <<'SH'
+#!/bin/sh
+echo "${FAKE_LLVM_VER:-23.1.1}"
+SH
+: > "$WORK/g7/llvm/lib/LLVM-C.lib"
+: > "$WORK/g7/llvm/bin/LLVM-C.dll"
+cat > "$WORK/g7/tools/cargo" <<'SH'
+#!/bin/sh
+exit "${FAKE_CARGO_RC:-0}"
+SH
+chmod +x "$WORK/g7/llvm/bin/llvm-config" "$WORK/g7/tools/cargo"
+
+assert_case "g7-pass-linux" 0 "PASS — 2 Rust LLVM 23.1.1 binding check(s) passed" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g7" LLVM_SYS_231_PREFIX="$WORK/g7/llvm" PATH="$WORK/g7/tools:$PATH" sh "$G7"
+assert_case "g7-pass-windows" 0 "PASS — 3 Rust LLVM 23.1.1 binding check(s) passed" \
+    env SIMPLE_HOST_OS=windows ROOT_DIR="$WORK/g7" LLVM_SYS_231_PREFIX="$WORK/g7/llvm" PATH="$WORK/g7/tools:$PATH" sh "$G7"
+assert_case "g7-fail-bad-ver" 1 "FAIL — expected LLVM 23.1.1, got 22.1.0" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g7" LLVM_SYS_231_PREFIX="$WORK/g7/llvm" FAKE_LLVM_VER=22.1.0 PATH="$WORK/g7/tools:$PATH" sh "$G7"
+assert_case "g7-fail-cargo" 1 "FAIL — cargo check --locked --offline -p simple-compiler --features llvm failed" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g7" LLVM_SYS_231_PREFIX="$WORK/g7/llvm" FAKE_CARGO_RC=1 PATH="$WORK/g7/tools:$PATH" sh "$G7"
+assert_case "g7-error-unset-prefix" 2 "ERROR — nothing was checked" \
+    env -u LLVM_SYS_231_PREFIX SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g7" PATH="$WORK/g7/tools:$PATH" sh "$G7"
+assert_case "g7-error-missing-llvm-config" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g7" LLVM_SYS_231_PREFIX="$WORK/g7/missing" PATH="$WORK/g7/tools:$PATH" sh "$G7"
+
+# ---------------------------------------------------------------------------
+# 8. check-windows-directx-d3d11-lifecycle.shs
+# ---------------------------------------------------------------------------
+G8="$REPO_ROOT/scripts/check/check-windows-directx-d3d11-lifecycle.shs"
+mkdir -p "$WORK/g8/src/runtime/tests"
+printf '/* dx */\n' > "$WORK/g8/src/runtime/runtime_directx_core.c"
+printf '/* harness */\n' > "$WORK/g8/src/runtime/tests/directx_submission_lifecycle_harness.c"
+
+cat > "$WORK/g8/clang-cl" <<'SH'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "clang version ${FAKE_DX_VER:-23.1.1} (fixture)"
+    exit 0
+fi
+for a in "$@"; do
+    case "$a" in
+        /Fe*)
+            fe=${a#/Fe}
+            if [ "${FAKE_DX_EMPTY:-0}" = "1" ]; then
+                : > "$fe"
+                chmod +x "$fe"
+                exit 0
+            fi
+            printf '#!/bin/sh\nexit %s\n' "${FAKE_DX_HARNESS_RC:-0}" > "$fe"
+            chmod +x "$fe"
+            exit 0
+            ;;
+    esac
+done
+exit 1
+SH
+chmod +x "$WORK/g8/clang-cl"
+
+assert_case "g8-pass" 0 "PASS — 3 D3D11 lifecycle check(s) passed" \
+    env SIMPLE_HOST_OS=windows ROOT_DIR="$WORK/g8" DIRECTX_CLANG_CL="$WORK/g8/clang-cl" DIRECTX_D3D11_LIFECYCLE_EVIDENCE="$WORK/g8/out_ok" sh "$G8"
+assert_case "g8-fail-empty-exe" 1 "FAIL — compiled D3D11 lifecycle harness binary missing or empty" \
+    env SIMPLE_HOST_OS=windows ROOT_DIR="$WORK/g8" DIRECTX_CLANG_CL="$WORK/g8/clang-cl" DIRECTX_D3D11_LIFECYCLE_EVIDENCE="$WORK/g8/out_empty" FAKE_DX_EMPTY=1 sh "$G8"
+assert_case "g8-fail-harness-rc" 1 "FAIL — D3D11 lifecycle harness execution failed" \
+    env SIMPLE_HOST_OS=windows ROOT_DIR="$WORK/g8" DIRECTX_CLANG_CL="$WORK/g8/clang-cl" DIRECTX_D3D11_LIFECYCLE_EVIDENCE="$WORK/g8/out_fail" FAKE_DX_HARNESS_RC=1 sh "$G8"
+assert_case "g8-error-nonwindows" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux ROOT_DIR="$WORK/g8" DIRECTX_CLANG_CL="$WORK/g8/clang-cl" sh "$G8"
+assert_case "g8-error-bad-ver" 2 "ERROR — nothing was checked: require LLVM 23.1.1" \
+    env SIMPLE_HOST_OS=windows ROOT_DIR="$WORK/g8" DIRECTX_CLANG_CL="$WORK/g8/clang-cl" FAKE_DX_VER=18.1.0 sh "$G8"
+assert_case "g8-error-unset" 2 "ERROR — nothing was checked" \
+    env -u DIRECTX_CLANG_CL SIMPLE_HOST_OS=windows ROOT_DIR="$WORK/g8" sh "$G8"
+
+# ---------------------------------------------------------------------------
+# 9. check-simpleos-x86-kernel-elf-fixture.shs
+# ---------------------------------------------------------------------------
+G9="$REPO_ROOT/scripts/check/check-simpleos-x86-kernel-elf-fixture.shs"
+mkdir -p "$WORK/g9"
+cat > "$WORK/g9/time" <<'SH'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -f) shift 2 ;;
+        -o) out=$2; shift 2 ;;
+        *) break ;;
+    esac
+done
+"$@"
+rc=$?
+printf 'elapsed_seconds=0.10\nmax_rss_kib=%s\n' "${FAKE_RSS:-4096}" > "$out"
+exit "$rc"
+SH
+cat > "$WORK/g9/clang" <<'SH'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ]; then out=$2; shift 2; continue; fi
+    shift
+done
+printf 'ELFOBJ\n' > "$out"
+SH
+cat > "$WORK/g9/lld" <<'SH'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ]; then out=$2; shift 2; continue; fi
+    shift
+done
+printf 'ELFBIN\n' > "$out"
+SH
+cat > "$WORK/g9/gate_ok.shs" <<'SH'
+#!/bin/sh
+elf=$1
+case "$elf" in
+    *approved.elf)
+        if [ "${SIMPLE_ALLOW_FREESTANDING_STUBS:-0}" = "1" ]; then
+            echo "[x86-kernel-elf] PASS: $elf"
+            exit 0
+        fi
+        echo "[x86-kernel-elf] ERROR: unapproved weak symbol" >&2
+        exit 1 ;;
+    *)
+        echo "[x86-kernel-elf] ERROR: unrelated weak stub" >&2
+        exit 1 ;;
+esac
+SH
+cat > "$WORK/g9/gate_silent.shs" <<'SH'
+#!/bin/sh
+exit 0
+SH
+chmod +x "$WORK/g9/time" "$WORK/g9/clang" "$WORK/g9/lld" "$WORK/g9/gate_ok.shs" "$WORK/g9/gate_silent.shs"
+
+assert_case "g9-pass" 0 "PASS — 3 freestanding ELF weak-symbol gate case(s) checked" \
+    env ROOT_DIR="$WORK/g9" KERNEL_ELF_GATE="$WORK/g9/gate_ok.shs" TIME_BIN="$WORK/g9/time" CLANG="$WORK/g9/clang" LD_LLD="$WORK/g9/lld" sh "$G9"
+assert_case "g9-fail-silent-gate" 1 "FAIL — approved weak fallback produced no PASS verdict" \
+    env ROOT_DIR="$WORK/g9" KERNEL_ELF_GATE="$WORK/g9/gate_silent.shs" TIME_BIN="$WORK/g9/time" CLANG="$WORK/g9/clang" LD_LLD="$WORK/g9/lld" sh "$G9"
+assert_case "g9-fail-rss" 1 "FAIL — link/gate max RSS" \
+    env ROOT_DIR="$WORK/g9" KERNEL_ELF_GATE="$WORK/g9/gate_ok.shs" TIME_BIN="$WORK/g9/time" CLANG="$WORK/g9/clang" LD_LLD="$WORK/g9/lld" FAKE_RSS=999999 sh "$G9"
+assert_case "g9-error-missing-time" 2 "ERROR — nothing was checked" \
+    env ROOT_DIR="$WORK/g9" KERNEL_ELF_GATE="$WORK/g9/gate_ok.shs" TIME_BIN="$WORK/g9/no_time" CLANG="$WORK/g9/clang" LD_LLD="$WORK/g9/lld" sh "$G9"
+assert_case "g9-error-missing-gate" 2 "ERROR — nothing was checked" \
+    env ROOT_DIR="$WORK/g9" KERNEL_ELF_GATE="$WORK/g9/no_gate" TIME_BIN="$WORK/g9/time" CLANG="$WORK/g9/clang" LD_LLD="$WORK/g9/lld" sh "$G9"
+
+# ---------------------------------------------------------------------------
+# 10. check-native-imported-bool-return.shs
+# ---------------------------------------------------------------------------
+G10="$REPO_ROOT/scripts/check/check-native-imported-bool-return.shs"
+mkdir -p "$WORK/g10/test/fixtures/native_imported_bool_return" "$WORK/g10/tools"
+printf 'fn main() -> i64:\n    0\n' > "$WORK/g10/test/fixtures/native_imported_bool_return/main.spl"
+for t in llvm-as opt llc; do
+    printf '#!/bin/sh\nexit 0\n' > "$WORK/g10/tools/$t"
+    chmod +x "$WORK/g10/tools/$t"
+done
+cp "$WORK/bin/timeout" "$WORK/g10/tools/timeout"
+
+cat > "$WORK/g10/simple_selfhosted" <<'SH'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "simple 1.0 self-hosted"
+    exit 0
+fi
+out=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--output" ]; then out=$2; shift 2; continue; fi
+    shift
+done
+ir="${out}.ll"
+if [ "${FAKE_IR_MODE:-ok}" = "void" ]; then
+    printf 'call i1 @imported_bool_helper()\n' > "$ir"
+else
+    printf '  %%res = call i1 @imported_bool_helper()\n' > "$ir"
+fi
+echo "[llvm-bitcode-debug] ir $ir"
+if [ "${FAKE_CAND_MODE:-ok}" = "bad_out" ]; then
+    printf '#!/bin/sh\necho WRONG\n' > "$out"
+elif [ "${FAKE_CAND_MODE:-ok}" = "empty_file" ]; then
+    : > "$out"
+else
+    printf '#!/bin/sh\necho "IMPORTED BOOL RETURN: PASS"\n' > "$out"
+fi
+chmod +x "$out"
+SH
+cat > "$WORK/g10/simple_seed" <<'SH'
+#!/bin/sh
+echo "simple bootstrap seed only"
+SH
+chmod +x "$WORK/g10/simple_selfhosted" "$WORK/g10/simple_seed"
+
+assert_case "g10-pass" 0 "PASS — 2 native imported-bool check(s) passed" \
+    env PATH="$WORK/g10/tools:$PATH" ROOT_DIR="$WORK/g10" SIMPLE_BIN="$WORK/g10/simple_selfhosted" WORK_DIR="$WORK/g10/wd_ok" sh "$G10"
+assert_case "g10-fail-void-call" 1 "FAIL — 1 property checked and measured wrong" \
+    env PATH="$WORK/g10/tools:$PATH" ROOT_DIR="$WORK/g10" SIMPLE_BIN="$WORK/g10/simple_selfhosted" WORK_DIR="$WORK/g10/wd_void" FAKE_IR_MODE=void sh "$G10"
+assert_case "g10-fail-bad-out" 1 "FAIL — 1 property checked and measured wrong" \
+    env PATH="$WORK/g10/tools:$PATH" ROOT_DIR="$WORK/g10" SIMPLE_BIN="$WORK/g10/simple_selfhosted" WORK_DIR="$WORK/g10/wd_bad" FAKE_CAND_MODE=bad_out sh "$G10"
+assert_case "g10-fail-empty-cand" 1 "FAIL — 1 property checked and measured wrong" \
+    env PATH="$WORK/g10/tools:$PATH" ROOT_DIR="$WORK/g10" SIMPLE_BIN="$WORK/g10/simple_selfhosted" WORK_DIR="$WORK/g10/wd_emp" FAKE_CAND_MODE=empty_file sh "$G10"
+assert_case "g10-error-seed" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/g10/tools:$PATH" ROOT_DIR="$WORK/g10" SIMPLE_BIN="$WORK/g10/simple_seed" WORK_DIR="$WORK/g10/wd_seed" sh "$G10"
+assert_case "g10-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/g10/tools:$PATH" ROOT_DIR="$WORK/g10" SIMPLE_BIN="$WORK/g10/no_simple" WORK_DIR="$WORK/g10/wd_nobin" sh "$G10"
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "FAIL — $PASSED passed, $FAILED failed across 10 hardened gate scripts"
+    exit 1
+fi
+[ "$PASSED" -gt 0 ] || { echo "ERROR — nothing was checked"; exit 2; }
+echo "PASS — $PASSED hermetic oracle/verdict test case(s) passed across 10 hardened scripts, 0 failures"

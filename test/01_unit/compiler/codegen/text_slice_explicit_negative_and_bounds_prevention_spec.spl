@@ -1,0 +1,79 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/10.frontend/core/compiler/cg_expr.spl
+# @cover src/runtime/runtime.c
+# @cover src/runtime/runtime_legacy_core.c
+"""
+# Prevention: explicit negative slice end vs omitted end and runtime bounds clamping
+
+Bug: text_slice_omitted_end_native_contract_2026_10_12.
+Pins the contract boundary between omitted colon slice end (`s[1:]`, `s[:]`)
+and explicit negative endpoints (`s[1:-1]`, `s.slice(1, -1)`), plus bounds
+clamping in both `runtime.c` and `runtime_legacy_core.c` `spl_str_slice`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.core.parser.{parser_init}
+use compiler.core.parser_stmts.{parse_statement}
+use compiler.core.ast.{stmt_get_expr, expr_get_tag, expr_get_extra, EXPR_INT_LIT, EXPR_UNARY}
+use compiler.core.compiler.cg_expr.{cg_expr}
+
+fn parse_slice_expr_idx(src: text) -> i64:
+    parser_init(src)
+    stmt_get_expr(parse_statement())
+
+fn gen_c(src: text) -> text:
+    cg_expr(parse_slice_expr_idx(src))
+
+describe "text slice explicit negative and bounds prevention":
+    it "distinguishes omitted IntLit(-1) from explicit Unary -1 in cg_slice_expr":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify omitted end parses as EXPR_INT_LIT and emits INT64_MAX")
+        val omitted_idx = parse_slice_expr_idx("s[1:]\n")
+        val omitted_end_idx = expr_get_extra(omitted_idx)
+        expect(expr_get_tag(omitted_end_idx)).to_equal(EXPR_INT_LIT)
+        val omitted_c = cg_expr(omitted_idx)
+        expect(omitted_c).to_contain("INT64_MAX")
+
+        step("Verify explicit negative end parses as EXPR_UNARY and preserves -1")
+        val explicit_idx = parse_slice_expr_idx("s[1:-1]\n")
+        val explicit_end_idx = expr_get_extra(explicit_idx)
+        expect(expr_get_tag(explicit_end_idx)).to_equal(EXPR_UNARY)
+        val explicit_c = cg_expr(explicit_idx)
+        expect(explicit_c.contains("INT64_MAX")).to_equal(false)
+        expect(explicit_c).to_contain("spl_str_slice(")
+        expect(explicit_c).to_contain("-1")
+
+    it "preserves explicit negative and zero/clamped bounds on slice expressions and method calls":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify zero-start omitted end and explicit zero/out-of-range bounds")
+        val c_zero_omitted = gen_c("s[0:]\n")
+        expect(c_zero_omitted).to_contain("INT64_MAX")
+
+        val c_zero_zero = gen_c("s[0:0]\n")
+        expect(c_zero_zero.contains("INT64_MAX")).to_equal(false)
+        expect(c_zero_zero).to_contain("spl_str_slice(s, 0, 0)")
+
+        val c_wide_bound = gen_c("s[1:999]\n")
+        expect(c_wide_bound.contains("INT64_MAX")).to_equal(false)
+        expect(c_wide_bound).to_contain("spl_str_slice(s, 1, 999)")
+
+        val c_method_neg = gen_c("s.slice(1, -1)\n")
+        expect(c_method_neg.contains("INT64_MAX")).to_equal(false)
+        expect(c_method_neg).to_contain("-1")
+
+    it "pins C runtime spl_str_slice bounds clamping and negative-end semantics":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify primary runtime.c supports negative-end and end > slen clamping")
+        val rt_src = file_read("src/runtime/runtime.c")
+        expect(rt_src).to_contain("char* spl_str_slice(const char* s, int64_t start, int64_t end)")
+        expect(rt_src).to_contain("if (end < 0)   end = slen + end;")
+        expect(rt_src).to_contain("if (end > slen) end = slen;")
+        expect(rt_src).to_contain("if (start >= end) return SPL_STRDUP(\"\", \"str\");")
+
+        step("Verify runtime_legacy_core.c clamps INT64_MAX end to len")
+        val legacy_src = file_read("src/runtime/runtime_legacy_core.c")
+        expect(legacy_src).to_contain("char* spl_str_slice(const char* s, int64_t start, int64_t end)")
+        expect(legacy_src).to_contain("if (end > len) end = len;")
+        expect(legacy_src).to_contain("if (start > len) start = len;")

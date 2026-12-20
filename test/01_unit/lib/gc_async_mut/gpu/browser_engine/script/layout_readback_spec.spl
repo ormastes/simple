@@ -1,0 +1,148 @@
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, BeDomEvent}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_find_by_id, be_dom_get_attr, be_dom_get_text_content
+}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
+    DOM_OP_SET_ATTRIBUTE, DomCapabilitySet
+}
+use std.gc_async_mut.gpu.browser_engine.script.event_loop.{ScriptEventLoop}
+use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{
+    CssTransitionState, LayoutElementSnapshot, LayoutReadbackResult,
+    layout_compute_dom_readback, layout_detect_transitions,
+    layout_find_node_id_for_target_key, layout_format_transform_matrix
+}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script.{SimpleScriptExecutor}
+
+fn _find_snap(res: LayoutReadbackResult, dom: BeDomNode, id_val: text) -> LayoutElementSnapshot?:
+    val node = match be_dom_find_by_id(dom, id_val):
+        Some(n): n
+        None: return nil
+    val idx = match res.snapshot_index_by_node_id.get("{node.node_id}"):
+        Some(i): i
+        None: return nil
+    if idx < 0 or idx >= res.snapshots.len():
+        return nil
+    Some(res.snapshots[idx])
+
+describe "LayoutReadback for page scripts (#715)":
+    it "computes width, height, color, background-color, and display":
+        val html = "<!DOCTYPE html><html><head><style>#box { width: 120px; height: 64px; color: #ff0000; background-color: rgb(10, 20, 30); display: inline-block; }</style></head><body><div id=\"box\">hi</div></body></html>"
+        val dom = html_tree_builder_build(html)
+        val res = layout_compute_dom_readback(dom, html, 1280, 720, 0, [], [], 0, 0, 0)
+        val snap = _find_snap(res, dom, "box").unwrap()
+        expect(snap.width_text).to_equal("120px")
+        expect(snap.height_text).to_equal("64px")
+        expect(snap.color_text).to_equal("rgb(255, 0, 0)")
+        expect(snap.background_color_text).to_equal("rgb(10, 20, 30)")
+        expect(snap.display_text).to_equal("inline-block")
+        expect(snap.offset_width).to_equal(120)
+        expect(snap.offset_height).to_equal(64)
+
+    it "resolves flex and grid container track widths":
+        val html = "<!DOCTYPE html><html><head><style>body { margin: 0; } #row { display: flex; width: 300px; } #a { flex: 1; height: 20px; } #b { flex: 2; height: 20px; } #grid { display: grid; width: 300px; grid-template-columns: 100px 1fr; } #g1, #g2 { height: 20px; }</style></head><body><div id=\"row\"><div id=\"a\"></div><div id=\"b\"></div></div><div id=\"grid\"><div id=\"g1\"></div><div id=\"g2\"></div></div></body></html>"
+        val dom = html_tree_builder_build(html)
+        val res = layout_compute_dom_readback(dom, html, 1280, 720, 0, [], [], 0, 0, 0)
+        val sa = _find_snap(res, dom, "a").unwrap()
+        val sb = _find_snap(res, dom, "b").unwrap()
+        val sg1 = _find_snap(res, dom, "g1").unwrap()
+        val sg2 = _find_snap(res, dom, "g2").unwrap()
+        expect(sa.offset_width).to_equal(100)
+        expect(sb.offset_width).to_equal(200)
+        expect(sb.offset_left > sa.offset_left).to_equal(true)
+        expect(sg1.offset_width).to_equal(100)
+        expect(sg2.offset_width).to_equal(200)
+        expect(sg2.offset_left >= sg1.offset_left + 100).to_equal(true)
+
+    it "applies 2D transform matrix to getBoundingClientRect while preserving layout offsetWidth":
+        val html = "<!DOCTYPE html><html><head><style>body { margin: 0; } #t { width: 100px; height: 40px; transform: translate(20px, 10px) scale(2); }</style></head><body><div id=\"t\"></div></body></html>"
+        val dom = html_tree_builder_build(html)
+        val res = layout_compute_dom_readback(dom, html, 1280, 720, 0, [], [], 0, 0, 0)
+        val st = _find_snap(res, dom, "t").unwrap()
+        expect(st.offset_width).to_equal(100)
+        expect(st.offset_height).to_equal(40)
+        expect(st.rect_width).to_equal(200.0)
+        expect(st.rect_height).to_equal(80.0)
+        expect(layout_format_transform_matrix("translate(10px, 20px)")).to_equal("matrix(1, 0, 0, 1, 10, 20)")
+
+    it "resolves root inline CSS custom property overrides and var() rules":
+        val html = "<!DOCTYPE html><html style=\"--accent: rgb(10, 20, 30)\"><head><style>:root { --accent: rgb(1, 2, 3); } #card { width: 50px; height: 20px; background-color: var(--accent); }</style></head><body><div id=\"card\">c</div></body></html>"
+        val dom = html_tree_builder_build(html)
+        val res = layout_compute_dom_readback(dom, html, 1280, 720, 0, [], [], 0, 0, 0)
+        val card = _find_snap(res, dom, "card").unwrap()
+        expect(card.background_color_text).to_equal("rgb(10, 20, 30)")
+        expect(res.var_rules.len() >= 1).to_equal(true)
+
+    it "clamps position: sticky viewport top when scrolled":
+        val html = "<!DOCTYPE html><html><head><style>body { margin: 0; } #wrap { height: 800px; } #spacer { height: 100px; } #bar { position: sticky; top: 10px; height: 40px; }</style></head><body><div id=\"wrap\"><div id=\"spacer\"></div><div id=\"bar\"></div></div></body></html>"
+        val dom = html_tree_builder_build(html)
+        val r0 = layout_compute_dom_readback(dom, html, 1280, 720, 0, [], [], 0, 0, 0)
+        val b0 = _find_snap(r0, dom, "bar").unwrap()
+        expect(b0.rect_top).to_equal(100.0)
+        val r1 = layout_compute_dom_readback(dom, html, 1280, 720, 0, [], [], 0, 0, 300)
+        val b1 = _find_snap(r1, dom, "bar").unwrap()
+        expect(b1.rect_top).to_equal(10.0)
+
+    it "detects and interpolates CSS transitions across time":
+        val html1 = "<!DOCTYPE html><html><body><div id=\"box\" style=\"width: 100px; height: 40px; opacity: 1; transition: opacity 200ms linear;\"></div></body></html>"
+        val html2 = "<!DOCTYPE html><html><body><div id=\"box\" style=\"width: 100px; height: 40px; opacity: 0.2; transition: opacity 200ms linear;\"></div></body></html>"
+        val dom1 = html_tree_builder_build(html1)
+        val dom2 = html_tree_builder_build(html2)
+        val res1 = layout_compute_dom_readback(dom1, html1, 1280, 720, 0, [], [], 0, 0, 0)
+        val res2 = layout_compute_dom_readback(dom2, html2, 1280, 720, 0, [], [], 0, 0, 0)
+        val trs = layout_detect_transitions(res1.snapshots, res2.snapshots, res2.snapshot_index_by_node_id, [], 0)
+        expect(trs.len()).to_equal(1)
+        expect(trs[0].property).to_equal("opacity")
+        expect(trs[0].current_css_text(100)).to_equal("0.6")
+        expect(trs[0].current_css_text(200)).to_equal("0.2")
+        val res_mid = layout_compute_dom_readback(dom2, html2, 1280, 720, 100, [], trs, 100, 0, 0)
+        val box_mid = _find_snap(res_mid, dom2, "box").unwrap()
+        expect(box_mid.opacity_text).to_equal("0.6")
+
+    it "finds BeDomNode node_id from CSS target_key":
+        val html = "<!DOCTYPE html><html><body><div id=\"hero\">h</div></body></html>"
+        val dom = html_tree_builder_build(html)
+        val hero = be_dom_find_by_id(dom, "hero").unwrap()
+        expect(layout_find_node_id_for_target_key(dom, "id:hero")).to_equal(hero.node_id)
+        expect(layout_find_node_id_for_target_key(dom, "path:0")).to_equal(hero.node_id)
+
+describe "SimpleScriptExecutor DomCapabilityContext and ScriptEventLoop turn (#572)":
+    it "refuses event mutations under read-only capability and allows under all()":
+        var box = BeDomNode.element_with_id(2, "div")
+        box.set_attr("id", "box")
+        box.add_event_listener("click", "set-attr:data-ok=1")
+        var root = BeDomNode.element_with_id(1, "body")
+        root.add_child(box)
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val index = dom_identity_index_build(root, gen).unwrap()
+        val route = index.route_for_author_id("box").unwrap()
+
+        var exec = SimpleScriptExecutor.new(ScriptEventLoop.new(), ConsoleBuffer.new())
+        expect(exec.install_document_state(root, index, gen)).to_equal(true)
+        exec.set_dom_capabilities(DomCapabilitySet.read_only())
+        val denied_res = exec.inject_dom_event_route(route, BeDomEvent.create("click", "", true, true))
+        expect(denied_res.is_err()).to_equal(true)
+        expect(be_dom_get_attr(be_dom_find_by_id(exec.dom_root(), "box").unwrap(), "data-ok")).to_equal("")
+
+        exec.set_dom_capabilities(DomCapabilitySet.all())
+        val ok_res = exec.inject_dom_event_route(route, BeDomEvent.create("click", "", true, true))
+        expect(ok_res.is_ok()).to_equal(true)
+        expect(exec.dom_ctx().mutations.len()).to_equal(1)
+        expect(exec.dom_ctx().mutations[0].op_id).to_equal(DOM_OP_SET_ATTRIBUTE)
+        expect(be_dom_get_attr(be_dom_find_by_id(exec.dom_root(), "box").unwrap(), "data-ok")).to_equal("1")
+
+    it "orders timer callbacks before rAF callbacks in ScriptEventLoop":
+        var eloop = ScriptEventLoop.new()
+        eloop.schedule_raf(101, 0, 0)
+        val _tmr = eloop.schedule_timer(202, 10000, 0)
+        val ran_timers = eloop.drain_expired(16000)
+        val ran_raf = eloop.drain_raf(16000)
+        expect(ran_timers.len()).to_equal(1)
+        expect(ran_timers[0]).to_equal(202)
+        expect(ran_raf.len()).to_equal(1)
+        expect(ran_raf[0]).to_equal(101)

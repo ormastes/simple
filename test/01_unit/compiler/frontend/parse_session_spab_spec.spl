@@ -1,0 +1,187 @@
+# Purpose and audience: executable specification evidence for ParseSessionRegistryV1 SPAB_PACK_V1 wiring.
+# @req REQ-IR-SHM-PARSE-SESSION
+# @cover src/compiler/10.frontend/parse_session_owner_v1.spl 80%
+"""
+# ParseSessionRegistryV1 SPAB_PACK_V1 & frontend_spab_cache_v1 Wiring (Lane C)
+
+Verifies `ParseSessionRegistryV1` attaches `SPAB_PACK_V1` read-only slabs,
+serves `parse_session_lookup_spab_pack_v1` hits and misses cleanly, enforces
+`blocked_foreign_resets == 0` under serialized task ownership, detaches packs
+without leaks, and preserves zero `nogc_async_mut` imports in `10.frontend`
+parse-session / SPAB modules.
+"""
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.common.hash.xxh3.{xxh3_128_hex_text}
+use std.io_runtime.{file_read, getpid, rt_env_get}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use compiler.frontend.core.flat_pool_codec.{
+    FLAT_POOL_CODEC_VERSION, flat_pool_type_trace_arm_v1, flat_pool_type_trace_take_v1,
+    flat_pool_type_trace_family_v1, flat_pool_enc_i64, flat_pool_enc_text,
+    flat_pool_enc_scalar_text}
+use compiler.frontend.core.flat_pool_packed_v1.{
+    SpabDigestV1, SpabPackEntryInputV1,
+    flat_packed_encode_v1, flat_packed_pack_encode_v1,
+    flat_packed_pack_store_v1, flat_packed_pack_open_bytes_v1}
+use compiler.frontend.parse_session_owner_v1.{
+    ParseSessionPoolPortV1, ParseSessionRegistryV1,
+    parse_session_pool_port_v1, parse_session_registry_new_v1,
+    parse_session_begin_task_v1, parse_session_retire_task_v1,
+    parse_session_attach_spab_pack_v1, parse_session_attach_spab_pack_view_v1,
+    parse_session_close_spab_packs_v1, parse_session_lookup_spab_pack_v1,
+    parse_session_load_module_from_spab_pack_v1,
+    parse_session_spab_pack_count_v1, parse_session_stats_sdn_v1}
+
+var _ps_pool: text = "EMPTY"
+
+fn _ps_dump() -> text:
+    _ps_pool
+
+fn _ps_restore(blob: text) -> bool:
+    if not blob.starts_with("POOL:"):
+        return false
+    _ps_pool = blob
+    true
+
+fn _ps_reset():
+    _ps_pool = "EMPTY"
+
+fn _sample_pool_lines(tag: text) -> (text, [i64]):
+    flat_pool_type_trace_arm_v1()
+    var parts: [text] = [FLAT_POOL_CODEC_VERSION + "\n"]
+    flat_pool_type_trace_family_v1(1)
+    parts.push(flat_pool_enc_i64([1, 2, 3]))
+    parts.push(flat_pool_enc_text([tag, "sym"]))
+    flat_pool_type_trace_family_v1(5)
+    parts.push(flat_pool_enc_scalar_text(tag))
+    (parts.join(""), flat_pool_type_trace_take_v1())
+
+describe "ParseSessionRegistryV1 SPAB_PACK_V1 wiring (Lane C)":
+    it "keeps zero nogc_async_mut imports in parse_session_owner_v1 and frontend_spab_cache_v1":
+        val env_lib = rt_env_get("SIMPLE_LIB") ?? ""
+        val lib_root = if env_lib != "": env_lib else: "src"
+        val pso = file_read("{lib_root}/compiler/10.frontend/parse_session_owner_v1.spl")
+        expect(pso.len() > 0).to_equal(true)
+        expect(pso.contains("nogc_async_mut")).to_equal(false)
+        val fsc = file_read("{lib_root}/compiler/10.frontend/frontend_spab_cache_v1.spl")
+        expect(fsc.len() > 0).to_equal(true)
+        expect(fsc.contains("nogc_async_mut")).to_equal(false)
+
+    it "attaches SPAB_PACK_V1 slabs, performs pack lookups, and maintains blocked_foreign_resets == 0":
+        _ps_pool = "EMPTY"
+        val port = parse_session_pool_port_v1(_ps_dump, _ps_restore, _ps_reset)
+        var reg = parse_session_registry_new_v1(port)
+
+        val (lines_a, trace_a) = _sample_pool_lines("alpha")
+        val (lines_b, trace_b) = _sample_pool_lines("beta")
+        val sha_a = sha256_text(lines_a)
+        val sha_b = sha256_text(lines_b)
+        val cmp_sha = sha256_text("compiler-id")
+        val key_a = xxh3_128_hex_text("src/app/alpha.spl")
+        val key_b = xxh3_128_hex_text("src/app/beta.spl")
+
+        val blob_a = flat_packed_encode_v1(lines_a, trace_a, [
+            SpabDigestV1(subject: 1, algo: 16, hex: key_a),
+            SpabDigestV1(subject: 1, algo: 1, hex: sha_a),
+            SpabDigestV1(subject: 2, algo: 1, hex: cmp_sha)
+        ], key_a)
+        val blob_b = flat_packed_encode_v1(lines_b, trace_b, [
+            SpabDigestV1(subject: 1, algo: 16, hex: key_b),
+            SpabDigestV1(subject: 1, algo: 1, hex: sha_b),
+            SpabDigestV1(subject: 2, algo: 1, hex: cmp_sha)
+        ], key_b)
+
+        val pack_bytes = flat_packed_pack_encode_v1([
+            SpabPackEntryInputV1(logical_path: "src/app/alpha.spl", module_key_hex: key_a, source_sha256: sha_a, blob_bytes: blob_a, flags: 1),
+            SpabPackEntryInputV1(logical_path: "src/app/beta.spl", module_key_hex: key_b, source_sha256: sha_b, blob_bytes: blob_b, flags: 1)
+        ], 2).unwrap()
+
+        val tmp_dir = "build/tmp/pso_spab_{getpid()}"
+        expect(dir_create_all(tmp_dir)).to_equal(true)
+        val pack_path = tmp_dir + "/front.spabpack"
+        expect(flat_packed_pack_store_v1(pack_path, pack_bytes)).to_equal(true)
+
+        val att_res = parse_session_attach_spab_pack_v1(reg, pack_path)
+        expect(att_res.ok).to_equal(true)
+        reg = att_res.registry
+        expect(parse_session_spab_pack_count_v1(reg)).to_equal(1)
+
+        # Idempotent attach of same path does not duplicate slab
+        val att_dup = parse_session_attach_spab_pack_v1(reg, pack_path)
+        expect(att_dup.ok).to_equal(true)
+        reg = att_dup.registry
+        expect(parse_session_spab_pack_count_v1(reg)).to_equal(1)
+
+        val b1 = parse_session_begin_task_v1(reg, port, "task-1", "src/app/alpha.spl")
+        expect(b1.ok).to_equal(true)
+        reg = b1.registry
+        _ps_pool = "POOL:alpha"
+
+        val lk_hit = parse_session_lookup_spab_pack_v1(reg, "src/app/alpha.spl", sha_a)
+        expect(lk_hit.hit).to_equal(true)
+        expect(lk_hit.view.is_some()).to_equal(true)
+        reg = lk_hit.registry
+        expect(reg.spab_pack_hits).to_equal(1)
+        expect(reg.blocked_foreign_resets).to_equal(0)
+
+        # Begin task-2 cleanly yields task-1 without any foreign reset
+        val b2 = parse_session_begin_task_v1(reg, port, "task-2", "src/app/beta.spl")
+        expect(b2.ok).to_equal(true)
+        reg = b2.registry
+        expect(reg.blocked_foreign_resets).to_equal(0)
+
+        val lk_hit_b = parse_session_lookup_spab_pack_v1(reg, "src/app/beta.spl", sha_b)
+        expect(lk_hit_b.hit).to_equal(true)
+        reg = lk_hit_b.registry
+
+        val lk_miss = parse_session_lookup_spab_pack_v1(reg, "src/app/gamma.spl", sha_b)
+        expect(lk_miss.hit).to_equal(false)
+        reg = lk_miss.registry
+        expect(reg.spab_pack_misses).to_equal(1)
+
+        # Reject empty or malformed source_sha256 fail-closed
+        val lk_empty_sha = parse_session_lookup_spab_pack_v1(reg, "src/app/alpha.spl", "")
+        expect(lk_empty_sha.hit).to_equal(false)
+        expect(lk_empty_sha.view.is_none()).to_equal(true)
+        reg = lk_empty_sha.registry
+        val lk_short_sha = parse_session_lookup_spab_pack_v1(reg, "src/app/alpha.spl", "abcd")
+        expect(lk_short_sha.hit).to_equal(false)
+        reg = lk_short_sha.registry
+        expect(reg.spab_pack_misses).to_equal(3)
+
+        # Verify parse_session_load_module_from_spab_pack_v1 rejects bad digest and preserves blocked_foreign_resets == 0 on miss
+        val mod_bad_sha = parse_session_load_module_from_spab_pack_v1(
+            reg, port, "task-2", key_b, "", "", "src/app/beta.spl", "src/app/beta.spl"
+        )
+        expect(mod_bad_sha.hit).to_equal(false)
+        expect(mod_bad_sha.error).to_equal("invalid-source-sha256")
+        reg = mod_bad_sha.registry
+        val mod_miss = parse_session_load_module_from_spab_pack_v1(
+            reg, port, "task-3", key_b, "", sha_b, "src/app/gamma.spl", "src/app/gamma.spl"
+        )
+        expect(mod_miss.hit).to_equal(false)
+        expect(mod_miss.used_pack).to_equal(false)
+        expect(mod_miss.error).to_equal("spab-pack-miss")
+        reg = mod_miss.registry
+        expect(reg.blocked_foreign_resets).to_equal(0)
+
+        reg = parse_session_retire_task_v1(reg, port, "task-1").registry
+        reg = parse_session_retire_task_v1(reg, port, "task-2").registry
+        reg = parse_session_retire_task_v1(reg, port, "task-3").registry
+        reg = parse_session_close_spab_packs_v1(reg)
+        expect(parse_session_spab_pack_count_v1(reg)).to_equal(0)
+        expect(reg.blocked_foreign_resets).to_equal(0)
+
+        val sdn = parse_session_stats_sdn_v1(reg)
+        expect(sdn.contains("blocked_foreign_resets: 0")).to_equal(true)
+        expect(sdn.contains("spab_pack_hits: 2")).to_equal(true)
+        expect(sdn.contains("spab_pack_misses: 5")).to_equal(true)
+
+        # Reject invalid pack path or corrupt view cleanly
+        val mem_view = flat_packed_pack_open_bytes_v1(pack_bytes).unwrap()
+        var bad_view = mem_view
+        bad_view.valid = false
+        expect(parse_session_attach_spab_pack_view_v1(reg, "bad.spabpack", bad_view).ok).to_equal(false)
+        expect(parse_session_attach_spab_pack_v1(reg, tmp_dir + "/absent.spabpack").ok).to_equal(false)
+
+        _ = dir_remove(tmp_dir, true)

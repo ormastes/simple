@@ -1,0 +1,66 @@
+# Purpose and audience: fast unit and regression spec for
+# doc/08_tracking/bug/impl_to_free_fn_refactor_family_still_incomplete_2026-08-08.md
+# covering the repaired free-function / helper calls in predicate_parser.spl
+# and macro_contracts.spl.
+# @req REQ-COMPILER-COMMON-001
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.predicate_parser.{pred_tokenize}
+use compiler.semantics.macro_contracts.{
+    MacroContractItem, SymbolScope, process_macro_contract, symbolscope_empty
+}
+
+describe "impl-to-free-fn predicate_parser and macro_contracts regression":
+    # @manual scenario evidence
+
+    it "tokenizes predicate expressions with identifiers, underscores, digits, and dots":
+        # @req REQ-COMPILER-COMMON-001
+        step("Verify pred_tokenize handles alpha/alnum selectors via _pred_is_alpha and _pred_is_alnum")
+        val res = pred_tokenize("within(std.io) & import(core_01)")
+        expect(res.is_ok()).to_equal(true)
+        val tokens = res.unwrap()
+        expect(tokens.len()).to_equal(3)
+
+        val res_num = pred_tokenize("!sel_2(arg1)")
+        expect(res_num.is_ok()).to_equal(true)
+        expect(res_num.unwrap().len()).to_equal(2)
+
+    it "checks SymbolScope fields via symbolscope_contains across functions, classes, variables, and types":
+        # @req REQ-COMPILER-COMMON-001
+        step("Verify process_macro_contract detects intro collisions across every SymbolScope field")
+        val fn_scope = SymbolScope(functions: ["taken_fn"], classes: [], variables: [], types: [])
+        val fn_res = process_macro_contract([MacroContractItem(kind: "intro", name: Some("taken_fn"))], {}, fn_scope)
+        expect(fn_res.is_err()).to_equal(true)
+        expect(fn_res.unwrap_err()).to_contain("shadows existing symbol")
+
+        val cls_scope = SymbolScope(functions: [], classes: ["TakenClass"], variables: [], types: [])
+        val cls_res = process_macro_contract([MacroContractItem(kind: "intro", name: Some("TakenClass"))], {}, cls_scope)
+        expect(cls_res.is_err()).to_equal(true)
+
+        val var_scope = SymbolScope(functions: [], classes: [], variables: ["taken_var"], types: [])
+        val var_res = process_macro_contract([MacroContractItem(kind: "intro", name: Some("taken_var"))], {}, var_scope)
+        expect(var_res.is_err()).to_equal(true)
+
+        val ty_scope = SymbolScope(functions: [], classes: [], variables: [], types: ["TakenType"])
+        val ty_res = process_macro_contract([MacroContractItem(kind: "intro", name: Some("TakenType"))], {}, ty_scope)
+        expect(ty_res.is_err()).to_equal(true)
+
+        val clean_res = process_macro_contract([MacroContractItem(kind: "intro", name: Some("fresh_name"))], {}, symbolscope_empty())
+        expect(clean_res.is_ok()).to_equal(true)
+
+    it "keeps removed broken method calls absent from predicate_parser and macro_contracts":
+        # @req REQ-COMPILER-COMMON-001
+        step("Verify predicate_parser.spl and macro_contracts.spl do not call missing .is_alpha/.is_alnum or SymbolScope.contains")
+        val pred_src = file_read("src/compiler/00.common/predicate_parser.spl")
+        expect(pred_src.len()).to_be_greater_than(200)
+        expect(pred_src.contains(".is_alpha()")).to_equal(false)
+        expect(pred_src.contains(".is_alnum()")).to_equal(false)
+        expect(pred_src.contains("_pred_is_alpha(")).to_equal(true)
+        expect(pred_src.contains("_pred_is_alnum(")).to_equal(true)
+
+        val macro_src = file_read("src/compiler/35.semantics/macro_contracts.spl")
+        expect(macro_src.len()).to_be_greater_than(200)
+        expect(macro_src.contains("existing_symbols.contains(")).to_equal(false)
+        expect(macro_src.contains("symbolscope_contains(")).to_equal(true)

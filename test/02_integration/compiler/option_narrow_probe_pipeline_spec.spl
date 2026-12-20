@@ -1,0 +1,139 @@
+# Purpose and audience: integration check that `.is_none()` early-return
+# narrowing (35.semantics) composes with HmInferContext assignment checking
+# and the driver's mandatory-error verdict.
+# @req REQ-SSPEC-INTEGRATION
+# @req REQ-OPTION-NARROW-001
+# @req REQ-OPTION-NARROW-002
+# Bug: doc/08_tracking/bug/option_narrow_trait_field_assign_empty_owner_2026-11-29.md
+
+use std.spec.*
+use std.spec.step
+use compiler.semantics.narrowing.*
+use compiler.hir.hir.*
+use compiler.hir.hir_types.{MethodResolution}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1, OptionShapeSeverityVerdictV1, option_shape_severity_verdict_v1}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+
+fn sp() -> Span:
+    Span.empty()
+
+fn opt_text() -> HirType:
+    HirType(kind: HirTypeKind.Optional(inner: HirType(kind: HirTypeKind.Str, span: sp())), span: sp())
+
+fn lookup(sym_id: i64) -> HirType?:
+    if sym_id == 7: return Some(opt_text())
+    None
+
+fn is_none_call_var(sym_id: i64) -> HirExpr:
+    val recv = HirExpr(kind: HirExprKind.Var(symbol: SymbolId.new(sym_id)), has_type_: false, type_: opt_text(), span: sp())
+    HirExpr(kind: HirExprKind.MethodCall(receiver: recv, method: "is_none", args: [], resolution: MethodResolution.Unresolved), has_type_: false, type_: opt_text(), span: sp())
+
+fn is_none_call_named(sym_id: i64, name: text) -> HirExpr:
+    val recv = HirExpr(kind: HirExprKind.NamedVar(symbol: SymbolId.new(sym_id), name: name), has_type_: false, type_: opt_text(), span: sp())
+    HirExpr(kind: HirExprKind.MethodCall(receiver: recv, method: "is_none", args: [], resolution: MethodResolution.Unresolved), has_type_: false, type_: opt_text(), span: sp())
+
+fn build_assign_module(mod_name: text, use_dyn_trait: bool, guarded: bool) -> HirModule:
+    val s0 = sp()
+    var symbols = SymbolTable.new()
+    val unit_ty = HirType(kind: HirTypeKind.Unit, span: s0)
+    val bool_ty = HirType(kind: HirTypeKind.Bool, span: s0)
+    val nil_expr = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: unit_ty, span: s0)
+    val type_sym = if use_dyn_trait:
+        symbols.define("TagTrait", SymbolKind.Trait, nil, s0, Visibility.Public, false, Some(mod_name))
+    else:
+        symbols.define("BackendItem", SymbolKind.Struct, nil, s0, Visibility.Public, false, Some(mod_name))
+    val target_ty = if use_dyn_trait:
+        HirType(kind: HirTypeKind.DynTrait(type_sym), span: s0)
+    else:
+        HirType(kind: HirTypeKind.Named(type_sym, []), span: s0)
+    val opt_ty = HirType(kind: HirTypeKind.Optional(inner: target_ty), span: s0)
+    val slot_sym = symbols.define("slot", SymbolKind.Parameter, Some(target_ty), s0, Visibility.Private, true, Some(mod_name))
+    val opt_sym = symbols.define("opt", SymbolKind.Parameter, Some(opt_ty), s0, Visibility.Private, false, Some(mod_name))
+    val fn_sym = symbols.define("assign_probe", SymbolKind.Function, Some(unit_ty), s0, Visibility.Public, false, Some(mod_name))
+
+    val slot_ref = HirExpr(kind: HirExprKind.NamedVar(slot_sym, "slot"), has_type_: true, type_: target_ty, span: s0)
+    val opt_ref = HirExpr(kind: HirExprKind.NamedVar(opt_sym, "opt"), has_type_: true, type_: opt_ty, span: s0)
+    val assign_stmt = HirStmt(kind: HirStmtKind.Assign(slot_ref, nil, opt_ref), span: s0)
+
+    var stmts: [HirStmt] = []
+    if guarded:
+        val probe = HirExpr(kind: HirExprKind.MethodCall(opt_ref, "is_none", [], MethodResolution.Unresolved), has_type_: false, type_: bool_ty, span: s0)
+        val ret_expr = HirExpr(kind: HirExprKind.Return(None), has_type_: false, type_: unit_ty, span: s0)
+        val then_blk = HirBlock(stmts: [HirStmt(kind: HirStmtKind.Expr(ret_expr), span: s0)], has: false, value: nil_expr, span: s0)
+        val if_expr = HirExpr(kind: HirExprKind.If(probe, then_blk, None), has_type_: false, type_: unit_ty, span: s0)
+        stmts = stmts.push(HirStmt(kind: HirStmtKind.Expr(if_expr), span: s0))
+    stmts = stmts.push(assign_stmt)
+
+    val params: [HirParam] = [
+        HirParam(symbol: slot_sym, name: "slot", type_: target_ty, has_default: false, default: nil_expr, span: s0, is_mutable: true),
+        HirParam(symbol: opt_sym, name: "opt", type_: opt_ty, has_default: false, default: nil_expr, span: s0, is_mutable: false)
+    ]
+    val body = HirBlock(stmts: stmts, has: false, value: nil_expr, span: s0)
+    val fn_ = HirFunction(symbol: fn_sym, name: "assign_probe",
+        type_params: [], params: params, return_type: unit_ty, body: body,
+        effects: [], visibility: Visibility.Public, is_async: false,
+        is_static: false, is_public: true, is_method: false, is_mutable: false,
+        is_const: false, is_extern: false, func_attr: FunctionAttr.default(),
+        has_suspension: false, has_doc_comment: false, doc_comment: "", span: s0,
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false)
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    funcs[fn_sym] = fn_
+    HirModule(name: mod_name, path: "{mod_name}.spl", imports: [],
+        exports: [], domain_blocks: [], symbols: symbols,
+        functions: funcs, gpu_function_targets: {},
+        gpu_function_backend_orders: {}, classes: {}, structs: {}, enums: {},
+        bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [],
+        aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [],
+        types: [], extend_enums: [])
+
+describe "is_none early return narrowing feeds the context":
+    it "promotes the guarded local to its payload in the rest of the block for Var and NamedVar":
+        step("analyze x.is_none() with Var and NamedVar, negate for fall-through, add to NarrowingContext")
+        var ctx_var = NarrowingContext.new()
+        ctx_var.push_scope()
+        ctx_var.add_facts(negate_facts(analyze_condition(is_none_call_var(7), lookup)))
+        val narrowed_var = ctx_var.lookup(7)
+        expect(narrowed_var.?).to_equal(true)
+        match narrowed_var.unwrap().kind:
+            case HirTypeKind.Str: expect(true).to_equal(true)
+            case _: expect("not text").to_equal("text")
+
+        var ctx_named = NarrowingContext.new()
+        ctx_named.push_scope()
+        ctx_named.add_facts(negate_facts(analyze_condition(is_none_call_named(7, "opt"), lookup)))
+        val narrowed_named = ctx_named.lookup(7)
+        expect(narrowed_named.?).to_equal(true)
+        match narrowed_named.unwrap().kind:
+            case HirTypeKind.Str: expect(true).to_equal(true)
+            case _: expect("not text").to_equal("text")
+
+    it "keeps the unguarded diagnostic mandatory":
+        step("the driver never downgrades the unguarded-assignment diagnostic")
+        match option_shape_severity_verdict_v1("[typecheck] m: E-OPTION-UNGUARDED-ASSIGN: x"):
+            case OptionShapeSeverityVerdictV1.MandatoryError: expect(true).to_equal(true)
+            case _: expect("standard").to_equal("mandatory")
+
+describe "live HmInferContext option narrowing and unguarded assignment checks":
+    it "rejects unguarded Named T? -> T assignment with exactly one mandatory E-OPTION-UNGUARDED-ASSIGN error":
+        step("drive unguarded Named T? -> T Assign(NamedVar) through collect_module_typecheck_receipt_v1 under Advisory")
+        val mod_named = build_assign_module("unguarded_named_mod", false, false)
+        val rec = collect_module_typecheck_receipt_v1("unguarded_named_mod", mod_named, TypecheckPassSeverity.Advisory)
+        expect(rec.errors.len()).to_equal(1)
+        expect(rec.errors[0]).to_contain("E-OPTION-UNGUARDED-ASSIGN")
+
+    it "rejects unguarded DynTrait T? -> T assignment with exactly one mandatory E-OPTION-UNGUARDED-ASSIGN error":
+        step("drive unguarded DynTrait T? -> T Assign(NamedVar) through collect_module_typecheck_receipt_v1 under Advisory")
+        val mod_dyn = build_assign_module("unguarded_dyn_mod", true, false)
+        val rec = collect_module_typecheck_receipt_v1("unguarded_dyn_mod", mod_dyn, TypecheckPassSeverity.Advisory)
+        expect(rec.errors.len()).to_equal(1)
+        expect(rec.errors[0]).to_contain("E-OPTION-UNGUARDED-ASSIGN")
+
+    it "accepts guarded if opt.is_none(): return before slot = opt with zero errors":
+        step("drive guarded is_none early return followed by Assign(NamedVar) through collect_module_typecheck_receipt_v1 under Advisory")
+        val mod_guarded = build_assign_module("guarded_named_mod", false, true)
+        val rec = collect_module_typecheck_receipt_v1("guarded_named_mod", mod_guarded, TypecheckPassSeverity.Advisory)
+        expect(rec.errors.len()).to_equal(0)

@@ -1,0 +1,208 @@
+"""
+## Purpose and audience
+Verifies the M1 Carbon-aligned bootstrap redesign foundation: (1) allowing
+`--mode one-binary` with `SIMPLE_NATIVE_LIBRARY_UNITS=1` to select static
+archive units (`LibraryUnitBuildModeV1.StaticUnits`) while preserving default
+`FlatObjects` and `--no-library-units` opt-outs, (2) typed `--product=`
+selection and fail-closed validation in `scripts/bootstrap/bootstrap.shs`, and
+(3) complete, categorized coverage of all `scripts/bootstrap/` files in
+`doc/03_plan/infra/bootstrap/bootstrap_caller_inventory_2026-12-06.sdn`.
+Intended for bootstrap maintainers, compiler driver engineers, and release
+operators executing Milestone M1 on `release/1.0.0`.
+
+## Operator workflow
+Run this specification with the Simple test runner against the repository root:
+`bin/simple test test/03_system/app/bootstrap/feature/bootstrap_product_and_static_units_spec.spl`
+
+## Compatibility and limitations
+Exercises `library_unit_select_build_mode_v1` in-process and runs live POSIX
+`sh scripts/bootstrap/bootstrap.shs` dry-run and path-check probes without
+building binaries or mutating protected bootstrap scripts in
+`config/check/bootstrap_protected_scripts.sdn`.
+
+## Verification guidance and troubleshooting
+A failure in the mode-selection scenario indicates `library_unit_link_v1.spl`
+either fell back to `FlatObjects` under `--mode one-binary` with
+`SIMPLE_NATIVE_LIBRARY_UNITS=1` or violated `--no-library-units` / internal
+linker / whole-program opt-outs. A failure in the `--product=` scenarios
+indicates `scripts/bootstrap/bootstrap.shs` dropped `product=<val>` from
+`PHASE_PLAN`/`PATH_SUMMARY` or failed to exit 2 on an unknown product. A
+failure in the inventory scenario indicates missing protected scripts or
+uncategorized rows in `bootstrap_caller_inventory_2026-12-06.sdn`.
+"""
+# Lifecycle: doc/03_plan/infra/bootstrap/bootstrap_redesign_carbon_review_replan_2026-12-06.md ;
+# doc/05_design/infra/bootstrap_redesign_carbon_architecture_v1.md
+# @manual_section: primary
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use app.io.mod.{env_get}
+use compiler.driver.driver_build.library_unit_link_v1.{
+    LIBRARY_UNITS_FLAG_V1,
+    NO_LIBRARY_UNITS_FLAG_V1,
+    LibraryUnitModeInputsV1,
+    library_unit_select_build_mode_v1,
+    library_unit_env_bindings_for_inputs_v1
+}
+
+val INVENTORY_SDN_PATH: text = "doc/03_plan/infra/bootstrap/bootstrap_caller_inventory_2026-12-06.sdn"
+val PROTECTED_SDN_PATH: text = "config/check/bootstrap_protected_scripts.sdn"
+val BOOTSTRAP_SHS_PATH: text = "scripts/bootstrap/bootstrap.shs"
+
+# @step: Evaluate one-binary build mode selection for a given flag and environment combination
+fn select_one_binary_mode(args: [text], library_units_env: text, stage3_dynlib_env: text, whole_program_env: text, linker_env: text) -> text:
+    val mode = library_unit_select_build_mode_v1(LibraryUnitModeInputsV1(
+        args: args,
+        build_mode: "one-binary",
+        stage3_env: "",
+        stage4_env: "1",
+        stage3_dynlib_env: stage3_dynlib_env,
+        library_units_env: library_units_env,
+        whole_program_env: whole_program_env,
+        explicit_emit_mode: "",
+        target_or_os: "linux",
+        linker_env: linker_env
+    ))
+    mode.to_text()
+
+# @step: Run scripts/bootstrap/bootstrap.shs with supplied CLI arguments
+fn run_bootstrap_probe(extra_args: [text]) -> (text, text, i64):
+    var argv: [text] = [BOOTSTRAP_SHS_PATH]
+    for a in extra_args:
+        argv.push(a)
+    process_run("sh", argv)
+
+# @step: Validate inventory rows against the allowed kind, protected, and target_owner domains
+fn validate_caller_inventory(content: text) -> (i64, i64):
+    var valid_rows: i64 = 0
+    var invalid_rows: i64 = 0
+    var in_table = false
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("bootstrap_caller_inventory |"):
+            in_table = true
+            continue
+        if not in_table:
+            continue
+        val parts = line.split(",")
+        if parts.len() != 5:
+            invalid_rows = invalid_rows + 1
+            continue
+        val p = parts[0].trim()
+        val k = parts[1].trim()
+        val prot = parts[2].trim()
+        val owner = parts[4].trim()
+        val kind_ok = k == "production_keep" or k == "protected_transitional" or k == "test" or k == "helper_retire" or k == "doc"
+        val prot_ok = prot == "true" or prot == "false"
+        val owner_ok = owner == "phase1_launcher" or owner == "bootstrap_shs" or owner == "bootstrap_manager_spl" or owner == "test_suite" or owner == "retire_m5"
+        if p.starts_with("scripts/bootstrap/") and kind_ok and prot_ok and owner_ok:
+            valid_rows = valid_rows + 1
+        else:
+            invalid_rows = invalid_rows + 1
+    (valid_rows, invalid_rows)
+
+# @step: Collect protected scripts under scripts/bootstrap/ from the protected manifest
+fn load_protected_bootstrap_scripts(manifest_text: text) -> [text]:
+    var out: [text] = []
+    for raw_line in manifest_text.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#") or line.starts_with("bootstrap_protected_scripts"):
+            continue
+        val parts = line.split(",")
+        if parts.len() >= 1:
+            val p = parts[0].trim()
+            if p.starts_with("scripts/bootstrap/"):
+                out.push(p)
+    out
+
+describe "Bootstrap M1 StaticUnits selector, typed --product=, and caller inventory":
+
+    it "selects StaticUnits for --mode one-binary with SIMPLE_NATIVE_LIBRARY_UNITS=1 while preserving opt-outs":
+        # @req REQ-BOOT-M1-001
+        step("Select build mode for --mode one-binary with SIMPLE_NATIVE_LIBRARY_UNITS=1")
+        val env_static = select_one_binary_mode(["--mode", "one-binary"], "1", "", "", "")
+        val policy_static = select_one_binary_mode(["--mode", "one-binary"], "1", "0", "", "")
+        val explicit_static = select_one_binary_mode(["--mode", "one-binary", LIBRARY_UNITS_FLAG_V1], "", "", "", "")
+        val env_bindings = library_unit_env_bindings_for_inputs_v1(LibraryUnitModeInputsV1(
+            args: ["--mode", "one-binary"],
+            build_mode: "one-binary",
+            stage3_env: "",
+            stage4_env: "1",
+            stage3_dynlib_env: "",
+            library_units_env: "1",
+            whole_program_env: "",
+            explicit_emit_mode: "",
+            target_or_os: "linux",
+            linker_env: ""
+        ))
+        # @capture(exec): mode selection outputs for StaticUnits opt-in and FlatObjects opt-outs
+        step("Verify default one-binary, --no-library-units, internal linker, and whole-program remain FlatObjects")
+        val default_flat = select_one_binary_mode(["--mode", "one-binary"], "", "", "", "")
+        val no_units_flat = select_one_binary_mode(["--mode", "one-binary", NO_LIBRARY_UNITS_FLAG_V1], "1", "", "", "")
+        val internal_flat = select_one_binary_mode(["--mode", "one-binary"], "1", "", "", "internal")
+        val whole_prog_flat = select_one_binary_mode(["--mode", "one-binary"], "1", "", "1", "")
+        expect(env_static).to_equal("static-units")
+        expect(policy_static).to_equal("static-units")
+        expect(explicit_static).to_equal("static-units")
+        expect(env_bindings.mode.to_text()).to_equal("static-units")
+        expect(env_bindings.library_units_env).to_equal("1")
+        expect(env_bindings.stage3_dynlib_env).to_equal("0")
+        expect(default_flat).to_equal("flat-objects")
+        expect(no_units_flat).to_equal("flat-objects")
+        expect(internal_flat).to_equal("flat-objects")
+        expect(whole_prog_flat).to_equal("flat-objects")
+
+    it "accepts all four typed --product values in bootstrap.shs --dry-run and --path-check":
+        # @req REQ-BOOT-M1-002
+        step("Verify host PATH environment via app.io.mod facade before invoking shell probes")
+        val path_env = env_get("PATH")
+        expect(path_env.len()).to_be_greater_than(0)
+        # @capture(exec): PHASE_PLAN and PATH_SUMMARY rows for each valid --product value
+        step("Run bootstrap.shs --dry-run across slim-compiler, all-libs, all-tools, and all")
+        for prod in ["slim-compiler", "all-libs", "all-tools", "all"]:
+            val (out, err, rc) = run_bootstrap_probe(["--product=" + prod, "--dry-run"])
+            expect(rc).to_equal(0)
+            expect(out).to_contain("PHASE_PLAN|phase=4|product=" + prod + "|")
+            expect(err).to_equal("")
+        step("Verify space-form --product and --path-check summary emit product=slim-compiler")
+        val (sp_out, _sp_err, sp_rc) = run_bootstrap_probe(["--product", "slim-compiler", "--dry-run"])
+        expect(sp_rc).to_equal(0)
+        expect(sp_out).to_contain("PHASE_PLAN|phase=4|product=slim-compiler|")
+        val (pc_out, _pc_err, pc_rc) = run_bootstrap_probe(["--product=slim-compiler", "--path-check"])
+        expect(pc_rc).to_equal(0)
+        expect(pc_out).to_contain("PATH_SUMMARY|script=bootstrap.shs|")
+        expect(pc_out).to_contain("|product=slim-compiler|")
+
+    it "fails closed with exit code 2 when bootstrap.shs receives an unknown --product value":
+        # @req REQ-BOOT-M1-003
+        # @capture(exec): nonzero exit code and stderr diagnostic for --product=bogus
+        step("Run bootstrap.shs --product=bogus --dry-run")
+        val (bad_out, bad_err, bad_rc) = run_bootstrap_probe(["--product=bogus", "--dry-run"])
+        step("Verify exit code 2, empty plan output, and clear stderr diagnostic")
+        expect(bad_rc).to_equal(2)
+        expect(bad_out).to_equal("")
+        expect(bad_err).to_contain("--product must be")
+        expect(bad_err).to_contain("bogus")
+
+    it "catalogs bootstrap.shs, all protected scripts, and every scripts/bootstrap file with zero uncategorized rows":
+        # @req REQ-BOOT-M1-004
+        step("Read the caller inventory SDN and protected scripts manifest")
+        expect(file_exists(INVENTORY_SDN_PATH)).to_equal(true)
+        expect(file_exists(PROTECTED_SDN_PATH)).to_equal(true)
+        val inv_text = file_read(INVENTORY_SDN_PATH)
+        val prot_text = file_read(PROTECTED_SDN_PATH)
+        expect(inv_text.len()).to_be_greater_than(0)
+        expect(inv_text).to_contain("schema: \"simple.bootstrap-caller-inventory/v1\"")
+        expect(inv_text).to_contain("scripts/bootstrap/bootstrap.shs, production_keep, false,")
+        # @capture(artifact): inventory row counts and protected script coverage
+        step("Validate every inventory table row and confirm all protected bootstrap scripts are listed")
+        val (valid_rows, invalid_rows) = validate_caller_inventory(inv_text)
+        expect(invalid_rows).to_equal(0)
+        expect(valid_rows).to_be_greater_than(202)
+        val protected_scripts = load_protected_bootstrap_scripts(prot_text)
+        expect(protected_scripts.len()).to_be_greater_than(0)
+        for prot_path in protected_scripts:
+            expect(inv_text).to_contain(prot_path + ", protected_transitional, true,")

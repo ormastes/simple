@@ -1,0 +1,155 @@
+"""
+## Purpose and audience
+Purpose: Pin `<button>` box edges against Chrome 159 pixels where the box is
+not an in-flow or `position:absolute` button: `position:fixed`, `float`, and a
+grid item. Each was one or more columns (or rows) off Chrome.
+
+1. Fixed and float width (1x). An auto-width `Alpha` button is 50.09375 px in
+   Chrome (a LayoutUnit width) and paints round(left + 50.09375) - snapped
+   left = 50 px. The engine lays it out 51 px (the label correction ceils the
+   real-size label) and only the abs and in-flow paths snapped the right edge
+   back: a fixed or floated button painted one extra border column, at every
+   left, whole px included. A fixed shrink-to-fit `<div>` was one device
+   column short at 4x for the same reason (its exact width was dropped).
+2. Grid (1x). `justify-items` / `justify-self` were never read, so a grid
+   `<button>` (or block) under `justify-items:start` filled its track, and an
+   auto row did not grow to the grid's definite height, so a stretched item
+   stayed its content height.
+Audience: web renderer layout (fixed / float / grid item sizing).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text`,
+`--force-device-scale-factor` 1 and 4, window 300x160). Cells are 0xRRGGBB.
+
+| case | k | cells = Chrome | base (b4d3901aed8) |
+|------|---|----------------|--------------------|
+| fixed `Alpha` at left 99.25, row 19 | 1 | 147=efefef 148=767676 149=ffffff | 148=efefef 149=767676 |
+| fixed `Alpha` at left 99.5, row 64 | 1 | 148=efefef 149=767676 150=ffffff | 149=efefef 150=767676 |
+| fixed `Hello world` div right edge, row 440 | 4 | 712=3366cc 713=ffffff | 712=ffffff |
+| float `Alpha` after a 99.25 float, row 9 | 1 | 147=efefef 148=767676 149=ffffff | one column wide |
+| float `Alpha` after a 99.5 float, row 59 | 1 | 148=efefef 149=767676 150=ffffff | one column wide |
+| grid `justify-items:start` `Alpha`, row 9 | 1 | 148=767676 149=ffffff 170=ffffff | fills to 399 |
+| grid stretched `Alpha` in a 50 px grid, x 139 | 1 | row 98=efefef row 99=767676 | 21 px tall |
+| grid `justify-items:center` block, row 125 | 1 | 118=ffffff 119=3366cc 159=3366cc 160=ffffff | fills 99..178 |
+
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-BUTTON-PLACEMENT-001 — fixed, floated and grid buttons paint Chrome's snapped LayoutUnit box; grid items honour justify-items / justify-self and auto rows fill a definite grid height.
+"""
+# @tag: unit, browser_engine, form_controls, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 160
+
+val HEAD: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .r{{height:50px;clear:both}} .fx{{position:fixed}} .fl{{float:left}} .g{{display:grid;align-items:start;justify-items:start}} .g2{{display:grid}} .t{{font:16px Arial;background:#36c;color:#fff}}</style></head><body>"
+
+val FIXED_PAGE: text = HEAD + "<button class=\"fx\" style=\"left:99.25px;top:10px\">Alpha</button><button class=\"fx\" style=\"left:99.5px;top:55px\">Alpha</button><div class=\"fx t\" style=\"left:99px;top:100px\">Hello world</div></body></html>"
+
+val FLOAT_PAGE: text = HEAD + "<div class=\"r\"><div class=\"fl\" style=\"width:99.25px;height:1px\"></div><button class=\"fl\">Alpha</button></div><div class=\"r\"><div class=\"fl\" style=\"width:99.5px;height:1px\"></div><button class=\"fl\">Alpha</button></div></body></html>"
+
+val GRID_PAGE: text = HEAD + "<div class=\"r g\" style=\"grid-template-columns:99.25px auto\"><div></div><button>Alpha</button></div><div class=\"r g2\" style=\"grid-template-columns:99.25px 80px\"><div></div><button>Alpha</button></div><div class=\"r g2\" style=\"grid-template-columns:99.25px 80px;justify-items:center\"><div></div><div class=\"t\">Alpha</div></div></body></html>"
+
+fn _hex(v: i32) -> text:
+    val digits = "0123456789abcdef"
+    var s = ""
+    var shift = 20
+    while shift >= 0:
+        val d = (v >> shift) & 15
+        s = s + digits.substring(d, d + 1)
+        shift = shift - 4
+    s
+
+# "(x,y)=rrggbb" per cell: Chrome's value when every channel is within 8,
+# else ours.
+fn _cells(px: [u32], w: i32, xs: [i32], ys: [i32], chrome: [i32]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        val p = px[ys[i] * w + xs[i]]
+        val r = ((p >> 16u32) & 0xFFu32) as i32
+        val g = ((p >> 8u32) & 0xFFu32) as i32
+        val b = (p & 0xFFu32) as i32
+        val cr = (chrome[i] >> 16) & 255
+        val cg = (chrome[i] >> 8) & 255
+        val cb = chrome[i] & 255
+        val close = (r - cr).abs() <= 8 and (g - cg).abs() <= 8 and (b - cb).abs() <= 8
+        val shown = if close: chrome[i] else: (r << 16) | (g << 8) | b
+        s = s + "({xs[i]},{ys[i]})={_hex(shown)} "
+        i = i + 1
+    s
+
+fn _want(xs: [i32], ys: [i32], chrome: [i32]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        s = s + "({xs[i]},{ys[i]})={_hex(chrome[i])} "
+        i = i + 1
+    s
+
+describe "A position:fixed box paints Chrome's snapped LayoutUnit width (Chrome 159)":
+    it "AC-1: fixed `Alpha` at left 99.25 ends at x 148 (1x)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(FIXED_PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * CSS_H) as i64)
+        val xs: [i32] = [147, 148, 149]
+        val ys: [i32] = [19, 19, 19]
+        val chrome: [i32] = [0xefefef, 0x767676, 0xffffff]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-2: fixed `Alpha` at left 99.5 ends at x 149 (1x)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(FIXED_PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val xs: [i32] = [148, 149, 150]
+        val ys: [i32] = [64, 64, 64]
+        val chrome: [i32] = [0xefefef, 0x767676, 0xffffff]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-3: a fixed shrink-to-fit div ends at device column 712 (4x)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(FIXED_PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        val xs: [i32] = [711, 712, 713]
+        val ys: [i32] = [440, 440, 440]
+        val chrome: [i32] = [0x3366cc, 0x3366cc, 0xffffff]
+        expect(_cells(px, CSS_W * 4, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+describe "A floated button paints Chrome's snapped LayoutUnit width (Chrome 159, 1x)":
+    it "AC-4: `Alpha` after a 99.25 px float ends at x 148":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(FLOAT_PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val xs: [i32] = [147, 148, 149]
+        val ys: [i32] = [9, 9, 9]
+        val chrome: [i32] = [0xefefef, 0x767676, 0xffffff]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-5: `Alpha` after a 99.5 px float ends at x 149":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(FLOAT_PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val xs: [i32] = [148, 149, 150]
+        val ys: [i32] = [59, 59, 59]
+        val chrome: [i32] = [0xefefef, 0x767676, 0xffffff]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+describe "Grid items honour justify-items and fill a definite grid height (Chrome 159, 1x)":
+    it "AC-6: a `justify-items:start` button is fit-content, ending at x 148":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(GRID_PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val xs: [i32] = [147, 148, 149, 170]
+        val ys: [i32] = [9, 9, 9, 9]
+        val chrome: [i32] = [0xefefef, 0x767676, 0xffffff, 0xffffff]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-7: a default (stretch) button fills the 50 px auto row":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(GRID_PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val xs: [i32] = [139, 139, 178, 179]
+        val ys: [i32] = [98, 99, 75, 75]
+        val chrome: [i32] = [0xefefef, 0x767676, 0x767676, 0xffffff]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-8: a `justify-items:center` block is centred in its 80 px track":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(GRID_PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val xs: [i32] = [118, 119, 159, 160]
+        val ys: [i32] = [125, 125, 125, 125]
+        val chrome: [i32] = [0xffffff, 0x3366cc, 0x3366cc, 0xffffff]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))

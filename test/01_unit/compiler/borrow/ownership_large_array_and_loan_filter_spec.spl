@@ -1,0 +1,173 @@
+# Purpose and audience: regression evidence for O(N) ownership flow and loan-filtered NLL liveness.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec
+use compiler.borrow.borrow_check.ownership_flow.{OwnershipFlow, OwnershipEvent}
+use compiler.borrow.borrow_check.nll.{BasicBlock, ControlFlowGraph, NLLChecker}
+use compiler.borrow.borrow_check.borrow_graph.{BorrowKind, place_local, place_field}
+
+fn _block(id: i64, points: [i64], terminal: i64, successors: [i64]) -> BasicBlock:
+    var block = BasicBlock.create(id)
+    block.statements = points
+    block.terminator_point = terminal
+    block.successors = successors
+    block
+
+fn _diamond_chain_cfg(stages: i64, pts_per_block: i64) -> ControlFlowGraph:
+    var cfg = ControlFlowGraph.create()
+    var next_pt = 0
+    var s = 0
+    while s < stages:
+        val base_id = s * 3
+        var head_pts: [i64] = []
+        var i = 0
+        while i < pts_per_block:
+            head_pts.push(next_pt)
+            next_pt = next_pt + 1
+            i = i + 1
+        val head_term = next_pt
+        next_pt = next_pt + 1
+        val left_id = base_id + 1
+        val right_id = base_id + 2
+        val join_id = base_id + 3
+        cfg.add_block(_block(base_id, head_pts, head_term, [left_id, right_id]))
+
+        val left_pt = next_pt
+        next_pt = next_pt + 1
+        val left_term = next_pt
+        next_pt = next_pt + 1
+        cfg.add_block(_block(left_id, [left_pt], left_term, [join_id]))
+
+        val right_pt = next_pt
+        next_pt = next_pt + 1
+        val right_term = next_pt
+        next_pt = next_pt + 1
+        cfg.add_block(_block(right_id, [right_pt], right_term, [join_id]))
+        s = s + 1
+
+    val tail_id = stages * 3
+    val tail_pt = next_pt
+    val tail_term = next_pt + 1
+    cfg.add_block(_block(tail_id, [tail_pt], tail_term, []))
+    cfg.compute_predecessors()
+    cfg
+
+describe "WA-18 O(N) ownership flow on large aggregate moves":
+    it "handles 20688 distinct moved element temporaries without quadratic copy blowup":
+        var flow = OwnershipFlow.create()
+        var block_points: [i64] = []
+        var k = 0
+        while k < 20688:
+            flow.record(k, OwnershipEvent.Move(place_local(k)))
+            block_points.push(k)
+            k = k + 1
+        flow.record(20688, OwnershipEvent.Read(place_local(20688)))
+        block_points.push(20688)
+        val points: Dict<i64, [i64]> = {0: block_points}
+        val edges: Dict<i64, [i64]> = {}
+        val errors = flow.check(0, points, edges, flow.work_budget(points, edges))
+        expect(errors.len()).to_equal(0)
+
+    it "still detects use-after-move across a large multi-move branch join":
+        var flow = OwnershipFlow.create()
+        var b0_pts: [i64] = []
+        var k = 0
+        while k < 1500:
+            flow.record(k, OwnershipEvent.Move(place_local(k)))
+            b0_pts.push(k)
+            k = k + 1
+        flow.record(1500, OwnershipEvent.Move(place_local(1500)))
+        flow.record(1501, OwnershipEvent.Revive(place_local(1000)))
+        flow.record(1502, OwnershipEvent.Read(place_local(1000)))
+        val points: Dict<i64, [i64]> = {
+            0: b0_pts,
+            1: [1500],
+            2: [1501],
+            3: [1502]
+        }
+        val edges: Dict<i64, [i64]> = {
+            0: [1, 2],
+            1: [3],
+            2: [3],
+            3: []
+        }
+        val errors = flow.check(0, points, edges, flow.work_budget(points, edges))
+        expect(errors.len()).to_equal(1)
+        expect(errors[0].point).to_equal(1502)
+        expect(errors[0].message).to_equal("Use of moved value: local(1000)")
+
+    it "still reports writes through a moved owner":
+        var flow = OwnershipFlow.create()
+        flow.record(0, OwnershipEvent.Move(place_local(0)))
+        flow.record(1, OwnershipEvent.Write(place_field(place_local(0), 1)))
+        val points: Dict<i64, [i64]> = {0: [0, 1]}
+        val edges: Dict<i64, [i64]> = {}
+        val errors = flow.check(0, points, edges, flow.work_budget(points, edges))
+        expect(errors.len()).to_equal(1)
+        expect(errors[0].message).to_contain("Write through moved owner:")
+
+    it "fast-exits Revive on unindexed large inherited block state":
+        var flow = OwnershipFlow.create()
+        var b0_pts: [i64] = []
+        var k = 0
+        while k < 32:
+            flow.record(k, OwnershipEvent.Move(place_local(k)))
+            b0_pts.push(k)
+            k = k + 1
+        flow.record(32, OwnershipEvent.Revive(place_local(999)))
+        flow.record(33, OwnershipEvent.Revive(place_local(5)))
+        flow.record(34, OwnershipEvent.Read(place_local(5)))
+        flow.record(35, OwnershipEvent.Read(place_local(6)))
+        val points: Dict<i64, [i64]> = {0: b0_pts, 1: [32, 33, 34, 35]}
+        val edges: Dict<i64, [i64]> = {0: [1], 1: []}
+        val errors = flow.check(0, points, edges, flow.work_budget(points, edges))
+        expect(errors.len()).to_equal(1)
+        expect(errors[0].point).to_equal(35)
+        expect(errors[0].message).to_equal("Use of moved value: local(6)")
+
+describe "WA-19/20 loan-relevant local filtering in NLL solver":
+    it "solves a large multi-branch CFG with many non-loan temporaries and accepts valid copied loans":
+        # 50 diamond stages = 151 blocks, 4 non-loan temps per stage = 200+ temps, 1 copied loan.
+        val cfg = _diamond_chain_cfg(50, 4)
+        var checker = NLLChecker.create(cfg)
+        var temp_id = 100
+        var s = 0
+        while s < 50:
+            val b_id = s * 3
+            val block = cfg.blocks[b_id]
+            for pt in block.statements:
+                checker.record_assign(pt, place_local(temp_id))
+                checker.record_use(block.terminator_point, place_local(temp_id))
+                temp_id = temp_id + 1
+            s = s + 1
+        # Borrow local(0) at point 0, copy alias to local(901), consume local(901) at tail block.
+        val ok = checker.record_borrow(0, place_local(0), BorrowKind.Mutable, 900)
+        expect(ok).to_equal(true)
+        checker.record_loan_copy(1, place_local(900), place_local(901))
+        val tail_block = cfg.blocks[150]
+        checker.record_use(tail_block.statements[0], place_local(901))
+        expect(checker.check()).to_equal(true)
+
+    it "still catches a use-while-borrowed conflict on copied loan aliases in the large CFG":
+        val cfg = _diamond_chain_cfg(50, 4)
+        var checker = NLLChecker.create(cfg)
+        var temp_id = 100
+        var s = 0
+        while s < 50:
+            val b_id = s * 3
+            val block = cfg.blocks[b_id]
+            for pt in block.statements:
+                checker.record_assign(pt, place_local(temp_id))
+                checker.record_use(block.terminator_point, place_local(temp_id))
+                temp_id = temp_id + 1
+            s = s + 1
+        val ok = checker.record_borrow(0, place_local(0), BorrowKind.Mutable, 900)
+        expect(ok).to_equal(true)
+        checker.record_loan_copy(1, place_local(900), place_local(901))
+        # Conflict in the middle of the CFG while local(901) remains live until tail_block.
+        val mid_block = cfg.blocks[75]
+        checker.record_use(mid_block.statements[0], place_local(0))
+        val tail_block = cfg.blocks[150]
+        checker.record_use(tail_block.statements[0], place_local(901))
+        expect(checker.check()).to_equal(false)

@@ -1,0 +1,131 @@
+"""Physical proof for authenticated resident SelectionTile through the configured CUDA profile.
+Run with the resident-preferred overlay and the authenticated CUDA provider image.
+"""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{SOSIX_OPERATION_COMPLETED}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.selection_tile_ir.{ProcessingSelectionTileIr}
+use std.gc_async_mut.processing.configured_sosix.{
+    PreparedSosixPlan, ProcessingDeviceEvidence, ProcessingSosixResult,
+    processing_open_configured_sosix
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+use std.processing.selection_tile_placement.{processing_selection_tile_resident_preferred}
+
+fn run(ready: ProcessingReadyOperationsV1, plan: PreparedSosixPlan, generation: u32,
+        bytes: u64, readback: u64?) -> ProcessingSosixResult:
+    val ticket = ready.submit(plan).unwrap()
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE)
+    assert(ticket.operation.slot == 4u32 and ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(done):
+            assert(processing_tickets_match(ticket, done.ticket))
+            assert(done.completion.terminal_state == SOSIX_OPERATION_COMPLETED)
+        case _: panic("missing terminal CUDA receipt")
+    val result = ready.take_result(ticket).unwrap()
+    assert(result.origin == ProcessingBackendOrigin.Cuda)
+    assert(result.completion.completion.transferred == bytes)
+    if val exact = readback:
+        assert(result.device_readback_bytes.unwrap() == exact)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity): assert(identity > 0)
+        case _: panic("missing CUDA identity")
+    assert(ready.take_result(ticket).is_err())
+    result
+
+fn check_selected_values(result: ProcessingSosixResult):
+    match result.output:
+        case ProcessingCpuOutput.SelectionTile(output):
+            assert(output.row_ids == [0, 2] and output.cols == 2)
+            assert(output.values == [0.0f32, 3.0f32, 8.0f32, 0.0f32])
+        case _: panic("wrong SelectionTile output")
+
+fn main() -> i64:
+    assert(processing_selected_backend() == ProcessingBackendProfile.CudaStrict)
+    val args = get_args()
+    val default_copy = args.contains("--expect-default-copy")
+    val missing_stack = args.contains("--expect-copy")
+    assert(not default_copy or not missing_stack)
+    assert(default_copy != processing_selection_tile_resident_preferred())
+    val session = SosixCapabilityRef(slot: 87u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val foreign = processing_open_configured_sosix(session, 4u32).unwrap()
+    val foreign_control = processing_ready_direct_v1(foreign).unwrap()
+    val foreign_ready = foreign_control.operations
+    val scan = processing_ir_db_filter_u32([0x80000000u32, 3u32, 0xffffffffu32],
+        0x80000000u32, 0xffffffffu32)
+    val left = [0xc200u16, 0u16, 0x4400u16]
+    val right = [0x4000u16, 0xbc00u16]
+    val operation = ProcessingCpuOperation.SelectionTile(ProcessingSelectionTileIr(
+        scan: scan, left: left, right: right, relu: true))
+    val resident_plan = ready.prepare(operation).unwrap()
+    if default_copy or missing_stack:
+        match resident_plan:
+            case PreparedSosixPlan.Synchronous(plan):
+                assert(plan.selection_tile_resident.is_none() and plan.selection_tile_device.is_some())
+            case _: panic("expected canonical CUDA SelectionTile after optional capability refusal")
+        assert(foreign_ready.submit(resident_plan).unwrap_err() == "processing-plan-binding-mismatch")
+        val copied_result = run(ready, resident_plan, 1u32, 32u64, Some(28u64))
+        check_selected_values(copied_result)
+        assert(copied_result.selection_tile_transfers.is_none())
+        assert(foreign_control.revoke() and foreign.shutdown() and control.revoke() and owner.shutdown())
+        if default_copy:
+            print("PASS default CUDA SelectionTile uses native bounded copy")
+        else:
+            print("PASS preferred CUDA SelectionTile refuses missing resident capability before native copy")
+        return 0
+    val resident_context = match resident_plan:
+        case PreparedSosixPlan.Synchronous(plan):
+            assert(plan.selection_tile_resident.is_some() and plan.selection_tile_device.is_none())
+            plan.device_context
+        case _: panic("expected configured synchronous CUDA")
+    assert(resident_context > 0)
+    assert(foreign_ready.submit(resident_plan).unwrap_err() == "processing-plan-binding-mismatch")
+    assert(foreign_control.revoke() and foreign.shutdown())
+
+    # Keep an ordinary scan context live on the same thread across resident use.
+    val raw_plan = ready.prepare(ProcessingCpuOperation.FilterU32(scan)).unwrap()
+    match raw_plan:
+        case PreparedSosixPlan.Synchronous(plan):
+            assert(plan.device_context > 0 and plan.device_context != resident_context)
+        case _: panic("expected canonical CUDA scan")
+    val raw = run(ready, raw_plan, 1u32, 16u64, None)
+    match raw.output:
+        case ProcessingCpuOutput.FilterU32(rows): assert(rows == [0, 2])
+        case _: panic("wrong ordinary CUDA range output")
+    val result = run(ready, resident_plan, 2u32, 32u64, Some(28u64))
+    val transfers = result.selection_tile_transfers.unwrap()
+    assert(transfers.intermediate_readback_bytes == 0u64 and transfers.intermediate_upload_bytes == 0u64)
+    assert(transfers.final_scan_readback_bytes == 12u64 and transfers.final_tile_readback_bytes == 16u64)
+    check_selected_values(result)
+
+    # Zero width preserves the selected ordinals via canonical GPU copy.
+    val no_width = ProcessingCpuOperation.SelectionTile(ProcessingSelectionTileIr(
+        scan: scan, left: left, right: [], relu: true))
+    val copy_plan = ready.prepare(no_width).unwrap()
+    match copy_plan:
+        case PreparedSosixPlan.Synchronous(plan):
+            assert(plan.selection_tile_resident.is_none() and plan.selection_tile_device.is_some())
+        case _: panic("expected canonical CUDA SelectionTile")
+    val canonical = run(ready, copy_plan, 3u32, 16u64, Some(12u64))
+    match canonical.output:
+        case ProcessingCpuOutput.SelectionTile(output):
+            assert(output.row_ids == [0, 2] and output.cols == 0 and output.values.len() == 0)
+        case _: panic("wrong canonical fallback output")
+    val resumed = run(ready, raw_plan, 4u32, 16u64, None)
+    match resumed.output:
+        case ProcessingCpuOutput.FilterU32(rows): assert(rows == [0, 2])
+        case _: panic("wrong restored ordinary CUDA range output")
+    check_selected_values(run(ready, resident_plan, 5u32, 32u64, Some(28u64)))
+    assert(control.revoke() and owner.shutdown())
+    print("PASS configured CUDA resident SelectionTile and ordinary context reuse")
+    0

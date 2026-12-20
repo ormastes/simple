@@ -1,0 +1,76 @@
+"""
+Carbon versioned library pack planner (`pack_plan.spl`) and naming unit tests.
+"""
+
+use std.spec.step
+use compiler.driver.libver.{
+    name_lib_pack, parse_lib_pack_name,
+    PACK_ACTION_UP_TO_DATE, PACK_ACTION_REBUILD_LIB, PACK_ACTION_RELINK_ONLY,
+    PACK_ACTION_REBUILD_AND_RELINK, PACK_ACTION_VERSION_BUMP_REQUIRED,
+    carbon_lib_plan_new, carbon_lib_plan_add_pack, carbon_lib_plan_add_dep,
+    carbon_lib_plan_action_name, carbon_lib_plan_compute,
+    carbon_lib_plan_summary_sdn
+}
+
+describe "Carbon versioned library packs":
+    it "builds and parses lib_pack artifact names round-trip":
+        step("Format and parse libsimple_nogc_sync_mut archive name")
+        val art = name_lib_pack("simple_nogc_sync_mut", "1.2.3", "x86_64-unknown-linux-gnu", "generic")
+        expect(art).to_equal("libsimple_nogc_sync_mut-1.2.3-x86_64-unknown-linux-gnu-generic.a")
+        val parsed = parse_lib_pack_name(art)
+        expect(parsed.is_none()).to_equal(false)
+        val p = parsed.unwrap()
+        expect(p.name).to_equal("simple_nogc_sync_mut")
+        expect(p.semver).to_equal("1.2.3")
+        expect(p.triple).to_equal("x86_64-unknown-linux-gnu")
+        expect(p.tier).to_equal("generic")
+
+    it "rebuilds only the edited lib pack and relinks executables on body-only edits":
+        step("Create a 3-node graph: common <- nogc_sync_mut <- cli_bin with body-only diff in nogc_sync_mut")
+        var plan = carbon_lib_plan_new(true)
+        plan = carbon_lib_plan_add_pack(
+            plan, "simple_common", "common", "1.0.0", 1, 0,
+            "src_c1", "ifc_c1", "src_c1", "ifc_c1", "1.0.0", 1, false
+        )
+        plan = carbon_lib_plan_add_pack(
+            plan, "simple_nogc_sync_mut", "nogc", "1.0.0", 1, 0,
+            "src_n2", "ifc_n1", "src_n1", "ifc_n1", "1.0.0", 1, false
+        )
+        plan = carbon_lib_plan_add_pack(
+            plan, "simple_cli", "app", "1.0.0", 1, 0,
+            "src_a1", "ifc_a1", "src_a1", "ifc_a1", "1.0.0", 1, true
+        )
+        plan = carbon_lib_plan_add_dep(plan, "simple_nogc_sync_mut", "simple_common")
+        plan = carbon_lib_plan_add_dep(plan, "simple_cli", "simple_nogc_sync_mut")
+        val computed = carbon_lib_plan_compute(plan)
+        expect(computed.has_cycle).to_equal(false)
+        expect(computed.actions[0]).to_equal(PACK_ACTION_UP_TO_DATE)
+        expect(computed.actions[1]).to_equal(PACK_ACTION_REBUILD_LIB)
+        expect(computed.actions[2]).to_equal(PACK_ACTION_RELINK_ONLY)
+        expect(carbon_lib_plan_summary_sdn(computed)).to_contain("relink_only: 1")
+
+    it "blocks unbumped interface changes and cascades rebuilds once bumped":
+        step("Detect unbumped iface change under strict_version_bump=true")
+        var unbumped = carbon_lib_plan_new(true)
+        unbumped = carbon_lib_plan_add_pack(
+            unbumped, "simple_nogc_sync_mut", "nogc", "1.0.0", 1, 0,
+            "src_n2", "ifc_n2", "src_n1", "ifc_n1", "1.0.0", 1, false
+        )
+        val res_bad = carbon_lib_plan_compute(unbumped)
+        expect(res_bad.actions[0]).to_equal(PACK_ACTION_VERSION_BUMP_REQUIRED)
+
+        step("Admit bumped iface change and mark consumer REBUILD_AND_RELINK")
+        var bumped = carbon_lib_plan_new(true)
+        bumped = carbon_lib_plan_add_pack(
+            bumped, "simple_nogc_sync_mut", "nogc", "1.0.1", 1, 0,
+            "src_n2", "ifc_n2", "src_n1", "ifc_n1", "1.0.0", 1, false
+        )
+        bumped = carbon_lib_plan_add_pack(
+            bumped, "simple_cli", "app", "1.0.0", 1, 0,
+            "src_a1", "ifc_a1", "src_a1", "ifc_a1", "1.0.0", 1, true
+        )
+        bumped = carbon_lib_plan_add_dep(bumped, "simple_cli", "simple_nogc_sync_mut")
+        val res_ok = carbon_lib_plan_compute(bumped)
+        expect(res_ok.actions[0]).to_equal(PACK_ACTION_REBUILD_LIB)
+        expect(res_ok.actions[1]).to_equal(PACK_ACTION_REBUILD_AND_RELINK)
+        expect(carbon_lib_plan_action_name(res_ok.actions[1])).to_equal("REBUILD_AND_RELINK")

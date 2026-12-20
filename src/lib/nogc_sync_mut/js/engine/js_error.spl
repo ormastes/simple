@@ -1,0 +1,105 @@
+# JS Engine Error Types
+# JsError, JsLogger, JsBrowserResult and related types for the JS interpreter.
+
+use std.js.types.js_types.JsValue
+
+pub enum LogLevel:
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+
+class JsError:
+    message: text
+    name: text
+    stack: text
+
+class JsBrowserError:
+    code: i64
+    message: text
+
+# Every engine signature spells this `JsBrowserResult<T>` and every body
+# returns `Ok(..)` / `Err(JsError)`, so it is Result<T, JsError>. It used to be
+# a non-generic placeholder class (ok/value/error fields, never constructed),
+# which the pure-Simple HIR rejects: `type JsBrowserResult expects 0 type
+# arguments, got 1`. E is a defaulted parameter rather than written into the
+# target so the seed never sees an ownerless alias naming the two-layout
+# JsError (flatten_struct_owner.rs fails closed and de-JITs on that).
+type JsBrowserResult<T, E = JsError> = Result<T, E>
+
+fn _log_level_rank(l: LogLevel) -> i64:
+    match l:
+        LogLevel.Trace: 0
+        LogLevel.Debug: 1
+        LogLevel.Info:  2
+        LogLevel.Warn:  3
+        LogLevel.Error: 4
+
+class JsLogger:
+    name: text
+    # The configured minimum level. `new` used to accept this argument and
+    # throw it away -- the class had no field to put it in -- so every
+    # JsLogger behaved as if it were set to Trace no matter what the caller
+    # asked for, and a bare `JsLogger(name: ..., level: ...)` struct literal
+    # (as opposed to `JsLogger.new(...)`) could not even be constructed.
+    level: LogLevel
+
+    static fn new(name: text, level: LogLevel) -> JsLogger:
+        JsLogger(name: name, level: level)
+
+    static fn error_logger(name: text) -> JsLogger:
+        JsLogger(name: name, level: LogLevel.Error)
+
+    fn level_tag(l: LogLevel) -> text:
+        match l:
+            LogLevel.Trace: "TRACE"
+            LogLevel.Debug: "DEBUG"
+            LogLevel.Info: "INFO"
+            LogLevel.Warn: "WARN"
+            LogLevel.Error: "ERROR"
+
+    fn should_log(msg_level: LogLevel) -> bool:
+        _log_level_rank(msg_level) >= _log_level_rank(self.level)
+
+    me log(msg_level: LogLevel, msg: text):
+        if self.should_log(msg_level):
+            val tag = self.level_tag(msg_level)
+            print "[{tag}] [{self.name}] {msg}"
+
+    me trace(msg: text):
+        self.log(LogLevel.Trace, msg)
+
+    me debug(msg: text):
+        self.log(LogLevel.Debug, msg)
+
+    me info(msg: text):
+        self.log(LogLevel.Info, msg)
+
+    me warn(msg: text):
+        self.log(LogLevel.Warn, msg)
+
+    me error(msg: text):
+        self.log(LogLevel.Error, msg)
+
+fn js_script_error(msg: text) -> JsError:
+    JsError(message: msg, name: "Error", stack: msg)
+
+# NaN / Infinity are produced via IEEE-754 float overflow and subtraction
+# rather than literal `x / 0`, because the Simple runtime traps ALL division
+# by zero (including float) as a fatal E2001 — using division here crashed the
+# interpreter whenever a JS operation legitimately yielded NaN/Infinity
+# (e.g. `"abc".charCodeAt(-1)`, `n/0`, or `to_number` of a non-numeric value).
+fn js_infinity() -> f64:
+    val big = 1.0e308
+    big * big  # overflow to +Infinity, no division
+
+fn js_neg_infinity() -> f64:
+    0.0 - js_infinity()
+
+fn js_nan() -> f64:
+    val inf = js_infinity()
+    inf - inf  # Infinity - Infinity == NaN, no division
+
+fn is_nan(v: f64) -> bool:
+    v != v

@@ -1,0 +1,324 @@
+pub fn focused_native_build_arg_value(args: [text], flag: text) -> text:
+    var i = 0
+    val prefix = flag + "="
+    while i < args.len():
+        if args[i] == flag:
+            if i + 1 < args.len():
+                return args[i + 1]
+            return ""
+        if args[i].starts_with(prefix):
+            return args[i].substring(prefix.len())
+        i = i + 1
+    ""
+
+pub fn focused_native_build_sources(args: [text]) -> [text]:
+    var sources: [text] = []
+    var i = 0
+    while i < args.len():
+        if args[i] == "--source":
+            if i + 1 < args.len():
+                sources.push(args[i + 1])
+                i = i + 1
+        elif args[i].starts_with("--source="):
+            sources.push(args[i].substring(9))
+        i = i + 1
+    sources
+
+pub fn focused_native_build_target(args: [text]) -> text:
+    focused_native_build_arg_value(args, "--target")
+
+# reason: Stage4 admission accepts the caller-resolved stage marker and returns a CLI diagnostic.
+@allow(primitive_api)
+pub fn native_startup_extension_request_error(args: [text], stage4: bool = false) -> text:
+    if not args.contains("--no-startup-extensions"): return ""
+    if stage4: return "--no-startup-extensions is unavailable on the Stage4 capsule"
+    if focused_native_build_target(args) != "x86_64-pc-windows-msvc" or
+            focused_native_build_arg_value(args, "--backend") != "llvm" or
+            focused_native_build_runtime_bundle(args) != "core-c-bootstrap" or
+            focused_native_build_arg_value(args, "--mode") != "one-binary" or
+            not args.contains("--entry-closure"):
+        return "--no-startup-extensions requires x86_64-pc-windows-msvc, LLVM, core-c-bootstrap and --mode one-binary --entry-closure"
+    for flag in ["--emit-object", "--emit-entry-object", "--emit-archive", "--emit-shared", "--emit-smf", "--xray", "--go-to-end"]:
+        if args.contains(flag): return "--no-startup-extensions is incompatible with {flag}"
+    if focused_native_build_runtime_path(args) != "" or focused_native_build_linker_script(args) != "" or
+            focused_native_build_backend_plugin(args) != "":
+        return "--no-startup-extensions requires the source-built hosted runtime and standard executable linker"
+    ""
+
+pub fn focused_native_build_linker_script(args: [text]) -> text:
+    focused_native_build_arg_value(args, "--linker-script")
+
+pub fn focused_native_build_runtime_path(args: [text]) -> text:
+    focused_native_build_arg_value(args, "--runtime-path")
+
+pub fn focused_native_build_runtime_bundle(args: [text]) -> text:
+    focused_native_build_arg_value(args, "--runtime-bundle")
+
+pub fn focused_native_build_cache_dir(args: [text]) -> text:
+    focused_native_build_arg_value(args, "--cache-dir")
+
+pub fn focused_native_build_backend(args: [text]) -> text:
+    val backend = focused_native_build_arg_value(args, "--backend")
+    if backend == "":
+        "llvm"
+    else:
+        backend
+
+pub fn focused_native_build_backend_plugin(args: [text]) -> text:
+    focused_native_build_arg_value(args, "--backend-plugin").trim()
+
+pub fn focused_native_build_backend_plugin_error(args: [text]) -> text:
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--backend-plugin":
+            if i + 1 >= args.len() or args[i + 1].starts_with("-") or args[i + 1].trim() == "":
+                return "Error: --backend-plugin requires a non-empty path"
+            i = i + 2
+            continue
+        if arg.starts_with("--backend-plugin="):
+            if arg.substring(17).trim() == "":
+                return "Error: --backend-plugin requires a non-empty path"
+        i = i + 1
+    ""
+
+# A `src/compositions/*` root selects committed module overlays (the K1 kernel,
+# CUDA mode, host-only backends) by shadowing same-named modules of the later
+# roots. The default workspace cut cannot express that, so an argv naming one
+# keeps its explicit, ordered roots even on the exact Stage4 capsule.
+# reason: CLI routing predicate over the raw argv token list, like its sibling focused_native_build_* argv helpers
+@allow(primitive_api)
+pub fn focused_native_build_selects_composition(args: [text]) -> bool:
+    for source in focused_native_build_sources(args):
+        if source.starts_with("src/compositions/"):
+            return true
+    false
+
+pub fn focused_native_build_effective_sources(args: [text], exact_stage4_capsule: bool) -> [text]:
+    if exact_stage4_capsule and not focused_native_build_selects_composition(args):
+        []
+    else:
+        focused_native_build_sources(args)
+
+pub fn focused_native_build_effective_cache_dir(args: [text], previous: text) -> text:
+    val requested = focused_native_build_cache_dir(args)
+    if requested == "": previous else: requested
+
+pub fn focused_native_build_strip(args: [text], exact_stage4_capsule: bool) -> bool:
+    var explicit_strip = false
+    var explicit_value = false
+    var non_strip_profile = false
+    var has_debug_info = false
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--strip":
+            explicit_strip = true
+            explicit_value = true
+        elif arg == "--no-strip":
+            explicit_strip = true
+            explicit_value = false
+        elif arg == "--debug" or arg == "-g" or arg == "--xray" or arg == "--profile=dev" or arg == "--profile=debug":
+            non_strip_profile = true
+        elif arg == "--release" or arg == "--release-optimized" or arg == "--profile=release" or arg == "--profile=prod":
+            non_strip_profile = false
+        elif arg == "--profile":
+            if i + 1 < args.len():
+                val pv = args[i + 1]
+                if pv == "dev" or pv == "debug":
+                    non_strip_profile = true
+                elif pv == "release" or pv == "prod":
+                    non_strip_profile = false
+                i = i + 1
+        elif arg == "--debug-info":
+            if i + 1 < args.len():
+                val dbg_v = args[i + 1].trim().to_lower()
+                has_debug_info = dbg_v != "none" and dbg_v != "off" and dbg_v != "0"
+                i = i + 1
+        elif arg.starts_with("--debug-info="):
+            val dbg_v = arg.substring(13).trim().to_lower()
+            has_debug_info = dbg_v != "none" and dbg_v != "off" and dbg_v != "0"
+        i = i + 1
+    if explicit_strip:
+        return explicit_value
+    if non_strip_profile or has_debug_info:
+        return false
+    exact_stage4_capsule
+
+pub fn focused_native_build_exact_capsule_entry_allowed(entry: text) -> bool:
+    entry == "src/app/cli/main.spl" or entry == "src/app/os/main.spl"
+
+pub fn focused_native_build_has_flag(args: [text], flag: text) -> bool:
+    for arg in args:
+        if arg == flag:
+            return true
+    false
+
+pub fn focused_native_build_source_at(sources: [text], index: i64) -> text:
+    if index >= 0 and index < sources.len():
+        sources[index]
+    else:
+        ""
+
+pub fn focused_native_build_opt_level(args: [text]) -> i64:
+    val value = focused_native_build_arg_value(args, "--opt-level")
+    if value == "none" or value == "0" or value == "debug":
+        0
+    elif value == "basic" or value == "size" or value == "1":
+        1
+    elif value == "standard" or value == "speed" or value == "2":
+        2
+    elif value == "aggressive" or value == "3":
+        3
+    else:
+        3
+
+# Target policy intake is shared by positional and source-root native builds.
+# Packaging --mode is deliberately unrelated to this development/release profile.
+pub struct FocusedNativeTargetProfileV1:
+    release: bool
+    profile: text
+    managed_build_phase: text
+
+fn _focused_profile_namespace_segment_v1(target_profile: FocusedNativeTargetProfileV1) -> text:
+    if target_profile.managed_build_phase != "":
+        return target_profile.managed_build_phase + "-" + target_profile.profile
+    target_profile.profile
+
+# reason: computes profile-qualified native cache directory text from CLI args, saved env, and target profile
+@allow(primitive_api)
+pub fn focused_native_build_profile_cache_dir_v1(
+    args: [text],
+    previous: text,
+    target_profile: FocusedNativeTargetProfileV1
+) -> text:
+    val requested = focused_native_build_cache_dir(args)
+    if requested != "":
+        return requested
+    val base_segment = _focused_profile_namespace_segment_v1(target_profile)
+    val segment = if focused_native_build_has_flag(args, "--xray"):
+        base_segment + "-xray"
+    else:
+        base_segment
+    if previous != "":
+        if previous.ends_with("/" + segment) or previous.ends_with("-" + segment):
+            return previous
+        return previous + "/" + segment
+    "build/native_cache/" + segment
+
+# reason: computes profile-qualified receipt namespace directory text from target profile, optional base root, and xray toggle
+@allow(primitive_api)
+pub fn focused_native_build_profile_receipt_namespace_v1(
+    target_profile: FocusedNativeTargetProfileV1,
+    base_dir: text = "",
+    xray_enabled: bool = false
+) -> text:
+    val base_segment = _focused_profile_namespace_segment_v1(target_profile)
+    val segment = if xray_enabled: base_segment + "-xray" else: base_segment
+    val trimmed = base_dir.trim()
+    if trimmed == "":
+        return "build/native_receipts/" + segment
+    if (trimmed == "build/native_receipts/" + segment or
+        trimmed == "receipts/" + segment or
+        trimmed.ends_with("/native_receipts/" + segment) or
+        trimmed.ends_with("/receipts/" + segment) or
+        trimmed.ends_with("/" + segment + "/receipts")):
+        return trimmed
+    if trimmed.ends_with("/receipts"):
+        return trimmed + "/" + segment
+    if trimmed.ends_with("/" + segment):
+        return trimmed + "/receipts"
+    trimmed + "/receipts/" + segment
+
+fn _focused_output_basename_v1(output: text) -> text:
+    val normalized = output.replace("\\", "/")
+    val slash = normalized.rfind("/")
+    val base = if slash >= 0: normalized.substring(slash + 1) else: normalized
+    if base == "": "focused-artifact" else: base
+
+# reason: resolves profile-qualified receipt directory from env override, target profile, base root, and xray toggle
+@allow(primitive_api)
+pub fn focused_native_build_receipt_dir_from_env_v1(
+    env_receipt_dir: text,
+    target_profile: FocusedNativeTargetProfileV1,
+    base_dir: text = "",
+    xray_enabled: bool = false
+) -> text:
+    val trimmed = env_receipt_dir.trim()
+    if trimmed != "":
+        return trimmed
+    focused_native_build_profile_receipt_namespace_v1(target_profile, base_dir, xray_enabled)
+
+# reason: computes focused build receipt file path from output path, env override, target profile, base root, and xray toggle
+@allow(primitive_api)
+pub fn focused_native_build_receipt_path_v1(
+    output: text,
+    env_receipt_dir: text,
+    target_profile: FocusedNativeTargetProfileV1,
+    base_dir: text = "",
+    xray_enabled: bool = false
+) -> text:
+    val dir = focused_native_build_receipt_dir_from_env_v1(env_receipt_dir, target_profile, base_dir, xray_enabled)
+    dir + "/" + _focused_output_basename_v1(output) + ".focused-receipt.sdn"
+
+# reason: default_release boolean controls unmanaged fallback profile when no CLI flag selects dev or prod
+@allow(primitive_api)
+pub fn focused_native_build_target_profile_v1(args: [text], default_release: bool = true) -> Result<FocusedNativeTargetProfileV1, text>:
+    var explicit_profile = ""
+    var phase = ""
+    var release_requested = false
+    var debug_requested = false
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        var profile_value = ""
+        var phase_value = ""
+        if arg == "--release" or arg == "--release-optimized":
+            release_requested = true
+        elif arg == "--debug" or arg == "-g":
+            debug_requested = true
+        elif arg == "--profile" or arg == "--managed-build-phase":
+            if index + 1 >= args.len() or args[index + 1].starts_with("--"):
+                return Err("TARGET-PROFILE-E-ARG: missing value for " + arg)
+            index = index + 1
+            if arg == "--profile": profile_value = args[index]
+            else: phase_value = args[index]
+        elif arg.starts_with("--profile="):
+            profile_value = arg.substring(10)
+            if profile_value == "": return Err("TARGET-PROFILE-E-ARG: empty profile")
+        elif arg.starts_with("--managed-build-phase="):
+            phase_value = arg.substring(22)
+            if phase_value == "": return Err("TARGET-PROFILE-E-ARG: empty managed phase")
+        if profile_value != "":
+            if profile_value != "dev" and profile_value != "debug" and profile_value != "prod" and profile_value != "release":
+                return Err("TARGET-PROFILE-E-ARG: native profile must be dev, debug, release, or prod")
+            if explicit_profile != "" and explicit_profile != profile_value:
+                return Err("TARGET-PROFILE-E-CONFLICT: conflicting explicit profiles")
+            explicit_profile = profile_value
+        if phase_value != "":
+            if phase_value != "phase3" and phase_value != "phase4":
+                return Err("TARGET-PROFILE-E-PHASE: unknown managed build phase")
+            if phase != "" and phase != phase_value:
+                return Err("TARGET-PROFILE-E-CONFLICT: conflicting managed phases")
+            phase = phase_value
+        index = index + 1
+    if phase == "phase3" and explicit_profile != "" and explicit_profile != "dev":
+        return Err("TARGET-PROFILE-E-CONFLICT: managed phase and explicit profile differ")
+    val selected = if explicit_profile != "":
+        explicit_profile
+    elif phase == "phase3":
+        "dev"
+    elif debug_requested:
+        "dev"
+    elif phase == "phase4":
+        "prod"
+    elif default_release or release_requested:
+        "prod"
+    else:
+        "dev"
+    val selected_is_release = selected == "prod" or selected == "release"
+    if release_requested and not selected_is_release:
+        return Err("TARGET-PROFILE-E-CONFLICT: release and development both requested")
+    if debug_requested and selected_is_release:
+        return Err("TARGET-PROFILE-E-CONFLICT: release and development both requested")
+    Ok(FocusedNativeTargetProfileV1(selected_is_release, selected, phase))

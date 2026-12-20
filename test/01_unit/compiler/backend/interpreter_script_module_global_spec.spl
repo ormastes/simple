@@ -1,0 +1,99 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/env.spl
+# doc/08_tracking/bug/stage2_spec_closure_module_global_write_lost_2026-12-15.md
+#
+# A script file (no `fn main`, e.g. every spec file) gets a synthetic main that
+# replays each top-level `var`/`val` as a main local, while the same binding is
+# also a module global. Functions used the global and main (plus every closure,
+# which captures main's locals by value, such as a spec `it` block) used the
+# local, so a write on one side was invisible on the other.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn script_run(src: text) -> text:
+    val module = parse_full_frontend(src, "script_main.spl", "script_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("script_main.spl")
+    val hir = lowering.lower_module(module)
+    # Recovered warnings (W-RET-INFER-001 on the synthetic main) are not errors.
+    var hard_errors = 0
+    for le in lowering.errors:
+        match le.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: hard_errors = hard_errors + 1
+    expect(hard_errors).to_equal(0)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(v)): "value:" + v.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn script_render(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+# The std.spec shape: an imported module's function runs the entry's block.
+fn script_run_importing(entry_src: text, dep_src: text, dep_name: text) -> text:
+    val log = Logger(level: 0)
+    var dep_lowering = HirLowering.with_filename(dep_name + ".spl")
+    val provider = dep_lowering.lower_module(parse_full_frontend(dep_src, dep_name + ".spl", dep_name, log))
+    val dep_module = parse_full_frontend(dep_src, dep_name + ".spl", dep_name, log)
+    val entry_module = parse_full_frontend(entry_src, "script_main.spl", "script_main", log)
+    var modules: Dict<text, Module> = {}
+    modules[dep_name] = dep_module
+    modules["script_main"] = entry_module
+    val sources = [SourceFile(path: dep_name + ".spl", content: dep_src, module_name: dep_name), SourceFile(path: "script_main.spl", content: entry_src, module_name: "script_main")]
+    var lowering = hirlowering_for_module("script_main.spl", module_surfaces_from_modules(modules, sources).unwrap())
+    val entry = lowering.lower_module(entry_module)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    script_render(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+describe "script module globals are one cell":
+    it "top-level read sees a write made by a function":
+        expect(script_run("var g = 0\n\nfn bump():\n    g = g + 1\n\nbump()\nbump()\ng\n")).to_equal("int:2")
+
+    it "function read sees a top-level write":
+        expect(script_run("var g = 0\n\nfn rd() -> i64:\n    g\n\ng = 5\nrd()\n")).to_equal("int:5")
+
+    it "block closure write is seen by a function and a function write by the closure":
+        val src = "var g = 0\nvar seen = 0\n\nfn rd() -> i64:\n    g\n\nfn bump():\n    g = g + 1\n\nfn run_block(name: text, f: fn()):\n    f()\n\nrun_block \"w\":\n    g = 5\n    bump()\n    seen = g\n\nseen * 10 + rd()\n"
+        expect(script_run(src)).to_equal("int:66")
+
+    it "closures over a top-level var see the live global (seed prints 303)":
+        val src = "var fs: [fn() -> i64] = []\nvar k = 0\nwhile k < 3:\n    val f = \\: k\n    fs.push(f)\n    k = k + 1\nfs[0]() * 100 + fs[2]()\n"
+        expect(script_run(src)).to_equal("int:303")
+
+    it "an imported function running an entry block sees and publishes the global":
+        val dep_src = "pub fn run_it(name: text, f: fn()):\n    f()\n"
+        val entry_src = "use is_dep.\{run_it\}\n\nvar g = 0\nvar seen = 0\n\nfn rd() -> i64:\n    g\n\nfn bump():\n    g = g + 1\n\nrun_it \"w\":\n    g = 5\n    bump()\n    seen = g\n\nseen * 10 + rd()\n"
+        expect(script_run_importing(entry_src, dep_src, "is_dep")).to_equal("int:66")
+
+    it "a top-level array store does not reach a copy a function returned (seed prints 122)":
+        val src = "var a: [i64] = [0, 0]\n\nfn snap() -> [i64]:\n    a\n\na[0] = 1\nval s = snap()\na[0] = 2\na.push(3)\ns[0] * 100 + s.len() * 10 + a[0]\n"
+        expect(script_run(src)).to_equal("int:122")
+
+describe "genuine locals stay local":
+    it "a function local shadowing a script global":
+        expect(script_run("var g = 1\n\nfn f() -> i64:\n    var g = 9\n    g\n\nf() * 10 + g\n")).to_equal("int:91")
+
+    it "an explicit main local shadowing a module global":
+        expect(script_run("var g = 0\n\nfn rd() -> i64:\n    g\n\nfn main() -> i64:\n    var g = 9\n    g * 10 + rd()\n")).to_equal("int:90")
+
+    it "a nested-block local shadowing a script global (body-scope and span check)":
+        expect(script_run("var g = 1\nif true:\n    var g = 9\n    g = g + 1\n\nfn rd() -> i64:\n    g\n\nrd()\n")).to_equal("int:1")
+

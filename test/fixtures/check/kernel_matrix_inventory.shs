@@ -1,0 +1,49 @@
+#!/bin/sh
+# Exercise the actual discovery helpers without building a bootstrap candidate.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+sed -n '/^require_one_artifact() {$/,/^}/p' scripts/check/check-kernel-phase7-matrix.shs >"$tmp/helpers"
+sed -n '/^blocked()/p; /^fail()/p; /^check_workspace_inventory() {$/,/^}/p; /^check_source_links() {$/,/^}/p' \
+    scripts/check/check-kernel-plugin-migration-evidence-matrix.shs >>"$tmp/helpers"
+. "$tmp/helpers"
+REPO_ROOT="$tmp/source tree"
+mkdir "$REPO_ROOT" "$tmp/bin"
+checked=0
+expect_result() {
+    expected=$1
+    message=$2
+    shift 2
+    rc=0
+    ( "$@" ) >"$tmp/result" 2>&1 || rc=$?
+    if [ "$rc" != "$expected" ] || ! grep -Fq "$message" "$tmp/result"; then
+        echo "expected $expected ($message), got $rc for $*" >&2
+        cat "$tmp/result" >&2
+        exit 1
+    fi
+    checked=$((checked + 1))
+}
+expect_result 2 'nothing was checked' check_workspace_inventory "$REPO_ROOT" fail copy
+expect_result 2 'nothing was checked' require_one_artifact "$tmp/list" CLI "$REPO_ROOT" -type f
+touch "$REPO_ROOT/one file"
+expect_result 0 'OK: 1 CLI' require_one_artifact "$tmp/list" CLI "$REPO_ROOT" -type f
+touch "$REPO_ROOT/two
+lines"
+expect_result 1 'exactly one' require_one_artifact "$tmp/list" CLI "$REPO_ROOT" -type f
+expect_result 0 'OK: 2 files' check_workspace_inventory "$REPO_ROOT" fail copy
+ln -s "$tmp/helpers" "$REPO_ROOT/escape"
+expect_result 1 'contains symlinks' check_workspace_inventory "$REPO_ROOT" fail copy
+expect_result 2 'escapes repository' check_source_links "$REPO_ROOT" copy
+rm "$REPO_ROOT/escape"
+cat >"$tmp/bin/find" <<'SH'
+#!/bin/sh
+printf '%s\n' partial
+exit 9
+SH
+chmod +x "$tmp/bin/find"
+PATH="$tmp/bin:$PATH"
+expect_result 2 'incomplete CLI' require_one_artifact "$tmp/list" CLI "$REPO_ROOT" -type f
+expect_result 2 'incomplete workspace' check_workspace_inventory "$REPO_ROOT" fail copy
+expect_result 2 'validation failed' check_source_links "$REPO_ROOT" copy
+echo "PASS $checked kernel matrix controls"

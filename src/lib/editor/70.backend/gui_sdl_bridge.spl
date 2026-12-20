@@ -1,0 +1,417 @@
+# gui_sdl_bridge.spl
+#
+# Simple-language SDL bridge for the editor GUI shell.
+# Uses editor-facing rt_sdl_* extern aliases backed by the runtime SDL implementation.
+#
+# Rendering model: canonical Engine2D software framebuffer converted to
+# [i64] packed RGBA pixels for rt_sdl_present_rgba. Text therefore shares
+# Engine2D's selected vector face and bitmap fallback with GUI/Web/WM/2D.
+#
+# Pixel format: R*16777216 + G*65536 + B*256 + A  (each channel 0-255)
+#
+# Extern constants for rt_sdl_poll_event() return codes:
+#   0=none 1=quit 2=keydown 3=keyup
+#   4=mousemotion 5=mousedown 6=mouseup 7=mousewheel
+#   8=windowevent 9=textinput
+
+use std.editor.common.gui_types.{GuiFrame, GuiEvent}
+use std.editor.view.dock_zone.{
+    DockPixelRect, DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM, DOCK_EDITOR_CHROME_HEIGHT,
+    DOCK_TAB_HEIGHT, dock_pixel_zone_rect, dock_pixel_tab_rect, dock_pixel_extent
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition}
+use std.gc_async_mut.gpu.engine2d.color.{rgba, color_r, color_g, color_b, color_a}
+use std.common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DrawIrCommand,
+    DrawIrComposition,
+    draw_ir_batch_with_source,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_rect,
+    draw_ir_rect_bounds,
+    draw_ir_source_gui_ast,
+    draw_ir_text,
+    draw_ir_text_resolved_font,
+    draw_ir_text_shaped_font
+}
+use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics}
+use std.common.encoding.font_registry.{simpleos_default_font_asset_candidate}
+use std.common.encoding.utf8.{char_from_code}
+
+# ============================================================
+# Tier 1: Extern Declarations (Raw SFFI to the runtime SDL backend)
+# ============================================================
+
+# --- Initialization ---
+@unsafe(reason: "SDL initialization status ABI; zero is the failure sentinel", capabilities: [ffi])
+extern fn rt_sdl_init() -> i64
+@unsafe(reason: "SDL global ownership shutdown ABI with no returned value", capabilities: [ffi])
+extern fn rt_sdl_quit()
+
+# --- Window Management ---
+@unsafe(reason: "SDL window ownership ABI; zero is the allocation failure sentinel", capabilities: [ffi])
+extern fn rt_sdl_create_window(title: text, width: i64, height: i64) -> i64
+@unsafe(reason: "SDL window ownership release ABI; stale handles are rejected by the provider", capabilities: [ffi])
+extern fn rt_sdl_destroy_window(handle: i64)
+@unsafe(reason: "SDL window dimension ABI; zero is the invalid-handle sentinel", capabilities: [ffi])
+extern fn rt_sdl_get_window_width(handle: i64) -> i64
+@unsafe(reason: "SDL window dimension ABI; zero is the invalid-handle sentinel", capabilities: [ffi])
+extern fn rt_sdl_get_window_height(handle: i64) -> i64
+
+# --- Framebuffer Present ---
+# pixels is [i64] (SplArray* of packed RGBA i64 values)
+@unsafe(reason: "SDL borrowed pixel-array status ABI; false is the invalid descriptor or presentation sentinel", capabilities: [ffi])
+extern fn rt_sdl_present_rgba(window_handle: i64, pixels: [i64], width: i64, height: i64) -> bool
+
+# --- Event Polling ---
+# Returns event type: 0=none, 1=quit, 2=keydown, 3=keyup,
+#   4=mousemotion, 5=mousedown, 6=mouseup, 7=mousewheel,
+#   8=windowevent, 9=textinput
+@unsafe(reason: "SDL event status ABI; zero is the no-event sentinel", capabilities: [ffi])
+extern fn rt_sdl_poll_event() -> i64
+@unsafe(reason: "SDL borrowed event-state ABI; zero is the unavailable sentinel", capabilities: [ffi])
+extern fn rt_sdl_event_key_sym() -> i64
+@unsafe(reason: "SDL borrowed event-state ABI; zero is the unavailable sentinel", capabilities: [ffi])
+extern fn rt_sdl_event_key_mod() -> i64
+@unsafe(reason: "SDL borrowed event-text ABI; empty text is the unavailable sentinel", capabilities: [ffi])
+extern fn rt_sdl_event_text() -> text
+@unsafe(reason: "SDL borrowed event-state ABI; zero is an ambiguous coordinate sentinel", capabilities: [ffi])
+extern fn rt_sdl_event_mouse_x() -> i64
+@unsafe(reason: "SDL borrowed event-state ABI; zero is an ambiguous coordinate sentinel", capabilities: [ffi])
+extern fn rt_sdl_event_mouse_y() -> i64
+@unsafe(reason: "SDL borrowed window-event ABI; zero is the unavailable sentinel", capabilities: [ffi])
+extern fn rt_sdl_event_window_event_id() -> i64
+@unsafe(reason: "SDL borrowed window-event ABI; zero is the unavailable sentinel", capabilities: [ffi])
+extern fn rt_sdl_event_window_data1() -> i64
+@unsafe(reason: "SDL borrowed window-event ABI; zero is the unavailable sentinel", capabilities: [ffi])
+extern fn rt_sdl_event_window_data2() -> i64
+
+# --- Window State ---
+
+# ============================================================
+# Tier 2: Simple-Friendly Wrapper Functions
+# ============================================================
+
+# --- Helpers ---
+
+# Pack RGBA bytes into a single i64 pixel value.
+fn _sdl_pack_rgba(r: i64, g: i64, b: i64, a: i64) -> i64:
+    r * 16777216 + g * 65536 + b * 256 + a
+
+# Convert canonical Engine2D ARGB pixels to the SDL bridge's packed RGBA.
+fn _sdl_engine_pixels(pixels: [u32]) -> [i64]:
+    var converted: [i64] = []
+    for pixel in pixels:
+        converted.push(_sdl_pack_rgba(
+            color_r(pixel).to_i64(), color_g(pixel).to_i64(),
+            color_b(pixel).to_i64(), color_a(pixel).to_i64()
+        ))
+    converted
+
+# ============================================================
+# Public API
+# ============================================================
+
+# Initialise SDL and create a window.
+# Returns the window handle (0 on failure).
+fn gui_sdl_init(title: text, width: i64, height: i64) -> i64:
+    var ok: i64 = 0
+    unsafe(capabilities: [ffi]):
+        ok = rt_sdl_init()
+    if ok == 0:
+        return 0
+    var window: i64 = 0
+    unsafe(capabilities: [ffi]):
+        window = rt_sdl_create_window(title, width, height)
+    if window == 0:
+        unsafe(capabilities: [ffi]):
+            rt_sdl_quit()
+    window
+
+# Destroy a window and shut down SDL.
+fn gui_sdl_shutdown(window: i64):
+    unsafe(capabilities: [ffi]):
+        rt_sdl_destroy_window(window)
+    unsafe(capabilities: [ffi]):
+        rt_sdl_quit()
+
+fn _sdl_text_command(component_id: text, x: i32, y: i32, value: text, color: u32, font_size: i32) -> DrawIrCommand:
+    val candidate = simpleos_default_font_asset_candidate()
+    val metrics = resolve_font_metrics(candidate.family, value, font_size)
+    if not metrics.valid:
+        return draw_ir_text(component_id, x, y, value, color)
+    if metrics.shaping_required:
+        return draw_ir_text_shaped_font(component_id, x, y, value, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, font_size, metrics.glyph_run)
+    draw_ir_text_resolved_font(component_id, x, y, value, color, metrics.family, metrics.identity, metrics.advances, metrics.width, metrics.line_height, font_size)
+
+# Append plain-text lines to the legacy GUI's canonical Draw IR scene.
+fn _sdl_fit_text(s: text, max_chars: i64) -> text:
+    if max_chars <= 0:
+        return ""
+    if s.len() <= max_chars:
+        return s
+    if max_chars <= 3:
+        return s[0:max_chars]
+    s[0:max_chars - 3] + "..."
+
+fn _sdl_html_to_lines(html: text, max_chars: i64, max_lines: i64) -> [text]:
+    var normalized = html.replace("</div>", "\n").replace("</li>", "\n")
+    normalized = normalized.replace("<br>", "\n").replace("<br/>", "\n")
+    normalized = normalized.replace("</p>", "\n").replace("</pre>", "\n").replace("</tr>", "\n")
+    normalized = normalized.replace("</span><span class=\"diagnostic-gutter", " </span><span class=\"diagnostic-gutter")
+    normalized = normalized.replace("</span><span class=\"content\">", " | </span><span class=\"content\">")
+    var plain = ""
+    var in_tag = false
+    var i: i64 = 0
+    while i < normalized.len():
+        val ch = normalized[i]
+        if ch == "<":
+            in_tag = true
+        elif ch == ">":
+            in_tag = false
+        elif not in_tag:
+            plain = plain + ch
+        i = i + 1
+    plain = plain.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&quot;", "\"")
+    var out: [text] = []
+    for raw in plain.split("\n"):
+        val trimmed = raw.trim()
+        if trimmed != "":
+            out.push(_sdl_fit_text(trimmed, max_chars))
+            if out.len() >= max_lines:
+                break
+    if out.len() == 0:
+        out.push("")
+    out
+
+fn gui_sdl_render_text_block(commands: [DrawIrCommand], lines: [text], component_prefix: text, x: i32, y: i32, line_height: i32, fg: u32) -> [DrawIrCommand]:
+    var result = commands
+    var row: i64 = 0
+    while row < lines.len():
+        result.push(_sdl_text_command("{component_prefix}:{row}", x, y + row.to_i32() * line_height, lines[row], fg, line_height - 2))
+        row = row + 1
+    result
+
+fn _sdl_legacy_frame_commands(frame: GuiFrame, w: i32, h: i32) -> [DrawIrCommand]:
+    val bg   = rgba(30, 30, 30, 255)
+    val side = rgba(36, 38, 46, 255)
+    val bdr  = rgba(58, 64, 78, 255)
+    val fg   = rgba(220, 220, 220, 255)
+    val hdr  = rgba(50, 50, 80, 255)
+    val stat = rgba(40, 60, 40, 255)
+    val line_h: i32 = 18
+    val tab_h:  i32 = 24
+    val tree_w: i32 = if w > 480: 200 else: (w / 3)
+    val stat_h: i32 = 22
+    val stat_y = h - stat_h
+    val body_h = if stat_y > tab_h: stat_y - tab_h else: 0
+    val max_body_lines: i64 = if body_h > 0: (body_h / line_h) as i64 else: 1
+    val tree_chars: i64 = if tree_w > 16: ((tree_w - 12) / 8) as i64 else: 10
+    val ed_w: i32 = if w > tree_w: w - tree_w else: 80
+    val ed_chars: i64 = ((ed_w - 16) / 8) as i64
+    val top_chars: i64 = ((w - 16) / 8) as i64
+
+    var commands: [DrawIrCommand] = [
+        draw_ir_rect("editor-sdl:background", 0, 0, w, h, bg),
+        draw_ir_rect("editor-sdl:tree-background", 0, tab_h, tree_w, body_h, side),
+        draw_ir_rect("editor-sdl:tree-divider", tree_w - 1, tab_h, 1, body_h, bdr),
+        draw_ir_rect("editor-sdl:tab-background", 0, 0, w, tab_h, hdr),
+        draw_ir_rect("editor-sdl:status-background", 0, stat_y, w, stat_h, stat)
+    ]
+    val tab_lines = _sdl_html_to_lines(frame.tab_bar_html, top_chars, 1)
+    val tree_lines = _sdl_html_to_lines(frame.file_tree_html, tree_chars, max_body_lines)
+    val editor_lines = _sdl_html_to_lines(frame.editor_html, ed_chars, max_body_lines)
+    val status_lines = _sdl_html_to_lines(frame.status_html, top_chars, 1)
+    commands = gui_sdl_render_text_block(commands, tab_lines, "editor-sdl:tab", 6, 4, line_h, fg)
+    commands = gui_sdl_render_text_block(commands, tree_lines, "editor-sdl:tree", 6, tab_h + 4, line_h, fg)
+    commands = gui_sdl_render_text_block(commands, editor_lines, "editor-sdl:editor", tree_w + 8, tab_h + 4, line_h, fg)
+    commands = gui_sdl_render_text_block(commands, status_lines, "editor-sdl:status", 6, stat_y + 3, line_h, fg)
+
+    commands
+
+fn _sdl_draw_rect(id: text, rect: DockPixelRect, color: u32) -> DrawIrCommand:
+    draw_ir_rect(id, rect.x.to_i32(), rect.y.to_i32(), rect.width.to_i32(), rect.height.to_i32(), color)
+
+fn _sdl_dock_text(commands: [DrawIrCommand], html: text, id: text, rect: DockPixelRect) -> [DrawIrCommand]:
+    if rect.width <= 8 or rect.height < 18:
+        return commands
+    var result = commands
+    val lines = _sdl_html_to_lines(html, (rect.width - 8) / 8, rect.height / 18)
+    val clip = draw_ir_rect_bounds(rect.x.to_i32(), rect.y.to_i32(), rect.width.to_i32(), rect.height.to_i32())
+    var row = 0
+    for line in lines:
+        if line != "":
+            var command = _sdl_text_command("{id}:{row}", (rect.x + 4).to_i32(), (rect.y + row * 18).to_i32(), line, rgba(220, 220, 220, 255), 16)
+            command.clip_rect = clip
+            result.push(command)
+        row = row + 1
+    result
+
+fn _sdl_spatial_frame_commands(frame: GuiFrame, width: i32, height: i32) -> [DrawIrCommand]:
+    val w = width as i64
+    val h = height as i64
+    val chrome = dock_pixel_extent(DOCK_EDITOR_CHROME_HEIGHT, h / 2)
+    val status_y = h - chrome
+    var bottom_size = 0
+    for section in frame.dock_sections:
+        if section.zone == DOCK_BOTTOM:
+            bottom_size = section.size
+
+    val bottom = dock_pixel_zone_rect(DOCK_BOTTOM, bottom_size, w, h, bottom_size)
+    var left = 0
+    var right = w
+    val top_rect = DockPixelRect(x: 0, y: 0, width: w, height: chrome)
+    val status_rect = DockPixelRect(x: 0, y: status_y, width: w, height: chrome)
+    var commands: [DrawIrCommand] = [
+        draw_ir_rect("editor-sdl:background", 0, 0, width, height, rgba(30, 30, 30, 255)),
+        _sdl_draw_rect("editor-sdl:tab-background", top_rect, rgba(50, 50, 80, 255)),
+        _sdl_draw_rect("editor-sdl:status-background", status_rect, rgba(40, 60, 40, 255))
+    ]
+    commands = _sdl_dock_text(commands, frame.tab_bar_html, "editor-sdl:tab", top_rect)
+    commands = _sdl_dock_text(commands, frame.status_html, "editor-sdl:status", status_rect)
+
+    for section in frame.dock_sections:
+        val bounds = dock_pixel_zone_rect(section.zone, section.size, w, h, bottom_size)
+        if bounds.width > 0 and bounds.height > 0:
+            if section.zone == DOCK_LEFT:
+                left = bounds.x + bounds.width
+            elif section.zone == DOCK_RIGHT:
+                right = bounds.x
+            val id = "editor-sdl:dock:{section.zone}"
+            commands.push(_sdl_draw_rect(id, bounds, rgba(36, 38, 46, 255)))
+            var i = 0
+            for tab in section.tabs:
+                val tab_rect = dock_pixel_tab_rect(bounds, i)
+                if tab_rect.width > 0 and tab_rect.height > 0:
+                    val tab_id = "{id}:tab:{tab.id}"
+                    val color = if tab.id == section.active then rgba(69, 78, 102, 255) else: rgba(50, 50, 80, 255)
+                    commands.push(_sdl_draw_rect(tab_id, tab_rect, color))
+                    val label = _sdl_fit_text(tab.label, (tab_rect.width - 8) / 8)
+                    if label != "":
+                        var text_command = _sdl_text_command("{tab_id}:label", (tab_rect.x + 4).to_i32(), (tab_rect.y + 4).to_i32(), label, rgba(220, 220, 220, 255), 16)
+                        text_command.clip_rect = draw_ir_rect_bounds(tab_rect.x.to_i32(), tab_rect.y.to_i32(), tab_rect.width.to_i32(), tab_rect.height.to_i32())
+                        commands.push(text_command)
+                i = i + 1
+            val tabs_h = dock_pixel_extent(DOCK_TAB_HEIGHT, bounds.height)
+            val body = DockPixelRect(x: bounds.x, y: bounds.y + tabs_h,
+                                    width: bounds.width, height: bounds.height - tabs_h)
+            commands = _sdl_dock_text(commands, section.body_html, "{id}:body:{section.active}", body)
+
+    val editor = DockPixelRect(x: left, y: chrome, width: right - left, height: bottom.y - chrome)
+    _sdl_dock_text(commands, frame.editor_html, "editor-sdl:editor", editor)
+
+fn gui_sdl_frame_draw_ir(frame: GuiFrame, w: i32, h: i32) -> DrawIrComposition:
+    val commands = if frame.spatial_dock then _sdl_spatial_frame_commands(frame, w, h) else: _sdl_legacy_frame_commands(frame, w, h)
+    val embedding = draw_ir_embedding_config("editor-sdl", "", 0, 0, w, h, 0, 1000, true)
+    val source = draw_ir_source_gui_ast("editor-sdl", "editor-sdl", "1")
+    val batch = draw_ir_batch_with_source("editor-sdl:batch", DRAW_IR_BACKEND_CPU, embedding, commands, source)
+    draw_ir_composition("editor-sdl:composition", "editor-sdl:scene", DRAW_IR_BACKEND_CPU, [batch])
+
+# Clear the window to a background color, render each section of the
+# GuiFrame as plain text rows, then present the completed framebuffer.
+fn gui_sdl_present_frame(window: i64, frame: GuiFrame) -> bool:
+    if window == 0:
+        return false
+    var w: i64 = 0
+    unsafe(capabilities: [ffi]):
+        w = rt_sdl_get_window_width(window)
+    var h: i64 = 0
+    unsafe(capabilities: [ffi]):
+        h = rt_sdl_get_window_height(window)
+    if w <= 0 or h <= 0 or w > 2147483647 or h > 2147483647:
+        return false
+
+    var engine = Engine2D.create_offscreen(w.to_i32(), h.to_i32())
+    val result = engine2d_draw_ir_adv_composition(engine, gui_sdl_frame_draw_ir(frame, w.to_i32(), h.to_i32()), false)
+    engine.shutdown()
+    if result.skipped_command_count != result.occluded_command_count or result.pixels.len() != w * h:
+        return false
+    unsafe(capabilities: [ffi]):
+        rt_sdl_present_rgba(window, _sdl_engine_pixels(result.pixels), w, h)
+
+# Poll one SDL event and translate it to a GuiEvent.
+fn gui_sdl_poll() -> GuiEvent:
+    var ev: i64 = 0
+    unsafe(capabilities: [ffi]):
+        ev = rt_sdl_poll_event()
+    if ev == 0:
+        return GuiEvent(kind: "", data: "")
+    if ev == 1:
+        return GuiEvent(kind: "close", data: "")
+    if ev == 2:
+        var sym: i64 = 0
+        unsafe(capabilities: [ffi]):
+            sym = rt_sdl_event_key_sym()
+        var mods: i64 = 0
+        unsafe(capabilities: [ffi]):
+            mods = rt_sdl_event_key_mod()
+        val ctrl = (mods & 192) != 0
+        val shift = (mods & 3) != 0
+        val alt = (mods & 768) != 0
+        if shift and alt and sym == 1073741903:
+            return GuiEvent(kind: "key", data: "Shift+Alt+Right")
+        if shift and alt and sym == 1073741904:
+            return GuiEvent(kind: "key", data: "Shift+Alt+Left")
+        if ctrl and sym >= 65 and sym <= 90:
+            val letter = char_from_code(sym)
+            if shift:
+                return GuiEvent(kind: "key", data: "Ctrl+Shift+" + letter)
+            return GuiEvent(kind: "key", data: "Ctrl+" + letter)
+        if ctrl and sym >= 97 and sym <= 122:
+            val letter = char_from_code(sym - 32)
+            if shift:
+                return GuiEvent(kind: "key", data: "Ctrl+Shift+" + letter)
+            return GuiEvent(kind: "key", data: "Ctrl+" + letter)
+        if sym == 27:
+            return GuiEvent(kind: "key", data: "Escape")
+        if sym == 13:
+            return GuiEvent(kind: "key", data: "Enter")
+        if sym == 8:
+            return GuiEvent(kind: "key", data: "Backspace")
+        if sym == 9:
+            return GuiEvent(kind: "key", data: "Tab")
+        if sym >= 32 and sym <= 126:
+            return GuiEvent(kind: "key", data: char_from_code(sym))
+        return GuiEvent(kind: "key", data: str(sym))
+    if ev == 4:
+        var mx: i64 = 0
+        unsafe(capabilities: [ffi]):
+            mx = rt_sdl_event_mouse_x()
+        var my: i64 = 0
+        unsafe(capabilities: [ffi]):
+            my = rt_sdl_event_mouse_y()
+        return GuiEvent(kind: "mouse-move", data: str(mx) + "," + str(my))
+    if ev == 5:
+        var mx: i64 = 0
+        unsafe(capabilities: [ffi]):
+            mx = rt_sdl_event_mouse_x()
+        var my: i64 = 0
+        unsafe(capabilities: [ffi]):
+            my = rt_sdl_event_mouse_y()
+        return GuiEvent(kind: "mouse-down", data: str(mx) + "," + str(my))
+    if ev == 6:
+        return GuiEvent(kind: "mouse-up", data: "")
+    if ev == 9:
+        var event_text = ""
+        unsafe(capabilities: [ffi]):
+            event_text = rt_sdl_event_text()
+        return GuiEvent(kind: "text", data: event_text)
+    if ev == 8:
+        var window_event: i64 = 0
+        unsafe(capabilities: [ffi]):
+            window_event = rt_sdl_event_window_event_id()
+        if window_event == 5 or window_event == 6:
+            var w: i64 = 0
+            unsafe(capabilities: [ffi]):
+                w = rt_sdl_event_window_data1()
+            var h: i64 = 0
+            unsafe(capabilities: [ffi]):
+                h = rt_sdl_event_window_data2()
+            return GuiEvent(kind: "resize", data: str(w) + "," + str(h))
+        if window_event == 12:
+            return GuiEvent(kind: "focus", data: "")
+        if window_event == 13:
+            return GuiEvent(kind: "blur", data: "")
+    GuiEvent(kind: "", data: "")

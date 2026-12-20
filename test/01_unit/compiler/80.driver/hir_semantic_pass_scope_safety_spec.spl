@@ -1,0 +1,32 @@
+# @cover src/compiler/80.driver/driver_hir_pipeline_passes.spl
+# @cover src/compiler/35.semantics/representation_boundary/unsafe_observations.spl
+# Purpose: Prevent dangling HirType / unpromoted receipt regressions across scoped HIR semantic passes.
+# Requirements: doc/08_tracking/bug/db/hir_semantic_pass_scope_dangling_hirtype_2026-11-24.sdn
+
+use std.spec
+use compiler.driver.driver_hir_pipeline_passes.{hir_pass_scope_skipped_v1}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+describe "HIR semantic pass scope safety":
+    it "preserves per-pass skip switches for all scoped semantic passes":
+        val skip_list = "typecheck,safety_warn"
+        expect(hir_pass_scope_skipped_v1(skip_list, "typecheck")).to_equal(true)
+        expect(hir_pass_scope_skipped_v1(skip_list, "safety_warn")).to_equal(true)
+        expect(hir_pass_scope_skipped_v1(skip_list, "any_escape")).to_equal(false)
+        expect(hir_pass_scope_skipped_v1(skip_list, "enum_contract")).to_equal(false)
+        expect(hir_pass_scope_skipped_v1(skip_list, "representation_manifest")).to_equal(false)
+        expect(hir_pass_scope_skipped_v1(skip_list, "representation_bind")).to_equal(false)
+
+    it "promotes receipt aggregates and representation declarations before ending transient scope":
+        val passes_src = rt_file_read_text("src/compiler/80.driver/driver_hir_pipeline_passes.spl") ?? ""
+        expect(passes_src).to_contain("transient_promote(receipt) and transient_promote(receipt.messages)")
+        expect(passes_src).to_contain("transient_promote(receipt.warnings) and transient_promote(receipt.errors)")
+        expect(passes_src).to_contain("transient_promote(declarations)")
+        expect(passes_src).to_contain("transient_scope_pause()")
+        expect(passes_src).to_contain("transient_scope_end()")
+
+    it "checks representation_bind and unsafe observation guards use generated nil-free visitors":
+        val unsafe_obs = rt_file_read_text("src/compiler/35.semantics/representation_boundary/unsafe_observations.spl") ?? ""
+        expect(unsafe_obs).to_contain("compiler.hir.generated.hir_visitor")
+        expect(unsafe_obs).to_contain("walk_hir_block")

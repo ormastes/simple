@@ -1,0 +1,244 @@
+use compiler.common.cache_contract.native_initializer_result_v2.{NativeLinkedArtifactV2}
+# LLVM native-link compatibility facade.
+# Implementations are split by hosted, Stage 4, and SimpleOS ownership.
+
+use compiler.backend.llvm_native_link_stage4_projection.{llvm_nm_output_has_strong_definition, llvm_stage4_candidate_archive_inventory}
+use compiler.backend.llvm_native_link_hosted_support.{NativeLinkOptions, hosted_c_target_matches_host, compile_entry_point_c}
+use compiler.backend.llvm_native_link_orchestrator.{orchestrator_link_llvm_native_with_receipt_v2 as orchestrator_link_with_receipt_v2}
+use compiler.backend.simpleos_native_symbols.{is_simpleos_x86_64_target, is_simpleos_arm64_target, is_simpleos_riscv64_target, is_simpleos_riscv32_target, is_simpleos_riscv32_link_for_target, simpleos_x86_64_user_link_inputs, is_simpleos_x86_64_link, is_simpleos_arm64_link, is_simpleos_riscv64_link, is_simpleos_riscv32_link}
+use compiler.backend.simpleos_native_trivial_body.{simpleos_body_is_trivial_constant, simpleos_trivial_body_rt_symbols}
+use compiler.backend.simpleos_native_guards.{simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_elf_weak_empty_names_v1}
+use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64_external}
+use compiler.backend.llvm_capability.{find_nm_portable, find_archive_portable}
+use compiler.backend.linker.archive_parser.{ar_check_magic, ar_check_thin_magic}
+use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, COFF_STORAGE_CLASS_WEAK_EXTERNAL}
+use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
+use std.nogc_async_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_bytes_result}
+
+# ---------------------------------------------------------------------------
+# Hosted-lane extern-fabrication fence
+# ---------------------------------------------------------------------------
+#
+# Port of the Rust seed guard `check_no_fabricated_extern_definitions`
+# (src/compiler_rust/compiler/src/linker/native_binary/stubs.rs, called from
+# builder.rs on every link) to the pure-Simple hosted link path, closing
+# doc/08_tracking/bug/native_link_fabricates_weak_empty_extern_definitions_2026-08-01.md:
+# `link_llvm_native`'s hosted branch had NO fabrication guard of any kind
+# (the SimpleOS guard is wired only into the four freestanding branches).
+#
+# Contract mirrored from the seed, deliberately unchanged:
+# - An unimplemented `@extern fn` is emitted as a WEAK, EMPTY (zero-size, or
+#   size-column-absent) definition. A weak zero-size FUNCTION symbol has no
+#   body by construction, so this test needs no heuristic and cannot
+#   false-positive on a real function (Preemptible/weak real functions still
+#   carry a non-zero size on platforms whose nm reports real sizes).
+# - Weak OBJECT classes W/w/V/v all count (GNU and BSD nm spellings).
+# - Freestanding/SimpleOS routes are skipped: baremetal externs are
+#   legitimately absent at compile time and those links run their own
+#   fabricated-stub ratchet (simpleos_check_no_fabricated_rt_stubs).
+# - MSVC toolchains are skipped rather than misparsed.
+# - Linux requires a successful fallback scan for existing inputs that the
+#   object readers cannot classify. Empty output on success is legitimate.
+#   Other hosts retain the seed policy for incompatible nm variants.
+# - There is NO env hatch and NO allowlist on this path, by design.
+#
+# Platform blindness, measured 2026-09-18 on macOS: Mach-O `nm -S` reports
+# EVERY size as zero ("warning: sizes with --print-size for Mach-O files are
+# always zero"), so on Darwin a zero size does not distinguish fabricated from
+# real. `sizes_meaningful = not (host_os() == "macos")` encodes exactly that: on Darwin
+# only a genuinely ABSENT size column accuses (the seed's `!has_size`
+# predicate), which makes the Darwin guard inert-but-harmless, mirroring the
+# seed guard's behavior on a platform whose nm cannot answer the question.
+# The strong, non-empty (T, size-3) fabrication variant confirmed live on the
+# SEED lane (2026-08-08 update in the bug record) is NOT covered here: at the
+# link layer a strong tiny body is indistinguishable from a real tiny
+# constant-return function without front-end extern-declaration metadata the
+# link interface does not carry. That variant stays fenced by
+# scripts/check/check-native-extern-fabrication.shs on the seed lane.
+
+fn hosted_nm_weak_definition_type(ty: text) -> bool:
+    ty == "W" or ty == "w" or ty == "V" or ty == "v"
+
+fn hosted_nm_address(field: text) -> bool:
+    for ch in field.chars():
+        if not "0123456789abcdefABCDEF".contains(ch.to_text()):
+            return false
+    true
+
+pub fn hosted_nm_fabricated_extern_names(nm_output: text, sizes_meaningful: bool) -> [text]:
+    """Classify one `nm --defined-only -S` output: names of weak, empty
+    (zero-size or size-column-absent) defined symbols -- the fabrication
+    shape for an `@extern fn` with no implementation. Pure: no I/O, no
+    process spawns, so the predicate is spec-testable under the interpreter."""
+    var fabricated: [text] = []
+    var seen: {text: bool} = {}
+    for raw in nm_output.split("\n"):
+        val line = raw.trim()
+        if line == "":
+            continue
+        # Read [address [size]] class from the left. A symbol name may
+        # itself contain whitespace and tokens that look like nm columns.
+        var address = ""
+        var fields = 0
+        var offset = 0
+        var name = ""
+        for piece in line.replace("\t", " ").split(" "):
+            offset = offset + piece.byte_len() + 1
+            if piece == "":
+                continue
+            if hosted_nm_weak_definition_type(piece):
+                if offset < line.byte_len() and hosted_nm_address(address):
+                    name = line.slice(offset, line.byte_len()).trim()
+                break
+            if fields >= 2:
+                break
+            if fields == 1 and (not sizes_meaningful or piece.replace("0", "") != ""):
+                break
+            if fields == 0:
+                address = piece
+            fields = fields + 1
+        if name == "":
+            continue
+        if not seen.has(name):
+            seen[name] = true
+            fabricated.push(name)
+    fabricated
+
+# GNU nm can diagnose a malformed archive member and still exit zero.
+# LLVM nm can silently omit it. Both emit a heading even for a valid
+# object with no symbols. Compare in order so duplicate names count.
+fn hosted_check_archive_members_v1(path: text, nm_output: text) -> Result<bool, text>:
+    val configured = find_archive_portable()
+    val tool = if configured == "": "ar" else: configured
+    val (listing, diagnostic, status) = process_run(tool, ["t", path])
+    if status != 0:
+        return Err("native link refused: cannot list archive {path} (exit {status}): {diagnostic.trim()}")
+    var headings: [text] = []
+    var at_header = true
+    for raw in nm_output.split("\n"):
+        val line = raw.trim()
+        # A defined symbol itself can have a trailing colon. GNU and LLVM
+        # separate member headings from symbol rows with an empty line.
+        if at_header and line.ends_with(":"):
+            headings.push(line)
+        at_header = line == ""
+    val separator = path.rfind("/")
+    val parent = if separator < 0: "" else: path[0:separator + 1]
+    var position = 0
+    for entry in listing.split("\n"):
+        val member = entry.trim()
+        if member == "":
+            continue
+        if position >= headings.len():
+            return Err("native link refused: incomplete archive scan for {path}, missing {member}")
+        val heading = headings[position]
+        # llvm-nm prints thin paths relative to the archive directory.
+        # Preserve subdirectories so a/x.o cannot stand in for b/x.o.
+        val expected = member + ":"
+        if heading != expected and parent + heading != expected:
+            return Err("native link refused: incomplete archive scan for {path}, expected {member}, got {heading}")
+        position = position + 1
+    if position != headings.len():
+        return Err("native link refused: incomplete archive scan for {path}, unexpected member headings")
+    Ok(true)
+
+pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry_label: text) -> Result<bool, text>:
+    """Hosted-branch port of the seed's check_no_fabricated_extern_definitions.
+
+    Runs BEFORE the link over the user objects (the same observation point as
+    the seed guard, which inspects the compiled object pre-link). Returns
+    Ok(true) when nothing fabricated is found and the link may proceed;
+    Err(names) -- loud, naming every offending symbol and its object -- when
+    codegen emitted a weak, empty definition for an `@extern fn` that has no
+    implementation anywhere. Never fabricates, never warns-and-continues."""
+    # Freestanding/SimpleOS routes: baremetal externs are legitimately absent
+    # at compile time; those links carry their own fabricated-stub ratchet.
+    if is_simpleos_x86_64_link(user_objects, entry_label) or is_simpleos_arm64_link(entry_label) or is_simpleos_riscv64_link(user_objects, entry_label) or is_simpleos_riscv32_link(user_objects, entry_label):
+        return Ok(true)
+    # MSVC toolchains report symbols in a different format; skip rather than
+    # misparse (seed parity).
+    val cc = find_c_compiler()
+    if cc != "" and _is_msvc_cc(cc):
+        return Ok(true)
+    val platform = host_os()
+    val sizes_meaningful = platform != "macos"
+    var nm = ""
+    var nm_probed = false
+    var fabricated: [text] = []
+    for obj in user_objects:
+        if obj == "" or not file_exists(obj):
+            continue
+        match simpleos_elf_weak_empty_names_v1(obj):
+            case Some(weak_names):
+                for weak_name in weak_names:
+                    fabricated.push("{weak_name} (weak empty definition in {obj})")
+            case None:
+                var coff_clean = false
+                var archive_input = false
+                match file_read_bytes_result(obj):
+                    case Ok(obj_bytes):
+                        # Regular and thin archives can have arbitrary file names.
+                        archive_input = ar_check_magic(obj_bytes) or ar_check_thin_magic(obj_bytes)
+                        match coff_scan_symbols_only(obj_bytes):
+                            case Ok(coff_syms):
+                                var has_weak = false
+                                for csym in coff_syms:
+                                    if csym.storage_class == COFF_STORAGE_CLASS_WEAK_EXTERNAL:
+                                        has_weak = true
+                                        break
+                                if not has_weak:
+                                    coff_clean = true
+                            case Err(_):
+                                ()
+                    case Err(read_error):
+                        if platform == "linux":
+                            return Err("native link refused: cannot inspect input {obj}: {read_error}")
+                if coff_clean and not archive_input:
+                    continue
+                if not nm_probed:
+                    nm = find_nm_portable()
+                    nm_probed = true
+                if nm == "":
+                    if platform == "linux":
+                        return Err("native link refused: nm unavailable for uninspected input {obj}")
+                    continue
+                # Keep relative names that start with '-' or '@' from
+                # becoming nm options or a GNU response file.
+                val nm_input = if obj.starts_with("-") or obj.starts_with("@"): "./" + obj else: obj
+                val (nm_out, nm_err, nm_code) = process_run(nm, ["--defined-only", "-S", nm_input])
+                if nm_code != 0:
+                    if platform == "linux":
+                        return Err("native link refused: nm failed for {obj} (exit {nm_code}): {nm_err.trim()}")
+                    continue
+                if platform == "linux" and archive_input:
+                    match hosted_check_archive_members_v1(nm_input, nm_out):
+                        case Err(reason): return Err(reason)
+                        case Ok(_): ()
+                if nm_out.trim() == "":
+                    continue
+                for name in hosted_nm_fabricated_extern_names(nm_out, sizes_meaningful):
+                    fabricated.push("{name} (weak empty definition in {obj})")
+    if fabricated.len() == 0:
+        return Ok(true)
+    fabricated.sort()
+    Err("native link refused: {fabricated.len()} extern declaration(s) have NO implementation and were emitted as weak, empty (zero-size) definitions: [{fabricated.join(\", \")}]. Linking would succeed and every call to them would silently return garbage instead of failing (doc/08_tracking/bug/native_link_fabricates_weak_empty_extern_definitions_2026-08-01.md). Implement the symbol, correct the `@extern` name, or link the library that provides it.")
+
+pub fn link_llvm_native(user_objects: [text], output: text, options: NativeLinkOptions) -> Result<text, text>:
+    match link_llvm_native_with_receipt_v2(user_objects, output, options):
+        case Ok(value): Ok(value.output_path)
+        case Err(message): Err(message)
+
+pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, options: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    """link_llvm_native with the hosted-lane extern-fabrication fence: an
+    unimplemented `@extern fn` fails CLOSED here, before any link attempt,
+    instead of letting a fabricated weak, empty definition link clean and
+    silently return garbage at every call site."""
+    match hosted_check_no_fabricated_extern_definitions(user_objects, output):
+        case Err(message):
+            return Err(message)
+        case Ok(_):
+            ()
+    orchestrator_link_with_receipt_v2(user_objects, output, options)
+
+export NativeLinkOptions, link_llvm_native, link_llvm_native_with_receipt_v2, compile_entry_point_c, hosted_c_target_matches_host, llvm_nm_output_has_strong_definition, llvm_stage4_candidate_archive_inventory, is_simpleos_x86_64_target, is_simpleos_arm64_target, is_simpleos_riscv64_target, is_simpleos_riscv32_target, is_simpleos_riscv32_link_for_target, simpleos_x86_64_user_link_inputs, simpleos_body_is_trivial_constant, simpleos_trivial_body_rt_symbols, simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, link_simpleos_x86_64_external, hosted_nm_fabricated_extern_names, hosted_check_no_fabricated_extern_definitions

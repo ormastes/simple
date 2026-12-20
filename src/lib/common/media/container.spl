@@ -1,0 +1,608 @@
+# Media Container Mux/Demux Primitives — Pure Simple
+#
+# Implements Section 3 (`media.container.*`):
+# - Ogg (RFC 3533): exact Ogg CRC-32 (poly 0x04C11DB7, MSB-first, zero init/xor),
+#   page mux/demux, lacing table, multi-segment packets > 255 bytes, granule pos,
+#   BOS/EOS/continuation flags, strict CRC verification
+# - EBML / Matroska / WebM (RFC 8794): VINT size & element ID encoding/decoding,
+#   element parsing, and Matroska SimpleBlock (0xA3) helper
+# - ISO BMFF (ISO/IEC 14496-12): 32-bit and 64-bit largesize box mux & bounded walk
+# - Packet-preserving remux (`remux_ogg_to_bmff_mdat`): copies compressed packets
+#   verbatim without decoding
+
+pub val OGG_FLAG_CONT: u8 = 1u8
+pub val OGG_FLAG_BOS: u8 = 2u8
+pub val OGG_FLAG_EOS: u8 = 4u8
+
+# ============================================================================
+# Byte Packing & ASCII FourCC Helpers
+# ============================================================================
+
+fn _push_u16_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _push_u32_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+    out
+
+fn _push_u64_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    var shift: i64 = 0
+    while shift < 64:
+        out.push(((v >> shift) & 0xFF) as u8)
+        shift = shift + 8
+    out
+
+fn _push_u32_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _push_u64_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    var shift: i64 = 56
+    while shift >= 0:
+        out.push(((v >> shift) & 0xFF) as u8)
+        shift = shift - 8
+    out
+
+fn _read_u32_le(data: [u8], off: i64) -> i64:
+    (data[off] as i64) |
+        ((data[off + 1] as i64) << 8) |
+        ((data[off + 2] as i64) << 16) |
+        ((data[off + 3] as i64) << 24)
+
+fn _read_u64_le(data: [u8], off: i64) -> i64:
+    var out: i64 = 0
+    var i: i64 = 0
+    while i < 8:
+        out = out | ((data[off + i] as i64) << (i * 8))
+        i = i + 1
+    out
+
+fn _read_u32_be(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 24) |
+        ((data[off + 1] as i64) << 16) |
+        ((data[off + 2] as i64) << 8) |
+        (data[off + 3] as i64)
+
+fn _read_u64_be(data: [u8], off: i64) -> i64:
+    var out: i64 = 0
+    var i: i64 = 0
+    while i < 8:
+        out = (out << 8) | (data[off + i] as i64)
+        i = i + 1
+    out
+
+fn _append_bytes(dst: [u8], src: [u8]) -> [u8]:
+    var out = dst
+    var i: i64 = 0
+    while i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _slice_bytes(src: [u8], start: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < length:
+        out.push(src[start + i])
+        i = i + 1
+    out
+
+fn _ascii_fourcc(data: [u8], off: i64) -> text:
+    val table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    var out = ""
+    var i: i64 = 0
+    while i < 4:
+        val b = data[off + i] as i64
+        if b >= 32 and b <= 126:
+            val idx = b - 32
+            out = out + table[idx..idx + 1]
+        else:
+            out = out + "?"
+        i = i + 1
+    out
+
+# ============================================================================
+# Ogg Container (RFC 3533)
+# ============================================================================
+
+pub struct OggPage:
+    header_type: u8         # bit 0 = cont, bit 1 = BOS, bit 2 = EOS
+    granule_pos: i64
+    serial_number: u32
+    page_sequence: u32
+    packets: [[u8]]
+
+pub fn ogg_crc32(data: [u8]) -> u32:
+    """RFC 3533 Ogg CRC-32: poly 0x04C11DB7, MSB-first, init 0, final xor 0."""
+    var crc: i64 = 0
+    var i: i64 = 0
+    while i < data.len():
+        crc = crc ^ ((data[i] as i64) << 24)
+        var b: i64 = 0
+        while b < 8:
+            if (crc & 0x80000000) != 0:
+                crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                crc = (crc << 1) & 0xFFFFFFFF
+            b = b + 1
+        i = i + 1
+    crc as u32
+
+pub fn ogg_encode_page(page: OggPage) -> Result<[u8], text>:
+    """Encode an OggPage with RFC 3533 lacing table and exact CRC-32."""
+    var lacing: [u8] = []
+    var body: [u8] = []
+
+    var p: i64 = 0
+    while p < page.packets.len():
+        val pkt = page.packets[p]
+        val plen = pkt.len()
+        var rem = plen
+        while rem >= 255:
+            lacing.push(255u8)
+            rem = rem - 255
+        lacing.push(rem as u8)
+        body = _append_bytes(body, pkt)
+        p = p + 1
+
+    if lacing.len() > 255:
+        return Err("ogg: page requires {lacing.len()} lacing segments (max 255)")
+
+    # Capture pattern "OggS" + version 0 + header_type
+    var out: [u8] = [79u8, 103u8, 103u8, 83u8, 0u8, page.header_type]
+    out = _push_u64_le(out, page.granule_pos)
+    out = _push_u32_le(out, page.serial_number as i64)
+    out = _push_u32_le(out, page.page_sequence as i64)
+    # Zeroed CRC placeholder at bytes 22..25
+    out = _push_u32_le(out, 0)
+    out.push(lacing.len() as u8)
+    out = _append_bytes(out, lacing)
+    out = _append_bytes(out, body)
+
+    val crc = ogg_crc32(out) as i64
+    out[22] = (crc & 0xFF) as u8
+    out[23] = ((crc >> 8) & 0xFF) as u8
+    out[24] = ((crc >> 16) & 0xFF) as u8
+    out[25] = ((crc >> 24) & 0xFF) as u8
+    Ok(out)
+
+pub fn ogg_decode_pages_bounded(
+    data: [u8],
+    max_pages: i64,
+    max_bytes: i64
+) -> Result<[OggPage], text>:
+    """Decode RFC 3533 Ogg pages with CRC-32 verification and budget enforcement."""
+    if max_pages < 0 or max_bytes < 0:
+        return Err("ogg: negative decode budget")
+
+    var pages: [OggPage] = []
+    var pos: i64 = 0
+    var total_body: i64 = 0
+
+    while pos < data.len():
+        if pages.len() >= max_pages:
+            return Err("ogg: page count exceeds max_pages budget {max_pages}")
+        if pos + 27 > data.len():
+            return Err("ogg: truncated page header at offset {pos}")
+        if not (data[pos] == 79u8 and data[pos + 1] == 103u8 and data[pos + 2] == 103u8 and data[pos + 3] == 83u8):
+            return Err("ogg: missing OggS capture pattern at offset {pos}")
+        if data[pos + 4] != 0u8:
+            return Err("ogg: unsupported stream structure version at offset {pos}")
+
+        val header_type = data[pos + 5]
+        val granule_pos = _read_u64_le(data, pos + 6)
+        val serial_number = _read_u32_le(data, pos + 14) as u32
+        val page_sequence = _read_u32_le(data, pos + 18) as u32
+        val stored_crc = _read_u32_le(data, pos + 22) as u32
+        val num_segs = data[pos + 26] as i64
+
+        val seg_table_start = pos + 27
+        val body_start = seg_table_start + num_segs
+        if body_start > data.len():
+            return Err("ogg: truncated segment table at offset {pos}")
+
+        var body_len: i64 = 0
+        var s: i64 = 0
+        while s < num_segs:
+            body_len = body_len + (data[seg_table_start + s] as i64)
+            s = s + 1
+        val page_end = body_start + body_len
+        if page_end > data.len():
+            return Err("ogg: truncated page body at offset {pos}")
+        if total_body + body_len > max_bytes:
+            return Err("ogg: decoded payload exceeds max_bytes budget {max_bytes}")
+
+        # Verify CRC-32 with bytes 22..25 zeroed
+        var check_buf = _slice_bytes(data, pos, page_end - pos)
+        check_buf[22] = 0u8
+        check_buf[23] = 0u8
+        check_buf[24] = 0u8
+        check_buf[25] = 0u8
+        val computed_crc = ogg_crc32(check_buf)
+        if computed_crc != stored_crc:
+            return Err("ogg: page CRC-32 mismatch at offset {pos}")
+
+        # Reassemble packets from segment lacing table
+        var packets: [[u8]] = []
+        var cur_pkt: [u8] = []
+        var bpos = body_start
+        var pending = false
+        s = 0
+        while s < num_segs:
+            val seg_len = data[seg_table_start + s] as i64
+            var k: i64 = 0
+            while k < seg_len:
+                cur_pkt.push(data[bpos + k])
+                k = k + 1
+            bpos = bpos + seg_len
+            if seg_len < 255:
+                packets.push(cur_pkt)
+                cur_pkt = []
+                pending = false
+            else:
+                pending = true
+            s = s + 1
+        if pending:
+            packets.push(cur_pkt)
+
+        total_body = total_body + body_len
+        pages.push(OggPage(
+            header_type: header_type,
+            granule_pos: granule_pos,
+            serial_number: serial_number,
+            page_sequence: page_sequence,
+            packets: packets
+        ))
+        pos = page_end
+
+    Ok(pages)
+
+# ============================================================================
+# EBML / Matroska / WebM (RFC 8794)
+# ============================================================================
+
+pub struct EbmlElement:
+    element_id: i64
+    payload: [u8]
+
+pub struct EbmlSimpleBlock:
+    track_number: i64
+    timecode_rel: i64
+    flags: u8
+    frame_data: [u8]
+
+pub fn ebml_encode_vint(value: i64) -> Result<[u8], text>:
+    """Encode a non-negative integer as an RFC 8794 EBML VINT data size (1..8 bytes)."""
+    if value < 0:
+        return Err("ebml: negative VINT value {value}")
+    var width: i64 = 1
+    while width <= 8:
+        val max_val = (1 << (7 * width)) - 2
+        if value <= max_val:
+            val marker = 1 << (7 * width)
+            val encoded = marker | value
+            var out: [u8] = []
+            var shift = (width - 1) * 8
+            while shift >= 0:
+                out.push(((encoded >> shift) & 0xFF) as u8)
+                shift = shift - 8
+            return Ok(out)
+        width = width + 1
+    Err("ebml: VINT value {value} exceeds 8-byte range")
+
+pub fn ebml_decode_vint(data: [u8], pos: i64) -> Result<(i64, i64), text>:
+    """Decode an EBML VINT data size at `pos`, returning `(value, bytes_consumed)`."""
+    if pos < 0 or pos >= data.len():
+        return Err("ebml: VINT offset {pos} out of bounds")
+    val first = data[pos] as i64
+    if first == 0:
+        return Err("ebml: invalid zero VINT lead byte at {pos}")
+    var width: i64 = 1
+    var mask: i64 = 0x80
+    while width <= 8 and (first & mask) == 0:
+        mask = mask >> 1
+        width = width + 1
+    if width > 8 or pos + width > data.len():
+        return Err("ebml: truncated VINT at offset {pos}")
+    var value = first & (mask - 1)
+    var i: i64 = 1
+    while i < width:
+        value = (value << 8) | (data[pos + i] as i64)
+        i = i + 1
+    Ok((value, width))
+
+fn _ebml_encode_id(element_id: i64) -> Result<[u8], text>:
+    if element_id <= 0 or element_id > 0xFFFFFFFF:
+        return Err("ebml: invalid element ID {element_id}")
+    var width: i64 = 1
+    if element_id > 0xFFFFFF:
+        width = 4
+    elif element_id > 0xFFFF:
+        width = 3
+    elif element_id > 0xFF:
+        width = 2
+    val lead = (element_id >> ((width - 1) * 8)) & 0xFF
+    val expected_marker = 1 << (8 - width)
+    if (lead & expected_marker) == 0:
+        return Err("ebml: element ID {element_id} missing VINT width marker")
+    var out: [u8] = []
+    var shift = (width - 1) * 8
+    while shift >= 0:
+        out.push(((element_id >> shift) & 0xFF) as u8)
+        shift = shift - 8
+    Ok(out)
+
+fn _ebml_decode_id(data: [u8], pos: i64) -> Result<(i64, i64), text>:
+    if pos < 0 or pos >= data.len():
+        return Err("ebml: element ID offset {pos} out of bounds")
+    val first = data[pos] as i64
+    if first == 0:
+        return Err("ebml: invalid zero element ID lead byte at {pos}")
+    var width: i64 = 1
+    var mask: i64 = 0x80
+    while width <= 4 and (first & mask) == 0:
+        mask = mask >> 1
+        width = width + 1
+    if width > 4 or pos + width > data.len():
+        return Err("ebml: invalid or truncated element ID at {pos}")
+    var id: i64 = first
+    var i: i64 = 1
+    while i < width:
+        id = (id << 8) | (data[pos + i] as i64)
+        i = i + 1
+    Ok((id, width))
+
+pub fn ebml_encode_element(element_id: i64, payload: [u8]) -> Result<[u8], text>:
+    """Encode an EBML element as raw ID + VINT payload size + payload bytes."""
+    val id_r = _ebml_encode_id(element_id)
+    if val Err(e) = id_r:
+        return Err(e)
+    val sz_r = ebml_encode_vint(payload.len())
+    if val Err(e) = sz_r:
+        return Err(e)
+    var out = id_r.unwrap()
+    out = _append_bytes(out, sz_r.unwrap())
+    out = _append_bytes(out, payload)
+    Ok(out)
+
+pub fn ebml_parse_elements_bounded(
+    data: [u8],
+    max_elements: i64,
+    max_payload_bytes: i64
+) -> Result<[EbmlElement], text>:
+    """Parse sequential EBML elements within element count and payload byte budgets."""
+    if max_elements < 0 or max_payload_bytes < 0:
+        return Err("ebml: negative parse budget")
+    var elems: [EbmlElement] = []
+    var pos: i64 = 0
+    var total_payload: i64 = 0
+
+    while pos < data.len():
+        if elems.len() >= max_elements:
+            return Err("ebml: element count exceeds max_elements budget {max_elements}")
+        val id_r = _ebml_decode_id(data, pos)
+        if val Err(e) = id_r:
+            return Err(e)
+        val (elem_id, id_len) = id_r.unwrap()
+        val sz_r = ebml_decode_vint(data, pos + id_len)
+        if val Err(e) = sz_r:
+            return Err(e)
+        val (payload_len, sz_len) = sz_r.unwrap()
+        val body_start = pos + id_len + sz_len
+        if payload_len < 0 or body_start + payload_len > data.len():
+            return Err("ebml: element payload overruns input at offset {pos}")
+        if total_payload + payload_len > max_payload_bytes:
+            return Err("ebml: payload bytes exceed budget {max_payload_bytes}")
+        val payload = _slice_bytes(data, body_start, payload_len)
+        elems.push(EbmlElement(element_id: elem_id, payload: payload))
+        total_payload = total_payload + payload_len
+        pos = body_start + payload_len
+
+    Ok(elems)
+
+pub fn ebml_encode_simple_block(
+    track_number: i64,
+    timecode_rel: i64,
+    flags: u8,
+    frame_data: [u8]
+) -> Result<[u8], text>:
+    """Encode a Matroska/WebM SimpleBlock (Element ID 0xA3)."""
+    if track_number <= 0:
+        return Err("ebml: SimpleBlock track_number must be > 0")
+    if timecode_rel < -32768 or timecode_rel > 32767:
+        return Err("ebml: SimpleBlock relative timecode out of i16 range")
+    val trk_r = ebml_encode_vint(track_number)
+    if val Err(e) = trk_r:
+        return Err(e)
+    var body = trk_r.unwrap()
+    body = _push_u16_be(body, timecode_rel & 0xFFFF)
+    body.push(flags)
+    body = _append_bytes(body, frame_data)
+    ebml_encode_element(0xA3, body)
+
+pub fn ebml_decode_simple_block(payload: [u8]) -> Result<EbmlSimpleBlock, text>:
+    """Decode the payload of a Matroska/WebM SimpleBlock (0xA3) element."""
+    val trk_r = ebml_decode_vint(payload, 0)
+    if val Err(e) = trk_r:
+        return Err(e)
+    val (track_number, trk_len) = trk_r.unwrap()
+    if trk_len + 3 > payload.len():
+        return Err("ebml: truncated SimpleBlock header")
+    var tc = ((payload[trk_len] as i64) << 8) | (payload[trk_len + 1] as i64)
+    if tc >= 32768:
+        tc = tc - 65536
+    val flags = payload[trk_len + 2]
+    val frame_data = _slice_bytes(payload, trk_len + 3, payload.len() - (trk_len + 3))
+    Ok(EbmlSimpleBlock(
+        track_number: track_number,
+        timecode_rel: tc,
+        flags: flags,
+        frame_data: frame_data
+    ))
+
+# ============================================================================
+# ISO BMFF Boxes (ISO/IEC 14496-12)
+# ============================================================================
+
+pub struct BmffBox:
+    box_type: text
+    payload: [u8]
+    used_largesize: bool
+
+pub fn bmff_encode_box(
+    box_type: text,
+    payload: [u8],
+    force_largesize: bool
+) -> Result<[u8], text>:
+    """Encode an ISO BMFF box using 32-bit size or 64-bit largesize (size32 == 1)."""
+    val tag = box_type.bytes()
+    if tag.len() != 4:
+        return Err("bmff: box_type must be 4 ASCII bytes, got {tag.len()}")
+    val standard_size = 8 + payload.len()
+    var out: [u8] = []
+    if not force_largesize and standard_size <= 0xFFFFFFFF:
+        out = _push_u32_be(out, standard_size)
+        out = _append_bytes(out, tag)
+        out = _append_bytes(out, payload)
+    else:
+        val large_size = 16 + payload.len()
+        out = _push_u32_be(out, 1)
+        out = _append_bytes(out, tag)
+        out = _push_u64_be(out, large_size)
+        out = _append_bytes(out, payload)
+    Ok(out)
+
+pub fn bmff_walk_boxes_bounded(
+    data: [u8],
+    max_boxes: i64,
+    max_payload_bytes: i64
+) -> Result<[BmffBox], text>:
+    """Walk top-level ISO BMFF boxes (ftyp, moov, mdat, meta, etc.) within budgets."""
+    if max_boxes < 0 or max_payload_bytes < 0:
+        return Err("bmff: negative walk budget")
+    var boxes: [BmffBox] = []
+    var pos: i64 = 0
+    var total_payload: i64 = 0
+
+    while pos < data.len():
+        if boxes.len() >= max_boxes:
+            return Err("bmff: box count exceeds max_boxes budget {max_boxes}")
+        if pos + 8 > data.len():
+            return Err("bmff: truncated box header at offset {pos}")
+        val size32 = _read_u32_be(data, pos)
+        val box_type = _ascii_fourcc(data, pos + 4)
+
+        var header_len: i64 = 8
+        var total_size = size32
+        var used_large = false
+        if size32 == 1:
+            if pos + 16 > data.len():
+                return Err("bmff: truncated 64-bit largesize header at offset {pos}")
+            header_len = 16
+            total_size = _read_u64_be(data, pos + 8)
+            used_large = true
+        elif size32 == 0:
+            total_size = data.len() - pos
+
+        if total_size < header_len or pos + total_size > data.len():
+            return Err("bmff: box '{box_type}' size {total_size} overruns input at offset {pos}")
+        val payload_len = total_size - header_len
+        if total_payload + payload_len > max_payload_bytes:
+            return Err("bmff: cumulative payload exceeds max_payload_bytes budget {max_payload_bytes}")
+
+        val payload = _slice_bytes(data, pos + header_len, payload_len)
+        boxes.push(BmffBox(
+            box_type: box_type,
+            payload: payload,
+            used_largesize: used_large
+        ))
+        total_payload = total_payload + payload_len
+        pos = pos + total_size
+
+    Ok(boxes)
+
+# ============================================================================
+# Packet-Preserving Remux: Ogg -> ISO BMFF (ftyp + moov + mdat)
+# ============================================================================
+
+pub struct RemuxResult:
+    bmff_bytes: [u8]
+    packet_count: i64
+    packet_lengths: [i64]
+    total_payload_bytes: i64
+
+pub fn remux_ogg_to_bmff_mdat(
+    ogg_bytes: [u8],
+    brand: text,
+    max_pages: i64,
+    max_bytes: i64
+) -> Result<RemuxResult, text>:
+    """Remux Ogg compressed packets verbatim into ISO BMFF ftyp+moov+mdat without decoding."""
+    val brand_bytes = brand.bytes()
+    if brand_bytes.len() != 4:
+        return Err("remux: ISO BMFF major brand must be 4 ASCII bytes")
+
+    val pages_r = ogg_decode_pages_bounded(ogg_bytes, max_pages, max_bytes)
+    if val Err(e) = pages_r:
+        return Err(e)
+    val pages = pages_r.unwrap()
+
+    var mdat_payload: [u8] = []
+    var pkt_lengths: [i64] = []
+    var pi: i64 = 0
+    while pi < pages.len():
+        val page = pages[pi]
+        var k: i64 = 0
+        while k < page.packets.len():
+            val pkt = page.packets[k]
+            pkt_lengths.push(pkt.len())
+            mdat_payload = _append_bytes(mdat_payload, pkt)
+            k = k + 1
+        pi = pi + 1
+
+    # ftyp box: major_brand (4) + minor_version (4) + compatible_brand "isom" (4)
+    var ftyp_body = _append_bytes([], brand_bytes)
+    ftyp_body = _push_u32_be(ftyp_body, 0)
+    ftyp_body = _append_bytes(ftyp_body, "isom".bytes())
+    val ftyp_r = bmff_encode_box("ftyp", ftyp_body, false)
+    if val Err(e) = ftyp_r:
+        return Err(e)
+
+    # moov box carrying packet count + per-packet u32 BE length index (stsz-like)
+    var moov_body = _push_u32_be([], pkt_lengths.len())
+    var li: i64 = 0
+    while li < pkt_lengths.len():
+        moov_body = _push_u32_be(moov_body, pkt_lengths[li])
+        li = li + 1
+    val moov_r = bmff_encode_box("moov", moov_body, false)
+    if val Err(e) = moov_r:
+        return Err(e)
+
+    # mdat box carrying exact compressed packet bytes untouched
+    val mdat_r = bmff_encode_box("mdat", mdat_payload, false)
+    if val Err(e) = mdat_r:
+        return Err(e)
+
+    var out = ftyp_r.unwrap()
+    out = _append_bytes(out, moov_r.unwrap())
+    out = _append_bytes(out, mdat_r.unwrap())
+
+    Ok(RemuxResult(
+        bmff_bytes: out,
+        packet_count: pkt_lengths.len(),
+        packet_lengths: pkt_lengths,
+        total_payload_bytes: mdat_payload.len()
+    ))

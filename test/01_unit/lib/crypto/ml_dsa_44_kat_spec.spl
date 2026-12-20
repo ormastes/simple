@@ -1,0 +1,184 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# =============================================================================
+# ML-DSA-44 (FIPS 204) — KAT spec (W15-A)
+#
+# Parameter set ML-DSA-44 (NIST security category 2, FIPS 204 §4 Table 1):
+#   k = 4, l = 4, eta = 2, tau = 39, beta = 78,
+#   gamma1 = 2^17 = 131072, gamma2 = (q-1)/88 = 95232, omega = 80
+#   pk = 1312 B, sk = 2560 B, sig = 2420 B
+#
+# Coverage:
+#   1. KeyGen sizes (pk = 1312, sk = 2560 — FIPS 204 §B Table 2)
+#   2. Sign(sk, m) → σ; Verify(pk, m, σ) == true (positive round-trip)
+#   3. Verify rejects bit-flipped message (negative path)
+#   4. Verify rejects bit-flipped signature (negative path)
+#
+# Per `feedback_compile_mode_false_greens.md`, run via direct invocation:
+#   bin/simple test/01_unit/lib/crypto/ml_dsa_44_kat_spec.spl
+# Per `feedback_it_block_var_mutation.md`, payloads are built in module-level
+# fn helpers so each `it` body sees a single `val` already populated.
+# =============================================================================
+
+use std.spec.step
+
+use std.spipe.*
+use os.crypto.ml_dsa_sample.{pk_size_44, sk_size_44, sig_size_44}
+use os.crypto.ml_dsa.{ml_dsa_keygen_44, ml_dsa_sign_44, ml_dsa_verify_44, ml_dsa_sign_external_44, ml_dsa_verify_external_44}
+
+
+# ----- module-level helpers ---------------------------------------------
+
+fn _xi() -> list:
+    var v = []
+    var i = 0
+    while i < 32:
+        v.push(i & 0xff)
+        i = i + 1
+    v
+
+fn _msg() -> list:
+    var v = []
+    var i = 0
+    while i < 16:
+        v.push(0x42)
+        i = i + 1
+    v
+
+fn _rnd() -> list:
+    var v = []
+    var i = 0
+    while i < 32:
+        v.push(0)
+        i = i + 1
+    v
+
+fn _ctx_ok() -> list:
+    [0x61, 0x70, 0x70]
+
+val _KP_44 = ml_dsa_keygen_44(_xi())
+val _PK_44 = _KP_44[0]
+val _SK_44 = _KP_44[1]
+val _SIG_44 = ml_dsa_sign_44(_SK_44, _msg(), _rnd())
+val _EXT_SIG_44 = ml_dsa_sign_external_44(_SK_44, _msg(), _ctx_ok(), _rnd())
+
+fn _keygen_pk_len() -> i64:
+    _PK_44.len()
+
+fn _keygen_sk_len() -> i64:
+    _SK_44.len()
+
+fn _sign_verify_round_trip() -> bool:
+    if _SIG_44.len() == 0:
+        return false
+    ml_dsa_verify_44(_PK_44, _msg(), _SIG_44)
+
+fn _verify_rejects_tampered_msg() -> bool:
+    if _SIG_44.len() == 0:
+        return false
+    var bad = []
+    val m = _msg()
+    var i = 0
+    while i < m.len():
+        bad.push(m.get(i))
+        i = i + 1
+    bad[0] = bad.get(0) ^ 0x01
+    not ml_dsa_verify_44(_PK_44, bad, _SIG_44)
+
+fn _verify_rejects_tampered_sig() -> bool:
+    if _SIG_44.len() == 0:
+        return false
+    var bad_sig = []
+    var i = 0
+    while i < _SIG_44.len():
+        bad_sig.push(_SIG_44.get(i))
+        i = i + 1
+    # Flip a bit in c_tilde (first 32 bytes of signature).
+    bad_sig[0] = bad_sig.get(0) ^ 0x01
+    not ml_dsa_verify_44(_PK_44, _msg(), bad_sig)
+
+fn _sig_len_matches_fips204_44() -> i64:
+    _SIG_44.len()
+
+fn _verify_rejects_bad_lengths_and_ctx_44() -> bool:
+    val ctx_ok = _ctx_ok()
+    val ctx_other = [0x61, 0x70, 0x71]
+    var long_ctx = []
+    var li = 0
+    while li < 256:
+        long_ctx.push(1)
+        li = li + 1
+    if _EXT_SIG_44.len() != 2420:
+        return false
+    if not ml_dsa_verify_external_44(_PK_44, _msg(), ctx_ok, _EXT_SIG_44):
+        return false
+    if ml_dsa_verify_external_44(_PK_44, _msg(), ctx_other, _EXT_SIG_44):
+        return false
+    if ml_dsa_sign_external_44(_SK_44, _msg(), long_ctx, _rnd()).len() != 0:
+        return false
+    if ml_dsa_verify_external_44(_PK_44, _msg(), long_ctx, _EXT_SIG_44):
+        return false
+    var short_sig = []
+    var si = 0
+    while si < _EXT_SIG_44.len() - 1:
+        short_sig.push(_EXT_SIG_44.get(si))
+        si = si + 1
+    if ml_dsa_verify_44(_PK_44, _msg(), short_sig):
+        return false
+    var short_pk = []
+    var pi = 0
+    while pi < _PK_44.len() - 1:
+        short_pk.push(_PK_44.get(pi))
+        pi = pi + 1
+    not ml_dsa_verify_44(short_pk, _msg(), _EXT_SIG_44)
+
+# ----- specs -------------------------------------------------------------
+
+describe "ML-DSA-44 KeyGen sizes":
+    # @manual scenario evidence
+
+    it "ml_dsa_keygen_44 produces pk of size 1312 bytes (FIPS 204 §B Table 2)":
+        # @req REQ-SSPEC-LIB
+        step("ml_dsa_keygen_44 produces pk of size 1312 bytes (FIPS 204 §B Table 2)")
+        expect(_keygen_pk_len()).to_equal(1312)
+        expect(_keygen_pk_len()).to_equal(pk_size_44())
+
+    it "ml_dsa_keygen_44 produces sk of size 2560 bytes (FIPS 204 §B Table 2)":
+        # @req REQ-SSPEC-LIB
+        step("ml_dsa_keygen_44 produces sk of size 2560 bytes (FIPS 204 §B Table 2)")
+        expect(_keygen_sk_len()).to_equal(2560)
+        expect(_keygen_sk_len()).to_equal(sk_size_44())
+
+
+describe "ML-DSA-44 end-to-end Sign + Verify":
+
+    # Negative-path tests are non-negotiable companions to the positive case
+    # — they prove Verify is not a reject-everything (or accept-everything)
+    # stub. Per W13-D discipline (`feedback_no_coverups.md`).
+
+    it "Sign(sk, m) → σ; Verify(pk, m, σ) == true":
+        # @req REQ-SSPEC-LIB
+        step("Sign(sk, m) → σ; Verify(pk, m, σ) == true")
+        expect(_sign_verify_round_trip()).to_equal(true)
+
+    it "Verify rejects bit-flipped message":
+        # @req REQ-SSPEC-LIB
+        step("Verify rejects bit-flipped message")
+        expect(_verify_rejects_tampered_msg()).to_equal(true)
+
+    it "Verify rejects bit-flipped signature (c_tilde)":
+        # @req REQ-SSPEC-LIB
+        step("Verify rejects bit-flipped signature (c_tilde)")
+        expect(_verify_rejects_tampered_sig()).to_equal(true)
+
+    it "Sign produces 2420-byte FIPS 204 sig and external ctx framing fails closed":
+        # @req REQ-SSPEC-LIB
+        step("Verify ML-DSA-44 signature size and external ctx/length rejection")
+        expect(_sig_len_matches_fips204_44()).to_equal(sig_size_44())
+        expect(_verify_rejects_bad_lengths_and_ctx_44()).to_equal(true)

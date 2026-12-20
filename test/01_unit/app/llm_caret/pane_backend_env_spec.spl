@@ -1,0 +1,134 @@
+"""
+## Purpose and audience
+Proves that `pane_backend` validates per-pane environment variable keys,
+POSIX-single-quotes arbitrary values (spaces, single quotes, `$`, semicolons),
+generates `exec env -u TMUX -u TMUX_PANE TERM=xterm-256color ...`, and isolates
+live `smux` panes spawned via `pane_spawn_at_env` without leaking env across
+panes or into the host.
+"""
+# @req: REQ-APP-LLM-CARET-PANE-ENV-001
+
+use std.spec.*
+use app.llm_caret.pane_backend.{
+    env_pair_is_valid_key,
+    posix_pane_exec_env_line,
+    posix_pane_launcher_create_env,
+    posix_pane_launcher_remove,
+    pane_spawn_at_env,
+    pane_capture,
+    pane_kill,
+    pane_cleanup_session
+}
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform}
+use std.nogc_sync_mut.io.{thread_sleep_ms}
+use app.io.mod.{file_read}
+
+fn _await_pane_text(session: text, pane_id: text, needle: text) -> text:
+    var seen = ""
+    var i = 0
+    while i < 100 and not seen.contains(needle):
+        thread_sleep_ms(100)
+        seen = pane_capture(session, pane_id, 50).join("\n")
+        i = i + 1
+    seen
+
+describe "pane_backend env key validation":
+    it "accepts POSIX identifier keys matching [A-Za-z_][A-Za-z0-9_]*":
+        assert_true(env_pair_is_valid_key("A"))
+        assert_true(env_pair_is_valid_key("_"))
+        assert_true(env_pair_is_valid_key("CLAUDE_CONFIG_DIR"))
+        assert_true(env_pair_is_valid_key("codex_home_2"))
+
+    it "rejects empty, digit-leading, and punctuation keys":
+        assert_false(env_pair_is_valid_key(""))
+        assert_false(env_pair_is_valid_key("1ABC"))
+        assert_false(env_pair_is_valid_key("FOO-BAR"))
+        assert_false(env_pair_is_valid_key("FOO=BAR"))
+        assert_false(env_pair_is_valid_key("FOO BAR"))
+        assert_false(env_pair_is_valid_key("FOO$BAR"))
+        assert_false(env_pair_is_valid_key("FOO;rm"))
+
+describe "pane_backend POSIX env launcher quoting and script creation":
+    it "quotes env pairs, cmd, and args with POSIX single quotes into exec env":
+        val tricky_val = "a 'b' $HOME ; $(echo nope)"
+        val line_res = posix_pane_exec_env_line(
+            "/bin/sh",
+            ["-c", "printf '%s' \"$1\"", "sh", "arg 'with' $spaces;"],
+            ["CLAUDE_CONFIG_DIR=/tmp/sub work", "TRICKY=" + tricky_val, "EQ=a=b=c"],
+            "/tmp/err 'file'.log"
+        )
+        assert_true(line_res.is_ok())
+        val line = line_res.unwrap()
+        expect(line).to_start_with("exec env -u TMUX -u TMUX_PANE TERM=xterm-256color ")
+        expect(line).to_contain("'CLAUDE_CONFIG_DIR=/tmp/sub work'")
+        expect(line).to_contain("'TRICKY=a '\\''b'\\'' $HOME ; $(echo nope)'")
+        expect(line).to_contain("'EQ=a=b=c'")
+        expect(line).to_contain("'/bin/sh' '-c'")
+        expect(line).to_contain("'arg '\\''with'\\'' $spaces;'")
+        expect(line).to_end_with(" 2>>'/tmp/err '\\''file'\\''.log'")
+
+    it "rejects malformed env pairs and invalid keys without creating launchers":
+        assert_true(posix_pane_exec_env_line("/bin/sh", [], ["NO_EQUALS"], "").is_err())
+        assert_true(posix_pane_exec_env_line("/bin/sh", [], ["=empty_key"], "").is_err())
+        assert_true(posix_pane_exec_env_line("/bin/sh", [], ["BAD-KEY=val"], "").is_err())
+        assert_true(posix_pane_exec_env_line("/bin/sh", [], ["9BAD=val"], "").is_err())
+        assert_true(posix_pane_exec_env_line("", [], ["GOOD=val"], "").is_err())
+        assert_true(posix_pane_launcher_create_env("/bin/sh", [], ["BAD KEY=val"], "").is_err())
+
+    it "creates and removes a POSIX env launcher script containing the exec env line":
+        if sosix_platform() != "windows":
+            val dir_res = posix_pane_launcher_create_env(
+                "/bin/sh",
+                ["-c", "echo ok"],
+                ["CODEX_HOME=/tmp/codex 'personal' $x;y"],
+                ""
+            )
+            assert_true(dir_res.is_ok())
+            val dir = dir_res.unwrap()
+            val script = file_read(dir + "/launch")
+            expect(script).to_contain("exec env -u TMUX -u TMUX_PANE TERM=xterm-256color 'CODEX_HOME=/tmp/codex '\\''personal'\\'' $x;y' '/bin/sh' '-c' 'echo ok'")
+            posix_pane_launcher_remove(dir)
+
+describe "pane_spawn_at_env isolation":
+    it "rejects invalid env keys cleanly before spawning":
+        val res = pane_spawn_at_env("cs-pane-env-invalid", "bad", "/bin/sh", [], ["1BAD=x"], 80, 24, "")
+        assert_true(res.is_err())
+
+    it "isolates per-pane env pairs across concurrent POSIX smux panes":
+        if sosix_platform() != "windows":
+            val session = "cs-pane-env-isolation-spec"
+            val val_a = "work 'alpha' $1;ok"
+            val val_b = "personal 'beta' $2;ok"
+            val p1_res = pane_spawn_at_env(
+                session,
+                "pane-a",
+                "/bin/sh",
+                ["-c", "printf 'A=%s\\nOTHER=%s\\n' \"$SUB_TAG\" \"${{OTHER_ONLY-unset}}\"; sleep 3"],
+                ["SUB_TAG=" + val_a],
+                80,
+                24,
+                ""
+            )
+            val p2_res = pane_spawn_at_env(
+                session,
+                "pane-b",
+                "/bin/sh",
+                ["-c", "printf 'B=%s\\nTERM=%s\\n' \"$SUB_TAG\" \"$TERM\"; sleep 3"],
+                ["SUB_TAG=" + val_b, "OTHER_ONLY=secret"],
+                80,
+                24,
+                ""
+            )
+            assert_true(p1_res.is_ok())
+            assert_true(p2_res.is_ok())
+            val p1 = p1_res.unwrap()
+            val p2 = p2_res.unwrap()
+            val out1 = _await_pane_text(session, p1.pane_id, "OTHER=unset")
+            val out2 = _await_pane_text(session, p2.pane_id, "TERM=xterm-256color")
+            expect(out1).to_contain("A=" + val_a)
+            expect(out1).to_contain("OTHER=unset")
+            expect(out2).to_contain("B=" + val_b)
+            expect(out2).to_contain("TERM=xterm-256color")
+            assert_true(pane_kill(session, p1.pane_id))
+            assert_true(pane_kill(session, p2.pane_id))
+            pane_cleanup_session(session)

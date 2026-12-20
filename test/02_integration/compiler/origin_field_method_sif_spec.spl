@@ -1,0 +1,45 @@
+"""
+## Purpose and audience
+Purpose: Struct-field and method/static origins travel fm_a -> fm_b -> fm_c
+through the transitive SIF origin graph read from disk (todo 951).
+Audience: compiler engineers maintaining robust-boundary origins.
+## Operator workflow
+Run with the test runner and read the per-scenario verdict lines.
+## Compatibility and limitations
+Aggregate taint model: a constructor with a foreign argument, or a field
+assigned a foreign value, makes reads of that aggregate's fields foreign.
+"""
+# @req: REQ-DIAG-POLICY-001
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.tools.lint.rules.origin_import_graph.{OriginModuleSummary, origin_import_summaries, origin_summary_of_source}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/origin_field_method"
+
+fn _origin_of(sums: [OriginModuleSummary], name: text) -> text:
+    for m in sums:
+        for f in m.fns:
+            if f.fn_name == name:
+                return f.return_origin
+    "<absent>"
+
+describe "field and method origins across a 3-module SIF chain":
+    it "wrapper-of-wrapper keeps the field origin":
+        step("Summaries for fm_c's imports, two hops deep")
+        val path = FIX_DIR + "/fm_c.spl"
+        val sums = origin_import_summaries(file_read(path), path)
+        expect(_origin_of(sums, "wrap_field")).to_equal("extern_return")
+        expect(_origin_of(sums, "wrap_static")).to_equal("extern_return")
+        expect(_origin_of(sums, "clean_field")).to_equal("")
+
+    it "the consumer's own functions inherit the origin":
+        step("Summarise fm_c against its transitive imports")
+        val path = FIX_DIR + "/fm_c.spl"
+        val sums = origin_import_summaries(file_read(path), path)
+        val fns = origin_summary_of_source(file_read(path), sums)
+        expect(fns[0].return_origin).to_equal("extern_return")
+        expect(fns[1].return_origin).to_equal("extern_return")
+        expect(fns[2].return_origin).to_equal("")
+        expect(fns[3].boundary_params.contains(0)).to_equal(true)

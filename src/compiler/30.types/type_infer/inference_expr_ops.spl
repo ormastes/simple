@@ -1,0 +1,381 @@
+# Expression Type Inference — Operator and Narrowing Helpers
+#
+# Split from inference_expr.spl. Contains:
+# - infer_binary_op: Binary operator type inference
+# - infer_unary_op: Unary operator type inference
+# - Flow-sensitive narrowing helper methods
+#
+# Part of the type_infer/inference split. See inference.spl for module overview.
+
+use compiler.types.type_infer.inference_control.*
+use compiler.hir.hir.*
+use compiler.frontend.core.lexer.*
+use compiler.types.dim_constraints.*
+use compiler.traits.traits.*
+use compiler.types.type_infer_types.*
+use compiler.semantics.narrowing.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.units.unit_ops.{
+    UnitOpVerdict, unit_op_verdict, unit_op_is_unit,
+    UNIT_OP_ADD, UNIT_OP_SUB, UNIT_OP_MUL, UNIT_OP_DIV, UNIT_OP_MOD, UNIT_OP_POW,
+    UNIT_OP_CMP, UNIT_OP_BIT, UNIT_OPERAND_INT, UNIT_OPERAND_FLOAT
+}
+
+impl HmInferContext:
+    me unit_gate_operand_name(ty: HirType) -> text:
+        """Matrix spelling of an operand: declared type name, "int"/"float"
+        for raw numerics, "" for anything the unit matrix ignores."""
+        match ty.kind:
+            case Int(_, _): UNIT_OPERAND_INT
+            case Float(_): UNIT_OPERAND_FLOAT
+            case Named(symbol, _):
+                if self.symbol_names.contains_key(symbol.id):
+                    self.symbol_names[symbol.id]
+                else:
+                    ""
+            case _: ""
+
+    me unit_gate_named_type(name: text, span: Span) -> Option<HirType>:
+        for id in self.symbol_names.keys():
+            if self.symbol_names[id] == name:
+                return Some(HirType(kind: HirTypeKind.Named(symbol: SymbolId(id: id), args: []), span: span))
+        None
+
+    me unit_gate_op_class(op: HirBinOp) -> text:
+        match op:
+            case Add: UNIT_OP_ADD
+            case Sub: UNIT_OP_SUB
+            case Mul: UNIT_OP_MUL
+            case Div: UNIT_OP_DIV
+            case Mod: UNIT_OP_MOD
+            case Pow: UNIT_OP_POW
+            case Eq | NotEq | Lt | LtEq | Gt | GtEq: UNIT_OP_CMP
+            case BitAnd | BitOr | BitXor | Shl | Shr: UNIT_OP_BIT
+            case _: ""
+
+    me unit_op_gate(op: HirBinOp, left: HirType, right: HirType, span: Span) -> Option<Result<HirType, TypeInferError>>:
+        """Unit operator gate, consulted BEFORE the numeric fallback.
+
+        Zero cost for raw numerics: the matrix is only asked when at least one
+        resolved operand is a Named type. Declared units get only the
+        operations their role approves (compiler.types.units.unit_ops); an
+        unapproved combination is SPL-UNIT-002. Non-unit Named types fall
+        through to the existing inference (NotUnit)."""
+        val cls = self.unit_gate_op_class(op)
+        if cls == "":
+            return None
+        val l = self.resolve(left)
+        val r = self.resolve(right)
+        val l_named = match l.kind:
+            case Named(_, _): true
+            case _: false
+        val r_named = match r.kind:
+            case Named(_, _): true
+            case _: false
+        if not l_named and not r_named:
+            return None
+        val ln = self.unit_gate_operand_name(l)
+        val rn = self.unit_gate_operand_name(r)
+        match unit_op_verdict(cls, ln, rn):
+            case NotUnit: None
+            case Deny(message): Some(Err(TypeInferError.Other(message: message, span: span)))
+            case Allow(result):
+                if result == "bool":
+                    return Some(Ok(HirType(kind: HirTypeKind.Bool, span: span)))
+                if not unit_op_is_unit(result):
+                    # U*U / U/U: the unit's underlying scalar type
+                    return Some(Ok(HirType(kind: HirType.named(result).kind, span: span)))
+                if result == ln:
+                    return Some(Ok(l))
+                if result == rn:
+                    return Some(Ok(r))
+                match self.unit_gate_named_type(result, span):
+                    case Some(t): Some(Ok(t))
+                    case None: Some(Err(TypeInferError.Undefined(name: result, span: span)))
+
+    me infer_binary_op(op: HirBinOp, left: HirType, right: HirType, span: Span) -> Result<HirType, TypeInferError>:
+        """Infer type of binary operation."""
+        match self.unit_op_gate(op, left, right, span):
+            case Some(verdict): return verdict
+            case None: pass
+        match op:
+            # Arithmetic: operands same type, return same type
+            case Add | Sub | Mul | Div | Mod | Pow:
+                val lk: HirType = self.resolve(left)
+                val rk: HirType = self.resolve(right)
+                match (lk.kind, rk.kind):
+                    case (HirTypeKind.Bool, _) | (_, HirTypeKind.Bool):
+                        return Err(TypeInferError.Other(
+                            message: "arithmetic is not defined for bool operands", span: span))
+                    case _: pass
+                # Only `+` concatenates text; -, *, /, %, ** on text are type errors.
+                if op != HirBinOp.Add:
+                    match lk.kind:
+                        case HirTypeKind.Str:
+                            return Err(TypeInferError.Other(
+                                message: "operator is not defined for text operands (only '+' concatenates)",
+                                span: span))
+                        case _: pass
+                match self.unify(left, right):
+                    case Err(e): Err(e)
+                    case _: Ok(self.resolve(left))
+
+            # Comparison: operands same type, return bool
+            case Eq | NotEq | Lt | LtEq | Gt | GtEq:
+                match self.unify(left, right):
+                    case Err(e): Err(e)
+                    case _: Ok(HirType(kind: HirTypeKind.Bool, span: span))
+
+            # Logical: operands bool, return bool
+            case And | Or:
+                val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
+                match self.unify(left, bool_ty):
+                    case Err(e): return Err(e)
+                    case _: pass
+                match self.unify(right, bool_ty):
+                    case Err(e): Err(e)
+                    case _: Ok(bool_ty)
+
+            # Bitwise: operands int, return int
+            case BitAnd | BitOr | BitXor | Shl | Shr:
+                val int_ty = HirType(kind: HirTypeKind.Int(64, true), span: span)
+                match self.unify(left, int_ty):
+                    case Err(e): return Err(e)
+                    case _: pass
+                match self.unify(right, int_ty):
+                    case Err(e): Err(e)
+                    case _: Ok(int_ty)
+
+            # Pipeline: x |> f becomes f(x)
+            # Left operand is value, right operand is function
+            case PipeForward:
+                self.infer_pipe_forward(left, right, span)
+
+            # Composition: f >> g means \x -> g(f(x))
+            # Both operands are functions
+            case Compose:
+                self.infer_compose(left, right, span)
+
+            # Backward composition: f << g means \x -> f(g(x))
+            case ComposeBack:
+                self.infer_compose(right, left, span)
+
+            # Parallel: a // b runs both and combines results
+            case Parallel:
+                self.infer_parallel(left, right, span)
+
+            # Layer connection: l1 ~> l2 composes layers with dimension checking
+            case LayerConnect:
+                self.infer_layer_connect(left, right, span)
+
+            # Matrix multiplication
+            case MatMul:
+                self.infer_matmul(left, right, span)
+
+            # Broadcast operations
+            case BroadcastAdd | BroadcastSub | BroadcastMul | BroadcastDiv | BroadcastPow:
+                self.infer_broadcast_op(left, right, span)
+
+            case _:
+                Err(TypeInferError.Other(message: "unsupported binary operator: {op}", span: span))
+
+    # =========================================================================
+    # Optional-vs-Bare Equality (E1003)
+    # =========================================================================
+    # Mirrors the seed's reject_option_vs_bare_eq (hir/lower/expr/operators.rs,
+    # owner decision 2026-12-09): comparing `T?` with a bare `T` of the same
+    # scalar class is a type error, not an implicit unwrap. Option-vs-Option
+    # (`opt == Some(v)`, `opt == None`, `a == b` with both `T?`), `??` defaults,
+    # `.is_some()` / `.is_none()`, unknown types, and `x.? == true/false` (the
+    # 2026-11-09 nil-safe presence test) stay legal.
+    # Bug: doc/08_tracking/bug/seed_option_equality_unwraps_inconsistently_2026-12-09.md
+
+    fn option_eq_scalar_class(ty: HirType) -> i64:
+        """Scalar class of a resolved type for the Optional-vs-bare rule
+        (0=int, 1=float, 2=bool, 3=text, 4=char; -1 for anything else)."""
+        match ty.kind:
+            case HirTypeKind.Int(_, _): 0
+            case HirTypeKind.Float(_): 1
+            case HirTypeKind.Bool: 2
+            case HirTypeKind.Str: 3
+            case HirTypeKind.Char: 4
+            case _: -1
+
+    fn is_some_constructor_expr(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.Call(callee, args, _):
+                if args.len() != 1:
+                    return false
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, name): name == "Some"
+                    case _: false
+            case _: false
+
+    fn is_bare_literal_expr(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_):
+                true
+            case _: false
+
+    me is_exists_check_value(expr: HirExpr) -> bool:
+        """`x.?` in value position or an immutable local bound directly to one."""
+        match expr.kind:
+            case HirExprKind.ExistsCheck(_): true
+            case HirExprKind.Var(sym): self.exists_check_locals.contains_key(sym.id)
+            case HirExprKind.NamedVar(sym, _): self.exists_check_locals.contains_key(sym.id)
+            case _: false
+
+    fn option_vs_bare_operand_label(expr: HirExpr) -> text:
+        """Short ` (`name`)` suffix naming the Optional operand in diagnostics."""
+        match expr.kind:
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, name): " (`{name}`)"
+                    case _: ""
+            case HirExprKind.MethodCall(_, method, _, _): " (`{method}`)"
+            case HirExprKind.NamedVar(_, name): " (`{name}`)"
+            case HirExprKind.Var(sym):
+                if self.symbol_names.contains_key(sym.id):
+                    val name = self.symbol_names[sym.id]
+                    " (`{name}`)"
+                else:
+                    ""
+            case HirExprKind.Index(_, _): " (`[..]`)"
+            case _: ""
+
+    me reject_exists_check_vs_non_bool(other_ty: HirType, anchor: Span) -> bool:
+        val resolved = self.resolve(other_ty)
+        val cls = self.option_eq_scalar_class(resolved)
+        if cls < 0 or cls == 2:
+            return false
+        val got = self.nil_compare_type_name(resolved)
+        self.error(TypeInferError.Other(
+            "error[E1003] type mismatch: cannot compare an optional `.?` result with a bare `{got}`; only `x.? == true/false` is a presence test: unwrap with `?? <default>` or test presence with `.is_some()` / `.is_none()`",
+            anchor))
+        true
+
+    me option_vs_bare_pair_check(opt_expr: HirExpr, opt_ty: HirType, bare_expr: HirExpr, bare_ty: HirType, anchor: Span) -> bool:
+        val resolved_opt = self.resolve(opt_ty)
+        val resolved_bare = self.resolve(bare_ty)
+        if self.option_eq_scalar_class(resolved_bare) < 0:
+            return false
+        if self.is_some_constructor_expr(bare_expr):
+            return false
+        var payload_opt: HirType? = None
+        match resolved_opt.kind:
+            case HirTypeKind.Optional(inner):
+                payload_opt = Some(inner)
+            case HirTypeKind.Named(sym, args):
+                if args.len() == 1 and self.symbol_names.contains_key(sym.id):
+                    if self.symbol_names[sym.id] == "Option":
+                        payload_opt = Some(args[0])
+            case _: pass
+        if not payload_opt.?:
+            return false
+        # A `Some(..)` constructor is only judged against a literal: list/dict
+        # `last()`/`get()` results may be typed as their bare payload, so
+        # `xs.last() != Some("..")` must stay legal.
+        if self.is_some_constructor_expr(opt_expr) and not self.is_bare_literal_expr(bare_expr):
+            return false
+        val payload = self.resolve(payload_opt.unwrap())
+        if self.option_eq_scalar_class(payload) != self.option_eq_scalar_class(resolved_bare):
+            return false
+        val want = self.nil_compare_type_name(payload)
+        val got = self.nil_compare_type_name(resolved_bare)
+        val label = self.option_vs_bare_operand_label(opt_expr)
+        self.error(TypeInferError.Other(
+            "error[E1003] type mismatch: cannot compare an optional `{want}?`{label} with a bare `{got}`; an Optional is not its payload: compare with `Some(v)`, unwrap with `?? <default>`, or test presence with `.is_some()` / `.is_none()`",
+            anchor))
+        true
+
+    me option_vs_bare_eq_check(op: HirBinOp, left: HirExpr, right: HirExpr, left_ty: HirType, right_ty: HirType, span: Span) -> bool:
+        """True when the equality comparison was handled here (either exempted
+        as `x.? == bool` or reported as E1003); false to run ordinary unify."""
+        match op:
+            case HirBinOp.Eq | HirBinOp.NotEq: pass
+            case _: return false
+        val anchor = self.compare_anchor(span, left, right)
+        if self.is_exists_check_value(left):
+            if self.reject_exists_check_vs_non_bool(right_ty, anchor):
+                return true
+            if self.option_eq_scalar_class(self.resolve(right_ty)) == 2:
+                return true
+        if self.is_exists_check_value(right):
+            if self.reject_exists_check_vs_non_bool(left_ty, anchor):
+                return true
+            if self.option_eq_scalar_class(self.resolve(left_ty)) == 2:
+                return true
+        if self.option_vs_bare_pair_check(left, left_ty, right, right_ty, anchor):
+            return true
+        self.option_vs_bare_pair_check(right, right_ty, left, left_ty, anchor)
+
+    me infer_unary_op(op: HirUnaryOp, operand: HirType, span: Span) -> Result<HirType, TypeInferError>:
+        """Infer type of unary operation."""
+        match op:
+            case Neg:
+                Ok(operand)
+            case Not:
+                Ok(HirType(kind: HirTypeKind.Bool, span: span))
+            case BitNot:
+                Ok(operand)
+            case Ref:
+                Ok(HirType(kind: HirTypeKind.Ref(operand, false), span: span))
+            case RefMut:
+                Ok(HirType(kind: HirTypeKind.Ref(operand, true), span: span))
+            case Deref:
+                val resolved = self.resolve(operand)
+                match resolved.kind:
+                    case Ref(inner, _) | Ptr(inner, _):
+                        Ok(inner)
+                    case Unique(inner) | Shared(inner):
+                        Ok(inner)
+                    case Int(_, _) | Float(_) | Bool | Str | Char | Unit:
+                        Err(TypeInferError.Other(
+                            message: "cannot dereference non-pointer operand of type '{resolved.kind}'",
+                            span: span))
+                    case _:
+                        Ok(self.fresh_var(span))
+            case _:
+                Ok(operand)
+
+    # =========================================================================
+    # Flow-Sensitive Narrowing Helpers
+    # =========================================================================
+
+    me _lookup_symbol_type(sym_id: i64) -> HirType?:
+        """Look up the current type of a symbol by ID for narrowing analysis.
+
+        Used as the type_lookup callback for analyze_condition.
+        Checks the type environment using the symbol ID as text key.
+        """
+        val name = sym_id.to_text()
+        if self.env.contains_key(name):
+            val scheme: TypeScheme = self.env[name]
+            Some(scheme.ty)
+        else:
+            None
+
+    me _analyze_if_condition(cond: HirExpr) -> [NarrowingFact]:
+        analyze_condition_with_nil_policy(
+            cond,
+            fn(sym_id: i64) -> HirType?: self._lookup_symbol_type(sym_id),
+            fn(sym_id: i64) -> bool: self.if_val_locals.contains_key(sym_id) or self.exists_check_locals.contains_key(sym_id)
+        )
+
+    me _add_immutable_facts(facts: [NarrowingFact]):
+        """Add narrowing facts to the current scope, filtering out mutable symbols.
+
+        Only facts for immutable (val) bindings are added, since mutable (var)
+        bindings could be reassigned between the check and use, invalidating
+        the narrowing.
+        """
+        var i = 0
+        while i < facts.len():
+            val fact: NarrowingFact = facts[i]
+            if self.mutable_symbols.contains_key(fact.symbol_id) and self.mutable_symbols[fact.symbol_id]:
+                # Skip mutable symbols -- narrowing is unsound for var bindings
+                pass
+            else:
+                # Immutable or unknown (default to allowing narrowing)
+                self.narrowing.add_fact(fact)
+            i = i + 1

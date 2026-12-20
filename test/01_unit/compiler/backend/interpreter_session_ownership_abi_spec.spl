@@ -1,0 +1,45 @@
+use std.spec.{describe, it, expect, fail}
+use compiler.backend.backend_types.{Value, backend_value_option_v1}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.hir.hir_lowering._Items.bootstrap_hir_store.{bootstrap_hir_store_runtime}
+
+val TRANSIENT_OWNER = "lib.nogc_async_mut.sffi.transient"
+
+fn expect_ownership_value(name: text, args: [Value], value: Value):
+    match interpreter_run_abi(name, TRANSIENT_OWNER, true, args, []):
+        case Some(Ok(actual)): expect(actual).to_equal(value)
+        case Some(Err(error)): fail("{name}: {error.message}")
+        case None: fail("unbound extern {name}")
+
+fn expect_ownership_arity_error(name: text, args: [Value]):
+    match interpreter_run_abi(name, TRANSIENT_OWNER, true, args, []):
+        case Some(Err(error)): expect(error.message).to_contain("{name} takes")
+        case _: fail("expected an arity error for {name}")
+
+describe "backend interpreter inactive ownership ABI":
+    it "reports no session and refuses allocator and share-window transitions":
+        expect_ownership_value("rt_session_heap_id", [], Value.Int(0))
+        for name in ["rt_session_alloc_begin", "rt_session_alloc_end",
+                "rt_transient_heap_promote_share_begin", "rt_transient_heap_promote_share_end"]:
+            expect_ownership_value(name, [], Value.Bool(false))
+            expect_ownership_arity_error(name, [Value.Int(1)])
+        expect_ownership_arity_error("rt_session_heap_id", [Value.Int(1)])
+
+    it "refuses adoption and frees no interpreter-owned enum box":
+        val owned = backend_value_option_v1(Some(Value.String("retained")))
+        expect_ownership_value("rt_transient_heap_adopt", [Value.Array([owned])], Value.Bool(false))
+        expect_ownership_value("rt_transient_heap_adopt", [Value.Nil], Value.Bool(false))
+        expect_ownership_value("rt_enum_box_free", [owned], Value.Int(0))
+        expect_ownership_arity_error("rt_transient_heap_adopt", [])
+        expect_ownership_arity_error("rt_enum_box_free", [Value.Nil, owned])
+        expect(interpreter_run_abi("rt_session_heap_id", TRANSIENT_OWNER, false, [], []).is_none()).to_equal(true)
+
+    it "keeps the HIR row on the existing no-session append path":
+        val session = interpreter_run_abi("rt_session_heap_id", TRANSIENT_OWNER, true, [], []).unwrap().unwrap()
+        var store = bootstrap_hir_store_runtime()
+        store.session_on = session.as_int() != 0
+        store.add("retained", true, [], [], [], [], [], [])
+        expect(store.has_pending).to_equal(false)
+        expect(store.committed_count).to_equal(1)
+        expect(store.names).to_equal(["retained"])
+        expect(store.entry_index).to_equal(0)

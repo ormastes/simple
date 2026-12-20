@@ -1,0 +1,252 @@
+# Pure detached signing for an independently approved, exact unsigned export.
+# Public structs are forgeable data, NOT proof of admission or authorization.
+# The caller must obtain scope and role seeds from its protected review/key
+# authority, bind current state by durable CAS, and control publication. This
+# module performs no provisioning, I/O, deployment, or trust-root discovery.
+# Seeds are borrowed and never returned; the caller owns their secure lifetime
+# and zeroization. Neither this module nor the pure signer promises to wipe the
+# caller's arrays. Never construct scope from untrusted export fields alone.
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.register.{validate_registration_registry_id}
+use app.pkg.registry_policy.{decode_package_registry_policy}
+use app.pkg.registry_release_shard.{_bind_release_shard_catalog, registry_release_shard_key, package_release_archive_endpoint}
+use app.pkg.registry_snapshot.{PackageSnapshotTrust, PackageShardRequest,
+    _bind_package_snapshot, bind_package_snapshot_shard}
+use app.pkg.registry_snapshot_export.{PackageSnapshotSigningRole, PackageSnapshotSigningRequest,
+    PackageUnsignedRegistryObject, PackageUnsignedSnapshotExport, _snapshot_export_variant_key}
+use app.pkg.registry_version.{parse_registry_version}
+use app.pkg.release_sidecar.{decode_package_release_sidecar}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
+
+# reason: exact reviewed generation/revision and UTC Unix seconds are protocol and freshness inputs, not inferred ambient authority
+@allow(primitive_api)
+pub struct PackageSnapshotSigningScope:
+    registry: text
+    generation: i64
+    policy_revision: i64
+    now_unix_seconds: i64
+    snapshot_sha256: text
+    denial_content_sha256: text
+    snapshot_public_key: [u8]
+    release_shard_public_key: [u8]
+
+pub struct PackageSnapshotRoleSeeds:
+    snapshot_seed: [u8]
+    release_shard_seed: [u8]
+
+pub struct PackageSnapshotDetachedSignature:
+    role: PackageSnapshotSigningRole
+    object_path: text
+    object_sha256: text
+    signature_path: text
+    public_key: [u8]
+    bytes: [u8]
+
+pub struct PackageSnapshotDetachedSignatures:
+    registry: text
+    snapshot_sha256: text
+    denial_content_sha256: text
+    signatures: [PackageSnapshotDetachedSignature]
+
+pub fn sign_package_snapshot_export(unsigned: PackageUnsignedSnapshotExport, scope: PackageSnapshotSigningScope,
+        seeds: PackageSnapshotRoleSeeds) -> Result<PackageSnapshotDetachedSignatures, text>:
+    """Sign exact reviewed bytes only after full object/request/key preflight; return no secrets."""
+    if seeds.snapshot_seed.len() != 32 or seeds.release_shard_seed.len() != 32:
+        return Err("Registry signing requires explicit 32-byte seeds for both roles")
+    val requests = _preflight_snapshot_signing(unsigned, scope)?
+    # Derive both role keys before producing any signature. The request's own
+    # expected key is not an authorization source and cannot select a seed.
+    val snapshot_key = ed25519_pubkey(seeds.snapshot_seed)
+    val shard_key = ed25519_pubkey(seeds.release_shard_seed)
+    if (not _signing_bytes_equal(snapshot_key, scope.snapshot_public_key) or
+            not _signing_bytes_equal(shard_key, scope.release_shard_public_key)):
+        return Err("Registry signing seed does not match its independently scoped public key")
+    var signatures: [PackageSnapshotDetachedSignature] = []
+    for request in requests:
+        val seed = match request.role:
+            case PackageSnapshotSigningRole.Snapshot: seeds.snapshot_seed
+            case PackageSnapshotSigningRole.ReleaseShard: seeds.release_shard_seed
+        val key = match request.role:
+            case PackageSnapshotSigningRole.Snapshot: snapshot_key
+            case PackageSnapshotSigningRole.ReleaseShard: shard_key
+        val signature = pure_ed25519_sign(seed, key, request.object.bytes)
+        if signature.len() != 64 or not pure_ed25519_verify(key, request.object.bytes, signature):
+            return Err("Registry detached signature failed verification against its exact object bytes")
+        signatures.push(PackageSnapshotDetachedSignature(role: request.role, object_path: request.object.relative_path,
+            object_sha256: request.object.sha256, signature_path: request.signature_path, public_key: key, bytes: signature))
+    Ok(PackageSnapshotDetachedSignatures(registry: scope.registry, snapshot_sha256: scope.snapshot_sha256,
+        denial_content_sha256: scope.denial_content_sha256, signatures: signatures))
+
+fn _preflight_snapshot_signing(unsigned: PackageUnsignedSnapshotExport,
+        scope: PackageSnapshotSigningScope) -> Result<[PackageSnapshotSigningRequest], text>:
+    validate_registration_registry_id(scope.registry)?
+    if scope.generation < 1 or scope.policy_revision < 1 or scope.now_unix_seconds <= 0:
+        return Err("Registry signing requires exact reviewed counters and an explicit valid clock")
+    if not sha256_lower_hex_valid(scope.snapshot_sha256) or not sha256_lower_hex_valid(scope.denial_content_sha256):
+        return Err("Registry signing scope requires exact reviewed snapshot and denial-content SHA-256")
+    if (scope.snapshot_public_key.len() != 32 or scope.release_shard_public_key.len() != 32 or
+            _signing_bytes_equal(scope.snapshot_public_key, scope.release_shard_public_key)):
+        return Err("Registry signing requires distinct explicit expected public keys for both roles")
+    if unsigned.snapshot.sha256 != scope.snapshot_sha256 or unsigned.denial_content_sha256 != scope.denial_content_sha256:
+        return Err("Unsigned registry export does not match the independently reviewed signing scope")
+    _require_signing_object(unsigned.snapshot, "snapshot.sdn")?
+    if unsigned.objects.len() > 769 or unsigned.signing_requests.len() > 257:
+        return Err("Registry signing exceeds the export object or signing-request count limit")
+    var objects: Dict<text, PackageUnsignedRegistryObject> = {}
+    var retained = unsigned.snapshot.bytes.len()
+    for object in unsigned.objects:
+        _require_signing_object(object, "objects/sha256/" + object.sha256 + ".sdn")?
+        if objects.contains_key(object.sha256):
+            return Err("Registry signing export contains duplicate metadata objects")
+        objects[object.sha256] = object
+        retained = retained + object.bytes.len()
+        if retained > 16777216:
+            return Err("Registry signing export exceeds the 16 MiB metadata budget")
+    val trust = PackageSnapshotTrust(registry: scope.registry, snapshot_key: scope.snapshot_public_key,
+        release_shard_key: scope.release_shard_public_key, now_unix_seconds: scope.now_unix_seconds,
+        minimum_generation: scope.generation, previous_sha256: Some(scope.snapshot_sha256), minimum_policy_revision: scope.policy_revision)
+    # Field binding before signing is structural validation, NOT signature
+    # authentication. The separately supplied exact root digest anchors these
+    # preflight reads; neither this reference nor caller authority is returned.
+    val snapshot_record = _signing_document(unsigned.snapshot, 8)?
+    val snapshot = _bind_package_snapshot(snapshot_record, unsigned.snapshot.sha256, trust)?
+    if snapshot.generation != scope.generation or snapshot.policy_revision != scope.policy_revision:
+        return Err("Registry signing scope counters differ from the exact snapshot")
+    var reachable: Dict<text, text> = {}
+    val policy_object = _signing_bound_object(objects, snapshot.policy_sha256)?
+    decode_package_registry_policy(policy_object.bytes, snapshot)?
+    val policy_record = _signing_document(policy_object, 8)?
+    val denials = match policy_record.get("install_denials"):
+        case Some(value): value
+        case None: return Err("Registry signing policy is missing its denial-content projection")
+    val denial_digest = package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(denials) + "\n"))?
+    if denial_digest != scope.denial_content_sha256:
+        return Err("Registry signing policy differs from the reviewed denial-content digest")
+    reachable[snapshot.policy_sha256] = "policy"
+    val shards = match snapshot.shards:
+        case SdnValue.Dict(fields): fields
+        case _: return Err("Registry signing snapshot requires a shard mapping")
+    if shards.len() > 256:
+        return Err("Registry signing snapshot exceeds its shard count limit")
+    var expected: Dict<text, PackageSnapshotSigningRequest> = {}
+    expected["snapshot.ed25519"] = PackageSnapshotSigningRequest(role: PackageSnapshotSigningRole.Snapshot,
+        expected_public_key: scope.snapshot_public_key, object: unsigned.snapshot, signature_path: "snapshot.ed25519")
+    var release_identities: Dict<text, text> = {}
+    for shard in sdn_canonical_key_order(shards.keys()):
+        _require_signing_shard_name(shard)?
+        val request = PackageShardRequest(shard: shard, minimum_generation: 0, previous_sha256: None)
+        val shard_trust = bind_package_snapshot_shard(snapshot, request)?
+        val object = _signing_bound_object(objects, shard_trust.expected_sha256)?
+        val record = _signing_document(object, 10)?
+        val catalog = _bind_release_shard_catalog(record, object.sha256, shard_trust)?
+        reachable[object.sha256] = "shard"
+        if catalog.releases.len() == 0:
+            return Err("Registry signing export contains an empty release shard")
+        for release in catalog.releases:
+            if release_identities.len() >= 512:
+                return Err("Registry signing export exceeds its total release count limit")
+            val identity = release.sidecar.identity
+            parse_registry_version(identity.version)?
+            val expected_shard = registry_release_shard_key(identity.name)?
+            if expected_shard != shard:
+                return Err("Registry signing release is assigned to a different package-name shard")
+            val identity_key = identity.name + "@" + identity.version
+            if release_identities.contains_key(identity_key):
+                return Err("Registry signing export contains duplicate or conflicting release identities")
+            release_identities[identity_key] = ""
+            val sidecar_object = _signing_bound_object(objects, release.sidecar.sha256)?
+            val sidecar = decode_package_release_sidecar(sidecar_object.bytes, release.sidecar)?
+            reachable[sidecar_object.sha256] = "sidecar"
+            val location_fields = match release.locations:
+                case Some(SdnValue.Dict(fields)): fields
+                case _: return Err("Registry signing release requires an artifact location mapping")
+            if location_fields.len() != sidecar.artifacts.candidates.len():
+                return Err("Registry signing release location set differs from its artifacts")
+            var variants: Dict<text, text> = {}
+            for candidate in sidecar.artifacts.candidates:
+                val variant = _snapshot_export_variant_key(candidate.variant)
+                if variants.contains_key(variant):
+                    return Err("Registry signing sidecar contains conflicting artifact variants")
+                variants[variant] = candidate.sha256
+                val selection = PackageArchiveSelection(identity: identity, sidecar_sha256: release.sidecar.sha256, artifact: candidate)
+                val endpoint = package_release_archive_endpoint(release, selection)?
+                # Pure URL parsing only; this address is never dialed or exported.
+                bounded_http_target_v1(endpoint, "127.0.0.1", false)?
+        val signature_path = "objects/sha256/" + object.sha256 + ".ed25519"
+        if expected.contains_key(signature_path):
+            return Err("Registry signing export aliases several shards to one signing object")
+        expected[signature_path] = PackageSnapshotSigningRequest(role: PackageSnapshotSigningRole.ReleaseShard,
+            expected_public_key: scope.release_shard_public_key, object: object, signature_path: signature_path)
+    if reachable.len() != objects.len():
+        return Err("Registry signing export contains metadata not reachable from the reviewed snapshot")
+    return _match_signing_requests(unsigned.signing_requests, expected)
+
+fn _match_signing_requests(requests: [PackageSnapshotSigningRequest],
+        expected: Dict<text, PackageSnapshotSigningRequest>) -> Result<[PackageSnapshotSigningRequest], text>:
+    if requests.len() != expected.len():
+        return Err("Registry signing request set is incomplete or contains extra requests")
+    var seen: Dict<text, text> = {}
+    for request in requests:
+        if seen.contains_key(request.signature_path) or not expected.contains_key(request.signature_path):
+            return Err("Registry signing request has a duplicate or unapproved signature path")
+        val approved = expected[request.signature_path]
+        if request.role != approved.role or not _signing_bytes_equal(request.expected_public_key, approved.expected_public_key):
+            return Err("Registry signing request attempts to substitute its scoped signing role or key")
+        if request.object.relative_path != approved.object.relative_path or request.object.sha256 != approved.object.sha256:
+            return Err("Registry signing request belongs to a different metadata object")
+        if not _signing_bytes_equal(request.object.bytes, approved.object.bytes):
+            return Err("Registry signing request bytes differ from the reviewed object")
+        seen[request.signature_path] = ""
+    var ordered: [PackageSnapshotSigningRequest] = []
+    for path in sdn_canonical_key_order(expected.keys()):
+        ordered.push(expected[path])
+    Ok(ordered)
+
+fn _require_signing_object(object: PackageUnsignedRegistryObject, path: text) -> Result<(), text>:
+    if object.relative_path != path or not sha256_lower_hex_valid(object.sha256):
+        return Err("Registry signing object requires its fixed path and lowercase SHA-256")
+    if object.bytes.len() == 0 or object.bytes.len() > 1048576:
+        return Err("Registry signing metadata object exceeds the client byte limit or is empty")
+    val digest = package_bytes_sha256(object.bytes)?
+    if digest != object.sha256:
+        return Err("Registry signing object bytes differ from their declared SHA-256")
+    Ok(())
+
+fn _signing_bound_object(objects: Dict<text, PackageUnsignedRegistryObject>, digest: text) -> Result<PackageUnsignedRegistryObject, text>:
+    if not sha256_lower_hex_valid(digest) or not objects.contains_key(digest):
+        return Err("Registry signing export is missing a referenced metadata object")
+    Ok(objects[digest])
+
+fn _signing_document(object: PackageUnsignedRegistryObject, depth: i64) -> Result<SdnValue, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: depth, max_nodes: 32768,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(object.bytes, limits):
+        case Ok(document): Ok(document.value)
+        case Err(issue): Err("Registry signing metadata violates the client parsing profile: " + issue.message)
+
+fn _require_signing_shard_name(shard: text) -> Result<(), text>:
+    if shard.byte_len() != 2:
+        return Err("Registry signing shard names require exactly two lowercase hex bytes")
+    for index in 0..2:
+        val ch = shard.byte_at(index)
+        if not ((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)):
+            return Err("Registry signing shard names require exactly two lowercase hex bytes")
+    Ok(())
+
+fn _signing_bytes_equal(left: [u8], right: [u8]) -> bool:
+    if left.len() != right.len():
+        return false
+    var index = 0
+    while index < left.len():
+        if left[index] != right[index]:
+            return false
+        index = index + 1
+    true

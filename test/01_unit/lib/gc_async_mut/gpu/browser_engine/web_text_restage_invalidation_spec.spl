@@ -1,0 +1,86 @@
+# @tag: web, renderer, text, font, engine2d
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
+#
+# A warm web frame draws every text run from the font renderer's staged-run
+# cache (`FontRenderer.staged_runs`) instead of staging it again. This pins the
+# other half: a page whose text, text color or layout changed draws the NEW
+# page, and going back draws the old one again. A stale run would repeat the
+# first page's glyphs.
+# Unit half: test/01_unit/lib/nogc_sync_mut/text_layout/staged_run_cache_spec.spl
+
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_with_engine2d_backend}
+
+val W = 900
+val H = 760
+# The one line of text sits in the top rows; nothing is drawn below it.
+val TEXT_ROWS = 120
+
+fn page(word: text, color: text, margin: text) -> text:
+    "<html><body style='margin:0;background:#ffffff'><p style='font:16px sans-serif;color:{color};margin:{margin}'>{word}</p></body></html>"
+
+fn render(word: text, color: text, margin: text) -> [u32]:
+    simple_web_render_html_to_pixels_with_engine2d_backend(page(word, color, margin), W, H, "cpu_simd")
+
+# Pixels of the text rows that differ between two frames.
+fn text_diff(a: [u32], b: [u32]) -> i64:
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < TEXT_ROWS * W:
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+# Text-row pixels that are clearly red: the ink of a `#cc0000` run.
+fn red_ink(px: [u32]) -> i64:
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < TEXT_ROWS * W:
+        val r = (px[i] >> 16) & 0xffu32
+        val g = (px[i] >> 8) & 0xffu32
+        if r > 0xa0u32 and g < 0x60u32:
+            n = n + 1
+        i = i + 1
+    n
+
+describe "a web page drawn again":
+    it "AC-1: an unchanged page draws the same pixels on the warm frame":
+        val cold = render("Hamburgefonstiv", "#000000", "8px")
+        val warm = render("Hamburgefonstiv", "#000000", "8px")
+        expect(cold.len()).to_equal(W * H)
+        expect(text_diff(cold, warm)).to_equal(0)
+
+    it "AC-2: changed text draws the new text, and the old text again after":
+        val first = render("Hamburgefonstiv", "#000000", "8px")
+        step("only the last letter changes: a stale run would draw 'v' again")
+        val changed = render("Hamburgefonstix", "#000000", "8px")
+        expect(text_diff(first, changed)).to_be_greater_than(0)
+        expect(text_diff(changed, render("Hamburgefonstix", "#000000", "8px"))).to_equal(0)
+        expect(text_diff(first, render("Hamburgefonstiv", "#000000", "8px"))).to_equal(0)
+
+    it "AC-3: a changed text color draws the new color":
+        val black = render("Hamburgefonstiv", "#000000", "8px")
+        step("black LCD text has a few red fringe pixels; a red run is red all over")
+        val red = render("Hamburgefonstiv", "#cc0000", "8px")
+        expect(red_ink(red)).to_be_greater_than(red_ink(black) * 4 + 50)
+        expect(text_diff(black, render("Hamburgefonstiv", "#000000", "8px"))).to_equal(0)
+
+    it "AC-4: a changed layout draws the run at its new place":
+        val near = render("Hamburgefonstiv", "#000000", "8px")
+        val far = render("Hamburgefonstiv", "#000000", "8px 8px 8px 300px")
+        step("the same glyphs, 292 px to the right")
+        var moved: i64 = 0
+        var mismatched: i64 = 0
+        var y: i64 = 0
+        while y < TEXT_ROWS:
+            var x: i64 = 0
+            while x < W - 292:
+                if near[y * W + x] != 0xffffffffu32:
+                    moved = moved + 1
+                    if far[y * W + x + 292] != near[y * W + x]:
+                        mismatched = mismatched + 1
+                x = x + 1
+            y = y + 1
+        expect(moved).to_be_greater_than(0)
+        expect(mismatched).to_equal(0)

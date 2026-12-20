@@ -1,0 +1,46 @@
+# Prevention for doc/08_tracking/bug/string_literal_nested_json_drops_closing_brace_silently_2026-11-12.md
+# Nested JSON closers in test fixtures are appended one at a time from a
+# constant so no `}}` ever appears inside a literal; the result must parse
+# strictly and serialize back to the intended bytes.
+use std.spec
+use std.spec.step
+use std.common.string_core.{str_len}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_field}
+
+val CLOSE = "}"
+
+describe "nested JSON built by closer concatenation":
+    it "parses strictly and keeps every closing brace":
+        step("build a two-level nested params/arguments/path object with one closer per append")
+        val wire = "{\"params\":{\"arguments\":{\"path\":\"a.spl\"}" + CLOSE + CLOSE
+        expect(str_len(wire)).to_equal(41)
+        val parsed = json_parse_value_strict(wire).unwrap()
+        val path = json_value_field(json_value_field(json_value_field(parsed, "params"), "arguments"), "path")
+        expect(path).to_equal(JsonValue.Str("a.spl"))
+
+    it "builds an empty nested object without relying on a literal }}":
+        step("append the inner and outer closers separately")
+        val wire = "{\"params\":{" + CLOSE + CLOSE
+        expect(str_len(wire)).to_equal(13)
+        expect(json_parse_value_strict(wire).is_ok()).to_equal(true)
+
+# Language contract (doc/07_guide/quick_reference/syntax_quick_reference.md:
+# "Use `{{`/`}}` for literal braces"): in a double-quoted literal `}}` is the
+# escape for ONE `}`, so a nested-JSON fixture written as a plain literal loses a
+# closer. Seen in test/03_system/gui/editor_controller_spec.spl call-hierarchy
+# fixtures (doc/08_tracking/bug/editor_controller_call_hierarchy_spec_json_brace_collapse_2026-12-08.md).
+# Triple-quoted text is raw: braces are kept verbatim.
+describe "nested JSON fixtures and the `}}` escape":
+    it "collapses `}}` to one `}` in a double-quoted literal (documented escape)":
+        step("a plain literal ending in `}}` keeps only one closer")
+        val collapsed = "{\"p\":{\"x\":1}}"
+        expect(str_len(collapsed)).to_equal(12)
+        expect(json_parse_value_strict(collapsed).is_ok()).to_equal(false)
+
+    it "keeps every closer in a triple-quoted fixture concatenated with a variable":
+        step("a raw triple-quoted segment around an interpolated path parses strictly")
+        val path = "/tmp/a.spl"
+        val wire = """[{"uri":"file://""" + path + """","range":{"start":{"line":0}}}]"""
+        expect(str_len(wire)).to_equal(58)
+        val parsed = json_parse_value_strict(wire)
+        expect(parsed.is_ok()).to_equal(true)

@@ -1,0 +1,404 @@
+#![allow(primitive_api)] # CLI acceptance/verify/close handlers expose exit status (i64) and formatting toggles.
+# `simple tracking` acceptance, verify, and close subcommands.
+
+use std.convert.{try_parse_int}
+use std.database.bug.{Bug, BugStatus, bug_shard_dir}
+use std.nogc_sync_mut.database.core.{SdnTable}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingSelectorDim, TrackingScopeSelector,
+    tracking_kind_to_text, tracking_kind_parse,
+    tracking_selector_normalize_value,
+    tracking_scope_selector_columns, tracking_acceptance_columns,
+    tracking_receipt_columns, tracking_disposition_columns
+}
+use std.common.database.tracking_policy_v2.{
+    TrackingDispositionKind, TrackingAcceptanceCriterion,
+    TrackingAcceptanceReceipt, TrackingDispositionRecord,
+    tracking_acceptance_policy_parse, tracking_receipt_outcome_parse,
+    tracking_receipt_outcome_to_text, tracking_disposition_parse,
+    tracking_disposition_to_text, tracking_verdict_to_text,
+    tracking_verdict_is_allowed, tracking_policy_evaluate_acceptance
+}
+use std.nogc_sync_mut.database.tracking_v2_tables.{
+    v2_id_col, v2_table_name,
+    selector_to_row, receipt_to_row, disposition_to_row,
+    upsert_selectors_in_sdn, upsert_acceptance_in_sdn,
+    append_receipt_in_sdn, upsert_disposition_in_sdn
+}
+use std.nogc_sync_mut.database.tracking_classification.{
+    batch_write_side_tables_preserving_bytes
+}
+use app.tracking.cli_common.{
+    TrkItem, TrkLoadedTracker,
+    trk_lbrace, trk_rbrace, trk_json_str,
+    trk_parse_flag, trk_has_flag, trk_positional_args,
+    trk_resolve_paths, trk_path_for_kind, trk_primary_tables,
+    trk_load_tracker, trk_today_or_arg
+}
+use app.tracking.cli_status_patch.{trk_patch_primary_status_preserving_bytes}
+
+fn _trk_vc_find_item(loaded: TrkLoadedTracker, item_id: text) -> TrkItem?:
+    for item in loaded.items:
+        if item.id == item_id:
+            return Some(item)
+    None
+
+fn _trk_vc_parse_tracker_and_id(args: [text], cmd_name: text) -> Result<(TrackingKind, text), text>:
+    val pos = trk_positional_args(args)
+    val t_flag = trk_parse_flag(args, "tracker", "")
+    val id_flag = trk_parse_flag(args, "id", "")
+    val t_raw = if t_flag != "": t_flag elif pos.len() >= 2: pos[1] else: ""
+    val id_raw = if id_flag != "": id_flag elif t_flag != "" and pos.len() >= 2: pos[1] elif pos.len() >= 3: pos[2] else: ""
+    if t_raw == "" or id_raw == "":
+        return Err("usage: simple tracking {cmd_name} <tracker> <id> ...")
+    val kind = match tracking_kind_parse(t_raw):
+        Some(k): k
+        None: return Err("invalid tracker '{t_raw}'; expected bug|todo|feature|task")
+    Ok((kind, id_raw.trim()))
+
+fn _trk_vc_collect_route_selectors(args: [text], item_id: text, group_id: text) -> Result<[TrackingScopeSelector], text>:
+    var out: [TrackingScopeSelector] = []
+    val pairs = [
+        ("backend", TrackingSelectorDim.Backend),
+        ("mode", TrackingSelectorDim.Execution),
+        ("stage", TrackingSelectorDim.Stage),
+        ("env", TrackingSelectorDim.Environment),
+        ("host-os", TrackingSelectorDim.HostOs),
+        ("target-os", TrackingSelectorDim.TargetOs)
+    ]
+    for (flag_name, dim) in pairs:
+        val raw = trk_parse_flag(args, flag_name, "").trim()
+        if raw != "":
+            val norm = match tracking_selector_normalize_value(dim, raw):
+                Some(v): v
+                None: return Err("invalid --{flag_name} '{raw}'")
+            out.push(TrackingScopeSelector(item_id: item_id, group_id: group_id, dimension: dim, value: norm))
+    Ok(out)
+
+pub fn trk_cmd_acceptance(args: [text]) -> i64:
+    val (kind, item_id) = match _trk_vc_parse_tracker_and_id(args, "acceptance"):
+        Ok(p): p
+        Err(why):
+            print "error[tracking acceptance]: {why}"
+            return 1
+    val cid = trk_parse_flag(args, "criterion", "").trim()
+    if cid == "":
+        print "error[tracking acceptance]: --criterion is required"
+        return 1
+    val pol_raw = trk_parse_flag(args, "policy", "one_eligible")
+    val pol = match tracking_acceptance_policy_parse(pol_raw):
+        Some(p): p
+        None:
+            print "error[tracking acceptance]: invalid --policy '{pol_raw}'"
+            return 1
+    val route_ref = trk_parse_flag(args, "route", "").trim()
+    val crit = TrackingAcceptanceCriterion(
+        item_id: item_id,
+        criterion_id: cid,
+        test_ref: trk_parse_flag(args, "test", ""),
+        route_ref: route_ref,
+        policy: pol,
+        requirement_ref: trk_parse_flag(args, "req", "")
+    )
+    val grp_id = if route_ref != "": route_ref else: "primary"
+    val route_sels = match _trk_vc_collect_route_selectors(args, item_id, grp_id):
+        Ok(s): s
+        Err(why):
+            print "error[tracking acceptance]: {why}"
+            return 1
+
+    val paths = trk_resolve_paths(args, tracking_kind_to_text(kind))
+    val db_path = trk_path_for_kind(paths, kind)
+    val loaded = match trk_load_tracker(kind, db_path, item_id):
+        Ok(l): l
+        Err(why):
+            print "error[tracking acceptance]: {why}"
+            return 1
+    val item = match _trk_vc_find_item(loaded, item_id):
+        Some(i): i
+        None:
+            print "error[tracking acceptance]: {tracking_kind_to_text(kind)} '{item_id}' not found"
+            return 1
+
+    var merged_sels: [TrackingScopeSelector] = []
+    if route_sels.len() > 0:
+        for s in item.selectors:
+            if s.group_id != grp_id:
+                merged_sels.push(s)
+        for s in route_sels:
+            merged_sels.push(s)
+
+    match kind:
+        TrackingKind.Bug:
+            var bugdb = loaded.bug_db.unwrap()
+            var sdn = bugdb.db
+            if not upsert_acceptance_in_sdn(sdn, kind, crit):
+                print "error[tracking acceptance]: failed to upsert acceptance criterion"
+                return 1
+            if route_sels.len() > 0 and not upsert_selectors_in_sdn(sdn, kind, item_id, merged_sels):
+                print "error[tracking acceptance]: failed to upsert route selectors"
+                return 1
+            bugdb.db = sdn
+            if not bugdb.save():
+                print "error[tracking acceptance]: failed to save bug database"
+                return 1
+        _:
+            val id_col = v2_id_col(kind)
+            var mem_db = loaded.sdn_db
+            if not upsert_acceptance_in_sdn(mem_db, kind, crit):
+                print "error[tracking acceptance]: failed to upsert acceptance criterion"
+                return 1
+            val full_t = mem_db.get_table(v2_table_name(kind, "acceptance")).unwrap()
+            var id_table = SdnTable.new(full_t.name, tracking_acceptance_columns(id_col))
+            for r in full_t.rows:
+                if (r.get(id_col) ?? "").trim() == item_id:
+                    id_table.add_row(r)
+            var tables: [SdnTable] = [id_table]
+            if route_sels.len() > 0:
+                var sel_t = SdnTable.new(v2_table_name(kind, "scope_selectors"), tracking_scope_selector_columns(id_col))
+                for s in merged_sels:
+                    sel_t.add_row(selector_to_row(id_col, s))
+                tables.push(sel_t)
+            match batch_write_side_tables_preserving_bytes(db_path, trk_primary_tables(kind), tables, [item_id], false):
+                Ok(_): pass
+                Err(why):
+                    print "error[tracking acceptance]: {why}"
+                    return 1
+    print "Upserted acceptance criterion {cid} for {tracking_kind_to_text(kind)} {item_id}"
+    0
+
+pub fn trk_cmd_verify(args: [text]) -> i64:
+    val (kind, item_id) = match _trk_vc_parse_tracker_and_id(args, "verify"):
+        Ok(p): p
+        Err(why):
+            print "error[tracking verify]: {why}"
+            return 1
+    val cid = trk_parse_flag(args, "criterion", "").trim()
+    val rid = trk_parse_flag(args, "receipt", "").trim()
+    val res_raw = trk_parse_flag(args, "result", "")
+    val exec_raw = trk_parse_flag(args, "executed", "")
+    val env_id = trk_parse_flag(args, "env", "").trim()
+    val mode = trk_parse_flag(args, "mode", "").trim()
+    val bk = trk_parse_flag(args, "backend", "").trim()
+    val st = trk_parse_flag(args, "stage", "").trim()
+    val sha = trk_parse_flag(args, "source-sha", "").trim()
+    val dig = trk_parse_flag(args, "artifact", "").trim()
+    val ev_ref = trk_parse_flag(args, "evidence", "").trim()
+    if cid == "" or rid == "" or res_raw == "" or exec_raw == "" or sha == "" or ev_ref == "":
+        print "error[tracking verify]: --criterion, --receipt, --result, --executed, --source-sha, and --evidence are required"
+        return 1
+    val outcome = match tracking_receipt_outcome_parse(res_raw):
+        Some(o): o
+        None:
+            print "error[tracking verify]: invalid --result '{res_raw}'"
+            return 1
+    val exec_n = match try_parse_int(exec_raw.trim()):
+        Some(n): n
+        None:
+            print "error[tracking verify]: invalid integer for --executed '{exec_raw}'"
+            return 1
+    val date = match trk_today_or_arg(trk_parse_flag(args, "date", "")):
+        Ok(d): d
+        Err(why):
+            print "error[tracking verify]: {why}"
+            return 1
+
+    val paths = trk_resolve_paths(args, tracking_kind_to_text(kind))
+    val db_path = trk_path_for_kind(paths, kind)
+    val loaded = match trk_load_tracker(kind, db_path, item_id):
+        Ok(l): l
+        Err(why):
+            print "error[tracking verify]: {why}"
+            return 1
+    if not _trk_vc_find_item(loaded, item_id).?:
+        print "error[tracking verify]: {tracking_kind_to_text(kind)} '{item_id}' not found"
+        return 1
+
+    val receipt = TrackingAcceptanceReceipt(
+        item_id: item_id,
+        criterion_id: cid,
+        receipt_id: rid,
+        result: outcome,
+        executed_count: exec_n,
+        environment_id: env_id,
+        execution_mode: mode,
+        backend: bk,
+        stage: st,
+        source_sha: sha,
+        artifact_digest: dig,
+        evidence_ref: ev_ref,
+        recorded_at: date
+    )
+
+    match kind:
+        TrackingKind.Bug:
+            var bugdb = loaded.bug_db.unwrap()
+            var sdn = bugdb.db
+            if not append_receipt_in_sdn(sdn, kind, receipt):
+                print "error[tracking verify]: failed to append receipt"
+                return 1
+            bugdb.db = sdn
+            if not bugdb.save():
+                print "error[tracking verify]: failed to save bug database"
+                return 1
+        _:
+            val id_col = v2_id_col(kind)
+            var t = SdnTable.new(v2_table_name(kind, "acceptance_receipts"), tracking_receipt_columns(id_col))
+            t.add_row(receipt_to_row(id_col, receipt))
+            match batch_write_side_tables_preserving_bytes(db_path, trk_primary_tables(kind), [t], [item_id], true):
+                Ok(_): pass
+                Err(why):
+                    print "error[tracking verify]: {why}"
+                    return 1
+    print "Recorded receipt {rid} ({tracking_receipt_outcome_to_text(outcome)}) for {tracking_kind_to_text(kind)} {item_id} criterion {cid} (status unchanged)"
+    0
+
+fn _trk_vc_target_status(kind: TrackingKind, disp: TrackingDispositionKind) -> text:
+    match kind:
+        TrackingKind.Feature:
+            match disp:
+                TrackingDispositionKind.Fixed: "done"
+                TrackingDispositionKind.Completed: "done"
+                TrackingDispositionKind.Verified: "done"
+                TrackingDispositionKind.Wontfix: "rejected"
+                TrackingDispositionKind.Invalid: "rejected"
+                _: "closed"
+        _:
+            "closed"
+
+pub fn trk_cmd_close(args: [text], default_json: bool) -> i64:
+    val (kind, item_id) = match _trk_vc_parse_tracker_and_id(args, "close"):
+        Ok(p): p
+        Err(why):
+            print "error[tracking close]: {why}"
+            return 1
+    val dry_run = trk_has_flag(args, "dry-run")
+    val default_disp = match kind:
+        TrackingKind.Bug: "fixed"
+        _: "completed"
+    val disp_raw = trk_parse_flag(args, "disposition", default_disp)
+    val disp = match tracking_disposition_parse(disp_raw):
+        Some(d): d
+        None:
+            print "error[tracking close]: invalid --disposition '{disp_raw}'"
+            return 1
+    val decision_raw = trk_parse_flag(args, "decision", "")
+    val decision_ref = if decision_raw != "": decision_raw else: trk_parse_flag(args, "review", "")
+    val receipt_filter = trk_parse_flag(args, "receipt", "").trim()
+    val by_arg = trk_parse_flag(args, "by", "cli")
+    val fmt_fallback = if default_json: "json" else: "sdn"
+    val fmt = trk_parse_flag(args, "format", fmt_fallback).trim().lower()
+    val date = match trk_today_or_arg(trk_parse_flag(args, "date", "")):
+        Ok(d): d
+        Err(why):
+            print "error[tracking close]: {why}"
+            return 1
+
+    val paths = trk_resolve_paths(args, tracking_kind_to_text(kind))
+    val db_path = trk_path_for_kind(paths, kind)
+    val loaded = match trk_load_tracker(kind, db_path, item_id):
+        Ok(l): l
+        Err(why):
+            print "error[tracking close]: {why}"
+            return 1
+    val item = match _trk_vc_find_item(loaded, item_id):
+        Some(i): i
+        None:
+            print "error[tracking close]: {tracking_kind_to_text(kind)} '{item_id}' not found"
+            return 1
+
+    val ev = tracking_policy_evaluate_acceptance(item.classification, item.selectors, item.acceptance, item.receipts, disp)
+    val allowed = tracking_verdict_is_allowed(ev.verdict)
+    val vtxt = tracking_verdict_to_text(ev.verdict)
+    val plan = match kind:
+        TrackingKind.Bug: "shard {bug_shard_dir(db_path)}/{item_id}.sdn (+ .csm); {db_path} stays byte-identical"
+        _: "status + {v2_table_name(kind, \"disposition\")} for {item_id} in {db_path}"
+
+    if fmt == "json":
+        val lb = trk_lbrace()
+        val rb = trk_rbrace()
+        val allow_str = if allowed: "true" else: "false"
+        print lb +
+            trk_json_str("command") + ":" + trk_json_str("tracking close") + "," +
+            trk_json_str("id") + ":" + trk_json_str(item_id) + "," +
+            trk_json_str("verdict") + ":" + trk_json_str(vtxt) + "," +
+            trk_json_str("allowed") + ":" + allow_str + "," +
+            trk_json_str("summary") + ":" + trk_json_str(ev.summary) + "," +
+            trk_json_str("missing_criteria") + ":" + trk_json_str(ev.missing_criteria.join(",")) + "," +
+            trk_json_str("plan") + ":" + trk_json_str(plan) +
+            rb
+    else:
+        print "verdict: {vtxt}"
+        print "summary: {ev.summary}"
+        if ev.missing_criteria.len() > 0:
+            print "missing_criteria: " + ev.missing_criteria.join(", ")
+        if ev.covered_by_common.len() > 0:
+            print "covered_by_common: " + ev.covered_by_common.join(", ")
+        if dry_run:
+            print "dry_run_plan: {plan}"
+
+    if dry_run:
+        return if allowed: 0 else: 1
+    if not allowed:
+        print "error[tracking close]: closure refused for {tracking_kind_to_text(kind)} '{item_id}' ({vtxt})"
+        return 1
+
+    var passing_ids: [text] = []
+    for r in item.receipts:
+        if tracking_receipt_outcome_to_text(r.result) == "pass" and (receipt_filter == "" or r.receipt_id == receipt_filter):
+            if not passing_ids.contains(r.receipt_id):
+                passing_ids.push(r.receipt_id)
+    val disp_rec = TrackingDispositionRecord(
+        item_id: item_id,
+        disposition: disp,
+        accepted_receipt_set: passing_ids.join(";"),
+        decision_ref: decision_ref,
+        decided_at: date,
+        decided_by: by_arg
+    )
+
+    match kind:
+        TrackingKind.Bug:
+            var bugdb = loaded.bug_db.unwrap()
+            val old_bug = bugdb.get_bug(item_id).unwrap()
+            val next_status = match disp:
+                TrackingDispositionKind.Wontfix: BugStatus.Wontfix
+                _: BugStatus.Closed
+            val updated_bug = Bug(
+                id: old_bug.id, severity: old_bug.severity, status: next_status,
+                title: old_bug.title, description: old_bug.description,
+                file: old_bug.file, line: old_bug.line,
+                reproducible_by: old_bug.reproducible_by,
+                fix_strategy: old_bug.fix_strategy,
+                investigation_log: old_bug.investigation_log,
+                created_at: old_bug.created_at, updated_at: date, valid: old_bug.valid
+            )
+            if not bugdb.update_bug(item_id, updated_bug):
+                print "error[tracking close]: failed to update bug status"
+                return 1
+            var sdn = bugdb.db
+            if not upsert_disposition_in_sdn(sdn, kind, disp_rec):
+                print "error[tracking close]: failed to upsert bug_disposition"
+                return 1
+            bugdb.db = sdn
+            if not bugdb.save():
+                print "error[tracking close]: failed to save bug shard/database"
+                return 1
+        _:
+            val target_status = _trk_vc_target_status(kind, disp)
+            val ptables = trk_primary_tables(kind)
+            match trk_patch_primary_status_preserving_bytes(db_path, ptables[0], item_id, target_status, date):
+                Ok(_): pass
+                Err(why):
+                    print "error[tracking close]: {why}"
+                    return 1
+            val id_col = v2_id_col(kind)
+            var dt = SdnTable.new(v2_table_name(kind, "disposition"), tracking_disposition_columns(id_col))
+            dt.add_row(disposition_to_row(id_col, disp_rec))
+            match batch_write_side_tables_preserving_bytes(db_path, ptables, [dt], [item_id], false):
+                Ok(_): pass
+                Err(why):
+                    print "error[tracking close]: {why}"
+                    return 1
+    print "Closed {tracking_kind_to_text(kind)} {item_id} (disposition={tracking_disposition_to_text(disp)})"
+    0

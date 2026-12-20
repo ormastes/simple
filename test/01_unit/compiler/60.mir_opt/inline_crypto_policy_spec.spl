@@ -1,0 +1,72 @@
+# @cover src/compiler/60.mir_opt/mir_opt/_Inline/policy.spl 80%
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl 10%
+# @tag: unit, compiler, mir_opt, inline, crypto
+"""Regression spec for @inline / crypto-primitive MIR inline policy and LLVM alwaysinline."""
+
+use std.spec.{describe, it, expect}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperand, MirOperandKind, MirTerminator}
+use compiler.mir.mir_types.{MirLocal, LocalId, LocalKind, MirType, MirSignature, MirConstValue, BlockId}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir_opt._Inline.policy.{InlineCostAnalyzer, InlinePolicy}
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn _make_fn(sym_id: i64, name: text, is_inline: bool, n_insts: i64) -> MirFunction:
+    val sig = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)
+    var builder = MirBuilder.new()
+    builder.begin_function(SymbolId(id: sym_id), name, sig, Span.empty())
+    var f = builder.end_function()
+    f.is_inline = is_inline
+    var locals: [MirLocal] = [
+        MirLocal(id: LocalId(id: 0), name: Some("x"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false)
+    ]
+    var insts: [MirInst] = []
+    var i: i64 = 1
+    while i <= n_insts:
+        locals.push(MirLocal(id: LocalId(id: i), name: nil, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        insts.push(MirInst(kind: MirInstKind.Copy(LocalId(id: i), LocalId(id: i - 1)), span: nil))
+        i = i + 1
+    f.locals = locals
+    f.blocks = [MirBlock(
+        id: BlockId(id: 0),
+        label: nil,
+        instructions: insts,
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: n_insts)))))
+    )]
+    f
+
+describe "MIR inline policy for @inline and crypto helpers":
+    it "honors MirFunction.is_inline even when the body exceeds threshold":
+        val analyzer = InlineCostAnalyzer.new(5)
+        val f_inline = _make_fn(10, "helper_large", true, 12)
+        val f_plain = _make_fn(11, "helper_large_plain", false, 12)
+        expect(analyzer.should_inline(f_inline, InlinePolicy.Conservative)).to_equal(true)
+        expect(analyzer.should_inline(f_plain, InlinePolicy.Conservative)).to_equal(false)
+
+    it "recognizes xxh3 and xxhash load/mix helpers as crypto primitives":
+        val analyzer = InlineCostAnalyzer.new(5)
+        for cname in ["_xxh3_ld64", "_xxh3_ld32", "_xxh64_load_u64_le", "_xxh64_load_u32_le", "_rotl64", "_fold64", "_xorshift"]:
+            val cf = _make_fn(20, cname, false, 12)
+            expect(analyzer.should_inline(cf, InlinePolicy.Conservative)).to_equal(true)
+
+    it "emits alwaysinline in MirToLlvm for non-small MirFunction with is_inline":
+        val f_inline = _make_fn(30, "xxh_inline_probe", true, 12)
+        val f_plain = _make_fn(31, "xxh_plain_probe", false, 12)
+        var funcs: Dict<SymbolId, MirFunction> = {}
+        funcs[f_inline.symbol] = f_inline
+        funcs[f_plain.symbol] = f_plain
+        val mod = MirModule(name: "inline.crypto.probe", functions: funcs, statics: {}, constants: {}, types: {})
+        val ir = MirToLlvm.create("inline.crypto.probe", CodegenTarget.X86_64, nil).translate_module(mod)
+        var inline_line = ""
+        var plain_line = ""
+        for line in ir.split("\n"):
+            if line.starts_with("define") and line.contains("xxh_inline_probe("):
+                inline_line = line
+            elif line.starts_with("define") and line.contains("xxh_plain_probe("):
+                plain_line = line
+        expect(inline_line).to_contain("alwaysinline")
+        expect(plain_line.len() > 0).to_equal(true)
+        expect(plain_line.contains("alwaysinline")).to_equal(false)

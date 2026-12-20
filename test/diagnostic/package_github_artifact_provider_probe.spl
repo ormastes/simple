@@ -1,0 +1,92 @@
+# Pure fixture: records below are caller-supplied typed test data, not admission
+# or signature evidence. No real network or signed-query diagnostic is emitted.
+use app.pkg.registry_github_artifact.{PackageGithubReleaseArtifactV1, classify_signed_github_release_artifact_v1, validate_github_artifact_redirect_v1}
+use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveCandidate}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
+use std.nogc_sync_mut.http_client.github_artifact_endpoint_v1.{GithubArtifactEndpointRoleV1,
+    github_release_origin_target_v1, github_release_redirect_target_v1}
+
+val FIXTURE_ADDRESS = "140.82.112.3"
+val FIXTURE_DIGEST = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val FIXTURE_SIDECAR = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn _github_test_selection() -> PackageArchiveSelection:
+    PackageArchiveSelection(identity: PackageDescriptorIdentity(registry: "simple.fixture", name: "@test/github", version: "1.0.0", kind: "library"),
+        sidecar_sha256: FIXTURE_SIDECAR, artifact: PackageArchiveCandidate(sha256: FIXTURE_DIGEST, length: 256,
+            variant: PackageDescriptorVariant(role: "distribution", host: "x86_64-pc-windows-msvc", profile: "release", package_epoch: 3,
+                cpu_baseline: None, libc: None, minimum_libc: None, compiler_abi: None, runtime_abi: None, plugin_abi: None, phase: None)))
+
+fn _github_test_release(endpoint: text, length: i64) -> PackageReleaseShardReference:
+    val selection = _github_test_selection()
+    PackageReleaseShardReference(generation: 1, shard_sha256: FIXTURE_DIGEST, snapshot_sha256: FIXTURE_SIDECAR,
+        publisher_id: "fixture.publisher", policy_revision: 1, expires_unix_seconds: 2000000000,
+        sidecar: PackageReleaseSidecarBinding(identity: selection.identity, sha256: FIXTURE_SIDECAR, length: 128),
+        locations: Some(SdnValue.Dict({FIXTURE_DIGEST: SdnValue.Dict({"https": SdnValue.String(endpoint), "length": SdnValue.Int(length)})})))
+
+fn _github_test_origin() -> text:
+    "https://github.com/ormastes/simple/releases/download/v1.0.0/simple-windows.spk"
+
+fn github_artifact_provider_fixture_v1() -> Result<(), text>:
+    val release = _github_test_release(_github_test_origin(), 256)
+    val selection = _github_test_selection()
+    val artifact = classify_signed_github_release_artifact_v1(release, selection, FIXTURE_ADDRESS)?
+    if artifact.origin.host != "github.com" or artifact.origin.role != GithubArtifactEndpointRoleV1.SignedReleaseOrigin:
+        return Err("fixture origin binding differs")
+    if artifact.selection.artifact.sha256 != FIXTURE_DIGEST or artifact.selection.artifact.length != 256:
+        return Err("fixture selected byte identity changed")
+    val secret_query = "sv=2025-01-05&sig=FIXTURE-SECRET%2B%2F%3D&rscd=attachment%3B%20filename%3Dsimple.spk"
+    val location = "https://release-assets.githubusercontent.com/github-production-release-asset/1/asset?" + secret_query
+    val target = validate_github_artifact_redirect_v1(artifact, location, FIXTURE_ADDRESS)?
+    if target.role != GithubArtifactEndpointRoleV1.RedirectAssetCdn or target.host != "release-assets.githubusercontent.com" or
+            target.request_target != "/github-production-release-asset/1/asset?" + secret_query:
+        return Err("fixture signed query was rewritten")
+    match bounded_http_target_v1(location, FIXTURE_ADDRESS, false):
+        case Ok(_): return Err("general metadata endpoint accepted artifact query")
+        case Err(_): ()
+    for initial in ["https://github.com.evil.example/o/r/releases/download/v1/a.spk", "https://github.com:443/o/r/releases/download/v1/a.spk",
+            "https://user@github.com/o/r/releases/download/v1/a.spk", "https://github.com/o/r/releases/latest/download/a.spk",
+            "https://github.com/o/r/releases/download/v1/a.spk?sig=FIXTURE-SECRET", "https://api.github.com/repos/o/r/releases/assets/1",
+            "http://github.com/o/r/releases/download/v1/a.spk", "https://github.com/o/r/releases/download/../a.spk"]:
+        match github_release_origin_target_v1(initial, FIXTURE_ADDRESS):
+            case Ok(_): return Err("fixture refused origin was accepted")
+            case Err(reason):
+                if reason.contains("FIXTURE-SECRET"): return Err("origin error disclosed sensitive query")
+    for redirected in ["https://release-assets.githubusercontent.com.evil.example/a?sig=FIXTURE-SECRET", "https://github.com/a?sig=FIXTURE-SECRET",
+            "https://release-assets.githubusercontent.com:443/a?sig=FIXTURE-SECRET", "https://user@release-assets.githubusercontent.com/a",
+            "http://release-assets.githubusercontent.com/a", "//release-assets.githubusercontent.com/a", "/relative",
+            "https://release-assets.githubusercontent.com/a#fragment", "https://release-assets.githubusercontent.com/a?",
+            "https://release-assets.githubusercontent.com/a?sig=bad%", "https://release-assets.githubusercontent.com/a?sig=bad%0d%0A",
+            "https://release-assets.githubusercontent.com/a?sig=bad\r\nLocation:x", "https://release-assets.githubusercontent.com/a?sig=bad\\value",
+            "https://release-assets.githubusercontent.com/%2e%2e/a?sig=FIXTURE-SECRET", "https://release-assets.githubusercontent.com/a%2fb?sig=FIXTURE-SECRET"]:
+        match validate_github_artifact_redirect_v1(artifact, redirected, FIXTURE_ADDRESS):
+            case Ok(_): return Err("fixture refused redirect was accepted")
+            case Err(reason):
+                if reason.contains("FIXTURE-SECRET") or reason.contains("sig="):
+                    return Err("redirect error disclosed sensitive query")
+    for address in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.0.1", "100.64.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "::1", "1.2.3.999"]:
+        match github_release_redirect_target_v1(location, address):
+            case Ok(_): return Err("fixture non-public address accepted")
+            case Err(_): ()
+    match classify_signed_github_release_artifact_v1(_github_test_release(_github_test_origin(), 257), selection, FIXTURE_ADDRESS):
+        case Ok(_): return Err("fixture signed length mismatch accepted")
+        case Err(_): ()
+    var long_query = "https://release-assets.githubusercontent.com/a?sig="
+    while long_query.byte_len() < 8192: long_query = long_query + "x"
+    github_release_redirect_target_v1(long_query, FIXTURE_ADDRESS)?
+    match github_release_redirect_target_v1(long_query + "x", FIXTURE_ADDRESS):
+        case Ok(_): return Err("fixture oversized redirect accepted")
+        case Err(_): ()
+    Ok(())
+
+fn main() -> i32:
+    match github_artifact_provider_fixture_v1():
+        case Ok(_):
+            print "PASS GitHub artifact authority/query/binding fixture; no network qualification"
+            0
+        case Err(reason):
+            print "FAIL GitHub artifact fixture: {reason}"
+            1

@@ -1,0 +1,984 @@
+# HIR item lowering - trait, impl, assoc-type, const, and AOP/DI/arch/mock lowering.
+# HIR Lowering - Item Lowering
+#
+# This module handles lowering of top-level items (functions, classes, structs, enums, traits, impls) from AST to HIR.
+
+use compiler.hir.hir_types.*
+use compiler.hir.primitive_method_identity.{hir_primitive_impl_method_name}
+use compiler.hir.hir_definitions.*
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types.{ParserFunction, ImportItem, Param}
+use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
+use compiler.hir.hir_lowering.context_helpers.*
+use compiler.hir.hir_lowering.expressions.*
+use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.core.ast.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type}
+use compiler.core.ast_stmt.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
+use compiler.core.ast_expr.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_BLOCK, EXPR_RETURN, expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_get_stmts}
+use compiler.core.tokens.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ}
+use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, custom_primitive_bind_symbol, custom_primitive_is_name}
+use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
+use compiler.core.types.{int_to_str}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+
+fn clone_trait_default_for_impl(default_fn: HirFunction, concrete_symbol: SymbolId, impl_type: HirType) -> HirFunction:
+    """Build an independent concrete HirFunction for an omitted trait default.
+
+    Array reads (`trait_hir.defaults`, `default_fn.params[i]`) are pointer-backed
+    on the compiled native lane, so in-place field mutation on a local copy
+    (`retyped_param.type_ = ...`) overwrote the shared `HirTrait.defaults`
+    entry's receiver type to the concrete struct and broke native trait object
+    layout admission. Construct fresh `HirParam` and `HirFunction` records."""
+    var concrete_params: [HirParam] = []
+    var param_i = 0
+    while param_i < default_fn.params.len():
+        val orig_param: HirParam = default_fn.params[param_i]
+        val param_type: HirType = if not default_fn.is_static and param_i == 0: impl_type else: orig_param.type_
+        concrete_params.push(HirParam(
+            symbol: orig_param.symbol,
+            name: orig_param.name,
+            type_: param_type,
+            has_default: orig_param.has_default,
+            default: orig_param.default,
+            span: orig_param.span,
+            is_mutable: orig_param.is_mutable
+        ))
+        param_i = param_i + 1
+    HirFunction(
+        symbol: concrete_symbol,
+        name: default_fn.name,
+        type_params: default_fn.type_params,
+        params: concrete_params,
+        return_type: default_fn.return_type,
+        body: default_fn.body,
+        effects: default_fn.effects,
+        visibility: default_fn.visibility,
+        is_async: default_fn.is_async,
+        is_static: default_fn.is_static,
+        is_public: default_fn.is_public,
+        is_method: default_fn.is_method,
+        is_mutable: default_fn.is_mutable,
+        is_const: default_fn.is_const,
+        is_extern: default_fn.is_extern,
+        func_attr: default_fn.func_attr,
+        has_suspension: default_fn.has_suspension,
+        has_doc_comment: default_fn.has_doc_comment,
+        doc_comment: default_fn.doc_comment,
+        span: default_fn.span,
+        is_gpu_kernel: default_fn.is_gpu_kernel,
+        gpu_target: default_fn.gpu_target,
+        gpu_backend_order: default_fn.gpu_backend_order,
+        is_generic_template: default_fn.is_generic_template,
+        cfg: default_fn.cfg,
+        cfg_group: default_fn.cfg_group,
+        cfg_arm: default_fn.cfg_arm,
+        extern_runtime_value_abi: default_fn.extern_runtime_value_abi,
+        unsafe_reason: default_fn.unsafe_reason,
+        unsafe_caps: default_fn.unsafe_caps,
+        effect_region: default_fn.effect_region,
+        cold: default_fn.cold,
+        extern_link_name: default_fn.extern_link_name
+    )
+
+impl HirLowering:
+    me concrete_default_method_type(default_fn: HirFunction, impl_type: HirType) -> HirType?:
+        if val default_symbol = self.symbols.get_symbol(default_fn.symbol):
+            if val symbol_type = default_symbol.type_:
+                if not default_fn.is_static:
+                    match symbol_type.kind:
+                        case Function(default_params, default_return, default_effects):
+                            if default_params.len() > 0:
+                                var concrete_params: [HirType] = [impl_type]
+                                var index = 1
+                                while index < default_params.len():
+                                    concrete_params.push(default_params[index])
+                                    index = index + 1
+                                return Some(HirType(
+                                    kind: HirTypeKind.Function(concrete_params, default_return, default_effects),
+                                    span: default_fn.span
+                                ))
+                        case _: ()
+                return Some(symbol_type)
+        None
+
+    me lower_bitfield_field(f: BitfieldField, offset: i64) -> HirBitfieldField:
+        val symbol = self.symbols.define(f.name, SymbolKind.Field, None, f.span, Visibility.Private, false, None)
+
+        # Determine bit width:
+        # 1. Explicit @bits(N) takes precedence
+        # 2. For reserved fields, use explicit bits
+        # 3. For typed fields, infer from type
+        val bit_width = if f.has_bits:
+            f.bits
+        elif f.is_reserved:
+            0  # Reserved without explicit bits = 0
+        else:
+            # Infer from type (use default primitive widths)
+            self.infer_bit_width(f.type_)
+
+        # `HirBitfieldField.type_` is a DESUGARED optional slot (has_type_/
+        # type_ pair) whose type_ is a PLAIN HirType: an `HirType?` local stored
+        # here puts the Option word in the span slot (same class as the
+        # HirImpl.trait_ writer, #7069). Use a bare placeholder; has_type_
+        # carries presence.
+        var ftype: HirType = HirType(kind: HirTypeKind.Error, span: Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0))
+        if val present_type = f.type_:
+            ftype = self.lower_type(present_type)
+        HirBitfieldField(
+            symbol: symbol,
+            name: f.name,
+            type_: ftype,
+            has_type_: f.type_.?,
+            bit_width: bit_width,
+            bit_offset: offset,
+            is_reserved: f.is_reserved,
+            span: f.span
+        )
+
+    fn infer_bit_width(type_: Type?) -> i64:
+        # Unwrap via `if val` (the plan's Nil-subclass idiom) rather than a
+        # `.?` pre-check plus `.unwrap()` -- the bare `.unwrap()` result was
+        # an untyped receiver feeding `.kind` below.
+        if val t = type_:
+            match t.kind:
+                case Named(name, _):
+                    if name == "bool":
+                        return 1
+                    val primitive_bits = primitive_integer_bit_width_from_name(name)
+                    if primitive_bits > 0:
+                        return primitive_bits
+                    custom_primitive_integer_bit_width_by_name(name)
+                case _: 0  # Complex types require explicit @bits
+        else:
+            0
+
+    me lower_trait(trait_: ParserTrait) -> HirTrait:
+        val symbol = self.symbols.lookup_or_invalid(trait_.name)
+
+        val saved_trait_prescan_parameters = self.prescan_type_parameters
+        self.prescan_type_parameters = {}
+        self.symbols.push_scope(ScopeKind.Class)
+
+        var type_params: [HirTypeParam] = []
+        for tp in trait_.type_params:
+            type_params = type_params.push(self.lower_type_param(tp))
+
+        # Lower supertraits
+        var supertraits: [HirType] = []
+        for st in trait_.super_traits:
+            supertraits = supertraits.push(self.lower_type(st))
+
+        # Lower where clause
+        var where_clause: [HirTraitBound] = []
+        for bound in trait_.where_clause:
+            where_clause = where_clause.push(self.lower_trait_bound(bound))
+
+        # Lower associated type declarations
+        var assoc_types: [HirAssocTypeDecl] = []
+        for at in trait_.assoc_types:
+            assoc_types = assoc_types.push(self.lower_assoc_type_decl(at))
+
+        # Separate methods into abstract (no body) and defaults (with body)
+        var abstract_methods: [HirFunction] = []
+        var defaults: [HirFunction] = []
+        # Signature registration and body lowering must see the same Self.
+        var declared_names: [text] = []
+        for declaration in assoc_types:
+            declared_names.push(declaration.name)
+        val saved_assoc_names = self.swap_current_trait_assoc_names_in_place(declared_names)
+        val previous_method_self_type = self.current_method_self_type
+        self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(symbol, []), span: trait_.span))
+        for method in trait_.methods:
+            val method_kind = if method.is_static: SymbolKind.Function else: SymbolKind.Method
+            val method_type = self.declared_callable_type(method, Some(symbol))
+            val method_name = self.symbols.method_symbol_name(symbol, method.name)
+            val existing_trait_method = self.symbols.lookup_or_invalid(method_name)
+            val trait_method_sym = if existing_trait_method.is_valid():
+                if val updated_method_sym = self.symbols.get_symbol_raw(existing_trait_method.id):
+                    if updated_method_sym.type_.is_none() and method_type.is_some():
+                        var refreshed_sym = updated_method_sym
+                        refreshed_sym.type_ = method_type
+                        self.symbols.symbols[existing_trait_method.id] = refreshed_sym
+                existing_trait_method
+            else:
+                self.symbols.define(method_name, method_kind, method_type, method.span, method.visibility, false, self.module_filename)
+            self.record_call_arity_row(trait_method_sym.id, method, not method.is_static)
+        # Trait signatures carry the same explicit receiver slot as concrete
+        # methods. Retain its declared owner; dynamic lowering must not infer
+        # a receiver or its ABI from the first user argument.
+        for m in trait_.methods:
+            var hir_fn = self.lower_function(m)
+            # #158 Phase B: a method of a GENERIC trait is an erased
+            # template even when the method itself declares no type params.
+            # lower_function only sees the method's own type params, so the
+            # trait-level ones are folded in here.
+            if type_params.len() > 0:
+                hir_fn.is_generic_template = true
+            # Check if method has a body (default implementation)
+            # ParserFunction.body is a Block, check if it has statements
+            if m.body.stmts.is_empty():
+                abstract_methods = abstract_methods.push(hir_fn)
+            else:
+                defaults = defaults.push(hir_fn)
+
+        val _ = self.swap_current_trait_assoc_names_in_place(saved_assoc_names)
+        self.current_method_self_type = previous_method_self_type
+        self.symbols.pop_scope()
+        self.prescan_type_parameters = saved_trait_prescan_parameters
+
+        # Compute effective visibility using filename matching
+        val effective_visibility = self.compute_visibility(trait_.name, trait_.visibility)
+
+        val hir_trait = HirTrait(
+            symbol: symbol,
+            name: trait_.name,
+            type_params: type_params,
+            methods: abstract_methods,
+            supertraits: supertraits,
+            defaults: defaults,
+            where_clause: where_clause,
+            assoc_types: assoc_types,
+            visibility: effective_visibility,
+            is_public: trait_.is_public,
+            has_doc_comment: trait_.has_doc_comment,
+            doc_comment: trait_.doc_comment,
+            span: trait_.span,
+            is_generic_template: false,
+            has_specialization_of: false,
+            specialization_of: "",
+            type_bindings: {}
+        )
+
+        # Stash by name so lower_impl (run later in the same lower_module pass)
+        # can inject un-overridden default methods into the impl's method table.
+        if not self.lowered_traits.contains_key(trait_.name):
+            self.lowered_trait_count_value = self.lowered_trait_count_value + 1
+        self.lowered_traits[trait_.name] = hir_trait
+        hir_trait
+
+    me with_trait_candidate_conforms(impl_: Impl) -> bool:
+        """A `class X with Trait:` candidate (exactly one `with` name, see
+        fn_struct_decls.spl) is a trait impl when the name is a trait known
+        here -- local or imported, never a mixin -- and X defines every
+        required (body-less) method. The seed's rule from #3981
+        (record_class_with_trait_impls); otherwise the old inherent-impl
+        behaviour stands, so a partial class never gets a vtable it cannot
+        fill. doc/08_tracking/bug/trait_receiver_cross_unit_bare_call_stubbed_2026-10-20.md"""
+        if not impl_.with_trait_candidate: return false
+        val trait_name = parser_type_kind_named_name(impl_.trait_.kind)
+        if trait_name == "": return false
+        var required: [text] = []
+        if self.lowered_traits.contains_key(trait_name):
+            val lowered: HirTrait = self.lowered_traits[trait_name]
+            for method in lowered.methods:
+                required = required.push(method.name)
+        elif self.imported_traits.contains_key(trait_name):
+            val imported: ParserTrait = self.imported_traits[trait_name]
+            # Reached through an import alias (`use m.{T as U}`): refuse, as
+            # the seed does -- the cross-unit owner scan sees only `T`.
+            if imported.name != trait_name: return false
+            for method in imported.methods:
+                if method.body.stmts.is_empty():
+                    required = required.push(method.name)
+        else:
+            return false
+        for name in required:
+            if not impl_.methods.contains_key(name): return false
+        true
+
+    me record_impl_textual_method_keys(impls: [Impl]):
+        """Index every method written in this module's impl blocks as
+        "Owner::method" before any impl is lowered, so trait-default injection
+        sees an override regardless of impl block order.
+
+        A method written BOTH in a trait impl and in an inherent impl of the
+        same owner is two bodies under one `Owner::method` symbol (bug
+        trait_default_inherent_override_duplicate_symbol_2026-10-24, case 2:
+        calls silently bind the wrong arity). Reject it here. An inherent body
+        that overrides a trait DEFAULT (not written in the trait impl) is legal."""
+        var keys: [text] = []
+        var trait_keys: Dict<text, bool> = {}
+        var inherent_keys: Dict<text, bool> = {}
+        var impl_index = 0
+        while impl_index < impls.len():
+            val impl_: Impl = impls[impl_index]
+            val owner_name = parser_type_kind_named_name(impl_.type_.kind)
+            if owner_name != "":
+                for method_name in impl_.methods.keys():
+                    val key = "{owner_name}::{method_name}"
+                    keys.push(key)
+                    if impl_.has_trait_:
+                        if inherent_keys.has(key):
+                            self.error("method '{method_name}' of '{owner_name}' is defined in both a trait impl and an inherent impl; rename one (they would share symbol '{key}')", impl_.span)
+                        trait_keys[key] = true
+                    else:
+                        if trait_keys.has(key):
+                            self.error("method '{method_name}' of '{owner_name}' is defined in both a trait impl and an inherent impl; rename one (they would share symbol '{key}')", impl_.span)
+                        inherent_keys[key] = true
+            impl_index = impl_index + 1
+        self.impl_textual_method_keys = keys
+
+    me impl_textual_method_key_present(owner_name: text, method_name: text) -> bool:
+        if owner_name == "": return false
+        val key = "{owner_name}::{method_name}"
+        var key_index = 0
+        while key_index < self.impl_textual_method_keys.len():
+            if self.impl_textual_method_keys[key_index] == key:
+                return true
+            key_index = key_index + 1
+        false
+
+    me lower_impl(impl_: Impl) -> HirImpl:
+        # `class X with Trait:` is a trait impl only once confirmed here.
+        val has_trait = impl_.has_trait_ or self.with_trait_candidate_conforms(impl_)
+        val saved_impl_prescan_parameters = self.prescan_type_parameters
+        self.prescan_type_parameters = {}
+        self.symbols.push_scope(ScopeKind.Impl)
+
+        # Lower generic type parameters
+        var type_params: [HirTypeParam] = []
+        for tp in impl_.type_params:
+            type_params = type_params.push(self.lower_type_param(tp))
+
+        # Lower where clause
+        var where_clause: [HirTraitBound] = []
+        for bound in impl_.where_clause:
+            where_clause = where_clause.push(self.lower_trait_bound(bound))
+
+        # A module-local impl must retain its local canonical owner even when
+        # an earlier import owns the same bare spelling in the lexical scope.
+        val impl_owner_name = parser_type_kind_named_name(impl_.type_.kind)
+        val local_impl_owner = self.symbols.lookup_qualified_type_raw(
+            self.module_filename, impl_owner_name)
+        if local_impl_owner >= 0:
+            self.symbols.bind_local_type_if_free(impl_owner_name, SymbolId(id: local_impl_owner))
+        # The parser hoists `<A, B>` off `impl Owner<A, B>:` into
+        # impl_.type_params, leaving the owner with no written arguments; that
+        # header names the owner, so it keeps the bare `Named(owner, [])` shape.
+        val previous_impl_header_owner = self.nominal_impl_header_owner
+        self.nominal_impl_header_owner = impl_owner_name != "" and parser_type_kind_named_args(impl_.type_.kind).len() == 0
+        val lowered_impl_type = self.lower_type(impl_.type_)
+        self.nominal_impl_header_owner = previous_impl_header_owner
+        val type_: HirType = if local_impl_owner >= 0:
+            # Keep specialization arguments from the parsed/lowered type;
+            # only replace its owner identity.
+            match lowered_impl_type.kind:
+                case HirTypeKind.Named(_, args):
+                    HirType(kind: HirTypeKind.Named(
+                        SymbolId(id: local_impl_owner), args),
+                        span: impl_.type_.span)
+                case _:
+                    lowered_impl_type
+        else:
+            lowered_impl_type
+        # `HirImpl.trait_` is a DESUGARED optional slot (has_trait_/trait_
+        # pair) -- same pattern as `ftype` in `lower_bitfield_field` above.
+        # Declare with the type annotation on the same line as the `nil`
+        # literal rather than a ternary with a bare `nil` else-branch.
+        # HirImpl.trait_ is a plain HirType: an HirType? local stored the Option
+        # word into its span slot (span word = 1) and every by-value copy of
+        # implementation.trait_ in MIR faulted (F3 AV).
+        var trait_: HirType = HirType(kind: HirTypeKind.Error, span: Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0))
+        if has_trait:
+            trait_ = self.lower_type(impl_.trait_)
+
+        # #158 generics sweep: an impl block for a generic struct/class (e.g.
+        # methods nested inside `struct Box<T>: ... fn get(self) -> T: ...`,
+        # desugared by the parser into a synthetic impl -- see
+        # fn_struct_decls.spl) has no specialization on the native
+        # build path, same as bare generic functions (#158 Phase A). Before
+        # `impl_.type_params` was threaded through (this sweep), this was
+        # silently unreachable dead code (always `[]`) and the method's use of
+        # the struct's own `T` fell through to an unrelated
+        # bareword-forward-declared-type path, producing an opaque zero-field
+        # struct that crashed `llc` downstream with a cryptic, wrong-layer
+        # diagnostic instead of identifying the unsupported generic use.
+        # #158 Phase C: the impl-tier declaration fatal is replaced by
+        # templating (hardening plan 9.3 step 12). Every method below is
+        # flagged `is_generic_template`; since 2026-10-31 (generics = one
+        # erased body) MIR emits each flagged method once with tagged `T`
+        # slots and treats a direct generic call as an ordinary call.
+        # HWIR-E-GENERIC applies to hardware lowering.
+
+        var methods: Dict<text, SymbolId> = {}
+        # Method name -> declared return type's struct NAME (methchain lane;
+        # see HirImpl.method_return_struct_names doc comment). Computed here,
+        # not at MIR time, because HIR lowering has already resolved the
+        # method's `-> Pt` return annotation via self.symbols regardless of
+        # whether the eventual backend path runs expression type-inference.
+        var method_return_struct_names: Dict<text, text> = {}
+        var method_return_is_array: Dict<text, bool> = {}
+        var method_return_is_optional: Dict<text, bool> = {}
+        val previous_self_type = self.current_method_self_type
+        val previous_self_symbol_id = self.current_method_self_symbol_id
+        self.current_method_self_type = Some(type_)
+        self.current_method_self_symbol_id = match type_.kind:
+            case Named(owner_symbol, _): owner_symbol.id
+            case _: -1
+        for name in impl_.methods.keys():
+            val fn_ = impl_.methods[name]
+            val primitive_method_name = hir_primitive_impl_method_name(
+                self.symbols, type_, trait_, has_trait, self.module_filename, name)
+            var hir_fn = self.lower_function(fn_, primitive_method_name, type_params)
+            # #158 Phase B: same rule as the trait tier above -- an impl for a
+            # type with type parameter(s) makes every method a template.
+            if type_params.len() > 0:
+                hir_fn.is_generic_template = true
+            methods[name] = hir_fn.symbol
+            self.lowered_impl_functions[hir_fn.symbol.id] = hir_fn
+            var ret_struct_name = ""
+            var ret_is_array = false
+            var ret_is_optional = false
+            match hir_fn.return_type.kind:
+                case Named(ret_type_symbol, _):
+                    # Keep owner resolution scalar.  HirSymbol is a value record
+                    # stored in SymbolTable's Dict; carrying the optional record
+                    # out of get_symbol and then projecting `.name` is a fragile
+                    # native bootstrap path (and does not need the whole owner).
+                    ret_struct_name = self.symbols.symbol_display_name(ret_type_symbol, "")
+                case Array(_, _):
+                    ret_is_array = true
+                case Slice(_):
+                    ret_is_array = true
+                case Optional(_):
+                    ret_is_optional = true
+                case _: ()
+            method_return_struct_names[name] = ret_struct_name
+            method_return_is_array[name] = ret_is_array
+            method_return_is_optional[name] = ret_is_optional
+        self.current_method_self_type = previous_self_type
+        self.current_method_self_symbol_id = previous_self_symbol_id
+
+        # Inject trait default methods that this impl does NOT override.
+        # Without this, HirImpl.methods only contains textually-present methods,
+        # so positional dispatch against the trait's full method list aliases the
+        # wrong body (or SIGSEGVs). See task #55.
+        if has_trait:
+            # `Impl.trait_` is declared `Type` (non-optional); its one real
+            # construction site (`_FlatAstBridge/module_assembly.spl`)
+            # always supplies a concrete `Type` (falling back to
+            # `TypeKind.Infer` rather than `nil` when there is no trait), so
+            # this bind is always safe under the `has_trait_` guard. Bind it
+            # to its declared type explicitly rather than matching on
+            # `impl_.trait_.kind` directly -- the bare field access left the
+            # receiver an untyped/ANY receiver for the seed's field-type
+            # inference.
+            val impl_trait_type: Type = impl_.trait_
+            match impl_trait_type.kind:
+                case Named(trait_name, _):
+                    if self.imported_traits.contains_key(trait_name):
+                        # Materialize the Dict-held value before mutating the
+                        # registry.  The lower call consumes a value snapshot;
+                        # removal remains an explicit owner-side commit.
+                        val imported_trait = self.imported_traits[trait_name]
+                        self.lower_trait(imported_trait)
+                        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
+                        # natively (rt_dict_remove); assigning it back destroys the map on the
+                        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
+                        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+                        var _kept_self_imported_traits: {text: ParserTrait} = {}
+                        for _k in self.imported_traits.keys():
+                            if _k != trait_name:
+                                _kept_self_imported_traits[_k] = self.imported_traits[_k]
+                        self.imported_traits = _kept_self_imported_traits
+                    if self.lowered_traits.contains_key(trait_name):
+                        val trait_hir: HirTrait = self.lowered_traits[trait_name]
+                        for default_fn in trait_hir.defaults:
+                            # Another impl block of this owner (typically an
+                            # inherent `impl Owner:` override) writes this
+                            # method: it owns the `Owner::name` symbol, so
+                            # injecting the default would emit a second body
+                            # under the same name (Cranelift "Duplicate
+                            # definition"). Bind the written method instead.
+                            var default_written_elsewhere = not methods.contains_key(default_fn.name) and self.impl_textual_method_key_present(impl_owner_name, default_fn.name)
+                            val primitive_inherent_name = hir_primitive_impl_method_name(
+                                self.symbols, type_, trait_, false, self.module_filename, default_fn.name)
+                            if primitive_inherent_name != "":
+                                # A method in ANOTHER trait impl is not an
+                                # inherent override of this trait's default.
+                                # Canonical preregistration also recognizes an
+                                # inherent i16 method for an alias to i16.
+                                default_written_elsewhere = not methods.contains_key(default_fn.name) and self.symbols.lookup_or_invalid(primitive_inherent_name).is_valid()
+                            if default_written_elsewhere:
+                                match type_.kind:
+                                    case Named(written_owner_symbol, _):
+                                        val written_symbol_name = self.symbols.method_symbol_name(written_owner_symbol, default_fn.name)
+                                        if val written_symbol = self.symbols.lookup(written_symbol_name):
+                                            methods[default_fn.name] = written_symbol
+                                    case _:
+                                        if primitive_inherent_name != "":
+                                            if val primitive_inherent_symbol = self.symbols.lookup(primitive_inherent_name):
+                                                methods[default_fn.name] = primitive_inherent_symbol
+                            if not methods.contains_key(default_fn.name) and not default_written_elsewhere:
+                                val concrete_symbol_type = self.concrete_default_method_type(default_fn, type_)
+                                var concrete_symbol_name = match type_.kind:
+                                    case Named(owner_symbol, _): self.symbols.method_symbol_name(owner_symbol, default_fn.name)
+                                    case _: default_fn.name
+                                val primitive_default_name = hir_primitive_impl_method_name(
+                                    self.symbols, type_, trait_, has_trait, self.module_filename, default_fn.name)
+                                if primitive_default_name != "":
+                                    concrete_symbol_name = primitive_default_name
+                                val concrete_symbol = self.symbols.define(
+                                    concrete_symbol_name,
+                                    if default_fn.is_static: SymbolKind.Function else: SymbolKind.Method,
+                                    concrete_symbol_type,
+                                    default_fn.span,
+                                    default_fn.visibility,
+                                    false,
+                                    self.module_filename
+                                )
+                                self.copy_call_arity_row(default_fn.symbol.id, concrete_symbol.id)
+                                if default_fn.is_mutable and default_fn.is_method and not default_fn.is_static:
+                                    self.mutable_method_symbols[concrete_symbol.id] = true
+                                    match type_.kind:
+                                        case Named(owner_symbol, _):
+                                            if val owner_sym = self.symbols.get_symbol_raw(owner_symbol.id):
+                                                if owner_sym.name != "":
+                                                    self.mutable_method_keys[owner_sym.name + "::" + default_fn.name] = true
+                                        case _: ()
+                                # #157 body half + outline_block_native_prerequisites_2026_10_16:
+                                # build fresh HirFunction/HirParam records instead of mutating
+                                # `default_fn` or `default_fn.params[0]` in place, so the
+                                # trait's own `defaults` retains the trait receiver type.
+                                val concrete_default = clone_trait_default_for_impl(default_fn, concrete_symbol, type_)
+                                methods[default_fn.name] = concrete_symbol
+                                self.lowered_impl_functions[concrete_symbol.id] = concrete_default
+                                var default_ret_struct_name = ""
+                                var default_ret_is_array = false
+                                var default_ret_is_optional = false
+                                match default_fn.return_type.kind:
+                                    case Named(ret_type_symbol, _):
+                                        default_ret_struct_name = self.symbols.symbol_display_name(ret_type_symbol, "")
+                                    case Array(_, _):
+                                        default_ret_is_array = true
+                                    case Slice(_):
+                                        default_ret_is_array = true
+                                    case Optional(_):
+                                        default_ret_is_optional = true
+                                    case _: ()
+                                method_return_struct_names[default_fn.name] = default_ret_struct_name
+                                method_return_is_array[default_fn.name] = default_ret_is_array
+                                method_return_is_optional[default_fn.name] = default_ret_is_optional
+                case _:
+                    pass_dn
+
+        # Lower associated type implementations
+        var assoc_type_impls: [HirAssocTypeImpl] = []
+        for at in impl_.assoc_types:
+            assoc_type_impls = assoc_type_impls.push(self.lower_assoc_type_impl(at))
+
+        self.symbols.pop_scope()
+        self.prescan_type_parameters = saved_impl_prescan_parameters
+
+        HirImpl(
+            type_: type_,
+            # This is an explicit desugared pair, not an optional field whose
+            # presence flag the constructor can infer from its payload.
+            has_trait_: has_trait,
+            trait_: trait_,
+            type_params: type_params,
+            where_clause: where_clause,
+            methods: methods,
+            method_return_struct_names: method_return_struct_names,
+            method_return_is_array: method_return_is_array,
+            method_return_is_optional: method_return_is_optional,
+            assoc_type_impls: assoc_type_impls,
+            span: impl_.span
+        )
+
+    me lower_assoc_type_decl(at: AssocTypeDecl) -> HirAssocTypeDecl:
+        var bounds: [HirType] = []
+        for b in at.bounds:
+            bounds = bounds.push(self.lower_type(b))
+
+        # Lower default type if present (`HirAssocTypeDecl.default` is a
+        # DESUGARED plain `HirType` gated by `has_default`).
+        val default_type: HirType = if at.has_default:
+            self.lower_type(at.default)
+        else:
+            HirType(kind: HirTypeKind.Error, span: at.span)
+
+        HirAssocTypeDecl(
+            name: at.name,
+            bounds: bounds,
+            has_default: at.has_default,
+            default: default_type,
+            span: at.span
+        )
+
+    me lower_assoc_type_impl(at: AssocTypeDecl) -> HirAssocTypeImpl:
+        val concrete = if at.has_default:
+            self.lower_type(at.default)
+        else:
+            # Missing concrete type -- report error
+            self.error("associated type '{at.name}' in impl block must have a concrete type", at.span)
+            HirType(kind: HirTypeKind.Error, span: at.span)
+
+        HirAssocTypeImpl(
+            name: at.name,
+            concrete_type: concrete,
+            span: at.span
+        )
+
+    me unannotated_const_type(value: Expr, span: Span) -> HirType:
+        """Type of an unannotated module constant, settled from its
+        initializer shape alone.
+
+        A signed or bit-inverted numeric literal (`val NEG = -1`,
+        `val MASK = ~0`) and integer arithmetic over such literals
+        (`val CAP = 1024 * 1024`) are still constants of a known scalar type.
+        Leaving them as `HirTypeKind.Infer` is not harmless: the IMPORTING
+        module's MIR lowering reads a global's HIR type as its storage ABI
+        and fails closed on `Infer` (`[infer-arm]`), which is how 326
+        `= -N` and 47 arithmetic stdlib globals blocked every native target
+        that imported them. Anything the shape cannot settle stays `Infer`
+        for the folded-value path in MIR."""
+        match value.kind:
+            case ExprKind.IntLit(_): HirType(kind: HirTypeKind.Int(64, true), span: span)
+            case ExprKind.FloatLit(_): HirType(kind: HirTypeKind.Float(64), span: span)
+            case ExprKind.FloatLexeme(_): HirType(kind: HirTypeKind.Float(64), span: span)
+            case ExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: span)
+            case ExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: span)
+            case ExprKind.Unary(op, operand):
+                val un_op: UnaryOp = op
+                val un_operand: Expr = operand
+                val operand_type = self.unannotated_const_type(un_operand, span)
+                match un_op:
+                    case UnaryOp.Neg:
+                        match operand_type.kind:
+                            case HirTypeKind.Int(_, _): operand_type
+                            case HirTypeKind.Float(_): operand_type
+                            case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                    case UnaryOp.BitNot:
+                        match operand_type.kind:
+                            case HirTypeKind.Int(_, _): operand_type
+                            case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                    case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+            case ExprKind.Binary(op, left, right):
+                # Exactly the integer operators `lower_const_expr` folds; a
+                # comparison or logical operator yields bool and stays Infer.
+                val bin_op: BinOp = op
+                val folds_to_int = match bin_op:
+                    case BinOp.Add | BinOp.Sub | BinOp.Mul | BinOp.Div | BinOp.Mod: true
+                    case BinOp.Shl | BinOp.Shr | BinOp.BitAnd | BinOp.BitOr | BinOp.BitXor: true
+                    case _: false
+                val bin_left: Expr = left
+                val bin_right: Expr = right
+                val left_type = self.unannotated_const_type(bin_left, span)
+                val right_type = self.unannotated_const_type(bin_right, span)
+                val left_is_int = match left_type.kind:
+                    case HirTypeKind.Int(_, _): true
+                    case _: false
+                val right_is_int = match right_type.kind:
+                    case HirTypeKind.Int(_, _): true
+                    case _: false
+                if folds_to_int and left_is_int and right_is_int:
+                    HirType(kind: HirTypeKind.Int(64, true), span: span)
+                else:
+                    HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+            case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+
+    me lowered_const_value_type(value: HirExpr, span: Span) -> HirType:
+        """Type of an unannotated module global, settled from its LOWERED
+        initializer when the shape alone (`unannotated_const_type`) cannot.
+
+        Only signature and declaration evidence is used -- what an explicit
+        annotation would have said:
+          - a call to a function/extern -> the callee signature's return
+            type (declared, or what `infer_untyped_return_type` recorded for
+            a callee without `->`: Unit or the scanned tail type)
+          - a constructor call or struct literal of a record declared in
+            this module without type parameters -> that record
+          - an array literal -> `[E]`, when every element settles to the
+            same `E`
+          - any expression HIR already typed (`has_type_`, e.g. a cast)
+        The HIR const type is the storage ABI for BOTH the owner's static
+        (`lower_static`) and every importer's external declaration
+        (`register_provider_global_bindings`), so settling it here keeps the
+        two sides on one type. Anything else -- a generic callee or record,
+        a callee type without a settled return, an empty array, mixed
+        element types -- stays
+        `Infer`, and MIR fails closed with the declaration span rather
+        than guessing an i64 storage slot."""
+        val infer = HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+        if value.has_type_ and hir_const_type_settled(value.type_):
+            return value.type_
+        match value.kind:
+            case HirExprKind.IntLit(_, suffix):
+                if suffix.?: infer else: HirType(kind: HirTypeKind.Int(64, true), span: span)
+            case HirExprKind.FloatLit(_, suffix):
+                if suffix.?: infer else: HirType(kind: HirTypeKind.Float(64), span: span)
+            case HirExprKind.FloatLexeme(_, suffix):
+                if suffix.?: infer else: HirType(kind: HirTypeKind.Float(64), span: span)
+            case HirExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: span)
+            case HirExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: span)
+            case HirExprKind.CharLit(_): HirType(kind: HirTypeKind.Char, span: span)
+            case HirExprKind.Unary(un_op, un_operand):
+                # `[-1, 2]`: a signed numeric element keeps its scalar type.
+                val lowered_un_op: HirUnaryOp = un_op
+                val lowered_un_operand: HirExpr = un_operand
+                val operand_type = self.lowered_const_value_type(lowered_un_operand, span)
+                match lowered_un_op:
+                    case HirUnaryOp.Neg:
+                        match operand_type.kind:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): operand_type
+                            case _: infer
+                    case HirUnaryOp.BitNot:
+                        match operand_type.kind:
+                            case HirTypeKind.Int(_, _): operand_type
+                            case _: infer
+                    case _: infer
+            case HirExprKind.Var(const_sym) | HirExprKind.NamedVar(const_sym, _):
+                # #3131 / cold-HIR const inference: preserve any settled
+                # declared or inferred constant type (local or imported)
+                # rather than limiting to Int/Array or traversing unresolved
+                # initializers.
+                if val const_info = self.symbols.get_symbol_raw(const_sym.id):
+                    match const_info.kind:
+                        case SymbolKind.Const:
+                            if val const_type = const_info.type_:
+                                if hir_const_type_settled(const_type):
+                                    return const_type
+                            if val imported_inferred = self.lookup_imported_const_inferred_type(const_sym.id):
+                                if hir_const_type_settled(imported_inferred):
+                                    return imported_inferred
+                        case _: ()
+                infer
+            case HirExprKind.Binary(cat_op, cat_left, cat_right):
+                # phase2_module_static_array_concat_initialization_2026_10_27:
+                # `A + B` over two arrays of ONE settled element type is an
+                # array of that type, so owner and importer agree on storage.
+                val concat_op: HirBinOp = cat_op
+                val concat_left: HirExpr = cat_left
+                val concat_right: HirExpr = cat_right
+                match concat_op:
+                    case HirBinOp.Add:
+                        val lt = self.lowered_const_value_type(concat_left, span)
+                        val rt = self.lowered_const_value_type(concat_right, span)
+                        match lt.kind:
+                            case HirTypeKind.Array(_, _):
+                                if hir_types_equal(lt, rt): lt else: infer
+                            case _: infer
+                    case _: infer
+            case HirExprKind.StructLit(struct_type, _):
+                val struct_lit_type: HirType = struct_type
+                match struct_lit_type.kind:
+                    case HirTypeKind.Named(struct_sym, _):
+                        if self.nongeneric_record_owners.has(struct_sym.id): struct_lit_type else: infer
+                    case _: infer
+            case HirExprKind.Call(callee, _, type_args):
+                val call_callee: HirExpr = callee
+                val call_type_args: [HirType] = type_args
+                val callee_raw = match call_callee.kind:
+                    case HirExprKind.Var(callee_sym): callee_sym.id
+                    case HirExprKind.NamedVar(callee_sym, _): callee_sym.id
+                    case _: -1
+                if callee_raw < 0:
+                    return infer
+                val callee_info = self.symbols.get_symbol_raw(callee_raw)
+                if not callee_info.?:
+                    return infer
+                val callee_symbol: HirSymbol = callee_info.unwrap()
+                match callee_symbol.kind:
+                    case SymbolKind.Struct | SymbolKind.Class:
+                        # Only a record without type parameters (declared here,
+                        # or imported: module_import_registration marks it from
+                        # the import surface): `Box(value: 1)` on a generic
+                        # `Box<T>` has no settled type until inference.
+                        if call_type_args.len() == 0 and self.nongeneric_record_owners.has(callee_symbol.id.id):
+                            HirType(kind: HirTypeKind.Named(callee_symbol.id, []), span: span)
+                        else:
+                            infer
+                    case SymbolKind.Function:
+                        # Explicit type arguments mean a generic callee whose
+                        # return type is only known at the call site.
+                        if call_type_args.len() > 0:
+                            return infer
+                        val callee_type_opt = callee_symbol.type_
+                        if not callee_type_opt.?:
+                            return infer
+                        val callee_type: HirType = callee_type_opt.unwrap()
+                        match callee_type.kind:
+                            case HirTypeKind.Function(_, ret, _):
+                                val ret_t: HirType = ret
+                                if hir_const_type_settled(ret_t): ret_t else: infer
+                            case _: infer
+                    case _: infer
+            case HirExprKind.ArrayLit(elements, _):
+                # An empty literal has no element evidence; the configured
+                # empty-array default is a guess, not a declaration.
+                val array_elements: [HirExpr] = elements
+                if array_elements.len() == 0:
+                    return infer
+                val first_elem = self.lowered_const_value_type(array_elements[0], span)
+                if not hir_const_type_settled(first_elem):
+                    return infer
+                var elem_idx = 1
+                while elem_idx < array_elements.len():
+                    val elem_type = self.lowered_const_value_type(array_elements[elem_idx], span)
+                    if not hir_types_equal(first_elem, elem_type):
+                        return infer
+                    elem_idx = elem_idx + 1
+                HirType(kind: HirTypeKind.Array(first_elem, None), span: span)
+            case HirExprKind.ArrayRepeat(rep_elem, _, _):
+                val elem_type = self.lowered_const_value_type(rep_elem, span)
+                if hir_const_type_settled(elem_type):
+                    return HirType(kind: HirTypeKind.Array(elem_type, None), span: span)
+                infer
+            case HirExprKind.TupleLit(elements):
+                val tuple_elements: [HirExpr] = elements
+                if tuple_elements.len() == 0:
+                    return infer
+                var elem_types: [HirType] = []
+                var tuple_idx = 0
+                while tuple_idx < tuple_elements.len():
+                    val elem_type = self.lowered_const_value_type(tuple_elements[tuple_idx], span)
+                    if not hir_const_type_settled(elem_type):
+                        return infer
+                    elem_types = elem_types.push(elem_type)
+                    tuple_idx = tuple_idx + 1
+                HirType(kind: HirTypeKind.Tuple(elem_types), span: span)
+            case HirExprKind.DictLit(entries, _, _):
+                val dict_entries: [(HirExpr, HirExpr)] = entries
+                if dict_entries.len() == 0:
+                    return infer
+                val first_k = self.lowered_const_value_type(dict_entries[0].0, span)
+                val first_v = self.lowered_const_value_type(dict_entries[0].1, span)
+                if not hir_const_type_settled(first_k) or not hir_const_type_settled(first_v):
+                    return infer
+                var entry_idx = 1
+                while entry_idx < dict_entries.len():
+                    val kt = self.lowered_const_value_type(dict_entries[entry_idx].0, span)
+                    val vt = self.lowered_const_value_type(dict_entries[entry_idx].1, span)
+                    if not hir_types_equal(first_k, kt) or not hir_types_equal(first_v, vt):
+                        return infer
+                    entry_idx = entry_idx + 1
+                HirType(kind: HirTypeKind.Dict(first_k, first_v), span: span)
+            case _: infer
+
+    me update_const_symbol_type_if_settled(symbol: SymbolId, type_: HirType):
+        # The declaration and reads of this exact binding must share its
+        # settled semantic type. Never locate a replacement by display name:
+        # a synthetic-main local or another owner may use the same spelling.
+        if hir_const_type_settled(type_):
+            if val definition = self.symbols.get_symbol_raw(symbol.id):
+                if definition.kind == SymbolKind.Const:
+                    var updated = definition
+                    updated.type_ = type_
+                    self.symbols.register_preserved_symbol(updated)
+
+    me settle_const_decls_v1(constants: [HirConst]) -> [HirConst]:
+        """Settle unordered same-module constant chains up to a fixed point."""
+        var out = constants
+        var has_unsettled = false
+        var check_idx = 0
+        while check_idx < out.len():
+            if not hir_const_type_settled(out[check_idx].type_):
+                has_unsettled = true
+                break
+            check_idx = check_idx + 1
+        if not has_unsettled:
+            return out
+        var pass_idx = 0
+        var changed = true
+        while changed and pass_idx <= out.len():
+            changed = false
+            var i = 0
+            while i < out.len():
+                var current = out[i]
+                if not hir_const_type_settled(current.type_):
+                    val settled = self.lowered_const_value_type(current.value, current.span)
+                    if hir_const_type_settled(settled):
+                        current.type_ = settled
+                        out[i] = current
+                        self.update_const_symbol_type_if_settled(current.symbol, settled)
+                        changed = true
+                i = i + 1
+            pass_idx = pass_idx + 1
+        out
+
+    me lower_hir_const_decl(const_: ParserConst) -> HirConst:
+        var symbol = self.symbols.lookup_or_invalid(const_.name)
+        val effective_visibility = self.compute_declared_visibility(const_.name, const_.visibility)
+        if not symbol.is_valid():
+            val mod_name: text? = if self.module_filename != "": Some(self.module_filename) else: None
+            symbol = self.symbols.define(const_.name, SymbolKind.Const, None, const_.span, effective_visibility, false, mod_name)
+        val shape_type = if const_.has_type_:
+            self.lower_type(const_.type_)
+        else:
+            self.unannotated_const_type(const_.value, const_.span)
+        val value = if const_.has_type_:
+            self.lower_hir_contextual_integer_initializer(const_.value, shape_type)
+        else:
+            self.lower_hir_expr(const_.value)
+        val type_ = match shape_type.kind:
+            case HirTypeKind.Infer(_, _):
+                if const_.has_type_: shape_type else: self.lowered_const_value_type(value, const_.span)
+            case _: shape_type
+
+        self.update_const_symbol_type_if_settled(symbol, type_)
+        self.local_annotation_provenance[symbol.id] = const_.has_type_
+
+        HirConst(
+            symbol: symbol,
+            name: const_.name,
+            type_: type_,
+            value: value,
+            is_mutable: const_.is_mutable,
+            visibility: effective_visibility,
+            is_public: const_.is_public,
+            is_volatile: const_.is_volatile,
+            has_fixed_address: const_.has_fixed_address,
+            fixed_address: const_.fixed_address,
+            span: const_.span
+        )
+
+    me lower_static_assert(assert_: StaticAssert) -> HirStaticAssert:
+        val condition = self.lower_hir_expr(assert_.condition)
+
+        HirStaticAssert(
+            condition: condition,
+            has_message: assert_.has_message,
+            message: assert_.message,
+            span: assert_.span
+        )
+
+    me lower_aop_advice(advice: AopAdvice) -> HirAopAdvice:
+        if advice.aspect_name != "" and advice.aspect_module == "":
+            self.error("E-AOP-OWNER: named aspect requires a loader-bound module identity", advice.span)
+        HirAopAdvice(
+            predicate_text: advice.pointcut,
+            advice_function: advice.handler,
+            form: advice.form,
+            priority: advice.priority,
+            span: advice.span,
+            aspect_name: advice.aspect_name,
+            aspect_module: advice.aspect_module
+        )
+
+    fn lower_di_binding(binding: DiBinding) -> HirDiBinding:
+        HirDiBinding(
+            predicate_text: binding.pointcut,
+            implementation: binding.implementation,
+            span: binding.span
+        )
+
+    fn lower_arch_rule(rule: ArchRule) -> HirArchRule:
+        HirArchRule(
+            kind: rule.kind,
+            predicate_text: rule.pointcut,
+            message: rule.message,
+            span: rule.span
+        )
+
+    fn lower_mock_decl(mock_decl: MockDecl) -> HirMockDecl:
+        HirMockDecl(
+            name: mock_decl.name,
+            trait_name: mock_decl.trait_name,
+            span: mock_decl.span
+        )

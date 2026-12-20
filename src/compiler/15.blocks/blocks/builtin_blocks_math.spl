@@ -1,0 +1,410 @@
+use compiler.blocks.unicode_classification_v17.{block_text_is_alphabetic_v17, block_text_is_alphanumeric_v17, block_text_is_whitespace_v17, block_text_is_digit_v17}
+use compiler.blocks.definition.{Completion, HoverInfo, SignatureHelp, BlockType, block_default_completions_v1, block_default_hover_v1, block_default_signature_help_v1, block_default_validate_v1, block_default_eval_const_v1, block_default_result_type_v1, block_default_examples_v1}
+# Builtin Math Block Definitions
+#
+# Math-mode block types:
+# - Math blocks (m{...}): Mathematical notation
+# - Loss blocks (loss{...}): Automatic differentiation
+# - Nograd blocks (nograd{...}): Gradient-free zones
+#
+# Shared logic is extracted into module-level _math_* helpers.
+# All three block types delegate to these helpers to avoid duplication.
+
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.blocks.value.{BlockValue}
+use compiler.frontend.block_types.{
+    LexerMode, LexerConfig, SyntaxFeatures, PreLexInfo, BlockSkipPolicy,
+    BlockOutlineInfo, BlockToken, BlockTokenKind, TextSpan,
+    lexerconfig_default, syntaxfeatures_default,
+    syntaxfeatures_with_power_caret, syntaxfeatures_with_transpose,
+    syntaxfeatures_with_implicit_mul, syntaxfeatures_with_broadcast,
+    syntaxfeatures_with_matrix_mul, syntaxfeatures_with_auto_backward,
+    syntaxfeatures_with_disable_grad
+}
+use compiler.blocks.context.{BlockContext, BlockError}
+use compiler.blocks.definition.{ConstValue}
+# Explicit named imports: these are used in declaration position (method
+# return/param types and constructor calls) but were reachable only
+# through `BlockDefinition`'s own module surface, which the cross-module
+# dependency-materialization walk does not follow. The miss surfaced as
+# `[hir-callable-dep-origin-unresolved] owner=compiler.blocks.builtin_blocks_math`
+# and then as hard `unresolved type:`/`unresolved name:` errors against
+# importing modules (Stage 3 log, 2026-08-24).
+use compiler.blocks.definition.{BlockExample, HighlightToken, HighlightKind}
+
+# ============================================================================
+# Math-domain lexer & syntax-feature presets (owned by math provider, M7)
+# ============================================================================
+
+pub fn math_lexer_config() -> LexerConfig:
+    """Math mode lexer configuration (^ power, ' transpose, implicit mul)."""
+    var cfg = lexerconfig_default()
+    cfg.caret_is_power = true
+    cfg.quote_is_transpose = true
+    cfg.implicit_mul = true
+    cfg
+
+pub fn math_syntax_features() -> SyntaxFeatures:
+    """Math block features: power, transpose, implicit mul, broadcast, matmul."""
+    var f = syntaxfeatures_default()
+    f = syntaxfeatures_with_power_caret(f)
+    f = syntaxfeatures_with_transpose(f)
+    f = syntaxfeatures_with_implicit_mul(f)
+    f = syntaxfeatures_with_broadcast(f)
+    syntaxfeatures_with_matrix_mul(f)
+
+pub fn loss_syntax_features() -> SyntaxFeatures:
+    """Loss block features: math features + auto-backward."""
+    syntaxfeatures_with_auto_backward(math_syntax_features())
+
+pub fn nograd_syntax_features() -> SyntaxFeatures:
+    """Nograd block features: math features + disabled gradients."""
+    syntaxfeatures_with_disable_grad(math_syntax_features())
+
+pub fn lexerconfig_math() -> LexerConfig:
+    math_lexer_config()
+
+pub fn syntaxfeatures_math() -> SyntaxFeatures:
+    math_syntax_features()
+
+pub fn syntaxfeatures_loss() -> SyntaxFeatures:
+    loss_syntax_features()
+
+pub fn syntaxfeatures_nograd() -> SyntaxFeatures:
+    nograd_syntax_features()
+
+# ============================================================================
+# Shared helpers for math-mode blocks (m{}, loss{}, nograd{})
+# ============================================================================
+
+fn _math_parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+    """Shared parse_payload: math-mode blocks return raw payload."""
+    Ok(BlockValue.Raw(payload))
+
+fn _math_highlight(payload: text) -> [HighlightToken]:
+    """Shared highlighting for math expressions: operators and numbers."""
+    var tokens: [HighlightToken] = []
+    var i = 0
+    while i < payload.len():
+        val c = payload[i]
+        match c:
+            case '^' | '\'' | '@' | '+' | '-' | '*' | '/':
+                tokens = tokens.push(HighlightToken(
+                    start: i,
+                    end: i + 1,
+                    kind: HighlightKind.Operator
+                ))
+            case '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9':
+                val start = i
+                while i < payload.len() and block_text_is_digit_v17(payload[i]):
+                    i = i + 1
+                tokens = tokens.push(HighlightToken(
+                    start: start,
+                    end: i,
+                    kind: HighlightKind.Number
+                ))
+                continue
+            case _:
+                pass
+        i = i + 1
+    tokens
+
+fn _math_lex(payload: text, pre_lex: PreLexInfo, ctx: BlockContext) -> Result<[BlockToken], BlockError>:
+    """Shared sub-lexer for math-mode blocks. Tokenizes identifiers, numbers, operators."""
+    var tokens: [BlockToken] = []
+    var i = 0
+    while i < payload.len():
+        # Skip whitespace
+        if block_text_is_whitespace_v17(payload[i]):
+            val start = i
+            while i < payload.len() and block_text_is_whitespace_v17(payload[i]):
+                i = i + 1
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Whitespace, start, i, payload[start:i]))
+            continue
+
+        # Skip positions inside pre-scanned comments
+        if pre_lex.is_in_comment(i):
+            val start = i
+            while i < payload.len() and pre_lex.is_in_comment(i):
+                i = i + 1
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Comment, start, i, payload[start:i]))
+            continue
+
+        # Numbers
+        if block_text_is_digit_v17(payload[i]):
+            val start = i
+            while i < payload.len() and (block_text_is_digit_v17(payload[i]) or payload[i] == '.'):
+                i = i + 1
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Number, start, i, payload[start:i]))
+            continue
+
+        # Identifiers
+        if block_text_is_alphabetic_v17(payload[i]) or payload[i] == '_':
+            val start = i
+            while i < payload.len() and (block_text_is_alphanumeric_v17(payload[i]) or payload[i] == '_'):
+                i = i + 1
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Identifier, start, i, payload[start:i]))
+            continue
+
+        # Operators: ^ ' @ + - * / . = < > ! ( )
+        val c = payload[i]
+        if c == '^' or c == '\'' or c == '@' or c == '+' or c == '-' or c == '*' or c == '/':
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Operator, i, i + 1, payload[i:i+1]))
+            i = i + 1
+            continue
+
+        # Punctuation: ( ) , ;
+        if c == '(' or c == ')' or c == ',' or c == ';':
+            tokens = tokens.push(BlockToken.new(BlockTokenKind.Punctuation, i, i + 1, payload[i:i+1]))
+            i = i + 1
+            continue
+
+        # Everything else
+        tokens = tokens.push(BlockToken.new(BlockTokenKind.Error, i, i + 1, payload[i:i+1]))
+        i = i + 1
+
+    Ok(tokens)
+
+fn _math_treesitter_outline(kind: text, payload: text, pre_lex: PreLexInfo) -> BlockOutlineInfo:
+    """Shared outline extraction for math-mode blocks. Takes kind to set on the result."""
+    var identifiers: [text] = []
+    var i = 0
+    while i < payload.len():
+        # Skip protected regions
+        if pre_lex.is_protected(i):
+            i = i + 1
+            continue
+
+        if block_text_is_alphabetic_v17(payload[i]) or payload[i] == '_':
+            val start = i
+            while i < payload.len() and (block_text_is_alphanumeric_v17(payload[i]) or payload[i] == '_'):
+                i = i + 1
+            val ident = payload[start:i]
+            if not (ident in identifiers):
+                identifiers = identifiers.push(ident)
+            continue
+
+        i = i + 1
+
+    BlockOutlineInfo(
+        kind: kind,
+        identifiers: identifiers,
+        external_refs: [],
+        structure_kind: Some("expression"),
+        is_opaque: false
+    )
+
+fn _math_skip_policy() -> BlockSkipPolicy:
+    """Shared skip policy: math-mode blocks need outline for IDE features."""
+    BlockSkipPolicy.OutlineRequired
+
+# ============================================================================
+# Math Block (m{})
+# ============================================================================
+
+struct MathBlockDef:
+    r"""Math block: enables math-like syntax.
+
+    Features:
+    - ^ as power operator (x^2)
+    - ' as transpose operator (A')
+    - Implicit multiplication (2x, (a)(b))
+    - Broadcast operators (.+ .- .* ./ .^)
+    - Matrix multiplication (@)
+
+    Example:
+        val result = m{ x^2 + 2*x*y + y^2 }
+        val norm = m{ sqrt(x'x) }
+    """
+
+pub fn math_block_def_new() -> MathBlockDef:
+    MathBlockDef()
+
+impl MathBlockDef:
+    static fn new() -> MathBlockDef:
+        MathBlockDef()
+
+impl BlockDefinition for MathBlockDef:
+    fn kind() -> text:
+        "m"
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        _math_parse_payload(payload, ctx)
+
+    fn lexer_mode() -> LexerMode:
+        LexerMode.Math
+
+    fn syntax_features() -> SyntaxFeatures:
+        math_syntax_features()
+
+    fn description() -> text:
+        "Math block with power (^), transpose ('), and implicit multiplication"
+
+    fn examples() -> [BlockExample]:
+        [
+            BlockExample(
+                code: "m{{ x^2 + y^2 }}",
+                description: "Power operator",
+                output: None
+            ),
+            BlockExample(
+                code: "m{{ A' @ A }}",
+                description: "Transpose and matrix multiply",
+                output: None
+            ),
+            BlockExample(
+                code: "m{{ 2x + 3y }}",
+                description: "Implicit multiplication",
+                output: None
+            )
+        ]
+
+    fn highlight(payload: text) -> [HighlightToken]:
+        _math_highlight(payload)
+
+    fn lex(payload: text, pre_lex: PreLexInfo, ctx: BlockContext) -> Result<[BlockToken], BlockError>:
+        _math_lex(payload, pre_lex, ctx)
+
+    fn treesitter_outline(payload: text, pre_lex: PreLexInfo) -> BlockOutlineInfo:
+        _math_treesitter_outline("m", payload, pre_lex)
+
+    fn parse_full(payload: text, pre_lex: PreLexInfo, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        _math_parse_payload(payload, ctx)
+
+    fn skip_policy() -> BlockSkipPolicy:
+        _math_skip_policy()
+
+# ============================================================================
+# Loss Block (loss{})
+# ============================================================================
+
+struct LossBlockDef:
+    r"""Loss block: math mode with automatic backward pass.
+
+    Inherits all math block features plus:
+    - Automatic gradient tracking
+    - Calls .backward() on the result
+
+    Example:
+        loss\{
+            pred = model(x)
+            cross_entropy(pred, y)
+        }
+    """
+
+pub fn loss_block_def_new() -> LossBlockDef:
+    LossBlockDef()
+
+impl LossBlockDef:
+    static fn new() -> LossBlockDef:
+        LossBlockDef()
+
+impl BlockDefinition for LossBlockDef:
+    fn kind() -> text:
+        "loss"
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        _math_parse_payload(payload, ctx)
+
+    fn lexer_mode() -> LexerMode:
+        LexerMode.Math
+
+    fn syntax_features() -> SyntaxFeatures:
+        loss_syntax_features()
+
+    fn description() -> text:
+        "Loss computation with auto-backward"
+
+    fn examples() -> [BlockExample]:
+        [
+            BlockExample(
+                code: "loss{{ mse(pred, target) }}",
+                description: "MSE loss with auto-backward",
+                output: None
+            ),
+            BlockExample(
+                code: "loss{{\n    logits = model(x)\n    cross_entropy(logits, y)\n}}",
+                description: "Multi-line loss computation",
+                output: None
+            )
+        ]
+
+    fn highlight(payload: text) -> [HighlightToken]:
+        _math_highlight(payload)
+
+    fn lex(payload: text, pre_lex: PreLexInfo, ctx: BlockContext) -> Result<[BlockToken], BlockError>:
+        _math_lex(payload, pre_lex, ctx)
+
+    fn treesitter_outline(payload: text, pre_lex: PreLexInfo) -> BlockOutlineInfo:
+        _math_treesitter_outline("loss", payload, pre_lex)
+
+    fn parse_full(payload: text, pre_lex: PreLexInfo, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        _math_parse_payload(payload, ctx)
+
+    fn skip_policy() -> BlockSkipPolicy:
+        _math_skip_policy()
+
+# ============================================================================
+# Nograd Block (nograd{})
+# ============================================================================
+
+struct NogradBlockDef:
+    r"""Nograd block: math mode with gradient tracking disabled.
+
+    Inherits all math block features plus:
+    - Disables gradient tracking
+    - Used for inference/evaluation
+
+    Example:
+        nograd\{
+            val pred = model(x)
+            accuracy(pred, y)
+        }
+    """
+
+pub fn nograd_block_def_new() -> NogradBlockDef:
+    NogradBlockDef()
+
+impl NogradBlockDef:
+    static fn new() -> NogradBlockDef:
+        NogradBlockDef()
+
+impl BlockDefinition for NogradBlockDef:
+    fn kind() -> text:
+        "nograd"
+
+    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        _math_parse_payload(payload, ctx)
+
+    fn lexer_mode() -> LexerMode:
+        LexerMode.Math
+
+    fn syntax_features() -> SyntaxFeatures:
+        nograd_syntax_features()
+
+    fn description() -> text:
+        "Computation with gradient tracking disabled"
+
+    fn examples() -> [BlockExample]:
+        [
+            BlockExample(
+                code: "nograd{{ model(test_data) }}",
+                description: "Inference without gradients",
+                output: None
+            )
+        ]
+
+    fn highlight(payload: text) -> [HighlightToken]:
+        _math_highlight(payload)
+
+    fn lex(payload: text, pre_lex: PreLexInfo, ctx: BlockContext) -> Result<[BlockToken], BlockError>:
+        _math_lex(payload, pre_lex, ctx)
+
+    fn treesitter_outline(payload: text, pre_lex: PreLexInfo) -> BlockOutlineInfo:
+        _math_treesitter_outline("nograd", payload, pre_lex)
+
+    fn parse_full(payload: text, pre_lex: PreLexInfo, ctx: BlockContext) -> Result<BlockValue, BlockError>:
+        _math_parse_payload(payload, ctx)
+
+    fn skip_policy() -> BlockSkipPolicy:
+        _math_skip_policy()

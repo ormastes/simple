@@ -1,0 +1,443 @@
+#![allow(primitive_api)] # Auth A2UI surface exposes scalar timestamps and surface generation counters
+# Caret Multi-Subscription Auth A2UI Surface (`IdeA2uiHost`)
+#
+# Strict 8-column A2UI v1.0 flat screen table, default-deny authority policy,
+# `sendDataModel: false` mounting into `IdeA2uiHost`, non-secret `/view/auth/*`
+# synchronization, and interactive `/draft/auth_input` + `auth.*` action routing.
+
+use common.ui.widget.{UITree}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
+    SubscriptionAuthModeV1,
+    LoginHandoffStateV1,
+    subscription_provider_name_v1
+}
+use std.common.ui.a2ui.types.{
+    A2uiValue,
+    A2uiObjectEntry,
+    A2uiArgPresence,
+    a2ui_obj_get,
+    a2ui_value_as_text
+}
+use std.common.ui.a2ui.screen_table.{KeyedRowRecord, KeyedCollectionView}
+use std.common.app_interface.contracts.{
+    AppOpKind,
+    ReleaseAudience,
+    AppFieldSchema,
+    ResourceDescriptor,
+    QueryDescriptor,
+    CommandDescriptor,
+    DraftContract,
+    AppInterfaceRegistry,
+    app_schema_validate_args
+}
+use std.common.app_interface.authority.{
+    ResourcePolicyRule,
+    OperationPolicyRule,
+    AuthorityPolicy,
+    AuthorityGate,
+    authority_parse_regions_sdn
+}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.login_agent_v1.{CaretLoginSessionV1, CaretLoginAgentV1}
+
+pub fn caret_auth_a2ui_screen_sdn_v1() -> text:
+    var lines: [text] = [
+        "|id, parent, slot, order, region, repeat, key, expression|",
+        "root, null, null, 0, workspace, null, null, \"Column()\"",
+        "header, root, children, 0, workspace, null, null, \"Text(text=\\\"Caret Multi-Subscription Auth\\\")\"",
+        "header_status, root, children, 1, workspace, null, null, \"Text(text=$/view/auth/header_status)\"",
+        "subs_list, root, children, 2, roster, null, null, \"List()\"",
+        "sub_item, subs_list, children, 0, roster, \"/view/auth/subscriptions\", key, \"Column()\"",
+        "sub_select, sub_item, children, 0, roster, null, null, \"Button(action=Event(\\\"auth.select\\\", context={{sub_id: $key}}))\"",
+        "sub_label, sub_select, child, 0, roster, null, null, \"Text(text=$label)\"",
+        "sub_summary, sub_item, children, 1, roster, null, null, \"Text(text=$summary, variant=\\\"caption\\\")\"",
+        "selected_sub, root, children, 3, detail, null, null, \"Text(text=$/view/auth/selected_sub_id)\"",
+        "challenge_url, root, children, 4, detail, null, null, \"Text(text=$/view/auth/challenge_url)\"",
+        "device_code, root, children, 5, detail, null, null, \"Text(text=$/view/auth/device_code)\"",
+        "tunnel_summary, root, children, 6, detail, null, null, \"Text(text=$/view/auth/tunnel_summary)\"",
+        "state_summary, root, children, 7, detail, null, null, \"Text(text=$/view/auth/state_summary)\"",
+        "auth_input, root, children, 8, controls, null, null, \"TextField(label=\\\"Verification / Device Input\\\", value=$/draft/auth_input)\"",
+        "actions_row, root, children, 9, controls, null, null, \"Row()\"",
+        "btn_login, actions_row, children, 0, controls, null, null, \"Button(action=Event(\\\"auth.login\\\", context={{sub_id: $/view/auth/selected_sub_id}}))\"",
+        "btn_login_lbl, btn_login, child, 0, controls, null, null, \"Text(text=\\\"Login\\\")\"",
+        "btn_submit, actions_row, children, 1, controls, null, null, \"Button(action=Event(\\\"auth.submit_input\\\", context={{sub_id: $/view/auth/selected_sub_id, input: $/draft/auth_input}}))\"",
+        "btn_submit_lbl, btn_submit, child, 0, controls, null, null, \"Text(text=\\\"Submit Input\\\")\"",
+        "btn_confirm, actions_row, children, 2, controls, null, null, \"Button(action=Event(\\\"auth.confirm\\\", context={{sub_id: $/view/auth/selected_sub_id}}))\"",
+        "btn_confirm_lbl, btn_confirm, child, 0, controls, null, null, \"Text(text=\\\"Confirm\\\")\"",
+        "btn_switch, actions_row, children, 3, controls, null, null, \"Button(action=Event(\\\"auth.switch\\\", context={{sub_id: $/view/auth/selected_sub_id}}))\"",
+        "btn_switch_lbl, btn_switch, child, 0, controls, null, null, \"Text(text=\\\"Switch\\\")\"",
+        "btn_open, actions_row, children, 4, controls, null, null, \"Button(action=Event(\\\"auth.open_session\\\", context={{sub_id: $/view/auth/selected_sub_id}}))\"",
+        "btn_open_lbl, btn_open, child, 0, controls, null, null, \"Text(text=\\\"Open Session\\\")\"",
+        "btn_cancel, actions_row, children, 5, controls, null, null, \"Button(action=Event(\\\"auth.cancel\\\", context={{sub_id: $/view/auth/selected_sub_id}}))\"",
+        "btn_cancel_lbl, btn_cancel, child, 0, controls, null, null, \"Text(text=\\\"Cancel\\\")\""
+    ]
+    lines.join("\n")
+
+pub fn caret_auth_authority_regions_sdn_v1() -> text:
+    var lines: [text] = [
+        "policy:",
+        "    id: caret_auth_ui_policy",
+        "    schema_version: 1",
+        "    revision: 1",
+        "    default: deny",
+        "    publisher: installed_app_owner",
+        "regions:",
+        "    workspace:",
+        "        parent: null",
+        "        ceiling: [discover, read, subscribe, invoke, compose]",
+        "    roster:",
+        "        parent: workspace",
+        "        ceiling: [read, subscribe, invoke]",
+        "    detail:",
+        "        parent: workspace",
+        "        ceiling: [read, subscribe]",
+        "    controls:",
+        "        parent: workspace",
+        "        ceiling: [read, subscribe, invoke]"
+    ]
+    lines.join("\n")
+
+fn _auth_sub_id_schema() -> [AppFieldSchema]:
+    [AppFieldSchema(name: "sub_id", type_name: "text", required: true, max_bytes: 128)]
+
+fn _auth_submit_input_schema() -> [AppFieldSchema]:
+    [
+        AppFieldSchema(name: "sub_id", type_name: "text", required: true, max_bytes: 128),
+        AppFieldSchema(name: "input", type_name: "text", required: true, max_bytes: 512)
+    ]
+
+pub fn caret_auth_default_authority_policy() -> Result<AuthorityPolicy, text>:
+    val regions = authority_parse_regions_sdn(caret_auth_authority_regions_sdn_v1())?
+    Ok(AuthorityPolicy(
+        id: "caret_auth_ui_policy",
+        schema_version: 1,
+        revision: 1,
+        default_deny: true,
+        publisher: "installed_app_owner",
+        regions: regions,
+        resource_rules: [
+            ResourcePolicyRule(
+                resource_id: "caret.auth.subscriptions",
+                operations: [AppOpKind.Read, AppOpKind.Subscribe],
+                regions: ["roster"],
+                named_query_use_fields: ["key", "label", "summary"],
+                dynamic_query_fields: ["key", "label", "summary"],
+                release_fields: ["key", "label", "summary"],
+                release_audiences: [ReleaseAudience.HumanSurface]
+            ),
+            ResourcePolicyRule(
+                resource_id: "caret.auth.status",
+                operations: [AppOpKind.Read, AppOpKind.Subscribe],
+                regions: ["workspace", "detail"],
+                named_query_use_fields: ["header_status", "selected_sub_id", "challenge_url", "device_code", "tunnel_summary", "state_summary"],
+                dynamic_query_fields: ["header_status", "selected_sub_id", "challenge_url", "device_code", "tunnel_summary", "state_summary"],
+                release_fields: ["header_status", "selected_sub_id", "challenge_url", "device_code", "tunnel_summary", "state_summary"],
+                release_audiences: [ReleaseAudience.HumanSurface]
+            )
+        ],
+        operation_rules: [
+            OperationPolicyRule(
+                operation_id: "auth.select",
+                operations: [AppOpKind.Invoke],
+                regions: ["roster"],
+                requires_activation: false,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            ),
+            OperationPolicyRule(
+                operation_id: "auth.login",
+                operations: [AppOpKind.Invoke],
+                regions: ["controls"],
+                requires_activation: true,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            ),
+            OperationPolicyRule(
+                operation_id: "auth.submit_input",
+                operations: [AppOpKind.Invoke],
+                regions: ["controls"],
+                requires_activation: true,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            ),
+            OperationPolicyRule(
+                operation_id: "auth.confirm",
+                operations: [AppOpKind.Invoke],
+                regions: ["controls"],
+                requires_activation: true,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            ),
+            OperationPolicyRule(
+                operation_id: "auth.switch",
+                operations: [AppOpKind.Invoke],
+                regions: ["controls"],
+                requires_activation: true,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            ),
+            OperationPolicyRule(
+                operation_id: "auth.open_session",
+                operations: [AppOpKind.Invoke],
+                regions: ["controls"],
+                requires_activation: true,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            ),
+            OperationPolicyRule(
+                operation_id: "auth.cancel",
+                operations: [AppOpKind.Invoke],
+                regions: ["controls"],
+                requires_activation: true,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            )
+        ],
+        model_snapshot_release_allowed: false,
+        new_executable_code_allowed: false,
+        policy_changes_allowed: false
+    ))
+
+pub fn caret_auth_register_app_interface() -> Result<AppInterfaceRegistry, text>:
+    val draft = DraftContract(
+        owner: "authenticated_surface",
+        writable_paths: ["/draft/auth_input"],
+        protected_paths: ["/draft/selected_sub_id", "/draft/scope_key"],
+        max_bytes_per_field: 512
+    )
+    var reg = AppInterfaceRegistry.new("caret.auth.ui", "caret_owner", draft)
+    reg.register_resource(ResourceDescriptor(
+        id: "caret.auth.subscriptions",
+        schema_version: 1,
+        owner_provider: "caret_owner",
+        key_field: "key",
+        fields: [
+            AppFieldSchema(name: "key", type_name: "text", required: true, max_bytes: 128),
+            AppFieldSchema(name: "label", type_name: "text", required: true, max_bytes: 256),
+            AppFieldSchema(name: "summary", type_name: "text", required: true, max_bytes: 512)
+        ],
+        permitted_ops: [AppOpKind.Read, AppOpKind.Subscribe]
+    ))?
+    reg.register_resource(ResourceDescriptor(
+        id: "caret.auth.status",
+        schema_version: 1,
+        owner_provider: "caret_owner",
+        key_field: "key",
+        fields: [
+            AppFieldSchema(name: "header_status", type_name: "text", required: true, max_bytes: 512)
+        ],
+        permitted_ops: [AppOpKind.Read, AppOpKind.Subscribe]
+    ))?
+    reg.register_query(QueryDescriptor(
+        id: "caret.auth.subscriptions_view",
+        sources: ["caret.auth.subscriptions"],
+        optional_sources: [],
+        region: "roster",
+        release_audience: ReleaseAudience.HumanSurface,
+        destination_path: "/view/auth/subscriptions",
+        max_rows: 64,
+        max_work_steps: 4096
+    ))?
+    reg.register_command(CommandDescriptor(
+        id: "auth.select",
+        op_kind: AppOpKind.Invoke,
+        region: "roster",
+        arg_fields: _auth_sub_id_schema(),
+        requires_user_activation: false,
+        payload_release: ReleaseAudience.HumanSurface
+    ))?
+    for cmd_id in ["auth.login", "auth.confirm", "auth.switch", "auth.open_session", "auth.cancel"]:
+        reg.register_command(CommandDescriptor(
+            id: cmd_id,
+            op_kind: AppOpKind.Invoke,
+            region: "controls",
+            arg_fields: _auth_sub_id_schema(),
+            requires_user_activation: true,
+            payload_release: ReleaseAudience.HumanSurface
+        ))?
+    reg.register_command(CommandDescriptor(
+        id: "auth.submit_input",
+        op_kind: AppOpKind.Invoke,
+        region: "controls",
+        arg_fields: _auth_submit_input_schema(),
+        requires_user_activation: true,
+        payload_release: ReleaseAudience.HumanSurface
+    ))?
+    Ok(reg)
+
+fn _arg_text(args: [A2uiObjectEntry], key: text) -> text:
+    match a2ui_obj_get(args, key):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+
+pub fn caret_auth_ide_action_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    if action_name == "auth.select":
+        app_schema_validate_args(_auth_sub_id_schema(), args)?
+        return Ok("auth.select:" + _arg_text(args, "sub_id"))
+    if action_name == "auth.submit_input":
+        app_schema_validate_args(_auth_submit_input_schema(), args)?
+        return Ok("auth.submit_input:" + _arg_text(args, "sub_id") + ":" + _arg_text(args, "input"))
+    if (action_name == "auth.login" or action_name == "auth.confirm" or
+            action_name == "auth.switch" or action_name == "auth.open_session" or
+            action_name == "auth.cancel"):
+        app_schema_validate_args(_auth_sub_id_schema(), args)?
+        return Ok(action_name + ":" + _arg_text(args, "sub_id"))
+    Err("unknown_caret_auth_action:" + action_name)
+
+pub fn caret_auth_a2ui_mount_into_ide_host(
+    ide_host: IdeA2uiHost,
+    view_id: text,
+    principal_id: text,
+    secret: text,
+    now_ms: i64
+) -> Result<i64, text>:
+    val policy = caret_auth_default_authority_policy()?
+    var gate = AuthorityGate.new(policy, secret)?
+    val iface = caret_auth_register_app_interface()?
+    val compose_grant = gate.mint_grant(
+        principal_id, view_id, "caret.auth",
+        [AppOpKind.Compose], ["workspace"],
+        false, "n_caret_auth_compose_" + view_id, now_ms + 3600000
+    )?
+    val initial_variant = IdeA2uiHandlerVariant(
+        variant_label: "v1_auth",
+        abi_tag: "caret_auth_handler_abi_v1",
+        handler: caret_auth_ide_action_handler
+    )
+    ide_host.mount_surface(
+        "caret.auth",
+        view_id,
+        principal_id,
+        gate,
+        compose_grant,
+        iface,
+        caret_auth_a2ui_screen_sdn_v1(),
+        "caret_auth_handler_abi_v1",
+        initial_variant,
+        now_ms
+    )
+
+fn _auth_mode_label(mode: SubscriptionAuthModeV1) -> text:
+    match mode:
+        case SubscriptionAuthModeV1.BrowserOAuth: "browser_oauth"
+        case SubscriptionAuthModeV1.DeviceCode: "device_code"
+        case SubscriptionAuthModeV1.ApiKeyEnv: "api_key_env"
+        case SubscriptionAuthModeV1.AdcEnterprise: "adc_enterprise"
+
+fn _handoff_label(state: LoginHandoffStateV1) -> text:
+    match state:
+        case LoginHandoffStateV1.Idle: "idle"
+        case LoginHandoffStateV1.LaunchingCli: "launching_cli"
+        case LoginHandoffStateV1.CapturingChallenge: "capturing_challenge"
+        case LoginHandoffStateV1.AwaitingUserBrowser: "awaiting_user_browser"
+        case LoginHandoffStateV1.AwaitingUserInput: "awaiting_user_input"
+        case LoginHandoffStateV1.VerifyingStatus: "verifying_status"
+        case LoginHandoffStateV1.Authenticated: "authenticated"
+        case LoginHandoffStateV1.Failed: "failed"
+        case LoginHandoffStateV1.Cancelled: "cancelled"
+
+fn _bool_label(b: bool) -> text:
+    if b: "true" else: "false"
+
+pub fn caret_auth_a2ui_sync(
+    ide_host: IdeA2uiHost,
+    view_id: text,
+    store: CaretSubscriptionStoreV1,
+    login_agent: CaretLoginAgentV1,
+    scope_key: text
+) -> Result<UITree, text>:
+    var order: [text] = []
+    var rows: [KeyedRowRecord] = []
+    var active_count: i64 = 0
+    var authed_count: i64 = 0
+    var selected_sub_id = ""
+
+    for p in store.profiles:
+        val prov_name = subscription_provider_name_v1(p.provider)
+        val active_opt = store.active_subscription(scope_key, p.provider)
+        val is_active = match active_opt:
+            case Some(ap): ap.sub_id == p.sub_id
+            case None: false
+        if is_active:
+            active_count = active_count + 1
+            if selected_sub_id == "":
+                selected_sub_id = p.sub_id
+
+        val sess_opt = login_agent.find_session(p.sub_id)
+        val effective_state = match sess_opt:
+            case Some(s): s.state
+            case None: store.profile_status(p.sub_id)
+        if effective_state == LoginHandoffStateV1.Authenticated:
+            authed_count = authed_count + 1
+
+        val active_prefix = if is_active: "* " else: ""
+        val row_label = active_prefix + prov_name + ":" + p.sub_id + " (" + p.label + ")"
+        val row_summary = "mode=" + _auth_mode_label(p.auth_mode) + " status=" + _handoff_label(effective_state)
+
+        order.push(p.sub_id)
+        rows.push(KeyedRowRecord(
+            key: p.sub_id,
+            fields: [
+                A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: p.sub_id)),
+                A2uiObjectEntry(key: "label", value: A2uiValue.Text(value: row_label)),
+                A2uiObjectEntry(key: "summary", value: A2uiValue.Text(value: row_summary))
+            ]
+        ))
+
+    # Prefer an active in-flight login session if present for detail panel.
+    for sess in login_agent.list_sessions():
+        if (sess.state == LoginHandoffStateV1.CapturingChallenge or
+                sess.state == LoginHandoffStateV1.AwaitingUserBrowser or
+                sess.state == LoginHandoffStateV1.AwaitingUserInput or
+                sess.state == LoginHandoffStateV1.VerifyingStatus):
+            selected_sub_id = sess.sub_id
+            break
+
+    if selected_sub_id == "" and store.profiles.len() > 0:
+        selected_sub_id = store.profiles[0].sub_id
+
+    val header_status = "scope=" + scope_key +
+        " | profiles=" + store.profiles.len().to_string() +
+        " | active=" + active_count.to_string() +
+        " | authenticated=" + authed_count.to_string()
+
+    var challenge_url = "(none)"
+    var device_code = "(none)"
+    var tunnel_summary = "local"
+    var state_summary = "state=" + _handoff_label(store.profile_status(selected_sub_id))
+
+    match login_agent.find_session(selected_sub_id):
+        case Some(sess):
+            if sess.challenge.auth_url != "":
+                challenge_url = sess.challenge.auth_url
+            if sess.challenge.device_code != "":
+                device_code = sess.challenge.device_code
+            if sess.tunnel_suggestion != "":
+                tunnel_summary = sess.tunnel_suggestion
+            elif sess.is_remote:
+                tunnel_summary = "remote: " + sess.ssh_target
+            state_summary = "state=" + _handoff_label(sess.state) +
+                " google_oauth=" + _bool_label(sess.challenge.is_google_oauth) +
+                " hw_key=" + _bool_label(sess.challenge.hw_key_hint)
+        case None:
+            ()
+
+    ide_host.publish_surface_view_data(view_id, "/view/auth/header_status", A2uiValue.Text(value: header_status))?
+    ide_host.publish_surface_view_data(view_id, "/view/auth/selected_sub_id", A2uiValue.Text(value: selected_sub_id))?
+    ide_host.publish_surface_view_data(view_id, "/view/auth/challenge_url", A2uiValue.Text(value: challenge_url))?
+    ide_host.publish_surface_view_data(view_id, "/view/auth/device_code", A2uiValue.Text(value: device_code))?
+    ide_host.publish_surface_view_data(view_id, "/view/auth/tunnel_summary", A2uiValue.Text(value: tunnel_summary))?
+    ide_host.publish_surface_view_data(view_id, "/view/auth/state_summary", A2uiValue.Text(value: state_summary))?
+
+    val collection = KeyedCollectionView(
+        path: "/view/auth/subscriptions",
+        order: order,
+        rows: rows
+    )
+    ide_host.sync_surface_collections(view_id, [collection])
+
+export caret_auth_a2ui_screen_sdn_v1, caret_auth_authority_regions_sdn_v1
+export caret_auth_default_authority_policy, caret_auth_register_app_interface
+export caret_auth_ide_action_handler, caret_auth_a2ui_mount_into_ide_host, caret_auth_a2ui_sync

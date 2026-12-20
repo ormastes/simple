@@ -1,0 +1,125 @@
+"""
+# Explicit Import & Re-export Owners for Stage 3 HIR Surface Projection
+
+Regression guards for four Stage 3 HIR failures on release/1.0.0:
+1. `compiler.backend.env` (`EvalContext` module slot dispatch) and backend facades
+   (`sdn`, `compiler`, `interpreter`) must explicitly import
+   `BackendError`/`Value` instead of relying solely on `backend_types.*`,
+   because glob imports are not import-origins for cross-module surface projection.
+2. `driver_aot_native_output.spl` calls `cpu_count_checked()` and must keep
+   `use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count_checked}` while staying
+   below the 80-statement slimming boundary.
+3. `std.io_runtime` must re-export `file_read_bytes_at` from
+   `nogc_sync_mut.io_runtime`.
+4. `std.nogc_sync_mut.ffi.io` must re-export `file_read_text` from its
+   declaring owner `std.nogc_sync_mut.io.file_ops`, not `sffi.io`.
+"""
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn _count_use_statements(src: text) -> i64:
+    var count: i64 = 0
+    for line in src.split("\n"):
+        if line.starts_with("use ") or line.starts_with("pub use "):
+            count = count + 1
+    count
+
+fn _has_line_with(src: text, a: text, b: text) -> bool:
+    for line in src.split("\n"):
+        if line.contains(a) and line.contains(b):
+            return true
+    false
+
+fn _block_has_ident(src: text, header: text, ident: text) -> bool:
+    var in_block = false
+    var block_text = ""
+    for line in src.split("\n"):
+        if not in_block and line.contains(header):
+            block_text = line
+            if line.contains("{") and not line.contains("}"):
+                in_block = true
+            else:
+                for tok in block_text.replace("{", " ").replace("}", " ").replace(",", " ").split(" "):
+                    if tok.trim() == ident:
+                        return true
+                block_text = ""
+        elif in_block:
+            block_text = block_text + " " + line
+            if line.contains("}"):
+                in_block = false
+                for tok in block_text.replace("{", " ").replace("}", " ").replace(",", " ").split(" "):
+                    if tok.trim() == ident:
+                        return true
+                block_text = ""
+    false
+
+describe "Stage 3 HIR explicit import and re-export owners":
+    it "explicitly imports BackendError, Value, ObjectStore, HirModule, HirType, and SymbolId in env and backend facades":
+        val env_src = rt_file_read_text("src/compiler/70.backend/backend/env.spl") ?? ""
+        val sdn_src = rt_file_read_text("src/compiler/70.backend/backend/sdn.spl") ?? ""
+        val compiler_src = rt_file_read_text("src/compiler/70.backend/backend/compiler.spl") ?? ""
+        val interp_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter.spl") ?? ""
+        val calls_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_calls.spl") ?? ""
+        val binop_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_binop.spl") ?? ""
+        val compare_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_compare.spl") ?? ""
+        val control_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_control.spl") ?? ""
+        val convert_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_convert.spl") ?? ""
+        val expr_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_expr.spl") ?? ""
+        val optional_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_optional.spl") ?? ""
+        val places_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_places.spl") ?? ""
+
+        expect(env_src).to_contain('use compiler.backend.backend_types.{BackendError, Value}')
+        expect(env_src).to_contain('use compiler.backend.objects.{ObjectStore}')
+        expect(sdn_src).to_contain('use compiler.backend.backend_types.{BackendResult, BackendError, Value}')
+        expect(compiler_src).to_contain('use compiler.backend.backend_types.{BackendResult, BackendError, Value}')
+        expect(interp_src).to_contain('use compiler.backend.backend_types.{BackendResult, BackendError, Value}')
+        expect(interp_src).to_contain('use compiler.hir.hir_types.{HirModule, HirSymbol, SymbolId}')
+        expect(calls_src).to_contain('use compiler.backend.backend_types.{BackendError, Value}')
+        expect(calls_src).to_contain('use compiler.hir.hir_types.{HirSymbol, HirModule, SymbolId}')
+        expect(binop_src).to_contain('use compiler.backend.backend_types.{BackendError, Value}')
+        expect(compare_src).to_contain('use compiler.backend.backend_types.{BackendError, Value}')
+        expect(control_src).to_contain('use compiler.hir.hir_types.{HirType, SymbolId}')
+        expect(control_src).to_contain('use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1')
+        expect(convert_src).to_contain('use compiler.hir.hir_types.{HirType, SymbolId}')
+        expect(convert_src).to_contain('use compiler.backend.backend_types.{BackendError, Value}')
+        expect(expr_src).to_contain('use compiler.backend.backend_types.{BackendError, Value, backend_value_option_v1}')
+        expect(optional_src).to_contain('use compiler.hir.hir_types.{HirType}')
+        expect(optional_src).to_contain('use compiler.backend.backend_types.{BackendError, Value, backend_value_bool_v1')
+        expect(places_src).to_contain('use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1}')
+
+    it "keeps EvalContext free of optional JitDispatchFn alias field and routes via slot helpers":
+        val env_src = rt_file_read_text("src/compiler/70.backend/backend/env.spl") ?? ""
+        val calls_src = rt_file_read_text("src/compiler/70.backend/backend/interpreter_calls.spl") ?? ""
+        val jit_src = rt_file_read_text("src/compiler/70.backend/backend/jit_interpreter.spl") ?? ""
+        val reg_src = rt_file_read_text("src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl") ?? ""
+
+        expect(env_src.contains("jit_dispatch_fn:")).to_equal(false)
+        expect(env_src.contains("call_jit_dispatch")).to_equal(false)
+        expect(env_src.contains("JitDispatchFn")).to_equal(false)
+        expect(env_src).to_contain("pub fn register_jit_dispatch_fn(")
+        expect(env_src).to_contain("pub fn invoke_jit_dispatch(")
+        expect(calls_src).to_contain("invoke_jit_dispatch")
+        expect(calls_src.contains("jit_dispatch_fn")).to_equal(false)
+        expect(calls_src.contains("call_jit_dispatch")).to_equal(false)
+        expect(jit_src).to_contain('use compiler.backend.backend_types.{BackendResult, BackendError, Value}')
+        expect(jit_src).to_contain('use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirEnum, HirClass, HirTrait, HirImpl, HirExpr, HirStmt}')
+        expect(jit_src).to_contain('use compiler.backend.env.{EvalContext, Environment, register_jit_dispatch_fn}')
+        expect(jit_src.contains("jit_dispatch_fn:")).to_equal(false)
+        expect(jit_src.contains("call_jit_dispatch")).to_equal(false)
+        expect(reg_src).to_contain("val dependency_name = hir_dependency_type_name(dependency)")
+        expect(reg_src).to_contain("var separator = name.byte_len() - 1")
+
+    it "keeps cpu_count_checked imported in driver_aot_native_output within slim limit":
+        val native = rt_file_read_text("src/compiler/80.driver/driver_aot_native_output.spl") ?? ""
+
+        expect(native).to_contain('use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count_checked}')
+        expect(native).to_contain("cpu_count_checked()")
+        expect(_count_use_statements(native)).to_be_less_than(80)
+
+    it "re-exports file_read_bytes_at and file_read_text from declaring owners":
+        val io_runtime_shim = rt_file_read_text("src/lib/io_runtime.spl") ?? ""
+        val ffi_io = rt_file_read_text("src/lib/nogc_sync_mut/ffi/io.spl") ?? ""
+
+        expect(_has_line_with(io_runtime_shim, "file_read_bytes_at", "from nogc_sync_mut.io_runtime")).to_equal(true)
+        expect(ffi_io).to_contain('export use std.nogc_sync_mut.io.file_ops.{file_modified_time, file_mmap_read_text, file_read_text}')
+        expect(_block_has_ident(ffi_io, 'export use std.nogc_sync_mut.sffi.io.', "file_read_text")).to_equal(false)

@@ -1,0 +1,104 @@
+# Secure-Coding Crypto Policy Audit (§8 Enforcement, release/1.0.0)
+#
+# Scans Simple source text for prohibited cryptographic patterns in changed
+# application code while honoring explicit primitive-owner and test-fixture
+# annotations (`@allow(crypto_primitive_owner)`, `@allow(crypto_test_fixture)`).
+#
+# Rules:
+#   SEQ-001: Fast non-cryptographic hash (xxh3, gxhash, crc32) used in a
+#            release/trust/manifest verification context.
+#   SEQ-002: Deterministic or hardcoded key/passphrase helper (_gen_key_bytes,
+#            default_pass) outside an exempted fixture/legacy annotation.
+#   SEQ-003: Direct low-level primitive import (os.crypto.ml_dsa/ml_kem/slh_dsa
+#            or std.common.crypto.aes_gcm) outside primitive-owner/test paths.
+#   SEQ-004: Unchecked authentication/open result discard (`val _ = ...`).
+
+pub struct CryptoPolicyViolation:
+    rule_id: text
+    path: text
+    line: i64
+    message: text
+
+fn _is_primitive_owner_or_test(path: text) -> bool:
+    if path.starts_with("src/lib/common/crypto/"):
+        return true
+    if path.starts_with("src/os/crypto/"):
+        return true
+    if path.starts_with("test/"):
+        return true
+    false
+
+fn _has_fast_hash_token(line: text) -> bool:
+    line.contains("xxh3") or line.contains("gxhash") or line.contains("crc32")
+
+fn _has_trust_context_token(line: text) -> bool:
+    line.contains("verify_release") or line.contains("trusted_root") or line.contains("manifest_digest") or line.contains("release_digest")
+
+fn _has_low_level_import(line: text) -> bool:
+    if not line.trim().starts_with("use "):
+        return false
+    line.contains("os.crypto.ml_dsa") or line.contains("os.crypto.ml_kem") or line.contains("os.crypto.slh_dsa") or line.contains("std.common.crypto.aes_gcm")
+
+fn _has_discarded_auth(line: text) -> bool:
+    val trimmed = line.trim()
+    if not trimmed.starts_with("val _ = "):
+        return false
+    trimmed.contains("aes256_gcm_open") or trimmed.contains("chacha20_poly1305_open") or trimmed.contains("verify_release") or trimmed.contains("sealer_open")
+
+pub fn audit_source_for_crypto_policy(path: text, source: text) -> [CryptoPolicyViolation]:
+    var violations: [CryptoPolicyViolation] = []
+    if source.contains("@allow(crypto_primitive_owner)") or source.contains("@allow(crypto_test_fixture)"):
+        return violations
+
+    val owner_or_test = _is_primitive_owner_or_test(path)
+    val lines = source.split("\n")
+    var prev_allowed = false
+    var idx = 0
+    while idx < lines.len():
+        val line_no = idx + 1
+        val line = lines[idx]
+        val trimmed = line.trim()
+        val line_allowed = prev_allowed or line.contains("@allow(crypto_primitive_owner)") or line.contains("@allow(crypto_test_fixture)")
+
+        if trimmed.starts_with("#") or line_allowed:
+            prev_allowed = line.contains("@allow(crypto_primitive_owner)") or line.contains("@allow(crypto_test_fixture)")
+            idx = idx + 1
+            continue
+
+        if _has_fast_hash_token(line) and _has_trust_context_token(line):
+            violations.push(CryptoPolicyViolation(
+                rule_id: "SEQ-001",
+                path: path,
+                line: line_no,
+                message: "non-cryptographic fingerprint (xxh3/gxhash/crc32) must not be used for release or trust verification"
+            ))
+
+        if (line.contains("_gen_key_bytes") or line.contains("default_pass")) and not path.starts_with("test/"):
+            violations.push(CryptoPolicyViolation(
+                rule_id: "SEQ-002",
+                path: path,
+                line: line_no,
+                message: "deterministic keygen or hardcoded default passphrase is prohibited outside exempted test fixtures"
+            ))
+
+        if not owner_or_test and _has_low_level_import(line):
+            violations.push(CryptoPolicyViolation(
+                rule_id: "SEQ-003",
+                path: path,
+                line: line_no,
+                message: "application code must import std.common.crypto.purpose or std.common.crypto.typed instead of low-level primitive modules"
+            ))
+
+        if _has_discarded_auth(line):
+            violations.push(CryptoPolicyViolation(
+                rule_id: "SEQ-004",
+                path: path,
+                line: line_no,
+                message: "authentication or verification result must be checked, never discarded with `val _ =`"
+            ))
+
+        prev_allowed = false
+        idx = idx + 1
+    violations
+
+export CryptoPolicyViolation, audit_source_for_crypto_policy

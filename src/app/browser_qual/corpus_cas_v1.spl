@@ -1,0 +1,270 @@
+# Browser Qualification Corpus Manifest, CAS SHA-256 Verifier & 135-Tile Signature Packer (BPWC-W2)
+#
+# Owns:
+#   - Fail-closed parser/loader for `config/ui/browser_m0_corpus_manifest_v1.sdn`.
+#   - Content-Addressed Store (CAS) SHA-256 payload digest verification.
+#   - 10-market, <=25 M0 fixture, 80/20 dev/holdout split validator.
+#   - Bounded 135-tile (15x9 grid, <= 1,080 bytes) FNV-1a tile-signature packer
+#     and basis-point diff comparator for compact artifact retention.
+
+use app.browser.browser_types.{BrowserFlag, BrowserByteCount, BrowserPixelSize}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+
+pub val BROWSER_M0_CORPUS_MANIFEST_SCHEMA_V1: text = "simple.browser-m0-corpus-manifest/v1"
+pub val BROWSER_M0_CORPUS_MANIFEST_PATH_V1: text = "config/ui/browser_m0_corpus_manifest_v1.sdn"
+pub val BROWSER_TILE_COLS_V1: i32 = 15
+pub val BROWSER_TILE_ROWS_V1: i32 = 9
+pub val BROWSER_TILE_COUNT_V1: i64 = 135
+pub val BROWSER_TILE_SIG_MAX_BYTES_V1: i64 = 1080
+
+pub struct BrowserM0CorpusEntryV1:
+    fixture_id: text
+    market_id: text
+    locale: text
+    script_direction: text
+    cohort: text
+    route_kind: text
+    sha256: text
+
+@allow(primitive_api)  # Manifest summary counts derived directly from immutable SDN manifest
+pub struct BrowserM0CorpusManifestV1:
+    ok: bool
+    error: text
+    schema: text
+    entry_count: i64
+    dev_count: i64
+    holdout_count: i64
+    market_count: i64
+    entries: [BrowserM0CorpusEntryV1]
+
+fn _err_manifest(reason: text, schema: text) -> BrowserM0CorpusManifestV1:
+    BrowserM0CorpusManifestV1(
+        ok: false,
+        error: reason,
+        schema: schema,
+        entry_count: 0,
+        dev_count: 0,
+        holdout_count: 0,
+        market_count: 0,
+        entries: []
+    )
+
+fn _strip_quotes(raw: text) -> text:
+    val t = raw.trim()
+    val blen = t.byte_len()
+    if blen >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.slice(1, blen - 1)
+    t
+
+fn _contains_str(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+fn _is_hex64_lower(raw: text) -> bool:
+    if raw.byte_len() != 64:
+        return false
+    var i: i64 = 0
+    while i < 64:
+        val c = raw.slice(i, i + 1)
+        val ok = (
+            (c >= "0" and c <= "9") or
+            (c >= "a" and c <= "f")
+        )
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+pub fn m0_micro_fixture_payload_v1(fixture_id: text) -> text:
+    """Return the deterministic HTML payload associated with an M0 manifest fixture_id."""
+    match fixture_id:
+        "ko_kr_hangul_form": "<!DOCTYPE html><html lang='ko'><meta charset='utf-8'><body><h1>Hangul Input ko-KR</h1><form><input name='q' value='ganada'></form></body></html>"
+        "ko_kr_portal_list": "<!DOCTYPE html><html lang='ko'><meta charset='utf-8'><body><nav>Portal List</nav><article>Mixed Latin ko-KR 2026</article></body></html>"
+        "ja_jp_ruby_ime": "<!DOCTYPE html><html lang='ja'><meta charset='utf-8'><body><p><ruby>Kanji<rt>kanji</rt></ruby> IME ja-JP</p></body></html>"
+        "ja_jp_vertical_tategaki": "<!DOCTYPE html><html lang='ja'><meta charset='utf-8'><body style='writing-mode:vertical-rl'><p>Vertical Layout ja-JP</p></body></html>"
+        "zh_hant_tw_break": "<!DOCTYPE html><html lang='zh-Hant'><meta charset='utf-8'><body><h1>Traditional Chinese zh-Hant-TW</h1><p>Line break</p></body></html>"
+        "zh_hant_tw_shop": "<!DOCTYPE html><html lang='zh-Hant'><meta charset='utf-8'><body><div>Price NT 1280</div></body></html>"
+        "hi_in_devanagari_conjunct": "<!DOCTYPE html><html lang='hi'><meta charset='utf-8'><body><h1>Devanagari hi-IN</h1><input value='conjunct'></body></html>"
+        "hi_in_mixed_portal": "<!DOCTYPE html><html lang='hi'><meta charset='utf-8'><body><p>India 2026 Service Portal</p></body></html>"
+        "th_th_no_space_wrap": "<!DOCTYPE html><html lang='th'><meta charset='utf-8'><body><p style='width:120px'>ThaiNoSpaceLineWrap th-TH</p></body></html>"
+        "th_th_tall_glyphs": "<!DOCTYPE html><html lang='th'><meta charset='utf-8'><body><h2>Tall Glyph Metrics th-TH</h2></body></html>"
+        "ar_sa_rtl_bidi_caret": "<!DOCTYPE html><html lang='ar' dir='rtl'><meta charset='utf-8'><body><h1>RTL Bidi 123 ar-SA</h1><input dir='rtl' value='42'></body></html>"
+        "ar_sa_rtl_nav_mirror": "<!DOCTYPE html><html lang='ar' dir='rtl'><meta charset='utf-8'><body><nav>Home News RTL</nav></body></html>"
+        "de_de_long_compound": "<!DOCTYPE html><html lang='de'><meta charset='utf-8'><body><h1>Donaudampfschifffahrtsgesellschaft</h1><p>1.299,50 EUR</p></body></html>"
+        "de_de_form_validation": "<!DOCTYPE html><html lang='de'><meta charset='utf-8'><body><form><label>Strasse</label><input value='Musterstrasse'></form></body></html>"
+        "fr_fr_nbsp_price": "<!DOCTYPE html><html lang='fr'><meta charset='utf-8'><body><p>Prix&nbsp;: 42,50&nbsp;EUR</p></body></html>"
+        "fr_fr_public_help": "<!DOCTYPE html><html lang='fr'><meta charset='utf-8'><body><h1>Aide et demarches</h1></body></html>"
+        "pt_br_gov_service": "<!DOCTYPE html><html lang='pt-BR'><meta charset='utf-8'><body><h1>Servicos Publicos</h1><p>BRL 99,90</p></body></html>"
+        "pt_br_news_article": "<!DOCTYPE html><html lang='pt-BR'><meta charset='utf-8'><body><article>Noticias pt-BR</article></body></html>"
+        "en_us_spa_hydration": "<!DOCTYPE html><html lang='en-US'><body><main id='app' data-hydrated='true'><button>Open Modal</button></main></body></html>"
+        "en_us_media_prefers": r"<!DOCTYPE html><html lang='en-US'><style>@media (prefers-color-scheme: dark) { body { background: #0D1117; } }</style><body><h1>Theme Check</h1></body></html>"
+        _: ""
+
+pub fn parse_browser_m0_corpus_manifest_sdn_v1(raw: text) -> BrowserM0CorpusManifestV1:
+    """Parse and fail-closed validate `simple.browser-m0-corpus-manifest/v1` SDN text."""
+    var schema = ""
+    var entries: [BrowserM0CorpusEntryV1] = []
+    var fixture_ids: [text] = []
+    var markets: [text] = []
+    var dev_count: i64 = 0
+    var holdout_count: i64 = 0
+    var in_table = false
+
+    val normalized = raw.replace("\r\n", "\n")
+    for raw_line in normalized.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed == "fixtures |fixture_id, market_id, locale, script_direction, cohort, route_kind, sha256|":
+            in_table = true
+            continue
+        if trimmed.starts_with("fixtures |"):
+            return _err_manifest("unexpected fixtures header signature", schema)
+        val is_indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+        if in_table and is_indented:
+            val cols = trimmed.split(",")
+            if cols.len() != 7:
+                return _err_manifest("malformed fixtures row", schema)
+            val fid = cols[0].trim()
+            val mid = cols[1].trim()
+            val loc = cols[2].trim()
+            val dir = cols[3].trim()
+            val cohort = cols[4].trim()
+            val route = cols[5].trim()
+            val digest = cols[6].trim()
+            if fid == "" or mid == "" or loc == "" or route == "":
+                return _err_manifest("empty field in fixtures row", schema)
+            if _contains_str(fixture_ids, fid):
+                return _err_manifest("duplicate fixture_id: {fid}", schema)
+            if dir != "ltr" and dir != "rtl":
+                return _err_manifest("invalid script_direction: {dir}", schema)
+            if cohort != "dev" and cohort != "holdout":
+                return _err_manifest("invalid cohort: {cohort}", schema)
+            if not _is_hex64_lower(digest):
+                return _err_manifest("invalid sha256 digest for {fid}", schema)
+            fixture_ids.push(fid)
+            if not _contains_str(markets, mid):
+                markets.push(mid)
+            if cohort == "dev":
+                dev_count = dev_count + 1
+            else:
+                holdout_count = holdout_count + 1
+            entries.push(BrowserM0CorpusEntryV1(
+                fixture_id: fid,
+                market_id: mid,
+                locale: loc,
+                script_direction: dir,
+                cohort: cohort,
+                route_kind: route,
+                sha256: digest
+            ))
+            continue
+        in_table = false
+        val cidx = trimmed.index_of(":")
+        if cidx <= 0:
+            return _err_manifest("expected key:value line", schema)
+        val key = trimmed.slice(0, cidx).trim()
+        val raw_val = trimmed.slice(cidx + 1, trimmed.byte_len()).trim()
+        if key == "schema":
+            schema = _strip_quotes(raw_val)
+        elif key == "milestone" or key == "max_m0_fixtures" or key == "dev_pct_target" or key == "holdout_pct_target":
+            if _strip_quotes(raw_val) == "":
+                return _err_manifest("empty metadata key: {key}", schema)
+        else:
+            return _err_manifest("unknown manifest key: {key}", schema)
+
+    if schema != BROWSER_M0_CORPUS_MANIFEST_SCHEMA_V1:
+        return _err_manifest("unexpected schema: {schema}", schema)
+    if entries.len() == 0 or entries.len() > 25:
+        return _err_manifest("M0 fixture count outside [1, 25]", schema)
+
+    BrowserM0CorpusManifestV1(
+        ok: true,
+        error: "",
+        schema: schema,
+        entry_count: entries.len(),
+        dev_count: dev_count,
+        holdout_count: holdout_count,
+        market_count: markets.len(),
+        entries: entries
+    )
+
+pub fn load_browser_m0_corpus_manifest_v1(path: text) -> BrowserM0CorpusManifestV1:
+    """Load and validate M0 corpus manifest SDN file without following symlinks."""
+    val raw = match file_read_regular_no_follow_bounded(path, 131072):
+        case Ok(txt): txt
+        case Err(reason): return _err_manifest("read_failed: {reason}", "")
+    parse_browser_m0_corpus_manifest_sdn_v1(raw)
+
+pub fn verify_cas_entry_digest_v1(expected_sha256: text, payload: text) -> BrowserFlag:
+    """Verify CAS SHA-256 integrity of a fixture payload against its manifest digest."""
+    if not _is_hex64_lower(expected_sha256) or payload == "":
+        return BrowserFlag.Off
+    if sha256_text(payload) == expected_sha256:
+        return BrowserFlag.On
+    BrowserFlag.Off
+
+pub fn evaluate_cohort_split_v1(manifest: BrowserM0CorpusManifestV1) -> text:
+    """Validate <= 25 M0 fixtures, 10 launch markets, and exact 80/20 dev/holdout split."""
+    if not manifest.ok:
+        return "FAIL_INVALID_MANIFEST"
+    if manifest.entry_count <= 0 or manifest.entry_count > 25:
+        return "FAIL_M0_FIXTURE_CAP"
+    if manifest.market_count < 10:
+        return "FAIL_MISSING_MARKETS"
+    val dev_pct = (manifest.dev_count * 100) / manifest.entry_count
+    val hold_pct = (manifest.holdout_count * 100) / manifest.entry_count
+    if dev_pct != 80 or hold_pct != 20:
+        return "FAIL_COHORT_SPLIT_80_20"
+    "PASS"
+
+@allow(primitive_api)  # Compact 135-tile FNV-1a visual signature packer (<= 1,080 B budget)
+pub fn compute_tile_signatures_135_v1(pixels: [u32], width: i32, height: i32) -> [u64]:
+    """Compute 135 (15x9) deterministic FNV-1a 64-bit tile signatures over `pixels`."""
+    var hashes: [u64] = []
+    var t: i64 = 0
+    while t < BROWSER_TILE_COUNT_V1:
+        hashes.push(0xCBF29CE484222325u64)
+        t = t + 1
+    if width <= 0 or height <= 0 or pixels.len() != (width * height).to_i64():
+        return []
+    val cols = BROWSER_TILE_COLS_V1
+    val rows = BROWSER_TILE_ROWS_V1
+    var py: i32 = 0
+    while py < height:
+        var ty: i32 = (py * rows) / height
+        if ty >= rows:
+            ty = rows - 1
+        var px: i32 = 0
+        while px < width:
+            var tx: i32 = (px * cols) / width
+            if tx >= cols:
+                tx = cols - 1
+            val tidx = (ty * cols + tx).to_i64()
+            val argb = pixels[(py * width + px).to_i64()].to_u64()
+            var h = hashes[tidx]
+            h = (h ^ (argb & 0xFFFFFFFFu64)) * 0x100000001B3u64
+            hashes[tidx] = h
+            px = px + 1
+        py = py + 1
+    hashes
+
+@allow(primitive_api)  # Basis-point diff ratio across 135 tile signatures
+pub fn diff_tile_signatures_135_bps_v1(sigs_a: [u64], sigs_b: [u64]) -> i64:
+    """Compare two 135-tile signatures and return changed-tile basis points `[0..10000]`."""
+    if sigs_a.len() != BROWSER_TILE_COUNT_V1 or sigs_b.len() != BROWSER_TILE_COUNT_V1:
+        return -1
+    var changed: i64 = 0
+    var i: i64 = 0
+    while i < BROWSER_TILE_COUNT_V1:
+        if sigs_a[i] != sigs_b[i]:
+            changed = changed + 1
+        i = i + 1
+    (changed * 10000) / BROWSER_TILE_COUNT_V1
+
+pub fn tile_signature_byte_budget_v1(sigs: [u64]) -> BrowserByteCount:
+    """Return packed size in bytes (`sigs.len() * 8`, `<= 1,080` bytes for 135 tiles)."""
+    BrowserByteCount(value: sigs.len() * 8)

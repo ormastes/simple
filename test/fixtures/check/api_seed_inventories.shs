@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../.."
+root=$PWD
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+api=scripts/check/check-api-arch-guard.shs
+seed=scripts/check/check-seed-parse-superset.shs
+mkdir -p "$work/scripts/check" "$work/bin"
+cp "$api" "$seed" "$work/scripts/check/"
+sed -n '/^ROOTS="$/,/^"$/p' "$api" | sed '1d;$d' > "$work/roots"
+sed -n '/^    ARCH_DOCS="$/,/^"$/p' "$api" | sed '1d;$d' > "$work/docs"
+cd "$work"
+ln -s "$root/scripts/lib" scripts/lib
+mkdir -p src doc/08_tracking/api_surface
+ln -s "$root/src/compiler_rust" src/compiler_rust
+while read -r dir; do
+    mkdir -p "$dir"
+    echo 'export fixture_symbol' >"$dir/module with spaces.spl"
+done <roots
+while read -r doc; do
+    mkdir -p "$(dirname "$doc")"
+    echo fixture >"$doc"
+done <docs
+export REAL_FIND="$(command -v find)"
+cat >bin/find <<'SH'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit 3
+[ "${PARTIAL:-0}" = 0 ] || exit 9
+SH
+export PATH="$work/bin:$PATH"
+chmod +x bin/find
+cases=0
+check() {
+    status=$1 marker=$2; shift 2
+    rc=0
+    "$@" >log 2>&1 || rc=$?
+    if [ "$rc" -ne "$status" ] || ! grep -Fq "$marker" log; then cat log >&2; exit 1; fi
+    cases=$((cases + 1))
+}
+check 0 'baseline refreshed' sh "$api" --update-baseline
+check 0 '9 sources and 4 architecture hashes' sh "$api"
+check 2 'cannot enumerate' env PARTIAL=1 sh "$api"
+echo 'export extra_name' >>'src/app/cli/module with spaces.spl'
+check 1 'extra_name' sh "$api"
+: >doc/08_tracking/api_surface/arch_doc_hashes.txt
+check 2 'empty arch-doc' sh "$api"
+rm 'src/app/cli/module with spaces.spl'
+check 2 'empty source root' sh "$api"
+export SEED_SUPERSET_FILE_LIST="$work/list" WORK_DIR="$work/scratch"
+mkdir scratch
+touch scratch/keep
+: >list
+check 0 'SKIP:' sh "$seed"
+printf 'src/app/cli/missing.spl' >list
+check 2 'missing source' sh "$seed"
+printf 'src/os/kernel/net/module with spaces.spl' >list
+check 0 '1 bootstrap-path' sh "$seed"
+unset SEED_SUPERSET_FILE_LIST
+export SEED_SUPERSET_ROOTS='src/os/kernel/net src/app/cli'
+check 2 'empty root' sh "$seed"
+check 2 'cannot enumerate' env PARTIAL=1 sh "$seed"
+test -f scratch/keep
+echo "PASS — $cases API and seed inventory controls"

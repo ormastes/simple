@@ -1,0 +1,170 @@
+use app.pkg.registry_binding.{_bind_package_registry_fields, load_package_registry_binding}
+use app.pkg.registry_transport.{registry_metadata_object_target, registry_snapshot_target}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1, bounded_http_response_length_for_media_v1,
+    bounded_http_response_length_v1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
+use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_https_get_bytes_v1, _win_bounded_https_response_v1}
+
+fn main() -> i64:
+    if not _probe_registry_metadata_paths():
+        return 1
+    if not _probe_registry_client_binding():
+        return 1
+    if not _probe_win_registry_response():
+        return 1
+    val header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
+    match bounded_http_response_length_for_media_v1(header, 3, "application/octet-stream"):
+        case Ok(size):
+            if size != 3:
+                print "FAIL bounded header reported the wrong byte length"
+                return 1
+        case Err(reason):
+            print "FAIL valid binary framing was refused: {reason}"
+            return 1
+    if not _probe_http_refused(bounded_http_response_length_v1(header, 3), "http_framing_required"):
+        print "FAIL an existing SDN RPC accepted binary media"
+        return 1
+    if not _probe_http_refused(bounded_http_response_length_for_media_v1(header, 2, "application/octet-stream"), "http_body_limit"):
+        print "FAIL binary content exceeded its read bound"
+        return 1
+    val plaintext = BoundedHttpTargetV1(tls: false, host: "127.0.0.1", port: 80, address: "127.0.0.1", path: "/sample.spk")
+    match bounded_https_get_bytes_v1(plaintext, "application/octet-stream", 100, 3):
+        case Err(reason):
+            if reason != "http_scheme_refused":
+                print "FAIL unexpected plaintext request refusal: {reason}"
+                return 1
+        case Ok(_):
+            print "FAIL registry HTTPS transport accepted a plaintext target"
+            return 1
+    print "PASS bounded GET preflight requires HTTPS and matching binary media and byte bounds"
+    var raw: [u8] = []
+    for index in 0..header.byte_len():
+        raw.push(header.byte_at(index) as u8)
+    raw.push(0u8)
+    raw.push(128u8)
+    raw.push(255u8)
+    var reader = BoundedHttpReadV1.create_for_media(3, "application/octet-stream")
+    match reader.feed(raw):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL binary wire framing: {reason}"
+            return 1
+    val payload = match reader.finish_bytes():
+        case Ok(bytes): bytes
+        case Err(reason):
+            print "FAIL binary wire reader refused exact response: {reason}"
+            return 1
+    if payload.len() != 3:
+        print "FAIL binary payload length changed"
+        return 1
+    if payload[0] != 0u8 or payload[1] != 128u8 or payload[2] != 255u8:
+        print "FAIL binary payload bytes changed"
+        return 1
+    print "PASS bounded GET response preserves exact binary bytes"
+    0
+
+fn _probe_http_refused(result: Result<i64, text>, expected: text) -> bool:
+    match result:
+        case Ok(_): false
+        case Err(reason): reason == expected
+
+fn _probe_win_registry_response() -> bool:
+    val headers = "Content-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close"
+    val body = [0u8, 128u8, 255u8]
+    match _win_bounded_https_response_v1(200, headers, body, "application/octet-stream", 3):
+        case Ok(bytes):
+            if bytes.len() != 3 or bytes[1] != 128u8 or bytes[2] != 255u8:
+                print "FAIL Windows HTTPS changed response bytes"
+                return false
+        case Err(reason):
+            print "FAIL valid Windows HTTPS result: {reason}"
+            return false
+    val rejected = [_win_bounded_https_response_v1(302, headers, body, "application/octet-stream", 3),
+        _win_bounded_https_response_v1(200, headers, body, "application/sdn", 3),
+        _win_bounded_https_response_v1(200, headers, [0u8], "application/octet-stream", 3),
+        _win_bounded_https_response_v1(200, headers, body, "application/octet-stream", 2)]
+    for result in rejected:
+        match result:
+            case Ok(_):
+                print "FAIL Windows HTTPS accepted redirect, wrong media or mismatched body"
+                return false
+            case Err(_): ()
+    print "PASS Windows HTTPS response checks status, media, length and binary bytes"
+    true
+
+fn _probe_registry_metadata_paths() -> bool:
+    val base = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443, address: "192.0.2.5", path: "/registry")
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    match registry_snapshot_target(base, false):
+        case Ok(target):
+            if target.path != "/registry/snapshot.sdn" or target.host != base.host or target.address != base.address:
+                print "FAIL snapshot lookup changed the configured registry origin or prefix"
+                return false
+        case Err(reason):
+            print "FAIL valid registry snapshot target: {reason}"
+            return false
+    match registry_metadata_object_target(base, digest, true):
+        case Ok(target):
+            if target.path != "/registry/objects/sha256/" + digest + ".ed25519":
+                print "FAIL shard signature lookup did not derive its path from the authenticated digest"
+                return false
+        case Err(reason):
+            print "FAIL valid registry object target: {reason}"
+            return false
+    match registry_metadata_object_target(base, "../snapshot", false):
+        case Ok(_):
+            print "FAIL invalid object digest selected a registry path"
+            return false
+        case Err(_): ()
+    print "PASS metadata routes preserve the configured registry and derive immutable object paths from SHA-256"
+    true
+
+fn _probe_registry_client_binding() -> bool:
+    val snapshot = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    val shard = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    val endpoint = "https://packages.example.org/registry"
+    val record = _probe_binding_record(endpoint, snapshot, shard)
+    match _bind_package_registry_fields(record, "simple.fixture"):
+        case Ok(binding):
+            if binding.metadata.host != "packages.example.org" or binding.metadata.path != "/registry" or
+                    binding.snapshot_key.len() != 32 or binding.release_shard_key.len() != 32 or
+                    binding.snapshot_key[0] != 215u8 or binding.release_shard_key[0] != 61u8:
+                print "FAIL registry binding changed its origin or scoped keys"
+                return false
+        case Err(reason):
+            print "FAIL valid registry client binding: {reason}"
+            return false
+    if not _probe_binding_refused(record, "simple.other", "different registry"):
+        return false
+    if not _probe_binding_refused(_probe_binding_record(endpoint, snapshot, snapshot), "simple.fixture", "must be distinct"):
+        return false
+    val plaintext = _probe_binding_record("http://packages.example.org/registry", snapshot, shard)
+    if not _probe_binding_refused(plaintext, "simple.fixture", "http_loopback_opt_in_required"):
+        return false
+    match load_package_registry_binding("registry/client.sdn", "simple.fixture"):
+        case Err(reason):
+            if not reason.contains("absolute file path"):
+                print "FAIL unexpected relative binding path verdict: {reason}"
+                return false
+        case Ok(_):
+            print "FAIL accepted an implicit workspace binding path"
+            return false
+    print "PASS registry binding preserves distinct role keys and rejects mismatched authority, plaintext and relative paths"
+    true
+
+fn _probe_binding_record(endpoint: text, snapshot: text, shard: text) -> SdnValue:
+    SdnValue.Dict({"schema": SdnValue.String("simple-registry-client-binding/1"), "protocol": SdnValue.Int(1),
+        "registry": SdnValue.String("simple.fixture"),
+        "metadata": SdnValue.Dict({"endpoint": SdnValue.String(endpoint), "connection_ipv4": SdnValue.String("192.0.2.5")}),
+        "trust": SdnValue.Dict({"snapshot_ed25519": SdnValue.String(snapshot), "release_shard_ed25519": SdnValue.String(shard)})})
+
+fn _probe_binding_refused(record: SdnValue, registry: text, expected: text) -> bool:
+    match _bind_package_registry_fields(record, registry):
+        case Err(reason):
+            if reason.contains(expected):
+                return true
+            print "FAIL unexpected registry binding refusal: {reason}"
+        case Ok(_):
+            print "FAIL accepted registry binding requiring {expected}"
+    false

@@ -1,0 +1,150 @@
+# reason: SOSIX process session supervision models PIDs, exit codes, byte caps, and KiB memory budgets
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# SOSIX Process Session Supervisor (replaces bootstrap-session-exec.c + Perl ps guard).
+# POSIX: setsid() session & process group + cgroup memory accounting.
+# Windows: named Job Object (breakaway forbidden) + Job Object peak memory.
+# Zero MSYS sh.exe bake-in; zero Perl dependency; zero direct rt_env_get/rt_process_run.
+
+pub enum ProcessSessionBackendKindV1:
+    PosixSetsidCgroup
+    WindowsJobObject
+
+pub struct ProcessSessionPolicyV1:
+    backend: ProcessSessionBackendKindV1
+    session_id: text
+    timeout_ms: i64
+    max_output_bytes: i64
+    max_tree_memory_kib: i64
+    kill_descendants_on_exit: bool
+    forbid_breakaway: bool
+
+pub struct ProcessTreeSampleV1:
+    root_pid: i64
+    child_pids: [i64]
+    grandchild_pids: [i64]
+    exit_code: i64
+    timed_out: bool
+    interrupted: bool
+    output_bytes: i64
+    peak_tree_kib: i64
+    survivor_pids: [i64]
+
+pub struct ProcessSessionReceiptV1:
+    session_id: text
+    backend: text
+    reaped_count: i64
+    survivor_count: i64
+    exit_code: i64
+    peak_tree_kib: i64
+    output_truncated: bool
+    verdict: text
+    reason: text
+
+pub fn process_session_backend_name_v1(backend: ProcessSessionBackendKindV1) -> text:
+    match backend:
+        case ProcessSessionBackendKindV1.PosixSetsidCgroup: "posix_setsid_cgroup"
+        case ProcessSessionBackendKindV1.WindowsJobObject: "windows_job_object"
+
+pub fn select_session_backend_for_os_v1(os_name: text) -> Result<ProcessSessionBackendKindV1, text>:
+    val norm = os_name.trim().lower()
+    if norm == "windows":
+        return Ok(ProcessSessionBackendKindV1.WindowsJobObject)
+    if norm == "linux" or norm == "freebsd" or norm == "macos" or norm == "darwin":
+        return Ok(ProcessSessionBackendKindV1.PosixSetsidCgroup)
+    Err("UNSUPPORTED_SESSION_OS: '{os_name}'")
+
+pub fn evaluate_process_session_v1(
+    policy: ProcessSessionPolicyV1,
+    sample: ProcessTreeSampleV1
+) -> ProcessSessionReceiptV1:
+    val backend_s = process_session_backend_name_v1(policy.backend)
+    val total_descendants = sample.child_pids.len() + sample.grandchild_pids.len()
+    val survivors = sample.survivor_pids.len()
+    val reaped = if total_descendants >= survivors: total_descendants - survivors else: 0
+    val out_over = policy.max_output_bytes > 0 and sample.output_bytes > policy.max_output_bytes
+    val mem_over = policy.max_tree_memory_kib > 0 and sample.peak_tree_kib > policy.max_tree_memory_kib
+    if not policy.forbid_breakaway:
+        return ProcessSessionReceiptV1(
+            session_id: policy.session_id,
+            backend: backend_s,
+            reaped_count: reaped,
+            survivor_count: survivors,
+            exit_code: 125,
+            peak_tree_kib: sample.peak_tree_kib,
+            output_truncated: out_over,
+            verdict: "REJECTED",
+            reason: "BREAKAWAY_MUST_BE_FORBIDDEN"
+        )
+    if survivors > 0:
+        return ProcessSessionReceiptV1(
+            session_id: policy.session_id,
+            backend: backend_s,
+            reaped_count: reaped,
+            survivor_count: survivors,
+            exit_code: 125,
+            peak_tree_kib: sample.peak_tree_kib,
+            output_truncated: out_over,
+            verdict: "FAILED",
+            reason: "RUNAWAY_DESCENDANTS_SURVIVED"
+        )
+    if sample.timed_out:
+        return ProcessSessionReceiptV1(
+            session_id: policy.session_id,
+            backend: backend_s,
+            reaped_count: reaped,
+            survivor_count: 0,
+            exit_code: 124,
+            peak_tree_kib: sample.peak_tree_kib,
+            output_truncated: out_over,
+            verdict: "REAPED_TIMEOUT",
+            reason: "TIMED_OUT_TREE_REAPED"
+        )
+    if sample.interrupted:
+        return ProcessSessionReceiptV1(
+            session_id: policy.session_id,
+            backend: backend_s,
+            reaped_count: reaped,
+            survivor_count: 0,
+            exit_code: 130,
+            peak_tree_kib: sample.peak_tree_kib,
+            output_truncated: out_over,
+            verdict: "REAPED_INTERRUPTED",
+            reason: "INTERRUPTED_TREE_REAPED"
+        )
+    if mem_over:
+        return ProcessSessionReceiptV1(
+            session_id: policy.session_id,
+            backend: backend_s,
+            reaped_count: reaped,
+            survivor_count: 0,
+            exit_code: 137,
+            peak_tree_kib: sample.peak_tree_kib,
+            output_truncated: out_over,
+            verdict: "MEMORY_LIMIT_EXCEEDED",
+            reason: "TREE_MEMORY_EXCEEDED_BUDGET"
+        )
+    if out_over:
+        return ProcessSessionReceiptV1(
+            session_id: policy.session_id,
+            backend: backend_s,
+            reaped_count: reaped,
+            survivor_count: 0,
+            exit_code: 125,
+            peak_tree_kib: sample.peak_tree_kib,
+            output_truncated: true,
+            verdict: "OUTPUT_LIMIT_EXCEEDED",
+            reason: "OUTPUT_EXCEEDED_BUDGET"
+        )
+    ProcessSessionReceiptV1(
+        session_id: policy.session_id,
+        backend: backend_s,
+        reaped_count: reaped,
+        survivor_count: 0,
+        exit_code: sample.exit_code,
+        peak_tree_kib: sample.peak_tree_kib,
+        output_truncated: false,
+        verdict: "PASS",
+        reason: "SESSION_CLEAN"
+    )

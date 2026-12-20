@@ -1,0 +1,87 @@
+# @req REQ-CARET-TRC-V2-001 REQ-CARET-TRC-V2-002
+# @cover src/app/editor/trace_view_host.spl
+# @cover src/app/slop/trace_bridge_v1.spl
+# @cover src/app/llm_caret/workbench/tui_trace_view.spl
+# @cover src/app/llm_caret/workbench/gui_trace_view.spl
+"""
+# Caret / Slop / IDE Host Cross-Surface Evidence Parity
+
+Verifies:
+- Canonical module deduplication counts a shared module hit once across two features.
+- BugDB recurrence & reopened state surface identically across Slop, IDE host, TUI, and GUI.
+- Late attempt arrivals for another revision/agent are filtered out cleanly.
+"""
+
+use std.spec.*
+use std.common.traceability.model.*
+use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+use std.common.traceability.selection_v1.{
+    TraceRevisionPinModeV1, trace_selection_new_v1
+}
+use std.common.traceability.case_events.{TraceCaptureCompletenessV1}
+use std.common.traceability.coverage_v1.{trace_fsm_coverage_v1}
+use std.common.traceability.model_v2.{TraceCaptureCompletenessV2}
+use app.traceability.query_scenario_matrix_v1.{
+    ScenarioMatrixProjectionV1, FeatureLayerCellV1, MatrixModuleEntryV1, CellHitStatusV1
+}
+use std.common.diagnostics.comment_finding_history_v1.{FindingDispositionV1}
+use app.slop.defect_lifecycle_v1.{DefectLifecycleLedgerV1, DefectClassV1}
+use app.slop.trace_bridge_v1.{
+    slop_trace_dedup_executed_modules_v1, slop_trace_filter_attempts_for_selection_v1,
+    slop_defect_entries_to_trace_summaries_v1
+}
+use app.editor.trace_view_host.{view_host_input_for_selection_v2, view_host_render_evidence_lines_v2}
+use app.llm_caret.workbench.gui_trace_view.{render_gui_evidence_panel_v2}
+
+fn _parity_graph(snap: text) -> TraceGraph:
+    TraceGraph(
+        subject: SnapshotSubject(repository_id: "simple", snapshot_id: snap, kind: "worktree", revision_id: snap, tree_id: "t1", object_format: "sha256"),
+        input_manifest_id: "m1",
+        nodes: [], test_definitions: [], claims: [], edges: [], edge_origins: [],
+        origins: [], locators: [], diagnostics: [], generation_id: "g-21", complete: TraceCompletenessV1.Complete
+    )
+
+describe "Caret / Slop / IDE Host Evidence Parity":
+    it "deduplicates shared canonical modules, tracks bug recurrence, and isolates stale runs":
+        var sel = trace_selection_new_v1("simple", "rev:new", "g-21", "REQ-QUEUE-0042", TraceNodeKind.Requirement, "agt-2")
+        sel.pin_mode = TraceRevisionPinModeV1.PinnedSnapshot
+
+        val shared = MatrixModuleEntryV1(canonical_id: "mod:ring_v1", title: "ring", declared: true, changed: false, executed: true, arch_violation: false, failed_check: false, source_locator: "ring.spl")
+        val m_cur = ScenarioMatrixProjectionV1(
+            scenario_id: "S1", attempt_id: "att-10", revision_id: "rev:new",
+            backend: "interp", target: "linux", capture_completeness: TraceCaptureCompletenessV1.Complete,
+            test_outcome: "pass", formal_status: "passed",
+            features: ["queue_ctrl", "cmd_sched"], layers: ["00.common"],
+            cells: [
+                FeatureLayerCellV1(feature_id: "queue_ctrl", layer_id: "00.common", hit_status: CellHitStatusV1.Executed, modules: [shared]),
+                FeatureLayerCellV1(feature_id: "cmd_sched", layer_id: "00.common", hit_status: CellHitStatusV1.Executed, modules: [shared])
+            ],
+            unique_executed_ids: ["mod:ring_v1"],
+            transitions: [], page_complete: true, diagnostics: []
+        )
+        val m_old = ScenarioMatrixProjectionV1(..m_cur, attempt_id: "att-01", revision_id: "rev:old")
+        val filtered = slop_trace_filter_attempts_for_selection_v1(sel, [m_old, m_cur], "agt-2")
+        expect(filtered.len()).to_equal(1)
+        expect(filtered[0].attempt_id).to_equal("att-10")
+        expect(slop_trace_dedup_executed_modules_v1(filtered).len()).to_equal(1)
+
+        var ledger = DefectLifecycleLedgerV1.new()
+        ledger = ledger.record_finding("BUG-1", "R-INV", DefectClassV1.FormalGap, "mod:ring_v1", "queue-ctrl", "ring.spl:10", "reset leak", [])
+        ledger = ledger.resolve_with_disposition("BUG-1", FindingDispositionV1.BehaviorCorrection, "sha256:fix", "att-05", "pass", "S1", true, true)
+        ledger = ledger.record_finding("BUG-1", "R-INV", DefectClassV1.FormalGap, "mod:ring_v1", "queue-ctrl", "ring.spl:10", "reset leak recurred", [])
+        expect(ledger.entries[0].reopened).to_be(true)
+        expect(ledger.entries[0].recurrence_count).to_equal(1)
+
+        val fsm = trace_fsm_coverage_v1(2, 4, 3, 1, 4, "rev:new", TraceCaptureCompletenessV2.Complete, "")
+        val bundle = view_host_input_for_selection_v2(
+            sel, _parity_graph("rev:new"), [], [fsm.pairs_record], filtered,
+            slop_defect_entries_to_trace_summaries_v1(ledger.entries), [],
+            "", TracePageCompletenessV1.Complete, "", "."
+        )
+        val host_lines = view_host_render_evidence_lines_v2(bundle).join("\n")
+        val gui_html = render_gui_evidence_panel_v2(bundle)
+        expect(host_lines).to_contain("unique_executed_modules: 1")
+        expect(host_lines).to_contain("defects_reopened: 1 (recurrences=1)")
+        expect(gui_html).to_contain("data-unique-modules='1'")
+        expect(gui_html).to_contain("defects_reopened: 1 (recurrences=1)")

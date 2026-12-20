@@ -1,0 +1,667 @@
+#!/bin/sh
+# Production bootstrap authority wiring shared by bootstrap-from-scratch and
+# focused behavioral tests. All mutation entrypoints require an owned lock.
+
+# Fold every input that changes WHICH build artifacts a Cargo invocation can
+# produce -- never source content -- into a short, stable key used to select
+# an isolated, shared CARGO_TARGET_DIR. This is deliberately NOT the seed
+# content fingerprint: sharing a target dir across different source content
+# (a test-only edit, a comment) is exactly the point (see
+# bootstrap_authority_rust_cargo_target below), but sharing it across
+# different BUILD CONFIGURATIONS is unsafe, because Cargo places some final
+# outputs at a fixed, non-hash-suffixed path (e.g. a profile-root binary or
+# staticlib/.lib such as libsimple_native_all.a, unlike a hash-suffixed
+# deps/*.rlib that carries its own content hash in its filename and can never
+# collide). If two different configurations share a target dir, a fixed-name
+# artifact is only ever overwritten when CARGO decides that exact unit needs
+# rebuilding for the CURRENT invocation -- and if a later, unrelated build
+# under a DIFFERENT configuration wrote to that same slot more recently, a
+# revisited config whose own crates are still Cargo-fresh will silently
+# freeze the OTHER configuration's stale leftover (confirmed concretely:
+# llvm-backend build -> cranelift-backend build overwrites the fixed-name
+# runtime archive -> llvm-backend build again with only a source-only change
+# elsewhere sees its own runtime crates as fresh and freezes the cranelift
+# archive alongside the llvm seed). Recomputing the seed binary's own hash at
+# publish time (bootstrap_stage3_hash_file / bootstrap_stage3_verify_seed_stamp)
+# does not catch this, because the wrong files are the OTHER frozen tuple
+# members, not the seed binary itself.
+#
+# Every input recorded here is one that changes the FEATURE SET, TOOLCHAIN, OR
+# TARGET Cargo builds under -- i.e. can change which code path a fixed-name
+# artifact actually contains, as opposed to only changing source bytes cargo
+# already fingerprints for itself. This function takes 6 explicit positional
+# inputs plus one opaque, caller-assembled "toolchain_extra" string ($7):
+#   - $1 rustc identity: MUST be `rustc --version --verbose` (not bare
+#     --version) -- verbose adds the commit hash, host tuple and rustc's
+#     embedded LLVM version, any of which can change emitted code for the
+#     same source/features/target.
+#   - $2 cargo identity (`cargo --version`) -- resolver/fingerprint/build-plan
+#     behavior can change between cargo versions.
+#   - $3 target platform (`--target <triple>`) -- selects an entirely
+#     different Cargo <target-triple>/<profile>/ subtree; included for
+#     defense in depth even though different triples already segregate
+#     naturally under one CARGO_TARGET_DIR.
+#   - $4 backend selector, $5 the exact `--features ...` string it produces
+#     (the concrete incident this exists for: this is what changes which
+#     crates/feature-gated code paths get compiled into deps/native-all/the
+#     seed binary).
+#   - $6 LLVM identity (major.minor.patch from llvm-config, when the llvm
+#     feature is enabled) -- swapping the LLVM install changes what
+#     LLVM-dependent crates link against and can change emitted code.
+#   - $7 toolchain_extra: an OPAQUE string the caller assembles from every
+#     OTHER input that can change a Cargo build's output bytes. This
+#     function does not interpret it, so the call site is the single source
+#     of truth for its exact contents -- see the `rust_authority_toolchain_extra=`
+#     assembly immediately above the call in bootstrap-from-scratch.sh, which
+#     is kept next to this list specifically so the two cannot drift. As of
+#     this writing that assembly folds in: CFLAGS (SIMPLE_ABI_VERSION
+#     defines), the Windows-GNU mingw linker/cc/ar/cflags/rustflags
+#     selection, CXX/AR/LD/LLVM_CONFIG (forwarded verbatim into the Cargo
+#     environment when ambiently set), LLVM_SYS_231_PREFIX, the resolved
+#     LLVM link kind (static vs dynamic-c-api), RUSTFLAGS and the macOS
+#     per-target CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS/general
+#     CARGO_ENCODED_RUSTFLAGS passthrough, SDKROOT/INCLUDE/LIB, and a sha256
+#     of `src/compiler_rust/.cargo/config.toml`'s contents (registry
+#     replacement / vendor directory / any [build] settings it carries).
+# Deliberately NOT included: source file content (that is the seed content
+# fingerprint's job, and is what this key must stay independent of so a
+# source-only/test-only edit keeps reusing the warm cache), and environment
+# noise that does not change build inputs (ambient PATH ordering beyond the
+# resolved tool paths above, TEMP/HOME locations, log directories).
+bootstrap_authority_rust_build_config_key() {
+  [ "$#" -eq 7 ] || return 64
+  bootstrap_cargo_cfg_rustc=$1
+  bootstrap_cargo_cfg_cargo=$2
+  bootstrap_cargo_cfg_platform=$3
+  bootstrap_cargo_cfg_backend=$4
+  bootstrap_cargo_cfg_llvm_features=$5
+  bootstrap_cargo_cfg_llvm_version=$6
+  bootstrap_cargo_cfg_toolchain_extra=$7
+  # Same sha256-with-fallback chain as bootstrap_stage3_hash_stdin
+  # (scripts/check/lib/bootstrap-stage3/authority.shs) -- duplicated rather
+  # than sourced because this file is a standalone module with no dependency
+  # on authority.shs (focused tests source it alone).
+  if command -v sha256sum >/dev/null 2>&1; then
+    bootstrap_cargo_cfg_digest=$(
+      printf 'profile=bootstrap\nrustc=%s\ncargo=%s\nplatform=%s\nbackend=%s\nllvm-features=%s\nllvm-version=%s\ntoolchain-extra=%s\n' \
+        "${bootstrap_cargo_cfg_rustc}" "${bootstrap_cargo_cfg_cargo}" \
+        "${bootstrap_cargo_cfg_platform}" "${bootstrap_cargo_cfg_backend}" \
+        "${bootstrap_cargo_cfg_llvm_features}" "${bootstrap_cargo_cfg_llvm_version}" \
+        "${bootstrap_cargo_cfg_toolchain_extra}" | sha256sum | awk '{print $1}'
+    ) || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    bootstrap_cargo_cfg_digest=$(
+      printf 'profile=bootstrap\nrustc=%s\ncargo=%s\nplatform=%s\nbackend=%s\nllvm-features=%s\nllvm-version=%s\ntoolchain-extra=%s\n' \
+        "${bootstrap_cargo_cfg_rustc}" "${bootstrap_cargo_cfg_cargo}" \
+        "${bootstrap_cargo_cfg_platform}" "${bootstrap_cargo_cfg_backend}" \
+        "${bootstrap_cargo_cfg_llvm_features}" "${bootstrap_cargo_cfg_llvm_version}" \
+        "${bootstrap_cargo_cfg_toolchain_extra}" | shasum -a 256 | awk '{print $1}'
+    ) || return 1
+  elif command -v sha256 >/dev/null 2>&1; then
+    bootstrap_cargo_cfg_digest=$(
+      printf 'profile=bootstrap\nrustc=%s\ncargo=%s\nplatform=%s\nbackend=%s\nllvm-features=%s\nllvm-version=%s\ntoolchain-extra=%s\n' \
+        "${bootstrap_cargo_cfg_rustc}" "${bootstrap_cargo_cfg_cargo}" \
+        "${bootstrap_cargo_cfg_platform}" "${bootstrap_cargo_cfg_backend}" \
+        "${bootstrap_cargo_cfg_llvm_features}" "${bootstrap_cargo_cfg_llvm_version}" \
+        "${bootstrap_cargo_cfg_toolchain_extra}" | sha256 -q
+    ) || return 1
+  else
+    return 1
+  fi
+  printf '%s\n' "${bootstrap_cargo_cfg_digest}" |
+    LC_ALL=C grep -Eq '^[0-9a-f]{64}$' || return 1
+  printf '%s\n' "${bootstrap_cargo_cfg_digest}" | cut -c1-12
+}
+
+# MSVC reports C1083 with an empty generated-file name when cc-rs /Fo paths
+# exceed MAX_PATH. Keep Windows Cargo outputs outside the long receipt/HOME
+# tree, while retaining the complete input fingerprint and the checkout-wide Rust
+# authority lock. Retries (including different log roots) reuse this same cache.
+#
+# The CARGO_TARGET_DIR this returns is deliberately SHARED across different
+# seed-input CONTENT fingerprints (keyed by bootstrap_cargo_config_key, a
+# build-configuration-only key -- see bootstrap_authority_rust_build_config_key
+# above -- not by bootstrap_cargo_fingerprint, which also hashes source
+# content) -- only the caller's per-content-fingerprint authority root
+# (home/cargo-home/tmp/receipts) stays fingerprint-keyed. Before this, EVERY
+# changed fingerprint (including a test-only #[test] fn with zero effect on
+# the built binary) got a brand-new, empty target dir, so cargo had to
+# recompile the ENTIRE workspace dependency graph from scratch -- 10+ minutes
+# -- even though only one crate's source actually changed. Keying by build
+# configuration instead of content is pure caching, not a trust weakening:
+# cargo tracks per-crate freshness itself (mtime + content fingerprint under
+# target/<profile>/.fingerprint/), so a shared target dir only lets cargo skip
+# recompiling crates it independently proves are byte-for-byte unchanged --
+# every crate whose source did NOT change (most of the workspace: parser,
+# common, type, runtime, unrelated compiler modules, vendored deps) is reused
+# as-is, while the crate that actually changed and everything that depends on
+# it (its reverse-dependency cone, up through the final relink) still pays its
+# full, non-incremental cost -- the bootstrap profile does not set
+# `incremental = true`, so this is a "rebuild only what changed" win at
+# workspace-crate granularity, not free recompilation of the touched crate.
+# Different build configurations (backend, LLVM version, toolchain, target)
+# NEVER share a directory, which is what makes the fixed-name-artifact hazard
+# described above impossible: nothing but the SAME configuration's own cargo
+# invocations ever writes into a given configuration's target dir.
+# Two authority builds pointed at this SAME shared target dir at once are
+# additionally serialized by this repo's own Rust authority lock
+# (bootstrap_acquire_rust_authority / the output lock on non-Windows) before
+# either invokes cargo -- cargo's own per-target-dir lock file is defense in
+# depth on top of that, not the primary guard. The admitted seed hash is
+# ALWAYS recomputed from the actual produced binary (bootstrap_stage3_hash_file
+# / bootstrap_stage3_verify_seed_stamp), never inferred from cache reuse, so a
+# stale artifact still cannot be admitted from ANY build that used the SAME
+# configuration. Selecting the right artifact back out of a target dir that
+# can now hold more than one crate build's leftovers is not new within a
+# single configuration: bootstrap_stage3_copy_seed_tuple already treats deps/
+# as possibly holding multiple hash-suffixed candidates (e.g. from this
+# bootstrap's own two same-profile, different-LTO cargo invocations) and picks
+# the newest by mtime -- see its comments in authority.shs. This selector
+# never moves/removes data.
+bootstrap_authority_git_common_dir() (
+  [ "$#" -eq 1 ] || return 64
+  bootstrap_cache_git_root=$1
+  [ -d "${bootstrap_cache_git_root}" ] || return 1
+  bootstrap_cache_git_common=$(git -C "${bootstrap_cache_git_root}" rev-parse --git-common-dir 2>/dev/null) || {
+    echo 'error: cannot resolve repository Git common directory' >&2
+    return 1
+  }
+  case "${bootstrap_cache_git_common}" in
+    /*|[A-Za-z]:/*) bootstrap_cache_git_common_path=${bootstrap_cache_git_common} ;;
+    *) bootstrap_cache_git_common_path="${bootstrap_cache_git_root}/${bootstrap_cache_git_common}" ;;
+  esac
+  [ -d "${bootstrap_cache_git_common_path}" ] || return 1
+  CDPATH= cd -- "${bootstrap_cache_git_common_path}" && pwd -P
+)
+
+bootstrap_authority_rust_cargo_cache_lock_root() (
+  [ "$#" -eq 1 ] || return 64
+  bootstrap_cache_lock_common=$(bootstrap_authority_git_common_dir "$1") || return 1
+  printf '%s/simple-rust-cargo-cache-locks\n' \
+    "${bootstrap_cache_lock_common}"
+)
+
+# Default Windows artifacts belong to one checkout, across all of its outputs
+# and configurations. Sibling linked worktrees have independent build/c trees.
+# Other hosts and explicit shared-cache callers retain the common Git domain.
+bootstrap_authority_default_rust_cargo_lock_domain() (
+  [ "$#" -eq 2 ] || return 64
+  if [ "$2" != windows ]; then
+    bootstrap_authority_git_common_dir "$1"
+    return $?
+  fi
+  bootstrap_cache_worktree_git=$(git -C "$1" rev-parse --absolute-git-dir) || return 1
+  CDPATH= cd -- "$bootstrap_cache_worktree_git" && pwd -P
+)
+
+bootstrap_authority_validate_rust_cargo_cache_root() (
+  [ "$#" -eq 2 ] || return 64
+  bootstrap_cache_root_input=$1
+  bootstrap_cache_repo_input=$2
+  case "${bootstrap_cache_root_input}" in
+    /*) ;;
+    *) echo 'error: Rust Cargo cache root must be absolute' >&2; return 64 ;;
+  esac
+  case "${bootstrap_cache_root_input}" in
+    /|*//*|*/|*/./*|*/../*|*/.|*/..) \
+      echo 'error: Rust Cargo cache root must be a canonical directory path' >&2
+      return 64 ;;
+  esac
+  [ -d "${bootstrap_cache_root_input}" ] || {
+    echo 'error: Rust Cargo cache root must already exist as a directory' >&2
+    return 1
+  }
+  # Reject symlinks in every component, not only at the selected root.
+  bootstrap_cache_remaining=${bootstrap_cache_root_input#/}
+  bootstrap_cache_component_path=
+  while [ -n "${bootstrap_cache_remaining}" ]; do
+    case "${bootstrap_cache_remaining}" in
+      */*)
+        bootstrap_cache_component=${bootstrap_cache_remaining%%/*}
+        bootstrap_cache_remaining=${bootstrap_cache_remaining#*/} ;;
+      *)
+        bootstrap_cache_component=${bootstrap_cache_remaining}
+        bootstrap_cache_remaining= ;;
+    esac
+    [ -n "${bootstrap_cache_component}" ] || return 64
+    bootstrap_cache_component_path="${bootstrap_cache_component_path}/${bootstrap_cache_component}"
+    [ ! -L "${bootstrap_cache_component_path}" ] || {
+      echo 'error: Rust Cargo cache root cannot contain a symlink component' >&2
+      return 1
+    }
+    [ -d "${bootstrap_cache_component_path}" ] || return 1
+  done
+  bootstrap_cache_root_physical=$(CDPATH= cd -- "${bootstrap_cache_root_input}" && pwd -P) || return 1
+  [ "${bootstrap_cache_root_physical}" = "${bootstrap_cache_root_input}" ] || {
+    echo 'error: Rust Cargo cache root is not canonical' >&2
+    return 1
+  }
+  bootstrap_cache_repo_common=$(bootstrap_authority_git_common_dir \
+    "${bootstrap_cache_repo_input}") || return 1
+  bootstrap_cache_root_common=$(bootstrap_authority_git_common_dir \
+    "${bootstrap_cache_root_physical}") || {
+    echo 'error: Rust Cargo cache root must be inside a Git worktree' >&2
+    return 1
+  }
+  [ "${bootstrap_cache_root_common}" = "${bootstrap_cache_repo_common}" ] || {
+    echo 'error: Rust Cargo cache root belongs to a different Git repository' >&2
+    return 1
+  }
+  printf '%s\n' "${bootstrap_cache_root_physical}"
+)
+
+bootstrap_authority_rust_cargo_cache_common_dir() (
+  [ "$#" -eq 2 ] || return 64
+  bootstrap_cache_common_root=$(bootstrap_authority_validate_rust_cargo_cache_root \
+    "$2" "$1") || return $?
+  bootstrap_authority_git_common_dir "$1"
+)
+
+# Prune build/c/<config-key> cargo targets (~2.8 GB each): keep the current
+# key plus the newest others, SIMPLE_CARGO_TARGET_KEEP (default 2) in total.
+# The current key is touched first so repeat calls keep it newest. A key with
+# any file modified in the last 6 hours is treated as in use by another lane
+# and never removed. Eviction renames first so a partly deleted dir is never
+# adopted as a cache.
+bootstrap_cargo_prune_targets() {
+  [ "$#" -eq 2 ] || return 64
+  bc_prune_dir=$1 bc_prune_key=$2
+  bc_prune_keep=${SIMPLE_CARGO_TARGET_KEEP:-2}
+  case "${bc_prune_keep}" in
+    [1-9]|[1-9][0-9]*) ;;
+    *) echo "error: SIMPLE_CARGO_TARGET_KEEP must be a positive integer (got '${bc_prune_keep}')" >&2; return 1 ;;
+  esac
+  [ -d "${bc_prune_dir}" ] || return 0
+  [ ! -d "${bc_prune_dir}/${bc_prune_key}" ] || touch "${bc_prune_dir}/${bc_prune_key}"
+  bc_prune_recent="${bc_prune_dir}/.prune-recent.$$"
+  touch -d '6 hours ago' "${bc_prune_recent}" 2>/dev/null || : > "${bc_prune_recent}"
+  bc_prune_kept=0
+  ls -1dt -- "${bc_prune_dir}"/* 2>/dev/null | while IFS= read -r bc_prune_d; do
+    [ -d "$bc_prune_d" ] || continue
+    bc_prune_name=${bc_prune_d##*/}
+    case "$bc_prune_name" in *.evict.*) rm -rf "$bc_prune_d"; continue ;; esac
+    [ "$bc_prune_name" != "$bc_prune_key" ] || continue
+    if [ "$bc_prune_kept" -lt "$((bc_prune_keep - 1))" ]; then
+      bc_prune_kept=$((bc_prune_kept + 1)); continue
+    fi
+    if [ -n "$(find "$bc_prune_d" -maxdepth 4 -newer "$bc_prune_recent" -print 2>/dev/null | head -1)" ]; then
+      echo "bootstrap: keeping in-use cargo target $bc_prune_name" >&2; continue
+    fi
+    if mv "$bc_prune_d" "$bc_prune_d.evict.$$" && rm -rf "$bc_prune_d.evict.$$"; then
+      echo "bootstrap: evicted cargo target $bc_prune_name" >&2
+    else
+      echo "bootstrap: warning: could not evict cargo target $bc_prune_name" >&2
+    fi
+  done
+  rm -f "${bc_prune_recent}"
+  return 0
+}
+
+bootstrap_authority_rust_cargo_target() (
+  { [ "$#" -eq 5 ] || [ "$#" -eq 6 ]; } || return 64
+  bootstrap_cargo_repo=$1
+  bootstrap_cargo_host=$2
+  bootstrap_cargo_fingerprint=$3
+  bootstrap_cargo_legacy_root=$4
+  bootstrap_cargo_config_key=$5
+  bootstrap_cargo_shared_root=${6:-}
+  # bootstrap_cargo_fingerprint is still validated (defense against a caller
+  # bug passing an unsanitized value through, e.g. a path-traversal string)
+  # but is intentionally NOT used to build the target path -- see the
+  # shared-cache rationale above. bootstrap_cargo_config_key IS used to build
+  # the path: it is what keeps different build configurations from ever
+  # sharing a directory.
+  printf '%s\n' "${bootstrap_cargo_fingerprint}" |
+    LC_ALL=C grep -Eq '^[0-9a-f]{64}$' || return 64
+  printf '%s\n' "${bootstrap_cargo_config_key}" |
+    LC_ALL=C grep -Eq '^[0-9a-f]{12}$' || return 64
+  if [ -n "${bootstrap_cargo_shared_root}" ]; then
+    if [ "${bootstrap_cargo_host}" = windows ]; then
+      echo 'error: SIMPLE_BOOTSTRAP_RUST_CARGO_CACHE_ROOT is not supported on Windows' >&2
+      return 69
+    fi
+    bootstrap_cargo_shared_root=$(bootstrap_authority_validate_rust_cargo_cache_root \
+      "${bootstrap_cargo_shared_root}" "${bootstrap_cargo_repo}") || return $?
+    bootstrap_cache_target="${bootstrap_cargo_shared_root}/rust-cargo-target-${bootstrap_cargo_config_key}"
+    if [ -e "${bootstrap_cache_target}" ] || [ -L "${bootstrap_cache_target}" ]; then
+      [ -d "${bootstrap_cache_target}" ] && [ ! -L "${bootstrap_cache_target}" ] || {
+        echo 'error: keyed Rust Cargo cache target must be a real directory' >&2
+        return 1
+      }
+      bootstrap_cache_target_physical=$(CDPATH= cd -- "${bootstrap_cache_target}" && pwd -P) || return 1
+      [ "${bootstrap_cache_target_physical}" = "${bootstrap_cache_target}" ] || {
+        echo 'error: keyed Rust Cargo cache target is not canonical' >&2
+        return 1
+      }
+    fi
+    printf '%s\n' "${bootstrap_cache_target}"
+    return 0
+  fi
+  bootstrap_cargo_target_base=$(dirname -- "${bootstrap_cargo_legacy_root}") ||
+    return 1
+  if [ "${bootstrap_cargo_host}" != windows ]; then
+    printf '%s/rust-cargo-target-%s\n' "${bootstrap_cargo_target_base}" \
+      "${bootstrap_cargo_config_key}"
+    return 0
+  fi
+  bootstrap_cargo_target="${bootstrap_cargo_repo}/build/c/${bootstrap_cargo_config_key}"
+  # Prune old cargo targets, keeping only current key + newest others
+  bootstrap_cargo_native=$(cygpath -am "${bootstrap_cargo_target}") || return 1
+  case "${bootstrap_cargo_native}" in
+    [A-Za-z]:/*) ;;
+    *) echo 'error: Windows Cargo cache requires a local checkout' >&2; return 1 ;;
+  esac
+  # Reserve 120 bytes for target/profile/build/crate/out/object nesting under a
+  # conservative 240-byte path budget. Counting UTF-8 bytes is conservative for
+  # Windows UTF-16 paths, and leaves space below MAX_PATH for tool temporaries.
+  LC_ALL=C
+  export LC_ALL
+  if [ "${#bootstrap_cargo_native}" -gt 120 ]; then
+    printf 'error: Windows Cargo target prefix is %s bytes (limit 120); use a shorter checkout path\n' \
+      "${#bootstrap_cargo_native}" >&2
+    return 1
+  fi
+  bootstrap_cargo_prune_targets "${bootstrap_cargo_repo}/build/c" "${bootstrap_cargo_config_key}" || return $?
+  printf '%s\n' "${bootstrap_cargo_target}"
+)
+
+# Fingerprint helpers use mktemp internally. Keep that scratch traffic on the
+# bootstrap output filesystem: a full /tmp must not make an otherwise healthy
+# authority build fail, and pre/post/commit observations must share one routing
+# contract. On failure retain both a small machine-readable manifest and the
+# helper's stderr without adding anything to successful fingerprint stdout.
+bootstrap_authority_seed_inputs_fingerprint() {
+  [ "$#" -eq 9 ] || return 64
+  bootstrap_fingerprint_phase=$1
+  bootstrap_fingerprint_tmp=$2
+  bootstrap_fingerprint_manifest=$3
+  bootstrap_fingerprint_error=$4
+  shift 4
+  case "${bootstrap_fingerprint_phase}" in
+    pre|post|commit) ;;
+    *) return 64 ;;
+  esac
+  mkdir -p "${bootstrap_fingerprint_tmp}" \
+    "$(dirname -- "${bootstrap_fingerprint_manifest}")" || return 1
+  bootstrap_fingerprint_error_pending="${bootstrap_fingerprint_error}.raw.$$"
+  if BOOTSTRAP_STAGE3_FINGERPRINT_TRACE=1 \
+    TMPDIR="${bootstrap_fingerprint_tmp}" \
+    bootstrap_stage3_seed_inputs_fingerprint "$@" \
+      2>"${bootstrap_fingerprint_error_pending}"; then
+    rm -f "${bootstrap_fingerprint_manifest}" \
+      "${bootstrap_fingerprint_error}" \
+      "${bootstrap_fingerprint_error_pending}"
+    return 0
+  else
+    bootstrap_fingerprint_status=$?
+  fi
+  # CI may lose the local evidence when the runner exits. Only publish the
+  # last exact markers from the stage3 trace vocabulary, never tool stderr.
+  LC_ALL=C awk -v phase="${bootstrap_fingerprint_phase}" \
+    -v status="${bootstrap_fingerprint_status}" '
+    BEGIN {
+      n = split("validate-arguments reject-symlink-inputs collect-cargo-path-dependencies " \
+        "collect-compiler-inputs hash-cargo-path-dependencies collect-runtime-inputs " \
+        "hash-root-policy-inputs resolve-rust-toolchain rust-toolchain-resolver-returned " \
+        "rust-toolchain-fields-parsed rust-toolchain-binaries-executable hash-rust-toolchain " \
+        "resolve-native-toolchain native-cc-selected native-cc-canonicalized " \
+        "native-cc-identity-recorded native-cc-version-status=0 native-cc-recorded " \
+        "native-llvm-selected native-llvm-canonicalized native-llvm-identity-recorded " \
+        "native-llvm-version-returned native-llvm-prefix-returned finalize-records", values)
+      for (i = 1; i <= n; i++) steps["fingerprint-step=" values[i]] = values[i]
+      n = split("layout=non-rustup layout=rustup rustup-home=absent rustup-home=symlink " \
+        "rustup-home=unreadable rustup-home=noncanonical rustup-home=pass settings=noncanonical " \
+        "settings-host=channel-toolchain-absent settings-host=channel-toolchain-scan " \
+        "settings-host=parse-fail settings-host=invalid settings-host=pass " \
+        "toolchain-directory=invalid toolchain-directory=noncanonical toolchain-directory=pass " \
+        "installed-binary=invalid installed-binaries=pass rustc-sysroot-command=fail " \
+        "rustc-sysroot-command=pass rustc-sysroot-path=invalid rustc-sysroot-match=fail " \
+        "rustc-sysroot-match=pass rustc-version-command=fail rustc-version-host=parse-fail " \
+        "rustc-version-host=mismatch rustc-version-host=pass cargo-version-command=fail " \
+        "cargo-version-command=pass resolver=entered resolver-arguments=invalid " \
+        "resolver-root=noncanonical resolver-root=pass resolver-path=relative resolver-path=invalid " \
+        "resolver-path=pass resolver-policy=noncanonical resolver-channel=parse-fail " \
+        "resolver-channel=invalid resolver-policy=pass resolver-frontend=absent resolver-frontend=pass", values)
+      for (i = 1; i <= n; i++) checks["rust-toolchain-check=" values[i]] = values[i]
+      step = check = "unknown"
+    }
+    $0 in steps { step = steps[$0] }
+    $0 in checks { check = checks[$0] }
+    END {
+      printf "Rust seed fingerprint failure: phase=%s status=%s fingerprint-step=%s rust-toolchain-check=%s\n", phase, status, step, check
+    }
+  ' >&2 2>/dev/null <"${bootstrap_fingerprint_error_pending}" || :
+  {
+    printf 'phase=%s\n' "${bootstrap_fingerprint_phase}"
+    cat "${bootstrap_fingerprint_error_pending}"
+  } >"${bootstrap_fingerprint_error}.tmp.$$" &&
+    mv -f "${bootstrap_fingerprint_error}.tmp.$$" \
+      "${bootstrap_fingerprint_error}"
+  rm -f "${bootstrap_fingerprint_error_pending}"
+  {
+    printf 'schema=simple-bootstrap-fingerprint-error-v1\n'
+    printf 'phase=%s\n' "${bootstrap_fingerprint_phase}"
+    printf 'status=%s\n' "${bootstrap_fingerprint_status}"
+    printf 'tmpdir=%s\n' "${bootstrap_fingerprint_tmp}"
+    printf 'error=%s\n' "${bootstrap_fingerprint_error}"
+    # Bind the forwarded invocation without retaining checkout names, PATH
+    # entries, feature text, or other potentially secret/unbounded argv.
+    # The function contract fixes these five positions.
+    printf 'argument_count=5\n'
+    bootstrap_fingerprint_argn=0
+    for bootstrap_fingerprint_arg in "$@"; do
+      bootstrap_fingerprint_argn=$((bootstrap_fingerprint_argn + 1))
+      bootstrap_fingerprint_arg_sha=$(printf '%s' \
+        "${bootstrap_fingerprint_arg}" | sha256sum | awk '{print $1}') ||
+        return 1
+      printf 'arg%s_sha256=%s\n' "${bootstrap_fingerprint_argn}" \
+        "${bootstrap_fingerprint_arg_sha}"
+    done
+    unset bootstrap_fingerprint_arg bootstrap_fingerprint_argn \
+      bootstrap_fingerprint_arg_sha
+  } >"${bootstrap_fingerprint_manifest}.tmp.$$" &&
+    mv -f "${bootstrap_fingerprint_manifest}.tmp.$$" \
+      "${bootstrap_fingerprint_manifest}"
+  return "${bootstrap_fingerprint_status}"
+}
+
+bootstrap_authority_require_owned_lock() {
+  [ "$#" -eq 1 ] || return 64
+  portable_lock_handle_is_owned "$1"
+}
+
+bootstrap_authority_materialize_legacy_file() {
+  [ "$#" -eq 2 ] || return 64
+  bootstrap_authority_handle=$1
+  bootstrap_authority_file=$2
+  bootstrap_authority_require_owned_lock "${bootstrap_authority_handle}" || return 77
+  [ -L "${bootstrap_authority_file}" ] || return 0
+  [ -f "${bootstrap_authority_file}" ] || return 1
+  bootstrap_authority_materialized="${bootstrap_authority_file}.materialized.$$"
+  cp -pL "${bootstrap_authority_file}" \
+    "${bootstrap_authority_materialized}" || return 1
+  mv -f "${bootstrap_authority_materialized}" \
+    "${bootstrap_authority_file}"
+}
+
+bootstrap_authority_recover_or_refuse() {
+  [ "$#" -eq 5 ] || return 64
+  bootstrap_authority_full=$1
+  bootstrap_authority_root=$2
+  bootstrap_authority_marker=$3
+  bootstrap_authority_compatibility=$4
+  bootstrap_authority_handle=$5
+  [ -e "${bootstrap_authority_marker}.transaction" ] || return 0
+  [ "${bootstrap_authority_full}" -eq 1 ] || return 78
+  bootstrap_authority_require_owned_lock "${bootstrap_authority_handle}" || return 77
+  bootstrap_stage3_recover_seed_transaction "${bootstrap_authority_root}" \
+    "${bootstrap_authority_marker}" "${bootstrap_authority_compatibility}"
+}
+
+bootstrap_authority_migrate_complete_legacy() {
+  { [ "$#" -eq 11 ] || [ "$#" -eq 12 ] || [ "$#" -eq 13 ]; } || return 64
+  bootstrap_authority_legacy=$1
+  bootstrap_authority_root=$2
+  bootstrap_authority_marker=$3
+  bootstrap_authority_compatibility=$4
+  bootstrap_authority_inputs=$5
+  bootstrap_authority_seed_name=$6
+  bootstrap_authority_native_name=$7
+  bootstrap_authority_backfill_name=$8
+  bootstrap_authority_nonce=$9
+  bootstrap_authority_handle=${10}
+  bootstrap_authority_observed=${11}
+  bootstrap_authority_target=${12:-}
+  [ ! -e "${bootstrap_authority_marker}.transaction" ] || return 78
+  [ ! -f "${bootstrap_authority_marker}" ] || return 0
+  bootstrap_authority_require_owned_lock "${bootstrap_authority_handle}" || return 77
+  bootstrap_stage3_verify_seed_stamp \
+    "${bootstrap_authority_legacy}/${bootstrap_authority_seed_name}.inputs.sha256" \
+    "${bootstrap_authority_inputs}" \
+    "${bootstrap_authority_legacy}/${bootstrap_authority_seed_name}" \
+    "${bootstrap_authority_legacy}/${bootstrap_authority_native_name}" \
+    "${bootstrap_authority_legacy}/${bootstrap_authority_backfill_name}" || return 1
+  bootstrap_stage3_prepare_seed_generation "${bootstrap_authority_legacy}" \
+    "${bootstrap_authority_root}" "${bootstrap_authority_inputs}" \
+    "${bootstrap_authority_seed_name}" "${bootstrap_authority_native_name}" \
+    "${bootstrap_authority_backfill_name}" "${bootstrap_authority_nonce}" \
+    "${bootstrap_authority_target}" "${13:-}" || return 1
+  bootstrap_stage3_publish_seed_generation \
+    "${BOOTSTRAP_STAGE3_PREPARED_STAGING}" \
+    "${BOOTSTRAP_STAGE3_PREPARED_GENERATION}" "${bootstrap_authority_marker}" \
+    "${bootstrap_authority_inputs}" "${BOOTSTRAP_STAGE3_PREPARED_HASH}" \
+    "${bootstrap_authority_observed}" \
+    "${bootstrap_authority_compatibility}" || return 1
+  bootstrap_stage3_resolve_committed_seed "${bootstrap_authority_root}" \
+    "${bootstrap_authority_marker}"
+}
+
+# Reclaim stale immutable Rust authority generations. Each full-bootstrap
+# publish mints a NEW directory under bootstrap.generations/ named
+# <inputs>-<hash> (bootstrap_stage3_publish_seed_generation) and never removes
+# the previous one, so generations accumulate without bound -- ~3 GB each,
+# measured 17 generations / 9.4 GB on one host with only one of them current.
+# Requires the caller to hold the Rust authority lock (same discipline as
+# bootstrap_authority_materialize_legacy_file): this function only ever runs
+# AFTER portable_lock_acquire has succeeded for this process, so it can never
+# race a concurrent publish/recover that also requires the lock. It removes
+# ONLY directories that:
+#   - are not the CURRENT generation (read from the marker file's
+#     `generation=` line via bootstrap_stage3_manifest_value -- the same
+#     accessor bootstrap_stage3_recover_seed_transaction uses to trust that
+#     field), and
+#   - are not named in SIMPLE_BOOTSTRAP_RETAIN_GENERATIONS, an optional
+#     comma-separated finite keep-set of existing safe generation basenames.
+#     Every requested member is validated before the first deletion; missing,
+#     duplicate, unsafe, or symlinked entries fail closed. Unset/empty retains
+#     the historical current-only pruning behavior.
+#   - pass bootstrap_stage3_safe_generation_name (rejects '.', '..', empty,
+#     path separators) -- which transient entries never do: staging dirs are
+#     named `.staging.<nonce>`, in-flight snapshots `.snapshot.<nonce>` /
+#     `.publish.$$.snapshot` / `.existing.$$` / `.recover.$$`, all leading
+#     with a dot and therefore excluded by find's -name 'generation root
+#     entry' glob below AND would fail the safe-name check even if matched.
+#     A crashed run's leftover dotfile is left alone here on purpose --
+#     cleaning transient publish state is bootstrap_stage3_prepare_seed_
+#     generation's job (it rm -rf's its own staging dir before reuse), not
+#     this reaper's.
+# No marker (nothing ever published, or the transaction is still pending) ->
+# refuse to prune anything: we cannot tell "current" from "stale" without it,
+# and pruning on that guess is exactly the failure mode this function exists
+# to avoid.
+bootstrap_authority_prune_generations() {
+  [ "$#" -eq 3 ] || return 64
+  bootstrap_authority_prune_root=$1
+  bootstrap_authority_prune_marker=$2
+  bootstrap_authority_prune_handle=$3
+  bootstrap_authority_require_owned_lock \
+    "${bootstrap_authority_prune_handle}" || return 77
+  [ -d "${bootstrap_authority_prune_root}" ] || return 0
+  [ -f "${bootstrap_authority_prune_marker}" ] || return 0
+  [ -e "${bootstrap_authority_prune_marker}.transaction" ] && return 0
+  bootstrap_authority_prune_current=$(bootstrap_stage3_manifest_value \
+    generation "${bootstrap_authority_prune_marker}") || return 0
+  bootstrap_stage3_safe_generation_name \
+    "${bootstrap_authority_prune_current}" || return 0
+
+  # Optional, explicit finite keep-set for retained immutable generations.
+  # This is a deletion safeguard only; it never changes the current marker,
+  # seed fingerprint, cache key, or admission. Validate the ENTIRE set before
+  # deleting anything. Names are comma-separated safe generation basenames,
+  # and every requested member must already be a physical direct-child dir.
+  bootstrap_authority_prune_keep_names=' '
+  bootstrap_authority_prune_keep_csv=${SIMPLE_BOOTSTRAP_RETAIN_GENERATIONS:-}
+  if [ -n "${bootstrap_authority_prune_keep_csv}" ]; then
+    case ",${bootstrap_authority_prune_keep_csv}," in *,,*) return 64 ;; esac
+    bootstrap_authority_prune_keep_remaining=${bootstrap_authority_prune_keep_csv}
+    bootstrap_authority_prune_keep_count=0
+    while :; do
+      case "${bootstrap_authority_prune_keep_remaining}" in
+        *,*)
+          bootstrap_authority_prune_keep_name=${bootstrap_authority_prune_keep_remaining%%,*}
+          bootstrap_authority_prune_keep_remaining=${bootstrap_authority_prune_keep_remaining#*,}
+          bootstrap_authority_prune_keep_last=0
+          ;;
+        *)
+          bootstrap_authority_prune_keep_name=${bootstrap_authority_prune_keep_remaining}
+          bootstrap_authority_prune_keep_remaining=
+          bootstrap_authority_prune_keep_last=1
+          ;;
+      esac
+      bootstrap_stage3_safe_generation_name \
+        "${bootstrap_authority_prune_keep_name}" || return 64
+      case "${bootstrap_authority_prune_keep_names}" in
+        *" ${bootstrap_authority_prune_keep_name} "*) return 64 ;;
+      esac
+      bootstrap_authority_prune_keep_path="${bootstrap_authority_prune_root}/${bootstrap_authority_prune_keep_name}"
+      [ -d "${bootstrap_authority_prune_keep_path}" ] &&
+        [ ! -L "${bootstrap_authority_prune_keep_path}" ] || return 64
+      bootstrap_authority_prune_keep_names="${bootstrap_authority_prune_keep_names}${bootstrap_authority_prune_keep_name} "
+      bootstrap_authority_prune_keep_count=$((bootstrap_authority_prune_keep_count + 1))
+      [ "${bootstrap_authority_prune_keep_count}" -le 256 ] || return 64
+      [ "${bootstrap_authority_prune_keep_last}" -eq 1 ] && break
+    done
+  fi
+
+  bootstrap_authority_prune_count=0
+  for bootstrap_authority_prune_entry in \
+    "${bootstrap_authority_prune_root}"/*; do
+    [ -d "${bootstrap_authority_prune_entry}" ] || continue
+    [ ! -L "${bootstrap_authority_prune_entry}" ] || continue
+    bootstrap_authority_prune_name=\
+$(basename -- "${bootstrap_authority_prune_entry}")
+    bootstrap_stage3_safe_generation_name \
+      "${bootstrap_authority_prune_name}" || continue
+    case "${bootstrap_authority_prune_name}" in
+      .*) continue ;;
+    esac
+    [ "${bootstrap_authority_prune_name}" != \
+      "${bootstrap_authority_prune_current}" ] || continue
+    case "${bootstrap_authority_prune_keep_names}" in
+      *" ${bootstrap_authority_prune_name} "*) continue ;;
+    esac
+    chmod -R u+w "${bootstrap_authority_prune_entry}" 2>/dev/null || true
+    rm -rf "${bootstrap_authority_prune_entry}" || return 1
+    bootstrap_authority_prune_count=$((bootstrap_authority_prune_count + 1))
+  done
+  [ "${bootstrap_authority_prune_count}" -eq 0 ] ||
+    echo "  rust authority: pruned ${bootstrap_authority_prune_count} stale generation(s) in ${bootstrap_authority_prune_root}"
+  return 0
+}
+
+bootstrap_authority_pin_stage4() {
+  [ "$#" -eq 4 ] || return 64
+  bootstrap_stage3_pin_private_authority "$@" || return 1
+  bootstrap_stage3_verify_hosted_runtime_authority \
+    "${BOOTSTRAP_STAGE3_PRIVATE_RUNTIME}" || return 1
+  BOOTSTRAP_STAGE4_RUNTIME_PATH=${BOOTSTRAP_STAGE3_PRIVATE_RUNTIME}
+  BOOTSTRAP_STAGE4_SEED=${BOOTSTRAP_STAGE3_PRIVATE_SEED}
+  BOOTSTRAP_STAGE4_NATIVE_ALL=${BOOTSTRAP_STAGE3_PRIVATE_NATIVE_ALL}
+  BOOTSTRAP_STAGE4_BACKFILL=${BOOTSTRAP_STAGE3_PRIVATE_BACKFILL}
+  BOOTSTRAP_STAGE4_HOSTED_RUNTIME=\
+${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_PATH}
+  BOOTSTRAP_STAGE4_HOSTED_RUNTIME_RELATIVE_PATH=\
+${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
+  BOOTSTRAP_STAGE4_HOSTED_RUNTIME_SHA256=\
+${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_SHA256}
+}

@@ -1,0 +1,104 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/capture_copy.rs 60%
+# @req TODO-1139
+# Array capture values across early exits and nested closure calls.
+use std.spec
+
+fn save_length(items: [i64]) -> fn() -> i64:
+    \: items.len()
+
+fn save_index(items: [i64]) -> fn(i64) -> i64:
+    \i: items[i]
+
+fn indexed_sum_after_write() -> i64:
+    var items = [7, 11]
+    val read = save_index(items)
+    items[0] = 21
+    read(0) + read(-1)
+
+fn published_index_source() -> [i64]:
+    var items = [7, 11]
+    val read = save_index(items)
+    items[0] = 21
+    read(0)
+    items
+
+fn capture_on_return() -> i64:
+    var items = [7, 11]
+    val read = \: items[0]
+    items[0] = 99
+    return read()
+
+fn capture_on_defer() -> i64:
+    var items = [7, 11]
+    var seen = 0
+    if items.len() == 2:
+        val read = \: items[0]
+        defer:
+            seen = read()
+        items[0] = 9
+    seen
+
+describe "array capture by value (todo 1139)":
+    it "keeps the creation value across an early return":
+        expect(capture_on_return()).to_equal(7)
+
+    it "keeps the enclosing snapshot across continue and break":
+        var items = [7, 11]
+        var total = 0
+        var i = 0
+        while i < 3:
+            val read = \: items[0]
+            items[0] = i
+            i = i + 1
+            if i == 1:
+                total = total + read()
+                continue
+            total = total + read()
+            break
+        expect(i).to_equal(2)
+        expect(total).to_equal(7)
+
+    it "reads the original element when called from another closure":
+        var items = [7, 11]
+        val read = \: items[0]
+        items[0] = 99
+        val indirect = \: read()
+        expect(indirect()).to_equal(7)
+
+    it "reads the creation value when defer calls the closure at block exit":
+        expect(capture_on_defer()).to_equal(7)
+
+    it "starts every mutating call from the captured array":
+        var items = [7, 11]
+        val length_after_push = \: items.push(5).len()
+        expect(length_after_push()).to_equal(3)
+        expect(length_after_push()).to_equal(3)
+        expect(items.len()).to_equal(2)
+
+    it "preserves each returned length across subsequent caller pushes":
+        var items = [7, 11]
+        val older = save_length(items)
+        items.push(5)
+        val newer = save_length(items)
+        items.push(8)
+        expect(older()).to_equal(2)
+        expect(newer()).to_equal(3)
+        expect(items.len()).to_equal(4)
+
+    it "keeps a returned reader callable through a second closure":
+        val items = [7, 11]
+        val read = save_length(items)
+        val alias = read
+        val indirect = \: alias()
+        expect(read()).to_equal(2)
+        expect(indirect()).to_equal(2)
+
+
+    it "reads the saved integer literal from either end after a caller write":
+        expect(indexed_sum_after_write()).to_equal(18)
+
+
+    it "keeps a returned source array alive with its caller writes":
+        val items = published_index_source()
+        expect(items[0]).to_equal(21)
+        expect(items[1]).to_equal(11)

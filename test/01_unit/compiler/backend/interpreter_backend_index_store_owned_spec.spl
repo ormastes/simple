@@ -1,0 +1,40 @@
+# HIR interpreter: an index store into a binding whose array is a private copy
+# writes in place (Environment.owns_array); every alias keeps its own value.
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/env.spl
+#
+# doc/08_tracking/bug/stage2_interp_copyout_spec_segv_over_8g_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn iso_run(src: text) -> text:
+    val module = parse_full_frontend(src, "iso_main.spl", "iso_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("iso_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter in-place index store":
+    it "keeps a rebound alias unchanged by later stores":
+        expect(iso_run("fn main() -> i64:\n    var a = [1, 2, 3]\n    a[0] = 10\n    a[1] = 20\n    val b = a\n    a[2] = 30\n    a[0] = 11\n    var c = b\n    c[1] = 99\n    a[0] * 1000000 + a[2] * 10000 + b[0] * 100 + b[2] * 10 + c[1] - b[1]\n")).to_equal("int:11301109")
+
+    it "keeps an argument and a closure capture unchanged":
+        expect(iso_run("fn bump(xs: [i64]) -> i64:\n    var l = xs\n    l[0] = l[0] + 100\n    l[0]\n\nfn main() -> i64:\n    var a = [1, 2]\n    a[0] = 5\n    a[1] = 6\n    val got = bump(a)\n    val read0 = \\: a[0]\n    a[0] = 50\n    a[1] = 60\n    got * 10000 + read0() * 100 + a[0]\n")).to_equal("int:1050550")
+
+    it "keeps a row taken from a nested array unchanged":
+        expect(iso_run("fn main() -> i64:\n    var rows = [[0, 0], [0, 0]]\n    rows[0][1] = 1\n    val row0 = rows[0]\n    rows[0][0] = 3\n    rows[0][1] = 4\n    rows[0][0] * 1000 + rows[0][1] * 100 + row0[0] * 10 + row0[1]\n")).to_equal("int:3401")
+
+    it "iterates the snapshot and applies compound stores":
+        expect(iso_run("fn main() -> i64:\n    var xs = [1, 2, 3, 4]\n    var seen = 0\n    for x in xs:\n        seen = seen * 10 + x\n        xs[0] = xs[0] + 10\n        xs[3] = 0\n    var n = 0\n    while n < 4:\n        xs[n] += 1\n        n = n + 1\n    xs[xs.len() - 1] = 7\n    seen * 1000000 + xs[0] * 10000 + xs[1] * 1000 + xs[2] * 100 + xs[3]\n")).to_equal("int:1234423407")

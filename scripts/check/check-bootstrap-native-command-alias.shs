@@ -1,0 +1,139 @@
+#!/bin/sh
+# Exercise native-tool resolution without relaxing receipt artifact identity.
+set -u
+
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P)
+root=${ROOT_DIR:-$SCRIPT_ROOT}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            root=$2
+            shift 2
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2
+            ;;
+    esac
+done
+
+[ -n "$root" ] && [ -d "$root" ] || {
+    echo "ERROR — nothing was checked (missing root dir: ${root:-empty})"
+    exit 2
+}
+[ -f "$root/scripts/lib/host.shs" ] || {
+    echo "ERROR — nothing was checked (missing scripts/lib/host.shs under $root)"
+    exit 2
+}
+[ -f "$root/scripts/check/lib/bootstrap-stage3/authority.shs" ] || {
+    echo "ERROR — nothing was checked (missing bootstrap-stage3/authority.shs under $root)"
+    exit 2
+}
+
+. "$root/scripts/lib/host.shs"
+. "$root/scripts/check/lib/bootstrap-stage3/authority.shs"
+
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/native-cmd-alias.XXXXXX" 2>/dev/null) || {
+    echo "ERROR — nothing was checked (mktemp failed)"
+    exit 2
+}
+trap 'rm -rf -- "$fixture"' EXIT HUP INT TERM
+
+mkdir "$fixture/tools with spaces" || {
+    echo "ERROR — nothing was checked (cannot create fixture dir)"
+    exit 2
+}
+printf '#!/bin/sh\nexit 0\n' >"$fixture/tools with spaces/compiler" || {
+    echo "ERROR — nothing was checked (cannot write compiler fixture)"
+    exit 2
+}
+chmod +x "$fixture/tools with spaces/compiler" || {
+    echo "ERROR — nothing was checked (cannot mark compiler fixture executable)"
+    exit 2
+}
+host_symlink 'tools with spaces/compiler' "$fixture/alias" || {
+    echo "ERROR — nothing was checked (symlink creation unsupported or failed)"
+    exit 2
+}
+host_symlink alias "$fixture/chain" || {
+    echo "ERROR — nothing was checked (chained symlink creation failed)"
+    exit 2
+}
+expected=$(CDPATH= cd -- "$fixture/tools with spaces" 2>/dev/null && pwd -P)/compiler || {
+    echo "ERROR — nothing was checked (cannot resolve expected dir)"
+    exit 2
+}
+
+checked=0
+actual=$(bootstrap_stage3_canonical_native_command "$fixture/alias" 2>/dev/null) || {
+    echo "FAIL — canonical native command rejected valid alias"
+    exit 1
+}
+checked=$((checked + 1))
+[ "$actual" = "$expected" ] || {
+    echo "FAIL — alias resolved to '$actual', expected '$expected'"
+    exit 1
+}
+
+actual=$(bootstrap_stage3_canonical_native_command "$fixture/chain" 2>/dev/null) || {
+    echo "FAIL — canonical native command rejected valid symlink chain"
+    exit 1
+}
+checked=$((checked + 1))
+[ "$actual" = "$expected" ] || {
+    echo "FAIL — chain resolved to '$actual', expected '$expected'"
+    exit 1
+}
+
+if bootstrap_stage3_canonical_file "$fixture/alias" >/dev/null 2>&1; then
+    echo "FAIL — canonical file accepted symlinked artifact alias"
+    exit 1
+fi
+checked=$((checked + 1))
+
+host_symlink missing "$fixture/dangling" || {
+    echo "ERROR — nothing was checked (dangling symlink creation failed)"
+    exit 2
+}
+if bootstrap_stage3_canonical_native_command "$fixture/dangling" >/dev/null 2>&1; then
+    echo "FAIL — canonical native command accepted dangling symlink"
+    exit 1
+fi
+checked=$((checked + 1))
+
+host_symlink cycle-b "$fixture/cycle-a" || {
+    echo "ERROR — nothing was checked (cycle-a symlink creation failed)"
+    exit 2
+}
+host_symlink cycle-a "$fixture/cycle-b" || {
+    echo "ERROR — nothing was checked (cycle-b symlink creation failed)"
+    exit 2
+}
+if bootstrap_stage3_canonical_native_command "$fixture/cycle-a" >/dev/null 2>&1; then
+    echo "FAIL — canonical native command accepted symlink cycle"
+    exit 1
+fi
+checked=$((checked + 1))
+
+printf 'data\n' >"$fixture/nonexecutable" || {
+    echo "ERROR — nothing was checked (cannot write nonexecutable fixture)"
+    exit 2
+}
+chmod -x "$fixture/nonexecutable" || {
+    echo "ERROR — nothing was checked (cannot clear executable bit)"
+    exit 2
+}
+if [ ! -x "$fixture/nonexecutable" ]; then
+    if bootstrap_stage3_canonical_native_command "$fixture/nonexecutable" >/dev/null 2>&1; then
+        echo "FAIL — canonical native command accepted nonexecutable file"
+        exit 1
+    fi
+    checked=$((checked + 1))
+fi
+
+[ "$checked" -gt 0 ] || {
+    echo "ERROR — nothing was checked (0 cases executed)"
+    exit 2
+}
+echo "PASS — $checked native command alias case(s) checked (spaces, chains, artifacts, dangling, cycles)"

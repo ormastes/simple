@@ -1,0 +1,158 @@
+# @req REQ-SDS-008
+# @cover src/app/dev_server/main.spl
+"""
+# Simple Developer Server - live loopback HTTP
+
+Starts `src/app/dev_server/main.spl --serve` as a separate process on a loopback
+port and drives its API over real sockets with the shipped DevHub client. The
+server is given `--max-requests`, so each scenario also proves it exits on its own
+once that many requests were served.
+
+The other dev_server specs call the router in-process; this one covers the CLI
+entry point, request framing and response writing.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_spawn_async, process_kill, process_is_running, thread_sleep, host_os, getpid, time_now_unix_micros}
+use std.env.{env_get}
+use std.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use app.dev_server.devhub_client_v1.{DevHubClientConfigV1, DevHubSimpleServerClientV1, DevHubHttpExchangeV1}
+
+val SERVER_ENTRY = "src/app/dev_server/main.spl"
+
+fn _seed() -> text:
+    """SIMPLE_BINARY when set, otherwise the executable running this spec."""
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "":
+        return configured
+    if host_os() == "windows":
+        val (out, _e, code) = process_run_bounded("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id {getpid()}).Path"], 20000, 65536)
+        return if code == 0: out.trim() else: ""
+    val (ps_out, _pe, ps_code) = process_run_bounded("ps", ["-o", "comm=", "-p", "{getpid()}"], 2000, 65536)
+    if ps_code == 0: ps_out.trim() else: ""
+
+fn _free_loopback_addr() -> text:
+    val port = 41000 + (time_now_unix_micros() % 20000)
+    "127.0.0.1:{port}"
+
+fn _client(addr: text, principal: text) -> DevHubSimpleServerClientV1:
+    DevHubSimpleServerClientV1.new(DevHubClientConfigV1(
+        host_addr: addr, caller_principal: principal, session_id: "sess-live", csrf_token: "tok", timeout_ms: 60000
+    ))
+
+fn _wait_ready(addr: text, pid: i64) -> bool:
+    """Polls /health. Only the successful poll is counted by the server."""
+    val deadline = time_now_unix_micros() + 120000000
+    while time_now_unix_micros() < deadline:
+        if _client(addr, "alice").get_health().is_ok():
+            return true
+        if not process_is_running(pid):
+            return false
+        thread_sleep(200)
+    false
+
+fn _wait_exit(pid: i64) -> bool:
+    var i: i64 = 0
+    while i < 150:
+        if not process_is_running(pid):
+            return true
+        thread_sleep(200)
+        i = i + 1
+    val _k = process_kill(pid)
+    false
+
+fn _status(res: Result<DevHubHttpExchangeV1, text>) -> text:
+    match res:
+        case Ok(ex): "{ex.status}"
+        case Err(e): "ERR:{e}"
+
+fn _body(res: Result<DevHubHttpExchangeV1, text>) -> text:
+    match res:
+        case Ok(ex): ex.body
+        case Err(e): "ERR:{e}"
+
+fn _raw_status_line(addr: text, request: text) -> text:
+    var stream = match TcpStream.connect(addr):
+        case Ok(s): s
+        case Err(e): return "CONNECT:{e.message}"
+    val _w = stream.write_text(request)
+    val _f = stream.flush()
+    val reply = match stream.read_text():
+        case Ok(t): t
+        case Err(e): "READ:{e.message}"
+    val _c = stream.close()
+    reply.split("\r\n")[0]
+
+# @step: Serve the DevHub API workflow to the shipped client over loopback sockets
+fn api_workflow() -> text:
+    val addr = _free_loopback_addr()
+    # 1 readiness poll + 9 requests below
+    val pid = process_spawn_async(_seed(), ["run", SERVER_ENTRY, "--serve", addr, "--max-requests=10"])
+    if pid <= 0 or not _wait_ready(addr, pid):
+        val _k = process_kill(pid)
+        return "server did not start on {addr}"
+    val alice = _client(addr, "alice")
+    val caps = alice.get_capabilities()
+    val created = alice.create_issue("simple", "Live socket defect")
+    val viewed = alice.get_issue("simple", "ISSUE-2")
+    val wiki = alice.put_wiki("simple", "live-notes", 0, "# live")
+    val trace = alice.get_trace("simple", "REQ-SDS-008")
+    val chat = alice.post_room_message("room-1", "{" + "\"client_message_id\":\"live-1\",\"body\":\"hi\"" + "}")
+    val meeting = alice.join_meeting("mtg-1")
+    val plan = alice.post_plan("simple", "{" + "\"workload_id\":\"api-gw\",\"desired_image_digest\":\"sha256:v2\"" + "}")
+    val swa = alice.request_raw("GET", "/app/devhub", -1, "")
+    val exited = _wait_exit(pid)
+    val caps_body = _body(caps)
+    val created_body = _body(created)
+    val viewed_body = _body(viewed)
+    val wiki_body = _body(wiki)
+    val swa_body = _body(swa)
+    val caps_ok = caps_body.contains("operationCount\":9")
+    val created_ok = created_body.contains("ISSUE-2")
+    val viewed_ok = viewed_body.contains("Live socket defect")
+    val wiki_ok = wiki_body.contains("revision\":1")
+    val swa_ok = swa_body.contains("Simple DevHub SWA")
+    "caps={_status(caps)}:{caps_ok};create={_status(created)}:{created_ok};view={_status(viewed)}:{viewed_ok};wiki={_status(wiki)}:{wiki_ok};trace={_status(trace)};chat={_status(chat)};meeting={_status(meeting)};plan={_status(plan)};swa={_status(swa)}:{swa_ok};exited={exited}"
+
+# @step: Refuse bad requests at the transport and admission boundary
+fn refusals() -> text:
+    val addr = _free_loopback_addr()
+    # 1 readiness poll + 5 requests below
+    val pid = process_spawn_async(_seed(), ["run", SERVER_ENTRY, "--serve", addr, "--max-requests=6", "--require-auth-on-get"])
+    if pid <= 0 or not _wait_ready(addr, pid):
+        val _k = process_kill(pid)
+        return "server did not start on {addr}"
+    val stranger = _client(addr, "mallory").create_issue("simple", "nope")
+    val unknown = _client(addr, "alice").request_raw("GET", "/nope", -1, "")
+    val empty_invoke = _client(addr, "alice").request_raw("POST", "/v1/invoke", -1, "")
+    val too_big = _raw_status_line(addr, "POST /v1/invoke HTTP/1.1\r\nContent-Length: 70000\r\n\r\n")
+    val no_session = _raw_status_line(addr, "GET /app/devhub HTTP/1.1\r\n\r\n")
+    val exited = _wait_exit(pid)
+    "stranger={_status(stranger)};unknown={_status(unknown)};empty_invoke={_status(empty_invoke)};too_big={too_big};no_session={no_session};exited={exited}"
+
+describe "Simple Developer Server over loopback HTTP":
+    it "serves capabilities, issues, wiki, trace, chat, meeting, plan and the web app":
+        step("Serve the DevHub API workflow to the shipped client over loopback sockets")
+        val out = api_workflow()
+        expect(out).to_contain("caps=200:true") # oracle: nine operations advertised
+        expect(out).to_contain("create=200:true") # oracle: new issue gets the next id
+        expect(out).to_contain("view=200:true") # oracle: the created issue persists across connections
+        expect(out).to_contain("wiki=200:true") # oracle: new page starts at revision 1
+        expect(out).to_contain("trace=200")
+        expect(out).to_contain("chat=200")
+        expect(out).to_contain("meeting=200")
+        expect(out).to_contain("plan=200")
+        expect(out).to_contain("swa=200:true") # oracle: the mounted archive's index is served
+        expect(out).to_contain("exited=true") # oracle: --max-requests stops the server
+
+    it "refuses non-members, unknown routes, empty and oversized bodies, and anonymous web access":
+        step("Refuse bad requests at the transport and admission boundary")
+        val out = refusals()
+        expect(out).to_contain("stranger=403")
+        expect(out).to_contain("unknown=404")
+        expect(out).to_contain("empty_invoke=400")
+        expect(out).to_contain("too_big=HTTP/1.1 413 Payload Too Large")
+        expect(out).to_contain("no_session=HTTP/1.1 403") # oracle: GET without a session is refused under --require-auth-on-get
+        expect(out).to_contain("exited=true")

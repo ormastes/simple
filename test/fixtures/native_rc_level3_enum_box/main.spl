@@ -1,0 +1,79 @@
+# Native RC stage 3: enum boxes (rt_enum_new) and tuples (rt_tuple_new) are
+# rc roots that own one count of their payload, released when the box's last
+# holder drops it. text_byte_buffer's foreign rt_byte_array_new `[u8]?` birth
+# is adopted through its rt_is_none / rt_is_some / unwrap shape. Before, the
+# Ok box was interned or immortal and held its 1400-byte payload forever.
+# Driven by native_rc_level3_enum_box_spec.spl under MallocScribble.
+use std.common.text_bytes.{text_byte_buffer}
+use std.common.types.{Capacity}
+extern fn rt_rc_count(v: [u8]) -> i64
+
+struct Holder:
+    r: Result<[u8], text>
+
+fn make(n: i64) -> Result<[u8], text>:
+    if n < 0:
+        return Err("neg {n}")
+    var b: [u8] = []
+    b.push((65 + n % 26) as u8)
+    Ok(b)
+
+fn pair(i: i64) -> (text, text):
+    ("a{i}", "b{i}")
+
+fn first_byte(r: Result<[u8], text>) -> i64:
+    match r:
+        case Ok(b): b[0] as i64
+        case Err(_): -1
+
+fn main() -> i64:
+    var held: [u8] = []
+    var kept: [Result<[u8], text>] = []
+    var bad = 0
+    var sum = 0
+    var i = 0
+    while i < 20000:
+        match text_byte_buffer(Capacity(value: 1400)):
+            case Ok(b):
+                var bb = b
+                bb.push((i % 200) as u8)
+                if bb.len() != 1 or bb[0] as i64 != i % 200:
+                    bad = bad + 1
+                if i % 5000 == 7:
+                    held = bb
+            case Err(_): bad = bad + 1
+        val r = make(i)
+        sum = sum + first_byte(r)
+        if i % 4000 == 3:
+            kept.push(r)
+        val h = Holder(r: make(i + 1))
+        if first_byte(h.r) != 65 + (i + 1) % 26:
+            bad = bad + 1
+        val e = make(-1 - (i % 3))
+        match e:
+            case Ok(_): bad = bad + 1
+            case Err(msg):
+                if not msg.starts_with("neg -"):
+                    bad = bad + 1
+        val (x, y) = pair(i)
+        if x != "a{i}" or y != "b{i}":
+            bad = bad + 1
+        var same: [u8] = []
+        same.push(7 as u8)
+        val s1: [u8]? = Some(same)
+        val s2: [u8]? = Some(same)
+        if s1 == nil or s2 == nil:
+            bad = bad + 1
+        if same[0] as i64 != 7:
+            bad = bad + 1
+        if Some(3) != Some(3):
+            bad = bad + 1
+        i = i + 1
+    var ksum = 0
+    for k in kept:
+        ksum = ksum + first_byte(k)
+    print "held={held.len()} {held[0]} kept={kept.len()} ksum={ksum} sum={sum} bad={bad}"
+    match text_byte_buffer(Capacity(value: 16)):
+        case Ok(b): print "buf_rc={rt_rc_count(b)}"
+        case Err(_): print "err"
+    0

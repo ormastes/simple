@@ -1,0 +1,80 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.spec.*
+use std.database.test_extended.database.{TestDatabaseExtended}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.common.traceability.case_events.{encode_trace_case_event, TraceCaseEvent, TraceCaseFacts, TestBinaryDigest, TestDefinitionDigest}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.io_runtime.{file_hash_sha256_or_empty}
+use std.common.traceability.run_request.{TraceRunRequest}
+use std.common.traceability.run_plan.{TracePlannedCase}
+
+fn worker_observation(hash: text, source: text = "") -> text:
+    var facts = TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: hash)))
+    if source != "":
+        facts.definition_digest = Some(TestDefinitionDigest(value: source))
+    val event = TraceCaseEvent(case_name: "work", phase: "started", outcome: "not_finished", facts: Some(facts))
+    "[" + encode_trace_case_event(event) + "]"
+
+describe "Prepared worker provenance":
+    it "rejects another worker before append and after resume without consuming the file":
+        val dir = "target/trace-prepared-worker"
+        dir_remove_all(dir)
+        dir_create_all(dir)
+        val base = dir + "/test_db"
+        val digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val path = dir + "/work_spec.spl"
+        file_write(path, "worker fixture")
+        val source = file_hash_sha256_or_empty(path)
+        val wrong = worker_observation("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", source)
+        var owner = RunnerTestDb(db: TestDatabaseExtended.create(base + ".sdn"), current_run_id: "")
+        val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: "worker-sha256:" + digest, cases: [
+            TracePlannedCase(case_id: "case", test_path: path, case_name: "work", test_definition_id: "def", lane_id: "lane")])
+        val plan = owner.prepare_trace_request(request).unwrap()
+        expect(owner.record_trace_case_events(plan.run_id, path + ".other", worker_observation(digest, source)).is_err()).to_equal(true)
+        expect(owner.record_trace_case_events(plan.run_id, path, wrong).is_err()).to_equal(true)
+        var resumed = RunnerTestDb.resume_trace_owner(plan.run_id, false, base).unwrap()
+        expect(resumed.record_trace_case_events(plan.run_id, path + ".other", worker_observation(digest, source)).is_err()).to_equal(true)
+        expect(resumed.record_trace_case_events(plan.run_id, path, wrong).is_err()).to_equal(true)
+        expect(resumed.record_trace_case_events(plan.run_id, path, worker_observation(digest, source)).is_ok()).to_equal(true)
+        dir_remove_all(dir)
+
+    it "requires observed source bytes when the worker and source are both pinned":
+        val dir = "target/trace-pinned-source"
+        dir_remove_all(dir)
+        dir_create_all(dir)
+        val path = dir + "/work_spec.spl"
+        file_write(path, "original")
+        val source = file_hash_sha256_or_empty(path)
+        expect(source.len()).to_equal(64)
+        val digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        var owner = RunnerTestDb(db: TestDatabaseExtended.create(dir + "/test_db.sdn"), current_run_id: "")
+        val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: "worker-sha256:" + digest, cases: [
+            TracePlannedCase(case_id: "case", test_path: path, case_name: "work", test_definition_id: "def", lane_id: "lane")])
+        val plan = owner.prepare_trace_request(request).unwrap()
+        expect(owner.record_trace_case_events(plan.run_id, path, worker_observation(digest)).is_err()).to_equal(true)
+        expect(owner.record_trace_case_events(plan.run_id, path, worker_observation(digest, digest)).is_err()).to_equal(true)
+        expect(owner.record_trace_case_events(plan.run_id, path, worker_observation(digest, source)).is_ok()).to_equal(true)
+        dir_remove_all(dir)
+
+    it "preserves the original worker source hash across restart and source replacement":
+        val dir = "target/trace-resume-source-hash"
+        dir_remove_all(dir)
+        dir_create_all(dir)
+        val base = dir + "/test_db"
+        val path = dir + "/work_spec.spl"
+        file_write(path, "original")
+        val original = file_hash_sha256_or_empty(path)
+        val digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        var owner = RunnerTestDb(db: TestDatabaseExtended.create(base + ".sdn"), current_run_id: "")
+        val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: "worker-sha256:" + digest, cases: [
+            TracePlannedCase(case_id: "case", test_path: path, case_name: "work", test_definition_id: "def", lane_id: "lane")])
+        val plan = owner.prepare_trace_request(request).unwrap()
+        file_write(path, "replacement")
+        val changed = file_hash_sha256_or_empty(path)
+        expect(original == changed).to_equal(false)
+        var resumed = RunnerTestDb.resume_trace_owner(plan.run_id, false, base).unwrap()
+        expect(resumed.record_trace_case_events(plan.run_id, path, worker_observation(digest, changed)).is_err()).to_equal(true)
+        expect(resumed.record_trace_case_events(plan.run_id, path, worker_observation(digest)).is_err()).to_equal(true)
+        expect(resumed.record_trace_case_events(plan.run_id, path, worker_observation(digest, original)).is_ok()).to_equal(true)
+        dir_remove_all(dir)

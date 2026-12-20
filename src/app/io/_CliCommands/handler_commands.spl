@@ -1,0 +1,331 @@
+#![allow(REQC004)]
+# CLI commands — web/compile/replay/check handler dispatch
+use app.io._CliCommands.run_commands.{cli_run_file, cli_run_file_with_links, cli_not_implemented}
+use app.io._CliCommands.run_link_options.{CliRunParsedArgs, cli_run_help_text, parse_cli_run_args, cli_register_linked_libraries}
+export use app.io._CliCommands.run_link_options.{CliRunParsedArgs, cli_run_help_text, parse_cli_run_args}
+use app.io.strict_jit_run.{cli_backend_jit_required_v1, cli_strict_jit_run_v1}
+use app.io.source_input_diagnostic.{source_input_read_error_text}
+use app.io.collection_profile_run.{collection_run_options, collection_run_file}
+# CLI Command Handlers - Command dispatch functions
+# Extracted from cli_ops.spl for modularity
+# Functions here reference helpers in cli_ops.spl (same directory, no imports needed)
+
+use app.io._CliCommands.profile_policy_helpers.{_run_normalize_profile_name, _run_valid_profile_names_help}
+export use app.io._CliCommands.profile_policy_helpers.{_run_normalize_profile_name, _run_valid_profile_names_help}
+use app.io._CliCommands.sdn_config_reader.{run_read_sdn_run_config, run_read_sdn_lints_profile, run_read_sdn_value_match_mode, _run_normalize_value_match_mode}
+export use app.io._CliCommands.sdn_config_reader.{run_read_sdn_run_config, run_read_sdn_lints_profile, run_read_sdn_value_match_mode}
+use compiler.driver.driver_api_compile_single.{check_file}
+use compiler.driver.driver_types.{CompileResult}
+use app.io.cli_compile.{cli_compile}
+use compiler.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col}
+use compiler.core.tokens.{TOK_EOF, TOK_ERROR}
+use app.io.cli_ops.{_cli_shell, _cli_eprint, _cli_process_run, _cli_driver_binary, _cli_result_stdout, _cli_result_exit_code}
+
+use std.nogc_async_mut.io.file_meta.{file_exists}
+use std.io_runtime.{read_file_text}
+use std.nogc_async_mut.io.env_ops.{cwd}
+use std.io_runtime.{platform_name}
+use std.nogc_async_mut.io.env_ops.{env_get}
+use std.nogc_async_mut.io.env_ops.{env_set}
+
+pub fn cli_run_i18n(args: [text]) -> i64:
+    # List available i18n language files and their status
+    var subcmd = ""
+    for arg in args:
+        if arg == "i18n":
+            val _ = 0
+        elif not arg.starts_with("-"):
+            if subcmd == "":
+                subcmd = arg
+    if subcmd == "" or subcmd == "status":
+        # Show i18n status: count .ko.spl files vs .spl files
+        val en_result = _cli_shell("find src/i18n -maxdepth 1 -name 'strings_*.spl' -not -name '*.ko.spl' 2>/dev/null | wc -l")
+        val ko_result = _cli_shell("find src/i18n -maxdepth 1 -name 'strings_*.ko.spl' 2>/dev/null | wc -l")
+        val en_count = _cli_result_stdout(en_result).trim()
+        val ko_count = _cli_result_stdout(ko_result).trim()
+        print "Internationalization (i18n) Status"
+        print "=================================="
+        print ""
+        print "  String modules (English): {en_count}"
+        print "  String modules (Korean):  {ko_count}"
+        print ""
+        print "  Source directory: src/i18n/"
+        print ""
+        print "Categories:"
+        print "  strings_common       Parser errors (E0001-E0016)"
+        print "  strings_semantic     Type checking errors (E1000-E1999)"
+        print "  strings_advanced     Advanced features (generics, traits)"
+        print "  strings_codegen      Code generation (E2000-E2999)"
+        print "  strings_runtime      Runtime errors (E3000+)"
+        print "  strings_verification Static analysis"
+        print "  strings_lint         Code style warnings"
+        print "  strings_explanations Detailed help text"
+        print "  strings_extended     Additional diagnostics"
+        return 0
+    elif subcmd == "list":
+        # List all i18n files
+        val list_result = _cli_shell("find src/i18n -name '*.spl' -maxdepth 1 | sort")
+        print "i18n files:"
+        print _cli_result_stdout(list_result)
+        return 0
+    else:
+        print "Usage: simple i18n [status|list]"
+        print ""
+        print "Subcommands:"
+        print "  status   Show i18n coverage (default)"
+        print "  list     List all i18n files"
+        return 1
+
+pub fn cli_handle_web(args: [text]) -> i64:
+    cli_not_implemented("Web handler")
+
+pub fn cli_handle_diagram(args: [text]) -> i64:
+    cli_not_implemented("Diagram generator")
+
+# REQ-MC-012 profile-aware execution: `--profile=<name>` for `bin/simple run`.
+#
+# WP-3 (2026-08-07): the alias table that used to be re-typed here now lives
+# in compiler.common.assurance.policy_names, which 00.common owns. The `run`
+# wrappers `_run_normalize_profile_name` and `_run_valid_profile_names_help`
+# live in `app.io._CliCommands.profile_policy_helpers` (and are re-exported
+# above) so light callers and unit specs do not load `handler_commands.spl`'s
+# full CLI/tool import closure.
+
+# Minimal, self-contained reader for the CANONICAL simple.sdn form
+#
+#     lints:
+#       profile: critical
+#
+# (doc/06_spec/system/compiler/modules/tooling/formatting_lints.md:345,:438).
+# The former TOML-ish `[lints]` / `profile = "x"` shape was removed in WP-4 of
+# the aerospace hardening plan — premise 4 established no manifest in the tree
+# ever used it, so there is no legacy form to keep.
+#
+# Still hand-rolled rather than calling
+# compiler.driver.project.ProjectContext.load_from_sdn (which is the canonical
+# typed mapping and does use std.common.sdn.parser): src/app/io must not pull
+# the compiler driver graph into the `run` path, and executing extra module
+# init in the session that later drives frontend parsing is the documented
+# trigger of the dict-to-int corruption cited above. Collapsing this copy into
+# the typed loader is WP-3's job.
+#
+# Public (and path-taking) so test/01_unit/app/io/run_sdn_lints_profile_spec.spl
+# can drive it from a fixture: _run_resolve_profile hardcodes the cwd-relative
+# "simple.sdn", which is not testable, and `bin/simple run` cannot exercise this
+# file at all today because the deployed binary is the Rust seed (aerospace
+# hardening plan premise #0.2).
+var _sdn_cache_loaded: bool = false
+var _sdn_cache_key: text = ""
+# ============================================================================
+# Run Command Helpers
+# ============================================================================
+
+# Resolution order (highest first): explicit --profile= CLI flag (already
+# normalized by the caller) > simple.sdn lints.profile in the cwd >
+# engine default (unset -- driver_safety_severity.safety_pass_severity()
+# treats an unset SIMPLE_SAFETY_PROFILE as Advisory, i.e. today's behavior).
+fn _run_resolve_profile(cli_value: text) -> text:
+    if cli_value != "":
+        return cli_value
+    run_read_sdn_lints_profile("simple.sdn")
+
+fn _run_normalize_value_match_mode(raw: text) -> text:
+    val v = raw.trim().lower()
+    if v == "warn" or v == "error":
+        return v
+    ""
+
+pub fn cli_handle_run(args: [text], gc_log: bool, gc_off: bool) -> i64:
+    if cli_backend_jit_required_v1(): return cli_strict_jit_run_v1(args, gc_log, gc_off)
+    val capture = collection_run_options(args)
+    if capture.error != "":
+        _cli_eprint("Error: {capture.error}")
+        return 1
+    val parsed = parse_cli_run_args(capture.args)
+    if parsed.show_help:
+        print cli_run_help_text()
+        return 0
+    if parsed.error != "":
+        _cli_eprint("Error: {parsed.error}")
+        return 1
+    if parsed.file_path != "":
+        if not file_exists(parsed.file_path):
+            _cli_eprint(source_input_read_error_text(parsed.file_path))
+            return 1
+        val previous_result_file = env_get("SIMPLE_TEST_RESULT_FILE") ?? ""
+        if parsed.result_file != "" and not env_set("SIMPLE_TEST_RESULT_FILE", parsed.result_file):
+            return 1
+        val resolved_profile = _run_resolve_profile(parsed.profile_value)
+        val previous_safety_profile = env_get("SIMPLE_SAFETY_PROFILE") ?? ""
+        if resolved_profile != "" and not env_set("SIMPLE_SAFETY_PROFILE", resolved_profile):
+            return 1
+        val previous_value_match = env_get("SIMPLE_VALUE_MATCH_EXHAUSTIVENESS") ?? ""
+        var resolved_value_match = parsed.value_match_cli
+        if resolved_value_match == "" and previous_value_match == "":
+            resolved_value_match = run_read_sdn_value_match_mode("simple.sdn")
+        if resolved_value_match != "" and not env_set("SIMPLE_VALUE_MATCH_EXHAUSTIVENESS", resolved_value_match):
+            return 1
+        # Capture must execute in the owner process: a delegated child has a
+        # different ABI channel and cannot contribute to this snapshot.
+        val code = if capture.output != "" or capture.input != "":
+            var link_ok = true
+            match cli_register_linked_libraries(parsed.link_libs):
+                case Ok(_): ()
+                case Err(msg):
+                    _cli_eprint("error: {msg}")
+                    link_ok = false
+            if not link_ok:
+                1
+            else:
+                var invocation = capture
+                invocation.args = [parsed.file_path]
+                for arg in parsed.program_args: invocation.args.push(arg)
+                collection_run_file(invocation, gc_log, gc_off)
+        else:
+            cli_run_file_with_links(parsed.file_path, parsed.program_args, gc_log, gc_off, parsed.link_libs, script_argv: true)
+        if capture.output != "" and code != 0:
+            _cli_eprint("Error: collection capture execution or publication failed")
+        if parsed.result_file != "" and not env_set("SIMPLE_TEST_RESULT_FILE", previous_result_file):
+            return 1
+        if resolved_profile != "" and not env_set("SIMPLE_SAFETY_PROFILE", previous_safety_profile):
+            return 1
+        if resolved_value_match != "" and not env_set("SIMPLE_VALUE_MATCH_EXHAUSTIVENESS", previous_value_match):
+            return 1
+        code
+    else:
+        print "No file specified"
+        1
+
+pub fn cli_handle_compile(args: [text]) -> i64:
+    cli_compile(args)
+
+pub fn cli_handle_linkers() -> i64:
+    # Detect available linkers on the system
+    print "Available native linkers:"
+    print ""
+    # Check mold
+    val mold_result = _cli_shell("which mold 2>/dev/null")
+    if _cli_result_exit_code(mold_result) == 0:
+        print "  mold      Modern linker (fastest, recommended)  [installed]"
+    else:
+        print "  mold      Modern linker (fastest, recommended)  [not found]"
+    # Check lld
+    val lld_result = _cli_shell("which lld 2>/dev/null || which ld.lld 2>/dev/null")
+    if _cli_result_exit_code(lld_result) == 0:
+        print "  lld       LLVM linker (fast, widely available)  [installed]"
+    else:
+        print "  lld       LLVM linker (fast, widely available)  [not found]"
+    # Check ld
+    val ld_result = _cli_shell("which ld 2>/dev/null")
+    if _cli_result_exit_code(ld_result) == 0:
+        print "  ld        GNU linker (default, always available)  [installed]"
+    else:
+        print "  ld        GNU linker (default)  [not found]"
+    print ""
+    print "Auto-detection preference: mold > lld > ld"
+    print ""
+    print "Usage:"
+    print "  simple compile app.spl --linker mold"
+    0
+
+pub fn cli_replay(args: [text]) -> i64:
+    print "[experimental] Replay tool is not yet implemented"
+    1
+
+pub fn cli_check(args: [text]) -> i64:
+    # Parse flags from args
+    var files: [text] = []
+    for arg in args:
+        if arg == "check":
+            # Skip the command name itself
+            val _ = 0
+        elif not arg.starts_with("-"):
+            files.push(arg)
+
+    if files.len() == 0:
+        print "Usage: simple check <file.spl> [file2.spl ...]"
+        print ""
+        print "Type-checks Simple source files without compiling."
+        return 1
+
+    var exit_code = 0
+    var error_count = 0
+    for file_path in files:
+        if not file_exists(file_path):
+            _cli_eprint("Error: File not found: {file_path}")
+            exit_code = 1
+            continue
+
+        val result = check_file(file_path)
+        match result:
+            case CompileResult.Success(_):
+                print "check: {file_path} OK"
+            case _:
+                _cli_eprint("check: {file_path} FAIL")
+                exit_code = 1
+                error_count = error_count + 1
+
+    if error_count > 0:
+        print ""
+        print "Type check failed: {error_count} file(s) with errors"
+    elif exit_code == 0:
+        print ""
+        print "Type check passed: all files OK"
+    exit_code
+
+pub fn cli_info(args: [text]) -> i64:
+    # Print project info from simple.sdn manifest
+    var sdn_path = "simple.sdn"
+    if not file_exists(sdn_path):
+        print "No simple.sdn found in current directory."
+        print "Run 'simple init' to create a project."
+        return 1
+    val content = read_file_text(sdn_path)
+    if content == "":
+        _cli_eprint("Error: Could not read simple.sdn")
+        return 1
+    # Parse key fields from SDN
+    var name = ""
+    var version = ""
+    var license = ""
+    var main_file = ""
+    var run_config = ""
+    var in_package = false
+    var in_execution = false
+    val lines = content.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        # Detect top-level sections (no indent, ends with :)
+        if not line.starts_with(" ") and not line.starts_with("\t"):
+            in_package = trimmed == "package:"
+            in_execution = trimmed == "execution:"
+            continue
+        if in_package:
+            if trimmed.starts_with("name:"):
+                name = trimmed[5:].trim()
+            elif trimmed.starts_with("version:"):
+                version = trimmed[8:].trim()
+            elif trimmed.starts_with("license:"):
+                license = trimmed[8:].trim()
+            elif trimmed.starts_with("main:"):
+                main_file = trimmed[5:].trim()
+        elif in_execution:
+            if trimmed.starts_with("run-config:"):
+                run_config = trimmed[11:].trim()
+    print "Project Info"
+    print "============"
+    if name != "":
+        print "  Name:        {name}"
+    if version != "":
+        print "  Version:     {version}"
+    if license != "":
+        print "  License:     {license}"
+    if main_file != "":
+        print "  Entry:       {main_file}"
+    if run_config != "":
+        print "  Run Config:  {run_config}"
+    print ""
+    print "  Manifest:    {sdn_path}"
+    0

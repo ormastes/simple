@@ -1,0 +1,58 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.md
+#
+# A class implementing two dispatched traits carries ONE vtable header (its
+# first impl's table). The seed JIT indexed that header table with the slots of
+# whichever trait the receiver was typed as, so calls through the SECOND trait
+# returned the first trait's methods' values silently (`viap=2077`, the
+# interpreter says 555004) or jumped past the table's end. The JIT now swaps the
+# header for the struct's table of the called trait.
+#
+# Fixtures: test/fixtures/jit_two_trait_vtable/{main.spl,split/}.
+#
+# @cover src/compiler_rust/compiler/src/codegen/instr/closures_structs.rs
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{shell, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _two_trait_seed_bin() -> text:
+    # SIMPLE_BIN lets a lane point this at a freshly built candidate.
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _two_trait_run(fixture: text, mode_env: text) -> ProcessResult:
+    val seed = _two_trait_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/jit_two_trait_vtable/{fixture}") ?? ""
+    shell("cd {dir} && SIMPLE_RUST_SEED_WARNING=0 {mode_env} {seed} run main.spl 2>&1")
+
+describe "class implementing two dispatched traits":
+    it "dispatches each trait through its own vtable under the JIT":
+        step("Run the two-impl-order fixture on the JIT lane")
+        val result = _two_trait_run(".", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.exit_code).to_equal(0)
+        expect(result.stdout).to_not_contain("engine-demotion")
+        expect(result.stdout).to_contain("viab=2077 viap=555004")
+        expect(result.stdout).to_contain("bviab=5066 bviap=111002")
+        expect(result.stdout).to_contain("cap=555004 bcap=111002")
+        expect(result.stdout).to_contain("third=404 bthird=208")
+
+    it "agrees with the interpreter":
+        step("Run the same fixture interpreted")
+        val result = _two_trait_run(".", "SIMPLE_EXECUTION_MODE=interpret")
+        expect(result.exit_code).to_equal(0)
+        expect(result.stdout).to_contain("viab=2077 viap=555004")
+        expect(result.stdout).to_contain("bviab=5066 bviap=111002")
+        expect(result.stdout).to_contain("cap=555004 bcap=111002")
+        expect(result.stdout).to_contain("third=404 bthird=208")
+
+    it "dispatches correctly when traits, impls and callers are in separate files":
+        step("Run the three-file fixture on the JIT lane")
+        val result = _two_trait_run("split", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.exit_code).to_equal(0)
+        expect(result.stdout).to_not_contain("engine-demotion")
+        expect(result.stdout).to_contain("viab=2077 viap=555004")

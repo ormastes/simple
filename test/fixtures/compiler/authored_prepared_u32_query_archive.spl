@@ -1,0 +1,55 @@
+# Supply the pre-expansion HIR archive of authored_prepared_u32_query_native.
+use compiler.driver.processing_query_expansion.{expand_processing_query_module}
+use compiler.hir.hir_codec.{hir_module_decode, hir_module_encode}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.hir.hir_definitions.{HirExprKind, HirStmtKind, HirCompClauseKind}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 1: return 1
+    val raw = file_read_text(args[args.len() - 1])
+    val before = hir_module_decode(raw).unwrap()
+    val expanded = expand_processing_query_module(before).unwrap().unwrap()
+    val roundtrip = hir_module_decode(hir_module_encode(expanded)).unwrap()
+    var ids: [SymbolId] = []
+    var count = 0
+    for function in roundtrip.functions.values():
+        if function.name != "submit_batch" and function.name != "submit_again" and function.name != "submit_local": continue
+        count = count + 1
+        val expansion = if function.name == "submit_local":
+            if function.body.stmts.len() != 1: return 14
+            match function.body.stmts[0].kind:
+                case HirStmtKind.Let(_, _, init): init
+                case _: return 15
+        else:
+            function.body.value
+        match expansion.kind:
+            case HirExprKind.Block(block):
+                if block.stmts.len() != 3: return 2
+                for stmt in block.stmts:
+                    match stmt.kind:
+                        case HirStmtKind.Let(id, _, _): ids.push(id)
+                        case _: return 3
+                match block.value.kind:
+                    case HirExprKind.Call(_, submitted, _):
+                        if submitted.len() != 5: return 4
+                        match submitted[3].value.kind:
+                            case HirExprKind.Comprehension(_, _, clauses):
+                                if clauses.len() != 1: return 5
+                                match clauses[0].kind:
+                                    case HirCompClauseKind.For(row, _): ids.push(row)
+                                    case _: return 6
+                            case _: return 7
+                    case _: return 8
+            case _: return 9
+    if count != 3 or ids.len() != 12: return 10
+    var seen: Dict<i64, bool> = {}
+    for id in ids:
+        if seen.has(id.id) or before.symbols.symbols.has(id.id): return 11
+        seen[id.id] = true
+        if not roundtrip.symbols.symbols.has(id.id): return 12
+        val local = roundtrip.symbols.symbols[id.id]
+        if not local.type_.? or not local.name.starts_with(":processing:"): return 13
+    0

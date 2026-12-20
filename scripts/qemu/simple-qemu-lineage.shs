@@ -1,0 +1,413 @@
+#!/bin/sh
+# Shared QEMU release-lineage, clean-source, compiler-provenance, and
+# per-run nonce validation helper for scripts/qemu/* harnesses.
+set -eu
+
+qemu_lineage_die() {
+    printf 'qemu-lineage: FAIL: %s\n' "$*" >&2
+    return 1
+}
+
+qemu_lineage_strip_cr() {
+    printf '%s' "$1" | tr -d '\r'
+}
+
+qemu_lineage_arch_spec() {
+    case "${1:-}" in
+        x86_32)  printf '%s\n' 'i686-unknown-none|llvm|src/os/kernel/arch/x86_32/boot.spl|simple_qemu_x86_32_bin' ;;
+        x86_64)  printf '%s\n' 'x86_64-unknown-none|cranelift|src/os/kernel/arch/x86_64/boot.spl|simple_qemu_x86_64_bin' ;;
+        arm32)   printf '%s\n' 'armv7-unknown-none-eabihf|llvm|src/os/kernel/arch/arm32/boot.spl|simple_qemu_arm32_bin' ;;
+        arm64)   printf '%s\n' 'aarch64-unknown-none|llvm|src/os/kernel/arch/arm64/boot.spl|simple_qemu_arm64_bin' ;;
+        riscv32) printf '%s\n' 'riscv32-unknown-none|llvm|src/os/kernel/arch/riscv32/boot.spl|simple_qemu_riscv32_bin' ;;
+        riscv64) printf '%s\n' 'riscv64-unknown-none|llvm|src/os/kernel/arch/riscv64/boot.spl|simple_qemu_riscv64_bin' ;;
+        *)
+            qemu_lineage_die "unsupported arch: ${1:-<empty>}"
+            return 1
+            ;;
+    esac
+}
+
+qemu_lineage_validate_nonce() {
+    ql_vn_nonce=$(qemu_lineage_strip_cr "${1:-}")
+    printf '%s\n' "$ql_vn_nonce" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{15,127}$' || {
+        qemu_lineage_die "invalid run_nonce (expected 16-128 safe chars): ${ql_vn_nonce:-<empty>}"
+        return 1
+    }
+}
+
+qemu_lineage_validate_source_identity() {
+    ql_vs_src=$(qemu_lineage_strip_cr "${1:-}")
+    printf '%s\n' "$ql_vs_src" | grep -Eq '^git:([0-9a-f]{40}|[0-9a-f]{64}):tree:([0-9a-f]{40}|[0-9a-f]{64}):clean$' || {
+        qemu_lineage_die "source_identity is not clean git commit/tree identity: ${ql_vs_src:-<empty>}"
+        return 1
+    }
+}
+
+qemu_lineage_validate_compiler_bin() {
+    ql_vc_bin=$(qemu_lineage_strip_cr "${1:-}")
+    [ -n "$ql_vc_bin" ] || {
+        qemu_lineage_die "compiler binary path is empty"
+        return 1
+    }
+    if [ "${ALLOW_RUST_SEED:-0}" != "1" ]; then
+        case "$ql_vc_bin" in
+            *compiler_rust*|*simple_seed*)
+                qemu_lineage_die "Rust bootstrap seed path rejected for release lineage: $ql_vc_bin"
+                return 1
+                ;;
+        esac
+        if [ -f "$ql_vc_bin" ] && [ -x "$ql_vc_bin" ]; then
+            ql_vc_ver=$("$ql_vc_bin" --version </dev/null 2>&1 || true)
+            if printf '%s\n' "$ql_vc_ver" | grep -q 'bootstrap seed only'; then
+                qemu_lineage_die "compiler binary reports bootstrap-seed-only lineage: $ql_vc_bin"
+                return 1
+            fi
+        fi
+    fi
+}
+
+qemu_lineage_stamp_field() {
+    ql_sf_key=$1 ql_sf_file=$2
+    awk -F= -v k="$ql_sf_key" '
+        { sub(/\r$/, "", $0) }
+        $1 == k { val = substr($0, index($0, "=") + 1); n++ }
+        END {
+            if (n > 1) exit 2
+            if (n == 1) print val
+        }
+    ' "$ql_sf_file"
+}
+
+qemu_lineage_validate_build_stamp() {
+    ql_bs_arch="" ql_bs_elf="" ql_bs_stamp="" ql_bs_entry="" ql_bs_entry_any=""
+    ql_bs_backend="" ql_bs_target="" ql_bs_nonce=""
+    ql_bs_require_clean=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --arch) [ "$#" -ge 2 ] || { qemu_lineage_die "--arch requires a value"; return 2; }; ql_bs_arch=$2; shift 2 ;;
+            --elf) [ "$#" -ge 2 ] || { qemu_lineage_die "--elf requires a value"; return 2; }; ql_bs_elf=$2; shift 2 ;;
+            --stamp) [ "$#" -ge 2 ] || { qemu_lineage_die "--stamp requires a value"; return 2; }; ql_bs_stamp=$2; shift 2 ;;
+            --entry|--expected-entry) [ "$#" -ge 2 ] || { qemu_lineage_die "$1 requires a value"; return 2; }; ql_bs_entry=$2; shift 2 ;;
+            --entry-any) [ "$#" -ge 2 ] || { qemu_lineage_die "--entry-any requires a value"; return 2; }; ql_bs_entry_any=$2; shift 2 ;;
+            --backend) [ "$#" -ge 2 ] || { qemu_lineage_die "--backend requires a value"; return 2; }; ql_bs_backend=$2; shift 2 ;;
+            --target) [ "$#" -ge 2 ] || { qemu_lineage_die "--target requires a value"; return 2; }; ql_bs_target=$2; shift 2 ;;
+            --nonce) [ "$#" -ge 2 ] || { qemu_lineage_die "--nonce requires a value"; return 2; }; ql_bs_nonce=$2; shift 2 ;;
+            --require-clean) ql_bs_require_clean=1; shift ;;
+            *) qemu_lineage_die "unknown --validate-stamp option: $1"; return 2 ;;
+        esac
+    done
+
+    [ -n "$ql_bs_arch" ] && [ -n "$ql_bs_elf" ] || {
+        qemu_lineage_die "--arch and --elf are required"
+        return 2
+    }
+    ql_bs_spec=$(qemu_lineage_arch_spec "$ql_bs_arch") || return 1
+    ql_bs_def_target=${ql_bs_spec%%|*}
+    ql_bs_rest=${ql_bs_spec#*|}
+    ql_bs_def_backend=${ql_bs_rest%%|*}
+    ql_bs_rest=${ql_bs_rest#*|}
+    ql_bs_def_entry=${ql_bs_rest%%|*}
+
+    [ -n "$ql_bs_target" ] || ql_bs_target=$ql_bs_def_target
+    [ -n "$ql_bs_backend" ] || ql_bs_backend=$ql_bs_def_backend
+    [ -n "$ql_bs_entry" ] || ql_bs_entry=$ql_bs_def_entry
+    [ -n "$ql_bs_stamp" ] || ql_bs_stamp="${ql_bs_elf}.build_stamp"
+
+    [ -f "$ql_bs_elf" ] || { qemu_lineage_die "ELF not found: $ql_bs_elf"; return 1; }
+    [ -f "$ql_bs_stamp" ] || { qemu_lineage_die "current-source build stamp not found: $ql_bs_stamp"; return 1; }
+    [ "$ql_bs_stamp" -nt "$ql_bs_elf" ] || { qemu_lineage_die "build stamp is older than ELF: $ql_bs_stamp"; return 1; }
+
+    ql_bs_got_backend=$(qemu_lineage_stamp_field backend "$ql_bs_stamp") || { qemu_lineage_die "duplicate backend field in $ql_bs_stamp"; return 1; }
+    ql_bs_got_target=$(qemu_lineage_stamp_field target "$ql_bs_stamp") || { qemu_lineage_die "duplicate target field in $ql_bs_stamp"; return 1; }
+    ql_bs_got_entry=$(qemu_lineage_stamp_field entry "$ql_bs_stamp") || { qemu_lineage_die "duplicate entry field in $ql_bs_stamp"; return 1; }
+
+    [ "$ql_bs_got_backend" = "$ql_bs_backend" ] || {
+        qemu_lineage_die "$ql_bs_stamp: backend=$ql_bs_got_backend (expected $ql_bs_backend)"
+        return 1
+    }
+    [ "$ql_bs_got_target" = "$ql_bs_target" ] || {
+        qemu_lineage_die "$ql_bs_stamp: target=$ql_bs_got_target (expected $ql_bs_target)"
+        return 1
+    }
+    if [ -n "$ql_bs_entry_any" ]; then
+        case ",$ql_bs_entry_any," in
+            *,"$ql_bs_got_entry",*) [ -n "$ql_bs_got_entry" ] || {
+                qemu_lineage_die "$ql_bs_stamp: empty entry (expected one of $ql_bs_entry_any)"
+                return 1
+            } ;;
+            *)
+                qemu_lineage_die "$ql_bs_stamp: entry=$ql_bs_got_entry (expected one of $ql_bs_entry_any)"
+                return 1
+                ;;
+        esac
+    else
+        [ "$ql_bs_got_entry" = "$ql_bs_entry" ] || {
+            qemu_lineage_die "$ql_bs_stamp: entry=$ql_bs_got_entry (expected $ql_bs_entry)"
+            return 1
+        }
+    fi
+
+    ql_bs_got_simple=$(qemu_lineage_stamp_field simple_bin "$ql_bs_stamp") || { qemu_lineage_die "duplicate simple_bin field in $ql_bs_stamp"; return 1; }
+    if [ -n "$ql_bs_got_simple" ]; then
+        case "$ql_bs_got_simple" in
+            *compiler_rust*|*simple_seed*)
+                qemu_lineage_die "Rust-seed provenance rejected in $ql_bs_stamp: simple_bin=$ql_bs_got_simple"
+                return 1
+                ;;
+        esac
+    elif [ "$ql_bs_require_clean" -eq 1 ]; then
+        qemu_lineage_die "$ql_bs_stamp: missing simple_bin for release-lineage check"
+        return 1
+    fi
+
+    ql_bs_got_source=$(qemu_lineage_stamp_field source_identity "$ql_bs_stamp") || { qemu_lineage_die "duplicate source_identity field in $ql_bs_stamp"; return 1; }
+    if [ -n "$ql_bs_got_source" ]; then
+        qemu_lineage_validate_source_identity "$ql_bs_got_source" || return 1
+    elif [ "$ql_bs_require_clean" -eq 1 ]; then
+        qemu_lineage_die "$ql_bs_stamp: missing clean source_identity"
+        return 1
+    fi
+
+    if [ -n "$ql_bs_nonce" ]; then
+        qemu_lineage_validate_nonce "$ql_bs_nonce" || return 1
+        ql_bs_got_nonce=$(qemu_lineage_stamp_field run_nonce "$ql_bs_stamp") || { qemu_lineage_die "duplicate run_nonce field in $ql_bs_stamp"; return 1; }
+        if [ -n "$ql_bs_got_nonce" ] && [ "$ql_bs_got_nonce" != "$ql_bs_nonce" ]; then
+            qemu_lineage_die "$ql_bs_stamp: run_nonce mismatch ($ql_bs_got_nonce != $ql_bs_nonce)"
+            return 1
+        fi
+    fi
+}
+
+qemu_lineage_validate_serial_nonce() {
+    ql_sn_serial="" ql_sn_nonce="" ql_sn_cnonce=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --serial) [ "$#" -ge 2 ] || { qemu_lineage_die "--serial requires a value"; return 2; }; ql_sn_serial=$2; shift 2 ;;
+            --nonce) [ "$#" -ge 2 ] || { qemu_lineage_die "--nonce requires a value"; return 2; }; ql_sn_nonce=$2; shift 2 ;;
+            --collector-nonce) [ "$#" -ge 2 ] || { qemu_lineage_die "--collector-nonce requires a value"; return 2; }; ql_sn_cnonce=$2; shift 2 ;;
+            *) qemu_lineage_die "unknown --validate-serial option: $1"; return 2 ;;
+        esac
+    done
+
+    [ -n "$ql_sn_serial" ] && [ -n "$ql_sn_nonce" ] || {
+        qemu_lineage_die "--serial and --nonce are required"
+        return 2
+    }
+    [ -f "$ql_sn_serial" ] || { qemu_lineage_die "serial log not found: $ql_sn_serial"; return 1; }
+    qemu_lineage_validate_nonce "$ql_sn_nonce" || return 1
+
+    if [ -n "$ql_sn_cnonce" ]; then
+        qemu_lineage_validate_nonce "$ql_sn_cnonce" || return 1
+        ql_sn_c_line=$(awk -v c="SOSIX_COLLECTOR_RUN_NONCE=$ql_sn_cnonce" '{ sub(/\r$/, "", $0) } index($0, c) { print NR; exit }' "$ql_sn_serial")
+        [ -n "$ql_sn_c_line" ] || {
+            qemu_lineage_die "serial log $ql_sn_serial missing SOSIX_COLLECTOR_RUN_NONCE=$ql_sn_cnonce"
+            return 1
+        }
+        ql_sn_g_line=$(awk '{ sub(/\r$/, "", $0) } /guest-entry/ { print NR; exit }' "$ql_sn_serial")
+        [ -n "$ql_sn_g_line" ] || {
+            qemu_lineage_die "serial log $ql_sn_serial missing guest-entry marker"
+            return 1
+        }
+        ql_sn_w_line=$(awk -v w="SIMPLEOS_QEMU_NONCE=$ql_sn_nonce" '{ sub(/\r$/, "", $0) } index($0, w) { print NR; exit }' "$ql_sn_serial")
+        [ -n "$ql_sn_w_line" ] || {
+            qemu_lineage_die "serial log $ql_sn_serial missing SIMPLEOS_QEMU_NONCE=$ql_sn_nonce"
+            return 1
+        }
+        if [ "$ql_sn_c_line" -ge "$ql_sn_g_line" ]; then
+            qemu_lineage_die "collector nonce must precede guest-entry in $ql_sn_serial"
+            return 1
+        fi
+        if [ "$ql_sn_w_line" -le "$ql_sn_g_line" ]; then
+            qemu_lineage_die "workload nonce must follow guest-entry in $ql_sn_serial"
+            return 1
+        fi
+    else
+        grep -Fq -- "$ql_sn_nonce" "$ql_sn_serial" || {
+            qemu_lineage_die "serial log $ql_sn_serial missing run nonce $ql_sn_nonce"
+            return 1
+        }
+    fi
+}
+
+qemu_lineage_self_test() {
+    for ql_st_a in x86_32 x86_64 arm32 arm64 riscv32 riscv64; do
+        qemu_lineage_arch_spec "$ql_st_a" >/dev/null || return 1
+    done
+    [ "$(qemu_lineage_arch_spec arm32)" = "armv7-unknown-none-eabihf|llvm|src/os/kernel/arch/arm32/boot.spl|simple_qemu_arm32_bin" ] || {
+        qemu_lineage_die "self-test: arm32 arch spec mismatch"
+        return 1
+    }
+    [ "$(qemu_lineage_arch_spec arm64)" = "aarch64-unknown-none|llvm|src/os/kernel/arch/arm64/boot.spl|simple_qemu_arm64_bin" ] || {
+        qemu_lineage_die "self-test: arm64 arch spec mismatch"
+        return 1
+    }
+    if qemu_lineage_arch_spec mips64 >/dev/null 2>&1; then
+        qemu_lineage_die "self-test: bogus arch accepted"
+        return 1
+    fi
+
+    qemu_lineage_validate_nonce "nonce-rv64-20261129-abcd" || return 1
+    if qemu_lineage_validate_nonce "short" 2>/dev/null; then
+        qemu_lineage_die "self-test: short nonce accepted"
+        return 1
+    fi
+    if qemu_lineage_validate_nonce "bad/nonce/with/slashes" 2>/dev/null; then
+        qemu_lineage_die "self-test: unsafe nonce accepted"
+        return 1
+    fi
+
+    qemu_lineage_validate_source_identity "git:0123456789abcdef0123456789abcdef01234567:tree:89abcdef0123456789abcdef0123456789abcdef:clean" || return 1
+    if qemu_lineage_validate_source_identity "git:0123456789abcdef0123456789abcdef01234567:tree:89abcdef0123456789abcdef0123456789abcdef:dirty" 2>/dev/null; then
+        qemu_lineage_die "self-test: dirty source_identity accepted"
+        return 1
+    fi
+
+    if qemu_lineage_validate_compiler_bin "src/compiler_rust/target/release/simple" 2>/dev/null; then
+        qemu_lineage_die "self-test: compiler_rust seed accepted"
+        return 1
+    fi
+    qemu_lineage_validate_compiler_bin "bin/release/x86_64-unknown-linux-gnu/simple" || return 1
+
+    ql_st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/qemu-lineage-selftest.XXXXXX")
+    trap 'rm -rf -- "$ql_st_tmp"' EXIT HUP INT TERM
+
+    : > "$ql_st_tmp/kernel.elf"
+    sleep 1
+    cat > "$ql_st_tmp/kernel.elf.build_stamp" <<'EOF'
+backend=llvm
+target=riscv64-unknown-none
+entry=src/os/kernel/arch/riscv64/boot.spl
+simple_bin=bin/release/x86_64-unknown-linux-gnu/simple
+source_identity=git:0123456789abcdef0123456789abcdef01234567:tree:89abcdef0123456789abcdef0123456789abcdef:clean
+run_nonce=nonce-rv64-20261129-abcd
+EOF
+    qemu_lineage_validate_build_stamp --arch riscv64 --elf "$ql_st_tmp/kernel.elf" \
+        --stamp "$ql_st_tmp/kernel.elf.build_stamp" --nonce "nonce-rv64-20261129-abcd" --require-clean || return 1
+
+    sed 's|^entry=.*|entry=examples/09_embedded/simple_os/arch/riscv64/smoke_entry.spl|' "$ql_st_tmp/kernel.elf.build_stamp" > "$ql_st_tmp/smoke.stamp"
+    qemu_lineage_validate_build_stamp --arch riscv64 --elf "$ql_st_tmp/kernel.elf" \
+        --stamp "$ql_st_tmp/smoke.stamp" \
+        --entry-any "src/os/kernel/arch/riscv64/boot.spl,examples/09_embedded/simple_os/arch/riscv64/smoke_entry.spl" || return 1
+
+    sed 's/:clean$/:dirty/' "$ql_st_tmp/kernel.elf.build_stamp" > "$ql_st_tmp/dirty.stamp"
+    if qemu_lineage_validate_build_stamp --arch riscv64 --elf "$ql_st_tmp/kernel.elf" --stamp "$ql_st_tmp/dirty.stamp" 2>/dev/null; then
+        qemu_lineage_die "self-test: dirty build stamp accepted"
+        return 1
+    fi
+
+    sed 's|simple_bin=.*|simple_bin=src/compiler_rust/target/bootstrap/simple|' "$ql_st_tmp/kernel.elf.build_stamp" > "$ql_st_tmp/seed.stamp"
+    if qemu_lineage_validate_build_stamp --arch riscv64 --elf "$ql_st_tmp/kernel.elf" --stamp "$ql_st_tmp/seed.stamp" 2>/dev/null; then
+        qemu_lineage_die "self-test: Rust seed build stamp accepted"
+        return 1
+    fi
+
+    cat > "$ql_st_tmp/serial.log" <<'EOF'
+SOSIX_COLLECTOR_RUN_NONCE=collector-nonce-20261129
+guest-entry
+SIMPLEOS_QEMU_NONCE=nonce-rv64-20261129-abcd
+TEST PASSED
+EOF
+    qemu_lineage_validate_serial_nonce --serial "$ql_st_tmp/serial.log" \
+        --nonce "nonce-rv64-20261129-abcd" --collector-nonce "collector-nonce-20261129" || return 1
+    qemu_lineage_validate_serial_nonce --serial "$ql_st_tmp/serial.log" \
+        --nonce "nonce-rv64-20261129-abcd" || return 1
+
+    cat > "$ql_st_tmp/bad-order.log" <<'EOF'
+guest-entry
+SOSIX_COLLECTOR_RUN_NONCE=collector-nonce-20261129
+SIMPLEOS_QEMU_NONCE=nonce-rv64-20261129-abcd
+EOF
+    if qemu_lineage_validate_serial_nonce --serial "$ql_st_tmp/bad-order.log" \
+        --nonce "nonce-rv64-20261129-abcd" --collector-nonce "collector-nonce-20261129" 2>/dev/null; then
+        qemu_lineage_die "self-test: out-of-order collector nonce accepted"
+        return 1
+    fi
+
+    cat > "$ql_st_tmp/pre-entry-workload.log" <<'EOF'
+SOSIX_COLLECTOR_RUN_NONCE=collector-nonce-20261129
+SIMPLEOS_QEMU_NONCE=nonce-rv64-20261129-abcd
+guest-entry
+TEST PASSED
+EOF
+    if qemu_lineage_validate_serial_nonce --serial "$ql_st_tmp/pre-entry-workload.log" \
+        --nonce "nonce-rv64-20261129-abcd" --collector-nonce "collector-nonce-20261129" 2>/dev/null; then
+        qemu_lineage_die "self-test: pre-entry SIMPLEOS_QEMU_NONCE accepted"
+        return 1
+    fi
+
+    cat > "$ql_st_tmp/omitted-workload.log" <<'EOF'
+SOSIX_COLLECTOR_RUN_NONCE=collector-nonce-20261129
+note=nonce-rv64-20261129-abcd
+guest-entry
+TEST PASSED
+EOF
+    if qemu_lineage_validate_serial_nonce --serial "$ql_st_tmp/omitted-workload.log" \
+        --nonce "nonce-rv64-20261129-abcd" --collector-nonce "collector-nonce-20261129" 2>/dev/null; then
+        qemu_lineage_die "self-test: omitted SIMPLEOS_QEMU_NONCE accepted"
+        return 1
+    fi
+
+    cat > "$ql_st_tmp/no-guest-entry.log" <<'EOF'
+SOSIX_COLLECTOR_RUN_NONCE=collector-nonce-20261129
+SIMPLEOS_QEMU_NONCE=nonce-rv64-20261129-abcd
+EOF
+    if qemu_lineage_validate_serial_nonce --serial "$ql_st_tmp/no-guest-entry.log" \
+        --nonce "nonce-rv64-20261129-abcd" --collector-nonce "collector-nonce-20261129" 2>/dev/null; then
+        qemu_lineage_die "self-test: missing guest-entry accepted"
+        return 1
+    fi
+
+    rm -rf -- "$ql_st_tmp"
+    trap - EXIT HUP INT TERM
+    printf '%s\n' 'PASS simple_qemu_lineage_self_test'
+}
+
+if [ "${QEMU_LINEAGE_LIB_ONLY:-0}" != "1" ]; then
+    ql_prog=${0##*/}
+    ql_prog=${ql_prog##*\\}
+    case "$ql_prog" in
+        simple-qemu-lineage.shs)
+            case "${1:-}" in
+                --arch-info)
+                    [ "$#" -eq 2 ] || { printf 'usage: %s --arch-info ARCH\n' "$0" >&2; exit 64; }
+                    qemu_lineage_arch_spec "$2"
+                    ;;
+                --validate-stamp)
+                    shift
+                    qemu_lineage_validate_build_stamp "$@"
+                    ;;
+                --validate-serial)
+                    shift
+                    qemu_lineage_validate_serial_nonce "$@"
+                    ;;
+                --validate-nonce)
+                    [ "$#" -eq 2 ] || { printf 'usage: %s --validate-nonce NONCE\n' "$0" >&2; exit 64; }
+                    qemu_lineage_validate_nonce "$2"
+                    ;;
+                --validate-source)
+                    [ "$#" -eq 2 ] || { printf 'usage: %s --validate-source SOURCE_IDENTITY\n' "$0" >&2; exit 64; }
+                    qemu_lineage_validate_source_identity "$2"
+                    ;;
+                --self-test)
+                    [ "$#" -eq 1 ] || { printf 'usage: %s --self-test\n' "$0" >&2; exit 64; }
+                    qemu_lineage_self_test
+                    ;;
+                --help|-h)
+                    cat <<'USAGE'
+Usage: sh scripts/qemu/simple-qemu-lineage.shs <command> [args]
+  --arch-info ARCH
+  --validate-nonce NONCE
+  --validate-source SOURCE_IDENTITY
+  --validate-stamp --arch ARCH --elf ELF [--stamp PATH] [--entry PATH | --entry-any CSV] [--backend BACKEND] [--target TRIPLE] [--nonce NONCE] [--require-clean]
+  --validate-serial --serial LOG --nonce NONCE [--collector-nonce NONCE]
+  --self-test
+USAGE
+                    ;;
+                *)
+                    printf 'usage: %s [--arch-info|--validate-nonce|--validate-source|--validate-stamp|--validate-serial|--self-test|--help]\n' "$0" >&2
+                    exit 64
+                    ;;
+            esac
+            ;;
+    esac
+fi

@@ -1,0 +1,408 @@
+use std.spec
+use app.cli.shard_mem_clamp.{shard_mem_available_kb, shard_mem_available_kb_from_field, shard_threads_cap_for, shard_threads_tree_cap_for, shard_worker_budget_kb, shard_host_threads_cap, shard_host_worker_budget_kb, shard_host_budget_floor_kb, shard_cgroup_v2_path_from_proc, shard_cgroup_memory_max_paths, shard_cgroup_memory_max_kb_from_fields, shard_cgroup_memory_max_kb, shard_tree_budget_kb_for, shard_threads_mem_cap}
+use app.io.env_ops.{env_get, env_set}
+use app.cli.shard_mem_clamp.{shard_threads_parent_cap_for, shard_threads_guarded_floor_v1}
+use app.cli.shard_mem_clamp.{shard_cgroup_v1_memory_path_from_proc, shard_cgroup_v1_limit_paths, shard_cgroup_v1_limit_kb_from_fields}
+use app.cli.shard_mem_clamp.{shard_macos_available_kb_from_vm_stat}
+use app.cli.shard_mem_clamp.{SHARD_PARSE_WORKER_KB_V1, SHARD_HIR_WORKER_KB_V1}
+use app.cli.shard_mem_clamp.{build_host_memory_total_kib, build_host_memory_total_kib_bounded,
+    build_host_physmem_cache_reset_v1, build_host_physmem_cache_peek_kib_v1,
+    build_host_physmem_cache_seed_for_test_v1}
+use std.nogc_sync_mut.host_limits.{host_limit_value}
+
+# Mechanism pin for the MemAvailable-derived shard concurrency clamp.
+# Pre-fix the clamp did not exist: the thread count came from host_cpus/2 alone,
+# so 16 workers x ~2.5-3.3 GB asked for ~40 GB and the worker group was
+# OOM-reaped mid-HIR (run17, rc=255 after 12,643 s / 3 attempts).
+# doc/08_tracking/bug/shard_threads_no_memavailable_clamp_2026-08-23.md
+#
+# NOTE ON WHAT THIS SPEC CANNOT DO. The first landing of this clamp
+# (ff095d31591) shipped with this spec GREEN while every native-build aborted
+# with rc=134 -- because the crash was in file_read on the *call path*, and a
+# unit spec exercises the clamp FUNCTION only. The end-to-end bar therefore
+# lives in scripts/check/check-native-build-not-crashing.shs, which runs a real
+# native-build. Do not treat this file as sufficient evidence on its own.
+# doc/09_report/build_parallelism_memory_audit_2026-08-23.md
+fn expected_worker_budget_kb(default_kb: i64) -> i64:
+    # Same derivation as shard_worker_budget_kb with no phase override: the host
+    # config key worker_mem_mib (any layer) wins, else the phase default.
+    val host_kb = shard_host_worker_budget_kb(host_limit_value("worker_mem_mib"))
+    if host_kb > 0:
+        return host_kb
+    default_kb
+
+describe "shard memory clamp":
+
+    it "reads real host memory headroom on Windows, Linux and macOS":
+        val kb = shard_mem_available_kb()
+        expect(kb > 0).to_be_true()
+
+    it "parses macOS vm_stat output into free plus inactive kB":
+        # Real 24 GB Apple-silicon shape: 16 KiB pages, trailing-dot counts.
+        val sample = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            + "Pages free:                        515653.\n"
+            + "Pages active:                     1420421.\n"
+            + "Pages inactive:                    376841.\n"
+            + "Pages speculative:                  91087.\n"
+            + "Pages wired down:                  350120.\n"
+        # (515653 + 376841) pages * 16384 B / 1024 = pages * 16 = 14279904 kB
+        expect(shard_macos_available_kb_from_vm_stat(sample)).to_equal(14279904)
+        # 4 KiB pages (Intel mac) parse the same way.
+        val intel = "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
+            + "Pages free:                       1000000.\n"
+            + "Pages inactive:                    500000.\n"
+        expect(shard_macos_available_kb_from_vm_stat(intel)).to_equal(6000000)
+
+    it "returns unknown for malformed macOS vm_stat output":
+        expect(shard_macos_available_kb_from_vm_stat("")).to_equal(0)
+        expect(shard_macos_available_kb_from_vm_stat("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n")).to_equal(0)
+        expect(shard_macos_available_kb_from_vm_stat("Pages free: 100.\nPages inactive: 100.\n")).to_equal(0)
+        expect(shard_macos_available_kb_from_vm_stat("Mach Virtual Memory Statistics: (page size of bytes)\nPages free: 100.\nPages inactive: 100.\n")).to_equal(0)
+        expect(shard_macos_available_kb_from_vm_stat("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: junk.\nPages inactive: 100.\n")).to_equal(0)
+
+    it "returns unknown for missing junk negative or overflowing memory fields":
+        expect(shard_mem_available_kb_from_field("")).to_equal(0)
+        expect(shard_mem_available_kb_from_field("not-a-number")).to_equal(0)
+        expect(shard_mem_available_kb_from_field("-1")).to_equal(0)
+        expect(shard_mem_available_kb_from_field("9223372036854775808")).to_equal(0)
+        expect(shard_mem_available_kb_from_field("9223372036854775807")).to_equal(9223372036854775807)
+        expect(shard_mem_available_kb_from_field("  16000000  ")).to_equal(16000000)
+
+    it "clamps 16 requested workers down when memory is short":
+        # 16 GB available, 3 GB HIR worker: 0.6 * 16 / 3 = 3 workers.
+        expect(shard_threads_cap_for(16, 3000000, 16000000)).to_equal(3)
+        # The exact shape of the run17 OOM: 16 requested on a box with 16 GB.
+        expect(shard_threads_cap_for(16, 3000000, 16000000) < 16).to_be_true()
+
+    it "never raises the requested count":
+        expect(shard_threads_cap_for(8, 1650000, 125000000)).to_equal(8)
+        expect(shard_threads_cap_for(2, 1650000, 125000000)).to_equal(2)
+
+    it "uses the sequential path when memory or the worker estimate is unknown":
+        expect(shard_threads_cap_for(16, 3000000, 1000)).to_equal(1)
+        expect(shard_threads_cap_for(16, 3000000, 0)).to_equal(1)
+        expect(shard_threads_cap_for(16, 3000000, -1)).to_equal(1)
+        expect(shard_threads_cap_for(16, 0, 16000000)).to_equal(1)
+
+    it "reserves space for the parent when a large host has a small tree cap":
+        expect(shard_threads_tree_cap_for(40, 1650000, 68000000, 5859375, true)).to_equal(2)
+        expect(shard_threads_tree_cap_for(40, 3000000, 68000000, 5859375, true)).to_equal(1)
+        expect(shard_threads_tree_cap_for(40, 1650000, 2000000, 5859375, true)).to_equal(1)
+
+    it "bounds an undeclared tree budget by measured host headroom, never unlimited":
+        # No enclosing cap declared: 0.6 * 68 GB / 1.65 GB = 24, not 40, not 1.
+        # Enforcing owners declare their cap through the RSS watchdog
+        # (scripts/bootstrap/tests/watchdog-shard-budget-export-test.shs).
+        expect(shard_threads_tree_cap_for(40, 1650000, 68000000, 0, true)).to_equal(24)
+        expect(shard_threads_tree_cap_for(40, 1650000, 68000000, -1, true)).to_equal(24)
+        # A low-memory host still drops to the sequential path.
+        expect(shard_threads_tree_cap_for(40, 1650000, 2000000, 0, true)).to_equal(1)
+        # Unknown host memory is still sequential, with or without a tree cap.
+        expect(shard_threads_tree_cap_for(40, 1650000, 0, 5859375, true)).to_equal(1)
+        expect(shard_threads_tree_cap_for(40, 1650000, 0, 0, true)).to_equal(1)
+
+    it "honours host max_threads and lets worker_mem_mib only raise a budget":
+        expect(shard_host_threads_cap(40, "8")).to_equal(8)
+        expect(shard_host_threads_cap(4, "8")).to_equal(4)
+        expect(shard_host_threads_cap(40, "")).to_equal(40)
+        expect(shard_host_threads_cap(40, "0")).to_equal(40)
+        expect(shard_host_worker_budget_kb("1000")).to_equal(1024000)
+        expect(shard_host_worker_budget_kb("")).to_equal(0)
+        expect(shard_host_worker_budget_kb("9223372036854775807")).to_equal(0)
+        # 1000 MiB must not replace the 3 GB HIR default; 4000 MiB may raise it.
+        expect(shard_host_budget_floor_kb(1024000, 3000000)).to_equal(3000000)
+        expect(shard_host_budget_floor_kb(4096000, 3000000)).to_equal(4096000)
+        expect(shard_host_budget_floor_kb(0, 3000000)).to_equal(3000000)
+
+    it "keeps a known tree cap when the host estimate is explicitly disabled":
+        expect(shard_threads_tree_cap_for(40, 1650000, 0, 5859375, false)).to_equal(2)
+        expect(shard_threads_tree_cap_for(40, 1650000, 0, 0, false)).to_equal(40)
+
+    it "does not overflow a positive i64 memory bound or raise a serial request":
+        expect(shard_threads_cap_for(40, 1650000, 9223372036854775807)).to_equal(40)
+        expect(shard_threads_tree_cap_for(1, 1650000, 0, 0, true)).to_equal(1)
+        expect(shard_threads_tree_cap_for(0, 1650000, 0, 0, true)).to_equal(0)
+
+    it "clamps HIR shards harder than parse shards at the same memory":
+        # HIR children still spawn the full worker closure; parse children run
+        # the slim entry. Same MemAvailable, different budget, different cap.
+        val avail = 24000000
+        val parse_cap = shard_threads_cap_for(16, 1650000, avail)
+        val hir_cap = shard_threads_cap_for(16, 3000000, avail)
+        expect(hir_cap < parse_cap).to_be_true()
+
+    it "keeps the config-derived budget clamp bounded, monotonic and within the cgroup cap":
+        val budget = expected_worker_budget_kb(3000000)
+        expect(budget > 0).to_be_true()
+        var prev = 0
+        for avail in [1000000, 8000000, 16000000, 64000000, 256000000]:
+            val cap = shard_threads_cap_for(64, budget, avail)
+            expect(cap >= 1).to_be_true()
+            expect(cap >= prev).to_be_true()
+            # More than one worker only when they fit in 60% of available memory.
+            if cap > 1:
+                expect(cap * budget <= (avail / 10) * 6).to_be_true()
+            prev = cap
+        # A 24 GiB cgroup cap bounds the tree cap even on a much larger host.
+        val cgroup_kb = 25165824
+        val tree = shard_tree_budget_kb_for(0, cgroup_kb)
+        val capped = shard_threads_tree_cap_for(64, budget, 1000000000, tree, true)
+        expect(capped >= 1).to_be_true()
+        if capped > 1:
+            expect(capped * budget <= (cgroup_kb / 10) * 6).to_be_true()
+
+    it "takes the per-phase budget default when no env override is set":
+        expect(shard_worker_budget_kb("SIMPLE_SHARD_BUDGET_UNSET_XYZ", 1650000)).to_equal(expected_worker_budget_kb(1650000))
+
+    # cgroup v2 memory.max (systemd-run -p MemoryMax=, container limits) is an
+    # enforced tree cap that no wrapper exports as SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB.
+    # Sizing fanout from host MemAvailable inside such a cgroup over-admits
+    # workers and the whole tree is OOM-killed (bug
+    # shard_mem_clamp_ignores_enclosing_cgroup_memory_max_2026-10-19).
+    it "finds the cgroup v2 path of this process and ignores v1-only tables":
+        expect(shard_cgroup_v2_path_from_proc("0::/user.slice/user-1000.slice/run-1.scope\n")).to_equal("/user.slice/user-1000.slice/run-1.scope")
+        expect(shard_cgroup_v2_path_from_proc("12:memory:/docker/abc\n11:cpu:/docker/abc\n")).to_equal("")
+        expect(shard_cgroup_v2_path_from_proc("")).to_equal("")
+        expect(shard_cgroup_v2_path_from_proc("0::/")).to_equal("/")
+
+    it "walks memory.max from the leaf cgroup up to the root":
+        expect(shard_cgroup_memory_max_paths("/a/b.scope")).to_equal([
+            "/sys/fs/cgroup/a/b.scope/memory.max",
+            "/sys/fs/cgroup/a/memory.max",
+            "/sys/fs/cgroup/memory.max"])
+        expect(shard_cgroup_memory_max_paths("/")).to_equal(["/sys/fs/cgroup/memory.max"])
+        expect(shard_cgroup_memory_max_paths("")).to_equal([])
+
+    it "takes the smallest numeric memory.max on the chain in kB and treats max as unlimited":
+        # systemd-run -p MemoryMax=24G on the leaf, parents unlimited: 24 GiB.
+        expect(shard_cgroup_memory_max_kb_from_fields(["25769803776", "max", "max"])).to_equal(25165824)
+        # The tightest ancestor wins, not the leaf.
+        expect(shard_cgroup_memory_max_kb_from_fields(["max", "8589934592", "25769803776"])).to_equal(8388608)
+        expect(shard_cgroup_memory_max_kb_from_fields(["max", "max"])).to_equal(0)
+        expect(shard_cgroup_memory_max_kb_from_fields([])).to_equal(0)
+        # Junk and unreadable levels are ignored, never read as a bound of 0.
+        expect(shard_cgroup_memory_max_kb_from_fields(["", "junk", "-5", "1048576"])).to_equal(1024)
+        expect(shard_cgroup_memory_max_kb_from_fields(["9223372036854775807"])).to_equal(9007199254740991)
+
+    it "reads the live cgroup chain without failing on hosts that have none":
+        expect(shard_cgroup_memory_max_kb() >= 0).to_be_true()
+
+    # Live pin, opt-in from an enforcing wrapper, e.g.
+    #   systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 \
+    #     env SIMPLE_SPEC_EXPECT_CGROUP_MEMORY_MAX_KB=8388608 \
+    #         SIMPLE_SPEC_EXPECT_CGROUP_THREADS=1 bin/simple test <this spec>
+    # 0.6 * 8 GiB / 3 GB = 1 HIR worker for a request of 8.
+    it "sizes HIR fanout from the enclosing cgroup cap when one is enforced":
+        val expected_kb = (env_get("SIMPLE_SPEC_EXPECT_CGROUP_MEMORY_MAX_KB") ?? "").to_int() ?? 0
+        if expected_kb > 0:
+            expect(shard_cgroup_memory_max_kb()).to_equal(expected_kb)
+            val expected_threads = (env_get("SIMPLE_SPEC_EXPECT_CGROUP_THREADS") ?? "").to_int() ?? 0
+            if expected_threads > 0:
+                expect(shard_threads_mem_cap(8, 3000000)).to_equal(expected_threads)
+        else:
+            expect(expected_kb).to_equal(0)
+
+    it "lets an enclosing cgroup cap only tighten the declared tree budget":
+        # No declared budget: the cgroup cap is the tree budget.
+        expect(shard_tree_budget_kb_for(0, 25165824)).to_equal(25165824)
+        # Declared budget inside a smaller cgroup: the cgroup wins.
+        expect(shard_tree_budget_kb_for(45088768, 25165824)).to_equal(25165824)
+        # Declared budget below the cgroup cap stays binding.
+        expect(shard_tree_budget_kb_for(5859375, 25165824)).to_equal(5859375)
+        # No cgroup cap: unchanged, including "undeclared".
+        expect(shard_tree_budget_kb_for(5859375, 0)).to_equal(5859375)
+        expect(shard_tree_budget_kb_for(0, 0)).to_equal(0)
+        # 24 GiB cgroup, 3 GB HIR workers: 0.6 * 24 GiB / 3 GB = 5, not 8.
+        expect(shard_threads_tree_cap_for(8, 3000000, 108000000, shard_tree_budget_kb_for(0, 25165824), true)).to_equal(5)
+
+    # cgroup v1 (memory/memory.limit_in_bytes): v1-only and hybrid hosts have no
+    # "0::" row, so the v2 probe finds nothing and the clamp would size fanout
+    # from host MemAvailable -- the same OOM class on older distros, Docker on
+    # v1 hosts, and CI runners on v1 (the 2026-10-19 bug's v1 half).
+    it "finds the cgroup v1 memory controller path from a v1 or hybrid table":
+        expect(shard_cgroup_v1_memory_path_from_proc("9:memory:/docker/abc\n")).to_equal("/docker/abc")
+        expect(shard_cgroup_v1_memory_path_from_proc("11:cpu:/x\n9:memory:/docker/abc\n")).to_equal("/docker/abc")
+        # A v2-only table has no memory controller row; the v2 probe owns it.
+        expect(shard_cgroup_v1_memory_path_from_proc("0::/user.slice\n")).to_equal("")
+        expect(shard_cgroup_v1_memory_path_from_proc("")).to_equal("")
+
+    it "walks memory.limit_in_bytes from the leaf cgroup up to the v1 root":
+        expect(shard_cgroup_v1_limit_paths("/a/b")).to_equal([
+            "/sys/fs/cgroup/memory/a/b/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/a/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes"])
+        expect(shard_cgroup_v1_limit_paths("/")).to_equal(["/sys/fs/cgroup/memory/memory.limit_in_bytes"])
+        expect(shard_cgroup_v1_limit_paths("")).to_equal([])
+
+    it "takes the smallest numeric v1 limit and treats the unlimited sentinel as no bound":
+        # 24 GiB leaf, parents unlimited (v1's sentinel is numeric, not "max").
+        expect(shard_cgroup_v1_limit_kb_from_fields(["25769803776", "9223372036854771712", "9223372036854771712"])).to_equal(25165824)
+        # The tightest ancestor wins, not the leaf.
+        expect(shard_cgroup_v1_limit_kb_from_fields(["9223372036854771712", "8589934592"])).to_equal(8388608)
+        # Everything unlimited or junk means no bound known, never a bound of 0.
+        expect(shard_cgroup_v1_limit_kb_from_fields(["9223372036854771712"])).to_equal(0)
+        expect(shard_cgroup_v1_limit_kb_from_fields(["", "junk", "-5"])).to_equal(0)
+        expect(shard_cgroup_v1_limit_kb_from_fields([])).to_equal(0)
+
+    # The coordinator peak is never a worker budget (2026-10-24: flooring at it
+    # collapsed admission to one worker, 41 deaths); the parent arg is gone.
+    it "has no parent-peak budget floor":
+        val key = "SIMPLE_SPEC_HIR_PARENT_BUDGET"
+        val old = env_get(key) ?? ""
+        val old_host = env_get("SIMPLE_HOST_WORKER_MEM_MIB") ?? ""
+        env_set("SIMPLE_HOST_WORKER_MEM_MIB", "")
+        env_set(key, "")
+        expect(shard_worker_budget_kb(key, 3000000)).to_equal(expected_worker_budget_kb(3000000))
+        expect(shard_worker_budget_kb(key, 3000000)).to_equal(expected_worker_budget_kb(3000000))
+        for invalid in ["invalid", "0", "-1", "9223372036854775808"]:
+            env_set(key, invalid)
+            expect(shard_worker_budget_kb(key, 3000000)).to_equal(expected_worker_budget_kb(3000000))
+        env_set("SIMPLE_HOST_WORKER_MEM_MIB", "8000")
+        expect(shard_worker_budget_kb(key, 3000000)).to_equal(8192000)
+        env_set(key, "1000000")
+        expect(shard_worker_budget_kb(key, 3000000)).to_equal(1000000)
+        env_set(key, old)
+        env_set("SIMPLE_HOST_WORKER_MEM_MIB", old_host)
+
+    # Host config is authoritative below the default: explicit env > host.sdn > default.
+    it "honors a host worker_mem_mib below the phase default":
+        val key = "SIMPLE_SPEC_HOST_BELOW_DEFAULT"
+        val old = env_get(key) ?? ""
+        val old_host = env_get("SIMPLE_HOST_WORKER_MEM_MIB") ?? ""
+        env_set(key, "")
+        env_set("SIMPLE_HOST_WORKER_MEM_MIB", "1200")
+        expect(shard_worker_budget_kb(key, 9000000)).to_equal(1228800)
+        env_set(key, "700000")
+        expect(shard_worker_budget_kb(key, 9000000)).to_equal(700000)
+        env_set("SIMPLE_HOST_WORKER_MEM_MIB", "")
+        env_set(key, "")
+        expect(shard_worker_budget_kb(key, 9000000)).to_equal(expected_worker_budget_kb(9000000))
+        env_set(key, old)
+        env_set("SIMPLE_HOST_WORKER_MEM_MIB", old_host)
+
+    it "bounds the failed HIR fixture with a workload-sensitive estimate":
+        # Actual sampled parent/worker figures are not exact future peaks.
+        val parent = 6522576
+        val budget = 67108864
+        val admitted = shard_threads_parent_cap_for(20, parent, 115183228, budget, true, parent)
+        expect(admitted).to_equal(6)
+        expect(parent + admitted * parent <= budget).to_equal(true)
+        expect(shard_threads_parent_cap_for(20, 3000000, 115183228, budget, true, 100000)).to_equal(13)
+
+    it "admits exact estimated fits and rejects one-under even for serial isolation":
+        expect(shard_threads_parent_cap_for(20, 3, 0, 10, false, 4)).to_equal(2)
+        expect(shard_threads_parent_cap_for(20, 3, 0, 9, false, 4)).to_equal(1)
+        expect(shard_threads_parent_cap_for(1, 3, 0, 7, false, 4)).to_equal(1)
+        expect(shard_threads_parent_cap_for(1, 3, 0, 6, false, 4)).to_equal(0)
+        expect(shard_threads_parent_cap_for(20, 1, 0, 10, false, 10)).to_equal(0)
+
+    it "retains host caps and handles invalid or maximal arithmetic without overflow":
+        expect(shard_threads_parent_cap_for(8, 0, 100, 100, true, 1)).to_equal(0)
+        expect(shard_threads_parent_cap_for(0, 1, 100, 100, true, 1)).to_equal(0)
+        expect(shard_threads_parent_cap_for(8, 3, 0, 0, true, 0)).to_equal(1)
+        expect(shard_threads_parent_cap_for(8, 3, 0, 0, false, 0)).to_equal(8)
+        expect(shard_threads_parent_cap_for(8, 3, 10, 100, true, 1)).to_equal(2)
+        expect(shard_threads_parent_cap_for(8, 1, 0, 9223372036854775807, false, 9223372036854775806)).to_equal(1)
+        expect(shard_threads_parent_cap_for(8, 1, 0, 9223372036854775807, false, 9223372036854775807)).to_equal(0)
+
+    # doc/08_tracking/bug/stage2_compiler_tests_frontend_shard_rss_2026-10-25.md
+    it "defaults the exec worker estimates to the measured 2937-module peaks":
+        expect(SHARD_PARSE_WORKER_KB_V1 >= 3774874).to_be_true()
+        expect(SHARD_HIR_WORKER_KB_V1 >= 6606028).to_be_true()
+        # 48 GiB tree, 2 GiB parent: the old 3000000 admitted 10 HIR workers
+        # that measured 5.3-6.3 GiB each; the measured estimate admits exactly 3: (50331648-20132659 reserve)/9000000 (9 GB budget since #4960).
+        expect(shard_threads_parent_cap_for(20, 3000000, 0, 50331648, false, 2097152)).to_equal(10)
+        val hir_cap = shard_threads_parent_cap_for(20, SHARD_HIR_WORKER_KB_V1, 0, 50331648, false, 2097152)
+        expect(hir_cap).to_equal(3)
+
+describe "shard thread floor under an enforcing RSS guard":
+    # Stage 3 / tool builds must run with >= 2 workers when the enforcing
+    # watchdog cap is the binding bound (tree <= host free - headroom) and two
+    # estimates plus the coordinator fit it. Args: requested, cap, tree, avail,
+    # headroom, estimate, parent peak (-1 = unknown), rss mode (2026-11-12).
+    it "lifts the run 15 matrix parse row from 1 to 2":
+        # [shard] threads=1 (requested 2, available=82136864 kB, tree budget=54525952 kB, worker budget=25165824 kB)
+        expect(shard_threads_guarded_floor_v1(2, 1, 54525952, 82136864, 25165824, 25165824, -1, "enforce")).to_equal(2)
+
+    it "lifts a tight Stage 3 HIR pool to 2":
+        expect(shard_threads_guarded_floor_v1(4, 1, 20971520, 60000000, 25165824, 9000000, 17788, "enforce")).to_equal(2)
+
+    it "admits the one requested MIR worker within the enforced cap (one build thread)":
+        # Phase 2 --mingw, build-threads=1 (2026-12-15): tree cap 32505856 kB,
+        # MIR estimate 27262976 kB, coordinator peak 1117200 kB. The 60/40
+        # reserve gave 0 and refused the row with no serial fallback.
+        expect(shard_threads_guarded_floor_v1(1, 0, 32505856, 89827316, 25165824, 27262976, 1117200, "enforce")).to_equal(1)
+
+    it "keeps a one-thread refusal when one worker cannot fit":
+        # The 3 GB frontend share, a cap below coordinator + one worker,
+        # and a monitoring guard all stay refused.
+        expect(shard_threads_guarded_floor_v1(1, 0, 3000000, 89827316, 25165824, 27262976, 1117200, "enforce")).to_equal(0)
+        expect(shard_threads_guarded_floor_v1(1, 0, 20000000, 89827316, 25165824, 27262976, 1117200, "enforce")).to_equal(0)
+        expect(shard_threads_guarded_floor_v1(1, 0, 32505856, 89827316, 25165824, 27262976, 1117200, "monitor")).to_equal(0)
+        expect(shard_threads_guarded_floor_v1(1, 0, 32505856, 40000000, 25165824, 27262976, 1117200, "enforce")).to_equal(0)
+
+    it "keeps the clamp when host free memory, not the guard, is binding":
+        # tree 52 GiB, free 30 GiB, HIR estimate 9 GB: the host would run dry
+        # before the watchdog fired (review of #8522).
+        expect(shard_threads_guarded_floor_v1(2, 0, 54525952, 31457280, 25165824, 9000000, 17788, "enforce")).to_equal(0)
+        expect(shard_threads_guarded_floor_v1(2, 1, 54525952, 31457280, 25165824, 9000000, -1, "enforce")).to_equal(1)
+        expect(shard_threads_guarded_floor_v1(2, 1, 54525952, 0, 25165824, 9000000, -1, "enforce")).to_equal(1)
+
+    it "keeps the clamp without an enforcing guard":
+        expect(shard_threads_guarded_floor_v1(2, 1, 54525952, 82136864, 25165824, 25165824, -1, "")).to_equal(1)
+        expect(shard_threads_guarded_floor_v1(2, 1, 54525952, 82136864, 25165824, 25165824, -1, "monitor")).to_equal(1)
+
+    it "keeps the clamp when two estimates and the coordinator do not fit the cap":
+        expect(shard_threads_guarded_floor_v1(2, 1, 40000000, 82136864, 25165824, 25165824, -1, "enforce")).to_equal(1)
+        expect(shard_threads_guarded_floor_v1(2, 1, 54525952, 82136864, 25165824, 25165824, 5000000, "enforce")).to_equal(1)
+        # Unknown coordinator peak reserves the 4 GiB phase base: 2 x 25165825 + 4 GiB > 52 GiB.
+        expect(shard_threads_guarded_floor_v1(2, 1, 54525952, 82136864, 25165824, 25165825, -1, "enforce")).to_equal(1)
+
+    it "keeps the clamp when the cap or estimate is unknown":
+        expect(shard_threads_guarded_floor_v1(2, 1, 0, 82136864, 25165824, 9000000, -1, "enforce")).to_equal(1)
+        expect(shard_threads_guarded_floor_v1(2, 1, 54525952, 82136864, 25165824, 0, -1, "enforce")).to_equal(1)
+
+    it "never raises a serial request or an admitted fanout":
+        expect(shard_threads_guarded_floor_v1(1, 1, 20971520, 60000000, 25165824, 9000000, -1, "enforce")).to_equal(1)
+        expect(shard_threads_guarded_floor_v1(4, 3, 20971520, 60000000, 25165824, 9000000, -1, "enforce")).to_equal(3)
+
+describe "memoized host physical RAM total (build_host_memory_total_kib)":
+    it "populates the positive physical RAM cache once and resets cleanly":
+        build_host_physmem_cache_reset_v1()
+        expect(build_host_physmem_cache_peek_kib_v1()).to_equal(0)
+        val first = build_host_memory_total_kib()
+        val cached_physmem = build_host_physmem_cache_peek_kib_v1()
+        expect(first > 0).to_be_true()
+        expect(cached_physmem > 0).to_be_true()
+        expect(first).to_equal(build_host_memory_total_kib_bounded(cached_physmem, shard_cgroup_memory_max_kb()))
+        expect(build_host_memory_total_kib()).to_equal(first)
+
+    it "reuses memoized physical RAM without re-probing while clamping against live cgroup memory.max":
+        val saved = build_host_physmem_cache_peek_kib_v1()
+        build_host_physmem_cache_seed_for_test_v1(134217728)
+        val got = build_host_memory_total_kib()
+        val cgroup_kb = shard_cgroup_memory_max_kb()
+        if saved > 0:
+            build_host_physmem_cache_seed_for_test_v1(saved)
+        else:
+            build_host_physmem_cache_reset_v1()
+        expect(got).to_equal(build_host_memory_total_kib_bounded(134217728, cgroup_kb))
+
+    it "never memoizes non-positive physical RAM readings":
+        val saved = build_host_physmem_cache_peek_kib_v1()
+        build_host_physmem_cache_seed_for_test_v1(0)
+        expect(build_host_physmem_cache_peek_kib_v1()).to_equal(0)
+        build_host_physmem_cache_seed_for_test_v1(-42)
+        expect(build_host_physmem_cache_peek_kib_v1()).to_equal(0)
+        if saved > 0:
+            build_host_physmem_cache_seed_for_test_v1(saved)
+        else:
+            build_host_physmem_cache_reset_v1()
+
+describe "guarded floor host measurement eligibility":
+    it "retains zero admitted workers even with abundant free memory when no tree budget exists":
+        expect(shard_threads_guarded_floor_v1(4, 0, 0, 9000000, 100, 1000, 1000, "enforce")).to_equal(0)
+
+    it "requires a fitting measured tree before raising a one-worker cap":
+        expect(shard_threads_guarded_floor_v1(4, 1, 6000, 7000, 1000, 2000, 2000, "enforce")).to_equal(2)
+        expect(shard_threads_guarded_floor_v1(4, 1, 6000, 6999, 1000, 2000, 2000, "enforce")).to_equal(1)

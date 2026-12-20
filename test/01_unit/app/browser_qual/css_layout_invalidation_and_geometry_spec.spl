@@ -1,0 +1,184 @@
+# Unit tests for CSS Layout Invalidation, Incremental Pixel Parity,
+# <= 1px Geometry & Hit-Target Gate, and Live CSS/Multi-Script Probes (REQ-SBVP-014).
+
+use std.spec.{describe, context, it, expect}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.vulkan_delivery_telemetry.{VULKAN_TILE_BYTES_RGBA8}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixel_array}
+use app.browser_qual.css_layout_invalidation_and_geometry.{
+    CSS_INVALIDATION_REPORT_SCHEMA,
+    CssLayoutInvalidationTracker,
+    CssBoxSample,
+    HitTargetProbe,
+    compare_key_boxes_and_hit_targets,
+    run_live_css_and_multiscript_probes,
+    format_css_invalidation_report_sdn
+}
+
+describe "REQ-SBVP-014 CSS Layout Invalidation & Geometry Gate":
+
+    context "CssLayoutInvalidationTracker batching vs observable layout flush":
+        it "batches style writes without flushing and flushes only on observable layout reads":
+            var tracker = CssLayoutInvalidationTracker.create(256, 256)
+            expect(tracker.flush_count).to_equal(0)
+            expect(tracker.pending_writes).to_equal(0)
+
+            # Two paint-only writes on the same 64x64 tile: reuse subtrees, deduplicate tile damage
+            tracker.queue_style_write(10, 2, BrowserFlag.Off, 8, 8, 24, 24)
+            tracker.queue_style_write(11, 1, BrowserFlag.Off, 16, 16, 24, 24)
+            expect(tracker.dirty_nodes).to_equal(2)
+            expect(tracker.dirty_selectors).to_equal(3)
+            expect(tracker.dirty_layout_roots).to_equal(0)
+            expect(tracker.dirty_display_items).to_equal(2)
+            expect(tracker.reused_subtrees).to_equal(2)
+            expect(tracker.damaged_tiles).to_equal(1)
+            expect(tracker.bytes_uploaded).to_equal(VULKAN_TILE_BYTES_RGBA8)
+            expect(tracker.pending_writes).to_equal(2)
+            expect(tracker.flush_count).to_equal(0)
+
+            # Layout-affecting write spanning into a second tile
+            tracker.queue_style_write(12, 4, BrowserFlag.On, 70, 10, 32, 32)
+            expect(tracker.dirty_layout_roots).to_equal(1)
+            expect(tracker.reused_subtrees).to_equal(2)
+            expect(tracker.damaged_tiles).to_equal(2)
+            expect(tracker.bytes_uploaded).to_equal(2 * VULKAN_TILE_BYTES_RGBA8)
+            expect(tracker.pending_writes).to_equal(3)
+            expect(tracker.flush_count).to_equal(0)
+
+            # Non-layout DOM reads must NOT flush
+            expect(tracker.read_observable_layout_metric("dataset")).to_equal(0)
+            expect(tracker.read_observable_layout_metric("id")).to_equal(0)
+            expect(tracker.read_observable_layout_metric("className")).to_equal(0)
+            expect(tracker.flush_count).to_equal(0)
+            expect(tracker.pending_writes).to_equal(3)
+
+            # Observable layout read flushes once and clears pending_writes
+            val flushed = tracker.read_observable_layout_metric("getBoundingClientRect")
+            expect(flushed).to_equal(1)
+            expect(tracker.flush_count).to_equal(1)
+            expect(tracker.pending_writes).to_equal(0)
+
+            # Subsequent layout read with no pending writes does not double-flush
+            expect(tracker.read_observable_layout_metric("offsetWidth")).to_equal(1)
+            expect(tracker.flush_count).to_equal(1)
+
+            # Queue another write and verify each remaining observable layout read triggers a flush when dirty
+            val layout_metrics = [
+                "offsetHeight",
+                "clientWidth",
+                "scrollTop",
+                "getComputedStyle_layout"
+            ]
+            var expected_flushes: i64 = 1
+            for m in layout_metrics:
+                tracker.queue_style_write(20, 1, BrowserFlag.On, 4, 4, 16, 16)
+                expected_flushes = expected_flushes + 1
+                expect(tracker.read_observable_layout_metric(m)).to_equal(expected_flushes)
+                expect(tracker.flush_count).to_equal(expected_flushes)
+                expect(tracker.pending_writes).to_equal(0)
+
+    context "Incremental vs full pixel parity via render_html_to_pixel_array":
+        it "passes exact pixel parity and rejects single-pixel negative control divergence":
+            val tracker = CssLayoutInvalidationTracker.create(40, 20)
+            val html = "<!doctype html><html><body style=\"margin:0;background:#ffffff\"><div style=\"width:20px;height:10px;background:#16a34a\"></div></body></html>"
+            val full_pixels = render_html_to_pixel_array(html, 40, 20)
+            expect(full_pixels.len()).to_equal(800)
+
+            val ok_verdict = tracker.verify_incremental_vs_full_pixels(full_pixels, html, 40, 20)
+            expect(ok_verdict.status).to_equal("PASS")
+            expect(ok_verdict.differing_pixels).to_equal(0)
+
+            var tampered_pixels: [u32] = []
+            for px in full_pixels:
+                tampered_pixels.push(px)
+            tampered_pixels[5 * 40 + 7] = 0xFFEF4444u32
+            val fail_verdict = tracker.verify_incremental_vs_full_pixels(tampered_pixels, html, 40, 20)
+            expect(fail_verdict.status).to_equal("FAIL_INCREMENTAL_DIVERGENCE")
+            expect(fail_verdict.differing_pixels).to_equal(1)
+            expect(fail_verdict.first_diff_x).to_equal(7)
+            expect(fail_verdict.first_diff_y).to_equal(5)
+
+    context "<= 1px box geometry parity and hit-target masking checks":
+        it "accepts <= 1px box drift with matching unmasked hit targets and rejects > 1px drift or masked targets":
+            val ok_boxes = [
+                CssBoxSample(
+                    element_id: "hero_cta",
+                    ref_x: 100, ref_y: 40, ref_width: 200, ref_height: 44,
+                    cand_x: 101, cand_y: 40, cand_width: 199, cand_height: 45
+                )
+            ]
+            val ok_hits = [
+                HitTargetProbe(
+                    probe_id: "cta_center",
+                    x: 150, y: 60,
+                    expected_target_id: "hero_cta",
+                    observed_target_id: "hero_cta",
+                    obscured_primary_control: BrowserFlag.Off
+                )
+            ]
+            val ok_rep = compare_key_boxes_and_hit_targets(ok_boxes, ok_hits)
+            expect(ok_rep.status).to_equal("PASS")
+            expect(ok_rep.max_box_delta_px).to_equal(1)
+            expect(ok_rep.box_failures).to_equal(0)
+            expect(ok_rep.hit_failures).to_equal(0)
+
+            val drifted_boxes = [
+                CssBoxSample(
+                    element_id: "search_input",
+                    ref_x: 100, ref_y: 40, ref_width: 200, ref_height: 44,
+                    cand_x: 102, cand_y: 40, cand_width: 200, cand_height: 44
+                )
+            ]
+            val drift_rep = compare_key_boxes_and_hit_targets(drifted_boxes, ok_hits)
+            expect(drift_rep.status).to_equal("FAIL_BOX_GEOMETRY_DRIFT")
+            expect(drift_rep.box_failures).to_equal(1)
+            expect(drift_rep.max_box_delta_px).to_equal(2)
+
+            val masked_hits = [
+                HitTargetProbe(
+                    probe_id: "cta_center",
+                    x: 150, y: 60,
+                    expected_target_id: "hero_cta",
+                    observed_target_id: "sticky_banner",
+                    obscured_primary_control: BrowserFlag.On
+                )
+            ]
+            val hit_rep = compare_key_boxes_and_hit_targets(ok_boxes, masked_hits)
+            expect(hit_rep.status).to_equal("FAIL_HIT_TARGET_MISMATCH")
+            expect(hit_rep.hit_failures).to_equal(1)
+            expect(hit_rep.first_bad_hit_probe_id).to_equal("cta_center")
+
+    context "Live negative z-index stacking, tall DrawIR scroll, multi-script SFNT & SDN report":
+        it "passes live negative z-index pixels, tall flex scroll DrawIR, all 7 script widths, and SDN export":
+            var tracker = CssLayoutInvalidationTracker.create(128, 128)
+            tracker.queue_style_write(1, 2, BrowserFlag.Off, 4, 4, 32, 32)
+            expect(tracker.read_observable_layout_metric("getBoundingClientRect")).to_equal(1)
+
+            val html = "<!doctype html><html><body style=\"margin:0;background:#ffffff\"><div style=\"width:20px;height:10px;background:#16a34a\"></div></body></html>"
+            val full_pixels = render_html_to_pixel_array(html, 40, 20)
+            val parity = tracker.verify_incremental_vs_full_pixels(full_pixels, html, 40, 20)
+
+            val geom = compare_key_boxes_and_hit_targets(
+                [CssBoxSample(element_id: "box", ref_x: 0, ref_y: 0, ref_width: 20, ref_height: 10, cand_x: 0, cand_y: 0, cand_width: 20, cand_height: 10)],
+                [HitTargetProbe(probe_id: "p1", x: 5, y: 5, expected_target_id: "box", observed_target_id: "box", obscured_primary_control: BrowserFlag.Off)]
+            )
+
+            val live = run_live_css_and_multiscript_probes()
+            expect(live.status).to_equal("PASS")
+            expect(live.z_index_ok).to_equal(BrowserFlag.On)
+            expect(live.z_index_pixel_30_10 & 0xFFFFFFu32).to_equal(0x00AA00u32)
+            expect(live.z_index_pixel_10_10 & 0xFFFFFFu32).to_equal(0xAA0000u32)
+            expect(live.tall_scroll_ok).to_equal(BrowserFlag.On)
+            expect(live.tall_max_scroll_y).to_be_greater_than(0)
+            expect(live.tall_draw_commands).to_be_greater_than(1)
+            expect(live.multiscript_ok).to_equal(BrowserFlag.On)
+            expect(live.multiscript_positive_count).to_equal(7)
+            expect(live.multiscript_samples.len()).to_equal(7)
+
+            val sdn = format_css_invalidation_report_sdn(tracker, parity, geom, live)
+            expect(sdn).to_contain(CSS_INVALIDATION_REPORT_SCHEMA)
+            expect(sdn).to_contain("REQ-SBVP-014")
+            expect(sdn).to_contain("live_probe_status: \"PASS\"")
+            expect(sdn).to_contain("script_width_px_hangul:")
+            expect(sdn).to_contain("script_width_px_arabic:")
+            expect(sdn).to_contain("script_width_px_thai:")

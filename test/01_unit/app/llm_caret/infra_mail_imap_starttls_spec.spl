@@ -1,0 +1,174 @@
+"""
+## Purpose and audience
+IMAP on port 143 and cleartext-credential refusal for the LLM Caret
+`mail_list` / `mail_read` / `mail_send` tools. Audience: the operator who
+points `[mail]` at a mail server and must be able to trust that the account
+password never crosses the network in cleartext unless they opted in.
+
+## Operator workflow
+On `imap_port: 143` the client reads the greeting, sends CAPABILITY, requires
+STARTTLS in the advertisement, sends STARTTLS, waits for the tagged OK,
+upgrades the live socket to TLS, re-issues CAPABILITY over TLS and only then
+LOGIN. On any port that is neither implicit TLS (993/465) nor STARTTLS
+(143/587) the tools refuse to send credentials unless `[mail]
+allow_plaintext_auth: true` is set.
+
+## Compatibility and limitations
+The 143 order is driven with scripted server transcripts at the protocol
+seam: no network, no TLS server. The refusal scenarios call the real tools
+against 127.0.0.1 port 1 (nothing listens), so "refused before connect" and
+"proceeded to connect" are told apart by the error text.
+
+## Verification guidance and troubleshooting
+A trace that contains a `LOGIN` line without a preceding `<tls-upgrade>`
+marker means credentials would have been sent in cleartext. A refusal error
+starts with `mail_plaintext_auth_refused`.
+"""
+# Lifecycle: doc/01_research/domain/sspec_documentization_maintenance.md ;
+# doc/03_plan/sspec_modernization_plan.md ;
+# doc/04_architecture/sspec_documentization_maintenance.md ;
+# doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec.step
+
+use std.spec.*
+use app.llm_caret.infra_mail_starttls.{IMAP_LOGIN_TLS_UPGRADE, imap_login_run_script}
+use app.llm_caret.infra_mail.{mail_send, mail_list, mail_plaintext_auth_error}
+use app.llm_caret.config.{parse_config_text, reset_config}
+
+val LOGIN_WIRE = "A4 LOGIN caret hunter2\r\n"
+
+fn capability_with_starttls(tag: text) -> [text]:
+    ["* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED", tag + " OK CAPABILITY completed"]
+
+fn capability_without_starttls(tag: text) -> [text]:
+    ["* CAPABILITY IMAP4rev1 AUTH=PLAIN", tag + " OK CAPABILITY completed"]
+
+fn capability_over_tls() -> [text]:
+    ["* CAPABILITY IMAP4rev1 AUTH=PLAIN", "A3 OK CAPABILITY completed"]
+
+fn login_lines(trace: [text]) -> i64:
+    var n = 0
+    for line in trace:
+        if line.contains(" LOGIN "):
+            n = n + 1
+    n
+
+# A config whose plaintext SMTP/IMAP port (1) has nothing listening; PATH is
+# always set, so the secret check passes without exporting a test secret.
+fn plaintext_config(opt_in: bool) -> text:
+    var cfg = "mail:\n    imap_host: 127.0.0.1\n    imap_port: 1\n    smtp_host: 127.0.0.1\n    smtp_port: 1\n    user: caret\n    secret_env: PATH\n"
+    if opt_in:
+        cfg = cfg + "    allow_plaintext_auth: true\n"
+    cfg
+
+# @manual_section: imap-starttls-143
+describe "IMAP on 143 upgrades to TLS before LOGIN":
+    it "logs in only after CAPABILITY, STARTTLS, the TLS upgrade and a second CAPABILITY":
+        # @req REQ-MAIL-020
+        # @capture(protocol_json): client command trace for a STARTTLS-capable IMAP server
+        step("Script a server that advertises STARTTLS, answers OK, then accepts CAPABILITY and LOGIN over TLS")
+        val st = imap_login_run_script("caret", "hunter2",
+            [capability_with_starttls("A1"), ["A2 OK Begin TLS negotiation now"], capability_over_tls(), ["A4 OK LOGIN completed"]], true)
+        step("Confirm the login completed without error")
+        expect(st.error).to_equal("")
+        expect(st.done).to_equal(true)
+        step("Confirm the wire order is CAPABILITY, STARTTLS, upgrade, CAPABILITY, LOGIN")
+        expect(st.trace).to_equal(["A1 CAPABILITY\r\n", "A2 STARTTLS\r\n", IMAP_LOGIN_TLS_UPGRADE, "A3 CAPABILITY\r\n", LOGIN_WIRE])
+
+    it "returns an error and never sends LOGIN when the server does not advertise STARTTLS":
+        # @req REQ-MAIL-021
+        # @capture(protocol_json): client command trace against an IMAP server without STARTTLS
+        step("Script a server whose CAPABILITY lists AUTH=PLAIN but not STARTTLS")
+        val st = imap_login_run_script("caret", "hunter2",
+            [capability_without_starttls("A1"), ["A4 OK LOGIN completed"]], true)
+        step("Confirm the client stops with a STARTTLS error instead of downgrading")
+        expect(st.done).to_equal(true)
+        expect(st.error).to_contain("does not advertise STARTTLS")
+        step("Confirm only CAPABILITY left the client: no STARTTLS, no upgrade, no LOGIN")
+        expect(st.trace).to_equal(["A1 CAPABILITY\r\n"])
+        expect(login_lines(st.trace)).to_equal(0)  # oracle: credentials must never be sent in cleartext
+
+    it "returns an error and never sends LOGIN when STARTTLS is refused":
+        # @req REQ-MAIL-022
+        # @capture(protocol_json): client command trace when STARTTLS is answered with NO
+        step("Script a server that advertises STARTTLS but answers NO to it")
+        val st = imap_login_run_script("caret", "hunter2",
+            [capability_with_starttls("A1"), ["A2 NO TLS unavailable"], ["A4 OK LOGIN completed"]], true)
+        step("Confirm the refusal is reported")
+        expect(st.error).to_contain("STARTTLS refused")
+        step("Confirm no upgrade happened and LOGIN was never sent")
+        expect(st.trace).to_equal(["A1 CAPABILITY\r\n", "A2 STARTTLS\r\n"])
+        expect(login_lines(st.trace)).to_equal(0)  # oracle: credentials must never be sent in cleartext
+
+    it "returns an error and never sends LOGIN when the TLS handshake itself fails":
+        # @req REQ-MAIL-023
+        # @capture(protocol_json): client command trace when the in-place TLS upgrade fails
+        step("Script a server that answers OK to STARTTLS, and a transport whose handshake fails")
+        val st = imap_login_run_script("caret", "hunter2",
+            [capability_with_starttls("A1"), ["A2 OK Begin TLS negotiation now"], capability_over_tls(), ["A4 OK LOGIN completed"]], false)
+        step("Confirm the upgrade failure is the reported error")
+        expect(st.error).to_contain("TLS upgrade failed")
+        step("Confirm nothing was sent after the failed upgrade")
+        expect(st.trace).to_equal(["A1 CAPABILITY\r\n", "A2 STARTTLS\r\n"])
+        expect(login_lines(st.trace)).to_equal(0)  # oracle: credentials must never be sent in cleartext
+
+# @manual_section: plaintext-credential-refusal
+describe "Credentials are refused on plaintext ports unless explicitly allowed":
+    it "accepts implicit-TLS and STARTTLS ports and refuses plaintext ports by default":
+        # @req REQ-MAIL-024
+        # @capture(protocol_json): credential-port policy verdicts per protocol and port
+        step("Confirm the protected ports carry credentials")
+        expect(mail_plaintext_auth_error("imap", 993, false)).to_equal("")
+        expect(mail_plaintext_auth_error("imap", 143, false)).to_equal("")
+        expect(mail_plaintext_auth_error("smtp", 465, false)).to_equal("")
+        expect(mail_plaintext_auth_error("smtp", 587, false)).to_equal("")
+        step("Confirm a STARTTLS port of the other protocol is not mistaken for protected")
+        expect(mail_plaintext_auth_error("smtp", 143, false)).to_contain("mail_plaintext_auth_refused")
+        step("Confirm plaintext ports are refused unless opted in")
+        expect(mail_plaintext_auth_error("smtp", 25, false)).to_contain("mail_plaintext_auth_refused")
+        expect(mail_plaintext_auth_error("smtp", 25, true)).to_equal("")
+
+    it "refuses mail_send with a user on a plaintext port before connecting":
+        # @req REQ-MAIL-025
+        # @capture(protocol_json): mail_send result for user + plaintext port without opt-in
+        step("Configure SMTP on plaintext port 1 with a user and no opt-in")
+        reset_config()
+        parse_config_text(plaintext_config(false))
+        step("Call mail_send")
+        val (ok, err) = mail_send("a@b.test", "s", "b")
+        reset_config()
+        step("Confirm the typed refusal, not a connect error: no credential byte was written")
+        expect(ok).to_equal(false)
+        expect(err).to_contain("mail_plaintext_auth_refused")
+        expect(err.contains("tcp connect")).to_equal(false)  # oracle: refused before any socket was opened
+
+    it "refuses mail_list on a plaintext IMAP port before connecting":
+        # @req REQ-MAIL-026
+        # @capture(protocol_json): mail_list result for plaintext IMAP port without opt-in
+        step("Configure IMAP on plaintext port 1 with no opt-in")
+        reset_config()
+        parse_config_text(plaintext_config(false))
+        step("Call mail_list")
+        val (ok, err) = mail_list("INBOX", 5)
+        reset_config()
+        step("Confirm the typed refusal, not a connect error")
+        expect(ok).to_equal(false)
+        expect(err).to_contain("mail_plaintext_auth_refused")
+        expect(err.contains("tcp connect")).to_equal(false)  # oracle: refused before any socket was opened
+
+    it "proceeds to connect on a plaintext port when allow_plaintext_auth is true":
+        # @req REQ-MAIL-027
+        # @capture(protocol_json): mail_send and mail_list results with the explicit opt-in
+        step("Configure the same plaintext ports with allow_plaintext_auth: true")
+        reset_config()
+        parse_config_text(plaintext_config(true))
+        step("Call mail_send and mail_list")
+        val (sok, serr) = mail_send("a@b.test", "s", "b")
+        val (lok, lerr) = mail_list("INBOX", 5)
+        reset_config()
+        step("Confirm both got past the policy and failed only at connect (nothing listens on port 1)")
+        expect(sok).to_equal(false)
+        expect(serr).to_contain("tcp connect to 127.0.0.1:1 failed")
+        expect(lok).to_equal(false)
+        expect(lerr).to_contain("tcp connect to 127.0.0.1:1 failed")

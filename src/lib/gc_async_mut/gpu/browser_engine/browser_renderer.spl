@@ -1,0 +1,426 @@
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use std.gc_async_mut.gpu.browser_engine.simple_web_engine2d_renderer.{
+    simple_web_engine2d_render_html_presentable,
+    simple_web_engine2d_render_html_pixels_at_time,
+    simple_web_engine2d_render_html_pixels_at_time_with_animations,
+    simple_web_html_background_color
+}
+use std.gc_async_mut.gpu.browser_engine.style.animation.{
+    BrowserCssAnimationInstance
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_scroll,
+    simple_web_layout_render_html_pixels_engine2d_with_images,
+    simple_web_layout_render_html_pixels_engine2d_at_time_with_images,
+    simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images,
+    simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images_with_element_scroll
+}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.gpu.browser_engine.layout.{BeLayoutBox, layout_tree, layout_get_x, layout_get_y, layout_get_width, layout_get_height, layout_get_children}
+use std.common.render_scene.scene.{RenderScene, SceneCommand, render_scene}
+use std.common.render_scene.executor.{select_effect_engine}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    web_set_effect_engine_kind,
+    web_effect_engine_kind
+}
+
+class BrowserSceneCommand:
+    kind: text
+    color: u32
+
+class BrowserRenderScene:
+    width: i32
+    height: i32
+    commands: [BrowserSceneCommand]
+
+class BeRenderResult:
+    pixels: [u8]
+    pixel_data: [u32]
+    width: i32
+    height: i32
+    title: text
+    source_html: text
+    ok: bool
+    error: text
+    scene: BrowserRenderScene
+    node_count: i32
+    # Which calibrated text pixel path produced this frame (diagnostic
+    # receipts, e.g. "html_fast_famous_site_corpus_pixel_path" for the
+    # famous-site corpus text lane, "html_fast_fill_pixel_path" for the
+    # deterministic fill lane). Empty when no fast path claimed the text.
+    warnings: [text] = []
+    # Draw IR commands the engine could not draw in this frame (not counting
+    # proven occlusion culls) and why. 0/"" for a complete frame.
+    skipped_command_count: i32 = 0
+    skip_reason: text = ""
+
+impl BeRenderResult:
+    static fn success_argb(pixels: [u32], width: i32, height: i32, title: text, scene: BrowserRenderScene) -> BeRenderResult:
+        BeRenderResult(pixels: [], pixel_data: pixels, width: width, height: height, title: title, source_html: "", ok: true, error: "", scene: scene, node_count: 0)
+
+    static fn success_html(pixels: [u32], width: i32, height: i32, title: text, source_html: text, scene: BrowserRenderScene) -> BeRenderResult:
+        BeRenderResult(pixels: [], pixel_data: pixels, width: width, height: height, title: title, source_html: source_html, ok: true, error: "", scene: scene, node_count: 0)
+
+    static fn failure(width: i32, height: i32, error: text) -> BeRenderResult:
+        BeRenderResult(pixels: [], pixel_data: [], width: width, height: height, title: "", source_html: "", ok: false, error: error, scene: BrowserRenderScene(width: width, height: height, commands: []), node_count: 0)
+
+    fn byte_count() -> i64:
+        self.width.to_i64() * self.height.to_i64() * 4
+
+    fn to_scene() -> BrowserRenderScene:
+        self.scene
+
+    fn has_html_capture() -> bool:
+        self.source_html != ""
+
+class BrowserRenderer:
+    width: i32
+    height: i32
+    backend_value: text
+    # Why the requested backend was not selected. Empty when backend_value is
+    # exactly what the caller asked for (honest provenance — a "software"
+    # backend_value with a non-empty reason means a GPU request fell back).
+    backend_fallback: text
+    engine: bool?
+    effect_engine_value: text = ""
+
+impl BrowserRenderer:
+    static fn create(width: i32, height: i32) -> BrowserRenderer:
+        BrowserRenderer(width: width, height: height, backend_value: "software", backend_fallback: "", engine: None)
+
+    static fn create_with_backend(width: i32, height: i32, backend_name: text) -> BrowserRenderer:
+        if backend_name == "software" or backend_name == "cpu":
+            return BrowserRenderer(width: width, height: height, backend_value: backend_name, backend_fallback: "", engine: true)
+        if backend_name == "metal" or backend_name == "vulkan" or backend_name == "webgpu":
+            # Route through Engine2D's real name dispatch instead of silently
+            # degrading. Probe the requested backend for real; on success the
+            # renderer carries the ACTUAL initialized backend name, on failure
+            # it reports software WITH the reason — never "metal" or "vulkan" over software.
+            val created = Engine2D.create_requested_backend(width, height, backend_name)
+            match created:
+                Ok(engine):
+                    val actual = engine.selected_backend_name
+                    engine.shutdown()
+                    return BrowserRenderer(width: width, height: height, backend_value: actual, backend_fallback: "", engine: true)
+                Err(reason):
+                    return BrowserRenderer(width: width, height: height, backend_value: "software", backend_fallback: "{backend_name} unavailable: {reason}", engine: None)
+        BrowserRenderer(width: width, height: height, backend_value: "software", backend_fallback: "unknown backend '{backend_name}'", engine: None)
+
+    static fn create_with_effect_engine(width: i32, height: i32, backend_name: text, engine_kind: text) -> BrowserRenderer:
+        var renderer = BrowserRenderer.create_with_backend(width, height, backend_name)
+        renderer.effect_engine_value = engine_kind
+        renderer
+
+    fn backend_name() -> text:
+        self.backend_value
+
+    fn effect_engine_name() -> text:
+        self.effect_engine_value
+
+    fn _validate_effect_engine() -> text:
+        if self.effect_engine_value == "" or self.effect_engine_value == "int" or self.effect_engine_value == "float":
+            return ""
+        "unknown effect engine '{self.effect_engine_value}'"
+
+    fn _enter_effect_engine_scope() -> text:
+        val prev_kind = web_effect_engine_kind()
+        if self.effect_engine_value != "":
+            select_effect_engine(self.effect_engine_value)
+            web_set_effect_engine_kind(self.effect_engine_value)
+        prev_kind
+
+    fn backend_fallback_reason() -> text:
+        """Empty when the requested backend actually initialized; otherwise
+        the honest reason this renderer runs on software instead."""
+        self.backend_fallback
+
+    fn render_html(html: text) -> BeRenderResult:
+        self.render_html_to_pixels(html)
+
+    fn render_html_to_pixels(html: text) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
+        # Page lane: present every rendered pixel, report skipped commands.
+        val frame = simple_web_engine2d_render_html_presentable(html, self.width, self.height, self.backend_value)
+        web_set_effect_engine_kind(prev_kind)
+        val pixels = frame.pixels
+        val scene = BrowserRenderScene(width: self.width, height: self.height, commands: [BrowserSceneCommand(kind: "fill_rect", color: _browser_scene_color(html, pixels))])
+        var result = BeRenderResult.success_html(pixels, self.width, self.height, _browser_title(html), html, scene)
+        result.skipped_command_count = frame.skipped_command_count - frame.occluded_command_count
+        result.skip_reason = frame.skip_reason
+        result.warnings = _browser_text_pixel_path_warnings(html)
+        result
+
+    fn render_html_with_images(
+        html: text, images: [SimpleOsHostGpuImageResource]
+    ) -> BeRenderResult:
+        self.render_html_to_pixels_with_images(html, images)
+
+    fn render_html_to_pixels_with_images(
+        html: text, images: [SimpleOsHostGpuImageResource]
+    ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
+        val pixels = simple_web_layout_render_html_pixels_engine2d_with_images(
+            html, self.width, self.height, self.backend_value, images
+        )
+        web_set_effect_engine_kind(prev_kind)
+        val scene = BrowserRenderScene(
+            width: self.width, height: self.height,
+            commands: [BrowserSceneCommand(
+                kind: "fill_rect", color: _browser_scene_color(html, pixels)
+            )]
+        )
+        BeRenderResult.success_html(
+            pixels, self.width, self.height, _browser_title(html), html, scene
+        )
+
+    fn render_html_to_pixels_at_time(html: text, animation_time_ms: i64) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
+        val pixels = simple_web_engine2d_render_html_pixels_at_time(
+            html, self.width, self.height, self.backend_value,
+            animation_time_ms
+        )
+        web_set_effect_engine_kind(prev_kind)
+        val scene = BrowserRenderScene(width: self.width, height: self.height, commands: [BrowserSceneCommand(kind: "fill_rect", color: _browser_scene_color(html, pixels))])
+        BeRenderResult.success_html(pixels, self.width, self.height, _browser_title(html), html, scene)
+
+    fn render_html_to_pixels_at_time_with_images(
+        html: text, animation_time_ms: i64,
+        images: [SimpleOsHostGpuImageResource]
+    ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
+        val pixels = (
+            simple_web_layout_render_html_pixels_engine2d_at_time_with_images(
+                html, self.width, self.height, self.backend_value,
+                animation_time_ms, images
+            )
+        )
+        web_set_effect_engine_kind(prev_kind)
+        val scene = BrowserRenderScene(
+            width: self.width, height: self.height,
+            commands: [BrowserSceneCommand(
+                kind: "fill_rect", color: _browser_scene_color(html, pixels)
+            )]
+        )
+        BeRenderResult.success_html(
+            pixels, self.width, self.height, _browser_title(html), html, scene
+        )
+
+    fn render_html_to_pixels_at_time_with_animations(
+        html: text, animation_time_ms: i64,
+        animation_instances: [BrowserCssAnimationInstance]
+    ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
+        val pixels = (
+            simple_web_engine2d_render_html_pixels_at_time_with_animations(
+                html, self.width, self.height, self.backend_value,
+                animation_time_ms, animation_instances
+            )
+        )
+        web_set_effect_engine_kind(prev_kind)
+        val scene = BrowserRenderScene(
+            width: self.width, height: self.height,
+            commands: [BrowserSceneCommand(
+                kind: "fill_rect", color: _browser_scene_color(html, pixels)
+            )]
+        )
+        BeRenderResult.success_html(
+            pixels, self.width, self.height, _browser_title(html), html, scene
+        )
+
+    fn render_html_to_pixels_at_time_with_animations_with_images(
+        html: text, animation_time_ms: i64,
+        animation_instances: [BrowserCssAnimationInstance],
+        images: [SimpleOsHostGpuImageResource]
+    ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
+        # The page lane presents every rendered pixel and reports skipped
+        # commands (see simple_web_layout_render_html_presentable_engine2d_*);
+        # strict frame consumers keep the 0-pixel-on-skip entry points.
+        val frame = (
+            simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images(
+                html, self.width, self.height, self.backend_value,
+                animation_time_ms, animation_instances, images
+            )
+        )
+        web_set_effect_engine_kind(prev_kind)
+        val pixels = frame.pixels
+        val scene = BrowserRenderScene(
+            width: self.width, height: self.height,
+            commands: [BrowserSceneCommand(
+                kind: "fill_rect", color: _browser_scene_color(html, pixels)
+            )]
+        )
+        var result = BeRenderResult.success_html(
+            pixels, self.width, self.height, _browser_title(html), html, scene
+        )
+        result.skipped_command_count = frame.skipped_command_count - frame.occluded_command_count
+        result.skip_reason = frame.skip_reason
+        result
+
+    # reason: mirrors render_html_to_pixels_at_time_with_animations_with_images with element scroll offset
+    # @allow(primitive_api)
+    fn render_html_to_pixels_at_time_with_animations_with_images_with_element_scroll(
+        html: text, animation_time_ms: i64,
+        animation_instances: [BrowserCssAnimationInstance],
+        images: [SimpleOsHostGpuImageResource],
+        element_id: text,
+        scroll_top: i32
+    ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
+        val frame = (
+            simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images_with_element_scroll(
+                html, self.width, self.height, self.backend_value,
+                animation_time_ms, animation_instances, images,
+                element_id, scroll_top
+            )
+        )
+        web_set_effect_engine_kind(prev_kind)
+        val pixels = frame.pixels
+        val scene = BrowserRenderScene(
+            width: self.width, height: self.height,
+            commands: [BrowserSceneCommand(
+                kind: "fill_rect", color: _browser_scene_color(html, pixels)
+            )]
+        )
+        var result = BeRenderResult.success_html(
+            pixels, self.width, self.height, _browser_title(html), html, scene
+        )
+        result.skipped_command_count = frame.skipped_command_count - frame.occluded_command_count
+        result.skip_reason = frame.skip_reason
+        result
+
+    # Render a decorated DOM tree into a canonical RenderScene by running the
+    # real block-layout pass and emitting a fill_rect paint command per box.
+    fn render_dom(dom: BeDomNode) -> RenderScene:
+        val box = layout_tree(dom, self.width.to_f64(), self.height.to_f64())
+        var commands: [SceneCommand] = [SceneCommand.fill_rect(0, 0, self.width, self.height, 16777215)]
+        commands = _browser_paint_boxes(box, commands)
+        render_scene(commands, self.width, self.height)
+
+fn _browser_paint_boxes(box: BeLayoutBox, commands: [SceneCommand]) -> [SceneCommand]:
+    val x = layout_get_x(box).to_i32()
+    val y = layout_get_y(box).to_i32()
+    val w = layout_get_width(box).to_i32()
+    val h = layout_get_height(box).to_i32()
+    var out = commands
+    if w > 0 and h > 0:
+        out = out.push(SceneCommand.stroke_rect(x, y, w, h, 13421772, 1))
+    val children = layout_get_children(box)
+    var idx = 0
+    val child_count = children.len()
+    while idx < child_count:
+        out = _browser_paint_boxes(children[idx], out)
+        idx = idx + 1
+    out
+
+fn _browser_text_pixel_path_warnings(html: text) -> [text]:
+    """Diagnostic receipts naming which calibrated fast text pixel path the
+    HTML took. A monospace generic stack routes to the deterministic fill
+    lane; the famous-site corpus fixture text routes to the calibrated
+    corpus text lane (same marker text the corpus layout helpers special-case
+    in text_painter)."""
+    var warnings: [text] = []
+    val lower = html.lower()
+    if lower.contains("monospace"):
+        warnings.push("html_fast_fill_pixel_path")
+    elif lower.contains("google search deterministic compatibility fixture"):
+        warnings.push("html_fast_famous_site_corpus_pixel_path")
+    warnings
+
+fn _browser_title(html: text) -> text:
+    val lower = html.lower()
+    val start = lower.index_of("<title>")
+    if start < 0:
+        return ""
+    val content_start = start + 7
+    val tail = lower.substring(content_start, lower.byte_len())
+    val end_rel = tail.index_of("</title>")
+    if end_rel < 0:
+        return ""
+    val end = content_start + end_rel
+    html.substring(content_start, end).trim()
+
+fn _browser_scene_color(html: text, pixels: [u32]) -> u32:
+    val bg = simple_web_html_background_color(html)
+    if bg != 0xFFFFFFFFu32:
+        return bg
+    # Scan for first non-white pixel — represents the dominant colored element
+    var idx: i32 = 0
+    val pixel_count = pixels.len()
+    while idx < pixel_count:
+        if pixels[idx] != 0xFFFFFFFFu32:
+            return pixels[idx]
+        idx = idx + 1
+    0xFFFFFFFFu32
+
+fn browser_renderer_html_string_to_dom(html: text) -> BeDomNode:
+    var root = BeDomNode.document()
+    var body = BeDomNode.element_with_id(1, "body")
+    body.children.push(BeDomNode.text_node(2, html))
+    root.children.push(body)
+    root
+
+# reason: Preserve signed i32 pixel extents, including invalid input, for the backend init diagnostic.
+# @allow(primitive_api)
+pub fn browser_upload_vulkan_pixels(pixels: [u32], width: i32, height: i32) -> Result<Engine2DReadback, text>:
+    """Upload a composed frame and return the readback with its actual source."""
+    var backend = VulkanBackend.create()
+    if not backend.init(width, height):
+        return Err(backend.last_error)
+    backend.draw_image(0, 0, width, height, pixels)
+    val readback = backend.read_pixels_with_source()
+    backend.shutdown()
+    Ok(readback)
+
+pub fn render_html_to_pixels_with_viewport(html: text, width: i32, height: i32) -> BeRenderResult:
+    # Split rather than chained: the seed interpreter cannot dispatch a method
+    # on a static-call result in a nested call context.
+    val renderer = BrowserRenderer.create(width, height)
+    renderer.render_html_to_pixels(html)
+
+pub fn render_html_to_pixels_with_viewport_with_images(
+    html: text, width: i32, height: i32,
+    images: [SimpleOsHostGpuImageResource]
+) -> BeRenderResult:
+    BrowserRenderer.create(width, height).render_html_to_pixels_with_images(
+        html, images
+    )
+
+pub fn render_html_to_pixel_array(html: text, width: i32, height: i32) -> [u32]:
+    render_html_to_pixels_with_viewport(html, width, height).pixel_data
+
+# reason: mirrors sibling render_html_to_pixel_array(html, width, height) viewport scalar API
+# @allow(primitive_api)
+pub fn render_html_to_pixel_array_at_scroll(
+    html: text, width: i32, height: i32, scroll_y: i32
+) -> [u32]:
+    if scroll_y == 0:
+        return render_html_to_pixel_array(html, width, height)
+    val renderer = BrowserRenderer.create(width, height)
+    simple_web_layout_render_html_pixels_engine2d_at_scroll(
+        html, width, height, scroll_y, renderer.backend_value
+    )

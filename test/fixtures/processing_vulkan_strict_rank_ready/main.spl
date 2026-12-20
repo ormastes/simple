@@ -1,0 +1,142 @@
+"""Qualify strict Vulkan optional-U32 Sort and TopK through one ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_sort_u32_ir.{ProcessingDbSortU32Ir, processing_db_sort_u32_cpu}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir, processing_db_top_k_u32_cpu}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_last_error, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn rank_input(count: i64) -> ProcessingDbJoinU32Column:
+    var keys: [u32] = []
+    var present: [bool] = []
+    for row in 0..count:
+        val key = match row % 5:
+            case 0: 0xffffffffu32
+            case 1: 0x80000000u32
+            case 2: 0u32
+            case _: row.to_u32()
+        keys.push(key)
+        present.push(row % 7 != 0)
+    ProcessingDbJoinU32Column(values: keys, present: present)
+
+fn begin(ready: ProcessingReadyOperationsV1, operation: ProcessingCpuOperation, generation: u32) -> ProcessingTicket:
+    val plan = ready.prepare(operation).unwrap()
+    val ticket = ready.submit(plan).unwrap()
+    assert(ticket.operation.slot == 6u32 and ticket.operation.generation == generation)
+    ticket
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+    for attempt in 0..200000:
+        match ready.observe(ticket):
+            case Ok(ProcessingObservation.Pending): pass
+            case Ok(ProcessingObservation.Terminal(completion)):
+                if not processing_tickets_match(completion.ticket, ticket): return Err("rank-ticket-mismatch")
+                return ready.take_result(ticket)
+            case Ok(ProcessingObservation.Unknown): return Err("rank-completion-unknown")
+            case Err(reason): return Err(reason)
+    Err("rank-completion-timeout")
+
+fn check_output(result: ProcessingSosixResult, expected: [i64], top_k: bool):
+    match result.output:
+        case ProcessingCpuOutput.SortU32(rows): assert(not top_k and rows == expected)
+        case ProcessingCpuOutput.TopKU32(rows): assert(top_k and rows == expected)
+        case _: assert(false)
+    assert(result.completion.completion.transferred == expected.len().to_u64() * 8u64)
+
+fn check_vulkan(result: ProcessingSosixResult, expected: [i64], top_k: bool,
+        device_uuid: text, driver_uuid: text):
+    check_output(result, expected, top_k)
+    val bytes: u64 = expected.len().to_u64() * 4u64
+    assert(result.origin == ProcessingBackendOrigin.Vulkan and result.device_readback_bytes.unwrap() == bytes)
+    match result.device:
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            assert(identity.device_uuid == device_uuid and identity.driver_uuid == driver_uuid)
+        case _: assert(false)
+
+fn check_nondispatched(result: ProcessingSosixResult, expected: [i64], top_k: bool, origin: ProcessingBackendOrigin):
+    check_output(result, expected, top_k)
+    assert(result.origin == origin and result.device_readback_bytes.unwrap() == 0u64)
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: assert(false)
+
+fn main() -> i64:
+    if processing_selected_backend() != ProcessingBackendProfile.VulkanStrict: return 1
+    if not vulkan_init():
+        val reason = vulkan_last_error()
+        print("Vulkan initialization failed: {reason}")
+        return 2
+    val token = vulkan_get_device()
+    val identity = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_identity_v1(token).unwrap()
+    val session = SosixCapabilityRef(slot: 53u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 6u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val too_many = rank_input(4097)
+    val capped = ProcessingDbSortU32Ir(keys: too_many, descending: false, missing_last: false)
+    assert(ready.prepare(ProcessingCpuOperation.SortU32(capped)).unwrap_err() == "db-rank-u32-capacity")
+    val negative = ProcessingDbTopKU32Ir(keys: rank_input(1), k: -1, descending: false, missing_last: false)
+    assert(ready.prepare(ProcessingCpuOperation.TopKU32(negative)).unwrap_err() == "db-top-k-negative-limit")
+
+    val keys = ProcessingDbJoinU32Column(
+        values: [0xffffffffu32, 0u32, 123u32, 0u32, 77u32, 0x80000000u32],
+        present: [true, true, false, true, false, true])
+    val small_sort = ProcessingDbSortU32Ir(keys: keys, descending: false, missing_last: true)
+    val sort_operation = ProcessingCpuOperation.SortU32(small_sort)
+    val first = begin(ready, sort_operation, 1u32)
+    match ready.take_result_with_disposition(first):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: assert(false)
+    val small_expected: [i64] = [1, 3, 5, 0, 2, 4]
+    check_vulkan(finish(ready, first).unwrap(), small_expected, false, identity.device_uuid, identity.driver_uuid)
+    assert(ready.take_result(first).is_err())
+
+    val top = ProcessingDbTopKU32Ir(keys: rank_input(513), k: 11, descending: true, missing_last: false)
+    val top_operation = ProcessingCpuOperation.TopKU32(top)
+    val top_expected = processing_db_top_k_u32_cpu(top).unwrap()
+    val second = begin(ready, top_operation, 2u32)
+    assert(second.binding.provider_generation == first.binding.provider_generation)
+    check_vulkan(finish(ready, second).unwrap(), top_expected, true, identity.device_uuid, identity.driver_uuid)
+
+    val full_sort = ProcessingDbSortU32Ir(keys: rank_input(4096), descending: true, missing_last: true)
+    val full_expected = processing_db_sort_u32_cpu(full_sort).unwrap()
+    assert(full_expected.len() == 4096)
+    val third = begin(ready, ProcessingCpuOperation.SortU32(full_sort), 3u32)
+    check_vulkan(finish(ready, third).unwrap(), full_expected, false, identity.device_uuid, identity.driver_uuid)
+
+    val clipped = ProcessingDbTopKU32Ir(keys: keys, k: 20, descending: false, missing_last: true)
+    val fourth = begin(ready, ProcessingCpuOperation.TopKU32(clipped), 4u32)
+    check_vulkan(finish(ready, fourth).unwrap(), small_expected, true, identity.device_uuid, identity.driver_uuid)
+
+    val zero = ProcessingDbTopKU32Ir(keys: too_many, k: 0, descending: false, missing_last: false)
+    val fifth = begin(ready, ProcessingCpuOperation.TopKU32(zero), 5u32)
+    check_nondispatched(finish(ready, fifth).unwrap(), [], true, ProcessingBackendOrigin.NoWork)
+    val empty = ProcessingDbSortU32Ir(keys: rank_input(0), descending: true, missing_last: true)
+    val sixth = begin(ready, ProcessingCpuOperation.SortU32(empty), 6u32)
+    check_nondispatched(finish(ready, sixth).unwrap(), [], false, ProcessingBackendOrigin.NoWork)
+    assert(control.revoke() and owner.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 6u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    val hybrid_ready = hybrid_control.operations
+    val host_sort = begin(hybrid_ready, sort_operation, 1u32)
+    check_nondispatched(finish(hybrid_ready, host_sort).unwrap(), small_expected, false, ProcessingBackendOrigin.Host)
+    val host_top = begin(hybrid_ready, top_operation, 2u32)
+    check_nondispatched(finish(hybrid_ready, host_top).unwrap(), top_expected, true, ProcessingBackendOrigin.Host)
+    assert(hybrid_control.revoke() and hybrid.shutdown() and vulkan_shutdown())
+    print("PASS configured strict Vulkan Sort and TopK on one ready scope with exact rank readback")
+    0

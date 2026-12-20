@@ -1,0 +1,97 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+gate="$ROOT/scripts/check/check-cpu-hotloop-idiom.shs"
+fixture=$(mktemp -d)
+trap 'rm -f "$fixture"/source.spl "$fixture"/files.txt "$fixture"/baseline.txt "$fixture"/result.log "$fixture"/bin/rg; rmdir "$fixture"/bin "$fixture"' EXIT
+mkdir "$fixture/bin"
+printf '%s\n' "$fixture/source.spl" > "$fixture/files.txt"
+: > "$fixture/baseline.txt"
+
+run_gate() {
+    want="$1"
+    shift
+    got=0
+    "$@" sh "$gate" --file-list "$fixture/files.txt" --baseline "$fixture/baseline.txt" \
+        > "$fixture/result.log" 2>&1 || got=$?
+    if [ "$got" -ne "$want" ]; then
+        cat "$fixture/result.log" >&2
+        echo "expected gate exit $want, got $got" >&2
+        exit 1
+    fi
+}
+
+printf '%s\n' 'val answer = 42' > "$fixture/source.spl"
+run_gate 0 env
+grep -Fq 'cpu_lane_hotloop_ok=true' "$fixture/result.log"
+
+printf '%s\n' 'val piece = buffer.substring(i, i + 1)' > "$fixture/source.spl"
+run_gate 1 env
+grep -Fq 'cpu_lane_hotloop_ok=false' "$fixture/result.log"
+
+# A missing shebang interpreter can fall through to a later rg on PATH.
+printf '%s\n' '#!/bin/sh' 'exit 127' > "$fixture/bin/rg"
+chmod +x "$fixture/bin/rg"
+run_gate 2 env PATH="$fixture/bin:$PATH"
+grep -Fq 'search failed (single-line loops)' "$fixture/result.log"
+
+# Delegate every initial batch to real grep and fail only the byte-index lookup.
+cat > "$fixture/bin/rg" <<'MATCHER'
+#!/bin/sh
+for arg do
+    case "$arg" in
+        '\bdata\['*) echo 'fixture: byte-index read failed' >&2; exit 2 ;;
+    esac
+done
+exec grep -E "$@"
+MATCHER
+printf '%s\n' 'fn first(data: [u8], index: i64) -> u8:' '    data[index]' > "$fixture/source.spl"
+run_gate 1 env
+run_gate 2 env PATH="$fixture/bin:$PATH"
+grep -Fq 'fixture: byte-index read failed' "$fixture/result.log"
+grep -Fq 'search failed (byte-array indexing in ' "$fixture/result.log"
+echo 'PASS — five CPU hot-loop search status cases checked'
+
+# Tabs belong to the source text, even when the internal records use TSV.
+printf '\twhile ready:\n\tval part = buf.substring(i, i + 1)\n' > "$fixture/source.spl"
+run_gate 1 env
+grep -Fq "cpu_lane_hotloop_new_violation=LOOP:$fixture/source.spl:while ready:" "$fixture/result.log"
+grep -Fq "cpu_lane_hotloop_new_violation=SUBSTR:$fixture/source.spl:val part = buf.substring(i, i + 1)" "$fixture/result.log"
+grep -Fxq 'cpu_lane_hotloop_new=2' "$fixture/result.log"
+echo 'PASS — tab-indented code retains both findings and complete keys'
+
+# A different index expression cannot turn prose about byte reads into code.
+printf '%s\n' 'fn read(data: [u8]):' '    other[i] # data[i]' '    val note = ["data[j]"]' > "$fixture/source.spl"
+run_gate 0 env
+printf '%s\n' '    data[i] # other[j]' >> "$fixture/source.spl"
+run_gate 1 env
+grep -Fxq 'cpu_lane_hotloop_new=1' "$fixture/result.log"
+grep -Fq "cpu_lane_hotloop_new_violation=BYTE:$fixture/source.spl:data[i] " "$fixture/result.log"
+echo 'PASS — byte reads require a declared array index in executable code'
+
+# Delimiters in comments and ordinary string literals cannot hide later loops.
+cat > "$fixture/source.spl" <<'SOURCE'
+val ready = true # Example delimiter """
+while ready:
+    tick()
+SOURCE
+run_gate 1 env
+grep -Fq "cpu_lane_hotloop_new_violation=LOOP:$fixture/source.spl:while ready:" "$fixture/result.log"
+cat > "$fixture/source.spl" <<'SOURCE'
+val example = '"""'
+while first:
+    tick()
+"""Loop example
+while prose:
+    tick()
+""" # closing """
+while last:
+    tick()
+SOURCE
+run_gate 1 env
+grep -Fxq 'cpu_lane_hotloop_new=2' "$fixture/result.log"
+for name in first last; do
+    grep -Fq "cpu_lane_hotloop_new_violation=LOOP:$fixture/source.spl:while $name:" "$fixture/result.log"
+done
+echo 'PASS — delimiter examples leave live loops visible and docstrings excluded'

@@ -1,0 +1,245 @@
+"""
+# Web Push Utilities (RFC 8291 aes128gcm & RFC 8292 VAPID Framing)
+
+Provides:
+- Strict SSRF-safe push provider allowlist validation (`validate_push_endpoint`)
+- VAPID JWT header + claims framing (`build_vapid_jwt_unsigned_header_and_claims`)
+- RFC 5869 HKDF-SHA256 delegation (`hkdf_sha256` from `std.common.crypto.hkdf`)
+- RFC 8291 `aes128gcm` Web Push payload encryption (`encrypt_webpush_rfc8291`)
+"""
+
+use std.common.base_encoding.base64.{base64url_encode}
+use std.common.crypto.hkdf.{hkdf_sha256}
+use std.common.crypto.ecdh_p256.{p256_public_key, p256_ecdh_shared_secret}
+use std.common.crypto.aes_gcm.{aes128_gcm_encrypt}
+use std.nogc_sync_mut.crypto.entropy_platform.{entropy_platform_bytes}
+
+val WEBPUSH_MAX_PAYLOAD_BYTES: i64 = 4079
+
+fn _b64url_char_val(ch: text) -> i64:
+    val alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    var idx: i64 = 0
+    for c in alpha:
+        if c == ch:
+            return idx
+        idx = idx + 1
+    if ch == "+":
+        return 62
+    if ch == "/":
+        return 63
+    -1
+
+fn decode_base64url_bytes(s: text) -> [u8]:
+    """Decode base64url (or standard base64, padded or unpadded) text into raw bytes."""
+    var vals: [i64] = []
+    for ch in s:
+        if ch == "=" or ch == " " or ch == "\n" or ch == "\r":
+            continue
+        val v = _b64url_char_val(ch)
+        if v >= 0:
+            vals.push(v)
+    var out: [u8] = []
+    var i: i64 = 0
+    while i + 1 < vals.len():
+        val v0 = vals[i]
+        val v1 = vals[i + 1]
+        out.push((((v0 << 2) | (v1 >> 4)) & 255).to_u8())
+        if i + 2 < vals.len():
+            val v2 = vals[i + 2]
+            out.push(((((v1 & 15) << 4) | (v2 >> 2)) & 255).to_u8())
+            if i + 3 < vals.len():
+                val v3 = vals[i + 3]
+                out.push(((((v2 & 3) << 6) | v3) & 255).to_u8())
+        i = i + 4
+    out
+
+fn _is_ascii_dns_label(label: text) -> bool:
+    val bs = label.bytes()
+    if bs.len() == 0 or bs.len() > 63:
+        return false
+    var i: i64 = 0
+    while i < bs.len():
+        val b = bs[i] as i64
+        val alpha = (b >= 97 and b <= 122) or (b >= 65 and b <= 90)
+        val digit = b >= 48 and b <= 57
+        val hyphen = b == 45
+        if not alpha and not digit and not hyphen:
+            return false
+        if hyphen and (i == 0 or i + 1 == bs.len()):
+            return false
+        i = i + 1
+    true
+
+fn _is_valid_hostname(host: text) -> bool:
+    if host.byte_len() == 0 or host.byte_len() > 253:
+        return false
+    val labels = host.split(".")
+    if labels.len() < 2:
+        return false
+    for label in labels:
+        if not _is_ascii_dns_label(label):
+            return false
+    true
+
+fn is_allowed_push_host(host: text) -> bool:
+    """Strict allowlist of recognized browser Web Push service hosts with valid DNS labels."""
+    val h = host.to_lower().trim()
+    if not _is_valid_hostname(h):
+        return false
+    if h == "fcm.googleapis.com" or h == "android.googleapis.com":
+        return true
+    if h == "updates.push.services.mozilla.com":
+        return true
+    if h == "web.push.apple.com":
+        return true
+    if h.ends_with(".push.apple.com") and h.byte_len() > 15:
+        return true
+    if h.ends_with(".notify.windows.com") and h.byte_len() > 19:
+        return true
+    false
+
+fn _has_unsafe_url_byte(url: text) -> bool:
+    for raw_b in url.bytes():
+        val b = raw_b as i64
+        # Reject controls, whitespace, '@', '\', non-ASCII bytes
+        if b <= 32 or b >= 127 or b == 64 or b == 92:
+            return true
+    false
+
+fn _extract_authority_end(rest: text) -> i64:
+    val bs = rest.bytes()
+    var i: i64 = 0
+    while i < bs.len():
+        val b = bs[i] as i64
+        # '/', '?', '#' terminate authority cleanly
+        if b == 47 or b == 63 or b == 35:
+            return i
+        i = i + 1
+    bs.len()
+
+fn validate_push_endpoint(endpoint: text) -> Result<text, text>:
+    """Validate that a Web Push subscription endpoint is safe against SSRF."""
+    val clean = endpoint.trim()
+    if clean.byte_len() == 0 or clean.byte_len() > 1024:
+        return Err("SsrfBlocked")
+    if _has_unsafe_url_byte(clean):
+        return Err("SsrfBlocked")
+    if not clean.starts_with("https://"):
+        return Err("SsrfBlocked")
+    val rest = clean.slice(8, clean.byte_len())
+    val auth_end = _extract_authority_end(rest)
+    val authority = rest.slice(0, auth_end)
+    if authority == "" or authority.contains(":"):
+        return Err("SsrfBlocked")
+    if not is_allowed_push_host(authority):
+        return Err("SsrfBlocked")
+    Ok(clean)
+
+fn _escape_json_str(raw: text) -> text:
+    var out: [text] = []
+    for ch in raw.chars():
+        if ch == "\\":
+            out.push("\\\\")
+        elif ch == "\"":
+            out.push("\\\"")
+        elif ch == "\n":
+            out.push("\\n")
+        elif ch == "\r":
+            out.push("\\r")
+        elif ch == "\t":
+            out.push("\\t")
+        else:
+            out.push(ch)
+    out.join("")
+
+fn build_vapid_jwt_unsigned_header_and_claims(subject: text, audience: text, exp_sec: i64) -> text:
+    """Build `<b64url(header)>.<b64url(claims)>` signing input for RFC 8292 ES256 VAPID."""
+    val esc_sub = _escape_json_str(subject.trim())
+    val esc_aud = _escape_json_str(audience.trim())
+    val header = "{\"typ\":\"JWT\",\"alg\":\"ES256\"}"
+    val claims = "{\"aud\":\"{esc_aud}\",\"exp\":{exp_sec},\"sub\":\"{esc_sub}\"}"
+    val h_b64 = base64url_encode(header)
+    val c_b64 = base64url_encode(claims)
+    "{h_b64}.{c_b64}"
+
+fn _bytes_with_nul(prefix: text) -> [u8]:
+    var out: [u8] = []
+    for b in prefix.bytes():
+        out.push(b)
+    out.push(0u8)
+    out
+
+fn encrypt_webpush_rfc8291(p256dh_b64u: text, auth_b64u: text, payload: text) -> Result<[u8], text>:
+    """Encrypt Web Push payload per RFC 8291 `aes128gcm` content coding (single rs=4096 record)."""
+    if payload.byte_len() > WEBPUSH_MAX_PAYLOAD_BYTES:
+        return Err("PayloadTooLarge")
+    val ua_pub = decode_base64url_bytes(p256dh_b64u)
+    val auth_secret = decode_base64url_bytes(auth_b64u)
+    if ua_pub.len() != 65 or (ua_pub[0] as i64) != 4:
+        return Err("InvalidInput")
+    if auth_secret.len() != 16:
+        return Err("InvalidInput")
+
+    # Bounded unbiased rejection sampling in P-256 scalar range [1, n-1]
+    var as_priv: [u8] = []
+    var as_pub: [u8] = []
+    var attempt: i64 = 0
+    while attempt < 16:
+        var cand: [u8] = []
+        match entropy_platform_bytes(32u64):
+            Ok(b): cand = b
+            Err(e): return Err("EntropyFailed:" + e)
+        val pub_res = p256_public_key(cand)
+        if pub_res.is_ok():
+            as_priv = cand
+            as_pub = pub_res.unwrap()
+            break
+        attempt = attempt + 1
+    if as_pub.len() != 65:
+        return Err("KeyGenFailed")
+
+    val shared_res = p256_ecdh_shared_secret(as_priv, ua_pub)
+    if shared_res.is_err():
+        return Err("EcdhFailed:" + shared_res.unwrap_err())
+    val shared = shared_res.unwrap()
+
+    var key_info = _bytes_with_nul("WebPush: info")
+    for b in ua_pub:
+        key_info.push(b)
+    for b in as_pub:
+        key_info.push(b)
+
+    val ikm = hkdf_sha256(auth_secret, shared, key_info, 32)
+    var salt: [u8] = []
+    match entropy_platform_bytes(16u64):
+        Ok(b): salt = b
+        Err(e): return Err("EntropyFailed:" + e)
+
+    val cek = hkdf_sha256(salt, ikm, _bytes_with_nul("Content-Encoding: aes128gcm"), 16)
+    val nonce = hkdf_sha256(salt, ikm, _bytes_with_nul("Content-Encoding: nonce"), 12)
+
+    var padded: [u8] = []
+    for b in payload.bytes():
+        padded.push(b)
+    padded.push(0x02u8)
+
+    val encrypted = aes128_gcm_encrypt(cek, nonce, padded, [])
+
+    # Record header: salt(16) || rs=4096(4 BE) || idlen=65(1) || as_pub(65) = 86 bytes
+    var out: [u8] = []
+    for b in salt:
+        out.push(b)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x10u8)
+    out.push(0x00u8)
+    out.push(65u8)
+    for b in as_pub:
+        out.push(b)
+    for b in encrypted:
+        out.push(b)
+    Ok(out)
+
+export WEBPUSH_MAX_PAYLOAD_BYTES
+export decode_base64url_bytes, is_allowed_push_host, validate_push_endpoint
+export build_vapid_jwt_unsigned_header_and_claims, encrypt_webpush_rfc8291

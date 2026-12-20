@@ -1,0 +1,58 @@
+# @req REQ-SSPEC-UNIT
+"""
+## Purpose and audience
+
+Prevention guard for `scripts/check/check-stage2-publication-commit.shs`:
+ensures uncommitted or tampered Stage-2 requalification admissions fail closed
+while valid committed admissions and legacy sanity-v1 admissions pass.
+"""
+use std.spec.*
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "Stage-2 publication commit guard":
+    it "refuses uncommitted requalification admission and admits committed or legacy v1 admission":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available")
+        else:
+            step("Exercise negative and positive publication commit fixtures")
+            val script =
+                "set -eu; " +
+                "d=$(mktemp -d \"${{TMPDIR:-/tmp}}/stage2-pub-guard.XXXXXX\"); " +
+                "d=$(CDPATH= cd -- \"$d\" && pwd -P); " +
+                "trap 'rm -rf \"$d\"' EXIT INT TERM; " +
+                "target=\"$d/stage3/freebsd-x86_64\"; " +
+                "mkdir -p \"$target/stage2-admitted\"; " +
+                "printf 'schema=simple-bootstrap-sanity-requalification-v1\\n' >\"$target/stage2-admitted/sanity.env\"; " +
+                "sanity_sha=$(sha256sum \"$target/stage2-admitted/sanity.env\" | awk '{{print $1}}'); " +
+                "adm=\"$target/stage2-admitted/admission.env\"; " +
+                "printf 'schema=simple-bootstrap-stage2-admission-v2\\nstatus=admitted\\nadmission_receipt_path=%s\\nsanity_evidence_path=%s\\nsanity_evidence_sha256=%s\\n' \"$adm\" \"$target/stage2-admitted/sanity.env\" \"$sanity_sha\" >\"$adm\"; " +
+                "if sh scripts/check/check-stage2-publication-commit.shs \"$adm\" >\"$d/neg1.out\" 2>\"$d/neg1.err\"; then echo UNEXPECTED_PASS_UNCOMMITTED; exit 10; fi; " +
+                "grep -Fq 'refused uncommitted or invalid admission' \"$d/neg1.err\"; " +
+                "adm_sha=$(sha256sum \"$adm\" | awk '{{print $1}}'); " +
+                "pub=\"$d/publication-process.env\"; " +
+                "printf 'status=complete\\nexit_status=0\\n' >\"$pub\"; " +
+                "pub_sha=$(sha256sum \"$pub\" | awk '{{print $1}}'); " +
+                "printf 'schema=simple-stage2-requalification-commit-v1\\nadmission_sha256=%s\\npublication_receipt_path=%s\\npublication_receipt_sha256=%s\\n' \"$adm_sha\" \"$pub\" \"$pub_sha\" >\"$d/requalification-commit.env\"; " +
+                "sh scripts/check/check-stage2-publication-commit.shs \"$adm\"; " +
+                "printf '# tamper\\n' >>\"$adm\"; " +
+                "if sh scripts/check/check-stage2-publication-commit.shs \"$adm\" >\"$d/neg2.out\" 2>\"$d/neg2.err\"; then echo UNEXPECTED_PASS_TAMPERED; exit 11; fi; " +
+                "grep -Fq 'refused uncommitted or invalid admission' \"$d/neg2.err\"; " +
+                "printf 'schema=simple-bootstrap-sanity-evidence-v1\\n' >\"$d/leg-sanity.env\"; " +
+                "leg_sha=$(sha256sum \"$d/leg-sanity.env\" | awk '{{print $1}}'); " +
+                "printf 'schema=simple-bootstrap-stage2-admission-v2\\nstatus=admitted\\nsanity_evidence_path=%s\\nsanity_evidence_sha256=%s\\n' \"$d/leg-sanity.env\" \"$leg_sha\" >\"$d/leg-adm.env\"; " +
+                "sh scripts/check/check-stage2-publication-commit.shs \"$d/leg-adm.env\"; " +
+                "echo STAGE2_PUBLICATION_GUARD_OK"
+            val (stdout, stderr, code) = run_sh(script)
+            if code != 0:
+                print "stage2 publication guard script failed: {stdout}{stderr}"
+            expect(code).to_equal(0)
+            expect(stdout).to_contain("STAGE2_PUBLICATION_GUARD_OK")

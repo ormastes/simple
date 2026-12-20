@@ -1,0 +1,290 @@
+# @bug for_loop_struct_copy_per_iteration_alloc_2026-11-05
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering: elide per-iteration struct copy in read-only non-escaping `for v in arr`
+
+`lower_for_array_indexed` copies each value-struct element via
+`maybe_copy_struct_value`, which emits an `Aggregate` allocation per iteration.
+When the loop variable is never mutated, never escapes, reads only scalar
+fields, and the iterated collection is not mutated or escaped in the loop body,
+the per-iteration copy is elided safely.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct LoopCopyCounts:
+    errors: [text]
+    struct_aggs: i64
+    field_indices: [i64]
+
+struct LoweredLoopModule:
+    errors: [text]
+    mir: MirModule
+
+fn lower_loop_module(src: text) -> LoweredLoopModule:
+    val file = "testdata/fixture_for_copy_elision.spl"
+    val parsed = parse_full_frontend(src, file, "fixture_for_copy_elision", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for e in hir_lowering.errors:
+        errors.push("hir: " + e.message)
+    for e in lowering.errors:
+        if e.fatal:
+            errors.push("mir: " + e.message)
+    LoweredLoopModule(errors: errors, mir: mir)
+
+fn loop_fn_counts(lowered: LoweredLoopModule, fn_name: text) -> LoopCopyCounts:
+    var struct_aggs = 0
+    var field_indices: [i64] = []
+    for function in lowered.mir.functions.values():
+        if function.name == fn_name or function.name.ends_with(".{fn_name}"):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, agg_kind, _):
+                            match agg_kind:
+                                case AggregateKind.Struct(_): struct_aggs = struct_aggs + 1
+                                case _: ()
+                        case MirInstKind.GetField(_, _, idx):
+                            field_indices.push(idx)
+                        case _: ()
+    LoopCopyCounts(errors: lowered.errors, struct_aggs: struct_aggs, field_indices: field_indices)
+
+val LOOP_ELISION_SRC = """
+struct Inner:
+    v: i64
+
+struct P:
+    lo: i64
+    hi: i64
+    inner: Inner
+
+struct Wrap:
+    p: P
+
+fn keep_p(p: P) -> i64:
+    p.hi
+
+fn mutate_arr(arr: [P]):
+    pass
+
+fn ro_scalar(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        s = s + p.hi
+    s
+
+fn ro_nested_scalar(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        s = s + p.inner.v
+    s
+
+fn ro_with_len(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        if ps.len() > 0:
+            s = s + p.hi
+    s
+
+fn mut_field(ps: [P]) -> i64:
+    for p in ps:
+        p.lo = 99
+    0
+
+fn mut_nested(ps: [P]) -> i64:
+    for p in ps:
+        p.inner.v = 99
+    0
+
+fn esc_return(ps: [P]) -> P?:
+    for p in ps:
+        return Some(p)
+    nil
+
+fn esc_call(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        s = s + keep_p(p)
+    s
+
+fn esc_bind(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        val q = p
+        s = s + q.hi
+    s
+
+fn esc_wrap(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        val w = Wrap(p: p)
+        s = s + w.p.hi
+    s
+
+fn esc_lambda(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        val f = \: p.hi
+        s = s + f()
+    s
+
+fn esc_inner_struct(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        val sub = p.inner
+        s = s + sub.v
+    s
+
+fn coll_mut_elem(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        ps[0].lo = 5
+        s = s + p.lo
+    s
+
+fn coll_call(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        mutate_arr(ps)
+        s = s + p.hi
+    s
+
+fn enum_ro_scalar(ps: [P]) -> i64:
+    var s = 0
+    for (i, p) in ps.enumerate():
+        s = s + i + p.hi
+    s
+
+fn enum_ro_nested_scalar(ps: [P]) -> i64:
+    var s = 0
+    for (i, p) in ps.enumerate():
+        s = s + i + p.inner.v
+    s
+
+fn enum_ro_with_len(ps: [P]) -> i64:
+    var s = 0
+    for (i, p) in ps.enumerate():
+        if ps.len() > 0:
+            s = s + i + p.hi
+    s
+
+fn enum_mut_field(ps: [P]) -> i64:
+    for (i, p) in ps.enumerate():
+        p.lo = i
+    0
+
+fn enum_esc_call(ps: [P]) -> i64:
+    var s = 0
+    for (i, p) in ps.enumerate():
+        s = s + i + keep_p(p)
+    s
+
+fn enum_esc_inner_struct(ps: [P]) -> i64:
+    var s = 0
+    for (i, p) in ps.enumerate():
+        val sub = p.inner
+        s = s + i + sub.v
+    s
+
+fn enum_coll_mut_elem(ps: [P]) -> i64:
+    var s = 0
+    for (i, p) in ps.enumerate():
+        ps[0].lo = i
+        s = s + p.lo
+    s
+
+fn dict_ro_scalar(d: Dict<text, P>) -> i64:
+    var s = 0
+    for (k, v) in d:
+        s = s + v.hi
+    s
+
+fn dict_mut_field(d: Dict<text, P>) -> i64:
+    for (k, v) in d:
+        v.lo = 9
+    0
+"""
+
+var _cached_loop_mod: LoweredLoopModule? = None
+
+fn get_loop_mod() -> LoweredLoopModule:
+    if val m = _cached_loop_mod:
+        return m
+    val built = lower_loop_module(LOOP_ELISION_SRC)
+    _cached_loop_mod = Some(built)
+    built
+
+describe "for-loop struct copy elision in lower_for_array_indexed":
+    it "elides per-iteration struct copy for read-only scalar field reads":
+        val mod = get_loop_mod()
+        val c = loop_fn_counts(mod, "ro_scalar")
+        expect(c.errors.len()).to_equal(0)
+        expect(c.struct_aggs).to_equal(0)
+        expect(c.field_indices).to_equal([1])
+
+    it "elides per-iteration struct copy for nested scalar field reads and safe .len() reads":
+        val mod = get_loop_mod()
+        val c1 = loop_fn_counts(mod, "ro_nested_scalar")
+        expect(c1.errors.len()).to_equal(0)
+        expect(c1.struct_aggs).to_equal(0)
+        val c2 = loop_fn_counts(mod, "ro_with_len")
+        expect(c2.errors.len()).to_equal(0)
+        expect(c2.struct_aggs).to_equal(0)
+
+    it "keeps per-iteration struct copy when loop variable or nested field is mutated":
+        val mod = get_loop_mod()
+        val c1 = loop_fn_counts(mod, "mut_field")
+        expect(c1.errors.len()).to_equal(0)
+        expect(c1.struct_aggs).to_be_greater_than(0)
+        val c2 = loop_fn_counts(mod, "mut_nested")
+        expect(c2.errors.len()).to_equal(0)
+        expect(c2.struct_aggs).to_be_greater_than(0)
+
+    it "keeps per-iteration struct copy when loop variable escapes or reads non-scalar sub-struct":
+        val mod = get_loop_mod()
+        for name in ["esc_return", "esc_call", "esc_bind", "esc_wrap", "esc_lambda", "esc_inner_struct"]:
+            val c = loop_fn_counts(mod, name)
+            expect(c.errors.len()).to_equal(0)
+            expect(c.struct_aggs).to_be_greater_than(0)
+
+    it "keeps per-iteration struct copy when collection is mutated or passed in body":
+        val mod = get_loop_mod()
+        for name in ["coll_mut_elem", "coll_call"]:
+            val c = loop_fn_counts(mod, name)
+            expect(c.errors.len()).to_equal(0)
+            expect(c.struct_aggs).to_be_greater_than(0)
+
+    it "elides per-iteration struct copy for read-only non-escaping enumerate() and dict destructuring":
+        val mod = get_loop_mod()
+        val c1 = loop_fn_counts(mod, "enum_ro_scalar")
+        expect(c1.errors.len()).to_equal(0)
+        expect(c1.struct_aggs).to_equal(0)
+        expect(c1.field_indices).to_equal([0, 1, 1])
+        val c2 = loop_fn_counts(mod, "enum_ro_nested_scalar")
+        expect(c2.errors.len()).to_equal(0)
+        expect(c2.struct_aggs).to_equal(0)
+        val c3 = loop_fn_counts(mod, "enum_ro_with_len")
+        expect(c3.errors.len()).to_equal(0)
+        expect(c3.struct_aggs).to_equal(0)
+        val c4 = loop_fn_counts(mod, "dict_ro_scalar")
+        expect(c4.errors.len()).to_equal(0)
+        expect(c4.struct_aggs).to_equal(0)
+        expect(c4.field_indices).to_equal([0, 1, 1])
+
+    it "keeps per-iteration struct copy when enumerate()/dict destructured binding mutates, escapes, or collection mutates":
+        val mod = get_loop_mod()
+        for name in ["enum_mut_field", "enum_esc_call", "enum_esc_inner_struct", "enum_coll_mut_elem", "dict_mut_field"]:
+            val c = loop_fn_counts(mod, name)
+            expect(c.errors.len()).to_equal(0)
+            expect(c.struct_aggs).to_be_greater_than(0)

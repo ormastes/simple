@@ -1,0 +1,51 @@
+# @req REQ-SSPEC-COMPILER
+# Prevention spec for selfhosted_interpreter_rt_io_file_seek_unbound_2026-12-09:
+# Verifies the complete FileTextSession descriptor ABI flow (`rt_io_file_open_read`,
+# `rt_io_file_seek`, `rt_io_file_read`, `rt_io_file_read_all_binary`, `rt_io_file_close`)
+# through the self-hosted interpreter ABI (`interpreter_run_abi`).
+#
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+use std.spec.{describe, it, expect, fail, step}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_write_text, secure_temp_dir}
+
+fn _io_prev_int(result: Result<Value, BackendError>?) -> i64:
+    match result:
+        case Some(Ok(Value.Int(v))): v
+        case _: -999
+
+describe "Self-hosted interpreter FileTextSession descriptor ABI":
+    it "completes open_read -> seek -> read -> close round-trip without unbound extern errors":
+        val parent = "build/test-artifacts/interpreter-io-file-session"
+        if not dir_create_all(parent):
+            fail("Cannot create descriptor session fixture parent")
+            return
+        val root = match secure_temp_dir(parent, "sess-"):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val path = "{root}/payload.txt"
+        if not file_write_text(path, "hello"):
+            fail("Cannot write descriptor session fixture")
+            return
+        val owner = "lib.nogc_sync_mut.sffi.fs"
+        step("Open via rt_string_data + rt_string_len + rt_io_file_open_read")
+        val ptr = _io_prev_int(interpreter_run_abi("rt_string_data", owner, true, [Value.String(path)], []))
+        val plen = _io_prev_int(interpreter_run_abi("rt_string_len", owner, true, [Value.String(path)], []))
+        expect(ptr >= 1048576).to_equal(true)
+        expect(plen).to_equal(path.len())
+        val fd = _io_prev_int(interpreter_run_abi("rt_io_file_open_read", owner, true, [Value.Int(ptr), Value.Int(plen)], []))
+        expect(fd >= 0).to_equal(true)
+        step("Probe size via rt_io_file_seek then read via rt_io_file_read")
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(1)], [])).to_equal(Some(Ok(Value.Int(0))))
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(2)], [])).to_equal(Some(Ok(Value.Int(5))))
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(0)], [])).to_equal(Some(Ok(Value.Int(0))))
+        val expected_bytes = Value.Array([Value.Int(104), Value.Int(101), Value.Int(108), Value.Int(108), Value.Int(111)])
+        expect(interpreter_run_abi("rt_io_file_read", "lib.nogc_sync_mut.io.file_bytes", true, [Value.Int(fd), Value.Int(16)], [])).to_equal(Some(Ok(Value.Option(Some(expected_bytes)))))
+        step("Seek back to 0 and verify rt_io_file_read_all_binary")
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(0)], [])).to_equal(Some(Ok(Value.Int(0))))
+        expect(interpreter_run_abi("rt_io_file_read_all_binary", owner, true, [Value.Int(fd)], [])).to_equal(Some(Ok(Value.Option(Some(expected_bytes)))))
+        expect(interpreter_run_abi("rt_io_file_close", owner, true, [Value.Int(fd)], [])).to_equal(Some(Ok(Value.Bool(true))))

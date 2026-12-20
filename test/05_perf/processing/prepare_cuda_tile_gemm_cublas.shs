@@ -1,0 +1,98 @@
+#!/bin/sh
+# Build and host-check the exact direct-PTX comparison. This takes no GPU slot.
+set -eu
+
+if [ "$#" -ne 1 ]; then
+    echo "usage: $0 OUTPUT_DIRECTORY" >&2
+    exit 64
+fi
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+project=$(git -C "$here" rev-parse --show-toplevel)
+cuda_toolkit=${CUDA_TOOLKIT_PATH:-/usr/local/cuda}
+cxx=${CXX:-clang++}
+fixture=test/05_perf/processing/cuda_tile_gemm_cublas_bench.cpp
+provider=src/lib/gc_async_mut/processing/cuda_tile_gemm.spl
+outer=src/lib/gc_async_mut/processing/cuda_tile_outer_product_kernel.spl
+header=src/runtime/sffi/cutlass_aot/simple_cutlass_aot_v1.h
+warm_header=src/runtime/sffi/cublas_tile_aot/simple_cublas_tile_aot_v1.h
+mkdir -p "$1"
+artifact_dir=$(cd "$1" && pwd)
+cd "$project"
+
+extract_ptx() {
+awk -v constant="$1" -v entry="$2" '
+    BEGIN { prefix = "val " constant ": text = \"\"\"" }
+    index($0, prefix) == 1 { found++; active = 1; $0 = substr($0, length(prefix) + 1) }
+    active {
+        end = index($0, "\"\"\"")
+        if (end) {
+            printf "%s", substr($0, 1, end - 1)
+            active = 0
+            closed++
+            next
+        }
+        print
+        if (index($0, ".visible .entry " entry "(")) entries++
+        if (index($0, ".param .u64 ")) parameters++
+    }
+    END {
+        if (found != 1 || closed != 1 || active || entries != 1 || parameters != 10) exit 1
+    }
+' "$3"
+}
+
+# Keep this in the same order as ProcessingCudaTileExecutor.prepare.
+if ! extract_ptx TILE_CUDA_GEMM_PTX processing_tile_gemm "$provider" > "$artifact_dir/exact.ptx" ||
+   ! extract_ptx TILE_CUDA_OUTER_PRODUCT_PTX_BODY processing_tile_gemm_outer_product_f16 "$outer" >> "$artifact_dir/exact.ptx"; then
+    echo "release CUDA PTX entries or their ten-argument ABI are unavailable" >&2
+    exit 1
+fi
+
+# Materialize only the release emitter's 5-by-3 companion (both entry points).
+# The benchmark submits only its plain entry using the three-pointer ABI.
+awk '
+    BEGIN { prefix = "val TILE_CUDA_OUTER_PRODUCT_SPECIALIZED_TEMPLATE: text = \"\"\"" }
+    /^    val relu_epilogue = "/ {
+        relu = $0
+        sub(/^    val relu_epilogue = "/, "", relu)
+        sub(/"$/, "", relu)
+        gsub(/\\n/, "\n", relu)
+        epilogues++
+    }
+    index($0, prefix) == 1 { found++; active = 1; $0 = substr($0, length(prefix) + 1) }
+    active && $0 == "\"\"\"" { active = 0; closed++; next }
+    active {
+        if ($0 ~ /%nctaid/) exit 1
+        if ($0 ~ /^\.reqntid NCOLS, MROWS, 1$/) required_block++
+        if ($0 ~ /^\.visible \.entry processing_tile_outer_product_fixed_MROWSxNCOLS_MODE\($/) entries++
+        if ($0 ~ /^    \.param \.u64 /) parameters++
+        template = template $0 "\n"
+    }
+    END {
+        if (found != 1 || closed != 1 || active || entries != 1 || required_block != 1 ||
+                parameters != 3 || epilogues != 1) exit 1
+        gsub(/MROWS/, 5, template)
+        gsub(/NCOLS/, 3, template)
+        print ".version 7.0\n.target sm_53\n.address_size 64\n"
+        for (mode = 0; mode < 2; mode++) {
+            entry = template
+            if (sub(/MODE/, mode ? "relu" : "plain", entry) != 1 ||
+                    sub(/RELU_EPILOGUE/, mode ? relu : "", entry) != 1) exit 1
+            printf "%s\n", entry
+        }
+    }
+' "$outer" > "$artifact_dir/retained.ptx"
+
+printf 'git_head: "%s"\n' "$(git rev-parse HEAD)" > "$artifact_dir/source.sdn"
+"$cxx" --version > "$artifact_dir/cxx.version"
+"$cuda_toolkit/bin/ptxas" --version > "$artifact_dir/ptxas.version"
+timeout --kill-after=5s "${SIMPLE_TILE_PERF_BUILD_TIMEOUT:-120s}"     "$cxx" -std=c++20 -O3 -Wall -Wextra -Werror     -I"$cuda_toolkit/include" -Isrc/runtime/sffi/cutlass_aot -Isrc/runtime/sffi/cublas_tile_aot -L"$cuda_toolkit/lib64"     "$fixture" -lcuda -lcublas -lcublasLt -ldl -o "$artifact_dir/bench"
+timeout --kill-after=5s "${SIMPLE_TILE_PERF_PTX_TIMEOUT:-20s}"     "$cuda_toolkit/bin/ptxas" -arch=sm_121 "$artifact_dir/exact.ptx" -o "$artifact_dir/exact.sm121.cubin"
+timeout --kill-after=5s "${SIMPLE_TILE_PERF_PTX_TIMEOUT:-20s}"     "$cuda_toolkit/bin/ptxas" -arch=sm_121 "$artifact_dir/retained.ptx" -o "$artifact_dir/retained.sm121.cubin"
+env -u LD_PRELOAD -u LD_AUDIT timeout --kill-after=5s 20s "$artifact_dir/bench" --host-check
+env -u LD_PRELOAD -u LD_AUDIT ldd "$artifact_dir/bench" > "$artifact_dir/linked-libraries.txt"
+awk '$1 ~ /^lib(cuda|cublas|cublasLt)\.so([.]|$)/ && $2 == "=>" && $3 ~ /^\// {print $3}'     "$artifact_dir/linked-libraries.txt" | while IFS= read -r library; do
+        sha256sum "$(realpath -- "$library")"
+    done > "$artifact_dir/cuda-libraries.sha256"
+sha256sum "$provider" "$outer" "$fixture" "$here/fixtures/cute_tensorop_driver.hpp" "$header" "$warm_header" "$here/observe_prepared_cuda_tile.gdb" "$here/run_cuda_tile_libraries.shs" "$here/prepare_cuda_tile_gemm_cublas.shs"     "$artifact_dir/bench" "$artifact_dir/exact.ptx" "$artifact_dir/exact.sm121.cubin" "$artifact_dir/retained.ptx" "$artifact_dir/retained.sm121.cubin"     > "$artifact_dir/inputs.sha256"
+printf '%s\n' "$artifact_dir/bench"

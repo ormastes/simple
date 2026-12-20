@@ -1,0 +1,512 @@
+# Shared CLI Argument Parser
+#
+# Provides declarative CLI argument parsing with automatic help generation.
+# Eliminates 280+ lines of manual argument parsing across 4+ entry points.
+#
+# Usage:
+#   val spec = cli_spec()
+#     .flag("verbose", "v", "Show detailed output")
+#     .option("output", "o", "Output file path", default: "")
+#     .positional("input", "Input file or directory")
+#   val parsed = parse_cli_args(spec, args)
+#   val verbose = parsed.flag("verbose")
+#   val output = parsed.option("output")
+
+
+# =========================================================================
+# Types
+# =========================================================================
+
+struct CliFlag:
+    long: text
+    short: text
+    description: text
+
+struct CliOption:
+    long: text
+    short: text
+    description: text
+    default: text
+    choices: [text]
+
+struct CliPositional:
+    name: text
+    description: text
+    required: bool
+
+struct CliSpec:
+    flags: [CliFlag]
+    options: [CliOption]
+    positionals: [CliPositional]
+    program_name: text
+    description: text
+
+struct ParsedArgs:
+    flag_values: Dict<text, bool>
+    option_values: Dict<text, text>
+    positional_values: [text]
+    remaining: [text]
+    # Usage errors in argument order (unknown option, missing value, value on
+    # a flag, value outside choices). Reported by validate_args.
+    errors: [text]
+
+# =========================================================================
+# Builder API
+# =========================================================================
+
+fn cli_spec() -> CliSpec:
+    """Create a new CLI specification builder.
+
+    Returns: Empty CLI specification
+    """
+    CliSpec(
+        flags: [],
+        options: [],
+        positionals: [],
+        program_name: "",
+        description: ""
+    )
+
+fn cli_spec_program(spec: CliSpec, name: text, desc: text) -> CliSpec:
+    """Set program name and description.
+
+    Args:
+        spec: CLI specification
+        name: Program name
+        desc: Program description
+
+    Returns: Updated specification
+    """
+    CliSpec(
+        flags: spec.flags,
+        options: spec.options,
+        positionals: spec.positionals,
+        program_name: name,
+        description: desc
+    )
+
+fn cli_spec_flag(spec: CliSpec, long: text, short: text, desc: text) -> CliSpec:
+    """Add a boolean flag.
+
+    Args:
+        spec: CLI specification
+        long: Long flag name (e.g., "verbose")
+        short: Short flag name (e.g., "v")
+        desc: Flag description
+
+    Returns: Updated specification
+    """
+    var new_flags = spec.flags
+    new_flags.push(CliFlag(long: long, short: short, description: desc))
+    CliSpec(
+        flags: new_flags,
+        options: spec.options,
+        positionals: spec.positionals,
+        program_name: spec.program_name,
+        description: spec.description
+    )
+
+fn cli_spec_option(spec: CliSpec, long: text, short: text, desc: text, default: text, choices: [text]) -> CliSpec:
+    """Add a value option.
+
+    Args:
+        spec: CLI specification
+        long: Long option name (e.g., "output")
+        short: Short option name (e.g., "o")
+        desc: Option description
+        default: Default value
+        choices: List of valid values (empty for no restriction)
+
+    Returns: Updated specification
+    """
+    var new_options = spec.options
+    new_options.push(CliOption(long: long, short: short, description: desc, default: default, choices: choices))
+    CliSpec(
+        flags: spec.flags,
+        options: new_options,
+        positionals: spec.positionals,
+        program_name: spec.program_name,
+        description: spec.description
+    )
+
+fn cli_spec_positional(spec: CliSpec, name: text, desc: text, required: bool) -> CliSpec:
+    """Add a positional argument.
+
+    Args:
+        spec: CLI specification
+        name: Argument name
+        desc: Argument description
+        required: Whether argument is required
+
+    Returns: Updated specification
+    """
+    var new_positionals = spec.positionals
+    new_positionals.push(CliPositional(name: name, description: desc, required: required))
+    CliSpec(
+        flags: spec.flags,
+        options: spec.options,
+        positionals: new_positionals,
+        program_name: spec.program_name,
+        description: spec.description
+    )
+
+# =========================================================================
+# Parsing
+# =========================================================================
+
+fn parse_cli_args(spec: CliSpec, args: [text]) -> ParsedArgs:
+    """Parse command-line arguments according to specification.
+
+    Follows the GNU getopt_long convention:
+      - value option: `--opt=value`, `--opt value`, `-o value`, `-ovalue`
+      - a value option with no value (last argument, or the next token is
+        itself an option) is an error; the next option is never consumed
+      - a flag takes no value: `--flag=x` is an error
+      - an unknown option is an error (and is kept in `remaining`)
+      - a value outside declared `choices` is an error (default is kept)
+      - `--` ends option parsing; later tokens are positionals
+      - `--help` / `-h` set the `help` flag unless the spec declares them
+      - repeated options: last value wins
+    Errors are collected in `errors`; `validate_args` reports the first.
+    Cost: one pass over args; each option token scans the flag/option
+    tables once by name (no per-entry allocation).
+
+    Args:
+        spec: CLI specification
+        args: Command-line arguments
+
+    Returns: Parsed arguments
+    """
+    var flag_values = {}
+    var option_values = {}
+    var positional_values: [text] = []
+    var remaining: [text] = []
+    var errors: [text] = []
+
+    # Initialize flag defaults (false)
+    for flag in spec.flags:
+        flag_values[flag.long] = false
+
+    # Initialize option defaults
+    for option in spec.options:
+        option_values[option.long] = option.default
+
+    var i = 0
+    var options_ended = false
+    while i < args.len():
+        val arg = args[i]
+        i = i + 1
+
+        if options_ended or arg == "-" or not arg.starts_with("-"):
+            positional_values.push(arg)
+            continue
+
+        if arg == "--":
+            options_ended = true
+            continue
+
+        if arg.starts_with("--"):
+            var name = arg[2:]
+            var inline_value = ""
+            var has_inline = false
+            if name.contains("="):
+                val eq_pos = name.index_of("=")
+                inline_value = name[eq_pos + 1:]
+                name = name[0:eq_pos]
+                has_inline = true
+
+            val fi = cli_find_flag(spec, long: name, short: "")
+            if fi >= 0:
+                if has_inline:
+                    errors.push("option --{name} does not take a value")
+                    remaining.push(arg)
+                else:
+                    flag_values[name] = true
+                continue
+
+            val oi = cli_find_option(spec, long: name, short: "")
+            if oi >= 0:
+                var value = inline_value
+                var have_value = has_inline
+                if not has_inline and i < args.len() and not cli_token_is_option(args[i]):
+                    value = args[i]
+                    have_value = true
+                    i = i + 1
+                if not have_value:
+                    errors.push("option --{name} requires a value")
+                elif is_valid_choice(spec.options[oi].choices, value):
+                    option_values[name] = value
+                else:
+                    errors.push(cli_choice_error(spec.options[oi], shown: "--{name}", value: value))
+                continue
+
+            if name == "help" and not has_inline:
+                flag_values["help"] = true
+                continue
+
+            errors.push("unknown option: --{name}")
+            remaining.push(arg)
+            continue
+
+        # Short form: -f, -o value, -ovalue
+        val short = arg[1:2]
+        val sfi = cli_find_flag(spec, long: "", short: short)
+        if sfi >= 0 and arg.len() == 2:
+            flag_values[spec.flags[sfi].long] = true
+            continue
+
+        val soi = cli_find_option(spec, long: "", short: short)
+        if soi >= 0:
+            val option = spec.options[soi]
+            var value = ""
+            var have_value = false
+            if arg.len() > 2:
+                value = arg[2:]
+                have_value = true
+            elif i < args.len() and not cli_token_is_option(args[i]):
+                value = args[i]
+                have_value = true
+                i = i + 1
+            if not have_value:
+                errors.push("option -{short} requires a value")
+            elif is_valid_choice(option.choices, value):
+                option_values[option.long] = value
+            else:
+                errors.push(cli_choice_error(option, shown: "-{short}", value: value))
+            continue
+
+        if arg == "-h" and sfi < 0:
+            flag_values["help"] = true
+            continue
+
+        errors.push("unknown option: {arg}")
+        remaining.push(arg)
+
+    ParsedArgs(
+        flag_values: flag_values,
+        option_values: option_values,
+        positional_values: positional_values,
+        remaining: remaining,
+        errors: errors
+    )
+
+fn cli_token_is_option(token: text) -> bool:
+    """True when `token` must not be consumed as an option value.
+
+    `-` (stdin) and negative numbers such as `-5` are values; any other
+    token starting with `-` is an option.
+    """
+    if token.len() < 2 or not token.starts_with("-"):
+        return false
+    not "0123456789".contains(token[1:2])
+
+fn cli_find_flag(spec: CliSpec, long: text, short: text) -> i64:
+    """Index of the flag matching `long` (or non-empty `short`), else -1."""
+    var idx = 0
+    for flag in spec.flags:
+        if long != "" and flag.long == long:
+            return idx
+        if short != "" and flag.short == short:
+            return idx
+        idx = idx + 1
+    -1
+
+fn cli_find_option(spec: CliSpec, long: text, short: text) -> i64:
+    """Index of the option matching `long` (or non-empty `short`), else -1."""
+    var idx = 0
+    for option in spec.options:
+        if long != "" and option.long == long:
+            return idx
+        if short != "" and option.short == short:
+            return idx
+        idx = idx + 1
+    -1
+
+fn cli_choice_error(option: CliOption, shown: text, value: text) -> text:
+    """Usage error for a value outside `option.choices`."""
+    val choices_str = option.choices.join("|")
+    "invalid value '{value}' for {shown} (choices: {choices_str})"
+
+fn is_valid_choice(choices: [text], value: text) -> bool:
+    """Check if value is in allowed choices.
+
+    Args:
+        choices: List of valid values (empty = no restriction)
+        value: Value to check
+
+    Returns: True if valid
+    """
+    if choices.len() == 0:
+        return true
+    for choice in choices:
+        if choice == value:
+            return true
+    false
+
+# =========================================================================
+# Access API
+# =========================================================================
+
+fn parsed_flag(parsed: ParsedArgs, name: text) -> bool:
+    """Get boolean flag value.
+
+    Args:
+        parsed: Parsed arguments
+        name: Flag name
+
+    Returns: Flag value (false if not set)
+    """
+    if parsed.flag_values.has(name):
+        return parsed.flag_values[name]
+    false
+
+fn parsed_option(parsed: ParsedArgs, name: text) -> text:
+    """Get option value.
+
+    Args:
+        parsed: Parsed arguments
+        name: Option name
+
+    Returns: Option value (default if not set)
+    """
+    if parsed.option_values.has(name):
+        return parsed.option_values[name]
+    ""
+
+fn parsed_positional(parsed: ParsedArgs, index: i64) -> text:
+    """Get positional argument by index.
+
+    Args:
+        parsed: Parsed arguments
+        index: Positional index (0-based)
+
+    Returns: Positional value (empty if not present)
+    """
+    if index >= 0 and index < parsed.positional_values.len():
+        return parsed.positional_values[index]
+    ""
+
+fn parsed_positionals(parsed: ParsedArgs) -> [text]:
+    """Get all positional arguments.
+
+    Args:
+        parsed: Parsed arguments
+
+    Returns: List of positional values
+    """
+    parsed.positional_values
+
+fn parsed_remaining(parsed: ParsedArgs) -> [text]:
+    """Get remaining unmatched arguments.
+
+    Args:
+        parsed: Parsed arguments
+
+    Returns: List of remaining arguments
+    """
+    parsed.remaining
+
+# =========================================================================
+# Help Generation
+# =========================================================================
+
+fn generate_help(spec: CliSpec) -> text:
+    """Generate help text from specification.
+
+    Args:
+        spec: CLI specification
+
+    Returns: Help text
+    """
+    var help = ""
+
+    # Program description
+    if spec.description != "":
+        help = "{help}{spec.description}\n\n"
+
+    # Usage
+    help = "{help}Usage:\n"
+    var usage = "  {spec.program_name}"
+    if spec.flags.len() > 0 or spec.options.len() > 0:
+        usage = "{usage} [options]"
+    for pos in spec.positionals:
+        if pos.required:
+            usage = "{usage} <{pos.name}>"
+        else:
+            usage = "{usage} [{pos.name}]"
+    help = "{help}{usage}\n\n"
+
+    # Positional arguments
+    if spec.positionals.len() > 0:
+        help = "{help}Arguments:\n"
+        for pos in spec.positionals:
+            val required_marker = if pos.required: "(required)" else: "(optional)"
+            help = "{help}  {pos.name:<20} {pos.description} {required_marker}\n"
+        help = "{help}\n"
+
+    # Flags
+    if spec.flags.len() > 0:
+        help = "{help}Flags:\n"
+        for flag in spec.flags:
+            var flag_text = "  --{flag.long}"
+            if flag.short != "":
+                flag_text = "{flag_text}, -{flag.short}"
+            help = "{help}{flag_text:<24} {flag.description}\n"
+        help = "{help}\n"
+
+    # Options
+    if spec.options.len() > 0:
+        help = "{help}Options:\n"
+        for option in spec.options:
+            var opt_text = "  --{option.long}=VALUE"
+            if option.short != "":
+                opt_text = "{opt_text}, -{option.short} VALUE"
+            help = "{help}{opt_text:<24} {option.description}"
+            if option.default != "":
+                help = "{help} (default: {option.default})"
+            if option.choices.len() > 0:
+                val choices_str = option.choices.join("|")
+                help = "{help} (choices: {choices_str})"
+            help = "{help}\n"
+        help = "{help}\n"
+
+    help
+
+fn print_help(spec: CliSpec):
+    """Print help text to stdout.
+
+    Args:
+        spec: CLI specification
+    """
+    print generate_help(spec)
+
+# =========================================================================
+# Validation
+# =========================================================================
+
+fn validate_args(spec: CliSpec, parsed: ParsedArgs) -> (bool, text):
+    """Validate parsed arguments against specification.
+
+    Args:
+        spec: CLI specification
+        parsed: Parsed arguments
+
+    Returns: (is_valid, error_message)
+    """
+    # Usage errors found while parsing (unknown option, missing value, ...)
+    if parsed.errors.len() > 0:
+        return (false, parsed.errors[0])
+
+    # Check required positionals
+    for pos in spec.positionals:
+        if pos.required:
+            val pos_index = spec.positionals.index_of(pos)
+            if pos_index >= parsed.positional_values.len():
+                return (false, "Missing required argument: {pos.name}")
+
+    (true, "")
+
+# =========================================================================
+# Exports
+# =========================================================================
+

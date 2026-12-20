@@ -1,0 +1,145 @@
+"""Bind owned Arrow schema metadata and normalized slices to ProcessingIR inputs."""
+
+use std.common.binary_io.{f64_from_bits}
+use std.common.processing.arrow_primitive_slice.{
+    ProcessingArrowPrimitiveSlice, ProcessingArrowValidity,
+    processing_arrow_materialize_u32, processing_arrow_materialize_f64_with, processing_arrow_materialize_present_f16, processing_arrow_materialize_selection_f16
+}
+use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.selection_tile_ir.{
+    ProcessingSelectionTileIr, ProcessingSelectionTilePresenceIrV2, processing_selection_tile_validate_inputs,
+    processing_selection_tile_validate_presence_v2
+}
+
+# @allow(primitive_api) These metadata fields preserve Arrow schema flags, child count and encoding markers.
+pub struct ProcessingArrowFieldSchema:
+    name: text
+    format: text
+    flags: i64
+    child_count: i64
+    has_dictionary: bool
+    has_extension: bool
+
+# @allow(primitive_api) The logical length corresponds to ArrowArray.length and the typed column extents.
+pub struct ProcessingArrowRecordBatch:
+    schema: ProcessingArrowFieldSchema
+    fields: [ProcessingArrowFieldSchema]
+    columns: [ProcessingArrowPrimitiveSlice]
+    length: i64
+    # Parent mask offset may differ from each normalized physical leaf offset.
+    validity: ProcessingArrowValidity
+
+fn _supported_flags(flags: i64) -> bool:
+    # ARROW_FLAG_NULLABLE is the only applicable flag for these types.
+    flags == 0 or flags == 2
+
+pub fn processing_arrow_record_schema_indices(schema: ProcessingArrowFieldSchema,
+        fields: [ProcessingArrowFieldSchema]) -> Result<Dict<text, i64>, text>:
+    if schema.format != "+s" or schema.has_dictionary or schema.has_extension or not _supported_flags(schema.flags):
+        return Err("arrow-record-unsupported-schema")
+    if schema.child_count != fields.len():
+        return Err("arrow-record-invalid-shape")
+    var indices: Dict<text, i64> = {}
+    for i in 0..fields.len():
+        val name = fields[i].name
+        if name == "" or indices.has(name):
+            return Err("arrow-record-ambiguous-field")
+        indices[name] = i
+    Ok(indices)
+
+fn _field_indices(batch: ProcessingArrowRecordBatch) -> Result<Dict<text, i64>, text>:
+    if batch.length < 0 or batch.fields.len() != batch.columns.len():
+        return Err("arrow-record-invalid-shape")
+    processing_arrow_record_schema_indices(batch.schema, batch.fields)
+
+fn _field_slice(batch: ProcessingArrowRecordBatch, indices: Dict<text, i64>, name: text, format: text,
+        require_present: bool) -> Result<ProcessingArrowPrimitiveSlice, text>:
+    if not indices.has(name): return Err("arrow-record-field-missing:" + name)
+    val index = indices[name]
+    val field = batch.fields[index]
+    if field.format != format or field.has_dictionary or field.has_extension or
+            field.child_count != 0 or not _supported_flags(field.flags):
+        return Err("arrow-record-field-type:" + name)
+    if require_present and (batch.schema.flags != 0 or field.flags != 0):
+        return Err("arrow-record-nullable-field:" + name)
+    val column = batch.columns[index]
+    if column.length != batch.length:
+        return Err("arrow-record-field-length:" + name)
+    if column.ancestors.len() != 0:
+        return Err("arrow-record-unbound-ancestor:" + name)
+    # This flat schema binds exactly one ancestor, the parent batch mask.
+    Ok(ProcessingArrowPrimitiveSlice(data: column.data, offset: column.offset,
+        length: column.length, validity: column.validity, ancestors: [batch.validity]))
+
+fn _materialize_u32_field(batch: ProcessingArrowRecordBatch, indices: Dict<text, i64>, name: text,
+        column: ProcessingArrowPrimitiveSlice) -> Result<ProcessingDbJoinU32Column, text>:
+    val field = batch.fields[indices[name]]
+    match processing_arrow_materialize_u32(column, field.flags == 0, batch.schema.flags == 0):
+        case Ok(values): Ok(values)
+        case Err(reason):
+            if reason == "arrow-primitive-unexpected-null": return Err("arrow-record-unexpected-null:" + name)
+            Err(reason)
+
+pub fn processing_arrow_read_u32_field(batch: ProcessingArrowRecordBatch, name: text) -> Result<ProcessingDbJoinU32Column, text>:
+    """Bind a named U32 field to the shared optional typed column."""
+    val indices = _field_indices(batch)?
+    val column = _field_slice(batch, indices, name, "I", false)?
+    _materialize_u32_field(batch, indices, name, column)
+
+# @allow(primitive_api) reason: Injects the caller's IEEE-754 f64 bit-decoder without introducing host-tier imports into common.
+pub fn processing_arrow_read_f64_field_with(batch: ProcessingArrowRecordBatch, name: text,
+        decode_f64: fn(u64) -> f64) -> Result<[f64?], text>:
+    val indices = _field_indices(batch)?
+    val column = _field_slice(batch, indices, name, "g", false)?
+    match processing_arrow_materialize_f64_with(column, batch.fields[indices[name]].flags == 0, batch.schema.flags == 0, decode_f64):
+        case Ok(values): Ok(values)
+        case Err(reason):
+            if reason == "arrow-primitive-unexpected-null": return Err("arrow-record-unexpected-null:" + name)
+            Err(reason)
+
+pub fn processing_arrow_read_f64_field(batch: ProcessingArrowRecordBatch, name: text) -> Result<[f64?], text>:
+    processing_arrow_read_f64_field_with(batch, name, f64_from_bits)
+
+# @allow(primitive_api) The range endpoints and epilogue flag bind directly to the existing scan and GEMM descriptors.
+pub fn processing_arrow_selection_tile_ir(batch: ProcessingArrowRecordBatch, key: text, operand: text,
+        minimum: u32, maximum: u32, right: [u16], relu: bool) -> Result<ProcessingSelectionTileIr, text>:
+    """Bind non-nullable U32 and binary16 fields to the same backend-switchable SelectionTile operation."""
+    val indices = _field_indices(batch)?
+    val key_slice = _field_slice(batch, indices, key, "I", true)?
+    val operand_slice = _field_slice(batch, indices, operand, "e", true)?
+    val keys = _materialize_u32_field(batch, indices, key, key_slice)?
+    val binary16 = processing_arrow_materialize_present_f16(operand_slice)?
+    val scan = ProcessingDbFilterU32Ir(values: keys.values, minimum: minimum, maximum: maximum)
+    processing_selection_tile_validate_inputs(scan, binary16)?
+    Ok(ProcessingSelectionTileIr(scan: scan, left: binary16, right: right, relu: relu))
+
+# @allow(primitive_api) Endpoints and epilogue keep their existing numeric semantics.
+pub fn processing_arrow_selection_tile_presence_ir_v2(batch: ProcessingArrowRecordBatch, key: text, operand: text,
+        minimum: u32, maximum: u32, right: [u16], relu: bool) -> Result<ProcessingSelectionTilePresenceIrV2, text>:
+    """Admit nullable keys while retaining each visible Arrow row's logical ordinal."""
+    if minimum > maximum: return Err("db-filter-range-invalid")
+    val indices = _field_indices(batch)?
+    val key_slice = _field_slice(batch, indices, key, "I", false)?
+    val operand_slice = _field_slice(batch, indices, operand, "e", false)?
+    val keys = _materialize_u32_field(batch, indices, key, key_slice)?
+    val operand_field = batch.fields[indices[operand]]
+    val left = match processing_arrow_materialize_selection_f16(operand_slice, keys.present,
+            operand_field.flags == 0, batch.schema.flags == 0):
+        case Ok(values): values
+        case Err(reason):
+            if reason == "arrow-primitive-unexpected-null":
+                return Err("arrow-record-unexpected-null:" + operand)
+            return Err(reason)
+    var frozen_right: [u16] = []
+    for value in right:
+        frozen_right.push(value)
+    val operand_presence: [bool]? = if operand_field.flags == 0: None else: Some(left.present)
+    val result = ProcessingSelectionTilePresenceIrV2(keys: keys, minimum: minimum, maximum: maximum,
+        left: left.values, right: frozen_right, relu: relu, left_present: operand_presence)
+    match processing_selection_tile_validate_presence_v2(result):
+        case Ok(_): Ok(result)
+        case Err(reason):
+            if reason == "selection-tile-selection-operand-null":
+                return Err("arrow-record-selection-operand-null:" + operand)
+            Err(reason)

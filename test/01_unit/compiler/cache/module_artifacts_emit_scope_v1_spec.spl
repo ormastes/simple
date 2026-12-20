@@ -1,0 +1,95 @@
+# Purpose: the `.tldr` companion emit releases its throwaway parse.
+# _module_artifacts_emit_impl_v1 runs a second parse_full_frontend per module
+# (BuildCache record -> macro RR refresh). Unscoped, nothing reclaimed it:
+# ~12 MB of live heap per module in native-build
+# (doc/08_tracking/bug/native_build_worker_rss_growth_tip_builder_2026-12-07.md).
+# The emit now owns a transient scope around the parse and the projection,
+# promotes the process-lived owners it grew, and ends the scope.
+# Pinned here: the scoped branch is taken; it writes the same bytes as the
+# unscoped reference; a later emit is not poisoned by an earlier one; under a
+# foreign live scope the emit falls back and leaves that scope untouched.
+
+use std.spec.*
+use std.io_runtime.{file_write, file_read, file_exists}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use compiler.driver.cache.module_artifacts_v1.{module_artifacts_reemit_v1,
+    module_tldr_companion_path_v1, module_artifacts_emit_scoped_count_v1,
+    module_artifacts_emit_unscoped_count_v1,
+    module_artifacts_emit_driver_hold_begin_v1, module_artifacts_emit_driver_hold_end_v1}
+
+val DIR = "build/test_tmp/module_artifacts_emit_scope_v1"
+val ROOT = "build/test_tmp/module_artifacts_emit_scope_v1/tldr"
+val A_SRC = "macro double(x: Int) -> (returns result: Int):\n    emit result:\n        x + x\n\nfn user() -> i64:\n    double!(21)\n"
+val B_SRC = "struct Point:\n    x: i64\n    y: i64\n\nfn norm(p: Point) -> i64:\n    p.x * p.x + p.y * p.y\n"
+
+fn companion_bytes(name: text) -> text:
+    val path = module_tldr_companion_path_v1(ROOT, DIR + "/" + name)
+    if not file_exists(path): return ""
+    file_read(path)
+
+describe "module artifact emit transient scope":
+    it "takes the scoped branch with no live scope and leaves none behind":
+        expect(dir_create_all(DIR)).to_equal(true)
+        expect(file_write(DIR + "/a.spl", A_SRC)).to_equal(true)
+        val scoped_before = module_artifacts_emit_scoped_count_v1()
+        val unscoped_before = module_artifacts_emit_unscoped_count_v1()
+        expect(module_artifacts_reemit_v1(DIR + "/a.spl", ROOT)).to_equal("")
+        expect(module_artifacts_emit_scoped_count_v1()).to_equal(scoped_before + 1)
+        expect(module_artifacts_emit_unscoped_count_v1()).to_equal(unscoped_before)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(companion_bytes("a.spl") != "").to_equal(true)
+
+    it "a later scoped emit is not poisoned by an earlier one":
+        expect(file_write(DIR + "/b.spl", B_SRC)).to_equal(true)
+        expect(module_artifacts_reemit_v1(DIR + "/a.spl", ROOT)).to_equal("")
+        val a_first = companion_bytes("a.spl")
+        expect(module_artifacts_reemit_v1(DIR + "/b.spl", ROOT)).to_equal("")
+        val b_first = companion_bytes("b.spl")
+        expect(module_artifacts_reemit_v1(DIR + "/a.spl", ROOT)).to_equal("")
+        expect(module_artifacts_reemit_v1(DIR + "/b.spl", ROOT)).to_equal("")
+        expect(b_first != "").to_equal(true)
+        expect(companion_bytes("a.spl")).to_equal(a_first)
+        expect(companion_bytes("b.spl")).to_equal(b_first)
+
+    # A live driver (mid-AOT, e.g. BuildCache.update_entry under a bound .tldr
+    # root) owns frontend pools the scoped branch would reset; the emit must
+    # take the unscoped path, and the hold must not be sticky.
+    it "takes the unscoped path while a live driver holds the frontend":
+        val reference = companion_bytes("a.spl")
+        val scoped_before = module_artifacts_emit_scoped_count_v1()
+        val unscoped_before = module_artifacts_emit_unscoped_count_v1()
+        module_artifacts_emit_driver_hold_begin_v1()
+        val held = module_artifacts_reemit_v1(DIR + "/a.spl", ROOT)
+        module_artifacts_emit_driver_hold_end_v1()
+        expect(held).to_equal("")
+        expect(module_artifacts_emit_scoped_count_v1()).to_equal(scoped_before)
+        expect(module_artifacts_emit_unscoped_count_v1()).to_equal(unscoped_before + 1)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(companion_bytes("a.spl")).to_equal(reference)
+        expect(module_artifacts_reemit_v1(DIR + "/a.spl", ROOT)).to_equal("")
+        expect(module_artifacts_emit_scoped_count_v1()).to_equal(scoped_before + 1)
+        expect(module_artifacts_emit_unscoped_count_v1()).to_equal(unscoped_before + 1)
+
+    # Last on purpose: the fallback's allocations belong to the foreign scope,
+    # which this example ends.
+    it "falls back under a foreign live scope with identical bytes":
+        val scoped_reference = companion_bytes("a.spl")
+        val scoped_before = module_artifacts_emit_scoped_count_v1()
+        val unscoped_before = module_artifacts_emit_unscoped_count_v1()
+        expect(transient_scope_begin()).to_equal(true)
+        val emitted = module_artifacts_reemit_v1(DIR + "/a.spl", ROOT)
+        # Only scalars are kept while the foreign scope is live.
+        val ok = emitted == ""
+        val same_bytes = companion_bytes("a.spl") == scoped_reference
+        val still_active = transient_array_scope_state_v1() == 1
+        val scoped_after = module_artifacts_emit_scoped_count_v1()
+        val unscoped_after = module_artifacts_emit_unscoped_count_v1()
+        val ended = transient_scope_end()
+        expect(ok).to_equal(true)
+        expect(same_bytes).to_equal(true)
+        expect(still_active).to_equal(true)
+        expect(scoped_after).to_equal(scoped_before)
+        expect(unscoped_after).to_equal(unscoped_before + 1)
+        expect(ended).to_equal(true)

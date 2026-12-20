@@ -1,0 +1,1112 @@
+name: Repo Hygiene Gate
+
+on:
+  push:
+    branches: [main, master, develop, release_windows, release_phase3, 'release/**']
+  # pull_request removed 2026-09-27: the required job moved to
+  # required-gates.yml; these advisory jobs no longer run per PR.
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chromium-oracle-builder-contract:
+    name: Chromium Oracle Builder Admission Contract
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # Exercise refusal paths with no admitted compiler or output artifact.
+      # The contract's receipt fixtures target the native arm64 macOS host.
+      - name: Check Chromium oracle builder admission and no-clobber contract
+        env:
+          CHROMIUM_ORACLE_BUILDER: scripts/check/build-chromium-primitive-oracle.shs
+        run: sh test/01_unit/scripts/chromium_primitive_oracle_builder_contract_test.shs
+
+  # File-type hygiene content gate (forbidden .py/.sh, secrets, naming, staged
+  # root-guard). Kept in its own job: it is currently RED on pre-existing debt
+  # (tracked .py/.sh files that predate this workflow), so it must not gate the
+  # green idiom/structural ratchets below — a shared job would mask their
+  # per-gate pass/fail signal. Fixing that debt is a separate task.
+  repo-hygiene:
+    name: Repo Hygiene Regression Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify numbered artifact discovery and error handling
+        run: sh test/fixtures/check/numbered_artifact_inputs.shs
+
+      - name: Verify historical fingerprints in clean checkouts
+        run: sh test/fixtures/check/hygiene_warning_checkout.shs
+
+      - name: Verify guard opt-out fail-closed controls
+        run: sh test/01_unit/scripts/guard_optout_fail_closed_test.shs
+
+      - name: Verify Wave 4 opt-out burn-down guard controls
+        run: sh test/01_unit/scripts/guard_optout_wave4_batch_test.shs
+
+      - name: Repo hygiene regression gate
+        run: |
+          sh scripts/check/check-repo-hygiene.shs
+
+  protected-bootstrap-scripts:
+    name: Protected Bootstrap Scripts & Path-Alive Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xxhsum for .csm seal verification
+        run: |
+          command -v xxhsum >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends xxhash)
+          xxhsum -V
+
+      - name: Verify protected bootstrap scripts and path-alive superset matrix
+        run: |
+          sh scripts/check/fast-verify-bootstrap-scripts.shs --selftest
+          sh scripts/check/fast-verify-bootstrap-scripts.shs
+          sh scripts/check/check-bootstrap-path-matrix-all.shs
+          sh scripts/check/check-bootstrap-unified-scripts-contract.shs --selftest
+          sh scripts/check/check-bootstrap-unified-scripts-contract.shs --require-unit-suites
+          sh scripts/check/check-bootstrap-three-script-allowlist.shs
+          sh scripts/check/check-slim-core-acceptance.shs --selftest
+
+  # The extended lane (job `code-idiom-gates`, "Code Idiom & Structural Ratchet
+  # Gates (extended)") moved to .github/workflows/code-idiom-gates.yml on
+  # 2026-09-24 so its receipt skip decision runs from BASE under
+  # pull_request_target. See that file's header.
+
+  advisory-gates:
+    name: Advisory Gates (honestly RED, not yet blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      # fetch-depth: 0 -- the dropped-declaration gate below needs a real
+      # merge-base against origin/main, which a shallow clone cannot compute.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The merged view needs the legacy database and every shard.
+      - name: Report open bugs without active TODOs
+        continue-on-error: true
+        shell: sh
+        run: timeout 90 sh scripts/check/check-open-bug-todos.shs
+
+      # Dropped-declaration gate (the mechanical form of the "diff BOTH
+      # directions before overwriting" rule in .claude/rules/vcs.md).
+      #
+      # Repairing a merge clobber means restoring a file from an older
+      # revision, and an older revision can legitimately lack work the current
+      # tree added. This guard fails closed when a restore silently drops a
+      # top-level declaration the base had. It caught 4 dropped cpio helpers
+      # during the B1 restore.
+      #
+      # ADVISORY, deliberately, and this is the honest classification rather
+      # than a way to dodge a red:
+      #   * By contract it exits 2 ("ERROR — nothing was checked") when no .spl
+      #     file changed against the base -- true of most pushes -- so as a
+      #     blocking gate it would fail builds for having nothing to say.
+      #   * It compares the WORKING COPY against a base, so on any PR that
+      #     legitimately DELETES a declaration it reports FAIL. That is correct
+      #     for a restore review and wrong for a merge gate.
+      # It is a restore-time reviewer's guard. Running it here publishes its
+      # verdict on every PR without turning a legitimate deletion into a
+      # blocked merge. The guard itself is UNCHANGED and is not opted out.
+      # Base is the merge-base, not origin/main directly: a plain diff against
+      # origin/main reports every declaration the branch is merely BEHIND on as
+      # a "drop" (measured: 18 such false positives at 91b6b9f28dd).
+      - name: Dropped-declaration gate (advisory; ERRORs by contract when nothing changed)
+        if: ${{ !cancelled() }}
+        run: |
+          git fetch --no-tags origin main || true
+          base=$(git merge-base origin/main HEAD 2>/dev/null || echo HEAD)
+          echo "base=$base"
+          sh scripts/check/check-no-decls-dropped.shs "$base"
+
+      # Test-summary reconciliation.
+      #
+      # doc/08_tracking/test/test_result.md was found reading Total 770 /
+      # Passed 0 / Failed 0 -- a tracker that knows about 770 tests and holds a
+      # verdict for none of them, published as if it were a report. Every other
+      # guard was green over it because they all check trees, ranges or source;
+      # none of them ever read the numbers.
+      #
+      # ADVISORY because it is RED right now, on exactly that incident:
+      # measured 2026-08-23 at origin/main it reports
+      #   FAIL — 9 metric(s) checked: 770 test(s) recorded, 0 with a verdict.
+      # Needs nothing but grep and runs in milliseconds. Promote to blocking in
+      # code-idiom-gates once the summary reconciles.
+      - name: Test-summary reconciliation gate (advisory, currently RED)
+        if: ${{ !cancelled() }}
+        run: |
+          sh scripts/check/check-test-summary-reconciles.shs
+
+      # ---------------------------------------------------------------------
+      # Modern SSpec conversions must not be clobbered back to the legacy
+      # `fn test_*` + print("PASS") shape.
+      #
+      # On 2026-08-24 three specs in the smux/LLM Caret lane were found
+      # reverted while .spipe/smux_caret_sspec_quality/state.md still recorded
+      # every AC as DONE. smux_system_spec.spl was RED under the zero-examples
+      # gate (executed=0, dropped=1) for weeks.
+      #
+      # The lane already owned a deep executable check that detected all three
+      # correctly — nothing ever ran it. That is the entire defect, and it is
+      # why this belongs in CI rather than in another local script: the verdict
+      # existed and no one read it. This gate is static (no Simple runner, no
+      # bootstrap), so it costs a grep pass on a bare checkout.
+      # See doc/09_report/caret_smux_slang_agent_manager_gap_audit_2026-08-24.md
+      # ---------------------------------------------------------------------
+
+      # ---------------------------------------------------------------------
+      # Guards that existed but nothing invoked (2026-08-30).
+      #
+      # check-guard-wiring.shs reported 191 unwired guards. Triage of every one
+      # (reading the script, not guessing from its name) split them into: 14
+      # sourced helper libraries under scripts/check/lib/ that are not guards at
+      # all and are now excluded by the enumerator; 74 that genuinely cannot run
+      # on a hosted runner, each given a written opt-out reason; 11 that could
+      # not be honestly classified and are baselined pending classification; and
+      # the 92 below, which need nothing but a checkout and standard host tools.
+      #
+      # Judging by name would have been wrong in BOTH directions: several
+      # QEMU-named guards boot no VM (check-arm64-qemu-nonce-slot.shs merely
+      # compiles a C fixture with cc), while several innocuous *-policy gates
+      # need an admitted Stage-3 compiler. The real discriminator is whether a
+      # guard sources lib/bootstrap-stage3-provenance.shs or invokes
+      # $SIMPLE_BIN/native-build. clang, nm, readelf, objdump and llvm-cov are
+      # all available here and are NOT blockers.
+      #
+      # This step runs them for real and fails if any fail. It lives in the
+      # advisory job, which is not a required check, so a red here reports the
+      # truth without blocking a merge -- these guards have never run in CI and
+      # some are expected to be honestly red. Promote to code-idiom-gates
+      # individually as each goes green.
+      # ---------------------------------------------------------------------
+      - name: Newly wired guards (advisory, first CI run)
+        if: ${{ !cancelled() }}
+        run: |
+          set -u
+          # ripgrep and lld are absent from the hosted runner image (first CI
+          # run: "rg: not found", "ld.lld: not found" -> rc=127 for 3 guards).
+          # They are one apt line, so install them and keep those guards
+          # gating rather than writing opt-out lines for them. Non-fatal: if
+          # this fails the guards still report their own rc=127 loudly.
+          sudo apt-get update -qq >/dev/null 2>&1 || true
+          sudo apt-get install -y -qq ripgrep lld clang libssl-dev pkg-config >/dev/null 2>&1 || true
+          command -v ld.lld >/dev/null 2>&1 || ln -sf "$(command -v lld 2>/dev/null || echo /bin/false)" /usr/local/bin/ld.lld 2>/dev/null || true
+          failed=0
+          ran=0
+          # Resolve a guard by BASENAME to its actual tracked path. The old
+          # helper hardcoded "scripts/check/$1", duplicating the location at
+          # every call site, so a guard living anywhere else (e.g.
+          # scripts/audit/) was mis-wired by construction and surfaced as an
+          # indistinguishable rc=2 "cannot open". Resolution is over
+          # `git ls-files` so an untracked stray cannot satisfy a wiring claim.
+          # A name that resolves to nothing, or to more than one path, is a
+          # WIRING ERROR reported as such -- never as a guard that ran and
+          # failed. A name containing "/" is taken as an explicit repo-relative
+          # path; that is reserved for disambiguating a basename that really
+          # does exist in two directories as two DIFFERENT scripts.
+          guard_index=$(git ls-files 'scripts/*' | grep -E '\.shs$' || true)
+          resolve_guard() {
+            printf '%s\n' "$guard_index" | awk -v n="$1" -F/ '$NF == n'
+          }
+          run_guard() {
+            name=$1
+            shift
+            ran=$((ran + 1))
+            printf '\n--- %s ---\n' "$name"
+            case $name in
+              */*) matches=$name
+                   [ -f "$matches" ] || matches= ;;
+              *)   matches=$(resolve_guard "$name") ;;
+            esac
+            count=$(printf '%s' "$matches" | grep -c . || true)
+            if [ "$count" -eq 0 ]; then
+              echo "  [WIRING ERROR] wiring error: no such guard $name"
+              failed=$((failed + 1))
+              return
+            fi
+            if [ "$count" -gt 1 ]; then
+              echo "  [WIRING ERROR] wiring error: ambiguous guard $name: $(printf '%s' "$matches" | tr '\n' ' ')"
+              failed=$((failed + 1))
+              return
+            fi
+            if timeout 300 sh "$matches" "$@"; then
+              echo "  [ok] $name"
+            else
+              rc=$?
+              echo "  [FAIL rc=$rc] $name"
+              failed=$((failed + 1))
+            fi
+          }
+          run_guard check-arm32-fsexec-loan-v16.shs
+          run_guard check-arm32-qemu-real-exec-markers.shs
+          run_guard check-arm32-real-fsexec-wiring-v16.shs
+          run_guard check-arm32-supervisor-resume-v16.shs
+          run_guard check-arm64-blocking-user-entry-assembly.shs
+          run_guard check-bootstrap-stage3-receipt-autowire.shs
+          run_guard check-arm64-elf-map-owner.shs
+          run_guard check-arm64-fault-operands.shs
+          run_guard check-arm64-fsexec-probe-abi.shs
+          run_guard check-arm64-handoff-preflight-receipt.shs
+          run_guard check-arm64-image-map-receipt.shs
+          run_guard check-arm64-qemu-nonce-slot.shs
+          run_guard check-arm64-svc-translation-window.shs
+          run_guard check-smf-compile-degrade.shs
+          run_guard check-arm64-user-as-owner.shs
+          run_guard check-arm64-user-trampoline-alignment.shs
+          run_guard check-arm64-virtio-input-preflight.shs
+          run_guard check-docker-memory-cap.shs
+          run_guard convert-riscv-vivado-reports.shs --self-test
+          run_guard check-expect-footgun.shs
+          run_guard test/fixtures/check/docker_memory_cap.shs
+          run_guard check-gpu-provider-abi-lifetime-v1.shs
+          run_guard check-vector-bitmap-x86-avx512.shs
+          run_guard check-arm-fs-route-receipt.shs
+          run_guard check-bootstrap-link-libraries-capability.shs
+          run_guard check-bootstrap-resume-stage3-progress.shs
+          run_guard check-bootstrap-stage3-memory-admission.shs
+          run_guard check-stage3-headroom-split.shs
+          # Wired 2026-09-03 (guard-wiring ratchet, 8 NEW orphans triaged by
+          # READING each script and RUNNING it in a detached worktree at
+          # origin/main). Pure grep/awk over C source; verified locally:
+          # "PASS - 6 definition(s) checked, every bump-allocator NULL path
+          # reports exhaustion ...". No compiler, QEMU, GPU or board needed.
+          run_guard check-bump-heap-exhaustion-reported.shs
+          run_guard check-collect-sosix-qemu-evidence.shs
+          run_guard check-cortex-m-access-policy-source-contract.shs
+          run_guard check-cosmos-ftl-nfc-backend-policy-source-c.shs
+          run_guard check-cosmos-ftl-policy-source-c.shs
+          run_guard check-cosmos-nfc-ecc-bridge-coverage.shs
+          run_guard egl-host-capability-ledger.shs
+          run_guard check-cosmos-nfc-ecc-link-wiring.shs
+          run_guard check-critical-alloc-closure-source-contract.shs
+          run_guard check-doc06-spec-layout-migration.shs
+          run_guard test/fixtures/check/doc_inventory.shs
+          run_guard check-driver-entry-closure-set-mutation.shs
+          run_guard check-entry-closure-relative-dedup.shs
+          run_guard check-entry-closure-streaming-lines-memory.shs
+          run_guard check-env-runtime-abi.shs
+          run_guard check-focused-failed-shard-harness.shs
+          run_guard check-freebsd-llvm-23-1-provider-contract.shs
+          run_guard check-freestanding-packed-auth-storage.shs
+          run_guard check-freestanding-value-registry-v1.shs
+          run_guard check-gpu-provider-dynload-registry.shs
+          run_guard check-gpu-provider-unload-load-race.shs
+          # Pure /usr/bin/grep census over tracked guard scripts; verified
+          # locally: "PASS - 71 file(s) checked, 0 hardcoded".
+          run_guard check-guard-binary-injectable.shs
+          # Runs the --selftest of three sibling guards and asserts none of
+          # them moves the invoking repo's HEAD or status. SKIP_EXPENSIVE=1
+          # excludes check-seed-builds-push.shs, whose selftest compiles cargo
+          # fixtures (minutes); the guard refuses to count a skipped script as
+          # checked, so the verdict stays non-vacuous. Verified locally with
+          # that env: "PASS - 2 guard(s) checked, 0 mutated the invoking
+          # repo's HEAD or status". Set/unset around the call rather than as a
+          # command prefix so the value cannot leak into later run_guard rows.
+          SKIP_EXPENSIVE=1
+          export SKIP_EXPENSIVE
+          run_guard check-guard-selftest-repo-isolation.shs
+          unset SKIP_EXPENSIVE
+          run_guard check-guard-selftests-isolated.shs
+          # Exercise the decision and normalization controls only. CI must
+          # neither watch the remote continuously nor restage files.
+          run_guard watch-origin-tree-health.shs --selftest
+          run_guard normalize-line-endings-precommit.shs --selftest
+          run_guard check-hal-device-provider-parity-v1.shs
+          run_guard check-hal-process-socket-lifecycle-v4.shs
+          run_guard check-hal-provider-launcher-v1.shs
+          run_guard check-hal-provider-workers-v1.shs
+          run_guard check-hal-pure-worker-noalloc-source.shs
+          run_guard check-hal-runtime-buffer-dispatch-v3.shs
+          run_guard check-hal-sealed-buffer-v3.shs
+          run_guard check-hal-sealed-clock-v2.shs
+          run_guard check-hosted-confined-file.shs
+          run_guard check-llvm-23-1-provider-builder-contract.shs
+          run_guard check-llvm-cross-preflight-order.shs
+          run_guard check-mcdc-aspect-object-converter.shs
+          run_guard check-mcdc-native-runtime-perf.shs
+          run_guard check-native-build-focused-entry-scope.shs
+          run_guard check-native-build-shard-admission.shs
+          # Pure filesystem scan (no compiler, no runtime). Measured 2026-09-06
+          # on this aarch64 host at load ~39: scan alone 1.3s wall / 0.55s user
+          # over 16319 files; with --selftest 12.3s wall / 0.71s user (the
+          # selftest builds and rescans six fixture trees, so it is I/O-bound).
+          # Recomputes `module_prefix_from_path` (common_backend.rs:2929) over
+          # every .spl under src/ and fails when two distinct physical paths
+          # sanitise to one native module name -- the defect that broke EVERY
+          # whole-project `native-build` on 2026-09-06 and was found by a human
+          # running a build, not by any gate. Honestly RED at wiring time:
+          # "FAIL - 16319 checked, 99 collision(s)", the resurrected
+          # src/app/llm_caret/claude_full hyphen/underscore duplicate tree, which
+          # is still present at origin/main. This job is continue-on-error
+          # precisely so an honestly-red guard reports instead of blocking;
+          # deleting one side of those 99 pairs belongs to the owner of src/app,
+          # and there is deliberately NO baseline/allowlist flag here -- a
+          # colliding tree is unbuildable, not debt to be carried.
+          run_guard check-native-module-name-collision.shs --selftest
+          # Pure text scan (no compiler, no runtime). Wired here rather than
+          # opted out because it CAN run on a hosted runner -- it is red for a
+          # REAL finding, not an environment gap: "FAIL - 48991 file(s)
+          # examined, 1729 offender file(s), 6642 hit(s); no baseline exists
+          # (run --generate-baseline once, reviewed)". This job is
+          # continue-on-error precisely so an honestly-red guard reports
+          # instead of blocking; generating that baseline needs a reviewed
+          # pass by an owner and is NOT done here.
+          run_guard check-no-stale-snapshot-rewind.shs --selftest
+          run_guard check-no-windows-style-paths.shs
+          run_guard check-bootstrap-jobs-memory-clamp.shs
+          run_guard check-package-index-cold-init-self-heal.shs
+          # Report omitted authority fields in ParserModule construction before native bootstrap.
+          run_guard check-parser-module-authority-args-explicit.shs
+          run_guard check-pg-dispatch-port-prototype.shs
+          run_guard check-pg-scalar-adapter-contract.shs
+          run_guard check-pg-scalar-port-readiness.shs
+          run_guard check-pg-worker-scalar-descriptor.shs
+          run_guard check-prepare-sosix-qemu-linux-diagnostic-blocked-bundles.shs
+          run_guard check-release-perf-baseline.shs --self-test
+          run_guard check-release-version-consistency.shs
+          run_guard check-removed-trees-absent.shs
+          run_guard check-wffi-try-call-i64-out-zero-alloc.shs
+          run_guard check-rt-clear-receiver-dispatch.shs --selftest
+          run_guard test/01_unit/runtime/harness_live_dependency_test.shs
+          run_guard check-run-simpleos-qemu-guest-evidence.shs
+          run_guard check-runtime-simd-utf8-native.shs
+          run_guard check-runtime-simd-search-native.shs
+          run_guard check-dyncall-3-host.shs
+          run_guard check-rust-bootstrap-llvm-isolation.shs
+          run_guard check-rv32-privilege-transition-abi.shs
+          run_guard check-rv32-real-fs-exec-trap.shs
+          run_guard check-rv32-token-auth-registry.shs
+          run_guard check-rv32-token-siphash-owner.shs
+          run_guard check-rv64-real-fs-exec-wiring.shs
+          run_guard check-simple-freebsd-media.shs
+          run_guard check-prepare-qemu-nonce-media.shs
+          run_guard check-simpleos-arm64-fs-exec-elf.shs
+          run_guard check-simpleos-arm64-llvm23-provider-contract.shs
+          run_guard check-simpleos-posix-ext-positioned-io.shs
+          run_guard check-simpleos-x86-32-user-elf.shs
+          run_guard check-simple-qemu-host-admission.shs
+          run_guard check-simple-qemu-settings.shs
+          run_guard check-sosix-fs-registered-buffer-client-v1.shs
+          run_guard check-sosix-positioned-token-owner.shs
+          run_guard check-sosix-qemu-native-pass-powershell-parity.shs
+          run_guard test/01_unit/scripts/spec_vacuity_scope_test.shs
+          run_guard check-spec-vacuity.shs
+          run_guard check-streaming-source-owner-reclaim-model.shs
+          run_guard check-thread-unsafe-bootstrap-boundaries.shs
+          run_guard check-simpleos-guest-fs-ls-contract.shs --self-test
+          run_guard mcdc-hal-migration-gate.shs --self-test
+          run_guard check-typed-text-bootstrap-provider.shs
+          run_guard check-unsafe-capability-metadata-ownership.shs
+          run_guard check-web-server-request-port-evidence.shs
+          run_guard check-web-tls-hosted-abi-provider.shs
+          run_guard check-x86-32-packed-token-publication.shs
+          run_guard check-x86-64-qemu-nonce-slot.shs
+          run_guard check-hw-ir-no-duplicate-literals.shs
+          run_guard check-hw-ir-register-header-identity.shs
+          run_guard check-hwir-ecc-offload-equivalence.shs
+          run_guard check-nvme-layer-dependencies.shs
+          run_guard check-nvme-profile-core-untouched.shs --selftest-only
+          run_guard check-nvme-spec-coverage.shs
+          run_guard check-typed-address-algebra.shs
+          # Ambiguous basename: scripts/audit/ and scripts/check/ hold two
+          # DIFFERENT scripts of this name. Pinned to the one the first CI
+          # run actually executed (rc=1, a genuine finding).
+          run_guard scripts/check/rt-unused-declaration-census.shs
+          run_guard sffi-provider-admission-handoff-contract.shs
+          run_guard test-mcdc-performance-gate.shs
+          run_guard test-riscv-hal-migration-evidence-contract.shs
+          # Wired 2026-09-01 to clear check-guard-wiring's NEW-unwired list.
+          # All six are static, source-only checks (no QEMU, no built artifact,
+          # no bootstrapped compiler) and each was run by hand first:
+          #   check-freestanding-byte-array-slot-tags  PASS — 9 definition(s) checked, 0 untagged
+          #   check-freestanding-dict-arms-...         PASS — 6 definition(s) checked, 0 missing a dict arm
+          #   check-freestanding-dict-write-path       PASS — 3 runtime(s) checked, 0 with a broken dict write path
+          #   check-freestanding-rt-value-int-tags     PASS — 5 definition(s) checked, 0 untagged
+          #   check-prepush-no-recursion               PASS — 3 fixture(s) checked, 0 recursion
+          #   check-script-non-vacuity                 PASS — 1078 script(s) checked, 0 new, 0 stale
+          # They land in the ADVISORY job, not code-idiom-gates, because that
+          # job is a required check and none of the six has a CI green on
+          # record yet. Promote each into code-idiom-gates once it is observed
+          # green here -- that is this job's documented purpose.
+          run_guard check-freestanding-byte-array-slot-tags.shs
+          run_guard check-freestanding-dict-arms-in-every-definition.shs
+          run_guard check-freestanding-dict-write-path.shs
+          run_guard check-freestanding-rt-value-int-tags.shs
+          run_guard check-prepush-no-recursion.shs
+          run_guard check-script-non-vacuity.shs
+          # -------------------------------------------------------------------
+          # Wired 2026-09-12 (guard-wiring ratchet, agent K). 116 guards that
+          # were added to scripts/check|audit since 2026-08-15 and sat in
+          # guard_wiring_unwired_baseline.txt -- listed as known unwired debt
+          # with no reason, i.e. "someone forgot", not "deliberately not a
+          # gate". Triage was MEASURED, not inferred, in a detached worktree at
+          # 28a96c436b9 (aarch64 host):
+          #   1. 560 baselined-and-new basenames enumerated;
+          #   2. 167 dropped as host-bound (their text names bin/simple,
+          #      $SIMPLE_BIN, native-build, bootstrap-stage3-provenance, QEMU,
+          #      chrome/electron/playwright, vulkan/cuda/nvidia, cargo
+          #      build|test|run, ssh, fpga/vivado/openocd, docker or sudo --
+          #      none of which this runner has; the dominant blocker is still
+          #      the absence of an admitted Stage-3/4 pure-Simple compiler);
+          #   3. the remaining 393 were RUN here under `timeout 70`, and only
+          #      the 169 that exited 0 were considered further;
+          #   4. 7 held back for a named host dependency (node, gh, llvm-config,
+          #      python3, cargo) or because the guard MUTATES the tree it
+          #      judges (one writes into .spipe/scv-migration/ as a side
+          #      effect of being run);
+          #   5. 46 more held back as VACUOUS: 44 exit 0 having printed nothing
+          #      at all, one prints "BLOCKED:" and still exits 0, and one
+          #      emits 2.4 MB of raw census. An rc=0 with no
+          #      verdict line is exactly the false assurance this program
+          #      exists to kill -- wiring one would let the ratchet count it as
+          #      enforced while it enforces nothing. They stay baselined.
+          # The 116 below each exited 0 AND printed a real verdict (`PASS -- n
+          # ... checked`, `<name> audit: PASS`, or `<name>_status=pass`). Summed
+          # wall here is ~60 s for all 116, so they are cheap even run serially.
+          # The 220 candidates that are honestly RED (193 rc=1) or vacuous
+          # ERROR (25 rc=2) are NOT wired and NOT opted out: they are not
+          # host-bound, so an opt-out line would be a false statement in a file
+          # whose whole value is that its statements are true. They keep their
+          # baseline rows until each gets an owner.
+          # Like the 2026-09-01 block above, these land in the ADVISORY job:
+          # none has a CI green on record yet. Promote individually into
+          # code-idiom-gates as each is observed green here.
+          # -------------------------------------------------------------------
+          run_guard artifact-manifest-admission-contract.shs
+          run_guard check-vulkan-compute-real.shs
+          run_guard ast-sffi-authority.shs
+          run_guard ast-sffi-owner.shs
+          run_guard binary-file-sffi-authority.shs
+          run_guard async-providerless-sffi-authority.shs
+          run_guard audio-manager-sffi-authority.shs
+          run_guard audio-sffi-authority.shs
+          run_guard audio-sffi-contracts.shs
+          run_guard bootstrap-alloc-sffi-contracts.shs
+          run_guard bootstrap-shell-sffi-contracts.shs
+          run_guard bootstrap-synchronization-sffi-contracts.shs
+          run_guard reseal-sdn-crc32.shs
+          run_guard channel-sffi-authority.shs
+          run_guard check-baremetal-mmio-sffi-owner.shs
+          run_guard check-config-parser-float-profile-parity.shs
+          run_guard check-doctest-manifest-staleness.shs
+          run_guard check-windows-llvm-prefix-diagnostic.shs
+          run_guard check-fix-not-silently-reverted.shs
+          run_guard check-flat-ast-codec-complete.shs
+          run_guard check-fork-capture-complete.shs
+          run_guard check-heap-ref-wellformed-accepts-class-refs.shs
+          run_guard check-kill-monitor-cpu-sampling.shs
+          run_guard check-md-fence-wellformed.shs
+          run_guard check-metal-provider-dynload-registry.shs
+          run_guard check-no-phantom-field-push.shs
+          run_guard check-sffi-exact-fd-dlopen.shs
+          run_guard check-bootstrap-stage3-package-index-cold-init.shs
+          run_guard check-bootstrap-stage3-scv-cold-init-passthrough.shs
+          run_guard check-stage3-diagnostic-env-passthrough.shs
+          run_guard check-starfive-nvme-storage.shs
+          run_guard check-symbol-define-visibility-arg.shs
+          run_guard check-up-squared-apl-dci.shs
+          run_guard check-volatile-mmio-sffi-authority.shs
+          run_guard check-wffi-checked-admission.shs
+          run_guard check-wffi-i64-checked-c.shs
+          run_guard cli-sffi-owner.shs
+          run_guard compat-loader-raw-ptr-authority.shs
+          run_guard compiler-minimal-sffi-contracts.shs
+          run_guard compression-sffi-contracts.shs
+          run_guard compress-sffi-authority.shs
+          run_guard counterpart-abi-sffi-authority.shs
+          run_guard cranelift-sffi-fail-closed.shs
+          run_guard curve25519-dh-sffi-authority.shs
+          run_guard debug-sffi-authority.shs
+          run_guard debug-sffi-owner.shs
+          run_guard direct-fat32-boot-sffi-authority.shs
+          run_guard dynamic-sffi-typed-admission.shs
+          run_guard editor-sdl-sffi-contract.shs
+          run_guard error-sffi-owner-authority.shs
+          run_guard fast-db-sffi-contracts.shs
+          run_guard ftp-sffi-authority.shs
+          run_guard ftp-sffi-contracts.shs
+          run_guard game2d-winit-contract.shs
+          run_guard glfw-sffi-contract.shs
+          run_guard graphics2d-lyon-sffi-authority.shs
+          run_guard gui-renderer-sffi-authority.shs
+          run_guard hir-lowering-helpers-sffi-authority.shs
+          run_guard hosted-winit-sffi-owner.shs
+          run_guard check-bug-status-consistency.shs
+          run_guard host-gpu-event-queue-sffi-authority.shs
+          run_guard http-sffi-contracts.shs
+          run_guard intel-engine2d-sffi-owner-authority.shs
+          run_guard interpreter-crypto-sffi-fail-closed.shs
+          run_guard interpreter-hook-provider-authority.shs
+          run_guard interpreter-memory-attribution-sffi-contract.shs
+          run_guard interpreter-memory-profile-sffi-contract.shs
+          run_guard io-driver-sffi-fail-closed.shs
+          run_guard io-file-sffi-fail-closed.shs
+          run_guard jit-native-sffi-fail-closed.shs
+          run_guard check-stdlib-variant-probe-waste.shs
+          run_guard math-advanced-sffi-authority.shs
+          run_guard metal-lane-session-sffi-authority.shs
+          run_guard metal-session-providerless-guard.shs
+          run_guard mir-actor-runtime-abi.shs
+          run_guard mmap-provider-contracts.shs
+          run_guard check-bootstrap-stage3-receipt-autowire.shs
+          run_guard check-stage2-parent-receipt-candidate-binding.shs
+          run_guard module-loader-resolve-sffi-authority.shs
+          run_guard netstack-ipc-sffi-authority.shs
+          run_guard network-sffi-authority.shs
+          run_guard nogc-sync-cli-sffi-authority.shs
+          run_guard nogc-sync-simd-sffi-authority.shs
+          run_guard oneapi-sffi-contracts.shs
+          run_guard opencl-sffi-owner-authority.shs
+          run_guard opengl-sffi-owner-authority.shs
+          run_guard os-tools-test-sffi-authority.shs
+          run_guard package-sffi-authority.shs
+          run_guard platform-event-sffi-authority.shs
+          run_guard rapier2d-sffi-contract.shs
+          run_guard rocm-engine2d-sffi-owner-authority.shs
+          run_guard rocm-io-sffi-contracts.shs
+          run_guard check-simd-kernels-vectorized.shs
+          run_guard runtime-sffi-owner.shs
+          run_guard runtime-value-sffi-authority.shs
+          run_guard sdl2-clipboard-sffi-contract.shs
+          run_guard sdl2-cursor-contract.shs
+          run_guard sdl2-display-contract.shs
+          run_guard sdl2-display-sffi-contract.shs
+          run_guard sdl2-lifecycle-contract.shs
+          run_guard sdl2-polled-input-contract.shs
+          run_guard sdl2-time-contract.shs
+          run_guard sdl2-window-mutation-contract.shs
+          run_guard sdl2-window-property-mutation-contract.shs
+          run_guard sdl2-window-read-contract.shs
+          run_guard sdl3-io-sffi-contracts.shs
+          run_guard sffi-cpp-boundary-contract.shs
+          run_guard sha1-sffi-contract.shs
+          run_guard simd-sffi-contracts.shs
+          run_guard simplebox-fs-applets-sffi-authority.shs
+          run_guard smf-top-level-sffi-authority.shs
+          run_guard sqlite-legacy-wrappers-sffi-authority.shs
+          run_guard sqlite-sffi-contracts.shs
+          run_guard ssh-autostart-sffi-contract.shs
+          run_guard ssh-sffi-authority.shs
+          run_guard ssh-sffi-contracts.shs
+          run_guard stdlib-file-io-sffi-contract.shs
+          run_guard sync-file-io-sffi-contracts.shs
+          run_guard sync-lock-sffi-authority.shs
+          run_guard udp-sffi-contracts.shs
+          run_guard ui-web-websocket-pure-sha1.shs
+          run_guard vfs-boot-state-sffi-authority.shs
+          run_guard webgpu-sffi-owner-authority.shs
+          run_guard winit-buffer-sffi-cstring.shs
+          run_guard sync-tracking-db-status.shs
+          run_guard winit-event-admission-contract.shs
+          run_guard winit-window-read-contract.shs
+          run_guard x86-fs-exec-ring3-sffi-authority.shs
+          run_guard check-mcp-stdio-roundtrip.shs
+          run_guard check-t32-mcp-server-runnable.shs
+          # Advisory on purpose: it executes the DEPLOYED binary, and CI's
+          # checkout has no deployed binary to execute, so it reports ERROR
+          # there rather than a verdict. Its value is on a developer host and in
+          # any lane that runs before trusting bin/simple. See
+          # doc/08_tracking/bug/seed_jit_optional_unwrap_returns_enum_box_2026-09-18.md
+          run_guard check-deployed-binary-optional-unwrap.shs
+          run_guard check-llm-feature-db-reference-integrity.shs
+          run_guard check-llm-tooling-public-absence-rendering.shs
+          run_guard check-runtime-https-openssl.shs
+          run_guard check-vulkan-provider-archive-retention.shs
+          # Wired 2026-12-16 (plan3 wave5 lane R, check_script_wiring_orphans_2026-08-01).
+          # 14 fast (<2s on Linux), portable base-tool selftest gates whose live
+          # modes require a built compiler or full-tree source/spec sweep.
+          run_guard check-binary-sspec-evidence.shs --selftest-only
+          run_guard check-bootstrap-receipt-instruction.shs --selftest
+          run_guard check-cache-scope-ownership.shs --selftest
+          run_guard check-coupling-budget.shs --selftest
+          run_guard check-coupling-snapshot.shs --selftest
+          run_guard check-duplicate-pub-fn-names.shs --selftest
+          run_guard check-enterprise-suite-enumeration.shs --selftest
+          run_guard check-interp-builtin-list-sync.shs --selftest
+          run_guard check-no-new-fail-open.shs --selftest
+          run_guard check-no-phantom-deep-stdlib-imports.shs --selftest
+          run_guard check-spec-lane.shs --selftest
+          run_guard check-test-daemon-amortizes-or-bypasses.shs --selftest
+          run_guard check-test-runner-concurrent.shs --selftest
+          run_guard check-test-verdict-not-silent.shs --selftest
+          # Wired 2026-12-18 (Wave 4 Lane C, guard_wiring_optout_false_exemptions_2026-08-06).
+          # 12 fast host guards (C/Perl/Python/Shell) + 8 fast selftest gates.
+          _optout_tmp=$(mktemp -d)
+          run_guard check-fd-stat-v1.shs
+          run_guard check-runtime-http-framing.shs --output "$_optout_tmp/http-framing"
+          run_guard check-owned-process-windows-input-transport.shs
+          SIMPLE_SPAWN_ABI_OUTPUT="$_optout_tmp/spawn-abi"
+          export SIMPLE_SPAWN_ABI_OUTPUT
+          run_guard check-process-spawn-value-abi.shs
+          unset SIMPLE_SPAWN_ABI_OUTPUT
+          run_guard check-simpleos-x86-baremetal-atomics.shs
+          run_guard check-runtime-symbol-lane-divergence.shs
+          run_guard check-bootstrap-product-work-volume.shs "$_optout_tmp"
+          run_guard check-windows-msvc-sdk-discovery.shs
+          run_guard test-item5-app-build-manifest.shs
+          run_guard test-item5-qemu-target-manifest.shs
+          run_guard cocoa-sffi-contract.shs
+          run_guard check-stage3-rss-policy-transfer.shs
+          run_guard check-native-binary-symbol-gate.shs --selftest
+          run_guard check-build-no-gpu-sdk.shs --selftest
+          run_guard check-frontend-diag-ratchet.shs --selftest
+          run_guard check-any-warn-rules-ratchet.shs --selftest
+          run_guard check-user-link-no-llvm-members.shs --selftest
+          run_guard check-no-bare-variant-catchall.shs --selftest
+          run_guard check-windows-timestamp-providers.shs --selftest
+          run_guard check-simpleos-container-n4-ovmf.shs --selftest
+          rm -rf "$_optout_tmp"
+          echo ""
+          echo "newly_wired_guards_run=$ran"
+          echo "newly_wired_guards_failed=$failed"
+          if [ "$failed" -gt 0 ]; then
+            echo "ADVISORY FAIL — $failed of $ran newly wired guard(s) failed."
+            exit 1
+          fi
+          echo "PASS — all $ran newly wired guard(s) passed."
+
+      - name: Modern SSpec lane shape gate
+        if: ${{ !cancelled() }}
+        run: |
+          sh scripts/check/check-sspec-lane-shape.shs
+
+      # SimpleOS WM host-Vulkan pixel evidence.
+      #
+      # In-guest Vulkan does NOT exist: VulkanCompositorBackend.is_available()
+      # is unconditionally false and every rt_vulkan_* is an ABSENT() stub in
+      # the freestanding build. What exists is a guest->host ivshmem offload
+      # to a real host Vulkan daemon. This gate captures a real framebuffer and
+      # labels renderer=host-vulkan ONLY on the guest receipts AND the host
+      # receipt together, because gui_entry_desktop.spl passes
+      # backend_required: false and the WM silently falls back to CPU -- a
+      # screenshot alone proves nothing.
+      #
+      # ADVISORY because it is honestly RED: the host daemon does not link
+      # (53 tree-wide undefined rt_* symbols). The gate ERRORs at that
+      # precondition rather than mislabelling a CPU frame, which is why no
+      # renderer=host-vulkan claim exists anywhere. Promote to blocking once
+      # the daemon builds.
+      - name: SimpleOS WM host-Vulkan pixel evidence (advisory, daemon-blocked)
+        run: sh scripts/check/check-simpleos-x86-64-wm-host-vulkan-pixel-evidence.shs || true
+      # SimpleOS x86_64 hello world in-guest, under real OVMF pflash firmware
+      # (GRUB-EFI -> multiboot; never -kernel, never isa-debug-exit -- the gate
+      # self-checks the assembled QEMU argv). It also carries a call-path stub
+      # guard that fails closed if any function on this lane was stub-fallbacked;
+      # that guard caught _text_z_size silently becoming a 0-returning stub and
+      # corrupting every ring-3 argv frame.
+      #
+      # ADVISORY because it is honestly RED at L6/L7: rungs L1-L5 pass (GRUB
+      # handoff, kernel _start, NVMe online, the guest reading its own program
+      # off its own FAT32 volume, ring-3 entry with the ELF admitted), then the
+      # iretq into CPL3 triple-faults. The interpreter row is RED separately --
+      # no in-guest Simple interpreter binary exists in this tree. Promote to
+      # blocking once the program prints its own output.
+      - name: SimpleOS x86_64 hello world in-guest (advisory, L6/L7 red)
+        run: sh scripts/check/check-simpleos-hello-world-in-guest-ovmf.shs || true
+
+      # SimpleOS VFS server round-trip: proves a server is genuinely RUNNING
+      # via a filesystem round-trip, not by a banner or a path existing. A
+      # per-run nonce is minted into generated source, checked across 7
+      # nonce-anchored serial rungs AND independently host-side by finding the
+      # nonce bytes physically present in the raw NVMe image. Its selftest
+      # includes the case that matters: server NOT running but the path exists
+      # carrying a stale nonce must FAIL.
+      #
+      # ADVISORY because it is honestly RED: the kernel does not link (both
+      # linker scripts assign 65 syscall-shim aliases through a pre-split
+      # prefix that no longer matches the emitted symbols). No VM boots, so the
+      # gate reports ERROR rather than inventing a round-trip. Promote once the
+      # weak-stub emission gap is closed.
+      - name: SimpleOS VFS server round-trip (advisory, link-blocked)
+        run: sh scripts/check/check-simpleos-vfs-server-roundtrip-ovmf.shs || true
+
+      # SimpleOS aarch64 in-guest toolchain components (devtool/caret/testrun/mcp)
+      # under EDK2/AAVMF real firmware. Each row demands a real FUNCTIONAL
+      # round-trip, not a banner -- the selftest includes a banner-only
+      # must-FAIL. devtool is genuinely GREEN (the real lint rule discriminates
+      # in both directions in-guest); caret and testrun run to completion but
+      # return wrong text results, and mcp does not link (rt_closure_new).
+      #
+      # ADVISORY because 1 of 4 rows passes. Promote as rows go green.
+      - name: SimpleOS aarch64 in-guest components (advisory, 1 of 4 green)
+        run: sh scripts/check/check-simpleos-aarch64-components-in-guest-efi.shs || true
+
+      # SimpleOS riscv64 interpreter payload invariants.
+      #
+      # Checks the built guest interpreter is a statically linked RISC-V ELF64
+      # carrying DEFINED interpret_hir_module + simpleos_interpret_file with no
+      # strong undefined symbols. It is explicitly NOT an in-guest execution
+      # claim -- the in-guest interpreter row stays RED until riscv64 has a boot
+      # lane that mounts the guest FS and execs a U-mode ELF.
+      #
+      # ADVISORY: ERRORs when no payload is present, which is the normal state
+      # on a fresh checkout (correct fail-closed behaviour, not a pass).
+      - name: SimpleOS riscv64 interpreter payload (advisory, needs a built payload)
+        run: sh scripts/check/check-simpleos-riscv64-interpreter-payload.shs || true
+
+      # Wired 2026-09-01 to clear check-guard-wiring's NEW-unwired list. Each
+      # boots a real guest under real firmware (OVMF / AAVMF / OpenSBI
+      # fw_payload) and reads evidence back out, exactly like the sibling
+      # advisory steps above; `|| true` keeps them reporting without gating,
+      # since none has a CI green on record. Promote individually as each goes
+      # green. Opting them out instead was rejected: the optout file is for
+      # scripts that are NOT meant to gate, and these are evidence gates whose
+      # lane already exists here.
+      - name: SimpleOS arm64 WM Vulkan pixel evidence (advisory, first CI run)
+        run: sh scripts/check/check-simpleos-arm64-wm-vulkan-pixel-evidence.shs || true
+
+      - name: SimpleOS DBFS server round-trip under OVMF (advisory, first CI run)
+        run: sh scripts/check/check-simpleos-dbfs-server-roundtrip-ovmf.shs || true
+
+      - name: SimpleOS NVFS server round-trip under OVMF (advisory, first CI run)
+        run: sh scripts/check/check-simpleos-nvfs-server-roundtrip-ovmf.shs || true
+
+      - name: SimpleOS x86_64 in-guest components under OVMF (advisory, first CI run)
+        run: sh scripts/check/check-simpleos-x86-64-components-in-guest-ovmf.shs || true
+
+      - name: SimpleOS riscv64 in-guest components under OpenSBI (advisory, first CI run)
+        run: sh scripts/check/check-simpleos-riscv64-components-in-guest-opensbi.shs || true
+
+      - name: SimpleOS riscv64 in-guest interpreter under OpenSBI (advisory, first CI run)
+        run: sh scripts/check/check-simpleos-riscv64-interpreter-in-guest-opensbi.shs || true
+
+      - name: SimpleOS riscv64 WM render smoke under OpenSBI (advisory, first CI run)
+        run: sh scripts/check/check-simpleos-riscv64-wm-render-smoke-opensbi.shs || true
+
+      - name: riscv64 text primitive probe under OpenSBI (advisory diagnostic harness)
+        run: sh scripts/check/run-riscv64-text-probe-opensbi.shs || true
+
+      # Phase-3 diagnostics transport reproduce gate. ADVISORY, and honestly so:
+      # it drives a real compile to prove the HIR error reaches the operator, so
+      # without a deployed seed (SIMPLE_SEED) it exits 2, "ERROR — nothing was
+      # checked". By this repo's own convention that is "could not determine",
+      # never a pass — so as a blocking gate on a runner that has no seed it
+      # fails every build for having nothing to say. Same reasoning that makes
+      # push-dual-run-shadow advisory in config/check/must_check_gates.sdn.
+      - name: Phase-3 diagnostics reported (needs a deployed seed)
+        if: ${{ !cancelled() }}
+        run: sh scripts/check/check-phase3-diagnostics-reported.shs
+
+      # riscv64 S-mode trap vector, MOVED HERE 2026-09-06 from code-idiom-gates.
+      #
+      # The guard itself is UNCHANGED and unweakened -- it is not opted out, it
+      # has no `|| true`, and its fail-closed contract stands: it COMPILES
+      # boot_entry.c for riscv64 and reads the emitted vector symbol address,
+      # and when no riscv64 cross toolchain exists it answers `ERROR — nothing
+      # was checked ... absence of a compiler is absence of evidence` (rc=2),
+      # exactly as the repo's guard convention requires.
+      #
+      # What was wrong was its WIRING, not the guard. `code-idiom-gates` is one
+      # of the two required checks on `main`, and the hosted runner image ships
+      # no riscv64-*-gcc / riscv64-*-nm, so that honest rc=2 turned the required
+      # check RED for every PR in the repository (run 33848725129), blocking
+      # work that has nothing to do with riscv64. A guard whose precondition the
+      # runner cannot meet does not belong on a required job.
+      #
+      # Its sibling `check-rv64-unwrap-or-trap-unwraps.shs` stays in
+      # code-idiom-gates and is untouched: it host-compiles, needs no cross
+      # toolchain, and was measured PASS (5 cases executed).
+      #
+      # The apt line is best-effort, in the same spirit as the ripgrep/lld line
+      # in the step above: if the cross toolchain installs, the guard genuinely
+      # compiles and enforces here; if it does not, the guard says so honestly
+      # inside a non-blocking job instead of blocking everyone. Promote back
+      # into code-idiom-gates once the toolchain is a guaranteed part of that
+      # job's environment.
+      - name: riscv64 boot installs an S-mode trap vector (advisory; needs a riscv64 cross toolchain)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y -qq gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu >/dev/null 2>&1 || true
+          sh scripts/check/check-riscv64-boot-installs-trap-vector.shs
+
+      - name: Compiler sync I/O audit (advisory)
+        if: ${{ !cancelled() }}
+        run: sh scripts/check/compiler-sync-io-audit.shs --check
+
+  # Stage-3 bootstrap migration guards. ADVISORY, and honestly so: each one
+  # needs bootstrap stage artifacts or a deployed compiler that this runner does
+  # not have, so as blocking gates they would fail every build for having
+  # nothing to say. Wired here rather than parked in guard_wiring_optout.txt
+  # because they ARE gates -- their verdicts belong in the log -- and
+  # check-guard-wiring.shs counts a guard as wired only if something runs it.
+  stage3-migration-gates:
+    name: Stage-3 Migration Gates (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: bootstrap-stage3-resume-output-path-test.shs
+        run: timeout 180 sh scripts/check/bootstrap-stage3-resume-output-path-test.shs || true
+
+      - name: check-candidate-frontend-evidence.shs
+        run: timeout 180 sh scripts/check/check-candidate-frontend-evidence.shs || true
+
+      - name: check-kernel-closure.shs
+        run: timeout 180 sh scripts/check/check-kernel-closure.shs || true
+
+      - name: check-runtime-secure-staging-archive-symbols.shs
+        run: timeout 180 sh scripts/check/check-runtime-secure-staging-archive-symbols.shs || true
+
+      - name: Windows collector root-reap portable unit tests
+        # Linux runs the API matrix; actual Job tests explicitly skip here.
+        run: timeout 60 python3 scripts/bootstrap/tests/windows-collector-root-reap-test.py
+
+      - name: Stage2 archived-control composition guards
+        # Portable parser/dispatch tests; Windows archive/junction cases skip
+        # explicitly when their actual evidence/platform is unavailable.
+        run: timeout 60 python3 -B scripts/bootstrap/tests/sanity-base-controls-test.py
+
+      - name: check-stage2-sanity-native-display.shs
+        run: timeout 180 sh scripts/check/check-stage2-sanity-native-display.shs
+
+      - name: check-stage2-sanity-components.shs
+        run: timeout 180 sh scripts/check/check-stage2-sanity-components.shs
+
+      - name: check-stage2-sanity-artifact-binding.shs
+        run: timeout 180 sh scripts/check/check-stage2-sanity-artifact-binding.shs || true
+
+      # Requires an admitted self-hosted Stage-3 binary; this checkout-only
+      # runner records the honest unavailable verdict until that lane provides it.
+      - name: check-stage3-hir-retained-parser-rss.shs
+        run: timeout 180 sh scripts/check/check-stage3-hir-retained-parser-rss.shs || true
+
+      # Wired 2026-11-24 to clear check-guard-wiring's NEW-unwired list (18
+      # guards added 2026-11-10..22 with no hook or CI invocation). The first
+      # eleven steps were each measured green in under 20 s on a Linux host
+      # with no bin/simple (clang/LLVM 23 on PATH), so they report their real
+      # exit status with no `|| true`. They have NOT yet run on this hosted
+      # runner; this job is continue-on-error, so a red here (e.g. a missing
+      # llvm-nm) is the truth without blocking a merge. Four of them run only
+      # the guard's selftest/controls mode, as named: the production mode needs
+      # a compiler, a Windows host or a live WM run and still runs nowhere.
+      # `if: !cancelled()` keeps one red step from hiding the rest.
+      - name: bootstrap-output-lock-stale-test.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/bootstrap-output-lock-stale-test.shs
+
+      - name: bootstrap-stage3-git-budget-self-test.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/bootstrap-stage3-git-budget-self-test.shs
+
+      - name: bootstrap-stage3-tool-version-probe-test.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/bootstrap-stage3-tool-version-probe-test.shs
+
+      - name: stage3-hir-parallelism-test.shs
+        if: ${{ !cancelled() }}
+        run: |
+          timeout 30 sh scripts/bootstrap/tests/stage3-hir-parallelism-test.shs
+          timeout 60 sh scripts/bootstrap/tests/windows-frontend-resource-policy-test.shs
+
+      - name: check-simpleos-reclaim-heap.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-simpleos-reclaim-heap.shs
+
+      - name: check-syscall-shim-keepalive-symbols.shs (symbol-gate controls)
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-syscall-shim-keepalive-symbols.shs --selftest
+
+      - name: check-nvme-rv64-cross-assembler.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-nvme-rv64-cross-assembler.shs
+
+      # Drives a fixture copy of check-native-trait-receiver-resolution.shs
+      # with control compilers; the production run needs a deployed compiler.
+      - name: check-native-trait-receiver-resolution-selftest.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-native-trait-receiver-resolution-selftest.shs
+
+      - name: check-wm-evidence-retention.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-wm-evidence-retention.shs
+
+      # Harness controls only: the capture mode needs a live WM run directory.
+      - name: check-wm-retained-web2d-perf-evidence.shs (self-test)
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --self-test
+
+      - name: Verify Windows LLVM toolchain precedence
+        if: ${{ !cancelled() }}
+        run: timeout 30 sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest
+
+      # Fixture selftest only: the link run needs llvm-mingw and bin/simple.
+      - name: check-windows-pe-internal-link.shs (selftest)
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-windows-pe-internal-link.shs --selftest
+
+      # Harness controls only (no Simple compiler executed): the production
+      # run needs a reviewed compiler and its sha256.
+      - name: check-inventory-split-byte-len-native.shs (harness controls)
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-inventory-split-byte-len-native.shs --selftest "$RUNNER_TEMP/inventory-byte-len-selftest"
+
+      # Wired 2026-11-29 to clear check-guard-wiring's NEW-unwired list; each
+      # was measured green on Linux with no bin/simple.
+      - name: check-bootstrap-planner-admission-producer.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-bootstrap-planner-admission-producer.shs
+
+      - name: check-multiarch-bootstrap-arch-dispatch.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-multiarch-bootstrap-arch-dispatch.shs
+
+      - name: check-multiarch-qemu-nonce-lineage-contract.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-multiarch-qemu-nonce-lineage-contract.shs
+
+      - name: check-qmp-send-virtio-input.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-qmp-send-virtio-input.shs
+
+      - name: check-rt-bounded-read-allocation.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-rt-bounded-read-allocation.shs
+
+      - name: check-simpleos-harness-silent-build-contract.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-simpleos-harness-silent-build-contract.shs
+
+      - name: rt-binding-index.shs (selftest)
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/rt-binding-index.shs --selftest
+
+      # Real gates that need a deployed compiler (bin/simple or SIMPLE_BIN);
+      # this checkout-only runner records their honest "nothing was checked"
+      # verdict (rc=2 measured 2026-11-24) until a lane provides one.
+      - name: check-primitive-api-semantic-ratchet.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-primitive-api-semantic-ratchet.shs || true
+
+      - name: check-unit-main-exit-code.shs
+        if: ${{ !cancelled() }}
+        run: timeout 180 sh scripts/check/check-unit-main-exit-code.shs || true
+
+
+  # Kernel-plugin migration lane guards. ADVISORY, and honestly so: each one
+  # needs a deployed compiler, a macOS host, or a built kernel-plugin fabric
+  # that this runner does not have, so as blocking gates they would fail every
+  # build for having nothing to say. They are wired here rather than parked in
+  # guard_wiring_optout.txt because they ARE gates -- their verdicts belong in
+  # the log where a reader can see them -- and check-guard-wiring.shs counts a
+  # guard as wired only if something actually runs it.
+  kernel-plugin-migration-gates:
+    name: Kernel-Plugin Migration Gates (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: check-centralized-storage-roots.shs
+        run: timeout 120 sh scripts/audit/check-centralized-storage-roots.shs || true
+
+      - name: check-demand-driven-smf-compile-performance.shs
+        run: timeout 120 sh scripts/check/check-demand-driven-smf-compile-performance.shs || true
+
+      - name: check-demand-driven-smf-compile-pipeline.shs
+        run: timeout 120 sh scripts/check/check-demand-driven-smf-compile-pipeline.shs || true
+
+      - name: check-demand-driven-smf-evidence-static.shs
+        run: timeout 120 sh scripts/check/check-demand-driven-smf-evidence-static.shs || true
+
+      - name: check-host-shared-compiler-cache.shs
+        run: timeout 120 sh scripts/check/check-host-shared-compiler-cache.shs || true
+
+      - name: check-k0g-import-closure.shs
+        run: timeout 120 sh scripts/check/kernel-plugin-fabric/check-k0g-import-closure.shs || true
+
+      - name: check-kernel-closure.shs
+        run: timeout 120 sh scripts/check/check-kernel-closure.shs || true
+
+      - name: check-kernel-phase7-deployment-prerequisite.shs
+        run: timeout 120 sh scripts/check/check-kernel-phase7-deployment-prerequisite.shs || true
+
+      - name: check-kernel-plugin-migration-evidence-matrix.shs
+        run: timeout 120 sh scripts/check/check-kernel-plugin-migration-evidence-matrix.shs || true
+
+      - name: check-kpf-extended-enum-sealer.shs
+        run: timeout 120 sh scripts/check/check-kpf-extended-enum-sealer.shs || true
+
+      - name: check-m3-phase2-phase3-mutations.shs
+        run: timeout 120 sh scripts/check/check-m3-phase2-phase3-mutations.shs || true
+
+      - name: check-m3-phase2-phase3-production.shs
+        run: timeout 120 sh scripts/check/check-m3-phase2-phase3-production.shs || true
+
+      - name: check-macos-bootstrap-receipt.shs
+        run: timeout 120 sh scripts/check/check-macos-bootstrap-receipt.shs || true
+
+      - name: check-macos-reverse-reference-owner-publication-mutations.shs
+        run: timeout 120 sh scripts/check/check-macos-reverse-reference-owner-publication-mutations.shs || true
+
+      - name: check-macos-reverse-reference-owner-publication.shs
+        run: timeout 120 sh scripts/check/check-macos-reverse-reference-owner-publication.shs || true
+
+      - name: check-macos-universal-m5-hermetic.shs
+        env:
+          SIMPLE_WORKTREE_STORAGE_ROOT: ${{ runner.temp }}/simple-m5-${{ github.run_id }}-${{ github.job }}
+        run: timeout 120 sh scripts/check/check-macos-universal-m5-hermetic.shs || true
+
+      - name: check-macos-universal-m5.shs
+        env:
+          SIMPLE_WORKTREE_STORAGE_ROOT: ${{ runner.temp }}/simple-m5-${{ github.run_id }}-${{ github.job }}
+        run: timeout 120 sh scripts/check/check-macos-universal-m5.shs || true
+
+      - name: Clean up M5 advisory evidence
+        if: always()
+        shell: sh
+        env:
+          SIMPLE_WORKTREE_STORAGE_ROOT: ${{ runner.temp }}/simple-m5-${{ github.run_id }}-${{ github.job }}
+        run: |
+          if [ -d "$SIMPLE_WORKTREE_STORAGE_ROOT" ]; then
+            find "$SIMPLE_WORKTREE_STORAGE_ROOT" -type d -exec chmod u+rwx {} +
+            rm -rf "$SIMPLE_WORKTREE_STORAGE_ROOT"
+          fi
+
+      - name: check-native-link-attribution.shs
+        run: timeout 120 sh scripts/check/check-native-link-attribution.shs || true
+
+      - name: check-param-object-evolution.shs
+        run: timeout 120 sh scripts/check/check-param-object-evolution.shs || true
+
+      - name: check-phase5-backend-dispatch.shs
+        run: timeout 120 sh scripts/check/check-phase5-backend-dispatch.shs || true
+
+      - name: check-release-small-unwind-rtti.shs
+        run: timeout 120 sh scripts/check/check-release-small-unwind-rtti.shs || true
+
+      - name: check-runtime-binary-size-startup-cohort.shs
+        run: timeout 120 sh scripts/check/check-runtime-binary-size-startup-cohort.shs || true
+
+      - name: check-strict-noalloc-instrumentation.shs
+        run: timeout 120 sh scripts/check/kernel-plugin-fabric/check-strict-noalloc-instrumentation.shs || true
+
+      - name: check-strict-noalloc-proof.shs
+        run: timeout 120 sh scripts/check/kernel-plugin-fabric/check-strict-noalloc-proof.shs || true
+
+  macos-stage2-shell-contracts:
+    name: macOS Stage 2 Shell Contracts
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stage 2 shell contracts
+        run: |
+          sh scripts/check/check-stage2-admission-helper-contract.shs
+          sh scripts/check/check-stage2-macos-toolchain-env.shs
+          sh scripts/check/check-darwin-worker-bundle-pin.shs

@@ -1,0 +1,69 @@
+# System Test Plan: Caret Traceability Enforcement & View (SPipe)
+
+**Date:** 2026-12-05
+**Status:** Design Proposed
+**Baseline Branch:** `release/1.0.0` (`f289027dc`)
+**Authority:** [caret_suite_traceability_proposal_2026-12-05.md](../../04_architecture/caret_suite_traceability_proposal_2026-12-05.md) §9
+**Detail Designs:**
+- [traceability_enforcement_v2.md](../../05_design/infra/traceability_enforcement_v2.md)
+- [caret_traceability_view_v2.md](../../05_design/app/llm_caret/caret_traceability_view_v2.md)
+**Carbon Task Plan:** [caret_traceability_enforce_and_view_carbon.md](../agent_tasks/caret_traceability_enforce_and_view_carbon.md)
+
+---
+
+## 1. Test Suites & Generated Manuals
+
+| Spec File (Executable `.spl`) | Mirrored Generated Manual (`.md` ONLY) | Scope |
+|---|---|---|
+| `test/03_system/app/llm_caret/feature/caret_traceability_view_spec.spl` | `doc/06_spec/03_system/app/llm_caret/feature/caret_traceability_view_spec.md` | Caret GUI/TUI/Slop/CLI/MCP parity, navigation, MDSOC overlays, coverage denominators, stale/capture states, pilot `queue_ctrl` UI flows |
+| `test/03_system/app/traceability/feature/traceability_enforcement_spec.spl` | `doc/06_spec/03_system/app/traceability/feature/traceability_enforcement_spec.md` | `spipe artifact ensure`, SCV/CI/`merge_group` enforcement, PDF/manual round-trip, formal writer coverage (`TRACE-FORMAL`), warm-build budget, incremental == full audit |
+
+**SPipe Quality Rules (Mandatory):**
+- Built-in matchers only: `to_equal`, `to_be`, `to_be_nil`, `to_contain`, `to_start_with`, `to_end_with`, `to_be_greater_than`, `to_be_less_than`.
+- **Zero** `pass_todo`, **zero** `expect(true).to_equal(true)`, **zero** empty test bodies.
+- Unimplemented shared setup/checker helpers fail immediately via `fail("...")`.
+- **Zero** `*_spec.spl` files under `doc/06_spec/`.
+
+---
+
+## 2. Pilot Vertical Slice Journey (`queue_ctrl` FSM)
+
+1. Select `REQ-QUEUE-0042` (Reset returns queue to idle) in Caret `Trace` tab.
+2. Navigate upstream to Draft `D1`, Research `R1`, and external clause provenance; open executable Acceptance SSpec `S1` & `S2` and mirrored manual anchor.
+3. Inspect Integration public-surface contract coverage and RTL/unit state coverage (`4/4` values, `1/3` states, `4/12` state×command pairs when tested only in `Idle`).
+4. Introduce a new state writer `QueueCtrl.force_abort_reset` missing its required invariant check.
+5. Verify:
+   - Caret Evidence & `TRACE-FORMAL` name `QueueCtrl.force_abort_reset` with exact `file:line`.
+   - `simple trace audit` / CI gate rejects verification even if existing functional tests pass.
+   - Fixing the writer clears `TRACE-FORMAL` and passes pilot qualification.
+   - An unrelated warm `.spl` build records `0` added processes and `0` documentation reads.
+
+---
+
+## 3. Acceptance SSpec Matrix (13 Proposal §9 Journeys)
+
+| # | Journey | Spec & Step Helper | Required Assertions & Evidence Type |
+|---|---|---|---|
+| J01 | Draft splits after research; feature path moves | `traceability_enforcement_spec.spl` | Both new REQs retain `D1` intent & `R1` finding; old links resolve via `aliases`. (`sdn`, `exec`) |
+| J02 | Two agents race for same artifact; third invents filename | `traceability_enforcement_spec.spl` | Retries return 1 owner; SCV & CI emit `TRACE-PATH` / `TRACE-ID` pointing to existing owner. (`sdn`, `exec`) |
+| J03 | Registered file deleted while consumer unchanged; raw push | `traceability_enforcement_spec.spl` | Dependent consumer emits `TRACE-REF` on exact PR candidate & `merge_group`; raw Git push fails CI. (`exec`, `log`) |
+| J04 | PDF clause -> SSpec scaffold & generated manual | `traceability_enforcement_spec.spl` | Clause digest/page/strength bound; manual opens at `#anchor`; behavioral acceptance remains pending until real oracle passes (`grants_acceptance_credit == false`). (`artifact`, `sdn`) |
+| J05 | Public API gains error path on one backend | `caret_traceability_view_spec.spl` | Target denominator increments (`+1`) on that backend only; other backends unchanged; happy-path run shows 1 visible missing contract. (`sdn`, `tui`) |
+| J06 | SSpec passes while instrumentation disabled; partial page | `caret_traceability_view_spec.spl` | Acceptance = `PASS`; MDSOC hits = `Not collected`; partial page displays explicit cursor & `Partial`. (`tui`, `gui`) |
+| J07 | Two features share an executed canonical module | `caret_traceability_view_spec.spl` | Both Feature×Layer cells link canonical `module_id`; aggregate `unique_executed_ids` counts it **once**. (`sdn`, `gui`) |
+| J08 | VHDL run exercises every command only in `Idle` | `caret_traceability_view_spec.spl` | Caret displays `4/4` values, `1/3` states, `4/12` state×command pairs; separate `reduced_domain_note` isolation verified. (`sdn`, `tui`) |
+| J09 | New reset writer bypasses generated invariant | `traceability_enforcement_spec.spl` | Analytic check flags exact writer symbol even when functional tests pass; `model_checked`, `theorem_proved`, `assertion_emitted`, `assertion_exercised` keep distinct statuses. (`exec`, `sdn`) |
+| J10 | Old passing run arrives after switching agent/revision | `caret_traceability_view_spec.spl` | Active Caret selection & `snapshot_id` remain unchanged; late run appears only under its own attempt history. (`tui`, `gui`) |
+| J11 | Counterexample reproduces a closed bug | `caret_traceability_view_spec.spl` | BugDB + `DefectLifecycleLedgerV1` shows prior `fix_revision`, reopened flag, `recurrence_count + 1`, and affected AC link. (`sdn`, `gui`) |
+| J12 | Trace index missing, stale, or corrupt | `traceability_enforcement_spec.spl` | Preview renders `Incomplete` / last valid generation banner; mandatory CI exits `2`; cold rebuild == incremental graph. (`exec`, `log`) |
+| J13 | Developer runs an unrelated warm build | `traceability_enforcement_spec.spl` | `bench-trace-enforce-warm-build.shs` confirms `0` added processes, `0` doc reads, SCV capture timed separately from compiler/linker. (`log`, `sdn`) |
+
+---
+
+## 4. Evidence Capture & Sign-off Checklist
+
+- [ ] TUI screen captures under `build/test-artifacts/test/03_system/app/llm_caret/feature/caret_traceability_view_spec/`
+- [ ] GUI screenshots / goldens under `doc/06_spec/image/test/03_system/app/llm_caret/feature/caret_traceability_view_spec/`
+- [ ] Generated manuals (`doc/06_spec/03_system/...`) regenerated and readable standalone without opening `.spl` source specs
+- [ ] `find doc/06_spec -name '*_spec.spl' | wc -l` == `0`
+- [ ] Highest-capability reviewer sign-off on all 13 journeys + warm-build benchmark receipts

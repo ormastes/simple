@@ -1,0 +1,138 @@
+# Caret / SPipe task-finish comment review summary and disposition owner (REQ-CARET-FINISH-001).
+# Collects outstanding advisory implementation-comment findings once per
+# snapshot revision, records dispositions without duplicate counts, and tracks
+# structural vs prose-only fixes.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.diagnostics.comment_finding_history_v1.{
+    FindingDispositionV1, CommentFindingRecordV1, FindingHistoryStoreV1
+}
+use compiler.semantics.lint.implementation_comment.{
+    ImplementationCommentFinding, ChangedLineRange, check_implementation_comments_v1
+}
+
+struct CaretSlopSelectionV1:
+    snapshot_id: text
+    revision_id: text
+    scenario_id: text
+    attempt_id: text
+    finding_id: text
+
+    fn deep_link() -> text:
+        "slop://scenario/" + self.scenario_id + "?snapshot=" + self.snapshot_id + "&revision=" + self.revision_id + "&attempt=" + self.attempt_id + "&finding=" + self.finding_id
+
+struct FinishReviewSummaryV1:
+    snapshot_digest: text
+    outstanding_findings: [ImplementationCommentFinding]
+    history: FindingHistoryStoreV1
+    reopened_owners: [text]
+    preserved_owners: [text]
+    duplicate_finish_ignored: bool
+
+struct CaretFinishSessionV1:
+    history: FindingHistoryStoreV1
+    finished_snapshots: [text]
+
+impl CaretFinishSessionV1:
+    static fn new() -> CaretFinishSessionV1:
+        CaretFinishSessionV1(history: FindingHistoryStoreV1.new(), finished_snapshots: [])
+
+    fn collect_once_at_finish(
+        path: text,
+        source: text,
+        changed_ranges: [ChangedLineRange],
+        policy_version: text = "v1"
+    ) -> (CaretFinishSessionV1, FinishReviewSummaryV1):
+        val snap_digest = sha256_text(path + "|" + source)
+        val findings = check_implementation_comments_v1(path, source, changed_ranges, changed_ranges.len() == 0)
+        if self.finished_snapshots.contains(snap_digest):
+            val summary = FinishReviewSummaryV1(
+                snapshot_digest: snap_digest,
+                outstanding_findings: findings,
+                history: self.history,
+                reopened_owners: [],
+                preserved_owners: [],
+                duplicate_finish_ignored: true
+            )
+            return (self, summary)
+
+        var next_snaps = self.finished_snapshots
+        next_snaps.push(snap_digest)
+        var next_hist = self.history
+        var reopened: [text] = []
+        var preserved: [text] = []
+
+        for f in findings:
+            val anchor = path + ":" + f.start_line.to_text()
+            val (updated, status) = next_hist.reconcile_finding(
+                f.rule_name, f.owner, anchor, f.context_fingerprint, policy_version
+            )
+            next_hist = updated
+            if status == "reopened":
+                reopened.push(f.owner)
+            elif status == "preserved_cosmetic":
+                preserved.push(f.owner)
+
+        val next_session = CaretFinishSessionV1(history: next_hist, finished_snapshots: next_snaps)
+        val summary = FinishReviewSummaryV1(
+            snapshot_digest: snap_digest,
+            outstanding_findings: findings,
+            history: next_hist,
+            reopened_owners: reopened,
+            preserved_owners: preserved,
+            duplicate_finish_ignored: false
+        )
+        (next_session, summary)
+
+    fn apply_disposition(
+        path: text,
+        finding: ImplementationCommentFinding,
+        disposition: FindingDispositionV1,
+        snapshot_digest: text,
+        rationale_link: text = "",
+        diff_digest: text = "",
+        validation_attempt_id: text = "",
+        policy_version: text = "v1"
+    ) -> CaretFinishSessionV1:
+        val anchor = path + ":" + finding.start_line.to_text()
+        val next_hist = self.history.record_disposition(
+            finding.rule_name,
+            finding.owner,
+            anchor,
+            finding.context_fingerprint,
+            disposition,
+            rationale_link,
+            diff_digest,
+            validation_attempt_id,
+            snapshot_digest,
+            policy_version
+        )
+        CaretFinishSessionV1(history: next_hist, finished_snapshots: self.finished_snapshots)
+
+    fn classify_comment_only_deletion(
+        path: text,
+        prior_finding: ImplementationCommentFinding,
+        before_source: text,
+        after_source: text,
+        snapshot_digest: text
+    ) -> CaretFinishSessionV1:
+        # Removing only the comment line without changing code structure records
+        # ProseCleanup with zero structural-fix credit.
+        val diff_digest = sha256_text(before_source + "->" + after_source)
+        self.apply_disposition(
+            path,
+            prior_finding,
+            FindingDispositionV1.ProseCleanup,
+            snapshot_digest,
+            "",
+            diff_digest,
+            ""
+        )
+
+fn format_finish_selection_summary_v1(selection: CaretSlopSelectionV1, defect_summary: text) -> text:
+    "CaretSlop[" + selection.snapshot_id + "@" + selection.revision_id +
+    " scenario=" + selection.scenario_id +
+    " attempt=" + selection.attempt_id +
+    " finding=" + selection.finding_id + "] " + defect_summary
+
+export CaretSlopSelectionV1, FinishReviewSummaryV1, CaretFinishSessionV1, format_finish_selection_summary_v1

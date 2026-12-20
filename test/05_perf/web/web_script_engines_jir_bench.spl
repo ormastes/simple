@@ -1,0 +1,252 @@
+# Standalone head-to-head benchmark driver for Simple JS Engine (JIR v1) and
+# Page-Simple Script VM (JIR v1) across compute, allocation, and DOM workloads.
+#
+# Run: SIMPLE_LIB=src bin/simple run test/05_perf/web/web_script_engines_jir_bench.spl
+
+use std.io_runtime.{time_now_unix_micros}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_find_by_id, be_dom_query_selector, be_dom_query_selector_all, be_dom_get_attr
+}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.js.dom_bridge.{JsDomBridge}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+use std.gc_async_mut.gpu.browser_engine.script.script_runner.{run_page_scripts_with_dom}
+
+fn _build_bench_dom(sections: i64, items_per_sec: i64) -> BeDomNode:
+    var doc = BeDomNode.document()
+    doc.node_id = 1
+    var body = BeDomNode.element_with_id(2, "body")
+    var next_id: i64 = 3
+    var s: i64 = 0
+    while s < sections:
+        var sec = BeDomNode.element_with_id(next_id, "section")
+        next_id = next_id + 1
+        sec.set_attr("id", "sec-" + s.to_text())
+        sec.set_attr("class", "panel group")
+        var i: i64 = 0
+        while i < items_per_sec:
+            val gidx = s * items_per_sec + i
+            val tag = if (i % 3) == 0: "a" elif (i % 3) == 1: "input" else: "div"
+            var item = BeDomNode.element_with_id(next_id, tag)
+            next_id = next_id + 1
+            item.set_attr("id", "item-" + gidx.to_text())
+            if (gidx % 20) == 0:
+                item.set_attr("class", "row highlight special")
+            elif s == sections - 1 and i == items_per_sec - 1:
+                item.set_attr("class", "row tail-marker")
+            else:
+                item.set_attr("class", "row")
+            if (i % 3) == 1 and (gidx % 10) == 1:
+                item.set_attr("disabled", "")
+            var txt = BeDomNode.text_node(next_id, "txt-" + gidx.to_text())
+            next_id = next_id + 1
+            item.add_child(txt)
+            sec.add_child(item)
+            i = i + 1
+        body.add_child(sec)
+        s = s + 1
+    doc.add_child(body)
+    doc
+
+fn _bench_js_mode(name: text, setup_src: text, call_src: text, enable_jit: bool, run_warm: bool):
+    val tier = if enable_jit: "jir" else: "bc_interp"
+    val logger = JsLogger.new("web-jir-bench", LogLevel.Error)
+    var interp_cold = JsInterpreter.new(logger)
+    interp_cold.execution_step_budget = 60000000
+    if not enable_jit:
+        var cfg = interp_cold.jir_state.coordinator.hotspot.config
+        cfg.allow_jit = false
+        interp_cold.jir_state.coordinator.hotspot.config = cfg
+    val full_src = if setup_src != "": "{setup_src} {call_src}" else: call_src
+    match JsParser.new(full_src, logger).parse_program():
+        Ok(fp):
+            val t0 = time_now_unix_micros()
+            val res = interp_cold.execute(fp)
+            val dt = time_now_unix_micros() - t0
+            var out = "ERR"
+            if res.is_ok():
+                out = js_to_string(interp_cold.lookup_global_value("r") ?? res.unwrap())
+            val comp_c = interp_cold.jir_state.coordinator.jit_compiled_count
+            val deopt_c = interp_cold.jir_state.coordinator.jit_deopt_count
+            val ab_c = interp_cold.jir_state.analysis_builds
+            val ah_c = interp_cold.jir_state.analysis_cache_hits
+            val scans_c = interp_cold.object_store.scan_ops
+            val tier_lbl = if enable_jit and comp_c == 0: "interpreter-fallback" else: tier
+            print("BENCH|js|{tier_lbl}|{name}|cold|{dt}|{out}|comp={comp_c}|calls={interp_cold.jir_state.coordinator.jit_native_calls}|deopt={deopt_c}|ab={ab_c}|ah={ah_c}|scans={scans_c}")
+        Err(_):
+            print("BENCH|js|{tier}|{name}|cold|-1|PARSE_ERR|comp=0|calls=0")
+    interp_cold.close()
+
+    if run_warm and setup_src != "":
+        var interp_warm = JsInterpreter.new(logger)
+        interp_warm.execution_step_budget = 60000000
+        if not enable_jit:
+            var cfg_w = interp_warm.jir_state.coordinator.hotspot.config
+            cfg_w.allow_jit = false
+            interp_warm.jir_state.coordinator.hotspot.config = cfg_w
+        match JsParser.new(setup_src, logger).parse_program():
+            Ok(sp): val _ = interp_warm.execute(sp)
+            Err(_): print("BENCH|js|{tier}|{name}|warm_setup|-1|PARSE_ERR|comp=0|calls=0")
+        match JsParser.new(call_src, logger).parse_program():
+            Ok(cp):
+                val _ = interp_warm.execute(cp)
+                val t0 = time_now_unix_micros()
+                val res = interp_warm.execute(cp)
+                val dt = time_now_unix_micros() - t0
+                var out = "ERR"
+                if res.is_ok():
+                    out = js_to_string(interp_warm.lookup_global_value("r") ?? res.unwrap())
+                val comp_w = interp_warm.jir_state.coordinator.jit_compiled_count
+                val deopt_w = interp_warm.jir_state.coordinator.jit_deopt_count
+                val ab_w = interp_warm.jir_state.analysis_builds
+                val ah_w = interp_warm.jir_state.analysis_cache_hits
+                val scans_w = interp_warm.object_store.scan_ops
+                val tier_lbl = if enable_jit and comp_w == 0: "interpreter-fallback" else: tier
+                print("BENCH|js|{tier_lbl}|{name}|warm|{dt}|{out}|comp={comp_w}|calls={interp_warm.jir_state.coordinator.jit_native_calls}|deopt={deopt_w}|ab={ab_w}|ah={ah_w}|scans={scans_w}")
+            Err(_):
+                print("BENCH|js|{tier}|{name}|warm|-1|PARSE_ERR|comp=0|calls=0")
+        interp_warm.close()
+
+fn _bench_js(name: text, setup_src: text, call_src: text, run_baseline: bool):
+    _bench_js_mode(name, setup_src, call_src, true, true)
+    if run_baseline:
+        _bench_js_mode(name, setup_src, call_src, false, false)
+
+fn _bench_ss_mode(name: text, setup_src: text, call_src: text, enable_jit: bool, run_warm: bool):
+    val tier = if enable_jit: "jir" else: "ast_eval"
+    val dom = _build_bench_dom(2, 4)
+    var vm_cold = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm_cold.install_document(dom, true)
+    vm_cold.budget.step_limit = 60000000
+    if not enable_jit:
+        var cfg = vm_cold.store.jir_state.coordinator.hotspot.config
+        cfg.allow_jit = false
+        vm_cold.store.jir_state.coordinator.hotspot.config = cfg
+    val full_src = if setup_src != "": "{setup_src}\n{call_src}" else: call_src
+    val t0 = time_now_unix_micros()
+    val ok_c = vm_cold.execute(full_src)
+    val dt_c = time_now_unix_micros() - t0
+    val out_c = if ok_c: vm_cold.logs.join(",") else: "ERR:{vm_cold.error}"
+    val comp_c = vm_cold.store.jir_state.coordinator.jit_compiled_count
+    val deopt_c = vm_cold.store.jir_state.coordinator.jit_deopt_count
+    val ab_c = vm_cold.store.jir_state.analysis_builds
+    val ah_c = vm_cold.store.jir_state.analysis_cache_hits
+    val tier_lbl = if enable_jit and comp_c == 0: "ast-eval-fallback" else: tier
+    print("BENCH|ss|{tier_lbl}|{name}|cold|{dt_c}|{out_c}|comp={comp_c}|calls={vm_cold.store.jir_state.coordinator.jit_native_calls}|deopt={deopt_c}|ab={ab_c}|ah={ah_c}")
+    vm_cold.close()
+
+    if run_warm and setup_src != "":
+        var vm_warm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm_warm.install_document(dom, true)
+        vm_warm.budget.step_limit = 60000000
+        if not enable_jit:
+            var cfg_w = vm_warm.store.jir_state.coordinator.hotspot.config
+            cfg_w.allow_jit = false
+            vm_warm.store.jir_state.coordinator.hotspot.config = cfg_w
+        val _ = vm_warm.execute(setup_src)
+        val _ = vm_warm.execute(call_src)
+        vm_warm.logs = []
+        val t1 = time_now_unix_micros()
+        val ok_w = vm_warm.execute(call_src)
+        val dt_w = time_now_unix_micros() - t1
+        val out_w = if ok_w: vm_warm.logs.join(",") else: "ERR:{vm_warm.error}"
+        val comp_w = vm_warm.store.jir_state.coordinator.jit_compiled_count
+        val deopt_w = vm_warm.store.jir_state.coordinator.jit_deopt_count
+        val ab_w = vm_warm.store.jir_state.analysis_builds
+        val ah_w = vm_warm.store.jir_state.analysis_cache_hits
+        val tier_lbl = if enable_jit and comp_w == 0: "ast-eval-fallback" else: tier
+        print("BENCH|ss|{tier_lbl}|{name}|warm|{dt_w}|{out_w}|comp={comp_w}|calls={vm_warm.store.jir_state.coordinator.jit_native_calls}|deopt={deopt_w}|ab={ab_w}|ah={ah_w}")
+        vm_warm.close()
+
+fn _bench_ss(name: text, setup_src: text, call_src: text, run_baseline: bool):
+    _bench_ss_mode(name, setup_src, call_src, true, true)
+    if run_baseline:
+        _bench_ss_mode(name, setup_src, call_src, false, false)
+
+fn _bench_dom():
+    val big_dom = _build_bench_dom(32, 32)
+    val gen = DomDocumentGeneration.create(1).unwrap()
+    val index = dom_identity_index_build(big_dom, gen).unwrap()
+    var bridge = JsDomBridge.new(big_dom, index)
+    val target_route = bridge.route_for_author_id("item-1020").unwrap()
+    val sec_route = bridge.route_for_author_id("sec-31").unwrap()
+    val t_br0 = time_now_unix_micros()
+    var br_hits = 0
+    var mi = 0
+    while mi < 20:
+        if bridge.find_by_id("item-1020").is_some(): br_hits = br_hits + 1
+        if be_dom_query_selector(big_dom, ".tail-marker").is_some(): br_hits = br_hits + 1
+        br_hits = br_hits + be_dom_query_selector_all(big_dom, ".special").len()
+        val _a = bridge.set_attribute(target_route, "data-k", mi.to_text())
+        val _b = bridge.add_class(target_route, "hot")
+        val _c = bridge.remove_class(target_route, "hot")
+        var child = BeDomNode.element_with_id(90000 + mi, "span")
+        child.set_attr("id", "inc-" + mi.to_text())
+        val _d = bridge.append_child(sec_route, child)
+        val c_route = bridge.route_for_author_id("inc-" + mi.to_text()).unwrap()
+        val _e = bridge.remove_child(sec_route, c_route)
+        mi = mi + 1
+    val dt_br = time_now_unix_micros() - t_br0
+    print("BENCH|dom|bridge|bridge_qm_1024|cold|{dt_br}|{br_hits}:{bridge.get_attribute(target_route, \"data-k\")}|comp=0|calls=0")
+
+    var ss_vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    ss_vm.install_document(_build_bench_dom(8, 16), true)
+    val ss_dom_src = "val el = document.getElementById(\"item-100\")\nvar k = 0\nwhile k < 20:\n    el.setAttribute(\"data-k\", \"{{k}}\")\n    el.classList.add(\"hot\")\n    el.classList.remove(\"hot\")\n    val c = document.createElement(\"span\")\n    el.appendChild(c)\n    el.removeChild(c)\n    k += 1\nprint(el.getAttribute(\"data-k\"))\n"
+    val t_ss0 = time_now_unix_micros()
+    val _ = ss_vm.execute(ss_dom_src)
+    val dt_ss = time_now_unix_micros() - t_ss0
+    print("BENCH|ss|ast-eval-dom|dom_qm_128|cold|{dt_ss}|{ss_vm.logs.join(\",\")}|comp=0|calls=0")
+    ss_vm.close()
+
+    val js_dom = _build_bench_dom(4, 8)
+    val t_js0 = time_now_unix_micros()
+    val js_res = run_page_scripts_with_dom(js_dom, [
+        "var el = document.getElementById('item-20'); for (var k = 0; k < 20; k = k + 1) { el.setAttribute('data-k', String(k)); el.classList.add('hot'); el.classList.remove('hot'); var c = document.createElement('span'); el.appendChild(c); el.removeChild(c); } el.getAttribute('data-k')"
+    ])
+    val dt_js = time_now_unix_micros() - t_js0
+    print("BENCH|js|bc-interp-dom|dom_qm_32|cold|{dt_js}|{js_res.join(\",\")}|comp=0|calls=0")
+
+    var ss_inc_vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    ss_inc_vm.install_document(_build_bench_dom(32, 32), true)
+    ss_inc_vm.budget.step_limit = 60000000
+    val ss_inc_src = "val target = document.getElementById(\"item-500\")\nvar hits = 0\nvar i = 0\nwhile i < 200:\n    target.setAttribute(\"data-step\", \"{{i}}\")\n    target.classList.add(\"hot\")\n    target.classList.remove(\"hot\")\n    val q = document.getElementById(\"item-500\")\n    if q != nil:\n        hits = hits + 1\n    val specs = document.querySelectorAll(\".special\")\n    hits = hits + specs.len()\n    i += 1\nprint(hits)\n"
+    val t_ssi0 = time_now_unix_micros()
+    val _ = ss_inc_vm.execute(ss_inc_src)
+    val dt_ssi = time_now_unix_micros() - t_ssi0
+    print("BENCH|ss|dom-inc|ss_dom_inc_1024|cold|{dt_ssi}|{ss_inc_vm.logs.join(\",\")}|rebuilds={ss_inc_vm.dom_index_rebuild_count}|inc={ss_inc_vm.dom_index_incremental_count}")
+    ss_inc_vm.close()
+
+fn main():
+    _bench_js("loop200k", "function loop200k() { var s = 0; for (var i = 0; i < 200000; i = i + 1) { s = s + i; } return s; }", "var r = '' + loop200k();", true)
+    _bench_js("call5k", "function step(x) { return x + 1; } function call5k() { var s = 0; for (var i = 0; i < 5000; i = i + 1) { s = step(s); } return s; }", "var r = '' + call5k();", true)
+    _bench_js("call50k", "function step(x) { return x + 1; } function call50k() { var s = 0; for (var i = 0; i < 50000; i = i + 1) { s = step(s); } return s; }", "var r = '' + call50k();", false)
+    _bench_js("fib15", "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }", "var r = '' + fib(15);", true)
+    _bench_js("fib20", "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }", "var r = '' + fib(20);", false)
+    _bench_js("fib35", "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } fib(10);", "var r = '' + fib(35);", false)
+    _bench_js("b1_4000", "function b1(n) { var s = 0; var i = 0; while (i < n) { s = s + (i * 3 + 1) % 7; i = i + 1; } return s; }", "var r = '' + b1(4000);", true)
+    _bench_js("id200k", "function id(x) { return x; } function run() { var s = 0; for (var i = 0; i < 200000; i = i + 1) { s = s + id(i); } return s; }", "var r = '' + run();", false)
+    _bench_js("new20k", "", "function Pair(x, y) { this.x = x; this.y = y; } function run() { var s = 0; for (var i = 0; i < 20000; i = i + 1) { var p = new Pair(i, i + 1); s = s + p.x + p.y; } return s; } var r = '' + run();", false)
+    _bench_js("pair20k_mono", "function Pair(x, y) { this.x = x; this.y = y; } function runPair() { var s = 0; for (var i = 0; i < 20000; i = i + 1) { var p = new Pair(i, i + 1); s = s + p.x + p.y; } return s; }", "var r = '' + runPair();", false)
+    _bench_js("poly4_20k", "function readX(o) { return o.x; } function runPoly() { var a = [ { x: 1 }, { a: 1, x: 2 }, { b: 1, c: 2, x: 3 }, { d: 1, e: 2, f: 3, x: 4 } ]; var s = 0; for (var i = 0; i < 20000; i = i + 1) { s = s + readX(a[i & 3]); } return s; }", "var r = '' + runPoly();", false)
+
+    _bench_ss("loop200k", "fn loop200k():\n    var s = 0\n    for i in 0..200000:\n        s = s + i\n    return s\n", "print(loop200k())\n", false)
+    _bench_ss("call5k", "fn step(x):\n    return x + 1\nfn call5k():\n    var s = 0\n    for i in 0..5000:\n        s = step(s)\n    return s\n", "print(call5k())\n", true)
+    _bench_ss("call50k", "fn step(x):\n    return x + 1\nfn call50k():\n    var s = 0\n    for i in 0..50000:\n        s = step(s)\n    return s\n", "print(call50k())\n", false)
+    _bench_ss("fib15", "fn fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n", "print(fib(15))\n", true)
+    _bench_ss("fib20", "fn fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n", "print(fib(20))\n", false)
+    _bench_ss("fib35", "fn fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n", "print(fib(35))\n", false)
+    _bench_ss("b1_4000", "fn b1(n):\n    var s = 0\n    var i = 0\n    while i < n:\n        s = s + (i * 3 + 1) % 7\n        i += 1\n    return s\n", "print(b1(4000))\n", true)
+    _bench_ss("id200k", "fn id(x):\n    return x\nfn run_id():\n    var s = 0\n    for i in 0..200000:\n        s = s + id(i)\n    return s\n", "print(run_id())\n", false)
+    _bench_ss("new20k", "", "var s = 0\nvar i = 0\nwhile i < 20000:\n    val p = {x: i, y: i + 1}\n    s = s + p[\"x\"] + p[\"y\"]\n    i += 1\nprint(s)\n", false)
+    _bench_ss("ss_float_helper_50k", "fn scale(x: f64, k: f64) -> f64:\n    return x * k + 0.5\nfn run_float() -> f64:\n    var s = 0.0\n    var i = 0\n    while i < 50000:\n        s = s + scale(1.5, 2.0)\n        i += 1\n    return s\n", "print(run_float())\n", true)
+
+    _bench_dom()

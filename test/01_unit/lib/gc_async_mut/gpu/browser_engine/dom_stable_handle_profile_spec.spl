@@ -1,0 +1,869 @@
+# Purpose and audience: executable specification for DomStableHandleStore
+# covering generation-qualified stable handles across child-vector growth,
+# sparse-sidecar rehashes, atomic storage profile switches (Compact/Mutable/Sparse),
+# detach/reinsert, deferred slot reclamation under leases/pins, physical pin
+# relocation blocking, snapshot lease isolation, instrumentation counters, and
+# a seeded edit-trace shadow-check comparing all 3 storage profiles against a
+# canonical reference tree oracle.
+# @req REQ-DOM-STABLE-HANDLE-P1
+# @cover src/lib/gc_async_mut/gpu/browser_engine/dom_stable_handle_store.spl
+# @cover src/lib/common/structural/identity/stable_handle_v1.spl
+
+use std.spec.{describe, context, it, expect, step}
+
+use std.common.structural.identity.stable_handle_v1.{
+    StableHandleStatusV1,
+    StableHandleV1,
+    physical_pin_blocks_relocation_v1,
+    stable_handle_equal_v1,
+    stable_handle_hash_v1,
+    stable_handle_is_valid_v1,
+    stable_handle_status_name_v1,
+    stable_handle_v1
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{
+    BeDomNode,
+    be_dom_query_selector_all
+}
+use std.gc_async_mut.gpu.browser_engine.dom_stable_handle_store.{
+    DomNodeKind,
+    DomPhysicalPinSpec,
+    DomStableHandleCounters,
+    DomStableHandleStore,
+    DomStorageProfile,
+    dom_node_kind_name,
+    dom_physical_pin_default_spec,
+    dom_storage_profile_name
+}
+
+# ----------------------------------------------------------------------------
+# Reference tree oracle for seeded edit-trace shadow-check
+# ----------------------------------------------------------------------------
+
+struct _RefNode:
+    live: bool
+    attached: bool
+    tag: text
+    text_data: text
+    parent: i64
+    children: [i64]
+    attr_keys: [text]
+    attr_vals: [text]
+
+class _RefDomOracle:
+    nodes: [_RefNode]
+    root_id: i64
+
+    static fn create() -> _RefDomOracle:
+        _RefDomOracle(nodes: [], root_id: -1)
+
+    me alloc_node(tag: text, text_data: text) -> i64:
+        val nid = self.nodes.len()
+        val is_root = self.root_id < 0
+        if is_root:
+            self.root_id = nid
+        self.nodes.push(_RefNode(
+            live: true,
+            attached: is_root,
+            tag: tag,
+            text_data: text_data,
+            parent: -1,
+            children: [],
+            attr_keys: [],
+            attr_vals: []
+        ))
+        nid
+
+    fn _is_ancestor_or_self(anc: i64, nid: i64) -> bool:
+        var cur = nid
+        var guard = self.nodes.len() + 2
+        while cur >= 0 and guard > 0:
+            if cur == anc:
+                return true
+            cur = self.nodes[cur].parent
+            guard = guard - 1
+        false
+
+    me _mark_attached(nid: i64, attached: bool):
+        var stack: [i64] = [nid]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            if cur < 0 or cur >= self.nodes.len() or not self.nodes[cur].live:
+                continue
+            var n = self.nodes[cur]
+            n.attached = attached
+            self.nodes[cur] = n
+            var ci = n.children.len() - 1
+            while ci >= 0:
+                stack.push(n.children[ci])
+                ci = ci - 1
+
+    me _unlink(cid: i64):
+        var c = self.nodes[cid]
+        val pid = c.parent
+        if pid >= 0:
+            var p = self.nodes[pid]
+            var kept: [i64] = []
+            var i = 0
+            while i < p.children.len():
+                if p.children[i] != cid:
+                    kept.push(p.children[i])
+                i = i + 1
+            p.children = kept
+            self.nodes[pid] = p
+        c.parent = -1
+        self.nodes[cid] = c
+
+    me set_attr(nid: i64, k: text, v: text):
+        if nid < 0 or nid >= self.nodes.len() or not self.nodes[nid].live:
+            return
+        var n = self.nodes[nid]
+        var found = false
+        var i = 0
+        while i < n.attr_keys.len():
+            if n.attr_keys[i] == k:
+                n.attr_vals[i] = v
+                found = true
+                break
+            i = i + 1
+        if not found:
+            n.attr_keys.push(k)
+            n.attr_vals.push(v)
+        self.nodes[nid] = n
+
+    me remove_attr(nid: i64, k: text):
+        if nid < 0 or nid >= self.nodes.len() or not self.nodes[nid].live:
+            return
+        var n = self.nodes[nid]
+        var nk: [text] = []
+        var nv: [text] = []
+        var i = 0
+        while i < n.attr_keys.len():
+            if n.attr_keys[i] != k:
+                nk.push(n.attr_keys[i])
+                nv.push(n.attr_vals[i])
+            i = i + 1
+        n.attr_keys = nk
+        n.attr_vals = nv
+        self.nodes[nid] = n
+
+    me set_text(nid: i64, t: text):
+        if nid < 0 or nid >= self.nodes.len() or not self.nodes[nid].live:
+            return
+        var n = self.nodes[nid]
+        n.text_data = t
+        self.nodes[nid] = n
+
+    me detach(nid: i64):
+        if nid < 0 or nid >= self.nodes.len() or not self.nodes[nid].live:
+            return
+        self._unlink(nid)
+        self._mark_attached(nid, false)
+        if self.root_id == nid:
+            self.root_id = -1
+
+    me reinsert(pid: i64, cid: i64, before_id: i64) -> bool:
+        if pid < 0 or cid < 0 or not self.nodes[pid].live or not self.nodes[cid].live:
+            return false
+        if self._is_ancestor_or_self(cid, pid):
+            return false
+        if before_id >= 0:
+            if not self.nodes[before_id].live or before_id == cid or self.nodes[before_id].parent != pid:
+                return false
+        self._unlink(cid)
+        if self.root_id == cid:
+            self.root_id = -1
+        var p = self.nodes[pid]
+        if before_id < 0:
+            p.children.push(cid)
+        else:
+            var nk: [i64] = []
+            var ins = false
+            var i = 0
+            while i < p.children.len():
+                if p.children[i] == before_id:
+                    nk.push(cid)
+                    ins = true
+                nk.push(p.children[i])
+                i = i + 1
+            if not ins:
+                nk.push(cid)
+            p.children = nk
+        self.nodes[pid] = p
+        var c = self.nodes[cid]
+        c.parent = pid
+        self.nodes[cid] = c
+        val p_att = (pid == self.root_id) or self.nodes[pid].attached
+        self._mark_attached(cid, p_att)
+        true
+
+    me free_subtree(nid: i64):
+        if nid < 0 or nid >= self.nodes.len() or not self.nodes[nid].live:
+            return
+        self._unlink(nid)
+        var stack: [i64] = [nid]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            if cur < 0 or cur >= self.nodes.len() or not self.nodes[cur].live:
+                continue
+            var n = self.nodes[cur]
+            n.live = false
+            n.attached = false
+            n.parent = -1
+            self.nodes[cur] = n
+            if self.root_id == cur:
+                self.root_id = -1
+            var ci = n.children.len() - 1
+            while ci >= 0:
+                stack.push(n.children[ci])
+                ci = ci - 1
+
+    fn live_count() -> i64:
+        var cnt = 0
+        var i = 0
+        while i < self.nodes.len():
+            if self.nodes[i].live:
+                cnt = cnt + 1
+            i = i + 1
+        cnt
+
+    fn serialize_preorder() -> text:
+        if self.root_id < 0 or not self.nodes[self.root_id].live:
+            return ""
+        var lines: [text] = []
+        var stack: [i64] = [self.root_id]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            val n = self.nodes[cur]
+            if not n.live:
+                continue
+            var pairs: [text] = []
+            var ai = 0
+            while ai < n.attr_keys.len():
+                pairs.push("{n.attr_keys[ai]}={n.attr_vals[ai]}")
+                ai = ai + 1
+            pairs = _sort_texts(pairs)
+            lines.push("{n.tag}|{n.text_data}|{pairs.join(\",\")}|{n.children.len()}")
+            var ci = n.children.len() - 1
+            while ci >= 0:
+                stack.push(n.children[ci])
+                ci = ci - 1
+        lines.join("\n")
+
+    fn find_by_id_index(id_val: text) -> i64:
+        if id_val == "" or self.root_id < 0 or not self.nodes[self.root_id].live:
+            return -1
+        var stack: [i64] = [self.root_id]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            val n = self.nodes[cur]
+            if not n.live:
+                continue
+            var ai = 0
+            while ai < n.attr_keys.len():
+                if n.attr_keys[ai] == "id" and n.attr_vals[ai] == id_val:
+                    return cur
+                ai = ai + 1
+            var ci = n.children.len() - 1
+            while ci >= 0:
+                stack.push(n.children[ci])
+                ci = ci - 1
+        -1
+
+fn _sort_texts(items: [text]) -> [text]:
+    var out = items
+    var i = 1
+    while i < out.len():
+        val key = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > key:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = key
+        i = i + 1
+    out
+
+fn _serialize_store_preorder(mut store: DomStableHandleStore) -> text:
+    val handles = store.preorder_handles()
+    var lines: [text] = []
+    var i = 0
+    while i < handles.len():
+        val view_res = store.get_node_view(handles[i])
+        match view_res:
+            case Ok(v):
+                var pairs: [text] = []
+                var ai = 0
+                while ai < v.attr_keys.len():
+                    pairs.push("{v.attr_keys[ai]}={v.attr_vals[ai]}")
+                    ai = ai + 1
+                pairs = _sort_texts(pairs)
+                lines.push("{v.tag}|{v.text_data}|{pairs.join(\",\")}|{v.children.len()}")
+            case Err(_):
+                lines.push("ERR")
+        i = i + 1
+    lines.join("\n")
+
+fn _prng_next(seed: i64) -> i64:
+    val next = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    next
+
+describe "DomStableHandleStore Phase 1 storage & handle contracts":
+
+    it "keeps StableHandleV1 identity and hash invariant across Mutable child-vector growth":
+        step("Allocate parent and 20 children in Mutable profile to force repeated child-vector growth")
+        var store = DomStableHandleStore.create(DomStorageProfile.Mutable)
+        expect(dom_storage_profile_name(store.current_profile())).to_equal("mutable")
+
+        val doc = store.alloc_document().unwrap()
+        val list_el = store.alloc_element("ul").unwrap()
+        val _a0 = store.append_child(doc, list_el).unwrap()
+
+        var child_handles: [StableHandleV1] = []
+        var child_hashes: [u64] = []
+        var i = 0
+        while i < 20:
+            val li = store.alloc_element("li").unwrap()
+            val _sa = store.set_attr(li, "data-idx", "{i}").unwrap()
+            val _ap = store.append_child(list_el, li).unwrap()
+            child_handles.push(li)
+            child_hashes.push(stable_handle_hash_v1(li))
+            i = i + 1
+
+        val c = store.current_counters()
+        expect(c.allocations).to_equal(22)
+        expect(c.child_vector_growths).to_be_greater_than(2)
+        expect(c.copies).to_be_greater_than(0)
+
+        val children = store.get_children(list_el).unwrap()
+        expect(children.len()).to_equal(20)
+        var j = 0
+        while j < 20:
+            expect(stable_handle_equal_v1(children[j], child_handles[j])).to_equal(true)
+            expect(stable_handle_hash_v1(children[j])).to_equal(child_hashes[j])
+            expect(store.get_attr(child_handles[j], "data-idx").unwrap()).to_equal("{j}")
+            j = j + 1
+
+    it "keeps StableHandleV1 and Dict hash keys invariant across Sparse sidecar rehashes":
+        step("Populate Sparse profile past load factor and trigger explicit rehash")
+        var store = DomStableHandleStore.create(DomStorageProfile.Sparse)
+        expect(dom_storage_profile_name(store.current_profile())).to_equal("sparse")
+
+        val root = store.alloc_document().unwrap()
+        var handles: [StableHandleV1] = []
+        var hash_map: Dict<text, text> = {}
+
+        var i = 0
+        while i < 18:
+            val el = store.alloc_element("item").unwrap()
+            val _sa = store.set_attr(el, "id", "n-{i}").unwrap()
+            val _ap = store.append_child(root, el).unwrap()
+            handles.push(el)
+            hash_map["{stable_handle_hash_v1(el)}"] = "n-{i}"
+            i = i + 1
+
+        val epoch_after_auto = store.current_version_triplet().representation_epoch
+        val rehash_res = store.rehash_sparse_sidecar().unwrap()
+        expect(rehash_res.representation_epoch).to_be_greater_than(epoch_after_auto)
+        expect(rehash_res.owner_incarnation).to_equal(1u64)
+
+        val c = store.current_counters()
+        expect(c.rehashes).to_be_greater_than(1)
+        expect(c.copies).to_be_greater_than(0)
+
+        var k = 0
+        while k < handles.len():
+            val h = handles[k]
+            expect(store.is_valid_handle(h)).to_equal(true)
+            expect(store.get_attr(h, "id").unwrap()).to_equal("n-{k}")
+            val key_now = "{stable_handle_hash_v1(h)}"
+            expect(hash_map[key_now]).to_equal("n-{k}")
+            val found = store.find_by_id("n-{k}")
+            expect(found.is_some()).to_equal(true)
+            if val Some(fh) = found:
+                expect(stable_handle_equal_v1(fh, h)).to_equal(true)
+            k = k + 1
+
+    it "preserves handles, hashes, DOM tree, and BeDomNode queries across all profile switches":
+        step("Build DOM tree and switch atomically across Mutable -> Compact -> Sparse -> Mutable")
+        var store = DomStableHandleStore.create(DomStorageProfile.Mutable)
+        val doc = store.alloc_document().unwrap()
+        val body = store.alloc_element("body").unwrap()
+        val nav = store.alloc_element("nav").unwrap()
+        val txt = store.alloc_text("hello-dom").unwrap()
+        val _s1 = store.set_attr(nav, "id", "main-nav").unwrap()
+        val _s2 = store.set_attr(nav, "class", "bar primary").unwrap()
+        val _a1 = store.append_child(doc, body).unwrap()
+        val _a2 = store.append_child(body, nav).unwrap()
+        val _a3 = store.append_child(nav, txt).unwrap()
+
+        val nav_hash = stable_handle_hash_v1(nav)
+        val txt_hash = stable_handle_hash_v1(txt)
+        val baseline_tree = _serialize_store_preorder(store)
+
+        val v1 = store.switch_profile(DomStorageProfile.Compact).unwrap()
+        expect(dom_storage_profile_name(store.current_profile())).to_equal("compact")
+        expect(v1.representation_epoch).to_equal(1u32)
+        expect(store.mut_nodes.len()).to_equal(0)
+        expect(_serialize_store_preorder(store)).to_equal(baseline_tree)
+        expect(stable_handle_hash_v1(nav)).to_equal(nav_hash)
+
+        val v2 = store.switch_profile(DomStorageProfile.Sparse).unwrap()
+        expect(dom_storage_profile_name(store.current_profile())).to_equal("sparse")
+        expect(v2.representation_epoch).to_equal(2u32)
+        expect(store.compact_slots.len()).to_equal(0)
+        expect(_serialize_store_preorder(store)).to_equal(baseline_tree)
+        expect(store.get_text(txt).unwrap()).to_equal("hello-dom")
+        expect(stable_handle_hash_v1(txt)).to_equal(txt_hash)
+
+        val v3 = store.switch_profile(DomStorageProfile.Mutable).unwrap()
+        expect(dom_storage_profile_name(store.current_profile())).to_equal("mutable")
+        expect(v3.representation_epoch).to_equal(3u32)
+        expect(store.sparse_records.len()).to_equal(0)
+        expect(_serialize_store_preorder(store)).to_equal(baseline_tree)
+
+        val be_root = store.to_be_dom_node(doc).unwrap()
+        val matches = be_dom_query_selector_all(be_root, "nav#main-nav.primary")
+        expect(matches.len()).to_equal(1)
+        expect(matches[0].get_attr("class")).to_equal("bar primary")
+
+        val counters = store.current_counters()
+        expect(counters.profile_switches).to_equal(3)
+        expect(counters.copies).to_be_greater_than(0)
+
+    it "keeps subtree handles valid across detach, offline edit, and reinsert while rejecting cycles":
+        step("Detach a subtree, mutate it while detached, reject cyclic reinsert, then reinsert before sibling")
+        var store = DomStableHandleStore.create(DomStorageProfile.Compact)
+        val doc = store.alloc_document().unwrap()
+        val body = store.alloc_element("body").unwrap()
+        val s1 = store.alloc_element("section").unwrap()
+        val s2 = store.alloc_element("section").unwrap()
+        val card = store.alloc_element("div").unwrap()
+        val label = store.alloc_text("card-text").unwrap()
+
+        val _s1_id = store.set_attr(s1, "id", "sec-1").unwrap()
+        val _s2_id = store.set_attr(s2, "id", "sec-2").unwrap()
+        val _c_id = store.set_attr(card, "id", "card-1").unwrap()
+
+        val _a1 = store.append_child(doc, body).unwrap()
+        val _a2 = store.append_child(body, s1).unwrap()
+        val _a3 = store.append_child(body, s2).unwrap()
+        val _a4 = store.append_child(s1, card).unwrap()
+        val _a5 = store.append_child(card, label).unwrap()
+
+        val old_parent = store.detach(s1).unwrap()
+        expect(old_parent.is_some()).to_equal(true)
+        if val Some(op) = old_parent:
+            expect(stable_handle_equal_v1(op, body)).to_equal(true)
+
+        expect(store.is_valid_handle(s1)).to_equal(true)
+        expect(store.is_valid_handle(card)).to_equal(true)
+        expect(store.is_valid_handle(label)).to_equal(true)
+        expect(store.is_attached(s1)).to_equal(false)
+        expect(store.is_attached(card)).to_equal(false)
+        expect(store.find_by_id("card-1").is_none()).to_equal(true)
+
+        # Mutate detached subtree
+        val _u1 = store.set_attr(card, "data-state", "detached-edit").unwrap()
+        val _u2 = store.set_text(label, "updated-card-text").unwrap()
+
+        # Cycle attempt (insert ancestor s1 under descendant card) must fail
+        val cyc_res = store.append_child(card, s1)
+        expect(cyc_res.is_err()).to_equal(true)
+
+        # Reinsert s1 after s2, then move before s2
+        val _r1 = store.append_child(body, s1).unwrap()
+        expect(store.is_attached(s1)).to_equal(true)
+        expect(store.is_attached(card)).to_equal(true)
+        val kids_after_append = store.get_children(body).unwrap()
+        expect(stable_handle_equal_v1(kids_after_append[0], s2)).to_equal(true)
+        expect(stable_handle_equal_v1(kids_after_append[1], s1)).to_equal(true)
+
+        val _r2 = store.insert_before(body, s1, s2).unwrap()
+        val kids_after_before = store.get_children(body).unwrap()
+        expect(stable_handle_equal_v1(kids_after_before[0], s1)).to_equal(true)
+        expect(stable_handle_equal_v1(kids_after_before[1], s2)).to_equal(true)
+        expect(store.get_attr(card, "data-state").unwrap()).to_equal("detached-edit")
+        expect(store.get_text(label).unwrap()).to_equal("updated-card-text")
+
+    it "reclaims slots only when zero leases/pins exist and retires exhausted slots without wraparound":
+        step("Verify deferred reclamation under lease/pin and terminal retirement at max_generation")
+        var store = DomStableHandleStore.create_with_max_gen(DomStorageProfile.Mutable, 3u32)
+        val doc = store.alloc_document().unwrap()
+        val n1 = store.alloc_element("div").unwrap()
+        val _ap = store.append_child(doc, n1).unwrap()
+
+        # Acquire a snapshot lease -> free n1 must defer reclamation
+        val lease = store.acquire_snapshot_lease().unwrap()
+        val _f1 = store.free_node(n1).unwrap()
+        expect(store.live_count()).to_equal(1)
+        expect(store.pending_reclaim_count()).to_equal(1)
+        expect(store.free_slot_count()).to_equal(0)
+        expect(stable_handle_status_name_v1(store.validate_handle(n1))).to_equal("slot_free")
+
+        # New allocation must NOT reuse pending slot 1 while lease is active
+        val n2 = store.alloc_element("span").unwrap()
+        expect(n2.slot_index).to_equal(2u32)
+
+        # Snapshot lease still sees n1
+        expect(store.snapshot_get_node_view(lease, n1).unwrap().tag).to_equal("div")
+
+        # Release lease -> slot 1 is reclaimed and generation bumps 1 -> 2
+        val rel_lease = store.release_snapshot_lease(lease).unwrap()
+        expect(rel_lease.active).to_equal(false)
+        expect(store.pending_reclaim_count()).to_equal(0)
+        expect(store.free_slot_count()).to_equal(1)
+        expect(stable_handle_status_name_v1(store.validate_handle(n1))).to_equal("stale_generation")
+
+        # Next alloc reuses slot 1 at generation 2
+        val n1_gen2 = store.alloc_element("p").unwrap()
+        expect(n1_gen2.slot_index).to_equal(1u32)
+        expect(n1_gen2.slot_generation).to_equal(2u32)
+        expect(stable_handle_status_name_v1(store.validate_handle(n1))).to_equal("stale_generation")
+        expect(store.get_tag(n1_gen2).unwrap()).to_equal("p")
+
+        # Free n1_gen2 -> gen 3, reuse -> gen 3, free at max_generation=3 -> permanent retirement
+        val _f2 = store.free_node(n1_gen2).unwrap()
+        val n1_gen3 = store.alloc_element("b").unwrap()
+        expect(n1_gen3.slot_index).to_equal(1u32)
+        expect(n1_gen3.slot_generation).to_equal(3u32)
+
+        val _f3 = store.free_node(n1_gen3).unwrap()
+        expect(store.free_slot_count()).to_equal(0)
+        expect(store.current_counters().retired_slots).to_equal(1)
+        expect(stable_handle_status_name_v1(store.validate_handle(n1_gen3))).to_equal("generation_exhausted")
+        expect(stable_handle_status_name_v1(store.validate_handle(n1))).to_equal("stale_generation")
+
+        # Next allocation cannot reuse retired slot 1 (gets slot 3)
+        val n3 = store.alloc_element("em").unwrap()
+        expect(n3.slot_index).to_equal(3u32)
+
+        # Cross-store WrongOwner & post-reset RetiredOwner checks
+        var other = DomStableHandleStore.create(DomStorageProfile.Mutable)
+        val foreign = other.alloc_element("div").unwrap()
+        expect(stable_handle_status_name_v1(store.validate_handle(foreign))).to_equal("wrong_owner")
+        val _rst = store.reset().unwrap()
+        expect(stable_handle_status_name_v1(store.validate_handle(n3))).to_equal("retired_owner")
+
+    it "defers slot reclamation until BOTH active snapshot leases and physical pins are released":
+        step("Acquire both lease and pin, free a node, release lease first, then release pin")
+        var store = DomStableHandleStore.create(DomStorageProfile.Mutable)
+        val doc = store.alloc_document().unwrap()
+        val victim = store.alloc_element("div").unwrap()
+        val _ap = store.append_child(doc, victim).unwrap()
+
+        val lease = store.acquire_snapshot_lease().unwrap()
+        val pin = store.acquire_physical_pin(dom_physical_pin_default_spec()).unwrap()
+
+        val _fn = store.free_node(victim).unwrap()
+        expect(store.pending_reclaim_count()).to_equal(1)
+        expect(store.free_slot_count()).to_equal(0)
+
+        # Releasing only the lease must NOT reclaim while pin is still active
+        val _rl = store.release_snapshot_lease(lease).unwrap()
+        expect(store.pending_reclaim_count()).to_equal(1)
+        expect(store.free_slot_count()).to_equal(0)
+
+        # Releasing the final pin triggers reclamation
+        val _rp = store.release_physical_pin(pin).unwrap()
+        expect(store.pending_reclaim_count()).to_equal(0)
+        expect(store.free_slot_count()).to_equal(1)
+        expect(store.current_counters().reclamations).to_equal(1)
+        expect(stable_handle_status_name_v1(store.validate_handle(victim))).to_equal("stale_generation")
+
+    it "round-trips BeDomNode subtrees via import_be_dom_subtree and to_be_dom_node across profiles":
+        step("Import BeDomNode tree, switch profiles, and verify DOM query parity")
+        var be_doc = BeDomNode.document()
+        var be_body = BeDomNode.element_with_id(1, "body")
+        var be_card = BeDomNode.element_with_id(2, "div")
+        be_card.set_attr("id", "hero")
+        be_card.set_attr("class", "card active")
+        be_card.add_child(BeDomNode.text_node(3, "hero-body"))
+        be_body.add_child(be_card)
+        be_doc.add_child(be_body)
+
+        var store = DomStableHandleStore.create(DomStorageProfile.Compact)
+        val root_h = store.import_be_dom_subtree(be_doc).unwrap()
+        val _sw1 = store.switch_profile(DomStorageProfile.Sparse).unwrap()
+        val _sw2 = store.switch_profile(DomStorageProfile.Mutable).unwrap()
+
+        val hero_h = store.find_by_id("hero").unwrap()
+        expect(store.get_attr(hero_h, "class").unwrap()).to_equal("card active")
+
+        val out_be = store.to_be_dom_node(root_h).unwrap()
+        val q = be_dom_query_selector_all(out_be, "div#hero.active")
+        expect(q.len()).to_equal(1)
+        expect(q[0].children.len()).to_equal(1)
+        expect(q[0].children[0].data).to_equal("hero-body")
+
+    it "blocks incompatible profile switches, rehashes, and resets while ScopedPhysicalPinV1 is active":
+        step("Acquire physical pin, verify PinnedBlocked rejections, release pin, and confirm unblock")
+        var store = DomStableHandleStore.create(DomStorageProfile.Sparse)
+        val doc = store.alloc_document().unwrap()
+        val child = store.alloc_element("canvas").unwrap()
+        val _ap = store.append_child(doc, child).unwrap()
+
+        val pin = store.acquire_physical_pin(dom_physical_pin_default_spec()).unwrap()
+        expect(physical_pin_blocks_relocation_v1(pin)).to_equal(true)
+
+        val sw_err = store.switch_profile(DomStorageProfile.Compact)
+        expect(sw_err.is_err()).to_equal(true)
+        match sw_err:
+            case Err(st):
+                expect(stable_handle_status_name_v1(st)).to_equal("pinned_blocked")
+            case Ok(_):
+                expect(false).to_equal(true)
+
+        val reh_err = store.rehash_sparse_sidecar()
+        expect(reh_err.is_err()).to_equal(true)
+        val rst_err = store.reset()
+        expect(rst_err.is_err()).to_equal(true)
+
+        expect(dom_storage_profile_name(store.current_profile())).to_equal("sparse")
+        expect(store.current_counters().pinned_rejections).to_equal(3)
+
+        # Foreign pin release rejected with WrongOwner
+        var other = DomStableHandleStore.create(DomStorageProfile.Compact)
+        val foreign_pin = other.acquire_physical_pin(dom_physical_pin_default_spec()).unwrap()
+        val f_rel = store.release_physical_pin(foreign_pin)
+        match f_rel:
+            case Err(st):
+                expect(stable_handle_status_name_v1(st)).to_equal("wrong_owner")
+            case Ok(_):
+                expect(false).to_equal(true)
+
+        val rel_pin = store.release_physical_pin(pin).unwrap()
+        expect(rel_pin.active).to_equal(false)
+
+        # Double release rejected as ExpiredLease
+        val rel2 = store.release_physical_pin(rel_pin)
+        match rel2:
+            case Err(st):
+                expect(stable_handle_status_name_v1(st)).to_equal("expired_lease")
+            case Ok(_):
+                expect(false).to_equal(true)
+
+        val sw_ok = store.switch_profile(DomStorageProfile.Compact).unwrap()
+        expect(dom_storage_profile_name(store.current_profile())).to_equal("compact")
+        expect(sw_ok.representation_epoch).to_be_greater_than(0u32)
+        expect(store.get_tag(child).unwrap()).to_equal("canvas")
+
+    it "isolates SnapshotLeaseV1 generation views across live edits and profile switches":
+        step("Verify two snapshot leases see distinct epochs while live store mutates and switches")
+        var store = DomStableHandleStore.create(DomStorageProfile.Mutable)
+        val doc = store.alloc_document().unwrap()
+        val box = store.alloc_element("div").unwrap()
+        val msg = store.alloc_text("v1").unwrap()
+        val _sa1 = store.set_attr(box, "data-rev", "1").unwrap()
+        val _a1 = store.append_child(doc, box).unwrap()
+        val _a2 = store.append_child(box, msg).unwrap()
+
+        val lease1 = store.acquire_snapshot_lease().unwrap()
+        expect(stable_handle_status_name_v1(store.snapshot_validate(lease1))).to_equal("valid")
+
+        # Live edits + profile switch
+        val _sa2 = store.set_attr(box, "data-rev", "2").unwrap()
+        val _st2 = store.set_text(msg, "v2").unwrap()
+        val extra = store.alloc_element("badge").unwrap()
+        val _a3 = store.append_child(box, extra).unwrap()
+        val _sw = store.switch_profile(DomStorageProfile.Compact).unwrap()
+
+        # Epoch advanced, so snapshot_validate for current epoch reports expired_lease,
+        # yet retained snapshot view for lease1 still serves epoch 0 data cleanly.
+        expect(stable_handle_status_name_v1(store.snapshot_validate(lease1))).to_equal("expired_lease")
+        expect(store.snapshot_get_attr(lease1, box, "data-rev").unwrap()).to_equal("1")
+        expect(store.snapshot_get_node_view(lease1, msg).unwrap().text_data).to_equal("v1")
+        expect(store.snapshot_preorder_handles(lease1).unwrap().len()).to_equal(3)
+
+        val lease2 = store.acquire_snapshot_lease().unwrap()
+        expect(store.snapshot_get_attr(lease2, box, "data-rev").unwrap()).to_equal("2")
+        expect(store.snapshot_get_node_view(lease2, msg).unwrap().text_data).to_equal("v2")
+        expect(store.snapshot_preorder_handles(lease2).unwrap().len()).to_equal(4)
+
+        val rel1 = store.release_snapshot_lease(lease1).unwrap()
+        expect(rel1.active).to_equal(false)
+        val after_rel = store.snapshot_get_node_view(rel1, box)
+        match after_rel:
+            case Err(st):
+                expect(stable_handle_status_name_v1(st)).to_equal("expired_lease")
+            case Ok(_):
+                expect(false).to_equal(true)
+
+        # lease2 remains active and valid
+        expect(store.snapshot_get_attr(lease2, box, "data-rev").unwrap()).to_equal("2")
+        val _rel2 = store.release_snapshot_lease(lease2).unwrap()
+
+    it "matches reference tree oracle across a seeded 60-step edit trace in all 3 profiles":
+        step("Run deterministic PRNG edit trace across Compact, Mutable, Sparse, and Reference Oracle")
+        var oracle = _RefDomOracle.create()
+        var s_compact = DomStableHandleStore.create(DomStorageProfile.Compact)
+        var s_mutable = DomStableHandleStore.create(DomStorageProfile.Mutable)
+        var s_sparse = DomStableHandleStore.create(DomStorageProfile.Sparse)
+
+        val o_root = oracle.alloc_node("#document", "")
+        val c_root = s_compact.alloc_document().unwrap()
+        val m_root = s_mutable.alloc_document().unwrap()
+        val sp_root = s_sparse.alloc_document().unwrap()
+
+        var o_ids: [i64] = [o_root]
+        var c_handles: [StableHandleV1] = [c_root]
+        var m_handles: [StableHandleV1] = [m_root]
+        var sp_handles: [StableHandleV1] = [sp_root]
+
+        var seed: i64 = 133742
+        var step_idx = 0
+        while step_idx < 60:
+            seed = _prng_next(seed)
+            val op = seed % 8
+            val n_cnt = o_ids.len()
+
+            if op == 0 or op == 1:
+                # Alloc element or text and attach to a live node
+                seed = _prng_next(seed)
+                val is_text = (seed % 4) == 0
+                seed = _prng_next(seed)
+                val parent_pick = seed % n_cnt
+                val tag_names = ["div", "span", "p", "section", "li"]
+                val tag = tag_names[seed % 5]
+                val txt_val = "txt-{step_idx}"
+
+                val oid = if is_text: oracle.alloc_node("#text", txt_val) else: oracle.alloc_node(tag, "")
+                val ch = if is_text: s_compact.alloc_text(txt_val).unwrap() else: s_compact.alloc_element(tag).unwrap()
+                val mh = if is_text: s_mutable.alloc_text(txt_val).unwrap() else: s_mutable.alloc_element(tag).unwrap()
+                val sph = if is_text: s_sparse.alloc_text(txt_val).unwrap() else: s_sparse.alloc_element(tag).unwrap()
+
+                o_ids.push(oid)
+                c_handles.push(ch)
+                m_handles.push(mh)
+                sp_handles.push(sph)
+
+                if oracle.nodes[parent_pick].live and oracle.nodes[parent_pick].tag != "#text":
+                    val _or = oracle.reinsert(parent_pick, oid, -1)
+                    val _cr = s_compact.append_child(c_handles[parent_pick], ch).unwrap()
+                    val _mr = s_mutable.append_child(m_handles[parent_pick], mh).unwrap()
+                    val _spr = s_sparse.append_child(sp_handles[parent_pick], sph).unwrap()
+                else:
+                    val _or = oracle.reinsert(o_root, oid, -1)
+                    val _cr = s_compact.append_child(c_root, ch).unwrap()
+                    val _mr = s_mutable.append_child(m_root, mh).unwrap()
+                    val _spr = s_sparse.append_child(sp_root, sph).unwrap()
+
+            elif op == 2:
+                # Set attribute on a live element
+                seed = _prng_next(seed)
+                val pick = seed % n_cnt
+                if oracle.nodes[pick].live and oracle.nodes[pick].tag != "#document":
+                    val attr_k = if (step_idx % 3) == 0: "id" else: "data-k{step_idx % 4}"
+                    val attr_v = "val-{step_idx}"
+                    oracle.set_attr(pick, attr_k, attr_v)
+                    val _ca = s_compact.set_attr(c_handles[pick], attr_k, attr_v).unwrap()
+                    val _ma = s_mutable.set_attr(m_handles[pick], attr_k, attr_v).unwrap()
+                    val _spa = s_sparse.set_attr(sp_handles[pick], attr_k, attr_v).unwrap()
+
+            elif op == 3:
+                # Remove attribute on a live element
+                seed = _prng_next(seed)
+                val pick = seed % n_cnt
+                if oracle.nodes[pick].live:
+                    val attr_k = "data-k{step_idx % 4}"
+                    oracle.remove_attr(pick, attr_k)
+                    val _cr = s_compact.remove_attr(c_handles[pick], attr_k).unwrap()
+                    val _mr = s_mutable.remove_attr(m_handles[pick], attr_k).unwrap()
+                    val _spr = s_sparse.remove_attr(sp_handles[pick], attr_k).unwrap()
+
+            elif op == 4:
+                # Update text on a live node
+                seed = _prng_next(seed)
+                val pick = seed % n_cnt
+                if oracle.nodes[pick].live and oracle.nodes[pick].tag == "#text":
+                    val nt = "edited-{step_idx}"
+                    oracle.set_text(pick, nt)
+                    val _ct = s_compact.set_text(c_handles[pick], nt).unwrap()
+                    val _mt = s_mutable.set_text(m_handles[pick], nt).unwrap()
+                    val _spt = s_sparse.set_text(sp_handles[pick], nt).unwrap()
+
+            elif op == 5:
+                # Detach a non-root node and reinsert under root or another node
+                seed = _prng_next(seed)
+                val pick = 1 + (seed % (if n_cnt > 1: n_cnt - 1 else: 1))
+                if pick < n_cnt and oracle.nodes[pick].live and pick != o_root:
+                    oracle.detach(pick)
+                    val _cd = s_compact.detach(c_handles[pick]).unwrap()
+                    val _md = s_mutable.detach(m_handles[pick]).unwrap()
+                    val _spd = s_sparse.detach(sp_handles[pick]).unwrap()
+                    if (step_idx % 2) == 0:
+                        val _or = oracle.reinsert(o_root, pick, -1)
+                        val _cr = s_compact.append_child(c_root, c_handles[pick]).unwrap()
+                        val _mr = s_mutable.append_child(m_root, m_handles[pick]).unwrap()
+                        val _spr = s_sparse.append_child(sp_root, sp_handles[pick]).unwrap()
+
+            elif op == 6:
+                # Free a non-root subtree occasionally (leaving enough live nodes)
+                seed = _prng_next(seed)
+                val pick = 1 + (seed % (if n_cnt > 1: n_cnt - 1 else: 1))
+                if pick < n_cnt and oracle.nodes[pick].live and pick != o_root and oracle.live_count() > 4:
+                    oracle.free_subtree(pick)
+                    val _cf = s_compact.free_subtree(c_handles[pick]).unwrap()
+                    val _mf = s_mutable.free_subtree(m_handles[pick]).unwrap()
+                    val _spf = s_sparse.free_subtree(sp_handles[pick]).unwrap()
+
+            else:
+                # Deterministic profile rotation & sparse rehash across all 3 stores
+                val phase = (step_idx / 8) % 3
+                if phase == 0:
+                    val _sw1 = s_compact.switch_profile(DomStorageProfile.Mutable).unwrap()
+                    val _sw2 = s_mutable.switch_profile(DomStorageProfile.Sparse).unwrap()
+                    val _reh2 = s_mutable.rehash_sparse_sidecar().unwrap()
+                    val _sw3 = s_sparse.switch_profile(DomStorageProfile.Compact).unwrap()
+                elif phase == 1:
+                    val _sw1 = s_compact.switch_profile(DomStorageProfile.Sparse).unwrap()
+                    val _reh1 = s_compact.rehash_sparse_sidecar().unwrap()
+                    val _sw2 = s_mutable.switch_profile(DomStorageProfile.Compact).unwrap()
+                    val _sw3 = s_sparse.switch_profile(DomStorageProfile.Mutable).unwrap()
+                else:
+                    val _sw1 = s_compact.switch_profile(DomStorageProfile.Compact).unwrap()
+                    val _sw2 = s_mutable.switch_profile(DomStorageProfile.Mutable).unwrap()
+                    val _sw3 = s_sparse.switch_profile(DomStorageProfile.Sparse).unwrap()
+                    val _reh3 = s_sparse.rehash_sparse_sidecar().unwrap()
+
+            # Periodically exercise explicit profile switches regardless of random op
+            if step_idx == 15:
+                val _p1 = s_compact.switch_profile(DomStorageProfile.Sparse).unwrap()
+                val _r1 = s_compact.rehash_sparse_sidecar().unwrap()
+                val _p2 = s_mutable.switch_profile(DomStorageProfile.Compact).unwrap()
+                val _p3 = s_sparse.switch_profile(DomStorageProfile.Mutable).unwrap()
+            elif step_idx == 35:
+                val _p1 = s_compact.switch_profile(DomStorageProfile.Mutable).unwrap()
+                val _p2 = s_mutable.switch_profile(DomStorageProfile.Sparse).unwrap()
+                val _r2 = s_mutable.rehash_sparse_sidecar().unwrap()
+                val _p3 = s_sparse.switch_profile(DomStorageProfile.Sparse).unwrap()
+                val _r3 = s_sparse.rehash_sparse_sidecar().unwrap()
+            elif step_idx == 50:
+                val _p1 = s_compact.switch_profile(DomStorageProfile.Compact).unwrap()
+                val _p2 = s_mutable.switch_profile(DomStorageProfile.Mutable).unwrap()
+                val _p3 = s_sparse.switch_profile(DomStorageProfile.Compact).unwrap()
+
+            # Shadow-check all 3 stores against reference tree oracle at every step
+            val exp_tree = oracle.serialize_preorder()
+            val exp_live = oracle.live_count()
+            expect(s_compact.live_count()).to_equal(exp_live)
+            expect(s_mutable.live_count()).to_equal(exp_live)
+            expect(s_sparse.live_count()).to_equal(exp_live)
+            expect(_serialize_store_preorder(s_compact)).to_equal(exp_tree)
+            expect(_serialize_store_preorder(s_mutable)).to_equal(exp_tree)
+            expect(_serialize_store_preorder(s_sparse)).to_equal(exp_tree)
+
+            step_idx = step_idx + 1
+
+        # Final per-handle parity check across all 3 stores vs oracle
+        var hi = 0
+        while hi < o_ids.len():
+            val exp_ok = oracle.nodes[hi].live
+            expect(s_compact.is_valid_handle(c_handles[hi])).to_equal(exp_ok)
+            expect(s_mutable.is_valid_handle(m_handles[hi])).to_equal(exp_ok)
+            expect(s_sparse.is_valid_handle(sp_handles[hi])).to_equal(exp_ok)
+            hi = hi + 1
+
+        expect(s_compact.current_counters().allocations).to_be_greater_than(10)
+        expect(s_mutable.current_counters().profile_switches).to_be_greater_than(1)
+        expect(s_sparse.current_counters().rehashes).to_be_greater_than(0)
+        expect(s_sparse.current_counters().lookups).to_be_greater_than(20)

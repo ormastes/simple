@@ -1,0 +1,198 @@
+# SDoctest coverage helpers.
+
+use app.doc_coverage.types.coverage_result.{CoverageReport, FileCoverage}
+use app.doc_coverage.types.doc_item.{DocItem}
+use app.io.mod (dir_list, dir_walk, file_exists)
+use app.test_runner.nogc_async_mut.sdoctest.extractor (extract_sdoctest_blocks)
+
+fn validate_tag_format(tag: text) -> bool:
+    val parts = tag.split(":")
+    if parts.len() != 2:
+        return false
+    val category = parts[0]
+    val name = parts[1]
+    if not (category == "stdlib" or category == "core" or category == "feature"):
+        return false
+    if name.len() == 0:
+        return false
+    name == name.to_lowercase()
+
+fn _basename_without_ext(path: text) -> text:
+    val parts = path.split("/")
+    var name = parts[-1]
+    if name.ends_with(".spl"):
+        name = name[:-4]
+    if name == "mod":
+        if parts.len() >= 2:
+            name = parts[-2]
+    name
+
+fn suggest_missing_tags(path: text) -> [text]:
+    val name = _basename_without_ext(path)
+    if path.contains("/std/") or path.starts_with("src/std/"):
+        return ["stdlib:{name}"]
+    if path.contains("/core/") or path.starts_with("src/core/"):
+        return ["core:{name}"]
+    if path.contains("/app/") or path.starts_with("src/app/"):
+        return ["feature:{name}"]
+    []
+
+fn _decl_name_after_prefix(line: text, prefix: text) -> text:
+    var rest = line.trim()[prefix.len():].trim()
+    val paren = rest.index_of("(") ?? -1
+    val colon = rest.index_of(":") ?? -1
+    var end = rest.len()
+    if paren >= 0 and paren < end:
+        end = paren
+    if colon >= 0 and colon < end:
+        end = colon
+    rest[0:end].trim()
+
+fn extract_function_names_from_code(code: text) -> [text]:
+    var names: [text] = []
+    val lines = code.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("pub fn "):
+            names.push(_decl_name_after_prefix(trimmed, "pub fn "))
+        elif trimmed.starts_with("fn "):
+            names.push(_decl_name_after_prefix(trimmed, "fn "))
+        elif trimmed.starts_with("class "):
+            names.push(_decl_name_after_prefix(trimmed, "class "))
+        elif trimmed.starts_with("struct "):
+            names.push(_decl_name_after_prefix(trimmed, "struct "))
+        elif trimmed.starts_with("enum "):
+            names.push(_decl_name_after_prefix(trimmed, "enum "))
+    names
+
+fn match_functions_to_sdoctest(public_funcs: [text], blocks: [text]) -> ([text], [text]):
+    var matched: [text] = []
+    var missing: [text] = []
+    var block_names: [text] = []
+    for block in blocks:
+        val names = extract_function_names_from_code(block)
+        for name in names:
+            block_names.push(name)
+    for func in public_funcs:
+        var found = false
+        for name in block_names:
+            if name == func:
+                found = true
+        if found:
+            matched.push(func)
+        else:
+            missing.push(func)
+    (matched, missing)
+
+# ---------------------------------------------------------------------------
+# Repo-wide SDoctest loading and coverage aggregation.
+#
+# These two names are re-exported by analysis/mod.spl and consumed by
+# cli/doc_coverage_command.spl and compiler_warnings.spl; they were missing
+# for months (doc/08_tracking/bug/sdoctest_coverage_loader_never_implemented_2026-07-28.md).
+# ---------------------------------------------------------------------------
+
+fn load_sdoctest_blocks() -> ([text], [text]):
+    """Load every fenced markdown code block that can document public API.
+
+    Usage examples live in root README files and under doc/ (see the
+    `format_group_warning` help text: "add usage example in README.md or
+    doc/guide/*.md"), so that is the scan surface — repo-wide `*.md` would
+    drag in tens of thousands of generated and vendored files.
+
+    Returns parallel arrays: provenance ("{path}#{line}") and block source.
+    """
+    var paths: [text] = []
+    for entry in dir_list("."):
+        if entry.starts_with("README") and entry.ends_with(".md") and file_exists(entry):
+            paths.push(entry)
+    for entry in dir_list("doc"):
+        if entry.ends_with(".md"):
+            val doc_path = "doc/{entry}"
+            if file_exists(doc_path):
+                paths.push(doc_path)
+    for entry in dir_walk("doc/07_guide"):
+        if entry.ends_with(".md") and file_exists(entry):
+            paths.push(entry)
+    var names: [text] = []
+    var codes: [text] = []
+    for path in paths:
+        for block in extract_sdoctest_blocks(path):
+            names.push("{block.source_file}#{block.line_number}")
+            codes.push(block.code)
+    (names, codes)
+
+fn _path_index(paths: [text], path: text) -> i64:
+    var i = 0
+    while i < paths.len():
+        if paths[i] == path:
+            return i
+        i = i + 1
+    -1
+
+fn _item_in_blocks(name: text, blocks: [text]) -> bool:
+    for block in blocks:
+        if block.contains(name):
+            return true
+    false
+
+fn compute_sdoctest_coverage(items: [DocItem], blocks: [text]) -> CoverageReport:
+    """Aggregate per-file and overall SDoctest coverage for scanned items.
+
+    An item counts as covered when its name appears in any loaded block;
+    the item is annotated (`has_sdoctest`) so reporters can list it.
+    """
+    var report = CoverageReport.create()
+    # Per-file accumulators in parallel arrays; the seed compiler rejects
+    # nested indexed field assignment (report.files[idx].x = ...), so files
+    # are assembled once at the end.
+    var paths: [text] = []
+    var per_total: [i64] = []
+    var per_documented: [i64] = []
+    var per_doc_missed: [i64] = []
+    var per_covered: [i64] = []
+    var per_missed: [i64] = []
+    var per_items: [[DocItem]] = []
+    for item in items:
+        report.total_items = report.total_items + 1
+        var item_documented = false
+        if item.has_docstring or item.has_inline_comment:
+            report.documented_items = report.documented_items + 1
+            item_documented = true
+        else:
+            report.missing_docs = report.missing_docs + 1
+        var idx = _path_index(paths, item.file_path)
+        if idx < 0:
+            paths = paths + [item.file_path]
+            per_total = per_total + [0]
+            per_documented = per_documented + [0]
+            per_doc_missed = per_doc_missed + [0]
+            per_covered = per_covered + [0]
+            per_missed = per_missed + [0]
+            per_items = per_items + [[]]
+            idx = paths.len() - 1
+        per_total[idx] = per_total[idx] + 1
+        if item_documented:
+            per_documented[idx] = per_documented[idx] + 1
+        else:
+            per_doc_missed[idx] = per_doc_missed[idx] + 1
+        per_items[idx] = per_items[idx] + [item]
+        if _item_in_blocks(item.name, blocks):
+            item.has_sdoctest = true
+            report.sdoctest_coverage = report.sdoctest_coverage + 1
+            per_covered[idx] = per_covered[idx] + 1
+        else:
+            report.missing_sdoctest = report.missing_sdoctest + 1
+            per_missed[idx] = per_missed[idx] + 1
+    var fi = 0
+    while fi < paths.len():
+        var file_cov = FileCoverage.create(paths[fi])
+        file_cov.total_items = per_total[fi]
+        file_cov.documented_items = per_documented[fi]
+        file_cov.missing_docs = per_doc_missed[fi]
+        file_cov.has_sdoctest = per_covered[fi]
+        file_cov.missing_sdoctest = per_missed[fi]
+        file_cov.items = per_items[fi]
+        report.files = report.files + [file_cov]
+        fi = fi + 1
+    report

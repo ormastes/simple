@@ -1,0 +1,384 @@
+# @cover src/app/browser/resource_loading_and_storage.spl 85%
+"""
+# Browser Stream F: Subresource Milestone Graph, HTTP Cache, SRI & Origin Storage Spec
+
+Covers:
+1. `DocumentResourceGraph`:
+   - Tracking all 7 critical resource kinds (`document`, `stylesheet`, `web_font`,
+     `classic_script`, `defer_script`, `async_script`, `es_module`).
+   - `X-Content-Type-Options: nosniff` MIME checking (rejecting `text/plain`
+     scripts and stylesheets when `nosniff` is active; allowing when off or valid).
+   - Subresource Integrity (`sha256-<hex>`) verification via `sha256_text`
+     (accepting valid digest, blocking tampered body or invalid format without deadlock).
+   - Deterministic execution order: parser-blocking classic scripts in document
+     order before deferred scripts / ES modules in document order before
+     `DOMContentLoaded`, while `async_script` / `web_font` gate `LoadComplete`.
+2. `BrowserHttpCache`:
+   - `Cache-Control: no-store` never cached (and evicts prior entry).
+   - `Cache-Control: max-age=<sec>` fresh hit before expiry, `NeedsRevalidation` after.
+   - Conditional `ETag` (`If-None-Match` -> `304 Not Modified` -> `WarmHit304`).
+   - Offline cache serving when `offline_mode == BrowserFlag.On` (`OfflineHit`).
+   - `cancel_inflight_before_epoch(new_epoch)` & `cancel_all_inflight` for
+     double-navigation, tab-close, and Stop, dropping late stale-epoch completions.
+3. `OriginStorageVault`:
+   - Canonical `scheme://host:port` extraction (opaque/data/javascript rejected).
+   - Strict origin isolation of `localStorage`, `sessionStorage`, and cookies.
+   - `HttpOnly` excluded from `cookies_for_document_script` and included in
+     `cookies_for_http_request`.
+   - `Secure` rejected over non-loopback `http://`, allowed over `https://` and loopback.
+   - Per-origin byte quota enforcement (including overwrite within quota & rejection over quota).
+   - Signed-out clean profile reset (`reset_signed_out_profile`).
+   - Canonical SDN export/import round-trip and fail-closed corrupt SDN rejection.
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.resource_loading_and_storage.{
+    BrowserHttpCache, CacheLookupOutcome, CacheStoreDisposition,
+    CookieSameSite, CookieStoreStatus, DocumentMilestone, DocumentResourceGraph,
+    InflightStatus, MimeCheckVerdict, OriginStorageVault, ResourceKind,
+    ResourceLoadState, SriCheckVerdict, StorageWriteStatus,
+    canonical_origin_from_url, check_mime_nosniff, check_sri_sha256,
+    compute_sri_sha256, document_milestone_label, parse_cache_control,
+    parse_resource_kind, parse_set_cookie_header, resource_kind_label
+}
+
+describe "DocumentResourceGraph MIME nosniff, SRI, and deterministic milestones":
+    it "maps all seven critical resource kinds canonically":
+        val kinds = [
+            ResourceKind.Document,
+            ResourceKind.Stylesheet,
+            ResourceKind.WebFont,
+            ResourceKind.ClassicScript,
+            ResourceKind.DeferScript,
+            ResourceKind.AsyncScript,
+            ResourceKind.EsModule
+        ]
+        var labels: [text] = []
+        for k in kinds:
+            val lbl = resource_kind_label(k)
+            labels.push(lbl)
+            val roundtrip = parse_resource_kind(lbl)
+            expect(roundtrip.is_some()).to_equal(true)
+            expect(resource_kind_label(roundtrip.unwrap())).to_equal(lbl)
+        expect(labels).to_equal([
+            "document", "stylesheet", "web_font",
+            "classic_script", "defer_script", "async_script", "es_module"
+        ])
+        expect(parse_resource_kind("unknown_kind").is_none()).to_equal(true)
+
+    it "rejects text/plain scripts and stylesheets when nosniff is active":
+        expect(check_mime_nosniff(ResourceKind.ClassicScript, "text/plain; charset=utf-8", BrowserFlag.On) == MimeCheckVerdict.RejectedNosniff).to_equal(true)
+        expect(check_mime_nosniff(ResourceKind.EsModule, "text/plain", BrowserFlag.On) == MimeCheckVerdict.RejectedNosniff).to_equal(true)
+        expect(check_mime_nosniff(ResourceKind.Stylesheet, "text/plain", BrowserFlag.On) == MimeCheckVerdict.RejectedNosniff).to_equal(true)
+        expect(check_mime_nosniff(ResourceKind.ClassicScript, "application/javascript; charset=utf-8", BrowserFlag.On) == MimeCheckVerdict.Allowed).to_equal(true)
+        expect(check_mime_nosniff(ResourceKind.Stylesheet, "text/css; charset=utf-8", BrowserFlag.On) == MimeCheckVerdict.Allowed).to_equal(true)
+        expect(check_mime_nosniff(ResourceKind.ClassicScript, "text/plain", BrowserFlag.Off) == MimeCheckVerdict.Allowed).to_equal(true)
+
+        var graph = DocumentResourceGraph.create("https://app.example.test/")
+        expect(graph.register_resource("bad_js", ResourceKind.ClassicScript, "https://app.example.test/a.js", "", BrowserFlag.Off) == BrowserFlag.On).to_equal(true)
+        expect(graph.register_resource("bad_css", ResourceKind.Stylesheet, "https://app.example.test/a.css", "", BrowserFlag.Off) == BrowserFlag.On).to_equal(true)
+
+        val js_out = graph.complete_resource("bad_js", "Content-Type: text/plain\r\nX-Content-Type-Options: nosniff", "", "alert(1)")
+        expect(js_out.state == ResourceLoadState.BlockedMimeNosniff).to_equal(true)
+        expect(js_out.mime_verdict == MimeCheckVerdict.RejectedNosniff).to_equal(true)
+
+        val css_out = graph.complete_resource("bad_css", "Content-Type: text/plain\r\nX-Content-Type-Options: nosniff", "", r"body{}")
+        expect(css_out.state == ResourceLoadState.BlockedMimeNosniff).to_equal(true)
+        expect(graph.executed_script_ids()).to_equal([])
+
+    it "verifies Subresource Integrity sha256-<hex> via sha256_text and blocks mismatches":
+        val payload = "console.log('trusted');"
+        val expected_sri = compute_sri_sha256(payload)
+        expect(expected_sri).to_equal("sha256-" + sha256_text(payload))
+        expect(check_sri_sha256(expected_sri, payload) == SriCheckVerdict.Verified).to_equal(true)
+        expect(check_sri_sha256(expected_sri, "console.log('tampered');") == SriCheckVerdict.Mismatch).to_equal(true)
+        expect(check_sri_sha256("sha256-nothex", payload) == SriCheckVerdict.InvalidFormat).to_equal(true)
+
+        var graph = DocumentResourceGraph.create("https://cdn.example.test/")
+        val _ = graph.register_resource("sri_good", ResourceKind.ClassicScript, "https://cdn.example.test/good.js", expected_sri, BrowserFlag.On)
+        val _ = graph.register_resource("sri_bad", ResourceKind.ClassicScript, "https://cdn.example.test/bad.js", expected_sri, BrowserFlag.On)
+
+        val good_out = graph.complete_resource("sri_good", "Content-Type: application/javascript", "", payload)
+        expect(good_out.state == ResourceLoadState.Executed).to_equal(true)
+        expect(good_out.sri_verdict == SriCheckVerdict.Verified).to_equal(true)
+
+        val bad_out = graph.complete_resource("sri_bad", "Content-Type: application/javascript", "", "console.log('evil');")
+        expect(bad_out.state == ResourceLoadState.BlockedSriMismatch).to_equal(true)
+        expect(bad_out.sri_verdict == SriCheckVerdict.Mismatch).to_equal(true)
+        expect(graph.executed_script_ids()).to_equal(["sri_good"])
+
+    it "executes parser-blocking classic scripts before defer scripts in document order before DOMContentLoaded":
+        var graph = DocumentResourceGraph.create("https://page.example.test/")
+        val _ = graph.register_resource("doc", ResourceKind.Document, "https://page.example.test/", "", BrowserFlag.On)
+        val _ = graph.register_resource("css1", ResourceKind.Stylesheet, "https://page.example.test/site.css", "", BrowserFlag.On)
+        val _ = graph.register_resource("defer1", ResourceKind.DeferScript, "https://page.example.test/d1.js", "", BrowserFlag.On)
+        val _ = graph.register_resource("classic1", ResourceKind.ClassicScript, "https://page.example.test/c1.js", "", BrowserFlag.On)
+        val _ = graph.register_resource("mod1", ResourceKind.EsModule, "https://page.example.test/m1.js", "", BrowserFlag.On)
+        val _ = graph.register_resource("classic2", ResourceKind.ClassicScript, "https://page.example.test/c2.js", "", BrowserFlag.On)
+        val _ = graph.register_resource("defer2", ResourceKind.DeferScript, "https://page.example.test/d2.js", "", BrowserFlag.On)
+        val _ = graph.register_resource("font1", ResourceKind.WebFont, "https://page.example.test/font.woff2", "", BrowserFlag.On)
+        val _ = graph.register_resource("async1", ResourceKind.AsyncScript, "https://page.example.test/a1.js", "", BrowserFlag.On)
+
+        # Complete document and deferred scripts early; they MUST NOT execute before classic scripts or parser end
+        val _ = graph.complete_resource("doc", "Content-Type: text/html", "", "<html></html>")
+        val d2_early = graph.complete_resource("defer2", "Content-Type: text/javascript", "", "var d=2;")
+        expect(d2_early.state == ResourceLoadState.Loaded).to_equal(true)
+        expect(graph.executed_script_ids()).to_equal([])
+
+        val d1_early = graph.complete_resource("defer1", "Content-Type: text/javascript", "", "var d=1;")
+        val m1_early = graph.complete_resource("mod1", "Content-Type: application/javascript", "", "export const x=1;")
+        expect(d1_early.state == ResourceLoadState.Loaded).to_equal(true)
+        expect(m1_early.state == ResourceLoadState.Loaded).to_equal(true)
+
+        # Complete classic2 before classic1 & css1: classic2 must wait for css1 and classic1!
+        val c2_out = graph.complete_resource("classic2", "Content-Type: application/javascript", "", "var c=2;")
+        expect(c2_out.state == ResourceLoadState.Loaded).to_equal(true)
+        expect(graph.executed_script_ids()).to_equal([])
+
+        # Complete classic1 while css1 is still pending: still blocked by earlier stylesheet
+        val c1_out = graph.complete_resource("classic1", "Content-Type: application/javascript", "", "var c=1;")
+        expect(c1_out.state == ResourceLoadState.Loaded).to_equal(true)
+        expect(graph.executed_script_ids()).to_equal([])
+
+        # Complete stylesheet: classic1 then classic2 execute immediately in document order
+        val css_out = graph.complete_resource("css1", "Content-Type: text/css", "", r"h1 { color: black; }")
+        expect(css_out.executed_ids).to_equal(["classic1", "classic2"])
+        expect(graph.is_dom_content_loaded() == BrowserFlag.Off).to_equal(true)
+
+        # Finish parsing: defer1, mod1, defer2 execute in document order, then DOMContentLoaded fires!
+        val after_parse = graph.finish_parsing()
+        expect(after_parse).to_equal(["defer1", "mod1", "defer2"])
+        expect(graph.executed_script_ids()).to_equal(["classic1", "classic2", "defer1", "mod1", "defer2"])
+        expect(graph.is_dom_content_loaded() == BrowserFlag.On).to_equal(true)
+        expect(document_milestone_label(graph.milestone())).to_equal("dom_content_loaded")
+        # Async script and web font are still pending, so LoadComplete is not yet reached
+        expect(graph.is_load_complete() == BrowserFlag.Off).to_equal(true)
+
+        val _ = graph.complete_resource("async1", "Content-Type: application/javascript", "", "var a=1;")
+        expect(graph.is_load_complete() == BrowserFlag.Off).to_equal(true)
+        val _ = graph.complete_resource("font1", "Content-Type: font/woff2", "", "WOFF2")
+        expect(graph.is_load_complete() == BrowserFlag.On).to_equal(true)
+        expect(document_milestone_label(graph.milestone())).to_equal("load_complete")
+
+describe "BrowserHttpCache directives, 304 ETag revalidation, offline mode, and epoch cancellation":
+    it "respects Cache-Control: no-store and max-age freshness windows":
+        var cache = BrowserHttpCache.create()
+        val cc_parsed = parse_cache_control("Cache-Control: public, max-age=60, must-revalidate")
+        expect(cc_parsed.max_age_sec).to_equal(60)
+        expect(cc_parsed.must_revalidate == BrowserFlag.On).to_equal(true)
+        expect(cc_parsed.no_store == BrowserFlag.Off).to_equal(true)
+
+        val secret_disp = cache.store_response(
+            "https://bank.example.test/session",
+            200,
+            "Cache-Control: no-store, private\r\nETag: \"v1\"",
+            "secret-token",
+            1000
+        )
+        expect(secret_disp == CacheStoreDisposition.SkippedNoStore).to_equal(true)
+        expect(cache.lookup("https://bank.example.test/session", 1000).outcome == CacheLookupOutcome.Miss).to_equal(true)
+        # Even in offline mode, no-store entries must never be served from cache
+        cache.set_offline_mode(BrowserFlag.On)
+        expect(cache.lookup("https://bank.example.test/session", 1005).outcome == CacheLookupOutcome.Miss).to_equal(true)
+        cache.set_offline_mode(BrowserFlag.Off)
+
+        val ok_disp = cache.store_response(
+            "https://cdn.example.test/app.js",
+            200,
+            "Cache-Control: max-age=60\r\nETag: \"etag-1\"",
+            "console.log(1);",
+            1000
+        )
+        expect(ok_disp == CacheStoreDisposition.Stored).to_equal(true)
+
+        val fresh = cache.lookup("https://cdn.example.test/app.js", 1059)
+        expect(fresh.outcome == CacheLookupOutcome.FreshHit).to_equal(true)
+        expect(fresh.body).to_equal("console.log(1);")
+        expect(fresh.age_sec).to_equal(59)
+
+        val stale = cache.lookup("https://cdn.example.test/app.js", 1060)
+        expect(stale.outcome == CacheLookupOutcome.NeedsRevalidation).to_equal(true)
+        expect(stale.if_none_match_header).to_equal("If-None-Match: \"etag-1\"")
+
+    it "handles conditional ETag 304 Not Modified warm hits and offline cache serving":
+        var cache = BrowserHttpCache.create()
+        val _ = cache.store_response(
+            "https://cdn.example.test/style.css",
+            200,
+            "Cache-Control: max-age=30\r\nETag: \"css-v1\"",
+            r"body { margin: 0; }",
+            2000
+        )
+        val reval = cache.lookup("https://cdn.example.test/style.css", 2050)
+        expect(reval.outcome == CacheLookupOutcome.NeedsRevalidation).to_equal(true)
+        expect(reval.if_none_match_header).to_equal("If-None-Match: \"css-v1\"")
+
+        val warm = cache.revalidate_with_304(
+            "https://cdn.example.test/style.css",
+            "Cache-Control: max-age=120\r\nETag: \"css-v2\"",
+            2050
+        )
+        expect(warm.outcome == CacheLookupOutcome.WarmHit304).to_equal(true)
+        expect(warm.body).to_equal(r"body { margin: 0; }")
+        expect(warm.etag).to_equal("\"css-v2\"")
+
+        # Newly refreshed max-age=120 makes t=2100 a fresh hit
+        val fresh_after_304 = cache.lookup("https://cdn.example.test/style.css", 2100)
+        expect(fresh_after_304.outcome == CacheLookupOutcome.FreshHit).to_equal(true)
+
+        # Past max-age (t=2300), offline mode serves cached OfflineHit instead of NeedsRevalidation/Miss
+        cache.set_offline_mode(BrowserFlag.On)
+        val offline_hit = cache.lookup("https://cdn.example.test/style.css", 2300)
+        expect(offline_hit.outcome == CacheLookupOutcome.OfflineHit).to_equal(true)
+        expect(offline_hit.body).to_equal(r"body { margin: 0; }")
+
+    it "cancels in-flight requests from prior epochs and rejects late completions":
+        var cache = BrowserHttpCache.create()
+        expect(cache.epoch()).to_equal(1)
+        expect(cache.register_inflight("req-1", "https://a.test/1.js", "classic_script", 1) == InflightStatus.Active).to_equal(true)
+        expect(cache.register_inflight("req-2", "https://a.test/2.css", "stylesheet", 1) == InflightStatus.Active).to_equal(true)
+        expect(cache.register_inflight("req-3", "https://b.test/main.html", "document", 2) == InflightStatus.Active).to_equal(true)
+        expect(cache.active_inflight_count().value).to_equal(3)
+
+        # Double-navigation advances epoch to 2 and cancels epoch 1 requests
+        val cancelled = cache.cancel_inflight_before_epoch(2)
+        expect(cancelled.value).to_equal(2)
+        expect(cache.epoch()).to_equal(2)
+        expect(cache.inflight_status("req-1").unwrap() == InflightStatus.Cancelled).to_equal(true)
+        expect(cache.inflight_status("req-2").unwrap() == InflightStatus.Cancelled).to_equal(true)
+        expect(cache.inflight_status("req-3").unwrap() == InflightStatus.Active).to_equal(true)
+
+        # Late completion for epoch 1 is rejected; completion for epoch 2 succeeds
+        expect(cache.complete_inflight("req-1", 1) == BrowserFlag.Off).to_equal(true)
+        expect(cache.complete_inflight("req-3", 2) == BrowserFlag.On).to_equal(true)
+        expect(cache.inflight_status("req-3").unwrap() == InflightStatus.Completed).to_equal(true)
+
+        # Tab close / Stop cancels remaining active requests
+        expect(cache.register_inflight("req-4", "https://b.test/font.woff2", "web_font", 2) == InflightStatus.Active).to_equal(true)
+        expect(cache.cancel_all_inflight("stopped").value).to_equal(1)
+        expect(cache.active_inflight_count().value).to_equal(0)
+
+describe "OriginStorageVault origin isolation, cookie flags, quota, reset, and SDN":
+    it "extracts canonical scheme://host:port origins and rejects opaque URLs":
+        expect(canonical_origin_from_url("https://Example.COM/path?q=1").unwrap()).to_equal("https://example.com:443")
+        expect(canonical_origin_from_url("http://app.test/login").unwrap()).to_equal("http://app.test:80")
+        expect(canonical_origin_from_url("https://api.test:8443/v1").unwrap()).to_equal("https://api.test:8443")
+        expect(canonical_origin_from_url("data:text/html,hi").is_err()).to_equal(true)
+        expect(canonical_origin_from_url("javascript:alert(1)").is_err()).to_equal(true)
+        expect(canonical_origin_from_url("file:///etc/passwd").is_err()).to_equal(true)
+
+    it "isolates localStorage, sessionStorage, and cookies strictly per canonical origin":
+        var vault = OriginStorageVault.create()
+        expect(vault.local_set("https://site-a.test/app", "token", "secret-a") == StorageWriteStatus.Stored).to_equal(true)
+        expect(vault.session_set("https://site-a.test/app", "tab", "1") == StorageWriteStatus.Stored).to_equal(true)
+        expect(vault.set_cookie_header("https://site-a.test/app", "sid=aaa; Path=/") == CookieStoreStatus.Stored).to_equal(true)
+
+        # Different host, scheme, or port cannot read site-a.test data
+        expect(vault.local_get("https://site-b.test/app", "token").is_none()).to_equal(true)
+        expect(vault.local_get("http://site-a.test/app", "token").is_none()).to_equal(true)
+        expect(vault.local_get("https://site-a.test:8443/app", "token").is_none()).to_equal(true)
+        expect(vault.session_get("https://site-b.test/app", "tab").is_none()).to_equal(true)
+        expect(vault.cookies_for_http_request("https://site-b.test/app")).to_equal("")
+        expect(vault.cookies_for_http_request("http://site-a.test/app")).to_equal("")
+
+        # Same canonical origin with different path/case succeeds
+        expect(vault.local_get("https://SITE-A.test/other", "token").unwrap()).to_equal("secret-a")
+        expect(vault.session_get("https://site-a.test/other", "tab").unwrap()).to_equal("1")
+        expect(vault.cookies_for_http_request("https://site-a.test/other")).to_equal("sid=aaa")
+
+    it "enforces HttpOnly (HTTP only vs document script) and Secure (rejects non-loopback HTTP)":
+        var vault = OriginStorageVault.create()
+        expect(vault.set_cookie_header("https://auth.example.test/", "auth=topsecret; HttpOnly; Secure; SameSite=Strict") == CookieStoreStatus.Stored).to_equal(true)
+        expect(vault.set_cookie_header("https://auth.example.test/", "theme=dark; Secure") == CookieStoreStatus.Stored).to_equal(true)
+
+        expect(vault.cookies_for_http_request("https://auth.example.test/profile")).to_equal("auth=topsecret; theme=dark")
+        expect(vault.cookies_for_document_script("https://auth.example.test/profile")).to_equal("theme=dark")
+
+        # Secure cookie rejected on non-loopback http://, allowed on loopback http://localhost
+        expect(vault.set_cookie_header("http://insecure.example.test/", "auth=leak; Secure") == CookieStoreStatus.RejectedInsecureTransport).to_equal(true)
+        expect(vault.cookies_for_http_request("http://insecure.example.test/")).to_equal("")
+        expect(vault.set_cookie_header("http://localhost:8080/", "dev=1; Secure; HttpOnly") == CookieStoreStatus.Stored).to_equal(true)
+        expect(vault.cookies_for_http_request("http://localhost:8080/")).to_equal("dev=1")
+        expect(vault.cookies_for_document_script("http://localhost:8080/")).to_equal("")
+
+    it "enforces per-origin byte quota and supports signed-out profile reset":
+        var vault = OriginStorageVault.with_quota(24)
+        expect(vault.local_set("https://q.example.test/", "abcd", "1234567890") == StorageWriteStatus.Stored).to_equal(true)
+        expect(vault.origin_byte_usage("https://q.example.test/").value).to_equal(14)
+
+        # Adding 12 more bytes (14 + 12 = 26 > 24) fails without mutating state
+        expect(vault.session_set("https://q.example.test/", "ef", "1234567890") == StorageWriteStatus.QuotaExceeded).to_equal(true)
+        expect(vault.session_get("https://q.example.test/", "ef").is_none()).to_equal(true)
+
+        # Overwriting existing key within quota succeeds
+        expect(vault.local_set("https://q.example.test/", "abcd", "12345678901234567890") == StorageWriteStatus.Stored).to_equal(true)
+        expect(vault.origin_byte_usage("https://q.example.test/").value).to_equal(24)
+
+        # Other origin has its own independent 24-byte quota
+        expect(vault.local_set("https://other.example.test/", "abcd", "1234567890") == StorageWriteStatus.Stored).to_equal(true)
+        expect(vault.origin_count().value).to_equal(2)
+
+        # Signed-out profile reset clears all origins completely
+        val cleared = vault.reset_signed_out_profile()
+        expect(cleared.value).to_equal(2)
+        expect(vault.origin_count().value).to_equal(0)
+        expect(vault.local_get("https://q.example.test/", "abcd").is_none()).to_equal(true)
+
+    it "round-trips canonical SDN export/import and fails closed on corrupt SDN":
+        var vault = OriginStorageVault.with_quota(1024)
+        val _ = vault.local_set("https://app.example.test/", "prefs", "compact")
+        val _ = vault.session_set("https://app.example.test/", "step", "2")
+        val _ = vault.set_cookie_header("https://app.example.test/", "sid=xyz; HttpOnly; Secure; SameSite=Strict")
+        val _ = vault.set_cookie_header("https://app.example.test/", "ui=light; Path=/app; Max-Age=3600")
+
+        val sdn = vault.export_sdn()
+        expect(sdn).to_contain("simple-browser-origin-storage-v1")
+
+        val restored = OriginStorageVault.import_sdn(sdn)
+        expect(restored.is_ok()).to_equal(true)
+        val rv = restored.unwrap()
+        expect(rv.quota_bytes()).to_equal(1024)
+        expect(rv.local_get("https://app.example.test/", "prefs").unwrap()).to_equal("compact")
+        expect(rv.session_get("https://app.example.test/", "step").unwrap()).to_equal("2")
+        expect(rv.cookies_for_http_request("https://app.example.test/")).to_equal("sid=xyz; ui=light")
+        expect(rv.cookies_for_document_script("https://app.example.test/")).to_equal("ui=light")
+
+        # Corrupt / wrong schema / insecure origin tampering fails closed
+        expect(OriginStorageVault.import_sdn("").is_err()).to_equal(true)
+        expect(OriginStorageVault.import_sdn(r"{schema: wrong, version: 1}").is_err()).to_equal(true)
+        val tampered = sdn.replace("https://app.example.test:443", "http://app.example.test:80")
+        expect(OriginStorageVault.import_sdn(tampered).is_err()).to_equal(true)
+
+    it "unblocks document milestones on failure/cancellation and supports cookie deletion & no-cache":
+        var graph = DocumentResourceGraph.create("https://fail.example.test/")
+        val _ = graph.register_resource("c1", ResourceKind.ClassicScript, "https://fail.example.test/c1.js", "", BrowserFlag.On)
+        val _ = graph.register_resource("d1", ResourceKind.DeferScript, "https://fail.example.test/d1.js", "", BrowserFlag.On)
+        val _ = graph.register_resource("a1", ResourceKind.AsyncScript, "https://fail.example.test/a1.js", "", BrowserFlag.On)
+        val _ = graph.complete_resource("d1", "Content-Type: text/javascript", "", "var d = 1;")
+        val fail_out = graph.fail_resource("c1", "network timeout")
+        expect(fail_out.state == ResourceLoadState.Failed).to_equal(true)
+        val after_parse = graph.finish_parsing()
+        expect(after_parse).to_equal(["d1"])
+        expect(graph.is_dom_content_loaded() == BrowserFlag.On).to_equal(true)
+        expect(graph.is_load_complete() == BrowserFlag.Off).to_equal(true)
+        expect(graph.cancel_pending_resources("stop").value).to_equal(1)
+        expect(graph.is_load_complete() == BrowserFlag.On).to_equal(true)
+
+        var cache = BrowserHttpCache.create()
+        val _ = cache.store_response(
+            "https://reval.example.test/data",
+            200,
+            "Cache-Control: no-cache, max-age=300\r\nETag: \"v10\"",
+            "payload",
+            100
+        )
+        expect(cache.lookup("https://reval.example.test/data", 101).outcome == CacheLookupOutcome.NeedsRevalidation).to_equal(true)
+        expect(cache.revalidate_with_304("https://reval.example.test/data", "Cache-Control: no-store", 105).outcome == CacheLookupOutcome.Miss).to_equal(true)
+        expect(cache.entry_count().value).to_equal(0)
+
+        var vault = OriginStorageVault.create()
+        expect(vault.set_cookie_header("http://127.0.0.1:9000/", "k=1; Secure; Path=/") == CookieStoreStatus.Stored).to_equal(true)
+        expect(vault.set_cookie_header("http://127.0.0.1:9000/", "k=0; Path=/; Max-Age=0") == CookieStoreStatus.Deleted).to_equal(true)
+        expect(vault.cookies_for_http_request("http://127.0.0.1:9000/")).to_equal("")

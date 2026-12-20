@@ -1,0 +1,726 @@
+# Carbon Fiber-Launchable Compiler + CPU/IO/Wait Profiler & Fibers-Per-Process Sizer.
+#
+# Built directly over std.common.task_runner.fiber_scheduler (FiberSchedV1,
+# ByteTokenPipelineV1, CarbonProcessPoolConfigV1) and compiler_service contracts
+# without duplicating compiler_service_adapter.spl or async_build_compiler_linker_v1.spl.
+#
+# Layer: app.buildrunner (zero Carbon 16-pack edits, zero direct rt_* calls,
+# zero lazy module-global arrays, deterministic parent-authoritative commit).
+
+use app.io.env_ops.{env_get}
+use std.common.task_runner.compiler_service.{
+    CompilerServiceUnitV1, CompilerServiceArtifactV1, CompilerServiceDiagnosticV1
+}
+use std.common.task_runner.fiber_scheduler.{
+    PIPELINE_STAGE_READ, PIPELINE_STAGE_PARSE_IFACE, PIPELINE_STAGE_SEMANTIC_SCC,
+    PIPELINE_STAGE_LOWER_CODEGEN, PIPELINE_STAGE_ASYNC_WRITE, PIPELINE_STAGE_DONE,
+    PIPELINE_STAGE_COUNT,
+    PipelineUnitV1, ByteTokenPipelineConfigV1, ByteTokenPipelineV1,
+    CarbonProcessPoolConfigV1,
+    pipeline_config_default_v1, pipeline_new_v1, pipeline_poll_ready_v1,
+    pipeline_complete_stage_v1, pipeline_cancel_cleanup_v1, pipeline_all_done_v1,
+    carbon_pool_config_default
+}
+
+# Conservative safe default until per-fiber arena shrinking lands.
+pub val DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1: i64 = 2
+pub val COMPILER_FIBERS_ENV_V1: text = "SIMPLE_COMPILER_FIBERS"
+pub val COMPILER_FIBERS_FLAG_PREFIX_V1: text = "--fibers-per-process="
+
+pub val FIBER_SIZE_MODE_DEFAULT_V1: text = "default"
+pub val FIBER_SIZE_MODE_EXPLICIT_V1: text = "explicit"
+pub val FIBER_SIZE_MODE_AUTO_V1: text = "auto"
+
+@allow(primitive_api) # reason: microsecond CPU/IO/wait and arena byte telemetry per compile fiber
+pub struct CompilerFiberProfileV1:
+    unit_id: text
+    fiber_id: i64
+    stage: text
+    cpu_us: i64
+    file_io_us: i64
+    wait_us: i64
+    wall_us: i64
+    arena_peak_bytes: i64
+    io_wait_milli_ratio: i64
+
+@allow(primitive_api) # reason: physical core, RAM, arena, and phase timing inputs for fibers-per-process sizing
+pub struct FiberSizerInputV1:
+    cores: i64
+    avail_ram_bytes: i64
+    reserve_ram_bytes: i64
+    per_fiber_peak_bytes: i64
+    cpu_us: i64
+    io_us: i64
+    wait_us: i64
+
+@allow(primitive_api) # reason: resolved fibers-per-process recommendation carrying integer ceilings and clamp flag
+pub struct FiberSizerRecommendationV1:
+    ok: bool
+    mode: text
+    requested_fibers: i64
+    resolved_fibers: i64
+    compile_fibers: i64
+    io_fibers: i64
+    cpu_target_fibers: i64
+    cpu_cap_fibers: i64
+    mem_cap_fibers: i64
+    io_wait_milli_ratio: i64
+    ram_clamped: bool
+    reason_code: text
+    error: text
+
+@allow(primitive_api) # reason: per-fiber isolated execution context and transient-arena budget descriptor
+pub struct CompilerFiberContextV1:
+    fiber_id: i64
+    unit_id: text
+    source_path: text
+    arena_budget_bytes: i64
+    arena_peak_bytes: i64
+    transient_scope_paused: bool
+    parse_ctx_isolated: bool
+
+@allow(primitive_api) # reason: fiber-produced stage output carrying artifacts, diagnostics, and resource telemetry
+pub struct CompilerFiberStageOutcomeV1:
+    artifacts: [CompilerServiceArtifactV1]
+    diagnostics: [CompilerServiceDiagnosticV1]
+    cpu_us: i64
+    file_io_us: i64
+    wait_us: i64
+    arena_peak_bytes: i64
+
+@allow(primitive_api) # reason: launcher configuration binding fibers-per-process mode, RAM clamp toggle, and pipeline budgets
+pub struct CompilerFiberLaunchConfigV1:
+    fibers_mode_arg: text
+    fibers_env_raw: text
+    sizer_input: FiberSizerInputV1
+    clamp_explicit_to_ram: bool
+    mem_budget_bytes: i64
+    max_byte_tokens: i64
+
+@allow(primitive_api) # reason: parent-authoritative launch outcome with zero unit subprocess spawns and SDN receipt
+pub struct CompilerFiberLaunchResultV1:
+    ok: bool
+    recommendation: FiberSizerRecommendationV1
+    unit_subprocess_spawns: i64
+    fibers_launched: i64
+    active_fiber_peak: i64
+    units_compiled: i64
+    artifacts: [CompilerServiceArtifactV1]
+    diagnostics: [CompilerServiceDiagnosticV1]
+    unit_profiles: [CompilerFiberProfileV1]
+    aggregate_profile: CompilerFiberProfileV1
+    sdn_receipt: text
+    error: text
+
+fn _cfl_max_i64(a: i64, b: i64) -> i64:
+    if a > b: a else: b
+
+fn _cfl_min_i64(a: i64, b: i64) -> i64:
+    if a < b: a else: b
+
+fn _cfl_milli_ratio(cpu_us: i64, file_io_us: i64, wait_us: i64) -> i64:
+    val io_wait = _cfl_max_i64(0, file_io_us) + _cfl_max_i64(0, wait_us)
+    if cpu_us > 0:
+        return (io_wait * 1000) / cpu_us
+    if io_wait > 0:
+        return 2000
+    0
+
+fn _cfl_io_fibers_for_ratio(cores: i64, milli_ratio: i64) -> i64:
+    val c = if cores > 0: cores else: 1
+    if milli_ratio >= 1000:
+        return c * 4
+    if milli_ratio >= 250:
+        return c * 3
+    c * 2
+
+fn _cfl_parse_strict_positive_i64(raw: text) -> i64:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return -1
+    var acc: i64 = 0
+    for ch in trimmed:
+        var digit: i64 = -1
+        if ch == "0": digit = 0
+        elif ch == "1": digit = 1
+        elif ch == "2": digit = 2
+        elif ch == "3": digit = 3
+        elif ch == "4": digit = 4
+        elif ch == "5": digit = 5
+        elif ch == "6": digit = 6
+        elif ch == "7": digit = 7
+        elif ch == "8": digit = 8
+        elif ch == "9": digit = 9
+        else:
+            return -1
+        if acc > (9223372036854775807 - digit) / 10:
+            return -1
+        acc = acc * 10 + digit
+    if acc <= 0:
+        return -1
+    acc
+
+fn _cfl_error_recommendation(mode: text, requested: i64, msg: text) -> FiberSizerRecommendationV1:
+    FiberSizerRecommendationV1(
+        ok: false,
+        mode: mode,
+        requested_fibers: requested,
+        resolved_fibers: 0,
+        compile_fibers: 0,
+        io_fibers: 0,
+        cpu_target_fibers: 0,
+        cpu_cap_fibers: 0,
+        mem_cap_fibers: 0,
+        io_wait_milli_ratio: 0,
+        ram_clamped: false,
+        reason_code: "error",
+        error: msg)
+
+@allow(primitive_api) # reason: mathematical fibers-per-process sizer over CPU, IO/wait, and RAM bounds
+pub fn compute_optimal_fibers_per_process_v1(input: FiberSizerInputV1) -> FiberSizerRecommendationV1:
+    """Compute N_compile_fibers = min(ceil(C * (1 + r_io)), 2 * C, floor((RAM - reserve) / arena_peak))
+    and N_io_fibers in [2*C, 4*C] using deterministic integer math."""
+    if input.cores <= 0:
+        return _cfl_error_recommendation(FIBER_SIZE_MODE_AUTO_V1, 0, "cores must be positive")
+    if (input.avail_ram_bytes < 0 or input.reserve_ram_bytes < 0 or
+            input.per_fiber_peak_bytes < 0 or input.cpu_us < 0 or
+            input.io_us < 0 or input.wait_us < 0):
+        return _cfl_error_recommendation(FIBER_SIZE_MODE_AUTO_V1, 0, "sizer inputs must be non-negative")
+
+    val c = input.cores
+    val io_wait = input.io_us + input.wait_us
+    val ratio = _cfl_milli_ratio(input.cpu_us, input.io_us, input.wait_us)
+    val cpu_cap = c * 2
+    val io_fibers = _cfl_io_fibers_for_ratio(c, ratio)
+
+    val cpu_target = if input.cpu_us > 0:
+        ((c * (input.cpu_us + io_wait)) + input.cpu_us - 1) / input.cpu_us
+    elif io_wait > 0:
+        cpu_cap
+    else:
+        c
+    val cpu_bound = _cfl_min_i64(cpu_target, cpu_cap)
+
+    var mem_cap = cpu_cap
+    var compile_fibers = cpu_bound
+    var ram_clamped = false
+    var reason = if cpu_target < cpu_cap: "io-bounded" else: "cpu-2x-capped"
+
+    if input.avail_ram_bytes > 0 and input.per_fiber_peak_bytes > 0:
+        val net_ram = _cfl_max_i64(0, input.avail_ram_bytes - input.reserve_ram_bytes)
+        mem_cap = net_ram / input.per_fiber_peak_bytes
+        if mem_cap <= 0:
+            compile_fibers = 1
+            ram_clamped = true
+            reason = "ram-floor-1"
+        elif mem_cap < cpu_bound:
+            compile_fibers = mem_cap
+            ram_clamped = true
+            reason = "ram-clamped"
+
+    FiberSizerRecommendationV1(
+        ok: true,
+        mode: FIBER_SIZE_MODE_AUTO_V1,
+        requested_fibers: 0,
+        resolved_fibers: compile_fibers,
+        compile_fibers: compile_fibers,
+        io_fibers: io_fibers,
+        cpu_target_fibers: cpu_target,
+        cpu_cap_fibers: cpu_cap,
+        mem_cap_fibers: mem_cap,
+        io_wait_milli_ratio: ratio,
+        ram_clamped: ram_clamped,
+        reason_code: reason,
+        error: "")
+
+@allow(primitive_api) # reason: resolves default=2, explicit N, or auto fibers-per-process mode with fail-closed validation
+pub fn resolve_fibers_per_process_v1(
+    flag_value: text,
+    env_value: text,
+    input: FiberSizerInputV1,
+    clamp_explicit_to_ram: bool
+) -> FiberSizerRecommendationV1:
+    """Resolve fibers-per-process across default (=2), explicit N (>=1), and auto modes.
+    CLI flag_value takes precedence over env_value when non-empty."""
+    val raw_flag = flag_value.trim()
+    val raw_env = env_value.trim()
+    val selected = if raw_flag != "": raw_flag else: raw_env
+
+    if selected == "" or selected == FIBER_SIZE_MODE_DEFAULT_V1:
+        val ratio = _cfl_milli_ratio(input.cpu_us, input.io_us, input.wait_us)
+        val c = if input.cores > 0: input.cores else: 1
+        val io_fibers = _cfl_io_fibers_for_ratio(c, ratio)
+        val net_ram = _cfl_max_i64(0, input.avail_ram_bytes - input.reserve_ram_bytes)
+        val mem_cap = if input.avail_ram_bytes > 0 and input.per_fiber_peak_bytes > 0:
+            net_ram / input.per_fiber_peak_bytes
+        else:
+            DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1
+        return FiberSizerRecommendationV1(
+            ok: true,
+            mode: FIBER_SIZE_MODE_DEFAULT_V1,
+            requested_fibers: 0,
+            resolved_fibers: DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1,
+            compile_fibers: DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1,
+            io_fibers: io_fibers,
+            cpu_target_fibers: DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1,
+            cpu_cap_fibers: c * 2,
+            mem_cap_fibers: mem_cap,
+            io_wait_milli_ratio: ratio,
+            ram_clamped: false,
+            reason_code: "conservative-default-2",
+            error: "")
+
+    if selected == FIBER_SIZE_MODE_AUTO_V1:
+        return compute_optimal_fibers_per_process_v1(input)
+
+    val parsed = _cfl_parse_strict_positive_i64(selected)
+    if parsed <= 0:
+        return _cfl_error_recommendation(
+            FIBER_SIZE_MODE_EXPLICIT_V1,
+            0,
+            "invalid explicit fibers_per_process: " + selected)
+
+    val ratio = _cfl_milli_ratio(input.cpu_us, input.io_us, input.wait_us)
+    val c = if input.cores > 0: input.cores else: 1
+    val io_fibers = _cfl_io_fibers_for_ratio(c, ratio)
+    var resolved = parsed
+    var mem_cap = parsed
+    var clamped = false
+    var reason = "explicit-user-value"
+
+    if input.avail_ram_bytes > 0 and input.per_fiber_peak_bytes > 0:
+        val net_ram = _cfl_max_i64(0, input.avail_ram_bytes - input.reserve_ram_bytes)
+        val raw_mem_cap = net_ram / input.per_fiber_peak_bytes
+        mem_cap = if raw_mem_cap > 0: raw_mem_cap else: 1
+        if clamp_explicit_to_ram and parsed > mem_cap:
+            resolved = mem_cap
+            clamped = true
+            reason = "explicit-ram-clamped"
+
+    FiberSizerRecommendationV1(
+        ok: true,
+        mode: FIBER_SIZE_MODE_EXPLICIT_V1,
+        requested_fibers: parsed,
+        resolved_fibers: resolved,
+        compile_fibers: resolved,
+        io_fibers: io_fibers,
+        cpu_target_fibers: parsed,
+        cpu_cap_fibers: c * 2,
+        mem_cap_fibers: mem_cap,
+        io_wait_milli_ratio: ratio,
+        ram_clamped: clamped,
+        reason_code: reason,
+        error: "")
+
+@allow(primitive_api) # reason: extracts --fibers-per-process=<val> value from CLI argument array
+pub fn fibers_arg_from_cli_v1(args: [text]) -> text:
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a.starts_with(COMPILER_FIBERS_FLAG_PREFIX_V1):
+            return a.substring(COMPILER_FIBERS_FLAG_PREFIX_V1.byte_len())
+        if a == "--fibers-per-process" and i + 1 < args.len():
+            return args[i + 1]
+        i = i + 1
+    ""
+
+@allow(primitive_api) # reason: resolves fibers-per-process from CLI args and SIMPLE_COMPILER_FIBERS via app.io.env_ops
+pub fn resolve_fibers_per_process_from_env_v1(
+    args: [text],
+    input: FiberSizerInputV1,
+    clamp_explicit_to_ram: bool
+) -> FiberSizerRecommendationV1:
+    val flag_val = fibers_arg_from_cli_v1(args)
+    val env_val = env_get(COMPILER_FIBERS_ENV_V1)
+    resolve_fibers_per_process_v1(flag_val, env_val, input, clamp_explicit_to_ram)
+
+@allow(primitive_api) # reason: constructs CarbonProcessPoolConfigV1 bound to resolved fibers_per_process
+pub fn carbon_pool_config_for_recommendation_v1(
+    pool_size: i64,
+    rec: FiberSizerRecommendationV1
+) -> CarbonProcessPoolConfigV1:
+    val f = if rec.ok and rec.resolved_fibers > 0:
+        rec.resolved_fibers
+    else:
+        DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1
+    carbon_pool_config_default(pool_size, f)
+
+fn _cfl_sort_artifacts(items: [CompilerServiceArtifactV1]) -> [CompilerServiceArtifactV1]:
+    var arr: [CompilerServiceArtifactV1] = []
+    for item in items:
+        arr = arr.push(item)
+    var i = 1
+    while i < arr.len():
+        val key = arr[i]
+        var j = i - 1
+        while j >= 0:
+            val cur = arr[j]
+            val move_right = (cur.unit_id > key.unit_id) or (cur.unit_id == key.unit_id and cur.output_path > key.output_path)
+            if move_right:
+                arr[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        arr[j + 1] = key
+        i = i + 1
+    arr
+
+fn _cfl_sort_diagnostics(items: [CompilerServiceDiagnosticV1]) -> [CompilerServiceDiagnosticV1]:
+    var arr: [CompilerServiceDiagnosticV1] = []
+    for item in items:
+        arr = arr.push(item)
+    var i = 1
+    while i < arr.len():
+        val key = arr[i]
+        var j = i - 1
+        while j >= 0:
+            val cur = arr[j]
+            val move_right = (cur.unit_id > key.unit_id) or (cur.unit_id == key.unit_id and cur.code > key.code)
+            if move_right:
+                arr[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        arr[j + 1] = key
+        i = i + 1
+    arr
+
+fn _cfl_sort_profiles(items: [CompilerFiberProfileV1]) -> [CompilerFiberProfileV1]:
+    var arr: [CompilerFiberProfileV1] = []
+    for item in items:
+        arr = arr.push(item)
+    var i = 1
+    while i < arr.len():
+        val key = arr[i]
+        var j = i - 1
+        while j >= 0:
+            val cur = arr[j]
+            if cur.unit_id > key.unit_id:
+                arr[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        arr[j + 1] = key
+        i = i + 1
+    arr
+
+pub fn compiler_fiber_aggregate_profiles_v1(profiles: [CompilerFiberProfileV1]) -> CompilerFiberProfileV1:
+    """Aggregate per-unit CPU, File-I/O, Wait, Wall, and peak Arena metrics into a build summary."""
+    var cpu_sum: i64 = 0
+    var io_sum: i64 = 0
+    var wait_sum: i64 = 0
+    var wall_sum: i64 = 0
+    var peak_arena: i64 = 0
+    for p in profiles:
+        cpu_sum = cpu_sum + _cfl_max_i64(0, p.cpu_us)
+        io_sum = io_sum + _cfl_max_i64(0, p.file_io_us)
+        wait_sum = wait_sum + _cfl_max_i64(0, p.wait_us)
+        wall_sum = wall_sum + _cfl_max_i64(0, p.wall_us)
+        if p.arena_peak_bytes > peak_arena:
+            peak_arena = p.arena_peak_bytes
+    CompilerFiberProfileV1(
+        unit_id: "aggregate",
+        fiber_id: -1,
+        stage: "all",
+        cpu_us: cpu_sum,
+        file_io_us: io_sum,
+        wait_us: wait_sum,
+        wall_us: wall_sum,
+        arena_peak_bytes: peak_arena,
+        io_wait_milli_ratio: _cfl_milli_ratio(cpu_sum, io_sum, wait_sum))
+
+pub fn compiler_fiber_launch_receipt_sdn_v1(res: CompilerFiberLaunchResultV1) -> text:
+    """Encode deterministic SDN receipt for Carbon fiber launch & CPU/IO/wait profile."""
+    val r = res.recommendation
+    val agg = res.aggregate_profile
+    var lines: [text] = [
+        "schema: \"simple-compiler-fiber-launch-v1\"",
+        "ok: {res.ok}",
+        "mode: \"{r.mode}\"",
+        "requested_fibers: {r.requested_fibers}",
+        "resolved_fibers: {r.resolved_fibers}",
+        "compile_fibers: {r.compile_fibers}",
+        "io_fibers: {r.io_fibers}",
+        "cpu_target_fibers: {r.cpu_target_fibers}",
+        "cpu_cap_fibers: {r.cpu_cap_fibers}",
+        "mem_cap_fibers: {r.mem_cap_fibers}",
+        "ram_clamped: {r.ram_clamped}",
+        "reason_code: \"{r.reason_code}\"",
+        "unit_subprocess_spawns: {res.unit_subprocess_spawns}",
+        "fibers_launched: {res.fibers_launched}",
+        "active_fiber_peak: {res.active_fiber_peak}",
+        "units_compiled: {res.units_compiled}",
+        "cpu_us_total: {agg.cpu_us}",
+        "file_io_us_total: {agg.file_io_us}",
+        "wait_us_total: {agg.wait_us}",
+        "wall_us_total: {agg.wall_us}",
+        "arena_peak_bytes: {agg.arena_peak_bytes}",
+        "io_wait_milli_ratio: {agg.io_wait_milli_ratio}"
+    ]
+    if res.error != "":
+        lines = lines.push("error: \"{res.error.replace("\"", "'").replace("\n", " ")}\"")
+    if res.unit_profiles.len() > 0:
+        lines = lines.push("unit_profiles |unit_id, fiber_id, cpu_us, file_io_us, wait_us, arena_peak_bytes|")
+        for p in res.unit_profiles:
+            lines = lines.push("    {p.unit_id}, {p.fiber_id}, {p.cpu_us}, {p.file_io_us}, {p.wait_us}, {p.arena_peak_bytes}")
+    lines.join("\n") + "\n"
+
+fn _cfl_error_result(rec: FiberSizerRecommendationV1, msg: text) -> CompilerFiberLaunchResultV1:
+    val empty_agg = compiler_fiber_aggregate_profiles_v1([])
+    var base = CompilerFiberLaunchResultV1(
+        ok: false,
+        recommendation: rec,
+        unit_subprocess_spawns: 0,
+        fibers_launched: 0,
+        active_fiber_peak: 0,
+        units_compiled: 0,
+        artifacts: [],
+        diagnostics: [],
+        unit_profiles: [],
+        aggregate_profile: empty_agg,
+        sdn_receipt: "",
+        error: msg)
+    val receipt = compiler_fiber_launch_receipt_sdn_v1(base)
+    CompilerFiberLaunchResultV1(
+        ok: base.ok,
+        recommendation: base.recommendation,
+        unit_subprocess_spawns: base.unit_subprocess_spawns,
+        fibers_launched: base.fibers_launched,
+        active_fiber_peak: base.active_fiber_peak,
+        units_compiled: base.units_compiled,
+        artifacts: base.artifacts,
+        diagnostics: base.diagnostics,
+        unit_profiles: base.unit_profiles,
+        aggregate_profile: base.aggregate_profile,
+        sdn_receipt: receipt,
+        error: base.error)
+
+pub fn compiler_fiber_launch_v1(
+    config: CompilerFiberLaunchConfigV1,
+    units: [CompilerServiceUnitV1],
+    stage_fn: fn(CompilerFiberContextV1, CompilerServiceUnitV1, i64) -> Result<CompilerFiberStageOutcomeV1, text>
+) -> CompilerFiberLaunchResultV1:
+    """Launch 1-source-file-to-object compilation across bounded cooperative fibers in 1 process
+    (unit_subprocess_spawns == 0), aggregate CPU/IO/wait profiles, and commit outputs in deterministic order."""
+    val rec = resolve_fibers_per_process_v1(
+        config.fibers_mode_arg,
+        config.fibers_env_raw,
+        config.sizer_input,
+        config.clamp_explicit_to_ram)
+    if not rec.ok:
+        return _cfl_error_result(rec, rec.error)
+
+    if units.len() == 0:
+        val empty_agg = compiler_fiber_aggregate_profiles_v1([])
+        val empty_res = CompilerFiberLaunchResultV1(
+            ok: true,
+            recommendation: rec,
+            unit_subprocess_spawns: 0,
+            fibers_launched: 0,
+            active_fiber_peak: 0,
+            units_compiled: 0,
+            artifacts: [],
+            diagnostics: [],
+            unit_profiles: [],
+            aggregate_profile: empty_agg,
+            sdn_receipt: "",
+            error: "")
+        val empty_sdn = compiler_fiber_launch_receipt_sdn_v1(empty_res)
+        return CompilerFiberLaunchResultV1(
+            ok: empty_res.ok,
+            recommendation: empty_res.recommendation,
+            unit_subprocess_spawns: empty_res.unit_subprocess_spawns,
+            fibers_launched: empty_res.fibers_launched,
+            active_fiber_peak: empty_res.active_fiber_peak,
+            units_compiled: empty_res.units_compiled,
+            artifacts: empty_res.artifacts,
+            diagnostics: empty_res.diagnostics,
+            unit_profiles: empty_res.unit_profiles,
+            aggregate_profile: empty_res.aggregate_profile,
+            sdn_receipt: empty_sdn,
+            error: empty_res.error)
+
+    val fiber_slots = if rec.resolved_fibers > 0: rec.resolved_fibers else: DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1
+    val io_slots = if rec.io_fibers > 0: rec.io_fibers else: fiber_slots * 2
+    val mem_budget = if config.mem_budget_bytes > 0:
+        config.mem_budget_bytes
+    elif config.sizer_input.avail_ram_bytes > 0:
+        config.sizer_input.avail_ram_bytes
+    else:
+        67108864
+    val max_tokens = if config.max_byte_tokens > 0: config.max_byte_tokens else: 1048576
+
+    var p_units: [PipelineUnitV1] = []
+    var unit_cpu: [i64] = []
+    var unit_io: [i64] = []
+    var unit_wait: [i64] = []
+    var unit_arena: [i64] = []
+    var unit_fiber_ids: [i64] = []
+    var idx: i64 = 0
+    for u in units:
+        p_units = p_units.push(PipelineUnitV1(
+            unit_id: u.unit_id,
+            scc_id: u.scc_id,
+            est_bytes: if u.est_bytes > 0: u.est_bytes else: 1024,
+            io_tokens: if u.est_bytes > 0: u.est_bytes else: 1024,
+            has_macro_barrier: u.has_macro_barrier,
+            has_aop_barrier: u.has_aop_barrier,
+            dependencies: u.dependencies))
+        unit_cpu = unit_cpu.push(0)
+        unit_io = unit_io.push(0)
+        unit_wait = unit_wait.push(0)
+        unit_arena = unit_arena.push(0)
+        unit_fiber_ids = unit_fiber_ids.push(idx % fiber_slots)
+        idx = idx + 1
+
+    val cfg = pipeline_config_default_v1(fiber_slots, io_slots, mem_budget, max_tokens)
+    var pipeline = pipeline_new_v1(cfg, p_units)
+    if pipeline.error != "":
+        return _cfl_error_result(rec, pipeline.error)
+
+    var artifacts: [CompilerServiceArtifactV1] = []
+    var diagnostics: [CompilerServiceDiagnosticV1] = []
+    var has_error = false
+    var active_peak: i64 = 0
+    val arena_budget = if config.sizer_input.per_fiber_peak_bytes > 0:
+        config.sizer_input.per_fiber_peak_bytes
+    else:
+        mem_budget / fiber_slots
+
+    while not pipeline_all_done_v1(pipeline):
+        var round_inflight: [(i64, i64)] = []
+        var polling = true
+        while polling:
+            val d = pipeline_poll_ready_v1(pipeline)
+            pipeline = d.pipeline
+            if not d.admitted:
+                polling = false
+            else:
+                round_inflight = round_inflight.push((d.unit_index, d.stage))
+        if round_inflight.len() == 0:
+            break
+        if round_inflight.len() > active_peak:
+            active_peak = round_inflight.len()
+        for pair in round_inflight:
+            val u_idx = pair.0
+            val st = pair.1
+            val u = units[u_idx]
+            val f_id = unit_fiber_ids[u_idx]
+            val ctx = CompilerFiberContextV1(
+                fiber_id: f_id,
+                unit_id: u.unit_id,
+                source_path: u.source_path,
+                arena_budget_bytes: arena_budget,
+                arena_peak_bytes: unit_arena[u_idx],
+                transient_scope_paused: true,
+                parse_ctx_isolated: true)
+            match stage_fn(ctx, u, st):
+                case Ok(res):
+                    for a in res.artifacts:
+                        artifacts = artifacts.push(a)
+                    for diag in res.diagnostics:
+                        diagnostics = diagnostics.push(diag)
+                        if diag.severity == "error":
+                            has_error = true
+                    unit_cpu[u_idx] = unit_cpu[u_idx] + _cfl_max_i64(0, res.cpu_us)
+                    unit_io[u_idx] = unit_io[u_idx] + _cfl_max_i64(0, res.file_io_us)
+                    unit_wait[u_idx] = unit_wait[u_idx] + _cfl_max_i64(0, res.wait_us)
+                    if res.arena_peak_bytes > unit_arena[u_idx]:
+                        unit_arena[u_idx] = res.arena_peak_bytes
+                case Err(reason):
+                    pipeline = pipeline_cancel_cleanup_v1(pipeline, reason)
+                    return _cfl_error_result(rec, reason)
+            pipeline = pipeline_complete_stage_v1(pipeline, u_idx, st)
+
+    # Parent-authoritative deterministic commit: sort unit profiles, artifacts, diagnostics.
+    var raw_profiles: [CompilerFiberProfileV1] = []
+    for u_i in 0..units.len():
+        val c_us = unit_cpu[u_i]
+        val i_us = unit_io[u_i]
+        val w_us = unit_wait[u_i]
+        raw_profiles = raw_profiles.push(CompilerFiberProfileV1(
+            unit_id: units[u_i].unit_id,
+            fiber_id: unit_fiber_ids[u_i],
+            stage: "all",
+            cpu_us: c_us,
+            file_io_us: i_us,
+            wait_us: w_us,
+            wall_us: c_us + i_us + w_us,
+            arena_peak_bytes: unit_arena[u_i],
+            io_wait_milli_ratio: _cfl_milli_ratio(c_us, i_us, w_us)))
+
+    val sorted_profiles = _cfl_sort_profiles(raw_profiles)
+    val sorted_artifacts = _cfl_sort_artifacts(artifacts)
+    val sorted_diagnostics = _cfl_sort_diagnostics(diagnostics)
+    val agg = compiler_fiber_aggregate_profiles_v1(sorted_profiles)
+    val fibers_launched = _cfl_min_i64(units.len(), fiber_slots)
+
+    val pre_res = CompilerFiberLaunchResultV1(
+        ok: not has_error,
+        recommendation: rec,
+        unit_subprocess_spawns: 0,
+        fibers_launched: fibers_launched,
+        active_fiber_peak: active_peak,
+        units_compiled: units.len(),
+        artifacts: sorted_artifacts,
+        diagnostics: sorted_diagnostics,
+        unit_profiles: sorted_profiles,
+        aggregate_profile: agg,
+        sdn_receipt: "",
+        error: "")
+    val sdn = compiler_fiber_launch_receipt_sdn_v1(pre_res)
+    CompilerFiberLaunchResultV1(
+        ok: pre_res.ok,
+        recommendation: pre_res.recommendation,
+        unit_subprocess_spawns: pre_res.unit_subprocess_spawns,
+        fibers_launched: pre_res.fibers_launched,
+        active_fiber_peak: pre_res.active_fiber_peak,
+        units_compiled: pre_res.units_compiled,
+        artifacts: pre_res.artifacts,
+        diagnostics: pre_res.diagnostics,
+        unit_profiles: pre_res.unit_profiles,
+        aggregate_profile: pre_res.aggregate_profile,
+        sdn_receipt: sdn,
+        error: pre_res.error)
+
+pub class CompilerFiberLauncherV1:
+    config: CompilerFiberLaunchConfigV1
+    last_recommendation: FiberSizerRecommendationV1
+    last_receipt_sdn: text
+
+    pub static fn create(config: CompilerFiberLaunchConfigV1) -> CompilerFiberLauncherV1:
+        val rec = resolve_fibers_per_process_v1(
+            config.fibers_mode_arg,
+            config.fibers_env_raw,
+            config.sizer_input,
+            config.clamp_explicit_to_ram)
+        CompilerFiberLauncherV1(config: config, last_recommendation: rec, last_receipt_sdn: "")
+
+    pub me resolve() -> FiberSizerRecommendationV1:
+        val rec = resolve_fibers_per_process_v1(
+            self.config.fibers_mode_arg,
+            self.config.fibers_env_raw,
+            self.config.sizer_input,
+            self.config.clamp_explicit_to_ram)
+        self.last_recommendation = rec
+        rec
+
+    pub me launch(
+        units: [CompilerServiceUnitV1],
+        stage_fn: fn(CompilerFiberContextV1, CompilerServiceUnitV1, i64) -> Result<CompilerFiberStageOutcomeV1, text>
+    ) -> CompilerFiberLaunchResultV1:
+        val res = compiler_fiber_launch_v1(self.config, units, stage_fn)
+        self.last_recommendation = res.recommendation
+        self.last_receipt_sdn = res.sdn_receipt
+        res
+
+export DEFAULT_COMPILER_FIBERS_PER_PROCESS_V1, COMPILER_FIBERS_ENV_V1, COMPILER_FIBERS_FLAG_PREFIX_V1
+export FIBER_SIZE_MODE_DEFAULT_V1, FIBER_SIZE_MODE_EXPLICIT_V1, FIBER_SIZE_MODE_AUTO_V1
+export CompilerFiberProfileV1, FiberSizerInputV1, FiberSizerRecommendationV1
+export CompilerFiberContextV1, CompilerFiberStageOutcomeV1
+export CompilerFiberLaunchConfigV1, CompilerFiberLaunchResultV1, CompilerFiberLauncherV1
+export compute_optimal_fibers_per_process_v1, resolve_fibers_per_process_v1
+export fibers_arg_from_cli_v1, resolve_fibers_per_process_from_env_v1
+export carbon_pool_config_for_recommendation_v1
+export compiler_fiber_aggregate_profiles_v1, compiler_fiber_launch_receipt_sdn_v1
+export compiler_fiber_launch_v1

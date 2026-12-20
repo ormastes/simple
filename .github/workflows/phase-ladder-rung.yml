@@ -1,0 +1,989 @@
+name: Phase Ladder Rung
+
+# One rung of .github/workflows/phase-ladder.yml: every lane builds its next
+# bootstrap phase from the previous rung's handoff (or, on rung 1, from the
+# newest RC per config/bootstrap.sdn) and hands the result on.
+on:
+  workflow_call:
+    inputs:
+      rung:
+        type: number
+        required: true
+      lanes:
+        type: string
+        required: true
+      build_jobs:
+        description: "Build job override; 0 retains the automatic lane default"
+        type: number
+        default: 0
+      fresh:
+        description: "Skip handoffs proven by earlier runs"
+        type: boolean
+        default: false
+      windows_crash_capture:
+        description: "Opt in to bounded Windows producer crash diagnostics"
+        type: boolean
+        default: false
+      commit:
+        description: "Optional exact commit SHA to check out (empty = github.sha)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native:
+    name: rung ${{ inputs.rung }} ${{ matrix.platform }}
+    if: inputs.lanes != 'freebsd-x86_64'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    # Whole-platform CI tier policy (config/ci_platform_tiers.sdn):
+    # Stable (blocking): linux-x86_64, linux-aarch64, darwin-arm64,
+    # windows-x86_64, windows-x86_64-msvc.
+    # Experimental (continue-on-error: true): linux-riscv64, darwin-x86_64.
+    continue-on-error: ${{ !(matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64' || matrix.platform == 'darwin-arm64' || matrix.platform == 'windows-x86_64' || matrix.platform == 'windows-x86_64-msvc') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, os: ubuntu-24.04, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
+          - { platform: linux-aarch64, os: ubuntu-24.04-arm, threads: 4, selfhost_threads: 2, mem_reserve_bytes: 1073741824 }
+          - { platform: linux-riscv64, os: ubuntu-24.04, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
+          - { platform: darwin-arm64, os: macos-15, threads: 3, selfhost_threads: 1, mem_reserve_bytes: 536870912 }
+          - { platform: darwin-x86_64, os: macos-15-intel, threads: 4, selfhost_threads: 2, mem_reserve_bytes: 1073741824 }
+          - { platform: windows-x86_64, os: windows-2025, threads: 4, selfhost_threads: 2, mem_reserve_bytes: 1073741824 }
+          - { platform: windows-x86_64-msvc, os: windows-2025, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Lane selected?
+        id: sel
+        run: |
+          case ",${{ inputs.lanes }}," in
+            ,all,|*",${{ matrix.platform }},"*)
+              echo "on=true" >> "$GITHUB_OUTPUT"
+              case "${{ matrix.platform }}" in
+                linux-*)
+                  # Start before checkout and tool setup. Reserve the last
+                  # 18 minutes of the 360-minute job for diagnostic retention.
+                  read -r uptime _ </proc/uptime
+                  echo "linux_build_deadline=$((${uptime%%.*} + 342 * 60))" >> "$GITHUB_OUTPUT"
+                  ;;
+                windows-*)
+                  # Use the same monotonic clock as the native telemetry wrapper.
+                  deadline=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", 1000 * clock_gettime(CLOCK_MONOTONIC) + 342 * 60000')
+                  echo "windows_build_deadline_ms=$deadline" >> "$GITHUB_OUTPUT"
+                  ;;
+                darwin-*)
+                  # A cold darwin-arm64 phase-2 build (3 vCPU, in-process MIR)
+                  # exceeds one 360-minute job. Without a deadline the job is
+                  # cancelled and saves nothing, so every rung restarted cold.
+                  # Stop at 330 minutes; the rest covers cache prep and save.
+                  deadline=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", clock_gettime(CLOCK_MONOTONIC) + 330 * 60')
+                  echo "darwin_build_deadline_s=$deadline" >> "$GITHUB_OUTPUT"
+                  ;;
+              esac
+              ;;
+            *) echo "on=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - uses: actions/checkout@v5
+        if: steps.sel.outputs.on == 'true'
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      # Workflow dispatch may check out an older source commit than this
+      # workflow. Check its helper contracts without executing old helpers.
+      - name: Detect pinned Windows rung capabilities
+        id: windows_tools
+        if: steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'windows-')
+        run: |
+          metrics=scripts/resource/measure-windows-phase-rung.shs
+          projection=scripts/check/retain-portable-runtime-cache.py
+          if [ -f "$metrics" ] && [ -f "$projection" ] &&
+             grep -Fq 'schema: windows-phase-ladder-metrics-v2' "$metrics" &&
+             grep -Fq -- '--before-diagnostics' "$projection"; then
+            echo 'supported=true' >> "$GITHUB_OUTPUT"
+            if grep -Fq -- '--deadline-ms' "$metrics"; then
+              echo 'deadline=true' >> "$GITHUB_OUTPUT"
+            else
+              # A historical telemetry pair may measure an ordinary exit only.
+              mkdir -p build/ladder/evidence
+              printf 'status: unavailable\nreason: pinned-helper-lacks-deadline\n' > build/ladder/evidence/windows-rung-deadline.sdn
+            fi
+          else
+            echo 'supported=false' >> "$GITHUB_OUTPUT"
+            mkdir -p build/ladder/evidence
+            {
+              echo 'schema: windows-phase-ladder-metrics-unavailable-v1'
+              echo 'status: unavailable'
+              echo 'reason: pinned-source-lacks-compatible-windows-rung-helpers'
+              echo 'windows_rung_deadline: unavailable'
+              echo "source_revision: $(git rev-parse HEAD)"
+            } > build/ladder/evidence/windows-rung-metrics.sdn
+          fi
+      # Restore incremental per-platform HIR/frontend/object cache across rungs
+      # and commits so limited 4-vCPU runners converge across rungs instead of
+      # recompiling all 1,751+ modules cold on every attempt. Each phase uses
+      # its own cache subdirectory and native-build validates producer identity
+      # and per-module content digests on every hit. Cross-run restore is skipped
+      # on --fresh; the exact same-run predecessor below remains reusable.
+      - name: Restore incremental build cache
+        id: build_cache
+        if: steps.sel.outputs.on == 'true' && !inputs.fresh
+        uses: actions/cache/restore@v4
+        with:
+          path: build/ladder/cache
+          key: phase-ladder-cache-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**', 'config/bootstrap.sdn', 'config/bootstrap/windows-msvc.sdn') }}-${{ github.run_id }}-r${{ inputs.rung }}-${{ github.run_attempt }}
+          restore-keys: |
+            phase-ladder-cache-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**', 'config/bootstrap.sdn', 'config/bootstrap/windows-msvc.sdn') }}-
+            phase-ladder-cache-v1-${{ matrix.platform }}-
+      # Fresh means rebuild the producer from this source, not discard the
+      # safely saved cache from this attempt's previous rung. Exact key only:
+      # a missing/unsafe predecessor has no saved cache, and no older run or
+      # attempt is a fallback. Native-build still validates producer identity
+      # and module content on every hit; this is not a compiler handoff.
+      - name: Restore fresh same-run predecessor cache
+        id: fresh_build_cache
+        if: steps.sel.outputs.on == 'true' && inputs.fresh && inputs.rung > 1 && inputs.rung <= 4
+        uses: actions/cache/restore@v4
+        with:
+          path: build/ladder/cache
+          key: phase-ladder-cache-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**', 'config/bootstrap.sdn', 'config/bootstrap/windows-msvc.sdn') }}-${{ github.run_id }}-r${{ inputs.rung == 2 && '1' || inputs.rung == 3 && '2' || '3' }}-${{ github.run_attempt }}
+      # Restore only content-addressed objects, indexes and SHA-validated
+      # direct dependency manifests. Stat-based fast paths are runner-local.
+      - name: Rebind restored Windows runtime cache
+        if: steps.windows_tools.outputs.supported == 'true'
+        run: python -I scripts/check/retain-portable-runtime-cache.py
+      - name: Select build jobs
+        if: steps.sel.outputs.on == 'true'
+        id: build_jobs
+        env:
+          REQUESTED_BUILD_JOBS: ${{ inputs.build_jobs }}
+          DEFAULT_BUILD_JOBS: ${{ matrix.threads }}
+          DEFAULT_SELFHOST_JOBS: ${{ matrix.selfhost_threads }}
+        run: |
+          jobs=$REQUESTED_BUILD_JOBS
+          selfhost_jobs=$jobs
+          if [ "$jobs" = 0 ]; then jobs=$DEFAULT_BUILD_JOBS; selfhost_jobs=$DEFAULT_SELFHOST_JOBS; fi
+          case "$jobs" in ''|0*|*[!0-9]*) echo "build_jobs must be an integer from 1 through 256" >&2; exit 2 ;; esac
+          [ "${#jobs}" -le 3 ] && [ "$jobs" -le 256 ] || { echo "build_jobs must be an integer from 1 through 256" >&2; exit 2; }
+          echo "count=$jobs" >> "$GITHUB_OUTPUT"
+          echo "selfhost_count=$selfhost_jobs" >> "$GITHUB_OUTPUT"
+          echo "Selected build jobs: seed=$jobs selfhost=$selfhost_jobs"
+      - name: Previous rungs' handoffs
+        if: steps.sel.outputs.on == 'true' && inputs.rung > 1
+        uses: actions/download-artifact@v7
+        with:
+          pattern: ladder-*
+          path: build/ladder/in
+          merge-multiple: true
+      # Every rung resumes from the highest phase any ladder run on this branch
+      # (this one included) already proved, so phases are never rebuilt.
+      - name: Proven handoffs (any run)
+        if: steps.sel.outputs.on == 'true' && !inputs.fresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          lanes="${{ matrix.platform }}"
+          [ "$lanes" = linux-riscv64 ] && lanes="linux-riscv64 linux-x86_64"
+          sh scripts/bootstrap/phase-ladder-resume.shs build/ladder/in $lanes
+      - name: Earlier diagnostic receipts (not admitted handoffs)
+        if: steps.sel.outputs.on == 'true' && inputs.rung > 1
+        uses: actions/download-artifact@v7
+        with:
+          pattern: bootstrap-ladder-receipts-${{ matrix.platform }}-r*
+          path: build/ladder/diagnostics
+      - name: Rust toolchain (riscv64 cross runtime)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'linux-riscv64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev gcc-riscv64-linux-gnu g++-riscv64-linux-gnu qemu-user-static
+          . /etc/os-release
+          sudo dpkg --add-architecture riscv64
+          for f in /etc/apt/sources.list.d/ubuntu.sources; do
+            [ -f "$f" ] && sudo sed -i '/^Types: deb$/a Architectures: amd64' "$f"
+          done
+          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates %s-security\nComponents: main universe\nArchitectures: riscv64\n' \
+            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/riscv64-ports.sources
+          sudo apt-get update -qq
+          # Best effort: ports.ubuntu.com can lag the amd64 archive on
+          # Multi-Arch: same libs (libgcc-s1/libstdc++6 ~24.04.1 vs ~24.04.2,
+          # run 49097619134), which makes this unsatisfiable. Linking and the
+          # qemu guest use cross-arch-bootstrap.shs's rootless deb sysroot.
+          sudo apt-get install -y -qq libsqlite3-dev:riscv64 zlib1g-dev:riscv64 libzstd-dev:riscv64 libncurses-dev:riscv64 ||
+            echo "::warning::riscv64 multi-arch dev libs unavailable (ports skew); using the rootless deb sysroot"
+      - name: Build tools (linux-x86_64, linux-aarch64)
+        if: steps.sel.outputs.on == 'true' && (matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev gdb
+      # A first rung with no qualified RC builds phase 1 with the Rust seed,
+      # which needs the same tools as release.yml's seed steps.
+      # A pure-Simple compiler building the compiler peaks above the 16 GB
+      # runner after HIR (runs 40091812567, 40098331925: runner shutdown);
+      # darwin-arm64 (7 GB) got through on macOS swap. Give Linux swap too.
+      # Check /mnt first (x86_64 Azure temp disk), and fall back to / when /mnt
+      # has less free space or shares the root filesystem (common on
+      # ubuntu-24.04-arm). Honor the 32 GiB build reserve when available, or
+      # step down to at least the 20 GiB preflight floor on tighter disks; fail
+      # closed if < 16 GiB swap can be created while preserving 20 GiB free.
+      - name: Swap for pure-Simple builds (linux)
+        if: steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'linux-')
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          df -h / /mnt 2>/dev/null || df -h /
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          mnt_avail_bytes=0
+          mnt_target=""
+          if [ -d /mnt ]; then
+            mnt_avail_bytes=$(df -B1 --output=avail /mnt | tail -1 | tr -dc 0-9)
+            mnt_target=$(df --output=target /mnt 2>/dev/null | tail -1 | tr -d '[:space:]')
+          fi
+          swap_dir=/mnt
+          avail_bytes=${mnt_avail_bytes:-0}
+          if [ "${mnt_avail_bytes:-0}" -lt "${root_avail_bytes:-0}" ] || [ "$mnt_target" = "/" ]; then
+            swap_dir=/
+            avail_bytes=${root_avail_bytes:-0}
+          fi
+          swap_file="${swap_dir%/}/ladder.swap"
+          avail=$((avail_bytes / 1073741824))
+          if [ $((avail - 32)) -ge 24 ]; then
+            reserve=32
+            size=$((avail - 32))
+            [ "$size" -gt 64 ] && size=64
+          elif [ $((avail - 20)) -ge 24 ]; then
+            size=24
+            reserve=$((avail - size))
+          elif [ $((avail - 20)) -ge 16 ]; then
+            reserve=20
+            size=$((avail - 20))
+          else
+            echo "BLOCKED: ${avail} GiB free on ${swap_dir} (root_avail_bytes=${root_avail_bytes:-0}, mnt_avail_bytes=${mnt_avail_bytes:-0}) cannot provide at least 16 GiB swap while preserving the 20 GiB preflight floor" >&2
+            exit 1
+          fi
+          printf 'phase-ladder swap: swap_dir=%s swap_file=%s root_avail_bytes=%s mnt_avail_bytes=%s available_bytes=%s available_floor_gib=%s swap_gib=%s reserve_gib=%s\n' \
+            "$swap_dir" "$swap_file" "${root_avail_bytes:-0}" "${mnt_avail_bytes:-0}" "$avail_bytes" "$avail" "$size" "$reserve"
+          sudo fallocate -l "${size}G" "$swap_file"
+          sudo chmod 600 "$swap_file"
+          sudo mkswap "$swap_file"
+          sudo swapon "$swap_file"
+          free -g
+      # Diagnostics only: a crashing worker (e.g. SIGSEGV) leaves a core file
+      # that the failure step below turns into a gdb backtrace. Gates unchanged.
+      - name: Enable core dumps (linux)
+        if: steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'linux-')
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/build/ladder/cores"
+          chmod 1777 "$GITHUB_WORKSPACE/build/ladder/cores"
+          sudo systemctl stop apport.service 2>/dev/null || true
+          echo "$GITHUB_WORKSPACE/build/ladder/cores/core.%E.%p.%s" | sudo tee /proc/sys/kernel/core_pattern
+          echo 0 | sudo tee /proc/sys/kernel/core_uses_pid
+      - name: Install LLVM (macOS)
+        if: steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'darwin-')
+        run: |
+          brew install llvm
+          prefix=$(brew --prefix llvm)
+          echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+      # Windows default lane: MinGW UCRT (pinned llvm-mingw: clang + lld, no
+      # GCC, no Visual Studio), Rust host x86_64-pc-windows-gnullvm.
+      - name: MinGW UCRT toolchain (windows-x86_64)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64'
+        run: |
+          sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+          echo "SIMPLE_WINDOWS_ABI=gnu" >> "$GITHUB_ENV"
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' src/compiler_rust/rust-toolchain.toml)
+          rustup set default-host x86_64-pc-windows-gnullvm
+          rustup toolchain install "$channel" --profile minimal
+      - name: Cache LLVM 23.1.1 (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc'
+        id: llvm-cache-msvc
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+      - name: Install LLVM 23.1.1 (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc' && steps.llvm-cache-msvc.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $archiveName = 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462') {
+            throw "LLVM archive SHA-256 mismatch: $actualHash"
+          }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to decompress LLVM archive: exit $LASTEXITCODE" }
+          $tar = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar'
+          & 7z x $tar "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to extract LLVM archive: exit $LASTEXITCODE" }
+          $sourceRoot = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
+          if (Test-Path -LiteralPath $llvmRoot) { Remove-Item -Recurse -Force -LiteralPath $llvmRoot }
+          Move-Item -LiteralPath $sourceRoot -Destination $llvmRoot
+      - name: Setup MSVC (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Bind MSVC LLVM 23.1.1 toolchain (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $binDir = Join-Path $llvmRoot 'bin'
+          foreach ($tool in @('clang.exe', 'clang-cl.exe', 'llvm-ar.exe', 'lld-link.exe')) {
+            if (!(Test-Path -LiteralPath (Join-Path $binDir $tool) -PathType Leaf)) {
+              throw "missing LLVM 23.1.1 tool: $tool"
+            }
+          }
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_WIN_ROOT_23=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_ROOT=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC_x86_64_pc_windows_msvc=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_WINDOWS_ABI=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LINKER_FLAVOR=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_NATIVE_BUILD_TARGET=x86_64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSYS2_ENV_CONV_EXCL=CL=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_SCV_FREEZE_FALLBACK=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Hide Git link.exe (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc'
+        run: |
+          if [ -f /usr/bin/link ]; then
+            mv /usr/bin/link /usr/bin/link.bak
+          fi
+      - name: Climb one phase
+        id: climb
+        if: steps.sel.outputs.on == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINUX_BUILD_DEADLINE: ${{ steps.sel.outputs.linux_build_deadline }}
+          # Automatic runs retain the lane's memory-sized self-host count;
+          # an explicit manual selection applies to both compiler generations.
+          PHASE_LADDER_SELFHOST_THREADS: ${{ steps.build_jobs.outputs.selfhost_count }}
+          CARGO_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_HOST_MAX_THREADS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_HOST_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: ${{ matrix.mem_reserve_bytes }}
+          SIMPLE_CACHE_MAX_BYTES: 12884901888
+          SIMPLE_NATIVE_FILE_TIMING: 1
+          WINDOWS_CRASH_CAPTURE_REQUESTED: ${{ inputs.windows_crash_capture }}
+        run: |
+          if [ "${{ matrix.platform }}" = windows-x86_64 ]; then
+            . scripts/setup/windows-gitbash-bootstrap-env.shs
+            clang --version | head -1
+            ld.lld --version
+          elif [ "${{ matrix.platform }}" = windows-x86_64-msvc ]; then
+            clang-cl --version | head -1
+            lld-link --version
+          fi
+          mkdir -p build/ladder/in build/ladder/out build/ladder/evidence
+          case "${{ matrix.platform }}" in
+            windows-*)
+              if [ "$WINDOWS_CRASH_CAPTURE_REQUESTED" = true ]; then
+                if grep -Fq 'PHASE_LADDER_CRASH_CAPTURE_DIR' scripts/bootstrap/build-next-phase-ci.shs &&
+                   [ -f scripts/check/phase-ladder-windows-crash-collect.ps1 ] &&
+                   grep -Fq "ValidateSet('setup','collect','restore')" scripts/check/windows-native-crash-capture.ps1; then
+                  PHASE_LADDER_CRASH_CAPTURE_DIR="$(cygpath -w "$RUNNER_TEMP/phase-ladder-crash-${{ inputs.rung }}-${{ matrix.platform }}")"
+                  export PHASE_LADDER_CRASH_CAPTURE_DIR
+                else
+                  printf 'schema: phase-ladder-windows-crash-capture/1\nstatus: unavailable\nreason: pinned-source-lacks-compatible-crash-hook\n' > build/ladder/evidence/windows-crash-capture.sdn
+                fi
+              fi
+              ;;
+          esac
+          case "${{ matrix.platform }}" in linux-*) ulimit -c unlimited || true ;; esac
+          rc=0
+          case "${{ matrix.platform }}" in
+          linux-*)
+            read -r uptime _ </proc/uptime
+            build_seconds=$((LINUX_BUILD_DEADLINE - ${uptime%%.*}))
+            if [ "$build_seconds" -le 0 ]; then
+              echo 'cache_safe=false' >> "$GITHUB_OUTPUT"
+              echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+              echo 'phase-ladder: Linux build deadline elapsed during setup' | tee build/ladder/evidence/step.log
+              exit 124
+            fi
+            # Native workers can create their own sessions. The Linux
+            # supervisor reaps them and retains a receipt on timeout.
+            # The existing host memory/disk floors still request early cleanup.
+            mem_log=build/ladder/evidence/mem.log
+            floor_kb=${LADDER_MEM_FLOOR_KB:-1572864}
+            # Root fs floor: leaves room for the artifact steps to stage uploads.
+            disk_floor_kb=${LADDER_DISK_FLOOR_KB:-2097152}
+            # Thrash guards. The floor above adds SwapFree, so beside the ~50 GiB
+            # swap file it stays above 50 GiB and cannot fire before the runner is
+            # starved and lost. Healthy lanes peaked at 3.9 GiB of swap in use
+            # and mem_full_avg60=4.08 (run 49861825675). Isolate the build tree
+            # inside a cgroup v2 scope when systemd-run is available so ~1.8 GiB
+            # stays reserved for Runner.Listener, SSH, and this watchdog.
+            # Keep MemorySwapMax (10G) above swap_ceiling_kb (8 GiB) so the
+            # watchdog records mem-kill.txt before the cgroup OOM killer fires.
+            # doc/08_tracking/bug/phase_ladder_linux_runner_lost_unseen_log_block_2026-12-16.md
+            swap_ceiling_kb=${LADDER_SWAP_CEILING_KB:-8388608}
+            psi_full60_ceiling=${LADDER_MEM_PSI_FULL60_CEILING:-25}
+            psi_kill=${LADDER_MEM_PSI_KILL:-1}
+            cgroup_mem_high=${LADDER_CGROUP_MEM_HIGH:-12G}
+            cgroup_mem_max=${LADDER_CGROUP_MEM_MAX:-13800M}
+            cgroup_swap_max=${LADDER_CGROUP_SWAP_MAX:-10G}
+            cgroup_mode=none
+            if [ "${LADDER_LINUX_CGROUP_SCOPE:-1}" = "1" ] && command -v systemd-run >/dev/null 2>&1; then
+              if systemd-run --user --scope --quiet \
+                  -p "MemoryHigh=$cgroup_mem_high" -p "MemoryMax=$cgroup_mem_max" \
+                  -p "MemorySwapMax=$cgroup_swap_max" true >/dev/null 2>&1; then
+                cgroup_mode=user
+              elif command -v sudo >/dev/null 2>&1 && sudo -n -E env "PATH=$PATH" "HOME=$HOME" systemd-run \
+                  --uid="$(id -u)" --gid="$(id -g)" --scope --quiet \
+                  -p "MemoryHigh=$cgroup_mem_high" -p "MemoryMax=$cgroup_mem_max" \
+                  -p "MemorySwapMax=$cgroup_swap_max" true >/dev/null 2>&1; then
+                cgroup_mode=sudo
+              fi
+            fi
+            echo "phase-ladder: Linux build has ${build_seconds}s before diagnostic retention (cgroup_scope=$cgroup_mode high=$cgroup_mem_high max=$cgroup_mem_max swap_max=$cgroup_swap_max)"
+            case "$cgroup_mode" in
+              user)
+                systemd-run --user --scope --quiet \
+                  -p "MemoryHigh=$cgroup_mem_high" -p "MemoryMax=$cgroup_mem_max" \
+                  -p "MemorySwapMax=$cgroup_swap_max" \
+                  python3 scripts/bootstrap/phase-ladder-linux-deadline.py \
+                    "$LINUX_BUILD_DEADLINE" build/ladder/evidence/linux-build-deadline.env \
+                    sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" \
+                    build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" \
+                    > build/ladder/evidence/step.log 2>&1 &
+                ;;
+              sudo)
+                sudo -n -E env "PATH=$PATH" "HOME=$HOME" systemd-run \
+                  --uid="$(id -u)" --gid="$(id -g)" --scope --quiet \
+                  -p "MemoryHigh=$cgroup_mem_high" -p "MemoryMax=$cgroup_mem_max" \
+                  -p "MemorySwapMax=$cgroup_swap_max" \
+                  python3 scripts/bootstrap/phase-ladder-linux-deadline.py \
+                    "$LINUX_BUILD_DEADLINE" build/ladder/evidence/linux-build-deadline.env \
+                    sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" \
+                    build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" \
+                    > build/ladder/evidence/step.log 2>&1 &
+                ;;
+              *)
+                python3 scripts/bootstrap/phase-ladder-linux-deadline.py \
+                  "$LINUX_BUILD_DEADLINE" build/ladder/evidence/linux-build-deadline.env \
+                  sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" \
+                  build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" \
+                  > build/ladder/evidence/step.log 2>&1 &
+                ;;
+            esac
+            bpid=$!
+            tail -n +1 -F build/ladder/evidence/step.log 2>/dev/null &
+            tpid=$!
+            ( set +e
+              peak_rss=0; peak_swap=0; min_avail=999999999; note_kb=1048576
+              while kill -0 "$bpid" 2>/dev/null; do
+                avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+                sfree=$(awk '/^SwapFree:/{print $2}' /proc/meminfo)
+                rss=0; swp=0; top=""
+                build_pids=$(ps -eo pid=,ppid= | awk -v root="$bpid" '
+                  { parent[$1] = $2 }
+                  END {
+                    for (pid in parent) {
+                      p = pid
+                      while (p != root && p > 1 && p in parent) p = parent[p]
+                      if (p == root) print pid
+                    }
+                  }')
+                for p in $build_pids; do
+                  r=$(awk '/^VmRSS:/{print $2}' /proc/$p/status 2>/dev/null); s=$(awk '/^VmSwap:/{print $2}' /proc/$p/status 2>/dev/null)
+                  rss=$((rss + ${r:-0})); swp=$((swp + ${s:-0}))
+                done
+                top=$(ps -eo pid=,rss=,comm= --sort=-rss | awk -v pids="$build_pids" '
+                  BEGIN { n = split(pids, ids); for (i = 1; i <= n; i++) owned[ids[i]] = 1 }
+                  $1 in owned { print $3 ":" $2; if (++count == 3) exit }
+                ' | tr '\n' ' ')
+                [ "$rss" -gt "$peak_rss" ] && peak_rss=$rss
+                [ "$swp" -gt "$peak_swap" ] && peak_swap=$swp
+                head=$((avail + sfree)); [ "$head" -lt "$min_avail" ] && min_avail=$head
+                stotal=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo)
+                root_free=$(df -k --output=avail / | tail -1 | tr -dc 0-9)
+                mnt_free=$(df -k --output=avail /mnt 2>/dev/null | tail -1 | tr -dc 0-9)
+                load=$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' '/')
+                iop=$(awk '/^full/{print $2}' /proc/pressure/io 2>/dev/null | cut -d= -f2)
+                cpup=$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null | cut -d= -f2)
+                memp10=$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null | cut -d= -f2)
+                memp60=$(awk '/^full/{print $3}' /proc/pressure/memory 2>/dev/null | cut -d= -f2)
+                psi60=${memp60%%.*}; psi60=${psi60:-0}
+                swap_used=$((stotal - sfree))
+                unit=$(tail -c 2097152 build/ladder/evidence/step.log 2>/dev/null | grep -ao '^\[unit-tldr\] unit=[^ ]*' | tail -1 | cut -d= -f2)
+                line="$(date -u +%H:%M:%S) root_free_kb=$root_free mnt_free_kb=${mnt_free:-0} swap_used_kb=$swap_used load=$load io_full_avg10=$iop cpu_some_avg10=$cpup mem_full_avg10=$memp10 mem_full_avg60=$memp60 unit=$unit avail_kb=$avail swapfree_kb=$sfree build_rss_kb=$rss build_swap_kb=$swp peak_rss_kb=$peak_rss peak_swap_kb=$peak_swap min_headroom_kb=$min_avail top=[$top] hir=$(grep -o 'done=[0-9]* total=[0-9]*' build/ladder/evidence/step.log 2>/dev/null | tail -1)"
+                echo "$line" >> "$mem_log"
+                { echo "=== $(date -u +%H:%M:%S)"; cat /proc/meminfo; df -h / /mnt 2>/dev/null || df -h /; } >> build/ladder/evidence/meminfo.log
+                echo "[mem] $line"
+                # Emit plain [mem-pressure] lines before ::notice/::warning so GitHub's
+                # workflow-command stripper never removes pressure evidence from uploaded blocks.
+                if [ "$swap_used" -ge "$note_kb" ]; then
+                  echo "[mem-pressure] swap_used_kb=$swap_used (>= $note_kb) unit=$unit avail_kb=$avail build_rss_kb=$rss build_swap_kb=$swp mem_full_avg10=$memp10 mem_full_avg60=$memp60 top=[$top]"
+                  echo
+                  echo "::notice title=phase-ladder memory pressure::swap_used_kb=$swap_used (>= $note_kb) unit=$unit avail_kb=$avail build_rss_kb=$rss build_swap_kb=$swp mem_full_avg10=$memp10 mem_full_avg60=$memp60 top=[$top]"
+                  while [ "$swap_used" -ge "$note_kb" ]; do note_kb=$((note_kb * 2)); done
+                fi
+                why=""
+                [ "$head" -lt "$floor_kb" ] && why="MemAvailable+SwapFree=${head} kB < floor ${floor_kb} kB"
+                [ "$swap_used" -gt "$swap_ceiling_kb" ] && why="${why:+$why; }swap used=${swap_used} kB > ceiling ${swap_ceiling_kb} kB"
+                if [ "$psi60" -ge "$psi_full60_ceiling" ]; then
+                  if [ -z "${psi_noted:-}" ]; then
+                    psi_noted=1
+                    echo "[mem-pressure] memory pressure full avg60=${memp60} >= ${psi_full60_ceiling} unit=$unit swap_used_kb=$swap_used"
+                    echo
+                    echo "::warning title=phase-ladder memory pressure::memory pressure full avg60=${memp60} >= ${psi_full60_ceiling} unit=$unit swap_used_kb=$swap_used"
+                  fi
+                  [ "$psi_kill" = "1" ] && why="${why:+$why; }memory pressure full avg60=${memp60} >= ceiling ${psi_full60_ceiling}"
+                fi
+                [ "${root_free:-0}" -lt "$disk_floor_kb" ] && why="${why:+$why; }root fs free=${root_free} kB < floor ${disk_floor_kb} kB"
+                if [ -n "$why" ]; then
+                  echo "LADDER-MEM-KILL: $why; unit=$unit top=[$top]; stopping build tree $bpid" | tee -a "$mem_log" build/ladder/evidence/mem-kill.txt
+                  echo
+                  echo "::warning title=LADDER-MEM-KILL::$why; unit=$unit build_rss_kb=$rss build_swap_kb=$swp top=[$top]"
+                  df -h >> build/ladder/evidence/mem-kill.txt
+                  du -xsh build/ladder/* "$HOME"/.cache 2>/dev/null >> build/ladder/evidence/mem-kill.txt
+                  ps -eo pid,pgid,rss,vsz,etimes,args --sort=-rss | head -40 >> build/ladder/evidence/mem-kill.txt
+                  if [ "$cgroup_mode" = "sudo" ]; then
+                    sudo -n kill -TERM "$bpid" 2>/dev/null || true
+                    for p in $(ps -eo pid=,ppid= | awk -v parent="$bpid" '$2 == parent { print $1 }'); do
+                      kill -TERM "$p" 2>/dev/null || true
+                    done
+                  else
+                    kill -TERM "$bpid" 2>/dev/null || true
+                  fi
+                  break
+                fi
+                sleep 10
+              done
+            ) &
+            spid=$!
+            wait "$bpid" || rc=$?
+            kill "$spid" "$tpid" 2>/dev/null || true
+            wait "$spid" 2>/dev/null || true
+            if [ -f build/ladder/evidence/linux-build-deadline.env ] && grep -Fxq 'quiescent=1' build/ladder/evidence/linux-build-deadline.env; then
+              if [ -f build/ladder/evidence/mem-kill.txt ]; then
+                echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+              else
+                echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
+              fi
+            else
+              echo 'cache_safe=false' >> "$GITHUB_OUTPUT"
+              echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+            fi
+            if [ -f build/ladder/evidence/mem-kill.txt ]; then
+              echo "phase-ladder: build killed by memory guard (see evidence/mem-kill.txt)"
+              [ "$rc" -ne 0 ] || rc=1
+            fi
+            ;;
+          *)
+            set -o pipefail
+            measure=()
+            case "${{ matrix.platform }}" in
+              windows-*)
+                if [ "${{ steps.windows_tools.outputs.supported }}" != true ]; then
+                  unset SIMPLE_RT_OBJ_CACHE_DIR
+                else
+                  # Retain the identity-checked runtime C object cache with the rung.
+                  # The runtime compiler bounds objects and the workflow bounds the
+                  # aggregate cache; an explicit caller cache root takes precedence.
+                  export SIMPLE_RT_OBJ_CACHE_DIR="${SIMPLE_RT_OBJ_CACHE_DIR:-$(pwd)/build/ladder/cache/runtime-objects-v1}"
+                  if [ "$SIMPLE_RT_OBJ_CACHE_DIR" = "$(pwd)/build/ladder/cache/runtime-objects-v1" ]; then
+                    echo 'runtime_metrics_owned=true' >> "$GITHUB_OUTPUT"
+                  fi
+                  measure=(bash scripts/resource/measure-windows-phase-rung.shs build/ladder)
+                  if [ "${{ steps.windows_tools.outputs.deadline }}" = true ]; then
+                    : > build/ladder/evidence/windows-rung-deadline.sdn
+                    measure+=(--deadline-ms "${{ steps.sel.outputs.windows_build_deadline_ms }}")
+                  fi
+                fi
+                ;;
+              darwin-*)
+                darwin_receipt=build/ladder/evidence/darwin-rung-rss.env
+                rm -f "$darwin_receipt"
+                darwin_seconds=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", $ARGV[0] - clock_gettime(CLOCK_MONOTONIC)' "${{ steps.sel.outputs.darwin_build_deadline_s }}")
+                if [ "$darwin_seconds" -lt 60 ]; then
+                  echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+                  echo 'phase-ladder: darwin build deadline elapsed during setup' | tee build/ladder/evidence/step.log
+                  exit 124
+                fi
+                echo "phase-ladder: darwin build has ${darwin_seconds}s before checkpoint"
+                measure=(perl scripts/resource/process-tree-rss-watchdog.pl --rss-cap-mode=monitor --interval-ms=100 --term-grace-seconds=30
+                         "--timeout-seconds=$darwin_seconds" "--receipt=$darwin_receipt" --)
+                ;;
+            esac
+            "${measure[@]}" sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" 2>&1 | tee build/ladder/evidence/step.log || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
+            elif [ "$rc" -eq 124 ] && [ "${{ steps.windows_tools.outputs.deadline }}" = true ] &&
+                 grep -Fxq 'status: timeout' build/ladder/evidence/windows-rung-deadline.sdn; then
+              # Preserve seed-native diagnostics and the existing unchanged-seed
+              # guard. This continuation is for self-hosted cached phases only.
+              echo 'windows_checkpoint=true' >> "$GITHUB_OUTPUT"
+              log=build/ladder/evidence/step.log
+              phase=$(sed -nE 's/^Building phase ([234]) with .+ \(phase [1-4]\)\r?$/\1/p' "$log")
+              if [[ $phase =~ ^[234]$ ]] &&
+                 ! grep -Fq 'phase-ladder: no qualified compiler; building phase 1 with the Rust seed' "$log" &&
+                 [ ! -e build/ladder/evidence/seed-argv-display.txt ] &&
+                 [ ! -e build/ladder/evidence/seed-native-failure.sdn ] &&
+                 [ -s "build/ladder/cache/phase$phase/build_cache.sdn" ]; then
+                echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
+              else
+                echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+              fi
+            elif [ "$rc" -eq 124 ] && [[ "${{ matrix.platform }}" == darwin-* ]] &&
+                 grep -Fxq 'status=timeout' build/ladder/evidence/darwin-rung-rss.env &&
+                 grep -Fxq 'exit_status=124' build/ladder/evidence/darwin-rung-rss.env &&
+                 grep -Fxq 'quiescent=1' build/ladder/evidence/darwin-rung-rss.env; then
+              # The watchdog's own deadline stopped a quiescent tree. Bank the
+              # self-hosted phase cache so the next rung resumes, under the
+              # same admission as the Windows checkpoint above.
+              log=build/ladder/evidence/step.log
+              phase=$(sed -nE 's/^Building phase ([234]) with .+ \(phase [1-4]\)\r?$/\1/p' "$log")
+              if [[ $phase =~ ^[234]$ ]] &&
+                 ! grep -Fq 'phase-ladder: no qualified compiler; building phase 1 with the Rust seed' "$log" &&
+                 [ -s "build/ladder/cache/phase$phase/build_cache.sdn" ]; then
+                echo "phase-ladder: darwin phase $phase checkpointed at deadline"
+                echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
+              else
+                echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+              fi
+            else
+              echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+            fi
+            ;;
+          esac
+          exit "$rc"
+      - name: Collect opt-in Windows producer crash diagnostics
+        if: always() && steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'windows-') && inputs.windows_crash_capture
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $out = 'build/ladder/evidence'
+          $private = Join-Path $env:RUNNER_TEMP 'phase-ladder-crash-${{ inputs.rung }}-${{ matrix.platform }}'
+          if (!(Test-Path -LiteralPath 'scripts/check/phase-ladder-windows-crash-collect.ps1')) {
+            New-Item -ItemType Directory -Path $out -Force | Out-Null
+            @('schema: phase-ladder-windows-crash-capture/1', 'status: unavailable', 'reason: pinned-source-lacks-compatible-crash-hook') | Set-Content "$out/windows-crash-capture.sdn"
+            exit 0
+          }
+          # No workspace writes or marker checks may precede an armed restore.
+          & scripts/check/phase-ladder-windows-crash-collect.ps1 -PrivateEvidence $private -OutputDirectory $out
+      - name: Project complete Windows rung cache before diagnostic upload
+        id: early_projection
+        if: success() && steps.windows_tools.outputs.supported == 'true' && steps.climb.outputs.cache_save_safe == 'true'
+        env:
+          METRICS_FROM_OWNED_RUNTIME_ROOT: ${{ steps.climb.outputs.runtime_metrics_owned }}
+        run: |
+          state=$(python -I scripts/check/retain-portable-runtime-cache.py --before-diagnostics "${{ matrix.platform }}") || exit 1
+          case "$state" in projected|deferred) echo "state=$state" >> "$GITHUB_OUTPUT" ;; *) exit 1 ;; esac
+      - name: Retain tiny attempt receipts (no compiler or cache)
+        if: always() && steps.sel.outputs.on == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: bootstrap-ladder-receipts-${{ matrix.platform }}-r${{ inputs.rung }}
+          path: |
+            build/ladder/evidence/attempt.sdn
+            build/ladder/evidence/seed-native-failure.sdn
+            build/ladder/evidence/windows-rung-metrics.sdn
+            build/ladder/evidence/windows-rung-rss.env
+            build/ladder/evidence/windows-rung-deadline.sdn
+            build/ladder/evidence/windows-runtime-cache-projection.sdn
+          retention-days: 14
+          if-no-files-found: warn
+      # Diagnostics only: turn every core left by a crashed process into a
+      # `thread apply all bt full` text file inside the diagnostics artifact.
+      # Cores themselves are kept only when small (<= 2 GiB total budget).
+      - name: Backtraces from core dumps (linux)
+        if: failure() && steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'linux-')
+        run: |
+          out=build/ladder/evidence/backtraces
+          mkdir -p "$out"
+          ls -la build/ladder/cores > "$out/cores.ls" 2>&1 || true
+          for core in build/ladder/cores/core.*; do
+            [ -f "$core" ] || continue
+            base=$(basename "$core")
+            exe=$(printf '%s' "$base" | sed 's/^core\.//; s/\.[0-9]*\.[0-9]*$//' | tr '!' '/')
+            [ -x "$exe" ] || exe=$(gdb -batch -c "$core" 2>/dev/null | sed -n "s/^Core was generated by \`\([^ ']*\).*/\1/p" | head -1)
+            echo "core=$core exe=$exe" | tee "$out/$base.bt.txt"
+            timeout 900 gdb -batch -nx -ex 'set pagination off' -ex 'info signals SIGSEGV' \
+              -ex 'info threads' -ex 'thread apply all bt full' -ex 'info registers' -ex 'x/16i $pc-32' \
+              "$exe" "$core" >> "$out/$base.bt.txt" 2>&1 || echo "gdb rc=$?" >> "$out/$base.bt.txt"
+            timeout 300 gdb -batch -nx -ex 'thread apply all bt 60' "$exe" "$core" > "$out/$base.bt-short.txt" 2>&1 || true
+            sz=$(stat -c %s "$core")
+            if [ "$sz" -le 2147483648 ]; then cp "$core" "$out/" && xz -T0 -1 "$out/$base" || true; fi
+          done
+          ls -la "$out"
+      - name: Retain diagnostic logs, exact producer and native cache
+        if: always() && steps.sel.outputs.on == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: bootstrap-ladder-diagnostics-${{ matrix.platform }}-r${{ inputs.rung }}
+          # Live owner-pick markers can disappear while cancellation reaps
+          # workers. The canonical queue and completed cache records stay.
+          path: |
+            build/ladder/evidence
+            build/ladder/producer
+            ${{ steps.climb.outputs.cache_safe != 'false' && 'build/ladder/cache' || '' }}
+            build/ladder/in/.resume-evidence
+            !build/ladder/cache/**/owner_picks/**
+            ${{ startsWith(matrix.platform, 'windows-') && steps.windows_tools.outputs.supported != 'true' && '!build/ladder/cache/runtime-objects-v1/**' || '' }}
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: warn
+      # Strip transient queue/owner-pick/closure-request/temp/candidate files,
+      # prune superseded lower-phase cache directories, and enforce the 12 GiB
+      # cache size bound before saving so subsequent rungs/runs resume from
+      # clean committed HIR/frontend/object entries even after a clean
+      # Linux 320m deadline exit (exit 124, quiescent=1). Fail closed on
+      # cache_save_safe == 'true' (never save after cancellation, non-quiescent
+      # exit, memory-floor kill, or unverified Windows stop).
+      - name: Prepare incremental build cache for save
+        id: cache_prep
+        if: ${{ !cancelled() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_save_safe == 'true' && (!startsWith(matrix.platform, 'windows-') || steps.windows_tools.outputs.supported == 'false' || steps.early_projection.outcome == 'success' || steps.climb.outputs.windows_checkpoint == 'true') && github.event_name != 'pull_request' }}
+        run: |
+          if [ -f build/ladder/evidence/mem-kill.txt ] || [ ! -d build/ladder/cache ]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "${{ matrix.platform }}" in
+            windows-*)
+              if [ "${{ steps.windows_tools.outputs.supported }}" = false ]; then
+                # A prefix restore may contain modern portable rows. An old
+                # checkout cannot project them, so do not publish this cache.
+                rt=build/ladder/cache/runtime-objects-v1
+                if [ -e "$rt" ] || [ -L "$rt" ]; then
+                  echo 'ready=false' >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              elif [ "${{ steps.climb.outputs.windows_checkpoint }}" = true ]; then
+                # No child remains. Keep diagnostics above, then remove all
+                # in-flight ownership/queue state before the normal cache save.
+                python -I scripts/check/retain-portable-runtime-cache.py || exit 1
+                find build/ladder/cache -depth \
+                  \( -name '.native-build-leases' -o -name '*.lock' -o -name owner_picks \
+                     -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' \
+                     -o -name '*.tmp' -o -name '*.tmp.*' -o -name 'candidate-*.receipt' \) \
+                  -exec rm -rf -- {} + || exit 1
+              else
+                case "${{ steps.early_projection.outputs.state }}" in
+                  projected) ;;
+                  deferred) python -I scripts/check/retain-portable-runtime-cache.py || exit 1 ;;
+                  *) exit 1 ;;
+                esac
+              fi
+              ;;
+          esac
+          find build/ladder/cache -depth \
+            \( -name '.native-build-leases' -o -name '*.lock' -o -name owner_picks \
+               -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' \
+               -o -name '*.tmp' -o -name '*.tmp.*' -o -name 'candidate-*.receipt' \) \
+            -exec rm -rf -- {} + 2>/dev/null || true
+          # Keep only the highest active phase cache dir to avoid repo cache bloat.
+          if [ -d build/ladder/cache/phase4 ]; then
+            rm -rf build/ladder/cache/seed-phase1 build/ladder/cache/phase2 build/ladder/cache/phase3
+          elif [ -d build/ladder/cache/phase3 ]; then
+            rm -rf build/ladder/cache/seed-phase1 build/ladder/cache/phase2
+          elif [ -d build/ladder/cache/phase2 ]; then
+            rm -rf build/ladder/cache/seed-phase1
+          fi
+          if [ -z "$(find build/ladder/cache -type f -print -quit 2>/dev/null)" ]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cache_kib=$(du -sk build/ladder/cache | awk '{print $1}')
+          echo "phase-ladder cache size: ${cache_kib} KiB (limit 12582912 KiB)"
+          if [ "${cache_kib:-0}" -gt 0 ] && [ "${cache_kib:-0}" -le 12582912 ]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "phase-ladder: skipping cache save (size ${cache_kib:-0} KiB exceeds 12 GiB bound)"
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save incremental build cache
+        if: ${{ !cancelled() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_save_safe == 'true' && steps.cache_prep.outputs.ready == 'true' && github.event_name != 'pull_request' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/ladder/cache
+          key: phase-ladder-cache-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**', 'config/bootstrap.sdn', 'config/bootstrap/windows-msvc.sdn') }}-${{ github.run_id }}-r${{ inputs.rung }}-${{ github.run_attempt }}
+      # PHASE is written only by the existing successful Hello owner. This
+      # retention gate is shape-only; it cannot qualify a compiler itself.
+      - name: Detect retained proven handoffs
+        id: handoffs
+        if: always() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_safe != 'false' && (!startsWith(matrix.platform, 'windows-') || steps.climb.outcome == 'success')
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          available=false
+          exe=
+          case "$PLATFORM" in windows-*) exe=.exe ;; esac
+          for phase in 1 2 3 4; do
+            dir="build/ladder/out/$PLATFORM-p$phase"
+            if [ -f "$dir/PHASE" ] && [ "$(cat "$dir/PHASE")" = "$phase" ] && [ -s "$dir/simple$exe" ]; then
+              available=true
+            fi
+          done
+          echo "available=$available" >> "$GITHUB_OUTPUT"
+      # Upload only output that contains an actual PHASE handoff; rejected
+      # candidates remain exclusively in the diagnostic artifact above.
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.sel.outputs.on == 'true' && steps.handoffs.outputs.available == 'true'
+        with:
+          name: ladder-${{ matrix.platform }}-r${{ inputs.rung }}
+          path: build/ladder/out
+          retention-days: 14
+          if-no-files-found: error
+
+  freebsd:
+    name: rung ${{ inputs.rung }} freebsd-x86_64
+    if: inputs.lanes == 'all' || contains(inputs.lanes, 'freebsd-x86_64')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    # Experimental tier (config/ci_platform_tiers.sdn): never blocks stable ladder.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Select build jobs
+        id: build_jobs
+        env:
+          REQUESTED_BUILD_JOBS: ${{ inputs.build_jobs }}
+          DEFAULT_BUILD_JOBS: 2
+          DEFAULT_SELFHOST_JOBS: 1
+        run: |
+          jobs=$REQUESTED_BUILD_JOBS
+          selfhost_jobs=$jobs
+          if [ "$jobs" = 0 ]; then jobs=$DEFAULT_BUILD_JOBS; selfhost_jobs=$DEFAULT_SELFHOST_JOBS; fi
+          case "$jobs" in ''|0*|*[!0-9]*) echo "build_jobs must be an integer from 1 through 256" >&2; exit 2 ;; esac
+          [ "${#jobs}" -le 3 ] && [ "$jobs" -le 256 ] || { echo "build_jobs must be an integer from 1 through 256" >&2; exit 2; }
+          echo "count=$jobs" >> "$GITHUB_OUTPUT"
+          echo "selfhost_count=$selfhost_jobs" >> "$GITHUB_OUTPUT"
+          echo "Selected build jobs: seed=$jobs selfhost=$selfhost_jobs"
+      - uses: actions/download-artifact@v7
+        if: inputs.rung > 1
+        with:
+          pattern: ladder-freebsd-*
+          path: build/ladder/in
+          merge-multiple: true
+      - name: Proven handoffs (any run)
+        if: ${{ !inputs.fresh }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/bootstrap/phase-ladder-resume.shs build/ladder/in freebsd-x86_64
+      - name: Earlier diagnostic receipts (not admitted handoffs)
+        if: inputs.rung > 1
+        uses: actions/download-artifact@v7
+        with:
+          pattern: bootstrap-ladder-receipts-freebsd-x86_64-r*
+          path: build/ladder/diagnostics
+      - name: Climb one phase in a FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
+          PHASE_LADDER_SELFHOST_THREADS: ${{ steps.build_jobs.outputs.selfhost_count }}
+          CARGO_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_HOST_MAX_THREADS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_HOST_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: 536870912
+          SIMPLE_NATIVE_FILE_TIMING: 1
+        with:
+          usesh: true
+          mem: 12288
+          envs: GH_TOKEN BUILD_JOBS PHASE_LADDER_SELFHOST_THREADS CARGO_BUILD_JOBS SIMPLE_HOST_MAX_THREADS SIMPLE_HOST_MAX_BUILD_JOBS SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS SIMPLE_BUILD_MEMORY_RESERVE_BYTES SIMPLE_NATIVE_FILE_TIMING
+          prepare: |
+            pkg install -y bash curl git gmake pkgconf zstd llvm gh
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          run: |
+            set -eu
+            . "$HOME/.cargo/env"
+            # The automatic 12 GB VM default remains one self-host thread;
+            # explicit manual build_jobs overrides arrive through the VM env.
+            # The synced checkout is owned by another uid; without this git refuses it
+            # ("dubious ownership") and SCV fails with git-event-source-unavailable.
+            git config --global --add safe.directory "$(pwd -P)"
+            # 12 GB VM: add swap for the pure-Simple build's post-HIR peak (best
+            # effort; a small VM disk only skips it).
+            if dd if=/dev/zero of=/usr/ladder.swap bs=1m count=12288 2>/dev/null; then
+              chmod 0600 /usr/ladder.swap
+              md=$(mdconfig -a -t vnode -f /usr/ladder.swap) && swapon "/dev/$md" || echo "ladder: swap unavailable"
+            else
+              rm -f /usr/ladder.swap; echo "ladder: no disk for swap"
+            fi
+            swapinfo -h || :
+            mkdir -p build/ladder/in build/ladder/out build/ladder/evidence
+            # Record the verdict instead of failing the VM run: the action copies
+            # build/ files back to the host only when the run succeeds.
+            rc=0
+            sh scripts/bootstrap/lib/freebsd-command-telemetry.shs build/ladder/evidence -- \
+              sh scripts/bootstrap/phase-ladder-step.shs freebsd-x86_64 build/ladder/in build/ladder/out "$BUILD_JOBS" > build/ladder/evidence/step.log 2>&1 || rc=$?
+            cat build/ladder/evidence/step.log
+            echo "$rc" > build/ladder/rc
+      - name: Retain tiny attempt receipts (no compiler or cache)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: bootstrap-ladder-receipts-freebsd-x86_64-r${{ inputs.rung }}
+          path: |
+            build/ladder/evidence/attempt.sdn
+            build/ladder/evidence/seed-native-failure.sdn
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Retain diagnostic logs, exact producer and native cache
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: bootstrap-ladder-diagnostics-freebsd-x86_64-r${{ inputs.rung }}
+          path: |
+            build/ladder/evidence
+            build/ladder/producer
+            build/ladder/cache
+            build/ladder/in/.resume-evidence
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: warn
+      # PHASE is written only by the existing successful Hello owner. This
+      # retention gate is shape-only; it cannot qualify a compiler itself.
+      - name: Detect retained proven handoffs
+        id: handoffs
+        if: always()
+        env:
+          PLATFORM: freebsd-x86_64
+        run: |
+          available=false
+          exe=
+          case "$PLATFORM" in windows-*) exe=.exe ;; esac
+          for phase in 1 2 3 4; do
+            dir="build/ladder/out/$PLATFORM-p$phase"
+            if [ -f "$dir/PHASE" ] && [ "$(cat "$dir/PHASE")" = "$phase" ] && [ -s "$dir/simple$exe" ]; then
+              available=true
+            fi
+          done
+          echo "available=$available" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.handoffs.outputs.available == 'true'
+        with:
+          name: ladder-freebsd-x86_64-r${{ inputs.rung }}
+          path: build/ladder/out
+          retention-days: 14
+          if-no-files-found: error
+      - name: Climb verdict
+        run: |
+          rc=$(cat build/ladder/rc 2>/dev/null || echo 1)
+          echo "phase-ladder-step exit $rc"
+          exit "$rc"

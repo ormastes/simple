@@ -1,0 +1,100 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_font.spl 20%
+# @tag: perf, engine2d, vulkan, font, gpu_offload
+"""One text batch above the Vulkan font glyph cap stays on the device.
+
+The Vulkan font lane records at most `VULKAN_FONT_FRAME_GLYPH_CAP` (4096)
+glyphs into one frame command. A frame with more glyphs than that in SEVERAL
+batches is submitted at the cap and keeps recording
+(`web_vulkan_glyph_cap_rss_spec`). ONE batch with more overlap-free glyphs than
+the cap was still rejected (`font-frame-glyph-cap-exceeded`) and redrawn by the
+host composite, which reads the destination back once per glyph; on Vulkan
+each of those reads downloads the whole framebuffer
+(residual 1 of doc/08_tracking/bug/web_vulkan_4k_text_page_exceeds_12gb_2026-12-01.md).
+
+This spec draws one run of 4200 glyphs that do not overlap (overlapping quads
+are already split into smaller dispatches) and requires that the batch is
+composited by `vulkan`, with no `cpu` attempt, and reads back from the device
+at 0 px against the software engine, for grayscale and for LCD text. A third
+example keeps the overlapping route (4200 glyphs 3 px apart) on the device.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/gui/offload_4k/vulkan_font_over_cap_batch_spec.spl`
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{env_get}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{VULKAN_FONT_FRAME_GLYPH_CAP}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches, gpu_perf_now_us}
+
+# 4200 glyphs of a 6 px face, 12 px apart: no two quads overlap.
+val GLYPHS: i64 = 4200
+val ADVANCE: i32 = 12
+# 3 px apart: neighbouring quads overlap.
+val OVERLAP_ADVANCE: i32 = 3
+val SURFACE_W: i32 = 50500
+val SURFACE_H: i32 = 16
+
+fn draw_run(eng: Engine2D, lcd: bool, advance: i32) -> text:
+    """Draw the run; returns `<target>|<attempts>` of the font dispatch."""
+    var e = eng
+    var run = ""
+    var advances: [i32] = []
+    var i: i64 = 0
+    while i < GLYPHS / 10:
+        run = run + "abcdefghij"
+        var k = 0
+        while k < 10:
+            advances.push(advance)
+            k = k + 1
+        i = i + 1
+    e.set_lcd_text(lcd)
+    e.clear(0xFFFFFFFFu32)
+    e.draw_text_with_advances(4, 4, run, advances, 0xFF000000u32, 6)
+    e.submit_batch()
+    "{e.last_font_execution_target}|{e.last_font_execution_attempts}"
+
+fn check(lcd: bool, advance: i32) -> i64:
+    """1 when exercised on vulkan, 0 when the host has no usable device."""
+    if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+        print "[over-cap] lcd={lcd}: not exercised (vulkan probe not initialized)"
+        return 0
+    var sw = Engine2D.create_with_backend(SURFACE_W, SURFACE_H, "software")
+    val _sw_route = draw_run(sw, lcd, advance)
+    val oracle = sw.read_pixels()
+    sw.shutdown()
+    var vk = Engine2D.create_with_backend(SURFACE_W, SURFACE_H, "vulkan")
+    val t0 = gpu_perf_now_us()
+    val route = draw_run(vk, lcd, advance)
+    val rb = vk.read_pixels_with_source()
+    val us = gpu_perf_now_us() - t0
+    val mismatches = gpu_perf_count_mismatches(rb.pixels, oracle)
+    vk.shutdown()
+    print "[over-cap] lcd={lcd} advance={advance} glyphs={GLYPHS} cap={VULKAN_FONT_FRAME_GLYPH_CAP} route={route} source={rb.source} mismatches={mismatches} us={us}"
+    expect(route.starts_with("vulkan|")).to_equal(true)
+    expect(route.contains("cpu:")).to_equal(false)
+    expect(route.contains("font-frame-glyph-cap-exceeded")).to_equal(false)
+    expect(rb.source).to_equal("device_readback")
+    expect(mismatches).to_equal(0)
+    1
+
+describe "Vulkan font batch above the frame glyph cap":
+    it "composites one overlap-free grayscale run of 4200 glyphs on the device":
+        step("The run is larger than the cap")
+        expect(GLYPHS > VULKAN_FONT_FRAME_GLYPH_CAP).to_equal(true)
+        val exercised = check(false, ADVANCE)
+        if env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(exercised).to_equal(1)
+
+    it "composites one overlap-free LCD run of 4200 glyphs on the device":
+        val exercised = check(true, ADVANCE)
+        if env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(exercised).to_equal(1)
+
+    it "keeps an overlapping LCD run of 4200 glyphs on the device":
+        step("Overlapping quads were already split into dispatches below the cap; that route is unchanged")
+        val exercised = check(true, OVERLAP_ADVANCE)
+        if env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(exercised).to_equal(1)

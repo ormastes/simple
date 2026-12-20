@@ -1,0 +1,68 @@
+use std.tiny.common.abi.{TINY_2D_CAP_DRAW_STREAM_V1}
+use std.tiny.common.status.{TINY_ERR_CAPACITY, TINY_ERR_INVALID, TINY_ERR_STALE_HANDLE}
+use std.tiny.common.types.{TinyRect}
+use std.tiny.draw.writer.{TinyDrawWriter}
+use std.tiny.engine2d.software.{TinySoftware2D}
+use std.tiny.engine2d.pixel_format.{TINY_PIXEL_ARGB8888, TINY_PIXEL_RGB565}
+use std.nogc_sync_mut.io.window_sffi.{Size, window_create_event_loop, window_create, window_destroy, window_destroy_event_loop, window_set_size}
+use os.compositor.host_services.tiny_sdl2_present.{TinySdl2Present}
+
+fn main() -> i64:
+    val loop = window_create_event_loop()
+    if not loop.is_valid: return 1
+    val window = window_create(loop, 2, 2, "Tiny hosted bridge diagnostic")
+    if not window.is_valid: return 2
+    val bound = TinySdl2Present.bind(window, 2, 2, 4, 1)
+    if bound == nil: return 3
+    var adapter = bound.unwrap()
+    val oversized = TinySdl2Present.bind(window, 2, 2, 3, 1)
+    val overflow = TinySdl2Present.bind(window, 2147483647, 2, 4, 1)
+    if oversized != nil or overflow != nil: return 4
+    val damage = [TinyRect(x: 0, y: 0, width: 2, height: 2)]
+    var writer = TinyDrawWriter.create(8)
+    writer.clear(-2146290602)
+    writer.end_stream()
+    var argb = TinySoftware2D.create(2, 2, TINY_PIXEL_ARGB8888)
+    if not argb.execute_stream(writer.envelope(TINY_2D_CAP_DRAW_STREAM_V1)).is_ok(): return 5
+    val frame = argb.surface_receipt()
+    val unopened = adapter.finish(frame).code
+    val bad_damage = adapter.begin(damage, 2).code
+    val first = adapter.begin(damage, 1).code
+    val duplicate = adapter.begin(damage, 1).code
+    val first_end = adapter.finish(frame).code
+    val a0 = adapter.rgba_words[0]
+    val a3 = adapter.rgba_words[3]
+    print "argb={first},{first_end},{a0},{a3}"
+    if unopened != TINY_ERR_INVALID or bad_damage != TINY_ERR_CAPACITY or duplicate != TINY_ERR_INVALID or first != 0 or first_end != 0 or a0 != 305419904 or a3 != 305419904: return 6
+    var green_writer = TinyDrawWriter.create(8)
+    green_writer.clear(-16711936)
+    green_writer.end_stream()
+    var rgb565 = TinySoftware2D.create(2, 2, TINY_PIXEL_RGB565)
+    if not rgb565.execute_stream(green_writer.envelope(TINY_2D_CAP_DRAW_STREAM_V1)).is_ok(): return 7
+    val green = rgb565.surface_receipt()
+    val b0 = adapter.begin(damage, 1).code
+    val b1 = adapter.finish(green).code
+    val g0 = adapter.rgba_words[0]
+    val g3 = adapter.rgba_words[3]
+    print "rgb565={b0},{b1},{g0},{g3}"
+    if b0 != 0 or b1 != 0 or g0 != 16711935 or g3 != 16711935: return 8
+    var malformed = green
+    malformed.pixel_count = 3
+    val m0 = adapter.begin(damage, 1).code
+    val m1 = adapter.finish(malformed).code
+    if m0 != 0 or m1 != TINY_ERR_CAPACITY: return 9
+    val r0 = adapter.begin(damage, 1).code
+    if not window_set_size(window, Size(width: 3, height: 2)): return 10
+    val r1 = adapter.finish(frame).code
+    if r0 != 0 or r1 != TINY_ERR_INVALID: return 11
+    val new_bound = TinySdl2Present.bind(window, 3, 2, 6, 1)
+    if new_bound == nil: return 12
+    var rebound = new_bound.unwrap()
+    val n0 = rebound.begin([TinyRect(x: 0, y: 0, width: 3, height: 2)], 1).code
+    if not window_destroy(window): return 13
+    val stale = rebound.finish(frame).code
+    val quit = window_destroy_event_loop(loop)
+    print "rejection={unopened},{bad_damage},{duplicate},{m1},{r1},{n0},{stale},{quit}"
+    if n0 != 0 or stale != TINY_ERR_STALE_HANDLE or not quit: return 14
+    print "tiny hosted bridge exact"
+    0

@@ -1,0 +1,108 @@
+#!/bin/sh
+# Reproduce the defined-weak-symbol gate on real freestanding ELF files and
+# retain a bounded link/gate wall-time and peak-RSS receipt.
+set -eu
+
+oops() {
+    echo "[x86-kernel-elf-fixture] ERROR: $*" >&2
+    echo "ERROR — nothing was checked: $*"
+    exit 2
+}
+
+fail() {
+    echo "[x86-kernel-elf-fixture] FAIL: $*" >&2
+    echo "FAIL — $*"
+    exit 1
+}
+
+ROOT_DIR="${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)}"
+GATE="${KERNEL_ELF_GATE:-$ROOT_DIR/scripts/check/check-simpleos-x86-kernel-elf.shs}"
+TIME_BIN=${TIME_BIN:-/usr/bin/time}
+CLANG_BIN=${CLANG:-clang}
+LD_LLD_BIN=${LD_LLD:-ld.lld}
+TIME_LIMIT_SECONDS=${SIMPLEOS_ELF_FIXTURE_TIME_LIMIT_SECONDS:-10}
+RSS_LIMIT_KIB=${SIMPLEOS_ELF_FIXTURE_RSS_LIMIT_KIB:-131072}
+
+write_sources() {
+    fixture_dir=$1
+    cat >"$fixture_dir/approved.c" <<'EOF'
+__attribute__((weak)) long spl_handle_mmap(
+    unsigned long a0, unsigned long a1, unsigned long a2,
+    unsigned long a3, unsigned long a4, unsigned long a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -1;
+}
+void _start(void) {}
+EOF
+    cat >"$fixture_dir/unrelated.c" <<'EOF'
+__attribute__((weak)) long generated_nil_stub(void) { return 0; }
+void _start(void) { (void)generated_nil_stub(); }
+EOF
+}
+
+run_fixture() {
+    fixture_dir=$1
+    write_sources "$fixture_dir"
+    "$CLANG_BIN" --target=x86_64-unknown-none -ffreestanding -fno-pic \
+        -c -o "$fixture_dir/approved.o" "$fixture_dir/approved.c" || fail "clang failed on approved.c"
+    [ -s "$fixture_dir/approved.o" ] || fail "approved.o missing or empty"
+    "$LD_LLD_BIN" -m elf_x86_64 -static -e _start \
+        -o "$fixture_dir/approved.elf" "$fixture_dir/approved.o" || fail "ld.lld failed on approved.o"
+    [ -s "$fixture_dir/approved.elf" ] || fail "approved.elf missing or empty"
+
+    "$CLANG_BIN" --target=x86_64-unknown-none -ffreestanding -fno-pic \
+        -c -o "$fixture_dir/unrelated.o" "$fixture_dir/unrelated.c" || fail "clang failed on unrelated.c"
+    [ -s "$fixture_dir/unrelated.o" ] || fail "unrelated.o missing or empty"
+    "$LD_LLD_BIN" -m elf_x86_64 -static -e _start \
+        -o "$fixture_dir/unrelated.elf" "$fixture_dir/unrelated.o" || fail "ld.lld failed on unrelated.o"
+    [ -s "$fixture_dir/unrelated.elf" ] || fail "unrelated.elf missing or empty"
+
+    gate_rc=0
+    SIMPLE_ALLOW_FREESTANDING_STUBS=1 sh "$GATE" "$fixture_dir/approved.elf" >"$fixture_dir/approved_allow.log" 2>&1 || gate_rc=$?
+    [ "$gate_rc" -eq 0 ] || fail "approved weak fallback rejected under explicit opt-in (rc=$gate_rc)"
+    grep -q 'PASS' "$fixture_dir/approved_allow.log" || fail "approved weak fallback produced no PASS verdict"
+
+    gate_rc=0
+    sh "$GATE" "$fixture_dir/approved.elf" >"$fixture_dir/approved_deny.log" 2>&1 || gate_rc=$?
+    [ "$gate_rc" -ne 0 ] || fail "approved weak fallback passed without the explicit opt-in"
+    [ -s "$fixture_dir/approved_deny.log" ] || fail "gate exited $gate_rc silently on unopted approved weak fallback"
+
+    gate_rc=0
+    SIMPLE_ALLOW_FREESTANDING_STUBS=1 sh "$GATE" "$fixture_dir/unrelated.elf" >"$fixture_dir/unrelated_allow.log" 2>&1 || gate_rc=$?
+    [ "$gate_rc" -ne 0 ] || fail "unrelated generated weak stub passed under the opt-in"
+    [ -s "$fixture_dir/unrelated_allow.log" ] || fail "gate exited $gate_rc silently on unrelated generated weak stub"
+}
+
+if [ "${1:-}" = "--fixture" ]; then
+    [ "$#" -eq 2 ] || oops "usage: $0 --fixture DIR"
+    [ -r "$GATE" ] || oops "gate script not readable: $GATE"
+    run_fixture "$2"
+    exit 0
+fi
+[ "$#" -eq 0 ] || oops "usage: $0"
+[ -r "$GATE" ] || oops "gate script not readable: $GATE"
+[ -x "$TIME_BIN" ] || oops "GNU time is required: $TIME_BIN"
+command -v "$CLANG_BIN" >/dev/null 2>&1 || oops "Clang is required: $CLANG_BIN"
+command -v "$LD_LLD_BIN" >/dev/null 2>&1 || oops "LLD is required: $LD_LLD_BIN"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/simpleos-elf-weak-fixture.XXXXXX") || oops "mktemp failed"
+trap 'rm -rf -- "$work"' EXIT HUP INT TERM
+timing="$work/time.env"
+"$TIME_BIN" -f 'elapsed_seconds=%e\nmax_rss_kib=%M' -o "$timing" \
+    sh "$0" --fixture "$work"
+
+elapsed=$(sed -n 's/^elapsed_seconds=//p' "$timing")
+max_rss=$(sed -n 's/^max_rss_kib=//p' "$timing")
+case "$elapsed" in ''|*[!0-9.]*) oops "invalid elapsed-time receipt: $elapsed" ;; esac
+case "$max_rss" in ''|*[!0-9]*) oops "invalid max-RSS receipt: $max_rss" ;; esac
+awk -v actual="$elapsed" -v limit="$TIME_LIMIT_SECONDS" \
+    'BEGIN { exit !(actual <= limit) }' || fail "link/gate time ${elapsed}s exceeds ${TIME_LIMIT_SECONDS}s"
+[ "$max_rss" -le "$RSS_LIMIT_KIB" ] \
+    || fail "link/gate max RSS ${max_rss} KiB exceeds ${RSS_LIMIT_KIB} KiB"
+
+echo "simpleos_elf_weak_fixture=pass"
+echo "simpleos_elf_weak_fixture_elapsed_seconds=$elapsed"
+echo "simpleos_elf_weak_fixture_max_rss_kib=$max_rss"
+echo "simpleos_elf_weak_fixture_time_limit_seconds=$TIME_LIMIT_SECONDS"
+echo "simpleos_elf_weak_fixture_rss_limit_kib=$RSS_LIMIT_KIB"
+echo "PASS — 3 freestanding ELF weak-symbol gate case(s) checked (elapsed=${elapsed}s, max_rss=${max_rss}KiB)"

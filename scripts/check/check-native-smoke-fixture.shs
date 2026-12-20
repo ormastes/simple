@@ -1,0 +1,136 @@
+#!/bin/sh
+# Generic native-build smoke check: native-build FIXTURE with BIN, run the
+# produced executable, and require rc 0 plus exactly the expected stdout lines.
+# A native crash (rc>=128, e.g. 139 SEGV / 0xC0000005 AV), a failed build, or
+# different output FAILS. Used as the "Verification:" command of bug records
+# whose repro is a native-only miscompile (see each record).
+#
+#   sh scripts/check/check-native-smoke-fixture.shs --bin <simple> --fixture <f.spl> \
+#        --expect <line> [--expect <line> ...] [--sparse] [--build-arg <arg> ...]
+#   sh scripts/check/check-native-smoke-fixture.shs --bin <simple> --fixture <f.spl> --sparse #        --diagnostic <ERE>      # build only: must not crash; a clean failure must match <ERE>
+#   sh scripts/check/check-native-smoke-fixture.shs --selftest
+#
+# --sparse   build from a temp dir that holds only the fixture (no src/, no
+#            SIMPLE_PROJECT_ROOT), the repro shape of
+#            native_build_inprocess_link_access_violation_2026-11-05.
+# Verdict (last stdout line): PASS|FAIL|ERROR; exit 0|1|2.
+set -u
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+run_check() {
+  bin=$1 fixture=$2 sparse=$3 expect=$4 extra=$5 diag=${6:-}
+  [ -n "$bin" ] && [ -f "$bin" ] && [ -r "$bin" ] && [ -x "$bin" ] || verdict "ERROR — nothing was checked: missing or non-executable compiler binary '$bin'" 2
+  [ -n "$fixture" ] && [ -f "$fixture" ] && [ -r "$fixture" ] || verdict "ERROR — nothing was checked: missing or unreadable fixture '$fixture'" 2
+  [ -n "$expect" ] || [ -n "$diag" ] || verdict "ERROR — nothing was checked: no --expect or --diagnostic given" 2
+  work=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -rf "$work"' EXIT HUP INT TERM
+  fx=$(CDPATH= cd -- "$(dirname -- "$fixture")" && pwd)/$(basename -- "$fixture") || verdict "ERROR — nothing was checked: failed to resolve fixture path '$fixture'" 2
+  bin=$(CDPATH= cd -- "$(dirname -- "$bin")" && pwd)/$(basename -- "$bin") || verdict "ERROR — nothing was checked: failed to resolve compiler path '$bin'" 2
+  out="$work/smoke_out"
+  if [ "$sparse" = 1 ]; then
+    cp "$fx" "$work/fixture.spl" || verdict "ERROR — nothing was checked: failed to copy fixture '$fx'" 2
+    fx="$work/fixture.spl"
+    cd "$work" || verdict "ERROR — nothing was checked: cd to scratch dir failed" 2
+    unset SIMPLE_PROJECT_ROOT
+  fi
+  # shellcheck disable=SC2086
+  "$bin" native-build --entry "$fx" --output "$out" $extra >"$work/build.log" 2>&1
+  rc=$?
+  if [ -n "$diag" ]; then
+    # build-only mode: a crash (rc>=128 / AV) is the bug; a clean failure must say why
+    if [ "$rc" -ge 128 ]; then tail -n 3 "$work/build.log"; verdict "FAIL — native-build crashed rc=$rc (0xC0000005 AV shows as 139/3221225477)" 1; fi
+    if [ "$rc" -ne 0 ]; then
+      grep -Eq "$diag" "$work/build.log"
+      grc=$?
+      [ "$grc" -le 1 ] || verdict "ERROR — nothing was checked: diagnostic grep failed (rc=$grc)" 2
+      [ "$grc" -eq 0 ] || { tail -n 3 "$work/build.log"; verdict "FAIL — native-build rc=$rc without a diagnostic matching: $diag" 1; }
+    fi
+    verdict "PASS — 1 smoke fixture(s) checked, native-build did not crash (rc=$rc, diagnostic text present when it failed)" 0
+  fi
+  if [ "$rc" -ne 0 ]; then
+    tail -n 3 "$work/build.log"
+    verdict "FAIL — native-build rc=$rc (>=128 is a crash; 0xC0000005 AV shows as 139/3221225477)" 1
+  fi
+  exe=$out; [ -f "$exe" ] || exe="$out.exe"
+  [ -f "$exe" ] || verdict "FAIL — native-build rc=0 but no executable at $out" 1
+  "$exe" >"$work/run.out" 2>"$work/run.err"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then verdict "FAIL — executable crashed/failed rc=$rc" 1; fi
+  want=$(printf '%b' "$expect")
+  got=$(tr -d '\r' <"$work/run.out") || verdict "ERROR — nothing was checked: failed to read executable stdout" 2
+  if [ "$got" != "$want" ]; then
+    printf 'expected:\n%s\ngot:\n%s\n' "$want" "$got"
+    verdict "FAIL — stdout differs from expectation" 1
+  fi
+  verdict "PASS — 1 fixture(s) built natively and run, rc 0, stdout matches" 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  [ "$#" -eq 1 ] || verdict "ERROR — nothing was checked: --selftest takes no extra arguments" 2
+  tmp=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+  : >"$tmp/f.spl"
+  # fake compilers: native-build --entry F --output O ...
+  mkfake() { # name build_rc exe_body
+    cat >"$tmp/$1" <<FAKE
+#!/bin/sh
+[ "\$1" = native-build ] || exit 64
+while [ "\$#" -gt 0 ]; do [ "\$1" = --output ] && out=\$2; shift; done
+[ $2 -eq 0 ] || exit $2
+printf '#!/bin/sh\n$3\n' >"\$out"; chmod +x "\$out"
+FAKE
+    chmod +x "$tmp/$1"
+  }
+  mkfake good 0 'echo PASS_X'
+  mkfake crashbuild 139 'echo PASS_X'
+  mkfake crashrun 0 'kill -SEGV \$\$'
+  mkfake wrongout 0 'echo FAIL_X'
+  checked=0
+  for c in "good:PASS:0" "crashbuild:FAIL:1" "crashrun:FAIL:1" "wrongout:FAIL:1"; do
+    n=${c%%:*}; rest=${c#*:}; want=${rest%%:*}; want_rc=${rest#*:}
+    checked=$((checked + 1))
+    r=$(sh "$0" --bin "$tmp/$n" --fixture "$tmp/f.spl" --expect PASS_X); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+    [ "$rc" -eq "$want_rc" ] && case "$last" in "$want — "*) true ;; *) false ;; esac || verdict "FAIL — selftest $n expected $want (rc=$want_rc) got (rc=$rc): $last" 1
+  done
+  checked=$((checked + 1))
+  r=$(sh "$0" --bin "$tmp/good" --fixture "$tmp/f.spl" --expect PASS_X --sparse); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 0 ] && case "$last" in "PASS — "*) true ;; *) false ;; esac || verdict "FAIL — selftest sparse (rc=$rc): $last" 1
+  checked=$((checked + 1))
+  r=$(sh "$0" --bin "$tmp/good" --fixture "$tmp/f.spl"); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 2 ] && case "$last" in "ERROR — nothing was checked:"*) true ;; *) false ;; esac || verdict "FAIL — selftest missing --expect must ERROR (rc=$rc): $last" 1
+  mkfake diagok 1 'true'
+  sed 's/^\[ 1 -eq 0 \] || exit 1$/echo "error: runtime directory not found" >\&2; exit 1/' "$tmp/diagok" >"$tmp/diagok.new" &&
+    [ -s "$tmp/diagok.new" ] && mv "$tmp/diagok.new" "$tmp/diagok" && chmod +x "$tmp/diagok" ||
+    verdict "ERROR — nothing was checked: selftest diagok setup failed" 2
+  checked=$((checked + 1))
+  r=$(sh "$0" --bin "$tmp/diagok" --fixture "$tmp/f.spl" --sparse --diagnostic 'runtime directory not found'); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 0 ] && case "$last" in "PASS — "*) true ;; *) false ;; esac || verdict "FAIL — selftest clean diagnostic (rc=$rc): $last" 1
+  checked=$((checked + 1))
+  r=$(sh "$0" --bin "$tmp/crashbuild" --fixture "$tmp/f.spl" --sparse --diagnostic 'runtime'); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 1 ] && case "$last" in "FAIL — "*) true ;; *) false ;; esac || verdict "FAIL — selftest build crash must FAIL (rc=$rc): $last" 1
+  verdict "PASS — $checked selftest fixture(s) checked" 0
+fi
+
+bin='' fixture='' sparse=0 expect='' extra='' diag=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --bin)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || verdict "ERROR — nothing was checked: missing value for --bin" 2
+      bin=$2; shift 2 ;;
+    --fixture)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || verdict "ERROR — nothing was checked: missing value for --fixture" 2
+      fixture=$2; shift 2 ;;
+    --expect)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || verdict "ERROR — nothing was checked: missing value for --expect" 2
+      expect="${expect:+$expect\n}$2"; shift 2 ;;
+    --sparse) sparse=1; shift ;;
+    --diagnostic)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || verdict "ERROR — nothing was checked: missing value for --diagnostic" 2
+      diag=$2; shift 2 ;;
+    --build-arg)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || verdict "ERROR — nothing was checked: missing value for --build-arg" 2
+      extra="$extra $2"; shift 2 ;;
+    *) verdict "ERROR — nothing was checked: unknown argument '$1'" 2 ;;
+  esac
+done
+run_check "$bin" "$fixture" "$sparse" "$expect" "$extra" "$diag"

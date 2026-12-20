@@ -1,0 +1,152 @@
+# Purpose: STile Semantic Checker Plugin unit spec (TL0-A / TL1-H / TL1-I).
+# Verifies:
+# - Declared M7 catalog profile `simple.domain.stile` (grammar="simple", E1)
+# - `@simd` + `gpu.tiles(...)` -> `cooperative_gpu_tile`
+# - `@simd` without `gpu.tiles(...)` -> `cpu_simd`
+# - `gpu.tiles(...)` outside `@simd` (and under `@simd(disable)`) -> explicit diagnostic
+# - Divergent `break` / `return` inside `gpu.tiles(...)` loop body -> rejected
+# - Valid uniform loop (nested K-loop, post-loop `return`) -> accepted
+# - Optional `stile{...}` scope reusing the Simple parser
+# - Zero-cost fast path on plain Simple code and comment-only mentions
+# - End-to-end wiring in `compiler.tools.lint.semantic_check`
+
+use std.spec.*
+use compiler.common.extension_sdk.dsl_profile_catalog.{
+    dsl_profile_by_id, dsl_profile_for_inline_alias,
+    dsl_profile_for_domain_kind, dsl_is_domain_block_kind
+}
+use compiler.blocks.session_catalog.{default_declared_session_catalog}
+use compiler.blocks.stile_semantic_checker.{
+    StileFunctionTier, StileDiagnosticCode, StileCheckResult,
+    stile_source_may_have_markers, stile_module_has_markers,
+    stile_check_source, stile_validate_module_if_active,
+    stile_validate_source_if_active
+}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+
+fn has_stile_code(diags: [Any], expected_code: text) -> bool:
+    for d in diags:
+        if d.code_text == expected_code:
+            return true
+    false
+
+fn find_classification(res: StileCheckResult, fn_name: text) -> text:
+    for cl in res.classifications:
+        if cl.function_name == fn_name:
+            return cl.tier_name
+    ""
+
+describe "STile semantic checker plugin (TL1-H + TL1-I)":
+    it "registers simple.domain.stile in M7 catalog with Simple grammar and E1 level":
+        val p = dsl_profile_by_id("simple.domain.stile").unwrap()
+        expect(p.grammar_kind).to_equal("simple")
+        expect(p.extension_level).to_equal("E1")
+        expect(p.owner_module).to_equal("compiler.blocks.stile_semantic_checker")
+        expect(p.inline_aliases).to_equal(["stile"])
+        expect(p.is_module_domain).to_equal(true)
+
+        expect(dsl_profile_for_inline_alias("stile").?.profile_id).to_equal("simple.domain.stile")
+        expect(dsl_profile_for_domain_kind("stile").?.profile_id).to_equal("simple.domain.stile")
+        expect(dsl_is_domain_block_kind("stile")).to_equal(true)
+
+        val cat = default_declared_session_catalog(1)
+        expect(cat.resolve_profile_by_id("simple.domain.stile").is_some()).to_equal(true)
+        expect(cat.is_block_keyword("stile")).to_equal(true)
+
+    it "classifies @simd + gpu.tiles as cooperative_gpu_tile and @simd alone as cpu_simd (TL0-A / TL1-H)":
+        val src = "@simd\nfn tile_gemm(c: i64) -> i64:\n    for t in gpu.tiles(c):\n        val _tile = t\n    0\n\n@simd\nfn vec_add(x: i64, y: i64) -> i64:\n    x + y\n\nfn helper(a: i64) -> i64:\n    a + 1\n"
+        val res = stile_check_source(src, "classify_tile.spl")
+        expect(res.diagnostics.len()).to_equal(0)
+        expect(res.tile_loops_checked).to_equal(1)
+        expect(find_classification(res, "tile_gemm")).to_equal("cooperative_gpu_tile")
+        expect(find_classification(res, "vec_add")).to_equal("cpu_simd")
+        expect(find_classification(res, "helper")).to_equal("ordinary")
+
+    it "emits an explicit diagnostic when gpu.tiles is used outside @simd (TL1-H)":
+        val bad_fn = "fn bad_kernel(c: i64) -> i64:\n    for t in gpu.tiles(c):\n        val _tile = t\n    0\n"
+        val res_fn = stile_check_source(bad_fn, "outside_simd.spl")
+        expect(has_stile_code(res_fn.diagnostics, "STILE-E-TILES-OUTSIDE-SIMD")).to_equal(true)
+        expect(res_fn.diagnostics[0].span.line).to_be_greater_than(0)
+        expect(find_classification(res_fn, "bad_kernel")).to_equal("ordinary")
+
+        val bad_disabled = "@simd(disable)\nfn disabled_kernel(c: i64) -> i64:\n    for t in gpu.tiles(c):\n        val _tile = t\n    0\n"
+        val res_dis = stile_check_source(bad_disabled, "disabled_simd.spl")
+        expect(has_stile_code(res_dis.diagnostics, "STILE-E-TILES-OUTSIDE-SIMD")).to_equal(true)
+
+    it "rejects divergent break and return inside gpu.tiles loop body (TL1-I)":
+        val div_break_src = "@simd\nfn bad_break(c: i64, flag: bool) -> i64:\n    for t in gpu.tiles(c):\n        if flag:\n            break\n    0\n"
+        val res_brk = stile_check_source(div_break_src, "div_break.spl")
+        expect(has_stile_code(res_brk.diagnostics, "STILE-E-DIVERGENT-BREAK")).to_equal(true)
+        expect(res_brk.diagnostics[0].function_name).to_equal("bad_break")
+
+        val uncond_break_src = "@simd\nfn bad_uncond_break(c: i64) -> i64:\n    for t in gpu.tiles(c):\n        break\n    0\n"
+        val res_ubrk = stile_check_source(uncond_break_src, "uncond_break.spl")
+        expect(has_stile_code(res_ubrk.diagnostics, "STILE-E-DIVERGENT-BREAK")).to_equal(true)
+
+        val inner_div_break_src = "@simd\nfn bad_inner_break(c: i64, flag: bool) -> i64:\n    for t in gpu.tiles(c):\n        for k in 0..4:\n            if flag:\n                break\n    0\n"
+        val res_ibrk = stile_check_source(inner_div_break_src, "inner_div_break.spl")
+        expect(has_stile_code(res_ibrk.diagnostics, "STILE-E-DIVERGENT-BREAK")).to_equal(true)
+
+        val div_ret_src = "@simd\nfn bad_ret(c: i64, flag: bool) -> i64:\n    for t in gpu.tiles(c):\n        if flag:\n            return 1\n    0\n"
+        val res_ret = stile_check_source(div_ret_src, "div_ret.spl")
+        expect(has_stile_code(res_ret.diagnostics, "STILE-E-DIVERGENT-RETURN")).to_equal(true)
+
+        val uncond_ret_src = "@simd\nfn bad_uncond_ret(c: i64) -> i64:\n    for t in gpu.tiles(c):\n        return 1\n    0\n"
+        val res_uret = stile_check_source(uncond_ret_src, "uncond_ret.spl")
+        expect(has_stile_code(res_uret.diagnostics, "STILE-E-DIVERGENT-RETURN")).to_equal(true)
+
+    it "accepts valid uniform loops with nested reduction and post-loop return":
+        val ok_src = "@simd\nfn valid_gemm(c: i64) -> i64:\n    var acc = 0\n    for t in gpu.tiles(c):\n        for k in 0..4:\n            acc = acc + k\n        val _done = t\n    return acc\n"
+        val res_ok = stile_check_source(ok_src, "valid_gemm.spl")
+        expect(res_ok.diagnostics.len()).to_equal(0)
+        expect(res_ok.tile_loops_checked).to_equal(1)
+        expect(find_classification(res_ok, "valid_gemm")).to_equal("cooperative_gpu_tile")
+
+    it "validates optional stile{} scope using the shared Simple parser":
+        val ok_scope = "stile{{\n    @simd\n    fn scoped_kernel(c: i64) -> i64:\n        for t in gpu.tiles(c):\n            val _t = t\n        0\n}}\n"
+        val res_scope_ok = stile_check_source(ok_scope, "scoped_ok.spl")
+        expect(res_scope_ok.diagnostics.len()).to_equal(0)
+        expect(res_scope_ok.stile_blocks_checked).to_equal(1)
+        expect(find_classification(res_scope_ok, "scoped_kernel")).to_equal("cooperative_gpu_tile")
+
+        val bad_scope = "stile{{\n    @simd\n    fn scoped_bad(c: i64, flag: bool) -> i64:\n        for t in gpu.tiles(c):\n            if flag:\n                return -1\n        0\n}}\n"
+        val res_scope_bad = stile_check_source(bad_scope, "scoped_bad.spl")
+        expect(res_scope_bad.stile_blocks_checked).to_equal(1)
+        expect(has_stile_code(res_scope_bad.diagnostics, "STILE-E-DIVERGENT-RETURN")).to_equal(true)
+
+        val empty_scope = "stile{{   }}\n"
+        val res_empty = stile_check_source(empty_scope, "scoped_empty.spl")
+        expect(has_stile_code(res_empty.diagnostics, "STILE-E-EMPTY-BLOCK")).to_equal(true)
+
+    it "takes the zero-cost fast path on plain Simple code without gpu.tiles or stile":
+        val plain_src = "fn add(a: i64, b: i64) -> i64:\n    a + b\n"
+        expect(stile_source_may_have_markers(plain_src)).to_equal(false)
+        expect(stile_validate_source_if_active(plain_src, "plain.spl").is_none()).to_equal(true)
+
+        val plain_mod = parse_and_build_module(plain_src, "plain.spl")
+        expect(stile_module_has_markers(plain_mod)).to_equal(false)
+        expect(stile_validate_module_if_active(plain_mod).is_none()).to_equal(true)
+
+        # Comment-only mention trips string pre-check but AST fast path still skips cleanly.
+        val comment_src = "# mentions gpu.tiles in comment only\nfn sub(a: i64, b: i64) -> i64:\n    a - b\n"
+        val comment_mod = parse_and_build_module(comment_src, "comment_only.spl")
+        expect(stile_module_has_markers(comment_mod)).to_equal(false)
+        expect(stile_validate_module_if_active(comment_mod).is_none()).to_equal(true)
+
+    it "wires STile checks into compiler semantic_check with zero cost on non-tile modules":
+        val bad_src = "fn bad_check(c: i64) -> i64:\n    for t in gpu.tiles(c):\n        break\n    0\n"
+        val sem_bad = simple_semantic_check_source(bad_src, "stile_check_bad.spl")
+        var saw_outside = false
+        var saw_break = false
+        for rec in sem_bad.diagnostic_records:
+            if rec.code == "STILE-E-TILES-OUTSIDE-SIMD":
+                saw_outside = true
+            if rec.code == "STILE-E-DIVERGENT-BREAK":
+                saw_break = true
+        expect(saw_outside).to_equal(true)
+        expect(saw_break).to_equal(true)
+
+        val clean_src = "fn plain_math(x: i64) -> i64:\n    x * 2\n"
+        val sem_clean = simple_semantic_check_source(clean_src, "plain_math.spl")
+        expect(sem_clean.diagnostic_records.len()).to_equal(0)

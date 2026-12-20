@@ -1,0 +1,308 @@
+# Test Daemon Remote PC Adapter — SSH/Telnet remote test execution
+#
+# Opens an SSH or telnet terminal to a remote host and executes tests there.
+# Follows the SessionAdapter pattern from hardware_adapter.spl.
+# The adapter uses the terminal abstraction layer for connection management.
+
+use app.test_daemon.session_types.{
+    SessionKey, SessionDescriptor, SessionLease, TestSessionMeta,
+    session_descriptor_instance_id, session_lease_from_descriptor
+}
+use app.test_daemon.{
+    SESSION_KIND_REMOTE_PC, LEASE_IDLE, LEASE_ACTIVE,
+    REUSE_SHARED_WITH_RESET, RESET_SOFT,
+    TRESP_COMPLETED, TRESP_FAILED
+}
+use app.test_daemon.session_adapter.{SessionAdapter, session_adapter_new}
+use app.test_daemon.types.{TestResult}
+use std.terminal.types.{TerminalConfig, TerminalConnection, TerminalExecResult}
+use std.terminal.connection.{terminal_connect, terminal_execute, terminal_close, terminal_is_connected, terminal_upload}
+use app.remote_test.binary_placement.{
+    remote_simple_binary_path, remote_simple_test_command,
+    remote_simple_stage_guard_command, remote_simple_stage_verify_command,
+    remote_simple_installed_verify_command,
+    remote_simple_stage_cleanup_command,
+    remote_simple_publication_cleanup_command, remote_simple_install_command}
+
+use std.io_runtime.{time_now_unix_micros}
+use app.io.mod.{file_hash_sha256, file_is_regular_no_follow}
+
+# ============================================================================
+# Remote PC Adapter
+# ============================================================================
+
+class RemotePcAdapter:
+    base: SessionAdapter
+    terminal_config: TerminalConfig
+    connection: TerminalConnection?
+    remote_os: text
+    simple_binary: text
+
+fn remote_pc_adapter_new(config: TerminalConfig) -> RemotePcAdapter:
+    """Create a new RemotePcAdapter with the given terminal configuration.
+
+    Args:
+        config: TerminalConfig describing the SSH or telnet connection
+
+    Returns:
+        RemotePcAdapter ready for use with the session broker
+    """
+    RemotePcAdapter(
+        base: session_adapter_new(SESSION_KIND_REMOTE_PC, "remote_pc"),
+        terminal_config: config,
+        connection: nil,
+        remote_os: "linux",
+        simple_binary: remote_simple_binary_path("linux", "auto").unwrap()
+    )
+
+fn remote_pc_adapter_new_for_target(config: TerminalConfig, remote_os: text,
+        configured_binary: text) -> Result<RemotePcAdapter, text>:
+    """Create a remote adapter whose binary path belongs to the target OS."""
+    val binary = remote_simple_binary_path(remote_os, configured_binary)
+    if binary.is_err(): return Err(binary.unwrap_err())
+    Ok(RemotePcAdapter(base: session_adapter_new(SESSION_KIND_REMOTE_PC, "remote_pc"),
+        terminal_config: config, connection: nil,
+        remote_os: remote_os, simple_binary: binary.unwrap()))
+
+impl RemotePcAdapter:
+    me place_simple_binary(local_path: text, staged_path: text,
+            timeout_ms: i64) -> Result<text, text>:
+        """Upload and atomically publish the interpreter in the target filesystem."""
+        if not self.connection.?: return Err("no active terminal connection")
+        if local_path.trim() == "": return Err("local Simple binary path is empty")
+        if staged_path.trim() == "": return Err("remote Simple staging path is empty")
+        if not file_is_regular_no_follow(local_path):
+            return Err("local Simple binary must be a regular non-link file: '{local_path}'")
+        # Validate and render before transfer: a staging path that aliases the
+        # installed interpreter must never reach terminal_upload.
+        val guard_command = remote_simple_stage_guard_command(
+            self.remote_os, self.simple_binary, staged_path)?
+        val local_digest_opt = file_hash_sha256(local_path)
+        if local_digest_opt.is_none():
+            return Err("local Simple binary could not be hashed: '{local_path}'")
+        val local_digest = local_digest_opt.unwrap()
+        val command = remote_simple_install_command(
+            self.remote_os, self.simple_binary, staged_path, local_digest)?
+        val verify_command = remote_simple_stage_verify_command(
+            self.remote_os, staged_path, local_digest)?
+        val installed_verify_command = remote_simple_installed_verify_command(
+            self.remote_os, self.simple_binary, local_digest)?
+        val cleanup_command = remote_simple_stage_cleanup_command(
+            self.remote_os, staged_path)?
+        val publication_cleanup_command = remote_simple_publication_cleanup_command(
+            self.remote_os, self.simple_binary)?
+        val guard = terminal_execute(self.connection, guard_command, timeout_ms)
+        if guard.exit_code != 0:
+            return Err("remote Simple staging preflight failed for '{staged_path}': {guard.stderr}")
+        if not terminal_upload(self.connection, local_path, staged_path):
+            val upload_cleanup = terminal_execute(
+                self.connection, cleanup_command, timeout_ms)
+            val upload_cleanup_detail = if upload_cleanup.exit_code == 0:
+                ""
+            else:
+                "; staging cleanup failed: {upload_cleanup.stderr}"
+            return Err("failed to upload Simple binary to remote staging path '{staged_path}'{upload_cleanup_detail}")
+        val verified = terminal_execute(self.connection, verify_command, timeout_ms)
+        if verified.exit_code != 0:
+            val verify_cleanup = terminal_execute(
+                self.connection, cleanup_command, timeout_ms)
+            val verify_cleanup_detail = if verify_cleanup.exit_code == 0:
+                ""
+            else:
+                "; staging cleanup failed: {verify_cleanup.stderr}"
+            return Err("remote Simple upload verification failed for '{staged_path}': {verified.stderr}{verify_cleanup_detail}")
+        val result = terminal_execute(self.connection, command, timeout_ms)
+        if result.exit_code != 0:
+            val publication_cleanup = terminal_execute(
+                self.connection, publication_cleanup_command, timeout_ms)
+            val staging_cleanup = terminal_execute(
+                self.connection, cleanup_command, timeout_ms)
+            val staging_cleanup_detail = if staging_cleanup.exit_code == 0:
+                ""
+            else:
+                "; staging cleanup failed: {staging_cleanup.stderr}"
+            val publication_cleanup_detail = if publication_cleanup.exit_code == 0:
+                ""
+            else:
+                "; publication cleanup failed: {publication_cleanup.stderr}"
+            return Err("failed to publish remote Simple binary at '{self.simple_binary}': " +
+                result.stderr + staging_cleanup_detail + publication_cleanup_detail)
+        val installed_verified = terminal_execute(
+            self.connection, installed_verify_command, timeout_ms)
+        if installed_verified.exit_code != 0:
+            return Err("remote Simple installed verification failed for '{self.simple_binary}': " +
+                installed_verified.stderr)
+        Ok(self.simple_binary)
+
+    fn can_handle(meta: TestSessionMeta) -> bool:
+        """Returns true if this adapter handles the given test metadata.
+
+        Checks that the session kind matches SESSION_KIND_REMOTE_PC.
+
+        Args:
+            meta: Test session metadata parsed from test file markers
+
+        Returns:
+            true if meta.session_kind == SESSION_KIND_REMOTE_PC
+        """
+        self.base.kind == meta.session_kind
+
+    fn session_key(meta: TestSessionMeta) -> SessionKey:
+        """Computes a session key from test metadata.
+
+        Remote PC sessions are keyed by target host. Multiple tests
+        targeting the same host can share a session.
+
+        Args:
+            meta: Test session metadata
+
+        Returns:
+            SessionKey for session matching
+        """
+        SessionKey(
+            kind: SESSION_KIND_REMOTE_PC,
+            target: meta.target,
+            artifact_hash: meta.artifact,
+            env_profile: "",
+            reuse_mode: REUSE_SHARED_WITH_RESET,
+            reset_policy: RESET_SOFT
+        )
+
+    me start(desc: SessionDescriptor) -> SessionLease:
+        """Starts a remote PC session by connecting via terminal.
+
+        Opens an SSH or telnet connection to the configured remote host.
+        Returns a lease with LEASE_ACTIVE status on success.
+
+        Args:
+            desc: Session descriptor with key and config
+
+        Returns:
+            SessionLease with active status, or idle status on failure
+        """
+        var lease = session_lease_from_descriptor(desc)
+        if lease.session_id == "":
+            return lease
+
+        val conn = terminal_connect(self.terminal_config)
+        if conn.? and conn.connected:
+            self.connection = conn
+            val now = time_now_unix_micros()
+            return SessionLease(
+                session_id: session_descriptor_instance_id(desc),
+                key: desc.key,
+                pid: 0,
+                qmp_socket: "{self.terminal_config.host}:{self.terminal_config.port}",
+                status: LEASE_ACTIVE,
+                snapshot_name: "",
+                created_at: now,
+                last_used_at: now,
+                test_count: 0
+            )
+
+        lease
+
+    fn health(lease: SessionLease) -> bool:
+        """Checks if the remote PC session is still connected.
+
+        Args:
+            lease: Current session lease
+
+        Returns:
+            true if the terminal connection is active
+        """
+        if self.connection.?:
+            return terminal_is_connected(self.connection)
+        false
+
+    me reset(lease: SessionLease, policy: i64) -> bool:
+        """Resets the remote PC session by disconnecting and reconnecting.
+
+        Closes the current terminal connection and opens a fresh one.
+        This provides a clean state for the next test execution.
+
+        Args:
+            lease: Current session lease
+            policy: Reset policy (ignored — always does disconnect + reconnect)
+
+        Returns:
+            true if reconnection succeeds
+        """
+        # Close existing connection
+        if self.connection.?:
+            terminal_close(self.connection)
+            self.connection = nil
+
+        # Reconnect
+        val conn = terminal_connect(self.terminal_config)
+        if conn.? and conn.connected:
+            self.connection = conn
+            return true
+        false
+
+    me execute(lease: SessionLease, test_path: text, timeout_ms: i64) -> TestResult:
+        """Executes a test on the remote PC via terminal.
+
+        Runs the target-placed Simple binary against `<test_path>` and parses
+        the exit code and output to produce a TestResult.
+
+        Args:
+            lease: Current session lease
+            test_path: Path to the test file (relative to project root on remote)
+            timeout_ms: Maximum execution time in milliseconds
+
+        Returns:
+            TestResult with pass/fail status, output, and duration
+        """
+        if not self.connection.?:
+            return TestResult(
+                test_path: test_path,
+                status: TRESP_FAILED,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                duration_ms: 0,
+                output: "error: no active terminal connection",
+                cached: false
+            )
+
+        val command = remote_simple_test_command(self.remote_os, self.simple_binary, test_path)
+        if command.is_err():
+            return TestResult(test_path: test_path, status: TRESP_FAILED,
+                passed: 0, failed: 1, skipped: 0, duration_ms: 0,
+                output: "error: {command.unwrap_err()}", cached: false)
+        val cmd = command.unwrap()
+        val start = time_now_unix_micros()
+        val result = terminal_execute(self.connection, cmd, timeout_ms)
+        val duration_ms = (time_now_unix_micros() - start) / 1000
+
+        val status = if result.exit_code == 0: TRESP_COMPLETED else: TRESP_FAILED
+        val passed = if result.exit_code == 0: 1 else: 0
+        val failed = if result.exit_code != 0: 1 else: 0
+
+        TestResult(
+            test_path: test_path,
+            status: status,
+            passed: passed,
+            failed: failed,
+            skipped: 0,
+            duration_ms: duration_ms,
+            output: result.stdout,
+            cached: false
+        )
+
+    me stop(lease: SessionLease) -> bool:
+        """Stops the remote PC session by closing the terminal connection.
+
+        Args:
+            lease: Current session lease
+
+        Returns:
+            true (always succeeds, even if already disconnected)
+        """
+        if self.connection.?:
+            terminal_close(self.connection)
+            self.connection = nil
+        true
+
+export RemotePcAdapter, remote_pc_adapter_new, remote_pc_adapter_new_for_target

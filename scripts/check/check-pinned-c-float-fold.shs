@@ -1,0 +1,61 @@
+#!/bin/sh
+# Compare the generated fold with a selected new and pre-capability C capsule.
+set -eu
+[ "$#" -eq 3 ] || { echo "usage: $0 SEED NEW_CAPSULE OLD_CAPSULE" >&2; exit 2; }
+seed=$(realpath "$1")
+new=$(realpath "$2")
+old=$(realpath "$3")
+root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+mkdir tmp
+export SIMPLE_LIB="$root/src" TMPDIR="$work/tmp" SIMPLE_KEEP_TEMP=1
+source_file="$root/test/fixtures/native/pinned_c_closure/float_fold.spl"
+check_fold() {
+    capsule=$1
+    name=$2
+    expected=$3
+    SIMPLE_LINKER_DEBUG=1 "$seed" compile --native --backend=cranelift --no-strip \
+        "--c-runtime-capsule=$capsule" -o "$name" "$source_file" >"$name.log" 2>&1 || { cat "$name.log" >&2; exit 1; }
+    "./$name" >"$name.out"
+    for result in "fold=98.0 growth=$expected" 'fold=2.0 growth=0' 'fold=6.5 growth=3' \
+        'tagged=8.0 growth=3' 'scoped=6.5 during=6 after=0' 'saved=2.0,5.0 init=2.0'; do
+        grep -Fx "$result" "$name.out"
+    done
+    objdir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' "$name.log")
+    cmp "$capsule/libsimple_runtime.a" "$objdir/verified-core-c.a"
+    readelf -Wr "$objdir/main.o" >"$name.relocs"
+    grep -w rt_array_reduce "$name.relocs" >/dev/null
+}
+check_fold "$new" admitted 1
+for helper in rt_seed_can_wrap_float_fold_v1 rt_seed_closure_abi_v1 rt_any_add rt_float_unscoped_token rt_float_release_fresh_unless_returned; do
+    grep -w "$helper" admitted.relocs >/dev/null
+done
+if grep 'Link command: .*--icf=all' admitted.log >/dev/null; then
+    grep 'Link command: .*--icf=all.*--icf=none' admitted.log >/dev/null
+fi
+check_fold "$old" fallback 64
+if grep -w rt_seed_can_wrap_float_fold_v1 fallback.relocs; then
+    echo 'old capsule acquired a call to an unavailable fold capability' >&2
+    exit 1
+fi
+cat "$source_file" >shadow.spl
+cat >>shadow.spl <<'SPL'
+
+fn rt_any_add(left: any, right: any) -> any:
+    saved.push(left)
+    right
+SPL
+if "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$new" -o shadow shadow.spl >shadow.log 2>&1; then
+    echo 'conflicting source arithmetic owner unexpectedly linked' >&2
+    exit 1
+fi
+grep 'rt_any_add' shadow.log >/dev/null
+objdir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' shadow.log)
+readelf -Wr "$objdir/main.o" >shadow.relocs
+if grep -w rt_seed_can_wrap_float_fold_v1 shadow.relocs; then
+    echo 'source arithmetic override admitted fold disposal' >&2
+    exit 1
+fi
+echo 'STATUS: PASS pinned C fold accumulator'

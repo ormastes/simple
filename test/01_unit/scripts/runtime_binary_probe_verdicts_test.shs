@@ -1,0 +1,39 @@
+#!/bin/sh
+# Run the real probes first so every negative control has stale evidence.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cat >"$work/fake-cc" <<'SH'
+#!/bin/sh
+set -eu
+while [ "$#" -gt 1 ] && [ "$1" != -o ]; do shift; done
+printf '%s\n' '#!/bin/sh' 'echo "$FAKE_RESULT"' 'exit "$FAKE_STATUS"' >"$2"
+chmod +x "$2"
+SH
+chmod +x "$work/fake-cc"
+
+expect() {
+    expected=$1
+    verdict=$2
+    shift 2
+    actual=0
+    env "$@" sh "$guard" >"$work/log" 2>&1 || actual=$?
+    if [ "$actual" -ne "$expected" ] || ! grep -Fq "$verdict" "$work/log"; then
+        cat "$work/log"
+        echo "FAIL — $guard expected $verdict exit=$expected, got exit=$actual"
+        exit 1
+    fi
+}
+for name in concat-nul mem-trace-append; do
+    guard="scripts/check/check-runtime-$name.shs"
+    export SIMPLE_CONCAT_CHECK_OUT="$work/$name" SIMPLE_TRACE_APPEND_CHECK_OUT="$work/$name"
+    expect 0 'PASS — 1'
+    marker=$(cat "$work/$name/run.log")
+    expect 1 'FAIL —' CC=true
+    expect 1 'FAIL — missing expected probe result' CC="$work/fake-cc" FAKE_RESULT='' FAKE_STATUS=0
+    expect 1 'FAIL — missing expected probe result' CC="$work/fake-cc" FAKE_RESULT="${marker%=*}=0" FAKE_STATUS=0
+    expect 1 'FAIL —' CC="$work/fake-cc" FAKE_RESULT="$marker" FAKE_STATUS=1
+    expect 2 'ERROR — nothing was checked' CC="$work/no-such-compiler"
+done
+echo 'PASS — 12 runtime probe verdicts checked'

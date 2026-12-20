@@ -1,0 +1,86 @@
+"""CPU control for stable optional U32 distinct ordinals and SOSIX receipts."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{SOSIX_OPERATION_FREE, sosix_operation_slot_new}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding, processing_bindings_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.db_distinct_u32_ir.{ProcessingDbDistinctU32Ir}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.prepared_cpu.{
+    ProcessingCpuOperation, ProcessingCpuOutput, processing_prepare_cpu, processing_submit_cpu
+}
+
+fn distinct(keys: ProcessingDbJoinU32Column, include_missing: bool, max_rows: i64) -> ProcessingCpuOperation:
+    ProcessingCpuOperation.DistinctU32(ProcessingDbDistinctU32Ir(
+        keys: keys, include_missing: include_missing, max_rows: max_rows))
+
+fn main() -> i64:
+    val binding = ProcessingBinding(session: SosixCapabilityRef(slot: 24u32, generation: 1u32),
+        provider_generation: 2u64)
+    val slot_index = 5u32
+    val slot = sosix_operation_slot_new()
+    val maximum = 0xffffffffu32
+    val keys = ProcessingDbJoinU32Column(values: [maximum, maximum, 7u32, maximum, 7u32, 0u32, 0u32],
+        present: [false, true, true, true, false, true, true])
+    match processing_prepare_cpu(binding, distinct(keys, true, -1)):
+        case Err(reason):
+            if reason != "db-distinct-invalid-output-limit": return 1
+        case Ok(_): return 2
+    val invalid = ProcessingDbJoinU32Column(values: [maximum], present: [])
+    match processing_prepare_cpu(binding, distinct(invalid, false, 0)):
+        case Err(reason):
+            if reason != "db-distinct-validity-length-mismatch": return 3
+        case Ok(_): return 4
+
+    val limited = match processing_prepare_cpu(binding, distinct(keys, true, 3)):
+        case Ok(value): value
+        case Err(_): return 5
+    match processing_submit_cpu(limited, binding, slot_index, slot):
+        case Err(reason):
+            if reason != "db-distinct-output-limit": return 6
+        case Ok(_): return 7
+
+    val plan = match processing_prepare_cpu(binding, distinct(keys, true, 4)):
+        case Ok(value): value
+        case Err(_): return 8
+    val result = match processing_submit_cpu(plan, binding, slot_index, slot):
+        case Ok(value): value
+        case Err(_): return 9
+    val ticket = result.completion.ticket
+    if not processing_bindings_match(ticket.binding, binding): return 10
+    if ticket.api_id != SOSIX_ID_PROCESSING_EXECUTE or ticket.operation.slot != slot_index: return 11
+    if ticket.operation.generation != 1u32 or result.completion.completion.transferred != 32u64: return 12
+    if result.slot.state != SOSIX_OPERATION_FREE or result.slot.generation != 2u32: return 13
+    match result.output:
+        case ProcessingCpuOutput.DistinctU32(rows):
+            if rows.len() != 4 or rows[0] != 0 or rows[1] != 1 or rows[2] != 2 or rows[3] != 5: return 14
+        case _: return 15
+
+    val present_plan = match processing_prepare_cpu(binding, distinct(keys, false, 3)):
+        case Ok(value): value
+        case Err(_): return 16
+    val selected = match processing_submit_cpu(present_plan, binding, slot_index, result.slot):
+        case Ok(value): value
+        case Err(_): return 17
+    if selected.completion.ticket.operation.generation != 2u32 or
+            selected.completion.completion.transferred != 24u64: return 18
+    match selected.output:
+        case ProcessingCpuOutput.DistinctU32(rows):
+            if rows.len() != 3 or rows[0] != 1 or rows[1] != 2 or rows[2] != 5: return 19
+        case _: return 20
+
+    val missing = ProcessingDbJoinU32Column(values: [0u32, maximum], present: [false, false])
+    val empty_plan = match processing_prepare_cpu(binding, distinct(missing, false, 0)):
+        case Ok(value): value
+        case Err(_): return 21
+    val empty = match processing_submit_cpu(empty_plan, binding, slot_index, selected.slot):
+        case Ok(value): value
+        case Err(_): return 22
+    if empty.completion.ticket.operation.generation != 3u32 or
+            empty.completion.completion.transferred != 0u64: return 23
+    match empty.output:
+        case ProcessingCpuOutput.DistinctU32(rows):
+            if rows.len() != 0: return 24
+        case _: return 25
+    print("PASS prepared optional U32 distinct, first-seen ordinals, and SOSIX accounting")
+    0

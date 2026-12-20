@@ -1,0 +1,580 @@
+# doc_ops — HTML document operations for the html_ui toolchain.
+#
+# The html_parser_utils submodule SMFs expose no inspectable .spl source, so
+# this module implements a conservative text-based tokenizer. All operations
+# are designed to round-trip unrelated HTML content byte-identically.
+#
+# Exported API:
+#   html_parse_text(html_text) -> text          (identity; normalises line endings)
+#   html_serialize(dom_text)   -> text          (identity passthrough)
+#   used_tags(html_text)       -> [text]        (unique lowercase tag names present)
+#   list_elements(html_text)   -> [text]        (lines: "tag id=... class=...")
+#   add_element(html_text, parent, new_tag, id, inner_text) -> text
+#   hydrate(html_text, root_id, event_name, action) -> text
+
+use common.web.html_escape.{html_escape_core}
+use common.html.character_references.{numeric_entity}
+use common.html.named_character_references.{
+    HTML_NAMED_REFERENCE_MAX_LENGTH,
+    html_named_reference_names,
+    html_named_reference_values
+}
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+# Normalise line endings; treat the text as the opaque "DOM".
+fn html_parse_text(html_text: text) -> text:
+    val normalized_newlines = html_text.replace("\r\n", "\n")
+    normalized_newlines.replace("\r", "\n")
+
+# Serialise: passthrough (the text IS the serialised form).
+fn html_serialize(dom_text: text) -> text:
+    dom_text
+
+# Return unique lowercase tag names found in the document (sorted by first
+# occurrence, no duplicates).
+fn used_tags(html_text: text) -> [text]:
+    var tags: [text] = []
+    var pos = 0
+    val n = html_text.byte_len()
+    while pos < n:
+        val lt = _find_char(html_text, "<", pos)
+        if lt < 0:
+            pos = n
+        else:
+            val after = lt + 1
+            if after >= n:
+                pos = n
+            else:
+                val ch = html_text.slice(after, after + 1)
+                if ch == "!" and _starts_at(html_text, "<!--", lt):
+                    pos = _after_comment(html_text, lt)
+                elif ch == "/" or ch == "!" or ch == "?":
+                    # closing, declaration, or proc-instr — skip
+                    val gt = _find_char(html_text, ">", after)
+                    pos = if gt < 0: n else: gt + 1
+                elif not _is_ascii_alpha_byte(html_text.byte_at(after)):
+                    # "<" not followed by a tag name is text (WHATWG tag open state)
+                    pos = after
+                else:
+                    val gt = _find_tag_end(html_text, after)
+                    val end = if gt < 0: n else: gt
+                    val fragment = html_text.slice(after, end)
+                    val tag = _extract_tag_name(fragment)
+                    if tag.len() > 0:
+                        if not _contains_text(tags, tag):
+                            tags = tags + [tag]
+                    pos = _after_open_tag(html_text, fragment, gt)
+    tags
+
+# Return one line per element: "tag id=X class=Y" (omits blank id/class).
+fn list_elements(html_text: text) -> [text]:
+    var lines: [text] = []
+    var pos = 0
+    val n = html_text.byte_len()
+    while pos < n:
+        val lt = _find_char(html_text, "<", pos)
+        if lt < 0:
+            pos = n
+        else:
+            val after = lt + 1
+            if after >= n:
+                pos = n
+            else:
+                val ch = html_text.slice(after, after + 1)
+                if ch == "!" and _starts_at(html_text, "<!--", lt):
+                    pos = _after_comment(html_text, lt)
+                elif ch == "/" or ch == "!" or ch == "?":
+                    val gt = _find_char(html_text, ">", after)
+                    pos = if gt < 0: n else: gt + 1
+                elif not _is_ascii_alpha_byte(html_text.byte_at(after)):
+                    # "<" not followed by a tag name is text (WHATWG tag open state)
+                    pos = after
+                else:
+                    val gt = _find_tag_end(html_text, after)
+                    val end = if gt < 0: n else: gt
+                    val fragment = html_text.slice(after, end)
+                    val tag = _extract_tag_name(fragment)
+                    if tag.len() > 0:
+                        val id_val = _attr_val(fragment, "id")
+                        val cls_val = _attr_val(fragment, "class")
+                        var line = tag
+                        if id_val.len() > 0:
+                            line = line + " id=" + id_val
+                        if cls_val.len() > 0:
+                            line = line + " class=" + cls_val
+                        lines = lines + [line]
+                    pos = _after_open_tag(html_text, fragment, gt)
+    lines
+
+# Append a child element inside the first occurrence of parent_tag (or <body>
+# if parent_tag is not found). Returns the modified HTML as text.
+fn add_element(html_text: text, parent_tag: text, new_tag: text, id: text, inner_text: text) -> text:
+    val target = if parent_tag.len() == 0: "body" else: parent_tag
+    # Build the new element string (no brace interpolation risk — pure concat)
+    var new_elem = "<" + new_tag
+    if id.len() > 0:
+        new_elem = new_elem + " id=" + "\"" + id + "\""
+    new_elem = new_elem + ">" + inner_text + "</" + new_tag + ">"
+    # Find opening tag of target
+    val open_tag = "<" + target
+    val pos = _index_of_str(html_text, open_tag, 0)
+    if pos < 0:
+        # Not found — fall back to body, or just append
+        val body_pos = _index_of_str(html_text, "<body", 0)
+        if body_pos < 0:
+            return html_text + "\n" + new_elem
+        else:
+            return _inject_before_close(html_text, "body", new_elem)
+    _inject_before_close(html_text, target, new_elem)
+
+# Hydrate an existing element without replacing its server-rendered subtree.
+# BrowserSession attaches these declarations to the existing BeDomNode listener
+# arrays when it publishes the client document; no inline script is executed.
+fn hydrate(html_text: text, root_id: text, event_name: text, action: text) -> text:
+    if root_id.len() == 0:
+        return html_text
+    var attrs = " data-hydrated=\"true\""
+    if event_name.len() > 0:
+        attrs = attrs + " data-hydrated-event=\"" + html_escape_core(event_name) + "\""
+        attrs = attrs + " data-hydrated-action=\"" + html_escape_core(action) + "\""
+    _inject_attributes_by_id(html_text, root_id, attrs)
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+# Find closing tag </tag> and inject content before it.
+fn _inject_before_close(html: text, tag: text, content: text) -> text:
+    val close_tag = "</" + tag
+    val pos = _index_of_str(html, close_tag, 0)
+    if pos < 0:
+        html + "\n" + content
+    else:
+        html.slice(0, pos) + content + "\n" + html.slice(pos, html.byte_len())
+
+fn _inject_attributes_by_id(html: text, element_id: text, attrs: text) -> text:
+    var pos = 0
+    val n = html.byte_len()
+    while pos < n:
+        val lt = _find_char(html, "<", pos)
+        if lt < 0:
+            return html
+        val after = lt + 1
+        if after >= n:
+            return html
+        val ch = html.slice(after, after + 1)
+        if ch == "!" and _starts_at(html, "<!--", lt):
+            pos = _after_comment(html, lt)
+            continue
+        if ch == "/" or ch == "!" or ch == "?":
+            val gt = _find_char(html, ">", after)
+            if gt < 0:
+                return html
+            pos = gt + 1
+            continue
+        if not _is_ascii_alpha_byte(html.byte_at(after)):
+            pos = after
+            continue
+        val gt = _find_tag_end(html, after)
+        if gt < 0:
+            return html
+        val fragment = html.slice(after, gt)
+        if _decode_html_attr(_attr_val(fragment, "id")) == element_id:
+            val insertion = if _self_closing_fragment(fragment): gt - 1 else: gt
+            return html.slice(0, insertion) + attrs + html.slice(insertion, html.byte_len())
+        pos = _after_open_tag(html, fragment, gt)
+    html
+
+# Comment end per WHATWG: abrupt "<!-->"/"<!--->", else the first "-->" or "--!>".
+fn _after_comment(html: text, lt: i64) -> i64:
+    if _starts_at(html, "<!-->", lt):
+        return lt + 5
+    if _starts_at(html, "<!--->", lt):
+        return lt + 6
+    val n = html.byte_len()
+    var from = lt + 4
+    while from < n:
+        val dashes = _index_of_str(html, "--", from)
+        if dashes < 0:
+            return n
+        if dashes + 2 < n and html.byte_at(dashes + 2) == 62u8:
+            return dashes + 3
+        if dashes + 3 < n and html.byte_at(dashes + 2) == 33u8 and html.byte_at(dashes + 3) == 62u8:
+            return dashes + 4
+        from = dashes + 1
+    n
+
+fn _starts_at(s: text, prefix: text, pos: i64) -> bool:
+    val end = pos + prefix.byte_len()
+    end <= s.byte_len() and s.slice(pos, end) == prefix
+
+fn _is_ascii_alpha_byte(b: u8) -> bool:
+    (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8)
+
+fn _is_raw_text_tag(tag: text) -> bool:
+    tag == "script" or tag == "style" or tag == "textarea" or tag == "title" or
+    tag == "xmp" or tag == "iframe" or tag == "noembed" or tag == "noframes" or
+    tag == "noscript"
+
+fn _after_open_tag(html: text, fragment: text, gt: i64) -> i64:
+    val n = html.byte_len()
+    if gt < 0:
+        return n
+    val tag = _extract_tag_name(fragment)
+    if tag == "plaintext":
+        return n
+    if not _is_raw_text_tag(tag):
+        return gt + 1
+    val close_prefix = "</" + tag
+    var from = gt + 1
+    while from < n:
+        val close = _index_of_ascii_case_insensitive(html, close_prefix, from)
+        if close < 0:
+            return n
+        val delimiter = close + close_prefix.byte_len()
+        if delimiter < n and (_is_html_space_byte(html.byte_at(delimiter)) or html.byte_at(delimiter) == 47u8 or html.byte_at(delimiter) == 62u8):
+            val close_gt = _find_char(html, ">", delimiter)
+            if close_gt < 0:
+                return n
+            return close_gt + 1
+        from = close + 2
+    n
+
+# Find a tag's closing > without treating quoted attribute content as markup.
+# A quote opens a quoted value only right after "=" (optionally spaced);
+# elsewhere it is an ordinary character, as in the WHATWG tokenizer.
+fn _find_tag_end(html: text, pos: i64) -> i64:
+    val n = html.byte_len()
+    var i = pos
+    var quote = 0u8
+    var after_equals = false
+    while i < n:
+        val b = html.byte_at(i)
+        if quote != 0u8:
+            if b == quote:
+                quote = 0u8
+        elif after_equals and (b == 34u8 or b == 39u8):
+            quote = b
+            after_equals = false
+        elif b == 62u8:
+            return i
+        elif b == 61u8:
+            after_equals = true
+        elif not _is_html_space_byte(b):
+            after_equals = false
+        i = i + 1
+    -1
+
+fn _is_html_space_byte(b: u8) -> bool:
+    b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8 or b == 12u8
+
+# Extract lowercase tag name from a tag fragment (text between < and >
+# with the leading < removed). Stops at first space or /.
+fn _extract_tag_name(fragment: text) -> text:
+    var end = 0
+    val n = fragment.byte_len()
+    while end < n:
+        val b = fragment.byte_at(end)
+        if _is_html_space_byte(b) or b == 47u8:
+            return _to_lower(fragment.slice(0, end))
+        end = end + 1
+    _to_lower(fragment)
+
+fn _self_closing_fragment(fragment: text) -> bool:
+    val n = fragment.byte_len()
+    if n == 0 or fragment.byte_at(n - 1) != 47u8:
+        return false
+    val slash = n - 1
+    var i = 0
+    while i < slash and not _is_html_space_byte(fragment.byte_at(i)):
+        i = i + 1
+    while i < slash:
+        while i < slash and _is_html_space_byte(fragment.byte_at(i)):
+            i = i + 1
+        while i < slash and fragment.byte_at(i) != 61u8 and not _is_html_space_byte(fragment.byte_at(i)):
+            i = i + 1
+        while i < slash and _is_html_space_byte(fragment.byte_at(i)):
+            i = i + 1
+        if i < slash and fragment.byte_at(i) == 61u8:
+            i = i + 1
+            while i < slash and _is_html_space_byte(fragment.byte_at(i)):
+                i = i + 1
+            if i >= slash:
+                return false
+            val quote = fragment.byte_at(i)
+            if quote == 34u8 or quote == 39u8:
+                i = i + 1
+                while i < slash and fragment.byte_at(i) != quote:
+                    i = i + 1
+                i = i + 1
+            else:
+                while i < slash and not _is_html_space_byte(fragment.byte_at(i)):
+                    i = i + 1
+                if i >= slash:
+                    return false
+    true
+
+# Get an attribute value by exact name from a tag fragment (text between < and >).
+fn _attr_val(fragment: text, attr_name: text) -> text:
+    val n = fragment.byte_len()
+    var pos = 0
+    while pos < n and not _is_html_space_byte(fragment.byte_at(pos)) and fragment.byte_at(pos) != 47u8:
+        pos = pos + 1
+    while pos < n:
+        while pos < n and (_is_html_space_byte(fragment.byte_at(pos)) or fragment.byte_at(pos) == 47u8):
+            pos = pos + 1
+        if pos >= n:
+            return ""
+        val name_start = pos
+        while pos < n and not _is_html_space_byte(fragment.byte_at(pos)) and fragment.byte_at(pos) != 61u8 and fragment.byte_at(pos) != 47u8:
+            pos = pos + 1
+        val name = fragment.slice(name_start, pos)
+        val matches = _to_lower(name) == _to_lower(attr_name)
+        while pos < n and _is_html_space_byte(fragment.byte_at(pos)):
+            pos = pos + 1
+        if pos >= n or fragment.byte_at(pos) != 61u8:
+            if matches:
+                return ""
+            continue
+        pos = pos + 1
+        while pos < n and _is_html_space_byte(fragment.byte_at(pos)):
+            pos = pos + 1
+        if pos >= n:
+            if matches:
+                return ""
+            continue
+        val first = fragment.byte_at(pos)
+        if first == 34u8 or first == 39u8:
+            pos = pos + 1
+            val start = pos
+            while pos < n and fragment.byte_at(pos) != first:
+                pos = pos + 1
+            if pos >= n:
+                return ""
+            if matches:
+                return fragment.slice(start, pos)
+            pos = pos + 1
+        else:
+            val start = pos
+            while pos < n and not _is_html_space_byte(fragment.byte_at(pos)):
+                pos = pos + 1
+            if matches:
+                return fragment.slice(start, pos)
+    ""
+
+fn _entity_digit_value(b: u8, hex: bool) -> i64:
+    if b >= 48u8 and b <= 57u8:
+        return (b - 48u8) as i64
+    if hex and b >= 65u8 and b <= 70u8:
+        return (b - 55u8) as i64
+    if hex and b >= 97u8 and b <= 102u8:
+        return (b - 87u8) as i64
+    -1
+
+fn _is_ascii_alnum_or_equals_byte(b: u8) -> bool:
+    b == 61u8 or (b >= 48u8 and b <= 57u8) or
+    (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8)
+
+fn _named_reference_text_less(left: text, right: text) -> bool:
+    val limit = if left.byte_len() < right.byte_len(): left.byte_len() else: right.byte_len()
+    var i = 0
+    while i < limit:
+        if left.byte_at(i) < right.byte_at(i):
+            return true
+        if left.byte_at(i) > right.byte_at(i):
+            return false
+        i = i + 1
+    left.byte_len() < right.byte_len()
+
+fn _named_reference_index(name: text) -> i64:
+    val names = html_named_reference_names()
+    var low = 0
+    var high = names.len()
+    while low < high:
+        val middle = low + (high - low) / 2
+        val candidate = names[middle]
+        if candidate == name:
+            return middle
+        if _named_reference_text_less(candidate, name):
+            low = middle + 1
+        else:
+            high = middle
+    -1
+
+# Browser attribute-value character references, including legacy named forms
+# and numeric-reference recovery from the canonical HTML tokenizer.
+fn _decode_html_attr(value: text) -> text:
+    if not value.contains("&"):
+        return value
+    var parts: [text] = []
+    var pos = 0
+    var literal_start = 0
+    val n = value.byte_len()
+    while pos < n:
+        if value.byte_at(pos) != 38u8:
+            pos = pos + 1
+            continue
+        if pos > literal_start:
+            parts.push(value.slice(literal_start, pos))
+        if pos + 1 >= n:
+            parts.push("&")
+            pos = pos + 1
+            literal_start = pos
+            continue
+        if value.byte_at(pos + 1) == 35u8:
+            var cursor = pos + 2
+            var hex = false
+            if cursor < n and (value.byte_at(cursor) == 120u8 or value.byte_at(cursor) == 88u8):
+                hex = true
+                cursor = cursor + 1
+            val digit_start = cursor
+            var scanning = true
+            while cursor < n and scanning:
+                val digit = _entity_digit_value(value.byte_at(cursor), hex)
+                if digit < 0:
+                    scanning = false
+                else:
+                    cursor = cursor + 1
+            if cursor == digit_start:
+                parts.push("&")
+                pos = pos + 1
+                literal_start = pos
+                continue
+            val digit_end = cursor
+            if cursor < n and value.byte_at(cursor) == 59u8:
+                cursor = cursor + 1
+            val decoded = numeric_entity(value.slice(pos + 2, digit_end))
+            if val text = decoded:
+                parts.push(text)
+            else:
+                parts.push("�")
+            pos = cursor
+            literal_start = pos
+            continue
+        var matched = false
+        var match_length = n - pos - 1
+        if match_length > HTML_NAMED_REFERENCE_MAX_LENGTH as i64:
+            match_length = HTML_NAMED_REFERENCE_MAX_LENGTH as i64
+        while match_length > 0 and not matched:
+            val entity_end = pos + 1 + match_length
+            val entity_name = value.slice(pos + 1, entity_end)
+            val named_index = _named_reference_index(entity_name)
+            if named_index >= 0:
+                val has_semicolon = entity_name.ends_with(";")
+                if not has_semicolon and entity_end < n and _is_ascii_alnum_or_equals_byte(value.byte_at(entity_end)):
+                    parts.push(value.slice(pos, entity_end))
+                else:
+                    parts.push(html_named_reference_values()[named_index])
+                pos = entity_end
+                literal_start = pos
+                matched = true
+            match_length = match_length - 1
+        if not matched:
+            parts.push("&")
+            pos = pos + 1
+            literal_start = pos
+    if literal_start < n:
+        parts.push(value.slice(literal_start, n))
+    parts.join("")
+
+# ASCII-only lowercase; every other byte passes through untouched.
+#
+# Iterates s.bytes(). Two independent defects were fixed here:
+#   1. `s.char_at(i) as i64` under a bound of `s.len()` mixed CODE POINT
+#      indexing with a BYTE count, so any non-ASCII input over-ran; and on the
+#      JIT engine that cast does not return the code point at all, so plain
+#      ASCII uppercase was silently NOT lowercased ("DIV" -> "DIV").
+#   2. `(code + 32).chr()` -- `chr` is an interpreter-only builtin.
+# Bytes 0x41..0x5A never occur inside a multi-byte UTF-8 sequence, so every
+# slice boundary below is also a character boundary and non-ASCII text is
+# preserved byte-exactly. Slicing runs rather than single bytes is required:
+# a one-byte slice of a continuation byte would become U+FFFD.
+val _ASCII_LOWER = "abcdefghijklmnopqrstuvwxyz"
+
+fn _to_lower(s: text) -> text:
+    var out = ""
+    val bs = s.bytes()
+    val n = bs.len()
+    var i = 0
+    var run = 0
+    while i < n:
+        val code = bs[i] as i64
+        if code >= 65 and code <= 90:
+            if i > run:
+                out = out + s[run:i]
+            val j = code - 65
+            out = out + _ASCII_LOWER[j:j + 1]
+            run = i + 1
+        i = i + 1
+    if run < n:
+        out = out + s[run:n]
+    out
+
+# Find an ASCII char in UTF-8 text starting at a byte offset.
+fn _find_char(s: text, c: text, pos: i64) -> i64:
+    if c.byte_len() != 1:
+        return -1
+    val wanted = c.byte_at(0)
+    val n = s.byte_len()
+    var i = pos
+    while i < n:
+        if s.byte_at(i) == wanted:
+            return i
+        i = i + 1
+    -1
+
+# Find needle in haystack from a byte offset. Returns a byte offset or -1.
+fn _index_of_str(haystack: text, needle: text, start_pos: i64) -> i64:
+    val hlen = haystack.byte_len()
+    val nlen = needle.byte_len()
+    if nlen == 0:
+        return start_pos
+    var i = start_pos
+    while i <= hlen - nlen:
+        var j = 0
+        while j < nlen and haystack.byte_at(i + j) == needle.byte_at(j):
+            j = j + 1
+        if j == nlen:
+            return i
+        i = i + 1
+    -1
+
+fn _ascii_lower_byte(b: u8) -> u8:
+    if b >= 65u8 and b <= 90u8:
+        return b + 32u8
+    b
+
+# Targeted ASCII case folding avoids lowercasing the document per raw-text tag.
+fn _index_of_ascii_case_insensitive(haystack: text, needle: text, start_pos: i64) -> i64:
+    val hlen = haystack.byte_len()
+    val nlen = needle.byte_len()
+    if nlen == 0:
+        return start_pos
+    var i = start_pos
+    while i <= hlen - nlen:
+        var j = 0
+        while j < nlen and _ascii_lower_byte(haystack.byte_at(i + j)) == _ascii_lower_byte(needle.byte_at(j)):
+            j = j + 1
+        if j == nlen:
+            return i
+        i = i + 1
+    -1
+
+# Check if a text array contains value.
+fn _contains_text(arr: [text], value: text) -> bool:
+    var i = 0
+    while i < arr.len():
+        if arr[i] == value:
+            return true
+        i = i + 1
+    false
+
+export html_parse_text
+export html_serialize
+export used_tags
+export list_elements
+export add_element
+export hydrate

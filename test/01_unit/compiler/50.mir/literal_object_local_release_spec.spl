@@ -1,0 +1,197 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+"""
+# Literal-bound class and struct locals are released at block end (todo 611, slice 1)
+
+Pure-Simple MIR twin of the seed's first class-instance release slice
+(`doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`,
+section "Fix"). On the self-hosted Cranelift JIT lane a struct or class literal
+lowers to `Aggregate(Struct)`, which `cranelift_codegen_adapter.spl` turns into
+an `rt_alloc` block tagged with bit 0. Nothing freed that block.
+
+A local is released when its single `Let` binds a struct or class literal and
+every other mention is the root of a field chain that follows the `Let` in its
+declaring block. The release is the guarded outer `rt_free` that the
+returned-struct pass already emits, at block fall-through and on `return`.
+
+Any other mention keeps the instance: a call argument, an alias, a return, a
+store into an array or field, a lambda, a re-assignment. A receiver was kept
+until slice 3 (`object_method_lend_release_spec.spl`).
+
+Opt-in per lowering (`MirLowering.free_literal_object_locals`); the driver
+enables it only for the Cranelift JIT lane (`driver_mir_frees_literal_object_locals`).
+This spec checks MIR shape. It is run by the seed executing the pure-Simple
+lowering source; it does not execute the generated code.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val LITERAL_RELEASE_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\nstruct Sv:\n    a: i64\n    b: i64\n\nclass Box:\n    var held: Pt\n\nfn take(p: Pt) -> i64:\n    p.x\n\nfn hold(b: Box) -> i64:\n    b.held.x\n\nval G_PT = Pt(x: 5, y: 6)\n\nfn read_g() -> i64:\n    G_PT.x + G_PT.y\n\nfn churn(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val p = Pt(x: i, y: 1)\n        total = total + p.x + p.y\n        i = i + 1\n    total\n\nfn churn_struct(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val s = Sv(a: i, b: 2)\n        total = total + s.a + s.b\n        i = i + 1\n    total\n\nfn field_write(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.x = p.x + 5\n    val r = p.x + p.y\n    r\n\nfn early_return(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    if n > 3:\n        return p.x\n    val r = p.y + 1\n    r\n\nfn esc_arg(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    take(p)\n\nfn esc_receiver(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.sum()\n\nfn esc_alias(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val q = p\n    q.x + p.y\n\nfn esc_return(n: i64) -> Pt:\n    val p = Pt(x: n, y: 1)\n    p\n\nfn esc_array(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val items = [p]\n    items.len() + p.x\n\nfn esc_field(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val b = Box(held: p)\n    hold(b)\n\nfn esc_lambda(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val f = \\k: k + p.x\n    f(1)\n\nfn esc_reassign(n: i64) -> i64:\n    var p = Pt(x: n, y: 1)\n    p = Pt(x: n, y: 2)\n    p.x + p.y\n\nfn main() -> i64:\n    read_g() + churn(3) + churn_struct(3) + field_write(1) + early_return(1) + esc_arg(1) + esc_receiver(1) + esc_alias(1) + esc_return(1).x + esc_array(1) + esc_field(1) + esc_lambda(1) + esc_reassign(1)\n"
+
+# Fatal MIR lowering errors of every fixture lowered so far (must stay empty:
+# the todo 611 proof re-checks report through `error_fatal`).
+var _LIT_FATALS = ""
+
+fn lower_literal_source(enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(LITERAL_RELEASE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: LITERAL_RELEASE_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _LIT_FATALS = _LIT_FATALS + lowering_error.message + "; "
+    lowered
+
+var _LIT_MIR_ON: MirModule? = None
+var _LIT_MIR_OFF: MirModule? = None
+
+fn literal_mir(enabled: bool) -> MirModule:
+    if enabled:
+        if not _LIT_MIR_ON.?:
+            _LIT_MIR_ON = Some(lower_literal_source(true))
+        return _LIT_MIR_ON.unwrap()
+    if not _LIT_MIR_OFF.?:
+        _LIT_MIR_OFF = Some(lower_literal_source(false))
+    _LIT_MIR_OFF.unwrap()
+
+fn lit_function_matches(function_name: text, wanted: text) -> bool:
+    function_name == wanted or function_name.ends_with(".{wanted}") or function_name.ends_with("__{wanted}")
+
+fn lit_rt_free_calls(mir: MirModule, wanted: text) -> i64:
+    """Calls to rt_free in the named function; -1 when the function is missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if lit_function_matches(function.name, wanted):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+fn lit_struct_aggregates(mir: MirModule, wanted: text) -> i64:
+    """Aggregate(Struct) allocations in the named function; -1 when missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if lit_function_matches(function.name, wanted):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, kind, _):
+                            match kind:
+                                case AggregateKind.Struct(_):
+                                    count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "literal-bound object locals are released at block end":
+    it "allocates the instance as a struct aggregate in every fixture function":
+        val mir = literal_mir(true)
+        expect(lit_struct_aggregates(mir, "churn")).to_equal(1)
+        expect(lit_struct_aggregates(mir, "churn_struct")).to_equal(1)
+        expect(lit_struct_aggregates(mir, "esc_arg")).to_equal(1)
+
+    it "frees a class literal bound in a loop body once per iteration":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "churn")).to_equal(1)
+
+    it "frees a struct literal bound in a loop body":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "churn_struct")).to_equal(1)
+
+    it "keeps the release when a field is written":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "field_write")).to_equal(1)
+
+    it "frees on the early return edge and on fall-through":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "early_return")).to_equal(2)
+
+    it "frees an instance lent to a borrowing function (slice 2)":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "esc_arg")).to_equal(1)
+
+    it "frees the receiver of a method that only borrows `self` (slice 3)":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "esc_receiver")).to_equal(1)
+
+    it "never frees an instance that escapes: alias":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "esc_alias")).to_equal(0)
+
+    it "never frees an instance that escapes: return":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "esc_return")).to_equal(0)
+
+    it "never frees an instance that escapes: array":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "esc_array")).to_equal(0)
+
+    it "keeps an instance stored in a field; the lent holder is freed (slice 2)":
+        val mir = literal_mir(true)
+        # `p` is held by the Box and kept; the Box is lent to `hold` and freed.
+        expect(lit_rt_free_calls(mir, "esc_field")).to_equal(1)
+
+    it "never frees an instance that escapes: lambda":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "esc_lambda")).to_equal(0)
+
+    it "never frees an instance that escapes: reassign":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "esc_reassign")).to_equal(0)
+
+
+    it "emits no release when the opt-in is off":
+        val mir = literal_mir(false)
+        expect(lit_rt_free_calls(mir, "churn")).to_equal(0)
+        expect(lit_rt_free_calls(mir, "churn_struct")).to_equal(0)
+        expect(lit_rt_free_calls(mir, "field_write")).to_equal(0)
+        expect(lit_rt_free_calls(mir, "early_return")).to_equal(0)
+
+    it "never frees a module-level instance that another function reads":
+        val mir = literal_mir(true)
+        expect(lit_rt_free_calls(mir, "read_g")).to_equal(0)
+        # churn, churn_struct, field_write: one each; early_return: two;
+        # slice 2: esc_arg (lent `p`) and esc_field (lent Box): one each;
+        # slice 3: esc_receiver (lent to Pt.sum): one;
+        # slice 4: main (`esc_return(1).x` unbound factory temporary): one.
+        var total = 0
+        for function in mir.functions.values():
+            total = total + lit_rt_free_calls(mir, function.name)
+        expect(total).to_equal(9)
+
+    it "raises no fatal lowering error with the release on or off":
+        val on = literal_mir(true)
+        val off = literal_mir(false)
+        expect(_LIT_FATALS).to_equal("")

@@ -1,0 +1,191 @@
+# Shared Compiler/LSP Language Service Specification (M5, LSP-01..LSP-10)
+# @req REQ-DSL-M5-LSP
+# @cover src/compiler/15.blocks/blocks/language_service.spl
+# @cover src/compiler/15.blocks/blocks/sql_language_provider.spl
+# @cover src/compiler/10.frontend/core/region_kinds.spl
+
+use std.spec
+use std.spec.step
+use compiler.blocks.session_catalog.{SessionBlockCatalog, SessionCatalogBuilder, DomainRegionSpec}
+use compiler.blocks.sql_query_profile.{sql_query_profile}
+use compiler.blocks.language_service.{
+    AnalysisCompletenessV1, LanguageSnapshotV1, SourcePositionIndexV1,
+    LanguageDiagnosticV1, LanguageDomainAnalysisV1, LanguageDomainProviderV1,
+    LanguageProviderSlotV1, LanguageProviderRegistryV1, LanguageServiceSessionV1,
+    has_potential_domain_region_v1, scan_domain_regions_v1
+}
+use compiler.blocks.sql_language_provider.{
+    SQL_DOMAIN_ID_V1, SQL_PROFILE_ID_V1, sql_default_domain_spec_v1,
+    default_language_registry_v1, default_language_session_v1
+}
+use compiler.blocks.definition.{Completion, CompletionKind, HoverInfo}
+use compiler.frontend.core.region_kinds.{match_region_header_kind_v1}
+
+describe "M5 shared compiler and LSP language service":
+    it "keeps domain providers lazy on domain-free source and loads SQL only on demand":
+        step("Analyze ordinary Simple source with no domain regions")
+        expect(has_potential_domain_region_v1(SessionBlockCatalog.empty(1), default_language_registry_v1(), "plain.spl", "use std.spec.{{expect}}\nval s = \"hi {{x}}\"\n")).to_equal(false)
+        expect(has_potential_domain_region_v1(SessionBlockCatalog.empty(1), default_language_registry_v1(), "q.spl", "val q = sql{{ SELECT 1 }}\n")).to_equal(true)
+        expect(has_potential_domain_region_v1(SessionBlockCatalog.empty(1), default_language_registry_v1(), "q.sql", "SELECT 1")).to_equal(true)
+        var session = default_language_session_v1(SessionBlockCatalog.empty(1))
+        val plain_src = "fn add(a: i64, b: i64) -> i64:\n    a + b\n"
+        val plain_snap = LanguageSnapshotV1.for_source("file:///plain.spl", "plain.spl", 1, plain_src, 1, 1, 1, "overlay", "")
+        val plain_res = session.analyze_document(plain_snap, plain_src)
+        expect(plain_res.completeness).to_equal(AnalysisCompletenessV1.Complete)
+        expect(plain_res.is_authoritative_success()).to_equal(true)
+        expect(plain_res.diagnostics.len()).to_equal(0)
+        expect(session.loaded_domain_ids().len()).to_equal(0)
+        expect(session.passive_execution_count()).to_equal(0)
+
+        step("Analyze source containing sql{} and confirm lazy load of SQL provider only")
+        val sql_src = "val q = sql{ SELECT id, name FROM users WHERE age >= :min_age }\n"
+        val sql_snap = LanguageSnapshotV1.for_source("file:///q.spl", "q.spl", 1, sql_src, 1, 1, 1, "overlay", "")
+        val sql_res = session.analyze_document(sql_snap, sql_src)
+        expect(sql_res.completeness).to_equal(AnalysisCompletenessV1.Complete)
+        expect(sql_res.is_authoritative_success()).to_equal(true)
+        expect(session.loaded_domain_ids()).to_equal([SQL_DOMAIN_ID_V1])
+        expect(session.passive_execution_count()).to_equal(0)
+
+    it "agrees differentially with sql_query_profile for inline blocks, external .sql, and catalog aliases":
+        step("Bind custom alias 'db' to SQL domain in an isolated SessionBlockCatalog")
+        var builder = SessionCatalogBuilder.new(7)
+        expect(builder.bind_imported_region("db", sql_default_domain_spec_v1(), "app.db")).to_equal(true)
+        val catalog = builder.build().unwrap()
+        var session = default_language_session_v1(catalog)
+
+        val raw_sql = "SELECT id, name -- comment\nFROM users WHERE age >= :min_age;"
+        val compiler_profile = sql_query_profile(raw_sql, "block", "q.spl")
+
+        val host_src = "val rows = db{ " + raw_sql + " }\n"
+        val host_snap = LanguageSnapshotV1.for_source("file:///host.spl", "host.spl", 1, host_src, 7, 1, 1, "overlay", "")
+        val host_res = session.analyze_document(host_snap, host_src)
+
+        val ext_snap = LanguageSnapshotV1.for_source("file:///q.sql", "q.sql", 1, raw_sql, 7, 1, 1, "overlay", SQL_DOMAIN_ID_V1)
+        val ext_res = session.analyze_document(ext_snap, raw_sql)
+
+        expect(host_res.is_authoritative_success()).to_equal(true)
+        expect(ext_res.is_authoritative_success()).to_equal(true)
+        expect(host_res.normalized_payloads).to_equal([compiler_profile.normalized])
+        expect(ext_res.normalized_payloads).to_equal([compiler_profile.normalized])
+        expect(host_res.diagnostics.len()).to_equal(compiler_profile.diagnostics.len())
+        expect(ext_res.diagnostics.len()).to_equal(compiler_profile.diagnostics.len())
+
+    it "reports incomplete/unavailable/broken source with non-complete status and never false success":
+        var builder = SessionCatalogBuilder.new(10)
+        expect(builder.bind_imported_region("db", sql_default_domain_spec_v1(), "app.db")).to_equal(true)
+        val missing_spec = DomainRegionSpec(
+            domain_id: "simple.domain.missing",
+            version: "1.0.0",
+            abi_major: 1,
+            allow_raw_escape: false,
+            supports_nested_extensions: false
+        )
+        expect(builder.bind_imported_region("ghost", missing_spec, "app.ghost")).to_equal(true)
+        val catalog = builder.build().unwrap()
+        var session = default_language_session_v1(catalog)
+
+        step("Unclosed region brace -> Incomplete, never Complete")
+        val unclosed_src = "val q = db{ SELECT id FROM users"
+        val unclosed_snap = LanguageSnapshotV1.for_source("file:///u.spl", "u.spl", 1, unclosed_src, 10, 1, 1, "overlay", "")
+        val unclosed_res = session.analyze_document(unclosed_snap, unclosed_src)
+        expect(unclosed_res.completeness).to_equal(AnalysisCompletenessV1.Incomplete)
+        expect(unclosed_res.is_authoritative_success()).to_equal(false)
+        expect(unclosed_res.diagnostics.len()).to_be_greater_than(0)
+        val unclosed_toks = session.semantic_tokens_for(unclosed_snap, unclosed_src)
+        expect(unclosed_toks.completeness).to_equal(AnalysisCompletenessV1.Partial)
+        expect(unclosed_toks.handled_by_domain).to_equal(true)
+        expect(unclosed_toks.diagnostic != "").to_equal(true)
+
+        step("Unterminated SQL string -> Incomplete with E1601 diagnostic")
+        val bad_sql_src = "val q = db{ SELECT 'unclosed FROM users }"
+        val bad_sql_snap = LanguageSnapshotV1.for_source("file:///b.spl", "b.spl", 1, bad_sql_src, 10, 1, 1, "overlay", "")
+        val bad_sql_res = session.analyze_document(bad_sql_snap, bad_sql_src)
+        expect(bad_sql_res.completeness).to_equal(AnalysisCompletenessV1.Incomplete)
+        expect(bad_sql_res.is_authoritative_success()).to_equal(false)
+        expect(bad_sql_res.diagnostics[0].message).to_contain("unterminated string literal")
+
+        step("Missing provider -> Unavailable, never Complete")
+        val missing_src = "val g = ghost{{ anything }}"
+        val missing_snap = LanguageSnapshotV1.for_source("file:///m.spl", "m.spl", 1, missing_src, 10, 1, 1, "overlay", "")
+        val missing_res = session.analyze_document(missing_snap, missing_src)
+        expect(missing_res.completeness).to_equal(AnalysisCompletenessV1.Unavailable)
+        expect(missing_res.is_authoritative_success()).to_equal(false)
+        expect(missing_res.diagnostics[0].code).to_equal("E1603")
+
+        step("Broken Simple delimiter -> Incomplete, never Complete")
+        val broken_simple = "val x = (1 + 2"
+        val broken_snap = LanguageSnapshotV1.for_source("file:///s.spl", "s.spl", 1, broken_simple, 10, 1, 1, "overlay", "")
+        val broken_res = session.analyze_document(broken_snap, broken_simple)
+        expect(broken_res.completeness).to_equal(AnalysisCompletenessV1.Incomplete)
+        expect(broken_res.is_authoritative_success()).to_equal(false)
+
+    it "maps UTF-16 surrogate pairs and CRLF offsets accurately across embedded regions":
+        # '𐐷' is 4 UTF-8 bytes and 2 UTF-16 code units.
+        val src = "val s = \"𐐷\"\r\nval q = sql{ SELECT id FROM users }\r\n"
+        val idx = SourcePositionIndexV1.from_source(src)
+        val regions = scan_domain_regions_v1(SessionBlockCatalog.empty(1), default_language_registry_v1(), "u.spl", src)
+        expect(regions.len()).to_equal(1)
+        val r = regions[0]
+        expect(r.line).to_equal(2)
+        # On line 2 ("val q = sql{ SELECT id FROM users }"), "SELECT" starts at payload offset 1 -> char col 13.
+        val (sl, sc) = idx.region_local_offset_to_lsp_pos(r, 1)
+        expect(sl).to_equal(1)
+        expect(sc).to_equal(13)
+        val back = idx.lsp_pos_to_region_local_offset(r, sl, sc)
+        expect(back).to_equal(1)
+        # On line 1, byte offset right after closing quote of "𐐷" is 13 bytes -> 11 UTF-16 units (8 ASCII + 1 quote + 2 surrogates + 1 quote = 12? Let's verify exact count: 'val s = "' is 9 bytes/units, '𐐷' is 4 bytes / 2 UTF-16 units -> byte 13 = UTF-16 unit 11).
+        val (l0, u16_col) = idx.byte_offset_to_lsp_pos(13)
+        expect(l0).to_equal(0)
+        expect(u16_col).to_equal(11)
+
+    it "tracks immutable snapshot generations, bounded cache eviction, and passive extract preview":
+        var session = LanguageServiceSessionV1.create(SessionBlockCatalog.empty(1), default_language_registry_v1(), 2)
+        val s1 = "val q = sql{ SELECT id FROM users WHERE age >= :min_age }\n"
+        val snap1 = LanguageSnapshotV1.for_source("file:///a.spl", "a.spl", 1, s1, 1, 1, 1, "overlay", "")
+        var r1 = session.analyze_document(snap1, s1)
+        expect(r1.from_cache).to_equal(false)
+        r1.diagnostics.push(LanguageDiagnosticV1(
+            file: "a.spl", line: 1, col: 1, end_line: 1, end_col: 1,
+            severity: 1, code: "E9999", message: "mutated caller copy",
+            source: "test", domain_id: "", region_alias: ""
+        ))
+        r1.dependencies.push("mutated.sql")
+        var r1_cached = session.analyze_document(snap1, s1)
+        expect(r1_cached.from_cache).to_equal(true)
+        expect(r1_cached.diagnostics.len()).to_equal(0)
+        expect(r1_cached.dependencies.len()).to_equal(0)
+        r1_cached.diagnostics.push(LanguageDiagnosticV1(
+            file: "a.spl", line: 1, col: 1, end_line: 1, end_col: 1,
+            severity: 1, code: "E9998", message: "mutated cache hit copy",
+            source: "test", domain_id: "", region_alias: ""
+        ))
+        val r1_third = session.analyze_document(snap1, s1)
+        expect(r1_third.diagnostics.len()).to_equal(0)
+        expect(session.cache_hit_count()).to_equal(2)
+
+        step("Verify extract preview extracts payload and parameters passively")
+        val preview = session.extract_region_preview(snap1, s1, 0, 15, "queries/adults.sql")
+        expect(preview.applicable).to_equal(true)
+        expect(preview.completeness).to_equal(AnalysisCompletenessV1.Complete)
+        expect(preview.required_params).to_equal([":min_age"])
+        expect(preview.extracted_content).to_contain("SELECT id FROM users")
+        expect(preview.replacement_text).to_contain("queries/adults.sql")
+
+        step("Verify bounded cache respects max_cache_entries = 2")
+        val snap2 = LanguageSnapshotV1.for_source("file:///b.spl", "b.spl", 1, s1, 1, 1, 1, "overlay", "")
+        val snap3 = LanguageSnapshotV1.for_source("file:///c.spl", "c.spl", 1, s1, 1, 1, 1, "overlay", "")
+        val _ = session.analyze_document(snap2, s1)
+        val _ = session.analyze_document(snap3, s1)
+        expect(session.cache_len()).to_equal(2)
+
+        step("Catalog bump advances catalog_generation and clears stale cache")
+        session.set_catalog(SessionBlockCatalog.empty(2))
+        val (cat_gen, _prov_gen) = session.generations()
+        expect(cat_gen).to_equal(2)
+        expect(session.cache_len()).to_equal(0)
+
+    it "uses shared region_kinds header matcher without hardcoded subset":
+        expect(match_region_header_kind_v1("sql{ SELECT 1 }")).to_equal("sql")
+        expect(match_region_header_kind_v1("arch{ layer 10 }")).to_equal("arch")
+        expect(match_region_header_kind_v1("schemaBlock")).to_equal("schema")
+        expect(match_region_header_kind_v1("val schema = 1")).to_equal("")

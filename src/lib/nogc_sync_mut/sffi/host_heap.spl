@@ -1,0 +1,161 @@
+# Narrow hosted heap-counter ABI. Every symbol here is defined by the core-C
+# runtime, so the compiler closure can import them without linking the
+# `sffi.host` hub and its hosted-only externs.
+use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_free}
+
+@unsafe(reason: "raw runtime ABI for rt_heap_alloc_count", capabilities: [ffi])
+extern fn rt_heap_alloc_count() -> i64
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in heap_alloc_count", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn heap_alloc_count() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_heap_alloc_count()
+
+@unsafe(reason: "raw runtime ABI for rt_heap_array_capacity_bytes", capabilities: [ffi])
+extern fn rt_heap_array_capacity_bytes() -> i64
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in heap_array_capacity_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn heap_array_capacity_bytes() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_heap_array_capacity_bytes()
+
+@unsafe(reason: "raw runtime ABI for rt_array_free; frees the array's buffer", capabilities: [ffi])
+extern fn rt_array_free<T>(array: [T])
+
+@unsafe(reason: "frees the array buffer now; the caller must be its only holder or every other holder dangles", capabilities: [ffi])
+fn heap_release_sole_u32_array(pixels: [u32]):
+    """Give back a `[u32]` the caller holds as its ONLY holder.
+
+    Compiled lanes free the buffer now; the seed JIT otherwise never frees an
+    array that was passed to a call or stored in a struct
+    (doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md). The
+    interpreter owns its arrays by value and ignores the call.
+
+    The caller proves sole ownership AT THE CALL SITE: the array is a fresh
+    local that no callee kept, or a frame this caller received as its owner
+    and never stored. Any later read of the array, or of another holder of
+    it, is a use after free (`SIMPLE_ARRAY_FREE_QUARANTINE=1` turns such a
+    read into a crash). Empty arrays are left alone.
+
+    Never call it inside an open transient scope: `rt_array_free` does not
+    remove the array from that scope, so the scope exit would free it again.
+    """
+    if pixels.len() == 0:
+        return
+    unsafe(capabilities: [ffi]):
+        rt_array_free(pixels)
+
+@unsafe(reason: "frees the array buffer now; the caller must be its only holder or every other holder dangles", capabilities: [ffi])
+@representation_boundary(kind: "ffi", reason: "frees a sole-held [u8] buffer through rt_array_free", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn heap_release_sole_u8_array(bytes: [u8]):
+    """`[u8]` twin of `heap_release_sole_u32_array`, with the same contract:
+    the caller is the array's only holder, never reads it again, and is not
+    inside an open transient scope. Empty arrays are left alone."""
+    if bytes.len() == 0:
+        return
+    unsafe(capabilities: [ffi]):
+        rt_array_free(bytes)
+
+@unsafe(reason: "frees the array buffer now; the caller must be its only holder or every other holder dangles", capabilities: [ffi])
+@representation_boundary(kind: "ffi", reason: "frees a sole-held generic primitive array buffer through rt_array_free", capabilities: ["ffi"])
+fn heap_release_sole_array<T>(array: [T]):
+    """Release a sole-owner primitive array after its final read.
+
+    The same ownership contract as `heap_release_sole_u32_array`, for scratch
+    whose element type is not `u32`. The interpreter ignores the call.
+    """
+    if array.len() == 0:
+        return
+    unsafe(capabilities: [ffi]):
+        rt_array_free(array)
+
+@unsafe(reason: "raw runtime ABI for the incremental SHA-256 (Rust lane and runtime_native.c)", capabilities: [ffi])
+extern fn rt_sha256_new() -> i64
+@unsafe(reason: "raw runtime ABI for the incremental SHA-256 (Rust lane and runtime_native.c)", capabilities: [ffi])
+extern fn rt_sha256_write(hasher: i64, data: [u8], len: i64)
+@unsafe(reason: "raw runtime ABI for the incremental SHA-256 (Rust lane and runtime_native.c)", capabilities: [ffi])
+extern fn rt_sha256_finish(hasher: i64) -> text
+
+# Incremental SHA-256 over the runtime: an i64 handle, write hashes the first
+# len bytes of a [u8], finish returns lowercase hex and consumes the handle.
+@representation_boundary(kind: "ffi", reason: "incremental runtime SHA-256 handle", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn runtime_sha256_new() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_sha256_new()
+
+@representation_boundary(kind: "ffi", reason: "incremental runtime SHA-256 write of the first len bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn runtime_sha256_write(hasher: i64, data: [u8], len: i64):
+    unsafe(capabilities: [ffi]):
+        rt_sha256_write(hasher, data, len)
+
+@representation_boundary(kind: "ffi", reason: "incremental runtime SHA-256 lowercase hex digest; consumes the handle", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn runtime_sha256_finish(hasher: i64) -> text:
+    unsafe(capabilities: [ffi]):
+        rt_sha256_finish(hasher)
+
+@unsafe(reason: "raw runtime ABI for rt_is_interpreter_runtime", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+
+fn _is_pure_hir_interpreter() -> bool:
+    var probe: i64 = 0
+    var probe_nil = false
+    unsafe(capabilities: [ffi]):
+        probe = atomic_int_new(0)
+        if probe == nil:
+            probe_nil = true
+    if probe_nil:
+        return true
+    val is_pure_hir = probe >= 2097152 and probe < 3145728
+    if probe != 0:
+        atomic_int_free(probe)
+    is_pure_hir
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in heap_arrays_owned_by_value", capabilities: ["ffi"])
+fn heap_arrays_owned_by_value() -> bool:
+    """True on the interpreter, which owns every array by value: a bind is
+    already a private copy and nothing needs releasing. False on compiled
+    lanes, where arrays are shared heap objects."""
+    if _is_pure_hir_interpreter():
+        return true
+    unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in is_interpreter_runtime", capabilities: ["ffi"])
+@always_inline
+fn is_interpreter_runtime() -> bool:
+    """True on the tree-walking interpreter, false on compiled native/JIT lanes."""
+    if _is_pure_hir_interpreter():
+        return true
+    unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+
+@unsafe(reason: "raw runtime ABI for rt_heap_aux_live_bytes", capabilities: [ffi])
+extern fn rt_heap_aux_live_bytes() -> i64
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in heap_aux_live_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn heap_aux_live_bytes() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_heap_aux_live_bytes()
+
+@unsafe(reason: "raw runtime ABI for rt_heap_live_bytes", capabilities: [ffi])
+extern fn rt_heap_live_bytes() -> i64
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in heap_live_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn heap_live_bytes() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_heap_live_bytes()
+
+@unsafe(reason: "raw runtime ABI for rt_heap_registry_count", capabilities: [ffi])
+extern fn rt_heap_registry_count() -> i64
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in heap_registry_count", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn heap_registry_count() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_heap_registry_count()
+
+export heap_alloc_count, heap_array_capacity_bytes, heap_aux_live_bytes, heap_live_bytes, heap_registry_count, heap_arrays_owned_by_value, heap_release_sole_array, heap_release_sole_u32_array, heap_release_sole_u8_array, runtime_sha256_finish, runtime_sha256_new, runtime_sha256_write, is_interpreter_runtime, rt_heap_alloc_count, rt_heap_array_capacity_bytes, rt_heap_aux_live_bytes, rt_heap_live_bytes, rt_heap_registry_count

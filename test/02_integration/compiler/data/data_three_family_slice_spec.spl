@@ -1,0 +1,114 @@
+"""
+## Purpose and audience
+Three-family vertical slice tying node attributes (`AttrI64StoreV1` / placement),
+physical AoS/SoA storage layouts (`StorageLayoutPlanV1`), adaptive collections
+(`AdaptiveTextSet` + `collection_plan_select`), XRay per-worker `sprof-v2`
+observation ingestion, and unified SDN/text `ResolvedDataPolicyV1` explanations.
+Category: Integration / Data Policy.
+"""
+# @cover src/compiler/35.semantics/perf/data_policy_explain.spl
+# @req REQ-ATTR-01 REQ-LAY-07 REQ-COL-01 REQ-XR-11
+
+use std.spec.*
+use compiler.common.data.attribute_schema_v1.{
+    attr_placement_from_token_v1, attr_i64_store_v1
+}
+use compiler.common.data.data_schema_contracts.{
+    DataPolicyKindV1, DataPolicyChoiceV1, DataDeclOriginV1, data_decl_provenance_v1
+}
+use std.common.structural.storage_layout.storage_layout_contracts.{
+    StorageConversionPolicy, StorageLayoutKind, storage_layout_plan_v1
+}
+use compiler.mir_opt.collection_plan_selection.{
+    CollectionPlanAlgorithm, collection_plan_select, collection_plan_unproven_facts
+}
+use compiler.mir_opt.collection_plan_explain.{collection_plan_explain_sdn}
+use compiler.semantics.perf.resolved_data_policy.{
+    resolved_data_policy_layout_v1, resolved_data_policy_collection_v1
+}
+use compiler.semantics.perf.data_policy_explain.{
+    data_policy_explain_sdn_v1, data_policy_explain_text_v1, data_three_family_explain_sdn_v1
+}
+use std.common.plugin.aspect_params.{AspectParamsV1}
+use std.common.trace.observer_contract_v1.*
+use std.common.trace.data.data_observation_contracts.*
+use std.common.trace.data.data_observation_aggregator_v1.*
+use std.nogc_sync_mut.trace.xray_data_profiling_v1.{
+    XrayDataProfilingV1, xray_merge_worker_drains_v1, xray_export_sprof_data_lines_v1
+}
+use app.optimize.sprof_collection_profile.{sprof_ingest_data_observations_to_collection_metrics}
+
+fn _slice_digest() -> text:
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+describe "unified three-family data policy vertical slice":
+    it "traces one profile and schema across attributes, SoA layout, and adaptive collection explain":
+        # @req REQ-ATTR-01 REQ-LAY-07 REQ-COL-01 REQ-XR-11
+        step("Family 1: record node attribute counts in a sparse hash store")
+        val sparse_place = attr_placement_from_token_v1("sparse_hash").unwrap()
+        var attr_store = attr_i64_store_v1("weight", sparse_place).unwrap()
+        attr_store.set(4, 17)
+        attr_store.set(9, 42)
+        expect(attr_store.get(9).unwrap()).to_equal(42)
+
+        step("Observe collection lookups through XRay and ingest via sprof-v2 ext;data_minor=1")
+        val manifest = DataSiteManifestV1(module_instance: 5, manifest_incarnation: 1, sites: [
+            DataSiteV1(site_id: 301, kind: DataObservationKindV1.CollectionOp, schema_index: 1, attr_ordinal: 0, op: DataCollectionOpV1.Lookup)
+        ])
+        val cfg = TraceConfigV1(instrumentation: TraceInstrumentationV1.Dynamic, backend: TraceBackendV1.Simple,
+            consistency: TraceConsistencyV1.RawEdges, patch_mode: TracePatchModeV1.Quiescent,
+            abi_profile: "", event_mask: 7, buffer_bytes: 4096, max_contexts: 4, max_depth: 8,
+            max_resident_generations: 2)
+        val sel = TraceSelectionV1(manifest_incarnation: 1, sites: [TraceSiteV1(module_instance: 5, site_id: 301)])
+        var agg = DataObservationAggregatorV1.create(manifest).unwrap()
+        agg.prepare(cfg, sel).unwrap()
+        agg.start(3).unwrap()
+        agg.record(301, 512u64)
+        val policy = XrayDataProfilingV1.from_aspect(AspectParamsV1.defaults())
+        val merged = xray_merge_worker_drains_v1(policy, [agg.drain().unwrap()]).unwrap()
+        val sprof_text = xray_export_sprof_data_lines_v1("three_family_mod", "hot", merged.records).unwrap()
+        val metrics = sprof_ingest_data_observations_to_collection_metrics(sprof_text, "x86_64-v3")
+        expect(metrics.len()).to_equal(1)
+
+        step("Family 2 & 3: build layout and collection policies and emit unified SDN + text explain")
+        val prov = data_decl_provenance_v1(DataDeclOriginV1.Sdn, "config/data_policy.sdn", 10, "slice")
+        val layout_plan = storage_layout_plan_v1(801, StorageLayoutKind.SoA, 1, 8, false,
+            StorageConversionPolicy.Cached, "slice-layout-h", "soa-rule")
+        val layout_choice = DataPolicyChoiceV1(kind: DataPolicyKindV1.Layout, choice: "soa",
+            from_default: false, provenances: [prov])
+        val resolved_layout = resolved_data_policy_layout_v1("RecordTable", _slice_digest(),
+            layout_choice, layout_plan).unwrap()
+
+        var facts = collection_plan_unproven_facts()
+        facts.collection_kind = "set"
+        facts.equality_pure = true
+        facts.duplicate_semantics_preserved = true
+        facts.order_insensitive = true
+        facts.mutation_epoch_stable = true
+        facts.key_hashable = true
+        facts.target_has_hash = true
+        facts.p0_correctness_ready = true
+        facts.profile_admitted = true
+        facts.profile_size_p95 = 100
+        facts.profile_lookups_p95 = metrics[0].value
+        facts.memory_budget_bytes = 64
+        facts.linear_extra_memory_bytes = 0
+        facts.hash_extra_memory_bytes = 64
+        val decision = collection_plan_select(facts)
+        expect(decision.selected).to_equal(CollectionPlanAlgorithm.Hash)
+
+        val col_choice = DataPolicyChoiceV1(kind: DataPolicyKindV1.Collection, choice: "auto",
+            from_default: false, provenances: [prov])
+        val resolved_col = resolved_data_policy_collection_v1("HotIndex", _slice_digest(),
+            col_choice, decision).unwrap()
+
+        val plan_sdn = collection_plan_explain_sdn("ast://slice/HotIndex#1", "x86_64-v3", facts, decision)
+        val layout_text = data_policy_explain_text_v1(resolved_layout)
+        val col_sdn = data_policy_explain_sdn_v1(resolved_col)
+        val combined = data_three_family_explain_sdn_v1("weight:sparse_hash", resolved_layout, resolved_col)
+
+        expect(plan_sdn).to_contain("selected: \"hash\"")
+        expect(layout_text).to_contain("selected=soa")
+        expect(col_sdn).to_contain("policy_kind: \"collection\"")
+        expect(combined).to_contain("layout_selected: \"soa\"")
+        expect(combined).to_contain("collection_selected: \"hash\"")

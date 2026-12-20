@@ -1,0 +1,67 @@
+"""Exercise owned Arrow input through the existing ready U32 scan."""
+use app.io.mod.{file_read_regular_no_follow_bounded_bytes}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTakeDisposition}
+use std.common.processing.arrow_record_batch.{processing_arrow_read_u32_field, processing_arrow_selection_tile_ir}
+use std.common.processing.arrow_snapshot_packet.{processing_arrow_decode_snapshot}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.declared_u32_column.{ProcessingDeclaredU32Range}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.dataframe_u32_scan.{processing_submit_u32_record_scan_ready}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{processing_ready_direct_v1}
+use test.helpers.processing_arrow_selection_cutback_fixture.{processing_fixture_arrow_selection_cutback}
+
+struct ImportedRow:
+    ordinal: i64
+    key: u32
+    weight_bits: u16
+
+fn main() -> i64:
+    val absent = file_read_regular_no_follow_bounded_bytes("masked.asc1", 4096).unwrap()
+    val masked_batch = processing_arrow_decode_snapshot(absent).unwrap()
+    val optional = processing_arrow_read_u32_field(masked_batch, "key").unwrap()
+    if optional.values != [1u32, 0u32, 1u32] or optional.present != [true, false, true]:
+        return 1
+    if processing_arrow_selection_tile_ir(masked_batch, "key", "weight", 0u32, 1u32, [16384u16], false).unwrap_err() !=
+            "arrow-record-nullable-field:key":
+        return 2
+
+    var packet = file_read_regular_no_follow_bounded_bytes("original.asc1", 4096).unwrap()
+    val normalized = processing_fixture_arrow_selection_cutback(packet).unwrap()
+    val batch = processing_arrow_decode_snapshot(packet).unwrap()
+    val keys = processing_arrow_read_u32_field(batch, "key").unwrap()
+    if keys.present != [true, true, true] or keys.values != normalized.scan.values:
+        return 3
+    val first: i64 = 9000000000
+    var rows: [ImportedRow] = []
+    for i in 0..batch.length:
+        rows.push(ImportedRow(ordinal: first + i, key: keys.values[i], weight_bits: normalized.left[i]))
+
+    val session = SosixCapabilityRef(slot: 2u32, generation: 1u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 11u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    val descriptor = ProcessingDeclaredU32Range(schema: "FixtureImportedArrow", member: "key", minimum: 1u32, maximum: 1u32)
+    var stage = processing_submit_u32_record_scan_ready(scope.operations, first, rows, keys.values, descriptor).unwrap()
+    packet[47] = 2u8
+    rows[0] = ImportedRow(ordinal: 0, key: 4u32, weight_bits: 0u16)
+    if processing_fixture_arrow_selection_cutback(packet).unwrap_err() != "fixture-arrow-selection-packet-digest":
+        return 4
+    match stage.take_records_with_disposition():
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: return 5
+    match stage.observe().unwrap():
+        case ProcessingObservation.Terminal(_): pass
+        case _: return 6
+    val gathered = stage.take_records().unwrap()
+    if gathered.selection.rows != [first, first + 2] or gathered.selection.origin != ProcessingBackendOrigin.Host:
+        return 7
+    if gathered.records.len() != 2 or gathered.records[0].ordinal != first or gathered.records[1].ordinal != first + 2:
+        return 8
+    if gathered.records[0].key != 1u32 or gathered.records[1].key != 1u32 or
+            gathered.records[0].weight_bits != 0x4000u16 or gathered.records[1].weight_bits != 0x4200u16:
+        return 9
+    if stage.take_records().is_ok() or not stage.shutdown() or not scope.revoke() or not owner.shutdown():
+        return 10
+    print("PASS Arrow bounded snapshot and validity checks through the CPU ready U32 scan")
+    0

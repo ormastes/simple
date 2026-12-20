@@ -1,0 +1,187 @@
+# GNU .eh_frame_hdr construction for the internal ELF linker.
+#
+# The admitted compiler corpus uses DWARF32 CIEs with augmentation "zR" and
+# DW_EH_PE_pcrel|DW_EH_PE_sdata4 (0x1b). Unsupported encodings fail closed.
+
+use compiler.backend.linker.elf_writer.{write_u32_le}
+use std.string_core.{char_from_code}
+
+struct ElfEhFrameEntry:
+    pc: i64
+    fde: i64
+
+fn _eh_u32(b: [u8], off: i64) -> Result<i64, text>:
+    if off < 0 or off + 4 > b.len():
+        return Err("truncated .eh_frame word at {off}")
+    Ok(((b[off] as i64) & 0xff) | (((b[off + 1] as i64) & 0xff) << 8) |
+        (((b[off + 2] as i64) & 0xff) << 16) | (((b[off + 3] as i64) & 0xff) << 24))
+
+fn _eh_s32(v: i64) -> i64:
+    if v >= 0x80000000:
+        return v - 0x100000000
+    v
+
+fn _eh_s32_fits(v: i64) -> bool:
+    v >= -0x80000000 and v <= 0x7fffffff
+
+fn _eh_uleb_end(b: [u8], off: i64) -> Result<i64, text>:
+    var i = off
+    var n: i64 = 0
+    while i < b.len() and n < 10:
+        val byte = b[i] as i64
+        i = i + 1
+        if byte & 0x80 == 0:
+            return Ok(i)
+        n = n + 1
+    Err("invalid LEB128 in .eh_frame")
+
+fn _eh_cie_encoding(b: [u8], cie: i64) -> Result<i64, text>:
+    val length = _eh_u32(b, cie)?
+    val end = cie + 4 + length
+    if length < 12 or end > b.len() or _eh_u32(b, cie + 4)? != 0:
+        return Err("invalid CIE at .eh_frame+{cie}")
+    if b[cie + 8] != 1 and b[cie + 8] != 3:   # v3 differs only in a ULEB return register
+        return Err("UnsupportedFeature: .eh_frame CIE version {b[cie + 8]}")
+    var p = cie + 9
+    var augmentation = ""
+    while p < end and b[p] != 0:
+        augmentation = augmentation + char_from_code(b[p] as i64)
+        p = p + 1
+    if p >= end:
+        return Err("unterminated CIE augmentation at .eh_frame+{cie}")
+    p = p + 1
+    p = _eh_uleb_end(b, p)?       # code alignment
+    p = _eh_uleb_end(b, p)?       # signed data alignment has the same terminator rule
+    p = _eh_uleb_end(b, p)?       # return register
+    # z[P][L]R in any order after 'z' (glibc's crt objects carry zPLR)
+    if augmentation.len() < 2 or not augmentation.starts_with("z"):
+        return Err("UnsupportedFeature: .eh_frame CIE augmentation '{augmentation}'")
+    p = _eh_uleb_end(b, p)?       # augmentation data length
+    var encoding: i64 = -1
+    var k: i64 = 1
+    while k < augmentation.len():
+        val c = augmentation[k:k + 1]
+        if p >= end:
+            return Err("invalid {augmentation} augmentation data at .eh_frame+{cie}")
+        if c == "R":
+            encoding = b[p] as i64
+            p = p + 1
+        else if c == "L":
+            p = p + 1
+        else if c == "P":
+            val pe = (b[p] as i64) & 0x0f
+            p = p + 1
+            if pe == 1: p = _eh_uleb_end(b, p)?
+            else if pe == 2 or pe == 0x0a: p = p + 2
+            else if pe == 3 or pe == 0x0b: p = p + 4
+            else if pe == 0 or pe == 4 or pe == 0x0c: p = p + 8
+            else: return Err("UnsupportedFeature: .eh_frame personality encoding {pe}")
+        else:
+            return Err("UnsupportedFeature: .eh_frame CIE augmentation '{augmentation}'")
+        k = k + 1
+    if encoding < 0:
+        return Err("UnsupportedFeature: .eh_frame CIE augmentation '{augmentation}' has no R")
+    if encoding != 0x1b:
+        return Err("UnsupportedFeature: .eh_frame FDE encoding {encoding}; expected pcrel sdata4")
+    Ok(encoding)
+
+fn elf_eh_frame_fde_count(b: [u8]) -> Result<i64, text>:
+    var count: i64 = 0
+    var off: i64 = 0
+    while off + 4 <= b.len():
+        val length = _eh_u32(b, off)?
+        if length == 0:
+            off = off + 4
+            continue
+        if length == 0xffffffff:
+            return Err("UnsupportedFeature: DWARF64 .eh_frame record")
+        if length < 4 or off + 4 + length > b.len():
+            return Err("truncated .eh_frame record at {off}")
+        if _eh_u32(b, off + 4)? != 0:
+            count = count + 1
+        off = off + 4 + length
+    if off != b.len():
+        return Err("trailing bytes in .eh_frame")
+    Ok(count)
+
+fn _eh_sort_entries(entries: [ElfEhFrameEntry]) -> [ElfEhFrameEntry]:
+    val n = entries.len()
+    if n <= 1:
+        return entries
+    var cur = entries
+    var width: i64 = 1
+    while width < n:
+        var next: [ElfEhFrameEntry] = []
+        var lo: i64 = 0
+        while lo < n:
+            var mid = lo + width
+            if mid > n:
+                mid = n
+            var hi = lo + width + width
+            if hi > n:
+                hi = n
+            var i = lo
+            var j = mid
+            while i < mid and j < hi:
+                if cur[j].pc < cur[i].pc:
+                    next.push(cur[j])
+                    j = j + 1
+                else:
+                    next.push(cur[i])
+                    i = i + 1
+            while i < mid:
+                next.push(cur[i])
+                i = i + 1
+            while j < hi:
+                next.push(cur[j])
+                j = j + 1
+            lo = hi
+        cur = next
+        width = width + width
+    cur
+
+fn elf_build_eh_frame_hdr(b: [u8], eh_addr: i64, hdr_addr: i64) -> Result<[i64], text>:
+    var entries: [ElfEhFrameEntry] = []
+    var needs_sort = false
+    var checked_cies: {i64: bool} = {}
+    var off: i64 = 0
+    while off + 4 <= b.len():
+        val length = _eh_u32(b, off)?
+        if length == 0:
+            off = off + 4
+            continue
+        if length == 0xffffffff or length < 4 or off + 4 + length > b.len():
+            return Err("unsupported or truncated .eh_frame record at {off}")
+        val id = _eh_u32(b, off + 4)?
+        if id != 0:
+            val cie = off + 4 - id
+            if not checked_cies.has(cie):
+                _eh_cie_encoding(b, cie)?
+                checked_cies[cie] = true
+            val field = off + 8
+            val pc = eh_addr + field + _eh_s32(_eh_u32(b, field)?)
+            val entry = ElfEhFrameEntry(pc: pc, fde: eh_addr + off)
+            # FDEs follow output order, so they almost always arrive sorted:
+            # append in place and sort once at the end in O(F log F) only if out-of-order.
+            if entries.len() > 0 and entries[entries.len() - 1].pc > pc:
+                needs_sort = true
+            entries.push(entry)
+        off = off + 4 + length
+    if needs_sort:
+        entries = _eh_sort_entries(entries)
+    var out: [i64] = [1, 0x1b, 0x03, 0x3b]
+    val eh_delta = eh_addr - (hdr_addr + 4)
+    if not _eh_s32_fits(eh_delta):
+        return Err(".eh_frame is out of pcrel-sdata4 range from .eh_frame_hdr")
+    out = write_u32_le(out, eh_delta)
+    out = write_u32_le(out, entries.len())
+    for e in entries:
+        val pc_delta = e.pc - hdr_addr
+        val fde_delta = e.fde - hdr_addr
+        if not _eh_s32_fits(pc_delta) or not _eh_s32_fits(fde_delta):
+            return Err("FDE is out of datarel-sdata4 range from .eh_frame_hdr")
+        out = write_u32_le(out, pc_delta)
+        out = write_u32_le(out, fde_delta)
+    Ok(out)
+
+export elf_eh_frame_fde_count, elf_build_eh_frame_hdr

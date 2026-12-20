@@ -1,0 +1,41 @@
+use std.spec.*
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult}
+use std.nogc_sync_mut.io.process_completion.{ProcessCompletionV1}
+use app.test_runner.nogc_sync_mut.test_runner_execute.{attach_test_scope_metrics}
+
+describe "Child result scope accounting":
+    fn parsed_result() -> TestFileResult:
+        val done = ProcessCompletionV1(pid: 41, process_generation: 2, exit_code: 0,
+            signal_number: 0, tree_reaped: true, timed_out: false, cancelled: false,
+            stdout_digest: "", stderr_digest: "", transport_execution_digest: "child")
+        TestFileResult(path: "test/02_integration/probe_spec.spl", passed: 1, failed: 0,
+            skipped: 0, pending: 0, duration_ms: 17, setup_ms: 3,
+            error: "", timed_out: false, cached: false, process_completion: Some(done),
+            trace_case_events_sdn: "event payload", mcdc_evidence_v1: "coverage payload")
+
+    it "preserves parsed evidence while adding resource metrics":
+        val raw = parsed_result()
+        val result = attach_test_scope_metrics(raw, None, "ok", raw.path, "probe", 0, 14, None)
+        expect(result.trace_case_events_sdn).to_equal(raw.trace_case_events_sdn)
+        expect(result.mcdc_evidence_v1).to_equal(raw.mcdc_evidence_v1)
+        expect(result.process_completion).to_equal(raw.process_completion)
+        expect(result.setup_ms).to_equal(3)
+        expect(result.execution_ms).to_equal(14)
+        expect(result.resource_class).to_equal("integration")
+        expect(result.cohort_id).to_equal("probe")
+        expect(raw.execution_ms).to_equal(0)
+
+    it "attaches the scoped child completion when the parsed summary lacks it":
+        val raw = parsed_result()
+        var summary = raw
+        summary.process_completion = None
+        val result = attach_test_scope_metrics(summary, None, "ok", raw.path, "probe", 0, 14, raw.process_completion)
+        expect(result.process_completion.unwrap().pid).to_equal(41)
+
+    it "uses the scoped process identity over an older completion record":
+        val raw = parsed_result()
+        var current = raw.process_completion.unwrap()
+        current.pid = 92
+        val result = attach_test_scope_metrics(raw, None, "ok", raw.path, "probe", 0, 14, Some(current))
+        expect(result.process_completion.unwrap().pid).to_equal(92)
+        expect(raw.process_completion.unwrap().pid).to_equal(41)

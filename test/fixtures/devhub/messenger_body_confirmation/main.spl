@@ -1,0 +1,43 @@
+# Native diagnostic of production purpose-bound confirmation. No provider call.
+use app.devhub.messenger.config.{MessengerTarget, MessengerPolicy, MessengerApiConfig}
+use app.devhub.messenger.policy.{check_send, messenger_body_digest, SendConfirmReceipt, POLICY_CONFIRMATION_REQUIRED, POLICY_SEND_NOT_ALLOWED, POLICY_READ_ONLY_SOURCE}
+
+fn _target(provider: text) -> MessengerTarget:
+    val policy = MessengerPolicy(current_identity: "fixture", visibility_model: "member_rooms",
+        allow_export: false, allow_remote_send: true, send_room_allowlist: "room_a",
+        expose_message_body_to_agents: false, allow_mark_read: false, allow_live_presence: false,
+        allow_cache_plaintext: false, max_read_batch: 16, max_attachment_bytes: 1024)
+    MessengerTarget(name: "fixture", read_provider: provider, send_provider: "api", send_enabled: true,
+        source_kind: "fixture", schema_profile_name: "", content_pipeline: "", cache_mode: "none", sync_policy: "manual",
+        db: nil, api: Some(MessengerApiConfig.empty()), schema: nil, policy: policy)
+
+fn main() -> i64:
+    val body = "hi\n안녕"
+    val digest = messenger_body_digest(body)
+    if digest != "sha256:a8e778e5e18427ca513fdf529001de45dc148a1bbcc9ce9b1a1d01973724f573":
+        print "FAIL UTF-8 SHA-256 vector"
+        return 1
+    if messenger_body_digest("hello world") != "sha256:b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9":
+        print "FAIL SHA-256 vector"
+        return 1
+    val target = _target("api")
+    val receipt = SendConfirmReceipt.create("receipt", "fixture", "room_a", digest, "actor")
+    if not check_send(target, "room_a", body, receipt).permitted:
+        print "FAIL matching confirmation"
+        return 2
+    if check_send(target, "room_a", body + " ", receipt).code != POLICY_CONFIRMATION_REQUIRED:
+        print "FAIL changed message bytes"
+        return 3
+    val legacy = SendConfirmReceipt.create("receipt", "fixture", "room_a", "01234567", "actor")
+    val absent_actor = SendConfirmReceipt.create("receipt", "fixture", "room_a", digest, "")
+    val absent_id = SendConfirmReceipt.create("", "fixture", "room_a", digest, "actor")
+    val denied = SendConfirmReceipt(receipt_id: "receipt", target: "fixture", room: "room_a", body_digest: digest, confirmed_by: "actor", policy_code: POLICY_SEND_NOT_ALLOWED)
+    for invalid in [legacy, absent_actor, absent_id, denied]:
+        if check_send(target, "room_a", body, invalid).code != POLICY_CONFIRMATION_REQUIRED:
+            print "FAIL invalid confirmation"
+            return 4
+    if check_send(_target("sqlite3_database"), "room_a", body, receipt).code != POLICY_READ_ONLY_SOURCE:
+        print "FAIL read-only source precedence"
+        return 5
+    print "PASS messenger confirmation: SHA-256, exact body, structural receipt and read-only precedence; no send"
+    0

@@ -1,0 +1,163 @@
+"""
+## Purpose and audience
+Purpose: Verify TestResultCache.
+Audience: compiler and tooling engineers who maintain this spec.
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines;
+a failing scenario pinpoints the behavior that regressed.
+## Compatibility and limitations
+Covers the pinned behavior only; fixture data is local to this spec.
+Troubleshooting: a red scenario here means the pinned contract changed —
+check verification guidance in the linked design docs before editing oracles.
+# @manual: primary
+REQ-APP-TESTRUNNERNE-001
+doc/01_research/local/REQ-APP-TESTRUNNERNE-001.md
+doc/03_plan/sys_test/REQ-APP-TESTRUNNERNE-001.md
+doc/04_architecture/REQ-APP-TESTRUNNERNE-001.md
+doc/05_design/REQ-APP-TESTRUNNERNE-001.md
+"""
+# @req: REQ-APP-TESTRUNNERNE-001
+
+use std.spec.{describe, it, expect, after_each}
+use std.spec.step
+use app.test_runner_new.test_result_cache.{test_result_cache_new, test_result_cache_load}
+use app.io.mod.{file_write, file_delete, file_exists, dir_create_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+val runner_cache_spec_root = "{TMP_ROOT}/simple_test_result_cache_spec"
+
+fn runner_cache_test_path(name: text) -> text:
+    "{runner_cache_spec_root}/{name}"
+
+fn runner_cache_cleanup():
+    val paths = [
+        runner_cache_test_path("runner_cache.sdn"),
+        runner_cache_test_path("sample_spec.spl"),
+        runner_cache_test_path("dep_a.spl"),
+        runner_cache_test_path("dep_b.spl")
+    ]
+    var i = 0
+    while i < paths.len():
+        if file_exists(paths[i]):
+            file_delete(paths[i])
+        i = i + 1
+
+describe "TestResultCache":
+    # @manual scenario evidence
+    after_each:
+        runner_cache_cleanup()
+
+    it "invalidates cache when dependency content changes without changing size":
+        # @req: REQ-APP-TESTRUNNERNE-001
+        step("Verify: invalidates cache when dependency content changes without changing size")
+        dir_create_all(runner_cache_spec_root)
+        val cache_path = runner_cache_test_path("runner_cache.sdn")
+        val test_path = runner_cache_test_path("sample_spec.spl")
+        val dep_path = runner_cache_test_path("dep_a.spl")
+
+        file_write(test_path, "describe \"sample\":\n    it \"runs\":\n        expect(1).to_equal(1)\n")  # oracle: 1 — named expected value from the requirement
+        file_write(dep_path, "alpha")
+
+        val cache = test_result_cache_new(cache_path)
+        cache.record_result(test_path, [dep_path], 1, 0, 0, 12)
+        cache.save()
+
+        file_write(dep_path, "omega")
+
+        val reloaded = test_result_cache_load(cache_path)
+        val entry = reloaded.check_freshness(test_path, [dep_path])
+
+        expect(entry.result_status).to_equal(-1)  # oracle: -1 — named expected value from the requirement
+
+    it "invalidates cache when dependency set no longer matches recorded dependencies":
+        # @req: REQ-APP-TESTRUNNERNE-001
+        step("Verify: invalidates cache when dependency set no longer matches recorded dependencies")
+        dir_create_all(runner_cache_spec_root)
+        val test_path = runner_cache_test_path("sample_spec.spl")
+        val dep_a = runner_cache_test_path("dep_a.spl")
+        val dep_b = runner_cache_test_path("dep_b.spl")
+
+        file_write(test_path, "describe \"sample\":\n    it \"runs\":\n        expect(1).to_equal(1)\n")  # oracle: 1 — named expected value from the requirement
+        file_write(dep_a, "dep-a")
+        file_write(dep_b, "dep-b")
+
+        val cache = test_result_cache_new(runner_cache_test_path("runner_cache.sdn"))
+        cache.record_result(test_path, [dep_a, dep_b], 1, 0, 0, 12)
+
+        val entry = cache.check_freshness(test_path, [dep_a])
+
+        expect(entry.result_status).to_equal(-1)  # oracle: -1 — named expected value from the requirement
+
+    it "invalidates cache when a tracked dependency is removed":
+        # @req: REQ-APP-TESTRUNNERNE-001
+        step("Verify: invalidates cache when a tracked dependency is removed")
+        dir_create_all(runner_cache_spec_root)
+        val test_path = runner_cache_test_path("sample_spec.spl")
+        val dep_path = runner_cache_test_path("dep_a.spl")
+
+        expect(file_write(test_path, "describe sample")).to_be(true)
+        expect(file_write(dep_path, "dependency")).to_be(true)
+
+        val cache = test_result_cache_new(runner_cache_test_path("runner_cache.sdn"))
+        cache.record_result(test_path, [dep_path], 1, 0, 0, 12)
+        expect(file_delete(dep_path)).to_be(true)
+
+        val entry = cache.check_freshness(test_path, [dep_path])
+
+        expect(entry.result_status).to_equal(-1)  # oracle: -1 — named expected value from the requirement
+
+    it "invalidates cache when the test file itself changes without changing size":
+        # @req: REQ-APP-TESTRUNNERNE-001
+        step("Verify: a same-size rewrite of the spec file within one mtime second is not served from cache")
+        dir_create_all(runner_cache_spec_root)
+        val test_path = runner_cache_test_path("sample_spec.spl")
+        val dep_path = runner_cache_test_path("dep_a.spl")
+
+        expect(file_write(test_path, "describe \"aaaa\"")).to_be(true)
+        expect(file_write(dep_path, "dependency")).to_be(true)
+
+        val cache = test_result_cache_new(runner_cache_test_path("runner_cache.sdn"))
+        cache.record_result(test_path, [dep_path], 1, 0, 0, 12)
+        expect(file_write(test_path, "describe \"bbbb\"")).to_be(true)
+
+        val entry = cache.check_freshness(test_path, [dep_path])
+
+        expect(entry.result_status).to_equal(-1)  # oracle: -1 — stale sentinel
+
+    it "keeps an unchanged entry fresh":
+        # @req: REQ-APP-TESTRUNNERNE-001
+        step("Verify: the content fingerprint does not invalidate an untouched entry")
+        dir_create_all(runner_cache_spec_root)
+        val test_path = runner_cache_test_path("sample_spec.spl")
+        val dep_path = runner_cache_test_path("dep_a.spl")
+
+        expect(file_write(test_path, "describe \"same\"")).to_be(true)
+        expect(file_write(dep_path, "dependency")).to_be(true)
+
+        val cache = test_result_cache_new(runner_cache_test_path("runner_cache.sdn"))
+        cache.record_result(test_path, [dep_path], 1, 0, 0, 12)
+
+        val entry = cache.check_freshness(test_path, [dep_path])
+
+        expect(entry.result_status).to_equal(0)  # oracle: 0 — recorded pass status
+
+    it "invalidates cache when a dependency missing at record time appears":
+        # @req: REQ-APP-TESTRUNNERNE-001
+        step("Verify: an unreadable dependency fingerprint never matches a real digest")
+        dir_create_all(runner_cache_spec_root)
+        val test_path = runner_cache_test_path("sample_spec.spl")
+        val dep_path = runner_cache_test_path("dep_b.spl")
+
+        expect(file_write(test_path, "describe \"late\"")).to_be(true)
+        if file_exists(dep_path):
+            file_delete(dep_path)
+
+        val cache = test_result_cache_new(runner_cache_test_path("runner_cache.sdn"))
+        cache.record_result(test_path, [dep_path], 1, 0, 0, 12)
+        expect(file_write(dep_path, "now present")).to_be(true)
+
+        val entry = cache.check_freshness(test_path, [dep_path])
+
+        expect(entry.result_status).to_equal(-1)  # oracle: -1 — stale sentinel

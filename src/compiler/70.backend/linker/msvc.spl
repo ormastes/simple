@@ -1,0 +1,683 @@
+# MSVC Linker Support (Windows)
+#
+# Integrates with Microsoft Visual C++ linker (link.exe) for Windows builds.
+# Auto-detects Visual Studio installation via vswhere.exe.
+
+use std.nogc_sync_mut.path.{normalize_path, join_path}
+use std.nogc_async_mut.io.env_ops.{host_os}
+use std.io_runtime.{process_run, file_exists, env_get_opt, file_write, dir_list_optional, dir_exists, file_size_raw, time_now_unix_micros, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.backend.io_compat.{backend_tool_on_path}
+use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command}
+use compiler.backend.linker.msvc_response_file.{msvc_response_body}
+use compiler.backend.linker.msvc_sdk_discovery.{msvc_parse_lib_env_paths, msvc_sorted_version_dirs_desc}
+use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_environment_v1}
+use compiler.backend.linker.link_types.{LinkConfig, LinkError, LinkErrorKind}
+
+struct MsvcShellResult:
+    stdout: text
+    stderr: text
+    exit_code: i64
+
+# Windows shell command execution (cmd.exe). Named distinctly from other
+# `shell` helpers in the standard library (e.g. std.io_runtime.shell) to
+# avoid colliding with them in the interpreter's process-wide function
+# table, where identically-named top-level fns silently overwrite each
+# other on load ("last write wins") and previously also caused a bogus
+# `extern fn shell` declared here to shadow ANY same-named local function
+# in ANY module, anywhere in the program (see msvc_shell_naming bug).
+#
+# A quote in the `cmd` string used to be mangled here: the runtime's Windows
+# argv builder (win_cmd_build_line,
+# src/runtime/platform/windows_command_line_private.h) applied
+# CommandLineToArgvW quoting, escaping every embedded `"` as `\"`, which
+# cmd.exe does not honour -- cmd printed "The filename, directory name, or
+# volume label syntax is incorrect" and exited 1 without running anything.
+# FIXED 2026-09-06 at that shared boundary: a cmd.exe `/C <payload>` spawn
+# whose payload contains a quote is now emitted as `cmd /S /C "<payload>"`,
+# which cmd passes through verbatim. Verified on Windows 11 with the real
+# builder + real CreateProcessA; pinned by
+# test/01_unit/runtime/process_run_timeout_provider_source_spec.spl.
+# Still prefer msvc_run_argv below when invoking a tool directly -- no shell
+# means no cmd.exe parsing at all. Note the fix lives in the C runtime, so
+# the Rust bootstrap seed (its own std::process::Command spawn path) still
+# mangles such strings; see the bug record.
+fn msvc_shell(cmd: text) -> MsvcShellResult:
+    val (stdout, stderr, code) = process_run("cmd", ["/C", cmd])
+    MsvcShellResult(stdout: stdout, stderr: stderr, exit_code: code)
+
+# Direct argv invocation of a native tool -- no shell, so no cmd.exe parsing
+# and no quoting ambiguity. CommandLineToArgvW quoting is exactly what
+# link.exe / lld-link (ordinary CRT programs) parse, so this is the correct
+# route for any path that may contain spaces.
+fn msvc_run_argv(exe: text, args: [text]) -> MsvcShellResult:
+    val (stdout, stderr, code) = process_run(exe, args)
+    MsvcShellResult(stdout: stdout, stderr: stderr, exit_code: code)
+
+# Keep the original argv record, but never put an unbounded object list in
+# CreateProcess's 32767-character command line. Retain the response file on
+# success and failure for diagnosis. A failed write must not spawn a linker
+# against stale response-file bytes from an earlier build.
+fn msvc_run_response(output: text, exe: text, args: [text]) -> MsvcShellResult:
+    val response_path = output + ".link.rsp"
+    for arg in args:
+        if arg.contains("\0"):
+            return MsvcShellResult(stdout: "", stderr: "link argument contains NUL", exit_code: -1)
+    if not file_write(response_path, msvc_response_body(args)):
+        return MsvcShellResult(stdout: "", stderr: "cannot write linker response file: {response_path}", exit_code: -1)
+    msvc_run_argv(exe, ["@{response_path}"])
+
+# ===========================================================================
+# Windows Library Names
+# ===========================================================================
+
+# 64 MiB main-thread stack reserve for every MSVC/lld-link image (W51; see build_args).
+val MSVC_DEFAULT_STACK_RESERVE: i64 = 67108864
+
+fn default_windows_libs_with_suffix() -> [text]:
+    ["kernel32.lib", "user32.lib", "ws2_32.lib", "winhttp.lib", "mswsock.lib", "bcrypt.lib", "advapi32.lib", "userenv.lib", "ntdll.lib", "shell32.lib", "ole32.lib", "msvcrt.lib"]
+
+pub fn msvc_strip_unix_rpath_args(extra_args: [text]) -> [text]:
+    """Drop Unix rpath options before they reach an MSVC/COFF linker argv.
+
+    `-rpath` is an ELF/Mach-O runtime-search-path mechanism; MSVC link.exe
+    and lld-link have no such concept. Passed through raw, a bare `-rpath
+    $ORIGIN` pair (two positional args) or `-Wl,-rpath,<dir>` (a single
+    unrecognized token) gets treated as an input file name -- `$ORIGIN` with
+    no extension is guessed as `$ORIGIN.obj`, which does not exist, and
+    link.exe fails LNK1181 ("cannot open input file '$ORIGIN.obj'"). Mirrors
+    native_linking.spl's `native_msvc_extra_args` (same shape, kept local to
+    this module rather than imported, since native_linking.spl imports FROM
+    msvc.spl and not the reverse)."""
+    var result: [text] = []
+    var index = 0
+    while index < extra_args.len():
+        val flag = extra_args[index]
+        if flag == "-rpath":
+            index = index + 1
+            if index < extra_args.len():
+                index = index + 1
+        elif flag.starts_with("-Wl,-rpath,"):
+            index = index + 1
+        elif flag == "-flto" or flag == "-flto=thin" or flag == "-flto=full" or flag == "-gsplit-dwarf":
+            index = index + 1
+        else:
+            result.push(flag)
+            index = index + 1
+    result
+
+pub fn msvc_opt_noref_flags(extra_args: [text]) -> [text]:
+    """Return any extra_args flags that explicitly disable /OPT:REF dead-stripping."""
+    var matched: [text] = []
+    for arg in extra_args:
+        val upper = arg.replace("\"", "").trim().to_upper()
+        if upper.starts_with("/OPT:") or upper.starts_with("-OPT:"):
+            for opt_part in upper.substring(5).split(","):
+                if opt_part == "NOREF":
+                    matched.push(arg)
+                    break
+    matched
+
+# ===========================================================================
+# MSVC Linker Configuration
+# ===========================================================================
+
+class MsvcConfig:
+    link_exe: text              # Path to link.exe
+    lib_paths: [text]           # Library search paths
+    libs: [text]                # Libraries to link
+    entry_point: text           # Entry point (e.g., "mainCRTStartup")
+    subsystem: text             # Subsystem (console, windows)
+    machine: text               # Target machine (X64, ARM64)
+    debug: bool                 # Include debug info
+    extra_args: [text]          # Additional linker flags
+
+impl MsvcConfig:
+    # The explicit-path route does no discovery. Preserve the caller's exact
+    # ordered list, including intentional repeats; only avoid a second probe
+    # when the ordinary target-aware constructor already owns the discovery.
+    static fn from_crt_paths(arch: text, paths: [text]) -> MsvcConfig:
+        val lib_arch = msvc_lib_arch_dir(arch)
+        val machine = if lib_arch == "arm64": "ARM64" elif lib_arch == "x86": "X86" else: "X64"
+        MsvcConfig(
+            link_exe: "",
+            lib_paths: paths,
+            libs: default_windows_libs_with_suffix(),
+            entry_point: "mainCRTStartup",
+            subsystem: "console",
+            machine: machine,
+            debug: false,
+            extra_args: []
+        )
+
+    # Resolve the requested target's CRT/SDK directories exactly once. The
+    # strict sealed LIB branch stays inside the canonical discovery owner.
+    static fn default_for_arch(arch: text) -> MsvcConfig:
+        MsvcConfig.from_crt_paths(arch, find_msvc_crt_paths_for_arch(msvc_lib_arch_dir(arch)))
+
+    static fn default() -> MsvcConfig:
+        MsvcConfig.default_for_arch("x86_64")
+
+    fn build_args(output: text, object_files: [text]) -> [text]:
+        var args: [text] = []
+
+        # Output file
+        args.push("/OUT:{output}")
+
+        # Object files
+        for obj in object_files:
+            args.push(obj)
+
+        # Libraries
+        for lib in self.libs:
+            args.push(lib)
+
+        # Library paths
+        for path in self.lib_paths:
+            args.push("/LIBPATH:{path}")
+
+        # Entry point
+        if self.entry_point != "":
+            args.push("/ENTRY:{self.entry_point}")
+
+        # Subsystem
+        args.push("/SUBSYSTEM:{self.subsystem}")
+
+        # Stack reserve. lld-link/link.exe default to 1 MiB; a Simple compiler
+        # built by a Simple compiler overflows that lowering a ~40-term `or`
+        # chain (rb5 W51: P3 stack overflow in MirLowering.lower_expr on
+        # lib/common/process/observation_v4.spl). 64 MiB matches the internal
+        # COFF linker's PeImagePolicy default; an explicit /STACK or -STACK
+        # in extra_args wins (case-insensitive).
+        val filtered_extra = msvc_strip_unix_rpath_args(self.extra_args)
+        val has_opt_noref = msvc_opt_noref_flags(filtered_extra).len() > 0
+        var has_stack = false
+        var has_debug_flag = false
+        var has_opt_ref_icf = false
+        for arg in filtered_extra:
+            val upper = arg.replace("\"", "").trim().to_upper()
+            if upper.starts_with("/STACK:") or upper.starts_with("-STACK:"):
+                has_stack = true
+            elif upper == "/DEBUG" or upper == "-DEBUG" or upper.starts_with("/DEBUG:") or upper.starts_with("-DEBUG:"):
+                has_debug_flag = true
+            elif upper == "/OPT:REF,ICF" or upper == "-OPT:REF,ICF":
+                has_opt_ref_icf = true
+        if not has_stack:
+            args.push("/STACK:{MSVC_DEFAULT_STACK_RESERVE}")
+
+        # Machine type
+        args.push("/MACHINE:{self.machine}")
+
+        # Debug info
+        if self.debug:
+            if not has_debug_flag:
+                args.push("/DEBUG")
+        else:
+            if not has_debug_flag:
+                args.push("/DEBUG:NONE")
+            # Remove unreferenced functions/data and fold identical COMDATs
+            if not has_opt_noref and not has_opt_ref_icf:
+                args.push("/OPT:REF,ICF")
+
+        # No logo
+        args.push("/NOLOGO")
+
+        # Extra arguments. This is the single sink every MSVC-linking caller
+        # (link_from_config, _link_native_msvc, the shared-library DLL path)
+        # funnels its `extra_args`/`extra_flags` through before they become
+        # real link.exe/lld-link argv, so strip Unix `-rpath <dir>` /
+        # `-Wl,-rpath,<dir>` here too, defensively -- even though the known
+        # callers already filter their own inputs upstream. `-rpath` is
+        # meaningful only to ELF/Mach-O linkers; MSVC/COFF has no equivalent
+        # and, unrecognized, link.exe treats a bare `$ORIGIN` token as a
+        # positional input file and fails with LNK1181
+        # ("cannot open input file '$ORIGIN.obj'"). Same filter shape as
+        # native_linking.spl's `native_msvc_extra_args`, kept local here
+        # (import direction: native_linking.spl imports this module, not the
+        # reverse) so this boundary cannot be bypassed by a future caller.
+        for arg in filtered_extra:
+            args.push(arg)
+
+        args
+
+# ===========================================================================
+# MSVC Linker
+# ===========================================================================
+
+class MsvcLinker:
+    config: MsvcConfig
+
+impl MsvcLinker:
+    static fn new(config: MsvcConfig) -> MsvcLinker:
+        MsvcLinker(config: config)
+
+    # Link objects into executable
+    fn link(output: text, object_files: [text]) -> Result<(), LinkError>:
+        # Find link.exe if not specified
+        var link_exe = self.config.link_exe
+        if link_exe == "":
+            val found = find_link_exe()
+            match found:
+                case Some(path):
+                    link_exe = path
+                case None:
+                    return Err(LinkError(kind: LinkErrorKind.InternalError, message: LLD_LINK_INSTALL_HINT, symbol: None, location: None))
+
+        # Build arguments
+        val args = self.config.build_args(output, object_files)
+
+        # Invoke link.exe DIRECTLY through process_run -- never through
+        # cmd.exe. MEASURED 2026-09-02 (standalone CreateProcessA harness over
+        # the real win_cmd_build_line): the runtime's argv builder applies
+        # CommandLineToArgvW quoting, so a shell string containing quotes came
+        # out as
+        #   cmd /C "\"C:\Program Files\...\link.exe\" ... > \"D:\...\log\" 2>&1"
+        # and cmd.exe does NOT honour backslash-escaped quotes. cmd printed
+        # "The filename, directory name, or volume label syntax is incorrect",
+        # exited 1 WITHOUT running the linker, and never created the log --
+        # which is exactly the `[msvc-link] FAILED exit=1` plus
+        # `<link log unreadable>` this lane kept reporting. The previous
+        # comment here blamed corrupted captured handles; that was a
+        # misdiagnosis of the `{e}`-interpolates-a-struct defect, and process
+        # capture is demonstrably fine (see _cc_verify_compiles' stderr dump
+        # and the C-runtime compile path, both of which capture normally).
+        # CommandLineToArgvW quoting is precisely what link.exe/lld-link parse,
+        # so passing argv directly is the correct route, not a workaround; it
+        # also removes the unquoted args.join(" ") hazard for any object path
+        # containing a space. Windows-only module; Unix is unaffected.
+        val cmd = record_link_command(output, link_exe, args, false)
+        val result = msvc_run_response(output, link_exe, args)
+
+        if result.exit_code != 0:
+            # link.exe / lld-link report LNK errors on STDOUT, not stderr, so
+            # reporting stderr alone throws half the diagnosis away: merge
+            # both. Persist them next to the output as well, so a failure is
+            # still diagnosable after the build log is rotated.
+            val log_body = "{result.stdout}{result.stderr}"
+            val link_log = "{output}.link.log"
+            file_atomic_write(link_log, log_body)
+            print "[msvc-link] FAILED exit={result.exit_code}"
+            print "[msvc-link] command: {cmd}"
+            print "[msvc-link] log: {link_log}"
+            print "[msvc-link] output-begin"
+            print log_body
+            print "[msvc-link] output-end"
+            val diag = "linker exited {result.exit_code} | command: {cmd} | log: {link_log} | output: {log_body}"
+            return Err(LinkError(kind: LinkErrorKind.OutputFailed, message: diag, symbol: None, location: None))
+
+        Ok(())
+
+    # Link from LinkConfig
+    static fn link_from_config(config: LinkConfig, object_files: [text]) -> Result<(), LinkError>:
+        # Detect machine type from target flags
+        var machine = "X64"  # Default to X64
+        for flag in config.target_flags:
+            if flag.contains("x86_64") or flag.contains("x86-64"):
+                machine = "X64"
+            elif flag.contains("aarch64") or flag.contains("arm64"):
+                machine = "ARM64"
+            elif flag.contains("i386") or flag.contains("i686"):
+                machine = "X86"
+        # LinkConfig owns explicit paths. Do not discover x64 paths only to
+        # overwrite them; this route previously performed an unused probe.
+        var msvc_config = MsvcConfig.from_crt_paths(machine, config.library_paths)
+
+        # Set debug mode
+        msvc_config.debug = config.debug
+
+        # Add libraries
+        for lib in config.libraries:
+            # Convert .a to .lib extension
+            val lib_name = if lib.ends_with(".a"):
+                lib.substring(0, lib.byte_len() - 2) + ".lib"
+            else:
+                lib
+            msvc_config.libs.push(lib_name)
+
+        # Add extra linker flags. Filtered at the source too, not only in
+        # build_args() below -- see msvc_strip_unix_rpath_args's docstring.
+        if config.linker_flags.len() > 0:
+            msvc_config.extra_args = msvc_strip_unix_rpath_args(config.linker_flags)
+
+        # Create linker and link
+        val linker = MsvcLinker.new(msvc_config)
+        linker.link(config.output_path, object_files)
+
+# ===========================================================================
+# Visual Studio Detection
+# ===========================================================================
+
+# Find Visual Studio installation using vswhere.exe
+var _MSVC_VS_PATH_CACHE: Dict<text, text> = {}
+var _MSVC_CRT_PATHS_CACHE: Dict<text, [text]> = {}
+var _MSVC_LINK_EXE_CACHE: Dict<text, text> = {}
+
+fn _msvc_probe_cache_dir_v1() -> text:
+    if (env_get_opt("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1":
+        return ""
+    if val override_dir = env_get_opt("SIMPLE_TOOL_PROBE_CACHE_DIR"):
+        if override_dir != "":
+            return override_dir.replace("\\", "/")
+    if val local_data = env_get_opt("LOCALAPPDATA"):
+        if local_data != "":
+            return local_data.replace("\\", "/") + "/Simple/cache/msvc-sdk-v1"
+    ""
+
+fn _msvc_settled_stat_v1(path: text) -> (bool, i64, i64):
+    val size = file_size_raw(path)
+    val mtime_s = file_modified_time(path)
+    val now_s = time_now_unix_micros() / 1000000
+    (size > 0 and mtime_s > 0 and now_s > 0 and (now_s - mtime_s) >= 3, size, mtime_s)
+
+fn find_visual_studio() -> text?:
+    if val vs_env = env_get_opt("VSINSTALLDIR"):
+        val trimmed = vs_env.trim()
+        if trimmed != "" and dir_exists(trimmed):
+            return Some(trimmed)
+
+    # vswhere.exe location
+    val fixed_vswhere = "C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+    var vswhere = if file_exists(fixed_vswhere): fixed_vswhere else: ""
+    if vswhere == "":
+        if val program_files = env_get_opt("ProgramFiles(x86)"):
+            val derived_vswhere = "{program_files}/Microsoft Visual Studio/Installer/vswhere.exe"
+            if file_exists(derived_vswhere):
+                vswhere = derived_vswhere
+
+    if vswhere == "":
+        return None
+
+    val norm_vsw = vswhere.replace("\\", "/")
+    val (settled, vsw_size, vsw_mtime) = _msvc_settled_stat_v1(vswhere)
+    val memo_key = "{norm_vsw}|{vsw_size}|{vsw_mtime}"
+    if settled and _MSVC_VS_PATH_CACHE.contains_key(memo_key):
+        val cached_vs = _MSVC_VS_PATH_CACHE[memo_key]
+        if cached_vs != "" and dir_exists(cached_vs):
+            return Some(cached_vs)
+
+    val cache_dir = if settled: _msvc_probe_cache_dir_v1() else: ""
+    val cache_file = if cache_dir != "": "{cache_dir}/vswhere-{sha256_text(norm_vsw)}.v1" else: ""
+    if cache_file != "" and file_is_regular_no_follow(cache_file):
+        val read_res = file_read_regular_no_follow_bounded(cache_file, 4096)
+        if read_res.is_ok():
+            val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
+            if lines.len() >= 5 and lines[0] == "simple-vswhere-v1" and lines[1] == norm_vsw:
+                val c_size = lines[2].to_int() ?? -1
+                val c_mtime = lines[3].to_int() ?? -1
+                val cached_vs = lines[4].trim()
+                if c_size == vsw_size and c_mtime == vsw_mtime and cached_vs != "" and dir_exists(cached_vs):
+                    _MSVC_VS_PATH_CACHE[memo_key] = cached_vs
+                    return Some(cached_vs)
+
+    # Query for latest Visual Studio installation
+    val cmd = "\"{vswhere}\" -latest -property installationPath"
+    val result = msvc_shell(cmd)
+
+    if result.exit_code != 0 or result.stdout.trim() == "":
+        return None
+
+    val installed = result.stdout.trim()
+    if settled:
+        _MSVC_VS_PATH_CACHE[memo_key] = installed
+        if cache_file != "" and dir_create_all(cache_dir):
+            val _wrote = file_atomic_write(cache_file, "simple-vswhere-v1\n{norm_vsw}\n{vsw_size}\n{vsw_mtime}\n{installed}\n")
+    Some(installed)
+
+# The Windows COFF linker. Toolchain policy (2026-09-24) is clang/LLD only:
+# never MSVC link.exe, and fail fast (no fallback) when lld-link is missing.
+pub val LLD_LINK_INSTALL_HINT = "lld-link not found on PATH (clang/LLD-only toolchain policy; MSVC link.exe is not used). Install LLVM with: sh scripts/setup/bootstrap-prereqs.shs install"
+
+fn is_lld_link_candidate(path: text) -> bool:
+    val normalized = path.trim().replace("\\", "/").lower()
+    normalized.ends_with("/lld-link.exe") or normalized == "lld-link.exe"
+
+fn msvc_native_tool_path(path: text) -> text:
+    if path.byte_len() >= 3 and path.starts_with("/") and path.substring(2, 3) == "/":
+        val drive = path.substring(1, 2)
+        if drive != "/" and drive != "":
+            return "{drive}:{path.substring(2)}"
+    path
+
+fn find_link_exe() -> text?:
+    val prefix_env = env_get_opt("LLVM_SYS_231_PREFIX") ?? ""
+    val path_env = env_get_opt("PATH") ?? ""
+    val cache_key = "{prefix_env}|{path_env}"
+    if _MSVC_LINK_EXE_CACHE.contains_key(cache_key):
+        val hit = _MSVC_LINK_EXE_CACHE[cache_key]
+        if hit != "" and file_exists(hit):
+            return Some(hit)
+    if prefix_env != "":
+        val candidate = msvc_native_tool_path("{prefix_env}/bin/lld-link.exe")
+        if file_exists(candidate):
+            _MSVC_LINK_EXE_CACHE[cache_key] = candidate
+            return Some(candidate)
+    # In-process PATH/PATHEXT lookup avoids spawning `cmd.exe /c where`.
+    val resolved = backend_tool_on_path(["lld-link.exe", "lld-link"])
+    if resolved != "" and is_lld_link_candidate(resolved) and file_exists(resolved):
+        val native = msvc_native_tool_path(resolved)
+        _MSVC_LINK_EXE_CACHE[cache_key] = native
+        return Some(native)
+    None
+
+# ===========================================================================
+# MSVC CRT Library Path Discovery
+# ===========================================================================
+
+fn msvc_lib_arch_dir(arch: text) -> text:
+    """MSVC/Windows SDK library subdirectory for a target architecture."""
+    val lowered = arch.lower()
+    if lowered == "aarch64" or lowered == "arm64": "arm64"
+    elif lowered == "i686" or lowered == "i386" or lowered == "x86": "x86"
+    else: "x64"
+
+fn find_msvc_crt_paths() -> [text]:
+    """Discover MSVC CRT, UCRT, and Windows SDK library paths for x64."""
+    find_msvc_crt_paths_for_arch("x64")
+
+fn find_msvc_crt_paths_for_arch(lib_arch: text) -> [text]:
+    """Discover MSVC CRT, UCRT, and Windows SDK library paths for lib_arch
+    (the SDK subdirectory name: "x64" or "arm64")."""
+    var paths: [text] = []
+    if native_tool_strict_requested_v1():
+        # LIB is projected from the sealed tool authority by the suite owner.
+        # Discovery through vswhere/cmd/PATH is not an admitted SDK provider.
+        val environment = match native_tool_strict_environment_v1():
+            case Ok(values): values
+            case Err(_): return []
+        var admitted = ""
+        for pair in environment:
+            if pair.0 == "LIB": admitted = pair.1
+        for path in admitted.split(";"):
+            if path != "": paths.push(path)
+        return paths
+
+    val lib_env_val = env_get_opt("LIB") ?? ""
+    val vs_env_val = env_get_opt("VSINSTALLDIR") ?? ""
+    val pf86_env_val = env_get_opt("ProgramFiles(x86)") ?? ""
+    val crt_cache_key = "{lib_arch}|{lib_env_val}|{vs_env_val}|{pf86_env_val}"
+    if _MSVC_CRT_PATHS_CACHE.contains_key(crt_cache_key):
+        val cached = _MSVC_CRT_PATHS_CACHE[crt_cache_key]
+        if cached.len() > 0:
+            var all_ok = true
+            for p in cached:
+                if not file_exists(p):
+                    all_ok = false
+                    break
+            if all_ok:
+                return cached
+
+    var seen: {text: bool} = {}
+
+    # 1. Explicit LIB environment entries take priority when present on disk.
+    if lib_env_val != "":
+        for candidate in msvc_parse_lib_env_paths(lib_env_val):
+            val key = candidate.lower()
+            if not seen.has(key) and file_exists(candidate):
+                seen[key] = true
+                paths.push(candidate)
+
+    # 2. MSVC CRT: VC\Tools\MSVC\<ver>\lib\<arch>
+    val vs_opt = find_visual_studio()
+    match vs_opt:
+        case Some(vs_path):
+            val normalized_vs = vs_path.replace("\\", "/")
+            val msvc_base = "{normalized_vs}/VC/Tools/MSVC"
+            if val observed_msvc = dir_list_optional(msvc_base):
+                val versions = msvc_sorted_version_dirs_desc(observed_msvc)
+                for ver in versions:
+                    val lib_dir = "{msvc_base}/{ver}/lib/{lib_arch}"
+                    val key = lib_dir.lower()
+                    if file_exists(lib_dir):
+                        if not seen.has(key):
+                            seen[key] = true
+                            paths.push(lib_dir)
+                        break
+        case None:
+            pass
+
+    # 3. Windows SDK: Windows Kits\10\Lib\<ver>\ucrt\<arch> and um\<arch>
+    val sdk_base = "C:/Program Files (x86)/Windows Kits/10/Lib"
+    if val observed_sdk = dir_list_optional(sdk_base):
+        val sdk_versions = msvc_sorted_version_dirs_desc(observed_sdk)
+        for sdk_ver in sdk_versions:
+            val ucrt_dir = "{sdk_base}/{sdk_ver}/ucrt/{lib_arch}"
+            val um_dir = "{sdk_base}/{sdk_ver}/um/{lib_arch}"
+            val has_ucrt = file_exists(ucrt_dir)
+            val has_um = file_exists(um_dir)
+            if has_ucrt or has_um:
+                if has_ucrt:
+                    val ukey = ucrt_dir.lower()
+                    if not seen.has(ukey):
+                        seen[ukey] = true
+                        paths.push(ucrt_dir)
+                if has_um:
+                    val mkey = um_dir.lower()
+                    if not seen.has(mkey):
+                        seen[mkey] = true
+                        paths.push(um_dir)
+                break
+
+    if paths.len() > 0:
+        _MSVC_CRT_PATHS_CACHE[crt_cache_key] = paths
+    paths
+
+# Check if MSVC linker is available
+fn is_msvc_available() -> bool:
+    match find_link_exe():
+        case Some(_): true
+        case None: false
+
+# ===========================================================================
+# LLD-Link Support (LLVM's MSVC-compatible linker)
+# ===========================================================================
+
+class LldLinkLinker:
+    config: MsvcConfig
+
+impl LldLinkLinker:
+    static fn new(config: MsvcConfig) -> LldLinkLinker:
+        LldLinkLinker(config: config)
+
+    fn link(output: text, object_files: [text]) -> Result<(), LinkError>:
+        # Find lld-link (in-process discovery; avoids cmd.exe spawn)
+        val lld_link = match find_link_exe():
+            case Some(p): p
+            case None:
+                return Err(LinkError(kind: LinkErrorKind.InternalError, message: LLD_LINK_INSTALL_HINT, symbol: None, location: None))
+
+        # Build arguments (same as MSVC)
+        val args = self.config.build_args(output, object_files)
+
+        # Direct argv invocation, same rationale as MsvcLinker.link above:
+        # routing a quoted command string through cmd.exe was mangled by the
+        # runtime's CommandLineToArgvW quoting and never ran the linker.
+        # Windows-only module; Unix is unaffected.
+        val cmd = record_link_command(output, lld_link, args, false)
+        val result = msvc_run_response(output, lld_link, args)
+
+        if result.exit_code != 0:
+            # link.exe / lld-link report LNK errors on STDOUT, not stderr, so
+            # reporting stderr alone throws half the diagnosis away: merge
+            # both, and persist them next to the output so a failure stays
+            # diagnosable after the build log is rotated.
+            val log_body = "{result.stdout}{result.stderr}"
+            val link_log = "{output}.link.log"
+            file_atomic_write(link_log, log_body)
+            print "[msvc-link] FAILED exit={result.exit_code}"
+            print "[msvc-link] command: {cmd}"
+            print "[msvc-link] log: {link_log}"
+            print "[msvc-link] output-begin"
+            print log_body
+            print "[msvc-link] output-end"
+            val diag = "linker exited {result.exit_code} | command: {cmd} | log: {link_log} | output: {log_body}"
+            return Err(LinkError(kind: LinkErrorKind.OutputFailed, message: diag, symbol: None, location: None))
+
+        Ok(())
+
+# Check if lld-link is available
+fn is_lld_link_available() -> bool:
+    find_link_exe().is_some()
+
+# ===========================================================================
+# Linker Auto-Detection (Windows)
+# ===========================================================================
+
+# ===========================================================================
+# Linker Type (Windows)
+# ===========================================================================
+
+enum WindowsLinkerType:
+    Msvc        # MSVC link.exe
+    LldLink     # lld-link (LLVM's MSVC-compatible linker)
+    Lld         # Regular lld
+
+impl WindowsLinkerType:
+    fn to_string() -> text:
+        match self:
+            case WindowsLinkerType.Msvc: "MSVC link.exe"
+            case WindowsLinkerType.LldLink: "lld-link (LLVM)"
+            case WindowsLinkerType.Lld: "lld"
+
+# Auto-detect best available linker for Windows
+fn auto_detect_windows_linker() -> WindowsLinkerType:
+    # Prefer lld-link (faster, better error messages)
+    if is_lld_link_available():
+        return WindowsLinkerType.LldLink
+
+    # Fall back to MSVC link.exe
+    if is_msvc_available():
+        return WindowsLinkerType.Msvc
+
+    # Default to LLD (may fail if not installed)
+    WindowsLinkerType.Lld
+
+# Get linker name for display
+fn get_linker_name(linker: WindowsLinkerType) -> text:
+    linker.to_string()
+
+# ===========================================================================
+# Helper Functions
+# ===========================================================================
+
+# Convert Unix-style library name to Windows
+fn convert_library_name(lib: text) -> text:
+    # -lfoo → foo.lib
+    if lib.starts_with("-l"):
+        return lib.substring(2) + ".lib"
+
+    # libfoo.a → foo.lib
+    if lib.starts_with("lib") and lib.ends_with(".a"):
+        val name = lib.substring(3, lib.byte_len() - 2)
+        return "{name}.lib"
+
+    # foo.a → foo.lib
+    if lib.ends_with(".a"):
+        return lib.substring(0, lib.byte_len() - 2) + ".lib"
+
+    # Already .lib or other
+    lib
+
+# ===========================================================================
+# Exports
+# ===========================================================================

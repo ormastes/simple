@@ -1,0 +1,184 @@
+# Canonical binary-inspection helpers (binary_runtime_hardening goal 7).
+#
+# THE single owner for hex/byte inspection utilities — the Wave-1 duplication
+# audit found ~25 copies of bytes_to_hex, ~40 of hex_digit/byte_to_hex, ~30 of
+# hex_char_value, ~15 of is_hex_digit, and 6 identical format_bytes across the
+# tree (doc/03_plan/infra/binary_runtime_hardening/wave1_audit_results_2026-08-18.md
+# section C). New code imports from here; existing copies delegate here or are
+# deleted as they are touched. Pure functions only — no I/O.
+
+use std.common.text_bytes.{bytes_to_text as _bi_ascii_to_text}
+
+pub fn hex_digit(v: i64) -> text:
+    """Low nibble (0..15) to its lowercase hex char; "" outside the range."""
+    if v < 0 or v > 15:
+        return ""
+    "0123456789abcdef"[v]
+
+pub fn byte_to_hex(b: i64) -> text:
+    """One byte (0..255) to two lowercase hex chars; "" outside the range."""
+    if b < 0 or b > 255:
+        return ""
+    hex_digit((b / 16) % 16) + hex_digit(b % 16)
+
+pub fn bytes_to_hex(bytes: [u8]) -> text:
+    """Byte array to lowercase hex. The one bytes_to_hex owner; crypto/types
+    re-exports it. `[u8]` (owner decision 2026-11-27), so every element is
+    already in 0..255."""
+    # ASCII hex digits are written into one byte buffer and converted once.
+    val n = bytes.len() as i64
+    var out: [u8] = [0u8; n * 2]
+    var i = 0
+    while i < n:
+        val v = bytes[i] as i64
+        val hi = (v >> 4) & 15
+        val lo = v & 15
+        out[i * 2] = (if hi < 10: 48 + hi else: 87 + hi).to_u8()
+        out[i * 2 + 1] = (if lo < 10: 48 + lo else: 87 + lo).to_u8()
+        i = i + 1
+    _bi_ascii_to_text(out)
+
+fn _bi_bytes_to_hex_impl(bytes: [i64]) -> text:
+    val n = bytes.len()
+    if n > 4611686018427387903:
+        return ""
+    var i = 0
+    while i < n:
+        val v = bytes[i]
+        if v < 0 or v > 255:
+            return ""
+        i = i + 1
+    var out: [u8] = [0u8; n * 2]
+    i = 0
+    while i < n:
+        val v = bytes[i]
+        val hi = (v >> 4) & 15
+        val lo = v & 15
+        out[i * 2] = (if hi < 10: 48 + hi else: 87 + hi).to_u8()
+        out[i * 2 + 1] = (if lo < 10: 48 + lo else: 87 + lo).to_u8()
+        i = i + 1
+    _bi_ascii_to_text(out)
+
+# Unique semantic name for modules that also define their own `bytes_to_hex`
+# (crypto/types.spl, privilege/store.spl): avoids the flattened-unit alias
+# collision that leaves `bytes_to_hex as _bi_bytes_to_hex` undefined under
+# the seed compile lane.
+pub fn bytes_to_hex_canonical(bytes: [i64]) -> text:
+    # Route through the uniquely-named impl: a bare `bytes_to_hex` call here
+    # can re-bind to a delegating copy under co-compilation and recurse.
+    _bi_bytes_to_hex_impl(bytes)
+
+fn _bi_hex_nibble_ascii(c: i64) -> i64:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    -1
+
+pub fn hex_char_value(c: text) -> i64:
+    """One hex char (either case) to its value; -1 when not a hex char."""
+    _bi_hex_nibble_ascii(char_code_of(c))
+
+pub fn is_hex_digit(c: text) -> bool:
+    hex_char_value(c) >= 0
+
+fn char_code_of(c: text) -> i64:
+    val raw = c.bytes()
+    if raw.len() == 0:
+        return -1
+    raw[0]
+
+pub fn hex_to_bytes(s: text) -> [i64]:
+    """Hex text (even length, either case) to bytes; [] on any invalid char
+    or odd length."""
+    # ASCII-only input permits byte indexing and exact output sizing.
+    val n = s.byte_len()
+    if n % 2 != 0:
+        return []
+    var i = 0
+    while i < n:
+        if _bi_hex_nibble_ascii(s.byte_at(i)) < 0:
+            return []
+        i = i + 1
+    var out: [i64] = [0; n / 2]
+    i = 0
+    while i < n:
+        val hi = _bi_hex_nibble_ascii(s.byte_at(i))
+        val lo = _bi_hex_nibble_ascii(s.byte_at(i + 1))
+        out[i / 2] = hi * 16 + lo
+        i = i + 2
+    out
+
+pub fn percent_hex_encode_byte(n: i64) -> text:
+    """One byte (0..255) to two UPPERCASE hex chars, for percent-encoding
+    (RFC 3986 %XX escapes use uppercase). Unlike byte_to_hex (lowercase, ""
+    on out-of-range), this performs no bounds check — an exact port of the
+    triplicated http/url.spl to_hex (goal 7 dedup); callers are expected to
+    supply a validated byte."""
+    val hex_chars = "0123456789ABCDEF"
+    val high = n / 16
+    val low = n % 16
+    hex_chars[high] + hex_chars[low]
+
+pub fn percent_hex_decode_pair(hex1: text, hex2: text) -> i64:
+    """Two hex digit chars to the byte they encode. Recognizes 0-9, A-F,
+    a-f; any other single character (invalid digit) is treated as value 15
+    — an exact port of the triplicated http/url.spl from_hex/
+    hex_digit_to_int fallthrough behavior (goal 7 dedup). Deliberately NOT
+    -1-on-invalid like hex_char_value: callers rely on the 15 fallthrough."""
+    val high = _percent_hex_digit_to_int(hex1)
+    val low = _percent_hex_digit_to_int(hex2)
+    high * 16 + low
+
+fn _percent_hex_digit_to_int(ch: text) -> i64:
+    if ch == "0":
+        return 0
+    if ch == "1":
+        return 1
+    if ch == "2":
+        return 2
+    if ch == "3":
+        return 3
+    if ch == "4":
+        return 4
+    if ch == "5":
+        return 5
+    if ch == "6":
+        return 6
+    if ch == "7":
+        return 7
+    if ch == "8":
+        return 8
+    if ch == "9":
+        return 9
+    if ch == "A" or ch == "a":
+        return 10
+    if ch == "B" or ch == "b":
+        return 11
+    if ch == "C" or ch == "c":
+        return 12
+    if ch == "D" or ch == "d":
+        return 13
+    if ch == "E" or ch == "e":
+        return 14
+    15
+
+pub fn format_bytes(bytes: i64) -> text:
+    """Human-readable size: 512 -> "512 B", 2048 -> "2 KB", ... (integer
+    division, matching the six identical perf.spl copies)."""
+    if bytes < 1024:
+        return "{bytes} B"
+    val kb = bytes / 1024
+    if kb < 1024:
+        return "{kb} KB"
+    val mb = kb / 1024
+    if mb < 1024:
+        return "{mb} MB"
+    val gb = mb / 1024
+    "{gb} GB"
+
+export hex_digit, byte_to_hex, bytes_to_hex, hex_char_value, is_hex_digit
+export hex_to_bytes, format_bytes
+export percent_hex_encode_byte, percent_hex_decode_pair

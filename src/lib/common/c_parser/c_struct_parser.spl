@@ -1,0 +1,256 @@
+# Header declarations only. The lexer has already stripped comments and the
+# preprocessor has expanded integer macros. Ranges use an exclusive end index.
+use common.c_parser.c_types.{CToken, CField, CStruct, CEnum, CEnumValue, CTypedef, CParseResult}
+
+@allow(primitive_api)  # C literal spelling and validity are shared with preprocessor directives.
+pub fn c_integer_literal(s: text) -> (bool, i64):
+    var base: i64 = 10
+    var i = 0
+    if s.starts_with("0x") or s.starts_with("0X"):
+        base = 16
+        i = 2
+    elif s.starts_with("0"):
+        base = 8
+    val first = i
+    var n: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        var digit: i64 = 0
+        if b >= 48 and b <= 57:
+            digit = b.to_i64() - 48
+        elif b >= 65 and b <= 70:
+            digit = b.to_i64() - 55
+        elif b >= 97 and b <= 102:
+            digit = b.to_i64() - 87
+        else:
+            break
+        if digit >= base or n > (9223372036854775807 - digit) / base:
+            return (false, 0)
+        n = n * base + digit
+        i = i + 1
+    if i == first:
+        return (false, 0)
+    # C permits ll and LL, but case folding would also admit lL and Ll.
+    val raw_suffix = s.slice(i, s.byte_len())
+    if raw_suffix.contains("lL") or raw_suffix.contains("Ll"):
+        return (false, 0)
+    val suffix = raw_suffix.to_lower()
+    if suffix != "" and suffix != "u" and suffix != "l" and suffix != "ll" and suffix != "ul" and suffix != "lu" and suffix != "ull" and suffix != "llu":
+        return (false, 0)
+    (true, n)
+
+fn c_type_words(tokens: [CToken], start: i64, stop: i64) -> text:
+    var words: [text] = []
+    var i = start
+    while i < stop:
+        val kind = tokens[i].kind
+        if kind == "ident" or kind == "kw_unsigned" or kind == "kw_signed" or kind == "kw_struct" or kind == "kw_class" or kind == "kw_union" or kind == "kw_enum":
+            words.push(tokens[i].value)
+        else:
+            return ""
+        i = i + 1
+    words.join(" ")
+
+fn parse_field(tokens: [CToken], start: i64, stop: i64, shared_type: text) -> CField?:
+    var i = start
+    while i < stop and tokens[i].value != "[" and tokens[i].value != ":":
+        i = i + 1
+    if i == start or tokens[i - 1].kind != "ident":
+        return None
+    val name = tokens[i - 1].value
+    var type_end = i - 1
+    val is_pointer = type_end > start and tokens[type_end - 1].value == "*"
+    if is_pointer:
+        type_end = type_end - 1
+    var field_type = shared_type
+    if shared_type == "":
+        field_type = c_type_words(tokens, start, type_end)
+        if field_type == "":
+            return None
+    elif type_end != start:
+        return None
+
+    var array_size: i32 = 0
+    var bit_width: i32 = 0
+    if i < stop:
+        if i + 1 >= stop:
+            return None
+        val (valid, width) = c_integer_literal(tokens[i + 1].value)
+        if not valid or width == 0 or width > 2147483647:
+            return None
+        if tokens[i].value == "[" and i + 3 == stop and tokens[i + 2].value == "]":
+            array_size = width.to_i32()
+        elif tokens[i].value == ":" and i + 2 == stop and not is_pointer:
+            bit_width = width.to_i32()
+        else:
+            return None
+    Some(CField(name: name, c_type: field_type, is_pointer: is_pointer, array_size: array_size, bit_width: bit_width))
+
+fn parse_struct_or_union(tokens: [CToken], start: i64, stop: i64) -> ([CField], text):
+    var fields: [CField] = []
+    var names: {text: bool} = {}
+    var i = start
+    var shared_type = ""
+    while i < stop:
+        val kind = tokens[i].kind
+        if (kind == "kw_public" or kind == "kw_private" or kind == "kw_protected") and i + 1 < stop and tokens[i + 1].value == ":":
+            i = i + 2
+            continue
+        if tokens[i].value == ";" and shared_type == "":
+            i = i + 1
+            continue
+        val begin = i
+        while i < stop and tokens[i].value != ";" and tokens[i].value != ",":
+            i = i + 1
+        if i >= stop:
+            return (fields, "missing semicolon after field")
+        if val Some(field) = parse_field(tokens, begin, i, shared_type):
+            if names.contains_key(field.name):
+                return (fields, "duplicate field '{field.name}'")
+            names[field.name] = true
+            fields.push(field)
+            shared_type = if tokens[i].value == ",": field.c_type else: ""
+        else:
+            return (fields, "unsupported field starting at '{tokens[begin].value}'")
+        i = i + 1
+    if shared_type != "":
+        return (fields, "unfinished field list")
+    (fields, "")
+
+fn parse_enum(tokens: [CToken], start: i64, stop: i64) -> ([CEnumValue], text):
+    var values: [CEnumValue] = []
+    var names: {text: bool} = {}
+    var next_value: i64 = 0
+    var i = start
+    while i < stop:
+        if tokens[i].kind != "ident":
+            return (values, "expected enumerator name")
+        val name = tokens[i].value
+        if names.contains_key(name):
+            return (values, "duplicate enumerator '{name}'")
+        names[name] = true
+        i = i + 1
+        if i < stop and tokens[i].value == "=":
+            i = i + 1
+            val negative = i < stop and tokens[i].value == "-"
+            if negative or (i < stop and tokens[i].value == "+"):
+                i = i + 1
+            if i == stop:
+                return (values, "missing value for {name}")
+            val (valid, n) = c_integer_literal(tokens[i].value)
+            if not valid:
+                return (values, "expected integer for {name}")
+            next_value = if negative: -n else: n
+            i = i + 1
+        if i < stop and tokens[i].value != ",":
+            return (values, "unsupported expression after {name}")
+        values.push(CEnumValue(name: name, value: next_value))
+        i = i + 1
+        if i < stop and (i + 1 == stop or tokens[i + 1].value != "="):
+            if next_value == 9223372036854775807:
+                return (values, "implicit enum value overflows i64")
+            next_value = next_value + 1
+    (values, "")
+
+fn parse_typedef(tokens: [CToken], start: i64, stop: i64) -> CTypedef?:
+    if stop <= start + 1 or tokens[stop - 1].kind != "ident":
+        return None
+    var i = stop - 1
+    while i > start and tokens[i - 1].value == "*":
+        i = i - 1
+    var target = c_type_words(tokens, start, i)
+    if target == "":
+        return None
+    while i < stop - 1:
+        target = target + "*"
+        i = i + 1
+    Some(CTypedef(name: tokens[stop - 1].value, target_type: target))
+
+pub fn c_parse_all(tokens: [CToken]) -> CParseResult:
+    var structs: [CStruct] = []
+    var enums: [CEnum] = []
+    var typedefs: [CTypedef] = []
+    var errors: [text] = []
+    var i = 0
+    while i < tokens.len():
+        if tokens[i].kind == "error":
+            errors.push("invalid token at index {i}")
+            i = i + 1
+            continue
+        val aliasing = tokens[i].kind == "kw_typedef"
+        if aliasing:
+            i = i + 1
+            if i == tokens.len():
+                errors.push("incomplete typedef")
+                break
+        val start = i
+        val kind = tokens[i].kind
+        val aggregate = kind == "kw_struct" or kind == "kw_union" or kind == "kw_class" or kind == "kw_enum"
+        var tag = ""
+        if aggregate:
+            i = i + 1
+            if i < tokens.len() and tokens[i].kind == "ident":
+                tag = tokens[i].value
+                i = i + 1
+        if not aggregate or i >= tokens.len() or tokens[i].value != "{":
+            if aliasing:
+                while i < tokens.len() and tokens[i].value != ";":
+                    i = i + 1
+                if i == tokens.len():
+                    errors.push("unterminated typedef")
+                    break
+                if val Some(td) = parse_typedef(tokens, start, i):
+                    typedefs.push(td)
+                else:
+                    errors.push("unsupported typedef")
+                i = i + 1
+            elif not aggregate:
+                i = i + 1
+            continue
+
+        # Find the matching brace before parsing to avoid treating members of
+        # an unsupported nested declaration as subsequent top-level types.
+        val body_start = i + 1
+        i = body_start
+        var depth = 1
+        while i < tokens.len() and depth > 0:
+            if tokens[i].value == "{":
+                depth = depth + 1
+            elif tokens[i].value == "}":
+                depth = depth - 1
+            i = i + 1
+        if depth > 0:
+            errors.push("unterminated {tokens[start].value} {tag}")
+            break
+        val body_end = i - 1
+        var alias = ""
+        if aliasing:
+            if i < tokens.len() and tokens[i].kind == "ident":
+                alias = tokens[i].value
+                if tag == "":
+                    tag = alias
+                i = i + 1
+            else:
+                errors.push("missing typedef alias for {tag}")
+        if i == tokens.len() or tokens[i].value != ";":
+            errors.push("expected semicolon after {tag}")
+            continue
+        i = i + 1
+        if aliasing and alias == "":
+            continue
+
+        if kind == "kw_enum":
+            val (values, problem) = parse_enum(tokens, body_start, body_end)
+            if problem != "":
+                errors.push("{tag}: {problem}")
+                continue
+            enums.push(CEnum(name: tag, values: values))
+        else:
+            val (fields, problem) = parse_struct_or_union(tokens, body_start, body_end)
+            if problem != "":
+                errors.push("{tag}: {problem}")
+                continue
+            structs.push(CStruct(name: tag, fields: fields, is_class: kind == "kw_class", is_union: kind == "kw_union"))
+        if aliasing:
+            typedefs.push(CTypedef(name: alias, target_type: "{tokens[start].value} {tag}"))
+    CParseResult(structs: structs, enums: enums, typedefs: typedefs, defines: [], errors: errors)

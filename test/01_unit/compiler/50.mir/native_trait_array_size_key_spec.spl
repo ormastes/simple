@@ -1,0 +1,109 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# native trait signature key must not print the raw Option word of an array size
+
+P4 fault (P3a native, frozen be698e8279c): MIR for
+os.compositor.host_compositor_core failed with
+
+    incompatible native trait object signature ... method blit_pixels
+    parameter 5: type expected=array[222180223077425][int:32:false]
+    actual=array[3][int:32:false]
+
+Both sides are `[u32]` (size absent). native_trait_signature_type_key
+interpolated the `i64?` size directly, which in compiled Simple prints the
+transport word: flat nil (3) for a literal `None` payload, a heap handle for a
+`None` that went through a typed local (hir_codec decode of a provider
+declaration). Two spellings of one type compared unequal.
+
+The seed interpreter prints both spellings alike, so parts (1) and (3) pin the
+canonical key and the source; part (2) holds the negative cases.
+"""
+
+# @tag: unit, compiler, mir, native-trait
+
+use std.spec
+use std.io_runtime.{file_read}
+use compiler.hir.hir_types.{SymbolTable, HirType, HirTypeKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+fn nak_span() -> Span:
+    Span.new(7, 9, 3, 4)
+
+fn nak_lowering():
+    MirLowering.new_for_target(SymbolTable.new(), driver_mir_target_context(driver_core_compile_options_default()))
+
+fn nak_u32() -> HirType:
+    HirType(kind: HirTypeKind.Int(32, false), span: nak_span())
+
+fn nak_array(element: HirType, size: i64?) -> HirType:
+    HirType(kind: HirTypeKind.Array(element, size), span: nak_span())
+
+fn nak_decoded_size(present: bool, value: i64) -> i64?:
+    # Same shape as the generated hir_codec decode of an array size.
+    var f_size: i64? = None
+    if present:
+        f_size = Some(value)
+    f_size
+
+describe "native trait signature key: unsized array":
+    it "literal None size has the canonical dynamic key":
+        val lowering = nak_lowering()
+        expect(lowering.native_trait_signature_type_key(nak_array(nak_u32(), None))).to_equal("array[?][int:32:false]")
+
+    it "None through a typed local has the same key as literal None":
+        val lowering = nak_lowering()
+        val literal = lowering.native_trait_signature_type_key(nak_array(nak_u32(), None))
+        val decoded = lowering.native_trait_signature_type_key(nak_array(nak_u32(), nak_decoded_size(false, 0)))
+        expect(decoded).to_equal(literal)
+        expect(decoded).to_equal("array[?][int:32:false]")
+
+describe "native trait signature key: negative cases stay distinct":
+    it "sized array prints its length, however the Some was built":
+        val lowering = nak_lowering()
+        expect(lowering.native_trait_signature_type_key(nak_array(nak_u32(), Some(3)))).to_equal("array[3][int:32:false]")
+        expect(lowering.native_trait_signature_type_key(nak_array(nak_u32(), nak_decoded_size(true, 3)))).to_equal("array[3][int:32:false]")
+
+    it "different lengths differ":
+        val lowering = nak_lowering()
+        val three = lowering.native_trait_signature_type_key(nak_array(nak_u32(), Some(3)))
+        val four = lowering.native_trait_signature_type_key(nak_array(nak_u32(), Some(4)))
+        expect(three == four).to_equal(false)
+
+    it "sized and unsized differ, including length 0 and length 3":
+        val lowering = nak_lowering()
+        val dynamic = lowering.native_trait_signature_type_key(nak_array(nak_u32(), None))
+        val zero = lowering.native_trait_signature_type_key(nak_array(nak_u32(), Some(0)))
+        val three = lowering.native_trait_signature_type_key(nak_array(nak_u32(), Some(3)))
+        expect(dynamic == zero).to_equal(false)
+        expect(dynamic == three).to_equal(false)
+
+    it "different element types differ":
+        val lowering = nak_lowering()
+        val unsigned = lowering.native_trait_signature_type_key(nak_array(nak_u32(), None))
+        val signed = lowering.native_trait_signature_type_key(nak_array(HirType(kind: HirTypeKind.Int(32, true), span: nak_span()), None))
+        expect(unsigned == signed).to_equal(false)
+
+    it "an element with no key keeps the array keyless":
+        val lowering = nak_lowering()
+        val unknown = HirType(kind: HirTypeKind.Error, span: nak_span())
+        expect(lowering.native_trait_signature_type_key(nak_array(unknown, None))).to_equal("")
+
+describe "native trait signature key: source pin":
+    it "the array arm does not interpolate the Option size":
+        val source = file_read("src/compiler/50.mir/_MirLowering/native_trait_registration.spl")
+        expect(source.contains("array[\{size\}]")).to_equal(false)
+        expect(source.contains("native_trait_array_size_key(size)")).to_equal(true)
+
+    it "the file-write facade check tests the array size by presence, not ==":
+        val source = file_read("src/compiler/50.mir/_MirLowering/exact_extern_provenance.spl")
+        expect(source.contains("size == None")).to_equal(false)
+        expect(source.contains("size.is_none() and element.kind")).to_equal(true)
+
+    it "the imported-extern consumer checks test the optional symbol type by presence":
+        val source = file_read("src/compiler/50.mir/_MirLowering/exact_extern_provenance.spl")
+        expect(source.contains("type_ == None")).to_equal(false)
+        expect(source.contains("symbol.type_.is_none()")).to_equal(true)
+        expect(source.contains("consumer.type_.is_none()")).to_equal(true)

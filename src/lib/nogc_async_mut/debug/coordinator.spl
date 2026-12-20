@@ -1,0 +1,277 @@
+# facade aggregator for debug coordinator symbols
+# Debug Coordinator
+# Routes debug commands to the appropriate backend based on target type.
+
+use compiler.core.*
+use std.nogc_async_mut.mcp.session.{SessionManager, TargetType, SessionState}
+use std.nogc_async_mut.debug.formats.debug_types.{SourceLocation, DebugFunction, DebugVariable}
+use std.nogc_async_mut.debug.formats.debug_provider.{DebugInfoProvider}
+
+# Pattern extraction currently erases the trait receiver's static type in the
+# native compiler. Keep dispatch inside typed helpers until MIR preserves it.
+fn _provider_addr_to_source(provider: DebugInfoProvider, addr: i64) -> SourceLocation?:
+    provider.addr_to_source(addr)
+
+fn _provider_source_to_addr(provider: DebugInfoProvider, file: String, line: Int) -> i64?:
+    provider.source_to_addr(file, line)
+
+fn _provider_function_at(provider: DebugInfoProvider, addr: i64) -> DebugFunction?:
+    provider.function_at(addr)
+
+fn _provider_locals_at(provider: DebugInfoProvider, addr: i64) -> [DebugVariable]:
+    provider.locals_at(addr)
+
+# DebugBackend trait - all backends implement this interface
+trait DebugBackend:
+    fn name() -> String
+    fn attach(program_path: String, args: [String]) -> Result<(), String>
+    fn detach() -> Result<(), String>
+    fn run() -> Result<(), String>
+    fn pause() -> Result<(), String>
+    fn resume() -> Result<(), String>
+    fn step_over() -> Result<(), String>
+    fn step_in() -> Result<(), String>
+    fn step_out() -> Result<(), String>
+    fn add_breakpoint(file: String, line: Int) -> Result<Int, String>
+    fn remove_breakpoint(file: String, line: Int) -> Result<(), String>
+    fn stack_trace() -> Result<[FrameInfo], String>
+    fn locals() -> Result<[VarInfo], String>
+    fn evaluate(expr: String) -> Result<String, String>
+    fn current_location() -> Result<LocationInfo, String>
+
+# Frame info returned by stack trace
+class FrameInfo:
+    index: Int
+    function_name: String
+    file: String
+    line: Int
+    column: Int
+
+    static fn of(index: Int, function_name: String, file: String, line: Int) -> FrameInfo:
+        FrameInfo(
+            index: index,
+            function_name: function_name,
+            file: file,
+            line: line,
+            column: 0
+        )
+
+# Variable info returned by locals inspection
+class VarInfo:
+    name: String
+    value: String
+    type_name: String
+    num_children: i32
+
+    static fn of(name: String, value: String, type_name: String) -> VarInfo:
+        VarInfo(name: name, value: value, type_name: type_name, num_children: 0)
+
+# Current location info
+class LocationInfo:
+    file: String
+    line: Int
+    column: Int
+    function_name: String
+
+    static fn at(file: String, line: Int, function_name: String) -> LocationInfo:
+        LocationInfo(file: file, line: line, column: 0, function_name: function_name)
+
+# Result extraction erases the backend receiver type in native MIR. Keep
+# dispatch in typed functions, as for DebugInfoProvider above.
+fn _backend_attach(backend: DebugBackend, program_path: String, args: [String]) -> Result<(), String>:
+    backend.attach(program_path, args)
+
+fn _backend_detach(backend: DebugBackend) -> Result<(), String>:
+    backend.detach()
+
+fn _backend_run(backend: DebugBackend) -> Result<(), String>:
+    backend.run()
+
+fn _backend_pause(backend: DebugBackend) -> Result<(), String>:
+    backend.pause()
+
+fn _backend_resume(backend: DebugBackend) -> Result<(), String>:
+    backend.resume()
+
+fn _backend_step_over(backend: DebugBackend) -> Result<(), String>:
+    backend.step_over()
+
+fn _backend_step_in(backend: DebugBackend) -> Result<(), String>:
+    backend.step_in()
+
+fn _backend_step_out(backend: DebugBackend) -> Result<(), String>:
+    backend.step_out()
+
+fn _backend_add_breakpoint(backend: DebugBackend, file: String, line: Int) -> Result<Int, String>:
+    backend.add_breakpoint(file, line)
+
+fn _backend_remove_breakpoint(backend: DebugBackend, file: String, line: Int) -> Result<(), String>:
+    backend.remove_breakpoint(file, line)
+
+fn _backend_stack_trace(backend: DebugBackend) -> Result<[FrameInfo], String>:
+    backend.stack_trace()
+
+fn _backend_locals(backend: DebugBackend) -> Result<[VarInfo], String>:
+    backend.locals()
+
+fn _backend_evaluate(backend: DebugBackend, expr: String) -> Result<String, String>:
+    backend.evaluate(expr)
+
+fn _backend_current_location(backend: DebugBackend) -> Result<LocationInfo, String>:
+    backend.current_location()
+
+# Debug Coordinator - routes commands to the correct backend
+class DebugCoordinator:
+    session_manager: SessionManager
+    interpreter_backend: Option<DebugBackend>
+    smf_backend: Option<DebugBackend>
+    native_backend: Option<DebugBackend>
+    remote_backend: Option<DebugBackend>
+    replay_backend: Option<DebugBackend>
+    info_provider: Option<DebugInfoProvider>
+
+    static fn with_session_manager(sm: SessionManager) -> DebugCoordinator:
+        DebugCoordinator(
+            session_manager: sm,
+            interpreter_backend: None,
+            smf_backend: None,
+            native_backend: None,
+            remote_backend: None,
+            replay_backend: None,
+            info_provider: None,
+        )
+
+impl DebugCoordinator:
+    # Register a backend
+    me register_interpreter(backend: DebugBackend):
+        self.interpreter_backend = Some(backend)
+
+    me register_smf(backend: DebugBackend):
+        self.smf_backend = Some(backend)
+
+    me register_replay(backend: DebugBackend):
+        self.replay_backend = Some(backend)
+
+    me register_native(backend: DebugBackend):
+        self.native_backend = Some(backend)
+
+    me register_remote(backend: DebugBackend):
+        self.remote_backend = Some(backend)
+
+    me register_info_provider(provider: DebugInfoProvider):
+        self.info_provider = Some(provider)
+
+    fn resolve_source(addr: i64) -> SourceLocation?:
+        match self.info_provider:
+            case Some(p): _provider_addr_to_source(p, addr)
+            case None: nil
+
+    fn resolve_addr(file: String, line: Int) -> i64?:
+        match self.info_provider:
+            case Some(p): _provider_source_to_addr(p, file, line)
+            case None: nil
+
+    fn resolve_function(addr: i64) -> DebugFunction?:
+        match self.info_provider:
+            case Some(p): _provider_function_at(p, addr)
+            case None: nil
+
+    fn resolve_locals(addr: i64) -> [DebugVariable]:
+        match self.info_provider:
+            case Some(p): _provider_locals_at(p, addr)
+            case None: []
+
+    # Get the backend for a session
+    fn get_backend(session_id: String) -> Result<DebugBackend, String>:
+        match self.session_manager.get_session(session_id):
+            case Some(session):
+                match session.target_type:
+                    case TargetType.Interpreter:
+                        match self.interpreter_backend:
+                            case Some(b): Ok(b)
+                            case None: Err("Interpreter backend not registered")
+                    case TargetType.Smf:
+                        match self.smf_backend:
+                            case Some(b): Ok(b)
+                            case None: Err("SMF backend not registered")
+                    case TargetType.Native:
+                        match self.native_backend:
+                            case Some(b): Ok(b)
+                            case None: Err("Native backend not registered")
+                    case TargetType.Remote:
+                        match self.remote_backend:
+                            case Some(b): Ok(b)
+                            case None: Err("Remote backend not registered")
+            case None:
+                Err("Session not found: {session_id}")
+
+    # --- Delegated debug commands ---
+
+    me run_session(session_id: String) -> Result<(), String>:
+        val backend = self.get_backend(session_id)?
+        match self.session_manager.get_session(session_id):
+            case Some(session):
+                _backend_attach(backend, session.program_path, session.args)?
+                _backend_run(backend)?
+                self.session_manager.set_state(session_id, SessionState.Running)
+                Ok(())
+            case None:
+                Err("Session not found: {session_id}")
+
+    me pause_session(session_id: String) -> Result<(), String>:
+        val backend = self.get_backend(session_id)?
+        _backend_pause(backend)?
+        self.session_manager.set_state(session_id, SessionState.Paused)
+        Ok(())
+
+    me resume_session(session_id: String) -> Result<(), String>:
+        val backend = self.get_backend(session_id)?
+        _backend_resume(backend)?
+        self.session_manager.set_state(session_id, SessionState.Running)
+        Ok(())
+
+    fn step_over_session(session_id: String) -> Result<(), String>:
+        val backend = self.get_backend(session_id)?
+        _backend_step_over(backend)
+
+    fn step_in_session(session_id: String) -> Result<(), String>:
+        val backend = self.get_backend(session_id)?
+        _backend_step_in(backend)
+
+    fn step_out_session(session_id: String) -> Result<(), String>:
+        val backend = self.get_backend(session_id)?
+        _backend_step_out(backend)
+
+    me add_breakpoint_session(session_id: String, file: String, line: Int) -> Result<Int, String>:
+        val backend = self.get_backend(session_id)?
+        val bp_id = _backend_add_breakpoint(backend, file, line)?
+        self.session_manager.add_breakpoint(session_id, file, line)
+        Ok(bp_id)
+
+    fn remove_breakpoint_session(session_id: String, file: String, line: Int) -> Result<(), String>:
+        val backend = self.get_backend(session_id)?
+        _backend_remove_breakpoint(backend, file, line)
+
+    fn stack_trace_session(session_id: String) -> Result<[FrameInfo], String>:
+        val backend = self.get_backend(session_id)?
+        _backend_stack_trace(backend)
+
+    fn locals_session(session_id: String) -> Result<[VarInfo], String>:
+        val backend = self.get_backend(session_id)?
+        _backend_locals(backend)
+
+    fn evaluate_session(session_id: String, expr: String) -> Result<String, String>:
+        val backend = self.get_backend(session_id)?
+        _backend_evaluate(backend, expr)
+
+    fn location_session(session_id: String) -> Result<LocationInfo, String>:
+        val backend = self.get_backend(session_id)?
+        _backend_current_location(backend)
+
+    me terminate_session(session_id: String) -> Result<(), String>:
+        val backend = self.get_backend(session_id)?
+        _backend_detach(backend)?
+        self.session_manager.set_state(session_id, SessionState.Terminated)
+        Ok(())
+
+export DebugCoordinator, DebugBackend, FrameInfo, VarInfo, LocationInfo

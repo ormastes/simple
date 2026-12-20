@@ -1,0 +1,122 @@
+"""Configured Ready control for frozen optional-U32 groups and windows."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTakeDisposition,
+    ProcessingTicket, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32Count, ProcessingDbGroupU32CountIr}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_window_u32_ir.{ProcessingDbWindowU32SumIr}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence,
+    ProcessingSosixResult}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn assert_host_result(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket,
+        generation: u32, length: u64) -> ProcessingSosixResult:
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE)
+    assert(ticket.binding.session.slot == 17u32 and ticket.binding.session.generation == 3u32)
+    assert(ticket.operation.slot == 5u32 and ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt):
+            assert(processing_tickets_match(receipt.ticket, ticket))
+            assert(receipt.completion.status == 0i32 and receipt.completion.transferred == length)
+        case _: panic("portable operation did not complete")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(result.completion.completion.transferred == length)
+    assert(result.origin == ProcessingBackendOrigin.Host and result.device_readback_bytes.unwrap() == 0u64)
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("portable operation reported device evidence")
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    result
+
+fn assert_group(group: ProcessingDbGroupU32Count, key: u32?, first: i64, rows: i64, values: i64):
+    match key:
+        case Some(expected): assert(group.key.unwrap() == expected)
+        case None: assert(group.key.is_none())
+    assert(group.first_row == first and group.row_count == rows and group.value_count == values)
+
+fn exercise(profile: ProcessingBackendProfile):
+    val session = SosixCapabilityRef(slot: 17u32, generation: 3u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, profile, 5u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    val ready = scope.operations
+    val maximum = 0xffffffffu32
+    var keys: [u32] = [0u32, 13u32, 0u32, 7u32, maximum, 9u32]
+    var key_present: [bool] = [true, false, true, true, true, false]
+    var value_present: [bool] = [true, false, false, true, false, true]
+    val column = ProcessingDbJoinU32Column(values: keys, present: key_present)
+    val limited = ProcessingCpuOperation.GroupU32Count(ProcessingDbGroupU32CountIr(keys: column,
+        values_present: value_present, include_missing_keys: true, max_groups: 3))
+    assert(ready.prepare(limited).unwrap_err() == "db-group-output-limit")
+    val group = ProcessingCpuOperation.GroupU32Count(ProcessingDbGroupU32CountIr(keys: column,
+        values_present: value_present, include_missing_keys: true, max_groups: 4))
+    val group_plan = ready.prepare(group).unwrap()
+    keys[0] = 42u32
+    key_present[0] = false
+    value_present[0] = false
+
+    var input: [u32] = [maximum, maximum, maximum, maximum, 0u32, maximum]
+    var present: [bool] = [false, true, true, false, true, false]
+    val window = ProcessingDbJoinU32Column(values: input, present: present)
+    val invalid = ProcessingCpuOperation.WindowU32Sum(ProcessingDbWindowU32SumIr(
+        column: window, width: 2, min_observations: 3))
+    assert(ready.prepare(invalid).unwrap_err() == "db-window-invalid-min-observations")
+    val operation = ProcessingCpuOperation.WindowU32Sum(ProcessingDbWindowU32SumIr(
+        column: window, width: 2, min_observations: 1))
+    val window_plan = ready.prepare(operation).unwrap()
+    input[2] = 0u32
+    present[2] = false
+
+    val grouped = ready.submit(group_plan).unwrap()
+    assert(ready.submit(window_plan).is_err())
+    val group_output = assert_host_result(ready, grouped, 1u32, 112u64)
+    match group_output.output:
+        case ProcessingCpuOutput.GroupU32Count(groups):
+            assert(groups.len() == 4)
+            assert_group(groups[0], Some(0u32), 0, 2, 1)
+            assert_group(groups[1], None, 1, 2, 1)
+            assert_group(groups[2], Some(7u32), 3, 1, 1)
+            assert_group(groups[3], Some(maximum), 4, 1, 0)
+        case _: panic("expected typed group counts")
+
+    val ticket = ready.submit(window_plan).unwrap()
+    match ready.take_result_with_disposition(grouped):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: panic("stale group ticket consumed the window")
+    val window_output = assert_host_result(ready, ticket, 2u32, 96u64)
+    match window_output.output:
+        case ProcessingCpuOutput.WindowU32Sum(sums):
+            assert(sums.len() == 6)
+            assert(sums[0].sum.is_none() and sums[0].observations == 0)
+            assert(sums[1].sum.unwrap() == 4294967295u64 and sums[1].observations == 1)
+            assert(sums[2].sum.unwrap() == 8589934590u64 and sums[2].observations == 2)
+            assert(sums[3].sum.unwrap() == 4294967295u64 and sums[3].observations == 1)
+            assert(sums[4].sum.unwrap() == 0u64 and sums[4].observations == 1)
+            assert(sums[5].sum.unwrap() == 0u64 and sums[5].observations == 1)
+        case _: panic("expected typed window sums")
+    assert(scope.revoke() and owner.shutdown())
+
+fn assert_strict_validation():
+    val session = SosixCapabilityRef(slot: 17u32, generation: 3u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 5u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    val empty = ProcessingDbJoinU32Column(values: [], present: [])
+    val group = ProcessingCpuOperation.GroupU32Count(ProcessingDbGroupU32CountIr(keys: empty,
+        values_present: [], include_missing_keys: false, max_groups: -1))
+    val window = ProcessingCpuOperation.WindowU32Sum(ProcessingDbWindowU32SumIr(column: empty,
+        width: 0, min_observations: 0))
+    assert(scope.operations.prepare(group).unwrap_err() == "db-group-invalid-output-limit")
+    assert(scope.operations.prepare(window).unwrap_err() == "db-window-invalid-width")
+    assert(scope.revoke() and owner.shutdown())
+
+fn main() -> i64:
+    exercise(ProcessingBackendProfile.CpuReference)
+    exercise(ProcessingBackendProfile.CudaHybrid)
+    assert_strict_validation()
+    print("PASS configured Group and Window freeze, typed Host results, strict validation and one Ready ticket per operation")
+    0

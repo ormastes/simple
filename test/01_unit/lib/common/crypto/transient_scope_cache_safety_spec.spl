@@ -1,0 +1,45 @@
+"""Regression contract: std.common tables must stay valid across transient scratch scopes."""
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_bytes, sha256_stream_v1_new}
+use std.common.crypto.crc32.{crc32, crc32c}
+use std.common.json.tokenizer.{json_tokenize}
+use std.common.text_bytes.{text_to_bytes, text_to_utf8_bytes}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+
+describe "std.common transient-scope safety":
+    it "keeps SHA-256, CRC-32, and JSON tokenizer tables valid after a transient scope ends":
+        val abc_u8 = text_to_utf8_bytes("abc")
+        val kat_u8 = text_to_bytes("123456789")
+        val sample_json = "{{\"k\": 1, \"ok\": true}}"
+
+        val began = transient_scope_begin()
+        expect(began).to_equal(true)
+
+        var inner_stream = sha256_stream_v1_new()
+        expect(inner_stream.update(abc_u8)).to_equal(true)
+        expect(inner_stream.finish_hex()).to_equal(
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+        val inner_sha = sha256_bytes(abc_u8)
+        expect(inner_sha.len()).to_equal(32)
+        expect(crc32(kat_u8)).to_equal(0xCBF43926u32)
+        expect(crc32c(kat_u8)).to_equal(0xE3069283u32)
+        val inner_tokens = json_tokenize(sample_json)
+        expect(inner_tokens.len()).to_equal(9)
+        expect(inner_tokens[0]).to_equal(("LBRACE", "{{"))
+
+        val ended = transient_scope_end()
+        expect(ended).to_equal(true)
+
+        var outer_stream = sha256_stream_v1_new()
+        expect(outer_stream.update(abc_u8)).to_equal(true)
+        expect(outer_stream.finish_hex()).to_equal(
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+        val outer_sha = sha256_bytes(abc_u8)
+        expect(outer_sha).to_equal(inner_sha)
+        expect(crc32(kat_u8)).to_equal(0xCBF43926u32)
+        expect(crc32c(kat_u8)).to_equal(0xE3069283u32)
+        val outer_tokens = json_tokenize(sample_json)
+        expect(outer_tokens.len()).to_equal(9)
+        expect(outer_tokens[0]).to_equal(("LBRACE", "{{"))
+        expect(outer_tokens[8]).to_equal(("RBRACE", "}"))

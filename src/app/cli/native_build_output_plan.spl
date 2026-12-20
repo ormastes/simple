@@ -1,0 +1,124 @@
+# Lightweight output intent shared by the coordinator and authoritative worker.
+use app.io.env_ops.{env_set}
+use compiler.common.driver_core_modes.{OutputFormat, driver_output_format_native,
+    driver_output_format_both, driver_output_format_is_both}
+use compiler.driver.driver_build.smf_staged_parts_v1.{smf_staged_output_format_refusal_v1}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_is_value_consuming_flag, native_build_entry_and_sources_v1}
+
+pub fn native_build_output_format_v1(build_mode: text, emit_smf: bool,
+        explicit_native_output: bool, native_group: bool) -> OutputFormat:
+    if emit_smf or (build_mode == "dynload" and not explicit_native_output and not native_group):
+        return driver_output_format_both()
+    driver_output_format_native()
+
+pub fn native_build_apply_failure_policy_v1(args: [text]):
+    # Shared by the full CLI and bootstrap_main's direct focused capsule route.
+    # Call after option validation. Preserve flag order, and leave ambient
+    # settings untouched when no policy flag was supplied.
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if native_build_is_value_consuming_flag(arg):
+            index = index + 2
+            continue
+        if arg == "--fail-fast":
+            env_set("SIMPLE_COMPILE_FAIL_FAST", "1")
+        elif arg == "--keep-going":
+            env_set("SIMPLE_COMPILE_FAIL_FAST", "0")
+        elif arg == "--go-to-end":
+            env_set("SIMPLE_COMPILE_FAIL_FAST", "0")
+            env_set("SIMPLE_NATIVE_GO_TO_END", "1")
+        index = index + 1
+
+
+# The unified pool publishes a focused input list before the worker
+# parses its options. Bulk builds must stay on the directory-capable route.
+# reason: CLI flag predicate over the raw argument vector.
+@allow(primitive_api)
+pub fn native_build_whole_source_requested_v1(args: [text]) -> bool:
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if native_build_is_value_consuming_flag(arg):
+            index = index + 2
+            continue
+        if arg == "--whole-source":
+            return true
+        index = index + 1
+    false
+
+pub fn native_build_is_standalone_flag_v1(arg: text) -> bool:
+    arg == "--entry-closure" or arg == "--whole-source" or arg == "--low-memory" or arg == "--verbose" or arg == "-v" or arg == "--strip" or arg == "--no-strip" or arg == "--debug" or arg == "-g" or arg == "--emit-smf" or arg == "--emit-object" or arg == "--emit-entry-object" or arg == "--emit-archive" or arg == "--emit-shared" or arg == "--library-units" or arg == "--library-units-dynlib" or arg == "--no-library-units" or arg == "--file-workers" or arg == "--no-file-workers" or arg == "--parse-sharding" or arg == "--no-parse-sharding" or arg == "--xray" or arg == "--xray-startup-consumer" or arg == "--no-startup-extensions" or arg == "--release" or arg == "--release-optimized" or arg == "--no-borrow-check" or arg == "--no-mangle" or arg == "--no-incremental" or arg == "--clean" or arg == "--fail-fast" or arg == "--keep-going" or arg == "--go-to-end" or arg == "--keep-intermediates" or arg == "--print-intermediates" or arg == "--explain-profile"
+
+pub fn native_build_parse_sharding_arg_v1(args: [text]) -> text:
+    """Resolve deprecated CLI-only parse-sharding policy from argv.
+
+    Environment-based parse-sharding control was removed: default builds
+    return "" (file -> obj default, keeping HIR worker sizing enabled without
+    spawning parse shards). Only explicit --parse-sharding / --parse-sharding=1
+    enables parse shards, and --no-parse-sharding / --parse-sharding=0 returns "0".
+    """
+    var selected = ""
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if native_build_is_value_consuming_flag(arg) and index + 1 < args.len():
+            index = index + 2
+            continue
+        if arg == "--parse-sharding" or arg == "--parse-sharding=1":
+            selected = "1"
+        elif arg == "--no-parse-sharding" or arg == "--parse-sharding=0":
+            selected = "0"
+        index = index + 1
+    selected
+
+# reason: CLI flag + environment predicate shared by shard/file-worker scheduling and specs
+@allow(primitive_api)
+pub fn native_build_emit_entry_object_requested_v1(args: [text], emit_object_env: text) -> bool:
+    args.contains("--emit-entry-object") or emit_object_env == "entry"
+
+pub fn native_build_mir_output_requires_full_set_v1(args: [text], selective: bool,
+        native_group: bool = false) -> bool:
+    """True only for an output that still packages from the whole MIR set.
+    Both (default dynload, --emit-smf) records per-module SMF parts as shards
+    emit (compiler.driver.driver_build.smf_staged_parts_v1), so it shards."""
+    if not native_build_mir_output_is_both_v1(args, selective, native_group):
+        return false
+    smf_staged_output_format_refusal_v1(driver_output_format_both()) != ""
+
+pub fn native_build_mir_output_is_both_v1(args: [text], selective: bool,
+        native_group: bool = false) -> bool:
+    """True when argv is known to select OutputFormat.Both; uncertain argv is
+    false (existing worker admission decides). Selective MIR has a separate authoritative lane.
+    This is scheduling preflight, not argument validation or lane admission.
+    """
+    if selective: return false
+    var mode = "dynload"
+    var emit_smf = false
+    var explicit_native = false
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if native_build_is_value_consuming_flag(arg):
+            if index + 1 >= args.len(): return false
+            index = index + 1
+            if arg == "--mode" or arg == "--build-mode": mode = args[index]
+        elif arg.starts_with("--mode="):
+            mode = arg.substring(7)
+        elif arg.starts_with("--build-mode="):
+            mode = arg.substring(13)
+        elif arg == "--emit-smf":
+            emit_smf = true
+        elif arg == "--emit-object" or arg == "--emit-entry-object" or
+                arg == "--emit-archive" or arg == "--emit-shared":
+            explicit_native = true
+        elif arg.starts_with("-") and not native_build_is_standalone_flag_v1(arg):
+            # Recognized inline value options cannot consume a following mode
+            # or emit flag. Unknown options may: defer to normal worker parsing.
+            val equals = arg.index_of("=")
+            if equals < 0 or not native_build_is_value_consuming_flag(arg.substring(0, equals)):
+                return false
+        index = index + 1
+    if mode != "dynload" and mode != "one-binary": return false
+    driver_output_format_is_both(native_build_output_format_v1(mode, emit_smf,
+        explicit_native, native_group))

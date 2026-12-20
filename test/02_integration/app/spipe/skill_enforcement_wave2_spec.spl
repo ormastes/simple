@@ -1,0 +1,138 @@
+# Purpose: integration test for Wave 2 SPipe MCP tools, domain readers, and fast policy benchmark.
+# @req REQ-SUE-002 REQ-SUE-005 REQ-SUE-006 REQ-SUE-007 REQ-SUE-011
+
+use std.spec.*
+use std.io.{file_read}
+use app.spipe_mcp.main.{spipe_mcp_handle_message}
+use app.inspect.main.{inspect_file_static}
+use std.common.sdn.query.{sdn_compute_snapshot_token, file_inspect_render}
+use std.nogc_sync_mut.spipe.file_role_registry.{spipe_default_file_role_registry}
+use std.nogc_sync_mut.spipe.hook_event.{spipe_hook_normalize_v2}
+use std.nogc_sync_mut.spipe.skill_enforcement.{spipe_evaluate_file_access}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+fn _mcp_list_req(id: i64) -> text:
+    "{" + "\"jsonrpc\":\"2.0\",\"id\":" + id.to_text() + ",\"method\":\"tools/list\"" + "}"
+
+fn _mcp_call_req(id: i64, tool_name: text, args_json: text) -> text:
+    "{" +
+        "\"jsonrpc\":\"2.0\",\"id\":" + id.to_text() + ",\"method\":\"tools/call\"," +
+        "\"params\":" + "{" + "\"name\":\"" + tool_name + "\",\"arguments\":" + args_json + "}" +
+    "}"
+
+describe "SPipe skill enforcement Wave 2 integration":
+    it "advertises and executes spipe_provider_matrix, spipe_buffer_excerpt, and spipe_buffer_patch_preview":
+        val list_resp = spipe_mcp_handle_message(_mcp_list_req(10))
+        expect(list_resp).to_contain("spipe_provider_matrix")
+        expect(list_resp).to_contain("spipe_buffer_excerpt")
+        expect(list_resp).to_contain("spipe_buffer_patch_preview")
+
+        val matrix_resp = spipe_mcp_handle_message(_mcp_call_req(11, "spipe_provider_matrix", "{" + "}"))
+        expect(matrix_resp).to_contain("claude")
+        expect(matrix_resp).to_contain("codex")
+        expect(matrix_resp).to_contain("antigravity")
+        expect(matrix_resp).to_contain("kimi")
+        expect(matrix_resp).to_contain("qualified_on_host")
+
+        val policy_path = "config/check/sdn_seal_policy.sdn"
+        val policy_raw = file_read(policy_path)
+        val policy_ver = sdn_compute_snapshot_token(policy_raw)
+
+        val excerpt_args = "{" +
+            "\"path\":\"" + policy_path + "\"," +
+            "\"expected_version\":\"" + policy_ver + "\"," +
+            "\"encoding\":\"utf-8\"," +
+            "\"start_line\":1," +
+            "\"end_line\":5" +
+        "}"
+        val excerpt_resp = spipe_mcp_handle_message(_mcp_call_req(12, "spipe_buffer_excerpt", excerpt_args))
+        expect(excerpt_resp).to_contain("ok")
+        expect(excerpt_resp).to_contain("seal_policy")
+        expect(excerpt_resp).to_contain(policy_ver)
+
+        val missing_args = "{" + "\"path\":\"config/check/does_not_exist_wave2.sdn\",\"start_line\":1,\"end_line\":2" + "}"
+        val missing_resp = spipe_mcp_handle_message(_mcp_call_req(13, "spipe_buffer_excerpt", missing_args))
+        expect(missing_resp).to_contain("unavailable")
+
+        val stale_args = "{" +
+            "\"path\":\"" + policy_path + "\"," +
+            "\"expected_version\":\"snap-stale-000\"," +
+            "\"encoding\":\"utf-8\"," +
+            "\"start_line\":1," +
+            "\"end_line\":2," +
+            "\"replacement\":\"# stale test\"" +
+        "}"
+        val stale_resp = spipe_mcp_handle_message(_mcp_call_req(14, "spipe_buffer_patch_preview", stale_args))
+        expect(stale_resp).to_contain("stale_version")
+        expect(stale_resp).to_contain("snap-stale-000")
+
+        val valid_patch_args = "{" +
+            "\"path\":\"" + policy_path + "\"," +
+            "\"expected_version\":\"" + policy_ver + "\"," +
+            "\"encoding\":\"utf-8\"," +
+            "\"start_line\":1," +
+            "\"end_line\":1," +
+            "\"replacement\":\"# Preview header\"" +
+        "}"
+        val preview_resp = spipe_mcp_handle_message(_mcp_call_req(15, "spipe_buffer_patch_preview", valid_patch_args))
+        expect(preview_resp).to_contain("preview")
+        expect(preview_resp).to_contain("@@ -")
+        expect(file_read(policy_path)).to_equal(policy_raw)
+
+    it "dispatches inspect_file_static through domain readers for .simple-theme, .sdnstream, and rules.sdl":
+        val theme_path = "config/themes/aetheric.simple-theme"
+        val theme_res = inspect_file_static(theme_path, file_read(theme_path), "")
+        expect(theme_res.status).to_equal("completed")
+        expect(theme_res.kind).to_equal("web.theme")
+        expect(theme_res.original_exit_code).to_equal(0)
+        expect(theme_res.returned).to_be_greater_than(0)
+        expect(theme_res.columns.len()).to_be_greater_than(0)
+        expect(theme_res.rows.len()).to_be_greater_than(0)
+        expect(theme_res.next_commands.len()).to_be_greater_than(0)
+        expect(file_inspect_render(theme_res, "json")).to_contain("web.theme")
+
+        val stream_path = "test/fixtures/scenario_quality_evidence/baseline/legacy_case_events.sdnstream"
+        val stream_res = inspect_file_static(stream_path, file_read(stream_path), "")
+        expect(stream_res.status).to_equal("completed")
+        expect(stream_res.kind).to_equal("sdn.stream")
+        expect(stream_res.original_exit_code).to_equal(0)
+        expect(stream_res.returned).to_be_greater_than(0)
+        expect(stream_res.columns.len()).to_be_greater_than(0)
+        expect(stream_res.rows.len()).to_be_greater_than(0)
+        expect(stream_res.next_commands.len()).to_be_greater_than(0)
+
+        val rules_path = "rules.sdl"
+        val rules_res = inspect_file_static(rules_path, file_read(rules_path), "")
+        expect(rules_res.status).to_equal("completed")
+        expect(rules_res.kind).to_equal("policy.rules_sdl")
+        expect(rules_res.original_exit_code).to_equal(0)
+        expect(rules_res.returned).to_be_greater_than(0)
+        expect(rules_res.columns.len()).to_be_greater_than(0)
+        expect(rules_res.rows.len()).to_be_greater_than(0)
+        expect(rules_res.next_commands.len()).to_be_greater_than(0)
+
+    it "evaluates 100 warm in-process spipe_evaluate_file_access lookups within zero-I/O latency budget":
+        val reg = spipe_default_file_role_registry()
+        val ev = spipe_hook_normalize_v2(
+            "claude", "PreToolUse", "Read", "run-bench", "main", "",
+            1, 1, 1, ".", "simple", "doc/08_tracking/test/test_db.sdn",
+            false, 0, 0, "", "verify", "spipe"
+        )
+        # Warm-up single lookup before timing
+        val warm_dec = spipe_evaluate_file_access(reg, ev, None, "managed", "")
+        expect(warm_dec.decision).to_equal("deny")
+
+        val t0 = rt_time_now_unix_micros()
+        var deny_count: i64 = 0
+        var i: i64 = 0
+        while i < 100:
+            val dec = spipe_evaluate_file_access(reg, ev, None, "managed", "")
+            if dec.decision == "deny":
+                deny_count = deny_count + 1
+            i = i + 1
+        val t1 = rt_time_now_unix_micros()
+        val elapsed_ms = (t1 - t0) / 1000
+
+        expect(deny_count).to_equal(100)
+        expect(elapsed_ms).to_be_less_than(500)

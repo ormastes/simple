@@ -1,0 +1,208 @@
+# CSO-06: Per-writer isolation, read-only reviewer, arch mismatch without host fallback, provider separation, and 2-row partial retry.
+# @cover src/app/orchestrator/caret_worker_dispatch_v1.spl
+# @req REQ-CSO-06
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.sha256_text
+use app.orchestrator.caret_worker_dispatch_v1.{
+    CaretWorkerInventoryRecordV1, CaretLaunchPlanV1, CaretWorkerReceiptV1,
+    caret_dispatch_registry_new_v1, caret_registry_register_worker_v1,
+    caret_registry_prepare_launch_v1, caret_registry_apply_receipt_v1,
+    caret_registry_mark_uncertain_v1, caret_registry_mark_dirty_worktree_v1,
+    caret_registry_reconcile_restart_v1, caret_registry_relaunch_v1}
+
+fn _worker_sim_a() -> CaretWorkerInventoryRecordV1:
+    CaretWorkerInventoryRecordV1(
+        worker_id: "sim-a",
+        listen_addr: "127.0.0.1:49101",
+        token: "tok-sim-a",
+        capability_rev: 2,
+        last_heartbeat_ms: 10000,
+        stale_after_ms: 5000,
+        placement_expires_at_ms: 60000,
+        arch: "x86_64",
+        os_name: "linux",
+        runtime_class: "podman-rootless",
+        cpu_capacity_millis: 4000,
+        cpu_reserved_millis: 0,
+        mem_capacity_mib: 8192,
+        mem_reserved_mib: 0,
+        max_concurrent_launches: 4,
+        active_launches: 0,
+        provider_checks: {"claude": "ready", "codex": "unavailable"},
+        draining: false,
+        revoked: false
+    )
+
+fn _plan(group_id: text, row_index: i64, request_uid: text, role: text,
+        image_arch: text, provider: text) -> CaretLaunchPlanV1:
+    CaretLaunchPlanV1(
+        group_id: group_id,
+        row_index: row_index,
+        request_uid: request_uid,
+        controller_id: "ctrl-a",
+        worker_id: "sim-a",
+        auto_place: false,
+        environment_kind: "container",
+        image_ref: "ghcr.io/simple/caret-agent:v1",
+        image_digest: sha256_text("image-v1"),
+        image_arch: image_arch,
+        project_snapshot_digest: sha256_text("snap-v1"),
+        revision_ref: "refs/heads/main",
+        patch_digest: "",
+        role: role,
+        provider: provider,
+        profile_ref: "default",
+        cpu_millis: 1000,
+        memory_mib: 2048,
+        pty_cols: 120,
+        pty_rows: 40,
+        plan_digest: ""
+    )
+
+fn _receipt(request_uid: text, plan_digest: text, container_id: text,
+        worktree_path: text, read_only: bool, generation: i64,
+        intent_retained: bool, process_started: bool, provider_answered: bool,
+        provider_state: text, error_code: text) -> CaretWorkerReceiptV1:
+    CaretWorkerReceiptV1(
+        request_uid: request_uid,
+        plan_digest: plan_digest,
+        worker_id: "sim-a",
+        allocation_id: "alloc-" + request_uid,
+        container_id: container_id,
+        image_digest: sha256_text("image-v1"),
+        workspace_digest: sha256_text("ws-" + request_uid),
+        worktree_path: worktree_path,
+        read_only_mount: read_only,
+        provider_pid: if process_started: 5000 + generation else: -1,
+        smux_session: "smux-a",
+        smux_pane: if process_started: "%1" else: "",
+        generation: generation,
+        intent_retained: intent_retained,
+        process_started: process_started,
+        provider_answered: provider_answered,
+        provider_state: provider_state,
+        error_code: error_code
+    )
+
+describe "CSO-06 Isolation, architecture mismatch, provider separation, and partial group retry":
+    it "enforces per-writer writable worktree isolation and read-only reviewer mounts":
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _worker_sim_a())
+
+        val (r1, p_w1) = caret_registry_prepare_launch_v1(reg, _plan("grp-iso", 0, "uid-w1", "writer", "x86_64", "claude"), 11000).unwrap()
+        val (r2, p_w2) = caret_registry_prepare_launch_v1(r1, _plan("grp-iso", 1, "uid-w2", "writer", "x86_64", "claude"), 11000).unwrap()
+        val (r3, p_rev) = caret_registry_prepare_launch_v1(r2, _plan("grp-iso", 2, "uid-rev", "reviewer", "x86_64", "claude"), 11000).unwrap()
+
+        # Writer cannot mount read-only.
+        val bad_ro = _receipt("uid-w1", p_w1.plan_digest, "ctr-w1", "/wt/w1", true, 1, true, true, true, "ready", "")
+        expect(caret_registry_apply_receipt_v1(r3, "uid-w1", bad_ro).unwrap_err()).to_equal("worker-writer-readonly-forbidden")
+
+        # Distinct writable worktrees succeed for both writers.
+        val good_w1 = _receipt("uid-w1", p_w1.plan_digest, "ctr-w1", "/wt/w1", false, 1, true, true, true, "ready", "")
+        val (r4, a_w1) = caret_registry_apply_receipt_v1(r3, "uid-w1", good_w1).unwrap()
+        expect(a_w1.state).to_equal("Running")
+
+        # Second writer colliding on first writer's worktree fails.
+        val collide_w2 = _receipt("uid-w2", p_w2.plan_digest, "ctr-w2", "/wt/w1", false, 1, true, true, true, "ready", "")
+        expect(caret_registry_apply_receipt_v1(r4, "uid-w2", collide_w2).unwrap_err()).to_equal("worker-writer-worktree-collision")
+
+        val good_w2 = _receipt("uid-w2", p_w2.plan_digest, "ctr-w2", "/wt/w2", false, 1, true, true, true, "ready", "")
+        val (r5, a_w2) = caret_registry_apply_receipt_v1(r4, "uid-w2", good_w2).unwrap()
+        expect(a_w2.state).to_equal("Running")
+
+        # Reviewer must be read-only.
+        val bad_rev = _receipt("uid-rev", p_rev.plan_digest, "ctr-rev", "/wt/rev", false, 1, true, true, true, "ready", "")
+        expect(caret_registry_apply_receipt_v1(r5, "uid-rev", bad_rev).unwrap_err()).to_equal("worker-reviewer-must-be-readonly")
+
+        val good_rev = _receipt("uid-rev", p_rev.plan_digest, "ctr-rev", "/wt/rev", true, 1, true, true, true, "ready", "")
+        val (_, a_rev) = caret_registry_apply_receipt_v1(r5, "uid-rev", good_rev).unwrap()
+        expect(a_rev.state).to_equal("Running")
+
+    it "rejects container image architecture mismatch without host-process substitution":
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _worker_sim_a())
+
+        val arm_plan = _plan("grp-arch", 0, "uid-arm64", "writer", "arm64", "claude")
+        val arch_err = caret_registry_prepare_launch_v1(reg, arm_plan, 11000)
+        expect(arch_err.unwrap_err()).to_equal("worker-image-arch-mismatch")
+        expect(reg.allocations.contains_key("uid-arm64")).to_equal(false)
+
+        # Even if plan matches arch, container receipt with empty container_id (host fallback) is rejected.
+        val (r1, p_x86) = caret_registry_prepare_launch_v1(reg, _plan("grp-arch", 0, "uid-x86", "writer", "x86_64", "claude"), 11000).unwrap()
+        val host_sub = _receipt("uid-x86", p_x86.plan_digest, "", "/wt/x86", false, 1, true, true, true, "ready", "")
+        expect(caret_registry_apply_receipt_v1(r1, "uid-x86", host_sub).unwrap_err()).to_equal("worker-container-required")
+
+    it "keeps intent_retained, process_started, and provider_answered distinct":
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _worker_sim_a())
+
+        val (r1, p1) = caret_registry_prepare_launch_v1(reg, _plan("grp-prov", 0, "uid-prov-1", "writer", "x86_64", "codex"), 11000).unwrap()
+        expect(r1.allocations["uid-prov-1"].state).to_equal("IntentRetained")
+
+        # Worker retained intent only, process not yet started.
+        val retained_only = _receipt("uid-prov-1", p1.plan_digest, "ctr-p1", "/wt/p1", false, 1, true, false, false, "unprobed", "")
+        val (r2, a2) = caret_registry_apply_receipt_v1(r1, "uid-prov-1", retained_only).unwrap()
+        expect(a2.state).to_equal("IntentRetained")
+
+        # Process + smux pane started, while provider is unavailable and has not answered.
+        val started_unavail = _receipt("uid-prov-1", p1.plan_digest, "ctr-p1", "/wt/p1", false, 1, true, true, false, "unavailable", "")
+        val (_, a3) = caret_registry_apply_receipt_v1(r2, "uid-prov-1", started_unavail).unwrap()
+        expect(a3.state).to_equal("Running")
+        val rec3 = a3.receipt.unwrap()
+        expect(rec3.process_started).to_equal(true)
+        expect(rec3.provider_answered).to_equal(false)
+        expect(rec3.provider_state).to_equal("unavailable")
+
+    it "retries one failed row in a 2-row concurrent group without duplicating the running sibling or losing restart reconciliation":
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _worker_sim_a())
+
+        val row0 = _plan("grp-2row", 0, "uid-row-0", "writer", "x86_64", "claude")
+        val row1 = _plan("grp-2row", 1, "uid-row-1", "writer", "x86_64", "codex")
+        val (r1, p0) = caret_registry_prepare_launch_v1(reg, row0, 11000).unwrap()
+        val (r2, p1) = caret_registry_prepare_launch_v1(r1, row1, 11000).unwrap()
+        expect(r2.workers["sim-a"].active_launches).to_equal(2)
+        expect(r2.workers["sim-a"].cpu_reserved_millis).to_equal(2000)
+
+        # Row 0 starts cleanly; Row 1 fails.
+        val ok0 = _receipt("uid-row-0", p0.plan_digest, "ctr-row-0", "/wt/row0", false, 1, true, true, true, "ready", "")
+        val (r3, _) = caret_registry_apply_receipt_v1(r2, "uid-row-0", ok0).unwrap()
+        val fail1 = _receipt("uid-row-1", p1.plan_digest, "", "", false, 1, true, false, false, "unavailable", "provider-exec-failed")
+        val (r4, a1_fail) = caret_registry_apply_receipt_v1(r3, "uid-row-1", fail1).unwrap()
+        expect(a1_fail.state).to_equal("Failed")
+        expect(r4.allocations["uid-row-0"].state).to_equal("Running")
+        expect(r4.allocations["uid-row-0"].receipt.unwrap().container_id).to_equal("ctr-row-0")
+        # Row 1 reservation was released while Row 0 reservation stayed intact.
+        expect(r4.workers["sim-a"].active_launches).to_equal(1)
+        expect(r4.workers["sim-a"].cpu_reserved_millis).to_equal(1000)
+
+        # Retrying Row 0 is idempotent (no duplicate reservation); retrying Row 1 increments generation.
+        val (r5, _) = caret_registry_prepare_launch_v1(r4, row0, 11500).unwrap()
+        expect(r5.allocations["uid-row-0"].generation).to_equal(1)
+        expect(r5.workers["sim-a"].active_launches).to_equal(1)
+
+        val (r6, p1_retry) = caret_registry_prepare_launch_v1(r5, row1, 11500).unwrap()
+        expect(r6.allocations["uid-row-1"].generation).to_equal(2)
+        expect(r6.allocations["uid-row-1"].state).to_equal("IntentRetained")
+        expect(r6.workers["sim-a"].active_launches).to_equal(2)
+
+        val ok1 = _receipt("uid-row-1", p1_retry.plan_digest, "ctr-row-1-g2", "/wt/row1", false, 2, true, true, true, "ready", "")
+        val (r7, a1_ok) = caret_registry_apply_receipt_v1(r6, "uid-row-1", ok1).unwrap()
+        expect(a1_ok.state).to_equal("Running")
+
+        # Mark Row 1 uncertain with dirty_worktree=true; retry is blocked until restart reconciliation.
+        val r8 = caret_registry_mark_dirty_worktree_v1(caret_registry_mark_uncertain_v1(r7, "uid-row-1"), "uid-row-1", true)
+        expect(caret_registry_prepare_launch_v1(r8, row1, 12000).unwrap_err()).to_equal("launch-allocation-uncertain-reconcile-required")
+
+        # Restart reconciliation: Row 0 confirmed live; Row 1 unconfirmed -> RecoveryRequired with dirty_worktree preserved.
+        val r9 = caret_registry_reconcile_restart_v1(r8, "sim-a", ["uid-row-0"])
+        expect(r9.allocations["uid-row-0"].state).to_equal("Running")
+        expect(r9.allocations["uid-row-1"].state).to_equal("RecoveryRequired")
+        expect(r9.allocations["uid-row-1"].dirty_worktree).to_equal(true)
+        expect(r9.workers["sim-a"].active_launches).to_equal(1)
+
+        # Relaunch after reconciliation increments generation (2 -> 3) and preserves dirty_worktree.
+        val (r10, _) = caret_registry_relaunch_v1(r9, "uid-row-1", 12500).unwrap()
+        expect(r10.allocations["uid-row-1"].generation).to_equal(3)
+        expect(r10.allocations["uid-row-1"].dirty_worktree).to_equal(true)
+        expect(r10.allocations["uid-row-1"].state).to_equal("IntentRetained")

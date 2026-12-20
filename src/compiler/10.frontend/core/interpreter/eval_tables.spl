@@ -1,0 +1,1949 @@
+# Core Interpreter — Function/Struct/Enum Tables & Annotation Scanner
+#
+# Split from eval.spl. Contains:
+# - Function table (hash map): func_table_register, func_table_lookup, etc.
+# - Function return type table: func_register_return_type, func_lookup_return_type
+# - Must-Use registry (R9): must_use_register, must_use_is_registered, etc.
+# - Annotation scanner: must_use_scan_source (scans for @must_use, @init, @teardown, @when, @cfg)
+# - Struct definition table: struct_table_register, struct_table_lookup, etc.
+# - Enum type registry: enum_table_register, enum_table_lookup, etc.
+# - Phantom struct registry: phantom_struct_register, phantom_struct_is_registered
+# - Match exhaustiveness helpers
+#
+# All evaluation returns a value_id (i64). Errors indicated by -1 (VAL_NONE).
+
+# Explicit owners for names the seed resolved through its flat namespace;
+# the pure-Simple HIR resolves per module and reported them as unresolved.
+use compiler.core.ast.{arm_get_pattern, decl_get_name, decl_get_param_types, decl_get_ret_type, expr_get}
+use compiler.core.ast_expr.{EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_IDENT}
+use compiler.core.interpreter.eval_state.{eval_warnings}
+use compiler.common.diagnostics.interpreter_policy_ids.{interpreter_policy_tag}
+use compiler.core.cfg_platform.{cfg_detect_os, cfg_detect_arch, cfg_detect_cpu, cfg_eval_key_value}
+use compiler.core.ast.{module_get_path}
+use compiler.core.ast_types.{CoreExpr, CoreStmt, CoreDecl}
+use compiler.core.interpreter.hashmap.{HM_SIZE, hm_hash_text, hm_make_global_buckets}
+
+# ===== Function Table (Hash Map) =====
+# Maps function name -> decl_id for call resolution
+pub var ft_keys: [text] = []
+var ft_vals: [i64] = []
+var ft_buckets: [i64] = []
+var ft_nexts: [i64] = []
+
+# Caller-aware function ownership. The historical flat table remains for
+# compatibility, but cannot distinguish two modules which define the same
+# bare name. Parallel arrays are indexed by HM_SIZE = 256 chained hash buckets
+# so (owner, name), (caller, local_name), (caller, alias), and per-name owner
+# counts resolve in O(1) average time on the call hot path.
+var fto_owners: [text] = []
+var fto_names: [text] = []
+var fto_vals: [i64] = []
+var fto_buckets: [i64] = []
+var fto_nexts: [i64] = []
+
+var fto_name_keys: [text] = []
+var fto_name_counts: [i64] = []
+var fto_name_buckets: [i64] = []
+var fto_name_nexts: [i64] = []
+
+var fib_callers: [text] = []
+var fib_names: [text] = []
+var fib_source_names: [text] = []
+var fib_owners: [text] = []
+var fib_buckets: [i64] = []
+var fib_nexts: [i64] = []
+# Bindings whose local name differs from the source name (`use m.{A as B}`).
+# Zero means no local name can alias a class, so a struct-table miss needs no
+# import-route probe (struct_resolve_for_caller hot path).
+var fib_alias_count: i64 = 0
+# Alias bindings whose LOCAL name is class-like (upper camel case), and the
+# name-hash buckets those local names fall in. A struct-table miss can only be
+# an aliased class when its own bucket is flagged, so an unrelated uppercase
+# miss (`Mk(i)`, an enum name) never reaches the owner-keyed probes.
+var fib_class_alias_count: i64 = 0
+var fib_class_alias_buckets: [bool] = []
+
+# Memo of struct_resolve_for_caller's caller-dependent answers, keyed by
+# (name, caller). Only shared names and class-alias candidates reach it; the
+# bucket comes from the name hash the flat probe already computed, so a hit
+# never hashes the caller's module path (hm_hash_text is a per-byte loop and a
+# path is ~100 bytes). Any class-table or import-binding mutation marks it
+# stale; it is rebuilt empty on the next caller-dependent lookup.
+var srm_names: [text] = []
+var srm_callers: [text] = []
+var srm_vals: [i64] = []
+var srm_buckets: [i64] = []
+var srm_nexts: [i64] = []
+var srm_stale: bool = true
+
+fn _fib_note_alias(local_name: text):
+    fib_alias_count = fib_alias_count + 1
+    if local_name == "": return
+    val first = local_name[0]
+    if first < "A" or first > "Z": return
+    if fib_class_alias_buckets.len() == 0:
+        var fill: i64 = 0
+        while fill < HM_SIZE:
+            fib_class_alias_buckets.push(false)
+            fill = fill + 1
+    fib_class_alias_buckets[hm_hash_text(local_name) % HM_SIZE] = true
+    fib_class_alias_count = fib_class_alias_count + 1
+
+var fmn_callers: [text] = []
+var fmn_aliases: [text] = []
+var fmn_owners: [text] = []
+var fmn_buckets: [i64] = []
+var fmn_nexts: [i64] = []
+var fmn_caller_buckets: [i64] = []
+var fmn_caller_nexts: [i64] = []
+
+# Cached generator-body check indexed by dense decl_id (-1 = uncached, 0 = no, 1 = yes).
+# Cleared on func_table_reset() so recycled decl_ids after ast_reset() never
+# inherit stale generator classifications from an earlier module run.
+var _yield_cache: [i64] = []
+
+# Chain-probe counter for deterministic O(1) lookup verification in unit specs.
+var _eval_table_chain_probes: i64 = 0
+
+# ===== Function Return Types (Hash Map) =====
+var frt_keys: [text] = []
+var frt_vals: [i64] = []
+var frt_buckets: [i64] = []
+var frt_nexts: [i64] = []
+
+# ===== Decl Owner File Tracking (coverage attribution) =====
+#
+# Maps decl_id -> the source file that DEFINED it, captured at registration
+# time. module_get_path() alone is only correct for whichever module is
+# CURRENTLY being parsed/loaded; once module_loader_core flattens every
+# file's functions and impl-methods into the bare-name func_table, a call
+# into another module's function needs ITS OWN file, not whatever module
+# happens to be parsing right now. Populated by
+# module_loader_core.register_module_functions() for DECL_FN and DECL_IMPL
+# methods — the pure-Simple counterpart of the seed's RC1 (impl-method owner
+# tagging, b6a43042) / RC2 (entry-script owner fallback, 40fa02ee) fixes.
+#
+# decl_id is a dense, monotonically-increasing global arena index (see
+# decl_alloc in _Ast/decl_nodes.spl), so a direct-indexed array with
+# "" padding gives O(1) get/set without a hash map.
+var dof_files: [text] = []
+
+# The general function table also holds flattened names authored as free
+# functions. Only a matching DECL_IMPL member may witness a query snapshot.
+var ordered_query_methods_v1: Dict<i64, bool> = {}
+
+# @allow(primitive_api) Uses the declaration arena ordinal to register this instance query method.
+pub fn func_register_ordered_query_method_v1(target: text, name: text, decl_id: i64):
+    if name.ends_with("__ordered_query_rows_v1") and name == target + "__ordered_query_rows_v1":
+        ordered_query_methods_v1[decl_id] = true
+
+# @allow(primitive_api) Tests whether the declaration arena ordinal was registered as a query method.
+pub fn func_is_ordered_query_method_v1(decl_id: i64) -> bool:
+    ordered_query_methods_v1.has(decl_id)
+
+fn decl_owner_file_reset():
+    dof_files = []
+
+pub fn decl_owner_file_set(decl_id: i64, file: text):
+    if decl_id < 0: return
+    while dof_files.len() <= decl_id:
+        dof_files.push("")
+    dof_files[decl_id] = file
+
+fn decl_owner_file_get(decl_id: i64) -> text:
+    if decl_id < 0 or decl_id >= dof_files.len(): return ""
+    dof_files[decl_id]
+
+# ===== Must-Use Function Registry (Hash Map, R9) =====
+var mu_keys: [text] = []
+var mu_reasons: [text] = []
+var mu_buckets: [i64] = []
+var mu_nexts: [i64] = []
+pub var must_use_critical_mode: bool = false
+
+# @init and @teardown function name lists
+pub var init_functions: [text] = []
+pub var teardown_functions: [text] = []
+
+# @when conditional compilation — skipped decl names
+pub var when_disabled_decls: [text] = []
+
+fn when_check_condition(condition: text) -> bool:
+    # Evaluate @when condition for build/profile and target predicates.
+    val cond = condition.trim()
+
+    if cond == "true": return true
+    if cond == "false": return false
+    if cond == "debug": return true     # Always true in interpreter mode
+    if cond == "release": return false  # False in interpreter mode
+    if cond == "interpreter": return true
+    if cond == "compiled": return false
+
+    # Platform shorthands
+    if cond == "win" or cond == "windows":
+        return cfg_detect_os() == "windows"
+    if cond == "linux":
+        return cfg_detect_os() == "linux"
+    if cond == "mac" or cond == "macos" or cond == "darwin":
+        return cfg_detect_os() == "macos"
+    if cond == "freebsd":
+        return cfg_detect_os() == "freebsd"
+    if cond == "openbsd":
+        return cfg_detect_os() == "openbsd"
+    if cond == "netbsd":
+        return cfg_detect_os() == "netbsd"
+    if cond == "android":
+        return cfg_detect_os() == "android"
+    if cond == "unix":
+        val os = cfg_detect_os()
+        val is_unix = os == "linux" or os == "macos"
+        val is_unix2 = os == "freebsd" or os == "openbsd"
+        val is_unix3 = os == "netbsd" or os == "android"
+        return is_unix or is_unix2 or is_unix3 or os == "unix"
+
+    # CPU/arch shorthands
+    if cond == "x86_64" or cond == "amd64" or cond == "x64":
+        return cfg_detect_arch() == "x86_64"
+    if cond == "x86" or cond == "i386" or cond == "i686":
+        return cfg_detect_arch() == "x86"
+    if cond == "aarch64" or cond == "arm64":
+        return cfg_detect_arch() == "aarch64"
+    if cond == "arm" or cond == "armv7" or cond == "armv6":
+        return cfg_detect_arch() == "arm"
+    if cond == "riscv64":
+        return cfg_detect_arch() == "riscv64"
+    if cond == "riscv32":
+        return cfg_detect_arch() == "riscv32"
+    if cond == "ppc64le" or cond == "ppc64el" or cond == "powerpc64le":
+        return cfg_detect_arch() == "ppc64le"
+
+    # Key-value forms: os=linux, os=="linux", arch=x86_64, cpu=arm64, feature=foo.
+    if cond.contains("=="):
+        val parts = cond.split("==")
+        if parts.len() >= 2:
+            return cfg_eval_key_value(parts[0], parts[1])
+    if cond.contains("="):
+        val parts = cond.split("=")
+        if parts.len() >= 2:
+            return cfg_eval_key_value(parts[0], parts[1])
+
+    # Unknown condition: default to true (don't skip existing code silently).
+    true
+
+pub fn func_table_reset():
+    ft_keys = []
+    ft_vals = []
+    ft_buckets = hm_make_global_buckets()
+    ft_nexts = []
+    fto_owners = []
+    fto_names = []
+    fto_vals = []
+    fto_buckets = hm_make_global_buckets()
+    fto_nexts = []
+    fto_name_keys = []
+    fto_name_counts = []
+    fto_name_buckets = hm_make_global_buckets()
+    fto_name_nexts = []
+    func_import_binding_reset()
+    frt_keys = []
+    frt_vals = []
+    frt_buckets = hm_make_global_buckets()
+    frt_nexts = []
+    mu_keys = []
+    mu_reasons = []
+    mu_buckets = hm_make_global_buckets()
+    mu_nexts = []
+    must_use_critical_mode = false
+    decl_owner_file_reset()
+    ordered_query_methods_v1 = {}
+    yield_cache_reset()
+    _eval_table_chain_probes = 0
+
+fn yield_cache_reset():
+    _yield_cache = []
+
+# reason: core-interpreter dense decl_id arena index and tri-state (-1/0/1) generator cache read
+@allow(primitive_api) # reason: core-interpreter dense decl_id arena index and tri-state (-1/0/1) generator cache read
+pub fn func_yield_cache_get(decl_id: i64) -> i64:
+    if decl_id < 0 or decl_id >= _yield_cache.len():
+        return -1
+    _yield_cache[decl_id]
+
+# reason: core-interpreter dense decl_id arena index and bool generator classification write
+@allow(primitive_api) # reason: core-interpreter dense decl_id arena index and bool generator classification write
+pub fn func_yield_cache_set(decl_id: i64, has_yield: bool):
+    if decl_id < 0:
+        return
+    while _yield_cache.len() <= decl_id:
+        _yield_cache.push(-1)
+    _yield_cache[decl_id] = if has_yield: 1 else: 0
+
+pub fn eval_table_chain_probes_reset():
+    _eval_table_chain_probes = 0
+
+# reason: core-interpreter O(1) hash-chain probe telemetry returns raw i64 step count
+@allow(primitive_api) # reason: core-interpreter O(1) hash-chain probe telemetry returns raw i64 step count
+pub fn eval_table_chain_probes_get() -> i64:
+    _eval_table_chain_probes
+
+# Co-compiled signature-collision detection.
+#
+# The interpreter func_table is a bare-name namespace, and the import loader
+# flattens all files into it, so two files that each define the same
+# helper with differing signatures silently mis-dispatch: the
+# second registration clobbers the first (last-write-wins), and a call to the
+# clobbered version dispatches to the wrong body — silent wrong-result or crash.
+# This is a non-breaking diagnostic only; the fix is to rename one helper.
+# See bug `compiler_cross_module_private_symbol_collision_2026-06-16`.
+#
+# Scope widened 2026-08-01: this used to skip every name not starting with `_`
+# and every method registration (`Type__method`). Both skips were blind spots,
+# not safety: a public free function lives in the SAME last-write-wins table as
+# a private one, and a `Type__method` key is unique per TYPE, not per MODULE —
+# two modules defining `impl Type` with the same method name clobber each other
+# identically. Because of those skips, "no collision warning was printed" was
+# routinely misread as "nothing collided". Do not reintroduce them. See
+# doc/08_tracking/bug/diag_stage_facet_cross_module_collision_under_test_2026-07-06.md
+var _ftr_collision_warned: [text] = []
+
+fn _ftr_sig_differs(a_did: i64, b_did: i64) -> bool:
+    if decl_get_ret_type(a_did) != decl_get_ret_type(b_did):
+        return true
+    val ap = decl_get_param_types(a_did)
+    val bp = decl_get_param_types(b_did)
+    if ap.len() != bp.len():
+        return true
+    var i = 0
+    while i < ap.len():
+        if ap[i] != bp[i]:
+            return true
+        i = i + 1
+    false
+
+fn _ftr_collision_kind(name: text) -> text:
+    if name.contains("__"):
+        return "method"
+    if name.starts_with("_"):
+        return "private helper"
+    "public function"
+
+# Same-signature arm gate. Default OFF.
+#
+# Two co-compiled definitions with IDENTICAL signatures are not harmless. One
+# silently wins and the other is discarded, and because the signatures agree no
+# type error, no arity error and no ambiguity fallback can ever fire — the call
+# just runs a different module's body than the one the caller imported. It is
+# the only collision shape undetectable from the call site, and it was the one
+# shape this warning never reported.
+#
+# Measured 2026-08-01 on the Rust seed: 313 distinct same-signature collisions
+# are co-compiled into the import graph of even a 3-example spec, against 38
+# differing-signature ones. Reporting them unconditionally would bury the
+# existing warning, so this arm is opt-in via
+# SIMPLE_DIAG_SAME_SIGNATURE_COLLISION=1. Warn-only; deliberately not fatal.
+#
+# See doc/08_tracking/bug/vacuous_spec_census_2026-07-30.md
+# ("A FOURTH vacuity shape: name-collision hijack").
+extern fn rt_env_get_i64(key: text, default_value: i64) -> i64
+
+var _ftr_samesig_diag: i64 = -1
+var _ftr_samesig_notice_printed: bool = false
+
+fn _ftr_samesig_diag_enabled() -> bool:
+    # Memoised in a slot: func_table_register is a hot path and rt_env_get_i64 is
+    # itself a linear environ scan (see ast_env_var_quadratic_parse_2026-06-13),
+    # so this must not be re-read per registration.
+    if _ftr_samesig_diag == -1:
+        _ftr_samesig_diag = rt_env_get_i64("SIMPLE_DIAG_SAME_SIGNATURE_COLLISION", 0)
+    _ftr_samesig_diag == 1
+
+fn _ftr_is_shared_class_method(name: text) -> bool:
+    val sep = name.index_of("__")
+    if sep <= 0:
+        return false
+    val sdecl = struct_table_lookup(name[0:sep])
+    sdecl >= 0 and struct_decl_is_shared_name(sdecl)
+
+fn _ftr_warn_collision(name: text, existing_did: i64, new_did: i64):
+    # Private helpers, public free functions and `Type__method` registrations all
+    # share this one flat table, so all three are checked. See the note above the
+    # `_ftr_collision_warned` declaration before narrowing this again.
+    if existing_did == new_did:
+        return
+    if _ftr_is_shared_class_method(name):
+        # `Type__method` of a class name several modules declare: dispatch is
+        # owner-keyed (struct_member_decl), so each module keeps its own body.
+        return
+    if not _ftr_sig_differs(existing_did, new_did):
+        # SAME-SIGNATURE COLLISION. This used to be an unconditional `return`.
+        # See `_ftr_samesig_diag` above for why that was backwards.
+        if not _ftr_samesig_diag_enabled():
+            # Default: ONE compact notice per process (the family is hundreds of
+            # names; per-symbol listing stays opt-in) so the shape is never silent.
+            if not _ftr_samesig_notice_printed:
+                _ftr_samesig_notice_printed = true
+                print "[WARN] same-signature co-compiled definitions detected (first: '{name}'); one silently wins and the rest are discarded, so a call may run a different module's body than the one it imported. Set SIMPLE_DIAG_SAME_SIGNATURE_COLLISION=1 to list every symbol. [compiler_cross_module_private_symbol_collision]"
+            return
+        var k = 0
+        while k < _ftr_collision_warned.len():
+            if _ftr_collision_warned[k] == "samesig:{name}":
+                return
+            k = k + 1
+        _ftr_collision_warned.push("samesig:{name}")
+        val same_kind = _ftr_collision_kind(name)
+        print "[WARN] {same_kind} '{name}' has co-compiled definitions with the SAME signature; one silently wins and the rest are discarded. No type/arity error can fire, so a call resolves to a different module's body than the one it imported — a silent wrong answer, and the shape that makes an importing spec vacuous. Rename one of the definitions. [compiler_cross_module_private_symbol_collision]"
+        return
+    var j = 0
+    while j < _ftr_collision_warned.len():
+        if _ftr_collision_warned[j] == name:
+            return
+        j = j + 1
+    _ftr_collision_warned.push(name)
+    val kind = _ftr_collision_kind(name)
+    print "[WARN] {kind} '{name}' has co-compiled definitions with differing signatures; calls resolve by bare name (last-write-wins) and may dispatch to the wrong one — silent wrong-result or crash. Rename the conflicting helper(s). [compiler_cross_module_private_symbol_collision]"
+
+pub fn func_table_register(name: text, decl_id: i64):
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = ft_buckets[bucket]
+    while idx != -1:
+        if ft_keys[idx] == name:
+            _ftr_warn_collision(name, ft_vals[idx], decl_id)
+            ft_vals[idx] = decl_id
+            return
+        idx = ft_nexts[idx]
+    # New entry
+    val new_idx = ft_keys.len()
+    ft_keys.push(name)
+    ft_vals.push(decl_id)
+    ft_nexts.push(ft_buckets[bucket])
+    ft_buckets[bucket] = new_idx
+
+pub fn func_table_lookup(name: text) -> i64:
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = ft_buckets[bucket]
+    while idx != -1:
+        if ft_keys[idx] == name:
+            return ft_vals[idx]
+        idx = ft_nexts[idx]
+    -1
+
+var _hm_pair_last_a: text = ""
+var _hm_pair_last_ha: i64 = 0
+var _hm_pair_last_b: text = ""
+var _hm_pair_last_hb: i64 = 0
+
+fn _hm_pair_bucket(a: text, b: text) -> i64:
+    var ha: i64 = 0
+    if a == _hm_pair_last_a:
+        ha = _hm_pair_last_ha
+    else:
+        ha = hm_hash_text(a)
+        _hm_pair_last_a = a
+        _hm_pair_last_ha = ha
+    var hb: i64 = 0
+    if b == _hm_pair_last_b:
+        hb = _hm_pair_last_hb
+    else:
+        hb = hm_hash_text(b)
+        _hm_pair_last_b = b
+        _hm_pair_last_hb = hb
+    var mixed = (ha * 1099511628211) xor (hb + 2654435761)
+    if mixed < 0:
+        mixed = 0 - mixed
+        if mixed < 0:
+            mixed = 0
+    mixed % HM_SIZE
+
+fn _fto_name_owner_count_inc(name: text):
+    if fto_name_buckets.len() == 0:
+        fto_name_buckets = hm_make_global_buckets()
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = fto_name_buckets[bucket]
+    while idx != -1:
+        if fto_name_keys[idx] == name:
+            fto_name_counts[idx] = fto_name_counts[idx] + 1
+            return
+        idx = fto_name_nexts[idx]
+    val new_idx = fto_name_keys.len()
+    fto_name_keys.push(name)
+    fto_name_counts.push(1)
+    fto_name_nexts.push(fto_name_buckets[bucket])
+    fto_name_buckets[bucket] = new_idx
+
+# reason: core-interpreter per-name owner count query returns raw i64 count
+@allow(primitive_api) # reason: core-interpreter per-name owner count query returns raw i64 count
+pub fn func_owner_count(name: text) -> i64:
+    if fto_name_buckets.len() == 0:
+        return 0
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = fto_name_buckets[bucket]
+    while idx != -1:
+        _eval_table_chain_probes = _eval_table_chain_probes + 1
+        if fto_name_keys[idx] == name:
+            return fto_name_counts[idx]
+        idx = fto_name_nexts[idx]
+    0
+
+pub fn func_table_register_owned(owner: text, name: text, decl_id: i64):
+    if fto_buckets.len() == 0:
+        fto_buckets = hm_make_global_buckets()
+    val bucket = _hm_pair_bucket(owner, name)
+    var idx = fto_buckets[bucket]
+    while idx != -1:
+        if fto_owners[idx] == owner and fto_names[idx] == name:
+            fto_vals[idx] = decl_id
+            return
+        idx = fto_nexts[idx]
+    val new_idx = fto_names.len()
+    fto_owners.push(owner)
+    fto_names.push(name)
+    fto_vals.push(decl_id)
+    fto_nexts.push(fto_buckets[bucket])
+    fto_buckets[bucket] = new_idx
+    _fto_name_owner_count_inc(name)
+
+pub fn func_table_lookup_owned(owner: text, name: text) -> i64:
+    if fto_names.len() == 0 or fto_buckets.len() == 0:
+        return -1
+    val bucket = _hm_pair_bucket(owner, name)
+    var idx = fto_buckets[bucket]
+    while idx != -1:
+        _eval_table_chain_probes = _eval_table_chain_probes + 1
+        if fto_owners[idx] == owner and fto_names[idx] == name:
+            return fto_vals[idx]
+        idx = fto_nexts[idx]
+    -1
+
+pub fn func_import_binding_reset():
+    fib_callers = []
+    fib_names = []
+    fib_source_names = []
+    fib_owners = []
+    fib_buckets = hm_make_global_buckets()
+    fib_nexts = []
+    fib_alias_count = 0
+    fib_class_alias_count = 0
+    fib_class_alias_buckets = []
+    srm_stale = true
+    fmn_callers = []
+    fmn_aliases = []
+    fmn_owners = []
+    fmn_buckets = hm_make_global_buckets()
+    fmn_nexts = []
+    fmn_caller_buckets = hm_make_global_buckets()
+    fmn_caller_nexts = []
+
+pub fn func_module_namespace_register(caller: text, alias: text, owner: text):
+    if alias == "" or owner == "":
+        return
+    if fmn_buckets.len() == 0:
+        fmn_buckets = hm_make_global_buckets()
+    if fmn_caller_buckets.len() == 0:
+        fmn_caller_buckets = hm_make_global_buckets()
+    val bucket = _hm_pair_bucket(caller, alias)
+    var idx = fmn_buckets[bucket]
+    while idx != -1:
+        if fmn_callers[idx] == caller and fmn_aliases[idx] == alias:
+            fmn_owners[idx] = owner
+            return
+        idx = fmn_nexts[idx]
+    val new_idx = fmn_aliases.len()
+    fmn_callers.push(caller)
+    fmn_aliases.push(alias)
+    fmn_owners.push(owner)
+    fmn_nexts.push(fmn_buckets[bucket])
+    fmn_buckets[bucket] = new_idx
+    val caller_bucket = hm_hash_text(caller) % HM_SIZE
+    fmn_caller_nexts.push(fmn_caller_buckets[caller_bucket])
+    fmn_caller_buckets[caller_bucket] = new_idx
+
+pub fn func_module_namespace_lookup(caller: text, alias: text) -> text:
+    if alias == "" or fmn_buckets.len() == 0:
+        return ""
+    val bucket = _hm_pair_bucket(caller, alias)
+    var idx = fmn_buckets[bucket]
+    while idx != -1:
+        _eval_table_chain_probes = _eval_table_chain_probes + 1
+        if fmn_callers[idx] == caller and fmn_aliases[idx] == alias:
+            return fmn_owners[idx]
+        idx = fmn_nexts[idx]
+    ""
+
+pub fn func_resolve_module_member_for_caller(
+    caller: text, alias: text, member: text
+) -> i64:
+    val owner = func_module_namespace_lookup(caller, alias)
+    if owner == "":
+        return -1
+    func_resolve_for_caller_depth(owner, member, 0)
+
+# Result of `func_flat_lookup_for_caller` when `name` has co-compiled
+# definitions in several owner modules and the caller selects none of them.
+# Owner decision 2026-11-09 (bug jit_co_compiled_definition_ambiguity_debt_2026-09-15):
+# that is a compile error requiring qualification, never the flat table's
+# last-write-wins pick. Callers turn it into `eval_set_error`.
+pub val FUNC_LOOKUP_AMBIGUOUS: i64 = -2
+
+# Distinct owner modules that registered a definition of `name`
+# (`func_table_register_owned`), in registration order.
+# Cold diagnostic helper: normal calls query `func_owner_count(name)` without
+# allocating an `owners: [text]` array.
+pub fn func_owners_of(name: text) -> [text]:
+    if func_owner_count(name) == 0:
+        return []
+    var owners: [text] = []
+    var i = 0
+    while i < fto_names.len():
+        if fto_names[i] == name:
+            owners.push(fto_owners[i])
+        i = i + 1
+    owners
+
+pub fn func_ambiguous_call_message(caller: text, name: text, owners: [text]) -> text:
+    "ambiguous call to '{name}': {owners.len()} co-compiled definitions ({owners.join(\", \")}) and '{caller}' neither defines nor imports it, so no definition can be selected. Qualify the reference with a selective import (use <module>.{{{name}}}) naming the intended definition, or rename the duplicate definitions to unique names. [compiler_cross_module_private_symbol_collision]"
+
+pub fn func_flat_lookup_for_caller(caller: text, name: text) -> i64:
+    val candidate = func_table_lookup(name)
+    if candidate < 0:
+        return -1
+    if fmn_caller_buckets.len() > 0:
+        val caller_bucket = hm_hash_text(caller) % HM_SIZE
+        var idx = fmn_caller_buckets[caller_bucket]
+        while idx != -1:
+            _eval_table_chain_probes = _eval_table_chain_probes + 1
+            if fmn_callers[idx] == caller and
+               func_resolve_for_caller_depth(fmn_owners[idx], name, 0) == candidate:
+                return -1
+            idx = fmn_caller_nexts[idx]
+    # The caller reached this legacy flat lookup because
+    # `func_resolve_for_caller` found no owned definition and no import route.
+    # With a single owner the flat pick IS that owner's definition; with
+    # several it is whichever registered last -- ambiguous, so refuse.
+    if func_owner_count(name) >= 2:
+        return FUNC_LOOKUP_AMBIGUOUS
+    candidate
+
+fn func_import_binding_names(name: text) -> (text, text):
+    # Selective imports encode `source:local` in the parser's use-decl list.
+    # Decode once at registration, not on every call through the alias.
+    val parts = name.split(":")
+    if parts.len() == 2 and parts[0] != "" and parts[1] != "":
+        return (parts[0], parts[1])
+    (name, name)
+
+pub fn func_import_binding_register(caller: text, name: text, owner: text):
+    if fib_buckets.len() == 0:
+        fib_buckets = hm_make_global_buckets()
+    val binding_names = func_import_binding_names(name)
+    val source_name = binding_names.0
+    val local_name = binding_names.1
+    srm_stale = true
+    val bucket = _hm_pair_bucket(caller, local_name)
+    var idx = fib_buckets[bucket]
+    while idx != -1:
+        if fib_callers[idx] == caller and fib_names[idx] == local_name:
+            fib_source_names[idx] = source_name
+            fib_owners[idx] = owner
+            if source_name != local_name:
+                _fib_note_alias(local_name)
+            return
+        idx = fib_nexts[idx]
+    val new_idx = fib_names.len()
+    fib_callers.push(caller)
+    fib_names.push(local_name)
+    fib_source_names.push(source_name)
+    fib_owners.push(owner)
+    fib_nexts.push(fib_buckets[bucket])
+    fib_buckets[bucket] = new_idx
+    if source_name != local_name:
+        _fib_note_alias(local_name)
+
+pub fn func_import_binding_route(caller: text, name: text) -> (text, text):
+    if fib_names.len() == 0 or fib_buckets.len() == 0:
+        return ("", "")
+    val bucket = _hm_pair_bucket(caller, name)
+    var idx = fib_buckets[bucket]
+    while idx != -1:
+        _eval_table_chain_probes = _eval_table_chain_probes + 1
+        if fib_callers[idx] == caller and fib_names[idx] == name:
+            return (fib_owners[idx], fib_source_names[idx])
+        idx = fib_nexts[idx]
+    ("", "")
+
+pub fn func_import_binding_lookup(caller: text, name: text) -> text:
+    func_import_binding_route(caller, name).0
+
+fn func_resolve_for_caller_depth(caller: text, name: text, depth: i64) -> i64:
+    if depth > 8: return -1
+    val own = func_table_lookup_owned(caller, name)
+    if own >= 0:
+        return own
+    val route = func_import_binding_route(caller, name)
+    val imported_owner = route.0
+    val imported_name = route.1
+    if imported_owner != "" and imported_owner != caller:
+        val did = func_table_lookup_owned(imported_owner, imported_name)
+        if did >= 0:
+            return did
+        # Re-export chain: the imported module (typically a facade that did
+        # `export use owner.{source as local}`) does not define the local name
+        # itself, but it registered its own source binding for the real owner.
+        # Follow that chain. Returning -1 here would let the call evaluator's
+        # legacy flat-table fallback silently dispatch to an unrelated
+        # same-named fn (last-write-wins) — the env_get hijack behind
+        # doc/08_tracking/bug/interp_env_get_name_collision_nil_root_2026-07-26.md
+        return func_resolve_for_caller_depth(imported_owner, imported_name, depth + 1)
+    # No caller route is safer than silently selecting an unrelated module's
+    # last-write-wins entry.  The call evaluator may apply its legacy fallback.
+    -1
+
+pub fn func_resolve_for_caller(caller: text, name: text) -> i64:
+    func_resolve_for_caller_depth(caller, name, 0)
+
+# Bare CALL `name(args)` from `caller` that both declares `name` and
+# selectively imports another module's `name` (`use alpha.{same_name}` beside
+# a local `fn same_name(n: i64)`): both definitions are visible and the call's
+# arguments choose (`eval_pick_own_or_import`, eval_calls.spl).
+# `func_resolve_for_caller` alone returned the local one by name, so a
+# two-text call ran the `(i64)` body. Returns (own, imported) decl ids, or
+# (-1, -1) when the caller sees only one definition. Rust seed twins:
+# `select_flatten_call_candidate` (HIR) and `own_vs_import_bound`
+# (interpreter). Bug: seed_same_name_fn_binding_2026-11-27.
+pub val FUNC_LOOKUP_OWN_IMPORT_AMBIGUOUS: i64 = -3
+
+@allow(primitive_api) # reason: core-interpreter dense decl_id arena index pair
+pub fn func_own_import_pair(caller: text, name: text) -> (i64, i64):
+    if fib_names.len() == 0:
+        return (-1, -1)
+    val own = func_table_lookup_owned(caller, name)
+    if own < 0:
+        return (-1, -1)
+    val route = func_import_binding_route(caller, name)
+    if route.0 == "" or route.0 == caller:
+        return (-1, -1)
+    val imported = func_resolve_for_caller_depth(route.0, route.1, 1)
+    if imported < 0 or imported == own:
+        return (-1, -1)
+    (own, imported)
+
+pub fn func_own_import_ambiguous_message(name: text) -> text:
+    "ambiguous call to '{name}': this module defines '{name}' and also imports one with the same arity but a different signature. Rename one definition or import the other under an alias. [compiler_cross_module_private_symbol_collision]"
+
+fn func_table_remove(name: text) -> bool:
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var prev: i64 = -1
+    var idx = ft_buckets[bucket]
+    while idx != -1:
+        if ft_keys[idx] == name:
+            if prev == -1:
+                ft_buckets[bucket] = ft_nexts[idx]
+            else:
+                ft_nexts[prev] = ft_nexts[idx]
+            ft_keys[idx] = ""
+            ft_vals[idx] = -1
+            return true
+        prev = idx
+        idx = ft_nexts[idx]
+    false
+
+fn func_remove_return_type(name: text) -> bool:
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var prev: i64 = -1
+    var idx = frt_buckets[bucket]
+    while idx != -1:
+        if frt_keys[idx] == name:
+            if prev == -1:
+                frt_buckets[bucket] = frt_nexts[idx]
+            else:
+                frt_nexts[prev] = frt_nexts[idx]
+            frt_keys[idx] = ""
+            frt_vals[idx] = -1
+            return true
+        prev = idx
+        idx = frt_nexts[idx]
+    false
+
+# ===== Owner-Guarded Removal (pure_interp_registry_2026-07-17) =====
+#
+# func_table/struct_table are bare-name (non-module-qualified) maps: two
+# modules registering the same name silently overwrite (last-write-wins).
+# If module A registers "helper" then module B (loaded later) also
+# registers "helper", the table now holds B's decl_id. If A is later
+# selectively unloaded (interp_unload_module), a blind
+# func_table_remove("helper") would delete the entry — even though it is
+# currently B's LIVE registration, not A's. That deletes an unrelated
+# module's function out from under it: a cross-module registry corruption
+# via unload, in the same failure class documented for the Rust seed
+# (see doc/08_tracking/bug/mcp_stdio_smoke_seed_flat_registry_len_i64_2026-07-17.md).
+#
+# These _owned variants are additive (existing func_table_remove /
+# func_remove_return_type / struct_table_remove are untouched for any
+# caller not yet migrated) and no-op when the current owner does not match
+# the expected decl_id, preserving whichever module's registration is
+# actually live.
+
+fn func_table_remove_owned(name: text, expected_decl_id: i64) -> bool:
+    val current = func_table_lookup(name)
+    if current != expected_decl_id:
+        return false
+    func_table_remove(name)
+
+fn func_remove_return_type_owned(name: text, expected_decl_id: i64) -> bool:
+    # If a DIFFERENT decl currently owns this bare name in func_table, its
+    # return-type entry belongs to that owner too — leave it alone. Safe to
+    # remove when nobody (-1) or our own decl currently owns the name.
+    val current = func_table_lookup(name)
+    if current >= 0 and current != expected_decl_id:
+        return false
+    func_remove_return_type(name)
+
+fn func_register_return_type(name: text, ret_type: i64):
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = frt_buckets[bucket]
+    while idx != -1:
+        if frt_keys[idx] == name:
+            frt_vals[idx] = ret_type
+            return
+        idx = frt_nexts[idx]
+    val new_idx = frt_keys.len()
+    frt_keys.push(name)
+    frt_vals.push(ret_type)
+    frt_nexts.push(frt_buckets[bucket])
+    frt_buckets[bucket] = new_idx
+
+fn func_lookup_return_type(name: text) -> i64:
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = frt_buckets[bucket]
+    while idx != -1:
+        if frt_keys[idx] == name:
+            return frt_vals[idx]
+        idx = frt_nexts[idx]
+    -1
+
+# ===== Must-Use Registry Functions (R9) =====
+
+fn must_use_register(name: text, reason: text):
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = mu_buckets[bucket]
+    while idx != -1:
+        if mu_keys[idx] == name:
+            mu_reasons[idx] = reason
+            return
+        idx = mu_nexts[idx]
+    val new_idx = mu_keys.len()
+    mu_keys.push(name)
+    mu_reasons.push(reason)
+    mu_nexts.push(mu_buckets[bucket])
+    mu_buckets[bucket] = new_idx
+
+fn must_use_is_registered(name: text) -> bool:
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = mu_buckets[bucket]
+    while idx != -1:
+        if mu_keys[idx] == name: return true
+        idx = mu_nexts[idx]
+    false
+
+fn must_use_get_reason(name: text) -> text:
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = mu_buckets[bucket]
+    while idx != -1:
+        if mu_keys[idx] == name: return mu_reasons[idx]
+        idx = mu_nexts[idx]
+    ""
+
+fn must_use_is_critical() -> bool:
+    must_use_critical_mode
+
+class MustUseSourceScanState:
+    pending_must_use: bool
+    pending_reason: text
+    pending_init: bool
+    pending_teardown: bool
+    pending_when: text
+
+    # This must remain a mutable method: returning this five-field state from a
+    # free helper would copy it at every line under Simple value semantics.
+    # `@always_inline` is established for free functions, but not for `me`
+    # methods, so the interpreter method dispatch is an intentional bounded
+    # tradeoff (once per source line) until method inlining is supported.
+    me scan_line(line: text):
+        # Preserve the scanner's historical leading trim exactly: spaces and
+        # tabs are ignored, while every other character (including CR) stays.
+        # Byte-level indexing avoids per-character heap string allocations.
+        val line_blen: i64 = line.byte_len()
+        var trim_start: i64 = 0
+        while trim_start < line_blen:
+            val tb: i64 = line.byte_at(trim_start) as i64
+            if tb != 32 and tb != 9:
+                break
+            trim_start = trim_start + 1
+        val trimmed = if trim_start == 0: line else: line.substring(trim_start, line_blen)
+        val t_blen: i64 = trimmed.byte_len()
+        # Annotation lines may add one pending action while preserving another
+        # (for example, @must_use followed by @cfg).  Keep annotation
+        # consumption separate from the generic intervening-code cancellation
+        # below so a non-comment annotation never cancels itself.
+        var annotation_consumed: bool = false
+        val first_b: i64 = if t_blen > 0: trimmed.byte_at(0) as i64 else: 0
+        if first_b == 35 and t_blen >= 7 and (trimmed.byte_at(1) as i64) == 32 and (trimmed.byte_at(2) as i64) == 64:
+            # Check for @profile(critical)
+            if trimmed.starts_with("# @profile(critical)"):
+                annotation_consumed = true
+                must_use_critical_mode = true
+            # Check for @tailrec annotation — marks function for tail-call optimization
+            if trimmed.starts_with("# @tailrec"):
+                annotation_consumed = true
+                self.pending_init = false  # @tailrec isn't @init
+                self.pending_teardown = false
+                # Simply note the next fn as tailrec-annotated for warning purposes
+
+            # Check for @init annotation
+            if trimmed.starts_with("# @init"):
+                annotation_consumed = true
+                self.pending_init = true
+            # Check for @teardown annotation
+            if trimmed.starts_with("# @teardown"):
+                annotation_consumed = true
+                self.pending_teardown = true
+            # Check for @when(condition) conditional compilation (comment form: backward compat)
+            if trimmed.starts_with("# @when("):
+                annotation_consumed = true
+                # Extract condition: "# @when(condition)"
+                var wci: i64 = 8
+                while wci < t_blen and (trimmed.byte_at(wci) as i64) != 41:
+                    wci = wci + 1
+                self.pending_when = trimmed.substring(8, wci)
+            # Check for @must_use
+            if trimmed.starts_with("# @must_use"):
+                annotation_consumed = true
+                self.pending_must_use = true
+                # Extract reason from @must_use("reason")
+                self.pending_reason = ""
+                if trimmed.contains("(\""):
+                    # Find text between (" and ")
+                    var in_reason: bool = false
+                    var reason_chars: [text] = []
+                    var ri: i64 = 0
+                    while ri < t_blen:
+                        if in_reason:
+                            val r_start = ri
+                            while ri < t_blen and (trimmed.byte_at(ri) as i64) != 34:
+                                ri = ri + 1
+                            if ri > r_start:
+                                reason_chars.push(trimmed.substring(r_start, ri))
+                            if ri < t_blen:
+                                in_reason = false
+                        elif ri + 1 < t_blen and (trimmed.byte_at(ri) as i64) == 40 and (trimmed.byte_at(ri + 1) as i64) == 34:
+                            in_reason = true
+                            ri = ri + 1
+                        ri = ri + 1
+                    self.pending_reason = reason_chars.join("")
+        # Check for @cfg(condition) — new proper syntax (no # prefix)
+        if first_b == 64 and t_blen >= 5 and trimmed.starts_with("@cfg("):
+            annotation_consumed = true
+            var cci: i64 = 5
+            var cfg_depth: i64 = 1
+            while cci < t_blen:
+                val cb: i64 = trimmed.byte_at(cci) as i64
+                if cb == 40:
+                    cfg_depth = cfg_depth + 1
+                elif cb == 41:
+                    cfg_depth = cfg_depth - 1
+                    if cfg_depth == 0:
+                        break
+                cci = cci + 1
+            var cfg_cond = trimmed.substring(5, cci).trim()
+            # Convert @cfg("key", "value") to key=value form
+            if cfg_cond.contains(","):
+                val cfg_parts = cfg_cond.split(",")
+                if cfg_parts.len() >= 2:
+                    var cfg_key = cfg_parts[0].trim()
+                    var cfg_val = cfg_parts[1].trim()
+                    # Strip quotes
+                    val k_blen = cfg_key.byte_len()
+                    if k_blen >= 2 and (cfg_key.byte_at(0) as i64) == 34 and (cfg_key.byte_at(k_blen - 1) as i64) == 34:
+                        cfg_key = cfg_key.substring(1, k_blen - 1)
+                    val v_blen = cfg_val.byte_len()
+                    if v_blen >= 2 and (cfg_val.byte_at(0) as i64) == 34 and (cfg_val.byte_at(v_blen - 1) as i64) == 34:
+                        cfg_val = cfg_val.substring(1, v_blen - 1)
+                    cfg_cond = "{cfg_key}={cfg_val}"
+            self.pending_when = cfg_cond
+        # Check if line declares a function (and we have a pending annotation)
+        if self.pending_must_use:
+            if trimmed.starts_with("fn "):
+                # Extract function name
+                var fi: i64 = 3
+                while fi < t_blen:
+                    val fb: i64 = trimmed.byte_at(fi) as i64
+                    if fb == 40 or fb == 32 or fb == 58:
+                        break
+                    fi = fi + 1
+                val fname = trimmed.substring(3, fi)
+                if fname != "":
+                    must_use_register(fname, self.pending_reason)
+                self.pending_must_use = false
+                self.pending_reason = ""
+            elif annotation_consumed == false and trimmed.starts_with("# ") == false and trimmed != "":
+                # Non-comment, non-empty line without fn => cancel pending
+                self.pending_must_use = false
+                self.pending_reason = ""
+        # Handle @init and @teardown function registration
+        if self.pending_init or self.pending_teardown or self.pending_when != "":
+            if trimmed.starts_with("fn ") or trimmed.starts_with("val ") or trimmed.starts_with("var "):
+                # Extract declaration name
+                var anno_start: i64 = 3
+                if trimmed.starts_with("val ") or trimmed.starts_with("var "):
+                    anno_start = 4
+                var anno_fi: i64 = anno_start
+                while anno_fi < t_blen:
+                    val ab: i64 = trimmed.byte_at(anno_fi) as i64
+                    if ab == 40 or ab == 32 or ab == 58 or ab == 61:
+                        break
+                    anno_fi = anno_fi + 1
+                val anno_fname = trimmed.substring(anno_start, anno_fi)
+                if anno_fname != "":
+                    if self.pending_init:
+                        init_functions.push(anno_fname)
+                    if self.pending_teardown:
+                        teardown_functions.push(anno_fname)
+                    if self.pending_when != "":
+                        val when_ok = when_check_condition(self.pending_when)
+                        if when_ok == false:
+                            when_disabled_decls.push(anno_fname)
+                self.pending_init = false
+                self.pending_teardown = false
+                self.pending_when = ""
+            elif annotation_consumed == false and trimmed.starts_with("# ") == false and trimmed != "":
+                self.pending_init = false
+                self.pending_teardown = false
+                self.pending_when = ""
+
+fn must_use_scan_source(source: text):
+    mu_keys = []
+    mu_reasons = []
+    mu_buckets = hm_make_global_buckets()
+    mu_nexts = []
+    must_use_critical_mode = false
+
+    # Fast-skip sources with no `@` or none of the scanned annotation markers.
+    if not source.contains("@"):
+        return
+    val has_marker = source.contains("@must_use") or
+        source.contains("@cfg(") or
+        source.contains("@init") or
+        source.contains("@teardown") or
+        source.contains("@when(") or
+        source.contains("@profile(critical)")
+    if not has_marker:
+        return
+
+    var state = MustUseSourceScanState(
+        pending_must_use: false,
+        pending_reason: "",
+        pending_init: false,
+        pending_teardown: false,
+        pending_when: ""
+    )
+
+    # Stream one line slice into the state machine using byte offsets.
+    # Non-annotation lines with no pending state are skipped in-place with
+    # zero heap allocations, preserving blank-line, CRLF, and EOF behavior.
+    val src_blen: i64 = source.byte_len()
+    var line_chars: [text] = []
+    var pos: i64 = 0
+    while pos < src_blen:
+        val line_start = pos
+        var line_end = pos
+        while line_end < src_blen and (source.byte_at(line_end) as i64) != 10:
+            line_end = line_end + 1
+        pos = line_end + 1
+
+        var ltrim = line_start
+        while ltrim < line_end:
+            val lb: i64 = source.byte_at(ltrim) as i64
+            if lb != 32 and lb != 9:
+                break
+            ltrim = ltrim + 1
+        if ltrim >= line_end:
+            continue
+
+        val has_pending = state.pending_must_use or state.pending_init or state.pending_teardown or state.pending_when != ""
+        var relevant = has_pending
+        if not relevant:
+            val b0: i64 = source.byte_at(ltrim) as i64
+            if b0 == 35:
+                if ltrim + 2 < line_end and (source.byte_at(ltrim + 1) as i64) == 32 and (source.byte_at(ltrim + 2) as i64) == 64:
+                    relevant = true
+            elif b0 == 64:
+                if ltrim + 4 < line_end and (source.byte_at(ltrim + 1) as i64) == 99 and (source.byte_at(ltrim + 2) as i64) == 102 and (source.byte_at(ltrim + 3) as i64) == 103 and (source.byte_at(ltrim + 4) as i64) == 40:
+                    relevant = true
+        if relevant:
+            line_chars.push(source.substring(ltrim, line_end))
+            state.scan_line(line_chars.join(""))
+            line_chars = []
+
+# ===== Struct Definition Table (Hash Map) =====
+# Maps struct name -> decl_id for constructor resolution
+var st_keys: [text] = []
+var st_vals: [i64] = []
+var st_buckets: [i64] = []
+var st_nexts: [i64] = []
+var st_module_paths: [text] = []
+
+# Owner-keyed struct/class table. Owner decision 2026-11-27 (bug
+# pure_simple_interpreter_class_table_keyed_by_bare_name_2026_11_27): a class
+# is identified by its OWNER module, not its bare name. The flat table above
+# stays for single-owner names (the hot path); a name declared by two or more
+# owner modules resolves through the caller's own definition, then its import
+# bindings (`use m.{Thing as Legacy}` routes `Legacy` to (m, Thing)).
+var sto_owners: [text] = []
+var sto_names: [text] = []
+var sto_vals: [i64] = []
+var sto_buckets: [i64] = []
+var sto_nexts: [i64] = []
+# Per bare name: first registering owner/decl and whether a second owner exists.
+var sto_name_keys: [text] = []
+var sto_name_first_owner: [text] = []
+var sto_name_first_decl: [i64] = []
+var sto_name_shared: [bool] = []
+var sto_name_buckets: [i64] = []
+var sto_name_nexts: [i64] = []
+# Dense by decl_id: true when the decl's bare name has two or more owners.
+var st_decl_shared: [bool] = []
+
+pub fn struct_table_reset():
+    srm_stale = true
+    st_keys = []
+    _st_unrouted_warned = []
+    st_vals = []
+    st_buckets = hm_make_global_buckets()
+    st_nexts = []
+    st_module_paths = []
+    sto_owners = []
+    sto_names = []
+    sto_vals = []
+    sto_buckets = hm_make_global_buckets()
+    sto_nexts = []
+    sto_name_keys = []
+    sto_name_first_owner = []
+    sto_name_first_decl = []
+    sto_name_shared = []
+    sto_name_buckets = hm_make_global_buckets()
+    sto_name_nexts = []
+    st_decl_shared = []
+
+fn _st_decl_shared_set(decl_id: i64):
+    if decl_id < 0: return
+    while st_decl_shared.len() <= decl_id:
+        st_decl_shared.push(false)
+    st_decl_shared[decl_id] = true
+
+# True when `decl_id` is a struct/class whose bare name is declared by two or
+# more owner modules, so its members must resolve by owner, not by name.
+# reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+pub fn struct_decl_is_shared_name(decl_id: i64) -> bool:
+    if decl_id < 0 or decl_id >= st_decl_shared.len(): return false
+    st_decl_shared[decl_id]
+
+fn _sto_note_owner(owner: text, name: text, decl_id: i64):
+    if sto_name_buckets.len() == 0:
+        sto_name_buckets = hm_make_global_buckets()
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = sto_name_buckets[bucket]
+    while idx != -1:
+        if sto_name_keys[idx] == name:
+            if sto_name_shared[idx]:
+                _st_decl_shared_set(decl_id)
+            elif sto_name_first_owner[idx] != owner and sto_name_first_decl[idx] != decl_id:
+                sto_name_shared[idx] = true
+                _st_decl_shared_set(sto_name_first_decl[idx])
+                _st_decl_shared_set(decl_id)
+            else:
+                sto_name_first_decl[idx] = decl_id
+            return
+        idx = sto_name_nexts[idx]
+    val new_idx = sto_name_keys.len()
+    sto_name_keys.push(name)
+    sto_name_first_owner.push(owner)
+    sto_name_first_decl.push(decl_id)
+    sto_name_shared.push(false)
+    sto_name_nexts.push(sto_name_buckets[bucket])
+    sto_name_buckets[bucket] = new_idx
+
+# reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+pub fn struct_table_register_owned(owner: text, name: text, decl_id: i64):
+    srm_stale = true
+    if sto_buckets.len() == 0:
+        sto_buckets = hm_make_global_buckets()
+    decl_owner_file_set(decl_id, owner)
+    _sto_note_owner(owner, name, decl_id)
+    val bucket = _hm_pair_bucket(owner, name)
+    var idx = sto_buckets[bucket]
+    while idx != -1:
+        if sto_owners[idx] == owner and sto_names[idx] == name:
+            sto_vals[idx] = decl_id
+            return
+        idx = sto_nexts[idx]
+    val new_idx = sto_names.len()
+    sto_owners.push(owner)
+    sto_names.push(name)
+    sto_vals.push(decl_id)
+    sto_nexts.push(sto_buckets[bucket])
+    sto_buckets[bucket] = new_idx
+
+# reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+pub fn struct_table_lookup_owned(owner: text, name: text) -> i64:
+    if sto_buckets.len() == 0:
+        return -1
+    val bucket = _hm_pair_bucket(owner, name)
+    var idx = sto_buckets[bucket]
+    while idx != -1:
+        _eval_table_chain_probes = _eval_table_chain_probes + 1
+        if sto_owners[idx] == owner and sto_names[idx] == name:
+            return sto_vals[idx]
+        idx = sto_nexts[idx]
+    -1
+
+# Owner module that declared struct/class `decl_id` ("" when unknown).
+# reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+pub fn struct_decl_owner(decl_id: i64) -> text:
+    decl_owner_file_get(decl_id)
+
+fn _struct_resolve_owned_depth(caller: text, name: text, depth: i64) -> i64:
+    if depth > 8: return -1
+    val own = struct_table_lookup_owned(caller, name)
+    if own >= 0:
+        return own
+    val route = func_import_binding_route(caller, name)
+    val imported_owner = route.0
+    if imported_owner == "" or imported_owner == caller:
+        return -1
+    val did = struct_table_lookup_owned(imported_owner, route.1)
+    if did >= 0:
+        return did
+    # Re-export chain (facade `export use owner.{Thing as Local}`).
+    _struct_resolve_owned_depth(imported_owner, route.1, depth + 1)
+
+# Generic construction witnesses require an owner or explicit import route.
+# The ordinary resolver also supports a bare-name compatibility fallback.
+# @allow(primitive_api) Returns the declaration arena ordinal, with -1 for an unresolved owner.
+pub fn struct_resolve_declared_owner_v1(caller: text, name: text) -> i64:
+    _struct_resolve_owned_depth(caller, name, 0)
+
+# Once per name: a caller that neither defines nor imports a class name that
+# several owner modules declare gets the flat table's last-loaded pick.
+var _st_unrouted_warned: [text] = []
+
+# Whether the unrouted-class warning fired for `name` in this program.
+# reason: core-interpreter owner-keyed class table over raw class-name text
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw class-name text
+pub fn struct_unrouted_warned(name: text) -> bool:
+    for seen in _st_unrouted_warned:
+        if seen == name:
+            return true
+    false
+
+fn _st_warn_unrouted(caller: text, name: text):
+    for seen in _st_unrouted_warned:
+        if seen == name:
+            return
+    _st_unrouted_warned.push(name)
+    print "[WARN] class '{name}' is declared by several modules and '{caller}' neither defines nor imports it; using the last-loaded definition. Import it from its owner module (use <module>.{{{name}}}) or qualify it (<module>.{name}). [compiler_cross_module_private_symbol_collision]"
+
+# Resolve the class/struct a bare or aliased name denotes inside `caller`.
+# Single-owner names take the flat-table hit unchanged (one hash, no extra
+# probe); a shared name resolves by owner module; a flat miss is retried as an
+# import alias only when some alias binding exists. Falls back to the flat
+# table's pick when the caller neither defines nor imports a shared name.
+# reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+pub fn struct_resolve_for_caller(caller: text, name: text) -> i64:
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var flat: i64 = -1
+    var idx = st_buckets[bucket]
+    while idx != -1:
+        if st_keys[idx] == name:
+            flat = st_vals[idx]
+            break
+        idx = st_nexts[idx]
+    if flat >= 0:
+        if flat >= st_decl_shared.len() or not st_decl_shared[flat]:
+            return flat
+    else:
+        # Only a class-like alias binding can name a class the flat table
+        # lacks, and its local name hashes to a flagged bucket.
+        if fib_class_alias_count == 0 or name == "" or not fib_class_alias_buckets[bucket]:
+            return -1
+        val first = name[0]
+        if first < "A" or first > "Z":
+            return -1
+    if srm_stale:
+        if srm_names.len() > 0 or srm_buckets.len() == 0:
+            srm_names = []
+            srm_callers = []
+            srm_vals = []
+            srm_nexts = []
+            srm_buckets = hm_make_global_buckets()
+        srm_stale = false
+    val memo_bucket = (bucket + caller.byte_len()) % HM_SIZE
+    var memo = srm_buckets[memo_bucket]
+    while memo != -1:
+        if srm_names[memo] == name and srm_callers[memo] == caller:
+            return srm_vals[memo]
+        memo = srm_nexts[memo]
+    var resolved = _struct_resolve_owned_depth(caller, name, 0)
+    if resolved < 0 and flat >= 0:
+        _st_warn_unrouted(caller, name)
+        resolved = flat
+    srm_names.push(name)
+    srm_callers.push(caller)
+    srm_vals.push(resolved)
+    srm_nexts.push(srm_buckets[memo_bucket])
+    srm_buckets[memo_bucket] = srm_names.len() - 1
+    resolved
+
+# True when some `use m.{A as B}` binding has a class-like local name, i.e. a
+# type name can denote a class declared under a different name.
+# reason: core-interpreter owner-keyed class table over raw class-name text
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw class-name text
+pub fn struct_class_alias_present() -> bool:
+    fib_class_alias_count > 0
+
+# Declared (bare) name of struct decl `sdecl`; `fallback` when unknown. An
+# import alias names the owner's class, whose instances keep its real name.
+# reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+pub fn struct_decl_name_for(sdecl: i64, fallback: text) -> text:
+    if sdecl < 0: return fallback
+    val declared = decl_get_name(sdecl)
+    if declared == "": fallback else: declared
+
+# `Type__member` for struct decl `sdecl`: the declaring module's definition
+# when the bare type name is shared by several owner modules (owner decision
+# 2026-11-27), else -- or when that owner defines none, e.g. an impl in
+# another module -- the flat bare-name table.
+# reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+pub fn struct_member_decl(sdecl: i64, type_name: text, member: text) -> i64:
+    val key = type_name + "__" + member
+    if sdecl >= 0 and struct_decl_is_shared_name(sdecl):
+        val owned = func_table_lookup_owned(struct_decl_owner(sdecl), key)
+        if owned >= 0:
+            return owned
+        # The owner module lacks this member. A flat hit is only usable when
+        # it does not belong to ANOTHER same-named class (a third module's
+        # impl/extension is fine); otherwise it is "not found", never a
+        # cross-dispatch into the other class.
+        val flat = func_table_lookup(key)
+        if flat < 0:
+            return -1
+        val other = struct_table_lookup_owned(decl_owner_file_get(flat), type_name)
+        if other >= 0 and other != sdecl:
+            return -1
+        return flat
+    func_table_lookup(key)
+
+# Resolve `ns.Name` where `ns` is a module namespace bound in `caller`.
+# reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+@allow(primitive_api) # reason: core-interpreter owner-keyed class table over raw module-path text and dense decl_id
+pub fn struct_resolve_module_member_for_caller(caller: text, alias: text, member: text) -> i64:
+    val owner = func_module_namespace_lookup(caller, alias)
+    if owner == "":
+        return -1
+    _struct_resolve_owned_depth(owner, member, 0)
+
+# Class/struct-name collision record — the type-table sibling of
+# `_ftr_warn_collision` above. The FLAT struct table is keyed on the bare name
+# (last write wins), which used to make two co-loaded same-named classes
+# cross-dispatch. Since the owner decision of 2026-11-27 a shared name
+# resolves by owner module (struct_resolve_for_caller, owner-keyed method
+# dispatch), so co-loading is legitimate and no longer printed; the names are
+# still recorded for observability. History:
+# doc/08_tracking/bug/interp_class_name_collision_breaks_test_db_persistence_2026-08-10.md
+var _st_collision_warned: [text] = []
+
+fn _st_warn_collision(name: text, old_path: text, new_path: text):
+    if old_path == new_path:
+        return
+    var j = 0
+    while j < _st_collision_warned.len():
+        if _st_collision_warned[j] == name:
+            return
+        j = j + 1
+    _st_collision_warned.push(name)
+
+# Observability hook for specs: names that have warned so far this process.
+pub fn struct_table_collisions() -> [text]:
+    _st_collision_warned
+
+pub fn struct_table_register(name: text, decl_id: i64):
+    srm_stale = true
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = st_buckets[bucket]
+    while idx != -1:
+        if st_keys[idx] == name:
+            if st_vals[idx] != decl_id:
+                _st_warn_collision(name, st_module_paths[idx], module_get_path())
+            st_vals[idx] = decl_id
+            st_module_paths[idx] = module_get_path()
+            return
+        idx = st_nexts[idx]
+    val new_idx = st_keys.len()
+    st_keys.push(name)
+    st_vals.push(decl_id)
+    st_nexts.push(st_buckets[bucket])
+    st_buckets[bucket] = new_idx
+    st_module_paths.push(module_get_path())
+
+pub fn struct_table_lookup(name: text) -> i64:
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = st_buckets[bucket]
+    while idx != -1:
+        if st_keys[idx] == name:
+            return st_vals[idx]
+        idx = st_nexts[idx]
+    -1
+
+fn struct_table_remove(name: text) -> bool:
+    srm_stale = true
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var prev: i64 = -1
+    var idx = st_buckets[bucket]
+    while idx != -1:
+        if st_keys[idx] == name:
+            if prev == -1:
+                st_buckets[bucket] = st_nexts[idx]
+            else:
+                st_nexts[prev] = st_nexts[idx]
+            st_keys[idx] = ""
+            st_vals[idx] = -1
+            st_module_paths[idx] = ""
+            return true
+        prev = idx
+        idx = st_nexts[idx]
+    false
+
+fn _struct_owned_remove(owner: text, name: text, expected_decl_id: i64):
+    srm_stale = true
+    if owner == "" or sto_buckets.len() == 0:
+        return
+    val bucket = _hm_pair_bucket(owner, name)
+    var prev: i64 = -1
+    var idx = sto_buckets[bucket]
+    while idx != -1:
+        if sto_owners[idx] == owner and sto_names[idx] == name and sto_vals[idx] == expected_decl_id:
+            if prev == -1:
+                sto_buckets[bucket] = sto_nexts[idx]
+            else:
+                sto_nexts[prev] = sto_nexts[idx]
+            sto_vals[idx] = -1
+            return
+        prev = idx
+        idx = sto_nexts[idx]
+
+fn struct_table_remove_owned(name: text, expected_decl_id: i64) -> bool:
+    # pure_interp_registry_2026-07-17: see func_table_remove_owned above —
+    # same bare-name unload-corruption guard, for the struct table.
+    _struct_owned_remove(struct_decl_owner(expected_decl_id), name, expected_decl_id)
+    val current = struct_table_lookup(name)
+    if current != expected_decl_id:
+        return false
+    struct_table_remove(name)
+
+pub fn struct_table_get_module(name: text) -> text:
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = st_buckets[bucket]
+    while idx != -1:
+        if st_keys[idx] == name:
+            return st_module_paths[idx]
+        idx = st_nexts[idx]
+    ""
+
+# ===== Enum Type Registry (Hash Map) =====
+# Tracks enum type names and their variants for exhaustiveness checking.
+# Variants stored as comma-separated text to avoid [[text]] arrays.
+# Uses chained hashing for O(1) average lookup (was O(n) linear scan).
+pub var enum_reg_names: [text] = []
+var enum_reg_variants: [text] = []
+var enum_hm_buckets: [i64] = []
+var enum_hm_nexts: [i64] = []
+
+# Reverse variant index for the pattern-classification hot path. Counts, rather
+# than booleans, preserve a variant that is declared by more than one enum when
+# one owner is unloaded.
+var enum_variant_reg_names: [text] = []
+var enum_variant_reg_counts: [i64] = []
+var enum_variant_hm_buckets: [i64] = []
+var enum_variant_hm_nexts: [i64] = []
+
+fn _enum_variant_index_add(variant: text):
+    # enum_variant_is_declared has always rejected the empty spelling.
+    if variant == "": return
+    if enum_variant_hm_buckets.len() == 0:
+        enum_variant_hm_buckets = hm_make_global_buckets()
+    val bucket = hm_hash_text(variant) % HM_SIZE
+    var idx = enum_variant_hm_buckets[bucket]
+    while idx != -1:
+        if enum_variant_reg_names[idx] == variant:
+            enum_variant_reg_counts[idx] = enum_variant_reg_counts[idx] + 1
+            return
+        idx = enum_variant_hm_nexts[idx]
+    val new_idx = enum_variant_reg_names.len()
+    enum_variant_reg_names.push(variant)
+    enum_variant_reg_counts.push(1)
+    enum_variant_hm_nexts.push(enum_variant_hm_buckets[bucket])
+    enum_variant_hm_buckets[bucket] = new_idx
+
+fn _enum_variant_index_remove(variant: text):
+    if variant == "" or enum_variant_hm_buckets.len() == 0: return
+    val bucket = hm_hash_text(variant) % HM_SIZE
+    var idx = enum_variant_hm_buckets[bucket]
+    while idx != -1:
+        if enum_variant_reg_names[idx] == variant:
+            if enum_variant_reg_counts[idx] > 0:
+                enum_variant_reg_counts[idx] = enum_variant_reg_counts[idx] - 1
+            return
+        idx = enum_variant_hm_nexts[idx]
+
+fn _enum_variant_index_add_csv(variants_csv: text):
+    for variant in variants_csv.split(","):
+        _enum_variant_index_add(variant)
+
+fn _enum_variant_index_remove_csv(variants_csv: text):
+    for variant in variants_csv.split(","):
+        _enum_variant_index_remove(variant)
+
+fn enum_table_reset():
+    enum_file_variants = {}
+    enum_reg_names = []
+    enum_reg_variants = []
+    enum_hm_buckets = hm_make_global_buckets()
+    enum_hm_nexts = []
+    enum_variant_reg_names = []
+    enum_variant_reg_counts = []
+    enum_variant_hm_buckets = hm_make_global_buckets()
+    enum_variant_hm_nexts = []
+
+# Bare enum names already warned about, so a repeatedly re-registered enum
+# reports once instead of once per module. Mirrors `_ftr_collision_warned`.
+var _enum_collision_warned: [text] = []
+var enum_file_variants: {text: text} = {}
+
+fn _enum_warn_bare_name_collision(name: text, existing_csv: text, new_csv: text):
+    """Report a DIVERGENT same-bare-name enum registration.
+
+    This table is keyed by the BARE enum name and is FIRST-WINS: the second
+    registration is dropped on the floor. (MIR's parallel table is LAST-wins —
+    the two engines resolve the same collision to opposite enums.) An identical
+    re-registration is benign and stays quiet; only a differing variant set is
+    reported, because only that can change which arm a `case` takes."""
+    if existing_csv == new_csv:
+        return
+    var j = 0
+    while j < _enum_collision_warned.len():
+        if _enum_collision_warned[j] == name:
+            return
+        j = j + 1
+    _enum_collision_warned.push(name)
+    print "[WARN] enum '{name}' has co-compiled declarations with DIFFERENT variants ([{existing_csv}] vs [{new_csv}]); this table is keyed by the bare name and first-wins, so the second declaration is dropped and `case` arms against it silently match nothing. Rename the conflicting enum(s). [compiler_enum_bare_name_collision]"
+
+fn enum_table_register(name: text, variants: [text]):
+    if enum_hm_buckets.len() == 0:
+        enum_hm_buckets = hm_make_global_buckets()
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = enum_hm_buckets[bucket]
+    while idx != -1:
+        if enum_reg_names[idx] == name:
+            _enum_warn_bare_name_collision(name, enum_reg_variants[idx], variants.join(","))
+            return
+        idx = enum_hm_nexts[idx]
+    val variants_csv = variants.join(",")
+    val new_idx = enum_reg_names.len()
+    enum_reg_names.push(name)
+    enum_reg_variants.push(variants_csv)
+    enum_hm_nexts.push(enum_hm_buckets[bucket])
+    enum_hm_buckets[bucket] = new_idx
+    # The legacy scan ignored the empty enum-name sentinel entirely.
+    if name != "":
+        _enum_variant_index_add_csv(variants_csv)
+
+pub fn enum_table_lookup(name: text) -> text:
+    if enum_hm_buckets.len() == 0: return ""
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = enum_hm_buckets[bucket]
+    while idx != -1:
+        if enum_reg_names[idx] == name:
+            return enum_reg_variants[idx]
+        idx = enum_hm_nexts[idx]
+    ""
+
+fn enum_table_register_in(file: text, name: text, variants: [text]):
+    """Register `name` as declared by `file`. The module-qualified entry is kept
+    for BOTH sides of a bare-name collision; the bare table stays first-wins and
+    still emits the collision warning."""
+    if file != "" and name != "":
+        enum_file_variants[file + "::" + name] = variants.join(",")
+    enum_table_register(name, variants)
+
+fn enum_table_lookup_in(file: text, name: text) -> text:
+    """Variants of enum `name` as seen from module `file`: the module's own
+    declaration wins over the bare-name registry (which is first-wins across
+    modules); modules that do not declare it fall back to the bare entry."""
+    if file != "":
+        val key = file + "::" + name
+        if enum_file_variants.has(key):
+            return enum_file_variants[key]
+    enum_table_lookup(name)
+
+fn enum_variant_is_declared(variant: text) -> bool:
+    """True when some registered enum declares `variant`. Reverse of
+    enum_table_lookup — match_pattern needs it to tell a nullary variant
+    pattern (`case Red:`) apart from a binding pattern (`case other:`)."""
+    if variant == "": return false
+    if enum_variant_hm_buckets.len() == 0: return false
+    val bucket = hm_hash_text(variant) % HM_SIZE
+    var idx = enum_variant_hm_buckets[bucket]
+    while idx != -1:
+        if enum_variant_reg_names[idx] == variant:
+            return enum_variant_reg_counts[idx] > 0
+        idx = enum_variant_hm_nexts[idx]
+    false
+
+fn enum_table_remove(name: text) -> bool:
+    if enum_hm_buckets.len() == 0: return false
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var prev: i64 = -1
+    var idx = enum_hm_buckets[bucket]
+    while idx != -1:
+        if enum_reg_names[idx] == name:
+            if name != "":
+                _enum_variant_index_remove_csv(enum_reg_variants[idx])
+            if prev == -1:
+                enum_hm_buckets[bucket] = enum_hm_nexts[idx]
+            else:
+                enum_hm_nexts[prev] = enum_hm_nexts[idx]
+            enum_reg_names[idx] = ""
+            enum_reg_variants[idx] = ""
+            return true
+        prev = idx
+        idx = enum_hm_nexts[idx]
+    false
+
+# ===== Phantom Struct Registry (Hash Map) =====
+# Tracks struct names explicitly registered as phantom types.
+# Uses chained hashing for O(1) average lookup (was O(n) linear scan).
+var phantom_reg_names: [text] = []
+var phantom_hm_buckets: [i64] = []
+var phantom_hm_nexts: [i64] = []
+
+fn phantom_struct_register(name: text):
+    if phantom_hm_buckets.len() == 0:
+        phantom_hm_buckets = hm_make_global_buckets()
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = phantom_hm_buckets[bucket]
+    while idx != -1:
+        if phantom_reg_names[idx] == name: return
+        idx = phantom_hm_nexts[idx]
+    val new_idx = phantom_reg_names.len()
+    phantom_reg_names.push(name)
+    phantom_hm_nexts.push(phantom_hm_buckets[bucket])
+    phantom_hm_buckets[bucket] = new_idx
+
+fn phantom_struct_is_registered(name: text) -> bool:
+    if phantom_hm_buckets.len() == 0: return false
+    val bucket = hm_hash_text(name) % HM_SIZE
+    var idx = phantom_hm_buckets[bucket]
+    while idx != -1:
+        if phantom_reg_names[idx] == name: return true
+        idx = phantom_hm_nexts[idx]
+    false
+
+fn phantom_reg_reset():
+    phantom_reg_names = []
+    phantom_hm_buckets = hm_make_global_buckets()
+    phantom_hm_nexts = []
+
+# ===== Match Exhaustiveness Helpers =====
+
+fn match_arm_is_wildcard(pattern_eid: i64) -> bool:
+    # Returns true if pattern_eid is a wildcard (_) or bare identifier (binding)
+    # A pattern_eid < 0 means unconditional match
+    if pattern_eid < 0: return true
+    val e_node = expr_get(pattern_eid)
+    val tag = e_node.tag
+    if tag == EXPR_CALL and e_node.left >= 0:
+        val wc_callee = expr_get(e_node.left)
+        if wc_callee.tag == EXPR_IDENT and wc_callee.s_val == "__mut_pattern":
+            return true
+    if tag == EXPR_IDENT:
+        val pname = e_node.s_val
+        if pname == "_": return true
+        # A bare identifier is a binding pattern — also catches all
+        return true
+    false
+
+fn match_arm_get_enum_type(pattern_eid: i64) -> text:
+    # Extracts enum type name from a pattern like Status.Ok (EXPR_FIELD_ACCESS)
+    # Returns "" if pattern is not an enum variant pattern
+    if pattern_eid < 0: return ""
+    val e_node = expr_get(pattern_eid)
+    val tag = e_node.tag
+    if tag == EXPR_FIELD_ACCESS:
+        val base_eid = e_node.left
+        if base_eid >= 0:
+            val base_node = expr_get(base_eid)
+            if base_node.tag == EXPR_IDENT:
+                return base_node.s_val
+    ""
+
+fn match_arm_get_variant_name(pattern_eid: i64) -> text:
+    # Extracts variant name from a pattern like Status.Ok -> "Ok"
+    if pattern_eid < 0: return ""
+    val e_node = expr_get(pattern_eid)
+    val tag = e_node.tag
+    if tag == EXPR_FIELD_ACCESS:
+        return e_node.s_val
+    ""
+
+fn check_match_exhaustive(arm_ids: [i64], type_name: text):
+    # Check if match arms cover all variants of the given enum type.
+    # Emits a warning if variants are missing and no wildcard present.
+    if type_name == "": return
+    val variants_csv = enum_table_lookup(type_name)
+    if variants_csv == "": return
+
+    # Check if any arm is a wildcard (catches all)
+    var has_wildcard: bool = false
+    for arm_id in arm_ids:
+        val pattern_eid = arm_get_pattern(arm_id)
+        if match_arm_is_wildcard(pattern_eid):
+            has_wildcard = true
+    if has_wildcard: return
+
+    # Collect covered variant names from arms
+    var covered: [text] = []
+    for arm_id in arm_ids:
+        val pattern_eid = arm_get_pattern(arm_id)
+        val variant = match_arm_get_variant_name(pattern_eid)
+        if variant != "":
+            covered.push(variant)
+
+    # Split variants_csv into individual variants
+    var all_variants: [text] = []
+    var chars: [text] = []
+    var ci2: i64 = 0
+    for _c2 in variants_csv:
+        if ci2 >= variants_csv.len(): break
+        val ch2 = variants_csv[ci2]
+        if ch2 == ",":
+            if chars.len() > 0:
+                all_variants.push(chars.join(""))
+                chars = []
+        else:
+            chars.push(ch2)
+        ci2 = ci2 + 1
+    if chars.len() > 0:
+        all_variants.push(chars.join(""))
+
+    # Find missing variants
+    var missing: [text] = []
+    for variant in all_variants:
+        var found: bool = false
+        for cov in covered:
+            if cov == variant:
+                found = true
+        if found == false:
+            missing.push(variant)
+
+    if missing.len() > 0:
+        eval_warnings.push(non_exhaustive_match_message(type_name, missing))
+
+fn non_exhaustive_match_message(type_name: text, missing: [text]) -> text:
+    var msg = "warning: non-exhaustive match on '" + type_name + "' — missing: "
+    var mi: i64 = 0
+    for mv in missing:
+        if mi > 0:
+            msg = msg + ", "
+        msg = msg + mv
+        mi = mi + 1
+    interpreter_policy_tag(msg, "non_exhaustive_match")
+
+fn ignored_return_message(type_name: text, fn_name: text) -> text:
+    val msg = "warning: return value of type '" + type_name + "' from function '" + fn_name + "' is ignored"
+    interpreter_policy_tag(msg, "ignored_return")
+
+# ===== Match Fall-Through Diagnostic (BUG-2026-08-01-match-fallthrough) =====
+#
+# A `match` on an enum where NO arm fires used to take no branch and emit no
+# diagnostic: the statement form was a silent no-op, the expression form
+# silently produced nil (which reads back as the integer 3 under the nil-sentinel
+# encoding). That made a real layout bug invisible for a whole lane — the
+# frontier was built by a match that matched nothing, so every downstream stage
+# correctly reported "nothing dirty" and the first isolation blamed the wrong
+# component.
+#
+# The static exhaustiveness check CANNOT catch the important case. In the
+# reproduced instance the arms textually covered every variant; the value's
+# variant tag came from a DIFFERENT enum of the same bare name, resolved through
+# the global bare-name registry. Any compile-time checker built on that same
+# registry is looking at the wrong enum. So the runtime report is the
+# load-bearing half, and it must say so out loud — hence the collision note.
+#
+# Default mode is WARN (behaviour unchanged, diagnostic added). Callers that
+# want a hard stop opt in via match_fallthrough_set_abort(true).
+
+var match_fallthrough_abort: bool = false
+
+fn match_fallthrough_set_abort(enabled: bool):
+    """Opt in to hard-failing on a match fall-through instead of warning."""
+    match_fallthrough_abort = enabled
+
+fn match_fallthrough_get_abort() -> bool:
+    match_fallthrough_abort
+
+fn match_fallthrough_message(
+    type_name: text,
+    variant: text,
+    kind_name: text,
+    covered: [text],
+    where_path: text
+) -> text:
+    """Build the fall-through diagnostic.
+
+    Names the enum, the runtime value, the source location and the arms that
+    WERE covered. A message that only said "no arm matched" would not have
+    shortened the investigation this defect caused, so all four are required.
+    """
+    var enum_label = type_name
+    if enum_label == "":
+        enum_label = "<unresolved enum>"
+    var value_label = variant
+    if value_label == "":
+        value_label = "<" + kind_name + " value>"
+
+    var msg = "error: non-exhaustive match: no arm matched value '" + value_label
+    msg = msg + "' of enum '" + enum_label + "' (runtime kind: " + kind_name + ")"
+    if where_path != "":
+        msg = msg + " at " + where_path
+    if covered.len() > 0:
+        var ci: i64 = 0
+        msg = msg + "; arms cover: "
+        for cv in covered:
+            if ci > 0:
+                msg = msg + ", "
+            msg = msg + cv
+            ci = ci + 1
+    else:
+        msg = msg + "; no arm covered any variant"
+    msg = interpreter_policy_tag(msg, "match_fallthrough")
+
+    # The collision hint. When the variant NAME appears in the covered list the
+    # arms are textually exhaustive, so the mismatch is one of identity, not
+    # coverage — that is the bare-name-registry collision, and saying it here is
+    # the whole point of this diagnostic.
+    var textually_covered: bool = false
+    for cv2 in covered:
+        if cv2 == value_label:
+            textually_covered = true
+    if textually_covered:
+        msg = msg + "\n  = note: '" + value_label + "' IS named by an arm, so this is a"
+        msg = msg + " bare-name collision: the value's enum is not the enum the arms name."
+        msg = msg + " Check for another declaration of '" + enum_label + "' or of '"
+        msg = msg + value_label + "' reachable through the global name registry."
+    else:
+        msg = msg + "\n  = help: add 'case " + value_label + ":' or a wildcard 'case _:' arm"
+    msg
+
+fn match_arm_covered_variants(arm_ids: [i64]) -> [text]:
+    """Variant names named by the match arms, for the fall-through diagnostic."""
+    var covered: [text] = []
+    for arm_id in arm_ids:
+        val pattern_eid = arm_get_pattern(arm_id)
+        val variant = match_arm_get_variant_name(pattern_eid)
+        if variant != "":
+            covered.push(variant)
+    covered
+
+fn report_match_fallthrough(
+    type_name: text,
+    variant: text,
+    kind_name: text,
+    arm_ids: [i64]
+):
+    """Emit the fall-through diagnostic through the interpreter warning channel."""
+    val covered = match_arm_covered_variants(arm_ids)
+    val msg = match_fallthrough_message(
+        type_name, variant, kind_name, covered, module_get_path()
+    )
+    eval_warnings.push(msg)
+
+# ===== Match Wildcard-Catch Diagnostic (BUG-2026-08-01-match-fallthrough follow-up) =====
+#
+# A wildcard/bare-binder arm (`case _:`, a bare lowercase binder such as
+# `other:`, or `_ => expr`) on an enum scrutinee silently absorbs ANY variant,
+# including ones added to the enum after the match was written. For
+# mission-critical code that defeats exhaustiveness the same way a missing arm
+# does: six months from now a new variant is added, and this match keeps
+# compiling and keeps running, just always through the catch-all, with nobody
+# told a new case exists to consider.
+#
+# Sound for the same reason report_match_fallthrough is sound: the caller
+# supplies the actually-resolved enum value and variant (read off the runtime
+# value, via val_enum_variant_name), not a bare-name-registry guess. "Is this
+# PATTERN a wildcard" is answered from the pattern's own AST shape (see
+# pattern_is_wildcard_catch in eval.spl), independent of that registry too.
+#
+# Default is OFF (no diagnostic at all, current behaviour unchanged). A caller
+# opts in via match_wildcard_catch_set_enabled(true) -- wired in eval_decls.spl
+# eval_init() the same way match_fallthrough_set_abort is, from
+# SIMPLE_SAFETY_PROFILE. Warn-only: there is no abort variant of this one (yet
+# -- see the TODO at the MIR no-default path in switch_operators_calls.spl).
+
+var match_wildcard_catch_enabled: bool = false
+
+fn match_wildcard_catch_set_enabled(enabled: bool):
+    """Opt in to reporting a wildcard/bare-binder arm catching an enum value."""
+    match_wildcard_catch_enabled = enabled
+
+fn match_wildcard_catch_get_enabled() -> bool:
+    match_wildcard_catch_enabled
+
+fn match_wildcard_catch_message(
+    type_name: text,
+    variant: text,
+    kind_name: text,
+    where_path: text
+) -> text:
+    """Build the wildcard-catch diagnostic. Pure, testable."""
+    var enum_label = type_name
+    if enum_label == "":
+        enum_label = "<unresolved enum>"
+    var value_label = variant
+    if value_label == "":
+        value_label = "<" + kind_name + " value>"
+    var msg = "[match-wildcard-catch] value '" + value_label + "' of enum '" + enum_label
+    msg = msg + "' was caught by a wildcard arm"
+    if where_path != "":
+        msg = msg + " at " + where_path
+    msg = msg + " -- new variants added to '" + enum_label + "' will not be individually diagnosed here"
+    interpreter_policy_tag(msg, "match_wildcard_catch")
+
+fn report_match_wildcard_catch(type_name: text, variant: text, kind_name: text):
+    """Emit the wildcard-catch diagnostic, gated by match_wildcard_catch_get_enabled()."""
+    if match_wildcard_catch_get_enabled() == false: return
+    val msg = match_wildcard_catch_message(type_name, variant, kind_name, module_get_path())
+    eval_warnings.push(msg)
+
+fn infer_match_enum_type(arm_ids: [i64]) -> text:
+    # Try to infer enum type from match arms by looking for EXPR_FIELD_ACCESS patterns
+    for arm_id in arm_ids:
+        val pattern_eid = arm_get_pattern(arm_id)
+        val etype = match_arm_get_enum_type(pattern_eid)
+        if etype != "":
+            return etype
+    ""

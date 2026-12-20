@@ -1,0 +1,83 @@
+# @cover src/lib/nogc_sync_mut/gpu/vulkan_android/loader.spl 85%
+# @tag: unit, gpu, vulkan, android, loader
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.gpu.vulkan_android.{
+    android_vulkan_library_candidates,
+    android_vulkan_wsi_symbol_names,
+    AndroidVulkanLoaderProbe,
+    probe_android_vulkan_handle,
+    probe_android_vulkan_candidates,
+    probe_android_vulkan_symbols,
+    android_vulkan_probe_has_core_wsi,
+    android_vulkan_probe_has_android_surface
+}
+
+describe "android_vulkan_library_candidates":
+    it "returns ordered Android and Linux Vulkan shared library candidates":
+        step("Verify Vulkan candidate paths list")
+        val cands = android_vulkan_library_candidates()
+        expect(cands.len()).to_equal(4)
+        expect(cands[0]).to_equal("/system/lib64/libvulkan.so")
+        expect(cands[1]).to_equal("/system/lib/libvulkan.so")
+        expect(cands[2]).to_equal("libvulkan.so")
+        expect(cands[3]).to_equal("libvulkan.so.1")
+
+    it "lists the 15 canonical Vulkan WSI symbol names":
+        step("Verify WSI symbol probe list")
+        val syms = android_vulkan_wsi_symbol_names()
+        expect(syms.len()).to_equal(15)
+        expect(syms[0]).to_equal("vkCreateInstance")
+        expect(syms[4]).to_equal("vkCreateAndroidSurfaceKHR")
+        expect(syms[14]).to_equal("vkQueuePresentKHR")
+
+describe "fail-closed loader probes":
+    it "reports available=false and zeroed handles when /system/lib64/libvulkan.so is absent on host":
+        step("Probe missing Android system libvulkan.so path")
+        val probe = probe_android_vulkan_symbols("/system/lib64/libvulkan.so")
+        expect(probe.available).to_equal(false)
+        expect(probe.handle).to_equal(0)
+        expect(probe.resolved_count).to_equal(0)
+        expect(probe.vk_create_instance).to_equal(0)
+        expect(probe.vk_create_android_surface_khr).to_equal(0)
+        expect(probe.error).to_contain("artifact not present")
+        expect(android_vulkan_probe_has_core_wsi(probe)).to_equal(false)
+        expect(android_vulkan_probe_has_android_surface(probe)).to_equal(false)
+
+    it "reports available=false for zero handle and non-library files":
+        step("Probe invalid handle 0 and README.md")
+        val zero_probe = probe_android_vulkan_symbols("0")
+        expect(zero_probe.available).to_equal(false)
+        expect(zero_probe.handle).to_equal(0)
+
+        val direct_zero = probe_android_vulkan_handle(0, "null-handle")
+        expect(direct_zero.available).to_equal(false)
+        expect(direct_zero.handle).to_equal(0)
+
+        val readme_probe = probe_android_vulkan_symbols("README.md")
+        expect(readme_probe.available).to_equal(false)
+        expect(readme_probe.handle).to_equal(0)
+        expect(readme_probe.resolved_count).to_equal(0)
+
+describe "host libvulkan.so.1 and candidate probe":
+    it "probes libvulkan.so.1 honestly according to host ICD availability":
+        step("Probe libvulkan.so.1 and candidate list on current host")
+        val probe = probe_android_vulkan_symbols("libvulkan.so.1")
+        if probe.available:
+            expect(probe.handle).to_be_greater_than(0)
+            expect(probe.vk_create_instance).to_be_greater_than(0)
+            expect(probe.vk_destroy_surface_khr).to_be_greater_than(0)
+            expect(probe.vk_create_swapchain_khr).to_be_greater_than(0)
+            expect(probe.vk_acquire_next_image_khr).to_be_greater_than(0)
+            expect(probe.vk_queue_present_khr).to_be_greater_than(0)
+            expect(android_vulkan_probe_has_core_wsi(probe)).to_equal(true)
+        else:
+            expect(probe.handle).to_equal(0)
+            expect(probe.resolved_count).to_equal(0)
+
+        val cand_probe = probe_android_vulkan_candidates()
+        if cand_probe.available:
+            expect(cand_probe.handle).to_be_greater_than(0)
+            expect(android_vulkan_probe_has_core_wsi(cand_probe)).to_equal(true)
+        else:
+            expect(cand_probe.handle).to_equal(0)

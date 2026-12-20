@@ -1,0 +1,155 @@
+use std.spec
+use compiler.driver.cache.postbuild_coordinator_v1.{postbuild_record_v1, postbuild_load_v1,
+    postbuild_wait_required_v1, postbuild_path_v1, PostbuildBinaryIdentityV2,
+    postbuild_binary_path_v2, postbuild_record_binary_v2, postbuild_load_binary_v2, postbuild_final_action_key_v2, postbuild_output_witness_matches_v2}
+use std.io_runtime.{file_write, file_exists, file_read}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all}
+
+val ROOT: text = "build/test_tmp/postbuild_coordinator_v1"
+val GEN_A: text = "gen-aaaa"
+val GEN_B: text = "gen-bbbb"
+
+describe "postbuild coordinator v1":
+    it "starts pending and settles through immutable per-kind files":
+        val r = ROOT + "/settle"
+        val _c = dir_remove_all(r)
+        val v0 = postbuild_load_v1(r, GEN_A)
+        expect(v0.binary).to_equal("pending")
+        expect(v0.tldr).to_equal("pending")
+        expect(v0.tests).to_equal("pending")
+        expect(postbuild_record_v1(r, GEN_A, GEN_A, "binary", "ready", "sha256:bin1")).to_equal("")
+        val v1 = postbuild_load_v1(r, GEN_A)
+        expect(v1.binary).to_equal("ready")
+        expect(v1.binary_digest).to_equal("sha256:bin1")
+        expect(v1.tldr).to_equal("pending")
+        expect(file_exists(postbuild_path_v1(r, GEN_A, "binary"))).to_equal(true)
+
+    it "keeps binary=ready when a late tldr or test result fails":
+        val r = ROOT + "/late"
+        val _c = dir_remove_all(r)
+        val _b = postbuild_record_v1(r, GEN_A, GEN_A, "binary", "ready", "sha256:bin2")
+        val _t = postbuild_record_v1(r, GEN_A, GEN_A, "tldr", "failed", "")
+        val _x = postbuild_record_v1(r, GEN_A, GEN_A, "tests", "failed", "")
+        val v = postbuild_load_v1(r, GEN_A)
+        expect(v.binary).to_equal("ready")
+        expect(v.tldr).to_equal("failed")
+        expect(v.tests).to_equal("failed")
+
+    it "refuses a stale job stamping a newer generation":
+        val r = ROOT + "/stale"
+        val _c = dir_remove_all(r)
+        val err = postbuild_record_v1(r, GEN_B, GEN_A, "binary", "ready", "sha256:old")
+        expect(err != "").to_equal(true)
+        expect(file_exists(postbuild_path_v1(r, GEN_B, "binary"))).to_equal(false)
+        expect(postbuild_load_v1(r, GEN_B).binary).to_equal("pending")
+
+    it "ignores a record file carrying a foreign generation":
+        val r = ROOT + "/foreign"
+        val _c = dir_remove_all(r)
+        val _d = dir_create_all(r + "/postbuild/" + GEN_B)
+        val _w = file_write(postbuild_path_v1(r, GEN_B, "binary"),
+            "schema: simple.postbuild/1\ngeneration: " + GEN_A + "\nkind: binary\nstate: ready\ndigest: x\n")
+        expect(postbuild_load_v1(r, GEN_B).binary).to_equal("pending")
+
+    it "wait_required is not qualified while pending or missing":
+        val r = ROOT + "/wait"
+        val _c = dir_remove_all(r)
+        expect(postbuild_wait_required_v1(r, GEN_A, "binary")).to_equal(false)
+        val _b = postbuild_record_v1(r, GEN_A, GEN_A, "binary", "ready", "sha256:b")
+        expect(postbuild_wait_required_v1(r, GEN_A, "binary")).to_equal(true)
+        expect(postbuild_wait_required_v1(r, GEN_A, "verified")).to_equal(false)
+        val _t = postbuild_record_v1(r, GEN_A, GEN_A, "tldr", "verified", "")
+        expect(postbuild_wait_required_v1(r, GEN_A, "verified")).to_equal(true)
+        expect(postbuild_wait_required_v1(r, GEN_A, "full")).to_equal(false)
+        val _x = postbuild_record_v1(r, GEN_A, GEN_A, "tests", "passed", "")
+        expect(postbuild_wait_required_v1(r, GEN_A, "full")).to_equal(true)
+
+    it "wait_required is not qualified when a mandatory kind failed":
+        val r = ROOT + "/failed"
+        val _c = dir_remove_all(r)
+        val _b = postbuild_record_v1(r, GEN_A, GEN_A, "binary", "ready", "sha256:b")
+        val _t = postbuild_record_v1(r, GEN_A, GEN_A, "tldr", "stale", "")
+        expect(postbuild_wait_required_v1(r, GEN_A, "verified")).to_equal(false)
+        expect(postbuild_wait_required_v1(r, GEN_A, "binary")).to_equal(true)
+        expect(postbuild_wait_required_v1(r, GEN_A, "nonsense")).to_equal(false)
+
+    it "treats not_requested tests as satisfied for the full tier":
+        val r = ROOT + "/notreq"
+        val _c = dir_remove_all(r)
+        val _b = postbuild_record_v1(r, GEN_A, GEN_A, "binary", "ready", "sha256:b")
+        val _t = postbuild_record_v1(r, GEN_A, GEN_A, "tldr", "verified", "")
+        val _x = postbuild_record_v1(r, GEN_A, GEN_A, "tests", "not_requested", "")
+        expect(postbuild_wait_required_v1(r, GEN_A, "full")).to_equal(true)
+
+    it "never replaces a settled record":
+        val r = ROOT + "/immutable"
+        val _c = dir_remove_all(r)
+        expect(postbuild_record_v1(r, GEN_A, GEN_A, "binary", "ready", "sha256:one")).to_equal("")
+        expect(postbuild_record_v1(r, GEN_A, GEN_A, "binary", "ready", "sha256:one")).to_equal("")
+        val err = postbuild_record_v1(r, GEN_A, GEN_A, "binary", "failed", "")
+        expect(err != "").to_equal(true)
+        val v = postbuild_load_v1(r, GEN_A)
+        expect(v.binary).to_equal("ready")
+        expect(v.binary_digest).to_equal("sha256:one")
+
+    it "rejects an invalid state for a kind":
+        val r = ROOT + "/invalid"
+        val _c = dir_remove_all(r)
+        expect(postbuild_record_v1(r, GEN_A, GEN_A, "binary", "verified", "") != "").to_equal(true)
+        expect(postbuild_record_v1(r, GEN_A, GEN_A, "bogus", "ready", "") != "").to_equal(true)
+
+
+describe "action-bound binary postbuild receipts v2":
+    it "settles two distinct binary actions at one frozen source without aliasing":
+        val r = ROOT + "/binary-actions"
+        val _c = dir_remove_all(r)
+        val source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val a = PostbuildBinaryIdentityV2(source_generation: source, action_key: "1111111111111111111111111111111111111111111111111111111111111111")
+        val b = PostbuildBinaryIdentityV2(source_generation: source, action_key: "2222222222222222222222222222222222222222222222222222222222222222")
+        val d1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val d2 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        expect(postbuild_binary_path_v2(r, a) == postbuild_binary_path_v2(r, b)).to_equal(false)
+        expect(postbuild_record_binary_v2(r, source, a, d1)).to_equal("")
+        expect(postbuild_record_binary_v2(r, source, b, d2)).to_equal("")
+        expect(postbuild_load_binary_v2(r, a).digest).to_equal(d1)
+        expect(postbuild_load_binary_v2(r, b).digest).to_equal(d2)
+        expect(postbuild_record_binary_v2(r, source, a, d1)).to_equal("")
+        expect(postbuild_record_binary_v2(r, source, a, d2) != "").to_equal(true)
+        expect(postbuild_load_binary_v2(r, a).digest).to_equal(d1)
+        expect(postbuild_load_v1(r, source).binary).to_equal("pending")
+
+    it "refuses stale, missing, malformed and foreign binary identities":
+        val r = ROOT + "/binary-deny"
+        val _c = dir_remove_all(r)
+        val source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val action = "1111111111111111111111111111111111111111111111111111111111111111"
+        val a = PostbuildBinaryIdentityV2(source_generation: source, action_key: action)
+        val invalid = PostbuildBinaryIdentityV2(source_generation: source, action_key: "")
+        val d = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        expect(postbuild_record_binary_v2(r, "old", a, d) != "").to_equal(true)
+        expect(postbuild_record_binary_v2(r, source, invalid, d) != "").to_equal(true)
+        expect(postbuild_record_binary_v2(r, source, a, "") != "").to_equal(true)
+        expect(postbuild_load_binary_v2(r, a).state).to_equal("pending")
+        expect(postbuild_record_v1(r, source, source, "binary", "ready", d)).to_equal("")
+        expect(postbuild_load_binary_v2(r, a).state).to_equal("pending")
+        expect(postbuild_record_binary_v2(r, source, a, d)).to_equal("")
+        val path = postbuild_binary_path_v2(r, a)
+        val _w = file_write(path, file_read(path) + "extra: invalid\n")
+        expect(postbuild_load_binary_v2(r, a).state).to_equal("pending")
+
+    it "binds final action identity to verified closure and link input bytes, not output digest":
+        val preflight = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        val d1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val d2 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        val closure = ["source.spl\t" + d1]
+        val a = postbuild_final_action_key_v2(preflight, closure, ["plugin.so\t" + d1])
+        val b = postbuild_final_action_key_v2(preflight, closure, ["plugin.so\t" + d2])
+        expect(a.len()).to_equal(64)
+        expect(b.len()).to_equal(64)
+        expect(a == b).to_equal(false)
+        expect(postbuild_final_action_key_v2(preflight, closure, ["plugin.so\t" + d1])).to_equal(a)
+        expect(postbuild_final_action_key_v2(preflight, closure, [])).to_equal("")
+
+        expect(postbuild_output_witness_matches_v2(d1, d1)).to_equal(true)
+        expect(postbuild_output_witness_matches_v2(d1, d2)).to_equal(false)
+        expect(postbuild_output_witness_matches_v2("", d1)).to_equal(false)

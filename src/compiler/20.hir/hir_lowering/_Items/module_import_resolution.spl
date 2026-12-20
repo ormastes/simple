@@ -1,0 +1,1673 @@
+# HIR item lowering - module, import, and bootstrap-flat lowering.
+use compiler.hir.hir_lowering._Items.module_lowering.*
+use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_dependency_type_name,
+    hir_dependency_is_builtin_type, hir_dependency_is_qualified_path}
+use compiler.common.library_mode_policy_v1.{library_mode_generic_import_v1,
+    library_mode_effective_family_v1, library_mode_import_key_v1}
+use compiler.hir.hir_lowering._Items.lowering_helpers.{imported_symbol_local_name}
+use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_dependency_is_builtin_type, hir_dependency_type_name, hir_dependency_is_qualified_path, hir_dependency_is_builtin_container, hir_compilation_declares_nominal}
+# HIR Lowering - Item Lowering
+#
+# This module handles lowering of top-level items (functions, classes, structs, enums, traits, impls) from AST to HIR.
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types.{ParserFunction, ParserModule, ParserImport, ImportItem, Param, Export}
+use compiler.frontend.parser_types_expr.*
+use compiler.frontend.parser_types_expr.{StmtKind, Expr}
+use compiler.hir.hir_lowering.hir_phase_profile.{
+    HIR_PROF_GLOB,
+    hir_phase_profile_now,
+    hir_phase_profile_add,
+    hir_phase_profile_count_glob_expansion,
+    hir_phase_profile_count_imported_symbol
+}
+use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
+use compiler.common.diagnostics.span.{Span}
+use std.io_runtime.{hash_text}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.context_helpers.*
+use compiler.hir.hir_lowering.module_surface.*
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_scv_snapshot_split_v1, module_surface_package_name, module_surface_package_name_from_name}
+use compiler.hir.hir_lowering.module_surface_types.{module_surface_declaration_authority_lookup_typed_v1}
+use compiler.hir.hir_lowering.expressions.*
+use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
+use compiler.common.dependency.{member_access_scope_for_modules}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
+use compiler.core.ast.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type}
+use compiler.core.ast_stmt.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
+
+extern fn rt_enum_discriminant<T>(value: T) -> i64
+extern fn rt_enum_payload(value: StmtKind) -> Expr?
+use compiler.core.ast_expr.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_INTERPOLATED_STRING, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_BLOCK, EXPR_RETURN, expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_get_arg_names, expr_get_stmts}
+use compiler.frontend.core._AstExpr.accessors.{expr_get_arg_names}
+use compiler.core.tokens.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ}
+use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, TYPE_DICT, custom_primitive_bind_symbol, custom_primitive_is_name}
+use compiler.frontend.core.types.{is_dict_tag, dict_tag_to_id, dict_type_get_key, dict_type_get_value}
+use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
+use compiler.core.types.{int_to_str}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io_runtime.{file_exists, dir_exists, file_read_nullable}
+
+# Process-wide cache of scripts/check/private_import_baseline.txt (~20k
+# `rel|name` rows), keyed by the repository root it was read from. One
+# HirLowering exists per module, so the cache lives at module level (same
+# pattern as hir_phase_profile.spl). Scalar hash-chain table, never a Dict:
+# contains_key on a Dict mis-reports under Stage-2 native codegen (BOOT-20).
+extern fn rt_transient_array_scope_state_v1() -> i64
+extern fn rt_transient_array_scope_identity_v1() -> i64
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+extern fn rt_array_free<T>(array: [T])
+extern fn rt_session_heap_id() -> u32
+extern fn rt_session_alloc_begin() -> bool
+extern fn rt_session_alloc_end() -> bool
+
+use compiler.hir.hir_lowering.phase_memo_ownership.{
+    HirPhaseMemoRoot,
+    hir_phase_memo_promote_roots,
+    hir_phase_memo_stage_priv_base_cache,
+    hir_phase_memo_clear_priv_base_staging,
+    hir_phase_memo_priv_base_scope_promoted,
+    hir_phase_memo_stage_priv_dir_cache,
+    hir_phase_memo_clear_priv_dir_staging,
+    hir_phase_memo_priv_dir_scope_promoted
+}
+
+var _priv_import_baseline_root: text = ""
+var _priv_import_baseline_keys: [text] = []
+var _priv_import_baseline_buckets: [i64] = []
+var _priv_import_baseline_next: [i64] = []
+var _priv_import_baseline_scope_id: i64 = 0
+var _priv_import_baseline_session_id: u32 = 0u32
+val PRIV_IMPORT_BASELINE_REL = "scripts/check/private_import_baseline.txt"
+val PRIV_IMPORT_BASELINE_MASK: i64 = 32767
+
+var _priv_import_repo_root: text = ""
+var _priv_import_dir_cache_keys: [text] = []
+var _priv_import_dir_cache_roots: [text] = []
+var _priv_import_dir_cache_buckets: [i64] = []
+var _priv_import_dir_cache_next: [i64] = []
+var _priv_import_dir_cache_scope_id: i64 = 0
+var _priv_import_dir_cache_session_id: u32 = 0u32
+val PRIV_IMPORT_DIR_CACHE_MASK: i64 = 4095
+
+fn private_import_norm_path(path: text) -> text:
+    var norm = path.replace("\\", "/")
+    if norm.starts_with("//?/"):
+        norm = norm.substring(4)
+    norm
+
+fn private_import_dir_of(path: text) -> text:
+    # Strip the trailing segment across both `/` and `\`, preserving earlier
+    # separators so private_import_repo_root matches Windows `get_temp_dir() + "/..."`.
+    val slash_parts = path.split("/")
+    val last_seg = slash_parts[slash_parts.len() - 1]
+    if last_seg.contains("\\"):
+        val bs_parts = last_seg.split("\\")
+        val parent_tail = bs_parts[0:bs_parts.len() - 1].join("\\")
+        if slash_parts.len() == 1:
+            return parent_tail
+        val prefix = slash_parts[0:slash_parts.len() - 1].join("/")
+        if parent_tail == "":
+            return prefix
+        return prefix + "/" + parent_tail
+    slash_parts[0:slash_parts.len() - 1].join("/")
+
+fn private_import_flatten_export_items(exports: [Export]) -> [text]:
+    """Flatten `ModuleSurface.exports` / `ParserModule.exports` (`[Export]`) to `"mod.item"` strings."""
+    var items: [text] = []
+    for exp in exports:
+        for exp_item in exp.items:
+            items = items.push(exp_item)
+    items
+
+fn private_import_is_reexport_item(exports: [text], module_spec: text, item_name: text, has_alias: bool, alias_name: text) -> bool:
+    if exports.len() == 0 or module_spec == "":
+        return false
+    val base_key = module_spec + "." + item_name
+    val aliased_key = if has_alias and alias_name != "": base_key + ":" + alias_name else: ""
+    for exp_item in exports:
+        if exp_item == base_key or (aliased_key != "" and exp_item == aliased_key):
+            return true
+    false
+
+fn private_import_is_test_importer(importer_path: text) -> bool:
+    """Mirror of the seed's `is_test_caller` (interpreter_module/module_loader.rs),
+    shared by its import and call visibility rules: a path that starts with
+    `test/` or has a `/test/` component, after `\\` -> `/` and a leading `./`
+    is stripped."""
+    var norm = importer_path.replace("\\", "/")
+    while norm.starts_with("./"):
+        norm = norm.substring(2)
+    norm.starts_with("test/") or norm.contains("/test/")
+
+fn private_import_clone_text(value: text) -> text:
+    if value == "":
+        return ""
+    value + ""
+
+fn private_import_dir_cache_ensure_scope() -> ():
+    val cur_scope = rt_transient_array_scope_identity_v1()
+    val cur_sess: u32 = rt_session_heap_id()
+    var valid = true
+    if _priv_import_dir_cache_session_id != 0u32 and cur_sess != _priv_import_dir_cache_session_id:
+        valid = false
+    if _priv_import_dir_cache_scope_id != 0:
+        if hir_phase_memo_priv_dir_scope_promoted(_priv_import_dir_cache_scope_id):
+            _priv_import_dir_cache_scope_id = 0
+        elif _priv_import_dir_cache_scope_id != cur_scope:
+            hir_phase_memo_clear_priv_dir_staging(_priv_import_dir_cache_scope_id)
+            valid = false
+    if not valid:
+        val scope_state = rt_transient_array_scope_state_v1()
+        val sess_active = scope_state == 1 and cur_sess != 0u32
+        if sess_active:
+            rt_session_alloc_begin()
+        _priv_import_repo_root = ""
+        _priv_import_dir_cache_keys = []
+        _priv_import_dir_cache_roots = []
+        _priv_import_dir_cache_buckets = []
+        _priv_import_dir_cache_next = []
+        _priv_import_dir_cache_scope_id = 0
+        _priv_import_dir_cache_session_id = 0u32
+        if sess_active:
+            rt_session_alloc_end()
+            _priv_import_dir_cache_session_id = cur_sess
+        elif cur_sess != 0u32:
+            _priv_import_dir_cache_session_id = cur_sess
+        elif scope_state == 1:
+            _priv_import_dir_cache_scope_id = cur_scope
+
+fn private_import_dir_cache_lookup(dir: text) -> i64:
+    if _priv_import_dir_cache_buckets.len() == 0:
+        return -1
+    var index = _priv_import_dir_cache_buckets[hash_text(dir) & PRIV_IMPORT_DIR_CACHE_MASK]
+    while index >= 0:
+        if _priv_import_dir_cache_keys[index] == dir:
+            return index
+        index = _priv_import_dir_cache_next[index]
+    -1
+
+fn private_import_dir_cache_record(visited: [text], found_root: text) -> ():
+    if visited.len() == 0:
+        return
+    val scope_state = rt_transient_array_scope_state_v1()
+    val cur_scope = rt_transient_array_scope_identity_v1()
+    val cur_sess: u32 = rt_session_heap_id()
+    val sess_active = scope_state == 1 and cur_sess != 0u32
+    if sess_active:
+        rt_session_alloc_begin()
+    val owned_root = if sess_active: private_import_clone_text(found_root) else: found_root
+    if _priv_import_dir_cache_buckets.len() == 0:
+        var buckets: [i64] = []
+        var fill = 0
+        while fill <= PRIV_IMPORT_DIR_CACHE_MASK:
+            buckets = buckets.push(-1)
+            fill = fill + 1
+        _priv_import_dir_cache_buckets = buckets
+    var i = 0
+    while i < visited.len():
+        val dir = if sess_active: private_import_clone_text(visited[i]) else: visited[i]
+        val bucket = hash_text(dir) & PRIV_IMPORT_DIR_CACHE_MASK
+        _priv_import_dir_cache_next = _priv_import_dir_cache_next.push(_priv_import_dir_cache_buckets[bucket])
+        _priv_import_dir_cache_buckets[bucket] = _priv_import_dir_cache_keys.len()
+        _priv_import_dir_cache_keys = _priv_import_dir_cache_keys.push(dir)
+        _priv_import_dir_cache_roots = _priv_import_dir_cache_roots.push(owned_root)
+        i = i + 1
+    if owned_root != "":
+        _priv_import_repo_root = owned_root
+    if sess_active:
+        rt_session_alloc_end()
+        _priv_import_dir_cache_session_id = cur_sess
+    elif scope_state == 2:
+        val repo_box: [text] = [_priv_import_repo_root]
+        val dir_roots: [HirPhaseMemoRoot] = [
+            HirPhaseMemoRoot.Texts(repo_box),
+            HirPhaseMemoRoot.Texts(_priv_import_dir_cache_keys),
+            HirPhaseMemoRoot.Texts(_priv_import_dir_cache_roots),
+            HirPhaseMemoRoot.Ints(_priv_import_dir_cache_buckets),
+            HirPhaseMemoRoot.Ints(_priv_import_dir_cache_next),
+        ]
+        val ok = hir_phase_memo_promote_roots(dir_roots)
+        rt_array_free(repo_box)
+        if not ok:
+            _priv_import_dir_cache_scope_id = cur_scope
+        elif cur_sess != 0u32:
+            _priv_import_dir_cache_session_id = cur_sess
+    elif scope_state == 1:
+        _priv_import_dir_cache_scope_id = cur_scope
+        hir_phase_memo_stage_priv_dir_cache(
+            cur_scope,
+            _priv_import_repo_root,
+            _priv_import_dir_cache_keys,
+            _priv_import_dir_cache_roots,
+            _priv_import_dir_cache_buckets,
+            _priv_import_dir_cache_next)
+    elif cur_sess != 0u32:
+        _priv_import_dir_cache_session_id = cur_sess
+
+fn private_import_repo_root(module_path: text) -> text:
+    """First ancestor directory of `module_path` holding a `.git` entry (a
+    directory, or the file a worktree carries), or "" when there is none."""
+    private_import_dir_cache_ensure_scope()
+    var dir = private_import_dir_of(module_path)
+    var visited: [text] = []
+    var found_root: text = ""
+    while dir != "":
+        if _priv_import_repo_root != "" and dir == _priv_import_repo_root:
+            found_root = _priv_import_repo_root
+            break
+        val cached_slot = private_import_dir_cache_lookup(dir)
+        if cached_slot >= 0:
+            found_root = _priv_import_dir_cache_roots[cached_slot]
+            break
+        visited = visited.push(dir)
+        val marker = dir + "/.git"
+        if file_exists(marker) or dir_exists(marker):
+            found_root = dir
+            break
+        if not dir.contains("/") and not dir.contains("\\"):
+            break
+        dir = private_import_dir_of(dir)
+    if visited.len() > 0:
+        private_import_dir_cache_record(visited, found_root)
+    if found_root != "" and _priv_import_repo_root == found_root:
+        return _priv_import_repo_root
+    found_root
+
+fn private_import_baseline_ensure_scope() -> ():
+    val cur_scope = rt_transient_array_scope_identity_v1()
+    val cur_sess: u32 = rt_session_heap_id()
+    var valid = true
+    if _priv_import_baseline_session_id != 0u32 and cur_sess != _priv_import_baseline_session_id:
+        valid = false
+    if _priv_import_baseline_scope_id != 0:
+        if hir_phase_memo_priv_base_scope_promoted(_priv_import_baseline_scope_id):
+            _priv_import_baseline_scope_id = 0
+        elif _priv_import_baseline_scope_id != cur_scope:
+            hir_phase_memo_clear_priv_base_staging(_priv_import_baseline_scope_id)
+            valid = false
+    if not valid:
+        val scope_state = rt_transient_array_scope_state_v1()
+        val sess_active = scope_state == 1 and cur_sess != 0u32
+        if sess_active:
+            rt_session_alloc_begin()
+        _priv_import_baseline_root = ""
+        _priv_import_baseline_keys = []
+        _priv_import_baseline_buckets = []
+        _priv_import_baseline_next = []
+        _priv_import_baseline_scope_id = 0
+        _priv_import_baseline_session_id = 0u32
+        if sess_active:
+            rt_session_alloc_end()
+            _priv_import_baseline_session_id = cur_sess
+        elif cur_sess != 0u32:
+            _priv_import_baseline_session_id = cur_sess
+        elif scope_state == 1:
+            _priv_import_baseline_scope_id = cur_scope
+
+fn private_import_baseline_load(root: text) -> ():
+    private_import_baseline_ensure_scope()
+    if root == "" or _priv_import_baseline_root == root:
+        return
+    val scope_state = rt_transient_array_scope_state_v1()
+    val cur_scope = rt_transient_array_scope_identity_v1()
+    val cur_sess: u32 = rt_session_heap_id()
+    val sess_active = scope_state == 1 and cur_sess != 0u32
+    if sess_active:
+        rt_session_alloc_begin()
+    val local_root: text = if sess_active: private_import_clone_text(root) else: root
+    var local_keys: [text] = []
+    var local_next: [i64] = []
+    var local_buckets: [i64] = []
+    var fill = 0
+    while fill <= PRIV_IMPORT_BASELINE_MASK:
+        local_buckets = local_buckets.push(-1)
+        fill = fill + 1
+    val content = file_read_nullable(local_root + "/" + PRIV_IMPORT_BASELINE_REL) ?? ""
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "":
+            continue
+        val bucket = hash_text(line) & PRIV_IMPORT_BASELINE_MASK
+        local_next = local_next.push(local_buckets[bucket])
+        local_buckets[bucket] = local_keys.len()
+        local_keys = local_keys.push(line)
+    var new_scope_id: i64 = 0
+    var new_sess_id: u32 = 0u32
+    if sess_active:
+        rt_session_alloc_end()
+        new_sess_id = cur_sess
+    elif scope_state == 2:
+        val root_box: [text] = [local_root]
+        val base_roots: [HirPhaseMemoRoot] = [
+            HirPhaseMemoRoot.Texts(root_box),
+            HirPhaseMemoRoot.Texts(local_keys),
+            HirPhaseMemoRoot.Ints(local_buckets),
+            HirPhaseMemoRoot.Ints(local_next),
+        ]
+        val promoted_ok = hir_phase_memo_promote_roots(base_roots)
+        rt_array_free(root_box)
+        if not promoted_ok:
+            new_scope_id = cur_scope
+        elif cur_sess != 0u32:
+            new_sess_id = cur_sess
+    elif scope_state == 1:
+        new_scope_id = cur_scope
+        hir_phase_memo_stage_priv_base_cache(
+            cur_scope, local_root, local_keys, local_buckets, local_next)
+    elif cur_sess != 0u32:
+        new_sess_id = cur_sess
+    _priv_import_baseline_root = local_root
+    _priv_import_baseline_keys = local_keys
+    _priv_import_baseline_buckets = local_buckets
+    _priv_import_baseline_next = local_next
+    _priv_import_baseline_scope_id = new_scope_id
+    _priv_import_baseline_session_id = new_sess_id
+
+fn private_import_is_baselined(module_path: text, name: text) -> bool:
+    """`rel|name` is frozen in the baseline at the repository root that
+    contains `module_path`. Only that root's baseline counts; a module outside
+    any repository (a scratch fixture) has none, so every pair is new."""
+    val norm_path = private_import_norm_path(module_path)
+    val (scv_checkout, scv_snapshot, scv_rel) = module_surface_scv_snapshot_split_v1(norm_path)
+    # Try `module_path` first so `_priv_import_dir_cache` keys match Windows
+    # `get_temp_dir() + "/..."` strings in memo tests; fall back to `norm_path` for UNC `//?/`.
+    var root = private_import_repo_root(module_path)
+    if root == "" and norm_path != module_path:
+        root = private_import_repo_root(norm_path)
+    if root == "" and scv_checkout != "":
+        root = private_import_repo_root(scv_checkout + "/_probe")
+    if root == "":
+        return false
+    private_import_baseline_load(root)
+    if _priv_import_baseline_keys.len() == 0:
+        return false
+    root = private_import_norm_path(root)
+    var rel = ""
+    if scv_snapshot != "" and scv_rel != "":
+        rel = scv_rel
+        while rel.starts_with("/"):
+            rel = rel.substring(1)
+    elif norm_path.starts_with(root + "/"):
+        rel = norm_path.substring(root.byte_len() + 1)
+    else:
+        return false
+    val key = rel + "|" + name
+    var index = _priv_import_baseline_buckets[hash_text(key) & PRIV_IMPORT_BASELINE_MASK]
+    while index >= 0:
+        if _priv_import_baseline_keys[index] == key:
+            return true
+        index = _priv_import_baseline_next[index]
+    false
+
+impl HirLowering:
+    me qualify_imported_function_symbol(sym_id: SymbolId, imported_mod_name: text, imported_name: text):
+        """Under a --entry-closure bootstrap build, rename a cross-module
+        imported function's stored symbol name to `<module>.<original name>`
+        so it stays distinct from a same-named function imported (under
+        whatever local alias) from a DIFFERENT module. `resolve_import_symbols`
+        registers the symbol under the LOCAL alias (`local_name`, e.g.
+        `compute_a`) for scope lookup, but the flat bootstrap MIR accumulator
+        (`bootstrap_lower_extra_hir_module_to_mir`,
+        `_MirLowering/bootstrap_globals.spl`) keys/emits each closure module's
+        functions the same qualified way -- without this, MIR call-site
+        emission (which resolves the call name from this symbol) and the
+        accumulator's emitted definitions can name the SAME symbol two
+        different ways, or two DIFFERENT modules' same-named functions the
+        SAME way (bug bootstrap_stage2_empty_mir_bodies_2026-07-05, Probe B).
+        A plain (non-closure) bootstrap_main.spl build has no cross-module
+        imports to qualify, and a normal (non-bootstrap) compile keeps the
+        local alias name -- both are unaffected by this rename."""
+        val bootstrap_mode = self.ambient_bootstrap_enabled()
+        val bootstrap_closure = bootstrap_mode and (hir_module_env_get("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? "") == "1"
+        if bootstrap_closure:
+            self.symbols.rename_symbol(sym_id, "{imported_mod_name}.{imported_name}")
+
+    me register_glob_imported_symbols(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span, glob_importer_path: text = ""):
+        # GLB2: the memo is scoped to ONE root expansion. Resetting it here (not
+        # once per module being lowered) keeps the deviation from the
+        # un-memoized walk minimal: only within-root repeat expansions are
+        # elided, and every root still expands its own closure from scratch.
+        val fresh_memo: {text: i64} = {}
+        self.glob_expand_memo = fresh_memo
+        # BOOT-20 (2026-09-18): scalar read authority resets with the Dict.
+        self.glob_expand_memo_keys = []
+        self.glob_expand_memo_values = []
+        self.glob_expand_memo_hash_buckets = []
+        self.glob_expand_memo_hash_next = []
+        self.glob_expand_memo_hash_mask = 0
+        val prof_glob_started = hir_phase_profile_now()
+        self.register_glob_imported_symbols_depth(imported_mod, imported_mod_name, import_span, 0, true, true, glob_importer_path)
+        hir_phase_profile_add(HIR_PROF_GLOB, prof_glob_started)
+
+    fn _hir_surface_is_empty_placeholder_v1(surface: ModuleSurface) -> bool:
+        surface.composite_names.len() == 0 and
+            surface.enum_names.len() == 0 and
+            surface.trait_names.len() == 0 and
+            surface.callable_names.len() == 0 and
+            surface.type_alias_names.len() == 0 and
+            surface.constant_names.len() == 0 and
+            surface.exports.len() == 0 and
+            surface.imports.len() == 0
+
+    fn _hir_sibling_surface_item_targets_placeholder_v1(facade_mod: ModuleSurface,
+            wanted: text, depth: i64) -> bool:
+        if depth > 8:
+            return false
+        var saw_placeholder_hop = false
+        var import_idx = 0
+        while import_idx < facade_mod.imports.len():
+            if import_idx + 1 < facade_mod.import_item_offsets.len():
+                val item_start = facade_mod.import_item_offsets[import_idx]
+                val item_end = facade_mod.import_item_offsets[import_idx + 1]
+                var matches = item_start == item_end
+                var source_item = wanted
+                var item_idx = item_start
+                while item_idx < item_end:
+                    val item_name = facade_mod.import_item_names[item_idx]
+                    val local = if facade_mod.import_item_has_alias[item_idx]:
+                        facade_mod.import_item_aliases[item_idx]
+                    else:
+                        item_name
+                    if local == wanted or item_name == wanted:
+                        matches = true
+                        source_item = item_name
+                    item_idx = item_idx + 1
+                if matches and import_idx < facade_mod.import_target_indices.len():
+                    val next_idx = facade_mod.import_target_indices[import_idx]
+                    if next_idx >= 0 and next_idx < self.module_surfaces.surfaces.len() and
+                            next_idx != facade_mod.physical_index:
+                        val next_surf = self.module_surfaces.surfaces[next_idx]
+                        if self._hir_surface_is_empty_placeholder_v1(next_surf):
+                            saw_placeholder_hop = true
+                        elif hir_module_declares_item(next_surf, source_item):
+                            return false
+                        elif self._hir_sibling_surface_item_targets_placeholder_v1(
+                                next_surf, source_item, depth + 1):
+                            saw_placeholder_hop = true
+                        elif item_start < item_end:
+                            return false
+            import_idx = import_idx + 1
+        var r_idx = 0
+        while r_idx < facade_mod.export_route_sources.len():
+            if facade_mod.export_route_is_glob[r_idx]:
+                val sub_idx = if r_idx < facade_mod.export_route_target_indices.len():
+                    facade_mod.export_route_target_indices[r_idx]
+                else:
+                    -1
+                if sub_idx >= 0 and sub_idx < self.module_surfaces.surfaces.len() and
+                        sub_idx != facade_mod.physical_index:
+                    val sub_surf = self.module_surfaces.surfaces[sub_idx]
+                    if self._hir_surface_is_empty_placeholder_v1(sub_surf):
+                        saw_placeholder_hop = true
+                    elif hir_module_declares_item(sub_surf, wanted):
+                        return false
+                    elif self._hir_sibling_surface_item_targets_placeholder_v1(
+                            sub_surf, wanted, depth + 1):
+                        saw_placeholder_hop = true
+            elif depth > 0 and r_idx < facade_mod.export_route_locals.len() and
+                    facade_mod.export_route_locals[r_idx] == wanted:
+                val sub_idx = if r_idx < facade_mod.export_route_target_indices.len():
+                    facade_mod.export_route_target_indices[r_idx]
+                else:
+                    -1
+                val sub_src = facade_mod.export_route_sources[r_idx]
+                if sub_idx >= 0 and sub_idx < self.module_surfaces.surfaces.len() and
+                        sub_idx != facade_mod.physical_index:
+                    val sub_surf = self.module_surfaces.surfaces[sub_idx]
+                    if self._hir_surface_is_empty_placeholder_v1(sub_surf):
+                        saw_placeholder_hop = true
+                    elif hir_module_declares_item(sub_surf, sub_src):
+                        return false
+                    elif self._hir_sibling_surface_item_targets_placeholder_v1(
+                            sub_surf, sub_src, depth + 1):
+                        saw_placeholder_hop = true
+                    else:
+                        return false
+            r_idx = r_idx + 1
+        saw_placeholder_hop
+
+    fn _hir_sibling_reexport_targets_placeholder_uncached_v1(facade_mod: ModuleSurface, route_index: i64,
+            export_source: text, export_local: text) -> bool:
+        if route_index >= 0 and route_index < facade_mod.export_route_target_indices.len():
+            val direct_idx = facade_mod.export_route_target_indices[route_index]
+            if direct_idx >= 0 and direct_idx < self.module_surfaces.surfaces.len():
+                val direct_surf = self.module_surfaces.surfaces[direct_idx]
+                if self._hir_surface_is_empty_placeholder_v1(direct_surf):
+                    return true
+                if hir_module_declares_item(direct_surf, export_source):
+                    return false
+                return self._hir_sibling_surface_item_targets_placeholder_v1(
+                    direct_surf, export_source, 1)
+        if self._hir_sibling_surface_item_targets_placeholder_v1(facade_mod, export_source, 0):
+            return true
+        if export_local != export_source:
+            return self._hir_sibling_surface_item_targets_placeholder_v1(facade_mod, export_local, 0)
+        false
+
+    fn _hir_sibling_placeholder_memo_slot_v1(key: text) -> i64:
+        """Slot of `key` in the sibling-placeholder verdict memo, or -1. A
+        memo filled under another registry generation answers nothing."""
+        if self.sibling_placeholder_memo_generation_v1 != self.module_surfaces.generation:
+            return -1
+        if self.sibling_placeholder_memo_hash_buckets_v1.len() == 0:
+            return -1
+        val bucket = hash_text(key) & self.sibling_placeholder_memo_hash_mask_v1
+        var index = self.sibling_placeholder_memo_hash_buckets_v1[bucket]
+        while index >= 0:
+            if self.sibling_placeholder_memo_keys_v1[index] == key:
+                return index
+            index = self.sibling_placeholder_memo_hash_next_v1[index]
+        -1
+
+    me _hir_sibling_placeholder_memo_record_v1(key: text, verdict: bool):
+        if self.sibling_placeholder_memo_generation_v1 != self.module_surfaces.generation or
+                self.sibling_placeholder_memo_hash_buckets_v1.len() == 0:
+            val bucket_count: i64 = 4096
+            var buckets: [i64] = []
+            var fill = 0
+            while fill < bucket_count:
+                buckets = buckets.push(-1)
+                fill = fill + 1
+            self.sibling_placeholder_memo_generation_v1 = self.module_surfaces.generation
+            self.sibling_placeholder_memo_keys_v1 = []
+            self.sibling_placeholder_memo_values_v1 = []
+            self.sibling_placeholder_memo_hash_next_v1 = []
+            self.sibling_placeholder_memo_hash_buckets_v1 = buckets
+            self.sibling_placeholder_memo_hash_mask_v1 = bucket_count - 1
+        val bucket = hash_text(key) & self.sibling_placeholder_memo_hash_mask_v1
+        self.sibling_placeholder_memo_hash_next_v1 = self.sibling_placeholder_memo_hash_next_v1.push(
+            self.sibling_placeholder_memo_hash_buckets_v1[bucket])
+        self.sibling_placeholder_memo_hash_buckets_v1[bucket] = self.sibling_placeholder_memo_keys_v1.len()
+        self.sibling_placeholder_memo_keys_v1 = self.sibling_placeholder_memo_keys_v1.push(key)
+        self.sibling_placeholder_memo_values_v1 = self.sibling_placeholder_memo_values_v1.push(verdict)
+
+    fn _hir_sibling_reexport_placeholder_memo_key_v1(facade_mod: ModuleSurface, route_index: i64,
+            export_source: text, export_local: text) -> text:
+        "r {facade_mod.physical_index} {route_index} {export_source} {export_local}"
+
+    fn _hir_sibling_callable_placeholder_memo_key_v1(owner: ModuleSurface, callable_index: i64) -> text:
+        "c {owner.physical_index} {callable_index}"
+
+    me _hir_sibling_reexport_placeholder_memoize_v1(facade_mod: ModuleSurface, route_index: i64,
+            export_source: text, export_local: text):
+        # HIRSIBMEMO: the verdict is pure in (frozen registry, facade surface,
+        # route), so it is computed once per lowering and shared by every
+        # sibling this lowering visits. Statement-level so the memo write is
+        # published through a `me` frame; the predicate below only reads.
+        val key = self._hir_sibling_reexport_placeholder_memo_key_v1(
+            facade_mod, route_index, export_source, export_local)
+        if self._hir_sibling_placeholder_memo_slot_v1(key) < 0:
+            val verdict = self._hir_sibling_reexport_targets_placeholder_uncached_v1(
+                facade_mod, route_index, export_source, export_local)
+            self._hir_sibling_placeholder_memo_record_v1(key, verdict)
+
+    me _hir_sibling_callable_placeholder_memoize_v1(owner: ModuleSurface, callable_index: i64):
+        # HIRSIBMEMO: pure in (frozen registry, owner surface, callable).
+        val key = self._hir_sibling_callable_placeholder_memo_key_v1(owner, callable_index)
+        if self._hir_sibling_placeholder_memo_slot_v1(key) < 0:
+            val verdict = self._hir_sibling_callable_targets_placeholder_uncached_v1(owner, callable_index)
+            self._hir_sibling_placeholder_memo_record_v1(key, verdict)
+
+    fn _hir_sibling_reexport_targets_placeholder_v1(facade_mod: ModuleSurface, route_index: i64,
+            export_source: text, export_local: text) -> bool:
+        val slot = self._hir_sibling_placeholder_memo_slot_v1(self._hir_sibling_reexport_placeholder_memo_key_v1(
+            facade_mod, route_index, export_source, export_local))
+        if slot >= 0:
+            return self.sibling_placeholder_memo_values_v1[slot]
+        self._hir_sibling_reexport_targets_placeholder_uncached_v1(facade_mod, route_index, export_source, export_local)
+
+    fn _hir_sibling_callable_targets_placeholder_v1(owner: ModuleSurface, callable_index: i64) -> bool:
+        val slot = self._hir_sibling_placeholder_memo_slot_v1(
+            self._hir_sibling_callable_placeholder_memo_key_v1(owner, callable_index))
+        if slot >= 0:
+            return self.sibling_placeholder_memo_values_v1[slot]
+        self._hir_sibling_callable_targets_placeholder_uncached_v1(owner, callable_index)
+
+    fn _hir_sibling_direct_named_placeholder_v1(imported_mod: ModuleSurface, import_index: i64) -> bool:
+        # Use the frozen physical import target, never a leaf-name search.
+        if import_index < 0 or import_index >= imported_mod.import_target_indices.len() or
+                import_index + 1 >= imported_mod.import_item_offsets.len():
+            return false
+        if imported_mod.import_item_offsets[import_index] == imported_mod.import_item_offsets[import_index + 1]:
+            return false
+        val target_index = imported_mod.import_target_indices[import_index]
+        if target_index < 0 or target_index >= self.module_surfaces.surfaces.len() or
+                target_index == imported_mod.physical_index:
+            return false
+        val target: ModuleSurface = self.module_surfaces.surfaces[target_index]
+        if target.physical_index != target_index or target.generation != self.module_surfaces.generation:
+            return false
+        target.worker_placeholder_v1 and self._hir_surface_is_empty_placeholder_v1(target)
+
+    fn _hir_sibling_has_direct_named_placeholder_v1(imported_mod: ModuleSurface) -> bool:
+        # A glob can provide a competing terminal type. Leave the existing
+        # exact resolver in charge whenever such a route could exist.
+        var found = false
+        var import_index = 0
+        while import_index < imported_mod.imports.len():
+            if import_index + 1 >= imported_mod.import_item_offsets.len():
+                return false
+            if imported_mod.import_item_offsets[import_index] == imported_mod.import_item_offsets[import_index + 1]:
+                return false
+            if self._hir_sibling_direct_named_placeholder_v1(imported_mod, import_index):
+                found = true
+            import_index = import_index + 1
+        found
+
+    fn _hir_sibling_callable_dependency_state_v1(imported_mod: ModuleSurface, dependency: text) -> i64:
+        # 0: proven primitive/builtin; 1: exact named worker placeholder;
+        # 2: any other dependency (leave the existing strict path in charge).
+        val name = hir_dependency_type_name(dependency)
+        if name == "" or hir_dependency_is_builtin_type(name):
+            return 0
+        if hir_dependency_is_qualified_path(name) or hir_module_declares_item(imported_mod, name):
+            return 2
+        var matched = false
+        var matched_target_index: i64 = -1
+        var matched_item_name: text = ""
+        var import_index = 0
+        while import_index < imported_mod.imports.len() and import_index + 1 < imported_mod.import_item_offsets.len():
+            var item_index = imported_mod.import_item_offsets[import_index]
+            val item_end = imported_mod.import_item_offsets[import_index + 1]
+            while item_index < item_end:
+                val item_name = imported_mod.import_item_names[item_index]
+                val local = if imported_mod.import_item_has_alias[item_index]:
+                    imported_mod.import_item_aliases[item_index]
+                else:
+                    item_name
+                if local == name:
+                    if not self._hir_sibling_direct_named_placeholder_v1(imported_mod, import_index):
+                        return 2
+                    val target_index = imported_mod.import_target_indices[import_index]
+                    if matched:
+                        if target_index != matched_target_index or item_name != matched_item_name:
+                            return 2
+                    else:
+                        matched = true
+                        matched_target_index = target_index
+                        matched_item_name = item_name
+                item_index = item_index + 1
+            import_index = import_index + 1
+        if matched:
+            return 1
+        # These three container spellings have direct lower_named_kind arms.
+        # No explicit owner route or local declaration was found above.
+        if name == "Result" or name == "Option" or name == "Dict":
+            return 0
+        # In particular do not hide an independent missing/built nominal.
+        2
+
+    fn _hir_sibling_callable_type_state_v1(imported_mod: ModuleSurface,
+            type_: Type, projected_name: text, projected_array_name: text) -> i64:
+        # Retained scalar projections carry the nominal name even when the
+        # parser aggregate loses it; the parser-owned walk covers nested types.
+        var state = self._hir_sibling_callable_dependency_state_v1(imported_mod, projected_name)
+        val array_state = self._hir_sibling_callable_dependency_state_v1(imported_mod, projected_array_name)
+        if state == 2 or array_state == 2: return 2
+        if array_state == 1: state = 1
+        for dependency in parser_type_named_dependencies(type_):
+            val dep_state = self._hir_sibling_callable_dependency_state_v1(imported_mod, dependency)
+            if dep_state == 2: return 2
+            if dep_state == 1: state = 1
+        state
+
+    fn _hir_sibling_callable_named_placeholder_v1(imported_mod: ModuleSurface, callable: ModuleSurfaceCallable) -> bool:
+        # Generic bounds/defaults need their own proof; this first repair
+        # covers non-generic facade callables only. Never return at the first
+        # placeholder: every other dependency must remain independently valid.
+        if callable.type_params.len() > 0: return false
+        var found = false
+        for raw_param in callable.params:
+            val param: ModuleSurfaceParam = raw_param
+            val state = self._hir_sibling_callable_type_state_v1(imported_mod,
+                    param.type_, param.type_name, param.array_element_name)
+            if state == 2: return false
+            if state == 1: found = true
+        if callable.has_return_type:
+            val state = self._hir_sibling_callable_type_state_v1(imported_mod,
+                    callable.return_type, callable.return_type_name, callable.return_array_element_name)
+            if state == 2: return false
+            if state == 1: found = true
+        found
+    fn _hir_sibling_dependency_targets_placeholder_v1(owner: ModuleSurface, dependency: text, type_params: [ParserTypeParam]) -> bool:
+        """True when a signature dependency of a sibling callable is named by
+        an EXPLICIT import item of the owner whose route ends only in an empty
+        placeholder surface (a module outside this worker's closure). Glob
+        rows, type parameters, builtins, undeclared builtin containers and
+        owner declarations never count, so directory-sibling and glob-visible
+        types keep binding exactly as before."""
+        val name = hir_dependency_type_name(dependency)
+        if name == "" or hir_dependency_is_builtin_type(name) or hir_dependency_is_qualified_path(name):
+            return false
+        for type_param in type_params:
+            if type_param.name == name:
+                return false
+        if hir_dependency_is_builtin_container(name) and
+                not hir_compilation_declares_nominal(self.module_surfaces, name):
+            return false
+        if hir_module_declares_item(owner, name):
+            return false
+        var import_idx = 0
+        while import_idx < owner.imports.len() and import_idx + 1 < owner.import_item_offsets.len():
+            val item_start = owner.import_item_offsets[import_idx]
+            val item_end = owner.import_item_offsets[import_idx + 1]
+            var item_idx = item_start
+            while item_idx < item_end:
+                val item_name = owner.import_item_names[item_idx]
+                val local = if owner.import_item_has_alias[item_idx]:
+                    owner.import_item_aliases[item_idx]
+                else:
+                    item_name
+                if local == name and import_idx < owner.import_target_indices.len():
+                    val next_idx = owner.import_target_indices[import_idx]
+                    if next_idx >= 0 and next_idx < self.module_surfaces.surfaces.len() and
+                            next_idx != owner.physical_index:
+                        val next_surf = self.module_surfaces.surfaces[next_idx]
+                        if self._hir_surface_is_empty_placeholder_v1(next_surf):
+                            return true
+                        if hir_module_declares_item(next_surf, item_name):
+                            return false
+                        return self._hir_sibling_surface_item_targets_placeholder_v1(next_surf, item_name, 1)
+                item_idx = item_idx + 1
+            import_idx = import_idx + 1
+        false
+
+    fn _hir_sibling_type_targets_placeholder_v1(owner: ModuleSurface, type_: Type, type_params: [ParserTypeParam]) -> bool:
+        for dependency in parser_type_named_dependencies(type_):
+            if self._hir_sibling_dependency_targets_placeholder_v1(owner, dependency, type_params):
+                return true
+        for argument in parser_type_kind_named_args(type_.kind):
+            for dependency in parser_type_named_dependencies(argument):
+                if self._hir_sibling_dependency_targets_placeholder_v1(owner, dependency, type_params):
+                    return true
+        false
+
+    fn _hir_sibling_callable_targets_placeholder_uncached_v1(owner: ModuleSurface, callable_index: i64) -> bool:
+        """HIRSIBPH (2026-12-12): a package sibling's callable whose signature
+        names a type that the sibling explicitly imports from a module outside
+        this worker's closure (an empty placeholder surface) cannot be
+        materialized here: the dependency chase lands on the placeholder and
+        lowering dies with `unresolved type: X` blamed on the importer, which
+        never named X (src/lib/io_runtime.spl vs src/lib/sdn/__init__.spl
+        `parse_file(...) -> Result<SdnValue, text>`). Same stance as
+        `_hir_sibling_reexport_targets_placeholder_v1`: skip the implicit
+        sibling binding; an importer that really uses the callable reaches
+        it through an explicit `use`, which puts the owner in its closure.
+        Dependencies are enumerated with the same scalar projections as
+        `materialize_imported_callable_type_dependencies_inner`.
+        See doc/08_tracking/bug/hir_reexport_signature_type_unresolved_2026-12-12.md"""
+        if callable_index < 0 or callable_index >= owner.callable_values.len():
+            return false
+        val callable: ModuleSurfaceCallable = owner.callable_values[callable_index]
+        val type_params = callable.type_params
+        for raw_param in callable.params:
+            val param: ModuleSurfaceParam = raw_param
+            if param.type_name != "" and
+                    self._hir_sibling_dependency_targets_placeholder_v1(owner, param.type_name, type_params):
+                return true
+            if param.array_element_name != "" and
+                    self._hir_sibling_dependency_targets_placeholder_v1(owner, param.array_element_name, type_params):
+                return true
+            if self._hir_sibling_type_targets_placeholder_v1(owner, param.type_, type_params):
+                return true
+        if callable.has_return_type:
+            if callable.return_type_name != "" and
+                    self._hir_sibling_dependency_targets_placeholder_v1(owner, callable.return_type_name, type_params):
+                return true
+            if callable.return_array_element_name != "" and
+                    self._hir_sibling_dependency_targets_placeholder_v1(owner, callable.return_array_element_name, type_params):
+                return true
+            if self._hir_sibling_type_targets_placeholder_v1(owner, callable.return_type, type_params):
+                return true
+        false
+
+    me register_package_sibling_symbols(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span):
+        # Directory siblings share declarations and explicit exports, but a
+        # sibling relationship is not a user-written glob import. In
+        # particular, private named imports and private nested globs remain
+        # implementation details of the sibling that wrote them.
+        if self._hir_surface_is_empty_placeholder_v1(imported_mod):
+            return
+        val fresh_memo: {text: i64} = {}
+        self.glob_expand_memo = fresh_memo
+        # BOOT-20 (2026-09-18): scalar read authority resets with the Dict.
+        self.glob_expand_memo_keys = []
+        self.glob_expand_memo_values = []
+        self.glob_expand_memo_hash_buckets = []
+        self.glob_expand_memo_hash_next = []
+        self.glob_expand_memo_hash_mask = 0
+        self.register_glob_imported_symbols_depth(imported_mod, imported_mod_name, import_span, 0, false, false)
+
+    me glob_expand_memo_lookup(key: text) -> i64:
+        """Slot of `key` in the scalar glob-expansion chain table, or -1.
+        Never reads the {text: i64} Dict: contains_key on it mis-reports
+        under Stage-2 native codegen (BOOT-20 2026-09-18, the driver.spl
+        9h/100%-CPU/flat-RSS wedge)."""
+        if self.glob_expand_memo_hash_buckets.len() == 0:
+            return -1
+        val bucket = hash_text(key) & self.glob_expand_memo_hash_mask
+        var index = self.glob_expand_memo_hash_buckets[bucket]
+        while index >= 0:
+            if self.glob_expand_memo_keys[index] == key:
+                return index
+            index = self.glob_expand_memo_hash_next[index]
+        -1
+
+    me glob_expand_memo_record(key: text, depth: i64):
+        """Insert or refresh one (key -> shallowest depth) pair in the scalar
+        glob-expansion table; the legacy Dict is written in lockstep. Unlike
+        the append-only memos this one is refreshed in place: a shallower
+        arrival re-expands and overwrites the depth, exactly as the Dict did.
+        """
+        val existing = self.glob_expand_memo_lookup(key)
+        if existing >= 0:
+            self.glob_expand_memo_values[existing] = depth
+            self.glob_expand_memo[key] = depth
+            return
+        if self.glob_expand_memo_hash_buckets.len() == 0:
+            # 1024 buckets per root expansion; the reachable set of one root
+            # is bounded by the frozen registry size and chains absorb the
+            # cyclic-graph volume.
+            val glob_bucket_count: i64 = 1024
+            self.glob_expand_memo_hash_mask = glob_bucket_count - 1
+            var fill = 0
+            while fill < glob_bucket_count:
+                self.glob_expand_memo_hash_buckets = self.glob_expand_memo_hash_buckets.push(-1)
+                fill = fill + 1
+        val bucket = hash_text(key) & self.glob_expand_memo_hash_mask
+        self.glob_expand_memo_hash_next = self.glob_expand_memo_hash_next.push(
+            self.glob_expand_memo_hash_buckets[bucket])
+        self.glob_expand_memo_hash_buckets[bucket] = self.glob_expand_memo_keys.len()
+        self.glob_expand_memo_keys = self.glob_expand_memo_keys.push(key)
+        self.glob_expand_memo_values = self.glob_expand_memo_values.push(depth)
+        self.glob_expand_memo[key] = depth
+
+    fn glob_private_would_displace(local_name: text, imported_module_name: text) -> bool:
+        """True when `local_name` is already bound in the importer to a symbol
+        owned by a module other than `imported_module_name` -- a private glob
+        item must not overwrite that binding."""
+        val existing_id = self.import_binding_or_invalid(local_name)
+        if not existing_id.is_valid():
+            return false
+        if not self.symbols.symbols.has(existing_id.id):
+            return false
+        val existing: HirSymbol = self.symbols.symbols[existing_id.id]
+        if val existing_owner = existing.defining_module:
+            return existing_owner != imported_module_name
+        true
+
+    me register_glob_imported_symbols_depth(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span, depth: i64, include_private_named_imports: bool, materialize_enums: bool, glob_importer_path: text = ""):
+        if depth > 8:
+            return
+        # interp_private_names_selfhost_check_2026-11-09 (rescoped 2026-12-16):
+        # under SIMPLE_STRICT_PRIVATE_IMPORTS=1 a user-written root glob
+        # (`use m.*`, importer path known, depth 0) must not bind a private fn
+        # the braced path would reject. The default (staged) mode is untouched.
+        val glob_private_strict = glob_importer_path != "" and depth == 0 and
+            (hir_module_env_get("SIMPLE_STRICT_PRIVATE_IMPORTS") ?? "") == "1"
+        # GLB2 (2026-08-01): cycle/re-entry memo -- see glob_expand_memo in
+        # hir_lowering/types.spl. Skip only when this key was ALREADY expanded
+        # at the same or a shallower depth; a shallower arrival re-expands
+        # because it can reach further before the depth cap bites.
+        # BOOT-20 (2026-09-18): answered from the scalar chain table; the
+        # Dict is no longer consulted (native-path Dict.get caveat).
+        val expand_slot = self.glob_expand_memo_lookup(imported_mod_name)
+        if expand_slot >= 0:
+            val seen_depth: i64 = self.glob_expand_memo_values[expand_slot]
+            if seen_depth <= depth:
+                return
+        self.glob_expand_memo_record(imported_mod_name, depth)
+        hir_phase_profile_count_glob_expansion()
+        var keys = imported_mod.composite_names
+        var idx = 0
+        while idx < keys.len():
+            self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
+            idx = idx + 1
+
+        keys = imported_mod.enum_names
+        idx = 0
+        while idx < keys.len():
+            self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
+            idx = idx + 1
+
+        keys = imported_mod.trait_names
+        idx = 0
+        while idx < keys.len():
+            self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
+            idx = idx + 1
+
+        keys = imported_mod.callable_names
+        # Implicit package visibility is not a demand for an unused callable
+        # whose owner signature needs a worker-placeholder type. Avoid eager
+        # lowering only for the exact named-import case; explicit use and
+        # built provider errors retain their existing strict diagnostics.
+        val sibling_named_placeholder = not include_private_named_imports and
+            self._hir_sibling_has_direct_named_placeholder_v1(imported_mod)
+        idx = 0
+        while idx < keys.len():
+            # private_symbol_collision_sshd_four_names_2026-07-28: a private
+            # callable reached only through a glob is an implementation detail
+            # of its module. It may fill an unbound name (the tolerated leak
+            # tracked by interp_private_names_selfhost_check_2026-11-09) but
+            # must never displace a binding the importer already holds from a
+            # different module, or the bare name silently rebinds to whichever
+            # module was globbed last.
+            val callable_is_private = idx < imported_mod.callable_values.len() and
+                not imported_mod.callable_values[idx].is_public
+            if not include_private_named_imports:
+                self._hir_sibling_callable_placeholder_memoize_v1(imported_mod, idx)
+            val skip_sibling_callable = (sibling_named_placeholder and idx < imported_mod.callable_values.len() and
+                self._hir_sibling_callable_named_placeholder_v1(imported_mod, imported_mod.callable_values[idx])) or
+                (not include_private_named_imports and self._hir_sibling_callable_targets_placeholder_v1(imported_mod, idx))
+            val glob_private_hidden = glob_private_strict and callable_is_private and
+                self.private_fn_import_denied(imported_mod, imported_mod_name, keys[idx], glob_importer_path, import_span, false, true)
+            if not skip_sibling_callable and not glob_private_hidden and not ((callable_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
+                self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
+            idx = idx + 1
+
+        keys = imported_mod.type_alias_names
+        idx = 0
+        while idx < keys.len():
+            self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
+            idx = idx + 1
+
+        keys = imported_mod.constant_names
+        idx = 0
+        self.enter_scalar_default_const_glob_v1()
+        while idx < keys.len():
+            # Same module-local rule as private callables above.
+            val constant_is_private = idx < imported_mod.constant_values.len() and
+                not imported_mod.constant_values[idx].is_public
+            if not ((constant_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
+                if not self.registering_sibling_symbols:
+                    self.mark_scalar_default_const_glob_v1(keys[idx], imported_mod.module_name)
+                self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
+            idx = idx + 1
+        self.exit_scalar_default_const_glob_v1()
+
+        # A split module can explicitly re-export names it imports. Register
+        # those names through the facade so find_reexport_source resolves the
+        # actual defining module without expanding unrelated imports.
+        var route_index = 0
+        while route_index < imported_mod.export_route_sources.len():
+            val export_source = imported_mod.export_route_sources[route_index]
+            val export_local = imported_mod.export_route_locals[route_index]
+            if imported_mod.export_route_is_glob[route_index]:
+                val export_surface_index = imported_mod.export_route_target_indices[route_index]
+                val export_key = imported_mod.export_route_target_names[route_index]
+                if export_surface_index >= 0 and export_surface_index != imported_mod.physical_index:
+                    val glob_target_surf = self.module_surfaces.surfaces[export_surface_index]
+                    if include_private_named_imports or not self._hir_surface_is_empty_placeholder_v1(glob_target_surf):
+                        self.register_glob_imported_symbols_depth(
+                            glob_target_surf, export_key,
+                            import_span, depth + 1, include_private_named_imports,
+                            materialize_enums)
+            elif export_local != export_source or not hir_module_declares_item(imported_mod, export_source):
+                if not include_private_named_imports:
+                    self._hir_sibling_reexport_placeholder_memoize_v1(
+                        imported_mod, route_index, export_source, export_local)
+                val skip_sibling_placeholder = not include_private_named_imports and
+                    self._hir_sibling_reexport_targets_placeholder_v1(
+                        imported_mod, route_index, export_source, export_local)
+                val skip_sibling_displace = self.registering_sibling_symbols and
+                    self.glob_private_would_displace(export_local, imported_mod.module_name)
+                if not skip_sibling_placeholder and not skip_sibling_displace:
+                    self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, export_source, export_local, import_span, materialize_enums)
+            route_index = route_index + 1
+
+        # Facade globs: `use std.simd.*` can resolve to a tier FACADE (e.g.
+        # lib/nogc_async_mut/simd.spl) whose own decl dicts are empty — it
+        # only `export use`-re-exports items from the owning tier module.
+        # Register each of the facade's import items too; the ones the facade
+        # doesn't declare route through find_reexport_source inside
+        # register_imported_symbol and land on the defining module's
+        # canonical name.
+        # GLB1 (2026-08-01): this whole loop used to be skipped for any module that
+        # declared its own symbols or carried `export` decls. That gate is what made
+        # `use compiler.mir.mir_data.*` leak nothing but mir_data's own declarations:
+        # mir_data both declares items AND does
+        # `use compiler.hir.hir_types.{SymbolId, HirType}`, and it has `export` decls
+        # -- so the gate fired and the named-import re-registration below never ran.
+        # Importers relying on the glob for those names (mir_text_codegen.spl,
+        # vhdl_design_catalog.spl and ~57 more) died with "unresolved type: SymbolId".
+        # The Rust seed resolves these flat over the loaded closure, which is why the
+        # same sources compile clean through it.
+        # Minimal repro (probe case E): leaf does `use probe.mid.*`; mid declares its
+        # own struct AND does `use probe.defs.{MyTypeX}`; the leaf cannot see MyTypeX.
+        #
+        # The NAMED-item half is unconditional: it is one bounded hop per named item
+        # (register_imported_symbol routes through find_reexport_source, itself
+        # depth-capped) and does not recurse.
+        #
+        # GLB2 (2026-08-01): the NESTED-GLOB recursion STAYS gated on the
+        # pure-facade shape (no own symbols AND no `export` decls). Ungating it
+        # was measured on 2026-08-01: stage3 HIR lowering ran >13 min of CPU with
+        # RSS climbing past 8.5 GB without finishing, versus ~6 min / ~2 GB gated,
+        # because each glob re-expands every transitively globbed module up to the
+        # depth-8 cap. The residual cost of leaving it gated is that names a module
+        # reaches only through its OWN `use x.*` (MirOperand, MirType via
+        # mir_data's `use compiler.mir.mir_types.*`) still do not leak through a
+        # second-level glob; that is tracked separately rather than paid for here.
+        #
+        # GLB3 (2026-08-01) -- the gate was briefly DELETED in 3226faaf9eb and is
+        # restored here. glob_expand_memo (below / in types.spl) is KEPT: the two
+        # changes are separable and only the memo was ever justified.
+        #   * memo, gate ON:  0 import-winner swaps vs the un-memoized walk, and
+        #     27,445 -> 9,133 module expansions over 3,553 roots (3.0x cheaper).
+        #     Free and measurably identical, so it is KEPT. Precisely: with the
+        #     gate ON the depth-8 cap alone already terminates (0 roots hit the
+        #     cap un-memoized), so the memo is a 3x saving and a margin against
+        #     the CYCLIC glob graph (168 directed 2-cycles over 3,026 `use x.*`
+        #     edges), not the terminator. Un-GATED it is the difference between
+        #     9,133 and 2,618,812 expansions, so if the gate is ever lifted again
+        #     the memo must go with it.
+        #   * ungate: 345 of 356 winner swaps, 33 of which move TYPE identity
+        #     (BlockId, CompiledModule inside compiler.backend), and under
+        #     SIMPLE_BOOTSTRAP=1 + SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1 the
+        #     qualify_imported_function_symbol rename above makes the winner the
+        #     EMITTED callee (239 divergent rows over 52 roots, including
+        #     driver.driver and loader.module_loader). Its stated justification --
+        #     closing MirOperand/MirType -- did not hold: neither was an observed
+        #     failure at that tip and MirType stayed unresolved x77 in the patched
+        #     arm. So it bought nothing measurable and is reverted.
+        # See doc/08_tracking/bug/glob_ungate_swaps_import_winners_2026-08-01.md.
+        val has_own_symbols = imported_mod.composite_names.len() > 0 or
+            imported_mod.enum_names.len() > 0 or
+            imported_mod.trait_names.len() > 0 or
+            imported_mod.callable_names.len() > 0 or
+            imported_mod.constant_names.len() > 0
+        val facade_shape = not has_own_symbols and imported_mod.exports.len() == 0
+        if include_private_named_imports:
+            var glob_imp_idx = 0
+            while glob_imp_idx < imported_mod.imports.len():
+                val glob_imp = imported_mod.imports[glob_imp_idx]
+                val glob_item_start = imported_mod.import_item_offsets[glob_imp_idx]
+                val glob_item_end = imported_mod.import_item_offsets[glob_imp_idx + 1]
+                if glob_item_start == glob_item_end and facade_shape:
+                    var nested_surface_index = -1
+                    if glob_imp_idx < imported_mod.import_target_indices.len():
+                        nested_surface_index = imported_mod.import_target_indices[glob_imp_idx]
+                    var nested_key = ""
+                    if glob_imp_idx < imported_mod.import_target_names.len():
+                        nested_key = imported_mod.import_target_names[glob_imp_idx]
+                    if nested_surface_index >= 0 and nested_surface_index != imported_mod.physical_index:
+                        self.register_glob_imported_symbols_depth(
+                            self.module_surfaces.surfaces[nested_surface_index], nested_key,
+                            import_span, depth + 1, include_private_named_imports,
+                            materialize_enums)
+                var glob_it = glob_item_start
+                while glob_it < glob_item_end:
+                    val glob_name = imported_mod.import_item_names[glob_it]
+                    val glob_local = if imported_mod.import_item_has_alias[glob_it]:
+                        imported_mod.import_item_aliases[glob_it]
+                    else: glob_name
+                    # `use std.path as path` is encoded as one aliased item whose
+                    # name IS the import's module. That row binds a module
+                    # namespace in the facade, not a symbol a glob can forward;
+                    # chasing it registered nothing and emitted
+                    # `[hir-reexport-chase-unresolved] item=std.path local=path`
+                    # for every `use app.io.jit_sffi.*` (census r3). Only a row
+                    # whose spelling resolves to a module surface is skipped:
+                    # `use a.b.Item as X` with no module `a.b.Item` keeps its
+                    # member fallback and still chases as before.
+                    var glob_row_is_module_alias = false
+                    if imported_mod.import_item_has_alias[glob_it] and glob_name == glob_imp.module:
+                        if glob_imp_idx < imported_mod.import_target_names.len() and
+                           imported_mod.import_target_names[glob_imp_idx] == glob_name:
+                            glob_row_is_module_alias = true
+                        elif self.surface_index_for_name(glob_name) >= 0:
+                            glob_row_is_module_alias = true
+                    if not glob_row_is_module_alias:
+                        self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, glob_name, glob_local, import_span, materialize_enums)
+                    glob_it = glob_it + 1
+                glob_imp_idx = glob_imp_idx + 1
+
+    me resolve_import_symbols(module: ParserModule):
+        val module_exports = private_import_flatten_export_items(module.exports)
+        self.resolve_import_list(module.imports, module.name, false, module_exports)
+
+    me resolve_lexical_import(path: text, names: [text], import_lazy: bool, span: Span):
+        var items: [ImportItem] = []
+        for raw in names:
+            val parts = raw.split(":")
+            val has_alias = parts.len() == 2
+            items.push(ImportItem(name: parts[0], has_alias: has_alias,
+                alias: if has_alias: parts[1] else: ""))
+        val imp = ParserImport(module: path, items: items, is_lazy: import_lazy, span: span)
+        val saved_registering = self.registering_import_symbols
+        val saved_lexical = self.registering_lexical_import
+        self.registering_import_symbols = true
+        self.registering_lexical_import = true
+        self.resolve_import_list([imp], self.module_filename, true)
+        self.registering_lexical_import = saved_lexical
+        self.registering_import_symbols = saved_registering
+
+    me resolve_import_list(imports: [ParserImport], importer_name: text, lexical: bool, module_exports: [text] = []):
+        # A module with NO imports has nothing to resolve, so it must not need a
+        # registered surface of its own. Requiring one made
+        # `HirLowering.with_filename(path).lower_module(parsed)` — the public
+        # single-module entry, used by the in-guest riscv64/x86_64 interpreter
+        # rows and by any embedder that drives the frontend directly without the
+        # module loader — fail with "missing importing module surface" on a
+        # self-contained hello world. The import-item rows read below are the
+        # ONLY consumer of the importer's own surface; a module WITH imports
+        # whose own surface is still absent (unit fixtures, single-module
+        # embedders) reads the identical rows from the live parser import
+        # decls instead — the surface rows are a verbatim flatten of
+        # `owner.value.imports` (module_surface_declarations.spl), built in
+        # the same per-import order — so both shapes stay semantics-equal and
+        # only the imported TARGET's surface is load-bearing either way.
+        if imports.len() == 0:
+            return
+        # Use the same owner as source discovery and native symbol naming.
+        # A positional entry can be absolute and contain host punctuation
+        # (`/tmp/probe-dir/main.spl`). The old local slash-only rewrite kept
+        # the hyphen while the surface registry key sanitized it to `_`, so
+        # the importing module could not find its own already-frozen surface.
+        val importer_key = module_logical_name_from_path(importer_name)
+        var importer_surface_index = self.surface_index_for_name(importer_key)
+        if importer_surface_index < 0:
+            # The frozen registry now shares the path derivation above, but
+            # older parser aliases can still arrive with a tiered spelling.
+            # Preserve the package canonical fallback for those aliases so a
+            # missing importer surface does not hide all of its imports.
+            importer_surface_index = self.surface_index_for_name(
+                hir_pkg_canonical_module_name(importer_name))
+        if importer_surface_index < 0:
+            if (hir_module_env_get("SIMPLE_BOOTSTRAP_DIAG") ?? "") == "1":
+                # Cheap insurance for the next lane if this ever resurfaces:
+                # print both tried keys and the registry size so a failed
+                # rebuild names whether the key is genuinely unregistered vs.
+                # a scan miss, instead of being a dead end. See
+                # bootstrap_s3_missing_importing_module_surface_2026-09-14.
+                eprint("[surface-miss] module={importer_name} key1={importer_key} key2={hir_pkg_canonical_module_name(importer_name)} registry_size={self.module_surfaces.ordered_names.len()}")
+            # NOT a hard error: the per-import item rows are re-derived from
+            # the live parser import decls at the use site below (they are a
+            # verbatim flatten of `owner.value.imports` by construction —
+            # module_surface_declarations.spl). Single-module embedders and
+            # unit fixtures that drive lower_module() without registering the
+            # importing module's own surface used to die here with every
+            # import silently unresolved (regressed the
+            # module_namespace_retained_surface fixture family; see
+            # doc/08_tracking/bug/stage4_env_paths_llvm_undeclared_variables_2026_08_03.md).
+            # The real entry closure is unaffected: every closure module has
+            # a registered importer surface, so this branch never fires there.
+            importer_surface_index = -1
+        # Lexical imports still belong to this physical source, even though
+        # their item rows do not belong to the surface's module-import offsets.
+        val importer_source_path = if importer_surface_index >= 0:
+            self.module_surfaces.surfaces[importer_surface_index].canonical_path
+        else: importer_name
+        val importer_owner = if importer_surface_index >= 0:
+            self.module_surfaces.surfaces[importer_surface_index].module_name
+        else: importer_name
+        val effective_exports: [text] = if module_exports.len() > 0:
+            module_exports
+        elif not lexical and importer_surface_index >= 0:
+            private_import_flatten_export_items(self.module_surfaces.surfaces[importer_surface_index].exports)
+        else: []
+        if lexical:
+            importer_surface_index = -1
+        var import_idx = 0
+        while import_idx < imports.len():
+            val imp: ParserImport = imports[import_idx]
+            # Progress receipt (stage3_driver_hir_lowering_spins_after_parse_fix):
+            # the last line printed names the import a stalled run is inside.
+            hir_module_phase_probe("phase3:hir:imports:item {importer_name} {import_idx}/{imports.len()} {imp.module}")
+            var fallback_item_name = ""
+            # ParserStruct-valued Dict.get() corrupts native hit payloads. Track the
+            # winning key and read the value only with bracket indexing.
+            val selected_key = library_mode_import_key_v1(imp.module, self.library_mode, importer_owner)
+            var imported_key = if self.surface_index_for_name(selected_key) >= 0: selected_key else: ""
+            if self.library_mode != "" and library_mode_generic_import_v1(imp.module) and imported_key == "":
+                self.error("LIBRARY_MODE_OWNER_MISSING: configured import `{imp.module}` has no frozen scoped owner for `{importer_name}`", imp.span)
+                import_idx = import_idx + 1
+                continue
+            # Symbols must register under the DEFINING module's canonical name:
+            # a relative alias like ".helper" would otherwise be baked into the
+            # call symbol (@.helper.helper_val) while the definition object
+            # mangles under the path-derived name -> lld undefined symbol.
+            var resolved_module_name = imp.module
+            if imported_key == "":
+                # Share the frozen registry's physical-relative identity rule.
+                # Canonicalizing the importer before joining a sibling can
+                # choose a different owner in a repeated numbered tier.
+                val fb_key = self.resolve_module_key_relative(imp.module, importer_name, importer_source_path)
+                if fb_key != "" and self.surface_index_for_name(fb_key) >= 0:
+                    imported_key = fb_key
+                    resolved_module_name = fb_key
+            if imported_key == "" and importer_surface_index >= 0:
+                # The frozen importer owns the full-module versus parent-item
+                # decision. Reuse its selected target and normalized item row
+                # instead of independently guessing from the parser spelling.
+                val importer_surface: ModuleSurface = self.module_surfaces.surfaces[importer_surface_index]
+                if import_idx < importer_surface.import_target_names.len():
+                    val frozen_target = importer_surface.import_target_names[import_idx]
+                    if frozen_target != "" and self.surface_index_for_name(frozen_target) >= 0:
+                        imported_key = frozen_target
+                        resolved_module_name = frozen_target
+            if imported_key == "" and ((imp.items.len() == 1 and imp.items[0].has_alias and imp.items[0].name == imp.module) or (imp.items.len() == 0 and imp.module.contains("."))):
+                # Single-module embedders omit their own frozen surface, and
+                # library-mode `use std.<pkg>.<item> [as <alias>]` imports
+                # cannot resolve `std.<pkg>` during unconfigured surface freeze.
+                val path_parts = imp.module.split(".")
+                if path_parts.len() > 1:
+                    val member_name = path_parts[path_parts.len() - 1]
+                    var parent_name = ""
+                    var part_index = 0
+                    while part_index < path_parts.len() - 1:
+                        if part_index > 0:
+                            parent_name = parent_name + "."
+                        parent_name = parent_name + path_parts[part_index]
+                        part_index = part_index + 1
+                    var parent_lookup = parent_name
+                    var leading_dots = 0
+                    while leading_dots < imp.module.byte_len() and
+                          imp.module.substring(leading_dots, leading_dots + 1) == ".":
+                        leading_dots = leading_dots + 1
+                    if leading_dots > 0 and leading_dots == parent_name.len() + 1:
+                        parent_lookup = hir_pkg_canonical_module_name(importer_name)
+                        var dot_index = 0
+                        while dot_index < leading_dots:
+                            val package_parts = parent_lookup.split(".")
+                            parent_lookup = if package_parts.len() > 1:
+                                package_parts[0:package_parts.len() - 1].join(".")
+                            else: ""
+                            dot_index = dot_index + 1
+                    if parent_lookup != "" and member_name != "":
+                        val selected_parent_key = library_mode_import_key_v1(parent_lookup, self.library_mode, importer_owner)
+                        val parent_key = if selected_parent_key != "" and self.surface_index_for_name(selected_parent_key) >= 0:
+                            selected_parent_key
+                        else:
+                            self.resolve_module_key_relative(parent_lookup, importer_name, importer_source_path)
+                        if parent_key != "" and self.surface_index_for_name(parent_key) >= 0:
+                            imported_key = parent_key
+                            resolved_module_name = if self.library_mode != "" and library_mode_generic_import_v1(parent_lookup):
+                                self.module_surfaces.surfaces[self.surface_index_for_name(parent_key)].module_name
+                            else:
+                                parent_key
+                            fallback_item_name = member_name
+            if imported_key != "":
+                val imported_index = self.surface_index_for_name(imported_key)
+                if imported_index < 0:
+                    self.error("missing module surface for {imported_key}", imp.span)
+                    import_idx = import_idx + 1
+                    continue
+                val imported_surface = self.module_surfaces.surfaces[imported_index]
+                if self.library_mode != "" and library_mode_generic_import_v1(imp.module):
+                    resolved_module_name = imported_surface.module_name
+                # Per-import item rows: the frozen importer surface's flattened
+                # copy when the importing module has a registered surface, the
+                # live parser import decls otherwise (identical data and order;
+                # see the note on the importer_surface_index branch above).
+                var item_start = 0
+                var item_end = 0
+                var item_names: [text] = []
+                var item_aliases: [text] = []
+                var item_has_alias: [bool] = []
+                if importer_surface_index >= 0 and fallback_item_name == "":
+                    val importer_surface: ModuleSurface = self.module_surfaces.surfaces[importer_surface_index]
+                    item_start = importer_surface.import_item_offsets[import_idx]
+                    item_end = importer_surface.import_item_offsets[import_idx + 1]
+                    item_names = importer_surface.import_item_names
+                    item_aliases = importer_surface.import_item_aliases
+                    item_has_alias = importer_surface.import_item_has_alias
+                else:
+                    for raw_import_item in imp.items:
+                        # ANY-transport hazard sweep round 3: annotated rebind.
+                        val import_item: ImportItem = raw_import_item
+                        val projected_item_name = if fallback_item_name != "":
+                            fallback_item_name
+                        else: import_item.name
+                        item_names = item_names.push(projected_item_name)
+                        item_aliases = item_aliases.push(import_item.alias)
+                        item_has_alias = item_has_alias.push(import_item.has_alias)
+                    item_end = item_names.len()
+                # `use full.module as local` is encoded by the parser as one
+                # aliased import item whose source equals the complete module
+                # path. Once that module resolves, the item is a namespace
+                # alias, not a request for an exported item literally named
+                # `full.module`. Keep its defining module identity for
+                # qualified calls such as `local.function()`.
+                var is_complete_module_alias = false
+                if item_end == item_start + 1:
+                    is_complete_module_alias = item_has_alias[item_start] and
+                        item_names[item_start] == imp.module
+                if is_complete_module_alias:
+                    val module_alias = item_aliases[item_start]
+                    if module_alias != "" and not self.import_binding_or_invalid(module_alias).is_valid():
+                        self.symbols.define(module_alias, SymbolKind.Module, nil,
+                            imp.span, Visibility.Private, false,
+                            Some(imported_surface.module_name))
+                    # A namespace alias also needs qualified projections of
+                    # the target's declarations. Registering a glob here
+                    # would leak bare names and let unrelated imports win.
+                    if module_alias != "":
+                        for name in imported_surface.callable_names:
+                            self.register_imported_symbol(imported_index,
+                                resolved_module_name, name,
+                                module_alias + "." + name, imp.span, true)
+                        for name in imported_surface.constant_names:
+                            self.register_imported_symbol(imported_index,
+                                resolved_module_name, name,
+                                module_alias + "." + name, imp.span, true)
+                        for name in imported_surface.composite_names:
+                            self.register_imported_symbol(imported_index,
+                                resolved_module_name, name,
+                                module_alias + "." + name, imp.span, true)
+                        for name in imported_surface.enum_names:
+                            self.register_imported_symbol(imported_index,
+                                resolved_module_name, name,
+                                module_alias + "." + name, imp.span, true)
+                        for name in imported_surface.trait_names:
+                            self.register_imported_symbol(imported_index,
+                                resolved_module_name, name,
+                                module_alias + "." + name, imp.span, true)
+                        for name in imported_surface.type_alias_names:
+                            self.register_imported_symbol(imported_index,
+                                resolved_module_name, name,
+                                module_alias + "." + name, imp.span, true)
+                        # Names the target RE-EXPORTS by name are members of
+                        # its namespace too (`alias.Reexported(...)`). Same
+                        # route rule as the glob walk; only the qualified
+                        # projection is bound, never the bare name, and a
+                        # glob re-export is not expanded here.
+                        var alias_route_index = 0
+                        while alias_route_index < imported_surface.export_route_sources.len():
+                            if not imported_surface.export_route_is_glob[alias_route_index]:
+                                val alias_route_source = imported_surface.export_route_sources[alias_route_index]
+                                val alias_route_local = imported_surface.export_route_locals[alias_route_index]
+                                if alias_route_local != alias_route_source or not hir_module_declares_item(imported_surface, alias_route_source):
+                                    # A partial-closure worker can hold the
+                                    # route's target only as an empty
+                                    # placeholder surface. The importer did
+                                    # not name this member, so an
+                                    # unresolvable route is skipped, never
+                                    # reported (same test as the glob walk's
+                                    # sibling registration).
+                                    self._hir_sibling_reexport_placeholder_memoize_v1(
+                                        imported_surface, alias_route_index, alias_route_source, alias_route_local)
+                                    if not self._hir_sibling_reexport_targets_placeholder_v1(
+                                            imported_surface, alias_route_index, alias_route_source, alias_route_local):
+                                        self.register_imported_symbol(imported_index,
+                                            resolved_module_name, alias_route_source,
+                                            module_alias + "." + alias_route_local, imp.span, true)
+                            alias_route_index = alias_route_index + 1
+                elif item_start == item_end:
+                    if fallback_item_name != "":
+                        self.register_imported_symbol(imported_index, resolved_module_name, fallback_item_name, fallback_item_name, imp.span, true)
+                    else:
+                        self.register_glob_imported_symbols(imported_surface, resolved_module_name, imp.span, importer_source_path)
+                    # A module-only import also provides a namespace for
+                    # qualified calls such as `module.function()`. Its owner
+                    # must match the retained surface identity used by the
+                    # imported callables and emitted definitions. The lookup
+                    # key may be only a canonical alias of that surface.
+                    val import_path_parts = imp.module.split(".")
+                    if import_path_parts.len() > 0:
+                        val module_alias = import_path_parts[import_path_parts.len() - 1]
+                        # Avoid Option<SymbolId> at this staged-native boundary.
+                        # A missing namespace can be reported as a present
+                        # Option and suppress the definition, leaving a later
+                        # `module.member` receiver to decay into GlobalLoad.
+                        if module_alias != "" and not self.import_binding_or_invalid(module_alias).is_valid():
+                            self.symbols.define(module_alias, SymbolKind.Module, nil, imp.span, Visibility.Private, false, Some(imported_surface.module_name))
+                else:
+                    # A dotted single `use m.name as alias` reaches this branch as
+                    # one aliased item whose source spells the whole path; the
+                    # seed's import-time visibility check fires on braced groups
+                    # only (`requested_group_import_names`), so mirror that.
+                    val braced_group = imp.items.len() > 0 and not (imp.items.len() == 1 and
+                        imp.items[0].has_alias and imp.items[0].name == imp.module)
+                    var item_idx = item_start
+                    while item_idx < item_end:
+                        val item_name = item_names[item_idx]
+                        val local_name = imported_symbol_local_name(
+                            item_name, item_has_alias[item_idx], item_aliases[item_idx])
+                        val is_reexport = private_import_is_reexport_item(
+                            effective_exports, imp.module, item_name, item_has_alias[item_idx], item_aliases[item_idx])
+                        if braced_group and self.private_fn_import_denied(
+                                imported_surface, imp.module, item_name, importer_source_path, imp.span, is_reexport):
+                            item_idx = item_idx + 1
+                            continue
+                        # An explicit named import is a declaration about its
+                        # target surface.  Do not use the local symbol table
+                        # as the oracle here: an unrelated local declaration
+                        # (or an alias collision) can already occupy the local
+                        # name while item_name is absent from the imported
+                        # module.  The generic registration helper deliberately
+                        # permits speculative misses for lazy dependency
+                        # probes, so make the hard diagnostic only here.
+                        if not self.surface_declares_item_indexed(imported_surface, item_name):
+                            val reexport = self.find_reexport_source(
+                                imported_surface.physical_index, item_name)
+                            if self.library_mode != "" and library_mode_generic_import_v1(imp.module) and
+                                    (not reexport.found or not self.reexport_walk_complete or
+                                     not self.reexport_walk_valid):
+                                val selected_family = library_mode_effective_family_v1(
+                                    self.library_mode, importer_owner)
+                                self.error("LIBRARY_MODE_SYMBOL_MISSING: configured '{self.library_mode}' selected '{selected_family}' for `{imp.module}`; frozen owner `{imported_surface.module_name}` does not prove export `{item_name}`", imp.span)
+                                item_idx = item_idx + 1
+                                continue
+                            # A truncated or invalid walk is not proof that
+                            # the frozen target lacks the requested export.
+                            # Preserve the registration path in that case;
+                            # only a complete re-export miss is diagnostic.
+                            if not reexport.found and self.reexport_walk_complete and
+                               self.reexport_walk_valid:
+                                # SEED-PARITY (2026-10-20): the seed never
+                                # hard-errors a selective import whose name the
+                                # target module does not export -- the import
+                                # is tolerated and the name simply stays
+                                # unbound until (and unless) a use site needs
+                                # it (verified against
+                                # src/compiler_rust: importing, annotating, and
+                                # even calling a missing name all compile).
+                                # The former hard 'module X has no exported
+                                # item Y' error here turned every such import
+                                # into a hir-fatal attributed to the importer,
+                                # 33 modules deep in the phase-C cli row
+                                # (facades like std.fs_driver.capability whose
+                                # selective lists name never-declared items).
+                                # Downgrade to the registration path's existing
+                                # [hir-reexport-chase-unresolved] receipt: it
+                                # names facade+item so a genuine use-site miss
+                                # stays attributable, without poisoning the
+                                # whole importing module.
+                                if (hir_module_env_get("SIMPLE_HIR_UNRESOLVED_TYPE_TRACE") ?? "") == "1":
+                                    # PER-SITE probe (cycle-37 endgame): dump
+                                    # the target surface's actual declaration
+                                    # arrays in THIS process.
+                                    eprint("[no-exported-item] module={imp.module} item={item_name} resolved={resolved_module_name} surf_module={imported_surface.module_name} surf_idx={imported_surface.physical_index} reg_surfaces={self.module_surfaces.surfaces.len()} F={imported_surface.callable_names.len()} C={imported_surface.composite_names.len()} E={imported_surface.enum_names.len()} T={imported_surface.trait_names.len()} A={imported_surface.type_alias_names.len()} K={imported_surface.constant_names.len()} declares_linear={module_surface_declares_item(imported_surface, item_name)}")
+                        val selected_category = self.register_imported_symbol_selected_v1(imported_surface.physical_index, resolved_module_name, item_name, local_name, imp.span, true)
+                        self.reject_explicit_private_selected_import_v1(imported_surface, item_name, selected_category, imp.span)
+                        self.reject_explicit_private_import_v1(local_name, imp.span)
+                        item_idx = item_idx + 1
+            else:
+                # Do not change unresolved module-only/glob behavior. Named
+                # imports name a required source item and therefore diagnose
+                # an absent target module at this boundary.
+                if imp.items.len() > 0:
+                    self.error("missing module surface for {imp.module}", imp.span)
+            import_idx = import_idx + 1
+
+    # This is a known-rejection check at an explicitly written selective
+    # import. Dependency materialization never calls this boundary. Positive
+    # access still requires the selected route/manifest policy consumer.
+    me reject_explicit_private_selected_import_v1(surface: ModuleSurface, name: text, category: text, span: Span):
+        val authority = module_surface_declaration_authority_lookup_typed_v1(surface.declaration_authority_index, name, category)
+        if not authority.found or authority.source_modifier != "pri": return
+        if authority.source_path == "" or self.module_filename == "":
+            self.error("explicit pri import has unavailable selected declaration authority: " + name, span)
+        elif module_surface_canonical_path(self.module_filename) != authority.source_path:
+            self.error("cannot import explicitly private declaration `" + name + "` from another file", span)
+
+    me reject_explicit_private_import_v1(local_name: text, span: Span):
+        val id = self.import_binding_or_invalid(local_name)
+        if not id.is_valid(): return
+        if val symbol = self.symbols.get_symbol_raw(id.id):
+            if symbol.declaration_modifier_v1 != "pri": return
+            if symbol.declaration_source_path_v1 == "" or self.module_filename == "":
+                self.error("explicit pri import has unavailable source authority: " + local_name, span)
+                return
+            if module_surface_canonical_path(self.module_filename) != symbol.declaration_source_path_v1:
+                self.error("cannot import explicitly private declaration `" + local_name + "` from another file", span)
+
+    me private_fn_import_denied(imported: ModuleSurface, module_label: text, name: text, importer_path: text, span: Span, is_reexport: bool = false, from_glob: bool = false) -> bool:
+        """interp_private_names_selfhost_check_2026-11-09: mirror of the seed
+        interpreter's import-time `check_private_use_names`
+        (src/compiler_rust/.../interpreter_module/module_loader.rs). A braced
+        `use m.{name}` that names a bare (non-pub) top-level `fn` of `m` from a
+        file in a DIFFERENT directory is a visibility violation: a recorded
+        warning [W-HIR-PRIVATE-IMPORT-001] by default and a hard error
+        [E-HIR-PRIVATE-IMPORT-001] under SIMPLE_STRICT_PRIVATE_IMPORTS=1.
+        STAGED again (2026-11-28): the hard default (469b8fa6eb2) stopped the
+        aarch64 Stage 2 full-CLI build at HIR on non-baselined importers
+        (lib/common/crypto/xxh3.spl, mir_opt/_AutoVectorize/{recipe,rewrite}.spl);
+        a textual census finds about 136 (module, fn) pairs in total in that closure. Flip the
+        default only after a full-CLI build is warning-free. A `rel|name` pair frozen in
+        scripts/check/private_import_baseline.txt at the repository root (with
+        SCV snapshot prefix normalization) is the seed's `[visibility-warning]`.
+        Exemptions matching seed & HIR visibility rules:
+        - test/** callers (`private_import_is_test_importer`)
+        - same-directory sibling files (with Windows backslash normalization)
+        - importer with no directory segment (logical name, no registered surface)
+        - target modules with any plain `export` list or glob re-export
+        - declared `friend` / same-package `internal_export` symbols
+        - `export use` re-export facades (warn `[W-HIR-PRIVATE-IMPORT-001]`,
+          matching seed `export_handler.rs`).
+        Returns true only when the import was rejected (nothing registered)."""
+        if private_import_is_test_importer(importer_path):
+            return false
+        val importer_norm = private_import_norm_path(importer_path)
+        if not importer_norm.contains("/"):
+            return false
+        val importer_canon = module_surface_canonical_path(importer_norm)
+        val imported_norm = private_import_norm_path(imported.canonical_path)
+        val imported_canon = module_surface_canonical_path(imported_norm)
+        val importer_dir = if importer_canon != "": private_import_dir_of(importer_canon) else: private_import_dir_of(importer_norm)
+        val imported_dir = if imported_canon != "": private_import_dir_of(imported_canon) else: private_import_dir_of(imported_norm)
+        # `_`-prefixed top-level fns are module-internal by naming convention:
+        # directory siblings share plain private names, but never underscore
+        # names (gap 4, export visibility;
+        # doc/08_tracking/bug/compiler_interpreter_integration_real_gaps_found_2026-09-06.md).
+        if importer_dir == imported_dir and not name.starts_with("_"):
+            return false
+        if imported.exports.len() > 0:
+            return false
+        for is_glob in imported.export_route_is_glob:
+            if is_glob:
+                return false
+        val pos = module_surface_name_position(imported.callable_names, name)
+        if pos < 0 or pos >= imported.callable_values.len():
+            return false
+        val callable: ModuleSurfaceCallable = imported.callable_values[pos]
+        if callable.visibility != Visibility.Private or callable.is_method or callable.is_extern:
+            return false
+        if imported.internal_exports.contains(name):
+            val requester_package = module_surface_package_name_from_name(module_logical_name_from_path(importer_norm))
+            val imported_package = module_surface_package_name(imported)
+            val scope = member_access_scope_for_modules(
+                importer_norm, requester_package, imported_norm, imported_package,
+                imported.friends, true)
+            if scope.same_package or (scope.declared_friend and scope.internally_exported):
+                return false
+        # from_glob: silent classification for a strict-mode root glob. A glob
+        # binds every callable eagerly, so diagnosing unused names would be
+        # noise; a hidden name fails at its use site instead.
+        if from_glob:
+            return not private_import_is_baselined(imported.canonical_path, name)
+        if private_import_is_baselined(imported.canonical_path, name):
+            self.warning("[visibility-warning] '{name}' is a private fn of module '{module_label}' ({imported.canonical_path}); mark it `pub` or `export` it (imported from {importer_path})", span)
+            return false
+        val message = "private fn `{name}` of module `{module_label}` ({imported.canonical_path}) is not visible to {importer_path}; mark it `pub` or `export` it"
+        if is_reexport:
+            self.warning("[W-HIR-PRIVATE-IMPORT-001] " + message, span)
+            return false
+        if (hir_module_env_get("SIMPLE_STRICT_PRIVATE_IMPORTS") ?? "") == "1":
+            self.error("[E-HIR-PRIVATE-IMPORT-001] " + message, span)
+            return true
+        self.warning("[W-HIR-PRIVATE-IMPORT-001] " + message, span)
+        false
+
+    me resolve_package_sibling_symbols(module: ParserModule):
+        """Directory-package semantics: files in one source directory share a
+        namespace — e.g. std.common.json.array_ops calls json_array from
+        types.spl with NO import line. The seed's flat global registry gives
+        this for free; the entry-closure HIR path must register each sibling
+        module's public symbols explicitly, or every bare cross-file call in a
+        package dies with "unresolved name" (fatal since HIR lowering errors
+        became build errors)."""
+        val self_name = module_logical_name_from_path(module.name)
+        val self_segs = self_name.split(".")
+        if self_segs.len() < 2:
+            return
+        var pkg = ""
+        var pkg_si = 0
+        while pkg_si < self_segs.len() - 1:
+            if pkg_si > 0:
+                pkg = pkg + "."
+            pkg = pkg + self_segs[pkg_si]
+            pkg_si = pkg_si + 1
+        val pkg_prefix = pkg + "."
+        val self_canon = hir_pkg_canonical_module_name(module.name)
+        val canon_segs = self_canon.split(".")
+        var canon_pkg = ""
+        var canon_si = 0
+        while canon_si < canon_segs.len() - 1:
+            if canon_si > 0:
+                canon_pkg = canon_pkg + "."
+            canon_pkg = canon_pkg + canon_segs[canon_si]
+            canon_si = canon_si + 1
+        val canon_prefix = canon_pkg + "."
+        val sibling_span = Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
+        val trace = hir_module_sibling_trace_enabled()
+        # PKGIDX (2026-08-21): the members of a package are looked up, not
+        # searched for. This loop used to sweep every registry KEY and
+        # canonicalize it (split/join per key) once per module lowered --
+        # O(modules x registry) with an allocation per step, for an answer the
+        # frozen registry fixes once. Deduplication by canonical name (one
+        # physical sibling can hold several spellings) now happens during the
+        # index build, so the registration below is still once per sibling.
+        val sibling_names: [text] = self.package_sibling_registry_names(canon_pkg)
+        val sibling_canons: [text] = self.package_sibling_canonical_names(canon_pkg)
+        var literal_matched = 0
+        var canon_matched = 0
+        var sibling_idx = 0
+        while sibling_idx < sibling_names.len() and sibling_idx < sibling_canons.len():
+            val sibling_name = sibling_names[sibling_idx]
+            val sibling_canon = sibling_canons[sibling_idx]
+            sibling_idx = sibling_idx + 1
+            if sibling_name == self_name or sibling_name == module.name:
+                continue
+            if sibling_canon == self_canon:
+                continue
+            if trace and sibling_name.starts_with(pkg_prefix) and
+               not sibling_name.substring(pkg_prefix.byte_len()).contains("."):
+                literal_matched = literal_matched + 1
+            canon_matched = canon_matched + 1
+            val sibling_index = self.surface_index_for_name(sibling_name)
+            if sibling_index >= 0:
+                # Implicit directory-package visibility is not a source `use`
+                # declaration: it has no original import span, so it must not
+                # reach the reference-origin sink (which fails closed on a
+                # synthetic span). Explicit imports re-enable it below.
+                val sink_was_enabled = self.reference_origins_v1.enabled
+                self.reference_origins_v1.enabled = false
+                self.register_package_sibling_symbols(
+                    self.module_surfaces.surfaces[sibling_index], sibling_name, sibling_span)
+                self.reference_origins_v1.enabled = sink_was_enabled
+        if trace:
+            eprint("[hir-siblings] module={module.name} self={self_name} pkg={pkg_prefix} canon_self={self_canon} canon_pkg={canon_prefix} literal_matched={literal_matched} canon_matched={canon_matched}")
+
+    # Uniquely-named entry point for the driver's unstub `-c`/`run` path.
+    # `lowering.lower_module(...)` from the driver never enters this impl's body
+    # on the stage4 binary: `lower_module` is also defined on MirLowering with
+    # the same arity, and the seed's method-name dispatch can resolve the call
+    # to the wrong same-named sibling (the process_module hazard of iteration
+    # 14, recurring here — bug doc iteration 17). The unique name forces
+    # dispatch to the real HIR lowering body.

@@ -1,0 +1,49 @@
+"""
+## Purpose and audience
+Purpose: Reproducer for `wm_daemon_posix_stopped_recovery_2026-11-30` proving
+that standalone core-C `rt_process_kill` terminates and reaps a SIGSTOPped POSIX
+process (via SIGTERM -> grace -> SIGKILL escalation) instead of leaving it
+stopped/alive, and that `wm_daemon_decide_kill_recovery` transitions to
+`"unhealthy-killed-relaunched"`.
+Audience: hosted compositor, daemon SDK, and runtime maintainers.
+"""
+
+use std.spec.*
+use app.play.wm_daemon_ensure.{
+    wm_daemon_decide_kill_recovery, WmKillRecoveryCheck
+}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+
+fn _find_clang() -> text:
+    val (out, _, code) = process_run_timeout("sh", ["-c", "command -v clang || true"], 5000)
+    val path = out.trim()
+    if code == 0 and path != "":
+        return path
+    val toolchain_clang = "/home/yoon/.cache/simple/storage/toolchains/llvm/23.1.1/aarch64-unknown-linux-gnu/bin/clang"
+    if file_exists(toolchain_clang):
+        return toolchain_clang
+    ""
+
+describe "WM daemon POSIX SIGSTOP recovery reproducer":
+    it "terminates and reaps a SIGSTOPped child via standalone core-C rt_process_kill":
+        val clang = _find_clang()
+        expect(clang).to_start_with("/")
+        val cmd = "tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && " +
+            "\"{clang}\" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -DSIMPLE_CORE_C_STANDALONE -Isrc/runtime -c src/runtime/runtime_process.c -o \"$tmp/rp.o\" && " +
+            "\"{clang}\" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -c src/runtime/runtime_native.c -o \"$tmp/rn.o\" && " +
+            "\"{clang}\" -std=c11 -O1 -pthread -Wl,--gc-sections -Isrc/runtime src/runtime/test/wm_daemon_stop_kill_selfcheck.c \"$tmp/rp.o\" \"$tmp/rn.o\" src/runtime/runtime_socket_nonblock.c src/runtime/runtime_process_tree.c -o \"$tmp/sc\" && " +
+            "\"$tmp/sc\""
+        val (out, err, code) = process_run_timeout("sh", ["-c", cmd], 60000)
+        expect(code).to_equal(0)
+        expect(err).to_contain("failures=0")
+
+    it "allows lock cleanup and relaunch once the stopped process dies":
+        val d = wm_daemon_decide_kill_recovery(WmKillRecoveryCheck(
+            pid_alive_before: true,
+            kill_ok: true,
+            pid_alive_after: false
+        ))
+        expect(d.allow_unlink_lock).to_equal(true)
+        expect(d.allow_relaunch).to_equal(true)
+        expect(d.status_marker).to_equal("unhealthy-killed-relaunched")

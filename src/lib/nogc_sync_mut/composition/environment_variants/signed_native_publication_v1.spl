@@ -1,0 +1,88 @@
+"""Join an authenticated environment publication to one expected signed native image."""
+
+use common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.composition.abi_digest.{simple_abi_digest_parse_hex_v1, simple_abi_digest_to_hex_v1}
+use std.nogc_sync_mut.composition.provider_contract.{SimpleAbiDigest256V1}
+use std.nogc_sync_mut.composition.environment_variants.artifact_admission_v1.{artifact_exact_bytes_match_v1}
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{EnvironmentDigest256V1}
+use std.nogc_sync_mut.composition.environment_variants.publication_admission_v1.{EnvironmentPublicationAdmissionV1}
+use std.nogc_sync_mut.composition.environment_variants.receipt_v1.{EnvironmentVariantReceiptIdentityV1, EnvironmentVariantReceiptV1}
+use std.nogc_sync_mut.composition.environment_variants.receipt_publication_bridge_v1.{environment_receipt_admit_publication_v1}
+use std.nogc_sync_mut.kernel_plugin.generation.{KpfGenerationPublication}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1, SffiExpectedNativeImageV1, SffiSignedNativeDeploymentV1, SffiRequiredNativeSymbolV1}
+use std.nogc_sync_mut.sffi.dynlib_generation_v1.{DynlibGenerationHostV1}
+
+fn _native_publication_hex_v1(value: EnvironmentDigest256V1) -> text:
+    simple_abi_digest_to_hex_v1(SimpleAbiDigest256V1(
+        w0: value.w0, w1: value.w1, w2: value.w2, w3: value.w3))
+
+# The external artifact trust verifier attests these canonical bytes when it
+# issues the root verification receipt. The signed evidence digest commits
+# provider, target, ABI and verification report in the unchanged SFFI V2
+# grammar. The environment verifier separately attests the dependency
+# closure for this image. None of these bytes depend on a publication plan
+# digest, which itself contains the verification receipt.
+pub fn environment_signed_native_binding_evidence_v1(
+    root_provider: EnvironmentDigest256V1, root_variant: EnvironmentDigest256V1,
+    root_artifact: EnvironmentDigest256V1, dependency_closure: EnvironmentDigest256V1,
+    signed_sffi_evidence_sha256: text
+) -> Result<EnvironmentDigest256V1, text>:
+    val signed = simple_abi_digest_parse_hex_v1(signed_sffi_evidence_sha256)
+    if not signed.ok:
+        return Err("environment-signed-native-evidence-digest-invalid")
+    val material = "simple.environment-signed-native-image.v1\n" +
+        _native_publication_hex_v1(root_provider) + "\n" +
+        _native_publication_hex_v1(root_variant) + "\n" +
+        _native_publication_hex_v1(root_artifact) + "\n" +
+        _native_publication_hex_v1(dependency_closure) + "\n" +
+        signed_sffi_evidence_sha256 + "\n"
+    val digest = simple_abi_digest_parse_hex_v1(sha256_text(material))
+    if not digest.ok:
+        return Err("environment-signed-native-binding-digest-unavailable")
+    Ok(EnvironmentDigest256V1(w0: digest.value.w0, w1: digest.value.w1,
+        w2: digest.value.w2, w3: digest.value.w3))
+
+pub fn environment_validate_signed_native_publication_v1(
+    receipt: EnvironmentVariantReceiptV1, identity: EnvironmentVariantReceiptIdentityV1,
+    publication: EnvironmentPublicationAdmissionV1, expected: SffiExpectedNativeImageV1
+) -> Result<EnvironmentVariantReceiptV1, text>:
+    val eligible = match environment_receipt_admit_publication_v1(receipt, identity, publication):
+        case Ok(value): value
+        case Err(_): return Err("environment-signed-native-publication-ineligible")
+    # The native callable map uses four big-endian words for a file SHA-256.
+    if expected.artifact_sha256 != _native_publication_hex_v1(identity.artifact_digest):
+        return Err("environment-signed-native-artifact-mismatch")
+    val binding_evidence = match environment_signed_native_binding_evidence_v1(
+        identity.provider_identity, identity.variant_identity, identity.artifact_digest,
+        publication.dependency_closure_digest, expected.signed_evidence_sha256):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    # The existing publication receipt validator already checked the root
+    # evidence identity, generation, trust status and uniqueness.
+    for artifact in publication.admitted_artifacts:
+        if artifact_exact_bytes_match_v1(artifact.provider_identity, identity.provider_identity) and
+           artifact_exact_bytes_match_v1(artifact.variant_identity, identity.variant_identity):
+            if not artifact_exact_bytes_match_v1(artifact.trust_receipt.verification_evidence_digest, binding_evidence):
+                return Err("environment-signed-native-dependency-closure-mismatch")
+            return Ok(eligible)
+    Err("environment-signed-native-root-evidence-missing")
+
+# Reuse the environment/KPF authorities. The caller supplies their existing
+# host and generation metadata. A successful publication still only issues
+# the ordinary KPF generation lease; it does not qualify device execution.
+@unsafe(reason: "publishes an authenticated but native-code image", capabilities: [ffi])
+# @allow(primitive_api): registry revision uses the existing KPF generation-publication u64 contract
+pub fn environment_publish_signed_native_image_v1(
+    host: DynlibGenerationHostV1, receipt: EnvironmentVariantReceiptV1,
+    identity: EnvironmentVariantReceiptIdentityV1, publication: EnvironmentPublicationAdmissionV1,
+    deployment: SffiSignedNativeDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+    provider_id: KpfId128, composition_digest: KpfDigest256, registry_revision: u64,
+    required_symbols: [SffiRequiredNativeSymbolV1] = []
+) -> Result<KpfGenerationPublication, text>:
+    match environment_validate_signed_native_publication_v1(receipt, identity, publication, deployment.expected):
+        case Err(error): Err(error)
+        case Ok(_):
+            unsafe(capabilities: [ffi]):
+                host.publish_expected_signed_linux(deployment, trust_roots,
+                    provider_id, composition_digest, registry_revision, required_symbols)

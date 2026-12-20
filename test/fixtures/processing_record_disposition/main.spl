@@ -1,0 +1,104 @@
+"""Ready CPU scan ownership after retained, successful and failed transfer."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingCompletion, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.declared_u32_column.{ProcessingDeclaredU32Range}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingSosixResult}
+use std.gc_async_mut.processing.dataframe_u32_scan.{ProcessingU32ColumnScanOwner, processing_submit_u32_record_scan_ready}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+# Consume the actual CPU ticket before injecting the provider error returned
+# to the stage. A refusal remains retained and must never become consumed.
+fn fail_after_take(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> ProcessingTakeDisposition<ProcessingSosixResult>:
+    match ready.take_result_with_disposition(ticket):
+        case ProcessingTakeDisposition.Retained(reason): ProcessingTakeDisposition.Retained(reason)
+        case ProcessingTakeDisposition.Consumed(_): ProcessingTakeDisposition.Consumed(Err("fixture-terminal-failure"))
+
+# Replay a real completion from the prior slot generation, then allow a retry.
+class ReplayCompletionOnce:
+    previous: ProcessingCompletion
+    var replay: bool
+
+    me observe(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
+        if self.replay:
+            self.replay = false
+            return Ok(ProcessingObservation.Terminal(self.previous))
+        ready.observe(ticket)
+
+fn stale_after_take(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket,
+        previous: ProcessingCompletion) -> ProcessingTakeDisposition<ProcessingSosixResult>:
+    match ready.take_result_with_disposition(ticket):
+        case ProcessingTakeDisposition.Retained(reason): ProcessingTakeDisposition.Retained(reason)
+        case ProcessingTakeDisposition.Consumed(result):
+            match result:
+                case Err(reason): ProcessingTakeDisposition.Consumed(Err(reason))
+                case Ok(value): ProcessingTakeDisposition.Consumed(Ok(ProcessingSosixResult(
+                    completion: previous, output: value.output, origin: value.origin,
+                    device: value.device, device_readback_bytes: value.device_readback_bytes)))
+
+fn main() -> i64:
+    var owned = ProcessingU32ColumnScanOwner.open(SosixCapabilityRef(slot: 2u32, generation: 3u32),
+        ProcessingBackendProfile.CpuReference, 5u32, "Row", "key").unwrap()
+    val snapshot = owned.publish(20, [4u32, 7u32]).unwrap()
+    val accepted = owned.submit(owned.prepare(snapshot, 7u32, 7u32).unwrap()).unwrap()
+    assert(not owned.shutdown())
+    assert(owned.publish(0, [0u32]).is_err())
+    match owned.observe(accepted).unwrap():
+        case ProcessingObservation.Terminal(_): pass
+        case _: return 10
+    assert(not owned.shutdown())
+    assert(owned.take_rows(accepted).unwrap().rows == [21])
+    assert(owned.take_rows(accepted).is_err())
+    assert(owned.shutdown())
+    val executor = ConfiguredSosixProcessingExecutor.open(SosixCapabilityRef(slot: 2u32, generation: 3u32),
+        ProcessingBackendProfile.CpuReference, 4u32).unwrap()
+    val ready = processing_ready_direct_v1(executor).unwrap().operations
+    val descriptor = ProcessingDeclaredU32Range(schema: "Row", member: "key", minimum: 7u32, maximum: 7u32)
+    val rows = ["seven", "eight"]
+    var stage = processing_submit_u32_record_scan_ready(ready, 10, rows, [7u32, 8u32], descriptor).unwrap()
+    match stage.take_records_with_disposition():
+        case ProcessingTakeDisposition.Retained(_): assert(stage.source.len() == 2)
+        case _: return 1
+    match stage.observe().unwrap():
+        case ProcessingObservation.Terminal(_): pass
+        case _: return 2
+    val selected = stage.take_records().unwrap()
+    assert(selected.records == ["seven"] and selected.selection.rows == [10])
+    assert(stage.source.len() == 0 and rows.len() == 2)
+    match stage.take_records_with_disposition():
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: return 3
+    assert(stage.shutdown())
+    val failure = ProcessingReadyOperationsV1(prepare_operation: ready.prepare_operation,
+        submit_plan: ready.submit_plan, observe_ticket: ready.observe_ticket,
+        consume_ticket: \ticket: fail_after_take(ready, ticket))
+    var failed = processing_submit_u32_record_scan_ready(failure, 10, rows, [7u32, 8u32], descriptor).unwrap()
+    match failed.observe().unwrap():
+        case ProcessingObservation.Terminal(_): pass
+        case _: return 4
+    match failed.take_records_with_disposition():
+        case ProcessingTakeDisposition.Consumed(result): assert(result.unwrap_err() == "fixture-terminal-failure")
+        case _: return 5
+    assert(failed.source.len() == 0 and failed.take_records().is_err())
+    assert(failed.shutdown())
+    val previous = selected.selection.completion
+    var replay = ReplayCompletionOnce(previous: previous, replay: true)
+    val mismatched = ProcessingReadyOperationsV1(prepare_operation: ready.prepare_operation,
+        submit_plan: ready.submit_plan, observe_ticket: \ticket: replay.observe(ready, ticket),
+        consume_ticket: \ticket: stale_after_take(ready, ticket, previous))
+    var next = processing_submit_u32_record_scan_ready(mismatched, 40, rows, [8u32, 7u32], descriptor).unwrap()
+    assert(next.observe().unwrap_err() == "processing-column-observation-ticket-mismatch")
+    match next.take_records_with_disposition():
+        case ProcessingTakeDisposition.Retained(_): assert(next.source.len() == 2)
+        case _: return 6
+    match next.observe().unwrap():
+        case ProcessingObservation.Terminal(_): pass
+        case _: return 7
+    match next.take_records_with_disposition():
+        case ProcessingTakeDisposition.Consumed(result): assert(result.unwrap_err() == "processing-column-result-ticket-mismatch")
+        case _: return 8
+    assert(next.source.len() == 0 and next.take_records().is_err())
+    assert(next.shutdown() and executor.shutdown())
+    print "PASS retained and spent typed scan stages"
+    0

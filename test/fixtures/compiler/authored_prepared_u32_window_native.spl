@@ -1,0 +1,81 @@
+"""Authored optional-U32 trailing windows on the ready CPU SOSIX owner."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_window_sum.{
+    ProcessingU32WindowSum, processing_submit_u32_window_sum_query_ready as trailing_sum,
+    processing_submit_u32_window_projection_ready
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+struct Reading:
+    value: u32?
+
+var order: i64 = 0
+
+fn scope_operand(ops: ProcessingReadyOperationsV1) -> ProcessingReadyOperationsV1:
+    order = order * 10 + 1
+    ops
+
+fn source_operand() -> [Reading]:
+    order = order * 10 + 2
+    [Reading(value: Some(0xffffffffu32)), Reading(value: Some(0xffffffffu32)),
+        Reading(value: None), Reading(value: Some(7u32)), Reading(value: Some(0u32))]
+
+fn width_operand(width: i64) -> i64:
+    order = order * 10 + 3
+    width
+
+fn minimum_operand(min_observations: i64) -> i64:
+    order = order * 10 + 4
+    min_observations
+
+fn project_window_values(rows: [Reading]) -> [u32?]:
+    rows[.value]
+
+fn submit(ops: ProcessingReadyOperationsV1, width: i64, min_observations: i64) -> Result<ProcessingU32WindowSum, text>:
+    trailing_sum(scope_operand(ops), source_operand(), project_window_values,
+        width_operand(width), minimum_operand(min_observations))
+
+fn main() -> i64:
+    var owner = ConfiguredSosixProcessingExecutor.open(SosixCapabilityRef(slot: 39u32, generation: 1u32),
+        ProcessingBackendProfile.CpuReference, 5u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    val stage = submit(scope.operations, 2, 2).unwrap()
+    if order != 1234 or stage.ticket().operation.generation != 1u32: return 1
+    val result = stage.take().unwrap()
+    if result.origin != ProcessingBackendOrigin.Host or result.completion.completion.transferred != 80u64 or
+            result.device_readback_bytes.unwrap() != 0u64: return 2
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: return 3
+    val rows = result.rows
+    if rows.len() != 5: return 4
+    if rows[0].sum.is_some() or rows[0].observations != 1: return 5
+    if rows[1].sum.unwrap() != 8589934590u64 or rows[1].observations != 2: return 6
+    if rows[2].sum.is_some() or rows[2].observations != 1: return 7
+    if rows[3].sum.is_some() or rows[3].observations != 1: return 8
+    if rows[4].sum.unwrap() != 7u64 or rows[4].observations != 2: return 9
+
+    val empty_projection: [u32?] = []
+    match processing_submit_u32_window_projection_ready(scope.operations,
+            [Reading(value: Some(0u32))], empty_projection, 1, 0):
+        case Err(reason):
+            if reason != "db-window-projection-length-mismatch": return 10
+        case Ok(_): return 11
+    order = 0
+    match submit(scope.operations, 2, 3):
+        case Err(reason):
+            if reason != "db-window-invalid-min-observations": return 12
+        case Ok(_): return 13
+    if order != 1234: return 14
+    order = 0
+    val again = submit(scope.operations, 2, 0).unwrap()
+    if order != 1234 or again.ticket().operation.generation != 2u32: return 15
+    val again_result = again.take().unwrap()
+    if again_result.rows[2].sum.unwrap() != 4294967295u64: return 16
+    if not scope.revoke() or not owner.shutdown(): return 17
+    print("PASS authored trailing window, original row positions, wide sum and ordered operands")
+    0

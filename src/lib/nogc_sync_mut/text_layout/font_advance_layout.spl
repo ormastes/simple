@@ -1,0 +1,268 @@
+use std.nogc_sync_mut.text_layout.font_types.{FontRenderQuad}
+use std.common.encoding.utf8.{text_codepoints, codepoint_is_cluster_extend}
+
+# Apply the producer-resolved per-character advances to an already rasterized
+# font batch. Atlas ownership stays in FontRenderer; only destination positions
+# change, so Draw IR never owns transient atlas/cache material.
+fn _font_character_index(byte_offsets: [i64], byte_offset: i64) -> i64:
+    var low: i64 = 0
+    var high = byte_offsets.len()
+    while low < high:
+        val middle = low + (high - low) / 2
+        if byte_offsets[middle] < byte_offset:
+            low = middle + 1
+        else:
+            high = middle
+    if low < byte_offsets.len() and byte_offsets[low] == byte_offset:
+        return low
+    -1
+
+# Rewrites `quads` IN PLACE and answers whether the re-layout held.
+#
+# This used to take a FontRenderBatch and RETURN a copy with `quads` replaced.
+# On the freestanding/cranelift host-WM lane that returned aggregate arrived
+# with every scalar intact but an EMPTY `quads` array -- the inner-array-field
+# collapse of doc/08_tracking/bug/
+# cranelift_native_aggregate_return_nil_receiver_hosted_wm_2026-07-26.md, seen
+# live as `[font-batch] degenerate source=text-advances ... quads=0
+# atlas_pixels=1048576`. A `mut` array parameter plus element assignment and a
+# scalar return are all proven-safe channels.
+#
+# On any failure `quads` is left EXACTLY as it came in (all validation happens
+# before the first write), matching the old "return the un-adjusted batch with
+# valid=false" contract.
+fn font_batch_apply_advances(content: text, natural_advances: [i32], advance_widths: [i32], mut quads: [FontRenderQuad]) -> bool:
+    # Per CODEPOINT, decoded once. The old `for ch in content` walk paired the
+    # per-codepoint advance arrays with a byte-offset table, which the quads do
+    # not use -- see font_codepoint_utf8_len below.
+    val codepoints = text_codepoints(content)
+    val character_count = codepoints.len()
+    if character_count == 0:
+        return advance_widths.len() == 0 and natural_advances.len() == 0
+    val widths = font_advances_codepoint_arity(codepoints, advance_widths)
+    if widths.len() != character_count or natural_advances.len() != character_count:
+        return false
+    var byte_offsets: [i64] = [0; character_count]
+    var shifts: [i32] = [0; character_count]
+    var byte_offset: i64 = 0
+    var target_x: i64 = 0
+    var natural_x: i64 = 0
+    var ci: i64 = 0
+    while ci < character_count:
+        val advance = widths[ci]
+        val natural_advance = natural_advances[ci]
+        if (advance < 0 or natural_advance < 0 or
+            target_x > 2147483647 - advance.to_i64() or
+            natural_x > 2147483647 - natural_advance.to_i64()):
+            return false
+        byte_offsets[ci] = byte_offset
+        shifts[ci] = (target_x - natural_x).to_i32()
+        byte_offset = byte_offset + font_codepoint_utf8_len(codepoints[ci])
+        target_x = target_x + advance.to_i64()
+        natural_x = natural_x + natural_advance.to_i64()
+        ci = ci + 1
+
+    # Which index space do the quads carry? Since 2026-11-15 the fallback
+    # LayoutGlyph producers in font_renderer.spl emit UTF-8 byte offsets (they
+    # used to count codepoints); this detection still accepts either. The two spaces coincide on ASCII and the byte
+    # space runs strictly ahead on anything else, so "every quad index is below
+    # the codepoint count" identifies the codepoint space exactly. Decided once
+    # per batch, never per quad, so one stray index cannot split the run.
+    var codepoint_space = true
+    var probe: i64 = 0
+    while probe < quads.len():
+        val probe_offset = quads[probe].byte_offset
+        if probe_offset < 0 or probe_offset >= character_count:
+            codepoint_space = false
+        probe = probe + 1
+
+    # Resolve every destination first; only commit once all of them are valid,
+    # so a late rejection cannot leave a half-shifted run behind.
+    var shifted_xs: [i32] = []
+    var index: i64 = 0
+    while index < quads.len():
+        val quad = quads[index]
+        val character_index = if codepoint_space: quad.byte_offset else: _font_character_index(byte_offsets, quad.byte_offset)
+        if character_index < 0:
+            return false
+        val shifted_x = quad.dst_x.to_i64() + shifts[character_index].to_i64()
+        if shifted_x < -2147483648 or shifted_x > 2147483647:
+            return false
+        shifted_xs = shifted_xs.push(shifted_x.to_i32())
+        index = index + 1
+    index = 0
+    while index < quads.len():
+        val quad = quads[index]
+        quads[index] = FontRenderQuad(
+            codepoint: quad.codepoint, byte_offset: quad.byte_offset,
+            dst_x: shifted_xs[index], dst_y: quad.dst_y,
+            width: quad.width, height: quad.height,
+            atlas_x: quad.atlas_x, atlas_y: quad.atlas_y,
+            color: quad.color, cluster: quad.cluster
+        )
+        index = index + 1
+    true
+
+# True when `content` carries a combining mark: the caller skips copying the
+# staged quads for the (usual) run without one. Every mark is non-ASCII, so
+# an all-ASCII run answers without decoding.
+fn font_text_has_cluster_extend(content: text) -> bool:
+    val bytes = content.bytes()
+    var any_wide = false
+    var bi: i64 = 0
+    while bi < bytes.len() and not any_wide:
+        if bytes[bi] >= 0xCC:
+            any_wide = true
+        bi = bi + 1
+    if not any_wide:
+        return false
+    for cp in text_codepoints(content):
+        if codepoint_is_cluster_extend(cp):
+            return true
+    false
+
+# Centres each combining mark's staged quads on its base's advance box, IN
+# PLACE. A mark takes no advance (`_text_pen_milli`), so it is staged at the
+# pen after its base with the font's own bearing; Chrome 159 (HarfBuzz GPOS
+# mark-to-base) puts it over the base instead. Measured at 64 px (default
+# sans, Liberation metrics), the mark's ink centre sits ~2.5 px right of the
+# base's advance centre for e, l and m; that centre is the target (< 1 px
+# off at 16 px). Limits, stated: no vertical
+# anchor (a mark keeps the font's design height: Chrome lowers it over an
+# x-height base and raises it over a tall one), and a
+# second mark overlaps the first (no mark-to-mark stacking). `advance_widths`
+# are the run's per-codepoint pens from origin 0, as `font_batch_apply_advances`
+# uses them. `glyphless[k]` (one per codepoint) marks a cluster-extend
+# codepoint the face has no glyph for: its quads are emptied, not moved.
+# A kana sound mark (U+3099 / U+309A) a composition did not absorb (`x`
+# + U+3099) is NOT moved: CJK faces draw it left of its own origin, over the
+# upper right of the char before, and Chrome 159 keeps that design placement.
+fn font_batch_center_marks(content: text, advance_widths: [i32], glyphless: [bool], mut quads: [FontRenderQuad]):
+    val codepoints = text_codepoints(content)
+    val n = codepoints.len()
+    if n == 0 or quads.len() == 0:
+        return
+    var has_mark = false
+    var ci: i64 = 0
+    while ci < n:
+        if codepoint_is_cluster_extend(codepoints[ci]):
+            has_mark = true
+        ci = ci + 1
+    if not has_mark:
+        return
+    val widths = font_advances_codepoint_arity(codepoints, advance_widths)
+    if widths.len() != n:
+        return
+    # Doubled coordinates keep the half-advance centre exact.
+    var byte_offsets: [i64] = [0; n]
+    var centre2: [i64] = [0; n]
+    var byte_offset: i64 = 0
+    var pen: i64 = 0
+    var base_centre2: i64 = 0
+    ci = 0
+    while ci < n:
+        byte_offsets[ci] = byte_offset
+        byte_offset = byte_offset + font_codepoint_utf8_len(codepoints[ci])
+        if codepoint_is_cluster_extend(codepoints[ci]):
+            centre2[ci] = base_centre2
+        else:
+            base_centre2 = pen * 2 + widths[ci].to_i64()
+        pen = pen + widths[ci].to_i64()
+        ci = ci + 1
+    var codepoint_space = true
+    var qi: i64 = 0
+    while qi < quads.len():
+        if quads[qi].byte_offset < 0 or quads[qi].byte_offset >= n:
+            codepoint_space = false
+        qi = qi + 1
+    var lo: [i64] = [2147483647; n]
+    var hi: [i64] = [-2147483648; n]
+    var cps_of: [i64] = [-1; quads.len()]
+    qi = 0
+    while qi < quads.len():
+        val q = quads[qi]
+        val k = if codepoint_space: q.byte_offset else: _font_character_index(byte_offsets, q.byte_offset)
+        if k >= 0 and k < n and codepoint_is_cluster_extend(codepoints[k]) and q.width > 0:
+            cps_of[qi] = k
+            if q.dst_x.to_i64() < lo[k]:
+                lo[k] = q.dst_x.to_i64()
+            if q.dst_x.to_i64() + q.width.to_i64() > hi[k]:
+                hi[k] = q.dst_x.to_i64() + q.width.to_i64()
+        qi = qi + 1
+    qi = 0
+    while qi < quads.len():
+        val k = cps_of[qi]
+        if k >= 0:
+            val q = quads[qi]
+            # A glyphless mark (ZWJ, a variation selector, a mark the face
+            # does not cover) draws nothing, as in the gray lane and Chrome
+            # 159 (`a&#xFE0F;c` inks as `ac`): its missing-glyph box would
+            # otherwise be centred onto its base.
+            val drop = glyphless.len() == n and glyphless[k]
+            val d2 = centre2[k] - (lo[k] + hi[k])
+            val kana_mark = codepoints[k] == 0x3099 or codepoints[k] == 0x309A
+            val shift = if drop or kana_mark: 0 else if d2 >= 0: (d2 + 1) / 2 else: 0 - ((1 - d2) / 2)
+            quads[qi] = FontRenderQuad(
+                codepoint: q.codepoint, byte_offset: q.byte_offset,
+                dst_x: (q.dst_x.to_i64() + shift).to_i32(), dst_y: q.dst_y,
+                width: if drop: 0 else: q.width, height: if drop: 0 else: q.height,
+                atlas_x: q.atlas_x, atlas_y: q.atlas_y,
+                color: q.color, cluster: q.cluster
+            )
+        qi = qi + 1
+
+# ---------------------------------------------------------------------------
+# Index-space helpers (2026-09-12).
+#
+# `ResolvedFontMetrics.advances` and `measure_text_advances` both carry ONE
+# entry per CODEPOINT. The staged quads, however, carry an index that is only
+# named `byte_offset`: the two LayoutGlyph producers in font_renderer.spl
+# increment it by 1 per codepoint, so on any non-ASCII run the quad index space
+# and a byte-offset table disagree and every lookup missed -- one em dash cost
+# the whole page. See doc/08_tracking/bug/
+# web_drawir_advances_staged_per_byte_kills_render_2026-09-12.md.
+fn font_codepoint_utf8_len(codepoint: i64) -> i64:
+    if codepoint < 0: return 1
+    if codepoint < 128: return 1
+    if codepoint < 2048: return 2
+    if codepoint < 65536: return 3
+    4
+
+# Accepts BOTH conventions. The browser-engine producer now emits the canonical
+# per-codepoint array (`_html_draw_ir_codepoint_advances`, declaring
+# `font-advance-arity: codepoint`); round 5's byte-expanded shim -- advance on
+# the lead byte and 0 on each continuation byte -- stays accepted for any other
+# producer that still sends it:
+#   len == codepoint count -> returned unchanged
+#   len == byte length     -> collapsed by summing each codepoint's byte span
+#                             (exact: the expansion preserves the total width)
+# Anything else -> [] so the caller can take the flat-advance fallback instead
+# of killing the composition.
+fn font_advances_codepoint_arity(codepoints: [i64], advances: [i32]) -> [i32]:
+    val character_count = codepoints.len()
+    if advances.len() == character_count:
+        return advances
+    var byte_length: i64 = 0
+    var ci: i64 = 0
+    while ci < character_count:
+        byte_length = byte_length + font_codepoint_utf8_len(codepoints[ci])
+        ci = ci + 1
+    if advances.len() != byte_length:
+        return []
+    var collapsed: [i32] = [0; character_count]
+    var byte_index: i64 = 0
+    ci = 0
+    while ci < character_count:
+        val span = font_codepoint_utf8_len(codepoints[ci])
+        var total: i64 = 0
+        var k: i64 = 0
+        while k < span:
+            val piece = advances[byte_index + k] as i64
+            if piece < 0 or total > 2147483647 - piece:
+                return []
+            total = total + piece
+            k = k + 1
+        collapsed[ci] = total.to_i32()
+        byte_index = byte_index + span
+        ci = ci + 1
+    collapsed

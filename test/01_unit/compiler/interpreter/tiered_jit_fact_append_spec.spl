@@ -1,0 +1,82 @@
+"""REQ-04/REQ-09: fact append optimization preserves order and admission."""
+# @req: REQ-04
+# @req: REQ-09
+# @req: REQ-14
+use std.spec.{describe, it, expect}
+use compiler.interp.execution.tiered_jit.{
+    FunctionProfile, JitTier, TieredJitConfig,
+    jit_var_optimization_facts, jit_var_optimization_fact_list,
+    jit_hotspot_plan_with_var_facts, jit_hotspot_profile_facts,
+    jit_hotspot_backend_plugin_facts
+}
+
+fn expect_fact_list(actual: [text], expected: [text]):
+    expect(actual.len()).to_equal(expected.len())
+    for index in 0..expected.len():
+        if index < actual.len():
+            expect(actual[index]).to_equal(expected[index])
+
+fn append_profile(count: i64) -> FunctionProfile:
+    FunctionProfile(name: "append_probe", call_count: count,
+        tier: JitTier.Interpreted, compile_time_ms: 0.0,
+        source: "fn append_probe(x: i64) -> i64: x + 1",
+        typed_mir: true, safe_deopt: true, hotspot_specialized_source: "",
+        hotspot_semantic_proof: false,
+        var_facts: jit_var_optimization_facts(false, 0, false, false, false, false))
+
+describe "JIT fact append parity":
+    it "retains complete public fact order and omits zero reassignments":
+        expect_fact_list(jit_var_optimization_fact_list(
+            jit_var_optimization_facts(true, 2, true, true, true, true)),
+            ["var.reassignment", "ssa.var_transform", "escape.analyzed", "escape.no_escape", "borrow.reassign_safe"])
+        expect_fact_list(jit_var_optimization_fact_list(
+            jit_var_optimization_facts(true, 0, true, true, true, true)),
+            ["ssa.var_transform", "escape.analyzed", "escape.no_escape", "borrow.reassign_safe"])
+        expect_fact_list(jit_var_optimization_fact_list(
+            jit_var_optimization_facts(false, 0, false, false, false, false)), [])
+
+    it "appends after profile facts without mutating a separately built list":
+        val config = TieredJitConfig(tier1_threshold: 3, tier2_threshold: 6, debug_mode: false)
+        val profile = append_profile(3)
+        val base = jit_hotspot_profile_facts(profile, config, true, true)
+        val plan = jit_hotspot_plan_with_var_facts(profile, config, true, true,
+            jit_var_optimization_facts(true, 1, true, true, true, true))
+        expect(plan.eligible).to_equal(true)
+        expect_fact_list(plan.facts, ["profile.hot_count", "typed_mir", "safe_deopt",
+            "var.reassignment", "ssa.var_transform", "escape.analyzed", "escape.no_escape", "borrow.reassign_safe"])
+        expect_fact_list(base, ["profile.hot_count", "typed_mir", "safe_deopt"])
+
+    it "preserves cold and missing-analysis rejection with exact facts":
+        val config = TieredJitConfig(tier1_threshold: 3, tier2_threshold: 6, debug_mode: false)
+        val facts = jit_var_optimization_facts(true, 1, false, false, false, false)
+        val cold = jit_hotspot_plan_with_var_facts(append_profile(1), config, true, true, facts)
+        expect(cold.eligible).to_equal(false)
+        expect(cold.reason).to_equal("missing profile.hot_count")
+        expect_fact_list(cold.facts, ["typed_mir", "safe_deopt", "var.reassignment"])
+        val missing = jit_hotspot_plan_with_var_facts(append_profile(3), config, false, false, facts)
+        expect(missing.eligible).to_equal(false)
+        expect(missing.reason).to_equal("missing typed_mir")
+        expect_fact_list(missing.facts, ["profile.hot_count", "var.reassignment"])
+
+    it "retains missing variable-analysis rejection":
+        val config = TieredJitConfig(tier1_threshold: 3, tier2_threshold: 6, debug_mode: false)
+        val plan = jit_hotspot_plan_with_var_facts(append_profile(3), config, true, true,
+            jit_var_optimization_facts(true, 1, false, false, false, false))
+        expect(plan.eligible).to_equal(false)
+        expect(plan.reason).to_equal("missing ssa.var_transform")
+
+    it "retains backend plugin fact order for both provider names":
+        val config = TieredJitConfig(tier1_threshold: 3, tier2_threshold: 6, debug_mode: false)
+        val profile = FunctionProfile(name: "scalar", call_count: 3,
+            tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "",
+            typed_mir: true, safe_deopt: true, hotspot_specialized_source: "",
+            hotspot_semantic_proof: false,
+            var_facts: jit_var_optimization_facts(true, 1, true, true, true, true))
+        val expected_cranelift = ["profile.hot_count", "typed_mir", "safe_deopt",
+            "var.reassignment", "ssa.var_transform", "escape.analyzed",
+            "escape.no_escape", "borrow.reassign_safe", "ssa.canonical", "alias_stable", "cranelift_backend_available"]
+        val expected_llvm = ["profile.hot_count", "typed_mir", "safe_deopt",
+            "var.reassignment", "ssa.var_transform", "escape.analyzed",
+            "escape.no_escape", "borrow.reassign_safe", "ssa.canonical", "alias_stable", "llvm_backend_available"]
+        expect_fact_list(jit_hotspot_backend_plugin_facts(profile, config, "cranelift"), expected_cranelift)
+        expect_fact_list(jit_hotspot_backend_plugin_facts(profile, config, "llvm"), expected_llvm)

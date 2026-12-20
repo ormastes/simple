@@ -1,0 +1,157 @@
+"""
+Unit specification for `BP-W4B` §3 `host_components`, `app_libraries`,
+`SIMPLE_HOST_COMPONENTS`, `--host-components`, `--p4-link-mode`, and
+`BuildModeCapabilityV1.dt_relr_supported` in `build_mode_resolver.spl`.
+"""
+
+use std.spec
+use std.spec.step
+use compiler.common.build_mode_resolver.*
+
+fn _must_ok_hc(res: Result<ResolvedNativeBuildModeV1, text>) -> ResolvedNativeBuildModeV1:
+    match res:
+        case Ok(v): v
+        case Err(e):
+            fail("Expected Ok(ResolvedNativeBuildModeV1), got Err: " + e)
+            ResolvedNativeBuildModeV1(
+                preset: BuildProfilePresetV1.Dev,
+                profile_name: "invalid",
+                legacy_profile: "invalid",
+                release_mode: "false",
+                backend: "",
+                opt_level: "",
+                opt_level_num: "0",
+                linker_requested: "",
+                linker_effective: "",
+                lto: "off",
+                spy: "off",
+                debug_info: "none",
+                debug_storage: "auto",
+                symbol_retention: "",
+                recorder: "",
+                fallback_reason: e,
+                fields: []
+            )
+
+fn _is_err_hc(res: Result<ResolvedNativeBuildModeV1, text>) -> bool:
+    match res:
+        case Ok(_): false
+        case Err(_): true
+
+describe "Build mode host_components and app_libraries":
+    it "parses host_components and app_libraries overrides from simple.sdn":
+        step("Parse dev profile with 5-field host_components and app_libraries.overrides")
+        val sdn = "profiles:\n  dev:\n    backend: auto\n    host_components:\n      scv: static\n      frontend: shared\n      backend: auto\n      linker: shared\n      runtime: shared\n    app_libraries:\n      core: static\n      extensions: static\n      overrides:\n        graphics: shared\n        audio: auto\n"
+        val ov = build_mode_parse_sdn_profile_v1(sdn, "dev")
+        expect(ov.host_scv).to_equal("static")
+        expect(ov.host_frontend).to_equal("shared")
+        expect(ov.host_backend).to_equal("auto")
+        expect(ov.host_linker).to_equal("shared")
+        expect(ov.host_runtime).to_equal("shared")
+        expect(ov.app_lib_core).to_equal("static")
+        expect(ov.app_lib_extensions).to_equal("static")
+        expect(ov.app_lib_overrides.len()).to_equal(2)
+        expect(ov.app_lib_overrides[0].name).to_equal("audio")
+        expect(ov.app_lib_overrides[0].linkage).to_equal("auto")
+        expect(ov.app_lib_overrides[1].name).to_equal("graphics")
+        expect(ov.app_lib_overrides[1].linkage).to_equal("shared")
+
+    it "enforces preset -> project -> target -> env -> cli precedence for host_components":
+        step("Verify preset defaults vs project, target, SIMPLE_HOST_COMPONENTS, and --host-components")
+        val cap_linux = BuildModeCapabilityV1.for_target("x86_64-unknown-linux-gnu", "linux")
+
+        var req_rel = BuildModeCliRequestV1.empty()
+        req_rel.profile_arg = "release"
+        val rel_preset = _must_ok_hc(build_mode_resolve_v1(
+            req_rel, ProjectProfileOverrideV1.empty(), ProjectProfileOverrideV1.empty(), cap_linux
+        ))
+        expect(rel_preset.host_scv).to_equal("static")
+        expect(rel_preset.host_frontend).to_equal("static")
+        expect(rel_preset.host_backend).to_equal("static")
+        expect(rel_preset.host_linker).to_equal("static")
+        expect(rel_preset.host_runtime).to_equal("static")
+        expect(rel_preset.p4_link_mode).to_equal("one-binary")
+
+        var proj = ProjectProfileOverrideV1.empty()
+        proj.host_frontend = "shared"
+        proj.host_backend = "shared"
+        proj.app_lib_core = "shared"
+        proj.app_lib_overrides = [AppLibraryOverrideV1(name: "graphics", linkage: "shared")]
+
+        var tgt = ProjectProfileOverrideV1.empty()
+        tgt.host_backend = "static"
+        tgt.app_lib_overrides = [AppLibraryOverrideV1(name: "graphics", linkage: "static")]
+
+        var req_env = BuildModeCliRequestV1.empty()
+        req_env.profile_arg = "release"
+        req_env.host_components_env = "backend=shared,runtime=shared"
+        val env_wins = _must_ok_hc(build_mode_resolve_v1(req_env, proj, tgt, cap_linux))
+        expect(env_wins.host_frontend).to_equal("shared")
+        expect(env_wins.host_backend).to_equal("shared")
+        expect(env_wins.host_runtime).to_equal("shared")
+        expect(env_wins.host_linker).to_equal("static")
+        expect(env_wins.app_lib_core).to_equal("shared")
+        expect(env_wins.app_lib_overrides.len()).to_equal(1)
+        expect(env_wins.app_lib_overrides[0].linkage).to_equal("static")
+
+        var req_cli = BuildModeCliRequestV1.empty()
+        req_cli.profile_arg = "release"
+        req_cli.host_components_env = "frontend=shared,backend=shared,runtime=shared"
+        req_cli.host_components_cli = "backend=static,linker=shared"
+        req_cli.p4_link_mode_cli = "dynload"
+        val cli_wins = _must_ok_hc(build_mode_resolve_v1(req_cli, proj, tgt, cap_linux))
+        expect(cli_wins.host_frontend).to_equal("shared")
+        expect(cli_wins.host_backend).to_equal("static")
+        expect(cli_wins.host_linker).to_equal("shared")
+        expect(cli_wins.host_runtime).to_equal("shared")
+        expect(cli_wins.p4_link_mode).to_equal("dynload")
+
+        val explain = build_mode_explain_sdn_v1(cli_wins)
+        expect(explain).to_contain("p4_link_mode: dynload")
+        expect(explain).to_contain("host_components:")
+        expect(explain).to_contain("frontend_requested: shared")
+        expect(explain).to_contain("frontend: shared")
+        expect(explain).to_contain("host_components.backend: static (cli)")
+        expect(explain).to_contain("host_components.runtime: shared (env)")
+        expect(explain).to_contain("app_libraries:")
+
+    it "resolves --host-components and --p4-link-mode from argv and supports scalar values":
+        step("Invoke build_mode_resolve_from_args_v1 with --host-components and SIMPLE_HOST_COMPONENTS")
+        val res = _must_ok_hc(build_mode_resolve_from_args_v1(
+            ["native-build", "--profile=release", "--host-components=shared", "--p4-link-mode=dynload", "app.spl"],
+            "", "", "linux", "dev", "false", "frontend=static"
+        ))
+        expect(res.host_scv).to_equal("shared")
+        expect(res.host_frontend).to_equal("shared")
+        expect(res.host_backend).to_equal("shared")
+        expect(res.host_linker).to_equal("shared")
+        expect(res.host_runtime).to_equal("shared")
+        expect(res.p4_link_mode).to_equal("dynload")
+
+    it "tracks dt_relr_supported per target and fails closed on unsupported shared host_components":
+        step("Check dt_relr_supported across Linux, FreeBSD, macOS, Windows, and SimpleOS")
+        expect(BuildModeCapabilityV1.for_target("x86_64-unknown-linux-gnu", "linux").dt_relr_supported).to_equal("true")
+        expect(BuildModeCapabilityV1.for_target("x86_64-unknown-freebsd", "freebsd").dt_relr_supported).to_equal("true")
+        expect(BuildModeCapabilityV1.for_target("aarch64-apple-darwin", "darwin").dt_relr_supported).to_equal("false")
+        expect(BuildModeCapabilityV1.for_target("x86_64-pc-windows-gnu", "windows").dt_relr_supported).to_equal("false")
+        expect(BuildModeCapabilityV1.for_target("x86_64-unknown-simpleos", "simpleos").dt_relr_supported).to_equal("false")
+
+        var cap_no_shared = BuildModeCapabilityV1.for_target("x86_64-unknown-none", "linux")
+        expect(cap_no_shared.shared_host_components_supported).to_equal("false")
+
+        var req_explicit_shared = BuildModeCliRequestV1.empty()
+        req_explicit_shared.profile_arg = "release"
+        req_explicit_shared.host_components_cli = "shared"
+        expect(_is_err_hc(build_mode_resolve_v1(
+            req_explicit_shared, ProjectProfileOverrideV1.empty(), ProjectProfileOverrideV1.empty(), cap_no_shared
+        ))).to_equal(true)
+
+        var req_auto = BuildModeCliRequestV1.empty()
+        req_auto.profile_arg = "release"
+        req_auto.host_components_cli = "auto"
+        val auto_fb = _must_ok_hc(build_mode_resolve_v1(
+            req_auto, ProjectProfileOverrideV1.empty(), ProjectProfileOverrideV1.empty(), cap_no_shared
+        ))
+        expect(auto_fb.host_frontend_requested).to_equal("auto")
+        expect(auto_fb.host_frontend).to_equal("static")
+        expect(auto_fb.fallback_reason).to_contain("shared-host-components-unsupported")

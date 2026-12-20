@@ -1,0 +1,97 @@
+"""
+## Purpose and audience
+Purpose: Pin two `<button>` paint facts against Chrome 159 pixels that put
+every button about 46 px off Chrome, at any left, integer included.
+
+1. Width (1x). An absolutely positioned auto-width `<button>` is shrink-to-fit:
+   `Alpha` at 13.33 px Arial is 50.09375 px wide in Chrome, which paints
+   round(99 + 50.09375) - 99 = 50 px. The engine sized the box to 51 (the
+   label correction ceils the real-size label, 34.09 -> 35) and
+   `absolute_width_frac_milli` dropped the exact width because its whole-px
+   sum left that correction out, so the box painted 51 px: one extra border
+   column at x 149. A `B` button (24.89 px, already 25 whole) was right.
+2. Frame corners (k > 1). Chrome's push-button frame is
+   NativeThemeBase::PaintButton: a fill and a stroke of the rrect inset k/2
+   with radius 2k, the stroke k px wide, rastered by SkStroke + AAA. The
+   engine supersampled a ring of centre radius 8.5 at k = 4, 18-24 levels off
+   on every corner.
+Audience: web renderer layout (absolute shrink-to-fit) and the native
+form-control frame (`chrome_frame_spans`).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text`,
+`--force-device-scale-factor` 1 and 4, window 300x160). Values are the
+device red channel (the frame is gray).
+
+| case | k | px = Chrome | base (be3ee00801d) |
+|------|---|-------------|--------------------|
+| `Alpha` right edge, row 29 | 1 | 147=239 148=118 149=255 | 148=239 149=118 |
+| `B` right edge, row 69 (control) | 1 | 43=239 44=118 45=255 | same |
+| `Alpha` top-left corner | 4 | (402,85)=207 (401,86)=210 (400,87)=166 (402,80)=212 | 191 191 148 227 |
+
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-BUTTON-ABS-WIDTH-FRAME-001 — an absolute auto-width button paints Chrome's snapped LayoutUnit width, and a push-button frame at k > 1 is Chrome's AAA stroked rrect.
+"""
+# @tag: unit, browser_engine, form_controls, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/form_control_chrome.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 160
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><button class=\"a\" style=\"left:99px;top:20px\">Alpha</button><button class=\"a\" style=\"left:20px;top:60px\">B</button><div class=\"a\" style=\"top:120px;left:5px\">x</div></body></html>"
+
+# "x=r" for each (x, y) cell: Chrome's red value when every channel is within
+# 8, else ours.
+fn _cells(px: [u32], w: i32, xs: [i32], ys: [i32], chrome: [i32]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        val p = px[ys[i] * w + xs[i]]
+        val r = ((p >> 16u32) & 0xFFu32) as i32
+        val g = ((p >> 8u32) & 0xFFu32) as i32
+        val b = (p & 0xFFu32) as i32
+        val close = (r - chrome[i]).abs() <= 8 and (g - chrome[i]).abs() <= 8 and (b - chrome[i]).abs() <= 8
+        val shown = if close: chrome[i] else: r
+        s = s + "({xs[i]},{ys[i]})={shown} "
+        i = i + 1
+    s
+
+fn _want(xs: [i32], ys: [i32], chrome: [i32]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        s = s + "({xs[i]},{ys[i]})={chrome[i]} "
+        i = i + 1
+    s
+
+describe "An absolute auto-width button paints Chrome's snapped width (Chrome 159, 1x)":
+    it "AC-1: `Alpha` (50.09375 px) at left 99 ends at x 148, not 149":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * CSS_H) as i64)
+        val xs: [i32] = [147, 148, 149]
+        val ys: [i32] = [29, 29, 29]
+        val chrome: [i32] = [239, 118, 255]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-2: `B` (24.89 px) at left 20 still ends at x 44":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val xs: [i32] = [43, 44, 45]
+        val ys: [i32] = [69, 69, 69]
+        val chrome: [i32] = [239, 118, 255]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+describe "A push-button frame at k > 1 is Chrome's AAA stroked rrect (Chrome 159, 4x)":
+    it "AC-3: the top-left corner of `Alpha` matches Chrome's coverage":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        val xs: [i32] = [402, 401, 400, 402]
+        val ys: [i32] = [85, 86, 87, 80]
+        val chrome: [i32] = [207, 210, 166, 212]
+        expect(_cells(px, CSS_W * 4, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))

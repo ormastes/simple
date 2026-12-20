@@ -1,0 +1,316 @@
+# MDSOC: feature dimension
+# D12/D13 Cranelift & Interpreter per-code-object event masks (OBS plan).
+#
+# Provides:
+# - MaskBackendKindV1 (Cranelift / Interpreter)
+# - Per-object bitmask sets across ObserverEventDomainV1 (Log, Perf, Memory, Data, Call)
+# - Atomic/epoch mask swap and stale-epoch guard (stale epoch -> InvalidHandle)
+# - Fast event-enabled predicates (both fail-closed Result and hot-path bool)
+# - Deterministic sorted SDN snapshot dump (observer_event_masks_to_sdn)
+
+use std.common.trace.observer_contract_v1.{TraceFailureV1}
+
+pub const EVENT_MASKS_SCHEMA_V1: i64 = 1
+pub const EVENT_MASKS_MAX_OBJECTS_V1: i64 = 4096
+const EVENT_MASK_EPOCH_MAX_V1: u64 = 18446744073709551615u64
+const EVENT_MASK_MAX_BIT_V1: u32 = 64u32
+
+pub enum MaskBackendKindV1:
+    Cranelift
+    Interpreter
+
+pub enum ObserverEventDomainV1:
+    Log
+    Perf
+    Memory
+    Data
+    Call
+
+pub fn mask_backend_kind_name_v1(kind: MaskBackendKindV1) -> text:
+    match kind:
+        case MaskBackendKindV1.Cranelift: "cranelift"
+        case MaskBackendKindV1.Interpreter: "interpreter"
+
+# @allow(primitive_api): numeric backend ordinal mirrors observer_contract_v1 convention
+pub fn mask_backend_kind_code_v1(kind: MaskBackendKindV1) -> u32:
+    match kind:
+        case MaskBackendKindV1.Cranelift: 1u32
+        case MaskBackendKindV1.Interpreter: 2u32
+
+pub fn event_domain_name_v1(domain: ObserverEventDomainV1) -> text:
+    match domain:
+        case ObserverEventDomainV1.Log: "log"
+        case ObserverEventDomainV1.Perf: "perf"
+        case ObserverEventDomainV1.Memory: "memory"
+        case ObserverEventDomainV1.Data: "data"
+        case ObserverEventDomainV1.Call: "call"
+
+# @allow(primitive_api): numeric domain ordinal mirrors D12/D13 mask table encoding
+pub fn event_domain_code_v1(domain: ObserverEventDomainV1) -> u32:
+    match domain:
+        case ObserverEventDomainV1.Log: 0u32
+        case ObserverEventDomainV1.Perf: 1u32
+        case ObserverEventDomainV1.Memory: 2u32
+        case ObserverEventDomainV1.Data: 3u32
+        case ObserverEventDomainV1.Call: 4u32
+
+# @allow(primitive_api): code-object key exposes u64 module_instance and object_id aligned with TraceSiteV1
+pub struct CodeObjectIdV1:
+    backend: MaskBackendKindV1
+    module_instance: u64
+    object_id: u64
+
+# @allow(primitive_api): D12/D13 per-object 64-bit event bitmask set for Log/Perf/Memory/Data/Call
+pub struct CodeObjectEventMaskSetV1:
+    log_mask: u64
+    perf_mask: u64
+    memory_mask: u64
+    data_mask: u64
+    call_mask: u64
+
+# @allow(primitive_api): D12/D13 bound mask table entry carries u64 bound_epoch
+pub struct CodeObjectMaskEntryV1:
+    code_object: CodeObjectIdV1
+    masks: CodeObjectEventMaskSetV1
+    bound_epoch: u64
+
+# @allow(primitive_api): atomic/epoch swap receipt records u64 previous_epoch and new_epoch
+pub struct MaskSwapReceiptV1:
+    code_object: CodeObjectIdV1
+    previous_masks: CodeObjectEventMaskSetV1
+    new_masks: CodeObjectEventMaskSetV1
+    previous_epoch: u64
+    new_epoch: u64
+
+# @allow(primitive_api): bounded event mask table exposes u64 epoch and i64 max_objects capacity
+pub struct ObserverEventMaskTableV1:
+    epoch: u64
+    max_objects: i64
+    entries: [CodeObjectMaskEntryV1]
+
+fn _code_object_valid_v1(obj: CodeObjectIdV1) -> bool:
+    obj.module_instance != 0u64 and obj.object_id != 0u64
+
+fn _code_object_cmp_v1(left: CodeObjectIdV1, right: CodeObjectIdV1) -> i64:
+    val l_kind = mask_backend_kind_code_v1(left.backend)
+    val r_kind = mask_backend_kind_code_v1(right.backend)
+    if l_kind < r_kind: return -1
+    if l_kind > r_kind: return 1
+    if left.module_instance < right.module_instance: return -1
+    if left.module_instance > right.module_instance: return 1
+    if left.object_id < right.object_id: return -1
+    if left.object_id > right.object_id: return 1
+    0
+
+fn _find_object_index_v1(entries: [CodeObjectMaskEntryV1], obj: CodeObjectIdV1) -> i64:
+    for idx in 0..entries.len():
+        if _code_object_cmp_v1(entries[idx].code_object, obj) == 0:
+            return idx
+    -1
+
+fn _sort_mask_entries_v1(entries: [CodeObjectMaskEntryV1]) -> [CodeObjectMaskEntryV1]:
+    var sorted: [CodeObjectMaskEntryV1] = []
+    for item in entries:
+        sorted.push(item)
+    var i = 1
+    while i < sorted.len():
+        val current = sorted[i]
+        var j = i - 1
+        while j >= 0 and _code_object_cmp_v1(sorted[j].code_object, current.code_object) > 0:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = current
+        i = i + 1
+    sorted
+
+fn _domain_mask_of_v1(masks: CodeObjectEventMaskSetV1, domain: ObserverEventDomainV1) -> u64:
+    match domain:
+        case ObserverEventDomainV1.Log: masks.log_mask
+        case ObserverEventDomainV1.Perf: masks.perf_mask
+        case ObserverEventDomainV1.Memory: masks.memory_mask
+        case ObserverEventDomainV1.Data: masks.data_mask
+        case ObserverEventDomainV1.Call: masks.call_mask
+
+fn _set_domain_mask_v1(masks: CodeObjectEventMaskSetV1, domain: ObserverEventDomainV1, next_mask: u64) -> CodeObjectEventMaskSetV1:
+    match domain:
+        case ObserverEventDomainV1.Log:
+            CodeObjectEventMaskSetV1(log_mask: next_mask, perf_mask: masks.perf_mask, memory_mask: masks.memory_mask, data_mask: masks.data_mask, call_mask: masks.call_mask)
+        case ObserverEventDomainV1.Perf:
+            CodeObjectEventMaskSetV1(log_mask: masks.log_mask, perf_mask: next_mask, memory_mask: masks.memory_mask, data_mask: masks.data_mask, call_mask: masks.call_mask)
+        case ObserverEventDomainV1.Memory:
+            CodeObjectEventMaskSetV1(log_mask: masks.log_mask, perf_mask: masks.perf_mask, memory_mask: next_mask, data_mask: masks.data_mask, call_mask: masks.call_mask)
+        case ObserverEventDomainV1.Data:
+            CodeObjectEventMaskSetV1(log_mask: masks.log_mask, perf_mask: masks.perf_mask, memory_mask: masks.memory_mask, data_mask: next_mask, call_mask: masks.call_mask)
+        case ObserverEventDomainV1.Call:
+            CodeObjectEventMaskSetV1(log_mask: masks.log_mask, perf_mask: masks.perf_mask, memory_mask: masks.memory_mask, data_mask: masks.data_mask, call_mask: next_mask)
+
+# @allow(primitive_api): mask set helpers expose u64 bitmasks, u32 bit indices, and bool predicates
+impl CodeObjectEventMaskSetV1:
+    static fn empty() -> CodeObjectEventMaskSetV1:
+        CodeObjectEventMaskSetV1(log_mask: 0u64, perf_mask: 0u64, memory_mask: 0u64, data_mask: 0u64, call_mask: 0u64)
+
+    static fn uniform(mask: u64) -> CodeObjectEventMaskSetV1:
+        CodeObjectEventMaskSetV1(log_mask: mask, perf_mask: mask, memory_mask: mask, data_mask: mask, call_mask: mask)
+
+    fn mask_for(domain: ObserverEventDomainV1) -> u64:
+        _domain_mask_of_v1(self, domain)
+
+    fn with_domain(domain: ObserverEventDomainV1, next_mask: u64) -> CodeObjectEventMaskSetV1:
+        _set_domain_mask_v1(self, domain, next_mask)
+
+    fn is_bit_enabled(domain: ObserverEventDomainV1, event_bit: u32) -> bool:
+        if event_bit >= EVENT_MASK_MAX_BIT_V1:
+            return false
+        val bit_mask = 1u64 << (event_bit as u64)
+        (_domain_mask_of_v1(self, domain) & bit_mask) != 0u64
+
+    fn is_any_mask_enabled(domain: ObserverEventDomainV1, required_mask: u64) -> bool:
+        if required_mask == 0u64:
+            return false
+        (_domain_mask_of_v1(self, domain) & required_mask) != 0u64
+
+    fn has_any_enabled() -> bool:
+        (self.log_mask | self.perf_mask | self.memory_mask | self.data_mask | self.call_mask) != 0u64
+
+# @allow(primitive_api): fast inline bit predicate returns bool for zero-allocation hot-path checks
+pub fn fast_mask_bit_enabled_v1(masks: CodeObjectEventMaskSetV1, domain: ObserverEventDomainV1, event_bit: u32) -> bool:
+    masks.is_bit_enabled(domain, event_bit)
+
+# @allow(primitive_api): ObserverEventMaskTableV1 methods expose u64 epochs, u32 event bits, and i64 capacities
+impl ObserverEventMaskTableV1:
+    static fn create(max_objects: i64) -> Result<ObserverEventMaskTableV1, TraceFailureV1>:
+        if max_objects <= 0 or max_objects > EVENT_MASKS_MAX_OBJECTS_V1:
+            return Err(TraceFailureV1.InvalidArgument)
+        Ok(ObserverEventMaskTableV1(epoch: 1u64, max_objects: max_objects, entries: []))
+
+    fn current_epoch() -> u64:
+        self.epoch
+
+    fn object_count() -> i64:
+        self.entries.len()
+
+    me register_object(code_object: CodeObjectIdV1, masks: CodeObjectEventMaskSetV1, expected_epoch: u64) -> Result<u64, TraceFailureV1>:
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return Err(TraceFailureV1.InvalidHandle)
+        if not _code_object_valid_v1(code_object):
+            return Err(TraceFailureV1.InvalidArgument)
+        if _find_object_index_v1(self.entries, code_object) >= 0:
+            return Err(TraceFailureV1.Busy)
+        if self.entries.len() >= self.max_objects:
+            return Err(TraceFailureV1.ResourceExhausted)
+        if self.epoch == EVENT_MASK_EPOCH_MAX_V1:
+            return Err(TraceFailureV1.ResourceExhausted)
+        val next_epoch = self.epoch + 1u64
+        var next_entries = self.entries
+        next_entries.push(CodeObjectMaskEntryV1(code_object: code_object, masks: masks, bound_epoch: next_epoch))
+        self.entries = _sort_mask_entries_v1(next_entries)
+        self.epoch = next_epoch
+        Ok(next_epoch)
+
+    me swap_masks(code_object: CodeObjectIdV1, next_masks: CodeObjectEventMaskSetV1, expected_epoch: u64) -> Result<MaskSwapReceiptV1, TraceFailureV1>:
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return Err(TraceFailureV1.InvalidHandle)
+        if not _code_object_valid_v1(code_object):
+            return Err(TraceFailureV1.InvalidArgument)
+        val idx = _find_object_index_v1(self.entries, code_object)
+        if idx < 0:
+            return Err(TraceFailureV1.InvalidMap)
+        if self.epoch == EVENT_MASK_EPOCH_MAX_V1:
+            return Err(TraceFailureV1.ResourceExhausted)
+        val prev_epoch = self.epoch
+        val next_epoch = prev_epoch + 1u64
+        val prev_masks = self.entries[idx].masks
+        self.entries[idx] = CodeObjectMaskEntryV1(code_object: code_object, masks: next_masks, bound_epoch: next_epoch)
+        self.epoch = next_epoch
+        Ok(MaskSwapReceiptV1(code_object: code_object, previous_masks: prev_masks, new_masks: next_masks, previous_epoch: prev_epoch, new_epoch: next_epoch))
+
+    me swap_domain_mask(code_object: CodeObjectIdV1, domain: ObserverEventDomainV1, next_mask: u64, expected_epoch: u64) -> Result<MaskSwapReceiptV1, TraceFailureV1>:
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return Err(TraceFailureV1.InvalidHandle)
+        if not _code_object_valid_v1(code_object):
+            return Err(TraceFailureV1.InvalidArgument)
+        val idx = _find_object_index_v1(self.entries, code_object)
+        if idx < 0:
+            return Err(TraceFailureV1.InvalidMap)
+        val updated = _set_domain_mask_v1(self.entries[idx].masks, domain, next_mask)
+        self.swap_masks(code_object, updated, expected_epoch)
+
+    me swap_table(next_entries: [CodeObjectMaskEntryV1], expected_epoch: u64) -> Result<u64, TraceFailureV1>:
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return Err(TraceFailureV1.InvalidHandle)
+        if next_entries.len() > self.max_objects:
+            return Err(TraceFailureV1.ResourceExhausted)
+        if self.epoch == EVENT_MASK_EPOCH_MAX_V1:
+            return Err(TraceFailureV1.ResourceExhausted)
+        for item in next_entries:
+            if not _code_object_valid_v1(item.code_object):
+                return Err(TraceFailureV1.InvalidArgument)
+        val sorted = _sort_mask_entries_v1(next_entries)
+        var i = 1
+        while i < sorted.len():
+            if _code_object_cmp_v1(sorted[i - 1].code_object, sorted[i].code_object) == 0:
+                return Err(TraceFailureV1.Busy)
+            i = i + 1
+        val next_epoch = self.epoch + 1u64
+        var rebound: [CodeObjectMaskEntryV1] = []
+        for item in sorted:
+            rebound.push(CodeObjectMaskEntryV1(code_object: item.code_object, masks: item.masks, bound_epoch: next_epoch))
+        self.entries = rebound
+        self.epoch = next_epoch
+        Ok(next_epoch)
+
+    fn lookup_masks(code_object: CodeObjectIdV1, expected_epoch: u64) -> Result<CodeObjectMaskEntryV1, TraceFailureV1>:
+        if not _code_object_valid_v1(code_object):
+            return Err(TraceFailureV1.InvalidArgument)
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return Err(TraceFailureV1.InvalidHandle)
+        val idx = _find_object_index_v1(self.entries, code_object)
+        if idx < 0:
+            return Err(TraceFailureV1.InvalidMap)
+        Ok(self.entries[idx])
+
+    fn is_event_enabled(code_object: CodeObjectIdV1, domain: ObserverEventDomainV1, event_bit: u32, expected_epoch: u64) -> Result<bool, TraceFailureV1>:
+        if event_bit >= EVENT_MASK_MAX_BIT_V1:
+            return Err(TraceFailureV1.InvalidArgument)
+        val entry = self.lookup_masks(code_object, expected_epoch)?
+        Ok(entry.masks.is_bit_enabled(domain, event_bit))
+
+    fn is_mask_enabled(code_object: CodeObjectIdV1, domain: ObserverEventDomainV1, required_mask: u64, expected_epoch: u64) -> Result<bool, TraceFailureV1>:
+        if required_mask == 0u64:
+            return Err(TraceFailureV1.InvalidArgument)
+        val entry = self.lookup_masks(code_object, expected_epoch)?
+        Ok(entry.masks.is_any_mask_enabled(domain, required_mask))
+
+    fn is_event_enabled_fast(code_object: CodeObjectIdV1, domain: ObserverEventDomainV1, event_bit: u32, expected_epoch: u64) -> bool:
+        if expected_epoch == 0u64 or expected_epoch != self.epoch:
+            return false
+        if event_bit >= EVENT_MASK_MAX_BIT_V1 or not _code_object_valid_v1(code_object):
+            return false
+        val idx = _find_object_index_v1(self.entries, code_object)
+        if idx < 0:
+            return false
+        self.entries[idx].masks.is_bit_enabled(domain, event_bit)
+
+    fn to_sdn() -> text:
+        observer_event_masks_to_sdn(self)
+
+pub fn observer_event_masks_to_sdn(table: ObserverEventMaskTableV1) -> text:
+    val sorted = _sort_mask_entries_v1(table.entries)
+    var out = "observer_event_masks:\n" +
+        "  schema: " + EVENT_MASKS_SCHEMA_V1.to_string() + "\n" +
+        "  epoch: " + table.epoch.to_string() + "\n" +
+        "  max_objects: " + table.max_objects.to_string() + "\n" +
+        "  object_count: " + sorted.len().to_string() + "\n" +
+        "  objects:\n"
+    for entry in sorted:
+        out = out +
+            "    - backend: " + mask_backend_kind_name_v1(entry.code_object.backend) + "\n" +
+            "      module_instance: " + entry.code_object.module_instance.to_string() + "\n" +
+            "      object_id: " + entry.code_object.object_id.to_string() + "\n" +
+            "      log_mask: " + entry.masks.log_mask.to_string() + "\n" +
+            "      perf_mask: " + entry.masks.perf_mask.to_string() + "\n" +
+            "      memory_mask: " + entry.masks.memory_mask.to_string() + "\n" +
+            "      data_mask: " + entry.masks.data_mask.to_string() + "\n" +
+            "      call_mask: " + entry.masks.call_mask.to_string() + "\n" +
+            "      bound_epoch: " + entry.bound_epoch.to_string() + "\n"
+    out

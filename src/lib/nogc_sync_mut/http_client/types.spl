@@ -1,0 +1,147 @@
+@allow(unnamed_duplicate_typed_args) # reason: positional API -- arg order is conventional
+# HTTP Client Type Definitions and Constants
+
+use nogc_sync_mut.http.url.{url_encode, url_decode}
+# Absolute URL parsing lives in http/url (unit net); re-exported so every
+# existing `http_client.types` importer keeps working.
+use nogc_sync_mut.http.url.{UrlParts, parse_url, url_default_port, url_is_special}
+export use nogc_sync_mut.http.url.{UrlParts, parse_url, url_default_port, url_is_special}
+
+pub val HTTP_VERSION = "HTTP/1.1"
+val METHOD_GET = "GET"
+val METHOD_POST = "POST"
+val METHOD_PUT = "PUT"
+val METHOD_DELETE = "DELETE"
+val METHOD_PATCH = "PATCH"
+val METHOD_HEAD = "HEAD"
+val METHOD_OPTIONS = "OPTIONS"
+val CONTENT_TYPE_JSON = "application/json"
+val CONTENT_TYPE_FORM = "application/x-www-form-urlencoded"
+val CONTENT_TYPE_MULTIPART = "multipart/form-data"
+val CONTENT_TYPE_TEXT = "text/plain"
+val CONTENT_TYPE_HTML = "text/html"
+val CONTENT_TYPE_XML = "application/xml"
+val CONTENT_TYPE_OCTET_STREAM = "application/octet-stream"
+val STATUS_OK = 200
+val STATUS_CREATED = 201
+val STATUS_ACCEPTED = 202
+val STATUS_NO_CONTENT = 204
+val STATUS_MOVED_PERMANENTLY = 301
+val STATUS_FOUND = 302
+val STATUS_SEE_OTHER = 303
+val STATUS_NOT_MODIFIED = 304
+val STATUS_TEMPORARY_REDIRECT = 307
+val STATUS_PERMANENT_REDIRECT = 308
+val STATUS_BAD_REQUEST = 400
+val STATUS_UNAUTHORIZED = 401
+val STATUS_FORBIDDEN = 403
+val STATUS_NOT_FOUND = 404
+val STATUS_METHOD_NOT_ALLOWED = 405
+val STATUS_CONFLICT = 409
+val STATUS_INTERNAL_SERVER_ERROR = 500
+val STATUS_NOT_IMPLEMENTED = 501
+val STATUS_BAD_GATEWAY = 502
+val STATUS_SERVICE_UNAVAILABLE = 503
+val USER_AGENT_DEFAULT = "SimpleHTTP/1.0"
+val ACCEPT_DEFAULT = "*/*"
+
+fn url_encode_component(component: text) -> text:
+    url_encode(text: component)
+
+fn url_decode_component(component: text) -> text:
+    url_decode(component)
+
+fn build_url(scheme: text, host: text, port: i64, path: text, query: text, fragment: text) -> text:
+    val default_port = url_default_port(scheme)
+    val port_part = if port != default_port and port != 0: ":" + port.to_string() else: ""
+    val query_part = if query.byte_len() > 0: "?" + query else: ""
+    val frag_part = if fragment.byte_len() > 0: "#" + fragment else: ""
+    "{scheme}://{host}{port_part}{path}{query_part}{frag_part}"
+
+fn url_join(base: text, relative: text) -> Option<text>:
+    """Resolve `relative` against `base`. `None` when `base` is unparseable."""
+    val rel_abs = parse_url(relative)
+    if rel_abs.?:
+        return Some(relative)
+    val parsed = parse_url(base)
+    if not parsed.?:
+        return None
+    val b = parsed!
+    if b.opaque:
+        return None
+    var new_path = relative
+    if not relative.starts_with("/"):
+        val last_slash = b.path.last_index_of("/")
+        if last_slash >= 0:
+            new_path = b.path.substring(0, last_slash + 1) + relative
+        else:
+            new_path = "/" + relative
+    Some(build_url(scheme: b.scheme, host: b.host, port: b.port, path: new_path, query: "", fragment: ""))
+
+fn parse_query_string(query: text) -> list:
+    var params = []
+    if query.byte_len() == 0:
+        return params
+    var pairs = query.split("&")
+    var i = 0
+    while i < pairs.len():
+        var pair = pairs[i]
+        var eq_pos = pair.index_of("=")
+        if eq_pos >= 0:
+            var key = pair.substring(0, eq_pos)
+            var value = pair.substring(eq_pos + 1, pair.byte_len())
+            key = url_decode(key)
+            value = url_decode(value)
+            params.push((key, value))
+        else:
+            var key = url_decode(pair)
+            params.push((key, ""))
+        i = i + 1
+    params
+
+fn build_query_string(params: list) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < params.len():
+        var param = params[i]
+        val key: text = "{param.0}"
+        val value: text = "{param.1}"
+        val encoded_key = url_encode(text: key)
+        val entry = if value.byte_len() > 0: encoded_key + "=" + url_encode(text: value) else: encoded_key
+        parts.push(entry)
+        i = i + 1
+    parts.join("&")
+
+fn add_query_param(url: text, key: text, value: text) -> Option<text>:
+    """Append a query parameter. `None` when `url` is not a parseable URL."""
+    val parsed = parse_url(url)
+    if not parsed.?:
+        return None
+    val u = parsed!
+    if u.opaque:
+        return None
+    var params = parse_query_string(u.query)
+    params.push((key, value))
+    val new_query = build_query_string(params)
+    Some(build_url(scheme: u.scheme, host: u.host, port: u.port, path: u.path,
+                   query: new_query, fragment: u.fragment))
+
+fn remove_query_param(url: text, key: text) -> Option<text>:
+    """Drop a query parameter. `None` when `url` is not a parseable URL."""
+    val parsed = parse_url(url)
+    if not parsed.?:
+        return None
+    val u = parsed!
+    if u.opaque:
+        return None
+    var params = parse_query_string(u.query)
+    var filtered = []
+    var i = 0
+    while i < params.len():
+        var param = params[i]
+        if param.0 != key:
+            filtered.push(param)
+        i = i + 1
+    val new_query = build_query_string(filtered)
+    Some(build_url(scheme: u.scheme, host: u.host, port: u.port, path: u.path,
+                   query: new_query, fragment: u.fragment))

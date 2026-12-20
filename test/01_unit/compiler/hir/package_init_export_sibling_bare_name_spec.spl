@@ -1,0 +1,98 @@
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_registry_index.{module_surface_same_source_path_v1, module_surface_path_under_dir_v1}
+
+# Regression: doc/08_tracking/bug/file_worker_closure_incomplete_init_export_bare_sibling_2026-12-13.md
+# A package `__init__.spl` export whose sibling file exists on disk must never
+# fall through to a same-named module in another directory. Paths are real repo
+# paths: src/lib/common/diagnostics/severity.spl exists, zz_init_export_probe.spl
+# does not.
+
+fn init_route_target(export_line: text, with_lib_sibling: bool, other_name: text, other_path: text, whole_item_alias: bool = false, lib_sibling_path: text = "src/lib/common/diagnostics/severity.spl") -> text:
+    val log = Logger(level: 0)
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    val init_src = export_line + "\n"
+    modules["lib.common.diagnostics.__init__"] = parse_full_frontend(init_src,
+        "src/lib/common/diagnostics/__init__.spl", "lib.common.diagnostics.__init__", log)
+    sources.push(SourceFile(path: "src/lib/common/diagnostics/__init__.spl",
+        content: init_src, module_name: "lib.common.diagnostics.__init__"))
+    val decl_src = "pub enum Severity:\n    Error\n"
+    if with_lib_sibling:
+        modules["lib.common.diagnostics.severity"] = parse_full_frontend(decl_src,
+            lib_sibling_path, "lib.common.diagnostics.severity", log)
+        sources.push(SourceFile(path: lib_sibling_path,
+            content: decl_src, module_name: "lib.common.diagnostics.severity"))
+    val other_ast = parse_full_frontend(decl_src, other_path, "compiler.common.diagnostics." + other_name, log)
+    modules["compiler.common.diagnostics." + other_name] = other_ast
+    if not with_lib_sibling:
+        modules[other_name] = other_ast    # bare alias row (two physical files cannot share it)
+    if whole_item_alias:
+        modules[other_name + ".Severity"] = other_ast    # registry row answering the whole dotted item
+    sources.push(SourceFile(path: other_path, content: decl_src,
+        module_name: "compiler.common.diagnostics." + other_name))
+    val reg = module_surfaces_from_modules(modules, sources).unwrap()
+    reg.surfaces[reg.index_by_name["lib.common.diagnostics.__init__"]].export_route_target_names[0]
+
+describe "package __init__ export routes to its own sibling":
+    it "routes to the physical lib sibling when it is registered":
+        expect(init_route_target("export severity.Severity", true, "severity",
+            "src/compiler/00.common/diagnostics/severity.spl")).to_equal("lib.common.diagnostics.severity")
+    it "never cross-wires to a same-named module in another directory when the sibling is unregistered":
+        expect(init_route_target("export severity.Severity", false, "severity",
+            "src/compiler/00.common/diagnostics/severity.spl")).to_equal("")
+    it "keeps the bare-name fallback for a genuine non-sibling export":
+        expect(init_route_target("export zz_init_export_probe.Severity", false, "zz_init_export_probe",
+            "src/compiler/00.common/diagnostics/zz_init_export_probe.spl")).to_equal("zz_init_export_probe")
+    it "rejects a whole-item registry row that leaves the package directory (3dbbef6 trace)":
+        expect(init_route_target("export severity.Severity", false, "severity",
+            "src/compiler/00.common/diagnostics/severity.spl", true)).to_equal("")
+    it "accepts the true sibling registered under the SCV snapshot root (root-relative compare)":
+        expect(init_route_target("export severity.Severity", true, "severity",
+            "src/compiler/00.common/diagnostics/severity.spl", false,
+            "build/scv/snapshots/scv-revision-v2-0a/src/lib/common/diagnostics/severity.spl")).to_equal("lib.common.diagnostics.severity")
+    it "rejects a foreign same-named module registered under a snapshot root":
+        expect(init_route_target("export severity.Severity", false, "severity",
+            "build/scv/snapshots/scv-revision-v2-0a/src/compiler/00.common/diagnostics/severity.spl")).to_equal("")
+
+val ck = "/w/simple"
+val snap = "/w/simple/build/scv/snapshots/scv-revision-v2-01"
+
+describe "root-relative sibling path comparison (absolute paths)":
+    it "matches a checkout path with the same file in that checkout's snapshot":
+        expect(module_surface_same_source_path_v1(ck + "/src/lib/common/diagnostics/severity.spl",
+            snap + "/src/lib/common/diagnostics/severity.spl")).to_equal(true)
+        expect(module_surface_path_under_dir_v1(snap + "/src/lib/common/diagnostics/severity.spl",
+            ck + "/src/lib/common/diagnostics")).to_equal(true)
+    it "rejects a snapshot of a different checkout":
+        expect(module_surface_same_source_path_v1(ck + "/src/lib/common/diagnostics/severity.spl",
+            "/other/simple/build/scv/snapshots/scv-revision-v2-01/src/lib/common/diagnostics/severity.spl")).to_equal(false)
+    it "rejects two different snapshot revisions":
+        expect(module_surface_same_source_path_v1(snap + "/src/lib/common/diagnostics/severity.spl",
+            "/w/simple/build/scv/snapshots/scv-revision-v2-09/src/lib/common/diagnostics/severity.spl")).to_equal(false)
+        expect(module_surface_path_under_dir_v1("/w/simple/build/scv/snapshots/scv-revision-v2-09/src/lib/common/diagnostics/severity.spl",
+            snap + "/src/lib/common/diagnostics")).to_equal(false)
+    it "rejects snapshots of different checkouts even at the same revision":
+        expect(module_surface_same_source_path_v1("/a/build/scv/snapshots/scv-revision-v2-1/src/lib/common/diagnostics/severity.spl",
+            "/b/build/scv/snapshots/scv-revision-v2-1/src/lib/common/diagnostics/severity.spl")).to_equal(false)
+    it "rejects a same-named file in another directory of the same snapshot":
+        expect(module_surface_same_source_path_v1(ck + "/src/lib/common/diagnostics/severity.spl",
+            snap + "/src/compiler/00.common/diagnostics/severity.spl")).to_equal(false)
+        expect(module_surface_path_under_dir_v1(snap + "/src/compiler/00.common/diagnostics/severity.spl",
+            ck + "/src/lib/common/diagnostics")).to_equal(false)
+    it "fails closed for a bare scv-revision root against a checkout path":
+        expect(module_surface_same_source_path_v1(ck + "/src/lib/common/diagnostics/severity.spl",
+            "/tmp/scv-revision-v2-01/src/lib/common/diagnostics/severity.spl")).to_equal(false)
+    it "matches a checkout path with its own build/scv_snapshots snapshot":
+        expect(module_surface_same_source_path_v1(ck + "/src/lib/common/diagnostics/severity.spl",
+            ck + "/build/scv_snapshots/scv-revision-v2-01/src/lib/common/diagnostics/severity.spl")).to_equal(true)
+    it "rejects a checkout whose root is only a string prefix of the snapshot's checkout":
+        expect(module_surface_same_source_path_v1(ck + "/src/lib/common/diagnostics/severity.spl",
+            "/w/simple2/build/scv/snapshots/scv-revision-v2-01/src/lib/common/diagnostics/severity.spl")).to_equal(false)
+    it "rejects a snapshot file as under a directory of a different checkout":
+        expect(module_surface_path_under_dir_v1("/other/simple/build/scv/snapshots/scv-revision-v2-01/src/lib/common/diagnostics/severity.spl",
+            ck + "/src/lib/common/diagnostics")).to_equal(false)

@@ -1,0 +1,260 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+"""
+# Lent and factory-built instances are released correctly on the Cranelift JIT lane (todo 611, slice 2)
+
+`object_lend_factory_release_spec.spl` pins the MIR shape. This spec runs the
+generated code on the kernel-facing Cranelift JIT lane. `main` returns a
+checksum, so releasing a live instance, or corrupting a kept one, changes the
+value.
+
+The fixture churns six short-lived instances per iteration (a lent literal,
+three factory results, a lent struct literal, an early-return factory result)
+while eight other instances stay alive across the churn and are read after it:
+instances returned, boxed or mutated by a keeping callee. Loops with
+`continue`, `break` and a nested `break` release on every exit edge.
+
+Environment:
+- `OBJ_RELEASE_CHURN` overrides the iteration count; `OBJ_RELEASE_OFF=1` lowers
+  without the release. Both exist for RSS measurements.
+- `OBJ_RELEASE_CONTROL=1` runs the positive control: every `rt_free` of `main`
+  is doubled in the MIR and the module is executed. The process is expected to
+  die (`SIMPLE_MEM_HARDEN=1` reports the double free). It shows that the
+  memory-safety knobs see a bad free of an instance block on this lane.
+"""
+
+# @tag: unit, compiler, backend, jit, memory
+
+use std.spec.*
+use std.io_runtime.{env_get}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use compiler.backend.static_jit_lane.{installed_k1_jit_lane_name_v1, k1_jit_lane_run_modules_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, CompileResult}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+fn lend_exec_churn_count() -> i64:
+    val raw = env_get("OBJ_RELEASE_CHURN") ?? ""
+    if raw == "":
+        return 100000
+    raw.parse_int()
+
+fn lend_exec_source(n: i64) -> text:
+    "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\n    me bump():\n        self.x = self.x + 1\n\nstruct Sv:\n    a: i64\n    b: i64\n\nclass Box:\n    var held: Pt\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn take_sv(s: Sv) -> i64:\n    s.a + s.b\n\nfn make(v: i64) -> Pt:\n    Pt(x: v, y: 2)\n\nfn make_local(v: i64) -> Pt:\n    val p = Pt(x: v, y: 3)\n    p.x = p.x + 1\n    p\n\nfn make_ret(v: i64) -> Pt:\n    if v > 5:\n        return Pt(x: v, y: 4)\n    Pt(x: 0, y: 4)\n\nfn make_sv(v: i64) -> Sv:\n    Sv(a: v, b: 5)\n\nfn keep_ret(p: Pt) -> Pt:\n    p\n\nfn keep_box(p: Pt) -> Box:\n    Box(held: p)\n\nfn keep_me(p: Pt) -> i64:\n    p.bump()\n    p.x\n\nvar G_SEEN = 0\n\nfn defer_read(n: i64) -> i64:\n    val p = make(n)\n    defer:\n        G_SEEN = G_SEEN + take(p)\n    if n > 3:\n        return p.x\n    p.y\n\nfn churn(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val a = Pt(x: i, y: 1)\n        val b = make(i)\n        val c = make_local(i)\n        val s = make_sv(i)\n        val d = Sv(a: i, b: 7)\n        val e = make_ret(i)\n        total = total + take(a) + b.x + b.y + take(c) + s.a + s.b + take_sv(d) + e.y\n        i = i + 1\n    total\n\nfn skip(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        i = i + 1\n        val p = make(i)\n        if i % 2 == 0:\n            continue\n        if i > 50:\n            break\n        total = total + take(p)\n    total\n\nfn nested(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val outer = Pt(x: i, y: 1)\n        var j = 0\n        while j < 3:\n            val inner = make(j)\n            if j == 1:\n                break\n            total = total + take(inner)\n            j = j + 1\n        total = total + outer.x + outer.y\n        i = i + 1\n    total\n\nfn for_range_edges(n: i64) -> i64:\n    val outer = Pt(x: 100, y: 1)\n    var total = 0\n    for i in 0..n:\n        val p = make(i)\n        if i % 2 == 0:\n            continue\n        if i > 6:\n            break\n        total = total + take(p)\n    total + outer.x\n\nfn loop_form_edges(n: i64) -> i64:\n    val outer = Pt(x: 300, y: 1)\n    var total = 0\n    var i = 0\n    loop:\n        i = i + 1\n        val p = make(i)\n        if i % 2 == 0:\n            continue\n        if i > 6:\n            break\n        total = total + take(p)\n    total + outer.x\n\nfn kept(n: i64) -> i64:\n    val p = Pt(x: 11, y: 22)\n    val q = keep_ret(p)\n    val r = Pt(x: 33, y: 44)\n    val bx = keep_box(r)\n    val f = make(55)\n    val g = keep_ret(f)\n    val h = make(60)\n    val hb = keep_box(h)\n    val m = make(70)\n    val mv = keep_me(m)\n    val mid = churn(n)\n    mid + q.x + q.y + bx.held.x + bx.held.y + g.x + g.y + p.sum() + hb.held.x + h.x + mv + m.sum()\n\nfn main() -> i64:\n    val keep = Pt(x: 7, y: 9)\n    val lent = make(100)\n    val total = kept({n})\n    val d1 = defer_read(1)\n    val d2 = defer_read(9)\n    total + d1 + d2 + G_SEEN + skip(1000) + nested(100) + for_range_edges(10) + loop_form_edges(10) + keep.x + keep.y + take(lent)\n"
+
+fn lend_exec_expected(n: i64) -> i64:
+    # churn, per iteration: (i + 1) + (i + 2) + (i + 4) + (i + 5) + (i + 7) + 4
+    val churn = 5 * (n * (n - 1) / 2) + 23 * n
+    # kept: q 33, bx.held 77, g 57, p.sum 33, hb.held.x 60, h.x 60, mv 71, m.sum 73 = 464
+    # skip(1000) = 675, nested(100) = 5250, keep = 16, take(lent) = 102
+    # defer_read(1) = 2, defer_read(9) = 9, G_SEEN = 3 + 11
+    # for_range_edges 115, loop_form_edges 315 (15 + outer.x each)
+    churn + 464 + 675 + 5250 + 16 + 102 + 25 + 430
+
+# Fatal MIR lowering errors of every fixture lowered so far (must stay empty:
+# the todo 611 proof re-checks report through `error_fatal`).
+var _LEND_EXEC_FATALS = ""
+
+fn lend_exec_lower(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _LEND_EXEC_FATALS = _LEND_EXEC_FATALS + lowering_error.message + "; "
+    lowered
+
+fn lend_exec_is_rt_free(inst: MirInst) -> bool:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                    name == "rt_free"
+                case _: false
+        case _: false
+
+fn lend_exec_rt_free_calls(mir: MirModule) -> i64:
+    var count = 0
+    for function in mir.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                if lend_exec_is_rt_free(inst):
+                    count = count + 1
+    count
+
+fn lend_exec_is_main(name: text) -> bool:
+    name == "main" or name.ends_with(".main") or name.ends_with("__main")
+
+fn lend_exec_double_free_main(mir: MirModule) -> MirModule:
+    """Positive control: repeat every rt_free call of `main`."""
+    var out = mir
+    for key in mir.functions.keys():
+        var function = mir.functions[key]
+        if lend_exec_is_main(function.name):
+            var blocks: [MirBlock] = []
+            for block in function.blocks:
+                var patched = block
+                var insts: [MirInst] = []
+                for inst in block.instructions:
+                    insts = insts.push(inst)
+                    if lend_exec_is_rt_free(inst):
+                        insts = insts.push(inst)
+                patched.instructions = insts
+                blocks = blocks.push(patched)
+            function.blocks = blocks
+            out.functions[key] = function
+    out
+
+# ---- overlap with the returned-struct passes (fc803dcbe3e, #13941 twin) -----
+# `free_returned_structs` also frees values passed to callees: a fresh struct
+# call-argument temporary after a copying callee. The driver never enables both
+# opt-ins (AOT LLVM vs. the Cranelift JIT lane), but the two analyses share the
+# frames and the direct call arm, so the three shapes where they could meet are
+# executed here with BOTH on: no value may be freed twice.
+
+fn overlap_source(n: i64) -> text:
+    "struct Sv:\n    a: i64\n    b: i64\n\nfn helper(x: i64) -> i64:\n    x + 1\n\nfn make_sv(v: i64) -> Sv:\n    Sv(a: v, b: 5)\n\nfn reader(s: Sv) -> i64:\n    helper(s.a) + s.b\n\nfn lend_named(i: i64) -> i64:\n    val named = Sv(a: i, b: 1)\n    reader(named)\n\nfn temp_copy(i: i64) -> i64:\n    reader(make_sv(i))\n\nfn factory_arg(i: i64) -> i64:\n    val built = make_sv(i)\n    reader(built)\n\nfn overlap(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        total = total + lend_named(i) + temp_copy(i) + factory_arg(i)\n        i = i + 1\n    total\n\nfn main() -> i64:\n    val keep = Sv(a: 7, b: 9)\n    val total = overlap({n})\n    total + keep.a + keep.b\n"
+
+fn overlap_expected(n: i64) -> i64:
+    # per i: lend_named (i + 1) + 1, temp_copy (i + 1) + 5, factory_arg (i + 1) + 5; keep = 16
+    3 * (n * (n - 1) / 2) + 14 * n + 16
+
+fn overlap_lower(src: text, literal_objects: bool, returned_structs: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = literal_objects
+    mir_lowering.free_returned_structs = returned_structs
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _LEND_EXEC_FATALS = _LEND_EXEC_FATALS + lowering_error.message + "; "
+    lowered
+
+fn overlap_frees_in(mir: MirModule, wanted: text) -> i64:
+    """Calls to rt_free in the named function; -1 when the function is missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == wanted or function.name.ends_with(".{wanted}") or function.name.ends_with("__{wanted}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    if lend_exec_is_rt_free(inst):
+                        count = count + 1
+    count
+
+fn lend_exec_verdict(result: CompileResult) -> text:
+    match result:
+        case Success(value): "success:{value ?? "<nil>"}"
+        case CodegenError(message): "codegen-error:{message}"
+        case RuntimeError(message): "runtime-error:{message}"
+        case _: "other"
+
+describe "lent and factory-built object release on the Cranelift JIT lane":
+
+    it "computes the checksum with the release on":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        expect(installed_k1_jit_lane_name_v1()).to_equal("cranelift")
+        val n = lend_exec_churn_count()
+        val enabled = (env_get("OBJ_RELEASE_OFF") ?? "") != "1"
+        val mir = lend_exec_lower(lend_exec_source(n), enabled)
+        expect(_LEND_EXEC_FATALS).to_equal("")
+        if enabled:
+            # churn 6; skip 3 (continue, break, fall-through); nested 3 (inner
+            # break and fall-through, outer fall-through); kept 2 (the Boxes that
+            # keep_box built); main 2 (keep, lent); defer_read 2 (return edge
+            # and fall-through, both after the replayed deferred body)
+            # for range and loop: 4 each (continue, break, fall-through,
+            # and the outer local read after the loop). An array literal
+            # does not run on this lane; `for` over an array is MIR-shape only.
+            # slice 3: `m` of `kept` (lent to keep_me, then a receiver) is
+            # released too: 27.
+            expect(lend_exec_rt_free_calls(mir)).to_equal(27)
+        else:
+            expect(lend_exec_rt_free_calls(mir)).to_equal(0)
+        expect(lend_exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{lend_exec_expected(n)}")
+
+    it "computes the same checksum with the release off":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val mir = lend_exec_lower(lend_exec_source(1000), false)
+        expect(lend_exec_rt_free_calls(mir)).to_equal(0)
+        expect(lend_exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{lend_exec_expected(1000)}")
+
+    it "positive control: doubling the frees of main is built, and executed only on request":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val mir = lend_exec_lower(lend_exec_source(10), true)
+        val doubled = lend_exec_double_free_main(mir)
+        expect(lend_exec_rt_free_calls(doubled)).to_equal(lend_exec_rt_free_calls(mir) + 2)
+        if (env_get("OBJ_RELEASE_CONTROL") ?? "") == "1":
+            # Expected to abort the process: a double free of an instance block.
+            print "CONTROL: executing doubled rt_free"
+            val verdict = lend_exec_verdict(k1_jit_lane_run_modules_v1([doubled]))
+            print "CONTROL: survived with {verdict}"
+            expect(verdict).to_equal("control must not survive")
+
+describe "no value is freed by both the lend release and the returned-struct passes":
+
+    it "a named local that is lent is freed once, by the lend release":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val both = overlap_lower(overlap_source(20000), true, true)
+        val jit_only = overlap_lower(overlap_source(20000), true, false)
+        expect(_LEND_EXEC_FATALS).to_equal("")
+        expect(overlap_frees_in(both, "lend_named")).to_equal(1)
+        expect(overlap_frees_in(jit_only, "lend_named")).to_equal(1)
+        expect(lend_exec_verdict(k1_jit_lane_run_modules_v1([both]))).to_equal("success:{overlap_expected(20000)}")
+
+    it "a fresh temporary passed to a copying callee is freed once, by the argument-temporary pass":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val both = overlap_lower(overlap_source(20000), true, true)
+        val jit_only = overlap_lower(overlap_source(20000), true, false)
+        val aot_only = overlap_lower(overlap_source(20000), false, true)
+        expect(_LEND_EXEC_FATALS).to_equal("")
+        # slice 4: the JIT temporary pass also frees unbound temporaries (`jit_only`
+        # == 1), while `both` consumes the temp mark so the argument-temporary pass
+        # and the object-temporary pass never free it twice (`both` == 1).
+        expect(overlap_frees_in(jit_only, "temp_copy")).to_equal(1)
+        expect(overlap_frees_in(aot_only, "temp_copy")).to_equal(1)
+        expect(overlap_frees_in(both, "temp_copy")).to_equal(1)
+        expect(lend_exec_verdict(k1_jit_lane_run_modules_v1([jit_only]))).to_equal("success:{overlap_expected(20000)}")
+
+    it "a factory result passed as an argument is freed at most once":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val both = overlap_lower(overlap_source(20000), true, true)
+        val jit_only = overlap_lower(overlap_source(20000), true, false)
+        val aot_only = overlap_lower(overlap_source(20000), false, true)
+        expect(_LEND_EXEC_FATALS).to_equal("")
+        # JIT lane: the lend release frees the bound result. With the
+        # returned-struct pass on, that pass owns `val built = make_sv(..)`
+        # and keeps it (a bare argument is an escape there); the lend
+        # release stands down for a binding the other pass claims.
+        expect(overlap_frees_in(jit_only, "factory_arg")).to_equal(1)
+        expect(overlap_frees_in(aot_only, "factory_arg")).to_equal(0)
+        expect(overlap_frees_in(both, "factory_arg")).to_equal(0)
+        expect(lend_exec_verdict(k1_jit_lane_run_modules_v1([aot_only]))).to_equal("success:{overlap_expected(20000)}")

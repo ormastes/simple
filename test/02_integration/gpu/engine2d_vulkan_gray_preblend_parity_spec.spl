@@ -1,0 +1,145 @@
+"""
+Vulkan gray glyphs must take Skia's A8 preblend, byte-identical to cpu_simd.
+
+PR #14174 ran gray glyph coverage through `engine2d_gray_preblend` (Skia's
+SkMaskGamma G table, chosen by a 3-bit luminance bucket of the text colour)
+on the CPU composites only. The Vulkan packed font kernel
+(`shaders/font_atlas_batch.comp`) kept the bare coverage, so 64 device px
+gray text drew every anti-aliased edge lighter than cpu_simd: white on dark
+by 10-15 levels, dark on light by a few. The owner rule is that the Vulkan
+output stays byte-identical to cpu_simd.
+
+Needs a real Vulkan device and FAILS (never skips) on a CPU fallback, which
+would trivially match its own oracle: every Vulkan draw must report the
+`vulkan` font target.
+"""
+
+"""
+Traceability: REQ-WEB-GRAY-GLYPH-A8-PREBLEND-K4-001 - gray glyph coverage takes Skia's luminance-selected A8 preblend on every backend.
+"""
+# @tag: integration, gpu, vulkan, text
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+
+val FONT_PATH: text = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+val FRAME_W: i32 = 720
+val FRAME_H: i32 = 96
+val LINE: text = "Exercise controls 0123"
+
+# 16 CSS px at device scale 4: 64 device px, above the LCD cutoff, so gray.
+fn paint(backend: text, bg: u32, fg: u32, preblend: bool) -> [u32]:
+    var eng = Engine2D.create_with_backend_fast(FRAME_W, FRAME_H, backend)
+    expect(eng.backend_name()).to_equal(backend)
+    expect(eng.load_font_bytes(FONT_PATH, file_read_bytes(FONT_PATH))).to_equal(true)
+    eng.clear(bg)
+    eng.set_gray_preblend(preblend)
+    val advances = eng.fonts().measure_text_advances(LINE, 64)
+    expect(eng.draw_text_with_advances(8, 72, LINE, advances, fg, 64)).to_equal(true)
+    if backend == "vulkan":
+        expect(eng.last_font_execution_target).to_equal("vulkan")
+    val pixels = eng.read_pixels()
+    if backend == "vulkan":
+        expect_device_kernel(eng)
+    eng.shutdown()
+    pixels
+
+# After the readback: the batch ran the pinned kernel and the lane was not
+# poisoned back to a host copy.
+fn expect_device_kernel(eng: Engine2D):
+    expect(eng.vulkan_font_poisoned()).to_equal(false)
+    var mode = ""
+    if val Some(ev) = eng.last_vulkan_font_evidence:
+        mode = ev.artifact_mode
+    expect(mode).to_equal("precompiled-spirv")
+
+# One frame, two draws: 16 px LCD text and 64 px gray text (LCD trailer and
+# gray tables in the same packed layout), or the gray preblend off for the
+# first draw (a shadow mask) and back on for the second. Over a translucent
+# `bg` the LCD gate fails and LCD quads take the gray branch.
+fn paint_two(backend: text, lcd: bool, first_preblend: bool, bg: u32 = 0xFF101828u32) -> [u32]:
+    var eng = Engine2D.create_with_backend_fast(FRAME_W, 130, backend)
+    expect(eng.backend_name()).to_equal(backend)
+    expect(eng.load_font_bytes(FONT_PATH, file_read_bytes(FONT_PATH))).to_equal(true)
+    eng.clear(bg)
+    eng.set_lcd_text(lcd)
+    eng.set_gray_preblend(first_preblend)
+    val small = if lcd: 16 else: 64
+    val adv_a = eng.fonts().measure_text_advances(LINE, small)
+    expect(eng.draw_text_with_advances(8, if lcd: 20 else: 60, LINE, adv_a, 0xFFE0E7FFu32, small)).to_equal(true)
+    if backend == "vulkan":
+        expect(eng.last_font_execution_target).to_equal("vulkan")
+    eng.set_gray_preblend(true)
+    val adv_b = eng.fonts().measure_text_advances(LINE, 64)
+    expect(eng.draw_text_with_advances(8, 118, LINE, adv_b, 0xFFFFFFFFu32, 64)).to_equal(true)
+    if backend == "vulkan":
+        expect(eng.last_font_execution_target).to_equal("vulkan")
+    val pixels = eng.read_pixels()
+    if backend == "vulkan":
+        expect_device_kernel(eng)
+    eng.shutdown()
+    pixels
+
+fn mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+# Anti-aliased edge pixels: neither the background nor the text colour.
+fn edge_pixels(pixels: [u32], bg: u32, fg: u32) -> i64:
+    var n: i64 = 0
+    for p in pixels:
+        if p != bg and p != fg:
+            n = n + 1
+    n
+
+describe "Vulkan gray glyph A8 preblend at 4x":
+    it "light text on a dark background matches cpu_simd":
+        val want = paint("cpu_simd", 0xFF000000u32, 0xFFFFFFFFu32, true)
+        val got = paint("vulkan", 0xFF000000u32, 0xFFFFFFFFu32, true)
+        expect(edge_pixels(want, 0xFF000000u32, 0xFFFFFFFFu32) > 0).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "white text on #4f46e5 matches cpu_simd":
+        val want = paint("cpu_simd", 0xFF4F46E5u32, 0xFFFFFFFFu32, true)
+        val got = paint("vulkan", 0xFF4F46E5u32, 0xFFFFFFFFu32, true)
+        expect(edge_pixels(want, 0xFF4F46E5u32, 0xFFFFFFFFu32) > 0).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "dark text on a light background matches cpu_simd":
+        val want = paint("cpu_simd", 0xFFFFFFFFu32, 0xFF172033u32, true)
+        val got = paint("vulkan", 0xFFFFFFFFu32, 0xFF172033u32, true)
+        expect(edge_pixels(want, 0xFFFFFFFFu32, 0xFF172033u32) > 0).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "the off switch keeps the bare coverage on both, still identical":
+        val want = paint("cpu_simd", 0xFF000000u32, 0xFFFFFFFFu32, false)
+        val got = paint("vulkan", 0xFF000000u32, 0xFFFFFFFFu32, false)
+        val lifted = paint("cpu_simd", 0xFF000000u32, 0xFFFFFFFFu32, true)
+        expect(mismatches(want, lifted) > 0).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "16 px LCD text and 64 px gray text in one frame match cpu_simd":
+        val want = paint_two("cpu_simd", true, true)
+        val got = paint_two("vulkan", true, true)
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "preblend off for one draw and back on for the next matches cpu_simd":
+        val want = paint_two("cpu_simd", false, false)
+        val got = paint_two("vulkan", false, false)
+        val all_on = paint_two("cpu_simd", false, true)
+        expect(mismatches(want, all_on) > 0).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "LCD text over a translucent background takes the preblended gray branch, matching cpu_simd":
+        val want = paint_two("cpu_simd", true, true, 0x80101828u32)
+        val got = paint_two("vulkan", true, true, 0x80101828u32)
+        val bare = paint_two("cpu_simd", true, false, 0x80101828u32)
+        expect(mismatches(want, bare) > 0).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)

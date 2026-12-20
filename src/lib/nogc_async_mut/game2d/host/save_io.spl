@@ -1,0 +1,79 @@
+# std.game2d.host.save_io — Transactional SaveSlot Backing I/O via FiberSchedV1
+#
+# Persists SaveState SDN payloads using atomic temp-file writes scheduled as
+# FIBER_WORK_IO_WRITE jobs on Carbon FiberSchedV1, enforcing monotonic Revisions
+# and preserving prior valid commits if an interrupted write aborts before rename.
+
+use std.common.game.units.{Revision}
+use std.common.game.errors.{SaveError}
+use std.common.game.save_slot.{SaveState, LoadOutcome, encode_save_state_sdn, decode_save_state_sdn}
+use std.common.task_runner.fiber_scheduler.{
+    FIBER_WORK_IO_WRITE,
+    fiber_lane_caps_carbon_default,
+    fiber_sched_new,
+    fiber_sched_with_lanes,
+    fiber_sched_submit_in_lane,
+    fiber_sched_admit,
+    fiber_sched_pick,
+    fiber_sched_complete,
+    fiber_step_done,
+    fiber_sched_carbon_receipt_sdn
+}
+use std.nogc_async_mut.io_runtime.{file_exists}
+use std.nogc_async_mut.io.file_ops.{file_read_text, file_atomic_write}
+
+class SaveSlot:
+    slot_path: text
+    last_committed_revision: i64
+    last_receipt_sdn: text
+
+    static fn open(slot_path: text) -> SaveSlot:
+        SaveSlot(
+            slot_path: slot_path,
+            last_committed_revision: 0,
+            last_receipt_sdn: ""
+        )
+
+    me load() -> Result<LoadOutcome, SaveError>:
+        if not file_exists(self.slot_path):
+            return Ok(LoadOutcome.NewGame)
+        val raw = file_read_text(self.slot_path) ?? ""
+        if raw.trim() == "":
+            return Err(SaveError.corrupt(self.slot_path, "empty save file"))
+        match decode_save_state_sdn(self.slot_path, raw):
+            case Err(e):
+                Err(e)
+            case Ok(st):
+                if st.revision.value > self.last_committed_revision:
+                    self.last_committed_revision = st.revision.value
+                Ok(LoadOutcome.Loaded(st))
+
+    me commit(state: SaveState) -> Result<text, SaveError>:
+        if state.revision.value <= self.last_committed_revision:
+            return Err(SaveError.stale_revision(self.slot_path, state.revision.value, self.last_committed_revision))
+        val encoded = encode_save_state_sdn(state)
+        var sched = fiber_sched_new([0], 1024 * 1024)
+        sched = fiber_sched_with_lanes(sched, fiber_lane_caps_carbon_default(1))
+        val payload_bytes = encoded.byte_len()
+        sched = fiber_sched_submit_in_lane(sched, payload_bytes, FIBER_WORK_IO_WRITE)
+        sched = fiber_sched_admit(sched)
+        val pick = fiber_sched_pick(sched, 0)
+        sched = pick.sched
+        if not file_atomic_write(self.slot_path, encoded):
+            return Err(SaveError.io_failed(self.slot_path, "atomic write failed"))
+        if pick.fiber >= 0:
+            sched = fiber_sched_complete(sched, 0, pick.fiber, fiber_step_done())
+        self.last_committed_revision = state.revision.value
+        self.last_receipt_sdn = fiber_sched_carbon_receipt_sdn(sched)
+        Ok(self.last_receipt_sdn)
+
+    me simulate_interrupted_write(temp_payload: text) -> Result<(), SaveError>:
+        val tmp_path = "{self.slot_path}.tmp"
+        if not file_atomic_write(tmp_path, temp_payload):
+            return Err(SaveError.io_failed(tmp_path, "failed writing temp staging file"))
+        Err(SaveError.io_failed(self.slot_path, "simulated crash before atomic rename; primary slot preserved"))
+
+    fn last_fiber_receipt_sdn() -> text:
+        self.last_receipt_sdn
+
+export SaveSlot

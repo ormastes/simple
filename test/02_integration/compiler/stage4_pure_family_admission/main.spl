@@ -1,0 +1,104 @@
+# Run in a private working directory. All data is synthetic and must never
+# authorize a link. This test covers the receipt reader, not object projection.
+use compiler.backend.stage4_pure_family_admission.{stage4_admit_pure_families_v1}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.io_runtime.{cwd, dir_create, dir_exists, dir_remove_all, env_set, file_read, file_write}
+
+val TEST_TARGET = "aarch64-unknown-linux-gnu"
+val TEST_REV = "0123456789abcdef0123456789abcdef01234567"
+
+fn fixture_row(root: text, family: text, archive_digest: text) -> text:
+    val lines = [
+        "schema: \"simple-stage4-pure-family/v1\"",
+        "family_id: \"{family}\"",
+        "owner: \"simple\"",
+        "abi_gen: \"v1-legacy-rt\"",
+        "target: \"{TEST_TARGET}\"",
+        "source_revision: \"{TEST_REV}\"",
+        "provider_archive: \"libvalues.a\"",
+        "archive_sha256: \"{archive_digest}\"",
+        "provenance: \"pure-simple-source\""
+    ]
+    val body = lines.join("\n") + "\n"
+    val digest = sha256_u8_hex(body.bytes())
+    assert(file_write(root + "/" + digest + ".sdn", body))
+    "    {family}, simple, v1-legacy-rt, libvalues.a, {digest}, none, none\n"
+
+fn pin_fixture(root: text, rows: text):
+    val header = [
+        "schema: \"simple-runtime-owner-policy/v1\"",
+        "abi_gen: \"v1-legacy-rt\"",
+        "default_owner: \"simple\"",
+        "",
+        "families |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|"
+    ]
+    val body = header.join("\n") + "\n" + rows
+    assert(file_write(root + "/policy.sdn", body))
+    assert(env_set("SIMPLE_STAGE4_PURE_POLICY_SHA256", sha256_u8_hex(body.bytes())))
+
+fn rejected(root: text, paths: [text]) -> bool:
+    val destination = root + "/snapshot"
+    val result = stage4_admit_pure_families_v1(TEST_TARGET, paths, destination)
+    result.is_err() and not dir_exists(destination)
+
+fn main() -> i64:
+    val root = cwd() + "/family-admission-test"
+    assert(not dir_exists(root) and dir_create(root, false))
+    assert(env_set("SIMPLE_RUNTIME_OWNER", "simple"))
+    assert(env_set("SIMPLE_RUNTIME_OWNER_POLICY", root + "/policy.sdn"))
+    assert(env_set("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", root))
+    assert(env_set("SIMPLE_RUNTIME_OWNER_RECEIPT_DIR", root))
+    assert(env_set("SIMPLE_BOOTSTRAP_SOURCE_REV", TEST_REV))
+    assert(env_set("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES", "0"))
+    val archive = root + "/libvalues.a"
+    val paths = [archive]
+    val payload = "!<arch>\nmember/         0           0     0     100644  2         " + "\x60\nAB"
+    val hash = sha256_u8_hex(payload.bytes())
+    val first = fixture_row(root, "arrays", hash)
+    val second = fixture_row(root, "numbers", hash)
+    assert(file_write(archive, payload))
+    pin_fixture(root, first + second)
+    val snapshot = root + "/snapshot"
+    val admitted = stage4_admit_pure_families_v1(TEST_TARGET, paths, snapshot)
+    val (labels, copies, pin) = admitted.unwrap()
+    assert(labels.len() == 1 and labels[0] == "arrays")
+    assert(copies.len() == 1 and copies[0] == snapshot + "/libvalues.a")
+    assert(pin == sha256_u8_hex(file_read(root + "/policy.sdn").bytes()))
+    assert(file_write(archive, payload + "changed"))
+    assert(file_read(copies[0]) == payload)
+    assert(dir_remove_all(snapshot))
+    assert(rejected(root, paths))
+    assert(file_write(archive, payload))
+    assert(stage4_admit_pure_families_v1("x86_64-unknown-linux-gnu", paths, snapshot).is_err())
+    assert(env_set("SIMPLE_RUNTIME_OWNER", "hybrid"))
+    assert(rejected(root, paths))
+    assert(env_set("SIMPLE_RUNTIME_OWNER", "simple"))
+    assert(rejected(root, [archive, archive]))
+    assert(env_set("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES", "1"))
+    assert(rejected(root, paths))
+    assert(env_set("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES", "0"))
+    assert(env_set("SIMPLE_BOOTSTRAP_SOURCE_REV", "1123456789abcdef0123456789abcdef01234567"))
+    assert(rejected(root, paths))
+    assert(env_set("SIMPLE_BOOTSTRAP_SOURCE_REV", TEST_REV))
+    assert(file_write(root + "/policy.sdn", file_read(root + "/policy.sdn") + "\n"))
+    assert(rejected(root, paths))
+    pin_fixture(root, first + first)
+    assert(rejected(root, paths))
+    pin_fixture(root, first.replace(", simple,", ", rust,"))
+    assert(rejected(root, paths))
+    pin_fixture(root, first + second)
+    val receipt = root + "/" + second.split(", ")[4] + ".sdn"
+    val original = file_read(receipt)
+    assert(file_write(receipt, original + "x"))
+    assert(rejected(root, paths))
+    assert(file_write(receipt, original.replace("numbers", "letters")))
+    assert(rejected(root, paths))
+    assert(file_write(receipt, "wrong receipt\n"))
+    assert(rejected(root, paths))
+    val thin = payload.replace("!<arch>", "!<thin>")
+    pin_fixture(root, fixture_row(root, "arrays", sha256_u8_hex(thin.bytes())))
+    assert(file_write(archive, thin))
+    assert(rejected(root, paths))
+    assert(dir_remove_all(root))
+    print "PASS Stage4 family admission controls"
+    0

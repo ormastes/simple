@@ -1,0 +1,140 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage4 Final Requested-Symbol nm Batch Planning
+
+Verifies that `llvm_stage4_plan_nm_batches` bounds each `nm` invocation by both
+object count (`<= 256`) and cumulative quoted command-line byte budget
+(`<= 16384`, safely below Windows `CreateProcessW`'s 32,767-char limit), while
+preserving every object path in order and guaranteeing forward progress on an
+individually oversized path.
+"""
+
+# @tag: unit, compiler, backend
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_async_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io_runtime.{process_run, process_run_bounded, file_write, dir_create_all, dir_remove_all}
+use compiler.backend.llvm_capability.{find_nm_portable}
+use compiler.backend.runtime_compiler.{find_c_compiler, _get_temp_dir, _is_msvc_cc}
+use compiler.backend.stage4_symbol_closure.{stage4_requested_from_nm_output}
+use compiler.backend.llvm_native_link_stage4_projection.{Stage4NmBatchRequest, Stage4NmBatchPlan, llvm_stage4_plan_nm_batches}
+
+fn quoted_cmdline_bytes(nm_tool: text, batch: [text]) -> i64:
+    var total = nm_tool.byte_len() + 8
+    for p in batch:
+        total = total + p.byte_len() + 3
+    total
+
+describe "Stage4 nm object scan batching under Windows 32K cmdline limit":
+    it "splits 300 Windows-length 165-byte cache paths under 16 KiB per batch":
+        step("build 300 165-byte cache object paths")
+        val nm_tool = "C:/Users/yoon/scoop/apps/llvm/current/bin/llvm-nm.exe"
+        var objects: [text] = []
+        var i = 0
+        while i < 300:
+            val pad = if i < 10: "00{i}" elif i < 100: "0{i}" else: "{i}"
+            val p = "C:/dev/rel100-build/p4-rc76/p4-from-p3b/cli-debug/cache/saeb87671400e43f745220b0952f4fae7/aot-004842ab87c141c2c08499d7f217bf9fa96e3a7b8640bb6c93ec4fcd7bca33c6_win_{pad}.o"
+            objects = objects.push(p)
+            i = i + 1
+        expect(objects[0].byte_len()).to_be_greater_than(164)
+        step("plan batches with max_batch_size=256 and max_cmdline_bytes=16384")
+        val plan = llvm_stage4_plan_nm_batches(Stage4NmBatchRequest(
+            nm_tool: nm_tool,
+            objects: objects
+        ))
+        expect(plan.batches.len()).to_be_greater_than(3)
+        var flattened: [text] = []
+        for batch in plan.batches:
+            expect(batch.len()).to_be_greater_than(0)
+            expect(batch.len()).to_be_less_than(100)
+            val bytes = quoted_cmdline_bytes(nm_tool, batch)
+            expect(bytes).to_be_less_than(16385)
+            expect(bytes).to_be_less_than(32767)
+            for p in batch:
+                flattened = flattened.push(p)
+        expect(flattened.len()).to_equal(300)
+        expect(flattened[0]).to_equal(objects[0])
+        expect(flattened[299]).to_equal(objects[299])
+
+    it "honors max_batch_size=256 for short POSIX object paths":
+        step("build 300 short 20-byte object paths")
+        var objects: [text] = []
+        var i = 0
+        while i < 300:
+            val pad = if i < 10: "00{i}" elif i < 100: "0{i}" else: "{i}"
+            objects = objects.push("/tmp/cache/obj_{pad}.o")
+            i = i + 1
+        val plan = llvm_stage4_plan_nm_batches(Stage4NmBatchRequest(
+            nm_tool: "llvm-nm",
+            objects: objects
+        ))
+        expect(plan.batches.len()).to_equal(2)
+        expect(plan.batches[0].len()).to_equal(256)
+        expect(plan.batches[1].len()).to_equal(44)
+
+    it "handles empty input and guarantees forward progress on oversized single paths":
+        step("check empty object list")
+        val empty_plan = llvm_stage4_plan_nm_batches(Stage4NmBatchRequest(
+            nm_tool: "llvm-nm",
+            objects: []
+        ))
+        expect(empty_plan.batches.len()).to_equal(0)
+        step("check single path exceeding 16384-byte cmdline budget")
+        var seg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        var chunks: [text] = []
+        var k = 0
+        while k < 260:
+            chunks = chunks.push(seg)
+            k = k + 1
+        val huge_prefix = chunks.join("/")
+        val long_a = "/" + huge_prefix + "/a.o"
+        val long_b = "/" + huge_prefix + "/b.o"
+        expect(long_a.byte_len()).to_be_greater_than(16384)
+        val tiny_plan = llvm_stage4_plan_nm_batches(Stage4NmBatchRequest(
+            nm_tool: "llvm-nm",
+            objects: [long_a, long_b]
+        ))
+        expect(tiny_plan.batches.len()).to_equal(2)
+        expect(tiny_plan.batches[0]).to_equal([long_a])
+        expect(tiny_plan.batches[1]).to_equal([long_b])
+
+    it "scans 300 long >160-byte object paths via live portable nm without overflowing 32K":
+        val nm = find_nm_portable()
+        val cc = find_c_compiler()
+        if nm != "" and cc != "":
+            step("compile tiny C probe object inside a >160-byte nested path")
+            val root_dir = "{_get_temp_dir()}/stage4_nm_batch_spec_{getpid()}"
+            val deep_dir = root_dir + "/p4-from-p3b/cli-debug/cache/saeb87671400e43f745220b0952f4fae7/long_windows_cmdline_segment_padding_0123456789abcdef"
+            dir_remove_all(root_dir)
+            expect(dir_create_all(deep_dir)).to_equal(true)
+            val src_path = deep_dir + "/probe_req.c"
+            val obj_path = deep_dir + "/aot-004842ab87c141c2c08499d7f217bf9fa96e3a7b8640bb6c93ec4fcd7bca33c6.o"
+            expect(obj_path.byte_len()).to_be_greater_than(160)
+            val c_src = "extern void rt_cli_get_args(void);\nint stage4_nm_batch_probe(void) {{ rt_cli_get_args(); return 0; }}\n"
+            expect(file_write(src_path, c_src)).to_equal(true)
+            val cc_args = if _is_msvc_cc(cc): ["/nologo", "/c", src_path, "/Fo" + obj_path] else: ["-c", src_path, "-o", obj_path]
+            val (_, cc_err, cc_code) = process_run(cc, cc_args)
+            expect(cc_code).to_equal(0)
+            step("scan 300 references (>48 KiB raw cmdline) through llvm_stage4_plan_nm_batches")
+            var objects: [text] = []
+            var i = 0
+            while i < 300:
+                objects = objects.push(obj_path)
+                i = i + 1
+            val plan = llvm_stage4_plan_nm_batches(Stage4NmBatchRequest(
+                nm_tool: nm,
+                objects: objects
+            ))
+            expect(plan.batches.len()).to_be_greater_than(2)
+            var chunks: [text] = []
+            for batch in plan.batches:
+                var args: [text] = ["-g"]
+                for p in batch:
+                    args = args.push(p)
+                val (batch_out, nm_err, nm_code) = process_run_bounded(nm, args, 0, 67108864)
+                expect(nm_code).to_equal(0)
+                chunks = chunks.push(batch_out)
+            val requested = stage4_requested_from_nm_output(chunks.join("\n") + "\n", host_os() == "macos")
+            expect(requested.contains("rt_cli_get_args")).to_equal(true)
+            dir_remove_all(root_dir)

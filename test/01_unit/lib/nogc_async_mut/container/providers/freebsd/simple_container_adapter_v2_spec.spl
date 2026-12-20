@@ -1,0 +1,206 @@
+"""FreeBSD host observation V2 and FreebsdSimpleContainerAdapterV2 unit spec."""
+
+use std.spec.{describe, it, expect}
+use std.platform.{host_os}
+use std.common.contracts.container.execution_v2.{
+    ContainerHostScopeV2, ContainerExecutionPlanV2, ContainerExecutionRequestV2}
+use std.common.contracts.container.effect_deadline_v1.{container_effect_deadline_v1}
+use std.common.contracts.container.control_deadline_v1.{container_control_deadline_v1}
+use std.common.contracts.container.runtime_v1.{
+    RUNTIME_STATUS_OK, RUNTIME_STATUS_BLOCKED, RUNTIME_STATUS_REJECTED,
+    RUNTIME_PHASE_CREATED, RUNTIME_PHASE_RUNNING, RUNTIME_PHASE_EXITED,
+    RUNTIME_PHASE_STOPPED, RUNTIME_PHASE_DESTROYED, runtime_identity_empty}
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_unix_micros}
+use std.nogc_async_mut.container.providers.freebsd.host_observation_v2.{
+    FREEBSD_SIMPLE_CONTAINER_BACKEND_V2,
+    freebsd_parse_hostuuid_v2, freebsd_parse_boottime_v2, freebsd_normalize_arch_v2,
+    freebsd_container_observation_from_fields_v2, freebsd_container_native_observe_v2}
+use std.nogc_async_mut.container.providers.freebsd.jail_runtime_v1.{
+    FreebsdJailRuntimeProviderV1, FreebsdCommandFixtureEntryV1,
+    FREEBSD_JAIL_MODE_NATIVE_JAIL_V1}
+use std.nogc_async_mut.container.providers.freebsd.simple_container_adapter_v2.{
+    FreebsdJailPolicyV2, FreebsdJailRequestV2, FreebsdSimpleContainerAdapterV2,
+    freebsd_jail_policy_encode_v2, freebsd_jail_policy_decode_v2,
+    freebsd_jail_request_encode_v2, freebsd_jail_request_decode_v2,
+    freebsd_jail_request_digest_v2, freebsd_container_provider_pin_v2}
+
+val _SAMPLE_UUID = "550e8400-e29b-41d4-a716-446655440000"
+val _SAMPLE_BOOTTIME = "{ sec = 1710000000, usec = 123456 } Sat Mar  9 16:00:00 2024"
+val _SAMPLE_LIBXO = "{\"__version\": \"2\", \"jail-information\": {\"jail\": [{\"jid\": 7, \"name\": \"pod-v2\", \"path\": \"/jails/pod-v2\", \"hostname\": \"pod-v2\"}]}}"
+
+fn _sample_policy_bytes() -> text:
+    val policy = FreebsdJailPolicyV2(
+        oci_runtime: FREEBSD_JAIL_MODE_NATIVE_JAIL_V1,
+        state_dir: "/var/db/containers",
+        default_timeout_ms: 15000,
+        rctl_enabled: true)
+    freebsd_jail_policy_encode_v2(policy).unwrap()
+
+fn _sample_scope(boot_id: text) -> ContainerHostScopeV2:
+    ContainerHostScopeV2(
+        physical_host_id: "freebsd-host-1",
+        service_scope_id: "svc-freebsd-1",
+        boot_id: boot_id,
+        provider_generation: 1,
+        native_machine_id: _SAMPLE_UUID,
+        continuity_mode: "native-boot-incarnation-v1",
+        continuity_id: boot_id)
+
+fn _sample_exec_request(scope: ContainerHostScopeV2) -> ContainerExecutionRequestV2:
+    val req = FreebsdJailRequestV2(
+        pod_uid: "pod-v2",
+        attempt: 1,
+        operation_id: "op-v2",
+        jail_name: "pod-v2",
+        image_ref: "/jails/pod-v2",
+        argv: ["/bin/echo", "hello-v2"],
+        working_directory: "/",
+        memory_bytes: 67108864,
+        cpu_millis: 500,
+        max_procs: 16,
+        timeout_ms: 15000)
+    val bytes = freebsd_jail_request_encode_v2(req).unwrap()
+    val digest = freebsd_jail_request_digest_v2(bytes)
+    val plan = ContainerExecutionPlanV2(
+        backend: FREEBSD_SIMPLE_CONTAINER_BACKEND_V2,
+        workload_uid: "pod-v2",
+        attempt: 1,
+        operation_id: "op-v2",
+        request_digest: digest,
+        physical_host_id: scope.physical_host_id,
+        service_scope_id: scope.service_scope_id,
+        boot_id: scope.boot_id,
+        provider_generation: scope.provider_generation,
+        native_machine_id: scope.native_machine_id,
+        continuity_mode: scope.continuity_mode,
+        continuity_id: scope.continuity_id)
+    ContainerExecutionRequestV2(plan: plan, request_bytes: bytes)
+
+fn _fixture_adapter() -> (FreebsdSimpleContainerAdapterV2, ContainerExecutionRequestV2):
+    val policy_bytes = _sample_policy_bytes()
+    val observed = freebsd_container_observation_from_fields_v2(
+        policy_bytes, _SAMPLE_UUID, _SAMPLE_BOOTTIME, "amd64").unwrap()
+    val scope = _sample_scope(observed.native_boot_id)
+    val replies: [FreebsdCommandFixtureEntryV1] = [
+        FreebsdCommandFixtureEntryV1(operation: "create", exit_code: 0, stdout: "7\n", stderr: ""),
+        FreebsdCommandFixtureEntryV1(operation: "start", exit_code: 0, stdout: "hello-v2\n", stderr: ""),
+        FreebsdCommandFixtureEntryV1(operation: "inspect", exit_code: 0, stdout: _SAMPLE_LIBXO, stderr: ""),
+        FreebsdCommandFixtureEntryV1(operation: "logs", exit_code: 0, stdout: "log-line\n", stderr: ""),
+        FreebsdCommandFixtureEntryV1(operation: "wait", exit_code: 1, stdout: "", stderr: "not found"),
+        FreebsdCommandFixtureEntryV1(operation: "stop", exit_code: 0, stdout: "", stderr: ""),
+        FreebsdCommandFixtureEntryV1(operation: "destroy", exit_code: 0, stdout: "", stderr: ""),
+        FreebsdCommandFixtureEntryV1(operation: "rctl-add", exit_code: 0, stdout: "", stderr: ""),
+        FreebsdCommandFixtureEntryV1(operation: "rctl-remove", exit_code: 0, stdout: "", stderr: ""),
+        FreebsdCommandFixtureEntryV1(operation: "rctl-usage", exit_code: 0, stdout: "memoryuse=1048576\nmaxproc=2\n", stderr: "")
+    ]
+    val provider = FreebsdJailRuntimeProviderV1.with_scripted_executor(
+        FREEBSD_JAIL_MODE_NATIVE_JAIL_V1, "/var/db/containers",
+        observed.native_boot_id, 1, replies)
+    val adapter = FreebsdSimpleContainerAdapterV2.scripted_fixture_v2(
+        policy_bytes, "/var/db/containers", scope, observed, provider, 15000).unwrap()
+    (adapter, _sample_exec_request(scope))
+
+describe "freebsd host observation v2":
+    it "parses FreeBSD host UUIDs and rejects default-zero or malformed values":
+        expect(freebsd_parse_hostuuid_v2("  550E8400-E29B-41D4-A716-446655440000\n").unwrap()).to_equal(_SAMPLE_UUID)
+        expect(freebsd_parse_hostuuid_v2("00000000-0000-0000-0000-000000000000").is_err()).to_equal(true)
+        expect(freebsd_parse_hostuuid_v2("bad uuid!").is_err()).to_equal(true)
+
+    it "parses sysctl kern.boottime into a native-boot-incarnation-v1 token":
+        expect(freebsd_parse_boottime_v2(_SAMPLE_BOOTTIME).unwrap()).to_equal("freebsd-boot-1710000000-123456")
+        expect(freebsd_parse_boottime_v2("{ sec = 0, usec = 0 }").is_err()).to_equal(true)
+        expect(freebsd_parse_boottime_v2("malformed").is_err()).to_equal(true)
+
+    it "normalizes FreeBSD architectures and builds a valid ContainerHostObservationV2":
+        expect(freebsd_normalize_arch_v2("amd64").unwrap()).to_equal("x86_64")
+        expect(freebsd_normalize_arch_v2("arm64").unwrap()).to_equal("aarch64")
+        expect(freebsd_normalize_arch_v2("riscv").unwrap()).to_equal("riscv64")
+        expect(freebsd_normalize_arch_v2("sparc64").is_err()).to_equal(true)
+        val policy_bytes = _sample_policy_bytes()
+        val obs = freebsd_container_observation_from_fields_v2(
+            policy_bytes, _SAMPLE_UUID, _SAMPLE_BOOTTIME, "amd64").unwrap()
+        expect(obs.backend).to_equal(FREEBSD_SIMPLE_CONTAINER_BACKEND_V2)
+        expect(obs.execution_os).to_equal("freebsd")
+        expect(obs.architecture).to_equal("x86_64")
+        expect(obs.continuity_assurance).to_equal("native-boot-incarnation-v1")
+        expect(obs.native_machine_id).to_equal(_SAMPLE_UUID)
+        expect(obs.native_boot_id).to_equal("freebsd-boot-1710000000-123456")
+        expect(obs.provider_identity_digest).to_equal(freebsd_container_provider_pin_v2(policy_bytes, obs))
+
+    it "refuses native host observation off-FreeBSD and observes live on FreeBSD":
+        val res = freebsd_container_native_observe_v2(_sample_policy_bytes())
+        if host_os() == "freebsd":
+            expect(res.is_ok()).to_equal(true)
+            expect(res.unwrap().continuity_assurance).to_equal("native-boot-incarnation-v1")
+        else:
+            expect(res.is_err()).to_equal(true)
+            expect(res.unwrap_err()).to_equal("container-adapter-native-os-unsupported")
+
+describe "freebsd simple container adapter v2":
+    it "round-trips canonical policy and request codecs":
+        val policy_bytes = _sample_policy_bytes()
+        val decoded_policy = freebsd_jail_policy_decode_v2(policy_bytes).unwrap()
+        expect(decoded_policy.oci_runtime).to_equal(FREEBSD_JAIL_MODE_NATIVE_JAIL_V1)
+        expect(decoded_policy.rctl_enabled).to_equal(true)
+        val scope = _sample_scope("freebsd-boot-1710000000-123456")
+        val exec_req = _sample_exec_request(scope)
+        val decoded_req = freebsd_jail_request_decode_v2(exec_req.request_bytes).unwrap()
+        expect(decoded_req.pod_uid).to_equal("pod-v2")
+        expect(decoded_req.argv).to_equal(["/bin/echo", "hello-v2"])
+
+    it "runs V2 create, start, inspect, logs, wait, stop, destroy, capabilities and close":
+        var pair = _fixture_adapter()
+        var adapter = pair.0
+        val req = pair.1
+        val now_ms = sosix_time_now_unix_micros() / 1000
+        val launch_dl = container_effect_deadline_v1(req.plan.request_digest, "op-v2",
+            ["create", "start"], now_ms + 60000).unwrap()
+        val ctrl_dl = container_control_deadline_v1(req.plan.request_digest, "op-v2",
+            ["stop", "destroy"], now_ms + 60000).unwrap()
+
+        expect(adapter.validate(req).unwrap()).to_equal(true)
+        val proj = adapter.project(req).unwrap()
+        expect(proj.memory_bytes).to_equal(67108864)
+        val aproj = adapter.action_project(req).unwrap()
+        expect(aproj.argv).to_equal(["/bin/echo", "hello-v2"])
+        # Fixture adapter never claims live host capability.
+        expect(adapter.capabilities().launch_capable).to_equal(false)
+
+        val created = adapter.create(req, launch_dl)
+        expect(created.status).to_equal(RUNTIME_STATUS_OK)
+        expect(created.state.phase).to_equal(RUNTIME_PHASE_CREATED)
+
+        val started = adapter.start(req, launch_dl)
+        expect(started.status).to_equal(RUNTIME_STATUS_OK)
+        expect(started.state.phase).to_equal(RUNTIME_PHASE_RUNNING)
+        expect(started.stdout).to_equal("hello-v2\n")
+
+        # Cannot close while container is running.
+        expect(adapter.close().is_err()).to_equal(true)
+
+        val inspected = adapter.inspect(req)
+        expect(inspected.status).to_equal(RUNTIME_STATUS_OK)
+        val logged = adapter.logs(req)
+        expect(logged.status).to_equal(RUNTIME_STATUS_OK)
+        expect(logged.stdout).to_equal("log-line\n")
+        val stats = adapter.stats_rctl(req)
+        expect(stats.is_ok()).to_equal(true)
+        expect(stats.unwrap().memoryuse_bytes).to_equal(1048576)
+
+        val waited = adapter.wait(req)
+        expect(waited.status).to_equal(RUNTIME_STATUS_OK)
+        expect(waited.state.phase).to_equal(RUNTIME_PHASE_EXITED)
+
+        val stopped = adapter.stop(req, ctrl_dl)
+        expect(stopped.status).to_equal(RUNTIME_STATUS_OK)
+        val destroyed = adapter.destroy(req, ctrl_dl)
+        expect(destroyed.status).to_equal(RUNTIME_STATUS_OK)
+        expect(destroyed.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+
+        # Typed refusals for unsupported optional V2 features.
+        expect(adapter.absence(req, runtime_identity_empty()).is_err()).to_equal(true)
+        expect(adapter.execution_user(req, runtime_identity_empty()).is_err()).to_equal(true)
+
+        # Clean close succeeds once all containers are destroyed.
+        expect(adapter.close().unwrap()).to_equal(true)
+        expect(adapter.inspect(req).status).to_equal(RUNTIME_STATUS_BLOCKED)

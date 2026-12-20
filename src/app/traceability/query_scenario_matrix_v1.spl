@@ -1,0 +1,316 @@
+# Read-only bounded scenario feature x layer matrix join & reverse impact query (REQ-TRC-MATRIX-001).
+# Joins TraceGraph (declared edges), snapshot diff (changed modules), and
+# attempt observations (executed module hits + ordered transitions) by canonical IDs.
+
+use std.common.traceability.model.{TraceGraph, TraceNode, TraceNodeKind, TraceRelation}
+use std.common.traceability.case_events.{
+    TraceAttemptObservationBundleV1, TraceCaptureCompletenessV1, TraceTransitionEventV1,
+    trace_capture_completeness_name
+}
+
+enum CellHitStatusV1:
+    Executed
+    DeclaredOnly
+    NotCollected
+    Partial
+    NoHitWithinCompleteCapture
+    Empty
+
+fn cell_hit_status_name(s: CellHitStatusV1) -> text:
+    match s:
+        case CellHitStatusV1.Executed: "executed"
+        case CellHitStatusV1.DeclaredOnly: "declared_only"
+        case CellHitStatusV1.NotCollected: "not_collected"
+        case CellHitStatusV1.Partial: "partial"
+        case CellHitStatusV1.NoHitWithinCompleteCapture: "no_hit_within_complete_capture"
+        case CellHitStatusV1.Empty: "empty"
+
+struct ModuleArchitectureMembershipV1:
+    module_id: text
+    title: text
+    feature_id: text
+    layer_id: text
+    source_locator: text
+
+struct MatrixModuleEntryV1:
+    canonical_id: text
+    title: text
+    declared: bool
+    changed: bool
+    executed: bool
+    arch_violation: bool
+    failed_check: bool
+    source_locator: text
+
+struct FeatureLayerCellV1:
+    feature_id: text
+    layer_id: text
+    hit_status: CellHitStatusV1
+    modules: [MatrixModuleEntryV1]
+
+impl FeatureLayerCellV1:
+    fn executed_ids() -> [text]:
+        var out: [text] = []
+        for m in self.modules:
+            if m.executed and not out.contains(m.canonical_id):
+                out.push(m.canonical_id)
+        out
+
+    fn status_name() -> text:
+        cell_hit_status_name(self.hit_status)
+
+struct ScenarioMatrixProjectionV1:
+    scenario_id: text
+    attempt_id: text
+    revision_id: text
+    backend: text
+    target: text
+    capture_completeness: TraceCaptureCompletenessV1
+    test_outcome: text
+    formal_status: text
+    features: [text]
+    layers: [text]
+    cells: [FeatureLayerCellV1]
+    unique_executed_ids: [text]
+    transitions: [TraceTransitionEventV1]
+    page_complete: bool
+    diagnostics: [text]
+
+impl ScenarioMatrixProjectionV1:
+    fn cell(feature_id: text, layer_id: text) -> FeatureLayerCellV1:
+        for c in self.cells:
+            if c.feature_id == feature_id and c.layer_id == layer_id:
+                return c
+        FeatureLayerCellV1(
+            feature_id: feature_id,
+            layer_id: layer_id,
+            hit_status: CellHitStatusV1.Empty,
+            modules: []
+        )
+
+    fn unique_module_count() -> i64:
+        var seen: [text] = []
+        for c in self.cells:
+            for m in c.modules:
+                if not seen.contains(m.canonical_id):
+                    seen.push(m.canonical_id)
+        seen.len()
+
+struct ReverseImpactMatchV1:
+    canonical_id: text
+    feature_id: text
+    layer_id: text
+    scenario_id: text
+    attempt_id: text
+    executed: bool
+    changed: bool
+    failed_check: bool
+
+struct ReverseImpactResultV1:
+    target_id: text
+    matches: [ReverseImpactMatchV1]
+    page_complete: bool
+
+fn _graph_memberships_from_trace_graph(graph: TraceGraph) -> [ModuleArchitectureMembershipV1]:
+    var feature_ids: [text] = []
+    var layer_ids: [text] = []
+    var node_titles: Dict<text, text> = {}
+    var mod_ids: [text] = []
+    for node in graph.nodes:
+        node_titles[node.id] = node.title
+        if node.kind == TraceNodeKind.Feature:
+            if not feature_ids.contains(node.id):
+                feature_ids.push(node.id)
+        elif node.kind == TraceNodeKind.Layer:
+            if not layer_ids.contains(node.id):
+                layer_ids.push(node.id)
+        elif node.kind == TraceNodeKind.SourceFile or node.kind == TraceNodeKind.Symbol or node.kind == TraceNodeKind.Component:
+            if not mod_ids.contains(node.id):
+                mod_ids.push(node.id)
+
+    var locator_by_id: Dict<text, text> = {}
+    for loc in graph.locators:
+        if not locator_by_id.contains_key(loc.entity_id):
+            locator_by_id[loc.entity_id] = loc.path + ":" + loc.locator
+
+    var out: [ModuleArchitectureMembershipV1] = []
+    for mod_id in mod_ids:
+        var mod_features: [text] = []
+        var mod_layers: [text] = []
+        for edge in graph.edges:
+            if (edge.relation == TraceRelation.Contains or edge.relation == TraceRelation.ImplementedBy) and edge.to_id == mod_id:
+                if feature_ids.contains(edge.from_id) and not mod_features.contains(edge.from_id):
+                    mod_features.push(edge.from_id)
+                if layer_ids.contains(edge.from_id) and not mod_layers.contains(edge.from_id):
+                    mod_layers.push(edge.from_id)
+            elif edge.relation == TraceRelation.BelongsTo and edge.from_id == mod_id:
+                if feature_ids.contains(edge.to_id) and not mod_features.contains(edge.to_id):
+                    mod_features.push(edge.to_id)
+                if layer_ids.contains(edge.to_id) and not mod_layers.contains(edge.to_id):
+                    mod_layers.push(edge.to_id)
+        if mod_features.len() == 0:
+            mod_features.push("unmapped")
+        if mod_layers.len() == 0:
+            mod_layers.push("unmapped")
+        val title = if node_titles.contains_key(mod_id): node_titles[mod_id] else: mod_id
+        val loc_text = if locator_by_id.contains_key(mod_id): locator_by_id[mod_id] else: ""
+        for fid in mod_features:
+            for lid in mod_layers:
+                out.push(ModuleArchitectureMembershipV1(
+                    module_id: mod_id,
+                    title: title,
+                    feature_id: fid,
+                    layer_id: lid,
+                    source_locator: loc_text
+                ))
+    out
+
+fn query_scenario_matrix_v1(
+    graph: TraceGraph,
+    attempt: TraceAttemptObservationBundleV1,
+    explicit_memberships: [ModuleArchitectureMembershipV1] = [],
+    changed_module_ids: [text] = [],
+    arch_violation_ids: [text] = [],
+    failed_check_ids: [text] = [],
+    formal_status: text = "not_checked",
+    page_limit: i64 = 200
+) -> ScenarioMatrixProjectionV1:
+    var diagnostics: [text] = []
+    if attempt.revision_id != "" and graph.subject.revision_id != "" and attempt.revision_id != graph.subject.revision_id:
+        diagnostics.push("TRACE-JOIN-REVISION-MISMATCH: attempt revision '" + attempt.revision_id + "' differs from graph revision '" + graph.subject.revision_id + "'")
+    if attempt.dropped_events > 0:
+        diagnostics.push("TRACE-CAPTURE-DROPPED: " + attempt.dropped_events.to_text() + " event(s) dropped")
+    if attempt.outliving_tasks > 0:
+        diagnostics.push("TRACE-CAPTURE-OUTLIVING-TASKS: " + attempt.outliving_tasks.to_text() + " background task(s) outlived attempt")
+
+    var memberships: [ModuleArchitectureMembershipV1] = []
+    if explicit_memberships.len() > 0:
+        memberships = explicit_memberships
+    else:
+        memberships = _graph_memberships_from_trace_graph(graph)
+
+    # Also ensure executed hits with no declared membership show up under "unmapped"
+    var known_mod_ids: [text] = []
+    for m in memberships:
+        if not known_mod_ids.contains(m.module_id):
+            known_mod_ids.push(m.module_id)
+    for hit in attempt.module_hits:
+        if not known_mod_ids.contains(hit):
+            memberships.push(ModuleArchitectureMembershipV1(
+                module_id: hit,
+                title: hit,
+                feature_id: "unmapped",
+                layer_id: "unmapped",
+                source_locator: ""
+            ))
+            known_mod_ids.push(hit)
+            diagnostics.push("TRACE-UNMAPPED-MODULE: executed module '" + hit + "' lacks architecture metadata")
+
+    var features: [text] = []
+    var layers: [text] = []
+    for m in memberships:
+        val f = if m.feature_id != "": m.feature_id else: "unmapped"
+        val l = if m.layer_id != "": m.layer_id else: "unmapped"
+        if not features.contains(f):
+            features.push(f)
+        if not layers.contains(l):
+            layers.push(l)
+
+    var unique_executed: [text] = []
+    for hit in attempt.module_hits:
+        if hit != "" and not unique_executed.contains(hit):
+            unique_executed.push(hit)
+
+    var cells: [FeatureLayerCellV1] = []
+    var page_complete = true
+    for fid in features:
+        for lid in layers:
+            if cells.len() >= page_limit:
+                page_complete = false
+                break
+            var mods: [MatrixModuleEntryV1] = []
+            var seen_in_cell: [text] = []
+            var any_executed = false
+            for m in memberships:
+                val mf = if m.feature_id != "": m.feature_id else: "unmapped"
+                val ml = if m.layer_id != "": m.layer_id else: "unmapped"
+                if mf == fid and ml == lid and not seen_in_cell.contains(m.module_id):
+                    seen_in_cell.push(m.module_id)
+                    val is_exec = unique_executed.contains(m.module_id)
+                    if is_exec:
+                        any_executed = true
+                    mods.push(MatrixModuleEntryV1(
+                        canonical_id: m.module_id,
+                        title: m.title,
+                        declared: true,
+                        changed: changed_module_ids.contains(m.module_id),
+                        executed: is_exec,
+                        arch_violation: arch_violation_ids.contains(m.module_id),
+                        failed_check: failed_check_ids.contains(m.module_id),
+                        source_locator: m.source_locator
+                    ))
+            var status = CellHitStatusV1.Empty
+            if mods.len() > 0:
+                if any_executed:
+                    status = CellHitStatusV1.Executed
+                elif attempt.capture_completeness == TraceCaptureCompletenessV1.NotCollected:
+                    status = CellHitStatusV1.NotCollected
+                elif attempt.capture_completeness == TraceCaptureCompletenessV1.Partial or attempt.capture_completeness == TraceCaptureCompletenessV1.UnsupportedBoundary:
+                    status = CellHitStatusV1.Partial
+                else:
+                    status = CellHitStatusV1.DeclaredOnly
+            cells.push(FeatureLayerCellV1(
+                feature_id: fid,
+                layer_id: lid,
+                hit_status: status,
+                modules: mods
+            ))
+
+    ScenarioMatrixProjectionV1(
+        scenario_id: attempt.case_name,
+        attempt_id: attempt.attempt_id,
+        revision_id: attempt.revision_id,
+        backend: attempt.backend,
+        target: attempt.target,
+        capture_completeness: attempt.capture_completeness,
+        test_outcome: attempt.test_outcome,
+        formal_status: formal_status,
+        features: features,
+        layers: layers,
+        cells: cells,
+        unique_executed_ids: unique_executed,
+        transitions: attempt.transitions,
+        page_complete: page_complete,
+        diagnostics: diagnostics
+    )
+
+fn query_reverse_module_impact_v1(
+    projections: [ScenarioMatrixProjectionV1],
+    target_id: text,
+    limit: i64 = 100
+) -> ReverseImpactResultV1:
+    var matches: [ReverseImpactMatchV1] = []
+    var complete = true
+    for proj in projections:
+        for cell in proj.cells:
+            for m in cell.modules:
+                if m.canonical_id == target_id:
+                    if matches.len() >= limit:
+                        complete = false
+                        return ReverseImpactResultV1(target_id: target_id, matches: matches, page_complete: false)
+                    matches.push(ReverseImpactMatchV1(
+                        canonical_id: m.canonical_id,
+                        feature_id: cell.feature_id,
+                        layer_id: cell.layer_id,
+                        scenario_id: proj.scenario_id,
+                        attempt_id: proj.attempt_id,
+                        executed: m.executed,
+                        changed: m.changed,
+                        failed_check: m.failed_check
+                    ))
+    ReverseImpactResultV1(target_id: target_id, matches: matches, page_complete: complete)
+
+export CellHitStatusV1, cell_hit_status_name
+export ModuleArchitectureMembershipV1, MatrixModuleEntryV1, FeatureLayerCellV1
+export ScenarioMatrixProjectionV1, ReverseImpactMatchV1, ReverseImpactResultV1
+export query_scenario_matrix_v1, query_reverse_module_impact_v1

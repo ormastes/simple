@@ -1,0 +1,57 @@
+# Prevention spec for schema_exact_binding_admits_implicit_any_erasure_2026-11-07.
+# Class guarded: ANY unresolved single uppercase name in a concrete schema field
+# is lowered to Any by the ordinary HIR owner and must be refused by exact schema
+# binding, in every container/tuple/nominal position, while the same letter
+# declared as a nominal stays admitted. The sibling data_semantic_type_identity_v1_spec
+# pins the letter Q; this sweeps other letters and nesting shapes so the rule is
+# not accidentally keyed to one spelling.
+use std.spec.*
+use compiler.common.data.data_semantic_type_identity_v1.*
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.data_semantic_type_identity_v1.*
+use compiler.hir.data_type_binding_v1.*
+
+fn lowerer_for(source: text) -> HirLowering:
+    var modules: Dict<text, ParserModule> = {}
+    modules["pkg.owner"] = parse_and_build_module_checked_reference_v1(source, "pkg/owner.spl").unwrap()
+    val sources = [SourceFile(path: "pkg/owner.spl", content: source, module_name: "pkg.owner")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("pkg/owner.spl", surfaces)
+    lowering.begin_module("pkg/owner.spl")
+    expect(lowering.data_prepare_module_type_bindings_v1(modules["pkg.owner"]).unwrap()).to_equal(true)
+    lowering
+
+fn field_binding_rejects_any(spelling: text) -> bool:
+    val source = "pub class Box<T>:\n    value: T\npub class Node:\n    value: {spelling}\n"
+    val parsed = parse_and_build_module_checked_reference_v1(source, "pkg/owner.spl").unwrap()
+    var lowering = lowerer_for(source)
+    val field_type = parsed.classes["Node"].fields[0].type_
+    match lowering.data_bind_type_identity_v1(field_type):
+        case Err(message): message.contains("cannot admit Any")
+        case Ok(_): false
+
+describe "schema binding of unresolved single-letter names":
+    it "rejects every undeclared letter in every nesting position":
+        step("Sweep letters other than the Q pinned by the reproducer")
+        for letter in ["A", "K", "R", "X", "Z"]:
+            for shape in ["{letter}", "[{letter}]", "[[{letter}]]", "{letter}?", "(i64, {letter})", "Dict<text, [{letter}]>", "Box<{letter}>", "fn({letter}) -> i64"]:
+                expect(field_binding_rejects_any(shape)).to_equal(true)
+
+    it "admits the same letters once declared as nominals":
+        step("A bound declaration must win over the erasure fallback for each letter")
+        for letter in ["A", "K", "R", "X", "Z"]:
+            val source = "pub class {letter}:\n    value: i64\ntype Items = [{letter}]\n"
+            var lowering = lowerer_for(source)
+            val direct = lowering.data_bind_type_text_identity_v1(letter, "schema-types.sdn").unwrap()
+            expect(data_semantic_type_identity_valid_v1(direct)).to_equal(true)
+            val items = lowering.data_bind_type_text_identity_v1("Items", "schema-types.sdn").unwrap()
+            val spelled = lowering.data_bind_type_text_identity_v1("[{letter}]", "schema-types.sdn").unwrap()
+            expect(data_semantic_type_identity_equal_v1(items, spelled)).to_equal(true)
+
+    it "keeps concrete builtin fields admitted so the rejection is not a blanket refusal":
+        for shape in ["i64", "[i64]", "(i64, text)", "Dict<text, [i64]>", "Box<i64>"]:
+            expect(field_binding_rejects_any(shape)).to_equal(false)

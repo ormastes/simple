@@ -1,0 +1,687 @@
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, file_exists, file_fsync}
+use std.io_runtime.{dir_list_or_empty, dir_list_optional, file_delete, file_rename, dir_create_all, getpid}
+use std.nogc_sync_mut.sffi.fs.{file_create_excl, file_read_text_at_checked}
+
+extern fn rt_file_is_regular_no_follow(path: text) -> bool
+@unsafe(reason: "raw extern ABI; contract: the requested text, empty when unavailable", capabilities: [ffi])
+extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
+extern fn rt_file_size(path: text) -> i64
+extern fn rt_time_monotonic_ns() -> i64
+extern fn rt_process_is_running(pid: i64) -> bool
+extern fn rt_process_start_identity(pid: i64) -> i64
+
+val SHARED_GENERATION_SCHEMA_V1: text = "simple-shared-generation-v1"
+val SHARED_GENERATION_MAX_BYTES_V1: i64 = 256 * 1024 * 1024
+val SHARED_GENERATION_MAX_ENTRIES_V1: i64 = 4096
+
+struct SharedGenerationReadV1:
+    valid: bool
+    reason: text
+    generation: text
+    payload: text
+    lease_id: text
+
+struct SharedGenerationGcV1:
+    valid: bool
+    reason: text
+    retained: [text]
+    removed: [text]
+    retained_bytes: i64
+
+struct SharedGenerationLeaseV1:
+    generation: text
+    owner_identity: text
+    expires_ns: i64
+
+fn shared_generation_name_valid_v1(value: text) -> bool:
+    value.len() == 64 and not value.contains("/") and
+        not value.contains("\n") and not value.contains("\r")
+
+fn shared_generation_lease_count_admitted_v1(count: i64) -> bool:
+    count <= SHARED_GENERATION_MAX_ENTRIES_V1
+
+fn shared_generation_is_current_v1(candidate: text, current: text) -> bool:
+    candidate == current
+
+fn shared_generation_is_pinned_v1(candidate: text, pins: [text]) -> bool:
+    pins.contains(candidate)
+
+fn shared_generation_gc_protected_v1(
+    candidate: text, current: text, pins: [text], newest: i64,
+    retain_generations: i64
+) -> bool:
+    shared_generation_is_current_v1(candidate, current) or
+        shared_generation_is_pinned_v1(candidate, pins) or
+        newest < retain_generations
+
+fn _shared_generation_parse_nonneg_i64(raw: text) -> i64?:
+    val trimmed = raw.trim()
+    val parsed = trimmed.to_int() ?? -1
+    if parsed < 0 or "{parsed}" != trimmed:
+        return None
+    Some(parsed)
+
+fn shared_generation_encode_v1(
+    parent: text, ordinal: i64, payload: text
+) -> (text, text):
+    if ordinal < 0 or payload.len() <= 0 or payload.len() > SHARED_GENERATION_MAX_BYTES_V1:
+        return ("", "")
+    val body = [
+        SHARED_GENERATION_SCHEMA_V1, "parent={parent}",
+        "ordinal={ordinal}", "payload-bytes={payload.len()}", payload,
+    ].join("\n")
+    (sha256_text(body), body)
+
+fn shared_generation_decode_v1(content: text, expected: text) -> (i64, text)? :
+    if content.len() <= 0 or content.len() > SHARED_GENERATION_MAX_BYTES_V1 or
+            sha256_text(content) != expected:
+        return None
+    # Only the bounded header is split. Payload may contain arbitrarily many
+    # newlines within its byte bound; it must not allocate one row per newline.
+    var header_end = 0
+    var separators = 0
+    while header_end < content.len() and header_end < 256 and separators < 4:
+        if content[header_end:header_end + 1] == "\n": separators = separators + 1
+        header_end = header_end + 1
+    if separators != 4: return None
+    val lines = content[:header_end].split("\n")
+    if lines.len() != 5 or lines[0] != SHARED_GENERATION_SCHEMA_V1 or
+            not lines[1].starts_with("parent=") or
+            not lines[2].starts_with("ordinal=") or
+            not lines[3].starts_with("payload-bytes="):
+        return None
+    val parent = lines[1].substring(7)
+    if parent != "" and not sha256_lower_hex_valid(parent): return None
+    val ordinal = _shared_generation_parse_nonneg_i64(lines[2].substring(8))
+    val payload_bytes = _shared_generation_parse_nonneg_i64(lines[3].substring(14))
+    val payload = content[header_end:]
+    if ordinal.is_none() or ordinal! < 0 or payload_bytes.is_none() or
+            payload_bytes! != payload.len():
+        return None
+    Some((ordinal!, payload))
+
+fn _shared_generation_decode_header_v1(
+    header_prefix: text, file_size: i64
+) -> i64?:
+    if file_size <= 0 or file_size > SHARED_GENERATION_MAX_BYTES_V1:
+        return None
+    var header_end = 0
+    var separators = 0
+    val prefix_len = header_prefix.byte_len()
+    while header_end < prefix_len and header_end < 256 and separators < 4:
+        val b = header_prefix.byte_at(header_end)
+        if b >= 128:
+            return None
+        if b == 10:
+            separators = separators + 1
+        header_end = header_end + 1
+    if separators != 4:
+        return None
+    val lines = header_prefix.substring(0, header_end).split("\n")
+    if lines.len() != 5 or lines[0] != SHARED_GENERATION_SCHEMA_V1 or
+            not lines[1].starts_with("parent=") or
+            not lines[2].starts_with("ordinal=") or
+            not lines[3].starts_with("payload-bytes="):
+        return None
+    val parent = lines[1].substring(7)
+    if parent != "" and not sha256_lower_hex_valid(parent):
+        return None
+    val ordinal_text = lines[2].substring(8)
+    val payload_bytes_text = lines[3].substring(14)
+    val ordinal = ordinal_text.to_int() ?? -1
+    val payload_bytes = payload_bytes_text.to_int() ?? -1
+    if ordinal < 0 or "{ordinal}" != ordinal_text or payload_bytes < 0 or
+            "{payload_bytes}" != payload_bytes_text or
+            payload_bytes != file_size - header_end:
+        return None
+    Some(ordinal)
+
+fn shared_generation_read_name_v1(root: text) -> text:
+    val current = unsafe(capabilities: [ffi]):
+        rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 128)
+    if current == nil or not shared_generation_name_valid_v1(current!):
+        return ""
+    current!
+
+fn shared_generation_matches_encoded_v1(
+    root: text, generation: text, encoded: text
+) -> bool:
+    val existing = unsafe(capabilities: [ffi]):
+        rt_file_read_regular_no_follow_bounded(
+            "{root}/generations/{generation}.generation",
+            SHARED_GENERATION_MAX_BYTES_V1)
+    existing != nil and existing! == encoded
+
+fn shared_generation_publish_v1(
+    root: text, expected_parent: text, ordinal: i64, payload: text
+) -> text:
+    shared_generation_publish_bounded_v1(
+        root, expected_parent, ordinal, payload, SHARED_GENERATION_MAX_BYTES_V1)
+
+fn shared_generation_exclusive_stage_v1(
+    base: text, content: text, seed: text
+) -> text:
+    var attempt: i64 = 0
+    while attempt < 8:
+        val nonce = sha256_text(
+            "{getpid()}|{rt_time_monotonic_ns()}|{seed}|{attempt}")
+        val path = "{base}.tmp.{nonce}"
+        if file_create_excl(path, content):
+            return path
+        attempt = attempt + 1
+    ""
+
+fn shared_generation_publish_bounded_v1(
+    root: text, expected_parent: text, ordinal: i64, payload: text,
+    max_bytes: i64
+) -> text:
+    if max_bytes <= 0:
+        return "publication-bound-invalid"
+    shared_generation_publish_fault_v1(
+        root, expected_parent, ordinal, payload, "", max_bytes)
+
+fn shared_generation_reclaim_orphan_stages_v1(root: text) -> bool:
+    var changed = false
+    for name in dir_list_or_empty(root) ?? []:
+        if name.starts_with("CURRENT.tmp."):
+            if not file_delete("{root}/{name}"):
+                return false
+            changed = true
+    for name in dir_list_or_empty("{root}/generations") ?? []:
+        if name.contains(".generation.tmp."):
+            if not file_delete("{root}/generations/{name}"):
+                return false
+            changed = true
+    if changed:
+        return file_fsync(root) and file_fsync("{root}/generations")
+    true
+
+fn shared_generation_store_bytes_v1(root: text) -> i64:
+    var total: i64 = 0
+    val root_names = dir_list_optional(root)
+    if root_names.is_none() or root_names!.len() > SHARED_GENERATION_MAX_ENTRIES_V1: return -1
+    for name in root_names!:
+        val path = "{root}/{name}"
+        if rt_file_is_regular_no_follow(path):
+            val size = rt_file_size(path)
+            if size < 0 or size > SHARED_GENERATION_MAX_BYTES_V1 - total: return -1
+            total = total + size
+    for directory in ["generations", "leases", "quarantine"]:
+        # Quarantine is optional only when a successful root enumeration proves
+        # it absent. A provider/read failure must not pretend evidence is empty.
+        if directory == "quarantine" and not root_names!.contains(directory): continue
+        val names = dir_list_optional("{root}/{directory}")
+        if names.is_none() or names!.len() > SHARED_GENERATION_MAX_ENTRIES_V1: return -1
+        for name in names!:
+            val path = "{root}/{directory}/{name}"
+            if rt_file_is_regular_no_follow(path):
+                val size = rt_file_size(path)
+                if size < 0 or size > SHARED_GENERATION_MAX_BYTES_V1 - total: return -1
+                total = total + size
+    total
+
+fn shared_generation_publish_fault_v1(
+    root: text, expected_parent: text, ordinal: i64, payload: text,
+    fault: text, max_bytes: i64 = 268435456
+) -> text:
+    val (generation, encoded) = shared_generation_encode_v1(
+        expected_parent, ordinal, payload)
+    if root == "" or generation == "":
+        return "generation-invalid"
+    if not dir_create_all("{root}/generations") or
+            not dir_create_all("{root}/leases"):
+        return "storage-unavailable"
+    val lock = file_lock("{root}/authority.lock", 10)
+    if lock < 0:
+        return "authority-lock-unavailable"
+    val current = shared_generation_read_name_v1(root)
+    if current != expected_parent:
+        if current == generation and
+                shared_generation_matches_encoded_v1(root, generation, encoded):
+            val _ = file_unlock(lock)
+            return generation
+        val _ = file_unlock(lock)
+        return "parent-generation-changed"
+    if not shared_generation_reclaim_orphan_stages_v1(root):
+        val _ = file_unlock(lock)
+        return "orphan-stage-reclaim-failed"
+    val resident_bytes = shared_generation_store_bytes_v1(root)
+    if resident_bytes < 0:
+        val _ = file_unlock(lock)
+        return "store-accounting-failed"
+    val generation_path = "{root}/generations/{generation}.generation"
+    val generation_growth = if file_exists(generation_path): 0 else: encoded.len()
+    if resident_bytes > max_bytes or generation_growth > max_bytes - resident_bytes or
+            generation.len() > max_bytes - resident_bytes - generation_growth:
+        val _ = file_unlock(lock)
+        return "publication-exceeds-bound"
+    if file_exists(generation_path):
+        val existing = unsafe(capabilities: [ffi]):
+            rt_file_read_regular_no_follow_bounded(
+                generation_path, SHARED_GENERATION_MAX_BYTES_V1)
+        if existing == nil or existing! != encoded:
+            val _ = file_unlock(lock)
+            return "immutable-generation-conflict"
+    else:
+        val staged = shared_generation_exclusive_stage_v1(
+            generation_path, encoded, generation)
+        if staged == "" or fault == "generation-fsync" or
+                not file_fsync(staged) or fault == "generation-rename" or
+                not file_rename(staged, generation_path) or
+                not file_fsync("{root}/generations"):
+            file_delete(staged)
+            val _ = file_unlock(lock)
+            return "generation-publication-failed"
+    if fault == "before-pointer":
+        val _ = file_unlock(lock)
+        return "injected-crash-before-pointer"
+    val pointer_stage = shared_generation_exclusive_stage_v1(
+        "{root}/CURRENT", generation, "pointer|{generation}")
+    if pointer_stage == "" or fault == "pointer-fsync" or
+            not file_fsync(pointer_stage) or fault == "pointer-rename" or
+            not file_rename(pointer_stage, "{root}/CURRENT") or
+            fault == "directory-fsync" or not file_fsync(root):
+        file_delete(pointer_stage)
+        val _ = file_unlock(lock)
+        return "pointer-publication-failed"
+    val _ = file_unlock(lock)
+    generation
+
+fn shared_generation_pin_current_v1(
+    root: text, lease_id: text
+) -> SharedGenerationReadV1:
+    shared_generation_pin_current_owned_v1(
+        root, lease_id, "pid:{getpid()}:legacy", 9223372036854775807)
+
+fn shared_generation_pin_current_owned_v1(
+    root: text, lease_id: text, owner_identity: text, expires_ns: i64
+) -> SharedGenerationReadV1:
+    shared_generation_pin_current_owned_bounded_v2(root, lease_id, owner_identity,
+        expires_ns, SHARED_GENERATION_MAX_BYTES_V1)
+
+pub fn shared_generation_pin_current_owned_bounded_v2(
+    root: text, lease_id: text, owner_identity: text, expires_ns: i64, max_bytes: i64
+) -> SharedGenerationReadV1:
+    if max_bytes <= 0 or max_bytes > SHARED_GENERATION_MAX_BYTES_V1:
+        return SharedGenerationReadV1(false, "pin-read-bound-invalid", "", "", "")
+    if root == "" or lease_id == "" or lease_id.contains("/") or
+            lease_id.contains("\n") or owner_identity == "" or
+            owner_identity.contains("\n") or expires_ns <= 0:
+        return SharedGenerationReadV1(false, "lease-invalid", "", "", "")
+    val lock = file_lock("{root}/authority.lock", 10)
+    if lock < 0:
+        return SharedGenerationReadV1(false, "authority-lock-unavailable", "", "", "")
+    val generation = shared_generation_read_name_v1(root)
+    if generation == "":
+        val _ = file_unlock(lock)
+        return SharedGenerationReadV1(false, "current-invalid", "", "", "")
+    val lease_path = "{root}/leases/{lease_id}.lease"
+    val lease_content = ["simple-shared-generation-lease-v1",
+        "generation={generation}", "owner={owner_identity}",
+        "expires-ns={expires_ns}"].join("\n")
+    # A collision belongs to another reader; never delete its existing lease.
+    if not file_create_excl(lease_path, lease_content):
+        val _ = file_unlock(lock)
+        return SharedGenerationReadV1(false, "lease-create-failed", "", "", "")
+    if not file_fsync(lease_path) or not file_fsync("{root}/leases"):
+        file_delete(lease_path)
+        val _ = file_unlock(lock)
+        return SharedGenerationReadV1(false, "lease-publication-failed", "", "", "")
+    val _ = file_unlock(lock)
+    val content = unsafe(capabilities: [ffi]):
+        rt_file_read_regular_no_follow_bounded(
+            "{root}/generations/{generation}.generation",
+            max_bytes)
+    if content == nil:
+        file_delete(lease_path)
+        return SharedGenerationReadV1(false, "pinned-generation-missing", generation, "", lease_id)
+    val decoded = shared_generation_decode_v1(content!, generation)
+    if decoded.is_none():
+        file_delete(lease_path)
+        return SharedGenerationReadV1(false, "pinned-generation-invalid", generation, "", lease_id)
+    SharedGenerationReadV1(true, "ok", generation, decoded!.1, lease_id)
+
+fn shared_generation_release_v1(root: text, lease_id: text) -> bool:
+    if lease_id == "" or lease_id.contains("/"):
+        return false
+    val lock = file_lock("{root}/authority.lock", 10)
+    if lock < 0:
+        return false
+    val removed = file_delete("{root}/leases/{lease_id}.lease")
+    val synced = file_fsync("{root}/leases")
+    val _ = file_unlock(lock)
+    removed and synced
+
+fn shared_generation_lease_decode_v1(content: text) -> SharedGenerationLeaseV1?:
+    val lines = content.split("\n")
+    if lines.len() != 4 or lines[0] != "simple-shared-generation-lease-v1" or
+            not lines[1].starts_with("generation=") or
+            not lines[2].starts_with("owner=") or
+            not lines[3].starts_with("expires-ns="):
+        return None
+    val expires = _shared_generation_parse_nonneg_i64(lines[3].substring(11))
+    val generation = lines[1].substring(11)
+    val owner = lines[2].substring(6)
+    if expires.is_none() or expires! <= 0 or
+            not shared_generation_name_valid_v1(generation) or owner == "":
+        return None
+    Some(SharedGenerationLeaseV1(generation, owner, expires!))
+
+fn shared_generation_active_pins_v1(root: text) -> Result<[text], text>:
+    var pins: [text] = []
+    val names = dir_list_or_empty("{root}/leases") ?? []
+    if not shared_generation_lease_count_admitted_v1(names.len()):
+        return Err("lease-count-unbounded")
+    for name in names.sorted():
+        if not name.ends_with(".lease"):
+            continue
+        val value = unsafe(capabilities: [ffi]):
+            rt_file_read_regular_no_follow_bounded(
+                "{root}/leases/{name}", 1024)
+        if value == nil:
+            return Err("lease-unreadable")
+        val lease = shared_generation_lease_decode_v1(value!)
+        if lease.is_none():
+            return Err("lease-invalid")
+        if not pins.contains(lease!.generation):
+            pins.push(lease!.generation)
+    Ok(pins)
+
+fn shared_generation_reclaim_dead_leases_v1(
+    root: text, now_ns: i64, live_owner_identities: [text]
+) -> Result<i64, text>:
+    val lock = file_lock("{root}/authority.lock", 10)
+    if lock < 0:
+        return Err("authority-lock-unavailable")
+    val names = dir_list_or_empty("{root}/leases") ?? []
+    if not shared_generation_lease_count_admitted_v1(names.len()):
+        val _ = file_unlock(lock)
+        return Err("lease-count-unbounded")
+    var reclaimed: i64 = 0
+    for name in names.sorted():
+        if not name.ends_with(".lease"):
+            continue
+        val path = "{root}/leases/{name}"
+        val content = unsafe(capabilities: [ffi]):
+            rt_file_read_regular_no_follow_bounded(path, 1024)
+        if content == nil:
+            val _ = file_unlock(lock)
+            return Err("lease-unreadable")
+        val lease = shared_generation_lease_decode_v1(content!)
+        if lease.is_none():
+            val _ = file_unlock(lock)
+            return Err("lease-invalid")
+        val owner_fields = lease!.owner_identity.split(":")
+        if owner_fields.len() < 3 or owner_fields[0] != "pid":
+            val _ = file_unlock(lock)
+            return Err("lease-owner-identity-invalid")
+        val owner_pid = _shared_generation_parse_nonneg_i64(owner_fields[1])
+        if owner_pid.is_none() or owner_pid! <= 0:
+            val _ = file_unlock(lock)
+            return Err("lease-owner-identity-invalid")
+        val owner_start = _shared_generation_parse_nonneg_i64(owner_fields[2])
+        if owner_start.is_none() or owner_start! <= 0:
+            val _ = file_unlock(lock)
+            return Err("lease-owner-identity-invalid")
+        val observed_start = rt_process_start_identity(owner_pid!)
+        val owner_alive = rt_process_is_running(owner_pid!) and
+            observed_start > 0 and observed_start == owner_start!
+        if lease!.expires_ns <= now_ns and not owner_alive and
+                not live_owner_identities.contains(lease!.owner_identity):
+            if not file_delete(path):
+                val _ = file_unlock(lock)
+                return Err("lease-reclaim-failed")
+            reclaimed = reclaimed + 1
+    if reclaimed > 0 and not file_fsync("{root}/leases"):
+        val _ = file_unlock(lock)
+        return Err("lease-reclaim-fsync-failed")
+    val _ = file_unlock(lock)
+    Ok(reclaimed)
+
+fn shared_generation_delete_v1(root: text, generation: text) -> text:
+    if not shared_generation_name_valid_v1(generation):
+        return "generation-invalid"
+    val lock = file_lock("{root}/authority.lock", 10)
+    if lock < 0:
+        return "authority-lock-unavailable"
+    if shared_generation_is_current_v1(
+            generation, shared_generation_read_name_v1(root)):
+        val _ = file_unlock(lock)
+        return "current-generation-protected"
+    val pins_result = shared_generation_active_pins_v1(root)
+    if pins_result.is_err():
+        val _ = file_unlock(lock)
+        return pins_result.unwrap_err()
+    if shared_generation_is_pinned_v1(generation, pins_result.unwrap()):
+        val _ = file_unlock(lock)
+        return "pinned-generation-protected"
+    if not file_delete("{root}/generations/{generation}.generation"):
+        val _ = file_unlock(lock)
+        return "generation-delete-failed"
+    val synced = file_fsync("{root}/generations")
+    val _ = file_unlock(lock)
+    if not synced: return "generation-delete-fsync-failed"
+    "ok"
+
+fn shared_generation_gc_v1(
+    root: text, max_bytes: i64, retain_generations: i64
+) -> SharedGenerationGcV1:
+    if max_bytes <= 0 or retain_generations < 1:
+        return SharedGenerationGcV1(false, "bounds-invalid", [], [], 0)
+    val lock = file_lock("{root}/authority.lock", 10)
+    if lock < 0:
+        return SharedGenerationGcV1(false, "authority-lock-unavailable", [], [], 0)
+    val current = shared_generation_read_name_v1(root)
+    if current == "":
+        val _ = file_unlock(lock)
+        return SharedGenerationGcV1(false, "current-invalid", [], [], 0)
+    val pins_result = shared_generation_active_pins_v1(root)
+    if pins_result.is_err():
+        val _ = file_unlock(lock)
+        return SharedGenerationGcV1(
+            false, pins_result.unwrap_err(), [], [], 0)
+    val pins = pins_result.unwrap()
+    val names = dir_list_or_empty("{root}/generations") ?? []
+    if names.len() > SHARED_GENERATION_MAX_ENTRIES_V1:
+        val _ = file_unlock(lock)
+        return SharedGenerationGcV1(false, "generation-count-unbounded", [], [], 0)
+    var rows: [(i64, text, i64)] = []
+    for name in names:
+        if not name.ends_with(".generation"):
+            continue
+        val generation = name.substring(0, name.byte_len() - 11)
+        if not shared_generation_name_valid_v1(generation):
+            continue
+        val path = "{root}/generations/{name}"
+        if not rt_file_is_regular_no_follow(path):
+            continue
+        val file_size = rt_file_size(path)
+        if file_size <= 0 or file_size > SHARED_GENERATION_MAX_BYTES_V1:
+            continue
+        val header_cap = if file_size < 256: file_size else: 256
+        val header_prefix = file_read_text_at_checked(path, 0, header_cap)
+        if header_prefix.is_none():
+            continue
+        val ordinal = _shared_generation_decode_header_v1(header_prefix!, file_size)
+        if ordinal.is_some():
+            rows.push((ordinal!, generation, file_size))
+    rows = rows.sorted()
+    var protected_bytes: i64 = 0
+    var protected_newest: i64 = 0
+    var protected_index = rows.len() - 1
+    while protected_index >= 0:
+        val protected_row = rows[protected_index]
+        if shared_generation_gc_protected_v1(
+                protected_row.1, current, pins, protected_newest,
+                retain_generations):
+            protected_bytes = protected_bytes + protected_row.2
+            protected_newest = protected_newest + 1
+        protected_index = protected_index - 1
+    if protected_bytes > max_bytes:
+        val _ = file_unlock(lock)
+        return SharedGenerationGcV1(
+            false, "protected-generations-exceed-bound", [], [], protected_bytes)
+    var retained: [text] = []
+    var removed: [text] = []
+    var retained_bytes: i64 = 0
+    var index = rows.len() - 1
+    var newest_kept: i64 = 0
+    while index >= 0:
+        val row = rows[index]
+        val protected = shared_generation_gc_protected_v1(
+            row.1, current, pins, newest_kept, retain_generations)
+        if protected:
+            retained.push(row.1)
+            retained_bytes = retained_bytes + row.2
+            newest_kept = newest_kept + 1
+        elif retained_bytes + row.2 <= max_bytes:
+            retained.push(row.1)
+            retained_bytes = retained_bytes + row.2
+        else:
+            if not file_delete("{root}/generations/{row.1}.generation"):
+                val _ = file_unlock(lock)
+                return SharedGenerationGcV1(false, "generation-delete-failed", retained, removed, retained_bytes)
+            removed.push(row.1)
+        index = index - 1
+    val synced = file_fsync("{root}/generations")
+    val _ = file_unlock(lock)
+    if not synced:
+        return SharedGenerationGcV1(false, "gc-fsync-failed", retained, removed, retained_bytes)
+    SharedGenerationGcV1(true, "ok", retained.sorted(), removed.sorted(), retained_bytes)
+
+fn shared_generation_read_valid_v1(read: SharedGenerationReadV1) -> bool:
+    read.valid
+
+fn shared_generation_read_generation_v1(read: SharedGenerationReadV1) -> text:
+    read.generation
+
+fn shared_generation_read_payload_v1(read: SharedGenerationReadV1) -> text:
+    read.payload
+
+fn shared_generation_gc_valid_v1(gc: SharedGenerationGcV1) -> bool:
+    gc.valid
+
+export SharedGenerationReadV1, SharedGenerationGcV1
+export shared_generation_publish_v1, shared_generation_publish_fault_v1
+export shared_generation_publish_bounded_v1
+export shared_generation_pin_current_v1, shared_generation_pin_current_owned_v1
+export shared_generation_release_v1, shared_generation_gc_v1
+export shared_generation_reclaim_dead_leases_v1
+export shared_generation_delete_v1
+export shared_generation_read_valid_v1, shared_generation_read_generation_v1
+export shared_generation_read_payload_v1
+export shared_generation_gc_valid_v1
+
+# H3: a structural pin DTO is valid only while its exact underlying lease lives.
+# The parent store generates lease IDs; no client-supplied filesystem paths.
+pub fn shared_generation_lease_matches_v2(root: text, lease_id: text,
+        generation: text, owner_identity: text) -> bool:
+    if root == "" or lease_id == "" or lease_id.contains("/") or
+            lease_id.contains("\n") or not sha256_lower_hex_valid(generation): return false
+    val lock = file_lock("{root}/authority.lock", 10)
+    if lock < 0: return false
+    val content = unsafe(capabilities: [ffi]):
+        rt_file_read_regular_no_follow_bounded("{root}/leases/{lease_id}.lease", 1024)
+    var matches = false
+    if content.is_some():
+        val lease = shared_generation_lease_decode_v1(content!)
+        if lease.is_some():
+            matches = lease!.generation == generation and lease!.owner_identity == owner_identity and
+                lease!.expires_ns > rt_time_monotonic_ns()
+    val _ = file_unlock(lock)
+    matches
+
+# H4: preserve corrupt bytes before unlinking the generation, then clear only
+# the matching CURRENT. Exclusive evidence creation never overwrites an earlier
+# quarantine artifact. A crash after evidence creation leaves the old invalid
+# candidate; after unlink it leaves a missing candidate. Both fail closed.
+# A pinned generation is never moved/deleted. Publication and pin acquisition
+# use this same authority lock, including the complete lease enumeration below.
+pub fn shared_generation_quarantine_v2(root: text, generation: text) -> Result<(), text>:
+    if root == "" or not sha256_lower_hex_valid(generation):
+        return Err("quarantine-generation-invalid")
+    val lock = file_lock("{root}/authority.lock", 10)
+    if lock < 0: return Err("quarantine-lock-unavailable")
+    val result = shared_generation_quarantine_locked_v2(root, generation)
+    val _ = file_unlock(lock)
+    result
+
+fn shared_generation_quarantine_locked_v2(root: text, generation: text) -> Result<(), text>:
+    if shared_generation_read_name_v1(root) != generation:
+        return Err("quarantine-current-changed")
+    val names = dir_list_optional("{root}/leases")
+    if names.is_none(): return Err("quarantine-lease-enumeration-failed")
+    if not shared_generation_lease_count_admitted_v1(names!.len()):
+        return Err("quarantine-lease-count-unbounded")
+    for name in names!:
+        if not name.ends_with(".lease"): continue
+        if name.contains("/"): return Err("quarantine-lease-name-invalid")
+        val bytes = unsafe(capabilities: [ffi]):
+            rt_file_read_regular_no_follow_bounded("{root}/leases/{name}", 1024)
+        if bytes.is_none(): return Err("quarantine-lease-unreadable")
+        val lease = shared_generation_lease_decode_v1(bytes!)
+        if lease.is_none(): return Err("quarantine-lease-invalid")
+        if lease!.generation == generation: return Err("quarantine-generation-pinned")
+    val source = "{root}/generations/{generation}.generation"
+    val bytes = unsafe(capabilities: [ffi]):
+        rt_file_read_regular_no_follow_bounded(source, SHARED_GENERATION_MAX_BYTES_V1)
+    if bytes.is_none(): return Err("quarantine-source-unreadable")
+    if not dir_create_all("{root}/quarantine"): return Err("quarantine-directory-unavailable")
+    val evidence = "{root}/quarantine/{generation}.generation"
+    val resident = shared_generation_store_bytes_v1(root)
+    val growth = if file_exists(evidence): 0 else: bytes!.len()
+    if resident < 0 or growth > SHARED_GENERATION_MAX_BYTES_V1 - resident:
+        return Err("quarantine-exceeds-store-bound")
+    if not file_create_excl(evidence, bytes!):
+        val retained = unsafe(capabilities: [ffi]):
+            rt_file_read_regular_no_follow_bounded(evidence, SHARED_GENERATION_MAX_BYTES_V1)
+        if retained.is_none() or retained! != bytes!: return Err("quarantine-evidence-conflict")
+    # Persist the quarantine directory entry in root before deleting source.
+    if not file_fsync(evidence) or not file_fsync("{root}/quarantine") or not file_fsync(root):
+        return Err("quarantine-evidence-sync-failed")
+    if not file_delete(source) or not file_fsync("{root}/generations"):
+        return Err("quarantine-generation-unlink-failed")
+    if not file_delete("{root}/CURRENT") or not file_fsync(root):
+        return Err("quarantine-current-unlink-failed")
+    Ok(())
+
+# Driver store construction delegates filesystem creation/process incarnation
+# to the same owner as publication. An unavailable process identity stays closed.
+# @allow(primitive_api) cache-contract predicate/scalar: bool validity verdicts and i64 epochs/limits/pids match the sibling v1 cache API surface
+pub fn shared_generation_prepare_root_v2(root: text) -> bool:
+    root != "" and dir_create_all("{root}/generations") and
+        dir_create_all("{root}/leases")
+
+pub fn shared_generation_process_owner_v2() -> text?:
+    val pid = getpid()
+    val start = rt_process_start_identity(pid)
+    if pid <= 0 or start <= 0: return None
+    Some("pid:{pid}:{start}")
+
+# Never reuse a store incarnation while its cache root exists. The exclusive
+# marker remains after store closure; allocation is bounded and fails closed.
+pub fn shared_generation_store_incarnation_v2(root: text, owner: text) -> text?:
+    if root == "" or owner == "" or not dir_create_all("{root}/owners"): return None
+    val lock = file_lock("{root}/authority.lock", 10)
+    if lock < 0: return None
+    val names = dir_list_optional("{root}/owners")
+    if names.is_none() or names!.len() >= SHARED_GENERATION_MAX_ENTRIES_V1:
+        val _ = file_unlock(lock)
+        return None
+    val path = shared_generation_exclusive_stage_v1("{root}/owners/store", owner, owner)
+    val synced = path != "" and file_fsync(path) and file_fsync("{root}/owners") and file_fsync(root)
+    val _ = file_unlock(lock)
+    if not synced: return None
+    Some(sha256_text(path))
+
+# Exact worst-case wrapper width for a bounded payload, 64-byte parent digest
+# and largest nonnegative i64 ordinal. Zero is an unavailable/invalid bound.
+# @allow(primitive_api) cache-contract predicate/scalar: bool validity verdicts and i64 epochs/limits/pids match the sibling v1 cache API surface
+pub fn shared_generation_encoded_bound_v2(payload_limit: i64) -> i64:
+    if payload_limit <= 0 or payload_limit > SHARED_GENERATION_MAX_BYTES_V1: return 0
+    val overhead = SHARED_GENERATION_SCHEMA_V1.len() + "\nparent=".len() + 64 +
+        "\nordinal=".len() + 19 + "\npayload-bytes=".len() + "{payload_limit}".len() + 1
+    if payload_limit > SHARED_GENERATION_MAX_BYTES_V1 - overhead: return 0
+    payload_limit + overhead

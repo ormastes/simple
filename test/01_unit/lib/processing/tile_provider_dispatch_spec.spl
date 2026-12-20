@@ -1,0 +1,170 @@
+"""
+## Purpose and audience
+Purpose: Prove processing profile and open-route -> executor selection goes through
+an admitted provider descriptor (`admit_backend_provider_abi`), produces an admitted
+provider receipt identity (`ProcessingProviderReceipt`), falls back to cpu-reference
+with host provenance only for portable routes, and fails early with
+`SPL-PROVIDER-ABI-001` for strict or HW-specific routes.
+Audience: STile (Simple Tile) backend and processing engineers.
+"""
+# @req: REQ-STILE-PLUG-001 — STile pluggable backend dispatch.
+
+use std.common.processing.backend_profile.{
+    ProcessingBackendProfile, ProcessingProfileRoute,
+    processing_backend_profile_route, processing_route_is_strict_or_hw_specific,
+    processing_backend_uses_vulkan_ring,
+    PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_CUDA_NATIVE, PROCESSING_GROUP_VULKAN_RING
+}
+use std.common.processing.backend_provider_admission.{BackendProviderDescriptor}
+use std.gc_async_mut.processing.profile_dispatch.{
+    ProcessingProviderReceipt,
+    processing_select_provider, processing_select_route_provider,
+    processing_default_provider_registry,
+    PROCESSING_PROVIDER_HOST, PROCESSING_PROVIDER_ABI_VERSION
+}
+use std.spec.step
+
+fn _vk(abi: i64, caps: [text]) -> BackendProviderDescriptor:
+    BackendProviderDescriptor(group: PROCESSING_GROUP_VULKAN_RING, abi_version: abi,
+        host_triple: PROCESSING_PROVIDER_HOST, capabilities: caps)
+
+describe "processing profile provider dispatch":
+    it "admits the vulkan-ring descriptor and produces a provider receipt for strict vulkan":
+        step("Verify: strict vulkan resolves to the admitted vulkan-ring provider receipt")
+        val reg = processing_default_provider_registry()
+        match processing_select_provider(ProcessingBackendProfile.VulkanStrict, reg):
+            case Ok(sel):
+                expect(sel.group).to_equal(PROCESSING_GROUP_VULKAN_RING)
+                expect(sel.strict).to_equal(true)
+                expect(sel.host_fallback).to_equal(false)
+                expect(sel.receipt.provider_id).to_equal(PROCESSING_GROUP_VULKAN_RING)
+                expect(sel.receipt.receipt_identity.contains(PROCESSING_GROUP_VULKAN_RING)).to_equal(true)
+                expect(sel.receipt.abi_version).to_equal(PROCESSING_PROVIDER_ABI_VERSION)
+                expect(sel.receipt.then_host).to_equal(false)
+            case Err(reason):
+                expect(reason).to_equal("")
+
+    it "keeps the vulkan-ring helper consistent with the route":
+        expect(processing_backend_uses_vulkan_ring(ProcessingBackendProfile.VulkanHybrid)).to_equal(true)
+        expect(processing_backend_uses_vulkan_ring(ProcessingBackendProfile.CudaStrict)).to_equal(false)
+        expect(processing_backend_profile_route(ProcessingBackendProfile.CudaHybrid).group).to_equal(PROCESSING_GROUP_CUDA_NATIVE)
+
+    it "falls back to cpu-reference with host origin for a portable route":
+        step("Verify: hybrid vulkan with no provider runs on host")
+        var none: [BackendProviderDescriptor] = []
+        match processing_select_provider(ProcessingBackendProfile.VulkanHybrid, none):
+            case Ok(sel):
+                expect(sel.group).to_equal(PROCESSING_GROUP_CPU_REFERENCE)
+                expect(sel.host_fallback).to_equal(true)
+                expect(sel.origin_label).to_equal("VulkanThenHost")
+                expect(sel.receipt.provider_id).to_equal(PROCESSING_GROUP_CPU_REFERENCE)
+                expect(sel.receipt.then_host).to_equal(true)
+            case Err(reason):
+                expect(reason).to_equal("")
+
+    it "fails early with missing-capability for a strict route with no provider":
+        var none: [BackendProviderDescriptor] = []
+        match processing_select_provider(ProcessingBackendProfile.VulkanStrict, none):
+            case Ok(sel):
+                expect(sel.group).to_equal("")
+            case Err(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+                expect(reason.contains("missing-capability")).to_equal(true)
+
+    it "fails strict when the provider lacks a required capability":
+        val reg = [_vk(PROCESSING_PROVIDER_ABI_VERSION, ["jit_execute"])]
+        match processing_select_provider(ProcessingBackendProfile.VulkanStrict, reg):
+            case Ok(sel):
+                expect(sel.group).to_equal("")
+            case Err(reason):
+                expect(reason.contains("missing-capability")).to_equal(true)
+                expect(reason.contains("cross_target")).to_equal(true)
+
+    it "refuses an ABI-mismatched provider (strict fails, hybrid falls back)":
+        val reg = [_vk(PROCESSING_PROVIDER_ABI_VERSION + 1, ["jit_execute", "cross_target"])]
+        match processing_select_provider(ProcessingBackendProfile.VulkanStrict, reg):
+            case Ok(sel):
+                expect(sel.group).to_equal("")
+            case Err(reason):
+                expect(reason.contains("abi-mismatch")).to_equal(true)
+        match processing_select_provider(ProcessingBackendProfile.VulkanHybrid, reg):
+            case Ok(sel):
+                expect(sel.host_fallback).to_equal(true)
+                expect(sel.origin_label).to_equal("VulkanThenHost")
+                expect(sel.receipt.then_host).to_equal(true)
+            case Err(reason):
+                expect(reason).to_equal("")
+
+    it "loads no tile provider for a non-tile cpu-reference build":
+        step("Verify: cpu-reference never consults the registry")
+        val broken = [_vk(PROCESSING_PROVIDER_ABI_VERSION + 9, ["bogus"])]
+        match processing_select_provider(ProcessingBackendProfile.CpuReference, broken):
+            case Ok(sel):
+                expect(sel.group).to_equal(PROCESSING_GROUP_CPU_REFERENCE)
+                expect(sel.host_fallback).to_equal(false)
+                expect(sel.receipt.provider_id).to_equal(PROCESSING_GROUP_CPU_REFERENCE)
+                expect(sel.receipt.then_host).to_equal(false)
+            case Err(reason):
+                expect(reason).to_equal("")
+        val defaults = processing_default_provider_registry()
+        var has_cpu = false
+        for d in defaults:
+            if d.group == PROCESSING_GROUP_CPU_REFERENCE:
+                has_cpu = true
+        expect(has_cpu).to_equal(false)
+
+    it "admits open non-enum provider routes with tile.* capabilities":
+        step("Verify: open provider route such as tile-tilelang is admitted by receipt without profile enum changes")
+        val route = ProcessingProfileRoute(
+            group: "tile-tilelang",
+            required_caps: ["tile.op.gemm", "tile.dtype.f16f32", "tile.route.tilelang"],
+            strict: false
+        )
+        val reg = [
+            BackendProviderDescriptor(
+                group: "tile-tilelang",
+                abi_version: PROCESSING_PROVIDER_ABI_VERSION,
+                host_triple: PROCESSING_PROVIDER_HOST,
+                capabilities: ["tile.op.gemm", "tile.dtype.f16f32", "tile.layout.row_major", "tile.route.tilelang"]
+            )
+        ]
+        match processing_select_route_provider(route, reg):
+            case Ok(sel):
+                expect(sel.group).to_equal("tile-tilelang")
+                expect(sel.host_fallback).to_equal(false)
+                expect(sel.receipt.provider_id).to_equal("tile-tilelang")
+                expect(sel.receipt.receipt_identity.contains("tile-tilelang")).to_equal(true)
+                expect(sel.receipt.then_host).to_equal(true)
+            case Err(reason):
+                expect(reason).to_equal("")
+
+    it "never falls back for HW-specific or non-portable tile.route.* configs":
+        step("Verify: tile.hw.* and non-portable tile.route.* fail early with SPL-PROVIDER-ABI-001 even when strict=false")
+        val hw_route = ProcessingProfileRoute(
+            group: "tile-cuda-tile-ir",
+            required_caps: ["tile.op.gemm", "tile.route.cuda_tile_ir", "tile.hw.sm121"],
+            strict: false
+        )
+        expect(processing_route_is_strict_or_hw_specific(hw_route)).to_equal(true)
+        var none: [BackendProviderDescriptor] = []
+        match processing_select_route_provider(hw_route, none):
+            case Ok(sel):
+                expect(sel.group).to_equal("")
+            case Err(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+                expect(reason.contains("missing-capability")).to_equal(true)
+
+        val portable_route = ProcessingProfileRoute(
+            group: "tile-tilelang",
+            required_caps: ["tile.op.gemm", "tile.route.portable"],
+            strict: false
+        )
+        expect(processing_route_is_strict_or_hw_specific(portable_route)).to_equal(false)
+        match processing_select_route_provider(portable_route, none):
+            case Ok(sel):
+                expect(sel.group).to_equal(PROCESSING_GROUP_CPU_REFERENCE)
+                expect(sel.host_fallback).to_equal(true)
+                expect(sel.receipt.provider_id).to_equal(PROCESSING_GROUP_CPU_REFERENCE)
+                expect(sel.receipt.then_host).to_equal(true)
+            case Err(reason):
+                expect(reason).to_equal("")

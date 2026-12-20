@@ -1,0 +1,181 @@
+# Native macOS regression fixture for RetainedFile write/read/nofollow + PackageArchiveSpoolV1
+# + native collect_package_archive_host evidence (TODO 787).
+use std.nogc_sync_mut.io.retained_file.{
+    retained_file_open, retained_file_read_exact_at, retained_file_identity_unchanged,
+    retained_file_sync, retained_directory_is_real_no_follow
+}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove}
+use std.nogc_sync_mut.io.snapshot_links.{snapshot_symlink_create_nofollow_v1}
+use std.common.crypto.sha256.{sha256_bytes_hex}
+use std.common.storage_roots.{CanonicalPath}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
+use app.pkg.archive_host.{PackageHostCompatibility, collect_package_archive_host}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveSelection}
+use app.pkg.archive_spool.{PackageArchiveSpoolPhaseV1, create_package_archive_spool_v1}
+use app.pkg.storage.{PackageStorageSelection}
+
+fn _spool_payload() -> [u8]:
+    var bytes: [u8] = []
+    var i = 0
+    while i < 24:
+        bytes.push(((i * 17 + 5) % 256) as u8)
+        i = i + 1
+    bytes
+
+fn main() -> i32:
+    val compatibility = PackageHostCompatibility(
+        package_epoch: 3, compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: Some(9))
+    val host = match collect_package_archive_host(compatibility):
+        case Ok(value): value
+        case Err(reason):
+            print "MACOS_SPOOL_FAIL|case=host|reason={reason}"
+            return 1
+    if not host.triple.ends_with("-apple-darwin") or host.libc.? or host.libc_version.?:
+        print "MACOS_SPOOL_FAIL|case=host_triple|triple={host.triple}"
+        return 2
+
+    val root = match secure_temp_dir("/tmp", "retained-macos-spool-"):
+        case Err(reason):
+            print "MACOS_SPOOL_FAIL|case=setup|reason={reason}"
+            return 3
+        case Ok(path): path
+
+    val payload = _spool_payload()
+    val expected_sha256 = sha256_bytes_hex(payload)
+    val regular = "{root}/regular.bin"
+    val regular_link = "{root}/regular-link.bin"
+    val subdir = "{root}/subdir"
+    val subdir_link = "{root}/subdir-link"
+    val spool_parent = "{root}/spool-parent"
+    var failure = 0
+
+    if not dir_create(subdir, false) or not dir_create(spool_parent, false):
+        failure = 4
+
+    if failure == 0:
+        match retained_file_open(regular, 24u64, true):
+            case Err(reason):
+                print "MACOS_SPOOL_FAIL|case=create|reason={reason}"
+                failure = 5
+            case Ok(writer):
+                var w = writer
+                match w.write(payload):
+                    case Err(reason):
+                        print "MACOS_SPOOL_FAIL|case=write|reason={reason}"
+                        failure = 6
+                    case Ok(ok):
+                        if not ok: failure = 6
+                if failure == 0 and not retained_file_sync(w):
+                    failure = 7
+                if not w.close() and failure == 0:
+                    failure = 8
+
+    if failure == 0:
+        match retained_file_open(regular, 24u64):
+            case Err(reason):
+                print "MACOS_SPOOL_FAIL|case=reopen|reason={reason}"
+                failure = 9
+            case Ok(reader):
+                var r = reader
+                match retained_file_read_exact_at(r, 4u64, 8):
+                    case Err(reason):
+                        print "MACOS_SPOOL_FAIL|case=pread|reason={reason}"
+                        failure = 10
+                    case Ok(slice):
+                        if slice.len() != 8 or slice[0] != payload[4] or slice[7] != payload[11]:
+                            failure = 10
+                if failure == 0:
+                    match r.read_exact(24):
+                        case Err(_): failure = 11
+                        case Ok(all_bytes):
+                            if all_bytes != payload: failure = 11
+                if failure == 0:
+                    match retained_file_identity_unchanged(r):
+                        case Ok(true): ()
+                        case _: failure = 12
+                if not r.close() and failure == 0:
+                    failure = 13
+
+    if failure == 0:
+        match retained_file_open(regular, 24u64, true):
+            case Err(_): ()
+            case Ok(dup):
+                var d = dup
+                val _c = d.close()
+                failure = 14
+
+    if failure == 0 and not snapshot_symlink_create_nofollow_v1(root, regular_link, "regular.bin", 1):
+        failure = 15
+    if failure == 0:
+        match retained_file_open(regular_link, 24u64):
+            case Err(_): ()
+            case Ok(linked):
+                var l = linked
+                val _c = l.close()
+                failure = 16
+
+    if failure == 0 and not retained_directory_is_real_no_follow(subdir):
+        failure = 17
+    if failure == 0 and not snapshot_symlink_create_nofollow_v1(root, subdir_link, "subdir", 2):
+        failure = 18
+    if failure == 0 and retained_directory_is_real_no_follow(subdir_link):
+        failure = 19
+
+    if failure == 0:
+        val identity = PackageDescriptorIdentity(
+            registry: "simple.fixture", name: "@fixture/spool", version: "1.0.0", kind: "package")
+        val variant = PackageDescriptorVariant(
+            role: "distribution", host: host.triple, profile: "release", package_epoch: 3,
+            cpu_baseline: None, libc: None, minimum_libc: None,
+            compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: Some(9),
+            phase: Some(PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: 4)))
+        val candidate = PackageArchiveCandidate(variant: variant, sha256: expected_sha256, length: 24)
+        val selection = PackageArchiveSelection(
+            identity: identity, sidecar_sha256: "a".repeat(64), artifact: candidate)
+        val storage = PackageStorageSelection(path: CanonicalPath(value: spool_parent), receipts: [])
+        match create_package_archive_spool_v1(selection, storage, 64):
+            case Err(reason):
+                print "MACOS_SPOOL_FAIL|case=spool_create|reason={reason}"
+                failure = 20
+            case Ok(created):
+                var spool = created
+                match spool.append(payload):
+                    case Err(reason):
+                        print "MACOS_SPOOL_FAIL|case=spool_append|reason={reason}"
+                        failure = 21
+                    case Ok(_): ()
+                if failure == 0:
+                    match spool.verify_finish():
+                        case Err(reason):
+                            print "MACOS_SPOOL_FAIL|case=spool_verify|reason={reason}"
+                            failure = 22
+                        case Ok(_): ()
+                if failure == 0 and spool.phase != PackageArchiveSpoolPhaseV1.Verified:
+                    failure = 23
+                if failure == 0:
+                    match spool.read_at(6, 10):
+                        case Err(reason):
+                            print "MACOS_SPOOL_FAIL|case=spool_read_at|reason={reason}"
+                            failure = 24
+                        case Ok(chunk):
+                            if chunk.len() != 10 or chunk[0] != payload[6] or chunk[9] != payload[15]:
+                                failure = 24
+                match spool.close():
+                    case Err(reason):
+                        print "MACOS_SPOOL_FAIL|case=spool_close|reason={reason}"
+                        if failure == 0: failure = 25
+                    case Ok(_): ()
+
+    val _c1 = file_remove(regular_link)
+    val _c2 = file_remove(subdir_link)
+    val _c3 = file_remove(regular)
+    val _c4 = dir_remove(subdir, false)
+    val _c5 = dir_remove(spool_parent, false)
+    val _c6 = dir_remove(root, false)
+
+    if failure != 0:
+        print "MACOS_SPOOL_FAIL|case={failure}"
+        return failure
+    print "MACOS_SPOOL_PASS|host={host.triple}|checks=8"
+    0

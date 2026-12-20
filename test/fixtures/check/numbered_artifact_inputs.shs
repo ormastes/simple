@@ -1,0 +1,60 @@
+#!/bin/sh
+# Run the real guard against isolated staged, working, and committed inputs.
+set -eu
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+repo="$tmp/test repo"
+mkdir -p "$repo/scripts/audit" "$repo/doc/design area" "$tmp/bin" "$tmp/private scratch"
+guard=scripts/audit/numbered-artifact-guard.shs
+cp "$guard" "$repo/$guard"
+cd "$repo"
+git init -q
+git config core.hooksPath /dev/null
+git config commit.gpgSign false
+git config user.name fixture
+git config user.email fixture@example.com
+echo original >"doc/design area/subject.md"
+git add -A
+git commit -qm initial
+base=$(git rev-parse HEAD)
+export REAL_GIT="$(command -v git)"
+cat > "$tmp/bin/git" <<'SH'
+#!/bin/sh
+"$REAL_GIT" "$@" || exit $?
+if [ "$1" = "$FAULT" ]; then exit 9; fi
+SH
+chmod +x "$tmp/bin/git"
+checks=0
+check() {
+    fault=$1 expected=$2 message=$3
+    shift 3
+    rc=0
+    PATH="$tmp/bin:$PATH" FAULT="$fault" TMPDIR="$tmp/private scratch" \
+        sh "$guard" "$@" >"$tmp/output" 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected" ] || ! grep -Fq "$message" "$tmp/output"; then
+        echo "unexpected rc=$rc for $fault $*" >&2
+        cat "$tmp/output" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+check clean 0 '0 path(s) classified' --working
+check clean 0 '0 path(s) classified' --staged
+check clean 0 '0 path(s) classified' --changed-from HEAD
+check missing 2 'nothing was checked' --changed-from absent-ref
+name='doc/design area/renamed subject_v2.md'
+git mv 'doc/design area/subject.md' "$name"
+check status 2 'nothing was checked' --working
+check diff 2 'nothing was checked' --staged
+check ls-files 2 'nothing was checked' --all
+check rename 1 "$name" --working
+check rename 1 "$name" --staged
+git commit -qm rename
+check diff 2 'nothing was checked' --changed-from "$base"
+check rename 1 "$name" --changed-from "$base"
+echo new >'doc/design area/untracked subject_v2.md'
+check untracked 1 'doc/design area/untracked subject_v2.md' --working
+[ -z "$(ls -A "$tmp/private scratch")" ]
+echo "PASS $checks numbered artifact inventory controls"

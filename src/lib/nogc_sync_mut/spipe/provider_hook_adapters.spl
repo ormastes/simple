@@ -1,0 +1,419 @@
+# SPipe provider hook inbound/outbound wire adapters and capability matrix.
+# Pure Simple implementation with zero external dependencies and no host I/O.
+
+use std.nogc_sync_mut.spipe.hook_event.{
+    HookEventV2, HookDecisionV2, spipe_hook_normalize_provider,
+    spipe_hook_normalize_v2, spipe_hook_decision_to_json
+}
+
+pub struct ProviderInboundEventV1:
+    provider: text
+    event: HookEventV2
+    hook_timed_out: bool
+    child_attribution_ambiguous: bool
+    diagnostic: text
+
+pub struct ProviderCapabilityCellV1:
+    provider: text
+    operation: text
+    mode: text
+    qualified_on_host: bool
+    limitation: text
+
+fn _json_q(s: text) -> text:
+    val out = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "").replace("\t", " ")
+    "\"" + out + "\""
+
+fn _json_str_kv(key: text, value: text) -> text:
+    _json_q(key) + ":" + _json_q(value)
+
+fn _json_raw_kv(key: text, raw_json_value: text) -> text:
+    _json_q(key) + ":" + raw_json_value
+
+fn _json_bool_kv(key: text, value: bool) -> text:
+    val b = if value: "true" else: "false"
+    _json_q(key) + ":" + b
+
+fn _json_skip_ws(s: text, pos: i64) -> i64:
+    val n = s.byte_len()
+    var p = pos
+    while p < n:
+        val b = s.byte_at(p)
+        if b == 32 or b == 10 or b == 13 or b == 9:
+            p = p + 1
+        else:
+            return p
+    p
+
+fn _json_scan_string_end(s: text, quote_pos: i64) -> i64:
+    val n = s.byte_len()
+    var i = quote_pos + 1
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 92:
+            i = i + 2
+        elif b == 34:
+            return i + 1
+        else:
+            i = i + 1
+    n
+
+fn _json_scan_atom_end(s: text, start: i64) -> i64:
+    val n = s.byte_len()
+    var i = start
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 32 or b == 10 or b == 13 or b == 9 or b == 44 or b == 125 or b == 93:
+            return i
+        i = i + 1
+    n
+
+fn _json_unescape(raw: text) -> text:
+    if not raw.contains("\\"):
+        return raw
+    val n = raw.byte_len()
+    var parts: [text] = []
+    var i: i64 = 0
+    var span_start: i64 = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b == 92 and i + 1 < n:
+            if i > span_start:
+                parts.push(raw.slice(span_start, i))
+            val esc = raw.byte_at(i + 1)
+            if esc == 34:
+                parts.push("\"")
+            elif esc == 92:
+                parts.push("\\")
+            elif esc == 47:
+                parts.push("/")
+            elif esc == 110:
+                parts.push("\n")
+            elif esc == 114:
+                parts.push("\r")
+            elif esc == 116:
+                parts.push("\t")
+            else:
+                parts.push(raw.slice(i + 1, i + 2))
+            i = i + 2
+            span_start = i
+        else:
+            i = i + 1
+    if span_start < n:
+        parts.push(raw.slice(span_start, n))
+    parts.join("")
+
+fn _json_find_field(raw_json: text, target_key: text) -> (text, text):
+    val n = raw_json.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = raw_json.byte_at(i)
+        if b == 34:
+            val key_end = _json_scan_string_end(raw_json, i)
+            var key_content_end = if key_end > i + 1 and raw_json.byte_at(key_end - 1) == 34: key_end - 1 else: key_end
+            if key_content_end < i + 1:
+                key_content_end = i + 1
+            val key_str = _json_unescape(raw_json.slice(i + 1, key_content_end))
+            val after_ws = _json_skip_ws(raw_json, key_end)
+            if after_ws < n and raw_json.byte_at(after_ws) == 58:
+                val val_start = _json_skip_ws(raw_json, after_ws + 1)
+                if val_start >= n:
+                    return ("none", "")
+                val vb = raw_json.byte_at(val_start)
+                if vb == 34:
+                    val val_end = _json_scan_string_end(raw_json, val_start)
+                    var val_content_end = if val_end > val_start + 1 and raw_json.byte_at(val_end - 1) == 34: val_end - 1 else: val_end
+                    if val_content_end < val_start + 1:
+                        val_content_end = val_start + 1
+                    val val_str = _json_unescape(raw_json.slice(val_start + 1, val_content_end))
+                    if key_str == target_key:
+                        return ("string", val_str)
+                    i = val_end
+                elif vb == 123 or vb == 91:
+                    if key_str == target_key:
+                        return ("composite", raw_json.slice(val_start, val_start + 1))
+                    i = val_start + 1
+                else:
+                    val atom_end = _json_scan_atom_end(raw_json, val_start)
+                    val atom_str = raw_json.slice(val_start, atom_end).trim()
+                    if key_str == target_key:
+                        return ("atom", atom_str)
+                    i = atom_end
+            else:
+                i = key_end
+        else:
+            i = i + 1
+    ("none", "")
+
+fn _parse_i64(s: text, default_val: i64) -> i64:
+    val clean = s.trim()
+    val n = clean.byte_len()
+    if n == 0:
+        return default_val
+    var i: i64 = 0
+    var neg = false
+    if clean.byte_at(0) == 45:
+        neg = true
+        i = 1
+    elif clean.byte_at(0) == 43:
+        i = 1
+    if i >= n:
+        return default_val
+    var acc: i64 = 0
+    var saw_digit = false
+    while i < n:
+        val b = clean.byte_at(i)
+        if b >= 48 and b <= 57:
+            acc = acc * 10 + (b - 48)
+            saw_digit = true
+            i = i + 1
+        else:
+            return default_val
+    if not saw_digit:
+        return default_val
+    if neg: -acc else: acc
+
+fn _json_get_str(raw_json: text, key: text) -> text:
+    val (kind, v) = _json_find_field(raw_json, key)
+    if kind == "string":
+        return v
+    ""
+
+fn _json_get_i64(raw_json: text, key: text, default_val: i64) -> i64:
+    val (kind, v) = _json_find_field(raw_json, key)
+    if kind == "atom" or kind == "string":
+        return _parse_i64(v, default_val)
+    default_val
+
+fn _json_get_bool(raw_json: text, key: text) -> bool:
+    val (kind, v) = _json_find_field(raw_json, key)
+    if kind == "atom" or kind == "string":
+        val lower = v.to_lower()
+        return lower == "true" or lower == "1"
+    false
+
+fn _detect_timeout_marker(event_name: text, raw_json: text) -> bool:
+    if event_name.to_lower().contains("timeout"):
+        return true
+    val (to_kind, to_val) = _json_find_field(raw_json, "timed_out")
+    if to_kind == "atom" or to_kind == "string":
+        val lv = to_val.to_lower()
+        if lv == "true" or lv == "1":
+            return true
+        if lv == "false" or lv == "0":
+            return false
+    val (hto_kind, hto_val) = _json_find_field(raw_json, "hook_timed_out")
+    if hto_kind == "atom" or hto_kind == "string":
+        if hto_val.to_lower() == "true":
+            return true
+    val (t_kind, t_val) = _json_find_field(raw_json, "timeout")
+    if t_kind == "atom":
+        val lt = t_val.to_lower()
+        if lt == "true" or lt == "1":
+            return true
+        if lt == "false" or lt == "0":
+            return false
+        if t_val != "":
+            return true
+    elif t_kind == "string":
+        if t_val != "" and t_val.to_lower() != "false":
+            return true
+    elif t_kind == "composite":
+        return true
+    val status = _json_get_str(raw_json, "status").to_lower()
+    if status.contains("timeout") or status == "timed_out":
+        return true
+    val err = _json_get_str(raw_json, "error").to_lower()
+    if err.contains("timeout") or err.contains("timed_out"):
+        return true
+    val reason = _json_get_str(raw_json, "reason").to_lower()
+    if reason.contains("timeout") or reason.contains("timed_out"):
+        return true
+    if raw_json.to_lower().contains("\"timeout\""):
+        return true
+    false
+
+pub fn spipe_provider_parse_inbound(
+    provider: text,
+    event_name: text,
+    raw_json: text,
+    run_id: text,
+    parent_id: text,
+    child_id: text,
+    generation: i64,
+    attempt: i64,
+    seq: i64
+) -> ProviderInboundEventV1:
+    val norm = spipe_hook_normalize_provider(provider)
+    var tool_name = _json_get_str(raw_json, "tool_name")
+    if tool_name == "":
+        tool_name = _json_get_str(raw_json, "tool")
+    var file_path = _json_get_str(raw_json, "file_path")
+    if file_path == "":
+        file_path = _json_get_str(raw_json, "path")
+    val offset = _json_get_i64(raw_json, "offset", 0)
+    val limit = _json_get_i64(raw_json, "limit", 0)
+    val alias_target = _json_get_str(raw_json, "alias_target")
+    val conversation_id = _json_get_str(raw_json, "conversation_id")
+    val cwd = _json_get_str(raw_json, "cwd")
+    val repo = _json_get_str(raw_json, "repo")
+    val stage = _json_get_str(raw_json, "stage")
+    val module_name = _json_get_str(raw_json, "module_name")
+    val windowed = (offset > 0) or (limit > 0) or _json_get_bool(raw_json, "windowed")
+
+    val event = spipe_hook_normalize_v2(
+        norm,
+        event_name,
+        tool_name,
+        run_id,
+        parent_id,
+        child_id,
+        generation,
+        attempt,
+        seq,
+        cwd,
+        repo,
+        file_path,
+        windowed,
+        offset,
+        limit,
+        alias_target,
+        stage,
+        module_name
+    )
+
+    val timed_out = _detect_timeout_marker(event_name, raw_json)
+    var hook_timed_out = timed_out
+    var child_ambiguous = false
+    var diagnostic = ""
+
+    if norm == "kimi" and timed_out:
+        hook_timed_out = true
+        diagnostic = "kimi fail-open timeout cannot grant protected access"
+    elif norm == "antigravity":
+        val shared_conv = _json_get_bool(raw_json, "shared_conversation")
+        val explicit_bind = _json_get_bool(raw_json, "managed_child_bind") or _json_get_bool(raw_json, "bound_acknowledged") or _json_get_bool(raw_json, "managed_launch")
+        val conv_as_child = conversation_id != "" and child_id == conversation_id and (not explicit_bind)
+        if child_id == "" or conv_as_child or (shared_conv and (not explicit_bind)):
+            child_ambiguous = true
+            diagnostic = "conversation_id alone cannot attribute concurrent children without managed launch"
+        elif timed_out:
+            diagnostic = "antigravity hook timed out"
+    elif timed_out:
+        diagnostic = "hook timed out"
+
+    ProviderInboundEventV1(
+        provider: norm,
+        event: event,
+        hook_timed_out: hook_timed_out,
+        child_attribution_ambiguous: child_ambiguous,
+        diagnostic: diagnostic
+    )
+
+fn _reason_with_replacement(d: HookDecisionV2) -> text:
+    if d.replacement_command == "":
+        return d.reason
+    if d.reason == "":
+        return d.replacement_command
+    if d.reason.contains(d.replacement_command):
+        return d.reason
+    d.reason + " (use: " + d.replacement_command + ")"
+
+pub fn spipe_provider_render_outbound(provider: text, decision: HookDecisionV2) -> text:
+    val norm = spipe_hook_normalize_provider(provider)
+    val is_block = decision.decision == "deny" or decision.decision == "block_conflict"
+    val full_reason = _reason_with_replacement(decision)
+
+    if norm == "claude":
+        if is_block:
+            val inner = "{" +
+                _json_str_kv("hookEventName", "PreToolUse") + "," +
+                _json_str_kv("permissionDecision", "deny") + "," +
+                _json_str_kv("permissionDecisionReason", full_reason) +
+            "}"
+            return "{" + _json_raw_kv("hookSpecificOutput", inner) + "}"
+        if decision.decision == "hint":
+            val inner = "{" +
+                _json_str_kv("hookEventName", "PreToolUse") + "," +
+                _json_str_kv("additionalContext", full_reason) +
+            "}"
+            return "{" + _json_raw_kv("hookSpecificOutput", inner) + "}"
+        return "{" + "}"
+
+    if norm == "codex":
+        val gap_note = "codex documented tool-hook coverage gaps require independent broker isolation"
+        return "{" +
+            _json_str_kv("decision", decision.decision) + "," +
+            _json_str_kv("reason", decision.reason) + "," +
+            _json_str_kv("replacement_command", decision.replacement_command) + "," +
+            _json_str_kv("coverage_gap_note", gap_note) +
+        "}"
+
+    if norm == "antigravity":
+        val agy_dec = if is_block: "block" else: "allow"
+        return "{" +
+            _json_str_kv("decision", agy_dec) + "," +
+            _json_str_kv("reason", full_reason) +
+        "}"
+
+    if norm == "kimi":
+        if is_block:
+            return "{" +
+                _json_str_kv("decision", "deny") + "," +
+                _json_str_kv("reason", decision.reason) + "," +
+                _json_str_kv("replacement_command", decision.replacement_command) +
+            "}"
+        return "{" +
+            _json_str_kv("decision", "allow") + "," +
+            _json_str_kv("context", full_reason) +
+        "}"
+
+    spipe_hook_decision_to_json(decision)
+
+fn _cell(provider: text, operation: text, mode: text, limitation: text) -> ProviderCapabilityCellV1:
+    ProviderCapabilityCellV1(
+        provider: provider,
+        operation: operation,
+        mode: mode,
+        qualified_on_host: false,
+        limitation: limitation
+    )
+
+pub fn spipe_provider_capability_matrix() -> [ProviderCapabilityCellV1]:
+    [
+        # claude
+        _cell("claude", "testdb_lookup", "managed", "PreToolUse deny + child binding supported in fixture; live external Claude CLI session not yet qualified"),
+        _cell("claude", "sdn_query", "managed", "PreToolUse deny + protected store routing supported in fixture; live external Claude CLI session not yet qualified"),
+        _cell("claude", "source_lsp", "hook_guided", "PreToolUse additionalContext guides simple-lsp-navigate; fallback bounded read allowed; live external client not yet qualified"),
+        _cell("claude", "markdown_outline", "hook_guided", "PreToolUse additionalContext guides markdown-outline; fallback bounded read allowed; live external client not yet qualified"),
+        # codex
+        _cell("codex", "testdb_lookup", "hook_guided", "codex documented tool-hook coverage gaps require independent broker isolation for non-hooked paths; live external client not yet qualified"),
+        _cell("codex", "sdn_query", "hook_guided", "codex documented tool-hook coverage gaps require independent broker isolation for non-hooked paths; live external client not yet qualified"),
+        _cell("codex", "source_lsp", "hook_guided", "tool_start/PreToolUse guidance via replacement_command; non-hooked paths bypass hook layer; live external client not yet qualified"),
+        _cell("codex", "markdown_outline", "hook_guided", "tool_start/PreToolUse guidance via replacement_command; non-hooked paths bypass hook layer; live external client not yet qualified"),
+        # antigravity
+        _cell("antigravity", "testdb_lookup", "observe_only", "conversation_id alone cannot attribute concurrent children without managed launch; live external client not yet qualified"),
+        _cell("antigravity", "sdn_query", "observe_only", "conversation_id alone cannot attribute concurrent children without managed launch; live external client not yet qualified"),
+        _cell("antigravity", "source_lsp", "observe_only", "observe-only diagnostics without managed child attribution; live external client not yet qualified"),
+        _cell("antigravity", "markdown_outline", "observe_only", "observe-only diagnostics without managed child attribution; live external client not yet qualified"),
+        # kimi
+        _cell("kimi", "testdb_lookup", "hook_guided", "kimi fail-open hook timeout cannot grant managed access; requires trusted reader receipt; live external client not yet qualified"),
+        _cell("kimi", "sdn_query", "hook_guided", "kimi fail-open hook timeout cannot grant managed access; requires trusted reader receipt; live external client not yet qualified"),
+        _cell("kimi", "source_lsp", "hook_guided", "pre_tool hook guidance only; fail-open timeout falls back without blocking; live external client not yet qualified"),
+        _cell("kimi", "markdown_outline", "hook_guided", "pre_tool hook guidance only; fail-open timeout falls back without blocking; live external client not yet qualified")
+    ]
+
+pub fn spipe_provider_capability_matrix_json() -> text:
+    val cells = spipe_provider_capability_matrix()
+    var items: [text] = []
+    for c in cells:
+        items.push(
+            "{" +
+                _json_str_kv("provider", c.provider) + "," +
+                _json_str_kv("operation", c.operation) + "," +
+                _json_str_kv("mode", c.mode) + "," +
+                _json_bool_kv("qualified_on_host", c.qualified_on_host) + "," +
+                _json_str_kv("limitation", c.limitation) +
+            "}"
+        )
+    "[" + items.join(",") + "]"

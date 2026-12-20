@@ -1,0 +1,835 @@
+#!/bin/sh
+# Refuse to push a C runtime that does not compile.
+#
+# ---------------------------------------------------------------------------
+# WHY THIS EXISTS
+# ---------------------------------------------------------------------------
+# Incident 2026-08-11 (doc/08_tracking/bug/
+# runtime_native_c_uncompilable_unsigned_box_never_implemented_2026-08-11.md):
+# `src/runtime/runtime_native.c` referenced the type `RtCoreUInt` and the
+# functions `rt_core_as_heap_uint` / `rt_value_u64` at 8 sites with ZERO
+# declarations anywhere in the tree. `clang -fsyntax-only` fails outright.
+# The file has NEVER compiled, and it sat in `main` looking green.
+#
+# It looked green because none of the five mandatory pre-push guards compiles
+# anything at all:
+#   * check-no-conflict-tree-push.shs    -- inspects tree entries for
+#                                           .jjconflict* names
+#   * check-no-conflict-markers-push.shs -- greps blob CONTENT for marker text
+#   * check-tree-size-push.shs           -- counts files / entries / bands
+#   * check-test-tree-divergence.shs     -- diffs duplicate test trees
+#   * check-no-revert-push.shs           -- compares blobs against history
+# Every one of them is a TEXT-AND-TREE check. Source that is syntactically
+# well-formed as bytes, non-conflicted, correctly sized, and forward-moving
+# passes all five while being complete nonsense to a compiler. This guard is
+# the missing axis: does the C actually build.
+#
+# ---------------------------------------------------------------------------
+# ALGORITHM
+# ---------------------------------------------------------------------------
+# 1. Enumerate every `*.c` under `src/runtime/` EXCLUDING vendored code
+#    (see VENDOR SCOPE below).
+# 2. For each, run `$CC -fsyntax-only $CFLAGS <file>` -- a parse + semantic
+#    analysis pass with no codegen, no linking, and therefore no build-system
+#    or external-library setup required.
+# 3. Take the exit status DIRECTLY from that invocation. NEVER through a
+#    pipe. A pipeline's `$?` is the LAST command's status (`tail`, `grep`,
+#    `head`), which is almost always 0 -- this repo has produced false greens
+#    exactly that way. Diagnostics go to a temp file; the status comes from
+#    the compiler process itself.
+# 4. Classify each result:
+#      OK      exit 0                              -> counts as compiled
+#      SKIP    exit != 0 AND the only fatal is a
+#              missing header that is NOT in the
+#              repo (an external SDK: wasmtime.h,
+#              a generated ABI header, ...)       -> counts as skipped
+#      FAIL    exit != 0 for any other reason      -> named in the verdict
+#    A SKIP is an honest "this file needs an SDK that is not installed here",
+#    NOT a pass. Skips are reported separately and never inflate the compiled
+#    count. A missing header that DOES exist in the repo is a FAIL, not a
+#    skip -- that is a broken include path, a real defect.
+#
+# ---------------------------------------------------------------------------
+# WHY -fsyntax-only AND NOT A FULL BUILD
+# ---------------------------------------------------------------------------
+# A full build needs CMake, the vendored deps, SDL/GLFW/OpenSSL/SQLite dev
+# packages, and minutes of wall time -- a guard nobody runs is not a guard.
+# `-fsyntax-only` is seconds, needs no libraries, and catches exactly the
+# class of defect that got through: undeclared types, undeclared functions,
+# bad signatures, broken includes. It does NOT catch link errors (a declared
+# but never-defined symbol). That limit is stated here rather than papered
+# over; closing it is a separate, heavier gate.
+#
+# ---------------------------------------------------------------------------
+# VENDOR SCOPE (per CLAUDE.md "Owned-Code Scope")
+# ---------------------------------------------------------------------------
+# Third-party runtime source is NOT ours to fix and is excluded:
+#   src/runtime/vendor/**, miniaudio.h, stb_image.h, stb_truetype.h
+# The three headers are excluded from being COMPILED as translation units;
+# a file of ours that #includes one is still compiled normally.
+#
+# ---------------------------------------------------------------------------
+# NON-VACUITY
+# ---------------------------------------------------------------------------
+# A run that compiled 0 files is an ERROR (exit 2), never a pass. This repo
+# has been bitten repeatedly by checks that scanned nothing and reported
+# success (see .claude/rules/vcs.md). The verdict always states how many
+# files were actually fed to a compiler, so a vacuous run cannot masquerade
+# as a real one. Likewise, if no C compiler exists on this machine, that is
+# ERROR -- absence of a compiler is absence of evidence, not evidence of
+# absence.
+#
+# ---------------------------------------------------------------------------
+# VERDICT CONTRACT (matches the sibling guards)
+# ---------------------------------------------------------------------------
+#   PASS — <n> file(s) compiled, 0 errors            exit 0, n > 0 always
+#   FAIL — <n> file(s) failed to compile: <names>    exit 1
+#   ERROR — nothing was checked                      exit 2
+# The verdict is ALWAYS the last line of stdout.
+#
+# Usage:
+#   check-c-runtime-compiles-push.shs             # scan the working tree
+#   check-c-runtime-compiles-push.shs --root DIR  # scan an alternate root
+#   check-c-runtime-compiles-push.shs --rev REV   # compile the COMMITTED tree
+#   check-c-runtime-compiles-push.shs --selftest  # fixtures only, no scan
+#   check-c-runtime-compiles-push.shs --verbose   # echo per-file results
+#
+# NOTE ON RANGE: unlike the five range-based guards, this one checks a TREE,
+# not a BASE..NEW commit range. Compilability is a property of a tree, not of
+# a delta: a push that changes only a header can break a .c file it never
+# touched, so a changed-files-only scan would be fail-open.
+#
+# WHICH tree, though, is the thing this guard got wrong until 2026-09-07. As a
+# `tree`-mode push row it compiled the shared WORKING CHECKOUT, which under
+# concurrent agent load is not the commit being pushed. `--rev REV` now
+# materialises src/runtime at REV with `git archive` and compiles that — the
+# push hook passes the sha it read off stdin. Selftest fixture 12 pins that
+# the two paths disagree, on both rot axes (scan root/include path, and the
+# SKIP classifier's in-repo header lookup). See
+# doc/08_tracking/bug/push_gates_evaluate_working_checkout_not_pushed_commit_2026-09-06.md
+
+set -u
+
+SELF_NAME='check-c-runtime-compiles-push'
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+CFG_ROOT=''
+CFG_REV=''
+CFG_VERBOSE=0
+CFG_SELFTEST_ONLY=0
+CFG_MAX_NAMES=12          # how many offender names to print in the verdict
+
+# Relative to the repo root.
+CFG_SCAN_DIR='src/runtime'
+
+# ---------------------------------------------------------------------------
+# Verdict helpers -- every exit from this script goes through one of these,
+# so it is impossible to terminate without a verdict line.
+# ---------------------------------------------------------------------------
+verdict_pass() {
+    if [ "$#" -eq 0 ]; then
+        printf "PASS — %s file(s) compiled, 0 errors (%s skipped for unavailable external dependencies)\n" "$SCAN_OK" "$SCAN_SKIP"
+    else
+        printf 'PASS — %s\n' "$1"
+    fi
+    exit 0
+}
+verdict_fail() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+verdict_error() {
+    printf 'ERROR — nothing was checked (%s)\n' "$1"
+    exit 2
+}
+
+TMPROOT=''
+cleanup() {
+    [ -n "$TMPROOT" ] && [ -d "$TMPROOT" ] && rm -rf "$TMPROOT"
+}
+# Any observable stop still emits a verdict: a guard that dies quietly reads
+# exactly like a guard that found nothing.
+on_signal() {
+    cleanup
+    printf 'ERROR — nothing was checked (interrupted)\n'
+    exit 2
+}
+trap cleanup EXIT
+trap on_signal INT TERM HUP
+
+# ---------------------------------------------------------------------------
+# Compiler discovery -- honest about availability.
+# ---------------------------------------------------------------------------
+detect_cc() {
+    if [ -n "${CC:-}" ] && command -v "$CC" >/dev/null 2>&1; then
+        printf '%s' "$CC"
+        return 0
+    fi
+    for c in clang cc; do
+        if command -v "$c" >/dev/null 2>&1; then
+            printf '%s' "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Objective-C translation units.
+#
+# `src/runtime/hosted_cocoa.c` is Objective-C wearing a `.c` extension (its own
+# build recipe says `cc -x objective-c`): the non-Apple half is plain C stubs,
+# and the `#else /* __APPLE__ */` half is `#import <Cocoa/Cocoa.h>` plus real
+# ObjC. On Linux the ObjC half is preprocessed away, which is why the gate has
+# always been green there. On macOS the ObjC half is live and clang -- driven
+# as a C compiler -- chokes inside Foundation's own headers ("expected
+# identifier or '('" at `@class NSString, Protocol;`).
+#
+# Three answers were considered and two rejected:
+#   * rename to `.m`      -- REJECTED. The scanner enumerates `*.c`, so the
+#                            rename would silently DROP the file from the gate,
+#                            and the name is referenced by
+#                            scripts/check/build-core-c-bootstrap-runtime-capsule.shs
+#                            and scripts/audit/cocoa-sffi-contract.shs.
+#   * add a SKIP class    -- REJECTED. SKIP means "an external SDK is not
+#                            installed here". On macOS the Cocoa SDK IS
+#                            installed; skipping would hide real ObjC breakage
+#                            on the only platform that can detect it. That is
+#                            precisely the fail-open this guard exists to close.
+#   * compile it AS ObjC  -- ADOPTED. Nothing is skipped and nothing is
+#                            weakened: the file is still fully parsed and
+#                            semantically analysed, just in the language it is
+#                            actually written in. This is STRICTER than today
+#                            on macOS (the ObjC half is now checked at all) and
+#                            byte-identical to today on every other host.
+#
+# The language switch is applied only on Darwin. On Linux/FreeBSD the ObjC half
+# is `#ifdef`-ed out and `-x objective-c` would merely demand an ObjC frontend
+# (gcc without gobjc cannot supply one), so the existing C route is kept there.
+# ---------------------------------------------------------------------------
+HOST_IS_DARWIN=0
+[ "$(uname -s 2>/dev/null)" = "Darwin" ] && HOST_IS_DARWIN=1
+
+# is_objc_source <file> -- 0 when the TU is Objective-C.
+is_objc_source() {
+    grep -qE '^[[:space:]]*#import[[:space:]]*[<"]|^[[:space:]]*@(interface|implementation|protocol|class)[[:space:]]' \
+        "$1" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# compile_one <cc> <root> <file> <diagfile>
+# Returns: 0 = OK, 1 = FAIL, 2 = SKIP (external dependency unavailable)
+#
+# The compiler's status is captured DIRECTLY into $rc on the line after the
+# invocation. There is no pipe anywhere in this function.
+# ---------------------------------------------------------------------------
+compile_one() {
+    _cc="$1"; _root="$2"; _file="$3"; _diag="$4"
+
+    # Intrinsics and bare-metal UART implementations have no host C
+    # fallback. Check their actual target branches, without a host sysroot.
+    case "${_file#"$_root/$CFG_SCAN_DIR/"}" in
+        providers/vector/bitmap_neon.c|providers/vector/http_neon.c)
+            "$TARGET_CLANG" --target=aarch64-none-elf -ffreestanding -fsyntax-only "$_file" >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
+            return 0 ;;
+        providers/vector/bitmap_rvv.c|providers/vector/http_rvv.c)
+            # riscv_vector.h is generated into clang's resource dir only when
+            # clang is built with the RISC-V target; without it this is an
+            # unavailable external header (SKIP), never a pass.
+            "$TARGET_CLANG" --target=riscv64-none-elf -march=rv64gcv -ffreestanding -fsyntax-only "$_file" >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
+            return 0 ;;
+        test/simd_x86_qemu_freestanding_test.c)
+            # x86-64 Linux freestanding oracle (syscall asm with x86 register
+            # constraints). Flags kept aligned with the main-object compile in
+            # test/02_integration/runtime/simd_x86_qemu_parity_spec.spl.
+            "$TARGET_CLANG" --target=x86_64-linux-gnu -ffreestanding -std=c11 -march=x86-64 -Wall -Wextra -Werror \
+                -DSIMPLE_SIMD_ENGINE2D_FREESTANDING -fsyntax-only "$_file" >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
+            return 0 ;;
+        test/rt_freestanding_utf8_raw_index_qemu_probe.c)
+            # Keep architecture-specific ABI switches aligned with
+            # check-freestanding-utf8-raw-index-qemu.shs.
+            set -- -ffreestanding -fsyntax-only "$_file"
+            "$TARGET_CLANG" "$@" --target=armv7-none-eabi -mcpu=cortex-a15 -marm \
+                '-DPROBE_LANE_NAME="arm32-baremetal-stubs"' -DPROBE_ARRAY_NEW_TAGGED -DPROBE_SLICE_3ARG >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
+            set -- "$@" -DPROBE_HAS_ARRAY_SET_TEXT -DPROBE_HAS_BYTE_ARRAY_NEW_LEN
+            "$TARGET_CLANG" "$@" --target=aarch64-none-elf \
+                '-DPROBE_LANE_NAME="aarch64-freestanding-runtime"' >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
+            "$TARGET_CLANG" "$@" --target=riscv64-none-elf -march=rv64gc -mabi=lp64d \
+                '-DPROBE_LANE_NAME="riscv64-freestanding-runtime"' -DPROBE_PUSH_RETURNS_I64_BOOL >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
+            return 0 ;;
+    esac
+
+    # Compile each TU in the language it is written in. See the Objective-C
+    # note above: this is a language selection, never a skip.
+    _lang=''
+    if [ "$HOST_IS_DARWIN" -eq 1 ] && is_objc_source "$_file"; then
+        _lang='-x objective-c'
+    fi
+
+    # shellcheck disable=SC2086  # $_lang is a deliberate 0-or-1 word expansion.
+    "$_cc" -fsyntax-only $_lang \
+        -I "$_root/$CFG_SCAN_DIR" \
+        -I "$_root/$CFG_SCAN_DIR/include" \
+        -Wno-deprecated-pragma \
+        "$_file" >"$_diag" 2>&1
+    _rc=$?
+
+    if [ "$_rc" -eq 0 ]; then
+        return 0
+    fi
+    classify_failure "$_root" "$_diag"
+}
+
+# ---------------------------------------------------------------------------
+# classify_failure <root> <diagfile> -- for a compile that already failed.
+# Returns: 1 = FAIL, 2 = SKIP (external dependency unavailable)
+# Shared by the host route and every target-specific arm, so a cross-target
+# compile is held to exactly the same SKIP rule as a host compile.
+# ---------------------------------------------------------------------------
+classify_failure() {
+    _root="$1"; _diag="$2"
+
+    # Distinguish "needs an SDK we do not have" from "the code is wrong".
+    # A missing header is a SKIP only when EVERY error line is a
+    # file-not-found AND the named header does not exist inside the repo.
+    # NOTE: `grep -c` exits 1 on zero matches, so a naive
+    # `$(grep -c ... || echo 0)` yields the two-line string "0\n0" and every
+    # later `[ "$x" -gt 0 ]` dies with "Illegal number". Count via `wc -l` on
+    # grep's OUTPUT instead, which is always a single clean integer.
+    _errlines=$(grep 'error:' "$_diag" 2>/dev/null | wc -l | tr -d ' ')
+    _misslines=$(grep 'file not found' "$_diag" 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$_errlines" -gt 0 ] && [ "$_errlines" -eq "$_misslines" ]; then
+        # Every error is a missing include. Is any of them ours?
+        _ours=0
+        for _h in $(sed -n "s/.*fatal error: '\\([^']*\\)' file not found.*/\\1/p" "$_diag"); do
+            _base=$(basename "$_h")
+            _found=$(find "$_root/$CFG_SCAN_DIR" -name "$_base" -not -path '*/vendor/*' -print -quit) ||
+                verdict_error "incomplete runtime header lookup for $_base"
+            if [ -n "$_found" ]; then
+                _ours=1
+            fi
+        done
+        if [ "$_ours" -eq 0 ]; then
+            return 2
+        fi
+    fi
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# scan <root> -- prints counts to stdout via globals; no verdict of its own.
+# Sets: SCAN_OK SCAN_SKIP SCAN_FAIL SCAN_FAILNAMES
+# ---------------------------------------------------------------------------
+scan_tree() {
+    _root="$1"; _cc="$2"
+    SCAN_OK=0; SCAN_SKIP=0; SCAN_FAIL=0; SCAN_FAILNAMES=''
+
+    _diag="$TMPROOT/diag.txt"
+    _list="$TMPROOT/list.txt"
+
+    # Vendored trees excluded; the three vendored headers are not .c files
+    # so they cannot appear here, but the -name guards make that explicit
+    # rather than incidental.
+    find "$_root/$CFG_SCAN_DIR" -type f -name '*.c' \
+        -not -path '*/vendor/*' \
+        -not -name 'miniaudio.c' \
+        -not -name 'stb_image.c' \
+        -not -name 'stb_truetype.c' \
+        >"$_list.raw" || verdict_error "incomplete C source inventory"
+    sort "$_list.raw" >"$_list" || verdict_error "could not sort C source inventory"
+
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        compile_one "$_cc" "$_root" "$f" "$_diag"
+        _r=$?
+        _rel=${f#"$_root"/}
+        case "$_r" in
+            0) SCAN_OK=$((SCAN_OK + 1))
+               [ "$CFG_VERBOSE" -eq 1 ] && printf '  ok    %s\n' "$_rel" ;;
+            2) SCAN_SKIP=$((SCAN_SKIP + 1))
+               printf '  skip  %s (external dependency header unavailable)\n' "$_rel" ;;
+            *) SCAN_FAIL=$((SCAN_FAIL + 1))
+               SCAN_FAILNAMES="$SCAN_FAILNAMES $_rel"
+               printf '  FAIL  %s\n' "$_rel"
+               sed -n 's/^/          /p' "$_diag" | grep 'error:' | head -3 ;;
+        esac
+    done <"$_list"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# SELFTEST -- fatal, runs before every scan.
+#
+# Fixtures are real C files compiled by the real compile_one(), so the test
+# exercises the actual classifier, not a reimplementation of it.
+#
+#  1 must-PASS  : a well-formed translation unit                -> OK
+#  2 must-FAIL  : uses an undeclared TYPE (the incident's shape) -> FAIL
+#  3 must-FAIL  : calls an undeclared FUNCTION (also the shape)  -> FAIL
+#  4 must-SKIP  : includes a header that exists nowhere          -> SKIP
+#  5 must-FAIL  : includes a header that EXISTS in the repo but
+#                 is unreachable from the include path -- a broken
+#                 include path is a defect, never a skip           -> FAIL
+#  6 must-FAIL  : plain syntax error                             -> FAIL
+#  7 non-vacuity: a scan of an empty tree yields 0 compiled       -> ERROR
+#  8 vendor excl: a .c under vendor/ is NOT scanned               -> 0 files
+# ---------------------------------------------------------------------------
+selftest() {
+    _cc="$1"
+    _fx="$TMPROOT/fx"
+    mkdir -p "$_fx/src/runtime" "$_fx/src/runtime/vendor"
+    _diag="$TMPROOT/fxdiag.txt"
+    _pass=0; _total=0; _bad=''
+
+    _expect() { # <name> <expected-rc> <file>
+        _total=$((_total + 1))
+        compile_one "$_cc" "$_fx" "$3" "$_diag"
+        _got=$?
+        if [ "$_got" -eq "$2" ]; then
+            _pass=$((_pass + 1))
+        else
+            _bad="$_bad $1(want=$2,got=$_got)"
+        fi
+    }
+
+    printf 'int spl_fx_ok(int x) { return x + 1; }\n' >"$_fx/src/runtime/fx_ok.c"
+    _expect fixture1_wellformed 0 "$_fx/src/runtime/fx_ok.c"
+
+    # The exact incident shape: an undeclared struct type.
+    printf 'int spl_fx(void *v) { RtCoreUInt *u = v; return u ? 1 : 0; }\n' \
+        >"$_fx/src/runtime/fx_undeclared_type.c"
+    _expect fixture2_undeclared_type 1 "$_fx/src/runtime/fx_undeclared_type.c"
+
+    printf 'long spl_fx2(long b) { return rt_value_u64(b); }\n' \
+        >"$_fx/src/runtime/fx_undeclared_fn.c"
+    _expect fixture3_undeclared_fn 1 "$_fx/src/runtime/fx_undeclared_fn.c"
+
+    printf '#include <definitely_not_a_real_sdk_header.h>\nint spl_fx3(void){return 0;}\n' \
+        >"$_fx/src/runtime/fx_missing_ext.c"
+    _expect fixture4_external_dep_skip 2 "$_fx/src/runtime/fx_missing_ext.c"
+
+    # A header that IS ours but is not on the include path: must FAIL, not skip.
+    mkdir -p "$_fx/src/runtime/deep/nested"
+    printf 'enum { FX_OURS = 1 };\n' >"$_fx/src/runtime/deep/nested/fx_ours.h"
+    printf '#include <fx_ours.h>\nint spl_fx4(void){return FX_OURS;}\n' \
+        >"$_fx/src/runtime/fx_bad_include_path.c"
+    _expect fixture5_repo_header_unreachable 1 "$_fx/src/runtime/fx_bad_include_path.c"
+
+    printf 'int spl_fx5(void) { return ; ; ) }\n' >"$_fx/src/runtime/fx_syntax.c"
+    _expect fixture6_syntax_error 1 "$_fx/src/runtime/fx_syntax.c"
+
+    # Target-specific arms. A cross-target compile whose only error is a
+    # compiler-shipped header this toolchain lacks (riscv_vector.h on a clang
+    # built without the RISC-V target) is an unavailable external dependency,
+    # exactly like fixture 4 -- SKIP, never PASS. A real error under the
+    # file's own target must still FAIL. The x86 freestanding oracle carries
+    # x86 register constraints and must compile for x86_64 on every host.
+    mkdir -p "$_fx/src/runtime/providers/vector" "$_fx/src/runtime/test"
+    printf '#include <definitely_not_a_real_sdk_header.h>\nint spl_fx_rvv(void){return 0;}\n' \
+        >"$_fx/src/runtime/providers/vector/bitmap_rvv.c"
+    _expect fixture6a_target_arm_external_dep_skip 2 "$_fx/src/runtime/providers/vector/bitmap_rvv.c"
+    printf 'int spl_fx_rvv2(void){return rt_fx_undeclared_rvv();}\n' \
+        >"$_fx/src/runtime/providers/vector/http_rvv.c"
+    _expect fixture6b_target_arm_real_error_fails 1 "$_fx/src/runtime/providers/vector/http_rvv.c"
+    printf 'long spl_fx_x86(long v){long r; __asm__ volatile("" : "=a"(r) : "0"(v)); return r;}\n' \
+        >"$_fx/src/runtime/test/simd_x86_qemu_freestanding_test.c"
+    _expect fixture6c_x86_arm_compiles_for_x86 0 "$_fx/src/runtime/test/simd_x86_qemu_freestanding_test.c"
+
+    # Non-vacuity: an empty runtime dir must produce zero compiled files, so
+    # the caller is forced into ERROR rather than a vacuous PASS.
+    _total=$((_total + 1))
+    _empty="$TMPROOT/fxempty"
+    mkdir -p "$_empty/src/runtime"
+    ( scan_tree "$_empty" "$_cc" >/dev/null 2>&1; [ "$SCAN_OK" -eq 0 ] ) \
+        && _pass=$((_pass + 1)) || _bad="$_bad fixture7_empty_tree_is_vacuous"
+
+    # Vendor exclusion: a BROKEN .c under vendor/ must not be scanned at all.
+    _total=$((_total + 1))
+    _vd="$TMPROOT/fxvendor"
+    mkdir -p "$_vd/src/runtime/vendor"
+    printf 'this is not valid C at all ]]]\n' >"$_vd/src/runtime/vendor/broken.c"
+    _vout=$( scan_tree "$_vd" "$_cc" >/dev/null 2>&1; printf '%s:%s' "$SCAN_OK" "$SCAN_FAIL" )
+    if [ "$_vout" = "0:0" ]; then
+        _pass=$((_pass + 1))
+    else
+        _bad="$_bad fixture8_vendor_excluded(got=$_vout)"
+    fi
+
+    # 9  classifier: an Objective-C TU carrying a .c extension is recognised.
+    #    Asserted directly (not via the compiler) so it pins on every host.
+    _total=$((_total + 1))
+    printf '#ifdef __APPLE__\n#import <Foundation/Foundation.h>\n@class SplFxThing;\n#endif\nint spl_fx6(void){return 0;}\n' \
+        >"$_fx/src/runtime/fx_objc.c"
+    if is_objc_source "$_fx/src/runtime/fx_objc.c"; then
+        _pass=$((_pass + 1))
+    else
+        _bad="$_bad fixture9_objc_classifier_missed"
+    fi
+
+    # 10 negative control: ordinary C must NOT be classified Objective-C, or
+    #    every file would silently change language.
+    _total=$((_total + 1))
+    if is_objc_source "$_fx/src/runtime/fx_ok.c"; then
+        _bad="$_bad fixture10_objc_classifier_false_positive"
+    else
+        _pass=$((_pass + 1))
+    fi
+
+    # 11 the ObjC fixture must COMPILE through the real compile_one. On Darwin
+    #    this exercises the -x objective-c route (as plain C it fails inside
+    #    Foundation's headers, exactly like hosted_cocoa.c); elsewhere the
+    #    __APPLE__ half is preprocessed away and it is ordinary C.
+    _expect fixture11_objc_compiles 0 "$_fx/src/runtime/fx_objc.c"
+
+    # 12 --rev must COMPILE THE COMMITTED TREE, and the two paths must
+    #    DISAGREE. A fixture that only proves --rev does not crash is
+    #    worthless: the regression is a silently WRONG verdict.
+    #
+    #    Two independent rot axes are injected by this one fixture
+    #    (doc/08_tracking/bug/push_gate_tree_mode_row_census_2026-09-06.md):
+    #      axis 1 — SCAN ROOT / include path revert to the working checkout.
+    #               The checkout carries an UNCOMMITTED broken .c, so a rotted
+    #               root reports FAIL instead of PASS.
+    #      axis 2 — the SKIP CLASSIFIER's "is this header ours?" lookup reverts
+    #               to the working checkout. That lookup is the second content
+    #               input this guard's verdict depends on: the checkout carries
+    #               an UNCOMMITTED zz_absent_sdk.h, so a rotted lookup turns a
+    #               genuine external-SDK SKIP into a FAIL.
+    _total=$((_total + 1))
+    if ! command -v git >/dev/null 2>&1; then
+        _bad="$_bad fixture12_rev_git_unavailable"
+    else
+        _rv="$TMPROOT/fxrev"
+        _sdk="examples/09_embedded/simple_os/arch/common"
+        mkdir -p "$_rv/src/runtime" "$_rv/$_sdk"
+        printf '#define SPL_FX12_VALUE 0\n' >"$_rv/$_sdk/fx12_shared.h"
+        printf '#include "../../%s/fx12_shared.h"\nint spl_fx12_ok(void) { return SPL_FX12_VALUE; }\n' \
+           "$_sdk" >"$_rv/src/runtime/fx_r_ok.c"
+        printf '#include "zz_absent_sdk.h"\nint spl_fx12_needs(void) { return 0; }\n' \
+            >"$_rv/src/runtime/fx_r_needs.c"
+        ( cd "$_rv" \
+          && git init -q . \
+          && git config user.email selftest@example.com \
+          && git config user.name selftest \
+          && git add -A && git commit -q -m committed ) >/dev/null 2>&1
+        # WORKING COPY ONLY, never committed.
+        printf 'int spl_fx12_broken(void) { return ; ; ) }\n' >"$_rv/src/runtime/fx_r_broken.c"
+        : >"$_rv/src/runtime/zz_absent_sdk.h"
+
+        # The fixture must exercise revision materialisation every time. A
+        # prior green content-cache entry would turn the expected compile
+        # verdict into a cached PASS and make the selftest fail spuriously.
+        _rvout=$(C_RUNTIME_COMPILES_SELFTEST_CHILD=1 C_RUNTIME_GREEN_MARKER_DIR=none sh "$0" --root "$_rv" --rev HEAD 2>&1 | tail -1)
+        _rvwt=$(C_RUNTIME_COMPILES_SELFTEST_CHILD=1 sh "$0" --root "$_rv" 2>&1 | tail -1)
+        case "$_rvout" in
+          "PASS — 1 file(s) compiled, 0 errors (1 skipped for unavailable external dependencies)")
+            case "$_rvwt" in
+              "FAIL — 1 file(s) failed to compile: src/runtime/fx_r_broken.c "*)
+                _pass=$((_pass + 1)) ;;
+              *) _bad="$_bad fixture12_working_tree_scan_did_not_differ(got=[$_rvwt])" ;;
+            esac ;;
+          *) _bad="$_bad fixture12_rev_did_not_read_committed_content(got=[$_rvout])" ;;
+        esac
+    fi
+
+    # 13 fail-closed on an INCOMPLETE materialisation. src/runtime is not
+    #    self-contained — two owned TUs include headers from src/compiler and
+    #    tools/ — and archiving only src/runtime silently downgraded both from
+    #    "compiled" to "external dependency unavailable" while still printing
+    #    PASS. Coverage loss wearing a green verdict is the exact fail-open
+    #    this guard exists to close, so an escaping include whose target IS in
+    #    the revision but is NOT in the materialised tree must ERROR.
+    _total=$((_total + 1))
+    if ! command -v git >/dev/null 2>&1; then
+        _bad="$_bad fixture13_scope_git_unavailable"
+    else
+        _sc="$TMPROOT/fxscope"
+        mkdir -p "$_sc/src/runtime" "$_sc/src/gen"
+        # A .inc, deliberately: it is in-repo and reachable by relative
+        # include, but matched by neither header glob.
+        printf 'static int spl_fx13_inc(void) { return 0; }\n' >"$_sc/src/gen/thing.inc"
+        printf '#include "../gen/thing.inc"\nint spl_fx13(void) { return spl_fx13_inc(); }\n' \
+            >"$_sc/src/runtime/esc.c"
+        ( cd "$_sc" \
+          && git init -q . \
+          && git config user.email selftest@example.com \
+          && git config user.name selftest \
+          && git add -A && git commit -q -m committed ) >/dev/null 2>&1
+        _scout=$(C_RUNTIME_COMPILES_SELFTEST_CHILD=1 C_RUNTIME_GREEN_MARKER_DIR=none sh "$0" --root "$_sc" --rev HEAD 2>&1 | tail -1)
+        case "$_scout" in
+          "ERROR — nothing was checked (materialisation scope is incomplete at HEAD;"*"src/gen/thing.inc)")
+            _pass=$((_pass + 1)) ;;
+          *) _bad="$_bad fixture13_incomplete_scope_not_fail_closed(got=[$_scout])" ;;
+        esac
+    fi
+
+    # 14 cache key must include headers outside src/runtime (e.g.
+    #    examples/09_embedded/simple_os/arch/common/*.h). When only such a
+    #    header breaks in a new commit while src/runtime is unchanged, the
+    #    content digest must change and invalidate the green marker cache
+    #    instead of serving a stale cached PASS.
+    _total=$((_total + 1))
+    if ! command -v git >/dev/null 2>&1; then
+        _bad="$_bad fixture14_cache_git_unavailable"
+    else
+        _c14="$TMPROOT/fx14cache"
+        _c14cache="$TMPROOT/fx14_marker"
+        _c14sdk="examples/09_embedded/simple_os/arch/common"
+        mkdir -p "$_c14/src/runtime" "$_c14/$_c14sdk" "$_c14cache"
+        printf '#define SPL_FX14_VALUE 0\n' >"$_c14/$_c14sdk/fx14_shared.h"
+        printf '#include "../../%s/fx14_shared.h"\nint spl_fx14(void) { return SPL_FX14_VALUE; }\n' \
+            "$_c14sdk" >"$_c14/src/runtime/fx14.c"
+        ( cd "$_c14" \
+          && git init -q . \
+          && git config user.email selftest@example.com \
+          && git config user.name selftest \
+          && git add -A && git commit -q -m green ) >/dev/null 2>&1
+        _c14out1=$(C_RUNTIME_COMPILES_SELFTEST_CHILD=1 C_RUNTIME_GREEN_MARKER_DIR="$_c14cache" sh "$0" --root "$_c14" --rev HEAD 2>&1 | tail -1)
+        _c14out2=$(C_RUNTIME_COMPILES_SELFTEST_CHILD=1 C_RUNTIME_GREEN_MARKER_DIR="$_c14cache" sh "$0" --root "$_c14" --rev HEAD 2>&1 | tail -1)
+        printf 'this is not valid C at all ]]]\n' >"$_c14/$_c14sdk/fx14_shared.h"
+        ( cd "$_c14" && git add -A && git commit -q -m broken ) >/dev/null 2>&1
+        _c14out3=$(C_RUNTIME_COMPILES_SELFTEST_CHILD=1 C_RUNTIME_GREEN_MARKER_DIR="$_c14cache" sh "$0" --root "$_c14" --rev HEAD 2>&1 | tail -1)
+        case "$_c14out1" in
+          "PASS — 1 file(s) compiled, 0 errors (0 skipped for unavailable external dependencies)")
+            case "$_c14out2" in
+              "PASS — "*"compile skipped")
+                case "$_c14out3" in
+                  "FAIL — 1 file(s) failed to compile: src/runtime/fx14.c "*)
+                    _pass=$((_pass + 1)) ;;
+                  *) _bad="$_bad fixture14_stale_cache_hit_on_broken_header(got=[$_c14out3])" ;;
+                esac ;;
+              *) _bad="$_bad fixture14_cache_did_not_hit_identical(got=[$_c14out2])" ;;
+            esac ;;
+          *) _bad="$_bad fixture14_initial_compile_failed(got=[$_c14out1])" ;;
+        esac
+    fi
+
+    printf '%s: selftest %s/%s fixtures correct\n' "$SELF_NAME" "$_pass" "$_total"
+    if [ "$_pass" -ne "$_total" ]; then
+        printf '%s: FAILING FIXTURES:%s\n' "$SELF_NAME" "$_bad"
+        return 1
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) CFG_SELFTEST_ONLY=1; shift ;;
+        --verbose|-v) CFG_VERBOSE=1; shift ;;
+        --root) shift; [ $# -gt 0 ] || verdict_error "--root needs a value"; CFG_ROOT="$1"; shift ;;
+        --rev) shift; [ $# -gt 0 ] || verdict_error "--rev needs a value"; CFG_REV="$1"; shift ;;
+        --help|-h)
+            sed -n '2,60p' "$0"
+            printf 'ERROR — nothing was checked (help requested)\n'
+            exit 2 ;;
+        *) verdict_error "unknown argument: $1" ;;
+    esac
+done
+
+TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/$SELF_NAME.XXXXXX") || \
+    verdict_error "could not create a temporary directory"
+
+TARGET_CLANG=${CLANG:-clang}
+CC_BIN=$(detect_cc) || \
+    verdict_error "no C compiler found (looked for \$CC, clang, cc)"
+printf '%s: compiler = %s\n' "$SELF_NAME" "$CC_BIN"
+
+# Determine the root to scan.
+if [ -z "$CFG_ROOT" ]; then
+    CFG_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || CFG_ROOT=''
+    [ -n "$CFG_ROOT" ] || verdict_error "not inside a git repository and no --root given"
+fi
+# --rev <REV>: compile the COMMITTED tree at REV instead of the working
+# checkout. This guard must feed real files to a real compiler, so the
+# revision is MATERIALISED with `git archive` rather than read through
+# `git show` — the whole of src/runtime, headers and all, so that the include
+# paths and the SKIP classifier's "is this header ours?" lookup resolve inside
+# the materialised tree and never inside the checkout. Both are derived from
+# $CFG_ROOT, so repointing it moves every content input together.
+#
+# Why (2026-09-07): as a `tree`-mode push row this gate compiled whatever
+# happened to be checked out, which under concurrent agent load is not the
+# commit being pushed. See
+# doc/08_tracking/bug/push_gates_evaluate_working_checkout_not_pushed_commit_2026-09-06.md
+if [ -n "$CFG_REV" ]; then
+    if ! ( cd "$CFG_ROOT" && git rev-parse --verify --quiet "$CFG_REV^{commit}" ) >/dev/null 2>&1; then
+        verdict_error "not a commit in $CFG_ROOT: $CFG_REV"
+    fi
+    _git_root="$CFG_ROOT"
+    # The guarded runtime includes headers from the embedded SimpleOS SDK.
+    # An unmatched header glob is legal. Decide which globs match from a
+    # complete tree listing so that archive errors never look like no match.
+    ( cd "$_git_root" && git ls-tree -r "$CFG_REV" -- src tools examples/09_embedded/simple_os ) \
+        >"$TMPROOT/tree" || verdict_error "incomplete revision inventory"
+    awk '/\.h"?$/' "$TMPROOT/tree" >"$TMPROOT/headers" || verdict_error "cannot list revision headers"
+    set --
+    for _prefix in src tools examples/09_embedded/simple_os; do
+        if grep -q "^[^[:cntrl:]]*$(printf '\t')\"*$_prefix/" "$TMPROOT/headers"; then
+            set -- "$@" ":(glob)$_prefix/**/*.h"
+        elif [ "$?" -ne 1 ]; then
+            verdict_error "cannot inspect $_prefix headers"
+        fi
+    done
+    # Positive-proof content cache (the check-seed-builds-push.shs pattern, not
+    # a path filter): the verdict is a pure function of the archived content
+    # below (the scanned subtree plus the header pathspecs), this script
+    # and the compiler. When that exact content was already compiled green on
+    # this host the compile is skipped and the PASS says so. A marker is written
+    # ONLY after a genuine green selftest + scan; deleting the directory merely
+    # forces recompilation. Unset/empty C_RUNTIME_GREEN_MARKER_DIR uses the
+    # scratch base; C_RUNTIME_GREEN_MARKER_DIR=none disables the cache.
+    _c_scratch_base() {
+        if [ -d /mnt/data ] && [ -w /mnt/data ]; then echo /mnt/data; return; fi
+        if [ -n "${SIMPLE_USER_STORAGE_ROOT:-}" ]; then echo "$SIMPLE_USER_STORAGE_ROOT"; return; fi
+        echo "${TMPDIR:-/tmp}"
+    }
+    C_RUNTIME_MARKER_DIR=${C_RUNTIME_GREEN_MARKER_DIR:-$(_c_scratch_base)/.c-runtime-compiles-green}
+    C_RUNTIME_MARKER=''
+    if [ "$C_RUNTIME_MARKER_DIR" != none ]; then
+        # A missing cache prerequisite disables reuse. It cannot contribute
+        # a partial key shared by two different inventories.
+        _c_digest=''
+        if ( cd "$_git_root" && git rev-parse --verify "$CFG_REV:$CFG_SCAN_DIR" ) >"$TMPROOT/key" &&
+            cat "$TMPROOT/headers" >>"$TMPROOT/key" &&
+            sha256sum "$0" >>"$TMPROOT/key" &&
+            "$CC_BIN" --version >>"$TMPROOT/key" &&
+            "$TARGET_CLANG" --version >>"$TMPROOT/key" &&
+            uname -m >>"$TMPROOT/key" &&
+            _sum=$(sha256sum <"$TMPROOT/key"); then
+            _c_digest=${_sum%% *}
+        fi
+        if [ -n "$_c_digest" ]; then
+            C_RUNTIME_MARKER="$C_RUNTIME_MARKER_DIR/$_c_digest"
+            if [ -f "$C_RUNTIME_MARKER" ]; then
+                _c_when=$(head -1 "$C_RUNTIME_MARKER" 2>/dev/null)
+                _counts=$(sed -n 2p "$C_RUNTIME_MARKER" 2>/dev/null)
+                if printf '%s\n' "$_counts" | grep -Eq '^[1-9][0-9]* file\(s\) compiled, 0 errors \([0-9]+ skipped for unavailable external dependencies\)$'; then
+                    verdict_pass "$_counts — content ${_c_digest%"${_c_digest#??????????}"} at $CFG_REV byte-identical to a tree this guard already compiled green ($_c_when), compile skipped"
+                fi
+            fi
+        fi
+    fi
+    mkdir -p "$TMPROOT/rev" || verdict_error "could not create the materialisation directory"
+    # src/runtime is not self-contained: two owned TUs reach OUT of it with
+    # relative includes (src/compiler/70.backend/.../simple_backend_plugin_v1.h
+    # and tools/counterpart/sdk/c/simple_counterpart_abi.h). Archiving only
+    # src/runtime silently reclassified both files from "compiled" to
+    # "external dependency unavailable" — 130 compiled/5 skipped in the
+    # checkout became 128/7 on the revision. That is a COVERAGE LOSS wearing a
+    # PASS, precisely the fail-open this guard exists to close, so the header
+    # trees come along. Headers only: archiving all of src/ would be gigabytes
+    # for a scan that reads C.
+    ( cd "$_git_root" && git archive "$CFG_REV" -- "$CFG_SCAN_DIR" "$@" ) >"$TMPROOT/runtime.tar" &&
+        tar -x -C "$TMPROOT/rev" <"$TMPROOT/runtime.tar" ||
+        verdict_error "could not materialise $CFG_SCAN_DIR and headers at $CFG_REV"
+    CFG_ROOT="$TMPROOT/rev"
+
+    # Fail closed if the materialisation scope is INCOMPLETE. Without this a
+    # future escaping include to something the globs above do not cover would
+    # repeat the coverage loss above and still report PASS: the file would just
+    # start "skipping". Every escaping relative include is resolved and must be
+    # present in the materialised tree whenever it exists in the revision.
+    rt_norm_path() {
+        _np_out=''
+        _np_ifs=$IFS; IFS=/
+        # shellcheck disable=SC2086  # deliberate word split on /
+        set -- $1
+        IFS=$_np_ifs
+        for _np_seg in "$@"; do
+            case "$_np_seg" in
+                ''|'.') continue ;;
+                '..') _np_out=${_np_out%/*} ;;
+                *) _np_out="$_np_out/$_np_seg" ;;
+            esac
+        done
+        printf '%s' "${_np_out#/}"
+    }
+    _escapes="$TMPROOT/escapes.txt"
+    : >"$_escapes.raw" || verdict_error "cannot create include inventory"
+    find "$CFG_ROOT/$CFG_SCAN_DIR" -type f \( -name '*.c' -o -name '*.h' \) \
+        -not -path '*/vendor/*' >"$TMPROOT/include-files" ||
+        verdict_error "incomplete relative include inventory"
+    while IFS= read -r _ef; do
+        _edir=$(dirname "${_ef#"$CFG_ROOT"/}")
+        sed -n 's|^[[:space:]]*#include[[:space:]]*"\(\.\./[^"]*\)".*|\1|p' "$_ef" \
+            >"$TMPROOT/includes" || verdict_error "cannot read $_ef"
+        while IFS= read -r _einc; do
+            { rt_norm_path "$_edir/$_einc" && printf '\n'; } >>"$_escapes.raw" ||
+                verdict_error "cannot record $_einc"
+        done <"$TMPROOT/includes" || verdict_error "cannot read includes"
+    done <"$TMPROOT/include-files"
+    LC_ALL=C sort -u "$_escapes.raw" >"$_escapes" || verdict_error "cannot sort includes"
+    _missing=''
+    while IFS= read -r _etgt; do
+        [ -n "$_etgt" ] || continue
+        [ -f "$CFG_ROOT/$_etgt" ] && continue
+        # Absent from the materialised tree. Only a defect if the REVISION has
+        # it — a genuinely external SDK header is absent from both and stays a
+        # legitimate SKIP.
+        if ( cd "$_git_root" && git cat-file -e "$CFG_REV:$_etgt" ) >/dev/null 2>&1; then
+            _missing="$_missing $_etgt"
+        fi
+    done <"$_escapes"
+    if [ -n "$_missing" ]; then
+        verdict_error "materialisation scope is incomplete at $CFG_REV; these in-repo headers are reached by a relative include but were not archived:$_missing"
+    fi
+fi
+
+[ -d "$CFG_ROOT/$CFG_SCAN_DIR" ] || \
+    verdict_error "$CFG_ROOT/$CFG_SCAN_DIR does not exist"
+
+# ---------------------------------------------------------------------------
+# Selftest is FATAL and runs before every scan.
+#
+# Skipped only for the recursive child invocations made by fixture 12, which
+# would otherwise recurse without end. Those children exercise the real scan
+# path, which is the whole point of that fixture.
+# ---------------------------------------------------------------------------
+if [ "${C_RUNTIME_COMPILES_SELFTEST_CHILD:-0}" != 1 ] && ! selftest "$CC_BIN"; then
+    verdict_error "selftest failed -- the guard itself is not trustworthy"
+fi
+if [ "$CFG_SELFTEST_ONLY" -eq 1 ]; then
+    # $_total is set by selftest (POSIX sh has no locals), so this count cannot
+    # drift out of date the way the hardcoded "8" it replaces had — the guard
+    # already ran 11 fixtures while claiming 8.
+    verdict_pass "selftest only, no scan requested ($_total fixture(s) correct)"
+fi
+
+printf '%s: scanning %s/%s\n' "$SELF_NAME" "$CFG_ROOT" "$CFG_SCAN_DIR"
+scan_tree "$CFG_ROOT" "$CC_BIN"
+
+# ---------------------------------------------------------------------------
+# Verdict
+# ---------------------------------------------------------------------------
+_checked=$((SCAN_OK + SCAN_FAIL))
+if [ "$_checked" -eq 0 ]; then
+    verdict_error "0 files were fed to a compiler under $CFG_SCAN_DIR (skipped: $SCAN_SKIP)"
+fi
+
+if [ "$SCAN_FAIL" -gt 0 ]; then
+    _names=$(printf '%s' "$SCAN_FAILNAMES" | tr ' ' '\n' | grep -v '^$' | head -"$CFG_MAX_NAMES" | tr '\n' ' ')
+    verdict_fail "$SCAN_FAIL file(s) failed to compile: $_names($SCAN_OK compiled clean, $SCAN_SKIP skipped for unavailable external dependencies)"
+fi
+
+if [ -n "${C_RUNTIME_MARKER:-}" ]; then
+    # Recorded only here, after a green selftest AND a green scan of the
+    # materialised revision. Line 1 is the timestamp, line 2 the counts the
+    # cached PASS repeats, so a cache hit never claims numbers it did not measure.
+    if mkdir -p "$C_RUNTIME_MARKER_DIR" 2>/dev/null; then
+        printf '%s\n%s file(s) compiled, 0 errors (%s skipped for unavailable external dependencies)\n' \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SCAN_OK" "$SCAN_SKIP" > "$C_RUNTIME_MARKER.tmp.$$" 2>/dev/null &&
+            mv -f "$C_RUNTIME_MARKER.tmp.$$" "$C_RUNTIME_MARKER" 2>/dev/null || rm -f "$C_RUNTIME_MARKER.tmp.$$"
+    fi
+fi
+verdict_pass

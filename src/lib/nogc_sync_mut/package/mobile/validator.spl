@@ -1,0 +1,224 @@
+#![allow(primitive_api)] # fail-closed mobile package release and compliance validator
+# Mobile Package Validator
+#
+# Fail-closed validation for Android (SDK 36, NDK r28+, 16 KB ELF alignment,
+# non-empty ABIs, release keystore) and iOS (Xcode 26+, no subprocess/JIT in
+# release, non-empty architectures, release signing identity/team).
+
+use common.ui.embedded_runtime.{
+    EmbeddedExecutionMode,
+    MobilePlatformTarget,
+    embedded_execution_mode_label
+}
+use std.nogc_sync_mut.package.mobile.planner.{MobilePackagePlan}
+use std.nogc_sync_mut.package.mobile.android_adapter.{
+    ANDROID_MIN_TARGET_SDK,
+    ANDROID_MIN_NDK_MAJOR,
+    ANDROID_ELF_PAGE_SIZE_BYTES,
+    ANDROID_16KB_MAX_PAGE_FLAG,
+    plan_android_package
+}
+use std.nogc_sync_mut.package.mobile.ios_adapter.{IOS_MIN_XCODE_MAJOR, plan_ios_package}
+
+struct MobileValidationIssue:
+    code: text
+    severity: text
+    message: text
+
+struct MobileValidationResult:
+    ok: bool
+    errors: [text]
+    warnings: [text]
+    issues: [MobileValidationIssue]
+
+pub fn validate_mobile_package_plan(plan: MobilePackagePlan) -> MobileValidationResult:
+    """Validate a MobilePackagePlan against store, SDK, alignment, and signing rules."""
+    var errors: [text] = []
+    var warnings: [text] = []
+    var issues: [MobileValidationIssue] = []
+
+    if plan.manifest.application.id.trim() == "":
+        _push_err(errors, issues, "APP_ID_MISSING", "application.id must not be empty")
+    if plan.manifest.application.entry.trim() == "":
+        _push_err(errors, issues, "APP_ENTRY_MISSING", "application.entry must not be empty")
+    if not plan.closure.unresolved.is_empty():
+        val joined = plan.closure.unresolved.join(", ")
+        _push_err(errors, issues, "CLOSURE_UNRESOLVED", "Unresolved application dependency modules: {joined}")
+
+    if plan.request.release and not plan.store_policy_allowed:
+        val mode_lbl = embedded_execution_mode_label(plan.execution_mode)
+        _push_err(errors, issues, "STORE_EXECUTION_FORBIDDEN", "Execution mode '{mode_lbl}' is forbidden for store release builds")
+
+    match plan.platform:
+        case MobilePlatformTarget.Android:
+            _validate_android(plan, errors, warnings, issues)
+        case MobilePlatformTarget.Ios:
+            _validate_ios(plan, errors, warnings, issues)
+        case _:
+            _push_err(errors, issues, "UNSUPPORTED_TARGET", "Mobile validator requires Android or iOS target")
+
+    MobileValidationResult(
+        ok: errors.is_empty(),
+        errors: errors,
+        warnings: warnings,
+        issues: issues
+    )
+
+fn _validate_android(
+    plan: MobilePackagePlan,
+    errors: [text],
+    warnings: [text],
+    issues: [MobileValidationIssue]
+):
+    val a = plan.manifest.android
+    val a_plan = plan_android_package(plan)
+
+    if a.target_sdk < ANDROID_MIN_TARGET_SDK:
+        _push_err(
+            errors,
+            issues,
+            "ANDROID_TARGET_SDK_TOO_LOW",
+            "Android target_sdk must be >= {ANDROID_MIN_TARGET_SDK} (got {a.target_sdk})"
+        )
+
+    if a.min_sdk <= 0 or a.min_sdk > a.target_sdk:
+        _push_err(
+            errors,
+            issues,
+            "ANDROID_MIN_SDK_INVALID",
+            "Android min_sdk ({a.min_sdk}) must be positive and <= target_sdk ({a.target_sdk})"
+        )
+
+    if a.ndk_major < ANDROID_MIN_NDK_MAJOR:
+        _push_err(
+            errors,
+            issues,
+            "ANDROID_NDK_TOO_OLD",
+            "Android NDK r{ANDROID_MIN_NDK_MAJOR}+ is required for 16 KB ELF alignment (got NDK r{a.ndk_major})"
+        )
+
+    if not a.page_size_16kb or a_plan.page_size_bytes != ANDROID_ELF_PAGE_SIZE_BYTES or not _has_text(a_plan.elf_linker_flags, ANDROID_16KB_MAX_PAGE_FLAG):
+        _push_err(
+            errors,
+            issues,
+            "ANDROID_16KB_ALIGNMENT_MISSING",
+            "Android packaging requires 16 KB ELF page alignment (page_size_16kb=true and {ANDROID_16KB_MAX_PAGE_FLAG})"
+        )
+
+    if a.abis.is_empty():
+        _push_err(errors, issues, "ANDROID_ABIS_EMPTY", "Android abis list cannot be empty")
+
+    if a.package_format != "aab" and a.package_format != "apk":
+        _push_err(
+            errors,
+            issues,
+            "ANDROID_PACKAGE_FORMAT_INVALID",
+            "Android package format must be 'aab' or 'apk' (got '{a.package_format}')"
+        )
+
+    if plan.request.release:
+        if plan.execution_mode == EmbeddedExecutionMode.SubprocessInterpreter:
+            _push_err(
+                errors,
+                issues,
+                "ANDROID_RELEASE_SUBPROCESS_FORBIDDEN",
+                "Android release builds cannot use subprocess-interpreter execution mode"
+            )
+        if not plan.request.allow_unsigned_dev:
+            if a.keystore_path.trim() == "" or a.keystore_alias.trim() == "":
+                _push_err(
+                    errors,
+                    issues,
+                    "ANDROID_RELEASE_SIGNING_MISSING",
+                    "Android release build requires android.keystore_path and android.keystore_alias (or pass --allow-unsigned-dev)"
+                )
+        elif a.keystore_path.trim() == "" or a.keystore_alias.trim() == "":
+            _push_warn(
+                warnings,
+                issues,
+                "ANDROID_UNSIGNED_DEV_ALLOWED",
+                "Android release build proceeding unsigned due to --allow-unsigned-dev"
+            )
+
+fn _validate_ios(
+    plan: MobilePackagePlan,
+    errors: [text],
+    warnings: [text],
+    issues: [MobileValidationIssue]
+):
+    val ios = plan.manifest.ios
+    val _ios_plan = plan_ios_package(plan)
+
+    if ios.xcode_major < IOS_MIN_XCODE_MAJOR:
+        _push_err(
+            errors,
+            issues,
+            "IOS_XCODE_TOO_OLD",
+            "iOS distribution requires Xcode {IOS_MIN_XCODE_MAJOR}+ (got Xcode {ios.xcode_major})"
+        )
+
+    if ios.deployment_target.trim() == "":
+        _push_err(errors, issues, "IOS_DEPLOYMENT_TARGET_MISSING", "iOS deployment_target must not be empty")
+
+    if ios.architectures.is_empty():
+        _push_err(errors, issues, "IOS_ARCHITECTURES_EMPTY", "iOS architectures list cannot be empty")
+
+    if ios.package_format != "ipa" and ios.package_format != "app" and ios.package_format != "xcarchive":
+        _push_err(
+            errors,
+            issues,
+            "IOS_PACKAGE_FORMAT_INVALID",
+            "iOS package format must be 'ipa', 'app', or 'xcarchive' (got '{ios.package_format}')"
+        )
+
+    if plan.request.release:
+        if plan.execution_mode == EmbeddedExecutionMode.SubprocessInterpreter:
+            _push_err(
+                errors,
+                issues,
+                "IOS_RELEASE_SUBPROCESS_FORBIDDEN",
+                "iOS release builds forbid subprocess-interpreter execution mode (use aot or in-process-interpreter)"
+            )
+        if plan.subprocess_fallback:
+            _push_err(
+                errors,
+                issues,
+                "IOS_RELEASE_SUBPROCESS_FALLBACK_FORBIDDEN",
+                "iOS release builds forbid runtime.subprocess_fallback=true"
+            )
+        if plan.jit_enabled:
+            _push_err(
+                errors,
+                issues,
+                "IOS_RELEASE_JIT_FORBIDDEN",
+                "iOS release builds must disable JIT (runtime.jit_enabled=false)"
+            )
+        if not plan.request.allow_unsigned_dev:
+            if ios.development_team.trim() == "" and ios.signing_identity.trim() == "":
+                _push_err(
+                    errors,
+                    issues,
+                    "IOS_RELEASE_SIGNING_MISSING",
+                    "iOS release build requires ios.development_team or ios.signing_identity (or pass --allow-unsigned-dev)"
+                )
+        elif ios.development_team.trim() == "" and ios.signing_identity.trim() == "":
+            _push_warn(
+                warnings,
+                issues,
+                "IOS_UNSIGNED_DEV_ALLOWED",
+                "iOS release build proceeding unsigned due to --allow-unsigned-dev"
+            )
+
+fn _push_err(errors: [text], issues: [MobileValidationIssue], code: text, msg: text):
+    errors.push(msg)
+    issues.push(MobileValidationIssue(code: code, severity: "error", message: msg))
+
+fn _push_warn(warnings: [text], issues: [MobileValidationIssue], code: text, msg: text):
+    warnings.push(msg)
+    issues.push(MobileValidationIssue(code: code, severity: "warning", message: msg))
+
+fn _has_text(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false

@@ -1,0 +1,724 @@
+# ParserModule Surface - compact cross-module declarations for staged HIR lowering.
+#
+# codex-impl: Stage4 module retention is reduced by keeping declaration
+# surfaces.  The surface deliberately omits ordinary executable bodies,
+# parameter default expressions, composite field defaults, and constant values.
+
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{
+    AssocTypeDecl, ParserFunction, ParserImport, ParserModule,
+    ParserTypeParam, TraitBound, Variant
+}
+use compiler.frontend.parser_types_expr.{Type, TypeKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.cache.native_resolution_trace.{NativeResolutionTraceV1}
+use compiler.frontend.parser_types.{Export}
+
+extern fn rt_hash_text(content: text) -> i64
+
+struct ModuleSurfaceParam:
+    name: text
+    has_type_: bool
+    type_: Type
+    # Native-safe scalar projections.  A parser Type contains an enum payload;
+    # copying it through a nested surface collection can corrupt that payload
+    # on the staged native ABI, while text fields remain stable.
+    type_name: text
+    array_element_name: text
+    has_default: bool
+    is_mutable: bool
+    span: Span
+    is_mut_ref: bool = false
+
+pub fn cooperative_tile_literal_defaults_separator_v1() -> text:
+    "|tile-literals-v1|"
+
+struct ModuleSurfaceCallable:
+    name: text
+    type_params: [ParserTypeParam]
+    params: [ModuleSurfaceParam]
+    has_return_type: bool
+    return_type: Type
+    return_type_name: text
+    return_array_element_name: text
+    visibility: Visibility
+    is_async: bool
+    is_static: bool
+    is_public: bool
+    is_method: bool
+    is_mutable: bool
+    is_const: bool
+    is_kernel: bool
+    is_extern: bool
+    span: Span
+    has_unmangled_abi: bool = false
+    cooperative_tile_literal_defaults_v1: text = ""
+    requires_ready_fields: [text] = []
+    schema_facts_present: bool = false
+    extern_link_name: text = ""
+
+struct ModuleSurfaceField:
+    name: text
+    type_: Type
+    type_name: text
+    array_element_name: text
+    visibility: Visibility
+    declaring_module: text
+    has_default: bool = false
+    has_default_known: bool = false
+    is_optional: bool = false
+    required_known: bool = false
+
+struct ModuleSurfaceComposite:
+    name: text
+    kind: text
+    type_params: [ParserTypeParam]
+    fields: [ModuleSurfaceField]
+    visibility: Visibility
+    is_public: bool
+    span: Span
+    async_immutable: bool = false
+    async_immutable_fields: [text] = []
+    tree: text = ""
+    effective_public: bool = false
+    effective_public_known: bool = false
+    schema_facts_present: bool = false
+
+pub(package) class ModuleSurfaceCompositeIndex:
+    kinds: [text]
+    field_offsets: [i64]
+    field_counts: [i64]
+    dependency_offsets: [i64]
+    dependency_counts: [i64]
+    field_names: [text]
+    field_shapes: [text]
+    field_type_names: [text]
+    dependency_names: [text]
+
+    static fn empty() -> ModuleSurfaceCompositeIndex:
+        ModuleSurfaceCompositeIndex(
+            kinds: [], field_offsets: [], field_counts: [],
+            dependency_offsets: [], dependency_counts: [],
+            field_names: [], field_shapes: [], field_type_names: [],
+            dependency_names: [])
+
+struct ModuleSurfaceEnum:
+    name: text
+    type_params: [ParserTypeParam]
+    # Variant.Struct carries its Fields, including the one permitted retained
+    # expression form: an enum struct-variant field default.
+    variants: [Variant]
+    visibility: Visibility
+    is_public: bool
+    span: Span
+
+struct ModuleSurfaceTrait:
+    name: text
+    type_params: [ParserTypeParam]
+    super_traits: [Type]
+    where_clause: [TraitBound]
+    methods: [ModuleSurfaceCallable]
+    # These original AST nodes are the sole executable-body exception: impl
+    # lowering must inject a trait's unoverridden default methods.
+    default_methods: [ParserFunction]
+    assoc_types: [AssocTypeDecl]
+    visibility: Visibility
+    is_public: bool
+    span: Span
+
+struct ModuleSurfaceImpl:
+    # Phase 3 consumes only the implemented/trait types and callable headers
+    # when registering imported methods. Generic bounds, associated types, and
+    # the impl span are never read from the surface and remain in the per-file
+    # AST for ordinary lowering.
+    type_: Type
+    has_trait_: bool
+    trait_: Type
+    methods: Dict<text, ModuleSurfaceCallable>
+
+struct ModuleSurfaceConst:
+    name: text
+    has_type_: bool
+    type_: Type
+    is_mutable: bool
+    visibility: Visibility
+    is_public: bool
+    is_volatile: bool
+    has_fixed_address: bool
+    fixed_address: i64
+    span: Span
+    has_inferred_type_: bool
+    inferred_type_: Type
+    inferred_has_elem_hint: bool
+    inferred_ref_names: [text]
+    inferred_array_depth: i64
+    has_scalar_literal_v1: bool = false
+    scalar_literal_kind_v1: text = ""
+    scalar_literal_int_v1: i64 = 0
+    scalar_literal_float_v1: f64 = 0.0
+    scalar_literal_text_v1: text = ""
+    scalar_literal_bool_v1: bool = false
+    scalar_literal_suffix_v1: text = ""
+
+struct ModuleSurfaceScalarConstV1:
+    has_scalar_literal: bool = false
+    kind: text = ""
+    int_val: i64 = 0
+    float_val: f64 = 0.0
+    text_val: text = ""
+    bool_val: bool = false
+    suffix: text = ""
+
+struct ModuleSurfaceTypeAlias:
+    name: text
+    type_params: [ParserTypeParam]
+    type_: Type
+    visibility: Visibility
+    is_public: bool
+    span: Span
+
+struct ModuleSurfaceExportOrigin:
+    owner_module: text
+    source_name: text
+    resolution_kind: text
+
+struct ModuleSurfaceExportOriginLookup:
+    found: bool
+    owner_module: text
+    source_name: text
+    resolution_kind: text
+
+struct ModuleSurfaceOriginResolution:
+    is_error: bool
+    error: text
+    found: bool
+    owner_module: text
+    source_name: text
+    resolution_kind: text
+
+struct ModuleSurfaceDeclarationAuthorityLookup:
+    found: bool
+    declaring_module: text
+    source_name: text
+    visibility: Visibility
+    source_modifier: text = ""
+    source_path: text = ""
+    projection_key: text = ""
+
+class ModuleSurfaceDeclarationAuthorityIndex:
+    index_by_name: Dict<text, i64>
+    index_by_binding: Dict<text, i64>
+    names: [text]
+    declaring_modules: [text]
+    source_names: [text]
+    visibilities: [Visibility]
+    source_modifiers: [text]
+    source_paths: [text]
+    projection_keys: [text]
+    frozen: bool
+
+pub(package) fn module_surface_declaration_authority_index_empty() -> ModuleSurfaceDeclarationAuthorityIndex:
+    ModuleSurfaceDeclarationAuthorityIndex(
+        index_by_name: {}, index_by_binding: {}, names: [], declaring_modules: [],
+        source_names: [], visibilities: [], source_modifiers: [],
+        source_paths: [], projection_keys: [], frozen: false)
+
+pub(package) fn module_surface_authority_category_v1(projection_key: text) -> text:
+    val split = projection_key.index_of(":")
+    if split < 0: "" else: projection_key.substring(0, split)
+
+pub(package) fn module_surface_declaration_authority_index_put(
+    index: ModuleSurfaceDeclarationAuthorityIndex,
+    name: text,
+    declaring_module: text,
+    source_name: text,
+    visibility: Visibility,
+    source_modifier: text = "",
+    source_path: text = "",
+    projection_key: text = ""
+) -> Result<(), text>:
+    if index.frozen:
+        return Err("module surface declaration authority index is frozen")
+    if index.names.len() != index.declaring_modules.len() or
+       index.names.len() != index.source_names.len() or
+       index.names.len() != index.visibilities.len() or
+       index.names.len() != index.source_modifiers.len() or
+       index.names.len() != index.source_paths.len() or
+       index.names.len() != index.projection_keys.len():
+        return Err("module surface declaration authority arrays are misaligned")
+    val binding = module_surface_authority_category_v1(projection_key) + "|" + name
+    if index.index_by_binding.contains_key(binding):
+        val position = index.index_by_binding[binding]
+        if position < 0 or position >= index.names.len() or index.names[position] != name:
+            return Err("module surface declaration authority scalar index is invalid")
+        index.declaring_modules[position] = declaring_module
+        index.source_names[position] = source_name
+        index.visibilities[position] = visibility
+        index.source_modifiers[position] = source_modifier
+        index.source_paths[position] = source_path
+        index.projection_keys[position] = projection_key
+        index.index_by_name[name] = position
+        return Ok(())
+    val position = index.names.len()
+    index.index_by_name[name] = position
+    index.index_by_binding[binding] = position
+    index.names = index.names.push(name)
+    index.declaring_modules = index.declaring_modules.push(declaring_module)
+    index.source_names = index.source_names.push(source_name)
+    index.visibilities = index.visibilities.push(visibility)
+    index.source_modifiers = index.source_modifiers.push(source_modifier)
+    index.source_paths = index.source_paths.push(source_path)
+    index.projection_keys = index.projection_keys.push(projection_key)
+    Ok(())
+
+fn module_surface_declaration_authority_missing_v1() -> ModuleSurfaceDeclarationAuthorityLookup:
+    ModuleSurfaceDeclarationAuthorityLookup(
+        found: false, declaring_module: "", source_name: "", visibility: Visibility.Private)
+
+fn module_surface_declaration_authority_row_v1(index: ModuleSurfaceDeclarationAuthorityIndex, position: i64, name: text) -> ModuleSurfaceDeclarationAuthorityLookup:
+    if position < 0 or position >= index.names.len() or
+       position >= index.declaring_modules.len() or position >= index.source_names.len() or
+       position >= index.visibilities.len() or position >= index.source_modifiers.len() or
+       position >= index.source_paths.len() or position >= index.projection_keys.len() or index.names[position] != name:
+        return module_surface_declaration_authority_missing_v1()
+    ModuleSurfaceDeclarationAuthorityLookup(
+        found: true, declaring_module: index.declaring_modules[position],
+        source_name: index.source_names[position], visibility: index.visibilities[position],
+        source_modifier: index.source_modifiers[position], source_path: index.source_paths[position],
+        projection_key: index.projection_keys[position])
+
+pub fn module_surface_declaration_authority_lookup(index: ModuleSurfaceDeclarationAuthorityIndex, name: text) -> ModuleSurfaceDeclarationAuthorityLookup:
+    if not index.frozen: return module_surface_declaration_authority_missing_v1()
+    module_surface_declaration_authority_lookup_building(index, name)
+
+pub(package) fn module_surface_declaration_authority_lookup_building(index: ModuleSurfaceDeclarationAuthorityIndex, name: text) -> ModuleSurfaceDeclarationAuthorityLookup:
+    if not index.index_by_name.contains_key(name): return module_surface_declaration_authority_missing_v1()
+    module_surface_declaration_authority_row_v1(index, index.index_by_name[name], name)
+
+pub fn module_surface_declaration_authority_lookup_typed_v1(index: ModuleSurfaceDeclarationAuthorityIndex, name: text, category: text) -> ModuleSurfaceDeclarationAuthorityLookup:
+    if not index.frozen: return module_surface_declaration_authority_missing_v1()
+    module_surface_declaration_authority_lookup_typed_building_v1(index, name, category)
+
+pub(package) fn module_surface_declaration_authority_lookup_typed_building_v1(index: ModuleSurfaceDeclarationAuthorityIndex, name: text, category: text) -> ModuleSurfaceDeclarationAuthorityLookup:
+    val binding = category + "|" + name
+    if not index.index_by_binding.contains_key(binding): return module_surface_declaration_authority_missing_v1()
+    val row = module_surface_declaration_authority_row_v1(index, index.index_by_binding[binding], name)
+    if not row.found or module_surface_authority_category_v1(row.projection_key) != category:
+        return module_surface_declaration_authority_missing_v1()
+    row
+
+class ModuleSurfaceExportOriginIndex:
+    origins: Dict<text, ModuleSurfaceExportOrigin>
+    index_by_name: Dict<text, i64>
+    frozen: bool
+    names: [text]
+    owner_modules: [text]
+    source_names: [text]
+    resolution_kinds: [text]
+
+# Registry construction and freeze publication are sequential. A builder must
+# finish its registry before publishing it to lowering or other readers; the
+# monotonic allocator therefore stays deliberately lightweight and does not
+# claim to synchronize concurrent freezes.
+var module_surface_freeze_generation_counter: i64 = 0
+
+pub(package) fn module_surface_allocate_generation() -> Result<i64, text>:
+    if module_surface_freeze_generation_counter == 9223372036854775807:
+        return Err("module surface freeze generation exhausted")
+    module_surface_freeze_generation_counter =
+        module_surface_freeze_generation_counter + 1
+    if module_surface_freeze_generation_counter == 0:
+        return Err("module surface freeze generation wrapped")
+    Ok(module_surface_freeze_generation_counter)
+
+pub(package) fn module_surface_export_origin_index_empty() -> ModuleSurfaceExportOriginIndex:
+    ModuleSurfaceExportOriginIndex(
+        origins: {}, index_by_name: {},
+        names: [], owner_modules: [], source_names: [],
+        resolution_kinds: [], frozen: false)
+
+pub(package) fn module_surface_export_origin_index_put(
+    origin_index: ModuleSurfaceExportOriginIndex,
+    name: text,
+    owner_module: text,
+    source_name: text,
+    resolution_kind: text
+) -> Result<(), text>:
+    # Keep the receiver explicit: native lowering has previously produced an
+    # invalid receiver for chained class-field method calls. Validate all
+    # aligned arrays before changing either representation.
+    if origin_index.frozen:
+        return Err("module surface export origin index is frozen")
+    if origin_index.names.len() != origin_index.owner_modules.len() or
+       origin_index.names.len() != origin_index.source_names.len() or
+       origin_index.names.len() != origin_index.resolution_kinds.len():
+        return Err("module surface export-origin index arrays are misaligned")
+    # BOOT-20 (2026-09-17): the scalar arrays are the authority. The
+    # `{text: i64}` index_by_name is the class-field shape Stage-2 native
+    # codegen silently misreports: a false contains_key negative takes the
+    # "new" branch and pushes a DUPLICATE names entry; a false positive reads
+    # a garbage index and writes the owner arrays out of bounds. Locate the
+    # slot by scanning names and touch the dicts only as best-effort
+    # projections that no reader trusts (position/has read the arrays).
+    var existing: i64 = -1
+    var scan = 0
+    while scan < origin_index.names.len():
+        if origin_index.names[scan] == name:
+            existing = scan
+            break
+        scan = scan + 1
+    origin_index.origins[name] = ModuleSurfaceExportOrigin(
+        owner_module: owner_module,
+        source_name: source_name,
+        resolution_kind: resolution_kind)
+    if existing >= 0:
+        origin_index.owner_modules[existing] = owner_module
+        origin_index.source_names[existing] = source_name
+        origin_index.resolution_kinds[existing] = resolution_kind
+        return Ok(())
+    val index = origin_index.names.len()
+    origin_index.index_by_name[name] = index
+    origin_index.names = origin_index.names.push(name)
+    origin_index.owner_modules = origin_index.owner_modules.push(owner_module)
+    origin_index.source_names = origin_index.source_names.push(source_name)
+    origin_index.resolution_kinds = origin_index.resolution_kinds.push(resolution_kind)
+    Ok(())
+
+pub(package) fn module_surface_export_origin_index_position(
+    origin_index: ModuleSurfaceExportOriginIndex,
+    name: text
+) -> i64:
+    val entry_count = origin_index.names.len()
+    if entry_count != origin_index.owner_modules.len() or
+       entry_count != origin_index.source_names.len() or
+       entry_count != origin_index.resolution_kinds.len():
+        return -1
+    var position: i64 = -1
+    # BOOT-20 (2026-09-17): the `{text: i64}` `index_by_name` is the defect
+    # class Stage-2 native codegen silently misreports -- contains_key
+    # false-negatives on keys that WERE inserted, and value corruption on a
+    # hit. The old `index_by_name.len() >= 0` gate was constant-true, so the
+    # dict path ran unconditionally and the scalar fallback below was dead
+    # code. The promoted scalar arrays are the retained authority (the Dict
+    # is only a construction-time accelerator that transient teardown can
+    # invalidate); answer from them directly, same stance as
+    # module_surface_registry_index. Correctness over the O(1) cache: a cache
+    # that can silently misreport contains_key cannot be trusted at all.
+    var scan = 0
+    while scan < entry_count:
+        if origin_index.names[scan] == name:
+            position = scan
+            break
+        scan = scan + 1
+    if position < 0 or position >= entry_count or
+       origin_index.names[position] != name:
+        return -1
+    position
+
+pub(package) fn module_surface_export_origin_index_lookup(origin_index: ModuleSurfaceExportOriginIndex, name: text) -> ModuleSurfaceExportOriginLookup:
+    val position = module_surface_export_origin_index_position(origin_index, name)
+    if position < 0:
+        return ModuleSurfaceExportOriginLookup(
+            found: false, owner_module: "", source_name: "", resolution_kind: "")
+    return ModuleSurfaceExportOriginLookup(
+        found: true,
+        owner_module: origin_index.owner_modules[position],
+        source_name: origin_index.source_names[position],
+        resolution_kind: origin_index.resolution_kinds[position])
+
+pub(package) fn module_surface_validate_owner_index(
+    previous_index: i64, surface_count: i64
+) -> Result<(), text>:
+    if previous_index >= 0 and previous_index >= surface_count:
+        return Err("invalid module surface owner index: index={previous_index} len={surface_count}")
+    Ok(())
+
+class ModuleSurface:
+    # Stable identity of the physical source surface.  Registry aliases must
+    # never become part of re-export traversal identity.
+    physical_index: i64
+    generation: i64
+    frozen: bool
+    source_index: i64
+    canonical_path: text
+    module_name: text
+    logical_name: text
+    canonical_name: text
+    package_name: text
+    preferred_registry_name: text
+    content_length: i64
+    content_hash: i64
+    imports: [ParserImport]
+    exports: [Export]
+    friends: [text]
+    internal_exports: [text]
+    # Frozen route projections.  These are deliberately parallel scalar
+    # arrays: no Dict<text, aggregate> crosses the native Stage3 boundary.
+    import_target_indices: [i64]
+    import_target_names: [text]
+    import_resolution_traces: [NativeResolutionTraceV1]
+    import_item_offsets: [i64]
+    import_item_names: [text]
+    import_item_aliases: [text]
+    import_item_has_alias: [bool]
+    export_route_sources: [text]
+    export_route_locals: [text]
+    export_route_target_indices: [i64]
+    export_route_target_names: [text]
+    export_route_is_glob: [bool]
+    export_route_rows_v1: [i64] = []
+    export_route_items_v1: [i64] = []
+    # Materialize declaration keys once during surface construction. Glob
+    # expansion reuses these projections instead of allocating Dict.keys()
+    # arrays for every root in the no-GC bootstrap.
+    composite_names: [text]
+    composite_index: ModuleSurfaceCompositeIndex
+    enum_names: [text]
+    trait_names: [text]
+    callable_names: [text]
+    type_alias_names: [text]
+    constant_names: [text]
+    # Retained declaration payloads. Names and values are index-aligned so no
+    # Dict<text, aggregate> crosses the native Stage-3 lifetime boundary.
+    callable_values: [ModuleSurfaceCallable]
+    composite_values: [ModuleSurfaceComposite]
+    enum_values: [ModuleSurfaceEnum]
+    trait_values: [ModuleSurfaceTrait]
+    type_alias_values: [ModuleSurfaceTypeAlias]
+    constant_values: [ModuleSurfaceConst]
+    callables: Dict<text, ModuleSurfaceCallable>
+    composites: Dict<text, ModuleSurfaceComposite>
+    enums: Dict<text, ModuleSurfaceEnum>
+    traits: Dict<text, ModuleSurfaceTrait>
+    impls: [ModuleSurfaceImpl]
+    type_aliases: Dict<text, ModuleSurfaceTypeAlias>
+    constants: Dict<text, ModuleSurfaceConst>
+    export_origins: Dict<text, ModuleSurfaceExportOrigin>
+    export_origin_index: ModuleSurfaceExportOriginIndex
+    declaration_authority_index: ModuleSurfaceDeclarationAuthorityIndex
+    # Append-only SHA-256 semantic projection retained as four flat limbs.
+    # Parser enum aggregates must not cross the staged-native boundary.
+    semantic_hash0: i64 = 0
+    semantic_hash1: i64 = 0
+    semantic_hash2: i64 = 0
+    semantic_hash3: i64 = 0
+    semantic_cacheable: bool = false
+    # Ownership sigils belong to the declaring module's semantic contract.
+    # Registry aliases must never upgrade an unchecked legacy signature.
+    nogc_strict: bool = false
+    # Deep-copied by the surface constructor; published with registry freeze.
+    visibility_manifest_evidence_v1: VisibilityManifestEvidenceV1 = VisibilityManifestEvidenceV1()
+    # Ephemeral worker construction provenance, not a source/closure digest.
+    # An actually parsed empty module must not masquerade as an omitted row.
+    worker_placeholder_v1: bool = false
+
+    static fn empty(name: text) -> ModuleSurface:
+        ModuleSurface(
+            physical_index: -1, generation: 0, frozen: false,
+            source_index: 0, canonical_path: name, module_name: name,
+            logical_name: name, canonical_name: name, package_name: "",
+            preferred_registry_name: name,
+            content_length: 0, content_hash: 0,
+            semantic_hash0: 0, semantic_hash1: 0,
+            semantic_hash2: 0, semantic_hash3: 0,
+            semantic_cacheable: false,
+            imports: [], exports: [], friends: [], internal_exports: [],
+            import_target_indices: [], import_target_names: [],
+            import_resolution_traces: [],
+            import_item_offsets: [0], import_item_names: [],
+            import_item_aliases: [], import_item_has_alias: [],
+            export_route_sources: [], export_route_locals: [],
+            export_route_target_indices: [], export_route_target_names: [],
+            export_route_is_glob: [],
+            composite_names: [], composite_index: ModuleSurfaceCompositeIndex.empty(),
+            enum_names: [], trait_names: [],
+            callable_names: [], type_alias_names: [], constant_names: [],
+            callable_values: [], composite_values: [], enum_values: [],
+            trait_values: [], type_alias_values: [], constant_values: [],
+            callables: {}, composites: {}, enums: {},
+            traits: {}, impls: [], type_aliases: {}, constants: {},
+            export_origins: {},
+            export_origin_index: module_surface_export_origin_index_empty(),
+            declaration_authority_index: module_surface_declaration_authority_index_empty())
+
+pub(package) fn module_surface_name_position(names: [text], name: text) -> i64:
+    var position = 0
+    while position < names.len():
+        if names[position] == name:
+            return position
+        position = position + 1
+    -1
+
+fn _module_surface_type_lists_equal(left: [Type], right: [Type]) -> bool:
+    if left.len() != right.len():
+        return false
+    var i = 0
+    while i < left.len():
+        if not module_surface_parser_types_equal(left[i], right[i]):
+            return false
+        i = i + 1
+    true
+
+# @allow(primitive_api)  # reason: package-internal compiler AST Type structural equality predicate
+pub(package) fn module_surface_parser_types_equal(left: Type, right: Type) -> bool:
+    """Structural equality for parser Type ASTs retained on module surfaces."""
+    match left.kind:
+        case TypeKind.Named(ln, la):
+            match right.kind:
+                case TypeKind.Named(rn, ra):
+                    ln == rn and _module_surface_type_lists_equal(la, ra)
+                case _: false
+        case TypeKind.Array(le, _):
+            match right.kind:
+                case TypeKind.Array(re, _):
+                    module_surface_parser_types_equal(le, re)
+                case _: false
+        case TypeKind.Tuple(ls):
+            match right.kind:
+                case TypeKind.Tuple(rs):
+                    _module_surface_type_lists_equal(ls, rs)
+                case _: false
+        case TypeKind.Optional(li):
+            match right.kind:
+                case TypeKind.Optional(ri):
+                    module_surface_parser_types_equal(li, ri)
+                case _: false
+        case TypeKind.Function(lp, lr):
+            match right.kind:
+                case TypeKind.Function(rp, rr):
+                    _module_surface_type_lists_equal(lp, rp) and module_surface_parser_types_equal(lr, rr)
+                case _: false
+        case _: false
+
+# Registry-owned selected bindings. Scalar backing arrays avoid aggregate-map
+# lifetime ambiguity at the staged native boundary. Tags are checked at the API.
+enum ModuleSurfaceExportCategoryV1:
+    Function
+    Class
+    Struct
+    Enum
+    Trait
+    TypeAlias
+    Constant
+    Bitfield
+
+enum ModuleSurfaceExportBindingRoleV1:
+    Declaration
+    Export
+
+enum ModuleSurfaceExportSelectionStateV1:
+    Missing
+    Pending
+    Selected
+    Ambiguous
+    Unavailable
+
+enum ModuleSurfaceExportHopKindV1:
+    Direct
+    NamedImport
+    GlobImport
+    QualifiedExport
+    ImplicitSibling
+
+class ModuleSurfaceSelectedExportIndexV1:
+    snapshot_digest: text = ""
+    route_generation: text = ""
+    generation: i64 = 0
+    frozen: bool = false
+    source_surfaces: [i64] = []
+    roles: [i64] = []
+    categories: [text] = []
+    names: [text] = []
+    states: [i64] = []
+    terminal_surfaces: [i64] = []
+    terminal_names: [text] = []
+    terminal_projections: [text] = []
+    tiers: [i64] = []
+    hop_starts: [i64] = []
+    hop_counts: [i64] = []
+    hop_sources: [i64] = []
+    hop_kinds: [i64] = []
+    hop_targets: [i64] = []
+    hop_import_rows: [i64] = []
+    hop_import_items: [i64] = []
+    hop_export_rows: [i64] = []
+    hop_export_items: [i64] = []
+    hop_export_routes: [i64] = []
+    lookup_keys: [text] = []
+    lookup_rows: [i64] = []
+    surface_digests: [text] = []
+
+struct ModuleSurfaceExportSelectionV1:
+    state: ModuleSurfaceExportSelectionStateV1
+    reason: text
+    generation: i64
+    binding_row: i64
+    source_surface: i64
+    role: ModuleSurfaceExportBindingRoleV1
+    category: ModuleSurfaceExportCategoryV1
+    local_name: text
+    terminal_surface: i64
+    terminal_name: text
+    terminal_projection: text
+    tier: i64
+    hop_start: i64
+    hop_count: i64
+
+struct ModuleSurfaceExportHopV1:
+    kind: ModuleSurfaceExportHopKindV1
+    source_binding_row: i64
+    target_binding_row: i64
+    target_surface: i64
+    target_role: ModuleSurfaceExportBindingRoleV1
+    target_category: ModuleSurfaceExportCategoryV1
+    target_name: text
+    generation: i64
+    import_row: i64
+    import_item: i64
+    export_row: i64
+    export_item: i64
+    terminal_surface: i64
+    terminal_name: text
+    terminal_projection: text
+
+class ModuleSurfacesByName:
+    configured_route_generation_v1: text = ""
+    selected_exports_v1: ModuleSurfaceSelectedExportIndexV1 = ModuleSurfaceSelectedExportIndexV1()
+    library_mode: text = ""
+    surfaces: [ModuleSurface]
+    index_by_name: Dict<text, i64>
+    ordered_names: [text]
+    ordered_indices: [i64]
+    generation: i64
+    frozen: bool
+
+    static fn empty() -> ModuleSurfacesByName:
+        ModuleSurfacesByName(
+            surfaces: [], index_by_name: {},
+            ordered_names: [], ordered_indices: [], generation: 0, frozen: false)
+
+struct ModuleSurfaceBuilder:
+    library_mode: text = ""
+    surfaces: [ModuleSurface]
+    index_by_name: Dict<text, i64>
+    index_by_path: Dict<text, i64>
+    ordered_names: [text]
+    ordered_indices: [i64]
+    frozen: bool
+    # Scalar read authority for the path -> surface index map. BOOT-20 family
+    # (2026-10-13): a class-field Dict contains_key on this map false-positived
+    # under stage-2 native codegen, routing a genuinely new file's registration
+    # through the ALIAS branch of a different physical source (observed live:
+    # src/compiler/30.types/__init__.spl registered as alias `types` bound to
+    # the 90.tools/leak_check/types.spl surface), which froze bogus import
+    # targets and produced the nondeterministic `missing module surface` /
+    # `has no exported item` / `unresolved type` victims of the compiler_cli
+    # build. The Dict is kept written in lockstep for shape compatibility;
+    # every probe and read answers from these scalar chain tables.
+    index_by_path_keys: [text]
+    index_by_path_values: [i64]
+    index_by_path_hash_buckets: [i64]
+    index_by_path_hash_next: [i64]
+    index_by_path_hash_mask: i64
+use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestEvidenceV1}

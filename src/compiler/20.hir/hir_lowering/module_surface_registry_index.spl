@@ -1,0 +1,1579 @@
+use compiler.hir.hir_lowering.module_surface_selected_exports_v1.{module_surface_selected_exports_build_v1, module_surface_selected_exports_project_v1}
+# Frozen registry indexes and import/export route projections.
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_V1}
+use compiler.common.library_mode_policy_v1.{library_mode_generic_import_v1, library_mode_import_key_v1}
+
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName, ModuleSurfaceConst, module_surface_allocate_generation, module_surface_export_origin_index_position, module_surface_declaration_authority_lookup_typed_v1, module_surface_authority_category_v1, module_surface_name_position, module_surface_parser_types_equal}
+use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_named_dependencies}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name, module_surface_scv_snapshot_split_v1}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_hex_limb, module_surface_semantic_state, module_surface_semantic_mix, module_surface_semantic_finish}
+use compiler.common.cache.native_resolution_trace.{NativeResolutionProbeV1, NativeResolutionTraceV1}
+use compiler.common.module_path_naming.{module_relative_name_from_path, module_source_relative_path}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.io_runtime.{env_get_opt}
+use std.io_runtime.{hash_text}
+use std.nogc_async_mut.io.file_meta.{file_exists}
+
+extern fn rt_array_free<T>(array: [T])
+
+@unsafe(reason: "side-effect-free observation of current thread transient scope state", capabilities: [ffi])
+extern fn rt_transient_array_scope_state_v1() -> i64
+
+@unsafe(reason: "side-effect-free observation of current thread transient scope identity", capabilities: [ffi])
+extern fn rt_transient_array_scope_identity_v1() -> i64
+
+@unsafe(reason: "side-effect-free observation of live build session heap id", capabilities: [ffi])
+extern fn rt_session_heap_id() -> u32
+
+@unsafe(reason: "begin session-owned bucket allocation inside an active module scope", capabilities: [ffi])
+extern fn rt_session_alloc_begin() -> bool
+
+@unsafe(reason: "end session-owned bucket allocation inside an active module scope", capabilities: [ffi])
+extern fn rt_session_alloc_end() -> bool
+
+fn _msri_scope_state() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_state_v1()
+
+fn _msri_scope_identity() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_identity_v1()
+
+fn _msri_session_id_now() -> u32:
+    unsafe(capabilities: [ffi]):
+        rt_session_heap_id()
+
+fn _msri_session_alloc_begin() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_session_alloc_begin()
+
+fn _msri_session_alloc_end() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_session_alloc_end()
+
+var _msri_gen: i64 = -1
+var _msri_len: i64 = -1
+var _msri_surf_len: i64 = -1
+var _msri_first_hash: i64 = 0
+var _msri_mid_hash: i64 = 0
+var _msri_last_hash: i64 = 0
+var _msri_first_idx: i64 = -1
+var _msri_last_idx: i64 = -1
+var _msri_scope_id: i64 = 0
+var _msri_session_id: u32 = 0u32
+var _msri_buckets: [i64] = []
+var _msri_next: [i64] = []
+var _msri_mask: i64 = 0
+var _msri_build_count: i64 = 0
+
+# @allow(primitive_api) raw i64 bucket-rebuild counter for unit spec parity verification
+pub(package) fn module_surface_registry_index_build_count() -> i64:
+    _msri_build_count
+
+fn module_surface_retire_array_v1<T>(retired: [T], reclaim: bool):
+    if reclaim:
+        # Only the superseded outer array is released. Its text/declaration
+        # payloads are intentionally shared with the registry-scope copy.
+        rt_array_free(retired)
+
+val NATIVE_HIR_IMPORT_RESOLVER_VERSION_V1: text = "hir-module-surface-resolver-v3"
+
+# Stable bottom-up merge sort: each pass appends every row once instead of
+# rebuilding an ever-longer prefix for every insertion. Keep text `<` and
+# retain equal rows in their original order; these bytes define cache identity.
+pub(package) fn module_surface_resolution_rows_sorted_v1(rows: [text]) -> [text]:
+    val count = rows.len()
+    var sorted = rows
+    var owns_sorted = false
+    var width = 1
+    while width < count:
+        var next: [text] = []
+        var start = 0
+        while start < count:
+            val middle = if width > count - start: count else: start + width
+            val end = if width > count - middle: count else: middle + width
+            var left = start
+            var right = middle
+            while left < middle and right < end:
+                if sorted[right] < sorted[left]:
+                    next.push(sorted[right])
+                    right = right + 1
+                else:
+                    next.push(sorted[left])
+                    left = left + 1
+            while left < middle:
+                next.push(sorted[left])
+                left = left + 1
+            while right < end:
+                next.push(sorted[right])
+                right = right + 1
+            start = end
+        # The previous outer array is dead after the merge once owned here;
+        # never free the caller's input `rows` carrier on pass 1.
+        if owns_sorted:
+            rt_array_free(sorted)
+        sorted = next
+        owns_sorted = true
+        # Avoid overflowing width on the final doubling, even for a large input.
+        if width >= count - width:
+            break
+        width = width * 2
+    sorted
+
+# Frozen semantic identity: the construction-time declaration limbs plus the
+# resolved import, export-route, friend, and export-origin facts that only
+# exist after freeze. Restored 2026-11-13 (dropped by the 4edef8fab8e tree
+# snapshot): without it, an export rename, a facade reroute, or an eager/lazy
+# import edit left the frozen identity unchanged.
+fn _module_surface_final_semantic_digest(surface: ModuleSurface, selected_digest: text) -> text:
+    if selected_digest.byte_len() != 64: return ""
+    if not surface.semantic_cacheable: return ""
+    val manifest_digest = module_surface_manifest_digest_v1(surface.canonical_path, surface.visibility_manifest_evidence_v1)
+    if manifest_digest == "": return ""
+    var digest = module_surface_semantic_state()
+    digest = module_surface_semantic_mix(digest, "schema", "module-surface-frozen-typed-exports-v2")
+    digest = module_surface_semantic_mix(digest, "selected-export-digest", selected_digest)
+    digest = module_surface_semantic_mix(digest, "manifest-permission-input", manifest_digest)
+    for limb in [surface.semantic_hash0, surface.semantic_hash1, surface.semantic_hash2, surface.semantic_hash3]:
+        digest = module_surface_semantic_mix(digest, "declaration-limb", "{limb}")
+    if surface.import_item_offsets.len() != surface.import_target_names.len() + 1: return ""
+    var i = 0
+    while i < surface.import_target_names.len():
+        val import_decl: ParserImport = surface.imports[i]
+        digest = module_surface_semantic_mix(digest, "import-target", surface.import_target_names[i])
+        digest = module_surface_semantic_mix(digest, "import-source", import_decl.module)
+        digest = module_surface_semantic_mix(digest, "import-lazy", "{import_decl.is_lazy}")
+        var item = surface.import_item_offsets[i]
+        val item_end = surface.import_item_offsets[i + 1]
+        while item < item_end:
+            digest = module_surface_semantic_mix(digest, "import-item-name", surface.import_item_names[item])
+            digest = module_surface_semantic_mix(digest, "import-item-alias", surface.import_item_aliases[item])
+            digest = module_surface_semantic_mix(digest, "import-item-has-alias", "{surface.import_item_has_alias[item]}")
+            item = item + 1
+        i = i + 1
+    i = 0
+    while i < surface.export_route_sources.len():
+        digest = module_surface_semantic_mix(digest, "route-source", surface.export_route_sources[i])
+        digest = module_surface_semantic_mix(digest, "route-local", surface.export_route_locals[i])
+        digest = module_surface_semantic_mix(digest, "route-target", surface.export_route_target_names[i])
+        digest = module_surface_semantic_mix(digest, "route-glob", "{surface.export_route_is_glob[i]}")
+        i = i + 1
+    for friend in surface.friends:
+        digest = module_surface_semantic_mix(digest, "friend", friend)
+    for internal_export in surface.internal_exports:
+        digest = module_surface_semantic_mix(digest, "internal-export", internal_export)
+    # Origin discovery can traverse sibling owners in different orders. Sort
+    # only the scalar names, then resolve their aligned row positions.
+    val origin_names = module_surface_resolution_rows_sorted_v1(surface.export_origin_index.names.copy())
+    i = 0
+    while i < origin_names.len():
+        if not surface.export_origin_index.index_by_name.contains_key(origin_names[i]): return ""
+        val row = surface.export_origin_index.index_by_name[origin_names[i]]
+        if row < 0 or row >= surface.export_origin_index.names.len(): return ""
+        digest = module_surface_semantic_mix(digest, "origin-name", origin_names[i])
+        digest = module_surface_semantic_mix(digest, "origin-owner", surface.export_origin_index.owner_modules[row])
+        digest = module_surface_semantic_mix(digest, "origin-source", surface.export_origin_index.source_names[row])
+        digest = module_surface_semantic_mix(digest, "origin-kind", surface.export_origin_index.resolution_kinds[row])
+        i = i + 1
+    # A resolved facade retains the terminal declaration's policy. Export
+    # topology and declaration intent are separate semantic inputs; this does
+    # not promote the declaration or infer requester permission.
+    digest = module_surface_semantic_mix(digest, "authority-schema", "source-intent-v1")
+    val authority_index = surface.declaration_authority_index
+    val authority_bindings = module_surface_resolution_rows_sorted_v1(authority_index.index_by_binding.keys())
+    for binding in authority_bindings:
+        val row = authority_index.index_by_binding[binding]
+        if row < 0 or row >= authority_index.names.len() or row >= authority_index.projection_keys.len(): return ""
+        val local_name = authority_index.names[row]
+        val category = module_surface_authority_category_v1(authority_index.projection_keys[row])
+        if binding != category + "|" + local_name: return ""
+        val authority = module_surface_declaration_authority_lookup_typed_v1(authority_index, local_name, category)
+        if not authority.found: return ""
+        digest = module_surface_semantic_mix(digest, "authority-binding", binding)
+        digest = module_surface_semantic_mix(digest, "authority-owner", authority.declaring_module)
+        digest = module_surface_semantic_mix(digest, "authority-source", authority.source_name)
+        digest = module_surface_semantic_mix(digest, "authority-target", authority.projection_key)
+        digest = module_surface_semantic_mix(digest, "authority-modifier", authority.source_modifier)
+        digest = module_surface_semantic_mix(digest, "authority-path", module_source_relative_path(authority.source_path))
+    module_surface_semantic_finish(digest)
+
+fn module_surface_stable_resolution_generation_v1(registry: ModuleSurfacesByName) -> text:
+    var rows: [text] = []
+    var index = 0
+    while index < registry.ordered_names.len() and index < registry.ordered_indices.len():
+        val surface_index = registry.ordered_indices[index]
+        if surface_index >= 0 and surface_index < registry.surfaces.len():
+            rows.push(registry.ordered_names[index] + "=" +
+                registry.surfaces[surface_index].canonical_path)
+        index = index + 1
+    val sorted = module_surface_resolution_rows_sorted_v1(rows)
+    sha256_text(sorted.join("\n"))
+
+pub(package) fn module_surfaces_validate_index_alignment(
+    surfaces: [ModuleSurface],
+    index_by_name: Dict<text, i64>,
+    ordered_names: [text],
+    ordered_indices: [i64]
+) -> Result<(), text>:
+    if ordered_names.len() != ordered_indices.len():
+        return Err("module surface name/index arrays have different lengths")
+
+    # Equal cardinality plus the per-name checks below establish alignment.
+    if index_by_name.len() != ordered_names.len():
+        return Err("module surface name/index representation is inconsistent")
+
+    # This is a construction-time check while the compatibility Dict is live.
+    # Hash lookups replace two full scans per alias; frozen lookup helpers
+    # below must still use their retained scalar arrays, never this Dict.
+    # contains_key + indexing avoids the native Dict.get() boxed-i64 defect.
+    var seen_names: Dict<text, bool> = {}
+    var i = 0
+    while i < ordered_names.len():
+        if ordered_indices[i] < 0 or ordered_indices[i] >= surfaces.len():
+            return Err("module surface index out of range for {ordered_names[i]}")
+        if seen_names.contains_key(ordered_names[i]):
+            return Err("duplicate ordered module surface name: {ordered_names[i]}")
+        seen_names[ordered_names[i]] = true
+        if not index_by_name.contains_key(ordered_names[i]):
+            return Err("module surface ordered name missing from compatibility index: {ordered_names[i]}")
+        if index_by_name[ordered_names[i]] != ordered_indices[i]:
+            return Err("module surface name maps to conflicting indices: {ordered_names[i]}")
+        i = i + 1
+    Ok(())
+
+
+pub(package) fn module_surface_registry_index(registry: ModuleSurfacesByName, name: text) -> i64:
+    # The construction Dict belongs to the transient surface-building arena.
+    # After surface_freeze that arena is torn down, so even asking the stale
+    # carrier for len() can dereference released storage on a self-hosted
+    # native compiler.  The aligned scalar arrays are the promoted authority;
+    # this package helper must therefore never inspect index_by_name.
+    # Local array bindings copy all alias rows under native value semantics.
+    # Read the owner directly so lookup only touches the selected hash chain.
+    if registry.ordered_names.len() != registry.ordered_indices.len():
+        return -1
+    val count = registry.ordered_names.len()
+    if count == 0:
+        return -1
+    val surf_len = registry.surfaces.len()
+    if registry.generation <= 0 or count < 8:
+        var position = 0
+        while position < count:
+            if registry.ordered_names[position] == name:
+                val scalar_index = registry.ordered_indices[position]
+                if scalar_index < 0 or scalar_index >= surf_len:
+                    return -1
+                return scalar_index
+            position = position + 1
+        return -1
+
+    val cur_scope = _msri_scope_identity()
+    val cur_sess: u32 = _msri_session_id_now()
+    var scope_valid = true
+    if _msri_session_id != 0u32 and cur_sess != _msri_session_id:
+        scope_valid = false
+    if _msri_scope_id != 0 and _msri_scope_id != cur_scope:
+        scope_valid = false
+    if not scope_valid:
+        _msri_gen = -1
+        _msri_len = -1
+        _msri_surf_len = -1
+        _msri_scope_id = 0
+        _msri_session_id = 0u32
+        _msri_mask = 0
+
+    val first_hash = hash_text(registry.ordered_names[0])
+    val mid_hash = hash_text(registry.ordered_names[count / 2])
+    val last_hash = hash_text(registry.ordered_names[count - 1])
+    val first_idx = registry.ordered_indices[0]
+    val last_idx = registry.ordered_indices[count - 1]
+    val cache_hit = (
+        scope_valid and
+        _msri_gen == registry.generation and
+        _msri_len == count and
+        _msri_surf_len == surf_len and
+        _msri_first_hash == first_hash and
+        _msri_mid_hash == mid_hash and
+        _msri_last_hash == last_hash and
+        _msri_first_idx == first_idx and
+        _msri_last_idx == last_idx and
+        _msri_buckets.len() > 0
+    )
+    if not cache_hit:
+        var bucket_count: i64 = 64
+        while bucket_count < count * 2:
+            bucket_count = bucket_count * 2
+        val mask = bucket_count - 1
+        val scope_state = _msri_scope_state()
+        val sess_active = scope_state == 1 and cur_sess != 0u32
+        if sess_active:
+            val _began = _msri_session_alloc_begin()
+        var buckets: [i64] = []
+        var fill = 0
+        while fill < bucket_count:
+            buckets = buckets.push(-1)
+            fill = fill + 1
+        var next: [i64] = []
+        var fill_next = 0
+        while fill_next < count:
+            next = next.push(-1)
+            fill_next = fill_next + 1
+        # Insert in reverse order so bucket heads preserve first-occurrence-wins
+        # on duplicate entries in ordered_names.
+        var pos = count - 1
+        while pos >= 0:
+            val bucket = hash_text(registry.ordered_names[pos]) & mask
+            next[pos] = buckets[bucket]
+            buckets[bucket] = pos
+            pos = pos - 1
+        var new_scope_id: i64 = 0
+        var new_sess_id: u32 = 0u32
+        if sess_active:
+            val _ended = _msri_session_alloc_end()
+            new_sess_id = cur_sess
+        elif cur_sess != 0u32:
+            new_sess_id = cur_sess
+        elif scope_state == 1:
+            new_scope_id = cur_scope
+        _msri_gen = registry.generation
+        _msri_len = count
+        _msri_surf_len = surf_len
+        _msri_first_hash = first_hash
+        _msri_mid_hash = mid_hash
+        _msri_last_hash = last_hash
+        _msri_first_idx = first_idx
+        _msri_last_idx = last_idx
+        _msri_scope_id = new_scope_id
+        _msri_session_id = new_sess_id
+        _msri_buckets = buckets
+        _msri_next = next
+        _msri_mask = mask
+        _msri_build_count = _msri_build_count + 1
+
+    var slot = _msri_buckets[hash_text(name) & _msri_mask]
+    while slot >= 0:
+        if registry.ordered_names[slot] == name:
+            val scalar_index = registry.ordered_indices[slot]
+            if scalar_index < 0 or scalar_index >= surf_len:
+                return -1
+            return scalar_index
+        slot = _msri_next[slot]
+    -1
+
+pub(package) fn module_surface_resolve_absolute_key(
+    registry: ModuleSurfacesByName,
+    name: text
+) -> text:
+    if module_surface_registry_index(registry, name) >= 0:
+        return name
+    var candidates: [text] = []
+    candidates = candidates.push(name + ".__init__")
+    # NEVER fall back to `lib.<name>` for an unresolved non-std name: when a
+    # same-suffixed module exists under BOTH roots (src/compiler/... and the
+    # src/lib/compiler/... mirror tree), that fallback cross-wires the chase
+    # onto the WRONG physical module -- observed cycle-35/36 compiler_cli
+    # 'unresolved type: MirType': a shard-child registry that failed the
+    # exact-name scan for compiler.mir_opt.optimization_passes routed to the
+    # lib.compiler.mir_opt.optimization_passes STUB FACADE, whose package
+    # bucket (2) instead of the compiler.mir_opt bucket (~40) made the
+    # re-export chase's sibling inference miss and memoize a false negative.
+    # A loud miss (empty string -> chase-unresolved receipt) is correct here;
+    # a silent wrong-module route is the bug. The std.-spelled fold below is
+    # the only legitimate lib. fallback and is unchanged.
+    if name.starts_with("std."):
+        val std_tail = name.substring(4)
+        val lib_tail = "lib." + std_tail
+        candidates = candidates.push(lib_tail)
+        candidates = candidates.push(lib_tail + ".__init__")
+        for tier in SOURCE_ROOT_STD_FAMILY_ORDER_V1:
+            val tier_key = "lib." + tier + "." + std_tail
+            candidates = candidates.push(tier_key)
+            candidates = candidates.push(tier_key + ".__init__")
+            val tier_std_key = "std." + tier + "." + std_tail
+            candidates = candidates.push(tier_std_key)
+            candidates = candidates.push(tier_std_key + ".__init__")
+    var candidate_index = 0
+    while candidate_index < candidates.len():
+        if module_surface_registry_index(registry, candidates[candidate_index]) >= 0:
+            return candidates[candidate_index]
+        candidate_index = candidate_index + 1
+    ""
+
+pub(package) fn module_surface_resolve_relative_key(
+    registry: ModuleSurfacesByName,
+    facade: ModuleSurface,
+    name: text
+) -> text:
+    if registry.library_mode != "" and library_mode_generic_import_v1(name):
+        val key = library_mode_import_key_v1(name, registry.library_mode, facade.module_name)
+        if key == "": return ""
+        # No raw generic or other-family fallback after explicit selection.
+        if module_surface_registry_index(registry, key) >= 0: return key
+        return ""
+    if not name.starts_with("."):
+        val absolute_key = module_surface_resolve_absolute_key(registry, name)
+        if absolute_key != "":
+            return absolute_key
+        # Match `_driver_try_entry_import_rel` (`[checkout_prefix, src/, entry_dir/]`):
+        # when an un-dotted module import (`use provider`) misses root/src/std
+        # resolution, try the importer's own directory sibling (`"." + name`),
+        # rejecting a self-match on the importer's own physical file.
+        val sibling_key = module_surface_resolve_relative_key(registry, facade, "." + name)
+        if sibling_key == "":
+            return ""
+        val sibling_index = module_surface_registry_index(registry, sibling_key)
+        if sibling_index < 0 or sibling_index == facade.physical_index:
+            return ""
+        if facade.canonical_path != "" and registry.surfaces[sibling_index].canonical_path == facade.canonical_path:
+            return ""
+        return sibling_key
+    # Importer normalization can collapse a repeated tier while its sibling
+    # keeps that tier to distinguish a root-level twin. Resolve the physical
+    # sibling first; a miss must not select the unrelated collapsed twin.
+    val physical_name = module_relative_name_from_path(facade.canonical_path, name)
+    if physical_name != "":
+        val physical_key = module_surface_resolve_absolute_key(registry, physical_name)
+        # A facade reached through a symlinked directory (src/app/t32_cli ->
+        # examples/10_tooling/trace32_tools/t32_cli) is registered under its
+        # lexical module_name while canonical_path AND canonical_name are
+        # realpath-derived (examples.10_tooling...), so neither the physical
+        # sibling nor the facade's own canonical_name is a registered
+        # spelling. Only such a displaced facade falls through to the
+        # logical splice below; a facade whose canonical_name is registered
+        # keeps the early return so a miss can never select the unrelated
+        # collapsed twin.
+        if physical_key != "" or module_surface_registry_index(registry, facade.canonical_name) >= 0:
+            return physical_key
+    var dots = 0
+    while dots < name.byte_len() and name.substring(dots, dots + 1) == ".":
+        dots = dots + 1
+    val tail = name.substring(dots)
+    if tail == "":
+        return ""
+    # A displaced facade splices from the spelling the registry holds.
+    var package_name = if module_surface_registry_index(registry, facade.canonical_name) >= 0:
+        facade.canonical_name
+    else: facade.module_name
+    var package_index = 0
+    while package_index < dots:
+        package_name = module_surface_package_name_from_name(package_name)
+        package_index = package_index + 1
+    val absolute_name = if package_name == "": tail else package_name + "." + tail
+    if module_surface_registry_index(registry, absolute_name) >= 0:
+        return absolute_name
+    # TWIN-TIER PHYSICAL SIBLING (2026-10-13): the entry-closure loader
+    # resolves a relative import against the importer's on-disk DIRECTORY
+    # (driver_source_loading.spl _driver_resolve_relative_entry_import), so a
+    # file inside an `NN.<tier>/<tier>/` inner-repeat dir binds `.x` to the
+    # physically adjacent file. The logical splice above cannot express that:
+    # module_logical_name_from_path COLLAPSES the repeated tier for non-twin
+    # files (99.loader/loader/module_loader.spl -> compiler.loader.module_loader)
+    # so `.object_mapper` splices to the tier-root spelling, while twin-listed
+    # files KEEP the doubled name, so a doubled importer splices one tier too
+    # deep (compiler.loader.loader.exec_mapping for a file registered as
+    # compiler.loader.exec_mapping). Neither spelling is registered when only
+    # the closure-loaded sibling is -- the tier root may not be in the closure
+    # at all -- and the import froze to "", later dying as
+    # "missing module surface for .x" / "unresolved type: X". Derive the
+    # sibling's key from its physical path with the SAME naming derivation
+    # that registered it, which agrees with the closure in both directions.
+    val physical_name = module_surface_physical_sibling_key(
+        registry, facade.canonical_path, tail, dots)
+    if physical_name != "":
+        return physical_name
+    module_surface_resolve_absolute_key(registry, absolute_name)
+
+# Registry key of the file the entry-closure loader binds one relative import
+# to, or "" when no such surface is registered. Candidate order mirrors the
+# loader's probes: sibling file, then package facade, then mod.spl.
+fn module_surface_physical_sibling_key(
+    registry: ModuleSurfacesByName, importer_path: text, tail: text, dots: i64
+) -> text:
+    var dir = importer_path
+    var up = 0
+    while up < dots:
+        var cut = -1
+        var scan = 0
+        while scan < dir.byte_len():
+            if dir.substring(scan, scan + 1) == "/":
+                cut = scan
+            scan = scan + 1
+        if cut < 0:
+            return ""
+        dir = dir.substring(0, cut)
+        up = up + 1
+    val rel = tail.replace(".", "/")
+    val file_name = module_surface_logical_name_from_path(dir + "/" + rel + ".spl")
+    if module_surface_registry_index(registry, file_name) >= 0:
+        return file_name
+    val package_name = module_surface_logical_name_from_path(
+        dir + "/" + rel + "/__init__.spl")
+    if module_surface_registry_index(registry, package_name) >= 0:
+        return package_name
+    val mod_name = module_surface_logical_name_from_path(dir + "/" + rel + "/mod.spl")
+    if module_surface_registry_index(registry, mod_name) >= 0:
+        return mod_name
+    ""
+
+fn module_surface_resolve_import_key_from_initial_v1(
+    registry: ModuleSurfacesByName,
+    facade: ModuleSurface,
+    resolved: text,
+    resolved_index: i64
+) -> text:
+    if resolved == "":
+        return ""
+    if resolved_index < 0 or
+       registry.surfaces[resolved_index].canonical_path != facade.canonical_path:
+        return resolved
+    if facade.canonical_name.ends_with(".__init__"):
+        return resolved
+    val package_key = module_surface_resolve_absolute_key(
+        registry, facade.canonical_name + ".__init__")
+    if package_key == "" or package_key == resolved:
+        return resolved
+    val package_index = module_surface_registry_index(registry, package_key)
+    if package_index < 0 or
+       registry.surfaces[package_index].canonical_path == facade.canonical_path:
+        return resolved
+    package_key
+
+pub(package) fn module_surface_resolve_import_key(
+    registry: ModuleSurfacesByName,
+    facade: ModuleSurface,
+    name: text
+) -> text:
+    val resolved = module_surface_resolve_relative_key(registry, facade, name)
+    if resolved == "":
+        return ""
+    val resolved_index = module_surface_registry_index(registry, resolved)
+    module_surface_resolve_import_key_from_initial_v1(
+        registry, facade, resolved, resolved_index)
+
+pub(package) fn module_surface_import_resolution_trace_v1(
+    registry: ModuleSurfacesByName, facade: ModuleSurface,
+    import_id: text
+) -> NativeResolutionTraceV1:
+    module_surface_import_resolution_trace_with_generation_v1(
+        registry, facade, import_id,
+        module_surface_stable_resolution_generation_v1(registry))
+
+# `stable_generation` depends only on the registry's name->path rows, which
+# are fixed for the whole of module_surfaces_freeze. Computing it per import
+# rebuilt and insertion-sorted every row (O(n^2) fresh arrays, never freed)
+# for each of the ~7.5k imports of a 497-file closure: >8 GB at ~290 MB/s
+# in surface_freeze for an in-process stage-2 `run` (2026-09-25). Freeze now
+# computes it once and passes it in.
+pub(package) fn module_surface_import_resolution_trace_with_generation_v1(
+    registry: ModuleSurfacesByName, facade: ModuleSurface,
+    import_id: text, stable_generation: text
+) -> NativeResolutionTraceV1:
+    """Capture the actual frozen HIR import selection plus ordered probes.
+
+    Probe order mirrors the absolute resolver's precedence. Relative imports
+    record their computed absolute spelling first. Every candidate is retained,
+    including misses, so adding a formerly absent higher-precedence alias
+    changes the witness even when the selected file's bytes do not.
+    """
+    val initial_selected = module_surface_resolve_relative_key(
+        registry, facade, import_id)
+    val initial_index = if initial_selected == "":
+        -1
+    else:
+        module_surface_registry_index(registry, initial_selected)
+    val selected = module_surface_resolve_import_key_from_initial_v1(
+        registry, facade, initial_selected, initial_index)
+    var base = import_id
+    if import_id.starts_with("."):
+        var dots = 0
+        while dots < import_id.byte_len() and import_id.substring(dots, dots + 1) == ".":
+            dots = dots + 1
+        val tail = import_id.substring(dots)
+        var package_name = facade.canonical_name
+        var package_index = 0
+        while package_index < dots:
+            package_name = module_surface_package_name_from_name(package_name)
+            package_index = package_index + 1
+        base = if package_name == "": tail else: package_name + "." + tail
+        val physical_name = module_relative_name_from_path(facade.canonical_path, import_id)
+        if physical_name != "":
+            base = physical_name
+    var candidates: [text] = [base, base + ".__init__", "lib." + base,
+        "lib." + base + ".__init__"]
+    if base.starts_with("std."):
+        val tail = base.substring(4)
+        candidates.push("lib." + tail)
+        candidates.push("lib." + tail + ".__init__")
+        for tier in SOURCE_ROOT_STD_FAMILY_ORDER_V1:
+            candidates.push("lib." + tier + "." + tail)
+            candidates.push("lib." + tier + "." + tail + ".__init__")
+            candidates.push("std." + tier + "." + tail)
+            candidates.push("std." + tier + "." + tail + ".__init__")
+    if initial_selected != "":
+        if initial_index >= 0 and
+           registry.surfaces[initial_index].canonical_path == facade.canonical_path and
+           not facade.canonical_name.ends_with(".__init__"):
+            val redirect_base = facade.canonical_name + ".__init__"
+            candidates.push(redirect_base)
+            candidates.push(redirect_base + ".__init__")
+            candidates.push("lib." + redirect_base)
+            candidates.push("lib." + redirect_base + ".__init__")
+    var probes: [NativeResolutionProbeV1] = []
+    var seen: [text] = []
+    for candidate in candidates:
+        if not seen.contains(candidate):
+            seen.push(candidate)
+            probes.push(NativeResolutionProbeV1(
+                path: candidate,
+                found: module_surface_registry_index(registry, candidate) >= 0))
+    # The import resolver can redirect a same-file alias through the package
+    # facade. Retain that actual branch as a probe instead of hiding it behind
+    # the final selected spelling.
+    if selected != "" and not seen.contains(selected):
+        probes.push(NativeResolutionProbeV1(path: selected, found: true))
+    NativeResolutionTraceV1(
+        consumer_module_id: facade.preferred_registry_name,
+        import_id: import_id, probes: probes, selected: selected,
+        selected_count: if selected == "": 0 else: 1,
+        dir_generation: "module-surfaces-" + stable_generation,
+        resolver_version: NATIVE_HIR_IMPORT_RESOLVER_VERSION_V1)
+
+fn module_surface_preferred_registry_name_at_v1(
+    registry: ModuleSurfacesByName,
+    physical_index: i64
+) -> Result<text, text>:
+    var selected = ""
+    var found = false
+    var alias_index = 0
+    while alias_index < registry.ordered_names.len() and
+          alias_index < registry.ordered_indices.len():
+        if registry.ordered_indices[alias_index] == physical_index:
+            val alias_name = registry.ordered_names[alias_index]
+            found = true
+            if selected == "" or alias_name < selected:
+                selected = alias_name
+            # Keep scanning so the result is independent of alias insertion
+            # order and malformed data is still rejected by validation.
+        alias_index = alias_index + 1
+    if not found or selected == "":
+        return Err("physical module surface has no ordered registry alias: {physical_index}")
+    if module_surface_registry_index(registry, selected) != physical_index:
+        return Err("preferred registry alias is not mapped to its physical surface: {selected}")
+    Ok(selected)
+
+pub(package) fn module_surface_preferred_registry_name(
+    registry: ModuleSurfacesByName,
+    surface: ModuleSurface
+) -> Result<text, text>:
+    module_surface_preferred_registry_name_at_v1(registry, surface.physical_index)
+
+pub(package) fn module_surface_route_arrays_aligned(surface: ModuleSurface) -> bool:
+    if surface.import_target_indices.len() != surface.imports.len() or
+       surface.import_target_names.len() != surface.imports.len() or
+       surface.import_resolution_traces.len() != surface.imports.len():
+        return false
+    if surface.import_item_offsets.len() != surface.imports.len() + 1 or
+       surface.import_item_names.len() != surface.import_item_aliases.len() or
+       surface.import_item_names.len() != surface.import_item_has_alias.len():
+        return false
+    if surface.import_item_offsets.len() == 0 or
+       surface.import_item_offsets[0] != 0 or
+       surface.import_item_offsets[surface.import_item_offsets.len() - 1] != surface.import_item_names.len():
+        return false
+    var import_offset_index = 0
+    while import_offset_index + 1 < surface.import_item_offsets.len():
+        val item_start = surface.import_item_offsets[import_offset_index]
+        val item_end = surface.import_item_offsets[import_offset_index + 1]
+        if item_start < 0 or item_start > item_end or
+           item_end > surface.import_item_names.len():
+            return false
+        import_offset_index = import_offset_index + 1
+    if surface.export_route_sources.len() != surface.export_route_locals.len() or
+       surface.export_route_sources.len() != surface.export_route_target_indices.len() or
+       surface.export_route_sources.len() != surface.export_route_target_names.len() or
+       surface.export_route_sources.len() != surface.export_route_is_glob.len() or
+       surface.export_route_sources.len() != surface.export_route_rows_v1.len() or
+       surface.export_route_sources.len() != surface.export_route_items_v1.len():
+        return false
+    if surface.export_origin_index.names.len() != surface.export_origin_index.owner_modules.len() or
+       surface.export_origin_index.names.len() != surface.export_origin_index.source_names.len() or
+       surface.export_origin_index.names.len() != surface.export_origin_index.resolution_kinds.len():
+        return false
+    var origin_index = 0
+    while origin_index < surface.export_origin_index.names.len():
+        if module_surface_export_origin_index_position(
+            surface.export_origin_index,
+            surface.export_origin_index.names[origin_index]) != origin_index:
+            return false
+        origin_index = origin_index + 1
+    true
+
+pub(package) fn module_surfaces_frozen_alignment_error(
+    registry: ModuleSurfacesByName
+) -> text:
+    if not registry.frozen or registry.generation == 0:
+        return "registry freeze metadata invalid: frozen={registry.frozen} generation={registry.generation}"
+    if registry.ordered_names.len() != registry.ordered_indices.len():
+        return "registry scalar arrays misaligned: names={registry.ordered_names.len()} indices={registry.ordered_indices.len()}"
+    var alias_index = 0
+    while alias_index < registry.ordered_indices.len():
+        if registry.ordered_indices[alias_index] < 0 or
+           registry.ordered_indices[alias_index] >= registry.surfaces.len():
+            return "registry scalar index invalid: position={alias_index} value={registry.ordered_indices[alias_index]} surfaces={registry.surfaces.len()}"
+        alias_index = alias_index + 1
+    var surface_index = 0
+    while surface_index < registry.surfaces.len():
+        val surface: ModuleSurface = registry.surfaces[surface_index]
+        if not surface.frozen:
+            return "surface not frozen: index={surface_index}"
+        if not surface.export_origin_index.frozen:
+            return "surface export-origin index not frozen: index={surface_index}"
+        if surface.physical_index != surface_index:
+            return "surface physical index mismatch: position={surface_index} value={surface.physical_index}"
+        if surface.generation != registry.generation:
+            return "surface generation mismatch: index={surface_index} surface={surface.generation} registry={registry.generation}"
+        if surface.preferred_registry_name == "":
+            return "surface preferred registry name missing: index={surface_index}"
+        if surface.composite_names.len() != surface.composite_values.len() or
+           surface.enum_names.len() != surface.enum_values.len() or
+           surface.trait_names.len() != surface.trait_values.len() or
+           surface.callable_names.len() != surface.callable_values.len() or
+           surface.type_alias_names.len() != surface.type_alias_values.len() or
+           surface.constant_names.len() != surface.constant_values.len():
+            return "surface declaration indexes invalid: index={surface_index} composite_names={surface.composite_names.len()} composite_values={surface.composite_values.len()} enum_names={surface.enum_names.len()} enum_values={surface.enum_values.len()} trait_names={surface.trait_names.len()} trait_values={surface.trait_values.len()} callable_names={surface.callable_names.len()} callable_values={surface.callable_values.len()} alias_names={surface.type_alias_names.len()} alias_values={surface.type_alias_values.len()} constant_names={surface.constant_names.len()} constant_values={surface.constant_values.len()}"
+        var declaration_index = 0
+        while declaration_index < surface.composite_names.len():
+            if surface.composite_values[declaration_index].name != surface.composite_names[declaration_index]:
+                return "surface composite payload invalid: surface={surface_index} position={declaration_index} expected={surface.composite_names[declaration_index]} actual={surface.composite_values[declaration_index].name}"
+            declaration_index = declaration_index + 1
+        declaration_index = 0
+        while declaration_index < surface.enum_names.len():
+            if surface.enum_values[declaration_index].name != surface.enum_names[declaration_index]:
+                return "surface enum payload invalid: surface={surface_index} position={declaration_index} expected={surface.enum_names[declaration_index]} actual={surface.enum_values[declaration_index].name}"
+            declaration_index = declaration_index + 1
+        declaration_index = 0
+        while declaration_index < surface.trait_names.len():
+            if surface.trait_values[declaration_index].name != surface.trait_names[declaration_index]:
+                return "surface trait payload invalid: surface={surface_index} position={declaration_index} expected={surface.trait_names[declaration_index]} actual={surface.trait_values[declaration_index].name}"
+            declaration_index = declaration_index + 1
+        declaration_index = 0
+        while declaration_index < surface.callable_names.len():
+            if surface.callable_values[declaration_index].name != surface.callable_names[declaration_index]:
+                return "surface callable payload invalid: surface={surface_index} position={declaration_index} expected={surface.callable_names[declaration_index]} actual={surface.callable_values[declaration_index].name}"
+            declaration_index = declaration_index + 1
+        declaration_index = 0
+        while declaration_index < surface.type_alias_names.len():
+            if surface.type_alias_values[declaration_index].name != surface.type_alias_names[declaration_index]:
+                return "surface alias payload invalid: surface={surface_index} position={declaration_index} expected={surface.type_alias_names[declaration_index]} actual={surface.type_alias_values[declaration_index].name}"
+            declaration_index = declaration_index + 1
+        declaration_index = 0
+        while declaration_index < surface.constant_names.len():
+            if surface.constant_values[declaration_index].name != surface.constant_names[declaration_index]:
+                return "surface constant payload invalid: surface={surface_index} position={declaration_index} expected={surface.constant_names[declaration_index]} actual={surface.constant_values[declaration_index].name}"
+            declaration_index = declaration_index + 1
+        val preferred_index = module_surface_registry_index(
+            registry, surface.preferred_registry_name)
+        if preferred_index != surface_index:
+            return "surface preferred registry lookup mismatch: index={surface_index} resolved={preferred_index} name={surface.preferred_registry_name}"
+        if not module_surface_route_arrays_aligned(surface):
+            return "surface route arrays invalid: index={surface_index} imports={surface.imports.len()} import_indices={surface.import_target_indices.len()} import_names={surface.import_target_names.len()} export_sources={surface.export_route_sources.len()} export_locals={surface.export_route_locals.len()} export_indices={surface.export_route_target_indices.len()} export_names={surface.export_route_target_names.len()} export_globs={surface.export_route_is_glob.len()} origin_names={surface.export_origin_index.names.len()} origin_owners={surface.export_origin_index.owner_modules.len()} origin_sources={surface.export_origin_index.source_names.len()} origin_kinds={surface.export_origin_index.resolution_kinds.len()} origin_dict={surface.export_origin_index.origins.len()} origin_index_dict={surface.export_origin_index.index_by_name.len()}"
+        surface_index = surface_index + 1
+    ""
+
+pub(package) fn module_surfaces_frozen_alignment(registry: ModuleSurfacesByName) -> bool:
+    module_surfaces_frozen_alignment_error(registry) == ""
+
+fn _msri_split_dotted_parent_member(dotted_path: text, canonical_name: text) -> (text, text):
+    """Split a dotted module.member path into (parent_lookup, member_name), preserving leading-dot relative ancestry."""
+    val path_parts = dotted_path.split(".")
+    if path_parts.len() <= 1:
+        return ("", "")
+    val member_name = path_parts[path_parts.len() - 1]
+    var parent_name = ""
+    var part_index = 0
+    while part_index < path_parts.len() - 1:
+        if part_index > 0:
+            parent_name = parent_name + "."
+        parent_name = parent_name + path_parts[part_index]
+        part_index = part_index + 1
+    var parent_lookup = parent_name
+    var leading_dots = 0
+    while leading_dots < dotted_path.byte_len() and dotted_path.substring(leading_dots, leading_dots + 1) == ".":
+        leading_dots = leading_dots + 1
+    if leading_dots > 0 and leading_dots == parent_name.len() + 1:
+        parent_lookup = canonical_name
+        var dot_index = 0
+        while dot_index < leading_dots:
+            parent_lookup = module_surface_package_name_from_name(parent_lookup)
+            dot_index = dot_index + 1
+    (parent_lookup, member_name)
+
+fn module_surface_resolve_export_sibling_key(
+    registry: ModuleSurfacesByName,
+    surface: ModuleSurface,
+    qualifier: text
+) -> text:
+    # The qualifier names a package SIBLING, so resolve it against the
+    # facade's own package first; `surface.package_name` is filesystem-derived
+    # and does not always agree with the registry key.
+    # A package `__init__.spl` can be registered as the package itself, so the
+    # parent taken from `preferred_registry_name` is one level too high and can
+    # select a same-named module there (`export platform.x` in env/__init__.spl
+    # -> src/lib/platform.spl). Its physical sibling wins.
+    var target_name = ""
+    var sibling_dir = ""
+    if surface.canonical_path.ends_with("/__init__.spl"):
+        sibling_dir = surface.canonical_path[0:surface.canonical_path.len() - "/__init__.spl".len()]
+        # Accept a candidate only when it IS the physical sibling: registered
+        # as the package itself (`pkg.env`), the init's relative key climbs to
+        # `pkg.platform` and used to be returned unchecked.
+        val init_sibling_stem = sibling_dir + "/" + qualifier.replace(".", "/")
+        var init_package = surface.preferred_registry_name
+        if init_package.ends_with(".__init__"):
+            init_package = init_package[0:init_package.len() - ".__init__".len()]
+        val candidates = [
+            module_surface_resolve_absolute_key(registry, init_package + "." + qualifier),
+            module_surface_resolve_relative_key(registry, surface, "." + qualifier)]
+        for candidate in candidates:
+            if candidate != "":
+                val candidate_index = module_surface_registry_index(registry, candidate)
+                if candidate_index >= 0 and candidate_index < registry.surfaces.len():
+                    val candidate_path = registry.surfaces[candidate_index].canonical_path
+                    if module_surface_same_source_path_v1(candidate_path, init_sibling_stem + ".spl") or module_surface_same_source_path_v1(candidate_path, init_sibling_stem + "/__init__.spl"):
+                        return candidate
+    val registry_package = module_surface_package_name_from_name(
+        surface.preferred_registry_name)
+    if target_name == "" and registry_package != "":
+        target_name = module_surface_resolve_absolute_key(
+            registry, registry_package + "." + qualifier)
+    if target_name == "":
+        target_name = module_surface_resolve_relative_key(
+            registry, surface, "." + qualifier)
+    if target_name == "":
+        target_name = module_surface_resolve_absolute_key(
+            registry, surface.package_name + "." + qualifier)
+    if target_name == "":
+        target_name = module_surface_resolve_absolute_key(
+            registry, qualifier)
+    # A package `__init__.spl` whose physical sibling exists on disk but is not
+    # registered must not fall through to a same-named module elsewhere: the
+    # lib diagnostics facade's `export severity.Severity` was routed to the
+    # unbuilt compiler copy (FILE-WORKER-E-CLOSURE-INCOMPLETE). Fail closed;
+    # an `__init__` exporting a genuine non-sibling keeps the fallback.
+    # doc/08_tracking/bug/file_worker_closure_incomplete_init_export_bare_sibling_2026-12-13.md
+    if target_name != "" and sibling_dir != "":
+        val sibling_stem = sibling_dir + "/" + qualifier.replace(".", "/")
+        val sibling_file = sibling_stem + ".spl"
+        val sibling_package = sibling_stem + "/__init__.spl"
+        if file_exists(sibling_file) or file_exists(sibling_package):
+            val target_index = module_surface_registry_index(registry, target_name)
+            if target_index < 0 or target_index >= registry.surfaces.len():
+                return ""
+            val target_path = registry.surfaces[target_index].canonical_path
+            if not module_surface_same_source_path_v1(target_path, sibling_file) and not module_surface_same_source_path_v1(target_path, sibling_package):
+                return ""
+        # The whole-item route passes `severity.Severity` here: its stem
+        # `<dir>/severity/Severity` never exists, so the check above passed
+        # and the absolute key froze the compiler copy (traced in 3dbbef6).
+        # When the FIRST segment is an on-disk sibling, the target must live
+        # under this package directory.
+        val first_dot = qualifier.index_of(".")
+        if first_dot > 0:
+            val first_stem = sibling_dir + "/" + qualifier[0:first_dot]
+            if file_exists(first_stem + ".spl") or file_exists(first_stem + "/__init__.spl"):
+                val first_index = module_surface_registry_index(registry, target_name)
+                if first_index < 0 or first_index >= registry.surfaces.len():
+                    return ""
+                if not module_surface_path_under_dir_v1(registry.surfaces[first_index].canonical_path, sibling_dir):
+                    return ""
+    target_name
+
+# Comparable spellings of two paths. Admitted roots include both the SCV
+# snapshot and the checkout, so an `__init__` and its true sibling can be
+# registered under different roots. Root-relative keys are used only when both
+# sides provably name ONE tree: the same snapshot root, or a snapshot and a
+# checkout path under that snapshot's own checkout root. Anything else (another
+# checkout, another revision, a bare scv-revision root with no checkout) keeps
+# the normalized full paths, so the comparison fails closed.
+fn _msri_root_rel_pair_v1(a: text, b: text) -> (text, text):
+    val na = a.replace("\\", "/")
+    val nb = b.replace("\\", "/")
+    val (checkout_a, snapshot_a, rel_a) = module_surface_scv_snapshot_split_v1(na)
+    val (checkout_b, snapshot_b, rel_b) = module_surface_scv_snapshot_split_v1(nb)
+    if rel_a != "" and rel_b != "":
+        if snapshot_a == snapshot_b:
+            return (rel_a, rel_b)
+        return (na, nb)
+    if rel_a != "" and checkout_a != "" and nb.starts_with(checkout_a + "/"):
+        return (rel_a, nb.substring(checkout_a.byte_len() + 1))
+    if rel_b != "" and checkout_b != "" and na.starts_with(checkout_b + "/"):
+        return (na.substring(checkout_b.byte_len() + 1), rel_b)
+    (na, nb)
+
+# reason: canonical_path is the registry's own text path field; these compare two
+# such paths, so a domain path type would wrap the same text on both sides.
+@allow(primitive_api)
+pub fn module_surface_same_source_path_v1(a: text, b: text) -> bool:
+    if a == b:
+        return true
+    val (key_a, key_b) = _msri_root_rel_pair_v1(a, b)
+    key_a == key_b
+
+# reason: same text canonical_path inputs as module_surface_same_source_path_v1.
+@allow(primitive_api)
+pub fn module_surface_path_under_dir_v1(path: text, dir: text) -> bool:
+    if path.starts_with(dir + "/"):
+        return true
+    val (key_path, key_dir) = _msri_root_rel_pair_v1(path, dir)
+    key_path.starts_with(key_dir + "/")
+
+# Diagnostic for the class-A residual: the fail-closed check above runs in
+# source but the Stage 2 file worker still froze `export severity.Severity`
+# to the compiler copy. Anomaly-only (an `__init__` route leaving its own
+# directory), gated on the allowlisted phase-profile variable, so the admit
+# row records which name, index and sibling probe produced the edge.
+fn _msri_trace_init_export_route_v1(registry: ModuleSurfacesByName, surface: ModuleSurface,
+        export_item: text, target_name: text, target_index: i64):
+    if target_index < 0 or target_index >= registry.surfaces.len():
+        return
+    if not surface.canonical_path.ends_with("/__init__.spl"):
+        return
+    if (env_get_opt("SIMPLE_COMPILER_PHASE_PROFILE") ?? "") != "1":
+        return
+    val init_dir = surface.canonical_path[0:surface.canonical_path.len() - "/__init__.spl".len()]
+    val target_path = registry.surfaces[target_index].canonical_path
+    if target_path.starts_with(init_dir + "/"):
+        return
+    val dot = export_item.index_of(".")
+    val head = if dot > 0: export_item.substring(0, dot) else: export_item
+    val probe = init_dir + "/" + head + ".spl"
+    eprint("[init-export-route] init={surface.canonical_path} item={export_item} target={target_name} target_index={target_index} target_path={target_path} preferred={surface.preferred_registry_name} package={surface.package_name} probe={probe} probe_exists={file_exists(probe)}")
+
+pub(package) fn module_surfaces_freeze(
+    registry: ModuleSurfacesByName,
+    reclaim_superseded: bool = true
+) -> Result<ModuleSurfacesByName, text>:
+    if registry.frozen:
+        return Err("module surface registry is already frozen")
+    var existing_surface_index = 0
+    while existing_surface_index < registry.surfaces.len():
+        val existing_surface: ModuleSurface = registry.surfaces[existing_surface_index]
+        if existing_surface.frozen or existing_surface.export_origin_index.frozen:
+            return Err("module surface is already frozen: {existing_surface_index}")
+        existing_surface_index = existing_surface_index + 1
+    val validation = module_surfaces_validate_index_alignment(
+        registry.surfaces, registry.index_by_name,
+        registry.ordered_names, registry.ordered_indices)
+    if validation.is_err():
+        return Err(validation.unwrap_err())
+    # Precompute lexicographically smallest registry alias per physical surface
+    # in one O(ordered_names.len()) pass instead of 3 x O(surfaces x aliases).
+    val total_surfaces = registry.surfaces.len()
+    var preferred_names: [text] = []
+    var preferred_found: [bool] = []
+    var pref_fill = 0
+    while pref_fill < total_surfaces:
+        preferred_names = preferred_names.push("")
+        preferred_found = preferred_found.push(false)
+        pref_fill = pref_fill + 1
+    var pref_alias = 0
+    while pref_alias < registry.ordered_names.len() and
+          pref_alias < registry.ordered_indices.len():
+        val pref_phys = registry.ordered_indices[pref_alias]
+        if pref_phys >= 0 and pref_phys < total_surfaces:
+            val pref_name = registry.ordered_names[pref_alias]
+            preferred_found[pref_phys] = true
+            val cur_pref = preferred_names[pref_phys]
+            if cur_pref == "" or pref_name < cur_pref:
+                preferred_names[pref_phys] = pref_name
+        pref_alias = pref_alias + 1
+    # Validate every surface's registry alias and pre-freeze import projections
+    # BEFORE mutating any surface or retiring any backing array carrier.
+    var check_index = 0
+    while check_index < total_surfaces:
+        val check_chosen = preferred_names[check_index]
+        if not preferred_found[check_index] or check_chosen == "":
+            module_surface_retire_array_v1(preferred_names, reclaim_superseded)
+            module_surface_retire_array_v1(preferred_found, reclaim_superseded)
+            return Err("physical module surface has no ordered registry alias: {check_index}")
+        val check_surface: ModuleSurface = registry.surfaces[check_index]
+        if (check_surface.import_item_offsets.len() != check_surface.imports.len() + 1 or
+            check_surface.import_item_names.len() != check_surface.import_item_aliases.len() or
+            check_surface.import_item_names.len() != check_surface.import_item_has_alias.len()):
+            module_surface_retire_array_v1(preferred_names, reclaim_superseded)
+            module_surface_retire_array_v1(preferred_found, reclaim_superseded)
+            return Err("pre-freeze import item projections are misaligned: {check_index}")
+        var check_import_index = 0
+        while check_import_index < check_surface.imports.len():
+            val check_item_start = check_surface.import_item_offsets[check_import_index]
+            val check_item_end = check_surface.import_item_offsets[check_import_index + 1]
+            if (check_item_start < 0 or check_item_start > check_item_end or
+                check_item_end > check_surface.import_item_names.len()):
+                module_surface_retire_array_v1(preferred_names, reclaim_superseded)
+                module_surface_retire_array_v1(preferred_found, reclaim_superseded)
+                return Err("pre-freeze import item range is invalid: surface={check_index} import={check_import_index}")
+            check_import_index = check_import_index + 1
+        check_index = check_index + 1
+    val generation_result = module_surface_allocate_generation()
+    if generation_result.is_err():
+        module_surface_retire_array_v1(preferred_names, reclaim_superseded)
+        module_surface_retire_array_v1(preferred_found, reclaim_superseded)
+        return Err(generation_result.unwrap_err())
+    val generation = generation_result.unwrap()
+    registry.generation = generation
+    val stable_resolution_generation = module_surface_stable_resolution_generation_v1(registry)
+    registry.configured_route_generation_v1 = stable_resolution_generation
+    var surface_index = 0
+    while surface_index < registry.surfaces.len():
+        var surface = registry.surfaces[surface_index]
+        surface.physical_index = surface_index
+        surface.logical_name = module_surface_logical_name_from_path(surface.canonical_path)
+        surface.canonical_name = module_surface_fold_std_alias(surface.logical_name)
+        surface.package_name = module_surface_package_name_from_name(surface.canonical_name)
+        val chosen_preferred = preferred_names[surface_index]
+        if module_surface_registry_index(registry, chosen_preferred) != surface_index:
+            module_surface_retire_array_v1(preferred_names, reclaim_superseded)
+            module_surface_retire_array_v1(preferred_found, reclaim_superseded)
+            return Err("preferred registry alias is not mapped to its physical surface: {chosen_preferred}")
+        surface.preferred_registry_name = chosen_preferred
+        if (env_get_opt("SIMPLE_HIR_SURFACE_IDENT_DUMP") ?? "") == "1":
+            # Cross-wire detector (cycle-35/36 compiler_cli 'unresolved type'):
+            # dump every surface whose registry alias disagrees with its
+            # admission-time module_name or whose path-derived truth disagrees
+            # with its re-derived canonical name. Runs in EVERY process that
+            # freezes a registry (the parent AND each HIR shard child, which
+            # build their own registries); the shard tag attributes rows.
+            val ident_truth = module_surface_logical_name_from_path(surface.canonical_path)
+            val ident_shard = env_get_opt("SIMPLE_HIR_SHARD_OWNER") ?? env_get_opt("SIMPLE_HIR_SHARD") ?? env_get_opt("SIMPLE_PARSE_SHARD") ?? "parent"
+            if surface.module_name != surface.preferred_registry_name or
+                    surface.canonical_name != module_surface_fold_std_alias(ident_truth):
+                eprint("[surface-ident] shard={ident_shard} idx={surface_index} module_name={surface.module_name} logical={surface.logical_name} canonical={surface.canonical_name} preferred={surface.preferred_registry_name} package={surface.package_name} path={surface.canonical_path} path_truth={ident_truth}")
+
+        var import_target_indices: [i64] = []
+        var import_target_names: [text] = []
+        var import_resolution_traces: [NativeResolutionTraceV1] = []
+        var import_item_offsets: [i64] = [0]
+        var import_item_names: [text] = []
+        var import_item_aliases: [text] = []
+        var import_item_has_alias: [bool] = []
+        if (surface.import_item_offsets.len() != surface.imports.len() + 1 or
+            surface.import_item_names.len() != surface.import_item_aliases.len() or
+            surface.import_item_names.len() != surface.import_item_has_alias.len()):
+            return Err("pre-freeze import item projections are misaligned: {surface_index}")
+        var import_index = 0
+        while import_index < surface.imports.len():
+            val import_decl: ParserImport = surface.imports[import_index]
+            val item_start = surface.import_item_offsets[import_index]
+            val item_end = surface.import_item_offsets[import_index + 1]
+            if (item_start < 0 or item_start > item_end or
+                item_end > surface.import_item_names.len()):
+                return Err("pre-freeze import item range is invalid: surface={surface_index} import={import_index}")
+            var resolution_trace = module_surface_import_resolution_trace_with_generation_v1(
+                registry, surface, import_decl.module, stable_resolution_generation)
+            var target_name = resolution_trace.selected
+            var fallback_item_name = ""
+            # The parser encodes `use a.b.item as local` as an import of
+            # a.b.item with one item named a.b.item, and unbraced
+            # `use a.b.item` / `pub use a.b.item` with empty items. A complete
+            # module wins; only a full-path miss may select the parent module's item.
+            if target_name == "" and ((item_end == item_start + 1 and
+               surface.import_item_has_alias[item_start] and
+               surface.import_item_names[item_start] == import_decl.module) or
+               (item_end == item_start and import_decl.module.contains("."))):
+                val split_parent = _msri_split_dotted_parent_member(import_decl.module, surface.canonical_name)
+                val parent_lookup = split_parent.0
+                val member_name = split_parent.1
+                if parent_lookup != "" and member_name != "":
+                    val parent_trace = module_surface_import_resolution_trace_with_generation_v1(
+                        registry, surface, parent_lookup, stable_resolution_generation)
+                    if parent_trace.selected != "":
+                        target_name = parent_trace.selected
+                        fallback_item_name = member_name
+                        # Keep full-path misses before the parent probes:
+                        # a newly admitted complete module must invalidate
+                        # this selected item route on the next freeze.
+                        var probes = resolution_trace.probes
+                        var seen: [text] = []
+                        for probe in probes:
+                            seen = seen.push(probe.path)
+                        for probe in parent_trace.probes:
+                            if not seen.contains(probe.path):
+                                probes = probes.push(probe)
+                                seen = seen.push(probe.path)
+                        resolution_trace = NativeResolutionTraceV1(
+                            consumer_module_id: resolution_trace.consumer_module_id,
+                            import_id: resolution_trace.import_id,
+                            probes: probes, selected: target_name,
+                            selected_count: 1,
+                            dir_generation: resolution_trace.dir_generation,
+                            resolver_version: NATIVE_HIR_IMPORT_RESOLVER_VERSION_V1)
+            var target_index = -1
+            if target_name != "":
+                target_index = module_surface_registry_index(registry, target_name)
+            import_target_indices = import_target_indices.push(target_index)
+            import_target_names = import_target_names.push(target_name)
+            import_resolution_traces = import_resolution_traces.push(
+                resolution_trace)
+            if item_start == item_end and fallback_item_name != "":
+                import_item_names = import_item_names.push(fallback_item_name)
+                import_item_aliases = import_item_aliases.push("")
+                import_item_has_alias = import_item_has_alias.push(false)
+            else:
+                var item_index = item_start
+                while item_index < item_end:
+                    val projected_item_name = if fallback_item_name != "":
+                        fallback_item_name
+                    else: surface.import_item_names[item_index]
+                    import_item_names = import_item_names.push(projected_item_name)
+                    import_item_aliases = import_item_aliases.push(
+                        surface.import_item_aliases[item_index])
+                    import_item_has_alias = import_item_has_alias.push(
+                        surface.import_item_has_alias[item_index])
+                    item_index = item_index + 1
+            import_item_offsets = import_item_offsets.push(import_item_names.len())
+            import_index = import_index + 1
+
+        var export_route_sources: [text] = []
+        var export_route_locals: [text] = []
+        var export_route_target_indices: [i64] = []
+        var export_route_target_names: [text] = []
+        var export_route_is_glob: [bool] = []
+        for export_decl in surface.exports:
+            for export_item in export_decl.items:
+                if export_item.ends_with(".*"):
+                    val export_base = export_item[0:export_item.len() - 2]
+                    var target_name = ""
+                    if export_base.starts_with("."):
+                        target_name = module_surface_resolve_relative_key(
+                            registry, surface, export_base)
+                    else:
+                        target_name = module_surface_resolve_export_sibling_key(
+                            registry, surface, export_base)
+                    export_route_sources = export_route_sources.push(export_base)
+                    export_route_locals = export_route_locals.push("")
+                    export_route_target_names = export_route_target_names.push(target_name)
+                    var export_target_index = -1
+                    if target_name != "":
+                        export_target_index = module_surface_registry_index(registry, target_name)
+                    export_route_target_indices = export_route_target_indices.push(export_target_index)
+                    export_route_is_glob = export_route_is_glob.push(true)
+                else:
+                    var source_name = export_item
+                    var local_name = export_item
+                    var route_target_name = ""
+                    if export_item.contains(":"):
+                        val parts = export_item.split(":")
+                        source_name = parts[0]
+                        if parts.len() > 1:
+                            local_name = parts[1]
+                    elif source_name.contains("."):
+                        val whole_target = if source_name.starts_with("."):
+                            module_surface_resolve_relative_key(registry, surface, source_name)
+                        else:
+                            module_surface_resolve_export_sibling_key(registry, surface, source_name)
+                        if whole_target != "":
+                            val whole_target_index = module_surface_registry_index(registry, whole_target)
+                            _msri_trace_init_export_route_v1(registry, surface, export_item, whole_target, whole_target_index)
+                            export_route_sources = export_route_sources.push(source_name)
+                            export_route_locals = export_route_locals.push("")
+                            export_route_target_names = export_route_target_names.push(whole_target)
+                            export_route_target_indices = export_route_target_indices.push(whole_target_index)
+                            export_route_is_glob = export_route_is_glob.push(true)
+                            continue
+                    if source_name.contains("."):
+                        val split_export = _msri_split_dotted_parent_member(
+                            source_name, surface.canonical_name)
+                        val qualifier = split_export.0
+                        val member_name = split_export.1
+                        if qualifier != "" and member_name != "":
+                            route_target_name = if qualifier.starts_with("."):
+                                module_surface_resolve_relative_key(registry, surface, qualifier)
+                            else:
+                                module_surface_resolve_export_sibling_key(registry, surface, qualifier)
+                            if route_target_name != "":
+                                source_name = member_name
+                                if not export_item.contains(":"):
+                                    local_name = member_name
+                    export_route_sources = export_route_sources.push(source_name)
+                    export_route_locals = export_route_locals.push(local_name)
+                    var route_target_index = -1
+                    if route_target_name != "":
+                        route_target_index = module_surface_registry_index(registry, route_target_name)
+                    _msri_trace_init_export_route_v1(registry, surface, export_item, route_target_name, route_target_index)
+                    export_route_target_indices = export_route_target_indices.push(route_target_index)
+                    export_route_target_names = export_route_target_names.push(route_target_name)
+                    export_route_is_glob = export_route_is_glob.push(false)
+
+        # Per-file promotion keeps declaration projections readable until freeze,
+        # and rebuilt import/export rows replace their outer carriers. Copy the
+        # retained carriers after all validation returns, clear every field to
+        # [] before retiring the superseded outer array so no field ever holds a
+        # freed handle, and only then publish the registry-scope arrays.
+        val next_composite_names = surface.composite_names.copy()
+        val next_enum_names = surface.enum_names.copy()
+        val next_trait_names = surface.trait_names.copy()
+        val next_callable_names = surface.callable_names.copy()
+        val next_type_alias_names = surface.type_alias_names.copy()
+        val next_constant_names = surface.constant_names.copy()
+        val next_composite_values = surface.composite_values.copy()
+        val next_enum_values = surface.enum_values.copy()
+        val next_trait_values = surface.trait_values.copy()
+        val next_callable_values = surface.callable_values.copy()
+        val next_type_alias_values = surface.type_alias_values.copy()
+        val next_constant_values = surface.constant_values.copy()
+
+        val old_composite_names = surface.composite_names
+        val old_enum_names = surface.enum_names
+        val old_trait_names = surface.trait_names
+        val old_callable_names = surface.callable_names
+        val old_type_alias_names = surface.type_alias_names
+        val old_constant_names = surface.constant_names
+        val old_composite_values = surface.composite_values
+        val old_enum_values = surface.enum_values
+        val old_trait_values = surface.trait_values
+        val old_callable_values = surface.callable_values
+        val old_type_alias_values = surface.type_alias_values
+        val old_constant_values = surface.constant_values
+        val old_import_target_indices = surface.import_target_indices
+        val old_import_target_names = surface.import_target_names
+        val old_import_resolution_traces = surface.import_resolution_traces
+        val old_import_item_offsets = surface.import_item_offsets
+        val old_import_item_names = surface.import_item_names
+        val old_import_item_aliases = surface.import_item_aliases
+        val old_import_item_has_alias = surface.import_item_has_alias
+        val old_export_route_sources = surface.export_route_sources
+        val old_export_route_locals = surface.export_route_locals
+        val old_export_route_target_indices = surface.export_route_target_indices
+        val old_export_route_target_names = surface.export_route_target_names
+        val old_export_route_is_glob = surface.export_route_is_glob
+        val old_export_route_rows_v1 = surface.export_route_rows_v1
+        val old_export_route_items_v1 = surface.export_route_items_v1
+
+        surface.composite_names = []
+        surface.enum_names = []
+        surface.trait_names = []
+        surface.callable_names = []
+        surface.type_alias_names = []
+        surface.constant_names = []
+        surface.composite_values = []
+        surface.enum_values = []
+        surface.trait_values = []
+        surface.callable_values = []
+        surface.type_alias_values = []
+        surface.constant_values = []
+        surface.import_target_indices = []
+        surface.import_target_names = []
+        surface.import_resolution_traces = []
+        surface.import_item_offsets = []
+        surface.import_item_names = []
+        surface.import_item_aliases = []
+        surface.import_item_has_alias = []
+        surface.export_route_sources = []
+        surface.export_route_locals = []
+        surface.export_route_target_indices = []
+        surface.export_route_target_names = []
+        surface.export_route_is_glob = []
+        surface.export_route_rows_v1 = []
+        surface.export_route_items_v1 = []
+
+        module_surface_retire_array_v1(old_composite_names, reclaim_superseded)
+        module_surface_retire_array_v1(old_enum_names, reclaim_superseded)
+        module_surface_retire_array_v1(old_trait_names, reclaim_superseded)
+        module_surface_retire_array_v1(old_callable_names, reclaim_superseded)
+        module_surface_retire_array_v1(old_type_alias_names, reclaim_superseded)
+        module_surface_retire_array_v1(old_constant_names, reclaim_superseded)
+        module_surface_retire_array_v1(old_composite_values, reclaim_superseded)
+        module_surface_retire_array_v1(old_enum_values, reclaim_superseded)
+        module_surface_retire_array_v1(old_trait_values, reclaim_superseded)
+        module_surface_retire_array_v1(old_callable_values, reclaim_superseded)
+        module_surface_retire_array_v1(old_type_alias_values, reclaim_superseded)
+        module_surface_retire_array_v1(old_constant_values, reclaim_superseded)
+        module_surface_retire_array_v1(old_import_target_indices, reclaim_superseded)
+        module_surface_retire_array_v1(old_import_target_names, reclaim_superseded)
+        module_surface_retire_array_v1(old_import_resolution_traces, reclaim_superseded)
+        module_surface_retire_array_v1(old_import_item_offsets, reclaim_superseded)
+        module_surface_retire_array_v1(old_import_item_names, reclaim_superseded)
+        module_surface_retire_array_v1(old_import_item_aliases, reclaim_superseded)
+        module_surface_retire_array_v1(old_import_item_has_alias, reclaim_superseded)
+        module_surface_retire_array_v1(old_export_route_sources, reclaim_superseded)
+        module_surface_retire_array_v1(old_export_route_locals, reclaim_superseded)
+        module_surface_retire_array_v1(old_export_route_target_indices, reclaim_superseded)
+        module_surface_retire_array_v1(old_export_route_target_names, reclaim_superseded)
+        module_surface_retire_array_v1(old_export_route_is_glob, reclaim_superseded)
+        module_surface_retire_array_v1(old_export_route_rows_v1, reclaim_superseded)
+        module_surface_retire_array_v1(old_export_route_items_v1, reclaim_superseded)
+
+        surface.composite_names = next_composite_names
+        surface.enum_names = next_enum_names
+        surface.trait_names = next_trait_names
+        surface.callable_names = next_callable_names
+        surface.type_alias_names = next_type_alias_names
+        surface.constant_names = next_constant_names
+        surface.composite_values = next_composite_values
+        surface.enum_values = next_enum_values
+        surface.trait_values = next_trait_values
+        surface.callable_values = next_callable_values
+        surface.type_alias_values = next_type_alias_values
+        surface.constant_values = next_constant_values
+        surface.import_target_indices = import_target_indices
+        surface.import_target_names = import_target_names
+        surface.import_resolution_traces = import_resolution_traces
+        surface.import_item_offsets = import_item_offsets
+        surface.import_item_names = import_item_names
+        surface.import_item_aliases = import_item_aliases
+        surface.import_item_has_alias = import_item_has_alias
+        surface.export_route_sources = export_route_sources
+        surface.export_route_locals = export_route_locals
+        surface.export_route_target_indices = export_route_target_indices
+        surface.export_route_target_names = export_route_target_names
+        surface.export_route_is_glob = export_route_is_glob
+        var selected_export_row = 0
+        while selected_export_row < surface.exports.len():
+            var selected_export_item = 0
+            while selected_export_item < surface.exports[selected_export_row].items.len():
+                surface.export_route_rows_v1 = surface.export_route_rows_v1.push(selected_export_row)
+                surface.export_route_items_v1 = surface.export_route_items_v1.push(selected_export_item)
+                selected_export_item = selected_export_item + 1
+            selected_export_row = selected_export_row + 1
+        registry.surfaces[surface_index] = surface
+        surface_index = surface_index + 1
+
+    _msri_propagate_inferred_const_types(registry)
+
+    surface_index = 0
+    while surface_index < registry.surfaces.len():
+        if not module_surface_route_arrays_aligned(registry.surfaces[surface_index]):
+            return Err("frozen module surface route arrays are misaligned: {surface_index}")
+        surface_index = surface_index + 1
+    # Actual configured targets are now complete. Selection must not run in
+    # the parser builder, where guessed names can choose a different provider.
+    module_surface_selected_exports_build_v1(registry)?
+    module_surface_selected_exports_project_v1(registry)?
+    registry.selected_exports_v1.frozen = true
+    surface_index = 0
+    while surface_index < registry.surfaces.len():
+        var surface = registry.surfaces[surface_index]
+        surface.generation = generation
+        surface.frozen = true
+        surface.export_origin_index.frozen = true
+        # The authority index is read only through its frozen lookup and by
+        # the export-route projector; an unfrozen one is "malformed" to both.
+        surface.declaration_authority_index.frozen = true
+        # Final identity is published only after every declaration, route,
+        # origin, and freeze flag is complete. No consumer can observe the
+        # construction-only declaration limbs as a frozen surface digest.
+        val final_semantic_hex = _module_surface_final_semantic_digest(surface, registry.selected_exports_v1.surface_digests[surface_index])
+        surface.semantic_cacheable = final_semantic_hex.byte_len() == 64
+        if surface.semantic_cacheable:
+            surface.semantic_hash0 = module_surface_semantic_hex_limb(final_semantic_hex, 0)
+            surface.semantic_hash1 = module_surface_semantic_hex_limb(final_semantic_hex, 1)
+            surface.semantic_hash2 = module_surface_semantic_hex_limb(final_semantic_hex, 2)
+            surface.semantic_hash3 = module_surface_semantic_hex_limb(final_semantic_hex, 3)
+        registry.surfaces[surface_index] = surface
+        surface_index = surface_index + 1
+    # Preferred-identity repair pass, reading the STORED rows. The per-row
+    # freeze loop above copies each ModuleSurface aggregate, mutates it, and
+    # writes it back; under the stage2 native aggregate-copy miscompilation
+    # family a neighbouring iteration's write-back can smear one row's
+    # preferred_registry_name onto another (observed cycle-35/36: the lib
+    # compiler/mir_opt re-export FACADE stored
+    # preferred=compiler.mir_opt.optimization_passes while its module_name/
+    # canonical stayed lib.*, so the re-export chase's package-sibling
+    # inference searched the 2-member lib bucket, memoized a false negative,
+    # and innocent importers died with hard 'unresolved type: MirType').
+    # preferred is a pure function of (ordered aliases, physical_index), so
+    # re-applying it from the stored row repairs a pure field smear without
+    # touching anything the first pass computed from file content.
+    surface_index = 0
+    while surface_index < registry.surfaces.len():
+        var stored = registry.surfaces[surface_index]
+        if stored.physical_index == surface_index:
+            val repair_preferred = preferred_names[surface_index]
+            if stored.preferred_registry_name != repair_preferred:
+                if (env_get_opt("SIMPLE_HIR_SURFACE_IDENT_DUMP") ?? "") == "1":
+                    eprint("[surface-ident-repair] idx={surface_index} module_name={stored.module_name} smeared_preferred={stored.preferred_registry_name} repaired={repair_preferred}")
+                stored.preferred_registry_name = repair_preferred
+                registry.surfaces[surface_index] = stored
+        surface_index = surface_index + 1
+    module_surface_retire_array_v1(preferred_names, reclaim_superseded)
+    module_surface_retire_array_v1(preferred_found, reclaim_superseded)
+    registry.generation = generation
+    registry.frozen = true
+    Ok(registry)
+
+fn _msri_is_builtin_surface_dep(name: text) -> bool:
+    (name == "text" or name == "str" or name == "i8" or name == "i16" or
+     name == "i32" or name == "i64" or name == "u8" or name == "u16" or
+     name == "u32" or name == "u64" or name == "f32" or name == "f64" or
+     name == "bool" or name == "char" or name == "void" or name == "nil" or
+     name == "Dict" or name == "Array" or name == "Result" or name == "Option")
+
+fn _msri_surface_declares_type_name(surface: ModuleSurface, name: text) -> bool:
+    (module_surface_name_position(surface.composite_names, name) >= 0 or
+     module_surface_name_position(surface.enum_names, name) >= 0 or
+     module_surface_name_position(surface.trait_names, name) >= 0 or
+     module_surface_name_position(surface.type_alias_names, name) >= 0)
+
+fn _msri_surface_can_name_type(registry: ModuleSurfacesByName, surface: ModuleSurface, name: text) -> bool:
+    if _msri_is_builtin_surface_dep(name) or _msri_surface_declares_type_name(surface, name):
+        return true
+    var imp_idx = 0
+    while imp_idx < surface.imports.len() and imp_idx + 1 < surface.import_item_offsets.len():
+        val item_start = surface.import_item_offsets[imp_idx]
+        val item_end = surface.import_item_offsets[imp_idx + 1]
+        var item = item_start
+        while item < item_end:
+            val local_nm = if surface.import_item_has_alias[item]: surface.import_item_aliases[item] else: surface.import_item_names[item]
+            if local_nm == name:
+                return true
+            item = item + 1
+        if item_start == item_end and imp_idx < surface.import_target_indices.len():
+            val target_idx = surface.import_target_indices[imp_idx]
+            if target_idx >= 0 and target_idx < registry.surfaces.len():
+                if _msri_surface_declares_type_name(registry.surfaces[target_idx], name):
+                    return true
+        imp_idx = imp_idx + 1
+    false
+
+fn _msri_surface_can_name_all_deps(registry: ModuleSurfacesByName, surface: ModuleSurface, type_: Type) -> bool:
+    for dep in parser_type_named_dependencies(type_):
+        if not _msri_surface_can_name_type(registry, surface, dep):
+            return false
+    true
+
+fn _msri_resolve_const_export_route(registry: ModuleSurfacesByName, surface_idx: i64, name: text, depth: i64) -> (i64, text):
+    if depth > 8 or surface_idx < 0 or surface_idx >= registry.surfaces.len():
+        return (-1, "")
+    val surf = registry.surfaces[surface_idx]
+    if module_surface_name_position(surf.constant_names, name) >= 0:
+        return (surface_idx, name)
+    var r_idx = 0
+    while r_idx < surf.export_route_locals.len():
+        if not surf.export_route_is_glob[r_idx] and surf.export_route_locals[r_idx] == name:
+            val tgt_idx = if r_idx < surf.export_route_target_indices.len(): surf.export_route_target_indices[r_idx] else: -1
+            if tgt_idx >= 0 and tgt_idx != surface_idx:
+                val resolved = _msri_resolve_const_export_route(registry, tgt_idx, surf.export_route_sources[r_idx], depth + 1)
+                if resolved.0 >= 0:
+                    return resolved
+        elif surf.export_route_is_glob[r_idx]:
+            val tgt_idx = if r_idx < surf.export_route_target_indices.len(): surf.export_route_target_indices[r_idx] else: -1
+            if tgt_idx >= 0 and tgt_idx != surface_idx:
+                val resolved = _msri_resolve_const_export_route(registry, tgt_idx, name, depth + 1)
+                if resolved.0 >= 0:
+                    return resolved
+        r_idx = r_idx + 1
+    (-1, "")
+
+fn _msri_resolve_imported_const_owner(registry: ModuleSurfacesByName, surface: ModuleSurface, local_name: text) -> (i64, text):
+    var imp_idx = 0
+    while imp_idx < surface.imports.len() and imp_idx + 1 < surface.import_item_offsets.len():
+        val item_start = surface.import_item_offsets[imp_idx]
+        val item_end = surface.import_item_offsets[imp_idx + 1]
+        val tgt_idx = if imp_idx < surface.import_target_indices.len(): surface.import_target_indices[imp_idx] else: -1
+        if tgt_idx >= 0:
+            var item = item_start
+            while item < item_end:
+                val imp_name = surface.import_item_names[item]
+                val imp_local = if surface.import_item_has_alias[item]: surface.import_item_aliases[item] else: imp_name
+                if imp_local == local_name:
+                    val found = _msri_resolve_const_export_route(registry, tgt_idx, imp_name, 0)
+                    if found.0 >= 0:
+                        return found
+                item = item + 1
+        imp_idx = imp_idx + 1
+    imp_idx = 0
+    while imp_idx < surface.imports.len() and imp_idx + 1 < surface.import_item_offsets.len():
+        val item_start = surface.import_item_offsets[imp_idx]
+        val item_end = surface.import_item_offsets[imp_idx + 1]
+        val tgt_idx = if imp_idx < surface.import_target_indices.len(): surface.import_target_indices[imp_idx] else: -1
+        if item_start == item_end and tgt_idx >= 0:
+            val found = _msri_resolve_const_export_route(registry, tgt_idx, local_name, 0)
+            if found.0 >= 0:
+                return found
+        imp_idx = imp_idx + 1
+    (-1, "")
+
+fn _msri_resolve_const_refs_type(registry: ModuleSurfacesByName, surf: ModuleSurface, c: ModuleSurfaceConst) -> Type?:
+    var common: Type? = if c.inferred_has_elem_hint: Some(c.inferred_type_) else: None
+    var idx = 0
+    while idx < c.inferred_ref_names.len():
+        val owner = _msri_resolve_imported_const_owner(registry, surf, c.inferred_ref_names[idx])
+        if owner.0 < 0 or owner.0 >= registry.surfaces.len():
+            return None
+        val owner_surf = registry.surfaces[owner.0]
+        val owner_c_pos = module_surface_name_position(owner_surf.constant_names, owner.1)
+        if owner_c_pos < 0 or owner_c_pos >= owner_surf.constant_values.len():
+            return None
+        val owner_c = owner_surf.constant_values[owner_c_pos]
+        var ref_opt: Type? = None
+        if owner_c.has_type_:
+            ref_opt = Some(owner_c.type_)
+        elif owner_c.has_inferred_type_:
+            ref_opt = Some(owner_c.inferred_type_)
+        if ref_opt.is_none():
+            return None
+        val ref_t = ref_opt.unwrap()
+        if val expected = common:
+            if not module_surface_parser_types_equal(expected, ref_t):
+                return None
+        else:
+            common = Some(ref_t)
+        idx = idx + 1
+    common
+
+# During this fixed point only has_inferred_type_ can change, from false
+# to true. Preserve the original surface/constant order and commit boundary.
+pub(package) fn module_surface_pending_const_indices(
+    surfaces: [ModuleSurface]) -> [(i64, [i64])]:
+    var pending: [(i64, [i64])] = []
+    var positions: [i64] = []
+    var s_idx = 0
+    while s_idx < surfaces.len():
+        val surf = surfaces[s_idx]
+        var c_idx = 0
+        while c_idx < surf.constant_values.len():
+            val c = surf.constant_values[c_idx]
+            if not c.has_type_ and not c.has_inferred_type_ and c.inferred_ref_names.len() > 0:
+                positions = positions.push(c_idx)
+            c_idx = c_idx + 1
+        if positions.len() > 0:
+            pending = pending.push((s_idx, positions))
+            positions = []
+        s_idx = s_idx + 1
+    pending
+
+fn _msri_propagate_inferred_const_types(registry: ModuleSurfacesByName):
+    """Propagate inferred types across imported unannotated ModuleSurfaceConst chains."""
+    val pending = module_surface_pending_const_indices(registry.surfaces)
+    if pending.len() == 0:
+        return
+    var pass_idx = 0
+    var changed = true
+    while changed and pass_idx < 16:
+        changed = false
+        for group in pending:
+            val s_idx = group.0
+            var surf = registry.surfaces[s_idx]
+            var surf_dirty = false
+            for c_idx in group.1:
+                var c = surf.constant_values[c_idx]
+                if not c.has_inferred_type_:
+                    if val resolved = _msri_resolve_const_refs_type(registry, surf, c):
+                        if _msri_surface_can_name_all_deps(registry, surf, resolved):
+                            var wrapped = resolved
+                            var d = 0
+                            while d < c.inferred_array_depth:
+                                wrapped = Type(kind: TypeKind.Array(wrapped, None), span: c.span)
+                                d = d + 1
+                            c.has_inferred_type_ = true
+                            c.inferred_type_ = wrapped
+                            surf.constant_values[c_idx] = c
+                            if surf.constants.contains_key(c.name):
+                                surf.constants[c.name] = c
+                            surf_dirty = true
+                            changed = true
+            if surf_dirty:
+                registry.surfaces[s_idx] = surf
+        pass_idx = pass_idx + 1
+use compiler.hir.hir_lowering.module_surface_manifest_evidence_v1.{module_surface_manifest_digest_v1}

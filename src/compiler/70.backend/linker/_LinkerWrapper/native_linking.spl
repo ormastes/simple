@@ -1,0 +1,3551 @@
+# Native + SMF-bundle linking — link_to_native and cc/windows/msvc backends.
+use compiler.backend.linker.linker_wrapper.*
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use compiler.backend.linker.native_link_result.{NativeLinkSuccessV1, native_link_success_v1, native_link_output_v1, native_link_engine_id_for_path_v1}
+use compiler.backend.linker.native_config.{NativeLinkConfig}
+@when(os = "macos" or feature = "macho"):
+use compiler.backend.linker.macho.native_adapter.{native_macho_plan_v1, native_macho_link_files_v1}
+@end
+use compiler.backend.linker.macho_feature.{MACHO_NOT_BUILT_ERROR}
+export NativeLinkConfig
+# Direct import from the concrete defining sibling module — the seed mangler
+# bare-externs calls whose import chain crosses the facade wildcard re-export.
+# See doc/08_tracking/bug/mangler_bare_extern_sibling_split_part_2026-07-30.md
+use compiler.backend.linker._LinkerWrapper.shared_linking.{_link_native_mingw}
+use compiler.backend.linker._LinkerWrapper.native_link_reproduce_v1.{
+    native_link_reproduce_reason_v1, native_link_reproduce_finish_v1
+}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+use compiler.common.native_runtime_bundle.{
+    native_runtime_archive_inputs,
+    native_runtime_archive_inputs_for_platform
+}
+export native_runtime_archive_inputs, native_runtime_archive_inputs_for_platform
+# Linker Wrapper - Unified Linking API
+#
+# This module provides a single entry point for all linking operations,
+# replacing the hardcoded `cc` calls in driver.spl with platform-aware
+# linker selection and adding self-contained executable SMF support.
+#
+# Three linking modes:
+#   link_to_native()         - Platform-detected native binary (mold/lld/ld)
+#   link_to_smf()            - SMF module file
+#   link_to_self_contained() - Runtime + SMF data in one executable
+#
+# Self-contained binary format (trailer-based):
+#   [Runtime Binary] [SMF Data] [32-byte Trailer]
+#   Trailer: "SMFE"(4) + smf_offset(8) + smf_size(8) + checksum(8) + version(4)
+#
+# Interpreter-safe: no generics (<>) used.
+#
+# Split into modules:
+#   linker_wrapper_helpers.spl — SMF linking, self-contained linking, binary helpers
+
+use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read, file_read_bytes, file_write_bytes, file_rename, file_hash_sha256_or_shell, env_get, process_run, cwd, host_os, host_arch, getpid, time_now_unix_micros, get_args, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time}
+extern fn rt_path_absolute(path: text) -> text?
+use std.io_runtime.{process_run_bounded}
+use std.common.crypto.sha256.{sha256_text}
+# Was: std.platform.{host_os, host_arch} (nogc_sync_mut.platform), whose
+# host_os()/is_windows_env() ultimately delegates to
+# std.nogc_sync_mut.env.platform.detect_os() -- the same detector proven
+# (by a live trace inside this exact Stage 2 bootstrap sanity harness) to
+# answer "not Windows" while std.io_runtime.host_os() answers "windows"
+# correctly in the same process. That silent misdetection is why the GNU/ELF
+# lib-arg branch (native_link_std_lib_args's linux/unkeyed-host catch-all in
+# native_all_support.spl) fired on a real Windows host, emitting `-rpath`/
+# `--no-as-needed` that lld (Windows COFF driver) rejects outright:
+# "lld: error: unknown argument: -rpath". std.io_runtime.host_os() was
+# already imported into this file for other uses; use its host_os/host_arch
+# directly instead of a second, disagreeing detector.
+use std.log.{debug, info}
+use std.string_builder.{StringBuilder}
+use compiler.backend.linker.managed_native_args_v1.{managed_native_extra_args_error_v1, managed_native_input_args_error_v1, managed_native_cc_link_host_admitted_v1, managed_native_linker_selector_v1}
+use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1, native_tool_strict_revalidate_v1}
+use std.nogc_sync_mut.io.native_runtime_authority_v1.{native_runtime_strict_archives_v1, native_runtime_strict_revalidate_v1, native_runtime_strict_generated_inputs_v1}
+use compiler.backend.linker._LinkerWrapper.native_all_support.{native_all_msvc_llvm_link_inputs, native_all_input_present, native_all_input_dir, native_darwin_stack_reserve_cc_args, native_darwin_stack_reserve_ld_args, native_direct_compiler_runtime_args_v1}
+
+use compiler.backend.linker.lld_sffi.{LldResult, lld_elf_link}
+use compiler.backend.linker.link_recipe_cache.{
+    LINKER_KIND_LLD_V1, LINKER_KIND_MOLD_V1, LINKER_KIND_NATIVE_V1,
+    link_resolve_strategy_v1, link_strategy_linker_flags_v1, link_replay_manifest_write_if_requested_v1
+}
+use compiler.backend.linker.mold.{MoldBackend, MoldConfig, find_linker_path, linker_type_for_path, LinkerType, execute_linker, create_temp_dir, cleanup_temp_dir, linker_file_size}
+use compiler.backend.linker.mold.{find_requested_linker, find_size_linker_path, requested_linker_override, linker_fuse_ld_name, simpleos_uses_internal_linker}
+use compiler.backend.linker.object_provider.{ObjectProvider, ObjectProviderConfig}
+use compiler.backend.linker.object_code_unit.{ObjectCodeUnit}
+use compiler.backend.linker.object_emitter.{assemble_code_units}
+use compiler.backend.linker.smf_getter.{SmfGetter}
+use compiler.backend.linker.smf_enums.{Platform, Arch}
+use compiler.backend.linker.obj_taker.{ObjTaker, ObjTakeResult, objtaker_with_defaults, objtaker_take_object}
+use compiler.backend.linker.platform_defaults.{elf_emulation}
+use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command, link_command_record_path}
+use compiler.backend.runtime_compiler.{find_c_compiler, find_c_compiler_for_target, c_driver_admit_v1, hosted_c_compiler_plan, hosted_cross_c_target_args, hosted_mingw_clang_target, windows_link_flavor_for_target}
+
+# Internal ELF engine (lane A7/B3): SIMPLE_LINKER=internal routes here instead
+# of an external linker. Same imports link_engine_external.spl uses for its
+# own LinkRequestV1-shaped entry point -- internal_link_native() below is the
+# one shared implementation both callers now use.
+use compiler.backend.linker.elf.elf_static_link.{elf_link_with_operations, ElfLinkRequest, ELF_LINK_STATIC_EXEC, ELF_LINK_DYNAMIC_EXEC, ELF_LINK_DYNAMIC_PIE}
+use compiler.backend.linker.elf.elf_operation_bindings.{ElfSealedOperationsV1, elf_builtin_file_operations_v1}
+use compiler.backend.linker.native_image_publish.{native_image_publish}
+use compiler.backend.linker.elf.freebsd_hosted.{freebsd_hosted_inputs, freebsd_brand_image}
+use compiler.backend.linker.elf.link_trace.{elf_link_trace}
+use compiler.backend.linker.elf.elf_boot_link.{elf_boot_link_archives_policy}
+use compiler.backend.linker.boot_layout.boot_layout_plan.{BootLayoutPlan, boot_layout_from_text, boot_layout_from_file, boot_layout_add_defsym}
+use compiler.backend.linker.reloc_engine.{RelocArch}
+use compiler.backend.linker.internal_elf_hosted_target.{internal_elf_hosted_target_sysroot_v1}
+@when(os = "windows" or feature = "coff"):
+use compiler.backend.linker.coff.coff_link.{
+    CoffLinkRequest,
+    coff_link_amd64_retained_image_policy_full,
+    coff_link_arm64_retained_image_policy_full,
+    coff_link_default_libraries, coff_link_arm64_default_libraries}
+@end
+use compiler.backend.linker.coff_feature.{COFF_NOT_BUILT_ERROR}
+use compiler.backend.linker.coff.coff_directives.{
+    CoffExportDirective, coff_parse_export_directive}
+use compiler.backend.linker.coff.pe_image_writer.{
+    PeImagePolicy, PE_AMD64_IMAGE_BASE, PE_ARM64_IMAGE_BASE,
+    PE_SUBSYSTEM_WINDOWS, PE_SUBSYSTEM_CONSOLE}
+
+# Re-export CRT discovery (extracted to crt_discovery.spl)
+use compiler.backend.linker.crt_discovery.*
+
+# Import helpers (SMF linking, self-contained, binary utils)
+use compiler.backend.linker.linker_wrapper_helpers.{SelfContainedConfig}
+@when(os = "windows" or feature = "coff"):
+use compiler.backend.linker.msvc.{MsvcConfig, MsvcLinker, find_visual_studio, find_link_exe, find_msvc_crt_paths, find_msvc_crt_paths_for_arch, msvc_lib_arch_dir, LLD_LINK_INSTALL_HINT}
+@end
+use compiler.backend.linker.linker_wrapper_helpers.{SMFE_MAGIC, SMFE_TRAILER_SIZE, SMFE_VERSION}
+use compiler.backend.linker.linker_wrapper_helpers.{link_to_smf, link_to_self_contained}
+use compiler.backend.linker.linker_wrapper_helpers.{detect_self_contained, find_runtime_binary, find_runtime_lib_dir}
+use compiler.backend.linker.linker_wrapper_helpers.{build_trailer, fnv1a_hash_i64}
+use compiler.backend.linker.linker_wrapper_helpers.{write_bytes_to_file, write_elf_bytes_to_file}
+
+# runtime_sdl2.c loads SDL at first use; default binaries need no SDL2 library.
+# Direct ld64 needs libSystem explicitly, while clang supplies it for cc links.
+pub fn native_macos_default_std_lib_args(mode: text) -> [text]:
+    if mode == "ld": return ["-lSystem"]
+    []
+
+# ============================================================================
+# Configuration Structs
+# ============================================================================
+
+# ponytail: CrtFiles has ONE terminal declaration, in
+# compiler.backend.linker.crt_discovery (crt_discovery.spl:10). The copy that used
+# to live here had the same 8 fields in the same order and differed only in
+# trailing comments - and it was never constructed: every CrtFiles value in this
+# file comes from crt_discovery's find_crt_files(), which line 44 above already
+# wildcard-imports. So the local copy shadowed the real type inside its own module
+# for no benefit.
+
+fn is_simpleos_target() -> bool:
+    val explicit = env_get("SIMPLE_TARGET") ?? ""
+    val native = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if explicit != "": explicit.lower() else: native.lower()
+    target == "simpleos" or target.contains("simpleos-") or target.contains("-simpleos")
+
+fn detect_preferred_backend(extra_flags: [text]) -> text:
+    for flag in extra_flags:
+        if flag == "--fixed-be":
+            return "llvm"
+        elif flag.starts_with("--fixed-be="):
+            val backend = flag.substring(11)
+            if backend != "":
+                return backend
+    ""
+
+fn _direct_linker_translate_single_token_v1(tok: text, os: text) -> [text]:
+    val darwin = os == "macos" or os == "darwin" or os == "Darwin"
+    if tok == "":
+        return []
+    if tok == "-flto" or tok == "-flto=thin" or tok == "-flto=full" or tok == "-gsplit-dwarf":
+        return []
+    if tok == "-export_dynamic" or tok == "--export-dynamic":
+        return if darwin: ["-export_dynamic"] else: ["--export-dynamic"]
+    if tok == "--no-gc-sections":
+        return if darwin: [] else: ["--no-gc-sections"]
+    [tok]
+
+pub fn direct_linker_translate_extra_flags_v1(extra_flags: [text], os: text) -> [text]:
+    """Translate C-driver `-Wl,...` flags for direct raw linker (`ld64`/`ld.lld`/`mold`) invocations."""
+    var out: [text] = []
+    for flag in extra_flags:
+        if flag.starts_with("-Wl,"):
+            val parts = flag.substring(4).split(",")
+            var idx = 0
+            while idx < parts.len():
+                val p = parts[idx]
+                if p == "-rpath" and idx + 1 < parts.len():
+                    out.push("-rpath")
+                    out.push(parts[idx + 1])
+                    idx = idx + 2
+                else:
+                    for mapped in _direct_linker_translate_single_token_v1(p, os):
+                        out.push(mapped)
+                    idx = idx + 1
+        else:
+            for mapped in _direct_linker_translate_single_token_v1(flag, os):
+                out.push(mapped)
+    out
+
+fn unresolved_symbol_flags_for_unix_linker(os: text) -> [text]:
+    if os == "linux" or os == "freebsd":
+        return ["--allow-multiple-definition"]
+    []
+
+fn unresolved_symbol_flags_for_cc(os_name: text) -> [text]:
+    if os_name == "Linux" or os_name == "FreeBSD":
+        return ["-Wl,--allow-multiple-definition"]
+    []
+
+fn msvc_duplicate_symbol_flag() -> text:
+    "/FORCE:MULTIPLE"
+
+fn macos_homebrew_prefix(configured: text, arch: text) -> text:
+    if configured != "":
+        return configured
+    if arch == "aarch64":
+        return "/opt/homebrew"
+    "/usr/local"
+
+fn linker_trace_enabled() -> bool:
+    (env_get("SIMPLE_COMPILER_TRACE") ?? "") == "1"
+
+fn hosted_native_link_os_supported(os: text) -> bool:
+    os == "linux" or os == "macos" or os == "darwin" or os == "windows" or
+        os == "windows-mingw" or os == "windows-msvc" or os == "freebsd"
+
+pub fn hosted_native_link_arch_supported(os: text, arch: text) -> bool:
+    val x64 = arch == "x86_64" or arch == "amd64"
+    val arm64 = arch == "aarch64" or arch == "arm64"
+    if os == "windows" or os == "windows-mingw" or os == "windows-msvc":
+        return x64 or arm64
+    if os == "macos" or os == "darwin":
+        return x64 or arm64
+    if os == "freebsd":
+        return x64 or arm64 or arch == "riscv64" or arch == "rv64"
+    if os == "linux":
+        return x64 or arm64 or arch == "riscv64" or arch == "rv64"
+    false
+
+fn hosted_native_link_unsupported_error(os: text) -> text:
+    "Native linking is unsupported on host OS '" + os + "'"
+
+pub fn hosted_native_link_unsupported_arch_error(os: text, arch: text) -> text:
+    "Native linking is unsupported on host architecture '" + arch + "' for OS '" + os + "'"
+
+pub fn native_linker_abi_for_target(target: text) -> text:
+    if target.ends_with("-pc-windows-gnu") or target.ends_with("-pc-windows-gnullvm") or target.ends_with("-w64-mingw32") or target.ends_with("-w64-windows-gnu"): return "windows-gnu"
+    if target.ends_with("-pc-windows-msvc"): return "windows-msvc"
+    if target.ends_with("-apple-darwin"): return "darwin"
+    if target.ends_with("-linux-gnu") or target.ends_with("-linux-gnueabihf") or target.ends_with("-unknown-freebsd"): return "elf"
+    ""
+
+pub fn native_effective_link_os(host: text, target: text, linker_abi: text) -> text:
+    if linker_abi == "windows-gnu" or target.ends_with("-pc-windows-gnu") or target.ends_with("-pc-windows-gnullvm") or target.ends_with("-w64-mingw32") or target.ends_with("-w64-windows-gnu"):
+        return "windows-mingw"
+    if linker_abi == "windows-msvc" or target.ends_with("-pc-windows-msvc"):
+        return "windows-msvc"
+    if target.ends_with("-unknown-freebsd"):
+        return "freebsd"
+    if target.ends_with("-apple-darwin"):
+        return "darwin"
+    if target.ends_with("-linux-gnu") or target.ends_with("-linux-gnueabihf") or target.ends_with("-linux-musl"):
+        return "linux"
+    host
+
+pub fn native_windows_link_os_for_flavor(os: text, flavor: text) -> text:
+    """Resolve the bare host spelling "windows" to the concrete link lane. Pure.
+
+    native_effective_link_os() returns the host ("windows") when no target
+    triple or linker ABI is set -- the ordinary `native-build` case. The
+    default lane is decided by windows_link_flavor_for_config (llvm-mingw GNU
+    since the no-MSVC policy), so name it explicitly here: the trace then says
+    which linker family runs, and the MinGW arm is selected directly."""
+    if os != "windows": return os
+    if flavor == "msvc": return "windows-msvc"
+    "windows-mingw"
+
+# ============================================================================
+# Native Linking
+# ============================================================================
+
+pub fn link_status_text(site: text, payload: text) -> text:
+    """Preserve explicit empty success and nonempty failure; reject unavailable status.
+
+    A native return value rendering as nil carries no independent success
+    authority. Its lost payload could have been an admission failure."""
+    val rendered = "{payload}"
+    if rendered == "nil":
+        return site + ": unavailable link status (native return channel rendered nil)"
+    rendered
+
+pub fn link_error_detail(site: text, payload: text) -> text:
+    """Site-named detail for an error payload that may itself be unusable."""
+    val rendered = "{payload}"
+    if rendered == "" or rendered == "nil":
+        return site + ": no error payload (native return channel produced " + rendered + ")"
+    site + ": " + rendered
+
+pub fn link_to_native(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    native_link_output_v1(link_to_native_with_engine(object_files, output, config))
+
+pub fn link_to_native_with_engine(object_files: [text], output: text, config: NativeLinkConfig) -> Result<NativeLinkSuccessV1, text>:
+    val result = native_link_with_admitted_inputs_and_engine_v1(object_files, output, config)
+    if native_tool_strict_requested_v1() and result.is_ok():
+        val tools_checked = native_tool_strict_revalidate_v1()
+        val runtime_checked = native_runtime_strict_revalidate_v1(true)
+        if tools_checked.is_err() or runtime_checked.is_err():
+            file_delete(output)
+            if tools_checked.is_err(): return Err(tools_checked.unwrap_err())
+            return Err(runtime_checked.unwrap_err())
+    result
+
+fn native_link_with_admitted_inputs_v1(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    native_link_output_v1(native_link_with_admitted_inputs_and_engine_v1(object_files, output, config))
+
+fn native_link_with_admitted_inputs_and_engine_v1(object_files: [text], output: text, config: NativeLinkConfig) -> Result<NativeLinkSuccessV1, text>:
+    if native_tool_strict_requested_v1():
+        val argument_error = managed_native_extra_args_error_v1(config.extra_flags)
+        if argument_error != "": return Err(argument_error)
+        val _linker = native_tool_strict_resolve_v1("linker")?
+        if config.runtime_path == "none":
+            val _runtime_objects = native_runtime_strict_generated_inputs_v1(object_files)?
+        # A configured library must not shadow a sealed provider by basename
+        # (the MSVC renderer intentionally deduplicates that way in legacy mode).
+        var explicit_inputs = object_files
+        for library in config.libraries: explicit_inputs.push(library)
+        var argv_paths = explicit_inputs
+        for path in config.library_paths: argv_paths.push(path)
+        argv_paths.push(output)
+        val path_argument_error = managed_native_input_args_error_v1(argv_paths)
+        if path_argument_error != "": return Err(path_argument_error)
+        for input in explicit_inputs:
+            val normalized = input.replace("\\", "/")
+            val parts = normalized.split("/")
+            val basename = parts[parts.len() - 1].lower()
+            if basename == "simple_compiler" or basename == "simple_compiler_backfill" or basename == "simple_native_all":
+                return Err("managed runtime provider must use its admitted absolute archive path")
+            if basename == "simple_compiler.lib" or basename == "libsimple_compiler.a" or
+                    basename == "simple_compiler_backfill.lib" or basename == "libsimple_compiler_backfill.a" or
+                    basename == "simple_native_all.lib" or basename == "libsimple_native_all.a":
+                val root = env_get("SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH") ?? ""
+                val _provider = native_runtime_strict_archives_v1(root, [normalized])?
+        if requested_linker_override().trim().lower() == "internal" or is_simpleos_target():
+            return Err("managed native admission requires the admitted external hosted linker")
+    val trace = linker_trace_enabled()
+    val reproduce_path = env_get("SIMPLE_NATIVE_LINK_REPRODUCE_PATH") ?? ""
+    if trace:
+        print "[LINKER] link_to_native: {object_files.len()} files, output={output}"
+    if object_files.len() == 0:
+        return Err("No object files to link")
+    if reproduce_path != "" and is_simpleos_target():
+        return Err("native-link-reproduce-requires-linux-lld")
+
+    # SimpleOS is a cross-target decision, independent of the host OS. Route
+    # it before Windows/Unix host dispatch so the same BootLayoutPlan engine
+    # is used from every build host.
+    if is_simpleos_target() and simpleos_uses_internal_linker():
+        val native_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+        val explicit_target = env_get("SIMPLE_TARGET") ?? ""
+        val simpleos_target = if native_target != "": native_target elif explicit_target != "": explicit_target else: "simpleos"
+        return native_link_success_v1(link_simpleos_internal(object_files, output, simpleos_target, config), "internal:simpleos")
+
+    val effective_os = native_effective_link_os(host_os(), config.target_triple, config.linker_abi)
+    var windows_flavor = ""
+    if effective_os == "windows":
+        windows_flavor = windows_link_flavor_for_config(config)
+    val os = native_windows_link_os_for_flavor(effective_os, windows_flavor)
+    if reproduce_path != "" and os != "linux":
+        if (os != "windows-msvc" and os != "windows") or _is_mingw_link(config) or
+                requested_linker_override().trim().lower() == "internal":
+            return Err("native-link-reproduce-requires-external-lld")
+    if trace:
+        print "[LINKER] os={os}"
+    if not hosted_native_link_os_supported(os):
+        return Err(hosted_native_link_unsupported_error(os))
+    val arch = host_arch()
+    if not hosted_native_link_arch_supported(os, arch):
+        return Err(hosted_native_link_unsupported_arch_error(os, arch))
+
+    # Validate named runtime authority before SMF or platform dispatch. SMF
+    # ultimately materializes native objects and re-enters this linker; doing
+    # the check here also prevents Windows MinGW/MSVC from bypassing it.
+    val msvc_runtime = os == "windows-msvc" or (os == "windows" and not _is_mingw_link(config))
+    val provider_error = link_status_text(
+        "native-runtime-provider-selection",
+        native_runtime_provider_selection_error_for_config_platform(config, msvc_runtime))
+    if provider_error != "":
+        print "[linker-wrapper] native-runtime-provider-selection failed: {provider_error}"
+        return Err(link_error_detail("native-runtime-provider-selection", provider_error))
+
+    # If inputs are SMF/LSM, build a self-contained binary instead of raw native link.
+    val smf_inputs = filter_smf_inputs(object_files)
+    if reproduce_path != "" and smf_inputs.len() > 0:
+        return Err("native-link-reproduce-requires-object-inputs")
+    if trace:
+        print "[LINKER] smf_inputs={smf_inputs.len()}"
+    if smf_inputs.len() > 0:
+        val mixed = smf_inputs.len() != object_files.len()
+        if mixed:
+            return Err("Cannot mix SMF and object inputs; convert all to SMF or all to objects")
+        return link_smf_bundle_with_engine(smf_inputs, output, config)
+
+    if not output.ends_with(".go-to-end-trial"):
+        _native_windows_trial_artifact_unresolved_v1 = false
+    # Platform-specific linking
+    if os == "windows-mingw":
+        if requested_linker_override().trim().lower() == "internal":
+            return link_native_windows_with_engine(object_files, output, config)
+        return native_link_success_v1(_link_native_mingw(object_files, output, config), "cc")
+    if os == "windows-msvc" or os == "windows":
+        return link_native_windows_with_engine(object_files, output, config, reproduce_path)
+
+    # Unix-like: Linux, macOS, FreeBSD
+    if trace:
+        print "[LINKER] calling link_native_unix..."
+    link_native_unix_with_engine(object_files, output, config)
+
+fn link_native_unix(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    native_link_output_v1(link_native_unix_with_engine(object_files, output, config))
+
+fn link_native_unix_with_engine(object_files: [text], output: text, config: NativeLinkConfig) -> Result<NativeLinkSuccessV1, text>:
+    # Let the admitted C driver supply its SDK/CRT instead of shelling out to
+    # ambient gcc during direct-link CRT discovery. Its linker is pinned below.
+    if native_tool_strict_requested_v1():
+        return native_link_success_v1(link_native_cc(object_files, output, config), "cc")
+    val os = host_os()
+    val arch = host_arch()
+    val trace = linker_trace_enabled()
+    val reproduce_path = env_get("SIMPLE_NATIVE_LINK_REPRODUCE_PATH") ?? ""
+    if reproduce_path != "" and os != "linux":
+        return Err("native-link-reproduce-requires-linux-lld")
+    if trace:
+        print "[LINKER] link_native_unix: os={os}, arch={arch}"
+
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if config.target_triple != "": config.target_triple else: env_target
+
+    # SIMPLE_LINKER=internal: route to the matching internal ELF/Mach-O engine
+    # instead of find_linker_path/cc. Checked before the cross-cc and
+    # SimpleOS-in-process-LLD arms below because neither of those is
+    # something the internal engine can do -- an explicit internal request
+    # against a cross target or a SimpleOS target is a named unsupported
+    # error, never a silent fallback to the external toolchain those arms
+    # would otherwise select.
+    if requested_linker_override().trim().lower() == "internal":
+        if reproduce_path != "":
+            return Err("native-link-reproduce-requires-linux-lld")
+        val cross_plan = hosted_c_compiler_plan(target, os, arch)
+        if cross_plan.requires_cross:
+            return Err("internal engine: unsupported cross target '{target}' (internal native linking requires the matching host)")
+        if os == "macos" or os == "darwin":
+            return native_link_success_v1(internal_link_macho_native(os, arch, config, object_files, output), "internal:macho")
+        val unsupported_field = internal_elf_unsupported_config_field(config)
+        if unsupported_field != "":
+            return Err("internal engine: unsupported config field '{unsupported_field}' (internal:elf does not honour it; unset SIMPLE_LINKER to use the external linker)")
+        if trace:
+            print "[LINKER] SIMPLE_LINKER=internal: routing to internal ELF engine"
+        return native_link_success_v1(internal_link_native(os, arch, config, object_files, output), "internal:elf")
+
+    if hosted_cross_cc_required(target, os, arch):
+        if reproduce_path != "":
+            return Err("native-link-reproduce-requires-linux-lld")
+        return native_link_success_v1(link_native_cc(object_files, output, config), "cc")
+
+    # Size builds use LLD on Linux: it prunes dynamic symbols from discarded
+    # archive sections, which mold and GNU ld retain in the tested core bundle.
+    # Explicit SIMPLE_LINKER still wins; other builds keep the normal order.
+    if trace:
+        print "[LINKER] calling find_linker..."
+    val linker_result = if config.prefer_size_linker:
+        find_size_linker_path(os)
+    else:
+        find_linker_path()
+    if trace:
+        print "[LINKER] find_linker returned, is_err={linker_result.is_err()}"
+    if linker_result.is_err():
+        if reproduce_path != "":
+            return Err("native-link-reproduce-requires-linux-lld")
+        # An explicit SIMPLE_LINKER request that cannot be resolved is a user
+        # error, not "no linker found" — falling back to cc would silently
+        # link with whatever the compiler driver defaults to (on a host where
+        # `ld` is mold, that is the very linker the user asked to avoid).
+        # Surface the alias-resolution error instead of swallowing it.
+        if requested_linker_override() != "":
+            print "[linker-wrapper] requested-linker-unresolved: {linker_result.unwrap_err()}"
+            return Err(link_error_detail("requested-linker-unresolved", linker_result.unwrap_err()))
+        if not config.allow_cc_fallback:
+            return Err("Direct native linker is required by the strict link profile")
+        if trace:
+            print "[LINKER] No direct linker found, falling back to cc"
+        return native_link_success_v1(link_native_cc(object_files, output, config), "cc")
+
+    val linker_path = linker_result.unwrap()
+    if trace:
+        print "[LINKER] linker_info unwrapped"
+        # BARE, not interpolated with a literal prefix: an interpolation that
+        # contains a nil collapses the WHOLE string to an empty line, which is
+        # exactly how this site stayed unnamed through runs 6-10 (the
+        # `[linker-wrapper]` print below landed as a blank line and every grep
+        # for the tag reported "the print never ran"). A bare value localises.
+        print linker_path
+    val execution_linker_path = if os == "macos" or os == "darwin":
+        darwin_resolve_link_tool(linker_path)
+    else:
+        linker_path
+    if execution_linker_path == "":
+        return Err(darwin_link_tool_unresolved_error(linker_path))
+    if trace:
+        print "[LINKER] got linker_path={linker_path}"
+    val linker_type = linker_type_for_path(linker_path)
+    val reproduce_reason = native_link_reproduce_reason_v1(
+        reproduce_path, output, os, linker_type.to_string())
+    if reproduce_reason != "":
+        return Err(reproduce_reason)
+    if trace:
+        print "[LINKER] got linker_type"
+
+    # Discover CRT files needed for direct linker invocation
+    if trace:
+        print "[LINKER] calling find_crt_files..."
+    val crt = find_crt_files(config.pie, config.verbose)
+    if trace:
+        print "[LINKER] crt.found={crt.found}"
+    # Darwin links no crt1/crti/crtbegin objects and no -dynamic-linker — ld64
+    # takes its entry glue from libSystem — so a missing CRT set there is normal
+    # and must route to the compiler driver instead of failing the link profile.
+    val crt_required = native_link_uses_crt_objects(os)
+    if not crt.found or not crt_required:
+        if reproduce_path != "":
+            return Err("native-link-reproduce-requires-direct-crt")
+        if not config.allow_cc_fallback and crt_required:
+            return Err("Direct native linker CRT discovery is required by the strict link profile")
+        debug("linker", "CRT files not found, falling back to cc")
+        if config.verbose:
+            print "[linker-wrapper] CRT files not found, falling back to cc"
+        return native_link_success_v1(link_native_cc(object_files, output, config), "cc")
+
+    if config.verbose:
+        print "[linker-wrapper] Using {linker_type.to_string()} at {linker_path}"
+
+    # Build linker arguments in correct order
+    var args: [text] = []
+
+    # Output file
+    args.push("-o")
+    args.push(output)
+    if reproduce_path != "":
+        args.push("--reproduce={reproduce_path}")
+
+    # Emulation mode
+    if os == "linux":
+        val emulation = elf_emulation(arch)
+        if emulation != "":
+            args.push("-m")
+            args.push(emulation)
+
+    # Dynamic linker
+    if crt.dynamic_linker != "":
+        args.push("-dynamic-linker")
+        args.push(crt.dynamic_linker)
+
+    val direct_no_gc = config.extra_flags.contains("-Wl,--no-gc-sections") or config.extra_flags.contains("--no-gc-sections")
+    for flag in native_direct_platform_flags(os, linker_type.to_string(), config.strip_output):
+        if direct_no_gc and flag == "--gc-sections":
+            continue
+        if config.debug and flag.starts_with("--icf="):
+            continue
+        args.push(flag)
+    if os == "macos" or os == "darwin":
+        for flag in native_darwin_stack_reserve_ld_args(config.extra_flags):
+            args.push(flag)
+    if config.allow_duplicate_definitions:
+        for flag in unresolved_symbol_flags_for_unix_linker(os):
+            args.push(flag)
+
+    # PIE
+    if config.pie:
+        args.push("-pie")
+
+    # CRT prologue: crt1.o, crti.o, crtbegin.o (before user objects)
+    args.push(crt.crt1)
+    args.push(crt.crti)
+    args.push(crt.crtbegin)
+
+    # Explicit roots must precede archives. This retains only the member that
+    # owns each requested symbol and preserves ordinary archive quarantine.
+    for flag in native_retained_symbol_direct_args(config.retained_symbols, os):
+        args.push(flag)
+
+    # User object files (and prebuilt archives like libsimple_rt.a)
+    var has_archive_obj = false
+    for obj in object_files:
+        if obj.ends_with(".a"):
+            has_archive_obj = true
+            break
+    val wrap_ld_group = has_archive_obj and linker_type == LinkerType.Ld and os != "macos" and os != "darwin"
+    if wrap_ld_group:
+        args.push("--start-group")
+    for obj in object_files:
+        args.push(obj)
+    if wrap_ld_group:
+        args.push("--end-group")
+
+    # Library search paths from CRT discovery
+    for dir in crt.lib_dirs:
+        args.push("-L")
+        args.push(dir)
+
+    # Library paths from config
+    for lp in config.library_paths:
+        args.push("-L")
+        args.push(lp)
+
+    # Auto-detect runtime library if not specified
+    # "none" means skip runtime library entirely (e.g., LLVM pipeline provides runtime objects directly)
+    var runtime_dir = config.runtime_path
+    if runtime_dir == "":
+        runtime_dir = find_runtime_lib_dir()
+    var runtime_archives: [text] = []
+    if runtime_dir != "" and runtime_dir != "none":
+        runtime_archives = native_runtime_archive_inputs(runtime_dir, config.runtime_bundle)
+        for arg in native_runtime_archive_link_args(
+                runtime_dir, config.runtime_bundle, runtime_archives, false, true, true):
+            args.push(arg)
+
+    # Standard libraries; direct Linux ELF links also add compiler-runtime builtins + unwinder below.
+    # On Linux/FreeBSD wrap optional libs with --as-needed so they are only
+    # recorded in DT_NEEDED when actually referenced by the linked objects.
+    # Keyed on the TARGET, not the host shape: macOS ships no libc/libm/libpthread
+    # to link against (libSystem is all three), so a Linux-shaped list died with
+    # `ld: library 'c' not found`. See native_all_support.spl's table and
+    # doc/08_tracking/bug/stage2_sanity_darwin_link_passes_lc_2026-09-13.md.
+    for flag in native_link_std_lib_args(os, "ld"):
+        args.push(flag)
+    # Hosted targets omit -lSDL2 deliberately: src/runtime/runtime_sdl2.c binds every SDL
+    # entry point through dlopen/dlsym at first use, so the archive carries ZERO
+    # undefined SDL_* symbols and --as-needed would NOT rescue a host without the
+    # SDL2 dev package (the linker must still FIND libSDL2). A program that wants
+    # SDL2 linked statically still gets it via config.libraries.
+    # See doc/08_tracking/bug/linux_native_link_unconditional_lsdl2_2026-09-06.md
+
+    val brew_prefix = macos_homebrew_prefix(env_get("HOMEBREW_PREFIX") ?? "", host_arch())
+    val stage3_host_only = (env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? "") == "1" or
+        (env_get("SIMPLE_STAGE3_MINIMAL_STATIC_PRIMITIVES") ?? "") == "1"
+    var native_support_inputs = object_files
+    for archive in runtime_archives:
+        native_support_inputs.push(archive)
+    for flag in native_all_gnu_support_args_for_stage_v1(native_support_inputs, os, brew_prefix, stage3_host_only):
+        args.push(flag)
+
+    # Libraries from config
+    for lib in config.libraries:
+        args.push("-l")
+        args.push(lib)
+
+    # Debug info
+    if config.debug:
+        args.push("-g")
+
+    # Extra flags (translate `-Wl,...` prefixes for direct raw linker drivers)
+    for flag in direct_linker_translate_extra_flags_v1(config.extra_flags, os):
+        args.push(flag)
+
+    # Direct ELF links bypass clang; supply static compiler builtins + as-needed unwinder before crtend.o.
+    for flag in native_direct_compiler_runtime_args_v1(os):
+        args.push(flag)
+
+    # CRT epilogue: crtend.o, crtn.o (after libs)
+    args.push(crt.crtend)
+    args.push(crt.crtn)
+
+    # SimpleOS: link in-process via LLD SFFI — no fork/exec available on guest.
+    if is_simpleos_target():
+        var lld_args: [text] = ["ld.lld"]
+        for a in args:
+            lld_args.push(a)
+        record_link_command(output, "ld.lld", args, config.verbose)
+        val lld_res = lld_elf_link(lld_args)
+        if lld_res.exit_code != 0:
+            return Err("in-process lld failed: {lld_res.stderr_text}")
+        if config.verbose:
+            val size = linker_file_size(output)
+            print "[linker-wrapper] Native binary (in-process lld): {output} ({size} bytes)"
+        return Ok(NativeLinkSuccessV1(output: output, engine_id: "ld.lld"))
+
+    # Execute linker
+    val direct_kind = if linker_type == LinkerType.Lld: LINKER_KIND_LLD_V1 elif linker_type == LinkerType.Mold: LINKER_KIND_MOLD_V1 else: LINKER_KIND_NATIVE_V1
+    val resolved_strategy = link_resolve_strategy_v1(
+        config.link_strategy, env_get("SIMPLE_LINK_STRATEGY") ?? "", object_files.len())
+    var has_threads_flag = false
+    for f in config.extra_flags:
+        if f.contains("--threads"):
+            has_threads_flag = true
+    if not has_threads_flag:
+        for sf in link_strategy_linker_flags_v1(resolved_strategy, direct_kind):
+            args.push(sf)
+    record_link_command(output, execution_linker_path, args, config.verbose)
+    val link_t0_us = time_now_unix_micros()
+    val exec_result = execute_linker(execution_linker_path, args)
+    val link_elapsed_us = time_now_unix_micros() - link_t0_us
+    if exec_result.is_ok():
+        val _manifest = link_replay_manifest_write_if_requested_v1(
+            env_get("SIMPLE_LINK_REPLAY_MANIFEST_OUT") ?? "", direct_kind, execution_linker_path,
+            config.target_triple, config.linker_abi, resolved_strategy, output,
+            if link_elapsed_us >= 0: link_elapsed_us else: 0, object_files, config.libraries, args)
+    if exec_result.is_err():
+        if reproduce_path != "":
+            val _ = file_delete(output)
+            return Err("Native link with reproduction failed: " + exec_result.unwrap_err())
+        if not config.allow_cc_fallback:
+            return Err("Strict direct native link failed: " + exec_result.unwrap_err())
+        # Fallback to cc on failure
+        if config.verbose:
+            print "[linker-wrapper] Direct linker failed, falling back to cc: {exec_result.unwrap_err()}"
+        return native_link_success_v1(link_native_cc(object_files, output, config), "cc")
+
+    if config.verbose:
+        val size = linker_file_size(output)
+        print "[linker-wrapper] Native binary: {output} ({size} bytes)"
+
+    val reproduce_finish_reason = native_link_reproduce_finish_v1(
+        reproduce_path, output, execution_linker_path)
+    if reproduce_finish_reason != "":
+        val _ = file_delete(output)
+        return Err(reproduce_finish_reason)
+
+    val darwin_tool_error = link_status_text(
+        "darwin-link-tool-identity-direct",
+        publish_darwin_link_tool_identity(execution_linker_path))
+    if darwin_tool_error != "":
+        print "[linker-wrapper] darwin-link-tool-identity-direct failed: {darwin_tool_error}"
+        return Err(link_error_detail("darwin-link-tool-identity-direct", darwin_tool_error))
+
+    Ok(NativeLinkSuccessV1(output: output, engine_id: native_link_engine_id_for_path_v1(execution_linker_path)))
+
+# First NativeLinkConfig field the internal engine would silently ignore, or ""
+# (design D4: reject, never mask). allow_duplicate_definitions is not listed:
+# internal:elf is stricter (duplicate strong definitions are a loud error).
+fn internal_simpleos_unsupported_config_field(config: NativeLinkConfig) -> text:
+    val simpleos_flags: Result<InternalSimpleOsFlags, text> = internal_simpleos_flags(config.extra_flags)
+    if simpleos_flags.is_err(): return "extra_flags"
+    if config.debug:
+        return "debug"
+    ""
+
+pub fn link_simpleos_internal(object_files: [text], output: text, target: text,
+        config: NativeLinkConfig) -> Result<text, text>:
+    native_link_output_v1(link_simpleos_internal_with_engine_v1(object_files, output, target, config))
+
+pub fn link_simpleos_internal_with_engine_v1(object_files: [text], output: text, target: text,
+        config: NativeLinkConfig) -> Result<NativeLinkSuccessV1, text>:
+    """Host-independent production facade for the internal SimpleOS linker."""
+    val unsupported_field = internal_simpleos_unsupported_config_field(config)
+    if unsupported_field != "":
+        return Err("internal engine: unsupported config field '{unsupported_field}' (internal:simpleos does not honour it)")
+    val provider_error = native_runtime_provider_selection_error_for_config_platform(config, false)
+    if provider_error != "":
+        return Err(link_error_detail("simpleos-runtime-provider-selection", provider_error))
+    # This implementation publishes through the in-house BootLayoutPlan/ELF
+    # engines only; it has no external linker fallback.
+    native_link_success_v1(internal_link_simpleos(object_files, output, target, config), "internal:simpleos")
+
+struct InternalSimpleOsFlags:
+    script: text
+    defsym_names: [text]
+    defsym_exprs: [text]
+    gc_sections: bool
+    nostdlib: bool
+    static_link: bool
+    wraps: [text]
+
+struct InternalCoffFlags:
+    policy: PeImagePolicy
+    entry: text
+    image_base: i64
+    opt_ref: bool
+    opt_icf: bool
+    default_libraries: [text]
+    nodefault_libraries: [text]
+    nodefault_all: bool
+    include_symbols: [text]
+    force_multiple: bool
+    exports: [CoffExportDirective]
+
+fn _internal_simpleos_symbol_name_valid(name: text) -> bool:
+    if name == "": return false
+    var i: i64 = 0
+    while i < name.len():
+        val ch = name[i:i + 1]
+        val valid = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+            (ch >= "0" and ch <= "9") or ch == "_" or ch == "." or ch == "$"
+        if not valid or (i == 0 and ch >= "0" and ch <= "9"): return false
+        i = i + 1
+    true
+
+fn internal_simpleos_flags(extra_flags: [text]) -> Result<InternalSimpleOsFlags, text>:
+    """Project modeled GNU boot-link flags into typed SimpleOS policy."""
+    var script = ""
+    var names: [text] = []
+    var exprs: [text] = []
+    var defsym_idx: {text: i64} = {}
+    var gc_sections = false
+    var nostdlib = false
+    var static_link = false
+    var group_depth: i64 = 0
+    var wraps: [text] = []
+    var wrap_seen: {text: bool} = {}
+    var i: i64 = 0
+    while i < extra_flags.len():
+        val flag = extra_flags[i]
+        var script_value = ""
+        var defsym_value = ""
+        if flag == "--gc-sections":
+            gc_sections = true
+            i = i + 1
+            continue
+        elif flag == "--no-gc-sections":
+            gc_sections = false
+            i = i + 1
+            continue
+        elif flag == "-nostdlib":
+            nostdlib = true
+            i = i + 1
+            continue
+        elif flag == "-static" or flag == "-Bstatic":
+            static_link = true
+            i = i + 1
+            continue
+        elif flag == "--start-group":
+            # Archives always resolve to a fixpoint (group semantics), so
+            # the group is only checked for balance.
+            group_depth = group_depth + 1
+            i = i + 1
+            continue
+        elif flag == "--end-group":
+            if group_depth <= 0:
+                return Err("internal SimpleOS archive group closes before it opens")
+            group_depth = group_depth - 1
+            i = i + 1
+            continue
+        elif flag == "--wrap":
+            if i + 1 >= extra_flags.len(): return Err("--wrap requires a symbol name")
+            val name = extra_flags[i + 1]
+            if not _internal_simpleos_symbol_name_valid(name):
+                return Err("internal SimpleOS --wrap has an invalid symbol name")
+            if not wrap_seen.has(name):
+                wrap_seen[name] = true
+                wraps.push(name)
+            i = i + 2
+            continue
+        elif flag.starts_with("--wrap="):
+            val name = flag.substring(7)
+            if not _internal_simpleos_symbol_name_valid(name):
+                return Err("internal SimpleOS --wrap has an invalid symbol name")
+            if not wrap_seen.has(name):
+                wrap_seen[name] = true
+                wraps.push(name)
+            i = i + 1
+            continue
+        elif flag == "-T" or flag == "--script":
+            if i + 1 >= extra_flags.len(): return Err("{flag} requires a linker script path")
+            script_value = extra_flags[i + 1]
+            i = i + 2
+        elif flag.starts_with("--script="):
+            script_value = flag.substring(9)
+            i = i + 1
+        elif flag.starts_with("-T"):
+            script_value = flag.substring(2)
+            i = i + 1
+        elif flag == "--defsym":
+            if i + 1 >= extra_flags.len(): return Err("--defsym requires name=expression")
+            defsym_value = extra_flags[i + 1]
+            i = i + 2
+        elif flag.starts_with("--defsym="):
+            defsym_value = flag.substring(9)
+            i = i + 1
+        else:
+            return Err("unsupported internal SimpleOS linker flag '{flag}'")
+
+        if script_value != "":
+            if script_value.contains("\0"):
+                return Err("internal SimpleOS linker script path contains NUL")
+            if script != "" and script != script_value:
+                return Err("internal SimpleOS link names conflicting linker scripts")
+            script = script_value
+            continue
+
+        var equals: i64 = 0
+        while equals < defsym_value.byte_len() and defsym_value.substring(equals, equals + 1) != "=":
+            equals = equals + 1
+        if equals <= 0 or equals + 1 >= defsym_value.len():
+            return Err("internal SimpleOS --defsym requires non-empty name=expression")
+        val name = defsym_value.substring(0, equals)
+        val expr = defsym_value.substring(equals + 1)
+        if not _internal_simpleos_symbol_name_valid(name) or expr.contains("\0"):
+            return Err("internal SimpleOS --defsym has an invalid symbol name or expression")
+        if defsym_idx.has(name):
+            val existing = defsym_idx[name]
+            if exprs[existing] != expr:
+                return Err("internal SimpleOS --defsym '{name}' has conflicting expressions")
+        else:
+            defsym_idx[name] = names.len()
+            names.push(name)
+            exprs.push(expr)
+    if group_depth != 0:
+        return Err("internal SimpleOS archive group is not closed")
+    Ok(InternalSimpleOsFlags(script: script, defsym_names: names,
+        defsym_exprs: exprs, gc_sections: gc_sections, nostdlib: nostdlib,
+        static_link: static_link, wraps: wraps))
+
+fn internal_elf_unsupported_config_field(config: NativeLinkConfig) -> text:
+    # ELF consumes user libraries/search paths and the selected runtime
+    # provider archives. The remaining fields need explicit implementations;
+    # rejecting them prevents a successful link with silently changed policy.
+    val elf_runpath: Result<text, text> = internal_elf_runpath(config.extra_flags)
+    if elf_runpath.is_err(): return "extra_flags"
+    val elf_hash_style: Result<text, text> = internal_elf_hash_style(config.extra_flags)
+    if elf_hash_style.is_err(): return "extra_flags"
+    val elf_as_needed: Result<bool, text> = internal_elf_as_needed(config.extra_flags)
+    if elf_as_needed.is_err(): return "extra_flags"
+    val elf_gc_sections: Result<bool, text> = internal_elf_gc_sections(config.extra_flags)
+    if elf_gc_sections.is_err(): return "extra_flags"
+    if config.debug:
+        return "debug (internal:elf does not yet preserve debug sections; pass --linker=lld or --debug-info=none)"
+    if config.lto_mode == "thin" or config.lto_mode == "full":
+        return "lto (internal:elf does not support LTO; pass --linker=lld or --lto=off)"
+    ""
+
+fn internal_elf_runpath(extra_flags: [text]) -> Result<text, text>:
+    """Consume modeled internal-ELF flags and return the requested RUNPATH."""
+    var paths: [text] = []
+    var paths_seen: {text: bool} = {}
+    var i: i64 = 0
+    while i < extra_flags.len():
+        val flag = extra_flags[i]
+        var path = ""
+        if flag == "-rpath":
+            if i + 1 >= extra_flags.len(): return Err("-rpath requires a value")
+            path = extra_flags[i + 1]
+            i = i + 2
+        elif flag.starts_with("-Wl,-rpath,"):
+            path = flag.substring(11)
+            i = i + 1
+        elif flag == "--eh-frame-hdr" or flag == "--build-id" or
+                flag == "--build-id=sha1" or flag == "--gc-sections" or
+                flag == "--no-gc-sections" or flag == "-Wl,--gc-sections" or
+                flag == "-Wl,--no-gc-sections" or
+                flag == "--allow-multiple-definition" or
+                flag == "-Wl,--allow-multiple-definition" or
+                flag == "--no-undefined" or
+                flag.starts_with("--hash-style=") or flag == "--strip-all" or
+                flag == "-s" or flag == "--as-needed" or flag == "--no-as-needed" or
+                flag == "-Wl,--as-needed" or flag == "-Wl,--no-as-needed" or
+                flag.starts_with("--sysroot="):
+            # These are modeled internal-ELF policies. Every image emits the
+            # sorted unwind header and GNU SHA-1 note; section-GC selection is
+            # projected into ElfLinkRequest before layout.
+            i = i + 1
+            continue
+        elif flag == "-z":
+            if i + 1 >= extra_flags.len() or
+                    (extra_flags[i + 1] != "relro" and extra_flags[i + 1] != "now" and
+                    extra_flags[i + 1] != "defs" and extra_flags[i + 1] != "noexecstack" and
+                    extra_flags[i + 1] != "muldefs"):
+                return Err("internal ELF -z supports only relro, now, defs, noexecstack, or muldefs")
+            i = i + 2
+            continue
+        elif flag == "-zrelro" or flag == "-znow" or
+                flag == "-zdefs" or flag == "-znoexecstack" or
+                flag == "-zmuldefs" or
+                flag == "-Wl,-z,relro" or flag == "-Wl,-z,now" or
+                flag == "-Wl,-z,defs" or flag == "-Wl,-z,noexecstack" or
+                flag == "-Wl,-z,muldefs" or
+                flag == "-Wl,--no-undefined":
+            i = i + 1
+            continue
+        else:
+            return Err("unsupported internal ELF linker flag '{flag}'")
+        if path == "" or path.contains("\0"):
+            return Err("internal ELF RUNPATH entry is empty or contains NUL")
+        if not paths_seen.has(path):
+            paths_seen[path] = true
+            paths = paths.push(path)
+    Ok(paths.join(":"))
+
+fn internal_elf_hash_style(extra_flags: [text]) -> Result<text, text>:
+    """Return the selected dynamic symbol hash-table policy."""
+    var selected = ""
+    for flag in extra_flags:
+        if flag.starts_with("--hash-style="):
+            val style = flag.substring(13)
+            if style != "gnu" and style != "sysv" and style != "both":
+                return Err("internal ELF hash style must be gnu, sysv, or both")
+            if selected != "" and selected != style:
+                return Err("internal ELF hash style flags conflict")
+            selected = style
+    if selected == "": return Ok("both")
+    Ok(selected)
+
+fn internal_elf_sysroot(extra_flags: [text]) -> Result<text, text>:
+    """Return the `--sysroot=<dir>` target root, or "" for the host root."""
+    var selected = ""
+    for flag in extra_flags:
+        if flag.starts_with("--sysroot="):
+            val root = flag.substring(10)
+            if root == "" or root.contains("\0"):
+                return Err("internal ELF sysroot is empty or contains NUL")
+            if selected != "" and selected != root:
+                return Err("internal ELF sysroot flags conflict")
+            selected = root
+    Ok(selected)
+
+fn internal_elf_bind_now(extra_flags: [text]) -> bool:
+    var i: i64 = 0
+    while i < extra_flags.len():
+        val flag = extra_flags[i]
+        if flag == "-z" and i + 1 < extra_flags.len():
+            if extra_flags[i + 1] == "now": return true
+            i = i + 2
+            continue
+        if flag == "-znow" or flag == "-Wl,-z,now": return true
+        i = i + 1
+    false
+
+fn internal_elf_strip_all(extra_flags: [text]) -> bool:
+    extra_flags.contains("--strip-all") or extra_flags.contains("-s")
+
+fn internal_elf_allow_multiple_definitions(extra_flags: [text]) -> bool:
+    var i: i64 = 0
+    while i < extra_flags.len():
+        val flag = extra_flags[i]
+        if flag == "-rpath":
+            i = i + 2
+            continue
+        if flag == "-z":
+            if i + 1 < extra_flags.len() and extra_flags[i + 1] == "muldefs":
+                return true
+            i = i + 2
+            continue
+        if flag == "--allow-multiple-definition" or
+                flag == "-Wl,--allow-multiple-definition" or
+                flag == "-zmuldefs" or flag == "-Wl,-z,muldefs":
+            return true
+        i = i + 1
+    false
+
+struct InternalElfCrtInputsV1:
+    before: [text]
+    after: [text]
+
+fn internal_elf_hosted_linux_crt_inputs_v1(crt: CrtFiles) -> InternalElfCrtInputsV1:
+    """Build ordered hosted-Linux CRT prologue/epilogue for internal ELF links."""
+    var before: [text] = [crt.crt1, crt.crti]
+    if crt.crtbegin != "":
+        before.push(crt.crtbegin)
+    var after: [text] = []
+    if crt.crtend != "":
+        after.push(crt.crtend)
+    after.push(crt.crtn)
+    InternalElfCrtInputsV1(before: before, after: after)
+
+fn internal_elf_as_needed(extra_flags: [text]) -> Result<bool, text>:
+    var enabled = false
+    var disabled = false
+    for flag in extra_flags:
+        if flag == "--as-needed" or flag == "-Wl,--as-needed": enabled = true
+        elif flag == "--no-as-needed" or flag == "-Wl,--no-as-needed": disabled = true
+    if enabled and disabled:
+        return Err("internal ELF cannot preserve mixed positional as-needed policy")
+    Ok(enabled)
+
+fn internal_elf_gc_sections(extra_flags: [text]) -> Result<bool, text>:
+    """Return typed ELF section-GC policy; preserve the internal default."""
+    var enabled = false
+    var disabled = false
+    for flag in extra_flags:
+        if flag == "--gc-sections" or flag == "-Wl,--gc-sections": enabled = true
+        elif flag == "--no-gc-sections" or flag == "-Wl,--no-gc-sections": disabled = true
+    if enabled and disabled:
+        return Err("internal ELF section-GC flags conflict")
+    if disabled: return Ok(false)
+    Ok(true)
+
+fn internal_coff_unsupported_config_field(config: NativeLinkConfig) -> text:
+    # internal:coff consumes libraries, library_paths, and runtime provider
+    # archives itself. Modeled optional-header flags become typed PE policy;
+    # every other option remains a fail-closed unsupported field.
+    val coff_flags: Result<InternalCoffFlags, text> = internal_coff_flags(
+        config.extra_flags, _windows_link_arch(config))
+    if coff_flags.is_err():
+        return "extra_flags"
+    if config.debug:
+        return "debug (internal:coff does not yet preserve debug sections; pass --linker=lld-link or --debug-info=none)"
+    if config.lto_mode == "thin" or config.lto_mode == "full":
+        return "lto (internal:coff does not support LTO; pass --linker=lld-link or --lto=off)"
+    ""
+
+fn _internal_coff_number(value: text) -> Result<i64, text>:
+    if value == "": return Err("empty numeric value")
+    var base: i64 = 10
+    var index: i64 = 0
+    if value.byte_len() > 2 and value.substring(0, 2).lower() == "0x":
+        base = 16
+        index = 2
+    if index >= value.byte_len(): return Err("empty hexadecimal value")
+    var result: i64 = 0
+    while index < value.byte_len():
+        val byte = value.byte_at(index) as i64
+        var digit: i64 = -1
+        if byte >= 48 and byte <= 57:
+            digit = byte - 48
+        elif base == 16 and byte >= 65 and byte <= 70:
+            digit = byte - 55
+        elif base == 16 and byte >= 97 and byte <= 102:
+            digit = byte - 87
+        if digit < 0 or digit >= base:
+            return Err("invalid numeric value '{value}'")
+        if result > (0x7fffffffffffffff - digit) / base:
+            return Err("numeric value '{value}' exceeds PE32+ policy range")
+        result = result * base + digit
+        index = index + 1
+    Ok(result)
+
+fn _internal_coff_reserve_commit(value: text,
+        default_commit: i64, kind: text) -> Result<(i64, i64), text>:
+    val parts = value.split(",")
+    if parts.len() < 1 or parts.len() > 2:
+        return Err("internal COFF /{kind} requires reserve[,commit]")
+    val reserve = _internal_coff_number(parts[0])?
+    var commit = default_commit
+    if parts.len() == 2: commit = _internal_coff_number(parts[1])?
+    if reserve <= 0 or commit <= 0 or commit > reserve:
+        return Err("internal COFF /{kind} requires positive commit <= reserve")
+    Ok((reserve, commit))
+
+fn _internal_coff_version(value: text, kind: text) -> Result<(i64, i64), text>:
+    val parts = value.split(".")
+    if parts.len() < 1 or parts.len() > 2 or parts[0] == "":
+        return Err("internal COFF /{kind} requires major[.minor]")
+    val major = _internal_coff_number(parts[0])?
+    var minor: i64 = 0
+    if parts.len() == 2:
+        if parts[1] == "": return Err("internal COFF /{kind} requires major[.minor]")
+        minor = _internal_coff_number(parts[1])?
+    if major > 0xffff or minor > 0xffff:
+        return Err("internal COFF /{kind} version components must fit 16 bits")
+    Ok((major, minor))
+
+fn _internal_coff_entry_valid(entry: text) -> bool:
+    if entry == "": return false
+    var index: i64 = 0
+    while index < entry.byte_len():
+        if (entry.byte_at(index) as i64) <= 32: return false
+        index = index + 1
+    true
+
+fn _internal_coff_library_key(library: text) -> text:
+    var key = library.trim().lower()
+    if key.ends_with(".lib"): key = key.substring(0, key.byte_len() - 4)
+    key
+
+fn _internal_coff_switch(value: text, name: text) -> i64:
+    if value == name: return 1
+    if value == name + ":no": return 0
+    return -1
+
+fn _internal_coff_set_switch(previous: i64, selected: i64,
+        name: text) -> Result<i64, text>:
+    if previous >= 0 and previous != selected:
+        return Err("conflicting internal COFF {name} flags")
+    Ok(selected)
+
+fn internal_coff_flags(extra_flags: [text], target_arch: text) -> Result<InternalCoffFlags, text>:
+    """Project modeled case-insensitive MSVC flags into typed COFF policy."""
+    var policy = PeImagePolicy.default()
+    var entry = ""
+    var image_base: i64 = 0
+    var saw_subsystem = false
+    var saw_stack = false
+    var saw_heap = false
+    var saw_align = false
+    var saw_file_align = false
+    var saw_os_version = false
+    var saw_image_version = false
+    var saw_subsystem_version = false
+    var saw_machine = ""
+    var saw_dynamic_base: i64 = -1
+    var saw_high_entropy: i64 = -1
+    var saw_nx_compat: i64 = -1
+    var saw_large_address: i64 = -1
+    var saw_ts_aware: i64 = -1
+    var saw_fixed: i64 = -1
+    var saw_opt_ref: i64 = -1
+    var saw_opt_icf: i64 = -1
+    var default_libraries: [text] = []
+    var default_lib_seen: {text: bool} = {}
+    var nodefault_libraries: [text] = []
+    var nodefault_seen: {text: bool} = {}
+    var nodefault_all = false
+    var include_symbols: [text] = []
+    var include_seen: {text: bool} = {}
+    var force_multiple = false
+    var exports: [CoffExportDirective] = []
+    var export_idx: {text: i64} = {}
+    for flag in extra_flags:
+        val normalized = flag.lower()
+        val dynamic_base = _internal_coff_switch(normalized, "/dynamicbase")
+        val high_entropy = _internal_coff_switch(normalized, "/highentropyva")
+        val nx_compat = _internal_coff_switch(normalized, "/nxcompat")
+        val large_address = _internal_coff_switch(normalized, "/largeaddressaware")
+        val ts_aware = _internal_coff_switch(normalized, "/tsaware")
+        val fixed = _internal_coff_switch(normalized, "/fixed")
+        val combined_opt = (normalized == "/opt:ref,icf" or
+            normalized == "/opt:icf,ref")
+        val opt_ref = if normalized == "/opt:ref" or combined_opt:
+            1
+        elif normalized == "/opt:noref":
+            0
+        else:
+            -1
+        val opt_icf = if normalized == "/opt:icf" or combined_opt:
+            1
+        elif normalized == "/opt:noicf":
+            0
+        else:
+            -1
+        if dynamic_base >= 0:
+            saw_dynamic_base = _internal_coff_set_switch(
+                saw_dynamic_base, dynamic_base, "/DYNAMICBASE")?
+            policy.dynamic_base = dynamic_base == 1
+        elif high_entropy >= 0:
+            saw_high_entropy = _internal_coff_set_switch(
+                saw_high_entropy, high_entropy, "/HIGHENTROPYVA")?
+            policy.high_entropy_va = high_entropy == 1
+        elif nx_compat >= 0:
+            saw_nx_compat = _internal_coff_set_switch(
+                saw_nx_compat, nx_compat, "/NXCOMPAT")?
+            policy.nx_compat = nx_compat == 1
+        elif large_address >= 0:
+            saw_large_address = _internal_coff_set_switch(
+                saw_large_address, large_address, "/LARGEADDRESSAWARE")?
+            policy.large_address_aware = large_address == 1
+        elif ts_aware >= 0:
+            saw_ts_aware = _internal_coff_set_switch(
+                saw_ts_aware, ts_aware, "/TSAWARE")?
+            policy.terminal_server_aware = ts_aware == 1
+        elif fixed >= 0:
+            saw_fixed = _internal_coff_set_switch(
+                saw_fixed, fixed, "/FIXED")?
+            policy.fixed_image = fixed == 1
+        elif opt_ref >= 0 or opt_icf >= 0:
+            if opt_ref >= 0:
+                saw_opt_ref = _internal_coff_set_switch(
+                    saw_opt_ref, opt_ref, "/OPT:REF")?
+            if opt_icf >= 0:
+                saw_opt_icf = _internal_coff_set_switch(
+                    saw_opt_icf, opt_icf, "/OPT:ICF")?
+        elif normalized.starts_with("/machine:"):
+            val machine = normalized.substring(9)
+            var canonical = ""
+            if machine == "x64" or machine == "amd64": canonical = "x86_64"
+            elif machine == "arm64" or machine == "aarch64": canonical = "aarch64"
+            else: return Err("internal COFF supports only X64 or ARM64 machines")
+            val target = target_arch.lower()
+            val expected = if target == "x86_64" or target == "amd64":
+                "x86_64"
+            elif target == "aarch64" or target == "arm64":
+                "aarch64"
+            else:
+                return Err("internal COFF has unsupported target architecture '{target_arch}'")
+            if canonical != expected:
+                return Err("internal COFF /MACHINE:{machine} conflicts with target '{target_arch}'")
+            if saw_machine != "" and saw_machine != canonical:
+                return Err("conflicting internal COFF /MACHINE flags")
+            saw_machine = canonical
+        elif normalized.starts_with("/entry:"):
+            val selected = flag.substring(7)
+            if not _internal_coff_entry_valid(selected):
+                return Err("internal COFF /ENTRY requires a nonempty symbol without controls or whitespace")
+            if entry != "" and entry != selected:
+                return Err("conflicting internal COFF /ENTRY flags")
+            entry = selected
+        elif normalized.starts_with("/base:"):
+            val selected = _internal_coff_number(flag.substring(6))?
+            if selected <= 0 or selected % 0x10000 != 0 or
+                    selected > 0x7fffffff00000000:
+                return Err("internal COFF /BASE must be a positive 64 KiB-aligned address with 4 GiB headroom")
+            if image_base != 0 and image_base != selected:
+                return Err("conflicting internal COFF /BASE flags")
+            image_base = selected
+        elif normalized.starts_with("/align:"):
+            val selected = _internal_coff_number(flag.substring(7))?
+            if (selected < 0x200 or selected > 0x10000000 or
+                    (selected & (selected - 1)) != 0):
+                return Err("internal COFF /ALIGN must be a power of two from 512 through 268435456")
+            if saw_align and policy.section_alignment != selected:
+                return Err("conflicting internal COFF /ALIGN flags")
+            policy.section_alignment = selected
+            saw_align = true
+        elif normalized.starts_with("/filealign:"):
+            val selected = _internal_coff_number(flag.substring(11))?
+            if (selected < 0x200 or selected > 0x10000 or
+                    (selected & (selected - 1)) != 0):
+                return Err("internal COFF /FILEALIGN must be a power of two from 512 through 65536")
+            if saw_file_align and policy.file_alignment != selected:
+                return Err("conflicting internal COFF /FILEALIGN flags")
+            policy.file_alignment = selected
+            saw_file_align = true
+        elif normalized.starts_with("/osversion:"):
+            val selected = _internal_coff_version(flag.substring(11), "OSVERSION")?
+            if saw_os_version and (policy.os_version_major != selected.0 or
+                    policy.os_version_minor != selected.1):
+                return Err("conflicting internal COFF /OSVERSION flags")
+            policy.os_version_major = selected.0
+            policy.os_version_minor = selected.1
+            saw_os_version = true
+        elif normalized.starts_with("/version:"):
+            val selected = _internal_coff_version(flag.substring(9), "VERSION")?
+            if saw_image_version and (policy.image_version_major != selected.0 or
+                    policy.image_version_minor != selected.1):
+                return Err("conflicting internal COFF /VERSION flags")
+            policy.image_version_major = selected.0
+            policy.image_version_minor = selected.1
+            saw_image_version = true
+        elif normalized.starts_with("/subsystem:"):
+            val parts = flag.substring(11).split(",")
+            if parts.len() < 1 or parts.len() > 2:
+                return Err("internal COFF /SUBSYSTEM requires name[,major[.minor]]")
+            val name = parts[0].lower()
+            var subsystem: i64 = 0
+            if name == "console": subsystem = PE_SUBSYSTEM_CONSOLE
+            elif name == "windows": subsystem = PE_SUBSYSTEM_WINDOWS
+            else: return Err("internal COFF supports only CONSOLE or WINDOWS subsystems")
+            if saw_subsystem and policy.subsystem != subsystem:
+                return Err("conflicting internal COFF /SUBSYSTEM flags")
+            policy.subsystem = subsystem
+            saw_subsystem = true
+            if parts.len() == 2:
+                val selected = _internal_coff_version(parts[1], "SUBSYSTEM")?
+                if saw_subsystem_version and (
+                        policy.subsystem_version_major != selected.0 or
+                        policy.subsystem_version_minor != selected.1):
+                    return Err("conflicting internal COFF /SUBSYSTEM versions")
+                policy.subsystem_version_major = selected.0
+                policy.subsystem_version_minor = selected.1
+                saw_subsystem_version = true
+        elif normalized.starts_with("/stack:"):
+            val values = _internal_coff_reserve_commit(
+                flag.substring(7), PeImagePolicy.default().stack_commit, "STACK")?
+            if saw_stack and (policy.stack_reserve != values.0 or policy.stack_commit != values.1):
+                return Err("conflicting internal COFF /STACK flags")
+            policy.stack_reserve = values.0
+            policy.stack_commit = values.1
+            saw_stack = true
+        elif normalized.starts_with("/heap:"):
+            val values = _internal_coff_reserve_commit(
+                flag.substring(6), PeImagePolicy.default().heap_commit, "HEAP")?
+            if saw_heap and (policy.heap_reserve != values.0 or policy.heap_commit != values.1):
+                return Err("conflicting internal COFF /HEAP flags")
+            policy.heap_reserve = values.0
+            policy.heap_commit = values.1
+            saw_heap = true
+        elif normalized.starts_with("/defaultlib:"):
+            val library = flag.substring(12).trim()
+            if not _internal_coff_entry_valid(library):
+                return Err("internal COFF /DEFAULTLIB requires a library name without controls or whitespace")
+            val lib_key = library.lower()
+            if not default_lib_seen.has(lib_key):
+                default_lib_seen[lib_key] = true
+                default_libraries.push(library)
+        elif normalized == "/nodefaultlib":
+            nodefault_all = true
+        elif normalized.starts_with("/nodefaultlib:"):
+            val library = flag.substring(14).trim()
+            if not _internal_coff_entry_valid(library):
+                return Err("internal COFF /NODEFAULTLIB requires a library name without controls or whitespace")
+            val key = _internal_coff_library_key(library)
+            if not nodefault_seen.has(key):
+                nodefault_seen[key] = true
+                nodefault_libraries.push(key)
+        elif normalized.starts_with("/include:"):
+            val symbol = flag.substring(9)
+            if not _internal_coff_entry_valid(symbol):
+                return Err("internal COFF /INCLUDE requires a nonempty symbol without controls or whitespace")
+            if not include_seen.has(symbol):
+                include_seen[symbol] = true
+                include_symbols.push(symbol)
+        elif normalized == "/force:multiple":
+            force_multiple = true
+        elif normalized.starts_with("/export:"):
+            val exported = coff_parse_export_directive(flag.substring(8))?
+            if export_idx.has(exported.public_name):
+                val existing = exports[export_idx[exported.public_name]]
+                if (existing.internal_name != exported.internal_name or
+                        existing.ordinal != exported.ordinal or
+                        existing.noname != exported.noname or
+                        existing.data != exported.data or
+                        existing.private_export != exported.private_export):
+                    return Err("conflicting internal COFF /EXPORT for '{exported.public_name}'")
+            else:
+                export_idx[exported.public_name] = exports.len()
+                exports.push(exported)
+        elif (normalized == "/nologo" or normalized == "/debug:none" or
+                normalized == "/incremental:no" or normalized == "/manifest:no"):
+            # The internal linker is quiet, emits no debug/PDB or manifest
+            # directory, and always performs a complete one-shot link.
+            continue
+        else:
+            return Err("unsupported internal COFF flag '{flag}'")
+    if policy.fixed_image:
+        if saw_dynamic_base == 1 or saw_high_entropy == 1:
+            return Err("internal COFF /FIXED conflicts with dynamic-base policy")
+        policy.dynamic_base = false
+        policy.high_entropy_va = false
+    elif not policy.dynamic_base:
+        if saw_high_entropy == 1:
+            return Err("internal COFF /HIGHENTROPYVA requires /DYNAMICBASE")
+        policy.high_entropy_va = false
+    if policy.section_alignment < policy.file_alignment:
+        return Err("internal COFF /ALIGN must be no smaller than /FILEALIGN")
+    if (policy.section_alignment < 0x1000 and
+            policy.section_alignment != policy.file_alignment):
+        return Err("internal COFF sub-page /ALIGN must equal /FILEALIGN")
+    Ok(InternalCoffFlags(policy: policy, entry: entry, image_base: image_base,
+        opt_ref: saw_opt_ref == 1, opt_icf: saw_opt_icf == 1,
+        default_libraries: default_libraries,
+        nodefault_libraries: nodefault_libraries,
+        nodefault_all: nodefault_all, include_symbols: include_symbols,
+        force_multiple: force_multiple, exports: exports))
+
+fn internal_coff_policy(extra_flags: [text], target_arch: text) -> Result<PeImagePolicy, text>:
+    """Return the PE image policy projected from modeled internal COFF flags."""
+    val parsed = internal_coff_flags(extra_flags, target_arch)?
+    Ok(parsed.policy)
+
+fn internal_coff_retained_symbols(flags: InternalCoffFlags,
+        configured: [text]) -> [text]:
+    """Merge command-line INCLUDE roots with configured retained symbols."""
+    var result: [text] = []
+    var seen: {text: bool} = {}
+    for sym in configured:
+        result.push(sym)
+        seen[sym] = true
+    for symbol in flags.include_symbols:
+        if not seen.has(symbol):
+            seen[symbol] = true
+            result.push(symbol)
+    for exported in flags.exports:
+        if not seen.has(exported.internal_name):
+            seen[exported.internal_name] = true
+            result.push(exported.internal_name)
+    result
+
+fn internal_coff_selected_default_libraries(flags: InternalCoffFlags,
+        discovered: [text]) -> [text]:
+    """Apply command-line DEFAULTLIB/NODEFAULTLIB policy to closure requests."""
+    if flags.nodefault_all:
+        return []
+    var nodefault_set: {text: bool} = {}
+    for nd in flags.nodefault_libraries:
+        nodefault_set[nd] = true
+    var cand_seen: {text: bool} = {}
+    var result: [text] = []
+    for library in flags.default_libraries:
+        val lkey = library.lower()
+        if not cand_seen.has(lkey):
+            cand_seen[lkey] = true
+            val key = _internal_coff_library_key(library)
+            if not nodefault_set.has(key):
+                result.push(library)
+    for library in discovered:
+        val lkey = library.lower()
+        if not cand_seen.has(lkey):
+            cand_seen[lkey] = true
+            val key = _internal_coff_library_key(library)
+            if not nodefault_set.has(key):
+                result.push(library)
+    result
+
+fn internal_coff_is_archive(bytes: [u8]) -> bool:
+    bytes.len() >= 8 and bytes[0] == 0x21 and bytes[1] == 0x3c and
+        bytes[2] == 0x61 and bytes[3] == 0x72 and bytes[4] == 0x63 and
+        bytes[5] == 0x68 and bytes[6] == 0x3e and bytes[7] == 0x0a
+
+fn internal_elf_library_kind(path: text) -> i64:
+    """1 = ar archive, 2 = ELF shared object, 0 = unsupported input."""
+    if not file_exists(path): return 0
+    val bytes = file_read_bytes(path)
+    if internal_coff_is_archive(bytes): return 1
+    if bytes.len() >= 18 and bytes[0] == 0x7f and bytes[1] == 0x45 and
+            bytes[2] == 0x4c and bytes[3] == 0x46 and
+            bytes[16] == 3 and bytes[17] == 0:
+        return 2
+    0
+
+fn internal_elf_library_file(name: text, search_paths: [text]) -> text:
+    """Resolve a real archive/ET_DYN file, skipping GNU ld text scripts."""
+    if file_exists(name): return name
+    var base = name
+    if base.starts_with("-l"): base = base.substring(2)
+    var filenames: [text] = [base]
+    if not base.lower().ends_with(".a") and not base.lower().contains(".so"):
+        # Match the ordinary dynamic-first linker policy. Versioned candidates
+        # follow the unversioned name because glibc commonly installs that name
+        # as a text linker script rather than an ET_DYN object.
+        filenames = ["lib" + base + ".so", "lib" + base + ".so.6",
+            "lib" + base + ".so.1", "lib" + base + ".so.0",
+            "lib" + base + ".a"]
+    for directory in search_paths:
+        for filename in filenames:
+            val candidate = directory + "/" + filename
+            if internal_elf_library_kind(candidate) != 0: return candidate
+    ""
+
+fn internal_elf_library_needed_name(requested: text, resolved: text) -> text:
+    """GNU semantics: explicit paths survive; -l/search results use the file leaf."""
+    if file_exists(requested) and (requested.contains("/") or requested.contains("\\")):
+        return requested
+    var slash = resolved.last_index_of("/") ?? -1
+    val backslash = resolved.last_index_of("\\") ?? -1
+    if backslash > slash: slash = backslash
+    if slash < 0: return resolved
+    resolved.substring(slash + 1)
+
+fn internal_simpleos_archive_file(name: text, search_paths: [text]) -> text:
+    """Resolve a static archive without admitting hosted shared objects."""
+    if internal_elf_library_kind(name) == 1: return name
+    var base = name
+    if base.starts_with("-l"): base = base.substring(2)
+    var filenames: [text] = [base]
+    if not base.lower().ends_with(".a"):
+        filenames = ["lib" + base + ".a", base + ".a"]
+    for directory in search_paths:
+        for filename in filenames:
+            val candidate = directory + "/" + filename
+            if internal_elf_library_kind(candidate) == 1: return candidate
+    ""
+
+fn internal_coff_library_file(name: text, search_paths: [text]) -> text:
+    if file_exists(name): return name
+    var base = name
+    if base.starts_with("-l"): base = base.substring(2)
+    var filenames: [text] = [base]
+    if not base.lower().ends_with(".lib") and not base.lower().ends_with(".a"):
+        filenames = filenames.push(base + ".lib")
+        filenames = filenames.push("lib" + base + ".a")
+        filenames = filenames.push(base + ".a")
+    for directory in search_paths:
+        for filename in filenames:
+            val candidate = directory + "/" + filename
+            if file_exists(candidate): return candidate
+    ""
+
+fn internal_link_native_read_i64(path: text) -> [i64]:
+    """Bytes of `path` widened to `[i64]`, the element type ElfLinkRequest wants."""
+    val raw = file_read_bytes(path)
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < raw.len():
+        out = out.push(raw[i] as i64)
+        i = i + 1
+    out
+
+fn internal_link_publish_bytes(output: text, bytes: [u8]) -> bool:
+    native_image_publish(output, bytes)
+
+fn internal_link_simpleos(object_files: [text], output: text, target: text,
+        config: NativeLinkConfig) -> Result<text, text>:
+    """Link a SimpleOS kernel through BootLayoutPlan without external lld."""
+    var target_arch = RelocArch.X86_64
+    var default_script = "src/os/kernel/arch/x86_64/linker.ld"
+    var elf32 = false
+    val normalized = target.lower()
+    if normalized.contains("aarch64") or normalized.contains("arm64"):
+        target_arch = RelocArch.AArch64
+        default_script = "src/os/kernel/arch/arm64/linker.ld"
+    elif normalized.contains("riscv64"):
+        # Relocations come from the shared riscv_reloc module via elf_boot_link.
+        target_arch = RelocArch.Riscv64
+        default_script = "src/os/kernel/arch/riscv64/linker.ld"
+    elif normalized.contains("arm32") or normalized.contains("armv7"):
+        target_arch = RelocArch.Arm32
+        default_script = ""
+        elf32 = true
+    elif normalized.contains("riscv32") or normalized.contains("rv32"):
+        target_arch = RelocArch.Riscv32
+        default_script = ""
+        elf32 = true
+    elif normalized.contains("i686") or normalized.contains("i386") or normalized.contains("x86_32"):
+        # 32-bit SimpleOS userland: no kernel default script; ld.lld's default
+        # layout at --image-base 0x400000, mirrored by the static ELF32 engine.
+        target_arch = RelocArch.I386
+        default_script = ""
+        elf32 = true
+    elif normalized != "" and not normalized.contains("x86_64") and not normalized.contains("amd64") and normalized != "simpleos":
+        return Err("internal engine: unsupported SimpleOS target '{target}' (internal:simpleos supports x86_64, arm64, riscv64, i686, riscv32 and arm32)")
+    val flags = internal_simpleos_flags(config.extra_flags)?
+    val configured_script = env_get("SIMPLE_LINKER_SCRIPT") ?? ""
+    if flags.script != "" and configured_script != "" and flags.script != configured_script:
+        return Err("internal engine: SimpleOS linker script flag conflicts with SIMPLE_LINKER_SCRIPT")
+    val selected_script = if flags.script != "": flags.script else: configured_script
+    val script_path = if selected_script != "": selected_script else: default_script
+    if (script_path != "" or not elf32) and not file_exists(script_path): return Err("internal engine: SimpleOS linker script not found: {script_path}")
+    var objects: [[i64]] = []
+    for path in object_files:
+        if not file_exists(path): return Err("internal engine: input {path} cannot be read")
+        objects = objects.push(internal_link_native_read_i64(path))
+    var runtime_dir = config.runtime_path
+    if runtime_dir == "": runtime_dir = find_runtime_lib_dir()
+    var archive_paths = native_runtime_archive_inputs(runtime_dir,
+        config.runtime_bundle)
+    var archive_seen: {text: bool} = {}
+    for ap in archive_paths:
+        archive_seen[ap] = true
+    for library in config.libraries:
+        val resolved = internal_simpleos_archive_file(library, config.library_paths)
+        if resolved == "":
+            return Err("internal engine: SimpleOS static library '{library}' was not found")
+        if not archive_seen.has(resolved):
+            archive_seen[resolved] = true
+            archive_paths = archive_paths.push(resolved)
+    var archives: [[i64]] = []
+    for path in archive_paths:
+        if internal_elf_library_kind(path) != 1:
+            return Err("internal engine: SimpleOS library is not a static archive: {path}")
+        archives = archives.push(internal_link_native_read_i64(path))
+    # INCLUDE lines (the arm common SECTIONS tail) are spliced like ld.lld -T.
+    val plan = if script_path != "": boot_layout_from_file(script_path, config.library_paths) else: boot_layout_from_text("")
+    if plan.is_err(): return Err("internal engine: SimpleOS linker script: {plan.unwrap_err()}")
+    var boot_plan = plan.unwrap()
+    if boot_plan.input_files.len() > 0:
+        # ld.lld reads script INPUT() files where -T appears, ahead of the
+        # command-line objects.
+        var script_objects: [[i64]] = []
+        for name in boot_plan.input_files:
+            # ld.lld: the path as given first, then each -L directory.
+            var path = name
+            if not file_exists(path):
+                path = ""
+                for directory in config.library_paths:
+                    if path == "" and file_exists(directory + "/" + name):
+                        path = directory + "/" + name
+            if path == "": return Err("internal engine: SimpleOS script INPUT {name} cannot be read")
+            script_objects = script_objects.push(internal_link_native_read_i64(path))
+        for obj in objects: script_objects = script_objects.push(obj)
+        objects = script_objects
+    var defsym_i: i64 = 0
+    while defsym_i < flags.defsym_names.len():
+        boot_plan = boot_layout_add_defsym(boot_plan,
+            flags.defsym_names[defsym_i], flags.defsym_exprs[defsym_i])
+        defsym_i = defsym_i + 1
+    # i386 SECTIONS scripts (the x86_32 kernel) go through elf_boot_link, which
+    # writes ELFCLASS32 for EM_386; arm32/riscv32 SECTIONS links are still rejected.
+    val i386_script = target_arch == RelocArch.I386 and boot_plan.sections.len() > 0
+    if elf32 and not i386_script:
+        return internal_link_simpleos_elf32(objects, archives, boot_plan, target_arch,
+            flags.gc_sections, flags.wraps, output, config)
+    val linked = elf_boot_link_archives_policy(objects, archives, boot_plan,
+        target_arch, config.strip_output, config.retained_symbols,
+        flags.gc_sections, flags.wraps)
+    if linked.is_err(): return Err("internal engine: {linked.unwrap_err()}")
+    var bytes: [u8] = []
+    for b in linked.unwrap(): bytes = bytes.push(b as u8)
+    if not internal_link_publish_bytes(output, bytes):
+        return Err("internal engine: could not publish {output}")
+    Ok(output)
+
+# ponytail: 32-bit SimpleOS user links take ENTRY/INPUT scripts only and use the
+# static ELF32 engine's lld-default layout at 0x400000 (inside every 32-bit
+# spawn window). i386 SECTIONS links already use elf_boot_link's ELF32 output;
+# upgrade path for arm32/riscv32: ELF32 in elf_boot_link for those machines.
+fn internal_link_simpleos_elf32(objects: [[i64]], archives: [[i64]],
+        plan: BootLayoutPlan, target_arch: RelocArch, gc_sections: bool,
+        wraps: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    if plan.sections.len() > 0:
+        return Err("internal engine: 32-bit SimpleOS user links take no SECTIONS script (ENTRY/INPUT only)")
+    var obj_bytes: [[u8]] = []
+    for obj in objects:
+        var b: [u8] = []
+        for v in obj: b = b.push(v as u8)
+        obj_bytes = obj_bytes.push(b)
+    var ar_bytes: [[u8]] = []
+    for ar in archives:
+        var b: [u8] = []
+        for v in ar: b = b.push(v as u8)
+        ar_bytes = ar_bytes.push(b)
+    val entry = if plan.entry != "": plan.entry else: "_start"
+    val operations = elf_builtin_file_operations_v1()?
+    val request = ElfLinkRequest(objects: obj_bytes, archives: ar_bytes, shared: [],
+        entry: entry, target: target_arch, mode: ELF_LINK_STATIC_EXEC, interp: "",
+        gc_sections: gc_sections, wraps: wraps)
+    val linked = elf_link_with_operations(request, config.strip_output,
+        config.retained_symbols, operations)
+    if linked.is_err(): return Err("internal engine: {linked.unwrap_err()}")
+    if not native_image_publish(output, linked.unwrap().image, true):
+        return Err("internal engine: could not publish {output}")
+    Ok(output)
+
+struct _InternalElfLoadedLibrary:
+    path: text
+    bytes: [u8]
+    kind: i64
+
+var _INTERNAL_ELF_BYTES_CACHE: Dict<text, [u8]> = {}
+
+class _InternalElfByteInputs:
+    operations: ElfSealedOperationsV1
+    var cache: {text: [u8]}
+    use_process_cache: bool = false
+
+    me read(path: text) -> Result<[u8], text>:
+        # Per-link lexical-path reuse only. Aliases can read again; this is not
+        # an immutable filesystem snapshot or an artifact trust assertion.
+        if self.cache.has(path): return Ok(self.cache[path])
+        if self.use_process_cache:
+            val size = file_size_raw(path)
+            val mtime = file_modified_time(path)
+            if size > 0 and mtime > 0:
+                val canonical = rt_path_absolute(path) ?? path
+                val pkey = "{canonical}|{size}|{mtime}"
+                if _INTERNAL_ELF_BYTES_CACHE.contains_key(pkey):
+                    val cached = _INTERNAL_ELF_BYTES_CACHE[pkey]
+                    self.cache[path] = cached
+                    return Ok(cached)
+                val bytes = match self.operations.read_bytes(path):
+                    case Ok(b): b
+                    case Err(err): return Err("internal engine: input '{path}' cannot be read ({err})")
+                _INTERNAL_ELF_BYTES_CACHE[pkey] = bytes
+                self.cache[path] = bytes
+                return Ok(bytes)
+        val bytes = match self.operations.read_bytes(path):
+            case Ok(b): b
+            case Err(err): return Err("internal engine: input '{path}' cannot be read ({err})")
+        self.cache[path] = bytes
+        Ok(bytes)
+
+    me library_path(path: text) -> Result<_InternalElfLoadedLibrary, text>:
+        val bytes = self.read(path)?
+        var kind = 0
+        if internal_coff_is_archive(bytes):
+            kind = 1
+        else if bytes.len() >= 18 and bytes[0] == 0x7f and bytes[1] == 0x45 and
+                bytes[2] == 0x4c and bytes[3] == 0x46 and bytes[16] == 3 and bytes[17] == 0:
+            kind = 2
+        Ok(_InternalElfLoadedLibrary(path: path, bytes: bytes, kind: kind))
+
+    me library(name: text, search_paths: [text]) -> Result<_InternalElfLoadedLibrary, text>:
+        if file_exists(name): return self.library_path(name)
+        var base = name
+        if base.starts_with("-l"): base = base.substring(2)
+        var filenames: [text] = [base]
+        if not base.lower().ends_with(".a") and not base.lower().contains(".so"):
+            filenames = ["lib" + base + ".so", "lib" + base + ".so.6",
+                "lib" + base + ".so.1", "lib" + base + ".so.0", "lib" + base + ".a"]
+        for directory in search_paths:
+            for filename in filenames:
+                val candidate = directory + "/" + filename
+                if not file_exists(candidate): continue
+                val loaded = self.library_path(candidate)?
+                # Preserve skipping GNU ld scripts. An actual read error is
+                # propagated, never hidden by selecting another candidate.
+                if loaded.kind != 0: return Ok(loaded)
+        Err("internal engine: ELF library '{name}' was not found")
+
+fn _darwin_host_os_version() -> text:
+    if file_exists("/usr/bin/sw_vers"):
+        val (out, _, code) = process_run("/usr/bin/sw_vers", ["-productVersion"])
+        if code == 0:
+            val trimmed = out.trim().split("\n")[0].trim()
+            val parts = trimmed.split(".")
+            if parts.len() >= 2:
+                val major = parts[0].to_int() ?? 0
+                val minor = parts[1].to_int() ?? 0
+                if major >= 11 and major <= 99 and minor >= 0 and minor <= 99:
+                    return "{major}.{minor}"
+    "14.0"
+
+fn _darwin_signing_identifier_for_output(output: text) -> text:
+    val normalized = output.replace("\\", "/")
+    val slash_parts = normalized.split("/")
+    val raw_leaf = if slash_parts.len() > 0: slash_parts[slash_parts.len() - 1] else: "app"
+    var chars: [text] = []
+    for idx in 0..raw_leaf.byte_len():
+        val b = raw_leaf.byte_at(idx)
+        val ok = (b >= 48u8 and b <= 57u8) or (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or b == 45u8 or b == 46u8 or b == 95u8
+        if ok:
+            chars.push(raw_leaf.substring(idx, idx + 1))
+        else:
+            chars.push("_")
+    val clean = chars.join("")
+    if clean == "": "simple.app" else: "simple." + clean
+
+fn _resolve_darwin_framework_tbd(name: text, sdk: text) -> text:
+    if sdk != "":
+        val sdk_tbd = sdk + "/System/Library/Frameworks/" + name + ".framework/" + name + ".tbd"
+        if file_exists(sdk_tbd): return sdk_tbd
+        val sdk_ver_tbd = sdk + "/System/Library/Frameworks/" + name + ".framework/Versions/A/" + name + ".tbd"
+        if file_exists(sdk_ver_tbd): return sdk_ver_tbd
+    val sys_tbd = "/System/Library/Frameworks/" + name + ".framework/" + name + ".tbd"
+    if file_exists(sys_tbd): return sys_tbd
+    ""
+
+fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> NativeLinkConfig:
+    for ef in config.extra_flags:
+        if ef == "-platform_version" or ef.starts_with("-platform_version "):
+            return config
+    var adapted = config
+    adapted.debug = false
+    # macho_hosted_image omits local/debug symbols and embeds a pure-Simple
+    # SHA-256 CodeDirectory signature when --macho-hosted-darwin-abi is set.
+    adapted.strip_output = false
+    adapted.prefer_size_linker = false
+    adapted.allow_duplicate_definitions = true
+    if adapted.runtime_path == "none":
+        adapted.runtime_bundle = ""
+    var sdk = darwin_sdk_path()
+    var lib_paths: [text] = []
+    var lib_paths_seen: {text: bool} = {}
+    for p in config.library_paths:
+        if p != "" and not lib_paths_seen.has(p):
+            lib_paths_seen[p] = true
+            lib_paths.push(p)
+    var raw_libs: [text] = []
+    for lib in config.libraries:
+        if lib != "":
+            raw_libs.push(lib)
+    var extra: [text] = ["--macho-hosted-darwin-abi"]
+    var rpaths_seen: {text: bool} = {}
+    var frameworks: [text] = []
+    var frameworks_seen: {text: bool} = {}
+    var weak_undefs: [text] = []
+    var weak_undefs_seen: {text: bool} = {}
+    var stack_size_val = ""
+    var sign_id = ""
+    var want_dead_strip = false
+    var idx = 0
+    while idx < config.extra_flags.len():
+        val flag = config.extra_flags[idx]
+        if (flag == "-isysroot" or flag == "-syslibroot") and idx + 1 < config.extra_flags.len():
+            sdk = config.extra_flags[idx + 1]
+            idx = idx + 2
+        elif flag == "-framework" and idx + 1 < config.extra_flags.len():
+            val fw = config.extra_flags[idx + 1]
+            if fw != "" and not frameworks_seen.has(fw):
+                frameworks_seen[fw] = true
+                frameworks.push(fw)
+            idx = idx + 2
+        elif flag == "-rpath" and idx + 1 < config.extra_flags.len():
+            val rp = config.extra_flags[idx + 1]
+            if rp != "" and not rpaths_seen.has(rp):
+                rpaths_seen[rp] = true
+                extra.push("-rpath")
+                extra.push(rp)
+            idx = idx + 2
+        elif flag == "-stack_size" and idx + 1 < config.extra_flags.len():
+            stack_size_val = config.extra_flags[idx + 1]
+            idx = idx + 2
+        elif (flag.starts_with("-stack_size=") or flag.starts_with("-stack_size,")) and flag.byte_len() > 12:
+            stack_size_val = flag.substring(12)
+            idx = idx + 1
+        elif flag == "-U" and idx + 1 < config.extra_flags.len():
+            val sym = config.extra_flags[idx + 1]
+            if sym != "" and not weak_undefs_seen.has(sym):
+                weak_undefs_seen[sym] = true
+                weak_undefs.push(sym)
+            idx = idx + 2
+        elif flag == "-undefined" and idx + 1 < config.extra_flags.len():
+            idx = idx + 2
+        elif flag.starts_with("-Wl,"):
+            val wl_parts = flag.substring(4).split(",")
+            var wi = 0
+            while wi < wl_parts.len():
+                val wp = wl_parts[wi]
+                if wp == "":
+                    wi = wi + 1
+                elif wp == "-rpath" and wi + 1 < wl_parts.len():
+                    val rp = wl_parts[wi + 1]
+                    if rp != "" and not rpaths_seen.has(rp):
+                        rpaths_seen[rp] = true
+                        extra.push("-rpath")
+                        extra.push(rp)
+                    wi = wi + 2
+                elif wp == "-framework" and wi + 1 < wl_parts.len():
+                    val fw = wl_parts[wi + 1]
+                    if fw != "" and not frameworks_seen.has(fw):
+                        frameworks_seen[fw] = true
+                        frameworks.push(fw)
+                    wi = wi + 2
+                elif wp == "-e" and wi + 1 < wl_parts.len():
+                    extra.push("-e")
+                    extra.push(wl_parts[wi + 1])
+                    wi = wi + 2
+                elif wp == "-stack_size" and wi + 1 < wl_parts.len():
+                    stack_size_val = wl_parts[wi + 1]
+                    wi = wi + 2
+                elif wp.starts_with("-stack_size=") and wp.byte_len() > 12:
+                    stack_size_val = wp.substring(12)
+                    wi = wi + 1
+                elif wp == "-U" and wi + 1 < wl_parts.len():
+                    val sym = wl_parts[wi + 1]
+                    if sym != "" and not weak_undefs_seen.has(sym):
+                        weak_undefs_seen[sym] = true
+                        weak_undefs.push(sym)
+                    wi = wi + 2
+                elif (wp == "-syslibroot" or wp == "-isysroot") and wi + 1 < wl_parts.len():
+                    sdk = wl_parts[wi + 1]
+                    wi = wi + 2
+                elif wp == "-undefined" and wi + 1 < wl_parts.len():
+                    wi = wi + 2
+                elif wp.starts_with("-L") and wp.byte_len() > 2:
+                    val lp = wp.substring(2)
+                    if not lib_paths_seen.has(lp):
+                        lib_paths_seen[lp] = true
+                        lib_paths.push(lp)
+                    wi = wi + 1
+                elif wp.starts_with("-l") and wp.byte_len() > 2:
+                    raw_libs.push(wp.substring(2))
+                    wi = wi + 1
+                elif wp == "-dead_strip":
+                    want_dead_strip = true
+                    wi = wi + 1
+                elif wp == "-export_dynamic" or wp == "-S" or wp == "-x" or wp == "-pie" or wp == "-no_pie" or wp == "-search_paths_first" or wp == "-headerpad_max_install_names":
+                    wi = wi + 1
+                else:
+                    extra.push("-Wl," + wp)
+                    wi = wi + 1
+            idx = idx + 1
+        elif flag == "-L" and idx + 1 < config.extra_flags.len():
+            val lp = config.extra_flags[idx + 1]
+            if lp != "" and not lib_paths_seen.has(lp):
+                lib_paths_seen[lp] = true
+                lib_paths.push(lp)
+            idx = idx + 2
+        elif flag.starts_with("-L") and flag.byte_len() > 2:
+            val lp = flag.substring(2)
+            if not lib_paths_seen.has(lp):
+                lib_paths_seen[lp] = true
+                lib_paths.push(lp)
+            idx = idx + 1
+        elif flag == "-l" and idx + 1 < config.extra_flags.len():
+            raw_libs.push(config.extra_flags[idx + 1])
+            idx = idx + 2
+        elif flag.starts_with("-l") and flag.byte_len() > 2:
+            raw_libs.push(flag.substring(2))
+            idx = idx + 1
+        elif (flag == "-e" or flag == "--macho-max-image-bytes" or flag == "-client_name") and idx + 1 < config.extra_flags.len():
+            extra.push(flag)
+            extra.push(config.extra_flags[idx + 1])
+            idx = idx + 2
+        elif flag == "--macho-signing-identifier" and idx + 1 < config.extra_flags.len():
+            sign_id = config.extra_flags[idx + 1]
+            idx = idx + 2
+        elif flag == "-dead_strip":
+            want_dead_strip = true
+            idx = idx + 1
+        elif flag == "-export_dynamic" or flag == "-S" or flag == "-x" or flag == "-g" or flag == "-pie" or flag == "-search_paths_first" or flag == "-headerpad_max_install_names":
+            idx = idx + 1
+        else:
+            extra.push(flag)
+            idx = idx + 1
+    if want_dead_strip:
+        extra.push("-dead_strip")
+    if stack_size_val == "":
+        val default_stack = native_darwin_stack_reserve_ld_args(config.extra_flags)
+        if default_stack.len() >= 2:
+            extra.push("-stack_size")
+            extra.push(default_stack[1])
+    else:
+        extra.push("-stack_size")
+        extra.push(stack_size_val)
+    for sym in weak_undefs:
+        extra.push("-U")
+        extra.push(sym)
+    for fw in frameworks:
+        val fw_tbd = _resolve_darwin_framework_tbd(fw, sdk)
+        if fw_tbd != "":
+            raw_libs.push(fw_tbd)
+        else:
+            extra.push("-framework")
+            extra.push(fw)
+    if sdk != "":
+        val sdk_usr_lib = sdk + "/usr/lib"
+        if not lib_paths_seen.has(sdk_usr_lib):
+            lib_paths_seen[sdk_usr_lib] = true
+            lib_paths.push(sdk_usr_lib)
+        val sdk_sys_lib = sdk + "/usr/lib/system"
+        if not lib_paths_seen.has(sdk_sys_lib):
+            lib_paths_seen[sdk_sys_lib] = true
+            lib_paths.push(sdk_sys_lib)
+        extra.push("-syslibroot")
+        extra.push(sdk)
+    if file_exists("/opt/homebrew/lib") and not lib_paths_seen.has("/opt/homebrew/lib"):
+        lib_paths_seen["/opt/homebrew/lib"] = true
+        lib_paths.push("/opt/homebrew/lib")
+    var libs: [text] = []
+    var libs_seen: {text: bool} = {}
+    var has_system = false
+    for lib in raw_libs:
+        val clean_lib = if lib.starts_with("-l"): lib.substring(2) else: lib
+        if clean_lib == "System" or clean_lib == "c" or clean_lib == "m" or clean_lib == "pthread" or clean_lib == "dl":
+            if not has_system:
+                has_system = true
+                libs_seen["System"] = true
+                libs.push("System")
+        elif clean_lib != "" and not libs_seen.has(clean_lib):
+            libs_seen[clean_lib] = true
+            libs.push(clean_lib)
+    if not has_system:
+        libs.push("System")
+    val host_ver = _darwin_host_os_version()
+    extra.push("-platform_version")
+    extra.push("macos")
+    extra.push(host_ver)
+    extra.push(host_ver)
+    val final_sign_id = if sign_id != "": sign_id else: _darwin_signing_identifier_for_output(output)
+    extra.push("--macho-signing-identifier")
+    extra.push(final_sign_id)
+    adapted.libraries = libs
+    adapted.library_paths = lib_paths
+    adapted.extra_flags = extra
+    adapted
+
+fn _internal_macho_self_tool_path() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "" and not env_bin.ends_with(".spl") and file_exists(env_bin):
+        val abs_env = rt_path_absolute(env_bin) ?? env_bin
+        if abs_env != "" and file_exists(abs_env):
+            return abs_env
+        return env_bin
+    val args = get_args()
+    if args.len() > 0 and args[0] != "" and not args[0].ends_with(".spl") and file_exists(args[0]):
+        val abs_arg = rt_path_absolute(args[0]) ?? args[0]
+        if abs_arg != "" and file_exists(abs_arg):
+            return abs_arg
+        return args[0]
+    "ld"
+
+pub fn internal_link_macho_native(os: text, arch: text, config: NativeLinkConfig,
+        object_files: [text], output: text) -> Result<text, text>:
+    @when(os = "macos" or feature = "macho"):
+    if native_tool_strict_requested_v1(): return Err("managed native admission requires the admitted external hosted linker")
+    val host = host_os()
+    val selected_arch = if arch == "arm64": "aarch64" elif arch == "amd64": "x86_64" else: arch
+    val actual_arch = if host_arch() == "arm64": "aarch64" elif host_arch() == "amd64": "x86_64" else: host_arch()
+    if (os != "macos" and os != "darwin") or (host != "macos" and host != "darwin") or selected_arch != actual_arch:
+        return Err("internal engine: unsupported Mach-O cross-host link")
+    val effective_config = _adapt_darwin_host_macho_config(config, output)
+    # Finish pure configuration checks before runtime discovery or input reads.
+    val plan = native_macho_plan_v1(selected_arch, effective_config, output)?
+    val config = effective_config
+    if config.runtime_bundle != "" and config.runtime_bundle != "auto" and not native_runtime_bundle_is_known(config.runtime_bundle):
+        return Err("internal engine: unsupported runtime bundle '{config.runtime_bundle}'")
+    val selection_error = native_runtime_provider_selection_error_for_config(config)
+    if selection_error != "": return Err("internal engine: {selection_error}")
+    var runtime_dir = config.runtime_path
+    if runtime_dir == "": runtime_dir = find_runtime_lib_dir()
+    val runtime_archives = native_runtime_archive_inputs(runtime_dir, config.runtime_bundle)
+    val linked_output = native_macho_link_files_v1(plan, object_files, runtime_archives, output)?
+    val darwin_tool_error = link_status_text(
+        "darwin-link-tool-identity-internal",
+        publish_darwin_link_tool_identity(_internal_macho_self_tool_path()))
+    if darwin_tool_error != "":
+        return Err(link_error_detail("darwin-link-tool-identity-internal", darwin_tool_error))
+    eprint("[linker] engine=internal:macho output={linked_output}")
+    Ok(linked_output)
+    @else:
+    Err(MACHO_NOT_BUILT_ERROR)
+    @end
+
+fn internal_link_native(os: text, arch: text, config: NativeLinkConfig,
+        object_files: [text], output: text) -> Result<text, text>:
+    """Link `object_files` with the internal ELF engine (`internal:elf`, lane
+    A7 `elf_static_link.elf_link`) for SIMPLE_LINKER=internal.
+
+    Design (doc/03_plan/compiler/linker/mold_mdsocpp_linker_plan_2026-09-18.md
+    §1/§11): never a silent fallback to an external linker -- anything the
+    engine cannot do returns a named "internal engine: unsupported ..." (or
+    other classified) error instead. This is the single internal-ELF-link
+    implementation, called both from `link_native_unix` above and from
+    `link_engine_external.link_request_internal` (through this facade), so
+    there is exactly one place that owns the CRT-discovery/elf_link/write/
+    chmod sequence."""
+    val operations = elf_builtin_file_operations_v1()?
+    val linked = _internal_link_native_with_operations_impl(os, arch, config, object_files, output, operations, true)?
+    eprint("[linker] engine=internal:elf output={linked}")
+    Ok(linked)
+
+fn internal_link_native_with_operations(os: text, arch: text, config: NativeLinkConfig,
+        object_files: [text], output: text, operations: ElfSealedOperationsV1) -> Result<text, text>:
+    _internal_link_native_with_operations_impl(os, arch, config, object_files, output, operations, false)
+
+fn _internal_link_native_with_operations_impl(os: text, arch: text, config: NativeLinkConfig,
+        object_files: [text], output: text, operations: ElfSealedOperationsV1, use_process_cache: bool) -> Result<text, text>:
+    if not operations.has_byte_source(): return Err("internal engine: ELF byte-source operation is not bound")
+    var source = _InternalElfByteInputs(operations: operations, cache: {}, use_process_cache: use_process_cache)
+    val sysroot = internal_elf_sysroot(config.extra_flags)?
+    if sysroot != "" and os != "freebsd":
+        return Err("internal engine: unsupported --sysroot for hosted ELF OS '{os}'")
+    val hosted = internal_elf_hosted_target_sysroot_v1(os, arch, host_os(), host_arch(), sysroot)?
+    var before: [text] = []
+    var after: [text] = []
+    var system_shared: [text] = []
+    var system_archives: [text] = []
+    var system_paths: [text] = []
+    var interpreter = ""
+    var optional_system_math = ""
+    if os == "freebsd":
+        val selected = freebsd_hosted_inputs(sysroot, config.pie)?
+        before = selected.before
+        after = selected.after
+        system_shared = selected.shared
+        system_archives = selected.archives
+        system_paths = selected.library_paths
+        interpreter = selected.interpreter
+    else:
+        val crt = find_crt_files(config.pie, false)
+        if crt.crt1 == "" or crt.crti == "" or crt.crtn == "":
+            return Err("internal engine: unsupported host (no host crt1/crti/crtn objects found)")
+        if crt.dynamic_linker == "":
+            return Err("internal engine: unsupported host (no host dynamic linker found)")
+        val libdir = path_dirname(crt.crt1)
+        val libc = "{libdir}/libc.so.6"
+        if not file_exists(libc):
+            return Err("internal engine: unsupported host (no {libc} found)")
+        val crt_inputs = internal_elf_hosted_linux_crt_inputs_v1(crt)
+        before = crt_inputs.before
+        after = crt_inputs.after
+        system_shared = [libc]
+        # The CRT directory is target-qualified already. libm.so may be a
+        # linker script; the actual DSO is libm.so.6 for the admitted glibc ABI.
+        # The internal engine opens it only if live undefined symbols need it.
+        if os == "linux":
+            val math = "{libdir}/libm.so.6"
+            if file_exists(math): optional_system_math = math
+        interpreter = crt.dynamic_linker
+        system_paths = crt.lib_dirs
+        var sys_paths_seen: {text: bool} = {}
+        for sp in system_paths:
+            sys_paths_seen[sp] = true
+        if not sys_paths_seen.has(libdir):
+            sys_paths_seen[libdir] = true
+            system_paths.push(libdir)
+        val nonshared = "{libdir}/libc_nonshared.a"
+        if file_exists(nonshared): system_archives.push(nonshared)
+        for directory in hosted.lib_dirs:
+            if not sys_paths_seen.has(directory):
+                sys_paths_seen[directory] = true
+                system_paths.push(directory)
+    elf_link_trace("inputs: read start")
+    # Inputs stay packed `[u8]` all the way into the engine. Widening them per
+    # byte to `[i64]` cost 8x the input size and OOM-killed full-CLI links.
+    var objects: [[u8]] = []
+    var archives: [[u8]] = []
+    for path in before: objects.push(source.read(path)?)
+    for path in object_files:
+        val bytes = source.read(path)?
+        if internal_coff_is_archive(bytes):
+            archives.push(bytes)
+        else:
+            objects.push(bytes)
+    for path in after: objects.push(source.read(path)?)
+    for path in system_archives: archives.push(source.read(path)?)
+    var runtime_dir = config.runtime_path
+    if runtime_dir == "": runtime_dir = find_runtime_lib_dir()
+    for path in native_runtime_archive_inputs(runtime_dir, config.runtime_bundle):
+        val loaded = source.library_path(path)?
+        if loaded.kind != 1:
+            return Err("internal engine: runtime library '{path}' is not an ar archive")
+        archives.push(loaded.bytes)
+    var library_paths: [text] = []
+    var lib_paths_seen: {text: bool} = {}
+    for directory in config.library_paths:
+        library_paths.push(directory)
+        lib_paths_seen[directory] = true
+    for directory in system_paths:
+        if not lib_paths_seen.has(directory):
+            lib_paths_seen[directory] = true
+            library_paths.push(directory)
+    var shared: [[u8]] = []
+    var shared_names: [text] = []
+    for path in system_shared:
+        shared.push(source.read(path)?)
+        shared_names.push(internal_elf_library_needed_name(path, path))
+    for library in config.libraries:
+        val loaded = source.library(library, library_paths)?
+        val path = loaded.path
+        if loaded.kind == 1:
+            archives.push(loaded.bytes)
+        elif loaded.kind == 2:
+            shared = shared.push(loaded.bytes)
+            shared_names = shared_names.push(
+                internal_elf_library_needed_name(library, path))
+        else:
+            return Err("internal engine: ELF library '{path}' is neither an ar archive nor an ET_DYN object")
+    elf_link_trace("inputs: read done")
+    val target_arch = hosted.reloc
+    var mode = ELF_LINK_DYNAMIC_EXEC
+    if config.pie:
+        mode = ELF_LINK_DYNAMIC_PIE
+    val runpath = internal_elf_runpath(config.extra_flags)?
+    val hash_style = internal_elf_hash_style(config.extra_flags)?
+    val as_needed = internal_elf_as_needed(config.extra_flags)?
+    val gc_sections = internal_elf_gc_sections(config.extra_flags)?
+    val request = ElfLinkRequest(objects: objects, archives: archives, shared: shared,
+        entry: "_start", target: target_arch, mode: mode, interp: interpreter,
+        shared_names: shared_names, optional_system_math: optional_system_math,
+        runpath: runpath, bind_now: internal_elf_bind_now(config.extra_flags),
+        hash_style: hash_style, as_needed: as_needed, gc_sections: gc_sections,
+        allow_multiple_definitions: internal_elf_allow_multiple_definitions(config.extra_flags))
+    val linked = elf_link_with_operations(request,
+        config.strip_output or internal_elf_strip_all(config.extra_flags),
+        config.retained_symbols, operations)
+    if linked.is_err():
+        return Err("internal engine: {linked.unwrap_err()}")
+    var image = linked.unwrap().image
+    if os == "freebsd": image = freebsd_brand_image(image)?
+    elf_link_trace("publish start")
+    if not native_image_publish(output, image, true):
+        return Err("internal engine: could not publish executable {output}")
+    Ok(output)
+
+# Build self-contained binary when given SMF inputs
+fn link_smf_bundle(smf_inputs: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    native_link_output_v1(link_smf_bundle_with_engine(smf_inputs, output, config))
+
+fn link_smf_bundle_with_engine(smf_inputs: [text], output: text, config: NativeLinkConfig) -> Result<NativeLinkSuccessV1, text>:
+    if smf_inputs.len() == 0:
+        return Err("No SMF inputs")
+
+    val verbose = config.verbose
+    val prefer_backend = detect_preferred_backend(config.extra_flags)
+    val provider = create_default_provider(verbose, prefer_backend)
+    val strict_preference = prefer_backend != nil and prefer_backend != ""
+
+    # Create shared ObjTaker for extraction/instantiation across all inputs
+    var obj_taker = objtaker_with_defaults()
+
+    # Support multiple SMF inputs
+    if smf_inputs.len() > 1 or smf_inputs[0].ends_with(".lsm"):
+        # Multi-SMF or .lsm library mode
+        val tmp_dir_result = create_temp_dir()
+        if tmp_dir_result.is_err():
+            return Err("Failed to create temp dir for SMF objects: {tmp_dir_result.unwrap_err()}")
+        val tmp_dir = tmp_dir_result.unwrap()
+
+        var objs: [text] = []
+
+        for path in smf_inputs:
+            if path.ends_with(".lsm"):
+                # .lsm library: extract objects and link
+                val add_res = provider.add_library(path)
+                if add_res.is_err():
+                    cleanup_temp_dir(tmp_dir)
+                    return Err(add_res.unwrap_err())
+
+                val modules = provider.list_modules()
+                for m in modules:
+                    val obj_res = provider.get_object(m)
+                    if obj_res.is_ok():
+                        val obj_bytes = obj_res.unwrap()
+                        val safe = m.replace("/", "_")
+                        val obj_path = "{tmp_dir}/{safe}.o"
+                        if write_bytes_to_file(obj_path, obj_bytes):
+                            objs.push(obj_path)
+                        continue
+
+                    val code_res = provider.get_exported_code(m)
+                    if code_res.is_err():
+                        if strict_preference:
+                            cleanup_temp_dir(tmp_dir)
+                            return Err(code_res.unwrap_err())
+                        if verbose:
+                            print "[linker-wrapper] missing object for {m}: {code_res.unwrap_err()}"
+                        continue
+                    val obj_paths = materialize_code_units(code_res.unwrap(), tmp_dir, verbose)
+                    for p in obj_paths:
+                        objs.push(p)
+            else:
+                # Single SMF file: try ObjectProvider extraction
+                val obj_res = provider.get_object(path)
+                if obj_res.is_ok():
+                    val safe = path.replace("/", "_").replace(".smf", "")
+                    val obj_path = "{tmp_dir}/{safe}.o"
+                    if write_bytes_to_file(obj_path, obj_res.unwrap()):
+                        objs.push(obj_path)
+                    continue
+
+                val code_res = provider.get_exported_code(path)
+                if code_res.is_ok():
+                    val code_objs = materialize_code_units(code_res.unwrap(), tmp_dir, verbose)
+                    for p in code_objs:
+                        objs.push(p)
+                elif strict_preference:
+                    cleanup_temp_dir(tmp_dir)
+                    return Err(code_res.unwrap_err())
+
+        if objs.len() == 0:
+            cleanup_temp_dir(tmp_dir)
+            return Err("No object data available in SMF inputs")
+
+        val link_res = link_native_unix_with_engine(objs, output, config)
+        cleanup_temp_dir(tmp_dir)
+        return link_res
+
+    # Single SMF file path
+    val path = smf_inputs[0]
+
+    # Try to convert single SMF to object via ObjectProvider
+    val obj_result = provider.get_object(path)
+    if obj_result.is_ok():
+        val tmp_dir_result = create_temp_dir()
+        if tmp_dir_result.is_err():
+            return Err("Failed to create temp dir for SMF objects: {tmp_dir_result.unwrap_err()}")
+        val tmp_dir = tmp_dir_result.unwrap()
+        val obj_path = "{tmp_dir}/input.o"
+        val write_ok = write_bytes_to_file(obj_path, obj_result.unwrap())
+        if not write_ok:
+            cleanup_temp_dir(tmp_dir)
+            return Err("Failed to write object from SMF")
+        val link_res = link_native_unix_with_engine([obj_path], output, config)
+        cleanup_temp_dir(tmp_dir)
+        return link_res
+
+    # Fallback: generate objects from exported code
+    val code_result = provider.get_exported_code(path)
+    if code_result.is_ok():
+        val tmp_dir_result = create_temp_dir()
+        if tmp_dir_result.is_err():
+            return Err("Failed to create temp dir for SMF code: {tmp_dir_result.unwrap_err()}")
+        val tmp_dir = tmp_dir_result.unwrap()
+        val obj_paths = materialize_code_units(code_result.unwrap(), tmp_dir, verbose)
+        if obj_paths.len() > 0:
+            val link_res = link_native_unix_with_engine(obj_paths, output, config)
+            cleanup_temp_dir(tmp_dir)
+            return link_res
+        cleanup_temp_dir(tmp_dir)
+    elif strict_preference:
+        return Err(code_result.unwrap_err())
+
+    # Fallback: self-contained binary
+    val data = file_read_bytes(path)
+    if data.len() == 0:
+        return Err("Failed to read SMF data from {path}")
+
+    val sc_config = SelfContainedConfig(
+        runtime_binary: config.runtime_path,
+        verbose: config.verbose,
+        strip: false
+    )
+    native_link_success_v1(link_to_self_contained(data, output, sc_config), "self-contained")
+
+fn create_default_provider(verbose: bool, prefer_backend: text) -> ObjectProvider:
+    ObjectProvider.new(ObjectProviderConfig(
+        search_paths: ["/usr/lib/simple", "/usr/local/lib/simple"],
+        libraries: [],
+        enable_cache: true,
+        verbose: verbose,
+        prefer_backend: prefer_backend
+    ))
+
+fn materialize_code_units(units: [ObjectCodeUnit], tmp_dir: text, verbose: bool) -> [text]:
+    """Convert exported code units into temporary .o files."""
+    var paths: [text] = []
+    for code_unit in units:
+        val safe = code_unit.name.replace("/", "_")
+        val obj_path = "{tmp_dir}/{safe}.o"
+        val asm_res = assemble_code_units([code_unit], obj_path, verbose)
+        if asm_res.is_ok():
+            paths.push(obj_path)
+        elif verbose:
+            print "[linker-wrapper] failed to assemble {code_unit.name}: {asm_res.unwrap_err()}"
+    paths
+
+fn filter_smf_inputs(files: [text]) -> [text]:
+    var smfs: [text] = []
+    for f in files:
+        if f.ends_with(".smf") or f.ends_with(".lsm"):
+            smfs.push(f)
+    smfs
+
+fn _cc_fallback_runtime_lib_args(config: NativeLinkConfig) -> [text]:
+    """Runtime library link args for the cc fallback path.
+
+    The direct-linker path links -lsimple_compiler for runtime symbols
+    (rt_getpid, rt_cli_get_args, rt_platform_name, ...); the fallback must
+    stay complete too or entry closures referencing io_runtime externs fail
+    with undefined rt_* symbols. Prefer the static archive: the shared
+    library's dynamic export list is incomplete (e.g. rt_time_now_unix_micros
+    is absent) and static linking avoids an rpath into the build tree."""
+    var runtime_dir = config.runtime_path
+    if runtime_dir == "":
+        runtime_dir = find_runtime_lib_dir()
+    if runtime_dir == "" or runtime_dir == "none":
+        return []
+    val archives = native_runtime_archive_inputs(runtime_dir, config.runtime_bundle)
+    # PE/COFF (MSVC link.exe AND mingw ld/lld) has no `-rpath` concept -- it is
+    # an ELF/Mach-O runtime-search-path mechanism. Emitting it unconditionally
+    # here made this cc-fallback path a Windows-native-build landmine: any
+    # code path that reaches link_native_cc on a Windows host (e.g. via a
+    # wrong upstream OS detection routing a real Windows host into the
+    # "Unix-like" link_native_unix -> link_native_cc branch, see
+    # doc/08_tracking/bug/win_host_os_detector_disagreement_2026-09-14.md)
+    # turned "-rpath <dir>" into an extra positional cc argument, which
+    # link.exe/lld-link then treated as an input file: "<dir>.obj" not found
+    # (LNK1181). Gate on the same effective host-OS string every other
+    # Windows-vs-Unix branch in this file uses (host_os(), which the fixed
+    # detector now agrees with std.nogc_sync_mut.env.platform.detect_os()
+    # everywhere), so the emitted flag matches the linker this argv will
+    # actually be handed to.
+    val emit_rpath = not native_linking_os_is_windows(host_os())
+    native_runtime_archive_link_args(runtime_dir, config.runtime_bundle, archives, true, true, emit_rpath)
+
+fn native_linking_os_is_windows(os: text) -> bool:
+    """True for every Windows linker flavor this file recognizes (MSVC and
+    mingw), matching the `os` strings native_effective_link_os()/host_os()
+    produce -- "windows", "windows-msvc", "windows-mingw"."""
+    os == "windows" or os == "windows-msvc" or os == "windows-mingw"
+
+fn native_runtime_archive_link_args(runtime_dir: text, runtime_bundle: text,
+        archives: [text], cc_fallback: bool, rescan_core_pair: bool,
+        emit_rpath: bool) -> [text]:
+    """Render only validated runtime-provider arguments for the final command."""
+    if not archives.is_empty():
+        var selected: [text] = []
+        for archive in archives:
+            selected.push(archive)
+        # The admitted aggregate pair has references in both directions. A second
+        # scan of the first archive resolves members first requested while the
+        # native-all archive is scanned, without platform-specific group flags.
+        if rescan_core_pair and archives.len() == 2:
+            selected.push(archives[0])
+        if emit_rpath:
+            if cc_fallback:
+                selected.push("-Wl,-rpath," + runtime_dir)
+            else:
+                selected.push("-rpath")
+                selected.push(runtime_dir)
+        return selected
+    if runtime_bundle != "" and runtime_bundle != "auto":
+        return []
+    if cc_fallback:
+        var fallback: [text] = ["-L", runtime_dir, "-lsimple_compiler"]
+        if emit_rpath:
+            fallback.push("-Wl,-rpath," + runtime_dir)
+        return fallback
+    var fallback: [text] = ["-L", runtime_dir, "-lsimple_compiler"]
+    if emit_rpath:
+        fallback.push("-rpath")
+        fallback.push(runtime_dir)
+    fallback
+
+fn native_runtime_provider_selection_error(runtime_dir: text, runtime_bundle: text) -> text:
+    "runtime bundle '{runtime_bundle}' has no complete admitted provider set in '{runtime_dir}'"
+
+fn native_runtime_provider_selection_error_for(runtime_dir: text, runtime_bundle: text,
+        has_compiler: bool, has_backfill: bool, has_native_all: bool) -> text:
+    if runtime_bundle == "" or runtime_bundle == "auto":
+        return ""
+    if not native_runtime_bundle_is_known(runtime_bundle):
+        return "unknown runtime bundle '" + runtime_bundle + "'"
+    if runtime_dir == "":
+        return "runtime bundle '" + runtime_bundle + "' requires a discovered runtime directory"
+    if runtime_dir == "none":
+        return "runtime bundle '" + runtime_bundle + "' cannot use runtime path 'none'"
+    if native_runtime_archive_names(runtime_bundle, has_compiler, has_backfill, has_native_all).is_empty():
+        return native_runtime_provider_selection_error(runtime_dir, runtime_bundle)
+    # Explicit, not a bare tail expression: a bare `""` tail is the shape that
+    # reached a stage-2 native caller as `nil`.
+    return ""
+
+fn native_runtime_provider_selection_error_for_config(config: NativeLinkConfig) -> text:
+    native_runtime_provider_selection_error_for_config_platform(config, false)
+
+fn native_runtime_provider_selection_error_for_config_platform(
+        config: NativeLinkConfig, msvc: bool) -> text:
+    if native_tool_strict_requested_v1():
+        # LLVM owns generated runtime objects and marks this sentinel; it must
+        # not acquire a different archive provider from ambient directories.
+        if config.runtime_path == "none": return ""
+        val admitted_dir = env_get("SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH") ?? ""
+        if config.runtime_path != "" and config.runtime_path != admitted_dir:
+            return "runtime path differs from managed authority"
+        if config.runtime_bundle == "" or config.runtime_bundle == "auto":
+            return "managed runtime requires an explicit provider bundle"
+        var inputs = native_runtime_archive_inputs_for_platform(admitted_dir, config.runtime_bundle, msvc)
+        if msvc:
+            val selected = native_msvc_llvm_runtime_inputs(inputs, admitted_dir, config)
+            if selected.is_err(): return selected.unwrap_err()
+            inputs = selected.unwrap()
+        match native_runtime_strict_archives_v1(admitted_dir, inputs):
+            case Ok(_): return ""
+            case Err(reason): return reason
+    var runtime_dir = config.runtime_path
+    if runtime_dir == "":
+        runtime_dir = find_runtime_lib_dir()
+    val compiler_name = if msvc: "simple_compiler.lib" else: "libsimple_compiler.a"
+    val backfill_name = if msvc: "simple_compiler_backfill.lib" else: "libsimple_compiler_backfill.a"
+    val native_all_name = if msvc: "simple_native_all.lib" else: "libsimple_native_all.a"
+    native_runtime_provider_selection_error_for(
+        runtime_dir, config.runtime_bundle,
+        file_exists(runtime_dir + "/" + compiler_name),
+        file_exists(runtime_dir + "/" + backfill_name),
+        file_exists(runtime_dir + "/" + native_all_name)
+    )
+
+fn native_msvc_llvm_runtime_inputs(inputs: [text], runtime_dir: text,
+        config: NativeLinkConfig) -> Result<[text], text>:
+    native_msvc_llvm_all_inputs([], inputs, [], runtime_dir, config)
+
+fn native_msvc_llvm_all_inputs(configured: [text], objects: [text], runtime: [text],
+        runtime_dir: text, config: NativeLinkConfig) -> Result<[text], text>:
+    val inputs = objects + configured + runtime
+    if not native_all_input_present(inputs): return Ok(inputs)
+    # The LLVM link passes runtime_path "none" (it owns its runtime objects);
+    # the authority is then the directory holding the native_all archive it
+    # selected -- the producer's, or an owner=c derived one.
+    val configured_root = runtime_dir.replace("\\", "/")
+    val root = if configured_root == "" or configured_root == "none":
+        native_all_input_dir(inputs)
+    else:
+        configured_root
+    val target = if config.target_triple != "": config.target_triple else: _windows_link_arch(config) + "-pc-windows-msvc"
+    val selected = native_all_msvc_llvm_link_inputs(configured, objects, runtime,
+        target, root, file_exists(root + "/LLVM-C.lib"))?
+    if native_tool_strict_requested_v1():
+        val _admitted = native_runtime_strict_archives_v1(root, [selected[selected.len() - 1]])?
+    return Ok(selected)
+
+fn cc_fallback_object_args(object_files: [text]) -> [text]:
+    var args: [text] = []
+    for obj in object_files:
+        args.push(obj)
+    args
+
+fn native_msvc_runtime_libraries(configured: [text], selected: [text]) -> [text]:
+    """Append selected MSVC providers once, comparing normalized basenames."""
+    var result = configured
+    var seen: {text: bool} = {}
+    for existing in result:
+        val existing_normalized = existing.replace("\\", "/")
+        val existing_parts = existing_normalized.split("/")
+        seen[existing_parts[existing_parts.len() - 1].lower()] = true
+    for archive in selected:
+        val normalized = archive.replace("\\", "/")
+        val parts = normalized.split("/")
+        val name = parts[parts.len() - 1].lower()
+        if not seen.has(name):
+            seen[name] = true
+            result.push(archive)
+    result
+
+fn native_msvc_configured_libraries(existing: [text], configured: [text]) -> [text]:
+    """Preserve configured paths/case; append .lib only when truly absent."""
+    var values: [text] = []
+    for library in configured:
+        val value = if library.lower().ends_with(".lib"):
+            library
+        else:
+            library + ".lib"
+        values.push(value)
+    native_msvc_runtime_libraries(existing, values)
+
+fn native_msvc_runtime_selection(runtime_bundle: text, archives: [text]) -> [text]:
+    """Render MSVC providers without Unix archive rescans."""
+    if not archives.is_empty():
+        return native_runtime_archive_link_args(
+            "", runtime_bundle, archives, true, false, false)
+    if runtime_bundle == "" or runtime_bundle == "auto":
+        return ["simple_compiler.lib"]
+    []
+
+fn cc_fallback_extra_flags(extra_flags: [text]) -> [text]:
+    # NativeLinkConfig uses direct-linker rpath pairs because the normal Unix
+    # path invokes ld/lld itself. Preserve those rpaths when that path falls
+    # back to cc/clang instead of silently dropping them.
+    var result: [text] = []
+    var index = 0
+    while index < extra_flags.len():
+        val flag = extra_flags[index]
+        if flag == "-rpath" and index + 1 < extra_flags.len():
+            result = result.push("-Wl,-rpath," + extra_flags[index + 1])
+            index = index + 2
+        elif flag == "--build-id=sha1":
+            result = result.push("-Wl,--build-id=sha1")
+            index = index + 1
+        elif flag == "-z" and index + 1 < extra_flags.len() and extra_flags[index + 1] == "start-stop-gc":
+            result = result.push("-Wl,-z,start-stop-gc")
+            index = index + 2
+        else:
+            result = result.push(flag)
+            index = index + 1
+    result
+
+fn hosted_cross_cc_required(target: text, os: text, arch: text) -> bool:
+    val plan = hosted_c_compiler_plan(target, os, arch)
+    plan.requires_cross and plan.supported
+
+fn darwin_link_tool_basename(command: text) -> text:
+    val parts = command.split("/")
+    if parts.len() == 0: return command
+    parts[parts.len() - 1]
+
+pub fn darwin_link_tool_env_name(command: text) -> text:
+    """Name of the env var that pins the absolute path of this link tool.
+
+    Empty for a command this lane does not pin, which simply means the pinned
+    step is skipped and resolution continues with xcrun."""
+    val base = darwin_link_tool_basename(command)
+    if base == "ld" or base == "ld64": return "SIMPLE_DARWIN_LD"
+    if base == "cc" or base == "clang" or base == "gcc": return "SIMPLE_DARWIN_CLANG"
+    if base == "c++" or base == "clang++" or base == "g++": return "SIMPLE_DARWIN_CLANG"
+    ""
+
+pub fn darwin_link_tool_xcrun_name(command: text) -> text:
+    """Canonical Xcode tool name to hand to `xcrun --find`, or "" if unknown."""
+    val base = darwin_link_tool_basename(command)
+    if base == "ld" or base == "ld64": return "ld"
+    if base == "cc" or base == "clang" or base == "gcc": return "clang"
+    if base == "c++" or base == "clang++" or base == "g++": return "clang++"
+    ""
+
+pub fn darwin_link_tool_trail(command: text) -> text:
+    """The diagnostic trail: every resolution step that was attempted and failed.
+
+    Deliberately a plain `text` return, not the second half of a tuple. The
+    first version of this code returned `(resolved, trail)` and the stage-2
+    NATIVE binary turned the whole error payload into `nil`
+    (`LLVM native linking failed: Linking failed: nil`, measured 2026-09-13),
+    so the trail this exists to carry never reached the log. Filed as
+    doc/08_tracking/bug/native_tuple_return_of_texts_yields_nil_2026-09-13.md;
+    until that is fixed, nothing on this path returns a tuple."""
+    var tried = "path=" + command + "(absent)"
+    val env_name = darwin_link_tool_env_name(command)
+    if env_name != "":
+        val pinned = env_get(env_name) ?? ""
+        if pinned == "":
+            tried = tried + " " + env_name + "(unset)"
+        else:
+            tried = tried + " " + env_name + "=" + pinned + "(absent)"
+    val xcrun_name = darwin_link_tool_xcrun_name(command)
+    if xcrun_name != "":
+        if file_exists("/usr/bin/xcrun"):
+            tried = tried + " xcrun --find " + xcrun_name + "(failed)"
+        else:
+            tried = tried + " /usr/bin/xcrun(absent)"
+    tried + " which " + command + "(failed)"
+
+pub fn darwin_resolve_link_tool(command: text) -> text:
+    """Resolve a darwin link tool to an absolute path, or "" if nothing worked.
+
+    Order is deliberate and PATH-independence is the point. Until 2026-09-12
+    this was `/usr/bin/which <command>` and nothing else, so the whole native
+    link depended on the PATH the child happened to inherit, and a failure
+    produced the single opaque token `darwin-link-tool-unresolved` with no
+    statement of what had been attempted. Stage 2 sanity died exactly there --
+    and the sanity child's env dump (added the same day) then showed a FULL
+    PATH including /usr/bin, so PATH was never the problem: `which` itself does
+    not answer from inside the stage-2 native binary.
+
+      1. an absolute/relative path that already exists -- no subprocess at all;
+      2. the path pinned by the bootstrap lane at admission time
+         (SIMPLE_DARWIN_CLANG / SIMPLE_DARWIN_LD, resolved once with
+         `xcrun --find` and forwarded through the explicit env allowlist).
+         This step also needs no subprocess, which is why it is the one that
+         has to work when spawning does not;
+      3. `/usr/bin/xcrun --find <tool>` -- absolute interpreter, the documented
+         Xcode/CLT locator, which does not consult PATH for the tool;
+      4. `/usr/bin/which` LAST, only as a legacy fallback."""
+    if file_exists(command): return command
+    val env_name = darwin_link_tool_env_name(command)
+    if env_name != "":
+        val pinned = env_get(env_name) ?? ""
+        if pinned != "" and file_exists(pinned): return pinned
+    val xcrun_name = darwin_link_tool_xcrun_name(command)
+    if xcrun_name != "" and file_exists("/usr/bin/xcrun"):
+        val (xcrun_out, _, xcrun_code) = process_run("/usr/bin/xcrun", ["--find", xcrun_name])
+        val xcrun_path = xcrun_out.trim().split("\n")[0]
+        if xcrun_code == 0 and xcrun_path != "" and file_exists(xcrun_path):
+            return xcrun_path
+    val (stdout, _, code) = process_run("/usr/bin/which", [command])
+    val resolved = stdout.trim().split("\n")[0]
+    if code == 0 and resolved != "" and file_exists(resolved): return resolved
+    ""
+
+pub fn darwin_link_tool_unresolved_error(command: text) -> text:
+    """The error a caller returns when resolution failed, naming what was tried.
+
+    Also PRINTS the same line, because a returned error string is only as good
+    as the machinery that carries it: the first version of this fix returned a
+    perfectly-formed message that the caller logged as `nil`. A print cannot be
+    laundered by a return-value defect."""
+    val path_value = env_get("PATH") ?? ""
+    # Literal line FIRST, then every value BARE on its own line. Measured
+    # 2026-09-13 on the rejected macOS Stage 2 binary: the previous single
+    # `print "[linker-wrapper] {message}"` emitted an EMPTY line, because an
+    # interpolation carrying a nil collapses in full -- so the tag itself
+    # disappeared and greps for `[linker-wrapper]` concluded the print had
+    # never run. Same reasoning as `_collect_failure` in
+    # driver_aot_native_output.spl.
+    print "[linker-wrapper] darwin-link-tool-unresolved -- command, trail and PATH follow"
+    print command
+    print darwin_link_tool_trail(command)
+    print path_value
+    val message = "darwin-link-tool-unresolved: command=" + command +
+        " tried=[" + darwin_link_tool_trail(command) + "] PATH=" + path_value
+    message
+
+fn publish_darwin_link_tool_identity(tool_path: text) -> text:
+    val os = host_os()
+    if os != "macos" and os != "darwin": return ""
+    val resolved = darwin_resolve_link_tool(tool_path)
+    if resolved == "": return darwin_link_tool_unresolved_error(tool_path)
+    val artifact = file_hash_sha256_or_shell(resolved)
+    if artifact.len() != 64: return "darwin-link-tool-digest-failed"
+    val behavior = sha256_text(
+        "simple-darwin-link-tool-behavior-v1|artifact=64:" + artifact +
+        "|policy=darwin-dead-strip-v1"
+    )
+    val identity = sha256_text(
+        "simple-darwin-link-tool-identity-v1|artifact=64:" + artifact +
+        "|behavior=64:" + behavior
+    )
+    val configured_cache_root = env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""
+    val cache_root = if configured_cache_root == "":
+        "build/native_cache"
+    else:
+        configured_cache_root
+    if not dir_create_all(cache_root):
+        return "darwin-link-tool-identity-write-failed"
+    if not file_atomic_write(
+        cache_root + "/native_link_tool_identity.receipt",
+        "simple-darwin-link-tool-identity-v1\npath=" + resolved +
+        "\nartifact=" + artifact + "\nbehavior=" + behavior +
+        "\nidentity=" + identity + "\npolicy=darwin-dead-strip-v1\n"
+    ):
+        return "darwin-link-tool-identity-write-failed"
+    # Explicit, not a bare tail expression — see native_runtime_provider_selection_error_for.
+    return ""
+
+pub fn native_direct_platform_flags(os: text, linker_type: text, strip_output: bool = false) -> [text]:
+    if os == "linux" or os == "freebsd":
+        var flags: [text] = ["--eh-frame-hdr", "--build-id", "--hash-style=gnu",
+            "-z", "relro", "-z", "now", "--gc-sections"]
+        if linker_type == "mold" or linker_type == "lld": flags.push("--icf=all")
+        elif linker_type == "gold": flags.push("--icf=safe")
+        if strip_output: flags.push("--strip-all")
+        return flags
+    if os == "macos" or os == "darwin":
+        var flags: [text] = ["-dead_strip"]
+        if strip_output:
+            flags.push("-S")
+            flags.push("-x")
+        return flags
+    []
+
+pub fn darwin_sdk_path() -> text:
+    """The macOS SDK to link against, or "" when none can be resolved.
+
+    `xcrun --find clang` prefers the Xcode toolchain, whose DEFAULT SDK can be
+    absent on a host whose active developer dir is CommandLineTools — that clang
+    then fails the link with `ld: library 'System' not found`, which reads like a
+    missing library and is really a missing sysroot. Measured 2026-09-13 on this
+    host: bare `clang t.c -lSystem` fails, the same clang with `-isysroot
+    $(xcrun --show-sdk-path)` succeeds. SDKROOT wins when set, so a caller can
+    still pin a different SDK.
+    See doc/08_tracking/bug/stage2_sanity_darwin_link_passes_lc_2026-09-13.md."""
+    val pinned = env_get("SDKROOT") ?? ""
+    if pinned != "" and file_exists(pinned): return pinned
+    if not file_exists("/usr/bin/xcrun"): return ""
+    val (out, _, code) = process_run("/usr/bin/xcrun", ["--show-sdk-path"])
+    if code != 0: return ""
+    val path = out.trim().split("\n")[0]
+    if path != "" and file_exists(path): return path
+    ""
+
+pub fn native_cc_platform_flags(os: text, strip_output: bool = false) -> [text]:
+    if os == "macos" or os == "darwin" or os == "Darwin":
+        var flags: [text] = ["-Wl,-dead_strip"]
+        val sdk = darwin_sdk_path()
+        if sdk != "":
+            flags.push("-isysroot")
+            flags.push(sdk)
+        if strip_output: flags.push("-Wl,-S,-x")
+        return flags
+    if os == "linux" or os == "Linux" or os == "freebsd" or os == "FreeBSD":
+        var flags: [text] = ["-Wl,-z,relro", "-Wl,-z,now", "-Wl,--gc-sections"]
+        if strip_output: flags.push("-Wl,--strip-all")
+        return flags
+    []
+
+pub fn native_cc_icf_safe_supported(linker_selector: text, hosted_cross: bool) -> bool:
+    """Whether the cc-selected ELF linker accepts `--icf=safe`.
+
+    An empty selector uses this path's native-host LLD default.  Managed tool
+    authority instead returns an absolute `-fuse-ld=<path>` selector, so test
+    the selected engine rather than comparing the whole flag with the named
+    `-fuse-ld=bfd` spelling.  GNU BFD rejects every ICF option.
+    """
+    if hosted_cross: return false
+    if linker_selector == "": return true
+    val selected = linker_selector.lower().replace("\\", "/")
+    val linker_path = if selected.starts_with("-fuse-ld="): selected[9:] else: selected
+    val parts = linker_path.split("/")
+    if parts.len() == 0: return false
+    var executable = parts[parts.len() - 1]
+    if executable.ends_with(".exe"): executable = executable[0:executable.len() - 4]
+    if executable == "lld-link" or executable.starts_with("lld-link-") or
+            executable == "lld-coff" or executable.starts_with("lld-coff-"):
+        return false
+    executable == "lld" or executable == "ld.lld" or
+        executable.starts_with("lld-") or executable.starts_with("ld.lld-") or
+        executable == "mold" or executable.starts_with("mold-") or
+        executable == "gold" or executable == "ld.gold" or executable.starts_with("ld.gold-")
+
+fn cc_requested_fuse_ld_flag(os_name: text, hosted_cross: bool) -> Result<text, text>:
+    """Resolve SIMPLE_LINKER into a -fuse-ld= flag for the cc fallback path.
+
+    Returns Ok("") when SIMPLE_LINKER is unset, which means "leave this arm's
+    existing behaviour alone". Alias resolution is delegated to
+    find_requested_linker so the accepted names (mold / lld / ld.lld /
+    lld-link / ld / gnu / bfd) stay defined in exactly one place; an
+    unsupported or unfindable value propagates its Err here just as it does on
+    the direct path.
+
+    Two arms cannot honour the request and say so instead of emitting a flag
+    that would do nothing or the wrong thing:
+      - macOS/darwin links with ld64. mold dropped Mach-O support and LLD's
+        Mach-O port is a different driver; -fuse-ld= here would either be
+        ignored or select a linker that cannot produce a Mach-O image.
+      - A hosted CROSS link runs the cross driver, but find_requested_linker
+        resolves HOST binaries (which mold / which ld.lld), so honouring the
+        request would point the cross driver at a host-native linker."""
+    if native_tool_strict_requested_v1():
+        val path = native_tool_strict_resolve_v1("linker")?
+        return managed_native_linker_selector_v1(host_os(), path)
+    val requested = requested_linker_override()
+    if requested == "":
+        return Ok("")
+    if os_name == "macos" or os_name == "darwin":
+        if requested == "ld":
+            return Ok("")
+        return Err("SIMPLE_LINKER={requested} is not supported on the macOS cc link path (ld64 has no -fuse-ld= equivalent for mold/lld); unset SIMPLE_LINKER or use the direct linker path")
+    if hosted_cross:
+        return Err("SIMPLE_LINKER={requested} is not supported for hosted cross links: the alias resolves a host linker, which the cross compiler driver cannot use")
+    val resolved = find_requested_linker(requested)
+    if resolved.is_err():
+        return Err(resolved.unwrap_err())
+    val resolved_path = resolved.unwrap()
+    Ok("-fuse-ld=" + linker_fuse_ld_name(linker_type_for_path(resolved_path)))
+
+fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    if native_tool_strict_requested_v1():
+        if not managed_native_cc_link_host_admitted_v1(host_os()):
+            return Err("managed native C-driver linking is admitted only for Linux, Windows and macOS")
+        val argument_error = managed_native_extra_args_error_v1(config.extra_flags)
+        if argument_error != "": return Err(argument_error)
+        val path_argument_error = managed_native_input_args_error_v1(object_files + [output] + config.library_paths + config.libraries)
+        if path_argument_error != "": return Err(path_argument_error)
+    # SimpleOS targets must NEVER reach this function. SimpleOS has no
+    # fork/exec, so subprocess cc is unavailable — in-process LLD is the
+    # only supported path. Reaching here means find_linker() or
+    # find_crt_files() failed upstream; surface a hard error rather than
+    # silently shelling out (which would ENOSYS on the guest).
+    if is_simpleos_target():
+        print "[linker-wrapper] ERROR: CC fallback path reached on SimpleOS target."
+        print "[linker-wrapper] This usually means find_linker() or find_crt_files() failed."
+        print "[linker-wrapper] SimpleOS builds must use in-process LLD — subprocess cc is unavailable."
+        return Err("SimpleOS target: cc subprocess fallback unsupported (check sysroot + CRT files)")
+    # Fallback: use cc (gcc/clang) for linking.
+    # Avoid structured logging here: stage1-generated compilers can crash in
+    # the log backend before the fallback command is assembled.
+    if object_files.len() == 0:
+        return Err("cc fallback requires at least one object file")
+
+    val provider_error = link_status_text(
+        "cc-native-runtime-provider-selection",
+        native_runtime_provider_selection_error_for_config(config))
+    if provider_error != "":
+        print "[linker-wrapper] cc-native-runtime-provider-selection failed: {provider_error}"
+        return Err(link_error_detail("cc-native-runtime-provider-selection", provider_error))
+
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if config.target_triple != "": config.target_triple else: env_target
+    val os_name = host_os()
+    val arch_name = host_arch()
+    # Platform flags and libraries belong to the link TARGET, not to the host
+    # running the compiler driver.  A Linux -> MinGW link previously inherited
+    # ELF-only -Wl,-z,relro/-z,now and Linux support libraries, reaching
+    # x86_64-w64-mingw32-ld as an invalid bare `-z` option.
+    val link_os = native_effective_link_os(os_name, target, config.linker_abi)
+    val compiler_plan = hosted_c_compiler_plan(target, os_name, arch_name)
+    if not compiler_plan.supported:
+        return Err("hosted C target '" + target + "' is unsupported on '" + arch_name + "-" + os_name + "'")
+    val hosted_cross = compiler_plan.requires_cross
+    # Resolve the SIMPLE_LINKER preference before any arm builds its argv, so
+    # an unsupported value fails the link on every platform arm rather than
+    # only on the ones that can act on it.
+    val fuse_ld_result = cc_requested_fuse_ld_flag(os_name, hosted_cross)
+    if fuse_ld_result.is_err():
+        print "[linker-wrapper] cc-fuse-ld-selection failed: {fuse_ld_result.unwrap_err()}"
+        return Err(link_error_detail("cc-fuse-ld-selection", fuse_ld_result.unwrap_err()))
+    val requested_fuse_ld = fuse_ld_result.unwrap()
+    var cc: text = ""
+    if native_tool_strict_requested_v1():
+        cc = native_tool_strict_resolve_v1("cc")?
+    else:
+        cc = env_get("SIMPLE_CC") ?? ""
+        # Clang-only policy (CLAUDE.md: Never use GCC). An explicit SIMPLE_CC
+        # that resolves to GCC is refused, never linked through collect2.
+        if cc != "" and not hosted_cross and os_name != "windows":
+            cc = match c_driver_admit_v1(cc):
+                case Ok(v): v
+                case Err(e): return Err(link_error_detail("cc-clang-only", e))
+    if native_tool_strict_requested_v1() and not cc.lower().contains("clang"):
+        return Err("managed C-driver linking requires admitted clang with an absolute linker path")
+    if cc == "" and not native_tool_strict_requested_v1() and config.cc_hint != "":
+        cc = config.cc_hint
+    if cc == "":
+        if hosted_cross:
+            cc = find_c_compiler_for_target(target)
+            if cc == "":
+                return Err("required cross C compiler '" + compiler_plan.command + "' was not found")
+        else:
+            # Never bare `cc`: on Ubuntu it is gcc-13 and the link runs through
+            # collect2. find_c_compiler() yields clang or "" with the refusal printed.
+            cc = find_c_compiler()
+            if cc == "":
+                return Err(link_error_detail("cc-clang-only", "no clang C driver for the hosted native link (clang-only toolchain; gcc and bare cc are never used). Source scripts/setup/llvm-toolchain-env.shs or set SIMPLE_CC=clang-23"))
+    if link_os == "windows-mingw" and not cc.lower().contains("clang"):
+        return Err("Windows GNU native links require clang or clang-cl; selected compiler was '" + cc + "'")
+    if os_name == "macos" or os_name == "darwin":
+        val cc_requested = cc
+        cc = darwin_resolve_link_tool(cc_requested)
+        if cc == "":
+            return Err(darwin_link_tool_unresolved_error(cc_requested))
+
+    # Keep the fallback complete: native-build links user objects, runtime
+    # objects, and a generated entry object. Truncating this list produces a
+    # binary with an unresolved main.
+    if os_name == "macos" or os_name == "darwin":
+        # External libs/frameworks referenced by libsimple_native_all.a (see
+        # link_native macos branch). Respect the bootstrap-exported Homebrew
+        # prefix so Intel and custom installations resolve zstd.
+        # Link ALL object files (user objects + compiled runtime objects +
+        # generated entry shim). Passing only obj0 dropped the entry-point
+        # object -> "Undefined symbols: _main" on Mach-O.
+        var args = native_retained_symbol_cc_args(config.retained_symbols, link_os)
+        # Strict mode: --ld-path=<admitted ld64>, so the clang driver runs the
+        # pinned linker instead of whatever `ld` it finds itself.
+        if requested_fuse_ld != "":
+            args.push(requested_fuse_ld)
+        for target_arg in hosted_cross_c_target_args(target, os_name, arch_name):
+            args.push(target_arg)
+        for obj in cc_fallback_object_args(object_files):
+            args.push(obj)
+        val brew_prefix = macos_homebrew_prefix(env_get("HOMEBREW_PREFIX") ?? "", host_arch())
+        # The table passes no SDL2 or -lc/-lm/-lpthread (libSystem is the C library)
+        # and no -lSystem (the clang driver appends that itself, and ours was the
+        # "ignoring duplicate libraries: '-lSystem'" warning that preceded
+        # `ld: library 'c' not found`).
+        # doc/08_tracking/bug/stage2_sanity_darwin_link_passes_lc_2026-09-13.md
+        for flag in native_link_std_lib_args(link_os, "cc-pre"):
+            args.push(flag)
+        val runtime_args = _cc_fallback_runtime_lib_args(config)
+        for flag in runtime_args:
+            args.push(flag)
+        var support_inputs: [text] = []
+        for path in object_files: support_inputs.push(path)
+        for runtime_arg in runtime_args:
+            support_inputs.push(runtime_arg)
+        val stage3_host_only = (env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? "") == "1" or
+            (env_get("SIMPLE_STAGE3_MINIMAL_STATIC_PRIMITIVES") ?? "") == "1"
+        for flag in native_all_gnu_support_args_for_stage_v1(support_inputs, link_os, brew_prefix, stage3_host_only):
+            args.push(flag)
+        for flag in cc_fallback_extra_flags(config.extra_flags):
+            args.push(flag)
+        for flag in native_cc_platform_flags(link_os, config.strip_output):
+            args.push(flag)
+        for flag in native_darwin_stack_reserve_cc_args(config.extra_flags):
+            args.push(flag)
+        # Mach-O ld64 requires explicit `-U` for optional `__attribute__((weak_import))`
+        # / `__attribute__((weak))` runtime hooks so they resolve to NULL
+        # when the corresponding Simple or Rust provider is outside the closure.
+        for weak_sym in ["_worker_loop_entry", "_simple_note_user_threads_started",
+                "_spl_immortal_registry_freeze_for_fork_child_v1", "_rt_heap_set_external_ptr_checker"]:
+            args.push("-Wl,-U," + weak_sym)
+        for flag in ["-o", output]:
+            args.push(flag)
+        record_link_command(output, cc, args, config.verbose)
+        val (stdout, stderr, code) = process_run_bounded(cc, args, 0, 67108864)
+        if code == 0:
+            val tool_error = link_status_text(
+                "darwin-link-tool-identity-cc", publish_darwin_link_tool_identity(cc))
+            if tool_error != "":
+                print "[linker-wrapper] darwin-link-tool-identity-cc failed: {tool_error}"
+                return Err(link_error_detail("darwin-link-tool-identity-cc", tool_error))
+            return Ok(output)
+        val err_msg = if stderr != "": stderr else: "Unknown linking error"
+        return Err("cc linking failed: {err_msg}")
+    elif os_name == "freebsd":
+        var args = native_retained_symbol_cc_args(config.retained_symbols, link_os)
+        if requested_fuse_ld != "":
+            args.push(requested_fuse_ld)
+        for obj in cc_fallback_object_args(object_files):
+            args.push(obj)
+        if not config.pie:
+            args.push("-no-pie")
+        val runtime_args = _cc_fallback_runtime_lib_args(config)
+        for flag in runtime_args:
+            args.push(flag)
+        for flag in native_link_std_lib_args(link_os, "cc-pre"):
+            args.push(flag)
+        var support_inputs = object_files
+        for runtime_arg in runtime_args:
+            support_inputs.push(runtime_arg)
+        val stage3_host_only = (env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? "") == "1" or
+            (env_get("SIMPLE_STAGE3_MINIMAL_STATIC_PRIMITIVES") ?? "") == "1"
+        for flag in native_all_gnu_support_args_for_stage_v1(support_inputs, link_os, "", stage3_host_only):
+            args.push(flag)
+        for flag in cc_fallback_extra_flags(config.extra_flags):
+            args.push(flag)
+        if config.allow_duplicate_definitions:
+            args.push("-Wl,--allow-multiple-definition")
+        args.push("-Wl,-z,relro")
+        args.push("-Wl,-z,now")
+        if not config.extra_flags.contains("-Wl,--no-gc-sections") and not config.extra_flags.contains("--no-gc-sections"):
+            args.push("-Wl,--gc-sections")
+        if config.strip_output:
+            args.push("-Wl,--strip-all")
+        if not config.debug and native_cc_icf_safe_supported(requested_fuse_ld, false):
+            args.push("-Wl,--icf=safe")
+        args.push("-o")
+        args.push(output)
+        record_link_command(output, cc, args, config.verbose)
+        val (stdout, stderr, code) = process_run_bounded(cc, args, 0, 67108864)
+        if code == 0:
+            return Ok(output)
+        val err_msg = if stderr != "": stderr else: "Unknown linking error"
+        return Err("cc linking failed: {err_msg}")
+    else:
+        var args: [text] = []
+        if link_os == "windows-mingw":
+            args.push("--target=" + hosted_mingw_clang_target(target))
+        elif hosted_cross:
+            for target_arg in hosted_cross_c_target_args(target, os_name, arch_name):
+                args.push(target_arg)
+        # An explicit SIMPLE_LINKER request wins over this arm's historical
+        # default. With neither set, behaviour is byte-identical to before.
+        if requested_fuse_ld != "":
+            args.push(requested_fuse_ld)
+        elif not hosted_cross or (link_os == "freebsd" and cc.lower().contains("clang")):
+            args.push("-fuse-ld=lld")
+        if not config.pie:
+            args.push("-no-pie")
+        val retained_target = if target != "": target else: config.target_triple
+        for flag in native_retained_symbol_cc_args_for_target(config.retained_symbols, link_os, retained_target):
+            args.push(flag)
+        for obj in object_files:
+            args.push(obj)
+        val runtime_args = _cc_fallback_runtime_lib_args(config)
+        for flag in runtime_args:
+            args.push(flag)
+        for flag in native_link_std_lib_args(link_os, "cc-pre"):
+            args.push(flag)
+        var support_inputs = object_files
+        for runtime_arg in runtime_args:
+            support_inputs.push(runtime_arg)
+        val stage3_host_only = (env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? "") == "1" or
+            (env_get("SIMPLE_STAGE3_MINIMAL_STATIC_PRIMITIVES") ?? "") == "1"
+        for flag in native_all_gnu_support_args_for_stage_v1(support_inputs, link_os, "", stage3_host_only):
+            args.push(flag)
+        for flag in cc_fallback_extra_flags(config.extra_flags):
+            args.push(flag)
+        for flag in native_link_std_lib_args(link_os, "cc-post"):
+            args.push(flag)
+        # -lSDL2 removed here for the same reason as the direct-lld Linux arm
+        # above: runtime_sdl2.c dlopens SDL at first use, the runtime archive has
+        # no undefined SDL_* symbols, and -Wl,--as-needed only gates DT_NEEDED --
+        # the linker still has to FIND libSDL2.so, so this was an unconditional
+        # link failure on any host without the SDL2 dev package. The
+        # `not hosted_cross` guard was not enough: the failure is on the NATIVE
+        # host lane. See
+        # doc/08_tracking/bug/linux_native_link_unconditional_lsdl2_2026-09-06.md
+        if config.allow_duplicate_definitions:
+            args.push("-Wl,--allow-multiple-definition")
+        if link_os == "linux" or link_os == "freebsd":
+            args.push("-Wl,-z,relro")
+            args.push("-Wl,-z,now")
+        # An explicit `-Wl,--no-gc-sections` in extra_flags must not be undone
+        # by this later default (last flag wins in lld). This also applies to a
+        # USER `--linker-flags -Wl,--no-gc-sections` on a normal cc link, which
+        # was silently overridden before (behaviour change, deliberate: the
+        # user asked for it). First consumer: the go-to-end trial link
+        # (driver_build/go_to_end_trial_link_v1.spl), which needs every
+        # undefined reference reported, including in sections GC would drop.
+        if not config.extra_flags.contains("-Wl,--no-gc-sections") and not config.extra_flags.contains("--no-gc-sections"):
+            args.push("-Wl,--gc-sections")
+        if config.strip_output:
+            args.push("-Wl,--strip-all")
+        # --icf is an lld/mold/gold extension; GNU bfd rejects it outright.
+        # Managed authority uses an absolute selector (for example
+        # -fuse-ld=/usr/bin/x86_64-linux-gnu-ld.bfd), so decide from the
+        # selected engine rather than one exact named spelling. Keep ICF off
+        # on debug builds so distinct function addresses/stack frames survive.
+        if not config.debug and native_cc_icf_safe_supported(requested_fuse_ld, hosted_cross):
+            args.push("-Wl,--icf=safe")
+        args.push("-o")
+        args.push(output)
+        record_link_command(output, cc, args, config.verbose)
+        # Keep the full object inventory as direct argv, rather than one
+        # shell -c string. The capture owner marks any diagnostic truncation.
+        val (stdout, stderr, code) = process_run_bounded(cc, args, 0, 67108864)
+        if code == 0:
+            return Ok(output)
+        val err_msg = if stderr != "": stderr else: "Unknown linking error"
+        return Err("cc linking failed: {err_msg}")
+
+pub fn windows_link_flavor_for_config(config: NativeLinkConfig) -> text:
+    """"msvc" or "gnu" for this link request, decided from the TARGET first
+    (config.target_triple / config.linker_abi, then the driver's --target),
+    then the SIMPLE_LINKER_FLAVOR / SIMPLE_WINDOWS_ABI overrides, else gnu.
+    Never from MSYSTEM: Git Bash sets it for every shell, which used to route
+    MSVC-ABI runtime objects (and `x86_64-pc-windows-msvc` links) through
+    the MinGW arm."""
+    windows_link_flavor_for_target(config.target_triple, config.linker_abi)
+
+fn _is_mingw_link(config: NativeLinkConfig) -> bool:
+    windows_link_flavor_for_config(config) == "gnu"
+
+fn _windows_link_arch(config: NativeLinkConfig) -> text:
+    val target = config.target_triple.lower()
+    if target.starts_with("aarch64-") or target.starts_with("arm64-"):
+        return "aarch64"
+    if target.starts_with("x86_64-") or target.starts_with("amd64-"):
+        return "x86_64"
+    if target.starts_with("i686-") or target.starts_with("i386-") or target.starts_with("x86-"):
+        return "i686"
+    val detected = host_arch().lower()
+    if detected == "arm64": return "aarch64"
+    if detected == "amd64": return "x86_64"
+    if detected == "i386" or detected == "x86": return "i686"
+    detected
+
+fn internal_coff_runtime_is_msvc(os: text, mingw_env: bool) -> bool:
+    """Whether the internal COFF engine links MSVC-named runtime archives
+    (simple_*.lib) rather than the MinGW ones (libsimple_*.a)."""
+    if os == "windows-mingw": return false
+    if os == "windows-msvc": return true
+    not mingw_env
+
+fn link_native_windows(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    native_link_output_v1(link_native_windows_with_engine(object_files, output, config))
+
+var _native_windows_trial_artifact_unresolved_v1: bool = false
+
+pub fn native_windows_trial_artifact_unresolved_begin_v1():
+    _native_windows_trial_artifact_unresolved_v1 = true
+
+pub fn native_windows_trial_artifact_unresolved_end_v1():
+    _native_windows_trial_artifact_unresolved_v1 = false
+
+fn _native_windows_strict_token_error(tok: text, allow_unresolved: bool, allow_xlink_recurse: bool) -> text:
+    if tok == "":
+        return "empty nested linker token"
+    if tok.starts_with("-xlink=") or tok.starts_with("/xlink="):
+        if not allow_xlink_recurse:
+            return "nested xlink argument"
+        val inner = tok.substring(7, tok.byte_len()).trim()
+        return _native_windows_strict_token_error(inner, allow_unresolved, false)
+    if tok == "-xlink" or tok == "/xlink" or tok.starts_with("@") or tok == "-xlinker" or tok.starts_with("-xlinker=") or tok == "/link" or tok.starts_with("/link:"):
+        return "nested linker argument"
+    if tok == "--allow-multiple-definition" or tok == "-allow-multiple-definition" or tok == "muldefs" or tok == "-z" or tok.starts_with("-z"):
+        return "duplicate-definition option"
+    if tok == "/force" or tok == "-force" or tok.starts_with("/force:") or tok.starts_with("-force:"):
+        if allow_unresolved and (tok == "/force:unresolved" or tok == "-force:unresolved"):
+            return ""
+        return "FORCE option"
+    ""
+
+fn _native_windows_strict_extra_args_error_impl(extra_flags: [text], allow_duplicate_definitions: bool, allow_unresolved: bool) -> text:
+    if allow_duplicate_definitions: return ""
+    for flag in extra_flags:
+        # Quotes are command-line syntax, not an escape from policy validation.
+        val normalized = flag.replace("\"", "").trim().lower()
+        if normalized == "/force" or normalized == "-force" or normalized.starts_with("/force:") or normalized.starts_with("-force:"):
+            if allow_unresolved and (normalized == "/force:unresolved" or normalized == "-force:unresolved"):
+                continue
+            return "strict Windows link rejects FORCE option: {flag}"
+        if normalized == "--allow-multiple-definition" or normalized == "-allow-multiple-definition" or normalized == "muldefs" or normalized == "-z" or normalized.starts_with("-z"):
+            return "strict Windows link rejects duplicate-definition option: {flag}"
+        # Split `-Wl,` payloads on `,` so safe diagnostic flags pass while nested
+        # duplicate-definition, FORCE, or response-file tokens are rejected.
+        if normalized.starts_with("-wl,"):
+            val payload = normalized.substring(4, normalized.byte_len())
+            if payload.trim() == "":
+                return "strict Windows link rejects nested linker arguments: {flag}"
+            val parts = payload.split(",")
+            for part in parts:
+                val tok_err = _native_windows_strict_token_error(part.trim(), allow_unresolved, true)
+                if tok_err != "":
+                    return "strict Windows link rejects nested linker arguments: {flag}"
+            continue
+        if normalized.starts_with("-xlink=") or normalized.starts_with("/xlink="):
+            val xlink_err = _native_windows_strict_token_error(normalized, allow_unresolved, true)
+            if xlink_err != "":
+                return "strict Windows link rejects nested linker arguments: {flag}"
+            continue
+        # Nested argv cannot be checked as ordinary direct-linker flags.
+        if normalized.starts_with("@") or normalized == "-xlinker" or normalized.starts_with("-xlinker=") or normalized == "/link" or normalized.starts_with("/link:") or normalized == "-xlink" or normalized == "/xlink":
+            return "strict Windows link rejects nested linker arguments: {flag}"
+    ""
+
+fn native_windows_strict_extra_args_error(extra_flags: [text], allow_duplicate_definitions: bool, allow_unresolved_trial_artifact: bool = false) -> text:
+    """Reject duplicate-policy overrides before either Windows linker engine runs."""
+    val allow_unresolved = allow_unresolved_trial_artifact or _native_windows_trial_artifact_unresolved_v1
+    _native_windows_strict_extra_args_error_impl(extra_flags, allow_duplicate_definitions, allow_unresolved)
+
+fn link_native_windows_with_engine(object_files: [text], output: text, config: NativeLinkConfig, reproduce_path: text = "") -> Result<NativeLinkSuccessV1, text>:
+    val allow_unresolved = _native_windows_trial_artifact_unresolved_v1 and output.ends_with(".go-to-end-trial")
+    val argument_error = _native_windows_strict_extra_args_error_impl(config.extra_flags, config.allow_duplicate_definitions, allow_unresolved)
+    if argument_error != "": return Err(argument_error)
+    if requested_linker_override().trim().lower() == "internal":
+        @when(os = "windows" or feature = "coff"):
+        val target_arch = _windows_link_arch(config)
+        val arm64_target = target_arch == "aarch64" or target_arch == "arm64"
+        if not arm64_target and target_arch != "x86_64" and target_arch != "amd64":
+            return Err("internal engine: unsupported Windows COFF architecture '{target_arch}'")
+        val unsupported_field = internal_coff_unsupported_config_field(config)
+        if unsupported_field != "":
+            return Err("internal engine: unsupported config field '{unsupported_field}' (internal:coff does not honour it; unset SIMPLE_LINKER to use lld-link)")
+        val coff_flags = internal_coff_flags(config.extra_flags, target_arch)?
+        val retained_symbols = internal_coff_retained_symbols(
+            coff_flags, config.retained_symbols)
+        val selected_entry = if coff_flags.entry != "": coff_flags.entry else: "auto"
+        var selected_image_base = PE_AMD64_IMAGE_BASE
+        if arm64_target: selected_image_base = PE_ARM64_IMAGE_BASE
+        if coff_flags.image_base != 0: selected_image_base = coff_flags.image_base
+        var objects: [[u8]] = []
+        var archives: [[u8]] = []
+        for path in object_files:
+            if not file_exists(path): return Err("internal engine: input {path} cannot be read")
+            val bytes = file_read_bytes(path)
+            if internal_coff_is_archive(bytes): archives = archives.push(bytes)
+            else: objects = objects.push(bytes)
+        var search_paths: [text] = []
+        var search_paths_seen: {text: bool} = {}
+        for path in config.library_paths:
+            search_paths.push(path)
+            search_paths_seen[path] = true
+        for path in _find_msvc_lib_paths_for_arch(target_arch):
+            if not search_paths_seen.has(path):
+                search_paths_seen[path] = true
+                search_paths.push(path)
+        var runtime_dir = config.runtime_path
+        if runtime_dir == "": runtime_dir = find_runtime_lib_dir()
+        if runtime_dir != "" and runtime_dir != "none" and not search_paths_seen.has(runtime_dir):
+            search_paths_seen[runtime_dir] = true
+            search_paths.push(runtime_dir)
+        var library_files: [text] = []
+        var library_files_seen: {text: bool} = {}
+        for library in config.libraries:
+            val path = internal_coff_library_file(library, search_paths)
+            if path == "": return Err("internal engine: COFF library '{library}' was not found")
+            if not library_files_seen.has(path):
+                library_files_seen[path] = true
+                library_files = library_files.push(path)
+        val runtime_msvc = internal_coff_runtime_is_msvc(
+            native_effective_link_os(host_os(), config.target_triple, config.linker_abi),
+            _is_mingw_link(config))
+        var runtime_archives = native_runtime_archive_inputs_for_platform(
+            runtime_dir, config.runtime_bundle, runtime_msvc)
+        if runtime_msvc:
+            runtime_archives = native_msvc_llvm_runtime_inputs(runtime_archives, runtime_dir, config)?
+        for path in runtime_archives:
+            if not library_files_seen.has(path):
+                library_files_seen[path] = true
+                library_files = library_files.push(path)
+        var support_inputs = object_files
+        for path in runtime_archives: support_inputs.push(path)
+        if runtime_msvc:
+            val with_llvm = native_msvc_llvm_all_inputs(library_files, object_files, runtime_archives, runtime_dir, config)?
+            if native_all_input_present(with_llvm):
+                val llvm = with_llvm[with_llvm.len() - 1]
+                if not library_files_seen.has(llvm):
+                    library_files_seen[llvm] = true
+                    library_files.push(llvm)
+        var support_libraries: [text] = ["kernel32.lib", "ws2_32.lib", "mswsock.lib", "bcrypt.lib",
+            "userenv.lib", "ntdll.lib", "advapi32.lib", "secur32.lib", "shell32.lib", "ole32.lib", "d3d11.lib", "dxgi.lib"]
+        var support_libs_seen: {text: bool} = {}
+        for slib in support_libraries:
+            support_libs_seen[slib] = true
+        for library in native_all_msvc_support_libraries(support_inputs):
+            if not support_libs_seen.has(library):
+                support_libs_seen[library] = true
+                support_libraries.push(library)
+        # Do not make an unused SDK library an unconditional prerequisite.
+        # Adding every library found is safe because archive closure extracts
+        # members only for currently unresolved symbols; a genuinely missing
+        # import remains a named unresolved external below.
+        for library in support_libraries:
+            val path = internal_coff_library_file(library, search_paths)
+            if path != "" and not library_files_seen.has(path):
+                library_files_seen[path] = true
+                library_files = library_files.push(path)
+        for path in library_files:
+            val bytes = file_read_bytes(path)
+            if not internal_coff_is_archive(bytes):
+                return Err("internal engine: COFF library '{path}' is not an ar archive")
+            archives = archives.push(bytes)
+        val explicit_archives = archives
+        var default_library_files: [text] = []
+        var default_library_seen: {text: bool} = {}
+        var default_library_iterations: i64 = 0
+        var default_libraries_changed = true
+        while default_libraries_changed:
+            default_library_iterations = default_library_iterations + 1
+            if default_library_iterations > 64:
+                return Err("internal engine: COFF default-library directives did not converge")
+            default_libraries_changed = false
+            val dependency_request = CoffLinkRequest(
+                objects: objects, archives: archives, entry: selected_entry)
+            val dependencies = if arm64_target:
+                coff_link_arm64_default_libraries(
+                    dependency_request, retained_symbols)
+            else:
+                coff_link_default_libraries(
+                    dependency_request, retained_symbols)
+            if dependencies.is_err():
+                return Err("internal engine: {dependencies.unwrap_err()}")
+            var desired_default_files: [text] = []
+            var desired_default_seen: {text: bool} = {}
+            val desired_default_libraries = internal_coff_selected_default_libraries(
+                coff_flags, dependencies.unwrap())
+            for library in desired_default_libraries:
+                val path = internal_coff_library_file(library, search_paths)
+                if path == "":
+                    return Err("internal engine: COFF /DEFAULTLIB '{library}' was not found")
+                if not library_files_seen.has(path) and not desired_default_seen.has(path):
+                    desired_default_seen[path] = true
+                    desired_default_files = desired_default_files.push(path)
+            if desired_default_files.len() != default_library_files.len():
+                default_libraries_changed = true
+            else:
+                for path in desired_default_files:
+                    if not default_library_seen.has(path):
+                        default_libraries_changed = true
+                        break
+            if default_libraries_changed:
+                default_library_files = desired_default_files
+                default_library_seen = desired_default_seen
+                archives = explicit_archives
+                for path in default_library_files:
+                    val bytes = file_read_bytes(path)
+                    if not internal_coff_is_archive(bytes):
+                        return Err("internal engine: COFF /DEFAULTLIB '{path}' is not an ar archive")
+                    archives = archives.push(bytes)
+        val link_request = CoffLinkRequest(
+            objects: objects, archives: archives, entry: selected_entry)
+        val linked = if arm64_target:
+            coff_link_arm64_retained_image_policy_full(
+                link_request, retained_symbols, coff_flags.policy,
+                selected_image_base, coff_flags.opt_ref, coff_flags.opt_icf,
+                config.allow_duplicate_definitions or coff_flags.force_multiple,
+                coff_flags.exports)
+        else:
+            coff_link_amd64_retained_image_policy_full(
+                link_request, retained_symbols, coff_flags.policy,
+                selected_image_base, coff_flags.opt_ref, coff_flags.opt_icf,
+                config.allow_duplicate_definitions or coff_flags.force_multiple,
+                coff_flags.exports)
+        if linked.is_err(): return Err("internal engine: {linked.unwrap_err()}")
+        if not internal_link_publish_bytes(output, linked.unwrap()):
+            return Err("internal engine: could not publish {output}")
+        eprint("[linker] engine=internal:coff output={output}")
+        return Ok(NativeLinkSuccessV1(output: output, engine_id: "internal:coff"))
+        @else:
+        return Err("internal engine: " + COFF_NOT_BUILT_ERROR)
+        @end
+    # Windows GNU ABI (target-decided, see windows_link_flavor_for_config):
+    # clang driver + GNU-style lld.
+    if _is_mingw_link(config):
+        return native_link_success_v1(_link_native_mingw(object_files, output, config), "cc")
+
+    # MSVC: delegate to MsvcLinker with proper CRT paths
+    return _link_native_msvc_with_engine(object_files, output, config, reproduce_path)
+
+fn _link_native_msvc(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    native_link_output_v1(_link_native_msvc_with_engine(object_files, output, config))
+
+fn _link_native_msvc_with_engine(object_files: [text], output: text, config: NativeLinkConfig, reproduce_path: text = "") -> Result<NativeLinkSuccessV1, text>:
+    """Link using MSVC toolchain (link.exe or lld-link)."""
+    @when(os = "windows" or feature = "coff"):
+    val link_arch = _windows_link_arch(config)
+    # The configuration owns one target-aware discovery; do not append a
+    # second x64 discovery or pay for x64 probing before an ARM64/x86 link.
+    var msvc_config: MsvcConfig = MsvcConfig.default_for_arch(link_arch)
+    if native_tool_strict_requested_v1():
+        msvc_config.link_exe = native_tool_strict_resolve_v1("linker")?
+    msvc_config.debug = config.debug
+
+    # Add user library paths
+    for lp in config.library_paths:
+        msvc_config.lib_paths.push(lp)
+
+    # Add user libraries. Suffix recognition is case-insensitive while the
+    # caller's raw path and spelling remain intact for link.exe diagnostics.
+    msvc_config.libs = native_msvc_configured_libraries(
+        msvc_config.libs, config.libraries)
+
+    # Add essential Windows libraries
+    # SDL2.lib is deliberately ABSENT. src/runtime/runtime_sdl2.c binds every
+    # SDL entry point through function pointers resolved at RUNTIME
+    # (SDL2_BIND_REQUIRED -> spl_dlopen), so no SDL import library is needed
+    # to link, and SDL2 is a third-party SDK that is not part of the Windows
+    # SDK: measured 2026-09-02 on this lane, d3d11.lib and dxgi.lib are both
+    # present under Windows Kits 10 um/x64 while SDL2.lib exists nowhere on
+    # the machine -- an unconditional SDL2.lib is a guaranteed LNK1181 on any
+    # host without SDL2 installed. Every sibling list agrees: neither
+    # native_all_msvc_support_libraries nor the mingw/linux/macos lists in
+    # native_all_support.spl names SDL2 at all. A program that genuinely
+    # wants SDL2 statically still gets it via config.libraries above.
+    # CROSS-PLATFORM: this list is inside _link_native_msvc and is reached
+    # only on the Windows/MSVC link path; Linux, macOS and mingw are
+    # byte-unaffected.
+    val win_libs: [text] = ["kernel32.lib", "ws2_32.lib", "mswsock.lib", "bcrypt.lib", "userenv.lib", "ntdll.lib", "advapi32.lib", "secur32.lib", "shell32.lib", "ole32.lib", "d3d11.lib", "dxgi.lib"]
+    var lib_seen: {text: bool} = {}
+    for el in msvc_config.libs:
+        lib_seen[el] = true
+    for wlib in win_libs:
+        if not lib_seen.has(wlib):
+            lib_seen[wlib] = true
+            msvc_config.libs.push(wlib)
+    for wlib in native_all_msvc_support_libraries(object_files):
+        if not lib_seen.has(wlib):
+            lib_seen[wlib] = true
+            msvc_config.libs.push(wlib)
+    # Auto-detect runtime library
+    var runtime_dir = config.runtime_path
+    if runtime_dir == "":
+        runtime_dir = find_runtime_lib_dir()
+    val explicit_inputs = native_msvc_llvm_all_inputs(msvc_config.libs, object_files, [], runtime_dir, config)?
+    if native_all_input_present(explicit_inputs):
+        val dependency = explicit_inputs[explicit_inputs.len() - 1]
+        if not lib_seen.has(dependency):
+            lib_seen[dependency] = true
+            msvc_config.libs.push(dependency)
+    if runtime_dir != "" and runtime_dir != "none":
+        var runtime_archives = native_runtime_archive_inputs_for_platform(
+            runtime_dir, config.runtime_bundle, true)
+        runtime_archives = native_msvc_llvm_runtime_inputs(runtime_archives, runtime_dir, config)?
+        val _complete_inputs = native_msvc_llvm_all_inputs(msvc_config.libs,
+            object_files, runtime_archives, runtime_dir, config)?
+        msvc_config.lib_paths.push(runtime_dir)
+        val selected_runtime_libs = native_msvc_runtime_selection(
+            config.runtime_bundle, runtime_archives)
+        msvc_config.libs = native_msvc_runtime_libraries(
+            msvc_config.libs, selected_runtime_libs)
+        for el in msvc_config.libs:
+            lib_seen[el] = true
+        for wlib in native_all_msvc_support_libraries(msvc_config.libs):
+            if not lib_seen.has(wlib):
+                lib_seen[wlib] = true
+                msvc_config.libs.push(wlib)
+
+    # Extra flags. `-rpath <value>` is meaningful only to ELF/Mach-O linkers.
+    # Keep this final MSVC boundary defensive because an early self-hosted
+    # compiler can misclassify its host while the selected linker is still
+    # unambiguously link.exe.
+    val msvc_target = if config.target_triple != "": config.target_triple else: link_arch
+    var extra = native_retained_symbol_msvc_args_for_target(config.retained_symbols, msvc_target)
+    var has_opt_noref = false
+    for flag in native_msvc_extra_args(config.extra_flags):
+        if flag.replace("\"", "").trim().lower() == "/opt:noref":
+            has_opt_noref = true
+        extra.push(flag)
+    # Size optimization: remove unreferenced data + fold identical COMDATs
+    if not config.debug and not has_opt_noref:
+        extra.push("/OPT:REF,ICF")
+    if config.strip_output:
+        extra.push("/DEBUG:NONE")
+    # Runtime library and compiled objects may define the same symbol.
+    # Missing symbols remain fatal.
+    if config.allow_duplicate_definitions:
+        extra.push(msvc_duplicate_symbol_flag())
+    msvc_config.extra_args = extra
+
+    if config.verbose:
+        print "[linker-wrapper] MSVC linking: {object_files.len()} objects -> {output}"
+        print "[linker-wrapper] lib_paths: {msvc_config.lib_paths.join(', ')}"
+        print "[linker-wrapper] link command is recorded at {link_command_record_path(output)}"
+
+    # Resolve exactly once and pass that executable explicitly. MsvcLinker
+    # probes only when link_exe is empty; it has no hidden success fallback.
+    if msvc_config.link_exe == "":
+        val req_linker = requested_linker_override().to_lower()
+        if req_linker != "" and req_linker != "auto" and req_linker != "lld" and req_linker != "lld-link" and req_linker != "ld.lld" and req_linker != "native_prefer_mold":
+            return Err("Windows MSVC linking failed: unsupported SIMPLE_LINKER='{req_linker}' (use lld-link)")
+        match find_link_exe():
+            case Some(path): msvc_config.link_exe = path
+            case None:
+                return Err("Windows MSVC linking failed: {LLD_LINK_INSTALL_HINT}")
+    val executed_path = msvc_config.link_exe
+    if reproduce_path != "":
+        val reason = native_link_reproduce_reason_v1(reproduce_path, output,
+            "windows-msvc", native_link_engine_id_for_path_v1(executed_path))
+        if reason != "": return Err(reason)
+        if (env_get("LINK") ?? "") != "" or (env_get("_LINK_") ?? "") != "" or
+                (env_get("LLD_REPRODUCE") ?? "") != "":
+            return Err("native-link-reproduce-conflicting-linker-environment")
+        if not file_create_exclusive(reproduce_path + ".receipt", "native-link-reproduce-pending\n"):
+            return Err("native-link-reproduce-receipt-reservation-failed")
+        msvc_config.extra_args.push("/reproduce:{reproduce_path}")
+        msvc_config.extra_args.push("/lldmap:{reproduce_path}.map")
+    val linker = MsvcLinker.new(msvc_config)
+    val result = linker.link(output, object_files)
+    match result:
+        case Ok(_):
+            if reproduce_path != "":
+                val reason = native_link_reproduce_finish_v1(reproduce_path, output,
+                    executed_path, reproduce_path + ".map")
+                if reason != "": return Err(reason)
+            Ok(NativeLinkSuccessV1(output: output, engine_id: native_link_engine_id_for_path_v1(executed_path)))
+        case Err(e):
+            Err("Windows MSVC linking failed: {e.message}")
+    @else:
+    Err(COFF_NOT_BUILT_ERROR)
+    @end
+
+fn native_msvc_extra_args(extra_flags: [text]) -> [text]:
+    """Drop Unix rpath and compiler-driver LTO/split-dwarf flags before invoking an MSVC/COFF linker."""
+    var result: [text] = []
+    var index = 0
+    while index < extra_flags.len():
+        val flag = extra_flags[index]
+        if flag == "-rpath":
+            index = index + 1
+            if index < extra_flags.len():
+                index = index + 1
+        elif flag.starts_with("-Wl,-rpath,"):
+            index = index + 1
+        elif flag == "-flto" or flag == "-flto=thin" or flag == "-flto=full" or flag == "-gsplit-dwarf":
+            index = index + 1
+        else:
+            result.push(flag)
+            index = index + 1
+    result
+
+@when(os = "windows" or feature = "coff"):
+fn _find_msvc_lib_paths() -> [text]:
+    """Find MSVC CRT and Windows SDK library paths."""
+    use compiler.backend.linker.msvc.{find_msvc_crt_paths}
+    find_msvc_crt_paths()
+
+fn _find_msvc_lib_paths_for_arch(arch: text) -> [text]:
+    """Find MSVC CRT and Windows SDK library paths for the target architecture."""
+    find_msvc_crt_paths_for_arch(msvc_lib_arch_dir(arch))
+@end

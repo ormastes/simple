@@ -1,0 +1,52 @@
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.spec.*
+use app.test_runner_new.test_runner_single.{spec_exec_limit_from_source, spec_jit_spec_entry_from_source, spec_timeout_secs_from_source}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+fn _gate_source(path: text, content: text) -> TraceSpecSource:
+    TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+
+fn _worker_fields(first: text, second: text) -> [text]:
+    val opts = parse_test_args(["--timeout=90", "--no-cache", "--no-session-daemon", "--no-session-share", "--no-limits", "--sequential"])
+    val paths = ["a_spec.spl", "b_spec.spl"]
+    val sources = [_gate_source(paths[0], first), _gate_source(paths[1], second)]
+    val captured = capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, sources).unwrap()
+    captured.configuration.unsupported_fields
+
+describe "Trace worker source directives":
+    it "records JIT and an operation budget on a later source":
+        val fields = _worker_fields("plain", "# 計算\n# @jit_spec_entry\n# @exec_limit 50000000\n")
+        expect(fields).to_contain("jit_spec_entry")
+        expect(fields).to_contain("exec_limit")
+
+    it "does not duplicate unsupported fields across sources":
+        val source = "# @jit_spec_entry\n# @exec_limit 123\n"
+        val fields = _worker_fields(source, source)
+        expect(fields.len()).to_equal(2)
+
+    it "ignores prose and ineffective limits":
+        val fields = _worker_fields("# prose # @jit_spec_entry here\n# @exec_limit 0\n", "# @exec_limit invalid")
+        expect(fields.len()).to_equal(0)
+
+    it "agrees with child parsing after multibyte text and preserves timeout units":
+        val source = "# é日\n# @timeout_secs 90\n# @exec_limit 8000000\n# @jit_spec_entry\n"
+        expect(spec_exec_limit_from_source(source)).to_equal(8000000)
+        expect(spec_timeout_secs_from_source(source)).to_equal(90)
+        expect(spec_jit_spec_entry_from_source(source)).to_equal(true)
+        val fields = _worker_fields(source, "# @exec_limit 0\n")
+        expect(fields).to_contain("jit_spec_entry")
+        expect(fields).to_contain("exec_limit")
+
+    it "checks each frozen source against the requested worker mode":
+        val opts = parse_test_args(["--mode=interpreter", "--timeout=90", "--no-cache"])
+        val paths = ["a_spec.spl", "b_spec.spl"]
+        val allowed = _gate_source(paths[0], "# @mode: interpreter, native\n")
+        val other = _gate_source(paths[1], "# @skip_mode: jit\n")
+        expect(capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [allowed, other]).is_ok()).to_equal(true)
+        for directive in ["# @mode: native", "# @skip_mode: interpreter"]:
+            val excluded = _gate_source(paths[1], directive + "\n")
+            match capture_trace_execution_configuration(opts, paths, "lane", "shard", 0, 1, [allowed, excluded]):
+                case Ok(_): fail("planned an excluded trace source")
+                case Err(reason): expect(reason).to_contain("b_spec.spl")

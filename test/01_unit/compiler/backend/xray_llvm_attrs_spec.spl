@@ -1,0 +1,335 @@
+"""XRay PR3: LLVM function attributes from MirFunction.xray_mode.
+
+Design: doc/04_architecture/compiler/xray/xray_compiler_structural_change_2026-11-06.md
+A.5 (LLVM stage 1), B (static off), F row 3. No instruction threshold (Q5).
+"""
+use std.spec.*
+use std.io_runtime.{host_os}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{MirSignature, MirType}
+use compiler.mir.mir_instruction_graph.{MirFunction, MirModule}
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.driver.driver_types.{compute_options_hash}
+use compiler.driver.cache.compile_options_hash.{compile_options_hash_compute}
+use compiler.driver.driver_xray_policy.{xray_trace_instrumentation_enabled, xray_sdn_trace_instrumentation}
+use compiler.backend.llvm_xray_semantic_rows.{llvm_xray_semantic_attachment_v1}
+
+fn xray_attr_fn(id: i64, name: text, mode: i64) -> MirFunction:
+    var builder = MirBuilder.new()
+    builder.begin_function(SymbolId(id: id), name,
+        MirSignature(params: [], return_type: MirType.unit(), is_variadic: false), Span.empty())
+    builder.terminate_return(nil)
+    var func = builder.end_function()
+    func.xray_mode = mode
+    func
+
+fn xray_attr_module(functions: [MirFunction]) -> MirModule:
+    var table: Dict<SymbolId, MirFunction> = {}
+    for f in functions:
+        table[f.symbol] = f
+    MirModule(name: "probe.attrs", functions: table, statics: {}, constants: {}, types: {})
+
+fn xray_attr_translator(target_os: text) -> MirToLlvm:
+    MirToLlvm.create_explicit_target_with_hardening(
+        "probe.attrs", CodegenTarget.X86_64, "x86_64", "unknown", target_os,
+        "", false, "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        false, "hosted")
+
+fn xray_env_translator(target_os: text, target_env: text) -> MirToLlvm:
+    MirToLlvm.create_explicit_target_with_hardening(
+        "probe.attrs", CodegenTarget.X86_64, "x86_64", "pc", target_os,
+        target_env, true, "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        false, "hosted")
+
+fn xray_attr_ir(module: MirModule) -> text:
+    xray_attr_translator("linux").translate_module(module)
+
+# The `define` line of the function whose emitted symbol contains `name(`.
+fn xray_define_line(ir: text, name: text) -> text:
+    for line in ir.split("\n"):
+        if line.starts_with("define") and line.contains("{name}("):
+            return line
+    ""
+
+describe "XRay LLVM function attributes":
+    it "attaches semantic rows to actual emitted instrumented definitions only":
+        val ir = xray_attr_ir(xray_attr_module([xray_attr_fn(1, "xr_tail", 2), xray_attr_fn(2, "xr_never", 0)]))
+        expect(xray_define_line(ir, "xr_tail")).to_contain(" !pcsections !{")
+        expect(xray_define_line(ir, "xr_tail")).to_contain("simple_xray_semantic_v1")
+        expect(xray_define_line(ir, "xr_never").contains("pcsections")).to_equal(false)
+        expect(ir.contains("@llvm.used")).to_equal(false)
+        expect(ir.contains("@llvm.compiler.used")).to_equal(false)
+
+    it "uses the final main symbol as semantic identity":
+        val ir = xray_attr_ir(xray_attr_module([xray_attr_fn(1, "main", 2)]))
+        val expected = llvm_xray_semantic_attachment_v1("__simple_main", "probe.attrs").unwrap()
+        expect(xray_define_line(ir, "__simple_main")).to_contain(expected)
+
+    it "marks entry+exit+tail functions xray-always":
+        step("Translate a module with an xray_mode=2 function")
+        val ir = xray_attr_ir(xray_attr_module([xray_attr_fn(1, "xr_tail", 2), xray_attr_fn(2, "xr_never", 0)]))
+        val line = xray_define_line(ir, "xr_tail")
+        expect(line).to_contain("\"function-instrument\"=\"xray-always\"")
+        expect(line.contains("xray-skip-exit")).to_equal(false)
+        # A sled function is not FORCED inline: no size-heuristic alwaysinline.
+        expect(line.contains("alwaysinline")).to_equal(false)
+
+    it "rejects entry+exit-only mode, which LLVM cannot spell":
+        step("xray_mode=1 would silently gain tail-exit sleds; fail closed")
+        val ir = xray_attr_ir(xray_attr_module([xray_attr_fn(1, "xr_exit", 1)]))
+        expect(ir).to_contain("XRAY-E-UNSUPPORTED-MODE")
+        expect(ir).to_contain("simple_llvm_codegen_error")
+
+    it "admits Darwin/macOS targets via __DATA,__xray_fn_slots flag-guard without ELF pcsections and rejects unsupported targets":
+        step("Darwin Mach-O emits W^X-safe __DATA,__xray_fn_slots flag-guard slots and edge calls")
+        val darwin_ir = xray_attr_translator("darwin").translate_module(xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        expect(darwin_ir.contains("XRAY-E-")).to_equal(false)
+        expect(darwin_ir).to_contain("declare void @__simple_darwin_xray_edge_v1(ptr, i32)")
+        expect(darwin_ir).to_contain("@__simple_xray_dslot_0 = internal global { i64, ptr, ptr, i32, i32 }")
+        expect(darwin_ir).to_contain("section \"__DATA,__xray_fn_slots\", align 8")
+        expect(darwin_ir).to_contain("call void @__simple_darwin_xray_edge_v1(ptr @__simple_xray_dslot_0, i32 0)")
+        expect(darwin_ir).to_contain("call void @__simple_darwin_xray_edge_v1(ptr @__simple_xray_dslot_0, i32 1)")
+        expect(xray_define_line(darwin_ir, "xr_tail").contains("alwaysinline")).to_equal(false)
+        expect(darwin_ir.contains("pcsections")).to_equal(false)
+        val freebsd_ir = xray_attr_translator("freebsd").translate_module(xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        expect(freebsd_ir).to_contain("XRAY-E-UNSUPPORTED-TARGET")
+
+    # @req REQ-XRAY-V1-API-01
+    it "admits windows-msvc via COFF .xray$m flag-guard slots with no dllexport":
+        """Multi-module Windows XRay emits per-function `.xray$m` slots and
+        declares `__simple_xray_win_edge_v1` instead of per-module globals."""
+        val module = xray_attr_module([xray_attr_fn(1, "xr_tail", 2)])
+        val msvc = xray_env_translator("windows", "msvc").translate_module(module)
+        step("No fail-fast, no dllexport, no ELF pcsections")
+        expect(msvc.contains("XRAY-E-")).to_equal(false)
+        expect(msvc).to_contain("declare void @__simple_xray_win_edge_v1(ptr, i32)")
+        expect(msvc).to_contain("@__simple_xray_wslot_0 = internal global { i64, ptr, ptr, i32, i32 }")
+        expect(msvc).to_contain("section \".xray$m\", align 8")
+        expect(msvc.contains("dllexport")).to_equal(false)
+        expect(msvc.contains("pcsections")).to_equal(false)
+
+    # @req REQ-XRAY-V1-API-01
+    it "keeps windows-gnu free of any export list (mingw auto-export)":
+        step("Generalisation: gnu output has no .drectve/EXPORT and uses COFF .xray$m slots")
+        val module = xray_attr_module([xray_attr_fn(1, "xr_tail", 2)])
+        val gnu = xray_env_translator("windows", "gnu").translate_module(module)
+        expect(gnu.contains("XRAY-E-")).to_equal(false)
+        expect(gnu).to_contain("@__simple_xray_wslot_0 = internal global { i64, ptr, ptr, i32, i32 }")
+        expect(gnu).to_contain("section \".xray$m\", align 8")
+        expect(gnu).to_contain("declare void @__simple_xray_win_edge_v1(ptr, i32)")
+        expect(gnu.contains("/EXPORT")).to_equal(false)
+        expect(gnu.contains("drectve")).to_equal(false)
+        expect(gnu.contains("module asm")).to_equal(false)
+
+    it "admits the host-default Linux translator used by the driver":
+        step("MirToLlvm.create derives target_os from the triple parser, not a literal")
+        val ir = MirToLlvm.create("probe.attrs", CodegenTarget.X86_64, nil).translate_module(
+            xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        if host_os() == "windows":
+            step("Windows host: host-default triple is windows -> COFF .xray$m flag-guard slots")
+            expect(ir.contains("XRAY-E-")).to_equal(false)
+            expect(ir).to_contain("@__simple_xray_wslot_0")
+            expect(ir).to_contain("section \".xray$m\", align 8")
+        elif host_os() == "macos" or host_os() == "darwin":
+            step("Darwin host: host-default triple is darwin -> __DATA,__xray_fn_slots flag-guard slots")
+            expect(ir.contains("XRAY-E-")).to_equal(false)
+            expect(ir).to_contain("@__simple_xray_dslot_0")
+            expect(ir).to_contain("section \"__DATA,__xray_fn_slots\", align 8")
+        else:
+            expect(ir.contains("XRAY-E-")).to_equal(false)
+            expect(xray_define_line(ir, "xr_tail")).to_contain("\"function-instrument\"=\"xray-always\"")
+
+    it "keys the attribute by the emitted symbol":
+        step("main is emitted as __simple_main; its sled intent must follow")
+        val ir = xray_attr_ir(xray_attr_module([xray_attr_fn(1, "main", 2)]))
+        expect(xray_define_line(ir, "__simple_main")).to_contain("\"function-instrument\"=\"xray-always\"")
+
+    it "keeps alwaysinline on a never-listed @inline function":
+        step("Explicit @inline is never-listed (mode 0): forced inlining stays, xray-never added")
+        var inline_fn = xray_attr_fn(2, "xr_inline", 0)
+        inline_fn.is_inline = true
+        val ir = xray_attr_ir(xray_attr_module([xray_attr_fn(1, "xr_tail", 2), inline_fn]))
+        val line = xray_define_line(ir, "xr_inline")
+        expect(line).to_contain(" alwaysinline")
+        expect(line).to_contain("\"function-instrument\"=\"xray-never\"")
+
+    it "marks never-listed functions xray-never only when the module is instrumented":
+        step("Translate an instrumented module that also holds a never-listed function")
+        val ir = xray_attr_ir(xray_attr_module([xray_attr_fn(1, "xr_tail", 2), xray_attr_fn(2, "xr_never", 0)]))
+        val line = xray_define_line(ir, "xr_never")
+        expect(line).to_contain("\"function-instrument\"=\"xray-never\"")
+        expect(line.contains("xray-always")).to_equal(false)
+
+    it "never emits an instruction threshold":
+        step("The owner dropped the threshold: every non-never function gets sleds")
+        val ir = xray_attr_ir(xray_attr_module([xray_attr_fn(1, "xr_tail", 2), xray_attr_fn(2, "xr_never", 0)]))
+        expect(ir.contains("xray-instruction-threshold")).to_equal(false)
+
+    it "emits no XRay attribute at all when xray is off":
+        step("Static off: an all-zero module carries no function-instrument attribute")
+        val ir = xray_attr_ir(xray_attr_module([xray_attr_fn(1, "xr_a", 0), xray_attr_fn(2, "xr_b", 0)]))
+        expect(xray_define_line(ir, "xr_a") != "").to_equal(true)
+        expect(xray_define_line(ir, "xr_a")).to_contain(" alwaysinline")
+        expect(ir.contains("xray")).to_equal(false)
+        expect(ir.contains("function-instrument")).to_equal(false)
+
+describe "XRay LLVM semantic row payload":
+    it "spells the agreed bounded uncompressed row and zero padding":
+        val attachment = llvm_xray_semantic_attachment_v1("probe.f1", "probe").unwrap()
+        expect(attachment).to_start_with(" !pcsections !{!\"simple_xray_semantic_v1\", !{")
+        expect(attachment).to_contain("i64 3552587323878299731, i32 1, i32 56, i32 8, i32 5, i64 0")
+        expect(attachment).to_end_with("i8 112, i8 114, i8 111, i8 98, i8 101, i8 0, i8 0, i8 0}}}}")
+
+    it "rejects empty identities instead of emitting unbindable rows":
+        expect(llvm_xray_semantic_attachment_v1("", "probe").is_err()).to_equal(true)
+        expect(llvm_xray_semantic_attachment_v1("probe.f1", "").is_err()).to_equal(true)
+
+    it "rejects over-limit identities instead of truncating":
+        var identity = ""
+        while identity.byte_len() < 4097: identity = identity + "x"
+        expect(llvm_xray_semantic_attachment_v1(identity, "probe").is_err()).to_equal(true)
+        expect(llvm_xray_semantic_attachment_v1("probe.f1", identity).is_err()).to_equal(true)
+
+describe "XRay compile options hash token":
+    it "omits the XRay token within the current target-profile schema":
+        step("Default options hash equals the current hash without an XRay token")
+        val options = driver_core_compile_options_default()
+        val without_xray = compile_options_hash_compute(options.backend, 0, options.release, options.debug_info,
+            options.gc_off, options.profile, options.allowed_families)
+        expect(compute_options_hash(options).hash).to_equal(without_xray.hash)
+        # The mandatory target-profile descriptor deliberately invalidates
+        # the historical pre-profile hash, including static-XRay-off artifacts.
+        expect(compute_options_hash(options).hash == -3158762152945444553).to_equal(false)
+
+    it "changes the hash when xray is on":
+        step("--xray artifacts must never satisfy an off cache lookup")
+        val off = driver_core_compile_options_default()
+        var on = driver_core_compile_options_default()
+        on.xray_enabled = true
+        expect(compute_options_hash(on).hash == compute_options_hash(off).hash).to_equal(false)
+
+describe "XRay trace.instrumentation SDN key":
+    it "maps off and dynamic to the static switch":
+        expect(xray_trace_instrumentation_enabled("off")).to_equal(Ok(false))
+        expect(xray_trace_instrumentation_enabled("dynamic")).to_equal(Ok(true))
+
+    it "rejects unsupported and unknown values":
+        expect(xray_trace_instrumentation_enabled("always_on").is_err()).to_equal(true)
+        expect(xray_trace_instrumentation_enabled("on").is_err()).to_equal(true)
+
+    it "reads trace.instrumentation from a project manifest":
+        val manifest = "package:\n  name: demo\n\ntrace:\n  instrumentation: dynamic\n"
+        expect(xray_sdn_trace_instrumentation(manifest)).to_equal("dynamic")
+
+    it "strips comments and quotes and reads only direct children of trace":
+        expect(xray_sdn_trace_instrumentation("trace:  # observer\n  instrumentation: dynamic  # on\n")).to_equal("dynamic")
+        expect(xray_sdn_trace_instrumentation("trace:\n  instrumentation: \"off\"\n")).to_equal("off")
+        expect(xray_sdn_trace_instrumentation("trace:\n  sub:\n    instrumentation: dynamic\n")).to_equal("")
+
+    it "surfaces an inline trace map so it is rejected, never ignored":
+        val value = xray_sdn_trace_instrumentation("trace: {instrumentation: dynamic}\n")
+        expect(value != "").to_equal(true)
+        expect(xray_trace_instrumentation_enabled(value).is_err()).to_equal(true)
+
+    it "returns empty when the manifest has no trace block":
+        val manifest = "package:\n  name: demo\nexecution:\n  instrumentation: dynamic\n"
+        expect(xray_sdn_trace_instrumentation(manifest)).to_equal("")
+
+# Windows multi-module flag-guard route: no code patching; each sled function
+# emits a 32-byte internal slot in COFF section `.xray$m` and loads its enabled
+# field (i32 at field 4) at entry and before every return, calling
+# `__simple_xray_win_edge_v1(slot_ptr, kind)` when set. Runtime globals and the
+# `.xray$a` / `.xray$z` section sentinels live once in `xray_llvm_runtime_windows.c`.
+fn xray_count_of(ir: text, needle: text) -> i64:
+    ir.split(needle).len() - 1
+
+describe "XRay LLVM flag-guard sleds (Windows)":
+    it "admits a windows target and emits no Linux function-instrument attribute":
+        step("Translate an xray_mode=2 function for windows")
+        val ir = xray_attr_translator("windows").translate_module(xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        expect(ir.contains("XRAY-E-")).to_equal(false)
+        expect(ir.contains("function-instrument")).to_equal(false)
+        expect(ir.contains("pcsections")).to_equal(false)
+
+    it "emits a COFF .xray$m slot, an entry guard and an exit guard":
+        step("One 32-byte slot per sled function; guard = volatile load i32, icmp, br, call edge")
+        val ir = xray_attr_translator("windows").translate_module(xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        expect(ir).to_contain("@__simple_xray_wname_0 = private unnamed_addr constant [8 x i8] c\"xr_tail\\00\"")
+        expect(ir).to_contain("@__simple_xray_wslot_0 = internal global { i64, ptr, ptr, i32, i32 } { i64 6005640646450433073, ptr @xr_tail, ptr @__simple_xray_wname_0, i32 0, i32 0 }, section \".xray$m\", align 8")
+        step("The edge hook is declared externally so multi-module executables have zero global collisions")
+        expect(ir).to_contain("declare void @__simple_xray_win_edge_v1(ptr, i32)")
+        expect(ir).to_contain("call void @__simple_xray_win_edge_v1(ptr @__simple_xray_wslot_0, i32 0)")
+        expect(ir).to_contain("call void @__simple_xray_win_edge_v1(ptr @__simple_xray_wslot_0, i32 1)")
+        expect(xray_count_of(ir, "load volatile i32, ptr %xg_ptr")).to_equal(2)
+        step("A guarded function performs a call, so it must not stay readonly")
+        expect(xray_define_line(ir, "xr_tail").contains("readonly")).to_equal(false)
+
+    it "emits slots only for sled functions and avoids cross-module strong globals":
+        step("Two sled functions, one never-listed function")
+        val ir = xray_attr_translator("windows").translate_module(
+            xray_attr_module([xray_attr_fn(1, "xr_a", 2), xray_attr_fn(2, "xr_b", 2), xray_attr_fn(3, "xr_never", 0)]))
+        expect(xray_count_of(ir, "section \".xray$m\", align 8")).to_equal(2)
+        expect(ir).to_contain("@__simple_xray_wname_0 = private unnamed_addr constant [5 x i8] c\"xr_a\\00\"")
+        expect(ir).to_contain("@__simple_xray_wname_1 = private unnamed_addr constant [5 x i8] c\"xr_b\\00\"")
+        expect(ir.contains("xr_never\\00")).to_equal(false)
+        for forbidden in ["@__simple_xray_descriptor_v1", "@__simple_xray_names_v1", "@__simple_xray_hook_v1", "@__simple_xray_ring_v2", "define internal void @__simple_xray_edge_v1"]:
+            expect(ir.contains(forbidden)).to_equal(false)
+
+    it "escapes quote and backslash bytes in a .xray$m slot name":
+        val ir = xray_attr_translator("windows").translate_module(xray_attr_module([xray_attr_fn(1, "a\"b\\c", 2)]))
+        expect(ir).to_contain("@__simple_xray_wname_0 = private unnamed_addr constant [6 x i8] c\"a\\22b\\5Cc\\00\"")
+
+    # Bug xray_win_flag_guard_dllexport_disables_mingw_auto_export_2026-11-15:
+    # one explicit dllexport turns MinGW lld auto-export off, so the --xray DLL
+    # lost every function export.
+    it "emits no dllexport in a windows xray module (repro)":
+        val ir = xray_attr_translator("windows").translate_module(xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        expect(ir.contains("dllexport")).to_equal(false)
+
+    it "emits no dllexport with several sled and never-listed functions":
+        val ir = xray_attr_translator("windows").translate_module(
+            xray_attr_module([xray_attr_fn(1, "xr_a", 2), xray_attr_fn(2, "xr_b", 2), xray_attr_fn(3, "xr_never", 0)]))
+        expect(ir.contains("dllexport")).to_equal(false)
+        expect(xray_count_of(ir, "section \".xray$m\", align 8")).to_equal(2)
+
+    it "still rejects entry+exit-only mode 1 on windows":
+        val ir = xray_attr_translator("windows").translate_module(xray_attr_module([xray_attr_fn(1, "xr_exit", 1)]))
+        expect(ir).to_contain("XRAY-E-UNSUPPORTED-MODE")
+
+    it "rejects 32-bit x86 Windows targets and admits aarch64 Windows targets":
+        val x86_32 = MirToLlvm.create_explicit_target_with_hardening(
+            "probe.attrs", CodegenTarget.X86, "i686", "pc", "windows",
+            "gnu", true, "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-f64:32:64-f80:32-n8:16:32-a:0:32-S32",
+            false, "hosted").translate_module(xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        expect(x86_32).to_contain("XRAY-E-UNSUPPORTED-TARGET")
+        val arm64_win = MirToLlvm.create_explicit_target_with_hardening(
+            "probe.attrs", CodegenTarget.AArch64, "aarch64", "pc", "windows",
+            "msvc", true, "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            false, "hosted").translate_module(xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        expect(arm64_win.contains("XRAY-E-")).to_equal(false)
+        expect(arm64_win).to_contain("@__simple_xray_wslot_0 = internal global")
+        expect(arm64_win).to_contain(".section .drectve")
+        expect(arm64_win).to_contain("/EXPORT:__simple_xray_descriptor_v1,DATA")
+
+    it "emits comdat dllexport wrap marker and MSVC export directive when xray_ring_wrap is enabled":
+        var mod_wrap = xray_attr_module([xray_attr_fn(1, "xr_tail", 2)])
+        mod_wrap.xray_ring_wrap = true
+        val gnu_wrap = xray_env_translator("windows", "gnu").translate_module(mod_wrap)
+        expect(gnu_wrap).to_contain("$__simple_xray_ring_wrap_v2 = comdat any")
+        expect(gnu_wrap).to_contain("@__simple_xray_ring_wrap_v2 = linkonce_odr dso_local dllexport constant i64 1, comdat, align 8")
+        expect(gnu_wrap).to_contain("6005640646450433074")
+        expect(gnu_wrap.contains("/EXPORT:__simple_xray_ring_wrap_v2,DATA")).to_equal(false)
+        val msvc_wrap = xray_env_translator("windows", "msvc").translate_module(mod_wrap)
+        expect(msvc_wrap).to_contain("$__simple_xray_ring_wrap_v2 = comdat any")
+        expect(msvc_wrap).to_contain("@__simple_xray_ring_wrap_v2 = linkonce_odr dso_local dllexport constant i64 1, comdat, align 8")
+        expect(msvc_wrap).to_contain("/EXPORT:__simple_xray_ring_wrap_v2,DATA")
+
+    it "leaves a windows module with xray off free of any xray text":
+        step("Off identity: all xray_mode=0 emits no slot, declaration or edge call")
+        val ir = xray_attr_translator("windows").translate_module(xray_attr_module([xray_attr_fn(1, "xr_a", 0)]))
+        expect(ir.contains("xray")).to_equal(false)
+        expect(ir.contains("__simple_xray")).to_equal(false)

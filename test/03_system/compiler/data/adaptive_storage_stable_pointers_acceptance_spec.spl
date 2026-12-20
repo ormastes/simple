@@ -1,0 +1,941 @@
+# @cover src/compiler/00.common/data/attribute_schema_v1.spl
+# @cover src/compiler/00.common/data/data_schema_resolver.spl
+# @cover src/compiler/35.semantics/perf/resolved_collection_policy.spl
+# @cover src/compiler/10.frontend/core/_AstExpr/expr_attr_switch.spl
+# @cover src/compiler/00.common/cache_contract/data_policy_cache_identity_v1.spl
+# @cover src/compiler/99.loader/hot_swap_pin.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/gpu_web/dom/dom_arena_types.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/js/dom_bridge.spl
+# @cover src/compiler/00.common/data/representation_migration.spl
+"""
+## Purpose and audience
+Modern SSpec release acceptance suite for Adaptive Storage and Stable Pointers
+(§6, §7, §9, §10, §11 of the 2026-12-03 architecture and acceptance plan).
+Exercises the real production owners currently landed on `release/1.0.0` across
+policy resolution, AST storage switching, cache identity and loader hot-swap
+rollback, browser DOM arena and script bridge isolation, deterministic epoch
+lease migration interleaving, and controlled baseline-vs-candidate footprint
+receipts with live fault calibration.
+
+Every scenario emits closed RFC 6901 JSON evidence verified fail-closed via
+`std.common.spec.evidence.*` (`json_to_evidence`, `oracle_spec`,
+`check_exact_selector`, `selector_json_pointer`, `compare_evidence`), paired
+with explicit adverse controls proving each oracle turns RED on fault injection.
+Readers are compiler, runtime, browser-engine, and release-qualification engineers.
+Category: System Acceptance.
+
+## Operator workflow
+```bash
+bin/simple test test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl --mode=interpreter
+sh scripts/check/check-sspec-count-truthful.shs test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl
+```
+
+## Compatibility and limitations
+Exercises the real production owners currently on `release/1.0.0`. Admitted
+pure-Simple Stage 4 CLI (`bin/simple test`) qualification runs once the Stage 4
+CLI is deployed; diagnostic pre-landing verification ran under the Rust
+bootstrap seed interpreter (non-admitting). Native AOT/JIT and future M2/M3
+pointer-impl extensions issue separate execution receipts when landed.
+
+## Verification guidance and troubleshooting
+- Every `compare_evidence` call uses a closed `oracle_spec(...)`: undeclared
+  fields, parse errors, or mismatched selectors fail closed.
+- The `PTR-PERF-01` fault-calibration scenario explicitly mutates expected
+  selectors, drops a closed-oracle check, corrupts a candidate checksum, and
+  truncates JSON to prove each check turns `EvidenceStatus.failed`.
+- Companion scenario manual:
+  `doc/06_spec/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.md`
+"""
+# @req PTR-POLICY-01 PTR-ENGINE-01 PTR-LOAD-01 PTR-WEB-01 PTR-RACE-01 PTR-PERF-01
+# @manual_section: Adaptive storage and stable pointers release acceptance
+
+use std.spec.*
+use std.common.spec.evidence.model.{
+    check_exact_selector, selector_json_pointer, oracle_spec, EvidenceStatus
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.json_document.{json_to_evidence}
+
+use compiler.common.data.data_schema_contracts.{
+    DataDeclOriginV1, DataDeclProvenanceV1, DataPolicyKindV1,
+    DataRuleSpecificityV1, DataRuleStrengthV1, DataPolicyRuleV1,
+    data_decl_provenance_v1, data_policy_rule_v1
+}
+use compiler.common.data.data_schema_resolver.{
+    data_attr_storage_resolve_v1, data_policy_rules_from_sdn_v1
+}
+use compiler.semantics.perf_facts.collection_contracts.{
+    CollectionOriginV1, CollectionCreationKind
+}
+use compiler.semantics.perf.resolved_collection_policy.{
+    collection_source_rules_v1, resolved_collection_policy_for_site_v1
+}
+use compiler.common.data.attribute_schema_v1.{
+    AttrPlacementV1, AttrLayoutV1, AttrOwnerV1, AttributeStoreV1,
+    attr_placement_from_token_v1, attr_placement_token_v1,
+    attr_layout_from_token_v1, attr_layout_token_v1,
+    attr_store_for_token_v1, attr_store_indexed_v1, attr_store_detached_v1,
+    attr_i64_store_v1, attr_group_store_v1
+}
+use compiler.frontend.core._AstExpr.expr_attr_switch.{
+    expr_attr_switch_apply_config, expr_attr_switch_apply_sdn,
+    expr_attr_extra_placement, expr_attr_extra_present,
+    expr_attr_extra_write, expr_attr_extra_read,
+    expr_attr_s_val_placement, expr_attr_s_val_present,
+    expr_attr_s_val_write, expr_attr_s_val_read,
+    expr_attr_op_placement, expr_attr_op_present,
+    expr_attr_op_write, expr_attr_op_read, expr_attr_op_retire,
+    expr_attr_side_layout, expr_attr_i64_round_trips, expr_attr_text_round_trips
+}
+use compiler.common.cache_contract.data_policy_cache_identity_v1.{
+    DATA_POLICY_CACHE_CONTRACT_V1, DataPolicyArtifactScopeV1,
+    data_policy_cache_key_v1, data_policy_cache_admit_v1
+}
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
+use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_new_with_identity}
+use compiler.loader.hot_swap_pin.{
+    HotSwapSlot, hot_swap_slot_load, hot_swap_try, hot_swap_read_begin,
+    hot_swap_read_end, hot_swap_reclaim, hot_swap_image_live, hot_swap_rollback
+}
+use std.common.ui.gpu_web_capacity_manifest.{gpu_web_capacity_manifest_compile_time_default}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.dom.{
+    DomBuildResult, DOM_NO_ID_I64,
+    dom_builder_new, dom_builder_open_document, dom_builder_open_element,
+    dom_builder_attribute, dom_builder_text, dom_builder_close, dom_builder_finish,
+    dom_arena_node_count, dom_arena_canonical_text, dom_arena_attribute_value,
+    dom_arena_attribute_index, dom_arena_node_id, dom_node_id,
+    dom_build_result_snapshot, dom_snapshot_supersedes, dom_snapshot_id_live
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, DomNodeRoute, dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.js.dom_bridge.{JsDomBridge}
+use compiler.common.data.representation_migration.{
+    MigrationCoordinatorV1,
+    migration_coordinator_new_v1, migration_acquire_lease_v1,
+    migration_release_lease_v1, migration_stage_v1, migration_validate_v1,
+    migration_commit_v1, migration_rollback_v1
+}
+
+# ============================================================================
+# Deterministic JSON evidence helpers & test owner adapters
+# ============================================================================
+
+fn _json_str(key: text, value: text) -> text:
+    "\"{key}\":\"{value}\""
+
+fn _json_bool(key: text, value: bool) -> text:
+    val v = if value: "true" else: "false"
+    "\"{key}\":{v}"
+
+fn _json_i64(key: text, value: i64) -> text:
+    "\"{key}\":{value}"
+
+fn _json_obj(fields: [text]) -> text:
+    "{{" + fields.join(",") + "}}"
+
+class AcceptanceCellsV1:
+    cells: [i64?]
+
+impl AcceptanceCellsV1:
+    static fn create() -> AcceptanceCellsV1:
+        AcceptanceCellsV1(cells: [])
+
+impl AttrOwnerV1<i64> for AcceptanceCellsV1:
+    fn owner_read(node: i64) -> i64?:
+        if node < 0 or node >= self.cells.len():
+            return None
+        self.cells[node]
+    me owner_write(node: i64, value: i64?):
+        while self.cells.len() <= node:
+            self.cells = self.cells.push(None)
+        self.cells[node] = value
+
+fn _make_attr_store(token: text) -> AttributeStoreV1<i64>:
+    if token == "direct":
+        return attr_store_for_token_v1("extra", token, AcceptanceCellsV1.create()).unwrap()
+    if token == "array_index":
+        return attr_store_indexed_v1<i64>("extra", AcceptanceCellsV1.create())
+    attr_store_detached_v1<i64>("extra", attr_placement_from_token_v1(token).unwrap()).unwrap()
+
+fn _binary_expr_collection_origin() -> CollectionOriginV1:
+    CollectionOriginV1(
+        legacy_site_id: "ast://compiler/ast/binary_expr#ops#1",
+        module_key: "compiler/ast/binary_expr",
+        owner_path: "compiler.ast.BinaryExpr",
+        binding_name: "ops",
+        creation_kind: CollectionCreationKind.Local,
+        token_fingerprint: "tok-v1-fnv64:bin1",
+        type_fingerprint: "ctype-fnv64:bin1",
+        origin_id: "corigin-v1:ast-bin-1"
+    )
+
+fn _hotswap_unit_identity() -> UnitIdentity:
+    UnitIdentity(
+        iface_digest: "iface-v1-ptr-accept",
+        abi_digest: "abi-v1-ptr-accept",
+        target_triple: "x86_64-unknown-linux-gnu",
+        policy: "release",
+        capabilities: ["io"]
+    )
+
+fn _hotswap_image(code: u8) -> [u8]:
+    var opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+    opts.unit_identity_bytes = unit_identity_encode(_hotswap_unit_identity()).bytes()
+    generate_smf_with_options([code, 0xC3], opts)
+
+fn _hotswap_manifest_row() -> SmfManifestEntry:
+    val id = _hotswap_unit_identity()
+    smf_manifest_entry_new_with_identity(
+        "ptr_accept_unit.spl", "build/ptr_accept_unit.smf", 1, "cranelift", 0,
+        true, false, false, id.policy, id.capabilities, id.iface_digest,
+        id.abi_digest, [], [], id.target_triple
+    )
+
+fn _build_dom_arena_fixture() -> DomBuildResult:
+    var b = dom_builder_new()
+    b = dom_builder_open_document(b)
+    b = dom_builder_open_element(b, "html", "")
+    b = dom_builder_open_element(b, "body", "")
+    b = dom_builder_attribute(b, "id", "app", "")
+    b = dom_builder_attribute(b, "data-role", "root", "")
+    b = dom_builder_text(b, "ready")
+    b = dom_builder_close(b)
+    b = dom_builder_close(b)
+    b = dom_builder_close(b)
+    dom_builder_finish(b, gpu_web_capacity_manifest_compile_time_default())
+
+fn _build_bridge_dom_fixture() -> BeDomNode:
+    var doc = BeDomNode.document()
+    doc.node_id = 1
+    var body = BeDomNode.element_with_id(2, "body")
+    body.set_attr("id", "doc-body")
+    var src_box = BeDomNode.element_with_id(3, "div")
+    src_box.set_attr("id", "src-box")
+    var child_a = BeDomNode.element_with_id(4, "span")
+    child_a.set_attr("id", "child-a")
+    child_a.set_attr("data-token", "alpha")
+    src_box.children.push(child_a)
+    var dst_box = BeDomNode.element_with_id(5, "section")
+    dst_box.set_attr("id", "dst-box")
+    body.children.push(src_box)
+    body.children.push(dst_box)
+    doc.children.push(body)
+    doc
+
+fn _emit_perf_receipt_json(corrupt_candidate: bool) -> text:
+    # Deterministic sparse workload: 120 node IDs at stride 4 (0..476),
+    # retiring every 4th node (30 retired -> 90 live).
+    var baseline_col = attr_store_detached_v1<i64>("extra", AttrPlacementV1.Column).unwrap()
+    var cand_i64 = attr_i64_store_v1("extra", AttrPlacementV1.ArrayIndex).unwrap()
+    var cand_hash = attr_i64_store_v1("extra", AttrPlacementV1.SparseHash).unwrap()
+    var grp_aos = attr_group_store_v1<i64>("bin_attrs", AttrPlacementV1.ArrayIndex, 3, AttrLayoutV1.Aos).unwrap()
+    var grp_soa = attr_group_store_v1<i64>("bin_attrs", AttrPlacementV1.ArrayIndex, 3, AttrLayoutV1.Soa).unwrap()
+
+    var i: i64 = 0
+    while i < 120:
+        val node = i * 4
+        val v0 = i * 11 + 3
+        val v1 = i * 7 - 5
+        val v2 = i % 13
+        val _b = baseline_col.set(node, v0)
+        val _c = cand_i64.set(node, v0)
+        val _h = cand_hash.set(node, v0)
+        val _a0 = grp_aos.set(node, 0, v0)
+        val _a1 = grp_aos.set(node, 1, v1)
+        val _a2 = grp_aos.set(node, 2, v2)
+        val _s0 = grp_soa.set(node, 0, v0)
+        val _s1 = grp_soa.set(node, 1, v1)
+        val _s2 = grp_soa.set(node, 2, v2)
+        i = i + 1
+
+    i = 0
+    while i < 120:
+        if i % 4 == 0:
+            val node = i * 4
+            val _rb = baseline_col.retire(node)
+            val _rc = cand_i64.retire(node)
+            val _rh = cand_hash.retire(node)
+            val _ra = grp_aos.retire(node)
+            val _rs = grp_soa.retire(node)
+        i = i + 1
+
+    if corrupt_candidate:
+        # Live fault-calibration injection: mutate one live candidate element
+        # in the real producer store before computing parity checksums.
+        val _fault = cand_i64.set(4, -999999)
+
+    var base_sum: i64 = 0
+    var cand_sum: i64 = 0
+    var hash_sum: i64 = 0
+    var aos_sum: i64 = 0
+    var soa_sum: i64 = 0
+    i = 0
+    while i < 120:
+        val node = i * 4
+        if i % 4 != 0:
+            base_sum = base_sum + baseline_col.get(node).unwrap()
+            cand_sum = cand_sum + cand_i64.get(node).unwrap()
+            hash_sum = hash_sum + cand_hash.get(node).unwrap()
+            aos_sum = aos_sum + grp_aos.get(node, 0).unwrap() + grp_aos.get(node, 1).unwrap() + grp_aos.get(node, 2).unwrap()
+            soa_sum = soa_sum + grp_soa.get(node, 0).unwrap() + grp_soa.get(node, 1).unwrap() + grp_soa.get(node, 2).unwrap()
+        i = i + 1
+
+    val checksum_parity = (base_sum == cand_sum) and (cand_sum == hash_sum) and (aos_sum == soa_sum) and (base_sum > 0)
+    # Dense column allocates slots up to max node id + 1 (477), while compact array_index
+    # allocates 120 row slots (grp_soa.live.len() == 120) holding 90 live rows (grp_soa.rows() == 90).
+    val dense_slots = baseline_col.side_slots()
+    val compact_allocated = grp_soa.live.len()
+    val compact_lt_dense = compact_allocated < dense_slots and compact_allocated == 120 and dense_slots == 477
+
+    _json_obj([
+        _json_i64("baseline_live", baseline_col.len()),
+        _json_i64("candidate_i64_live", cand_i64.len()),
+        _json_i64("candidate_hash_live", cand_hash.len()),
+        _json_i64("aos_rows", grp_aos.rows()),
+        _json_i64("soa_rows", grp_soa.rows()),
+        _json_i64("compact_allocated", compact_allocated),
+        _json_bool("checksum_parity", checksum_parity),
+        _json_bool("compact_footprint_lt_dense", compact_lt_dense),
+        _json_str("aos_layout", grp_aos.layout_token()),
+        _json_str("soa_layout", grp_soa.layout_token())
+    ])
+
+# ============================================================================
+# PTR-POLICY-01: Policy Resolution, SPL vs SDN Parity & M0 Pointer Rejection
+# ============================================================================
+
+describe "PTR-POLICY-01: adaptive storage policy resolution and fail-closed diagnostics":
+    it "resolves equivalent SPL and SDN pins to identical canonical digests across AST and collection sites":
+        # @req PTR-POLICY-01
+        step("Resolve equivalent SPL and SDN collection pins on an AST binary-expression site")
+        val origin = _binary_expr_collection_origin()
+        val spl_col_rules = collection_source_rules_v1(
+            origin.legacy_site_id, "hash", "src/compiler/ast/binary_expr.spl", 14, "compiler.ast"
+        ).unwrap()
+        val sdn_col_src = "data_policy:\n    rules:\n        bin_ops:\n            site: \"ast://compiler/ast/binary_expr#ops#1\"\n            algorithm: \"hash\"\n            pin: true\n"
+        val sdn_col_rules = data_policy_rules_from_sdn_v1(
+            sdn_col_src, "config/data_policy/compiler_ast_binary_expr.sdn", "compiler.ast"
+        ).unwrap()
+        val pol_spl = resolved_collection_policy_for_site_v1(origin, spl_col_rules, "new_snapshot").unwrap()
+        val pol_sdn = resolved_collection_policy_for_site_v1(origin, sdn_col_rules, "new_snapshot").unwrap()
+
+        step("Resolve @node_tree attribute storage precedence across site, type, module, and project rules")
+        val attr_sdn_src = "data_policy:\n    rules:\n        proj_default:\n            project: \"simple\"\n            layout: \"direct\"\n            pin: false\n        mod_rule:\n            module: \"compiler.ast\"\n            layout: \"column\"\n            pin: false\n        type_rule:\n            type: \"compiler.ast.BinaryExpr\"\n            layout: \"array_index\"\n            pin: false\n        site_rule:\n            site: \"compiler.ast.BinaryExpr.extra\"\n            layout: \"sparse_hash\"\n            pin: false\n"
+        val attr_sdn_rules = data_policy_rules_from_sdn_v1(
+            attr_sdn_src, "config/data_policy/compiler_ast_binary_expr.sdn", "compiler.ast"
+        ).unwrap()
+        val attr_sdn_choice = data_attr_storage_resolve_v1(
+            "compiler.ast", "compiler.ast.BinaryExpr", "extra", attr_sdn_rules, "direct"
+        ).unwrap()
+        val attr_spl_rule = data_policy_rule_v1(
+            DataPolicyKindV1.Layout, "compiler.ast.BinaryExpr.extra",
+            DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "sparse_hash", false,
+            data_decl_provenance_v1(DataDeclOriginV1.Spl, "src/compiler/ast/binary_expr.spl", 21, "compiler.ast")
+        )
+        val attr_spl_choice = data_attr_storage_resolve_v1(
+            "compiler.ast", "compiler.ast.BinaryExpr", "extra", [attr_spl_rule], "direct"
+        ).unwrap()
+
+        step("Verify SPL vs SDN parity and provenance preservation via closed JSON evidence")
+        val payload = _json_obj([
+            _json_str("collection_choice", pol_spl.choice.choice),
+            _json_bool("digests_equal", pol_spl.canonical_policy_digest == pol_sdn.canonical_policy_digest),
+            _json_i64("digest_len", pol_spl.canonical_policy_digest.len()),
+            _json_str("spl_origin_path", pol_spl.provenances[0].path),
+            _json_str("sdn_origin_path", pol_sdn.provenances[0].path),
+            _json_str("attr_sdn_choice", attr_sdn_choice.choice),
+            _json_str("attr_spl_choice", attr_spl_choice.choice)
+        ])
+        val evidence = json_to_evidence(payload, "ptr/policy/parity/1")
+        expect(evidence.parse_ok).to_equal(true)
+        val oracle = oracle_spec("ptr/policy/parity/1", [
+            check_exact_selector(selector_json_pointer("/collection_choice"), "hash"),
+            check_exact_selector(selector_json_pointer("/digests_equal"), "true"),
+            check_exact_selector(selector_json_pointer("/digest_len"), "64"),
+            check_exact_selector(selector_json_pointer("/spl_origin_path"), "src/compiler/ast/binary_expr.spl"),
+            check_exact_selector(selector_json_pointer("/sdn_origin_path"), "config/data_policy/compiler_ast_binary_expr.sdn"),
+            check_exact_selector(selector_json_pointer("/attr_sdn_choice"), "sparse_hash"),
+            check_exact_selector(selector_json_pointer("/attr_spl_choice"), "sparse_hash")
+        ])
+        val verdict = compare_evidence(evidence, oracle)
+        expect(verdict.status).to_equal(EvidenceStatus.passed)
+        expect(verdict.summary).to_equal("7 check(s) passed")
+
+    it "rejects conflicting hard pins and emits M0 diagnostics for legacy array_ptr and hash_ptr":
+        # @req PTR-POLICY-01
+        step("Submit conflicting SPL and SDN hard pins to both collection and AST attribute resolvers")
+        val origin = _binary_expr_collection_origin()
+        val spl_col = collection_source_rules_v1(
+            origin.legacy_site_id, "hash", "src/compiler/ast/binary_expr.spl", 14, "compiler.ast"
+        ).unwrap()
+        val sdn_col_conflict_src = "data_policy:\n    rules:\n        bin_ops_conflict:\n            site: \"ast://compiler/ast/binary_expr#ops#1\"\n            algorithm: \"ordered\"\n            pin: true\n"
+        val sdn_col_conflict = data_policy_rules_from_sdn_v1(
+            sdn_col_conflict_src, "config/conflict.sdn", "compiler.ast"
+        ).unwrap()
+        var merged_col: [DataPolicyRuleV1] = []
+        for r in spl_col:
+            merged_col.push(r)
+        for r in sdn_col_conflict:
+            merged_col.push(r)
+        val col_res = resolved_collection_policy_for_site_v1(origin, merged_col, "next_build")
+
+        val spl_attr_pin = data_policy_rule_v1(
+            DataPolicyKindV1.Layout, "compiler.ast.BinaryExpr.extra",
+            DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "column", false,
+            data_decl_provenance_v1(DataDeclOriginV1.Spl, "src/compiler/ast/binary_expr.spl", 21, "compiler.ast")
+        )
+        val sdn_attr_pin = data_policy_rule_v1(
+            DataPolicyKindV1.Layout, "compiler.ast.BinaryExpr.extra",
+            DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "sparse_hash", false,
+            data_decl_provenance_v1(DataDeclOriginV1.Sdn, "config/conflict.sdn", 9, "compiler.ast")
+        )
+        val attr_conflict_res = data_attr_storage_resolve_v1(
+            "compiler.ast", "compiler.ast.BinaryExpr", "extra", [spl_attr_pin, sdn_attr_pin], "direct"
+        )
+
+        step("Verify M0 legacy pointer tokens parse and fail closed with documented diagnostics")
+        val ap_tok = attr_placement_from_token_v1("array_ptr").unwrap()
+        val hp_tok = attr_placement_from_token_v1("hash_ptr").unwrap()
+        val ap_store = attr_store_detached_v1<i64>("extra", ap_tok)
+        val hp_store = attr_store_detached_v1<i64>("extra", hp_tok)
+        val ap_diag_ok = ap_store.is_err() and ap_store.unwrap_err().contains("array_ptr is unsupported: no safe element reference survives side-array growth or hash rehash")
+        val hp_diag_ok = hp_store.is_err() and hp_store.unwrap_err().contains("hash_ptr is unsupported: no safe element reference survives side-array growth or hash rehash")
+
+        step("Verify all four fail-closed policy adverse controls via closed JSON evidence")
+        val payload = _json_obj([
+            _json_bool("collection_conflict_rejected", col_res.is_err()),
+            _json_bool("attr_conflict_rejected", attr_conflict_res.is_err()),
+            _json_bool("array_ptr_rejected", ap_store.is_err()),
+            _json_bool("hash_ptr_rejected", hp_store.is_err()),
+            _json_bool("array_ptr_m0_diag", ap_diag_ok),
+            _json_bool("hash_ptr_m0_diag", hp_diag_ok)
+        ])
+        val evidence = json_to_evidence(payload, "ptr/policy/adverse/1")
+        expect(evidence.parse_ok).to_equal(true)
+        val oracle = oracle_spec("ptr/policy/adverse/1", [
+            check_exact_selector(selector_json_pointer("/collection_conflict_rejected"), "true"),
+            check_exact_selector(selector_json_pointer("/attr_conflict_rejected"), "true"),
+            check_exact_selector(selector_json_pointer("/array_ptr_rejected"), "true"),
+            check_exact_selector(selector_json_pointer("/hash_ptr_rejected"), "true"),
+            check_exact_selector(selector_json_pointer("/array_ptr_m0_diag"), "true"),
+            check_exact_selector(selector_json_pointer("/hash_ptr_m0_diag"), "true")
+        ])
+        val verdict = compare_evidence(evidence, oracle)
+        expect(verdict.status).to_equal(EvidenceStatus.passed)
+        expect(verdict.summary).to_equal("6 check(s) passed")
+
+# ============================================================================
+# PTR-ENGINE-01: AST Storage Switch Vertical Slice
+# ============================================================================
+
+describe "PTR-ENGINE-01: AST storage switch vertical slice across all four placements":
+    it "round-trips values, distinguishes valid zero from absent, retires entries, and rejects pointer tokens on V1 switch":
+        # @req PTR-ENGINE-01
+        step("Exercise AttributeStoreV1 across direct, column, array_index, and sparse_hash")
+        var placements_passed: i64 = 0
+        var zero_vs_absent_all: bool = true
+        var retired_gone_all: bool = true
+        for tok in ["direct", "column", "array_index", "sparse_hash"]:
+            var store = _make_attr_store(tok)
+            val _s0 = store.set(0, 0)
+            val _s3 = store.set(3, 9000000000)
+            val _s7 = store.set(7, -5)
+            val _s9 = store.set(9, 3)
+            val zero_ok = store.has(0) and store.get(0).unwrap() == 0 and (not store.has(11)) and store.get(11).is_err()
+            val vals_ok = store.get(3).unwrap() == 9000000000 and store.get(7).unwrap() == -5 and store.get(9).unwrap() == 3
+            val ret_first = store.retire(9)
+            val ret_second = store.retire(9)
+            val gone_ok = ret_first and (not ret_second) and (not store.has(9)) and store.get(9).is_err() and store.len() == 3
+            if not zero_ok:
+                zero_vs_absent_all = false
+            if not gone_ok:
+                retired_gone_all = false
+            if zero_ok and vals_ok and gone_ok:
+                placements_passed = placements_passed + 1
+
+        step("Switch real expr_attr_switch across direct, column, array_index, sparse_hash, and SDN rules")
+        expect(expr_attr_switch_apply_config("").is_ok()).to_equal(true)
+        val off_placement = expr_attr_extra_placement()
+        val off_present = expr_attr_extra_present()
+
+        expect(expr_attr_switch_apply_config("extra=array_index,s_val=sparse_hash,op=column,layout=aos").is_ok()).to_equal(true)
+        val active_extra_p = expr_attr_extra_placement()
+        val active_sval_p = expr_attr_s_val_placement()
+        val active_op_p = expr_attr_op_placement()
+        val active_layout = expr_attr_side_layout()
+        expr_attr_extra_write(4, 0)
+        expr_attr_extra_write(8, 42)
+        val extra_zero_read = expr_attr_extra_read(4)
+        val extra_absent_read = expr_attr_extra_read(99)
+        expr_attr_extra_write(8, -1)
+        val extra_after_retire = expr_attr_extra_present()
+
+        expr_attr_s_val_write(4, "bin_add")
+        val sval_read = expr_attr_s_val_read(4)
+        expr_attr_op_write(4, 17)
+        val op_read = expr_attr_op_read(4)
+        expr_attr_op_retire(4)
+        val op_after_retire = expr_attr_op_present()
+
+        val sdn_switch = "data_policy:\n    rules:\n        extra_hash:\n            site: \"compiler.ast.Expr.extra\"\n            layout: \"sparse_hash\"\n            pin: false\n"
+        expect(expr_attr_switch_apply_sdn(sdn_switch, "switch.sdn", "").is_ok()).to_equal(true)
+        val sdn_extra_p = expr_attr_extra_placement()
+
+        step("Verify adverse control: V1 switch rejects array_ptr and hash_ptr and resets to direct")
+        val ptr_err_a = expr_attr_switch_apply_config("extra=array_ptr")
+        val post_err_a = expr_attr_extra_placement()
+        expect(expr_attr_switch_apply_config("s_val=sparse_hash").is_ok()).to_equal(true)
+        expect(expr_attr_s_val_placement()).to_equal("sparse_hash")
+        val ptr_err_h = expr_attr_switch_apply_config("s_val=hash_ptr")
+        val post_err_h = expr_attr_s_val_placement()
+        val _reset = expr_attr_switch_apply_config("")
+
+        step("Verify all engine vertical-slice invariants via closed JSON evidence")
+        val payload = _json_obj([
+            _json_i64("placements_passed", placements_passed),
+            _json_bool("zero_vs_absent_all", zero_vs_absent_all),
+            _json_bool("retired_gone_all", retired_gone_all),
+            _json_str("off_placement", off_placement),
+            _json_i64("off_present", off_present),
+            _json_str("active_extra", active_extra_p),
+            _json_str("active_sval", active_sval_p),
+            _json_str("active_op", active_op_p),
+            _json_str("active_layout", active_layout),
+            _json_i64("extra_zero_read", extra_zero_read),
+            _json_i64("extra_absent_read", extra_absent_read),
+            _json_i64("extra_after_retire", extra_after_retire),
+            _json_str("sval_read", sval_read),
+            _json_i64("op_read", op_read),
+            _json_i64("op_after_retire", op_after_retire),
+            _json_str("sdn_extra", sdn_extra_p),
+            _json_bool("array_ptr_rejected", ptr_err_a.is_err() and post_err_a == "direct"),
+            _json_bool("hash_ptr_rejected", ptr_err_h.is_err() and post_err_h == "direct")
+        ])
+        val evidence = json_to_evidence(payload, "ptr/engine/slice/1")
+        expect(evidence.parse_ok).to_equal(true)
+        val oracle = oracle_spec("ptr/engine/slice/1", [
+            check_exact_selector(selector_json_pointer("/placements_passed"), "4"),
+            check_exact_selector(selector_json_pointer("/zero_vs_absent_all"), "true"),
+            check_exact_selector(selector_json_pointer("/retired_gone_all"), "true"),
+            check_exact_selector(selector_json_pointer("/off_placement"), "direct"),
+            check_exact_selector(selector_json_pointer("/off_present"), "-1"),
+            check_exact_selector(selector_json_pointer("/active_extra"), "array_index"),
+            check_exact_selector(selector_json_pointer("/active_sval"), "sparse_hash"),
+            check_exact_selector(selector_json_pointer("/active_op"), "column"),
+            check_exact_selector(selector_json_pointer("/active_layout"), "aos"),
+            check_exact_selector(selector_json_pointer("/extra_zero_read"), "0"),
+            check_exact_selector(selector_json_pointer("/extra_absent_read"), "-1"),
+            check_exact_selector(selector_json_pointer("/extra_after_retire"), "1"),
+            check_exact_selector(selector_json_pointer("/sval_read"), "bin_add"),
+            check_exact_selector(selector_json_pointer("/op_read"), "17"),
+            check_exact_selector(selector_json_pointer("/op_after_retire"), "0"),
+            check_exact_selector(selector_json_pointer("/sdn_extra"), "sparse_hash"),
+            check_exact_selector(selector_json_pointer("/array_ptr_rejected"), "true"),
+            check_exact_selector(selector_json_pointer("/hash_ptr_rejected"), "true")
+        ])
+        val verdict = compare_evidence(evidence, oracle)
+        expect(verdict.status).to_equal(EvidenceStatus.passed)
+        expect(verdict.summary).to_equal("18 check(s) passed")
+
+# ============================================================================
+# PTR-LOAD-01: Cache Identity Partitioning, Admission & Hot-Swap Rollback
+# ============================================================================
+
+describe "PTR-LOAD-01: cache identity separation, fail-closed admission, and hot-swap rollback":
+    it "separates semantic vs physical cache keys, mints fresh owner ids, and rejects invalid artifacts":
+        # @req PTR-LOAD-01
+        step("Compute partitioned cache keys across layout, instrumentation, and schema edits")
+        val base = data_policy_cache_key_v1("sch-v1", "exp-v1", "column", "hash", false, "linux-aarch64", 1)
+        val phys_only = data_policy_cache_key_v1("sch-v1", "exp-v1", "sparse_hash", "ordered", false, "linux-aarch64", 1)
+        val instr_only = data_policy_cache_key_v1("sch-v1", "exp-v1", "column", "hash", true, "linux-aarch64", 2)
+        val sem_edit = data_policy_cache_key_v1("sch-v2", "exp-v1", "column", "hash", false, "linux-aarch64", 1)
+
+        step("Admit one valid artifact twice and verify fresh strictly increasing owner_instance_id")
+        val good_art = DataPolicyArtifactScopeV1(
+            contract_version: DATA_POLICY_CACHE_CONTRACT_V1,
+            snapshot_id: "snap-100",
+            artifact_digest: base.combined_cache_key,
+            rr_complete: true,
+            corrupt: false,
+            generation: 7
+        )
+        val a1 = data_policy_cache_admit_v1(base, "snap-100", 7, good_art)
+        val a2 = data_policy_cache_admit_v1(base, "snap-100", 7, good_art)
+
+        step("Exercise all five fail-closed admission rejection gates")
+        val bad_ver = data_policy_cache_admit_v1(base, "snap-100", 7, DataPolicyArtifactScopeV1(
+            contract_version: 99, snapshot_id: "snap-100", artifact_digest: base.combined_cache_key,
+            rr_complete: true, corrupt: false, generation: 7))
+        val bad_corrupt = data_policy_cache_admit_v1(base, "snap-100", 7, DataPolicyArtifactScopeV1(
+            contract_version: 1, snapshot_id: "snap-100", artifact_digest: base.combined_cache_key,
+            rr_complete: true, corrupt: true, generation: 7))
+        val bad_rr = data_policy_cache_admit_v1(base, "snap-100", 7, DataPolicyArtifactScopeV1(
+            contract_version: 1, snapshot_id: "snap-100", artifact_digest: base.combined_cache_key,
+            rr_complete: false, corrupt: false, generation: 7))
+        val bad_snap = data_policy_cache_admit_v1(base, "snap-100", 7, DataPolicyArtifactScopeV1(
+            contract_version: 1, snapshot_id: "snap-stale", artifact_digest: base.combined_cache_key,
+            rr_complete: true, corrupt: false, generation: 7))
+        val bad_gen = data_policy_cache_admit_v1(base, "snap-100", 7, DataPolicyArtifactScopeV1(
+            contract_version: 1, snapshot_id: "snap-100", artifact_digest: base.combined_cache_key,
+            rr_complete: true, corrupt: false, generation: 6))
+
+        step("Verify cache identity and admission verdicts via closed JSON evidence")
+        val payload = _json_obj([
+            _json_bool("layout_keeps_semantic", phys_only.semantic_digest == base.semantic_digest),
+            _json_bool("layout_changes_physical", phys_only.physical_digest != base.physical_digest),
+            _json_bool("xray_changes_instr", instr_only.instrumentation_digest != base.instrumentation_digest and instr_only.semantic_digest == base.semantic_digest),
+            _json_bool("schema_changes_both", sem_edit.semantic_digest != base.semantic_digest and sem_edit.physical_digest != base.physical_digest),
+            _json_bool("fresh_owner_minted", a1.admitted and a2.admitted and a2.owner_instance_id > a1.owner_instance_id),
+            _json_str("bad_ver_reason", bad_ver.reason),
+            _json_str("bad_corrupt_reason", bad_corrupt.reason),
+            _json_str("bad_rr_reason", bad_rr.reason),
+            _json_str("bad_snap_reason", bad_snap.reason),
+            _json_str("bad_gen_reason", bad_gen.reason)
+        ])
+        val evidence = json_to_evidence(payload, "ptr/load/cache/1")
+        expect(evidence.parse_ok).to_equal(true)
+        val oracle = oracle_spec("ptr/load/cache/1", [
+            check_exact_selector(selector_json_pointer("/layout_keeps_semantic"), "true"),
+            check_exact_selector(selector_json_pointer("/layout_changes_physical"), "true"),
+            check_exact_selector(selector_json_pointer("/xray_changes_instr"), "true"),
+            check_exact_selector(selector_json_pointer("/schema_changes_both"), "true"),
+            check_exact_selector(selector_json_pointer("/fresh_owner_minted"), "true"),
+            check_exact_selector(selector_json_pointer("/bad_ver_reason"), "cache-version-mismatch"),
+            check_exact_selector(selector_json_pointer("/bad_corrupt_reason"), "corrupt-artifact-rejected"),
+            check_exact_selector(selector_json_pointer("/bad_rr_reason"), "incomplete-rr-requires-rebuild"),
+            check_exact_selector(selector_json_pointer("/bad_snap_reason"), "wrong-snapshot-reference"),
+            check_exact_selector(selector_json_pointer("/bad_gen_reason"), "replayed-generation-rejected")
+        ])
+        val verdict = compare_evidence(evidence, oracle)
+        expect(verdict.status).to_equal(EvidenceStatus.passed)
+        expect(verdict.summary).to_equal("10 check(s) passed")
+
+    it "rolls back a failed hot-swap image load while preserving active root and pinned reader reclamation":
+        # @req PTR-LOAD-01
+        step("Load generation 0 SMF image, stage generation 1, pin a reader, and roll back")
+        val v0 = _hotswap_image(0x90)
+        val v1 = _hotswap_image(0x91)
+        val slot = hot_swap_slot_load(_hotswap_manifest_row(), v0).unwrap()
+        val next_gen = hot_swap_try(slot, 0, v1).unwrap()
+        val pinned_v1 = hot_swap_read_begin(slot).unwrap()
+        val pinned_gen = pinned_v1.generation()
+        val rolled_gen = hot_swap_rollback(slot, next_gen).unwrap()
+        val live_while_pinned = hot_swap_image_live(slot, 1)
+
+        step("Verify new reader sees generation 0 active root and pinned generation 1 reclaims after release")
+        val fresh_r = hot_swap_read_begin(slot).unwrap()
+        val active_gen = fresh_r.generation()
+        val active_bytes_match = fresh_r.image() == v0
+        hot_swap_read_end(fresh_r)
+        hot_swap_read_end(pinned_v1)
+        val reclaimed = hot_swap_reclaim(slot)
+        val live_after_reclaim = hot_swap_image_live(slot, 1)
+
+        step("Verify adverse control: rolling back a stale non-current generation fails closed")
+        val stale_rb = hot_swap_rollback(slot, 99)
+        val stale_rb_ok = stale_rb.is_err() and stale_rb.unwrap_err().contains("SMF-E-HOTSWAP-STALE")
+
+        val payload = _json_obj([
+            _json_i64("pinned_gen", pinned_gen),
+            _json_i64("rolled_gen", rolled_gen),
+            _json_bool("live_while_pinned", live_while_pinned),
+            _json_i64("active_gen", active_gen),
+            _json_bool("active_bytes_match", active_bytes_match),
+            _json_i64("reclaimed", reclaimed),
+            _json_bool("live_after_reclaim", live_after_reclaim),
+            _json_bool("stale_rollback_rejected", stale_rb_ok)
+        ])
+        val evidence = json_to_evidence(payload, "ptr/load/hotswap/1")
+        expect(evidence.parse_ok).to_equal(true)
+        val oracle = oracle_spec("ptr/load/hotswap/1", [
+            check_exact_selector(selector_json_pointer("/pinned_gen"), "1"),
+            check_exact_selector(selector_json_pointer("/rolled_gen"), "0"),
+            check_exact_selector(selector_json_pointer("/live_while_pinned"), "true"),
+            check_exact_selector(selector_json_pointer("/active_gen"), "0"),
+            check_exact_selector(selector_json_pointer("/active_bytes_match"), "true"),
+            check_exact_selector(selector_json_pointer("/reclaimed"), "1"),
+            check_exact_selector(selector_json_pointer("/live_after_reclaim"), "false"),
+            check_exact_selector(selector_json_pointer("/stale_rollback_rejected"), "true")
+        ])
+        val verdict = compare_evidence(evidence, oracle)
+        expect(verdict.status).to_equal(EvidenceStatus.passed)
+        expect(verdict.summary).to_equal("8 check(s) passed")
+
+# ============================================================================
+# PTR-WEB-01: Browser DOM Arena & JS Bridge Identity Isolation
+# ============================================================================
+
+describe "PTR-WEB-01: browser DOM arena canonical order and script bridge identity isolation":
+    it "preserves canonical DOM/attribute order, tracks detach/reparent identity, and rejects expired or unknown nodes":
+        # @req PTR-WEB-01
+        step("Build two identical GPU-web DOM arenas and verify canonical order, attributes, and snapshot epochs")
+        val doc_a = _build_dom_arena_fixture()
+        val doc_b = _build_dom_arena_fixture()
+        val canon_equal = dom_arena_canonical_text(doc_a.arena) == dom_arena_canonical_text(doc_b.arena)
+        val attr_id = dom_arena_attribute_value(doc_a.arena, 2, "id")
+        val attr_role = dom_arena_attribute_value(doc_a.arena, 2, "data-role")
+        val absent_attr = dom_arena_attribute_index(doc_a.arena, 2, "href") == DOM_NO_ID_I64
+
+        val snap1 = dom_build_result_snapshot(doc_a, 1u64)
+        val snap2 = dom_build_result_snapshot(doc_b, 2u64)
+        val epoch_supersedes = dom_snapshot_supersedes(snap2, snap1) and (not dom_snapshot_supersedes(snap1, snap2))
+        val live_node_ok = dom_snapshot_id_live(snap1, dom_arena_node_id(doc_a.arena, 2))
+        val stale_gen_rejected = not dom_snapshot_id_live(snap1, dom_node_id(2u32, 9u32))
+        val oob_node_rejected = not dom_snapshot_id_live(snap1, dom_node_id(99u32, 0u32))
+
+        step("Detach and reparent a node through JsDomBridge while isolating expired and cross-generation routes")
+        val dom = _build_bridge_dom_fixture()
+        val gen1 = DomDocumentGeneration.create(1).unwrap()
+        val idx = dom_identity_index_build(dom, gen1).unwrap()
+        var bridge = JsDomBridge.new(dom, idx)
+
+        val src_route = bridge.route_for_author_id("src-box").unwrap()
+        val dst_route = bridge.route_for_author_id("dst-box").unwrap()
+        val child_route = bridge.route_for_author_id("child-a").unwrap()
+        expect(bridge.add_event_listener(child_route, "click", 701)).to_equal(true)
+        val listeners_before = bridge.get_listeners(child_route, "click").len()
+
+        val detached_node = bridge.node_for_route(child_route).unwrap()
+        expect(bridge.remove_child(src_route, child_route)).to_equal(true)
+        val detached_lookup_none = bridge.node_for_route(child_route).is_none()
+        val detached_listeners_empty = bridge.get_listeners(child_route, "click").len() == 0
+
+        expect(bridge.append_child(dst_route, detached_node)).to_equal(true)
+        val reparented_route = bridge.route_for_author_id("child-a").unwrap()
+        val reparented_token = bridge.get_attribute(reparented_route, "data-token")
+
+        val stale_gen = DomDocumentGeneration.create(99).unwrap()
+        val foreign_route = DomNodeRoute(generation: stale_gen, node_id: reparented_route.node_id)
+        val foreign_read_none = bridge.node_for_route(foreign_route).is_none()
+        val foreign_write_rejected = not bridge.set_attribute(foreign_route, "data-token", "hijack")
+        val foreign_listener_rejected = not bridge.add_event_listener(foreign_route, "click", 999)
+
+        step("Verify DOM arena and bridge isolation outcomes via closed JSON evidence")
+        val payload = _json_obj([
+            _json_bool("canon_equal", canon_equal),
+            _json_str("attr_id", attr_id),
+            _json_str("attr_role", attr_role),
+            _json_bool("absent_attr", absent_attr),
+            _json_bool("epoch_supersedes", epoch_supersedes),
+            _json_bool("live_node_ok", live_node_ok),
+            _json_bool("stale_gen_rejected", stale_gen_rejected),
+            _json_bool("oob_node_rejected", oob_node_rejected),
+            _json_i64("listeners_before", listeners_before),
+            _json_bool("detached_lookup_none", detached_lookup_none),
+            _json_bool("detached_listeners_empty", detached_listeners_empty),
+            _json_str("reparented_token", reparented_token),
+            _json_bool("foreign_read_none", foreign_read_none),
+            _json_bool("foreign_write_rejected", foreign_write_rejected),
+            _json_bool("foreign_listener_rejected", foreign_listener_rejected)
+        ])
+        val evidence = json_to_evidence(payload, "ptr/web/dom/1")
+        expect(evidence.parse_ok).to_equal(true)
+        val oracle = oracle_spec("ptr/web/dom/1", [
+            check_exact_selector(selector_json_pointer("/canon_equal"), "true"),
+            check_exact_selector(selector_json_pointer("/attr_id"), "app"),
+            check_exact_selector(selector_json_pointer("/attr_role"), "root"),
+            check_exact_selector(selector_json_pointer("/absent_attr"), "true"),
+            check_exact_selector(selector_json_pointer("/epoch_supersedes"), "true"),
+            check_exact_selector(selector_json_pointer("/live_node_ok"), "true"),
+            check_exact_selector(selector_json_pointer("/stale_gen_rejected"), "true"),
+            check_exact_selector(selector_json_pointer("/oob_node_rejected"), "true"),
+            check_exact_selector(selector_json_pointer("/listeners_before"), "1"),
+            check_exact_selector(selector_json_pointer("/detached_lookup_none"), "true"),
+            check_exact_selector(selector_json_pointer("/detached_listeners_empty"), "true"),
+            check_exact_selector(selector_json_pointer("/reparented_token"), "alpha"),
+            check_exact_selector(selector_json_pointer("/foreign_read_none"), "true"),
+            check_exact_selector(selector_json_pointer("/foreign_write_rejected"), "true"),
+            check_exact_selector(selector_json_pointer("/foreign_listener_rejected"), "true")
+        ])
+        val verdict = compare_evidence(evidence, oracle)
+        expect(verdict.status).to_equal(EvidenceStatus.passed)
+        expect(verdict.summary).to_equal("15 check(s) passed")
+
+# ============================================================================
+# PTR-RACE-01: Deterministic Epoch Lease & Migration Interleaving
+# ============================================================================
+
+describe "PTR-RACE-01: deterministic epoch lease and transactional migration interleaving":
+    it "keeps epoch E pending retirement across E+1 commit until reader lease release and forbids post-publish rollback":
+        # @req PTR-RACE-01
+        step("Hold a shared reader lease on epoch 1 while staging, validating, and committing epoch 2")
+        val coord = migration_coordinator_new_v1("array_index", 256, 4096)
+        val reader_lease = migration_acquire_lease_v1(coord, false)
+        expect(migration_stage_v1(coord, 1, "sparse_hash", 256, 4096, false, false).is_ok()).to_equal(true)
+        expect(migration_validate_v1(coord).is_ok()).to_equal(true)
+        val committed = migration_commit_v1(coord).unwrap()
+
+        val pending_while_held = coord.pending_retirement_epochs.len()
+        val retired_while_held = coord.retired_epochs.len()
+
+        step("Release reader lease and verify epoch 1 transitions from pending to retired")
+        expect(migration_release_lease_v1(coord, reader_lease.lease_id)).to_equal(true)
+        val pending_after_release = coord.pending_retirement_epochs.len()
+        val retired_after_release = coord.retired_epochs.len()
+        val retired_epoch_val = coord.retired_epochs[0]
+
+        step("Verify post-publication blind rollback is explicitly forbidden")
+        val post_rb = migration_rollback_v1(coord)
+        val post_rb_err = if post_rb.is_err(): post_rb.unwrap_err() else: "unexpected-ok"
+
+        val payload = _json_obj([
+            _json_i64("committed_epoch", committed.epoch),
+            _json_str("committed_repr", committed.representation),
+            _json_i64("pending_while_held", pending_while_held),
+            _json_i64("retired_while_held", retired_while_held),
+            _json_i64("pending_after_release", pending_after_release),
+            _json_i64("retired_after_release", retired_after_release),
+            _json_i64("retired_epoch_val", retired_epoch_val),
+            _json_str("post_publish_rollback", post_rb_err)
+        ])
+        val evidence = json_to_evidence(payload, "ptr/race/lease/1")
+        expect(evidence.parse_ok).to_equal(true)
+        val oracle = oracle_spec("ptr/race/lease/1", [
+            check_exact_selector(selector_json_pointer("/committed_epoch"), "2"),
+            check_exact_selector(selector_json_pointer("/committed_repr"), "sparse_hash"),
+            check_exact_selector(selector_json_pointer("/pending_while_held"), "1"),
+            check_exact_selector(selector_json_pointer("/retired_while_held"), "0"),
+            check_exact_selector(selector_json_pointer("/pending_after_release"), "0"),
+            check_exact_selector(selector_json_pointer("/retired_after_release"), "1"),
+            check_exact_selector(selector_json_pointer("/retired_epoch_val"), "1"),
+            check_exact_selector(selector_json_pointer("/post_publish_rollback"), "post-publication-blind-rollback-forbidden")
+        ])
+        val verdict = compare_evidence(evidence, oracle)
+        expect(verdict.status).to_equal(EvidenceStatus.passed)
+        expect(verdict.summary).to_equal("8 check(s) passed")
+
+    it "blocks migration on exclusive leases and aborts pre-publish on OOM, cancel, stale epoch, and checksum mismatch":
+        # @req PTR-RACE-01
+        step("Hold exclusive lease and confirm migration staging is blocked")
+        val coord = migration_coordinator_new_v1("array_index", 128, 7777)
+        val excl = migration_acquire_lease_v1(coord, true)
+        val excl_err = migration_stage_v1(coord, 1, "sparse_hash", 128, 7777, false, false).unwrap_err()
+        expect(migration_release_lease_v1(coord, excl.lease_id)).to_equal(true)
+
+        step("Inject OOM, cancellation, stale proposal epoch, and checksum mismatch before publication")
+        val oom_err = migration_stage_v1(coord, 1, "sparse_hash", 128, 7777, true, false).unwrap_err()
+        val cancel_err = migration_stage_v1(coord, 1, "sparse_hash", 128, 7777, false, true).unwrap_err()
+        val stale_err = migration_stage_v1(coord, 99, "sparse_hash", 128, 7777, false, false).unwrap_err()
+        expect(migration_stage_v1(coord, 1, "sparse_hash", 128, 7778, false, false).is_ok()).to_equal(true)
+        val mismatch_err = migration_validate_v1(coord).unwrap_err()
+        val pre_rb_root = migration_rollback_v1(coord).unwrap()
+
+        step("Verify epoch 1 remained authoritative across every pre-publish abort via closed JSON evidence")
+        val payload = _json_obj([
+            _json_str("excl_err", excl_err),
+            _json_str("oom_err", oom_err),
+            _json_str("cancel_err", cancel_err),
+            _json_str("stale_err", stale_err),
+            _json_str("mismatch_err", mismatch_err),
+            _json_i64("preserved_epoch", pre_rb_root.epoch),
+            _json_str("preserved_repr", pre_rb_root.representation)
+        ])
+        val evidence = json_to_evidence(payload, "ptr/race/aborts/1")
+        expect(evidence.parse_ok).to_equal(true)
+        val oracle = oracle_spec("ptr/race/aborts/1", [
+            check_exact_selector(selector_json_pointer("/excl_err"), "incompatible-exclusive-lease-blocks-migration"),
+            check_exact_selector(selector_json_pointer("/oom_err"), "oom-during-stage"),
+            check_exact_selector(selector_json_pointer("/cancel_err"), "cancelled-before-publish"),
+            check_exact_selector(selector_json_pointer("/stale_err"), "stale-migration-proposal"),
+            check_exact_selector(selector_json_pointer("/mismatch_err"), "element-transfer-invariant-mismatch"),
+            check_exact_selector(selector_json_pointer("/preserved_epoch"), "1"),
+            check_exact_selector(selector_json_pointer("/preserved_repr"), "array_index")
+        ])
+        val verdict = compare_evidence(evidence, oracle)
+        expect(verdict.status).to_equal(EvidenceStatus.passed)
+        expect(verdict.summary).to_equal("7 check(s) passed")
+
+# ============================================================================
+# PTR-PERF-01: Controlled Baseline vs Candidate Receipt & Live Fault Calibration
+# ============================================================================
+
+describe "PTR-PERF-01: controlled baseline vs candidate receipt validation and fault calibration":
+    it "emits a verified closed JSON receipt comparing AttributeStoreV1, AttrI64StoreV1, and AoS vs SoA AttrGroupStoreV1":
+        # @req PTR-PERF-01
+        step("Execute identical sparse workload across baseline column, AttrI64StoreV1, and AoS/SoA AttrGroupStoreV1")
+        val receipt_json = _emit_perf_receipt_json(false)
+
+        step("Verify all ten closed receipt selectors against independent expected counts and parity invariants")
+        val evidence = json_to_evidence(receipt_json, "ptr/perf/receipt/1")
+        expect(evidence.parse_ok).to_equal(true)
+        val oracle = oracle_spec("ptr/perf/receipt/1", [
+            check_exact_selector(selector_json_pointer("/baseline_live"), "90"),
+            check_exact_selector(selector_json_pointer("/candidate_i64_live"), "90"),
+            check_exact_selector(selector_json_pointer("/candidate_hash_live"), "90"),
+            check_exact_selector(selector_json_pointer("/aos_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/soa_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/compact_allocated"), "120"),
+            check_exact_selector(selector_json_pointer("/checksum_parity"), "true"),
+            check_exact_selector(selector_json_pointer("/compact_footprint_lt_dense"), "true"),
+            check_exact_selector(selector_json_pointer("/aos_layout"), "aos"),
+            check_exact_selector(selector_json_pointer("/soa_layout"), "soa")
+        ])
+        val verdict = compare_evidence(evidence, oracle)
+        expect(verdict.status).to_equal(EvidenceStatus.passed)
+        expect(verdict.summary).to_equal("10 check(s) passed")
+
+    it "proves live fault calibration: mutated selector, dropped closed check, corrupted live store, and truncated receipt all turn RED":
+        # @req PTR-PERF-01
+        step("Capture the live green receipt, then inject four adverse oracle and producer faults")
+        val good_json = _emit_perf_receipt_json(false)
+        val good_evidence = json_to_evidence(good_json, "ptr/perf/fault/1")
+        expect(good_evidence.parse_ok).to_equal(true)
+
+        # Fault 1: mutate one expected selector value (/compact_footprint_lt_dense -> "false").
+        val mutated_selector_oracle = oracle_spec("ptr/perf/fault/1", [
+            check_exact_selector(selector_json_pointer("/baseline_live"), "90"),
+            check_exact_selector(selector_json_pointer("/candidate_i64_live"), "90"),
+            check_exact_selector(selector_json_pointer("/candidate_hash_live"), "90"),
+            check_exact_selector(selector_json_pointer("/aos_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/soa_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/compact_allocated"), "120"),
+            check_exact_selector(selector_json_pointer("/checksum_parity"), "true"),
+            check_exact_selector(selector_json_pointer("/compact_footprint_lt_dense"), "false"),
+            check_exact_selector(selector_json_pointer("/aos_layout"), "aos"),
+            check_exact_selector(selector_json_pointer("/soa_layout"), "soa")
+        ])
+        val fault1 = compare_evidence(good_evidence, mutated_selector_oracle)
+
+        # Fault 2: disable/drop one check (/soa_layout) under closed oracle_spec (undeclared field must fail closed).
+        val dropped_check_oracle = oracle_spec("ptr/perf/fault/1", [
+            check_exact_selector(selector_json_pointer("/baseline_live"), "90"),
+            check_exact_selector(selector_json_pointer("/candidate_i64_live"), "90"),
+            check_exact_selector(selector_json_pointer("/candidate_hash_live"), "90"),
+            check_exact_selector(selector_json_pointer("/aos_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/soa_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/compact_allocated"), "120"),
+            check_exact_selector(selector_json_pointer("/checksum_parity"), "true"),
+            check_exact_selector(selector_json_pointer("/compact_footprint_lt_dense"), "true"),
+            check_exact_selector(selector_json_pointer("/aos_layout"), "aos")
+        ])
+        val fault2 = compare_evidence(good_evidence, dropped_check_oracle)
+
+        # Fault 3: corrupt one live element in the real AttrI64StoreV1 producer and emit its actual receipt.
+        val bad_receipt_json = _emit_perf_receipt_json(true)
+        val strict_oracle = oracle_spec("ptr/perf/fault/1", [
+            check_exact_selector(selector_json_pointer("/baseline_live"), "90"),
+            check_exact_selector(selector_json_pointer("/candidate_i64_live"), "90"),
+            check_exact_selector(selector_json_pointer("/candidate_hash_live"), "90"),
+            check_exact_selector(selector_json_pointer("/aos_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/soa_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/compact_allocated"), "120"),
+            check_exact_selector(selector_json_pointer("/checksum_parity"), "true"),
+            check_exact_selector(selector_json_pointer("/compact_footprint_lt_dense"), "true"),
+            check_exact_selector(selector_json_pointer("/aos_layout"), "aos"),
+            check_exact_selector(selector_json_pointer("/soa_layout"), "soa")
+        ])
+        val fault3 = compare_evidence(json_to_evidence(bad_receipt_json, "ptr/perf/fault/1"), strict_oracle)
+
+        # Fault 4: truncated JSON receipt fails closed at parse and comparison.
+        val truncated_evidence = json_to_evidence("{{\"baseline_live\":90", "ptr/perf/fault/1")
+        val fault4 = compare_evidence(truncated_evidence, strict_oracle)
+
+        step("Confirm all four fault-calibration probes produce EvidenceStatus.failed")
+        expect(fault1.status).to_equal(EvidenceStatus.failed)
+        expect(fault2.status).to_equal(EvidenceStatus.failed)
+        expect(fault3.status).to_equal(EvidenceStatus.failed)
+        expect(truncated_evidence.parse_ok).to_equal(false)
+        expect(fault4.status).to_equal(EvidenceStatus.failed)

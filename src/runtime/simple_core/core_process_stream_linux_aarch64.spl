@@ -1,0 +1,64 @@
+# Private POSIX stream capture for the ordinary untimed process owner.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate an independent libc byte buffer", capabilities: [ffi, raw_ptr])
+extern fn malloc(size: i64) -> i64
+@unsafe(reason: "retain the old allocation if growth fails", capabilities: [ffi, raw_ptr])
+extern fn realloc(ptr: i64, size: i64) -> i64
+@unsafe(reason: "read bytes from the borrowed FILE into reserved space", capabilities: [ffi, raw_ptr])
+extern fn fread(ptr: i64, size: i64, count: i64, stream: i64) -> i64
+@unsafe(reason: "terminate the span in its reserved trailing byte", capabilities: [ffi, raw_ptr])
+extern fn spl_store_u8(address: i64, offset: i64, value: i64)
+@unsafe(reason: "publish the byte count to the caller's aligned word", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+
+# A zero length-slot address selects an inline header. Capacity always
+# counts payload bytes only, including room for the trailing zero.
+@representation_boundary(kind: "ffi", reason: "preserve the initialized prefix across optional libc growth", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn process_stream_read(stream: i64, out_len: i64) -> i64:
+    val header = if out_len == 0: 8 else: 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if out_len != 0: spl_store_i64(out_len, 0, 0)
+        if stream == 0: return 0
+        var capacity: i64 = 4096
+        var length: i64 = 0
+        var buffer = malloc(capacity + header)
+        if buffer == 0: return 0
+        while true:
+            if capacity - length <= 1:
+                # The pure runtime carries span lengths in signed words.
+                if capacity > (9223372036854775807 - header) / 2: break
+                val next_capacity = capacity * 2
+                val grown = realloc(buffer, next_capacity + header)
+                if grown == 0: break
+                buffer = grown
+                capacity = next_capacity
+            val got = fread(buffer + header + length, 1, capacity - length - 1, stream)
+            if got == 0: break
+            length = length + got
+        spl_store_u8(buffer, header + length, 0)
+        val slot = if out_len == 0: buffer else: out_len
+        spl_store_i64(slot, 0, length)
+        buffer
+
+# Caller closes the stream and frees any nonzero result with libc free.
+# The count excludes the final zero. A read error or failed growth retains
+# the prefix, including embedded zero bytes, just like rt_slurp_stream_bytes.
+@representation_boundary(kind: "ffi", reason: "transfer a libc buffer and its initialized byte count", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "borrow a live FILE and an independent writable length slot", capabilities: [ffi, raw_ptr])
+pub fn core_process_stream_slurp_v1(stream: i64, out_len: i64) -> i64:
+    if out_len == 0: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        process_stream_read(stream, out_len)
+
+# A nonzero owner contains [i64 length][bytes][NUL]. Consume with libc
+# free(owner), never free(owner + 8). The stream remains caller-owned.
+@representation_boundary(kind: "ffi", reason: "return a single allocation containing the byte count and data", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "read the borrowed stream without a separate length allocation", capabilities: [ffi, raw_ptr])
+pub fn core_process_stream_slurp_owned_v1(stream: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        process_stream_read(stream, 0)
+
+@end
+@end

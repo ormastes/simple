@@ -1,0 +1,57 @@
+# @platform: linux
+# AUTHORED_UNRUN: Linux permits the owned writer while a read handle is live.
+# @tag:linux
+use std.spec.*
+use app.pkg.publish_stream_preflight.{_validate_retained_publish_archive}
+use app.pkg.publish_preflight.{_decode_publish_sidecar}
+use app.pkg.archive.{encode_package_archive, package_buffered_archive_limits, package_online_archive_limits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{encode_packed_release_sidecar}
+use std.common.archive.ustar.{UstarFile}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.parser.{parse_config}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open}
+use std.io_runtime.{cwd, dir_create_all}
+
+describe "retained local publication drift refusal":
+    it "rejects an owned same-length mutation after open using retained metadata rather than a path reopen":
+        val parent = cwd() + "/build/test-artifacts/pkg-publish-drift"
+        assert(dir_create_all(parent))
+        val root = secure_temp_dir(parent, "case-").unwrap()
+        val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@fixture/drift", version: "1.0.0", kind: "library")
+        val descriptor = parse_config("""package:
+    schema: simple-package/1
+    registry: simple.fixture
+    name: @fixture/drift
+    version: 1.0.0
+    kind: library
+archive:
+    format: simple-spk-archive/1
+    container: tar
+    compression: gzip
+artifact:
+    role: distribution
+platform:
+    host: x86_64-unknown-linux-gnu
+    profile: release
+compatibility:
+    package_epoch: 3
+dependencies: []
+""").unwrap()
+        var bytes = encode_package_archive([UstarFile(path: "metadata/package.sdn", mode: 420,
+            data: text_to_bytes_linear(sdn_encode_canonical(descriptor))),
+            UstarFile(path: "share/data", mode: 420, data: [1u8])], package_buffered_archive_limits()).unwrap()
+        val sidecar_bytes = text_to_bytes_linear(encode_packed_release_sidecar(identity, descriptor,
+            package_bytes_sha256(bytes).unwrap(), bytes.len()).unwrap())
+        val sidecar = _decode_publish_sidecar(sidecar_bytes, identity).unwrap()
+        val path = root + "/archive.spk"
+        assert(file_write_bytes(path, bytes))
+        var held: RetainedFile = retained_file_open(path, 16777216u64).unwrap()
+        bytes[0] = bytes[0] ^ 1u8
+        assert(file_write_bytes(path, bytes))
+        val outcome = _validate_retained_publish_archive(held, sidecar_bytes.len(), sidecar, package_online_archive_limits())
+        assert(held.close())
+        expect(outcome.unwrap_err()).to_contain("SCVDB_FILE_CHANGED")

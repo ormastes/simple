@@ -1,0 +1,179 @@
+# @cover src/lib/nogc_sync_mut/orchestration/host_service_agent_installed_v7.spl 80%
+# @req: REQ-B8-03-HOST-AGENT-INSTALLED-V7
+"""
+## Purpose and audience
+Purpose: Verify in-tree host persistent-service v7, broker recovery, and
+Podman/Windows container provider modules unconditionally, and gate live host
+persistent-service + Podman/Windows execution qualification on
+`SIMPLE_HOST_AGENT_V7_BINARY`.
+Audience: Orchestration, container, and runtime engineers qualifying host
+persistent-service execution (`B8-03`).
+
+# Host agent installed v7 acceptance
+
+Static contract checks run unconditionally to pin:
+- Persistent-service v7 owner/turn/broker recovery modules
+  (`host_service_agent_installed_v7.spl`, `host_broker_recovery_records_v7.spl`,
+  `host_broker_recovery_policy_v1.spl`).
+- Linux Podman (`oci_runtime_v1.spl`, `linux/simple_container_adapter_v2.spl`)
+  and Windows (`docker_runtime_v1.spl`, `windows/simple_container_adapter_v2.spl`,
+  `host_windows_deployment_v2.spl`) provider files and qualification inventories.
+- Fail-closed candidate validation when `SIMPLE_HOST_AGENT_V7_BINARY` is unset
+  or points to a nonexistent path.
+
+Live verification cases bind through environment variables:
+- `SIMPLE_HOST_AGENT_V7_BINARY`: path to a deployed native `simple` binary on a
+  provisioned Linux Podman / Windows host environment.
+
+When `SIMPLE_HOST_AGENT_V7_BINARY` is unset, live cases report
+`pending("BLOCKED: ...")`. When set to a nonexistent path, validation fails closed.
+"""
+# @tag: system, orchestrator, container, podman, windows, acceptance
+use std.io_runtime.{process_run, env_get, file_exists, file_read}
+use std.spec.*
+
+fn validate_candidate_binary(candidate: text) -> text:
+    if candidate == "":
+        return "BLOCKED: SIMPLE_HOST_AGENT_V7_BINARY is unset (requires provisioned Linux Podman / Windows host binary)"
+    if not file_exists(candidate):
+        return "INVALID: candidate binary does not exist: " + candidate
+    ""
+
+fn require_live_candidate() -> (text, text):
+    val candidate = env_get("SIMPLE_HOST_AGENT_V7_BINARY")
+    val check_msg = validate_candidate_binary(candidate)
+    if check_msg != "":
+        return ("", check_msg)
+    (candidate, "")
+
+fn check_candidate_or_gate() -> text:
+    val (candidate, gate_msg) = require_live_candidate()
+    if gate_msg != "":
+        if gate_msg.starts_with("BLOCKED:"):
+            pending(gate_msg)
+            return ""
+        fail(gate_msg)
+        return ""
+    candidate
+
+describe "Host agent installed v7 acceptance (B8-03)":
+    it "pins host persistent-service v7 and broker recovery modules":
+        step("Verify host_service_agent_installed_v7 and broker recovery modules")
+        val agent_v7 = "src/lib/nogc_sync_mut/orchestration/host_service_agent_installed_v7.spl"
+        val broker_rec = "src/lib/nogc_sync_mut/orchestration/host_broker_recovery_records_v7.spl"
+        val broker_pol = "src/lib/common/contracts/orchestration/host_broker_recovery_policy_v1.spl"
+        expect(file_exists(agent_v7)).to_equal(true)
+        expect(file_exists(broker_rec)).to_equal(true)
+        expect(file_exists(broker_pol)).to_equal(true)
+
+        val agent_text = file_read(agent_v7)
+        expect(agent_text).to_contain("HostAgentInstalledOwnerV7")
+        expect(agent_text).to_contain("HostAgentInstalledTurnV7")
+        expect(agent_text).to_contain("host_service_agent_installed_open_v7")
+        expect(agent_text).to_contain("host_service_agent_installed_retain_v7")
+        expect(agent_text).to_contain("host_service_agent_installed_cleanup_v7")
+        expect(agent_text).to_contain("host_service_agent_installed_status_v7")
+        expect(agent_text).to_contain("host_agent_installed_broker_recovery_open_v7")
+        expect(agent_text).to_contain("host_agent_installed_broker_reconcile_v7")
+        expect(agent_text).to_contain("host_agent_installed_broker_recovery_close_v7")
+        expect(agent_text).to_contain("host_service_agent_installed_begin_v7")
+        expect(agent_text).to_contain("linux-podman")
+
+        val rec_text = file_read(broker_rec)
+        expect(rec_text).to_contain("HostBrokerRecoveryRecordsV7")
+        expect(rec_text).to_contain("host_broker_recovery_records_load_v7")
+        expect(rec_text).to_contain("host_broker_recovery_evidence_owned_v7")
+
+        val pol_text = file_read(broker_pol)
+        expect(pol_text).to_contain("HostBrokerRecoveryPolicyV1")
+        expect(pol_text).to_contain("host_broker_recovery_policy_encode_v1")
+        expect(pol_text).to_contain("host_broker_recovery_policy_decode_v1")
+
+    it "pins Podman Linux and Windows container provider files and qualification lists":
+        step("Verify Podman Linux and Windows container/orchestrator provider owners")
+        val linux_oci = "src/lib/nogc_async_mut/container/providers/linux/oci_runtime_v1.spl"
+        val linux_adapter = "src/lib/nogc_async_mut/container/providers/linux/simple_container_adapter_v2.spl"
+        val win_docker = "src/lib/nogc_async_mut/container/providers/windows/docker_runtime_v1.spl"
+        val win_adapter = "src/lib/nogc_async_mut/container/providers/windows/simple_container_adapter_v2.spl"
+        val win_deploy = "src/lib/nogc_sync_mut/orchestration/host_windows_deployment_v2.spl"
+        val qual_list = "scripts/check/orchestrator_native_qualification_specs.txt"
+        val qemu_script = "scripts/check/check-linux-orchestrator-host-qemu.shs"
+
+        val required_files = [
+            linux_oci, linux_adapter, win_docker, win_adapter,
+            win_deploy, qual_list, qemu_script
+        ]
+        var missing: [text] = []
+        for path in required_files:
+            if not file_exists(path):
+                missing.push(path)
+        expect(missing.len()).to_equal(0)
+
+        val oci_text = file_read(linux_oci)
+        expect(oci_text).to_contain("OCI_ENGINE_PODMAN")
+        expect(oci_text).to_contain("podman")
+
+        expect(file_read(linux_adapter)).to_contain("LinuxSimpleContainerAdapterV2")
+        expect(file_read(win_docker)).to_contain("WindowsDockerRuntimeProviderV1")
+        expect(file_read(win_adapter)).to_contain("WindowsSimpleContainerAdapterV2")
+
+        val win_deploy_text = file_read(win_deploy)
+        expect(win_deploy_text).to_contain("host_windows_deployment_enroll_v2")
+        expect(win_deploy_text).to_contain("host_windows_deployment_reopen_v2")
+        expect(win_deploy_text).to_contain("host_windows_deployment_close_v2")
+
+        val qual_text = file_read(qual_list)
+        expect(qual_text).to_contain("host_execution_windows_progress_v4_spec.spl")
+        expect(qual_text).to_contain("windows_execution_origin_v4_spec.spl")
+
+        val qemu_text = file_read(qemu_script)
+        expect(qemu_text).to_contain("podman_shared_api_live_spec.spl")
+
+    it "fails closed when SIMPLE_HOST_AGENT_V7_BINARY is empty or missing":
+        step("Validate empty candidate returns BLOCKED")
+        expect(validate_candidate_binary("")).to_start_with("BLOCKED:")
+        step("Validate nonexistent candidate returns INVALID")
+        expect(validate_candidate_binary("build/nonexistent/simple_host_v7")).to_start_with("INVALID:")
+
+    it "type-checks persistent-service v7, broker recovery, and Podman/Windows providers on live candidate":
+        step("Resolve deployed host candidate from SIMPLE_HOST_AGENT_V7_BINARY")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        val (ver_out, ver_err, ver_code) = process_run(candidate, ["--version"])
+        expect(ver_code).to_equal(0)
+        expect(ver_out.len()).to_be_greater_than(0)
+        expect(ver_err).to_equal("")
+        val targets = [
+            "src/lib/nogc_sync_mut/orchestration/host_service_agent_installed_v7.spl",
+            "src/lib/nogc_sync_mut/orchestration/host_broker_recovery_records_v7.spl",
+            "src/lib/nogc_async_mut/container/providers/linux/oci_runtime_v1.spl",
+            "src/lib/nogc_async_mut/container/providers/windows/simple_container_adapter_v2.spl"
+        ]
+        var failures: [text] = []
+        for target in targets:
+            val (out, err, code) = process_run(candidate, ["check", target])
+            if code != 0:
+                failures.push(target + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)
+
+    it "runs Podman live and Windows execution host-agent qualification specs":
+        step("Resolve deployed host candidate from SIMPLE_HOST_AGENT_V7_BINARY")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        val specs = [
+            "test/03_system/app/container/feature/podman_shared_api_live_spec.spl",
+            "test/03_system/app/orchestrator/feature/host_execution_windows_progress_v4_spec.spl",
+            "test/03_system/app/orchestrator/feature/windows_execution_origin_v4_spec.spl"
+        ]
+        var failures: [text] = []
+        for sp in specs:
+            val (out, err, code) = process_run(candidate, ["test", sp])
+            if code != 0:
+                failures.push(sp + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)

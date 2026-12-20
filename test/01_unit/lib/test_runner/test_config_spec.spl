@@ -1,0 +1,145 @@
+"""
+Pins the layered test-config parser contract for runner maintainers:
+compiled defaults, workspace entries, mandatory policy, and CI overrides.
+The startup loader deliberately retains compiled defaults; these cases test
+its schema-backed parsing and resolution surface directly.
+"""
+# @manual_section: test config layers
+
+use app.test_runner.nogc_async_mut.test_config.{TestConfig, test_config_entries, test_config_resolve, test_config_env_entries, test_config_schema, CONFIG_FILENAME, find_config_file}
+use std.common.config_core.layers.{ConfigEntry, config_is_locked}
+use std.io.{env_get, env_set}
+
+describe "test_config on std.config core (CFG3)":
+
+    context "default resolution (compiled_default layer)":
+        it "resolves compiled defaults from the schema with no entries":
+            # @req REQ-TEST-RUNNER-CFG-001
+            # @capture(statistics): resolved compiled-default field values
+            step("resolve TestConfig from an empty entry list")
+            val config = TestConfig.defaults()
+            expect(config.timeout_seconds).to_equal(60)  # oracle: schema compiled_default pins 60 s
+            expect(config.memory_limit_mb).to_equal(512)  # oracle: schema compiled_default pins 512 MB
+            expect(config.cpu_limit_seconds).to_equal(30)  # oracle: schema compiled_default pins 30 s
+            expect(config.max_fds).to_equal(256)  # oracle: schema compiled_default pins 256 fds
+            expect(config.max_procs).to_equal(64)  # oracle: schema compiled_default pins 64 procs
+            expect(config.slow_threshold_ms).to_equal(5000)  # oracle: schema compiled_default pins 5000 ms
+            expect(config.cpu_threshold).to_equal(80.0)  # oracle: schema compiled_default pins 80 percent
+            expect(config.session_idle_timeout_ms).to_equal(300000)  # oracle: schema compiled_default pins 300000 ms
+            expect(config.session_max_qemu_vm).to_equal(4)  # oracle: schema compiled_default pins 4 VMs
+            assert_false(config.parallel)
+            assert_false(config.fail_fast)
+            assert_true(config.run_spec_tests)
+            assert_false(config.run_sdoctests)
+            assert_false(config.run_slow_tests)
+            assert_false(config.ci_mode)
+
+    context "workspace document layer wins over defaults":
+        it "parses test: section keys and they override compiled defaults":
+            # @req REQ-TEST-RUNNER-CFG-002
+            # @capture(statistics): resolved field values after workspace overlay
+            step("parse a nested simple.test.sdn document into workspace entries")
+            val content = "test:\n  timeout: 120\n  parallel: true  # trailing comment\n  cpu_throttle:\n    enabled: true\n    threshold: 70\n    memory_threshold: 75.5\n  session_max_sessions:\n    qemu_vm: 9\n    container_instance: 3\n  session_share: true\n"
+            val entries = test_config_entries(content: content, layer: "workspace")
+            step("resolve against the schema")
+            val config = test_config_resolve(entries)
+            expect(config.timeout_seconds).to_equal(120)  # oracle: workspace timeout entry overrides the default
+            assert_true(config.parallel)
+            assert_true(config.throttle_enabled)
+            expect(config.cpu_threshold).to_equal(70.0)  # oracle: workspace cpu_throttle.threshold entry wins
+            expect(config.memory_threshold).to_equal(75.5)  # oracle: workspace cpu_throttle.memory_threshold entry wins
+            expect(config.session_max_qemu_vm).to_equal(9)  # oracle: workspace session_max_sessions.qemu_vm entry wins
+            expect(config.session_max_container).to_equal(3)  # oracle: workspace session_max_sessions.container_instance entry wins
+            assert_true(config.session_share)
+
+        it "fixes the old apply-value no-op defect: run_sdoctests now takes effect":
+            # @req REQ-TEST-RUNNER-CFG-002
+            # @capture(statistics): resolved run_sdoctests flag and untouched default
+            step("contribute run_sdoctests via a test: section document")
+            val entries = test_config_entries(content: "test:\n  run_sdoctests: true\n", layer: "workspace")
+            val config = test_config_resolve(entries)
+            assert_true(config.run_sdoctests)
+            expect(config.session_max_qemu_vm).to_equal(4)  # oracle: an unrelated key retains its compiled default
+
+        it "ignores unknown keys and non-TestConfig subsections":
+            # @req REQ-TEST-RUNNER-CFG-003
+            # @capture(statistics): resolved values with bogus keys present
+            step("parse a document with bogus keys")
+            val content = "test:\n  totally_bogus_key_xyz: true\n  unit_dir: test/unit\n  session_defaults:\n    qemu_vm: 99\n"
+            val config = test_config_resolve(test_config_entries(content: content, layer: "workspace"))
+            expect(config.session_max_qemu_vm).to_equal(4)  # oracle: unknown session_defaults key is ignored, default 4 stands
+            assert_false(config.run_sdoctests)
+
+        it "drops malformed or below-minimum values and keeps the lower layer":
+            # @req REQ-TEST-RUNNER-CFG-003
+            # @capture(statistics): resolved values after malformed entries
+            step("contribute a non-numeric timeout, malformed floats, and a zero memory limit")
+            val content = "test:\n  timeout: nope\n  memory_limit_mb: 0\n  cpu_throttle:\n    threshold: nope\n    memory_threshold: .\n"
+            val config = test_config_resolve(test_config_entries(content: content, layer: "workspace"))
+            expect(config.timeout_seconds).to_equal(60)  # oracle: non-numeric timeout is dropped, compiled default 60 stands
+            expect(config.memory_limit_mb).to_equal(512)  # oracle: zero memory limit is dropped, compiled default 512 stands
+            expect(config.cpu_threshold).to_equal(80.0)  # oracle: malformed threshold is dropped, compiled default 80 stands
+            expect(config.memory_threshold).to_equal(80.0)  # oracle: "." memory threshold is dropped, compiled default 80 stands
+
+        it "applies nested throttle and doctest values through schema resolution":
+            # @req REQ-TEST-RUNNER-CFG-004
+            step("resolve run_sdoctests and cpu_throttle from workspace entries")
+            val content = "test:\n  run_sdoctests: true\n  cpu_throttle:\n    enabled: true\n"
+            val parsed = test_config_resolve(test_config_entries(content: content, layer: "workspace"))
+            expect(parsed.run_sdoctests).to_equal(true)
+            expect(parsed.throttle_enabled).to_equal(true)
+
+        it "applies the CI session override over conflicting workspace values":
+            # @req REQ-TEST-RUNNER-CFG-005
+            step("contribute CI=true as session entries and resolve the merged layers")
+            val original_ci = env_get("CI") ?? ""
+            env_set("CI", "true")
+            val ci_entries = test_config_env_entries()
+            env_set("CI", original_ci)
+            var entries = test_config_entries(content: "test:\n  ci_mode: false\n  run_slow_tests: false\n  fail_fast: true\n", layer: "workspace")
+            for entry in ci_entries:
+                entries.push(entry)
+            val parsed = test_config_resolve(entries)
+            expect(parsed.ci_mode).to_equal(true)
+            expect(parsed.run_slow_tests).to_equal(true)
+            expect(parsed.fail_fast).to_equal(false)
+
+    context "mandatory policy layer is a ceiling":
+        it "a mandatory entry clamps an over-limit session value":
+            # @req REQ-TEST-RUNNER-CFG-006
+            # @capture(statistics): clamped timeout and lock verdict
+            step("session tries timeout_seconds=6000; mandatory pins 90")
+            val entries = [
+                ConfigEntry(key: "timeout_seconds", value: "120", layer: "workspace"),
+                ConfigEntry(key: "timeout_seconds", value: "6000", layer: "session"),
+                ConfigEntry(key: "timeout_seconds", value: "90", layer: "mandatory")
+            ]
+            val config = test_config_resolve(entries)
+            expect(config.timeout_seconds).to_equal(90)  # oracle: mandatory layer is a ceiling over workspace 6000
+            step("the resolved key reports as locked by mandatory policy")
+            assert_true(config_is_locked(test_config_schema(), entries, "timeout_seconds"))
+
+        it "mandatory memory ceiling survives an over-limit workspace value":
+            # @req REQ-TEST-RUNNER-CFG-006
+            # @capture(statistics): clamped memory limit
+            step("workspace tries memory_limit_mb=999999; mandatory pins 512")
+            val entries = [
+                ConfigEntry(key: "memory_limit_mb", value: "512", layer: "mandatory"),
+                ConfigEntry(key: "memory_limit_mb", value: "999999", layer: "workspace")
+            ]
+            val config = test_config_resolve(entries)
+            expect(config.memory_limit_mb).to_equal(512)  # oracle: mandatory 512 ceiling beats workspace 999999
+
+    context "config file discovery":
+        it "declares the canonical config path":
+            # @req REQ-TEST-RUNNER-CFG-007
+            # @capture(statistics): canonical config filename constant
+            step("read the CONFIG_FILENAME constant")
+            expect(CONFIG_FILENAME).to_equal("config/simple.test.sdn")
+
+        it "finds the config file or fails closed to empty":
+            # @req REQ-TEST-RUNNER-CFG-007
+            # @capture(statistics): discovery path verdict
+            step("locate the config file from the process working directory")
+            val path = find_config_file()
+            assert_true(path == "" or path.ends_with(CONFIG_FILENAME))

@@ -1,0 +1,75 @@
+# Sale Lane — checkout on the shared guarded-write framework
+#
+# Owns the Sale shape, totals, and its validation verdict. Writes go through
+# framework.gate_write with action "sale.write" so the
+# session -> rbac -> validation -> idempotency order is enforced once.
+
+use framework.guarded.{Tenant, Actor, Session, WriteResult, gate_write}
+
+struct Sale:
+    val id: i64
+    val channel: text
+    val subtotal: i64
+    val tax: i64
+    val paid: bool
+    val status: text
+    val audit_note: text
+
+# Domain validity: identity present, channel named, non-negative money, and an
+# audit note (every sale must be attributable).
+pub fn validate_sale(s: Sale) -> bool:
+    return (s.id > 0 and s.channel.len() > 0 and s.subtotal >= 0 and s.tax >= 0 and s.audit_note.len() > 0)
+
+# Gross owed on a sale.
+pub fn sale_total(s: Sale) -> i64:
+    return s.subtotal + s.tax
+
+# Settle a sale, moving it to "paid".
+pub fn mark_paid(s: Sale) -> Sale:
+    return Sale { id: s.id, channel: s.channel, subtotal: s.subtotal, tax: s.tax, paid: true, status: "paid", audit_note: s.audit_note }
+
+# Total still owed across unpaid sales.
+pub fn unpaid_total(list: [Sale]) -> i64:
+    var total = 0
+    for s in list:
+        if !s.paid:
+            total = total + sale_total(s)
+    return total
+
+# The lane's single write entry point.
+pub fn submit_sale_write(session: Session, tenant: Tenant, user: Actor, s: Sale, key: text, used_keys: [text]) -> WriteResult:
+    return gate_write(session, tenant, user, "sale.write", validate_sale(s), key, used_keys)
+
+struct Quote:
+    val id: i64
+    val customer: text
+    val subtotal_minor: i64
+    val discount_bps: i64
+    val tax_rate_bps: i64
+    val status: text
+
+struct CreditNote:
+    val id: i64
+    val sale_id: i64
+    val amount_minor: i64
+    val reason: text
+
+pub fn quote_net_total(q: Quote) -> i64:
+    val discounted = q.subtotal_minor - (q.subtotal_minor * q.discount_bps) / 10000
+    val tax = (discounted * q.tax_rate_bps) / 10000
+    return discounted + tax
+
+pub fn approve_quote(q: Quote) -> Quote:
+    if q.status != "draft" and q.status != "sent":
+        return q
+    return Quote { id: q.id, customer: q.customer, subtotal_minor: q.subtotal_minor, discount_bps: q.discount_bps, tax_rate_bps: q.tax_rate_bps, status: "approved" }
+
+pub fn convert_quote_to_sale(q: Quote, sale_id: i64, channel: text) -> Sale:
+    if q.status != "approved" or sale_id <= 0 or channel.len() == 0:
+        return Sale { id: 0, channel: "", subtotal: 0, tax: 0, paid: false, status: "invalid", audit_note: "" }
+    val discounted = q.subtotal_minor - (q.subtotal_minor * q.discount_bps) / 10000
+    val tax = (discounted * q.tax_rate_bps) / 10000
+    return Sale { id: sale_id, channel: channel, subtotal: discounted, tax: tax, paid: false, status: "open", audit_note: "quote:{q.id}" }
+
+pub fn validate_credit_note(cn: CreditNote, orig: Sale) -> bool:
+    return (cn.id > 0 and cn.sale_id == orig.id and cn.amount_minor > 0 and cn.amount_minor <= sale_total(orig) and cn.reason.len() > 0)

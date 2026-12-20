@@ -1,0 +1,59 @@
+# Accounting Lane — AR/AP invoices and fiscal periods on the shared
+# guarded-write framework
+
+use framework.guarded.{Tenant, Actor, Session, WriteResult, gate_write_for}
+use framework.registry.{LaneDef}
+
+struct Invoice:
+    val id: i64
+    val party_name: text
+    val kind: text
+    val subtotal_minor: i64
+    val tax_minor: i64
+    val paid_minor: i64
+    val status: text
+    val period: text
+
+struct FiscalPeriod:
+    val code: text
+    val closed: bool
+
+pub fn validate_invoice(inv: Invoice) -> bool:
+    val valid_kind = inv.kind == "AR" or inv.kind == "AP"
+    return (inv.id > 0 and inv.party_name.len() > 0 and valid_kind and inv.subtotal_minor >= 0 and inv.tax_minor >= 0 and inv.paid_minor >= 0 and inv.period.len() > 0)
+
+pub fn invoice_total(inv: Invoice) -> i64:
+    return inv.subtotal_minor + inv.tax_minor
+
+pub fn invoice_balance_due(inv: Invoice) -> i64:
+    return invoice_total(inv) - inv.paid_minor
+
+pub fn issue_invoice(inv: Invoice) -> Invoice:
+    if inv.status != "draft":
+        return inv
+    return Invoice { id: inv.id, party_name: inv.party_name, kind: inv.kind, subtotal_minor: inv.subtotal_minor, tax_minor: inv.tax_minor, paid_minor: inv.paid_minor, status: "issued", period: inv.period }
+
+pub fn apply_payment(inv: Invoice, amount_minor: i64) -> Invoice:
+    if inv.status != "issued" and inv.status != "partially_paid":
+        return inv
+    val due = invoice_balance_due(inv)
+    if amount_minor <= 0 or amount_minor > due:
+        return inv
+    val new_paid = inv.paid_minor + amount_minor
+    val new_status = if new_paid == invoice_total(inv): "paid" else: "partially_paid"
+    return Invoice { id: inv.id, party_name: inv.party_name, kind: inv.kind, subtotal_minor: inv.subtotal_minor, tax_minor: inv.tax_minor, paid_minor: new_paid, status: new_status, period: inv.period }
+
+pub fn void_invoice(inv: Invoice) -> Invoice:
+    if inv.paid_minor != 0 or inv.status == "voided":
+        return inv
+    return Invoice { id: inv.id, party_name: inv.party_name, kind: inv.kind, subtotal_minor: inv.subtotal_minor, tax_minor: inv.tax_minor, paid_minor: inv.paid_minor, status: "voided", period: inv.period }
+
+pub fn period_allows_posting(period: FiscalPeriod) -> bool:
+    return period.code.len() > 0 and !period.closed
+
+pub fn close_period(period: FiscalPeriod) -> FiscalPeriod:
+    return FiscalPeriod { code: period.code, closed: true }
+
+pub fn submit_invoice_write(lanes: [LaneDef], session: Session, tenant: Tenant, user: Actor, inv: Invoice, period: FiscalPeriod, key: text, used_keys: [text]) -> WriteResult:
+    val valid = validate_invoice(inv) and period_allows_posting(period) and inv.period == period.code
+    return gate_write_for(lanes, session, tenant, user, "accounting.write", valid, key, used_keys)

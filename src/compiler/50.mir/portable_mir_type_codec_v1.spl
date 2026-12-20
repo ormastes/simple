@@ -1,0 +1,240 @@
+# Type records for portable backend MIR. Record tags are independent of
+# compiler enum discriminants. Parse the containing SDN with bounded limits.
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_types.{MirSignature, MirType, MirTypeKind}
+use std.common.sdn.value.{SdnValue}
+
+val PORTABLE_MIR_TYPE_MAX_DEPTH_V1: i64 = 64
+
+fn portable_mir_array_v1(value: SdnValue) -> Result<[SdnValue], text>:
+    match value:
+        case SdnValue.Array(items): Ok(items)
+        case _: Err("portable MIR type expected an array")
+
+fn portable_mir_int_v1(value: SdnValue) -> Result<i64, text>:
+    match value:
+        case SdnValue.Int(number): Ok(number)
+        case _: Err("portable MIR type expected an integer")
+
+fn portable_mir_bool_v1(value: SdnValue) -> Result<bool, text>:
+    match value:
+        case SdnValue.Bool(flag): Ok(flag)
+        case _: Err("portable MIR type expected a boolean")
+
+fn portable_mir_text_v1(value: SdnValue) -> Result<text, text>:
+    match value:
+        case SdnValue.String(label): Ok(label)
+        case _: Err("portable MIR type expected text")
+
+fn portable_mir_types_encode_v1(types: [MirType], depth: i64) -> Result<SdnValue, text>:
+    var items: [SdnValue] = []
+    for type_ in types:
+        items.push(portable_mir_type_encode_at_v1(type_, depth)?)
+    Ok(SdnValue.Array(items))
+
+fn portable_mir_types_decode_v1(value: SdnValue, depth: i64) -> Result<[MirType], text>:
+    val items = portable_mir_array_v1(value)?
+    var types: [MirType] = []
+    for item in items:
+        types.push(portable_mir_type_decode_at_v1(item, depth)?)
+    Ok(types)
+
+fn portable_mir_signature_encode_v1(signature: MirSignature, depth: i64) -> Result<SdnValue, text>:
+    val params = portable_mir_types_encode_v1(signature.params, depth)?
+    val result_type = portable_mir_type_encode_at_v1(signature.return_type, depth)?
+    val declared = portable_mir_types_encode_v1(signature.declared_params, depth)?
+    var coerced: [SdnValue] = []
+    for flag in signature.int_literal_coerced_params:
+        coerced.push(SdnValue.Bool(flag))
+    Ok(SdnValue.Array([params, result_type, SdnValue.Bool(signature.is_variadic),
+        SdnValue.Bool(signature.params_known), declared,
+        SdnValue.Bool(signature.declared_params_known), SdnValue.Array(coerced)]))
+
+fn portable_mir_signature_decode_v1(value: SdnValue, depth: i64) -> Result<MirSignature, text>:
+    val fields = portable_mir_array_v1(value)?
+    if fields.len() != 7:
+        return Err("portable MIR signature field count")
+    val coerced_fields = portable_mir_array_v1(fields[6])?
+    var coerced: [bool] = []
+    for flag in coerced_fields:
+        coerced.push(portable_mir_bool_v1(flag)?)
+    Ok(MirSignature(params: portable_mir_types_decode_v1(fields[0], depth)?,
+        return_type: portable_mir_type_decode_at_v1(fields[1], depth)?,
+        is_variadic: portable_mir_bool_v1(fields[2])?,
+        params_known: portable_mir_bool_v1(fields[3])?,
+        declared_params: portable_mir_types_decode_v1(fields[4], depth)?,
+        declared_params_known: portable_mir_bool_v1(fields[5])?,
+        int_literal_coerced_params: coerced))
+
+fn portable_mir_type_encode_at_v1(type_: MirType, depth: i64) -> Result<SdnValue, text>:
+    if depth >= PORTABLE_MIR_TYPE_MAX_DEPTH_V1:
+        return Err("portable MIR type depth exceeded")
+    match type_.kind:
+        case MirTypeKind.I8: Ok(SdnValue.String("i8"))
+        case MirTypeKind.I16: Ok(SdnValue.String("i16"))
+        case MirTypeKind.I32: Ok(SdnValue.String("i32"))
+        case MirTypeKind.I64: Ok(SdnValue.String("i64"))
+        case MirTypeKind.U8: Ok(SdnValue.String("u8"))
+        case MirTypeKind.U16: Ok(SdnValue.String("u16"))
+        case MirTypeKind.U32: Ok(SdnValue.String("u32"))
+        case MirTypeKind.U64: Ok(SdnValue.String("u64"))
+        case MirTypeKind.F32: Ok(SdnValue.String("f32"))
+        case MirTypeKind.F64: Ok(SdnValue.String("f64"))
+        case MirTypeKind.Bool: Ok(SdnValue.String("bool"))
+        case MirTypeKind.Char: Ok(SdnValue.String("char"))
+        case MirTypeKind.Unit: Ok(SdnValue.String("unit"))
+        case MirTypeKind.Nil: Ok(SdnValue.String("nil"))
+        case MirTypeKind.Never: Ok(SdnValue.String("never"))
+        case MirTypeKind.Vec4f: Ok(SdnValue.String("vec4f"))
+        case MirTypeKind.Vec8f: Ok(SdnValue.String("vec8f"))
+        case MirTypeKind.Vec4d: Ok(SdnValue.String("vec4d"))
+        case MirTypeKind.Vec4i: Ok(SdnValue.String("vec4i"))
+        case MirTypeKind.Vec8i: Ok(SdnValue.String("vec8i"))
+        case MirTypeKind.Vec16f: Ok(SdnValue.String("vec16f"))
+        case MirTypeKind.Vec8d: Ok(SdnValue.String("vec8d"))
+        case MirTypeKind.Vec16i: Ok(SdnValue.String("vec16i"))
+        case MirTypeKind.Ptr(pointee, mutable):
+            Ok(SdnValue.Array([SdnValue.String("ptr"),
+                portable_mir_type_encode_at_v1(pointee, depth + 1)?, SdnValue.Bool(mutable)]))
+        case MirTypeKind.Ref(referent, mutable):
+            Ok(SdnValue.Array([SdnValue.String("ref"),
+                portable_mir_type_encode_at_v1(referent, depth + 1)?, SdnValue.Bool(mutable)]))
+        case MirTypeKind.Array(element, size):
+            Ok(SdnValue.Array([SdnValue.String("array"),
+                portable_mir_type_encode_at_v1(element, depth + 1)?, SdnValue.Int(size)]))
+        case MirTypeKind.Dict(key, value):
+            Ok(SdnValue.Array([SdnValue.String("dict"),
+                portable_mir_type_encode_at_v1(key, depth + 1)?, portable_mir_type_encode_at_v1(value, depth + 1)?]))
+        case MirTypeKind.Slice(element):
+            Ok(SdnValue.Array([SdnValue.String("slice"), portable_mir_type_encode_at_v1(element, depth + 1)?]))
+        case MirTypeKind.Tuple(elements):
+            Ok(SdnValue.Array([SdnValue.String("tuple"), portable_mir_types_encode_v1(elements, depth + 1)?]))
+        case MirTypeKind.Struct(symbol):
+            Ok(SdnValue.Array([SdnValue.String("struct"), SdnValue.Int(symbol.id)]))
+        case MirTypeKind.Enum(symbol):
+            Ok(SdnValue.Array([SdnValue.String("enum"), SdnValue.Int(symbol.id)]))
+        case MirTypeKind.Result(ok_type, err_type):
+            Ok(SdnValue.Array([SdnValue.String("result"),
+                portable_mir_type_encode_at_v1(ok_type, depth + 1)?, portable_mir_type_encode_at_v1(err_type, depth + 1)?]))
+        case MirTypeKind.Bits(width, signed):
+            Ok(SdnValue.Array([SdnValue.String("bits"),
+                SdnValue.Int(width), SdnValue.Bool(signed)]))
+        case MirTypeKind.Union(members):
+            Ok(SdnValue.Array([SdnValue.String("union"), portable_mir_types_encode_v1(members, depth + 1)?]))
+        case MirTypeKind.Opaque(name):
+            Ok(SdnValue.Array([SdnValue.String("opaque"), SdnValue.String(name)]))
+        case MirTypeKind.ScalableVec(element, min_lanes):
+            Ok(SdnValue.Array([SdnValue.String("scalable_vec"),
+                portable_mir_type_encode_at_v1(element, depth + 1)?, SdnValue.Int(min_lanes)]))
+        case MirTypeKind.Promise(inner):
+            Ok(SdnValue.Array([SdnValue.String("promise"), portable_mir_type_encode_at_v1(inner, depth + 1)?]))
+        case MirTypeKind.Generator(yield_type, return_type):
+            Ok(SdnValue.Array([SdnValue.String("generator"),
+                portable_mir_type_encode_at_v1(yield_type, depth + 1)?, portable_mir_type_encode_at_v1(return_type, depth + 1)?]))
+        case MirTypeKind.ActorType(message):
+            Ok(SdnValue.Array([SdnValue.String("actor"), portable_mir_type_encode_at_v1(message, depth + 1)?]))
+        case MirTypeKind.FuncPtr(signature):
+            Ok(SdnValue.Array([SdnValue.String("function"), portable_mir_signature_encode_v1(signature, depth + 1)?]))
+
+fn portable_mir_type_primitive_v1(tag: text) -> Result<MirTypeKind, text>:
+    match tag:
+        case "i8": Ok(MirTypeKind.I8)
+        case "i16": Ok(MirTypeKind.I16)
+        case "i32": Ok(MirTypeKind.I32)
+        case "i64": Ok(MirTypeKind.I64)
+        case "u8": Ok(MirTypeKind.U8)
+        case "u16": Ok(MirTypeKind.U16)
+        case "u32": Ok(MirTypeKind.U32)
+        case "u64": Ok(MirTypeKind.U64)
+        case "f32": Ok(MirTypeKind.F32)
+        case "f64": Ok(MirTypeKind.F64)
+        case "bool": Ok(MirTypeKind.Bool)
+        case "char": Ok(MirTypeKind.Char)
+        case "unit": Ok(MirTypeKind.Unit)
+        case "nil": Ok(MirTypeKind.Nil)
+        case "never": Ok(MirTypeKind.Never)
+        case "vec4f": Ok(MirTypeKind.Vec4f)
+        case "vec8f": Ok(MirTypeKind.Vec8f)
+        case "vec4d": Ok(MirTypeKind.Vec4d)
+        case "vec4i": Ok(MirTypeKind.Vec4i)
+        case "vec8i": Ok(MirTypeKind.Vec8i)
+        case "vec16f": Ok(MirTypeKind.Vec16f)
+        case "vec8d": Ok(MirTypeKind.Vec8d)
+        case "vec16i": Ok(MirTypeKind.Vec16i)
+        case _: Err("unknown portable MIR primitive type")
+
+fn portable_mir_type_decode_at_v1(value: SdnValue, depth: i64) -> Result<MirType, text>:
+    if depth >= PORTABLE_MIR_TYPE_MAX_DEPTH_V1:
+        return Err("portable MIR type depth exceeded")
+    val kind = match value:
+        case SdnValue.String(label): portable_mir_type_primitive_v1(label)?
+        case SdnValue.Array(fields): portable_mir_type_record_v1(fields, depth)?
+        case _: return Err("invalid portable MIR type record")
+    Ok(MirType(kind: kind))
+
+fn portable_mir_type_record_v1(fields: [SdnValue], depth: i64) -> Result<MirTypeKind, text>:
+    if fields.len() == 0:
+        return Err("missing portable MIR type tag")
+    val tag = portable_mir_text_v1(fields[0])?
+    match tag:
+        case "ptr":
+            if fields.len() != 3: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Ptr(portable_mir_type_decode_at_v1(fields[1], depth + 1)?, portable_mir_bool_v1(fields[2])?))
+        case "ref":
+            if fields.len() != 3: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Ref(portable_mir_type_decode_at_v1(fields[1], depth + 1)?, portable_mir_bool_v1(fields[2])?))
+        case "array":
+            if fields.len() != 3: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Array(portable_mir_type_decode_at_v1(fields[1], depth + 1)?, portable_mir_int_v1(fields[2])?))
+        case "dict":
+            if fields.len() != 3: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Dict(portable_mir_type_decode_at_v1(fields[1], depth + 1)?, portable_mir_type_decode_at_v1(fields[2], depth + 1)?))
+        case "slice":
+            if fields.len() != 2: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Slice(portable_mir_type_decode_at_v1(fields[1], depth + 1)?))
+        case "tuple":
+            if fields.len() != 2: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Tuple(portable_mir_types_decode_v1(fields[1], depth + 1)?))
+        case "struct":
+            if fields.len() != 2: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Struct(SymbolId(id: portable_mir_int_v1(fields[1])?)))
+        case "enum":
+            if fields.len() != 2: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Enum(SymbolId(id: portable_mir_int_v1(fields[1])?)))
+        case "result":
+            if fields.len() != 3: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Result(portable_mir_type_decode_at_v1(fields[1], depth + 1)?, portable_mir_type_decode_at_v1(fields[2], depth + 1)?))
+        case "bits":
+            if fields.len() != 3: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Bits(portable_mir_int_v1(fields[1])?, portable_mir_bool_v1(fields[2])?))
+        case "union":
+            if fields.len() != 2: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Union(portable_mir_types_decode_v1(fields[1], depth + 1)?))
+        case "opaque":
+            if fields.len() != 2: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Opaque(portable_mir_text_v1(fields[1])?))
+        case "scalable_vec":
+            if fields.len() != 3: return Err("portable MIR type field count")
+            Ok(MirTypeKind.ScalableVec(portable_mir_type_decode_at_v1(fields[1], depth + 1)?, portable_mir_int_v1(fields[2])?))
+        case "promise":
+            if fields.len() != 2: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Promise(portable_mir_type_decode_at_v1(fields[1], depth + 1)?))
+        case "generator":
+            if fields.len() != 3: return Err("portable MIR type field count")
+            Ok(MirTypeKind.Generator(portable_mir_type_decode_at_v1(fields[1], depth + 1)?, portable_mir_type_decode_at_v1(fields[2], depth + 1)?))
+        case "actor":
+            if fields.len() != 2: return Err("portable MIR type field count")
+            Ok(MirTypeKind.ActorType(portable_mir_type_decode_at_v1(fields[1], depth + 1)?))
+        case "function":
+            if fields.len() != 2: return Err("portable MIR type field count")
+            Ok(MirTypeKind.FuncPtr(portable_mir_signature_decode_v1(fields[1], depth + 1)?))
+        case _: Err("unknown portable MIR type tag")
+
+pub fn portable_mir_type_encode_v1(type_: MirType) -> Result<SdnValue, text>:
+    portable_mir_type_encode_at_v1(type_, 0)
+
+pub fn portable_mir_type_decode_v1(value: SdnValue) -> Result<MirType, text>:
+    portable_mir_type_decode_at_v1(value, 0)
+
+export portable_mir_array_v1, portable_mir_int_v1, portable_mir_bool_v1, portable_mir_text_v1
+export portable_mir_signature_encode_v1, portable_mir_signature_decode_v1

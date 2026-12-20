@@ -1,0 +1,113 @@
+"""
+## Purpose and audience
+Shared document transactions for every Simple application (WP-04): a mutating
+command is previewed into a ChangeSet without touching the document, committed
+only when the caller's expected revision is still current, applied
+all-or-nothing, and undone/redone as changesets that advance the revision.
+Audience: authors of office, notes, IDE and agent surfaces who route edits
+through `std.editor.document.transaction` instead of writing last-writer-wins
+code of their own.
+## Operator workflow
+bin/simple test test/01_unit/lib/editor/document_revision_transaction_spec.spl
+## Compatibility and limitations
+Pure and I/O-free: durable storage, operational-transform rebasing and
+collaborative merge are out of scope; a stale writer receives a typed
+`stale_revision` error and must re-preview against the current revision.
+## Verification guidance and troubleshooting
+If the two-writer scenario reports the second writer's text, `document_commit`
+has regressed to last-writer-wins: check its revision comparison first.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# Lifecycle: doc/01_research/app/editor/ide_office_plugin_suite.md ;
+# doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md ;
+# doc/05_design/app/editor/editor_plugins_design.md
+# @manual_section: document-transactions
+
+use std.spec
+use std.editor.document.model.*
+use std.editor.document.transaction.*
+
+fn replace_edit(start: i64, end_ex: i64, old_text: text, new_text: text) -> DocumentEdit:
+    DocumentEdit(start: start, end_ex: end_ex, new_text: new_text, old_text: old_text)
+
+fn single_edit(start: i64, end_ex: i64, old_text: text, new_text: text) -> DocumentTransaction:
+    document_transaction_new([replace_edit(start, end_ex, old_text, new_text)])
+
+fn error_kind_of(result: Result<RevisionedDocument, DocumentTxError>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(e): document_tx_error_kind_name(e.kind)
+
+describe "shared document transactions":
+
+    it "preview describes the change and leaves the document unchanged":
+        # @req REQ-WP04-001
+        step("Open a document holding the original text")
+        val doc = revisioned_document_new("hello world")
+        step("Preview replacing the first word at the current revision")
+        val changeset = document_preview(doc, single_edit(0, 5, "hello", "goodbye"), doc.revision).unwrap()
+        # @capture(text): previewed content and the untouched document content
+        step("Confirm the preview shows the new text while the document keeps the old text")
+        expect(changeset.preview_content).to_equal("goodbye world")
+        expect(revisioned_document_content(doc)).to_equal("hello world")
+        expect(changeset.base_revision).to_equal(doc.revision)
+        expect(doc.undo_stack.len()).to_equal(0)  # oracle: preview must not record history
+
+    it "rejects a second writer from the same revision and keeps the first writer's content":
+        # @req REQ-WP04-002
+        step("Two writers read the document at the same revision")
+        val doc = revisioned_document_new("hello world")
+        val base = doc.revision
+        val first = document_preview(doc, single_edit(0, 5, "hello", "alpha"), base).unwrap()
+        val second = document_preview(doc, single_edit(0, 5, "hello", "omega"), base).unwrap()
+        step("The first writer commits")
+        val after_first = document_commit(doc, first, base).unwrap()
+        step("The second writer commits against the now-stale revision")
+        val second_result = document_commit(after_first, second, base)
+        # @capture(text): conflict kind and surviving content
+        step("Verify the second commit is a stale-revision conflict and the first writer's text survives")
+        expect(error_kind_of(second_result)).to_equal("stale_revision")
+        expect(revisioned_document_content(after_first)).to_equal("alpha world")
+        expect(after_first.revision).to_equal(base + 1)
+
+    it "rejects a transaction whose second edit is invalid and leaves the document byte-identical":
+        # @req REQ-WP04-003
+        step("Open a document and remember its exact bytes and revision")
+        val doc = revisioned_document_new("one two three")
+        val before_content = revisioned_document_content(doc)
+        val before_revision = doc.revision
+        step("Submit a two-edit transaction whose second edit expects text that is not there")
+        val tx = document_transaction_new([replace_edit(0, 3, "one", "ONE"), replace_edit(4, 7, "xyz", "TWO")])
+        val result = document_transact(doc, tx, before_revision)
+        # @capture(text): rejection kind plus document bytes before and after
+        step("Verify nothing from the transaction was applied")
+        expect(error_kind_of(result)).to_equal("invalid_edit")
+        expect(revisioned_document_content(doc)).to_equal(before_content)
+        expect(doc.revision).to_equal(before_revision)
+
+    it "undo then redo restores exact contents while the revision keeps advancing":
+        # @req REQ-WP04-004
+        step("Commit one edit to a fresh document")
+        val doc0 = revisioned_document_new("hello world")
+        val doc1 = document_transact(doc0, single_edit(6, 11, "world", "there"), doc0.revision).unwrap()
+        step("Undo the edit")
+        val doc2 = document_undo(doc1, doc1.revision).unwrap()
+        step("Redo the edit")
+        val doc3 = document_redo(doc2, doc2.revision).unwrap()
+        # @capture(text): content and revision after commit, undo and redo
+        step("Verify undo restored the original bytes, redo restored the edit, and every step advanced the revision")
+        expect(revisioned_document_content(doc2)).to_equal(revisioned_document_content(doc0))
+        expect(revisioned_document_content(doc3)).to_equal(revisioned_document_content(doc1))
+        expect(doc2.revision).to_be_greater_than(doc1.revision)
+        expect(doc3.revision).to_be_greater_than(doc2.revision)
+
+    it "rejects undo from a stale revision without changing the document":
+        # @req REQ-WP04-005
+        step("Commit one edit, then ask to undo against the old revision")
+        val doc0 = revisioned_document_new("abc")
+        val doc1 = document_transact(doc0, single_edit(0, 1, "a", "z"), doc0.revision).unwrap()
+        val result = document_undo(doc1, doc0.revision)
+        # @capture(text): conflict kind for a stale undo
+        step("Verify the undo is a stale-revision conflict")
+        expect(error_kind_of(result)).to_equal("stale_revision")
+        expect(revisioned_document_content(doc1)).to_equal("zbc")

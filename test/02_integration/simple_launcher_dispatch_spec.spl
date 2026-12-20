@@ -1,0 +1,87 @@
+# @tag:unix
+# @req REQ-SSPEC-INTEGRATION
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+"""
+# Simple generation launcher dispatch
+
+Generate and bind the same launcher used by bootstrap deployment in an isolated
+release slot. A small executable records argv and supplies a known failure
+status. The installed launcher is real; the executable stands in for the
+release payload to exercise dispatch without a native build.
+"""
+
+use std.spec.{describe, it, expect, fail, step}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_remove, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+val SLOT = "/bin/release/test-platform"
+val INSTALL = "set -eu\n" +
+    ". ./scripts/lib/host.shs\n" +
+    ". ./scripts/setup/release-platform.shs\n" +
+    "simple_release_write_generation_launcher \"$1/bin/release/test-platform/launcher.simple\" simple v1\n" +
+    "simple_release_bind_generation_launchers \"$1\" test-platform ''\n"
+val WITNESS = "#!/bin/sh\n" +
+    "if [ \"$1\" = fail ]; then\n" +
+    "  printf '%s\\n' 'release payload failed' >&2\n" +
+    "  exit 37\n" +
+    "fi\n" +
+    "printf 'runtime=%s\\n' \"$0\"\n" +
+    "printf 'arg=%s\\n' \"$@\"\n"
+
+fn checked_setup(command: text, args: [text]) -> bool:
+    val (stdout, stderr, status) = process_run_bounded(command, args, 5000, 8192)
+    if status != 0:
+        fail("Launcher fixture setup failed: " + stdout + stderr)
+        return false
+    true
+
+fn setup_release(root: text) -> bool:
+    if not dir_create_all(root + SLOT) or not file_write(root + SLOT + "/simple", WITNESS):
+        fail("Could not write the release payload")
+        return false
+    checked_setup("chmod", ["755", root + SLOT + "/simple"]) and
+        checked_setup("/bin/sh", ["-c", INSTALL, "install-launcher", root])
+
+describe "Simple generation launcher dispatch":
+    it "executes the selected generation and forwards commands and literal arguments unchanged":
+        step("Generate a launcher for a release slot under a path with spaces")
+        val temp = secure_temp_dir(get_temp_dir(), "simple-launcher-argv-").unwrap()
+        val root = temp + "/release fixture"
+        if setup_release(root):
+            for command in ["duplicate-check", "stats", "check", "test"]:
+                val (stdout, stderr, status) = process_run_bounded(
+                    root + "/bin/simple", [command, "", "path with spaces", "literal *"], 5000, 8192)
+                val lines = stdout.split("\n")
+                expect(status).to_equal(0)
+                expect(stderr).to_equal("")
+                expect(lines[0].ends_with(SLOT + "/simple")).to_equal(true)
+                expect(lines[1..]).to_equal(["arg=" + command, "arg=", "arg=path with spaces", "arg=literal *", ""])
+        dir_remove_all(temp)
+
+    it "preserves the release payload's failure status and diagnostic":
+        step("Run the generated launcher against a release payload that exits 37")
+        val temp = secure_temp_dir(get_temp_dir(), "simple-launcher-exit-").unwrap()
+        if setup_release(temp):
+            val (stdout, stderr, status) = process_run_bounded(temp + "/bin/simple", ["fail"], 5000, 8192)
+            expect(status).to_equal(37)
+            expect(stdout).to_equal("")
+            expect(stderr).to_equal("release payload failed\n")
+        dir_remove_all(temp)
+
+    it "fails if the selected generation is missing even when a seed file exists":
+        step("Remove the generated launcher's payload and keep a seed witness in its old slot")
+        val temp = secure_temp_dir(get_temp_dir(), "simple-launcher-no-fallback-").unwrap()
+        if setup_release(temp):
+            val seed_dir = temp + "/src/compiler_rust/target/bootstrap"
+            expect(dir_create_all(seed_dir)).to_equal(true)
+            expect(file_write(seed_dir + "/simple", WITNESS)).to_equal(true)
+            if checked_setup("chmod", ["755", seed_dir + "/simple"]):
+                expect(file_remove(temp + SLOT + "/simple")).to_equal(true)
+                val (stdout, stderr, status) = process_run_bounded(temp + "/bin/simple", ["stats"], 5000, 8192)
+                expect(status).to_equal(127)
+                expect(stdout).to_equal("")
+                expect(stderr).to_contain(SLOT + "/simple")
+        dir_remove_all(temp)

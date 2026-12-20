@@ -1,0 +1,40 @@
+# Usage: <admitted-simple> run scripts/perf/rank_native_file_receipts.spl --queue=<mir-ledger>
+# Use exactly one archived or live MIR ledger from one invocation. Do not combine
+# receipts from different runs or HIR/MIR directories (different attribution).
+use app.compiler_perf.native_file_receipt_rank.{rank_native_file_receipts_v1}
+use std.io_runtime.{file_read, dir_list_optional}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+fn main() -> i64:
+    var queue: text = ""
+    var queue_seen = false
+    for arg in cli_get_args():
+        if arg.starts_with("--queue="):
+            if queue_seen:
+                print "ERROR: provide exactly one MIR ledger"
+                return 2
+            queue_seen = true
+            queue = arg.substring(8, arg.byte_len())
+    if queue == "":
+        print "ERROR: provide --queue=<mir-ledger>"
+        return 2
+    val listing = dir_list_optional(queue)
+    if listing.is_none():
+        print "ERROR: unable to read MIR ledger"
+        return 2
+    var receipts: [text] = []
+    for name in listing.unwrap():
+        if name.ends_with(".receipt"):
+            receipts = receipts.push(file_read("{queue}/{name}"))
+    val report = rank_native_file_receipts_v1(receipts)
+    print "metric=unit_wall_ms cache_state={report.cache_state} (receipt does not encode cache state)"
+    print "receipts={report.receipt_count} attributable={report.ranked_count} unknown={report.unknown_count} failed={report.failed_count} invalid={report.invalid_count} ambiguous={report.ambiguous_count}"
+    print "rank | unit_wall_ms | canonical module | source path"
+    var rank: i64 = 1
+    for row in report.rows:
+        print "{rank} | {row.wall_ms} | {row.module} | {row.source_path}"
+        rank = rank + 1
+    if report.rows.len() == 0:
+        print "UNAVAILABLE: no attributable completed file-worker intervals"
+        return 2
+    0

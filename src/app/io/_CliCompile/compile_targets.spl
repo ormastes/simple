@@ -1,0 +1,2494 @@
+use app.cli.bootstrap_focused_native_build_args.{native_startup_extension_request_error}
+use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target_profile_v1}
+use compiler.common.build_mode_resolver.{BuildModeCapabilityV1, ResolvedNativeBuildModeV1,
+    build_mode_resolve_from_args_v1, build_mode_resolve_with_cap_from_args_v1, build_mode_explain_sdn_v1,
+    build_mode_capability_with_bootstrap_args_v1,
+    build_mode_normalize_profile_name_v1, build_mode_default_profile_from_args_v1,
+    resolved_native_mode_export_linker_env_v1,
+    build_mode_valid_lto_v1, build_mode_valid_spy_v1,
+    build_mode_valid_debug_info_v1, build_mode_valid_debug_storage_v1, build_mode_valid_linker_v1}
+use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
+#![allow(REQC004)]
+# CLI compile — target backends (simpleos/c/cuda/opencl/vhdl/native)
+use app.io._CliCompile.compile_options.{cli_native_default_opt_level, cli_parse_opt_level, cli_print_shared_opt_level_help, cli_print_shared_optimization_inventory}
+use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1}
+use app.cli.collection_planner_options.{collection_planner_options, collection_planner_fingerprint}
+use app.cli.bootstrap_backend_installer.{bootstrap_backend_request_error_v1}
+# CLI Compile Functions - Compilation pipeline
+# Extracted from cli_ops.spl for modularity
+# Functions here reference helpers in cli_ops.spl (same directory, no imports needed)
+
+# Helpers from cli_ops.spl
+use app.io.env_ops (env_get, env_set)
+use compiler.backend.simple_core_runtime_archive.{hosted_simple_core_bundle_v1, hosted_simple_core_archive_v1, hosted_simple_core_digest_v1, hosted_simple_core_family_owner_v1}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use compiler.driver.driver_aot_optional_packaging_v1.{
+    aspect_pack_publish_staged_v1, aspect_pack_read_and_verify_receipt_v1,
+    aspect_pack_receipt_path_v1}
+use compiler.driver.driver_log_helpers.{log_build_trace}
+use app.io.process_ops (process_run)
+use app.io.file_ops (file_exists, file_read, file_write, file_remove, file_append)
+use app.io.dir_ops (dir_create)
+use compiler.backend.introspection.elf_artifact_gate.{native_artifact_functionless_reason}
+use app.io.sysinfo_ops (getpid)
+use app.io.time_ops (time_now_unix_micros)
+use app.io.cli_ops.{cli_current_exe_path}
+use std.nogc_sync_mut.shell.file (rename)
+
+# Pure Simple compiler driver (use desugared static methods for interpreter compatibility)
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_preseed_inherited_inventory_v1}
+use compiler.driver.driver (
+    compiler_driver_create,
+    compiler_driver_create_with_environment_variant_policy_v1,
+    compiler_driver_run_compile, aot_file, compile_to_smf)
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.common.structural_contracts.environment_variant_policy_collection_v1.{
+    EnvironmentVariantPolicyCollectionV1}
+use app.io._CliCompile.native_build_closure.{_native_build_entry_closure, _nb_scv_snapshot_path_v1, native_build_closure_snapshot_root_v1, native_build_closure_source_roots_v1, native_build_preclosed_limit_error_v1}
+use app.io._CliCompile.build_intermediate_policy.{
+    native_build_cleanup_stale_intermediates, native_build_finish_intermediate,
+    native_build_intermediate_name, native_build_output_name, native_build_output_parent,
+    native_build_join_output_parent
+}
+use compiler.driver.driver_source_loading.{
+    driver_entry_scan_cache_reset, driver_entry_scan_cache_release,
+    driver_entry_scan_cache_read_count, driver_entry_scan_cache_scan_count,
+    driver_entry_scan_cache_hit_count, driver_closure_parity_check_enabled_v1,
+    driver_closure_set_digest_v1
+}
+use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1}
+use compiler.driver.driver_build.native_entry_closure_owner.{
+    native_entry_closure_handoff_prepare_v1, native_entry_closure_handoff_clear_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{
+    native_file_worker_env_failure_receipt_publish_v1}
+use app.io._CliCompile.native_build_closure_request_admit.{
+    native_build_closure_request_present_v1, native_build_closure_request_admit_v1}
+use app.cli.native_build_warm_receipt.{native_build_warm_candidate_publish}
+use compiler.driver.driver_build.native_group_request.{
+    native_group_request_path_v1, native_group_request_v1,
+    native_group_source_paths_v1}
+use app.io._CliCompile.compile_llvm_ir_facade.{
+    cli_compile_source_llvm_artifacts
+}
+# Dict.entries currently lowers to this implementation; keep its object in the
+# entry closure even though this walker no longer constructs a custom HashMap.
+use std.nogc_sync_mut.src.collections.hashmap.{HashMap}
+# NOTE: `use lazy compiler.backend.linker.lib_smf_writer (LibSmfBuilder)` and
+# `use lazy app.compile.native (compile_native)` used to sit here. Neither name is
+# referenced anywhere in this file, and `use lazy` is EAGER in the Rust bootstrap
+# interpreter (evaluation_helpers.rs:588 loads it immediately), so both edges were
+# paid in full at module-bootstrap time: app/compile/native.spl alone retained
+# 10,910 export bindings and cost 692ms. Removed as dead imports.
+use compiler.common.driver_core_types (CompileOptions, CompileMode, CompileResult, driver_core_compile_options_default, compile_result_errors, compileoptions_normalize_mir_optimization)
+use app.cli.native_build_output_plan.{native_build_is_standalone_flag_v1,
+    native_build_output_format_v1, native_build_apply_failure_policy_v1}
+use app.startup.launch_metadata.{launch_metadata_for_native_build, launch_metadata_sidecar_path, render_launch_metadata_sidecar}
+use app.build.targets.action_identity (NATIVE_ACTION_INPUT_PRODUCER_V1, NativeActionInputIdentityV1, darwin_target_identity_digest_v1, publish_current_native_action_input_v1, load_current_native_action_input_v1, darwin_macho_slice_error_v1, darwin_object_artifact_error_v1, darwin_archive_artifact_error_v1, darwin_object_target_identity_digest_v1, canonical_darwin_target_triple_v1, canonical_darwin_deployment_target_v1, canonical_darwin_cpu_features_v1, darwin_sdk_identity_v1, darwin_link_tool_identity_v1)
+use app.build.targets.artifact_receipt (ImportedClosureInputV1, digest_is_sha256, publish_dependency_manifest_layer_v1, publish_imported_closure_layer_v1, target_cache_namespace_v1, target_action_key_v1)
+use std.common.crypto.sha256.{sha256_text}
+use app.build.targets.native_tool_path (native_tool_receipt_path_v1, native_tool_absolute_path_v1)
+use compiler.common.cache.darwin_runtime_provider_manifest.{
+    darwin_runtime_provider_manifest_content_identity_v1
+}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256}
+use std.nogc_async_mut.io.env_ops.{host_os, host_arch}
+use std.nogc_async_mut.io.env_ops.{cwd}
+
+use std.io_runtime.{read_file_text}
+use std.nogc_sync_mut.io_runtime.{file_copy}
+use app.io._CliCompile.native_collection_profile.{native_build_compile_with_collection_profile}
+# Nil when a relative path cannot be resolved (cwd unreadable); never the input.
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _cli_eprint(message: text):
+    eprint(message)
+
+fn _cli_dir_create_impl(path: text, recursive: bool) -> bool:
+    file_exists(path) or dir_create(path, recursive)
+
+fn _cli_file_write_impl(path: text, content: text) -> bool:
+    file_write(path, content)
+
+fn _cli_file_copy_impl(source: text, destination: text) -> bool:
+    file_copy(source, destination)
+
+fn _cli_process_run(command: text, args: [text]) -> (text, text, i64):
+    process_run(command, args)
+
+fn _cli_file_exists_impl(path: text) -> bool:
+    file_exists(path)
+
+fn _cli_file_remove_impl(path: text) -> bool:
+    file_remove(path)
+
+fn _cli_file_rename_impl(source: text, destination: text) -> bool:
+    rename(source, destination)
+
+fn _native_build_relative_identity_path(repo_root: text, path: text) -> text:
+    val prefix = repo_root + "/"
+    if path.starts_with(prefix):
+        return path[prefix.len():]
+    path
+
+fn _native_build_provider_identity(cache_dir: text, backend: text) -> [text]:
+    val path = cache_dir + "/native_provider_identity.receipt"
+    if not _cli_file_exists_impl(path):
+        return []
+    val lines = read_file_text(path).trim().split("\n")
+    if lines.len() != 3 or lines[0] != "simple-native-provider-identity-v1" or
+            lines[1] != "backend=" + backend or
+            not lines[2].starts_with("provider="):
+        return []
+    val provider = lines[2][9:]
+    if not digest_is_sha256(provider): return []
+    [provider]
+
+fn _native_build_runtime_manifest_identity(cache_dir: text, architecture: text) -> text:
+    darwin_runtime_provider_manifest_content_identity_v1(
+        cache_dir + "/native_runtime_provider_manifest.receipt", architecture
+    )
+
+fn _publish_and_admit_darwin_native_action_v1(
+    cache_dir: text, output: text, entry_point: text, native_inputs: [text], backend: text,
+    native_target: text, opt_level: i64, release: bool, artifact_kind: text,
+    xray_enabled: bool = false, strip_output: bool = false
+) -> text:
+    val os_name = host_os()
+    var target_triple = native_target
+    if target_triple == "" and (os_name == "macos" or os_name == "darwin"):
+        val architecture = if host_arch() == "arm64": "aarch64" else: host_arch()
+        target_triple = architecture + "-apple-darwin"
+    target_triple = canonical_darwin_target_triple_v1(target_triple)
+    if target_triple == "":
+        return ""
+    val architecture = target_triple.split("-")[0]
+    val cpu = env_get("SIMPLE_NATIVE_CPU") ?? ""
+    val cpu_features = canonical_darwin_cpu_features_v1(cpu)
+    val object_output = artifact_kind == "object"
+    val archive_output = artifact_kind == "archive"
+    val unlinked_output = object_output or archive_output
+    val artifact_error = if object_output:
+        darwin_object_artifact_error_v1(output, architecture)
+    elif archive_output:
+        darwin_archive_artifact_error_v1(output, architecture)
+    else:
+        darwin_macho_slice_error_v1(output, architecture)
+    if artifact_error != "": return artifact_error
+    val deployment_target = canonical_darwin_deployment_target_v1(
+        env_get("MACOSX_DEPLOYMENT_TARGET") ?? ""
+    )
+    val sdk_root = env_get("SDKROOT") ?? ""
+    if deployment_target == "" or sdk_root == "":
+        return "target-identity-error: darwin-deployment-or-sdk-missing"
+    val sdk_identity = darwin_sdk_identity_v1(sdk_root)
+    if sdk_identity == "":
+        return "target-identity-error: sdk-settings-evidence-missing-or-unreadable"
+    val provider_evidence = _native_build_provider_identity(cache_dir, backend)
+    if provider_evidence.len() != 1:
+        return "target-identity-error: native-provider-identity-missing"
+    val exact_provider_receipt = provider_evidence[0]
+    var runtime_artifact_digest = ""
+    var linker_tool_identity = ""
+    val linker_policy = if unlinked_output: "darwin-relocatable-object-v1" else: "darwin-dead-strip-v1"
+    if not unlinked_output:
+        runtime_artifact_digest = _native_build_runtime_manifest_identity(cache_dir, architecture)
+        if runtime_artifact_digest == "":
+            return "target-identity-error: runtime-provider-manifest-missing-or-invalid"
+        linker_tool_identity = darwin_link_tool_identity_v1(cache_dir)
+        if linker_tool_identity == "":
+            return "target-identity-error: linker-tool-identity-missing-or-invalid"
+    val repo_root_abs = rt_path_absolute(".")
+    if repo_root_abs == nil:
+        return "target-identity-error: repo-root-unresolvable"
+    val repo_root = repo_root_abs.unwrap()
+    var closure_inputs: [ImportedClosureInputV1] = []
+    var entry = _native_build_relative_identity_path(repo_root, entry_point)
+    # --entry-closure inputs are the frozen SCV snapshot copies; name the entry
+    # by its snapshot path too, or the receipt never finds it in the closure.
+    val snapshot_entry = _native_build_relative_identity_path(
+        repo_root, _nb_scv_snapshot_path_v1(entry_point))
+    for input_path in native_inputs:
+        val relative = _native_build_relative_identity_path(repo_root, input_path)
+        if relative.starts_with("/") or not _cli_file_exists_impl(input_path):
+            return "target-identity-error: native-input-not-repo-relative"
+        if snapshot_entry != "" and relative == snapshot_entry:
+            entry = snapshot_entry
+        val input_digest = file_hash_sha256(input_path)
+        if input_digest.is_none():
+            return "target-identity-error: native-input-unhashable"
+        closure_inputs.push(ImportedClosureInputV1(relative, input_digest.unwrap()))
+    val dependencies = publish_dependency_manifest_layer_v1(
+        repo_root, cache_dir, entry, []
+    )
+    if not digest_is_sha256(dependencies): return dependencies
+    val tool_path = native_tool_receipt_path_v1(repo_root, cli_current_exe_path())
+    val tool_absolute = native_tool_absolute_path_v1(repo_root, tool_path)
+    if tool_absolute == "" or not _cli_file_exists_impl(tool_absolute):
+        return "target-identity-error: current-tool-artifact-missing"
+    val tool_artifact_opt = file_hash_sha256(tool_absolute)
+    if tool_artifact_opt.is_none():
+        return "target-identity-error: current-tool-artifact-unhashable"
+    val tool_artifact = tool_artifact_opt.unwrap()
+    val closure = publish_imported_closure_layer_v1(
+        repo_root, cache_dir, entry, entry, tool_artifact, dependencies, closure_inputs
+    )
+    if not digest_is_sha256(closure): return closure
+    val xray_suffix = if xray_enabled: "|xray=true" else: ""
+    val strip_suffix = if strip_output: "|strip=true" else: ""
+    val optimization = "opt=" + opt_level.to_text() + "|release=" + release.to_text() + xray_suffix + strip_suffix
+    val target_identity = if unlinked_output:
+        darwin_object_target_identity_digest_v1(
+            target_triple, architecture, cpu_features, deployment_target, sdk_identity,
+            backend, optimization, "mach-o", exact_provider_receipt)
+    else:
+        darwin_target_identity_digest_v1(
+            target_triple, architecture, cpu_features, deployment_target, sdk_identity, backend,
+            optimization, "mach-o", linker_policy,
+            linker_tool_identity, exact_provider_receipt, runtime_artifact_digest)
+    val producer_abi = sha256_text("simple-native-action-producer-v1|" + tool_artifact)
+    val cache_namespace = target_cache_namespace_v1(
+        producer_abi, target_identity, if release: "release" else: "debug", artifact_kind
+    )
+    val action_key = target_action_key_v1(
+        entry, "native-build", "native", backend, cache_namespace,
+        dependencies, closure, tool_artifact, artifact_kind
+    )
+    val identity = NativeActionInputIdentityV1(
+        producer: NATIVE_ACTION_INPUT_PRODUCER_V1, target: entry,
+        action: "native-build", entry: entry, tool_path: tool_path,
+        tool_artifact_digest: tool_artifact, tool_behavior_digest: tool_artifact,
+        producer_abi_digest: producer_abi, target_identity_digest: target_identity,
+        profile: if release: "release" else: "debug",
+        dependency_manifest_digest: dependencies, imported_closure_digest: closure,
+        target_triple: target_triple, architecture: architecture,
+        cpu_features: cpu_features,
+        deployment_target: deployment_target, sdk_identity: sdk_identity,
+        backend: backend, optimization: optimization, object_format: "mach-o",
+        linker_policy: linker_policy,
+        linker_tool_identity: linker_tool_identity,
+        runtime_provider_receipt: exact_provider_receipt,
+        runtime_artifact_digest: runtime_artifact_digest,
+        action_key: action_key, errors: []
+    )
+    val publish_error = publish_current_native_action_input_v1(cache_dir, identity)
+    if publish_error != "": return publish_error
+    val admitted = load_current_native_action_input_v1(
+        repo_root, cache_dir, entry, "native", backend, entry, artifact_kind,
+        tool_artifact, target_triple, architecture, deployment_target,
+        sdk_identity, exact_provider_receipt, runtime_artifact_digest,
+        sdk_root, cpu
+    )
+    if admitted.errors.len() > 0: admitted.errors[0] else: ""
+
+# Stem (filename without extension) computed with rfind + `>= 0`/`> 0` checks,
+# NOT std.path.stem/extension: those match rfind's raw i64 result against
+# Some(idx)/nil, and under native MIR codegen a bare i64 never matches that
+# Option pattern (crashes with "match expression exhausted... for i64 value
+# N" -- verified live, not hypothesized) even for a genuinely-found index.
+# See the sibling `eq_idx >= 0` workaround a few lines up in this same file.
+fn _cli_native_build_stem(path_text: text) -> text:
+    val slash = path_text.rfind("/")
+    val base = if slash >= 0: path_text.substring(slash + 1) else: path_text
+    val dot = base.rfind(".")
+    if dot > 0:
+        base.substring(0, dot)
+    else:
+        base
+
+# Contained default output resolver for `native-build`/`build`. When no
+# -o/--output was given, the binary goes to build/native/<entry-stem>, never
+# a bare filename in whatever directory the process was launched from (repo
+# root for `bin/simple build`). Explicit -o/--output is returned unchanged.
+# See doc/03_plan/compiler/driver/default_output_dir_containment_plan.md.
+fn cli_native_build_resolve_output(output: text, output_explicit: bool, entry_point: text) -> text:
+    if output_explicit:
+        output
+    else:
+        "build/native/{_cli_native_build_stem(entry_point)}"
+
+# A dynload build emits either a real SMFAPK1 `.aspk` + `.aspk.lib.sdn` receipt
+# or an explicit zero-aspect receipt (`aspects_declared: 0`, `status: "no-aspects-declared"`).
+# Emit `W-NATIVE-BUILD-DYNLOAD-ASPECT-PACK-NOT-PRODUCED` only when a dynload
+# launchable build completed without a verified producer pack or zero-aspect receipt.
+# reason: CLI build notice helper preserves existing bool/i64 signature with verified-no-aspects flag
+@allow(primitive_api)
+pub fn cli_native_build_dynload_pack_notice(build_mode: text, non_launchable_output: bool, automatic_pack_count: i64, receipt_verified_no_aspects: bool = false) -> text:
+    if build_mode != "dynload" or non_launchable_output or automatic_pack_count > 0 or receipt_verified_no_aspects:
+        return ""
+    "warning: W-NATIVE-BUILD-DYNLOAD-ASPECT-PACK-NOT-PRODUCED: --mode dynload completed without an automatically produced aspect pack; the native artifact remains usable, but dynamic aspect acquisition is unavailable (use --mode one-binary for the implemented artifact contract; automatic aspect-pack packaging is not yet available)"
+
+fn cli_native_build_is_entry_arg(arg: text) -> bool:
+    arg == "--entry" or arg.starts_with("--entry=")
+
+fn cli_native_build_value_error(args: [text], index: i64, flag: text, positive_integer: bool) -> text:
+    if index + 1 >= args.len():
+        return "{flag} requires a value"
+    val value = args[index + 1]
+    if value == "":
+        return "{flag} requires a value"
+    if positive_integer:
+        if not cli_native_build_is_positive_decimal(value):
+            return "{flag} requires a positive integer"
+    elif value.starts_with("-"):
+        return "{flag} requires a value"
+    ""
+
+fn cli_native_build_inline_value_error(arg: text, prefix: text, flag: text, positive_integer: bool) -> text:
+    val value = arg.substring(prefix.byte_len())
+    if value == "":
+        return "{flag} requires a value"
+    if positive_integer:
+        if not cli_native_build_is_positive_decimal(value):
+            return "{flag} requires a positive integer"
+    ""
+
+fn cli_native_build_is_positive_decimal(value: text) -> bool:
+    if value == "":
+        return false
+    for ch in value:
+        if ch < "0" or ch > "9":
+            return false
+    (value.to_int() ?? 0) > 0
+
+fn cli_native_build_is_nonnegative_decimal(value: text) -> bool:
+    if value == "":
+        return false
+    for ch in value:
+        if ch < "0" or ch > "9":
+            return false
+    (value.to_int() ?? -1) >= 0
+
+fn cli_native_build_log_value_error(value: text) -> text:
+    if value != "on" and value != "off":
+        return "--log requires 'on' or 'off'"
+    ""
+
+fn cli_native_build_policy_value_flag(arg: text) -> bool:
+    arg == "--library-mode" or arg == "--parser-impl" or arg == "--parser-prefer" or
+        arg == "--parser-require" or arg == "--host-cpu-max" or
+        arg == "--frontend-offload" or
+        arg == "--frontend-offload-fallback"
+
+fn cli_native_build_inline_policy_flag(arg: text) -> bool:
+    arg.starts_with("--library-mode=") or arg.starts_with("--parser-impl=") or arg.starts_with("--parser-prefer=") or
+        arg.starts_with("--parser-require=") or arg.starts_with("--host-cpu-max=") or
+        arg.starts_with("--frontend-offload=") or
+        arg.starts_with("--frontend-offload-fallback=")
+
+pub fn cli_native_build_default_profile_v1(args: [text]) -> text:
+    build_mode_default_profile_from_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "")
+
+pub fn cli_native_build_resolve_mode_v1(args: [text], sdn_text: text,
+        defer_xray_release_error: text = "false") -> Result<ResolvedNativeBuildModeV1, text>:
+    var explicit_target = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--target" and i + 1 < args.len():
+            explicit_target = args[i + 1]
+            i = i + 2
+            continue
+        elif a.starts_with("--target="):
+            explicit_target = a.substring(9)
+        i = i + 1
+    val cap = build_mode_capability_with_bootstrap_args_v1(
+        probe_build_mode_capability_v1(explicit_target), args)
+    build_mode_resolve_with_cap_from_args_v1(
+        args, sdn_text, env_get("SIMPLE_LINKER") ?? "", host_os(),
+        cap, "true", cli_native_build_default_profile_v1(args), defer_xray_release_error)
+
+# Reject malformed build invocations before they can reach the compiler or
+# publish an output. The compile loop below intentionally stays focused on
+# decoding already-valid options.
+fn cli_native_build_option_error(args: [text], require_entry: bool = false) -> text:
+    val planner = collection_planner_options(args)
+    if planner.error != "": return planner.error
+    var i = 0
+    var entry_count = 0
+    var informational = false
+    while i < args.len():
+        val arg = args[i]
+        if arg == "native-build":
+            i = i + 1
+            continue
+        if arg == "--help" or arg == "-h" or arg == "--list-optimizations" or arg == "--explain-profile":
+            informational = true
+            i = i + 1
+            continue
+        if arg == "--entry" or arg.starts_with("--entry=") or not arg.starts_with("-"):
+            entry_count = entry_count + 1
+            if entry_count > 1:
+                return "multiple native-build entry points; specify one positional entry or --entry"
+        if native_build_is_standalone_flag_v1(arg):
+            i = i + 1
+            continue
+        if arg == "--log":
+            val error = cli_native_build_value_error(args, i, arg, false)
+            if error != "":
+                return error
+            val log_error = cli_native_build_log_value_error(args[i + 1])
+            if log_error != "":
+                return log_error
+            i = i + 2
+            continue
+        if arg == "--backend-plugin":
+            val error = cli_native_build_value_error(args, i, arg, false)
+            if error != "":
+                return error
+            if args[i + 1].trim() == "":
+                return "--backend-plugin requires a non-empty path"
+            i = i + 2
+            continue
+        if arg == "--backend" or arg == "--runtime-bundle" or arg == "--runtime-owner" or arg == "--runtime-path" or arg == "--linker-script" or arg == "--entry" or arg == "--source" or arg == "-o" or arg == "--output" or arg == "--mode" or arg == "--build-mode" or arg == "--cache-dir" or arg == "--target" or arg == "--cpu" or arg == "--opt-level" or arg == "--profile" or arg == "--managed-build-phase" or arg == "--lto" or arg == "--spy" or arg == "--debug-info" or arg == "--debug-storage" or arg == "--linker" or arg == "--collection-profile" or arg == "--collection-workload" or arg == "--collection-target" or arg == "--collection-policy" or arg == "--collection-memory-budget" or cli_native_build_policy_value_flag(arg):
+            val error = cli_native_build_value_error(args, i, arg, false)
+            if error != "":
+                return error
+            val next_val = args[i + 1]
+            if arg == "--profile":
+                match build_mode_normalize_profile_name_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--lto":
+                match build_mode_valid_lto_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--spy":
+                match build_mode_valid_spy_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--debug-info":
+                match build_mode_valid_debug_info_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--debug-storage":
+                match build_mode_valid_debug_storage_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--linker":
+                match build_mode_valid_linker_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            i = i + 2
+            continue
+        if arg == "--timeout":
+            if i + 1 >= args.len() or not cli_native_build_is_nonnegative_decimal(args[i + 1]):
+                return "--timeout requires a nonnegative integer"
+            i = i + 2
+            continue
+        if arg == "--threads" or arg == "--jobs" or arg == "-j":
+            val error = cli_native_build_value_error(args, i, arg, true)
+            if error != "":
+                return error
+            i = i + 2
+            continue
+        if arg.starts_with("--backend="):
+            val error = cli_native_build_inline_value_error(arg, "--backend=", "--backend", false)
+            if error != "": return error
+        elif arg.starts_with("--backend-plugin="):
+            val error = cli_native_build_inline_value_error(arg, "--backend-plugin=", "--backend-plugin", false)
+            if error != "": return error
+            if arg.substring(17).trim() == "":
+                return "--backend-plugin requires a non-empty path"
+        elif arg.starts_with("--runtime-owner="):
+            val error = cli_native_build_inline_value_error(arg, "--runtime-owner=", "--runtime-owner", false)
+            if error != "": return error
+        elif arg.starts_with("--runtime-bundle="):
+            val error = cli_native_build_inline_value_error(arg, "--runtime-bundle=", "--runtime-bundle", false)
+            if error != "": return error
+        elif arg.starts_with("--runtime-path="):
+            val error = cli_native_build_inline_value_error(arg, "--runtime-path=", "--runtime-path", false)
+            if error != "": return error
+        elif arg.starts_with("--linker-script="):
+            val error = cli_native_build_inline_value_error(arg, "--linker-script=", "--linker-script", false)
+            if error != "": return error
+        elif arg.starts_with("--log="):
+            val error = cli_native_build_inline_value_error(arg, "--log=", "--log", false)
+            if error != "": return error
+            val log_error = cli_native_build_log_value_error(arg.substring("--log=".len()))
+            if log_error != "": return log_error
+        elif arg.starts_with("--entry="):
+            val error = cli_native_build_inline_value_error(arg, "--entry=", "--entry", false)
+            if error != "": return error
+        elif arg.starts_with("--source="):
+            val error = cli_native_build_inline_value_error(arg, "--source=", "--source", false)
+            if error != "": return error
+        elif arg.starts_with("--output="):
+            val error = cli_native_build_inline_value_error(arg, "--output=", "--output", false)
+            if error != "": return error
+        elif arg.starts_with("-o") and arg.byte_len() > 2:
+            val error = cli_native_build_inline_value_error(arg, "-o", "-o", false)
+            if error != "": return error
+        elif arg.starts_with("--threads="):
+            val error = cli_native_build_inline_value_error(arg, "--threads=", "--threads", true)
+            if error != "": return error
+        elif arg.starts_with("--jobs="):
+            val error = cli_native_build_inline_value_error(arg, "--jobs=", "--jobs", true)
+            if error != "": return error
+        elif arg.starts_with("--timeout="):
+            if not cli_native_build_is_nonnegative_decimal(arg.substring(10)):
+                return "--timeout requires a nonnegative integer"
+        elif arg.starts_with("--mode="):
+            val error = cli_native_build_inline_value_error(arg, "--mode=", "--mode", false)
+            if error != "": return error
+        elif arg.starts_with("--build-mode="):
+            val error = cli_native_build_inline_value_error(arg, "--build-mode=", "--build-mode", false)
+            if error != "": return error
+        elif arg.starts_with("--cache-dir="):
+            val error = cli_native_build_inline_value_error(arg, "--cache-dir=", "--cache-dir", false)
+            if error != "": return error
+        elif arg.starts_with("--collection-policy=") or arg.starts_with("--collection-memory-budget="):
+            # Validated by the shared semantic parser above.
+            pass
+        elif arg.starts_with("--profile="):
+            val pval = arg.substring(10)
+            if pval == "":
+                return "--profile requires a value (dev, debug, release, or prod)"
+            match build_mode_normalize_profile_name_v1(pval):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--managed-build-phase="):
+            pass  # Shared target profile intake validates values.
+        elif arg.starts_with("--lto="):
+            val err = cli_native_build_inline_value_error(arg, "--lto=", "--lto", false)
+            if err != "": return err
+            match build_mode_valid_lto_v1(arg.substring(6)):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--spy="):
+            val err = cli_native_build_inline_value_error(arg, "--spy=", "--spy", false)
+            if err != "": return err
+            match build_mode_valid_spy_v1(arg.substring(6)):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--debug-info="):
+            val err = cli_native_build_inline_value_error(arg, "--debug-info=", "--debug-info", false)
+            if err != "": return err
+            match build_mode_valid_debug_info_v1(arg.substring(13)):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--debug-storage="):
+            val err = cli_native_build_inline_value_error(arg, "--debug-storage=", "--debug-storage", false)
+            if err != "": return err
+            match build_mode_valid_debug_storage_v1(arg.substring(16)):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--linker="):
+            val err = cli_native_build_inline_value_error(arg, "--linker=", "--linker", false)
+            if err != "": return err
+            match build_mode_valid_linker_v1(arg.substring(9)):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--collection-profile="):
+            val error = cli_native_build_inline_value_error(arg, "--collection-profile=", "--collection-profile", false)
+            if error != "": return error
+        elif arg.starts_with("--collection-workload="):
+            val error = cli_native_build_inline_value_error(arg, "--collection-workload=", "--collection-workload", false)
+            if error != "": return error
+        elif arg.starts_with("--collection-target="):
+            val error = cli_native_build_inline_value_error(arg, "--collection-target=", "--collection-target", false)
+            if error != "": return error
+        elif arg.starts_with("--target="):
+            val error = cli_native_build_inline_value_error(arg, "--target=", "--target", false)
+            if error != "": return error
+        elif arg.starts_with("--cpu="):
+            val error = cli_native_build_inline_value_error(arg, "--cpu=", "--cpu", false)
+            if error != "": return error
+        elif arg.starts_with("--opt-level="):
+            val error = cli_native_build_inline_value_error(arg, "--opt-level=", "--opt-level", false)
+            if error != "": return error
+        elif cli_native_build_inline_policy_flag(arg):
+            val at = arg.index_of("=")
+            if at < 0 or at + 1 >= arg.byte_len():
+                return "policy option requires a value: {arg}"
+        elif arg == "--parse-sharding=0" or arg == "--parse-sharding=1":
+            # Deprecated CLI-only parse-sharding toggle; accepted by native-build workers
+            # until parse sharding is retired completely.
+            pass
+        elif arg.starts_with("--parse-sharding="):
+            return "--parse-sharding requires 0 or 1"
+        elif arg.starts_with("--parse-shard="):
+            # Internal flag, emitted only by the parse-shard orchestrator
+            # (src/app/cli/native_build_main.spl). Validated like any other
+            # inline-value option so a malformed spec is a loud CLI error
+            # rather than a shard that silently owns everything.
+            val error = cli_native_build_inline_value_error(arg, "--parse-shard=", "--parse-shard", false)
+            if error != "": return error
+        elif arg.starts_with("--hir-shard="):
+            # Internal flag, emitted only by the HIR-shard orchestrator (same
+            # file); same validation rule as --parse-shard=.
+            val error = cli_native_build_inline_value_error(arg, "--hir-shard=", "--hir-shard", false)
+            if error != "": return error
+        elif arg.starts_with("--mir-shard="):
+            # Internal flag, emitted only by the MIR-shard orchestrator (same
+            # file); same validation rule as --hir-shard=.
+            val error = cli_native_build_inline_value_error(arg, "--mir-shard=", "--mir-shard", false)
+            if error != "": return error
+        elif arg.starts_with("-"):
+            return "unknown option: {arg}"
+        i = i + 1
+    if require_entry and entry_count == 0 and not informational:
+        return "No entry point specified for native-build backend"
+    val sdn_text = if _cli_file_exists_impl("simple.sdn"): file_read("simple.sdn") else: ""
+    match cli_native_build_resolve_mode_v1(args, sdn_text, "true"):
+        case Err(msg): return msg
+        case Ok(_): ""
+
+fn cli_native_build_add_bootstrap_input(options: CompileOptions, input_path: text) -> CompileOptions:
+    var result = options
+    val slot = result.bootstrap_input_count
+    if slot == 0:
+        result.bootstrap_input_0 = input_path
+    elif slot == 1:
+        result.bootstrap_input_1 = input_path
+    elif slot == 2:
+        result.bootstrap_input_2 = input_path
+    elif slot == 3:
+        result.bootstrap_input_3 = input_path
+    elif slot == 4:
+        result.bootstrap_input_4 = input_path
+    elif slot == 5:
+        result.bootstrap_input_5 = input_path
+    elif slot == 6:
+        result.bootstrap_input_6 = input_path
+    elif slot == 7:
+        result.bootstrap_input_7 = input_path
+    elif slot == 8:
+        result.bootstrap_input_8 = input_path
+    elif slot == 9:
+        result.bootstrap_input_9 = input_path
+    elif slot == 10:
+        result.bootstrap_input_10 = input_path
+    result.bootstrap_input_count = slot + 1
+    result
+
+
+pub fn cli_simpleos_link_failure_lines_v1(primary_exit: i64, fallback_exit: i64, fallback_err: text) -> [text]:
+    """Error lines when both ld.lld and the ld fallback failed; [] if either linked."""
+    if primary_exit == 0 or fallback_exit == 0:
+        return []
+    ["Error: Linking failed for SimpleOS target", fallback_err, "", "Install: apt install lld (provides ld.lld)"]
+
+fn compile_simpleos(source_file: text, target: text, emit: text, output_file: text, verbose: bool) -> i64:
+    # Compile for SimpleOS targets (bare-metal ELF with SimpleOS conventions).
+    # Supported: x86_64-simpleos, x86_64-unknown-simpleos, simpleos.
+    # Parse architecture from target string
+    val arch = if target == "simpleos" or target == "x86_64-simpleos" or target == "x86_64-unknown-simpleos":
+        "x86_64"
+    else:
+        _cli_eprint("Error: Unknown SimpleOS target: {target}")
+        _cli_eprint("Supported: x86_64-simpleos, x86_64-unknown-simpleos, simpleos")
+        return 1
+
+    val target_triple = "{arch}-unknown-simpleos"
+
+    if verbose:
+        print "Compiling {source_file} for SimpleOS ({target})"
+        print "  Architecture: {arch}"
+        print "  Target triple: {target_triple}"
+        print "  Emit: {emit}"
+        if output_file != "":
+            print "  Output: {output_file}"
+
+    if not _cli_dir_create_impl("build/simpleos", true):
+        _cli_eprint("Error: Failed to create build/simpleos directory")
+        return 1
+
+    val artifacts = cli_compile_source_llvm_artifacts(
+        source_file, target_triple, true, "build/simpleos",
+        "simpleos_kernel", emit != "llvm-ir")
+
+    if not artifacts.is_success():
+        _cli_eprint("Error: LLVM IR generation failed for SimpleOS target")
+        if artifacts.error != "":
+            _cli_eprint(artifacts.error)
+        return 1
+
+    if emit == "llvm-ir":
+        if artifacts.unit_count() != 1:
+            _cli_eprint("Error: --emit=llvm-ir requires a single-module source closure; use ELF output for multi-module programs")
+            return 1
+        val ir_file = artifacts.ir_files[0]
+        if output_file != "":
+            if not _cli_file_copy_impl(ir_file, output_file):
+                _cli_eprint("Error: Failed to copy to {output_file}")
+                return 1
+            print "Output: {output_file}"
+        else:
+            print "Output: {ir_file}"
+        return 0
+
+    if emit == "object":
+        if artifacts.unit_count() != 1:
+            _cli_eprint("Error: --emit=object requires a single-module source closure; use ELF output for multi-module programs")
+            return 1
+        val obj_file = artifacts.object_files[0]
+        if output_file != "":
+            if not _cli_file_copy_impl(obj_file, output_file):
+                _cli_eprint("Error: Failed to copy to {output_file}")
+                return 1
+            print "Output: {output_file}"
+        else:
+            print "Output: {obj_file}"
+        return 0
+
+    if verbose:
+        print "Linking Object -> ELF binary (SimpleOS)..."
+
+    val elf_file = if output_file != "":
+        output_file
+    else:
+        "build/simpleos/kernel.elf"
+
+    if not artifacts.entry_symbol_defined:
+        _cli_eprint("Error: SimpleOS ELF output requires a source-defined _start entry function")
+        return 1
+
+    # Use ld.lld for SimpleOS (matches toolchain_simpleos_x86_64 in llvm_cross_target.spl)
+    val linker = "ld.lld"
+    var linker_args: [text] = [""; artifacts.object_files.len() + 5]
+    linker_args[0] = "--no-relax"
+    linker_args[1] = "-nostdlib"
+    linker_args[2] = "--entry=_start"
+    var object_index = 0
+    while object_index < artifacts.object_files.len():
+        linker_args[object_index + 3] = artifacts.object_files[object_index]
+        object_index = object_index + 1
+    linker_args[artifacts.object_files.len() + 3] = "-o"
+    linker_args[artifacts.object_files.len() + 4] = elf_file
+    val (ld_out, ld_err, ld_exit) = _cli_process_run(linker, linker_args)
+
+    if ld_exit != 0:
+        # Fallback to ld if ld.lld is not available
+        var fallback_args: [text] = [""; artifacts.object_files.len() + 4]
+        fallback_args[0] = "-nostdlib"
+        fallback_args[1] = "--entry=_start"
+        object_index = 0
+        while object_index < artifacts.object_files.len():
+            fallback_args[object_index + 2] = artifacts.object_files[object_index]
+            object_index = object_index + 1
+        fallback_args[artifacts.object_files.len() + 2] = "-o"
+        fallback_args[artifacts.object_files.len() + 3] = elf_file
+        val (ld2_out, ld2_err, ld2_exit) = _cli_process_run("ld", fallback_args)
+        if ld2_exit != 0:
+            for link_line in cli_simpleos_link_failure_lines_v1(ld_exit, ld2_exit, ld2_err):
+                _cli_eprint(link_line)
+            return 1
+
+    if verbose:
+        print "  Generated: {elf_file}"
+
+    print "Success: {elf_file}"
+    return 0
+
+# ============================================================================
+# Advanced Features
+# ============================================================================
+# Non-host backends (C, CUDA, OpenCL, VHDL, Wasm, Vulkan, HIP, Lua, Lean,
+# Metal, TLA+) are admitted strictly through dynamic BackendPortV1 /
+# simple_backend_plugin_v1 lookup in driver_aot_pipeline.spl (CORE-09).
+
+# Native build: compile entire project to native binary
+# Supports --backend=llvm-lib for pure Simple LLVM compilation (Stage 3 bootstrap),
+# otherwise delegates to Rust NativeProjectBuilder SFFI.
+fn _cli_native_build_create_driver_with_environment_variant_policy_v1(
+    options: CompileOptions,
+    collection: EnvironmentVariantPolicyCollectionV1?
+) -> Result<CompilerDriver, text>:
+    # Both direct native-build and the compiled internal worker reach this
+    # terminal driver creation. Only inherited HIR/MIR ledger children need
+    # this preseed; coordinators must not retain an extra large memo before
+    # spawning children. The driver still verifies its inherited authority.
+    val inherited_hir = (env_get("SIMPLE_HIR_SHARD_QUEUE") ?? "") != "" and
+        (env_get("SIMPLE_HIR_SHARD_OWNER") ?? "") != ""
+    val inherited_mir = (env_get("SIMPLE_MIR_SHARD_QUEUE") ?? "") != "" and
+        (env_get("SIMPLE_MIR_SHARD_OWNER") ?? "") != ""
+    if inherited_hir or inherited_mir:
+        val _seeded = compiler_source_authority_preseed_inherited_inventory_v1()
+    match collection:
+        case Some(value):
+            compiler_driver_create_with_environment_variant_policy_v1(options, value)
+        case None:
+            Ok(compiler_driver_create(options))
+
+# Parsed CLI options record for `native-build`; shared with `cli_compile` and inspection callers.
+pub struct CliNativeBuildParsedOptionsV1:
+    ok: bool = false
+    status: i64 = 1
+    entry_point: text = ""
+    output: text = ""
+    output_explicit: bool = false
+    verbose: bool = false
+    strip: bool = false
+    emit_smf: bool = false
+    emit_object: bool = false
+    emit_entry_object: bool = false
+    emit_archive: bool = false
+    emit_shared: bool = false
+    source_dirs: [text] = []
+    entry_closure: bool = false
+    # reason: Preserve presence of the standalone --whole-source CLI switch.
+    @allow(primitive_api)
+    whole_source: bool = false
+    release: bool = false
+    debug_info: bool = true
+    xray_enabled: bool = false
+    xray_startup_consumer_v1: bool = false
+    # reason: Records presence of the explicit CLI switch for forwarding into CompileOptions.
+    @allow(primitive_api)
+    disable_startup_extensions: bool = false
+    profile: text = "prod"
+    backend: text = "llvm"
+    managed_build_phase: text = ""
+    opt_level: i64 = 0
+    native_target: text = ""
+    native_cpu: text = ""
+    build_mode: text = ""
+    library_units_mode: text = ""
+    file_workers_mode: text = ""
+    cache_dir: text = ""
+    collection_profile_path: text = ""
+    collection_profile_digest: text = ""
+    collection_workload: text = ""
+    collection_target: text = ""
+    native_threads: i64 = 0
+    parse_shard: text = ""
+    hir_shard: text = ""
+    mir_shard: text = ""
+    runtime_path: text = ""
+    backend_plugin_path: text = ""
+    optimization_requested: bool = false
+    no_borrow_check: bool = false
+    no_mangle: bool = false
+    low_memory: bool = false
+    print_intermediates: bool = false
+    keep_intermediates: bool = false
+    lto_mode: text = "off"
+    spy_mode: text = "off"
+    debug_info_level: text = ""
+    debug_storage: text = "auto"
+    linker_choice: text = "auto"
+    linker_env_export: text = ""
+    explain_profile: text = "false"
+
+fn cli_native_build_parse_failure_v1() -> CliNativeBuildParsedOptionsV1:
+    # Construct the default failure carrier once, not at each parse error site.
+    CliNativeBuildParsedOptionsV1()
+
+pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOptionsV1:
+    var entry_point = ""
+    # Default resolved below (after entry_point is known) to
+    # build/native/<entry-stem> -- never a bare filename, which would
+    # otherwise land in whatever directory the process was launched from
+    # (see doc/03_plan/compiler/driver/default_output_dir_containment_plan.md).
+    var output = ""
+    var output_explicit = false
+    var verbose = false
+    var strip = false
+    var emit_smf = false
+    var emit_object = false
+    var emit_entry_object = false
+    var emit_archive = false
+    var emit_shared = false
+    var source_dirs: [text] = []
+    var entry_closure = false
+    var whole_source = false
+    val sdn_text = if _cli_file_exists_impl("simple.sdn"): file_read("simple.sdn") else: ""
+    val resolved_mode = match cli_native_build_resolve_mode_v1(args, sdn_text, "true"):
+        case Err(msg):
+            _cli_eprint(msg)
+            return cli_native_build_parse_failure_v1()
+        case Ok(v): v
+    val target_selection = focused_native_build_target_profile_v1(
+        args, resolved_mode.release_mode == "true")
+    match target_selection:
+        case Err(msg):
+            _cli_eprint(msg)
+            return cli_native_build_parse_failure_v1()
+        case Ok(_): pass
+    var target_profile = match target_selection:
+        case Ok(v): v
+        case Err(_): return cli_native_build_parse_failure_v1()
+    var release = resolved_mode.release_mode == "true"
+    var debug_info = resolved_mode.debug_info != "none"
+    var xray_enabled = resolved_mode.spy != "off"
+    var xray_startup_consumer_v1 = false
+    var disable_startup_extensions = false
+    var opt_level = if resolved_mode.opt_level_num == "0": 0 elif resolved_mode.opt_level_num == "1": 1 elif resolved_mode.opt_level_num == "2": 2 else: 3
+    var lto_mode = resolved_mode.lto
+    var spy_mode = resolved_mode.spy
+    var debug_info_level = resolved_mode.debug_info
+    var debug_storage = resolved_mode.debug_storage
+    var linker_choice = resolved_mode.linker_effective
+    var explicit_debug_info_cli = false
+    var explicit_spy_cli = false
+    var explain_profile = "false"
+    var native_target = ""
+    var native_cpu = ""
+    var build_mode = "dynload"
+    var library_units_mode = ""
+    var file_workers_mode = ""
+    var cache_dir = "build/native_cache"
+    var collection_profile_path = ""
+    var collection_profile_digest = ""
+    var collection_workload = ""
+    var collection_target = ""
+    var native_threads = 0
+    var parse_shard: text = ""
+    var hir_shard: text = ""
+    var mir_shard: text = ""
+    var runtime_path = ""
+    var backend_plugin_path = ""
+    var optimization_requested = false
+    var no_borrow_check = false
+    var no_mangle = false
+    var low_memory = false
+    var print_intermediates = (env_get("SIMPLE_PRINT_BUILD_INTERMEDIATES") ?? "") == "1"
+    var keep_intermediates = (env_get("SIMPLE_KEEP_BUILD_INTERMEDIATES") ?? "") == "1" or
+        print_intermediates
+    var j = 0
+    # Skip "native-build" command name
+    if args.len() > 0 and args[0] == "native-build":
+        j = 1
+    while j < args.len():
+        val a = args[j]
+        if a == "--entry-closure":
+            # Compile only modules reachable from --entry (suppresses the
+            # driver's implicit whole-src bulk-load). Must be matched BEFORE
+            # the `--entry` prefix check below, or it is mis-read as `--entry`
+            # and eats the next token as the entry path.
+            entry_closure = true
+        elif a == "--whole-source":
+            whole_source = true
+        elif cli_native_build_is_entry_arg(a):
+            if a.contains("="):
+                val eq_idx = a.index_of("=")
+                # index_of returns a raw i64 (-1 if absent), NOT an Optional —
+                # `match Some(idx)/nil` matched neither arm and silently dropped
+                # the `--entry=<file>` form. Use an explicit `>= 0` check.
+                if eq_idx >= 0:
+                    entry_point = a.substring(eq_idx + 1)
+                else:
+                    _cli_eprint("Error: --entry requires an argument")
+                    return cli_native_build_parse_failure_v1()
+            elif j + 1 < args.len():
+                j = j + 1
+                entry_point = args[j]
+        elif a == "--source":
+            if j + 1 < args.len():
+                j = j + 1
+                source_dirs = source_dirs.push(args[j])
+        elif a.starts_with("--source="):
+            source_dirs = source_dirs.push(a.substring(9))
+        elif a == "--library-mode":
+            j = j + 1
+        elif a.starts_with("--library-mode="):
+            pass
+        elif a == "--collection-policy" or a == "--collection-memory-budget":
+            j = j + 1
+        elif a.starts_with("--collection-policy=") or a.starts_with("--collection-memory-budget="):
+            pass
+        elif a == "--collection-profile":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: --collection-profile requires an argument")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            collection_profile_path = args[j]
+        elif a.starts_with("--collection-profile="):
+            collection_profile_path = a.substring("--collection-profile=".len())
+        elif a == "--collection-workload":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: --collection-workload requires an argument")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            collection_workload = args[j]
+        elif a.starts_with("--collection-workload="):
+            collection_workload = a.substring("--collection-workload=".len())
+        elif a == "--collection-target":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: --collection-target requires an argument")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            collection_target = args[j]
+        elif a.starts_with("--collection-target="):
+            collection_target = a.substring("--collection-target=".len())
+        elif a == "-o":
+            if j + 1 < args.len():
+                j = j + 1
+                output = args[j]
+                output_explicit = true
+        elif a.starts_with("-o"):
+            output = a.substring(2)
+            output_explicit = true
+        elif a == "--output":
+            if j + 1 < args.len():
+                j = j + 1
+                output = args[j]
+                output_explicit = true
+        elif a.starts_with("--output="):
+            output = a.substring(9)
+            output_explicit = true
+        elif a == "--verbose" or a == "-v":
+            verbose = true
+        elif a == "--strip":
+            strip = true
+        elif a == "--no-strip":
+            strip = false
+        elif a == "--debug" or a == "-g":
+            # Resolved mode already applied -g/--debug vs simple.sdn and explicit --debug-info.
+            pass
+        elif a == "--keep-intermediates":
+            keep_intermediates = true
+        elif a == "--print-intermediates":
+            keep_intermediates = true
+            print_intermediates = true
+        elif a == "--emit-smf":
+            emit_smf = true
+        elif a == "--emit-object":
+            emit_object = true
+        elif a == "--emit-entry-object":
+            emit_entry_object = true
+        elif a == "--emit-archive":
+            emit_archive = true
+        elif a == "--emit-shared":
+            emit_shared = true
+        elif a == "--library-units":
+            if library_units_mode != "off":
+                library_units_mode = "static"
+        elif a == "--library-units-dynlib":
+            if library_units_mode != "off":
+                library_units_mode = "dynlib"
+        elif a == "--no-library-units":
+            library_units_mode = "off"
+        elif a == "--file-workers":
+            file_workers_mode = "1"
+        elif a == "--no-file-workers":
+            file_workers_mode = "0"
+        elif a == "--threads" or a == "--jobs" or a == "-j":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: {a} requires a positive integer")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            native_threads = args[j].to_int() ?? 0
+            if native_threads <= 0:
+                _cli_eprint("Error: {a} requires a positive integer")
+                return cli_native_build_parse_failure_v1()
+        elif a.starts_with("--parse-shard="):
+            # Internal, set by the parse-sharding orchestrator, never by a
+            # user: "<index>/<count>". The shard child parses only its slice
+            # of the module list into the front-end cache and exits before
+            # HIR, so the real build that follows hits every entry.
+            parse_shard = a.substring(14)
+        elif a.starts_with("--hir-shard="):
+            # Internal, set by the HIR-sharding orchestrator: "<index>/<count>".
+            # The shard child lowers only the modules it claims into the
+            # HIR cache and exits before typecheck.
+            hir_shard = a.substring(12)
+        elif a.starts_with("--mir-shard="):
+            # Internal, set by the MIR-sharding orchestrator: "<index>/<count>".
+            # The shard child lowers and emits only the modules it claims
+            # (driver_build/native_mir_shard.spl) and exits before link.
+            mir_shard = a.substring(12)
+        elif a.starts_with("--threads="):
+            native_threads = a.substring(10).to_int() ?? 0
+            if native_threads <= 0:
+                _cli_eprint("Error: --threads requires a positive integer")
+                return cli_native_build_parse_failure_v1()
+        elif a.starts_with("--jobs="):
+            native_threads = a.substring(7).to_int() ?? 0
+            if native_threads <= 0:
+                _cli_eprint("Error: --jobs requires a positive integer")
+                return cli_native_build_parse_failure_v1()
+        elif a == "--mode" or a == "--build-mode":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: --mode requires dynload or one-binary")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            build_mode = args[j]
+        elif a.starts_with("--mode="):
+            build_mode = a.substring(7)
+            if build_mode == "":
+                build_mode = "dynload"
+        elif a.starts_with("--build-mode="):
+            build_mode = a.substring(13)
+            if build_mode == "":
+                build_mode = "dynload"
+        elif a == "--cache-dir":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: --cache-dir requires a path")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            cache_dir = args[j]
+        elif a.starts_with("--cache-dir="):
+            cache_dir = a.substring(12)
+            if cache_dir == "":
+                cache_dir = "build/native_cache"
+        elif a.starts_with("--target="):
+            native_target = a.substring(9)
+        elif a == "--target":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: --target requires an argument")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            native_target = args[j]
+        elif a.starts_with("--cpu="):
+            native_cpu = a.substring(6)
+        elif a == "--cpu":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: --cpu requires an argument")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            native_cpu = args[j]
+        elif a == "--profile" or a == "--managed-build-phase":
+            j = j + 1
+        elif a.starts_with("--profile=") or a.starts_with("--managed-build-phase="):
+            pass  # Shared intake above validated and selected this policy.
+        elif a == "--no-startup-extensions":
+            disable_startup_extensions = true
+        elif a == "--explain-profile":
+            explain_profile = "true"
+        elif a == "--lto" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_lto_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a.starts_with("--lto="):
+            match build_mode_valid_lto_v1(a.substring(6)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a == "--spy" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_spy_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_):
+                    explicit_spy_cli = true
+        elif a.starts_with("--spy="):
+            match build_mode_valid_spy_v1(a.substring(6)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_):
+                    explicit_spy_cli = true
+        elif a == "--debug-info" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_debug_info_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_):
+                    explicit_debug_info_cli = true
+        elif a.starts_with("--debug-info="):
+            match build_mode_valid_debug_info_v1(a.substring(13)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_):
+                    explicit_debug_info_cli = true
+        elif a == "--debug-storage" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_debug_storage_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a.starts_with("--debug-storage="):
+            match build_mode_valid_debug_storage_v1(a.substring(16)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a == "--linker" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_linker_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a.starts_with("--linker="):
+            match build_mode_valid_linker_v1(a.substring(9)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a == "--xray-startup-consumer":
+            xray_startup_consumer_v1 = true
+        elif a == "--xray":
+            xray_enabled = true
+            if spy_mode == "off":
+                spy_mode = "full_functions"
+        elif a == "--release":
+            release = true
+            optimization_requested = true
+        elif a == "--release-optimized":
+            release = true
+            optimization_requested = true
+        elif a.starts_with("--opt-level="):
+            val opt_text = a.substring(12)
+            val parsed_level = cli_parse_opt_level(opt_text)
+            if parsed_level.is_none():
+                _cli_eprint("Error: invalid --opt-level value '{opt_text}'")
+                return cli_native_build_parse_failure_v1()
+            match parsed_level:
+                Some(level):
+                    opt_level = level
+                None:
+                    _cli_eprint("Error: invalid --opt-level value '{opt_text}'")
+                    return cli_native_build_parse_failure_v1()
+            optimization_requested = true
+        elif a == "--opt-level":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: --opt-level requires an argument")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            val opt_text = args[j]
+            val parsed_level = cli_parse_opt_level(opt_text)
+            if parsed_level.is_none():
+                _cli_eprint("Error: invalid --opt-level value '{opt_text}'")
+                return cli_native_build_parse_failure_v1()
+            match parsed_level:
+                Some(level):
+                    opt_level = level
+                None:
+                    _cli_eprint("Error: invalid --opt-level value '{opt_text}'")
+                    return cli_native_build_parse_failure_v1()
+            optimization_requested = true
+        elif a == "--no-borrow-check":
+            no_borrow_check = true
+        elif a == "--no-mangle":
+            no_mangle = true
+        elif a == "--low-memory":
+            low_memory = true
+        elif a == "--fail-fast" or a == "--keep-going" or a == "--go-to-end":
+            # The shared policy owner applied these after option validation.
+            pass
+        elif a == "--runtime-owner":
+            if j + 1 < args.len():
+                j = j + 1
+                env_set("SIMPLE_RUNTIME_OWNER", args[j])
+        elif a.starts_with("--runtime-owner="):
+            env_set("SIMPLE_RUNTIME_OWNER", a.substring(16))
+        elif a == "--timeout" or a == "--runtime-bundle" or a == "--linker-script":
+            # The public wrapper consumes these values; consume them here
+            # too so compatibility options cannot reinterpret one as entry.
+            j = j + 1
+        elif cli_native_build_policy_value_flag(a):
+            # The parent-to-worker handoff already validated and retained
+            # these values. E3 consumes the typed handoff; this legacy argv
+            # parser only consumes the public spelling so it cannot become
+            # an entry pathname or an unknown-option failure.
+            j = j + 1
+        elif a == "--runtime-path":
+            if j + 1 < args.len():
+                j = j + 1
+                runtime_path = args[j]
+        elif a.starts_with("--timeout=") or a.starts_with("--runtime-bundle=") or a.starts_with("--linker-script=") or a == "--no-incremental":
+            pass
+        elif a.starts_with("--runtime-path="):
+            runtime_path = a.substring(15)
+        elif cli_native_build_inline_policy_flag(a):
+            pass
+        elif a == "--clean":
+            # Ask the driver to wipe this build's cache scope before
+            # compiling. The driver consumes (clears) the flag, so it
+            # applies to this build only.
+            env_set("SIMPLE_NATIVE_BUILD_CLEAN", "1")
+        elif a.starts_with("--backend=") or a == "--backend":
+            if a == "--backend" and j + 1 < args.len():
+                j = j + 1
+            # Already handled above
+        elif a.starts_with("--backend-plugin="):
+            val plugin_val = a.substring(17).trim()
+            if plugin_val == "":
+                _cli_eprint("Error: --backend-plugin requires a non-empty path")
+                return cli_native_build_parse_failure_v1()
+            backend_plugin_path = plugin_val
+        elif a == "--backend-plugin":
+            if j + 1 >= args.len() or args[j + 1].starts_with("-") or args[j + 1].trim() == "":
+                _cli_eprint("Error: --backend-plugin requires a non-empty path")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            backend_plugin_path = args[j].trim()
+        elif a.starts_with("--log="):
+            val mode = a.substring(6)
+            if mode == "":
+                _cli_eprint("Error: --log requires a value ('on' or 'off')")
+                return cli_native_build_parse_failure_v1()
+            if mode != "on" and mode != "off":
+                _cli_eprint("Error: invalid --log value '{mode}' (expected 'on' or 'off')")
+                return cli_native_build_parse_failure_v1()
+        elif a == "--log":
+            if j + 1 >= args.len():
+                _cli_eprint("Error: --log requires a value ('on' or 'off')")
+                return cli_native_build_parse_failure_v1()
+            j = j + 1
+            val mode = args[j]
+            if mode.starts_with("-"):
+                _cli_eprint("Error: --log requires a value ('on' or 'off')")
+                return cli_native_build_parse_failure_v1()
+            if mode != "on" and mode != "off":
+                _cli_eprint("Error: invalid --log value '{mode}' (expected 'on' or 'off')")
+                return cli_native_build_parse_failure_v1()
+        elif a.starts_with("--log"):
+            _cli_eprint("Error: invalid log option '{a}' (expected --log or --log=<on|off>)")
+            return cli_native_build_parse_failure_v1()
+        elif not a.starts_with("-") and entry_point == "":
+            entry_point = a
+        j = j + 1
+    if entry_closure and whole_source:
+        _cli_eprint("--entry-closure conflicts with --whole-source")
+        return cli_native_build_parse_failure_v1()
+    if whole_source and (emit_object or emit_entry_object or emit_archive or emit_shared):
+        _cli_eprint("--whole-source is incompatible with focused object and library outputs")
+        return cli_native_build_parse_failure_v1()
+    if disable_startup_extensions and (native_target != "x86_64-pc-windows-msvc" or
+            build_mode != "one-binary" or not entry_closure or xray_enabled or
+            emit_smf or emit_object or emit_entry_object or emit_archive or emit_shared or
+            backend_plugin_path != "" or library_units_mode == "dynlib"):
+        _cli_eprint("--no-startup-extensions requires an x64 Windows MSVC one-binary entry-closure executable")
+        return cli_native_build_parse_failure_v1()
+    if xray_startup_consumer_v1 and (not xray_enabled or build_mode != "one-binary" or
+            emit_smf or emit_object or emit_entry_object or emit_archive or emit_shared):
+        _cli_eprint("XRAY-E-STARTUP-CONSUMER: requires --xray --mode one-binary executable output")
+        return cli_native_build_parse_failure_v1()
+    if xray_startup_consumer_v1 and native_target != "" and not native_target.contains("-linux"):
+        _cli_eprint("XRAY-E-STARTUP-CONSUMER: startup consumer is supported on Linux ELF targets only (got '{native_target}')")
+        return cli_native_build_parse_failure_v1()
+    CliNativeBuildParsedOptionsV1(
+        ok: true, status: 0,
+        entry_point: entry_point,
+        output: output,
+        output_explicit: output_explicit,
+        verbose: verbose,
+        strip: strip,
+        emit_smf: emit_smf,
+        emit_object: emit_object,
+        emit_entry_object: emit_entry_object,
+        emit_archive: emit_archive,
+        emit_shared: emit_shared,
+        source_dirs: source_dirs,
+        entry_closure: entry_closure,
+        whole_source: whole_source,
+        release: release,
+        debug_info: debug_info,
+        xray_enabled: xray_enabled,
+        xray_startup_consumer_v1: xray_startup_consumer_v1,
+        disable_startup_extensions: disable_startup_extensions,
+        profile: target_profile.profile,
+        backend: resolved_mode.backend,
+        managed_build_phase: target_profile.managed_build_phase,
+        opt_level: opt_level,
+        native_target: native_target,
+        native_cpu: native_cpu,
+        build_mode: build_mode,
+        library_units_mode: library_units_mode,
+        file_workers_mode: file_workers_mode,
+        cache_dir: cache_dir,
+        collection_profile_path: collection_profile_path,
+        collection_profile_digest: collection_profile_digest,
+        collection_workload: collection_workload,
+        collection_target: collection_target,
+        native_threads: native_threads,
+        parse_shard: parse_shard,
+        hir_shard: hir_shard,
+        mir_shard: mir_shard,
+        runtime_path: runtime_path,
+        backend_plugin_path: backend_plugin_path,
+        optimization_requested: optimization_requested,
+        no_borrow_check: no_borrow_check,
+        no_mangle: no_mangle,
+        low_memory: low_memory,
+        print_intermediates: print_intermediates,
+        keep_intermediates: keep_intermediates,
+        lto_mode: lto_mode,
+        spy_mode: spy_mode,
+        debug_info_level: debug_info_level,
+        debug_storage: debug_storage,
+        linker_choice: linker_choice,
+        linker_env_export: resolved_native_mode_export_linker_env_v1(
+            resolved_mode, native_target, host_os(), host_arch()),
+        explain_profile: explain_profile
+    )
+
+fn cli_native_build_print_help_v1() -> i64:
+    print "Simple Native Build"
+    print ""
+    print "Usage: simple native-build [options] [source-dirs...]"
+    print ""
+    print "Options:"
+    print "  --source <dir>       Source directory to compile (repeatable)"
+    print "  --library-mode <mode>  Semantic gc|nogc-sync|async-mut|immut selection; noalloc-async-mut is also supported"
+    print "  --var-profile <name>   Apply a named project variant profile before source admission"
+    print "  -o <path>            Output binary path"
+    print "  --entry <file>       Entry file"
+    print "  --backend <name>     Codegen backend: llvm-lib, llvm, cranelift"
+    print "  --backend-plugin <p> Explicit dynamic backend plugin artifact path"
+    print "  --mode <name>        Build mode: dynload (default; warns until automatic aspect-pack packaging is available) or one-binary"
+    print "  --cache-dir <dir>    Native cache directory (default: build/native_cache)"
+    print "  --collection-profile <path>  Admitted .sprof collection feedback"
+    print "  --collection-workload <name>  Matching workload label"
+    print "  --collection-target <name>    Matching target profile"
+    print "  --collection-policy <name>    moderate, strict, robust, or critical"
+    print "  --collection-memory-budget <bytes>  Proven extra-storage budget"
+    print "  --release            Release target profile (optimization is independent)"
+    print "  --profile <dev|debug|release|prod>  Native target profile (default: dev)"
+    print "  --no-startup-extensions  Reject extension requests with exit 125 (x64 Windows MSVC, LLVM, core-c-bootstrap, one-binary entry closure)"
+    print "  --explain-profile    Print effective build-mode profile resolution as SDN and exit"
+    print "  --lto <off|thin|full>  Link-time optimization mode"
+    print "  --spy <off|balanced|full_functions>  Spy instrumentation mode"
+    print "  --debug-info <none|line-tables|minimal|full>  Debug metadata level"
+    print "  --debug-storage <auto|embedded|external|split-dwarf|pdb>  Debug output storage"
+    print "  --linker <auto|internal|lld|lld-link|mold|ld|native_prefer_mold>  Linker selection"
+    print "  --xray-startup-consumer Request a checked resident startup consumer (requires explicit --xray, LLVM/Linux executable)"
+    print "  --xray               Request XRay instrumentation (requires --profile dev --mode one-binary and a supported backend/target)"
+    print "  --managed-build-phase <phase3|phase4>  Managed target policy; never admission authority"
+    print "  --release-optimized  Max optimization: -O3 + x86-64-v3 + ThinLTO"
+    cli_print_shared_opt_level_help()
+    print "  --list-optimizations Print implemented optimization groups and levels"
+    print "  --strip              Strip symbols from output"
+    print "  --keep-intermediates Retain diagnostic temporary files after failure"
+    print "  --go-to-end          Emit every producible object past HIR/MIR/codegen failures; write <output>.go-to-end.sdn; skip link; exit 1"
+    print "  --print-intermediates Retain and print diagnostic temporary paths"
+    print "  --emit-object        Emit relocatable object output instead of linking executable"
+    print "  --emit-entry-object  Emit only the entry module relocatable object"
+    print "  --emit-archive       Emit a static archive instead of linking executable"
+    print "  --emit-shared        Emit a native shared library with no entry shim"
+    print "  --no-mangle          Preserve declared function symbol names"
+    print "  --runtime-bundle <mode> Runtime lane: auto, simple-core, core-c-bootstrap"
+    print "  --runtime-owner <o>  rt_* symbol owner: c (default), rust, simple (unsupported; fails closed)"
+    print "  --cpu <policy>       CPU policy: default, native, or x86-64-v1..v4"
+    print "  --entry-closure      Compile only modules reachable from --entry (default)"
+    print "  --whole-source       Include all --source directories for an executable"
+    print "  --threads <n>        Native build workers"
+    print "  --jobs <n>, -j <n>   Alias for --threads"
+    print "  --log <on|off>       Compile normal SimpleOS logging in or out"
+    print "  --fail-fast          Stop at the first parse/compile error"
+    print "  --keep-going         Collect independent errors (host default; CI defaults to fail-fast)"
+    print "                      Last policy flag wins over environment defaults"
+    print "  --verbose, -v        Verbose output"
+    return 0
+
+fn cli_native_build_restore_result_env_v1(
+    old_log_mode: text,
+    old_emit_object: text,
+    old_no_mangle: text,
+    old_native_cache_dir: text,
+    old_native_arena_decls: text,
+    old_native_entry: text,
+    old_native_entry_closure: text,
+    old_runtime_path: text,
+    old_core_runtime_path: text,
+    old_native_runtime_bundle: text,
+    old_native_target: text,
+    old_native_cpu: text,
+    old_native_threads: text,
+    runtime_bundle_explicit: bool, set_native_target: bool, set_native_cpu: bool, native_threads: i64
+):
+    env_set("SIMPLE_OS_LOG_MODE", old_log_mode)
+    env_set("SIMPLE_NATIVE_BUILD_EMIT_OBJECT", old_emit_object)
+    env_set("SIMPLE_NATIVE_BUILD_NO_MANGLE", old_no_mangle)
+    env_set("SIMPLE_NATIVE_BUILD_CACHE_DIR", old_native_cache_dir)
+    env_set("SIMPLE_NATIVE_ARENA_DECLS", old_native_arena_decls)
+    env_set("SIMPLE_NATIVE_BUILD_ENTRY", old_native_entry)
+    env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", old_native_entry_closure)
+    env_set("SIMPLE_RUNTIME_PATH", old_runtime_path)
+    env_set("SIMPLE_CORE_RUNTIME_PATH", old_core_runtime_path)
+    if runtime_bundle_explicit:
+        env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", old_native_runtime_bundle)
+    if set_native_target:
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", old_native_target)
+    if set_native_cpu:
+        env_set("SIMPLE_NATIVE_CPU", old_native_cpu)
+    if native_threads > 0:
+        env_set("SIMPLE_NATIVE_BUILD_THREADS", old_native_threads)
+
+struct CliNativeBuildSavedEnvV1:
+    log_mode: text?
+    emit_object: text?
+    no_mangle: text?
+    native_arena_decls: text?
+    native_threads: text?
+    native_cache_dir: text?
+    native_entry: text?
+    native_entry_closure: text?
+    native_target: text?
+    native_cpu: text?
+    native_runtime_bundle: text?
+    runtime_path: text?
+    core_runtime_path: text?
+    hosted_core_archive_digest: text?
+    runtime_owner: text?
+    native_build_clean: text?
+    parse_shard: text?
+    hir_shard: text?
+    mir_shard: text?
+    native_noop_final_output: text?
+    keep_intermediates: text?
+    print_intermediates: text?
+    native_build_mode: text?
+    library_units: text?
+    stage3_dynlib: text?
+    dynlib_explicit: text?
+    library_units_static_explicit: text?
+    file_workers: text?
+    closure_coordinator_digest: text?
+    parse_closure_request: text?
+    parse_closure_request_digest: text?
+    simple_linker: text?
+    native_lto: text?
+    native_debug_storage: text?
+    native_debug_info: text?
+
+fn cli_native_build_save_env_v1() -> CliNativeBuildSavedEnvV1:
+    CliNativeBuildSavedEnvV1(
+        log_mode: native_build_env_saved_v1("SIMPLE_OS_LOG_MODE"),
+        emit_object: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_EMIT_OBJECT"),
+        no_mangle: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_NO_MANGLE"),
+        native_arena_decls: native_build_env_saved_v1("SIMPLE_NATIVE_ARENA_DECLS"),
+        native_threads: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_THREADS"),
+        native_cache_dir: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_CACHE_DIR"),
+        native_entry: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_ENTRY"),
+        native_entry_closure: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE"),
+        native_target: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_TARGET"),
+        native_cpu: native_build_env_saved_v1("SIMPLE_NATIVE_CPU"),
+        native_runtime_bundle: native_build_env_saved_v1("SIMPLE_NATIVE_RUNTIME_BUNDLE"),
+        runtime_path: native_build_env_saved_v1("SIMPLE_RUNTIME_PATH"),
+        core_runtime_path: native_build_env_saved_v1("SIMPLE_CORE_RUNTIME_PATH"),
+        hosted_core_archive_digest: native_build_env_saved_v1("SIMPLE_HOSTED_CORE_ARCHIVE_SHA256"),
+        runtime_owner: native_build_env_saved_v1("SIMPLE_RUNTIME_OWNER"),
+        native_build_clean: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_CLEAN"),
+        parse_shard: native_build_env_saved_v1("SIMPLE_PARSE_SHARD"),
+        hir_shard: native_build_env_saved_v1("SIMPLE_HIR_SHARD"),
+        mir_shard: native_build_env_saved_v1("SIMPLE_MIR_SHARD"),
+        native_noop_final_output: native_build_env_saved_v1("SIMPLE_NATIVE_NOOP_FINAL_OUTPUT"),
+        keep_intermediates: native_build_env_saved_v1("SIMPLE_KEEP_BUILD_INTERMEDIATES"),
+        print_intermediates: native_build_env_saved_v1("SIMPLE_PRINT_BUILD_INTERMEDIATES"),
+        native_build_mode: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_MODE"),
+        library_units: native_build_env_saved_v1("SIMPLE_NATIVE_LIBRARY_UNITS"),
+        stage3_dynlib: native_build_env_saved_v1("SIMPLE_STAGE3_LIB_DYNLIB"),
+        dynlib_explicit: native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT"),
+        library_units_static_explicit: native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT"),
+        file_workers: native_build_env_saved_v1("SIMPLE_FILE_WORKERS"),
+        closure_coordinator_digest: native_build_env_saved_v1("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST"),
+        parse_closure_request: native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST"),
+        parse_closure_request_digest: native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST"),
+        simple_linker: native_build_env_saved_v1("SIMPLE_LINKER"),
+        native_lto: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LTO"),
+        native_debug_storage: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE"),
+        native_debug_info: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO")
+    )
+
+fn cli_native_build_restore_env_v1(saved: CliNativeBuildSavedEnvV1):
+    native_build_env_restore_v1("SIMPLE_OS_LOG_MODE", saved.log_mode)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_EMIT_OBJECT", saved.emit_object)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_NO_MANGLE", saved.no_mangle)
+    native_build_env_restore_v1("SIMPLE_NATIVE_ARENA_DECLS", saved.native_arena_decls)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_THREADS", saved.native_threads)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_CACHE_DIR", saved.native_cache_dir)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY", saved.native_entry)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", saved.native_entry_closure)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_TARGET", saved.native_target)
+    native_build_env_restore_v1("SIMPLE_NATIVE_CPU", saved.native_cpu)
+    native_build_env_restore_v1("SIMPLE_NATIVE_RUNTIME_BUNDLE", saved.native_runtime_bundle)
+    native_build_env_restore_v1("SIMPLE_RUNTIME_PATH", saved.runtime_path)
+    native_build_env_restore_v1("SIMPLE_CORE_RUNTIME_PATH", saved.core_runtime_path)
+    native_build_env_restore_v1("SIMPLE_HOSTED_CORE_ARCHIVE_SHA256", saved.hosted_core_archive_digest)
+    native_build_env_restore_v1("SIMPLE_RUNTIME_OWNER", saved.runtime_owner)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_CLEAN", saved.native_build_clean)
+    native_build_env_restore_v1("SIMPLE_PARSE_SHARD", saved.parse_shard)
+    native_build_env_restore_v1("SIMPLE_HIR_SHARD", saved.hir_shard)
+    native_build_env_restore_v1("SIMPLE_MIR_SHARD", saved.mir_shard)
+    native_build_env_restore_v1("SIMPLE_NATIVE_NOOP_FINAL_OUTPUT", saved.native_noop_final_output)
+    native_build_env_restore_v1("SIMPLE_KEEP_BUILD_INTERMEDIATES", saved.keep_intermediates)
+    native_build_env_restore_v1("SIMPLE_PRINT_BUILD_INTERMEDIATES", saved.print_intermediates)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_MODE", saved.native_build_mode)
+    native_build_env_restore_v1("SIMPLE_NATIVE_LIBRARY_UNITS", saved.library_units)
+    native_build_env_restore_v1("SIMPLE_STAGE3_LIB_DYNLIB", saved.stage3_dynlib)
+    native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", saved.dynlib_explicit)
+    native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", saved.library_units_static_explicit)
+    native_build_env_restore_v1("SIMPLE_FILE_WORKERS", saved.file_workers)
+    native_build_env_restore_v1("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST", saved.closure_coordinator_digest)
+    native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST", saved.parse_closure_request)
+    native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", saved.parse_closure_request_digest)
+    native_build_env_restore_v1("SIMPLE_LINKER", saved.simple_linker)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LTO", saved.native_lto)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", saved.native_debug_storage)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO", saved.native_debug_info)
+
+fn _cli_native_build(
+    args: [text], collection: EnvironmentVariantPolicyCollectionV1?
+) -> i64:
+    val saved_env = cli_native_build_save_env_v1()
+    val status = _cli_native_build_inner(args, collection)
+    cli_native_build_restore_env_v1(saved_env)
+    status
+
+fn _cli_native_build_inner(
+    args: [text], collection: EnvironmentVariantPolicyCollectionV1?
+) -> i64:
+    val startup_error = if args.contains("--no-startup-extensions"):
+        native_startup_extension_request_error(args, (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1")
+    else: ""
+    if startup_error != "":
+        eprint startup_error
+        return 2
+    val native_group_requested = native_group_request_path_v1() != ""
+    if native_group_requested:
+        match native_group_request_v1():
+            case Ok(_): pass
+            case Err(reason):
+                _cli_eprint("Error: native group request rejected: {reason}")
+                return 2
+    val phase_profile_sink = env_get("SIMPLE_COMPILER_PHASE_PROFILE_FILE") ?? ""
+    if phase_profile_sink != "":
+        val _ = file_append(phase_profile_sink, "native-build:driver-enter\n")
+    val option_error = cli_native_build_option_error(args)
+    if option_error != "":
+        _cli_eprint("Error: {option_error}")
+        return 2
+    if args.contains("--explain-profile"):
+        val sdn_text = if _cli_file_exists_impl("simple.sdn"): file_read("simple.sdn") else: ""
+        match cli_native_build_resolve_mode_v1(args, sdn_text):
+            case Err(msg):
+                _cli_eprint("Error: " + msg)
+                return 2
+            case Ok(resolved):
+                print build_mode_explain_sdn_v1(resolved)
+                return 0
+    val library_policy = match library_mode_parse_args_v1(args):
+        case Ok(value): value
+        case Err(reason):
+            _cli_eprint(reason)
+            return 2
+    native_build_apply_failure_policy_v1(args)
+    val collection_planner = collection_planner_options(args)
+    # Check for --backend=llvm-lib flag to use pure Simple LLVM pipeline
+    var backend = ""
+    var backend_explicit = false
+    var backend_plugin_path = ""
+    var runtime_bundle = "auto"
+    var runtime_bundle_explicit = false
+    var log_mode = "on"
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--help" or arg == "-h":
+            return cli_native_build_print_help_v1()
+        elif arg == "--list-optimizations":
+            cli_print_shared_optimization_inventory("native-build")
+            return 0
+        if arg.starts_with("--backend="):
+            backend = arg.substring(10)
+            backend_explicit = true
+        elif arg == "--backend" and i + 1 < args.len():
+            i = i + 1
+            backend = args[i]
+            backend_explicit = true
+        elif arg.starts_with("--backend-plugin="):
+            backend_plugin_path = arg.substring(17).trim()
+        elif arg == "--backend-plugin" and i + 1 < args.len():
+            i = i + 1
+            backend_plugin_path = args[i].trim()
+        elif arg == "--runtime-owner" and i + 1 < args.len():
+            # One rt_* owner per link: c (default) | rust | simple. The linker
+            # (llvm_native_link_runtime_owner.spl) validates and fails closed.
+            env_set("SIMPLE_RUNTIME_OWNER", args[i + 1])
+            i = i + 1
+        elif arg.starts_with("--runtime-owner="):
+            env_set("SIMPLE_RUNTIME_OWNER", arg.substring(16))
+        elif arg == "--runtime-bundle" and i + 1 < args.len():
+            var bundle = args[i + 1]
+            if cli_runtime_bundle_is_rust_or_hosted(bundle):
+                _cli_eprint("Error: runtime bundle '{bundle}' was removed; use simple-core or core-c-bootstrap")
+                return 1
+            if bundle == "simple_core":
+                bundle = "simple-core"
+            elif bundle == "core_c_bootstrap":
+                bundle = "core-c-bootstrap"
+            runtime_bundle = bundle
+            runtime_bundle_explicit = true
+            i = i + 1
+        elif arg.starts_with("--runtime-bundle="):
+            var bundle = arg.substring(17)
+            if cli_runtime_bundle_is_rust_or_hosted(bundle):
+                _cli_eprint("Error: runtime bundle '{bundle}' was removed; use simple-core or core-c-bootstrap")
+                return 1
+            if bundle == "simple_core":
+                bundle = "simple-core"
+            elif bundle == "core_c_bootstrap":
+                bundle = "core-c-bootstrap"
+            runtime_bundle = bundle
+            runtime_bundle_explicit = true
+        elif arg.starts_with("--log="):
+            val mode = arg.substring(6)
+            if mode == "":
+                _cli_eprint("Error: --log requires a value ('on' or 'off')")
+                return 1
+            if mode != "on" and mode != "off":
+                _cli_eprint("Error: invalid --log value '{mode}' (expected 'on' or 'off')")
+                return 1
+            log_mode = mode
+        elif arg == "--log":
+            if i + 1 >= args.len():
+                _cli_eprint("Error: --log requires a value ('on' or 'off')")
+                return 1
+            i = i + 1
+            val mode = args[i]
+            if mode.starts_with("-"):
+                _cli_eprint("Error: --log requires a value ('on' or 'off')")
+                return 1
+            if mode != "on" and mode != "off":
+                _cli_eprint("Error: invalid --log value '{mode}' (expected 'on' or 'off')")
+                return 1
+            log_mode = mode
+        elif arg.starts_with("--log"):
+            _cli_eprint("Error: invalid log option '{arg}' (expected --log or --log=<on|off>)")
+            return 1
+        i = i + 1
+
+    if not backend_explicit:
+        val pre_sdn = if _cli_file_exists_impl("simple.sdn"): file_read("simple.sdn") else: ""
+        match cli_native_build_resolve_mode_v1(args, pre_sdn, "true"):
+            case Ok(resolved_pre):
+                backend = if resolved_pre.backend != "": resolved_pre.backend else: "llvm"
+            case Err(reason):
+                _cli_eprint(reason)
+                return 2
+        backend_explicit = true
+
+    # The internal worker reaches this point only after its policy handoff has
+    # been opened. Validate the parsed backend and any explicit --backend-plugin
+    # artifact before entering CompilerDriver.
+    val composition_error = bootstrap_backend_request_error_v1(backend, backend_plugin_path)
+    if composition_error != "":
+        _cli_eprint("Error: {composition_error}")
+        return 1
+
+    if args.contains("--no-startup-extensions") and (not backend_explicit or backend != "llvm" or
+            runtime_bundle != "core-c-bootstrap" or native_group_requested):
+        _cli_eprint("--no-startup-extensions requires explicit LLVM and core-c-bootstrap application output")
+        return 2
+    if backend_explicit and (backend == "llvm-lib" or backend == "llvmlib" or backend == "llvm" or backend == "cranelift" or backend == "native" or backend_plugin_path != ""):
+        # Pure Simple path: use CompilerDriver with LLVM lib backend
+        # Parse native-build args: --source, --entry, -o, --strip, --no-mangle, etc.
+        val parsed = cli_native_build_parse_options_v1(args)
+        if not parsed.ok: return parsed.status
+        var entry_point: text = parsed.entry_point
+        var output: text = parsed.output
+        var output_explicit: bool = parsed.output_explicit
+        var verbose: bool = parsed.verbose
+        var strip: bool = parsed.strip
+        var emit_smf: bool = parsed.emit_smf
+        var emit_object: bool = parsed.emit_object
+        var emit_entry_object: bool = parsed.emit_entry_object
+        var emit_archive: bool = parsed.emit_archive
+        var emit_shared: bool = parsed.emit_shared
+        var source_dirs: [text] = parsed.source_dirs
+        val whole_source = parsed.whole_source
+        if whole_source and native_group_requested:
+            _cli_eprint("--whole-source conflicts with a native group request")
+            return 1
+        var release: bool = parsed.release
+        val debug_info: bool = parsed.debug_info
+        val xray_enabled = parsed.xray_enabled
+        val xray_startup_consumer_v1 = parsed.xray_startup_consumer_v1
+        val target_profile = parsed.profile
+        val managed_build_phase = parsed.managed_build_phase
+        var opt_level: i64 = parsed.opt_level
+        var native_target: text = parsed.native_target
+        if xray_enabled and native_target == "":
+            val raw_arch = host_arch()
+            val norm_arch = if raw_arch == "arm64": "aarch64" elif raw_arch == "amd64": "x86_64" else: raw_arch
+            val os_name = host_os()
+            if os_name == "macos" or os_name == "darwin":
+                native_target = "{norm_arch}-apple-darwin"
+            elif os_name == "linux":
+                native_target = "{norm_arch}-unknown-linux-gnu"
+            elif os_name == "windows" and (norm_arch == "x86_64" or norm_arch == "aarch64"):
+                native_target = "{norm_arch}-pc-windows-gnu"
+        if xray_startup_consumer_v1 and not native_target.contains("-linux"):
+            _cli_eprint("XRAY-E-STARTUP-CONSUMER: startup consumer is supported on Linux ELF targets only (got '{native_target}')")
+            return 2
+        var native_cpu: text = parsed.native_cpu
+        val library_units_mode: text = parsed.library_units_mode
+        val file_workers_mode: text = parsed.file_workers_mode
+        var build_mode: text = parsed.build_mode
+        var cache_dir: text = parsed.cache_dir
+        var collection_profile_path: text = parsed.collection_profile_path
+        var collection_profile_digest: text = parsed.collection_profile_digest
+        var collection_workload: text = parsed.collection_workload
+        var collection_target: text = parsed.collection_target
+        var native_threads: i64 = parsed.native_threads
+        var parse_shard: text = parsed.parse_shard
+        var hir_shard: text = parsed.hir_shard
+        var mir_shard: text = parsed.mir_shard
+        var runtime_path: text = parsed.runtime_path
+        val effective_backend_plugin_path: text = if parsed.backend_plugin_path != "":
+            parsed.backend_plugin_path
+        else:
+            backend_plugin_path
+        var optimization_requested: bool = parsed.optimization_requested
+        var no_borrow_check: bool = parsed.no_borrow_check
+        var no_mangle: bool = parsed.no_mangle
+        var low_memory: bool = parsed.low_memory
+        var print_intermediates: bool = parsed.print_intermediates
+        var keep_intermediates: bool = parsed.keep_intermediates
+
+        if build_mode != "dynload" and build_mode != "one-binary":
+            _cli_eprint("Error: invalid --mode '{build_mode}' (expected dynload or one-binary)")
+            return 1
+
+        val emit_mode_count = (if emit_object: 1 else: 0) + (if emit_entry_object: 1 else: 0) +
+            (if emit_archive: 1 else: 0) + (if emit_shared: 1 else: 0)
+        if emit_mode_count > 1:
+            _cli_eprint("Error: --emit-object, --emit-entry-object, --emit-archive, and --emit-shared are mutually exclusive")
+            return 1
+
+        if entry_point == "":
+            _cli_eprint("Error: No entry point specified for native-build backend")
+            _cli_eprint("Usage: simple native-build --backend=llvm --entry <file.spl> -o <output> [--source <dir>]...")
+            return 1
+
+        if collection_planner.specified:
+            cache_dir = cache_dir + "/planner-" + sha256_text(collection_planner_fingerprint(collection_planner))
+        if collection_profile_path == "":
+            if collection_workload != "" or collection_target != "":
+                _cli_eprint("Error: collection feedback requires --collection-profile, --collection-workload, and --collection-target")
+                return 1
+        else:
+            if collection_workload == "" or collection_target == "":
+                _cli_eprint("Error: collection feedback requires --collection-workload and --collection-target")
+                return 1
+            if not file_exists(collection_profile_path):
+                _cli_eprint("Error: collection profile file not found: {collection_profile_path}")
+                return 1
+            val profile_hash_opt = file_hash_sha256(collection_profile_path)
+            if profile_hash_opt.is_none() or not digest_is_sha256(profile_hash_opt.unwrap()):
+                _cli_eprint("Error: could not hash collection profile: {collection_profile_path}")
+                return 1
+            val profile_hash = profile_hash_opt.unwrap()
+            collection_profile_digest = profile_hash
+            # Different admitted feedback and target slices cannot reuse native
+            # objects parsed with a prior site's embedded workload constants.
+            val profile_scope = sha256_text("{profile_hash}|{collection_workload}|{collection_target}")
+            cache_dir = cache_dir + "/collection-" + profile_scope
+
+        # Contained default: no explicit -o/--output means the binary goes to
+        # build/native/<entry-stem>, never a bare filename in whatever
+        # directory the process happened to be launched from (repo root for
+        # `bin/simple build`). See default_output_dir_containment_plan.md.
+        output = cli_native_build_resolve_output(output, output_explicit, entry_point)
+
+        # A missing --output parent dir previously made the worker fail with a
+        # silent exit 1 after the full compile (bug: native_build_missing_output_dir_silent_fail_2026-07-23).
+        # Parent-dir creation is unconditional (not gated on the output
+        # containing "/") so an explicit bare `-o out` still resolves its
+        # (no-op, ".") parent the same way a nested path does. Computed with a
+        # raw rfind + `> 0` check (NOT path.dirname/Option-match on rfind) --
+        # rfind returns a raw i64 (-1 if absent), and matching it as
+        # Some(idx)/nil mis-binds idx=-1 to the Some arm; substring(0, -1)
+        # then truncates instead of no-op'ing to ".". See the sibling
+        # `eq_idx >= 0` workaround a few lines up in this same file.
+        val out_parent = native_build_output_parent(output)
+        if not _cli_dir_create_impl(out_parent, true):
+            _cli_eprint("Error: could not create output directory {out_parent} for --output {output}")
+            return 1
+        # Build into a private sibling first. A stale requested output must not
+        # satisfy the success check when a driver/linker reports Success without
+        # writing its artifact; conversely, a failed build must leave the last
+        # known-good requested output untouched.
+        match native_build_cleanup_stale_intermediates(output):
+            case Err(reason):
+                _cli_eprint("Error: {reason}")
+                return 1
+            case Ok(removed):
+                if verbose and removed.len() > 0:
+                    _cli_eprint("[native-build] Removed {removed.len()} stale intermediates")
+        val staged_output = native_build_join_output_parent(out_parent, native_build_intermediate_name(
+            native_build_output_name(output), getpid(), time_now_unix_micros()))
+        if _cli_file_exists_impl(staged_output) and not _cli_file_remove_impl(staged_output):
+            _cli_eprint("Error: could not clear stale native-build staging output {staged_output}")
+            return 1
+
+        if verbose:
+            _cli_eprint("[native-build] Using pure Simple native backend {backend}")
+            _cli_eprint("[native-build] Entry: {entry_point}, Output: {output}")
+            if source_dirs.len() > 0:
+                _cli_eprint("[native-build] Source dirs: {source_dirs}")
+        val old_log_mode = env_get("SIMPLE_OS_LOG_MODE") ?? ""
+        val old_emit_object = env_get("SIMPLE_NATIVE_BUILD_EMIT_OBJECT") ?? ""
+        val old_no_mangle = env_get("SIMPLE_NATIVE_BUILD_NO_MANGLE") ?? ""
+        val old_native_arena_decls = env_get("SIMPLE_NATIVE_ARENA_DECLS") ?? ""
+        val old_native_threads = env_get("SIMPLE_NATIVE_BUILD_THREADS") ?? ""
+        val old_native_cache_dir = env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""
+        val old_native_entry = env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
+        val old_native_entry_closure = env_get("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? ""
+        val old_native_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+        val old_native_cpu = env_get("SIMPLE_NATIVE_CPU") ?? ""
+        val old_native_runtime_bundle = env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+        val old_runtime_path = env_get("SIMPLE_RUNTIME_PATH") ?? ""
+        val old_core_runtime_path = env_get("SIMPLE_CORE_RUNTIME_PATH") ?? ""
+        val old_native_noop_final_output = env_get("SIMPLE_NATIVE_NOOP_FINAL_OUTPUT") ?? ""
+        val old_keep_intermediates = env_get("SIMPLE_KEEP_BUILD_INTERMEDIATES") ?? ""
+        val old_print_intermediates = env_get("SIMPLE_PRINT_BUILD_INTERMEDIATES") ?? ""
+        val set_native_target = native_target != ""
+        val set_native_cpu = native_cpu != ""
+        if not env_set("SIMPLE_OS_LOG_MODE", log_mode):
+            _cli_eprint("Error: could not export SIMPLE_OS_LOG_MODE={log_mode}")
+            return 1
+        if not _cli_dir_create_impl(cache_dir, true):
+            env_set("SIMPLE_OS_LOG_MODE", old_log_mode)
+            _cli_eprint("Error: could not create native-build cache directory {cache_dir}")
+            return 1
+        val native_output_mode = if emit_shared: "shared" elif emit_archive: "archive" elif emit_object: "1" elif emit_entry_object: "entry" else: ""
+        env_set("SIMPLE_NATIVE_BUILD_EMIT_OBJECT", native_output_mode)
+        env_set("SIMPLE_NATIVE_BUILD_NO_MANGLE", if no_mangle: "1" else: "")
+        if not env_set("SIMPLE_NATIVE_BUILD_CACHE_DIR", cache_dir):
+            env_set("SIMPLE_OS_LOG_MODE", old_log_mode)
+            env_set("SIMPLE_NATIVE_BUILD_EMIT_OBJECT", old_emit_object)
+            env_set("SIMPLE_NATIVE_BUILD_NO_MANGLE", old_no_mangle)
+            _cli_eprint("Error: could not export SIMPLE_NATIVE_BUILD_CACHE_DIR={cache_dir}")
+            return 1
+        if native_threads > 0:
+            env_set("SIMPLE_NATIVE_BUILD_THREADS", "{native_threads}")
+        if parse_shard != "":
+            env_set("SIMPLE_PARSE_SHARD", parse_shard)
+        if hir_shard != "":
+            env_set("SIMPLE_HIR_SHARD", hir_shard)
+        if mir_shard != "":
+            env_set("SIMPLE_MIR_SHARD", mir_shard)
+        env_set("SIMPLE_NATIVE_ARENA_DECLS", "1")
+        if not env_set("SIMPLE_NATIVE_BUILD_ENTRY", entry_point):
+            env_set("SIMPLE_OS_LOG_MODE", old_log_mode)
+            env_set("SIMPLE_NATIVE_BUILD_EMIT_OBJECT", old_emit_object)
+            env_set("SIMPLE_NATIVE_BUILD_NO_MANGLE", old_no_mangle)
+            env_set("SIMPLE_NATIVE_BUILD_CACHE_DIR", old_native_cache_dir)
+            env_set("SIMPLE_NATIVE_ARENA_DECLS", old_native_arena_decls)
+            env_set("SIMPLE_NATIVE_BUILD_ENTRY", old_native_entry)
+            env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", old_native_entry_closure)
+            if set_native_target:
+                env_set("SIMPLE_NATIVE_BUILD_TARGET", old_native_target)
+            if set_native_cpu:
+                env_set("SIMPLE_NATIVE_CPU", old_native_cpu)
+            if native_threads > 0:
+                env_set("SIMPLE_NATIVE_BUILD_THREADS", old_native_threads)
+            _cli_eprint("Error: could not export SIMPLE_NATIVE_BUILD_ENTRY={entry_point}")
+            return 1
+        if set_native_target:
+            env_set("SIMPLE_NATIVE_BUILD_TARGET", native_target)
+        if set_native_cpu:
+            env_set("SIMPLE_NATIVE_CPU", native_cpu)
+        # Keep the pre-closure flag clear. The driver must register logical
+        # aliases for the physical closure inputs before it marks the walk done.
+        val effective_entry_closure = not whole_source
+        env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "0")
+        if runtime_bundle_explicit:
+            env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", runtime_bundle)
+        if runtime_path != "":
+            env_set("SIMPLE_RUNTIME_PATH", runtime_path)
+            env_set("SIMPLE_CORE_RUNTIME_PATH", runtime_path)
+        val hosted_core_bundle = env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+        val llvm_executable = (backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib") and
+            not emit_object and not emit_entry_object and not emit_archive and not emit_shared
+        if llvm_executable and hosted_simple_core_bundle_v1(hosted_core_bundle) and
+                (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") != "1" and not hosted_simple_core_family_owner_v1():
+            # The final dispatcher can still select SimpleOS from an object
+            # filename. Only its hosted branch diagnoses an unavailable archive.
+            val digest = match hosted_simple_core_archive_v1():
+                case Ok(path):
+                    match hosted_simple_core_digest_v1(path):
+                        case Ok(value): value
+                        case Err(_): "unavailable"
+                case Err(_): "unavailable"
+            env_set("SIMPLE_HOSTED_CORE_ARCHIVE_SHA256", digest)
+        if not optimization_requested:
+            opt_level = if release: cli_native_default_opt_level() else: 0
+
+        driver_entry_scan_cache_reset()
+
+        # The coordinator (native_build_main.spl) publishes its frozen entry
+        # closure once; HIR/MIR shard workers and the real worker admit it with
+        # the same checks as parse shards instead of re-walking ~1.4k modules.
+        # Never under an admitted source epoch: that lane binds its own
+        # digest-checked inventory and load_sources_impl refuses to compose.
+        var preclosed_identities: [text] = []
+        var preclosed_source_roots: [text] = []
+        var preclosed_snapshot_root = ""
+        var native_action_entry = entry_point
+        if native_build_closure_request_present_v1():
+            if not effective_entry_closure or native_group_requested or
+                    driver_admitted_epoch_active_v1():
+                _cli_eprint("Error: native-build closure request incompatible with this input mode")
+                return 1
+            val request_admission = native_build_closure_request_admit_v1(entry_point, source_dirs)
+            # Descendants keep an ADMITTED request (publish once, reuse
+            # everywhere); a rejected one is never passed on.
+            if request_admission.is_err():
+                env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
+                env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", "")
+                _cli_eprint("Error: native-build " + request_admission.unwrap_err())
+                return 1
+            val admitted_request = request_admission.unwrap()
+            val selection = native_entry_closure_handoff_prepare_v1(admitted_request,
+                admitted_request.binding.policy_digest)
+            if selection.is_err():
+                _cli_eprint("Error: native-build closure selection rejected: " + selection.unwrap_err())
+                return 1
+            val selected = selection.unwrap()
+            val limit_error = native_build_preclosed_limit_error_v1(selected.byte_counts)
+            if limit_error != "":
+                native_entry_closure_handoff_clear_v1()
+                _cli_eprint("Error: native-build closure selection rejected: " + limit_error)
+                return 1
+            preclosed_snapshot_root = admitted_request.snapshot.snapshot_root
+            preclosed_source_roots = admitted_request.binding.source_roots
+            for identity in selected.identities:
+                preclosed_identities = preclosed_identities.push(preclosed_snapshot_root + "/" + identity)
+            native_action_entry = admitted_request.snapshot.snapshot_root + "/" +
+                admitted_request.binding.entry
+            if verbose:
+                _cli_eprint("[native-build] preclosed closure admitted selected={preclosed_identities.len()} closure_walks=0")
+        val native_action_inputs = if native_group_requested:
+            match native_group_source_paths_v1():
+                case Ok(paths): paths
+                case Err(reason):
+                    _cli_eprint("Error: native group sources rejected: {reason}")
+                    return 1
+        elif preclosed_identities.len() > 0:
+            preclosed_identities
+        else:
+            _native_build_entry_closure(entry_point, source_dirs, library_policy.mode)
+        # A real closure always contains the entry itself, so [] means the SCV
+        # freeze failed (already reported). Continuing with zero inputs crashed
+        # later with "method `len` not found on type `i64`".
+        val focused_inputs = native_action_inputs
+        if effective_entry_closure and focused_inputs.len() == 0:
+            _cli_eprint("Error: native-build entry closure is empty (source snapshot unavailable)")
+            return 1
+        # Bulk builds still require the entry snapshot for action identity.
+        if whole_source and native_action_inputs.len() == 0:
+            _cli_eprint("Error: native-build whole-source entry snapshot unavailable")
+            return 1
+        # The real worker has now accepted its exact inputs, including a
+        # coordinator-published closure that required no second walk.
+        if not native_group_requested:
+            val _candidate_written = native_build_warm_candidate_publish(native_action_inputs)
+        # Debug/analysis: the driver worker walk must reproduce this closure.
+        if not native_group_requested and driver_closure_parity_check_enabled_v1():
+            env_set("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST",
+                driver_closure_set_digest_v1(native_action_inputs))
+        var native_source_roots: [text] = []
+        val native_snapshot_root = if preclosed_snapshot_root != "":
+            preclosed_snapshot_root
+        else:
+            native_build_closure_snapshot_root_v1()
+        if preclosed_snapshot_root != "":
+            native_source_roots = preclosed_source_roots
+        elif not native_group_requested:
+            match native_build_closure_source_roots_v1(entry_point, source_dirs):
+                case Ok(roots): native_source_roots = roots
+                case Err(reason):
+                    _cli_eprint("Error: native source root handoff rejected: {reason}")
+                    return 1
+        if not env_set("SIMPLE_NATIVE_NOOP_FINAL_OUTPUT", output):
+            _cli_eprint("Error: could not export SIMPLE_NATIVE_NOOP_FINAL_OUTPUT={output}")
+            return 1
+        val old_native_build_mode = env_get("SIMPLE_NATIVE_BUILD_MODE") ?? ""
+        val old_library_units_env = env_get("SIMPLE_NATIVE_LIBRARY_UNITS") ?? ""
+        val old_stage3_dynlib_env = env_get("SIMPLE_STAGE3_LIB_DYNLIB") ?? ""
+        val old_dynlib_explicit_env = env_get("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT") ?? ""
+        val old_static_explicit_env = native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT")
+        val old_file_workers_env = native_build_env_saved_v1("SIMPLE_FILE_WORKERS")
+        env_set("SIMPLE_NATIVE_BUILD_MODE", build_mode)
+        if library_units_mode == "static":
+            env_set("SIMPLE_NATIVE_LIBRARY_UNITS", "1")
+            env_set("SIMPLE_STAGE3_LIB_DYNLIB", "0")
+            env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", "")
+            env_set("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", "1")
+        elif library_units_mode == "dynlib":
+            env_set("SIMPLE_NATIVE_LIBRARY_UNITS", "1")
+            env_set("SIMPLE_STAGE3_LIB_DYNLIB", "1")
+            env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", "1")
+            env_set("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", "")
+        elif library_units_mode == "off":
+            env_set("SIMPLE_NATIVE_LIBRARY_UNITS", "0")
+            env_set("SIMPLE_STAGE3_LIB_DYNLIB", "0")
+            env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", "")
+            env_set("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", "")
+        else:
+            env_set("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", "")
+        if file_workers_mode != "":
+            env_set("SIMPLE_FILE_WORKERS", file_workers_mode)
+        env_set("SIMPLE_KEEP_BUILD_INTERMEDIATES", if keep_intermediates: "1" else: "")
+        env_set("SIMPLE_PRINT_BUILD_INTERMEDIATES", if print_intermediates: "1" else: "")
+        env_set("SIMPLE_NATIVE_BUILD_LTO", parsed.lto_mode)
+        env_set("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", parsed.debug_storage)
+        env_set("SIMPLE_NATIVE_BUILD_DEBUG_INFO", parsed.debug_info_level)
+        env_set("SIMPLE_LINKER", parsed.linker_env_export)
+        val result = if emit_smf:
+            # --emit-smf: produce native binary + SMF cache file
+            use compiler.driver.driver_types (CompileOptions, CompileMode)
+            var options = driver_core_compile_options_default()
+            options.library_mode = library_policy.mode
+            options.gc_off = library_policy.gc_off
+            options.allowed_families = library_policy.allowed_families
+            var native_inputs: [text] = []
+            if effective_entry_closure or native_group_requested:
+                for cf in focused_inputs:
+                    native_inputs = native_inputs.push(cf)
+                    options = cli_native_build_add_bootstrap_input(options, cf)
+            else:
+                for source_dir in source_dirs:
+                    native_inputs = native_inputs.push(source_dir)
+                    options = cli_native_build_add_bootstrap_input(options, source_dir)
+                native_inputs = native_inputs.push(entry_point)
+                options = cli_native_build_add_bootstrap_input(options, entry_point)
+            options.input_files = native_inputs
+            if not native_group_requested:
+                options.native_source_roots = native_source_roots
+                options.native_source_snapshot_root = native_snapshot_root
+            if effective_entry_closure or native_group_requested:
+                if verbose:
+                    _cli_eprint("[native-build] closure scan cache release reads={driver_entry_scan_cache_read_count()} scans={driver_entry_scan_cache_scan_count()} hits={driver_entry_scan_cache_hit_count()}")
+                # The immutable closure paths are now owned by native_inputs.
+                # Source payloads used to discover them are not needed by the
+                # parser and can otherwise retain the whole graph concurrently
+                # with AST/HIR allocation.
+                driver_entry_scan_cache_release()
+            if verbose and effective_entry_closure:
+                _cli_eprint("[native-build] Entry closure files: {native_inputs.len()}")
+            options.mode = CompileMode.Aot
+            options.cli_mode_text = "aot"
+            options.output_file = Some(staged_output)
+            options.output_format = native_build_output_format_v1(build_mode, true, false, native_group_requested)
+            options.backend = backend
+            options.backend_plugin_path = effective_backend_plugin_path
+            options.native_target = native_target
+            options.release = release
+            options.debug_info = debug_info
+            options.xray_enabled = xray_enabled
+            options.xray_startup_consumer_v1 = xray_startup_consumer_v1
+            options.disable_startup_extensions = parsed.disable_startup_extensions
+            options.profile = target_profile
+            options.managed_build_phase = managed_build_phase
+            options.strip_output = strip
+            options.opt_level = opt_level
+            options.lto_mode = parsed.lto_mode
+            options.spy_mode = parsed.spy_mode
+            options.debug_info_level = parsed.debug_info_level
+            options.debug_storage = parsed.debug_storage
+            options.linker_choice = parsed.linker_choice
+            options.collection_policy = collection_planner.policy
+            options.collection_memory_budget_bytes = collection_planner.memory_budget_bytes
+            options.low_memory = low_memory
+            options.no_borrow_check = no_borrow_check
+            options = compileoptions_normalize_mir_optimization(options)
+            val driver = match _cli_native_build_create_driver_with_environment_variant_policy_v1(
+                options, collection):
+                case Ok(value): value
+                case Err(reason):
+                    _cli_eprint("Error: invalid environment variant policy: {reason}")
+                    return 1
+            if verbose:
+                _cli_eprint("[native-build] Driver start: inputs={native_inputs.len()} backend={backend} mode={build_mode}")
+            val driver_result = native_build_compile_with_collection_profile(
+                driver, entry_point, collection_profile_path,
+                collection_workload, collection_target, collection_profile_digest)
+            if verbose:
+                _cli_eprint("[native-build] Driver finished")
+            driver_result
+        else:
+            var options = driver_core_compile_options_default()
+            options.library_mode = library_policy.mode
+            options.gc_off = library_policy.gc_off
+            options.allowed_families = library_policy.allowed_families
+            var native_inputs: [text] = []
+            if effective_entry_closure or native_group_requested:
+                for cf in focused_inputs:
+                    native_inputs = native_inputs.push(cf)
+                    options = cli_native_build_add_bootstrap_input(options, cf)
+            else:
+                for source_dir in source_dirs:
+                    native_inputs = native_inputs.push(source_dir)
+                    options = cli_native_build_add_bootstrap_input(options, source_dir)
+                native_inputs = native_inputs.push(entry_point)
+                options = cli_native_build_add_bootstrap_input(options, entry_point)
+            options.input_files = native_inputs
+            if not native_group_requested:
+                options.native_source_roots = native_source_roots
+                options.native_source_snapshot_root = native_snapshot_root
+            if effective_entry_closure or native_group_requested:
+                if verbose:
+                    _cli_eprint("[native-build] closure scan cache release reads={driver_entry_scan_cache_read_count()} scans={driver_entry_scan_cache_scan_count()} hits={driver_entry_scan_cache_hit_count()}")
+                driver_entry_scan_cache_release()
+            if verbose and effective_entry_closure:
+                _cli_eprint("[native-build] Entry closure files: {native_inputs.len()}")
+            options.mode = CompileMode.Aot
+            options.cli_mode_text = "aot"
+            options.output_file = Some(staged_output)
+            options.output_format = native_build_output_format_v1(build_mode, false,
+                emit_object or emit_entry_object or emit_archive or emit_shared, native_group_requested)
+            options.backend = backend
+            options.backend_plugin_path = effective_backend_plugin_path
+            options.native_target = native_target
+            options.release = release
+            options.debug_info = debug_info
+            options.xray_enabled = xray_enabled
+            options.xray_startup_consumer_v1 = xray_startup_consumer_v1
+            options.disable_startup_extensions = parsed.disable_startup_extensions
+            options.profile = target_profile
+            options.managed_build_phase = managed_build_phase
+            options.strip_output = strip
+            options.opt_level = opt_level
+            options.lto_mode = parsed.lto_mode
+            options.spy_mode = parsed.spy_mode
+            options.debug_info_level = parsed.debug_info_level
+            options.debug_storage = parsed.debug_storage
+            options.linker_choice = parsed.linker_choice
+            options.collection_policy = collection_planner.policy
+            options.collection_memory_budget_bytes = collection_planner.memory_budget_bytes
+            options.low_memory = low_memory
+            options.no_borrow_check = no_borrow_check
+            options = compileoptions_normalize_mir_optimization(options)
+            val driver = match _cli_native_build_create_driver_with_environment_variant_policy_v1(
+                options, collection):
+                case Ok(value): value
+                case Err(reason):
+                    _cli_eprint("Error: invalid environment variant policy: {reason}")
+                    return 1
+            if verbose:
+                _cli_eprint("[native-build] Driver start: inputs={native_inputs.len()} backend={backend} mode={build_mode}")
+            val driver_result = native_build_compile_with_collection_profile(
+                driver, entry_point, collection_profile_path,
+                collection_workload, collection_target, collection_profile_digest)
+            if verbose:
+                _cli_eprint("[native-build] Driver finished")
+            driver_result
+        env_set("SIMPLE_NATIVE_NOOP_FINAL_OUTPUT", old_native_noop_final_output)
+        env_set("SIMPLE_KEEP_BUILD_INTERMEDIATES", old_keep_intermediates)
+        env_set("SIMPLE_PRINT_BUILD_INTERMEDIATES", old_print_intermediates)
+        env_set("SIMPLE_NATIVE_BUILD_MODE", old_native_build_mode)
+        env_set("SIMPLE_NATIVE_LIBRARY_UNITS", old_library_units_env)
+        env_set("SIMPLE_STAGE3_LIB_DYNLIB", old_stage3_dynlib_env)
+        env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", old_dynlib_explicit_env)
+        native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", old_static_explicit_env)
+        native_build_env_restore_v1("SIMPLE_FILE_WORKERS", old_file_workers_env)
+        match result:
+            case CompileResult.Success(_):
+                if native_group_requested:
+                    val group_result_path = env_get("SIMPLE_NATIVE_GROUP_RESULT") ?? ""
+                    if group_result_path == "" or not file_exists(group_result_path):
+                        _cli_eprint("error: native group driver returned success without result")
+                        return 1
+                    _cli_eprint("\n[native-build] Artifact published: {group_result_path}\n")
+                    return 0
+                # Root-cause guard for the exit-0-with-no-binary hang
+                # (doc/08_tracking/bug/native_build_worker_zombie_parent_hang_2026-07-03.md):
+                # the driver/linker pipeline can report Success (e.g. a linker
+                # subprocess that silently no-ops) without the output file ever
+                # landing on disk. Never let that surface as a quiet success --
+                # fail loudly here, at the single funnel all native-build exits
+                # pass through, instead of leaving callers to discover a missing
+                # binary after trusting exit code 0.
+                if not _cli_file_exists_impl(staged_output):
+                    cli_native_build_restore_result_env_v1(
+                        old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
+                        old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
+                        old_core_runtime_path, old_native_runtime_bundle, old_native_target, old_native_cpu,
+                        old_native_threads, runtime_bundle_explicit, set_native_target, set_native_cpu,
+                        native_threads
+                    )
+                    native_build_finish_intermediate(staged_output, keep_intermediates, print_intermediates)
+                    _cli_eprint("error: native-build reported success but produced no fresh output binary: {staged_output}")
+                    _cli_eprint("  (compiler driver returned Success without writing the expected file -- treating as a hard failure, not a silent success)")
+                    return 1
+                # Existence is not enough: an ELF with a symbol table but zero
+                # defined functions (e.g. 294 FILE / 0 FUNC) is a function-less
+                # artifact, not a build. Bug native_build_reports_success_for_
+                # functionless_artifact_2026-08-10; mirrors the Rust driver gate.
+                val functionless_reason = native_artifact_functionless_reason(staged_output)
+                if functionless_reason != "":
+                    cli_native_build_restore_result_env_v1(
+                        old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
+                        old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
+                        old_core_runtime_path, old_native_runtime_bundle, old_native_target, old_native_cpu,
+                        old_native_threads, runtime_bundle_explicit, set_native_target, set_native_cpu,
+                        native_threads
+                    )
+                    native_build_finish_intermediate(staged_output, keep_intermediates, print_intermediates)
+                    _cli_eprint("error: native-build reported success but {functionless_reason}")
+                    return 1
+                if not _cli_file_rename_impl(staged_output, output):
+                    native_build_finish_intermediate(staged_output, keep_intermediates, print_intermediates)
+                    cli_native_build_restore_result_env_v1(
+                        old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
+                        old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
+                        old_core_runtime_path, old_native_runtime_bundle, old_native_target, old_native_cpu,
+                        old_native_threads, runtime_bundle_explicit, set_native_target, set_native_cpu,
+                        native_threads
+                    )
+                    _cli_eprint("error: native-build produced staging output but could not publish it: {output}")
+                    return 1
+                val metadata_path = launch_metadata_sidecar_path(output)
+                val non_launchable_output = emit_object or emit_entry_object or emit_archive or emit_shared
+                var metadata_ok = true
+                if non_launchable_output:
+                    if _cli_file_exists_impl(metadata_path):
+                        metadata_ok = _cli_file_remove_impl(metadata_path)
+                else:
+                    val metadata = launch_metadata_for_native_build("host", "", "native")
+                    val metadata_text = render_launch_metadata_sidecar(metadata)
+                    metadata_ok = _cli_file_write_impl(metadata_path, metadata_text)
+                if not metadata_ok:
+                    cli_native_build_restore_result_env_v1(
+                        old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
+                        old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
+                        old_core_runtime_path, old_native_runtime_bundle, old_native_target, old_native_cpu,
+                        old_native_threads, runtime_bundle_explicit, set_native_target, set_native_cpu,
+                        native_threads
+                    )
+                    _cli_eprint("Error: failed to update launch metadata sidecar: {metadata_path}")
+                    return 1
+                val native_action_artifact_kind = if emit_object or emit_entry_object:
+                    "object"
+                elif emit_archive:
+                    "archive"
+                elif emit_shared:
+                    "shared"
+                else:
+                    "binary"
+                val native_identity_error = _publish_and_admit_darwin_native_action_v1(
+                    cache_dir, output, native_action_entry, native_action_inputs, backend,
+                    native_target, opt_level, release, native_action_artifact_kind,
+                    xray_enabled, strip
+                )
+                if native_identity_error != "":
+                    _cli_dir_create_impl(cache_dir + "/inputs", true)
+                    _cli_file_write_impl(
+                        cache_dir + "/inputs/admission-failure.receipt",
+                        "simple-native-action-admission-failure-v1\nreason=" +
+                            native_identity_error + "\n"
+                    )
+                    cli_native_build_restore_result_env_v1(
+                        old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
+                        old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
+                        old_core_runtime_path, old_native_runtime_bundle, old_native_target, old_native_cpu,
+                        old_native_threads, runtime_bundle_explicit, set_native_target, set_native_cpu,
+                        native_threads
+                    )
+                    _cli_eprint("error: native-build Darwin identity admission failed: {native_identity_error}")
+                    log_build_trace("worker:darwin_identity:refused reason={native_identity_error} cache_dir={cache_dir} (post-link; needs MACOSX_DEPLOYMENT_TARGET and SDKROOT)")
+                    return 1
+                cli_native_build_restore_result_env_v1(
+                    old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
+                    old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
+                    old_core_runtime_path, old_native_runtime_bundle, old_native_target, old_native_cpu,
+                    old_native_threads, runtime_bundle_explicit, set_native_target, set_native_cpu,
+                    native_threads
+                )
+                var automatic_pack_count: i64 = 0
+                var receipt_verified_no_aspects = false
+                if build_mode == "dynload" and not non_launchable_output:
+                    val staged_receipt_path = aspect_pack_receipt_path_v1(staged_output)
+                    if _cli_file_exists_impl(staged_receipt_path):
+                        match aspect_pack_publish_staged_v1(staged_output, output, build_mode):
+                            case Ok(receipt):
+                                automatic_pack_count = receipt.automatic_pack_count
+                                receipt_verified_no_aspects = receipt.status == "no-aspects-declared" and receipt.aspects_declared == 0
+                            case Err(pack_err):
+                                _cli_eprint("error: dynload aspect-pack publication failed: {pack_err}")
+                                return 1
+                    else:
+                        match aspect_pack_read_and_verify_receipt_v1(output):
+                            case Ok(receipt):
+                                automatic_pack_count = receipt.automatic_pack_count
+                                receipt_verified_no_aspects = receipt.status == "no-aspects-declared" and receipt.aspects_declared == 0
+                            case Err(_): pass
+                if verbose:
+                    _cli_eprint("[native-build] Build successful: {output}")
+                    if not non_launchable_output:
+                        _cli_eprint("[native-build] Launch metadata: {metadata_path}")
+                # Unconditional machine-readable receipt for the parent worker
+                # guard; the human success line remains verbose-only.
+                _cli_eprint("\n[native-build] Artifact published: {output}\n")
+                val dynload_pack_notice = cli_native_build_dynload_pack_notice(
+                    build_mode, non_launchable_output, automatic_pack_count, receipt_verified_no_aspects)
+                if dynload_pack_notice != "":
+                    _cli_eprint(dynload_pack_notice)
+                return 0
+            case _:
+                native_build_finish_intermediate(staged_output, keep_intermediates, print_intermediates)
+                cli_native_build_restore_result_env_v1(
+                    old_log_mode, old_emit_object, old_no_mangle, old_native_cache_dir,
+                    old_native_arena_decls, old_native_entry, old_native_entry_closure, old_runtime_path,
+                    old_core_runtime_path, old_native_runtime_bundle, old_native_target, old_native_cpu,
+                    old_native_threads, runtime_bundle_explicit, set_native_target, set_native_cpu,
+                    native_threads
+                )
+                if verbose:
+                    _cli_eprint("[native-build] failed backend={backend} mode={build_mode} cache-dir={cache_dir} threads={native_threads} entry={entry_point} output={output}")
+                val errors = compile_result_errors(result)
+                if errors.len() == 0:
+                    _cli_eprint("error: native-build failed without diagnostics")
+                else:
+                    for err in errors:
+                        _cli_eprint("error: {err}")
+                return 1
+    else:
+        if backend_explicit:
+            _cli_eprint("Error: native-build backend '{backend}' is not available in the pure Simple command path")
+        else:
+            _cli_eprint("Error: native-build requires --backend=llvm-lib in the pure Simple command path")
+        _cli_eprint("The Rust seed is bootstrap-only; native-build no longer falls back to rt_native_build.")
+        return 1
+
+pub fn cli_native_build(args: [text]) -> i64:
+    val rc = _cli_native_build(args, None)
+    if rc != 0:
+        val _r = native_file_worker_env_failure_receipt_publish_v1(args, rc, "")
+    rc
+
+pub fn cli_native_build_with_environment_variant_policy_v1(
+    args: [text], collection: EnvironmentVariantPolicyCollectionV1
+) -> i64:
+    _cli_native_build(args, Some(collection))
+
+fn cli_normalize_runtime_bundle_aliases(args: [text]) -> [text]:
+    # Map semantic Simple/C runtime lane names onto legacy driver values.
+    # Delegation must not revive the removed Rust-hosted lane or collapse pure
+    # Simple and C-bootstrap lanes into the legacy `runtime` value.
+    var normalized: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--runtime-bundle" and i + 1 < args.len():
+            normalized = normalized.push(arg)
+            val value = args[i + 1]
+            if value == "simple_core":
+                normalized = normalized.push("simple-core")
+            elif value == "core_c_bootstrap":
+                normalized = normalized.push("core-c-bootstrap")
+            else:
+                normalized = normalized.push(value)
+            i = i + 2
+            continue
+        elif arg.starts_with("--runtime-bundle="):
+            val value = arg.substring(17)
+            if value == "simple_core":
+                normalized = normalized.push("--runtime-bundle=simple-core")
+            elif value == "core_c_bootstrap":
+                normalized = normalized.push("--runtime-bundle=core-c-bootstrap")
+            else:
+                normalized = normalized.push(arg)
+            i = i + 1
+            continue
+        normalized = normalized.push(arg)
+        i = i + 1
+    return normalized
+
+fn cli_runtime_bundle_is_rust_or_hosted(bundle: text) -> bool:
+    bundle == "hosted" or bundle == "rust-hosted" or bundle == "rust_hosted" or bundle == "hosted-runtime" or bundle == "rust-runtime" or bundle == "all"

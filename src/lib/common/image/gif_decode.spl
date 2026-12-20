@@ -1,0 +1,512 @@
+# GIF87a / GIF89a Decoder — Pure Simple
+#
+# Supports Global & Local Color Tables, Graphic Control Extension (0x21 0xF9),
+# Netscape 2.0 loop extension (0x21 0xFF), variable-width 12-bit LZW with
+# cycle/corrupt guards, 4-pass interlacing, full canvas disposal composition,
+# upfront pixel-budget and frame-budget enforcement, zero FFI.
+
+use std.common.image.image_request.{DecodedImage}
+
+pub val GIF_MAX_PIXELS: i64 = 16777216
+pub val GIF_MAX_FRAMES: i64 = 256
+val GIF_LZW_MAX_CODES: i64 = 4096
+
+pub enum GifDisposalMethod:
+    """GIF89a Graphic Control Extension disposal method."""
+    Unspecified
+    DoNotDispose
+    RestoreBackground
+    RestorePrevious
+
+# reason: Decoded GIF frame stores raster dimensions, offset, delay ms, and palette index
+@allow(primitive_api)
+pub struct GifDecodedFrame:
+    """Single composited logical-screen frame in straight 0xAARRGGBB."""
+    pixels: [u32]
+    delay_ms: i32
+    left: i32
+    top: i32
+    width: i32
+    height: i32
+    disposal: GifDisposalMethod
+    transparent_index: i32
+
+# reason: Decoded GIF animation carries logical screen dimensions and loop count
+@allow(primitive_api)
+pub struct GifDecodedAnimation:
+    """Bounded sequence of composited GIF frames."""
+    width: i32
+    height: i32
+    loop_count: i32
+    has_loop_extension: bool
+    frames: [GifDecodedFrame]
+
+fn _u16_le(bytes: [u8], off: i64) -> i64:
+    (bytes[off] as i64) | ((bytes[off + 1] as i64) << 8)
+
+# reason: Byte-level GIF87a/GIF89a magic probe over raw image bytes
+@allow(primitive_api)
+pub fn gif_signature_valid(bytes: [u8]) -> bool:
+    """Return true when `bytes` begins with GIF87a or GIF89a."""
+    if bytes.len() < 6:
+        return false
+    if bytes[0] != 71u8 or bytes[1] != 73u8 or bytes[2] != 70u8 or bytes[3] != 56u8:
+        return false
+    (bytes[4] == 55u8 or bytes[4] == 57u8) and bytes[5] == 97u8
+
+fn _read_color_table(bytes: [u8], pos: i64, count: i64) -> Result<[u32], text>:
+    val needed = count * 3
+    if pos < 0 or pos + needed > bytes.len():
+        return Err("GIF color table truncated")
+    var table: [u32] = []
+    var i: i64 = 0
+    while i < count:
+        val base = pos + i * 3
+        val r = bytes[base] as i64
+        val g = bytes[base + 1] as i64
+        val b = bytes[base + 2] as i64
+        val argb = (0xFF000000 | (r << 16) | (g << 8) | b) as u32
+        table.push(argb)
+        i = i + 1
+    Ok(table)
+
+fn _skip_sub_blocks(bytes: [u8], start_pos: i64) -> Result<i64, text>:
+    var pos = start_pos
+    while true:
+        if pos >= bytes.len():
+            return Err("GIF sub-block stream truncated")
+        val sub_len = bytes[pos] as i64
+        pos = pos + 1
+        if sub_len == 0:
+            return Ok(pos)
+        if pos + sub_len > bytes.len():
+            return Err("GIF sub-block payload truncated")
+        pos = pos + sub_len
+    Err("GIF unreachable sub-block state")
+
+fn _read_sub_blocks(bytes: [u8], start_pos: i64) -> Result<([u8], i64), text>:
+    var pos = start_pos
+    var out: [u8] = []
+    while true:
+        if pos >= bytes.len():
+            return Err("GIF LZW sub-block truncated")
+        val sub_len = bytes[pos] as i64
+        pos = pos + 1
+        if sub_len == 0:
+            return Ok((out, pos))
+        if pos + sub_len > bytes.len():
+            return Err("GIF LZW sub-block payload truncated")
+        var i: i64 = 0
+        while i < sub_len:
+            out.push(bytes[pos + i])
+            i = i + 1
+        pos = pos + sub_len
+    Err("GIF unreachable sub-block state")
+
+fn _decode_lzw(lzw_bytes: [u8], min_code_size: i64, expected_pixels: i64) -> Result<[i64], text>:
+    if min_code_size < 2 or min_code_size > 8:
+        return Err("GIF invalid LZW minimum code size")
+    val clear_code = 1 << min_code_size
+    val eoi_code = clear_code + 1
+
+    var prefix: [i64] = [-1; 4096]
+    var suffix: [i64] = [0; 4096]
+    var first_char: [i64] = [0; 4096]
+    var code_len: [i64] = [0; 4096]
+    var init_i: i64 = 0
+    while init_i < clear_code:
+        prefix[init_i] = -1
+        suffix[init_i] = init_i
+        first_char[init_i] = init_i
+        code_len[init_i] = 1
+        init_i = init_i + 1
+
+    var code_size = min_code_size + 1
+    var next_code = eoi_code + 1
+    var old_code: i64 = -1
+
+    var out: [i64] = []
+    var stack: [i64] = [0; 4096]
+    var byte_pos: i64 = 0
+    var bit_buf: i64 = 0
+    var bit_cnt: i64 = 0
+
+    while true:
+        while bit_cnt < code_size and byte_pos < lzw_bytes.len():
+            bit_buf = bit_buf | ((lzw_bytes[byte_pos] as i64) << bit_cnt)
+            bit_cnt = bit_cnt + 8
+            byte_pos = byte_pos + 1
+        if bit_cnt < code_size:
+            if out.len() >= expected_pixels:
+                break
+            return Err("GIF LZW bitstream truncated")
+
+        val mask = (1 << code_size) - 1
+        val code = bit_buf & mask
+        bit_buf = bit_buf >> code_size
+        bit_cnt = bit_cnt - code_size
+
+        if code == clear_code:
+            code_size = min_code_size + 1
+            next_code = eoi_code + 1
+            old_code = -1
+            continue
+        if code == eoi_code:
+            break
+
+        var in_code = code
+        var stack_top: i64 = 0
+        if code < next_code:
+            in_code = code
+        elif code == next_code and old_code >= 0:
+            stack[stack_top] = first_char[old_code]
+            stack_top = stack_top + 1
+            in_code = old_code
+        else:
+            return Err("GIF corrupt LZW code")
+
+        var walk = in_code
+        var steps: i64 = 0
+        while walk >= clear_code:
+            if steps >= GIF_LZW_MAX_CODES or stack_top >= GIF_LZW_MAX_CODES:
+                return Err("GIF LZW dictionary cycle")
+            if walk < 0 or walk >= next_code:
+                return Err("GIF LZW dictionary out of bounds")
+            stack[stack_top] = suffix[walk]
+            stack_top = stack_top + 1
+            walk = prefix[walk]
+            steps = steps + 1
+        if walk < 0 or walk >= clear_code:
+            return Err("GIF LZW root symbol invalid")
+        stack[stack_top] = walk
+        stack_top = stack_top + 1
+
+        val current_first = walk
+        var emit_idx = stack_top - 1
+        while emit_idx >= 0:
+            if out.len() < expected_pixels:
+                out.push(stack[emit_idx])
+            emit_idx = emit_idx - 1
+
+        if old_code >= 0 and next_code < GIF_LZW_MAX_CODES:
+            val next_len = code_len[old_code] + 1
+            if next_len > GIF_LZW_MAX_CODES:
+                return Err("GIF LZW dictionary chain overflow")
+            prefix[next_code] = old_code
+            suffix[next_code] = current_first
+            first_char[next_code] = first_char[old_code]
+            code_len[next_code] = next_len
+            next_code = next_code + 1
+            if next_code == (1 << code_size) and code_size < 12:
+                code_size = code_size + 1
+
+        old_code = code
+        if out.len() >= expected_pixels and byte_pos >= lzw_bytes.len() and bit_cnt < code_size:
+            break
+
+    if out.len() != expected_pixels:
+        return Err("GIF LZW pixel count mismatch")
+    Ok(out)
+
+fn _deinterlace_indices(indices: [i64], width: i64, height: i64) -> [i64]:
+    var out: [i64] = [0; width * height]
+    val starts: [i64] = [0, 4, 2, 1]
+    val steps: [i64] = [8, 8, 4, 2]
+    var src_y: i64 = 0
+    var pass_idx: i64 = 0
+    while pass_idx < 4:
+        var dst_y = starts[pass_idx]
+        val step = steps[pass_idx]
+        while dst_y < height and src_y < height:
+            var x: i64 = 0
+            while x < width:
+                out[dst_y * width + x] = indices[src_y * width + x]
+                x = x + 1
+            src_y = src_y + 1
+            dst_y = dst_y + step
+        pass_idx = pass_idx + 1
+    out
+
+fn _parse_disposal(code: i64) -> GifDisposalMethod:
+    if code == 1:
+        return GifDisposalMethod.DoNotDispose
+    if code == 2:
+        return GifDisposalMethod.RestoreBackground
+    if code == 3:
+        return GifDisposalMethod.RestorePrevious
+    GifDisposalMethod.Unspecified
+
+fn _copy_u32_buf(src: [u32]) -> [u32]:
+    var dst: [u32] = []
+    var i: i64 = 0
+    while i < src.len():
+        dst.push(src[i])
+        i = i + 1
+    dst
+
+fn _app_ext_is_netscape(bytes: [u8], pos: i64) -> bool:
+    if pos + 11 > bytes.len():
+        return false
+    val n = bytes[pos] == 78u8 and bytes[pos + 1] == 69u8 and bytes[pos + 2] == 84u8 and
+        bytes[pos + 3] == 83u8 and bytes[pos + 4] == 67u8 and bytes[pos + 5] == 65u8 and
+        bytes[pos + 6] == 80u8 and bytes[pos + 7] == 69u8 and bytes[pos + 8] == 50u8 and
+        bytes[pos + 9] == 46u8 and bytes[pos + 10] == 48u8
+    val a = bytes[pos] == 65u8 and bytes[pos + 1] == 78u8 and bytes[pos + 2] == 73u8 and
+        bytes[pos + 3] == 77u8 and bytes[pos + 4] == 69u8 and bytes[pos + 5] == 88u8 and
+        bytes[pos + 6] == 84u8 and bytes[pos + 7] == 83u8 and bytes[pos + 8] == 49u8 and
+        bytes[pos + 9] == 46u8 and bytes[pos + 10] == 48u8
+    n or a
+
+fn _decode_gif_impl(
+    bytes: [u8],
+    max_pixels: i64,
+    max_frames: i64,
+    stop_after_first: bool
+) -> Result<GifDecodedAnimation, text>:
+    if max_pixels <= 0:
+        return Err("GIF pixel limit is invalid")
+    if max_frames <= 0:
+        return Err("GIF frame limit is invalid")
+    if bytes.len() < 13:
+        return Err("GIF data is truncated")
+    if not gif_signature_valid(bytes):
+        return Err("invalid GIF signature")
+
+    val pixel_limit = if max_pixels < GIF_MAX_PIXELS: max_pixels else: GIF_MAX_PIXELS
+    val frame_limit = if max_frames < GIF_MAX_FRAMES: max_frames else: GIF_MAX_FRAMES
+
+    val canvas_w = _u16_le(bytes, 6)
+    val canvas_h = _u16_le(bytes, 8)
+    if canvas_w <= 0 or canvas_h <= 0:
+        return Err("GIF dimensions must be positive")
+    if canvas_w > pixel_limit or canvas_h > pixel_limit or canvas_w > pixel_limit / canvas_h:
+        return Err("GIF dimensions exceed decoder pixel budget")
+
+    val lsd_packed = bytes[10] as i64
+    val has_gct = (lsd_packed & 0x80) != 0
+    val gct_exp = lsd_packed & 0x07
+    val bg_index = bytes[11] as i64
+
+    var pos: i64 = 13
+    var global_ct: [u32] = []
+    if has_gct:
+        val gct_count = 1 << (gct_exp + 1)
+        val gct_res = _read_color_table(bytes, pos, gct_count)
+        if val Err(e) = gct_res:
+            return Err(e)
+        global_ct = gct_res.unwrap()
+        pos = pos + gct_count * 3
+
+    var bg_argb: u32 = 0x00000000u32
+    if has_gct and bg_index >= 0 and bg_index < global_ct.len():
+        bg_argb = global_ct[bg_index]
+
+    val total_canvas = canvas_w * canvas_h
+    var canvas: [u32] = [0x00000000u32; total_canvas]
+
+    var frames: [GifDecodedFrame] = []
+    var loop_count: i32 = 1i32
+    var has_loop_extension = false
+
+    var gce_disposal = GifDisposalMethod.Unspecified
+    var gce_delay_ms: i32 = 0i32
+    var gce_transparent_index: i32 = -1i32
+
+    while pos < bytes.len():
+        val marker = bytes[pos] as i64
+        pos = pos + 1
+        if marker == 0x3B:
+            break
+        if marker == 0x21:
+            if pos >= bytes.len():
+                return Err("GIF extension label truncated")
+            val label = bytes[pos] as i64
+            pos = pos + 1
+            if label == 0xF9:
+                if pos + 6 > bytes.len() or (bytes[pos] as i64) != 4:
+                    return Err("GIF graphic control extension invalid")
+                val gce_packed = bytes[pos + 1] as i64
+                val delay_cs = _u16_le(bytes, pos + 2)
+                val trans_idx = bytes[pos + 4] as i64
+                gce_disposal = _parse_disposal((gce_packed >> 2) & 0x07)
+                gce_delay_ms = (delay_cs * 10) as i32
+                if (gce_packed & 0x01) != 0:
+                    gce_transparent_index = trans_idx as i32
+                else:
+                    gce_transparent_index = -1i32
+                val next_pos = _skip_sub_blocks(bytes, pos + 5)
+                if val Err(e) = next_pos:
+                    return Err(e)
+                pos = next_pos.unwrap()
+            elif label == 0xFF:
+                if pos >= bytes.len():
+                    return Err("GIF application extension truncated")
+                val app_len = bytes[pos] as i64
+                if app_len == 11 and pos + 12 <= bytes.len() and _app_ext_is_netscape(bytes, pos + 1):
+                    pos = pos + 12
+                    if pos < bytes.len():
+                        val sub_len = bytes[pos] as i64
+                        if sub_len >= 3 and pos + 1 + sub_len <= bytes.len() and (bytes[pos + 1] as i64) == 1:
+                            loop_count = _u16_le(bytes, pos + 2) as i32
+                            has_loop_extension = true
+                    val next_pos = _skip_sub_blocks(bytes, pos)
+                    if val Err(e) = next_pos:
+                        return Err(e)
+                    pos = next_pos.unwrap()
+                else:
+                    if pos + 1 + app_len > bytes.len():
+                        return Err("GIF application extension truncated")
+                    val next_pos = _skip_sub_blocks(bytes, pos + 1 + app_len)
+                    if val Err(e) = next_pos:
+                        return Err(e)
+                    pos = next_pos.unwrap()
+            else:
+                val next_pos = _skip_sub_blocks(bytes, pos)
+                if val Err(e) = next_pos:
+                    return Err(e)
+                pos = next_pos.unwrap()
+        elif marker == 0x2C:
+            if pos + 9 > bytes.len():
+                return Err("GIF image descriptor truncated")
+            val img_left = _u16_le(bytes, pos)
+            val img_top = _u16_le(bytes, pos + 2)
+            val img_w = _u16_le(bytes, pos + 4)
+            val img_h = _u16_le(bytes, pos + 6)
+            val img_packed = bytes[pos + 8] as i64
+            pos = pos + 9
+            if img_w <= 0 or img_h <= 0:
+                return Err("GIF frame dimensions must be positive")
+            if img_w > pixel_limit or img_h > pixel_limit or img_w > pixel_limit / img_h:
+                return Err("GIF frame dimensions exceed pixel budget")
+            if not stop_after_first and frames.len() >= frame_limit:
+                return Err("GIF frame count exceeds limit")
+
+            val has_lct = (img_packed & 0x80) != 0
+            val interlaced = (img_packed & 0x40) != 0
+            val lct_exp = img_packed & 0x07
+
+            var active_ct = global_ct
+            if has_lct:
+                val lct_count = 1 << (lct_exp + 1)
+                val lct_res = _read_color_table(bytes, pos, lct_count)
+                if val Err(e) = lct_res:
+                    return Err(e)
+                active_ct = lct_res.unwrap()
+                pos = pos + lct_count * 3
+            if active_ct.len() == 0:
+                return Err("GIF missing color table for frame")
+
+            if pos >= bytes.len():
+                return Err("GIF missing LZW minimum code size")
+            val min_code_size = bytes[pos] as i64
+            pos = pos + 1
+
+            val sub_res = _read_sub_blocks(bytes, pos)
+            if val Err(e) = sub_res:
+                return Err(e)
+            val (lzw_bytes, next_pos) = sub_res.unwrap()
+            pos = next_pos
+
+            val lzw_res = _decode_lzw(lzw_bytes, min_code_size, img_w * img_h)
+            if val Err(e) = lzw_res:
+                return Err(e)
+            var indices = lzw_res.unwrap()
+            if interlaced:
+                indices = _deinterlace_indices(indices, img_w, img_h)
+
+            var prev_snapshot: [u32] = []
+            match gce_disposal:
+                case GifDisposalMethod.RestorePrevious:
+                    prev_snapshot = _copy_u32_buf(canvas)
+                case _: ()
+
+            val trans_i64 = gce_transparent_index as i64
+            var iy: i64 = 0
+            while iy < img_h:
+                val cy = img_top + iy
+                if cy >= 0 and cy < canvas_h:
+                    var ix: i64 = 0
+                    while ix < img_w:
+                        val cx = img_left + ix
+                        if cx >= 0 and cx < canvas_w:
+                            val idx = indices[iy * img_w + ix]
+                            if idx != trans_i64:
+                                if idx < 0 or idx >= active_ct.len():
+                                    return Err("GIF palette index out of range")
+                                canvas[cy * canvas_w + cx] = active_ct[idx]
+                        ix = ix + 1
+                iy = iy + 1
+
+            val frame_pixels = _copy_u32_buf(canvas)
+            frames.push(GifDecodedFrame(
+                pixels: frame_pixels,
+                delay_ms: gce_delay_ms,
+                left: img_left as i32,
+                top: img_top as i32,
+                width: img_w as i32,
+                height: img_h as i32,
+                disposal: gce_disposal,
+                transparent_index: gce_transparent_index
+            ))
+
+            if stop_after_first:
+                break
+
+            match gce_disposal:
+                case GifDisposalMethod.RestoreBackground:
+                    val clear_color = if gce_transparent_index >= 0 or not has_gct: 0x00000000u32 else: bg_argb
+                    var ry: i64 = 0
+                    while ry < img_h:
+                        val cy = img_top + ry
+                        if cy >= 0 and cy < canvas_h:
+                            var rx: i64 = 0
+                            while rx < img_w:
+                                val cx = img_left + rx
+                                if cx >= 0 and cx < canvas_w:
+                                    canvas[cy * canvas_w + cx] = clear_color
+                                rx = rx + 1
+                        ry = ry + 1
+                case GifDisposalMethod.RestorePrevious:
+                    canvas = prev_snapshot
+                case _: ()
+
+            gce_disposal = GifDisposalMethod.Unspecified
+            gce_delay_ms = 0i32
+            gce_transparent_index = -1i32
+        else:
+            return Err("GIF unexpected block introducer")
+
+    if frames.len() == 0:
+        return Err("GIF contains no image frames")
+
+    Ok(GifDecodedAnimation(
+        width: canvas_w as i32,
+        height: canvas_h as i32,
+        loop_count: loop_count,
+        has_loop_extension: has_loop_extension,
+        frames: frames
+    ))
+
+# reason: Bounded animation decode entrypoint matching sibling byte/limit decoder signatures
+@allow(primitive_api)
+pub fn decode_gif_animation_bounded(
+    bytes: [u8],
+    max_pixels: i64,
+    max_frames: i64
+) -> Result<GifDecodedAnimation, text>:
+    """Decode all frames of a bounded GIF87a/GIF89a stream into composited ARGB buffers."""
+    _decode_gif_impl(bytes, max_pixels, max_frames, false)
+
+# reason: Bounded static poster decode entrypoint matching image_decode dispatch signature
+@allow(primitive_api)
+pub fn decode_gif_to_argb_bounded(bytes: [u8], max_pixels: i64) -> Result<DecodedImage, text>:
+    """Decode frame 0 of a bounded GIF87a/GIF89a stream into straight 0xAARRGGBB."""
+    val anim_res = _decode_gif_impl(bytes, max_pixels, 1, true)
+    if val Err(reason) = anim_res:
+        return Err(reason)
+    val anim = anim_res.unwrap()
+    Ok(DecodedImage(
+        pixels: anim.frames[0].pixels,
+        width: anim.width,
+        height: anim.height
+    ))

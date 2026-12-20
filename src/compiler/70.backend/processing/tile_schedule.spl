@@ -1,0 +1,148 @@
+"""Canonical STile pipeline slot lifecycle verifier (TL1-F)."""
+
+use std.common.processing.processing_ir.{ProcessingIrValidation}
+use std.common.processing.tile_ir.{processing_tile_pipeline}
+
+val TILE_SCHEDULE_MAX_STAGES: i64 = 1024
+
+pub enum TileSlotOp:
+    Acquire
+    Issue
+    WaitReady
+    Consume
+    CompleteConsume
+    Release
+
+# reason: plain value carrier of slot index and generation counter matching ProcessingTilePipelineStep
+# @allow(primitive_api)
+pub struct TileSlotEvent:
+    slot: i64
+    generation: i64
+    op: TileSlotOp
+
+# reason: plain value carrier of integer K-range, step, and stage count matching ProcessingTilePipeline
+# @allow(primitive_api)
+pub struct TileSlotPlan:
+    begin: i64
+    end: i64
+    step: i64
+    stages: i64
+    events: [TileSlotEvent]
+
+enum _SlotPhase:
+    Empty
+    Acquired
+    Issued
+    Ready
+    Consuming
+    Drained
+
+struct _SlotState:
+    phase: _SlotPhase
+    generation: i64
+    active_consumers: i64
+
+fn _new_slot_states(stages: i64) -> [_SlotState]:
+    var states: [_SlotState] = []
+    for _i in 0..stages:
+        states.push(_SlotState(phase: _SlotPhase.Empty, generation: 0, active_consumers: 0))
+    states
+
+fn _advance_slot_state(state: _SlotState, generation: i64, op: TileSlotOp) -> Result<_SlotState, text>:
+    if generation < state.generation:
+        return Err("tile-schedule-stale-slot-generation")
+    if generation > state.generation:
+        return Err("tile-schedule-future-slot-generation")
+    match op:
+        case TileSlotOp.Acquire:
+            if state.phase != _SlotPhase.Empty:
+                return Err("tile-schedule-reuse-before-release")
+            Ok(_SlotState(phase: _SlotPhase.Acquired, generation: state.generation, active_consumers: 0))
+        case TileSlotOp.Issue:
+            if state.phase != _SlotPhase.Empty and state.phase != _SlotPhase.Acquired:
+                return Err("tile-schedule-reuse-before-release")
+            Ok(_SlotState(phase: _SlotPhase.Issued, generation: state.generation, active_consumers: 0))
+        case TileSlotOp.WaitReady:
+            if state.phase != _SlotPhase.Issued:
+                return Err("tile-schedule-wait-before-issue")
+            Ok(_SlotState(phase: _SlotPhase.Ready, generation: state.generation, active_consumers: 0))
+        case TileSlotOp.Consume:
+            if state.phase != _SlotPhase.Ready and state.phase != _SlotPhase.Consuming:
+                return Err("tile-schedule-read-before-ready")
+            Ok(_SlotState(phase: _SlotPhase.Consuming, generation: state.generation,
+                active_consumers: state.active_consumers + 1))
+        case TileSlotOp.CompleteConsume:
+            if state.phase != _SlotPhase.Consuming or state.active_consumers <= 0:
+                return Err("tile-schedule-complete-without-consumer")
+            val remaining = state.active_consumers - 1
+            val next_phase = if remaining == 0: _SlotPhase.Drained else: _SlotPhase.Consuming
+            Ok(_SlotState(phase: next_phase, generation: state.generation, active_consumers: remaining))
+        case TileSlotOp.Release:
+            if state.phase == _SlotPhase.Consuming or state.active_consumers > 0:
+                return Err("tile-schedule-release-with-active-consumer")
+            if state.phase != _SlotPhase.Drained:
+                return Err("tile-schedule-release-before-consume")
+            if state.generation == 0x7fffffffffffffff:
+                return Err("tile-schedule-generation-overflow")
+            Ok(_SlotState(phase: _SlotPhase.Empty, generation: state.generation + 1, active_consumers: 0))
+
+pub fn verify_canonical_pipeline(plan: TileSlotPlan) -> ProcessingIrValidation:
+    """Verify slot lifetimes, ready-before-read, generation monotonicity, and drain on exit."""
+    val pipeline = match processing_tile_pipeline(plan.begin, plan.end, plan.step, plan.stages):
+        case Ok(p): p
+        case Err(reason): return ProcessingIrValidation(valid: false, reason: reason)
+    if plan.stages > TILE_SCHEDULE_MAX_STAGES:
+        return ProcessingIrValidation(valid: false, reason: "tile-schedule-too-many-stages")
+
+    var states = _new_slot_states(plan.stages)
+    var completed_steps: i64 = 0
+
+    for event in plan.events:
+        if event.slot < 0 or event.slot >= plan.stages:
+            return ProcessingIrValidation(valid: false, reason: "tile-schedule-slot-out-of-bounds")
+        val next_state = match _advance_slot_state(states[event.slot], event.generation, event.op):
+            case Ok(s): s
+            case Err(reason): return ProcessingIrValidation(valid: false, reason: reason)
+        states[event.slot] = next_state
+        if event.op == TileSlotOp.Release:
+            completed_steps = completed_steps + 1
+
+    for state in states:
+        if state.phase != _SlotPhase.Empty or state.active_consumers != 0:
+            return ProcessingIrValidation(valid: false, reason: "tile-schedule-early-exit-pending-work")
+
+    if completed_steps != pipeline.steps:
+        return ProcessingIrValidation(valid: false, reason: "tile-schedule-early-exit-pending-work")
+
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+# reason: integer K-interval and stage count parameters mirror processing_tile_pipeline
+# @allow(primitive_api)
+pub fn tile_slot_plan_canonical(begin: i64, end: i64, step: i64, stages: i64) -> Result<TileSlotPlan, text>:
+    """Build a canonical N-stage rotating software-pipelined schedule."""
+    val pipeline = processing_tile_pipeline(begin, end, step, stages)?
+    if stages > TILE_SCHEDULE_MAX_STAGES:
+        return Err("tile-schedule-too-many-stages")
+
+    var events: [TileSlotEvent] = []
+    val prologue = if pipeline.steps < stages: pipeline.steps else: stages
+    for ordinal in 0..prologue:
+        val slot = ordinal % stages
+        val generation = ordinal / stages
+        events.push(TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.Acquire))
+        events.push(TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.Issue))
+
+    for ordinal in 0..pipeline.steps:
+        val slot = ordinal % stages
+        val generation = ordinal / stages
+        events.push(TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.WaitReady))
+        events.push(TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.Consume))
+        events.push(TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.CompleteConsume))
+        events.push(TileSlotEvent(slot: slot, generation: generation, op: TileSlotOp.Release))
+        val next_ordinal = ordinal + stages
+        if next_ordinal < pipeline.steps:
+            val next_generation = next_ordinal / stages
+            events.push(TileSlotEvent(slot: slot, generation: next_generation, op: TileSlotOp.Acquire))
+            events.push(TileSlotEvent(slot: slot, generation: next_generation, op: TileSlotOp.Issue))
+
+    Ok(TileSlotPlan(begin: begin, end: end, step: step, stages: stages, events: events))

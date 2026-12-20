@@ -1,0 +1,287 @@
+# Direct in-process unit execution for `--file-worker=i/n` (Wave P3-R2).
+#
+# Eliminates the redundant intermediate wrapper process hop (2N+1 -> N+1 resident
+# processes in single-unit batch mode and on round 0) by executing the compile
+# unit directly inside the admitted `--file-worker` process instead of spawning
+# a nested `--hir-shard` child process.
+#
+# Preserves:
+#   - Coordinator child PID registration in `pids` (PR #17872 tree RSS accounting),
+#   - Parent-death SIGKILL binding (`NATIVE_WORKER_CHILD_PARENT_ENV_V1`) on entry
+#     and on any bounded subprocess fallback for subsequent rounds,
+#   - Both `queue-*` and `mir-queue-*` overlap receipts (`overlap_proven=true`,
+#     `module_scoped=true`) via `native_file_unit_worker_loop_v1`.
+use app.io.env_ops.{env_get, env_set}
+use app.io.file_ops.{file_exists, file_atomic_write}
+use app.io.process_ops.{eprint}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use app.cli.environment_variant_policy_handoff_owner_v1.{
+    environment_variant_policy_handoff_extract_v1,
+    environment_variant_policy_handoff_owner_error_label_v1}
+use lazy app.io.cli_compile.{cli_native_build_with_environment_variant_policy_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_ir_shm_memo_reset_v1}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{mir_shard_hir_residency_reset_v1}
+use compiler.driver.driver_build.native_mir_fork_v1.{
+    native_mir_fork_env_memo_reset_v1,
+    native_mir_fork_set_persistent_worker_v1,
+    native_mir_fork_persistent_exit_code_v1}
+use lazy compiler.driver.session.build_session.{build_session_end_reset_globals_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_unclaimed_count}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_drained_path_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{
+    CompileInvoker,
+    NATIVE_FILE_WORKER_FLAG_V1,
+    NATIVE_FILE_WORKER_UNIT_ENV_V1,
+    NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1,
+    native_file_worker_plan_batch_v1,
+    native_file_unit_spawn_tldr_root_v1}
+
+pub const NATIVE_FILE_WORKER_DIRECT_UNIT_ENV_V1: text = "SIMPLE_FILE_WORKER_DIRECT_UNIT"
+pub const NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1: text = "SIMPLE_FILE_WORKER_DIRTY_UNITS"
+
+# Resolve direct-unit execution mode from SIMPLE_FILE_WORKER_DIRECT_UNIT:
+#   "off"    ("0"/"off"/"false"): always use subprocess invoker
+#   "all"    ("all"): run every round in-process
+#   "first"  ("1"/"first"): unconditionally run round 0 in-process
+#   "auto"   (""/unset/"auto"): run round 0 directly in-process when the active
+#            dirty-unit set fits in a single pool round (N+1, zero child spawn),
+#            short-circuit drained rounds without spawning, and use bounded
+#            subprocess reclaim on multi-round closures so `--file-worker` keeps
+#            minimal (~148 MiB) parent RSS alongside child unit processes.
+# reason: env text toggle mapped to canonical direct-unit mode tag
+@allow(primitive_api)
+pub fn native_file_unit_direct_mode_v1(raw_env: text) -> text:
+    val trimmed = raw_env.trim().to_lower()
+    if trimmed == "0" or trimmed == "off" or trimmed == "false":
+        return "off"
+    if trimmed == "all":
+        return "all"
+    if trimmed == "1" or trimmed == "first":
+        return "first"
+    "auto"
+
+# Resolve dirty unit count published by coordinator with closure count fallback.
+# reason: coordinator dirty-unit env text parsed with integer closure count fallback
+@allow(primitive_api)
+pub fn native_file_unit_direct_effective_units_v1(dirty_units_env: text, closure_count: i64) -> i64:
+    val parsed = dirty_units_env.trim().to_int() ?? -1
+    if parsed > 0:
+        return parsed
+    closure_count
+
+# True when all dirty units fit within a single round across the worker pool,
+# so running round 0 in-process drains the pool without retaining multi-GiB
+# parent heap alongside subsequent round subprocesses.
+# reason: pure closure/worker/batch arithmetic predicate for single-round in-process unit admission
+@allow(primitive_api)
+pub fn native_file_unit_direct_single_round_closure_v1(
+    closure_count: i64,
+    worker_count: i64,
+    batch: i64
+) -> bool:
+    closure_count > 0 and worker_count > 0 and batch > 0 and closure_count <= worker_count * batch
+
+# Parse the round index from an HIR unit owner string (`<owner>~h<round>`).
+# Returns -1 when malformed.
+# reason: owner string round suffix parsed to integer round index
+@allow(primitive_api)
+pub fn native_file_unit_owner_round_v1(hir_owner: text) -> i64:
+    val marker = hir_owner.rfind("~h")
+    if marker < 0:
+        return -1
+    val suffix = hir_owner.substring(marker + 2)
+    if suffix == "":
+        return -1
+    var i = 0
+    while i < suffix.byte_len():
+        val b = suffix.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        i = i + 1
+    suffix.to_int() ?? -1
+
+# True when `round_index` should execute directly in-process under `mode` and `single_round_closure`.
+# reason: pure mode, round index, and single-round closure dispatch predicate
+@allow(primitive_api)
+pub fn native_file_unit_direct_should_run_inproc_for_closure_v1(
+    mode: text,
+    round_index: i64,
+    single_round_closure: bool
+) -> bool:
+    if mode == "off":
+        return false
+    if mode == "all":
+        return true
+    if mode == "first":
+        return round_index == 0
+    if mode == "auto":
+        return single_round_closure and round_index == 0
+    false
+
+# True when `round_index` should execute directly in-process under explicit `mode`.
+# reason: pure mode + round index dispatch predicate
+@allow(primitive_api)
+pub fn native_file_unit_direct_should_run_inproc_v1(mode: text, round_index: i64) -> bool:
+    native_file_unit_direct_should_run_inproc_for_closure_v1(mode, round_index, false)
+
+# Prepare worker compile args for direct in-process unit execution:
+# strips leading `run src/app/cli/native_build_worker.spl` or `<exe> native-build`
+# wrapper tokens, drops `--file-worker=...`, and appends `role_flag` (`--hir-shard=i/n`).
+# reason: raw worker argv transformed for in-process cli_native_build entry
+@allow(primitive_api)
+pub fn native_file_unit_direct_args_v1(args: [text], role_flag: text) -> [text]:
+    var start_idx: i64 = 0
+    if args.len() >= 2 and args[0] == "run" and args[1] == "src/app/cli/native_build_worker.spl":
+        start_idx = 2
+    else:
+        var scan_idx: i64 = 0
+        while scan_idx < args.len():
+            if args[scan_idx] == "native-build":
+                start_idx = scan_idx + 1
+                break
+            scan_idx = scan_idx + 1
+    var out: [text] = []
+    var i = start_idx
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--file-worker":
+            i = i + 2
+            continue
+        if arg.starts_with(NATIVE_FILE_WORKER_FLAG_V1):
+            i = i + 1
+            continue
+        out.push(arg)
+        i = i + 1
+    if role_flag != "":
+        out.push(role_flag)
+    out
+
+# True when the HIR ledger inventory exists and every non-excluded row already
+# has a permanent `.claim` file on disk (no work remains for another unit).
+# reason: ledger directory path checked for complete claim coverage
+@allow(primitive_api)
+pub fn native_file_unit_direct_ledger_drained_v1(hir_queue: text) -> bool:
+    if hir_queue == "" or not file_exists("{hir_queue}/inventory"):
+        return false
+    hir_shard_recovery_unclaimed_count(hir_queue) == 0
+
+# Publish the drained marker for `hir_owner` when all inventory rows are claimed,
+# avoiding a child spawn or in-process `exit(0)` on an already-drained queue.
+# reason: queue path and owner tag for atomic drained marker publication
+@allow(primitive_api)
+pub fn native_file_unit_direct_publish_drained_v1(hir_queue: text, hir_owner: text) -> bool:
+    if hir_queue == "" or hir_owner == "":
+        return false
+    file_atomic_write(worker_unit_drained_path_v1(hir_queue, hir_owner), hir_owner)
+
+# Execute one compile unit directly in-process inside the `--file-worker`
+# process with full unit environment isolation and memo reset.
+# reason: direct unit dispatch consumes raw CLI args, queues, batch cap, and owner strings
+@allow(primitive_api)
+pub fn native_file_unit_direct_execute_inproc_v1(
+    args: [text],
+    spec: text,
+    hir_queue: text,
+    mir_queue: text,
+    batch: i64,
+    hir_owner: text,
+    mir_owner: text
+) -> i64:
+    val old_file_workers = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
+    val old_rc_raw_graph = native_build_env_saved_v1("SIMPLE_RC_RAW_GRAPH")
+    val old_unit = native_build_env_saved_v1(NATIVE_FILE_WORKER_UNIT_ENV_V1)
+    val old_tldr_root = native_build_env_saved_v1(NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1)
+    val old_hir_queue = native_build_env_saved_v1("SIMPLE_HIR_SHARD_QUEUE")
+    val old_hir_owner = native_build_env_saved_v1("SIMPLE_HIR_SHARD_OWNER")
+    val old_hir_limit = native_build_env_saved_v1("SIMPLE_HIR_SHARD_CLAIM_LIMIT")
+    val old_mir_shard = native_build_env_saved_v1("SIMPLE_MIR_SHARD")
+    val old_mir_queue = native_build_env_saved_v1("SIMPLE_MIR_SHARD_QUEUE")
+    val old_mir_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
+
+    if (env_get("SIMPLE_RC_RAW_GRAPH") ?? "") == "":
+        env_set("SIMPLE_RC_RAW_GRAPH", "1")
+    val unit_pool_workers = native_file_worker_plan_batch_v1("", spec, []).worker_count
+    env_set(NATIVE_FILE_WORKER_UNIT_ENV_V1, "1")
+    env_set("SIMPLE_NATIVE_FILE_WORKERS", "{unit_pool_workers}")
+    env_set(NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1,
+        native_file_unit_spawn_tldr_root_v1(env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? "", hir_queue))
+    env_set("SIMPLE_HIR_SHARD_QUEUE", hir_queue)
+    env_set("SIMPLE_HIR_SHARD_OWNER", hir_owner)
+    env_set("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "{batch}")
+    env_set("SIMPLE_MIR_SHARD", "0/1")
+    env_set("SIMPLE_MIR_SHARD_QUEUE", mir_queue)
+    env_set("SIMPLE_MIR_SHARD_OWNER", mir_owner)
+
+    hir_cache_ir_shm_memo_reset_v1()
+    mir_shard_hir_residency_reset_v1()
+    native_mir_fork_env_memo_reset_v1()
+
+    native_mir_fork_set_persistent_worker_v1(true)
+    val direct_args = native_file_unit_direct_args_v1(args, "--hir-shard={spec}")
+    val raw_code: i64 = match environment_variant_policy_handoff_extract_v1(direct_args):
+        case Ok(opened):
+            cli_native_build_with_environment_variant_policy_v1(
+                opened.user_args, opened.handoff.collection)
+        case Err(failure):
+            val reason = environment_variant_policy_handoff_owner_error_label_v1(failure)
+            eprint("[file-worker] direct unit rejected internal policy handoff: {reason}")
+            1
+    val persistent_rc = native_mir_fork_persistent_exit_code_v1()
+    native_mir_fork_set_persistent_worker_v1(false)
+    val code: i64 = if persistent_rc >= 0: persistent_rc else: raw_code
+
+    build_session_end_reset_globals_v1()
+    hir_cache_ir_shm_memo_reset_v1()
+    mir_shard_hir_residency_reset_v1()
+    native_mir_fork_env_memo_reset_v1()
+
+    native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", old_mir_owner)
+    native_build_env_restore_v1("SIMPLE_MIR_SHARD_QUEUE", old_mir_queue)
+    native_build_env_restore_v1("SIMPLE_MIR_SHARD", old_mir_shard)
+    native_build_env_restore_v1("SIMPLE_HIR_SHARD_CLAIM_LIMIT", old_hir_limit)
+    native_build_env_restore_v1("SIMPLE_HIR_SHARD_OWNER", old_hir_owner)
+    native_build_env_restore_v1("SIMPLE_HIR_SHARD_QUEUE", old_hir_queue)
+    native_build_env_restore_v1(NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1, old_tldr_root)
+    native_build_env_restore_v1(NATIVE_FILE_WORKER_UNIT_ENV_V1, old_unit)
+    native_build_env_restore_v1("SIMPLE_RC_RAW_GRAPH", old_rc_raw_graph)
+    native_build_env_restore_v1("SIMPLE_NATIVE_FILE_WORKERS", old_file_workers)
+    code
+
+# Direct CompileInvoker for `--file-worker=i/n`: runs the initial compile unit
+# directly in-process (eliminating the 2N+1 wrapper hop), short-circuits drained
+# queues without spawning, and falls back to bounded child reclaim on subsequent
+# rounds when multi-round unclaimed work remains.
+# reason: direct unit invoker struct carries CLI binary path, queue paths, batch cap, and mode tag
+@allow(primitive_api)
+pub struct NativeFileUnitDirectInvokerV1:
+    simple_bin: text
+    args: [text]
+    spec: text
+    hir_queue: text
+    mir_queue: text
+    batch: i64
+    mode: text
+    single_round_closure: bool
+    subprocess_fallback: fn(text, text) -> i64
+
+impl CompileInvoker for NativeFileUnitDirectInvokerV1:
+    fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        val resolved_mode = native_file_unit_direct_mode_v1(self.mode)
+        if resolved_mode != "off" and native_file_unit_direct_ledger_drained_v1(self.hir_queue):
+            if native_file_unit_direct_publish_drained_v1(self.hir_queue, hir_owner):
+                return 0
+        val round_idx = native_file_unit_owner_round_v1(hir_owner)
+        if native_file_unit_direct_should_run_inproc_for_closure_v1(resolved_mode, round_idx, self.single_round_closure):
+            return native_file_unit_direct_execute_inproc_v1(
+                self.args, self.spec, self.hir_queue, self.mir_queue,
+                self.batch, hir_owner, mir_owner)
+        val fallback = self.subprocess_fallback
+        fallback(hir_owner, mir_owner)
+
+export NATIVE_FILE_WORKER_DIRECT_UNIT_ENV_V1, NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1
+export native_file_unit_direct_mode_v1, native_file_unit_direct_effective_units_v1
+export native_file_unit_direct_single_round_closure_v1, native_file_unit_owner_round_v1
+export native_file_unit_direct_should_run_inproc_for_closure_v1
+export native_file_unit_direct_should_run_inproc_v1, native_file_unit_direct_args_v1
+export native_file_unit_direct_ledger_drained_v1, native_file_unit_direct_publish_drained_v1
+export native_file_unit_direct_execute_inproc_v1, NativeFileUnitDirectInvokerV1

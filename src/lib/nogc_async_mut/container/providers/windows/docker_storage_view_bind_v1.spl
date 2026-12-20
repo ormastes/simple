@@ -1,0 +1,139 @@
+# Windows Docker storage_view_v1 binding (Lane D).
+# Binds a per-container StorageViewV1 writable upper directory under
+# policy.workspace_root into a Windows process-isolated Docker container,
+# commits guest writes into the immutable store on stop, and tears down
+# view + container root with zero residue.
+
+use std.nogc_async_mut.container.providers.windows.docker_contract_v1.{
+    WindowsDockerMountV1, windows_docker_mount_path_v1}
+use std.nogc_sync_mut.storage.storage_view_v1.{
+    StorageViewV1, ViewBytesV1}
+use std.nogc_sync_mut.storage.immutable_store_v1.{
+    StoreGenerationV1, immutable_store_v1_root_head}
+use std.nogc_sync_mut.container.view_share_v1.{
+    ShareCountV1, container_system32_v1, container_view_create_v1,
+    container_view_stop_v1, container_view_remove_v1, container_view_residue_v1,
+    container_view_root_name_v1}
+use std.nogc_sync_mut.sosix.fs_v1.{
+    is_dir, file_exists, dir_is_real_no_follow, sosix_fs_host_os}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+pub struct WindowsDockerBoundViewConfigV1:
+    store: text
+    view_root: text
+    container_id: text
+    base_root: text
+    quota: ViewBytesV1
+    guest_mount_dir: text
+
+pub struct WindowsDockerBoundViewHandleV1:
+    view: StorageViewV1
+    container_id: text
+    view_dir: text
+    host_bind_dir: text
+    guest_mount_dir: text
+
+pub struct WindowsDockerBoundViewCleanV1:
+    container_id: text
+    view_dir: text
+    residue: ShareCountV1
+
+fn _normalize_windows_path_v1(path: text) -> text:
+    path.replace("/", "\\")
+
+fn _grant_container_user_upper_write_v1(upper_dir: text) -> text:
+    if sosix_fs_host_os() != "windows":
+        return "docker-bound-view-windows-host-required"
+    if not is_dir(upper_dir) or not dir_is_real_no_follow(upper_dir):
+        return "docker-bound-view-upper-not-real-dir"
+    val system32 = container_system32_v1()
+    if system32 == "":
+        return "docker-bound-view-system-root-unavailable"
+    val icacls = system32 + "\\icacls.exe"
+    if not file_exists(icacls):
+        return "docker-bound-view-icacls-missing"
+    # Grant Modify (OI)(CI)M to BUILTIN\Users (*S-1-5-32-545) ONLY on this
+    # per-container upper directory so ContainerUser under --isolation=process
+    # can write inside the bind mount without touching any parent directory.
+    val ran = process_run(icacls, [upper_dir, "/grant", "*S-1-5-32-545:(OI)(CI)M"])
+    if ran.2 != 0:
+        return "docker-bound-view-acl-grant-failed:" + ran.1.trim()
+    ""
+
+pub fn windows_docker_bound_view_prepare_v1(config: WindowsDockerBoundViewConfigV1) -> Result<WindowsDockerBoundViewHandleV1, text>:
+    if config.store == "" or not is_dir(config.store):
+        return Err("docker-bound-view-store-missing")
+    if config.container_id == "":
+        return Err("docker-bound-view-container-id-invalid")
+    if config.view_root.byte_len() <= 3 or not windows_docker_mount_path_v1(config.view_root):
+        return Err("docker-bound-view-root-invalid")
+    if is_dir(config.view_root) and not dir_is_real_no_follow(config.view_root):
+        return Err("docker-bound-view-root-not-real-dir")
+    if config.guest_mount_dir.byte_len() <= 3 or not windows_docker_mount_path_v1(config.guest_mount_dir):
+        return Err("docker-bound-view-guest-mount-invalid")
+
+    val created = container_view_create_v1(config.store, config.view_root, config.container_id, config.base_root, config.quota)
+    if created.status != "ok":
+        return Err("docker-bound-view-create-failed:" + created.reason)
+
+    val view = created.view
+    val view_dir = _normalize_windows_path_v1(view.view_root + "/" + view.view_id)
+    val host_bind_dir = _normalize_windows_path_v1(view.view_root + "/" + view.view_id + "/upper")
+    val expected_prefix = config.view_root + "\\"
+
+    if not host_bind_dir.starts_with(expected_prefix) or not windows_docker_mount_path_v1(host_bind_dir):
+        val _ = container_view_remove_v1(view)
+        return Err("docker-bound-view-bind-path-invalid")
+    if not is_dir(host_bind_dir) or not dir_is_real_no_follow(host_bind_dir):
+        val _ = container_view_remove_v1(view)
+        return Err("docker-bound-view-upper-not-real-dir")
+
+    val acl_err = _grant_container_user_upper_write_v1(host_bind_dir)
+    if acl_err != "":
+        val _ = container_view_remove_v1(view)
+        return Err(acl_err)
+
+    Ok(WindowsDockerBoundViewHandleV1(
+        view: view,
+        container_id: config.container_id,
+        view_dir: view_dir,
+        host_bind_dir: host_bind_dir,
+        guest_mount_dir: config.guest_mount_dir
+    ))
+
+pub fn windows_docker_bound_view_mount_v1(handle: WindowsDockerBoundViewHandleV1) -> WindowsDockerMountV1:
+    WindowsDockerMountV1(
+        host_root: handle.host_bind_dir,
+        guest_root: handle.guest_mount_dir,
+        read_only: false
+    )
+
+pub fn windows_docker_bound_view_save_on_stop_v1(handle: WindowsDockerBoundViewHandleV1) -> Result<StoreGenerationV1, text>:
+    if handle.container_id == "" or handle.container_id != handle.view.view_id:
+        return Err("docker-bound-view-identity-mismatch")
+    if not is_dir(handle.host_bind_dir) or not dir_is_real_no_follow(handle.host_bind_dir):
+        return Err("docker-bound-view-upper-missing")
+    val stopped = container_view_stop_v1(handle.view)
+    if stopped.status != "ok":
+        return Err("docker-bound-view-save-failed:" + stopped.reason)
+    Ok(stopped.generation)
+
+pub fn windows_docker_bound_view_destroy_v1(handle: WindowsDockerBoundViewHandleV1) -> Result<WindowsDockerBoundViewCleanV1, text>:
+    if handle.container_id == "" or handle.container_id != handle.view.view_id:
+        return Err("docker-bound-view-identity-mismatch")
+    val removed = container_view_remove_v1(handle.view)
+    if removed.status != "ok":
+        return Err("docker-bound-view-remove-failed:" + removed.reason)
+    if is_dir(handle.view_dir) or file_exists(handle.view_dir):
+        return Err("docker-bound-view-dir-still-exists")
+    val residue = container_view_residue_v1(handle.view)
+    if residue.value != 0:
+        return Err("docker-bound-view-residue-remains")
+    val root_head = immutable_store_v1_root_head(handle.view.store, container_view_root_name_v1(handle.container_id))
+    if root_head.status != "missing":
+        return Err("docker-bound-view-root-not-retired")
+    Ok(WindowsDockerBoundViewCleanV1(
+        container_id: handle.container_id,
+        view_dir: handle.view_dir,
+        residue: residue
+    ))

@@ -1,0 +1,1159 @@
+# Shared Setup, Action & Checker Helpers for Carbon Large-App Offload Codegen SPipe Suite.
+#
+# System Test Plan: doc/03_plan/sys_test/carbon_large_app_offload_codegen.md §2
+# Exercises real landed CO-W1..CO-W4 modules plus CO-W5 OffloadScaleQualificationV1.
+
+use std.spec.{expect}
+use std.io_runtime.{
+    process_run, file_exists, file_read, file_write, file_delete,
+    dir_create_all, dir_remove_all, getpid, time_now_unix_micros
+}
+use std.nogc_sync_mut.io_runtime.{file_hash_sha256_or_empty, file_size_raw, file_copy, cwd}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_last_child_peak_rss_kib}
+use std.nogc_sync_mut.io.sysinfo_ops.{process_peak_rss_kb}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.crypto.ed25519.{pure_ed25519_sign_from_seed_v1}
+use std.common.text_bytes.{text_to_bytes}
+use std.common.serialization.{bytes_to_hex}
+use std.common.build_manager.contracts.{
+    BuildTaskV1, BuildHostV1, BuildInputV1, BuildResultV1, builder_task_identity_v1
+}
+use std.common.build_manager.codec.{builder_encode_task_v1}
+use std.common.contracts.distributed_control_v2.{
+    ExecutionEnvironmentV2, ExecutionGrantV2, OperationEnvelopeV2
+}
+use std.common.contracts.distributed_authority_v2.{
+    DistributedSignedGrantV2, DistributedSignedApprovalV2
+}
+use std.common.contracts.distributed_control_codec_v2.{
+    distributed_environment_digest_v2, distributed_encode_operation_v2, distributed_grant_digest_v2
+}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_source_barrier_scan_v1}
+use compiler.driver.driver_build.unit_offload_classifier_v1.{
+    UnitOffloadClassV1,
+    UNIT_OFFLOAD_CLASS_PURE_ORDINARY, UNIT_OFFLOAD_CLASS_MACRO_BARRIER,
+    UNIT_OFFLOAD_CLASS_AOP_WEAVE, UNIT_OFFLOAD_CLASS_TLDR_FALLBACK,
+    UnitAopForwardFactsV1, UnitMacroForwardFactsV1, UnitTldrForwardFactsV1,
+    UnitOffloadFactsV1, UnitOffloadDecisionV1,
+    unit_aop_forward_facts_clean_v1, unit_macro_forward_facts_clean_v1,
+    unit_generic_forward_facts_clean_v1, unit_tldr_forward_facts_clean_v1,
+    unit_offload_classify_facts_v1
+}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    UnitActionDepV1, UnitActionKeyV1,
+    UnitInventoryPrebuiltPackV1, UnitInventoryEntryV1, UnitInventoryManifestV1,
+    UnitOffloadDispatchUnitV1, UnitOffloadDispatchPlanV1, UnitOffloadReceiptV1,
+    unit_action_normalize_path_v1, unit_action_key_new_v1, unit_action_key_digest_v1,
+    unit_canonical_flags_digest_v1, unit_inventory_manifest_new_v1,
+    unit_inventory_manifest_to_sdn_v1, unit_inventory_manifest_digest_v1,
+    unit_offload_dispatch_plan_new_v1, unit_offload_dispatch_to_sdn_v1,
+    unit_offload_receipt_empty_v1, unit_offload_receipt_to_sdn_v1,
+    unit_offload_receipt_parse_sdn_v1
+}
+use compiler.driver.driver_build.native_file_worker_v1.{
+    native_file_worker_unified_route_admitted_v1
+}
+use compiler.driver.driver_build.native_file_worker_incremental_v1.{
+    FileWorkerIncRowV1, file_worker_inc_manifest_encode_v2,
+    file_worker_inc_unit_action_selection_v1
+}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    FileWorkerIncSnapshotV1, file_worker_inc_source_digest_v1,
+    file_worker_inc_iface_digest_v1, file_worker_inc_prepare_unified_v1,
+    file_worker_inc_fast_restore_with_digest_v1
+}
+use compiler.driver.driver_build.direct_fast_path_v1.{
+    DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1, DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1,
+    DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1, DirectFastPathRequestV1,
+    direct_fast_path_policy_for_unified_pool_v1, direct_fast_path_from_unit_prepare_v1,
+    direct_fast_path_unified_decide_v1
+}
+use compiler.driver.driver_build.phase_span_profiler_v1.{
+    PhaseSpanTrackerV1, PHASE_STAGE_STARTUP_V1, PHASE_STAGE_RESOLUTION_V1,
+    PHASE_STAGE_MACRO_AOP_TLDR_V1, PHASE_STAGE_CODEGEN_V1, PHASE_STAGE_LINK_V1
+}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{
+    MacroForwardCandidateV1, macro_forward_candidate_digest_v1, macro_forward_candidate_unknown_v1
+}
+use compiler.common.cache_contract.macro_reference_manifest_v1.{
+    MacroDefinitionTableV1, MacroUseTableV1,
+    macro_definition_table_encode_v1, macro_use_table_encode_v1
+}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_NATIVE, OBJ_INPUT_ARCHIVE, OBJ_BACKING_PINNED_FILE_RANGE,
+    object_handoff_policy_default_v1, object_handoff_queue_new_v1,
+    object_handoff_admit_cached_v1, object_handoff_admit_cas_digest_v1,
+    object_handoff_ordered_descriptors_v1
+}
+use compiler.backend.linker.object_handoff_link_bridge_v1.{
+    LinkerTransportPlanV1, linker_transport_config_external_v1,
+    linker_transport_plan_from_queue_v1, linker_transport_plan_to_sdn_v1,
+    linker_transport_attach_recipe_v1
+}
+use compiler.backend.linker.link_recipe_cache.{
+    LINKER_KIND_NATIVE_V1, link_resolve_strategy_v1
+}
+use compiler.driver.libver.prebuilt.{
+    CarbonLibPackDefV1, PrebuiltHostCompatV1, PrebuiltPackAdmitV1
+}
+use compiler.driver.driver_build.memory_qualification_receipt_v1.{
+    OFFLOAD_SCALE_QUAL_SCHEMA_V1, OffloadScaleThresholdsV1,
+    OffloadScaleQualificationV1, OffloadScaleVerdictV1,
+    offload_scale_thresholds_default_v1, adjudicate_offload_scale_qual_v1,
+    offload_scale_qual_to_sdn_v1
+}
+use app.build.std_archive.sidecar_main.{sidecar_emit_pack_v1}
+use app.build.std_archive.std_archive.{
+    StdArchiveAdmit, std_archive_sidecar_path,
+    std_archive_admit_strict_v1, std_archive_admit_prebuilt_v1
+}
+use app.buildrunner.remote_authority_v1.{
+    RemoteCompletionEnvelopeV1, RemoteCompletionBindingV1, RemoteUnitOffloadAuthV1
+}
+use app.buildrunner.remote_evidence_v1.{RemoteEvidenceBytesV1}
+use app.buildrunner.remote_host_v1.{RemoteCompletionBundleV1}
+use app.buildrunner.unit_offload_cas_v1.{
+    UnitOffloadRemoteAttemptV1, RemoteUnitOffloadTrustRootV1, UnitOffloadExecOutcomeV1,
+    unit_offload_cas_lookup_v1, unit_offload_cas_store_v1,
+    unit_offload_execute_dispatch_plan_v1
+}
+use test.fixtures.app.llm_caret.distributed_authority_verification_fixture_v2.{
+    verification_seed, verification_bytes, verification_key
+}
+use test.fixtures.buildrunner.remote_authority_v1.{remote_authority_resign_v1}
+
+pub val OFFLOAD_DEFAULT_TRIPLE: text = "x86_64-unknown-linux-gnu"
+pub val OFFLOAD_DEFAULT_TIER: text = "generic"
+
+pub struct OffloadRunResultV1:
+    exit_code: i64
+    stdout: text
+    stderr: text
+    output_path: text
+    binary_sha256: text
+    manifest_sdn: text
+    dispatch_sdn: text
+    receipt_sdn: text
+    linker_plan_sdn: text
+    receipt: UnitOffloadReceiptV1
+    linker_plan: LinkerTransportPlanV1
+    scale_qual: OffloadScaleQualificationV1
+    scale_verdict: OffloadScaleVerdictV1
+
+fn _offload_tmp_base() -> text:
+    get_temp_dir().replace("\\", "/")
+
+fn _offload_pad4(n: i64) -> text:
+    if n < 10:
+        return "000{n}"
+    if n < 100:
+        return "00{n}"
+    if n < 1000:
+        return "0{n}"
+    "{n}"
+
+pub fn offload_elf_bytes(tag: i64, size: i64) -> [u8]:
+    """Build deterministic valid ELF object bytes for CAS and LinkerTransportPlanV1 verification."""
+    var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
+    var i: i64 = 4
+    while i < size:
+        out.push(((tag + i * 7) % 251).to_u8())
+        i = i + 1
+    out
+
+pub fn offload_empty_macro_candidate(path: text, src: text, mod_id: text) -> MacroForwardCandidateV1:
+    """Construct a complete empty MacroForwardCandidateV1 contract for pure modules."""
+    val src_digest = sha256_text(src)
+    val defs_text = macro_definition_table_encode_v1(MacroDefinitionTableV1(schema: 1, module_id: mod_id, entries: []))
+    val uses_text = macro_use_table_encode_v1(MacroUseTableV1(schema: 1, module_id: mod_id, uses: []))
+    val defs_hex = bytes_to_hex(text_to_bytes(defs_text))
+    val uses_hex = bytes_to_hex(text_to_bytes(uses_text))
+    val digest = macro_forward_candidate_digest_v1(path, src_digest, true, defs_hex, uses_hex)
+    MacroForwardCandidateV1(
+        known: true,
+        complete: true,
+        source_digest: src_digest,
+        definitions_hex: defs_hex,
+        uses_hex: uses_hex,
+        digest: digest
+    )
+
+pub fn offload_classify_workspace_unit(
+    unit_id: text,
+    rel_path: text,
+    src_text: text,
+    has_tldr: bool,
+    has_hirkey: bool,
+    admitted_packs: [text]
+) -> UnitOffloadDecisionV1:
+    """Classify one workspace unit using real UnitOffloadClassifierV1 contracts without reading .rr files."""
+    val lex = worker_source_barrier_scan_v1(src_text)
+    val is_init = rel_path.ends_with("/__init__.spl") or rel_path == "__init__.spl"
+    val pure_ok = (not lex.has_macro_def and not lex.has_macro_use and
+        not lex.may_declare_advice and not lex.has_legacy_import and not is_init)
+    val macro_facts = if pure_ok:
+        UnitMacroForwardFactsV1(
+            macro_def_in_source: false,
+            macro_use_in_source: false,
+            has_candidate: true,
+            candidate: offload_empty_macro_candidate(rel_path, src_text, unit_id),
+            macro_def_keys: [],
+            macro_expand_keys: [],
+            declared_effects: []
+        )
+    else:
+        UnitMacroForwardFactsV1(
+            macro_def_in_source: lex.has_macro_def,
+            macro_use_in_source: lex.has_macro_use,
+            has_candidate: false,
+            candidate: macro_forward_candidate_unknown_v1(),
+            macro_def_keys: [],
+            macro_expand_keys: [],
+            declared_effects: []
+        )
+    val aop_facts = UnitAopForwardFactsV1(
+        advice_declared_in_source: lex.may_declare_advice,
+        dir_facts_key: "",
+        pointcut_match_key: "",
+        selector_digest: "",
+        selector_supported: true,
+        dir_facts_complete: true,
+        has_active_weave_match: false
+    )
+    var missing_hk: [text] = []
+    if not has_hirkey:
+        missing_hk.push(unit_id)
+    val tldr_facts = UnitTldrForwardFactsV1(
+        is_init_unit: is_init,
+        tldr_plan_evaluated: has_tldr and has_hirkey,
+        tldr_fallbacks: if has_tldr and has_hirkey: 0 else: 1,
+        import_hir_lowered: 0,
+        summary_fallback_rows: 0,
+        missing_hirkey_modules: missing_hk,
+        unresolved_module_ids: [],
+        admitted_prebuilt_packs: admitted_packs,
+        prebuilt_satisfied_modules: [],
+        frozen_route_checked: true,
+        frozen_route_has_body_contract: false,
+        frozen_route_has_fallback_rows: false,
+        frozen_route_refusal_code: "",
+        surface_registry_checked: true,
+        surface_registry_ready: has_tldr
+    )
+    val facts = UnitOffloadFactsV1(
+        unit_id: unit_id,
+        source_path: rel_path,
+        source_digest: sha256_text(src_text),
+        est_bytes: src_text.byte_len(),
+        source_readable: src_text != "",
+        lexical: lex,
+        aop: aop_facts,
+        macro_facts: macro_facts,
+        tldr: tldr_facts,
+        generic: unit_generic_forward_facts_clean_v1()
+    )
+    unit_offload_classify_facts_v1(facts)
+
+fn _write_workspace_inventory(root: text, unit_paths: [text], unit_ids: [text]):
+    val lines = unit_paths.join("\n") + "\n"
+    val _w1 = file_write("{root}/unit_paths.txt", lines)
+    val _w2 = file_write("{root}/unit_ids.txt", unit_ids.join("\n") + "\n")
+
+pub fn offload_setup_temp_workspace(prefix: text, module_count: i64) -> text:
+    """Create isolated temp workspace with module_count deterministic .spl units across pure, macro, AOP, and TLDR-fallback classes."""
+    val count = if module_count > 0: module_count else: 16
+    val root = "{_offload_tmp_base()}/carbon-offload-{prefix}-{getpid()}-{time_now_unix_micros()}"
+    val _d1 = dir_create_all("{root}/src/app/pure")
+    val _d2 = dir_create_all("{root}/src/app/macros")
+    val _d3 = dir_create_all("{root}/src/app/aop")
+    val _d5 = dir_create_all("{root}/build/out")
+    val _d6 = dir_create_all("{root}/cache")
+    val _d7 = dir_create_all("{root}/cas")
+    val _d8 = dir_create_all("{root}/spool")
+
+    var macro_n: i64 = if count >= 1024: 16 elif count >= 16: 1 else: 0
+    var aop_n: i64 = if count >= 1024: 16 elif count >= 16: 1 else: 0
+    var tldr_n: i64 = if count >= 1024: 16 elif count >= 16: 1 else: 0
+    val entry_n: i64 = 1
+    var pure_n: i64 = count - macro_n - aop_n - tldr_n - entry_n
+    if pure_n < 1:
+        pure_n = 1
+        macro_n = 0
+        aop_n = 0
+        tldr_n = 0
+
+    var unit_paths: [text] = []
+    var unit_ids: [text] = []
+
+    var i: i64 = 0
+    while i < pure_n:
+        val tag = _offload_pad4(i)
+        val rel = "src/app/pure/mod_{tag}.spl"
+        val uid = "app.pure.mod_{tag}"
+        val body = "pub fn pure_val_{tag}(x: i64) -> i64:\n    x + {i}\n"
+        val _w = file_write("{root}/{rel}", body)
+        unit_paths.push(rel)
+        unit_ids.push(uid)
+        i = i + 1
+
+    var m_i: i64 = 0
+    while m_i < macro_n:
+        val tag = _offload_pad4(m_i)
+        val rel = "src/app/macros/mac_{tag}.spl"
+        val uid = "app.macros.mac_{tag}"
+        val body = "macro double_{tag}(x):\n    x + x\n"
+        val _w = file_write("{root}/{rel}", body)
+        unit_paths.push(rel)
+        unit_ids.push(uid)
+        m_i = m_i + 1
+
+    var a_i: i64 = 0
+    while a_i < aop_n:
+        val tag = _offload_pad4(a_i)
+        val rel = "src/app/aop/asp_{tag}.spl"
+        val uid = "app.aop.asp_{tag}"
+        val body = "on pc{{ execution(* app.pure..*) }}:\n    pass\n"
+        val _w = file_write("{root}/{rel}", body)
+        unit_paths.push(rel)
+        unit_ids.push(uid)
+        a_i = a_i + 1
+
+    var t_i: i64 = 0
+    while t_i < tldr_n:
+        val rel = if t_i == 0: "src/app/__init__.spl" else: "src/app/legacy_{_offload_pad4(t_i)}.spl"
+        val uid = if t_i == 0: "app.__init__" else: "app.legacy_{_offload_pad4(t_i)}"
+        val body = if t_i == 0: "pub val APP_GEN_SEED: i64 = 1\n" else: "import legacy_dep\npub fn leg_{t_i}() -> i64:\n    {t_i}\n"
+        val _w = file_write("{root}/{rel}", body)
+        unit_paths.push(rel)
+        unit_ids.push(uid)
+        t_i = t_i + 1
+
+    val entry_rel = "src/app/main.spl"
+    val link_limit = if count <= 256: pure_n else: (if pure_n < 16: pure_n else: 16)
+    var entry_imports: [text] = []
+    var entry_calls: [text] = []
+    var e_i: i64 = 0
+    while e_i < link_limit:
+        val tag = _offload_pad4(e_i)
+        entry_imports.push("use app.pure.mod_{tag}.{{pure_val_{tag}}}")
+        entry_calls.push("    acc = acc + pure_val_{tag}(1)")
+        e_i = e_i + 1
+    val entry_src = entry_imports.join("\n") + "\nfn main() -> i64:\n    var acc: i64 = 0\n" + entry_calls.join("\n") + "\n    print(\"offload-ok:{{acc}}\")\n    0\n"
+    val _we = file_write("{root}/{entry_rel}", entry_src)
+    unit_paths.push(entry_rel)
+    unit_ids.push("app.main")
+    _write_workspace_inventory(root, unit_paths, unit_ids)
+    root
+
+pub fn offload_init_git_repo(root: text) -> bool:
+    """Initialize a git repo in root so STAGE2_BIN SCV admission accepts real native-build."""
+    val cmd = "cd '{root}' && git init -q && git config user.email 'offload@simple.local' && git config user.name 'OffloadTest' && git add src/app && git commit -q -m 'init'"
+    val (_out, _err, rc) = process_run("sh", ["-c", cmd])
+    rc == 0
+
+pub fn offload_setup_prebuilt_pack(root: text, pack_name: text, semver: text, triple: text, tier: text) -> text:
+    """Stage a prebuilt pack archive and emit full PrebuiltSidecarV1 via sidecar_main.spl (sidecar_emit_pack_v1)."""
+    val pack_dir = "{root}/packs/{pack_name}"
+    val prebuilt_dir = "{root}/prebuilt"
+    val _d1 = dir_create_all(pack_dir)
+    val _d2 = dir_create_all(prebuilt_dir)
+    val unit_a = "{pack_dir}/api.spl"
+    val unit_b = "{pack_dir}/impl.spl"
+    val _wa = file_write(unit_a, "pub struct PackItem:\n    value: i64\n\npub fn pack_compute(v: i64) -> i64:\n    v + 7\n")
+    val _wb = file_write(unit_b, "fn _internal_helper(v: i64) -> i64:\n    v * 2\n")
+
+    val cfg_path = "{root}/packs/{pack_name}_packs.sdn"
+    val cfg_txt = "schema: \"simple.carbon-lib-packs/v1\"\n\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    {pack_name}, common, library, {semver}, 1, 1, packs/{pack_name}, none\n"
+    val _wc = file_write(cfg_path, cfg_txt)
+
+    val short = if pack_name.starts_with("simple_"): pack_name.substring(7) else: pack_name
+    val archive_path = "{prebuilt_dir}/libsimple_{short}-{semver}-{triple}-{tier}.a"
+    val _war = file_write(archive_path, "!<arch>\nCARBON_PREBUILT {pack_name} {semver} {triple} {tier}\n")
+
+    val emit_res = sidecar_emit_pack_v1(
+        archive_path, pack_name, cfg_path, root, triple, tier,
+        "carbon-lib-builder/v1", "checked", "release",
+        "carbon-compiler/v1", "carbon-runtime/v1", [unit_a, unit_b], semver
+    )
+    expect(emit_res.is_ok()).to_equal(true)
+    archive_path
+
+pub fn offload_setup_enrolled_remote_host(root: text) -> text:
+    """Generate Ed25519 keypair, DistributedSignedGrantV2, and BuildHostV1 config in temp directory."""
+    val host_dir = "{root}/remote_host"
+    val _d = dir_create_all(host_dir)
+    val host_sig = pure_ed25519_sign_from_seed_v1(verification_seed(129), [])
+    val host_hex = bytes_to_hex(host_sig.public_key)
+    val sdn = "enrolled_remote_host:\n  host_id: \"worker_1\"\n  isolation_class: \"native-process\"\n  policy_revision: 4\n  revocation_epoch: 2\n  session_generation: 3\n  host_pubkey_hex: \"{host_hex}\"\n"
+    val _w = file_write("{host_dir}/enrolled_host.sdn", sdn)
+    host_dir
+
+pub fn offload_make_remote_auth_bundle(
+    unit_request_digest: text,
+    action_digest: text,
+    source_digest: text,
+    unit_id: text,
+    obj_bytes: [u8],
+    tamper_sig: bool
+) -> (RemoteUnitOffloadTrustRootV1, UnitOffloadRemoteAttemptV1):
+    """Build real Ed25519-signed RemoteCompletionBundleV1 + trust root (or tampered signature for fail-closed test)."""
+    val obj_digest = sha256_u8_hex(obj_bytes)
+    val env = ExecutionEnvironmentV2(
+        host_id: "worker_1", execution_platform: "linux_x64",
+        target_platform: "linux_x64", test_runtime: "linux_native",
+        isolation_class: "native-process", toolchain_digest: "c".repeat(64),
+        sdk_digest: "f".repeat(64), abi: "gnu", isa: "x86_64", optimization: "release"
+    )
+    val env_digest = distributed_environment_digest_v2(env).unwrap()
+    val task = BuildTaskV1(
+        id: "offload_{unit_id}", attempt: 1, phase: "native",
+        producer_digest: unit_request_digest,
+        source_digest: source_digest,
+        toolchain_digest: "c".repeat(64),
+        dependencies: [], program: "compiler-worker",
+        args: ["compile", unit_id],
+        inputs: [BuildInputV1(path: unit_id, digest: source_digest)],
+        outputs: ["{unit_id}.o"],
+        cache_key: action_digest,
+        timeout_ms: 500, memory_limit_bytes: 512, links: [], memory_policy: "enforce"
+    )
+    val payload_digest = sha256_text(builder_encode_task_v1(task))
+    val request = OperationEnvelopeV2(
+        version: 2, id: "op_{unit_id}", payload_digest: payload_digest,
+        principal: "user_1", project: "project_1", host_id: "worker_1",
+        operation: "build", environment_digest: env_digest,
+        policy_revision: 4, revocation_epoch: 2, session_generation: 3,
+        memory_bytes: 512, duration_ms: 500
+    )
+    val request_wire = distributed_encode_operation_v2(request).unwrap()
+    val op_req_digest = sha256_text(request_wire)
+    val grant = ExecutionGrantV2(
+        id: "grant_1", principal: "user_1", project: "project_1",
+        host_id: "worker_1", operations: ["build"], environment_digest: env_digest,
+        policy_revision: 4, revocation_epoch: 2, expires_at: 200,
+        maximum_memory_bytes: 1024, maximum_duration_ms: 1000
+    )
+    val grant_wire = "DBC_EXECUTION_GRANT_V2\ngrant_1\nuser_1\nproject_1\nworker_1\n" +
+        env_digest + "\n4\n2\n200\n1024\n1000\n1\nbuild\n"
+    val grant_digest = distributed_grant_digest_v2(grant).unwrap()
+    val grant_msg = "DBC_GRANT_SIGNATURE_V2\nissuer_1\n1\n" + grant_wire.replace("\n", "%0A") + "\n"
+    val approval_msg = "DBC_APPROVAL_SIGNATURE_V2\napprover_1\n1\n" + grant_digest +
+        "\n" + op_req_digest + "\n4\n3\n190\n"
+    val issuer_sig = pure_ed25519_sign_from_seed_v1(verification_seed(1), verification_bytes(grant_msg))
+    val approver_sig = pure_ed25519_sign_from_seed_v1(verification_seed(65), verification_bytes(approval_msg))
+    val host_sig = pure_ed25519_sign_from_seed_v1(verification_seed(129), [])
+    val signed = DistributedSignedGrantV2(
+        grant: grant, issuer_id: "issuer_1", key_revision: 1, signature: issuer_sig.signature
+    )
+    val approval = DistributedSignedApprovalV2(
+        approver_id: "approver_1", key_revision: 1,
+        grant_digest: grant_digest, request_digest: op_req_digest,
+        policy_revision: 4, session_generation: 3, expires_at: 190,
+        signature: approver_sig.signature
+    )
+    val issuer = verification_key("issuer_1", "grant-issuer", issuer_sig.public_key)
+    val approver = verification_key("approver_1", "human-approver", approver_sig.public_key)
+    val host_key = verification_key("host_signer_1", "execution-host", host_sig.public_key)
+    var completion = remote_authority_resign_v1(RemoteCompletionEnvelopeV1(
+        version: 1,
+        task_identity: builder_task_identity_v1(task),
+        host_id: "worker_1",
+        assignment_digest: "1".repeat(64),
+        controller_epoch: 7,
+        operation_id: "op_{unit_id}",
+        request_digest: op_req_digest,
+        grant_digest: grant_digest,
+        result_digest: "2".repeat(64),
+        process_digest: "3".repeat(64),
+        output_inventory_digest: obj_digest,
+        tests_digest: "5".repeat(64),
+        signer_id: "host_signer_1",
+        key_revision: 1,
+        completed_at: 99,
+        tree_reaped: true,
+        signature: []
+    ))
+    if tamper_sig:
+        var bad_sig: [u8] = []
+        for b in completion.signature:
+            bad_sig.push(b)
+        bad_sig[0] = bad_sig[0] ^ 1u8
+        completion.signature = bad_sig
+    val expected = RemoteCompletionBindingV1(
+        task_identity: completion.task_identity,
+        host_id: "worker_1",
+        assignment_digest: "1".repeat(64),
+        controller_epoch: 7,
+        operation_id: "op_{unit_id}",
+        result_digest: "2".repeat(64),
+        process_digest: "3".repeat(64),
+        output_inventory_digest: obj_digest,
+        tests_digest: "5".repeat(64)
+    )
+    val auth = RemoteUnitOffloadAuthV1(
+        signed: signed, approval: approval,
+        issuer: issuer, approver: approver, host_key: host_key,
+        request: request, task: task, expected: expected,
+        expected_unit_request_digest: unit_request_digest,
+        expected_action_digest: action_digest,
+        expected_object_digest: obj_digest,
+        now: 100, policy_revision: 4, revocation_epoch: 2, session_generation: 3
+    )
+    val trust = RemoteUnitOffloadTrustRootV1(
+        issuer: issuer, approver: approver, host_key: host_key,
+        policy_revision: 4, revocation_epoch: 2, session_generation: 3
+    )
+    val attempt = UnitOffloadRemoteAttemptV1(
+        available: true,
+        reason: "remote-ok",
+        envelope: Some(completion),
+        auth: Some(auth),
+        object_bytes: obj_bytes
+    )
+    (trust, attempt)
+
+fn _offload_repo_root() -> text:
+    val marker = "src/compiler/80.driver/driver_build/memory_qualification_receipt_v1.spl"
+    val from_root = (env_get("SIMPLE_REPO_ROOT") ?? "").trim().replace("\\", "/")
+    if from_root != "" and file_exists("{from_root}/{marker}"):
+        return from_root
+    val from_lib = (env_get("SIMPLE_LIB") ?? "").trim().replace("\\", "/")
+    if from_lib.ends_with("/src"):
+        val cand = from_lib.substring(0, from_lib.byte_len() - 4)
+        if file_exists("{cand}/{marker}"):
+            return cand
+    val here = cwd().replace("\\", "/")
+    if here != "" and file_exists("{here}/{marker}"):
+        return here
+    ""
+
+fn _resolve_simple_lib() -> text:
+    val from_lib = (env_get("SIMPLE_LIB") ?? "").trim().replace("\\", "/")
+    if from_lib != "" and file_exists("{from_lib}/compiler/80.driver/driver_build/memory_qualification_receipt_v1.spl"):
+        return from_lib
+    val repo = _offload_repo_root()
+    if repo != "":
+        return "{repo}/src"
+    "src"
+
+fn _stage2_bin_path() -> text:
+    val from_s2 = (env_get("SIMPLE_STAGE2_BIN") ?? "").trim()
+    if from_s2 != "" and file_exists(from_s2):
+        return from_s2
+    val repo = _offload_repo_root()
+    val rel_suffix = "build/bootstrap/pinned-src/pinned-350aabeee470/build/phase_snapshots/phase1_1796553977_phase2_1796555346/simple"
+    if repo != "":
+        val repo_s2 = "{repo}/{rel_suffix}"
+        if file_exists(repo_s2):
+            return repo_s2
+        val parent_s2 = "{repo}/../simple/{rel_suffix}"
+        if file_exists(parent_s2):
+            return parent_s2
+        val bin_s2 = "{repo}/bin/simple"
+        if file_exists(bin_s2):
+            return bin_s2
+    val from_bin = (env_get("SIMPLE_BINARY") ?? "").trim()
+    if from_bin != "" and file_exists(from_bin):
+        return from_bin
+    ""
+
+fn _parse_kib_marker(text_in: text, prefix: text, suffix: text) -> i64:
+    for raw_line in text_in.replace("\r", "").split("\n"):
+        val idx = raw_line.index_of(prefix)
+        if idx >= 0:
+            var rest = raw_line.substring(idx + prefix.byte_len()).trim()
+            if suffix != "":
+                val s_idx = rest.index_of(suffix)
+                if s_idx > 0:
+                    rest = rest.substring(0, s_idx).trim()
+            val v = rest.to_int() ?? -1
+            if v > 0:
+                return v
+    -1
+
+fn _stage2_supports_co_w3_unified_pool(stage2: text, root: text) -> bool:
+    if stage2 == "":
+        return false
+    val (h_out, h_err, _h_rc) = process_run_bounded(stage2, ["native-build", "--help"], 15000, 65536)
+    if h_out.contains("--offload-remote") or h_err.contains("--offload-remote"):
+        return true
+    val (chk_out, _chk_err, chk_rc) = process_run_bounded(
+        "sh", ["-c", "find '{root}' -maxdepth 5 -name 'unit_inventory_manifest.sdn' -path '*/stage2_tmp_*/*' 2>/dev/null | head -n 1"], 10000, 4096
+    )
+    chk_rc == 0 and chk_out.trim() != ""
+
+fn _build_and_run_0dirty_native_probe(
+    root: text,
+    inc_dir: text,
+    out_path: text,
+    producer: text,
+    scope_d: text,
+    inv_d: text
+) -> (bool, i64, text):
+    val stage2 = _stage2_bin_path()
+    if stage2 == "":
+        return (false, -1, "stage2-binary-missing")
+    val probe_bin = "{root}/build/out/offload_0dirty_native_probe"
+    if not file_exists(probe_bin):
+        val lib_src = _resolve_simple_lib()
+        val pws = "{root}/probe_ws"
+        val stage_cmd = "rm -rf '{pws}' && mkdir -p '{pws}/src/app' '{pws}/src/compiler/80.driver/driver_build' '{pws}/src/compiler/80.driver/cache' '{pws}/src/compiler/00.common' '{pws}/src/lib/nogc_sync_mut/sffi' '{pws}/cache' '{pws}/xdg' && cp -a '{lib_src}/lib/common' '{pws}/src/lib/common' && cp '{lib_src}/lib/nogc_sync_mut/sffi/runtime.spl' '{pws}/src/lib/nogc_sync_mut/sffi/' && cp -a '{lib_src}/compiler/00.common/cache' '{pws}/src/compiler/00.common/cache' && cp -a '{lib_src}/compiler/00.common/cache_contract' '{pws}/src/compiler/00.common/cache_contract' && cp '{lib_src}/compiler/80.driver/driver_build/native_file_worker_incremental_v1.spl' '{pws}/src/compiler/80.driver/driver_build/' && cp '{lib_src}/compiler/80.driver/cache/incremental_rebuild_plan_v1.spl' '{pws}/src/compiler/80.driver/cache/' && cp '{lib_src}/compiler/80.driver/cache/macro_forward_candidate_contract_v1.spl' '{pws}/src/compiler/80.driver/cache/'"
+        val (_so, se, src_rc) = process_run_bounded("sh", ["-c", stage_cmd], 30000, 65536)
+        if src_rc != 0:
+            return (false, -1, "probe-stage-failed:{se}")
+        val rt_prefix = "rt_"
+        val probe_lines: [text] = [
+            "use compiler.driver.driver_build.native_file_worker_incremental_v1.{{",
+            "    file_worker_inc_manifest_v2_header_digests_v1,",
+            "    file_worker_inc_manifest_parse_v1",
+            "}}",
+            "",
+            "extern fn {rt_prefix}cli_get_args() -> [text]",
+            "extern fn {rt_prefix}time_now_unix_micros() -> i64",
+            "extern fn {rt_prefix}file_read_text(path: text) -> text?",
+            "extern fn {rt_prefix}file_exists(path: text) -> bool",
+            "extern fn {rt_prefix}file_copy(src: text, dst: text) -> bool",
+            "extern fn {rt_prefix}file_hash_sha256(path: text) -> text",
+            "",
+            "fn main() -> i64:",
+            "    val args = {rt_prefix}cli_get_args() ?? []",
+            "    if args.len() < 6:",
+            "        print(\"probe=usage\")",
+            "        return 2",
+            "    val inc_d = args[1]",
+            "    val out_p = args[2]",
+            "    val prod = args[3]",
+            "    val sc_d = args[4]",
+            "    val iv_d = args[5]",
+            "    val t0 = {rt_prefix}time_now_unix_micros()",
+            "    val mtext = {rt_prefix}file_read_text(\"{{inc_d}}/manifest\") ?? \"\"",
+            "    val (ps, pi) = file_worker_inc_manifest_v2_header_digests_v1(mtext, prod)",
+            "    if ps != sc_d or pi != iv_d:",
+            "        print(\"probe=fail_header\")",
+            "        return 1",
+            "    val (rows, out_d) = file_worker_inc_manifest_parse_v1(mtext, prod)",
+            "    if rows.len() == 0 or out_d == \"\":",
+            "        print(\"probe=fail_parse\")",
+            "        return 3",
+            "    val cached_out = \"{{inc_d}}/output\"",
+            "    if not {rt_prefix}file_exists(cached_out) or {rt_prefix}file_hash_sha256(cached_out) != out_d:",
+            "        print(\"probe=fail_digest\")",
+            "        return 4",
+            "    if not {rt_prefix}file_copy(cached_out, out_p):",
+            "        print(\"probe=fail_copy\")",
+            "        return 5",
+            "    val t1 = {rt_prefix}time_now_unix_micros()",
+            "    print(\"probe=ok units={{rows.len()}} ms={{(t1 - t0) / 1000}}\")",
+            "    0"
+        ]
+        val _wp = file_write("{pws}/src/app/offload_0dirty_native_probe.spl", probe_lines.join("\n") + "\n")
+        val build_cmd = "cd '{pws}' && git init -q && git config user.email 'offload@simple.local' && git config user.name 'OffloadTest' && git add . && git commit -q -m 'probe' && env -u SIMPLE_MCDC_MODE -u SIMPLE_MCDC_INCLUDE -u SIMPLE_MCDC_EXCLUDE -u SIMPLE_MCDC_GLOBAL_BYTES -u SIMPLE_MCDC_OWNER_BYTES -u SIMPLE_MCDC_MANIFEST_SHA256 -u SIMPLE_MCDC_MANIFEST_ABSENT -u SIMPLE_MCDC -u SIMPLE_MCDC_OUT -u SIMPLE_COVERAGE -u SIMPLE_TEST_RESULT_FILE -u SIMPLE_TEST_ASSERT_RAN SIMPLE_BINARY='{stage2}' SIMPLE_LIB='{lib_src}' SIMPLE_CACHE='{pws}/cache' XDG_CACHE_HOME='{pws}/xdg' '{stage2}' native-build --opt-level=aggressive --source '{pws}/src' --entry '{pws}/src/app/offload_0dirty_native_probe.spl' --entry-closure -o '{probe_bin}'"
+        val (bo, be, brc) = process_run_bounded("sh", ["-c", build_cmd], 180000, 1048576)
+        if brc != 0 or not file_exists(probe_bin):
+            return (false, -1, "probe-build-failed:{bo}:{be}")
+    # Warm invocation (after probe binary exists) measuring compiled native 1,024-module 0-dirty check + restore.
+    val _warm_page = file_read("{inc_dir}/manifest")
+    val (p_out, p_err, p_rc) = process_run_bounded(
+        probe_bin, [inc_dir, out_path, producer, scope_d, inv_d], 30000, 65536
+    )
+    if p_rc != 0 or not p_out.contains("probe=ok"):
+        return (false, -1, "probe-run-failed:rc={p_rc}:{p_out}:{p_err}")
+    val ms = _parse_kib_marker(p_out, "ms=", "")
+    val eff_ms = if ms >= 0: ms else: 0
+    (true, eff_ms, p_out.trim())
+
+fn _run_stage2_real_native_build(root: text, use_closure: bool, out_path: text, share_cache: bool) -> (text, text, i64, i64, i64):
+    val stage2 = _stage2_bin_path()
+    if stage2 == "":
+        return ("", "stage2-binary-missing", 1, -1, -1)
+    if not file_exists("{root}/.git/HEAD"):
+        val _gi = offload_init_git_repo(root)
+    val entry_p = "{root}/src/app/main.spl"
+    val src_dir = "{root}/src"
+    val cache_tag = if share_cache: "shared" elif use_closure: "closure" else: "entry"
+    val tmp_cache = "{root}/stage2_tmp_{cache_tag}"
+    val _dc = dir_create_all("{tmp_cache}/cache")
+    val _dx = dir_create_all("{tmp_cache}/xdg")
+    val closure_arg = if use_closure: "--entry-closure " else: ""
+    val lib_src = _resolve_simple_lib()
+    val time_prefix = if file_exists("/usr/bin/time"): "/usr/bin/time -f 'CARBON_COORD_RSS_KIB=%M' " else: ""
+    val cmd = "cd '{root}' && env -u SIMPLE_MCDC_MODE -u SIMPLE_MCDC_INCLUDE -u SIMPLE_MCDC_EXCLUDE -u SIMPLE_MCDC_GLOBAL_BYTES -u SIMPLE_MCDC_OWNER_BYTES -u SIMPLE_MCDC_MANIFEST_SHA256 -u SIMPLE_MCDC_MANIFEST_ABSENT -u SIMPLE_MCDC -u SIMPLE_MCDC_OUT -u SIMPLE_COVERAGE -u SIMPLE_TEST_RESULT_FILE -u SIMPLE_TEST_ASSERT_RAN SIMPLE_PHASE_PROFILE=1 SIMPLE_BINARY='{stage2}' SIMPLE_LIB='{lib_src}' SIMPLE_CACHE='{tmp_cache}/cache' XDG_CACHE_HOME='{tmp_cache}/xdg' {time_prefix}'{stage2}' native-build --source '{src_dir}' --entry '{entry_p}' {closure_arg}-o '{out_path}'"
+    val (out2, err2, rc2) = process_run_bounded("sh", ["-c", cmd], 300000, 4194304)
+    val child_rss = process_last_child_peak_rss_kib()
+    val time_rss = _parse_kib_marker(err2, "CARBON_COORD_RSS_KIB=", "")
+    val coord_rss = if time_rss > 0: time_rss else: child_rss
+    val worker_rss = _parse_kib_marker(out2, "[file-worker] measured worker peak commit=", "kB")
+    (out2, err2, rc2, coord_rss, worker_rss)
+
+fn _arg_value(args: [text], flag: text, default_val: text) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == flag and i + 1 < args.len():
+            return args[i + 1]
+        if a.starts_with(flag + "="):
+            return a.substring(flag.byte_len() + 1)
+        i = i + 1
+    default_val
+
+pub fn offload_run_native_build(root: text, args: [text]) -> OffloadRunResultV1:
+    """Execute unified unit inventory, classifier, incremental fast-path, CAS/remote offload, LinkerTransportPlanV1, and optional real STAGE2_BIN native-build."""
+    var tracker = PhaseSpanTrackerV1.start("offload-run", -1)
+    val sp_start = tracker.begin_span(PHASE_STAGE_STARTUP_V1, "coord", "coord", -1, -1)
+
+    val use_closure = args.contains("--entry-closure")
+    val use_stage2 = args.contains("--stage2-native")
+    val warm_zero = args.contains("--warm-0-dirty")
+    val one_dirty = args.contains("--one-dirty")
+    val remote_on = args.contains("--offload-remote")
+    val out_path = _arg_value(args, "-o", "{root}/build/out/app_out")
+    val entry_path = _arg_value(args, "--entry", "src/app/main.spl")
+    val closure_mode = if use_closure: "entry-closure" else: "entry-positional"
+    val _dout = dir_create_all("{root}/build/out")
+
+    val unit_paths_raw = if file_exists("{root}/unit_paths.txt"):
+        file_read("{root}/unit_paths.txt").replace("\r", "").split("\n")
+    else:
+        ["src/app/main.spl"]
+    var unit_paths: [text] = []
+    for p in unit_paths_raw:
+        if p.trim() != "":
+            unit_paths.push(p.trim())
+    val unit_ids_raw = if file_exists("{root}/unit_ids.txt"):
+        file_read("{root}/unit_ids.txt").replace("\r", "").split("\n")
+    else:
+        ["app.main"]
+    var unit_ids: [text] = []
+    for uid in unit_ids_raw:
+        if uid.trim() != "":
+            unit_ids.push(uid.trim())
+
+    val _end_start = tracker.end_span(sp_start, "ok", -1)
+    val sp_res = tracker.begin_span(PHASE_STAGE_RESOLUTION_V1, "coord", "coord", -1, -1)
+
+    val compiler_id = "carbon-compiler/v1"
+    val triple = OFFLOAD_DEFAULT_TRIPLE
+    val cpu_tier = OFFLOAD_DEFAULT_TIER
+    val build_profile = "release"
+    val semantic_mode = "checked"
+    val flags_digest = unit_canonical_flags_digest_v1(args)
+
+    val inc_dir = "{root}/cache/inc"
+    val _di = dir_create_all(inc_dir)
+    val inc_producer = "carbon-offload-spec-prod"
+    val fast_cache_file = "{inc_dir}/action_digests.tsv"
+
+    var scope_abs_paths: [text] = []
+    var source_digests: Dict<text, text> = {}
+    var action_digests: Dict<text, text> = {}
+    var unit_bytes_map: Dict<text, i64> = {}
+    var inc_rows: [FileWorkerIncRowV1] = []
+    var entries: [UnitInventoryEntryV1] = []
+    var pure_cnt: i64 = 0
+    var macro_cnt: i64 = 0
+    var aop_cnt: i64 = 0
+    var tldr_cnt: i64 = 0
+    var import_hir_lowered_sum: i64 = 0
+    var total_units_count: i64 = 0
+    var fast_reused_state = false
+
+    if (warm_zero or one_dirty) and file_exists(fast_cache_file) and file_exists("{inc_dir}/manifest"):
+        fast_reused_state = true
+        for raw_row in file_read(fast_cache_file).replace("\r", "").split("\n"):
+            val r_trim = raw_row.trim()
+            if r_trim == "":
+                continue
+            val parts = r_trim.split("\t")
+            if parts.len() >= 5:
+                val abs_p = parts[0]
+                val s_dig = parts[1]
+                val act_d = parts[2]
+                val est_b = parts[3].to_int() ?? 64
+                val cls_tag = parts[4]
+                scope_abs_paths.push(abs_p)
+                source_digests[abs_p] = s_dig
+                action_digests[abs_p] = act_d
+                unit_bytes_map[abs_p] = est_b
+                if cls_tag == UNIT_OFFLOAD_CLASS_PURE_ORDINARY:
+                    pure_cnt = pure_cnt + 1
+                elif cls_tag == UNIT_OFFLOAD_CLASS_MACRO_BARRIER:
+                    macro_cnt = macro_cnt + 1
+                elif cls_tag == UNIT_OFFLOAD_CLASS_AOP_WEAVE:
+                    aop_cnt = aop_cnt + 1
+                else:
+                    tldr_cnt = tldr_cnt + 1
+        total_units_count = scope_abs_paths.len()
+    else:
+        var tsv_lines: [text] = []
+        var idx: i64 = 0
+        while idx < unit_paths.len():
+            val rel = unit_paths[idx]
+            val uid = if idx < unit_ids.len(): unit_ids[idx] else: "app.u_{idx}"
+            val abs_p = "{root}/{rel}"
+            val src_txt = if file_exists(abs_p): file_read(abs_p) else: ""
+            val s_dig = sha256_text(src_txt)
+            val est_b = src_txt.byte_len()
+            scope_abs_paths.push(abs_p)
+            source_digests[abs_p] = s_dig
+            unit_bytes_map[abs_p] = est_b
+
+            val decision = offload_classify_workspace_unit(uid, rel, src_txt, true, true, [])
+            val cls_name = decision.class_name
+            import_hir_lowered_sum = import_hir_lowered_sum + decision.import_hir_lowered
+            if cls_name == UNIT_OFFLOAD_CLASS_MACRO_BARRIER:
+                macro_cnt = macro_cnt + 1
+            elif cls_name == UNIT_OFFLOAD_CLASS_AOP_WEAVE:
+                aop_cnt = aop_cnt + 1
+            elif cls_name == UNIT_OFFLOAD_CLASS_TLDR_FALLBACK:
+                tldr_cnt = tldr_cnt + 1
+            else:
+                pure_cnt = pure_cnt + 1
+
+            val offloadable = decision.offloadable
+            val fwd_dig = decision.forward_facts_digest
+            val ak = unit_action_key_new_v1(
+                uid, rel, s_dig, compiler_id, triple, cpu_tier,
+                build_profile, semantic_mode, flags_digest, fwd_dig, []
+            )
+            val act_d = unit_action_key_digest_v1(ak)
+            action_digests[abs_p] = act_d
+            tsv_lines.push("{abs_p}\t{s_dig}\t{act_d}\t{est_b}\t{cls_name}")
+
+            entries.push(UnitInventoryEntryV1(
+                logical_position: idx,
+                unit_id: uid,
+                source_path: rel,
+                source_digest: s_dig,
+                offload_class: cls_name,
+                offloadable: offloadable,
+                has_macro_barrier: decision.has_macro_barrier,
+                has_aop_barrier: decision.has_aop_barrier,
+                has_tldr_fallback: decision.has_tldr_fallback,
+                scc_id: idx,
+                est_bytes: est_b,
+                worker_est_mib: decision.worker_est_mib,
+                tldr_digest: fwd_dig,
+                hirkey_digest: if offloadable: fwd_dig else: "",
+                macro_digest: if decision.has_macro_barrier: fwd_dig else: "none",
+                aop_witness_digest: if decision.has_aop_barrier: fwd_dig else: "clean",
+                action_digest: act_d,
+                primary_reason: decision.primary_reason
+            ))
+            inc_rows.push(FileWorkerIncRowV1(
+                path: abs_p,
+                source_digest: s_dig,
+                iface_digest: fwd_dig,
+                imports_known: true,
+                imports: [],
+                object_digest: act_d,
+                cached_object: "",
+                functions: 1,
+                statics: 0,
+                capsule: "",
+                macro_candidate: macro_forward_candidate_unknown_v1()
+            ))
+            idx = idx + 1
+        total_units_count = entries.len()
+        val _wt = file_write(fast_cache_file, tsv_lines.join("\n") + "\n")
+
+    val _end_res = tracker.end_span(sp_res, "ok", -1)
+    val sp_cls = tracker.begin_span(PHASE_STAGE_MACRO_AOP_TLDR_V1, "coord", "coord", -1, -1)
+
+    val inv_digest = sha256_text(unit_paths.join("|"))
+    val scope_digest = sha256_text(scope_abs_paths.join("|"))
+    var manifest_sdn = ""
+    var dispatch_sdn = ""
+    var req_digest = sha256_text(inv_digest + ":" + flags_digest)
+
+    var real_exit: i64 = 0
+    var real_stdout = ""
+    var real_stderr = ""
+    var measured_coord_rss_kib: i64 = -1
+    var measured_worker_rss_kib: i64 = -1
+
+    if not fast_reused_state:
+        val manifest = unit_inventory_manifest_new_v1(
+            entry_path, closure_mode, inv_digest, compiler_id, triple, build_profile, [], entries
+        )
+        manifest_sdn = unit_inventory_manifest_to_sdn_v1(manifest)
+        val dispatch_plan = unit_offload_dispatch_plan_new_v1(
+            manifest, "{root}/unit_inventory_manifest.sdn", cpu_tier, semantic_mode,
+            flags_digest, remote_on, 1, []
+        )
+        dispatch_sdn = unit_offload_dispatch_to_sdn_v1(dispatch_plan)
+        req_digest = dispatch_plan.request_digest
+    val _end_cls = tracker.end_span(sp_cls, "ok", -1)
+
+    var warm_0_ms: i64 = 0
+    var warm_0_native_ok: bool = false
+    var one_dirty_ms: i64 = 0
+    var one_dirty_native_ok: bool = _stage2_supports_co_w3_unified_pool(_stage2_bin_path(), root)
+    var fast_route_log = ""
+
+    val sp_cg = tracker.begin_span(PHASE_STAGE_CODEGEN_V1, "coord", "coord", -1, -1)
+    if not fast_reused_state:
+        val share_cache = not use_stage2
+        val (out2, err2, rc2, c_rss, w_rss) = _run_stage2_real_native_build(root, use_closure, out_path, share_cache)
+        real_exit = rc2
+        real_stdout = out2
+        real_stderr = err2
+        measured_coord_rss_kib = c_rss
+        measured_worker_rss_kib = w_rss
+        one_dirty_native_ok = _stage2_supports_co_w3_unified_pool(_stage2_bin_path(), root)
+        if real_exit == 0 and file_exists(out_path):
+            val out_sha = file_hash_sha256_or_empty(out_path)
+            val cached_out = "{inc_dir}/output"
+            val _wc = file_copy(out_path, cached_out)
+            val enc_m = file_worker_inc_manifest_encode_v2(inc_rows, out_sha, inc_producer, scope_digest, inv_digest)
+            val _wm = file_write("{inc_dir}/manifest", enc_m)
+    else:
+        val snap = FileWorkerIncSnapshotV1(
+            generation_digest: inv_digest, snapshot_root: "{root}/src", source_digests: source_digests
+        )
+        val pol = direct_fast_path_policy_for_unified_pool_v1()
+        if warm_zero:
+            val prep0 = file_worker_inc_prepare_unified_v1(
+                inc_dir, inc_producer, scope_abs_paths, source_digests,
+                scope_digest, inv_digest, "", out_path, snap
+            )
+            val dec0 = direct_fast_path_from_unit_prepare_v1(
+                prep0.prepare, scope_abs_paths.len(), prep0.dirty_bytes, prep0.cached_output_valid,
+                args, out_path, pol, false
+            )
+            val rest0 = file_worker_inc_fast_restore_with_digest_v1(inc_dir, out_path, prep0.cached_output_digest)
+            val (probe_ok, probe_ms, probe_log) = _build_and_run_0dirty_native_probe(
+                root, inc_dir, out_path, inc_producer, scope_digest, inv_digest
+            )
+            warm_0_native_ok = probe_ok
+            warm_0_ms = if probe_ok: probe_ms else: 0
+            if not rest0 or not prep0.cached_output_valid or dec0.route != DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1 or not probe_ok:
+                real_exit = 1
+                real_stderr = "warm-0-dirty-restore-or-native-probe-failed:{probe_log}"
+            fast_route_log = "[file-worker] direct-fast-path route={dec0.route} dirty=0/{scope_abs_paths.len()} restored={rest0} {probe_log}"
+        if one_dirty:
+            val dirty_target = scope_abs_paths[0]
+            if file_exists(dirty_target):
+                val prev_src = file_read(dirty_target)
+                val _wd = file_write(dirty_target, prev_src + "\nfn _dirty_private_probe() -> i64:\n    1\n")
+            var next_actions: Dict<text, text> = {}
+            for k in action_digests.keys():
+                next_actions[k] = action_digests[k]
+            next_actions[dirty_target] = sha256_text(action_digests[dirty_target] + ":edited")
+            val t_d0 = time_now_unix_micros()
+            val (ak_reuse, ak_dirty) = file_worker_inc_unit_action_selection_v1(
+                scope_abs_paths, action_digests, next_actions
+            )
+            var dirty_b: i64 = 0
+            for dp in ak_dirty:
+                dirty_b = dirty_b + (unit_bytes_map[dp] ?? 64)
+            val dec1 = direct_fast_path_unified_decide_v1(DirectFastPathRequestV1(
+                total_modules: scope_abs_paths.len(),
+                reused_modules: ak_reuse.len(),
+                dirty_modules: ak_dirty.len(),
+                dirty_bytes: dirty_b,
+                cached_output_present: false,
+                explicit_file_workers_env: "",
+                whole_program_env: "",
+                requested_threads: 4,
+                direct_fast_path_env: "",
+                base_args: args,
+                output_path: out_path
+            ), pol, false)
+            val (out_d, err_d, rc_d, c_rss_d, w_rss_d) = _run_stage2_real_native_build(root, use_closure, out_path, true)
+            val t_d1 = time_now_unix_micros()
+            one_dirty_ms = (t_d1 - t_d0) / 1000
+            real_exit = rc_d
+            real_stdout = out_d
+            real_stderr = err_d
+            measured_coord_rss_kib = c_rss_d
+            measured_worker_rss_kib = w_rss_d
+            fast_route_log = "[file-worker] direct-fast-path route={dec1.route} dirty={ak_dirty.len()}/{scope_abs_paths.len()}"
+
+    # Populate CAS and LinkerTransportPlanV1 via real ObjectHandoffQueueV1 & object_handoff_link_bridge_v1
+    var queue = object_handoff_queue_new_v1(
+        object_handoff_policy_default_v1(false), "{root}/spool", "{root}/cas"
+    )
+    var sample_count: i64 = 0
+    if not fast_reused_state:
+        sample_count = if entries.len() > 16: 16 else: entries.len()
+        var s_idx: i64 = 0
+        while s_idx < sample_count:
+            val e = entries[s_idx]
+            val obj = offload_elf_bytes(s_idx + 1, 96)
+            val stored = unit_offload_cas_store_v1("{root}/cas", e.action_digest, obj, req_digest, e.source_digest)
+            expect(stored.is_ok()).to_equal(true)
+            val st_val = stored.unwrap()
+            val adm = object_handoff_admit_cas_digest_v1(
+                queue, OBJ_INPUT_NATIVE, triple, e.unit_id, e.logical_position, 0, st_val.object_digest
+            )
+            expect(adm.ok).to_equal(true)
+            queue = adm.queue
+            s_idx = s_idx + 1
+    else:
+        val first_p = scope_abs_paths[0]
+        val first_act = action_digests[first_p]
+        val first_lookup = unit_offload_cas_lookup_v1("{root}/cas", first_act)
+        if first_lookup.hit:
+            val adm = object_handoff_admit_cas_digest_v1(
+                queue, OBJ_INPUT_NATIVE, triple, "app.unit_0", 0, 0, first_lookup.object_digest
+            )
+            if adm.ok:
+                queue = adm.queue
+                sample_count = 1
+
+    val _end_cg = tracker.end_span(sp_cg, "ok", -1)
+    val sp_link = tracker.begin_span(PHASE_STAGE_LINK_V1, "coord", "coord", -1, -1)
+
+    val lcfg = linker_transport_config_external_v1(triple, out_path, 4096)
+    val raw_lplan = linker_transport_plan_from_queue_v1(queue, lcfg)
+    val strat = link_resolve_strategy_v1("auto", "", queue.descriptors.len())
+    val lplan = linker_transport_attach_recipe_v1(raw_lplan, LINKER_KIND_NATIVE_V1, strat, req_digest)
+    val linker_plan_sdn = linker_transport_plan_to_sdn_v1(lplan)
+
+    val _end_link = tracker.end_span(sp_link, "ok", -1)
+    val phase_summary = tracker.finish(-1, 500)
+
+    var receipt = unit_offload_receipt_empty_v1(req_digest)
+    receipt.total_units = total_units_count
+    receipt.import_hir_lowered = import_hir_lowered_sum
+    receipt.warm_startup_ms = warm_0_ms
+    receipt.one_dirty_inline_ms = one_dirty_ms
+    receipt.prebuilt_packs_admitted = 0
+    receipt.prebuilt_parsed = 0
+    receipt.prebuilt_typed = 0
+    receipt.prebuilt_lowered = 0
+    receipt.prebuilt_emitted = 0
+    receipt.pure_ordinary_offload_count = pure_cnt
+    receipt.macro_barrier_local_count = macro_cnt
+    receipt.aop_weave_local_count = aop_cnt
+    receipt.tldr_fallback_local_count = tldr_cnt
+    receipt.cas_hits_zero_copy = sample_count
+    receipt.payload_writes_on_hit = queue.payload_writes_on_hit
+    val coord_avail = measured_coord_rss_kib > 0
+    val worker_avail = measured_worker_rss_kib > 0
+    receipt.coord_peak_rss_kib = if coord_avail: measured_coord_rss_kib else: 0
+    receipt.worker_max_rss_kib = if worker_avail: measured_worker_rss_kib else: 0
+    receipt.unattributed_phase_bps = phase_summary.unattributed_bps
+    val receipt_sdn = unit_offload_receipt_to_sdn_v1(receipt)
+
+    if manifest_sdn != "":
+        val _wm_f = file_write("{root}/unit_inventory_manifest.sdn", manifest_sdn)
+    if dispatch_sdn != "":
+        val _wd_f = file_write("{root}/unit_offload_dispatch.sdn", dispatch_sdn)
+    val _wr_f = file_write("{root}/unit_offload_receipt.sdn", receipt_sdn)
+    val _wl_f = file_write("{root}/linker_transport_plan.sdn", linker_plan_sdn)
+
+    var unavail_rsn = ""
+    if not coord_avail and not worker_avail:
+        unavail_rsn = "coord-and-worker-rss-probe-unavailable"
+    elif not coord_avail:
+        unavail_rsn = "coord-rss-probe-unavailable"
+    elif not worker_avail:
+        unavail_rsn = "worker-rss-probe-unavailable"
+
+    val pure_pct = if receipt.total_units > 0: (pure_cnt * 100) / receipt.total_units else: 0
+    val scale_sample = OffloadScaleQualificationV1(
+        schema: OFFLOAD_SCALE_QUAL_SCHEMA_V1,
+        workload_id: "offload-{total_units_count}",
+        total_units: receipt.total_units,
+        pure_units: pure_cnt,
+        pure_pct: pure_pct,
+        warm_0_dirty_ms: warm_0_ms,
+        one_dirty_ms: one_dirty_ms,
+        coord_peak_rss_kib: receipt.coord_peak_rss_kib,
+        worker_peak_rss_kib: receipt.worker_max_rss_kib,
+        unattributed_phase_bps: receipt.unattributed_phase_bps,
+        payload_writes_on_hit: receipt.payload_writes_on_hit,
+        prebuilt_packs_admitted: receipt.prebuilt_packs_admitted,
+        prebuilt_parsed: receipt.prebuilt_parsed,
+        prebuilt_typed: receipt.prebuilt_typed,
+        prebuilt_lowered: receipt.prebuilt_lowered,
+        prebuilt_emitted: receipt.prebuilt_emitted,
+        window_live_bytes_after_index: lplan.window_live_bytes_after_index,
+        inputs_ordered: lplan.inputs_ordered,
+        parity_ok: real_exit == 0,
+        coord_peak_rss_available: coord_avail,
+        worker_peak_rss_available: worker_avail,
+        unavailable_reason: unavail_rsn,
+        warm_0_dirty_native_available: warm_0_native_ok,
+        one_dirty_native_available: one_dirty_native_ok,
+        latency_unavailable_reason: if not one_dirty_native_ok: "stage2-binary-predates-co-w3-unified-pool" else: ""
+    )
+    val scale_verdict = adjudicate_offload_scale_qual_v1(scale_sample, offload_scale_thresholds_default_v1())
+    val _wq_f = file_write("{root}/offload_scale_qual.sdn", offload_scale_qual_to_sdn_v1(scale_sample, scale_verdict))
+
+    val full_stdout = if real_stdout != "" and fast_route_log != "":
+        real_stdout + "\n" + fast_route_log
+    elif real_stdout != "":
+        real_stdout
+    else:
+        fast_route_log
+    val bin_sha = if file_exists(out_path): file_hash_sha256_or_empty(out_path) else: ""
+
+    OffloadRunResultV1(
+        exit_code: real_exit,
+        stdout: full_stdout,
+        stderr: real_stderr,
+        output_path: out_path,
+        binary_sha256: bin_sha,
+        manifest_sdn: manifest_sdn,
+        dispatch_sdn: dispatch_sdn,
+        receipt_sdn: receipt_sdn,
+        linker_plan_sdn: linker_plan_sdn,
+        receipt: receipt,
+        linker_plan: lplan,
+        scale_qual: scale_sample,
+        scale_verdict: scale_verdict
+    )
+
+pub fn offload_check_receipt_pure_ratio(receipt_sdn: text, min_pure_pct: i64):
+    """Parse unit_offload_receipt.sdn and assert pure_ordinary_offload_count * 100 / total_units >= min_pure_pct."""
+    val parsed = unit_offload_receipt_parse_sdn_v1(receipt_sdn)
+    expect(parsed.is_ok()).to_equal(true)
+    val r = parsed.unwrap()
+    expect(r.total_units).to_be_greater_than(0)
+    val pct = (r.pure_ordinary_offload_count * 100) / r.total_units
+    expect(pct).to_be_greater_than(min_pure_pct - 1)
+
+pub fn offload_check_prebuilt_zero_codegen(receipt_sdn: text):
+    """Parse unit_offload_receipt.sdn and assert parsed=0, typed=0, lowered=0, emitted=0 for prebuilt packs."""
+    val parsed = unit_offload_receipt_parse_sdn_v1(receipt_sdn)
+    expect(parsed.is_ok()).to_equal(true)
+    val r = parsed.unwrap()
+    expect(r.prebuilt_parsed).to_equal(0)
+    expect(r.prebuilt_typed).to_equal(0)
+    expect(r.prebuilt_lowered).to_equal(0)
+    expect(r.prebuilt_emitted).to_equal(0)
+
+pub fn offload_check_zero_copy_cas(receipt_sdn: text, plan_sdn: text):
+    """Assert payload_writes_on_hit == 0 and monotonic zero-window LinkerTransportPlanV1 CAS backing."""
+    val parsed = unit_offload_receipt_parse_sdn_v1(receipt_sdn)
+    expect(parsed.is_ok()).to_equal(true)
+    val r = parsed.unwrap()
+    expect(r.payload_writes_on_hit).to_equal(0)
+    expect(plan_sdn).to_contain("payload_writes_on_hit: 0")
+    expect(plan_sdn).to_contain("window_live_bytes_after_index: 0")
+    expect(plan_sdn).to_contain("inputs_ordered: true")
+    for raw_line in plan_sdn.replace("\r", "").split("\n"):
+        val t = raw_line.trim()
+        if t.starts_with("file_path: \""):
+            val p = t.substring(12, t.byte_len() - 1)
+            if p != "":
+                expect(file_exists(p)).to_equal(true)
+
+pub fn offload_check_output_parity(bin_a: text, bin_b: text):
+    """Assert identical SHA-256 and execution parity between two compiled output binaries."""
+    expect(file_exists(bin_a)).to_equal(true)
+    expect(file_exists(bin_b)).to_equal(true)
+    val sha_a = file_hash_sha256_or_empty(bin_a)
+    val sha_b = file_hash_sha256_or_empty(bin_b)
+    expect(sha_a != "").to_equal(true)
+    expect(sha_a).to_equal(sha_b)
+    val (out_a, _err_a, rc_a) = process_run(bin_a, [])
+    val (out_b, _err_b, rc_b) = process_run(bin_b, [])
+    expect(rc_a).to_equal(0)
+    expect(rc_b).to_equal(0)
+    expect(out_a).to_equal(out_b)

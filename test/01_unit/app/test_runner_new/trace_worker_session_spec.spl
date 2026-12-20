@@ -1,0 +1,146 @@
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, sdn_trace_launch_args, project_sdn_trace_worker_argv}
+use app.test_runner_new.sdn_wrapper.{test_sdn_worker_argv}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, plan_trace_worker_single_owner}
+use app.test_runner_new.trace_preparation.{encode_trace_sspec_inputs}
+use std.common.traceability.run_request.{materialize_trace_run_plan}
+use std.common.traceability.sspec_preparation.{TraceWorkerExitCodeV1, build_trace_sspec_preparation, encode_trace_sspec_preparation, verify_trace_sspec_preparation}
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, TraceSpecSource, capture_trace_execution_configuration, verify_trace_worker_binding}
+use app.test_runner_new.sdn_wrapper.{test_sdn_worker_environment}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+fn session_args() -> [text]:
+    ["--mode=interpreter", "--timeout=90", "--no-cache", "--sequential", "--no-session-daemon",
+     "--no-session-share", "--no-limits", "test/example_spec.spl"]
+
+fn session_source() -> TraceSpecSource:
+    val content = "use std.spec.*\ndescribe \"math\":\n    it \"adds\":\n        expect(2 + 2).to_equal(4)\n"
+    TraceSpecSource(path: "test/example_spec.spl", content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+
+describe "interpreter worker preparation from the actual CLI":
+    it "binds the interpreter without forcing a native backend or editing parsed options":
+        val args = session_args()
+        val options = parse_test_args(args)
+        val snapshot = session_source()
+        val env = test_sdn_worker_environment([("LANG", "C")]).unwrap()
+        val launch = TraceWorkerLaunch(environment: env, directory: "/work", args: ["/bin/simple"] + args)
+        val captured = capture_trace_execution_configuration(options, [snapshot.path], "lane", "one", 0, 1, [snapshot], Some(launch)).unwrap()
+        expect(captured.configuration.execution_mode).to_equal("interpreter")
+        expect(captured.configuration.unresolved_fields).to_equal([])
+        match verify_trace_worker_binding(captured, captured.configuration_id, env, "/work", launch.args):
+            case Err(reason): fail(reason)
+            case Ok(_): expect(captured.configuration.backend).to_equal("default")
+
+    it "retains source identity from literal case extraction through the DB acknowledgement":
+        val source = session_source()
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+            lane_id: "lane", shard_id: "one", source: source, executable: "/bin/simple",
+            args: session_args(), directory: "/work", environment: [("LANG", "C")])
+        val planned = match plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()):
+            case Ok(request): request
+            case Err(reason):
+                fail(reason)
+                return
+        val metadata = planned.metadata
+        expect(metadata.definitions.len()).to_equal(1)
+        expect(metadata.request.cases[0].case_name).to_equal("math > adds")
+        expect(encode_trace_sspec_inputs(metadata, planned.inputs).is_ok()).to_equal(true)
+        val plan = materialize_trace_run_plan(metadata.request, "run-id").unwrap()
+        val response = encode_trace_sspec_preparation(build_trace_sspec_preparation(metadata, plan).unwrap()).unwrap()
+        val prepared = verify_trace_sspec_preparation(metadata, response, TraceWorkerExitCodeV1(value: 0)).unwrap()
+        expect(prepared.cases[0].source_sha256).to_equal(source.source_sha256.substring(7))
+
+    it "restores the captured source from persisted SSpec metadata without reading the checkout":
+        val source = session_source()
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+            lane_id: "lane", shard_id: "one", source: source, executable: "/bin/simple",
+            args: session_args(), directory: "/work", environment: [("LANG", "C")])
+        val planned = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+        val directory = secure_temp_dir(".", "sspec-preparation").unwrap()
+        val base = directory + "/test_db"
+        var db = RunnerTestDb.load_at(base).unwrap()
+        val run = db.prepare_trace_sspec_request(planned.metadata).unwrap()
+        val resumed = RunnerTestDb.resume_trace_owner(run.run_id, true, base).unwrap()
+        val saved = resumed.db.get_trace_sspec_metadata(run.run_id).unwrap().unwrap()
+        val stored_plan = resumed.db.get_trace_run_plan(run.run_id).unwrap().unwrap()
+        val response = encode_trace_sspec_preparation(build_trace_sspec_preparation(saved, stored_plan).unwrap()).unwrap()
+        val prepared = verify_trace_sspec_preparation(planned.metadata, response, TraceWorkerExitCodeV1(value: 0)).unwrap()
+        expect(prepared.cases[0].source_sha256).to_equal(source.source_sha256.substring(7))
+        expect(prepared.configuration_id).to_equal(planned.capture.configuration_id)
+        expect(resumed.run_source_revision(run.run_id).is_none()).to_equal(true)
+        dir_remove_all(directory)
+
+    it "rejects a second path even when the primary path matches":
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+            lane_id: "lane", shard_id: "one", source: session_source(), executable: "/bin/simple",
+            args: session_args() + ["test/unprepared_spec.spl"], directory: "/work", environment: [])
+        val result = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes())
+        expect(result.unwrap_err()).to_contain("one persisted SSpec path")
+
+    it "binds the same forwarded invocation across public and private SDN arguments":
+        val binary = "/bin/simple"
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected", lane_id: "lane", shard_id: "one", source: session_source(), executable: binary,
+            args: ["test", "--format", "sdn"] + session_args(), directory: "/work", environment: [("LANG", "C")])
+        val planned = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+        val argv = test_sdn_worker_argv(binary, "/tmp/owned/result.sdn", session_args()).unwrap()
+        val child = parse_private_sdn_worker_args(argv, true).unwrap()
+        expect(child.worker).to_equal(true)
+        val observed = sdn_trace_launch_args(binary, child)
+        expect(observed).to_equal([binary, "test"] + session_args())
+        val env = test_sdn_worker_environment([("LANG", "C")]).unwrap()
+        val config = planned.capture.configuration_id
+        expect(verify_trace_worker_binding(planned.capture, config, env, "/work", observed).is_ok()).to_equal(true)
+        expect(verify_trace_worker_binding(planned.capture, config, env, "/work", observed + ["--quiet"]).is_err()).to_equal(true)
+
+    it "verifies the reserved private prefix before projecting a standalone worker":
+        val path = "/tmp/owned/result.sdn"
+        val args = test_sdn_worker_argv("runner", path, session_args()).unwrap()
+        val raw = ["runner"] + args
+        expect(project_sdn_trace_worker_argv(raw, path, true).unwrap()).to_equal(["runner", "test"] + session_args())
+        expect(project_sdn_trace_worker_argv(raw, path, false).is_err()).to_equal(true)
+        expect(project_sdn_trace_worker_argv(raw, "/tmp/other", true).is_err()).to_equal(true)
+        expect(project_sdn_trace_worker_argv(["runner"] + args[1:args.len()], path, true).is_err()).to_equal(true)
+        expect(project_sdn_trace_worker_argv(raw + ["--test-sdn-worker"], path, true).is_err()).to_equal(true)
+
+    it "rejects oversized, overflowing and malformed timeout flags before preparing a run":
+        for extra in [["--timeout=3601"], ["--timeout", "18446744073709551617"], ["--timeout=no"]]:
+            val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+                lane_id: "lane", shard_id: "one", source: session_source(), executable: "/bin/simple",
+                args: extra + session_args(), directory: "/work", environment: [("LANG", "C")])
+            val result = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes())
+            expect(result.unwrap_err()).to_contain("trace timeout")
+
+    it "prepares the maximum representable worker deadline from separate CLI arguments":
+        val args = ["--timeout", "3600", "--mode=interpreter", "--no-cache", "--sequential",
+            "--no-session-daemon", "--no-session-share", "--no-limits", "test/example_spec.spl"]
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+            lane_id: "lane", shard_id: "one", source: session_source(), executable: "/bin/simple",
+            args: args, directory: "/work", environment: [("LANG", "C")])
+        val request = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+        expect(request.capture.configuration.timeout_secs.value).to_equal(3600)
+
+fn mixed_trace_session(args: [text], filter: text) -> text:
+    val content = "use std.spec.*\ndescribe \"math\":\n    it \"adds\":\n        expect(2 + 2).to_equal(4)\n    slow_it \"multiplies\":\n        expect(2 * 3).to_equal(6)\n"
+    val source = TraceSpecSource(path: "test/example_spec.spl", content: content,
+        source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+    val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+        lane_id: "lane", shard_id: "one", source: source, executable: "/bin/simple",
+        args: args, directory: "/work", environment: [("SIMPLE_TEST_FILTER", filter)])
+    match plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()):
+        case Err(reason): reason
+        case Ok(planned): planned.metadata.request.cases.len().to_text()
+
+describe "Frozen trace session case selection":
+    it "rejects a slow-only request before preparing the full inventory":
+        expect(mixed_trace_session(["--only-slow"] + session_args(), "")).to_contain("requires all planned cases")
+
+    it "rejects inherited filters that suppress planned examples":
+        expect(mixed_trace_session(session_args(), "slow")).to_contain("requires all planned cases")
+        expect(mixed_trace_session(session_args(), "skipped")).to_contain("requires all planned cases")
+
+    it "keeps normal and slow examples in the unfiltered plan":
+        expect(mixed_trace_session(session_args(), "")).to_equal("2")

@@ -1,0 +1,118 @@
+# JavaScript engine error types and logging
+# Standalone replacements for browser.shared.error and browser.shared.logging
+# so the JS engine can be used outside the browser context.
+
+# ── Error Types ────────────────────────────────────────────────────────
+
+class JsError:
+    message: text
+    source: text
+
+    static fn create(message: text, source: text) -> JsError:
+        JsError(message: message, source: source)
+
+fn js_script_error(msg: text) -> JsError:
+    JsError(message: msg, source: "script")
+
+# JsBrowserResult<T> → JsResult<T> for backward compat
+# In practice, all engine code uses Result<T, JsError>
+type JsResult = Result
+
+# Alias so existing code using JsBrowserResult compiles. There is deliberately
+# no alias of JsError here: nogc_sync_mut/js/engine/js_error.spl declares a
+# second JsError layout, and the seed cannot owner-qualify an alias of a
+# colliding class, so one demotes every co-compiling program to the interpreter.
+# Generic so `JsBrowserResult<T>` is well-formed for the pure-Simple HIR (a
+# 0-parameter alias rejects the argument). The error type is a defaulted
+# parameter, not written into the target, so the seed never sees an ownerless
+# alias naming the two-layout JsError (flatten_struct_owner.rs de-JITs that).
+type JsBrowserResult<T, E = JsError> = Result<T, E>
+type BrowserErrorKind = text
+
+export JsError, js_script_error, JsResult, JsBrowserResult, BrowserErrorKind
+
+# ── Logging ────────────────────────────────────────────────────────────
+
+pub enum LogLevel:
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+
+fn _log_level_rank(l: LogLevel) -> i64:
+    match l:
+        LogLevel.Trace: 0
+        LogLevel.Debug: 1
+        LogLevel.Info:  2
+        LogLevel.Warn:  3
+        LogLevel.Error: 4
+
+class JsLogger:
+    name: text
+    # The configured minimum level. `new` used to accept this argument and
+    # throw it away -- the class had no field to put it in -- so every
+    # JsLogger behaved as if it were set to Trace no matter what the caller
+    # asked for, and a bare `JsLogger(name: ..., level: ...)` struct literal
+    # (as opposed to `JsLogger.new(...)`) could not even be constructed.
+    level: LogLevel
+
+    static fn new(name: text, level: LogLevel) -> JsLogger:
+        JsLogger(name: name, level: level)
+
+    static fn error_logger(name: text) -> JsLogger:
+        JsLogger(name: name, level: LogLevel.Error)
+
+    fn level_tag(l: LogLevel) -> text:
+        match l:
+            LogLevel.Trace: "TRACE"
+            LogLevel.Debug: "DEBUG"
+            LogLevel.Info: "INFO"
+            LogLevel.Warn: "WARN"
+            LogLevel.Error: "ERROR"
+
+    fn should_log(msg_level: LogLevel) -> bool:
+        _log_level_rank(msg_level) >= _log_level_rank(self.level)
+
+    me log(msg_level: LogLevel, msg: text):
+        if self.should_log(msg_level):
+            val tag = self.level_tag(msg_level)
+            print "[{tag}] [{self.name}] {msg}"
+
+    me trace(msg: text):
+        self.log(LogLevel.Trace, msg)
+
+    me debug(msg: text):
+        self.log(LogLevel.Debug, msg)
+
+    me info(msg: text):
+        self.log(LogLevel.Info, msg)
+
+    me warn(msg: text):
+        self.log(LogLevel.Warn, msg)
+
+    me error(msg: text):
+        self.log(LogLevel.Error, msg)
+
+# ── NaN / Infinity helpers ─────────────────────────────────────────────
+# Interpreter mode doesn't support 0.0/0.0 for NaN.
+# Use a sentinel value that behaves like NaN in JS comparisons.
+
+val JS_NAN: f64 = -9999999999.999
+val JS_INFINITY: f64 = 9999999999.0
+val JS_NEG_INFINITY: f64 = -9999999999.0
+
+fn js_nan() -> f64:
+    JS_NAN
+
+fn js_infinity() -> f64:
+    JS_INFINITY
+
+fn js_neg_infinity() -> f64:
+    JS_NEG_INFINITY
+
+fn is_nan(v: f64) -> bool:
+    v == JS_NAN
+
+export LogLevel, JsLogger
+export JS_NAN, JS_INFINITY, JS_NEG_INFINITY, js_nan, js_infinity, js_neg_infinity, is_nan

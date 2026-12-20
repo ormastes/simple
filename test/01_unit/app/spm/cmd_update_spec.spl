@@ -1,0 +1,148 @@
+use std.spec.{describe, it, expect}
+use app.io.env_ops.{env_get, env_set}
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.git_update_transaction.{GitUpdateJournal, _git_update_encode_journal}
+use app.pkg.install.{create_package_link, package_link_matches}
+use app.pkg.lock.{GIT_UPDATE_JOURNAL, LockEntry, generate_lock_content}
+use app.pkg.resolver.{git_commit_at}
+use app.spm.cmd_update.{cmd_update, cmd_update_in_dir}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{
+    file_read_regular_no_follow_bounded_bytes,
+    file_write,
+    file_write_bytes_under_root,
+    secure_temp_dir
+}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+
+fn _git_ok(args: [text]):
+    val (_, stderr, code) = process_run_bounded("git", args, 30000, 1048576)
+    if code != 0:
+        panic("git failed: " + stderr)
+
+fn _git_commit_pkg(repo: text, pkg_name: text, version: text) -> text:
+    expect(file_write(repo + "/package.sdn", "name: {pkg_name}\nversion: {version}\n")).to_equal(true)
+    _git_ok(["-C", repo, "add", "--", "package.sdn"])
+    _git_ok([
+        "-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "-qm", "{pkg_name} {version}"
+    ])
+    git_commit_at(repo, "HEAD").unwrap()
+
+describe "spm update CLI and transactional wiring":
+    it "handles help, missing alias, and invalid option combinations cleanly":
+        expect(cmd_update(["--help"], true)).to_equal(0)
+        expect(cmd_update(["-h"], true)).to_equal(0)
+        expect(cmd_update(["--help", "--json"], false)).to_equal(0)
+        expect(cmd_update(["greeting", "--help"], true)).to_equal(1)
+        expect(cmd_update([], true)).to_equal(1)
+        expect(cmd_update(["--frozen"], true)).to_equal(1)
+        expect(cmd_update(["--offline"], true)).to_equal(1)
+        expect(cmd_update(["--bogus"], true)).to_equal(1)
+        expect(cmd_update(["a", "b"], true)).to_equal(1)
+        expect(cmd_update(["--recover", "a"], true)).to_equal(1)
+        expect(cmd_update(["--recover", "--dev"], true)).to_equal(1)
+
+    it "supports --recover on empty and interrupted workspaces":
+        val raw = secure_temp_dir(get_temp_dir(), ".spm-cmd-update-recover-").unwrap()
+        val project = file_canonicalize(raw) ?? ""
+        expect(project == "").to_equal(false)
+        expect(cmd_update_in_dir(project, ["--recover", "--json"], false)).to_equal(0)
+
+        val source = project + "/publisher"
+        val old_target = project + "/old"
+        val new_target = project + "/new"
+        val packages = project + "/packages"
+        expect(dir_create_all(source)).to_equal(true)
+        expect(dir_create_all(packages)).to_equal(true)
+        _git_ok(["-C", source, "init", "-q"])
+        val c1 = _git_commit_pkg(source, "demo", "1.0.0")
+        _git_ok(["clone", "--no-hardlinks", "--quiet", "--", source, old_target])
+        val c2 = _git_commit_pkg(source, "demo", "2.0.0")
+        _git_ok(["clone", "--no-hardlinks", "--quiet", "--", source, new_target])
+
+        val old_lock = text_to_bytes_linear(generate_lock_content([
+            LockEntry(name: "demo", version: "1.0.0", source_type: "git", git_url: source, git_commit: c1, path: "")
+        ], "include_dev=false\n"))
+        val new_lock = text_to_bytes_linear(generate_lock_content([
+            LockEntry(name: "demo", version: "2.0.0", source_type: "git", git_url: source, git_commit: c2, path: "")
+        ], "include_dev=false\n"))
+        val journal = GitUpdateJournal(
+            alias: "demo", source: source, old_commit: c1, new_commit: c2,
+            old_target: old_target, new_target: new_target,
+            old_lock_sha256: package_bytes_sha256(old_lock).unwrap(),
+            new_lock_sha256: package_bytes_sha256(new_lock).unwrap()
+        )
+        val envelope = _git_update_encode_journal(journal)
+        expect(file_write_bytes_under_root(project, "package.lock.sdn", old_lock)).to_equal(true)
+        expect(publish_package_bytes_noreplace(project, GIT_UPDATE_JOURNAL, envelope).unwrap()).to_equal(true)
+        expect(create_package_link(packages, "demo", new_target)).to_equal(true)
+
+        expect(cmd_update_in_dir(project, ["--recover"], true)).to_equal(0)
+        expect(package_link_matches(packages + "/demo", old_target)).to_equal(true)
+        expect(path_entry_present(project + "/" + GIT_UPDATE_JOURNAL).unwrap()).to_equal(false)
+        dir_remove_all(project)
+
+    it "updates branch-tracking Git dependencies and respects --dev selection":
+        val raw = secure_temp_dir(get_temp_dir(), ".spm-cmd-update-live-").unwrap()
+        val root = file_canonicalize(raw) ?? ""
+        expect(root == "").to_equal(false)
+        val prev_storage_root = env_get("SIMPLE_USER_STORAGE_ROOT") ?? ""
+        val storage_root = root + "/storage"
+        expect(dir_create_all(storage_root)).to_equal(true)
+        env_set("SIMPLE_USER_STORAGE_ROOT", storage_root)
+
+        val project = root + "/workspace"
+        val packages = project + "/packages"
+        val pub_greeting = root + "/pub-greeting"
+        val pub_helper = root + "/pub-helper"
+        val old_greeting = root + "/old-greeting"
+        val old_helper = root + "/old-helper"
+        expect(dir_create_all(packages)).to_equal(true)
+        expect(dir_create_all(pub_greeting)).to_equal(true)
+        expect(dir_create_all(pub_helper)).to_equal(true)
+
+        _git_ok(["-C", pub_greeting, "init", "-q"])
+        _git_ok(["-C", pub_greeting, "checkout", "-q", "-b", "main"])
+        val g1 = _git_commit_pkg(pub_greeting, "greeting", "1.0.0")
+        _git_ok(["clone", "--no-hardlinks", "--quiet", "--", pub_greeting, old_greeting])
+
+        _git_ok(["-C", pub_helper, "init", "-q"])
+        _git_ok(["-C", pub_helper, "checkout", "-q", "-b", "main"])
+        val h1 = _git_commit_pkg(pub_helper, "helper", "1.0.0")
+        _git_ok(["clone", "--no-hardlinks", "--quiet", "--", pub_helper, old_helper])
+
+        val manifest = "name: consumer\nversion: 1.0.0\ndependencies:\n    greeting:\n        git: " + pub_greeting + "\n        branch: main\ndev_dependencies:\n    helper:\n        git: " + pub_helper + "\n        branch: main\n"
+        val lock_entries = [
+            LockEntry(name: "greeting", version: "1.0.0", source_type: "git", git_url: pub_greeting, git_commit: g1, path: ""),
+            LockEntry(name: "helper", version: "1.0.0", source_type: "git", git_url: pub_helper, git_commit: h1, path: "")
+        ]
+        val lock_bytes = text_to_bytes_linear(generate_lock_content(lock_entries, "include_dev=true\n" + manifest))
+        expect(file_write(project + "/package.sdn", manifest)).to_equal(true)
+        expect(file_write_bytes_under_root(project, "package.lock.sdn", lock_bytes)).to_equal(true)
+        expect(create_package_link(packages, "greeting", old_greeting)).to_equal(true)
+        expect(create_package_link(packages, "helper", old_helper)).to_equal(true)
+
+        val g2 = _git_commit_pkg(pub_greeting, "greeting", "1.1.0")
+        val h2 = _git_commit_pkg(pub_helper, "helper", "1.1.0")
+
+        # Without --dev, lock snapshot input_source (include_dev=true) rejects mismatched --dev exclusion
+        expect(cmd_update_in_dir(project, ["greeting"], true)).to_equal(1)
+
+        # With --dev, greeting updates to g2, and repeating is Unchanged (0)
+        expect(cmd_update_in_dir(project, ["greeting", "--dev", "--json"], false)).to_equal(0)
+        expect(git_commit_at(packages + "/greeting", "HEAD").unwrap()).to_equal(g2)
+        expect(cmd_update_in_dir(project, ["greeting", "--dev"], true)).to_equal(0)
+
+        # Dev dependency helper also updates with --dev
+        expect(cmd_update_in_dir(project, ["helper", "--dev"], true)).to_equal(0)
+        expect(git_commit_at(packages + "/helper", "HEAD").unwrap()).to_equal(h2)
+
+        env_set("SIMPLE_USER_STORAGE_ROOT", prev_storage_root)
+        dir_remove_all(root)

@@ -1,0 +1,298 @@
+# Pure managed closures store numeric array snapshots as inline scalar words.
+# Each capture starts with rank and numeric kind, followed by its root node.
+# A node contains layout, length and inclusive word count. Inner nodes contain
+# child records. Leaf nodes contain exact numeric bits, without heap handles.
+
+@unsafe(reason: "pure array owner validates a tagged runtime handle", capabilities: [ffi])
+extern fn array_is_valid(value: i64) -> i64
+@unsafe(reason: "reads layout from a validated live array header", capabilities: [ffi, raw_ptr])
+extern fn array_flags(value: i64) -> i64
+@unsafe(reason: "reads length from a validated live array header", capabilities: [ffi, raw_ptr])
+extern fn array_len_value(value: i64) -> i64
+@unsafe(reason: "borrows the storage pointer from a validated live array header", capabilities: [ffi, raw_ptr])
+extern fn array_items(value: i64) -> i64
+@unsafe(reason: "sets the initialized prefix on a private array with sufficient capacity", capabilities: [ffi, raw_ptr])
+extern fn set_array_len(value: i64, length: i64)
+@unsafe(reason: "pure owner allocates a bounded generic array in the current scope", capabilities: [ffi])
+extern fn rt_array_new(capacity: i64) -> i64
+@unsafe(reason: "pure owner allocates a bounded packed byte array in the current scope", capabilities: [ffi])
+extern fn rt_byte_array_new(capacity: i64) -> i64
+@unsafe(reason: "pure owner allocates a bounded packed unsigned array in the current scope", capabilities: [ffi])
+extern fn rt_array_new_with_cap_u64(capacity: i64) -> i64
+@unsafe(reason: "reads the caller's current allocator scope token", capabilities: [ffi])
+extern fn rt_allocation_owner_identity_v1() -> i64
+@unsafe(reason: "checks the numeric owner before signed value projection", capabilities: [ffi])
+extern fn signed_integer_is_valid(value: i64) -> i64
+@unsafe(reason: "identifies the numeric owner of a tagged runtime word", capabilities: [ffi])
+extern fn numeric_box_kind(value: i64) -> i64
+@unsafe(reason: "reads a validated signed integer runtime word", capabilities: [ffi])
+extern fn rt_value_as_int(value: i64) -> i64
+@unsafe(reason: "reads a validated unsigned integer runtime word", capabilities: [ffi])
+extern fn rt_value_as_u64(value: i64) -> i64
+@unsafe(reason: "reads exact IEEE-754 bits from a validated float word", capabilities: [ffi])
+extern fn snapshot_f64_bits(value: i64) -> i64
+@unsafe(reason: "constructs a signed word for the caller's validated scratch scope", capabilities: [ffi])
+extern fn rt_simple_core_snapshot_box_i64_v1(scope: i64, value: i64) -> i64
+@unsafe(reason: "constructs an unsigned word for the caller's validated scratch scope", capabilities: [ffi])
+extern fn rt_simple_core_snapshot_box_u64_v1(scope: i64, bits: i64) -> i64
+@unsafe(reason: "constructs an exact float word for the caller's validated scratch scope", capabilities: [ffi])
+extern fn snapshot_box_f64_bits(scope: i64, bits: i64) -> i64
+@unsafe(reason: "allocates a validated layout in the current invocation owner", capabilities: [ffi])
+extern fn snapshot_owner_array_new(owner: i64, capacity: i64, flags: i64) -> i64
+@unsafe(reason: "boxes a numeric word under the current invocation owner", capabilities: [ffi])
+extern fn snapshot_owner_box(owner: i64, kind: i64, bits: i64) -> i64
+@unsafe(reason: "reads a rollback position for the current invocation owner", capabilities: [ffi])
+extern fn snapshot_owner_mark(owner: i64) -> i64
+@unsafe(reason: "releases partial restoration allocations to a matching ledger position", capabilities: [ffi])
+extern fn snapshot_owner_rewind(owner: i64, mark: i64) -> i64
+@unsafe(reason: "borrows the bounded inline payload of a live managed closure", capabilities: [ffi, raw_ptr])
+extern fn snapshot_managed_span(closure: i64, offset: i64, words: i64, write: bool) -> i64
+@unsafe(reason: "loads one word at a validated index within a live snapshot or array", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "stores one word at a validated index within owned storage", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "loads one raw byte at a validated packed-array index", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "stores one raw byte at a validated packed-array index", capabilities: [ffi, raw_ptr])
+extern fn spl_store_u8(ptr: i64, offset: i64, value: i64)
+
+# Mirrors DATA_SEMANTIC_TYPE_MAX_DEPTH_V1. These runtime-only entrypoints
+# accept a bounded capture before a compiler can select this representation.
+const SNAPSHOT_RANK_LIMIT: i64 = 32
+const SNAPSHOT_ARRAY_LIMIT: i64 = 100000000
+const SNAPSHOT_NODE_LIMIT: i64 = 4096
+const SNAPSHOT_WORD_LIMIT: i64 = 16777216
+
+# The pure core runs on one thread; the codec makes no callbacks. Share one
+# node budget across all sibling visits so repeated source aliases cannot
+# defeat the bound by expanding into many allocated child arrays.
+extern fn core_memory_snapshot_context_v1(create: bool) -> i64
+extern fn core_memory_snapshot_set_budget_v1(state: i64, budget: i64)
+extern fn core_memory_snapshot_consume_node_v1(state: i64) -> bool
+
+@always_inline
+fn snapshot_load(ptr: i64, index: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_load_i64(ptr, index * 8)
+
+@always_inline
+fn snapshot_store(ptr: i64, index: i64, word: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_i64(ptr, index * 8, word)
+
+@always_inline
+fn snapshot_load_byte(ptr: i64, index: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_load_u8(ptr, index)
+
+@always_inline
+fn snapshot_store_byte(ptr: i64, index: i64, word: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_u8(ptr, index, word)
+
+# reason: shared pure snapshot ABI validates numeric rank, kind, and work budget
+@allow(primitive_api)
+pub fn snapshot_shape_valid(rank: i64, kind: i64, words: i64) -> bool:
+    rank >= 1 and rank <= SNAPSHOT_RANK_LIMIT and kind >= 1 and kind <= 3 and words >= 5 and words <= SNAPSHOT_WORD_LIMIT
+
+# Numeric kinds 1, 2 and 3 are signed, unsigned and float respectively.
+# reason: shared pure snapshot ABI validates numeric layout codes
+@allow(primitive_api)
+pub fn snapshot_layout_valid(layout: i64, rank: i64, kind: i64) -> bool:
+    if layout == 0: return true
+    if rank != 1: return false
+    if layout == 8: return kind == 1 or kind == 2
+    layout == 16 and kind == 2
+
+# Measure and encode by the same walk. A zero destination only measures.
+# Capacity and cursor are in words and bounded by snapshot_shape_valid.
+fn snapshot_encode_node(state: i64, array: i64, rank: i64, kind: i64, dst: i64, cursor: i64, capacity: i64) -> i64:
+    if capacity - cursor < 3 or not core_memory_snapshot_consume_node_v1(state):
+        return -1
+    if (array & 7) != 1: return -1
+    var layout = 0
+    var len = 0
+    var items = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if array_is_valid(array) == 0: return -1
+        layout = array_flags(array)
+        len = array_len_value(array)
+        items = array_items(array)
+    if not snapshot_layout_valid(layout, rank, kind):
+        return -1
+    var next = cursor + 3
+    if rank > 1:
+        if len > (capacity - next) / 3: return -1
+        var i = 0
+        while i < len:
+            next = snapshot_encode_node(state, snapshot_load(items, i), rank - 1, kind, dst, next, capacity)
+            if next < 0: return -1
+            i = i + 1
+    else:
+        if len > capacity - next: return -1
+        var i = 0
+        while i < len:
+            var bits = 0
+            if layout == 8:
+                bits = snapshot_load_byte(items, i)
+            else:
+                val word = snapshot_load(items, i)
+                if layout == 16:
+                    bits = word
+                else:
+                    unsafe(capabilities: [ffi]):
+                        if kind == 1:
+                            if signed_integer_is_valid(word) == 0: return -1
+                            bits = rt_value_as_int(word)
+                        elif kind == 2:
+                            if numeric_box_kind(word) != 0x55494E54: return -1
+                            bits = rt_value_as_u64(word)
+                        else:
+                            if numeric_box_kind(word) != 0x464C5431: return -1
+                            bits = snapshot_f64_bits(word)
+            if dst != 0: snapshot_store(dst, next + i, bits)
+            i = i + 1
+        next = next + len
+    if dst != 0:
+        snapshot_store(dst, cursor, layout)
+        snapshot_store(dst, cursor + 1, len)
+        snapshot_store(dst, cursor + 2, next - cursor)
+    next
+
+# reason: native snapshot layout uses machine-word lengths and tagged handles
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_array_words_v1(array: i64, rank: i64, kind: i64, budget: i64) -> i64:
+    if not snapshot_shape_valid(rank, kind, budget): return -1
+    val state = core_memory_snapshot_context_v1(true)
+    core_memory_snapshot_set_budget_v1(state, SNAPSHOT_NODE_LIMIT)
+    snapshot_encode_node(state, array, rank, kind, 0, 2, budget)
+
+# A failed encode invalidates the capture's rank marker. The caller releases
+# the unpublished managed closure on any failed capture.
+# reason: native snapshot ABI takes a managed closure and word span
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_array_encode_v1(closure: i64, offset: i64, words: i64, array: i64, rank: i64, kind: i64) -> i64:
+    if not snapshot_shape_valid(rank, kind, words): return 0
+    var dst = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        dst = snapshot_managed_span(closure, offset, words, true)
+    if dst == 0: return 0
+    snapshot_store(dst, 0, 0)
+    val state = core_memory_snapshot_context_v1(true)
+    core_memory_snapshot_set_budget_v1(state, SNAPSHOT_NODE_LIMIT)
+    if snapshot_encode_node(state, array, rank, kind, dst, 2, words) != words:
+        return 0
+    snapshot_store(dst, 1, kind)
+    snapshot_store(dst, 0, rank)
+    1
+
+fn snapshot_decode_node(state: i64, owner: i64, invocation: bool, src: i64, cursor: i64, end: i64, rank: i64, kind: i64) -> i64:
+    if end - cursor < 3 or not core_memory_snapshot_consume_node_v1(state):
+        return 0
+    val layout = snapshot_load(src, cursor)
+    val len = snapshot_load(src, cursor + 1)
+    if len < 0 or len > SNAPSHOT_ARRAY_LIMIT or not snapshot_layout_valid(layout, rank, kind):
+        return 0
+    if snapshot_load(src, cursor + 2) != end - cursor:
+        return 0
+    var next = cursor + 3
+    if rank > 1:
+        if len > (end - next) / 3: return 0
+    elif len != end - next:
+        return 0
+
+    var result = 0
+    unsafe(capabilities: [ffi]):
+        if invocation:
+            result = snapshot_owner_array_new(owner, len, layout)
+        elif layout == 8:
+            result = rt_byte_array_new(len)
+        elif layout == 16:
+            result = rt_array_new_with_cap_u64(len)
+        else:
+            result = rt_array_new(len)
+    if result == 0: return 0
+    var items = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        items = array_items(result)
+    var i = 0
+    while i < len:
+        if rank > 1:
+            if end - next < 3: return 0
+            val child_words = snapshot_load(src, next + 2)
+            if child_words < 3 or child_words > end - next: return 0
+            val child_end = next + child_words
+            val child = snapshot_decode_node(state, owner, invocation, src, next, child_end, rank - 1, kind)
+            if child == 0: return 0
+            snapshot_store(items, i, child)
+            next = child_end
+        else:
+            val bits = snapshot_load(src, next)
+            if layout == 8:
+                if bits < 0 or bits > 255: return 0
+                snapshot_store_byte(items, i, bits)
+            elif layout == 16:
+                snapshot_store(items, i, bits)
+            else:
+                var value = 3
+                unsafe(capabilities: [ffi]):
+                    if invocation:
+                        value = snapshot_owner_box(owner, kind, bits)
+                    elif kind == 1:
+                        value = rt_simple_core_snapshot_box_i64_v1(owner, bits)
+                    elif kind == 2:
+                        value = rt_simple_core_snapshot_box_u64_v1(owner, bits)
+                    else:
+                        value = snapshot_box_f64_bits(owner, bits)
+                if value == 3: return 0
+                snapshot_store(items, i, value)
+            next = next + 1
+        i = i + 1
+    if next != end: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        set_array_len(result, len)
+    result
+
+fn snapshot_restore_span(closure: i64, offset: i64, words: i64, rank: i64, kind: i64) -> i64:
+    if not snapshot_shape_valid(rank, kind, words): return 0
+    var src = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        src = snapshot_managed_span(closure, offset, words, false)
+    if src == 0: return 0
+    if snapshot_load(src, 0) != rank or snapshot_load(src, 1) != kind:
+        return 0
+    src
+
+# Restore fresh arrays in the caller's matching active scope. On either
+# outcome the caller ends that scope, which also reclaims partial restores.
+# reason: native snapshot ABI takes allocator identity and returns a tagged handle
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_array_restore_v1(scope: i64, closure: i64, offset: i64, words: i64, rank: i64, kind: i64) -> i64:
+    if scope <= 0: return 0
+    unsafe(capabilities: [ffi]):
+        if scope != rt_allocation_owner_identity_v1(): return 0
+    val src = snapshot_restore_span(closure, offset, words, rank, kind)
+    if src == 0: return 0
+    val state = core_memory_snapshot_context_v1(true)
+    core_memory_snapshot_set_budget_v1(state, SNAPSHOT_NODE_LIMIT)
+    snapshot_decode_node(state, scope, false, src, 2, words, rank, kind)
+
+# Restore into the active invocation owner, even while another invocation or
+# transient scope owns unrelated allocations. A failed restore only rewinds
+# this attempt. The result is borrowed until that owner ends.
+# reason: compiler ABI accepts an invocation token and a closure word span
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_array_restore_owned_v1(owner: i64, closure: i64, offset: i64, words: i64, rank: i64, kind: i64) -> i64:
+    var mark = -1
+    unsafe(capabilities: [ffi]):
+        mark = snapshot_owner_mark(owner)
+    if mark < 0: return 0
+    val src = snapshot_restore_span(closure, offset, words, rank, kind)
+    if src == 0: return 0
+    val state = core_memory_snapshot_context_v1(true)
+    core_memory_snapshot_set_budget_v1(state, SNAPSHOT_NODE_LIMIT)
+    val array = snapshot_decode_node(state, owner, true, src, 2, words, rank, kind)
+    if array == 0:
+        unsafe(capabilities: [ffi]):
+            snapshot_owner_rewind(owner, mark)
+    array

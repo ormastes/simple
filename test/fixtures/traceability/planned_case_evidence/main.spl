@@ -1,0 +1,54 @@
+# Direct native diagnostic of production passing evidence projection.
+use std.common.traceability.model.*
+use std.common.traceability.sidecar_v1.{TraceSidecarReferenceV1}
+use std.common.traceability.trace_ids_v1.{TraceSnapshotIdV1}
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.test_query.{TestLevel, TestCasePath, TestCaseName, TestCaseKey, TestRunId, TestPlannedCaseId,
+    TestPlannedCaseIdentity, TestAttemptIdentity, TestAttemptOrdinal, TestQueryStatus, TestQueryRow,
+    TestEvidenceProvenance, qualify_test_query_status}
+use std.common.traceability.passing_evidence_v1.{TraceRunOrderV1, TraceAttemptObservationV1, trace_passing_evidence_from_attempts_v1}
+
+fn _graph() -> TraceGraph:
+    TraceGraph(subject: SnapshotSubject(repository_id: "repo:test", snapshot_id: "snapshot:one",
+        kind: "git_commit", revision_id: "commit:one", tree_id: "tree:one", object_format: "sha256"),
+        input_manifest_id: "inputs:one", generation_id: "generation:one", complete: TraceCompletenessV1.Complete,
+        nodes: [TraceNode(id: "req:side", kind: TraceNodeKind.Requirement, title: "Sidecar verified")],
+        test_definitions: [], claims: [], origins: [], edge_origins: [], locators: [], diagnostics: [], edges: [])
+
+fn _obs(snapshot: text, run: i64, name: text, attempt: TestAttemptIdentity, status: TestQueryStatus) -> TraceAttemptObservationV1:
+    TraceAttemptObservationV1(snapshot: TraceSnapshotIdV1(value: snapshot), run_order: TraceRunOrderV1(value: run),
+        row: TestQueryRow(case_key: TestCaseKey(path: TestCasePath(value: "test/a_spec.spl"), name: TestCaseName(value: name)),
+            level: TestLevel.Other, run_id: TestRunId(value: "run-{run}"),
+            planned_case: TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: "case-{name}")),
+            attempt: attempt, status: status, qualification: qualify_test_query_status(status),
+            provenance: TestEvidenceProvenance.UnverifiedFrameworkObservation))
+
+fn main() -> i64:
+    val graph = _graph()
+    val side = [TraceSidecarReferenceV1(source_kind: "annotation", from_id: "req:side", relation: "verified_by",
+        path: "test/a_spec.spl", locator: "header", authority: "annotation-claim")]
+    val real = TestAttemptIdentity.StreamOrder(ordinal: TestAttemptOrdinal(value: 0))
+    val passed = _obs("snapshot:one", 1, "a", real, TestQueryStatus.Passed)
+    val pending = _obs("snapshot:one", 1, "b", TestAttemptIdentity.Missing, TestQueryStatus.Pending)
+    if trace_passing_evidence_from_attempts_v1(graph, side, [passed, pending]).len() != 0:
+        print "FAIL unstarted sibling qualified"
+        return 1
+    val recovered = _obs("snapshot:one", 2, "b", real, TestQueryStatus.Passed)
+    val all = trace_passing_evidence_from_attempts_v1(graph, side, [passed, pending, recovered])
+    if all.len() != 1 or all[0].requirement_id.value != "req:side":
+        print "FAIL recovered sibling not qualified"
+        return 2
+    val later_pending = _obs("snapshot:one", 2, "a", TestAttemptIdentity.Missing, TestQueryStatus.Pending)
+    if trace_passing_evidence_from_attempts_v1(graph, side, [passed, later_pending]).len() != 0:
+        print "FAIL later planned-only case did not supersede an old pass"
+        return 3
+    val retried = _obs("snapshot:one", 2, "a", real, TestQueryStatus.Passed)
+    if trace_passing_evidence_from_attempts_v1(graph, side, [retried, later_pending, passed]).len() != 1:
+        print "FAIL pending marker shadowed an actual same-run pass"
+        return 4
+    val stale = _obs("snapshot:old", 9, "a", TestAttemptIdentity.Missing, TestQueryStatus.Pending)
+    if trace_passing_evidence_from_attempts_v1(graph, side, [passed, stale]).len() != 1:
+        print "FAIL stale snapshot affected current evidence"
+        return 5
+    print "PASS frozen planned case evidence: sibling, recovery, later pending, same-run attempt, stale snapshot"
+    0

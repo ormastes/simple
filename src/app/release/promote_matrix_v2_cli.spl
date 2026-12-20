@@ -1,0 +1,340 @@
+# Release Promotion Matrix v2 CLI
+#
+# Fail-closed CLI entrypoint for evaluating Simple 1.0 candidate qualification
+# receipts in a directory, rendering the Markdown release support matrix, and
+# emitting a canonical `simple-promotion-verdict/2` SDN verdict summary.
+#
+# Usage:
+#   simple run src/app/release/promote_matrix_v2_cli.spl \
+#     --source-commit <sha> \
+#     --role <role> \
+#     --targets <csv|five-stable> \
+#     --receipts-dir <dir> \
+#     --out-md <path> \
+#     --out-sdn <path>
+
+use app.release.qualification_receipt_v2.{
+    QualificationReceiptV2,
+    PromotionDecisionV2,
+    evaluate_candidate_promotion_v2
+}
+use app.release.qualification_receipt_v2_io.{
+    FIVE_TRIPLE_SDK_TARGETS_V2,
+    parse_qualification_receipt_v2_sdn,
+    evaluate_five_triple_sdk_matrix_v2,
+    render_release_support_matrix_md
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_list, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded, file_write}
+use std.nogc_sync_mut.ffi.cli.{cli_get_args, cli_exit}
+
+pub val PROMOTION_VERDICT_SCHEMA_V2 = "simple-promotion-verdict/2"
+
+struct PromoteMatrixCliConfig:
+    source_commit: text
+    role: text
+    targets_spec: text
+    receipts_dir: text
+    out_md: text
+    out_sdn: text
+    show_help: bool
+
+fn _usage_text() -> text:
+    "Usage: promote_matrix_v2_cli --source-commit <sha> --role <role> --targets <csv|five-stable> --receipts-dir <dir> --out-md <path> --out-sdn <path>"
+
+fn _verdict_sdn_quote(value: text) -> text:
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\r", " ")
+    out = out.replace("\n", " ")
+    "\"" + out + "\""
+
+fn _append_sdn_list(lines: [text], key: text, items: [text]) -> [text]:
+    var out = lines
+    if items.len() == 0:
+        out.push("  " + key + ": []")
+        return out
+    out.push("  " + key + ":")
+    for item in items:
+        out.push("    - " + _verdict_sdn_quote(item))
+    out
+
+pub fn format_promotion_verdict_v2_sdn(
+    source_commit: text,
+    required_role: text,
+    decision: PromotionDecisionV2
+) -> text:
+    val admitted_str = if decision.admitted: "true" else: "false"
+    var lines: [text] = [
+        "# Simple 1.0 release promotion verdict (SDN)",
+        "verdict:",
+        "  schema: " + PROMOTION_VERDICT_SCHEMA_V2,
+        "  source_commit: " + _verdict_sdn_quote(source_commit),
+        "  required_role: " + _verdict_sdn_quote(required_role),
+        "  admitted: " + admitted_str
+    ]
+    lines = _append_sdn_list(lines, "qualified_targets", decision.qualified_targets)
+    lines = _append_sdn_list(lines, "missing_targets", decision.missing_targets)
+    lines = _append_sdn_list(lines, "reasons", decision.reasons)
+    lines.join("\n") + "\n"
+
+fn _strip_invocation_prefix(raw_args: [text]) -> [text]:
+    var start = 0
+    if raw_args.len() > 0:
+        # Skip executable name (argv[0]) when invoked directly or via `simple run <script>`
+        if not raw_args[0].starts_with("-"):
+            start = 1
+    if start < raw_args.len() and raw_args[start] == "run":
+        start = start + 1
+    if start < raw_args.len() and raw_args[start].ends_with(".spl"):
+        start = start + 1
+    if start < raw_args.len() and raw_args[start] == "--":
+        start = start + 1
+    var out: [text] = []
+    var i = start
+    while i < raw_args.len():
+        out.push(raw_args[i])
+        i = i + 1
+    out
+
+fn _parse_cli_args(args: [text]) -> Result<PromoteMatrixCliConfig, text>:
+    var source_commit = ""
+    var role = ""
+    var targets_spec = ""
+    var receipts_dir = ""
+    var out_md = ""
+    var out_sdn = ""
+    var show_help = false
+
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--help" or arg == "-h":
+            show_help = true
+            i = i + 1
+            continue
+        elif arg == "--source-commit":
+            if i + 1 >= args.len():
+                return Err("missing value for --source-commit")
+            source_commit = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--source-commit="):
+            source_commit = arg[16:]
+            i = i + 1
+        elif arg == "--role":
+            if i + 1 >= args.len():
+                return Err("missing value for --role")
+            role = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--role="):
+            role = arg[7:]
+            i = i + 1
+        elif arg == "--targets":
+            if i + 1 >= args.len():
+                return Err("missing value for --targets")
+            targets_spec = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--targets="):
+            targets_spec = arg[10:]
+            i = i + 1
+        elif arg == "--receipts-dir":
+            if i + 1 >= args.len():
+                return Err("missing value for --receipts-dir")
+            receipts_dir = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--receipts-dir="):
+            receipts_dir = arg[15:]
+            i = i + 1
+        elif arg == "--out-md":
+            if i + 1 >= args.len():
+                return Err("missing value for --out-md")
+            out_md = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--out-md="):
+            out_md = arg[9:]
+            i = i + 1
+        elif arg == "--out-sdn":
+            if i + 1 >= args.len():
+                return Err("missing value for --out-sdn")
+            out_sdn = args[i + 1]
+            i = i + 2
+        elif arg.starts_with("--out-sdn="):
+            out_sdn = arg[10:]
+            i = i + 1
+        else:
+            return Err("unknown argument: " + arg)
+
+    if show_help:
+        return Ok(PromoteMatrixCliConfig(
+            source_commit: "",
+            role: "",
+            targets_spec: "",
+            receipts_dir: "",
+            out_md: "",
+            out_sdn: "",
+            show_help: true
+        ))
+
+    if source_commit.trim() == "":
+        return Err("--source-commit is required")
+    if role.trim() == "":
+        return Err("--role is required")
+    if targets_spec.trim() == "":
+        return Err("--targets is required")
+    if receipts_dir.trim() == "":
+        return Err("--receipts-dir is required")
+    if out_md.trim() == "":
+        return Err("--out-md is required")
+    if out_sdn.trim() == "":
+        return Err("--out-sdn is required")
+
+    Ok(PromoteMatrixCliConfig(
+        source_commit: source_commit.trim(),
+        role: role.trim(),
+        targets_spec: targets_spec.trim(),
+        receipts_dir: receipts_dir.trim(),
+        out_md: out_md.trim(),
+        out_sdn: out_sdn.trim(),
+        show_help: false
+    ))
+
+fn _parse_targets(targets_spec: text) -> Result<[text], text>:
+    if targets_spec == "five-stable":
+        return Ok(FIVE_TRIPLE_SDK_TARGETS_V2)
+    var targets: [text] = []
+    for raw in targets_spec.split(","):
+        val item = raw.trim()
+        if item == "":
+            return Err("empty target entry in --targets: " + targets_spec)
+        targets.push(item)
+    if targets.len() == 0:
+        return Err("--targets must specify at least one target")
+    Ok(targets)
+
+fn _join_path(dir: text, entry: text) -> text:
+    if entry.starts_with("/"):
+        return entry
+    if dir.ends_with("/"):
+        return dir + entry
+    dir + "/" + entry
+
+fn _parent_dir(path: text) -> text:
+    var last_slash: i64 = -1
+    var i: i64 = 0
+    while i < path.len():
+        if path[i:i + 1] == "/":
+            last_slash = i
+        i = i + 1
+    if last_slash <= 0:
+        return ""
+    path[0:last_slash]
+
+fn _ensure_parent_dir(path: text):
+    val parent = _parent_dir(path)
+    if parent != "" and not is_dir(parent):
+        dir_create(parent, true)
+
+fn _collect_sorted_sdn_entries(receipts_dir: text) -> [text]:
+    val entries = dir_list(receipts_dir)
+    var sdn_files: [text] = []
+    for entry in entries:
+        if entry.ends_with(".sdn"):
+            sdn_files.push(entry)
+    sdn_files.sort()
+    sdn_files
+
+pub fn run_promote_matrix_v2_cli(args: [text]) -> i64:
+    val cfg_res = _parse_cli_args(args)
+    match cfg_res:
+        case Err(msg):
+            print "error: " + msg
+            print _usage_text()
+            return 1
+        case Ok(cfg):
+            if cfg.show_help:
+                print _usage_text()
+                return 0
+
+            val targets_res = _parse_targets(cfg.targets_spec)
+            var required_targets: [text] = []
+            match targets_res:
+                case Err(msg):
+                    print "error: " + msg
+                    return 1
+                case Ok(ts):
+                    required_targets = ts
+
+            var receipts: [QualificationReceiptV2] = []
+            var parse_errors: [text] = []
+
+            if not is_dir(cfg.receipts_dir):
+                parse_errors.push("receipts directory does not exist: " + cfg.receipts_dir)
+            else:
+                val sdn_entries = _collect_sorted_sdn_entries(cfg.receipts_dir)
+                for entry in sdn_entries:
+                    val full_path = _join_path(cfg.receipts_dir, entry)
+                    if not file_exists(full_path):
+                        parse_errors.push("receipt file vanished before read: " + entry)
+                        continue
+                    match file_read_regular_no_follow_bounded(full_path, 1048576):
+                        case Err(read_err):
+                            parse_errors.push("failed to read receipt " + entry + ": " + read_err)
+                        case Ok(content):
+                            match parse_qualification_receipt_v2_sdn(content):
+                                case Err(parse_err):
+                                    parse_errors.push("malformed receipt SDN " + entry + ": " + parse_err)
+                                case Ok(receipt):
+                                    receipts.push(receipt)
+
+            val base_decision = if cfg.targets_spec == "five-stable" and cfg.role == "hosted_sdk":
+                evaluate_five_triple_sdk_matrix_v2(cfg.source_commit, receipts)
+            else:
+                evaluate_candidate_promotion_v2(cfg.source_commit, cfg.role, required_targets, receipts)
+
+            var combined_reasons: [text] = []
+            for perr in parse_errors:
+                combined_reasons.push(perr)
+            for reason in base_decision.reasons:
+                combined_reasons.push(reason)
+
+            val final_admitted = base_decision.admitted and parse_errors.len() == 0
+            val final_decision = PromotionDecisionV2(
+                admitted: final_admitted,
+                qualified_targets: base_decision.qualified_targets,
+                missing_targets: base_decision.missing_targets,
+                reasons: combined_reasons
+            )
+
+            val md_out = render_release_support_matrix_md(
+                cfg.source_commit,
+                cfg.role,
+                required_targets,
+                receipts,
+                final_decision
+            )
+            val sdn_out = format_promotion_verdict_v2_sdn(
+                cfg.source_commit,
+                cfg.role,
+                final_decision
+            )
+
+            _ensure_parent_dir(cfg.out_md)
+            _ensure_parent_dir(cfg.out_sdn)
+
+            if not file_write(cfg.out_md, md_out):
+                print "error: failed to write Markdown support matrix to " + cfg.out_md
+                return 1
+            if not file_write(cfg.out_sdn, sdn_out):
+                print "error: failed to write SDN promotion verdict to " + cfg.out_sdn
+                return 1
+
+            print sdn_out
+            if final_decision.admitted and parse_errors.len() == 0:
+                return 0
+            return 1
+
+fn main():
+    val raw_args = cli_get_args()
+    val args = _strip_invocation_prefix(raw_args)
+    val rc = run_promote_matrix_v2_cli(args)
+    cli_exit(rc)

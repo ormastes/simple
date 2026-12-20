@@ -1,0 +1,159 @@
+# Local OS-authenticated IPC transport preparation, Unix listener binding,
+# and tab-framed line-protocol request/response codec & dispatcher.
+
+use common.types.{Count, Millis}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{package_chmod}
+use std.nogc_sync_mut.io.retained_file_abi.{geteuid}
+use std.nogc_sync_mut.io.local_ipc_v1.{LocalUnixListenTurnV1, local_unix_listen_v1}
+use app.browser.service.types.{BrowserServiceError, browser_service_error}
+use app.browser.service.ipc_auth.{
+    IPC_TRANSPORT_POSIX_SOCKET,
+    BrowserIpcEndpointPolicy,
+    BrowserIpcConnection,
+    browser_ipc_validate_endpoint,
+    browser_ipc_admit_connection
+}
+use app.browser.service.broker.{BrowserServiceBroker}
+use app.browser.service.cli_access.{browser_cli_execute}
+
+@allow(primitive_api)  # Wire protocol request frame
+pub struct BrowserWireRequest:
+    principal_id: text
+    grant_id: text
+    peer_pid: Count
+    args: [text]
+
+@allow(primitive_api)  # Wire protocol response status flag
+pub struct BrowserWireResponse:
+    ok: bool
+    code: text
+    payload: text
+
+@representation_boundary(kind: "ffi", reason: "Read effective UID for local IPC directory ownership", capabilities: ["ffi"])
+fn _transport_effective_uid() -> i64:
+    @when(os="linux"):
+    unsafe(capabilities: [ffi]):
+        return geteuid() as i64
+    @else:
+    return -1
+    @end
+
+pub fn browser_ipc_prepare_private_dir(dir_path: text, socket_name: text) -> Result<BrowserIpcEndpointPolicy, BrowserServiceError>:
+    if dir_path == "" or dir_path.contains("\0"):
+        return Err(browser_service_error("ipc_invalid_path", "IPC directory path must not be empty or contain NUL", false))
+    if socket_name == "" or socket_name.contains("/") or socket_name.contains("\\") or socket_name.contains("\0"):
+        return Err(browser_service_error("ipc_invalid_path", "IPC socket name must be a non-empty leaf filename", false))
+    if not dir_create_all(dir_path):
+        return Err(browser_service_error("ipc_dir_create_failed", "Failed to create private IPC directory: {dir_path}", false))
+    val chmod_rc = package_chmod(dir_path, 448)
+    if chmod_rc != 0:
+        return Err(browser_service_error("ipc_chmod_failed", "Failed to enforce 0700 mode on IPC directory {dir_path} (rc={chmod_rc})", false))
+    val uid = _transport_effective_uid()
+    if uid < 0:
+        return Err(browser_service_error("ipc_uid_unavailable", "Unable to determine effective user ID for IPC endpoint", false))
+    val socket_path = if dir_path.ends_with("/"): "{dir_path}{socket_name}" else: "{dir_path}/{socket_name}"
+    val policy = BrowserIpcEndpointPolicy(
+        transport_kind: IPC_TRANSPORT_POSIX_SOCKET,
+        socket_or_pipe_path: socket_path,
+        owner_uid_or_sid: "uid:{uid}",
+        dir_mode_octal: "0700",
+        restrictive_acl: true
+    )
+    val check = browser_ipc_validate_endpoint(policy)
+    if check.is_err():
+        return Err(check.unwrap_err())
+    Ok(policy)
+
+pub fn browser_local_unix_listen(policy: BrowserIpcEndpointPolicy, expected_service_uid: Count, backlog: Count) -> Result<LocalUnixListenTurnV1, BrowserServiceError>:
+    val check = browser_ipc_validate_endpoint(policy)
+    if check.is_err():
+        return Err(check.unwrap_err())
+    if policy.transport_kind != IPC_TRANSPORT_POSIX_SOCKET:
+        return Err(browser_service_error("ipc_unsupported_transport", "Local Unix listen requires POSIX Unix socket transport", false))
+    val turn = local_unix_listen_v1(policy.socket_or_pipe_path, expected_service_uid.value, backlog.value)
+    if turn.error != "" or turn.owner.is_none():
+        val msg = if turn.error != "": turn.error else: "local_unix_listen_failed"
+        return Err(browser_service_error("ipc_listen_failed", msg, false))
+    Ok(turn)
+
+fn _wire_escape_field(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+
+fn _wire_unescape_field(value: text) -> text:
+    val slash_chunks = value.split("\\\\")
+    var out_chunks: [text] = []
+    for chunk in slash_chunks:
+        out_chunks.push(chunk.replace("\\t", "\t").replace("\\n", "\n").replace("\\r", "\r"))
+    out_chunks.join("\\")
+
+pub fn browser_wire_encode_request(req: BrowserWireRequest) -> text:
+    var fields: [text] = [
+        _wire_escape_field(req.principal_id),
+        _wire_escape_field(req.grant_id),
+        "{req.peer_pid.value}"
+    ]
+    for arg in req.args:
+        fields.push(_wire_escape_field(arg))
+    fields.join("\t")
+
+pub fn browser_wire_decode_request(line: text) -> Result<BrowserWireRequest, BrowserServiceError>:
+    var clean = line
+    if clean.ends_with("\n"):
+        clean = clean.substring(0, clean.byte_len() - 1)
+    if clean.ends_with("\r"):
+        clean = clean.substring(0, clean.byte_len() - 1)
+    if clean == "":
+        return Err(browser_service_error("wire_empty_frame", "Wire request frame must not be empty", false))
+    val parts = clean.split("\t")
+    if parts.len() < 3:
+        return Err(browser_service_error("wire_malformed_frame", "Wire request frame requires principal_id, grant_id, and peer_pid", false))
+    val pid_opt = parts[2].to_int()
+    if pid_opt.is_none():
+        return Err(browser_service_error("wire_invalid_pid", "Invalid peer_pid in wire request: {parts[2]}", false))
+    val pid_val = pid_opt.unwrap()
+    if pid_val < 0:
+        return Err(browser_service_error("wire_invalid_pid", "peer_pid must be non-negative: {pid_val}", false))
+    var args: [text] = []
+    var i: i64 = 3
+    while i < parts.len():
+        args.push(_wire_unescape_field(parts[i]))
+        i = i + 1
+    Ok(BrowserWireRequest(
+        principal_id: _wire_unescape_field(parts[0]),
+        grant_id: _wire_unescape_field(parts[1]),
+        peer_pid: Count(value: pid_val),
+        args: args
+    ))
+
+@allow(primitive_api)  # Authenticated connection flag and wire response status
+pub fn browser_wire_handle_line(broker: BrowserServiceBroker, policy: BrowserIpcEndpointPolicy, raw_line: text, peer_uid_or_sid: text, authenticated: bool, now_ms: Millis) -> BrowserWireResponse:
+    val req_res = browser_wire_decode_request(raw_line)
+    if req_res.is_err():
+        val err = req_res.unwrap_err()
+        return BrowserWireResponse(ok: false, code: err.code, payload: err.message)
+    val req = req_res.unwrap()
+    val conn = BrowserIpcConnection(
+        connection_id: "ipc-{req.principal_id}-{req.peer_pid.value}",
+        principal_id: req.principal_id,
+        grant_id: req.grant_id,
+        peer_uid_or_sid: peer_uid_or_sid,
+        peer_pid: req.peer_pid,
+        authenticated: authenticated
+    )
+    val adm = browser_ipc_admit_connection(policy, conn)
+    if adm.is_err():
+        val err = adm.unwrap_err()
+        return BrowserWireResponse(ok: false, code: err.code, payload: err.message)
+    if req.args.len() == 1 and req.args[0] == "ping":
+        return BrowserWireResponse(ok: true, code: "ok", payload: "pong")
+    val exec_res = browser_cli_execute(broker, conn, req.args, now_ms)
+    match exec_res:
+        Ok(output):
+            BrowserWireResponse(ok: true, code: "ok", payload: output)
+        Err(err):
+            BrowserWireResponse(ok: false, code: err.code, payload: err.message)
+
+export BrowserWireRequest, BrowserWireResponse
+export browser_ipc_prepare_private_dir, browser_local_unix_listen
+export browser_wire_encode_request, browser_wire_decode_request, browser_wire_handle_line

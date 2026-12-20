@@ -1,0 +1,951 @@
+# Native C11 22-State Lexical Prefix Composition & StructuralIndex Bridge (Wave 9: W9-NATIVE-COMPOSE).
+#
+# Bridges Simple multi-file `[u8]` batches and optional 12-word/block candidate masks
+# (produced by CUDA `W8-GPU-PARSER`, Vulkan `W9-VULKAN-AMD`, or CPU SIMD) to the
+# freestanding/zero-ctor C11 provider `libsimple_lexical_compose_v1.so`.
+#
+# Key invariants:
+# - Reuses shared base parser contracts (`SourceSnapshot`, `ParseDialect`,
+#   `ParseError`, `StructuralIndex`, `StructuralBlockState`, `LexicalBlockStateV1`,
+#   `LexicalBlockSummaryV1`, `lexical_block_summary_scalar_v1`).
+# - Strictly resets initial 22-state lexical state at every file boundary.
+# - Fails closed under `RequireRequested` when the native DSO is absent or forced
+#   unavailable; falls back honestly to `lexical_block_summary_scalar_v1` under
+#   `AllowCpu` / `AllowScalar` with truthful telemetry (`native_compose_executed: false`).
+
+use compiler.common.structural_contracts.offload_profile.{OffloadFallbackPolicy}
+use std.common.structural.parse.dialect.{validate_parse_dialect}
+use std.common.structural.parse.parse_types.{ParseDialect}
+use std.common.structural.parse.contracts.{
+    SourceSnapshot, ParseError, ParseErrorCode, FallbackPolicy
+}
+use std.nogc_async_mut.structural.parse.structural_index.{
+    StructuralIndex, StructuralBlockState
+}
+use std.nogc_async_mut.structural.parse.lexical_block_summary_v1.{
+    LEXICAL_BLOCK_WIDTH_V1,
+    LexicalQuoteKindV1,
+    LexicalBlockStateV1,
+    LexicalBlockSummaryV1,
+    lexical_block_initial_state_v1,
+    lexical_block_state_valid_v1,
+    lexical_block_summary_scalar_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_transition_table_v1.{
+    lexical_transition_admitted_states_v1
+}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.nogc_sync_mut.sffi.dynamic.{
+    spl_dlopen, spl_dlsym, spl_dlclose,
+    spl_wffi_call_i64, spl_wffi_call_i64_with_bytes,
+    platform_lib_extension
+}
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, raw_read_u32s, raw_write_i64, rt_ptr_read_i64,
+    rt_write_u32s_to_raw
+}
+use std.io_runtime.{env_get, file_exists}
+
+extern fn rt_byte_array_new_len(len: i64) -> [u8]?
+
+pub val LEXICAL_COMPOSE_ABI_VERSION_V1: i64 = 1
+pub val LEXICAL_COMPOSE_BLOCK_WORDS_V1: i64 = 12
+pub val LEXICAL_COMPOSE_BLOCK_BYTES_V1: i64 = 48
+pub val LEXICAL_COMPOSE_FILE_WORDS_V1: i64 = 10
+pub val LEXICAL_COMPOSE_FILE_BYTES_V1: i64 = 40
+pub val LEXICAL_COMPOSE_IO_BYTES_V1: i64 = 96
+pub val LEXICAL_COMPOSE_RECEIPT_BYTES_V1: i64 = 72
+pub val LEXICAL_COMPOSE_GPU_RECEIPT_BYTES_V1: i64 = 88
+pub val LEXICAL_COMPOSE_DEFAULT_MIN_CUDA_BYTES_V1: i64 = 65536
+pub val LEXICAL_COMPOSE_PROVIDER_UNAVAILABLE_ERR_V1: text = "lexical_compose_provider_unavailable"
+pub val LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1: text = "gpu_lexical_provider_unavailable"
+
+val _COMPOSE_OK: i64 = 0
+val _GPU_OK: i64 = 0
+
+@allow(primitive_api) # Options for native C11 22-state lexical composition and optional CUDA scan
+pub struct LexicalNativeComposeOptionsV1:
+    provider_path: text
+    cuda_provider_path: text
+    use_cuda: bool
+    fallback: OffloadFallbackPolicy
+    min_cuda_bytes: i64
+    retain_block_structs: bool
+    build_structural_index: bool
+    force_compose_unavailable: bool
+    force_cuda_unavailable: bool
+
+@allow(primitive_api) # Per-file native composition result with structural offset range
+pub struct LexicalNativeComposeFileSummaryV1:
+    file_index: i64
+    byte_count: i64
+    block_count: i64
+    output_state: LexicalBlockStateV1
+    fallback_bits: u64
+    canonical_usable: bool
+    structural_count: i64
+    structural_offset_start: i64
+    blocks: [LexicalBlockSummaryV1]
+
+@allow(primitive_api) # Telemetry receipt for native C11 composition and optional CUDA scan
+pub struct LexicalNativeComposeReceiptV1:
+    native_compose_executed: bool
+    cuda_executed: bool
+    fallback_reason: text
+    files_scanned: i64
+    blocks_scanned: i64
+    total_bytes: i64
+    total_structural: i64
+    fast_skipped_blocks: i64
+    scalar_blocks: i64
+    h2d_us: i64
+    kernel_us: i64
+    d2h_us: i64
+    sync_us: i64
+    cuda_total_us: i64
+    compose_us: i64
+    total_us: i64
+
+@allow(primitive_api) # Multi-file batch result with optional compact StructuralIndex arrays
+pub struct LexicalNativeComposeBatchResultV1:
+    receipt: LexicalNativeComposeReceiptV1
+    files: [LexicalNativeComposeFileSummaryV1]
+    positions: [i64]
+    kinds: [i64]
+
+@allow(primitive_api) # Constructs default options for native lexical composition
+pub fn lexical_native_compose_default_options_v1() -> LexicalNativeComposeOptionsV1:
+    LexicalNativeComposeOptionsV1(
+        provider_path: "",
+        cuda_provider_path: "",
+        use_cuda: false,
+        fallback: OffloadFallbackPolicy.AllowCpu,
+        min_cuda_bytes: LEXICAL_COMPOSE_DEFAULT_MIN_CUDA_BYTES_V1,
+        retain_block_structs: true,
+        build_structural_index: true,
+        force_compose_unavailable: false,
+        force_cuda_unavailable: false
+    )
+
+# Process-wide resident DSO handles for native compose and optional CUDA mask provider.
+var _lnc_lib_handle: i64 = 0
+var _lnc_lib_path: text = ""
+var _lnc_dlopen_calls: i64 = 0
+var _lnc_fn_abi: i64 = 0
+var _lnc_fn_state_valid: i64 = 0
+var _lnc_fn_state_id: i64 = 0
+var _lnc_fn_admitted_state: i64 = 0
+var _lnc_fn_compose_block: i64 = 0
+var _lnc_fn_compose_io: i64 = 0
+
+var _lnc_cuda_handle: i64 = 0
+var _lnc_cuda_path: text = ""
+var _lnc_cuda_fn_avail: i64 = 0
+var _lnc_cuda_fn_scan: i64 = 0
+var _lnc_cuda_fn_shutdown: i64 = 0
+
+@allow(primitive_api) # Diagnostic counter for native compose dlopen calls
+pub fn lexical_native_compose_dlopen_count_v1() -> i64:
+    _lnc_dlopen_calls
+
+pub fn lexical_native_compose_reset_session_v1():
+    if _lnc_lib_handle > 0:
+        val _ = spl_dlclose(_lnc_lib_handle)
+    _lnc_lib_handle = 0
+    _lnc_lib_path = ""
+    _lnc_fn_abi = 0
+    _lnc_fn_state_valid = 0
+    _lnc_fn_state_id = 0
+    _lnc_fn_admitted_state = 0
+    _lnc_fn_compose_block = 0
+    _lnc_fn_compose_io = 0
+    if _lnc_cuda_handle > 0:
+        if _lnc_cuda_fn_shutdown > 0:
+            val _ = spl_wffi_call_i64(_lnc_cuda_fn_shutdown, [], 0)
+        val _ = spl_dlclose(_lnc_cuda_handle)
+    _lnc_cuda_handle = 0
+    _lnc_cuda_path = ""
+    _lnc_cuda_fn_avail = 0
+    _lnc_cuda_fn_scan = 0
+    _lnc_cuda_fn_shutdown = 0
+
+fn _lnc_resolve_compose_path(explicit: text) -> text:
+    if explicit != "":
+        return explicit
+    val env_path = env_get("SIMPLE_LEXICAL_COMPOSE_PROVIDER_PATH") ?? ""
+    if env_path != "":
+        return env_path
+    val ext = platform_lib_extension()
+    val candidates = [
+        "build/bootstrap/lexical-compose/libsimple_lexical_compose_v1{ext}",
+        "build/libsimple_lexical_compose_v1{ext}",
+        "bin/release/libsimple_lexical_compose_v1{ext}"
+    ]
+    var i = 0
+    while i < candidates.len():
+        if file_exists(candidates[i]):
+            return candidates[i]
+        i = i + 1
+    candidates[0]
+
+fn _lnc_resolve_cuda_path(explicit: text) -> text:
+    if explicit != "":
+        return explicit
+    val env_path = env_get("SIMPLE_GPU_LEXICAL_PROVIDER_PATH") ?? ""
+    if env_path != "":
+        return env_path
+    val ext = platform_lib_extension()
+    "build/bootstrap/gpu-lexical/libsimple_gpu_lexical_provider_v1{ext}"
+
+fn _lnc_ensure_compose_loaded(path: text) -> Result<bool, text>:
+    if _lnc_lib_handle > 0 and _lnc_lib_path == path:
+        return Ok(true)
+    if _lnc_lib_handle > 0:
+        val _ = spl_dlclose(_lnc_lib_handle)
+        _lnc_lib_handle = 0
+        _lnc_lib_path = ""
+    if path == "":
+        return Err("empty_provider_path")
+    if (path.contains("/") or path.contains("\\")) and not file_exists(path):
+        return Err("provider_artifact_missing:{path}")
+    _lnc_dlopen_calls = _lnc_dlopen_calls + 1
+    val handle = spl_dlopen(path)
+    if handle <= 0:
+        return Err("dlopen_failed:{path}")
+    val fn_abi = spl_dlsym(handle, "simple_lexical_compose_abi_version")
+    val fn_valid = spl_dlsym(handle, "simple_lexical_compose_state_valid")
+    val fn_sid = spl_dlsym(handle, "simple_lexical_compose_state_id")
+    val fn_adm = spl_dlsym(handle, "simple_lexical_compose_admitted_state")
+    val fn_blk = spl_dlsym(handle, "simple_lexical_compose_block_v1")
+    val fn_io = spl_dlsym(handle, "simple_lexical_compose_io_v1")
+    if fn_abi <= 0 or fn_valid <= 0 or fn_sid <= 0 or fn_adm <= 0 or fn_blk <= 0 or fn_io <= 0:
+        val _ = spl_dlclose(handle)
+        return Err("missing_symbols:{path}")
+    val abi = spl_wffi_call_i64(fn_abi, [], 0)
+    if abi != LEXICAL_COMPOSE_ABI_VERSION_V1:
+        val _ = spl_dlclose(handle)
+        return Err("abi_mismatch:{abi}")
+    _lnc_lib_handle = handle
+    _lnc_lib_path = path
+    _lnc_fn_abi = fn_abi
+    _lnc_fn_state_valid = fn_valid
+    _lnc_fn_state_id = fn_sid
+    _lnc_fn_admitted_state = fn_adm
+    _lnc_fn_compose_block = fn_blk
+    _lnc_fn_compose_io = fn_io
+    Ok(true)
+
+fn _lnc_ensure_cuda_loaded(path: text) -> Result<bool, text>:
+    if _lnc_cuda_handle > 0 and _lnc_cuda_path == path:
+        return Ok(true)
+    if _lnc_cuda_handle > 0:
+        if _lnc_cuda_fn_shutdown > 0:
+            val _ = spl_wffi_call_i64(_lnc_cuda_fn_shutdown, [], 0)
+        val _ = spl_dlclose(_lnc_cuda_handle)
+        _lnc_cuda_handle = 0
+        _lnc_cuda_path = ""
+    if path == "":
+        return Err("empty_cuda_provider_path")
+    if (path.contains("/") or path.contains("\\")) and not file_exists(path):
+        return Err("cuda_provider_missing:{path}")
+    val handle = spl_dlopen(path)
+    if handle <= 0:
+        return Err("cuda_dlopen_failed:{path}")
+    val fn_avail = spl_dlsym(handle, "simple_gpu_lexical_is_available")
+    val fn_scan = spl_dlsym(handle, "simple_gpu_lexical_scan_batch")
+    val fn_shutdown = spl_dlsym(handle, "simple_gpu_lexical_shutdown")
+    if fn_avail <= 0 or fn_scan <= 0 or fn_shutdown <= 0:
+        val _ = spl_dlclose(handle)
+        return Err("cuda_missing_symbols:{path}")
+    _lnc_cuda_handle = handle
+    _lnc_cuda_path = path
+    _lnc_cuda_fn_avail = fn_avail
+    _lnc_cuda_fn_scan = fn_scan
+    _lnc_cuda_fn_shutdown = fn_shutdown
+    Ok(true)
+
+@allow(primitive_api) # Packs 10-field LexicalBlockStateV1 into canonical uint32 wire encoding
+pub fn lexical_native_compose_pack_state_v1(s: LexicalBlockStateV1) -> u32:
+    val q: u32 = match s.quote_kind:
+        case LexicalQuoteKindV1.None: 0u32
+        case LexicalQuoteKindV1.Single: 1u32
+        case LexicalQuoteKindV1.Double: 2u32
+    var p: u32 = q
+    if s.escape_parity: p = p | (1u32 << 2u32)
+    if s.in_line_comment: p = p | (1u32 << 3u32)
+    if s.in_block_comment: p = p | (1u32 << 4u32)
+    if s.pending_raw_prefix: p = p | (1u32 << 5u32)
+    if s.pending_identifier: p = p | (1u32 << 6u32)
+    if s.pending_slash: p = p | (1u32 << 7u32)
+    if s.after_newline: p = p | (1u32 << 8u32)
+    p = p | (((s.pending_quote_run as u32) & 3u32) << 9u32)
+    p = p | ((s.pending_quote_byte as u32) << 16u32)
+    p
+
+@allow(primitive_api) # Unpacks canonical uint32 wire encoding into 10-field LexicalBlockStateV1
+pub fn lexical_native_compose_unpack_state_v1(packed: u32) -> LexicalBlockStateV1:
+    val qbits = packed & 3u32
+    val q = if qbits == 1u32:
+        LexicalQuoteKindV1.Single
+    elif qbits == 2u32:
+        LexicalQuoteKindV1.Double
+    else:
+        LexicalQuoteKindV1.None
+    LexicalBlockStateV1(
+        quote_kind: q,
+        escape_parity: (packed & (1u32 << 2u32)) != 0u32,
+        in_line_comment: (packed & (1u32 << 3u32)) != 0u32,
+        in_block_comment: (packed & (1u32 << 4u32)) != 0u32,
+        pending_quote_byte: ((packed >> 16u32) & 0xFFu32) as u8,
+        pending_quote_run: ((packed >> 9u32) & 3u32) as u8,
+        pending_raw_prefix: (packed & (1u32 << 5u32)) != 0u32,
+        pending_identifier: (packed & (1u32 << 6u32)) != 0u32,
+        pending_slash: (packed & (1u32 << 7u32)) != 0u32,
+        after_newline: (packed & (1u32 << 8u32)) != 0u32
+    )
+
+fn _lnc_u32_pair_to_u64(lo: u32, hi: u32) -> u64:
+    (lo as u64) | ((hi as u64) << 32u64)
+
+fn _lnc_u32_pair_to_i64(lo: u32, hi: u32) -> i64:
+    ((lo as u64) | ((hi as u64) << 32u64)) as i64
+
+fn _lnc_decode_block_summary(words: [u32], base: i64) -> LexicalBlockSummaryV1:
+    val in_st = lexical_native_compose_unpack_state_v1(words[base + 0])
+    val out_st = lexical_native_compose_unpack_state_v1(words[base + 1])
+    val bcount = words[base + 2]
+    val delim = words[base + 3]
+    val qmask = words[base + 4]
+    val emask = words[base + 5]
+    val cmask = words[base + 6]
+    val nmask = words[base + 7]
+    val fb = _lnc_u32_pair_to_u64(words[base + 8], words[base + 9])
+    val canon = words[base + 10] != 0u32
+    LexicalBlockSummaryV1(
+        input_state: in_st,
+        output_state: out_st,
+        byte_count: bcount,
+        quote_mask: qmask,
+        escape_mask: emask,
+        line_comment_mask: cmask,
+        newline_mask: nmask,
+        delimiter_mask: delim,
+        fallback_bits: fb,
+        canonical_usable: canon
+    )
+
+fn _lnc_flatten_files(files: [[u8]]) -> ([u8], [u32], [u32], i64, i64):
+    var total_bytes: i64 = 0
+    var total_blocks: i64 = 0
+    var starts: [u32] = []
+    var lens: [u32] = []
+    var f_idx = 0
+    while f_idx < files.len():
+        val flen = files[f_idx].len()
+        starts.push(total_bytes as u32)
+        lens.push(flen as u32)
+        total_bytes = total_bytes + flen
+        total_blocks = total_blocks + ((flen + 31) / 32)
+        f_idx = f_idx + 1
+    var flat: [u8] = rt_byte_array_new_len(total_bytes) ?? []
+    if flat.len() == total_bytes:
+        var pos = 0
+        f_idx = 0
+        while f_idx < files.len():
+            val fb = files[f_idx]
+            var j = 0
+            while j < fb.len():
+                flat[pos] = fb[j]
+                pos = pos + 1
+                j = j + 1
+            f_idx = f_idx + 1
+    else:
+        f_idx = 0
+        while f_idx < files.len():
+            val fb = files[f_idx]
+            var j = 0
+            while j < fb.len():
+                flat.push(fb[j])
+                j = j + 1
+            f_idx = f_idx + 1
+    (flat, starts, lens, total_bytes, total_blocks)
+
+fn _lnc_slice_block(bytes: [u8], start: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(bytes[start + i])
+        i = i + 1
+    out
+
+fn _lnc_run_scalar_fallback(
+    files: [[u8]],
+    options: LexicalNativeComposeOptionsV1,
+    fallback_reason: text,
+    t_total_start: i64
+) -> LexicalNativeComposeBatchResultV1:
+    val t_compose_start = time_now_nanos()
+    var file_summaries: [LexicalNativeComposeFileSummaryV1] = []
+    var positions: [i64] = []
+    var kinds: [i64] = []
+    var total_bytes: i64 = 0
+    var total_blocks: i64 = 0
+    var total_structural: i64 = 0
+    var f_idx = 0
+    while f_idx < files.len():
+        val fbytes = files[f_idx]
+        val flen = fbytes.len()
+        total_bytes = total_bytes + flen
+        var state = lexical_block_initial_state_v1()
+        var blocks: [LexicalBlockSummaryV1] = []
+        var file_fallback: u64 = 0u64
+        var file_canonical: bool = true
+        val file_struct_start = total_structural
+        var file_struct_count: i64 = 0
+        var offset: i64 = 0
+        var f_blocks: i64 = 0
+        while offset < flen:
+            val rem = flen - offset
+            val cnt = if rem > (LEXICAL_BLOCK_WIDTH_V1 as i64): (LEXICAL_BLOCK_WIDTH_V1 as i64) else: rem
+            val blk = _lnc_slice_block(fbytes, offset, cnt)
+            val summary = lexical_block_summary_scalar_v1(blk, state).unwrap()
+            var dm = summary.delimiter_mask
+            var dbit: i64 = 0
+            while dm != 0u32:
+                if (dm & 1u32) != 0u32:
+                    val pos = offset + dbit
+                    if options.build_structural_index:
+                        positions.push(pos)
+                        kinds.push(fbytes[pos] as i64)
+                    file_struct_count = file_struct_count + 1
+                    total_structural = total_structural + 1
+                dm = dm >> 1u32
+                dbit = dbit + 1
+            file_fallback = file_fallback | summary.fallback_bits
+            file_canonical = file_canonical and summary.canonical_usable and (file_fallback == 0u64)
+            state = summary.output_state
+            if options.retain_block_structs:
+                blocks.push(summary)
+            offset = offset + cnt
+            f_blocks = f_blocks + 1
+            total_blocks = total_blocks + 1
+        file_summaries.push(LexicalNativeComposeFileSummaryV1(
+            file_index: f_idx,
+            byte_count: flen,
+            block_count: f_blocks,
+            output_state: state,
+            fallback_bits: file_fallback,
+            canonical_usable: file_canonical,
+            structural_count: file_struct_count,
+            structural_offset_start: file_struct_start,
+            blocks: blocks
+        ))
+        f_idx = f_idx + 1
+    val t_end = time_now_nanos()
+    val compose_us = if t_end > t_compose_start: (t_end - t_compose_start) / 1000 else: 0
+    val total_us = if t_end > t_total_start: (t_end - t_total_start) / 1000 else: 0
+    LexicalNativeComposeBatchResultV1(
+        receipt: LexicalNativeComposeReceiptV1(
+            native_compose_executed: false,
+            cuda_executed: false,
+            fallback_reason: fallback_reason,
+            files_scanned: files.len(),
+            blocks_scanned: total_blocks,
+            total_bytes: total_bytes,
+            total_structural: total_structural,
+            fast_skipped_blocks: 0,
+            scalar_blocks: total_blocks,
+            h2d_us: 0,
+            kernel_us: 0,
+            d2h_us: 0,
+            sync_us: 0,
+            cuda_total_us: 0,
+            compose_us: compose_us,
+            total_us: total_us
+        ),
+        files: file_summaries,
+        positions: positions,
+        kinds: kinds
+    )
+
+# Single-block differential entrypoint (tests all 22 admitted input states directly).
+pub fn lexical_native_compose_block_v1(
+    bytes: [u8],
+    input: LexicalBlockStateV1,
+    provider_path: text
+) -> Result<LexicalBlockSummaryV1, text>:
+    if bytes.len() as u64 > LEXICAL_BLOCK_WIDTH_V1:
+        return Err("block_too_wide")
+    if not lexical_block_state_valid_v1(input):
+        return Err("invalid_input_state")
+    match _lnc_ensure_compose_loaded(_lnc_resolve_compose_path(provider_path)):
+        case Err(e): return Err("{LEXICAL_COMPOSE_PROVIDER_UNAVAILABLE_ERR_V1}:{e}")
+        case Ok(_): 0
+    val packed_in = lexical_native_compose_pack_state_v1(input)
+    val out_ptr = raw_alloc(LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+    if out_ptr <= 0:
+        return Err("staging_alloc_failed")
+    val rc = spl_wffi_call_i64_with_bytes(
+        _lnc_fn_compose_block,
+        [],
+        bytes,
+        0,
+        bytes.len(),
+        [packed_in as i64, 0, out_ptr]
+    )
+    if rc != _COMPOSE_OK:
+        raw_free(out_ptr, LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+        return Err("compose_block_failed:{rc}")
+    val words = raw_read_u32s(out_ptr, LEXICAL_COMPOSE_BLOCK_WORDS_V1)
+    raw_free(out_ptr, LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+    Ok(_lnc_decode_block_summary(words, 0))
+
+fn _lnc_execute_native_batch(
+    files: [[u8]],
+    options: LexicalNativeComposeOptionsV1,
+    allow_cuda: bool,
+    t_total_start: i64
+) -> Result<LexicalNativeComposeBatchResultV1, text>:
+    var total_bytes: i64 = 0
+    var i = 0
+    while i < files.len():
+        total_bytes = total_bytes + files[i].len()
+        i = i + 1
+
+    if options.force_compose_unavailable:
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{LEXICAL_COMPOSE_PROVIDER_UNAVAILABLE_ERR_V1}: forced_unavailable")
+        return Ok(_lnc_run_scalar_fallback(
+            files, options, LEXICAL_COMPOSE_PROVIDER_UNAVAILABLE_ERR_V1, t_total_start))
+
+    val compose_path = _lnc_resolve_compose_path(options.provider_path)
+    match _lnc_ensure_compose_loaded(compose_path):
+        case Err(e):
+            if options.fallback == OffloadFallbackPolicy.RequireRequested:
+                return Err("{LEXICAL_COMPOSE_PROVIDER_UNAVAILABLE_ERR_V1}: {e}")
+            return Ok(_lnc_run_scalar_fallback(
+                files, options, LEXICAL_COMPOSE_PROVIDER_UNAVAILABLE_ERR_V1, t_total_start))
+        case Ok(_): 0
+
+    val (flat_bytes, starts, lens, flat_total, total_blocks) = _lnc_flatten_files(files)
+    val file_count = files.len()
+    val starts_ptr = if file_count > 0: raw_alloc(file_count * 4) else: 0
+    val lens_ptr = if file_count > 0: raw_alloc(file_count * 4) else: 0
+    val out_files_ptr = if file_count > 0: raw_alloc(file_count * LEXICAL_COMPOSE_FILE_BYTES_V1) else: 0
+    val out_blocks_ptr = if options.retain_block_structs and total_blocks > 0:
+        raw_alloc(total_blocks * LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+    else:
+        0
+    val index_cap = if options.build_structural_index and flat_total > 0: flat_total else: 0
+    val pos_ptr = if index_cap > 0: raw_alloc(index_cap * 8) else: 0
+    val kinds_ptr = if index_cap > 0: raw_alloc(index_cap * 8) else: 0
+    val io_ptr = raw_alloc(LEXICAL_COMPOSE_IO_BYTES_V1)
+    val receipt_ptr = raw_alloc(LEXICAL_COMPOSE_RECEIPT_BYTES_V1)
+
+    if io_ptr <= 0 or receipt_ptr <= 0 or (file_count > 0 and (starts_ptr <= 0 or lens_ptr <= 0 or out_files_ptr <= 0)):
+        if starts_ptr > 0: raw_free(starts_ptr, file_count * 4)
+        if lens_ptr > 0: raw_free(lens_ptr, file_count * 4)
+        if out_files_ptr > 0: raw_free(out_files_ptr, file_count * LEXICAL_COMPOSE_FILE_BYTES_V1)
+        if out_blocks_ptr > 0: raw_free(out_blocks_ptr, total_blocks * LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+        if pos_ptr > 0: raw_free(pos_ptr, index_cap * 8)
+        if kinds_ptr > 0: raw_free(kinds_ptr, index_cap * 8)
+        if io_ptr > 0: raw_free(io_ptr, LEXICAL_COMPOSE_IO_BYTES_V1)
+        if receipt_ptr > 0: raw_free(receipt_ptr, LEXICAL_COMPOSE_RECEIPT_BYTES_V1)
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{LEXICAL_COMPOSE_PROVIDER_UNAVAILABLE_ERR_V1}: staging_alloc_failed")
+        return Ok(_lnc_run_scalar_fallback(
+            files, options, LEXICAL_COMPOSE_PROVIDER_UNAVAILABLE_ERR_V1, t_total_start))
+
+    if file_count > 0:
+        val _ = rt_write_u32s_to_raw(starts_ptr, starts)
+        val _ = rt_write_u32s_to_raw(lens_ptr, lens)
+
+    # Optional CUDA candidate-mask pre-scan when requested and above crossover threshold.
+    var block_words_ptr: i64 = 0
+    var block_words_cap: i64 = 0
+    var cuda_executed: bool = false
+    var fallback_reason: text = ""
+    var h2d_us: i64 = 0
+    var kernel_us: i64 = 0
+    var d2h_us: i64 = 0
+    var sync_us: i64 = 0
+    var cuda_total_us: i64 = 0
+
+    if allow_cuda and options.use_cuda:
+        if options.force_cuda_unavailable:
+            if options.fallback == OffloadFallbackPolicy.RequireRequested:
+                if starts_ptr > 0: raw_free(starts_ptr, file_count * 4)
+                if lens_ptr > 0: raw_free(lens_ptr, file_count * 4)
+                if out_files_ptr > 0: raw_free(out_files_ptr, file_count * LEXICAL_COMPOSE_FILE_BYTES_V1)
+                if out_blocks_ptr > 0: raw_free(out_blocks_ptr, total_blocks * LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+                if pos_ptr > 0: raw_free(pos_ptr, index_cap * 8)
+                if kinds_ptr > 0: raw_free(kinds_ptr, index_cap * 8)
+                raw_free(io_ptr, LEXICAL_COMPOSE_IO_BYTES_V1)
+                raw_free(receipt_ptr, LEXICAL_COMPOSE_RECEIPT_BYTES_V1)
+                return Err("{LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1}: forced_unavailable")
+            fallback_reason = LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1
+        elif flat_total < options.min_cuda_bytes and options.fallback != OffloadFallbackPolicy.RequireRequested:
+            fallback_reason = "below_min_cuda_bytes"
+        elif file_count > 0 and total_blocks > 0:
+            val cuda_path = _lnc_resolve_cuda_path(options.cuda_provider_path)
+            var cuda_ok = false
+            match _lnc_ensure_cuda_loaded(cuda_path):
+                case Err(ce):
+                    if options.fallback == OffloadFallbackPolicy.RequireRequested:
+                        if starts_ptr > 0: raw_free(starts_ptr, file_count * 4)
+                        if lens_ptr > 0: raw_free(lens_ptr, file_count * 4)
+                        if out_files_ptr > 0: raw_free(out_files_ptr, file_count * LEXICAL_COMPOSE_FILE_BYTES_V1)
+                        if out_blocks_ptr > 0: raw_free(out_blocks_ptr, total_blocks * LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+                        if pos_ptr > 0: raw_free(pos_ptr, index_cap * 8)
+                        if kinds_ptr > 0: raw_free(kinds_ptr, index_cap * 8)
+                        raw_free(io_ptr, LEXICAL_COMPOSE_IO_BYTES_V1)
+                        raw_free(receipt_ptr, LEXICAL_COMPOSE_RECEIPT_BYTES_V1)
+                        return Err("{LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1}: {ce}")
+                    fallback_reason = LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1
+                case Ok(_):
+                    cuda_ok = spl_wffi_call_i64(_lnc_cuda_fn_avail, [], 0) == 1
+                    if not cuda_ok:
+                        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+                            if starts_ptr > 0: raw_free(starts_ptr, file_count * 4)
+                            if lens_ptr > 0: raw_free(lens_ptr, file_count * 4)
+                            if out_files_ptr > 0: raw_free(out_files_ptr, file_count * LEXICAL_COMPOSE_FILE_BYTES_V1)
+                            if out_blocks_ptr > 0: raw_free(out_blocks_ptr, total_blocks * LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+                            if pos_ptr > 0: raw_free(pos_ptr, index_cap * 8)
+                            if kinds_ptr > 0: raw_free(kinds_ptr, index_cap * 8)
+                            raw_free(io_ptr, LEXICAL_COMPOSE_IO_BYTES_V1)
+                            raw_free(receipt_ptr, LEXICAL_COMPOSE_RECEIPT_BYTES_V1)
+                            return Err("{LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1}: device_missing")
+                        fallback_reason = LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1
+
+            if cuda_ok:
+                block_words_cap = total_blocks * LEXICAL_COMPOSE_BLOCK_WORDS_V1
+                block_words_ptr = raw_alloc(block_words_cap * 4)
+                val gpu_receipt_ptr = raw_alloc(LEXICAL_COMPOSE_GPU_RECEIPT_BYTES_V1)
+                if block_words_ptr > 0 and gpu_receipt_ptr > 0:
+                    var zi = 0
+                    while zi < LEXICAL_COMPOSE_GPU_RECEIPT_BYTES_V1:
+                        raw_write_i64(gpu_receipt_ptr, zi, 0)
+                        zi = zi + 8
+                    val gpu_rc = spl_wffi_call_i64_with_bytes(
+                        _lnc_cuda_fn_scan,
+                        [],
+                        flat_bytes,
+                        0,
+                        flat_total,
+                        [starts_ptr, lens_ptr, file_count, block_words_ptr, block_words_cap, gpu_receipt_ptr]
+                    )
+                    val g_status = rt_ptr_read_i64(gpu_receipt_ptr, 0)
+                    val g_blocks = rt_ptr_read_i64(gpu_receipt_ptr, 24)
+                    if gpu_rc == _GPU_OK and g_status == _GPU_OK and g_blocks == total_blocks:
+                        cuda_executed = true
+                        h2d_us = rt_ptr_read_i64(gpu_receipt_ptr, 40)
+                        kernel_us = rt_ptr_read_i64(gpu_receipt_ptr, 48)
+                        d2h_us = rt_ptr_read_i64(gpu_receipt_ptr, 56)
+                        sync_us = rt_ptr_read_i64(gpu_receipt_ptr, 64)
+                        cuda_total_us = rt_ptr_read_i64(gpu_receipt_ptr, 72)
+                    else:
+                        raw_free(block_words_ptr, block_words_cap * 4)
+                        block_words_ptr = 0
+                        block_words_cap = 0
+                        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+                            raw_free(gpu_receipt_ptr, LEXICAL_COMPOSE_GPU_RECEIPT_BYTES_V1)
+                            if starts_ptr > 0: raw_free(starts_ptr, file_count * 4)
+                            if lens_ptr > 0: raw_free(lens_ptr, file_count * 4)
+                            if out_files_ptr > 0: raw_free(out_files_ptr, file_count * LEXICAL_COMPOSE_FILE_BYTES_V1)
+                            if out_blocks_ptr > 0: raw_free(out_blocks_ptr, total_blocks * LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+                            if pos_ptr > 0: raw_free(pos_ptr, index_cap * 8)
+                            if kinds_ptr > 0: raw_free(kinds_ptr, index_cap * 8)
+                            raw_free(io_ptr, LEXICAL_COMPOSE_IO_BYTES_V1)
+                            raw_free(receipt_ptr, LEXICAL_COMPOSE_RECEIPT_BYTES_V1)
+                            return Err("{LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1}: scan_failed_{gpu_rc}")
+                        fallback_reason = LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1
+                else:
+                    if block_words_ptr > 0: raw_free(block_words_ptr, block_words_cap * 4)
+                    block_words_ptr = 0
+                    block_words_cap = 0
+                if gpu_receipt_ptr > 0:
+                    raw_free(gpu_receipt_ptr, LEXICAL_COMPOSE_GPU_RECEIPT_BYTES_V1)
+
+    # Populate SimpleLexicalComposeIoV1 (96 bytes).
+    raw_write_i64(io_ptr, 0, starts_ptr)
+    raw_write_i64(io_ptr, 8, lens_ptr)
+    raw_write_i64(io_ptr, 16, file_count)
+    raw_write_i64(io_ptr, 24, block_words_ptr)
+    raw_write_i64(io_ptr, 32, block_words_cap)
+    raw_write_i64(io_ptr, 40, out_blocks_ptr)
+    raw_write_i64(io_ptr, 48, if out_blocks_ptr > 0: total_blocks else: 0)
+    raw_write_i64(io_ptr, 56, out_files_ptr)
+    raw_write_i64(io_ptr, 64, file_count)
+    raw_write_i64(io_ptr, 72, pos_ptr)
+    raw_write_i64(io_ptr, 80, kinds_ptr)
+    raw_write_i64(io_ptr, 88, index_cap)
+
+    var ri = 0
+    while ri < LEXICAL_COMPOSE_RECEIPT_BYTES_V1:
+        raw_write_i64(receipt_ptr, ri, 0)
+        ri = ri + 8
+
+    val rc = spl_wffi_call_i64_with_bytes(
+        _lnc_fn_compose_io,
+        [],
+        flat_bytes,
+        0,
+        flat_total,
+        [io_ptr, receipt_ptr]
+    )
+
+    val r_status = rt_ptr_read_i64(receipt_ptr, 0)
+    val r_blocks = rt_ptr_read_i64(receipt_ptr, 24)
+    val r_total_struct = rt_ptr_read_i64(receipt_ptr, 32)
+    val r_fast_skip = rt_ptr_read_i64(receipt_ptr, 40)
+    val r_scalar = rt_ptr_read_i64(receipt_ptr, 48)
+    val r_compose_us = rt_ptr_read_i64(receipt_ptr, 56)
+
+    if rc != _COMPOSE_OK or r_status != _COMPOSE_OK:
+        if block_words_ptr > 0: raw_free(block_words_ptr, block_words_cap * 4)
+        if starts_ptr > 0: raw_free(starts_ptr, file_count * 4)
+        if lens_ptr > 0: raw_free(lens_ptr, file_count * 4)
+        if out_files_ptr > 0: raw_free(out_files_ptr, file_count * LEXICAL_COMPOSE_FILE_BYTES_V1)
+        if out_blocks_ptr > 0: raw_free(out_blocks_ptr, total_blocks * LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+        if pos_ptr > 0: raw_free(pos_ptr, index_cap * 8)
+        if kinds_ptr > 0: raw_free(kinds_ptr, index_cap * 8)
+        raw_free(io_ptr, LEXICAL_COMPOSE_IO_BYTES_V1)
+        raw_free(receipt_ptr, LEXICAL_COMPOSE_RECEIPT_BYTES_V1)
+        return Err("compose_io_failed:{rc}")
+
+    var file_words: [u32] = []
+    if file_count > 0:
+        file_words = raw_read_u32s(out_files_ptr, file_count * LEXICAL_COMPOSE_FILE_WORDS_V1)
+    var block_words_out: [u32] = []
+    if out_blocks_ptr > 0 and total_blocks > 0:
+        block_words_out = raw_read_u32s(out_blocks_ptr, total_blocks * LEXICAL_COMPOSE_BLOCK_WORDS_V1)
+    var pos_words: [u32] = []
+    if pos_ptr > 0 and r_total_struct > 0:
+        pos_words = raw_read_u32s(pos_ptr, r_total_struct * 2)
+    var kind_words: [u32] = []
+    if kinds_ptr > 0 and r_total_struct > 0:
+        kind_words = raw_read_u32s(kinds_ptr, r_total_struct * 2)
+
+    if block_words_ptr > 0: raw_free(block_words_ptr, block_words_cap * 4)
+    if starts_ptr > 0: raw_free(starts_ptr, file_count * 4)
+    if lens_ptr > 0: raw_free(lens_ptr, file_count * 4)
+    if out_files_ptr > 0: raw_free(out_files_ptr, file_count * LEXICAL_COMPOSE_FILE_BYTES_V1)
+    if out_blocks_ptr > 0: raw_free(out_blocks_ptr, total_blocks * LEXICAL_COMPOSE_BLOCK_BYTES_V1)
+    if pos_ptr > 0: raw_free(pos_ptr, index_cap * 8)
+    if kinds_ptr > 0: raw_free(kinds_ptr, index_cap * 8)
+    raw_free(io_ptr, LEXICAL_COMPOSE_IO_BYTES_V1)
+    raw_free(receipt_ptr, LEXICAL_COMPOSE_RECEIPT_BYTES_V1)
+
+    var file_summaries: [LexicalNativeComposeFileSummaryV1] = []
+    var global_blk: i64 = 0
+    var fi = 0
+    while fi < file_count:
+        val fbase = fi * LEXICAL_COMPOSE_FILE_WORDS_V1
+        val f_len = file_words[fbase + 1] as i64
+        val f_blks = file_words[fbase + 2] as i64
+        val f_out_st = lexical_native_compose_unpack_state_v1(file_words[fbase + 3])
+        val f_fb = _lnc_u32_pair_to_u64(file_words[fbase + 4], file_words[fbase + 5])
+        val f_canon = file_words[fbase + 6] != 0u32
+        val f_scount = file_words[fbase + 7] as i64
+        val f_sstart = _lnc_u32_pair_to_i64(file_words[fbase + 8], file_words[fbase + 9])
+        var blk_list: [LexicalBlockSummaryV1] = []
+        if out_blocks_ptr > 0:
+            var bi = 0
+            while bi < f_blks:
+                blk_list.push(_lnc_decode_block_summary(block_words_out, (global_blk + bi) * LEXICAL_COMPOSE_BLOCK_WORDS_V1))
+                bi = bi + 1
+        global_blk = global_blk + f_blks
+        file_summaries.push(LexicalNativeComposeFileSummaryV1(
+            file_index: fi,
+            byte_count: f_len,
+            block_count: f_blks,
+            output_state: f_out_st,
+            fallback_bits: f_fb,
+            canonical_usable: f_canon,
+            structural_count: f_scount,
+            structural_offset_start: f_sstart,
+            blocks: blk_list
+        ))
+        fi = fi + 1
+
+    var positions: [i64] = []
+    var kinds: [i64] = []
+    if options.build_structural_index and r_total_struct > 0:
+        var si = 0
+        while si < r_total_struct:
+            positions.push(_lnc_u32_pair_to_i64(pos_words[si * 2], pos_words[si * 2 + 1]))
+            kinds.push(_lnc_u32_pair_to_i64(kind_words[si * 2], kind_words[si * 2 + 1]))
+            si = si + 1
+
+    val t_end = time_now_nanos()
+    val total_us = if t_end > t_total_start: (t_end - t_total_start) / 1000 else: 0
+
+    Ok(LexicalNativeComposeBatchResultV1(
+        receipt: LexicalNativeComposeReceiptV1(
+            native_compose_executed: true,
+            cuda_executed: cuda_executed,
+            fallback_reason: fallback_reason,
+            files_scanned: file_count,
+            blocks_scanned: r_blocks,
+            total_bytes: flat_total,
+            total_structural: r_total_struct,
+            fast_skipped_blocks: r_fast_skip,
+            scalar_blocks: r_scalar,
+            h2d_us: h2d_us,
+            kernel_us: kernel_us,
+            d2h_us: d2h_us,
+            sync_us: sync_us,
+            cuda_total_us: cuda_total_us,
+            compose_us: r_compose_us,
+            total_us: total_us
+        ),
+        files: file_summaries,
+        positions: positions,
+        kinds: kinds
+    ))
+
+@allow(primitive_api) # Batched native C11 22-state composition over multi-file bytes
+pub fn lexical_native_compose_batch_v1(
+    files: [[u8]],
+    options: LexicalNativeComposeOptionsV1
+) -> Result<LexicalNativeComposeBatchResultV1, text>:
+    val t_start = time_now_nanos()
+    _lnc_execute_native_batch(files, options, false, t_start)
+
+@allow(primitive_api) # Combined CUDA candidate-mask scan + native C11 22-state composition and index
+pub fn lexical_native_compose_and_index_cuda_v1(
+    files: [[u8]],
+    options: LexicalNativeComposeOptionsV1
+) -> Result<LexicalNativeComposeBatchResultV1, text>:
+    val t_start = time_now_nanos()
+    var opts = options
+    opts.use_cuda = true
+    _lnc_execute_native_batch(files, opts, true, t_start)
+
+fn _lnc_admitted_state_id(states: [LexicalBlockStateV1], target: LexicalBlockStateV1) -> i64:
+    var i = 0
+    while i < states.len():
+        if states[i] == target:
+            return i
+        i = i + 1
+    -1
+
+@allow(primitive_api) # Shared base parser StructuralIndex builder backed by native C11 composition
+pub fn lexical_native_build_structural_index_v1(
+    dialect: ParseDialect,
+    snapshot: SourceSnapshot,
+    policy: FallbackPolicy,
+    options: LexicalNativeComposeOptionsV1
+) -> Result<StructuralIndex, ParseError>:
+    match validate_parse_dialect(dialect):
+        case Err(err):
+            return Err(ParseError(
+                code: ParseErrorCode.InvalidDialect,
+                message: err.message,
+                span: None
+            ))
+        case Ok(()):
+            0
+    var opts = options
+    opts.fallback = match policy:
+        case FallbackPolicy.RequireRequested: OffloadFallbackPolicy.RequireRequested
+        case FallbackPolicy.AllowScalar: OffloadFallbackPolicy.AllowCpu
+    opts.retain_block_structs = true
+    opts.build_structural_index = true
+    val t_start = time_now_nanos()
+    val batch = match _lnc_execute_native_batch([snapshot.bytes], opts, opts.use_cuda, t_start):
+        case Err(msg):
+            return Err(ParseError(
+                code: ParseErrorCode.RequiredModeUnavailable,
+                message: msg,
+                span: None
+            ))
+        case Ok(b): b
+
+    val states = lexical_transition_admitted_states_v1()
+    var blocks: [StructuralBlockState] = []
+    if batch.files.len() > 0:
+        val fblocks = batch.files[0].blocks
+        var bi = 0
+        while bi < fblocks.len():
+            val blk = fblocks[bi]
+            val entry_id = _lnc_admitted_state_id(states, blk.input_state)
+            val exit_id = _lnc_admitted_state_id(states, blk.output_state)
+            val digest = "{blk.byte_count}:{blk.delimiter_mask}:{blk.fallback_bits}:{entry_id}:{exit_id}"
+            blocks.push(StructuralBlockState(
+                entry_state: entry_id,
+                exit_state: exit_id,
+                digest: digest
+            ))
+            bi = bi + 1
+    Ok(StructuralIndex(positions: batch.positions, kinds: batch.kinds, blocks: blocks))
+
+# Raw-pointer WFFI benchmark helper for zero-copy 31-sample compose sweeps.
+@allow(primitive_api) # Zero-copy raw SFFI benchmark bridge for native C11 composition
+pub fn lexical_native_compose_raw_bench_v1(
+    provider_path: text,
+    src_ptr: i64,
+    total_bytes: i64,
+    io_ptr: i64,
+    receipt_ptr: i64
+) -> Result<i64, text>:
+    match _lnc_ensure_compose_loaded(_lnc_resolve_compose_path(provider_path)):
+        case Err(e): return Err(e)
+        case Ok(_): 0
+    val rc = spl_wffi_call_i64(
+        _lnc_fn_compose_io,
+        [src_ptr, total_bytes, io_ptr, receipt_ptr],
+        4
+    )
+    Ok(rc)
+
+# Raw-pointer WFFI benchmark helper combining CUDA mask scan + native C11 compose.
+@allow(primitive_api) # Zero-copy raw SFFI benchmark bridge for CUDA + native compose pipeline
+pub fn lexical_native_cuda_compose_raw_bench_v1(
+    compose_provider_path: text,
+    cuda_provider_path: text,
+    src_ptr: i64,
+    total_bytes: i64,
+    starts_ptr: i64,
+    lens_ptr: i64,
+    file_count: i64,
+    block_words_ptr: i64,
+    block_words_cap: i64,
+    gpu_receipt_ptr: i64,
+    io_ptr: i64,
+    compose_receipt_ptr: i64
+) -> Result<i64, text>:
+    match _lnc_ensure_cuda_loaded(_lnc_resolve_cuda_path(cuda_provider_path)):
+        case Err(e): return Err(e)
+        case Ok(_): 0
+    match _lnc_ensure_compose_loaded(_lnc_resolve_compose_path(compose_provider_path)):
+        case Err(e): return Err(e)
+        case Ok(_): 0
+    val gpu_rc = spl_wffi_call_i64(
+        _lnc_cuda_fn_scan,
+        [src_ptr, total_bytes, starts_ptr, lens_ptr, file_count, block_words_ptr, block_words_cap, gpu_receipt_ptr],
+        8
+    )
+    if gpu_rc != _GPU_OK:
+        return Err("cuda_scan_failed:{gpu_rc}")
+    val comp_rc = spl_wffi_call_i64(
+        _lnc_fn_compose_io,
+        [src_ptr, total_bytes, io_ptr, compose_receipt_ptr],
+        4
+    )
+    Ok(comp_rc)
+
+export LEXICAL_COMPOSE_ABI_VERSION_V1, LEXICAL_COMPOSE_BLOCK_WORDS_V1, LEXICAL_COMPOSE_BLOCK_BYTES_V1
+export LEXICAL_COMPOSE_FILE_WORDS_V1, LEXICAL_COMPOSE_FILE_BYTES_V1
+export LEXICAL_COMPOSE_IO_BYTES_V1, LEXICAL_COMPOSE_RECEIPT_BYTES_V1, LEXICAL_COMPOSE_GPU_RECEIPT_BYTES_V1
+export LEXICAL_COMPOSE_DEFAULT_MIN_CUDA_BYTES_V1
+export LEXICAL_COMPOSE_PROVIDER_UNAVAILABLE_ERR_V1, LEXICAL_COMPOSE_CUDA_UNAVAILABLE_ERR_V1
+export LexicalNativeComposeOptionsV1, LexicalNativeComposeFileSummaryV1
+export LexicalNativeComposeReceiptV1, LexicalNativeComposeBatchResultV1
+export lexical_native_compose_default_options_v1, lexical_native_compose_dlopen_count_v1
+export lexical_native_compose_reset_session_v1
+export lexical_native_compose_pack_state_v1, lexical_native_compose_unpack_state_v1
+export lexical_native_compose_block_v1
+export lexical_native_compose_batch_v1, lexical_native_compose_and_index_cuda_v1
+export lexical_native_build_structural_index_v1
+export lexical_native_compose_raw_bench_v1, lexical_native_cuda_compose_raw_bench_v1

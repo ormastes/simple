@@ -1,0 +1,410 @@
+"""
+# JS DOM Bridge
+
+Bridges the JS interpreter to the browser engine BeDomNode tree.
+Provides document.getElementById, textContent, style, classList,
+and addEventListener integration from JS to the canonical DOM.
+"""
+
+#![allow(REQC001)]
+#![allow(REQC004)]
+#![allow(unnamed_duplicate_typed_args)]
+
+use std.gc_async_mut.gpu.browser_engine.dom.{
+    BeDomNode, be_dom_has_class_token
+}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomNodeRoute, DomIdentityIndex
+}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_node_for_route, be_dom_replace_node_at_route, be_dom_set_children,
+    be_dom_query_selector_route_indexed, be_dom_query_selector_all_routes_indexed,
+    be_dom_add_child, be_dom_remove_child, be_dom_insert_before
+}
+
+fn _bridge_assign_node_ids(node: BeDomNode, mut index: DomIdentityIndex) -> BeDomNode:
+    var cur = node
+    var changed = false
+    if cur.node_id <= 0:
+        cur.node_id = index._alloc_node_id()
+        changed = true
+    if cur.children.len() > 0:
+        var kids = cur.children
+        var any_child_changed = false
+        var i = 0
+        while i < kids.len():
+            val assigned = _bridge_assign_node_ids(kids[i], index)
+            if assigned.node_id != kids[i].node_id or changed:
+                kids[i] = assigned
+                any_child_changed = true
+            i = i + 1
+        if any_child_changed:
+            cur = be_dom_set_children(cur, kids)
+    cur
+
+fn _bridge_remove_class_token(raw: text, cls: text) -> text:
+    if raw == "" or cls == "":
+        return raw
+    if raw == cls:
+        return ""
+    var parts: [text] = []
+    for tok in raw.split(" "):
+        if tok != "" and tok != cls:
+            parts.push(tok)
+    if parts.len() == 0:
+        return ""
+    parts.join(" ")
+# =========================================================================
+# Event listener registration
+# =========================================================================
+
+pub class JsDomListener:
+    """A registered DOM event listener."""
+    route: DomNodeRoute
+    event_type: text
+    callback_id: i64
+
+# =========================================================================
+# DOM Bridge
+# =========================================================================
+
+pub class JsDomBridge:
+    """Bridges JS interpreter calls to BeDomNode mutations.
+
+    Holds a mutable DOM root, tracks dirty state, and manages
+    event listener registrations for JS event dispatch.
+    """
+    _root: BeDomNode
+    _identity_index: DomIdentityIndex
+    _dirty: bool
+    _listeners: [JsDomListener]
+
+    static fn new(root: BeDomNode, index: DomIdentityIndex) -> JsDomBridge:
+        """Create one bridge from the session-published DOM/index pair."""
+        JsDomBridge(
+            _root: root,
+            _identity_index: index,
+            _dirty: false,
+            _listeners: []
+        )
+
+    me root() -> BeDomNode:
+        """Return the current DOM root."""
+        self._root
+
+    me dirty() -> bool:
+        """True if JS has mutated the DOM since last clear_dirty()."""
+        self._dirty
+
+    me clear_dirty():
+        """Reset the dirty flag."""
+        self._dirty = false
+
+    me index() -> DomIdentityIndex:
+        """Return the live DomIdentityIndex held by this bridge."""
+        self._identity_index
+
+    # reason: DOM bridge revision counter accessor returns monotonically increasing generation i64
+    # @allow(primitive_api)
+    me topology_rev() -> i64:
+        """Return the topology revision counter from the live index."""
+        self._identity_index.topology_rev
+
+    # reason: DOM bridge revision counter accessor returns monotonically increasing attribute i64
+    # @allow(primitive_api)
+    me attr_rev() -> i64:
+        """Return the attribute revision counter from the live index."""
+        self._identity_index.attr_rev
+
+    # reason: DOM bridge revision counter accessor returns monotonically increasing text i64
+    # @allow(primitive_api)
+    me text_rev() -> i64:
+        """Return the text revision counter from the live index."""
+        self._identity_index.text_rev
+
+    # reason: DOM bridge revision counter accessor returns monotonically increasing style i64
+    # @allow(primitive_api)
+    me style_rev() -> i64:
+        """Return the style revision counter from the live index."""
+        self._identity_index.style_rev
+
+    # reason: DOM bridge telemetry counter accessor returns incremental sync count i64
+    # @allow(primitive_api)
+    me incremental_sync_count() -> i64:
+        """Return the incremental sync count from the live index."""
+        self._identity_index.incremental_sync_count
+
+    # reason: DOM bridge telemetry counter accessor returns full rebuild count i64
+    # @allow(primitive_api)
+    me full_rebuild_count() -> i64:
+        """Return the full rebuild count from the live index."""
+        self._identity_index.full_rebuild_count
+
+    me route_for_author_id(author_id: text) -> DomNodeRoute?:
+        """Resolve document.getElementById into a stable page-object route."""
+        self._identity_index.route_for_author_id(author_id)
+
+    me author_id_for_route(route: DomNodeRoute) -> text?:
+        """Project an author ID for page code without authorizing by text."""
+        self._identity_index.author_id_for_route(route)
+
+    me node_for_route(route: DomNodeRoute) -> BeDomNode?:
+        """Resolve only a live route from this bridge's session generation."""
+        be_dom_node_for_route(self._root, self._identity_index, route)
+
+    me find_by_id(author_id: text) -> DomNodeRoute?:
+        """Resolve document.getElementById to a stable page-object route."""
+        self.route_for_author_id(author_id)
+
+    me query_selector(selector: text) -> DomNodeRoute?:
+        """Resolve the first selector match using DomIdentityIndex + Tier-1 bitmasks."""
+        be_dom_query_selector_route_indexed(self._root, self._identity_index, selector)
+
+    me query_selector_all(selector: text) -> [DomNodeRoute]:
+        """Resolve all selector matches in document order using DomIdentityIndex."""
+        be_dom_query_selector_all_routes_indexed(self._root, self._identity_index, selector)
+
+    me set_text_content(route: DomNodeRoute, value: text) -> bool:
+        """Update text content on a generation-qualified node and sync the tree."""
+        var node = match self.node_for_route(route):
+            Some(v): v
+            None: return false
+        var has_elem_child = false
+        var ei = 0
+        while ei < node.children.len():
+            if node.children[ei].tag_name != "#text":
+                has_elem_child = true
+                break
+            ei = ei + 1
+        if has_elem_child:
+            var ci = node.children.len() - 1
+            while ci >= 0:
+                val ch = node.children[ci]
+                val ch_route = DomNodeRoute(generation: self._identity_index.generation, node_id: ch.node_id)
+                val _ = self._identity_index._remove_child_subtree(route, ch_route)
+                ci = ci - 1
+            node.children = []
+            node.data = value
+            self._root = be_dom_replace_node_at_route(self._root, self._identity_index, route, node)
+            self._identity_index._mark_text_mutated()
+        else:
+            node.children = []
+            node.data = value
+            self._root = be_dom_replace_node_at_route(self._root, self._identity_index, route, node)
+            val _ = self._identity_index._sync_text_children_only(route, node)
+        self._dirty = true
+        true
+
+    me set_style_prop(
+        route: DomNodeRoute, prop: text, value: text
+    ) -> bool:
+        """Update a CSS style property on a generation-qualified node."""
+        var node = match self.node_for_route(route):
+            Some(v): v
+            None: return false
+        val prev_style = node.get_attr("style")
+        node.set_style(prop, value)
+        self._root = be_dom_replace_node_at_route(self._root, self._identity_index, route, node)
+        self._identity_index._sync_node_style(route, node, prev_style)
+        self._dirty = true
+        true
+
+    # reason: DOM bridge class membership probe matches existing bool query API
+    # @allow(primitive_api)
+    me has_class(route: DomNodeRoute, cls: text) -> bool:
+        """Return true if the addressed node has CSS class `cls`."""
+        val node = match self.node_for_route(route):
+            Some(v): v
+            None: return false
+        be_dom_has_class_token(node.get_attr("class"), cls)
+
+    me add_class(route: DomNodeRoute, cls: text) -> bool:
+        """Add a CSS class on a generation-qualified node and sync index buckets."""
+        var node = match self.node_for_route(route):
+            Some(v): v
+            None: return false
+        val clean = cls.trim()
+        val prev_cls = node.get_attr("class")
+        if clean != "" and not be_dom_has_class_token(prev_cls, clean):
+            val base = prev_cls.trim()
+            val updated = if base == "": clean else: base + " " + clean
+            node.set_attr("class", updated)
+            self._root = be_dom_replace_node_at_route(self._root, self._identity_index, route, node)
+            self._identity_index._sync_node_attr(route, node, "class", prev_cls)
+        self._dirty = true
+        true
+
+    me remove_class(route: DomNodeRoute, cls: text) -> bool:
+        """Remove a CSS class on a generation-qualified node and sync index buckets."""
+        var node = match self.node_for_route(route):
+            Some(v): v
+            None: return false
+        val prev_cls = node.get_attr("class")
+        if cls != "" and be_dom_has_class_token(prev_cls, cls):
+            val updated = _bridge_remove_class_token(prev_cls, cls)
+            if updated == "":
+                node.remove_attr("class")
+            else:
+                node.set_attr("class", updated)
+            self._root = be_dom_replace_node_at_route(self._root, self._identity_index, route, node)
+            self._identity_index._sync_node_attr(route, node, "class", prev_cls)
+        self._dirty = true
+        true
+
+    # reason: DOM bridge toggle_class returns boolean resulting presence
+    # @allow(primitive_api)
+    me toggle_class(route: DomNodeRoute, cls: text) -> bool:
+        """Toggle a CSS class on a generation-qualified node."""
+        if self.has_class(route, cls):
+            val _ = self.remove_class(route, cls)
+            return false
+        val _ = self.add_class(route, cls)
+        true
+
+    me get_attribute(route: DomNodeRoute, name: text) -> text:
+        """Read an attribute on a generation-qualified node."""
+        val node = match self.node_for_route(route):
+            Some(v): v
+            None: return ""
+        node.get_attr(name)
+
+    # reason: DOM bridge attribute presence probe matches DOM API contract
+    # @allow(primitive_api)
+    me has_attribute(route: DomNodeRoute, name: text) -> bool:
+        """Check whether an attribute exists on a generation-qualified node."""
+        val node = match self.node_for_route(route):
+            Some(v): v
+            None: return false
+        node.has_attr(name)
+
+    # reason: DOM bridge mutation returns boolean status matching add_class/set_style_prop
+    # @allow(primitive_api)
+    me set_attribute(route: DomNodeRoute, name: text, value: text) -> bool:
+        """Set an attribute on a generation-qualified node and sync index buckets."""
+        var node = match self.node_for_route(route):
+            Some(v): v
+            None: return false
+        val prev_val = node.get_attr(name)
+        node.set_attr(name, value)
+        self._root = be_dom_replace_node_at_route(self._root, self._identity_index, route, node)
+        self._identity_index._sync_node_attr(route, node, name, prev_val)
+        self._dirty = true
+        true
+
+    # reason: DOM bridge mutation returns boolean status matching add_class/set_style_prop
+    # @allow(primitive_api)
+    me remove_attribute(route: DomNodeRoute, name: text) -> bool:
+        """Remove an attribute on a generation-qualified node and sync index buckets."""
+        var node = match self.node_for_route(route):
+            Some(v): v
+            None: return false
+        val had_attr = node.has_attr(name)
+        if had_attr:
+            val prev_val = node.get_attr(name)
+            node.remove_attr(name)
+            self._root = be_dom_replace_node_at_route(self._root, self._identity_index, route, node)
+            self._identity_index._sync_node_attr(route, node, name, prev_val)
+        self._dirty = true
+        true
+
+    # reason: DOM bridge tree mutation returns boolean status matching bridge contract
+    # @allow(primitive_api)
+    me append_child(parent_route: DomNodeRoute, child: BeDomNode) -> bool:
+        """Append child node to parent_route and incrementally update DomIdentityIndex."""
+        var parent = match self.node_for_route(parent_route):
+            Some(v): v
+            None: return false
+        val prev_next_id = self._identity_index._next_node_id
+        val assigned = _bridge_assign_node_ids(child, self._identity_index)
+        val inserted = self._identity_index._insert_child_subtree(parent_route, assigned, None)
+        if inserted.is_none():
+            self._identity_index._next_node_id = prev_next_id
+            return false
+        be_dom_add_child(parent, assigned)
+        self._root = be_dom_replace_node_at_route(self._root, self._identity_index, parent_route, parent)
+        self._dirty = true
+        true
+
+    # reason: DOM bridge tree mutation returns boolean status matching bridge contract
+    # @allow(primitive_api)
+    me insert_before(parent_route: DomNodeRoute, child: BeDomNode, ref_route: DomNodeRoute) -> bool:
+        """Insert child before ref_route under parent_route and incrementally update index."""
+        var parent = match self.node_for_route(parent_route):
+            Some(v): v
+            None: return false
+        val prev_next_id = self._identity_index._next_node_id
+        val assigned = _bridge_assign_node_ids(child, self._identity_index)
+        val inserted = self._identity_index._insert_child_subtree(parent_route, assigned, Some(ref_route))
+        if inserted.is_none():
+            self._identity_index._next_node_id = prev_next_id
+            return false
+        be_dom_insert_before(parent, assigned, ref_route.node_id)
+        self._root = be_dom_replace_node_at_route(self._root, self._identity_index, parent_route, parent)
+        self._dirty = true
+        true
+
+    # reason: DOM bridge tree mutation returns boolean status matching bridge contract
+    # @allow(primitive_api)
+    me remove_child(parent_route: DomNodeRoute, child_route: DomNodeRoute) -> bool:
+        """Remove child_route from parent_route and incrementally update index."""
+        var parent = match self.node_for_route(parent_route):
+            Some(v): v
+            None: return false
+        if not self._identity_index._remove_child_subtree(parent_route, child_route):
+            return false
+        be_dom_remove_child(parent, child_route.node_id)
+        self._root = be_dom_replace_node_at_route(self._root, self._identity_index, parent_route, parent)
+        self._dirty = true
+        true
+
+    me add_event_listener(
+        route: DomNodeRoute, event_type: text, callback_id: i64
+    ) -> bool:
+        """Register a JS callback on a live generation-qualified route."""
+        if self.node_for_route(route).is_none():
+            return false
+        self._listeners.push(JsDomListener(
+            route: route,
+            event_type: event_type,
+            callback_id: callback_id
+        ))
+        true
+
+    me remove_event_listener(
+        route: DomNodeRoute, event_type: text, callback_id: i64
+    ) -> bool:
+        """Remove a listener only through its original document route."""
+        if self.node_for_route(route).is_none():
+            return false
+        var new_list: [JsDomListener] = []
+        var removed = false
+        var i = 0
+        while i < self._listeners.len():
+            val l = self._listeners[i]
+            if l.route.generation.value == route.generation.value and
+               l.route.node_id == route.node_id and
+               l.event_type == event_type and l.callback_id == callback_id:
+                removed = true
+            else:
+                new_list.push(l)
+            i = i + 1
+        self._listeners = new_list
+        removed
+
+    me get_listeners(route: DomNodeRoute, event_type: text) -> [i64]:
+        """Return callbacks in registration order for a live typed route."""
+        if self.node_for_route(route).is_none():
+            return []
+        var result: [i64] = []
+        var i = 0
+        while i < self._listeners.len():
+            val l = self._listeners[i]
+            if l.route.generation.value == route.generation.value and
+               l.route.node_id == route.node_id and l.event_type == event_type:
+                result.push(l.callback_id)
+            i = i + 1
+        result
+
+    me listener_count() -> i32:
+        """Return total number of registered listeners."""
+        self._listeners.len()

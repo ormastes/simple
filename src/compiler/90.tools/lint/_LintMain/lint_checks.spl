@@ -1,0 +1,1069 @@
+# Linter check_* rule implementations.
+use std.tooling.easy_fix.types.{FixConfidence, Replacement, EasyFix}
+use std.tooling.easy_fix.types.{easyfix_id, easyfix_description, easyfix_replacements}
+use compiler.tools.lint._LintMain.config_and_model.{
+    LintConfig, LintDiag, LintFileResult, LintProfile, LintReadFileResult,
+    LintRunResult, Linter, apply_config_level, find_project_sdn, lint_read_file,
+    lint_suppression_issue_level, resolve_lint_config, resolve_lint_config_with_lines,
+    resolve_prepared_lint_config_with_lines, should_keep_lint_result
+}
+use compiler.tools.lint._LintMain.gpu_2d_perf_lints.{lint_gpu_2d_perf}
+use compiler.tools.lint._LintMain.rule_cost_tier.{
+    lint_active_config_admits_rule_v1, lint_admit_and_record_v1,
+    lint_clear_active_config_v1, lint_rule_admitted_for_config,
+    lint_set_active_config_v1
+}
+use compiler.tools.lint._LintMain.traceability_and_assertions.{is_test_like_file}
+use compiler.tools.lint._LintMain.wm_lane_boundary_lints.{lint_wm_lane_boundary}
+use compiler.tools.lint.rules.perf_analysis_rule.{run_admitted_perf_analysis_lints_v1}
+use compiler.semantics.lint.deterministic_ai_rules.{DetBatchRequest, run_deterministic_ai_rules_batch}
+# Simple Language Linter
+# Semantic lints for code quality and safety
+# Usage: simple_lint <file.spl> [--deny-all] [--warn-all]
+
+# Valid TODO areas and priorities
+fn _todo_areas() -> [text]:
+    ["runtime", "codegen", "compiler", "parser", "type",
+     "stdlib", "gpu", "ui", "test", "driver", "loader", "pkg", "sdn"]
+
+fn _todo_priorities() -> [text]:
+    ["P0", "P1", "P2", "P3", "critical", "high", "medium", "low"]
+
+
+fn lint_rule_code_from_easyfix_id(id: text) -> text:
+    """Extract the lint rule code from an EasyFix id without array splitting.
+    `L:<code>:<n>` / `E:<code>:<n>` -> `<code>`; `<code>:<n>` -> `<code>`;
+    an id with no `:` is returned unchanged."""
+    val first = id.find(":")
+    if first <= 0:
+        return id
+    if not id.starts_with("L:") and not id.starts_with("E:"):
+        return id.slice(0, first)
+    val code_start = first + 1
+    var code_end = code_start
+    while code_end < id.len() and id.slice(code_end, code_end + 1) != ":":
+        code_end = code_end + 1
+    if code_end == code_start:
+        return id
+    id.slice(code_start, code_end)
+
+fn lint_line_from_easyfix_id(id: text) -> i64:
+    """Line number carried in an EasyFix id suffix (`L:<code>:<n>` -> n); 1 when
+    absent. Locates diagnostic-only fixes that have no replacement to read."""
+    var start = id.byte_len()
+    while start > 0 and id.slice(start - 1, start) >= "0" and id.slice(start - 1, start) <= "9":
+        start = start - 1
+    if start == id.byte_len() or start == 0 or id.slice(start - 1, start) != ":":
+        return 1
+    val line = id.slice(start, id.byte_len()).to_int() ?? 0
+    if line < 1: 1 else: line
+
+fn lint_line_may_contain_pass_todo(value: text) -> bool:
+    """Match pass_todo in the virtual stream formed by deleting ASCII space/tab."""
+    val target = "pass_todo"
+    val target_len = target.byte_len()
+    val target_first = target.byte_at(0)
+    val value_len = value.byte_len()
+    var start = 0
+    while start < value_len:
+        if value.byte_at(start) == target_first:
+            var source_at = start + 1
+            var target_at = 1
+            while source_at < value_len and target_at < target_len:
+                val byte = value.byte_at(source_at)
+                source_at = source_at + 1
+                if byte == 32 or byte == 9:
+                    continue
+                if byte != target.byte_at(target_at):
+                    break
+                target_at = target_at + 1
+            if target_at == target_len: return true
+        start = start + 1
+    false
+
+# I/O imports
+use std.nogc_sync_mut.io.file_ops (file_read, file_exists, file_write)
+use std.nogc_sync_mut.io.dir_ops (is_dir)
+use app.io.cli_ops (get_args)
+
+# Logging imports
+use std.log.{error, info}
+
+# Import EasyFix data types from stdlib
+use std.tooling.easy_fix.*
+use compiler.tools.fix.rules.registry.{registry_fix_producers, run_admitted_registry_producers}
+use compiler.tools.fix.producer.{fix_unit_from_source}
+use compiler.tools.fix.rules.impl_.lint_primitive_api.{primitive_api_findings, primitive_api_fix_hint, TextFindingKind}
+use compiler.tools.fix.rules.impl_.lint_option_pattern.{non_option_pattern_lines}
+use compiler.tools.fix.rules.impl_.lint_match_exhaustive.{match_exhaustiveness_findings}
+use compiler.tools.fix.rules.impl_.lint_script_language.{check_simple_script_required}
+use lazy nogc_sync_mut.ui.theme_package.{validate_default_theme_package}
+use compiler.common.assurance.policy_schema.{AssuranceStrictness}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
+use compiler.tools.lint.representation_lint_context_v1.{representation_lint_params_v1}
+use compiler.semantics.lint.raw_rt_access.{check_raw_rt_access_with_allowlist, raw_rt_lexical_code_lines, raw_rt_wrapper_replacement}
+use compiler.semantics.lint.host_access.checker.{check_host_access_default}
+use compiler.semantics.lint.dynamic_capability_acquire.{check_dynamic_capability_acquire}
+use std.critical.capability_manifest.{load_critical_mode_config}
+use compiler.tools.lint.static_rules.{
+    LintParamsV1, LintUnit, StaticLintCategory, StaticLintLevel,
+    static_lint_rule_table, run_admitted_static_lint_rule_table
+}
+
+# File I/O wrapper
+
+var _RAW_RT_ALLOWLIST_LOADED = false
+var _RAW_RT_ALLOWLIST = ""
+
+fn _raw_rt_canonical_allowlist() -> text:
+    if not _RAW_RT_ALLOWLIST_LOADED:
+        _RAW_RT_ALLOWLIST = file_read("scripts/check/no_direct_rt_allowlist.txt")
+        _RAW_RT_ALLOWLIST_LOADED = true
+    _RAW_RT_ALLOWLIST
+
+fn _raw_rt_wrapper_is_in_scope(content: text, wrapper: text) -> bool:
+    # Auto-fix requires an exact selective import of this symbol. Broad module
+    # imports, comments, strings, lookalike module names, and unrelated wrapper
+    # symbols are intentionally insufficient evidence for a Safe edit.
+    val modules = ["app.io.mod", "std.io_runtime", "std.nogc_sync_mut.io_runtime"]
+    for raw_line in raw_rt_lexical_code_lines(content):
+        val line = raw_line.trim()
+        if not line.starts_with("use "):
+            continue
+        for module_name in modules:
+            val brace_form = "use {module_name}.{{"
+            if line.starts_with(brace_form) and line.ends_with("}"):
+                val body = line.substring(brace_form.byte_len(), line.byte_len() - 1)
+                for item in body.split(","):
+                    if item.trim() == wrapper:
+                        return true
+    false
+
+impl Linter:
+    static fn new(discover_project_config: bool = true) -> Linter:
+        var lints = []
+
+        # Safety lints
+        lints.push(LintDiag.new("S001", LintLevel.Deny, LintCategory.Safety,
+            "Unused Result type (must use .unwrap(), .expect(), or match)"))
+        lints.push(LintDiag.new("S002", LintLevel.Deny, LintCategory.Safety,
+            "Potential null pointer dereference"))
+        lints.push(LintDiag.new("S003", LintLevel.Warn, LintCategory.Safety,
+            "Unsafe block without safety comment"))
+
+        # Correctness lints
+        lints.push(LintDiag.new("C001", LintLevel.Deny, LintCategory.Correctness,
+            "Unreachable code after return/break/continue"))
+        lints.push(LintDiag.new("C002", LintLevel.Warn, LintCategory.Correctness,
+            "Non-exhaustive match (add catch-all case)"))
+        lints.push(LintDiag.new("MEXH001", LintLevel.Warn, LintCategory.Correctness,
+            "Non-exhaustive match on enum: missing variant(s)"))
+        lints.push(LintDiag.new("MEXH002", LintLevel.Warn, LintCategory.Correctness,
+            "Match expression has no wildcard/default case"))
+        lints.push(LintDiag.new("MEXH003", LintLevel.Warn, LintCategory.Correctness,
+            "Non-exhaustive boolean match: missing true or false"))
+        lints.push(LintDiag.new("MEXH004", LintLevel.Warn, LintCategory.Correctness,
+            "Unreachable match arm (after wildcard or duplicate pattern)"))
+        lints.push(LintDiag.new("MEXH005", LintLevel.Warn, LintCategory.Correctness,
+            "Non-exhaustive Option/Result match: missing variant(s)"))
+        # Deny, not Warn: the arm is an irrefutable binding that silently
+        # swallows every remaining value and kills all later arms including '_'.
+        lints.push(LintDiag.new("MEXH006", LintLevel.Deny, LintCategory.Correctness,
+            "Capitalized case name is not a variant — arm is an irrefutable binding"))
+        # HIR-level frontend diagnostics (35.semantics/lint/hir_frontend_diagnostics.spl,
+        # 30.types/type_infer). Warn-first: see config_and_model build_default_levels.
+        lints.push(LintDiag.new("MEXH007", LintLevel.Warn, LintCategory.Correctness,
+            "Binding name shadows a unit variant of a visible enum — write `Enum.Variant` or rename"))
+        lints.push(LintDiag.new("MEXH008", LintLevel.Warn, LintCategory.Correctness,
+            "Duplicate unguarded arm for the same enum variant — second arm is unreachable"))
+        lints.push(LintDiag.new("MEXH009", LintLevel.Warn, LintCategory.Correctness,
+            "Guarded catch-all arm is the last arm — no fallback when the guard is false"))
+        lints.push(LintDiag.new("E-TYPE-NIL-COMPARE", LintLevel.Warn, LintCategory.Correctness,
+            "`== nil` / `!= nil` on a type declared non-optional; if nil can arrive, declare `T?`"))
+        lints.push(LintDiag.new("W-HIR-INFER-001", LintLevel.Warn, LintCategory.Correctness,
+            "Declaration type could not be determined (callee returns an unresolved type) and the binding is used as receiver/iterable/index/field base — annotate"))
+        lints.push(LintDiag.new("W-HIR-INFER-002", LintLevel.Warn, LintCategory.Correctness,
+            "Untyped empty `[]`/`{{}` declaration used as a receiver — annotate the element type"))
+        # Any rules (item 7b): warn in robust/critical; off in moderate/strict.
+        # opt-in via SIMPLE_ANY_RULES=warn or an explicit simple.sdn family level.
+        lints.push(LintDiag.new("W-ANY-DECL-001", LintLevel.Warn, LintCategory.Correctness,
+            "Written `Any` in a compiler declaration (param, return, field, local) — use a concrete type"))
+        lints.push(LintDiag.new("W-HIR-INFER-003", LintLevel.Warn, LintCategory.Correctness,
+            "Fallback-typed binding used as an arithmetic/comparison operand, typed argument or typed return — annotate"))
+        lints.push(LintDiag.new("W-ANY-USE-001", LintLevel.Warn, LintCategory.Correctness,
+            "`for` over an `any` value — known stage-2 failure; give the iterable a concrete type"))
+        lints.push(LintDiag.new("W-ANY-USE-002", LintLevel.Warn, LintCategory.Correctness,
+            "Method call on an `any` receiver — known stage-2 failure; give the receiver a concrete type"))
+        lints.push(LintDiag.new("C003", LintLevel.Warn, LintCategory.Correctness,
+            "Comparison of incompatible types"))
+
+        # Warning lints
+        lints.push(LintDiag.new("W001", LintLevel.Warn, LintCategory.Warning,
+            "Unused variable (prefix with _ to silence)"))
+        lints.push(LintDiag.new("W002", LintLevel.Warn, LintCategory.Warning,
+            "Unused import"))
+        lints.push(LintDiag.new("W003", LintLevel.Warn, LintCategory.Warning,
+            "Dead code"))
+
+        # Style lints
+        lints.push(LintDiag.new("ST001", LintLevel.Allow, LintCategory.Style,
+            "Function name should be snake_case"))
+        lints.push(LintDiag.new("ST002", LintLevel.Allow, LintCategory.Style,
+            "Class name should be PascalCase"))
+        lints.push(LintDiag.new("ST003", LintLevel.Allow, LintCategory.Style,
+            "Constant should be UPPER_SNAKE_CASE"))
+
+        # Concurrency lints
+        lints.push(LintDiag.new("CC001", LintLevel.Deny, LintCategory.Concurrency,
+            "Shared mutable state without synchronization"))
+        lints.push(LintDiag.new("CC002", LintLevel.Warn, LintCategory.Concurrency,
+            "Send type used without thread safety guarantee"))
+
+        # Database lints (D00x rules)
+        lints.push(LintDiag.new("D001", LintLevel.Deny, LintCategory.Correctness,
+            "Direct .sdn file write detected. Use lib.database instead."))
+
+        # Tracking lints (TRK00x rules)
+        lints.push(LintDiag.new("TRK001", LintLevel.Deny, LintCategory.Correctness,
+            "Done feature tracking rows must include full traceability evidence."))
+
+        # TODO/FIXME format lints (T00x rules)
+        lints.push(LintDiag.new("T001", LintLevel.Warn, LintCategory.Style,
+            "TODO/FIXME missing [area][priority] format"))
+        lints.push(LintDiag.new("T002", LintLevel.Warn, LintCategory.Style,
+            "TODO/FIXME has invalid area"))
+        lints.push(LintDiag.new("T003", LintLevel.Warn, LintCategory.Style,
+            "TODO/FIXME has invalid priority"))
+        lints.push(LintDiag.new("T004", LintLevel.Deny, LintCategory.Style,
+            "P0/critical TODO must have issue number"))
+
+        # Import/Module lints (I00x rules)
+        lints.push(LintDiag.new("I001", LintLevel.Deny, LintCategory.Correctness,
+            "Unfold subpackage directory does not exist"))
+        lints.push(LintDiag.new("I002", LintLevel.Deny, LintCategory.Correctness,
+            "Unfold subpackage missing __init__.spl"))
+        lints.push(LintDiag.new("I003", LintLevel.Deny, LintCategory.Correctness,
+            "Unfold declaration in non-directory module"))
+
+        # Stub implementation lints (STUB00x rules)
+        lints.push(LintDiag.new("STUB001", LintLevel.Deny, LintCategory.Warning,
+            "Function with params returns trivial value (params unused) — possible stub"))
+        lints.push(LintDiag.new("STUB002", LintLevel.Allow, LintCategory.Warning,
+            "Zero-param function returns default value — possible stub"))
+        lints.push(LintDiag.new("STUB003", LintLevel.Deny, LintCategory.Warning,
+            "Explicit pass_todo placeholder in production code"))
+
+        # SPipe quality lints (SPIPE00x rules)
+        lints.push(LintDiag.new("SPIPE001", LintLevel.Deny, LintCategory.Correctness,
+            "Tautological SPipe assertion — replace placeholder success with a real assertion"))
+        lints.push(LintDiag.new("SPIPE002", LintLevel.Deny, LintCategory.Correctness,
+            "Placeholder pass helper in SPipe example — use skip: or assert a real capability/result"))
+        lints.push(LintDiag.new("SPIPE003", LintLevel.Deny, LintCategory.Correctness,
+            "Placeholder success arm in SPipe match — assert returned data or use skip:"))
+        lints.push(LintDiag.new("SPIPE004", LintLevel.Deny, LintCategory.Correctness,
+            "Print-based skip placeholder in SPipe example — use skip: instead of print-and-return"))
+        lints.push(LintDiag.new("SPIPE005", LintLevel.Deny, LintCategory.Correctness,
+            "SPipe example has no real assertion or sanctioned skip"))
+        lints.push(LintDiag.new("SPIPE006", LintLevel.Warn, LintCategory.Correctness,
+            "expect(bool) is called with a boolean matcher such as is_equal(true) — use assert_true(condition)"))
+        lints.push(LintDiag.new("SPIPE007", LintLevel.Warn, LintCategory.Correctness,
+            "expect(bool) is called with a boolean matcher such as is_equal(false) — use expect_not(condition)"))
+
+        # Argument count lints (ARG00x rules)
+        lints.push(LintDiag.new("ARG001", LintLevel.Warn, LintCategory.Style,
+            "Function has too many parameters (> 7) — consider grouping into struct"))
+        lints.push(LintDiag.new("ARG002", LintLevel.Deny, LintCategory.Style,
+            "Function has too many parameters (> 12) — must refactor"))
+        lints.push(LintDiag.new("ACC001", LintLevel.Warn, LintCategory.Warning,
+            "Trivial get_*/set_*/is_* accessor only forwards a backing field"))
+        lints.push(LintDiag.new("NAME001", LintLevel.Warn, LintCategory.Warning,
+            "Method name is close to an inherited method name and may be a misspelled override"))
+
+        # Required comment lints (REQC00x rules)
+        lints.push(LintDiag.new("REQC001", LintLevel.Warn, LintCategory.Warning,
+            "pass_* used without a comment string"))
+        lints.push(LintDiag.new("REQC002", LintLevel.Warn, LintCategory.Warning,
+            "Dangerous keyword used without a comment string"))
+        lints.push(LintDiag.new("REQC003", LintLevel.Warn, LintCategory.Warning,
+            "todo used without what-remains and next-step strings"))
+        lints.push(LintDiag.new("REQC004", LintLevel.Warn, LintCategory.Warning,
+            "Wildcard match arm used without a rationale"))
+
+        # Primitive parameter tag lints (PTAG00x rules)
+        lints.push(LintDiag.new("PTAG001", LintLevel.Warn, LintCategory.Warning,
+            "pub fn has ≥2 same-type primitive params with no @tag annotation — add `# @tag(p1=role, p2=role)` to disambiguate"))
+        lints.push(LintDiag.new("PTAG002", LintLevel.Warn, LintCategory.Warning,
+            "Same-type params have different @tag roles — callers must use named args to avoid silent swap"))
+
+        # UI typed-API lints (UI00x rules)
+        lints.push(LintDiag.new("UI001", LintLevel.Warn, LintCategory.Style,
+            "Raw string literal passed as WidgetNode kind — use WidgetKind.X.to_wire()"))
+        lints.push(LintDiag.new("UI002", LintLevel.Warn, LintCategory.Style,
+            "Raw string literal in action position — use with_on_typed_action with Action or CommonAction"))
+        lints.push(LintDiag.new("UI003", LintLevel.Warn, LintCategory.Style,
+            "Raw theme-name string literal — use ThemeId enum variant"))
+
+        lints.push(LintDiag.new("W-DOC-AST-001", LintLevel.Warn, LintCategory.Correctness,
+            "Source line destination requires a revision-authenticated semantic URI"))
+
+        # MD diagram staleness lint (DIAG001)
+        lints.push(LintDiag.new("DIAG001", LintLevel.Warn, LintCategory.Correctness,
+            "Stale SDN diagram — run 'simple md-diagram-update' to regenerate"))
+
+        # Const-by-default reference lint (W-MC-REF-001 / const_ref_default)
+        lints.push(LintDiag.new("W-MC-REF-001", LintLevel.Warn, LintCategory.Correctness,
+            "Parameter is mutated but not declared 'mut' (references are const by default)"))
+
+        # Bare-primitive internal binding lint (W-MC-VAL-001 /
+        # bare_primitive_internal, REQ-MC-011). Allow by default — warn only
+        # under the mission-critical profile (would flood non-MC code).
+        lints.push(LintDiag.new("W-MC-VAL-001", LintLevel.Allow, LintCategory.Correctness,
+            "Internal binding typed only by a bare primitive (mission-critical: use domain types)"))
+
+        # Unwrapped foreign resource escape lint (W-MC-RES-001 /
+        # unwrapped_foreign_resource, REQ-MC-023). Allow by default — warn
+        # only under the critical profile (would flood non-MC FFI glue).
+        lints.push(LintDiag.new("W-MC-RES-001", LintLevel.Allow, LintCategory.Correctness,
+            "Bare foreign-resource handle escapes its acquire call site unwrapped (mission-critical: wrap in an owning type)"))
+
+        # Try to load project-level lint config from simple.sdn
+        # Search in common project root locations
+        val manifest_free_config = LintConfig.new()
+        var config = manifest_free_config.child()
+        if discover_project_config:
+            val sdn_path = find_project_sdn(".")
+            if sdn_path != "":
+                config = LintConfig.from_sdn_file(sdn_path)
+
+        Linter(
+            lints: lints, results: [], config: config,
+            last_resolved_path: "", last_resolved_config: None,
+            retain_combined_view: false, last_source_locations_valid: false,
+            last_source_function_lines: {}, last_source_collection_fix_lines: {},
+            last_source_export_star_lines: {}, last_option_me_warnings: [],
+            parsed_sdn_index: {}, parsed_sdn_configs: [],
+            parsed_sdn_count: 0, manifest_free_config: manifest_free_config,
+            critical_dynamic_acquire_loaded: false,
+            critical_dynamic_acquire_mode: "allow",
+            manifest_dir_cache: {}, manifest_dir_cache_count: 0,
+            prepared_config_path: "", last_diagnostic_count: 0,
+            last_error_count: 0, last_warning_count: 0,
+            last_not_analyzed: false, semantic_markdown_sources: [])
+    
+    # Lint a source buffer while RETAINING the combined lexical view that
+    # `lint_source` otherwise releases on exit. `entry_and_fixes` calls this so
+    # the follow-up fix pass can read `last_source_*` without re-resolving.
+    # Callers must pair it with `release_combined_lint_view()`.
+    me lint_source_for_parsed_append(
+        path: String, content: String
+    ) -> [LintRunResult]:
+        self.retain_combined_view = true
+        val results = self.lint_source(path, content)
+        self.retain_combined_view = false
+        results
+
+    me release_combined_lint_view():
+        self.last_resolved_path = ""
+        self.last_resolved_config = None
+        self.last_source_locations_valid = false
+        self.last_source_function_lines = {}
+        self.last_source_collection_fix_lines = {}
+        self.last_source_export_star_lines = {}
+        self.last_option_me_warnings = []
+
+    me lint_source(path: String, content: String) -> [LintRunResult]:
+        self.results = []
+
+        val lines = content.split("\n")
+        val file_config = if self.prepared_config_path == path:
+            resolve_prepared_lint_config_with_lines(self.config, lines)
+        else:
+            resolve_lint_config_with_lines(self.config, path, lines)
+        if self.retain_combined_view:
+            self.last_resolved_path = path
+            self.last_resolved_config = Some(file_config)
+        for issue in file_config.suppression_issues:
+            val level = lint_suppression_issue_level(file_config)
+            val diagnostic = LintDiag.new("LINTALLOW001", level, LintCategory.Correctness, issue.message)
+            self.results.push(LintRunResult.new(path, issue.line, issue.column, diagnostic))
+
+        # Pre-execution cost admission for pattern-based line checks
+        val run_unused_code = lint_admit_and_record_v1(file_config, "unused_code")
+        val run_style_convention = lint_admit_and_record_v1(file_config, "style_convention")
+        val run_unfold_init = lint_admit_and_record_v1(file_config, "init_boundary_violation")
+        val run_hash_bracket = lint_admit_and_record_v1(file_config, "hash_bracket_attribute")
+        val run_stub_impl_line = lint_admit_and_record_v1(file_config, "stub_impl")
+        val run_todo_format = lint_admit_and_record_v1(file_config, "todo_format")
+        val run_database_integrity = lint_admit_and_record_v1(file_config, "database_integrity")
+        if (run_unused_code or run_style_convention or run_unfold_init or
+            run_hash_bracket or run_stub_impl_line or run_todo_format or run_database_integrity):
+            var line_num = 1
+            for line in lines:
+                self.check_line_gated(
+                    path, line_num, line,
+                    run_unused_code, run_style_convention, run_unfold_init,
+                    run_hash_bracket, run_stub_impl_line, run_todo_format,
+                    run_database_integrity)
+                line_num = line_num + 1
+
+        if lint_admit_and_record_v1(file_config, "tracking_traceability"):
+            self.check_feature_tracking_done_gate(path, lines)
+        val run_spipe_p = lint_admit_and_record_v1(file_config, "spipe_placeholder_tests")
+        val run_spipe_np = lint_admit_and_record_v1(file_config, "spipe_no_print_based_tests")
+        val run_spipe_ee = lint_admit_and_record_v1(file_config, "spipe_empty_examples")
+        val run_spipe_bw = lint_admit_and_record_v1(file_config, "spipe_boolean_wrapper_assertions")
+        val run_spipe_fbw = lint_admit_and_record_v1(file_config, "spipe_false_boolean_wrapper_assertions")
+        if run_spipe_p or run_spipe_np or run_spipe_ee or run_spipe_bw or run_spipe_fbw:
+            self.check_spipe_quality(path, lines)
+        if lint_admit_and_record_v1(file_config, "ui_no_raw_widget_kind"):
+            self.check_ui_raw_widget_kind(path, lines)
+        if lint_admit_and_record_v1(file_config, "ui_no_raw_variant"):
+            self.check_ui_raw_variant(path, lines)
+        if lint_admit_and_record_v1(file_config, "ui_no_raw_theme_name"):
+            self.check_ui_raw_theme_name(path, lines)
+        if lint_admit_and_record_v1(file_config, "theme_package"):
+            self.check_theme_package(path)
+        if lint_admit_and_record_v1(file_config, "stale_md_diagrams"):
+            self.check_stale_md_diagrams(path, content)
+        if lint_admit_and_record_v1(file_config, "semantic_markdown_links"):
+            self.check_semantic_markdown_links_v1(path, content, file_config)
+        if lint_admit_and_record_v1(file_config, "llvm_backend_type_safety"):
+            self.check_llvm_backend_type_safety(path, content)
+        if lint_admit_and_record_v1(file_config, "raw_rt_access"):
+            self.check_raw_rt_access_spl(path, content)
+        if lint_admit_and_record_v1(file_config, "host_access"):
+            self.check_host_access_spl(path, content)
+        if lint_admit_and_record_v1(file_config, "dynamic_capability_acquire"):
+            self.check_dynamic_capability_acquire_spl(path, content)
+        self.check_static_lint_rules(file_config, path, content)
+        self.check_wm_lane_boundary(file_config, path, content)
+        self.check_gpu_2d_perf(file_config, path, content)
+        self.check_perf_analysis_rules(file_config, path, content)
+        self.check_deterministic_ai_rules(file_config, path, content)
+
+        # Gate EasyFix registry producers BEFORE building FixUnit or invoking rules
+        # Catch-all fixes from `L:non_exhaustive_match`, keyed by the match
+        # block's last line; attached to the SPL-MATCH-001 finding below.
+        var catch_all_fixes: Dict<i64, EasyFix> = {}
+        var any_registry_admitted = false
+        for p in registry_fix_producers():
+            if lint_rule_admitted_for_config(file_config, p.code):
+                any_registry_admitted = true
+                break
+        if any_registry_admitted:
+            lint_set_active_config_v1(file_config)
+            val shared_fixes = run_admitted_registry_producers(
+                fix_unit_from_source(path, content),
+                lint_active_config_admits_rule_v1)
+            lint_clear_active_config_v1()
+            for fix in shared_fixes:
+                val rule_id = lint_rule_code_from_easyfix_id(easyfix_id(fix))
+                if rule_id == "non_exhaustive_match":
+                    catch_all_fixes[lint_line_from_easyfix_id(easyfix_id(fix))] = fix
+                    continue
+                if rule_id == "W0404":
+                    # W0404 is owned by the parsed AST check (check_wide_public_file) in
+                    # lint_cli_source / query_lint; L:wide_public carries an empty no-op edit.
+                    continue
+                val lint = LintDiag.new(rule_id, LintLevel.Warn, LintCategory.Warning, easyfix_description(fix))
+                    .with_easy_fix(fix)
+                # Line from the first replacement; diagnostic-only fixes carry it in the id.
+                var fix_line = lint_line_from_easyfix_id(easyfix_id(fix))
+                val fix_reps = easyfix_replacements(fix)
+                if fix_reps.len() > 0:
+                    val first_rep = fix_reps[0]
+                    fix_line = first_rep.line
+                self.results.push(LintRunResult.new(path, fix_line, 0, lint))
+        else:
+            for p in registry_fix_producers():
+                val _ = lint_admit_and_record_v1(file_config, p.code)
+
+        # primitive_api: single owner. Ranked type fixes are review-required
+        # (they change callers), so they are listed in the hint, never attached
+        # as an EasyFix that `lint --fix-all` would apply.
+        val run_prim_api = lint_admit_and_record_v1(file_config, "primitive_api")
+        val run_bare_bool = lint_admit_and_record_v1(file_config, "bare_bool")
+        val run_bare_text_domain = lint_admit_and_record_v1(file_config, "bare_text_domain")
+        val run_bare_text = lint_admit_and_record_v1(file_config, "bare_text")
+        if run_prim_api or run_bare_bool or run_bare_text or run_bare_text_domain:
+            for finding in primitive_api_findings(path, lines):
+                # SPL-BOOL-001 (public bool) reports under its own lint name so it is
+                # warn by default and deny only in the robust/critical/verified tiers.
+                # SPL-TEXT-001 splits: domain-named text (`bare_text_domain`, deny in
+                # robust/critical) and any other public text (`bare_text`, warn everywhere).
+                val text_lint = if finding.text_kind == TextFindingKind.DomainNamed: "bare_text_domain" else: "bare_text"
+                val lint_name = if finding.code == "SPL-BOOL-001": "bare_bool" else: if finding.code == "SPL-TEXT-001": text_lint else: "primitive_api"
+                val sub_admitted = if lint_name == "bare_bool": run_bare_bool else: if lint_name == "bare_text_domain": run_bare_text_domain else: if lint_name == "bare_text": run_bare_text else: run_prim_api
+                if not sub_admitted:
+                    continue
+                val lint_msg = if finding.code == "primitive_api": finding.message else: "{finding.code}: {finding.message}"
+                val lint = LintDiag.new(lint_name, LintLevel.Warn, LintCategory.Warning, lint_msg)
+                    .with_fix(primitive_api_fix_hint(finding))
+                self.results.push(LintRunResult.new(path, finding.line, finding.column, lint))
+
+        if lint_admit_and_record_v1(file_config, "simple_script_required"):
+            val script_language_fixes = check_simple_script_required(content, path)
+            for fix in script_language_fixes:
+                val lint = LintDiag.new("simple_script_required", LintLevel.Warn, LintCategory.Warning, easyfix_description(fix))
+                    .with_easy_fix(fix)
+                var fix_line = lint_line_from_easyfix_id(easyfix_id(fix))
+                val fix_reps = easyfix_replacements(fix)
+                if fix_reps.len() > 0:
+                    val first_rep = fix_reps[0]
+                    fix_line = first_rep.line
+                self.results.push(LintRunResult.new(path, fix_line, 0, lint))
+
+        # DEPR003: bare `pass` (same predicate as the LSP text pass in
+        # app.cli.query_lint) so both surfaces report it (RB-DIAG-01).
+        var pass_line = 0
+        for raw_line in lines:
+            pass_line = pass_line + 1
+            val pt = raw_line.trim()
+            if (pt == "pass" or pt.starts_with("pass ") or pt.starts_with("pass#")):
+                val lint = LintDiag.new("DEPR003", LintLevel.Warn, LintCategory.Warning, "bare 'pass' is deprecated, use pass_do_nothing or pass_todo")
+                self.results.push(LintRunResult.new(path, pass_line, 1, lint))
+
+        # SPL-PAT-001: shared detector with the LSP pass (RB-DIAG-01).
+        for pat_line in non_option_pattern_lines(lines):
+            val lint = LintDiag.new("non_option_pattern_match", LintLevel.Deny, LintCategory.Warning, "Some/None pattern matched against a non-Option subject")
+            self.results.push(LintRunResult.new(path, pat_line, 1, lint))
+
+        # SPL-MATCH-001: match over a locally declared enum missing variants and
+        # without `_`. Shared detector with the LSP pass (RB-DIAG-01); only
+        # MEXH001 is reported here, level then follows diagnostic_policy.sdn.
+        # The text-only catch-all rule cannot tell an exhaustive match from a
+        # missing variant, so its fix rides on this finding instead of
+        # standing alone.
+        for mexh in match_exhaustiveness_findings(lines):
+            if mexh.code == "MEXH001":
+                var lint = LintDiag.new("MEXH001", LintLevel.Warn, LintCategory.Warning, mexh.message)
+                if catch_all_fixes.contains_key(mexh.end_line):
+                    lint = lint.with_easy_fix(catch_all_fixes[mexh.end_line])
+                self.results.push(LintRunResult.new(path, mexh.line, mexh.span.start_col, lint))
+
+        # Filter and adjust results based on config
+        var filtered_results: [LintRunResult] = []
+        for result in self.results:
+            if should_keep_lint_result(file_config, result.lint.code):
+                # Apply config-level override (e.g. promote to Deny)
+                val adjusted_level = apply_config_level(file_config, result.lint.code, result.lint.level)
+                if adjusted_level != result.lint.level:
+                    # with_level carries evidence/uncertainty/evidence_tier too; a
+                    # partial LintDiag(...) left evidence nil and crashed format().
+                    val adjusted_lint = result.lint.with_level(adjusted_level)
+                    filtered_results.push(LintRunResult(
+                        file_path: result.file_path,
+                        line: result.line,
+                        column: result.column,
+                        lint: adjusted_lint
+                    ))
+                else:
+                    filtered_results.push(result)
+
+        self.results = filtered_results
+        self.results
+
+    me lint_file(path: String) -> LintFileResult:
+        val file_content = lint_read_file(path)
+        match file_content:
+            case LintReadFileResult.ReadFileErr(e):
+                return LintFileResult.LintFileErr(e)
+            case LintReadFileResult.ReadFileOk(content):
+                return LintFileResult.LintFileOk(self.lint_source(path, content))
+
+    me check_theme_package(path: String):
+        if not path.starts_with("config/themes/"):
+            return
+        val issues = validate_default_theme_package()
+        for issue in issues:
+            val lint = LintDiag.new("THEME001", LintLevel.Deny, LintCategory.Correctness,
+                "{issue.path} {issue.key}: {issue.message}")
+                .with_fix("Fix config/themes/theme.sdn or the referenced theme package file")
+            self.results.push(LintRunResult.new(path, 1, 0, lint))
+
+    # DCA001: capability-group acquisition outside an `@init_phase` function.
+    # Severity comes from `critical.dynamic_acquire` in config/critical_mode.sdn,
+    # which ships as `enabled: false` -> mode `allow`, so this contributes zero
+    # findings to a non-critical build and cannot regress the existing corpus.
+    # Critical builds set `enabled: true` (mode `warn` today, promotable to
+    # `error`). Reported at LintLevel.Warn for the same reason LEADOP001 is:
+    # a rule must not be escalated to Deny before its population is converted.
+    me check_dynamic_capability_acquire_spl(path: String, content: String):
+        if not self.critical_dynamic_acquire_loaded:
+            val cfg = load_critical_mode_config("config/critical_mode.sdn")
+            self.critical_dynamic_acquire_mode = if cfg.enabled:
+                cfg.dynamic_acquire
+            else:
+                "allow"
+            self.critical_dynamic_acquire_loaded = true
+        val mode = self.critical_dynamic_acquire_mode
+        if mode == "allow":
+            return
+        val findings = check_dynamic_capability_acquire(content, path, [], mode)
+        for finding in findings:
+            val lint = LintDiag.new(finding.code, LintLevel.Warn, LintCategory.Correctness, finding.message)
+                .with_fix(finding.note)
+            self.results.push(LintRunResult.new(path, finding.line_num, 0, lint))
+
+    me check_raw_rt_access_spl(path: String, content: String):
+        val findings = check_raw_rt_access_with_allowlist(content, path, _raw_rt_canonical_allowlist())
+        # Resolve import evidence for signature-proven mechanical mappings once
+        # per file, not once per finding.
+        val process_run_fixable = if findings.len() > 0: _raw_rt_wrapper_is_in_scope(content, "process_run") else: false
+        val env_set_fixable = if findings.len() > 0: _raw_rt_wrapper_is_in_scope(content, "env_set") else: false
+        val has_fixable_wrapper = process_run_fixable or env_set_fixable
+        var fix_lines: [text] = []
+        var fix_line_starts: [i64] = []
+        if has_fixable_wrapper:
+            fix_lines = content.split("\n")
+            var next_start = 0
+            for fix_line in fix_lines:
+                fix_line_starts.push(next_start)
+                next_start = next_start + fix_line.len() + 1
+        for finding in findings:
+            var lint = LintDiag.new(finding.code, LintLevel.Warn, LintCategory.Correctness, finding.message)
+                .with_fix(finding.note)
+            val wrapper = raw_rt_wrapper_replacement(finding.name)
+            val wrapper_fixable = ((wrapper == "process_run" and process_run_fixable) or
+                (wrapper == "env_set" and env_set_fixable))
+            if finding.code == "RAW-RT-002" and finding.kind == "call" and wrapper_fixable:
+                val line_idx = finding.line_num - 1
+                if line_idx >= 0 and line_idx < fix_lines.len():
+                    val source_line = fix_lines[line_idx]
+                    val name_col = finding.column - 1
+                    val is_import = source_line.trim().starts_with("use ") or source_line.trim().starts_with("export ")
+                    if name_col >= 0 and not is_import:
+                        val byte_start = fix_line_starts[line_idx] + name_col
+                        var fix = EasyFix.create(
+                            "RAW-RT-002:{finding.line_num}:{name_col + 1}",
+                            "replace direct `{finding.name}` call with in-scope `{wrapper}` wrapper",
+                            FixConfidence.Safe
+                        )
+                        fix.add_replacement(Replacement.create(
+                            path, byte_start, byte_start + finding.name.len(),
+                            finding.line_num, name_col + 1, wrapper
+                        ))
+                        lint = lint.with_easy_fix(fix)
+            self.results.push(LintRunResult.new(path, finding.line_num, finding.column, lint))
+
+    me check_host_access_spl(path: String, content: String):
+        val findings = check_host_access_default(content, path)
+        var fix_lines: [text] = []
+        var fix_line_starts: [i64] = []
+        var has_any_safe_fix = false
+        for f in findings:
+            if f.safe_autofix and f.replacement != "":
+                has_any_safe_fix = true
+                break
+        if has_any_safe_fix:
+            fix_lines = content.split("\n")
+            var next_start = 0
+            for fix_line in fix_lines:
+                fix_line_starts.push(next_start)
+                next_start = next_start + fix_line.len() + 1
+        for finding in findings:
+            val level = if finding.severity == "ERROR": LintLevel.Deny else: LintLevel.Warn
+            val full_msg = "{finding.message} (path: {finding.dependency_path})"
+            var lint = LintDiag.new(finding.code, level, LintCategory.Correctness, full_msg)
+                .with_fix(finding.note)
+            if finding.safe_autofix and finding.replacement != "" and _raw_rt_wrapper_is_in_scope(content, finding.replacement):
+                val line_idx = finding.line_num - 1
+                if line_idx >= 0 and line_idx < fix_lines.len():
+                    val source_line = fix_lines[line_idx]
+                    val name_col = finding.column - 1
+                    val is_import = source_line.trim().starts_with("use ") or source_line.trim().starts_with("export ")
+                    if name_col >= 0 and not is_import:
+                        val byte_start = fix_line_starts[line_idx] + name_col
+                        var fix = EasyFix.create(
+                            "{finding.code}:{finding.line_num}:{name_col + 1}",
+                            "replace direct `{finding.symbol}` call with in-scope `{finding.replacement}` wrapper",
+                            FixConfidence.Safe
+                        )
+                        fix.add_replacement(Replacement.create(
+                            path, byte_start, byte_start + finding.symbol.len(),
+                            finding.line_num, name_col + 1, finding.replacement
+                        ))
+                        lint = lint.with_easy_fix(fix)
+            self.results.push(LintRunResult.new(path, finding.line_num, finding.column, lint))
+
+    me check_static_lint_rules(file_config: LintConfig, path: String, content: String):
+        val table = static_lint_rule_table()
+        var any_static_admitted = false
+        for rule in table:
+            if lint_rule_admitted_for_config(file_config, rule.id()):
+                any_static_admitted = true
+                break
+        if not any_static_admitted:
+            for rule in table:
+                val _ = lint_admit_and_record_v1(file_config, rule.id())
+            return
+        var strictness = AssuranceStrictness.Moderate
+        if val profile = file_config.profile:
+            match profile:
+                case LintProfile.Critical: strictness = AssuranceStrictness.Critical
+                case LintProfile.Robust: strictness = AssuranceStrictness.Robust
+                case LintProfile.Strict: strictness = AssuranceStrictness.Strict
+                case _: pass
+        val params = representation_lint_params_v1(file_config.representation_project,
+            module_logical_name_from_path(path), strictness, path, content)
+        lint_set_active_config_v1(file_config)
+        val run = run_admitted_static_lint_rule_table(
+            params, LintUnit(path, content), table,
+            lint_active_config_admits_rule_v1)
+        lint_clear_active_config_v1()
+        for failure in run.errors:
+            val lint = LintDiag.new(failure, LintLevel.Deny, LintCategory.Correctness,
+                "Static lint-rule registration was rejected")
+            self.results.push(LintRunResult.new(path, 1, 0, lint))
+        for finding in run.findings:
+            val level = match finding.level:
+                case Allow: LintLevel.Allow
+                case Warn: LintLevel.Warn
+                case Deny: LintLevel.Deny
+            val category = match finding.category:
+                case Safety: LintCategory.Safety
+                case Correctness: LintCategory.Correctness
+                case Style: LintCategory.Style
+                case Warning: LintCategory.Warning
+            val lint = LintDiag.new(finding.code, level, category, finding.message)
+                .with_fix(finding.hint)
+            self.results.push(LintRunResult.new(path, finding.line_num, finding.column, lint))
+
+    # WM/GUI/web/2D portable-lane dependency boundary (WML001/WML002).
+    # Gated pre-execution by cost tier AND explicit opt-in level.
+    me check_wm_lane_boundary(file_config: LintConfig, path: String, content: String):
+        if not lint_admit_and_record_v1(file_config, "wm_lane_boundary"):
+            return
+        val warnings = lint_wm_lane_boundary(path, content)
+        for warning in warnings:
+            val lint = LintDiag.new(warning.code, LintLevel.Warn, LintCategory.Correctness, warning.message)
+                .with_fix(warning.hint)
+            self.results.push(LintRunResult.new(path, warning.line, 0, lint))
+
+    # Same pre-execution cost + opt-in gate for gpu_2d_perf.
+    me check_gpu_2d_perf(file_config: LintConfig, path: String, content: String):
+        if not lint_admit_and_record_v1(file_config, "gpu_2d_perf"):
+            return
+        val warnings = lint_gpu_2d_perf(path, content)
+        for warning in warnings:
+            val lint = LintDiag.new(warning.code, LintLevel.Warn, LintCategory.Warning, warning.message)
+                .with_fix(warning.hint)
+            self.results.push(LintRunResult.new(path, warning.line, 0, lint))
+
+    # Tier-gated performance analysis and collection refactoring rules (PERF-*).
+    me check_perf_analysis_rules(file_config: LintConfig, path: String, content: String):
+        for result in run_admitted_perf_analysis_lints_v1(file_config, path, content):
+            self.results.push(result)
+
+    me check_deterministic_ai_rules(file_config: LintConfig, path: String, content: String):
+        val det_rules = [
+            "det_sspec_vacuity",
+            "det_silent_fallback_stub",
+            "det_non_atomic_lock_race",
+            "det_hidden_global_or_sleep_sync",
+            "det_quadratic_or_full_scan",
+            "det_arch_boundary_bleed",
+            "det_duplicate_symbol_or_private_import",
+            "det_fail_open_gate_or_orphan_check",
+            "det_option_scalar_or_utf8_mismatch",
+            "det_swallowed_error_or_missing_guard",
+            "det_unchecked_daemon_kill_or_session_drop",
+            "det_bare_global_or_unbraced_reexport"
+        ]
+        var admitted: [text] = []
+        for rule_name in det_rules:
+            if lint_admit_and_record_v1(file_config, rule_name):
+                admitted.push(rule_name)
+        if admitted.is_empty():
+            return
+        val req = DetBatchRequest(path: path, content: content, rule_names: admitted)
+        for finding in run_deterministic_ai_rules_batch(req):
+            val lvl = if finding.severity == "deny": LintLevel.Deny else: LintLevel.Warn
+            val diag = LintDiag.new(finding.code, lvl, LintCategory.Correctness, finding.message)
+                .with_fix(finding.fix_hint)
+            self.results.push(LintRunResult.new(path, finding.line, 0, diag))
+
+    me check_line(path: String, line_num: i64, line: String):
+        self.check_line_gated(path, line_num, line, true, true, true, true, true, true, true)
+
+    me check_line_gated(
+        path: String,
+        line_num: i64,
+        line: String,
+        run_unused_code: bool,
+        run_style_convention: bool,
+        run_unfold_init: bool,
+        run_hash_bracket: bool,
+        run_stub_impl_line: bool,
+        run_todo_format: bool,
+        run_database_integrity: bool
+    ):
+        val trimmed = line.trim()
+        if trimmed == "":
+            return
+
+        # First-character dispatch to skip irrelevant branches early.
+        # Most lines start with identifiers/keywords — only a few prefixes matter.
+        val first = trimmed.substring(0, 1)
+
+        if run_unused_code and first == "v":
+            # Check for unused variables (simple heuristic)
+            if trimmed.starts_with("val ") and not trimmed.contains("="):
+                val lint = LintDiag.new("W001", LintLevel.Warn, LintCategory.Warning,
+                    "Variable declared but never assigned")
+                    .with_fix("Remove declaration or assign a value")
+                self.results.push(LintRunResult.new(path, line_num, 0, lint))
+
+        if run_style_convention and first == "f":
+            # Check naming conventions for functions
+            if trimmed.starts_with("fn "):
+                val fn_name = self.extract_function_name(trimmed)
+                if not self.is_snake_case(fn_name):
+                    val lint = LintDiag.new("ST001", LintLevel.Allow, LintCategory.Style,
+                        "Function name '{fn_name}' should be snake_case")
+                        .with_fix("Rename to '{self.to_snake_case(fn_name)}'")
+                    self.results.push(LintRunResult.new(path, line_num, 0, lint))
+
+        if run_style_convention and first == "c":
+            if trimmed.starts_with("class "):
+                val class_name = self.extract_class_name(trimmed)
+                if not self.is_pascal_case(class_name):
+                    val lint = LintDiag.new("ST002", LintLevel.Allow, LintCategory.Style,
+                        "Class name '{class_name}' should be PascalCase")
+                    self.results.push(LintRunResult.new(path, line_num, 0, lint))
+
+        if run_unfold_init and first == "u":
+            # Check unfold declaration (only in __init__.spl files)
+            if trimmed.starts_with("unfold ") and trimmed.contains("{{"):
+                self.check_unfold_declaration(path, line_num, trimmed)
+
+        if run_hash_bracket and first == "#":
+            if trimmed.starts_with("#["):
+                val after = trimmed.substring(2, trimmed.byte_len())
+                var ne = 0
+                while ne < after.len():
+                    val ac = after.substring(ne, ne + 1)
+                    val id = (ac >= "a" and ac <= "z") or (ac >= "A" and ac <= "Z") or (ac >= "0" and ac <= "9") or ac == "_"
+                    if not id:
+                        break
+                    ne = ne + 1
+                if ne > 0:
+                    val aname = after.substring(0, ne)
+                    if aname != "allow" and aname != "bypass":
+                        val rest = after.substring(ne, after.byte_len()).trim()
+                        if rest.starts_with("]") or rest.starts_with("("):
+                            val lint = LintDiag.new("DEPR005", LintLevel.Warn, LintCategory.Warning,
+                                "'#[{aname}]' uses deprecated syntax, use '@{aname}' instead")
+                                .with_fix("Replace '#[{aname}]' with '@{aname}'")
+                            self.results.push(LintRunResult.new(path, line_num, 0, lint))
+
+        # Content checks gated by rule admission
+        if run_stub_impl_line:
+            var has_production_pass_todo = false
+            if lint_line_may_contain_pass_todo(trimmed):
+                var normalized = trimmed.replace(" ", "")
+                normalized = normalized.replace("\t", "")
+                if normalized == "pass_todo":
+                    has_production_pass_todo = true
+                if normalized.starts_with("pass_todo("):
+                    has_production_pass_todo = true
+                if normalized.contains(":pass_todo"):
+                    has_production_pass_todo = true
+                if normalized.contains("=pass_todo"):
+                    has_production_pass_todo = true
+            if not is_test_like_file(path) and has_production_pass_todo:
+                val lint = LintDiag.new("STUB003", LintLevel.Deny, LintCategory.Warning,
+                    "Explicit pass_todo placeholder in production code")
+                    .with_fix("Replace pass_todo with a real implementation or return an explicit unsupported error")
+                self.results.push(LintRunResult.new(path, line_num, 0, lint))
+        if run_todo_format:
+            self.check_todo_format(path, line_num, trimmed)
+        if run_database_integrity:
+            self.check_sdn_write(path, line_num, trimmed)
+
+    fn extract_function_name(line: String) -> String:
+        # Extract function name from "fn name(...)" pattern
+        val parts = line.split("(")
+        if parts.len() > 0:
+            val name_part = parts[0].replace("fn ", "").trim()
+            return name_part
+        ""
+    
+    fn extract_class_name(line: String) -> String:
+        # Extract class name from "class Name:" pattern
+        val class_line = line.replace("class ", "")
+        val parts = class_line.split(":")
+        if parts.len() > 0:
+            return parts[0].trim()
+        ""
+    
+    fn is_snake_case(name: String) -> bool:
+        # Simple check: lowercase with underscores
+        name == name.lower() and not name.contains("-")
+    
+    fn is_pascal_case(name: String) -> bool:
+        # Simple check: starts with uppercase
+        if name.is_empty():
+            return false
+        # `String` has no `get(index)` method — calling it aborted the whole lint
+        # run with "method `get` not found on type `str`" for any file declaring a
+        # class (this is the only caller of is_pascal_case). Use slice+case
+        # comparison instead: a non-cased first char (digit, `_`) has
+        # upper() == lower(), so it correctly reports false rather than true.
+        val first_char = name.slice(0, 1)
+        first_char == first_char.upper() and first_char != first_char.lower()
+    
+    fn to_snake_case(name: String) -> String:
+        # Convert to snake_case (simplified)
+        name.lower()
+
+    me check_todo_format(path: String, line_num: i64, line: String):
+        # Check if line contains TODO or FIXME
+        val has_todo = line.contains("TODO")
+        val has_fixme = line.contains("FIXME")
+
+        if not has_todo and not has_fixme:
+            return
+
+        val keyword = if has_fixme: "FIXME" else: "TODO"
+        val idx = line.find(keyword)
+        val after_keyword = line.slice(idx + keyword.byte_len()).strip()
+
+        # Check if it starts with : (standard format)
+        if not after_keyword.starts_with(":"):
+            return  # Not a standard comment format
+
+        val content = after_keyword.slice(1).strip()
+
+        # Check for new format: [area][priority]
+        if not content.starts_with("["):
+            # Missing format - provide an EasyFix
+            var fix = EasyFix.create(
+                id: "L:todo_format:{line_num}",
+                description: "add [area][priority] format to {keyword} comment",
+                confidence: FixConfidence.Uncertain
+            )
+            # Insert [runtime][P2] before the description text
+            val colon_pos = line.find(keyword) + keyword.byte_len() + 1
+            fix.add_replacement(Replacement.create(
+                file: path,
+                start: colon_pos + 1,
+                end: colon_pos + 1,
+                line: line_num,
+                column: colon_pos + 2,
+                new_text: "[runtime][P2] "
+            ))
+            val lint = LintDiag.new("T001", LintLevel.Warn, LintCategory.Style,
+                "TODO/FIXME missing [area][priority] format")
+                .with_fix("Use: {keyword}: [area][P0-P3] description")
+                .with_easy_fix(fix)
+            self.results.push(LintRunResult.new(path, line_num, idx, lint))
+            return
+
+        # Parse [area][priority]
+        val first_close = content.find("]")
+        if first_close < 0:
+            val lint = LintDiag.new("T001", LintLevel.Warn, LintCategory.Style,
+                "TODO/FIXME has malformed [area] tag")
+            self.results.push(LintRunResult.new(path, line_num, idx, lint))
+            return
+
+        val area = content.slice(1, first_close)
+
+        # Validate area
+        if not _todo_areas().contains(area):
+            val lint = LintDiag.new("T002", LintLevel.Warn, LintCategory.Style,
+                "TODO/FIXME has invalid area '{area}'")
+                .with_fix("Valid areas: runtime, codegen, compiler, parser, type, stdlib, gpu, ui, test, driver, loader, pkg, sdn")
+            self.results.push(LintRunResult.new(path, line_num, idx, lint))
+
+        # Check for priority
+        val after_area = content.slice(first_close + 1).strip()
+        if not after_area.starts_with("["):
+            val lint = LintDiag.new("T001", LintLevel.Warn, LintCategory.Style,
+                "TODO/FIXME missing [priority] after [area]")
+                .with_fix("Use: {keyword}: [{area}][P0-P3] description")
+            self.results.push(LintRunResult.new(path, line_num, idx, lint))
+            return
+
+        val second_close = after_area.find("]")
+        if second_close < 0:
+            val lint = LintDiag.new("T001", LintLevel.Warn, LintCategory.Style,
+                "TODO/FIXME has malformed [priority] tag")
+            self.results.push(LintRunResult.new(path, line_num, idx, lint))
+            return
+
+        val priority = after_area.slice(1, second_close)
+
+        # Validate priority
+        if not _todo_priorities().contains(priority):
+            val lint = LintDiag.new("T003", LintLevel.Warn, LintCategory.Style,
+                "TODO/FIXME has invalid priority '{priority}'")
+                .with_fix("Valid priorities: P0/critical, P1/high, P2/medium, P3/low")
+            self.results.push(LintRunResult.new(path, line_num, idx, lint))
+
+        # Check P0/critical requires issue number
+        if priority == "P0" or priority == "critical":
+            val rest = after_area.slice(second_close + 1)
+            if not rest.contains("[#"):
+                val lint = LintDiag.new("T004", LintLevel.Deny, LintCategory.Style,
+                    "P0/critical TODO must have issue number")
+                    .with_fix("Add issue: {keyword}: [{area}][{priority}] description [#123]")
+                self.results.push(LintRunResult.new(path, line_num, idx, lint))
+
+    me check_stale_md_diagrams(path: String, content: String):
+        if not path.ends_with(".md"):
+            return
+        val lines = content.split("\n")
+        var line_num = 1
+        for line in lines:
+            val trimmed = line.trim()
+            if trimmed.starts_with("```sdn ") and trimmed.contains("hash="):
+                val hash_idx = trimmed.index_of("hash=")
+                if hash_idx >= 0:
+                    val after_hash = trimmed.substring(hash_idx + 5, trimmed.byte_len())
+                    val space_idx = after_hash.index_of(" ")
+                    var hash_val = after_hash
+                    if space_idx > 0:
+                        hash_val = after_hash.substring(0, space_idx)
+                    if hash_val == "sha256:auto":
+                        val lint = LintDiag.new("DIAG001", LintLevel.Warn, LintCategory.Correctness,
+                            "SDN diagram has placeholder hash — run 'simple md-diagram-update'")
+                            .with_fix("Run: simple md-diagram-update " + path)
+                        self.results.push(LintRunResult.new(path, line_num, 0, lint))
+            line_num = line_num + 1
+
+    me check_llvm_backend_type_safety(path: String, content: String):
+        # The llvm-lib translator moved out of the compiler tree into the
+        # backend plugin; both owners must stay covered.
+        if not path.contains("src/compiler/70.backend/backend/") and not path.contains("src/plugins/backend_llvm_lib/"):
+            return
+        val is_text_llvm = path.contains("MirToLlvm") or path.contains("mir_to_llvm_instructions.spl")
+        val is_llvm_lib = path.contains("llvm_lib_translate")
+        if not is_text_llvm and not is_llvm_lib:
+            return
+        val lines = content.split("\n")
+        var line_num = 1
+        for line in lines:
+            val trimmed = line.trim()
+            val returns_raw_type = (trimmed.contains("ret_ty = self.get_local_type(") or trimmed.contains("phi_ty = self.get_local_type("))
+            if returns_raw_type and not trimmed.contains("valid_llvm_type("):
+                val lint = LintDiag.new("LLVM001", LintLevel.Deny, LintCategory.Correctness,
+                    "LLVM result type is read from local metadata without valid_llvm_type guard")
+                    .with_fix("Wrap the local type in valid_llvm_type before emitting LLVM call/phi/result text")
+                self.results.push(LintRunResult.new(path, line_num, 0, lint))
+            val maps_raw_signature_return = (trimmed.contains("llvm_type_text(sig.return_type)") or trimmed.contains("type_mapper.map_type(sig.return_type)") or trimmed.contains("tm.map_type(sig.return_type)"))
+            val missing_signature_nil_guard = not trimmed.contains("sig.return_type == nil")
+            val missing_text_llvm_guard = is_text_llvm and not trimmed.contains("valid_llvm_type(")
+            if maps_raw_signature_return and (missing_signature_nil_guard or missing_text_llvm_guard):
+                val lint = LintDiag.new("LLVM001", LintLevel.Deny, LintCategory.Correctness,
+                    "LLVM signature return type is mapped without an explicit nil/valid type guard")
+                    .with_fix("Guard nil signature returns explicitly and validate mapped LLVM result types")
+                self.results.push(LintRunResult.new(path, line_num, 0, lint))
+            val maps_raw_bootstrap_result = (trimmed.contains("llvm_type_text(body.return_ty)") or trimmed.contains("llvm_type_text(signature.return_type)") or trimmed.contains("llvm_type_text(ret)"))
+            if is_text_llvm and maps_raw_bootstrap_result:
+                val lint = LintDiag.new("LLVM001", LintLevel.Deny, LintCategory.Correctness,
+                    "LLVM result type metadata is mapped without an explicit nil/valid type guard")
+                    .with_fix("Guard nil result types explicitly and validate mapped LLVM result types")
+                self.results.push(LintRunResult.new(path, line_num, 0, lint))
+            line_num = line_num + 1

@@ -1,0 +1,118 @@
+use std.spec.{describe, context, it, expect}
+use std.io_runtime.{file_exists, file_delete}
+use app.browser.service.agent_steps_runner.{
+    AgentStepOptions, execute_agent_step_script, format_agent_run_report_sdn,
+    format_agent_run_report_json, parse_agent_step_options,
+    agent_scrub_sensitive_url, agent_detect_challenge_marker
+}
+
+fn _opts_default(render_mode: text, capture_path: text) -> AgentStepOptions:
+    AgentStepOptions(
+        script_path: "inline.sdn",
+        output_format: "sdn",
+        render_mode: render_mode,
+        capture_path: capture_path,
+        theme_id: "aqua_light",
+        width: 1280,
+        height: 720,
+        show_help: false
+    )
+
+describe "Simple Browser Headless Agent CLI & History Restore":
+
+    context "Korean IME pilot journey and Back/Forward scroll+form restoration":
+        it "commits Hangul, navigates via Enter, scrolls, and restores scroll_y + search input across back/forward":
+            val script_lines = [
+                "steps:",
+                "  register_fixture url=\"https://kr.twin.test/search\" title=\"KR Search\" html=\"<html><head><title>KR Search</title></head><body><form action=\\\"https://kr.twin.test/results\\\"><input id=\\\"q\\\" name=\\\"q\\\" value=\\\"\\\" /></form></body></html>\"",
+                "  register_fixture url=\"https://kr.twin.test/results?q=한국어\" title=\"KR Results\" html=\"<html><head><title>KR Results</title></head><body><h1>한국어 검색 결과</h1><a id=\\\"res1\\\" href=\\\"https://kr.twin.test/detail\\\">Result Detail</a><div style=\\\"height: 2400px;\\\"><p>Result row 01</p><p>Result row 02</p><p>Result row 03</p><p>Result row 04</p><p>Result row 05</p><p>Result row 06</p><p>Result row 07</p><p>Result row 08</p><p>Result row 09</p><p>Result row 10</p><p>Result row 11</p><p>Result row 12</p><p>Result row 13</p><p>Result row 14</p><p>Result row 15</p><p>Result row 16</p><p>Result row 17</p><p>Result row 18</p><p>Result row 19</p><p>Result row 20</p><p>Result row 21</p><p>Result row 22</p><p>Result row 23</p><p>Result row 24</p><p>Result row 25</p><p>Result row 26</p><p>Result row 27</p><p>Result row 28</p><p>Result row 29</p><p>Result row 30</p><p>Result row 31</p><p>Result row 32</p><p>Result row 33</p><p>Result row 34</p><p>Result row 35</p></div></body></html>\"",
+                "  register_fixture url=\"https://kr.twin.test/detail\" title=\"KR Detail\" html=\"<html><head><title>KR Detail</title></head><body><h2>Detail Page</h2></body></html>\"",
+                "  open url=\"https://kr.twin.test/search\"",
+                "  focus target=\"q\"",
+                "  ime_compose target=\"q\" text=\"한국\"",
+                "  ime_commit target=\"q\" text=\"한국어\"",
+                "  assert_commit_count expected=1",
+                "  press target=\"q\" key=\"Enter\"",
+                "  assert_url expected=\"https://kr.twin.test/results?q=한국어\"",
+                "  assert_text target=\"page\" contains=\"한국어 검색 결과\"",
+                "  scroll y=240",
+                "  click target=\"res1\"",
+                "  assert_url expected=\"https://kr.twin.test/detail\"",
+                "  back",
+                "  assert_url expected=\"https://kr.twin.test/results?q=한국어\"",
+                "  back",
+                "  assert_url expected=\"https://kr.twin.test/search\"",
+                "  assert_value target=\"q\" expected=\"한국어\"",
+                "  forward",
+                "  assert_url expected=\"https://kr.twin.test/results?q=한국어\"",
+                "  find query=\"한국어\"",
+                "  snapshot"
+            ]
+            val report = execute_agent_step_script(script_lines.join("\n"), _opts_default("none", ""))
+            expect(report.verdict).to_equal("PASS")
+            expect(report.halt_reason).to_equal("")
+            expect(report.commit_count).to_equal(1)
+            expect(report.submit_count).to_equal(1)
+            expect(report.scroll_y).to_equal(240)
+            expect(report.find_matches).to_be_greater_than(0)
+            expect(report.presentation_mode).to_equal("headless_offscreen")
+            expect(report.counts_toward_window_release).to_be(false)
+            val sdn_out = format_agent_run_report_sdn(report)
+            expect(sdn_out).to_contain("verdict: \"PASS\"")
+            expect(sdn_out).to_contain("presentation_mode: \"headless_offscreen\"")
+            val json_out = format_agent_run_report_json(report)
+            expect(json_out).to_contain("\"command\":\"browser run-steps\"")
+
+    context "Secret redaction and anti-CAPTCHA halt guarantees":
+        it "redacts password inputs, Bearer tokens, Cookie headers, and sensitive query parameters":
+            val scrubbed_url = agent_scrub_sensitive_url("https://example.test/cb?q=한국어&token=topsecret999&api_key=abc123")
+            expect(scrubbed_url).to_contain("q=한국어")
+            expect(scrubbed_url).to_contain("token=[REDACTED]")
+            expect(scrubbed_url).to_contain("api_key=[REDACTED]")
+            expect(scrubbed_url.contains("topsecret999")).to_be(false)
+            expect(scrubbed_url.contains("abc123")).to_be(false)
+
+            val secret_steps = [
+                "register_fixture url=\"https://auth.twin.test/login\" title=\"Login\" html=\"<html><body><form action=\\\"https://auth.twin.test/done\\\"><input id=\\\"pw\\\" type=\\\"password\\\" value=\\\"\\\" /></form></body></html>\"",
+                "open url=\"https://auth.twin.test/login\"",
+                "type target=\"pw\" text=\"MyUltraSecretPass!\"",
+                "assert_value target=\"pw\" expected=\"MyUltraSecretPass!\""
+            ]
+            val report = execute_agent_step_script(secret_steps.join("\n"), _opts_default("none", ""))
+            expect(report.verdict).to_equal("PASS")
+            val sdn_out = format_agent_run_report_sdn(report)
+            val json_out = format_agent_run_report_json(report)
+            expect(sdn_out).to_contain("[REDACTED]")
+            expect(sdn_out.contains("MyUltraSecretPass!")).to_be(false)
+            expect(json_out.contains("MyUltraSecretPass!")).to_be(false)
+
+        it "halts immediately with EXTERNAL_BLOCK when a challenge DOM (Turnstile/reCAPTCHA) is encountered":
+            expect(agent_detect_challenge_marker("https://site.test", "<div class=\"cf-turnstile\"></div>")).to_equal("cf-turnstile")
+            val captcha_steps = [
+                "register_fixture url=\"https://gate.twin.test/challenge\" title=\"Human Check\" html=\"<html><body><div class=\\\"cf-turnstile\\\">Verify you are human</div><button id=\\\"go\\\">Next</button></body></html>\"",
+                "open url=\"https://gate.twin.test/challenge\"",
+                "click target=\"go\""
+            ]
+            val report = execute_agent_step_script(captcha_steps.join("\n"), _opts_default("none", ""))
+            expect(report.verdict).to_equal("EXTERNAL_BLOCK")
+            expect(report.halt_reason).to_contain("cf-turnstile")
+            expect(report.step_count).to_equal(2)
+
+    context "Offscreen headless render capture and option parsing":
+        it "renders offscreen CPU PNG and rejects invalid formats cleanly":
+            expect(parse_agent_step_options(["run-steps", "a.sdn", "--format=xml"]).is_err()).to_be(true)
+            val tmp_png = "/tmp/simple_browser_wave3_agent_capture.png"
+            if file_exists(tmp_png):
+                val _ = file_delete(tmp_png)
+            val script = [
+                "register_fixture url=\"https://render.twin.test/\" title=\"Render\" html=\"<html><body><h1>Studio Agent</h1></body></html>\"",
+                "open url=\"https://render.twin.test/\"",
+                "capture"
+            ]
+            val report = execute_agent_step_script(script.join("\n"), _opts_default("cpu", tmp_png))
+            expect(report.verdict).to_equal("PASS")
+            expect(report.presentation_mode).to_equal("headless_offscreen")
+            expect(report.counts_toward_window_release).to_be(false)
+            expect(file_exists(tmp_png)).to_be(true)
+            if file_exists(tmp_png):
+                val _ = file_delete(tmp_png)

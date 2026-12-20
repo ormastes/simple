@@ -1,0 +1,38 @@
+# Reproducing spec for interpreter_dict_int_keys_rejected_2026-12-12:
+# an int-keyed dict failed with "dict key must be text" in the pure-Simple
+# interpreter backend, so SymbolTable.new() (Dict<i64, ...>) could not run.
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn dk_run(src: text) -> text:
+    val module = parse_full_frontend(src, "dk_main.spl", "dk_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("dk_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "string:" + s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "interpreter int-keyed dict repro":
+    it "stores, reads and tests an i64 key":
+        val src = "fn main() -> text:\n    var d: Dict<i64, text> = {}\n    d[0] = \"x\"\n    val h = d.has(0)\n    if h:\n        return d[0]\n    \"missing\"\n"
+        expect(dk_run(src)).to_equal("string:x")
+
+    # SymbolTable.new() itself is executed by the deployed binary's baked
+    # interpreter when imported here, so it only reflects this fix after a
+    # compiler redeploy. This case drives the same shape (class with a
+    # Dict<i64, Scope> field, root scope stored at key 0 via field-index
+    # assignment) through the source-built interpreter backend.
+    it "runs the SymbolTable.new() shape (Dict<i64, Scope> field, scopes[0] = ...)":
+        val src = "class Scope:\n    id: i64\n    symbols: Dict<text, i64>\n\nclass Table:\n    scopes: Dict<i64, Scope>\n    owners: Dict<i64, text>\n\nfn make() -> Table:\n    var t = Table(scopes: {}, owners: {})\n    t.scopes[0] = Scope(id: 0, symbols: {})\n    t.owners[7] = \"m\"\n    t\n\nfn main() -> i64:\n    val t = make()\n    t.scopes[0].id + t.scopes.len() * 10 + t.owners.len() * 100\n"
+        expect(dk_run(src)).to_equal("int:110")

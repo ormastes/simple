@@ -1,0 +1,368 @@
+# Atomic Operations Module
+#
+# Provides atomic operations for concurrent programming.
+# Handle-backed operations use the selected runtime provider and do not claim
+# lock-free progress. Raw parallel i64 cells expose an explicit target query.
+#
+# Architecture:
+# - AtomicI64: 64-bit signed integer atomics
+# - AtomicUsize: Platform-sized unsigned atomics (for indices/sizes)
+# - AtomicBool: Boolean atomics (for flags)
+# - Memory ordering: Relaxed, Acquire, Release, AcqRel, SeqCst
+#
+# Note: the current provider uses SeqCst for all operations internally, so the
+# ordering parameter is advisory until generated ordered thunks are available.
+
+# ============================================================================
+# Memory Ordering
+# ============================================================================
+
+enum MemoryOrdering:
+    Relaxed  # No ordering constraints (just atomicity)
+    Acquire  # Load-acquire: prevents reordering of subsequent reads
+    Release  # Store-release: prevents reordering of previous writes
+    AcqRel   # Both acquire and release (for read-modify-write)
+    SeqCst   # Sequentially consistent (total order)
+
+# ============================================================================
+# SFFI Declarations (SFFI - working rt_atomic_int_*/rt_atomic_bool_*)
+# ============================================================================
+
+# Atomic integer operations (i64)
+@unsafe(reason: "raw owned atomic-int handle allocation; zero and cross-kind handles are not typed", capabilities: [ffi])
+extern fn rt_atomic_int_new(initial: i64) -> i64
+@unsafe(reason: "raw atomic-int handle load; invalid or stale handles fabricate zero", capabilities: [ffi])
+extern fn rt_atomic_int_load(handle: i64) -> i64
+@unsafe(reason: "raw atomic-int handle store; invalid or stale handles silently discard writes", capabilities: [ffi])
+extern fn rt_atomic_int_store(handle: i64, value: i64)
+@unsafe(reason: "raw atomic-int handle swap; invalid or stale handles fabricate zero", capabilities: [ffi])
+extern fn rt_atomic_int_swap(handle: i64, value: i64) -> i64
+@unsafe(reason: "raw atomic-int compare-exchange; invalid or stale handles fabricate false", capabilities: [ffi])
+extern fn rt_atomic_int_compare_exchange(handle: i64, current: i64, new_value: i64) -> bool
+@unsafe(reason: "raw atomic-int fetch-add; invalid or stale handles fabricate zero", capabilities: [ffi])
+extern fn rt_atomic_int_fetch_add(handle: i64, value: i64) -> i64
+@unsafe(reason: "raw atomic-int fetch-sub; invalid or stale handles fabricate zero", capabilities: [ffi])
+extern fn rt_atomic_int_fetch_sub(handle: i64, value: i64) -> i64
+@unsafe(reason: "raw atomic-int fetch-and; invalid or stale handles fabricate zero", capabilities: [ffi])
+extern fn rt_atomic_int_fetch_and(handle: i64, value: i64) -> i64
+@unsafe(reason: "raw atomic-int fetch-or; invalid or stale handles fabricate zero", capabilities: [ffi])
+extern fn rt_atomic_int_fetch_or(handle: i64, value: i64) -> i64
+@unsafe(reason: "raw atomic-int fetch-xor; invalid or stale handles fabricate zero", capabilities: [ffi])
+extern fn rt_atomic_int_fetch_xor(handle: i64, value: i64) -> i64
+@unsafe(reason: "raw atomic-int handle release; stale or cross-kind handle behavior is untyped", capabilities: [ffi])
+extern fn rt_atomic_int_free(handle: i64)
+
+# Raw-cell capability query for concurrent data structures. The address must
+# refer to a live caller-owned atomic i64 cell; null or misaligned values
+# return 0. The provider never accepts a caller-supplied lock-free claim.
+@unsafe(reason: "raw atomic-cell capability query requires live aligned storage", capabilities: [ffi])
+extern fn rt_par_atomic_i64_is_lock_free(addr: i64) -> i64
+@unsafe(reason: "raw atomic-cell load requires live aligned storage and SeqCst ordering", capabilities: [ffi])
+extern fn rt_par_atomic_load_i64(addr: i64) -> i64
+
+# 32-bit phase-cell futex/parking wait & wake primitives (live 4-byte-aligned uint32_t).
+@unsafe(reason: "raw 32-bit phase-cell wait requires live 4-byte-aligned uint32_t storage", capabilities: [ffi])
+extern fn rt_phase_cell_wait_u32_v1(word_ptr: i64, expected_u32: i64, timeout_ns: i64) -> i64
+@unsafe(reason: "raw 32-bit phase-cell wake requires live 4-byte-aligned uint32_t storage", capabilities: [ffi])
+extern fn rt_phase_cell_wake_v1(word_ptr: i64, count: i64) -> i64
+
+# Atomic boolean operations
+@unsafe(reason: "raw owned atomic-bool handle allocation; zero and cross-kind handles are not typed", capabilities: [ffi])
+extern fn rt_atomic_bool_new(initial: bool) -> i64
+@unsafe(reason: "raw atomic-bool handle load; invalid or stale handles fabricate false", capabilities: [ffi])
+extern fn rt_atomic_bool_load(handle: i64) -> bool
+@unsafe(reason: "raw atomic-bool handle store; invalid or stale handles silently discard writes", capabilities: [ffi])
+extern fn rt_atomic_bool_store(handle: i64, value: bool)
+@unsafe(reason: "raw atomic-bool handle swap; invalid or stale handles fabricate false", capabilities: [ffi])
+extern fn rt_atomic_bool_swap(handle: i64, value: bool) -> bool
+@unsafe(reason: "raw atomic-bool compare-exchange; invalid or stale handles fabricate false", capabilities: [ffi])
+extern fn rt_atomic_bool_compare_exchange(handle: i64, current: bool, new_value: bool) -> bool
+@unsafe(reason: "raw atomic-bool fetch-and; invalid or stale handles fabricate false; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_atomic_bool_fetch_and(handle: i64, value: bool) -> bool
+@unsafe(reason: "raw atomic-bool fetch-or; invalid or stale handles fabricate false; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_atomic_bool_fetch_or(handle: i64, value: bool) -> bool
+@unsafe(reason: "raw atomic-bool fetch-not; invalid or stale handles fabricate false; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_atomic_bool_fetch_not(handle: i64) -> bool
+@unsafe(reason: "raw atomic-bool handle release; stale or cross-kind handle behavior is untyped", capabilities: [ffi])
+extern fn rt_atomic_bool_free(handle: i64)
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+fn ordering_to_i32(ordering: MemoryOrdering) -> i32:
+    match ordering:
+        case Relaxed: 0
+        case Acquire: 1
+        case Release: 2
+        case AcqRel: 3
+        case SeqCst: 4
+
+# ============================================================================
+# AtomicI64
+# ============================================================================
+
+class AtomicI64:
+    _handle: i64
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in load", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn load(ordering: MemoryOrdering) -> i64:
+        # Note: ordering ignored - runtime uses SeqCst
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_load(self._handle)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in store", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn store(value: i64, ordering: MemoryOrdering):
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_store(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in swap", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn swap(value: i64, ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_swap(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in compare_exchange", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn compare_exchange(expected: i64, new_value: i64, success_order: MemoryOrdering, failure_order: MemoryOrdering) -> bool:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_compare_exchange(self._handle, expected, new_value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_add", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_add(value: i64, ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_fetch_add(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_sub", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_sub(value: i64, ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_fetch_sub(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_and", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_and(value: i64, ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_fetch_and(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_or", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_or(value: i64, ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_fetch_or(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_xor", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_xor(value: i64, ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_fetch_xor(self._handle, value)
+
+    fn increment(ordering: MemoryOrdering) -> i64:
+        self.fetch_add(1, ordering)
+
+    fn decrement(ordering: MemoryOrdering) -> i64:
+        self.fetch_sub(1, ordering)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in free", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    @unsafe(reason: "manual release invalidates this handle; caller must prevent later use and duplicate release", capabilities: [ffi])
+    fn free():
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_free(self._handle)
+
+# ============================================================================
+# AtomicUsize (alias for AtomicI64 - both use i64 in Simple)
+# ============================================================================
+
+class AtomicUsize:
+    _handle: i64
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in load", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn load(ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_load(self._handle)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in store", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn store(value: i64, ordering: MemoryOrdering):
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_store(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in swap", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn swap(value: i64, ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_swap(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in compare_exchange", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn compare_exchange(expected: i64, new_value: i64, success_order: MemoryOrdering, failure_order: MemoryOrdering) -> bool:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_compare_exchange(self._handle, expected, new_value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_add", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_add(value: i64, ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_fetch_add(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_sub", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_sub(value: i64, ordering: MemoryOrdering) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_fetch_sub(self._handle, value)
+
+    fn increment(ordering: MemoryOrdering) -> i64:
+        self.fetch_add(1, ordering)
+
+    fn decrement(ordering: MemoryOrdering) -> i64:
+        self.fetch_sub(1, ordering)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in free", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    @unsafe(reason: "manual release invalidates this handle; caller must prevent later use and duplicate release", capabilities: [ffi])
+    fn free():
+        unsafe(capabilities: [ffi]):
+            rt_atomic_int_free(self._handle)
+
+# ============================================================================
+# AtomicBool
+# ============================================================================
+
+class AtomicBool:
+    _handle: i64
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in load", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn load(ordering: MemoryOrdering) -> bool:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_bool_load(self._handle)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in store", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn store(value: bool, ordering: MemoryOrdering):
+        unsafe(capabilities: [ffi]):
+            rt_atomic_bool_store(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in swap", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn swap(value: bool, ordering: MemoryOrdering) -> bool:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_bool_swap(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in compare_exchange", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn compare_exchange(expected: bool, new_value: bool, success_order: MemoryOrdering, failure_order: MemoryOrdering) -> bool:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_bool_compare_exchange(self._handle, expected, new_value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_and", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_and(value: bool, ordering: MemoryOrdering) -> bool:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_bool_fetch_and(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_or", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_or(value: bool, ordering: MemoryOrdering) -> bool:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_bool_fetch_or(self._handle, value)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in fetch_not", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    fn fetch_not(ordering: MemoryOrdering) -> bool:
+        unsafe(capabilities: [ffi]):
+            rt_atomic_bool_fetch_not(self._handle)
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in free", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    @unsafe(reason: "manual release invalidates this handle; caller must prevent later use and duplicate release", capabilities: [ffi])
+    fn free():
+        unsafe(capabilities: [ffi]):
+            rt_atomic_bool_free(self._handle)
+
+# ============================================================================
+# Factory Functions
+# ============================================================================
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in atomic_i64_new", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn atomic_i64_new(value: i64) -> AtomicI64:
+    var handle: i64 = 0
+    unsafe(capabilities: [ffi]):
+        handle = rt_atomic_int_new(value)
+    if handle <= 0:
+        panic("E-SFFI-ATOMIC-001: atomic integer allocation failed")
+    AtomicI64(_handle: handle)
+
+# Non-panicking variant for owners that must fail closed (e.g. kernel module
+# initializers) instead of aborting when the runtime cannot allocate a handle.
+# Reason: the initial value is the raw atomic machine word, same as atomic_i64_new.
+# @allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in atomic_i64_try_new", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn atomic_i64_try_new(value: i64) -> Option<AtomicI64>:
+    var handle: i64 = 0
+    unsafe(capabilities: [ffi]):
+        handle = rt_atomic_int_new(value)
+    if handle <= 0:
+        return None
+    Some(AtomicI64(_handle: handle))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in atomic_usize_new", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn atomic_usize_new(value: i64) -> AtomicUsize:
+    var handle: i64 = 0
+    unsafe(capabilities: [ffi]):
+        handle = rt_atomic_int_new(value)
+    if handle <= 0:
+        panic("E-SFFI-ATOMIC-001: atomic usize allocation failed")
+    AtomicUsize(_handle: handle)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in atomic_bool_new", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn atomic_bool_new(value: bool) -> AtomicBool:
+    var handle: i64 = 0
+    unsafe(capabilities: [ffi]):
+        handle = rt_atomic_bool_new(value)
+    if handle <= 0:
+        panic("E-SFFI-ATOMIC-001: atomic boolean allocation failed")
+    AtomicBool(_handle: handle)
+
+# ============================================================================
+# Fence Operations
+# ============================================================================
+
+fn fence(ordering: MemoryOrdering):
+    # No-op: runtime does not yet support memory fences.
+    # All atomic operations use SeqCst internally, so fences are unnecessary.
+    pass
+
+# ============================================================================
+# 32-bit Phase-Cell Futex / Parking Wait & Wake Wrappers (v1)
+# ============================================================================
+
+pub enum PhaseCellWaitStatusV1:
+    Woken
+    ValueMismatch
+    TimedOut
+    InvalidAddress
+
+fn _phase_cell_wait_status_from_code_v1(code: i64) -> PhaseCellWaitStatusV1:
+    if code == 0:
+        return PhaseCellWaitStatusV1.Woken
+    if code == 1:
+        return PhaseCellWaitStatusV1.ValueMismatch
+    if code == 2:
+        return PhaseCellWaitStatusV1.TimedOut
+    PhaseCellWaitStatusV1.InvalidAddress
+
+# reason: maps PhaseCellWaitStatusV1 enum to its canonical C ABI status code
+@allow(primitive_api)
+pub fn phase_cell_wait_status_code_v1(status: PhaseCellWaitStatusV1) -> i64:
+    match status:
+        case PhaseCellWaitStatusV1.Woken: 0
+        case PhaseCellWaitStatusV1.ValueMismatch: 1
+        case PhaseCellWaitStatusV1.TimedOut: 2
+        case PhaseCellWaitStatusV1.InvalidAddress: -1
+
+# reason: low-level raw address + u32 expected word + nanosecond timeout FFI boundary for phase-cell parking
+@allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in phase_cell_wait_u32_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn phase_cell_wait_u32_v1(word_ptr: i64, expected_u32: i64, timeout_ns: i64) -> PhaseCellWaitStatusV1:
+    if word_ptr == 0 or (word_ptr & 3) != 0:
+        return PhaseCellWaitStatusV1.InvalidAddress
+    var rc: i64 = -1
+    unsafe(capabilities: [ffi]):
+        rc = rt_phase_cell_wait_u32_v1(word_ptr, expected_u32, timeout_ns)
+    _phase_cell_wait_status_from_code_v1(rc)
+
+# reason: low-level raw address + waiter wake count FFI boundary for phase-cell wakeup
+@allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in phase_cell_wake_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn phase_cell_wake_v1(word_ptr: i64, count: i64) -> i64:
+    if word_ptr == 0 or (word_ptr & 3) != 0:
+        return -1
+    var woken: i64 = -1
+    unsafe(capabilities: [ffi]):
+        woken = rt_phase_cell_wake_v1(word_ptr, count)
+    woken
+
+# ============================================================================
+# Exports
+# ============================================================================

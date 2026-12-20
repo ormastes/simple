@@ -1,0 +1,392 @@
+# @req REQ-SSPEC-UNIT
+# Builder API Tests - Fluent Block Building
+#
+# Tests for compiler.blocks.builder module
+# Tier 2 API: BlockBuilder with fluent interface
+
+use std.spec.*
+use compiler.blocks.builder.{BlockBuilder, BuiltBlockDef}
+use compiler.blocks.value.{BlockValue}
+use compiler.blocks.modes.{LexerMode, SyntaxFeatures}
+use compiler.blocks.context.{BlockContext, BlockError}
+use compiler.blocks.default_composition.{with_block, is_block_registered}
+use compiler.blocks.definition.{ConstValue, HighlightToken, HighlightKind, Completion, CompletionKind, HoverInfo}
+use compiler.blocks.testing.{blockcontext_test}
+
+fn _mode_is_raw(mode: LexerMode) -> bool:
+    match mode:
+        case Raw: true
+        case _: false
+
+fn _mode_is_math(mode: LexerMode) -> bool:
+    match mode:
+        case Math: true
+        case _: false
+
+fn _mode_is_normal(mode: LexerMode) -> bool:
+    match mode:
+        case Normal: true
+        case _: false
+
+describe "BlockBuilder - Construction":
+    it "creates builder with new()":
+        val builder = BlockBuilder.new("testblock")
+        expect(builder._kind).to_equal("testblock")
+        expect(_mode_is_raw(builder._mode)).to_equal(true)
+        expect(builder._parser.?).to_equal(true)
+
+    it "validates empty kind in try_build while keeping default parser":
+        val builder = BlockBuilder.new("")
+        match builder.try_build():
+            case Err(msg): expect(msg).to_contain("empty")
+            case Ok(_): fail("expected Err for empty kind")
+        val ok_built = BlockBuilder.new("noparser").build()
+        match ok_built.parse_payload("hello", blockcontext_test("hello")):
+            case Ok(Raw(v)): expect(v).to_equal("hello")
+            case _: fail("expected default raw parser Ok")
+
+    it "builds successfully with parser":
+        val block_def = BlockBuilder.new("simple")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(block_def.kind()).to_equal("simple")
+
+describe "BlockBuilder - Lexer Modes":
+    it "supports raw_text() shortcut":
+        val block_def = BlockBuilder.new("raw")
+            .math_mode()
+            .raw_text()
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(_mode_is_raw(block_def.lexer_mode())).to_equal(true)
+
+    it "supports math_mode() shortcut":
+        val block_def = BlockBuilder.new("math")
+            .math_mode()
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(_mode_is_math(block_def.lexer_mode())).to_equal(true)
+
+    it "supports normal_mode() shortcut":
+        val block_def = BlockBuilder.new("normal")
+            .normal_mode()
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(_mode_is_normal(block_def.lexer_mode())).to_equal(true)
+
+    it "supports explicit lexer_mode()":
+        val block_def = BlockBuilder.new("explicit")
+            .lexer_mode(LexerMode.Math)
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(_mode_is_math(block_def.lexer_mode())).to_equal(true)
+
+describe "BlockBuilder - Feature Control":
+    it "enables individual features":
+        val block_def = BlockBuilder.new("feature")
+            .enable_feature("power_caret")
+            .enable_feature("matrix_mul")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        val features = block_def.syntax_features()
+        expect(features.power_caret).to_equal(true)
+        expect(features.matrix_mul).to_equal(true)
+        expect(features.transpose_quote).to_equal(false)
+
+    it "disables features":
+        val block_def = BlockBuilder.new("disable")
+            .enable_all_math()
+            .disable_feature("power_caret")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        val features = block_def.syntax_features()
+        expect(features.power_caret).to_equal(false)
+        expect(features.transpose_quote).to_equal(true)
+        expect(features.matrix_mul).to_equal(true)
+
+    it "enables all math features with preset":
+        val block_def = BlockBuilder.new("allmath")
+            .enable_all_math()
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        val features = block_def.syntax_features()
+        expect(features.power_caret).to_equal(true)
+        expect(features.transpose_quote).to_equal(true)
+        expect(features.implicit_multiplication).to_equal(true)
+        expect(features.broadcast_ops).to_equal(true)
+        expect(features.matrix_mul).to_equal(true)
+
+    it "enables pipeline features with preset":
+        val block_def = BlockBuilder.new("pipeline")
+            .enable_pipelines()
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        val features = block_def.syntax_features()
+        expect(features.pipe_forward).to_equal(true)
+        expect(features.composition).to_equal(true)
+
+    it "enables deep learning features":
+        val block_def = BlockBuilder.new("dl")
+            .enable_deep_learning()
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        val features = block_def.syntax_features()
+        expect(features.auto_backward).to_equal(true)
+
+describe "BlockBuilder - Parser Configuration":
+    it "supports simple_parser with simple signature":
+        val block_def = BlockBuilder.new("simple_p")
+            .simple_parser(\payload:
+                if payload != "":
+                    Ok(BlockValue.Raw(payload))
+                else:
+                    Err("Empty text")
+            )
+            .build()
+        val ctx = blockcontext_test("hello")
+        match block_def.parse_payload("hello", ctx):
+            case Ok(Raw(v)): expect(v).to_equal("hello")
+            case _: fail("expected Ok(Raw)")
+        val ctx2 = blockcontext_test("")
+        match block_def.parse_payload("", ctx2):
+            case Err(e): expect(e.message).to_equal("Empty text")
+            case Ok(_): fail("expected Err")
+
+    it "supports parser with full signature":
+        val block_def = BlockBuilder.new("full")
+            .parser(\payload, ctx:
+                if ctx.block_kind == "test":
+                    Ok(BlockValue.Custom("TopLevel", payload))
+                else:
+                    Ok(BlockValue.Custom("Nested", payload))
+            )
+            .build()
+        val ctx = blockcontext_test("test")
+        match block_def.parse_payload("test", ctx):
+            case Ok(Custom(tag, _)): expect(tag).to_equal("TopLevel")
+            case _: fail("expected Ok(Custom)")
+
+describe "BlockBuilder - Validation":
+    it "supports simple_validator":
+        val block_def = BlockBuilder.new("validated")
+            .simple_validator(\value:
+                match value:
+                    case Raw(s):
+                        if s.len() < 5:
+                            ["Text too short (min 5 chars)"]
+                        elif s.len() > 100:
+                            ["Text too long (max 100 chars)"]
+                        else:
+                            []
+                    case _:
+                        ["Wrong type"]
+            )
+            .build()
+        val ctx = blockcontext_test("")
+        expect(block_def.validate(BlockValue.Raw("0123456789"), ctx).len()).to_equal(0)
+        expect(block_def.validate(BlockValue.Raw("abc"), ctx).len()).to_equal(1)
+
+    it "supports validator with full signature":
+        val block_def = BlockBuilder.new("fullval")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .validator(\value, ctx:
+                var errors: [BlockError] = []
+                if ctx.block_kind == "test":
+                    match value:
+                        case Raw(_): pass
+                        case _: errors = errors.push(BlockError.validation("Must be raw"))
+                errors
+            )
+            .build()
+        val ctx = blockcontext_test("")
+        expect(block_def.validate(BlockValue.Raw("ok"), ctx).len()).to_equal(0)
+        expect(block_def.validate(BlockValue.Custom("Other", "x"), ctx).len()).to_equal(1)
+
+    it "has no validation by default":
+        val block_def = BlockBuilder.new("noval")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        val ctx = blockcontext_test("")
+        expect(block_def.validate(BlockValue.Raw("test"), ctx).len()).to_equal(0)
+
+describe "BlockBuilder - Compile-Time Evaluation":
+    it "supports const_eval":
+        val block_def = BlockBuilder.new("const")
+            .simple_parser(\t: Ok(BlockValue.Custom("Const", t)))
+            .const_eval(\value:
+                match value:
+                    case Custom("Const", "42"): Some(ConstValue.Int(42))
+                    case Custom("Const", "true"): Some(ConstValue.Bool(true))
+                    case _: nil
+            )
+            .build()
+        val const_val = block_def.eval_const(BlockValue.Custom("Const", "42"))
+        expect(const_val.?).to_equal(true)
+        val non_const = block_def.eval_const(BlockValue.Custom("Const", "variable"))
+        expect(non_const.?).to_equal(false)
+
+    it "has no const_eval by default":
+        val block_def = BlockBuilder.new("noconst")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(block_def.eval_const(BlockValue.Raw("test")).?).to_equal(false)
+
+describe "BlockBuilder - IDE Support":
+    it "supports highlighter":
+        val block_def = BlockBuilder.new("highlight")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .highlighter(\payload:
+                if payload.contains("keyword"):
+                    [HighlightToken(start: 0, end: 7, kind: HighlightKind.Keyword)]
+                else:
+                    []
+            )
+            .build()
+        expect(block_def.highlight("keyword found").len()).to_equal(1)
+        expect(block_def.highlight("plain").len()).to_equal(0)
+
+    it "supports completer":
+        val block_def = BlockBuilder.new("complete")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .completer(\_payload, _cursor:
+                [Completion(label: "complete", kind: CompletionKind.Keyword, detail: None, insert_text: None, documentation: None)]
+            )
+            .build()
+        val completions = block_def.completions("com", 3)
+        expect(completions.len()).to_equal(1)
+        expect(completions[0].label).to_equal("complete")
+
+    it "supports hover_provider":
+        val block_def = BlockBuilder.new("hover")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .hover_provider(\_payload, cursor:
+                Some(HoverInfo(contents: "Hover information", range: (cursor, cursor + 5)))
+            )
+            .build()
+        val hover = block_def.hover("text", 0)
+        expect(hover.?).to_equal(true)
+        expect(hover.unwrap().contents).to_equal("Hover information")
+
+    it "has no IDE support by default":
+        val block_def = BlockBuilder.new("noide")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(block_def.highlight("test").len()).to_equal(0)
+        expect(block_def.completions("test", 0).len()).to_equal(0)
+        expect(block_def.hover("test", 0).?).to_equal(false)
+
+describe "BlockBuilder - Documentation":
+    it "supports doc() for description":
+        val block_def = BlockBuilder.new("documented")
+            .doc("This is a documented block")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(block_def.description()).to_equal("This is a documented block")
+
+    it "supports example() for examples":
+        val block_def = BlockBuilder.new("examples")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .example("code1", "Example 1")
+            .example("code2", "Example 2", "output2")
+            .build()
+        val examples = block_def.examples()
+        expect(examples.len()).to_equal(2)
+        expect(examples[0].code).to_equal("code1")
+        expect(examples[0].output.is_none()).to_equal(true)
+        expect(examples[1].output.is_some()).to_equal(true)
+        expect(examples[1].output ?? "").to_equal("output2")
+
+    it "has default description if not set":
+        val block_def = BlockBuilder.new("default")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(block_def.description()).to_contain("default")
+
+describe "BlockBuilder - Method Chaining":
+    it "chains multiple configuration methods":
+        val block_def = BlockBuilder.new("chained")
+            .raw_text()
+            .enable_feature("power_caret")
+            .enable_feature("matrix_mul")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .simple_validator(\_v: [])
+            .const_eval(\_v: nil)
+            .doc("Chained configuration")
+            .example("test", "Test example")
+            .build()
+        expect(block_def.kind()).to_equal("chained")
+        expect(_mode_is_raw(block_def.lexer_mode())).to_equal(true)
+        expect(block_def.syntax_features().power_caret).to_equal(true)
+        expect(block_def.description()).to_equal("Chained configuration")
+        expect(block_def.examples().len()).to_equal(1)
+
+    it "preserves order of operations":
+        val block_def = BlockBuilder.new("order")
+            .enable_all_math()
+            .disable_feature("power_caret")
+            .enable_feature("power_caret")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(block_def.syntax_features().power_caret).to_equal(true)
+
+describe "BlockBuilder - Integration":
+    it "works with scoped registration":
+        val block_def = BlockBuilder.new("scoped")
+            .raw_text()
+            .simple_parser(\t: Ok(BlockValue.Custom("Scoped", t)))
+            .build()
+        with_block(block_def, \:
+            expect(is_block_registered("scoped")).to_equal(true)
+            val ctx = blockcontext_test("test")
+            match block_def.parse_payload("test", ctx):
+                case Ok(Custom(tag, payload)):
+                    expect(tag).to_equal("Scoped")
+                    expect(payload).to_equal("test")
+                case _: fail("expected Ok(Custom)")
+        )
+        expect(is_block_registered("scoped")).to_equal(false)
+
+    it "produces working block definition":
+        val sql = BlockBuilder.new("sql")
+            .raw_text()
+            .simple_parser(\payload: Ok(BlockValue.Custom("SQL", payload.trim())))
+            .simple_validator(\value:
+                match value:
+                    case Custom("SQL", query):
+                        if not query.starts_with("SELECT"):
+                            ["Query must start with SELECT"]
+                        else:
+                            []
+                    case _:
+                        ["Expected SQL query"]
+            )
+            .build()
+        val ctx = blockcontext_test("")
+        expect(sql.validate(BlockValue.Custom("SQL", "SELECT * FROM users"), ctx).len()).to_equal(0)
+        expect(sql.validate(BlockValue.Custom("SQL", "DELETE FROM users"), ctx).len()).to_equal(1)
+
+describe "BlockBuilder - Edge Cases":
+    it "handles empty configuration":
+        val minimal = BlockBuilder.new("minimal")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(_mode_is_raw(minimal.lexer_mode())).to_equal(true)
+        expect(minimal.syntax_features().power_caret).to_equal(false)
+        expect(minimal.validate(BlockValue.Raw(""), blockcontext_test("")).len()).to_equal(0)
+
+    it "handles feature enable/disable patterns":
+        val toggle = BlockBuilder.new("toggle")
+            .enable_feature("power_caret")
+            .enable_feature("power_caret")
+            .disable_feature("power_caret")
+            .enable_feature("power_caret")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(toggle.syntax_features().power_caret).to_equal(true)
+
+    it "handles unknown features gracefully":
+        val unknown = BlockBuilder.new("unknown")
+            .enable_feature("nonexistent_feature")
+            .simple_parser(\t: Ok(BlockValue.Raw(t)))
+            .build()
+        expect(unknown.kind()).to_equal("unknown")

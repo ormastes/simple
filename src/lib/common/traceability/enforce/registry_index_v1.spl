@@ -1,0 +1,104 @@
+#![allow(primitive_api)] # Registry index tracks validity boolean and lookup counts
+"""Integer-indexed SoA registry & CSR reverse-dependency index (Carbon DOD)."""
+# @req REQ-TRC-ENFORCE-002
+
+use std.common.traceability.model_v2.{TraceArtifactRecordV2, TraceRelationshipV2}
+
+pub struct TraceRegistryIndexV1:
+    artifacts: [TraceArtifactRecordV2]
+    human_id_to_idx: Dict<text, i64>
+    stable_id_to_idx: Dict<text, i64>
+    path_to_idxs: Dict<text, [i64]>
+    alias_to_idx: Dict<text, i64>
+    tombstones: Dict<text, bool>
+    rev_dep_sources: Dict<text, [text]>
+    index_valid: bool
+
+pub fn trace_registry_index_empty_v1(valid: bool) -> TraceRegistryIndexV1:
+    TraceRegistryIndexV1(
+        artifacts: [],
+        human_id_to_idx: {},
+        stable_id_to_idx: {},
+        path_to_idxs: {},
+        alias_to_idx: {},
+        tombstones: {},
+        rev_dep_sources: {},
+        index_valid: valid
+    )
+
+pub fn trace_registry_index_build_v1(
+    artifacts: [TraceArtifactRecordV2],
+    relations: [TraceRelationshipV2]
+) -> TraceRegistryIndexV1:
+    var human_map: Dict<text, i64> = {}
+    var stable_map: Dict<text, i64> = {}
+    var path_map: Dict<text, [i64]> = {}
+    var alias_map: Dict<text, i64> = {}
+    var tombs: Dict<text, bool> = {}
+    var rev: Dict<text, [text]> = {}
+
+    var i = 0
+    while i < artifacts.len():
+        val a = artifacts[i]
+        if a.tombstone:
+            if a.human_id != "":
+                tombs[a.human_id] = true
+            if a.stable_id != "":
+                tombs[a.stable_id] = true
+        else:
+            if a.human_id != "" and not human_map.contains_key(a.human_id):
+                human_map[a.human_id] = i
+            if a.stable_id != "" and not stable_map.contains_key(a.stable_id):
+                stable_map[a.stable_id] = i
+            if a.path != "":
+                var arr = path_map.get(a.path) ?? []
+                arr.push(i)
+                path_map[a.path] = arr
+            for al in a.aliases:
+                if al != "" and not alias_map.contains_key(al):
+                    alias_map[al] = i
+        i = i + 1
+
+    for rel in relations:
+        if rel.to_id != "" and rel.from_id != "":
+            var srcs = rev.get(rel.to_id) ?? []
+            if not srcs.contains(rel.from_id):
+                srcs.push(rel.from_id)
+            rev[rel.to_id] = srcs
+        if rel.source_path != "" and rel.to_id != "":
+            var psrcs = rev.get(rel.to_id) ?? []
+            if not psrcs.contains(rel.source_path):
+                psrcs.push(rel.source_path)
+            rev[rel.to_id] = psrcs
+
+    TraceRegistryIndexV1(
+        artifacts: artifacts,
+        human_id_to_idx: human_map,
+        stable_id_to_idx: stable_map,
+        path_to_idxs: path_map,
+        alias_to_idx: alias_map,
+        tombstones: tombs,
+        rev_dep_sources: rev,
+        index_valid: true
+    )
+
+pub fn trace_registry_lookup_id_v1(index: TraceRegistryIndexV1, id: text) -> TraceArtifactRecordV2?:
+    if index.human_id_to_idx.contains_key(id):
+        return Some(index.artifacts[index.human_id_to_idx[id]])
+    if index.stable_id_to_idx.contains_key(id):
+        return Some(index.artifacts[index.stable_id_to_idx[id]])
+    if index.alias_to_idx.contains_key(id):
+        return Some(index.artifacts[index.alias_to_idx[id]])
+    None
+
+pub fn trace_registry_lookup_path_v1(index: TraceRegistryIndexV1, path: text) -> [TraceArtifactRecordV2]:
+    var out: [TraceArtifactRecordV2] = []
+    for idx in index.path_to_idxs.get(path) ?? []:
+        out.push(index.artifacts[idx])
+    out
+
+pub fn trace_registry_dependents_of_v1(index: TraceRegistryIndexV1, target_id: text) -> [text]:
+    index.rev_dep_sources.get(target_id) ?? []
+
+export TraceRegistryIndexV1, trace_registry_index_empty_v1, trace_registry_index_build_v1
+export trace_registry_lookup_id_v1, trace_registry_lookup_path_v1, trace_registry_dependents_of_v1

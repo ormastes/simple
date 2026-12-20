@@ -1,0 +1,262 @@
+# Header subset: object macros, conditional groups and explicit local includes.
+use common.c_parser.c_types.{CDefine}
+use common.c_parser.c_struct_parser.{c_integer_literal}
+
+fn pp_is_ident_char(b: i64) -> bool:
+    b == 95 or (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b >= 128
+
+fn pp_word(s: text) -> text:
+    var i = 0
+    while i < s.byte_len() and pp_is_ident_char(s.byte_at(i)):
+        i = i + 1
+    s.substring(0, i)
+
+fn pp_valid_name(name: text) -> bool:
+    if name == "" or pp_word(name) != name:
+        return false
+    val initial = name.byte_at(0)
+    initial < 48 or initial > 57
+
+# Keep comments in emitted lines, but treat them as whitespace for directives.
+fn pp_replace_ident(s: text, defs: {text: text}, inside: bool, stack: [text], budget: i64) -> (text, text, bool, text, i64):
+    var block = inside
+    var quote = 0
+    var i = 0
+    var start = 0
+    var expanded: [text] = []
+    var remaining = budget
+    var code = ""
+    var plain = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        val after = if i + 1 < s.byte_len(): s.byte_at(i + 1) else: 0
+        if block:
+            if b == 42 and after == 47:
+                block = false
+                i = i + 2
+                plain = i
+                continue
+        elif quote != 0:
+            if b == 92 and after != 0:
+                i = i + 2
+                continue
+            if b == quote:
+                quote = 0
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 47 and (after == 42 or after == 47):
+            code = code + s.substring(plain, i) + " "
+            if after == 47:
+                plain = s.byte_len()
+                break
+            block = true
+            i = i + 2
+            continue
+        elif pp_is_ident_char(b):
+            val pos = i
+            while i < s.byte_len() and pp_is_ident_char(s.byte_at(i)):
+                i = i + 1
+            val word = s.substring(pos, i)
+            if defs.contains_key(word):
+                if stack.contains(word) or stack.len() >= 32:
+                    return ("", "", block, "recursive macro or expansion depth exceeded: " + word, 0)
+                remaining = remaining - (pos - start) - 1
+                if remaining < 0:
+                    return ("", "", block, "macro output limit exceeded", 0)
+                val replacement = pp_replace_ident(defs[word], defs, false, stack + [word], remaining)
+                if replacement.3 != "":
+                    return replacement
+                expanded.push(s.substring(start, pos))
+                expanded.push(replacement.0)
+                remaining = replacement.4
+                start = i
+            continue
+        i = i + 1
+    if not block:
+        code = code + s.substring(plain, s.byte_len())
+    if s.byte_len() - start > remaining:
+        return ("", "", block, "macro output limit exceeded", 0)
+    expanded.push(s.substring(start, s.byte_len()))
+    (expanded.join(""), code.trim(), block, "", remaining - (s.byte_len() - start))
+
+# defined(NAME), defined NAME, integer constants, identifiers and negation.
+fn pp_eval_condition(expr: text, defs: {text: text}) -> Result<bool, text>:
+    var term = expr.trim()
+    var negate = false
+    var seen: [text] = []
+    while true:
+        while term.starts_with("!"):
+            term = term.substring(1, term.byte_len()).trim()
+            negate = not negate
+        if pp_word(term) == "defined":
+            var name = term.substring(7, term.byte_len()).trim()
+            if name.starts_with("(") and name.ends_with(")"):
+                name = name.substring(1, name.byte_len() - 1).trim()
+            if pp_valid_name(name):
+                return Ok(defs.contains_key(name) != negate)
+            break
+        if term == "" or term != pp_word(term):
+            break
+        if not defs.contains_key(term):
+            val num = c_integer_literal(term)
+            if num.0:
+                return Ok((num.1 != 0) != negate)
+            if term.byte_at(0) < 48 or term.byte_at(0) > 57:
+                return Ok(negate)
+            break
+        if seen.contains(term) or seen.len() >= 32:
+            break
+        seen.push(term)
+        term = defs[term].trim()
+    Err("unsupported #if condition: " + expr)
+
+fn pp_include(root: text, arg: text, read_header: fn(text, text) -> Result<text, text>) -> Result<text, text>:
+    if root == "":
+        return Err("include requires an explicit include root")
+    if arg.byte_len() < 3 or not arg.starts_with("\"") or not arg.ends_with("\""):
+        return Err("expected quoted local header")
+    val path = arg.substring(1, arg.byte_len() - 1)
+    for part in path.split("/"):
+        if part == "" or part == "." or part == ".." or part.contains("\\") or part.contains(":"):
+            return Err("unsafe include path")
+    read_header(root, path)
+
+fn pp_no_reader(root: text, path: text) -> Result<text, text>:
+    Err("include requires an explicit include root")
+
+struct PpGroup:
+    parent: bool
+    taken: bool
+    saw_else: bool
+
+fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64, read_header: fn(text, text) -> Result<text, text>) -> (text, {text: text}, [text]):
+    var defs: {text: text} = {}
+    for key in initial.keys():
+        defs[key] = initial[key]
+    var output: [text] = []
+    var errors: [text] = []
+    var groups: [PpGroup] = []
+    var active = true
+    var block = false
+    var output_in_comment = false
+    val joined = source.replace("\r\n", "\n").replace("\\\n", "")
+    for line in joined.split("\n"):
+        val started_in_comment = block
+        val scan = pp_replace_ident(line, {}, block, [], line.byte_len())
+        block = scan.2
+        if not scan.1.starts_with("#"):
+            if active:
+                val expanded = pp_replace_ident(line, defs, started_in_comment, [], 1048576)
+                if expanded.3 != "":
+                    errors.push(expanded.3)
+                else:
+                    # A removed directive can own the opening delimiter.
+                    # Restore it only when its continuation reaches the output.
+                    if started_in_comment and not output_in_comment:
+                        output.push("/*")
+                    output.push(expanded.0)
+                    output_in_comment = block
+            continue
+        # A directive after */ consumes the closing delimiter along with
+        # the directive. Close the emitted comment before any include body.
+        if output_in_comment:
+            output.push("*/")
+            output_in_comment = false
+        val body = scan.1.substring(1, scan.1.byte_len()).trim()
+        val directive = pp_word(body)
+        val arg = body.substring(directive.byte_len(), body.byte_len()).trim()
+        if directive == "if" or directive == "ifdef" or directive == "ifndef":
+            if active and directive != "if" and not pp_valid_name(arg):
+                errors.push("invalid macro name in #" + directive)
+                groups.push(PpGroup(parent: active, taken: true, saw_else: false))
+                active = false
+                continue
+            var enabled = defs.contains_key(arg)
+            if directive == "if" and active:
+                match pp_eval_condition(arg, defs):
+                    case Ok(flag): enabled = flag
+                    case Err(reason):
+                        errors.push(reason)
+                        groups.push(PpGroup(parent: active, taken: true, saw_else: false))
+                        active = false
+                        continue
+            elif directive == "ifndef":
+                enabled = not enabled
+            groups.push(PpGroup(parent: active, taken: enabled, saw_else: false))
+            active = active and enabled
+        elif directive == "elif" or directive == "else" or directive == "endif":
+            if groups.len() == 0:
+                errors.push("unmatched #" + directive)
+                continue
+            # Comments were removed by the directive scan. Only elif accepts
+            # an expression. Do not select a layout for a misspelled elif.
+            val extra = directive != "elif" and arg != ""
+            if extra:
+                errors.push("unexpected tokens after #" + directive)
+            val prev = groups[groups.len() - 1]
+            groups.pop()
+            if directive == "endif":
+                active = prev.parent
+            else:
+                if prev.saw_else:
+                    errors.push("branch after #else")
+                var enabled = prev.parent and not prev.taken and not extra and not prev.saw_else
+                if enabled and directive == "elif":
+                    match pp_eval_condition(arg, defs):
+                        case Ok(flag): enabled = flag
+                        case Err(reason):
+                            errors.push(reason)
+                            groups.push(PpGroup(parent: prev.parent, taken: true, saw_else: false))
+                            active = false
+                            continue
+                active = prev.parent and enabled
+                groups.push(PpGroup(parent: prev.parent, taken: prev.taken or enabled, saw_else: prev.saw_else or directive == "else"))
+        elif active:
+            if directive == "define":
+                val name = pp_word(arg)
+                val tail = arg.substring(name.byte_len(), arg.byte_len())
+                if not pp_valid_name(name):
+                    errors.push("invalid macro name")
+                elif tail.starts_with("("):
+                    errors.push("unsupported function-like macro: " + name)
+                else:
+                    defs[name] = tail.trim()
+            elif directive == "undef":
+                if pp_valid_name(arg):
+                    defs = defs.remove(arg)
+                else:
+                    errors.push("invalid macro name in #undef")
+            elif directive == "error":
+                errors.push(arg)
+            elif directive == "include":
+                if depth >= 16:
+                    errors.push("include depth exceeded")
+                    continue
+                match pp_include(root, arg, read_header):
+                    case Err(reason): errors.push(reason)
+                    case Ok(header):
+                        val child = pp_lines(header, defs, root, depth + 1, read_header)
+                        output.push(child.0)
+                        defs = child.1
+                        for issue in child.2:
+                            errors.push(issue)
+            elif body != "":
+                # Ignoring packing pragmas could give the caller a wrong ABI.
+                errors.push("unsupported directive: #" + body)
+    if groups.len() != 0:
+        errors.push("missing #endif")
+    if block:
+        errors.push("unterminated comment")
+    (output.join("\n"), defs, errors)
+
+pub fn c_preprocess_with_reader(source: text, initial_defines: {text: text}, include_root: text, read_header: fn(text, text) -> Result<text, text>) -> (text, [CDefine], [text]):
+    val parsed = pp_lines(source, initial_defines, include_root, 0, read_header)
+    var collected_defines: [CDefine] = []
+    for name in parsed.1.keys():
+        val value = parsed.1[name]
+        val number = c_integer_literal(value)
+        collected_defines.push(CDefine(name: name, value: value, is_integer: number.0, int_value: number.1))
+    (parsed.0, collected_defines, parsed.2)
+
+pub fn c_preprocess(source: text, initial_defines: {text: text}) -> (text, [CDefine], [text]):
+    c_preprocess_with_reader(source, initial_defines, "", pp_no_reader)

@@ -1,0 +1,122 @@
+# REQ-DTA-F1: Pure, deterministic TraversalPlugin contract over DirTldrViewV1
+# and PointcutSelectorV1. Emits a canonical DirWeavePlanDeltaV1 with no I/O and
+# no mutation of HIR or the input directory view.
+
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use compiler.common.cache_contract.package_init_directory_v2.{DirectoryTldrViewV2}
+use compiler.common.cache_contract.aspect_match_shard_v1.{DirectoryJoinPointFactsV1,
+    JoinPointFactV1, PointcutSelectorV1, PointcutMatchShardV1,
+    pointcut_match_shard_compute_v1}
+use compiler.semantics.aspect_object_model_v1.{Placement, AdviceSpecV1,
+    placement_inject_kind_v1}
+
+# Read-only directory snapshot handed to traversal plugins.
+pub struct DirTldrViewV1:
+    scope_id: text
+    directory_view: DirectoryTldrViewV2
+    facts: DirectoryJoinPointFactsV1
+
+pub fn dir_tldr_view_from_v2(view: DirectoryTldrViewV2) -> DirTldrViewV1:
+    DirTldrViewV1(scope_id: view.package.package_id, directory_view: view, facts: view.facts)
+
+pub struct WeavePlanActionV1:
+    join_point_id: text
+    owner_file: text
+    symbol: text
+    advice_name: text
+    target_fn: text
+    inject_kind: text
+    placement_rank: text
+
+pub struct DirWeavePlanDeltaV1:
+    scope_id: text
+    selector_digest: text
+    dir_facts_key: text
+    actions: [WeavePlanActionV1]
+    complete_flag: text
+    delta_digest: text
+
+pub trait TraversalPlugin:
+    fn plugin_id() -> text
+    fn visit(dir: DirTldrViewV1, sel: PointcutSelectorV1) -> DirWeavePlanDeltaV1
+
+fn _delta_framed_v1(domain: text, parts: [text]) -> text:
+    var out = domain + "\u0000"
+    for p in parts:
+        out = out + "{p.byte_len()}:{p}\u0000"
+    out
+
+fn _delta_sha_v1(domain: text, parts: [text]) -> text:
+    "sha256:" + sha256_u8_hex(text_to_bytes(_delta_framed_v1(domain, parts)))
+
+fn _sorted_actions_v1(actions: [WeavePlanActionV1]) -> [WeavePlanActionV1]:
+    var out: [WeavePlanActionV1] = []
+    for a in actions:
+        var idx = out.len()
+        out.push(a)
+        while idx > 0 and out[idx - 1].join_point_id > a.join_point_id:
+            out[idx] = out[idx - 1]
+            idx = idx - 1
+        out[idx] = a
+    out
+
+fn _find_fact_v1(points: [JoinPointFactV1], id: text) -> JoinPointFactV1?:
+    for p in points:
+        if p.id == id:
+            return Some(p)
+    None
+
+pub class StandardTraversalPluginV1:
+    name: text
+    advice_spec: AdviceSpecV1
+
+    static fn create(name: text, advice_spec: AdviceSpecV1) -> StandardTraversalPluginV1:
+        StandardTraversalPluginV1(name: name, advice_spec: advice_spec)
+
+impl TraversalPlugin for StandardTraversalPluginV1:
+    fn plugin_id() -> text:
+        self.name
+
+    fn visit(dir: DirTldrViewV1, sel: PointcutSelectorV1) -> DirWeavePlanDeltaV1:
+        val shard: PointcutMatchShardV1 = pointcut_match_shard_compute_v1(sel, dir.facts)
+        val inject_kind = placement_inject_kind_v1(self.advice_spec.placement)
+        var raw_actions: [WeavePlanActionV1] = []
+        if shard.complete:
+            for matched_id in shard.sorted_matching_ids:
+                val fact_opt = _find_fact_v1(dir.facts.sorted_join_points, matched_id)
+                if fact_opt.is_some():
+                    val fact = fact_opt.unwrap()
+                    raw_actions.push(WeavePlanActionV1(
+                        join_point_id: fact.id,
+                        owner_file: fact.owner_file,
+                        symbol: fact.symbol,
+                        advice_name: self.advice_spec.advice_name,
+                        target_fn: self.advice_spec.target_fn,
+                        inject_kind: inject_kind,
+                        placement_rank: "{self.advice_spec.priority.rank}"))
+        val sorted = _sorted_actions_v1(raw_actions)
+        var action_parts: [text] = [
+            dir.scope_id,
+            sel.selector_digest,
+            dir.facts.facts_key,
+            self.advice_spec.advice_name,
+            inject_kind,
+            "{shard.complete}"
+        ]
+        for act in sorted:
+            action_parts.push(act.join_point_id)
+            action_parts.push(act.owner_file)
+            action_parts.push(act.symbol)
+            action_parts.push(act.target_fn)
+        val complete_text = if shard.complete: "complete" else: "incomplete"
+        DirWeavePlanDeltaV1(
+            scope_id: dir.scope_id,
+            selector_digest: sel.selector_digest,
+            dir_facts_key: dir.facts.facts_key,
+            actions: sorted,
+            complete_flag: complete_text,
+            delta_digest: _delta_sha_v1("dir-tldr-weave-delta/v1", action_parts))
+
+export DirTldrViewV1, dir_tldr_view_from_v2
+export WeavePlanActionV1, DirWeavePlanDeltaV1, TraversalPlugin, StandardTraversalPluginV1

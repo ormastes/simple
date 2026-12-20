@@ -1,0 +1,228 @@
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{read_file_text}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir.mir_json.{serialize_mir_function}
+
+val P1_DIR = "test/fixtures/compiler/primitive_trait_identity"
+
+fn _lower_fixture_hirs(paths: [text]) -> ([HirModule], text):
+    val log = Logger(level: 0)
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    var asts: [Module] = []
+    var names: [text] = []
+    var i = 0
+    while i < paths.len():
+        val name = module_logical_name_from_path(paths[i])
+        val src = read_file_text(paths[i]) ?? ""
+        val ast = parse_full_frontend(src, paths[i], name, log)
+        modules[name] = ast
+        asts.push(ast)
+        names.push(name)
+        sources.push(SourceFile(path: paths[i], content: src, module_name: name))
+        i = i + 1
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hirs: [HirModule] = []
+    var errs: [text] = []
+    i = 0
+    while i < names.len():
+        var hl = hirlowering_for_module(paths[i], surfaces)
+        val hm = hl.lower_module(asts[i])
+        for e in hl.errors:
+            errs.push("HIR:" + names[i] + ":" + e.message)
+        hirs.push(hm)
+        i = i + 1
+    (hirs, errs.join(" | "))
+
+fn _lower_inline_hirs(names: [text], paths: [text], srcs: [text]) -> ([HirModule], text):
+    val log = Logger(level: 0)
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    var asts: [Module] = []
+    var i = 0
+    while i < paths.len():
+        val ast = parse_full_frontend(srcs[i], paths[i], names[i], log)
+        modules[names[i]] = ast
+        asts.push(ast)
+        sources.push(SourceFile(path: paths[i], content: srcs[i], module_name: names[i]))
+        i = i + 1
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hirs: [HirModule] = []
+    var errs: [text] = []
+    i = 0
+    while i < names.len():
+        var hl = hirlowering_for_module(paths[i], surfaces)
+        val hm = hl.lower_module(asts[i])
+        for e in hl.errors:
+            errs.push("HIR:" + names[i] + ":" + e.message)
+        hirs.push(hm)
+        i = i + 1
+    (hirs, errs.join(" | "))
+
+fn _lower_mir_with_stats(target_idx: i64, hirs: [HirModule]) -> (text, [text], i64):
+    val th = hirs[target_idx]
+    var deps: [HirModule] = []
+    var i = 0
+    while i < hirs.len():
+        if i != target_idx:
+            deps.push(hirs[i])
+        i = i + 1
+    var mir_lowering = MirLowering.new(th.symbols)
+    mir_lowering.trait_impl_closure_complete = true
+    var prescan: Dict<text, HirModule> = {}
+    i = 0
+    while i < deps.len():
+        prescan["dep_{i}"] = deps[i]
+        mir_lowering.prescan_module_struct_names(prescan, "dep_{i}")
+        i = i + 1
+    prescan["target"] = th
+    mir_lowering.prescan_module_struct_names(prescan, "target")
+    val mir = mir_lowering.lower_module(th, deps)
+    var errs: [text] = []
+    for e in mir_lowering.errors:
+        if e.fatal:
+            errs.push("MIR_FATAL:" + e.message)
+        else:
+            errs.push("MIR_WARN:" + e.message)
+    var bodies: [text] = []
+    for f in mir.functions.values():
+        bodies.push(f.name + "::" + serialize_mir_function(f))
+    (errs.join(" | "), bodies, mir_lowering.devirtualized_calls)
+
+fn _lower_mir_of(target_idx: i64, hirs: [HirModule]) -> (text, [text]):
+    val (errs, bodies, _) = _lower_mir_with_stats(target_idx, hirs)
+    (errs, bodies)
+
+fn _find_body_entry(bodies: [text], sub1: text, sub2: text) -> text:
+    for entry in bodies:
+        val parts = entry.split("::")
+        if parts.len() > 0:
+            val fn_name = parts[0]
+            if fn_name.contains(sub1) and fn_name.contains(sub2):
+                return entry
+    ""
+
+describe "primitive_trait_identity MIR lowering parity":
+    it "lowers provider.spl and main.spl cleanly preserving distinct primitive targets":
+        val (hirs, hir_errs) = _lower_fixture_hirs(
+            ["{P1_DIR}/provider.spl", "{P1_DIR}/main.spl"]
+        )
+        expect(hir_errs).to_equal("")
+        val (prov_errs, prov_bodies) = _lower_mir_of(0, hirs)
+        expect("prov:" + prov_errs).to_equal("prov:")
+        val (main_errs, main_bodies) = _lower_mir_of(1, hirs)
+        expect("main:" + main_errs).to_equal("main:")
+        val joined_prov = prov_bodies.join("\n")
+        val joined_main = main_bodies.join("\n")
+        expect(joined_main).to_contain("\"I32\"")
+        expect(joined_main).to_contain("\"I64\"")
+        expect(joined_prov).to_contain("I16")
+
+    it "emits concrete primitive inherited self.mark() calls in provider.spl without devirtualization":
+        val (hirs, hir_errs) = _lower_fixture_hirs(
+            ["{P1_DIR}/provider.spl", "{P1_DIR}/main.spl"]
+        )
+        expect(hir_errs).to_equal("")
+        val (prov_errs, prov_bodies, devirt_count) = _lower_mir_with_stats(0, hirs)
+        expect("prov:" + prov_errs).to_equal("prov:")
+        expect(devirt_count).to_equal(0)
+        val text_inherited = _find_body_entry(prov_bodies, "text", "inherited")
+        val i32_inherited = _find_body_entry(prov_bodies, "i32", "inherited")
+        val ctrl_inherited = _find_body_entry(prov_bodies, "Control", "inherited")
+        expect(text_inherited != "").to_equal(true)
+        expect(i32_inherited != "").to_equal(true)
+        expect(ctrl_inherited != "").to_equal(true)
+        expect(text_inherited).to_contain("text")
+        expect(text_inherited).to_contain("mark")
+        expect(text_inherited.contains("Control")).to_equal(false)
+        expect(i32_inherited).to_contain("i32")
+        expect(i32_inherited).to_contain("mark")
+        expect(i32_inherited.contains("Control")).to_equal(false)
+        expect(i32_inherited.contains("Other")).to_equal(false)
+        expect(ctrl_inherited).to_contain("Control")
+
+    it "still devirtualizes an actual trait-object parameter with one struct implementor":
+        val ctrl_src = "pub trait Marker:\n    fn mark() -> i64\n\npub struct Control:\n    value: i64\n\nimpl Marker for Control:\n    fn mark() -> i64:\n        self.value + 5000\n\nfn use_dyn(m: Marker) -> i64:\n    m.mark()\n"
+        val (hirs, hir_errs) = _lower_inline_hirs(["app.dyn_ctrl"], ["app/dyn_ctrl.spl"], [ctrl_src])
+        expect(hir_errs).to_equal("")
+        val th = hirs[0]
+        var mir_lowering = MirLowering.new(th.symbols)
+        mir_lowering.trait_impl_closure_complete = true
+        var prescan: Dict<text, HirModule> = {}
+        prescan["target"] = th
+        mir_lowering.prescan_module_struct_names(prescan, "target")
+        val mir = mir_lowering.lower_module(th, [])
+        expect(mir_lowering.errors.len()).to_equal(0)
+        var bodies: [text] = []
+        for f in mir.functions.values():
+            bodies.push(f.name + "::" + serialize_mir_function(f))
+        val use_dyn_body = _find_body_entry(bodies, "use_dyn", "")
+        expect(use_dyn_body).to_contain("CallIndirect")
+
+        # Exercise trait_receiver_identity + lower_trait_receiver_method_call directly:
+        # 1) A Var binding typed `Marker` still resolves to the trait and devirtualizes.
+        # 2) A Var binding typed `Str` or a concrete struct `Field` ignores stale `Named(Marker)` receiver.type_.
+        var trait_sym = SymbolId(id: -1)
+        for tr in th.traits.values():
+            if tr.name == "Marker":
+                trait_sym = tr.symbol
+        var ctrl_sym = SymbolId(id: -1)
+        for st in th.structs.values():
+            if st.name == "Control":
+                ctrl_sym = st.symbol
+        val trait_hir = HirType(kind: HirTypeKind.Named(trait_sym, []), span: Span.empty())
+        val str_hir = HirType(kind: HirTypeKind.Str, span: Span.empty())
+        val ctrl_hir = HirType(kind: HirTypeKind.Named(ctrl_sym, []), span: Span.empty())
+        var b = mir_lowering.builder
+        val sig = MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)
+        b.begin_function(SymbolId(id: 9951), "dyn_probe", sig, Span.empty())
+        val trait_local = b.emit_const_int(0)
+        val str_local = b.emit_const_int(0)
+        val ctrl_local = b.emit_const_int(0)
+        mir_lowering.builder = b
+        mir_lowering.bind_local(9952, trait_local)
+        mir_lowering.remember_local_hir_type(trait_local.id, trait_hir, 0, 0)
+        mir_lowering.bind_local(9953, str_local)
+        mir_lowering.remember_local_hir_type(str_local.id, str_hir, 0, 0)
+        mir_lowering.bind_local(9954, ctrl_local)
+        mir_lowering.remember_local_hir_type(ctrl_local.id, ctrl_hir, 0, 0)
+
+        val dyn_recv = HirExpr(kind: HirExprKind.Var(SymbolId(id: 9952)), has_type_: true, type_: trait_hir, span: Span.empty())
+        val str_recv = HirExpr(kind: HirExprKind.Var(SymbolId(id: 9953)), has_type_: true, type_: trait_hir, span: Span.empty())
+        val ctrl_base = HirExpr(kind: HirExprKind.Var(SymbolId(id: 9954)), has_type_: true, type_: ctrl_hir, span: Span.empty())
+        val field_recv = HirExpr(kind: HirExprKind.Field(ctrl_base, "value", None), has_type_: true, type_: trait_hir, span: Span.empty())
+
+        expect(mir_lowering.trait_receiver_identity(str_recv, "mark")).to_equal("")
+        expect(mir_lowering.trait_receiver_identity(field_recv, "mark")).to_equal("")
+        val trait_key = mir_lowering.trait_receiver_identity(dyn_recv, "mark")
+        expect(trait_key).to_contain("Marker")
+        val before_devirt = mir_lowering.devirtualized_calls
+        val _devirt_res = mir_lowering.lower_trait_receiver_method_call(trait_key, dyn_recv, "mark", [])
+        expect(mir_lowering.devirtualized_calls).to_equal(before_devirt + 1)
+        var b_end = mir_lowering.builder
+        b_end.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(trait_local))))
+        val _probe_fn = b_end.end_function()
+        mir_lowering.builder = b_end
+
+    it "rejects generic_rejected.spl scalar trait instantiation":
+        val (hirs, hir_errs) = _lower_fixture_hirs(
+            ["{P1_DIR}/generic_rejected.spl"]
+        )
+        expect(hir_errs).to_equal("")
+        val (mir_errs, _) = _lower_mir_of(0, hirs)
+        expect(mir_errs).to_contain("scalar trait method")

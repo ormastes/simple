@@ -1,0 +1,348 @@
+# Canonical selected-run OpenType transaction: nominal cmap/hmtx, GSUB, GPOS.
+
+use std.skia.feature.glyph.ot_parser.OtFont
+use std.skia.feature.glyph.ot_parser_cmap.cmap_glyph_id
+use std.skia.feature.glyph.ot_parser_layout.{GsubLookup, GposLookup, LayoutLookupPlan,
+    parse_gsub_skeleton, parse_gpos_skeleton, select_gsub_lookup_plan, select_gpos_lookup_plan}
+use std.skia.feature.shaper.selected_complex.{selected_bounded_hmtx, selected_units_per_em}
+use std.skia.feature.shaper.ot_layout_context.{LayoutGlyphRecord, LayoutApplyResult}
+use std.skia.feature.shaper.ot_layout_apply.{layout_validate_gsub_activations,
+    layout_apply_gsub_activations, layout_apply_gsub_activations_prevalidated}
+use std.skia.feature.shaper.ot_layout_gpos.{gpos_validate, gpos_apply_directed, gpos_apply_directed_prevalidated}
+use std.skia.feature.shaper.indic_dev2.{indic_dev2_substitute}
+
+var _cached_ot_blob_len: i64 = -1
+var _cached_ot_table_count: i64 = -1
+var _cached_ot_first_offset: u32 = 0u32
+var _cached_gsub_catalog: [GsubLookup] = []
+var _cached_gsub_catalog_ready: bool = false
+var _cached_gpos_catalog: [GposLookup] = []
+var _cached_gpos_catalog_ready: bool = false
+var _cached_gsub_valid_key: text = ""
+var _cached_gsub_valid_value: bool = false
+
+fn _ot_cache_ensure_font(font: OtFont):
+    val b_len = font.blob.len()
+    val t_len = font.tables.len()
+    val first_off = if t_len > 0: font.tables[0].offset else: 0u32
+    if b_len != _cached_ot_blob_len or t_len != _cached_ot_table_count or first_off != _cached_ot_first_offset:
+        _cached_ot_blob_len = b_len
+        _cached_ot_table_count = t_len
+        _cached_ot_first_offset = first_off
+        _cached_gsub_catalog = []
+        _cached_gsub_catalog_ready = false
+        _cached_gpos_catalog = []
+        _cached_gpos_catalog_ready = false
+        _cached_gsub_valid_key = ""
+        _cached_gsub_valid_value = false
+
+fn _cached_parse_gsub_skeleton(font: OtFont) -> [GsubLookup]:
+    _ot_cache_ensure_font(font)
+    if not _cached_gsub_catalog_ready:
+        _cached_gsub_catalog = parse_gsub_skeleton(font)
+        _cached_gsub_catalog_ready = true
+    _cached_gsub_catalog
+
+fn _cached_parse_gpos_skeleton(font: OtFont) -> [GposLookup]:
+    _ot_cache_ensure_font(font)
+    if not _cached_gpos_catalog_ready:
+        _cached_gpos_catalog = parse_gpos_skeleton(font)
+        _cached_gpos_catalog_ready = true
+    _cached_gpos_catalog
+
+class CanonicalLayoutRun:
+    glyphs: [LayoutGlyphRecord]
+    units_per_em: u32
+    substitution_complete: bool
+    positioning_complete: bool
+
+fn layout_tag(value: text) -> u32:
+    if value.byte_len() != 4: return 0u32
+    (value.byte_at(0) as u32 * 16777216u32 + value.byte_at(1) as u32 * 65536u32 +
+        value.byte_at(2) as u32 * 256u32 + value.byte_at(3) as u32)
+
+fn _tags(values: [text]) -> [u32]:
+    var result: [u32] = []
+    for value in values: result.push(layout_tag(value))
+    result
+
+fn _selected_defaults(script: u32, language: text) -> ([u32], [u32], u32):
+    if script == layout_tag("dev2"):
+        # HarfBuzz's Indic plan; indic_dev2 stages these (pref/init only so a
+        # face that has them is refused).
+        return (_tags(["locl", "ccmp", "nukt", "akhn", "rphf", "rkrf", "pref", "blwf",
+            "half", "abvf", "pstf", "vatu", "cjct", "init", "pres", "abvs", "blws",
+            "psts", "haln", "rlig", "calt", "clig", "liga", "rclt"]),
+            _tags(["abvm", "blwm", "dist", "kern", "mark", "mkmk"]), _devanagari_language_tag(language))
+    if script == layout_tag("arab"):
+        return (_tags(["rtlm", "ccmp", "locl", "isol", "fina", "fin2", "fin3", "medi",
+            "med2", "init", "rlig", "calt", "rclt", "liga", "clig", "mset", "stch"]),
+            _tags(["curs", "kern", "mark", "mkmk"]),
+            _arabic_language_tag(language))
+    ([], [], 0u32)
+
+# OpenType language-system tag for a Devanagari run (0 = default LangSys).
+fn _devanagari_language_tag(language: text) -> u32:
+    if language == "hi": return layout_tag("HIN ")
+    if language == "mr": return layout_tag("MAR ")
+    if language == "ne": return layout_tag("NEP ")
+    if language == "sa": return layout_tag("SAN ")
+    0u32
+
+# OpenType language-system tag for an Arabic-script run (0 = default LangSys).
+fn _arabic_language_tag(language: text) -> u32:
+    if language == "ur": return layout_tag("URD ")
+    if language == "fa": return layout_tag("FAR ")
+    0u32
+
+# Any run of the Arabic block (U+0600-U+06FF) and Arabic Supplement
+# (U+0750-U+077F), plus the spaces script itemization folds into it, goes
+# through the canonical GSUB/GPOS lane; it used to admit only the literal
+# strings "العربية" (ar) and "اردو" (ur).
+fn _arabic_run_supported(codepoints: [u32], start: i64, end_idx: i64) -> bool:
+    if start < 0 or end_idx > codepoints.len() or start >= end_idx: return false
+    var index = start
+    var letters: i64 = 0
+    while index < end_idx:
+        val cp = codepoints[index]
+        if (cp >= 1536u32 and cp <= 1791u32) or (cp >= 1872u32 and cp <= 1919u32):
+            letters = letters + 1
+        else if cp != 32u32 and cp != 160u32:
+            return false
+        index = index + 1
+    letters > 0
+
+fn _selected_text(script: u32, language: text, codepoints: [u32], start: i64, end_idx: i64) -> bool:
+    if script == layout_tag("latn") or script == layout_tag("hani") or script == layout_tag("cyrl"):
+        return true
+    if script == layout_tag("DFLT"):
+        return language == "und" and end_idx - start == 1 and codepoints[start] == 128512u32
+    if script == layout_tag("arab"):
+        return _arabic_run_supported(codepoints, start, end_idx)
+    # dev2 admission is decided by indic_dev2_substitute (syllable machine).
+    script == layout_tag("dev2")
+
+fn _plan_mask(plan: LayoutLookupPlan) -> u64:
+    var result: u64 = 0u64
+    for feature in plan.features: result = result | feature.feature_mask
+    result
+
+fn _feature_mask(plan: LayoutLookupPlan, tag: text) -> u64:
+    val wanted = layout_tag(tag)
+    for feature in plan.features:
+        if feature.feature_tag == wanted: return feature.feature_mask
+    0u64
+
+fn _arabic_mask(plan: LayoutLookupPlan, form: i64) -> u64:
+    val positional = (_feature_mask(plan, "isol") | _feature_mask(plan, "fina") |
+        _feature_mask(plan, "fin2") | _feature_mask(plan, "fin3") |
+        _feature_mask(plan, "medi") | _feature_mask(plan, "med2") |
+        _feature_mask(plan, "init"))
+    var mask = _plan_mask(plan) & ~positional
+    if form == 0: mask = mask | _feature_mask(plan, "isol")
+    else if form == 1: mask = mask | _feature_mask(plan, "init")
+    else if form == 2:
+        mask = mask | _feature_mask(plan, "medi") | _feature_mask(plan, "med2")
+    else:
+        mask = mask | _feature_mask(plan, "fina") | _feature_mask(plan, "fin2") | _feature_mask(plan, "fin3")
+    mask
+
+# Unicode Arabic joining type (ArabicShaping.txt) for the Arabic block and
+# Arabic Supplement: 0 U (non-joining), 1 R (right-joining), 2 D (dual),
+# 3 C (join-causing, tatweel), 4 T (transparent: harakat and other marks).
+fn _arabic_joining_type(cp: u32) -> i64:
+    if (cp >= 1552u32 and cp <= 1562u32) or (cp >= 1611u32 and cp <= 1631u32) or cp == 1648u32 or
+        (cp >= 1750u32 and cp <= 1756u32) or (cp >= 1759u32 and cp <= 1764u32) or
+        (cp >= 1767u32 and cp <= 1768u32) or (cp >= 1770u32 and cp <= 1773u32):
+        return 4
+    if cp == 1600u32: return 3
+    if (cp >= 1570u32 and cp <= 1573u32) or cp == 1575u32 or cp == 1577u32 or
+        (cp >= 1583u32 and cp <= 1586u32) or cp == 1608u32 or
+        (cp >= 1649u32 and cp <= 1651u32) or (cp >= 1653u32 and cp <= 1655u32) or
+        (cp >= 1672u32 and cp <= 1689u32) or cp == 1728u32 or
+        (cp >= 1731u32 and cp <= 1739u32) or cp == 1741u32 or cp == 1743u32 or
+        (cp >= 1746u32 and cp <= 1747u32) or cp == 1749u32 or (cp >= 1774u32 and cp <= 1775u32) or
+        (cp >= 1881u32 and cp <= 1883u32) or (cp >= 1899u32 and cp <= 1900u32) or cp == 1905u32 or
+        (cp >= 1907u32 and cp <= 1908u32) or (cp >= 1912u32 and cp <= 1913u32):
+        return 1
+    if cp == 1574u32 or cp == 1576u32 or (cp >= 1578u32 and cp <= 1582u32) or
+        (cp >= 1587u32 and cp <= 1599u32) or (cp >= 1601u32 and cp <= 1607u32) or
+        (cp >= 1609u32 and cp <= 1610u32) or (cp >= 1646u32 and cp <= 1647u32) or
+        (cp >= 1656u32 and cp <= 1671u32) or (cp >= 1690u32 and cp <= 1727u32) or
+        (cp >= 1729u32 and cp <= 1730u32) or cp == 1740u32 or cp == 1742u32 or
+        (cp >= 1744u32 and cp <= 1745u32) or (cp >= 1786u32 and cp <= 1788u32) or cp == 1791u32 or
+        (cp >= 1872u32 and cp <= 1919u32):
+        return 2
+    0
+
+fn _joins_to_next(joining_type: i64) -> bool:
+    joining_type == 2 or joining_type == 3
+
+fn _joins_to_previous(joining_type: i64) -> bool:
+    joining_type == 1 or joining_type == 2 or joining_type == 3
+
+# Positional form of codepoints[index]: 0 isol, 1 init, 2 medi, 3 fina.
+# Transparent marks are skipped when looking for the neighbouring letter,
+# so "بِسم" still joins across the kasra.
+fn _joining_form(codepoints: [u32], index: i64) -> i64:
+    val current = _arabic_joining_type(codepoints[index])
+    if current == 4 or current == 0: return 0
+    var previous = index - 1
+    while previous >= 0 and _arabic_joining_type(codepoints[previous]) == 4: previous = previous - 1
+    var next = index + 1
+    while next < codepoints.len() and _arabic_joining_type(codepoints[next]) == 4: next = next + 1
+    val joins_previous = previous >= 0 and _joins_to_next(_arabic_joining_type(codepoints[previous])) and
+        _joins_to_previous(current)
+    val joins_next = next < codepoints.len() and _joins_to_next(current) and
+        _joins_to_previous(_arabic_joining_type(codepoints[next]))
+    if joins_previous and joins_next: 2
+    else if joins_previous: 3
+    else if joins_next: 1
+    else: 0
+
+fn _record(font: OtFont, codepoints: [u32], source: i64, cluster: i64, mask: u64) -> Option<LayoutGlyphRecord>:
+    val glyph = cmap_glyph_id(font, codepoints[source])
+    if glyph == 0u32: return None
+    val metrics = match selected_bounded_hmtx(font, glyph):
+        Some(value): value
+        None: return None
+    Some(LayoutGlyphRecord(glyph_id: glyph, source_index: source, cluster: cluster,
+        component_clusters: [cluster], feature_mask: mask,
+        x_advance_units: metrics.advance_width as i64, y_advance_units: 0,
+        x_offset_units: 0, y_offset_units: 0))
+
+fn _nominal(font: OtFont, plan: LayoutLookupPlan, script: u32, codepoints: [u32],
+            start: i64, end_idx: i64) -> Option<[LayoutGlyphRecord]>:
+    var result: [LayoutGlyphRecord] = []
+    var source = start
+    while source < end_idx:
+        val mask = if script == layout_tag("arab"): _arabic_mask(plan, _joining_form(codepoints, source)) else: _plan_mask(plan)
+        val record = match _record(font, codepoints, source, source, mask):
+            Some(value): value
+            None: return None
+        result.push(record)
+        source = source + 1
+    Some(result)
+
+fn _gpos_mask(plan: LayoutLookupPlan, script: u32, codepoint: u32) -> u64:
+    # Arabic GPOS features (curs, kern, mark, mkmk) are global: the lookups
+    # select by coverage. Gating mark/mkmk by source codepoint missed every
+    # mark glyph produced by GSUB decomposition (Noto's separate dot glyphs
+    # carry their base letter's source), so no mark was ever positioned.
+    # dev2 likewise: HarfBuzz runs abvm/blwm/dist/kern on every glyph. The old
+    # gate (matra and halant codepoints only) left out reph, nukta and
+    # anusvara glyphs.
+    if script == layout_tag("arab") or script == layout_tag("dev2"): return _plan_mask(plan)
+    val positional = (_feature_mask(plan, "abvm") | _feature_mask(plan, "blwm") |
+        _feature_mask(plan, "mark") | _feature_mask(plan, "mkmk"))
+    _plan_mask(plan) & ~positional
+
+fn _recompute(font: OtFont, records: [LayoutGlyphRecord], plan: LayoutLookupPlan,
+              script: u32, codepoints: [u32]) -> Option<[LayoutGlyphRecord]>:
+    var result: [LayoutGlyphRecord] = []
+    for record in records:
+        val metrics = match selected_bounded_hmtx(font, record.glyph_id):
+            Some(value): value
+            None: return None
+        result.push(LayoutGlyphRecord(glyph_id: record.glyph_id, source_index: record.source_index,
+            cluster: record.cluster, component_clusters: record.component_clusters,
+            feature_mask: _gpos_mask(plan, script, codepoints[record.source_index]),
+            x_advance_units: metrics.advance_width as i64, y_advance_units: 0,
+            x_offset_units: 0, y_offset_units: 0))
+    Some(result)
+
+# ZWJ/ZWNJ that no lookup consumed are drawn as a zero-advance space glyph
+# (HarfBuzz default-ignorable hiding; Chrome shows the space glyph id).
+fn _dev2_hide_joiners(font: OtFont, records: [LayoutGlyphRecord], codepoints: [u32]) -> [LayoutGlyphRecord]:
+    val space = cmap_glyph_id(font, 32u32)
+    var index: i64 = 0
+    while index < records.len():
+        val cp = codepoints[records[index].source_index]
+        if (cp == 8204u32 or cp == 8205u32) and records[index].component_clusters.len() <= 1:
+            if space != 0u32: records[index].glyph_id = space
+            records[index].x_advance_units = 0
+        index = index + 1
+    records
+
+# dev2: indic_dev2 owns substitution and order; GPOS then runs on its output.
+# None (not admitted) leaves the run to the caller's fallback, as before.
+fn _resolve_dev2_run(font: OtFont, script: u32, gsub_plan: LayoutLookupPlan, gpos_plan: LayoutLookupPlan,
+                     codepoints: [u32], start: i64, end_idx: i64) -> Option<CanonicalLayoutRun>:
+    val units = match selected_units_per_em(font):
+        Some(value): value
+        None: return None
+    val shaped = match indic_dev2_substitute(font, gsub_plan, parse_gsub_skeleton(font), codepoints, start, end_idx):
+        Some(value): value
+        None: return None
+    val advanced = match _recompute(font, shaped, gpos_plan, script, codepoints):
+        Some(value): value
+        None: return None
+    val gpos_catalog = if gpos_plan.activations.len() == 0: [] else: _cached_parse_gpos_skeleton(font)
+    val positioned = if gpos_plan.valid and gpos_validate(font, gpos_plan.activations, gpos_catalog, advanced):
+        gpos_apply_directed_prevalidated(font, gpos_plan.activations, gpos_catalog, advanced, false)
+    else:
+        LayoutApplyResult(glyphs: advanced, complete: false)
+    Some(CanonicalLayoutRun(glyphs: _dev2_hide_joiners(font, positioned.glyphs, codepoints), units_per_em: units,
+        substitution_complete: true, positioning_complete: positioned.complete))
+
+fn resolve_canonical_layout_run(font: OtFont, script: u32, language: text, codepoints: [u32],
+                                start: i64, end_idx: i64, explicit_features: [u32]) -> Option<CanonicalLayoutRun>:
+    if (start < 0 or end_idx > codepoints.len() or start >= end_idx or
+        not _selected_text(script, language, codepoints, start, end_idx)): return None
+    val defaults = _selected_defaults(script, language)
+    var gsub_tags = defaults.0
+    var gpos_tags = defaults.1
+    for tag in explicit_features:
+        gsub_tags.push(tag)
+        gpos_tags.push(tag)
+    val gsub_plan = select_gsub_lookup_plan(font, script, defaults.2, gsub_tags)
+    val gpos_plan = select_gpos_lookup_plan(font, script, defaults.2, gpos_tags)
+    if script == layout_tag("dev2"):
+        return _resolve_dev2_run(font, script, gsub_plan, gpos_plan, codepoints, start, end_idx)
+    val nominal = match _nominal(font, gsub_plan, script, codepoints, start, end_idx):
+        Some(value): value
+        None: return None
+    val units = match selected_units_per_em(font):
+        Some(value): value
+        None: return None
+    # Catalogs are parsed only when a plan activates lookups: now that real
+    # fonts validate, Latin/CJK runs (no default features) would otherwise
+    # parse every lookup of the face per run for nothing.
+    val gsub_catalog = if gsub_plan.activations.len() == 0: [] else: _cached_parse_gsub_skeleton(font)
+    val gpos_catalog = if gpos_plan.activations.len() == 0: [] else: _cached_parse_gpos_skeleton(font)
+    val gsub_cache_key = if explicit_features.len() == 0:
+        "{_cached_ot_blob_len}:{_cached_ot_table_count}:{_cached_ot_first_offset}:{script}:{defaults.2}:{gsub_plan.activations.len()}"
+    else:
+        ""
+    val gsub_valid = if not gsub_plan.valid:
+        false
+    elif gsub_cache_key != "" and gsub_cache_key == _cached_gsub_valid_key:
+        _cached_gsub_valid_value
+    else:
+        val ok = layout_validate_gsub_activations(font, gsub_plan.activations, gsub_catalog)
+        if gsub_cache_key != "":
+            _cached_gsub_valid_key = gsub_cache_key
+            _cached_gsub_valid_value = ok
+        ok
+    val gpos_nominal = match _recompute(font, nominal, gpos_plan, script, codepoints):
+        Some(value): value
+        None: return None
+    val gpos_valid = (gpos_plan.valid and
+        gpos_validate(font, gpos_plan.activations, gpos_catalog, gpos_nominal))
+    val substituted = if gsub_valid:
+        layout_apply_gsub_activations_prevalidated(font, gsub_plan.activations, gsub_catalog, nominal)
+    else:
+        LayoutApplyResult(glyphs: nominal, complete: false)
+    val advanced = match _recompute(font, substituted.glyphs, gpos_plan, script, codepoints):
+        Some(value): value
+        None: return None
+    val positioned = if gpos_valid:
+        gpos_apply_directed_prevalidated(font, gpos_plan.activations, gpos_catalog, advanced, script == layout_tag("arab"))
+    else:
+        LayoutApplyResult(glyphs: advanced, complete: false)
+    val committed = if substituted.complete and positioned.complete: positioned.glyphs else: nominal
+    Some(CanonicalLayoutRun(glyphs: committed, units_per_em: units,
+        substitution_complete: substituted.complete,
+        positioning_complete: positioned.complete))
+
+export CanonicalLayoutRun, layout_tag, resolve_canonical_layout_run

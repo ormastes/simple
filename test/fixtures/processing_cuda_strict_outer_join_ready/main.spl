@@ -1,0 +1,124 @@
+"""Qualify strict CUDA Left and Right joins through one configured SOSIX ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir, processing_db_join_u32_cpu
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn execute(ready: ProcessingReadyOperationsV1, ir: ProcessingDbJoinU32Ir, generation: u32) -> ProcessingSosixResult:
+    val ticket = ready.submit(ready.prepare(ProcessingCpuOperation.JoinU32(ir)).unwrap()).unwrap()
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.slot == 7u32)
+    assert(ticket.binding.session.slot == 56u32 and ticket.binding.session.generation == 1u32)
+    assert(ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt): assert(processing_tickets_match(receipt.ticket, ticket))
+        case _: panic("outer join did not reach terminal")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    result
+
+fn repeated(count: i64, key: u32) -> ProcessingDbJoinU32Column:
+    var values: [u32] = []
+    var present: [bool] = []
+    for row in 0..count:
+        values.push(key)
+        present.push(true)
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+fn request(left: ProcessingDbJoinU32Column, right: ProcessingDbJoinU32Column,
+        kind: ProcessingDbJoinKind, missing: bool, limit: i64) -> ProcessingDbJoinU32Ir:
+    ProcessingDbJoinU32Ir(left: left, right: right, kind: kind, match_missing: missing, max_pairs: limit)
+
+fn check_ordinal(actual: i64?, expected: i64?):
+    match expected:
+        case Some(row): assert(actual.unwrap() == row)
+        case None: assert(actual.is_none())
+
+fn check_result(result: ProcessingSosixResult, ir: ProcessingDbJoinU32Ir, count: u64,
+        origin: ProcessingBackendOrigin, identity: i64):
+    val expected = processing_db_join_u32_cpu(ir).unwrap()
+    assert(expected.len().to_u64() == count)
+    assert(result.origin == origin and result.completion.completion.transferred == count * 16u64)
+    val physical = if origin == ProcessingBackendOrigin.Cuda: 4u64 + count * 8u64 else: 0u64
+    assert(result.device_readback_bytes.unwrap() == physical)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(device):
+            assert(origin == ProcessingBackendOrigin.Cuda and device == identity and device > 0)
+        case ProcessingDeviceEvidence.NoDevice: assert(origin != ProcessingBackendOrigin.Cuda)
+        case _: panic("outer join returned the wrong device origin")
+    match result.output:
+        case ProcessingCpuOutput.JoinU32(actual):
+            assert(actual.len() == expected.len())
+            for index in 0..actual.len():
+                check_ordinal(actual[index].left, expected[index].left)
+                check_ordinal(actual[index].right, expected[index].right)
+        case _: panic("outer join returned the wrong typed result")
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 56u32, generation: 1u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val empty = repeated(0, 0u32)
+    val single = repeated(1, 0xffffffffu32)
+    val oversized = request(single, repeated(4097, 1u32), ProcessingDbJoinKind.Right, false, 4097)
+    assert(ready.prepare(ProcessingCpuOperation.JoinU32(oversized)).unwrap_err() == "db-outer-join-u32-input-capacity")
+    val malformed = request(ProcessingDbJoinU32Column(values: [1u32], present: []), single, ProcessingDbJoinKind.Left, true, 1)
+    assert(ready.prepare(ProcessingCpuOperation.JoinU32(malformed)).is_err())
+
+    val empty_left = request(empty, single, ProcessingDbJoinKind.Left, true, 0)
+    check_result(execute(ready, empty_left, 1u32), empty_left, 0u64, ProcessingBackendOrigin.NoWork, 0)
+    val empty_right = request(single, empty, ProcessingDbJoinKind.Right, false, 0)
+    check_result(execute(ready, empty_right, 2u32), empty_right, 0u64, ProcessingBackendOrigin.NoWork, 0)
+    val left_probe = request(single, empty, ProcessingDbJoinKind.Left, true, 1)
+    val first = execute(ready, left_probe, 3u32)
+    val identity = cuda_device_identity(cuda_device_get(0))
+    check_result(first, left_probe, 1u64, ProcessingBackendOrigin.Cuda, identity)
+    val right_probe = request(empty, single, ProcessingDbJoinKind.Right, false, 1)
+    check_result(execute(ready, right_probe, 4u32), right_probe, 1u64, ProcessingBackendOrigin.Cuda, identity)
+
+    val left = ProcessingDbJoinU32Column(values: [0xffffffffu32, 77u32, 0xffffffffu32, 0u32, 9u32],
+        present: [true, false, true, true, true])
+    val right = ProcessingDbJoinU32Column(values: [88u32, 0xffffffffu32, 0xffffffffu32, 0xffffffffu32, 0u32, 11u32],
+        present: [false, true, false, true, true, true])
+    val limited = request(left, right, ProcessingDbJoinKind.Left, true, 7)
+    val limited_plan = ready.prepare(ProcessingCpuOperation.JoinU32(limited)).unwrap()
+    assert(ready.submit(limited_plan).unwrap_err() == "db-join-output-limit")
+    val overflow = request(repeated(129, 7u32), repeated(128, 7u32), ProcessingDbJoinKind.Right, false, 16512)
+    val overflow_plan = ready.prepare(ProcessingCpuOperation.JoinU32(overflow)).unwrap()
+    assert(ready.submit(overflow_plan).unwrap_err() == "db-outer-join-u32-output-capacity")
+
+    val left_missing = request(left, right, ProcessingDbJoinKind.Left, true, 8)
+    check_result(execute(ready, left_missing, 5u32), left_missing, 8u64, ProcessingBackendOrigin.Cuda, identity)
+    val right_missing = request(left, right, ProcessingDbJoinKind.Right, true, 8)
+    check_result(execute(ready, right_missing, 6u32), right_missing, 8u64, ProcessingBackendOrigin.Cuda, identity)
+    val left_present = request(left, right, ProcessingDbJoinKind.Left, false, 7)
+    check_result(execute(ready, left_present, 7u32), left_present, 7u64, ProcessingBackendOrigin.Cuda, identity)
+    val right_present = request(left, right, ProcessingDbJoinKind.Right, false, 8)
+    check_result(execute(ready, right_present, 8u32), right_present, 8u64, ProcessingBackendOrigin.Cuda, identity)
+    val inner = request(left, right, ProcessingDbJoinKind.Inner, true, 7)
+    check_result(execute(ready, inner, 9u32), inner, 7u64, ProcessingBackendOrigin.Cuda, identity)
+    val disjoint = request(repeated(129, 3u32), single, ProcessingDbJoinKind.Left, false, 129)
+    check_result(execute(ready, disjoint, 10u32), disjoint, 129u64, ProcessingBackendOrigin.Cuda, identity)
+    assert(control.revoke() and owner.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaHybrid, 7u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    check_result(execute(hybrid_control.operations, right_missing, 1u32),
+        right_missing, 8u64, ProcessingBackendOrigin.Host, 0)
+    assert(hybrid_control.revoke() and hybrid.shutdown())
+    print("PASS strict CUDA Left/Right joins with signed optional ordinals, exact tickets and readback")
+    0

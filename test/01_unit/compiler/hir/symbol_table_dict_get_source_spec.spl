@@ -1,0 +1,87 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+
+use std.spec.step
+
+extern fn rt_file_read_text(path: text) -> text?
+
+describe "SymbolTable Dict lookup source":
+    # @manual scenario evidence
+    it "uses the Dict runtime owner for scope symbol lookup":
+        # @req REQ-SSPEC-COMPILER
+        step("uses the Dict runtime owner for scope symbol lookup")
+        val source = rt_file_read_text("src/compiler/20.hir/hir_symbol_table_methods.spl") ?? ""
+        val fn_start = source.index_of("fn lookup_binding_scope_raw_v1(")
+        val fn_end = source.index_of("fn lookup(", fn_start)
+        expect(fn_start >= 0).to_equal(true)
+        expect(fn_end > fn_start).to_equal(true)
+        val lookup_body = source.substring(fn_start, fn_end)
+
+        expect(source).to_contain("extern fn rt_dict_contains<K>(dict: i64, key: K) -> bool")
+        expect(lookup_body).to_contain("if scope.symbols.has(name):")
+        expect(lookup_body).to_contain("return scope_id.id")
+        expect(lookup_body.contains("scope.symbols.get(name)")).to_equal(false)
+        expect(lookup_body.contains("rt_dict_get(scope.symbols, name)")).to_equal(false)
+
+    it "reads a stored symbol name by scalar id and falls back on a missing entry":
+        # @req REQ-SSPEC-COMPILER
+        step("reads a stored symbol name by scalar id and falls back on a missing entry")
+        val source = rt_file_read_text("src/compiler/20.hir/hir_symbol_table_methods.spl") ?? ""
+
+        expect(source).to_contain("fn symbol_name_scalar_raw(raw: i64) -> text:")
+        expect(source).to_contain("if self.symbols.has(raw):")
+        expect(source).to_contain("return self.symbols[raw].name")
+        val start = source.index_of("me symbol_display_name(id: SymbolId, fallback: text) -> text:")
+        val finish = source.index_of("me mark_generic_callable(", start)
+        expect(start >= 0).to_equal(true)
+        expect(finish > start).to_equal(true)
+        val display = source.substring(start, finish).replace("\r\n", "\n")
+        expect(display).to_contain("val raw: i64 = id.id\n            val found: HirSymbol? = self.symbols[raw]")
+        expect(display).to_contain("if val sym = found:\n                return sym.name\n        fallback")
+
+    it "validates the optional lookup before constructing a named variable":
+        # @req REQ-SSPEC-COMPILER
+        step("validates the optional lookup before constructing a named variable")
+        val source = rt_file_read_text("src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl") ?? ""
+
+        val body = source.replace("\r\n", "\n")
+        expect(body).to_contain("var resolved_ident_symbol: SymbolId? = None\n                if val candidate_symbol = self.symbols.lookup(ident_name_t):")
+        expect(body).to_contain("if candidate_symbol.is_valid() and candidate_symbol.id < self.symbols.next_symbol_id:\n                        resolved_ident_symbol = Some(candidate_symbol)")
+        expect(body).to_contain("if val found_symbol = resolved_ident_symbol:")
+        expect(body).to_contain("val display_name = self.symbols.symbol_display_name(found_symbol, ident_name_t)")
+        expect(body).to_contain("HirExprKind.NamedVar(found_symbol, display_name)")
+        expect(source.contains("if val found_symbol = symbol:")).to_equal(false)
+
+    it "lowers a missing or invalid identifier through the unresolved branch":
+        # @req REQ-SSPEC-COMPILER
+        step("Check the fallback paired with the validated identifier lookup")
+        val source = rt_file_read_text("src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl") ?? ""
+
+        val start = source.index_of("if val found_symbol = resolved_ident_symbol:")
+        val finish = source.index_of("case ExprKind.Index(base, index):", start)
+        expect(start >= 0).to_equal(true)
+        expect(finish > start).to_equal(true)
+        val branch = source.substring(start, finish).replace("\r\n", "\n")
+        expect(branch).to_contain("named_var_kind\n                else:\n                    self.lower_unresolved_ident(ident_name_t, e.span)")
+
+    it "keeps display names on the stored symbol with in-place rename":
+        val source = rt_file_read_text("src/compiler/20.hir/hir_symbol_table_methods.spl") ?? ""
+
+        expect(source).to_contain("me symbol_display_name(id: SymbolId, fallback: text) -> text:")
+        expect(source).to_contain("me rename_symbol(id: SymbolId, new_name: text):")
+        expect(source).to_contain("name: new_name,")
+        expect(source).to_contain("self.symbols[raw] = renamed")
+
+    it "tests scope-symbol membership with contains_key, never a Dict.get Option against nil":
+        # @req REQ-SSPEC-COMPILER
+        # doc/08_tracking/bug/hir_symbol_define_option_get_compared_to_nil_2026-12-15.md
+        step("tests scope-symbol membership with contains_key, never a Dict.get Option against nil")
+        val source = rt_file_read_text("src/compiler/20.hir/hir_types.spl") ?? ""
+        expect(source.contains("symbols.get(name) != nil")).to_equal(false)
+        expect(source.contains("symbols.get(name) == nil")).to_equal(false)
+        expect(source.contains("if existing != nil and not is_canonical_class:")).to_equal(false)
+        expect(source).to_contain("if self.scopes[self.current_scope.id].symbols.contains_key(name) and not is_canonical_class:")

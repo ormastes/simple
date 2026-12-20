@@ -1,0 +1,129 @@
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.context.*
+use compiler.types.type_infer.core.*
+use compiler.types.type_infer.generalization.*
+use compiler.types.type_infer.inference.*
+use compiler.types.type_infer.inference_control.*
+use compiler.types.type_infer.inference_expr.*
+use compiler.types.type_infer.inference_expr_calls.*
+use compiler.types.type_infer.inference_expr_ops.*
+use compiler.types.type_infer.inference_effects.*
+use compiler.types.type_infer.traits.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+describe "optional variant binding":
+    it "rejects passing the optional field to a required parameter":
+        val src = "struct Item:\n    id: i64\nenum Segment:\n    Range(start: Item?, finish: Item?)\n    Empty\nfn consume(item: Item) -> i64:\n    item.id\nfn accept(item: Item?) -> i64:\n    0\nfn guarded(span: Segment) -> i64:\n    match span:\n        case Segment.Range(first, last):\n            if not first.?: return 0\n            return consume(first) + accept(last)\n        case _: return 0\nfn probe(span: Segment) -> i64:\n    match span:\n        case Segment.Range(start, finish):\n            return consume(start)\n        case _: return 0\n"
+        val module = parse_full_frontend(src, "opt.spl", "opt", Logger(level: 0))
+        var hl = HirLowering.with_filename("opt.spl")
+        val hir = hl.lower_module(module)
+        expect(hl.errors.len()).to_equal(0)
+        val receipt = collect_module_typecheck_receipt_v1("opt", hir, TypecheckPassSeverity.Advisory)
+        for warning in receipt.warnings:
+            print warning
+        for error in receipt.errors:
+            print error
+        expect(receipt.errors.len()).to_equal(1)
+        expect(receipt.errors[0]).to_contain("E-OPTION-ARG:")
+        expect(receipt.errors[0]).to_contain("probe")
+        expect(receipt.warnings.len()).to_equal(0)
+
+    it "emits one required argument error with no duplicate warning at higher severities":
+        val src = r"""struct Item:
+    id: i64
+enum Segment:
+    Range(start: Item?, finish: Item?)
+    Empty
+fn consume(item: Item) -> i64:
+    item.id
+fn probe(span: Segment) -> i64:
+    match span:
+        case Segment.Range(start, finish):
+            return consume(start)
+        case _: return 0
+"""
+        val module = parse_full_frontend(src, "severity.spl", "severity", Logger(level: 0))
+        var hl = HirLowering.with_filename("severity.spl")
+        val hir = hl.lower_module(module)
+        for level in [TypecheckPassSeverity.Warn, TypecheckPassSeverity.Deny]:
+            val receipt = collect_module_typecheck_receipt_v1("severity", hir, level)
+            expect(receipt.errors.len()).to_equal(1)
+            expect(receipt.errors[0]).to_contain("E-OPTION-ARG:")
+            for warning in receipt.warnings:
+                expect(warning.contains("E-OPTION-ARG")).to_equal(false)
+
+    it "checks optional primitive payloads and accepts guarded and optional arguments":
+        val src = r"""enum Input:
+    Number(value: i64?)
+    Label(name: text?)
+    Empty
+fn number(n: i64) -> i64:
+    n
+fn label(s: text) -> i64:
+    0
+fn optional(n: i64?) -> i64:
+    0
+fn probe_number(x: Input) -> i64:
+    match x:
+        case Input.Number(value):
+            return number(value)
+        case _: return 0
+fn probe_label(x: Input) -> i64:
+    match x:
+        case Input.Label(name):
+            return label(name)
+        case _: return 0
+fn safe(x: Input) -> i64:
+    match x:
+        case Input.Number(value):
+            return optional(value) + number(value ?? 1)
+        case Input.Label(name):
+            if not name.?: return 0
+            return label(name)
+        case _: return 0
+"""
+        val module = parse_full_frontend(src, "inputs.spl", "inputs", Logger(level: 0))
+        var hl = HirLowering.with_filename("inputs.spl")
+        val hir = hl.lower_module(module)
+        expect(hl.errors.len()).to_equal(0)
+        val receipt = collect_module_typecheck_receipt_v1("inputs", hir, TypecheckPassSeverity.Advisory)
+        expect(receipt.errors.len()).to_equal(2)
+        expect(receipt.errors.join(" ")).to_contain("probe_number")
+        expect(receipt.errors.join(" ")).to_contain("probe_label")
+        for error in receipt.errors:
+            expect(error).to_contain("E-OPTION-ARG")
+            expect(error).to_contain("probe")
+        expect(receipt.warnings.len()).to_equal(0)
+
+    it "binds named arguments to the declared parameter before diagnosing a payload":
+        val src = r"""enum Input:
+    Number(value: i64?)
+    Empty
+fn pair(item: i64, fallback: i64?) -> i64:
+    item
+fn safe(x: Input) -> i64:
+    match x:
+        case Input.Number(value):
+            return pair(fallback: value, item: 1)
+        case _: return 0
+fn probe(x: Input) -> i64:
+    match x:
+        case Input.Number(value):
+            return pair(fallback: 1, item: value)
+        case _: return 0
+"""
+        val module = parse_full_frontend(src, "named.spl", "named", Logger(level: 0))
+        var hl = HirLowering.with_filename("named.spl")
+        val hir = hl.lower_module(module)
+        expect(hl.errors.len()).to_equal(0)
+        val receipt = collect_module_typecheck_receipt_v1("named", hir, TypecheckPassSeverity.Advisory)
+        expect(receipt.errors.len()).to_equal(1)
+        expect(receipt.errors[0]).to_contain("E-OPTION-ARG")
+        expect(receipt.errors[0]).to_contain("probe")
+        expect(receipt.warnings.len()).to_equal(0)

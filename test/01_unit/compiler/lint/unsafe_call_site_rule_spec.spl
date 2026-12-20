@@ -1,0 +1,94 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# `@unsafe` functions are callable only inside an `unsafe` scope
+
+UNSAFE-CALL-001 flags a call to a function declared `@unsafe(...)` (a body
+function or an `extern fn`) that is not lexically inside an `unsafe:` /
+`danger:` block, an `unsafe(capabilities: [...])` block, or the body of
+another `@unsafe` function, granting at least the callee's declared
+capabilities. Bug record:
+doc/08_tracking/bug/unsafe_fn_attribute_not_enforced_at_call_sites_2026-12-01.md
+"""
+
+# @tag: unit, compiler, lint
+
+use std.spec.*
+use compiler.tools.lint.static_rules.{LintParamsV1, LintUnit, StaticLintFinding, static_lint_rule_table, run_static_lint_rule_table}
+use compiler.tools.lint.rules.unsafe_call_site_rule.{UnsafeCallDecl, check_unsafe_call_sites, unsafe_call_decls_in, unsafe_call_site_lint_rule}
+use compiler.tools.lint._LintMain.config_and_model.{build_default_levels}
+
+val RAW_FN = "@unsafe(reason: \"raw read\", capabilities: [ffi, raw_ptr])\npub fn raw_word(buf: i64) -> i64:\n    0\n"
+
+fn local_findings(src: text) -> [StaticLintFinding]:
+    check_unsafe_call_sites(src, [])
+
+fn rule_findings(path: text, src: text) -> [StaticLintFinding]:
+    run_static_lint_rule_table(LintParamsV1.defaults(), LintUnit(path, src), [unsafe_call_site_lint_rule()]).findings
+
+describe "unsafe_call_site lint":
+    it "flags a safe call to a same-file @unsafe fn":
+        val found = local_findings(RAW_FN + "fn main():\n    print raw_word(0)\n")
+        expect(found.len()).to_equal(1)
+        expect(found[0].code).to_equal("UNSAFE-CALL-001")
+        expect(found[0].line_num).to_equal(5)
+
+    it "accepts the call inside an unsafe scope granting the capabilities":
+        expect(local_findings(RAW_FN + "fn main():\n    unsafe(reason: \"x\", capabilities: [raw_ptr, ffi]):\n        print raw_word(0)\n").len()).to_equal(0)
+        expect(local_findings(RAW_FN + "fn main():\n    unsafe:\n        print raw_word(0)\n").len()).to_equal(0)
+        expect(local_findings(RAW_FN + "fn main():\n    val w = unsafe: raw_word(0)\n").len()).to_equal(0)
+
+    it "flags an unsafe scope that lacks a declared capability":
+        val found = local_findings(RAW_FN + "fn main():\n    unsafe(capabilities: [ffi]):\n        print raw_word(0)\n")
+        expect(found.len()).to_equal(1)
+        expect(found[0].message.contains("raw_ptr")).to_equal(true)
+
+    it "accepts the body of another @unsafe fn with the capabilities":
+        expect(local_findings(RAW_FN + "@unsafe(reason: \"y\", capabilities: [ffi, raw_ptr])\nfn wrap() -> i64:\n    raw_word(1)\n").len()).to_equal(0)
+
+    it "keeps the @unsafe body scope across a multi-line signature":
+        expect(local_findings(RAW_FN + "@unsafe(reason: \"y\", capabilities: [ffi, raw_ptr])\nfn wrap(\n    a: i64\n) -> i64:\n    raw_word(a)\n").len()).to_equal(0)
+        val found = local_findings(RAW_FN + "fn plain(\n    a: i64\n) -> i64:\n    raw_word(a)\n")
+        expect(found.len()).to_equal(1)
+        expect(found[0].line_num).to_equal(7)
+
+    it "flags again after the unsafe block ends":
+        val found = local_findings(RAW_FN + "fn main():\n    unsafe:\n        val a = raw_word(0)\n    val b = raw_word(1)\n")
+        expect(found.len()).to_equal(1)
+        expect(found[0].line_num).to_equal(7)
+
+    it "accepts a nested closure inside an unsafe scope":
+        expect(local_findings(RAW_FN + "fn main():\n    unsafe:\n        val f = \\x: raw_word(x)\n        val g = fn(y: i64) -> i64:\n            raw_word(y)\n").len()).to_equal(0)
+
+    it "flags an @unsafe extern fn call and ignores the declaration itself":
+        val src = "@unsafe(reason: \"abi\", capabilities: [ffi])\nextern fn rt_peek(p: i64) -> i64\nfn main():\n    print rt_peek(0)\n"
+        val found = local_findings(src)
+        expect(found.len()).to_equal(1)
+        expect(found[0].line_num).to_equal(4)
+
+    it "does not flag a non-@unsafe fn, a method call, comments or strings":
+        val src = RAW_FN + "fn safe_word(b: i64) -> i64:\n    0\nfn main(o: Obj):\n    print safe_word(0)\n    print o.raw_word(0)\n    # raw_word(0)\n    print \"raw_word(0)\"\n"
+        expect(local_findings(src).len()).to_equal(0)
+
+    it "collects declarations across attribute and comment lines":
+        val decls = unsafe_call_decls_in("# note\n@unsafe(reason: \"r\", capabilities: [ffi, raw_ptr])\n@representation_boundary(kind: \"ffi\", capabilities: [\"mmio\"])\npub fn raw_word(b: i64) -> i64:\n    0\nfn safe() -> i64:\n    0\n")
+        expect(decls.len()).to_equal(1)
+        expect(decls[0].name).to_equal("raw_word")
+        expect(decls[0].caps).to_equal(["ffi", "raw_ptr"])
+
+    it "flags imported and aliased @unsafe names supplied by the resolver":
+        val ext = [UnsafeCallDecl(name: "peek_alias", caps: ["ffi"])]
+        val found = check_unsafe_call_sites("fn main():\n    print peek_alias(0)\n", ext)
+        expect(found.len()).to_equal(1)
+        expect(found[0].message.contains("peek_alias")).to_equal(true)
+
+    it "flags the bug record reproducer through real import resolution":
+        val src = "use std.nogc_sync_mut.io.descriptor_stat_v1.{{descriptor_stat_word_v1}}\nfn main():\n    print \"{{descriptor_stat_word_v1(0, 3)}}\"\n"
+        val found = rule_findings("src/app/no_unsafe.spl", src)
+        expect(found.len()).to_equal(1)
+        expect(found[0].line_num).to_equal(3)
+        val aliased = "use std.nogc_sync_mut.io.descriptor_stat_v1.{{descriptor_stat_word_v1 as dsw}}\nfn main():\n    print dsw(0, 3)\n    unsafe(capabilities: [ffi, raw_ptr]):\n        print dsw(0, 4)\n"
+        expect(rule_findings("src/app/no_unsafe.spl", aliased).len()).to_equal(1)
+
+    it "is a registered warn rule":
+        expect([r.id() for r in static_lint_rule_table()]).to_contain("unsafe_call_site")
+        expect(build_default_levels()["unsafe_call_site"]).to_equal("warn")

@@ -1,0 +1,58 @@
+use std.spec.step
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+fn check_query_registration(owner: text, alias: text, canonical: bool):
+    val source = "extern fn processing_submit_u32_query<Row>(e: i64, n: i64, rows: [Row], q: fn([Row]) -> [Row]) -> [Row]\n" +
+        "fn processing_submit_u32_record_scan<Row>(e: i64, n: i64, rows: [Row], keys: [u32], d: text) -> [Row]:\n    rows\n" +
+        "export processing_submit_u32_query, processing_submit_u32_record_scan"
+    val path = "src/" + owner.replace(".", "/") + ".spl"
+    val log = Logger(level: 0)
+    val parsed = parse_full_frontend(source, path, owner, log)
+    val surfaces = module_surfaces_from_test_modules({owner: parsed},
+        [SourceFile(path: path, content: source, module_name: owner)]).unwrap()
+    val imported = if alias == "processing_submit_u32_query": alias else: "processing_submit_u32_query as " + alias
+    val caller = parse_full_frontend("use " + owner + ".{" + imported + "}\n" +
+        "fn processing_submit_u32_record_scan() -> i64:\n    9", "caller.spl", "caller", log)
+    var lowering = hirlowering_for_module("caller", surfaces)
+    val hir = lowering.lower_module(caller)
+    expect(lowering.errors.len()).to_equal(0)
+    val authored = hir.symbols.lookup(alias)
+    expect(authored.?).to_equal(true)
+    val target = hir.symbols.lookup(":processing:u32-query:record-submit")
+    expect(target.?).to_equal(canonical)
+    if canonical and target.?:
+        val local = hir.symbols.lookup("processing_submit_u32_record_scan").unwrap()
+        expect(target.unwrap().id == local.id).to_equal(false)
+        val restored = hir_module_decode(hir_module_encode(hir)).unwrap()
+        val callable = restored.symbols.get_symbol(target).unwrap()
+        expect(callable.defining_module.unwrap()).to_equal(owner)
+        expect(callable.generic_param_count).to_equal(1)
+        val signature = callable.type_.unwrap()
+        match signature.kind:
+            case HirTypeKind.Function(params, returned, _):
+                expect(params.len()).to_equal(5)
+                expect(hir_types_equal(params[2], returned)).to_equal(true)
+                match params[3].kind:
+                    case HirTypeKind.Array(inner, _):
+                        match inner.kind:
+                            case HirTypeKind.Int(32, false): ()
+                            case _: expect(false).to_equal(true)
+                    case _: expect(false).to_equal(true)
+            case _: expect(false).to_equal(true)
+
+describe "Prepared query selective-import registration":
+    it "freezes the generic sibling for sole-name and aliased query imports":
+        val owner = "lib.gc_async_mut.processing.dataframe_u32_scan"
+        check_query_registration(owner, "processing_submit_u32_query", true)
+        check_query_registration(owner, "submit", true)
+
+    it "leaves an identically spelled foreign declaration alone":
+        check_query_registration("app.user_query", "submit", false)

@@ -1,0 +1,62 @@
+# @req REQ-BUG-STAGE2-FILE-WORKER-SILENT-EXIT
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+# @cover src/compiler/80.driver/driver_stage_hir_v1.spl
+#
+# Reproducer for stage2_cli_build_file_worker_silent_exit_2026-12-06:
+# When `hir_unit_mode` encounters `error_count_value > 0` after `[hir-shard] done`
+# (including `unit_tldr_required_hir_error_v1`), HIR lowering must return `false`
+# so `stage_lower_hir_failure_v1` prints diagnostics rather than calling `exit(1)`
+# silently.
+
+use std.spec.{describe, it, expect}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{CompileResult}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_stage_hir_v1.*
+use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_hir_error_v1}
+use app.io.file_ops.{file_read}
+
+describe "file-worker HIR unit failure reporting":
+    it "reports unit_tldr_required_hir_error_v1 via stage_lower_hir_failure_v1 without empty TypeError":
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Check
+        opts.input_files = ["src/app/cli/main.spl"]
+        var drv = compiler_driver_create(opts)
+        val tldr_err = unit_tldr_required_hir_error_v1({"src/missing_provider.spl": ["class Missing"] }, {})
+        expect(tldr_err).to_contain("E-UNIT-TLDR-PROVIDER-METADATA")
+        drv.ctx.add_error(tldr_err)
+        val res = drv.stage_lower_hir_failure_v1(false)
+        val msgs = match res:
+            case CompileResult.TypeError(e): e
+            case CompileResult.ResolveError(e): e
+            case _: []
+        expect(msgs.len()).to_be_greater_than(0)
+        expect(msgs[0]).to_contain("E-UNIT-TLDR-PROVIDER-METADATA")
+
+    it "does not call exit(1) silently before stage_lower_hir_failure_v1 when error_count_value > 0":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        # Both lowering paths have this error check. Only the file worker
+        # continues into MIR, so a match in the other path cannot cover it.
+        val unit = src.split("if not hir_unit_mode:\n                exit(0)")
+        expect(unit.len()).to_equal(2)
+        val completion = unit[0].split("if not hir_shard_complete():")
+        expect(completion.len()).to_equal(2)
+        # A failed receipt may exit after its own diagnostic. Once the
+        # receipt succeeds, require the error return before any other exit.
+        var in_failure = true
+        var lines: [text] = []
+        for line in completion[1].split("\n"):
+            val code = line.trim()
+            if code == "" or code.starts_with("#"):
+                continue
+            if in_failure and line.starts_with("                "):
+                continue
+            in_failure = false
+            lines.push(line)
+        val success = lines.join("\n")
+        expect(success.contains("exit(")).to_equal(false)
+        expect(success).to_contain("            if self.ctx.error_count_value > 0:\n                return false")
+        val stage = file_read("src/compiler/80.driver/driver_stage_hir_v1.spl")
+        expect(stage).to_contain("if not admitted:\n            return Some(self.stage_lower_hir_failure_v1(diagnostics_to_stderr))")

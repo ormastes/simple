@@ -1,0 +1,229 @@
+# Executable fixed-record storage conversion oracle for AoS, SoA, AoSoA, and
+# pinned external layouts. This is semantic reference code, not backend
+# lowering: optimized implementations must produce byte-equivalent logical
+# fields or fall back to this checked path.
+
+use std.common.structural.storage_layout.storage_layout_contracts.{
+    StorageLayoutPlanV1,
+    storage_layout_kind_to_u8,
+    storage_layout_plan_v1_well_formed
+}
+use std.common.structural.storage_layout.mapping.{
+    storage_checked_mul,
+    storage_checked_add
+}
+
+val STORAGE_REFERENCE_MAX_BYTES: i64 = 67108864
+
+struct StorageReferenceFieldV1:
+    logical_offset: i64
+    field_size: i64
+    column_offset: i64
+    field_block_offset: i64
+
+struct StorageReferenceShapeV1:
+    element_count: i64
+    logical_stride: i64
+    physical_bytes: i64
+    block_stride: i64
+    fields: [StorageReferenceFieldV1]
+
+struct StorageReferenceConversionResultV1:
+    ok: bool
+    bytes: [u8]
+    reason: text
+
+fn storage_reference_field_v1(
+    logical_offset: i64,
+    field_size: i64,
+    column_offset: i64,
+    field_block_offset: i64
+) -> StorageReferenceFieldV1:
+    StorageReferenceFieldV1(
+        logical_offset: logical_offset, field_size: field_size,
+        column_offset: column_offset, field_block_offset: field_block_offset)
+
+fn storage_reference_shape_v1(
+    element_count: i64,
+    logical_stride: i64,
+    physical_bytes: i64,
+    block_stride: i64,
+    fields: [StorageReferenceFieldV1]
+) -> StorageReferenceShapeV1:
+    StorageReferenceShapeV1(
+        element_count: element_count, logical_stride: logical_stride,
+        physical_bytes: physical_bytes, block_stride: block_stride,
+        fields: fields)
+
+fn storage_reference_failure(reason: text) -> StorageReferenceConversionResultV1:
+    StorageReferenceConversionResultV1(ok: false, bytes: [], reason: reason)
+
+fn storage_reference_shapes_compatible(
+    source: StorageReferenceShapeV1,
+    destination: StorageReferenceShapeV1
+) -> bool:
+    if source.element_count != destination.element_count
+        or source.logical_stride != destination.logical_stride
+        or source.fields.len() != destination.fields.len():
+        return false
+    var i = 0
+    while i < source.fields.len():
+        if source.fields[i].logical_offset != destination.fields[i].logical_offset
+            or source.fields[i].field_size != destination.fields[i].field_size:
+            return false
+        i = i + 1
+    true
+
+fn storage_reference_shape_well_formed(
+    plan: StorageLayoutPlanV1,
+    shape: StorageReferenceShapeV1
+) -> bool:
+    if not storage_layout_plan_v1_well_formed(plan):
+        return false
+    if shape.element_count < 0 or shape.logical_stride <= 0
+        or shape.physical_bytes < 0 or shape.block_stride < 0
+        or shape.fields.len() == 0:
+        return false
+    if shape.physical_bytes > STORAGE_REFERENCE_MAX_BYTES:
+        return false
+    var i = 0
+    while i < shape.fields.len():
+        val field = shape.fields[i]
+        if field.logical_offset < 0 or field.field_size <= 0
+            or field.logical_offset > shape.logical_stride - field.field_size:
+            return false
+        var j = i + 1
+        while j < shape.fields.len():
+            val other = shape.fields[j]
+            val field_end = field.logical_offset + field.field_size
+            val other_end = other.logical_offset + other.field_size
+            if field.logical_offset < other_end and other.logical_offset < field_end:
+                return false
+            j = j + 1
+        i = i + 1
+    if shape.element_count == 0:
+        return shape.physical_bytes == 0
+    val layout = storage_layout_kind_to_u8(plan.layout)
+    if layout == 0 or layout == 7:
+        val total = storage_checked_mul(shape.element_count, shape.logical_stride)
+        if total < 0 or total > shape.physical_bytes:
+            return false
+        return true
+    if layout == 1:
+        var ends: [i64] = []
+        i = 0
+        while i < shape.fields.len():
+            val field = shape.fields[i]
+            if field.column_offset < 0:
+                return false
+            val col_span = storage_checked_mul(shape.element_count, field.field_size)
+            val col_end = storage_checked_add(field.column_offset, col_span)
+            if col_span < 0 or col_end < 0 or col_end > shape.physical_bytes:
+                return false
+            var j = 0
+            while j < i:
+                val other_start = shape.fields[j].column_offset
+                val other_end = ends[j]
+                if field.column_offset < other_end and other_start < col_end:
+                    return false
+                j = j + 1
+            ends.push(col_end)
+            i = i + 1
+        return true
+    if layout == 2:
+        if shape.block_stride <= 0 or plan.block_width <= 0:
+            return false
+        val last_block = (shape.element_count - 1) / plan.block_width
+        val last_lane = (shape.element_count - 1) % plan.block_width
+        val last_block_base = storage_checked_mul(last_block, shape.block_stride)
+        if last_block_base < 0:
+            return false
+        var lane_ends: [i64] = []
+        i = 0
+        while i < shape.fields.len():
+            val field = shape.fields[i]
+            if field.field_block_offset < 0:
+                return false
+            val lane_span = storage_checked_mul(plan.block_width, field.field_size)
+            val lane_end = storage_checked_add(field.field_block_offset, lane_span)
+            if lane_span < 0 or lane_end < 0 or lane_end > shape.block_stride:
+                return false
+            val last_span = storage_checked_mul(last_lane + 1, field.field_size)
+            val last_end = storage_checked_add(last_block_base,
+                storage_checked_add(field.field_block_offset, last_span))
+            if last_span < 0 or last_end < 0 or last_end > shape.physical_bytes:
+                return false
+            var j = 0
+            while j < i:
+                val other_start = shape.fields[j].field_block_offset
+                val other_end = lane_ends[j]
+                if field.field_block_offset < other_end and other_start < lane_end:
+                    return false
+                j = j + 1
+            lane_ends.push(lane_end)
+            i = i + 1
+        return true
+    false
+
+fn storage_reference_field_offset_fast(
+    layout: i64,
+    block_width: i64,
+    element_index: i64,
+    element_stride: i64,
+    block_stride: i64,
+    field: StorageReferenceFieldV1
+) -> i64:
+    if layout == 0 or layout == 7:
+        return element_index * element_stride + field.logical_offset
+    if layout == 1:
+        return field.column_offset + element_index * field.field_size
+    val block = element_index / block_width
+    val lane = element_index % block_width
+    block * block_stride + field.field_block_offset + lane * field.field_size
+
+fn storage_reference_convert(
+    source_plan: StorageLayoutPlanV1,
+    source_shape: StorageReferenceShapeV1,
+    source_bytes: [u8],
+    destination_plan: StorageLayoutPlanV1,
+    destination_shape: StorageReferenceShapeV1
+) -> StorageReferenceConversionResultV1:
+    if not storage_reference_shape_well_formed(source_plan, source_shape):
+        return storage_reference_failure("invalid-source-shape")
+    if not storage_reference_shape_well_formed(destination_plan, destination_shape):
+        return storage_reference_failure("invalid-destination-shape")
+    if source_plan.logical_type_id != destination_plan.logical_type_id:
+        return storage_reference_failure("logical-type-mismatch")
+    if not storage_reference_shapes_compatible(source_shape, destination_shape):
+        return storage_reference_failure("incompatible-logical-schema")
+    if source_bytes.len() != source_shape.physical_bytes:
+        return storage_reference_failure("source-byte-length-mismatch")
+
+    var destination: [u8] = []
+    var fill = 0
+    while fill < destination_shape.physical_bytes:
+        destination.push(0u8)
+        fill = fill + 1
+
+    val src_layout = storage_layout_kind_to_u8(source_plan.layout)
+    val dst_layout = storage_layout_kind_to_u8(destination_plan.layout)
+    val field_count = source_shape.fields.len()
+    var element = 0
+    while element < source_shape.element_count:
+        var field_index = 0
+        while field_index < field_count:
+            val source_field = source_shape.fields[field_index]
+            val destination_field = destination_shape.fields[field_index]
+            val src_off = storage_reference_field_offset_fast(
+                src_layout, source_plan.block_width, element,
+                source_shape.logical_stride, source_shape.block_stride, source_field)
+            val dst_off = storage_reference_field_offset_fast(
+                dst_layout, destination_plan.block_width, element,
+                destination_shape.logical_stride, destination_shape.block_stride, destination_field)
+            var byte_index = 0
+            while byte_index < source_field.field_size:
+                destination[dst_off + byte_index] = source_bytes[src_off + byte_index]
+                byte_index = byte_index + 1
+            field_index = field_index + 1
+        element = element + 1
+    StorageReferenceConversionResultV1(ok: true, bytes: destination, reason: "")

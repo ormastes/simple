@@ -1,0 +1,308 @@
+"""
+## Purpose and audience
+Purpose: Prove the typed HIR origin side table (ValueSemanticOrigin keyed by
+HIR expression id, plus BoundaryPermit) agrees with the text-level reference
+`bound_origin_facts` on its fixtures, and resolves a let-copy alias chain that
+the text scan cannot.
+Audience: compiler engineers maintaining robust-boundary origin facts.
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines.
+## Compatibility and limitations
+One file at a time; no SIF serialization and no CLI surface (other lanes).
+"""
+# @req: REQ-DIAG-POLICY-001
+
+use std.spec.*
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.semantics.lint.bound_origin_facts.{bound_origin_facts, BoundOriginFact}
+use compiler.semantics.lint.hir_origin_table.{hir_origin_table_for_module, hir_origin_table_for_module_with_imports, hir_origin_table_fn_returns, hir_origin_table_facts, hir_decl_expr_id, HirOriginTable, ValueSemanticOrigin, BoundaryPermit}
+
+fn lower_src(source: text) -> HirModule:
+    val parsed = parse_full_frontend(source, "origin_fixture.spl", "origin_fixture", Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var lowering = HirLowering.with_filename("origin_fixture.spl")
+    lowering.lower_module(parsed)
+
+fn table_of(source: text) -> HirOriginTable:
+    hir_origin_table_for_module(lower_src(source))
+
+fn text_key(f: BoundOriginFact) -> text:
+    "{f.line_num} {f.function} {f.subject} {f.origin} {f.boundary}"
+
+fn hir_key(f: ValueSemanticOrigin) -> text:
+    "{f.line_num} {f.function} {f.subject} {f.origin} {f.boundary}"
+
+fn sorted_keys(keys: [text]) -> [text]:
+    var out = keys
+    var i = 1
+    while i < out.len():
+        var j = i
+        while j > 0 and out[j - 1] > out[j]:
+            val tmp = out[j - 1]
+            out[j - 1] = out[j]
+            out[j] = tmp
+            j = j - 1
+        i = i + 1
+    out
+
+fn expect_agree(source: text):
+    var tk: [text] = []
+    for f in bound_origin_facts(source, "origin_fixture.spl"):
+        tk.push(text_key(f))
+    var hk: [text] = []
+    for f in hir_origin_table_facts(table_of(source)):
+        hk.push(hir_key(f))
+    expect(sorted_keys(hk).join("\n")).to_equal(sorted_keys(tk).join("\n"))
+
+fn row_of(t: HirOriginTable, subject: text) -> ValueSemanticOrigin?:
+    for f in hir_origin_table_facts(t):
+        if f.subject == subject:
+            return Some(f)
+    None
+
+val SRC = "extern fn c_read() -> i32\n@unsafe(reason: \"adapter\", capabilities: [ffi])\nfn adapter(n: i64) -> i32:\n    val raw = c_read()\n    val k = 5\n    val c = raw as i64\n    val d = raw\n    val e = helper(k)\n    raw\n"
+val GREET_SRC = "fn greet(sep: text = \"a, b), c\", n: i64):\n    n\n"
+val PLAIN_SRC = "fn plain(a: i64, b: text) -> i64:\n    val s = \"hi\"\n    val t = true\n    val m = b.len()\n    val q = a + 1\n    var w = -3\n    if a > 0:\n        val inner = a\n    a\n"
+
+# @manual_section: hir_origin_table
+describe "HIR origin table agrees with the text-level reference":
+    """On the bound_origin_facts fixtures both produce the same fact set."""
+
+    it "agrees on the extern/param/literal/cast/copy/call fixture":
+        # @req: REQ-DIAG-POLICY-001
+        step("Compare HIR table rows with text facts")
+        expect_agree(SRC)
+
+    it "agrees on a signature with a comma-bearing string default":
+        # @req: REQ-DIAG-POLICY-001
+        step("Compare params")
+        expect_agree(GREET_SRC)
+
+    it "agrees on literals, method calls, expressions and nested blocks":
+        # @req: REQ-DIAG-POLICY-001
+        step("Compare plain function rows")
+        expect_agree(PLAIN_SRC)
+
+    it "agrees on a multi-line signature and tuple bindings":
+        # @req: REQ-DIAG-POLICY-001
+        step("Compare tuple-bound names")
+        expect_agree("fn pair(u: i64, v: i64) -> (i64, i64):\n    (u, v)\nfn wide(\n    a: i64,\n    b: i64,\n) -> i64:\n    val (x, y) = pair(a, b)\n    val (p, _) = pair(1, 2)\n    x\n")
+
+    it "keys rows by HIR expression id and records the ffi permit":
+        # @req: REQ-DIAG-POLICY-001
+        step("Check keys and BoundaryPermit")
+        val t = table_of(SRC)
+        expect(t.order.len()).to_equal(t.by_expr.len())
+        if val raw = row_of(t, "raw"):
+            expect(raw.expr_id >= 0).to_equal(true)
+            expect(t.by_expr.contains_key(raw.expr_id)).to_equal(true)
+        else:
+            expect("raw row").to_equal("missing")
+        if val n = row_of(t, "n"):
+            expect(n.expr_id).to_equal(hir_decl_expr_id(n.symbol_id))
+        else:
+            expect("n row").to_equal("missing")
+        expect(t.permits.len()).to_equal(1)
+        expect(t.permits[0].function).to_equal("adapter")
+        expect(t.permits[0].boundary).to_equal(true)
+        expect(t.permits[0].reason).to_equal("adapter")
+
+val ALIAS_SRC = "extern fn c_read() -> i32\nfn alias_chain() -> i32:\n    val raw = c_read()\n    val a = raw\n    val b = a\n    val c = b\n    c\n"
+
+describe "HIR origin table resolves let-copy alias chains":
+    """Only the HIR table follows symbols: the text scan stops at `copy`."""
+
+    it "reports the extern origin at the end of a copy chain":
+        # @req: REQ-DIAG-POLICY-001
+        step("Text facts say copy; HIR root_origin says extern_return")
+        var text_c = ""
+        for f in bound_origin_facts(ALIAS_SRC, "m.spl"):
+            if f.subject == "c":
+                text_c = f.origin
+        expect(text_c).to_equal("copy")
+        if val c = row_of(table_of(ALIAS_SRC), "c"):
+            expect(c.origin).to_equal("copy")
+            expect(c.root_origin).to_equal("extern_return")
+        else:
+            expect("c row").to_equal("missing")
+
+# Wrapper chain: outer -> mid -> inner -> extern, declared in reverse order so a
+# single source-order pass cannot resolve it. `tame` is an ffi adapter and breaks the chain.
+val HOP_SRC = "extern fn c_read() -> i32\nfn outer() -> i32:\n    mid()\nfn mid() -> i32:\n    val m = inner()\n    m\nfn inner() -> i32:\n    val r = c_read()\n    r\nfn consumer() -> i32:\n    val a = outer()\n    val b = a\n    b\n"
+val HOP_BREAK_SRC = "extern fn c_read() -> i32\n@unsafe(reason: \"adapter\", capabilities: [ffi])\nfn tame() -> i32:\n    val r = c_read()\n    r\nfn wrap() -> i32:\n    tame()\nfn consumer() -> i32:\n    val a = wrap()\n    a\n"
+val HOP_CYCLE_SRC = "extern fn c_read() -> i32\nfn ping(n: i64) -> i32:\n    if n > 0:\n        return pong(n - 1)\n    c_read()\nfn pong(n: i64) -> i32:\n    ping(n)\nfn consumer() -> i32:\n    val a = pong(3)\n    a\n"
+val HOP_PLAIN_SRC = "fn plain() -> i32:\n    7\nfn wrap() -> i32:\n    plain()\nfn consumer() -> i32:\n    val a = wrap()\n    a\n"
+
+describe "HIR origin table follows multi-hop function return summaries":
+    """A call to a wrapper keeps the foreign root through any number of hops."""
+
+    it "resolves a three-hop wrapper chain declared in reverse order":
+        # @req: REQ-DIAG-POLICY-001
+        step("outer -> mid -> inner -> extern: consumer's a/b are extern_return")
+        val t = table_of(HOP_SRC)
+        if val a = row_of(t, "a"):
+            expect(a.origin).to_equal("call")
+            expect(a.root_origin).to_equal("extern_return")
+        else:
+            expect("a row").to_equal("missing")
+        if val b = row_of(t, "b"):
+            expect(b.root_origin).to_equal("extern_return")
+        else:
+            expect("b row").to_equal("missing")
+
+    it "keeps the text-level agreement on the surface origin":
+        # @req: REQ-DIAG-POLICY-001
+        step("Surface origin stays call; only root_origin is deeper")
+        expect_agree(HOP_SRC)
+
+    it "stops at an ffi adapter":
+        # @req: REQ-DIAG-POLICY-001
+        step("tame is the boundary, so wrap/consumer are not foreign")
+        if val a = row_of(table_of(HOP_BREAK_SRC), "a"):
+            expect(a.root_origin).to_equal("call")
+        else:
+            expect("a row").to_equal("missing")
+
+    it "terminates on mutual recursion and still finds the foreign root":
+        # @req: REQ-DIAG-POLICY-001
+        step("ping <-> pong with an extern exit")
+        if val a = row_of(table_of(HOP_CYCLE_SRC), "a"):
+            expect(a.root_origin).to_equal("extern_return")
+        else:
+            expect("a row").to_equal("missing")
+
+    it "does not invent foreign origin for a plain wrapper chain":
+        # @req: REQ-DIAG-POLICY-001
+        step("No extern anywhere: root stays call")
+        if val a = row_of(table_of(HOP_PLAIN_SRC), "a"):
+            expect(a.root_origin).to_equal("call")
+        else:
+            expect("a row").to_equal("missing")
+
+# Nested returns: the foreign `return` sits inside if/match/loop bodies or behind a cast.
+val NEST_IF_SRC = "extern fn c_read() -> i32\nfn guarded(n: i64) -> i32:\n    if n > 0:\n        val r = c_read()\n        return r\n    0\nfn consumer() -> i32:\n    val a = guarded(1)\n    a\n"
+val NEST_LOOP_SRC = "extern fn c_read() -> i32\nfn spin(n: i64) -> i32:\n    while n > 0:\n        if n == 3:\n            return c_read()\n    0\nfn consumer() -> i32:\n    val a = spin(1)\n    a\n"
+val NEST_MATCH_SRC = "extern fn c_read() -> i32\nfn pick(n: i64) -> i32:\n    match n:\n        case 1:\n            return c_read()\n        case _:\n            return 0\nfn consumer() -> i32:\n    val a = pick(1)\n    a\n"
+val NEST_MATCH_LET_SRC = "extern fn c_read() -> i32\nfn pick_let(n: i64) -> i32:\n    match n:\n        case 1:\n            val r = c_read()\n            return r\n        case _:\n            return 0\nfn consumer() -> i32:\n    val a = pick_let(1)\n    a\n"
+val NEST_CAST_SRC = "extern fn c_read() -> i32\nfn widen() -> i64:\n    return c_read() as i64\nfn widen_tail() -> i64:\n    c_read() as i64\nfn widen_let() -> i64:\n    val raw = c_read()\n    val widened = raw as i64\n    return widened\nfn consumer() -> i64:\n    val a = widen()\n    val b = widen_tail()\n    val c = widen_let()\n    a\n"
+val NEST_DEEP_SRC = "extern fn c_read() -> i32\nfn deep(n: i64) -> i32:\n    for i in 0..n:\n        if i > 1:\n            if i > 2:\n                return c_read()\n    0\nfn outer() -> i32:\n    deep(5)\nfn consumer() -> i32:\n    val a = outer()\n    a\n"
+val NEST_ADAPTER_SRC = "extern fn c_read() -> i32\n@unsafe(reason: \"adapter\", capabilities: [ffi])\nfn tame(n: i64) -> i32:\n    if n > 0:\n        return c_read() as i32\n    0\nfn wrap(n: i64) -> i32:\n    if n > 0:\n        return tame(n)\n    0\nfn consumer() -> i32:\n    val a = wrap(1)\n    a\n"
+val NEST_PLAIN_SRC = "extern fn c_read() -> i32\nfn plain(n: i64) -> i32:\n    if n > 0:\n        return 7\n    val r = c_read()\n    0\nfn consumer() -> i32:\n    val a = plain(1)\n    a\n"
+
+fn consumer_root(src: text, subject: text) -> text:
+    if val a = row_of(table_of(src), subject):
+        return a.root_origin
+    "missing"
+
+describe "HIR origin table sees nested returns and casts in function summaries":
+    """fn_ret must see `return` inside if/match/loop bodies and through casts."""
+
+    it "sees a return nested in an if body":
+        # @req: REQ-DIAG-POLICY-001
+        step("guarded returns c_read() inside `if`")
+        expect(consumer_root(NEST_IF_SRC, "a")).to_equal("extern_return")
+
+    it "sees a return nested in a loop and if":
+        # @req: REQ-DIAG-POLICY-001
+        step("spin returns c_read() inside while/if")
+        expect(consumer_root(NEST_LOOP_SRC, "a")).to_equal("extern_return")
+
+    it "sees a return in a match arm":
+        # @req: REQ-DIAG-POLICY-001
+        step("pick returns c_read() in a match arm (direct and via let binding)")
+        expect(consumer_root(NEST_MATCH_SRC, "a")).to_equal("extern_return")
+        expect(consumer_root(NEST_MATCH_LET_SRC, "a")).to_equal("extern_return")
+        expect_agree(NEST_MATCH_LET_SRC)
+
+    it "looks through a cast on return and tail values":
+        # @req: REQ-DIAG-POLICY-001
+        step("`return raw as i64`, tail `raw as i64`, and `val widened = raw as i64; return widened` stay foreign")
+        expect(consumer_root(NEST_CAST_SRC, "a")).to_equal("extern_return")
+        expect(consumer_root(NEST_CAST_SRC, "b")).to_equal("extern_return")
+        expect(consumer_root(NEST_CAST_SRC, "c")).to_equal("extern_return")
+        expect(row_of(table_of(NEST_CAST_SRC), "widened").unwrap().origin).to_equal("cast")
+        expect(row_of(table_of(NEST_CAST_SRC), "widened").unwrap().root_origin).to_equal("extern_return")
+
+    it "composes deep nesting with a wrapper hop":
+        # @req: REQ-DIAG-POLICY-001
+        step("for/if/if return, then outer() wraps deep()")
+        expect(consumer_root(NEST_DEEP_SRC, "a")).to_equal("extern_return")
+
+    it "does not flag a nested return that passes through an ffi adapter":
+        # @req: REQ-DIAG-POLICY-001
+        step("tame is the boundary; wrap/consumer stay non-foreign")
+        expect(consumer_root(NEST_ADAPTER_SRC, "a")).to_equal("call")
+
+    it "does not flag a nested return of a non-foreign value":
+        # @req: REQ-DIAG-POLICY-001
+        step("an unused extern call elsewhere in the body is not the return value")
+        expect(consumer_root(NEST_PLAIN_SRC, "a")).to_equal("call")
+
+fn table_with_imports(source: text, imported: Dict<text, text>) -> HirOriginTable:
+    hir_origin_table_for_module_with_imports(lower_src(source), source, imported)
+
+fn imported_root(source: text, imported: Dict<text, text>, subject: text) -> text:
+    if val r = row_of(table_with_imports(source, imported), subject):
+        return r.root_origin
+    "missing"
+
+val XMOD_B_SRC = "use mod_a.{{c_read}}\nfn wrap_nested(n: i64) -> i64:\n    if n > 0:\n        val raw = c_read()\n        return raw as i64\n    0\n@unsafe(reason: \"adapter\", capabilities: [ffi])\nfn tame_adapter() -> i64:\n    val raw = c_read()\n    raw as i64\n"
+val XMOD_C_SRC = "use mod_b.{{wrap_nested, tame_adapter, id_fn, pick_second}}\nextern fn local_ext() -> i64\nfn consumer() -> i64:\n    val from_wrap = wrap_nested(1)\n    val from_tame = tame_adapter()\n    val r = local_ext()\n    val via_id = id_fn(r)\n    val via_plain = id_fn(7)\n    val via_pick_hit = pick_second(7, r)\n    val via_pick_miss = pick_second(r, 7)\n    from_wrap\nfn fwd_wrap() -> i64:\n    wrap_nested(2)\nfn fwd_param() -> i64:\n    id_fn(local_ext())\nfn fwd_plain() -> i64:\n    id_fn(7)\n"
+val XMOD_QUAL_SRC = "fn qual_consumer(mod_b: Any, plain_obj: Any) -> i64:\n    val q_wrap = mod_b.wrap_nested(1)\n    val q_tame = mod_b.tame_adapter()\n    val r = mod_b.wrap_nested(1)\n    val q_id_hit = mod_b.id_fn(r)\n    val q_id_miss = mod_b.id_fn(9)\n    val q_field_hit = r.payload\n    val q_field_miss = plain_obj.payload\n    val q_static = ModB.wrap_nested(1)\n    q_wrap\n"
+
+describe "HIR origin table cross-module import summaries":
+    """Cross-module fn_ret and param:<i> propagation through imported_ret."""
+
+    it "populates fn_ret_by_name and excludes ffi adapters":
+        # @req: REQ-DIAG-POLICY-001
+        step("Build mod_b table with mod_a's extern summary")
+        val tb = table_with_imports(XMOD_B_SRC, {"c_read": "extern_return"})
+        val rets = hir_origin_table_fn_returns(tb)
+        expect(rets.get("wrap_nested") ?? "").to_equal("extern_return")
+        expect(rets.contains_key("tame_adapter")).to_equal(false)
+
+    it "propagates extern_return and stops at ffi adapter in consumer module":
+        # @req: REQ-DIAG-POLICY-001
+        step("Build mod_c table with mod_b's exported return summaries")
+        val tb = table_with_imports(XMOD_B_SRC, {"c_read": "extern_return"})
+        var imp = hir_origin_table_fn_returns(tb)
+        imp["id_fn"] = "param:0"
+        imp["pick_second"] = "param:1"
+        val tc = table_with_imports(XMOD_C_SRC, imp)
+        expect(row_of(tc, "from_wrap").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tc, "from_tame").unwrap().root_origin).to_equal("call")
+        val rets_c = hir_origin_table_fn_returns(tc)
+        expect(rets_c.get("consumer") ?? "").to_equal("extern_return")
+        expect(rets_c.get("fwd_wrap") ?? "").to_equal("extern_return")
+
+    it "resolves cross-module param:<i> pass-through only for foreign args":
+        # @req: REQ-DIAG-POLICY-001
+        step("Call imported id_fn and pick_second with foreign and non-foreign args")
+        val imp = {"wrap_nested": "extern_return", "id_fn": "param:0", "pick_second": "param:1"}
+        val tc = table_with_imports(XMOD_C_SRC, imp)
+        expect(row_of(tc, "via_id").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tc, "via_plain").unwrap().root_origin).to_equal("call")
+        expect(row_of(tc, "via_pick_hit").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tc, "via_pick_miss").unwrap().root_origin).to_equal("call")
+        val rets_c = hir_origin_table_fn_returns(tc)
+        expect(rets_c.get("fwd_param") ?? "").to_equal("extern_return")
+        expect(rets_c.contains_key("fwd_plain")).to_equal(false)
+
+    it "propagates through qualified MethodCall, StaticCall, and Field on foreign values":
+        # @req: REQ-DIAG-POLICY-001
+        step("Evaluate mod_b.wrap_nested, ModB.wrap_nested, mod_b.id_fn, and foreign field access")
+        val imp = {"wrap_nested": "extern_return", "id_fn": "param:0"}
+        val tq = table_with_imports(XMOD_QUAL_SRC, imp)
+        expect(row_of(tq, "q_wrap").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tq, "q_tame").unwrap().root_origin).to_equal("call")
+        expect(row_of(tq, "q_id_hit").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tq, "q_id_miss").unwrap().root_origin).to_equal("call")
+        expect(row_of(tq, "q_field_hit").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tq, "q_field_miss").unwrap().root_origin).to_equal("expr")
+        expect(row_of(tq, "q_static").unwrap().root_origin).to_equal("extern_return")

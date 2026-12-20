@@ -1,0 +1,591 @@
+# Parent-owned deterministic scheduling. Workers receive encoded task values,
+# never this state. Only the caller publishes journal/cache records, after an
+# accepted transition. RUNNING and REAPED both reserve a host slot.
+use std.common.build_manager.contracts.{BuildInputV1, BuildTaskV1, BuildResultV1, BuildRunV1, builder_digest_valid_v1, builder_validate_run_v1, builder_validate_result_v1, builder_task_identity_v1}
+use std.common.build_manager.codec.{builder_encode_run_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.task_runner.execution_schedule.{TaskExecutionScheduleV1,
+    task_execution_schedule_v1, task_execution_next_pending_v1,
+    task_execution_host_active_v1, task_execution_dispatch_v1,
+    task_execution_reap_v1, task_execution_finish_v1, task_execution_retry_v1,
+    task_execution_block_v1, task_execution_cache_accept_v1}
+use std.common.task_runner.analysis_single_flight.{NegativeDependencyWitnessV1,
+    negative_dependency_witness_error_v1, negative_dependency_witness_valid_v1}
+use std.common.task_runner.ready_index.{TaskReadyIndexV1, task_ready_index_v1,
+    task_ready_index_update_v1, task_ready_index_select_v1}
+use std.common.task_runner.append_journal.{TaskJournalEventV1, task_journal_replay_wal_v1}
+
+struct TaskRunnerV1:
+    run: BuildRunV1
+    tasks: [BuildTaskV1]
+    statuses: [text]
+    host_ids: [text]
+    task_indices: Dict<text, i64>
+    error: text
+    # Private derived indexes; omitted from the stable journal/wire format.
+    execution_indexed: bool = false
+    execution_next_pending: i64 = 0
+    execution_host_active: Dict<text, i64> = {}
+    negative_witnesses: Dict<text, NegativeDependencyWitnessV1> = {}
+    ready_index: TaskReadyIndexV1? = None
+
+fn _task_runner_rebuild_ready_index_v1(state: TaskRunnerV1) -> TaskRunnerV1:
+    if state.error != "": return state
+    # The pending cursor already visits independent tasks in order.
+    var has_dependencies = false
+    for task in state.tasks:
+        if task.dependencies.len() > 0:
+            has_dependencies = true
+            break
+    if not has_dependencies: return state
+    var parents: [[i64]] = []
+    for task in state.tasks:
+        var edges: [i64] = []
+        for dependency in task.dependencies:
+            edges.push(state.task_indices[dependency])
+        parents.push(edges)
+    var next = state
+    next.ready_index = Some(task_ready_index_v1(parents, state.statuses))
+    next
+
+fn _task_runner_execution_v1(state: TaskRunnerV1) -> TaskExecutionScheduleV1:
+    if state.execution_indexed:
+        return TaskExecutionScheduleV1(statuses: state.statuses,
+            host_ids: state.host_ids, next_pending: state.execution_next_pending,
+            host_active: state.execution_host_active, error: state.error)
+    task_execution_schedule_v1(state.statuses, state.host_ids, state.error)
+
+fn _task_runner_apply_execution_v1(state: TaskRunnerV1,
+        execution: TaskExecutionScheduleV1, changed_index: i64 = -1) -> TaskRunnerV1:
+    var next = state
+    next.statuses = execution.statuses
+    next.host_ids = execution.host_ids
+    next.error = execution.error
+    next.execution_next_pending = execution.next_pending
+    next.execution_host_active = execution.host_active
+    next.execution_indexed = true
+    if changed_index >= 0 and next.error == "":
+        if val index = next.ready_index:
+            next.ready_index = Some(task_ready_index_update_v1(index, changed_index, execution.statuses))
+    next
+
+fn _task_runner_reopen_successes_v1(state: TaskRunnerV1) -> TaskRunnerV1:
+    var next = state
+    for i in 0..next.statuses.len():
+        if next.statuses[i] == "SUCCEEDED":
+            next.statuses[i] = "PENDING"
+            if i < next.execution_next_pending: next.execution_next_pending = i
+    next
+
+fn _task_runner_start_state_v1(run: BuildRunV1) -> TaskRunnerV1:
+    var statuses: [text] = []
+    var hosts: [text] = []
+    var task_indices: Dict<text, i64> = {}
+    for task in run.tasks:
+        task_indices[task.id] = statuses.len()
+        statuses = statuses.push("PENDING")
+        hosts = hosts.push("")
+    TaskRunnerV1(run: run, tasks: run.tasks, statuses: statuses, host_ids: hosts,
+        task_indices: task_indices, error: builder_validate_run_v1(run),
+        execution_indexed: true)
+
+fn task_runner_start(run: BuildRunV1) -> TaskRunnerV1:
+    """Validate the complete DAG before making any task dispatchable."""
+    _task_runner_rebuild_ready_index_v1(_task_runner_start_state_v1(run))
+
+fn task_runner_task_index(state: TaskRunnerV1, task_id: text) -> i64:
+    if not state.task_indices.contains_key(task_id): return -1
+    val index = state.task_indices[task_id]
+    if index < 0 or index >= state.tasks.len() or state.tasks[index].id != task_id: return -1
+    index
+
+fn task_runner_host_slots(state: TaskRunnerV1, host_id: text) -> i64:
+    var slots = 0
+    for host in state.run.hosts:
+        if host.id == host_id: slots = host.slots
+    slots - task_execution_host_active_v1(_task_runner_execution_v1(state), host_id)
+
+fn task_runner_dependencies_ready(state: TaskRunnerV1, index: i64) -> bool:
+    for dependency in state.tasks[index].dependencies:
+        val parent_index = task_runner_task_index(state, dependency)
+        if parent_index < 0: return false
+        if state.statuses[parent_index] != "SUCCEEDED": return false
+    true
+
+fn task_runner_ready(state: TaskRunnerV1) -> [i64]:
+    """Return ready task indices in manifest order, bounded by free host slots."""
+    if state.error != "": return []
+    val execution = _task_runner_execution_v1(state)
+    var free_slots = 0
+    for host in state.run.hosts:
+        free_slots = free_slots + host.slots - task_execution_host_active_v1(execution, host.id)
+    if val index = state.ready_index:
+        return task_ready_index_select_v1(index, free_slots)
+    var ready: [i64] = []
+    var index = task_execution_next_pending_v1(execution, 0)
+    while index >= 0 and ready.len() < free_slots:
+        if task_runner_dependencies_ready(state, index): ready = ready.push(index)
+        if ready.len() < free_slots:
+            index = task_execution_next_pending_v1(execution, index + 1)
+    ready
+
+fn task_runner_bind_negative_witness_v1(
+    state: TaskRunnerV1, task_id: text, witness: NegativeDependencyWitnessV1
+) -> TaskRunnerV1:
+    var next = state
+    if next.error != "": return next
+    if task_runner_task_index(next, task_id) < 0:
+        next.error = "negative witness task is unknown"
+        return next
+    val invalid = negative_dependency_witness_error_v1(witness)
+    if invalid != "":
+        next.error = invalid
+        return next
+    var witnesses = next.negative_witnesses
+    witnesses[task_id] = witness
+    next.negative_witnesses = witnesses
+    next
+
+fn _scheduler_fail_closed_exists_v1(path: text) -> bool:
+    # Core tier has no filesystem probe; non-empty witnesses fail closed unless
+    # the host caller supplies an existence predicate.
+    true
+
+fn task_runner_negative_witness_ready_with_v1(
+    state: TaskRunnerV1, index: i64, exists_fn: fn(text) -> bool
+) -> bool:
+    if index < 0 or index >= state.tasks.len(): return false
+    val task_id = state.tasks[index].id
+    if not state.negative_witnesses.contains_key(task_id): return true
+    negative_dependency_witness_valid_v1(state.negative_witnesses[task_id], exists_fn)
+
+fn task_runner_cache_ready_with_v1(
+    state: TaskRunnerV1, exists_fn: fn(text) -> bool
+) -> [i64]:
+    var ready: [i64] = []
+    if state.error != "": return ready
+    for i in 0..state.tasks.len():
+        if state.statuses[i] == "PENDING" and task_runner_dependencies_ready(state, i) and
+                task_runner_negative_witness_ready_with_v1(state, i, exists_fn):
+            ready = ready.push(i)
+    ready
+
+fn task_runner_dispatch(state: TaskRunnerV1, index: i64, host_id: text) -> TaskRunnerV1:
+    """Reserve one host slot before starting the worker process."""
+    var next = state
+    if next.error != "": return next
+    if index < 0 or index >= next.tasks.len():
+        next.error = "dispatch task index out of range"
+        return next
+    if next.statuses[index] != "PENDING" or not task_runner_dependencies_ready(next, index):
+        next.error = "dispatch requires pending task with admitted dependencies"
+        return next
+    if task_runner_host_slots(next, host_id) <= 0:
+        next.error = "dispatch host absent or full"
+        return next
+    var host_slots = 0
+    for host in next.run.hosts:
+        if host.id == host_id: host_slots = host.slots
+    _task_runner_apply_execution_v1(next,
+        task_execution_dispatch_v1(_task_runner_execution_v1(next), index, host_id, host_slots), index)
+
+fn task_runner_reap(state: TaskRunnerV1, task_id: text, attempt: i64) -> TaskRunnerV1:
+    """Caller must reap the actual process handle before this transition."""
+    var next = state
+    if next.error != "": return next
+    val index = task_runner_task_index(next, task_id)
+    if index < 0:
+        next.error = "reaped task is unknown"
+        return next
+    if next.statuses[index] != "RUNNING" or next.tasks[index].attempt != attempt:
+        next.error = "reaped task is not the active attempt"
+        return next
+    _task_runner_apply_execution_v1(next,
+        task_execution_reap_v1(_task_runner_execution_v1(next), index))
+
+fn task_runner_output_error(task: BuildTaskV1, result: BuildResultV1, observed_outputs: [BuildInputV1]) -> text:
+    # The caller computes these digests from files, never from worker claims.
+    if result.outputs.len() != task.outputs.len() or observed_outputs.len() != task.outputs.len():
+        return "success requires every declared output and fresh parent digest"
+    for path in task.outputs:
+        var receipt_matches = 0
+        var observed_matches = 0
+        var receipt_digest = ""
+        var observed_digest = ""
+        for output in result.outputs:
+            if output.path == path:
+                receipt_matches = receipt_matches + 1
+                receipt_digest = output.digest
+        for output in observed_outputs:
+            if output.path == path:
+                observed_matches = observed_matches + 1
+                observed_digest = output.digest
+        if receipt_matches != 1 or observed_matches != 1:
+            return "output paths must match declarations exactly once"
+        if receipt_digest == "" or receipt_digest != observed_digest:
+            return "parent output digest does not match worker receipt"
+    ""
+
+fn task_runner_block_dependents(state: TaskRunnerV1) -> TaskRunnerV1:
+    var next = state
+    var terminal_failure = false
+    for status in next.statuses:
+        if status == "FAILED" or status == "UNRESOLVED": terminal_failure = true
+    if not terminal_failure: return next
+    if not next.run.keep_going:
+        for i in 0..next.tasks.len():
+            if next.statuses[i] == "PENDING":
+                next = _task_runner_apply_execution_v1(next,
+                    task_execution_block_v1(_task_runner_execution_v1(next), i), i)
+                if next.error != "": return next
+        return next
+    # Fast O(N + E) propagation via reverse adjacency when ready_index is present.
+    if val ready_index = next.ready_index:
+        var queue: [i64] = []
+        for i in 0..next.tasks.len():
+            val s = next.statuses[i]
+            if s == "FAILED" or s == "UNRESOLVED" or s == "BLOCKED":
+                queue.push(i)
+        var head = 0
+        while head < queue.len():
+            val parent = queue[head]
+            head = head + 1
+            for dependent in ready_index.dependents[parent]:
+                if next.statuses[dependent] == "PENDING":
+                    next = _task_runner_apply_execution_v1(next,
+                        task_execution_block_v1(_task_runner_execution_v1(next), dependent), dependent)
+                    if next.error != "": return next
+                    queue.push(dependent)
+        return next
+    # At most |tasks| passes, even for reverse topological manifest order.
+    var changed = true
+    var rounds = 0
+    while changed and rounds < next.tasks.len():
+        changed = false
+        rounds = rounds + 1
+        for i in 0..next.tasks.len():
+            if next.statuses[i] == "PENDING":
+                for dependency in next.tasks[i].dependencies:
+                    val parent_index = task_runner_task_index(next, dependency)
+                    if parent_index >= 0:
+                        if next.statuses[parent_index] == "FAILED" or next.statuses[parent_index] == "UNRESOLVED" or next.statuses[parent_index] == "BLOCKED":
+                            next = _task_runner_apply_execution_v1(next,
+                                task_execution_block_v1(_task_runner_execution_v1(next), i), i)
+                            if next.error != "": return next
+                            changed = true
+                            break
+    next
+
+fn task_runner_unresolved(state: TaskRunnerV1, task_id: text, attempt: i64) -> TaskRunnerV1:
+    """Reaped transport lacks a current receipt; preserve identity without retry."""
+    var next = state
+    if next.error != "": return next
+    val index = task_runner_task_index(next, task_id)
+    if index < 0:
+        next.error = "unresolved task is unknown"
+        return next
+    if next.statuses[index] != "REAPED" or next.tasks[index].attempt != attempt:
+        next.error = "unresolved result requires the exact reaped attempt"
+        return next
+    next = _task_runner_apply_execution_v1(next,
+        task_execution_finish_v1(_task_runner_execution_v1(next), index, "UNRESOLVED"))
+    task_runner_block_dependents(next)
+
+fn task_runner_accept(state: TaskRunnerV1, result: BuildResultV1, observed_outputs: [BuildInputV1]) -> TaskRunnerV1:
+    """Admit one reaped result. Invalid identity or output evidence fails closed."""
+    var next = state
+    if next.error != "": return next
+    val index = task_runner_task_index(next, result.task_id)
+    if index < 0:
+        next.error = "result task is unknown"
+        return next
+    # An earlier attempt can finish transport delivery after a retry starts.
+    # Discard that delivery without reaping, releasing, or poisoning the current
+    # lease. The caller may quarantine the payload for diagnostics.
+    if result.attempt < next.tasks[index].attempt: return next
+    if next.statuses[index] != "REAPED":
+        next.error = "result admission requires a reaped worker"
+        return next
+    if result.host_id != next.host_ids[index]:
+        next.error = "result host differs from dispatched host"
+        return next
+    if not task_runner_dependencies_ready(next, index):
+        next.error = "result admission requires freshly admitted dependencies"
+        return next
+    val task = next.tasks[index]
+    next.error = builder_validate_result_v1(task, result)
+    if next.error != "": return next
+    if result.status == "OK":
+        next.error = task_runner_output_error(task, result, observed_outputs)
+        if next.error != "": return next
+        return _task_runner_apply_execution_v1(next,
+            task_execution_finish_v1(_task_runner_execution_v1(next), index, "SUCCEEDED"), index)
+    else:
+        if task.attempt < next.run.max_attempts and result.status == "CRASHED":
+            var retry = task
+            retry.attempt = task.attempt + 1
+            next.tasks[index] = retry
+            return _task_runner_apply_execution_v1(next,
+                task_execution_retry_v1(_task_runner_execution_v1(next), index), index)
+        else:
+            next = _task_runner_apply_execution_v1(next,
+                task_execution_finish_v1(_task_runner_execution_v1(next), index, "FAILED"))
+    task_runner_block_dependents(next)
+
+fn task_runner_resume_with_v1(
+    state: TaskRunnerV1, result: BuildResultV1, observed_outputs: [BuildInputV1],
+    exists_fn: fn(text) -> bool
+) -> TaskRunnerV1:
+    """Reuse exact-identity success only after rehashing every output locally."""
+    var next = state
+    if next.error != "": return next
+    val index = task_runner_task_index(next, result.task_id)
+    if index < 0:
+        next.error = "cached task is unknown"
+        return next
+    if next.statuses[index] != "PENDING" or not task_runner_dependencies_ready(next, index):
+        next.error = "cache admission requires pending task with admitted dependencies"
+        return next
+    if not task_runner_negative_witness_ready_with_v1(next, index, exists_fn):
+        next.error = "cache admission invalidated by negative dependency witness"
+        return next
+    if result.status != "OK":
+        next.error = "cached receipt is not successful"
+        return next
+    var known_host = false
+    for host in next.run.hosts:
+        if host.id == result.host_id: known_host = true
+    if not known_host:
+        next.error = "cached receipt host is absent from the run"
+        return next
+    next.error = builder_validate_result_v1(next.tasks[index], result)
+    if next.error != "": return next
+    next.error = task_runner_output_error(next.tasks[index], result, observed_outputs)
+    if next.error != "": return next
+    _task_runner_apply_execution_v1(next,
+        task_execution_cache_accept_v1(_task_runner_execution_v1(next), index, result.host_id), index)
+
+fn task_runner_resume(state: TaskRunnerV1, result: BuildResultV1, observed_outputs: [BuildInputV1]) -> TaskRunnerV1:
+    """Reuse exact-identity success only after rehashing every output locally."""
+    task_runner_resume_with_v1(state, result, observed_outputs, _scheduler_fail_closed_exists_v1)
+
+fn task_runner_done(state: TaskRunnerV1) -> bool:
+    for status in state.statuses:
+        if status == "RUNNING" or status == "REAPED": return false
+        if status == "PENDING" and state.error == "": return false
+    true
+
+fn task_runner_succeeded(state: TaskRunnerV1) -> bool:
+    if state.error != "": return false
+    for status in state.statuses:
+        if status != "SUCCEEDED": return false
+    true
+
+fn task_runner_journal_manifest_digest_v1(run: BuildRunV1) -> text:
+    val manifest = builder_encode_run_v1(run)
+    if manifest == "": return ""
+    sha256_text(manifest)
+
+fn task_runner_encode_bound_journal_v1(state: TaskRunnerV1, manifest_digest: text) -> text:
+    """Encode a snapshot using the validated manifest digest of the manager's fixed run."""
+    if state.error != "" or not builder_digest_valid_v1(manifest_digest): return ""
+    var parts: [text] = ["BUILDER_MANAGER_V1\t{manifest_digest}\n"]
+    for i in 0..state.tasks.len():
+        val task = state.tasks[i]
+        parts.push("{task.id}\t{task.attempt}\t{state.statuses[i]}\t{state.host_ids[i]}\t{builder_task_identity_v1(task)}\n")
+    parts.join("")
+
+fn task_runner_encode_v1(state: TaskRunnerV1) -> text:
+    """Persist parent scheduling state; worker handles remain caller-owned."""
+    if state.error != "": return ""
+    task_runner_encode_bound_journal_v1(state, task_runner_journal_manifest_digest_v1(state.run))
+
+fn _task_runner_decode_raw_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1, text>:
+    var state = _task_runner_start_state_v1(run)
+    if state.error != "": return Err(state.error)
+    if content.len() > 16777216 or not content.ends_with("\n"):
+        return Err("invalid manager journal bound or terminator")
+    val lines = content.split("\n")
+    if lines.len() != run.tasks.len() + 2:
+        return Err("manager journal must contain every task exactly once")
+    val expected_header = "BUILDER_MANAGER_V1\t{sha256_text(builder_encode_run_v1(run))}"
+    if lines[0] != expected_header:
+        return Err("manager journal manifest identity differs")
+    state.execution_indexed = false
+    for i in 0..run.tasks.len():
+        val fields = lines[i + 1].split("\t")
+        if fields.len() != 5 or fields[0] != run.tasks[i].id:
+            return Err("manager journal task order or fields differ")
+        var attempt = 0
+        for candidate in run.tasks[i].attempt..run.max_attempts + 1:
+            if fields[1] == "{candidate}": attempt = candidate
+        if attempt == 0: return Err("manager journal attempt outside run budget")
+        var task = run.tasks[i]
+        task.attempt = attempt
+        if fields[4] != builder_task_identity_v1(task):
+            return Err("manager journal current attempt identity differs")
+        val status = fields[2]
+        if status != "PENDING" and status != "SUCCEEDED" and status != "FAILED" and status != "BLOCKED" and status != "RUNNING" and status != "REAPED" and status != "UNRESOLVED":
+            return Err("unknown manager journal status")
+        # Deterministic compiler rejection is terminal before the retry budget.
+        # CLI replay must still readmit its actual receipt and reaped tree.
+        var known_host = fields[3] == ""
+        for host in run.hosts:
+            if host.id == fields[3]: known_host = true
+        if not known_host: return Err("manager journal host is unknown")
+        if (status == "SUCCEEDED" or status == "FAILED" or status == "RUNNING" or status == "REAPED" or status == "UNRESOLVED") and fields[3] == "":
+            return Err("completed manager task requires a host")
+        state.tasks[i] = task
+        state.statuses[i] = status
+        state.host_ids[i] = fields[3]
+    Ok(state)
+
+fn _task_runner_finalize_decoded_v1(initial_state: TaskRunnerV1) -> Result<TaskRunnerV1, text>:
+    var state = initial_state
+    val run = state.run
+    # Check recorded dependency admission before resetting successes to pending.
+    for i in 0..state.tasks.len():
+        if state.statuses[i] == "SUCCEEDED" or state.statuses[i] == "FAILED" or state.statuses[i] == "RUNNING" or state.statuses[i] == "REAPED" or state.statuses[i] == "UNRESOLVED":
+            if not task_runner_dependencies_ready(state, i):
+                return Err("manager journal completed task without admitted dependencies")
+    for i in 0..state.tasks.len():
+        if state.statuses[i] == "BLOCKED": state.statuses[i] = "PENDING"
+        if state.statuses[i] == "REAPED" or state.statuses[i] == "UNRESOLVED": state.statuses[i] = "RUNNING"
+    # Re-open descendants blocked only by unresolved transport. Permanent
+    # exhausted failures still block their descendants after restart. Preserve
+    # completed ancestors through that walk before scheduling their rehash.
+    val execution = task_execution_schedule_v1(state.statuses, state.host_ids, state.error)
+    if execution.error != "": return Err(execution.error)
+    # Persisted rows bypass dispatch's reservation check. Validate the rebuilt
+    # counts, including REAPED/UNRESOLVED leases restored above, before callers
+    # recover any process ownership from this journal.
+    for host in run.hosts:
+        if task_execution_host_active_v1(execution, host.id) > host.slots:
+            return Err("manager journal reservations exceed host slots: " + host.id)
+    state = _task_runner_apply_execution_v1(state, execution)
+    state = task_runner_block_dependents(state)
+    if state.error != "": return Err(state.error)
+    state = _task_runner_reopen_successes_v1(state)
+    Ok(_task_runner_rebuild_ready_index_v1(state))
+
+fn task_runner_apply_journal_event_v1(state: TaskRunnerV1, ev: TaskJournalEventV1) -> TaskRunnerV1:
+    """Apply one append-only WAL event idempotently to raw or active TaskRunnerV1 state."""
+    var next = state
+    if next.error != "": return next
+    val idx = task_runner_task_index(next, ev.task_id)
+    if idx < 0 or idx != ev.task_index:
+        next.error = "WAL event task index or id differs"
+        return next
+    val cur_attempt = next.tasks[idx].attempt
+    val cur_status = next.statuses[idx]
+    val cur_host = next.host_ids[idx]
+    if ev.attempt < cur_attempt:
+        # Stale/already-superseded attempt event -> idempotent no-op.
+        return next
+    if ev.attempt > next.run.max_attempts:
+        next.error = "WAL event attempt exceeds run budget"
+        return next
+    var candidate_task = next.tasks[idx]
+    candidate_task.attempt = ev.attempt
+    if builder_task_identity_v1(candidate_task) != ev.identity_digest:
+        next.error = "WAL event task identity differs"
+        return next
+    if ev.host_id != "":
+        var known_host = false
+        for host in next.run.hosts:
+            if host.id == ev.host_id: known_host = true
+        if not known_host:
+            next.error = "WAL event host is unknown"
+            return next
+    if ev.op == "DISPATCH":
+        if cur_attempt == ev.attempt and cur_status == "RUNNING" and cur_host == ev.host_id:
+            return next
+        if cur_attempt == ev.attempt and (cur_status == "REAPED" or cur_status == "SUCCEEDED" or cur_status == "FAILED" or cur_status == "UNRESOLVED"):
+            return next
+        if ev.host_id == "":
+            next.error = "WAL dispatch event requires host"
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "RUNNING"
+        next.host_ids[idx] = ev.host_id
+        return next
+    if ev.op == "REAP":
+        if cur_attempt == ev.attempt and (cur_status == "REAPED" or cur_status == "SUCCEEDED" or cur_status == "FAILED" or cur_status == "UNRESOLVED"):
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "REAPED"
+        return next
+    if ev.op == "ACCEPT_OK" or ev.op == "RESUME":
+        if cur_attempt == ev.attempt and cur_status == "SUCCEEDED" and cur_host == ev.host_id:
+            return next
+        if ev.host_id == "":
+            next.error = "WAL completion event requires host"
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "SUCCEEDED"
+        next.host_ids[idx] = ev.host_id
+        return next
+    if ev.op == "ACCEPT_FAIL":
+        if cur_attempt == ev.attempt and cur_status == "FAILED" and cur_host == ev.host_id:
+            return next
+        if ev.host_id == "":
+            next.error = "WAL failure event requires host"
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "FAILED"
+        next.host_ids[idx] = ev.host_id
+        return next
+    if ev.op == "UNRESOLVED":
+        if cur_attempt == ev.attempt and cur_status == "UNRESOLVED":
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "UNRESOLVED"
+        if ev.host_id != "": next.host_ids[idx] = ev.host_id
+        return next
+    if ev.op == "RETRY":
+        if cur_attempt == ev.attempt and cur_status == "PENDING" and cur_host == "":
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "PENDING"
+        next.host_ids[idx] = ""
+        return next
+    if ev.op == "BLOCK":
+        if cur_status == "BLOCKED":
+            return next
+        next.statuses[idx] = "BLOCKED"
+        next.host_ids[idx] = ""
+        return next
+    next.error = "unknown WAL event op"
+    next
+
+fn task_runner_decode_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1, text>:
+    """Restore reserved slots. Caller must recover every live lease before dispatch."""
+    val state = _task_runner_decode_raw_v1(run, content)?
+    _task_runner_finalize_decoded_v1(state)
+
+fn task_runner_decode_with_wal_v1(run: BuildRunV1, content: text, wal_content: text) -> Result<TaskRunnerV1, text>:
+    """Restore checkpoint snapshot plus append-only durable WAL batches."""
+    var state = _task_runner_decode_raw_v1(run, content)?
+    if wal_content != "":
+        val manifest_digest = task_runner_journal_manifest_digest_v1(run)
+        val replayed = task_journal_replay_wal_v1(manifest_digest, wal_content)
+        if replayed.error != "":
+            return Err(replayed.error)
+        for ev in replayed.events:
+            state = task_runner_apply_journal_event_v1(state, ev)
+            if state.error != "":
+                return Err(state.error)
+    _task_runner_finalize_decoded_v1(state)
+
+export TaskRunnerV1
+export task_runner_start, task_runner_task_index, task_runner_host_slots
+export task_runner_dependencies_ready, task_runner_ready, task_runner_dispatch
+export task_runner_cache_ready_with_v1
+export task_runner_bind_negative_witness_v1
+export task_runner_negative_witness_ready_with_v1
+export task_runner_reap, task_runner_accept, task_runner_resume, task_runner_resume_with_v1
+export task_runner_unresolved
+export task_runner_done, task_runner_succeeded
+export task_runner_output_error, task_runner_encode_v1, task_runner_decode_v1
+export task_runner_apply_journal_event_v1, task_runner_decode_with_wal_v1
+export task_runner_journal_manifest_digest_v1, task_runner_encode_bound_journal_v1

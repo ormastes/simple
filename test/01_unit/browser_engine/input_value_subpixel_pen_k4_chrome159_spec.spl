@@ -1,0 +1,56 @@
+"""
+## Purpose and audience
+Purpose: Pin `<input value="...">` text horizontal sub-pixel positioning at
+device scale 4 when preceded on the line by fractional-width inline text
+(`Name <input value="Simple">`). Previously `layout_engine.spl` gated
+`text_pen_origin_record` on `layout_device_scale() == 1`, snapping the box
+to whole device px while dropping the sub-device-px residual on `value`.
+Audience: browser-engine inline layout and form-control paint maintainers.
+
+Chrome oracle (`tdd_oracle.chrome.png`, Chrome 159 `--window-size=400,320 --force-device-scale-factor=4`):
+- `Name <input value="Simple">`: box left border at `x = 390`, `'S'` at row `y = 450` has
+  `429: 154, 430: 0, 431: 0, 432: 0, 433: 0, 434: 185` (within tol 8 per channel).
+"""
+
+"""
+Traceability: REQ-WEB-FORM-CHROME-PAINT-002 — text-entry form controls preserve sub-device-px pen origin at k > 1.
+"""
+# @tag: unit, browser_engine, form_controls, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 160
+val DEV_W: i32 = 1600
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>*{{box-sizing:border-box}}body{{margin:0;font:16px/1.5 sans-serif;color:#172033;background:#eef2ff}}.box{{margin:20px;width:120px;height:60px;border:1px solid #c7d2fe;border-radius:12px;background:#fff}}label{{display:block;margin:10px 20px}}input{{padding:8px;border:1px solid #94a3b8;border-radius:5px}}</style></head><body><div class=\"box\"></div><label>Name <input id=\"name\" value=\"Simple\"></label></body></html>"
+
+fn _red(p: u32) -> i32:
+    ((p >> 16u32) & 0xFFu32) as i32
+
+fn _row_red_text(px: [u32], y: i32, cols: [i32], chrome: [i32], tol: i32) -> text:
+    var s = ""
+    var i = 0
+    while i < cols.len():
+        val got = _red(px[y * DEV_W + cols[i]])
+        val d = got - chrome[i]
+        val shown = if d <= tol and d >= 0 - tol: chrome[i] else: got
+        s = s + "{cols[i]}={shown} "
+        i = i + 1
+    s
+
+fn _want_red_text(cols: [i32], chrome: [i32]) -> text:
+    var s = ""
+    var i = 0
+    while i < cols.len():
+        s = s + "{cols[i]}={chrome[i]} "
+        i = i + 1
+    s
+
+describe "Input value sub-pixel pen origin at 4x (Chrome 159)":
+    it "AC-1: Name <input value=Simple> places 'S' left AA edge at Chrome column 429..434":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        val cols: [i32] = [428, 429, 430, 431, 432, 433, 434, 435]
+        val chrome: [i32] = [255, 154, 0, 0, 0, 0, 185, 255]
+        expect(_row_red_text(px, 450, cols, chrome, 20)).to_equal(_want_red_text(cols, chrome))

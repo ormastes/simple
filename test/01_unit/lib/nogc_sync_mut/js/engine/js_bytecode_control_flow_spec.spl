@@ -1,0 +1,57 @@
+# Focused JS bytecode tier control-flow regressions (TODO 597):
+# captured catch(e) bindings, stacked loop labels, switch/finally unwinding.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn run_tier(source: text, bytecode: bool) -> text:
+    val logger = JsLogger.new("js-bytecode-control-flow-spec", LogLevel.Error)
+    var interpreter = JsInterpreter.new(logger)
+    var cache = interpreter.bytecode
+    cache.enabled = bytecode
+    interpreter.bytecode = cache
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_):
+                    var compiled = 0
+                    for state in interpreter.bytecode.states:
+                        if state >= 2:
+                            compiled = compiled + 1
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): "{compiled}|{js_to_string(v)}"
+                        None: "{compiled}|<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+fn both(source: text) -> text:
+    val walked = run_tier(source, false)
+    val compiled = run_tier(source, true)
+    val walked_r = walked.slice(walked.index_of("|") ?? 0, walked.byte_len())
+    val compiled_r = compiled.slice(compiled.index_of("|") ?? 0, compiled.byte_len())
+    if walked_r == compiled_r:
+        return compiled
+    "DIFF walker={walked} bytecode={compiled}"
+
+describe "JS bytecode tier control-flow regressions":
+    it "compiles captured catch(e) closures without clobbering outer bindings":
+        val catch_closure = r"function f() { var e = 'outer'; var fns = []; try { throw 'boom'; } catch (e) { fns.push(function() { return e; }); e = 'mut'; fns.push(function() { return e; }); } return e + ':' + fns[0]() + ':' + fns[1](); } var r = f();"
+        expect(both(catch_closure)).to_equal("3|outer:mut:mut")
+
+    it "unwinds break, continue, and return cleanly through nested try/finally":
+        val finally_loop = r"function g() { var log = ''; for (var i = 0; i < 4; i++) { try { if (i === 1) continue; if (i === 2) break; log += 'b' + i + ';'; } finally { log += 'f' + i + ';'; } } return log; } var r = g();"
+        expect(both(finally_loop)).to_equal("1|b0;f0;f1;f2;")
+        val nested_ret = r"function retFin() { var x = ''; try { try { return 'val:' + x; } finally { x += 'a'; } } finally { x += 'b'; } } var log = ''; function retSeq() { try { return 1; } finally { log = 'ran'; } } var r = retFin() + ':' + retSeq() + ':' + log;"
+        expect(both(nested_ret)).to_equal("2|val::1:ran")
+
+    it "handles switch fallthrough, default before case, and break inside loops":
+        val sw = r"function pick(k) { var s = ''; switch (k) { default: s += 'd'; case 1: s += '1'; case 2: s += '2'; break; case 3: s += '3'; } return s; } function loopSw() { var out = ''; for (var i = 0; i < 4; i++) { switch (i) { case 1: continue; case 3: return out; default: out += i; } } return out; } var r = pick(9) + '|' + pick(1) + '|' + pick(3) + '|' + loopSw();"
+        expect(both(sw)).to_equal("2|d12|12|3|02")
+
+    it "compiles stacked loop labels for outer continue and break":
+        val stacked = r"function h() { var out = ''; a: b: for (var i = 0; i < 3; i++) { for (var j = 0; j < 3; j++) { if (j === 1) continue a; if (i === 2 && j === 0) break b; out += i + ',' + j + ';'; } } return out; } var r = h();"
+        expect(run_tier(stacked, true)).to_equal("1|0,0;1,0;")

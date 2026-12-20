@@ -1,0 +1,481 @@
+# Freestanding C11 SIMD lexical candidate-mask provider bridge (Wave 8).
+#
+# Bridges Simple `[u8]` spans to the runtime-dispatched freestanding DSO
+# (`runtime_simd_lexical.c` + `lexical_mask_kernels.c`) via `spl_dlopen` /
+# `spl_dlsym` / `spl_wffi_call_i64_with_bytes`, unpacks one
+# `LexicalCandidateMasksV1` per 32-byte block, and validates bit-exact parity
+# against `lexical_candidate_masks_scalar_v1` through `lexical_advisory_scan_v1`.
+#
+# Fail-closed contract:
+#   - If the DSO is absent, fails ABI check, or cannot resolve symbols, the
+#     provider fails closed to `lexical_advisory_no_provider_v1()` (`ScalarOnly`),
+#     so baseline builds never break.
+#   - Advisory lexical receipts remain `ScalarReference` per the frozen
+#     `lexical_advisory_wrapper_v1` and `lexical_routing_receipt_v1` contracts.
+
+use std.nogc_async_mut.io_runtime.{env_get, file_exists, platform_name}
+use std.common.structural.parse.parse_types.{ParseDialect}
+use std.common.structural.parse.contracts.{SourceSnapshot, ParseError, ParseErrorCode}
+use std.common.structural.parse.dialect.{validate_parse_dialect}
+use std.nogc_async_mut.structural.parse.structural_index.{StructuralIndex, StructuralBlockState}
+use std.nogc_async_mut.structural.parse.lexical_block_summary_v1.{
+    LEXICAL_BLOCK_WIDTH_V1,
+    LexicalBlockStateV1,
+    lexical_block_initial_state_v1,
+    lexical_block_state_valid_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_transition_table_v1.{
+    lexical_transition_admitted_states_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_candidate_resolution_v1.{
+    LEX_CAND_SINGLE_QUOTE_V1,
+    LEX_CAND_DOUBLE_QUOTE_V1,
+    LEX_CAND_BACKSLASH_V1,
+    LEX_CAND_HASH_V1,
+    LEX_CAND_NEWLINE_V1,
+    LEX_CAND_SLASH_V1,
+    LEX_CAND_STAR_V1,
+    LEX_CAND_BRACES_V1,
+    LEX_CAND_STRUCTURAL_V1,
+    LexicalCandidateErrorV1,
+    LexicalCandidateMasksV1
+}
+use std.nogc_async_mut.structural.parse.lexical_advisory_wrapper_v1.{
+    LexicalAdvisoryOutcomeV1,
+    LexicalAdvisoryProviderOfferV1,
+    LexicalAdvisoryResultV1,
+    lexical_advisory_no_provider_v1,
+    lexical_advisory_offer_v1,
+    lexical_advisory_scan_v1
+}
+
+@unsafe(reason: "raw dynamic library admission ABI", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "raw dynamic symbol resolution ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "raw dynamic library release ABI", capabilities: [ffi])
+extern fn spl_dlclose(handle: i64) -> i64
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+@unsafe(reason: "bytes-in foreign call ABI for lexical span classification", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8],
+                                       offset: i64, length: i64, suffix_args: [i64]) -> i64
+@unsafe(reason: "caller-owned host staging buffer allocation", capabilities: [ffi, raw_ptr])
+extern fn rt_alloc(size: i64) -> i64
+@unsafe(reason: "caller-owned host staging buffer release", capabilities: [ffi, raw_ptr])
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "read 32-bit candidate mask word from caller-owned staging buffer", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32
+
+pub const LEX_SIMD_PROVIDER_SCALAR: i64 = 0
+pub const LEX_SIMD_PROVIDER_SSE2: i64 = 1
+pub const LEX_SIMD_PROVIDER_AVX2: i64 = 2
+pub const LEX_SIMD_PROVIDER_AVX512: i64 = 3
+pub const LEX_SIMD_PROVIDER_NEON: i64 = 4
+pub const LEX_SIMD_PROVIDER_RVV: i64 = 5
+
+pub const LEX_SIMD_ABI_VERSION_V1: i64 = 1
+pub const LEX_SIMD_BLOCK_WIRE_BYTES: i64 = 40
+pub const LEX_SIMD_SMALL_INPUT_MIN: i64 = 64
+
+pub struct LexicalSimdProviderHandleV1:
+    @allow(primitive_api)  # DSO availability predicate
+    available: bool
+    dso_path: text
+    @allow(primitive_api)  # Opaque dlopen handle from SFFI
+    handle: i64
+    @allow(primitive_api)  # Resolved C function pointer
+    fn_classify_span: i64
+    @allow(primitive_api)  # Resolved C function pointer
+    fn_provider_id: i64
+    @allow(primitive_api)  # Resolved C function pointer
+    fn_last_dispatch: i64
+    @allow(primitive_api)  # Resolved C function pointer
+    fn_abi_version: i64
+    @allow(primitive_api)  # C ABI provider enum id (SIMPLE_LEX_PROVIDER_*)
+    provider_id: i64
+    provider_name: text
+    fail_reason: text
+
+pub struct LexicalSimdBlockDifferentialV1:
+    @allow(primitive_api)  # 32-byte block index
+    block_index: i64
+    advisory: LexicalAdvisoryResultV1
+    @allow(primitive_api)  # C ABI provider enum id
+    provider_id: i64
+    @allow(primitive_api)  # C ABI dispatched provider enum id
+    dispatch_provider_id: i64
+    provider_name: text
+
+pub struct LexicalSimdSpanVerificationV1:
+    @allow(primitive_api)  # DSO availability predicate
+    provider_available: bool
+    @allow(primitive_api)  # C ABI provider enum id
+    provider_id: i64
+    @allow(primitive_api)  # C ABI dispatched provider enum id
+    dispatch_provider_id: i64
+    provider_name: text
+    fail_reason: text
+    @allow(primitive_api)  # Number of 32-byte blocks verified
+    block_count: i64
+    blocks: [LexicalSimdBlockDifferentialV1]
+    @allow(primitive_api)  # Bitwise OR of 9-mask divergence bits
+    total_divergence_bits: u64
+    @allow(primitive_api)  # True iff all blocks agreed with scalar oracle
+    all_agreed: bool
+
+@allow(primitive_api)  # Maps C ABI provider integer id to static name
+pub fn lexical_simd_provider_name_v1(provider_id: i64) -> text:
+    if provider_id == LEX_SIMD_PROVIDER_SSE2: return "sse2"
+    if provider_id == LEX_SIMD_PROVIDER_AVX2: return "avx2"
+    if provider_id == LEX_SIMD_PROVIDER_AVX512: return "avx512"
+    if provider_id == LEX_SIMD_PROVIDER_NEON: return "neon"
+    if provider_id == LEX_SIMD_PROVIDER_RVV: return "rvv"
+    if provider_id == LEX_SIMD_PROVIDER_SCALAR: return "scalar"
+    "unknown"
+
+fn _unavailable_handle(dso_path: text, reason: text) -> LexicalSimdProviderHandleV1:
+    LexicalSimdProviderHandleV1(
+        available: false,
+        dso_path: dso_path,
+        handle: 0,
+        fn_classify_span: 0,
+        fn_provider_id: 0,
+        fn_last_dispatch: 0,
+        fn_abi_version: 0,
+        provider_id: LEX_SIMD_PROVIDER_SCALAR,
+        provider_name: "scalar",
+        fail_reason: reason
+    )
+
+pub fn lexical_simd_default_dso_candidates_v1() -> [text]:
+    var out: [text] = []
+    val env_path = env_get("SIMPLE_LEXICAL_SIMD_DSO")
+    if env_path != "":
+        out.push(env_path)
+    val plat = platform_name()
+    val lib_name = if plat == "windows": "libspl_lexical_simd.dll"
+        elif plat == "macos": "libspl_lexical_simd.dylib"
+        else: "libspl_lexical_simd.so"
+    out.push("build/bootstrap/" + lib_name)
+    out.push("build/" + lib_name)
+    out.push("bin/release/" + lib_name)
+    out
+
+@unsafe(reason: "opens and probes native lexical SIMD provider DSO", capabilities: [ffi, raw_ptr])
+pub fn lexical_simd_provider_open_v1(dso_path: text) -> LexicalSimdProviderHandleV1:
+    if dso_path == "":
+        return _unavailable_handle(dso_path, "empty_dso_path")
+    if (dso_path.contains("/") or dso_path.contains("\\")) and not file_exists(dso_path):
+        return _unavailable_handle(dso_path, "dso_not_found")
+    val handle = spl_dlopen(dso_path)
+    if handle <= 0:
+        return _unavailable_handle(dso_path, "dlopen_failed")
+    val fn_span = spl_dlsym(handle, "simple_lexical_classify_span")
+    val fn_pid = spl_dlsym(handle, "simple_lexical_provider_id")
+    val fn_disp = spl_dlsym(handle, "simple_lexical_last_dispatch_provider")
+    val fn_abi = spl_dlsym(handle, "simple_lexical_abi_version")
+    if fn_span <= 0 or fn_pid <= 0 or fn_disp <= 0 or fn_abi <= 0:
+        _ = spl_dlclose(handle)
+        return _unavailable_handle(dso_path, "symbol_missing")
+    val abi_ver = spl_wffi_call_i64(fn_abi, [], 0)
+    if abi_ver != LEX_SIMD_ABI_VERSION_V1:
+        _ = spl_dlclose(handle)
+        return _unavailable_handle(dso_path, "abi_version_mismatch")
+    val pid = spl_wffi_call_i64(fn_pid, [], 0)
+    LexicalSimdProviderHandleV1(
+        available: true,
+        dso_path: dso_path,
+        handle: handle,
+        fn_classify_span: fn_span,
+        fn_provider_id: fn_pid,
+        fn_last_dispatch: fn_disp,
+        fn_abi_version: fn_abi,
+        provider_id: pid,
+        provider_name: lexical_simd_provider_name_v1(pid),
+        fail_reason: ""
+    )
+
+pub fn lexical_simd_provider_open_default_v1() -> LexicalSimdProviderHandleV1:
+    val candidates = lexical_simd_default_dso_candidates_v1()
+    var i = 0
+    while i < candidates.len():
+        val h = lexical_simd_provider_open_v1(candidates[i])
+        if h.available:
+            return h
+        i = i + 1
+    _unavailable_handle("", "no_dso_available")
+
+@unsafe(reason: "closes native lexical SIMD provider DSO", capabilities: [ffi])
+pub fn lexical_simd_provider_close_v1(h: LexicalSimdProviderHandleV1):
+    if h.handle > 0:
+        _ = spl_dlclose(h.handle)
+
+@unsafe(reason: "reads 32-bit unsigned mask from native staging slot", capabilities: [ffi, raw_ptr])
+fn _read_u32_slot(addr: i64, byte_offset: i64) -> u32:
+    val raw = rt_ptr_read_i32(addr, byte_offset) as i64
+    ((raw as u64) & 0xFFFFFFFFu64) as u32
+
+@unsafe(reason: "invokes native lexical SIMD span classifier over Simple byte array", capabilities: [ffi, raw_ptr])
+pub fn lexical_simd_classify_blocks_v1(
+    h: LexicalSimdProviderHandleV1,
+    bytes: [u8]
+) -> Result<[LexicalCandidateMasksV1], text>:
+    if not h.available or h.fn_classify_span <= 0:
+        return Err("provider_unavailable:" + h.fail_reason)
+    val n = bytes.len()
+    if n == 0:
+        return Ok([])
+    val nblocks = (n + 31) / 32
+    val out_bytes_len = nblocks * LEX_SIMD_BLOCK_WIRE_BYTES
+    val out_ptr = rt_alloc(out_bytes_len)
+    if out_ptr <= 0:
+        return Err("staging_alloc_failed")
+    val rc = spl_wffi_call_i64_with_bytes(h.fn_classify_span, [], bytes, 0, n, [out_ptr, nblocks])
+    if rc != nblocks:
+        rt_free(out_ptr)
+        return Err("classify_span_failed")
+    var out: [LexicalCandidateMasksV1] = []
+    var b = 0
+    while b < nblocks:
+        val base = b * LEX_SIMD_BLOCK_WIRE_BYTES
+        val sq = _read_u32_slot(out_ptr, base + 0)
+        val dq = _read_u32_slot(out_ptr, base + 4)
+        val bs = _read_u32_slot(out_ptr, base + 8)
+        val hash = _read_u32_slot(out_ptr, base + 12)
+        val nl = _read_u32_slot(out_ptr, base + 16)
+        val slash = _read_u32_slot(out_ptr, base + 20)
+        val star = _read_u32_slot(out_ptr, base + 24)
+        val braces = _read_u32_slot(out_ptr, base + 28)
+        val structural = _read_u32_slot(out_ptr, base + 32)
+        val byte_count = _read_u32_slot(out_ptr, base + 36)
+        out.push(LexicalCandidateMasksV1(
+            byte_count: byte_count,
+            single_quote: sq,
+            double_quote: dq,
+            backslash: bs,
+            hash: hash,
+            newline: nl,
+            slash: slash,
+            star: star,
+            braces: braces,
+            structural_delimiters: structural
+        ))
+        b = b + 1
+    rt_free(out_ptr)
+    Ok(out)
+
+pub fn lexical_simd_block_offer_v1(
+    h: LexicalSimdProviderHandleV1,
+    bytes: [u8]
+) -> LexicalAdvisoryProviderOfferV1:
+    if not h.available or bytes.len() as u64 > LEXICAL_BLOCK_WIDTH_V1:
+        return lexical_advisory_no_provider_v1()
+    if bytes.len() == 0:
+        return lexical_advisory_offer_v1(LexicalCandidateMasksV1(
+            byte_count: 0u32, single_quote: 0u32, double_quote: 0u32,
+            backslash: 0u32, hash: 0u32, newline: 0u32, slash: 0u32, star: 0u32,
+            braces: 0u32, structural_delimiters: 0u32
+        ))
+    match lexical_simd_classify_blocks_v1(h, bytes):
+        case Err(_): lexical_advisory_no_provider_v1()
+        case Ok(masks):
+            if masks.len() != 1: lexical_advisory_no_provider_v1()
+            else: lexical_advisory_offer_v1(masks[0])
+
+@allow(primitive_api)  # Queries C ABI provider id for byte_len
+@unsafe(reason: "queries dispatch provider id for differential receipt", capabilities: [ffi, raw_ptr])
+pub fn lexical_simd_dispatch_provider_for_len_v1(
+    h: LexicalSimdProviderHandleV1,
+    byte_len: i64
+) -> i64:
+    if not h.available or h.fn_last_dispatch <= 0:
+        return LEX_SIMD_PROVIDER_SCALAR
+    spl_wffi_call_i64(h.fn_last_dispatch, [byte_len], 1)
+
+@allow(primitive_api)  # Mirrors lexical_advisory_scan_v1 generation: u64 contract
+pub fn lexical_simd_scan_and_verify_span_v1(
+    h: LexicalSimdProviderHandleV1,
+    bytes: [u8],
+    initial_state: LexicalBlockStateV1,
+    generation: u64
+) -> Result<LexicalSimdSpanVerificationV1, LexicalCandidateErrorV1>:
+    if not lexical_block_state_valid_v1(initial_state):
+        return Err(LexicalCandidateErrorV1.StateNotAdmitted)
+    val n = bytes.len()
+    if n == 0:
+        val empty_offer = if h.available:
+            lexical_advisory_offer_v1(LexicalCandidateMasksV1(
+                byte_count: 0u32, single_quote: 0u32, double_quote: 0u32,
+                backslash: 0u32, hash: 0u32, newline: 0u32, slash: 0u32, star: 0u32,
+                braces: 0u32, structural_delimiters: 0u32
+            ))
+        else:
+            lexical_advisory_no_provider_v1()
+        val adv = lexical_advisory_scan_v1([], initial_state, empty_offer, generation)?
+        val disp_pid = lexical_simd_dispatch_provider_for_len_v1(h, 0)
+        val pname = lexical_simd_provider_name_v1(disp_pid)
+        val agreed = adv.divergence_bits == 0u64 and (not h.available or adv.outcome == LexicalAdvisoryOutcomeV1.AdvisoryAgreed)
+        return Ok(LexicalSimdSpanVerificationV1(
+            provider_available: h.available,
+            provider_id: h.provider_id,
+            dispatch_provider_id: disp_pid,
+            provider_name: pname,
+            fail_reason: h.fail_reason,
+            block_count: 1,
+            blocks: [LexicalSimdBlockDifferentialV1(
+                block_index: 0,
+                advisory: adv,
+                provider_id: h.provider_id,
+                dispatch_provider_id: disp_pid,
+                provider_name: pname
+            )],
+            total_divergence_bits: adv.divergence_bits,
+            all_agreed: agreed
+        ))
+
+    var simd_masks: [LexicalCandidateMasksV1] = []
+    var have_simd = false
+    var effective_reason = h.fail_reason
+    if h.available:
+        match lexical_simd_classify_blocks_v1(h, bytes):
+            case Ok(m):
+                simd_masks = m
+                have_simd = true
+            case Err(err):
+                effective_reason = err
+
+    val nblocks = (n + 31) / 32
+    if have_simd and simd_masks.len() != nblocks:
+        have_simd = false
+        effective_reason = "block_count_mismatch"
+
+    val disp_pid = if have_simd: lexical_simd_dispatch_provider_for_len_v1(h, n) else: LEX_SIMD_PROVIDER_SCALAR
+    val pname = lexical_simd_provider_name_v1(disp_pid)
+
+    var state = initial_state
+    var total_div = 0u64
+    var all_agreed = true
+    var blocks: [LexicalSimdBlockDifferentialV1] = []
+    var b = 0
+    while b < nblocks:
+        val start = b * 32
+        val end_raw = start + 32
+        val end = if end_raw < n: end_raw else: n
+        var slice: [u8] = []
+        var j = start
+        while j < end:
+            slice.push(bytes[j])
+            j = j + 1
+        val offer = if have_simd:
+            lexical_advisory_offer_v1(simd_masks[b])
+        else:
+            lexical_advisory_no_provider_v1()
+        val adv = lexical_advisory_scan_v1(slice, state, offer, generation)?
+        total_div = total_div | adv.divergence_bits
+        if adv.divergence_bits != 0u64:
+            all_agreed = false
+        if have_simd and adv.outcome != LexicalAdvisoryOutcomeV1.AdvisoryAgreed:
+            all_agreed = false
+        state = adv.output_state
+        blocks.push(LexicalSimdBlockDifferentialV1(
+            block_index: b,
+            advisory: adv,
+            provider_id: h.provider_id,
+            dispatch_provider_id: disp_pid,
+            provider_name: pname
+        ))
+        b = b + 1
+
+    Ok(LexicalSimdSpanVerificationV1(
+        provider_available: have_simd,
+        provider_id: if have_simd: h.provider_id else: LEX_SIMD_PROVIDER_SCALAR,
+        dispatch_provider_id: disp_pid,
+        provider_name: pname,
+        fail_reason: effective_reason,
+        block_count: nblocks,
+        blocks: blocks,
+        total_divergence_bits: total_div,
+        all_agreed: all_agreed
+    ))
+
+fn _admitted_state_id(states: [LexicalBlockStateV1], target: LexicalBlockStateV1) -> i64:
+    var i = 0
+    while i < states.len():
+        if states[i] == target:
+            return i
+        i = i + 1
+    -1
+
+fn _candidate_kind_at_bit(masks: LexicalCandidateMasksV1, bit: u32) -> i64:
+    var kind = 0u32
+    if (masks.single_quote & bit) != 0u32: kind = kind | LEX_CAND_SINGLE_QUOTE_V1
+    if (masks.double_quote & bit) != 0u32: kind = kind | LEX_CAND_DOUBLE_QUOTE_V1
+    if (masks.backslash & bit) != 0u32: kind = kind | LEX_CAND_BACKSLASH_V1
+    if (masks.hash & bit) != 0u32: kind = kind | LEX_CAND_HASH_V1
+    if (masks.newline & bit) != 0u32: kind = kind | LEX_CAND_NEWLINE_V1
+    if (masks.slash & bit) != 0u32: kind = kind | LEX_CAND_SLASH_V1
+    if (masks.star & bit) != 0u32: kind = kind | LEX_CAND_STAR_V1
+    if (masks.braces & bit) != 0u32: kind = kind | LEX_CAND_BRACES_V1
+    if (masks.structural_delimiters & bit) != 0u32: kind = kind | LEX_CAND_STRUCTURAL_V1
+    kind as i64
+
+pub fn build_structural_index_simd_with_provider(
+    h: LexicalSimdProviderHandleV1,
+    dialect: ParseDialect,
+    snapshot: SourceSnapshot
+) -> Result<StructuralIndex, ParseError>:
+    match validate_parse_dialect(dialect):
+        case Err(err): return Err(err)
+        case Ok(_): pass
+    if snapshot.bytes.len() == 0:
+        return Ok(StructuralIndex(positions: [], kinds: [], blocks: []))
+    val verif = match lexical_simd_scan_and_verify_span_v1(
+        h, snapshot.bytes, lexical_block_initial_state_v1(), 1u64):
+        case Err(_):
+            return Err(ParseError(
+                code: ParseErrorCode.ExecutorFailed,
+                message: "lexical_simd_scan_and_verify_span_v1 failed",
+                span: None
+            ))
+        case Ok(v): v
+    val states = lexical_transition_admitted_states_v1()
+    var positions: [i64] = []
+    var kinds: [i64] = []
+    var blocks: [StructuralBlockState] = []
+    var b = 0
+    while b < verif.blocks.len():
+        val blk = verif.blocks[b]
+        val adv = blk.advisory
+        val summary = adv.summary
+        val masks = adv.receipt.masks
+        val any_mask = masks.single_quote | masks.double_quote | masks.backslash |
+            masks.hash | masks.newline | masks.slash | masks.star |
+            masks.braces | masks.structural_delimiters
+        val base_pos = b * 32
+        var j: u32 = 0u32
+        while j < summary.byte_count:
+            val bit = 1u32 << j
+            if (any_mask & bit) != 0u32:
+                positions.push(base_pos + (j as i64))
+                kinds.push(_candidate_kind_at_bit(masks, bit))
+            j = j + 1u32
+        val entry_id = _admitted_state_id(states, summary.input_state)
+        val exit_id = _admitted_state_id(states, summary.output_state)
+        val digest = "blk:{b}:p={blk.provider_name}:bc={summary.byte_count}:st={masks.structural_delimiters}:nl={masks.newline}:div={adv.divergence_bits}"
+        blocks.push(StructuralBlockState(
+            entry_state: entry_id,
+            exit_state: exit_id,
+            digest: digest
+        ))
+        b = b + 1
+    Ok(StructuralIndex(positions: positions, kinds: kinds, blocks: blocks))
+
+pub fn build_structural_index_simd(
+    dialect: ParseDialect,
+    snapshot: SourceSnapshot
+) -> Result<StructuralIndex, ParseError>:
+    val h = lexical_simd_provider_open_default_v1()
+    val res = build_structural_index_simd_with_provider(h, dialect, snapshot)
+    lexical_simd_provider_close_v1(h)
+    res

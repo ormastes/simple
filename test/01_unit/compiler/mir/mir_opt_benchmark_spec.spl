@@ -1,0 +1,84 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# MIR Auto-Vectorization Alias Oracle & Reduction Metrics
+#
+# Verifies MIR optimization alias oracle verdicts (ExactAliasOnly,
+# ProvenDisjoint, NeedsRuntimeGuard, Unsafe), runtime address guard
+# predicates, and instruction reduction metric helpers.
+
+use std.spec.*
+use std.spec.step
+use compiler.mir_opt.auto_vectorize_alias.{
+    AliasVerdict, AliasDecision, AliasBase,
+    alias_base, alias_pair_decision, decide_recipe_aliasing,
+    alias_decision_permits_vectorization, alias_decision_requires_guard,
+    alias_guard_safe_at_runtime
+}
+
+fn calculate_reduction(before: i64, after: i64) -> f64:
+    if before == 0:
+        0.0
+    else:
+        (before - after).to_f64() / before.to_f64() * 100.0
+
+fn _verdict_tag(v: AliasVerdict) -> text:
+    match v:
+        case AliasVerdict.ExactAliasOnly: "exact"
+        case AliasVerdict.ProvenDisjoint: "disjoint"
+        case AliasVerdict.NeedsRuntimeGuard: "guard"
+        case AliasVerdict.Unsafe: "unsafe"
+
+describe "AutoVectorize alias oracle":
+    # @manual scenario evidence
+    it "distinguishes exact alias, proven disjoint, runtime guard, and unsafe pairs":
+        # @req REQ-SSPEC-COMPILER
+        step("Exercise alias_pair_decision across same-local, distinct-origin, same-origin, and unknown-origin cases")
+        val same_a = alias_base(1, 10, false)
+        val same_b = alias_base(1, 10, false)
+        expect(_verdict_tag(alias_pair_decision(same_a, same_b))).to_equal("exact")
+
+        val out_disjoint = alias_base(2, 20, false)
+        val in_disjoint = alias_base(3, 21, false)
+        expect(_verdict_tag(alias_pair_decision(out_disjoint, in_disjoint))).to_equal("disjoint")
+
+        val out_same_origin = alias_base(4, 30, false)
+        val in_same_origin = alias_base(5, 30, false)
+        expect(_verdict_tag(alias_pair_decision(out_same_origin, in_same_origin))).to_equal("unsafe")
+
+        val out_param = alias_base(6, -1, true)
+        val in_param = alias_base(7, -1, true)
+        expect(_verdict_tag(alias_pair_decision(out_param, in_param))).to_equal("guard")
+
+    it "folds multiple input bases by worst-case lattice verdict":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify decide_recipe_aliasing returns weakest/refusing verdict and guard flags")
+        val out_b = alias_base(10, 100, false)
+        val d_empty = decide_recipe_aliasing(out_b, [])
+        expect(alias_decision_permits_vectorization(d_empty)).to_equal(true)
+        expect(alias_decision_requires_guard(d_empty)).to_equal(false)
+
+        val d_guard = decide_recipe_aliasing(out_b, [alias_base(11, 101, false), alias_base(12, -1, true)])
+        expect(alias_decision_permits_vectorization(d_guard)).to_equal(true)
+        expect(alias_decision_requires_guard(d_guard)).to_equal(true)
+
+        val d_unsafe = decide_recipe_aliasing(out_b, [alias_base(12, -1, true), alias_base(13, 100, false)])
+        expect(alias_decision_permits_vectorization(d_unsafe)).to_equal(false)
+        expect(alias_decision_requires_guard(d_unsafe)).to_equal(false)
+
+    it "checks runtime address overlap predicate accurately":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify alias_guard_safe_at_runtime allows exact alias or disjoint spans and blocks partial overlap")
+        expect(alias_guard_safe_at_runtime(1000, 1000, 64)).to_equal(true)
+        expect(alias_guard_safe_at_runtime(1000, 1064, 64)).to_equal(true)
+        expect(alias_guard_safe_at_runtime(1064, 1000, 64)).to_equal(true)
+        expect(alias_guard_safe_at_runtime(1000, 1016, 64)).to_equal(false)
+        expect(alias_guard_safe_at_runtime(1016, 1000, 64)).to_equal(false)
+
+describe "MIR optimization reduction metrics":
+    it "computes instruction reduction percentage accurately":
+        # @req REQ-SSPEC-COMPILER
+        step("Verify calculate_reduction for normal and zero baselines")
+        expect(calculate_reduction(100, 34)).to_equal(66.0)
+        expect(calculate_reduction(0, 0)).to_equal(0.0)

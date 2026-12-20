@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Exercises real extracted phase functions with fake producers: no bootstrap claim.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/phase3-hello-gate.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+for fn in apply_build_linker_env build_p3_sources_str run_guarded_cmd run_stage3_hello run_stage3_step; do
+  awk -v fn="$fn" '$0 == fn "() {" || $0 == fn "() (" {f=1} f {print} f && /^\}$|^\)$/ {exit}' \
+    "$repo/scripts/bootstrap/build-phase3-phase4.shs" >>"$scratch/functions"
+done
+cat >"$scratch/candidate" <<'CAND'
+#!/usr/bin/env bash
+set -eu
+if [ "$1" = --version ]; then echo 'Simple v1.0.0-contract-fixture'; exit 0; fi
+[ "$1" = native-build ] || exit 2
+[ "$SIMPLE_BINARY" = "$0" ] || exit 93
+[ "$SIMPLE_RUNTIME_PATH" = "$SIMPLE_MOCK_RUNTIME" ] || exit 94
+[ "$SIMPLE_PROJECT_ROOT/src" = "$SIMPLE_LIB" ] || exit 95
+for variable in SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_FILE_WORKERS; do
+  [ -z "${!variable+x}" ] || exit 96
+done
+fixture_seen=0
+for argument in "$@"; do
+  case "$argument" in
+    --source|--source=*|--entry|--entry=*|--entry-closure|--opt-level|--opt-level=*) exit 97 ;;
+    test/04_smoke/bootstrap_hello_world.spl) fixture_seen=1 ;;
+  esac
+done
+[ "$fixture_seen" -eq 1 ] || exit 98
+[ "$SIMPLE_MOCK_CASE" != version-only ] || exit 2
+[ "$SIMPLE_MOCK_CASE" != compile-fail ] || exit 7
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then out=$2; break; fi
+  shift
+done
+[ "$SIMPLE_MOCK_CASE" != missing ] || exit 0
+: >"$out"
+[ "$SIMPLE_MOCK_CASE" != empty ] || { chmod +x "$out"; exit 0; }
+printf '#!/usr/bin/env bash\n' >"$out"
+case "$SIMPLE_MOCK_CASE" in
+  wrong-output) printf 'echo wrong\n' >>"$out" ;;
+  run-fail) printf 'exit 9\n' >>"$out" ;;
+  *) printf 'echo "hello"\n' >>"$out" ;;
+esac
+# Deliberately padded fixture, not a native executable or bootstrap proof.
+printf '# %02048d\n' 0 >>"$out"
+chmod +x "$out"
+CAND
+chmod +x "$scratch/candidate"
+cat >"$scratch/producer" <<'PROD'
+#!/usr/bin/env bash
+set -eu
+[ "$SIMPLE_MOCK_CASE" != build-fail-existing-output ] || exit 10
+roots=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --source) roots+=("$2"); shift ;;
+    -o)
+      [ "${roots[*]}" = 'src/compositions/kernel_llvm_cranelift src/compositions/cuda_disabled src/compositions/core_host_slim src/compositions/backends_host_only src/compiler src/app src/lib' ] || {
+        printf 'unexpected Phase 3 roots: %s\n' "${roots[*]}" >&2
+        exit 91
+      }
+      cp "$SIMPLE_MOCK_CANDIDATE" "$2"
+      chmod +x "$2"
+      exit 0 ;;
+  esac
+  shift
+done
+exit 2
+PROD
+chmod +x "$scratch/producer"
+for scenario in good version-only compile-fail missing empty wrong-output run-fail build-fail-existing-output; do
+  dir="$scratch/$scenario"
+  mkdir -p "$dir/logs"
+  if [ "$scenario" = build-fail-existing-output ]; then
+    cp "$scratch/candidate" "$dir/simple"
+  fi
+  (
+    set -eu
+    . "$scratch/functions"
+    SOURCE_ROOT=$repo SCRIPT_DIR=$repo/scripts/bootstrap
+    RUNTIME_PATH=$scratch/runtime STAGE3_RESOLVED_TARGET=x86_64-unknown-linux-gnu
+    STAGE3_SIMULATE_HOST=linux-x86_64 SIMPLE_STAGE3_BUILD_EXTRA_DYNLIBS=0
+    STAGE3_POLICY_SDN=$SCRIPT_DIR/stage3-native-host-link-policy.sdn
+    . "$SCRIPT_DIR/stage3-native-host-link-policy.shs"
+    COMPILE_MODE=shard LINK_MODE=one-binary WIN_CONFIG=mingw BACKEND=llvm
+    P4_COMPOSITION=core-host-slim P4_CLOSURE_BUDGET=0 BUILD_LINKER=auto
+    BACKEND_PLUGIN= MEM_GUARD_SCRIPT= THREADS=1 EXE_EXT= LOG_DIR=$dir/logs
+    export SIMPLE_MOCK_CASE=$scenario SIMPLE_MOCK_CANDIDATE=$scratch/candidate SIMPLE_MOCK_RUNTIME=$RUNTIME_PATH
+    apply_windows_toolchain_env() { :; }
+    verify_stage3_dynlibs() { :; }
+    sign_stage_outputs() { :; }
+    check_p4_closure_budget() { :; }
+    run_stage3_step P3a "$scratch/producer" "$dir" "$dir/simple" stage3-a || exit $?
+    echo invoked >"$dir/dependent-producer"
+  ) >"$dir/result.log" 2>&1 && status=0 || status=$?
+  if [ "$scenario" = good ]; then
+    [ "$status" -eq 0 ] && [ -f "$dir/dependent-producer" ] || {
+      cat "$dir/result.log"
+      if [ -f "$dir/logs/stage3-a.log" ]; then cat "$dir/logs/stage3-a.log"; fi
+      exit 1
+    }
+  elif [ "$scenario" = build-fail-existing-output ]; then
+    [ "$status" -eq 10 ] && [ ! -f "$dir/dependent-producer" ] || { cat "$dir/result.log"; exit 1; }
+  else
+    [ "$status" -ne 0 ] && [ ! -f "$dir/dependent-producer" ] || { echo "FAIL: $scenario allowed dependent producer"; cat "$dir/result.log"; exit 1; }
+  fi
+done
+# Exercise the actual standalone Phase 4 dispatch, not a duplicated gate.
+# The all route already qualifies its freshly built P3b in run_stage3_step.
+awk '/^case "\$PHASE" in$/ {body=""; capture=1; next} capture {body=body $0 "\n"} END {printf "%s", body}' \
+  "$repo/scripts/bootstrap/build-phase3-phase4.shs" >"$scratch/dispatch-body"
+{ printf 'case "$PHASE" in\n'; cat "$scratch/dispatch-body"; } >"$scratch/dispatch"
+for scenario in good version-only compile-fail missing empty wrong-output run-fail; do
+  dir="$scratch/p4-$scenario"
+  mkdir -p "$dir/logs"
+  (
+    set -eu
+    . "$scratch/functions"
+    SOURCE_ROOT=$repo SCRIPT_DIR=$repo/scripts/bootstrap
+    RUNTIME_PATH=$scratch/runtime STAGE3_RESOLVED_TARGET=fixture
+    COMPILE_MODE=shard WIN_CONFIG=mingw BACKEND=llvm BACKEND_PLUGIN= EXE_EXT=
+    PHASE=p4 P3B_BIN=$scratch/candidate P4_DIR=$dir LOG_DIR=$dir/logs
+    export SIMPLE_MOCK_CASE=$scenario SIMPLE_MOCK_RUNTIME=$RUNTIME_PATH
+    stage3_apply_native_host_link_policy() { export SIMPLE_BOOTSTRAP_STAGE3=1 SIMPLE_FILE_WORKERS=0; }
+    apply_windows_toolchain_env() { :; }
+    sign_stage_outputs() { :; }
+    run_stage4_all() { echo invoked >"$dir/dependent-producer"; }
+    . "$scratch/dispatch"
+  ) >"$dir/result.log" 2>&1 && status=0 || status=$?
+  if [ "$scenario" = good ]; then
+    [ "$status" -eq 0 ] && [ -f "$dir/dependent-producer" ] || { cat "$dir/result.log"; exit 1; }
+  else
+    [ "$status" -ne 0 ] && [ ! -f "$dir/dependent-producer" ] || { echo "FAIL: standalone p4 $scenario allowed dependent producer"; cat "$dir/result.log"; exit 1; }
+  fi
+done
+
+echo 'PASS: Phase 3 source roots, stale-output build failure, and Phase 3 and standalone Phase 4 Hello admission (mock evidence only)'

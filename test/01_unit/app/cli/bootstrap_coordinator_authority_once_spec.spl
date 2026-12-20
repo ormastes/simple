@@ -1,0 +1,30 @@
+use std.spec
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+# Parse shards must inherit one coordinator-published SCV authority; otherwise
+# every shard cold-observes the whole checkout on its own. The refresh is
+# lockless (doc/05_design/compiler/scv/lockless_refresh.md); inheriting is a
+# cost saving, not a contention fix.
+describe "parse child binds the admitted preclosed source roots":
+    it "sets native source roots and snapshot root before load_sources":
+        val source = read_source("src/compiler/80.driver/driver_parse_shard_entry.spl")
+        expect(source).to_contain("bound.native_source_roots = preclosed!.binding.source_roots")
+        expect(source).to_contain("bound.native_source_snapshot_root = preclosed!.snapshot.snapshot_root")
+        # Both the --parse-shard and --parse-fibers drivers bind.
+        val calls = source.split("options = driver_parse_child_bind_preclosed_roots_v1(options, preclosed)").len() - 1
+        expect(calls).to_equal(2)
+
+describe "shard children are not held to the linked-output check":
+    it "exempts parse/HIR/MIR shard children from the missing -o failure":
+        val source = read_source("src/app/cli/native_build_main.spl")
+        expect(source).to_contain("code == 0 and output_path != \"\" and not output_ok and not shard_child")
+        expect(source).to_contain("if native_build_missing_output_is_failure_v1(code, effective_output, output_ok, shard_child_run):")
+
+describe "workaround index refreshes once per build":
+    it "skips the index refresh in re-executed shard children":
+        val source = read_source("src/app/cli/native_build_main.spl")
+        expect(source).to_contain("worker != \"1\" and not shard_child")
+        expect(source).to_contain("native_build_workarounds_refresh_needed_v1(env_get(\"SIMPLE_NATIVE_BUILD_WORKER\") ?? \"\", shard_child)")

@@ -1,0 +1,87 @@
+"""
+## Purpose and audience
+Purpose: Pin shrink-to-fit width and single-line non-wrapping of `float:left` and
+`display:inline-block` containers holding `letter-spacing` / `word-spacing` runs
+and nested `<span>` elements (`one <span>two <span>three</span></span> four`,
+`a <span>b <span>c</span></span> d`, `Yo <span>frac</span> end`, `one two three`)
+against `position:absolute` controls and Chrome 159 ground truth at 1x and 4x.
+Audience: web renderer float, inline-block, and spaced inline layout maintainers.
+"""
+
+"""
+Traceability: REQ-WEB-SPACED-FLOAT-IB-WRAP-001 — float and inline-block boxes with letter-spacing, positive/negative word-spacing, fractional widths in (0, 0.5), and nested spans match Chrome 159 width and single-line height at 1x and 4x.
+"""
+# @tag: unit, browser_engine, text, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_text.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_SPACED_WRAP: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:15px Arial}} .row{{position:relative;height:40px;width:400px}} .fl{{float:left;background:#ddd}} .ib{{display:inline-block;background:#ddd}} .abs{{position:absolute;left:0;top:0;background:#ddd}}</style></head><body><div class=\"row\"><div class=\"fl\" style=\"letter-spacing:2px\">one <span>two <span>three</span></span> four</div></div><div class=\"row\"><div class=\"fl\" style=\"word-spacing:5px\">one <span>two <span>three</span></span> four</div></div><div class=\"row\"><div class=\"fl\" style=\"word-spacing:-5px\">one <span>two <span>three</span></span> four</div></div><div class=\"row\"><div class=\"fl\" style=\"word-spacing:-5px\">one two three</div></div><div class=\"row\"><div class=\"fl\" style=\"letter-spacing:0.5px\">Yo <span>frac</span> end</div></div><div class=\"row\"><div class=\"fl\" style=\"letter-spacing:0.3px\">a <span>b <span>c</span></span> d</div></div><div class=\"row\"><div class=\"ib\" style=\"letter-spacing:2px\">one <span>two <span>three</span></span> four</div></div><div class=\"row\"><div class=\"ib\" style=\"word-spacing:5px\">one <span>two <span>three</span></span> four</div></div><div class=\"row\"><div class=\"ib\" style=\"word-spacing:-5px\">one <span>two <span>three</span></span> four</div></div><div class=\"row\"><div class=\"ib\" style=\"word-spacing:-5px\">one two three</div></div><div class=\"row\"><div class=\"ib\" style=\"letter-spacing:0.5px\">Yo <span>frac</span> end</div></div><div class=\"row\"><div class=\"ib\" style=\"letter-spacing:0.3px\">a <span>b <span>c</span></span> d</div></div><div class=\"row\"><div class=\"abs\" style=\"letter-spacing:2px\">one <span>two <span>three</span></span> four</div></div><div class=\"row\"><div class=\"abs\" style=\"word-spacing:5px\">one <span>two <span>three</span></span> four</div></div><div class=\"row\"><div class=\"abs\" style=\"word-spacing:-5px\">one <span>two <span>three</span></span> four</div></div><div class=\"row\"><div class=\"abs\" style=\"word-spacing:-5px\">one two three</div></div><div class=\"row\"><div class=\"abs\" style=\"letter-spacing:0.5px\">Yo <span>frac</span> end</div></div><div class=\"row\"><div class=\"abs\" style=\"letter-spacing:0.3px\">a <span>b <span>c</span></span> d</div></div></body></html>"
+
+fn _row_span(px: [u32], w: i32, y: i32) -> text:
+    var min_x = w
+    var max_x = -1
+    var x = 0
+    while x < w:
+        val p = px[y * w + x]
+        val r = (p >> 16u32) & 0xFFu32
+        val g = (p >> 8u32) & 0xFFu32
+        val b = p & 0xFFu32
+        if r < 250u32 or g < 250u32 or b < 250u32:
+            if x < min_x: min_x = x
+            max_x = x
+        x = x + 1
+    "{min_x}..{max_x}"
+
+fn _band_height(px: [u32], w: i32, y0: i32, y1: i32) -> i32:
+    var min_y = y1
+    var max_y = -1
+    var y = y0
+    while y < y1:
+        var x = 0
+        var any = false
+        while x < w:
+            val p = px[y * w + x]
+            val r = (p >> 16u32) & 0xFFu32
+            val g = (p >> 8u32) & 0xFFu32
+            val b = p & 0xFFu32
+            if r < 250u32 or g < 250u32 or b < 250u32:
+                any = true
+                break
+            x = x + 1
+        if any:
+            if y < min_y: min_y = y
+            max_y = y
+        y = y + 1
+    if max_y < min_y: 0 else: max_y - min_y + 1
+
+fn _collect(px: [u32], w: i32, scale: i32, count: i32) -> text:
+    var s = ""
+    var i = 0
+    while i < count:
+        val y0 = i * 40 * scale
+        val y1 = y0 + 40 * scale
+        val sp = _row_span(px, w, y0 + 2 * scale)
+        val bh = _band_height(px, w, y0, y1)
+        s = s + "{i}:{sp}/h={bh} "
+        i = i + 1
+    s
+
+describe "Spaced float and inline-block nested spans stay single-line and match Chrome 159":
+    it "AC-1: 1x, float, inline-block, and abspos widths and heights match Chrome 159":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_SPACED_WRAP, 400, 740, 1, "cpu_simd")
+        val expected = "0:0..156/h=17 1:0..135/h=17 2:0..105/h=17 3:0..80/h=17 4:0..80/h=17 5:0..46/h=17 "
+            + "6:0..156/h=17 7:0..135/h=17 8:0..105/h=17 9:0..80/h=17 10:0..80/h=17 11:0..46/h=17 "
+            + "12:0..156/h=17 13:0..135/h=17 14:0..105/h=17 15:0..80/h=17 16:0..80/h=17 17:0..46/h=17 "
+        expect(_collect(px, 400, 1, 18)).to_equal(expected)
+
+    it "AC-2: 4x, float, inline-block, and abspos widths and heights match Chrome 159":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_SPACED_WRAP, 400, 740, 4, "cpu_simd")
+        val expected = "0:0..627/h=69 1:0..543/h=69 2:0..423/h=69 3:0..323/h=69 4:0..322/h=69 5:0..188/h=69 "
+            + "6:0..627/h=69 7:0..543/h=69 8:0..423/h=69 9:0..323/h=69 10:0..322/h=69 11:0..188/h=69 "
+            + "12:0..627/h=69 13:0..543/h=69 14:0..423/h=69 15:0..323/h=69 16:0..322/h=69 17:0..188/h=69 "
+        expect(_collect(px, 1600, 4, 18)).to_equal(expected)

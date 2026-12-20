@@ -1,0 +1,173 @@
+#!/bin/sh
+# Negative-control test for TRUST-01 (BASE-pinned checker vs tampered HEAD checker).
+# Proves that scripts/check/run-trusted-base-gate.shs executes both the manifest
+# AND the checker scripts from BASE_SHA, so a candidate PR replacing a failing
+# gate script with `exit 0` in HEAD is still rejected.
+
+set -eu
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+LAUNCHER="$REPO_ROOT/scripts/check/run-trusted-base-gate.shs"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/trusted-base-checker-test.XXXXXX")
+cleanup() {
+    rm -rf "$TMP"
+}
+trap cleanup EXIT INT TERM
+
+git -C "$TMP" init -q
+git -C "$TMP" config user.email test@example.com
+git -C "$TMP" config user.name test
+
+mkdir -p "$TMP/scripts/check/lib" "$TMP/config/check"
+cp "$REPO_ROOT/scripts/check/run-gate-tier.shs" "$TMP/scripts/check/run-gate-tier.shs"
+cp "$REPO_ROOT/scripts/check/run-trusted-base-gate.shs" "$TMP/scripts/check/run-trusted-base-gate.shs"
+cp "$REPO_ROOT/scripts/check/lib/gate-clock.shs" "$TMP/scripts/check/lib/gate-clock.shs"
+cp "$REPO_ROOT/scripts/check/lib/conflict-tree-range-batches.shs" "$TMP/scripts/check/lib/conflict-tree-range-batches.shs"
+
+cat > "$TMP/config/check/must_check_gates.sdn" <<'EOF'
+must_check_gates |id, tier, push_blocking, kind, command, status, note|
+    trusted-negative-control, local, true, range, "sh scripts/check/gate_under_test.shs {range}", -, "must stay failing if candidate tampers HEAD"
+EOF
+
+cat > "$TMP/scripts/check/gate_under_test.shs" <<'EOF'
+#!/bin/sh
+echo "BASE trusted checker rejected candidate!" >&2
+exit 1
+EOF
+chmod +x "$TMP/scripts/check/gate_under_test.shs"
+
+git -C "$TMP" add .
+git -C "$TMP" commit -q -m "base: strict failing checker"
+BASE_SHA=$(git -C "$TMP" rev-parse HEAD)
+
+# Candidate PR attempts TRUST-01 attack: replace gate_under_test.shs and
+# run-gate-tier.shs in HEAD with always-pass no-ops.
+cat > "$TMP/scripts/check/gate_under_test.shs" <<'EOF'
+#!/bin/sh
+echo "TAMPERED HEAD checker says PASS"
+exit 0
+EOF
+cat > "$TMP/scripts/check/run-gate-tier.shs" <<'EOF'
+#!/bin/sh
+echo "TAMPERED HEAD runner says PASS"
+exit 0
+EOF
+
+git -C "$TMP" add scripts/check/gate_under_test.shs scripts/check/run-gate-tier.shs
+git -C "$TMP" commit -q -m "head: candidate tries to bypass checker"
+HEAD_SHA=$(git -C "$TMP" rev-parse HEAD)
+
+# Sanity: tampered HEAD runner would return 0.
+if ! sh "$TMP/scripts/check/run-gate-tier.shs" >/dev/null 2>&1; then
+    echo "FAIL: tampered HEAD sanity check expected 0" >&2
+    exit 1
+fi
+
+# Trusted BASE launcher MUST run BASE's run-gate-tier.shs + gate_under_test.shs and fail non-zero.
+set +e
+sh "$LAUNCHER" --repo "$TMP" --base "$BASE_SHA" --ref "$HEAD_SHA" --tier local --jobs 1 --budget 20 >"$TMP/out.log" 2>"$TMP/err.log"
+rc=$?
+set -e
+
+if [ "$rc" -eq 0 ]; then
+    echo "FAIL (TRUST-01): trusted base launcher exited 0 despite failing BASE checker!" >&2
+    cat "$TMP/out.log" "$TMP/err.log" >&2
+    exit 1
+fi
+
+if ! grep -q "BASE trusted checker rejected candidate!" "$TMP/out.log" "$TMP/err.log"; then
+    echo "FAIL (TRUST-01): BASE checker message not observed (rc=$rc)" >&2
+    cat "$TMP/out.log" "$TMP/err.log" >&2
+    exit 1
+fi
+
+echo "PASS — TRUST-01: trusted BASE gate rejected tampered HEAD checker (rc=$rc)"
+
+# The real private-import scanner and planner path check need the same physical
+# candidate worktree. The fixture uses the CI shape: sparse materialization,
+# a checkout commit distinct from the PR endpoint, and a BASE manifest.
+physical="$TMP/physical"
+git init -q "$physical"
+git -C "$physical" config user.email test@example.com
+git -C "$physical" config user.name test
+mkdir -p "$physical/scripts/check/lib" "$physical/config/check" \
+    "$physical/src/app/cli" "$physical/src/lib/nogc_sync_mut/sffi" "$physical/src/excluded"
+cp "$REPO_ROOT/scripts/check/run-gate-tier.shs" \
+   "$REPO_ROOT/scripts/check/check-private-import-baseline.shs" "$physical/scripts/check/"
+for helper in gate-clock conflict-tree-range-batches bootstrap-planner-admission-bound; do
+    cp "$REPO_ROOT/scripts/check/lib/$helper.shs" "$physical/scripts/check/lib/"
+done
+cat > "$physical/config/check/must_check_gates.sdn" <<'EOF'
+must_check_gates |id, tier, push_blocking, kind, command, status, note|
+    push-private-import-baseline, local, true, tree, "sh scripts/check/check-private-import-baseline.shs", -, "real private-import scanner"
+    planner-path-control, local, true, tree, "sh scripts/check/planner-path-control.shs", -, "real planner canonical-file binding"
+EOF
+cat > "$physical/scripts/check/planner-path-control.shs" <<'EOF'
+#!/bin/sh
+set -eu
+root=$(pwd -P)
+. "$root/scripts/check/lib/bootstrap-planner-admission-bound.shs"
+[ "$(git rev-parse --show-toplevel)" = "$root" ]
+[ "$(git rev-parse HEAD)" = "$EXPECTED_CHECKOUT_SHA" ]
+[ "$(git ls-files -t src/excluded/omitted.spl)" = 'S src/excluded/omitted.spl' ]
+[ ! -e "$root/src/excluded/omitted.spl" ]
+planner="$root/src/app/cli/bootstrap_reason_planner.spl"
+bootstrap_planner_v2_canonical_file "$planner" >/dev/null ||
+    { echo 'planner source is not a canonical file' >&2; exit 1; }
+EOF
+sffi=src/lib/nogc_sync_mut/sffi/host.spl
+planner=src/app/cli/bootstrap_reason_planner.spl
+baseline=scripts/check/private_import_baseline.txt
+printf '# planner fixture\n' > "$physical/$planner"
+printf '# omitted fixture\n' > "$physical/src/excluded/omitted.spl"
+printf 'fn promoted():\n    1\nfn retained():\n    2\nfn extra():\n    3\n' > "$physical/$sffi"
+printf '%s|promoted\n%s|retained\n' "$sffi" "$sffi" > "$physical/$baseline"
+git -C "$physical" add .
+git -C "$physical" commit -qm 'base: trusted planner and ratchet owners'
+physical_base=$(git -C "$physical" rev-parse HEAD)
+
+sed 's/^fn promoted/pub fn promoted/' "$physical/$sffi" > "$TMP/promoted.spl"
+mv "$TMP/promoted.spl" "$physical/$sffi"
+printf '%s|retained\n' "$sffi" > "$physical/$baseline"
+git -C "$physical" add "$sffi" "$baseline"
+git -C "$physical" commit -qm 'head: promote function and prune its private allowance'
+physical_head=$(git -C "$physical" rev-parse HEAD)
+printf 'checkout projection\n' > "$physical/projection.txt"
+git -C "$physical" add projection.txt
+git -C "$physical" commit -qm 'checkout projection differs from the PR endpoint'
+EXPECTED_CHECKOUT_SHA=$(git -C "$physical" rev-parse HEAD)
+export EXPECTED_CHECKOUT_SHA
+git -C "$physical" sparse-checkout set scripts/check config/check src/app/cli src/lib/nogc_sync_mut/sffi
+
+run_physical() {
+    want=$1 message=$2
+    rc=0
+    sh "$LAUNCHER" --repo "$physical" --base "$physical_base" --ref "$physical_head" \
+        --tier local --jobs 1 --budget 20 > "$TMP/physical.log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$want" ] || ! grep -Fq "$message" "$TMP/physical.log"; then
+        printf 'FAIL: physical snapshot expected rc=%s and %s, got rc=%s\n' "$want" "$message" "$rc" >&2
+        cat "$TMP/physical.log" >&2
+        exit 1
+    fi
+}
+
+run_physical 0 '2 row(s) checked, 0 failed'
+printf '%s|extra\n' "$sffi" >> "$physical/$baseline"
+git -C "$physical" add "$baseline"
+run_physical 1 'baseline gained 1 line(s)'
+git -C "$physical" restore --source=HEAD --staged --worktree -- "$baseline"
+
+for source in "$planner" "$sffi"; do
+    cp "$physical/$source" "$TMP/outside.spl"
+    rm -- "$physical/$source"
+    ln -s "$TMP/outside.spl" "$physical/$source"
+    git -C "$physical" add "$source"
+    if [ "$source" = "$planner" ]; then
+        run_physical 1 'planner source is not a canonical file'
+    else
+        run_physical 1 'private-import source symlink escapes root'
+    fi
+    git -C "$physical" restore --source=HEAD --staged --worktree -- "$source"
+done
+echo 'PASS — physical sparse checkout kept candidate data, BASE gates, and source containment'

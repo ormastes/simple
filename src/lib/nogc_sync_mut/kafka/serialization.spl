@@ -1,0 +1,236 @@
+# Apache Kafka Serialization Module
+# Serialization and compression utilities
+
+import kafka.types
+use std.common.encoding.utf8.{utf8_decode_all, text_from_codepoints}
+use std.common.crypto.crc32.{crc32}
+
+# ============================================================================
+# Compression Utilities
+# ============================================================================
+
+fn compression_codec_to_string(codec: i64) -> text:
+    if codec == 0:
+        return "none"
+    if codec == 1:
+        return "gzip"
+    if codec == 2:
+        return "snappy"
+    if codec == 3:
+        return "lz4"
+    if codec == 4:
+        return "zstd"
+    "unknown"
+
+fn compression_codec_from_string(codec_name: text) -> i64:
+    if codec_name == "none":
+        return 0
+    if codec_name == "gzip":
+        return 1
+    if codec_name == "snappy":
+        return 2
+    if codec_name == "lz4":
+        return 3
+    if codec_name == "zstd":
+        return 4
+    0
+
+fn is_valid_compression_codec(codec: i64) -> bool:
+    var valid = codec == 0
+    if codec == 1:
+        valid = true
+    if codec == 2:
+        valid = true
+    if codec == 3:
+        valid = true
+    if codec == 4:
+        valid = true
+    valid
+
+# ============================================================================
+# Varint Encoding Utilities
+# ============================================================================
+
+# Encode unsigned varint (used in Kafka protocol)
+#
+# `list`-typed params/returns retyped to `[i64]` throughout this file (byte
+# values 0-255): a bare `: list` parameter/return corrupts indexed element
+# reads under the default engine (JIT/native codegen) -- `list` resolves to
+# `HirType::Array { element: ANY }`, so the compiler has no static evidence
+# the elements are integers and skips the UnboxInt decode that a concrete
+# `[i64]` type gets; the read returns the raw tag-boxed word (e.g. 5 reads
+# back as 40 = 5<<3). Root-caused via a MIR dump: `[i64]` reads emit
+# `Call rt_array_get` -> `UnboxInt` -> use; `list` reads emit
+# `Call rt_array_get` -> use directly, no UnboxInt. See
+# doc/08_tracking/bug/untyped_list_element_read_seed_rootcause_2026-07-30.md.
+# Interpreter is unaffected (dynamic per-value tag dispatch).
+fn encode_varint_unsigned(value: i64) -> [i64]:
+    var result: [i64] = []
+    var remaining = value
+    var continue_encoding = true
+
+    if remaining == 0:
+        return [0]
+
+    # Encode 7 bits at a time
+    while continue_encoding:
+        var byte_val = remaining % 128
+        remaining = remaining / 128
+
+        if remaining > 0:
+            byte_val = byte_val + 128
+
+        result.push(byte_val)
+
+        if remaining == 0:
+            continue_encoding = false
+
+    result
+
+# Decode unsigned varint
+fn decode_varint_unsigned(bytes: [i64]) -> i64:
+    var result = 0
+    var shift = 0
+    var idx = 0
+    var byte_count = 0
+
+    # Safety: limit to 10 bytes maximum
+    while byte_count < 10:
+        if idx >= bytes.len():
+            return result
+
+        var byte_val = bytes[idx]
+        var value_bits = byte_val % 128
+        result = result + (value_bits * (2 ** shift))
+
+        idx = idx + 1
+        byte_count = byte_count + 1
+        shift = shift + 7
+
+        # Check if this is the last byte
+        if byte_val < 128:
+            return result
+
+    result
+
+# Encode signed varint using zigzag encoding
+fn encode_varint_signed(value: i64) -> [i64]:
+    var zigzag = 0
+    if value >= 0:
+        zigzag = value * 2
+    if value < 0:
+        zigzag = (value * -2) - 1
+    encode_varint_unsigned(zigzag)
+
+# Decode signed varint using zigzag encoding
+fn decode_varint_signed(bytes: [i64]) -> i64:
+    var zigzag = decode_varint_unsigned(bytes)
+    var is_negative = (zigzag % 2) == 1
+
+    if is_negative:
+        return (zigzag + 1) / -2
+
+    zigzag / 2
+
+# ============================================================================
+# CRC32 Calculation
+# ============================================================================
+
+# Kafka message CRC: standard CRC-32 over the UTF-8 BYTES on the wire (a
+# broker computes it over bytes, not codepoints). One shared implementation:
+# std.common.crypto.crc32.
+fn crc32_calculate(data: text) -> i64:
+    crc32(data.bytes()).to_i64()
+
+fn crc32_verify(data: text, expected_crc: i64) -> bool:
+    var calculated = crc32_calculate(data)
+    calculated == expected_crc
+
+# ============================================================================
+# Serialization Utilities
+# ============================================================================
+
+# Convert i64 to 4-byte representation (big-endian)
+fn int32_to_bytes(value: i64) -> [i64]:
+    var byte0 = (value / 16777216) % 256
+    var byte1 = (value / 65536) % 256
+    var byte2 = (value / 256) % 256
+    var byte3 = value % 256
+    [byte0, byte1, byte2, byte3]
+
+# Convert i64 to 8-byte representation (big-endian)
+fn int64_to_bytes(value: i64) -> [i64]:
+    var upper = value / 4294967296
+    var lower = value % 4294967296
+    var bytes_upper = int32_to_bytes(upper)
+    var bytes_lower = int32_to_bytes(lower)
+    bytes_upper + bytes_lower
+
+# Convert 4 bytes to i64 (big-endian)
+fn bytes_to_int32(bytes: [i64]) -> i64:
+    if bytes.len() < 4:
+        return 0
+    var result = bytes[0] * 16777216
+    result = result + (bytes[1] * 65536)
+    result = result + (bytes[2] * 256)
+    result = result + bytes[3]
+    result
+
+# Convert 8 bytes to i64 (big-endian)
+fn bytes_to_int64(bytes: [i64]) -> i64:
+    if bytes.len() < 8:
+        return 0
+    var upper_bytes: [i64] = [bytes[0], bytes[1], bytes[2], bytes[3]]
+    var lower_bytes: [i64] = [bytes[4], bytes[5], bytes[6], bytes[7]]
+    var upper = bytes_to_int32(upper_bytes)
+    var lower = bytes_to_int32(lower_bytes)
+    (upper * 4294967296) + lower
+
+# Serialize text with length prefix
+fn serialize_string(value: text) -> [i64]:
+    # Byte-indexed via .bytes(), not character count `.len()`: the 4-byte
+    # wire length prefix is a UTF-8 BYTE count.
+    var value_bytes = value.bytes()
+    var length = value_bytes.len()
+    var length_bytes: [i64] = int32_to_bytes(length)
+    var result: [i64] = length_bytes
+    var idx = 0
+
+    while idx < length:
+        result.push(value_bytes[idx])
+        idx = idx + 1
+
+    result
+
+# Deserialize text with length prefix
+fn deserialize_string(bytes: [i64], offset: i64) -> text:
+    if offset < 0:
+        return ""
+    if offset + 4 > bytes.len():
+        return ""
+
+    var length_bytes: [i64] = [bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]
+    var length = bytes_to_int32(length_bytes)
+
+    if length <= 0:
+        return ""
+
+    if offset + 4 + length > bytes.len():
+        return ""
+
+    # Collect the raw wire bytes and UTF-8-decode them as a whole, not
+    # `byte_val.chr()` per byte -- see mqtt_decode_string's fix note
+    # (src/lib/*/mqtt/packet.spl) for the full explanation: .chr() treats
+    # each raw byte as its own codepoint, which is only correct for ASCII
+    # bytes and reconstructs mojibake for any multi-byte UTF-8 content.
+    var raw_bytes: [i64] = []
+    var idx = 0
+
+    while idx < length:
+        raw_bytes.push(bytes[offset + 4 + idx])
+        idx = idx + 1
+
+    text_from_codepoints(utf8_decode_all(raw_bytes))
+
+# ============================================================================
+# Utility Functions

@@ -1,0 +1,29 @@
+use std.spec.*
+use std.io_runtime.{file_hash_sha256_or_empty, host_os}
+use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.spec.trace_events.{trace_worker_case_facts_v1}
+use std.common.traceability.case_events.{TraceCaseEvent, encode_trace_case_event, collect_trace_event_documents, decode_trace_case_events}
+
+describe "Trace worker executable identity":
+    it "round trips the running worker digest and keeps it across case outcomes":
+        val executable = self_exe_path().unwrap()
+        val expected = file_hash_sha256_or_empty(executable)
+        expect(expected.len()).to_equal(64)
+        val started = trace_worker_case_facts_v1("")
+        val event = TraceCaseEvent(case_name: "probe", phase: "started", outcome: "not_finished", facts: Some(started))
+        val wire = collect_trace_event_documents(encode_trace_case_event(event) + "\n")
+        val events = decode_trace_case_events(wire).unwrap()
+        expect(events[0].facts.unwrap().binary_digest.unwrap().value).to_equal(expected)
+        val failed = trace_worker_case_facts_v1("failure")
+        expect(failed.binary_digest.unwrap().value).to_equal(expected)
+        expect(failed.failure.unwrap().value).to_equal("failure")
+
+    it "uses the running image architecture for trace host metadata":
+        val first = trace_worker_case_facts_v1("")
+        val last = trace_worker_case_facts_v1("failure")
+        expect(last.host).to_equal(first.host)
+        if val arch = compiled_host_arch_v1():
+            expect(first.host.unwrap().value).to_equal(arch + "-" + host_os())
+        else:
+            expect(first.host.?).to_equal(false)

@@ -1,0 +1,99 @@
+# @tag: unit, compiler, driver, hir_shard
+#
+# Prevention spec for BUG-HIR-STAGE-HANDOFF-ROW-COST-20261209:
+# 1. Small modules (< DRIVER_HIR_SHARD_STAGE_MIN_BYTES_V1) stay in the lowering
+#    scope so they pay zero hand-off I/O or second-scope cost.
+# 2. Staged hand-offs route through raw text C-ABI I/O (file_write_raw_text /
+#    file_read_raw_text_nullable), never FileTextSession's boxed [u8] UTF-8
+#    codec (file_write / file_read_nullable).
+# 3. Large payloads above the threshold round-trip byte-for-byte and leave no
+#    hand-off file behind.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write_raw_text, file_read_raw_text_nullable, file_delete, process_run, getpid}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_hir_shard_stage_v1.{
+    DriverHirShardStageV1,
+    DRIVER_HIR_SHARD_STAGE_MIN_BYTES_V1,
+    driver_hir_shard_stage_should_stage_v1,
+    driver_hir_shard_stage_path_v1,
+    driver_hir_shard_stage_write_v1,
+    driver_hir_shard_stage_take_v1}
+
+fn _tmp_dir(tag: text) -> text:
+    val dir = "/tmp/hir_shard_stage_cost_{tag}_{getpid()}"
+    val (_, _, rc) = process_run("mkdir", ["-p", dir])
+    expect(rc).to_equal(0)
+    dir
+
+fn _rm(dir: text):
+    val _ = process_run("rm", ["-rf", dir])
+
+fn _large_blob(min_bytes: i64) -> text:
+    val line = "I 0 1 2 3 4 5 6 7 8 9 abcdefghijklmnopqrstuvwxyz0123456789ABCDEF\n"
+    var lines: [text] = ["spl-hir-codec-v9\nM name=app.large\n"]
+    var total: i64 = lines[0].byte_len()
+    val line_bytes = line.byte_len()
+    while total < min_bytes:
+        lines.push(line)
+        total = total + line_bytes
+    lines.join("")
+
+describe "driver_hir_shard_stage_should_stage_v1":
+    it "skips staging for small modules below threshold":
+        expect(driver_hir_shard_stage_should_stage_v1(-1)).to_equal(false)
+        expect(driver_hir_shard_stage_should_stage_v1(0)).to_equal(false)
+        expect(driver_hir_shard_stage_should_stage_v1(1024)).to_equal(false)
+        expect(driver_hir_shard_stage_should_stage_v1(DRIVER_HIR_SHARD_STAGE_MIN_BYTES_V1 - 1)).to_equal(false)
+
+    it "stages modules at or above the threshold":
+        expect(driver_hir_shard_stage_should_stage_v1(DRIVER_HIR_SHARD_STAGE_MIN_BYTES_V1)).to_equal(true)
+        expect(driver_hir_shard_stage_should_stage_v1(DRIVER_HIR_SHARD_STAGE_MIN_BYTES_V1 + 1024)).to_equal(true)
+        expect(driver_hir_shard_stage_should_stage_v1(1300000)).to_equal(true)
+
+describe "HIR stage hand-off fast I/O path":
+    it "round-trips a payload above the staging threshold byte-for-byte":
+        val dir = _tmp_dir("large")
+        val blob = _large_blob(DRIVER_HIR_SHARD_STAGE_MIN_BYTES_V1 + 4096)
+        expect(driver_hir_shard_stage_should_stage_v1(blob.byte_len())).to_equal(true)
+        val key = sha256_text("tx-key")
+        val digest = sha256_text(blob)
+        val stage = DriverHirShardStageV1(
+            source_path: "/src/large_mod.spl",
+            cache_key: key,
+            parser_record: "bodyful:" + sha256_text("binding"),
+            parser_binding: sha256_text("binding"),
+            module_name: "app.large",
+            module_path: "/src/large_mod.spl",
+            digest: digest,
+            blob: blob)
+        expect(driver_hir_shard_stage_write_v1(dir, stage)).to_equal(true)
+        val stage_path = driver_hir_shard_stage_path_v1(dir, "/src/large_mod.spl")
+        expect(file_exists(stage_path)).to_equal(true)
+        val back = driver_hir_shard_stage_take_v1(dir, "/src/large_mod.spl", key)
+        expect(back.is_some()).to_equal(true)
+        val got = back.unwrap()
+        expect(got.blob.byte_len()).to_equal(blob.byte_len())
+        expect(sha256_text(got.blob)).to_equal(digest)
+        expect(file_exists(stage_path)).to_equal(false)
+        _rm(dir)
+
+    it "file_write_raw_text and file_read_raw_text_nullable handle missing and present files":
+        val dir = _tmp_dir("raw")
+        val p = dir + "/sample.hirstage"
+        expect(file_read_raw_text_nullable(p).is_none()).to_equal(true)
+        val payload = "hirstage-v2\nline1\nline2\n"
+        expect(file_write_raw_text(p, payload)).to_equal(true)
+        val read_back = file_read_raw_text_nullable(p)
+        expect(read_back.is_some()).to_equal(true)
+        expect(read_back.unwrap()).to_equal(payload)
+        expect(file_delete(p)).to_equal(true)
+        expect(file_read_raw_text_nullable(p).is_none()).to_equal(true)
+        _rm(dir)
+
+    it "keeps driver_hir_shard_stage_v1 off boxed FileTextSession codec and gates lowering":
+        val stage_src = file_read_raw_text_nullable("src/compiler/80.driver/driver_hir_shard_stage_v1.spl") ?? ""
+        expect(stage_src.contains("file_write_raw_text")).to_equal(true)
+        expect(stage_src.contains("file_read_raw_text_nullable")).to_equal(true)
+        expect(stage_src.contains("file_read_nullable")).to_equal(false)
+        val lowering_src = file_read_raw_text_nullable("src/compiler/80.driver/driver_hir_pipeline_lowering.spl") ?? ""
+        expect(lowering_src.contains("driver_hir_shard_stage_should_stage_v1")).to_equal(true)

@@ -1,0 +1,146 @@
+"""
+## Purpose and audience
+Purpose: Prove CUTLASS AOT SM121 operator matching (TL3-A / PL4) and CuTe / cuBLAS
+Tile AOT descriptor admission (PL5) match qualified plain/ReLU f16->f32 receipts
+and reject unsupported dtypes, shapes, targets, and split-K cleanly.
+Audience: STile compiler and AOT backend engineers.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.common.processing.backend_provider_admission.{BackendProviderDescriptor}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.processing.provider_descriptor.{
+    processing_provider_descriptor_path, processing_admit_provider_descriptor_v1
+}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.backend.processing.cutlass_operator_adapter.{
+    CUTLASS_AOT_PROVIDER_GROUP,
+    CUTLASS_PLAIN_ARTIFACT_NAME, CUTLASS_PLAIN_ARTIFACT_SHA256,
+    CUTLASS_PLAIN_INSPECT_SYMBOL, CUTLASS_PLAIN_SUBMIT_SYMBOL,
+    CUTLASS_RELU_ARTIFACT_NAME, CUTLASS_RELU_ARTIFACT_SHA256,
+    CUTLASS_RELU_INSPECT_SYMBOL, CUTLASS_RELU_SUBMIT_SYMBOL,
+    CutlassOperatorRequest,
+    cutlass_default_request, cutlass_required_capabilities,
+    cutlass_match_operator, cutlass_match_gemm_ir, cutlass_match_with_admission
+}
+use compiler.backend.processing.cute_adapter.{
+    CUTE_AOT_PROVIDER_GROUP, CUBLAS_TILE_AOT_PROVIDER_GROUP,
+    cute_aot_required_capabilities, cublas_tile_aot_required_capabilities,
+    cute_aot_match_gemm, cute_aot_match_admitted
+}
+
+val LINUX = "x86_64-unknown-linux-gnu"
+val AARCH64 = "aarch64-unknown-linux-gnu"
+val WINDOWS = "x86_64-pc-windows-gnu"
+
+fn _f16_view(rows: i64, cols: i64) -> ProcessingTileF16View:
+    var vals: [u16] = []
+    var i: i64 = 0
+    while i < rows * cols:
+        vals.push(0x3c00u16)
+        i = i + 1
+    ProcessingTileF16View(values: vals, rows: rows, cols: cols, offset: 0, row_stride: cols, column_stride: 1)
+
+fn _gemm_ir(m: i64, n: i64, k: i64, relu: bool) -> ProcessingTileGemmIr:
+    ProcessingTileGemmIr(
+        left: _f16_view(m, k),
+        right: _f16_view(k, n),
+        tile_rows: 64,
+        tile_cols: 64,
+        inner_step: 32,
+        relu: relu
+    )
+
+describe "CUTLASS AOT SM121 operator matcher (TL3-A / PL4)":
+    it "matches plain f16->f32 GEMM to the plain SM121 SFFI receipt image":
+        val ir = _gemm_ir(3, 8, 8, false)
+        val m = cutlass_match_gemm_ir(ir).unwrap()
+        expect(m.matched).to_equal(true)
+        expect(m.artifact_name).to_equal(CUTLASS_PLAIN_ARTIFACT_NAME)
+        expect(m.artifact_sha256).to_equal(CUTLASS_PLAIN_ARTIFACT_SHA256)
+        expect(m.inspect_symbol).to_equal(CUTLASS_PLAIN_INSPECT_SYMBOL)
+        expect(m.submit_symbol).to_equal(CUTLASS_PLAIN_SUBMIT_SYMBOL)
+        expect(m.relu).to_equal(false)
+        expect(m.workspace_bytes).to_equal(0)
+        expect(m.threadblock_shape).to_equal([64, 64, 32])
+        expect(m.warp_shape).to_equal([8, 64, 32])
+        expect(m.stages).to_equal(2)
+
+    it "matches ReLU f16->f32 GEMM to the ReLU SM121 SFFI receipt image":
+        val ir = _gemm_ir(5, 3, 7, true)
+        val m = cutlass_match_gemm_ir(ir).unwrap()
+        expect(m.matched).to_equal(true)
+        expect(m.artifact_name).to_equal(CUTLASS_RELU_ARTIFACT_NAME)
+        expect(m.artifact_sha256).to_equal(CUTLASS_RELU_ARTIFACT_SHA256)
+        expect(m.inspect_symbol).to_equal(CUTLASS_RELU_INSPECT_SYMBOL)
+        expect(m.submit_symbol).to_equal(CUTLASS_RELU_SUBMIT_SYMBOL)
+        expect(m.relu).to_equal(true)
+        expect(m.m).to_equal(5)
+        expect(m.n).to_equal(3)
+        expect(m.k).to_equal(7)
+
+    it "rejects unsupported dtypes, target arch, split-K, and zero extents cleanly":
+        val ir = _gemm_ir(4, 4, 4, false)
+        val bad_in = CutlassOperatorRequest(ir, "f32", "f32", "f32", "sm_121", false)
+        expect(cutlass_match_operator(bad_in).unwrap_err()).to_contain("unsupported-dtype")
+
+        val bad_out = CutlassOperatorRequest(ir, "f16", "f32", "f16", "sm_121", false)
+        expect(cutlass_match_operator(bad_out).unwrap_err()).to_contain("unsupported-dtype")
+
+        val bad_arch = CutlassOperatorRequest(ir, "f16", "f32", "f32", "sm_80", false)
+        expect(cutlass_match_operator(bad_arch).unwrap_err()).to_contain("unsupported-target-arch")
+
+        val bad_splitk = CutlassOperatorRequest(ir, "f16", "f32", "f32", "sm_121", true)
+        expect(cutlass_match_operator(bad_splitk).unwrap_err()).to_contain("unsupported-split-k")
+
+        val empty_k = _gemm_ir(4, 4, 0, false)
+        expect(cutlass_match_gemm_ir(empty_k).unwrap_err()).to_contain("empty-gemm-extent")
+
+    it "admits shipped config/providers/tile_cutlass_aot*.sdn via PL0 and blocks missing caps":
+        val req_caps = cutlass_required_capabilities()
+        val arm_src = file_read(processing_provider_descriptor_path("tile_cutlass_aot", AARCH64))
+        val arm_desc = processing_admit_provider_descriptor_v1(CUTLASS_AOT_PROVIDER_GROUP, arm_src, AARCH64, req_caps).unwrap()
+        val linux_src = file_read(processing_provider_descriptor_path("tile_cutlass_aot", LINUX))
+        val linux_desc = processing_admit_provider_descriptor_v1(CUTLASS_AOT_PROVIDER_GROUP, linux_src, LINUX, req_caps).unwrap()
+        val win_src = file_read(processing_provider_descriptor_path("tile_cutlass_aot", WINDOWS))
+        val win_desc = processing_admit_provider_descriptor_v1(CUTLASS_AOT_PROVIDER_GROUP, win_src, WINDOWS, req_caps).unwrap()
+        expect(win_desc.host_triple).to_equal(WINDOWS)
+        expect(linux_desc.capabilities.contains("tile.hw.sm121")).to_equal(true)
+
+        val req = cutlass_default_request(_gemm_ir(3, 8, 8, true))
+        val ok = cutlass_match_with_admission(req, arm_desc, 1, AARCH64).unwrap()
+        expect(ok.artifact_name).to_equal(CUTLASS_RELU_ARTIFACT_NAME)
+
+        val missing_sm121 = BackendProviderDescriptor(
+            group: CUTLASS_AOT_PROVIDER_GROUP,
+            abi_version: 1,
+            host_triple: AARCH64,
+            capabilities: ["object_emit", "tile.op.gemm", "tile.dtype.f16f32", "tile.layout.row_major", "tile.route.cutlass_aot"]
+        )
+        val refused = cutlass_match_with_admission(req, missing_sm121, 1, AARCH64)
+        expect(refused.unwrap_err()).to_contain("SPL-PROVIDER-ABI-001: backend-admission: missing-capability")
+
+describe "CuTe AOT & cuBLAS Tile AOT descriptors (PL5)":
+    it "matches fixed 5x3x1 CuTe AOT, rejects non-5x3x1 shapes, and admits PL5 descriptors":
+        val cute_ir = _gemm_ir(5, 3, 1, true)
+        val arm_src = file_read(processing_provider_descriptor_path("tile_cute_aot", AARCH64))
+        val arm_desc = processing_admit_provider_descriptor_v1(
+            CUTE_AOT_PROVIDER_GROUP, arm_src, AARCH64, cute_aot_required_capabilities()
+        ).unwrap()
+        val matched = cute_aot_match_admitted(cute_ir, "f16", "f32", arm_desc, 1, AARCH64).unwrap()
+        expect(matched.submit_symbol).to_equal("rt_tile_aot_gemm_relu_submit_v1")
+        expect(matched.threads_per_block).to_equal(128)
+
+        val wrong_shape = _gemm_ir(4, 4, 4, false)
+        expect(cute_aot_match_gemm(wrong_shape, "f16", "f32").unwrap_err()).to_contain("unsupported-fixed-shape")
+
+        val cublas_src = file_read(processing_provider_descriptor_path("tile_cublas_tile_aot", LINUX))
+        val cublas_desc = processing_admit_provider_descriptor_v1(
+            CUBLAS_TILE_AOT_PROVIDER_GROUP, cublas_src, LINUX, cublas_tile_aot_required_capabilities()
+        ).unwrap()
+        expect(cublas_desc.capabilities.contains("tile.route.cublas_tile_aot")).to_equal(true)
+        val cublas_win = file_read(processing_provider_descriptor_path("tile_cublas_tile_aot", WINDOWS))
+        expect(processing_admit_provider_descriptor_v1(
+            CUBLAS_TILE_AOT_PROVIDER_GROUP, cublas_win, WINDOWS, cublas_tile_aot_required_capabilities()
+        ).is_ok()).to_equal(true)

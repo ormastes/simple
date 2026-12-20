@@ -1,0 +1,543 @@
+# Resident counterpart of the archived default binder's global-storage step.
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirSymbol, HirType, HirTypeKind, SymbolId, SymbolKind, SymbolTable}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
+use compiler.hir.hir_definitions.{HirCallArg, HirConst, HirExpr, HirExprKind, HirParam}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_data.{bootstrap_fn_param_default_owner,
+    bootstrap_default_provider_symbols, bootstrap_default_provider_globals,
+    mir_resident_default_has_provider_ref_v1}
+use compiler.mir.mir_types.{MirStatic}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.provider_globals.*
+
+impl MirLowering:
+    me resident_default_has_provider_ref_v1(expression: HirExpr) -> bool:
+        mir_resident_default_has_provider_ref_v1(expression)
+
+    me bind_resident_default_global_symbol_v1(callee: text, owner: text, symbols: SymbolTable,
+            source: HirSymbol, expression: HirExpr) -> HirExpr:
+        val global_owner = mir_layout_canonical_module_name(source.defining_module ?? owner)
+        val optional_globals = bootstrap_default_provider_globals(global_owner)
+        val optional_global_symbols = bootstrap_default_provider_symbols(global_owner)
+        if optional_globals == None or optional_global_symbols == None:
+            self.error_fatal("parameter default lacks resident global declarations: {global_owner}", Some(expression.span))
+            var rejected = expression
+            rejected.kind = HirExprKind.Error
+            return rejected
+        val globals: [HirConst] = optional_globals.unwrap()
+        val global_symbols: SymbolTable = optional_global_symbols.unwrap()
+        var selected: [HirConst] = []
+        for raw_global in globals:
+            val global: HirConst = raw_global
+            if global.name == source.name:
+                selected.push(global)
+        if selected.len() != 1:
+            self.error_fatal("parameter default requires one resident global declaration: {global_owner}::{source.name}", Some(expression.span))
+            var rejected = expression
+            rejected.kind = HirExprKind.Error
+            return rejected
+        val declaration: HirConst = selected[0]
+        val storage_name = mir_global_storage_name(global_owner, declaration.name)
+        var target = SymbolId(id: -1)
+        for raw_static in self.global_statics_by_id.values():
+            val static_: MirStatic = raw_static
+            if static_.name == storage_name:
+                target = static_.symbol
+        if target.id < 0:
+            val decl_kind: HirTypeKind = declaration.type_.kind
+            val decl_type: HirType = HirType(kind: decl_kind, span: declaration.span)
+            val type_ = self.relocate_provider_type(decl_type, global_symbols)
+            val allocation_name = "__mir_default_global_{self.symbols.next_symbol_id}"
+            target = self.symbols.define_with_binding(allocation_name, source.kind,
+                Some(type_), source.span, source.visibility, source.is_mutable,
+                Some(global_owner), false)
+            self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "resident_global_writes", allocation_name, target.id)
+            val key = mir_global_declaration_key(global_owner, declaration.name)
+            val demands: Dict<text, [i64]> = {key: [target.id]}
+            # Delegate folding, storage naming, visibility and module-init
+            # guards to the same real owner used by ordinary global imports.
+            val found = self.register_provider_global_bindings(global_owner,
+                global_symbols, globals, demands, {}, {})
+            if not found.has(key):
+                self.error_fatal("parameter default resident global could not be bound: {key}", Some(expression.span))
+                var rejected = expression
+                rejected.kind = HirExprKind.Error
+                return rejected
+        var remapped = expression
+        remapped.kind = HirExprKind.NamedVar(target,
+            self.symbols.symbol_display_name(target, source.name))
+        if expression.has_type_ and expression.type_ != None:
+            val expr_kind_ty: HirTypeKind = expression.type_.kind
+            val expr_type = HirType(kind: expr_kind_ty, span: expression.span)
+            remapped.type_ = self.relocate_provider_type(expr_type, symbols)
+        remapped
+
+    me bind_resident_default_expr_v1(callee: text, owner: text, symbols: SymbolTable, expression: HirExpr) -> HirExpr:
+        self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, expression, {})
+
+    me bind_resident_default_expr_with_params_v1(callee: text, owner: text, symbols: SymbolTable, expression: HirExpr, param_remap: Dict<i64, i64>) -> HirExpr:
+        var out = expression
+        if expression.has_type_ and expression.type_ != None:
+            val expr_ty_kind: HirTypeKind = expression.type_.kind
+            val expr_ty = HirType(kind: expr_ty_kind, span: expression.span)
+            out.type_ = self.relocate_provider_type(expr_ty, symbols)
+        val kind: HirExprKind = expression.kind
+        match kind:
+            case HirExprKind.Var(source_id):
+                if param_remap.has(source_id.id):
+                    out.kind = HirExprKind.Var(SymbolId(id: param_remap[source_id.id]))
+                    return out
+                if not symbols.symbols.has(source_id.id):
+                    self.error_fatal("parameter default lacks its resident provider symbol: {callee}", Some(expression.span))
+                    out.kind = HirExprKind.Error
+                    return out
+                val source: HirSymbol = symbols.symbols[source_id.id]
+                if source.kind == SymbolKind.Const or source.kind == SymbolKind.Variable:
+                    return self.bind_resident_default_global_symbol_v1(callee, owner, symbols, source, out)
+                val relocated = self.relocate_provider_default(expression, symbols, {})
+                match relocated.kind:
+                    case HirExprKind.Error:
+                        self.error_fatal("parameter default expression could not be relocated: {callee}", Some(expression.span))
+                    case _: ()
+                return relocated
+            case HirExprKind.NamedVar(source_id, name):
+                if param_remap.has(source_id.id):
+                    val mapped_id = SymbolId(id: param_remap[source_id.id])
+                    out.kind = HirExprKind.NamedVar(mapped_id, self.symbols.symbol_display_name(mapped_id, name))
+                    return out
+                if source_id.id < 0 and (name == "None" or name == "Some" or name == "Ok" or name == "Err"):
+                    return out
+                if not symbols.symbols.has(source_id.id):
+                    self.error_fatal("parameter default lacks its resident provider symbol: {callee}", Some(expression.span))
+                    out.kind = HirExprKind.Error
+                    return out
+                val source: HirSymbol = symbols.symbols[source_id.id]
+                if source.kind == SymbolKind.Const or source.kind == SymbolKind.Variable:
+                    return self.bind_resident_default_global_symbol_v1(callee, owner, symbols, source, out)
+                val relocated = self.relocate_provider_default(expression, symbols, {})
+                match relocated.kind:
+                    case HirExprKind.Error:
+                        self.error_fatal("parameter default expression could not be relocated: {callee}", Some(expression.span))
+                    case _: ()
+                return relocated
+            case HirExprKind.Binary(op, left, right):
+                val left_expr: HirExpr = left
+                val right_expr: HirExpr = right
+                val next_left = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, left_expr, param_remap)
+                match next_left.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                val next_right = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, right_expr, param_remap)
+                match next_right.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                out.kind = HirExprKind.Binary(op, next_left, next_right)
+                return out
+            case HirExprKind.Unary(op, operand):
+                val operand_expr: HirExpr = operand
+                val next_operand = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, operand_expr, param_remap)
+                match next_operand.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                out.kind = HirExprKind.Unary(op, next_operand)
+                return out
+            case HirExprKind.Cast(inner, target):
+                val inner_expr: HirExpr = inner
+                val target_ty: HirType = target
+                val next_inner = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, inner_expr, param_remap)
+                match next_inner.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                val target_kind: HirTypeKind = target_ty.kind
+                val next_target = self.relocate_provider_type(HirType(kind: target_kind, span: expression.span), symbols)
+                out.kind = HirExprKind.Cast(next_inner, next_target)
+                return out
+            case HirExprKind.As(inner, target):
+                val inner_expr: HirExpr = inner
+                val target_ty: HirType = target
+                val next_inner = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, inner_expr, param_remap)
+                match next_inner.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                val target_kind: HirTypeKind = target_ty.kind
+                val next_target = self.relocate_provider_type(HirType(kind: target_kind, span: expression.span), symbols)
+                out.kind = HirExprKind.As(next_inner, next_target)
+                return out
+            case HirExprKind.NullCoalesce(left, right):
+                val left_expr: HirExpr = left
+                val right_expr: HirExpr = right
+                val next_left = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, left_expr, param_remap)
+                match next_left.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                val next_right = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, right_expr, param_remap)
+                match next_right.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                out.kind = HirExprKind.NullCoalesce(next_left, next_right)
+                return out
+            case HirExprKind.ExistsCheck(base):
+                val base_expr: HirExpr = base
+                val next_base = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, base_expr, param_remap)
+                match next_base.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                out.kind = HirExprKind.ExistsCheck(next_base)
+                return out
+            case HirExprKind.Unwrap(base):
+                val base_expr: HirExpr = base
+                val next_base = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, base_expr, param_remap)
+                match next_base.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                out.kind = HirExprKind.Unwrap(next_base)
+                return out
+            case HirExprKind.Field(base, field, _):
+                val base_expr: HirExpr = base
+                val next_base = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, base_expr, param_remap)
+                match next_base.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                out.kind = HirExprKind.Field(next_base, field, None)
+                return out
+            case HirExprKind.OptionalChain(base, field):
+                val base_expr: HirExpr = base
+                val next_base = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, base_expr, param_remap)
+                match next_base.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                out.kind = HirExprKind.OptionalChain(next_base, field)
+                return out
+            case HirExprKind.TupleLit(elements):
+                var next_elems: [HirExpr] = []
+                for raw_elem in elements:
+                    val cur_elem: HirExpr = raw_elem
+                    val next_elem = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, cur_elem, param_remap)
+                    match next_elem.kind:
+                        case HirExprKind.Error:
+                            out.kind = HirExprKind.Error
+                            return out
+                        case _: ()
+                    next_elems.push(next_elem)
+                out.kind = HirExprKind.TupleLit(next_elems)
+                return out
+            case HirExprKind.Call(call_callee, args, type_args):
+                val callee_expr: HirExpr = call_callee
+                val relocated_callee = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, callee_expr, param_remap)
+                match relocated_callee.kind:
+                    case HirExprKind.Error:
+                        out.kind = HirExprKind.Error
+                        return out
+                    case _: ()
+                var relocated_args: [HirCallArg] = []
+                for raw_arg in args:
+                    val cur_arg: HirCallArg = raw_arg
+                    var next_arg = cur_arg
+                    next_arg.value = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, cur_arg.value, param_remap)
+                    match next_arg.value.kind:
+                        case HirExprKind.Error:
+                            out.kind = HirExprKind.Error
+                            return out
+                        case _: ()
+                    relocated_args = relocated_args.push(next_arg)
+                out.kind = HirExprKind.Call(relocated_callee, relocated_args, self.relocate_provider_types(type_args, symbols))
+                return out
+            case HirExprKind.StructLit(ty, fields):
+                val ty_kind: HirTypeKind = ty.kind
+                val bare_ty = HirType(kind: ty_kind, span: expression.span)
+                val relocated_ty = self.relocate_provider_type(bare_ty, symbols)
+                var relocated_fields: [(text, HirExpr)] = []
+                for raw_field in fields:
+                    val cur_field: (text, HirExpr) = raw_field
+                    val relocated_val = self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, cur_field.1, param_remap)
+                    match relocated_val.kind:
+                        case HirExprKind.Error:
+                            out.kind = HirExprKind.Error
+                            return out
+                        case _: ()
+                    relocated_fields = relocated_fields.push((cur_field.0, relocated_val))
+                out.kind = HirExprKind.StructLit(relocated_ty, relocated_fields)
+                return out
+            case HirExprKind.Error:
+                return out
+            case _:
+                val relocated = self.relocate_provider_default(expression, symbols, {})
+                match relocated.kind:
+                    case HirExprKind.Error:
+                        self.error_fatal("parameter default expression could not be relocated: {callee}", Some(expression.span))
+                    case _: ()
+                return relocated
+
+    fn mir_default_symbol_is_builtin_none_v1(symbols: SymbolTable, source_id: SymbolId) -> bool:
+        """True when `source_id` is, in `symbols`, exactly what HIR lowering
+        defines for a bare `None`: a Function symbol named `None` owned by no
+        module. A module-owned or non-Function `None` is somebody's declaration."""
+        if not symbols.symbols.has(source_id.id):
+            return false
+        val source: HirSymbol = symbols.symbols[source_id.id]
+        source.kind == SymbolKind.Function and source.name == "None" and (source.defining_module ?? "") == ""
+
+    me _mir_default_matches_earlier_param_v1(callee: text, source_id: SymbolId, expr_name: text, has_expr_name: bool, earlier_params: [HirParam]) -> bool:
+        if source_id.id < 0:
+            return false
+        var matched = false
+        for raw_param in earlier_params:
+            val param: HirParam = raw_param
+            if param.symbol.id == source_id.id:
+                if not has_expr_name or param.name == expr_name:
+                    matched = true
+                    break
+        if not matched:
+            return false
+        val owner = bootstrap_fn_param_default_owner(callee)
+        val canon_current = mir_layout_canonical_module_name(self.current_module_id)
+        if owner == "" or owner == canon_current:
+            if self.symbols.symbols.has(source_id.id):
+                val sym: HirSymbol = self.symbols.symbols[source_id.id]
+                match sym.kind:
+                    case SymbolKind.Parameter | SymbolKind.Variable: ()
+                    case _: return false
+                if has_expr_name and sym.name != expr_name:
+                    return false
+        elif val provider_symbols = bootstrap_default_provider_symbols(owner):
+            if provider_symbols.symbols.has(source_id.id):
+                val sym: HirSymbol = provider_symbols.symbols[source_id.id]
+                match sym.kind:
+                    case SymbolKind.Parameter | SymbolKind.Variable: ()
+                    case _: return false
+                if has_expr_name and sym.name != expr_name:
+                    return false
+        true
+
+    me mir_named_default_is_admitted_with_earlier_v1(callee: text, expression: HirExpr, earlier_params: [HirParam]) -> bool:
+        """Admit a named-call default in bootstrap mode when it is a closed
+        literal, built-in `None`, an already-materialized earlier parameter of
+        the same declaration, or a pure self-contained combination of those."""
+        if self.mir_hir_expr_is_admitted_literal_default_v1(expression):
+            return true
+        var source_id = SymbolId(id: -1)
+        match expression.kind:
+            case HirExprKind.NamedVar(named_id, name):
+                if self._mir_default_matches_earlier_param_v1(callee, named_id, name, true, earlier_params):
+                    return true
+                if name != "None": return false
+                # A symbol-less `None` names nothing but the built-in:
+                # bind_resident_default_expr_v1 passes it through unchanged.
+                if named_id.id < 0: return true
+                source_id = named_id
+            case HirExprKind.Var(var_id):
+                if self._mir_default_matches_earlier_param_v1(callee, var_id, "", false, earlier_params):
+                    return true
+                source_id = var_id
+            case HirExprKind.Unary(_, operand):
+                val operand_expr: HirExpr = operand
+                return self.mir_named_default_is_admitted_with_earlier_v1(callee, operand_expr, earlier_params)
+            case HirExprKind.Binary(_, left, right):
+                val left_expr: HirExpr = left
+                val right_expr: HirExpr = right
+                return (self.mir_named_default_is_admitted_with_earlier_v1(callee, left_expr, earlier_params) and
+                    self.mir_named_default_is_admitted_with_earlier_v1(callee, right_expr, earlier_params))
+            case HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _):
+                val inner_expr: HirExpr = inner
+                return self.mir_named_default_is_admitted_with_earlier_v1(callee, inner_expr, earlier_params)
+            case HirExprKind.NullCoalesce(left, right):
+                val left_expr: HirExpr = left
+                val right_expr: HirExpr = right
+                return (self.mir_named_default_is_admitted_with_earlier_v1(callee, left_expr, earlier_params) and
+                    self.mir_named_default_is_admitted_with_earlier_v1(callee, right_expr, earlier_params))
+            case HirExprKind.ExistsCheck(base) | HirExprKind.Unwrap(base) | HirExprKind.Field(base, _, _) | HirExprKind.OptionalChain(base, _):
+                val base_expr: HirExpr = base
+                return self.mir_named_default_is_admitted_with_earlier_v1(callee, base_expr, earlier_params)
+            case HirExprKind.TupleLit(elements):
+                for raw_elem in elements:
+                    val elem_expr: HirExpr = raw_elem
+                    if not self.mir_named_default_is_admitted_with_earlier_v1(callee, elem_expr, earlier_params):
+                        return false
+                return true
+            case _:
+                return false
+        if source_id.id < 0:
+            return false
+        val owner = bootstrap_fn_param_default_owner(callee)
+        if owner == "" or owner == mir_layout_canonical_module_name(self.current_module_id):
+            return self.mir_default_symbol_is_builtin_none_v1(self.symbols, source_id)
+        val optional_symbols = bootstrap_default_provider_symbols(owner)
+        if optional_symbols == None:
+            return false
+        val provider_symbols: SymbolTable = optional_symbols.unwrap()
+        self.mir_default_symbol_is_builtin_none_v1(provider_symbols, source_id)
+
+    me mir_named_default_is_admitted_v1(callee: text, expression: HirExpr) -> bool:
+        """Omitted named-call default the bootstrap lane may materialize without
+        a declaration repository: a closed literal, or the built-in `None`
+        (bug mir_named_default_none_stage2_2026-11-29). `None` is proven
+        against the table that owns the default -- the provider's resident
+        symbols for a cross-module callee, this module's for a local one --
+        which is the table bind_resident_default_global_v1 relocates from.
+        Admission here and relocation there accept the same set of `None`
+        spellings."""
+        self.mir_named_default_is_admitted_with_earlier_v1(callee, expression, [])
+
+    me _rewrite_resident_default_param_refs_v1(expression: HirExpr, param_remap: Dict<i64, i64>) -> HirExpr:
+        if param_remap.len() == 0:
+            return expression
+        var out = expression
+        val kind: HirExprKind = expression.kind
+        match kind:
+            case HirExprKind.Var(source_id):
+                if param_remap.has(source_id.id):
+                    out.kind = HirExprKind.Var(SymbolId(id: param_remap[source_id.id]))
+                out
+            case HirExprKind.NamedVar(source_id, name):
+                if param_remap.has(source_id.id):
+                    val mapped_id = SymbolId(id: param_remap[source_id.id])
+                    out.kind = HirExprKind.NamedVar(mapped_id, self.symbols.symbol_display_name(mapped_id, name))
+                out
+            case HirExprKind.Binary(op, left, right):
+                val left_expr: HirExpr = left
+                val right_expr: HirExpr = right
+                out.kind = HirExprKind.Binary(op,
+                    self._rewrite_resident_default_param_refs_v1(left_expr, param_remap),
+                    self._rewrite_resident_default_param_refs_v1(right_expr, param_remap))
+                out
+            case HirExprKind.Unary(op, operand):
+                val operand_expr: HirExpr = operand
+                out.kind = HirExprKind.Unary(op, self._rewrite_resident_default_param_refs_v1(operand_expr, param_remap))
+                out
+            case HirExprKind.Cast(inner, target):
+                val inner_expr: HirExpr = inner
+                out.kind = HirExprKind.Cast(self._rewrite_resident_default_param_refs_v1(inner_expr, param_remap), target)
+                out
+            case HirExprKind.As(inner, target):
+                val inner_expr: HirExpr = inner
+                out.kind = HirExprKind.As(self._rewrite_resident_default_param_refs_v1(inner_expr, param_remap), target)
+                out
+            case HirExprKind.NullCoalesce(left, right):
+                val left_expr: HirExpr = left
+                val right_expr: HirExpr = right
+                out.kind = HirExprKind.NullCoalesce(
+                    self._rewrite_resident_default_param_refs_v1(left_expr, param_remap),
+                    self._rewrite_resident_default_param_refs_v1(right_expr, param_remap))
+                out
+            case HirExprKind.ExistsCheck(base):
+                val base_expr: HirExpr = base
+                out.kind = HirExprKind.ExistsCheck(self._rewrite_resident_default_param_refs_v1(base_expr, param_remap))
+                out
+            case HirExprKind.Unwrap(base):
+                val base_expr: HirExpr = base
+                out.kind = HirExprKind.Unwrap(self._rewrite_resident_default_param_refs_v1(base_expr, param_remap))
+                out
+            case HirExprKind.Field(base, field, resolved):
+                val base_expr: HirExpr = base
+                out.kind = HirExprKind.Field(self._rewrite_resident_default_param_refs_v1(base_expr, param_remap), field, resolved)
+                out
+            case HirExprKind.OptionalChain(base, field):
+                val base_expr: HirExpr = base
+                out.kind = HirExprKind.OptionalChain(self._rewrite_resident_default_param_refs_v1(base_expr, param_remap), field)
+                out
+            case HirExprKind.TupleLit(elements):
+                var next_elems: [HirExpr] = []
+                for raw_elem in elements:
+                    val elem_expr: HirExpr = raw_elem
+                    next_elems.push(self._rewrite_resident_default_param_refs_v1(elem_expr, param_remap))
+                out.kind = HirExprKind.TupleLit(next_elems)
+                out
+            case _:
+                out
+
+    fn _resident_default_only_remapped_params_v1(expression: HirExpr, param_remap: Dict<i64, i64>) -> bool:
+        if self.mir_hir_expr_is_admitted_literal_default_v1(expression):
+            return true
+        match expression.kind:
+            case HirExprKind.NamedVar(named_id, name):
+                if param_remap.has(named_id.id): return true
+                name == "None" and named_id.id < 0
+            case HirExprKind.Var(var_id):
+                param_remap.has(var_id.id)
+            case HirExprKind.Unary(_, operand):
+                val operand_expr: HirExpr = operand
+                self._resident_default_only_remapped_params_v1(operand_expr, param_remap)
+            case HirExprKind.Binary(_, left, right):
+                val left_expr: HirExpr = left
+                val right_expr: HirExpr = right
+                (self._resident_default_only_remapped_params_v1(left_expr, param_remap) and
+                    self._resident_default_only_remapped_params_v1(right_expr, param_remap))
+            case HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _):
+                val inner_expr: HirExpr = inner
+                self._resident_default_only_remapped_params_v1(inner_expr, param_remap)
+            case HirExprKind.NullCoalesce(left, right):
+                val left_expr: HirExpr = left
+                val right_expr: HirExpr = right
+                (self._resident_default_only_remapped_params_v1(left_expr, param_remap) and
+                    self._resident_default_only_remapped_params_v1(right_expr, param_remap))
+            case HirExprKind.ExistsCheck(base) | HirExprKind.Unwrap(base) | HirExprKind.Field(base, _, _) | HirExprKind.OptionalChain(base, _):
+                val base_expr: HirExpr = base
+                self._resident_default_only_remapped_params_v1(base_expr, param_remap)
+            case HirExprKind.TupleLit(elements):
+                for raw_elem in elements:
+                    val elem_expr: HirExpr = raw_elem
+                    if not self._resident_default_only_remapped_params_v1(elem_expr, param_remap):
+                        return false
+                true
+            case _: false
+
+    me bind_resident_default_global_with_params_v1(callee: text, expression: HirExpr, param_remap: Dict<i64, i64>) -> HirExpr:
+        if param_remap.len() == 0:
+            return self.bind_resident_default_global_v1(callee, expression)
+        val owner = bootstrap_fn_param_default_owner(callee)
+        val canon_current = mir_layout_canonical_module_name(self.current_module_id)
+        if owner == "" or owner == canon_current or (canon_current != "" and callee.starts_with(canon_current + ".") and not callee.substring(canon_current.byte_len() + 1).contains(".")):
+            return self._rewrite_resident_default_param_refs_v1(expression, param_remap)
+        val optional_symbols = bootstrap_default_provider_symbols(owner)
+        if optional_symbols == None:
+            if self.resident_default_has_provider_ref_v1(expression):
+                # Allow self-contained expressions whose only symbol references are remapped earlier params.
+                if self._resident_default_only_remapped_params_v1(expression, param_remap):
+                    return self._rewrite_resident_default_param_refs_v1(expression, param_remap)
+                self.error_fatal("parameter default lacks its resident provider symbols: {callee}", Some(expression.span))
+                var rejected = expression
+                rejected.kind = HirExprKind.Error
+                return rejected
+            return expression
+        val symbols: SymbolTable = optional_symbols.unwrap()
+        self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, expression, param_remap)
+
+    me bind_resident_default_global_v1(callee: text, expression: HirExpr) -> HirExpr:
+        val owner = bootstrap_fn_param_default_owner(callee)
+        val canon_current = mir_layout_canonical_module_name(self.current_module_id)
+        if owner == "" or owner == canon_current or (canon_current != "" and callee.starts_with(canon_current + ".") and not callee.substring(canon_current.byte_len() + 1).contains(".")):
+            return expression
+        val optional_symbols = bootstrap_default_provider_symbols(owner)
+        if optional_symbols == None:
+            if self.resident_default_has_provider_ref_v1(expression):
+                self.error_fatal("parameter default lacks its resident provider symbols: {callee}", Some(expression.span))
+                var rejected = expression
+                rejected.kind = HirExprKind.Error
+                return rejected
+            return expression
+        val symbols: SymbolTable = optional_symbols.unwrap()
+        self.bind_resident_default_expr_with_params_v1(callee, owner, symbols, expression, {})

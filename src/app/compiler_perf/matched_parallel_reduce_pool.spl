@@ -1,0 +1,63 @@
+# A16 fixed total integer reduction. Each worker has disjoint bounds and
+# returns a value; parent joins in index order. Hosted runtime-pool only.
+use std.concurrent.multicore_green.{multicore_green_spawn, multicore_green_set_parallelism, multicore_green_parallelism}
+
+# Bounded raw index arguments and exact integer result shared with peers.
+@allow(primitive_api)
+pub fn matched_parallel_range_sum(begin: i64, end: i64) -> i64:
+    if begin < 0 or end < begin or end > 10000000:
+        return -1
+    var total: i64 = 0
+    var i = begin
+    while i < end:
+        total = total + (i * 48271 + 12345) % 65521
+        i = i + 1
+    total
+
+# Runtime pool configuration/positive witness are part of this lane,
+# rather than silently timing the owner's inline fallback.
+@allow(primitive_api)
+pub fn matched_parallel_reduce_pool(n: i64, workers: i64) -> (i64, bool):
+    if n < 0 or n > 10000000 or (workers != 1 and workers != 2 and workers != 4):
+        return (0, false)
+    multicore_green_set_parallelism(workers)
+    if multicore_green_parallelism() != workers:
+        return (0, false)
+    if workers == 1:
+        val h0 = multicore_green_spawn(\: matched_parallel_range_sum(0, n))
+        val witness = h0.used_runtime_pool() and not h0.ran_inline_fallback()
+        val total = h0.join()
+        return (total, matched_parallel_pool_witness(witness, workers, multicore_green_parallelism()))
+    if workers == 2:
+        val mid = n / 2
+        val h0 = multicore_green_spawn(\: matched_parallel_range_sum(0, mid))
+        val h1 = multicore_green_spawn(\: matched_parallel_range_sum(mid, n))
+        val witness = h0.used_runtime_pool() and h1.used_runtime_pool() and not h0.ran_inline_fallback() and not h1.ran_inline_fallback()
+        val v0 = h0.join()
+        val v1 = h1.join()
+        return (v0 + v1, matched_parallel_pool_witness(witness, workers, multicore_green_parallelism()))
+    val b1 = n / 4
+    val b2 = n * 2 / 4
+    val b3 = n * 3 / 4
+    val h0 = multicore_green_spawn(\: matched_parallel_range_sum(0, b1))
+    val h1 = multicore_green_spawn(\: matched_parallel_range_sum(b1, b2))
+    val h2 = multicore_green_spawn(\: matched_parallel_range_sum(b2, b3))
+    val h3 = multicore_green_spawn(\: matched_parallel_range_sum(b3, n))
+    val witness = h0.used_runtime_pool() and h1.used_runtime_pool() and h2.used_runtime_pool() and h3.used_runtime_pool() and not h0.ran_inline_fallback() and not h1.ran_inline_fallback() and not h2.ran_inline_fallback() and not h3.ran_inline_fallback()
+    val v0 = h0.join()
+    val v1 = h1.join()
+    val v2 = h2.join()
+    val v3 = h3.join()
+    (v0 + v1 + v2 + v3, matched_parallel_pool_witness(witness, workers, multicore_green_parallelism()))
+
+# Executable admission status: unsupported/missing pool evidence is not a pass.
+@allow(primitive_api)
+pub fn matched_parallel_pool_status(witness: bool) -> i64:
+    if witness:
+        return 0
+    77
+# Call only after joining every handle: the native owner reports configured
+# parallelism before startup, actual successful worker count afterward.
+@allow(primitive_api)
+pub fn matched_parallel_pool_witness(handles_native: bool, requested: i64, actual_after_join: i64) -> bool:
+    handles_native and (requested == 1 or requested == 2 or requested == 4) and actual_after_join == requested

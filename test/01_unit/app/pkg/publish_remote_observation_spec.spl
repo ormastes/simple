@@ -1,0 +1,85 @@
+# AUTHORED_UNRUN. Provider metadata matching is not downloaded-byte verification.
+use std.spec.{describe, it, expect}
+use app.pkg.publish_remote_observation.{validate_github_release_observations_v1}
+use app.pkg.publish_request_review.{ReviewedPackageReleaseProposalV1, TrustedGithubPublisherEvidenceV1}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{decode_package_release_sidecar, PackageReleaseSidecarBinding}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_object_from}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+
+fn _observation_review() -> ReviewedPackageReleaseProposalV1:
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@ormastes/greeting", version: "1.0.0", kind: "library")
+    val bytes = text_to_bytes_linear("""{schema: simple-registry-release/1, package: {registry: simple.official, name: "@ormastes/greeting", version: "1.0.0", kind: library}, dependencies: [], artifacts: [{sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", length: 18, artifact: {role: distribution}, platform: {host: x86_64-pc-windows-msvc, profile: release}, compatibility: {package_epoch: 3}}]}""")
+    val digest = package_bytes_sha256(bytes).unwrap()
+    val decoded = decode_package_release_sidecar(bytes, PackageReleaseSidecarBinding(identity: identity, sha256: digest, length: bytes.len())).unwrap()
+    ReviewedPackageReleaseProposalV1(request_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        selection: PackageArchiveSelection(identity: identity, sidecar_sha256: digest, artifact: decoded.artifacts.candidates[0]),
+        declared_artifacts: decoded.artifacts.candidates, sidecar_bytes: bytes, repository: "https://github.com/ormastes/simple-package-greeting",
+        tag: "v1.0.0", asset_url: "https://github.com/ormastes/simple-package-greeting/releases/download/v1.0.0/greeting.spk", evidence_needed: [])
+
+fn _observation_binding() -> TrustedGithubPublisherEvidenceV1:
+    TrustedGithubPublisherEvidenceV1(repository: "https://github.com/ormastes/simple-package-greeting", owner_id: 2378857, repository_id: 1477678732)
+
+fn _observation_repo() -> JsonValue:
+    json_parse_value_strict("""{"id":1477678732,"owner":{"id":2378857},"visibility":"public","html_url":"https://github.com/ormastes/simple-package-greeting","url":"https://api.github.com/repos/ormastes/simple-package-greeting"}""").unwrap()
+
+fn _observation_asset(digest: text, size: i64) -> JsonValue:
+    json_value_object_from([("id", JsonValue.Int(4)), ("url", JsonValue.Str("https://api.github.com/repos/ormastes/simple-package-greeting/releases/assets/4")),
+        ("browser_download_url", JsonValue.Str(_observation_review().asset_url)), ("name", JsonValue.Str("greeting.spk")),
+        ("state", JsonValue.Str("uploaded")), ("digest", JsonValue.Str(digest)), ("size", JsonValue.Int(size))])
+
+fn _observation_release(immutable: bool, draft: bool, assets: [JsonValue]) -> JsonValue:
+    json_value_object_from([("id", JsonValue.Int(3)), ("url", JsonValue.Str("https://api.github.com/repos/ormastes/simple-package-greeting/releases/3")),
+        ("html_url", JsonValue.Str("https://github.com/ormastes/simple-package-greeting/releases/tag/v1.0.0")),
+        ("tag_name", JsonValue.Str("v1.0.0")), ("immutable", JsonValue.Bool(immutable)), ("draft", JsonValue.Bool(draft)),
+        ("published_at", JsonValue.Str("2026-12-01T00:00:00Z")), ("assets", JsonValue.Array(assets))])
+
+fn _observation_reference(sha: text, kind: text) -> JsonValue:
+    val plural = if kind == "tag": "tags" else: "commits"
+    json_value_object_from([("ref", JsonValue.Str("refs/tags/v1.0.0")),
+        ("url", JsonValue.Str("https://api.github.com/repos/ormastes/simple-package-greeting/git/refs/tags/v1.0.0")),
+        ("object", json_value_object_from([("sha", JsonValue.Str(sha)), ("type", JsonValue.Str(kind)),
+            ("url", JsonValue.Str("https://api.github.com/repos/ormastes/simple-package-greeting/git/" + plural + "/" + sha))]))])
+
+describe "independent immutable GitHub release observations":
+    it "matches exact immutable metadata and lightweight tag commit without claiming downloaded bytes":
+        val commit = "cccccccccccccccccccccccccccccccccccccccc"
+        val asset = _observation_asset("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 18)
+        val result = validate_github_release_observations_v1(_observation_review(), _observation_binding(), commit,
+            _observation_repo(), _observation_release(true, false, [asset]), _observation_reference(commit, "commit"), []).unwrap()
+        expect(result.asset_id).to_equal(4)
+        expect(result.evidence_needed).to_contain("downloaded_archive_and_sidecar_exact_bytes")
+
+    it "rejects drafts, mutable releases, wrong digests, wrong sizes, duplicate assets and moved tags":
+        val commit = "cccccccccccccccccccccccccccccccccccccccc"
+        val asset = _observation_asset("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 18)
+        val reference = _observation_reference(commit, "commit")
+        val bad = [_observation_release(false, false, [asset]), _observation_release(true, true, [asset]),
+            _observation_release(true, false, [_observation_asset("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 18)]),
+            _observation_release(true, false, [_observation_asset("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 19)]),
+            _observation_release(true, false, [asset, asset])]
+        for release in bad:
+            expect(validate_github_release_observations_v1(_observation_review(), _observation_binding(), commit,
+                _observation_repo(), release, reference, []).is_err()).to_be(true)
+        expect(validate_github_release_observations_v1(_observation_review(), _observation_binding(), commit,
+            _observation_repo(), _observation_release(true, false, [asset]),
+            _observation_reference("dddddddddddddddddddddddddddddddddddddddd", "commit"), []).is_err()).to_be(true)
+
+    it "requires every annotated tag link and the stable repository binding":
+        val commit = "cccccccccccccccccccccccccccccccccccccccc"
+        val tag_sha = "dddddddddddddddddddddddddddddddddddddddd"
+        val asset = _observation_asset("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 18)
+        val release = _observation_release(true, false, [asset])
+        val annotated = json_value_object_from([("sha", JsonValue.Str(tag_sha)), ("tag", JsonValue.Str("v1.0.0")),
+            ("url", JsonValue.Str("https://api.github.com/repos/ormastes/simple-package-greeting/git/tags/" + tag_sha)),
+            ("object", json_value_object_from([("type", JsonValue.Str("commit")), ("sha", JsonValue.Str(commit)),
+                ("url", JsonValue.Str("https://api.github.com/repos/ormastes/simple-package-greeting/git/commits/" + commit))]))])
+        expect(validate_github_release_observations_v1(_observation_review(), _observation_binding(), commit,
+            _observation_repo(), release, _observation_reference(tag_sha, "tag"), [annotated]).is_ok()).to_be(true)
+        expect(validate_github_release_observations_v1(_observation_review(), _observation_binding(), commit,
+            _observation_repo(), release, _observation_reference(tag_sha, "tag"), []).is_err()).to_be(true)
+        val transferred = TrustedGithubPublisherEvidenceV1(repository: _observation_binding().repository, owner_id: 9, repository_id: 1477678732)
+        expect(validate_github_release_observations_v1(_observation_review(), transferred, commit,
+            _observation_repo(), release, _observation_reference(commit, "commit"), []).is_err()).to_be(true)

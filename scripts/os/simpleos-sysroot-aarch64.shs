@@ -1,0 +1,396 @@
+#!/usr/bin/env sh
+# Build the aarch64-unknown-simpleos user sysroot.
+#
+# Mirrors the x86_64 sysroot at build/os/sysroot for aarch64:
+#   build/os/sysroot-aarch64/
+#     lib/crt0.o              — aarch64 CRT0 (simpleos_crt0_aarch64.S)
+#     lib/libsimpleos_c.a     — SimpleOS libc shim, aarch64-unknown-none-elf
+#     share/simpleos/simpleos.ld        — user linker script, base 0x50000000
+#     share/simpleos/target-triple.txt  — aarch64-unknown-simpleos
+#
+# Link base 0x50000000: QEMU virt RAM starts at 0x40000000; the arm64
+# fs-exec kernel (examples/09_embedded/simple_os/arch/arm64/fs_exec_linker.ld)
+# owns [0x40200000, 0x50000000) (254M). 0x50000000 is the first byte clear of
+# the kernel band and stays inside 384M RAM (top 0x58000000) — the same
+# "payload clears the kernel image + .bss" discipline as x86_64's 0x40000000.
+#
+# libsimple_runtime.a (aarch64) is built separately by the seed
+# (native-build --emit-archive --target aarch64-unknown-simpleos) and copied
+# into lib/ by the caller (see simpleos-native-build path notes).
+set -eu
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$REPO_ROOT"
+
+toolchain_self_test() (
+  fixture=$(mktemp -d "${TMPDIR:-/tmp}/simpleos-aarch64-tools.XXXXXX") || exit 1
+  trap 'rm -rf "$fixture"' EXIT HUP INT TERM
+  host_clang=$(command -v clang 2>/dev/null) || {
+    echo 'FAIL: Clang is required for the SimpleOS wchar_t header check' >&2
+    exit 1
+  }
+  cat > "$fixture/wchar-smoke.c" <<'EOF'
+#include <stddef.h>
+#include <wchar.h>
+_Static_assert(sizeof(wchar_t) == __SIZEOF_WCHAR_T__, "wchar_t ABI");
+int simpleos_wchar_smoke(wchar_t value) { return (int)value; }
+EOF
+  "$host_clang" -target aarch64-unknown-none-elf -fsyntax-only \
+    -isystem "$REPO_ROOT/src/os/libc/include" "$fixture/wchar-smoke.c" || {
+      echo 'FAIL: SimpleOS wchar.h conflicts with the compiler wchar_t ABI' >&2
+      exit 1
+    }
+  mkdir -p "$fixture/bin" "$fixture/override"
+  for tool in clang clang++ ld.lld llvm-ar llvm-as opt llc llvm-config llvm-objcopy; do
+    case "$tool" in
+      clang|clang++) version='clang version 23.1.0' ;;
+      *) version='LLVM version 23.1.0' ;;
+    esac
+    printf '#!/bin/sh\necho "%s"\n' "$version" >"$fixture/bin/$tool"
+    chmod +x "$fixture/bin/$tool"
+  done
+  rm "$fixture/bin/clang++"
+  ln -s clang "$fixture/bin/clang++"
+
+  default=$(LLVM_23_1_PREFIX="$fixture" sh "$0" --print-toolchain)
+  printf '%s\n' "$default" | grep -qx "CLANG=$fixture/bin/clang"
+  printf '%s\n' "$default" | grep -qx "CXX=$fixture/bin/clang++"
+  printf '%s\n' "$default" | grep -qx "AR=$fixture/bin/llvm-ar"
+  overridden=$(LLVM_23_1_PREFIX="$fixture" CLANG=/custom/clang AR=/custom/ar sh "$0" --print-toolchain)
+  printf '%s\n' "$overridden" | grep -qx 'CLANG=/custom/clang'
+  printf '%s\n' "$overridden" | grep -qx 'AR=/custom/ar'
+  validated=$(LLVM_23_1_PREFIX="$fixture" sh "$0" --check-toolchain)
+  printf '%s\n' "$validated" | grep -qx "CLANG=$fixture/bin/clang"
+  printf '%s\n' "$validated" | grep -qx "CXX=$fixture/bin/clang++"
+  printf '%s\n' "$validated" | grep -qx "AR=$fixture/bin/llvm-ar"
+
+  printf '#!/bin/sh\necho "LLVM version 18.1.0"\n' >"$fixture/bin/llvm-ar"
+  if LLVM_23_1_PREFIX="$fixture" sh "$0" --check-toolchain >/dev/null 2>&1; then
+    echo 'FAIL: mixed default provider was accepted' >&2
+    exit 1
+  fi
+  printf '#!/bin/sh\necho "clang version 18.1.0"\n' >"$fixture/override/clang"
+  printf '#!/bin/sh\necho "clang version 18.1.0"\n' >"$fixture/override/clang++"
+  printf '#!/bin/sh\nexit 0\n' >"$fixture/override/ar"
+  chmod +x "$fixture/override/clang" "$fixture/override/clang++" "$fixture/override/ar"
+  bare=$(PATH="$fixture/override:$PATH" LLVM_23_1_PREFIX="$fixture" CLANG=clang AR=ar sh "$0" --check-toolchain)
+  printf '%s\n' "$bare" | grep -qx "CLANG=$fixture/override/clang"
+  printf '%s\n' "$bare" | grep -qx "CXX=$fixture/override/clang++"
+  printf '%s\n' "$bare" | grep -qx "AR=$fixture/override/ar"
+
+  printf '#!/bin/sh\necho "gcc version 13.0.0"\n' >"$fixture/override/gcc"
+  printf '#!/bin/sh\necho "g++ version 13.0.0"\n' >"$fixture/override/g++"
+  chmod +x "$fixture/override/gcc" "$fixture/override/g++"
+  if PATH="$fixture/override:$PATH" CLANG=gcc CXX=g++ AR=ar sh "$0" --check-toolchain >/dev/null 2>&1; then
+    echo 'FAIL: GCC override was accepted' >&2
+    exit 1
+  fi
+  printf 'PASS: AArch64 sysroot defaults to one LLVM 23.1 provider and preserves tool overrides\n'
+)
+
+if [ "${1:-}" = --toolchain-self-test ]; then
+  toolchain_self_test
+  exit 0
+fi
+
+SYSROOT="${SIMPLEOS_SYSROOT_AARCH64:-build/os/sysroot-aarch64}"
+LIBC_DIR="src/os/libc"
+# Keep the compiler, archiver, and linker in one provider by default.  An
+# explicit caller selection still wins for each tool.
+LLVM_23_1_PREFIX="${LLVM_23_1_PREFIX:-$REPO_ROOT/build/toolchains/llvm-23.1.0-rc2}"
+DEFAULT_LLVM_PROVIDER=0
+if [ -z "${CLANG:-}${CC:-}${CXX:-}${CLANGXX:-}${AR:-}" ]; then
+  DEFAULT_LLVM_PROVIDER=1
+fi
+CC="${CLANG:-${CC:-$LLVM_23_1_PREFIX/bin/clang}}"
+if [ -n "${CXX:-}${CLANGXX:-}" ]; then
+  CXX="${CXX:-$CLANGXX}"
+elif [ -n "${CLANG:-}${CC:-}" ]; then
+  clang_name=$(basename "$CC")
+  case "$CC" in
+    */*) CXX="$(dirname "$CC")/clang++${clang_name#clang}" ;;
+    *) CXX="clang++${clang_name#clang}" ;;
+  esac
+else
+  CXX="$LLVM_23_1_PREFIX/bin/clang++"
+fi
+AR="${AR:-$LLVM_23_1_PREFIX/bin/llvm-ar}"
+if [ "${1:-}" = --print-toolchain ]; then
+  printf 'CLANG=%s\nCXX=%s\nAR=%s\nLLVM_23_1_PREFIX=%s\n' "$CC" "$CXX" "$AR" "$LLVM_23_1_PREFIX"
+  exit 0
+fi
+if [ "$DEFAULT_LLVM_PROVIDER" -eq 1 ]; then
+  . "$REPO_ROOT/scripts/check/lib/clang-23-1-toolchain.shs"
+  clang_23_1_require_full_provider_prefix "$LLVM_23_1_PREFIX" || {
+    echo "[sysroot-aarch64] install the signed LLVM 23.1 provider with scripts/setup/build-llvm-23-1-provider.shs, or set CLANG and AR explicitly" >&2
+    exit 1
+  }
+fi
+CC_PATH="$(command -v "$CC" 2>/dev/null)" || { echo "[sysroot-aarch64] missing clang: $CC" >&2; exit 1; }
+CXX_PATH="$(command -v "$CXX" 2>/dev/null)" || { echo "[sysroot-aarch64] missing clang++: $CXX" >&2; exit 1; }
+AR_PATH="$(command -v "$AR" 2>/dev/null)" || { echo "[sysroot-aarch64] missing archiver: $AR" >&2; exit 1; }
+[ -x "$CC_PATH" ] || { echo "[sysroot-aarch64] missing clang: $CC_PATH" >&2; exit 1; }
+[ -x "$CXX_PATH" ] || { echo "[sysroot-aarch64] missing clang++: $CXX_PATH" >&2; exit 1; }
+[ -x "$AR_PATH" ] || { echo "[sysroot-aarch64] missing archiver: $AR_PATH" >&2; exit 1; }
+case "$("$CC_PATH" --version 2>/dev/null | sed -n '1p')" in
+  *clang\ version*) : ;;
+  *) echo "[sysroot-aarch64] C compiler is not Clang: $CC_PATH" >&2; exit 1 ;;
+esac
+case "$("$CXX_PATH" --version 2>/dev/null | sed -n '1p')" in
+  *clang\ version*) : ;;
+  *) echo "[sysroot-aarch64] C++ compiler is not Clang: $CXX_PATH" >&2; exit 1 ;;
+esac
+CC="$CC_PATH"
+CXX="$CXX_PATH"
+AR="$AR_PATH"
+CLANG="$CC"
+export CC CXX CLANG
+export PATH="$LLVM_23_1_PREFIX/bin:$PATH"
+if [ "${1:-}" = --check-toolchain ]; then
+  printf 'CC=%s\nCXX=%s\nCLANG=%s\nAR=%s\n' "$CC" "$CXX" "$CLANG" "$AR"
+  exit 0
+fi
+TRIPLE="aarch64-unknown-none-elf"
+mkdir -p "$SYSROOT/obj"
+OBJ_DIR=$(mktemp -d "$SYSROOT/obj/libc-generation.XXXXXX")
+. "$REPO_ROOT/scripts/check/lib/simpleos-sysroot-receipt.shs"
+simpleos_sdk_invalidate "$SYSROOT"
+mkdir -p "$OBJ_DIR"
+sdk_input_capture="$OBJ_DIR/prebuild-inputs.sdn"
+simpleos_sdk_capture_inputs "$REPO_ROOT" aarch64 scripts/os/simpleos-sysroot-aarch64.shs "$sdk_input_capture"
+
+CFLAGS="-target $TRIPLE -ffreestanding -nostdlib -fno-builtin \
+  -fno-stack-protector -fno-exceptions \
+  -fno-unwind-tables -fno-asynchronous-unwind-tables \
+  -O2 -Wall -Wextra -Wno-unused-parameter \
+  -I $LIBC_DIR/include"
+
+ASFLAGS="-target $TRIPLE -ffreestanding -nostdlib"
+
+C_SRCS="simpleos_libc.c simpleos_cli_args.c simpleos_math.c simpleos_math_ext.c simpleos_fs.c \
+  simpleos_pthread.c simpleos_alloc.c simpleos_process.c \
+  simpleos_string_ext.c simpleos_stdlib_ext.c \
+  simpleos_time.c simpleos_printf_float.c simpleos_cxxabi.c \
+  simpleos_dlmalloc.c simpleos_signal.c simpleos_libc_ext.c \
+  simpleos_poll.c simpleos_process_wait.c \
+  simpleos_pthread_rwlock.c simpleos_pthread_cond.c \
+  simpleos_sched.c \
+  simpleos_epoll.c simpleos_eventfd.c simpleos_timerfd.c \
+  simpleos_signalfd.c simpleos_inotify.c simpleos_fs_walk.c \
+  simpleos_glob_stub.c simpleos_pwd_stub.c simpleos_strfmon.c \
+  simpleos_fork.c simpleos_ipc.c simpleos_socket.c \
+  simpleos_filelock.c simpleos_statvfs.c simpleos_utsname.c \
+  simpleos_posix_ext.c
+  simpleos_softfloat_builtins.c"
+
+mkdir -p "$OBJ_DIR" "$SYSROOT/lib" "$SYSROOT/share/simpleos"
+
+echo "[sysroot-aarch64] compiling libc ($TRIPLE)..."
+OBJS=""
+for src in $C_SRCS; do
+  obj="$OBJ_DIR/$(basename "$src" .c).o"
+  # shellcheck disable=SC2086
+  $CC $CFLAGS -c "$LIBC_DIR/$src" -o "$obj"
+  OBJS="$OBJS $obj"
+done
+
+echo "[sysroot-aarch64] assembling crt0/syscall/setjmp..."
+# shellcheck disable=SC2086
+$CC $ASFLAGS -c "$LIBC_DIR/simpleos_crt0_aarch64.S" -o "$SYSROOT/lib/crt0.o"
+$CC $ASFLAGS -c "$LIBC_DIR/simpleos_syscall_aarch64.S" -o "$OBJ_DIR/simpleos_syscall.o"
+$CC $ASFLAGS -c "$LIBC_DIR/simpleos_setjmp_aarch64.S" -o "$OBJ_DIR/simpleos_setjmp.o"
+OBJS="$OBJS $OBJ_DIR/simpleos_syscall.o $OBJ_DIR/simpleos_setjmp.o"
+
+echo "[sysroot-aarch64] archiving libsimpleos_c.a..."
+rm -f "$SYSROOT/lib/libsimpleos_c.a"
+# shellcheck disable=SC2086
+$AR rcs "$SYSROOT/lib/libsimpleos_c.a" $OBJS
+
+# -- Real Simple C runtime, cross-compiled for aarch64 ------------------------
+#
+# Mirrors the x86_64 lane in src/os/port/llvm/sysroot.shs and the riscv64 lane
+# in scripts/os/simpleos-sysroot-riscv64.shs. aarch64 has the IDENTICAL
+# "20 undefined rt_* symbols" gap x86_64 and riscv64 both hit — see
+# doc/08_tracking/bug/simpleos_payload_link_missing_20_rt_symbols_2026-08-06.md
+# (x86_64) and the riscv64 sysroot script header. Without this the aarch64
+# payload link fails on the same set.
+#
+# One object per source file, deliberately: archive members are the linker's
+# granularity, so a reference to one runtime entry point does not drag the
+# rest in. Do NOT partial-link (ld -r) these, and do NOT put them in
+# libsimpleos_c.a — a plain C/C++ link must never pull the Simple runtime in
+# (doc/08_tracking/bug/simpleos_libc_leaks_simple_runtime_syms_2026-08-06.md).
+# They go into libsimpleos_all.a instead, served through the
+# -print-libgcc-file-name slot by cc-aarch64-simpleos, because
+# simpleos_user_runtime_paths() in the seed linker is x86_64-gated.
+echo "[sysroot-aarch64] Cross-compiling real Simple runtime for aarch64..."
+RT_BUILD=$(mktemp -d "$OBJ_DIR/simple_runtime_native.XXXXXX")
+RT_CFLAGS="-target $TRIPLE \
+    -ffreestanding -nostdlib -nostdlibinc -fno-builtin -fno-stack-protector \
+    -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables \
+    -ffunction-sections -fdata-sections -O2 -D__simpleos__=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_TIME_OWNER=1 \
+    -isystem $LIBC_DIR/include"
+# `runtime_legacy_core` is a NINTH source beyond the x86_64 list, matching the
+# riscv64 lane: runtime_native.o's rt_panic / rt_process_run pull in
+# spl_panic, spl_strdup, spl_str_concat, spl_file_read and rt_is_dir, which
+# live in no other archive. Verified zero defined-symbol overlap with
+# runtime_native.o on riscv64; the source is arch-neutral C, so the same holds
+# here.
+for rt_src in runtime_native runtime_simd_utf8 runtime_contracts \
+              runtime_memory runtime_time runtime_timestamp \
+              runtime_pool runtime_memtrack runtime_legacy_core \
+              runtime_simpleos_syscall_adapters \
+              startup/baremetal/runtime_log
+do
+    # shellcheck disable=SC2086
+    rt_obj="$RT_BUILD/$(basename "$rt_src").o"
+    $CC $RT_CFLAGS -c "$REPO_ROOT/src/runtime/$rt_src.c" \
+        -o "$rt_obj" || {
+            echo "[sysroot-aarch64] ERROR: failed to cross-compile $rt_src.c" >&2
+            exit 1
+        }
+done
+echo "[sysroot-aarch64] Built aarch64 C runtime objects ($(ls "$RT_BUILD"/*.o | wc -l))"
+
+# -- Merged link archive (served via the -print-libgcc-file-name slot) -------
+CORE_OBJ_DIR="${SIMPLE_CORE_OBJ_DIR:-$REPO_ROOT/build/os/simple-core-simpleos-aarch64/parts/objects}"
+rm -f "$SYSROOT/lib/libsimpleos_all.a"
+if [ -d "$CORE_OBJ_DIR" ]; then
+    "$AR" rcs "$SYSROOT/lib/libsimpleos_all.a" \
+        $OBJS \
+        "$RT_BUILD"/*.o \
+        "$CORE_OBJ_DIR"/*/*.o
+    echo "[sysroot-aarch64] Installed libsimpleos_all.a (libc + C runtime + simple-core runtime + crt0)"
+else
+    # shellcheck disable=SC2086
+    "$AR" rcs "$SYSROOT/lib/libsimpleos_all.a" $OBJS "$RT_BUILD"/*.o
+    echo "[sysroot-aarch64] WARNING: core runtime objects missing ($CORE_OBJ_DIR); libsimpleos_all.a is libc + C runtime only"
+fi
+
+# -- CC wrapper ---------------------------------------------------------------
+cat > "$SYSROOT/lib/cc-aarch64-simpleos" << CCEOF
+#!/bin/sh
+# clang passthrough that serves libsimpleos_all.a as the compiler builtins
+# archive, so the Simple seed linker places it AFTER the Simple objects.
+for a in "\$@"; do
+    if [ "\$a" = "-print-libgcc-file-name" ]; then
+        echo "$SYSROOT/lib/libsimpleos_all.a"
+        exit 0
+    fi
+done
+PATH="$LLVM_23_1_PREFIX/bin:\$PATH"
+export PATH
+exec "$CC_PATH" -target aarch64-unknown-none-elf "\$@"
+CCEOF
+chmod +x "$SYSROOT/lib/cc-aarch64-simpleos"
+
+echo "[sysroot-aarch64] writing linker script + triple stamp..."
+cat > "$SYSROOT/share/simpleos/simpleos.ld" <<'EOF'
+/* SimpleOS aarch64 userspace linker script
+ *
+ * Text starts at 0x50000000 — the first byte clear of the arm64 fs-exec
+ * kernel band [0x40200000, 0x50000000) (QEMU virt RAM base 0x40000000).
+ * Static linking only.
+ */
+ENTRY(_start)
+
+SECTIONS {
+    . = 0x50000000;
+
+    .text : {
+        *(.text.entry)
+        *(.text .text.*)
+    }
+
+    . = ALIGN(4096);
+    .rodata : {
+        *(.rodata .rodata.*)
+    }
+
+    /* C++ exception unwinding tables — kept for baremetal libunwind
+     * boundary-symbol lookup (no dynamic loader / dl_iterate_phdr). */
+    . = ALIGN(8);
+    .eh_frame_hdr : {
+        __eh_frame_hdr_start = .;
+        KEEP(*(.eh_frame_hdr))
+        __eh_frame_hdr_end = .;
+    }
+
+    . = ALIGN(8);
+    .eh_frame : {
+        __eh_frame_start = .;
+        KEEP(*(.eh_frame))
+        __eh_frame_end = .;
+    }
+
+    . = ALIGN(4096);
+    .data : {
+        *(.data .data.*)
+        *(.sdata .sdata.*)
+    }
+
+    /* Static-link GOT: keep it placed (NOT discarded) so absolute target
+     * VAs get baked into real load addresses (same rationale as x86_64). */
+    . = ALIGN(8);
+    .got : {
+        *(.got) *(.got.*)
+    }
+
+    . = ALIGN(8);
+    .got.plt : {
+        *(.got.plt)
+    }
+
+    . = ALIGN(16);
+    .init_array : {
+        __init_array_start = .;
+        KEEP(*(.init_array .init_array.*))
+        __init_array_end = .;
+    }
+
+    . = ALIGN(16);
+    .fini_array : {
+        __fini_array_start = .;
+        KEEP(*(.fini_array .fini_array.*))
+        __fini_array_end = .;
+    }
+
+    . = ALIGN(16);
+    .tdata : {
+        _tls_start = .;
+        *(.tdata .tdata.*)
+    }
+
+    . = ALIGN(16);
+    .tbss : {
+        *(.tbss .tbss.*)
+        _tls_end = .;
+    }
+
+    . = ALIGN(4096);
+    .bss : {
+        __bss_start = .;
+        *(.bss .bss.*)
+        *(.sbss .sbss.*)
+        *(COMMON)
+        __bss_end = .;
+    }
+
+    _end = .;
+
+    /DISCARD/ : {
+        *(.comment)
+        *(.note .note.*)
+        *(.plt)
+        *(.rela.plt)
+    }
+}
+EOF
+
+printf 'aarch64-unknown-simpleos\n' > "$SYSROOT/share/simpleos/target-triple.txt"
+sdk_flags_file="$OBJ_DIR/build-flags.txt"
+printf 'CFLAGS=%s\nASFLAGS=%s\nRT_CFLAGS=%s\n' "$CFLAGS" "$ASFLAGS" "$RT_CFLAGS" > "$sdk_flags_file"
+simpleos_sdk_write "$REPO_ROOT" "$SYSROOT" aarch64 scripts/os/simpleos-sysroot-aarch64.shs "$CC" "$AR" "$sdk_flags_file" "$sdk_input_capture"
+
+echo "[sysroot-aarch64] done: $SYSROOT"
+ls -l "$SYSROOT/lib"

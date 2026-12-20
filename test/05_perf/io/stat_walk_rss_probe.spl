@@ -1,0 +1,179 @@
+# Native RSS probe: retained bytes per call for the per-file operations of a
+# source-tree walk (bug spl_fp_memo_parse_fails_only_in_stage2_compiler_2026-11-30,
+# RSS section). The interpreter frees values, so only a NATIVE build shows the
+# retention; `simple test` cannot. Build and run from the repo root:
+#
+#   <stage2> native-build test/05_perf/io/stat_walk_rss_probe.spl \
+#       --runtime-bundle core-c-bootstrap --mode one-binary --opt-level=0 \
+#       --backend llvm --output <out>
+#   <out> mode=9 reps=10        # root=src/lib by default
+#
+# Modes: 3 open+close, 4 descriptor_stat_snapshot_v1 (struct in Result),
+# 9 descriptor_stat_snapshot_into_v1 into one reused buffer, 11 boxed vs
+# buffer parity on file, directory, symlink, missing and permission-denied paths, 8 the base
+# fingerprint walker's per-file line, 10 mode 8 inside a transient scope.
+# The last stdout line is `VERDICT PASS|FAIL|INFO ...`; modes 3 and 9 must
+# stay at or below 64 bytes per call.
+
+use std.nogc_sync_mut.io_runtime.{dir_list_optional, dir_exists, file_hash_sha256_or_empty, time_now_monotonic_ms, file_size, get_args, file_read_text_at_nullable}
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_v1, descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1, DescriptorNodeKindV1}
+
+fn rss_kib() -> i64:
+    val status = file_read_text_at_nullable("/proc/self/status", 0, 4096) ?? ""
+    for line in status.split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.substring(6).trim().replace(" kB", "").trim().parse_i64() ?? -1
+    -1
+
+fn collect(root: text) -> [text]:
+    var files: [text] = []
+    var dirs: [text] = [root]
+    var i = 0
+    while i < dirs.len():
+        val dir = dirs[i]
+        i = i + 1
+        val listed = dir_list_optional(dir)
+        if listed.is_none():
+            return files
+        for entry in listed.unwrap():
+            val full = dir + "/" + entry
+            if dir_exists(full):
+                dirs = dirs.push(full)
+            elif entry.ends_with(".spl"):
+                files = files.push(full)
+    files
+
+fn op(full: text, mode: i64, buffer: i64) -> i64:
+    if mode == 3:
+        val fd = file_open(full, 0)
+        file_close(fd)
+        return fd as i64
+    if mode == 4:
+        val fd = file_open(full, 0)
+        val st = descriptor_stat_snapshot_v1(fd as i64)
+        file_close(fd)
+        if st.is_ok(): return st.unwrap().size as i64
+        return -1
+    if mode == 9:
+        val fd = file_open(full, 0)
+        val status = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_snapshot_into_v1(fd as i64, buffer)
+        file_close(fd)
+        if status != 0: return -1
+        val size = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buffer, 3)
+        val mtime = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buffer, 7)
+        return (size + mtime % 2u64) as i64
+    0
+
+fn boxed_row(path: text) -> text:
+    val fd = file_open(path, 0)
+    val boxed = descriptor_stat_snapshot_v1(fd as i64)
+    if fd >= 0:
+        file_close(fd)
+    if boxed.is_err():
+        return "{path} err={boxed.unwrap_err()}"
+    val st = boxed.unwrap()
+    val kind = match st.kind:
+        case DescriptorNodeKindV1.Regular: "Regular"
+        case DescriptorNodeKindV1.Directory: "Directory"
+        case _: "Other"
+    "{path} ok size={st.size} mode={st.mode} links={st.link_count} kind={kind} ino={st.identity.object_id_low}"
+
+fn into_row(path: text, buffer: i64) -> text:
+    val fd = file_open(path, 0)
+    val status = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_snapshot_into_v1(fd as i64, buffer)
+    if fd >= 0:
+        file_close(fd)
+    if status != 0:
+        return "{path} err={status}"
+    val code = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buffer, 9)
+    val kind = if code == 1u64: "Regular" elif code == 2u64: "Directory" else: "Other"
+    val w_size = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buffer, 3)
+    val w_mode = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buffer, 5)
+    val w_links = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buffer, 6)
+    val w_ino = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buffer, 1)
+    "{path} ok size={w_size} mode={w_mode} links={w_links} kind={kind} ino={w_ino}"
+
+# Boxed snapshot and buffer path must agree on every case, including the
+# failures: missing, permission denied (file and directory), symlink to dir.
+fn check_cases(buffer: i64) -> i64:
+    val cases = ["CLAUDE.md", "src/lib", "src/app/t32_cli", "src/lib/missing_probe_entry.spl",
+        "/etc/shadow", "/root/missing_probe_entry"]
+    var mismatches = 0
+    for path in cases:
+        val a = boxed_row(path)
+        val b = into_row(path, buffer)
+        print "CASE boxed {a}"
+        if a != b:
+            mismatches = mismatches + 1
+            print "MISMATCH into {b}"
+    mismatches
+
+fn walk_line(full: text) -> text:
+    "{full}|{file_size(full)}|{file_hash_sha256_or_empty(full)}"
+
+fn walk_line_scoped(full: text) -> text:
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        return walk_line(full)
+    val line = walk_line(full)
+    val paused = transient_scope_pause()
+    val promoted = paused and transient_promote(line)
+    val ended = transient_scope_end()
+    if not paused or not promoted or not ended:
+        return walk_line(full)
+    line
+
+fn main():
+    var mode: i64 = 9
+    var reps: i64 = 1
+    var root = "src/lib"
+    for a in get_args():
+        if a.starts_with("mode="): mode = a.substring(5).parse_i64() ?? 9
+        if a.starts_with("reps="): reps = a.substring(5).parse_i64() ?? 1
+        if a.starts_with("root="): root = a.substring(5)
+    val files = collect(root)
+    val buffer = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
+    if mode == 11:
+        val bad = check_cases(buffer)
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_free(buffer)
+        val verdict = if bad == 0: "PASS" else: "FAIL"
+        print "VERDICT {verdict} mode=11 {bad} mismatch(es) over 6 cases"
+        return
+    val r0 = rss_kib()
+    val t0 = time_now_monotonic_ms()
+    var acc: i64 = 0
+    var sink: [text] = []
+    var r = 0
+    while r < reps:
+        for f in files:
+            if mode == 8:
+                sink = sink.push(walk_line(f))
+            elif mode == 10:
+                sink = sink.push(walk_line_scoped(f))
+            else:
+                acc = acc + op(f, mode, buffer)
+        r = r + 1
+    val r1 = rss_kib()
+    # Read every kept line back so a reclaimed (dangling) line cannot pass:
+    # modes 8 and 10 must print the same total.
+    var line_bytes: i64 = 0
+    for line in sink:
+        line_bytes = line_bytes + line.byte_len()
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_free(buffer)
+    val n = files.len() * reps
+    val per_call = (r1 - r0) * 1024 / (if n > 0: n else: 1)
+    print "mode={mode} calls={n} ms={time_now_monotonic_ms() - t0} rss_kib={r0}->{r1} bytes_per_call={per_call} acc={acc} lines={sink.len()} line_bytes={line_bytes}"
+    if n == 0:
+        print "VERDICT FAIL nothing was checked (0 files under {root})"
+    elif mode == 3 or mode == 9:
+        val verdict = if per_call <= 64: "PASS" else: "FAIL"
+        print "VERDICT {verdict} mode={mode} {per_call} B/call (bound 64)"
+    else:
+        print "VERDICT INFO mode={mode} {per_call} B/call"

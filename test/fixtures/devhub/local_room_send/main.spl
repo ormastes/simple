@@ -1,0 +1,190 @@
+use app.devhub.local_room_send_v1.*
+use app.devhub.project_authority_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, PrincipalId, RealmId, AuditDurabilityObligation}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use app.llm_caret.messaging.composition.MessagingRuntime
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_read_regular_no_follow_bounded, file_fsync, directory_fsync}
+use std.io_runtime.cwd
+use std.common.crypto.sha256.sha256_text
+
+var lookups: i64 = 0
+var mismatch: text = ""
+var intent_root: text = ""
+var intent_calls: i64 = 0
+var expected_key: text = ""
+var expected_body_digest: text = ""
+var expected_intent_digest: text = ""
+var expected_principal: text = ""
+var expected_session: text = ""
+var expected_permit: text = ""
+var expected_generation: i64 = 0
+var expected_policy: i64 = 0
+val EXPECTED_RESOURCE = "devhub.project.v1:4:team:4:left"
+val EXPECTED_OPERATION = "devhub.messenger.send"
+
+fn frame(value: text) -> text:
+    value.byte_len().to_text() + ":" + value
+
+fn expect_intent(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1, room: text, request: text, canonical_body: text):
+    expected_principal = session.principal.value
+    expected_session = session.session_id.value
+    expected_permit = "fixture-" + expected_principal
+    expected_generation = session.session_generation
+    expected_policy = scope.policy_revision
+    expected_key = "devhub-local-v1:" + sha256_text(frame(EXPECTED_RESOURCE) + frame(expected_principal) + frame("left-workspace") + frame(room) + frame(expected_principal) + frame(request))
+    expected_body_digest = sha256_text(canonical_body)
+    expected_intent_digest = sha256_text(frame(expected_key) + frame(expected_body_digest) + frame(expected_session) + frame(expected_permit) + frame(EXPECTED_OPERATION) + frame(EXPECTED_RESOURCE) + frame(expected_generation.to_text()) + frame(expected_policy.to_text()))
+
+fn lookup(scope: DevHubProjectScopeV1, principal: PrincipalId, room: text) -> Result<DevHubLocalRoomBindingV1, text>:
+    lookups = lookups + 1
+    if scope.project_id != "left" or (room != "room-key" and room != "room-key-2"): return Err("fixture_missing_room")
+    var selected = scope
+    if mismatch == "scope": selected.project_id = "right"
+    val selected_principal = if mismatch == "principal": PrincipalId(value: "other") else: principal
+    val workspace = if mismatch == "workspace": "right-workspace" else: "left-workspace"
+    val room_id = if mismatch == "room": "right-room" else: if room == "room-key-2": "left-second" else: "left-room"
+    val identity = if mismatch == "identity": "other" else: principal.value
+    Ok(DevHubLocalRoomBindingV1(scope: selected, principal: selected_principal,
+        requested_room: if mismatch == "room-key": "other-key" else: room, workspace_id: workspace,
+        room_id: room_id, identity_id: identity))
+
+fn persist_intent(intent: DevHubLocalRoomIntentV1) -> Result<text, text>:
+    intent_calls = intent_calls + 1
+    if intent.operation_key != expected_key or intent.body_sha256 != expected_body_digest or intent.intent_sha256 != expected_intent_digest or
+            intent.admission.principal.value != expected_principal or intent.admission.session_id.value != expected_session or
+            intent.admission.permit_id != expected_permit or intent.admission.project_id != "left" or
+            intent.admission.operation != EXPECTED_OPERATION or intent.admission.resource != EXPECTED_RESOURCE or
+            intent.admission.session_generation != expected_generation or intent.admission.policy_revision != expected_policy:
+        return Err("fixture_audit_golden_mismatch")
+    if mismatch == "audit-fail": return Err("fixture_audit_refusal")
+    val path = intent_root + "/" + intent.intent_sha256
+    val bytes = intent.intent_sha256 + "\n" + intent.operation_key + "\n" + intent.body_sha256 + "\n" + intent.admission.session_id.value + "\n" + intent.admission.permit_id + "\n" + intent.admission.principal.value + "\n" + intent.admission.operation + "\n" + intent.admission.resource + "\n" + intent.admission.session_generation.to_text() + "\n" + intent.admission.policy_revision.to_text()
+    if not file_create_exclusive(path, bytes):
+        val prior = file_read_regular_no_follow_bounded(path, 4096)
+        if prior.is_err() or prior.unwrap() != bytes: return Err("fixture_audit_conflict")
+    if not file_fsync(path) or not directory_fsync(intent_root): return Err("fixture_audit_flush")
+    val persisted = file_read_regular_no_follow_bounded(path, 4096)
+    if persisted.is_err() or persisted.unwrap() != bytes: return Err("fixture_audit_readback")
+    if mismatch == "audit-receipt": return Ok("wrong-intent")
+    Ok(intent.intent_sha256)
+
+fn grant(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1, operation: DevHubProjectOperationV1) -> ExecutionPermitV1:
+    ExecutionPermitV1(permit_id: "fixture-" + session.principal.value, operation: devhub_project_operation_v1(operation),
+        resource: devhub_project_resource_v1(scope), principal: session.principal, session_id: session.session_id,
+        session_generation: session.session_generation, policy_revision: scope.policy_revision, expires_at_ms: 500,
+        durability: if operation == DevHubProjectOperationV1.Read: AuditDurabilityObligation.Buffered else: AuditDurabilityObligation.DurableIntentBeforeEffect)
+
+fn main() -> i64:
+    val private_root = secure_temp_dir(cwd(), "devhub-local-room-")
+    if private_root.is_err(): return 10
+    val audit = secure_temp_dir(private_root.unwrap(), "intents-")
+    if audit.is_err(): return 39
+    intent_root = audit.unwrap()
+    val path = private_root.unwrap() + "/messaging.db"
+    val opened = MessagingRuntime.open(path)
+    if opened.is_err(): return 11
+    var runtime = opened.unwrap()
+    if not runtime.open_direct_room("left-room", "left-workspace", "alice", "bob", 100).accepted: return 12
+    if not runtime.open_direct_room("right-room", "right-workspace", "other", "outside", 100).accepted: return 13
+    if not runtime.open_direct_room("left-second", "left-workspace", "alice", "bob", 100).accepted: return 35
+    var sender = DevHubLocalRoomSenderV1(runtime: runtime)
+    var authority = AuthorityStoreV1.new("team")
+    authority.register_principal("alice")
+    authority.register_principal("bob")
+    val alice = authority.create_session("alice", "alice-device", "fixture", 100, 1000).unwrap()
+    val bob = authority.create_session("bob", "bob-device", "fixture", 100, 1000).unwrap()
+    val scope = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "left", policy_revision: authority.policy_revision)
+    val foreign = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "right", policy_revision: authority.policy_revision)
+    val ap = grant(alice, scope, DevHubProjectOperationV1.MessengerSend)
+    val bp = grant(bob, scope, DevHubProjectOperationV1.MessengerSend)
+    # Diagnose the first failed native admission at its actual owner boundaries.
+    val admitted = devhub_project_authorize_v1(authority, alice, scope, DevHubProjectOperationV1.MessengerSend, ap, 200)
+    if admitted.is_err():
+        print "AUTH=" + admitted.unwrap_err().code
+        return 40
+    val observed_room = sender.runtime.store.room("left-room")
+    if observed_room.is_err():
+        print "ROOM=" + observed_room.unwrap_err()
+        return 41
+    if observed_room.unwrap().room_id.value != "left-room" or observed_room.unwrap().workspace_id.value != "left-workspace":
+        print "ROOM_ID=" + observed_room.unwrap().room_id.value + " WORKSPACE=" + observed_room.unwrap().workspace_id.value
+        return 42
+    val observed_member = sender.runtime.store.has_current_membership("left-room", "alice")
+    if observed_member.is_err():
+        print "MEMBER=" + observed_member.unwrap_err()
+        return 43
+    if not observed_member.unwrap():
+        print "MEMBER=false"
+        return 44
+    val observed_identity = sender.runtime.store.identity("alice")
+    if observed_identity.is_err():
+        print "IDENTITY=" + observed_identity.unwrap_err()
+        return 45
+    if observed_identity.unwrap().identity_id.value != "alice" or observed_identity.unwrap().workspace_id.value != "left-workspace":
+        print "IDENTITY_ID=" + observed_identity.unwrap().identity_id.value + " WORKSPACE=" + observed_identity.unwrap().workspace_id.value
+        return 46
+    expect_intent(alice, scope, "left-room", "same-request", "hello Bob")
+    val first = sender.send(authority, alice, scope, ap, 200, "room-key", "same-request", "  hello Bob  ", lookup, persist_intent)
+    if first.is_err():
+        print "SEND=" + first.unwrap_err()
+        return 14
+    if first.unwrap().duplicate or first.unwrap().room_seq != 1: return 15
+    expect_intent(bob, scope, "left-room", "same-request", "hello Alice")
+    val reply = sender.send(authority, bob, scope, bp, 201, "room-key", "same-request", "hello Alice", lookup, persist_intent)
+    if reply.is_err() or reply.unwrap().duplicate or reply.unwrap().room_seq != 2 or reply.unwrap().message_id == first.unwrap().message_id: return 16
+    expect_intent(alice, scope, "left-second", "same-request", "second room")
+    val second_room = sender.send(authority, alice, scope, ap, 201, "room-key-2", "same-request", "second room", lookup, persist_intent)
+    if second_room.is_err() or second_room.unwrap().duplicate or second_room.unwrap().room_seq != 1 or second_room.unwrap().message_id == first.unwrap().message_id or second_room.unwrap().message_id == reply.unwrap().message_id: return 36
+    val second_replay = sender.send(authority, alice, scope, ap, 202, "room-key-2", "same-request", "second room", lookup, persist_intent)
+    if second_replay.is_err() or not second_replay.unwrap().duplicate or second_replay.unwrap().message_id != second_room.unwrap().message_id or second_replay.unwrap().room_seq != 1: return 37
+    expect_intent(alice, scope, "left-room", "same-request", "hello Bob")
+    val replay = sender.send(authority, alice, scope, ap, 202, "room-key", "same-request", "hello Bob", lookup, persist_intent)
+    if replay.is_err() or not replay.unwrap().duplicate or replay.unwrap().message_id != first.unwrap().message_id or replay.unwrap().room_seq != 1: return 17
+    expect_intent(alice, scope, "left-room", "same-request", "changed intent")
+    val changed = sender.send(authority, alice, scope, ap, 203, "room-key", "same-request", "changed intent", lookup, persist_intent)
+    if changed.is_ok() or changed.unwrap_err() != "local_room_intent_conflict": return 18
+    expect_intent(alice, scope, "left-room", "audit-control", "no effect")
+    for mode in ["audit-fail", "audit-receipt"]:
+        mismatch = mode
+        val denied = sender.send(authority, alice, scope, ap, 203, "room-key", "audit-control", "no effect", lookup, persist_intent)
+        if denied.is_ok() or denied.unwrap_err() != "local_room_intent_unavailable": return 47
+    mismatch = ""
+    val before = lookups
+    if sender.send(authority, alice, foreign, ap, 204, "room-key", "foreign", "no", lookup, persist_intent).is_ok() or lookups != before: return 19
+    var buffered = ap
+    buffered.durability = AuditDurabilityObligation.Buffered
+    val before_intent = intent_calls
+    if sender.send(authority, alice, scope, buffered, 204, "room-key", "buffered", "no", lookup, persist_intent).is_ok() or lookups != before or intent_calls != before_intent: return 48
+    val read_only = grant(alice, scope, DevHubProjectOperationV1.Read)
+    if sender.send(authority, alice, scope, read_only, 204, "room-key", "read-only", "no", lookup, persist_intent).is_ok() or lookups != before: return 20
+    for mode in ["scope", "principal", "workspace", "room", "identity", "room-key"]:
+        mismatch = mode
+        if sender.send(authority, alice, scope, ap, 205, "room-key", "wrong-binding", "no", lookup, persist_intent).is_ok(): return 21
+    mismatch = ""
+    # Remove only the durable membership; the runtime still has its initial
+    # membership snapshot. The fresh store check must deny the local request.
+    if not sender.runtime.store.delete_membership("left-room", "bob").ok: return 22
+    if sender.send(authority, bob, scope, bp, 206, "room-key", "revoked-member", "no", lookup, persist_intent).is_ok(): return 23
+    if not authority.revoke_session(alice.session_id.value): return 24
+    val after_revoke = lookups
+    if sender.send(authority, alice, scope, ap, 207, "room-key", "revoked-session", "no", lookup, persist_intent).is_ok() or lookups != after_revoke: return 25
+    if not sender.runtime.store.close(): return 26
+    val reopened = MessagingRuntime.open(path)
+    if reopened.is_err(): return 27
+    var recovered = reopened.unwrap()
+    val history = recovered.store.message_history("left-room", 0, 10)
+    if history.is_err() or history.unwrap().len() != 2: return 28
+    val messages = history.unwrap()
+    if messages[0].message_id.value != first.unwrap().message_id or messages[0].sender_identity_id.value != "alice" or messages[0].body != "hello Bob": return 29
+    if messages[1].message_id.value != reply.unwrap().message_id or messages[1].sender_identity_id.value != "bob" or messages[1].body != "hello Alice": return 30
+    val other = recovered.store.message_history("right-room", 0, 10)
+    if other.is_err() or other.unwrap().len() != 0: return 31
+    val second_history = recovered.store.message_history("left-second", 0, 10)
+    if second_history.is_err() or second_history.unwrap().len() != 1 or second_history.unwrap()[0].message_id.value != second_room.unwrap().message_id or second_history.unwrap()[0].body != "second room": return 38
+    val count = recovered.store.message_count()
+    if count.is_err() or count.unwrap() != 3: return 32
+    val membership = recovered.store.has_current_membership("left-room", "bob")
+    if membership.is_err() or membership.unwrap(): return 33
+    if not recovered.store.close(): return 34
+    print "PASS local authorized room messages, exact retry, fresh membership and persisted history"
+    0

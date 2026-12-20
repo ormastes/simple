@@ -1,0 +1,229 @@
+# MemBlockDevice — in-memory BlockDevice implementation.
+#
+# Backed by a module-level byte-buffer store keyed by inst_id.
+# This works around interpreter value-semantics: struct field writes on copies
+# are lost; module-level arrays survive across call boundaries.
+#
+# Usage:
+#   val dev = MemBlockDevice.new(256u64, 512u32)
+#   dev.write_sector(2u64, sector_bytes)  -- via BlockDevice trait
+#   val raw = dev.bytes()                  -- returns live backing buffer
+#   dev.write_to_file("/tmp/out.img")
+#
+# Maps to: AC-2 (MemBlockDevice infrastructure layer).
+
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.block_device_owner.{fs_block_device_owner_new_identity}
+
+# Zero-filled `[u8]` of `len` bytes, built with ordinary Simple pushes.
+#
+# The former `rt_bytes_alloc` extern hands back a raw runtime buffer that the
+# interpreter refuses to index-assign into ("invalid assignment: cannot index
+# assign value of type array").
+fn _alloc_zeroed_bytes(len: i64) -> [u8]:
+    var buf: [u8] = []
+    var i = 0
+    while i < len:
+        buf.push(0u8)
+        i = i + 1
+    buf
+use std.io_runtime.{file_write_bytes, file_read_bytes}
+
+# ---------------------------------------------------------------------------
+# Module-level backing store
+# ---------------------------------------------------------------------------
+
+var _mem_bd_next_id: i64              = 1
+var _mem_bd_ids:     [i64]            = []
+var _mem_bd_sectors: [Dict<i64, [u8]>] = []
+var _mem_bd_zero_secs: [[u8]]         = []
+var _mem_bd_ssizes:  [u32]            = []
+var _mem_bd_scounts: [u64]            = []
+
+fn _mem_bd_alloc_id() -> i64:
+    val id = _mem_bd_next_id
+    _mem_bd_next_id = _mem_bd_next_id + 1
+    id
+
+fn _mem_bd_find(inst_id: i64) -> i64:
+    """Return index for inst_id, or -1 if not found."""
+    var i: i64 = 0
+    while i < _mem_bd_ids.len():
+        if _mem_bd_ids[i] == inst_id:
+            return i
+        i = i + 1
+    -1
+
+fn _mem_bd_register(inst_id: i64, sector_count: u64, sector_size: u32):
+    """Register sparse sector storage with a prebuilt zero sector."""
+    val ss = sector_size as i64
+    val zero_sec = _alloc_zeroed_bytes(ss)
+    var empty_sectors: Dict<i64, [u8]> = {}
+    _mem_bd_ids.push(inst_id)
+    _mem_bd_sectors.push(empty_sectors)
+    _mem_bd_zero_secs.push(zero_sec)
+    _mem_bd_ssizes.push(sector_size)
+    _mem_bd_scounts.push(sector_count)
+
+# ---------------------------------------------------------------------------
+# MemBlockDevice struct
+# ---------------------------------------------------------------------------
+
+pub struct MemBlockDevice:
+    """In-memory block device backed by a module-level byte buffer.
+
+    Construct via MemBlockDevice.new(sector_count, sector_size).
+    All reads and writes operate on a flat byte array: lba * sector_size.
+    """
+    inst_id:      i64
+    sector_size_: u32
+    sector_count_: u64
+    mirror_id: u64
+
+impl MemBlockDevice:
+    static fn new(sector_count: u64, sector_size: u32) -> MemBlockDevice:
+        """Create a zeroed in-memory block device."""
+        val id = _mem_bd_alloc_id()
+        _mem_bd_register(id, sector_count, sector_size)
+        MemBlockDevice(
+            inst_id:       id,
+            sector_size_:  sector_size,
+            sector_count_: sector_count,
+            mirror_id: fs_block_device_owner_new_identity(),
+        )
+
+    static fn from_file(path: text, sector_size: u32) -> Result<MemBlockDevice, text>:
+        """Load a raw disk image from `path` into a new in-memory device.
+
+        The write-side mirror of `write_to_file`.  Without this there is no way
+        to mount an image that mkfs already wrote: every consumer had to rebuild
+        the device in memory, so an on-disk dbfs/nvfs image had never actually
+        been opened and read back.  Sector count is derived from the file
+        length, which must be a whole number of sectors.
+        """
+        if sector_size == 0u32:
+            return Err("MemBlockDevice.from_file: sector_size must be non-zero")
+        val buf = file_read_bytes(path)
+        val len = buf.len() as i64
+        if len == 0:
+            return Err("MemBlockDevice.from_file: empty or unreadable image: " + path)
+        val ssize = sector_size as i64
+        if len % ssize != 0:
+            return Err("MemBlockDevice.from_file: image is not a whole number of sectors: " + path)
+        val sector_count = (len / ssize) as u64
+        val id = _mem_bd_alloc_id()
+        _mem_bd_register(id, sector_count, sector_size)
+        val idx = _mem_bd_find(id)
+        if idx < 0:
+            return Err("MemBlockDevice.from_file: device registration failed")
+        var sectors: Dict<i64, [u8]> = {}
+        var lba: i64 = 0
+        val sc_i64 = sector_count as i64
+        while lba < sc_i64:
+            val off = lba * ssize
+            var non_zero = false
+            var j: i64 = 0
+            while j < ssize:
+                if buf[off + j] != 0u8:
+                    non_zero = true
+                    j = ssize
+                else:
+                    j = j + 1
+            if non_zero:
+                var sec: [u8] = []
+                var k: i64 = 0
+                while k < ssize:
+                    sec.push(buf[off + k])
+                    k = k + 1
+                sectors[lba] = sec
+            lba = lba + 1
+        _mem_bd_sectors[idx] = sectors
+        Ok(MemBlockDevice(
+            inst_id:       id,
+            sector_size_:  sector_size,
+            sector_count_: sector_count,
+            mirror_id: fs_block_device_owner_new_identity(),
+        ))
+
+    fn bytes() -> [u8]:
+        """Return the raw backing byte buffer for this device."""
+        val idx = _mem_bd_find(self.inst_id)
+        if idx < 0:
+            return []
+        val sc = _mem_bd_scounts[idx] as i64
+        val ss = _mem_bd_ssizes[idx] as i64
+        val sectors = _mem_bd_sectors[idx]
+        val zero_sec = _mem_bd_zero_secs[idx]
+        var out: [u8] = []
+        var lba: i64 = 0
+        while lba < sc:
+            val sec = if sectors.contains_key(lba): sectors[lba] else: zero_sec
+            var i: i64 = 0
+            while i < ss:
+                out.push(sec[i])
+                i = i + 1
+            lba = lba + 1
+        out
+
+    fn write_to_file(path: text) -> Result<bool, text>:
+        """Write the full backing buffer to a file."""
+        val idx = _mem_bd_find(self.inst_id)
+        if idx < 0:
+            return Err("MemBlockDevice.write_to_file: device not found")
+        val buf = self.bytes()
+        if file_write_bytes(path, buf):
+            Ok(true)
+        else:
+            Err("MemBlockDevice.write_to_file: write failed: " + path)
+
+# ---------------------------------------------------------------------------
+# BlockDevice trait conformance
+# ---------------------------------------------------------------------------
+
+impl BlockDevice for MemBlockDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        """Return sector bytes from backing store at the given LBA."""
+        val idx = _mem_bd_find(self.inst_id)
+        if idx < 0:
+            return Err("MemBlockDevice: device not found")
+        val sc = _mem_bd_scounts[idx]
+        if lba >= sc:
+            return Err("MemBlockDevice.read_sector: lba out of range")
+        val key = lba as i64
+        val sectors = _mem_bd_sectors[idx]
+        if sectors.contains_key(key):
+            return Ok(sectors[key])
+        Ok(_mem_bd_zero_secs[idx])
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        """Write data into backing store at the given LBA."""
+        val idx = _mem_bd_find(self.inst_id)
+        if idx < 0:
+            return Err("MemBlockDevice: device not found")
+        val sc = _mem_bd_scounts[idx]
+        if lba >= sc:
+            return Err("MemBlockDevice.write_sector: lba out of range")
+        val ss = _mem_bd_ssizes[idx] as i64
+        val key = lba as i64
+        var sectors = _mem_bd_sectors[idx]
+        var sec: [u8] = if sectors.contains_key(key): sectors[key] else: _mem_bd_zero_secs[idx]
+        var i: i64 = 0
+        while (i < ss) and (i < data.len()):
+            sec[i] = data[i]
+            i = i + 1
+        sectors[key] = sec
+        _mem_bd_sectors[idx] = sectors
+        Ok(true)
+
+    fn sector_size() -> u32:
+        self.sector_size_
+
+    fn sector_count() -> u64:
+        self.sector_count_
+
+    fn mirror_identity() -> u64:
+        self.mirror_id
+
+    me fn flush() -> Result<bool, text>:
+        # Writes update the sole in-memory backing store synchronously.
+        Ok(true)

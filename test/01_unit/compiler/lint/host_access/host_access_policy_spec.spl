@@ -1,0 +1,82 @@
+"""
+## Purpose and audience
+
+Unit specification for the shared SoSIX/HAL host-access policy evaluator,
+origin classifier, child-policy narrowing, and semantic source checker.
+"""
+# @manual_section: host access policy unit tests
+# @req: REQ-HOST-ACCESS-001
+# @req: REQ-HOST-ACCESS-002
+# @req: REQ-HOST-ACCESS-004
+
+use std.spec.*
+use compiler.common.host_access.policy.{
+    HostAccessPolicy, HostAccessGrant, HostAccessRequest,
+    classify_native_origin, parse_host_access_policy_sdn,
+    narrow_host_access_policy, evaluate_host_access_grant,
+    default_host_access_policy, host_access_site_fingerprint
+}
+use compiler.semantics.lint.host_access.checker.{
+    check_host_access, check_host_access_default
+}
+
+describe "Host-access pure policy & origin classification":
+    context "when classifying pure vs native/HAL origins":
+        it "treats pure local rt_example as pure_simple and approves it":
+            # @req REQ-HOST-ACCESS-001
+            val origin = classify_native_origin("rt_example", false, false, true)
+            expect(origin).to_equal("pure_simple")
+            val req = HostAccessRequest(
+                module_binding: "src/app/cfg/loader.spl",
+                symbol: "rt_example",
+                origin_kind: origin,
+                execution_domain: "target_runtime",
+                target: "x86_64-linux-gnu",
+                phase: "runtime",
+                entry: "load",
+                declared_tag_id: "",
+                today_iso: "2026-12-02"
+            )
+            val dec = evaluate_host_access_grant(default_host_access_policy(), req)
+            expect(dec.status).to_equal("Approved")
+
+        it "classifies baremetal MMIO and inline asm/syscall into HAL origins":
+            # @req REQ-HOST-ACCESS-002
+            expect(classify_native_origin("rt_mmio_read_u32", true, false, false)).to_equal("hal_mmio")
+            expect(classify_native_origin("syscall_raw", true, true, false)).to_equal("hal_asm_syscall")
+            expect(classify_native_origin("sqrt", true, false, false)).to_equal("pure_foreign_math")
+            expect(classify_native_origin("opaque_vendor_fn", true, false, false)).to_equal("unknown")
+
+    context "when narrowing child policy against root policy":
+        it "forbids adding new grants or widening target/bindings":
+            # @req REQ-HOST-ACCESS-004
+            val parent = default_host_access_policy()
+            val child_sdn = """
+host_access_grants |id, owner, role, binding, execution_domain, target, phase, operation, native_bindings, permitted_entry, lifetime, reason, evidence, expires_on|
+    startup.linux.map_image, "runtime-loader", "startup_adapter", "src/compiler/99.loader/smf_mmap_native.spl", "target_runtime", "x86_64-linux-gnu", "pre_runtime", "vm.map_initial_image", "rt_mmap_raw;rt_munmap_raw;rt_invented_widening", "native_image_entry", "architectural", "narrowed", "spec", ""
+    evil.invented.grant, "evil", "startup_adapter", "src/app/evil.spl", "target_runtime", "*", "runtime", "fs.open", "rt_file_open", "main", "architectural", "invented", "none", ""
+"""
+            val child = parse_host_access_policy_sdn(child_sdn)
+            val narrowed = narrow_host_access_policy(parent, child)
+            expect(narrowed.grants.len()).to_equal(1)
+            expect(narrowed.grants[0].id).to_equal("startup.linux.map_image")
+            expect(narrowed.grants[0].native_bindings.len()).to_equal(2)
+
+    context "when checking semantic source fixtures":
+        it "rejects aliased raw file primitive in portable code and approves pure rt_example":
+            # @req REQ-HOST-ACCESS-001
+            val ob = "{"
+            val cb = "}"
+            val src = "use std.nogc_async_mut.sffi.fs." + ob + "rt_file_open as open_cfg" + cb + "\nfn rt_example(x: i64) -> i64: x + 1\nfn load():\n    val a = rt_example(1)\n    val b = open_cfg(\"/etc/hosts\", 0)\n"
+            val findings = check_host_access_default(src, "src/app/cfg/loader.spl")
+            expect(findings.len()).to_be_greater_than(0)
+            expect(findings[0].code).to_equal("HOST-ACCESS-001")
+            expect(findings[0].resolved_target).to_equal("rt_file_open")
+
+        it "rejects public raw-handle leaks with HOST-ACCESS-008":
+            # @req REQ-HOST-ACCESS-002
+            val src = "pub fn open_cfg(path: text) -> RawFd:\n    0\n"
+            val findings = check_host_access_default(src, "src/lib/portable/cfg.spl")
+            expect(findings.len()).to_equal(1)
+            expect(findings[0].code).to_equal("HOST-ACCESS-008")
+            expect(findings[0].replacement).to_equal("SosixDescriptor")

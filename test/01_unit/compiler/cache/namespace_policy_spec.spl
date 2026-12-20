@@ -1,0 +1,52 @@
+use std.spec
+use compiler.driver.cache.remote.namespace_policy.{
+    CacheNamespace, namespace_policy_for_attestation, namespace_policy_developer_default,
+    namespace_policy_may_write, namespace_policy_can_ever_write_main,
+    cache_namespace_digest, cache_namespace_path
+}
+
+fn branch_ns(branch: text, workspace: text) -> CacheNamespace:
+    CacheNamespace(kind: "branch", repository_id: "repo", trust: "trusted_branch_ci",
+        target_profile: "linux", schema_version: 2, branch_identity: branch, workspace_id: workspace)
+
+describe "Remote cache namespaces":
+    it "keeps developer writes local":
+        val p = namespace_policy_developer_default("dev")
+        expect(namespace_policy_may_write(p, "workspace")).to_equal(true)
+        expect(namespace_policy_may_write(p, "machine")).to_equal(true)
+        expect(namespace_policy_may_write(p, "main")).to_equal(false)
+        expect(namespace_policy_may_write(p, "branch")).to_equal(false)
+
+    it "withholds remote writes for incomplete or rejected attestations":
+        val role = "trusted_main_ci"
+        for p in [
+            namespace_policy_for_attestation(role, "u", "", "wf", true, false, true),
+            namespace_policy_for_attestation(role, "u", "id", "", true, false, true),
+            namespace_policy_for_attestation(role, "u", "id", "wf", false, false, true),
+            namespace_policy_for_attestation(role, "u", "id", "wf", true, true, true),
+            namespace_policy_for_attestation("unknown", "u", "id", "wf", true, false, true)
+        ]:
+            expect(namespace_policy_can_ever_write_main(p)).to_equal(false)
+            expect(namespace_policy_may_write(p, "main")).to_equal(false)
+            expect(namespace_policy_may_write(p, "branch")).to_equal(false)
+
+    it "restricts branch CI to enabled branch namespaces":
+        for enabled in [false, true]:
+            val p = namespace_policy_for_attestation("trusted_branch_ci", "u", "id", "wf", true, false, enabled)
+            expect(namespace_policy_may_write(p, "branch")).to_equal(enabled)
+            expect(namespace_policy_may_write(p, "main")).to_equal(false)
+
+    it "allows attested main and release producers to write only main remotely":
+        for role in ["trusted_main_ci", "release_ci"]:
+            val p = namespace_policy_for_attestation(role, "u", "id", "wf", true, false, true)
+            expect(namespace_policy_may_write(p, "main")).to_equal(true)
+            expect(namespace_policy_may_write(p, "branch")).to_equal(false)
+            expect(namespace_policy_may_write(p, "unknown")).to_equal(false)
+
+    it "binds the branch identity and excludes local workspace state":
+        val ns = branch_ns("topic", "local")
+        val digest = cache_namespace_digest(ns)
+        expect(digest.len()).to_equal(64)
+        expect(cache_namespace_digest(branch_ns("topic", "other"))).to_equal(digest)
+        expect(cache_namespace_digest(branch_ns("next", "local")) == digest).to_equal(false)
+        expect(cache_namespace_path(ns)).to_equal("actions/branch/" + digest)

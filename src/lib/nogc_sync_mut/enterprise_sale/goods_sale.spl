@@ -1,0 +1,492 @@
+"""
+# Goods-Sale Vertical — catalog, stock ledger, guarded orders, journal
+
+The first proving vertical of the Simple Enterprise Suite (lane
+`.spipe/simple_enterprise_suite`, AC-9/AC-10; assessment §7.1):
+
+    catalog -> stock -> guarded order -> payment -> balanced journal -> refund
+
+Every write runs the frozen guarded sequence over the durable store:
+
+    session -> rbac -> domain validation -> idempotency -> effects in one UoW
+
+Effects committed together in the unit of work: the domain event, the stock
+movement, the balanced journal postings, the outbox event, the audit record,
+and the idempotency key — so a replayed command produces exactly one effect
+and a rollback carries none (atomicity on ACID backends; see the store's
+backend-honesty docstring).
+
+Storage model is insert-only + derive (compatible with both backends and
+with the assessment's immutable-ledger rule):
+- `stock_moves`: signed deltas; available stock = sum of a tenant's deltas.
+- `order_events`: order status is derived from its event stream.
+- `journal`: debit/credit postings; `sale_journal_balanced` checks that a
+  tenant's total debits equal total credits (per-order balance follows from
+  postings only ever being written as debit/credit pairs via `post_journal`).
+"""
+
+use std.nogc_sync_mut.enterprise_store.store.{
+    EnterpriseStore, store_migrate, store_rows, store_insert_row,
+    uow_begin, uow_commit, uow_rollback
+}
+use std.nogc_sync_mut.enterprise_store.records.{
+    idempotency_seen, idempotency_result, idempotency_record,
+    outbox_append, audit_append, journal_post_allowed
+}
+use std.nogc_sync_mut.ffi.system.{time_now}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_post_pair}
+use std.nogc_sync_mut.enterprise_finance.finance.{fin_order_ar_open}
+use std.nogc_sync_mut.enterprise_tax.tax.{tax_round_half_up, tax_effective_rate_bp}
+use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, Money,
+    CommandEnvelope, CommandResult,
+    accepted, denied, session_valid, role_allows
+}
+
+# =============================================================================
+# Schema
+# =============================================================================
+
+fn sale_setup(store: EnterpriseStore) -> bool:
+    var ok = store_migrate(store, "sale_001_products",
+        "CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY, tenant_id TEXT, sku TEXT, name TEXT, price_cents TEXT, currency TEXT)")
+    ok = ok and store_migrate(store, "sale_002_stock_moves",
+        "CREATE TABLE IF NOT EXISTS stock_moves (id INTEGER PRIMARY KEY, tenant_id TEXT, sku TEXT, delta TEXT, reason TEXT, order_id TEXT)")
+    ok = ok and store_migrate(store, "sale_003_order_events",
+        "CREATE TABLE IF NOT EXISTS order_events (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, event TEXT, detail TEXT)")
+    ok = ok and store_migrate(store, "sale_004_journal",
+        "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
+    ok
+
+# =============================================================================
+# Catalog and stock administration (admin-guarded)
+# =============================================================================
+
+fn sale_add_product(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, sku: text, name: text, price: Money) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", sku)
+    if not role_allows(who.role, "sale.catalog.admin"):
+        return denied("forbidden", sku)
+    if sku == "" or not _sale_line_field_ok(sku) or price.amount_cents <= 0 or price.currency == "":
+        return denied("invalid-record", sku)
+    store_insert_row(store,
+        "INSERT INTO products (tenant_id, sku, name, price_cents, currency) VALUES (?, ?, ?, ?, ?)",
+        [tenant.tenant_id, sku, name, "{price.amount_cents}", price.currency])
+    audit_append(store, tenant.tenant_id, who.actor_id, "catalog.product.add", sku)
+    accepted(sku)
+
+fn sale_receive_stock(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, sku: text, qty: i64) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", sku)
+    if not role_allows(who.role, "sale.stock.admin"):
+        return denied("forbidden", sku)
+    if qty <= 0:
+        return denied("invalid-record", sku)
+    store_insert_row(store,
+        "INSERT INTO stock_moves (tenant_id, sku, delta, reason, order_id) VALUES (?, ?, ?, ?, ?)",
+        [tenant.tenant_id, sku, "{qty}", "receive", ""])
+    audit_append(store, tenant.tenant_id, who.actor_id, "stock.receive", sku + ":{qty}")
+    accepted(sku)
+
+# =============================================================================
+# Derived reads (pure-Simple filtering; see store docstring)
+# =============================================================================
+
+fn sale_product_price(store: EnterpriseStore, tenant_id: text, sku: text) -> i64:
+    val rows = store_rows(store, "products", "id, tenant_id, sku, name, price_cents, currency")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "sku") == sku:
+            return int(sqlite_row_get(row, "price_cents"))
+    -1
+
+fn sale_available_stock(store: EnterpriseStore, tenant_id: text, sku: text) -> i64:
+    var total: i64 = 0
+    val rows = store_rows(store, "stock_moves", "id, tenant_id, sku, delta, reason, order_id")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "sku") == sku:
+            total = total + int(sqlite_row_get(row, "delta"))
+    total
+
+# sale_order_status derives the order's current status from its event stream:
+# "" (unknown) -> created -> paid -> refunded
+fn sale_order_status(store: EnterpriseStore, tenant_id: text, order_id: text) -> text:
+    var status = ""
+    val rows = store_rows(store, "order_events", "id, tenant_id, order_id, event, detail")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id:
+            status = sqlite_row_get(row, "event")
+    status
+
+# sale_journal_balanced verifies total debits equal total credits for the
+# tenant — the ledger-balance invariant (assessment: zero unbalanced journals).
+fn sale_journal_balanced(store: EnterpriseStore, tenant_id: text) -> bool:
+    var debits: i64 = 0
+    var credits: i64 = 0
+    val rows = store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") != tenant_id:
+            continue
+        val amount = int(sqlite_row_get(row, "amount_cents"))
+        if sqlite_row_get(row, "side") == "debit":
+            debits = debits + amount
+        else:
+            credits = credits + amount
+    debits == credits
+
+# =============================================================================
+# Guarded order commands
+# =============================================================================
+
+# post_journal routes through the shared period seam (enterprise_gl.gl.gl_post_pair):
+# a posting dated inside a closed finance period is refused (false, no rows).
+# Postings from this module are dated "now" (server wall clock), sampled ONCE
+# per command so the pre-UoW `journal_post_allowed` check and the write agree.
+fn post_journal(store: EnterpriseStore, tenant_id: text, order_id: text, debit_account: text, credit_account: text, amount_cents: i64, posted_at_epoch: i64) -> bool:
+    gl_post_pair(store, tenant_id, order_id, debit_account, credit_account, amount_cents, posted_at_epoch)
+
+# sale_place_order executes the guarded sequence for a new order of `qty`
+# units of `sku`. Replaying the same idempotency key returns the recorded
+# result WITHOUT a second effect. No tax jurisdiction: the order is untaxed
+# (see sale_place_order_taxed).
+fn sale_place_order(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, order_id: text, sku: text, qty: i64) -> CommandResult:
+    sale_place_order_taxed(store, session, tenant, who, envelope, order_id, sku, qty, "")
+
+# SALE_TAX_CATEGORY is the enterprise_tax category this owner sells under.
+val SALE_TAX_CATEGORY = "goods"
+
+# sale_order_rate_bp resolves the order's tax rate through the tax owner
+# (enterprise_tax): 0 for an untaxed order (empty jurisdiction), -1 for a
+# jurisdiction with no configured rate (unknown or mistyped) — the caller
+# denies that rather than accept the order untaxed.
+fn sale_order_rate_bp(store: EnterpriseStore, tenant_id: text, jurisdiction: text) -> i64:
+    if jurisdiction == "":
+        return 0
+    tax_effective_rate_bp(store, tenant_id, jurisdiction, SALE_TAX_CATEGORY)
+
+# sale_order_jurisdiction reads the tax jurisdiction stored on the order's
+# `created` event ("" for an untaxed or unknown order).
+fn sale_order_jurisdiction(store: EnterpriseStore, tenant_id: text, order_id: text) -> text:
+    val marker = ";jurisdiction="
+    val rows = store_rows(store, "order_events", "id, tenant_id, order_id, event, detail")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id and sqlite_row_get(row, "event") == "created":
+            # split, not offsets: no code-point/byte offset mixing on non-ASCII.
+            val parts = sqlite_row_get(row, "detail").split(marker)
+            if parts.len() < 2:
+                return ""
+            return parts[1]
+    ""
+
+# sale_order_line_jurisdictions reads back the per-line jurisdictions of an
+# order placed through sale_place_order_lines (`created` detail
+# `sku:qty@jurisdiction|...`), in line order — one element for a one-line
+# order placed that way. [] for an unknown order and for an order placed
+# through sale_place_order(_taxed) (detail `sku:qty[;jurisdiction=J]`; read
+# that with sale_order_jurisdiction).
+# sale_place_order_lines rejects `|` and `@` in skus and jurisdictions, so
+# each multi-line segment splits on `@` into exactly two parts whose first
+# part is `sku:qty`; anything else is not a multi-line detail.
+fn sale_order_line_jurisdictions(store: EnterpriseStore, tenant_id: text, order_id: text) -> [text]:
+    var out: [text] = []
+    val rows = store_rows(store, "order_events", "id, tenant_id, order_id, event, detail")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id and sqlite_row_get(row, "event") == "created":
+            val detail = sqlite_row_get(row, "detail")
+            if detail.contains(";jurisdiction="):
+                return []
+            for segment in detail.split("|"):
+                val parts = segment.split("@")
+                if parts.len() != 2 or not parts[0].contains(":"):
+                    return []
+                out.push(parts[1])
+            return out
+    out
+
+# _sale_line_field_ok: a sku or jurisdiction must not carry an order-detail
+# delimiter (`|` `@` `:` `;`), or a stored `created` detail could not be read
+# back unambiguously (a single-line `KIT:2@EU:1` would parse as the lines form).
+fn _sale_line_field_ok(value: text) -> bool:
+    not value.contains("|") and not value.contains("@") and not value.contains(":") and not value.contains(";")
+
+# sale_place_order_taxed is sale_place_order for a taxed jurisdiction: the
+# receivable is tax-inclusive. Journal (one UoW, via gl_post_pair):
+#   Dr accounts_receivable net / Cr sales_revenue net
+#   Dr accounts_receivable tax / Cr tax_payable   tax
+# so AR = net + tax, revenue = net, tax_payable = tax, and the journal balances.
+fn sale_place_order_taxed(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, order_id: text, sku: text, qty: i64, jurisdiction: text) -> CommandResult:
+    # 1. session
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", order_id)
+    # 2. rbac
+    if not role_allows(who.role, "sale.order.place"):
+        return denied("forbidden", order_id)
+    # 3. domain validation
+    if qty <= 0 or order_id == "":
+        return denied("invalid-record", order_id)
+    if not _sale_line_field_ok(sku):
+        return denied("invalid-record", sku)
+    if not _sale_line_field_ok(jurisdiction):
+        return denied("invalid-record", jurisdiction)
+    val price = sale_product_price(store, tenant.tenant_id, sku)
+    if price < 0:
+        return denied("not-found", sku)
+    # A named jurisdiction with no configured rate is a mistyped or unknown
+    # jurisdiction: deny before any effect rather than book the order untaxed.
+    # Rates are insert-only, so this is state-independent and stays here.
+    val rate_bp = sale_order_rate_bp(store, tenant.tenant_id, jurisdiction)
+    if rate_bp < 0:
+        return denied("invalid-record", jurisdiction)
+    # 4. idempotency — a replay returns the recorded outcome, no new effect.
+    # The rungs stay in the frozen order, but STATE-DEPENDENT feasibility is a
+    # question about a command that has NOT yet been recorded: this order's own
+    # effect reduced the very stock the check reads, so re-judging a replay
+    # would deny a command that was already accepted. Identity and shape checks
+    # above (invalid-record, not-found) are state-independent and stay
+    # unconditional.
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    # An order id names one document: a second order under the same id with a
+    # new idempotency key would post a second receivable (WP-17). Like stock,
+    # this is state-dependent on the command's own effect, so a replay skips it.
+    if not replayed and sale_order_status(store, tenant.tenant_id, order_id) != "":
+        return denied("invalid-record", order_id)
+    if not replayed and sale_available_stock(store, tenant.tenant_id, sku) < qty:
+        return denied("insufficient-stock", sku)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    # 4b. period lock — asked only of a command that will actually post (a
+    # replay above posts nothing), and BEFORE the unit of work opens so a
+    # denial writes nothing at all (see the rollback caveat in the finance guide).
+    val posted_at = time_now()
+    if not journal_post_allowed(store, tenant.tenant_id, posted_at):
+        return denied("invalid-transition", order_id)
+    val net_cents = price * qty
+    # Per-line round-half-up on the minor unit (tax.spl tax_round_half_up).
+    val tax_cents = tax_round_half_up(net_cents, rate_bp)
+    val created_detail = if jurisdiction == "": sku + ":{qty}" else: sku + ":{qty};jurisdiction=" + jurisdiction
+    # 5. effects — one unit of work
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO order_events (tenant_id, order_id, event, detail) VALUES (?, ?, ?, ?)",
+        [tenant.tenant_id, order_id, "created", created_detail])
+    store_insert_row(store,
+        "INSERT INTO stock_moves (tenant_id, sku, delta, reason, order_id) VALUES (?, ?, ?, ?, ?)",
+        [tenant.tenant_id, sku, "{0 - qty}", "reserve", order_id])
+    if not post_journal(store, tenant.tenant_id, order_id, "accounts_receivable", "sales_revenue", net_cents, posted_at) or
+            not post_journal(store, tenant.tenant_id, order_id, "accounts_receivable", "tax_payable", tax_cents, posted_at):
+        uow_rollback(store)
+        return denied("invalid-transition", order_id)
+    outbox_append(store, tenant.tenant_id, "sales.order.created", order_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "order.create", order_id)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, order_id)
+    uow_commit(store)
+    accepted(order_id)
+
+# sale_place_order_lines books ONE order over several (sku, qty, jurisdiction)
+# lines — the multi-line owner quote_accept converts through (WP-17). Same
+# guarded sequence as sale_place_order_taxed; tax is rounded per line. Journal:
+#   Dr accounts_receivable net_total / Cr sales_revenue net_total (one pair)
+#   Dr accounts_receivable tax_total / Cr tax_payable  tax_total
+# One revenue credit keeps order_amount (refund, payment) exact; one reserve
+# stock move per line, all returned by sale_refund_order. The `created` event
+# lists the lines as `sku:qty@jurisdiction|...` with no `;jurisdiction=`
+# marker, so sale_order_jurisdiction reports "" (no single jurisdiction) and
+# sale_order_line_jurisdictions reads the per-line jurisdictions back.
+fn sale_place_order_lines(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, order_id: text, skus: [text], qtys: [i64], jurisdictions: [text]) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", order_id)
+    if not role_allows(who.role, "sale.order.place"):
+        return denied("forbidden", order_id)
+    val n = skus.len()
+    if order_id == "" or n == 0 or qtys.len() != n or jurisdictions.len() != n:
+        return denied("invalid-record", order_id)
+    var net_total: i64 = 0
+    var tax_total: i64 = 0
+    var details: [text] = []
+    var i = 0
+    while i < n:
+        if qtys[i] <= 0:
+            return denied("invalid-record", order_id)
+        if not _sale_line_field_ok(skus[i]):
+            return denied("invalid-record", skus[i])
+        if not _sale_line_field_ok(jurisdictions[i]):
+            return denied("invalid-record", jurisdictions[i])
+        val price = sale_product_price(store, tenant.tenant_id, skus[i])
+        if price < 0:
+            return denied("not-found", skus[i])
+        val rate_bp = sale_order_rate_bp(store, tenant.tenant_id, jurisdictions[i])
+        if rate_bp < 0:
+            return denied("invalid-record", jurisdictions[i])
+        val line_net = price * qtys[i]
+        net_total = net_total + line_net
+        tax_total = tax_total + tax_round_half_up(line_net, rate_bp)
+        details.push(skus[i] + ":{qtys[i]}@" + jurisdictions[i])
+        i = i + 1
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if not replayed and sale_order_status(store, tenant.tenant_id, order_id) != "":
+        return denied("invalid-record", order_id)
+    if not replayed:
+        # Stock per sku over ALL lines naming it, so two lines of one sku
+        # cannot each pass against the same units.
+        var j = 0
+        while j < n:
+            var need: i64 = 0
+            var k = 0
+            while k < n:
+                if skus[k] == skus[j]:
+                    need = need + qtys[k]
+                k = k + 1
+            if sale_available_stock(store, tenant.tenant_id, skus[j]) < need:
+                return denied("insufficient-stock", skus[j])
+            j = j + 1
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    val posted_at = time_now()
+    if not journal_post_allowed(store, tenant.tenant_id, posted_at):
+        return denied("invalid-transition", order_id)
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO order_events (tenant_id, order_id, event, detail) VALUES (?, ?, ?, ?)",
+        [tenant.tenant_id, order_id, "created", details.join("|")])
+    var m = 0
+    while m < n:
+        store_insert_row(store,
+            "INSERT INTO stock_moves (tenant_id, sku, delta, reason, order_id) VALUES (?, ?, ?, ?, ?)",
+            [tenant.tenant_id, skus[m], "{0 - qtys[m]}", "reserve", order_id])
+        m = m + 1
+    if not post_journal(store, tenant.tenant_id, order_id, "accounts_receivable", "sales_revenue", net_total, posted_at) or
+            not post_journal(store, tenant.tenant_id, order_id, "accounts_receivable", "tax_payable", tax_total, posted_at):
+        uow_rollback(store)
+        return denied("invalid-transition", order_id)
+    outbox_append(store, tenant.tenant_id, "sales.order.created", order_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "order.create", order_id)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, order_id)
+    uow_commit(store)
+    accepted(order_id)
+
+# sale_pay_order marks payment received: cash debit clears the receivable.
+fn sale_pay_order(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, order_id: text) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", order_id)
+    if not role_allows(who.role, "sale.order.pay"):
+        return denied("forbidden", order_id)
+    val status = sale_order_status(store, tenant.tenant_id, order_id)
+    # An unknown order is state-INDEPENDENT (this command never creates one),
+    # so it is denied unconditionally. The created -> paid transition is
+    # state-DEPENDENT on this command's own effect and is therefore asked only
+    # of a command not already recorded.
+    if status == "":
+        return denied("invalid-record", order_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if not replayed and status != "created":
+        return denied("invalid-record", order_id)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    # Period lock — only for a command that will actually post, before the UoW.
+    val posted_at = time_now()
+    if not journal_post_allowed(store, tenant.tenant_id, posted_at):
+        return denied("invalid-transition", order_id)
+    # Collect only the order's OPEN receivable (AR debits - credits under its
+    # ref), not the original revenue: a partial GL settlement already credited
+    # part of it, and crediting the full amount again would drive AR negative
+    # (WP-17 review). A fully settled order is recorded paid with no posting.
+    val open_cents = fin_order_ar_open(store, tenant.tenant_id, order_id)
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO order_events (tenant_id, order_id, event, detail) VALUES (?, ?, ?, ?)",
+        [tenant.tenant_id, order_id, "paid", ""])
+    if open_cents > 0 and not post_journal(store, tenant.tenant_id, order_id, "cash", "accounts_receivable", open_cents, posted_at):
+        uow_rollback(store)
+        return denied("invalid-transition", order_id)
+    outbox_append(store, tenant.tenant_id, "payment.captured", order_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "order.pay", order_id)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, order_id)
+    uow_commit(store)
+    accepted(order_id)
+
+# sale_refund_order reverses a paid order: stock returns, revenue and cash
+# reverse — the journal stays balanced.
+fn sale_refund_order(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, order_id: text) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", order_id)
+    if not role_allows(who.role, "sale.order.refund"):
+        return denied("forbidden", order_id)
+    val status = sale_order_status(store, tenant.tenant_id, order_id)
+    # Same split as sale_pay_order: unknown order is state-independent and
+    # denied unconditionally; the paid -> refunded transition is state-dependent
+    # on this command's own effect and is asked only of a not-yet-recorded one.
+    if status == "":
+        return denied("invalid-record", order_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if not replayed and status != "paid":
+        return denied("invalid-record", order_id)
+    if replayed:
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    # Period lock — only for a command that will actually post, before the UoW.
+    val posted_at = time_now()
+    if not journal_post_allowed(store, tenant.tenant_id, posted_at):
+        return denied("invalid-transition", order_id)
+    val amount = order_amount(store, tenant.tenant_id, order_id)
+    val order_tax = order_tax_amount(store, tenant.tenant_id, order_id)
+    val order_skus = sale_order_sku_qtys(store, tenant.tenant_id, order_id)
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO order_events (tenant_id, order_id, event, detail) VALUES (?, ?, ?, ?)",
+        [tenant.tenant_id, order_id, "refunded", ""])
+    for order_sku in order_skus:
+        store_insert_row(store,
+            "INSERT INTO stock_moves (tenant_id, sku, delta, reason, order_id) VALUES (?, ?, ?, ?, ?)",
+            [tenant.tenant_id, order_sku.0, "{order_sku.1}", "refund-return", order_id])
+    # The tax collected at order time goes back to the customer too: the
+    # tax_payable credit is reversed (Dr tax_payable / Cr cash), so a refund
+    # returns the full tax-inclusive amount and the journal stays balanced.
+    if not post_journal(store, tenant.tenant_id, order_id, "sales_revenue", "cash", amount, posted_at) or
+            not post_journal(store, tenant.tenant_id, order_id, "tax_payable", "cash", order_tax, posted_at):
+        uow_rollback(store)
+        return denied("invalid-transition", order_id)
+    outbox_append(store, tenant.tenant_id, "sales.order.refunded", order_id)
+    audit_append(store, tenant.tenant_id, who.actor_id, "order.refund", order_id)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, order_id)
+    uow_commit(store)
+    accepted(order_id)
+
+# =============================================================================
+# Internal derivations
+# =============================================================================
+
+# order_amount derives the order's revenue amount from its journal postings
+# (the sales_revenue credit recorded at creation).
+fn order_amount(store: EnterpriseStore, tenant_id: text, order_id: text) -> i64:
+    val rows = store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id:
+            if sqlite_row_get(row, "account") == "sales_revenue" and sqlite_row_get(row, "side") == "credit":
+                return int(sqlite_row_get(row, "amount_cents"))
+    0
+
+# order_tax_amount derives the tax posted at order creation: the sum of the
+# order's tax_payable credits (0 for an untaxed order).
+fn order_tax_amount(store: EnterpriseStore, tenant_id: text, order_id: text) -> i64:
+    var total: i64 = 0
+    val rows = store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id:
+            if sqlite_row_get(row, "account") == "tax_payable" and sqlite_row_get(row, "side") == "credit":
+                total = total + int(sqlite_row_get(row, "amount_cents"))
+    total
+
+# sale_order_sku_qtys: every (sku, qty) reserve movement of the order, in order —
+# one per line of a multi-line order.
+fn sale_order_sku_qtys(store: EnterpriseStore, tenant_id: text, order_id: text) -> [(text, i64)]:
+    var out: [(text, i64)] = []
+    val rows = store_rows(store, "stock_moves", "id, tenant_id, sku, delta, reason, order_id")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id:
+            if sqlite_row_get(row, "reason") == "reserve":
+                out.push((sqlite_row_get(row, "sku"), 0 - int(sqlite_row_get(row, "delta"))))
+    out
+
+export sale_setup
+export sale_add_product, sale_receive_stock
+export sale_product_price, sale_available_stock, sale_order_status, sale_order_jurisdiction, sale_order_line_jurisdictions, sale_order_sku_qtys, sale_journal_balanced
+export sale_place_order, sale_place_order_taxed, sale_place_order_lines, sale_pay_order, sale_refund_order

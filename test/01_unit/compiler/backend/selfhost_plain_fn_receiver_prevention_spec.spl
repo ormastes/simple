@@ -1,0 +1,250 @@
+# Prevention spec for bug:
+# doc/08_tracking/bug/db/selfhost_plain_fn_receiver_not_value_copy_2026-12-15.sdn
+#
+# Verifies:
+# 1. interpreter_places.spl removes the artificial plain-fn self-store rejection
+#    so plain `fn` receivers mutate their local frame binding via store_binding.
+# 2. Both HIR interpreter specs (`interpreter_backend_walker_slice4_spec.spl` and
+#    `interpreter_free_me_receiver_copyback_hir_spec.spl`) lock in plain-fn local
+#    value-copy semantics ("int:1" and no caller mutation).
+# 3. Value-type struct copy isolation holds for scalar fields on `rc.71` while
+#    Stage 2 HIR runtime rebuild verification proceeds under `waiting_verify`.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn _pfn_hir_run(src: text) -> text:
+    val module = parse_full_frontend(src, "pfn_prev_main.spl", "pfn_prev_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("pfn_prev_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+val _PFN_ORACLE_PRELUDE = """
+struct FuBox:
+    n: i64
+    items: [i64]
+
+fn fu_box(n: i64) -> FuBox:
+    FuBox(n: n, items: [])
+
+struct FuOuter:
+    inner: FuBox
+
+fn fu_outer() -> FuOuter:
+    FuOuter(inner: fu_box(0))
+
+me fu_push(w: FuBox, v: i64):
+    w.items.push(v)
+    w.n = w.n + v
+
+me fu_outer_bump(w: FuOuter, v: i64):
+    w.inner.n = w.inner.n + v
+
+fn fu_mut_bump(mut w: FuBox, v: i64):
+    w.n = w.n + v
+
+fn fu_add(b: FuBox, v: i64):
+    b.items.push(v)
+    b.n = v
+
+impl FuBox:
+    me absorb(other: FuBox) -> i64:
+        other.n = 99
+        self.n = self.n + 1
+        self.n
+    me absorb_push(other: FuBox):
+        other.items.push(9)
+    me mbump(v: i64):
+        self.n = self.n + v
+
+impl FuOuter:
+    fn hop_method(v: i64):
+        self.inner.mbump(v)
+    fn hop_free_inner(v: i64) -> i64:
+        fu_push(self.inner, v)
+        self.inner.n
+    fn hop_free_self(v: i64):
+        fu_outer_bump(self, v)
+    fn hop_mut(v: i64):
+        fu_mut_bump(self.inner, v)
+    me me_hop_free_inner(v: i64):
+        fu_push(self.inner, v)
+
+struct FuBag:
+    n: i64
+    items: [i64]
+    inner: FuBox
+
+impl FuBag:
+    fn add(v: i64):
+        self.items.push(v)
+    fn add_and_hop(v: i64):
+        self.items.push(v)
+        fu_push(self.inner, v)
+    fn set_n(v: i64):
+        self.n = v
+
+struct FuMid:
+    inner: FuBox
+
+struct FuDeep:
+    mid: FuMid
+    boxes: [FuBox]
+
+impl FuDeep:
+    fn hop_deep(v: i64):
+        fu_push(self.mid.inner, v)
+    fn hop_index(v: i64):
+        fu_mut_bump(self.boxes[0], v)
+
+struct FuRepIn:
+    n: i64
+    xs: [i64]
+
+struct FuRep:
+    items: [i64]
+    inner: FuRepIn
+
+fn fu_rep() -> FuRep:
+    FuRep(items: [1, 2], inner: FuRepIn(n: 1, xs: [1, 2]))
+
+impl FuRep:
+    fn clear():
+        self.items = []
+    fn swap():
+        self.inner = FuRepIn(n: 50, xs: [5, 5, 5])
+    fn deep():
+        self.inner.xs = [9, 9, 9]
+    fn push_then_replace(v: i64):
+        self.items.push(v)
+        self.items = [v]
+    fn cond_replace(b: bool):
+        if b:
+            self.items = []
+    fn loop_replace():
+        for i in 0..2:
+            self.items = [i, i, i, i]
+    fn whole():
+        self = FuRep(items: [], inner: FuRepIn(n: 9, xs: []))
+    fn replace_and_read() -> i64:
+        self.items = [7, 7, 7]
+        self.items.len()
+    fn scalar_then_replace():
+        self.inner.n = 5
+        self.inner = FuRepIn(n: 50, xs: [5])
+    fn push_rhs(v: i64):
+        self.items = self.items.push(v)
+    fn append_multi(v: i64):
+        self.items += [v, v]
+    fn by_match(on: bool):
+        match on:
+            case true:
+                self.items = []
+            case false:
+                pass
+"""
+
+struct ScalarBox:
+    x: i64
+
+describe "selfhost plain fn receiver value-copy prevention":
+    it "keeps plain-fn receiver value-copy contracts in interpreter_places and HIR specs":
+        val places = file_read("src/compiler/70.backend/backend/interpreter_places.spl")
+        expect(places.contains("struct field assignment through self is not written back to the caller")).to_equal(false)
+        expect(places).to_contain("Plain fn receivers stay local value copies")
+        expect(places).to_contain("ctx.env.store_binding(binding.scope_index, name, value)")
+
+        val slice4 = file_read("test/01_unit/compiler/backend/interpreter_backend_walker_slice4_spec.spl")
+        expect(slice4).to_contain("keeps self stores local in an ordinary struct method")
+        expect(slice4).to_contain(".to_equal(\"int:1\")")
+
+        val copyback = file_read("test/01_unit/compiler/backend/interpreter_free_me_receiver_copyback_hir_spec.spl")
+        expect(copyback).to_contain("A plain fn param or `self` store is a local write")
+        expect(copyback).to_contain("expect(ctx.env.lookup(\"owner\")).to_equal(Some(original))")
+
+    it "keeps scalar struct value copies isolated from caller binding":
+        val b = ScalarBox(x: 10)
+        var copy = b
+        copy.x = 99
+        expect(copy.x).to_equal(99)
+        expect(b.x).to_equal(10)
+
+    it "isolates scalar hops while carrying container writes in plain fn methods":
+        expect(_pfn_hir_run(_PFN_ORACLE_PRELUDE + """
+fn main() -> i64:
+    var h1 = fu_outer()
+    h1.hop_method(3)
+    var h2 = fu_outer()
+    val r2 = h2.hop_free_inner(3)
+    var h3 = fu_outer()
+    h3.hop_free_self(3)
+    var h4 = fu_outer()
+    h4.hop_mut(3)
+    h1.inner.n * 10000 + r2 * 1000 + h2.inner.n * 100 + h2.inner.items.len() * 10 + h3.inner.n + h4.inner.n
+""")).to_equal("int:3010")
+
+    it "carries plain fn add, add_and_hop, hop_deep, and hop_index container writes":
+        expect(_pfn_hir_run(_PFN_ORACLE_PRELUDE + """
+fn main() -> i64:
+    var d = FuDeep(mid: FuMid(inner: fu_box(0)), boxes: [fu_box(0)])
+    d.hop_deep(3)
+    d.hop_index(4)
+    var b = FuBag(n: 0, items: [], inner: fu_box(0))
+    b.add(1)
+    b.add(2)
+    var b2 = FuBag(n: 0, items: [], inner: fu_box(0))
+    b2.add_and_hop(3)
+    b2.set_n(4)
+    d.mid.inner.n * 100000 + d.boxes[0].n * 10000 + b.items.len() * 1000 + b2.items.len() * 100 + b2.inner.n * 10 + b2.inner.items.len() * 2 + b2.n
+""")).to_equal("int:42102")
+
+    it "isolates container replacements and preserves prior pushes in plain fn methods":
+        expect(_pfn_hir_run(_PFN_ORACLE_PRELUDE + """
+fn main() -> i64:
+    var r1 = fu_rep()
+    r1.clear()
+    var r2 = fu_rep()
+    r2.swap()
+    var r3 = fu_rep()
+    r3.deep()
+    var r4 = fu_rep()
+    r4.push_then_replace(9)
+    var r5 = fu_rep()
+    r5.cond_replace(true)
+    r5.loop_replace()
+    var r6 = fu_rep()
+    r6.whole()
+    var r7 = fu_rep()
+    val r7_read = r7.replace_and_read()
+    r1.items.len() * 100000000 + r2.inner.n * 10000000 + r2.inner.xs.len() * 1000000 + r3.inner.xs.len() * 100000 + r4.items.len() * 10000 + r5.items.len() * 1000 + r6.items.len() * 100 + r7_read * 10 + r7.items.len()
+""")).to_equal("int:212232232")
+
+    it "handles push_rhs, scalar_then_replace, multi-elem +=, by_match, fu_add, and absorb_push":
+        expect(_pfn_hir_run(_PFN_ORACLE_PRELUDE + """
+fn main() -> i64:
+    var r8 = fu_rep()
+    r8.scalar_then_replace()
+    var r9 = fu_rep()
+    r9.push_rhs(3)
+    var r10 = fu_rep()
+    r10.append_multi(4)
+    r10.by_match(true)
+    var d = fu_box(0)
+    fu_add(d, 2)
+    var a = fu_box(0)
+    var c = fu_box(0)
+    a.absorb_push(c)
+    r8.inner.n * 1000000 + r8.inner.xs.len() * 100000 + r9.items.len() * 10000 + r10.items.len() * 1000 + d.items.len() * 100 + d.n * 10 + c.items.len()
+""")).to_equal("int:1232101")

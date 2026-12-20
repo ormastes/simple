@@ -1,0 +1,83 @@
+# @req REQ-01 REQ-14
+# AUTHORED_UNRUN: native publication/entry witnesses remain a separate TODO gate.
+# TODO: controlled missing-provider injection; current refusal is a route gate.
+use std.spec.{describe, it, expect, fail}
+use std.spec.step.{step}
+use test.helpers.jit_loader_acceptance_v1.{jit_loader_acceptance_run_v1}
+
+val ACCEPTANCE_SEMANTICS = "test/fixtures/compiler/jit_loader_acceptance/semantics.spl"
+val ACCEPTANCE_MARKER = "test/fixtures/compiler/jit_loader_acceptance/marker.spl"
+
+describe "JIT and loader execution acceptance":
+    describe "REQ-01 strict executor selection":
+        it "should execute the marker when interpretation is explicitly selected and strict mode is disabled":
+            step("Run the same marker fixture used by the strict rejection scenarios")
+            match jit_loader_acceptance_run_v1(["run", ACCEPTANCE_MARKER], "interpret", "0"):
+                case Err(reason):
+                    fail(reason)
+                    return
+                case Ok(run):
+                    expect(run.status).to_equal(0)
+                    expect(run.stdout.replace("\r", "").split("\n")).to_contain("acceptance-user-body-entered")
+                    expect(run.stderr.replace("\r", "").split("\n")).to_contain("simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false")
+
+        # TODO: strict native success requires an authenticated executor receipt
+        # and an in-scope native-entry witness tied to the published generation.
+        # A non-interpreter label plus output cannot establish native execution.
+        it "should refuse the currently unqualified native source route before user code":
+            step("Request native execution through the source route without a qualified provider")
+            match jit_loader_acceptance_run_v1(["run", ACCEPTANCE_MARKER], "native", "0"):
+                case Err(reason):
+                    fail(reason)
+                    return
+                case Ok(run):
+                    expect(run.status).to_equal(1)
+                    expect(run.stderr).to_contain("E-EXECUTION-NATIVE-REQUIRED:")
+                    expect(run.stdout.contains("acceptance-user-body-entered")).to_equal(false)
+                    expect(run.stderr.contains("simple_execution_mode_v1")).to_equal(false)
+
+        it "should reject explicit interpreter selection combined with strict native execution":
+            step("Combine incompatible engine selections")
+            match jit_loader_acceptance_run_v1(["run", ACCEPTANCE_MARKER], "interpret", "1"):
+                case Err(reason):
+                    fail(reason)
+                    return
+                case Ok(run):
+                    expect(run.status).to_equal(1)
+                    expect(run.stderr).to_contain("E-EXECUTION-INTENT-CONFLICT:")
+                    expect(run.stdout.contains("acceptance-user-body-entered")).to_equal(false)
+
+    describe "REQ-14 language semantics at public entry forms":
+        it "should preserve arithmetic and recursive results in explicit interpretation":
+            step("Run the semantic fixture with explicit interpretation")
+            match jit_loader_acceptance_run_v1(["run", ACCEPTANCE_SEMANTICS], "interpret", "0"):
+                case Err(reason):
+                    fail(reason)
+                    return
+                case Ok(run):
+                    expect(run.status).to_equal(0)
+                    expect(run.stdout).to_contain("arithmetic=8386560")
+                    expect(run.stdout).to_contain("fib20=6765")
+                    expect(run.stderr).to_contain("requested=interpreter actual=interpreter fallback=false")
+
+        it "should preserve recursion base cases through direct source invocation":
+            step("Invoke the same source directly and inspect both base cases")
+            match jit_loader_acceptance_run_v1([ACCEPTANCE_SEMANTICS], "interpret", "0"):
+                case Err(reason):
+                    fail(reason)
+                    return
+                case Ok(run):
+                    expect(run.status).to_equal(0)
+                    expect(run.stdout).to_contain("fib0=0 fib1=1")
+                    expect(run.stdout).to_contain("fib20=6765")
+
+        it "should retain a strict requirement on inline code without executing its effects":
+            step("Request inline source while whole-program native execution is required")
+            match jit_loader_acceptance_run_v1(["-c", "print \"acceptance-user-body-entered\""], "native", "0"):
+                case Err(reason):
+                    fail(reason)
+                    return
+                case Ok(run):
+                    expect(run.status).to_equal(1)
+                    expect(run.stderr).to_contain("E-EXECUTION-NATIVE-REQUIRED:")
+                    expect(run.stdout.contains("acceptance-user-body-entered")).to_equal(false)

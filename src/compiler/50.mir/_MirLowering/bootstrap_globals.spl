@@ -1,0 +1,1242 @@
+# Part of src/compiler/50.mir/mir_lowering.spl: bootstrap HIR-globals-to-MIR-module lowering helpers
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.exact_extern_provenance.*
+use compiler.mir._MirLowering.provider_globals.*
+use compiler.mir._MirLowering.asm_and_targets.*
+use compiler.mir._MirLowering.bootstrap_type_registration.{bootstrap_type_registry_reset, bootstrap_register_flat_type_defs, bootstrap_register_flat_class_defs, bootstrap_register_flat_class_providers, bootstrap_register_hir_type_defs}
+# MIR Lowering - HIR to MIR Transformation
+#
+# This module handles lowering from HIR (High-level IR) to MIR (Mid-level IR).
+# It converts:
+# - Nested expressions to SSA form
+# - Control flow to basic blocks
+# - Memory operations to explicit loads/stores
+# - Type system from HIR to MIR representation
+#
+# Split into:
+# - mir_lowering_types.spl: Struct definitions (MirLowering, MirError)
+# - mir_lowering.spl: Core coordinator, module/function/type lowering, asm/target (this file)
+# - mir_lowering_expr.spl: Expression lowering, operators, calls, literals
+# - mir_lowering_stmts.spl: Statement lowering, control flow (if/loop/for)
+# - mir_lowering_ml.spl: ML blocks, async/await, custom blocks
+
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirModule, MirFunction, mir_operand_const_int}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_lowering.items.{bootstrap_hir_module_count, bootstrap_hir_entry_index, bootstrap_hir_module_name_at, bootstrap_hir_module_symbol_count, bootstrap_hir_module_symbol_at, bootstrap_hir_module_function_count, bootstrap_hir_module_function_at, bootstrap_hir_module_constant_count, bootstrap_hir_module_constant_at}
+use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.io_runtime.{exit}
+
+# Called by _mir_text_index_of below; same declaration shape as the sibling
+# bootstrap module src/compiler/20.hir/hir_lowering/_Items/module_lowering.spl:45.
+extern fn rt_string_len(value: text) -> i64
+
+fn bootstrap_reject_fatal_mir_errors(lowering: MirLowering) -> bool:
+    var rejected = false
+    for err in lowering.errors:
+        if err.fatal:
+            rejected = true
+            # Report file:line:col. The driver path already formats the span
+            # ("... at <file>:<line>:<col>"); this bootstrap path printed the
+            # bare message, so a fatal on a 60-module closure named no source
+            # location at all and localizing one cost a full rebuild cycle.
+            if val err_span = err.span:
+                eprint("error: bootstrap MIR lowering: {err.message} at {err_span.file}:{err_span.line}:{err_span.col}\n")
+            else:
+                eprint("error: bootstrap MIR lowering: {err.message}\n")
+    rejected
+use compiler.common.diagnostics.span.{Span}
+use compiler.blocks.value.BlockValue
+use compiler.types.type_layout.{compute_struct_layout, layoutattr_default_, FieldLayout}
+use compiler.core.types.{TYPE_BOOL, TYPE_I64, TYPE_F64}
+use compiler.mir.synthetic_driver_codegen.{apply_synthetic_driver_codegen}
+use compiler.mir_opt.var_reassign_ssa.{ssa_alloca_transform_blocks}
+use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol}
+use compiler.common.mir_target_context.{MirTargetContext, mir_target_context_from}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
+
+# Import struct definitions from types module
+use compiler.mir.mir_lowering_types.{MirLowering, MirError}
+
+# Import split modules so their impl blocks are linked
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir.mir_lowering_ml.*
+
+fn _mir_text_index_of(value: text, needle: text) -> i64:
+    if needle == "":
+        return 0
+    if not value.contains(needle):
+        return -1
+    rt_string_len(value.split(needle)[0])
+
+fn bootstrap_mir_logical_module_name(path: text) -> text:
+    # Delegates to the single shared derivation in 00.common — see
+    # module_path_naming.spl for history (this used to be one of four
+    # hand-duplicated copies; a 70a29867bc2 drift between copies broke the
+    # whole native-smoke-matrix 0/19).
+    module_logical_name_from_path(path)
+
+fn bootstrap_hir_function_symbol_name(module: HirModule, func: HirFunction, is_entry_module: bool = false) -> text:
+    mir_provider_function_name(module.name, module.symbols, func, is_entry_module)
+
+fn bootstrap_hir_accumulator_name(module: HirModule, func: HirFunction) -> text:
+    bootstrap_hir_function_symbol_name(module, func)
+
+# The flat registries live on one owner, `BootstrapMirStore`
+# (bootstrap_mir_store.spl, BSM P3). Every helper below forwards to it.
+use compiler.mir._MirLowering.bootstrap_mir_store.{bootstrap_mir_store_add_initializer_plan, bootstrap_mir_store_add_function, bootstrap_mir_store_add_function_value, bootstrap_mir_store_add_module_statics, bootstrap_mir_store_callable_link_names, bootstrap_mir_store_callable_text_value_abi, bootstrap_mir_store_function_at, bootstrap_mir_store_function_count, bootstrap_mir_store_function_module_at, bootstrap_mir_store_function_name_at, bootstrap_mir_store_function_param_count_at, bootstrap_mir_store_function_param_type_tag_at, bootstrap_mir_store_function_return_type_tag_at, bootstrap_mir_store_function_return_unsigned_at, bootstrap_mir_store_function_value_names, bootstrap_mir_store_lens_diag, bootstrap_mir_store_module_count, bootstrap_mir_store_promote_legacy, bootstrap_mir_store_publish_module, bootstrap_mir_store_reset, bootstrap_mir_store_reset_function_values, bootstrap_mir_store_set_callable, bootstrap_mir_store_static_alignment_at, bootstrap_mir_store_static_count, bootstrap_mir_store_static_external_at, bootstrap_mir_store_static_init_kind_at, bootstrap_mir_store_static_init_payload_at, bootstrap_mir_store_static_module_at, bootstrap_mir_store_static_name_at, bootstrap_mir_store_static_symbol_id_at, bootstrap_mir_store_static_type_tag_at, bootstrap_mir_store_static_visibility_at}
+
+fn bootstrap_mir_registries_promote() -> bool:
+    """Per-module publish point for the flat bootstrap MIR registries, called
+    with the module scope PAUSED (`lower_module_transient_scoped`). These
+    registries are read ACROSS modules and again after the whole entry-closure
+    lowering loop ends (70.backend/_MirToLlvm/core_codegen.spl calls
+    `bootstrap_llvm_exact_function_index` / `bootstrap_llvm_module_local_function_index`),
+    so a row written during module i's scope must outlive that scope.
+
+    With a live build session the store adopts only this module's staged rows
+    and appends them under the session allocator (BSM I1-I3) — the outer
+    arrays are never walked. Without one, `bootstrap_mir_registries_promote_legacy`
+    promotes every OUTER array exactly as before (`.push()` reassigns the
+    backing array, so a reallocation inside the scope must be adopted)."""
+    bootstrap_mir_store_publish_module()
+
+fn bootstrap_mir_registries_promote_legacy() -> bool:
+    bootstrap_mir_store_promote_legacy()
+
+pub fn bootstrap_function_value_names_reset() -> ():
+    bootstrap_mir_store_reset_function_values()
+
+pub fn bootstrap_register_function_value_module(module: HirModule) -> ():
+    val module_name = bootstrap_mir_logical_module_name(module.name)
+    for func in module.functions.values():
+        val function_name = bootstrap_hir_function_symbol_name(module, func)
+        val source_name = module.symbols.symbol_display_name(func.symbol, func.name)
+        # Re-export shims can carry a nil/empty name; a nil text in the key or
+        # value crashes the promotion-time sort (0xC0000005 NULL deref, Windows
+        # stage3 mir boundary). Nameless functions are uncallable by name: skip.
+        if function_name == None or function_name == "":
+            continue
+        if source_name == None or source_name == "":
+            continue
+        bootstrap_mir_store_set_callable(mir_provider_callable_key(module_name, source_name), function_name, not func.is_extern)
+        if not func.is_method and not func.is_static:
+            if func.name != None and func.name != "":
+                bootstrap_mir_store_set_callable(mir_provider_callable_key(module_name, func.name), function_name, not func.is_extern)
+        bootstrap_mir_store_add_function_value(function_name)
+
+pub fn bootstrap_register_fn_ret_types_module(module: HirModule) -> ():
+    """Pre-register Str-returning functions' return types under every call-site
+    spelling (bare, symbol, module-qualified) BEFORE any module lowers.
+
+    The per-module registration inside the lowering loops fires too late for
+    the entry module's cross-module calls: the entry lowers FIRST
+    (driver_bootstrap line ~128) while helper modules register during the
+    extras loop afterwards — so `LB() + RB()` in an entry fn saw i64-typed
+    dests and lowered to INTEGER ADDITION of two char* pointers (SIGSEGV in
+    strlen; W96/W97, native_call_return_type_loss 2026-07-23). Str-only, same
+    rationale as the in-loop registration."""
+    val module_name = bootstrap_mir_logical_module_name(module.name)
+    for func in module.functions.values():
+        match func.return_type.kind:
+            case HirTypeKind.Str:
+                val str_ty = MirType(kind: MirTypeKind.Tuple([
+                    MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false)),
+                    MirType(kind: MirTypeKind.U64)
+                ]))
+                val function_name = bootstrap_hir_function_symbol_name(module, func)
+                bootstrap_fn_ret_type_register(func.name, str_ty)
+                bootstrap_fn_ret_type_register(function_name, str_ty)
+                if not func.is_method:
+                    bootstrap_fn_ret_type_register("{module_name}.{function_name}", str_ty)
+                    bootstrap_fn_ret_type_register(bootstrap_hir_accumulator_name(module, func), str_ty)
+            case _: ()
+
+# NOTE: bootstrap_fn_ret_type_* registry is deliberately NOT reset here —
+# lower_module's bootstrap branch resets the function accumulator per module,
+# but the return-type registry must accumulate across ALL closure modules
+# (cross-module call sites need the callee module's declared types). The
+# native-build worker is one process per build, so no reset is needed at all.
+fn bootstrap_mir_functions_reset() -> ():
+    _bootstrap_llvm_name_index_epoch = _bootstrap_llvm_name_index_epoch + 1
+    bootstrap_mir_store_reset()
+
+fn bootstrap_mir_functions_add(name: text, fn_: MirFunction, module_index: i64) -> ():
+    val return_type_tag = bootstrap_mir_static_type_tag(fn_.signature.return_type)
+    val return_unsigned = bootstrap_mir_return_type_unsigned(fn_.signature.return_type)
+    var param_tags: [i64] = []
+    var jn_param_i = 0
+    while jn_param_i < fn_.signature.params.len():
+        param_tags = param_tags.push(bootstrap_mir_static_type_tag(fn_.signature.params[jn_param_i]))
+        jn_param_i = jn_param_i + 1
+    var stored_fn = fn_
+    val rewritten = ssa_alloca_transform_blocks(fn_.blocks, fn_.locals, fn_.entry_block)
+    if rewritten.applied:
+        stored_fn.blocks = rewritten.blocks
+    bootstrap_mir_store_add_function(name, stored_fn, module_index, return_type_tag, return_unsigned, param_tags)
+
+fn bootstrap_mir_static_type_tag(type_: MirType) -> i64:
+    match type_.kind:
+        case MirTypeKind.I64 | MirTypeKind.U64 | MirTypeKind.Result(_, _): 1
+        case MirTypeKind.I32 | MirTypeKind.U32 | MirTypeKind.Char: 2
+        case MirTypeKind.I16 | MirTypeKind.U16: 3
+        case MirTypeKind.I8 | MirTypeKind.U8: 4
+        case MirTypeKind.F64: 5
+        case MirTypeKind.F32: 6
+        case MirTypeKind.Bool: 7
+        case MirTypeKind.Unit | MirTypeKind.Never: 8
+        case MirTypeKind.Ptr(_, _) | MirTypeKind.Ref(_, _) | MirTypeKind.FuncPtr(_) | MirTypeKind.Opaque(_): 9
+        case MirTypeKind.Struct(_) | MirTypeKind.Enum(_) | MirTypeKind.Tuple(_) | MirTypeKind.Array(_, _) | MirTypeKind.Dict(_, _) | MirTypeKind.Slice(_) | MirTypeKind.Union(_): 9
+        case MirTypeKind.Promise(_) | MirTypeKind.Generator(_, _) | MirTypeKind.ActorType(_): 9
+        case _: 0
+
+fn bootstrap_mir_return_type_unsigned(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: true
+        case _: false
+
+fn bootstrap_mir_static_init_kind(value: MirConstValue) -> i64:
+    match value:
+        case Str(_): 2
+        case _: 1
+
+fn bootstrap_mir_static_init_payload(value: MirConstValue) -> text:
+    match value:
+        case Int(v): "{v}"
+        case FloatLexeme(v): v
+        case Float(v): "{v}"
+        case Bool(v): if v: "1" else: "0"
+        case Str(v): v
+        case Zero: "0"
+        case Array(_): "zeroinitializer"
+        case Tuple(_): "zeroinitializer"
+        case Struct(_): "zeroinitializer"
+
+fn bootstrap_mir_static_visibility_tag(visibility: Visibility) -> i64:
+    # Explicit stable wire values; never serialize enum discriminants.
+    match visibility:
+        case Visibility.Public: 0
+        case Visibility.Peer: 1
+        case Visibility.Up: 2
+        case Visibility.Internal: 3
+        case Visibility.Package: 4
+        case Visibility.Private: 5
+
+fn bootstrap_mir_modules_add(module: MirModule) -> ():
+    val module_index = bootstrap_mir_store_module_count()
+    if val plan = module.initializer_plan_v1:
+        if plan.bootstrap_module_index == module_index and plan.module_identity == module.name:
+            bootstrap_mir_store_add_initializer_plan(plan)
+    # Accumulate this module's rows into LOCALS, then hand them to the store
+    # once (it stages or appends them; see bootstrap_mir_store.spl).
+    var bs_modules: [i64] = []
+    var bs_symbol_ids: [i64] = []
+    var bs_names: [text] = []
+    var bs_type_tags: [i64] = []
+    var bs_init_kinds: [i64] = []
+    var bs_init_payloads: [text] = []
+    var bs_alignments: [i64] = []
+    var bs_visibilities: [i64] = []
+    var bs_externals: [bool] = []
+    val bs_static_vals = module.statics.values()
+    var bs_si = 0
+    while bs_si < bs_static_vals.len():
+        val static_ = bs_static_vals[bs_si]
+        var init_kind = 0
+        var init_payload = ""
+        match static_.init:
+            case Some(init):
+                if init == None:
+                    eprint("bootstrap MIR static initializer is nil\n")
+                    exit(1)
+                else:
+                    init_kind = bootstrap_mir_static_init_kind(init.value)
+                    init_payload = bootstrap_mir_static_init_payload(init.value)
+            case None:
+                ()
+        bs_modules = bs_modules.push(module_index)
+        bs_symbol_ids = bs_symbol_ids.push(static_.symbol.id)
+        bs_names = bs_names.push(static_.name)
+        bs_type_tags = bs_type_tags.push(bootstrap_mir_static_type_tag(static_.type_))
+        bs_init_kinds = bs_init_kinds.push(init_kind)
+        bs_init_payloads = bs_init_payloads.push(init_payload)
+        val alignment = if static_.alignment > 0: static_.alignment else: static_.type_.alignment()
+        bs_alignments = bs_alignments.push(alignment)
+        bs_visibilities = bs_visibilities.push(bootstrap_mir_static_visibility_tag(static_.visibility))
+        bs_externals = bs_externals.push(static_.is_external)
+        bs_si = bs_si + 1
+    bootstrap_mir_store_add_module_statics(module_index, bs_modules, bs_symbol_ids, bs_names,
+        bs_type_tags, bs_init_kinds, bs_init_payloads, bs_alignments, bs_visibilities, bs_externals)
+
+# The real HIR module for the bootstrap entry, set by the driver
+# (bootstrap_lower_to_mir_context) from ctx.hir_modules before MIR lowering.
+# Carrying it through a module global avoids changing the no-arg signature of
+# bootstrap_lower_hir_globals_to_mir_module (called from several sites). When
+# nil, the free path lowers to nothing and the loud guard fires.
+var _bootstrap_entry_hir_module: HirModule? = None
+
+pub fn bootstrap_set_entry_hir_module(m: HirModule) -> ():
+    bootstrap_type_registry_reset()
+    _bootstrap_entry_hir_module = Some(m)
+
+pub fn bootstrap_clear_entry_hir_module() -> ():
+    _bootstrap_entry_hir_module = None
+
+fn bootstrap_entry_hir_module_value() -> HirModule:
+    # Do not call `.unwrap()` here. Older admitted self-host compilers can bind
+    # that method call to `Poll.unwrap`, whose Poll-specific discriminant check
+    # returns nil for `Option.Some`. Pattern binding lowers through the enum
+    # payload operation and preserves the actual module.
+    match _bootstrap_entry_hir_module:
+        case Some(hir_module): return hir_module
+        case _:
+            eprint("error: bootstrap entry HIR module was not set before MIR lowering\n")
+            exit(1)
+    HirModule(
+        name: "",
+        path: "",
+        imports: [],
+        exports: [],
+        domain_blocks: [],
+        symbols: SymbolTable.new(),
+        functions: {},
+        gpu_function_targets: {},
+        gpu_function_backend_orders: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: []
+    )
+
+fn bootstrap_flat_symbol_table(module_index: i64) -> SymbolTable:
+    var table = SymbolTable.new()
+    var symbol_index = 0
+    while symbol_index < bootstrap_hir_module_symbol_count(module_index):
+        val symbol = bootstrap_hir_module_symbol_at(module_index, symbol_index)
+        table.register_preserved_symbol(symbol)
+        match symbol.kind:
+            case Class | Struct | Enum | Trait:
+                table.bind_qualified_type(symbol.defining_module ?? "", symbol.name, symbol.id)
+            case _: ()
+        symbol_index = symbol_index + 1
+    table
+
+fn bootstrap_register_flat_function_values() -> ():
+    var module_index = 0
+    while module_index < bootstrap_hir_module_count():
+        val module_name = bootstrap_mir_logical_module_name(bootstrap_hir_module_name_at(module_index))
+        val symbols = bootstrap_flat_symbol_table(module_index)
+        var function_index = 0
+        while function_index < bootstrap_hir_module_function_count(module_index):
+            val func = bootstrap_hir_module_function_at(module_index, function_index)
+            val function_name = mir_provider_function_name(module_name, symbols, func, module_index == bootstrap_hir_entry_index())
+            val source_name = symbols.symbol_display_name(func.symbol, func.name)
+            bootstrap_mir_store_set_callable(mir_provider_callable_key(module_name, source_name), function_name, not func.is_extern)
+            if not func.is_method and not func.is_static:
+                bootstrap_mir_store_set_callable(mir_provider_callable_key(module_name, func.name), function_name, not func.is_extern)
+            bootstrap_mir_store_add_function_value(function_name)
+            if not func.is_method and not func.is_static:
+                # Cross-module declared HIR return types (name-keyed; see
+                # bootstrap_fn_ret_hir_type_register in mir_data.spl).
+                bootstrap_fn_ret_hir_type_register(func.name, func.return_type)
+                if function_name != func.name:
+                    bootstrap_fn_ret_hir_type_register(function_name, func.return_type)
+            function_index = function_index + 1
+        module_index = module_index + 1
+
+fn bootstrap_register_imported_exact_externs_v1(lowering_in: MirLowering, module_name: text) -> MirLowering:
+    # Preserve the established entrypoint. The flat store has names, not paths.
+    bootstrap_register_imported_exact_externs_with_context_v1(lowering_in, module_name, -1)
+
+fn bootstrap_register_imported_exact_externs_with_context_v1(lowering_in: MirLowering,
+        module_name: text, consumer_index: i64) -> MirLowering:
+    bootstrap_register_imported_exact_externs_indexed_v1(lowering_in, module_name, consumer_index, {}, false)
+
+fn bootstrap_register_imported_exact_externs_indexed_v1(lowering_in: MirLowering,
+        module_name: text, consumer_index: i64,
+        callable_owner_index: Dict<text, [i64]>, has_index: bool) -> MirLowering:
+    var lowering = lowering_in
+    val consumer_raw_name = if consumer_index >= 0 and consumer_index < bootstrap_hir_module_count():
+        bootstrap_hir_module_name_at(consumer_index)
+    else: module_name
+    val consumers = mir_imported_extern_consumers_v1(lowering.symbols, module_name)
+    val owners = mir_imported_extern_owner_keys_v1(consumers)
+    if owners.len() == 0:
+        return lowering
+    var matched_providers: [i64] = []
+    if has_index:
+        for key in owners.keys():
+            if callable_owner_index.has(key):
+                for idx in callable_owner_index[key]:
+                    matched_providers.push(idx)
+        matched_providers = mir_provider_sorted_unique_indices_v1(matched_providers)
+    else:
+        var pi = 0
+        while pi < bootstrap_hir_module_count():
+            val provider_raw_name = bootstrap_hir_module_name_at(pi)
+            val provider_name = bootstrap_mir_logical_module_name(provider_raw_name)
+            val key = mir_provider_callable_key(provider_name, "")
+            if owners.has(key):
+                matched_providers.push(pi)
+            pi = pi + 1
+    var visited: Dict<text, bool> = {}
+    var first_indices: Dict<text, i64> = {}
+    for provider_index in matched_providers:
+        val provider_raw_name = bootstrap_hir_module_name_at(provider_index)
+        val provider_name = bootstrap_mir_logical_module_name(provider_raw_name)
+        val key = mir_provider_callable_key(provider_name, "")
+        if owners.has(key):
+            if visited.has(key):
+                val first_index = first_indices[key]
+                val first_raw_name = bootstrap_hir_module_name_at(first_index)
+                lowering.error_fatal("ambiguous imported extern provider owner: consumer_module=\"{consumer_raw_name}\" consumer_index={consumer_index} consumer_path=\"\" consumer_path_available=false canonical_owner=\"{key}\" first_provider_index={first_index} first_provider_name=\"{first_raw_name}\" first_provider_path=\"\" second_provider_index={provider_index} second_provider_name=\"{provider_raw_name}\" second_provider_path=\"\" provider_paths_available=false", None)
+            else:
+                visited[key] = true
+                first_indices[key] = provider_index
+                var declarations: [HirFunction] = []
+                var index = 0
+                while index < bootstrap_hir_module_function_count(provider_index):
+                    declarations.push(bootstrap_hir_module_function_at(provider_index, index))
+                    index = index + 1
+                lowering.record_imported_exact_externs_v1(provider_name, declarations, consumers)
+    lowering
+
+fn bootstrap_lower_flat_hir_module_to_mir(module_index: i64, target_context: MirTargetContext, is_entry: bool) -> (MirModule, i64):
+    _bootstrap_lower_flat_hir_module_to_mir_indexed(module_index, target_context, is_entry, {}, {}, false)
+
+fn _bootstrap_lower_flat_hir_module_to_mir_indexed(
+    module_index: i64,
+    target_context: MirTargetContext,
+    is_entry: bool,
+    callable_owner_index: Dict<text, [i64]>,
+    layout_owner_index: Dict<text, [i64]>,
+    has_provider_index: bool
+) -> (MirModule, i64):
+    val module_name = bootstrap_hir_module_name_at(module_index)
+    val logical_module_name = bootstrap_mir_logical_module_name(module_name)
+    val symbols = bootstrap_flat_symbol_table(module_index)
+    var constants: [HirConst] = []
+    var constant_index = 0
+    while constant_index < bootstrap_hir_module_constant_count(module_index):
+        constants = constants.push(bootstrap_hir_module_constant_at(module_index, constant_index))
+        constant_index = constant_index + 1
+    var lowering = MirLowering.new_for_target(symbols, target_context)
+    # Runtime module initializers are lowered before the body prescan below.
+    # Seed declaration authority before any expression can issue a call.
+    val function_count = bootstrap_hir_module_function_count(module_index)
+    var extern_index = 0
+    while extern_index < function_count:
+        val declaration = bootstrap_hir_module_function_at(module_index, extern_index)
+        lowering.record_adapted_file_write_bytes_extern_v1(
+            logical_module_name, declaration, declaration.symbol
+        )
+        lowering.record_exact_extern_declaration_v1(declaration)
+        extern_index = extern_index + 1
+    # `lower_module` sets `current_module_id` before lowering anything
+    # (module_lowering.spl). This BOOTSTRAP-FLAT path never calls it, so the
+    # field kept its `""` initialiser for the whole lowering -- the same class
+    # of omission as the `struct_field_type_name` pre-pass this file already
+    # had to replicate. Upstream reached the same conclusion independently
+    # (PR #369, "initialize flat MIR module context"): leaving the default
+    # empty string "makes cross-module ownership checks resolve against no
+    # module and can transport corrupt HirType metadata".
+    #
+    # The mechanism, concretely: with an empty id the self-owner filter in
+    # `record_external_layout_reference_resolved` reduces to
+    # `not candidate.starts_with("::")`, true for every candidate, so a
+    # module's own composite layouts stop being excluded and a type can be
+    # attributed to the wrong owner.
+    lowering.current_module_id = mir_layout_canonical_module_name(module_name)
+    lowering.current_function_names = bootstrap_mir_store_function_value_names()
+    lowering.callable_link_names = bootstrap_mir_store_callable_link_names()
+    lowering.callable_text_value_abi = bootstrap_mir_store_callable_text_value_abi()
+    lowering = bootstrap_register_imported_exact_externs_indexed_v1(lowering, logical_module_name, module_index, callable_owner_index, has_provider_index)
+    # Register this module's own enum/struct type defs so `E.V` reclassifies to
+    # an enum-variant const (not a field-load on an undefined base) and `S(..)`
+    # reclassifies to an inline aggregate construct (not a call to an undefined
+    # `@S` ctor). The reduced flat store now carries these; the globals/extra
+    # lowering paths use bootstrap_register_hir_type_defs for the same purpose.
+    lowering = bootstrap_register_flat_class_providers(lowering, module_index)
+    lowering = bootstrap_register_flat_type_defs(lowering, module_index)
+    # Register class field layout so class construction lowers inline instead of
+    # calling an undefined `@C` ctor. (Class method resolution is a follow-up that
+    # also needs the method bodies lowered into the flat function stream.)
+    lowering = bootstrap_register_flat_class_defs(lowering, module_index)
+    # The flat path bypasses lower_module. Borrow only demanded provider
+    # declarations here; do not reconstruct or retain whole provider modules.
+    var source_functions: [HirFunction] = []
+    var source_function_index = 0
+    while source_function_index < bootstrap_hir_module_function_count(module_index):
+        source_functions = source_functions.push(bootstrap_hir_module_function_at(module_index, source_function_index))
+        source_function_index = source_function_index + 1
+    val references = mir_global_reference_ids(source_functions, constants)
+    val demands = lowering.imported_global_demands(module_name, references)
+    val callable_demands = lowering.imported_callable_initializer_demands(module_name, references)
+    var demanded_owners = mir_global_demanded_owners(demands)
+    for owner in callable_demands.keys():
+        demanded_owners[owner] = true
+    var found_globals: Dict<text, bool> = {}
+    if demanded_owners.len() > 0:
+        var demanded_provider_indices: [i64] = []
+        if has_provider_index:
+            for owner in demanded_owners.keys():
+                if layout_owner_index.has(owner):
+                    for idx in layout_owner_index[owner]:
+                        demanded_provider_indices.push(idx)
+            demanded_provider_indices = mir_provider_sorted_unique_indices_v1(demanded_provider_indices)
+        else:
+            var pi = 0
+            while pi < bootstrap_hir_module_count():
+                val provider_name = bootstrap_hir_module_name_at(pi)
+                val provider_owner = mir_layout_canonical_module_name(provider_name)
+                if demanded_owners.has(provider_owner):
+                    demanded_provider_indices.push(pi)
+                pi = pi + 1
+        for provider_index in demanded_provider_indices:
+            val provider_name = bootstrap_hir_module_name_at(provider_index)
+            val provider_owner = mir_layout_canonical_module_name(provider_name)
+            if demanded_owners.has(provider_owner):
+                var provider_constants: [HirConst] = []
+                var provider_constant_index = 0
+                while provider_constant_index < bootstrap_hir_module_constant_count(provider_index):
+                    provider_constants = provider_constants.push(bootstrap_hir_module_constant_at(provider_index, provider_constant_index))
+                    provider_constant_index = provider_constant_index + 1
+                val provider_symbols = bootstrap_flat_symbol_table(provider_index)
+                found_globals = lowering.register_provider_global_bindings(provider_name, provider_symbols, provider_constants, demands, found_globals, callable_demands)
+        lowering.reject_missing_global_providers(demands, found_globals)
+    # Decl-level @cfg (grouped arms): compute winners for both functions and constants before lowering either.
+    # Collect functions and constants with cfg_group != 0 for winner computation.
+    var flat_cfg_fns: [HirFunction] = []
+    var flat_cfg_consts: [HirConst] = []
+    var flat_cfg_i = 0
+    while flat_cfg_i < function_count:
+        val flat_cfg_fn = bootstrap_hir_module_function_at(module_index, flat_cfg_i)
+        if flat_cfg_fn.cfg_group != 0:
+            flat_cfg_fns.push(flat_cfg_fn)
+        flat_cfg_i = flat_cfg_i + 1
+    for const_ in constants:
+        if const_.cfg_group != 0:
+            flat_cfg_consts.push(const_)
+    val no_classes: [HirClass] = []
+    val no_structs: [HirStruct] = []
+    val no_enums: [HirEnum] = []
+    val no_traits: [HirTrait] = []
+    val no_impls: [HirImpl] = []
+    val cfg_winners = lowering.cfg_group_winners(flat_cfg_fns, no_classes, no_structs, no_enums, no_traits, flat_cfg_consts, no_impls)
+
+    # Register every binding before typing any static: an unfolded
+    # initializer recovers its type from its operands' registered
+    # initializers, so one interleaved pass made it visit-order dependent
+    # (same split as lower_module, module_lowering.spl).
+    for const_ in constants:
+        if not lowering.decl_cfg_keep(const_.name, const_.cfg, const_.cfg_group, const_.cfg_arm, cfg_winners):
+            continue
+        lowering.lower_const(const_)
+    for const_ in constants:
+        if not lowering.decl_cfg_keep(const_.name, const_.cfg, const_.cfg_group, const_.cfg_arm, cfg_winners):
+            continue
+        lowering.lower_static(const_)
+    if bootstrap_reject_fatal_mir_errors(lowering):
+        exit(1)
+    val mir_module_index = bootstrap_mir_store_module_count()
+    lowering.lower_runtime_module_initializers_named(module_name, constants, mir_module_index)
+
+    var lowered_module = lowering.builder.module
+    lowered_module.name = module_name
+
+    # Order-independent struct_field_type_name pre-pass.
+    #
+    # `lower_module` (mir/_MirLowering/module_lowering.spl) runs exactly this
+    # walk before it lowers any function, precisely so a chained nested field
+    # access does not depend on which function happens to be lowered first.
+    # The BOOTSTRAP-FLAT path below never goes through `lower_module`, so it
+    # never got that pre-pass: `struct_field_type_name` was populated only as a
+    # side effect of lowering each construction site in stream order.
+    #
+    # Consequence when the constructing function is lowered AFTER its consumer
+    # (measured on `SIMPLE_BOOTSTRAP=1 native-build --entry-closure`, the path
+    # Stage 2/3 use): `n.inner` has no registered struct name, so
+    # `resolve_field_index` (function_lowering.spl) hits its
+    # "type cannot be determined" tier and returns 0. `n.inner.b` then reads
+    # field 0 and yields `inner.a`'s value -- a silent wrong answer with no
+    # diagnostic and exit 0. Seeding the map here makes the result independent
+    # of function order, exactly as the non-flat path already is.
+    # Level-gated (default OFF), retained per the log-retention policy.
+    val flat_prescan_trace = mir_trace_enabled()
+    if flat_prescan_trace:
+        eprint("[mir-flat-prescan-module] start index={module_index} module={module_name} functions={function_count}")
+    var flat_prescan_index = 0
+    while flat_prescan_index < function_count:
+        val prescan_fn = bootstrap_hir_module_function_at(module_index, flat_prescan_index)
+        if flat_prescan_trace:
+            eprint("[mir-flat-prescan-function] start module={module_name} index={flat_prescan_index} name={prescan_fn.name}")
+        if not prescan_fn.is_extern:
+            lowering.prescan_block_for_struct_types(prescan_fn.body)
+        if flat_prescan_trace:
+            eprint("[mir-flat-prescan-function] done module={module_name} index={flat_prescan_index} name={prescan_fn.name}")
+        flat_prescan_index = flat_prescan_index + 1
+    if flat_prescan_trace:
+        eprint("[mir-flat-prescan-module] done index={module_index} module={module_name}")
+    var instruction_total = 0
+    var function_index = 0
+    while function_index < function_count:
+        val hir_fn = bootstrap_hir_module_function_at(module_index, function_index)
+        if not lowering.decl_cfg_keep(hir_fn.name, hir_fn.cfg, hir_fn.cfg_group, hir_fn.cfg_arm, cfg_winners):
+            if bootstrap_reject_fatal_mir_errors(lowering):
+                exit(1)
+            function_index = function_index + 1
+            continue
+        if hir_fn.is_extern:
+            function_index = function_index + 1
+            continue
+        val emitted_name = mir_provider_function_name(logical_module_name, symbols, hir_fn, is_entry)
+        var mir_fn = lowering.lower_function(hir_fn)
+        mir_fn.name = emitted_name
+        # Function-body errors are recorded after the pre-loop constants check.
+        # Reject them before partial MIR reaches the shared flat accumulator.
+        if bootstrap_reject_fatal_mir_errors(lowering):
+            exit(1)
+        bootstrap_mir_functions_add(emitted_name, mir_fn, mir_module_index)
+        for block in mir_fn.blocks:
+            instruction_total = instruction_total + block.instructions.len()
+        var builder = lowering.builder
+        lowered_module = builder.module
+        lowered_module.name = module_name
+        function_index = function_index + 1
+        var lowered_functions = lowered_module.functions
+        lowered_functions[mir_fn.symbol] = mir_fn
+        lowered_module.functions = lowered_functions
+        builder.module = lowered_module
+        lowering.builder = builder
+
+    lowered_module = lowering.builder.module
+    lowered_module.name = module_name
+    bootstrap_mir_modules_add(lowered_module)
+    (lowered_module, instruction_total)
+
+pub fn bootstrap_lower_flat_hir_modules_to_mir_for_target(entry_module_name: text, target_context: MirTargetContext) -> MirModule:
+    bootstrap_mir_functions_reset()
+    bootstrap_function_value_names_reset()
+    bootstrap_register_flat_function_values()
+    val entry_index = bootstrap_hir_entry_index()
+    var module_index = 0
+    if entry_index < 0:
+        eprint("error: bootstrap flat HIR entry module was not captured: {entry_module_name}\n")
+        exit(1)
+
+    val entry_function_count = bootstrap_hir_module_function_count(entry_index)
+    eprint("[bootstrap-flat-entry] index={entry_index} modules={bootstrap_hir_module_count()} functions={entry_function_count}\n")
+
+    val total_hir_modules = bootstrap_hir_module_count()
+    var callable_owner_index: Dict<text, [i64]> = {}
+    var layout_owner_index: Dict<text, [i64]> = {}
+    var index_i = 0
+    while index_i < total_hir_modules:
+        val raw_name = bootstrap_hir_module_name_at(index_i)
+        val logical_name = bootstrap_mir_logical_module_name(raw_name)
+        val callable_key = mir_provider_callable_key(logical_name, "")
+        if callable_owner_index.has(callable_key):
+            var list = callable_owner_index[callable_key]
+            list.push(index_i)
+            callable_owner_index[callable_key] = list
+        else:
+            callable_owner_index[callable_key] = [index_i]
+        val layout_key = mir_layout_canonical_module_name(raw_name)
+        if layout_owner_index.has(layout_key):
+            var list = layout_owner_index[layout_key]
+            list.push(index_i)
+            layout_owner_index[layout_key] = list
+        else:
+            layout_owner_index[layout_key] = [index_i]
+        index_i = index_i + 1
+
+    val (entry_module, entry_instruction_total) = _bootstrap_lower_flat_hir_module_to_mir_indexed(
+        entry_index, target_context, true, callable_owner_index, layout_owner_index, true)
+    if entry_instruction_total == 0:
+        eprint("error: bootstrap entry lowered to 0 MIR instructions (ret-0 stub module)\n")
+        exit(1)
+    module_index = 0
+    while module_index < total_hir_modules:
+        if module_index != entry_index:
+            val _extra_result = _bootstrap_lower_flat_hir_module_to_mir_indexed(
+                module_index, target_context, false, callable_owner_index, layout_owner_index, true)
+        module_index = module_index + 1
+    entry_module
+
+pub fn bootstrap_mir_function_count() -> i64:
+    bootstrap_mir_store_function_count()
+
+pub fn bootstrap_mir_function_at(index: i64) -> MirFunction:
+    bootstrap_mir_store_function_at(index)
+
+pub fn bootstrap_mir_function_name_at(index: i64) -> text:
+    bootstrap_mir_store_function_name_at(index)
+
+fn bootstrap_mir_accumulator_lens_diag() -> ():
+    print bootstrap_mir_store_lens_diag()
+
+pub fn bootstrap_mir_function_module_at(index: i64) -> i64:
+    bootstrap_mir_store_function_module_at(index)
+
+pub fn bootstrap_mir_function_return_type_tag_at(index: i64) -> i64:
+    bootstrap_mir_store_function_return_type_tag_at(index)
+
+pub fn bootstrap_mir_function_return_unsigned_at(index: i64) -> bool:
+    bootstrap_mir_store_function_return_unsigned_at(index)
+
+pub fn bootstrap_mir_function_param_count_at(index: i64) -> i64:
+    bootstrap_mir_store_function_param_count_at(index)
+
+pub fn bootstrap_mir_function_param_type_tag_at(function_index: i64, param_index: i64) -> i64:
+    bootstrap_mir_store_function_param_type_tag_at(function_index, param_index)
+
+# --- Flat signature-name index ------------------------------------------------
+# Perf owner for the bootstrap LLVM emitter's signature lookups
+# (doc/08_tracking/bug/bootstrap_llvm_signature_lookup_linear_scan_perf_2026-08-16.md).
+#
+# `MirToLlvm.bootstrap_llvm_function_index_for_name` used to scan the whole
+# function table (10,460 rows at Stage 3) for EVERY exact query, plus a second
+# full scan for a module-local basename. Return-type, parameter-type and
+# parameter-count queries all reach it, so emission was O(function_count x
+# signature_lookups).
+#
+# These tables are the replacement: immutable flat scalar arrays owned by this
+# module, NOT by the long-lived `MirToLlvm` receiver. A receiver-owned
+# whole-tree `Dict<text, ...>` is deliberately not used — the staged-receiver
+# corruption that motivated the linear-scan fallback is exactly the failure mode
+# a long-lived mutable whole-program receiver collection reintroduces. Ordering
+# is by a bounded integer key digest (never by `text` `<`, which native codegen
+# resolves as a raw POINTER compare), so a probe is a binary search plus a walk
+# of the equal-digest run, where exact `text` equality decides the match.
+var _bootstrap_llvm_name_index_epoch: i64 = 0
+var _bootstrap_llvm_name_index_built_epoch: i64 = -1
+var _bootstrap_llvm_name_index_built_count: i64 = -1
+var _bootstrap_llvm_exact_key_digests: [i64] = []
+var _bootstrap_llvm_exact_key_functions: [i64] = []
+var _bootstrap_llvm_exact_key_is_emitted_alias: [i64] = []
+var _bootstrap_llvm_base_key_digests: [i64] = []
+var _bootstrap_llvm_base_key_functions: [i64] = []
+
+fn bootstrap_llvm_name_digest(name: text) -> i64:
+    """Bounded polynomial digest of `name`. Never overflows i64 (the modulus
+    keeps the accumulator below 1.4e11 before the reduction) and never depends
+    on pointer identity, so the sort order is reproducible across runs."""
+    var digest = 0
+    var index = 0
+    val length = name.byte_len()
+    while index < length:
+        digest = (digest * 131 + name.char_code_at(index)) % 1000000007
+        index = index + 1
+    digest
+
+fn bootstrap_llvm_name_basename(name: text) -> text:
+    val last_dot = name.last_index_of(".")
+    if last_dot >= 0: name.substring(last_dot + 1, name.byte_len()) else: name
+
+fn bootstrap_llvm_name_index_sort_order(digests: [i64]) -> [i64]:
+    """Bottom-up merge sort returning a PERMUTATION of `digests`' positions.
+    Only the permutation is merged, so the parallel payload arrays are never
+    carried through the sort and no tuple of arrays crosses a call boundary."""
+    var order: [i64] = []
+    var seed_index = 0
+    while seed_index < digests.len():
+        order = order.push(seed_index)
+        seed_index = seed_index + 1
+    val total = order.len()
+    var width = 1
+    while width < total:
+        var merged: [i64] = []
+        var start = 0
+        while start < total:
+            val mid = if start + width < total: start + width else: total
+            val end = if start + width + width < total: start + width + width else: total
+            var left = start
+            var right = mid
+            while left < mid or right < end:
+                var take_left = false
+                if left < mid and right < end:
+                    take_left = digests[order[left]] <= digests[order[right]]
+                elif left < mid:
+                    take_left = true
+                if take_left:
+                    merged = merged.push(order[left])
+                    left = left + 1
+                else:
+                    merged = merged.push(order[right])
+                    right = right + 1
+            start = end
+        order = merged
+        width = width + width
+    order
+
+pub fn bootstrap_llvm_name_index_ensure() -> ():
+    """Build the sorted tables when the function accumulator has moved.
+
+    The accumulator only grows during lowering and is emptied by
+    `bootstrap_mir_functions_reset`, which bumps the epoch — so
+    (epoch, count) identifies the table contents and a rebuild after a reset
+    that happens to restore the same count is still forced."""
+    if _bootstrap_llvm_name_index_built_epoch == _bootstrap_llvm_name_index_epoch and
+       _bootstrap_llvm_name_index_built_count == bootstrap_mir_store_function_count():
+        return
+    var exact_digests: [i64] = []
+    var exact_functions: [i64] = []
+    var exact_aliases: [i64] = []
+    var base_digests: [i64] = []
+    var base_functions: [i64] = []
+    var index = 0
+    while index < bootstrap_mir_store_function_count():
+        val name = bootstrap_mir_store_function_name_at(index)
+        exact_digests = exact_digests.push(bootstrap_llvm_name_digest(name))
+        exact_functions = exact_functions.push(index)
+        exact_aliases = exact_aliases.push(0)
+        # `main` is emitted as `__simple_main`; both spellings must resolve to
+        # the same row, and a second function literally named `__simple_main`
+        # must still make that spelling ambiguous.
+        if name == "main":
+            exact_digests = exact_digests.push(bootstrap_llvm_name_digest("__simple_main"))
+            exact_functions = exact_functions.push(index)
+            exact_aliases = exact_aliases.push(1)
+        base_digests = base_digests.push(bootstrap_llvm_name_digest(bootstrap_llvm_name_basename(name)))
+        base_functions = base_functions.push(index)
+        index = index + 1
+    val exact_order = bootstrap_llvm_name_index_sort_order(exact_digests)
+    var sorted_exact_digests: [i64] = []
+    var sorted_exact_functions: [i64] = []
+    var sorted_exact_aliases: [i64] = []
+    var exact_cursor = 0
+    while exact_cursor < exact_order.len():
+        val exact_slot = exact_order[exact_cursor]
+        sorted_exact_digests = sorted_exact_digests.push(exact_digests[exact_slot])
+        sorted_exact_functions = sorted_exact_functions.push(exact_functions[exact_slot])
+        sorted_exact_aliases = sorted_exact_aliases.push(exact_aliases[exact_slot])
+        exact_cursor = exact_cursor + 1
+    val base_order = bootstrap_llvm_name_index_sort_order(base_digests)
+    var sorted_base_digests: [i64] = []
+    var sorted_base_functions: [i64] = []
+    var base_cursor = 0
+    while base_cursor < base_order.len():
+        val base_slot = base_order[base_cursor]
+        sorted_base_digests = sorted_base_digests.push(base_digests[base_slot])
+        sorted_base_functions = sorted_base_functions.push(base_functions[base_slot])
+        base_cursor = base_cursor + 1
+    _bootstrap_llvm_exact_key_digests = sorted_exact_digests
+    _bootstrap_llvm_exact_key_functions = sorted_exact_functions
+    _bootstrap_llvm_exact_key_is_emitted_alias = sorted_exact_aliases
+    _bootstrap_llvm_base_key_digests = sorted_base_digests
+    _bootstrap_llvm_base_key_functions = sorted_base_functions
+    _bootstrap_llvm_name_index_built_epoch = _bootstrap_llvm_name_index_epoch
+    _bootstrap_llvm_name_index_built_count = bootstrap_mir_store_function_count()
+
+fn bootstrap_llvm_name_index_lower_bound(digests: [i64], key: i64) -> i64:
+    var low = 0
+    var high = digests.len()
+    while low < high:
+        val mid = low + (high - low) / 2
+        if digests[mid] < key:
+            low = mid + 1
+        else:
+            high = mid
+    low
+
+pub fn bootstrap_llvm_exact_function_index(lookup_name: text) -> i64:
+    """Row whose canonical (or emitted-`main`) name is exactly `lookup_name`,
+    or -1 when there is none OR more than one — duplicate canonical providers
+    fail closed rather than silently lending the first provider's ABI."""
+    bootstrap_llvm_name_index_ensure()
+    val key = bootstrap_llvm_name_digest(lookup_name)
+    var found = -1
+    var cursor = bootstrap_llvm_name_index_lower_bound(_bootstrap_llvm_exact_key_digests, key)
+    while cursor < _bootstrap_llvm_exact_key_digests.len() and _bootstrap_llvm_exact_key_digests[cursor] == key:
+        val function_index = _bootstrap_llvm_exact_key_functions[cursor]
+        val entry_name = if _bootstrap_llvm_exact_key_is_emitted_alias[cursor] == 1:
+            "__simple_main"
+        else:
+            bootstrap_mir_store_function_name_at(function_index)
+        if entry_name == lookup_name:
+            if found >= 0:
+                return -1
+            found = function_index
+        cursor = cursor + 1
+    found
+
+pub fn bootstrap_llvm_module_local_function_index(lookup_name: text, module_index: i64) -> i64:
+    """Row in flat module `module_index` whose basename is exactly
+    `lookup_name`, or -1 when there is none or more than one."""
+    if module_index < 0:
+        return -1
+    bootstrap_llvm_name_index_ensure()
+    val key = bootstrap_llvm_name_digest(lookup_name)
+    var found = -1
+    var cursor = bootstrap_llvm_name_index_lower_bound(_bootstrap_llvm_base_key_digests, key)
+    while cursor < _bootstrap_llvm_base_key_digests.len() and _bootstrap_llvm_base_key_digests[cursor] == key:
+        val function_index = _bootstrap_llvm_base_key_functions[cursor]
+        if bootstrap_mir_store_function_module_at(function_index) == module_index and
+           bootstrap_llvm_name_basename(bootstrap_mir_store_function_name_at(function_index)) == lookup_name:
+            if found >= 0:
+                return -1
+            found = function_index
+        cursor = cursor + 1
+    found
+
+pub fn bootstrap_mir_static_count() -> i64:
+    bootstrap_mir_store_static_count()
+
+pub fn bootstrap_mir_static_module_at(index: i64) -> i64:
+    bootstrap_mir_store_static_module_at(index)
+
+pub fn bootstrap_mir_static_symbol_id_at(index: i64) -> i64:
+    bootstrap_mir_store_static_symbol_id_at(index)
+
+pub fn bootstrap_mir_static_name_at(index: i64) -> text:
+    bootstrap_mir_store_static_name_at(index)
+
+pub fn bootstrap_mir_static_type_tag_at(index: i64) -> i64:
+    bootstrap_mir_store_static_type_tag_at(index)
+
+pub fn bootstrap_mir_static_init_kind_at(index: i64) -> i64:
+    bootstrap_mir_store_static_init_kind_at(index)
+
+pub fn bootstrap_mir_static_init_payload_at(index: i64) -> text:
+    bootstrap_mir_store_static_init_payload_at(index)
+
+pub fn bootstrap_mir_static_alignment_at(index: i64) -> i64:
+    bootstrap_mir_store_static_alignment_at(index)
+
+pub fn bootstrap_mir_static_visibility_at(index: i64) -> i64:
+    bootstrap_mir_store_static_visibility_at(index)
+
+pub fn bootstrap_mir_static_external_at(index: i64) -> bool:
+    bootstrap_mir_store_static_external_at(index)
+
+fn bootstrap_mir_symbol_for_index(index: i64) -> SymbolId:
+    if index == 0:
+        return SymbolId(id: 1)
+    if index == 1:
+        return SymbolId(id: 2)
+    if index == 2:
+        return SymbolId(id: 3)
+    if index == 3:
+        return SymbolId(id: 4)
+    if index == 4:
+        return SymbolId(id: 5)
+    if index == 5:
+        return SymbolId(id: 6)
+    if index == 6:
+        return SymbolId(id: 8)
+    SymbolId(id: 100)
+
+fn bootstrap_mir_name_for_index(index: i64) -> text:
+    if index == 0:
+        return "bootstrap_version"
+    if index == 1:
+        return "native_build_help"
+    if index == 2:
+        return "compile_result_exit"
+    if index == 3:
+        return "run_native_build_bootstrap"
+    if index == 4:
+        return "get_cli_args"
+    if index == 5:
+        return "main"
+    if index == 6:
+        return "rt_native_build"
+    ""
+
+fn bootstrap_lower_hir_globals_to_mir_module() -> MirModule:
+    val target_context = mir_target_context_from("", "unknown", "unknown", "llvm", -1)
+    bootstrap_lower_hir_globals_to_mir_module_for_target(target_context)
+
+pub fn bootstrap_lower_hir_globals_to_mir_module_for_target(target_context: MirTargetContext, providers: [HirModule] = []) -> MirModule:
+    """Lower the bootstrap entry to MIR with REAL function bodies.
+
+    The real HIR module for the entry is produced by the driver's HIR phase
+    (lower_and_check -> HirLowering.lower_module over the freshly-parsed
+    Module.functions) and handed here through _bootstrap_entry_hir_module. Each
+    HIR function is lowered to MIR via MirLowering.lower_function.
+
+    A prior implementation emitted ret-0 stub bodies here
+    (lower_bootstrap_stub_function), so the linked stage-2 binary printed
+    nothing on `--version` (bug bootstrap_stage2_empty_mir_bodies_2026-07-05)."""
+    val trace_enabled = mir_lower_trace_enabled()
+    if trace_enabled:
+        print "[mir-lower-free] start"
+    bootstrap_mir_functions_reset()
+    var real_instr_total = 0
+    # Seed-compiled `if val` can enter the Some arm while binding a nil payload.
+    # Check explicitly, then extract through the pattern-based owner helper.
+    if _bootstrap_entry_hir_module.?:
+        val hir_module: HirModule = bootstrap_entry_hir_module_value()
+        # `.?` above is not a liveness proof: it has been measured entering the
+        # Some arm while binding a nil payload in Stage-2-compiled code (the
+        # same predicate-misread class as `is_empty()` returning false on an
+        # empty list, c018ee15926). Dereferencing `hir_module` on the next line
+        # then SIGSEGVs with `[mir-lower-free] start` as the last output --
+        # which is exactly how a lost module set was reported as a MIR bug.
+        # Check the payload explicitly and fail closed, loudly.
+        if hir_module == None:
+            print "error[E-MIR-BOOTSTRAP-ENTRY-NIL]: the bootstrap entry HIR module is nil at MIR lowering -- the HIR phase produced no entry module (upstream: the phase-2 module set was lost before phase 3). Refusing to lower an empty program."
+            exit(1)
+        var lowering = MirLowering.new_for_target(hir_module.symbols, target_context)
+        for declaration in hir_module.functions.values():
+            lowering.record_adapted_file_write_bytes_extern_v1(
+                mir_layout_canonical_module_name(hir_module.name), declaration, declaration.symbol
+            )
+            lowering.record_exact_extern_declaration_v1(declaration)
+        lowering.callable_link_names = bootstrap_mir_store_callable_link_names()
+        lowering.callable_text_value_abi = bootstrap_mir_store_callable_text_value_abi()
+        lowering.record_imported_exact_extern_modules_with_context_v1(hir_module.name, hir_module.path, providers)
+        lowering.current_module_id = mir_layout_canonical_module_name(hir_module.name)
+        lowering = bootstrap_register_hir_type_defs(lowering, hir_module)
+        val entry_functions = hir_module.functions
+        val fn_keys = entry_functions.keys()
+        var function_names: [text] = []
+        for func in entry_functions.values():
+            lowering.register_provider_callable_link(hir_module.name, hir_module.symbols, func, true)
+            function_names.push(bootstrap_hir_function_symbol_name(hir_module, func, true))
+            # Declared-return-type registry (native_call_return_type_loss
+            # 2026-07-23): bare + qualified spellings, cross-module global.
+            # Register ONLY Str returns — for other kinds the HIR-side
+            # builtin-table fallback yields a degraded Int type that would
+            # SHADOW the more accurate MIR-side bootstrap_call_return_type
+            # table (e.g. get_args -> ptr(Array(str)); W93 regression).
+            match func.return_type.kind:
+                case HirTypeKind.Str:
+                    val bg_ret_ty = lowering.lower_type(func.return_type)
+                    bootstrap_fn_ret_type_register(func.name, bg_ret_ty)
+                    bootstrap_fn_ret_type_register(bootstrap_hir_function_symbol_name(hir_module, func), bg_ret_ty)
+                case _: ()
+        for function_name in bootstrap_mir_store_function_value_names():
+            function_names.push(function_name)
+        lowering.current_function_names = function_names
+        val const_vals = hir_module.constants.values()
+        val module_index = bootstrap_mir_store_module_count()
+        # Compute winners before lowering constants or functions.
+        val cfg_winners_entry = lowering.cfg_group_winners(entry_functions.values(), hir_module.classes.values(), hir_module.structs.values(), hir_module.enums.values(), hir_module.traits.values(), const_vals, hir_module.impls)
+        # Two passes; see the constants loop above.
+        for const_ in const_vals:
+            if not lowering.decl_cfg_keep(const_.name, const_.cfg, const_.cfg_group, const_.cfg_arm, cfg_winners_entry):
+                continue
+            lowering.lower_const(const_)
+        for const_ in const_vals:
+            if not lowering.decl_cfg_keep(const_.name, const_.cfg, const_.cfg_group, const_.cfg_arm, cfg_winners_entry):
+                continue
+            lowering.lower_static(const_)
+        if bootstrap_reject_fatal_mir_errors(lowering):
+            exit(1)
+        lowering.lower_runtime_module_initializers(hir_module, const_vals, module_index)
+        var lowered_module = lowering.builder.module
+        lowered_module.name = hir_module.name
+        if trace_enabled:
+            print "[mir-lower-free] functions:count {fn_keys.len()}"
+        val cfg_winners = cfg_winners_entry
+        var fki = 0
+        while fki < fn_keys.len():
+            val hir_fn: HirFunction = entry_functions[fn_keys[fki]]
+            if not lowering.decl_cfg_keep(hir_fn.name, hir_fn.cfg, hir_fn.cfg_group, hir_fn.cfg_arm, cfg_winners):
+                if bootstrap_reject_fatal_mir_errors(lowering):
+                    exit(1)
+                fki = fki + 1
+                continue
+            val bootstrap_name = bootstrap_hir_function_symbol_name(hir_module, hir_fn, true)
+            if hir_fn.is_extern:
+                # Extern functions (e.g. rt_cli_get_args) have no body. Lowering
+                # them to MIR emits a STRONG `define <ret> @name(){ ret 0 }` stub
+                # that shadows the real runtime archive symbol at link, so calls
+                # return a null/zero handle. Skip externs -- the real archive
+                # symbol (rt_get_args etc.) then resolves for callers.
+                fki = fki + 1
+                continue
+            if bootstrap_name != "":
+                if trace_enabled:
+                    print "[mir-lower-free] function:start {bootstrap_name}"
+                val mir_fn = lowering.lower_function(hir_fn)
+                # The constants-only rejection above cannot see body errors.
+                # Fail before this function reaches either MIR accumulator.
+                if bootstrap_reject_fatal_mir_errors(lowering):
+                    exit(1)
+                bootstrap_mir_functions_add(bootstrap_name, mir_fn, module_index)
+                var blk_i = 0
+                while blk_i < mir_fn.blocks.len():
+                    real_instr_total = real_instr_total + mir_fn.blocks[blk_i].instructions.len()
+                    blk_i = blk_i + 1
+                var bldr = lowering.builder
+                lowered_module = bldr.module
+                lowered_module.name = hir_module.name
+                var functions = lowered_module.functions
+                functions[mir_fn.symbol] = mir_fn
+                lowered_module.functions = functions
+                bldr.module = lowered_module
+                lowering.builder = bldr
+                if trace_enabled:
+                    print "[mir-lower-free] function:added"
+            fki = fki + 1
+        if trace_enabled:
+            print "[mir-lower-free] done instr-total={real_instr_total}"
+        # Loud-failure guard: the bootstrap entry must never lower to an all-stub
+        # (ret-0, zero-instruction) module. Emitting such a module produced a
+        # link-clean but non-functional stage-2 binary that silently shipped.
+        # Fail closed instead (policy: stub fallbacks intentionally rejected).
+        if real_instr_total == 0:
+            eprint("error: bootstrap entry lowered to 0 MIR instructions (ret-0 stub module)\n")
+            eprint("error: refusing to emit a stub-only bootstrap binary; real Simple lowering produced no bodies\n")
+            exit(1)
+        bootstrap_mir_modules_add(lowering.builder.module)
+        return lowering.builder.module
+    eprint("error: bootstrap entry HIR module was not set before MIR lowering\n")
+    eprint("error: refusing to emit a stub-only bootstrap binary\n")
+    exit(1)
+    MirModule(name: "", functions: {}, statics: {}, constants: {}, types: {}, external_layout_traces: [], collection_plan_explanations: [], enum_semantic_declarations: [], attr_sites: [], initializer_plan_v1: None, xray_ring_wrap: false)
+
+fn bootstrap_lower_extra_hir_module_to_mir(hir_module: HirModule) -> i64:
+    val target_context = mir_target_context_from("", "unknown", "unknown", "llvm", -1)
+    bootstrap_lower_extra_hir_module_to_mir_for_target(hir_module, target_context)
+
+pub fn bootstrap_lower_extra_hir_module_to_mir_for_target(hir_module: HirModule, target_context: MirTargetContext, providers: [HirModule] = []) -> i64:
+    """Lower one additional (non-entry) closure module's functions to MIR,
+    APPENDING to the same flat BootstrapMirStore function rows
+    accumulator that bootstrap_lower_hir_globals_to_mir_module() populates for the
+    entry module. Does NOT call bootstrap_mir_functions_reset() -- callers must
+    lower the entry first via bootstrap_lower_hir_globals_to_mir_module(), then
+    call this once per remaining --entry-closure module.
+
+    Needed because the real object emitter (bootstrap_emit_real_llvm_object)
+    iterates the flat accumulator by index (bootstrap_mir_function_count/at/
+    name_at), not a per-module MirModule.functions dict -- without this, a
+    closure's non-entry modules lowered fine to HIR (after the
+    flat_is_bootstrap_entry_path + resolve_import_symbols fixes) but their
+    function bodies never reached the accumulator the object emitter reads,
+    so calls into them linked as "undefined symbol" (bug
+    bootstrap_stage2_empty_mir_bodies_2026-07-05, cross-module closure gap,
+    stage 3: object emission).
+
+    Returns the number of MIR instructions added (0 is not itself an error --
+    an extern-only or type-only helper module legitimately contributes none)."""
+    val trace_enabled = mir_lower_trace_enabled()
+    var added_instr_total = 0
+    var lowering = MirLowering.new_for_target(hir_module.symbols, target_context)
+    for declaration in hir_module.functions.values():
+        lowering.record_adapted_file_write_bytes_extern_v1(
+            mir_layout_canonical_module_name(hir_module.name), declaration, declaration.symbol
+        )
+        lowering.record_exact_extern_declaration_v1(declaration)
+    lowering.callable_link_names = bootstrap_mir_store_callable_link_names()
+    lowering.callable_text_value_abi = bootstrap_mir_store_callable_text_value_abi()
+    lowering.record_imported_exact_extern_modules_with_context_v1(hir_module.name, hir_module.path, providers)
+    lowering.current_module_id = mir_layout_canonical_module_name(hir_module.name)
+    lowering = bootstrap_register_hir_type_defs(lowering, hir_module)
+    # Same module-constant registration as the entry path above: non-entry
+    # closure modules (std.log etc.) also reference their own module `val`s.
+    val bx_const_vals = hir_module.constants.values()
+    if trace_enabled and bx_const_vals.len() > 0:
+        print "[mir-lower-extra] constants:count {bx_const_vals.len()}"
+    var bx_ci = 0
+    while bx_ci < bx_const_vals.len():
+        lowering.lower_const(bx_const_vals[bx_ci])
+        bx_ci = bx_ci + 1
+    val entry_functions = hir_module.functions
+    val fn_keys = entry_functions.keys()
+    var function_names: [text] = []
+    for func in entry_functions.values():
+        lowering.register_provider_callable_link(hir_module.name, hir_module.symbols, func)
+        function_names.push(bootstrap_hir_function_symbol_name(hir_module, func))
+        if not func.is_method:
+            function_names.push(bootstrap_hir_accumulator_name(hir_module, func))
+        # Declared-return-type registry (native_call_return_type_loss
+        # 2026-07-23): bare + qualified spellings, cross-module global.
+        # Str-only — see the entry-path comment above (W93 regression).
+        match func.return_type.kind:
+            case HirTypeKind.Str:
+                val bx_ret_ty = lowering.lower_type(func.return_type)
+                bootstrap_fn_ret_type_register(func.name, bx_ret_ty)
+                bootstrap_fn_ret_type_register(bootstrap_hir_function_symbol_name(hir_module, func), bx_ret_ty)
+                if not func.is_method:
+                    bootstrap_fn_ret_type_register(bootstrap_hir_accumulator_name(hir_module, func), bx_ret_ty)
+            case _: ()
+    for function_name in bootstrap_mir_store_function_value_names():
+        function_names.push(function_name)
+    lowering.current_function_names = function_names
+    val const_vals = hir_module.constants.values()
+    val module_index = bootstrap_mir_store_module_count()
+    # Compute winners before lowering constants or functions.
+    val cfg_winners_extra = lowering.cfg_group_winners(entry_functions.values(), hir_module.classes.values(), hir_module.structs.values(), hir_module.enums.values(), hir_module.traits.values(), const_vals, hir_module.impls)
+    for const_ in const_vals:
+        if not lowering.decl_cfg_keep(const_.name, const_.cfg, const_.cfg_group, const_.cfg_arm, cfg_winners_extra):
+            continue
+        lowering.lower_const(const_)
+        lowering.lower_static(const_)
+    # Match the entry and flat-module paths: a fatal constant/static lowering
+    # error must stop this closure helper before it can append placeholder MIR
+    # initializers or functions to the global object-emission accumulator.
+    if bootstrap_reject_fatal_mir_errors(lowering):
+        return -1
+    lowering.lower_runtime_module_initializers(hir_module, const_vals, module_index)
+    # Dynamic initializer expressions lower after static registration and may
+    # fail independently; reject before an extern-only helper can return clean.
+    if bootstrap_reject_fatal_mir_errors(lowering):
+        return -1
+    var lowered_module = lowering.builder.module
+    lowered_module.name = hir_module.name
+    if trace_enabled:
+        print "[mir-lower-extra] module={hir_module.name} functions:count {fn_keys.len()}"
+    val cfg_winners = cfg_winners_extra
+    var fki = 0
+    while fki < fn_keys.len():
+        val hir_fn: HirFunction = entry_functions[fn_keys[fki]]
+        if not lowering.decl_cfg_keep(hir_fn.name, hir_fn.cfg, hir_fn.cfg_group, hir_fn.cfg_arm, cfg_winners):
+            if bootstrap_reject_fatal_mir_errors(lowering):
+                return -1
+            fki = fki + 1
+            continue
+        val fn_name = bootstrap_hir_function_symbol_name(hir_module, hir_fn)
+        if hir_fn.is_extern:
+            fki = fki + 1
+            continue
+        # Qualified accumulator identity prevents same-named functions in
+        # different closure modules from suppressing one another.
+        val qualified_fn_name = bootstrap_hir_accumulator_name(hir_module, hir_fn)
+        var already_added = false
+        var dup_i = 0
+        while dup_i < bootstrap_mir_store_function_count():
+            if bootstrap_mir_store_function_name_at(dup_i) == qualified_fn_name:
+                already_added = true
+            dup_i = dup_i + 1
+        if fn_name != "" and not already_added:
+            val mir_fn = lowering.lower_function(hir_fn)
+            if bootstrap_reject_fatal_mir_errors(lowering):
+                return -1
+            bootstrap_mir_functions_add(qualified_fn_name, mir_fn, module_index)
+            var bldr = lowering.builder
+            lowered_module = bldr.module
+            lowered_module.name = hir_module.name
+            var functions = lowered_module.functions
+            functions[mir_fn.symbol] = mir_fn
+            lowered_module.functions = functions
+            bldr.module = lowered_module
+            lowering.builder = bldr
+            var blk_i = 0
+            while blk_i < mir_fn.blocks.len():
+                added_instr_total = added_instr_total + mir_fn.blocks[blk_i].instructions.len()
+                blk_i = blk_i + 1
+            if trace_enabled:
+                print "[mir-lower-extra] function:added {fn_name}"
+        fki = fki + 1
+    bootstrap_mir_modules_add(lowering.builder.module)
+    added_instr_total

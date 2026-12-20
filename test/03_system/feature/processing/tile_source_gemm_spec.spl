@@ -1,0 +1,71 @@
+"""Backend-neutral Tile GEMM calls through the configured SOSIX source API."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileOutputRegion}
+use std.gc_async_mut.gpu.tile as gpu
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingSosixResult}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin, ProcessingBackendProfile}
+use std.spec.*
+
+fn tile_executor() -> ConfiguredSosixProcessingExecutor:
+    ConfiguredSosixProcessingExecutor.open(
+        SosixCapabilityRef(slot: 4, generation: 1), ProcessingBackendProfile.CpuReference, 9).unwrap()
+
+fn cpu_tile_result(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> ProcessingSosixResult:
+    match executor.observe(ticket):
+        case Ok(ProcessingObservation.Terminal(_)): pass
+        case _: fail("The CPU tile call did not establish terminal completion")
+    executor.take_result(ticket).unwrap()
+
+describe "Tile GEMM source API":
+    it "returns the checked output shape and binary32 values through SOSIX":
+        # @req TILE-01 TILE-03 PX-01
+        var executor = tile_executor()
+        val left = gpu.matrix_f16_bits([0x4000u16, 0xbc00u16], rows: 2, cols: 1)
+        val right = gpu.matrix_f16_bits([0x4200u16, 0x4400u16, 0xbc00u16], rows: 1, cols: 3)
+        val ticket = gpu.gemm(executor, left: left, right: right, relu: true).unwrap()
+        val done = cpu_tile_result(executor, ticket)
+        expect(done.origin).to_equal(ProcessingBackendOrigin.Host)
+        expect(done.completion.ticket.operation.generation).to_equal(1u32)
+        match done.output:
+            case ProcessingCpuOutput.TileGemm(result):
+                val expected: [f32] = [6.0, 8.0, 0.0, 0.0, 0.0, 1.0]
+                expect(result.rows).to_equal(2)
+                expect(result.cols).to_equal(3)
+                expect(result.values).to_equal(expected)
+            case _: fail("Tile source call returned a different operation output")
+        expect(executor.shutdown()).to_equal(true)
+
+    it "rejects invalid shapes before beginning a SOSIX operation":
+        # @req TILE-01 PX-07
+        var executor = tile_executor()
+        val left = gpu.matrix_f16_bits([0x3c00u16], rows: 1, cols: 1)
+        val invalid = gpu.matrix_f16_bits([0x4000u16, 0x4200u16], rows: 2, cols: 1)
+        expect(gpu.gemm(executor, left: left, right: invalid).unwrap_err()).to_equal("tile-gemm-incompatible-shapes")
+        val right = gpu.matrix_f16_bits([0x4400u16], rows: 1, cols: 1)
+        val ticket = gpu.gemm(executor, left: left, right: right).unwrap()
+        expect(cpu_tile_result(executor, ticket).completion.ticket.operation.generation).to_equal(1u32)
+        expect(executor.shutdown()).to_equal(true)
+
+    it "selects an owned output rectangle before prepared GEMM submission":
+        # @req TILE-01 TILE-02 TILE-03 PX-01
+        var executor = tile_executor()
+        val left = gpu.matrix_f16_bits([0x4000u16, 0xbc00u16], rows: 2, cols: 1)
+        val right = gpu.matrix_f16_bits([0x4200u16, 0x4400u16, 0xbc00u16], rows: 1, cols: 3)
+        val invalid = ProcessingTileOutputRegion(row: 1, col: 1, rows: 2, cols: 2)
+        expect(gpu.gemm_region(executor, left: left, right: right, output_region: invalid).unwrap_err()).to_equal(
+            "tile-gemm-output-region-out-of-bounds")
+        val region = ProcessingTileOutputRegion(row: 1, col: 1, rows: 1, cols: 2)
+        val ticket = gpu.gemm_region(executor, left: left, right: right, output_region: region).unwrap()
+        val done = cpu_tile_result(executor, ticket)
+        expect(done.completion.ticket.operation.generation).to_equal(1u32)
+        match done.output:
+            case ProcessingCpuOutput.TileGemm(result):
+                val expected: [f32] = [-4.0, 1.0]
+                expect(result.rows).to_equal(1)
+                expect(result.cols).to_equal(2)
+                expect(result.values).to_equal(expected)
+            case _: fail("The selected rectangle returned a different operation output")
+        expect(executor.shutdown()).to_equal(true)

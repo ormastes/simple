@@ -1,0 +1,200 @@
+"""Internal ordered CPU reference for a paired two-slot Tile GEMM panel schedule."""
+
+use std.common.processing.tile_ir.{
+    ProcessingTileF32Accumulator, ProcessingTileGemmIr, ProcessingTileGemmResult, ProcessingTileLoadedF16,
+    ProcessingTileOutputRegion, ProcessingTilePipeline, ProcessingTilePipelineStep,
+    processing_tile_accumulator_cpu, processing_tile_domain, processing_tile_domain_at,
+    processing_tile_gemm_validate, processing_tile_pipeline, processing_tile_pipeline_at
+}
+
+val PANEL_STAGES: i64 = 2
+val MAX_PANEL_AND_FRAGMENT_VALUES: i64 = 16777216
+val MAX_FIRST_TILE_TRACE: i64 = 32
+
+enum ProcessingTilePanelAction:
+    Issue
+    Publish
+    Acquire
+    Retire
+
+struct ProcessingTilePanelEvent:
+    slot: i64
+    generation: i64
+    action: ProcessingTilePanelAction
+
+enum _PanelPhase:
+    Empty
+    Issuing
+    Visible
+    Consuming
+
+struct _PanelEpoch:
+    generation: i64
+    phase: _PanelPhase
+
+fn _new_epochs() -> [_PanelEpoch]:
+    [_PanelEpoch(generation: 0, phase: _PanelPhase.Empty), _PanelEpoch(generation: 0, phase: _PanelPhase.Empty)]
+
+fn _advance(epoch: _PanelEpoch, generation: i64, action: ProcessingTilePanelAction) -> Result<_PanelEpoch, text>:
+    if epoch.generation != generation:
+        return Err("tile-panel-generation-mismatch")
+    match action:
+        case ProcessingTilePanelAction.Issue:
+            if epoch.phase != _PanelPhase.Empty: return Err("tile-panel-slot-not-empty")
+            Ok(_PanelEpoch(generation: generation, phase: _PanelPhase.Issuing))
+        case ProcessingTilePanelAction.Publish:
+            if epoch.phase != _PanelPhase.Issuing: return Err("tile-panel-slot-not-issuing")
+            Ok(_PanelEpoch(generation: generation, phase: _PanelPhase.Visible))
+        case ProcessingTilePanelAction.Acquire:
+            if epoch.phase != _PanelPhase.Visible: return Err("tile-panel-slot-not-visible")
+            Ok(_PanelEpoch(generation: generation, phase: _PanelPhase.Consuming))
+        case ProcessingTilePanelAction.Retire:
+            if epoch.phase != _PanelPhase.Consuming: return Err("tile-panel-slot-not-consuming")
+            if generation == 0x7fffffffffffffff: return Err("tile-panel-generation-overflow")
+            Ok(_PanelEpoch(generation: generation + 1, phase: _PanelPhase.Empty))
+
+fn processing_tile_panel_verify_trace(events: [ProcessingTilePanelEvent]) -> Result<bool, text>:
+    """Validate a closed lifecycle with the same epoch transitions the CPU owner uses."""
+    var epochs = _new_epochs()
+    for event in events:
+        if event.slot < 0 or event.slot >= PANEL_STAGES:
+            return Err("tile-panel-slot-out-of-range")
+        epochs[event.slot] = _advance(epochs[event.slot], event.generation, event.action)?
+    for epoch in epochs:
+        if epoch.phase != _PanelPhase.Empty:
+            return Err("tile-panel-live-at-exit")
+    Ok(true)
+
+struct _PanelPair:
+    left: ProcessingTileLoadedF16
+    right: ProcessingTileLoadedF16
+
+struct _PanelSlot:
+    epoch: _PanelEpoch
+    payload: _PanelPair?
+
+struct _ConsumedPanel:
+    accumulator: ProcessingTileF32Accumulator
+    retired: _PanelSlot
+
+struct ProcessingTilePanelPipelineCpuResult:
+    gemm: ProcessingTileGemmResult
+    first_tile_consumptions: [ProcessingTilePipelineStep]
+
+fn _issue_and_publish(slot: _PanelSlot, step: ProcessingTilePipelineStep,
+                       ir: ProcessingTileGemmIr, region: ProcessingTileOutputRegion,
+                       depth: i64) -> Result<_PanelSlot, text>:
+    val issuing = _advance(slot.epoch, step.generation, ProcessingTilePanelAction.Issue)?
+    # Both padded panels are private to the producer until ready. Their
+    # geometry, independent of the pad value, excludes every invalid product.
+    val left = ir.left.load_tile_cpu(region.row, step.begin, region.rows, depth, pad: 0x7e00u16)?
+    val right = ir.right.load_tile_cpu(step.begin, region.col, depth, region.cols, pad: 0x7e00u16)?
+    if left.validity.valid_cols != step.end - step.begin or right.validity.valid_rows != step.end - step.begin:
+        return Err("tile-panel-invalid-tail")
+    val visible = _advance(issuing, step.generation, ProcessingTilePanelAction.Publish)?
+    Ok(_PanelSlot(epoch: visible, payload: Some(_PanelPair(left: left, right: right))))
+
+fn _consume(slot: _PanelSlot, step: ProcessingTilePipelineStep,
+            accumulator: ProcessingTileF32Accumulator) -> Result<_ConsumedPanel, text>:
+    val retained = _advance(slot.epoch, step.generation, ProcessingTilePanelAction.Acquire)?
+    val payload = match slot.payload:
+        case Some(pair): pair
+        case None: return Err("tile-panel-visible-payload-missing")
+    # The retained slot and the payload stay live until the ordered scalar MMA
+    # completes. The returned slot drops both operands before another issue.
+    val sum = accumulator.mma_cpu(payload.left, payload.right)?
+    val retired = _advance(retained, step.generation, ProcessingTilePanelAction.Retire)?
+    Ok(_ConsumedPanel(accumulator: sum, retired: _PanelSlot(epoch: retired, payload: None)))
+
+struct _ExecutedTile:
+    output: ProcessingTileF32Accumulator
+    consumptions: [ProcessingTilePipelineStep]
+
+fn _execute_tile(ir: ProcessingTileGemmIr, region: ProcessingTileOutputRegion,
+                 schedule: ProcessingTilePipeline, depth: i64, trace_limit: i64) -> Result<_ExecutedTile, text>:
+    val epochs = _new_epochs()
+    var slots = [_PanelSlot(epoch: epochs[0], payload: None), _PanelSlot(epoch: epochs[1], payload: None)]
+    var accumulator = processing_tile_accumulator_cpu(region.rows, region.cols, 0.0)?
+    var consumptions: [ProcessingTilePipelineStep] = []
+    val initial = if schedule.steps < PANEL_STAGES: schedule.steps else: PANEL_STAGES
+    for ordinal in 0..initial:
+        val step = processing_tile_pipeline_at(schedule, ordinal)?
+        slots[step.slot] = _issue_and_publish(slots[step.slot], step, ir, region, depth)?
+    for ordinal in 0..schedule.steps:
+        val step = processing_tile_pipeline_at(schedule, ordinal)?
+        val consumed = _consume(slots[step.slot], step, accumulator)?
+        accumulator = consumed.accumulator
+        slots[step.slot] = consumed.retired
+        if ordinal < trace_limit:
+            consumptions.push(step)
+        # Check by subtraction so the refill ordinal cannot overflow.
+        if schedule.steps - ordinal > PANEL_STAGES:
+            val next = processing_tile_pipeline_at(schedule, ordinal + PANEL_STAGES)?
+            slots[next.slot] = _issue_and_publish(slots[next.slot], next, ir, region, depth)?
+    for slot in slots:
+        if slot.epoch.phase != _PanelPhase.Empty or slot.payload.is_some():
+            return Err("tile-panel-live-at-exit")
+    if ir.relu:
+        accumulator = accumulator.relu_cpu()?
+    Ok(_ExecutedTile(output: accumulator, consumptions: consumptions))
+
+fn processing_tile_panel_pipeline_validation_reason(ir: ProcessingTileGemmIr) -> text:
+    """Check GEMM geometry and working storage before admitting the two-slot schedule."""
+    val checked = processing_tile_gemm_validate(ir)
+    if not checked.valid:
+        return checked.reason
+    val rows = ir.left.rows
+    val cols = ir.right.cols
+    if rows == 0 or cols == 0:
+        return "ok"
+    val max_rows = if ir.tile_rows < rows: ir.tile_rows else: rows
+    val max_cols = if ir.tile_cols < cols: ir.tile_cols else: cols
+    val depth = if ir.inner_step < ir.left.cols: ir.inner_step else: ir.left.cols
+    # Both pairs of CPU panels and one logical output fragment must fit.
+    # The GEMM output validation bounds max_rows*max_cols and each dimension.
+    val capacity = MAX_PANEL_AND_FRAGMENT_VALUES - max_rows * max_cols
+    if depth > capacity / (PANEL_STAGES * (max_rows + max_cols)):
+        return "tile-panel-storage-limit"
+    "ok"
+
+fn processing_tile_panel_pipeline_cpu_execute(ir: ProcessingTileGemmIr,
+        trace_limit: i64 = 0) -> Result<ProcessingTilePanelPipelineCpuResult, text>:
+    """Evaluate two rotating paired slots. Trace records actual retirements of the first output tile."""
+    val reason = processing_tile_panel_pipeline_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    if trace_limit < 0 or trace_limit > MAX_FIRST_TILE_TRACE:
+        return Err("tile-panel-trace-limit")
+    val rows = ir.left.rows
+    val cols = ir.right.cols
+    if rows == 0 or cols == 0:
+        return Ok(ProcessingTilePanelPipelineCpuResult(gemm: ProcessingTileGemmResult(
+            valid: true, reason: "ok", rows: rows, cols: cols, values: []), first_tile_consumptions: []))
+    val depth = if ir.inner_step < ir.left.cols: ir.inner_step else: ir.left.cols
+    val domain = processing_tile_domain(ProcessingTileOutputRegion(row: 0, col: 0,
+        rows: rows, cols: cols), ir.tile_rows, ir.tile_cols)?
+    val schedule = processing_tile_pipeline(0, ir.left.cols, ir.inner_step, PANEL_STAGES)?
+    var values: [f32] = []
+    for index in 0..(rows * cols):
+        values.push(0.0)
+    var trace: [ProcessingTilePipelineStep] = []
+    for row in 0..domain.row_tiles:
+        for col in 0..domain.col_tiles:
+            val region = processing_tile_domain_at(domain, row, col)?
+            val first = row == 0 and col == 0
+            val capture = if first: trace_limit else: 0
+            val tile = _execute_tile(ir, region, schedule, depth, capture)?
+            if first: trace = tile.consumptions
+            # The fresh dense result owns all stores. The domain clips edges
+            # before allocation and partitions output without duplicate writes.
+            for r in 0..region.rows:
+                val destination = (region.row + r) * cols + region.col
+                val source = r * region.cols
+                for c in 0..region.cols:
+                    values[destination + c] = tile.output.values[source + c]
+    Ok(ProcessingTilePanelPipelineCpuResult(gemm: ProcessingTileGemmResult(valid: true,
+        reason: "ok", rows: rows, cols: cols, values: values), first_tile_consumptions: trace))
+
+export ProcessingTilePanelAction, ProcessingTilePanelEvent, processing_tile_panel_verify_trace
+export ProcessingTilePanelPipelineCpuResult, processing_tile_panel_pipeline_cpu_execute
+export processing_tile_panel_pipeline_validation_reason

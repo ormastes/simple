@@ -1,0 +1,73 @@
+# @cover src/compiler/20.hir/hir_lowering/required_field_init_v1.spl 75%
+"""
+## Purpose and audience
+Tests W2b / ASY-03..05 required-field initialization verifier behavior across omitted
+required fields, `nil` initializers, `@support_async_immutable`, unauthorized `async_init`,
+and `@node_tree` cross-class attribute type conflicts.
+Plan: doc/03_plan/compiler/data/immutable_views_async_init_revisions_2026-11-13.md.
+"""
+use std.spec.*
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.required_field_init_v1.*
+
+fn verify_codes(source: text, name: text) -> [text]:
+    val filename = "testdata/req_init_verifier_" + name + ".spl"
+    val parsed = parse_full_frontend(source, filename, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    val report = hir_required_field_init_check_v1(hir.name, hir.path, hir.symbols,
+        parsed.classes, hir.classes, hir.structs, hir.functions)
+    var out: [text] = []
+    for row in report.rows:
+        out.push(row.code + ":" + row.class_name + "." + row.field)
+    out
+
+describe "Required-field init verifier (ASY-03..05, ATTR-01/04)":
+    it "reports omitted and explicit-nil required fields without inventing defaults":
+        val src = "class Item:\n" +
+            "    id: i64\n" +
+            "    name: text\n" +
+            "    note: text?\n" +
+            "\n" +
+            "fn build() -> Item:\n" +
+            "    Item(id: 1, name: nil)\n"
+        val res = verify_codes(src, "omitted_nil")
+        expect(res.contains("E_ATTR_REQUIRED_UNINIT:Item.name")).to_equal(true)
+
+    it "distinguishes authorized @support_async_immutable vs unauthorized async_init":
+        val src = "fn async_init(tag: text) -> text:\n" +
+            "    tag\n" +
+            "\n" +
+            "@support_async_immutable(\"payload\")\n" +
+            "class AsyncNode:\n" +
+            "    id: i64\n" +
+            "    payload: text\n" +
+            "\n" +
+            "class SyncNode:\n" +
+            "    payload: text\n" +
+            "\n" +
+            "fn make_missing() -> AsyncNode:\n" +
+            "    AsyncNode(id: 1)\n" +
+            "\n" +
+            "fn make_ok() -> AsyncNode:\n" +
+            "    AsyncNode(id: 1, payload: async_init(\"lazy\"))\n" +
+            "\n" +
+            "fn make_bad_sync() -> SyncNode:\n" +
+            "    SyncNode(payload: async_init(\"bad\"))\n"
+        val res = verify_codes(src, "async_auth")
+        expect(res.contains("E_ASYNC_INIT_MISSING:AsyncNode.payload")).to_equal(true)
+        expect(res.contains("E_ASYNC_INIT_UNSUPPORTED:SyncNode.payload")).to_equal(true)
+
+    it "detects attribute type conflicts within a @node_tree":
+        val src = "@node_tree(\"compiler.demo\")\n" +
+            "class NodeA:\n" +
+            "    tag: i64\n" +
+            "\n" +
+            "@node_tree(\"compiler.demo\")\n" +
+            "class NodeB:\n" +
+            "    tag: text\n"
+        val res = verify_codes(src, "tree_conflict")
+        expect(res.contains("E_ATTR_TYPE_CONFLICT:NodeB.tag")).to_equal(true)

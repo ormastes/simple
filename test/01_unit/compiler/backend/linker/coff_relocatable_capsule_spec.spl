@@ -1,0 +1,274 @@
+# UNRUN: needs qualified pure-Simple execution; synthetic fixtures are not
+# admitted native capsule evidence.
+use std.spec.*
+use std.spec.step
+use compiler.backend.linker.coff.relocatable_capsule.{
+    CoffCapsuleObjectV1, coff_capsule_merge_v1}
+use compiler.backend.linker.coff.coff_object.{coff_parse_object}
+use compiler.backend.linker.coff.relocatable_capsule_metadata.{coff_capsule_addrsig_v1, coff_capsule_excluded_symbols_v1}
+
+fn _capsule_set(bytes: [u8], at: i64, value: i64, width: i64) -> [u8]:
+    var result = bytes
+    for i in 0..width: result[at + i] = ((value >> (8 * i)) & 255) as u8
+    result
+
+fn _capsule_fixture(name: text, defined: bool, flags: i64) -> [u8]:
+    # Four-byte payload with a REL32 relocation and a single primary slot.
+    var bytes: [u8] = []
+    for i in 0..96: bytes = bytes.push(0)
+    bytes = _capsule_set(bytes, 0, 0x8664, 2)
+    bytes = _capsule_set(bytes, 2, 1, 2)
+    bytes = _capsule_set(bytes, 8, 74, 4)
+    bytes = _capsule_set(bytes, 12, 1, 4)
+    for i in 0..5: bytes[20 + i] = ".text".byte_at(i) as u8
+    bytes = _capsule_set(bytes, 36, 4, 4)
+    bytes = _capsule_set(bytes, 40, 60, 4)
+    bytes = _capsule_set(bytes, 44, 64, 4)
+    bytes = _capsule_set(bytes, 52, 1, 2)
+    bytes = _capsule_set(bytes, 56, flags, 4)
+    bytes = _capsule_set(bytes, 60, 7, 4)
+    bytes = _capsule_set(bytes, 72, 4, 2)
+    for i in 0..name.len(): bytes[74 + i] = name.byte_at(i) as u8
+    bytes = _capsule_set(bytes, 86, if defined: 1 else: 0, 2)
+    bytes[90] = 2
+    bytes = _capsule_set(bytes, 92, 4, 4)
+    bytes
+
+fn _capsule_associative_fixture(selection: i64, payload: i64) -> [u8]:
+    var bytes: [u8] = []
+    for i in 0..240: bytes = bytes.push(0)
+    bytes = _capsule_set(bytes, 0, 0x8664, 2)
+    bytes = _capsule_set(bytes, 2, 2, 2)
+    bytes = _capsule_set(bytes, 8, 128, 4)
+    bytes = _capsule_set(bytes, 12, 6, 4)
+    for si in 0..2:
+        val header = 20 + si * 40
+        val name = if si == 0: ".text" else: ".pdata"
+        for ni in 0..name.len(): bytes[header + ni] = name.byte_at(ni) as u8
+        bytes = _capsule_set(bytes, header + 16, 4, 4)
+        bytes = _capsule_set(bytes, header + 20, 100 + si * 4, 4)
+        bytes = _capsule_set(bytes, header + 24, 108 + si * 10, 4)
+        bytes = _capsule_set(bytes, header + 32, 1, 2)
+        bytes = _capsule_set(bytes, header + 36, 0x60001020, 4)
+        bytes = _capsule_set(bytes, 100 + si * 4, payload + si, 4)
+        bytes = _capsule_set(bytes, 112 + si * 10, 2 + si * 3, 4)
+        bytes = _capsule_set(bytes, 116 + si * 10, 4, 2)
+        val symbol = 128 + si * 54
+        for ni in 0..name.len(): bytes[symbol + ni] = name.byte_at(ni) as u8
+        bytes = _capsule_set(bytes, symbol + 12, si + 1, 2)
+        bytes[symbol + 16] = 3
+        bytes[symbol + 17] = 1
+        bytes = _capsule_set(bytes, symbol + 18, 4, 4)
+        bytes = _capsule_set(bytes, symbol + 22, 1, 2)
+        bytes[symbol + 32] = (if si == 0: selection else: 5) as u8
+        if si == 1: bytes = _capsule_set(bytes, symbol + 30, 1, 2)
+        val leader = if si == 0: "leader" else: "child"
+        for ni in 0..leader.len(): bytes[symbol + 36 + ni] = leader.byte_at(ni) as u8
+        bytes = _capsule_set(bytes, symbol + 48, si + 1, 2)
+        bytes[symbol + 52] = 2
+    bytes = _capsule_set(bytes, 236, 4, 4)
+    bytes
+
+fn _capsule_weak_fixture(fallback_defined: bool) -> [u8]:
+    val base = _capsule_fixture("weak", false, 0x60000020)
+    var bytes: [u8] = base[0:92]
+    for i in 0..40: bytes = bytes.push(0)
+    bytes = _capsule_set(bytes, 12, 3, 4)
+    bytes[90] = 105
+    bytes[91] = 1
+    bytes = _capsule_set(bytes, 92, 2, 4)
+    bytes = _capsule_set(bytes, 96, 3, 4)
+    for i in 0..6: bytes[110 + i] = "target".byte_at(i) as u8
+    bytes = _capsule_set(bytes, 122, if fallback_defined: 1 else: 0, 2)
+    bytes[126] = 2
+    bytes = _capsule_set(bytes, 128, 4, 4)
+    bytes
+
+describe "provisional AMD64 relocatable capsule writer":
+    it "resolves private references before STATIC conversion and preserves addends":
+        step("merge two independent object byte values")
+        val source = _capsule_fixture("private", false, 0x60000020)
+        val definition = _capsule_fixture("private", true, 0x60000020)
+        val merged = coff_capsule_merge_v1([
+            CoffCapsuleObjectV1(origin: "caller", bytes: source),
+            CoffCapsuleObjectV1(origin: "definition", bytes: definition)], [])
+        expect(merged.is_ok()).to_equal(true)
+        val parsed = coff_parse_object(merged.unwrap()).unwrap()
+        expect(parsed.sections.len()).to_equal(2)
+        expect(parsed.sections[0].relocations[0].symbol_index).to_equal(0)
+        expect(parsed.sections[0].data[0]).to_equal(7 as u8)
+        expect(parsed.symbols[0].storage_class).to_equal(3)
+        expect(parsed.symbols[0].section_number).to_equal(2)
+        expect(parsed.symbols.len()).to_equal(1)
+        expect(source[90]).to_equal(2 as u8)
+
+    it "retains manifest definitions as external":
+        step("apply explicit public manifest")
+        val result = coff_capsule_merge_v1([CoffCapsuleObjectV1(
+            origin: "public", bytes: _capsule_fixture("entry", true, 0x60000020))], ["entry"])
+        expect(result.is_ok()).to_equal(true)
+        val parsed = coff_parse_object(result.unwrap()).unwrap()
+        expect(parsed.symbols[0].storage_class).to_equal(2)
+
+    it "retains duplicate local names in independent sections":
+        step("local definitions never enter global duplicate resolution")
+        var bytes = _capsule_fixture("local", true, 0x60000020)
+        bytes[90] = 3
+        val input = CoffCapsuleObjectV1(origin: "local", bytes: bytes)
+        val parsed = coff_parse_object(coff_capsule_merge_v1([input, input], []).unwrap()).unwrap()
+        expect(parsed.symbols[0].section_number).to_equal(1)
+        expect(parsed.symbols[1].section_number).to_equal(2)
+        expect(parsed.sections[1].relocations[0].symbol_index).to_equal(1)
+
+    it "remaps long symbol name offsets without changing raw string bytes":
+        step("concatenate two raw string tables")
+        var bytes = _capsule_fixture("short", true, 0x60000020)
+        for i in 74..82: bytes[i] = 0
+        bytes = _capsule_set(bytes, 78, 4, 4)
+        val name = "capsule_private_long_symbol_name"
+        for byte in name.to_bytes(): bytes = bytes.push(byte)
+        bytes = bytes.push(0)
+        # Original four-byte string header remains at offset 92. The string
+        # bytes appended after it begin at offset 96 (relative offset four).
+        bytes = _capsule_set(bytes, 92, 5 + name.len(), 4)
+        bytes[90] = 3
+        val input = CoffCapsuleObjectV1(origin: "long", bytes: bytes)
+        val parsed = coff_parse_object(coff_capsule_merge_v1([input, input], []).unwrap()).unwrap()
+        expect(parsed.symbols[0].name).to_equal(name)
+        expect(parsed.symbols[1].name).to_equal(name)
+
+    it "remaps decimal long section name offsets":
+        step("each retained contribution points into the concatenated string table")
+        var bytes = _capsule_fixture("local", true, 0x60000020)
+        for i in 20..28: bytes[i] = 0
+        bytes[20] = 47
+        bytes[21] = 52
+        val name = ".capsule_long_section"
+        for byte in name.to_bytes(): bytes = bytes.push(byte)
+        bytes = bytes.push(0)
+        bytes = _capsule_set(bytes, 92, 5 + name.len(), 4)
+        bytes[90] = 3
+        val input = CoffCapsuleObjectV1(origin: "long-section", bytes: bytes)
+        val parsed = coff_parse_object(coff_capsule_merge_v1([input, input], []).unwrap()).unwrap()
+        expect(parsed.sections[0].name).to_equal(name)
+        expect(parsed.sections[1].name).to_equal(name)
+
+    it "fails closed for malformed COMDAT and cyclic weak semantics":
+        step("reject COMDAT without its required section auxiliary")
+        val comdat = coff_capsule_merge_v1([CoffCapsuleObjectV1(
+            origin: "comdat", bytes: _capsule_fixture("entry", true, 0x60001020))], [])
+        expect(comdat.is_err()).to_equal(true)
+        expect(comdat.unwrap_err()).to_contain("COMDAT")
+        step("reject a structurally valid weak auxiliary contract")
+        val base = _capsule_fixture("weak", false, 0x60000020)
+        var weak: [u8] = base[0:92]
+        for i in 0..22: weak = weak.push(0)
+        weak = _capsule_set(weak, 12, 2, 4)
+        weak[90] = 105
+        weak[91] = 1
+        weak = _capsule_set(weak, 96, 3, 4)
+        weak = _capsule_set(weak, 110, 4, 4)
+        expect(coff_capsule_merge_v1([CoffCapsuleObjectV1(origin: "weak", bytes: weak)], []).unwrap_err()).to_contain("cyclic/chained")
+
+    it "rejects duplicate strong definitions and missing public definitions":
+        step("duplicate definitions cannot be silently privatized")
+        val input = CoffCapsuleObjectV1(origin: "duplicate", bytes: _capsule_fixture("same", true, 0x60000020))
+        expect(coff_capsule_merge_v1([input, input], []).unwrap_err()).to_contain("duplicate strong")
+        expect(coff_capsule_merge_v1([input], ["absent"]).unwrap_err()).to_contain("no definition")
+
+    it "selects ANY COMDAT and drops associative children with the losing parent":
+        step("two duplicate contributions each carry an associative child")
+        val a = CoffCapsuleObjectV1(origin: "first", bytes: _capsule_associative_fixture(2, 7))
+        val b = CoffCapsuleObjectV1(origin: "second", bytes: _capsule_associative_fixture(2, 17))
+        val parsed = coff_parse_object(coff_capsule_merge_v1([a, b], ["leader"]).unwrap()).unwrap()
+        expect(parsed.sections.len()).to_equal(2)
+        expect(parsed.symbol_table_count).to_equal(6)
+        expect(parsed.sections[0].data[0]).to_equal(7 as u8)
+        expect(parsed.sections[1].data[0]).to_equal(8 as u8)
+        expect(parsed.sections[1].relocations[0].symbol_index).to_equal(5)
+        expect(parsed.sections[0].characteristics & 0x1000).to_equal(0)
+        expect(parsed.sections[1].comdat_selection).to_equal(0)
+        expect(parsed.symbols[1].storage_class).to_equal(2)
+        expect(parsed.symbols[3].storage_class).to_equal(3)
+
+    it "rejects conflicting EXACT_MATCH and associative cycles":
+        step("content and relocation semantics must agree")
+        val a = CoffCapsuleObjectV1(origin: "a", bytes: _capsule_associative_fixture(4, 7))
+        val b = CoffCapsuleObjectV1(origin: "b", bytes: _capsule_associative_fixture(4, 8))
+        expect(coff_capsule_merge_v1([a, b], []).unwrap_err()).to_contain("EXACT_MATCH")
+        var cycle = _capsule_associative_fixture(5, 7)
+        cycle = _capsule_set(cycle, 158, 2, 2)
+        expect(coff_capsule_merge_v1([CoffCapsuleObjectV1(origin: "cycle", bytes: cycle)], []).unwrap_err()).to_contain("cycle")
+
+    it "resolves weak fallback and lets a strong weak-name definition override it":
+        step("fallback resolves after the selected archive closure")
+        val weak = CoffCapsuleObjectV1(origin: "weak", bytes: _capsule_weak_fixture(true))
+        val fallback = coff_parse_object(coff_capsule_merge_v1([weak], []).unwrap()).unwrap()
+        expect(fallback.symbols.len()).to_equal(1)
+        expect(fallback.symbols[0].name).to_equal("target")
+        expect(fallback.sections[0].relocations[0].symbol_index).to_equal(0)
+        step("strong definition of the weak name wins before fallback")
+        val strong = CoffCapsuleObjectV1(origin: "strong", bytes: _capsule_fixture("weak", true, 0x60000020))
+        val overridden = coff_parse_object(coff_capsule_merge_v1([weak, strong], []).unwrap()).unwrap()
+        expect(overridden.sections[0].relocations[0].symbol_index).to_equal(1)
+        expect(overridden.symbols[1].name).to_equal("weak")
+
+    it "preserves unresolved weak auxiliary fallback indices":
+        step("unresolved platform imports remain explicit weak externals")
+        val weak = CoffCapsuleObjectV1(origin: "weak", bytes: _capsule_weak_fixture(false))
+        val parsed = coff_parse_object(coff_capsule_merge_v1([weak], []).unwrap()).unwrap()
+        expect(parsed.symbols[0].storage_class).to_equal(105)
+        expect(parsed.symbols[0].weak_default_index).to_equal(2)
+        expect(parsed.symbols[0].weak_characteristics).to_equal(3)
+
+    it "rewrites address-significance ULEB indices and rejects auxiliary targets":
+        step("address identity follows remapped primary symbols")
+        val object = coff_parse_object(_capsule_fixture("local", true, 0x60000020)).unwrap()
+        val rewritten = coff_capsule_addrsig_v1([0], object, [130]).unwrap()
+        expect(rewritten).to_equal([130 as u8, 1 as u8])
+        expect(coff_capsule_addrsig_v1([0], object, [-1]).unwrap().len()).to_equal(0)
+        expect(coff_capsule_addrsig_v1([128], object, [0]).is_err()).to_equal(true)
+        val auxiliary = coff_parse_object(_capsule_associative_fixture(2, 7)).unwrap()
+        expect(coff_capsule_addrsig_v1([1], auxiliary, [0, 1, 2, 3, 4, 5]).unwrap_err()).to_contain("primary")
+
+    it "recognizes only explicitly supported exclusion directives":
+        step("unknown linker controls cannot silently disappear")
+        val names = coff_capsule_excluded_symbols_v1(" -exclude-symbols:\"private_name\" ".to_bytes()).unwrap()
+        expect(names).to_equal(["private_name"])
+        expect(coff_capsule_excluded_symbols_v1(" /INCLUDE:private_name ".to_bytes()).is_err()).to_equal(true)
+
+    it "preserves opaque file auxiliary bytes and all symbol slots":
+        step("a file record's raw auxiliary payload is never name-normalized")
+        val base = _capsule_fixture("file", true, 0x60000020)
+        var bytes: [u8] = base[0:74]
+        for i in 0..58: bytes = bytes.push(0)
+        bytes = _capsule_set(bytes, 12, 3, 4)
+        bytes = _capsule_set(bytes, 68, 2, 4)
+        for i in 0..5: bytes[74 + i] = ".file".byte_at(i) as u8
+        bytes = _capsule_set(bytes, 86, -2, 2)
+        bytes[90] = 103
+        bytes[91] = 1
+        for i in 0..8: bytes[92 + i] = "source.c".byte_at(i) as u8
+        bytes[109] = 255
+        for i in 0..5: bytes[110 + i] = "entry".byte_at(i) as u8
+        bytes = _capsule_set(bytes, 122, 1, 2)
+        bytes[126] = 2
+        bytes = _capsule_set(bytes, 128, 4, 4)
+        val merged = coff_capsule_merge_v1([CoffCapsuleObjectV1(origin: "file", bytes: bytes)], ["entry"]).unwrap()
+        val object = coff_parse_object(merged).unwrap()
+        expect(object.symbol_table_count).to_equal(3)
+        expect(object.symbols[1].table_index).to_equal(2)
+        expect(object.sections[0].relocations[0].symbol_index).to_equal(2)
+        expect(merged[object.symbol_table_offset + 35]).to_equal(255 as u8)
+
+    it "rejects relocation auxiliary targets and overflow markers":
+        step("raw auxiliary indices are never confused with primary symbols")
+        var auxiliary = _capsule_associative_fixture(2, 7)
+        auxiliary = _capsule_set(auxiliary, 112, 1, 4)
+        expect(coff_capsule_merge_v1([CoffCapsuleObjectV1(origin: "aux", bytes: auxiliary)], []).unwrap_err()).to_contain("auxiliary")
+        var overflow = _capsule_fixture("entry", true, 0x61000020)
+        expect(coff_capsule_merge_v1([CoffCapsuleObjectV1(origin: "overflow", bytes: overflow)], []).is_err()).to_equal(true)
+
+    it "rejects truncated input":
+        step("range validation precedes raw record copying")
+        expect(coff_capsule_merge_v1([CoffCapsuleObjectV1(origin: "short", bytes: [0, 0])], []).is_err()).to_equal(true)

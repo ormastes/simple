@@ -1,0 +1,348 @@
+# @cover src/app/ui.ios_metal/backend.spl 80%
+# @cover src/app/ui.android_vulkan/backend.spl 80%
+# @cover src/app/ui/backend_factory.spl 80%
+# @cover src/app/cli/command_registry.spl 80%
+# @cover src/lib/common/ui/mobile_a2ui_host.spl 80%
+# @tag: system, ui, mobile, android, ios, parity, spipe
+
+"""
+# Android & iOS 4-Lane + WASM Cross-Backend Parity E2E Specification
+
+Verifies the SAME shared application + A2UI screen + `EmbeddedApplication` +
+`FormFactorProfile` (`600/840` width, `480/900` height breakpoints) across ALL 5
+mobile targets:
+1. Android Tauri (`TauriBackend.new_android` + `MobilePlatformTarget.Android` + `TauriWebView`)
+2. iOS Tauri (`TauriBackend.new_ios` + `MobilePlatformTarget.Ios` + `TauriWebView`)
+3. Android Pure-Simple Vulkan (`AndroidVulkanBackend` + `PureSimpleVulkan`)
+4. iOS Pure-Simple Metal (`IosMetalBackend` + `PureSimpleMetal`)
+5. WASM mobile surface (`MobileWasmSurfaceHost` + `PureSimpleWasm`)
+
+Plus `simple package` CLI registration and dry-run argument planning across
+`--target android|ios --gui tauri|native --gpu vulkan|metal --release`, while
+strictly asserting honest provenance (no fake iOS Metal, Android Vulkan, or
+native WebView device claims on Linux).
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use common.ui.adaptive_scaffold.{NavItem}
+use common.ui.embedded_runtime.{
+    EMBEDDED_RUNTIME_ABI_VERSION,
+    EmbeddedExecutionMode,
+    MobileGuiBackendKind,
+    MobilePlatformTarget,
+    app_config_new,
+    app_event_new,
+    embedded_execution_allowed_for_store,
+    frame_request_new,
+    mobile_gui_backend_label,
+    mobile_platform_target_label
+}
+use common.ui.mobile_a2ui_host.{
+    MobileA2uiHost,
+    mobile_a2ui_adapt_form_factor
+}
+use common.ui.mobile_wasm_surface.{
+    MobileWasmSurfaceHost,
+    mobile_wasm_surface_config_new
+}
+use common.ui.profile.{SizeClass}
+use common.ui.widget.{UIState}
+use common.ui.android.{
+    AndroidSurfaceProvenance,
+    android_provenance_label
+}
+use common.ui.ios.{
+    IosSurfaceProvenance,
+    ios_provenance_label,
+    ios_surface_is_native
+}
+use std.common.ui.a2ui.types.{
+    A2uiObjectEntry,
+    A2uiSurfaceOp,
+    A2uiValue,
+    a2ui_component_def
+}
+use std.common.ui.a2ui.catalog.{a2ui_basic_catalog}
+use std.nogc_sync_mut.env.platform.{is_android, is_apple_metal_platform}
+use std.nogc_sync_mut.ui.session.{UISession}
+use app.ui.backend_factory.{create_backend}
+use app.ui.tauri.backend.{TauriBackend}
+use app.ui.android_vulkan.{AndroidVulkanBackend}
+use app.ui.ios_metal.{IosMetalBackend}
+use app.cli.command_registry.{
+    cli_registry_app_path_v1,
+    cli_registry_direct_script_target_v1,
+    cli_registry_has_command_v1
+}
+use app.package.mobile_cli.{
+    parse_mobile_package_args,
+    run_mobile_package_cli
+}
+
+fn _parity_nav_items() -> [NavItem]:
+    [
+        NavItem(id: "home", label: "Home", icon: "home", action: "tab:home"),
+        NavItem(id: "workspace", label: "Work", icon: "layers", action: "tab:work"),
+        NavItem(id: "settings", label: "Settings", icon: "gear", action: "tab:settings")
+    ]
+
+fn _install_shared_a2ui_screen(host: MobileA2uiHost, surface_id: text):
+    val cat_id = a2ui_basic_catalog().catalog_id
+    val r_create = host.apply_a2ui_op(A2uiSurfaceOp.CreateSurface(
+        surface_id: surface_id,
+        catalog_id: cat_id,
+        send_data_model: true,
+        root_id: "root"
+    ))
+    expect(r_create.is_ok()).to_equal(true)
+
+    var root_col = a2ui_component_def("root", "Column")
+    root_col.children = ["hdr_txt", "sync_btn"]
+
+    var hdr_txt = a2ui_component_def("hdr_txt", "Text")
+    hdr_txt.props = [
+        A2uiObjectEntry(key: "text", value: A2uiValue.Text(value: "Carbon 4-Lane Shared Screen"))
+    ]
+
+    var sync_btn = a2ui_component_def("sync_btn", "Button")
+    sync_btn.child = "sync_lbl"
+
+    var sync_lbl = a2ui_component_def("sync_lbl", "Text")
+    sync_lbl.props = [
+        A2uiObjectEntry(key: "text", value: A2uiValue.Text(value: "Run Parity"))
+    ]
+
+    val r_upd = host.apply_a2ui_op(A2uiSurfaceOp.UpdateComponents(
+        surface_id: surface_id,
+        components: [root_col, hdr_txt, sync_btn, sync_lbl]
+    ))
+    expect(r_upd.is_ok()).to_equal(true)
+
+fn _drive_shared_embedded_app(platform: MobilePlatformTarget, backend_kind: MobileGuiBackendKind, exec_mode: EmbeddedExecutionMode) -> MobileA2uiHost:
+    var host = MobileA2uiHost.new("com.simple.parity", "main", _parity_nav_items())
+    val cfg = app_config_new(
+        "com.simple.parity",
+        "src/lib/common/ui/mobile_a2ui_host.spl",
+        platform,
+        backend_kind,
+        exec_mode,
+        390,
+        844,
+        3000
+    )
+    val sess = host.init_session(cfg)
+    expect(sess.abi_version).to_equal(EMBEDDED_RUNTIME_ABI_VERSION)
+    expect(sess.initialized).to_equal(true)
+
+    _install_shared_a2ui_screen(host, "main")
+
+    val tap_res = host.handle_event(app_event_new("tap", "sync_btn", "parity_tick", 100, 200, 1000))
+    expect(tap_res.handled).to_equal(true)
+    val nav_res = host.handle_event(app_event_new("navigate", "detail", "detail", 0, 0, 1010))
+    expect(nav_res.handled).to_equal(true)
+    val back_res = host.handle_event(app_event_new("back", "", "", 0, 0, 1020))
+    expect(back_res.handled).to_equal(true)
+    host
+
+describe "Android & iOS 4-Lane + WASM Cross-Backend Parity E2E":
+
+    context "shared FormFactorProfile breakpoints (600/840 width, 480/900 height) across all 5 targets":
+        it "selects identical bottom / rail / sidebar navigation across Android/iOS Tauri, Vulkan, Metal, and WASM":
+            step("Test 600/840 width and 480/900 height breakpoints across all 5 mobile lanes")
+            val targets = [
+                (MobilePlatformTarget.Android, MobileGuiBackendKind.TauriWebView),
+                (MobilePlatformTarget.Ios, MobileGuiBackendKind.TauriWebView),
+                (MobilePlatformTarget.Android, MobileGuiBackendKind.PureSimpleVulkan),
+                (MobilePlatformTarget.Ios, MobileGuiBackendKind.PureSimpleMetal),
+                (MobilePlatformTarget.Ios, MobileGuiBackendKind.PureSimpleWasm)
+            ]
+
+            for pair in targets:
+                val plat = pair.0
+                val bk = pair.1
+                # Compact width (< 600), Regular height (480..899) -> bottom
+                val phone_p = mobile_a2ui_adapt_form_factor(plat, bk, 390, 844, 3000)
+                expect(phone_p.horizontal_class).to_equal(SizeClass.Compact)
+                expect(phone_p.vertical_class).to_equal(SizeClass.Regular)
+                expect(phone_p.nav_pattern).to_equal("bottom")
+
+                # Compact height (< 480) -> rail
+                val short_h = mobile_a2ui_adapt_form_factor(plat, bk, 560, 420, 2000)
+                expect(short_h.horizontal_class).to_equal(SizeClass.Compact)
+                expect(short_h.vertical_class).to_equal(SizeClass.Compact)
+                expect(short_h.nav_pattern).to_equal("rail")
+
+                # Regular width (600..839), Expanded height (>= 900) -> rail
+                val boundary_600_900 = mobile_a2ui_adapt_form_factor(plat, bk, 600, 900, 2000)
+                expect(boundary_600_900.horizontal_class).to_equal(SizeClass.Regular)
+                expect(boundary_600_900.vertical_class).to_equal(SizeClass.Expanded)
+                expect(boundary_600_900.nav_pattern).to_equal("rail")
+
+                # Expanded width (>= 840), Expanded height (>= 900) -> sidebar + two_pane
+                val boundary_840_900 = mobile_a2ui_adapt_form_factor(plat, bk, 840, 900, 2000)
+                expect(boundary_840_900.horizontal_class).to_equal(SizeClass.Expanded)
+                expect(boundary_840_900.vertical_class).to_equal(SizeClass.Expanded)
+                expect(boundary_840_900.nav_pattern).to_equal("sidebar")
+                expect(boundary_840_900.two_pane).to_equal(true)
+
+    context "shared A2UI screen + EmbeddedApplication parity and honest provenance across all 5 targets":
+        it "drives the same shared screen across Android/iOS Tauri, Pure-Simple Vulkan, Pure-Simple Metal, and WASM":
+            step("Drive shared EmbeddedApplication + A2UI screen on all 5 target pairs")
+            var h_and_tauri = _drive_shared_embedded_app(MobilePlatformTarget.Android, MobileGuiBackendKind.TauriWebView, EmbeddedExecutionMode.AotCompiled)
+            var h_ios_tauri = _drive_shared_embedded_app(MobilePlatformTarget.Ios, MobileGuiBackendKind.TauriWebView, EmbeddedExecutionMode.AotCompiled)
+            var h_and_vk = _drive_shared_embedded_app(MobilePlatformTarget.Android, MobileGuiBackendKind.PureSimpleVulkan, EmbeddedExecutionMode.AotCompiled)
+            var h_ios_mtl = _drive_shared_embedded_app(MobilePlatformTarget.Ios, MobileGuiBackendKind.PureSimpleMetal, EmbeddedExecutionMode.AotCompiled)
+            var h_wasm = _drive_shared_embedded_app(MobilePlatformTarget.Ios, MobileGuiBackendKind.PureSimpleWasm, EmbeddedExecutionMode.WasmInterpreter)
+
+            val all_hosts = [h_and_tauri, h_ios_tauri, h_and_vk, h_ios_mtl, h_wasm]
+            var navs: [text] = []
+            var cmds: [i64] = []
+            var actions: [text] = []
+            for h in all_hosts:
+                val f_res = h.render_frame(frame_request_new(1, 0, 600, 900, 2000, 1050))
+                expect(f_res.rendered).to_equal(true)
+                val susp = h.enter_suspend()
+                expect(susp.suspended).to_equal(true)
+                val resm = h.restore_resume()
+                expect(resm.resumed).to_equal(true)
+                val snap = h.save_state()
+                expect(snap.abi_version).to_equal(EMBEDDED_RUNTIME_ABI_VERSION)
+                navs.push(h.current_adaptation().nav_pattern)
+                cmds.push(f_res.draw_commands)
+                actions.push(h.last_action)
+
+            # All 5 targets land on identical nav_pattern ("rail" at 600x900), command count, and action
+            expect(navs[0]).to_equal("rail")
+            expect(navs[1]).to_equal(navs[0])
+            expect(navs[2]).to_equal(navs[0])
+            expect(navs[3]).to_equal(navs[0])
+            expect(navs[4]).to_equal(navs[0])
+            expect(cmds[1]).to_equal(cmds[0])
+            expect(cmds[2]).to_equal(cmds[0])
+            expect(cmds[3]).to_equal(cmds[0])
+            expect(cmds[4]).to_equal(cmds[0])
+            expect(actions[1]).to_equal(actions[0])
+            expect(actions[2]).to_equal(actions[0])
+            expect(actions[3]).to_equal(actions[0])
+            expect(actions[4]).to_equal(actions[0])
+
+            step("Lane 1 & 2: Verify Android Tauri & iOS Tauri HTML/IPC rendering (no fake WebView device claims)")
+            val t_and = TauriBackend.new_android(0).unwrap()
+            val t_ios = TauriBackend.new_ios(0).unwrap()
+            expect(t_and.backend_name()).to_equal("tauri")
+            expect(t_ios.backend_name()).to_equal("tauri")
+            expect(t_and.supports_touch()).to_equal(true)
+            expect(t_ios.supports_touch()).to_equal(true)
+            expect(t_and.platform_hint).to_equal("android")
+            expect(t_ios.platform_hint).to_equal("ios")
+
+            val shared_tree_and = h_and_tauri.build_adaptive_tree().unwrap()
+            val shared_tree_ios = h_ios_tauri.build_adaptive_tree().unwrap()
+            val html_and = t_and.render_html(UIState.new(shared_tree_and))
+            val html_ios = t_ios.render_html(UIState.new(shared_tree_ios))
+            expect(html_and).to_contain("Carbon 4-Lane Shared Screen")
+            expect(html_ios).to_contain("Carbon 4-Lane Shared Screen")
+            expect(h_and_tauri.render_html_fragment()).to_contain("Carbon 4-Lane Shared Screen")
+            expect(h_ios_tauri.render_html_fragment()).to_contain("Carbon 4-Lane Shared Screen")
+
+            step("Lane 3: Verify Android Pure-Simple Vulkan renders the shared A2UI screen with honest provenance")
+            val bf_and = create_backend("android_vulkan", 0).unwrap()
+            expect(bf_and.backend_name()).to_equal("android_vulkan")
+            bf_and.shutdown()
+
+            var vk_backend = AndroidVulkanBackend.open(180, 140, true).unwrap()
+            var vk_sess = UISession.new(shared_tree_and)
+            val vk_receipt = vk_backend.gui_host.render_session(vk_sess).unwrap()
+            expect(vk_receipt.non_empty).to_equal(true)
+            expect(vk_receipt.checksum > 0u64).to_equal(true)
+            if not is_android():
+                expect(vk_receipt.provenance == AndroidSurfaceProvenance.AndroidVulkanSwapchain).to_equal(false)
+                val vk_honest = (vk_receipt.provenance == AndroidSurfaceProvenance.HeadlessLavapipeSwapchain or
+                                 vk_receipt.provenance == AndroidSurfaceProvenance.SimulatedSurface)
+                expect(vk_honest).to_equal(true)
+            vk_backend.shutdown()
+
+            step("Lane 4: Verify iOS Pure-Simple Metal renders the shared A2UI screen with honest provenance")
+            val bf_ios = create_backend("ios_metal", 0).unwrap()
+            expect(bf_ios.backend_name()).to_equal("ios_metal")
+            bf_ios.shutdown()
+
+            var mtl_backend = IosMetalBackend.open(180, 140, true).unwrap()
+            val mtl_surf = h_ios_mtl.active_surface().unwrap()
+            var mtl_sess = UISession.new(shared_tree_ios)
+            val mtl_receipt = mtl_backend.gui_host.render_a2ui_surface(mtl_sess, mtl_surf, 100000000).unwrap()
+            expect(mtl_receipt.non_empty).to_equal(true)
+            expect(mtl_receipt.checksum > 0u64).to_equal(true)
+            if not is_apple_metal_platform():
+                expect(mtl_receipt.native_metal_executed).to_equal(false)
+                expect(mtl_receipt.provenance).to_equal(IosSurfaceProvenance.HostSimulatedNoMetal)
+                expect(ios_surface_is_native(mtl_receipt.provenance)).to_equal(false)
+                expect(ios_provenance_label(mtl_receipt.provenance)).to_equal("host-simulated-no-metal")
+            mtl_backend.shutdown()
+
+            step("Lane 5: Verify WASM mobile surface host renders the lowered shared A2UI UITree")
+            val wasm_cfg = mobile_wasm_surface_config_new(
+                "com.simple.parity",
+                "main",
+                MobilePlatformTarget.Ios,
+                EmbeddedExecutionMode.WasmInterpreter,
+                600,
+                900,
+                2000
+            )
+            var wasm_host = MobileWasmSurfaceHost.new(wasm_cfg)
+            expect(wasm_host.is_store_compliant()).to_equal(true)
+            val shared_tree_wasm = h_wasm.build_adaptive_tree().unwrap()
+            val wasm_pkt = wasm_host.dispatch_widget_tree_frame(shared_tree_wasm, 1, 7000, 0, 34)
+            expect(wasm_pkt.frame_result.rendered).to_equal(true)
+            expect(wasm_pkt.command_count > 0).to_equal(true)
+            expect(wasm_pkt.budget_eval.all_ok).to_equal(true)
+
+    context "simple package CLI registry dispatch and 4-lane release planning":
+        it "registers simple package in command_registry and plans all 4 mobile targets cleanly":
+            step("Verify simple package command registry entry")
+            expect(cli_registry_has_command_v1("package")).to_equal(true)
+            expect(cli_registry_app_path_v1("package")).to_equal("src/app/package/mobile_cli.spl")
+            expect(cli_registry_direct_script_target_v1("package")).to_equal("src/app/package/mobile_cli.spl")
+
+            step("Verify simple package dry-run planning for all 4 target combinations")
+            val r_and_tauri = run_mobile_package_cli([
+                "--target", "android", "--gui", "tauri", "--release", "--allow-unsigned-dev", "--dry-run"
+            ])
+            expect(r_and_tauri.exit_code).to_equal(0)
+            expect(r_and_tauri.platform_label).to_equal("android")
+            expect(r_and_tauri.backend_label).to_equal("tauri-webview")
+            expect(r_and_tauri.execution_label).to_equal("aot-compiled")
+
+            val r_ios_tauri = run_mobile_package_cli([
+                "--target", "ios", "--gui", "tauri", "--release", "--allow-unsigned-dev", "--dry-run"
+            ])
+            expect(r_ios_tauri.exit_code).to_equal(0)
+            expect(r_ios_tauri.platform_label).to_equal("ios")
+            expect(r_ios_tauri.backend_label).to_equal("tauri-webview")
+            expect(r_ios_tauri.execution_label).to_equal("aot-compiled")
+
+            val r_and_vk = run_mobile_package_cli([
+                "--target", "android", "--gui", "native", "--gpu", "vulkan", "--release", "--allow-unsigned-dev", "--dry-run"
+            ])
+            expect(r_and_vk.exit_code).to_equal(0)
+            expect(r_and_vk.platform_label).to_equal("android")
+            expect(r_and_vk.backend_label).to_equal("pure-simple-vulkan")
+            expect(r_and_vk.execution_label).to_equal("aot-compiled")
+
+            val r_ios_mtl = run_mobile_package_cli([
+                "--target", "ios", "--gui", "native", "--gpu", "metal", "--release", "--allow-unsigned-dev", "--dry-run"
+            ])
+            expect(r_ios_mtl.exit_code).to_equal(0)
+            expect(r_ios_mtl.platform_label).to_equal("ios")
+            expect(r_ios_mtl.backend_label).to_equal("pure-simple-metal")
+            expect(r_ios_mtl.execution_label).to_equal("aot-compiled")
+
+            step("Verify fail-closed validation on invalid GPU/platform pairing and unsigned release")
+            val r_bad_gpu = run_mobile_package_cli(["--target", "android", "--gpu", "metal", "--dry-run"])
+            expect(r_bad_gpu.exit_code).to_equal(1)
+            val r_bad_tauri = run_mobile_package_cli(["--target", "ios", "--gui", "tauri", "--gpu", "metal", "--dry-run"])
+            expect(r_bad_tauri.exit_code).to_equal(1)
+            val r_unsigned_release = run_mobile_package_cli(["--target", "ios", "--gui", "native", "--gpu", "metal", "--release", "--dry-run"])
+            expect(r_unsigned_release.exit_code).to_equal(1)
+            expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Ios, EmbeddedExecutionMode.SubprocessInterpreter)).to_equal(false)

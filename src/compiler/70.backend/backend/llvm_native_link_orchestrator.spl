@@ -1,0 +1,1181 @@
+use compiler.backend.hosted_startup_extension_policy.{HostedStartupExtensionPolicy}
+use compiler.common.cache_contract.native_initializer_result_v2.{NativeInitializerStartupV2,
+    NativeLinkedArtifactV2, native_link_without_startup_v2}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, secure_temp_dir}
+# LLVM Native Link Orchestrator
+#
+# Orchestrates the full native executable linking pipeline for LLVM backend:
+# 1. Compile C runtime sources to .o files
+# 2. Generate entry point LLVM IR and compile to .o
+# 3. Combine user objects + runtime objects + entry point
+# 4. Link everything into a native executable
+#
+# Usage:
+#   val result = link_llvm_native(user_objects, output, config, verbose)
+
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
+use compiler.driver.perf.compiler_work_counters.{compiler_work_link_schedule_v1}
+use compiler.backend.entry_point.{generate_entry_point_ir}
+use compiler.backend.llvm_target.{LlvmTargetConfig}
+use compiler.backend.llvm_backend_tools.{compile_ir_to_object, extract_symbols_nm, llc_available}
+use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, find_objcopy_portable, find_objdump_portable}
+use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.backend.simple_core_runtime_archive.{hosted_simple_core_archive_v1, hosted_simple_core_bundle_v1, hosted_simple_core_snapshot_v1, hosted_simple_core_family_owner_v1, HostedSimpleCoreSnapshot}
+use compiler.backend.runtime_compiler.{compile_runtime_objects, runtime_object_profile_v1, runtime_select_c_profile_v1, runtime_core_c_target_os_v1, runtime_core_c_host_targeted_link_v1, runtime_core_c_platform_link_flags_v1, runtime_core_c_openssl_headers_present_v1, runtime_host_libsystemd_link_flags_v1, runtime_host_libsystemd_present_v1, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
+use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io.native_runtime_authority_v1.{native_runtime_strict_archives_v1}
+use compiler.backend.linker.linker_wrapper.{link_to_native_with_engine, NativeLinkConfig, hosted_native_link_arch_supported, hosted_native_link_unsupported_arch_error, native_linker_abi_for_target, native_effective_link_os}
+use compiler.backend.linker.native_link_result.{NativeLinkSuccessV1}
+use compiler.backend.simpleos_native_linkers.{link_simpleos_user_with_engine_v1, link_simpleos_x86_64_user_with_engine_v1}
+use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use compiler.common.assurance.policy.{strictness_for_profile_name}
+use compiler.common.assurance.policy_schema.{AssuranceStrictness}
+use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_profile, object_undefined_symbol_names}
+# Routed through the canonical std.nogc_sync_mut.io_runtime facade (same
+# facade already used by the sibling llvm_backend_tools.spl for process_run);
+# resolves doc/08_tracking/bug/compiler_native_link_direct_runtime_facade_2026-07-12.md.
+# Match runtime_compiler and the native linker: use runtime-owned host facts.
+# The std.platform facade can bind an OS/OSTYPE-based detector in a bootstrap
+# capsule; canonical sanity intentionally scrubs those environment variables.
+use std.nogc_sync_mut.io_runtime.{host_arch, host_os, env_get, file_copy, file_delete, file_exists, file_read, file_rename, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_list_or_empty, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time}
+use std.nogc_async_mut.io.time_ops.{time_now_seconds}
+use compiler.backend.stage4_pure_family_admission.{stage4_admit_pure_families_v1}
+use compiler.backend.llvm_native_link_stage4_projection.{llvm_stage4_pure_route_v1, llvm_link_trace_enabled, llvm_configured_external_link_objects, llvm_external_provider_rpath_flags, llvm_external_provider_retained_symbols, llvm_stage4_final_requested_symbols, llvm_stage4_file_hash_rows, llvm_stage4_selected_archive_hash_rows, llvm_stage4_cleanup_candidate_inputs, llvm_stage4_profile_failure, llvm_stage4_receipt_failure, llvm_stage4_candidate_archive_inventory, llvm_stage4_project_selected_archives}
+use compiler.common.cache.reverse_reference_facts.{
+    reverse_reference_owner_mark_known_v1,
+    reverse_reference_register_runtime_provider_v1
+}
+
+pub fn llvm_native_link_orchestrator_publish_runtime_provider_v1(
+        subject: text, consumer: text, evidence: text):
+    reverse_reference_owner_mark_known_v1("runtime-provider")
+    reverse_reference_register_runtime_provider_v1(subject, consumer, evidence)
+use compiler.backend.llvm_native_link_stage4_archives.{llvm_stage4_compiler_backfill_failure, llvm_stage4_build_compiler_backfill_capsule, llvm_stage4_build_runtime_native_archive, llvm_stage4_build_runtime_legacy_compat_archive, llvm_stage4_build_contracts_provider_archive, llvm_stage4_build_process_provider_archive, llvm_stage4_build_dynload_provider_archive, llvm_stage4_build_sqlite_demand_archive, llvm_stage4_build_font_provider_archive, llvm_stage4_build_memtrack_provider_archive, llvm_stage4_build_time_provider_archive, llvm_stage4_build_fork_provider_archive, llvm_stage4_build_core_c_supplement_archive}
+use compiler.backend.llvm_native_link_hosted_support.{NativeLinkOptions, compile_entry_point_c_with_receipt_v2, native_all_allowed_for_runtime_bundle, cleanup_entry_object_v1}
+use compiler.backend.llvm_native_link_hosted_support.{llvm_native_prefers_size_linker_v1}
+use compiler.backend.llvm_native_link_hosted_support.{llvm_apply_explicit_link_options}
+use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_v1, llvm_runtime_owner_mode_v2, llvm_runtime_owner_policy_resolved_archives_v2, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1, llvm_runtime_owner_c_archive_v1, llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_c_gnu_archive_v1, llvm_runtime_owner_macho_cputype_v1, llvm_runtime_owner_c_macho_archive_v1}
+use compiler.backend.simpleos_native_symbols.{is_simpleos_x86_64_link, is_simpleos_arm64_link, is_simpleos_riscv64_link, is_simpleos_riscv32_link, simpleos_user_link_arch}
+use compiler.backend.baremetal_native_link.{baremetal_link_arch_v1, link_baremetal_native_v1}
+use compiler.backend.aot_target_normalization.{backend_aot_simpleos_32bit_user_target_error}
+use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64, link_simpleos_arm64, link_simpleos_riscv64, link_simpleos_riscv32}
+use compiler.common.cache.darwin_runtime_provider_manifest.{darwin_runtime_artifact_error_v1, darwin_runtime_provider_manifest_v1}
+# ============================================================================
+# Main Orchestrator
+# ============================================================================
+
+pub fn llvm_hosted_allow_duplicate_definitions(hosted_os: text, hosted_target: text, stage4_requested: bool) -> bool:
+    """Choose duplicate policy for the selected link platform, including cross targets."""
+    if stage4_requested: return false
+    val link_os = native_effective_link_os(hosted_os, hosted_target, native_linker_abi_for_target(hosted_target))
+    link_os != "windows" and link_os != "windows-mingw" and link_os != "windows-msvc"
+
+pub fn llvm_stage4_entry_authority_error_v1(entry: text, entry_closure: text, snapshot_root: text) -> text:
+    """Stage4 admits only the CLI/OS compiler entries, built as an entry closure.
+
+    The cold-entry driver path republishes SIMPLE_NATIVE_BUILD_ENTRY as the
+    validated frozen copy `<SIMPLE_SCV_SNAPSHOT_ROOT>/<entry>`
+    (driver_source_pipeline_loading.spl), so that exact spelling is the same
+    authorized entry. A bare suffix match is not: any other absolute path stays
+    refused. Returns "" when authorized, else the refusal naming both values."""
+    var authorized = false
+    val root = snapshot_root.replace("\\", "/")
+    val root_prefix = if root == "" or root.ends_with("/"): root else: root + "/"
+    val normalized_entry = entry.replace("\\", "/")
+    for allowed in ["src/app/cli/main.spl", "src/app/os/main.spl"]:
+        if normalized_entry == allowed:
+            authorized = true
+        elif root_prefix != "" and root_prefix != "/" and normalized_entry == root_prefix + allowed:
+            authorized = true
+    if authorized and entry_closure == "1":
+        return ""
+    "Stage4 strict profile requires an authorized compiler entry with entry closure (entry='{entry}' closure='{entry_closure}')"
+
+pub fn llvm_hosted_runtime_compile_bundle(runtime_bundle: text, native_all: text, hosted_os: text, hosted_target: text, stage4_requested: bool) -> text:
+    """A strict (no duplicate forgiveness) hosted link cannot take the ordinary
+    composition: runtime.c re-defines ~50 symbols that runtime_native.c and the
+    provider objects also export (Windows native-build of a 20-line program:
+    lld-link "duplicate symbol: rt_time_now_seconds" and more, 2026-10-18).
+    Core-C excludes runtime.c and is duplicate-free; native-all keeps its own
+    composition because it needs the hosted fallbacks core-C suppresses."""
+    if native_all != "" or stage4_requested: return runtime_bundle
+    if llvm_hosted_allow_duplicate_definitions(hosted_os, hosted_target, stage4_requested): return runtime_bundle
+    "core-c"
+
+fn _llvm_bootstrap_native_all_path(stage4_requested: bool, runtime_path: text,
+        runtime_bundle: text, requires_cross: bool, hosted_os: text,
+        mingw: bool) -> text:
+    """Select native-all without relying on nested branch writeback."""
+    if stage4_requested or runtime_path == "" or requires_cross:
+        return ""
+    if not native_all_allowed_for_runtime_bundle(runtime_bundle):
+        return ""
+    val name = if hosted_os == "windows" and not mingw:
+        "simple_native_all.lib"
+    else:
+        "libsimple_native_all.a"
+    val archive = runtime_path + "/" + name
+    if file_exists(archive):
+        return archive
+    ""
+
+fn _llvm_runtime_owner_native_all(coff_flavor: text, macho_cputype: i64, runtime_owner: text,
+        native_all: text, runtime_objects: [text], target: text) -> Result<text, text>:
+    """The native_all archive this link takes under the selected owner."""
+    if native_all == "" or runtime_owner != "c":
+        return Ok(native_all)
+    val owner_cache = env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""
+    val owner_root = if owner_cache == "": "build/native_cache" else: owner_cache
+    if coff_flavor == "windows-gnu":
+        return llvm_runtime_owner_c_gnu_archive_v1(native_all, runtime_objects, owner_root, target)
+    if coff_flavor != "":
+        return llvm_runtime_owner_c_archive_v1(native_all, runtime_objects, owner_root)
+    if macho_cputype != 0:
+        return llvm_runtime_owner_c_macho_archive_v1(native_all, runtime_objects, owner_root, target, macho_cputype)
+    Ok(native_all)
+
+fn _llvm_append_link_input_if_present(inputs: [text], path: text) -> [text]:
+    """Append one optional provider through return-value ownership."""
+    if path == "":
+        return inputs
+    inputs.push(path)
+
+fn _llvm_path_leaf(path: text) -> text:
+    val parts = path.split("/")
+    parts[parts.len() - 1]
+
+fn _llvm_darwin_link_input_snapshot_dir(snapshot_root: text, index: i64, digest: text) -> text:
+    if index < 0:
+        return snapshot_root + "/" + digest + ".d"
+    snapshot_root + "/" + index.to_text() + "-" + digest + ".d"
+
+pub fn llvm_darwin_link_input_snapshot_path(
+    snapshot_root: text, index: i64, digest: text, input: text
+) -> text:
+    """Digest-keyed snapshot path that keeps the input's basename as the leaf.
+
+    Link-line gates such as native_all_input_present (native_all_support.spl)
+    key on the basename; a bare `<idx>-<digest>` leaf silently dropped every
+    Darwin support library/framework libsimple_native_all.a needs
+    (CoreFoundation, Security, -lz, -lc++). Keying by `<digest>.d/<leaf>`
+    (index < 0) avoids re-copying all 1,600 `.o` files when module indices shift."""
+    _llvm_darwin_link_input_snapshot_dir(snapshot_root, index, digest) + "/" + _llvm_path_leaf(input)
+
+fn _llvm_darwin_prune_unreferenced_snapshots(
+    snapshot_root: text, referenced_dirs: {text: bool}, min_age_s: i64
+):
+    val young_after = if min_age_s > 0: time_now_seconds() - min_age_s else: 0
+    for entry in dir_list_or_empty(snapshot_root):
+        if entry == "" or entry == "." or entry == "..":
+            continue
+        val leaf = _llvm_path_leaf(entry)
+        if not leaf.ends_with(".d") or referenced_dirs.contains_key(leaf):
+            continue
+        val dir_path = snapshot_root + "/" + leaf
+        if min_age_s > 0:
+            var newest_mtime = file_modified_time(dir_path)
+            for sub in dir_list_or_empty(dir_path):
+                if sub == "" or sub == "." or sub == "..":
+                    continue
+                val sub_mtime = file_modified_time(dir_path + "/" + _llvm_path_leaf(sub))
+                if sub_mtime > newest_mtime:
+                    newest_mtime = sub_mtime
+            if newest_mtime <= 0 or newest_mtime > young_after:
+                continue
+        val _rm = dir_remove_all(dir_path)
+
+fn _llvm_darwin_snapshot_min_age_s() -> i64:
+    val raw = (env_get("SIMPLE_DARWIN_SNAPSHOT_MIN_AGE_S") ?? "").trim()
+    if raw == "":
+        return 1800
+    val parsed = raw.to_int() ?? 1800
+    if parsed >= 0: parsed else: 1800
+
+fn _llvm_darwin_snapshot_link_inputs(
+    inputs: [text], cache_root: text, protected_archive: text = ""
+) -> Result<[text], text>:
+    val snapshot_root = cache_root + "/darwin_link_inputs"
+    if not dir_create_all(snapshot_root):
+        return Err("darwin-link-input-snapshot-directory-failed")
+    var snapshots: [text] = []
+    var referenced_dirs: {text: bool} = {}
+    for input in inputs:
+        if not file_exists(input): return Err("darwin-link-input-missing:" + input)
+        val input_size = file_size_raw(input)
+        val digest = file_hash_sha256_or_shell(input)
+        if digest.len() != 64: return Err("darwin-link-input-digest-failed:" + input)
+        val dir_name = digest + ".d"
+        referenced_dirs[dir_name] = true
+        val snapshot = llvm_darwin_link_input_snapshot_path(snapshot_root, -1, digest, input)
+        val snapshot_dir = _llvm_darwin_link_input_snapshot_dir(snapshot_root, -1, digest)
+        if not dir_create_all(snapshot_dir):
+            return Err("darwin-link-input-snapshot-directory-failed:" + snapshot_dir)
+        val snapshot_ready = file_exists(snapshot) and
+            input_size >= 0 and file_size_raw(snapshot) == input_size and
+            (input != protected_archive or file_hash_sha256_or_shell(snapshot) == digest)
+        if not snapshot_ready:
+            val tmp_path = "{snapshot}.tmp.{getpid()}"
+            val _del_tmp = file_delete(tmp_path)
+            if not file_copy(input, tmp_path) or (input_size >= 0 and file_size_raw(tmp_path) != input_size):
+                val _rm_tmp = file_delete(tmp_path)
+                return Err("darwin-link-input-snapshot-copy-failed:" + input)
+            if not file_rename(tmp_path, snapshot):
+                val _rm_tmp = file_delete(tmp_path)
+                if not file_exists(snapshot) or (input_size >= 0 and file_size_raw(snapshot) != input_size):
+                    return Err("darwin-link-input-snapshot-copy-failed:" + input)
+        if input == protected_archive and file_hash_sha256_or_shell(snapshot) != digest:
+            return Err("darwin-link-input-snapshot-digest-mismatch:" + input)
+        val _touch = file_write(snapshot_dir + "/.last-use", "")
+        snapshots.push(snapshot)
+    if snapshots.len() != inputs.len():
+        return Err("darwin-link-input-snapshot-count-mismatch")
+    _llvm_darwin_prune_unreferenced_snapshots(
+        snapshot_root, referenced_dirs, _llvm_darwin_snapshot_min_age_s())
+    Ok(snapshots)
+
+pub fn orchestrator_link_llvm_native(user_objects: [text], output: text, options: NativeLinkOptions) -> Result<text, text>:
+    match orchestrator_link_llvm_native_with_receipt_v2(user_objects, output, options):
+        case Ok(value): Ok(value.output_path)
+        case Err(message): Err(message)
+
+fn llvm_completed_link_artifact_v3(result: Result<NativeLinkSuccessV1, text>) -> Result<NativeLinkedArtifactV2, text>:
+    match result:
+        case Ok(completed):
+            Ok(NativeLinkedArtifactV2(output_path: completed.output, startup: None,
+                actual_engine_id: Some(completed.engine_id)))
+        case Err(message): Err(message)
+
+pub fn orchestrator_link_llvm_native_with_receipt_v2(user_objects: [text], output: text, options: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    compiler_work_link_schedule_v1(user_objects.len())
+    """Link LLVM-compiled user objects with C runtime into a native executable.
+
+    Pipeline:
+    1. Compile C runtime (runtime.c, runtime_native.c, etc.) to .o files
+    2. Generate and compile entry point IR to .o (via llc, or C fallback)
+    3. Combine all objects and link with system linker
+
+    Returns Ok(output_path) on success, Err(message) on failure.
+    """
+    val policy_error = options.startup_extensions.admission_error(options.target_triple)
+    if policy_error != "":
+        return Err(policy_error)
+    if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and options.bare_metal:
+        return Err("startup extension suppression requires hosted entry generation")
+    if native_tool_strict_requested_v1():
+        if (env_get("SIMPLE_LINK_OBJECTS") ?? "") != "":
+            return Err("managed native links do not admit ambient SIMPLE_LINK_OBJECTS")
+        if (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1":
+            return Err("managed suite tool authority does not admit Stage4 capsule construction")
+    if options.xray_startup_consumer_v1 and not options.xray_thread_context_v1:
+        return Err("XRAY-E-STARTUP: consumer requires LLVM thread-context runtime")
+    val trace = llvm_link_trace_enabled()
+    if trace:
+        print "[LLVM-LINK] enter link_llvm_native"
+    val verbose = options.verbose
+    if trace:
+        print "[LLVM-LINK] verbose={verbose}"
+    val pid = getpid()
+    if trace:
+        print "[LLVM-LINK] pid={pid}"
+
+    val stage4_requested = (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1"
+    if stage4_requested and options.startup_extensions == HostedStartupExtensionPolicy.Disabled:
+        return Err("startup extension suppression is unavailable on the Stage4 capsule")
+    if options.xray_thread_context_v1 and stage4_requested:
+        return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks reject Stage4 runtime providers")
+    if stage4_requested:
+        val stage4_entry_error = llvm_stage4_entry_authority_error_v1(
+            env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? "",
+            env_get("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? "",
+            env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
+        if stage4_entry_error != "":
+            return Err(stage4_entry_error)
+
+    # Before every SimpleOS route, including the filename-selected ones.
+    val requested_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val simpleos_32bit_error = backend_aot_simpleos_32bit_user_target_error(requested_target)
+    if simpleos_32bit_error != "":
+        return Err(simpleos_32bit_error)
+
+    val user_arch = simpleos_user_link_arch(requested_target)
+    if user_arch != "" and user_arch != "x86_64":
+        if options.xray_thread_context_v1:
+            return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks require a hosted source-built runtime")
+        if stage4_requested:
+            return Err("Stage4 strict profile does not support SimpleOS link routes")
+        return llvm_completed_link_artifact_v3(link_simpleos_user_with_engine_v1(user_arch, user_objects, output, verbose, options.opt_level))
+
+    if is_simpleos_x86_64_link(user_objects, output):
+        if options.xray_thread_context_v1:
+            return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks require a hosted source-built runtime")
+        if stage4_requested:
+            return Err("Stage4 strict profile does not support SimpleOS link routes")
+        if user_arch == "x86_64":
+            return llvm_completed_link_artifact_v3(link_simpleos_x86_64_user_with_engine_v1(user_objects, output, verbose, options.opt_level))
+        return native_link_without_startup_v2(link_simpleos_x86_64(user_objects, output, verbose, options.opt_level))
+
+    if is_simpleos_arm64_link(output):
+        if options.xray_thread_context_v1:
+            return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks require a hosted source-built runtime")
+        if stage4_requested:
+            return Err("Stage4 strict profile does not support SimpleOS link routes")
+        return native_link_without_startup_v2(link_simpleos_arm64(user_objects, output, verbose, options.opt_level))
+
+    if is_simpleos_riscv64_link(user_objects, output):
+        if options.xray_thread_context_v1:
+            return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks require a hosted source-built runtime")
+        if stage4_requested:
+            return Err("Stage4 strict profile does not support SimpleOS link routes")
+        return native_link_without_startup_v2(link_simpleos_riscv64(user_objects, output, verbose, options.opt_level))
+
+    if is_simpleos_riscv32_link(user_objects, output):
+        if options.xray_thread_context_v1:
+            return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks require a hosted source-built runtime")
+        if stage4_requested:
+            return Err("Stage4 strict profile does not support SimpleOS link routes")
+        return native_link_without_startup_v2(link_simpleos_riscv32(user_objects, output, verbose))
+
+    # Freestanding targets have no OS/crt/libc: ld.lld + linker script, never
+    # the hosted cc driver (which dropped --target and built a host image).
+    val baremetal_arch = baremetal_link_arch_v1(options.target_triple, host_arch())
+    if baremetal_arch != "":
+        if stage4_requested:
+            return Err("Stage4 strict profile does not support baremetal link routes")
+        return native_link_without_startup_v2(
+            link_baremetal_native_v1(user_objects, output, baremetal_arch, options.linker_flags))
+
+    val bundle = if options.runtime_bundle != "": options.runtime_bundle else: env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    val use_core = not stage4_requested and hosted_simple_core_bundle_v1(bundle)
+    val archive_policy = hosted_simple_core_family_owner_v1()
+    if use_core and (env_get("SIMPLE_RUNTIME_OWNER") ?? "").lower() == "hybrid":
+        return Err("simple-core bundle cannot link a hybrid C runtime owner")
+    val pin = (env_get("SIMPLE_SIMPLE_CORE_PATH") ?? "") != "" or (env_get("SIMPLE_CORE_RUNTIME_PATH") ?? "") != ""
+    if use_core and archive_policy and pin:
+        return Err("simple-core archive pin conflicts with runtime-owner family archives")
+    if use_core and options.xray_thread_context_v1:
+        return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks require a hosted source-built core-C runtime")
+    if use_core and not archive_policy and native_tool_strict_requested_v1():
+        return Err("managed native links do not admit a standalone simple-core archive")
+    val source = if use_core and not archive_policy: hosted_simple_core_archive_v1()? else: ""
+    val snapshot = hosted_simple_core_snapshot_v1(source, _get_temp_dir())?
+    val result = link_llvm_native_admitted_v2(user_objects, output, options, source, snapshot, trace, verbose, pid, stage4_requested)
+    if snapshot.path != "":
+        val retain = llvm_should_retain_link_inputs_v1(output, result.is_ok(), false)
+        val command = output + ".link-command.txt"
+        val response = output + ".link.rsp"
+        val replay = retain and ((file_exists(command) and file_read(command).contains(snapshot.path)) or
+            (file_exists(response) and file_read(response).contains(snapshot.path)))
+        if not replay:
+            dir_remove_all(snapshot.directory)
+        if result.is_ok() and file_hash_sha256_or_shell(source) != snapshot.digest:
+            if not remove_file_if_exists(result.unwrap().output_path):
+                return Err("simple-core archive changed and linked output cleanup failed: {output}")
+            return Err("simple-core runtime archive changed during link: {source}")
+    result
+
+fn link_llvm_native_admitted_v2(user_objects: [text], output: text, options: NativeLinkOptions,
+        pure_core_archive: text, pure_snapshot: HostedSimpleCoreSnapshot,
+        trace: bool, verbose: bool, pid: i64, stage4_requested: bool) -> Result<NativeLinkedArtifactV2, text>:
+    val hosted_target = options.target_triple
+    val hosted_os = host_os()
+    val hosted_arch = host_arch()
+    if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and (
+            hosted_os != "windows" or (hosted_arch != "x86_64" and hosted_arch != "amd64") or
+            options.xray_thread_context_v1 or options.xray_startup_consumer_v1 or
+            (env_get("SIMPLE_LINKER") ?? "").trim().lower() == "internal"):
+        return Err("startup extension suppression requires the hosted x64 Windows MSVC core-c-bootstrap link")
+    val hosted_plan = hosted_c_compiler_plan(hosted_target, hosted_os, hosted_arch)
+    if not hosted_plan.supported:
+        return Err("host C runtime/entry compilation unsupported: target '{hosted_target}' on host '{hosted_arch}-{hosted_os}'")
+    if not hosted_native_link_arch_supported(hosted_os, hosted_arch):
+        return Err(hosted_native_link_unsupported_arch_error(hosted_os, hosted_arch))
+    if stage4_requested and hosted_plan.requires_cross:
+        return Err("Stage4 strict profile requires a native host target; cross-target compiler capsules are unavailable")
+    val hosted_cc = find_c_compiler()
+    if hosted_cc == "":
+        return Err("No clang C compiler found (hosted native link, target '{hosted_target}'; clang-only toolchain, gcc is never used). Source scripts/setup/llvm-toolchain-env.shs or set SIMPLE_CC=clang-23.")
+
+    var stage4_msvc_linker = false
+    var stage4_msvc_objects = false
+    if stage4_requested:
+        stage4_msvc_linker = hosted_os == "windows" and not _is_mingw()
+        match stage4_windows_c_object_uses_msvc_abi(hosted_os, hosted_target, hosted_cc, stage4_msvc_linker):
+            case Ok(msvc): stage4_msvc_objects = msvc
+            case Err(err): return Err(err)
+
+    # Outside strict Stage4, link the Rust native_all archive whenever
+    # SIMPLE_RUNTIME_PATH points at one. The normal path needs it for
+    # modules calling seed-owned externs (e.g. bootstrap_main's
+    # rt_native_build), which the C runtime objects do not define; without it
+    # the link dies with "undefined symbol: rt_native_build" (#146/#79).
+    val runtime_path = if options.runtime_path != "":
+        options.runtime_path
+    else:
+        env_get("SIMPLE_RUNTIME_PATH") ?? ""
+    val runtime_bundle = if options.runtime_bundle != "":
+        options.runtime_bundle
+    else:
+        env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    # This initial observer profile never consumes prebuilt/native-all/Stage4 owners.
+    if options.startup_extensions == HostedStartupExtensionPolicy.Disabled:
+        if runtime_bundle != "core-c-bootstrap" or runtime_path != "" or
+                options.unit_dynlibs.len() > 0 or options.libraries.len() > 0 or
+                options.library_paths.len() > 0 or options.linker_flags.len() > 0 or
+                (env_get("SIMPLE_LINK_OBJECTS") ?? "") != "":
+            return Err("startup extension suppression requires source-built core-c-bootstrap without external link inputs")
+    val allocation_observer = runtime_bundle == "core-c-alloc-observer-v1"
+    if runtime_bundle == "core-c-alloc-observer-v1":
+        if stage4_requested or runtime_path != "" or hosted_os != "linux" or hosted_plan.requires_cross:
+            return Err("allocation observer v1 rejects archive providers, Stage4 and non-native Linux links")
+        # External dependencies and flags can replace or rebind canonical owners,
+        # including re-enabling duplicate forgiveness after config admission.
+        if (env_get("SIMPLE_LINK_OBJECTS") ?? "") != "" or options.libraries.len() > 0 or options.library_paths.len() > 0 or options.linker_flags.len() > 0:
+            return Err("allocation observer v1 rejects external providers and explicit link options")
+    val bootstrap_native_all = _llvm_bootstrap_native_all_path(
+        stage4_requested, runtime_path, runtime_bundle,
+        hosted_plan.requires_cross, hosted_os, _is_mingw())
+    if options.xray_thread_context_v1 and (runtime_path != "" or bootstrap_native_all != ""):
+        return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks reject prebuilt runtime archives")
+    if native_tool_strict_requested_v1() and bootstrap_native_all != "":
+        val _admitted = native_runtime_strict_archives_v1(runtime_path, [bootstrap_native_all])?
+    # One owner per rt_* symbol (--runtime-owner / SIMPLE_RUNTIME_OWNER).
+    val runtime_owner = if (env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? "") != "" or (env_get("SIMPLE_RUNTIME_OWNER") ?? "").lower() == "hybrid":
+        llvm_runtime_owner_mode_v2()?
+    else:
+        llvm_runtime_owner_v1()?
+    val pure_simple_family_archives = llvm_runtime_owner_policy_resolved_archives_v2(runtime_owner)?
+    var stage4_pure = false
+    var stage4_policy_pin = ""
+    if stage4_requested:
+        stage4_policy_pin = env_get("SIMPLE_STAGE4_PURE_POLICY_SHA256") ?? ""
+        val standalone_pin = (env_get("SIMPLE_SIMPLE_CORE_PATH") ?? "") != "" or (env_get("SIMPLE_CORE_RUNTIME_PATH") ?? "") != ""
+        stage4_pure = llvm_stage4_pure_route_v1(runtime_owner, stage4_policy_pin, hosted_os, hosted_arch,
+            options, runtime_bundle, runtime_path, standalone_pin, env_get("SIMPLE_LINK_OBJECTS") ?? "")?
+    if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and runtime_owner != "c":
+        return Err("startup extension suppression requires the qualified C runtime owner")
+    if runtime_bundle == "core-c-alloc-observer-v1" and runtime_owner != "c":
+        return Err("allocation observer v1 requires canonical C runtime owners")
+    # Normalize the native default using the actual host architecture/driver;
+    # explicit targets keep their ABI even when the ambient host differs.
+    val runtime_owner_target = if (hosted_target == "" or hosted_target == "host") and hosted_os == "windows":
+        hosted_arch + "-pc-windows-" + (if _is_mingw(): "gnu" else: "msvc")
+    else: hosted_target
+    val coff_flavor = llvm_runtime_owner_coff_flavor_v1(hosted_os, runtime_owner_target, _is_mingw())
+    val coff_native_all = bootstrap_native_all != "" and coff_flavor != ""
+    val macho_cputype = llvm_runtime_owner_macho_cputype_v1(hosted_os, runtime_owner_target, hosted_arch)
+
+    # Step 1: C owners compile the FRESH C runtime to object files, even when the
+    # native_all archive is linked (including under SIMPLE_BOOTSTRAP=1). ld
+    # pulls archive members only for still-undefined symbols, so native_all just
+    # backfills seed-owned externs (rt_native_build) while the fresh C runtime
+    # keeps owning rt_interp_cstr/rt_strcat/rt_text_eq_any/
+    # __simple_intrinsic_bounds_check/etc. The old SIMPLE_BOOTSTRAP=1 branch
+    # REPLACED the C runtime with the archive's bundled (and stale) runtime
+    # snapshot, so any runtime symbol added after the archive was built (e.g.
+    # rt_text_eq_any from #148) linked as "undefined symbol" and broke the
+    # stage2 redeploy compile of bootstrap_main. Never replace.
+    #
+    # This used to be gated on a constant-false "archive replaces the C runtime"
+    # flag, with `runtime_objects` bound by an if-EXPRESSION whose dead branch
+    # was a bare `[]`. On the Stage 3 self-host link that binding lost the list:
+    # all 23 runtime objects were compiled (and were still deleted by the
+    # cleanup below, so the value was intact there), yet the object-collection
+    # loop saw zero of them and the link line carried only the user object and
+    # the entry shim. ld.lld then reported exactly spl_init_args /
+    # __simple_runtime_init / __simple_runtime_shutdown undefined -- every other
+    # runtime reference sat in --gc-sections-dead code, which lld does not
+    # report, so the failure looked like three missing entry shims rather than a
+    # missing runtime. For the C owner, bind the runtime
+    # unconditionally, straight-line, with an explicit element type.
+    if trace:
+        print "[LLVM-LINK] step 1: compile_runtime_objects..."
+    # native_all already owns spl_dl* in Rust; otherwise the pure hosted
+    # runtime supplies the C owner for both LLVM and Cranelift.
+    val effective_runtime_bundle = if runtime_bundle == "" and bootstrap_native_all == "" and (options.unit_dynlibs.len() > 0 or options.xray_thread_context_v1):
+        "core-c"
+    else:
+        runtime_bundle
+    val effective_c_owner = if runtime_owner == "hybrid": "c" else: runtime_owner
+    val runtime_compile_bundle = if runtime_owner == "simple":
+        effective_runtime_bundle
+    else:
+        llvm_runtime_owner_compile_bundle_v1(effective_c_owner,
+            llvm_hosted_runtime_compile_bundle(effective_runtime_bundle, bootstrap_native_all, hosted_os, hosted_target, stage4_requested),
+            bootstrap_native_all, coff_native_all)
+    # Lazy runtime members are qualified for ordinary native x64 MinGW executables.
+    # Provider and instrumentation links retain their established eager ownership.
+    val allow_mingw_archive = hosted_os == "windows" and hosted_arch == "x86_64" and
+        coff_flavor == "windows-gnu" and not hosted_plan.requires_cross and
+        runtime_owner_target.starts_with("x86_64-") and runtime_owner == "c" and
+        runtime_path == "" and bootstrap_native_all == "" and not stage4_requested and
+        not native_tool_strict_requested_v1() and not options.xray_thread_context_v1 and
+        not options.xray_startup_consumer_v1 and options.unit_init_symbols.len() == 0 and
+        options.unit_dynlibs.len() == 0 and options.retained_symbols.len() == 0 and
+        options.libraries.len() == 0 and options.library_paths.len() == 0 and
+        options.linker_flags.len() == 0 and (env_get("SIMPLE_LINK_OBJECTS") ?? "") == ""
+    val mingw_archive_application_objects: [text]? = if allow_mingw_archive: Some(user_objects) else: None
+    val rt_c_split_profile = runtime_select_c_profile_v1(
+        env_get("SIMPLE_RUNTIME_C_PROFILE") ?? "", user_objects, options.libraries)
+    var runtime_objects: [text] = []
+    if pure_core_archive != "":
+        if trace: print "[LLVM-LINK] simple-core runtime archive: {pure_core_archive}"
+    elif runtime_owner == "simple":
+        if pure_simple_family_archives.len() == 0:
+            return Err("runtime owner 'simple' requires at least one resolved pure-Simple family archive")
+        if trace:
+            print "[LLVM-LINK] skipping C runtime compilation for runtime_owner=simple"
+    else:
+        val rt_result = compile_runtime_objects(verbose, options.opt_level, bootstrap_native_all == "", hosted_cc, stage4_requested, runtime_compile_bundle,
+            llvm_runtime_owner_compile_owner_v1(effective_c_owner, bootstrap_native_all, coff_native_all),
+            options.xray_thread_context_v1, mingw_archive_application_objects, runtime_owner_target, rt_c_split_profile)
+        if trace:
+            print "[LLVM-LINK] compile_runtime_objects returned"
+        runtime_objects = match rt_result:
+            case Ok(paths):
+                paths
+            case Err(err):
+                return Err("Runtime compilation failed: {err}")
+    if trace:
+        print "[LLVM-LINK] got {runtime_objects.len()} runtime objects"
+    # owner=c: the Rust archive cedes every name these C objects define.
+    # Bound straight-line (no nested-branch writeback), like runtime_objects.
+    val linked_native_all: text = match _llvm_runtime_owner_native_all(
+            coff_flavor, macho_cputype, effective_c_owner, bootstrap_native_all, runtime_objects, runtime_owner_target):
+        case Ok(path):
+            path
+        case Err(err):
+            cleanup_runtime_objects(runtime_objects)
+            return Err(err)
+
+    # No bootstrap-only C ABI support object is ever synthesized: the fresh C
+    # runtime above owns spl_init_args/__simple_runtime_init/
+    # __simple_runtime_shutdown. Kept as a value so the Stage4 cleanup helpers
+    # below keep their parameter shape.
+    val bootstrap_support_obj = ""
+
+    # Step 2: Generate and compile entry point
+    if trace:
+        print "[LLVM-LINK] step 2: compile entry point..."
+    # A cross target (mingw, hosted Linux/FreeBSD via clang) needs the entry shim
+    # built for the target arch, not the host's; native hosts stay untargeted.
+    val entry_target = if hosted_plan.requires_cross and (
+        hosted_target.ends_with("-pc-windows-gnu") or
+        hosted_target.ends_with("-pc-windows-gnullvm") or
+        hosted_target.ends_with("-w64-mingw32") or
+        hosted_target.ends_with("-w64-windows-gnu") or
+        ((hosted_target.ends_with("-linux-gnu") or hosted_target.ends_with("-linux-gnueabihf") or hosted_target.ends_with("-unknown-freebsd")) and hosted_cc.lower().contains("clang"))):
+        hosted_target
+    else:
+        ""
+    val c_result = compile_entry_point_c_with_receipt_v2(user_objects, pid, verbose, options.opt_level, hosted_cc, entry_target, options.xray_thread_context_v1, options.xray_startup_consumer_v1, options.unit_init_symbols, options.startup_extensions, hosted_target, pure_core_archive != "" or stage4_pure, stage4_pure)
+    if trace:
+        print "[LLVM-LINK] entry point compiled"
+    val entry_result = match c_result:
+        case Ok(value):
+            value
+        case Err(err):
+            cleanup_runtime_objects(runtime_objects)
+            if bootstrap_support_obj != "":
+                file_delete(bootstrap_support_obj)
+            return Err("Entry point compilation failed: {err}")
+
+    val entry_obj_path = entry_result.object_path
+    var startup_receipt = entry_result.startup
+
+    var final_simple_objects: [text] = []
+    var prepared_labels: [text] = []
+    var prepared_paths: [text] = []
+    var prepared_dir = ""
+    var stage4_requested_symbols: [text] = []
+    var stage4_projection_capsule = ""
+    var stage4_projection_dir = ""
+    var stage4_profile_input = ""
+    var stage4_profile_hash = ""
+    var stage4_profile_dir = ""
+    var stage4_profile_receipt_path = ""
+    if stage4_requested:
+        if bootstrap_native_all != "":
+            cleanup_runtime_objects(runtime_objects)
+            cleanup_entry_object_v1(entry_obj_path)
+            if bootstrap_support_obj != "":
+                file_delete(bootstrap_support_obj)
+            return Err("Stage4 strict profile rejects libsimple_native_all.a")
+        for object in user_objects:
+            final_simple_objects = final_simple_objects.push(object)
+        for unit_dynlib in options.unit_dynlibs:
+            if file_exists(unit_dynlib):
+                final_simple_objects = final_simple_objects.push(unit_dynlib)
+        final_simple_objects = final_simple_objects.push(entry_obj_path)
+        match llvm_stage4_final_requested_symbols(final_simple_objects, stage4_pure):
+            case Ok(symbols):
+                stage4_requested_symbols = symbols
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return Err(err)
+        if trace:
+            print "[LLVM-LINK] Stage4 requested runtime symbols: {stage4_requested_symbols.len()}"
+    # Pure admission returns private copies only. The common cleanup below
+    # owns those copies and their parent, never the caller's family archives.
+    if stage4_pure:
+        val private_dir = match secure_temp_dir(_get_temp_dir(), ".simple-stage4-pure-"):
+            case Ok(path): path
+            case Err(err):
+                cleanup_entry_object_v1(entry_obj_path)
+                return Err("Stage4 pure staging failed: " + err)
+        val (families, snapshots, pin) = match stage4_admit_pure_families_v1(hosted_target, pure_simple_family_archives, private_dir + "/families"):
+            case Ok(admitted): admitted
+            case Err(err):
+                return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects,
+                    entry_obj_path, [], private_dir, bootstrap_support_obj, err))
+        if pin != stage4_policy_pin:
+            return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects,
+                entry_obj_path, snapshots, private_dir, bootstrap_support_obj, "Stage4 pure policy changed during admission"))
+        prepared_labels = families
+        prepared_paths = snapshots
+        prepared_dir = private_dir
+    elif stage4_requested:
+        val compiler_backfill_capsule = match llvm_stage4_build_compiler_backfill_capsule(runtime_path, hosted_os, hosted_cc, pid, output):
+            case Ok(path): path
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return Err("Stage4 compiler backfill capsule failed: " + err)
+        val compiler_backfill_stage_dir = "{_get_temp_dir()}/simple_stage4_compiler_backfill_{pid}_{output.hash()}"
+        val runtime_native_archive = match llvm_stage4_build_runtime_native_archive(runtime_objects, hosted_os, stage4_msvc_objects, stage4_msvc_linker, pid):
+            case Ok(path): path
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule, "Stage4 runtime-native core failed: " + err))
+        val process_provider_archive = match llvm_stage4_build_process_provider_archive(runtime_objects, hosted_os, stage4_msvc_objects, stage4_msvc_linker, pid):
+            case Ok(path): path
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                file_delete(runtime_native_archive)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule, "Stage4 process provider failed: " + err))
+        val dynload_provider_archive = match llvm_stage4_build_dynload_provider_archive(runtime_objects, hosted_os, stage4_msvc_objects, stage4_msvc_linker, pid):
+            case Ok(path): path
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                file_delete(runtime_native_archive)
+                file_delete(process_provider_archive)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule, "Stage4 dynamic-loader provider failed: " + err))
+        val font_provider_archive = match llvm_stage4_build_font_provider_archive(runtime_objects, hosted_os, stage4_msvc_objects, stage4_msvc_linker, pid):
+            case Ok(path): path
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                file_delete(runtime_native_archive)
+                file_delete(process_provider_archive)
+                file_delete(dynload_provider_archive)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule, "Stage4 font provider failed: " + err))
+        val memtrack_provider_archive = match llvm_stage4_build_memtrack_provider_archive(runtime_objects, hosted_os, stage4_msvc_objects, stage4_msvc_linker, pid):
+            case Ok(path): path
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                file_delete(runtime_native_archive)
+                file_delete(process_provider_archive)
+                file_delete(dynload_provider_archive)
+                file_delete(font_provider_archive)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule, "Stage4 memtrack provider failed: " + err))
+        val time_provider_archive = match llvm_stage4_build_time_provider_archive(runtime_objects, hosted_os, stage4_msvc_objects, stage4_msvc_linker, pid):
+            case Ok(path): path
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                file_delete(runtime_native_archive)
+                file_delete(process_provider_archive)
+                file_delete(dynload_provider_archive)
+                file_delete(font_provider_archive)
+                file_delete(memtrack_provider_archive)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule, "Stage4 time provider failed: " + err))
+        var fork_provider_archive = ""
+        if hosted_os != "windows":
+            match llvm_stage4_build_fork_provider_archive(runtime_objects, hosted_os, stage4_msvc_objects, stage4_msvc_linker, pid):
+                case Ok(path): fork_provider_archive = path
+                case Err(err):
+                    cleanup_runtime_objects(runtime_objects)
+                    cleanup_entry_object_v1(entry_obj_path)
+                    file_delete(runtime_native_archive)
+                    file_delete(process_provider_archive)
+                    file_delete(dynload_provider_archive)
+                    file_delete(font_provider_archive)
+                    file_delete(memtrack_provider_archive)
+                    file_delete(time_provider_archive)
+                    if bootstrap_support_obj != "":
+                        file_delete(bootstrap_support_obj)
+                    return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule, "Stage4 fork provider failed: " + err))
+        val runtime_legacy_compat_archive = match llvm_stage4_build_runtime_legacy_compat_archive(runtime_objects, hosted_os, stage4_msvc_objects, stage4_msvc_linker, pid):
+            case Ok(path): path
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                file_delete(runtime_native_archive)
+                file_delete(process_provider_archive)
+                file_delete(dynload_provider_archive)
+                file_delete(font_provider_archive)
+                file_delete(memtrack_provider_archive)
+                file_delete(time_provider_archive)
+                if fork_provider_archive != "":
+                    file_delete(fork_provider_archive)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule, "Stage4 runtime legacy compatibility failed: " + err))
+        val contracts_provider_archive = match llvm_stage4_build_contracts_provider_archive(runtime_objects, hosted_os, stage4_msvc_objects, stage4_msvc_linker, pid):
+            case Ok(path): path
+            case Err(err):
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                for path in [runtime_native_archive, runtime_legacy_compat_archive, process_provider_archive, dynload_provider_archive, font_provider_archive, memtrack_provider_archive, time_provider_archive]:
+                    file_delete(path)
+                if fork_provider_archive != "":
+                    file_delete(fork_provider_archive)
+                if bootstrap_support_obj != "":
+                    file_delete(bootstrap_support_obj)
+                return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule, "Stage4 contract provider failed: " + err))
+        var sqlite_demand_archive = ""
+        if hosted_os == "linux":
+            match llvm_stage4_build_sqlite_demand_archive(runtime_objects, hosted_os, pid):
+                case Ok(path): sqlite_demand_archive = path
+                case Err(err):
+                    var prior_candidates = [compiler_backfill_capsule, runtime_native_archive,
+                        contracts_provider_archive, runtime_legacy_compat_archive,
+                        process_provider_archive, dynload_provider_archive,
+                        font_provider_archive, memtrack_provider_archive,
+                        time_provider_archive]
+                    if fork_provider_archive != "":
+                        prior_candidates.push(fork_provider_archive)
+                    return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects, entry_obj_path,
+                        prior_candidates, compiler_backfill_stage_dir,
+                        bootstrap_support_obj, "Stage4 SQLite demand bridge failed: " + err))
+        val core_c_supplement_archive = match llvm_stage4_build_core_c_supplement_archive(runtime_objects, hosted_os, pid, stage4_msvc_objects, stage4_msvc_linker):
+            case Ok(path): path
+            case Err(err):
+                var prior_candidates = [compiler_backfill_capsule, runtime_native_archive,
+                    contracts_provider_archive, runtime_legacy_compat_archive,
+                    process_provider_archive, dynload_provider_archive,
+                    font_provider_archive, memtrack_provider_archive,
+                    time_provider_archive]
+                if fork_provider_archive != "":
+                    prior_candidates.push(fork_provider_archive)
+                if sqlite_demand_archive != "":
+                    prior_candidates.push(sqlite_demand_archive)
+                return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects, entry_obj_path,
+                    prior_candidates, compiler_backfill_stage_dir,
+                    bootstrap_support_obj, "Stage4 Core-C supplement archive failed: " + err))
+        var candidate_labels = ["compiler_backfill", "runtime_native", "runtime_contracts", "runtime_legacy_compat", "runtime_process", "runtime_dynload", "runtime_font", "runtime_memtrack", "runtime_timestamp"]
+        var candidate_paths = [compiler_backfill_capsule, runtime_native_archive, contracts_provider_archive, runtime_legacy_compat_archive, process_provider_archive, dynload_provider_archive, font_provider_archive, memtrack_provider_archive, time_provider_archive]
+        if fork_provider_archive != "":
+            candidate_labels = candidate_labels.push("runtime_fork")
+            candidate_paths = candidate_paths.push(fork_provider_archive)
+        if sqlite_demand_archive != "":
+            candidate_labels = candidate_labels.push("runtime_sqlite_demand")
+            candidate_paths = candidate_paths.push(sqlite_demand_archive)
+        if core_c_supplement_archive != "":
+            candidate_labels = candidate_labels.push("runtime_core_c_supplement")
+            candidate_paths = candidate_paths.push(core_c_supplement_archive)
+        prepared_labels = candidate_labels
+        prepared_paths = candidate_paths
+        prepared_dir = compiler_backfill_stage_dir
+    if stage4_requested:
+        val candidate_labels = prepared_labels
+        val candidate_paths = prepared_paths
+        val compiler_backfill_stage_dir = prepared_dir
+        val candidate_scans = match llvm_stage4_candidate_archive_inventory(candidate_labels, candidate_paths):
+            case Ok(scans): scans
+            case Err(err):
+                return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects,
+                    entry_obj_path, candidate_paths, compiler_backfill_stage_dir,
+                    bootstrap_support_obj, "Stage4 combined candidate inventory failed: " + err))
+        if not stage4_pure:
+            val compiler_backfill_object_format = match stage4_compiler_backfill_object_format(hosted_os):
+                case Ok(format): format
+                case Err(err):
+                    return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects,
+                        entry_obj_path, candidate_paths, compiler_backfill_stage_dir,
+                        bootstrap_support_obj, err))
+            match stage4_validate_compiler_backfill_provider_disjoint(candidate_scans[0], candidate_labels[1:], candidate_scans[1:], compiler_backfill_object_format):
+                case Ok(()): ()
+                case Err(err):
+                    return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects,
+                        entry_obj_path, candidate_paths, compiler_backfill_stage_dir,
+                        bootstrap_support_obj, err))
+        val (selected_archive_indices, owner_rows) = match stage4_resolve_requested_archive_owners(stage4_requested_symbols, candidate_labels, candidate_scans, hosted_os == "macos"):
+            case Ok(resolution): resolution
+            case Err(err):
+                return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects,
+                    entry_obj_path, candidate_paths, compiler_backfill_stage_dir,
+                    bootstrap_support_obj, "Stage4 requested-owner resolution failed: " + err))
+        if trace:
+            print "[LLVM-LINK] Stage4 selected archives: {selected_archive_indices.len()}, owners: {owner_rows.len()}"
+        val source_hash_rows = match llvm_stage4_file_hash_rows(final_simple_objects):
+            case Ok(rows): rows
+            case Err(err): return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects, entry_obj_path, candidate_paths, compiler_backfill_stage_dir, bootstrap_support_obj, err))
+        val archive_hash_rows = match llvm_stage4_selected_archive_hash_rows(candidate_labels, candidate_paths, selected_archive_indices):
+            case Ok(rows): rows
+            case Err(err): return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects, entry_obj_path, candidate_paths, compiler_backfill_stage_dir, bootstrap_support_obj, err))
+        val stage4_target = if hosted_target == "": "{hosted_arch}-{hosted_os}" else: hosted_target
+        val stage4_backend = if options.stage4_backend == "": "llvm" else: options.stage4_backend
+        var stage4_link_options = options.startup_extensions.cache_material("debug={options.debug},pie={options.pie},bare_metal={options.bare_metal},opt_level={options.opt_level},duplicate_definitions=false,cc_fallback=false")
+        if stage4_pure:
+            stage4_link_options = stage4_link_options + ",runtime_owner=simple,pure_policy_sha256=" + stage4_policy_pin
+        stage4_profile_input = match stage4_link_profile_fingerprint_input(stage4_target, stage4_backend, stage4_link_options, options.stage4_compiler_hash, source_hash_rows, archive_hash_rows, owner_rows):
+            case Ok(input): input
+            case Err(err): return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects, entry_obj_path, candidate_paths, compiler_backfill_stage_dir, bootstrap_support_obj, err))
+        stage4_profile_hash = sha256_u8_hex(stage4_profile_input.bytes())
+        val configured_cache_root = env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""
+        val stage4_cache_root = if configured_cache_root == "": "build/native_cache" else: configured_cache_root
+        stage4_profile_dir = stage4_cache_root + "/stage4-link-profiles/" + stage4_profile_hash
+        stage4_profile_receipt_path = stage4_profile_dir + "/receipt"
+        val (projected_capsule, projected_dir) = match llvm_stage4_project_selected_archives(candidate_labels, candidate_paths, selected_archive_indices, stage4_requested_symbols, hosted_os, hosted_cc, pid, output):
+            case Ok(value): value
+            case Err(err):
+                return native_link_without_startup_v2(llvm_stage4_profile_failure(runtime_objects,
+                    entry_obj_path, candidate_paths, compiler_backfill_stage_dir,
+                    bootstrap_support_obj, "Stage4 selected-archive projection failed: " + err))
+        stage4_projection_capsule = projected_capsule
+        stage4_projection_dir = projected_dir
+        cleanup_runtime_objects(runtime_objects)
+        val candidate_cleanup_ok = llvm_stage4_cleanup_candidate_inputs(candidate_paths, compiler_backfill_stage_dir, bootstrap_support_obj)
+        if not candidate_cleanup_ok:
+            dir_remove_all(stage4_projection_dir)
+            cleanup_entry_object_v1(entry_obj_path)
+            return Err("Stage4 selected-archive candidate cleanup failed")
+
+    # Step 3: Combine all objects and link
+    if trace:
+        print "[LLVM-LINK] step 3: combining objects..."
+    reverse_reference_owner_mark_known_v1("runtime-provider")
+    var all_objects: [text] = []
+    var runtime_provider_inputs: [text] = []
+    var user_object_i = 0
+    while user_object_i < user_objects.len():
+        val user_object: text = user_objects[user_object_i]
+        all_objects = all_objects.push(user_object)
+        user_object_i = user_object_i + 1
+    if stage4_requested:
+        all_objects = all_objects.push(entry_obj_path)
+        all_objects = all_objects.push(stage4_projection_capsule)
+        runtime_provider_inputs = runtime_provider_inputs.push(stage4_projection_capsule)
+    else:
+        val packed_mingw = allow_mingw_archive and runtime_objects.len() > 0 and
+            runtime_objects[runtime_objects.len() - 1].ends_with("_core_c_mingw.a")
+        if packed_mingw: all_objects = all_objects.push(entry_obj_path)
+        var pure_archive_i = 0
+        while pure_archive_i < pure_simple_family_archives.len():
+            val pure_archive: text = pure_simple_family_archives[pure_archive_i]
+            all_objects = all_objects.push(pure_archive)
+            runtime_provider_inputs = runtime_provider_inputs.push(pure_archive)
+            pure_archive_i = pure_archive_i + 1
+        var runtime_object_i = 0
+        while runtime_object_i < runtime_objects.len():
+            val runtime_object: text = runtime_objects[runtime_object_i]
+            all_objects = all_objects.push(runtime_object)
+            runtime_provider_inputs = runtime_provider_inputs.push(runtime_object)
+            runtime_object_i = runtime_object_i + 1
+        if bootstrap_support_obj != "":
+            all_objects = all_objects.push(bootstrap_support_obj)
+            runtime_provider_inputs = runtime_provider_inputs.push(bootstrap_support_obj)
+        # Caller objects precede the archive so their undefined symbols drive
+        # normal member extraction. Keep the optional append outside a nested
+        # branch: self-hosted branch writeback previously dropped this input.
+        all_objects = _llvm_append_link_input_if_present(
+            all_objects, linked_native_all)
+        runtime_provider_inputs = _llvm_append_link_input_if_present(
+            runtime_provider_inputs, linked_native_all)
+        if not packed_mingw: all_objects = all_objects.push(entry_obj_path)
+    # External providers are intentionally not temporary runtime objects: do
+    # not pass them to cleanup_runtime_objects or delete them after linking.
+    # They remain caller-owned; dynamic providers stay in the dependency table
+    # while static providers contribute only extracted members.
+    val external_providers = match llvm_configured_external_link_objects(stage4_pure):
+        case Ok(paths): paths
+        case Err(err):
+            cleanup_runtime_objects(runtime_objects)
+            if bootstrap_support_obj != "":
+                file_delete(bootstrap_support_obj)
+            if stage4_requested:
+                cleanup_entry_object_v1(entry_obj_path)
+            else:
+                cleanup_entry_object_v1(entry_obj_path)
+            return Err(err)
+    for provider in external_providers:
+        all_objects = all_objects.push(provider)
+        runtime_provider_inputs = runtime_provider_inputs.push(provider)
+    runtime_provider_inputs = _llvm_append_link_input_if_present(runtime_provider_inputs, pure_snapshot.path)
+    if runtime_provider_inputs.len() > 0:
+        val provider_bundle = runtime_provider_inputs.join("|")
+        val core_identity = if pure_core_archive == "": "" else: ":source:{pure_core_archive}:sha256:{pure_snapshot.digest}"
+        val provider_evidence = "runtime-link-inputs:{provider_bundle}:output:{output}{core_identity}"
+        for user_object in user_objects:
+            llvm_native_link_orchestrator_publish_runtime_provider_v1(
+                user_object, user_object, provider_evidence)
+    for unit_dynlib in options.unit_dynlibs:
+        if not file_exists(unit_dynlib):
+            cleanup_runtime_objects(runtime_objects)
+            cleanup_entry_object_v1(entry_obj_path)
+            return Err("library-unit dynlib input missing: " + unit_dynlib)
+        all_objects = all_objects.push(unit_dynlib)
+    if hosted_os == "macos" or hosted_os == "darwin":
+        val requested_arch = if hosted_target == "" or hosted_target == "host" or hosted_target == "native":
+            mir_target_context_normalize_arch(hosted_arch)
+        else:
+            mir_target_context_normalize_arch(hosted_target.split("-")[0])
+        for unit_dynlib in options.unit_dynlibs:
+            val dynlib_error = darwin_runtime_artifact_error_v1(unit_dynlib, requested_arch)
+            if dynlib_error != "":
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                return Err("Darwin library-unit dynlib admission failed: " + dynlib_error + ":" + unit_dynlib)
+        val configured_cache_root = env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""
+        val runtime_manifest_root = if configured_cache_root == "":
+            "build/native_cache"
+        else:
+            configured_cache_root
+        val snapshotted_inputs = match _llvm_darwin_snapshot_link_inputs(
+            _llvm_append_link_input_if_present(all_objects, pure_snapshot.path), runtime_manifest_root, pure_snapshot.path):
+            case Ok(paths): paths
+            case Err(error):
+                dir_create_all(runtime_manifest_root)
+                file_atomic_write(
+                    runtime_manifest_root + "/native_runtime_provider_manifest.failure",
+                    "simple-darwin-runtime-provider-manifest-failure-v1\nreason=" + error + "\n"
+                )
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                return Err("Darwin link-input snapshot failed: " + error)
+        all_objects = snapshotted_inputs
+        val runtime_manifest = match darwin_runtime_provider_manifest_v1(
+            all_objects, requested_arch):
+            case Ok(body): body
+            case Err(error):
+                dir_create_all(runtime_manifest_root)
+                file_atomic_write(
+                    runtime_manifest_root + "/native_runtime_provider_manifest.failure",
+                    "simple-darwin-runtime-provider-manifest-failure-v1\nreason=" + error + "\n"
+                )
+                cleanup_runtime_objects(runtime_objects)
+                cleanup_entry_object_v1(entry_obj_path)
+                return Err("Darwin runtime/provider admission failed: " + error)
+        if not dir_create_all(runtime_manifest_root) or not file_atomic_write(
+            runtime_manifest_root + "/native_runtime_provider_manifest.receipt",
+            runtime_manifest
+        ):
+            cleanup_runtime_objects(runtime_objects)
+            cleanup_entry_object_v1(entry_obj_path)
+            return Err("Darwin runtime/provider manifest publication failed")
+
+    else:
+        # Both application and generated entry objects can import archive members.
+        all_objects = _llvm_append_link_input_if_present(all_objects, pure_snapshot.path)
+    val retained_symbols = match llvm_external_provider_retained_symbols(external_providers):
+        case Ok(symbols): symbols
+        case Err(err):
+            cleanup_runtime_objects(runtime_objects)
+            if bootstrap_support_obj != "":
+                file_delete(bootstrap_support_obj)
+            if stage4_requested:
+                cleanup_entry_object_v1(entry_obj_path)
+            else:
+                cleanup_entry_object_v1(entry_obj_path)
+            return Err(err)
+    if trace:
+        print "[LLVM-LINK] total objects: {all_objects.len()}"
+
+    if trace:
+        print "[LLVM-LINK] creating NativeLinkConfig..."
+    var link_config = NativeLinkConfig(
+        libraries: [],
+        library_paths: [],
+        runtime_path: "none",
+        pie: options.pie,
+        debug: options.debug,
+        strip_output: options.strip_output,
+        prefer_size_linker: llvm_native_prefers_size_linker_v1(options, user_objects.len()),
+        verbose: options.verbose,
+        allow_duplicate_definitions: not allocation_observer and llvm_hosted_allow_duplicate_definitions(hosted_os, hosted_target, stage4_requested),
+        allow_cc_fallback: not allocation_observer and not stage4_requested,
+        retained_symbols: retained_symbols,
+        extra_flags: llvm_external_provider_rpath_flags(external_providers),
+        target_triple: hosted_target,
+        linker_abi: native_linker_abi_for_target(hosted_target),
+        lto_mode: options.lto_mode,
+        debug_info_level: options.debug_info_level,
+        debug_storage: options.debug_storage,
+        cc_hint: hosted_cc
+    )
+    # Core-C platform owners that bind a host library (B9: the TLS client
+    # needs -lssl/-lcrypto where it compiled against OpenSSL). Desktop hosts
+    # only; the flags fn stays empty for stub compiles and other OSes.
+    val core_c_link_profile = runtime_object_profile_v1(runtime_compile_bundle, stage4_requested)
+    val core_c_link_host = hosted_os == "linux" or hosted_os == "macos" or hosted_os == "freebsd"
+    if not stage4_pure and (core_c_link_profile == "core-c-bootstrap" or core_c_link_profile == "core-c-alloc-observer-v1" or core_c_link_profile == "stage4-legacy") and core_c_link_host:
+        val core_c_link_target = if runtime_owner_target == "": "host" else: runtime_owner_target
+        val core_c_link_os = runtime_core_c_target_os_v1(core_c_link_target, _is_windows(), hosted_os)
+        # The header probe reads the HOST filesystem, so probe-derived flags
+        # apply only to host-targeted links; a cross target keeps stub TLS.
+        if runtime_core_c_host_targeted_link_v1(core_c_link_target, core_c_link_os, hosted_os, hosted_arch):
+            var core_c_extra_flags: [text] = link_config.extra_flags
+            for flag in runtime_core_c_platform_link_flags_v1(core_c_link_os, runtime_core_c_openssl_headers_present_v1()):
+                core_c_extra_flags = core_c_extra_flags.push(flag)
+            link_config.extra_flags = core_c_extra_flags
+    # B10: sd_bus_* externs are called directly from Simple code, so they are
+    # unresolved under every runtime bundle. Host-targeted Linux links only:
+    # the probe reads this host's library dirs.
+    val libsystemd_host_link = hosted_os == "linux" and
+        (hosted_target == "" or hosted_target == "host" or
+            (hosted_target.starts_with(hosted_arch + "-") and hosted_target.contains("-linux")))
+    if not stage4_pure and libsystemd_host_link:
+        var libsystemd_extra_flags: [text] = link_config.extra_flags
+        for flag in runtime_host_libsystemd_link_flags_v1("linux", runtime_host_libsystemd_present_v1()):
+            libsystemd_extra_flags = libsystemd_extra_flags.push(flag)
+        link_config.extra_flags = libsystemd_extra_flags
+    if trace:
+        print "[LLVM-LINK] calling link_to_native..."
+
+    link_config = llvm_apply_explicit_link_options(link_config, options)
+    # A receipt describes only the entry object actually supplied to this link.
+    # Rewritten/snapshotted legacy paths remain unavailable until explicitly joined.
+    if startup_receipt.is_some():
+        val observed = file_hash_sha256(entry_obj_path)
+        if not all_objects.contains(entry_obj_path) or observed.is_none() or
+                observed.unwrap() != startup_receipt.unwrap().entry_object_digest:
+            startup_receipt = None
+    if stage4_pure and startup_receipt.is_none():
+        val entry_clean = cleanup_entry_object_v1(entry_obj_path)
+        val projection_clean = dir_remove_all(stage4_projection_dir)
+        if not entry_clean or not projection_clean:
+            return Err("Stage4 pure startup changed before link and input cleanup failed")
+        return Err("Stage4 pure startup receipt missing or changed before link")
+    val link_result = link_to_native_with_engine(all_objects, output, link_config)
+    if startup_receipt.is_some():
+        val observed = file_hash_sha256(entry_obj_path)
+        if observed.is_none() or observed.unwrap() != startup_receipt.unwrap().entry_object_digest:
+            startup_receipt = None
+    if trace:
+        print "[LLVM-LINK] link_to_native returned"
+
+    # A failed ordinary link or a `.go-to-end-trial` link must retain the exact
+    # inputs named by its command/response sidecar (`<output>.link.rsp`) so the
+    # link stays directly replayable. Preserve managed Stage4 cleanup policy
+    # separately.
+    val retain_link_inputs = llvm_should_retain_link_inputs_v1(output, link_result.is_ok(), stage4_requested)
+    if not retain_link_inputs:
+        cleanup_runtime_objects(runtime_objects)
+        if bootstrap_support_obj != "":
+            file_delete(bootstrap_support_obj)
+    elif not link_result.is_ok():
+        print "[LLVM-LINK] failed link inputs retained for replay ({runtime_objects.len()} runtime objects)"
+    else:
+        print "[LLVM-LINK] trial link inputs retained for replay ({runtime_objects.len()} runtime objects)"
+    var stage4_cleanup_ok = true
+    if stage4_requested:
+        if not cleanup_entry_object_v1(entry_obj_path):
+            stage4_cleanup_ok = false
+    elif not retain_link_inputs:
+        cleanup_entry_object_v1(entry_obj_path)
+    if stage4_projection_dir != "":
+        if not dir_remove_all(stage4_projection_dir):
+            stage4_cleanup_ok = false
+
+    match link_result:
+        case Ok(completed):
+            val path = completed.output
+            if stage4_pure and startup_receipt.is_none():
+                if not remove_file_if_exists(path):
+                    return Err("Stage4 pure startup changed during link and output cleanup failed")
+                return Err("Stage4 pure startup changed during link")
+            if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and completed.engine_id != "lld-link":
+                if not remove_file_if_exists(path):
+                    return Err("startup extension suppression requires lld-link; could not remove unqualified output")
+                return Err("startup extension suppression requires lld-link")
+            if not stage4_cleanup_ok:
+                if not remove_file_if_exists(path):
+                    return Err("Stage4 selected-archive projection cleanup failed after linking; output cleanup also failed")
+                return Err("Stage4 selected-archive projection cleanup failed after linking")
+            if stage4_requested:
+                val output_hash = file_hash_sha256_or_shell(path)
+                if output_hash.len() != 64:
+                    return native_link_without_startup_v2(llvm_stage4_receipt_failure(path, "", "", false, false, "Stage4 link-profile output hash failed"))
+                val receipt = "stage4-link-profile-receipt-v1\nprofile=" + stage4_profile_hash + "\noutput=" + output_hash + "\n"
+                val profile_input_path = stage4_profile_dir + "/profile.input"
+                val profile_dir_existed = dir_exists(stage4_profile_dir)
+                if stage4_profile_dir == "" or stage4_profile_receipt_path == "" or not dir_create_all(stage4_profile_dir):
+                    return native_link_without_startup_v2(llvm_stage4_receipt_failure(path, stage4_profile_dir, stage4_profile_receipt_path, not profile_dir_existed, false, "Stage4 link-profile receipt directory creation failed"))
+                if profile_dir_existed and not file_exists(profile_input_path):
+                    return native_link_without_startup_v2(llvm_stage4_receipt_failure(path, stage4_profile_dir, stage4_profile_receipt_path, true, true, "Stage4 link-profile namespace is incomplete"))
+                if file_exists(profile_input_path) and file_read(profile_input_path) != stage4_profile_input:
+                    return native_link_without_startup_v2(llvm_stage4_receipt_failure(path, stage4_profile_dir, stage4_profile_receipt_path, false, false, "Stage4 link-profile hash collision"))
+                if not file_exists(profile_input_path) and not file_write(profile_input_path, stage4_profile_input):
+                    return native_link_without_startup_v2(llvm_stage4_receipt_failure(path, stage4_profile_dir, stage4_profile_receipt_path, not profile_dir_existed, false, "Stage4 link-profile input write failed"))
+                if not file_atomic_write(stage4_profile_receipt_path, receipt):
+                    return native_link_without_startup_v2(llvm_stage4_receipt_failure(path, stage4_profile_dir, stage4_profile_receipt_path, not profile_dir_existed, true, "Stage4 link-profile receipt write failed"))
+            if verbose:
+                print "[llvm-link] Native executable: {path}"
+            Ok(NativeLinkedArtifactV2(output_path: path, startup: startup_receipt,
+                actual_engine_id: Some(completed.engine_id)))
+        case Err(e):
+            if stage4_requested:
+                if not remove_file_if_exists(output):
+                    stage4_cleanup_ok = false
+            val detail = llvm_native_link_failure_detail("{e}")
+            # Emit the cause HERE, unconditionally, on its own line. Callers
+            # wrap it into a CodegenError, but on the worker/native-build path
+            # that text travelled glued to un-newlined trace output and fell
+            # outside the truncated stderr tail, so the visible tail ended at
+            # "failed link inputs retained for replay" with no reason (Windows
+            # loadgen, 2026-11-07: the cause was a missing CC).
+            eprint(llvm_native_link_failure_line(detail))
+            if not stage4_cleanup_ok:
+                return Err("Linking failed: " + detail + "; Stage4 strict cleanup also failed")
+            Err("Linking failed: " + detail)
+
+pub fn llvm_native_link_failure_detail(rendered: text) -> text:
+    """Never format an unusable payload as the whole diagnosis: on 2026-09-13
+    the failure line read `Linking failed: nil` for a macOS Stage 2 sanity link
+    and named neither the site nor the reason. Pure."""
+    if rendered == "" or rendered == "nil":
+        return "no error payload from link_to_native (rendered " + rendered +
+            "); see the unconditional [linker-wrapper] prints for the failing site"
+    rendered
+
+pub fn llvm_native_link_failure_line(detail: text) -> text:
+    """The stderr line for a failed native link. Starts with a newline so it
+    never fuses with a preceding un-terminated trace print. Pure."""
+    "\n[LLVM-LINK] error: link_to_native failed: " + detail
+
+@allow(primitive_api) # reason: boolean link-input retention predicate over output path, link outcome, and Stage4 cleanup policy
+pub fn llvm_should_retain_link_inputs_v1(output: text, link_ok: bool, stage4_requested: bool) -> bool:
+    """Return true when runtime objects, bootstrap support object, and entry
+    object must stay on disk after linking so `<output>.link.rsp` remains
+    directly replayable. Managed Stage4 always cleans up; failed non-Stage4
+    links and `.go-to-end-trial` links retain their inputs. Pure."""
+    if stage4_requested:
+        return false
+    if not link_ok:
+        return true
+    output.ends_with(".go-to-end-trial")

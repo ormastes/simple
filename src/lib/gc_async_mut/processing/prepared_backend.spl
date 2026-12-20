@@ -1,0 +1,1229 @@
+"""Prepared synchronous processing profiles backed by the same SOSIX identity.
+
+The runtime binding owner supplies the admitted binding and serializes writes to
+its operation slots. Independent executors keep generations alive across a
+profile switch. A rejected preparation does not affect an existing binding.
+"""
+
+use std.common.contracts.sosix.operation_v1.{
+    SosixOperationSlot, sosix_operation_begin, sosix_operation_complete,
+    sosix_operation_release
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    processing_bindings_match, ProcessingBinding, ProcessingCompletion, ProcessingObservation, ProcessingTicket, processing_binding_snapshot,
+    processing_observe_owned_slot, processing_ticket_snapshot
+}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{
+    ProcessingBackendProfile, ProcessingProfileRoute,
+    processing_backend_profile_route, processing_backend_uses_vulkan_ring,
+    PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_VULKAN_RING
+}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind, ProcessingDbJoinU32Ir, ProcessingDbJoinU32Column}
+use std.common.processing.db_rank_u32_word_abi.{ProcessingDbRankU32WordLayout,
+    processing_db_rank_u32_sort_layout, processing_db_rank_u32_top_k_layout}
+use std.common.processing.db_inner_join_u32_word_abi.{
+    PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS, processing_db_inner_join_u32_validate,
+    processing_db_inner_join_u32_freeze_and_preflight
+}
+use std.common.processing.db_existence_join_u32_word_abi.{processing_db_existence_join_u32_freeze_and_preflight}
+use std.common.processing.db_full_join_u32_word_abi.{processing_db_full_join_u32_freeze_and_preflight}
+use std.common.processing.db_outer_join_u32_word_abi.{processing_db_outer_join_u32_freeze_and_preflight}
+use std.gc_async_mut.processing.cuda_inner_join_u32_launch.{ProcessingCudaJoinSubmission, processing_cuda_join_dispatch}
+use std.common.processing.db_reduce_u32_word_abi.{
+    PROCESSING_DB_REDUCE_U32_LOGICAL_BYTES, processing_db_reduce_u32_word_layout
+}
+use std.common.processing.prepared_cpu.{
+    ProcessingCpuOperation, ProcessingCpuOutput, PreparedProcessingCpuPlan,
+    processing_prepare_cpu, processing_submit_cpu,
+    processing_tile_cpu_only_reason, processing_group_window_strict_reason
+}
+use std.common.processing.tile_two_slot_word_abi.{
+    ProcessingTileTwoSlotProgram, processing_tile_two_slot_program_for, processing_tile_two_slot_validate_for
+}
+use std.common.processing.tile_ir.{
+    ProcessingTileGemmIr, ProcessingTileGemmResult, ProcessingTileRowPrefixKind, ProcessingTileF32RowPrefix,
+    ProcessingTileRowReductionKind, ProcessingTileRowReductionResult, processing_tile_row_reduction_has_output,
+    ProcessingTileF32Accumulator, ProcessingTileStoreIr,
+    processing_tile_store_cpu_execute, processing_tile_store_target_validation,
+    processing_tile_gemm_has_output, processing_tile_gemm_output_size_fits,
+    processing_tile_row_prefix_has_output, processing_tile_store_has_output
+}
+use std.common.processing.selection_tile_word_abi.{
+    ProcessingSelectionTileTransfers,
+    processing_selection_tile_word_layout, processing_selection_tile_presence_word_layout_v2,
+    processing_selection_tile_pack_presence_v2
+}
+use std.processing.selection_tile_placement.{processing_selection_tile_resident_preferred}
+use std.common.processing.tile_row_reduction_word_abi.{
+    ProcessingTileRowReductionWordPacket, processing_tile_row_reduction_word_layout,
+    processing_tile_row_reduction_pack_words
+}
+use std.gc_async_mut.processing.cuda_tile_row_reduction.{
+    ProcessingCudaTileRowsOutcome, processing_tile_row_reduction_execute_cuda
+}
+use std.common.processing.tile_row_prefix_word_abi.{
+    ProcessingTileRowPrefixWordPacket, processing_tile_row_prefix_word_layout, processing_tile_row_prefix_pack_words
+}
+use std.gc_async_mut.processing.cuda_tile_row_prefix.{ProcessingCudaTilePrefixOutcome, processing_tile_row_prefix_execute_cuda}
+use std.common.processing.selection_tile_ir.{
+    ProcessingSelectionTileIr, ProcessingSelectionTileOutput, processing_selection_tile_validate_inputs,
+    processing_selection_tile_copy_gemm, processing_selection_tile_has_source, processing_selection_tile_logical_bytes,
+    ProcessingSelectionTilePresenceIrV2, processing_selection_tile_presence_scan_v2,
+    processing_selection_tile_validate_presence_v2
+}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.tile_aot_call_v1.{ProcessingTileAotInvocationV1}
+use std.gc_async_mut.processing.cuda_db_filter_u32.{
+    ProcessingDbCudaExecutor, ProcessingDbCudaResult, ProcessingCudaSelectionTileAdmission, ProcessingCudaSelectionTileOutcome,
+    processing_cuda_scan_strict_row_count_fits, processing_cuda_window_u32_layout
+}
+use std.common.processing.db_distinct_u32_ir.{processing_db_distinct_u32_validation_reason}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32CountIr}
+use std.common.processing.db_group_u32_word_abi.{
+    processing_db_group_u32_freeze_and_preflight, processing_db_distinct_u32_group_request,
+    processing_db_distinct_u32_group_rows, processing_db_distinct_u32_group_error
+}
+use std.gc_async_mut.processing.cuda_group_u32_launch.{processing_cuda_group_u32_layout}
+use std.gc_async_mut.processing.cuda_tile_gemm.{
+    ProcessingCudaTileExecutor, processing_tile_gemm_execute_cuda_with_executor, processing_tile_gemm_two_slot_execute_cuda
+}
+use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
+use std.gc_async_mut.processing.tile_cuda_native_provider.{
+    TileCudaNativeProviderGate, TILE_CUDA_NATIVE_PROVIDER_GROUP
+}
+
+enum ProcessingBackendOrigin:
+    Host
+    Cuda
+    CudaThenHost
+    NoWork
+    VulkanThenHost
+    Vulkan
+
+# @allow(primitive_api) CUDA device identity is the canonical opaque driver identity.
+struct ProcessingBackendCompleted:
+    slot: SosixOperationSlot
+    completion: ProcessingCompletion
+    output: ProcessingCpuOutput
+    profile: ProcessingBackendProfile
+    origin: ProcessingBackendOrigin
+    device_identity: i64
+    device_readback_bytes: u64? = None
+    selection_tile_transfers: ProcessingSelectionTileTransfers? = None
+
+struct ProcessingBackendFailed:
+    slot: SosixOperationSlot
+    completion: ProcessingCompletion
+    reason: text
+
+struct ProcessingBackendUnknown:
+    slot: SosixOperationSlot
+    ticket: ProcessingTicket
+    reason: text
+
+enum ProcessingBackendOutcome:
+    Completed(ProcessingBackendCompleted)
+    Rejected(text)
+    Failed(ProcessingBackendFailed)
+    Unknown(ProcessingBackendUnknown)
+
+# @allow(primitive_api) CUDA context, generation and owner are opaque runtime identities.
+struct PreparedProcessingPlan:
+    profile: ProcessingBackendProfile
+    validated: PreparedProcessingCpuPlan
+    device_context: i64
+    device_generation: i64
+    device_owner: i64
+    tile_aot_preparation_epoch: i64 = 0
+    tile_two_slot_program: ProcessingTileTwoSlotProgram? = None
+    tile_reduction_kind: ProcessingTileRowReductionKind? = None
+    tile_row_prefix_kind: ProcessingTileRowPrefixKind? = None
+    selection_tile_device: _CudaSelectionTileDevice? = None
+    selection_tile_resident: ProcessingCudaSelectionTileAdmission? = None
+    tile_provider_fallback: bool = false
+    tile_provider_receipt_id: text = ""
+
+struct _CudaSelectionTileDevice:
+    identity: i64
+    tile_context: i64
+    tile_generation: i64
+
+fn _cuda_distinct_error(reason: text) -> text:
+    if reason == "cuda-group-u32-capacity": "cuda-distinct-u32-capacity"
+    else: processing_db_distinct_u32_group_error(reason)
+
+fn _cuda_two_slot_gemm(operation: ProcessingCpuOperation) -> ProcessingTileGemmIr?:
+    match operation:
+        case ProcessingCpuOperation.TileGemmTwoSlot(ir): Some(ir)
+        case ProcessingCpuOperation.TileGemmTwoSlotStore(ir): Some(ir.gemm)
+        case _: None
+
+struct _CudaReadyRank:
+    keys: ProcessingDbJoinU32Column
+    layout: ProcessingDbRankU32WordLayout
+    top_k: bool
+
+fn _cuda_ready_rank(operation: ProcessingCpuOperation) -> Result<_CudaReadyRank, text>:
+    match operation:
+        case ProcessingCpuOperation.SortU32(ir):
+            val layout = processing_db_rank_u32_sort_layout(ir)?
+            Ok(_CudaReadyRank(keys: ir.keys, layout: layout, top_k: false))
+        case ProcessingCpuOperation.TopKU32(ir):
+            val layout = processing_db_rank_u32_top_k_layout(ir)?
+            Ok(_CudaReadyRank(keys: ir.keys, layout: layout, top_k: true))
+        case _: Err("processing-cuda-rank-operation-unsupported")
+
+fn _cuda_join_freeze(ir: ProcessingDbJoinU32Ir) -> Result<ProcessingCudaJoinSubmission, text>:
+    if ir.kind == ProcessingDbJoinKind.Inner:
+        val frozen = processing_db_inner_join_u32_freeze_and_preflight(ir)?
+        return Ok(ProcessingCudaJoinSubmission.Inner(frozen))
+    if ir.kind == ProcessingDbJoinKind.Semi or ir.kind == ProcessingDbJoinKind.Anti:
+        val frozen = processing_db_existence_join_u32_freeze_and_preflight(ir)?
+        return Ok(ProcessingCudaJoinSubmission.Existence(frozen))
+    if ir.kind == ProcessingDbJoinKind.Full:
+        val frozen = processing_db_full_join_u32_freeze_and_preflight(ir)?
+        return Ok(ProcessingCudaJoinSubmission.Full(frozen))
+    val frozen = processing_db_outer_join_u32_freeze_and_preflight(ir)?
+    Ok(ProcessingCudaJoinSubmission.Outer(frozen))
+
+fn _cuda_join_no_work(submission: ProcessingCudaJoinSubmission) -> bool:
+    match submission:
+        case ProcessingCudaJoinSubmission.Inner(frozen): frozen.no_work()
+        case ProcessingCudaJoinSubmission.Outer(frozen): frozen.no_work()
+        case ProcessingCudaJoinSubmission.Existence(frozen): frozen.no_work()
+        case ProcessingCudaJoinSubmission.Full(frozen): frozen.no_work()
+
+fn _cuda_tile_cpu_only_reason(operation: ProcessingCpuOperation, profile: ProcessingBackendProfile) -> text:
+    if profile == ProcessingBackendProfile.CudaStrict:
+        match operation:
+            case ProcessingCpuOperation.SelectionTilePresenceV2(_): return ""
+            case _: pass
+        if _cuda_two_slot_gemm(operation).is_some(): return ""
+    processing_tile_cpu_only_reason(operation)
+
+fn _selection_tile_output(output: ProcessingSelectionTileOutput, presence_v2: bool) -> ProcessingCpuOutput:
+    if presence_v2: ProcessingCpuOutput.SelectionTilePresenceV2(output) else: ProcessingCpuOutput.SelectionTile(output)
+
+class PreparedProcessingExecutor:
+    binding: ProcessingBinding
+    profile: ProcessingBackendProfile
+    route: ProcessingProfileRoute
+    scan: ProcessingDbCudaExecutor
+    tile: ProcessingCudaTileExecutor
+    tile_gate: TileCudaNativeProviderGate
+    resident_selection_tile: ProcessingDbCudaExecutor?
+    device_owner: i64
+    closed: bool
+
+    static fn create(binding: ProcessingBinding, profile: ProcessingBackendProfile,
+            required_aot: ProcessingTileAotInvocationV1? = None, expected_cuda_identity: i64 = 0,
+            route: ProcessingProfileRoute? = None,
+            tile_gate: TileCudaNativeProviderGate? = None) -> PreparedProcessingExecutor:
+        val effective_route = match route:
+            case Some(r): r
+            case None: processing_backend_profile_route(profile)
+        val effective_gate = match tile_gate:
+            case Some(g): g
+            case None: TileCudaNativeProviderGate.create()
+        PreparedProcessingExecutor(binding: processing_binding_snapshot(binding), profile: profile,
+            route: effective_route,
+            scan: ProcessingDbCudaExecutor.create(), tile: ProcessingCudaTileExecutor.create(required_aot, expected_cuda_identity),
+            tile_gate: effective_gate,
+            device_owner: 0, resident_selection_tile: None, closed: false)
+
+    me prepare(operation: ProcessingCpuOperation) -> Result<PreparedProcessingPlan, text>:
+        if processing_backend_uses_vulkan_ring(self.profile) or self.route.group == PROCESSING_GROUP_VULKAN_RING:
+            return Err("processing-profile-requires-vulkan-owner")
+        if self.closed:
+            return Err("processing-executor-closed")
+        if self.route.group != PROCESSING_GROUP_CPU_REFERENCE:
+            val refusal = _cuda_tile_cpu_only_reason(operation, self.profile)
+            if refusal != "": return Err(refusal)
+        if self.profile == ProcessingBackendProfile.CudaStrict and processing_group_window_strict_reason(operation) != "":
+            val refusal = self.tile.ptx_companion_route_reason()
+            if refusal != "": return Err(refusal)
+        var staged_program: ProcessingTileTwoSlotProgram? = None
+        var staged_has_output = false
+        if self.profile == ProcessingBackendProfile.CudaStrict:
+            match operation:
+                case ProcessingCpuOperation.ReduceU32(ir):
+                    _ = processing_db_reduce_u32_word_layout(ir.column.values.len())?
+                    val refusal = self.tile.ptx_companion_route_reason()
+                    if refusal != "": return Err(refusal)
+                case _: pass
+            match _cuda_two_slot_gemm(operation):
+                case Some(ir):
+                    val refusal = self.tile.ptx_companion_route_reason()
+                    if refusal != "": return Err(refusal)
+                    val program = processing_tile_two_slot_program_for(ir)?
+                    staged_has_output = processing_tile_two_slot_validate_for(ir, program)?
+                    staged_program = Some(program)
+                case None: pass
+        match operation:
+            case ProcessingCpuOperation.TileRowReduction(ir):
+                val refusal = self.tile.ptx_companion_route_reason()
+                if refusal != "": return Err(refusal)
+                if self.profile == ProcessingBackendProfile.CudaStrict:
+                    _ = processing_tile_row_reduction_word_layout(ir)?
+            case _: pass
+        val checked = match processing_prepare_cpu(self.binding, operation):
+            case Ok(plan): plan
+            case Err(reason): return Err(reason)
+        var device_context: i64 = 0
+        var tile_aot_preparation_epoch: i64 = 0
+        var device_generation: i64 = 0
+        var tile_provider_fallback = false
+        var tile_provider_receipt_id = ""
+        var selection_tile_device: _CudaSelectionTileDevice? = None
+        var selection_tile_resident: ProcessingCudaSelectionTileAdmission? = None
+        if self.route.group != PROCESSING_GROUP_CPU_REFERENCE:
+            match operation:
+                case ProcessingCpuOperation.FilterU32(ir):
+                    if ir.values.len() != 0:
+                        val reason = self.scan.prepare()
+                        if reason != "":
+                            return Err(reason)
+                        device_context = self.scan.session.ctx
+                        device_generation = self.scan.session.generation
+                case ProcessingCpuOperation.TileGemm(ir):
+                    if processing_tile_gemm_has_output(ir):
+                        val sel = match self.tile_gate.select_for_route(self.route):
+                            case Err(refusal): return Err(refusal)
+                            case Ok(selected): selected
+                        if sel.host_fallback:
+                            tile_provider_fallback = true
+                        else:
+                            val route_reason = self.tile.validate_route(ir)
+                            if route_reason != "ok": return Err(route_reason)
+                            val reason = self.tile.prepare_gemm(ir)
+                            if reason != "ok":
+                                return Err(reason)
+                            device_context = self.tile.session.ctx
+                            device_generation = self.tile.session.generation
+                            tile_aot_preparation_epoch = self.tile.aot_preparation_epoch()
+                            tile_provider_receipt_id = sel.receipt.receipt_identity
+                    else:
+                        val route_reason = self.tile.validate_route(ir)
+                        if route_reason != "ok": return Err(route_reason)
+                case ProcessingCpuOperation.SelectionTile(ir):
+                    if self.profile != ProcessingBackendProfile.CudaStrict:
+                        return Err("processing-selection-tile-profile-unsupported")
+                    val refusal = self._selection_tile_preflight(ir)
+                    if refusal != "": return Err(refusal)
+                    if processing_selection_tile_has_source(ir):
+                        val layout = processing_selection_tile_word_layout(ir.scan, ir.left, ir.right)
+                        if layout.is_ok() and layout.unwrap().output_words > 0:
+                            selection_tile_resident = self._prepare_resident_selection_tile()?
+                        match selection_tile_resident:
+                            case Some(witness):
+                                device_context = witness.context
+                                device_generation = witness.context_generation
+                            case None:
+                                match self._prepare_selection_tile_device(ir.right.len() != 0):
+                                    case Ok(device): selection_tile_device = Some(device)
+                                    case Err(reason): return Err(reason)
+                                device_context = self.scan.session.ctx
+                                device_generation = self.scan.session.generation
+                case ProcessingCpuOperation.SelectionTilePresenceV2(ir):
+                    val refusal = self.tile.ptx_companion_route_reason()
+                    if refusal != "": return Err(refusal)
+                    val layout = processing_selection_tile_presence_word_layout_v2(ir)?
+                    if layout.source_rows != 0:
+                        if layout.output_words != 0:
+                            selection_tile_resident = self._prepare_resident_selection_tile(true)?
+                        match selection_tile_resident:
+                            case Some(witness):
+                                device_context = witness.context
+                                device_generation = witness.context_generation
+                            case None:
+                                selection_tile_device = Some(self._prepare_selection_tile_device(ir.right.len() != 0, true)?)
+                                device_context = self.scan.session.ctx
+                                device_generation = self.scan.session.generation
+                case ProcessingCpuOperation.TileRowReduction(ir):
+                    if self.profile == ProcessingBackendProfile.CudaStrict and processing_tile_row_reduction_has_output(ir):
+                        val reason = self.tile.prepare_row_reduction(ir.kind)
+                        if reason != "ok": return Err(reason)
+                        device_context = self.tile.session.ctx
+                        device_generation = self.tile.session.generation
+                case ProcessingCpuOperation.TileRowPrefix(ir):
+                    if self.profile == ProcessingBackendProfile.CudaStrict:
+                        _ = processing_tile_row_prefix_word_layout(ir)?
+                        val refusal = self.tile.ptx_companion_route_reason()
+                        if refusal != "": return Err(refusal)
+                    if self.profile == ProcessingBackendProfile.CudaStrict and processing_tile_row_prefix_has_output(ir):
+                        val reason = self.tile.prepare_row_prefix(ir.kind)
+                        if reason != "ok": return Err(reason)
+                        device_context = self.tile.session.ctx
+                        device_generation = self.tile.session.generation
+                case ProcessingCpuOperation.JoinU32(ir):
+                    if self.profile == ProcessingBackendProfile.CudaStrict:
+                        val left_rows = ir.left.values.len()
+                        val right_rows = ir.right.values.len()
+                        val (has_work, with_rank) = if ir.kind == ProcessingDbJoinKind.Inner:
+                            _ = processing_db_inner_join_u32_validate(ir)?
+                            val both = left_rows > 0 and right_rows > 0
+                            (both, both)
+                        else:
+                            if left_rows > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS or right_rows > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS:
+                                if ir.kind == ProcessingDbJoinKind.Semi or ir.kind == ProcessingDbJoinKind.Anti:
+                                    return Err("db-existence-join-u32-input-capacity")
+                                if ir.kind == ProcessingDbJoinKind.Full:
+                                    return Err("db-full-join-u32-input-capacity")
+                                return Err("db-outer-join-u32-input-capacity")
+                            if ir.kind == ProcessingDbJoinKind.Full:
+                                (left_rows > 0 or right_rows > 0, left_rows > 0 and right_rows > 0)
+                            elif ir.kind == ProcessingDbJoinKind.Right:
+                                (right_rows > 0, left_rows > 0)
+                            else:
+                                (left_rows > 0, right_rows > 0)
+                        if has_work:
+                            val refusal = self.tile.ptx_companion_route_reason()
+                            if refusal != "": return Err(refusal)
+                            val reason = self.scan.prepare_join(with_rank)
+                            if reason != "": return Err(reason)
+                            device_context = self.scan.session.ctx
+                            device_generation = self.scan.session.generation
+                case ProcessingCpuOperation.ReduceU32(ir):
+                    if self.profile == ProcessingBackendProfile.CudaStrict and ir.column.values.len() > 0:
+                        val reason = self.scan.prepare_reduce()
+                        if reason != "": return Err(reason)
+                        if self.tile.expected_cuda_identity != 0 and self.scan.device_identity != self.tile.expected_cuda_identity:
+                            return Err("processing-cuda-device-identity-mismatch")
+                        device_context = self.scan.session.ctx
+                        device_generation = self.scan.session.generation
+                case ProcessingCpuOperation.GroupU32Count(ir):
+                    if self.profile == ProcessingBackendProfile.CudaStrict and ir.keys.values.len() > 0:
+                        _ = processing_cuda_group_u32_layout(ir.keys.values.len(), ir.max_groups)?
+                        val reason = self.scan.prepare_group()
+                        if reason != "": return Err(reason)
+                        device_context = self.scan.session.ctx
+                        device_generation = self.scan.session.generation
+                case ProcessingCpuOperation.DistinctU32(ir):
+                    if self.profile == ProcessingBackendProfile.CudaStrict and ir.keys.values.len() > 0:
+                        match processing_cuda_group_u32_layout(ir.keys.values.len(), ir.max_rows):
+                            case Err(reason): return Err(_cuda_distinct_error(reason))
+                            case Ok(_): pass
+                        val reason = self.scan.prepare_group()
+                        if reason != "": return Err(reason)
+                        device_context = self.scan.session.ctx
+                        device_generation = self.scan.session.generation
+
+                case ProcessingCpuOperation.SortU32(_) | ProcessingCpuOperation.TopKU32(_):
+                    if self.profile == ProcessingBackendProfile.CudaStrict:
+                        val refusal = self.tile.ptx_companion_route_reason()
+                        if refusal != "": return Err(refusal)
+                        val rank = _cuda_ready_rank(checked.operation)?
+                        if rank.layout.limit > 0:
+                            val reason = self.scan.prepare_rank()
+                            if reason != "": return Err(reason)
+                            device_context = self.scan.session.ctx
+                            device_generation = self.scan.session.generation
+                case ProcessingCpuOperation.WindowU32Sum(ir):
+                    if self.profile == ProcessingBackendProfile.CudaStrict and ir.column.values.len() > 0:
+                        _ = processing_cuda_window_u32_layout(ir.column.values.len(), ir.width, ir.min_observations)?
+                        val reason = self.scan.prepare_window()
+                        if reason != "": return Err(reason)
+                        device_context = self.scan.session.ctx
+                        device_generation = self.scan.session.generation
+                case ProcessingCpuOperation.Legacy(_):
+                    if self.profile != ProcessingBackendProfile.CudaHybrid:
+                        return Err("processing-cuda-operation-unsupported")
+                case ProcessingCpuOperation.TileGemmTwoSlot(_) | ProcessingCpuOperation.TileGemmTwoSlotStore(_):
+                    if staged_has_output:
+                        val reason = self.tile.prepare_two_slot(staged_program.unwrap())
+                        if reason != "ok": return Err(reason)
+                        device_context = self.tile.session.ctx
+                        device_generation = self.tile.session.generation
+                case ProcessingCpuOperation.TileStore(_):
+                    return Err(processing_tile_cpu_only_reason(operation))
+        if device_context != 0 and self.device_owner == 0:
+            self.device_owner = processing_allocate_owner_generation()
+            if self.device_owner == 0:
+                return Err("processing-device-owner-exhausted")
+        val reduction_kind: ProcessingTileRowReductionKind? = match operation:
+            case ProcessingCpuOperation.TileRowReduction(ir): Some(ir.kind)
+            case _: None
+        val prefix_kind: ProcessingTileRowPrefixKind? = match operation:
+            case ProcessingCpuOperation.TileRowPrefix(ir): Some(ir.kind)
+            case _: None
+        Ok(PreparedProcessingPlan(profile: self.profile, validated: checked,
+            device_context: device_context, device_generation: device_generation,
+            device_owner: self.device_owner, tile_aot_preparation_epoch: tile_aot_preparation_epoch,
+            tile_reduction_kind: reduction_kind,
+            tile_row_prefix_kind: prefix_kind, selection_tile_device: selection_tile_device,
+            tile_two_slot_program: staged_program, selection_tile_resident: selection_tile_resident,
+            tile_provider_fallback: tile_provider_fallback, tile_provider_receipt_id: tile_provider_receipt_id))
+
+    fn _selection_tile_preflight(ir: ProcessingSelectionTileIr) -> text:
+        val route = self.tile.ptx_companion_route_reason()
+        if route != "": return route
+        match processing_selection_tile_validate_inputs(ir.scan, ir.left):
+            case Ok(_): pass
+            case Err(reason): return reason
+        if not processing_selection_tile_has_source(ir): return ""
+        if not processing_cuda_scan_strict_row_count_fits(ir.scan.values.len().to_i64()):
+            return "cuda-scan-strict-hierarchy-limit"
+        if not processing_tile_gemm_output_size_fits(1, ir.right.len().to_i64()):
+            return "tile-gemm-output-limit"
+        ""
+
+    me _prepare_resident_selection_tile(presence_v2: bool = false) -> Result<ProcessingCudaSelectionTileAdmission?, text>:
+        if not processing_selection_tile_resident_preferred() or self.tile.expected_cuda_identity != 0:
+            return Ok(None)
+        val executor = match self.resident_selection_tile:
+            case Some(owner): owner
+            case None:
+                val owner = ProcessingDbCudaExecutor.create()
+                self.resident_selection_tile = Some(owner)
+                owner
+        match executor.prepare_selection_tile_resident(presence_v2):
+            case Ok(Some(witness)): Ok(Some(witness))
+            case Ok(None):
+                # Canonical copy is safe only after the optional resources
+                # are retired and the original CUDA stack is restored.
+                if not executor.shutdown():
+                    self.closed = true
+                    return Err("cuda-selection-tile-resident-retirement-unconfirmed")
+                self.resident_selection_tile = None
+                Ok(None)
+            case Err(reason):
+                if executor.session.completion_unknown:
+                    self.closed = true
+                Err(reason)
+
+    me _prepare_selection_tile_device(with_tile: bool, presence_v2: bool = false) -> Result<_CudaSelectionTileDevice, text>:
+        val scan_reason = if presence_v2: self.scan.prepare_presence_v2() else: self.scan.prepare()
+        if scan_reason != "": return Err(scan_reason)
+        val identity = self.scan.device_identity
+        if presence_v2 and self.tile.expected_cuda_identity != 0 and self.tile.expected_cuda_identity != identity:
+            return Err("processing-selection-tile-device-mismatch")
+        if not with_tile:
+            return Ok(_CudaSelectionTileDevice(identity: identity, tile_context: 0, tile_generation: 0))
+        val tile_reason = self.tile.prepare()
+        if tile_reason != "ok": return Err(tile_reason)
+        if cuda_device_identity(self.tile.session.device) != identity:
+            return Err("processing-selection-tile-device-mismatch")
+        Ok(_CudaSelectionTileDevice(identity: identity, tile_context: self.tile.session.ctx,
+            tile_generation: self.tile.session.generation))
+
+    fn _validate_selection_tile_submit(plan: PreparedProcessingPlan, ir: ProcessingSelectionTileIr) -> text:
+        if not processing_bindings_match(plan.validated.binding, self.binding):
+            return "processing-plan-binding-mismatch"
+        val refusal = self._selection_tile_preflight(ir)
+        if refusal != "": return refusal
+        if val witness = plan.selection_tile_resident:
+            val layout = match processing_selection_tile_word_layout(ir.scan, ir.left, ir.right):
+                case Ok(value): value
+                case Err(reason): return reason
+            return self._validate_resident_selection_tile_submit(plan, witness, layout.output_words > 0, false)
+        self._validate_copied_selection_tile_submit(plan, processing_selection_tile_has_source(ir), ir.right.len() != 0)
+
+    fn _validate_resident_selection_tile_submit(plan: PreparedProcessingPlan, witness: ProcessingCudaSelectionTileAdmission,
+            has_output: bool, presence_v2: bool) -> text:
+        if not has_output or not processing_selection_tile_resident_preferred() or self.tile.expected_cuda_identity != 0 or
+                plan.selection_tile_device.is_some() or
+                not _matches_device(plan, self.device_owner, witness.context, witness.context_generation):
+            return "processing-device-binding-mismatch"
+        match self.resident_selection_tile:
+            case Some(owner):
+                if owner.matches_selection_tile_resident(witness, presence_v2): "" else: "processing-device-binding-mismatch"
+            case None: "processing-device-binding-mismatch"
+
+    fn _validate_copied_selection_tile_submit(plan: PreparedProcessingPlan, has_source: bool, with_tile: bool) -> text:
+        if not has_source:
+            return if plan.selection_tile_device.is_none(): "" else: "processing-device-binding-mismatch"
+        val device = match plan.selection_tile_device:
+            case Some(value): value
+            case None: return "processing-device-binding-mismatch"
+        if not _matches_device(plan, self.device_owner, self.scan.session.ctx, self.scan.session.generation) or
+                not self.scan.session.is_valid() or device.identity <= 0 or
+                self.scan.device_identity != device.identity or cuda_device_identity(self.scan.session.device) != device.identity:
+            return "processing-device-binding-mismatch"
+        if not with_tile:
+            return if device.tile_context == 0 and device.tile_generation == 0: "" else: "processing-device-binding-mismatch"
+        if device.tile_context != self.tile.session.ctx or device.tile_generation != self.tile.session.generation or
+                not self.tile.session.is_valid() or cuda_device_identity(self.tile.session.device) != device.identity:
+            return "processing-device-binding-mismatch"
+        ""
+
+    me _execute_selection_tile(ir: ProcessingSelectionTileIr, ticket: ProcessingTicket,
+            slot: SosixOperationSlot) -> ProcessingBackendOutcome:
+        val selected = self.scan.execute_strict_rows(ir.scan)
+        self._finish_copied_selection_tile(ir.left, ir.right, ir.relu, selected, ticket, slot)
+
+    me _execute_selection_tile_presence_v2(ir: ProcessingSelectionTilePresenceIrV2, ticket: ProcessingTicket,
+            slot: SosixOperationSlot) -> ProcessingBackendOutcome:
+        val presence = match processing_selection_tile_pack_presence_v2(ir.keys.present):
+            case Ok(words): words
+            case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+        val selected = self.scan.execute_presence_v2_rows(processing_selection_tile_presence_scan_v2(ir), presence)
+        self._finish_copied_selection_tile(ir.left, ir.right, ir.relu, selected, ticket, slot, Some(ir.keys.present))
+
+    me _finish_copied_selection_tile(left: [u16], right: [u16], relu: bool, selected: ProcessingDbCudaResult,
+            ticket: ProcessingTicket, slot: SosixOperationSlot, presence: [bool]? = None) -> ProcessingBackendOutcome:
+        val cols = right.len().to_i64()
+        val empty = _selection_tile_output(ProcessingSelectionTileOutput(row_ids: [], cols: cols, values: []),
+            presence.is_some())
+        if selected.completion_unknown:
+            return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                slot: slot, ticket: ticket, reason: selected.reason))
+        if not selected.submitted:
+            return ProcessingBackendOutcome.Rejected(selected.reason)
+        if not selected.completed:
+            return _finish_backend(ticket, self.profile, slot, false, selected.reason, 0u64,
+                empty, ProcessingBackendOrigin.Cuda, 0, None)
+        if selected.device_identity <= 0 or selected.device_identity != self.scan.device_identity:
+            return _finish_backend(ticket, self.profile, slot, false, "processing-selection-tile-device-mismatch",
+                0u64, empty, ProcessingBackendOrigin.Cuda, 0, None)
+        if val valid = presence:
+            for row in selected.row_ids:
+                if not valid[row]:
+                    return _finish_backend(ticket, self.profile, slot, false, "processing-selection-tile-invalid-readback",
+                        0u64, empty, ProcessingBackendOrigin.Cuda, 0, None)
+        var transfers = ProcessingSelectionTileTransfers(
+            scan_upload_bytes: selected.scan_upload_bytes, tile_operand_upload_bytes: 0u64,
+            host_initialization_upload_bytes: 0u64, device_initialization_bytes: selected.device_initialization_bytes,
+            intermediate_readback_bytes: 0u64, intermediate_upload_bytes: 0u64,
+            final_scan_readback_bytes: selected.device_readback_bytes, final_tile_readback_bytes: 0u64)
+        if cols == 0 or selected.row_ids.len() == 0:
+            val output = ProcessingSelectionTileOutput(row_ids: selected.row_ids, cols: cols, values: [])
+            val logical_bytes = processing_selection_tile_logical_bytes(output)
+            return _finish_backend(ticket, self.profile, slot, true, "ok", logical_bytes,
+                _selection_tile_output(output, presence.is_some()), ProcessingBackendOrigin.Cuda, selected.device_identity,
+                Some(selected.device_readback_bytes), Some(transfers))
+        # Scan ordinals were read back before the host gather and GEMM upload.
+        # Keep both native stages under this one ticket.
+        val gemm = match processing_selection_tile_copy_gemm(left, right, relu, selected.row_ids):
+            case Ok(operation): operation
+            case Err(reason):
+                return _finish_backend(ticket, self.profile, slot, false, reason, 0u64,
+                    empty, ProcessingBackendOrigin.Cuda, 0, None)
+        val result = processing_tile_gemm_execute_cuda_with_executor(self.tile, gemm)
+        if result.completion_unknown:
+            return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                slot: slot, ticket: ticket, reason: result.reason))
+        if not result.completed:
+            return _finish_backend(ticket, self.profile, slot, false, result.reason, 0u64,
+                empty, ProcessingBackendOrigin.Cuda, 0, None)
+        if not result.submitted or not result.device_origin or result.device_identity != selected.device_identity:
+            return _finish_backend(ticket, self.profile, slot, false, "processing-selection-tile-device-mismatch",
+                0u64, empty, ProcessingBackendOrigin.Cuda, 0, None)
+        if result.values.len().to_i64() != selected.row_ids.len().to_i64() * cols:
+            return _finish_backend(ticket, self.profile, slot, false, "processing-selection-tile-invalid-readback",
+                0u64, empty, ProcessingBackendOrigin.Cuda, 0, None)
+        val output = ProcessingSelectionTileOutput(row_ids: selected.row_ids, cols: cols, values: result.values)
+        val logical_bytes = processing_selection_tile_logical_bytes(output)
+        transfers.tile_operand_upload_bytes = result.right_upload_bytes
+        transfers.intermediate_readback_bytes = selected.device_readback_bytes
+        transfers.intermediate_upload_bytes = result.left_upload_bytes
+        transfers.final_scan_readback_bytes = 0u64
+        transfers.final_tile_readback_bytes = result.device_readback_bytes
+        val readback_bytes: u64 = selected.device_readback_bytes + result.device_readback_bytes
+        _finish_backend(ticket, self.profile, slot, true, "ok", logical_bytes,
+            _selection_tile_output(output, presence.is_some()), ProcessingBackendOrigin.Cuda, result.device_identity,
+            Some(readback_bytes), Some(transfers))
+
+    me _execute_resident_selection_tile(ir: ProcessingSelectionTileIr,
+            witness: ProcessingCudaSelectionTileAdmission, ticket: ProcessingTicket,
+            slot: SosixOperationSlot) -> ProcessingBackendOutcome:
+        self._execute_resident_selection_tile_bound(ir, witness, ticket, slot, None)
+
+    me _execute_resident_selection_tile_presence_v2(ir: ProcessingSelectionTilePresenceIrV2,
+            witness: ProcessingCudaSelectionTileAdmission, ticket: ProcessingTicket,
+            slot: SosixOperationSlot) -> ProcessingBackendOutcome:
+        val selection = ProcessingSelectionTileIr(scan: processing_selection_tile_presence_scan_v2(ir),
+            left: ir.left, right: ir.right, relu: ir.relu)
+        self._execute_resident_selection_tile_bound(selection, witness, ticket, slot, Some(ir.keys.present))
+
+    me _execute_resident_selection_tile_bound(ir: ProcessingSelectionTileIr,
+            witness: ProcessingCudaSelectionTileAdmission, ticket: ProcessingTicket, slot: SosixOperationSlot,
+            presence: [bool]?) -> ProcessingBackendOutcome:
+        val empty = _selection_tile_output(ProcessingSelectionTileOutput(
+            row_ids: [], cols: ir.right.len().to_i64(), values: []), presence.is_some())
+        var words: [u32]? = None
+        if val present = presence:
+            match processing_selection_tile_pack_presence_v2(present):
+                case Ok(packed): words = Some(packed)
+                case Err(reason):
+                    return _finish_backend(ticket, self.profile, slot, false, reason, 0u64,
+                        empty, ProcessingBackendOrigin.Cuda, 0, None)
+        val owner = match self.resident_selection_tile:
+            case Some(value): value
+            case None:
+                return _finish_backend(ticket, self.profile, slot, false, "processing-device-binding-mismatch",
+                    0u64, empty, ProcessingBackendOrigin.Cuda, 0, None)
+        val executed = unsafe(capabilities: [ffi, raw_ptr]):
+            owner.execute_selection_tile_private(ir.scan, ir.left, ir.right, ir.relu,
+                witness.provider_identity, witness.provider_generation, witness.device_identity, words)
+        match executed:
+            case ProcessingCudaSelectionTileOutcome.Unknown(reason):
+                ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                    slot: slot, ticket: ticket, reason: reason))
+            case ProcessingCudaSelectionTileOutcome.Rejected(reason):
+                _finish_backend(ticket, self.profile, slot, false, reason, 0u64,
+                    empty, ProcessingBackendOrigin.Cuda, 0, None)
+            case ProcessingCudaSelectionTileOutcome.Failed(reason):
+                _finish_backend(ticket, self.profile, slot, false, reason, 0u64,
+                    empty, ProcessingBackendOrigin.Cuda, 0, None)
+            case ProcessingCudaSelectionTileOutcome.NoWork(_):
+                _finish_backend(ticket, self.profile, slot, false, "cuda-selection-tile-resident-unexpected-no-work",
+                    0u64, empty, ProcessingBackendOrigin.Cuda, 0, None)
+            case ProcessingCudaSelectionTileOutcome.Completed(result):
+                if result.device_identity != witness.device_identity or
+                        result.native_provider_identity != witness.provider_identity or
+                        result.native_provider_generation != witness.provider_generation or
+                        result.transfers.intermediate_readback_bytes != 0u64 or
+                        result.transfers.intermediate_upload_bytes != 0u64:
+                    return _finish_backend(ticket, self.profile, slot, false, "processing-device-binding-mismatch",
+                        0u64, empty, ProcessingBackendOrigin.Cuda, 0, None)
+                if val present = presence:
+                    for origin_row in result.output.row_ids:
+                        if origin_row < 0 or origin_row >= present.len() or not present[origin_row]:
+                            return _finish_backend(ticket, self.profile, slot, false, "processing-selection-tile-invalid-readback",
+                                0u64, empty, ProcessingBackendOrigin.Cuda, 0, None)
+                val logical_bytes = processing_selection_tile_logical_bytes(result.output)
+                val readback_bytes: u64 = result.transfers.final_scan_readback_bytes + result.transfers.final_tile_readback_bytes
+                _finish_backend(ticket, self.profile, slot, true, "ok", logical_bytes,
+                    _selection_tile_output(result.output, presence.is_some()), ProcessingBackendOrigin.Cuda,
+                    result.device_identity, Some(readback_bytes), Some(result.transfers))
+
+    # @allow(primitive_api) false reports that provider retirement is unconfirmed.
+    me shutdown() -> bool:
+        self.closed = true
+        var resident_retired = true
+        if val resident = self.resident_selection_tile:
+            resident_retired = resident.shutdown()
+            if resident_retired:
+                self.resident_selection_tile = None
+        # A failed destroy keeps the scope and its environment lease pinned.
+        # A retry only destroys contexts the corresponding owner still holds.
+        val scan_retired = self.scan.shutdown(true)
+        val tile_retired = self.tile.shutdown(true)
+        resident_retired and scan_retired and tile_retired
+
+    # @allow(primitive_api) slot_index is the canonical SOSIX operation slot index.
+    me execute(plan: PreparedProcessingPlan, slot_index: u32, slot: SosixOperationSlot) -> ProcessingBackendOutcome:
+        if processing_backend_uses_vulkan_ring(self.profile) or self.route.group == PROCESSING_GROUP_VULKAN_RING:
+            return ProcessingBackendOutcome.Rejected("processing-profile-requires-vulkan-owner")
+        if self.closed:
+            return ProcessingBackendOutcome.Rejected("processing-executor-closed")
+        if plan.profile != self.profile:
+            return ProcessingBackendOutcome.Rejected("processing-profile-mismatch")
+        var empty_summary = false
+        if self.profile == ProcessingBackendProfile.CudaStrict:
+            match plan.validated.operation:
+                case ProcessingCpuOperation.ReduceU32(ir):
+                    val refusal = self.tile.ptx_companion_route_reason()
+                    if refusal != "": return ProcessingBackendOutcome.Rejected(refusal)
+                    if not processing_bindings_match(plan.validated.binding, self.binding):
+                        return ProcessingBackendOutcome.Rejected("processing-plan-binding-mismatch")
+                    val layout = match processing_db_reduce_u32_word_layout(ir.column.values.len()):
+                        case Ok(value): value
+                        case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+                    empty_summary = layout.rows == 0
+                    if not empty_summary:
+                        if self.scan.session.completion_unknown:
+                            return ProcessingBackendOutcome.Rejected("cuda-scan-completion-unknown")
+                        if self.tile.expected_cuda_identity != 0 and self.scan.device_identity != self.tile.expected_cuda_identity:
+                            return ProcessingBackendOutcome.Rejected("processing-cuda-device-identity-mismatch")
+                        if not _matches_device(plan, self.device_owner, self.scan.session.ctx, self.scan.session.generation):
+                            return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+                case _: pass
+        val frozen_join: ProcessingCudaJoinSubmission? = if self.profile == ProcessingBackendProfile.CudaStrict:
+            match plan.validated.operation:
+                case ProcessingCpuOperation.JoinU32(ir):
+                    if not processing_bindings_match(plan.validated.binding, self.binding):
+                        return ProcessingBackendOutcome.Rejected("processing-plan-binding-mismatch")
+                    val join = match _cuda_join_freeze(ir):
+                        case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+                        case Ok(value): value
+                    if not _cuda_join_no_work(join):
+                        val refusal = self.tile.ptx_companion_route_reason()
+                        if refusal != "": return ProcessingBackendOutcome.Rejected(refusal)
+                        if not _matches_device(plan, self.device_owner, self.scan.session.ctx, self.scan.session.generation):
+                            return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+                    Some(join)
+                case _: None
+        else: None
+        val staged = _cuda_two_slot_gemm(plan.validated.operation)
+        val accepts_staged_cuda = self.profile == ProcessingBackendProfile.CudaStrict and staged.is_some()
+        if self.profile != ProcessingBackendProfile.CpuReference:
+            val refusal = _cuda_tile_cpu_only_reason(plan.validated.operation, self.profile)
+            if refusal != "": return ProcessingBackendOutcome.Rejected(refusal)
+        var empty_group_window = false
+        if self.profile == ProcessingBackendProfile.CudaStrict and processing_group_window_strict_reason(plan.validated.operation) != "":
+            val refusal = self.tile.ptx_companion_route_reason()
+            if refusal != "": return ProcessingBackendOutcome.Rejected(refusal)
+            if not processing_bindings_match(plan.validated.binding, self.binding):
+                return ProcessingBackendOutcome.Rejected("processing-plan-binding-mismatch")
+            empty_group_window = match plan.validated.operation:
+                case ProcessingCpuOperation.GroupU32Count(ir): ir.keys.values.len() == 0
+                case ProcessingCpuOperation.DistinctU32(ir):
+                    val validity = processing_db_distinct_u32_validation_reason(ir)
+                    if validity != "ok": return ProcessingBackendOutcome.Rejected(validity)
+                    ir.keys.values.len() == 0
+                case ProcessingCpuOperation.WindowU32Sum(ir): ir.column.values.len() == 0
+                case _: false
+            if not empty_group_window and not _matches_device(plan, self.device_owner, self.scan.session.ctx, self.scan.session.generation):
+                return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+        var empty_two_slot = false
+        if accepts_staged_cuda:
+            if not processing_bindings_match(plan.validated.binding, self.binding):
+                return ProcessingBackendOutcome.Rejected("processing-plan-binding-mismatch")
+            val refusal = self.tile.ptx_companion_route_reason()
+            if refusal != "": return ProcessingBackendOutcome.Rejected(refusal)
+            val gemm = staged.unwrap()
+            val program = match processing_tile_two_slot_program_for(gemm):
+                case Ok(value): value
+                case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+            if plan.tile_two_slot_program.is_none() or plan.tile_two_slot_program.unwrap() != program:
+                return ProcessingBackendOutcome.Rejected("processing-tile-two-slot-program-mismatch")
+            val has_output = match processing_tile_two_slot_validate_for(gemm, program):
+                case Ok(value): value
+                case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+            match plan.validated.operation:
+                case ProcessingCpuOperation.TileGemmTwoSlotStore(ir):
+                    if ir.region.rows != gemm.left.rows or ir.region.cols != gemm.right.cols:
+                        return ProcessingBackendOutcome.Rejected("tile-panel-store-shape-mismatch")
+                    val reason = processing_tile_store_target_validation(ir.destination, ir.region, gemm.left.rows, gemm.right.cols)
+                    if reason != "ok": return ProcessingBackendOutcome.Rejected(reason)
+                case _: pass
+            if has_output and not _matches_device(plan, self.device_owner, self.tile.session.ctx, self.tile.session.generation):
+                return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+            empty_two_slot = not has_output
+
+        val empty_selection_tile = match plan.validated.operation:
+            case ProcessingCpuOperation.SelectionTile(ir):
+                if self.profile != ProcessingBackendProfile.CpuReference:
+                    if self.profile != ProcessingBackendProfile.CudaStrict:
+                        return ProcessingBackendOutcome.Rejected("processing-selection-tile-profile-unsupported")
+                    val validity = self._validate_selection_tile_submit(plan, ir)
+                    if validity != "": return ProcessingBackendOutcome.Rejected(validity)
+                not processing_selection_tile_has_source(ir)
+            case ProcessingCpuOperation.SelectionTilePresenceV2(ir):
+                val has_source = ir.keys.values.len() != 0
+                if self.profile == ProcessingBackendProfile.CudaStrict:
+                    if not processing_bindings_match(plan.validated.binding, self.binding):
+                        return ProcessingBackendOutcome.Rejected("processing-plan-binding-mismatch")
+                    val route = self.tile.ptx_companion_route_reason()
+                    if route != "": return ProcessingBackendOutcome.Rejected(route)
+                    match processing_selection_tile_validate_presence_v2(ir):
+                        case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+                        case Ok(_): pass
+                    val layout = match processing_selection_tile_presence_word_layout_v2(ir):
+                        case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+                        case Ok(value): value
+                    val validity = match plan.selection_tile_resident:
+                        case Some(witness):
+                            self._validate_resident_selection_tile_submit(plan, witness, layout.output_words > 0, true)
+                        case None:
+                            if has_source and self.scan.session.selection_presence_v2_module_cache == 0:
+                                return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+                            self._validate_copied_selection_tile_submit(plan, has_source, ir.right.len() != 0)
+                    if validity != "": return ProcessingBackendOutcome.Rejected(validity)
+                not has_source
+            case _: false
+        val empty_scan = match plan.validated.operation:
+            case ProcessingCpuOperation.FilterU32(ir): ir.values.len() == 0
+            case _: false
+        val ranked: _CudaReadyRank? = if self.profile == ProcessingBackendProfile.CudaStrict:
+            match plan.validated.operation:
+                case ProcessingCpuOperation.SortU32(_) | ProcessingCpuOperation.TopKU32(_):
+                    val refusal = self.tile.ptx_companion_route_reason()
+                    if refusal != "": return ProcessingBackendOutcome.Rejected(refusal)
+                    if not processing_bindings_match(plan.validated.binding, self.binding):
+                        return ProcessingBackendOutcome.Rejected("processing-plan-binding-mismatch")
+                    match _cuda_ready_rank(plan.validated.operation):
+                        case Ok(rank):
+                            if rank.layout.limit > 0 and
+                                    not _matches_device(plan, self.device_owner, self.scan.session.ctx, self.scan.session.generation):
+                                return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+                            Some(rank)
+                        case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+                case _: None
+        else:
+            None
+        val empty_rank = match ranked:
+            case Some(rank): rank.layout.limit == 0
+            case None: false
+        val hybrid_host_operation = match plan.validated.operation:
+            case ProcessingCpuOperation.Legacy(_):
+                self.profile == ProcessingBackendProfile.CudaHybrid
+            case ProcessingCpuOperation.GroupU32Count(_):
+                self.profile == ProcessingBackendProfile.CudaHybrid
+            case ProcessingCpuOperation.WindowU32Sum(_):
+                self.profile == ProcessingBackendProfile.CudaHybrid
+            case ProcessingCpuOperation.DistinctU32(_):
+                self.profile == ProcessingBackendProfile.CudaHybrid
+            case ProcessingCpuOperation.SortU32(_):
+                self.profile == ProcessingBackendProfile.CudaHybrid
+            case ProcessingCpuOperation.TopKU32(_):
+                self.profile == ProcessingBackendProfile.CudaHybrid
+            case ProcessingCpuOperation.JoinU32(_):
+                self.profile == ProcessingBackendProfile.CudaHybrid
+            case ProcessingCpuOperation.ReduceU32(_):
+                self.profile == ProcessingBackendProfile.CudaHybrid
+            case _: false
+        val tile_rows_packet: ProcessingTileRowReductionWordPacket? = match plan.validated.operation:
+            case ProcessingCpuOperation.TileRowReduction(ir):
+                if plan.tile_reduction_kind.is_none() or plan.tile_reduction_kind.unwrap() != ir.kind:
+                    return ProcessingBackendOutcome.Rejected("processing-tile-row-reduction-kind-mismatch")
+                val refusal = self.tile.ptx_companion_route_reason()
+                if refusal != "": return ProcessingBackendOutcome.Rejected(refusal)
+                if self.profile != ProcessingBackendProfile.CudaStrict:
+                    None
+                else:
+                    if not processing_bindings_match(plan.validated.binding, self.binding):
+                        return ProcessingBackendOutcome.Rejected("processing-plan-binding-mismatch")
+                    if processing_tile_row_reduction_has_output(ir) and
+                        not _matches_device(plan, self.device_owner, self.tile.session.ctx, self.tile.session.generation):
+                        return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+                    match processing_tile_row_reduction_pack_words(ir):
+                        case Ok(packet): Some(packet)
+                        case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+            case _: None
+        val empty_tile_rows = match tile_rows_packet:
+            case Some(packet): packet.layout.output_words == 0
+            case None: false
+        val hybrid_tile_rows = match plan.validated.operation:
+            case ProcessingCpuOperation.TileRowReduction(_): self.profile == ProcessingBackendProfile.CudaHybrid
+            case _: false
+        val tile_prefix_packet: ProcessingTileRowPrefixWordPacket? = if self.profile == ProcessingBackendProfile.CudaStrict:
+            match plan.validated.operation:
+                case ProcessingCpuOperation.TileRowPrefix(ir):
+                    if plan.tile_row_prefix_kind.is_none() or plan.tile_row_prefix_kind.unwrap() != ir.kind:
+                        return ProcessingBackendOutcome.Rejected("processing-tile-row-prefix-kind-mismatch")
+                    val refusal = self.tile.ptx_companion_route_reason()
+                    if refusal != "": return ProcessingBackendOutcome.Rejected(refusal)
+                    if not processing_bindings_match(plan.validated.binding, self.binding):
+                        return ProcessingBackendOutcome.Rejected("processing-plan-binding-mismatch")
+                    if processing_tile_row_prefix_has_output(ir) and
+                        not _matches_device(plan, self.device_owner, self.tile.session.ctx, self.tile.session.generation):
+                        return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+                    match processing_tile_row_prefix_pack_words(ir):
+                        case Ok(packet): Some(packet)
+                        case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+                case _: None
+        else:
+            None
+        val empty_tile_prefix = match tile_prefix_packet:
+            case Some(packet): packet.layout.output_words == 0
+            case None: false
+        val hybrid_prefix = match plan.validated.operation:
+            case ProcessingCpuOperation.TileRowPrefix(_): self.profile == ProcessingBackendProfile.CudaHybrid
+            case _: false
+        val tile_provider_fallback = match plan.validated.operation:
+            case ProcessingCpuOperation.TileGemm(ir):
+                plan.tile_provider_fallback and processing_tile_gemm_has_output(ir)
+            case _: false
+        if self.profile == ProcessingBackendProfile.CpuReference or self.route.group == PROCESSING_GROUP_CPU_REFERENCE or
+                empty_scan or hybrid_host_operation or empty_tile_prefix or
+                hybrid_prefix or empty_selection_tile or empty_two_slot or empty_group_window or empty_rank or
+                empty_tile_rows or hybrid_tile_rows or empty_summary or tile_provider_fallback:
+            val no_work = match plan.validated.operation:
+                case ProcessingCpuOperation.ReduceU32(_): empty_summary
+                case ProcessingCpuOperation.SelectionTile(ir): not processing_selection_tile_has_source(ir)
+                case ProcessingCpuOperation.SelectionTilePresenceV2(ir): ir.keys.values.len() == 0
+                case ProcessingCpuOperation.TileGemm(ir): not processing_tile_gemm_has_output(ir)
+                case ProcessingCpuOperation.TileGemmTwoSlot(ir): not processing_tile_gemm_has_output(ir)
+                case ProcessingCpuOperation.TileGemmTwoSlotStore(ir): not processing_tile_gemm_has_output(ir.gemm)
+                case ProcessingCpuOperation.TileStore(ir): not processing_tile_store_has_output(ir)
+                case ProcessingCpuOperation.TileRowReduction(ir): not processing_tile_row_reduction_has_output(ir)
+                case ProcessingCpuOperation.TileRowPrefix(ir): not processing_tile_row_prefix_has_output(ir)
+                case _: empty_scan or empty_group_window or empty_rank
+            val origin = if no_work: ProcessingBackendOrigin.NoWork
+                else if tile_provider_fallback: ProcessingBackendOrigin.CudaThenHost
+                else: ProcessingBackendOrigin.Host
+            return match processing_submit_cpu(plan.validated, self.binding, slot_index, slot):
+                case Ok(result):
+                    val bytes: u64? = match plan.validated.operation:
+                        case ProcessingCpuOperation.TileRowReduction(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.TileRowPrefix(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.SelectionTile(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.SelectionTilePresenceV2(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.GroupU32Count(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.WindowU32Sum(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.JoinU32(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.DistinctU32(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.SortU32(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.TopKU32(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.ReduceU32(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.TileGemmTwoSlot(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.TileGemmTwoSlotStore(_):
+                            Some(0u64)
+                        case ProcessingCpuOperation.TileStore(_):
+                            Some(0u64)
+                        case _: None
+                    ProcessingBackendOutcome.Completed(ProcessingBackendCompleted(
+                        slot: result.slot, completion: result.completion, output: result.output,
+                        profile: self.profile, origin: origin, device_identity: 0, device_readback_bytes: bytes))
+                case Err(reason): ProcessingBackendOutcome.Rejected(reason)
+        match plan.validated.operation:
+            case ProcessingCpuOperation.TileGemm(ir):
+                if processing_tile_gemm_has_output(ir):
+                    match self.tile_gate.select_for_route(self.route):
+                        case Err(refusal):
+                            return ProcessingBackendOutcome.Rejected(refusal)
+                        case Ok(sel):
+                            if sel.host_fallback:
+                                return ProcessingBackendOutcome.Rejected(
+                                    "SPL-PROVIDER-ABI-001: provider-revoked: " + TILE_CUDA_NATIVE_PROVIDER_GROUP + ": revoked-before-execute")
+                            if plan.tile_provider_receipt_id != "" and sel.receipt.receipt_identity != plan.tile_provider_receipt_id:
+                                return ProcessingBackendOutcome.Rejected(
+                                    "SPL-PROVIDER-ABI-001: provider-receipt-mismatch: " + TILE_CUDA_NATIVE_PROVIDER_GROUP + ": " + sel.receipt.receipt_identity)
+                    if not _matches_device(plan, self.device_owner, self.tile.session.ctx, self.tile.session.generation):
+                        return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+                    if not self.tile.matches_aot_preparation(ir, plan.tile_aot_preparation_epoch):
+                        return ProcessingBackendOutcome.Rejected("tile-aot-executor-preparation-changed")
+            case _: pass
+        val cpu_only_reason = _cuda_tile_cpu_only_reason(plan.validated.operation, self.profile)
+        if cpu_only_reason != "":
+            return ProcessingBackendOutcome.Rejected(cpu_only_reason)
+        val distinct_group: ProcessingDbGroupU32CountIr? = match plan.validated.operation:
+            case ProcessingCpuOperation.DistinctU32(ir):
+                match processing_cuda_group_u32_layout(ir.keys.values.len(), ir.max_rows):
+                    case Err(reason): return ProcessingBackendOutcome.Rejected(_cuda_distinct_error(reason))
+                    case Ok(_): pass
+                match processing_db_group_u32_freeze_and_preflight(processing_db_distinct_u32_group_request(ir)):
+                    case Ok(frozen): Some(frozen)
+                    case Err(reason): return ProcessingBackendOutcome.Rejected(_cuda_distinct_error(reason))
+            case _: None
+        val begun = sosix_operation_begin(slot_index, slot, 0)
+        if not begun.accepted:
+            return ProcessingBackendOutcome.Rejected(begun.reason)
+        # Unknown acceptance bypasses the terminal receipt copy. Adopt an owned
+        # ticket before any device submission can retain it.
+        val ticket = processing_ticket_snapshot(ProcessingTicket(binding: plan.validated.binding,
+            operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE))
+        match processing_observe_owned_slot(ticket, self.binding, slot_index, begun.slot, true):
+            case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+            case Ok(_): pass
+        match plan.validated.operation:
+            case ProcessingCpuOperation.FilterU32(ir):
+                if not _matches_device(plan, self.device_owner, self.scan.session.ctx, self.scan.session.generation):
+                    return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
+                val strict = self.profile == ProcessingBackendProfile.CudaStrict
+                val result = if strict: self.scan.execute_strict_rows(ir) else: self.scan.execute(ir)
+                if not result.submitted:
+                    return ProcessingBackendOutcome.Rejected(result.reason)
+                if result.completion_unknown:
+                    return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                        slot: begun.slot, ticket: ticket, reason: result.reason))
+                val output = ProcessingCpuOutput.FilterU32(result.row_ids)
+                val length = result.row_ids.len().to_u64() * 8u64
+                val origin = if strict: ProcessingBackendOrigin.Cuda else: ProcessingBackendOrigin.CudaThenHost
+                val readback = if strict and result.completed: Some(result.device_readback_bytes) else: None
+                _finish_backend(ticket, self.profile, begun.slot, result.completed,
+                    result.reason, length, output, origin, result.device_identity, readback)
+            case ProcessingCpuOperation.TileGemm(ir):
+                val result = processing_tile_gemm_execute_cuda_with_executor(self.tile, ir)
+                if not result.submitted and not result.completed:
+                    return ProcessingBackendOutcome.Rejected(result.reason)
+                if result.completion_unknown:
+                    return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                        slot: begun.slot, ticket: ticket, reason: result.reason))
+                val output = ProcessingCpuOutput.TileGemm(ProcessingTileGemmResult(
+                    valid: result.completed, reason: result.reason,
+                    rows: ir.left.rows, cols: ir.right.cols, values: result.values))
+                val length = result.values.len().to_u64() * 4u64
+                val origin = if result.device_origin: ProcessingBackendOrigin.Cuda else: ProcessingBackendOrigin.NoWork
+                val known_readback = result.completed and (result.device_origin or self.tile.required_aot.is_some())
+                _finish_backend(ticket, self.profile, begun.slot, result.completed,
+                    result.reason, length, output, origin, result.device_identity,
+                    if known_readback: Some(result.device_readback_bytes) else: None)
+            case ProcessingCpuOperation.TileRowReduction(ir):
+                val packet = tile_rows_packet.unwrap()
+                match processing_tile_row_reduction_execute_cuda(self.tile, ir, packet):
+                    case ProcessingCudaTileRowsOutcome.Rejected(reason):
+                        ProcessingBackendOutcome.Rejected(reason)
+                    case ProcessingCudaTileRowsOutcome.Unknown(reason):
+                        ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                            slot: begun.slot, ticket: ticket, reason: reason))
+                    case ProcessingCudaTileRowsOutcome.Failed(reason):
+                        val placeholder = ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Maximum([]))
+                        _finish_backend(ticket, self.profile, begun.slot, false, reason, 0u64,
+                            placeholder, ProcessingBackendOrigin.Cuda, 0, None)
+                    case ProcessingCudaTileRowsOutcome.Completed(result):
+                        val output = ProcessingCpuOutput.TileRowReduction(result.output)
+                        val logical_bytes = packet.layout.output_words.to_u64() * 12u64
+                        _finish_backend(ticket, self.profile, begun.slot, true, "ok", logical_bytes,
+                            output, ProcessingBackendOrigin.Cuda, result.device_identity, Some(result.readback_bytes))
+            case ProcessingCpuOperation.TileRowPrefix(ir):
+                val packet = tile_prefix_packet.unwrap()
+                match processing_tile_row_prefix_execute_cuda(self.tile, ir, packet):
+                    case ProcessingCudaTilePrefixOutcome.Rejected(reason):
+                        ProcessingBackendOutcome.Rejected(reason)
+                    case ProcessingCudaTilePrefixOutcome.Unknown(reason):
+                        ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                            slot: begun.slot, ticket: ticket, reason: reason))
+                    case ProcessingCudaTilePrefixOutcome.Failed(reason):
+                        val placeholder = ProcessingCpuOutput.TileRowPrefix(
+                            ProcessingTileF32RowPrefix(geometry: ir.tile.validity, values: []))
+                        _finish_backend(ticket, self.profile, begun.slot, false, reason, 0u64,
+                            placeholder, ProcessingBackendOrigin.Cuda, 0, None)
+                    case ProcessingCudaTilePrefixOutcome.Completed(result):
+                        val output = ProcessingCpuOutput.TileRowPrefix(result.output)
+                        _finish_backend(ticket, self.profile, begun.slot, true, "ok", packet.layout.logical_bytes,
+                            output, ProcessingBackendOrigin.Cuda, result.device_identity, Some(result.readback_bytes))
+            case ProcessingCpuOperation.JoinU32(_):
+                val join = frozen_join.unwrap()
+                if _cuda_join_no_work(join):
+                    return _finish_backend(ticket, self.profile, begun.slot, true, "ok", 0u64,
+                        ProcessingCpuOutput.JoinU32([]), ProcessingBackendOrigin.NoWork, 0, Some(0u64))
+                val layout = match processing_cuda_join_dispatch(join):
+                    case Ok(value): value
+                    case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+                val result = self.scan.execute_join_frozen(join, layout)
+                if not result.submitted:
+                    return ProcessingBackendOutcome.Rejected(result.reason)
+                if result.completion_unknown:
+                    return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                        slot: begun.slot, ticket: ticket, reason: result.reason))
+                _finish_backend(ticket, self.profile, begun.slot, result.completed, result.reason,
+                    result.pairs.len().to_u64() * 16u64, ProcessingCpuOutput.JoinU32(result.pairs),
+                    ProcessingBackendOrigin.Cuda, result.device_identity, Some(result.device_readback_bytes))
+            case ProcessingCpuOperation.SortU32(_) | ProcessingCpuOperation.TopKU32(_):
+                val rank = ranked.unwrap()
+                val result = self.scan.execute_rank_frozen(rank.keys, rank.layout)
+                if not result.submitted:
+                    return ProcessingBackendOutcome.Rejected(result.reason)
+                if result.completion_unknown:
+                    return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                        slot: begun.slot, ticket: ticket, reason: result.reason))
+                val output = if rank.top_k:
+                    ProcessingCpuOutput.TopKU32(result.row_ids)
+                else:
+                    ProcessingCpuOutput.SortU32(result.row_ids)
+                val logical_bytes = result.row_ids.len().to_u64() * 8u64
+                _finish_backend(ticket, self.profile, begun.slot, result.completed, result.reason, logical_bytes, output,
+                    ProcessingBackendOrigin.Cuda, result.device_identity, Some(result.device_readback_bytes))
+            case ProcessingCpuOperation.ReduceU32(ir):
+                val native = self.scan.execute_reduce_frozen(ir)
+                if native.completion_unknown:
+                    return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                        slot: begun.slot, ticket: ticket, reason: native.result.unwrap_err()))
+                match native.result:
+                    case Err(reason):
+                        if not native.submitted: return ProcessingBackendOutcome.Rejected(reason)
+                        _finish_backend(ticket, self.profile, begun.slot, false, reason, 0u64,
+                            ProcessingCpuOutput.Legacy([]), ProcessingBackendOrigin.Cuda, native.device_identity)
+                    case Ok(summary):
+                        _finish_backend(ticket, self.profile, begun.slot, true, "ok",
+                            PROCESSING_DB_REDUCE_U32_LOGICAL_BYTES, ProcessingCpuOutput.ReduceU32(summary),
+                            ProcessingBackendOrigin.Cuda, native.device_identity, Some(native.device_readback_bytes))
+            case ProcessingCpuOperation.GroupU32Count(ir):
+                self._execute_group_cuda(ir, ticket, begun.slot, false)
+            case ProcessingCpuOperation.DistinctU32(_):
+                self._execute_group_cuda(distinct_group.unwrap(), ticket, begun.slot, true)
+            case ProcessingCpuOperation.WindowU32Sum(ir):
+                val result = self.scan.execute_window(ir)
+                if not result.submitted:
+                    return ProcessingBackendOutcome.Rejected(result.reason)
+                if result.completion_unknown:
+                    return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                        slot: begun.slot, ticket: ticket, reason: result.reason))
+                val logical_bytes = result.rows.len().to_u64() * 16u64
+                _finish_backend(ticket, self.profile, begun.slot, result.completed, result.reason, logical_bytes,
+                    ProcessingCpuOutput.WindowU32Sum(result.rows), ProcessingBackendOrigin.Cuda, result.device_identity,
+                    Some(result.device_readback_bytes))
+            case ProcessingCpuOperation.SelectionTile(ir):
+                match plan.selection_tile_resident:
+                    case Some(witness): self._execute_resident_selection_tile(ir, witness, ticket, begun.slot)
+                    case None: self._execute_selection_tile(ir, ticket, begun.slot)
+            case ProcessingCpuOperation.SelectionTilePresenceV2(ir):
+                match plan.selection_tile_resident:
+                    case Some(witness): self._execute_resident_selection_tile_presence_v2(ir, witness, ticket, begun.slot)
+                    case None: self._execute_selection_tile_presence_v2(ir, ticket, begun.slot)
+            case ProcessingCpuOperation.TileGemmTwoSlot(_) | ProcessingCpuOperation.TileGemmTwoSlotStore(_):
+                self._execute_two_slot_tile(plan.validated.operation, staged.unwrap(),
+                    plan.tile_two_slot_program.unwrap(), ticket, begun.slot)
+            case _:
+                ProcessingBackendOutcome.Rejected("processing-cuda-operation-unsupported")
+
+    me _execute_group_cuda(ir: ProcessingDbGroupU32CountIr, ticket: ProcessingTicket,
+            slot: SosixOperationSlot, distinct: bool) -> ProcessingBackendOutcome:
+        val result = self.scan.execute_group_frozen(ir)
+        val reason = if distinct: _cuda_distinct_error(result.reason) else: result.reason
+        if not result.submitted:
+            return ProcessingBackendOutcome.Rejected(reason)
+        if result.completion_unknown:
+            return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(slot: slot, ticket: ticket, reason: reason))
+        val output = if distinct: ProcessingCpuOutput.DistinctU32(processing_db_distinct_u32_group_rows(result.groups))
+            else: ProcessingCpuOutput.GroupU32Count(result.groups)
+        val width = if distinct: 8u64 else: 28u64
+        _finish_backend(ticket, self.profile, slot, result.completed, reason, result.groups.len().to_u64() * width,
+            output, ProcessingBackendOrigin.Cuda, result.device_identity, Some(result.device_readback_bytes))
+
+    me _execute_two_slot_tile(operation: ProcessingCpuOperation, ir: ProcessingTileGemmIr,
+            program: ProcessingTileTwoSlotProgram, ticket: ProcessingTicket, slot: SosixOperationSlot) -> ProcessingBackendOutcome:
+        val result = processing_tile_gemm_two_slot_execute_cuda(self.tile, ir, program)
+        if not result.submitted:
+            return ProcessingBackendOutcome.Rejected(result.reason)
+        if result.completion_unknown:
+            return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(slot: slot, ticket: ticket, reason: result.reason))
+        val dense = ProcessingCpuOutput.TileGemm(ProcessingTileGemmResult(valid: result.completed, reason: result.reason,
+            rows: ir.left.rows, cols: ir.right.cols, values: result.values))
+        if not result.completed:
+            return _finish_backend(ticket, self.profile, slot, false, result.reason, 0u64,
+                dense, ProcessingBackendOrigin.Cuda, result.device_identity, None)
+        val output = match operation:
+            case ProcessingCpuOperation.TileGemmTwoSlotStore(request):
+                val fragment = ProcessingTileF32Accumulator(rows: ir.left.rows, cols: ir.right.cols, values: result.values)
+                match processing_tile_store_cpu_execute(ProcessingTileStoreIr(destination: request.destination,
+                        fragment: fragment, region: request.region)):
+                    case Ok(stored): ProcessingCpuOutput.TileStore(stored)
+                    case Err(reason):
+                        return _finish_backend(ticket, self.profile, slot, false, reason, 0u64,
+                            dense, ProcessingBackendOrigin.Cuda, result.device_identity, None)
+            case _: dense
+        val logical_bytes = result.values.len().to_u64() * 4u64
+        _finish_backend(ticket, self.profile, slot, true, "ok", logical_bytes, output,
+            ProcessingBackendOrigin.Cuda, result.device_identity, Some(result.device_readback_bytes))
+
+fn _matches_device(plan: PreparedProcessingPlan, owner: i64, context: i64, generation: i64) -> bool:
+    (owner != 0 and plan.device_owner == owner and context != 0 and
+        plan.device_context == context and plan.device_generation == generation)
+
+fn _finish_backend(ticket: ProcessingTicket, profile: ProcessingBackendProfile,
+        slot: SosixOperationSlot, completed: bool, reason: text,
+        length: u64, output: ProcessingCpuOutput, origin: ProcessingBackendOrigin,
+        device_identity: i64, device_readback_bytes: u64? = None,
+        selection_tile_transfers: ProcessingSelectionTileTransfers? = None) -> ProcessingBackendOutcome:
+    val status = if completed: 0i32 else: -5i32
+    val finished = sosix_operation_complete(slot, ticket.operation, status, length, length)
+    if not finished.accepted:
+        return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+            slot: slot, ticket: ticket, reason: finished.reason))
+    val observed = processing_observe_owned_slot(
+        ticket, ticket.binding, ticket.operation.slot, finished.slot, true)
+    match observed:
+        case Ok(ProcessingObservation.Terminal(completion)):
+            val released = sosix_operation_release(finished.slot, ticket.operation)
+            if not completed:
+                return ProcessingBackendOutcome.Failed(ProcessingBackendFailed(
+                    slot: released.slot, completion: completion, reason: reason))
+            ProcessingBackendOutcome.Completed(ProcessingBackendCompleted(
+                slot: released.slot, completion: completion, output: output,
+                profile: profile, origin: origin, device_identity: device_identity, device_readback_bytes: device_readback_bytes,
+                selection_tile_transfers: selection_tile_transfers))
+        case _:
+            ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                slot: finished.slot, ticket: ticket, reason: "processing-terminal-observation-failed"))
+
+export use std.common.processing.backend_profile.{ProcessingBackendProfile, processing_backend_uses_vulkan_ring}
+export ProcessingBackendOrigin, ProcessingBackendCompleted, ProcessingBackendFailed
+export ProcessingBackendUnknown, ProcessingBackendOutcome, PreparedProcessingPlan
+export PreparedProcessingExecutor

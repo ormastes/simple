@@ -1,0 +1,663 @@
+# @cover src/lib/common/exec_contract/jir_inline.spl
+# @cover src/lib/nogc_sync_mut/js/engine/js_jir_lower.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/simple_script_jir_lower.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/simple_script_ast_eval.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_string_methods.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval.spl
+# @cover src/compiler/10.frontend/core/interpreter/eval_state.spl
+# @cover src/compiler/10.frontend/core/interpreter/eval.spl
+# @cover src/compiler/10.frontend/core/interpreter/eval_calls.spl
+# @cover src/compiler/10.frontend/core/interpreter/eval_stmts.spl
+# @cover src/compiler/10.frontend/core/interpreter/_EvalOps/call_method_eval.spl
+
+"""
+# JIR Cross-Function Inline, Post-Call Trap & Per-Iteration Fuel Specification
+
+Verifies:
+1. Bounded JIR cross-function inlining (`jir_inline_module`, `jir_inline_module_with_tags`)
+   including depth <= 2 limit, cycle/self-recursion rejection, >8 inst / >6 param bounds,
+   DIV/REM trap rejection, host-call effect safety & empty-imports rejection, `JIR_TYPE_UNIT`,
+   `JIR_OP_SELECT`, arg-aliasing safety, jump-trampoline blocks, `JirLimits` headroom, and
+   tracked invalidation tags.
+2. Core interpreter unified post-call trap check (`eval_post_call_trap_active`) aborting
+   argument evaluation, `mut` arg writeback, assignments, and `defer` error preservation.
+3. Core interpreter per-iteration fuelled sandbox (`interp_set_fuel_budget`,
+   `interp_charge_fuel_step`, `interp_clear_fuel_budget`) trapping on statement & expression
+   `while` / `for` loops, `eval_range`, and leaf-inlined/fallback calls.
+4. JS and SimpleScript cross-function JIR inline & budget/trap enforcement.
+"""
+
+use std.spec.*
+use std.common.exec_contract.jir_v1.{
+    JirModule, JirFunction, JirBlock, JirInst, JirSignature, JirImport, JirLimits,
+    jir_limits_hard, jir_validate_with_imports, jir_import,
+    jir_const_i64, jir_copy, jir_op, jir_select, jir_call, jir_host_call,
+    jir_ret, jir_ret_unit, jir_jump, jir_trap,
+    JIR_VERSION,
+    JIR_TYPE_I64, JIR_TYPE_BOOL, JIR_TYPE_UNIT,
+    JIR_OP_ADD, JIR_OP_LT_S, JIR_OP_DIV_S, JIR_OP_CALL, JIR_OP_HOST_CALL
+}
+use std.common.exec_contract.jir_inline.{
+    JIR_INLINE_MAX_INSTS, JIR_INLINE_MAX_PARAMS, JIR_INLINE_MAX_DEPTH,
+    jir_inline_module, jir_inline_module_with_tags
+}
+use compiler.core.ast.{ast_reset, decl_fn, decl_set_param_muts, arm_new}
+use compiler.core.ast_expr.{
+    expr_int_lit, expr_bool_lit, expr_ident, expr_binary, expr_call, expr_range,
+    expr_while_expr, expr_for_expr, expr_block
+}
+use compiler.core.ast_stmt.{
+    stmt_var_decl, stmt_assign_stmt, stmt_return_stmt, stmt_while_stmt, stmt_for_stmt,
+    stmt_defer_stmt, stmt_match_stmt
+}
+use compiler.core.tokens.{TOK_PLUS}
+use compiler.core.interpreter.env.{env_lookup}
+use compiler.core.interpreter.value.{val_get_int}
+use compiler.core.interpreter.eval_state.{
+    EVAL_MAX_CALL_DEPTH,
+    eval_depth_overflow, eval_fuel_enabled, eval_fuel_exhausted, eval_runtime_trap,
+    eval_post_call_trap_active, interp_set_runtime_trap,
+    interp_set_fuel_budget, interp_clear_fuel_budget,
+    interp_fuel_remaining_get, interp_charge_fuel_step
+}
+use compiler.core.interpreter.eval.{eval_expr, eval_get_error, eval_has_error, eval_reset}
+use compiler.core.interpreter.eval_decls.{eval_init}
+use compiler.core.interpreter.eval_calls.{eval_call_cache_reset}
+use compiler.core.interpreter.eval_stmts.{eval_stmt}
+use compiler.core.interpreter.eval_tables.{func_table_register}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+fn _sig_1_i64() -> JirSignature:
+    JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_I64)
+
+fn _sig_2_i64() -> JirSignature:
+    JirSignature(params: [JIR_TYPE_I64, JIR_TYPE_I64], result: JIR_TYPE_I64)
+
+fn _sig_unit_1_i64() -> JirSignature:
+    JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_UNIT)
+
+fn _sig_7_i64() -> JirSignature:
+    JirSignature(
+        params: [
+            JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_I64,
+            JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_I64
+        ],
+        result: JIR_TYPE_I64
+    )
+
+fn _mk_jir_mod(sigs: [JirSignature], fns: [JirFunction]) -> JirModule:
+    JirModule(
+        language: 4,
+        semantic_version: JIR_VERSION,
+        target_id: 5,
+        host_abi_id: 1,
+        signatures: sigs,
+        functions: fns
+    )
+
+fn _mk_add_one_fn(sig_idx: i64, delta: i64) -> JirFunction:
+    # r0 = arg0, r1 = const delta, r2 = r0 + r1; ret r2
+    JirFunction(
+        signature: sig_idx,
+        locals: [JIR_TYPE_I64, JIR_TYPE_I64],
+        blocks: [
+            JirBlock(
+                insts: [jir_const_i64(1, delta), jir_op(JIR_OP_ADD, 2, 0, 1)],
+                term: jir_ret(2)
+            )
+        ],
+        entry_counter: false
+    )
+
+fn _mk_call_fn(sig_idx: i64, callee_idx: i64) -> JirFunction:
+    # r0 = arg0, r1 = call callee_idx(r0); ret r1
+    JirFunction(
+        signature: sig_idx,
+        locals: [JIR_TYPE_I64],
+        blocks: [
+            JirBlock(
+                insts: [jir_call(1, callee_idx, [0])],
+                term: jir_ret(1)
+            )
+        ],
+        entry_counter: false
+    )
+
+fn _has_op(blk: JirBlock, op: i64) -> bool:
+    for inst in blk.insts:
+        if inst.op == op:
+            return true
+    false
+
+describe "JIR cross-function inlining":
+    it "inlines a single-block leaf callee, records tag, and validates":
+        val mod = _mk_jir_mod(
+            [_sig_1_i64()],
+            [_mk_call_fn(0, 1), _mk_add_one_fn(0, 7)]
+        )
+        val res = jir_inline_module_with_tags(mod, [], [101, 202])
+        expect(res.inlined_count).to_equal(1)
+        expect(res.inlined_callee_indices.len()).to_equal(1)
+        expect(res.inlined_callee_indices[0]).to_equal(1)
+        expect(res.inlined_callee_tags[0]).to_equal(202)
+        expect(_has_op(res.module.functions[0].blocks[0], JIR_OP_CALL)).to_equal(false)
+        expect(jir_validate_with_imports(res.module, [], jir_limits_hard())).to_equal(0)
+
+    it "enforces max inline depth 2 on a 4-function chain":
+        # f0 -> f1 -> f2 -> f3 (leaf): f0 inlines f1 (depth 1) and f2 (depth 2),
+        # leaving call to f3 (at depth 3) intact in f0.
+        val mod = _mk_jir_mod(
+            [_sig_1_i64()],
+            [_mk_call_fn(0, 1), _mk_call_fn(0, 2), _mk_call_fn(0, 3), _mk_add_one_fn(0, 3)]
+        )
+        expect(JIR_INLINE_MAX_DEPTH).to_equal(2)
+        val res = jir_inline_module_with_tags(mod, [], [10, 20, 30, 40])
+        expect(res.inlined_count).to_equal(5)
+        var remaining_calls = 0
+        var last_callee = -1
+        for inst in res.module.functions[0].blocks[0].insts:
+            if inst.op == JIR_OP_CALL:
+                remaining_calls = remaining_calls + 1
+                last_callee = inst.a
+        expect(remaining_calls).to_equal(1)
+        expect(last_callee).to_equal(3)
+        expect(jir_validate_with_imports(res.module, [], jir_limits_hard())).to_equal(0)
+
+    it "rejects self-recursive and mutually recursive callees":
+        val self_rec = _mk_call_fn(0, 1)
+        val mod_self = _mk_jir_mod([_sig_1_i64()], [_mk_call_fn(0, 1), self_rec])
+        val res_self = jir_inline_module(mod_self)
+        # f0 inlines f1 once (body of f1 calls f1 -> blocked as self-recursive)
+        expect(res_self.inlined_count).to_equal(1)
+        expect(_has_op(res_self.module.functions[0].blocks[0], JIR_OP_CALL)).to_equal(true)
+        expect(_has_op(res_self.module.functions[1].blocks[0], JIR_OP_CALL)).to_equal(true)
+        expect(jir_validate_with_imports(res_self.module, [], jir_limits_hard())).to_equal(0)
+
+        val mod_cycle = _mk_jir_mod([_sig_1_i64()], [_mk_call_fn(0, 1), _mk_call_fn(0, 0)])
+        val res_cycle = jir_inline_module(mod_cycle)
+        expect(res_cycle.inlined_count).to_equal(2)
+        expect(_has_op(res_cycle.module.functions[0].blocks[0], JIR_OP_CALL)).to_equal(true)
+        expect(jir_validate_with_imports(res_cycle.module, [], jir_limits_hard())).to_equal(0)
+
+    it "rejects callees exceeding inst limit, param limit, DIV trap, or untracked tag":
+        var many_insts: [JirInst] = [jir_const_i64(1, 1)]
+        var k = 0
+        while k < 8:
+            many_insts.push(jir_op(JIR_OP_ADD, 2, 0, 1))
+            k = k + 1
+        val big_callee = JirFunction(
+            signature: 0,
+            locals: [JIR_TYPE_I64, JIR_TYPE_I64],
+            blocks: [JirBlock(insts: many_insts, term: jir_ret(2))],
+            entry_counter: false
+        )
+        val mod_big = _mk_jir_mod([_sig_1_i64()], [_mk_call_fn(0, 1), big_callee])
+        expect(JIR_INLINE_MAX_INSTS).to_equal(8)
+        expect(jir_inline_module(mod_big).inlined_count).to_equal(0)
+
+        val seven_caller = JirFunction(
+            signature: 0,
+            locals: [JIR_TYPE_I64],
+            blocks: [
+                JirBlock(
+                    insts: [jir_call(1, 1, [0, 0, 0, 0, 0, 0, 0])],
+                    term: jir_ret(1)
+                )
+            ],
+            entry_counter: false
+        )
+        val seven_callee = JirFunction(
+            signature: 1,
+            locals: [],
+            blocks: [JirBlock(insts: [], term: jir_ret(0))],
+            entry_counter: false
+        )
+        val mod_params = _mk_jir_mod([_sig_1_i64(), _sig_7_i64()], [seven_caller, seven_callee])
+        expect(JIR_INLINE_MAX_PARAMS).to_equal(6)
+        expect(jir_inline_module(mod_params).inlined_count).to_equal(0)
+
+        val div_callee = JirFunction(
+            signature: 0,
+            locals: [JIR_TYPE_I64, JIR_TYPE_I64],
+            blocks: [
+                JirBlock(
+                    insts: [jir_const_i64(1, 2), jir_op(JIR_OP_DIV_S, 2, 0, 1)],
+                    term: jir_ret(2)
+                )
+            ],
+            entry_counter: false
+        )
+        val mod_div = _mk_jir_mod([_sig_1_i64()], [_mk_call_fn(0, 1), div_callee])
+        expect(jir_inline_module(mod_div).inlined_count).to_equal(0)
+
+        val mod_tag = _mk_jir_mod([_sig_1_i64()], [_mk_call_fn(0, 1), _mk_add_one_fn(0, 5)])
+        expect(jir_inline_module_with_tags(mod_tag, [], [1, 0]).inlined_count).to_equal(0)
+
+    it "inlines safe host calls and rejects empty imports or unsafe host effects":
+        val safe_callee = JirFunction(
+            signature: 0,
+            locals: [JIR_TYPE_I64],
+            blocks: [JirBlock(insts: [jir_host_call(1, 0, [0])], term: jir_ret(1))],
+            entry_counter: false
+        )
+        val mod_safe = _mk_jir_mod([_sig_1_i64()], [_mk_call_fn(0, 1), safe_callee])
+        val safe_imports = [jir_import(1, 0, 0)]
+        val res_safe = jir_inline_module_with_tags(mod_safe, safe_imports, [11, 22])
+        expect(res_safe.inlined_count).to_equal(1)
+        expect(_has_op(res_safe.module.functions[0].blocks[0], JIR_OP_HOST_CALL)).to_equal(true)
+        expect(jir_validate_with_imports(res_safe.module, safe_imports, jir_limits_hard())).to_equal(0)
+
+        # Empty imports must fail closed even when callee has JIR_OP_HOST_CALL
+        val mod_empty_imp = _mk_jir_mod([_sig_1_i64()], [_mk_call_fn(0, 1), safe_callee])
+        expect(jir_inline_module_with_tags(mod_empty_imp, [], [11, 22]).inlined_count).to_equal(0)
+
+        # effects 0x02 (MAY_TRAP) and 0x20 (INVALIDATES_ASSUMPTIONS) must be rejected
+        val mod_trap_host = _mk_jir_mod([_sig_1_i64()], [_mk_call_fn(0, 1), safe_callee])
+        expect(jir_inline_module_with_tags(mod_trap_host, [jir_import(1, 0, 0x02)], [11, 22]).inlined_count).to_equal(0)
+        expect(jir_inline_module_with_tags(mod_trap_host, [jir_import(1, 0, 0x20)], [11, 22]).inlined_count).to_equal(0)
+
+    it "handles JIR_TYPE_UNIT, JIR_OP_SELECT, aliasing dst == arg, jump trampolines, and limits":
+        # Unit callee (dst = -1, jir_ret_unit)
+        val unit_caller = JirFunction(
+            signature: 0,
+            locals: [],
+            blocks: [JirBlock(insts: [jir_call(-1, 1, [0])], term: jir_ret_unit())],
+            entry_counter: false
+        )
+        val unit_callee = JirFunction(
+            signature: 0,
+            locals: [JIR_TYPE_I64],
+            blocks: [JirBlock(insts: [jir_const_i64(1, 1)], term: jir_ret_unit())],
+            entry_counter: false
+        )
+        val res_unit = jir_inline_module(_mk_jir_mod([_sig_unit_1_i64()], [unit_caller, unit_callee]))
+        expect(res_unit.inlined_count).to_equal(1)
+        expect(_has_op(res_unit.module.functions[0].blocks[0], JIR_OP_CALL)).to_equal(false)
+        expect(jir_validate_with_imports(res_unit.module, [], jir_limits_hard())).to_equal(0)
+
+        # JIR_OP_SELECT + arg aliasing (dst == r0, args == [0, 0]) + trampoline jump->ret
+        val alias_caller = JirFunction(
+            signature: 0,
+            locals: [],
+            blocks: [JirBlock(insts: [jir_call(0, 1, [0, 0])], term: jir_ret(0))],
+            entry_counter: false
+        )
+        val select_trampoline_callee = JirFunction(
+            signature: 1,
+            locals: [JIR_TYPE_BOOL, JIR_TYPE_I64],
+            blocks: [
+                JirBlock(insts: [], term: jir_jump(2)),
+                JirBlock(insts: [], term: jir_trap(10)),
+                JirBlock(
+                    insts: [
+                        jir_op(JIR_OP_LT_S, 2, 0, 1),
+                        jir_select(3, 2, 0, 1)
+                    ],
+                    term: jir_ret(3)
+                )
+            ],
+            entry_counter: false
+        )
+        val res_sel = jir_inline_module(_mk_jir_mod([_sig_1_i64(), _sig_2_i64()], [alias_caller, select_trampoline_callee]))
+        expect(res_sel.inlined_count).to_equal(1)
+        expect(_has_op(res_sel.module.functions[0].blocks[0], JIR_OP_CALL)).to_equal(false)
+        expect(jir_validate_with_imports(res_sel.module, [], jir_limits_hard())).to_equal(0)
+
+        # JirLimits instruction budget exhaustion stops safely while keeping module valid
+        val leaf8 = JirFunction(
+            signature: 0,
+            locals: [JIR_TYPE_I64, JIR_TYPE_I64],
+            blocks: [
+                JirBlock(
+                    insts: [
+                        jir_const_i64(1, 1),
+                        jir_op(JIR_OP_ADD, 2, 0, 1),
+                        jir_op(JIR_OP_ADD, 2, 2, 1),
+                        jir_op(JIR_OP_ADD, 2, 2, 1),
+                        jir_op(JIR_OP_ADD, 2, 2, 1),
+                        jir_op(JIR_OP_ADD, 2, 2, 1),
+                        jir_op(JIR_OP_ADD, 2, 2, 1),
+                        jir_op(JIR_OP_ADD, 2, 2, 1)
+                    ],
+                    term: jir_ret(2)
+                )
+            ],
+            entry_counter: false
+        )
+        # Caller makes enough calls to saturate max_instructions=65536 if all inlined, wait:
+        # Build a large caller with 8200 calls to leaf8 (8200 * 9 = 73800 > 65536)
+        var caller_insts: [JirInst] = []
+        var ci = 0
+        while ci < 7500:
+            caller_insts.push(jir_call(1, 1, [0]))
+            ci = ci + 1
+        val big_caller = JirFunction(
+            signature: 0,
+            locals: [JIR_TYPE_I64],
+            blocks: [JirBlock(insts: caller_insts, term: jir_ret(1))],
+            entry_counter: false
+        )
+        val res_lim = jir_inline_module(_mk_jir_mod([_sig_1_i64()], [big_caller, leaf8]))
+        expect(res_lim.inlined_count > 0).to_equal(true)
+        expect(res_lim.inlined_count < 7500).to_equal(true)
+        expect(jir_validate_with_imports(res_lim.module, [], jir_limits_hard())).to_equal(0)
+
+describe "Core interpreter post-call trap check":
+    it "unifies runtime traps, fuel exhaustion, and depth overflow":
+        eval_init()
+        expect(eval_post_call_trap_active()).to_equal(false)
+        expect(eval_has_error()).to_equal(false)
+
+        interp_set_runtime_trap("explicit trap")
+        expect(eval_runtime_trap).to_equal(true)
+        expect(eval_post_call_trap_active()).to_equal(true)
+        expect(eval_has_error()).to_equal(true)
+        expect(eval_get_error()).to_equal("explicit trap")
+
+        eval_reset()
+        expect(eval_runtime_trap).to_equal(false)
+        expect(eval_fuel_exhausted).to_equal(false)
+        expect(eval_depth_overflow).to_equal(false)
+        expect(eval_post_call_trap_active()).to_equal(false)
+
+    it "aborts before subsequent arg evaluation and state mutation after callee traps":
+        ast_reset()
+        eval_init()
+        eval_call_cache_reset()
+
+        val gv_stmt = stmt_var_decl("touched", 0, expr_int_lit(0, 0), 0)
+        eval_stmt(gv_stmt)
+
+        val trap_body = [stmt_return_stmt(expr_ident("missing_trap_sym", 0), 0)]
+        val trap_did = decl_fn("trap_fn", [], [], 0, trap_body, 0, [], 0)
+        func_table_register("trap_fn", trap_did)
+
+        val mark_body = [
+            stmt_assign_stmt(expr_ident("touched", 0), expr_int_lit(99, 0), 0),
+            stmt_return_stmt(expr_int_lit(1, 0), 0)
+        ]
+        val mark_did = decl_fn("mark_fn", [], [], 0, mark_body, 0, [], 0)
+        func_table_register("mark_fn", mark_did)
+
+        val pair_body = [stmt_return_stmt(expr_binary(TOK_PLUS, expr_ident("a", 0), expr_ident("b", 0), 0), 0)]
+        val pair_did = decl_fn("pair", ["a", "b"], [0, 0], 0, pair_body, 0, [], 0)
+        func_table_register("pair", pair_did)
+
+        val call_eid = expr_call(
+            expr_ident("pair", 0),
+            [expr_call(expr_ident("trap_fn", 0), [], 0), expr_call(expr_ident("mark_fn", 0), [], 0)],
+            0
+        )
+        val res_vid = eval_expr(call_eid)
+        expect(res_vid).to_equal(-1)
+        expect(eval_post_call_trap_active()).to_equal(true)
+        expect(val_get_int(env_lookup("touched"))).to_equal(0)
+
+    it "aborts match statement immediately when pattern evaluation traps":
+        ast_reset()
+        eval_init()
+        eval_call_cache_reset()
+
+        val pat_expr = expr_binary(TOK_PLUS, expr_int_lit(1, 0), expr_ident("missing_match_pat_sym", 0), 0)
+        val arm = arm_new(pat_expr, -1, [stmt_return_stmt(expr_int_lit(1, 0), 0)])
+        val m_stmt = stmt_match_stmt(expr_int_lit(7, 0), [arm], 0)
+        val m_res = eval_stmt(m_stmt)
+        expect(m_res).to_equal(-1)
+        expect(eval_post_call_trap_active()).to_equal(true)
+        expect(eval_has_error()).to_equal(true)
+
+    it "aborts mut parameter writeback when callee traps":
+        ast_reset()
+        eval_init()
+        eval_call_cache_reset()
+
+        eval_stmt(stmt_var_decl("mut_arg", 0, expr_int_lit(1, 0), 0))
+        val mut_trap_body = [
+            stmt_assign_stmt(expr_ident("x", 0), expr_int_lit(99, 0), 0),
+            stmt_return_stmt(expr_ident("missing_mut_trap_sym", 0), 0)
+        ]
+        val mut_did = decl_fn("mut_trap", ["x"], [0], 0, mut_trap_body, 0, [], 0)
+        decl_set_param_muts(mut_did, [1])
+        func_table_register("mut_trap", mut_did)
+
+        val res = eval_expr(expr_call(expr_ident("mut_trap", 0), [expr_ident("mut_arg", 0)], 0))
+        expect(res).to_equal(-1)
+        expect(eval_post_call_trap_active()).to_equal(true)
+        expect(val_get_int(env_lookup("mut_arg"))).to_equal(1)
+
+    it "preserves errors and traps raised inside defer blocks":
+        ast_reset()
+        eval_init()
+        eval_call_cache_reset()
+
+        val blk = expr_block(
+            [stmt_defer_stmt(expr_ident("missing_defer_sym", 0), 0)],
+            expr_int_lit(7, 0),
+            0
+        )
+        eval_expr(blk)
+        expect(eval_post_call_trap_active()).to_equal(true)
+        expect(eval_has_error()).to_equal(true)
+
+    it "traps depth overflow cleanly and aborts caller mutation":
+        ast_reset()
+        eval_init()
+        eval_call_cache_reset()
+
+        eval_stmt(stmt_var_decl("after_overflow", 0, expr_int_lit(0, 0), 0))
+
+        val rec_call = expr_call(expr_ident("inf_rec", 0), [], 0)
+        val rec_body = [stmt_return_stmt(expr_binary(TOK_PLUS, rec_call, expr_int_lit(1, 0), 0), 0)]
+        val rec_did = decl_fn("inf_rec", [], [], 0, rec_body, 0, [], 0)
+        func_table_register("inf_rec", rec_did)
+
+        val assign_s = stmt_assign_stmt(expr_ident("after_overflow", 0), expr_call(expr_ident("inf_rec", 0), [], 0), 0)
+        val s_res = eval_stmt(assign_s)
+        expect(EVAL_MAX_CALL_DEPTH).to_equal(512)
+        expect(s_res).to_equal(-1)
+        expect(eval_depth_overflow).to_equal(true)
+        expect(eval_post_call_trap_active()).to_equal(true)
+        expect(val_get_int(env_lookup("after_overflow"))).to_equal(0)
+
+describe "Core interpreter per-iteration fuel sandbox & leaf inline fast-path":
+    it "fails closed when budget <= 0 and restores unbounded execution on clear":
+        eval_init()
+        interp_set_fuel_budget(0)
+        expect(eval_fuel_enabled).to_equal(true)
+        expect(eval_fuel_exhausted).to_equal(true)
+        expect(eval_post_call_trap_active()).to_equal(true)
+
+        interp_clear_fuel_budget()
+        expect(eval_fuel_enabled).to_equal(false)
+        expect(eval_fuel_exhausted).to_equal(false)
+        expect(interp_charge_fuel_step()).to_equal(true)
+
+    it "charges per iteration on while stmts, while exprs, for loops, and eval_range":
+        ast_reset()
+        eval_init()
+        eval_call_cache_reset()
+
+        eval_stmt(stmt_var_decl("cnt", 0, expr_int_lit(0, 0), 0))
+        val inc_stmt = stmt_assign_stmt(
+            expr_ident("cnt", 0),
+            expr_binary(TOK_PLUS, expr_ident("cnt", 0), expr_int_lit(1, 0), 0),
+            0
+        )
+        interp_set_fuel_budget(5)
+        val res_ws = eval_stmt(stmt_while_stmt(expr_bool_lit(1, 0), [inc_stmt], 0))
+        expect(res_ws).to_equal(-1)
+        expect(eval_fuel_exhausted).to_equal(true)
+        expect(eval_post_call_trap_active()).to_equal(true)
+        expect(interp_fuel_remaining_get()).to_equal(0)
+        expect(val_get_int(env_lookup("cnt"))).to_equal(5)
+        interp_clear_fuel_budget()
+        eval_reset()
+
+        # Standalone eval_while_expr
+        eval_stmt(stmt_var_decl("wcnt", 0, expr_int_lit(0, 0), 0))
+        val w_inc = stmt_assign_stmt(
+            expr_ident("wcnt", 0),
+            expr_binary(TOK_PLUS, expr_ident("wcnt", 0), expr_int_lit(1, 0), 0),
+            0
+        )
+        interp_set_fuel_budget(3)
+        val res_we = eval_expr(expr_while_expr(expr_bool_lit(1, 0), [w_inc], 0))
+        expect(res_we).to_equal(-1)
+        expect(eval_fuel_exhausted).to_equal(true)
+        expect(val_get_int(env_lookup("wcnt"))).to_equal(3)
+        interp_clear_fuel_budget()
+        eval_reset()
+
+        # Statement for-range loop
+        eval_stmt(stmt_var_decl("sum", 0, expr_int_lit(0, 0), 0))
+        val add_stmt = stmt_assign_stmt(
+            expr_ident("sum", 0),
+            expr_binary(TOK_PLUS, expr_ident("sum", 0), expr_ident("i", 0), 0),
+            0
+        )
+        interp_set_fuel_budget(4)
+        val res_fs = eval_stmt(stmt_for_stmt("i", expr_range(expr_int_lit(0, 0), expr_int_lit(100, 0), 0, 0), [add_stmt], 0))
+        expect(res_fs).to_equal(-1)
+        expect(eval_fuel_exhausted).to_equal(true)
+        expect(val_get_int(env_lookup("sum"))).to_equal(6)
+        interp_clear_fuel_budget()
+        eval_reset()
+
+        # Expression for-range loop
+        eval_stmt(stmt_var_decl("fsum", 0, expr_int_lit(0, 0), 0))
+        val f_add = stmt_assign_stmt(
+            expr_ident("fsum", 0),
+            expr_binary(TOK_PLUS, expr_ident("fsum", 0), expr_ident("j", 0), 0),
+            0
+        )
+        interp_set_fuel_budget(3)
+        val res_fe = eval_expr(expr_for_expr("j", expr_range(expr_int_lit(0, 0), expr_int_lit(100, 0), 0, 0), [f_add], 0))
+        expect(res_fe).to_equal(-1)
+        expect(eval_fuel_exhausted).to_equal(true)
+        expect(val_get_int(env_lookup("fsum"))).to_equal(3)
+        interp_clear_fuel_budget()
+        eval_reset()
+
+        # Standalone eval_range must not materialize 0..1000000000 unchecked
+        interp_set_fuel_budget(6)
+        val res_rng = eval_expr(expr_range(expr_int_lit(0, 0), expr_int_lit(1000000000, 0), 0, 0))
+        expect(res_rng).to_equal(-1)
+        expect(eval_fuel_exhausted).to_equal(true)
+        expect(eval_post_call_trap_active()).to_equal(true)
+        interp_clear_fuel_budget()
+
+    it "executes leaf-inlined calls and fallback (>4 params / mut) accurately under fuel":
+        ast_reset()
+        eval_init()
+        eval_call_cache_reset()
+
+        val leaf_body = [stmt_return_stmt(expr_binary(TOK_PLUS, expr_ident("x", 0), expr_int_lit(1, 0), 0), 0)]
+        val leaf_did = decl_fn("leaf_inc", ["x"], [0], 0, leaf_body, 0, [], 0)
+        func_table_register("leaf_inc", leaf_did)
+
+        # >4 param function falls back to full eval_function_call
+        val p5_body = [
+            stmt_return_stmt(
+                expr_binary(TOK_PLUS, expr_ident("a", 0), expr_ident("e", 0), 0),
+                0
+            )
+        ]
+        val p5_did = decl_fn("sum_ae", ["a", "b", "c", "d", "e"], [0, 0, 0, 0, 0], 0, p5_body, 0, [], 0)
+        func_table_register("sum_ae", p5_did)
+
+        interp_set_fuel_budget(4)
+        val c1 = eval_expr(expr_call(expr_ident("leaf_inc", 0), [expr_int_lit(41, 0)], 0))
+        expect(val_get_int(c1)).to_equal(42)
+        expect(interp_fuel_remaining_get()).to_equal(3)
+
+        val c2 = eval_expr(expr_call(expr_ident("leaf_inc", 0), [expr_int_lit(9, 0)], 0))
+        expect(val_get_int(c2)).to_equal(10)
+        expect(interp_fuel_remaining_get()).to_equal(2)
+
+        val c3 = eval_expr(expr_call(expr_ident("sum_ae", 0), [expr_int_lit(10, 0), expr_int_lit(1, 0), expr_int_lit(2, 0), expr_int_lit(3, 0), expr_int_lit(5, 0)], 0))
+        expect(val_get_int(c3)).to_equal(15)
+        expect(interp_fuel_remaining_get()).to_equal(1)
+
+        val c4 = eval_expr(expr_call(expr_ident("leaf_inc", 0), [expr_int_lit(5, 0)], 0))
+        expect(val_get_int(c4)).to_equal(6)
+        expect(interp_fuel_remaining_get()).to_equal(0)
+
+        val c5 = eval_expr(expr_call(expr_ident("leaf_inc", 0), [expr_int_lit(5, 0)], 0))
+        expect(c5).to_equal(-1)
+        expect(eval_fuel_exhausted).to_equal(true)
+        expect(eval_post_call_trap_active()).to_equal(true)
+        interp_clear_fuel_budget()
+
+describe "JS and SimpleScript cross-function JIR inline & fuel traps":
+    it "runs JS cross-function leaf calls accurately and traps on step budget":
+        val logger = JsLogger.new("js-inline-fuel-spec", LogLevel.Error)
+        var interp = JsInterpreter.new(logger)
+        val ok_src = "function inc(x) { return x + 1; } function run() { var s = 0; for (var i = 0; i < 100; i = i + 1) { s = inc(s); } return s; } var r = '' + run();"
+        match JsParser.new(ok_src, logger).parse_program():
+            Ok(stmts):
+                match interp.execute(stmts):
+                    Ok(_):
+                        val out = match interp.lookup_global_value("r"):
+                            Some(v): js_to_string(v)
+                            None: ""
+                        expect(out).to_equal("100")
+                    Err(e):
+                        expect(e.message).to_equal("")
+            Err(e):
+                expect(e.message).to_equal("")
+        interp.close()
+
+        var trapped = JsInterpreter.new(logger)
+        trapped.execution_step_budget = 25
+        val inf_src = "function spin() { while (true) {} } spin();"
+        var saw_err = false
+        match JsParser.new(inf_src, logger).parse_program():
+            Ok(stmts2):
+                match trapped.execute(stmts2):
+                    Ok(_):
+                        saw_err = false
+                    Err(_):
+                        saw_err = true
+            Err(_):
+                saw_err = false
+        expect(saw_err).to_equal(true)
+        trapped.close()
+
+        var thrown_cb = JsInterpreter.new(logger)
+        val cb_src = "var hit = 0; try { Uint8Array.from([1, 2, 3], function(v, idx) { hit = idx + 1; throw 'cb_trap'; }); } catch (e) {} var r = '' + hit;"
+        match JsParser.new(cb_src, logger).parse_program():
+            Ok(stmts3):
+                match thrown_cb.execute(stmts3):
+                    Ok(_):
+                        val out3 = match thrown_cb.lookup_global_value("r"):
+                            Some(v): js_to_string(v)
+                            None: ""
+                        expect(out3).to_equal("1")
+                    Err(e):
+                        expect(e.message).to_equal("")
+            Err(e):
+                expect(e.message).to_equal("")
+        thrown_cb.close()
+
+    it "runs SimpleScript cross-function leaf calls accurately and traps on step limit":
+        val dom = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(dom, true)
+        val ok = vm.execute("fn inc(x):\n    return x + 1\nvar s = 0\nfor i in 0..50:\n    s = inc(s)\nprint(s)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["50"])
+        vm.close()
+
+        var vm_trap = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm_trap.install_document(dom, true)
+        vm_trap.budget.step_limit = 20
+        val ok_trap = vm_trap.execute("while true:\n    pass\n")
+        expect(ok_trap).to_equal(false)
+        vm_trap.close()

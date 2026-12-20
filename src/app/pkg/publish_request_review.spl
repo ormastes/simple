@@ -1,0 +1,168 @@
+# Pure review input validation, never admission. Namespace bytes must come from
+# the independently reviewed official ledger; provider evidence must come from
+# authenticated GitHub observation, NOT from the request or public struct alone.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveCandidate}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.publish_submission.{validate_publication_github_location}
+use app.pkg.register.{registration_component, validate_registration_package, validate_registration_registry_id}
+use app.pkg.registry_version.{parse_registry_version}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_sidecar}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+
+pub struct TrustedGithubPublisherEvidenceV1:
+    repository: text
+    @allow(primitive_api) # reason: GitHub stable numeric provider identity, not package identity
+    owner_id: i64
+    @allow(primitive_api) # reason: GitHub stable numeric provider identity, not package identity
+    repository_id: i64
+
+pub struct ReviewedPackageReleaseProposalV1:
+    request_id: text
+    selection: PackageArchiveSelection
+    declared_artifacts: [PackageArchiveCandidate]
+    sidecar_bytes: [u8]
+    repository: text
+    tag: text
+    asset_url: text
+    evidence_needed: [text]
+
+pub struct PreparedPackageReleaseReviewV1:
+    proposal: ReviewedPackageReleaseProposalV1
+    @allow(primitive_api) # reason: expected stable owner ID from the reviewed namespace ledger
+    expected_owner_id: i64
+    @allow(primitive_api) # reason: expected stable repository ID from the reviewed namespace ledger
+    expected_repository_id: i64
+
+@allow(primitive_api) # reason: parser byte ceiling for bounded untrusted request and independently supplied ledger records
+fn _review_parse(bytes: [u8], maximum: i64) -> Result<SdnValue, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: maximum, max_depth: 20,
+        max_nodes: 65536, max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): Ok(document.value)
+        case Err(_): Err("Malformed or oversized release review data")
+
+fn _review_text(value: SdnValue, key: text) -> Result<text, text>:
+    match value.get(key):
+        case Some(SdnValue.String(field)):
+            if field != "": return Ok(field)
+        case _: ()
+    Err("Missing release review text field: " + key)
+
+@allow(primitive_api) # reason: exact positive wire byte counts and provider IDs
+fn _review_integer(value: SdnValue, key: text) -> Result<i64, text>:
+    match value.get(key):
+        case Some(SdnValue.Int(field)):
+            if field > 0: return Ok(field)
+        case _: ()
+    Err("Missing positive release review integer: " + key)
+
+fn _review_field(value: SdnValue, key: text) -> Result<SdnValue, text>:
+    match value.get(key):
+        case Some(field): Ok(field)
+        case None: Err("Missing release review field: " + key)
+
+fn _review_keys(value: SdnValue, keys: [text]) -> Result<(), text>:
+    match value:
+        case SdnValue.Dict(fields):
+            if fields.keys().len() != keys.len(): return Err("Unexpected release review fields")
+            for key in keys:
+                if not fields.contains_key(key): return Err("Missing release review field: " + key)
+            Ok(())
+        case _: Err("Release review record must be a mapping")
+
+pub fn review_package_release_request_v1(envelope_bytes: [u8], trusted_namespace_bytes: [u8],
+        provider: TrustedGithubPublisherEvidenceV1) -> Result<ReviewedPackageReleaseProposalV1, text>:
+    val prepared = prepare_package_release_review_v1(envelope_bytes, trusted_namespace_bytes)?
+    require_package_release_provider_v1(prepared, provider)
+
+pub fn require_package_release_provider_v1(prepared: PreparedPackageReleaseReviewV1,
+        provider: TrustedGithubPublisherEvidenceV1) -> Result<ReviewedPackageReleaseProposalV1, text>:
+    if provider.owner_id < 1 or provider.repository_id < 1 or provider.repository != prepared.proposal.repository or
+            provider.owner_id != prepared.expected_owner_id or
+            provider.repository_id != prepared.expected_repository_id:
+        return Err("Trusted provider identity differs from reviewed namespace binding")
+    Ok(prepared.proposal)
+
+pub fn prepare_package_release_review_v1(envelope_bytes: [u8],
+        trusted_namespace_bytes: [u8]) -> Result<PreparedPackageReleaseReviewV1, text>:
+    val envelope = _review_parse(envelope_bytes, 2097152)?
+    _review_keys(envelope, ["schema", "request_id", "proposal"])?
+    if _review_text(envelope, "schema")? != "simple-registry-release-request/1": return Err("Unsupported release request schema")
+    val proposal = _review_field(envelope, "proposal")?
+    _review_keys(proposal, ["schema", "status", "authority", "identity_verified", "repository", "tag", "release", "sidecar", "archive"])?
+    if _review_text(proposal, "schema")? != "simple-registry-release-proposal/1" or
+            _review_text(proposal, "status")? != "prepared" or _review_text(proposal, "authority")? != "local_unverified":
+        return Err("Request must remain an unverified prepared proposal")
+    match proposal.get("identity_verified"):
+        case Some(SdnValue.Bool(false)): ()
+        case _: return Err("Proposal cannot grant publisher authority")
+    val request_id = _review_text(envelope, "request_id")?
+    if package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(proposal)))? != request_id:
+        return Err("Release request digest differs from canonical proposal")
+    val repository = _review_text(proposal, "repository")?
+    val tag = _review_text(proposal, "tag")?
+    val archive = _review_field(proposal, "archive")?
+    _review_keys(archive, ["sha256", "length", "https"])?
+    val url = _review_text(archive, "https")?
+    validate_publication_github_location(repository, tag, url)?
+    val ledger = _review_parse(trusted_namespace_bytes, 16384)?
+    _review_keys(ledger, ["schema", "registry_id", "namespace", "package_id", "repository", "github_owner_id",
+        "github_repository_id", "administrator_github_id", "submission_head", "submission_pr", "submission_sha256", "trusted_base"])?
+    if _review_text(ledger, "schema")? != "simple-registry-namespace/1": return Err("Unsupported namespace ledger schema")
+    _review_integer(ledger, "administrator_github_id")?
+    _review_integer(ledger, "submission_pr")?
+    if not sha256_lower_hex_valid(_review_text(ledger, "submission_sha256")?): return Err("Invalid reviewed submission digest")
+    for key in ["submission_head", "trusted_base"]:
+        val revision = _review_text(ledger, key)?
+        if revision.byte_len() != 40 or not registration_component(revision, "0123456789abcdef", 40):
+            return Err("Invalid reviewed namespace Git revision: " + key)
+    val identity_record = _review_field(_review_field(proposal, "release")?, "package")?
+    val identity = PackageDescriptorIdentity(registry: _review_text(identity_record, "registry")?,
+        name: _review_text(identity_record, "name")?, version: _review_text(identity_record, "version")?,
+        kind: _review_text(identity_record, "kind")?)
+    validate_registration_registry_id(identity.registry)?
+    validate_registration_package(identity.name)?
+    parse_registry_version(identity.version)?
+    if identity.registry != "simple.official" or _review_text(ledger, "registry_id")? != identity.registry or
+            _review_text(ledger, "package_id")? != identity.name or
+            not identity.name.starts_with("@" + _review_text(ledger, "namespace")? + "/"):
+        return Err("Release identity differs from official reviewed namespace")
+    if _review_text(ledger, "repository")? != repository:
+        return Err("Release repository differs from reviewed namespace binding")
+    val owner_id = _review_integer(ledger, "github_owner_id")?
+    val repository_id = _review_integer(ledger, "github_repository_id")?
+    val sidecar = _review_field(proposal, "sidecar")?
+    _review_keys(sidecar, ["sha256", "length"])?
+    val sidecar_digest = _review_text(sidecar, "sha256")?
+    val sidecar_length = _review_integer(sidecar, "length")?
+    val canonical = sdn_encode_canonical(_review_field(proposal, "release")?)
+    var reconstructed = text_to_bytes_linear(canonical)
+    if reconstructed.len() + 1 == sidecar_length: reconstructed.push(10u8)
+    if reconstructed.len() != sidecar_length or package_bytes_sha256(reconstructed)? != sidecar_digest:
+        return Err("Cannot reconstruct exact canonical sidecar bytes")
+    val release = decode_package_release_sidecar(reconstructed, PackageReleaseSidecarBinding(
+        identity: identity, sha256: sidecar_digest, length: sidecar_length))?
+    val digest = _review_text(archive, "sha256")?
+    val length = _review_integer(archive, "length")?
+    var selected: PackageArchiveCandidate? = None
+    for candidate in release.artifacts.candidates:
+        if candidate.sha256 == digest and candidate.length == length:
+            if selected.?: return Err("Ambiguous selected artifact digest and length")
+            selected = Some(candidate)
+    val artifact = match selected:
+        case Some(value): value
+        case None: return Err("Selected archive differs from release sidecar")
+    val review = ReviewedPackageReleaseProposalV1(request_id: request_id,
+        selection: PackageArchiveSelection(identity: identity, sidecar_sha256: sidecar_digest, artifact: artifact),
+        declared_artifacts: release.artifacts.candidates, sidecar_bytes: reconstructed,
+        repository: repository, tag: tag, asset_url: url,
+        evidence_needed: ["remote_exact_bytes_for_every_declared_artifact_and_sidecar", "immutable_tag_and_source_provenance",
+            "archive_manifest_integrity_and_runtime_qualification", "current_moderation_and_admission",
+            "trusted_snapshot_signing_and_publication"])
+    Ok(PreparedPackageReleaseReviewV1(proposal: review, expected_owner_id: owner_id, expected_repository_id: repository_id))

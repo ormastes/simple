@@ -1,0 +1,227 @@
+"""
+## Purpose and audience
+End-to-end system acceptance specification and operator manual for Simple Browser's unified GUI theme switching (`gui_theme_v1.spl`), live `@media (prefers-color-scheme)` & `(prefers-reduced-motion)` web rendering, hosted worker theme wire handshake, and pure-Simple `BPWC-W1..W4` qualification harnesses (`RenderSurfaceLeaseV1`, `corpus_cas_v1`, `composited_motion_oracle_v1`, `perf_paired_runner_v1`).
+Audience: Browser shell, UI theme compiler, browser_engine, Engine2D, and qualification engineers.
+Requirements covered: REQ-BPWC-003, REQ-BPWC-004, REQ-BPWC-005, REQ-BPWC-006, REQ-BPWC-008, REQ-BPWC-009, REQ-BPWC-010.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/03_system/app/browser/feature/browser_gui_theme_and_carbon_qual_spec.spl --mode=interpreter` and verify `sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/browser/feature/browser_gui_theme_and_carbon_qual_spec.spl` reports zero blockers.
+
+## Compatibility and limitations
+Exercises real in-process shell painting (`160x100`), small-viewport CSS `@media` pixel output (`24x16`), M0 SHA-256 CAS corpus verification (`20` fixtures / `10` markets), SoA motion promotion, and 30-block AB/BA paired receipt emission. External live Chromium / 1,500-site WARC hardware campaigns belong to `BPWC-W2-OPS..W8`.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/browser/gui_theme_v1.spl`, `config/ui/browser_m0_corpus_manifest_v1.sdn`, and `src/app/browser_qual/` if any scenario diverges. Hardcoded chrome colors, tampered CAS digests, or missing negative-control triggers fail closed.
+"""
+# Lifecycle: doc/01_research/local/simple_browser_production_web_compatibility_carbon.md ; doc/03_plan/ui/web_browser/simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md ; doc/04_architecture/simple_browser_production_web_compatibility_carbon_v1.md ; doc/05_design/ui/web/simple_browser_gui_theme_carbon_design_2026-12-08.md
+# @manual_section: browser-gui-theme-and-carbon-qual
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use app.ui.render.types.{RenderConfig}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserFrameRevision, BrowserTimeMillis,
+    BrowserViewportExtent, BrowserPixelSize, BrowserShellConfig,
+    BrowserBackendPreference, BrowserPortNumber, BrowserCoord
+}
+use app.browser.gui_theme_v1.{
+    resolve_browser_gui_theme_v1,
+    apply_browser_gui_theme_to_engine_and_wm_v1,
+    verify_browser_worker_theme_wire_v1
+}
+use app.browser.interactive_shell.{BrowserShellSession}
+use app.browser.render_adapter.{render_browser_html_chrome_only}
+use app.browser.render_surface_lease_v1.{
+    BrowserRendererSupervisorV1, probe_m0_wrong_screenshot_oracle_v1,
+    probe_m0_broken_click_oracle_v1
+}
+use app.browser_qual.corpus_cas_v1.{
+    BROWSER_M0_CORPUS_MANIFEST_PATH_V1,
+    load_browser_m0_corpus_manifest_v1,
+    m0_micro_fixture_payload_v1,
+    verify_cas_entry_digest_v1,
+    evaluate_cohort_split_v1,
+    compute_tile_signatures_135_v1,
+    diff_tile_signatures_135_bps_v1,
+    tile_signature_byte_budget_v1
+}
+use app.browser_qual.composited_motion_oracle_v1.{
+    CompositedLayerCandidateV1,
+    promote_composited_tracks_v1,
+    evaluate_motion_suite_oracle_v1
+}
+use app.browser_qual.perf_paired_runner_v1.{
+    DomSparseEditCounterV1,
+    PerfBlockSampleV1,
+    evaluate_paired_perf_campaign_v1
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_configure_media_preferences
+}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixel_array}
+
+fn _shell_cfg(theme_id: text, reduced: BrowserFlag) -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: theme_id,
+        reduced_motion: reduced
+    )
+
+# @step: Verify unified shell chrome painting, themed HTML attrs, and live @media prefers-* pixel flips
+fn verify_unified_theme_and_media_pixels() -> text:
+    val extent = BrowserViewportExtent(width: BrowserPixelSize(value: 160), height: BrowserPixelSize(value: 100))
+    var light_shell = BrowserShellSession.create_headless(_shell_cfg("fluid_light", BrowserFlag.Off), extent).unwrap()
+    var dark_shell = BrowserShellSession.create_headless(_shell_cfg("aetheric_dark", BrowserFlag.Off), extent).unwrap()
+    val lf = light_shell.render_current_frame()
+    val df = dark_shell.render_current_frame()
+    val chrome_diff = lf.pixels[(5 * 160 + 5).to_i64()] != df.pixels[(5 * 160 + 5).to_i64()]
+
+    var rc = RenderConfig.html_export()
+    rc.theme = "aqua_light"
+    val html_res = render_browser_html_chrome_only(rc)
+    val html_ok = html_res.html_output.contains("data-wm-theme=\"aqua_light\"") and html_res.metadata["theme_id"] == "aqua_light"
+
+    val media_html = r"<html><head><style>html,body{margin:0;padding:0;}.p{width:24px;height:16px;background:rgb(230,230,230);}@media (prefers-color-scheme:dark){.p{background:rgb(15,30,60);}}@media (prefers-reduced-motion:reduce){.p{border-top:5px solid rgb(200,40,40);}}</style></head><body><div class='p'></div></body></html>"
+    val _m1 = simple_web_configure_media_preferences("light", "no-preference")
+    val p_light = render_html_to_pixel_array(media_html, 24, 16)
+    val _m2 = simple_web_configure_media_preferences("dark", "no-preference")
+    val p_dark = render_html_to_pixel_array(media_html, 24, 16)
+    val _m3 = simple_web_configure_media_preferences("dark", "reduce")
+    val p_red = render_html_to_pixel_array(media_html, 24, 16)
+    val _mr = simple_web_configure_media_preferences("light", "no-preference")
+
+    val scheme_flip = p_light[(10 * 24 + 10).to_i64()] != p_dark[(10 * 24 + 10).to_i64()]
+    val motion_flip = p_dark[(2 * 24 + 10).to_i64()] != p_red[(2 * 24 + 10).to_i64()]
+    "chrome_diff={chrome_diff};html_ok={html_ok};scheme_flip={scheme_flip};motion_flip={motion_flip}"
+
+# @step: Verify W1 worker heartbeat timeout, tab respawn with sibling/broker continuity, and M0 negative controls
+fn verify_w1_supervisor_recovery_and_m0_probes() -> text:
+    val ext = BrowserViewportExtent(width: BrowserPixelSize(value: 16), height: BrowserPixelSize(value: 8))
+    var sup = BrowserRendererSupervisorV1.create()
+    val _s1 = sup.spawn_tab_worker("tab-1", ext, BrowserTimeMillis(value: 0), "fluid_dark").unwrap()
+    val _s2 = sup.spawn_tab_worker("tab-2", ext, BrowserTimeMillis(value: 0), "fluid_light").unwrap()
+    val hung = sup.advance_clock_and_check("tab-1", BrowserTimeMillis(value: 1500))
+    val rec = sup.kill_and_respawn_tab("tab-1", BrowserTimeMillis(value: 1600))
+    val wrong_shot = probe_m0_wrong_screenshot_oracle_v1([0xFFFFFFFFu32], [0xFF000000u32])
+    val broken_click = probe_m0_broken_click_oracle_v1(BrowserFrameRevision(value: 3), BrowserFrameRevision(value: 3), "https://x", "https://x")
+    "hung={hung};recover={rec.outcome};siblings={rec.sibling_tabs_preserved.value};wrong={wrong_shot};click={broken_click}"
+
+# @step: Verify W2 10-market SHA-256 M0 CAS corpus manifest and 135-tile signature byte budget
+fn verify_w2_corpus_cas_and_tile_signatures() -> text:
+    val manifest = load_browser_m0_corpus_manifest_v1(BROWSER_M0_CORPUS_MANIFEST_PATH_V1)
+    val split = evaluate_cohort_split_v1(manifest)
+    var cas_ok: i64 = 0
+    for e in manifest.entries:
+        if verify_cas_entry_digest_v1(e.sha256, m0_micro_fixture_payload_v1(e.fixture_id)) == BrowserFlag.On:
+            cas_ok = cas_ok + 1
+    var a: [u32] = []
+    var b: [u32] = []
+    var i: i64 = 0
+    while i < 30 * 18:
+        a.push(0xFF001122u32)
+        b.push(0xFF001122u32)
+        i = i + 1
+    b[0] = 0xFFCCDDEEu32
+    val sa = compute_tile_signatures_135_v1(a, 30, 18)
+    val sb = compute_tile_signatures_135_v1(b, 30, 18)
+    val bytes = tile_signature_byte_budget_v1(sa).value
+    val diff_bps = diff_tile_signatures_135_bps_v1(sa, sb)
+    "split={split};markets={manifest.market_count};cas={cas_ok}/{manifest.entry_count};bytes={bytes};diff_bps={diff_bps}"
+
+# @step: Verify W3 SoA composited motion promotion, periodic loop autocorrelation, and W4 30-block paired receipt
+fn verify_w3_motion_and_w4_paired_perf_campaign() -> text:
+    val cands = [
+        CompositedLayerCandidateV1(
+            node_id: BrowserCoord(value: 7),
+            has_transform_animation: BrowserFlag.On,
+            has_opacity_animation: BrowserFlag.On,
+            has_will_change_transform: BrowserFlag.Off,
+            has_will_change_opacity: BrowserFlag.Off,
+            is_static_z_index_only: BrowserFlag.Off,
+            tx_milli: BrowserTimeMillis(value: 8000),
+            ty_milli: BrowserTimeMillis(value: 0),
+            opacity_milli: BrowserTimeMillis(value: 900)
+        ),
+        CompositedLayerCandidateV1(
+            node_id: BrowserCoord(value: 8),
+            has_transform_animation: BrowserFlag.Off,
+            has_opacity_animation: BrowserFlag.Off,
+            has_will_change_transform: BrowserFlag.On,
+            has_will_change_opacity: BrowserFlag.Off,
+            is_static_z_index_only: BrowserFlag.On,
+            tx_milli: BrowserTimeMillis(value: 0),
+            ty_milli: BrowserTimeMillis(value: 0),
+            opacity_milli: BrowserTimeMillis(value: 1000)
+        )
+    ]
+    val promoted = promote_composited_tracks_v1(cands)
+    val loop_samples = [0, 15, 45, 15, 0, 15, 45, 15, 0, 15, 45, 15]
+    val motion_ok = evaluate_motion_suite_oracle_v1(true, 0, false, 4, 80, 80, true, loop_samples, 50, 2, 10)
+    val motion_lost = evaluate_motion_suite_oracle_v1(true, 1, false, 4, 80, 80, true, loop_samples, 50, 2, 10)
+
+    var blocks: [PerfBlockSampleV1] = []
+    var k: i64 = 0
+    while k < 30:
+        blocks.push(PerfBlockSampleV1(
+            block_index: k,
+            order_ab: if k % 2 == 0: BrowserFlag.On else: BrowserFlag.Off,
+            candidate_p95_us: 14500,
+            baseline_p95_us: 15000,
+            candidate_rss_kib: 120000,
+            baseline_rss_kib: 125000
+        ))
+        k = k + 1
+    var dom_cnt = DomSparseEditCounterV1.zero()
+    dom_cnt.record_localized_mutation(1)
+    val receipt = evaluate_paired_perf_campaign_v1(BrowserFlag.On, blocks, dom_cnt, 16700, 500000)
+    "promoted={promoted.node_ids.len()};motion_ok={motion_ok};motion_lost={motion_lost};perf={receipt.verdict};rebuilds={receipt.whole_index_rebuilds}"
+
+describe "Simple Browser Unified GUI Theme and BPWC-W1..W4 Carbon Qualification":
+
+    context "Unified GUI theme switching and CSS Media Queries Level 5":
+        it "switches shell toolbar pixels, HTML root theme attrs, and live @media prefers-* pixels":
+            # @req REQ-BPWC-009
+            # @req REQ-BPWC-010
+            step("Render shell chrome in fluid_light vs aetheric_dark, check HTML attrs, and test @media pixels")
+            val summary = verify_unified_theme_and_media_pixels()
+            # @capture(protocol_text): chrome_diff=true;html_ok=true;scheme_flip=true;motion_flip=true
+            step("Assert all unified theme and media preference indicators succeeded")
+            expect(summary).to_equal("chrome_diff=true;html_ok=true;scheme_flip=true;motion_flip=true")
+
+    context "BPWC-W1..W4 worker supervision, CAS corpus, composited motion, and paired perf runner":
+        it "recovers hung/killed renderer tabs with sibling preservation and distinct M0 probes":
+            # @req REQ-BPWC-003
+            # @req REQ-BPWC-006
+            # @req REQ-BPWC-009
+            step("Trigger 1500 ms heartbeat deadline, respawn tab-1 while preserving tab-2, and run M0 negative controls")
+            val res = verify_w1_supervisor_recovery_and_m0_probes()
+            # @capture(protocol_text): W1 supervisor CRASH_WORKER_HUNG recovery and M0 oracle tags
+            step("Assert CRASH_WORKER_HUNG detection, PASS respawn, 1 sibling preserved, and M0 oracle labels")
+            expect(res).to_equal("hung=CRASH_WORKER_HUNG;recover=PASS;siblings=1;wrong=pixel_region_oracle;click=action_postcondition_oracle")
+
+        it "verifies all 20 10-market CAS digests, 80/20 split, and 135-tile byte budget":
+            # @req REQ-BPWC-002
+            # @req REQ-BPWC-008
+            step("Load M0 corpus manifest, check 20/20 SHA-256 digests, and pack 135-tile signatures")
+            val cas = verify_w2_corpus_cas_and_tile_signatures()
+            # @capture(protocol_text): split=PASS;markets=10;cas=20/20;bytes=1080;diff_bps=74
+            step("Assert 10 markets, 80/20 split PASS, 20/20 SHA-256 verification, and 1080-byte signature diff")
+            expect(cas).to_start_with("split=PASS;markets=10;cas=20/20;bytes=1080;diff_bps=")
+            expect(cas == "split=PASS;markets=10;cas=20/20;bytes=1080;diff_bps=0").to_be(false)
+
+        it "enforces selective composited promotion, lost-frame guard, and 30-block AB/BA paired perf gate":
+            # @req REQ-BPWC-004
+            # @req REQ-BPWC-005
+            # @req REQ-BPWC-008
+            step("Run SoA composited promotion, 3-period autocorrelation, and 30-block AB/BA paired perf runner")
+            val w3w4 = verify_w3_motion_and_w4_paired_perf_campaign()
+            # @capture(protocol_text): promoted=1, motion_ok=PASS, motion_lost=INCONCLUSIVE_TIMING, perf=PASS|joint_milli=
+            step("Assert static z-index skipped, lost capture flagged INCONCLUSIVE_TIMING, and paired perf passed")
+            expect(w3w4).to_contain("promoted=1;motion_ok=PASS;motion_lost=INCONCLUSIVE_TIMING;perf=PASS|joint_milli=")
+            expect(w3w4).to_contain("rebuilds=0")

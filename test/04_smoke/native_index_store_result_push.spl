@@ -1,0 +1,74 @@
+# rc.71: preserve the interpreter Value layout, nested array/index matches,
+# fallible compound assignment and conditional push from 8d226d6a95bd.
+use compiler.common.runtime_value_v1.{Value}
+use compiler.hir.hir_operators.{HirAssignOp}
+
+fn apply_assign_op(op: HirAssignOp, left: Value, right: Value) -> Result<Value, text>:
+    match op:
+        case HirAssignOp.Add:
+            match left:
+                case Value.Int(a):
+                    match right:
+                        case Value.Int(b): Ok(Value.Int(a + b))
+                        _: Err("invalid right operand")
+                _: Err("invalid left operand")
+        _: Err("unexpected operator")
+
+fn store_index(container: Value, key: Value, op: HirAssignOp?, value: Value) -> Result<Value, text>:
+    match container:
+        case Value.Array(elements):
+            match key:
+                case Value.Int(i):
+                    if i < 0 or i >= elements.len():
+                        return Err("index out of bounds")
+                    val ival = if op.?: apply_assign_op(op.unwrap(), elements[i], value)? else: value
+                    var updated: [Value] = []
+                    var ei = 0
+                    while ei < elements.len():
+                        updated = updated.push(if ei == i: ival else: elements[ei])
+                        ei = ei + 1
+                    Ok(Value.Array(updated))
+                _: Err("invalid index tag")
+        _: Err("invalid container tag")
+
+fn read_int(container: Value, index: i64) -> Result<i64, text>:
+    match container:
+        case Value.Array(items):
+            if index >= items.len():
+                return Err("missing slot")
+            match items[index]:
+                case Value.Int(n): Ok(n)
+                _: Err("invalid stored tag")
+        _: Err("invalid result tag")
+
+fn check_stores() -> Result<i64, text>:
+    val slot = Value.Array([Value.Int(0)])
+    val plain = store_index(slot, Value.Int(0), nil, Value.Int(1))?
+    val first = read_int(plain, 0)?
+    if first != 1:
+        return Err("incorrect plain assignment")
+    val added = store_index(plain, Value.Int(0), Some(HirAssignOp.Add), Value.Int(1))?
+    val second = read_int(added, 0)?
+    if second - first != 1:
+        return Err("incorrect compound assignment")
+    val pair = Value.Array([Value.Int(second), Value.Int(9)])
+    val changed = store_index(pair, Value.Int(1), Some(HirAssignOp.Add), Value.Int(-12))?
+    val kept = read_int(changed, 0)?
+    val replaced = read_int(changed, 1)?
+    if kept != 2 or replaced != -3:
+        return Err("incorrect sibling or replacement")
+    match store_index(added, Value.Int(0), Some(HirAssignOp.Add), Value.Bool(true)):
+        case Err(message):
+            if message != "invalid right operand":
+                return Err(message)
+        case Ok(_): return Err("lost assignment error")
+    Ok(4)
+
+fn main() -> i64:
+    match check_stores():
+        case Ok(count):
+            print("native index store result push: {count} checks, 0 failures")
+            0
+        case Err(message):
+            print("FAIL native index store result push: {message}")
+            1

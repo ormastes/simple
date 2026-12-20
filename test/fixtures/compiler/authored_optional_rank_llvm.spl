@@ -1,0 +1,47 @@
+use compiler.driver.driver_source_llvm_ir.{compile_source_to_llvm_ir}
+
+fn exact_calls(ir: text, entry: text, calls: [text]) -> bool:
+    var active = false
+    var definitions = 0
+    var cursor = 0
+    for line in ir.split("\n"):
+        if line.starts_with("define "):
+            val callee = line.split("(")[0]
+            active = callee.ends_with("." + entry) or callee.ends_with("." + entry + "\"")
+            if active: definitions = definitions + 1
+        elif line == "}":
+            active = false
+        elif active and (line.contains("call ") or line.contains("invoke ")):
+            if line.contains("_query_ready"): return false
+            for i in 0..calls.len():
+                if line.contains(calls[i]):
+                    if cursor != i: return false
+                    cursor = cursor + 1
+    definitions == 1 and cursor == calls.len()
+
+fn main() -> i64:
+    val target = "aarch64-unknown-linux-gnu"
+    val valid = compile_source_to_llvm_ir("test/fixtures/compiler/authored_optional_rank_native.spl", target, false)
+    if not valid.is_success():
+        print(valid.error)
+        return 1
+    var checked = false
+    for i in 0..valid.module_count():
+        if valid.module_names[i] == valid.entry_module_name:
+            val ir = valid.module_irs[i]
+            checked = true
+            if not exact_calls(ir, "apply_u32_sort", [".scope_operand", ".source_operand", ".direction_operand",
+                    ".missing_operand", ".numeric_keys", "processing_submit_u32_sort_projection_ready"]): return 2
+            if not exact_calls(ir, "apply_u32_top_k", [".scope_operand", ".source_operand", ".limit_operand", ".direction_operand",
+                    ".missing_operand", ".numeric_keys", "processing_submit_u32_top_k_projection_ready"]): return 2
+            if not exact_calls(ir, "apply_text_sort", [".scope_operand", ".source_operand", ".direction_operand",
+                    ".missing_operand", ".text_keys", "processing_submit_text_sort_projection_ready"]): return 2
+            if not exact_calls(ir, "apply_text_top_k", [".scope_operand", ".source_operand", ".limit_operand", ".direction_operand",
+                    ".missing_operand", ".text_keys", "processing_submit_text_top_k_projection_ready"]): return 2
+    if not checked: return 2
+    val opaque = compile_source_to_llvm_ir("test/fixtures/compiler/authored_optional_rank_filtered.spl", target, false)
+    if opaque.is_success(): return 3
+    val wrong = compile_source_to_llvm_ir("test/fixtures/compiler/authored_optional_rank_wrong_type.spl", target, false)
+    if wrong.is_success(): return 4
+    print("PASS authenticated rank operands and direct typed projection called once")
+    0

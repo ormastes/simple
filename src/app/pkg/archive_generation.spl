@@ -1,0 +1,135 @@
+# Publish a complete generation receipt without replacing an existing generation.
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.archive_stage.{StagedPackageArchive, _package_stage_bytes_equal}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.path_pure.{path_basename, path_dirname}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host, host_path_canonical_for, host_path_canonical}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_read_under_root_bytes}
+
+val PACKAGE_GENERATION_MEMBER_INTEGRITY = "sha256/v1"
+
+pub struct PreparedPackageGeneration:
+    generation: text
+    payload_root: text
+    receipt_path: text
+    archive_sha256: text
+    receipt_sha256: text
+
+@allow(primitive_api) # reason: exact UTC Unix seconds are serialized into the generation receipt and compared against signed policy expiry
+pub fn prepare_package_generation(stage: StagedPackageArchive, plan: PackageRegistryInstallPlan,
+        now_unix_seconds: i64, owned_parent: text) -> Result<PreparedPackageGeneration, text>:
+    val generation = _package_stage_generation(owned_parent, stage.root)?
+    val source = _package_generation_receipt(stage, plan, generation, now_unix_seconds)?
+    if not dir_is_real_no_follow(owned_parent) or not dir_is_real_no_follow(stage.root):
+        return Err("Package generation requires an owned parent and a real staged directory")
+    val receipt_filename = generation + ".sdn"
+    val receipt = owned_parent + "/" + receipt_filename
+    val bytes = text_to_bytes_linear(source)
+    val digest = package_bytes_sha256(bytes)?
+    val published = publish_package_bytes_noreplace(owned_parent, receipt_filename, bytes)?
+    if not published:
+        val existing = file_read_under_root_bytes(owned_parent, receipt_filename, bytes.len())?
+        if not _package_stage_bytes_equal(bytes, existing):
+            return Err("Conflicting package generation receipt: {receipt}")
+    Ok(PreparedPackageGeneration(generation: generation, payload_root: stage.root, receipt_path: receipt,
+        archive_sha256: stage.archive_sha256, receipt_sha256: digest))
+
+fn _package_generation_windows_path(path: text) -> text:
+    val canonical = host_path_canonical_for(path, "windows")
+    # The secure temp owner prefixes long drive paths for Win32. Compare the
+    # same DOS spelling as the owned parent without rewriting POSIX names.
+    if canonical.starts_with("//?/") and canonical.byte_len() >= 7 and
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(canonical.substring(4, 5)) and canonical.substring(5, 7) == ":/":
+        return canonical.substring(4, canonical.byte_len())
+    canonical
+
+fn _package_stage_generation(parent: text, staged: text, platform: text = "") -> Result<text, text>:
+    if parent == "":
+        return Err("Package generation parent is required")
+    val windows = platform == "windows" or (platform == "" and host_is_windows_host())
+    val base = if windows: _package_generation_windows_path(parent) else: parent
+    val prefix = if base.ends_with("/"): base else: base + "/"
+    val path = if windows: _package_generation_windows_path(staged) else: staged
+    if not path.starts_with(prefix):
+        return Err("Package stage is outside its generation parent")
+    val name = path.substring(prefix.byte_len(), path.byte_len())
+    val marker = ".simple-package-stage-"
+    if not name.starts_with(marker) or name.byte_len() > 128 or name.byte_len() <= marker.byte_len() or name.ends_with("."):
+        return Err("Package stage requires a managed generation name")
+    for character in name.chars():
+        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-".contains(character):
+            return Err("Package stage must be a direct child of its generation parent")
+    Ok(name)
+
+fn _package_generation_receipt(stage: StagedPackageArchive, plan: PackageRegistryInstallPlan,
+        generation: text, now: i64) -> Result<text, text>:
+    val prior = plan.policy_context
+    if now < prior.now_unix_seconds:
+        return Err("Registry install clock moved backwards since package planning")
+    val current = PackageInstallPolicyContext(policy: prior.policy, release: prior.release, now_unix_seconds: now)
+    require_registry_install_policy(plan.selection, current)?
+    if not sha256_lower_hex_valid(stage.archive_sha256) or stage.archive_sha256 != plan.selection.artifact.sha256:
+        return Err("Package stage does not match the selected archive digest")
+    if stage.members.len() < 2:
+        return Err("Package stage is missing its descriptor or integrity metadata")
+    var members: [SdnValue] = []
+    for member in stage.members:
+        if not sha256_lower_hex_valid(member.sha256):
+            return Err("Package stage has no verified digest for '{member.path}'")
+        val mode = match member.applied_mode:
+            case StagedFileMode.PosixVerified: "posix_verified"
+            case StagedFileMode.WindowsNative: "windows_native"
+        members.push(SdnValue.Dict({"path": SdnValue.String(member.path), "bytes": SdnValue.Int(member.size),
+            "sha256": SdnValue.String(member.sha256),
+            "requested_mode": SdnValue.Int(member.requested_mode), "mode_model": SdnValue.String(mode)}))
+    val identity = plan.selection.identity
+    val receipt = SdnValue.Dict({"schema": SdnValue.String("simple-package-generation/1"),
+        "generation": SdnValue.String(generation), "registry": SdnValue.String(identity.registry),
+        "package": SdnValue.String(identity.name), "version": SdnValue.String(identity.version),
+        "archive_sha256": SdnValue.String(stage.archive_sha256), "sidecar_sha256": SdnValue.String(plan.selection.sidecar_sha256),
+        "member_integrity": SdnValue.String(PACKAGE_GENERATION_MEMBER_INTEGRITY), "members": SdnValue.Array(members)})
+    val source = sdn_encode_canonical(receipt)
+    if source.byte_len() > 4194304:
+        return Err("Package generation receipt exceeds its byte limit")
+    Ok(source)
+
+# One slot key authority shared by store allocation and graph activation.
+pub fn registry_generation_slot_key(selection: PackageArchiveSelection) -> Result<text, text>:
+    package_bytes_sha256(text_to_bytes_linear(_registry_generation_slot(selection)))
+
+fn _registry_generation_slot(selection: PackageArchiveSelection) -> text:
+    val identity = selection.identity
+    val variant = selection.artifact.variant
+    val phase = match variant.phase:
+        case Some(value): SdnValue.Dict({"schema": SdnValue.String(value.schema), "number": SdnValue.Int(value.number)})
+        case None: SdnValue.Null
+    sdn_encode_canonical(SdnValue.Dict({"registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "role": SdnValue.String(variant.role), "host": SdnValue.String(variant.host), "profile": SdnValue.String(variant.profile),
+        "phase": phase}))
+
+# Require real sibling slots under the same generation store as the graph root.
+# No reference to an arbitrary external or differently selected package parent
+# may be written into the durable graph receipt.
+pub fn require_registry_generation_slot(root_parent: text, parent: text, selection: PackageArchiveSelection) -> Result<(), text>:
+    val root = host_path_canonical(root_parent)
+    val location = host_path_canonical(parent)
+    val expected_key = registry_generation_slot_key(selection)?
+    val root_key = path_basename(root)
+    val directory = path_dirname(root)
+    val prefix = if directory.ends_with("/"): directory else: directory + "/"
+    # Basename and dirname omit trailing separators. Reject alternate final
+    # component spellings before no-follow: POSIX lstat on a symlink with a
+    # trailing slash may observe the target directory instead of the link.
+    if directory == "" or not sha256_lower_hex_valid(root_key) or root != prefix + root_key or location != prefix + expected_key:
+        return Err("Registry generation reference does not address the selected owned slot")
+    if not dir_is_real_no_follow(root_parent) or not dir_is_real_no_follow(parent):
+        return Err("Registry generation reference requires a real owned slot directory")
+    Ok(())

@@ -1,0 +1,308 @@
+#!/bin/sh
+# Optional Linux/AArch64 offline producer for the prepared cuBLAS Tile child.
+set -eu
+export LC_ALL=C
+profile=default
+case "$#:${2:-}" in
+    1:) ;;
+    2:--gb10-odd-plain-lt) profile=gb10-odd-plain-lt ;;
+    2:--gb10-odd-256-plain-lt) profile=gb10-odd-256-plain-lt ;;
+    2:--gb10-measured-plain-lt) profile=gb10-measured-plain-lt ;;
+    2:--gb10-candidate-1024-cutlass) profile=gb10-candidate-1024-cutlass ;;
+    2:--gb10-candidate-512-tma-1024-cutlass-stage2) profile=gb10-candidate-512-tma-1024-cutlass-stage2 ;;
+    2:--gb10-candidate-512-tma-relu-1024-cutlass-stage2) profile=gb10-candidate-512-tma-relu-1024-cutlass-stage2 ;;
+    2:--gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2) profile=gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2 ;;
+    2:--gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2) profile=gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2 ;;
+    2:--gb10-candidate-ordered-ragged-512-1024-fused-stage2) profile=gb10-candidate-ordered-ragged-512-1024-fused-stage2 ;;
+    2:--gb10-candidate-ordered-ragged-256-512-1024-fused-stage2) profile=gb10-candidate-ordered-ragged-256-512-1024-fused-stage2 ;;
+    2:--gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2) profile=gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2 ;;
+    2:--gb10-candidate-512-tma-1024-cutlass) profile=gb10-candidate-512-tma-1024-cutlass ;;
+    *) echo "usage: sh $0 NEW_OUTPUT_DIRECTORY [--gb10-odd-plain-lt|--gb10-odd-256-plain-lt|--gb10-measured-plain-lt|--gb10-candidate-1024-cutlass|--gb10-candidate-512-tma-1024-cutlass|--gb10-candidate-512-tma-1024-cutlass-stage2|--gb10-candidate-512-tma-relu-1024-cutlass-stage2|--gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2|--gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2|--gb10-candidate-ordered-ragged-512-1024-fused-stage2|--gb10-candidate-ordered-ragged-256-512-1024-fused-stage2|--gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2]" >&2; exit 2 ;;
+esac
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+toolkit=${CUDA_TOOLKIT_TARGET:-/usr/local/cuda-13.0/targets/sbsa-linux}
+driver=${CUDA_DRIVER_LIBRARY:-/lib/aarch64-linux-gnu/libcuda.so.1}
+cxx=$(command -v "${CXX:-clang++}")
+case "$toolkit:$driver:$(uname -sm)" in
+    /*:/*:"Linux aarch64") ;;
+    *) echo "requires Linux aarch64 and absolute toolkit and driver paths" >&2; exit 2 ;;
+esac
+include=$(realpath "$toolkit/include")
+driver=$(realpath "$driver")
+cublas=$(realpath "$toolkit/lib/libcublas.so.13")
+cublaslt=$(realpath "$toolkit/lib/libcublasLt.so.13")
+[ "$(awk '$1 == "#define" && $2 == "CUDA_VERSION" {print $3}' "$include/cuda.h")" = 13000 ] || {
+    echo "requires CUDA_VERSION 13000" >&2
+    exit 2
+}
+
+if [ "$profile" != default ]; then
+    # Pin the measured dependency bytes. The signed deployment must resolve this closure.
+    for entry in \
+        "4e346a7b60a01552bd9bf4bbc6c862e11eb851559c3da3572293345de6aaed75:$cublas" \
+        "930418840b747413584867cb7167dd5911dcf4184135589e0334527e9abbac9f:$cublaslt" \
+        "a13f3101b105930ba0796b1ab99721cbee3e19360ced21253e2a09e1a102fb99:$driver"; do
+        actual=$(sha256sum "${entry#*:}")
+        if [ "${actual%% *}" != "${entry%%:*}" ]; then
+            echo "$profile requires the measured CUDA library closure" >&2
+            exit 2
+        fi
+    done
+fi
+
+mkdir -- "$1"
+output=$(realpath "$1")
+name=libsimple_cublas_tile_aot.so
+implementation="$here/simple_cublas_tile_aot_v1.cpp"
+symbols="$here/symbols.map"
+set -- -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -shared -pthread \
+    "-I$include" "$implementation" "-ffile-prefix-map=$here=." \
+    "-Wl,--version-script=$symbols" -Wl,--no-undefined -Wl,--build-id=sha1 \
+    "-Wl,-soname,$name" "$cublas" "$cublaslt" "$driver" -o "$output/$name"
+if [ "$profile" != default ]; then
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_ODD_PLAIN_LT "$@"
+fi
+inherited_profile=$profile
+if [ "$profile" = gb10-candidate-ordered-ragged-256-512-1024-fused-stage2 ] || [ "$profile" = gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2 ]; then
+    inherited_profile=gb10-candidate-ordered-ragged-512-1024-fused-stage2
+fi
+native_cutlass=no
+case "$inherited_profile" in gb10-candidate-1024-cutlass|gb10-candidate-512-tma-1024-cutlass|gb10-candidate-512-tma-1024-cutlass-stage2|gb10-candidate-512-tma-relu-1024-cutlass-stage2|gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2|gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2|gb10-candidate-ordered-ragged-512-1024-fused-stage2) native_cutlass=yes ;; esac
+if [ "$inherited_profile" = gb10-odd-256-plain-lt ] || [ "$inherited_profile" = gb10-measured-plain-lt ] ||
+    [ "$native_cutlass" = yes ]; then
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_ODD_256_PLAIN_LT "$@"
+fi
+if [ "$inherited_profile" = gb10-measured-plain-lt ] || [ "$native_cutlass" = yes ]; then
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_MEASURED_PLAIN_LT "$@"
+fi
+if [ "$native_cutlass" = yes ]; then
+    cutlass=${GB10_CUTLASS_SOURCE:?set absolute pinned CUTLASS source path}
+    image=${GB10_CUTLASS_SCREEN_CUBIN:?set absolute exact screened cubin path}
+    case "$cutlass:$image" in /*:/*) ;; *) exit 2 ;; esac
+    [ "$(git -C "$cutlass" rev-parse HEAD)" = 4faf1a1568cf1e4ad8ff71846a13e16f2a6a6f6b ]
+    [ -z "$(git -C "$cutlass" status --porcelain --untracked-files=no)" ]
+    stages=3
+    image_sha=17b80ae05ea53b4817f1b7b28fe67341e708b4d40ca0bc0b9dbc7dd17bc07533
+    if [ "$inherited_profile" = "gb10-candidate-512-tma-1024-cutlass-stage2" ] || [ "$inherited_profile" = "gb10-candidate-512-tma-relu-1024-cutlass-stage2" ] || [ "$inherited_profile" = gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2 ] || [ "$inherited_profile" = gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2 ] || [ "$inherited_profile" = gb10-candidate-ordered-ragged-512-1024-fused-stage2 ]; then
+        stages=2
+        image_sha=a676d7a8d3aca7c508fdbdf6104e9da3808e0d1911c96bb2a5168f6b4adaa6ec
+    fi
+    cp "$image" "$output/gb10_cutlass_1024.cubin"
+    image="$output/gb10_cutlass_1024.cubin"
+    case "$(sha256sum "$image")" in
+        "$image_sha "*) ;;
+        *) echo "requires the exact screened SM121 device image for $profile" >&2; exit 2 ;;
+    esac
+    toolkit_bin=$(dirname "$(dirname "$toolkit")")/bin
+    "$toolkit_bin/nvcc" --version > "$output/cutlass-params-compiler.txt"
+    grep -Fq 'V13.0.88' "$output/cutlass-params-compiler.txt"
+    "$toolkit_bin/cuobjdump" --dump-resource-usage "$image" > "$output/cutlass-device-functions.txt"
+    entry=$(awk '/^[[:space:]]*Function .*GemmShapeILi64ELi128ELi32E/ {
+        inside = $2; count++
+    } END { if (count != 1) exit 1; sub(/:$/, "", inside); print inside }' "$output/cutlass-device-functions.txt")
+    case "$entry" in _ZN7cutlass6Kernel* ) ;; *) exit 2 ;; esac
+    printf 'constexpr const char gb10_cutlass_1024_entry[] = "%s";\n' "$entry" > "$output/gb10_cutlass_1024_entry.inc"
+    (
+        cd "$output"
+        objcopy -I binary -O elf64-littleaarch64 -B aarch64 --set-section-alignment .data=16 \
+            --rename-section .data=.rodata,alloc,load,readonly,data,contents \
+            gb10_cutlass_1024.cubin gb10_cutlass_1024_image.o
+    )
+    # Compile the CUTLASS Params constructor for the host only. The exact
+    # screened SM121 bytes are the sole device program loaded by this profile.
+    toolkit_root=$(dirname "$(dirname "$toolkit")")
+    timeout --kill-after=5s 90s "$cxx" -std=c++17 -x cuda --cuda-host-only \
+        "--cuda-path=$toolkit_root" --cuda-gpu-arch=sm_80 -fPIC -fvisibility=hidden \
+        -O2 "-DSIMPLE_CUTLASS_1024_STAGES=$stages" "-I$include/cccl" "-I$cutlass/include" "-I$output" \
+        -c "$here/gb10_cutlass_1024_v1.cu" -o "$output/gb10_cutlass_1024_params.o"
+    nm -u "$output/gb10_cutlass_1024_params.o" > "$output/cutlass-params-undefined.txt"
+    if grep -Eq '[[:space:]](__cuda|cuda[A-Z])' "$output/cutlass-params-undefined.txt"; then
+        echo "unexpected CUDA runtime registration or dependency in host Params helper" >&2
+        exit 1
+    fi
+    sha256sum "$here/gb10_cutlass_1024_v1.cu" "$here/gb10_cutlass_1024_v1.h" \
+        "$output/gb10_cutlass_1024.cubin" "$output/gb10_cutlass_1024_entry.inc" \
+        > "$output/cutlass-input-sha256.txt"
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_CANDIDATE_1024_CUTLASS -Wl,-z,noexecstack \
+        "$output/gb10_cutlass_1024_params.o" "$output/gb10_cutlass_1024_image.o" "$@"
+fi
+if [ "$inherited_profile" = gb10-candidate-512-tma-1024-cutlass ] || [ "$inherited_profile" = gb10-candidate-512-tma-1024-cutlass-stage2 ] ||
+    [ "$inherited_profile" = gb10-candidate-512-tma-relu-1024-cutlass-stage2 ] || [ "$inherited_profile" = gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2 ] || [ "$inherited_profile" = gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2 ] || [ "$inherited_profile" = gb10-candidate-ordered-ragged-512-1024-fused-stage2 ]; then
+    tma_image="$output/gb10_tma_512.cubin"
+    if [ -n "${GB10_TMA512_SCREEN_CUBIN:-}" ]; then
+        case "$GB10_TMA512_SCREEN_CUBIN" in /*) ;; *) exit 2 ;; esac
+        cp "$GB10_TMA512_SCREEN_CUBIN" "$tma_image"
+    else
+        "$toolkit_bin/nvcc" -arch=sm_121 -O3 --cubin --resource-usage \
+            "$here/gb10_tma_512_v1.cu" -o "$tma_image" > "$output/tma512-resource-usage.txt" 2>&1
+    fi
+    case "$(sha256sum "$tma_image")" in
+        "aa9094aa15f6ee8fbd4a6aa5fe54855cd02e718dd8c9afcc3380a548f5e01de0 "*) ;;
+        *) echo "requires the exact screened SM121 TMA image" >&2; exit 2 ;;
+    esac
+    (
+        cd "$output"
+        objcopy -I binary -O elf64-littleaarch64 -B aarch64 --set-section-alignment .data=16 \
+            --rename-section .data=.rodata,alloc,load,readonly,data,contents \
+            gb10_tma_512.cubin gb10_tma_512_image.o
+    )
+    sha256sum "$here/gb10_tma_512_v1.cu" "$tma_image" > "$output/tma512-input-sha256.txt"
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_CANDIDATE_512_TMA "$output/gb10_tma_512_image.o" "$@"
+fi
+if [ "$inherited_profile" = gb10-candidate-512-tma-relu-1024-cutlass-stage2 ] || [ "$inherited_profile" = gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2 ] || [ "$inherited_profile" = gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2 ] || [ "$inherited_profile" = gb10-candidate-ordered-ragged-512-1024-fused-stage2 ]; then
+    tma_relu_image="$output/gb10_tma_512_relu.cubin"
+    if [ -n "${GB10_TMA512_RELU_SCREEN_CUBIN:-}" ]; then
+        case "$GB10_TMA512_RELU_SCREEN_CUBIN" in /*) ;; *) exit 2 ;; esac
+        cp "$GB10_TMA512_RELU_SCREEN_CUBIN" "$tma_relu_image"
+    else
+        "$toolkit_bin/nvcc" -arch=sm_121 -O3 --cubin --resource-usage -DSIMPLE_GB10_TMA512_RELU \
+            "$here/gb10_tma_512_v1.cu" -o "$tma_relu_image" > "$output/tma512-relu-resource-usage.txt" 2>&1
+    fi
+    case "$(sha256sum "$tma_relu_image")" in
+        "83421f03a0572cbda96e593813ad390b21afe46cf29c0930d3156741605c739b "*) ;;
+        *) echo "requires the exact screened fused SM121 TMA image" >&2; exit 2 ;;
+    esac
+    (
+        cd "$output"
+        objcopy -I binary -O elf64-littleaarch64 -B aarch64 --set-section-alignment .data=16 \
+            --rename-section .data=.rodata,alloc,load,readonly,data,contents \
+            gb10_tma_512_relu.cubin gb10_tma_512_relu_image.o
+    )
+    sha256sum "$here/gb10_tma_512_v1.cu" "$tma_relu_image" > "$output/tma512-relu-input-sha256.txt"
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_CANDIDATE_512_TMA_RELU "$output/gb10_tma_512_relu_image.o" "$@"
+fi
+if [ "$inherited_profile" = gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2 ] || [ "$inherited_profile" = gb10-candidate-ordered-ragged-512-1024-fused-stage2 ]; then
+    ordered_source="$here/gb10_ordered_ragged"
+    ordered_image="$output/gb10_ordered_ragged.cubin"
+    if [ -n "${GB10_ORDERED_RAGGED_SCREEN_CUBIN:-}" ]; then
+        case "$GB10_ORDERED_RAGGED_SCREEN_CUBIN" in /*) ;; *) exit 2 ;; esac
+        cp "$GB10_ORDERED_RAGGED_SCREEN_CUBIN" "$ordered_image"
+    else
+        (
+            cd "$output"
+            "$toolkit_bin/nvcc" --threads 1 -std=c++17 --ftz=false --fmad=false --ptx -arch=compute_80 \
+                "$ordered_source/ordered.cu" -o ordered.ptx
+            # ptxas embeds command-line details in the image note.
+            "$toolkit_bin/ptxas" -arch=sm_121 -v ordered.ptx -o ordered.sm121.cubin 2>ordered-ptxas.log
+            mv ordered.sm121.cubin "$ordered_image"
+        )
+    fi
+    case "$(sha256sum "$ordered_image")" in
+        "58a76f3f4940dee679f53100793c78c6a71362a1b275a5e29b9b219c875ae399 "*) ;;
+        *) echo "requires the exact screened ordered SM121 ragged image" >&2; exit 2 ;;
+    esac
+    (
+        cd "$output"
+        objcopy -I binary -O elf64-littleaarch64 -B aarch64 --set-section-alignment .data=16 \
+            --rename-section .data=.rodata,alloc,load,readonly,data,contents \
+            gb10_ordered_ragged.cubin gb10_ordered_ragged_image.o
+    )
+    sha256sum "$ordered_source/ordered.cu" "$ordered_source/fragments.hpp" "$ordered_image" \
+        > "$output/ordered-ragged-input-sha256.txt"
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_CANDIDATE_ORDERED_RAGGED "$output/gb10_ordered_ragged_image.o" "$@"
+fi
+if [ "$inherited_profile" = gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2 ] || [ "$inherited_profile" = gb10-candidate-ordered-ragged-512-1024-fused-stage2 ]; then
+    fused_source="${GB10_CUTLASS_1024_RELU_SCREEN_CUBIN:?set the exact qualified fused CUTLASS cubin}"
+    case "$fused_source" in /*) ;; *) exit 2 ;; esac
+    fused_image="$output/gb10_cutlass_1024_relu.cubin"
+    cp "$fused_source" "$fused_image"
+    case "$(sha256sum "$fused_image")" in
+        "9f783412c9e77b67903fe9f949d73dfc95cebaaa12ae4de32661532de05bf733 "*) ;;
+        *) echo "requires the exact qualified fused CUTLASS SM121 image" >&2; exit 2 ;;
+    esac
+    "$toolkit_bin/cuobjdump" --dump-resource-usage "$fused_image" > "$output/cutlass-relu-device-functions.txt"
+    fused_entry=$(awk '/^[[:space:]]*Function / {name=$2; count++}
+        END {sub(/:$/, "", name); if (count != 1 || name !~ /MmaPipelined/ || name !~ /OrderedRelu/) exit 1; print name}' \
+        "$output/cutlass-relu-device-functions.txt")
+    printf 'constexpr char entry[] = "%s";\n' "$fused_entry" > "$output/gb10_cutlass_1024_relu_entry.inc"
+    (
+        cd "$output"
+        objcopy -I binary -O elf64-littleaarch64 -B aarch64 --set-section-alignment .data=16 \
+            --rename-section .data=.rodata,alloc,load,readonly,data,contents \
+            gb10_cutlass_1024_relu.cubin gb10_cutlass_1024_relu_image.o
+    )
+    timeout --kill-after=5s 90s "$cxx" -std=c++17 -x cuda --cuda-host-only \
+        "--cuda-path=$toolkit_root" --cuda-gpu-arch=sm_80 -fPIC -fvisibility=hidden \
+        -O2 "-I$include/cccl" "-I$cutlass/include" "-I$output" \
+        -c "$here/gb10_cutlass_1024_relu_v1.cu" -o "$output/gb10_cutlass_1024_relu_params.o"
+    nm -u "$output/gb10_cutlass_1024_relu_params.o" > "$output/cutlass-relu-params-undefined.txt"
+    if grep -Eq '[[:space:]](__cuda|cuda[A-Z])' "$output/cutlass-relu-params-undefined.txt"; then
+        echo "unexpected CUDA runtime registration or dependency in fused host Params helper" >&2
+        exit 1
+    fi
+    sha256sum "$here/gb10_cutlass_1024_relu_v1.cu" "$here/gb10_cutlass_1024_relu_v1.h" \
+        "$here/gb10_cutlass_1024_relu_operator_v1.h" "$fused_image" "$output/gb10_cutlass_1024_relu_entry.inc" \
+        > "$output/cutlass-relu-input-sha256.txt"
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_CANDIDATE_1024_CUTLASS_RELU \
+        "$output/gb10_cutlass_1024_relu_params.o" "$output/gb10_cutlass_1024_relu_image.o" "$@"
+fi
+if [ "$profile" = gb10-candidate-ordered-ragged-256-512-1024-fused-stage2 ] || [ "$profile" = gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2 ]; then
+    source_256="$here/gb10_tensorop_256_relu_v1.cu"
+    image_256="$output/gb10_tensorop_256_relu.cubin"
+    # Preserve the translation-unit basename of the qualified native image.
+    cp "$source_256" "$output/tile.cu"
+    timeout --kill-after=5s 60s "$toolkit_bin/nvcc" --cubin -O3 -arch=sm_121 --ftz=false --fmad=false \
+        -Xptxas=-v "$output/tile.cu" -o "$image_256" > "$output/tensorop-256-relu-nvcc.log" 2>&1
+    printf '%s  %s\n' 4aea4bcd6fdfd2672312242cb8479d557fedeb9826ce349a1b98e1f9a9a7e599 "$image_256" |
+        sha256sum --strict -c - > "$output/tensorop-256-relu-verified.log"
+    (
+        cd "$output"
+        objcopy -I binary -O elf64-littleaarch64 -B aarch64 --set-section-alignment .data=16 \
+            --rename-section .data=.rodata,alloc,load,readonly,data,contents \
+            gb10_tensorop_256_relu.cubin gb10_tensorop_256_relu_image.o
+    )
+    sha256sum "$source_256" "$image_256" > "$output/tensorop-256-relu-input-sha256.txt"
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_CANDIDATE_256_TENSOROP_RELU "$output/gb10_tensorop_256_relu_image.o" "$@"
+fi
+if [ "$profile" = gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2 ]; then
+    source_128="$here/gb10_tensorop_128_relu_v1.cu"
+    image_128="$output/gb10_tensorop_128_relu.cubin"
+    # Rebuild the measured producer command with its stable source basename.
+    mkdir "$output/tensorop-128-source"
+    cp "$source_128" "$output/tensorop-128-source/tile.cu"
+    (
+        cd "$output/tensorop-128-source"
+        timeout --kill-after=5s 60s "$toolkit_bin/nvcc" -arch=sm_121 -std=c++17 -O3 --cubin --resource-usage \
+            tile.cu -o "$image_128"
+    ) > "$output/tensorop-128-relu-nvcc.log" 2>&1
+    printf '%s  %s\n' 8ad79fc6bc882c3af620e90ffca3664e8dba2941661df541d5979a733eee73a0 "$image_128" |
+        sha256sum --strict -c - > "$output/tensorop-128-relu-verified.log"
+    (
+        cd "$output"
+        objcopy -I binary -O elf64-littleaarch64 -B aarch64 --set-section-alignment .data=16 \
+            --rename-section .data=.rodata,alloc,load,readonly,data,contents \
+            gb10_tensorop_128_relu.cubin gb10_tensorop_128_relu_image.o
+    )
+    sha256sum "$source_128" "$image_128" > "$output/tensorop-128-relu-input-sha256.txt"
+    set -- -DSIMPLE_CUBLAS_TILE_GB10_CANDIDATE_128_TENSOROP_RELU "$output/gb10_tensorop_128_relu_image.o" "$@"
+fi
+printf 'profile: "%s"\n' "$profile" > "$output/profile.sdn"
+{
+    printf '%s\n' "$cxx" "$@"
+} > "$output/build-argv.txt"
+"$cxx" --version > "$output/compiler-version.txt"
+sha256sum "$cxx" "$implementation" "$here/simple_cublas_tile_aot_v1.h" "$symbols" \
+    "$here/../cutlass_aot/simple_cutlass_aot_v1.h" \
+    "$here/../cutlass_aot/simple_cutlass_aot_relu_v1.h" \
+    "$include/cuda.h" "$include/cublas_v2.h" "$include/cublas_api.h" \
+    "$include/cublasLt.h" "$include/cuda_runtime_api.h" \
+    "$cublas" "$cublaslt" "$driver" > "$output/input-sha256.txt"
+timeout --kill-after=5s 90s "$cxx" "$@"
+
+readelf -W -d "$output/$name" > "$output/elf-dynamic.txt"
+if grep -Eq '[(](RPATH|RUNPATH)[)]' "$output/elf-dynamic.txt"; then
+    echo "unexpected embedded library search path" >&2
+    exit 1
+fi
+grep -F '(SONAME)' "$output/elf-dynamic.txt" | grep -Fq "[$name]"
+for dependency in libcublas.so.13 libcublasLt.so.13 libcuda.so.1; do
+    grep -F '(NEEDED)' "$output/elf-dynamic.txt" | grep -Fq "[$dependency]"
+done
+readelf -W --dyn-syms "$output/$name" > "$output/elf-symbols.txt"
+awk '$7 != "UND" && $8 ~ /^rt_tile_aot_/ {print $8}' "$output/elf-symbols.txt" |
+    sort > "$output/exports.txt"
+sed -n 's/^        \(rt_tile_aot_.*\);$/\1@@SIMPLE_TILE_AOT_1.0/p' "$symbols" |
+    sort > "$output/expected-exports.txt"
+cmp "$output/expected-exports.txt" "$output/exports.txt"
+(cd "$output" && sha256sum "$name" > artifact-sha256.txt)
+printf '%s\n' "$output/$name"

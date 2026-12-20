@@ -1,0 +1,290 @@
+# @req REQ-TRK2-011
+# @req REQ-TRK2-012
+# @req NFR-TRK2-007
+# @req NFR-TRK2-008
+# Tracking v2 closure policy unit tests covering every §9 decision matrix row
+# and §13 policy case plus scope validation and non-coercing estimate rollups.
+
+use std.spec.*
+use std.common.database.tracking_taxonomy.{
+    TrackingApplicability, TrackingScopeConfidence, TrackingSelectorDim,
+    TrackingScopeSelector, TrackingComponentFamily, TrackingComponent,
+    TrackingWorkKind, TrackingEstimateMetric, TrackingEstimateState,
+    TrackingEstimateConfidence, TrackingUnknownReason, TrackingEffortEstimate,
+    TrackingClassification
+}
+use std.common.database.tracking_policy_v2.{
+    TrackingAcceptancePolicy, TrackingReceiptOutcome, TrackingDispositionKind,
+    TrackingClosureVerdictV2, TrackingAcceptanceCriterion, TrackingAcceptanceReceipt,
+    TrackingClosureEvaluationV2,
+    tracking_verdict_to_text, tracking_verdict_is_allowed,
+    tracking_policy_classify, tracking_policy_validate_scope,
+    tracking_policy_estimate_remaining, tracking_policy_evaluate_acceptance,
+    tracking_policy_explain_decision
+}
+
+fn make_cls(
+    id: text,
+    app: TrackingApplicability,
+    conf: TrackingScopeConfidence,
+    review_ref: text,
+    owner_ref: text
+) -> TrackingClassification:
+    TrackingClassification(
+        item_id: id,
+        applicability: app,
+        component: TrackingComponent(family: TrackingComponentFamily.Compiler, child: "backend"),
+        work_kind: TrackingWorkKind.Implementation,
+        confidence: conf,
+        root_owner_ref: owner_ref,
+        review_ref: review_ref,
+        assessed_at: "2026-12-13",
+        assessed_by: "tester"
+    )
+
+fn make_crit(
+    item_id: text,
+    crit_id: text,
+    route_ref: text,
+    policy: TrackingAcceptancePolicy
+) -> TrackingAcceptanceCriterion:
+    TrackingAcceptanceCriterion(
+        item_id: item_id,
+        criterion_id: crit_id,
+        test_ref: "test/01_unit/sample_spec.spl",
+        route_ref: route_ref,
+        policy: policy,
+        requirement_ref: "REQ-SAMPLE-001"
+    )
+
+fn make_receipt(
+    item_id: text,
+    crit_id: text,
+    rec_id: text,
+    outcome: TrackingReceiptOutcome,
+    executed: i64,
+    env_id: text,
+    mode: text,
+    backend: text,
+    sha: text,
+    evidence: text
+) -> TrackingAcceptanceReceipt:
+    TrackingAcceptanceReceipt(
+        item_id: item_id,
+        criterion_id: crit_id,
+        receipt_id: rec_id,
+        result: outcome,
+        executed_count: executed,
+        environment_id: env_id,
+        execution_mode: mode,
+        backend: backend,
+        stage: "stage2",
+        source_sha: sha,
+        artifact_digest: "blake3:abc",
+        evidence_ref: evidence,
+        recorded_at: "2026-12-13T00:00:00Z"
+    )
+
+fn sel(item_id: text, group_id: text, dim: TrackingSelectorDim, value: text) -> TrackingScopeSelector:
+    TrackingScopeSelector(item_id: item_id, group_id: group_id, dimension: dim, value: value)
+
+fn verdict_text(ev: TrackingClosureEvaluationV2) -> text:
+    tracking_verdict_to_text(ev.verdict)
+
+describe "tracking policy v2 closure matrix":
+    it "allows reviewed common fix with eligible passing receipt and preserves release gate independence":
+        val cls = make_cls("bug_common", TrackingApplicability.Common, TrackingScopeConfidence.Reviewed, "rev-001", "src/compiler/50.mir/lower.spl")
+        val crit = make_crit("bug_common", "c1", "", TrackingAcceptancePolicy.OneEligible)
+        val rec = make_receipt("bug_common", "c1", "r1", TrackingReceiptOutcome.Pass, 4, "linux-x86_64", "compiled", "llvm", "deadbeef", "build/log.txt")
+        val ev = tracking_policy_evaluate_acceptance(cls, [], [crit], [rec], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev)).to_equal("allowed_common_global")
+        expect(tracking_verdict_is_allowed(ev.verdict)).to_equal(true)
+        expect(ev.covered_by_common.len()).to_be_greater_than(0)
+        expect(ev.covered_by_common[0]).to_contain("covered_by_common_receipt:c1:linux-x86_64")
+        expect(ev.release_qualification_independent).to_equal(true)
+        val explanation = tracking_policy_explain_decision(cls, ev)
+        expect(explanation).to_contain("verdict: allowed_common_global")
+        expect(explanation).to_contain("inferred_coverage:")
+
+    it "refuses unknown applicability even with a passing Linux receipt":
+        val cls = make_cls("bug_unk", TrackingApplicability.Unknown, TrackingScopeConfidence.Reviewed, "rev-002", "src/app/cli/main.spl")
+        val crit = make_crit("bug_unk", "c1", "", TrackingAcceptancePolicy.OneEligible)
+        val rec = make_receipt("bug_unk", "c1", "r1", TrackingReceiptOutcome.Pass, 1, "linux-x86_64", "interpreter", "", "abc123", "log")
+        val ev = tracking_policy_evaluate_acceptance(cls, [], [crit], [rec], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev)).to_equal("needs_triage")
+        expect(tracking_verdict_is_allowed(ev.verdict)).to_equal(false)
+
+    it "refuses candidate and unreviewed common classifications":
+        val cand = make_cls("bug_cand", TrackingApplicability.Common, TrackingScopeConfidence.Candidate, "", "src/lib/core.spl")
+        val unrev = make_cls("bug_unrev", TrackingApplicability.Common, TrackingScopeConfidence.Unreviewed, "", "src/lib/core.spl")
+        val crit = make_crit("bug_cand", "c1", "", TrackingAcceptancePolicy.OneEligible)
+        val rec = make_receipt("bug_cand", "c1", "r1", TrackingReceiptOutcome.Pass, 3, "linux-x86_64", "interpreter", "", "abc123", "log")
+        val ev_cand = tracking_policy_evaluate_acceptance(cand, [], [crit], [rec], TrackingDispositionKind.Fixed)
+        val ev_unrev = tracking_policy_evaluate_acceptance(unrev, [], [crit], [rec], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev_cand)).to_equal("refused_unreviewed_scope")
+        expect(verdict_text(ev_unrev)).to_equal("refused_unreviewed_scope")
+        expect(tracking_verdict_is_allowed(ev_cand.verdict)).to_equal(false)
+
+    it "refuses wrong execution route when backend=llvm/execution=aot is required and only interpreter ran":
+        val cls = make_cls("bug_route", TrackingApplicability.Common, TrackingScopeConfidence.Reviewed, "rev-003", "src/compiler/70.backend/llvm.spl")
+        val sels = [
+            sel("bug_route", "llvm_aot", TrackingSelectorDim.Backend, "llvm"),
+            sel("bug_route", "llvm_aot", TrackingSelectorDim.Execution, "aot")
+        ]
+        val crit = make_crit("bug_route", "c1", "llvm_aot", TrackingAcceptancePolicy.OneEligible)
+        val rec = make_receipt("bug_route", "c1", "r1", TrackingReceiptOutcome.Pass, 2, "linux-x86_64", "interpreter", "cranelift", "sha1", "ev1")
+        val ev = tracking_policy_evaluate_acceptance(cls, sels, [crit], [rec], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev)).to_equal("refused_wrong_route")
+        expect(tracking_verdict_is_allowed(ev.verdict)).to_equal(false)
+
+    it "refuses wrong platform when platform_specific target_os=linux is tested only on macos":
+        val cls = make_cls("bug_plat", TrackingApplicability.PlatformSpecific, TrackingScopeConfidence.Reviewed, "rev-004", "src/os/linux.spl")
+        val sels = [sel("bug_plat", "linux_only", TrackingSelectorDim.TargetOs, "linux")]
+        val crit = make_crit("bug_plat", "c1", "linux_only", TrackingAcceptancePolicy.SpecificEnv)
+        val rec = make_receipt("bug_plat", "c1", "r1", TrackingReceiptOutcome.Pass, 5, "macos-aarch64", "compiled", "llvm", "sha2", "ev2")
+        val ev = tracking_policy_evaluate_acceptance(cls, sels, [crit], [rec], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev)).to_equal("refused_wrong_platform")
+        expect(tracking_verdict_is_allowed(ev.verdict)).to_equal(false)
+
+    it "refuses contradictory failure even when another lane passes":
+        val cls = make_cls("bug_contra", TrackingApplicability.Common, TrackingScopeConfidence.Reviewed, "rev-005", "src/compiler/30.types/infer.spl")
+        val crit = make_crit("bug_contra", "c1", "", TrackingAcceptancePolicy.OneEligible)
+        val r_pass = make_receipt("bug_contra", "c1", "r1", TrackingReceiptOutcome.Pass, 5, "linux-x86_64", "compiled", "llvm", "sha3", "ev3")
+        val r_fail = make_receipt("bug_contra", "c1", "r2", TrackingReceiptOutcome.Fail, 1, "windows-x86_64", "compiled", "llvm", "sha3", "ev4")
+        val ev = tracking_policy_evaluate_acceptance(cls, [], [crit], [r_pass, r_fail], TrackingDispositionKind.Fixed)
+        expect(verdict_text(ev)).to_equal("refused_contradictory_failure")
+        expect(tracking_verdict_is_allowed(ev.verdict)).to_equal(false)
+
+    it "refuses skip, timeout, not_run, stale, invalid, empty metadata, zero executed_count, and missing criteria":
+        val cls = make_cls("bug_inv", TrackingApplicability.Common, TrackingScopeConfidence.Reviewed, "rev-006", "src/lib/io.spl")
+        val crit = make_crit("bug_inv", "c1", "", TrackingAcceptancePolicy.OneEligible)
+
+        val no_crit = tracking_policy_evaluate_acceptance(cls, [], [], [], TrackingDispositionKind.Fixed)
+        expect(verdict_text(no_crit)).to_equal("refused_missing_evidence")
+
+        for non_pass in [TrackingReceiptOutcome.Skip, TrackingReceiptOutcome.Timeout, TrackingReceiptOutcome.NotRun, TrackingReceiptOutcome.Stale, TrackingReceiptOutcome.Invalid]:
+            val rec = make_receipt("bug_inv", "c1", "r_np", non_pass, 1, "linux-x86_64", "interpreter", "", "sha4", "ev5")
+            val ev = tracking_policy_evaluate_acceptance(cls, [], [crit], [rec], TrackingDispositionKind.Fixed)
+            expect(verdict_text(ev)).to_equal("verification_pending")
+            expect(tracking_verdict_is_allowed(ev.verdict)).to_equal(false)
+
+        val no_sha = make_receipt("bug_inv", "c1", "r_sha", TrackingReceiptOutcome.Pass, 1, "linux-x86_64", "interpreter", "", "", "ev5")
+        val no_ev = make_receipt("bug_inv", "c1", "r_ev", TrackingReceiptOutcome.Pass, 1, "linux-x86_64", "interpreter", "", "sha4", "")
+        val zero_exec = make_receipt("bug_inv", "c1", "r_zero", TrackingReceiptOutcome.Pass, 0, "linux-x86_64", "interpreter", "", "sha4", "ev5")
+        expect(verdict_text(tracking_policy_evaluate_acceptance(cls, [], [crit], [no_sha], TrackingDispositionKind.Fixed))).to_equal("refused_invalid_receipt")
+        expect(verdict_text(tracking_policy_evaluate_acceptance(cls, [], [crit], [no_ev], TrackingDispositionKind.Fixed))).to_equal("refused_invalid_receipt")
+        expect(verdict_text(tracking_policy_evaluate_acceptance(cls, [], [crit], [zero_exec], TrackingDispositionKind.Fixed))).to_equal("refused_invalid_receipt")
+
+    it "allows not_applicable doc item via artifact_review without fake OS execution":
+        var doc_cls = make_cls("doc_item", TrackingApplicability.NotApplicable, TrackingScopeConfidence.Reviewed, "rev-doc", "doc/07_guide/readme.md")
+        doc_cls.component = TrackingComponent(family: TrackingComponentFamily.Docs, child: "")
+        doc_cls.work_kind = TrackingWorkKind.Documentation
+        val crit = make_crit("doc_item", "c_doc", "", TrackingAcceptancePolicy.ArtifactReview)
+        val rec = make_receipt("doc_item", "c_doc", "r_doc", TrackingReceiptOutcome.Pass, 0, "", "review", "", "sha_doc", "doc/07_guide/readme.md")
+        val ev = tracking_policy_evaluate_acceptance(doc_cls, [], [crit], [rec], TrackingDispositionKind.Completed)
+        expect(verdict_text(ev)).to_equal("allowed_route_complete")
+        expect(tracking_verdict_is_allowed(ev.verdict)).to_equal(true)
+
+    it "requires all distinct selector groups for multi_platform items before allowing closure":
+        val cls = make_cls("bug_mp", TrackingApplicability.MultiPlatform, TrackingScopeConfidence.Reviewed, "rev-mp", "src/os/fs.spl")
+        val sels = [
+            sel("bug_mp", "g_linux", TrackingSelectorDim.TargetOs, "linux"),
+            sel("bug_mp", "g_freebsd", TrackingSelectorDim.TargetOs, "freebsd")
+        ]
+        val crit = make_crit("bug_mp", "c_mp", "", TrackingAcceptancePolicy.AllRequiredRoutes)
+        val r_linux = make_receipt("bug_mp", "c_mp", "r1", TrackingReceiptOutcome.Pass, 3, "linux-x86_64", "compiled", "llvm", "sha_mp", "ev_l")
+        val partial = tracking_policy_evaluate_acceptance(cls, sels, [crit], [r_linux], TrackingDispositionKind.Fixed)
+        expect(tracking_verdict_is_allowed(partial.verdict)).to_equal(false)
+        expect(partial.missing_criteria).to_contain("c_mp:g_freebsd")
+
+        val no_receipts = tracking_policy_evaluate_acceptance(cls, sels, [crit], [], TrackingDispositionKind.Fixed)
+        expect(verdict_text(no_receipts)).to_equal("verification_pending")
+
+        val r_freebsd = make_receipt("bug_mp", "c_mp", "r2", TrackingReceiptOutcome.Pass, 3, "freebsd-x86_64", "compiled", "llvm", "sha_mp", "ev_f")
+        val complete = tracking_policy_evaluate_acceptance(cls, sels, [crit], [r_linux, r_freebsd], TrackingDispositionKind.Fixed)
+        expect(verdict_text(complete)).to_equal("allowed_route_complete")
+        expect(tracking_verdict_is_allowed(complete.verdict)).to_equal(true)
+
+    it "allows non-fix terminal dispositions without requiring runtime verification receipts":
+        val cls = make_cls("bug_dup", TrackingApplicability.Unknown, TrackingScopeConfidence.Unreviewed, "", "")
+        for disp in [TrackingDispositionKind.Duplicate, TrackingDispositionKind.Obsolete, TrackingDispositionKind.Invalid, TrackingDispositionKind.Wontfix, TrackingDispositionKind.Superseded]:
+            val ev = tracking_policy_evaluate_acceptance(cls, [], [], [], disp)
+            expect(verdict_text(ev)).to_equal("allowed_non_fix_terminal")
+            expect(tracking_verdict_is_allowed(ev.verdict)).to_equal(true)
+
+    it "validates classification review refs and selector presence for scoped applicability":
+        val bad_reviewed = make_cls("b1", TrackingApplicability.Common, TrackingScopeConfidence.Reviewed, "", "")
+        val classify_bad = match tracking_policy_classify(bad_reviewed):
+            Ok(_): "<ok>"
+            Err(why): why
+        expect(classify_bad).to_contain("requires review_ref and root_owner_ref")
+
+        val plat_cls = make_cls("b2", TrackingApplicability.PlatformSpecific, TrackingScopeConfidence.Reviewed, "rev", "src/x.spl")
+        val empty_sel_msg = match tracking_policy_validate_scope(plat_cls, []):
+            Ok(_): "<ok>"
+            Err(why): why
+        expect(empty_sel_msg).to_contain("requires at least one scope selector")
+
+        val wild_sel_msg = match tracking_policy_validate_scope(plat_cls, [sel("b2", "g1", TrackingSelectorDim.TargetOs, "*")]):
+            Ok(_): "<ok>"
+            Err(why): why
+        expect(wild_sel_msg).to_contain("cannot use unknown or wildcard")
+
+    it "rolls up known minute ranges while counting unknown and blocked-lead items separately without zero coercion":
+        val ests: [TrackingEffortEstimate] = [
+            TrackingEffortEstimate(
+                item_id: "i1", estimate_id: "e1", phase: "fix",
+                metric: TrackingEstimateMetric.Active, state: TrackingEstimateState.Estimated,
+                low_min: Some(15), likely_min: Some(30), high_min: Some(60),
+                confidence: TrackingEstimateConfidence.High, unknown_reason: TrackingUnknownReason.NoneValue,
+                basis_ref: "", assessed_at: "2026-12-13", assessed_by: "a"
+            ),
+            TrackingEffortEstimate(
+                item_id: "i2", estimate_id: "e2", phase: "fix",
+                metric: TrackingEstimateMetric.Active, state: TrackingEstimateState.Estimated,
+                low_min: Some(10), likely_min: Some(20), high_min: Some(40),
+                confidence: TrackingEstimateConfidence.Medium, unknown_reason: TrackingUnknownReason.NoneValue,
+                basis_ref: "", assessed_at: "2026-12-13", assessed_by: "a"
+            ),
+            TrackingEffortEstimate(
+                item_id: "i3", estimate_id: "e3", phase: "fix",
+                metric: TrackingEstimateMetric.Active, state: TrackingEstimateState.Unknown,
+                low_min: None, likely_min: None, high_min: None,
+                confidence: TrackingEstimateConfidence.Unknown, unknown_reason: TrackingUnknownReason.Untriaged,
+                basis_ref: "", assessed_at: "2026-12-13", assessed_by: "a"
+            ),
+            TrackingEffortEstimate(
+                item_id: "i1", estimate_id: "e4", phase: "verify",
+                metric: TrackingEstimateMetric.Machine, state: TrackingEstimateState.Estimated,
+                low_min: Some(5), likely_min: Some(10), high_min: Some(15),
+                confidence: TrackingEstimateConfidence.High, unknown_reason: TrackingUnknownReason.NoneValue,
+                basis_ref: "", assessed_at: "2026-12-13", assessed_by: "a"
+            ),
+            TrackingEffortEstimate(
+                item_id: "i3", estimate_id: "e5", phase: "verify",
+                metric: TrackingEstimateMetric.Machine, state: TrackingEstimateState.Unknown,
+                low_min: None, likely_min: None, high_min: None,
+                confidence: TrackingEstimateConfidence.Unknown, unknown_reason: TrackingUnknownReason.UnavailableHost,
+                basis_ref: "", assessed_at: "2026-12-13", assessed_by: "a"
+            ),
+            TrackingEffortEstimate(
+                item_id: "i_blk", estimate_id: "e6", phase: "wait",
+                metric: TrackingEstimateMetric.Lead, state: TrackingEstimateState.Unknown,
+                low_min: None, likely_min: None, high_min: None,
+                confidence: TrackingEstimateConfidence.Unknown, unknown_reason: TrackingUnknownReason.MissingArtifact,
+                basis_ref: "", assessed_at: "2026-12-13", assessed_by: "a"
+            )
+        ]
+        val rollup = tracking_policy_estimate_remaining(ests, ["i_blk"], 4)
+        expect(rollup.total_items).to_equal(4)
+        expect(rollup.active_known_count).to_equal(2)
+        expect(rollup.active_unknown_count).to_equal(1)
+        expect(rollup.active_low_min).to_equal(25)
+        expect(rollup.active_likely_min).to_equal(50)
+        expect(rollup.active_high_min).to_equal(100)
+        expect(rollup.machine_known_count).to_equal(1)
+        expect(rollup.machine_unknown_count).to_equal(1)
+        expect(rollup.machine_low_min).to_equal(5)
+        expect(rollup.machine_likely_min).to_equal(10)
+        expect(rollup.machine_high_min).to_equal(15)
+        expect(rollup.blocked_unknown_lead_count).to_equal(1)

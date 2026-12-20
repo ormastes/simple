@@ -1,0 +1,109 @@
+"""
+## Purpose and audience
+Purpose: Pin an auto-width floated `<button>` to its exact label width
+against Chrome 159. `Alpha` at 13.333 px makes a 50.09375 px button (51 px at
+4x: 200.40625 device px); the engine lays the box out 51 px wide (the label
+rounded up). A right float hangs from the line edge, so Chrome starts it at
+300 - 50.09375 = 249.906 and paints 250..299 (device 1000..1199); the engine
+painted 249..299 (996..1199) with the label a px left. What follows a left
+float starts at its exact right edge, 50.09375, not at 51.
+Audience: web renderer / float layout maintainers.
+Chrome oracle (Chrome for Testing 159, `--headless=new --disable-gpu
+--hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--window-size=400,620`, `--force-device-scale-factor` 1 and 4) of the page
+`_page()` below. Mismatching px (> 8 levels per channel), base -> fix:
+| page | k=1 | k=4 |
+|------|-----|-----|
+| right float + left float with `xx after` | 583 -> 37 | 6943 -> 972 |
+The rest is the text beside the left float: a line beside a float opens at
+the float's whole-px edge (50), Chrome at 50.09375 (device 200.40625).
+Tolerance: 8 levels per channel, the catalog differ's own tolerance
+(src/app/ui/chrome_showcase/pixel_diff.spl TOLERANCE).
+"""
+
+"""
+Traceability: REQ-LIB-GC-ASYNC-MUT-001 - a floated auto-width button is its exact label width.
+"""
+
+# @tag: unit, browser_engine, layout, float, chrome159
+
+use std.spec.*
+use std.io_runtime.{file_exists}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixels_with_viewport}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_at_device_scale}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val TOL: i64 = 8
+val W: i32 = 400
+val H: i32 = 100
+
+fn _page() -> text:
+    "<html><head><style>body { margin: 0; background-color: #ffffff; } .w { width: 300px; height: 40px; font: 13.333px Arial; color: #000000; }</style></head><body><div class=\"w\"><button style=\"float: right\">Alpha</button></div><div class=\"w\"><button style=\"float: left\">Alpha</button><span>xx after</span></div></body></html>"
+
+fn _chan(v: u32, shift: u32) -> i64:
+    ((v >> shift) & 0xFFu32).to_i64()
+
+# Every channel of pixel (x, y) is within TOL of Chrome's `want`.
+fn _near(px: [u32], w: i32, x: i32, y: i32, want: u32) -> bool:
+    val got = px[y * w + x] & 0xFFFFFFu32
+    var ok = true
+    var shift: u32 = 0u32
+    while shift <= 16u32:
+        var d = _chan(got, shift) - _chan(want, shift)
+        if d < 0: d = 0 - d
+        if d > TOL: ok = false
+        shift = shift + 8u32
+    ok
+
+fn _render(k: i32) -> [u32]:
+    if k == 1:
+        return render_html_to_pixels_with_viewport(_page(), W, H).pixel_data
+    simple_web_render_html_to_pixels_at_device_scale(_page(), W, H, k)
+
+describe "floated auto-width button exact width against Chrome 159":
+    it "AC-1: right float paints 250..299 with its label at 257.906 (1x)":
+        if not file_exists(SANS):
+            skip("button_float_exact_width_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render(1)
+        expect(px.len()).to_equal(W * H)
+        step("frame (249,10) ffffff, (250,10) 767676; label (270,9) d19543, (276,10) 2c70ba, (264,11) 000007")
+        expect(_near(px, W, 249, 10, 0xffffffu32)).to_equal(true)
+        expect(_near(px, W, 250, 10, 0x767676u32)).to_equal(true)
+        expect(_near(px, W, 270, 9, 0xd19543u32)).to_equal(true)
+        expect(_near(px, W, 276, 10, 0x2c70bau32)).to_equal(true)
+        expect(_near(px, W, 264, 11, 0x000007u32)).to_equal(true)
+    it "AC-2: what follows a left float starts at 50.09 (1x)":
+        if not file_exists(SANS):
+            skip("button_float_exact_width_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render(1)
+        step("(73,48) 479fdf, (78,43) 67bfef, (59,48) 8f3f07, (94,45) f7ffff")
+        expect(_near(px, W, 73, 48, 0x479fdfu32)).to_equal(true)
+        expect(_near(px, W, 78, 43, 0x67bfefu32)).to_equal(true)
+        expect(_near(px, W, 59, 48, 0x8f3f07u32)).to_equal(true)
+        expect(_near(px, W, 94, 45, 0xf7ffffu32)).to_equal(true)
+    it "AC-3: right float paints device 1000..1199 at 4x":
+        if not file_exists(SANS):
+            skip("button_float_exact_width_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render(4)
+        expect(px.len()).to_equal(W * 4 * H * 4)
+        step("frame (999,40) ffffff, (1000,40) 767676; label (1068,22) efefef, (1072,22) 000000, (1109,22) efefef, (1114,22) 000000")
+        expect(_near(px, W * 4, 999, 40, 0xffffffu32)).to_equal(true)
+        expect(_near(px, W * 4, 1000, 40, 0x767676u32)).to_equal(true)
+        expect(_near(px, W * 4, 1068, 22, 0xefefefu32)).to_equal(true)
+        expect(_near(px, W * 4, 1072, 22, 0x000000u32)).to_equal(true)
+        expect(_near(px, W * 4, 1109, 22, 0xefefefu32)).to_equal(true)
+        expect(_near(px, W * 4, 1114, 22, 0x000000u32)).to_equal(true)
+    it "AC-4: left float ends at device 200 and its follower starts there at 4x":
+        if not file_exists(SANS):
+            skip("button_float_exact_width_chrome159_spec", "no Liberation Sans on this host")
+            return
+        val px = _render(4)
+        step("frame (199,200) 767676, (200,200) ffffff; follower (307,170) 000000, (314,170) ffffff, (304,174) 000000")
+        expect(_near(px, W * 4, 199, 200, 0x767676u32)).to_equal(true)
+        expect(_near(px, W * 4, 200, 200, 0xffffffu32)).to_equal(true)
+        expect(_near(px, W * 4, 307, 170, 0x000000u32)).to_equal(true)
+        expect(_near(px, W * 4, 314, 170, 0xffffffu32)).to_equal(true)
+        expect(_near(px, W * 4, 304, 174, 0x000000u32)).to_equal(true)

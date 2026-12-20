@@ -1,0 +1,291 @@
+# reason: 3-way synchronization plan metadata tracks integer counts, deltas, and hash-fenced boolean guards
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Loss-aware 3-way lens synchronization for CID <-> CLI/UI/Config (`std-structural`, L4).
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.lossless_patch_v1.{
+    SdnLosslessPatchOpV1, SdnLosslessPatchPlanV1,
+    sdn_patch_set_scalar_v1, sdn_lossless_plan_v1, sdn_lossless_apply_fenced_v1
+}
+use std.common.structural.cid_types_v1.{
+    CID_SYNC_PLAN_SCHEMA_V1, CidBundleV1, CidConceptV1,
+    cid_find_concept_v1, cid_is_one_way_v1
+}
+use std.common.structural.cid_sdn_codec_v1.{
+    cid_decode_bundle_sdn_v1, cid_validate_bundle_v1
+}
+
+pub enum CidSyncDirectionV1:
+    FromCli
+    FromConfig
+    FromUi
+    Reconcile
+
+pub enum CidSyncConflictKindV1:
+    DivergentSharedField
+    DeleteModifyConflict
+    LossyConversionRefused
+    GeneratedArtifactEdited
+    AmbiguousDisplayLabelOnly
+    ConcurrentHashMismatch
+
+pub struct CidSyncDeltaV1:
+    subject_id: text
+    field_name: text
+    target_surface: text
+    old_value: text
+    new_value: text
+
+pub struct CidSyncConflictV1:
+    kind: CidSyncConflictKindV1
+    subject_id: text
+    field_name: text
+    cid_value: text
+    surface_value: text
+    detail: text
+
+pub struct CidSyncFilePatchV1:
+    file_role: text
+    expected_sha256: text
+    ops: [SdnLosslessPatchOpV1]
+
+pub struct CidSyncPlanV1:
+    plan_id: text
+    direction: CidSyncDirectionV1
+    deltas: [CidSyncDeltaV1]
+    conflicts: [CidSyncConflictV1]
+    file_patches: [CidSyncFilePatchV1]
+    has_changes: bool
+
+pub fn cid_sync_direction_name_v1(dir: CidSyncDirectionV1) -> text:
+    match dir:
+        case CidSyncDirectionV1.FromCli: "from-cli"
+        case CidSyncDirectionV1.FromConfig: "from-config"
+        case CidSyncDirectionV1.FromUi: "from-ui"
+        case CidSyncDirectionV1.Reconcile: "reconcile"
+
+pub fn cid_sync_conflict_code_v1(kind: CidSyncConflictKindV1) -> text:
+    match kind:
+        case CidSyncConflictKindV1.DivergentSharedField: "SYNC_DIVERGENT_SHARED_FIELD"
+        case CidSyncConflictKindV1.DeleteModifyConflict: "SYNC_DELETE_MODIFY_CONFLICT"
+        case CidSyncConflictKindV1.LossyConversionRefused: "SYNC_LOSSY_CONVERSION_REFUSED"
+        case CidSyncConflictKindV1.GeneratedArtifactEdited: "SYNC_GENERATED_EDITED"
+        case CidSyncConflictKindV1.AmbiguousDisplayLabelOnly: "SYNC_AMBIGUOUS_DISPLAY_LABEL_ONLY"
+        case CidSyncConflictKindV1.ConcurrentHashMismatch: "SDN_CONCURRENT_MODIFICATION"
+
+fn _concept_shared_default(c: CidConceptV1) -> text:
+    if c.default_raw != "":
+        return c.default_raw
+    ""
+
+fn _surface_concept_link(bundle: CidBundleV1, concept_id: text, surface_role: text) -> text:
+    if surface_role == "cli":
+        for item in bundle.cli.items:
+            if item.concept_id == concept_id:
+                return item.id
+    elif surface_role == "ui":
+        for item in bundle.ui.items:
+            if item.concept_id == concept_id:
+                return item.id
+    elif surface_role == "config":
+        for g in bundle.config.groups:
+            for item in g.items:
+                if item.concept_id == concept_id:
+                    return item.id
+    ""
+
+fn _concept_short_key(concept_id: text) -> text:
+    val parts = concept_id.split(".")
+    if parts.len() > 0:
+        return parts[parts.len() - 1]
+    concept_id
+
+pub fn cid_plan_sync_v1(
+    base: CidBundleV1?,
+    current: CidBundleV1,
+    direction: CidSyncDirectionV1,
+    generated_hashes_ok: bool,
+    file_hashes: Dict<text, text>
+) -> CidSyncPlanV1:
+    var deltas: [CidSyncDeltaV1] = []
+    var conflicts: [CidSyncConflictV1] = []
+    var cid_ops: [SdnLosslessPatchOpV1] = []
+    var cli_ops: [SdnLosslessPatchOpV1] = []
+    if not generated_hashes_ok:
+        conflicts.push(CidSyncConflictV1(
+            kind: CidSyncConflictKindV1.GeneratedArtifactEdited,
+            subject_id: current.cid.namespace,
+            field_name: "generated_manifest",
+            cid_value: "expected",
+            surface_value: "edited",
+            detail: "Hand-edited @generated artifact cannot be reverse-synced automatically"
+        ))
+    # Detect UI controls without explicit concept_id (refuse auto-link by display label alone).
+    for ui_item in current.ui.items:
+        if ui_item.concept_id == "":
+            conflicts.push(CidSyncConflictV1(
+                kind: CidSyncConflictKindV1.AmbiguousDisplayLabelOnly,
+                subject_id: ui_item.id,
+                field_name: "concept",
+                cid_value: "(missing)",
+                surface_value: ui_item.display_label,
+                detail: "UI item lacks explicit concept ID; display label similarity cannot auto-link"
+            ))
+    # Detect delete/modify or dangling concept on CLI/UI/Config items.
+    for cli_item in current.cli.items:
+        if cli_item.concept_id != "":
+            match cid_find_concept_v1(current.cid, cli_item.concept_id):
+                case None:
+                    conflicts.push(CidSyncConflictV1(
+                        kind: CidSyncConflictKindV1.DeleteModifyConflict,
+                        subject_id: cli_item.id,
+                        field_name: "concept",
+                        cid_value: "(deleted)",
+                        surface_value: cli_item.concept_id,
+                        detail: "CLI binding references missing/removed concept"
+                    ))
+                case Some(c):
+                    if cid_is_one_way_v1(c.conversion) and (direction == CidSyncDirectionV1.FromCli or direction == CidSyncDirectionV1.Reconcile) and cli_item.override_default != "":
+                        conflicts.push(CidSyncConflictV1(
+                            kind: CidSyncConflictKindV1.LossyConversionRefused,
+                            subject_id: c.id,
+                            field_name: "default_value",
+                            cid_value: _concept_shared_default(c),
+                            surface_value: cli_item.override_default,
+                            detail: "One-way conversion refuses reverse sync without explicit reducer"
+                        ))
+                    elif cli_item.override_default != "" and cli_item.override_default != _concept_shared_default(c):
+                        val base_val = match base:
+                            case Some(b):
+                                match cid_find_concept_v1(b.cid, c.id):
+                                    case Some(bc): _concept_shared_default(bc)
+                                    case None: _concept_shared_default(c)
+                            case None: _concept_shared_default(c)
+                        val cid_changed = _concept_shared_default(c) != base_val
+                        val cli_changed = cli_item.override_default != base_val
+                        if cid_changed and cli_changed and _concept_shared_default(c) != cli_item.override_default:
+                            conflicts.push(CidSyncConflictV1(
+                                kind: CidSyncConflictKindV1.DivergentSharedField,
+                                subject_id: c.id,
+                                field_name: "default_value",
+                                cid_value: _concept_shared_default(c),
+                                surface_value: cli_item.override_default,
+                                detail: "Both CID and CLI changed shared field to different values"
+                            ))
+                        elif (direction == CidSyncDirectionV1.FromCli or direction == CidSyncDirectionV1.Reconcile) and not cid_changed and cli_changed:
+                            val sk = _concept_short_key(c.id)
+                            deltas.push(CidSyncDeltaV1(
+                                subject_id: c.id,
+                                field_name: "default_value",
+                                target_surface: "cid",
+                                old_value: _concept_shared_default(c),
+                                new_value: cli_item.override_default
+                            ))
+                            cid_ops.push(sdn_patch_set_scalar_v1("concepts." + sk + ".default_value", cli_item.override_default))
+    # Check missing surface link propagation from base vs current CID.
+    for c in current.cid.concepts:
+        for cl in c.cli_links:
+            var found_cli = false
+            for ci in current.cli.items:
+                if ci.id == cl:
+                    found_cli = true
+                    if ci.concept_id != "" and ci.concept_id != c.id:
+                        conflicts.push(CidSyncConflictV1(
+                            kind: CidSyncConflictKindV1.DivergentSharedField,
+                            subject_id: ci.id,
+                            field_name: "concept",
+                            cid_value: c.id,
+                            surface_value: ci.concept_id,
+                            detail: "CLI item links to a different concept ID than CID cli_links"
+                        ))
+            if not found_cli and _surface_concept_link(current, c.id, "cli") == "" and c.cli_links.len() > 0:
+                deltas.push(CidSyncDeltaV1(
+                    subject_id: c.id,
+                    field_name: "cli_links",
+                    target_surface: "cli",
+                    old_value: "",
+                    new_value: cl
+                ))
+    var patches: [CidSyncFilePatchV1] = []
+    if cid_ops.len() > 0:
+        val h = if file_hashes.contains_key("cid"): file_hashes["cid"] else: ""
+        patches.push(CidSyncFilePatchV1(file_role: "cid", expected_sha256: h, ops: cid_ops))
+    if cli_ops.len() > 0:
+        val h = if file_hashes.contains_key("cli"): file_hashes["cli"] else: ""
+        patches.push(CidSyncFilePatchV1(file_role: "cli", expected_sha256: h, ops: cli_ops))
+    val pid_input = current.cid.namespace + ":" + cid_sync_direction_name_v1(direction) + ":" + deltas.len().to_text() + ":" + conflicts.len().to_text()
+    CidSyncPlanV1(
+        plan_id: "plan-" + sha256_text(pid_input).slice(0, 12),
+        direction: direction,
+        deltas: deltas,
+        conflicts: conflicts,
+        file_patches: patches,
+        has_changes: deltas.len() > 0 or patches.len() > 0
+    )
+
+pub fn cid_apply_sync_plan_transactional_v1(
+    files: Dict<text, text>,
+    plan: CidSyncPlanV1
+) -> Result<Dict<text, text>, text>:
+    if plan.conflicts.len() > 0:
+        val c0 = plan.conflicts[0]
+        return Err(cid_sync_conflict_code_v1(c0.kind) + ":" + c0.subject_id + ":" + c0.detail)
+    if not plan.has_changes:
+        return Ok(files)
+    # Stage into a fresh dictionary so any failure rolls back untouched.
+    var staged: Dict<text, text> = {}
+    for k in files.keys():
+        staged[k] = files[k]
+    for fp in plan.file_patches:
+        if not staged.contains_key(fp.file_role):
+            return Err("SYNC_MISSING_FILE_ROLE:" + fp.file_role)
+        val cur_text = staged[fp.file_role]
+        val actual_sha = sha256_text(cur_text)
+        if fp.expected_sha256 != "" and actual_sha != fp.expected_sha256:
+            return Err("SDN_CONCURRENT_MODIFICATION:" + fp.file_role)
+        val lplan = sdn_lossless_plan_v1(cur_text, fp.ops)?
+        val patched = sdn_lossless_apply_fenced_v1(cur_text, lplan)?
+        staged[fp.file_role] = patched
+    val cid_s = if staged.contains_key("cid"): staged["cid"] else: ""
+    val cli_s = if staged.contains_key("cli"): staged["cli"] else: ""
+    val ui_s = if staged.contains_key("ui"): staged["ui"] else: ""
+    val cfg_s = if staged.contains_key("config"): staged["config"] else: ""
+    val bundle = cid_decode_bundle_sdn_v1(cid_s, cli_s, ui_s, cfg_s)?
+    match cid_validate_bundle_v1(bundle):
+        case Err(errs): return Err("SYNC_STAGED_VALIDATION_FAILED:" + errs.join(";"))
+        case Ok(_): pass
+    Ok(staged)
+
+pub fn cid_encode_sync_plan_sdn_v1(plan: CidSyncPlanV1) -> text:
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String(CID_SYNC_PLAN_SCHEMA_V1)
+    root["plan_id"] = SdnValue.String(plan.plan_id)
+    root["direction"] = SdnValue.String(cid_sync_direction_name_v1(plan.direction))
+    root["has_changes"] = SdnValue.Bool(plan.has_changes)
+    root["delta_count"] = SdnValue.Int(plan.deltas.len())
+    root["conflict_count"] = SdnValue.Int(plan.conflicts.len())
+    var delta_vals: [SdnValue] = []
+    for d in plan.deltas:
+        var dd: Dict<text, SdnValue> = {}
+        dd["subject"] = SdnValue.String(d.subject_id)
+        dd["field"] = SdnValue.String(d.field_name)
+        dd["surface"] = SdnValue.String(d.target_surface)
+        dd["old"] = SdnValue.String(d.old_value)
+        dd["new"] = SdnValue.String(d.new_value)
+        delta_vals.push(SdnValue.Dict(dd))
+    root["deltas"] = SdnValue.Array(delta_vals)
+    var conflict_vals: [SdnValue] = []
+    for c in plan.conflicts:
+        var cd: Dict<text, SdnValue> = {}
+        cd["code"] = SdnValue.String(cid_sync_conflict_code_v1(c.kind))
+        cd["subject"] = SdnValue.String(c.subject_id)
+        cd["field"] = SdnValue.String(c.field_name)
+        cd["cid_value"] = SdnValue.String(c.cid_value)
+        cd["surface_value"] = SdnValue.String(c.surface_value)
+        cd["detail"] = SdnValue.String(c.detail)
+        conflict_vals.push(SdnValue.Dict(cd))
+    root["conflicts"] = SdnValue.Array(conflict_vals)
+    sdn_encode_canonical(SdnValue.Dict(root))

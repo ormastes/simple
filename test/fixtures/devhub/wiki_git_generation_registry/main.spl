@@ -1,0 +1,151 @@
+# Real Git observation through the authorized registry. The host harness owns
+# its temporary bare repos and advances one direct ref between two invocations.
+use app.io.cli_ops.get_args
+use app.build.trusted_git_process.run_isolated_build_git_v1
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive}
+use app.devhub.wiki_git_generation_registry_v1.*
+use app.devhub.project_binding_registry_v1.{DevHubProjectBindingResolverV1, devhub_project_binding_resolver_v1}
+use app.devhub.project_authority_v1.*
+use app.spipe.knowledge_scope_resolver_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.common.base_encoding.utilities.text_to_bytes_linear
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+
+var fixture_dir: text = ""
+var north_revision: text = ""
+var south_revision: text = ""
+var mount_owner_override: text = ""
+var root_override: text = ""
+var lookups: i64 = 0
+
+fn _fixture_lookup(scope: DevHubProjectScopeV1, key: KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
+    lookups = lookups + 1
+    val realm = scope.realm.value
+    if key.kind != KnowledgeScopeKindV1.Project or key.id != "docs" or (realm != "north" and realm != "south"):
+        return Err(KnowledgeScopeMountErrorV1.Missing)
+    val revision = if realm == "north": north_revision else: south_revision
+    val owner = if mount_owner_override == "": "wiki-" + realm else: mount_owner_override
+    val root = if root_override == "": fixture_dir + "/" + realm else: root_override
+    Ok(KnowledgeScopeMountV1(key: key, owner_id: owner, revision: revision, wiki_root: root))
+
+fn _fixture_row(realm: text) -> DevHubWikiGitRegistrationV1:
+    DevHubWikiGitRegistrationV1(realm: realm, project_id: "docs", repository_id: "repo-" + realm,
+        wiki_owner_id: "wiki-" + realm, wiki_root: fixture_dir + "/" + realm,
+        bare_repository: fixture_dir + "/" + realm + ".git", target_ref: "refs/heads/wiki")
+
+fn _row_with(base: DevHubWikiGitRegistrationV1, repository_id: text, bare_repository: text, target_ref: text) -> DevHubWikiGitRegistrationV1:
+    DevHubWikiGitRegistrationV1(realm: base.realm, project_id: base.project_id, repository_id: repository_id,
+        wiki_owner_id: base.wiki_owner_id, wiki_root: base.wiki_root, bare_repository: bare_repository,
+        target_ref: target_ref)
+
+fn _fixture_project(realm: text) -> SdnValue:
+    SdnValue.Dict({"realm": SdnValue.String(realm), "selector": SdnValue.String("docs"), "projectId": SdnValue.String("docs"),
+        "repositoryId": SdnValue.String("repo-" + realm), "wikiOwnerId": SdnValue.String("wiki-" + realm),
+        "roomWorkspaceId": SdnValue.String("rooms-" + realm)})
+
+fn _permit(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1, operation: DevHubProjectOperationV1) -> ExecutionPermitV1:
+    ExecutionPermitV1(permit_id: "private-fixture", operation: devhub_project_operation_v1(operation),
+        resource: devhub_project_resource_v1(scope), principal: session.principal, session_id: session.session_id,
+        session_generation: session.session_generation, policy_revision: scope.policy_revision, expires_at_ms: 500,
+        durability: AuditDurabilityObligation.Buffered)
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 6: return 90
+    fixture_dir = args[args.len() - 5]
+    val first = args[args.len() - 4]
+    val second = args[args.len() - 3]
+    south_revision = args[args.len() - 2]
+    val phase = args[args.len() - 1]
+    if phase != "initial" and phase != "advanced": return 91
+    val rows = [_fixture_project("north"), _fixture_project("south")]
+    val config = SdnValue.Dict({"schema": SdnValue.String("devhub-project-bindings/1"), "bindings": SdnValue.Array(rows)})
+    val projects = devhub_project_binding_resolver_v1(text_to_bytes_linear(sdn_encode_canonical(config))).unwrap()
+    val left = _fixture_row("north")
+    val right = _fixture_row("south")
+    val configured = devhub_wiki_git_registry_v1(projects, [left, right], _fixture_lookup)
+    if configured.is_err():
+        print configured.unwrap_err()
+        return 1
+    val registry = configured.unwrap()
+    var north = AuthorityStoreV1.new("north")
+    var south = AuthorityStoreV1.new("south")
+    north.register_principal("alice")
+    south.register_principal("alice")
+    val caller = north.create_session("alice", "device", "fixture", 100, 1000).unwrap()
+    val foreign = south.create_session("alice", "device", "fixture", 100, 1000).unwrap()
+    val scope = projects.resolve(north, "docs").unwrap().scope
+    val foreign_scope = projects.resolve(south, "docs").unwrap().scope
+    val permit = _permit(caller, scope, DevHubProjectOperationV1.Read)
+    val foreign_permit = _permit(foreign, foreign_scope, DevHubProjectOperationV1.Read)
+
+    north_revision = first
+    if phase == "advanced":
+        if registry.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_revision_conflict": return 2
+        north_revision = second
+    val observed = registry.observe(north, caller, "docs", permit, 200)
+    if observed.is_err():
+        print observed.unwrap_err()
+        return 3
+    val result = observed.unwrap()
+    if result.scope != scope or result.repository_id != "repo-north" or result.wiki_owner_id != "wiki-north" or
+            result.object_format != "sha1" or result.target_ref != "refs/heads/wiki" or result.commit_oid != north_revision: return 4
+    val other = registry.observe(south, foreign, "docs", foreign_permit, 200).unwrap()
+    if other.scope != foreign_scope or other.repository_id != "repo-south" or other.wiki_owner_id != "wiki-south" or
+            other.object_format != "sha256" or other.commit_oid != south_revision: return 5
+    val before = lookups
+    if registry.observe(north, foreign, "docs", permit, 200).is_ok() or registry.observe(north, caller, "docs", foreign_permit, 200).is_ok(): return 6
+    if registry.observe(north, caller, "../north.git", permit, 200).is_ok() or
+            registry.observe(north, caller, "docs", _permit(caller, scope, DevHubProjectOperationV1.Edit), 200).is_ok() or
+            registry.observe(north, caller, "docs", permit, 500).is_ok() or lookups != before: return 7
+    root_override = right.wiki_root
+    if registry.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_unavailable": return 8
+    root_override = ""
+    mount_owner_override = right.wiki_owner_id
+    if registry.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_unavailable": return 9
+    mount_owner_override = ""
+    for name in ["refs/heads/alias", "refs/heads/sub", "refs/heads/missing"]:
+        val changed = _row_with(left, left.repository_id, left.bare_repository, name)
+        val alternate = devhub_wiki_git_registry_v1(projects, [changed], _fixture_lookup).unwrap()
+        if alternate.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_git_unavailable": return 10
+    val invalid_head = _row_with(left, left.repository_id, left.bare_repository, "HEAD")
+    if devhub_wiki_git_registry_v1(projects, [invalid_head], _fixture_lookup).unwrap_err() != "wiki_generation_registry_ref": return 11
+    val invalid_glob = _row_with(left, left.repository_id, left.bare_repository, "refs/heads/wiki*")
+    if devhub_wiki_git_registry_v1(projects, [invalid_glob], _fixture_lookup).unwrap_err() != "wiki_generation_registry_ref": return 12
+    val dup_repo = _row_with(right, right.repository_id, left.bare_repository, right.target_ref)
+    if devhub_wiki_git_registry_v1(projects, [left, dup_repo], _fixture_lookup).unwrap_err() != "wiki_generation_registry_duplicate": return 13
+    if devhub_wiki_git_registry_v1(projects, [left, left], _fixture_lookup).unwrap_err() != "wiki_generation_registry_duplicate": return 14
+    val non_repo_dir = _row_with(left, left.repository_id, fixture_dir, left.target_ref)
+    if devhub_wiki_git_registry_v1(projects, [non_repo_dir], _fixture_lookup).unwrap_err() != "wiki_generation_registry_repository": return 15
+    val wrong_id = _row_with(left, right.repository_id, left.bare_repository, left.target_ref)
+    val wrong_domain = devhub_wiki_git_registry_v1(projects, [wrong_id], _fixture_lookup).unwrap()
+    if wrong_domain.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_unavailable": return 16
+    north_revision = "opaque-mount-revision"
+    if registry.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_revision_conflict": return 19
+    var excessive: [DevHubWikiGitRegistrationV1] = []
+    for i in 0..257: excessive.push(left)
+    if devhub_wiki_git_registry_v1(projects, excessive, _fixture_lookup).unwrap_err() != "wiki_generation_registry_bound": return 20
+    # A fresh direct clone of the same commit is initially observable. Point
+    # its common directory at a separate repo with that identical ref/OID.
+    # Checks based only on the branch name, object type and OID would still pass.
+    val isolated = secure_temp_dir(fixture_dir, "common-dir-control-").unwrap()
+    val copy_path = isolated + "/copy.git"
+    val (_, _, copied) = run_isolated_build_git_v1(["-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
+        "-c", "protocol.file.allow=always", "clone", "--bare", "--no-hardlinks", "--", left.bare_repository, copy_path], 5000, 8192)
+    if copied != 0: return 21
+    val copy = _row_with(left, left.repository_id, copy_path, left.target_ref)
+    val direct = devhub_wiki_git_registry_v1(projects, [copy], _fixture_lookup).unwrap()
+    north_revision = if phase == "initial": first else: second
+    val direct_observation = direct.observe(north, caller, "docs", permit, 200)
+    if direct_observation.is_err() or direct_observation.unwrap().commit_oid != north_revision: return 22
+    if not file_create_exclusive(copy_path + "/commondir", left.bare_repository + "\n"): return 23
+    if devhub_wiki_git_registry_v1(projects, [copy], _fixture_lookup).unwrap_err() != "wiki_generation_registry_repository": return 24
+    if direct.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_repository_redirected": return 25
+    if registry.observe(north, caller, "docs", permit, 200).unwrap().commit_oid != north_revision: return 26
+    val checked = lookups
+    if not north.revoke_session(caller.session_id.value): return 17
+    if registry.observe(north, caller, "docs", permit, 200).is_ok() or lookups != checked: return 18
+    print "PASS {phase} authorized exact Wiki direct ref, object format, mount generation and refusals"
+    0

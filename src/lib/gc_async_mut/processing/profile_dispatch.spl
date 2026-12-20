@@ -1,0 +1,180 @@
+"""Profile and open-route -> executor selection through admitted provider descriptors.
+
+A profile or open `ProcessingProfileRoute` resolves to an admitted
+`ProcessingProviderReceipt` via `admit_backend_provider_abi` (from
+`std.common.processing.backend_provider_admission`). A portable route with no
+admitted provider falls back to `cpu-reference` with `then_host: true`
+provenance. A strict or HW-specific route (`strict: true`, `tile.route.*`
+other than `tile.route.portable`, or `tile.hw.*`) fails before submission with
+the `SPL-PROVIDER-ABI-001` refusal.
+"""
+
+use std.common.processing.backend_provider_admission.{
+    BackendProviderDescriptor, admit_backend_provider_abi
+}
+use std.common.processing.backend_profile.{
+    ProcessingBackendProfile, ProcessingProfileRoute,
+    processing_backend_profile_route, processing_route_is_strict_or_hw_specific,
+    PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_CUDA_NATIVE, PROCESSING_GROUP_VULKAN_RING
+}
+
+val PROCESSING_PROVIDER_HOST = "host"
+# @allow(primitive_api) reason: Matches BACKEND_PLUGIN_ABI_VERSION_V1 (i64) expected by admit_backend_provider_abi.
+val PROCESSING_PROVIDER_ABI_VERSION: i64 = 1
+
+# @allow(primitive_api) reason: Open provider-id origin label with `then_host` fallback indicator.
+struct ProcessingProviderOrigin:
+    provider_id: text
+    receipt_identity: text
+    then_host: bool
+
+# @allow(primitive_api) reason: Admitted provider receipt carrying ABI version and strict/then_host flags.
+struct ProcessingProviderReceipt:
+    provider_id: text
+    receipt_identity: text
+    abi_version: i64
+    host_triple: text
+    admitted_capabilities: [text]
+    strict: bool
+    then_host: bool
+
+# @allow(primitive_api) reason: Selection outcome preserving strict/host_fallback flags and admitted receipt.
+struct ProcessingProviderSelection:
+    group: text
+    strict: bool
+    host_fallback: bool
+    origin_label: text
+    receipt: ProcessingProviderReceipt
+
+fn _sorted_unique(values: [text]) -> [text]:
+    var out: [text] = []
+    for v in values:
+        if not out.contains(v):
+            out.push(v)
+    var i = 1
+    while i < out.len():
+        var j = i
+        while j > 0 and out[j - 1] > out[j]:
+            val tmp = out[j - 1]
+            out[j - 1] = out[j]
+            out[j] = tmp
+            j = j - 1
+        i = i + 1
+    out
+
+fn _join_caps(values: [text]) -> text:
+    var out = ""
+    for v in _sorted_unique(values):
+        if out != "":
+            out = out + ","
+        out = out + v
+    out
+
+fn _receipt_identity(provider_id: text, abi_version: i64, host_triple: text, caps: [text]) -> text:
+    "provider:" + provider_id + "@abi=" + abi_version.to_string() + ":" + host_triple + ":" + _join_caps(caps)
+
+fn _cpu_reference_receipt(then_host: bool) -> ProcessingProviderReceipt:
+    ProcessingProviderReceipt(
+        provider_id: PROCESSING_GROUP_CPU_REFERENCE,
+        receipt_identity: "builtin:" + PROCESSING_GROUP_CPU_REFERENCE + "@abi=" + PROCESSING_PROVIDER_ABI_VERSION.to_string(),
+        abi_version: PROCESSING_PROVIDER_ABI_VERSION,
+        host_triple: PROCESSING_PROVIDER_HOST,
+        admitted_capabilities: ["tile.route.portable"],
+        strict: false,
+        then_host: then_host
+    )
+
+fn _fallback_origin_label(group: text) -> text:
+    if group == PROCESSING_GROUP_VULKAN_RING:
+        return "VulkanThenHost"
+    if group == PROCESSING_GROUP_CUDA_NATIVE:
+        return "CudaThenHost"
+    group + "ThenHost"
+
+fn processing_default_provider_registry() -> [BackendProviderDescriptor]:
+    """Providers the library ships; cpu-reference is always built in."""
+    [
+        BackendProviderDescriptor(
+            group: PROCESSING_GROUP_CUDA_NATIVE,
+            abi_version: PROCESSING_PROVIDER_ABI_VERSION,
+            host_triple: PROCESSING_PROVIDER_HOST,
+            capabilities: ["jit_execute", "cross_target", "tile.route.cuda_native_ptx"]
+        ),
+        BackendProviderDescriptor(
+            group: PROCESSING_GROUP_VULKAN_RING,
+            abi_version: PROCESSING_PROVIDER_ABI_VERSION,
+            host_triple: PROCESSING_PROVIDER_HOST,
+            capabilities: ["jit_execute", "cross_target", "tile.route.vulkan_ring"]
+        )
+    ]
+
+fn processing_select_route_provider(route: ProcessingProfileRoute,
+        registry: [BackendProviderDescriptor]) -> Result<ProcessingProviderSelection, text>:
+    if route.group == PROCESSING_GROUP_CPU_REFERENCE:
+        val builtin = BackendProviderDescriptor(
+            group: PROCESSING_GROUP_CPU_REFERENCE,
+            abi_version: PROCESSING_PROVIDER_ABI_VERSION,
+            host_triple: PROCESSING_PROVIDER_HOST,
+            capabilities: ["tile.route.portable"]
+        )
+        if route.required_caps.len() > 0:
+            val cpu_refusal = admit_backend_provider_abi(
+                builtin, PROCESSING_PROVIDER_ABI_VERSION, PROCESSING_PROVIDER_HOST, route.required_caps)
+            if cpu_refusal.len() > 0:
+                return Err(cpu_refusal)
+        return Ok(ProcessingProviderSelection(
+            group: PROCESSING_GROUP_CPU_REFERENCE,
+            strict: false,
+            host_fallback: false,
+            origin_label: "Host",
+            receipt: _cpu_reference_receipt(false)
+        ))
+
+    var first_refusal = ""
+    for d in registry:
+        if d.group == route.group:
+            val refusal = admit_backend_provider_abi(
+                d, PROCESSING_PROVIDER_ABI_VERSION, PROCESSING_PROVIDER_HOST, route.required_caps)
+            if refusal.len() == 0:
+                val receipt = ProcessingProviderReceipt(
+                    provider_id: d.group,
+                    receipt_identity: _receipt_identity(d.group, d.abi_version, d.host_triple, d.capabilities),
+                    abi_version: d.abi_version,
+                    host_triple: d.host_triple,
+                    admitted_capabilities: d.capabilities,
+                    strict: route.strict,
+                    then_host: not route.strict
+                )
+                return Ok(ProcessingProviderSelection(
+                    group: d.group,
+                    strict: route.strict,
+                    host_fallback: false,
+                    origin_label: d.group,
+                    receipt: receipt
+                ))
+            if first_refusal == "":
+                first_refusal = refusal
+
+    if first_refusal == "":
+        val cap_detail = if route.required_caps.len() > 0: route.required_caps[0] else: "provider-unavailable"
+        first_refusal = "SPL-PROVIDER-ABI-001: backend-admission: missing-capability: " + route.group + ": " + cap_detail
+
+    if processing_route_is_strict_or_hw_specific(route):
+        return Err(first_refusal)
+
+    # Portable route with no admitted provider runs on cpu-reference with then_host provenance.
+    Ok(ProcessingProviderSelection(
+        group: PROCESSING_GROUP_CPU_REFERENCE,
+        strict: false,
+        host_fallback: true,
+        origin_label: _fallback_origin_label(route.group),
+        receipt: _cpu_reference_receipt(true)
+    ))
+
+fn processing_select_provider(profile: ProcessingBackendProfile,
+        registry: [BackendProviderDescriptor]) -> Result<ProcessingProviderSelection, text>:
+    processing_select_route_provider(processing_backend_profile_route(profile), registry)
+
+export ProcessingProviderOrigin, ProcessingProviderReceipt, ProcessingProviderSelection,
+    processing_default_provider_registry, processing_select_route_provider,
+    processing_select_provider, PROCESSING_PROVIDER_HOST, PROCESSING_PROVIDER_ABI_VERSION

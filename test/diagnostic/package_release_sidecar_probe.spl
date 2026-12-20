@@ -1,0 +1,81 @@
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.archive_selection.{PackageArchiveRequest, select_package_archive}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_artifacts, _decode_package_release_fields}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.0", kind: "app")
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val binding = PackageReleaseSidecarBinding(identity: identity, sha256: digest, length: 3)
+    match decode_package_release_artifacts([97u8], binding):
+        case Ok(_):
+            print "FAIL accepted a release sidecar with the wrong length"
+            return 1
+        case Err(reason):
+            if not reason.contains("length differs"):
+                print "FAIL unexpected sidecar byte validation: {reason}"
+                return 1
+    val bad_digest = PackageReleaseSidecarBinding(identity: identity, sha256: "", length: 1)
+    match decode_package_release_artifacts([97u8], bad_digest):
+        case Ok(_):
+            print "FAIL accepted a release sidecar with no digest"
+            return 1
+        case Err(reason):
+            if not reason.contains("trusted SHA-256"):
+                print "FAIL unexpected sidecar digest validation: {reason}"
+                return 1
+    print "PASS release sidecar requires bound length and digest before parsing"
+    val record = _probe_sidecar_record(identity, digest, SdnValue.Int(1234))
+    val decoded = match _decode_package_release_fields(record, identity, digest):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL could not decode valid release fields: {reason}"
+            return 1
+    if decoded.candidates.len() != 1:
+        print "FAIL decoded release did not have one candidate"
+        return 1
+    val candidate = decoded.candidates[0]
+    if decoded.identity.name != "@alice/editor" or candidate.sha256 != digest or candidate.length != 1234:
+        print "FAIL release fields changed during decoding"
+        return 1
+    if candidate.variant.host != "x86_64-pc-windows-msvc" or candidate.variant.package_epoch != 3:
+        print "FAIL variant platform or epoch changed during decoding"
+        return 1
+    val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: None)
+    val host = PackageArchiveHost(triple: "x86_64-pc-windows-msvc", cpu_baselines: [], libc: None,
+        libc_version: None, package_epoch: 3, compiler_abi: None, runtime_abi: None, plugin_abi: None)
+    match select_package_archive(decoded, request, host):
+        case Ok(selection):
+            if selection.artifact.sha256 != digest or selection.identity.version != identity.version:
+                print "FAIL decoded release selection changed the artifact or identity"
+                return 1
+        case Err(reason):
+            print "FAIL selector refused decoded release: {reason}"
+            return 1
+    val wrong_version = PackageDescriptorIdentity(registry: identity.registry, name: identity.name, version: "1.2.1", kind: identity.kind)
+    if not _expect_sidecar_refusal(record, wrong_version, "'package.version' differs"):
+        return 1
+    if not _expect_sidecar_refusal(_probe_sidecar_record(identity, digest, SdnValue.String("1234")), identity, "integer for 'length'"):
+        return 1
+    print "PASS release sidecar fields bind identity and feed exact artifact selection"
+    0
+
+fn _probe_sidecar_record(identity: PackageDescriptorIdentity, digest: text, length: SdnValue) -> SdnValue:
+    val candidate = SdnValue.Dict({"sha256": SdnValue.String(digest), "length": length,
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})
+    SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"),
+        "package": SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+            "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)}),
+        "dependencies": SdnValue.Array([]), "artifacts": SdnValue.Array([candidate])})
+
+fn _expect_sidecar_refusal(record: SdnValue, identity: PackageDescriptorIdentity, diagnostic: text) -> bool:
+    match _decode_package_release_fields(record, identity, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"):
+        case Ok(_): print "FAIL accepted release fields that should fail: {diagnostic}"
+        case Err(reason):
+            if reason.contains(diagnostic):
+                return true
+            print "FAIL unexpected release field verdict: {reason}"
+    false

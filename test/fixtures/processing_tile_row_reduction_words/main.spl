@@ -1,0 +1,132 @@
+"""Strict Tile row word layout against the scalar numerical oracle."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileLoadedF16, ProcessingTileValidityMask, ProcessingTileRowReductionIr,
+    ProcessingTileRowReductionKind, ProcessingTileRowReductionResult, processing_tile_row_reduction_cpu_execute
+}
+use std.common.processing.tile_row_reduction_word_abi.*
+
+fn request(rows: i64, cols: i64, valid_rows: i64, valid_cols: i64, minimum: i64,
+        kind: ProcessingTileRowReductionKind, values: [u16]) -> ProcessingTileRowReductionIr:
+    ProcessingTileRowReductionIr(tile: ProcessingTileLoadedF16(values: values,
+        validity: ProcessingTileValidityMask(rows: rows, cols: cols, valid_rows: valid_rows, valid_cols: valid_cols)),
+        min_observations: minimum, kind: kind)
+
+fn same_value(left: f32?, right: f32?) -> bool:
+    if left.is_none(): return right.is_none()
+    right.is_some() and f32_to_bits(left.unwrap()) == f32_to_bits(right.unwrap())
+
+fn agrees(ir: ProcessingTileRowReductionIr, words: [u32]) -> bool:
+    val oracle = processing_tile_row_reduction_cpu_execute(ir).unwrap()
+    val decoded = processing_tile_row_reduction_decode_words(words, ir).unwrap()
+    match oracle:
+        case ProcessingTileRowReductionResult.Maximum(wanted):
+            match decoded:
+                case ProcessingTileRowReductionResult.Maximum(rows):
+                    if wanted.len() != rows.len(): return false
+                    for row in 0..rows.len():
+                        if rows[row].observations != wanted[row].observations or
+                                not same_value(rows[row].maximum, wanted[row].maximum): return false
+                    return true
+                case _: return false
+        case ProcessingTileRowReductionResult.Sum(wanted):
+            match decoded:
+                case ProcessingTileRowReductionResult.Sum(rows):
+                    if wanted.len() != rows.len(): return false
+                    for row in 0..rows.len():
+                        if rows[row].observations != wanted[row].observations or
+                                not same_value(rows[row].sum, wanted[row].sum): return false
+                    return true
+                case _: return false
+        case ProcessingTileRowReductionResult.Minimum(wanted):
+            match decoded:
+                case ProcessingTileRowReductionResult.Minimum(rows):
+                    if wanted.len() != rows.len(): return false
+                    for row in 0..rows.len():
+                        if rows[row].observations != wanted[row].observations or
+                                not same_value(rows[row].minimum, wanted[row].minimum): return false
+                    return true
+                case _: return false
+
+fn main() -> i64:
+    val absent = PROCESSING_TILE_ROW_REDUCTION_ABSENT_WORD
+    val poison = PROCESSING_TILE_ROW_REDUCTION_POISON_WORD
+    val maximum = ProcessingTileRowReductionKind.Maximum
+    val sum = ProcessingTileRowReductionKind.Sum
+    val pad = 0x7e55u16
+    val values = [
+        0x8000u16, 0u16, 0x8000u16, pad,
+        0x3c00u16, 0xfc01u16, 0x4000u16, pad,
+        0x7c00u16, 0xfc00u16, 0x3c00u16, pad,
+        pad, pad, pad, pad
+    ]
+    val max_ir = request(4, 4, 3, 3, 3, maximum, values)
+    val sum_ir = request(4, 4, 3, 3, 0, sum, values)
+    val max_packet = processing_tile_row_reduction_pack_words(max_ir).unwrap()
+    if max_packet.push != [4u32, 3u32, 3u32, 3u32, 0u32, 5u32]: return 1
+    val layout = max_packet.layout
+    if layout.groups != 1 or layout.input_words != 5 or layout.output_offset != 5 or
+            layout.output_words != 4 or layout.total_words != 9: return 2
+    val expected = [0x00008000u32, 0x3c008000u32, 0x4000fc01u32, 0xfc007c00u32, 0x00003c00u32,
+        poison, poison, poison, poison]
+    if max_packet.words != expected: return 3
+    val sum_packet = processing_tile_row_reduction_pack_words(sum_ir).unwrap()
+    if sum_packet.push != [4u32, 3u32, 3u32, 0u32, 1u32, 5u32] or sum_packet.words != expected: return 4
+    if not agrees(max_ir, [0x80000000u32, 0x7fc00000u32, 0x7f800000u32, absent]): return 5
+    if not agrees(sum_ir, [0u32, 0x7fc00000u32, 0x7fc00000u32, absent]): return 6
+    val suppressed = request(4, 4, 3, 3, 4, sum, values)
+    val output_only = processing_tile_row_reduction_pack_words(suppressed).unwrap()
+    if output_only.push != [4u32, 3u32, 3u32, 4u32, 1u32, 0u32] or
+            output_only.words != [poison, poison, poison, poison]: return 7
+    if not agrees(suppressed, [absent, absent, absent, absent]): return 8
+
+    for rejected in [
+        [poison, 0x7fc00000u32, 0x7fc00000u32, absent],
+        [0u32, 0xffc00000u32, 0x7fc00000u32, absent],
+        [absent, 0x7fc00000u32, 0x7fc00000u32, absent],
+        [0u32, 0x7fc00000u32, 0x7fc00000u32, poison],
+        [0u32, 0x7fc00000u32, 0x7fc00000u32, 0u32]
+    ]:
+        if processing_tile_row_reduction_decode_words(rejected, sum_ir).unwrap_err() != "tile-row-reduction-invalid-readback-value": return 9
+    if processing_tile_row_reduction_decode_words([0u32], sum_ir).unwrap_err() != "tile-row-reduction-invalid-readback-length": return 10
+
+    val no_rows = request(0, 0x7fffffffffffffff, 0, 0, 0x7fffffffffffffff, maximum, [])
+    val empty = processing_tile_row_reduction_pack_words(no_rows).unwrap()
+    if empty.layout.total_words != 0 or empty.layout.groups != 0 or empty.push.len() != 0 or
+            empty.words.len() != 0 or not agrees(no_rows, []): return 11
+    val no_columns = request(2, 0, 2, 0, 0, maximum, [])
+    val shaped = processing_tile_row_reduction_pack_words(no_columns).unwrap()
+    if shaped.push != [2u32, 2u32, 0u32, 0u32, 0u32, 0u32] or
+            shaped.words != [poison, poison] or not agrees(no_columns, [absent, absent]): return 12
+    if processing_tile_row_reduction_decode_words([poison, absent], no_columns).is_ok(): return 13
+    val none_valid = request(4, 4, 0, 3, 0, maximum, values)
+    if processing_tile_row_reduction_pack_words(none_valid).unwrap().layout.input_words != 0 or
+            not agrees(none_valid, [absent, absent, absent, absent]): return 14
+
+    if processing_tile_row_reduction_word_layout(request(129, 0, 0, 0, 0, sum, [])).unwrap().groups != 2 or
+            processing_tile_row_reduction_word_layout(request(65536, 0, 0, 0, 0, sum, [])).unwrap().groups != 512: return 15
+    if processing_tile_row_reduction_word_layout(request(65537, 0, 0, 0, 0, sum, [])).unwrap_err() !=
+            "tile-row-reduction-device-row-limit": return 16
+    var wide: [u16] = []
+    for col in 0..4098:
+        wide.push(0u16)
+    if processing_tile_row_reduction_word_layout(request(1, 4098, 1, 4096, 0, sum, wide)).unwrap().input_words != 2048: return 17
+    if processing_tile_row_reduction_word_layout(request(1, 4098, 1, 4097, 0, sum, wide)).unwrap_err() !=
+            "tile-row-reduction-device-column-limit": return 18
+    if processing_tile_row_reduction_word_layout(request(1, 4098, 1, 4097, 4098, sum, wide)).unwrap().input_words != 0: return 19
+    if processing_tile_row_reduction_word_layout(request(4, 4, 3, 3, 5, sum, values)).unwrap_err() !=
+            "tile-row-sum-invalid-min-observations": return 20
+    if processing_tile_row_reduction_word_layout(request(1, 1, 1, 1, 0, maximum, [])).unwrap_err() !=
+            "tile-row-max-invalid-input": return 21
+
+    val minimum = request(4, 4, 3, 3, 3, ProcessingTileRowReductionKind.Minimum, values)
+    val min_packet = processing_tile_row_reduction_pack_words(minimum).unwrap()
+    if min_packet.kind != ProcessingTileRowReductionKind.Minimum or
+            min_packet.push != [4u32, 3u32, 3u32, 3u32, 2u32, 5u32] or min_packet.words != expected: return 22
+    if not agrees(minimum, [0x80000000u32, 0x7fc00000u32, 0xff800000u32, absent]): return 23
+    if processing_tile_row_reduction_decode_words([poison, 0x7fc00000u32, 0xff800000u32, absent],
+            minimum).unwrap_err() != "tile-row-reduction-invalid-readback-value": return 24
+
+    print("PASS strict Tile reduction word layout, shape, poison and scalar parity")
+    0

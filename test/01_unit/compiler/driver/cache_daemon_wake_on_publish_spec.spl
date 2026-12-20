@@ -1,0 +1,407 @@
+"""
+# Cache daemon: a parked waiter is always woken
+
+## Purpose and audience
+Purpose: When several compile processes ask the cache daemon for the same
+artifact, one of them produces it (the leader) and the others park (the
+waiters). A waiter does not poll: it blocks until the daemon writes its reply
+file. This manual states that the daemon's request loop answers every parked
+waiter, including when the reply cannot be written the first time and when two
+requests use the same request id.
+Audience: build-runner and cache-daemon engineers.
+
+## What the reader can rely on
+- When the leader publishes, every waiter gets exactly one reply: `ready` with
+  the leader's bytes, or `failed` when the leader produced nothing.
+- A reply the daemon could not write is kept and written again on each later
+  pass of the request loop until it succeeds. The leader's own completion is
+  still acknowledged at once.
+- A reply that stays unwritable for the whole flight timeout
+  (`SIMPLE_CACHE_FLIGHT_TIMEOUT_MS`) is given up, so the daemon does not keep
+  wake work for a requester that is gone. If it was the bytes that could not be
+  written, the waiter is told `blob-write-failed` once, so it produces them
+  itself.
+- A waiter promoted to leader after its leader fell silent is told so the same
+  way; that reply is also kept until it can be written.
+- A request that reuses the id of a waiter that is still parked is refused
+  with `duplicate-id`; the first waiter keeps its place and is still answered.
+  So is a request that reuses the id of a woken waiter whose reply is still
+  kept: it is never handed that stale reply.
+- The daemon loop does not shut down while a reply is still waiting to be
+  written.
+
+## Compatibility and limitations
+Design step: section 19, row S1-5, and test T-SF1 of section 20, of
+doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md.
+Plan: doc/03_plan/compiler/cache/pseudo_immutable_cache_impl_plan.md.
+Concurrency rule: doc/04_architecture/language/concurrency/concurrency_architecture.md
+(one loop owns the daemon host; replies are published by temp file and rename).
+A reply is made unwritable here by putting a directory where its reply file
+must go; the scenario then removes that directory. A waiter whose own reply
+bytes cannot be written is sent `blob-write-failed` only when its reply is
+given up; until then the reply is retried. Waiters inside one process
+that hold a single-flight Future are outside this manual.
+"""
+use std.spec
+use std.io_runtime.{env_set, file_exists}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove, file_read_bytes, time_now_monotonic_ms}
+use std.service.daemon_base.{daemon_config_new}
+use compiler.driver.cache.daemon.cache_daemon_main.{CacheDaemonHost}
+use compiler.driver.cache.daemon.cache_daemon_queue_v1.{cache_daemon_handle_request_v1,
+    cache_daemon_serve_queue_once_v1, cache_daemon_run_queue_v1, cache_queue_field_v1}
+
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+val ROOT: text = "build/test_tmp/cache_daemon_wake"
+val FLIGHT_TIMEOUT_ENV: text = "SIMPLE_CACHE_FLIGHT_TIMEOUT_MS"
+# Flight timeout used by the scenarios, in milliseconds.
+val FLIGHT_TIMEOUT_MS: i64 = 1000
+# Request times, in milliseconds on the daemon clock.
+val T_LEADER_JOIN: i64 = 1
+val T_WAITER_JOIN: i64 = 2
+val T_COMPLETE: i64 = 4
+# A loop pass shortly after the completion, well inside the flight timeout.
+val T_NEXT_PASS: i64 = 10
+# A loop pass after the flight timeout has elapsed since T_COMPLETE.
+val T_AFTER_TIMEOUT: i64 = 2000
+# Shutdown scenario: a flight timeout short enough to wait out, the loop poll
+# interval, and an idle time longer than the daemon idle window (10 s).
+val SHORT_FLIGHT_TIMEOUT_MS: i64 = 40
+val LOOP_POLL_MS: i64 = 5
+val IDLE_WINDOW_ELAPSED_MS: i64 = 20000
+# The two bytes the leader publishes.
+val LEADER_BLOB_TEXT: text = "ok"
+val LEADER_BLOB_BYTES: i64 = 2
+
+fn request(lines: [text]) -> text:
+    "simple-cache-daemon-request-v1\n" + lines.join("\n") + "\n"
+
+fn admitted_host() -> CacheDaemonHost:
+    val host = CacheDaemonHost.create(daemon_config_new("w.pid", "w.sock", 1000), 0)
+    host.package_admission_open = true
+    host
+
+# A fresh queue directory for one scenario, with the flight timeout set. Any
+# directory a previous run left behind is removed first, so a rerun starts empty.
+fn scenario_dir(name: text) -> text:
+    env_set(FLIGHT_TIMEOUT_ENV, "{FLIGHT_TIMEOUT_MS}")
+    val dir = ROOT + "/" + name
+    val _cleared = dir_remove(dir, true)
+    val _made = dir_create_all(dir)
+    dir
+
+# Makes the reply of `reply_to` unwritable: a directory sits where the reply
+# file must be renamed into place.
+fn block_reply(reply_to: text) -> bool:
+    dir_create_all(reply_to + ".resp")
+
+fn unblock_reply(reply_to: text) -> bool:
+    dir_remove(reply_to + ".resp", false)
+
+fn request_pending(dir: text, name: text) -> bool:
+    file_exists(dir + "/" + name + ".req")
+
+fn reply_written(reply_to: text) -> bool:
+    reply_status(reply_to) != ""
+
+fn join(host: CacheDaemonHost, digest: text, id: text, reply_to: text, now_ms: i64) -> text:
+    cache_daemon_handle_request_v1(host,
+        request(["op: join", "kind: tldr", "digest: " + digest, "id: " + id]), reply_to, now_ms)
+
+fn complete(host: CacheDaemonHost, digest: text, id: text, blob_path: text, reply_to: text, now_ms: i64) -> text:
+    cache_daemon_handle_request_v1(host,
+        request(["op: complete", "kind: tldr", "digest: " + digest, "id: " + id, "blob_path: " + blob_path]),
+        reply_to, now_ms)
+
+fn reply_status(reply_to: text) -> text:
+    cache_queue_field_v1(rt_file_read_text(reply_to + ".resp") ?? "", "status")
+
+fn reply_field(reply_to: text, key: text) -> text:
+    cache_queue_field_v1(rt_file_read_text(reply_to + ".resp") ?? "", key)
+
+describe "Waking parked waiters when the leader publishes":
+    # @manual_section("The leader publishes and every waiter is answered")
+    context "when the leader publishes its bytes":
+        it "each waiter gets one ready reply carrying the leader's bytes":
+            step("One leader and two waiters join the same artifact")
+            val dir = scenario_dir("ready")
+            val host = admitted_host()
+            val lead = join(host, "sha256:a1", "lead", dir + "/lead", T_LEADER_JOIN)
+            expect(cache_queue_field_v1(lead, "role")).to_equal("1")  # oracle: role 1 is the leader
+            expect(join(host, "sha256:a1", "wa", dir + "/wa", T_WAITER_JOIN)).to_equal("")
+            expect(join(host, "sha256:a1", "wb", dir + "/wb", T_WAITER_JOIN)).to_equal("")
+            step("The leader completes with its two-byte artifact")
+            expect(rt_file_write_text(dir + "/artifact.bin", LEADER_BLOB_TEXT)).to_equal(true)
+            val done = complete(host, "sha256:a1", "lead", dir + "/artifact.bin", dir + "/done", T_COMPLETE)
+            expect(cache_queue_field_v1(done, "status")).to_equal("ok")
+            step("Observe a ready reply and the bytes for both waiters, and nobody left parked")
+            expect(reply_status(dir + "/wa")).to_equal("ready")
+            expect(reply_status(dir + "/wb")).to_equal("ready")
+            expect(file_read_bytes(dir + "/wa.blob").len()).to_equal(LEADER_BLOB_BYTES)
+            expect(file_read_bytes(dir + "/wb.blob").len()).to_equal(LEADER_BLOB_BYTES)
+            expect(host.parked_waiters.len()).to_equal(0)  # oracle: no waiter is still parked
+            expect(host.undelivered_replies.len()).to_equal(0)  # oracle: no reply is waiting to be written
+
+    # @manual_section("A reply that cannot be written is kept and retried")
+    context "when a waiter's reply cannot be written at the moment the leader fails":
+        it "the reply is kept, the leader is acknowledged, and the next loop pass delivers it":
+            step("A leader joins, and a waiter whose reply file is blocked")
+            val dir = scenario_dir("retry_failed")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:b1", "lead", dir + "/lead", T_LEADER_JOIN)
+            val late_reply = dir + "/waiter"
+            expect(join(host, "sha256:b1", "waiter", late_reply, T_WAITER_JOIN)).to_equal("")
+            expect(block_reply(late_reply)).to_equal(true)
+            step("The leader completes without an artifact")
+            val done = complete(host, "sha256:b1", "lead", "", dir + "/done", T_COMPLETE)
+            expect(cache_queue_field_v1(done, "status")).to_equal("ok")
+            step("Observe that the waiter's reply was not written but is kept by the daemon")
+            expect(reply_written(late_reply)).to_equal(false)
+            expect(host.undelivered_replies.len()).to_equal(1)  # oracle: the one waiter's reply is kept
+            step("The block is removed and the request loop makes its next pass")
+            expect(unblock_reply(late_reply)).to_equal(true)
+            val _served = cache_daemon_serve_queue_once_v1(host, dir, T_NEXT_PASS)
+            step("Observe the failed reply the waiter was owed, and nothing left to deliver")
+            expect(reply_status(late_reply)).to_equal("failed")
+            expect(host.undelivered_replies.len()).to_equal(0)  # oracle: the kept reply was delivered
+
+        it "a kept ready reply is delivered with the leader's bytes once it can be written":
+            step("A leader joins, and a waiter whose reply file is blocked")
+            val dir = scenario_dir("retry_ready")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:b2", "lead", dir + "/lead", T_LEADER_JOIN)
+            val late_reply = dir + "/waiter"
+            expect(join(host, "sha256:b2", "waiter", late_reply, T_WAITER_JOIN)).to_equal("")
+            expect(block_reply(late_reply)).to_equal(true)
+            step("The leader completes with its two-byte artifact")
+            expect(rt_file_write_text(dir + "/artifact.bin", LEADER_BLOB_TEXT)).to_equal(true)
+            val _done = complete(host, "sha256:b2", "lead", dir + "/artifact.bin", dir + "/done", T_COMPLETE)
+            expect(reply_written(late_reply)).to_equal(false)
+            step("A loop pass while the reply is still blocked keeps it")
+            val _early = cache_daemon_serve_queue_once_v1(host, dir, T_NEXT_PASS)
+            expect(host.undelivered_replies.len()).to_equal(1)  # oracle: still kept, not dropped
+            step("The block is removed and the next pass delivers reply and bytes")
+            expect(unblock_reply(late_reply)).to_equal(true)
+            val _served = cache_daemon_serve_queue_once_v1(host, dir, T_NEXT_PASS)
+            expect(reply_status(late_reply)).to_equal("ready")
+            expect(file_read_bytes(late_reply + ".blob").len()).to_equal(LEADER_BLOB_BYTES)
+
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when a reply stays unwritable for the whole flight timeout":
+        it "rejects further retries: the reply is given up after the timeout":
+            step("A waiter's reply file stays blocked")
+            val dir = scenario_dir("give_up")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:c1", "lead", dir + "/lead", T_LEADER_JOIN)
+            expect(join(host, "sha256:c1", "waiter", dir + "/waiter", T_WAITER_JOIN)).to_equal("")
+            expect(block_reply(dir + "/waiter")).to_equal(true)
+            val _done = complete(host, "sha256:c1", "lead", "", dir + "/done", T_COMPLETE)
+            expect(host.undelivered_replies.len()).to_equal(1)  # oracle: kept while the timeout runs
+            step("A loop pass after the flight timeout")
+            val _served = cache_daemon_serve_queue_once_v1(host, dir, T_AFTER_TIMEOUT)
+            expect(host.undelivered_replies.len()).to_equal(0)  # oracle: given up, nothing kept
+            expect(reply_written(dir + "/waiter")).to_equal(false)
+
+    context "when the leader falls silent and its oldest waiter is promoted":
+        it "the promotion reply is kept until it can be written, then names the waiter leader":
+            step("A leader joins and then never completes; its waiter's reply file is blocked")
+            val dir = scenario_dir("promote")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:d1", "lead", dir + "/lead", T_LEADER_JOIN)
+            val late_reply = dir + "/waiter"
+            expect(join(host, "sha256:d1", "waiter", late_reply, T_WAITER_JOIN)).to_equal("")
+            expect(block_reply(late_reply)).to_equal(true)
+            step("A loop pass after the flight timeout promotes the waiter")
+            val _promoted = cache_daemon_serve_queue_once_v1(host, dir, T_AFTER_TIMEOUT)
+            expect(reply_written(late_reply)).to_equal(false)
+            expect(host.undelivered_replies.len()).to_equal(1)  # oracle: the promotion reply is kept
+            step("The block is removed and the next pass delivers the promotion")
+            expect(unblock_reply(late_reply)).to_equal(true)
+            val _served = cache_daemon_serve_queue_once_v1(host, dir, T_AFTER_TIMEOUT)
+            expect(reply_field(late_reply, "role")).to_equal("1")  # oracle: role 1 is the leader
+
+    context "when a second request reuses the id of a parked waiter":
+        it "rejects the duplicate and still answers the first waiter":
+            step("A leader and a waiter join; a second request arrives with the waiter's id")
+            val dir = scenario_dir("duplicate")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:e1", "lead", dir + "/lead", T_LEADER_JOIN)
+            expect(join(host, "sha256:e1", "waiter", dir + "/first", T_WAITER_JOIN)).to_equal("")
+            val second = join(host, "sha256:e1", "waiter", dir + "/second", T_WAITER_JOIN)
+            expect(cache_queue_field_v1(second, "reason")).to_equal("duplicate-id")
+            step("The leader completes without an artifact")
+            val _done = complete(host, "sha256:e1", "lead", "", dir + "/done", T_COMPLETE)
+            step("Observe that the first waiter was answered")
+            expect(reply_status(dir + "/first")).to_equal("failed")
+            expect(host.parked_waiters.len()).to_equal(0)  # oracle: no waiter is still parked
+
+    context "when a woken waiter whose reply is still kept joins again with the same id":
+        it "rejects the rejoin, which never gets the stale reply":
+            step("A leader joins, and a waiter whose reply file is blocked")
+            val dir = scenario_dir("rejoin_kept")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:e2", "lead", dir + "/lead", T_LEADER_JOIN)
+            val first_reply = dir + "/first"
+            expect(join(host, "sha256:e2", "waiter", first_reply, T_WAITER_JOIN)).to_equal("")
+            expect(block_reply(first_reply)).to_equal(true)
+            step("The leader completes without an artifact; the waiter's reply is kept")
+            val _done = complete(host, "sha256:e2", "lead", "", dir + "/done", T_COMPLETE)
+            expect(host.undelivered_replies.len()).to_equal(1)  # oracle: the one waiter's reply is kept
+            step("The woken waiter joins again with the same id")
+            val rejoin_reply = dir + "/rejoin"
+            val rejoin = join(host, "sha256:e2", "waiter", rejoin_reply, T_NEXT_PASS)
+            expect(cache_queue_field_v1(rejoin, "reason")).to_equal("duplicate-id")
+            expect(host.parked_waiters.len()).to_equal(0)  # oracle: the rejoin was not parked
+            step("A request with a different id joins while that reply is still kept")
+            val other = join(host, "sha256:e2", "other", dir + "/other", T_NEXT_PASS)
+            expect(cache_queue_field_v1(other, "status")).to_equal("ok")
+            step("The block is removed and the request loop makes its next pass")
+            expect(unblock_reply(first_reply)).to_equal(true)
+            val _served = cache_daemon_serve_queue_once_v1(host, dir, T_NEXT_PASS)
+            step("Observe the kept reply reached the first reply path only")
+            expect(reply_status(first_reply)).to_equal("failed")
+            expect(reply_written(rejoin_reply)).to_equal(false)
+            expect(host.undelivered_replies.len()).to_equal(0)  # oracle: the kept reply was delivered
+
+    context "when a waiter's bytes cannot be written":
+        it "fails to deliver the bytes at first, keeps the reply, and delivers both once they can be written":
+            step("A leader joins, and a waiter whose bytes file is blocked")
+            val dir = scenario_dir("bytes_blocked")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:g1", "lead", dir + "/lead", T_LEADER_JOIN)
+            expect(join(host, "sha256:g1", "waiter", dir + "/waiter", T_WAITER_JOIN)).to_equal("")
+            expect(dir_create_all(dir + "/waiter.blob")).to_equal(true)
+            step("The leader completes with its two-byte artifact")
+            expect(rt_file_write_text(dir + "/artifact.bin", LEADER_BLOB_TEXT)).to_equal(true)
+            val _done = complete(host, "sha256:g1", "lead", dir + "/artifact.bin", dir + "/done", T_COMPLETE)
+            expect(reply_written(dir + "/waiter")).to_equal(false)
+            expect(host.undelivered_replies.len()).to_equal(1)  # oracle: the one waiter's reply is kept
+            step("The block is removed and the next pass delivers reply and bytes")
+            expect(dir_remove(dir + "/waiter.blob", false)).to_equal(true)
+            val _served = cache_daemon_serve_queue_once_v1(host, dir, T_NEXT_PASS)
+            expect(reply_status(dir + "/waiter")).to_equal("ready")
+            expect(file_read_bytes(dir + "/waiter.blob").len()).to_equal(LEADER_BLOB_BYTES)
+
+        it "fails for good after the flight timeout and tells the waiter its bytes failed":
+            step("A waiter's bytes file stays blocked while the leader completes with an artifact")
+            val dir = scenario_dir("bytes_given_up")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:g2", "lead", dir + "/lead", T_LEADER_JOIN)
+            expect(join(host, "sha256:g2", "waiter", dir + "/waiter", T_WAITER_JOIN)).to_equal("")
+            expect(dir_create_all(dir + "/waiter.blob")).to_equal(true)
+            expect(rt_file_write_text(dir + "/artifact.bin", LEADER_BLOB_TEXT)).to_equal(true)
+            val _done = complete(host, "sha256:g2", "lead", dir + "/artifact.bin", dir + "/done", T_COMPLETE)
+            expect(host.undelivered_replies.len()).to_equal(1)  # oracle: kept while the timeout runs
+            step("A loop pass after the flight timeout gives the reply up")
+            val _served = cache_daemon_serve_queue_once_v1(host, dir, T_AFTER_TIMEOUT)
+            step("Observe that the waiter was told to produce the bytes itself")
+            expect(host.undelivered_replies.len()).to_equal(0)  # oracle: given up, nothing kept
+            expect(reply_status(dir + "/waiter")).to_equal("error")
+            expect(reply_field(dir + "/waiter", "reason")).to_equal("blob-write-failed")
+
+    context "when the leader names an artifact file that does not exist":
+        it "fails the production: the waiter gets a failed reply, not missing bytes":
+            step("A leader completes naming a bytes file nobody wrote")
+            val dir = scenario_dir("missing_artifact")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:g3", "lead", dir + "/lead", T_LEADER_JOIN)
+            expect(join(host, "sha256:g3", "waiter", dir + "/waiter", T_WAITER_JOIN)).to_equal("")
+            val done = complete(host, "sha256:g3", "lead", dir + "/no_such_artifact.bin", dir + "/done", T_COMPLETE)
+            expect(cache_queue_field_v1(done, "status")).to_equal("ok")
+            expect(reply_status(dir + "/waiter")).to_equal("failed")
+
+describe "Request files served by one loop pass":
+    # @manual_section("Serving request files")
+    context "when a leader and then a waiter leave request files in the queue":
+        it "the leader is answered at once and the waiter is parked without a reply":
+            step("A leader's join request file is served")
+            val dir = scenario_dir("files")
+            val host = admitted_host()
+            expect(rt_file_write_text(dir + "/lead.req",
+                request(["op: join", "kind: tldr", "digest: sha256:h1", "id: lead"]))).to_equal(true)
+            expect(cache_daemon_serve_queue_once_v1(host, dir, T_LEADER_JOIN)).to_equal(1)  # oracle: one request file served
+            expect(reply_field(dir + "/lead", "role")).to_equal("1")  # oracle: role 1 is the leader
+            expect(request_pending(dir, "lead")).to_equal(false)
+            step("A waiter's join request file is served: consumed, parked, no reply yet")
+            expect(rt_file_write_text(dir + "/wait.req",
+                request(["op: join", "kind: tldr", "digest: sha256:h1", "id: wait"]))).to_equal(true)
+            expect(cache_daemon_serve_queue_once_v1(host, dir, T_WAITER_JOIN)).to_equal(1)  # oracle: one request file served
+            expect(request_pending(dir, "wait")).to_equal(false)
+            expect(reply_written(dir + "/wait")).to_equal(false)
+            expect(host.parked_waiters.len()).to_equal(1)  # oracle: the waiter is parked
+
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when the answer to a request file cannot be written":
+        it "fails to consume the request, so the next pass serves it again":
+            step("An unknown operation arrives as a request file whose reply file is blocked")
+            val dir = scenario_dir("files_blocked")
+            val host = admitted_host()
+            expect(rt_file_write_text(dir + "/odd.req", request(["op: no-such-operation"]))).to_equal(true)
+            expect(block_reply(dir + "/odd")).to_equal(true)
+            expect(cache_daemon_serve_queue_once_v1(host, dir, T_LEADER_JOIN)).to_equal(0)  # oracle: nothing counted as served
+            expect(request_pending(dir, "odd")).to_equal(true)
+            step("The block is removed and the next pass answers and consumes it")
+            expect(unblock_reply(dir + "/odd")).to_equal(true)
+            expect(cache_daemon_serve_queue_once_v1(host, dir, T_WAITER_JOIN)).to_equal(1)  # oracle: one request file served
+            expect(reply_field(dir + "/odd", "reason")).to_equal("unknown-op")
+            expect(request_pending(dir, "odd")).to_equal(false)
+
+describe "Requests the daemon refuses":
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when a request cannot be honoured":
+        it "rejects a request without the protocol header":
+            step("Send text that does not start with the request header")
+            val host = admitted_host()
+            val reply = cache_daemon_handle_request_v1(host, "op: join\n", "", T_LEADER_JOIN)
+            expect(cache_queue_field_v1(reply, "reason")).to_equal("bad-header")
+
+        it "rejects a completion from a request that is not the leader":
+            step("A leader joins; another request id tries to complete its flight")
+            val dir = scenario_dir("not_leader")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:i1", "lead", dir + "/lead", T_LEADER_JOIN)
+            val reply = complete(host, "sha256:i1", "intruder", "", dir + "/intruder", T_COMPLETE)
+            expect(cache_queue_field_v1(reply, "reason")).to_equal("not-leader")
+
+        it "rejects opening a view of an entry the daemon has no record of":
+            step("Ask to pin a view of a version nobody published")
+            val host = admitted_host()
+            val reply = cache_daemon_handle_request_v1(host,
+                request(["op: open", "branch: main", "source: a.spl", "digest: sha256:j1"]), "", T_LEADER_JOIN)
+            expect(cache_queue_field_v1(reply, "reason")).to_equal("unknown-entry")
+
+        it "rejects a budgeted join while the daemon is not admitting work":
+            step("Send a join that names its budget row to a daemon that has not opened admission")
+            val closed = CacheDaemonHost.create(daemon_config_new("w.pid", "w.sock", 1000), 0)
+            val reply = cache_daemon_handle_request_v1(closed,
+                request(["op: join", "kind: tldr", "digest: sha256:k1", "id: lead", "branch: main", "source: a.spl"]),
+                "", T_LEADER_JOIN)
+            expect(cache_queue_field_v1(reply, "reason")).to_equal("not-admitted")
+
+describe "Daemon loop shutdown with a reply still to deliver":
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when the idle window has elapsed but a reply is still kept":
+        it "fails to shut down until the reply is delivered or given up":
+            step("Keep one blocked reply, owed from now on the real clock, with a short flight timeout")
+            val dir = scenario_dir("shutdown")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:f1", "lead", dir + "/lead", T_LEADER_JOIN)
+            expect(join(host, "sha256:f1", "waiter", dir + "/waiter", T_WAITER_JOIN)).to_equal("")
+            expect(block_reply(dir + "/waiter")).to_equal(true)
+            val owed_at = time_now_monotonic_ms()
+            val _done = complete(host, "sha256:f1", "lead", "", dir + "/done", owed_at)
+            expect(host.undelivered_replies.len()).to_equal(1)  # oracle: kept before the loop starts
+            env_set(FLIGHT_TIMEOUT_ENV, "{SHORT_FLIGHT_TIMEOUT_MS}")
+            step("Mark the daemon idle for longer than its idle window, then run the loop to its end")
+            host.lifecycle.idle_since_ms = owed_at - IDLE_WINDOW_ELAPSED_MS
+            val _served = cache_daemon_run_queue_v1(host, dir, LOOP_POLL_MS)
+            val ended_at = time_now_monotonic_ms()
+            env_set(FLIGHT_TIMEOUT_ENV, "{FLIGHT_TIMEOUT_MS}")
+            step("Observe that the loop outlived the flight timeout and ended with nothing kept")
+            expect(ended_at - owed_at >= SHORT_FLIGHT_TIMEOUT_MS).to_equal(true)
+            expect(host.undelivered_replies.len()).to_equal(0)  # oracle: nothing kept at shutdown

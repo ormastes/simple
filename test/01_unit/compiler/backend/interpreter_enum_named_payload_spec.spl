@@ -1,0 +1,47 @@
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interpret_named_projection(source: text) -> text:
+    val input = "extern fn rt_enum_payload<T>(value: T) -> i64\nextern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T?\n\n" + source
+    val module = parse_full_frontend(input, "enum_disc_main.spl", "enum_disc_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("enum_disc_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+val NAMED_DECL = "enum Item:\n    Pair(zeta: i64, alpha: i64)\n    One(value: i64)\n    Positional(i64, i64)\n\n"
+val PAIR_SCORER = "fn score(pair: i64) -> i64:\n" +
+    "    if val first = rt_tuple_get<i64>(pair, 0):\n" +
+    "        if val second = rt_tuple_get<i64>(pair, 1): return 10 * first + second\n" +
+    "    return -1\n\n"
+
+describe "guest enum payload projection":
+    it "reads named payload slots in declaration order for each enum owner":
+        val other = "enum Other:\n    Pair(alpha: i64, zeta: i64)\n\n"
+        val source = NAMED_DECL + other + PAIR_SCORER + "fn main() -> i64:\n" +
+            "    val item = score(rt_enum_payload(Item.Pair(zeta: 4, alpha: 9)))\n" +
+            "    val other = score(rt_enum_payload(Other.Pair(alpha: 3, zeta: 8)))\n" +
+            "    100 * item + other\n"
+        expect(interpret_named_projection(source)).to_equal("int:4938")
+
+    it "keeps the one-field scalar and positional pair contracts":
+        val source = NAMED_DECL + PAIR_SCORER + "fn main() -> i64:\n" +
+            "    val one = rt_enum_payload(Item.One(value: 7))\n" +
+            "    val pair = score(rt_enum_payload(Item.Positional(2, 1)))\n" +
+            "    100 * one + pair\n"
+        expect(interpret_named_projection(source)).to_equal("int:721")
+
+    it "rejects missing, unknown, and reordered named fields":
+        for constructor in ["Item.Pair(zeta: 4)", "Item.Pair(zeta: 4, wrong: 9)", "Item.Pair(alpha: 9, zeta: 4)"]:
+            val source = NAMED_DECL + "fn main() -> i64:\n    rt_enum_payload(" + constructor + ")\n"
+            expect(interpret_named_projection(source)).to_start_with("err:")

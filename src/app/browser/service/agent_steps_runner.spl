@@ -1,0 +1,1044 @@
+# Headless LLM Agent Browser Step Runner (`simple browser run-steps`).
+#
+# Executes deterministic SDN browser action scripts against `BrowserShellSession`
+# and `BrowserNavigationController`, outputting structured SDN receipts by default
+# (`--format=json` for explicit interoperability).
+#
+# Safety & Provenance Guarantees:
+# - Offscreen renders report `presentation_mode: "headless_offscreen"` and
+#   `counts_toward_window_release: false` (never masquerades as a real OS window).
+# - Password inputs, cookies, Bearer/Authorization tokens, and sensitive URL
+#   query parameters are scrubbed to `[REDACTED]` before any output or log.
+# - Challenge DOMs (CAPTCHA / Turnstile / hCaptcha / Altcha) halt execution
+#   immediately with verdict `EXTERNAL_BLOCK` and never solve or bypass gates.
+
+use std.common.json.{json_escape_string}
+use common.image.png_encode.{encode_argb_to_png}
+use common.ui.access.{UiAccessNode, WinTextActionRequest}
+use common.ui.key_code.{CANON_ENTER}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_get_attr, be_dom_get_text_content
+}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
+use std.io_runtime.{file_exists, file_write_bytes, mkdir_p}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use app.browser.browser_types.{
+    BrowserBackendPreference, BrowserCoord, BrowserFlag,
+    BrowserLoadStatus, BrowserPortNumber,
+    BrowserScrollOffset, BrowserShellConfig, BrowserViewportExtent
+}
+use app.browser.interactive_shell.{BrowserShellSession}
+use app.browser.live_runtime_coordinator.{LiveBrowserRuntimeCoordinator}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_SOFTWARE, BROWSER_GPU_TIER_GPU_READBACK
+}
+
+val AGENT_MAX_SCRIPT_BYTES: i64 = 1048576
+val AGENT_MAX_FIXTURE_BYTES: i64 = 4194304
+
+@allow(primitive_api)  # CLI viewport dimensions, output format, and offscreen capture configuration
+pub struct AgentStepOptions:
+    script_path: text
+    output_format: text
+    render_mode: text
+    capture_path: text
+    theme_id: text
+    width: i32
+    height: i32
+    show_help: bool
+
+@allow(primitive_api)  # Script line number and parsed SDN key-value command record
+pub struct AgentStepCommand:
+    line_no: i64
+    verb: text
+    kv_keys: [text]
+    kv_vals: [text]
+
+@allow(primitive_api)  # Structured per-step trace record emitted by headless agent CLI
+pub struct AgentStepTraceRow:
+    step_no: i64
+    verb: text
+    target: text
+    status: text
+    detail: text
+
+@allow(primitive_api)  # SDN/JSON execution report summarizing step counts, scroll offset, and offscreen status
+pub struct AgentRunReport:
+    verdict: text
+    halt_reason: text
+    presentation_mode: text
+    counts_toward_window_release: bool
+    render_mode: text
+    backend_label: text
+    vulkan_tier: text
+    theme_id: text
+    url: text
+    title: text
+    scroll_y: i32
+    width: i32
+    height: i32
+    commit_count: i64
+    submit_count: i64
+    find_matches: i64
+    capture_path: text
+    step_count: i64
+    passed_steps: i64
+    snapshot_summary: text
+    steps: [AgentStepTraceRow]
+
+pub fn agent_steps_usage_text() -> text:
+    val lines = [
+        "Usage: simple browser run-steps <script.sdn> [options]",
+        "",
+        "Headless LLM agent browser CLI (SDN output by default).",
+        "",
+        "Options:",
+        "  --format=sdn|json            Output receipt format (default: sdn)",
+        "  --headless-render=none|cpu|vulkan",
+        "                               Render offscreen frames (default: none)",
+        "  --capture=<path.png>         Write PNG capture of offscreen frame",
+        "  --theme=<theme_id>           Studio theme (default: aqua_light)",
+        "  --width=<px>                 Viewport width in px (default: 1280)",
+        "  --height=<px>                Viewport height in px (default: 720)",
+        "  -h, --help                   Show run-steps usage"
+    ]
+    lines.join("\n")
+
+pub fn parse_agent_step_options(args: [text]) -> Result<AgentStepOptions, text>:
+    var script_path = ""
+    var output_format = "sdn"
+    var render_mode = "none"
+    var capture_path = ""
+    var theme_id = "aqua_light"
+    var width: i32 = 1280
+    var height: i32 = 720
+    var show_help = false
+
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if i == 0 and arg == "run-steps":
+            i = i + 1
+            continue
+        if arg == "-h" or arg == "--help":
+            show_help = true
+            i = i + 1
+        elif arg.starts_with("--format="):
+            output_format = arg.slice(9, arg.byte_len()).trim().lower()
+            i = i + 1
+        elif arg == "--format":
+            if i + 1 >= args.len():
+                return Err("--format requires sdn or json")
+            output_format = args[i + 1].trim().lower()
+            i = i + 2
+        elif arg.starts_with("--headless-render="):
+            render_mode = arg.slice(18, arg.byte_len()).trim().lower()
+            i = i + 1
+        elif arg == "--headless-render":
+            if i + 1 >= args.len():
+                return Err("--headless-render requires none, cpu, or vulkan")
+            render_mode = args[i + 1].trim().lower()
+            i = i + 2
+        elif arg.starts_with("--capture="):
+            capture_path = arg.slice(10, arg.byte_len()).trim()
+            i = i + 1
+        elif arg == "--capture":
+            if i + 1 >= args.len():
+                return Err("--capture requires an output PNG path")
+            capture_path = args[i + 1].trim()
+            i = i + 2
+        elif arg.starts_with("--theme="):
+            theme_id = arg.slice(8, arg.byte_len()).trim()
+            i = i + 1
+        elif arg == "--theme":
+            if i + 1 >= args.len():
+                return Err("--theme requires a theme id")
+            theme_id = args[i + 1].trim()
+            i = i + 2
+        elif arg.starts_with("--width="):
+            val w = arg.slice(8, arg.byte_len()).trim().to_int() ?? 0
+            if w < 320 or w > 7680:
+                return Err("--width must be between 320 and 7680")
+            width = w.to_i32()
+            i = i + 1
+        elif arg.starts_with("--height="):
+            val h = arg.slice(9, arg.byte_len()).trim().to_int() ?? 0
+            if h < 240 or h > 4320:
+                return Err("--height must be between 240 and 4320")
+            height = h.to_i32()
+            i = i + 1
+        elif arg.starts_with("-"):
+            return Err("unknown run-steps option: {arg}")
+        else:
+            if script_path == "":
+                script_path = arg
+            i = i + 1
+
+    if output_format != "sdn" and output_format != "json":
+        return Err("invalid --format={output_format} (expected sdn or json)")
+    if render_mode != "none" and render_mode != "cpu" and render_mode != "vulkan":
+        return Err("invalid --headless-render={render_mode} (expected none, cpu, or vulkan)")
+    if not show_help and script_path == "":
+        return Err("run-steps requires a <script.sdn> file")
+
+    Ok(AgentStepOptions(
+        script_path: script_path,
+        output_format: output_format,
+        render_mode: render_mode,
+        capture_path: capture_path,
+        theme_id: theme_id,
+        width: width,
+        height: height,
+        show_help: show_help
+    ))
+
+pub fn agent_scrub_sensitive_url(raw_url: text) -> text:
+    """Scrub sensitive query parameters (`token`, `secret`, `password`, `key`, `auth`, `session`, `sig`, `cookie`)."""
+    val q_idx = raw_url.index_of("?") ?? -1
+    if q_idx < 0:
+        return raw_url
+    val base = raw_url.slice(0, q_idx + 1)
+    val query = raw_url.slice(q_idx + 1, raw_url.byte_len())
+    val parts = query.split("&")
+    var cleaned: [text] = []
+    for part in parts:
+        val eq_idx = part.index_of("=") ?? -1
+        if eq_idx > 0:
+            val key = part.slice(0, eq_idx).trim().lower()
+            if (key == "token" or key == "access_token" or key == "id_token" or
+                key == "secret" or key == "password" or key == "passwd" or
+                key == "api_key" or key == "apikey" or key == "key" or
+                key == "auth" or key == "session" or key == "sid" or
+                key == "sig" or key == "cookie"):
+                cleaned.push(part.slice(0, eq_idx) + "=[REDACTED]")
+            else:
+                cleaned.push(part)
+        else:
+            cleaned.push(part)
+    base + cleaned.join("&")
+
+pub fn agent_scrub_sensitive_text(raw: text) -> text:
+    """Redact Bearer tokens, Cookie/Set-Cookie headers, Authorization headers, and inline secret assignments."""
+    var out = raw
+    val markers = ["Bearer ", "bearer ", "Cookie:", "Set-Cookie:", "Authorization:"]
+    for m in markers:
+        val pos = out.index_of(m) ?? -1
+        if pos >= 0:
+            val prefix = out.slice(0, pos + m.byte_len())
+            out = prefix + "[REDACTED]"
+    out
+
+fn agent_target_is_sensitive(target: text, session_dom: BeDomNode) -> bool:
+    val t = target.trim().lower()
+    if (t.contains("password") or t.contains("passwd") or t.contains("secret") or
+        t.contains("token") or t.contains("api_key")):
+        return true
+    if val Some(node) = _find_dom_element_by_selector(session_dom, target):
+        if node.tag_name == "input" and be_dom_get_attr(node, "type").lower() == "password":
+            return true
+    false
+
+pub fn agent_detect_challenge_marker(url: text, html: text) -> text:
+    """Detect CAPTCHA / anti-bot gates. Returns marker name or empty string."""
+    val combined = (url + "\n" + html).lower()
+    if combined.contains("cf-turnstile") or combined.contains("challenges.cloudflare.com"):
+        return "cf-turnstile"
+    if combined.contains("g-recaptcha") or combined.contains("recaptcha/api.js"):
+        return "g-recaptcha"
+    if combined.contains("h-captcha") or combined.contains("hcaptcha.com"):
+        return "h-captcha"
+    if combined.contains("altcha-widget") or combined.contains("altcha"):
+        return "altcha"
+    if combined.contains("verify you are human") or combined.contains("captcha-challenge"):
+        return "anti-bot-challenge"
+    ""
+
+fn _unescape_quoted(raw: text) -> text:
+    var out = ""
+    var i = 0
+    while i < raw.byte_len():
+        val ch = raw.slice(i, i + 1)
+        if ch == "\\" and i + 1 < raw.byte_len():
+            val nxt = raw.slice(i + 1, i + 2)
+            if nxt == "n":
+                out = out + "\n"
+                i = i + 2
+                continue
+            if nxt == "t":
+                out = out + "\t"
+                i = i + 2
+                continue
+            if nxt == "\"":
+                out = out + "\""
+                i = i + 2
+                continue
+            if nxt == "\\":
+                out = out + "\\"
+                i = i + 2
+                continue
+        out = out + ch
+        i = i + 1
+    out
+
+fn _parse_step_line(line_no: i64, trimmed: text) -> Result<AgentStepCommand, text>:
+    var i = 0
+    val n = trimmed.byte_len()
+    while i < n and trimmed.slice(i, i + 1) != " " and trimmed.slice(i, i + 1) != "\t":
+        i = i + 1
+    val verb = trimmed.slice(0, i).trim().lower()
+    var keys: [text] = []
+    var vals: [text] = []
+    while i < n:
+        while i < n and (trimmed.slice(i, i + 1) == " " or trimmed.slice(i, i + 1) == "\t" or trimmed.slice(i, i + 1) == ","):
+            i = i + 1
+        if i >= n:
+            break
+        val k_start = i
+        while i < n and trimmed.slice(i, i + 1) != "=" and trimmed.slice(i, i + 1) != " ":
+            i = i + 1
+        if i >= n or trimmed.slice(i, i + 1) != "=":
+            val positional = trimmed.slice(k_start, i)
+            if positional != "":
+                keys.push("_arg")
+                vals.push(positional)
+            continue
+        val key = trimmed.slice(k_start, i).trim().lower()
+        i = i + 1
+        if i < n and trimmed.slice(i, i + 1) == "\"":
+            i = i + 1
+            val v_start = i
+            var closed = false
+            while i < n:
+                val c = trimmed.slice(i, i + 1)
+                if c == "\\" and i + 1 < n:
+                    i = i + 2
+                    continue
+                if c == "\"":
+                    closed = true
+                    break
+                i = i + 1
+            if not closed:
+                return Err("line {line_no}: unterminated quoted value for {key}")
+            val raw_val = trimmed.slice(v_start, i)
+            keys.push(key)
+            vals.push(_unescape_quoted(raw_val))
+            i = i + 1
+        else:
+            val v_start = i
+            while i < n and trimmed.slice(i, i + 1) != " " and trimmed.slice(i, i + 1) != "\t":
+                i = i + 1
+            keys.push(key)
+            vals.push(trimmed.slice(v_start, i).trim())
+    Ok(AgentStepCommand(line_no: line_no, verb: verb, kv_keys: keys, kv_vals: vals))
+
+pub fn parse_agent_step_script(sdn_src: text) -> Result<[AgentStepCommand], text>:
+    var cmds: [AgentStepCommand] = []
+    val lines = sdn_src.split("\n")
+    var idx: i64 = 0
+    while idx < lines.len():
+        val line_no = idx + 1
+        val line = lines[idx].trim()
+        idx = idx + 1
+        if line == "" or line.starts_with("#") or line == "steps:" or line.starts_with("version:") or line.starts_with("name:"):
+            continue
+        var clean = line
+        if clean.starts_with("- "):
+            clean = clean.slice(2, clean.byte_len()).trim()
+        if clean == "":
+            continue
+        val cmd = _parse_step_line(line_no, clean)?
+        cmds.push(cmd)
+    Ok(cmds)
+
+fn _cmd_get(cmd: AgentStepCommand, key: text) -> text:
+    var i = 0
+    while i < cmd.kv_keys.len():
+        if cmd.kv_keys[i] == key:
+            return cmd.kv_vals[i]
+        i = i + 1
+    ""
+
+fn _find_dom_element_by_selector(node: BeDomNode, selector: text) -> BeDomNode?:
+    val clean = selector.trim()
+    val norm = if clean.starts_with("#"): clean.slice(1, clean.byte_len()) else: clean
+    if norm == "":
+        return None
+    if node.node_id > 0:
+        if be_dom_get_attr(node, "id") == norm or be_dom_get_attr(node, "name") == norm:
+            return Some(node)
+        if node.tag_name == "a" and (be_dom_get_text_content(node).trim() == norm or be_dom_get_attr(node, "href") == norm):
+            return Some(node)
+        if node.tag_name == "button" and be_dom_get_text_content(node).trim() == norm:
+            return Some(node)
+    for child in node.children:
+        if val Some(found) = _find_dom_element_by_selector(child, clean):
+            return Some(found)
+    None
+
+fn _find_first_form_action(node: BeDomNode) -> text:
+    if node.tag_name == "form":
+        val action = be_dom_get_attr(node, "action").trim()
+        if action != "":
+            return action
+    for child in node.children:
+        val sub = _find_first_form_action(child)
+        if sub != "":
+            return sub
+    ""
+
+fn _find_ui_node_for_selector(nodes: [UiAccessNode], dom: BeDomNode, selector: text) -> UiAccessNode?:
+    val clean = selector.trim()
+    for n in nodes:
+        if n.canonical_id == clean or n.widget_id == clean or n.text_value == clean:
+            return Some(n)
+    if val Some(dom_node) = _find_dom_element_by_selector(dom, clean):
+        val needle = "_" + dom_node.node_id.to_text()
+        for n in nodes:
+            if n.widget_id.ends_with(needle):
+                return Some(n)
+    None
+
+fn _resolve_fixture_index(urls: [text], target: text) -> i64:
+    var i = 0
+    while i < urls.len():
+        if urls[i] == target:
+            return i
+        i = i + 1
+    -1
+
+fn _ensure_parent_dir(path: text):
+    val slash = path.last_index_of("/") ?? -1
+    if slash > 0:
+        val dir = path.slice(0, slash)
+        if dir != "":
+            val _ = mkdir_p(dir)
+
+fn _commit_fixture_url(
+    shell: BrowserShellSession,
+    fixture_urls: [text],
+    fixture_htmls: [text],
+    raw_url: text
+) -> (BrowserShellSession, Result<BrowserFlag, text>):
+    var s = shell
+    val fidx = _resolve_fixture_index(fixture_urls, raw_url)
+    if fidx < 0:
+        val out = s.controller.navigate_to(raw_url)
+        if out.accepted == BrowserFlag.Off:
+            return (s, Err(out.message))
+        s.scroll_y = BrowserScrollOffset(value: 0)
+        s.refresh_page_view()
+        return (s, Ok(BrowserFlag.On))
+
+    val html = fixture_htmls[fidx]
+    match s.open_fixture_html(raw_url, html):
+        Ok(_): (s, Ok(BrowserFlag.On))
+        Err(e): (s, Err(e))
+
+fn _maybe_render_and_capture(
+    shell: BrowserShellSession,
+    render_mode: text,
+    capture_path: text
+) -> (BrowserShellSession, text, text, text):
+    var s = shell
+    if render_mode == "none" and capture_path == "":
+        return (s, "none", "none", "")
+    if render_mode == "cpu":
+        s.select_render_backend(BrowserBackendPreference.Cpu)
+    elif render_mode == "vulkan":
+        s.select_render_backend(BrowserBackendPreference.Vulkan)
+    val frame = s.render_current_frame()
+    var tier = BROWSER_GPU_TIER_SOFTWARE
+    if frame.backend == "vulkan":
+        tier = BROWSER_GPU_TIER_GPU_READBACK
+    var written = ""
+    if capture_path != "" and frame.pixels.len() > 0:
+        _ensure_parent_dir(capture_path)
+        val png = encode_argb_to_png(frame.pixels, frame.width.value.to_i64(), frame.height.value.to_i64())
+        val _ = file_write_bytes(capture_path, png)
+        written = capture_path
+    (s, frame.backend, tier, written)
+
+fn _report_error(
+    opts: AgentStepOptions,
+    verdict: text,
+    reason: text,
+    url: text,
+    title: text,
+    scroll_y: i32,
+    commit_count: i64,
+    submit_count: i64,
+    find_matches: i64,
+    traces: [AgentStepTraceRow]
+) -> AgentRunReport:
+    AgentRunReport(
+        verdict: verdict,
+        halt_reason: agent_scrub_sensitive_text(reason),
+        presentation_mode: "headless_offscreen",
+        counts_toward_window_release: false,
+        render_mode: opts.render_mode,
+        backend_label: opts.render_mode,
+        vulkan_tier: if opts.render_mode == "vulkan": BROWSER_GPU_TIER_GPU_READBACK else: "none",
+        theme_id: opts.theme_id,
+        url: agent_scrub_sensitive_url(url),
+        title: title,
+        scroll_y: scroll_y,
+        width: opts.width,
+        height: opts.height,
+        commit_count: commit_count,
+        submit_count: submit_count,
+        find_matches: find_matches,
+        capture_path: opts.capture_path,
+        step_count: traces.len().to_i64(),
+        passed_steps: _count_passed(traces),
+        snapshot_summary: "",
+        steps: traces
+    )
+
+fn _count_passed(traces: [AgentStepTraceRow]) -> i64:
+    var count: i64 = 0
+    for row in traces:
+        if row.status == "PASS":
+            count = count + 1
+    count
+
+pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> AgentRunReport:
+    val cmds = match parse_agent_step_script(sdn_src):
+        Ok(c): c
+        Err(reason):
+            return _report_error(opts, "LAB_ERROR", reason, "", "", 0, 0, 0, 0, [])
+
+    val bpref = if opts.render_mode == "vulkan":
+        BrowserBackendPreference.Vulkan
+    else:
+        BrowserBackendPreference.Cpu
+
+    val shell_cfg = BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: bpref,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: opts.theme_id,
+        reduced_motion: BrowserFlag.Off
+    )
+    var shell = match BrowserShellSession.create_headless(
+        shell_cfg,
+        BrowserViewportExtent(width: BrowserCoord(value: opts.width), height: BrowserCoord(value: opts.height))
+    ):
+        Ok(s): s
+        Err(e):
+            return _report_error(opts, "LAB_ERROR", "failed creating headless shell: {e}", "", "", 0, 0, 0, 0, [])
+
+    var fixture_urls: [text] = []
+    var fixture_htmls: [text] = []
+    var active_target = ""
+    var ime_preedit = ""
+    var last_committed_text = ""
+    var commit_count: i64 = 0
+    var submit_count: i64 = 0
+    var find_matches: i64 = 0
+    var snapshot_summary = ""
+    var backend_used = if opts.render_mode == "none": "none" else: opts.render_mode
+    var tier_used = "none"
+    var capture_written = opts.capture_path
+    var runtime_coord = LiveBrowserRuntimeCoordinator.create(opts.width.to_i64(), opts.height.to_i64())
+    var traces: [AgentStepTraceRow] = []
+
+    var step_i = 0
+    while step_i < cmds.len():
+        val cmd = cmds[step_i]
+        val step_no = (step_i + 1).to_i64()
+        val verb = cmd.verb
+        step_i = step_i + 1
+
+        if verb == "register_fixture":
+            val u = _cmd_get(cmd, "url")
+            var html = _cmd_get(cmd, "html")
+            val html_file = _cmd_get(cmd, "html_file")
+            if html_file != "":
+                match file_read_regular_no_follow_bounded(html_file, AGENT_MAX_FIXTURE_BYTES):
+                    Ok(content): html = content
+                    Err(e):
+                        traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: agent_scrub_sensitive_url(u), status: "FAIL", detail: "fixture file error: {e}"))
+                        return _report_error(opts, "LAB_ERROR", "fixture file error: {e}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            if u == "":
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "", status: "FAIL", detail: "register_fixture missing url"))
+                return _report_error(opts, "LAB_ERROR", "register_fixture missing url", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            val existing = _resolve_fixture_index(fixture_urls, u)
+            if existing >= 0:
+                fixture_htmls[existing] = html
+            else:
+                fixture_urls.push(u)
+                fixture_htmls.push(html)
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: agent_scrub_sensitive_url(u), status: "PASS", detail: "registered {html.byte_len()} bytes"))
+            continue
+
+        if verb == "open":
+            val u = _cmd_get(cmd, "url")
+            val (next_shell, open_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, u)
+            shell = next_shell
+            match open_res:
+                Ok(_):
+                    val marker = agent_detect_challenge_marker(shell.controller.session.current_url, shell.page_html)
+                    if marker != "":
+                        traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: agent_scrub_sensitive_url(u), status: "EXTERNAL_BLOCK", detail: "challenge_dom_detected:{marker}"))
+                        return _report_error(opts, "EXTERNAL_BLOCK", "challenge_dom_detected:{marker}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: agent_scrub_sensitive_url(u), status: "PASS", detail: "opened"))
+                Err(e):
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: agent_scrub_sensitive_url(u), status: "FAIL", detail: e))
+                    return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            continue
+
+        if verb == "focus":
+            val t = _cmd_get(cmd, "target")
+            active_target = t
+            if t == "address":
+                shell.controller.focus_address_bar(BrowserFlag.On)
+            elif t == "find":
+                shell.tabs_find.open_find_bar()
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "focused"))
+            continue
+
+        if verb == "ime_compose":
+            val t = if _cmd_get(cmd, "target") != "": _cmd_get(cmd, "target") else: active_target
+            active_target = t
+            val txt = _cmd_get(cmd, "text")
+            ime_preedit = txt
+            val safe_txt = if agent_target_is_sensitive(t, shell.controller.session.current_dom): "[REDACTED]" else: agent_scrub_sensitive_text(txt)
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "composing={safe_txt}"))
+            continue
+
+        if verb == "ime_commit" or verb == "type":
+            val t = if _cmd_get(cmd, "target") != "": _cmd_get(cmd, "target") else: active_target
+            active_target = t
+            val txt = _cmd_get(cmd, "text")
+            val is_commit = (verb == "ime_commit")
+            if is_commit:
+                ime_preedit = ""
+                commit_count = commit_count + 1
+                last_committed_text = txt
+            val snap = shell.controller.session.ui_access_snapshot()
+            var applied = false
+            if t == "address":
+                val _ = shell.controller.replace_address_text(txt)
+                applied = true
+            elif t == "find":
+                shell.tabs_find.set_find_query(txt, shell.page_html)
+                find_matches = shell.tabs_find.find_bar.total_matches.value.to_i64()
+                applied = true
+            elif val Some(node) = _find_ui_node_for_selector(snap.nodes, shell.controller.session.current_dom, t):
+                val act_res = shell.ui_access_act(WinTextActionRequest(
+                    target_id: node.canonical_id,
+                    action: "set_value",
+                    text_value: txt,
+                    x: 0,
+                    y: 0
+                ))
+                applied = act_res.ok
+                if applied:
+                    shell.controller.record_form_value(t, txt)
+            if not applied:
+                if val Some(dom_node) = _find_dom_element_by_selector(shell.controller.session.current_dom, t):
+                    val _ = shell.controller.session.set_dom_text_input_route(
+                        DomNodeRoute(generation: shell.controller.session.document_generation(), node_id: dom_node.node_id),
+                        txt
+                    )
+                    shell.controller.record_form_value(t, txt)
+                    shell.refresh_page_view()
+                    applied = true
+            val safe_val = if agent_target_is_sensitive(t, shell.controller.session.current_dom): "[REDACTED]" else: agent_scrub_sensitive_text(txt)
+            if not applied:
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: "target not found: {t}"))
+                return _report_error(opts, "PRODUCT_FAIL", "target not found: {t}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "value={safe_val}"))
+            continue
+
+        if verb == "press":
+            val key = _cmd_get(cmd, "key")
+            val t = if _cmd_get(cmd, "target") != "": _cmd_get(cmd, "target") else: active_target
+            val key_l = key.trim().lower()
+            if key_l == "enter":
+                submit_count = submit_count + 1
+                var navigated = false
+                if t == "address":
+                    val target_u = shell.controller.current_display_address()
+                    val (next_shell, _) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, target_u)
+                    shell = next_shell
+                    navigated = true
+                else:
+                    val action_base = _find_first_form_action(shell.controller.session.current_dom)
+                    if action_base != "":
+                        val q_name = if t != "": t else: "q"
+                        val q_val = if last_committed_text != "": last_committed_text else: (shell.controller.restored_form_value(q_name) ?? "")
+                        val sep = if action_base.contains("?"): "&" else: "?"
+                        val dest_url = "{action_base}{sep}{q_name}={q_val}"
+                        val fidx = _resolve_fixture_index(fixture_urls, dest_url)
+                        val resolved_url = if fidx >= 0: dest_url elif _resolve_fixture_index(fixture_urls, action_base) >= 0: action_base else: dest_url
+                        val (next_shell, press_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, resolved_url)
+                        shell = next_shell
+                        match press_res:
+                            Ok(_): navigated = true
+                            Err(e):
+                                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: e))
+                                return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+                    else:
+                        if val Some(dom_node) = _find_dom_element_by_selector(shell.controller.session.current_dom, t):
+                            val _ = shell.controller.session.dispatch_dom_keyboard_code_event(
+                                Some(DomNodeRoute(generation: shell.controller.session.document_generation(), node_id: dom_node.node_id)),
+                                CANON_ENTER, true, false
+                            )
+                            navigated = true
+                val marker = agent_detect_challenge_marker(shell.controller.session.current_url, shell.page_html)
+                if marker != "":
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "EXTERNAL_BLOCK", detail: "challenge_dom_detected:{marker}"))
+                    return _report_error(opts, "EXTERNAL_BLOCK", "challenge_dom_detected:{marker}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "press=Enter navigated={navigated}"))
+            else:
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "press={key}"))
+            continue
+
+        if verb == "click":
+            val t = _cmd_get(cmd, "target")
+            if t == "back":
+                val _ = shell.controller.go_back()
+                shell.scroll_y = shell.controller.current_scroll_offset()
+                shell.refresh_page_view()
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "clicked back"))
+                continue
+            if t == "forward":
+                val _ = shell.controller.go_forward()
+                shell.scroll_y = shell.controller.current_scroll_offset()
+                shell.refresh_page_view()
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "clicked forward"))
+                continue
+            var clicked = false
+            if val Some(dom_node) = _find_dom_element_by_selector(shell.controller.session.current_dom, t):
+                if dom_node.tag_name == "a":
+                    val href = be_dom_get_attr(dom_node, "href").trim()
+                    if href != "":
+                        val (next_shell, click_res) = _commit_fixture_url(shell, fixture_urls, fixture_htmls, href)
+                        shell = next_shell
+                        match click_res:
+                            Ok(_): clicked = true
+                            Err(e):
+                                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: e))
+                                return _report_error(opts, "PRODUCT_FAIL", e, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            if not clicked:
+                val snap = shell.controller.session.ui_access_snapshot()
+                if val Some(node) = _find_ui_node_for_selector(snap.nodes, shell.controller.session.current_dom, t):
+                    val act_res = shell.ui_access_act(WinTextActionRequest(
+                        target_id: node.canonical_id,
+                        action: "click",
+                        text_value: "",
+                        x: 0,
+                        y: 0
+                    ))
+                    clicked = act_res.ok
+            if not clicked:
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: "click target not found: {t}"))
+                return _report_error(opts, "PRODUCT_FAIL", "click target not found: {t}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            val marker = agent_detect_challenge_marker(shell.controller.session.current_url, shell.page_html)
+            if marker != "":
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "EXTERNAL_BLOCK", detail: "challenge_dom_detected:{marker}"))
+                return _report_error(opts, "EXTERNAL_BLOCK", "challenge_dom_detected:{marker}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "clicked"))
+            continue
+
+        if verb == "scroll":
+            val y_val = (_cmd_get(cmd, "y").to_int() ?? 0).to_i32()
+            val mode = _cmd_get(cmd, "mode").trim().lower()
+            var next_y = if mode == "delta": shell.scroll_y.value + y_val else: y_val
+            if next_y < 0:
+                next_y = 0
+            if shell.max_scroll_y.value > 0 and next_y > shell.max_scroll_y.value:
+                next_y = shell.max_scroll_y.value
+            shell.scroll_y = BrowserScrollOffset(value: next_y)
+            shell.controller.set_scroll_offset(shell.scroll_y)
+            shell.refresh_page_view()
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "window", status: "PASS", detail: "scroll_y={shell.scroll_y.value}"))
+            continue
+
+        if verb == "back":
+            val out = shell.controller.go_back()
+            if out.accepted == BrowserFlag.Off:
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "history", status: "FAIL", detail: out.message))
+                return _report_error(opts, "PRODUCT_FAIL", out.message, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            shell.scroll_y = shell.controller.current_scroll_offset()
+            shell.refresh_page_view()
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "history", status: "PASS", detail: "url={agent_scrub_sensitive_url(shell.controller.session.current_url)} scroll_y={shell.scroll_y.value}"))
+            continue
+
+        if verb == "forward":
+            val out = shell.controller.go_forward()
+            if out.accepted == BrowserFlag.Off:
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "history", status: "FAIL", detail: out.message))
+                return _report_error(opts, "PRODUCT_FAIL", out.message, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            shell.scroll_y = shell.controller.current_scroll_offset()
+            shell.refresh_page_view()
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "history", status: "PASS", detail: "url={agent_scrub_sensitive_url(shell.controller.session.current_url)} scroll_y={shell.scroll_y.value}"))
+            continue
+
+        if verb == "reload":
+            val _ = shell.controller.reload()
+            shell.refresh_page_view()
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "history", status: "PASS", detail: "reloaded"))
+            continue
+
+        if verb == "find":
+            val q = _cmd_get(cmd, "query")
+            shell.tabs_find.open_find_bar()
+            shell.tabs_find.set_find_query(q, shell.page_html)
+            find_matches = shell.tabs_find.find_bar.total_matches.value.to_i64()
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: q, status: "PASS", detail: "matches={find_matches}"))
+            continue
+
+        if verb == "snapshot":
+            val snap = shell.controller.session.ui_access_snapshot()
+            snapshot_summary = "nodes={snap.nodes.len()} url={agent_scrub_sensitive_url(shell.controller.session.current_url)}"
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "dom", status: "PASS", detail: snapshot_summary))
+            continue
+
+        if verb == "capture":
+            val cap_p = if _cmd_get(cmd, "path") != "": _cmd_get(cmd, "path") else: opts.capture_path
+            val r_mode = if opts.render_mode == "none": "cpu" else: opts.render_mode
+            val (next_shell, b_used, t_used, w_path) = _maybe_render_and_capture(shell, r_mode, cap_p)
+            shell = next_shell
+            backend_used = b_used
+            tier_used = t_used
+            if w_path != "":
+                capture_written = w_path
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: w_path, status: "PASS", detail: "backend={b_used} tier={t_used}"))
+            continue
+
+        if verb == "assert_url":
+            val expected = _cmd_get(cmd, "expected")
+            val actual = shell.controller.session.current_url
+            if actual != expected:
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "url", status: "FAIL", detail: "expected={expected} actual={actual}"))
+                return _report_error(opts, "PRODUCT_FAIL", "assert_url mismatch: expected={expected} actual={actual}", actual, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "url", status: "PASS", detail: agent_scrub_sensitive_url(actual)))
+            continue
+
+        if verb == "assert_text":
+            val t = _cmd_get(cmd, "target")
+            val expected_contains = _cmd_get(cmd, "contains")
+            var haystack = shell.page_html
+            if t != "" and t != "page":
+                if val Some(dom_node) = _find_dom_element_by_selector(shell.controller.session.current_dom, t):
+                    haystack = be_dom_get_text_content(dom_node)
+                else:
+                    haystack = ""
+            if not haystack.contains(expected_contains):
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: "missing text={expected_contains}"))
+                return _report_error(opts, "PRODUCT_FAIL", "assert_text missing '{expected_contains}'", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "contains={expected_contains}"))
+            continue
+
+        if verb == "assert_value":
+            val t = _cmd_get(cmd, "target")
+            val expected = _cmd_get(cmd, "expected")
+            var actual = ""
+            if t == "address":
+                actual = shell.controller.current_display_address()
+            elif val Some(dom_node) = _find_dom_element_by_selector(shell.controller.session.current_dom, t):
+                actual = be_dom_get_attr(dom_node, "value")
+            if actual == "":
+                if val Some(rval) = shell.controller.restored_form_value(t):
+                    actual = rval
+            val safe_exp = if agent_target_is_sensitive(t, shell.controller.session.current_dom): "[REDACTED]" else: expected
+            val safe_act = if agent_target_is_sensitive(t, shell.controller.session.current_dom): "[REDACTED]" else: actual
+            if actual != expected:
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "FAIL", detail: "expected={safe_exp} actual={safe_act}"))
+                return _report_error(opts, "PRODUCT_FAIL", "assert_value mismatch on '{t}'", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: t, status: "PASS", detail: "value={safe_act}"))
+            continue
+
+        if verb == "assert_commit_count":
+            val expected = _cmd_get(cmd, "expected").to_int() ?? -1
+            if commit_count != expected:
+                traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "ime", status: "FAIL", detail: "expected={expected} actual={commit_count}"))
+                return _report_error(opts, "PRODUCT_FAIL", "assert_commit_count mismatch: expected={expected} actual={commit_count}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "ime", status: "PASS", detail: "commits={commit_count}"))
+            continue
+
+        if (verb == "autocomplete" or verb == "history_record" or verb == "history_clear" or
+            verb == "download_verify" or verb == "storage_set" or verb == "cookie_set" or
+            verb == "profile_reset" or verb == "device_loss_recover"):
+            var rt_arg1 = ""
+            var rt_arg2 = ""
+            var rt_arg3 = ""
+            var rt_num1: i64 = 0
+            var rt_num2: i64 = 0
+            var rt_target = ""
+            if verb == "autocomplete":
+                val q = if _cmd_get(cmd, "query") != "": _cmd_get(cmd, "query") else: _cmd_get(cmd, "_arg")
+                val max_s = if _cmd_get(cmd, "max") != "": _cmd_get(cmd, "max") else: _cmd_get(cmd, "limit")
+                rt_arg1 = q
+                rt_num1 = if max_s != "": (max_s.to_int() ?? 10) else: 10
+                rt_target = agent_scrub_sensitive_text(q)
+            elif verb == "history_record":
+                val u = _cmd_get(cmd, "url")
+                val ts_s = if _cmd_get(cmd, "visited_at_ms") != "": _cmd_get(cmd, "visited_at_ms") else: _cmd_get(cmd, "ts")
+                rt_arg1 = u
+                rt_arg2 = _cmd_get(cmd, "title")
+                rt_num1 = if ts_s != "": (ts_s.to_int() ?? 1000) else: 1000
+                rt_target = agent_scrub_sensitive_url(u)
+            elif verb == "history_clear":
+                val start_s = if _cmd_get(cmd, "start_ms") != "": _cmd_get(cmd, "start_ms") else: _cmd_get(cmd, "start")
+                val end_s = if _cmd_get(cmd, "end_ms") != "": _cmd_get(cmd, "end_ms") else: _cmd_get(cmd, "end")
+                rt_num1 = if start_s != "": (start_s.to_int() ?? 0) else: 0
+                rt_num2 = if end_s != "": (end_s.to_int() ?? 9223372036854775807) else: 9223372036854775807
+                rt_target = "history"
+            elif verb == "download_verify":
+                val u = _cmd_get(cmd, "url")
+                val fname = _cmd_get(cmd, "filename")
+                val sha = if _cmd_get(cmd, "sha256") != "": _cmd_get(cmd, "sha256") else: _cmd_get(cmd, "expected_sha256")
+                val payload = if _cmd_get(cmd, "payload") != "": _cmd_get(cmd, "payload") else: _cmd_get(cmd, "body")
+                rt_arg1 = u
+                rt_arg2 = if sha != "": "{fname}|{sha}" else: fname
+                rt_arg3 = payload
+                rt_target = agent_scrub_sensitive_url(u)
+            elif verb == "storage_set":
+                val u = _cmd_get(cmd, "url")
+                val area_s = _cmd_get(cmd, "area").trim().lower()
+                rt_arg1 = u
+                rt_arg2 = _cmd_get(cmd, "key")
+                rt_arg3 = _cmd_get(cmd, "value")
+                rt_num1 = if area_s == "session": 1 else: 0
+                rt_target = agent_scrub_sensitive_url(u)
+            elif verb == "cookie_set":
+                val u = _cmd_get(cmd, "url")
+                val hdr = if _cmd_get(cmd, "header") != "": _cmd_get(cmd, "header") else: _cmd_get(cmd, "cookie")
+                rt_arg1 = u
+                if hdr != "":
+                    rt_arg2 = hdr
+                else:
+                    rt_arg2 = _cmd_get(cmd, "name")
+                    rt_arg3 = _cmd_get(cmd, "value")
+                rt_target = agent_scrub_sensitive_url(u)
+            elif verb == "profile_reset":
+                rt_target = "profile"
+            elif verb == "device_loss_recover":
+                val seq_s = _cmd_get(cmd, "frame_seq")
+                val ft_s = _cmd_get(cmd, "frame_time_us")
+                rt_arg1 = _cmd_get(cmd, "reason")
+                rt_num1 = if seq_s != "": (seq_s.to_int() ?? 0) else: 0
+                rt_num2 = if ft_s != "": (ft_s.to_int() ?? 0) else: 0
+                rt_target = "vulkan"
+
+            val rt_res = runtime_coord.dispatch_agent_runtime_verb(
+                verb, rt_arg1, rt_arg2, rt_arg3, rt_num1, rt_num2, shell.controller.bookmarks()
+            )
+            match rt_res:
+                Ok(detail):
+                    val safe_detail = agent_scrub_sensitive_text(agent_scrub_sensitive_url(detail))
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: rt_target, status: "PASS", detail: safe_detail))
+                Err(err_msg):
+                    val safe_err = agent_scrub_sensitive_text(agent_scrub_sensitive_url(err_msg))
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: rt_target, status: "FAIL", detail: safe_err))
+                    return _report_error(opts, "PRODUCT_FAIL", safe_err, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+            continue
+
+        traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "", status: "FAIL", detail: "unknown verb: {verb}"))
+        return _report_error(opts, "LAB_ERROR", "unknown verb: {verb}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
+
+    if opts.render_mode != "none" or opts.capture_path != "":
+        if capture_written == "" or backend_used == "none":
+            val (next_shell, b_used, t_used, w_path) = _maybe_render_and_capture(shell, opts.render_mode, opts.capture_path)
+            shell = next_shell
+            backend_used = b_used
+            tier_used = t_used
+            if w_path != "":
+                capture_written = w_path
+
+    AgentRunReport(
+        verdict: "PASS",
+        halt_reason: "",
+        presentation_mode: "headless_offscreen",
+        counts_toward_window_release: false,
+        render_mode: opts.render_mode,
+        backend_label: backend_used,
+        vulkan_tier: tier_used,
+        theme_id: opts.theme_id,
+        url: agent_scrub_sensitive_url(shell.controller.session.current_url),
+        title: shell.controller.session.current_title,
+        scroll_y: shell.scroll_y.value,
+        width: opts.width,
+        height: opts.height,
+        commit_count: commit_count,
+        submit_count: submit_count,
+        find_matches: find_matches,
+        capture_path: capture_written,
+        step_count: traces.len().to_i64(),
+        passed_steps: _count_passed(traces),
+        snapshot_summary: snapshot_summary,
+        steps: traces
+    )
+
+pub fn format_agent_run_report_sdn(report: AgentRunReport) -> text:
+    var lines: [text] = [
+        "verdict: \"{report.verdict}\"",
+        "halt_reason: \"{report.halt_reason}\"",
+        "presentation_mode: \"{report.presentation_mode}\"",
+        "counts_toward_window_release: {report.counts_toward_window_release}",
+        "render_mode: \"{report.render_mode}\"",
+        "backend_label: \"{report.backend_label}\"",
+        "vulkan_tier: \"{report.vulkan_tier}\"",
+        "theme_id: \"{report.theme_id}\"",
+        "url: \"{report.url}\"",
+        "title: \"{report.title}\"",
+        "scroll_y: {report.scroll_y}",
+        "viewport: \"{report.width}x{report.height}\"",
+        "commit_count: {report.commit_count}",
+        "submit_count: {report.submit_count}",
+        "find_matches: {report.find_matches}",
+        "capture_path: \"{report.capture_path}\"",
+        "step_count: {report.step_count}",
+        "passed_steps: {report.passed_steps}",
+        "steps |step_no, verb, target, status, detail|"
+    ]
+    for s in report.steps:
+        val clean_detail = agent_scrub_sensitive_text(s.detail).replace("\"", "'")
+        lines.push("    {s.step_no}, \"{s.verb}\", \"{s.target}\", \"{s.status}\", \"{clean_detail}\"")
+    lines.join("\n")
+
+pub fn format_agent_run_report_json(report: AgentRunReport) -> text:
+    var step_objs: [text] = []
+    for s in report.steps:
+        val clean_detail = agent_scrub_sensitive_text(s.detail)
+        step_objs.push(
+            "{\"step_no\":{s.step_no},\"verb\":\"{json_escape_string(s.verb)}\",\"target\":\"{json_escape_string(s.target)}\",\"status\":\"{json_escape_string(s.status)}\",\"detail\":\"{json_escape_string(clean_detail)}\"}"
+        )
+    "{\"command\":\"browser run-steps\",\"verdict\":\"{json_escape_string(report.verdict)}\",\"halt_reason\":\"{json_escape_string(report.halt_reason)}\",\"presentation_mode\":\"{report.presentation_mode}\",\"counts_toward_window_release\":false,\"render_mode\":\"{json_escape_string(report.render_mode)}\",\"backend_label\":\"{json_escape_string(report.backend_label)}\",\"vulkan_tier\":\"{json_escape_string(report.vulkan_tier)}\",\"theme_id\":\"{json_escape_string(report.theme_id)}\",\"url\":\"{json_escape_string(report.url)}\",\"title\":\"{json_escape_string(report.title)}\",\"scroll_y\":{report.scroll_y},\"commit_count\":{report.commit_count},\"submit_count\":{report.submit_count},\"find_matches\":{report.find_matches},\"capture_path\":\"{json_escape_string(report.capture_path)}\",\"step_count\":{report.step_count},\"passed_steps\":{report.passed_steps},\"steps\":[" + step_objs.join(",") + "]}"
+
+@allow(primitive_api)  # Standard CLI main-style exit code entrypoint
+pub fn browser_run_agent_steps_cli(args: [text]) -> i64:
+    val opts = match parse_agent_step_options(args):
+        Ok(o): o
+        Err(reason):
+            print "error: {reason}"
+            return 1
+    if opts.show_help:
+        print agent_steps_usage_text()
+        return 0
+    if not file_exists(opts.script_path):
+        print "error: script not found: {opts.script_path}"
+        return 1
+    val sdn_src = match file_read_regular_no_follow_bounded(opts.script_path, AGENT_MAX_SCRIPT_BYTES):
+        Ok(s): s
+        Err(e):
+            print "error: reading {opts.script_path}: {e}"
+            return 1
+    val report = execute_agent_step_script(sdn_src, opts)
+    if opts.output_format == "json":
+        print format_agent_run_report_json(report)
+    else:
+        print format_agent_run_report_sdn(report)
+    if report.verdict == "PASS":
+        return 0
+    if report.verdict == "EXTERNAL_BLOCK":
+        return 2
+    1

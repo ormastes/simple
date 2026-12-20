@@ -1,0 +1,153 @@
+# LZ77 Sliding Window Compression
+#
+# Purpose: LZ77 compression algorithm implementation
+#
+# Contains:
+# - LZ77 compression (data to tokens) with hash-chain match finding
+#
+# LZ77 match structure: (distance, length)
+# - distance: how far back in the window
+# - length: how many bytes to copy
+
+use std.nogc_sync_mut.compression.gzip.types.{
+    WINDOW_SIZE, MIN_MATCH, MAX_MATCH
+}
+
+# =============================================================================
+# LZ77 COMPRESSION (Sliding Window)
+# =============================================================================
+
+# Compress data using LZ77 algorithm
+# Returns: array of tokens [(type, value, extra)]
+# type: 0 = literal byte, 1 = match (distance, length)
+#
+# PERF (2026-08-26): match finding uses a 3-byte hash chain, not a linear scan
+# of the whole sliding window.  The old implementation called
+# `lz77_find_match`, which walked EVERY window position for EVERY output
+# position — O(n * window) — so incompressible input (where no match ever lets
+# `pos` skip ahead) cost O(n^2) byte comparisons.  `max_search` was computed
+# from `level` and then never used, so the level knob bounded nothing.
+# `head[h]` holds the most recent position whose 3-byte prefix hashes to `h`;
+# `prev[p]` chains to the previous such position.  Chain walks are bounded by
+# `max_search`, which is what finally wires the level knob to real work.
+# Both tables are allocated once and mutated in place through their single
+# owner — never `val t = head; t[h] = v; head = t`, which would deep-copy the
+# whole table per write (see .claude/rules/code-style.md, COW alias trap).
+@allow(primitive_api)  # reason: RFC 1951 LZ77 stage: raw bytes in, (literal|length,distance) integer tokens out are the wire format itself
+pub fn lz77_compress(data: [u8]?, level: i64) -> [[i64]]:
+    val input: [u8] = match data:
+        case Some(bytes): bytes
+        case None: return []
+    lz77_compress_bytes(input, level)
+
+@allow(primitive_api)  # reason: DEFLATE byte input and token fields are wire-level codec values
+pub fn lz77_compress_bytes(input: [u8], level: i64) -> [[i64]]:
+    val data_len = input.len()
+    if data_len == 0:
+        return []
+
+    # Chain-walk bound, by level.  Previously dead code.
+    var max_search = 128
+    if level >= 6:
+        max_search = 4096
+    if level >= 9:
+        max_search = 32768
+
+    val HASH_BITS = 13
+    val HASH_SIZE = 8192
+    val HASH_MASK = 8191
+
+    # head[h] = most recent position with this 3-byte hash, or -1
+    var head: [i64] = []
+    var hi = 0
+    loop:
+        if hi >= HASH_SIZE:
+            break
+        head.push(-1)
+        hi = hi + 1
+
+    # prev[p] = previous position sharing p's hash bucket, or -1
+    var prev: [i64] = []
+    var pi = 0
+    loop:
+        if pi >= data_len:
+            break
+        prev.push(-1)
+        pi = pi + 1
+
+    var tokens: [[i64]] = []
+    var pos = 0
+
+    loop:
+        if pos >= data_len:
+            break
+
+        var max_len = MAX_MATCH
+        if pos + max_len > data_len:
+            max_len = data_len - pos
+
+        var best_dist = 0
+        var best_len = 0
+
+        # A 3-byte prefix is required both to hash and to reach MIN_MATCH.
+        if pos + MIN_MATCH <= data_len:
+            val h = (((input[pos].to_i64() << 10) ^ (input[pos + 1].to_i64() << 5) ^ input[pos + 2].to_i64()) & HASH_MASK)
+
+            var cand = head[h]
+            var searched = 0
+            loop:
+                if cand < 0:
+                    break
+                if searched >= max_search:
+                    break
+                val dist = pos - cand
+                if dist > WINDOW_SIZE:
+                    break
+
+                # Extend the candidate match.  Overlapping matches (cand + j
+                # reaching past pos) are legal in DEFLATE and are how runs are
+                # encoded, so j is bounded only by max_len and the input end.
+                var match_len = 0
+                var j = 0
+                loop:
+                    if j >= max_len:
+                        break
+                    if input[cand + j] != input[pos + j]:
+                        break
+                    match_len = match_len + 1
+                    j = j + 1
+
+                if match_len > best_len:
+                    best_len = match_len
+                    best_dist = dist
+                    if best_len >= max_len:
+                        break
+
+                cand = prev[cand]
+                searched = searched + 1
+
+            # Insert pos into its bucket.  Mutate through the owner.
+            prev[pos] = head[h]
+            head[h] = pos
+
+        if best_len >= MIN_MATCH:
+            tokens.push([1, best_dist, best_len])
+            # Insert every position covered by the match, else the chains go
+            # stale and match quality collapses on repetitive input.
+            var k = 1
+            loop:
+                if k >= best_len:
+                    break
+                val ip = pos + k
+                if ip + MIN_MATCH > data_len:
+                    break
+                val ih = (((input[ip].to_i64() << 10) ^ (input[ip + 1].to_i64() << 5) ^ input[ip + 2].to_i64()) & HASH_MASK)
+                prev[ip] = head[ih]
+                head[ih] = ip
+                k = k + 1
+            pos = pos + best_len
+        else:
+            tokens.push([0, input[pos].to_i64(), 0])
+            pos = pos + 1
+
+    return tokens

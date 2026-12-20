@@ -1,0 +1,174 @@
+#!/bin/sh
+# check-entry-startup-baseline.shs — cold / warm / incremental startup wall time and max RSS
+# of slim entries vs the M0 baseline (DSL plugin plan M0/M8). Linux + a deployed CLI + GNU time.
+#
+# Why not an extension of check-entry-closure-ratchet.shs: that gate ratchets closure COUNTS and
+# says wall/RSS are never gated there. And the measurer's own timing is unusable for phases: its
+# strace run warms its hermetic HOME and consumes any touch before timing. So the entry argv comes
+# from `measure-entry-closure.shs --print-argv` and THIS script does the timing itself:
+#   cold        = 3 samples, each with a FRESH empty HOME; wall p50, RSS max
+#   warm        = one fresh HOME primed by an untimed run, then 3 timed samples
+#   incremental = warm HOME, `touch` the entry's own .spl, 1 timed sample
+# FAIL when a phase's max RSS grew > --rss-slack-pct (default 10) or wall grew > --wall-slack-pct
+# (default 50) over its row in config/perf/entry_startup_baselines.sdn. No row, a different binary
+# sha256, a missing GNU time, or a 0 wall/RSS reading is ERROR, never a pass.
+#
+# Usage: check-entry-startup-baseline.shs [--entries a,b] [--lane default|interpreter] [--binary <p>]
+#          [--touch <file>] [--rss-slack-pct N] [--wall-slack-pct N]
+#        check-entry-startup-baseline.shs --record --reason "<text>" [same selectors]
+#        check-entry-startup-baseline.shs --selftest
+# Verdict (last stdout line): PASS — <n> phase(s) checked, 0 regressed / FAIL — ... / ERROR — nothing was checked (...)
+set -u
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+SELF=$ROOT/scripts/check/check-entry-startup-baseline.shs
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT/scripts/lib/host.shs"
+MEASURER=${STARTUP_MEASURER:-$ROOT/scripts/perf/measure-entry-closure.shs}
+BASELINE=${ENTRY_STARTUP_BASELINE:-$ROOT/config/perf/entry_startup_baselines.sdn}
+TIMEBIN=${STARTUP_TIME:-/usr/bin/time}
+err_exit() { printf 'ERROR — nothing was checked (%s)\n' "$1"; exit 2; }
+
+selftest() {
+    t=$(mktemp -d) || err_exit "mktemp failed"; trap 'rm -rf "$t"' EXIT HUP INT TERM
+    cat > "$t/stub.shs" <<'STUB'
+#!/bin/sh
+[ "$2" = --print-argv ] || exit 3
+printf 'run\n%s\n--help\n' "$STUB_TOUCH"
+STUB
+    # Stub GNU time models the real cold/warm/touch semantics through the HOME it is given:
+    # no marker in HOME = cold; marker older than the touched file = incremental; else warm.
+    cat > "$t/time" <<'STUB'
+#!/bin/sh
+out=''; while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift ;; -f) shift ;; timeout) break ;; esac; shift; done
+if [ ! -f "$HOME/.warm" ]; then v=$STUB_COLD; elif [ "$STUB_TOUCH" -nt "$HOME/.warm" ]; then v=$STUB_INCR; else v=$STUB_WARM; fi
+: > "$HOME/.warm"
+printf '%s\n' "$v" > "$out"
+STUB
+    chmod +x "$t/time"
+    printf 'bin-v1' > "$t/bin"; : > "$t/touch.spl"; export STUB_TOUCH=$t/touch.spl
+    run() { # <expected rc> <label> [args]
+        want=$1; label=$2; shift 2
+        out=$(ENTRY_STARTUP_BASELINE="$t/base.sdn" STARTUP_MEASURER="$t/stub.shs" STARTUP_TIME="$t/time" sh "$SELF" --binary "$t/bin" --entries mcp-help --lane default "$@" 2>&1); rc=$?
+        [ "$rc" = "$want" ] || { printf 'selftest FAIL: %s (rc=%s want %s): %s\n' "$label" "$rc" "$want" "$(printf '%s' "$out" | tail -1)"; exit 1; }
+    }
+    printf 'entry_startup_baselines |entry_id, lane, phase, wall_ms, max_rss_kib, recorded_at_utc, binary_sha256, reason|\n' > "$t/base.sdn"
+    export STUB_COLD='1.000 100000' STUB_WARM='0.500 90000' STUB_INCR='0.600 91000'
+    run 2 "no baseline row must be ERROR"
+    run 0 "record must succeed" --record --reason selftest
+    run 0 "unchanged numbers must PASS"
+    export STUB_WARM='0.500 99001'
+    run 1 "warm RSS +10.01% must FAIL"
+    export STUB_WARM='0.500 90000' STUB_COLD='1.600 100000'
+    run 1 "cold wall +60% must FAIL (a reused HOME would read warm and miss this)"
+    export STUB_COLD='1.400 100000'
+    run 0 "cold wall +40% is inside slack"
+    export STUB_INCR='1.200 91000'
+    run 1 "incremental wall +100% must FAIL (the entry's own file must be touched)"
+    export STUB_COLD='1.000 100000' STUB_INCR='0.600 91000'
+    run 2 "record without --reason must be ERROR" --record
+    export STUB_COLD='0 0' STUB_WARM='0 0' STUB_INCR='0 0'
+    run 2 "0/0 reading must be ERROR" 
+    run 2 "refuse to --record 0/0 rows" --record --reason zero
+    export STUB_COLD='0.00 100000' STUB_WARM='0.50 90000' STUB_INCR='0.60 91000'
+    run 2 "wall 0 with nonzero RSS must be ERROR"
+    run 2 "refuse to --record a 0 ms wall" --record --reason zerowall
+    export STUB_COLD='1.000 100000' STUB_WARM='0.500 90000' STUB_INCR='0.600 91000'
+    printf 'bin-v2' > "$t/bin"
+    run 2 "binary sha256 mismatch must be ERROR"
+    echo "selftest ok (13 fixtures)"
+}
+
+ENTRIES=mcp-help; LANE=default; BINARY=''; TOUCH=''; RSS_PCT=10; WALL_PCT=50; RECORD=0; REASON=''
+while [ $# -gt 0 ]; do
+    case $1 in
+        --entries) ENTRIES=$(printf '%s' "${2:-}" | tr ',' ' '); shift ;;
+        --lane) LANE=${2:-}; shift ;;
+        --binary) BINARY=${2:-}; shift ;;
+        --touch) TOUCH=${2:-}; shift ;;
+        --rss-slack-pct) RSS_PCT=${2:-}; shift ;;
+        --wall-slack-pct) WALL_PCT=${2:-}; shift ;;
+        --record) RECORD=1 ;;
+        --reason) REASON=${2:-}; shift ;;
+        --selftest) selftest || exit 1; printf 'PASS — selftest only, no entry measured\n'; exit 0 ;;
+        *) err_exit "unknown option $1" ;;
+    esac
+    shift
+done
+[ "$RECORD" = 0 ] || [ -n "$REASON" ] || err_exit "--record requires --reason \"<text>\""
+case $LANE in default|interpreter) ;; *) err_exit "unknown lane $LANE" ;; esac
+[ -f "$BASELINE" ] || err_exit "baseline $BASELINE does not exist"
+[ -f "$MEASURER" ] || err_exit "measurer $MEASURER does not exist"
+[ -x "$TIMEBIN" ] || err_exit "GNU time not found at $TIMEBIN (wall/RSS cannot be read)"
+[ -n "$BINARY" ] || BINARY=${SIMPLE_BIN:-$ROOT/bin/simple}
+[ -x "$BINARY" ] || [ -f "$BINARY" ] || err_exit "no CLI binary at $BINARY"
+BSHA=$(host_sha256_file "$BINARY") || err_exit "cannot hash $BINARY"
+[ -n "$BSHA" ] || err_exit "cannot hash $BINARY"
+w=$(mktemp -d) || err_exit "mktemp failed"; trap 'rm -rf "$w"' EXIT HUP INT TERM
+
+# timed_run <home> <file> -> appends "wall_ms rss_kib" to <file>; ERROR on a 0 reading or a killed run
+timed_run() {
+    : > "$w/t"
+    (cd "$ROOT" && env -u SIMPLE_EXECUTION_MODE -u SIMPLE_READ_TRACE HOME="$1" ${LANE_ENV:+$LANE_ENV} \
+        "$TIMEBIN" -f '%e %M' -o "$w/t" timeout 300 "$BINARY" $ARGV < /dev/null > /dev/null 2>&1)
+    [ -s "$w/t" ] || err_exit "GNU time wrote no reading for $ENTRY"
+    awk '{ if ($1 * 1000 < 1 || $2 + 0 <= 0) exit 1; printf "%d %d\n", $1 * 1000, $2 }' "$w/t" >> "$2" \
+        || err_exit "0 wall/RSS reading for $ENTRY (GNU time unusable here)"
+}
+p50_max() { # <file> -> "p50_wall max_rss", ERROR if either is 0
+    n=$(wc -l < "$1" | tr -d ' ')
+    [ "$n" -gt 0 ] || err_exit "no timing sample for $ENTRY"
+    wl=$(cut -d' ' -f1 "$1" | sort -n | sed -n "$(((n + 1) / 2))p"); rs=$(cut -d' ' -f2 "$1" | sort -n | tail -1)
+    [ "$rs" -gt 0 ] || err_exit "max RSS read as 0 for $ENTRY"
+    printf '%s %s\n' "$wl" "$rs"
+}
+measure() { # <entry> <phase> -> "wall rss"
+    sh "$MEASURER" "$1" --print-argv > "$w/argv" 2>/dev/null || err_exit "measurer could not print argv for entry $1"
+    ARGV=$(tr '\n' ' ' < "$w/argv")
+    [ -n "$ARGV" ] || err_exit "no argv for entry $1"
+    ENTRY=$1; LANE_ENV=''; [ "$LANE" != interpreter ] || LANE_ENV=SIMPLE_EXECUTION_MODE=interpreter
+    : > "$w/s"
+    case $2 in
+        cold) for _i in 1 2 3; do h=$(mktemp -d "$w/home.XXXXXX"); timed_run "$h" "$w/s"; done ;;
+        warm|incremental)
+            h=$(mktemp -d "$w/home.XXXXXX"); : > "$w/prime"; timed_run "$h" "$w/prime"
+            if [ "$2" = incremental ]; then
+                tf=$TOUCH
+                if [ -z "$tf" ]; then
+                    for _a in $ARGV; do case $_a in *.spl) tf=$_a; break ;; esac; done
+                    case $tf in /*) ;; *) tf=$ROOT/$tf ;; esac
+                fi
+                [ -f "$tf" ] || err_exit "entry $1 has no .spl file to touch (pass --touch)"
+                sleep 1; touch "$tf"; timed_run "$h" "$w/s"
+            else for _i in 1 2 3; do timed_run "$h" "$w/s"; done; fi ;;
+    esac
+    p50_max "$w/s"
+}
+
+checked=0; bad=0; rows=''
+for e in $ENTRIES; do
+    for ph in cold warm incremental; do
+        v=$(measure "$e" "$ph") || { printf "%s
+" "$v"; exit 2; }
+        set -- $v; wall=$1; rss=$2
+        if [ "$RECORD" = 1 ]; then
+            rows="$rows    $e, $LANE, $ph, $wall, $rss, $(date -u '+%Y-%m-%dT%H:%M:%SZ'), $BSHA, \"$REASON\"
+"
+            checked=$((checked + 1)); continue
+        fi
+        base=$(awk -F', *' -v e="$e" -v l="$LANE" -v p="$ph" '/^    / { gsub(/^ +/, "", $1); if ($1 == e && $2 == l && $3 == p) { print $4, $5, $7; exit } }' "$BASELINE")
+        [ -n "$base" ] || err_exit "no baseline row for $e/$LANE/$ph (record one with --record --reason)"
+        set -- $base
+        [ "$3" = "$BSHA" ] || err_exit "baseline $e/$LANE/$ph was recorded on binary $3, this is $BSHA (re-record with --record --reason)"
+        verdict=$(awk -v w="$wall" -v r="$rss" -v bw="$1" -v br="$2" -v wp="$WALL_PCT" -v rp="$RSS_PCT" \
+            'BEGIN { print (r > br * (1 + rp / 100) || w > bw * (1 + wp / 100)) ? "regressed" : "ok" }')
+        printf '%s/%s/%s: wall %sms (base %s) rss %sKiB (base %s) %s\n' "$e" "$LANE" "$ph" "$wall" "$1" "$rss" "$2" "$verdict"
+        [ "$verdict" = ok ] || bad=$((bad + 1))
+        checked=$((checked + 1))
+    done
+done
+[ "$checked" -gt 0 ] || err_exit "no entry selected"
+if [ "$RECORD" = 1 ]; then
+    { grep -v -E "^    ($(printf '%s' "$ENTRIES" | tr ' ' '|')), $LANE, " "$BASELINE"; printf '%s' "$rows"; } > "$w/new" && cp "$w/new" "$BASELINE" || err_exit "cannot write $BASELINE"
+    printf 'PASS — %s phase(s) recorded into %s\n' "$checked" "$BASELINE"; exit 0
+fi
+[ "$bad" = 0 ] || { printf 'FAIL — %s phase(s) checked, %s regressed beyond slack (rss %s%%, wall %s%%)\n' "$checked" "$bad" "$RSS_PCT" "$WALL_PCT"; exit 1; }
+printf 'PASS — %s phase(s) checked, 0 regressed\n' "$checked"

@@ -1,0 +1,233 @@
+#!/bin/sh
+# 3-Script Bootstrap Allowlist Audit (M5 migration tracker & final strict gate).
+# Checks the 3 canonical production bootstrap entrypoints:
+#   - scripts/bootstrap/bootstrap.shs
+#   - scripts/bootstrap/phase1.sh
+#   - scripts/bootstrap/phase1.bat
+# against the live scripts/bootstrap/ directory and
+# config/check/bootstrap_protected_scripts.sdn, emitting an SDN summary
+# (schema: simple-bootstrap-allowlist-audit/1).
+#
+# Modes:
+#   --report (default)  Exit 0 iff all 3 canonical entrypoints exist & pass syntax checks.
+#   --strict            Exit 1 if legacy_extra_count > 0 or any canonical check fails.
+#
+# Exit codes:
+#   0  audit passed for the selected mode
+#   1  audit failed (missing/invalid canonical script, or legacy_extra_count > 0 under --strict)
+#   2  invalid CLI usage or missing scripts/bootstrap directory
+set -u
+export LC_ALL=C
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=""
+MODE="report"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/check/check-bootstrap-three-script-allowlist.shs [--report|--strict] [--root DIR]
+
+Audits scripts/bootstrap/ against the 3 canonical production entrypoints
+(bootstrap.shs, phase1.sh, phase1.bat) and config/check/bootstrap_protected_scripts.sdn.
+
+Options:
+  --report       Migration tracker mode (default): exit 0 if all 3 canonical entrypoints
+                 exist and pass syntax checks, reporting legacy_extra_count honestly.
+  --strict       Final M5 gate: exit 1 if legacy_extra_count > 0 or any canonical check fails.
+  --root=<dir>   Override repository root directory.
+  --help, -h     Show this help message and exit 0.
+EOF
+}
+
+arg_error() {
+  printf 'error: check-bootstrap-three-script-allowlist.shs: %s\n' "$*" >&2
+  exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --report)
+      MODE="report"
+      shift
+      ;;
+    --strict)
+      MODE="strict"
+      shift
+      ;;
+    --root=*)
+      ROOT_DIR=${1#*=}
+      [ -n "$ROOT_DIR" ] || arg_error "--root requires a directory"
+      shift
+      ;;
+    --root)
+      [ "$#" -ge 2 ] || arg_error "--root requires a directory"
+      ROOT_DIR=$2
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      arg_error "unknown option '$1'"
+      ;;
+  esac
+done
+
+if [ -z "$ROOT_DIR" ]; then
+  ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." 2>/dev/null && pwd -P) || arg_error "cannot resolve repo root"
+else
+  ROOT_DIR=$(CDPATH= cd -- "$ROOT_DIR" 2>/dev/null && pwd -P) || arg_error "cannot resolve --root '$ROOT_DIR'"
+fi
+
+BOOT_DIR="$ROOT_DIR/scripts/bootstrap"
+PROTECTED_MANIFEST="$ROOT_DIR/config/check/bootstrap_protected_scripts.sdn"
+
+if [ ! -d "$BOOT_DIR" ]; then
+  arg_error "missing directory $BOOT_DIR"
+fi
+
+check_sh_syntax() {
+  sh -n "$1" >/dev/null 2>&1
+}
+
+check_bat_syntax() {
+  _f=$1
+  head -n 5 "$_f" | tr -d '\r' | grep -Eiq '^@echo[[:space:]]+off' || return 1
+  tr -d '\r' < "$_f" | grep -Eiq '^[[:space:]]*setlocal' || return 1
+  tr -d '\r' < "$_f" | grep -Eiq 'exit[[:space:]]+/b' || return 1
+  return 0
+}
+
+canonical_present=0
+canonical_syntax_ok=0
+canonical_rows=""
+
+check_canonical() {
+  _rel=$1
+  _kind=$2
+  _full="$ROOT_DIR/$_rel"
+  _exists="false"
+  _syn="false"
+  if [ -f "$_full" ]; then
+    _exists="true"
+    canonical_present=$((canonical_present + 1))
+    case "$_kind" in
+      sh)
+        if check_sh_syntax "$_full"; then
+          _syn="true"
+          canonical_syntax_ok=$((canonical_syntax_ok + 1))
+        fi
+        ;;
+      bat)
+        if check_bat_syntax "$_full"; then
+          _syn="true"
+          canonical_syntax_ok=$((canonical_syntax_ok + 1))
+        fi
+        ;;
+    esac
+  fi
+  canonical_rows="${canonical_rows}    ${_rel}, ${_exists}, ${_syn}
+"
+}
+
+check_canonical "scripts/bootstrap/bootstrap.shs" sh
+check_canonical "scripts/bootstrap/phase1.sh" sh
+check_canonical "scripts/bootstrap/phase1.bat" bat
+
+protected_manifest_present="false"
+protected_manifest_total=0
+protected_transitional_count=0
+protected_missing_count=0
+
+if [ -f "$PROTECTED_MANIFEST" ]; then
+  protected_manifest_present="true"
+  _pm_paths=$(awk '
+    function trim(s) {
+      sub(/^[ \t\r]+/, "", s)
+      sub(/[ \t\r]+$/, "", s)
+      return s
+    }
+    /^[ \t]*bootstrap_protected_scripts[ \t]*\|/ { in_tbl = 1; next }
+    in_tbl && /^[ \t\r]*$/ { in_tbl = 0; next }
+    in_tbl && /^    / {
+      row = substr($0, 5)
+      if (row ~ /^[ \t]*#/) next
+      n = split(row, c, ",")
+      if (n >= 4) print trim(c[1])
+    }
+  ' "$PROTECTED_MANIFEST")
+  _saved_ifs=$IFS
+  IFS='
+'
+  for _pp in $_pm_paths; do
+    [ -n "$_pp" ] || continue
+    protected_manifest_total=$((protected_manifest_total + 1))
+    case "$_pp" in
+      scripts/bootstrap/*)
+        protected_transitional_count=$((protected_transitional_count + 1))
+        ;;
+    esac
+    if [ ! -f "$ROOT_DIR/$_pp" ]; then
+      protected_missing_count=$((protected_missing_count + 1))
+    fi
+  done
+  IFS=$_saved_ifs
+fi
+
+total_entries=0
+legacy_extra_count=0
+
+for _entry in "$BOOT_DIR"/* "$BOOT_DIR"/.[!.]* "$BOOT_DIR"/..?*; do
+  [ -e "$_entry" ] || [ -L "$_entry" ] || continue
+  _base=$(basename -- "$_entry")
+  total_entries=$((total_entries + 1))
+  case "$_base" in
+    bootstrap.shs|phase1.sh|phase1.bat)
+      ;;
+    *)
+      legacy_extra_count=$((legacy_extra_count + 1))
+      ;;
+  esac
+done
+
+unprotected_legacy_count=$((legacy_extra_count - protected_transitional_count))
+if [ "$unprotected_legacy_count" -lt 0 ]; then
+  unprotected_legacy_count=0
+fi
+
+status="PASS"
+exit_code=0
+
+if [ "$canonical_present" -ne 3 ] || [ "$canonical_syntax_ok" -ne 3 ]; then
+  status="FAIL"
+  exit_code=1
+fi
+if [ "$protected_manifest_present" != "true" ] || [ "$protected_missing_count" -gt 0 ]; then
+  status="FAIL"
+  exit_code=1
+fi
+if [ "$MODE" = "strict" ] && [ "$legacy_extra_count" -gt 0 ]; then
+  status="FAIL"
+  exit_code=1
+fi
+
+printf 'schema: "simple-bootstrap-allowlist-audit/1"\n'
+printf 'mode: "%s"\n' "$MODE"
+printf 'status: "%s"\n' "$status"
+printf 'canonical_expected: 3\n'
+printf 'canonical_present: %s\n' "$canonical_present"
+printf 'canonical_syntax_ok: %s\n' "$canonical_syntax_ok"
+printf 'protected_manifest_present: %s\n' "$protected_manifest_present"
+printf 'protected_manifest_total: %s\n' "$protected_manifest_total"
+printf 'protected_transitional_count: %s\n' "$protected_transitional_count"
+printf 'protected_missing_count: %s\n' "$protected_missing_count"
+printf 'legacy_extra_count: %s\n' "$legacy_extra_count"
+printf 'unprotected_legacy_count: %s\n' "$unprotected_legacy_count"
+printf 'total_bootstrap_entries: %s\n' "$total_entries"
+printf 'canonical_scripts |path, exists, syntax_ok|\n'
+printf '%s' "$canonical_rows"
+printf '# %s — mode=%s canonical_present=%s canonical_syntax_ok=%s protected_transitional_count=%s legacy_extra_count=%s\n' \
+  "$status" "$MODE" "$canonical_present" "$canonical_syntax_ok" "$protected_transitional_count" "$legacy_extra_count"
+
+exit "$exit_code"

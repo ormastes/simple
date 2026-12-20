@@ -1,0 +1,49 @@
+"""
+Checks MIR multiplication semantics through the production constant-folding pass.
+Run `bin/simple test test/01_unit/compiler/complete/mir_opt_5_complete_spec.spl`.
+"""
+
+use std.spec
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirBlock}
+use compiler.mir_opt.const_fold.{create_const_fold_pass}
+
+# doc-path: doc/01_research/local/mir_opt_5_complete.md
+# doc-path: doc/03_plan/sys_test/mir_opt_5_complete.md
+# doc-path: doc/04_architecture/mir_opt_5_complete.md
+# doc-path: doc/05_design/mir_opt_5_complete.md
+
+fn integer_operand(value: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(value), MirType.i64()))
+
+fn fold_multiply(lhs: MirOperand, rhs: MirOperand) -> MirInstKind:
+    val instruction = MirInst(kind: MirInstKind.BinOp(LocalId(id: 2), MirBinOp.Mul, lhs, rhs), span: nil)
+    val block = MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [instruction], terminator: MirTerminator.Ret(nil))
+    var folding = create_const_fold_pass()
+    folding.fold_block(block).instructions[0].kind
+
+describe "MIR multiplication semantics":
+    it "preserves the result for two constant operands":
+        match fold_multiply(integer_operand(6), integer_operand(7)):
+            case Const(dst, Int(value), _):
+                expect(dst.id).to_equal(2)
+                expect(value).to_equal(42)
+            case BinOp(dst, op, lhs, rhs):
+                expect(dst.id).to_equal(2)
+                expect(op).to_equal(MirBinOp.Mul)
+                match (lhs.kind, rhs.kind):
+                    case (Const(Int(left), _), Const(Int(right), _)):
+                        expect(left).to_equal(6)
+                        expect(right).to_equal(7)
+                    case _: fail("changed the constant operands")
+            case _: fail("changed the meaning of the multiplication")
+
+    it "retains multiplication by two when one operand is unknown":
+        val unknown = MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1)))
+        match fold_multiply(unknown, integer_operand(2)):
+            case BinOp(dst, _, lhs, _):
+                expect(dst.id).to_equal(2)
+                match lhs.kind:
+                    case Copy(local): expect(local.id).to_equal(1)
+                    case _: fail("changed the unknown operand")
+            case _: fail("folded multiplication without knowing both operands")

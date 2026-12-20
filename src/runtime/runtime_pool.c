@@ -1,0 +1,980 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
+/*
+ * Runtime-owned closure task pool for native Simple codegen.
+ *
+ * This file intentionally exports only rt_pool_* symbols. The Rust runtime
+ * already exports rt_thread_* symbols, so runtime_thread.c cannot be linked
+ * into simple-runtime without duplicate definitions.
+ */
+
+#include <stdint.h>
+#include <stdlib.h>
+#include "runtime_value.h"
+#include "rt_native_code_probe_private.h"
+
+#if defined(_WIN32) || defined(_WIN64)
+    #define RT_POOL_WINDOWS
+    #include <windows.h>
+#else
+    #define RT_POOL_PTHREAD
+    #include <pthread.h>
+    #include <sched.h>
+    #include <unistd.h>
+#endif
+#include "spl_lock_shim.h"
+
+typedef int64_t (*rt_pool_closure_fn_t)(int64_t);
+typedef int64_t (*rt_pool_scalar_fn_t)(int64_t);
+
+#define RT_POOL_DIRECT_FUNCTION_MARKER INT64_C(0x5344495245435446)
+
+typedef struct RtPoolState RtPoolState;
+
+typedef struct RtPoolTask {
+    rt_pool_closure_fn_t entry;
+    int64_t closure_ptr;
+    int64_t result;
+    int done;
+    int joined;
+    int released;
+    int state_owned;
+    rt_pool_scalar_fn_t scalar_entry;
+    int64_t scalar_input;
+    int64_t (*boxed_entry)(int64_t, int64_t);
+    int64_t boxed_closure;
+    int zero_arg_returns_native_i64;
+    int64_t public_handle;
+    RtPoolState* state;
+    struct RtPoolTask* state_next;
+    struct RtPoolTask* next;
+    spl_lk_mutex lock;
+    spl_lk_cond done_cond;
+} RtPoolTask;
+
+static int64_t rt_pool_scalar_task_dispatch(int64_t raw_task) {
+    RtPoolTask* task = (RtPoolTask*)(intptr_t)raw_task;
+    if (task == NULL || task->scalar_entry == NULL) return 0;
+    return task->scalar_entry(task->scalar_input);
+}
+
+/* Twin of runtime_thread.c: a function value is either the direct-function
+ * record [entry, MARKER] (raw i64 convention) or a registered runtime closure
+ * whose func_ptr is the boxed entry `(closure, tagged...) -> tagged`
+ * (cranelift fn values and lambdas). The closure is adapted here: tag the
+ * input, untag the result. Anything else is refused at submit. The closure is
+ * pinned at submit (rt_closure_retain) and released once the task has run or
+ * is freed unrun. Captured heap objects are not pinned. */
+extern int64_t rt_closure_func_ptr(int64_t closure_value);
+extern int64_t rt_closure_retain(int64_t closure_value);
+extern int64_t rt_closure_release(int64_t closure_value);
+extern int64_t rt_value_int(int64_t value);
+extern int64_t rt_value_unbox_int(int64_t value);
+#include "rt_pool_closure_result_abi_v1.h"
+
+static int64_t spl_pool_boxed_task_dispatch(int64_t raw_task) {
+    RtPoolTask* task = (RtPoolTask*)(intptr_t)raw_task;
+    if (task == NULL || task->boxed_entry == NULL) return 0;
+    int64_t closure = task->boxed_closure;
+    int64_t result = rt_value_unbox_int(task->boxed_entry(closure, rt_value_int(task->scalar_input)));
+    task->boxed_closure = 0; /* the submit pin ends with the run, exactly once */
+    rt_closure_release(closure);
+    return result;
+}
+
+/* Zero-argument twin of spl_pool_boxed_task_dispatch for rt_pool_submit: a
+ * registered closure's func_ptr is the boxed entry `(closure) -> tagged`. */
+static int64_t spl_pool_boxed0_task_dispatch(int64_t raw_task) {
+    RtPoolTask* task = (RtPoolTask*)(intptr_t)raw_task;
+    if (task == NULL || task->boxed_entry == NULL) return 0;
+    int64_t closure = task->boxed_closure;
+    int64_t (*entry0)(int64_t) = (int64_t (*)(int64_t))(intptr_t)task->boxed_entry;
+    /* The original registered closure stays pinned through the call and decode. */
+    int64_t result = entry0(closure);
+    if (!task->zero_arg_returns_native_i64) result = rt_value_unbox_int(result);
+    task->boxed_closure = 0; /* the submit pin ends with the run, exactly once */
+    rt_closure_release(closure);
+    return result;
+}
+
+/* Every task free goes through here: a task freed unrun drops its submit pin. */
+static void spl_pool_task_free(RtPoolTask* task) {
+    if (task == NULL) return;
+    if (task->boxed_closure) rt_closure_release(task->boxed_closure);
+    free(task);
+}
+
+/* Scalar callable resolution lives in rt_pool_resolve_scalar_callable_v1
+ * (rt_native_code_probe_private.h), shared with runtime_thread.c so both
+ * pool lanes decode direct records, registered closures, and OS-verified bare
+ * native code pointers identically. */
+
+struct RtPoolState {
+    int64_t capacity;
+    int64_t outstanding;
+    int64_t pending;
+    int64_t running;
+    int64_t completed;
+    int closed;
+    int destroying;
+    int64_t public_handle;
+    spl_lk_mutex lock;
+    spl_lk_cond changed;
+};
+
+/* Generation-stamped handles prevent stale/forged integers from becoming
+ * process pointers. Slots are bounded and reused only after generation is
+ * advanced. The Simple v1 facade is a single-caller manual-lifecycle pilot;
+ * language-level unique ownership is not yet enforced. */
+#define RT_POOL_STATE_SLOT_COUNT 1024
+#define RT_POOL_TASK_SLOT_COUNT 65536
+#define RT_POOL_STATE_MAX_CAPACITY 65534
+#define RT_POOL_HANDLE_INDEX_BITS 16
+#define RT_POOL_HANDLE_INDEX_MASK 0xffff
+#define RT_POOL_HANDLE_KIND_SHIFT 47
+#define RT_POOL_HANDLE_GENERATION_MASK 0x7fffffffU
+#define RT_POOL_HANDLE_KIND_STATE 1U
+#define RT_POOL_HANDLE_KIND_TASK 2U
+
+typedef struct RtPoolSlot { void* ptr; uint32_t generation; uint32_t refs; int closing; } RtPoolSlot;
+static RtPoolSlot g_pool_state_slots[RT_POOL_STATE_SLOT_COUNT];
+static RtPoolSlot g_pool_task_slots[RT_POOL_TASK_SLOT_COUNT];
+
+#ifdef RT_POOL_PTHREAD
+static pthread_mutex_t g_pool_handle_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pool_handle_changed = PTHREAD_COND_INITIALIZER;
+#define RT_POOL_HANDLE_LOCK() spl_lk_lock(&g_pool_handle_lock)
+#define RT_POOL_HANDLE_UNLOCK() spl_lk_unlock(&g_pool_handle_lock)
+#else
+static CRITICAL_SECTION g_pool_handle_lock;
+static CONDITION_VARIABLE g_pool_handle_changed;
+static INIT_ONCE g_pool_handle_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK rt_pool_handle_init_once(PINIT_ONCE once, PVOID param, PVOID* context) {
+    (void)once; (void)param; (void)context;
+    spl_lk_init(&g_pool_handle_lock, &g_pool_handle_changed);
+    return TRUE;
+}
+#define RT_POOL_HANDLE_LOCK() do { InitOnceExecuteOnce(&g_pool_handle_once, rt_pool_handle_init_once, NULL, NULL); spl_lk_lock(&g_pool_handle_lock); } while (0)
+#define RT_POOL_HANDLE_UNLOCK() spl_lk_unlock(&g_pool_handle_lock)
+#endif
+
+static int64_t rt_pool_handle_encode(uint32_t kind, uint32_t generation, uint32_t index) {
+    return ((int64_t)kind << RT_POOL_HANDLE_KIND_SHIFT)
+        | ((int64_t)(generation & RT_POOL_HANDLE_GENERATION_MASK) << RT_POOL_HANDLE_INDEX_BITS)
+        | (int64_t)index;
+}
+
+static uint32_t rt_pool_handle_index(int64_t handle) {
+    return (uint32_t)(handle & RT_POOL_HANDLE_INDEX_MASK);
+}
+
+static uint32_t rt_pool_handle_generation(int64_t handle) {
+    return (uint32_t)((((uint64_t)handle) >> RT_POOL_HANDLE_INDEX_BITS) & RT_POOL_HANDLE_GENERATION_MASK);
+}
+
+static uint32_t rt_pool_handle_kind(int64_t handle) {
+    return (uint32_t)(((uint64_t)handle) >> RT_POOL_HANDLE_KIND_SHIFT);
+}
+
+static void rt_pool_handle_changed_broadcast(void) {
+    spl_lk_broadcast(&g_pool_handle_changed);
+}
+
+/* Called with the handle lock held: mark the slot closing, drop the closer's
+ * own ref, then wait until every other holder has released. */
+static void rt_pool_slot_drain_locked(int* closing, uint32_t* refs) {
+    *closing = 1;
+    if (*refs > 0) (*refs)--;
+    while (*refs > 0) spl_lk_wait(&g_pool_handle_changed, &g_pool_handle_lock);
+}
+
+/* Generic slot-table ops shared by the state and task tables. */
+static int64_t rt_pool_slot_alloc(RtPoolSlot* slots, uint32_t slot_count, uint32_t kind, void* obj) {
+    int64_t handle = 0;
+    RT_POOL_HANDLE_LOCK();
+    for (uint32_t i = 1; i < slot_count; i++) {
+        if (slots[i].ptr == NULL) {
+            uint32_t generation = (slots[i].generation + 1) & RT_POOL_HANDLE_GENERATION_MASK;
+            if (generation == 0) generation = 1;
+            slots[i].generation = generation;
+            slots[i].ptr = obj;
+            slots[i].closing = 0;
+            slots[i].refs = 0;
+            handle = rt_pool_handle_encode(kind, generation, i);
+            break;
+        }
+    }
+    RT_POOL_HANDLE_UNLOCK();
+    return handle;
+}
+
+static void* rt_pool_slot_get(RtPoolSlot* slots, uint32_t slot_count, uint32_t kind, int64_t handle) {
+    uint32_t index = rt_pool_handle_index(handle);
+    uint32_t generation = rt_pool_handle_generation(handle);
+    if (rt_pool_handle_kind(handle) != kind || index == 0 || index >= slot_count || generation == 0) return NULL;
+    RT_POOL_HANDLE_LOCK();
+    void* obj = NULL;
+    if (slots[index].generation == generation && !slots[index].closing) {
+        obj = slots[index].ptr;
+        if (obj != NULL) slots[index].refs++;
+    }
+    RT_POOL_HANDLE_UNLOCK();
+    return obj;
+}
+
+static void rt_pool_slot_put(RtPoolSlot* slots, uint32_t slot_count, uint32_t kind, int64_t handle) {
+    uint32_t index = rt_pool_handle_index(handle);
+    uint32_t generation = rt_pool_handle_generation(handle);
+    if (rt_pool_handle_kind(handle) != kind || index == 0 || index >= slot_count) return;
+    RT_POOL_HANDLE_LOCK();
+    if (slots[index].generation == generation && slots[index].refs > 0) {
+        slots[index].refs--;
+        rt_pool_handle_changed_broadcast();
+    }
+    RT_POOL_HANDLE_UNLOCK();
+}
+
+static int rt_pool_slot_close_wait(RtPoolSlot* slots, uint32_t slot_count, uint32_t kind, int64_t handle, void* obj) {
+    uint32_t index = rt_pool_handle_index(handle), generation = rt_pool_handle_generation(handle);
+    if (rt_pool_handle_kind(handle) != kind || index == 0 || index >= slot_count) return 0;
+    RT_POOL_HANDLE_LOCK();
+    RtPoolSlot* slot = &slots[index];
+    if (slot->generation != generation || slot->ptr != obj || slot->closing) { RT_POOL_HANDLE_UNLOCK(); return 0; }
+    rt_pool_slot_drain_locked(&slot->closing, &slot->refs); /* the closer's own acquire */
+    slot->ptr = NULL;
+    RT_POOL_HANDLE_UNLOCK();
+    return 1;
+}
+
+static int64_t rt_pool_state_handle_alloc(RtPoolState* state) {
+    return rt_pool_slot_alloc(g_pool_state_slots, RT_POOL_STATE_SLOT_COUNT, RT_POOL_HANDLE_KIND_STATE, state);
+}
+static RtPoolState* rt_pool_state_handle_get(int64_t handle) {
+    return (RtPoolState*)rt_pool_slot_get(g_pool_state_slots, RT_POOL_STATE_SLOT_COUNT, RT_POOL_HANDLE_KIND_STATE, handle);
+}
+static void rt_pool_state_handle_put(int64_t handle) {
+    rt_pool_slot_put(g_pool_state_slots, RT_POOL_STATE_SLOT_COUNT, RT_POOL_HANDLE_KIND_STATE, handle);
+}
+static int rt_pool_state_handle_close_wait(int64_t handle, RtPoolState* state) {
+    return rt_pool_slot_close_wait(g_pool_state_slots, RT_POOL_STATE_SLOT_COUNT, RT_POOL_HANDLE_KIND_STATE, handle, state);
+}
+
+static int64_t rt_pool_task_handle_alloc(RtPoolTask* task) {
+    return rt_pool_slot_alloc(g_pool_task_slots, RT_POOL_TASK_SLOT_COUNT, RT_POOL_HANDLE_KIND_TASK, task);
+}
+static RtPoolTask* rt_pool_task_handle_get(int64_t handle) {
+    return (RtPoolTask*)rt_pool_slot_get(g_pool_task_slots, RT_POOL_TASK_SLOT_COUNT, RT_POOL_HANDLE_KIND_TASK, handle);
+}
+static void rt_pool_task_handle_put(int64_t handle) {
+    rt_pool_slot_put(g_pool_task_slots, RT_POOL_TASK_SLOT_COUNT, RT_POOL_HANDLE_KIND_TASK, handle);
+}
+static int rt_pool_task_handle_close_wait(int64_t handle, RtPoolTask* task) {
+    return rt_pool_slot_close_wait(g_pool_task_slots, RT_POOL_TASK_SLOT_COUNT, RT_POOL_HANDLE_KIND_TASK, handle, task);
+}
+
+#define RT_POOL_MAX_WORKERS 64
+
+typedef struct RtPoolQueue {
+    RtPoolTask* head;
+    RtPoolTask* tail;
+} RtPoolQueue;
+
+typedef struct RtPoolWorkerArg {
+    int worker_id;
+} RtPoolWorkerArg;
+
+static RtPoolQueue g_pool_queues[RT_POOL_MAX_WORKERS];
+static int g_pool_started = 0;
+static int g_pool_worker_count = 0;
+static int g_pool_configured_worker_count = 0;
+static int g_pool_next_worker = 0;
+static int g_pool_busy_workers = 0;
+static int g_pool_pending_tasks = 0;
+static int g_pool_blocked_workers = 0;
+static int64_t g_pool_submitted_tasks = 0;
+static int64_t g_pool_completed_tasks = 0;
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define RT_POOL_TLS __declspec(thread)
+#else
+/* clang targeting windows-gnu (llvm-mingw) ignores __declspec(thread) with a
+ * warning, silently making the variable process-global. */
+#define RT_POOL_TLS _Thread_local
+#endif
+#ifdef RT_POOL_WINDOWS
+static RT_POOL_TLS int g_pool_worker_tls = 0;
+static RT_POOL_TLS int g_pool_worker_blocked_tls = 0;
+#else
+static __thread int g_pool_worker_tls = 0;
+static __thread int g_pool_worker_blocked_tls = 0;
+#endif
+
+#ifdef RT_POOL_PTHREAD
+static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pool_not_empty = PTHREAD_COND_INITIALIZER;
+#else
+static CRITICAL_SECTION g_pool_lock;
+static CONDITION_VARIABLE g_pool_not_empty;
+static INIT_ONCE g_pool_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK rt_pool_init_once(PINIT_ONCE once, PVOID param, PVOID* context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    spl_lk_init(&g_pool_lock, &g_pool_not_empty);
+    return TRUE;
+}
+#endif
+
+/* g_pool_lock's own one-time init: a static initializer on POSIX, this
+ * file's INIT_ONCE on Win32. Called only where the Win32 arm already did. */
+static void pool_global_once(void) {
+#ifdef RT_POOL_WINDOWS
+    InitOnceExecuteOnce(&g_pool_once, rt_pool_init_once, NULL, NULL);
+#endif
+}
+
+static int rt_pool_default_worker_count(void) {
+#ifdef RT_POOL_PTHREAD
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 4;
+    if (n > 32) n = 32;
+    return (int)n;
+#else
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    int n = (int)info.dwNumberOfProcessors;
+    if (n < 1) n = 4;
+    if (n > 32) n = 32;
+    return n;
+#endif
+}
+
+#include "rt_pool_core.h"
+
+static void rt_pool_state_task_started(RtPoolTask* task) {
+    RtPoolState* state = task != NULL ? task->state : NULL;
+    if (state == NULL) return;
+    spl_lk_lock(&state->lock);
+    if (state->pending > 0) state->pending--;
+    state->running++;
+    spl_lk_broadcast(&state->changed);
+    spl_lk_unlock(&state->lock);
+}
+
+static void rt_pool_state_task_completed(RtPoolTask* task) {
+    RtPoolState* state = task != NULL ? task->state : NULL;
+    if (state == NULL) return;
+    spl_lk_lock(&state->lock);
+    if (state->running > 0) state->running--;
+    state->completed++;
+    spl_lk_broadcast(&state->changed);
+    spl_lk_unlock(&state->lock);
+}
+
+/* Called with g_pool_lock held and at least one queued task: pop from the
+ * worker's own queue, else steal; account the task as running. */
+static RtPoolTask* rt_pool_take_task_locked(int worker_id) {
+    int count = g_pool_worker_count > 0 ? g_pool_worker_count : 1;
+    RtPoolTask* task = rt_pool_queue_pop_head(&g_pool_queues[worker_id % count]);
+    for (int offset = 1; task == NULL && offset < count; offset++) {
+        int victim = (worker_id + offset) % count;
+        task = rt_pool_queue_pop_head(&g_pool_queues[victim]);
+    }
+    if (task != NULL) {
+        if (g_pool_pending_tasks > 0) g_pool_pending_tasks--;
+        g_pool_busy_workers++;
+    }
+    return task;
+}
+
+static RtPoolTask* rt_pool_pop_task(int worker_id) {
+    spl_lk_lock(&g_pool_lock);
+    while (!rt_pool_has_tasks_locked()) {
+        spl_lk_wait(&g_pool_not_empty, &g_pool_lock);
+    }
+    RtPoolTask* task = rt_pool_take_task_locked(worker_id);
+    spl_lk_unlock(&g_pool_lock);
+    if (task != NULL) rt_pool_state_task_started(task);
+    return task;
+}
+
+static void rt_pool_complete_task(RtPoolTask* task, int64_t result) {
+    spl_lk_lock(&g_pool_lock);
+    if (g_pool_busy_workers > 0) g_pool_busy_workers--;
+    g_pool_completed_tasks++;
+    spl_lk_unlock(&g_pool_lock);
+    spl_lk_lock(&task->lock);
+    task->result = result;
+    task->done = 1;
+    /* Publish state completion while the task lock still pins the task (twin
+     * of runtime_thread.c): once done is observable a joiner may release and
+     * free the task, and completed must already count it. */
+    rt_pool_state_task_completed(task);
+    spl_lk_broadcast(&task->done_cond);
+    spl_lk_unlock(&task->lock);
+}
+
+static void* rt_pool_worker_main(void* raw) {
+    RtPoolWorkerArg* arg = (RtPoolWorkerArg*)raw;
+    int worker_id = arg != NULL ? arg->worker_id : 0;
+    free(arg);
+    g_pool_worker_tls = 1;
+    g_pool_worker_blocked_tls = 0;
+    for (;;) {
+        RtPoolTask* task = rt_pool_pop_task(worker_id);
+        rt_pool_complete_task(task, task->entry(task->closure_ptr));
+    }
+    return NULL;
+}
+
+#ifdef RT_POOL_WINDOWS
+static DWORD WINAPI rt_pool_worker_main_win(LPVOID raw) {
+    rt_pool_worker_main(raw);
+    return 0;
+}
+#endif
+
+static int rt_pool_spawn_worker(int worker_id) {
+    RtPoolWorkerArg* arg = (RtPoolWorkerArg*)malloc(sizeof(RtPoolWorkerArg));
+    if (arg == NULL) return 0;
+    arg->worker_id = worker_id;
+#ifdef RT_POOL_PTHREAD
+    pthread_t thread;
+    SPL_NOTE_USER_THREADS();
+    if (pthread_create(&thread, NULL, rt_pool_worker_main, arg) == 0) {
+        pthread_detach(thread);
+        return 1;
+    }
+    free(arg);
+    return 0;
+#else
+    HANDLE thread = CreateThread(NULL, 0, rt_pool_worker_main_win, arg, 0, NULL);
+    if (thread != NULL) {
+        CloseHandle(thread);
+        return 1;
+    }
+    free(arg);
+    return 0;
+#endif
+}
+
+static int rt_pool_start(void) {
+    pool_global_once();
+    spl_lk_lock(&g_pool_lock);
+    if (g_pool_started) {
+        int count = g_pool_worker_count;
+        spl_lk_unlock(&g_pool_lock);
+        return count;
+    }
+    g_pool_started = 1;
+    spl_lk_unlock(&g_pool_lock);
+
+    int requested = rt_pool_effective_worker_count();
+    int started = 0;
+    for (int i = 0; i < requested; i++) {
+        if (rt_pool_spawn_worker(started)) started++;
+    }
+
+    spl_lk_lock(&g_pool_lock);
+    g_pool_worker_count = started;
+    spl_lk_unlock(&g_pool_lock);
+    return started;
+}
+
+static void rt_pool_mark_worker_blocked(void) {
+    if (!g_pool_worker_tls || g_pool_worker_blocked_tls) return;
+    spl_lk_lock(&g_pool_lock);
+    g_pool_blocked_workers++;
+    spl_lk_unlock(&g_pool_lock);
+    g_pool_worker_blocked_tls = 1;
+}
+
+static void rt_pool_mark_worker_unblocked(void) {
+    if (!g_pool_worker_tls || !g_pool_worker_blocked_tls) return;
+    spl_lk_lock(&g_pool_lock);
+    if (g_pool_blocked_workers > 0) g_pool_blocked_workers--;
+    spl_lk_unlock(&g_pool_lock);
+    g_pool_worker_blocked_tls = 0;
+}
+
+void rt_pool_worker_block_begin(void) {
+    rt_pool_mark_worker_blocked();
+}
+
+void rt_pool_worker_block_end(void) {
+    rt_pool_mark_worker_unblocked();
+}
+
+static int rt_pool_maybe_spawn_compensation_worker(void) {
+    pool_global_once();
+    spl_lk_lock(&g_pool_lock);
+    int should_spawn =
+        g_pool_started &&
+        g_pool_pending_tasks > 0 &&
+        g_pool_blocked_workers > 0 &&
+        g_pool_worker_count < RT_POOL_MAX_WORKERS;
+    int worker_id = g_pool_worker_count;
+    spl_lk_unlock(&g_pool_lock);
+
+    if (!should_spawn) return 0;
+    if (!rt_pool_spawn_worker(worker_id)) return 0;
+
+    spl_lk_lock(&g_pool_lock);
+    if (g_pool_worker_count == worker_id) {
+        g_pool_worker_count++;
+    }
+    int spawned = g_pool_worker_count > worker_id ? 1 : 0;
+    spl_lk_unlock(&g_pool_lock);
+    return spawned;
+}
+
+int64_t rt_pool_set_parallelism(int64_t workers) {
+    int requested = rt_pool_clamp_worker_count(workers);
+    pool_global_once();
+    spl_lk_lock(&g_pool_lock);
+    if (!g_pool_started) {
+        g_pool_configured_worker_count = requested;
+        g_pool_worker_count = requested;
+        spl_lk_unlock(&g_pool_lock);
+        return requested;
+    }
+    int current = g_pool_worker_count;
+    if (requested <= current) {
+        spl_lk_unlock(&g_pool_lock);
+        return current;
+    }
+    spl_lk_unlock(&g_pool_lock);
+
+    int added = 0;
+    for (int i = current; i < requested; i++) {
+        if (rt_pool_spawn_worker(current + added)) added++;
+    }
+
+    spl_lk_lock(&g_pool_lock);
+    g_pool_worker_count += added;
+    int actual = g_pool_worker_count;
+    spl_lk_unlock(&g_pool_lock);
+    return actual;
+}
+
+int64_t rt_pool_get_parallelism(void) {
+    pool_global_once();
+    spl_lk_lock(&g_pool_lock);
+    int count = g_pool_started ? g_pool_worker_count : rt_pool_effective_worker_count();
+    spl_lk_unlock(&g_pool_lock);
+    return count;
+}
+
+static void rt_pool_push_task(RtPoolTask* task) {
+    spl_lk_lock(&g_pool_lock);
+    int count = g_pool_worker_count > 0 ? g_pool_worker_count : 1;
+    int target = g_pool_next_worker % count;
+    g_pool_next_worker = (g_pool_next_worker + 1) % count;
+    rt_pool_queue_push_tail(&g_pool_queues[target], task);
+    g_pool_submitted_tasks++;
+    g_pool_pending_tasks++;
+    spl_lk_signal(&g_pool_not_empty);
+    spl_lk_unlock(&g_pool_lock);
+    rt_pool_maybe_spawn_compensation_worker();
+}
+
+int64_t rt_pool_uses_global_fifo_queue(void) {
+    return 0;
+}
+
+int64_t rt_pool_uses_work_stealing(void) {
+    return 1;
+}
+
+/* Kept out of line so the per-loop-back-edge rt_pool_safepoint call on a
+ * non-worker thread is a TLS load and a return, with no stack frame. */
+static RT_POOL_NOINLINE int64_t pool_safepoint_yield_worker(void) {
+    rt_pool_mark_worker_blocked();
+    int64_t spawned = rt_pool_maybe_spawn_compensation_worker();
+#ifdef RT_POOL_PTHREAD
+    sched_yield();
+#else
+    Sleep(0);
+#endif
+    rt_pool_mark_worker_unblocked();
+    return spawned;
+}
+
+int64_t rt_pool_safepoint(void) {
+    if (RT_POOL_UNLIKELY(!g_pool_worker_tls)) return 0;
+    return pool_safepoint_yield_worker();
+}
+
+/* Nonzero when the calling thread is a pool worker. The answer is constant
+ * for the life of a thread: the flag is set once, in rt_pool_worker_main
+ * before the first task runs, and never cleared. Compiled code may therefore
+ * read it once per function activation and skip the per-back-edge
+ * rt_pool_safepoint call (a no-op on every other thread) while it is 0. */
+int64_t rt_pool_worker_active(void) {
+    return g_pool_worker_tls ? 1 : 0;
+}
+
+static void rt_pool_task_sync_init(RtPoolTask* task) {
+    spl_lk_init(&task->lock, &task->done_cond);
+}
+
+static RtPoolTask* rt_pool_task_create(int64_t arg0, int64_t arg1) {
+    int64_t closure_ptr = (arg1 != 0) ? arg1 : arg0;
+    if (closure_ptr == 0) return NULL;
+    /* A native Simple closure value is a TAG_HEAP-tagged RtCoreClosure
+     * {kind, func_ptr=boxed `(closure) -> tagged`, captures...}; its first
+     * word is not an entry. Dispatch it boxed, pinned until it has run. */
+    int64_t boxed = rt_closure_func_ptr(closure_ptr);
+    if (boxed != 0) {
+        if (!rt_closure_retain(closure_ptr)) return NULL;
+        RtPoolTask* btask = (RtPoolTask*)calloc(1, sizeof(RtPoolTask));
+        if (btask == NULL) {
+            rt_closure_release(closure_ptr);
+            return NULL;
+        }
+        btask->boxed_entry = (int64_t (*)(int64_t, int64_t))(intptr_t)boxed;
+        btask->boxed_closure = closure_ptr;
+        btask->zero_arg_returns_native_i64 = spl_pool_closure_returns_native_i64(closure_ptr);
+        btask->entry = spl_pool_boxed0_task_dispatch;
+        btask->closure_ptr = (int64_t)(intptr_t)btask;
+        spl_lk_init(&btask->lock, &btask->done_cond);
+        return btask;
+    }
+    /* Legacy raw record: first word is `int64_t entry(record)`. */
+    if ((((uint64_t)closure_ptr) & 7ULL) != 0) return NULL;
+    rt_pool_closure_fn_t entry = *(rt_pool_closure_fn_t*)(intptr_t)closure_ptr;
+    if (entry == NULL) return NULL;
+    RtPoolTask* task = (RtPoolTask*)calloc(1, sizeof(RtPoolTask));
+    if (task == NULL) return NULL;
+    task->entry = entry;
+    task->closure_ptr = closure_ptr;
+    rt_pool_task_sync_init(task);
+    return task;
+}
+
+static RtPoolTask* rt_pool_scalar_task_create(int64_t kind, int64_t function_value, int64_t input_i64) {
+    int is_direct = 0;
+    int64_t scalar_addr = 0;
+    int64_t boxed = 0;
+    if (!rt_pool_resolve_scalar_callable_v1(
+            kind, function_value, RT_POOL_DIRECT_FUNCTION_MARKER,
+            &is_direct, &scalar_addr, &boxed)) {
+        return NULL;
+    }
+    if (!is_direct && !rt_closure_retain(function_value)) return NULL;
+    RtPoolTask* task = (RtPoolTask*)calloc(1, sizeof(RtPoolTask));
+    if (task == NULL) {
+        if (!is_direct) rt_closure_release(function_value);
+        return NULL;
+    }
+    task->scalar_input = input_i64;
+    if (is_direct) {
+        task->scalar_entry = (rt_pool_scalar_fn_t)(intptr_t)scalar_addr;
+        task->entry = rt_pool_scalar_task_dispatch;
+    } else {
+        task->boxed_entry = (int64_t (*)(int64_t, int64_t))(intptr_t)boxed;
+        task->boxed_closure = function_value;
+        task->entry = spl_pool_boxed_task_dispatch;
+    }
+    task->closure_ptr = (int64_t)(intptr_t)task;
+    task->state_owned = 1;
+    rt_pool_task_sync_init(task);
+    return task;
+}
+
+static int64_t rt_pool_schedule_task(RtPoolTask* task) {
+    if (task == NULL) return 0;
+    if (rt_pool_start() <= 0) {
+        pool_global_once();
+        spl_lk_lock(&g_pool_lock);
+        g_pool_submitted_tasks++;
+        spl_lk_unlock(&g_pool_lock);
+        if (task->state != NULL) rt_pool_state_task_started(task);
+        rt_pool_complete_task(task, task->entry(task->closure_ptr));
+        return (int64_t)(intptr_t)task;
+    }
+    rt_pool_push_task(task);
+    return (int64_t)(intptr_t)task;
+}
+
+int64_t rt_pool_submit(int64_t arg0, int64_t arg1) {
+    return rt_pool_schedule_task(rt_pool_task_create(arg0, arg1));
+}
+
+int64_t rt_pool_is_done(int64_t handle) {
+    RtPoolTask* task = (RtPoolTask*)(intptr_t)handle;
+    if (task == NULL) return 1;
+    spl_lk_lock(&task->lock);
+    int done = task->done;
+    spl_lk_unlock(&task->lock);
+    return done ? 1 : 0;
+}
+
+int64_t rt_pool_join(int64_t handle) {
+    RtPoolTask* task = (RtPoolTask*)(intptr_t)handle;
+    if (task == NULL) return 0;
+    spl_lk_lock(&task->lock);
+    while (!task->done) {
+        spl_lk_wait(&task->done_cond, &task->lock);
+    }
+    int64_t result = task->result;
+    if (task->state != NULL) task->joined = 1;
+    spl_lk_unlock(&task->lock);
+    if (task->state != NULL) return result;
+    spl_lk_destroy(&task->lock, &task->done_cond);
+    spl_pool_task_free(task);
+    return result;
+}
+
+int64_t rt_pool_state_create_v1(int64_t capacity) {
+    if (capacity < 1 || capacity > RT_POOL_STATE_MAX_CAPACITY) return 0;
+    RtPoolState* state = (RtPoolState*)calloc(1, sizeof(RtPoolState));
+    if (state == NULL) return 0;
+    state->capacity = capacity;
+    spl_lk_init(&state->lock, &state->changed);
+    int64_t handle = rt_pool_state_handle_alloc(state);
+    if (handle == 0) {
+        spl_lk_destroy(&state->lock, &state->changed);
+        free(state);
+        return 0;
+    }
+    state->public_handle = handle;
+    return handle;
+}
+
+/* Pool submit with an explicit function-value kind (RT_WORKER_CLOSURE_*),
+ * chosen by the submitter: ADDRESS for a machine-address record (runtime and
+ * test callers), VALUE for a tagged Simple function value. Unknown kinds and
+ * tags are rejected (-3). Twin of runtime_thread.c.
+ * Counter ordering is intentionally NOT shared (rt_pool_core.h): this lane
+ * checks closed/capacity and bumps outstanding/pending under the state lock,
+ * then on a failed slot alloc or schedule undoes them via
+ * rt_pool_submit_rollback (after a close-wait on the task slot);
+ * runtime_thread.c rolls back inline against its refcounted v1 table. */
+/* Undo a counted-but-unscheduled submit: drop the state's outstanding/pending
+ * counts, tear down and free the task, release the state handle. Returns -3. */
+static int64_t rt_pool_submit_rollback(RtPoolState* state, RtPoolTask* task, int64_t state_handle) {
+    spl_lk_lock(&state->lock);
+    state->outstanding--;
+    state->pending--;
+    spl_lk_unlock(&state->lock);
+    spl_lk_destroy(&task->lock, &task->done_cond);
+    spl_pool_task_free(task);
+    rt_pool_state_handle_put(state_handle);
+    return -3;
+}
+
+int64_t rt_pool_state_try_submit_i64_kind_v1(int64_t state_handle, int64_t kind, int64_t arg0, int64_t arg1) {
+    RtPoolState* state = rt_pool_state_handle_get(state_handle);
+    if (state == NULL) return -3;
+    RtPoolTask* task = rt_pool_scalar_task_create(kind, arg0, arg1);
+    if (task == NULL) { rt_pool_state_handle_put(state_handle); return -3; }
+    spl_lk_lock(&state->lock);
+    if (state->closed || state->destroying) {
+        spl_lk_unlock(&state->lock);
+        spl_lk_destroy(&task->lock, &task->done_cond);
+        spl_pool_task_free(task);
+        rt_pool_state_handle_put(state_handle);
+        return -2;
+    }
+    if (state->outstanding >= state->capacity) {
+        spl_lk_unlock(&state->lock);
+        spl_lk_destroy(&task->lock, &task->done_cond);
+        spl_pool_task_free(task);
+        rt_pool_state_handle_put(state_handle);
+        return -1;
+    }
+    task->state = state;
+    state->outstanding++;
+    state->pending++;
+    spl_lk_unlock(&state->lock);
+    int64_t task_handle = rt_pool_task_handle_alloc(task);
+    if (task_handle == 0) {
+        return rt_pool_submit_rollback(state, task, state_handle);
+    }
+    task->public_handle = task_handle;
+    if (rt_pool_schedule_task(task) == 0) {
+        rt_pool_task_handle_close_wait(task_handle, task);
+        return rt_pool_submit_rollback(state, task, state_handle);
+    }
+    rt_pool_state_handle_put(state_handle);
+    return task_handle;
+}
+
+/* Simple-facing legacy entry (extern name kept for deployed binaries): the
+ * Simple pool facade passes a tagged function value, so the kind is VALUE. */
+int64_t rt_pool_state_try_submit_i64_v1(int64_t state_handle, int64_t arg0, int64_t arg1) {
+    return rt_pool_state_try_submit_i64_kind_v1(state_handle, RT_WORKER_CLOSURE_VALUE, arg0, arg1);
+}
+
+int64_t rt_pool_task_status_i64_v1(int64_t task_handle) {
+    RtPoolTask* task = rt_pool_task_handle_get(task_handle);
+    if (task == NULL || task->state == NULL) return -1;
+    spl_lk_lock(&task->lock);
+    int status = task->released ? 3 : (task->joined ? 2 : (task->done ? 1 : 0));
+    spl_lk_unlock(&task->lock);
+    rt_pool_task_handle_put(task_handle);
+    return status;
+}
+
+int64_t rt_pool_task_join_i64_v1(int64_t task_handle) {
+    RtPoolTask* task = rt_pool_task_handle_get(task_handle);
+    if (task == NULL || task->state == NULL) return 0;
+    spl_lk_lock(&task->lock);
+    while (!task->done) spl_lk_wait(&task->done_cond, &task->lock);
+    task->joined = 1;
+    int64_t result = task->result;
+    spl_lk_unlock(&task->lock);
+    rt_pool_task_handle_put(task_handle);
+    return result;
+}
+
+int64_t rt_pool_task_release_i64_v1(int64_t task_handle) {
+    RtPoolTask* task = rt_pool_task_handle_get(task_handle);
+    if (task == NULL || task->state == NULL) return -1;
+    RtPoolState* state = task->state;
+    spl_lk_lock(&task->lock);
+    if (!task->done || task->released) {
+        int result = task->released ? -2 : -3;
+        spl_lk_unlock(&task->lock);
+        rt_pool_task_handle_put(task_handle);
+        return result;
+    }
+    task->released = 1;
+    spl_lk_unlock(&task->lock);
+    spl_lk_lock(&state->lock);
+    if (state->outstanding > 0) state->outstanding--;
+    spl_lk_broadcast(&state->changed);
+    spl_lk_unlock(&state->lock);
+    if (!rt_pool_task_handle_close_wait(task_handle, task)) return -1;
+    spl_lk_destroy(&task->lock, &task->done_cond);
+    spl_pool_task_free(task);
+    return 1;
+}
+
+int64_t rt_pool_state_close_v1(int64_t state_handle) {
+    RtPoolState* state = rt_pool_state_handle_get(state_handle);
+    if (state == NULL) return 0;
+    spl_lk_lock(&state->lock);
+    state->closed = 1;
+    spl_lk_broadcast(&state->changed);
+    spl_lk_unlock(&state->lock);
+    rt_pool_state_handle_put(state_handle);
+    return 1;
+}
+
+int64_t rt_pool_state_join_idle_v1(int64_t state_handle) {
+    RtPoolState* state = rt_pool_state_handle_get(state_handle);
+    if (state == NULL) return 0;
+    spl_lk_lock(&state->lock);
+    while (state->pending > 0 || state->running > 0) {
+        spl_lk_wait(&state->changed, &state->lock);
+    }
+    spl_lk_unlock(&state->lock);
+    rt_pool_state_handle_put(state_handle);
+    return 1;
+}
+
+typedef enum {
+    RT_POOL_COUNTER_OUTSTANDING,
+    RT_POOL_COUNTER_PENDING,
+    RT_POOL_COUNTER_RUNNING,
+    RT_POOL_COUNTER_COMPLETED
+} RtPoolCounter;
+
+static int64_t rt_pool_state_counter_field(const RtPoolState* state, RtPoolCounter which) {
+    switch (which) {
+        case RT_POOL_COUNTER_OUTSTANDING: return state->outstanding;
+        case RT_POOL_COUNTER_PENDING: return state->pending;
+        case RT_POOL_COUNTER_RUNNING: return state->running;
+        case RT_POOL_COUNTER_COMPLETED: return state->completed;
+    }
+    return -1;
+}
+
+/* Reads one counter under the state lock; the lock pair exists once per lane. */
+static int64_t rt_pool_state_read_counter(int64_t state_handle, RtPoolCounter which) {
+    RtPoolState* state = rt_pool_state_handle_get(state_handle);
+    if (state == NULL) return -1;
+    spl_lk_lock(&state->lock);
+    int64_t value = rt_pool_state_counter_field(state, which);
+    spl_lk_unlock(&state->lock);
+    rt_pool_state_handle_put(state_handle);
+    return value;
+}
+
+int64_t rt_pool_state_outstanding_v1(int64_t state_handle) {
+    return rt_pool_state_read_counter(state_handle, RT_POOL_COUNTER_OUTSTANDING);
+}
+
+int64_t rt_pool_state_pending_v1(int64_t state_handle) {
+    return rt_pool_state_read_counter(state_handle, RT_POOL_COUNTER_PENDING);
+}
+
+int64_t rt_pool_state_running_v1(int64_t state_handle) {
+    return rt_pool_state_read_counter(state_handle, RT_POOL_COUNTER_RUNNING);
+}
+
+int64_t rt_pool_state_completed_v1(int64_t state_handle) {
+    return rt_pool_state_read_counter(state_handle, RT_POOL_COUNTER_COMPLETED);
+}
+
+int64_t rt_pool_state_destroy_v1(int64_t state_handle) {
+    RtPoolState* state = rt_pool_state_handle_get(state_handle);
+    if (state == NULL) return 0;
+    spl_lk_lock(&state->lock);
+    if (!state->closed || state->outstanding != 0 || state->pending != 0 || state->running != 0) {
+        spl_lk_unlock(&state->lock);
+        rt_pool_state_handle_put(state_handle);
+        return 0;
+    }
+    state->destroying = 1;
+    spl_lk_unlock(&state->lock);
+    if (!rt_pool_state_handle_close_wait(state_handle, state)) return 0;
+    spl_lk_destroy(&state->lock, &state->changed);
+    free(state);
+    return 1;
+}
+
+int64_t rt_pool_submitted_count(void) {
+    pool_global_once();
+    spl_lk_lock(&g_pool_lock);
+    int64_t count = g_pool_submitted_tasks;
+    spl_lk_unlock(&g_pool_lock);
+    return count;
+}
+
+int64_t rt_pool_completed_count(void) {
+    pool_global_once();
+    spl_lk_lock(&g_pool_lock);
+    int64_t count = g_pool_completed_tasks;
+    spl_lk_unlock(&g_pool_lock);
+    return count;
+}
+
+int64_t rt_pool_pending_count(void) {
+    pool_global_once();
+    spl_lk_lock(&g_pool_lock);
+    int64_t count = g_pool_pending_tasks;
+    spl_lk_unlock(&g_pool_lock);
+    return count;
+}
+
+int64_t rt_pool_busy_count(void) {
+    pool_global_once();
+    spl_lk_lock(&g_pool_lock);
+    int64_t count = g_pool_busy_workers;
+    spl_lk_unlock(&g_pool_lock);
+    return count;
+}
+
+int64_t rt_pool_blocked_count(void) {
+    pool_global_once();
+    spl_lk_lock(&g_pool_lock);
+    int64_t count = g_pool_blocked_workers;
+    spl_lk_unlock(&g_pool_lock);
+    return count;
+}

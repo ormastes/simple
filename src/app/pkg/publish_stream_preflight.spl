@@ -1,0 +1,112 @@
+# Local read-only consistency preflight. The same fresh retained regular file
+# supplies both hash and decode passes; no path reopen, extraction, activation,
+# upload, provider auth, admission or buffered fallback is performed here.
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.release_sidecar.{PackageReleaseSidecar}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep}
+use app.pkg.archive_stream_integrity.{PackageIntegrityStreamV1}
+use app.pkg.publish_preflight.{PackagePublishPreflight, PackagePublicationReadiness,
+    _decode_publish_sidecar, _select_publish_archive, _publish_parse, _require_publish_dependencies}
+use std.common.archive.ustar_stream.{UstarStreamEvent}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open,
+    retained_file_read_exact_at, retained_file_unchanged, retained_file_identity_unchanged}
+
+# Opens and consumes one read-only owner; unsupported retained-file hosts refuse.
+pub fn validate_package_publish_path_stream(path: text, sidecar_bytes: [u8],
+        expected: PackageDescriptorIdentity, limits: PackageArchiveLimits) -> Result<PackagePublishPreflight, text>:
+    if limits.compressed_bytes < 18 or limits.compressed_bytes > 1099511627776:
+        return Err("Invalid retained publish archive byte budget")
+    val sidecar = _decode_publish_sidecar(sidecar_bytes, expected)?
+    var file: RetainedFile = retained_file_open(path, limits.compressed_bytes as u64)?
+    val result = _validate_retained_publish_archive(file, sidecar_bytes.len(), sidecar, limits)
+    if not file.close():
+        match result:
+            case Ok(_): return Err("Cannot close retained publication archive")
+            case Err(reason): return Err(reason + "; cannot close retained publication archive")
+    result
+
+# reason: sidecar length is the exact locally validated immutable wire count.
+@allow(primitive_api)
+fn _validate_retained_publish_archive(file: RetainedFile, sidecar_length: i64,
+        sidecar: PackageReleaseSidecar,
+        limits: PackageArchiveLimits) -> Result<PackagePublishPreflight, text>:
+    var source = file
+    var first_hash = sha256_stream_v1_new()
+    var length = 0
+    while true:
+        val bytes = source.read(8192)?
+        if bytes.len() > 8192 or bytes.len() > limits.compressed_bytes - length:
+            return Err("Publish archive exceeds its retained byte budget")
+        if bytes.len() == 0: break
+        if not first_hash.update(bytes): return Err("Cannot hash retained publication archive")
+        length = bytes.len() + length
+    retained_file_unchanged(source)?
+    val digest = match first_hash.finish_hex():
+        case Some(value): value
+        case None: return Err("Cannot finalize retained publication archive hash")
+    val selection = _select_publish_archive(sidecar, digest, length)?
+    var decoder: PackageArchiveStream = match PackageArchiveStream.create(limits, limits.expanded_bytes):
+        case Ok(value): value
+        case Err(_): return Err("Invalid retained publication archive limits")
+    var integrity: PackageIntegrityStreamV1 = PackageIntegrityStreamV1.create(selection, selection)?
+    var descriptor: [u8] = []
+    var descriptor_phase = PackagePublishDescriptorPhase.Waiting
+    var second_hash = sha256_stream_v1_new()
+    var offset = 0
+    var ended = false
+    while true:
+        val step = match decoder.pull():
+            case Ok(value): value
+            case Err(_): return Err("Invalid retained publication gzip/USTAR stream")
+        match step:
+            case PackageArchiveStreamStep.NeedInput:
+                if ended: return Err("Publication stream requested bytes after EOF")
+                if offset == length:
+                    match decoder.finish_input():
+                        case Ok(_): ended = true
+                        case Err(_): return Err("Invalid publication archive compressed EOF")
+                else:
+                    val remaining = length - offset
+                    val count = if remaining < 8192: remaining else: 8192
+                    val bytes = retained_file_read_exact_at(source, offset as u64, count)?
+                    if bytes.len() != count: return Err("Truncated retained publication archive")
+                    if not second_hash.update(bytes): return Err("Cannot hash consumed publication archive")
+                    match decoder.feed(bytes):
+                        case Ok(_): offset = count + offset
+                        case Err(_): return Err("Publication stream input refused")
+            case PackageArchiveStreamStep.Events(events):
+                for event in events:
+                    integrity.accept(event)?
+                    match event:
+                        case UstarStreamEvent.Start(header):
+                            if descriptor_phase == PackagePublishDescriptorPhase.Waiting:
+                                if header.path != "metadata/package.sdn" or header.size > 65536:
+                                    return Err("Publication requires a bounded first package descriptor")
+                                descriptor_phase = PackagePublishDescriptorPhase.Reading
+                        case UstarStreamEvent.Data(bytes):
+                            if descriptor_phase == PackagePublishDescriptorPhase.Reading:
+                                if bytes.len() > 65536 - descriptor.len(): return Err("Publication descriptor byte limit exceeded")
+                                for byte in bytes: descriptor.push(byte)
+                        case UstarStreamEvent.End:
+                            if descriptor_phase == PackagePublishDescriptorPhase.Reading:
+                                descriptor_phase = PackagePublishDescriptorPhase.Complete
+            case PackageArchiveStreamStep.Finished(receipt):
+                if not ended or offset != length or descriptor_phase != PackagePublishDescriptorPhase.Complete:
+                    return Err("Premature retained publication archive completion")
+                match second_hash.finish_hex():
+                    case Some(value):
+                        if value != selection.artifact.sha256: return Err("Publication archive changed between hash and decode passes")
+                    case None: return Err("Cannot finalize consumed publication archive hash")
+                val verified = integrity.finish(receipt)?
+                _require_publish_dependencies(_publish_parse(descriptor, 65536)?, sidecar)?
+                retained_file_identity_unchanged(source)?
+                return Ok(PackagePublishPreflight(readiness: PackagePublicationReadiness.LocalValidatedOnly,
+                    selection: selection, sidecar_length: sidecar_length, members: verified.files,
+                    dependencies: sidecar.dependencies.len()))
+
+enum PackagePublishDescriptorPhase:
+    Waiting
+    Reading
+    Complete

@@ -1,0 +1,99 @@
+# Canonical native trait metadata. All retained HirTypes use the consumer's
+# symbol table; provider-local SymbolIds must not escape registration.
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+
+struct NativeTraitMethodSlot:
+    name: text
+    params: [HirType]
+    parameter_names: [text]
+    parameter_mutability: [bool]
+    result: HirType
+    mutable_receiver: bool
+    # The declared result, for MARKING the dispatch result only (never the
+    # slot ABI): bootstrap HIR erases a declared `-> X?` in the method's
+    # return_type to the i64 default, while its symbol keeps `X?`.
+    declared_result: HirType
+    # Per parameter (index 0 is the receiver): true when the declaration has
+    # a LITERAL default, held in `parameter_defaults` at the same index. A
+    # call that omits trailing arguments is padded from these. Only literal
+    # defaults are kept: they carry no SymbolId, so a slot registered from a
+    # provider module stays valid in the consumer. Empty for slots built
+    # without declaration defaults; an omitted argument then stays an error.
+    parameter_has_literal_default: [bool] = []
+    parameter_defaults: [HirExpr] = []
+
+struct NativeTraitLayout:
+    owner: text
+    methods: [NativeTraitMethodSlot]
+    object_safe: bool
+    # The trait declares its own type parameters (`trait Owner<T>`). One
+    # layout serves every instantiation, so a checked `as` downcast (keyed by
+    # trait owner only) cannot tell Owner<i64> from Owner<text>: refused.
+    generic: bool
+    # The trait's own type parameter names, in declaration order: a call on
+    # `Owner<i64>` substitutes them into a slot's declared `T?` result.
+    type_params: [text]
+
+struct NativeTraitImplementation:
+    trait_owner: text
+    concrete_owner: text
+    methods: [text]
+    concrete_type: HirType
+    concrete_name: text
+    reference_semantics: bool
+    signatures: [NativeTraitMethodSlot]
+    # Signature key of the implemented trait type, with its arguments
+    # (`named:m::Owner[int:64:true]`); "" when a component has no key.
+    trait_type_key: text
+
+pub fn native_trait_slot_index(layout: NativeTraitLayout, name: text) -> i64:
+    var index = 0
+    while index < layout.methods.len():
+        if layout.methods[index].name == name: return index
+        index = index + 1
+    -1
+
+# reason: compiler-internal predicate over a HIR literal kind, not a domain value
+@allow(primitive_api)
+pub fn native_trait_default_is_literal(expr: HirExpr) -> bool:
+    """A default that names no symbol: safe to keep in a slot that may be
+    registered from a provider module and lowered in the consumer."""
+    match expr.kind:
+        case HirExprKind.IntLit(_, _): true
+        case HirExprKind.FloatLit(_, _): true
+        case HirExprKind.BoolLit(_): true
+        case HirExprKind.CharLit(_): true
+        case HirExprKind.NilLit: true
+        case HirExprKind.StringLit(_, interpolations):
+            if val parts = interpolations:
+                return parts.len() == 0
+            true
+        case _: false
+
+# reason: given is a call-site argument count, matching native_trait_slot_index
+@allow(primitive_api)
+pub fn native_trait_slot_can_pad(slot: NativeTraitMethodSlot, given: i64) -> bool:
+    """True when every slot parameter after the `given` explicit arguments
+    (receiver excluded) has a retained literal default."""
+    var index = given + 1
+    if index > slot.params.len(): return false
+    while index < slot.params.len():
+        if index >= slot.parameter_has_literal_default.len(): return false
+        if not slot.parameter_has_literal_default[index]: return false
+        index = index + 1
+    true
+
+pub fn native_trait_sorted_method_names(trait_decl: HirTrait) -> [text]:
+    # Stable across declaration order and independent module compilation.
+    var seen: Dict<text, bool> = {}
+    var names: [text] = []
+    for method in trait_decl.methods:
+        if not seen.contains(method.name):
+            seen[method.name] = true
+            names.push(method.name)
+    for method in trait_decl.defaults:
+        if not seen.contains(method.name):
+            seen[method.name] = true
+            names.push(method.name)
+    names.sort()

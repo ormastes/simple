@@ -1,0 +1,135 @@
+"""
+# Explicit named import beats package sibling registration
+
+Pins that implicit directory-package sibling registration
+(`resolve_package_sibling_symbols` / `self.registering_sibling_symbols`)
+must not displace an explicit `use` binding for callables or constants,
+while still registering unbound sibling declarations.
+(Reproducer for `lib.nogc_sync_mut.sffi.dynamic` `file_exists` displacement.)
+"""
+# @req REQ-COMPILER-HIR-001
+# @tag: unit, compiler, hir, native-safe
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.frontend.parser_types_expr.{Type, TypeKind}
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering._Items.module_import_registration.*
+use compiler.hir.hir_lowering._Items.module_import_resolution.*
+use compiler.hir.hir_lowering.module_surface.{
+    ModuleSurface,
+    ModuleSurfacesByName
+}
+use compiler.hir.hir_lowering.module_surface_types.{
+    ModuleSurfaceCallable,
+    ModuleSurfaceConst
+}
+
+fn _make_callable(name: text) -> ModuleSurfaceCallable:
+    val bool_ty = Type(kind: TypeKind.Named("bool", []), span: Span.empty())
+    ModuleSurfaceCallable(
+        name: name,
+        type_params: [],
+        params: [],
+        has_return_type: true,
+        return_type: bool_ty,
+        return_type_name: "bool",
+        return_array_element_name: "",
+        visibility: Visibility.Public,
+        is_async: false,
+        is_static: false,
+        is_public: true,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_kernel: false,
+        is_extern: false,
+        span: Span.empty()
+    )
+
+fn _make_const(name: text) -> ModuleSurfaceConst:
+    val i64_ty = Type(kind: TypeKind.Named("i64", []), span: Span.empty())
+    ModuleSurfaceConst(
+        name: name,
+        has_type_: true,
+        type_: i64_ty,
+        is_mutable: false,
+        visibility: Visibility.Public,
+        is_public: true,
+        is_volatile: false,
+        has_fixed_address: false,
+        fixed_address: 0,
+        span: Span.empty(),
+        has_inferred_type_: false,
+        inferred_type_: i64_ty,
+        inferred_has_elem_hint: false,
+        inferred_ref_names: [],
+        inferred_array_depth: 0
+    )
+
+describe "explicit named import beats package sibling":
+    it "preserves explicit imported callable and constant owner while binding unbound sibling items":
+        var ext_io = ModuleSurface.empty("probe.ext_io")
+        ext_io.physical_index = 0
+        ext_io.generation = 1
+        ext_io.frozen = true
+        ext_io.preferred_registry_name = "probe.ext_io"
+        ext_io.logical_name = "probe.ext_io"
+        ext_io.canonical_name = "probe.ext_io"
+        ext_io.content_hash = 101
+        ext_io.callable_names = ["file_exists"]
+        ext_io.callable_values = [_make_callable("file_exists")]
+        ext_io.constant_names = ["PROBE_LIMIT"]
+        ext_io.constant_values = [_make_const("PROBE_LIMIT")]
+
+        var sib_io = ModuleSurface.empty("probe.pkg.io")
+        sib_io.physical_index = 1
+        sib_io.generation = 1
+        sib_io.frozen = true
+        sib_io.preferred_registry_name = "probe.pkg.io"
+        sib_io.logical_name = "probe.pkg.io"
+        sib_io.canonical_name = "probe.pkg.io"
+        sib_io.content_hash = 102
+        sib_io.callable_names = ["file_exists", "sib_only"]
+        sib_io.callable_values = [_make_callable("file_exists"), _make_callable("sib_only")]
+        sib_io.constant_names = ["PROBE_LIMIT"]
+        sib_io.constant_values = [_make_const("PROBE_LIMIT")]
+
+        val registry = ModuleSurfacesByName(
+            surfaces: [ext_io, sib_io],
+            index_by_name: {"probe.ext_io": 0, "probe.pkg.io": 1},
+            ordered_names: ["probe.ext_io", "probe.pkg.io"],
+            ordered_indices: [0, 1],
+            generation: 1,
+            frozen: true
+        )
+
+        var lowering = hirlowering_for_module("probe/pkg/dynamic.spl", registry)
+        val span = Span.empty()
+
+        # 1. Explicit `use probe.ext_io.{file_exists, PROBE_LIMIT}` runs first.
+        lowering.registering_import_symbols = true
+        lowering.register_imported_symbol(0, "probe.ext_io", "file_exists", "file_exists", span, false)
+        lowering.register_imported_symbol(0, "probe.ext_io", "PROBE_LIMIT", "PROBE_LIMIT", span, false)
+        lowering.registering_import_symbols = false
+
+        # 2. Implicit package sibling pass over `probe.pkg.io` runs second.
+        lowering.registering_sibling_symbols = true
+        lowering.register_package_sibling_symbols(registry.surfaces[1], "probe.pkg.io", span)
+        lowering.registering_sibling_symbols = false
+
+        expect(lowering.errors.len()).to_equal(0)
+
+        val fn_sym = lowering.symbols.lookup_or_invalid("file_exists")
+        expect(fn_sym.is_valid()).to_equal(true)
+        expect(lowering.symbols.symbol_defining_module_scalar_raw(fn_sym.id)).to_equal("probe.ext_io")
+
+        val const_sym = lowering.symbols.lookup_or_invalid("PROBE_LIMIT")
+        expect(const_sym.is_valid()).to_equal(true)
+        expect(lowering.symbols.symbol_defining_module_scalar_raw(const_sym.id)).to_equal("probe.ext_io")
+
+        val sib_sym = lowering.symbols.lookup_or_invalid("sib_only")
+        expect(sib_sym.is_valid()).to_equal(true)
+        expect(lowering.symbols.symbol_defining_module_scalar_raw(sib_sym.id)).to_equal("probe.pkg.io")

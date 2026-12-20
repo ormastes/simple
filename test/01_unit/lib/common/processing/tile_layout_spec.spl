@@ -1,0 +1,83 @@
+"""Layout descriptors: row/col-major, strides, bounded normalization, digest."""
+
+use std.common.processing.tile_layout.*
+use std.spec.*
+
+describe "tile layout descriptors":
+    it "builds row-major and column-major strides":
+        # @req TILE-LAYOUT-001
+        val row = tile_layout_row_major([4, 8])
+        val col = tile_layout_col_major([4, 8])
+        expect(row.strides).to_equal([8, 1])
+        expect(col.strides).to_equal([1, 4])
+        expect(tile_layout_offset_at(row, [2, 3])).to_equal(19)
+        expect(tile_layout_offset_at(col, [2, 3])).to_equal(14)
+        expect(tile_layout_validate(row).valid).to_equal(true)
+
+    it "gives two equal layouts one digest":
+        # @req TILE-LAYOUT-001
+        val a = tile_layout_row_major([4, 8])
+        val b = tile_layout_strided([4, 8], [8, 1], 0)
+        val merged_a = tile_layout_row_major([2, 2, 8])
+        val merged_b = tile_layout_strided([4, 8], [8, 1], 0)
+        val padded = tile_layout_strided([1, 4, 1, 8], [99, 8, 5, 1], 0)
+        expect(tile_layout_digest(a)).to_equal(tile_layout_digest(b))
+        expect(tile_layout_digest(merged_a)).to_equal(tile_layout_digest(merged_b))
+        expect(tile_layout_digest(padded)).to_equal(tile_layout_digest(a))
+        expect(tile_layout_digest(a) == tile_layout_digest(tile_layout_col_major([4, 8]))).to_equal(false)
+        expect(tile_layout_digest(tile_layout_strided([4, 8], [8, 1], 3)) == tile_layout_digest(a)).to_equal(false)
+
+    it "normalizes empty layouts to one form":
+        # @req TILE-LAYOUT-001
+        val a = tile_layout_strided([0, 8], [8, 1], 5)
+        val b = tile_layout_strided([3, 0], [1, 7], 0)
+        expect(tile_layout_digest(a)).to_equal(tile_layout_digest(b))
+        expect(tile_layout_validate(a).valid).to_equal(true)
+
+    it "rejects non-injective write maps":
+        # @req TILE-LAYOUT-002
+        val broadcast = tile_layout_strided([4, 8], [0, 1], 0)
+        val overlap = tile_layout_strided([4, 8], [4, 1], 0)
+        expect(tile_layout_validate(broadcast).valid).to_equal(true)
+        expect(tile_layout_validate_write_map(broadcast).valid).to_equal(false)
+        expect(tile_layout_validate_write_map(overlap).valid).to_equal(false)
+        expect(tile_layout_validate_write_map(tile_layout_row_major([4, 8])).valid).to_equal(true)
+        expect(tile_layout_validate_write_map(tile_layout_col_major([4, 8])).valid).to_equal(true)
+        val single = tile_layout_strided([1, 8], [0, 1], 0)
+        expect(tile_layout_validate_write_map(single).valid).to_equal(true)
+
+    it "rejects malformed, negative-stride and overflowing layouts":
+        # @req TILE-LAYOUT-003
+        expect(tile_layout_validate(tile_layout_strided([4, 8], [1], 0)).valid).to_equal(false)
+        expect(tile_layout_validate(tile_layout_strided([-1, 8], [8, 1], 0)).valid).to_equal(false)
+        expect(tile_layout_validate(tile_layout_strided([4, 8], [-8, 1], 0)).valid).to_equal(false)
+        expect(tile_layout_validate(tile_layout_strided([4, 8], [8, 1], -1)).valid).to_equal(false)
+        expect(tile_layout_validate(tile_layout_strided([4294967296, 4294967296], [4294967296, 1], 0)).valid).to_equal(false)
+        expect(tile_layout_validate(tile_layout_row_major([4294967296, 4294967296])).valid).to_equal(false)
+        expect(tile_layout_digest(tile_layout_strided([4, 8], [1], 0))).to_equal("invalid")
+
+    it "rejects rank above the bound and span overflow with reasons":
+        # @req TILE-LAYOUT-003
+        val nine = tile_layout_strided([1, 1, 1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1, 1, 1], 0)
+        expect(tile_layout_validate(nine).reason).to_equal("tile-layout-rank-too-large")
+        val eight = tile_layout_strided([1, 1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1, 1], 0)
+        expect(tile_layout_validate(eight).valid).to_equal(true)
+        val huge = tile_layout_strided([2, 2], [9223372036854775807, 1], 0)
+        expect(tile_layout_validate(huge).reason).to_equal("tile-layout-span-overflow")
+        val sum = tile_layout_strided([2, 2], [1099511627776, 1], 0)
+        expect(tile_layout_validate(sum).reason).to_equal("tile-layout-span-overflow")
+        expect(tile_layout_validate(tile_layout_strided([2], [1], 1099511627776)).reason).to_equal("tile-layout-span-overflow")
+
+    it "rejects out-of-range coordinates and overflowing layouts in offset_at":
+        # @req TILE-LAYOUT-003
+        val row = tile_layout_row_major([4, 8])
+        expect(tile_layout_offset_at(row, [3, 7])).to_equal(31)
+        expect(tile_layout_offset_at(row, [4, 0])).to_equal(-1)
+        expect(tile_layout_offset_at(row, [0, 8])).to_equal(-1)
+        expect(tile_layout_offset_at(row, [-1, 0])).to_equal(-1)
+        expect(tile_layout_offset_at(row, [1])).to_equal(-1)
+        expect(tile_layout_offset_at(row, [1, 1, 1])).to_equal(-1)
+        val huge = tile_layout_strided([2, 2], [9223372036854775807, 1], 0)
+        expect(tile_layout_offset_at(huge, [1, 1])).to_equal(-1)
+        val nine = tile_layout_strided([1, 1, 1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1, 1, 1], 0)
+        expect(tile_layout_offset_at(nine, [0, 0, 0, 0, 0, 0, 0, 0, 0])).to_equal(-1)

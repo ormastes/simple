@@ -1,0 +1,321 @@
+# Collection Pattern Desugar
+#
+# Rewrites O(n²) collection anti-patterns into efficient in-place mutations
+# at AST level. This runs before type-checking and interpretation, so it
+# fixes performance for ALL code paths (interpreter, JIT, AOT).
+#
+# Patterns handled:
+#   Pattern A:  x = x + [item]           →  x.push(item)
+#   Pattern A2: x = x + [a, b, c]        →  (no rewrite — multi-element literal)
+#   Pattern C:  x += [item]              →  x.push(item)   (other `+=` is left alone)
+#   Pattern D:  dict[k] = dict[k] + [x]  →  dict[k].push(x)
+#   Pattern E:  x = x.push(item)         →  x.push(item)  (drop redundant assign)
+#   Pattern F:  for x in s.chars()       →  for x in s    (text is Iterable<char>; avoids List<char> alloc)
+#
+# Safety: The rewrite is valid because:
+#   - .push(item) mutates the array in-place (O(1) amortized)
+#   - x = x + [item] creates a NEW array each time (O(n) per call → O(n²) in loop)
+#   - The patterns only match when LHS target == LHS of + (same variable)
+
+use compiler.frontend.core._AstExpr.accessors.{expr_get_span, expr_set_span}
+use compiler.frontend.core._AstExpr.nodes.{expr_owner_args, expr_owner_args_set, expr_owner_int, expr_owner_left, expr_owner_left_set, expr_owner_right, expr_owner_right_set, expr_owner_str, expr_owner_str_set, expr_owner_tag, expr_owner_tag_set}
+use compiler.frontend.core._AstExpr.nodes.{
+    EXPR_ASSIGN, EXPR_BINARY, EXPR_ARRAY_LIT, EXPR_IDENT,
+    EXPR_METHOD_CALL, EXPR_COMPOUND_ASSIGN, EXPR_INDEX,
+    EXPR_FIELD_ACCESS, EXPR_FOR, EXPR_LIST_COMP,
+    expr_count
+}
+use compiler.core.ast_stmt.{STMT_FOR, STMT_ASSIGN, STMT_EXPR, stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_set_expr, stmt_set_tag, stmt_count}
+use compiler.core.tokens.{TOK_PLUS}
+use compiler.blocks.sugar_registry.{
+    apply_sugar_rules_ast, has_ast_rewrite_rules, ast_rewrite_rule_generation
+}
+
+var _collection_desugar_rewrites: i64 = 0
+
+fn collection_desugar_rewrite_count() -> i64:
+    _collection_desugar_rewrites
+
+# ============================================================================
+# Main Entry Point
+# ============================================================================
+
+@allow(primitive_api)  # reason: flat AST pool start indices for collection desugaring
+pub fn desugar_collections(start_from: i64, stmt_start: i64) -> ():
+    """Scan expression and statement arenas from start_from/stmt_start and rewrite
+    collection anti-patterns. Called after parsing each file so only new nodes
+    are processed.
+    """
+    _collection_desugar_rewrites = 0
+    var i = start_from
+    val count = expr_count()
+    # Avoid scanning the whole registry for every arena node on the normal
+    # empty/static path. The generation receipt retains visibility if an
+    # executable rule is registered or removed while this pass is in progress.
+    var ast_rule_generation = ast_rewrite_rule_generation()
+    var dynamic_ast_rules = has_ast_rewrite_rules()
+
+    while i < count:
+        val tag = expr_owner_tag(i)
+
+        if tag == EXPR_ASSIGN:
+            try_rewrite_assign(i)
+
+        elif tag == EXPR_COMPOUND_ASSIGN:
+            try_rewrite_compound_assign(i)
+
+        elif tag == EXPR_FOR or tag == EXPR_LIST_COMP:
+            try_rewrite_chars_iter_expr(i)
+
+        # [FR-PLUG-0003] After built-in rewrites, consult the sugar rule registry
+        # for plugin-registered AST rewrites.  apply_sugar_rules_ast re-reads
+        # expr_owner_tag(i) to pick up any tag changes made by the built-in arms above.
+        # [STATIC-NEXT] replace dynamic registry call with inlined specialised
+        # lowering when static rule baking (FR-PLUG-0004) lands.
+        val current_ast_rule_generation = ast_rewrite_rule_generation()
+        if current_ast_rule_generation != ast_rule_generation:
+            ast_rule_generation = current_ast_rule_generation
+            dynamic_ast_rules = has_ast_rewrite_rules()
+
+        if dynamic_ast_rules:
+            val _new_tag = expr_owner_tag(i)
+            val _rewritten = apply_sugar_rules_ast(_new_tag, i)
+            if _rewritten != i:
+                # A plugin rule replaced the node with a newly-allocated node.
+                # NOTE: in-place mutations (modifying expr_tag/expr_left/etc. of
+                # node i and returning i) are the supported shape and will NOT
+                # increment the counter here — they take effect via the arena side
+                # effect directly. Structural replacement (_rewritten != i) requires
+                # the caller's parent to be updated to point to _rewritten; that
+                # parent-pointer fixup is deferred to the next iteration.
+                _collection_desugar_rewrites = _collection_desugar_rewrites + 1
+
+        i = i + 1
+
+    # Scan statement arena: STMT_FOR stores iterable in stmt_expr;
+    # STMT_ASSIGN holds `name = rhs` plain identifier assignments.
+    var j = stmt_start
+    val s_count = stmt_count()
+    while j < s_count:
+        val stag = stmt_get_tag(j)
+        if stag == STMT_FOR:
+            try_rewrite_chars_iter_stmt(j)
+        elif stag == STMT_ASSIGN:
+            try_rewrite_assign_stmt(j)
+        j = j + 1
+
+fn desugar_collections_static(start_from: i64, stmt_start: i64) -> ():
+    """Built-in rewrites only, for targets that deliberately exclude plugins."""
+    _collection_desugar_rewrites = 0
+    var i = start_from
+    val count = expr_count()
+    while i < count:
+        val tag = expr_owner_tag(i)
+        if tag == EXPR_ASSIGN:
+            try_rewrite_assign(i)
+        elif tag == EXPR_COMPOUND_ASSIGN:
+            try_rewrite_compound_assign(i)
+        elif tag == EXPR_FOR or tag == EXPR_LIST_COMP:
+            try_rewrite_chars_iter_expr(i)
+        i = i + 1
+    var j = stmt_start
+    val s_count = stmt_count()
+    while j < s_count:
+        val stag = stmt_get_tag(j)
+        if stag == STMT_FOR:
+            try_rewrite_chars_iter_stmt(j)
+        elif stag == STMT_ASSIGN:
+            try_rewrite_assign_stmt(j)
+        j = j + 1
+
+# ============================================================================
+# Patterns A/D/E: x = x + [item] / dict[k] / x = x.push()
+# ============================================================================
+
+fn try_rewrite_assign_pair(target: i64, value: i64, out_expr: i64, assign_stmt: i64) -> ():
+    """Rewrite `target = rhs` in-place on `out_expr` (and promote `assign_stmt`
+    to `STMT_EXPR` when `assign_stmt >= 0`)."""
+    if target < 0 or value < 0:
+        return
+
+    # Pattern E: x = x.push(item) → x.push(item)
+    # Drop redundant assignment wrapping an in-place mutation.
+    # A value-returning user merge (for example Rect2.merge) still needs the
+    # assignment so the caller retains its result.
+    if expr_owner_tag(value) == EXPR_METHOD_CALL:
+        val method = expr_owner_str(value)
+        val receiver = expr_owner_left(value)
+        if method == "push":
+            if exprs_refer_same(target, receiver):
+                if assign_stmt >= 0:
+                    stmt_set_expr(assign_stmt, value)
+                    stmt_set_tag(assign_stmt, STMT_EXPR)
+                else:
+                    expr_owner_tag_set(out_expr, EXPR_METHOD_CALL)
+                    expr_owner_left_set(out_expr, receiver)
+                    expr_owner_str_set(out_expr, method)
+                    expr_owner_args_set(out_expr, expr_owner_args(value))
+                    expr_owner_right_set(out_expr, -1)
+                _collection_desugar_rewrites = _collection_desugar_rewrites + 1
+                return
+
+    # value must be BINARY(+, lhs, rhs)
+    if expr_owner_tag(value) != EXPR_BINARY:
+        return
+    if expr_owner_int(value) != TOK_PLUS:
+        return
+
+    val rhs_left = expr_owner_left(value)
+    val rhs_right = expr_owner_right(value)
+    if rhs_left < 0 or rhs_right < 0:
+        return
+
+    # LHS of + must match assignment target
+    if not exprs_refer_same(target, rhs_left):
+        return
+
+    # Pattern A: x = x + [single_item] → x.push(single_item)
+    if expr_owner_tag(rhs_right) == EXPR_ARRAY_LIT:
+        val elements = expr_owner_args(rhs_right)
+        if elements.len() == 1:
+            expr_owner_tag_set(out_expr, EXPR_METHOD_CALL)
+            expr_owner_left_set(out_expr, target)
+            expr_owner_str_set(out_expr, "push")
+            expr_owner_args_set(out_expr, elements)
+            expr_owner_right_set(out_expr, -1)
+            if assign_stmt >= 0:
+                expr_set_span(out_expr, expr_get_span(target))
+                stmt_set_expr(assign_stmt, out_expr)
+                stmt_set_tag(assign_stmt, STMT_EXPR)
+            _collection_desugar_rewrites = _collection_desugar_rewrites + 1
+            return
+        # Multi-element array literal [a, b, c] — don't rewrite
+        return
+
+    # Keep ambiguous addition intact for the type-aware lowering paths.
+
+fn try_rewrite_assign(e: i64) -> ():
+    try_rewrite_assign_pair(expr_owner_left(e), expr_owner_right(e), e, -1)
+
+fn try_rewrite_assign_stmt(s: i64) -> ():
+    val body = stmt_get_body(s)
+    if body.len() < 1:
+        return
+    val value = body[0]
+    try_rewrite_assign_pair(stmt_get_expr(s), value, value, s)
+
+# ============================================================================
+# Pattern C: x += [item] → x.push(item)
+# ============================================================================
+
+fn try_rewrite_compound_assign(e: i64) -> ():
+    # Compound assign stores: i_val=operator, left=target, right=value
+    # We only handle += (TOK_PLUS)
+    if expr_owner_int(e) != TOK_PLUS:
+        return
+
+    val target = expr_owner_left(e)
+    val value = expr_owner_right(e)
+    if target < 0 or value < 0:
+        return
+
+    if expr_owner_tag(value) == EXPR_ARRAY_LIT:
+        val elements = expr_owner_args(value)
+        # `.push(item)` evaluates the place before `item`; keep it to places
+        # with no side effects so `+=` still evaluates its right-hand side
+        # first.
+        if elements.len() == 1 and place_is_effect_free(target):
+            expr_owner_tag_set(e, EXPR_METHOD_CALL)
+            expr_owner_left_set(e, target)
+            expr_owner_str_set(e, "push")
+            expr_owner_args_set(e, elements)
+            expr_owner_right_set(e, -1)
+            _collection_desugar_rewrites = _collection_desugar_rewrites + 1
+            return
+        return
+
+    # Every other `+=` stays a CompoundAssign. This pass has no types, so
+    # `t += f()` cannot be told apart from array concatenation here, and a
+    # `.merge(...)` call both hands a scalar to the array builtin and moves
+    # the place's evaluation ahead of the right-hand side. MIR's
+    # lower_compound_combine classifies `+=` by operand type instead (array
+    # extend in place, text concat, else arithmetic). Bug:
+    # doc/08_tracking/bug/compound_plus_assign_call_rhs_rewritten_to_merge_2026-11-06.md
+
+# ============================================================================
+# Pattern F: for x in s.chars() → for x in s
+# ============================================================================
+
+fn try_rewrite_chars_iter_expr(e: i64) -> ():
+    val iterable = expr_owner_left(e)
+    if iterable < 0:
+        return
+    if expr_owner_tag(iterable) != EXPR_METHOD_CALL:
+        return
+    if expr_owner_str(iterable) != "chars":
+        return
+    if expr_owner_args(iterable).len() != 0:
+        return
+    expr_owner_left_set(e, expr_owner_left(iterable))
+    _collection_desugar_rewrites = _collection_desugar_rewrites + 1
+
+fn try_rewrite_chars_iter_stmt(s: i64) -> ():
+    val iterable = stmt_get_expr(s)
+    if iterable < 0:
+        return
+    if expr_owner_tag(iterable) != EXPR_METHOD_CALL:
+        return
+    if expr_owner_str(iterable) != "chars":
+        return
+    if expr_owner_args(iterable).len() != 0:
+        return
+    stmt_set_expr(s, expr_owner_left(iterable))
+    _collection_desugar_rewrites = _collection_desugar_rewrites + 1
+
+# [FR-PLUG-0003 DONE] apply_sugar_rules_ast(tag, node_index) is now called inline in the
+# desugar_collections loop above, after each built-in rewrite arm.
+# [STATIC-NEXT] sugar rule registry — dynamic dispatch today; static lowering (FR-PLUG-0004)
+# deferred to next release.  In R2-broader, replace with inlined specialised lowering
+# compiled from the static rule table.
+
+# ============================================================================
+# Expression Equality (structural — checks if two exprs refer to same target)
+# ============================================================================
+
+fn place_is_effect_free(e: i64) -> bool:
+    """True when evaluating place `e` runs no user code: a variable, or field
+    and index projections of one whose indices are variables or literals."""
+    val tag = expr_owner_tag(e)
+    if tag == EXPR_IDENT:
+        return true
+    if tag == EXPR_FIELD_ACCESS:
+        return place_is_effect_free(expr_owner_left(e))
+    if tag == EXPR_INDEX:
+        val index_tag = expr_owner_tag(expr_owner_right(e))
+        val index_pure = index_tag == EXPR_IDENT or index_tag == EXPR_INT_LIT or index_tag == EXPR_STRING_LIT
+        return index_pure and place_is_effect_free(expr_owner_left(e))
+    false
+
+fn exprs_refer_same(a: i64, b: i64) -> bool:
+    """Check if two expression nodes refer to the same variable/location."""
+    if a < 0 or b < 0:
+        return false
+
+    val tag_a = expr_owner_tag(a)
+    val tag_b = expr_owner_tag(b)
+
+    # Both identifiers with same name: x == x
+    if tag_a == EXPR_IDENT and tag_b == EXPR_IDENT:
+        return expr_owner_str(a) == expr_owner_str(b)
+
+    # Both index expressions: dict[k] == dict[k]
+    if tag_a == EXPR_INDEX and tag_b == EXPR_INDEX:
+        return exprs_refer_same(expr_owner_left(a), expr_owner_left(b)) and exprs_refer_same(expr_owner_right(a), expr_owner_right(b))
+
+    # Both field access: obj.field == obj.field
+    if tag_a == EXPR_FIELD_ACCESS and tag_b == EXPR_FIELD_ACCESS:
+        if expr_owner_str(a) != expr_owner_str(b):
+            return false
+        return exprs_refer_same(expr_owner_left(a), expr_owner_left(b))
+
+    false

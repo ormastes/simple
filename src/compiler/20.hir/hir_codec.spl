@@ -1,0 +1,1094 @@
+# HirModule codec — public entry points.
+#
+# A lowered HirModule is a pure function of (its parser module, the frozen
+# module surfaces): HirLowering.begin_module resets every per-module owner
+# (symbols, lowered_traits, imported_*, memos), and the symbol table's ids
+# restart at 0 per module, so a module's HirModule is self-contained and its
+# SymbolIds are MODULE-LOCAL. That is what lets one cross a process boundary
+# as a blob with no id remapping: the table travels with the module.
+#
+# Format: one version header line, then the generated line codec
+# (generated/hir_codec.spl). decode returns nil for a version mismatch, a
+# truncated blob, or trailing bytes -- all of which a caller treats as a miss.
+#
+# Round-trip contract (scripts/check/check-hir-codec-roundtrip.shs, and the
+# SIMPLE_HIR_CODEC_ROUNDTRIP=1 self-check in driver_hir_pipeline_lowering):
+#   encode(decode(encode(m))) == encode(m)  byte for byte, and a build made
+#   from decoded modules is byte-identical to one made in process.
+
+use compiler.hir.function_cold_attrs_v1.{cold_has_export_attr_v1}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_types.{SymbolId}  # explicit: glob is not an import-origin for surface projection
+use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirClass, HirField, HirEnum,
+    HirBitfield, HirTrait, HirConst, HirParam}
+use compiler.hir.hir_types.{HirType, HirTypeKind}  # explicit: enum constructors need their declared runtime owner
+use compiler.hir.hir_types.{SymbolTable}  # explicit: class return type for the cycle-128 handle getters
+use compiler.hir.abi_interface.{HirAbiInterfaceEncoderV1, HIR_ABI_INTERFACE_DOMAIN_V1,
+    HirCtorFieldSchemaV1, HirCtorSchemaV1, HirCallableReadinessSchemaV1,
+    HirInterfaceSchemaBundleV1, hir_interface_schema_from_module_v1,
+    hir_interface_schema_encode_v1, hir_interface_schema_decode_v1,
+    hir_abi_interface_has_field_schema_v1}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_codec_key_order.{hc_order_symbol_id_keys_v1}
+use compiler.common.cache.canonical_identity.{canon_str, canon_nat, canon_field,
+    canon_seq, canonical_identity_sort_texts}
+use compiler.frontend.core.flat_pool_codec.{FlatPoolReader,
+    FLAT_POOL_CODEC_VERSION}
+use compiler.hir.hir_codec_support.{HirCodecWriter,
+    HirDecodeLimits, HirDecodeAuditUsage, HirDecodeAuditObserver}
+use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_dec_hir_module}
+use std.common.encoding.utf8.{text_byte_len}
+use std.common.crypto.sha256.{sha256_text}
+use std.env.{env_get}
+use std.nogc_async_mut.sffi.transient.{transient_promote, transient_session_heap_id_v1, transient_array_scope_state_v1}
+
+# v8 uses typed dictionary key order and rejects v7 bucket-order records.
+# v7 rejected v6 records whose integer 3 was serialized as nil (N).
+# The canonical valid-integer grammar and ownership are unchanged.
+# v15: HirFunction gained unsafe_reason/unsafe_caps (declaration-level
+# `@unsafe(...)`); a v14 record lacks both trailing fields.
+# v16/canonical v6 append exact local annotation provenance. Previous frames
+# cannot distinguish inferred from unknown and are rejected by the header.
+# v17/canonical v7 append HirModule.imported_layouts (non-owning imported
+# struct rows, 6bf24744e00; identity only since 2026-11-14, `fields` is always
+# empty). A v16 frame decodes it empty, which raises a
+# spurious W-HIR-INFER-001 on a cache hit, so v16 headers are rejected.
+# v18/canonical v8 append HirExpr.bracket_slice (the bracket-slice marker MIR
+# needs to cut text by code point). A v17 frame would decode it false and
+# silently keep the byte cut on a cache hit, so v17 headers are rejected.
+# v21/canonical v11 combine exact aspect/declaration origins, independent
+# callable parameter metadata, and per-spelling lexical binding versions.
+# Neither predecessor schema has this layout or authority; both must miss.
+# v22/canonical v12 append HirFunction.effect_region (@pure/@nogc/@nonblocking
+# admission); v21 records lack that trailing line per function and must miss.
+# v23/canonical v13 append FunctionAttr.is_must_use and compact default-file
+# Span.file (@ / @@); v22 records lack is_must_use and must miss.
+# v24/canonical v14 append HirExpr.arrow_update (`x->m()` provenance for
+# E-ARROW-UPDATE-MISMATCH); v23 records lack that line and must miss.
+# v25/canonical v15 replace the seven HirFunction cold fields (export, driver
+# manifest, VHDL metadata, contract) with one trailing FunctionColdAttrsV1?
+# record (container plan P8); v24 records must miss.
+# v26/canonical v16 append HirFunction.extern_link_name (body-less @extern
+# alias link symbol, todo 1138); v25 records lack that line and must miss.
+# v27/canonical v17 append FunctionAttr.layout_phase (@layout(phase=...) link
+# order); v26 records lack that field and must miss.
+# v28/canonical v18 preserve implicit_option_binding through cache reads.
+# v29/canonical v19 append HirTypeParam.associated_bindings. Older records lack the binding list.
+pub val HIR_CODEC_VERSION: text = "spl-hircodec-v29-associated-bindings-implicit-option-binding-aspect-owner-decl-intent-params-binding-versions-effect-region-must-use-compact-span-arrow-update-fn-cold-record-extern-link-name-layout-phase"
+pub val HIR_CANONICAL_CODEC_VERSION: text = "spl-hircodec-canonical-v19-associated-bindings-implicit-option-binding-aspect-owner-decl-intent-params-binding-versions-effect-region-must-use-compact-span-arrow-update-fn-cold-record-extern-link-name-layout-phase"
+val HIR_CANONICAL_CODEC_RULES_V1: text =
+    "nil-before-present;i64-signed;symbol-id-signed;text-unsigned-utf8;" +
+    "stable-bottom-up-merge;duplicate-reject;strict-flatpool-text-v1"
+
+fn hir_codec_header() -> text:
+    HIR_CODEC_VERSION + " " + FLAT_POOL_CODEC_VERSION
+
+fn hir_canonical_codec_header() -> text:
+    HIR_CANONICAL_CODEC_VERSION + " " + FLAT_POOL_CODEC_VERSION
+
+fn hir_canonical_codec_rules_identity_v1() -> text:
+    sha256_text(HIR_CANONICAL_CODEC_RULES_V1)
+
+fn hir_canonical_codec_identity_v1() -> text:
+    val header = hir_canonical_codec_header()
+    val rules = hir_canonical_codec_rules_identity_v1()
+    # Canonical identity preimage encoding is:
+    #   domain || decimal-UTF8-byte-length || ":" || header ||
+    #   decimal-UTF8-byte-length || ":" || SHA256(rules)
+    # Length framing keeps the two descriptor-bound components unambiguous
+    # without adding or repurposing a PortableBodyDescriptorV1 field.
+    sha256_text("hir-canonical-codec-identity-v1" +
+        text_byte_len(header).to_text() + ":" + header +
+        text_byte_len(rules).to_text() + ":" + rules)
+
+fn hir_canonical_codec_generated_available_v1() -> bool:
+    # The generator owns generated/hir_codec.spl. Keep canonical entry points
+    # closed until an admitted self-hosted runtime regenerates that artifact and
+    # an independent lane freezes/reviews its real-HIR golden bytes.
+    false
+
+# Test-only count of complete-body encodes. Production compiler workers must
+# not mutate a process-global hot-path diagnostic. Specs explicitly enable
+# this counter around one single-owner registration.
+var _hir_module_encode_calls: i64 = 0
+
+fn hir_module_encode_calls() -> i64:
+    if (env_get("SIMPLE_HIR_ENCODE_COUNT_DIAGNOSTIC") ?? "") == "1":
+        _hir_module_encode_calls
+    else:
+        0
+
+# "" when the module carries a payload the codec refuses (see
+# hir_codec_support.spl); `hir_module_encode_reason` names it.
+fn hir_module_encode(module: HirModule) -> text:
+    if (env_get("SIMPLE_HIR_ENCODE_COUNT_DIAGNOSTIC") ?? "") == "1":
+        _hir_module_encode_calls = _hir_module_encode_calls + 1
+    if module.representation_declarations.len() > 0:
+        return ""
+    var w = HirCodecWriter.create()
+    hc_enc_hir_module(w, module)
+    if not w.ok:
+        return ""
+    hir_codec_header() + "\n" + w.finish()
+
+# Canonical portable bytes use the separate canonical header and typed frozen
+# dictionary ordering. The generated encoder sorts a key snapshot when this
+# writer mode is selected; it does not mutate the source dictionaries.
+fn hir_module_encode_canonical(
+    module: HirModule,
+) -> Result<text, HirDecodeError>:
+    if not hir_canonical_codec_generated_available_v1():
+        return Err(HirDecodeError.Unavailable(
+            "canonical_codec_generator_stale"))
+    var w = HirCodecWriter.create_canonical()
+    hc_enc_hir_module(w, module)
+    if not w.ok:
+        if w.failure_kind == "bounds":
+            return Err(HirDecodeError.BoundsExceeded(w.unsupported))
+        return Err(HirDecodeError.Malformed("canonical_encode_refused"))
+    val encoded = w.finish_with_header(hir_canonical_codec_header())
+    if not w.ok:
+        if w.failure_kind == "bounds":
+            return Err(HirDecodeError.BoundsExceeded(w.unsupported))
+        return Err(HirDecodeError.Malformed("canonical_encode_refused"))
+    Ok(encoded)
+
+fn hir_module_encode_reason(module: HirModule) -> text:
+    if module.representation_declarations.len() > 0:
+        return "E-MC-REP-004: representation metadata transport is unsupported"
+    var w = HirCodecWriter.create()
+    hc_enc_hir_module(w, module)
+    if w.ok:
+        return ""
+    w.unsupported
+
+# Cycle-114: scalar extraction in the proven pool. Every 50.mir host's
+# HirFunction by-value param copy draws corrupted (cycles 106-114 ledger:
+# prescan_module_struct_names, prescan_one_function_v1, prescan_one_extracted_v1
+# all faulted on param-spill field reads); the codec unit's by-value param
+# copies draw clean (hir_module_has_rt_hal receives a full HirModule, 10/10).
+# The element crosses into THIS unit once; the nine scalars/small composites
+# return in one tuple (the hir_module_decode precedent: large composite
+# returns from this unit draw clean).
+# Cycle-138: dict-INDEX probe -- the prior proven access pattern (guard-first
+# functions[key] read), in the codec pool, WITHOUT .values(). The cycle-137
+# verdict reinstated the read-path as the suspect: the .values()-chain probe
+# faulted on p2_add's functions dict while the prior dict-index reads of the
+# same dict succeeded. This probe discriminates rt_dict_values as the bug.
+# Cycle-141: dict+key variant. The by-value module ARGUMENT copy at the
+# probe's call site (a big host) corrupts the nested handles (the
+# cycle-91/102/115 arg-copy class) -- passing the MODULE across was the
+# cycle-140 probe's own corruptor. The dict HANDLE + a text key are the safe
+# transports; every read happens here, in the codec pool.
+fn hir_module_first_fn_name_in_v1(modules: Dict<text, HirModule>, key: text) -> text:
+    if not modules.has(key):
+        return ""
+    hir_module_first_fn_name_p_v1(modules[key])
+
+# Cycle-142 last-resort probe: the GENERATED CODEC's exact walk --
+# hc_order_symbol_id_keys_v1 over the keys, then guard-first bracket. The
+# order helper rebuilds/canonicalizes aggregate keys, which may restore
+# bracket hash identity where raw keys() elements fail (cycles 97-141).
+# Dict+key args (the cycle-141 safe transports); all reads in this pool.
+fn hir_module_first_fn_name_ordered_in_v1(modules: Dict<text, HirModule>, key: text) -> text:
+    if not modules.has(key):
+        return ""
+    hir_module_first_fn_name_p_v1(modules[key])
+
+# Cycle-143 crown-jewel diagnostic: encode the module INSIDE this pool
+# (dict+key safe transports; the module bind and the generated encoder's
+# functions walk all happen here). If the encode produces bytes, the dict is
+# readable by the generated walk and the defect is localized to non-generated
+# Simple-level reads; if it faults, the dict is broken at the runtime level
+# (decoder/promote) -- the handoff's decisive datum.
+fn hir_module_blob_in_v1(modules: Dict<text, HirModule>, key: text) -> text:
+    if not modules.has(key):
+        return ""
+    hir_module_encode(modules[key])
+
+# Cycle-147: the FULL in-pool chain -- blob (encode) -> decode -> unwrap ->
+# while+index walk, ALL inside this small function. Every prior probe either
+# bound/arg-copied the module in a BIG host (the receipt's call site) or
+# skipped a hop; encode's only observed success used exactly this shape:
+# expression evaluation at the call site, value copy in a SMALL callee.
+fn hir_module_first_fn_name_via_decode_v1(modules: Dict<text, HirModule>, key: text) -> text:
+    if not modules.has(key):
+        return ""
+    val decoded_again: HirModule = hir_module_decode(hir_module_blob_in_v1(modules, key)).unwrap()
+    hir_module_first_fn_name_wi_v1(decoded_again)
+
+# Cycle-146 micro-test: while+index walk with ks[i] straight into the
+# bracket -- no key bind (fails, cycles 97-141), no for-in (suspected silent
+# zero-iteration, the cycle-95 class -- every empty probe fell through the
+# loop). If THIS prints a name, the for-in draws zero-iterate and this is
+# the shape for all getters.
+fn hir_module_first_fn_name_wi_v1(module: HirModule) -> text:
+    val ks = module.functions.keys()
+    var wi: i64 = 0
+    while wi < ks.len():
+        if module.functions[ks[wi]] == nil:
+            wi = wi + 1
+            continue
+        return module.functions[ks[wi]].name
+    return ""
+
+# Cycle-144 endgame shape: the module is used ONLY as a parameter -- never
+# bound from a dict read. The cycle-144 encode probe (hir_module_blob_in_v1,
+# enc_len=3808) proved the generated walk + param copies sound in this pool
+# while every bind-based read returned empty: encode receives its module by
+# parameter, and that is the one access class that works.
+fn hir_module_first_fn_name_p_v1(module: HirModule) -> text:
+    val ks = module.functions.keys()
+    for raw_k in ks:
+        if module.functions[raw_k] == nil:
+            continue
+        return module.functions[raw_k].name
+    return ""
+
+fn hir_module_first_fn_name_v1(module: HirModule) -> text:
+    # Cycle-139: the prior EXACT shape -- materialized keys + for-in element
+    # used DIRECTLY in the bracket. The annotated key bind (`val k: SymbolId
+    # = ks[0]`, the cycle-138 form) loses aggregate-key identity: the
+    # cycle-139 hir-final-idx verdict printed first_fn_name EMPTY -- the nil
+    # guard fired on the dict's own key. No named key bind anywhere.
+    val ks = module.functions.keys()
+    for raw_k in ks:
+        if module.functions[raw_k] == nil:
+            continue
+        return module.functions[raw_k].name
+    return ""
+
+# Cycle-138: dict-index variant of the scalar extraction. The .values()-array
+# transport draws corrupted for Dict<SymbolId, HirFunction> (the cycle-132-136
+# probe faulted on it while the prior guard-first dict-index reads of the same
+# dict succeeded -- verdict case (a): rt_dict_values on aggregate-keyed dicts
+# is the defect, bug record alongside). This walks keys()[position] with the
+# guard-first double access -- the exact pattern the prior collect lane proved.
+fn hir_fn_scalars_at_key_v1(functions: Dict<SymbolId, HirFunction>, position: i64) -> (SymbolId, text, bool, bool, bool, bool, FunctionAttr, HirType, [HirParam]):
+    # Cycle-139: same shape as hir_module_first_fn_name_v1 -- the for-in
+    # element goes STRAIGHT into the bracket (no `val k` bind; the annotated
+    # bind loses aggregate-key identity and the guard silently nil-skips,
+    # the cycle-139 verdict).
+    val ks = functions.keys()
+    var seen: i64 = 0
+    for raw_k in ks:
+        if seen == position:
+            if functions[raw_k] == nil:
+                return (SymbolId(id: 0), "", false, false, false, false, FunctionAttr.default(),
+                HirType(kind: HirTypeKind.Error, span: Span.empty()), [])
+            return (functions[raw_k].symbol, functions[raw_k].name, functions[raw_k].is_extern,
+                functions[raw_k].is_method, functions[raw_k].is_static, cold_has_export_attr_v1(functions[raw_k].cold),
+                functions[raw_k].func_attr, functions[raw_k].return_type, functions[raw_k].params)
+        seen = seen + 1
+    (SymbolId(id: 0), "", false, false, false, false, FunctionAttr.default(),
+        HirType(kind: HirTypeKind.Error, span: Span.empty()), [])
+
+# Cycle-144: param-only function-count getter (pair of the scalar getter).
+fn hir_module_functions_count_p_v1(module: HirModule) -> i64:
+    module.functions.len()
+
+fn hir_module_functions_count_in_v1(modules: Dict<text, HirModule>, module_key: text) -> i64:
+    if not modules.has(module_key):
+        return 0
+    hir_module_functions_count_p_v1(modules[module_key])
+
+# Cycle-144: param-only scalar extraction. Same endgame shape as
+# hir_module_first_fn_name_p_v1: the module arrives as a PARAMETER (the
+# encode-proven class); the per-function walk uses the ordered keys +
+# guard-first bracket with the for-in element straight into the bracket.
+# Callers pass (modules, module_key, position) -- no module ever bound.
+fn hir_fn_scalars_p_v1(module: HirModule, position: i64) -> (SymbolId, text, bool, bool, bool, bool, FunctionAttr, HirType, [HirParam]):
+    val ks = hc_order_symbol_id_keys_v1(module.functions.keys())
+    var seen: i64 = 0
+    for raw_k in ks:
+        if seen == position:
+            if module.functions[raw_k] == nil:
+                return (SymbolId(id: 0), "", false, false, false, false, FunctionAttr.default(),
+                    HirType(kind: HirTypeKind.Error, span: Span.empty()), [])
+            return (module.functions[raw_k].symbol, module.functions[raw_k].name,
+                module.functions[raw_k].is_extern, module.functions[raw_k].is_method,
+                module.functions[raw_k].is_static, cold_has_export_attr_v1(module.functions[raw_k].cold),
+                module.functions[raw_k].func_attr, module.functions[raw_k].return_type,
+                module.functions[raw_k].params)
+        seen = seen + 1
+    (SymbolId(id: 0), "", false, false, false, false, FunctionAttr.default(),
+        HirType(kind: HirTypeKind.Error, span: Span.empty()), [])
+
+fn hir_fn_scalars_in_v1(modules: Dict<text, HirModule>, module_key: text, position: i64) -> (SymbolId, text, bool, bool, bool, bool, FunctionAttr, HirType, [HirParam]):
+    if not modules.has(module_key):
+        return (SymbolId(id: 0), "", false, false, false, false, FunctionAttr.default(),
+            HirType(kind: HirTypeKind.Error, span: Span.empty()), [])
+    hir_fn_scalars_p_v1(modules[module_key], position)
+
+# Invocation-local prescan inventory. Keep the original SymbolId elements:
+# rebuilding keys from their numeric ids loses native dictionary identity.
+# The caller owns this array only until the module's read-only prescan ends.
+fn hir_module_function_keys_p_v1(module: HirModule) -> [SymbolId]:
+    hc_order_symbol_id_keys_v1(module.functions.keys())
+
+fn hir_module_function_keys_in_v1(modules: Dict<text, HirModule>, module_key: text) -> [SymbolId]:
+    if not modules.has(module_key):
+        return []
+    hir_module_function_keys_p_v1(modules[module_key])
+
+# Parameter-only extraction retains the ten-field scalar bridge (with extern_link_name).
+# No module/function/key aggregate bind, key reconstruction, or array clone.
+fn hir_fn_scalars_with_keys_p_v1(module: HirModule, keys: [SymbolId], position: i64) -> (SymbolId, text, bool, bool, bool, bool, FunctionAttr, HirType, [HirParam], text):
+    if position < 0 or position >= keys.len():
+        return (SymbolId(id: 0), "", false, false, false, false, FunctionAttr.default(),
+            HirType(kind: HirTypeKind.Error, span: Span.empty()), [], "")
+    if module.functions[keys[position]] == nil:
+        return (SymbolId(id: 0), "", false, false, false, false, FunctionAttr.default(),
+            HirType(kind: HirTypeKind.Error, span: Span.empty()), [], "")
+    (module.functions[keys[position]].symbol, module.functions[keys[position]].name,
+        module.functions[keys[position]].is_extern, module.functions[keys[position]].is_method,
+        module.functions[keys[position]].is_static, cold_has_export_attr_v1(module.functions[keys[position]].cold),
+        module.functions[keys[position]].func_attr, module.functions[keys[position]].return_type,
+        module.functions[keys[position]].params, module.functions[keys[position]].extern_link_name)
+
+fn hir_fn_scalars_with_keys_in_v1(modules: Dict<text, HirModule>, module_key: text, keys: [SymbolId], position: i64) -> (SymbolId, text, bool, bool, bool, bool, FunctionAttr, HirType, [HirParam], text):
+    if not modules.has(module_key):
+        return (SymbolId(id: 0), "", false, false, false, false, FunctionAttr.default(),
+            HirType(kind: HirTypeKind.Error, span: Span.empty()), [], "")
+    hir_fn_scalars_with_keys_p_v1(modules[module_key], keys, position)
+
+# Cycle-128: per-field module-handle getters. The MIR prescan feeder used to
+# marshal five field-expression reads off one array element at a single big
+# call site (the cycle-111 marshalling class: the reads succeed individually
+# -- the mir-feed receipts prove it -- but five at one call site corrupt).
+# Each getter takes the ARRAY HANDLE plus a scalar index (the only argument
+# transports that never corrupt) and does the expression read HERE, in the
+# proven pool, returning one reference-typed handle or scalar.
+fn hir_module_structs_at_v1(values: [HirModule], index: i64) -> Dict<SymbolId, HirStruct>:
+    values[index].structs
+
+fn hir_module_classes_at_v1(values: [HirModule], index: i64) -> Dict<SymbolId, HirClass>:
+    values[index].classes
+
+fn hir_module_functions_at_v1(values: [HirModule], index: i64) -> Dict<SymbolId, HirFunction>:
+    values[index].functions
+
+fn hir_module_name_at_v1(values: [HirModule], index: i64) -> text:
+    values[index].name
+
+fn hir_module_symbols_at_v1(values: [HirModule], index: i64) -> SymbolTable:
+    values[index].symbols
+
+# Cycle-115: index-based variant. The by-value HirFunction ARGUMENT copy at
+# 50.mir call sites also draws corrupted (the cycle-115 shim faulted on the
+# untagged param pointer inside this function), so the element never crosses
+# a boundary as a struct: the caller passes the ARRAY HANDLE (reference copy)
+# and a scalar index; the element bind and field reads happen ONLY here, in
+# the codec pool (the codec_abi helper precedent: named binds of extracted
+# HirFunctions draw clean in this unit).
+fn hir_fn_scalars_at_v1(values: [HirFunction], index: i64) -> (SymbolId, text, bool, bool, bool, bool, FunctionAttr, HirType, [HirParam]):
+    # Cycle-116: NO named bind -- the array-index bind of a HirFunction drew
+    # corrupted even here (the cycle-116 shim faulted reading the bind's
+    # fields). Pure expression reads, one rt_array_get per field source, the
+    # hir_module_has_rt_hal shape extended: no bind, no copy, no spill.
+    (values[index].symbol, values[index].name, values[index].is_extern,
+     values[index].is_method, values[index].is_static, cold_has_export_attr_v1(values[index].cold),
+     values[index].func_attr, values[index].return_type, values[index].params)
+
+# Cycle-82: scalar HAL fact for the rt-criticality early-exit predicate.
+# Every non-codec lane's Dict value reads of HirFunction arrive erased (the
+# cycle-82 shim faulted inside driver_dict_has_rt_hal at the +120 field load
+# on rt_index_get's result); only this unit's context -- the generated
+# codec's -- demonstrably walks module.functions values on every encode
+# (hc_enc_hir_module reads node.functions[dk3] directly). Same read pattern,
+# same unit family, so this is the one lane that can extract the fact.
+fn hir_module_has_rt_hal(module: HirModule) -> bool:
+    val ks: [SymbolId] = module.functions.keys()
+    for dk in ks:
+        # Nullable-value guard, same shape as hc_enc_hir_module's dict walk.
+        if module.functions[dk] == nil:
+            continue
+        if module.functions[dk].func_attr.is_rt_hal:
+            return true
+    false
+
+# Cycle-83: cold-HIR receipt lane host. The shard-stage2 codegen for
+# hir_abi_interface_parts_v1's declaration-dict walks is defective (shim
+# fault at the +80 type-tag load right after the functions-dict element
+# copy). Cycle-84 disproved unit-hosting for the MONOLITHIC body (the
+# relocated copy compiled to a byte-identical defective draw), so the walk
+# is split into per-dict helpers below, each in the hir_module_has_rt_hal
+# shape (materialized keys array, nil guard, single annotated rebind) -- the
+# only extraction shape with a proven-clean draw. Output stays byte-identical
+# to the abi_interface original; keep the two in sync.
+fn hir_codec_abi_interface_parts_v1(module: HirModule) -> Result<[text], text>:
+    # ABI signature identity carries no representation exemption. Full typed
+    # body transport remains refused by hir_module_encode, independently.
+    var encoder = HirAbiInterfaceEncoderV1.new(module)
+    var parts: [text] = [canon_field("module", canon_str(module.name))]
+    var exports: [text] = []
+    for name in module.exports:
+        exports.push(canon_str(name))
+    parts.push(canon_field("exports", canon_seq(canonical_identity_sort_texts(exports))))
+    match codec_abi_function_parts_v1(encoder, module):
+        case Err(reason): return Err(reason)
+        case Ok(rows):
+            for row in rows:
+                parts.push(row)
+    match codec_abi_struct_parts_v1(encoder, module):
+        case Err(reason): return Err(reason)
+        case Ok(rows):
+            for row in rows:
+                parts.push(row)
+    match codec_abi_class_parts_v1(encoder, module):
+        case Err(reason): return Err(reason)
+        case Ok(rows):
+            for row in rows:
+                parts.push(row)
+    match codec_abi_enum_parts_v1(encoder, module):
+        case Err(reason): return Err(reason)
+        case Ok(rows):
+            for row in rows:
+                parts.push(row)
+    match codec_abi_bitfield_parts_v1(encoder, module):
+        case Err(reason): return Err(reason)
+        case Ok(rows):
+            for row in rows:
+                parts.push(row)
+    match codec_abi_trait_parts_v1(encoder, module):
+        case Err(reason): return Err(reason)
+        case Ok(rows):
+            for row in rows:
+                parts.push(row)
+    match codec_abi_constant_parts_v1(encoder, module):
+        case Err(reason): return Err(reason)
+        case Ok(rows):
+            for row in rows:
+                parts.push(row)
+    if encoder.error != "":
+        return Err(encoder.error)
+    Ok(parts)
+
+# Per-dict walkers in the proven extraction shape. Each reads only
+# small-composite fields off the rebind; large composites pass to the
+# encoder methods by value only for PUBLIC items.
+fn codec_abi_function_parts_v1(encoder: HirAbiInterfaceEncoderV1, module: HirModule) -> Result<[text], text>:
+    var parts: [text] = []
+    val ks: [SymbolId] = module.functions.keys()
+    for dk in ks:
+        if module.functions[dk] == nil:
+            continue
+        val function: HirFunction = module.functions[dk]
+        if function.is_public:
+            parts.push(encoder.function_identity(function))
+            if encoder.error != "":
+                return Err(encoder.error + ":declaration=function:" + function.name)
+    Ok(parts)
+
+fn codec_abi_struct_parts_v1(encoder: HirAbiInterfaceEncoderV1, module: HirModule) -> Result<[text], text>:
+    var parts: [text] = []
+    val ks: [SymbolId] = module.structs.keys()
+    for dk in ks:
+        if module.structs[dk] == nil:
+            continue
+        val struct_: HirStruct = module.structs[dk]
+        if struct_.is_public:
+            parts.push(encoder.record_identity("struct", struct_.name,
+                struct_.type_params, struct_.fields, struct_.has_layout_attr,
+                struct_.layout_attr))
+            if encoder.error != "":
+                return Err(encoder.error + ":declaration=struct:" + struct_.name)
+    Ok(parts)
+
+fn codec_abi_class_parts_v1(encoder: HirAbiInterfaceEncoderV1, module: HirModule) -> Result<[text], text>:
+    var parts: [text] = []
+    val ks: [SymbolId] = module.classes.keys()
+    for dk in ks:
+        if module.classes[dk] == nil:
+            continue
+        val class_: HirClass = module.classes[dk]
+        if class_.is_public:
+            parts.push(encoder.record_identity("class", class_.name,
+                class_.type_params, class_.fields, class_.has_layout_attr,
+                class_.layout_attr))
+            if encoder.error != "":
+                return Err(encoder.error + ":declaration=class:" + class_.name)
+    Ok(parts)
+
+fn codec_abi_enum_parts_v1(encoder: HirAbiInterfaceEncoderV1, module: HirModule) -> Result<[text], text>:
+    var parts: [text] = []
+    val ks: [SymbolId] = module.enums.keys()
+    for dk in ks:
+        if module.enums[dk] == nil:
+            continue
+        val enum_: HirEnum = module.enums[dk]
+        if enum_.is_public:
+            parts.push(encoder.enum_identity(enum_))
+            if encoder.error != "":
+                return Err(encoder.error + ":declaration=enum:" + enum_.name)
+    Ok(parts)
+
+fn codec_abi_bitfield_parts_v1(encoder: HirAbiInterfaceEncoderV1, module: HirModule) -> Result<[text], text>:
+    var parts: [text] = []
+    val ks: [SymbolId] = module.bitfields.keys()
+    for dk in ks:
+        if module.bitfields[dk] == nil:
+            continue
+        val bitfield: HirBitfield = module.bitfields[dk]
+        if bitfield.is_public:
+            parts.push(encoder.bitfield_identity(bitfield))
+            if encoder.error != "":
+                return Err(encoder.error + ":declaration=bitfield:" + bitfield.name)
+    Ok(parts)
+
+fn codec_abi_trait_parts_v1(encoder: HirAbiInterfaceEncoderV1, module: HirModule) -> Result<[text], text>:
+    var parts: [text] = []
+    val ks: [SymbolId] = module.traits.keys()
+    for dk in ks:
+        if module.traits[dk] == nil:
+            continue
+        val trait_: HirTrait = module.traits[dk]
+        if trait_.is_public:
+            parts.push(encoder.trait_identity(trait_))
+            if encoder.error != "":
+                return Err(encoder.error + ":declaration=trait:" + trait_.name)
+    Ok(parts)
+
+fn codec_abi_constant_parts_v1(encoder: HirAbiInterfaceEncoderV1, module: HirModule) -> Result<[text], text>:
+    var parts: [text] = []
+    val ks: [SymbolId] = module.constants.keys()
+    for dk in ks:
+        if module.constants[dk] == nil:
+            continue
+        val constant: HirConst = module.constants[dk]
+        if constant.is_public:
+            parts.push(canon_field("constant", canon_seq([
+                canon_field("name", canon_str(constant.name)),
+                canon_field("type", encoder.type_identity(constant.type_)),
+                canon_field("mutable", canon_nat(if constant.is_mutable: 1 else: 0)),
+                canon_field("volatile", canon_nat(if constant.is_volatile: 1 else: 0)),
+                canon_field("fixed-address", canon_str(if constant.has_fixed_address: constant.fixed_address.to_text() else: "none"))
+            ])))
+            if encoder.error != "":
+                return Err(encoder.error + ":declaration=constant:" + constant.name)
+    Ok(parts)
+
+fn hir_codec_abi_interface_encoded_v1(module: HirModule) -> Result<text, text>:
+    match hir_codec_abi_interface_parts_v1(module):
+        case Err(reason): Err(reason)
+        case Ok(parts):
+            var encoded: [text] = []
+            for part in canonical_identity_sort_texts(parts):
+                encoded.push(canon_str(part))
+            Ok(canon_field(HIR_ABI_INTERFACE_DOMAIN_V1, canon_seq(encoded)))
+
+# Decoded-HIR text sharing (2026-11-13). Every text field the generated decoder
+# reads is the reader's own line string (flat_pool_unescape returns plain text
+# unchanged), so a blob that names its source path at every Span.file and an
+# imported module at every defining_module decoded to one heap string PER
+# OCCURRENCE, all promoted with the HIR root and resident for the whole build.
+# Measured on the 329-module src/app/lint/main.spl closure: 1.9M decoded text
+# lines, 1.5M of them repeats within their own module. Same stage2 build, warm
+# cache, SIMPLE_HIR_DECODE_INTERN=0 vs 1: HIR-phase RSS growth 1329 -> 1015 MB,
+# HIR wall unchanged, memstat object byte-identical. Repeats now point at the module's first
+# occurrence before decoding. Texts are immutable values, so the decoded
+# module is value-identical (re-encode is byte-identical) and the duplicate
+# line strings die with the caller's decode scope. Lines shorter than three
+# bytes ("0", "1", "N", "\N") are never shared: they are scalars or sentinels.
+# SIMPLE_HIR_DECODE_INTERN=0 keeps the per-line strings (A/B measurement switch).
+var _hir_decode_interned_texts: i64 = 0
+
+fn hir_decode_intern_enabled() -> bool:
+    (env_get("SIMPLE_HIR_DECODE_INTERN") ?? "") != "0"
+
+# Process-lifetime count of decoded text lines that reused an earlier line.
+fn hir_decode_interned_texts() -> i64:
+    _hir_decode_interned_texts
+
+# Cross-entry sharing (2026-12-08). The per-module sharing above still left one
+# string per distinct text PER ENTRY, and every importer's entry repeats the
+# same module names, snapshot paths and declaration keys. On the 1,896-module
+# full-CLI closure a MIR shard worker kept ~0.55 MiB of decoded text per
+# cache-hit module, ~85 % of it equal to a text an earlier entry already held.
+# hir_cache_load (driver_hir_cache.spl), the one loader that owns its decode
+# scope, arms a process-wide table before that scope: a decoded line equal to
+# a text an earlier COMMITTED load kept points at that string; after the hit
+# is promoted, the lines first seen by this load are promoted and join the
+# table. So the table only ever holds strings that outlive the decode scope.
+# Texts are immutable values: the decoded module is value-identical and
+# re-encodes byte-for-byte.
+# - Lines shorter than HIR_DECODE_SHARE_MIN_BYTES_V1 stay per entry (scalars,
+#   sentinels and short names: little to gain, more table rows).
+# - Refused inside a scope (a HIR shard transaction or another owner's scope).
+# - Tied to the build session heap (on by default, SIMPLE_BUILD_SESSION): with
+#   a live session the table, its promoted strings and the decoded modules
+#   that point at them are all session-owned and die together at session end.
+#   The table is dropped and recreated whenever the session id differs from
+#   the one it was built under, so it never answers with a string a previous
+#   session freed, nor fills a session's table with persistent strings.
+# - A rejected decode commits nothing; its lines die with the scope.
+# - Cost: every distinct long line the loads see stays resident once, used or
+#   not (46.8 MiB with headers over all 1,895 full-CLI entries, measured).
+# SIMPLE_HIR_DECODE_SHARE=0 turns it off (A/B switch), read once.
+
+val HIR_DECODE_SHARE_MIN_BYTES_V1: i64 = 12
+var _hir_decode_share_ready: bool = false
+var _hir_decode_share_on: bool = false
+var _hir_decode_share_armed: bool = false
+var _hir_decode_share_session: u32 = 0u32
+var _hir_decode_shared_texts: Dict<text, text> = {}
+var _hir_decode_share_idle: [text] = []
+var _hir_decode_share_pending: [text] = []
+var _hir_decode_shared_hits: i64 = 0
+# Row count kept as a scalar: the summary line may print after the session
+# that owned the table ended, so nothing outside arm and commit touches the dict.
+var _hir_decode_shared_count: i64 = 0
+
+# Process-lifetime count of decoded lines that reused a text from an earlier entry.
+fn hir_decode_shared_hits_v1() -> i64:
+    _hir_decode_shared_hits
+
+fn hir_decode_shared_texts_count_v1() -> i64:
+    _hir_decode_shared_count
+
+# Arm sharing for the next decode. Call at scope state 0, right before opening
+# the decode scope the caller owns: a (re)created table and idle list belong to
+# the current session, or are persistent without one. False when refused.
+fn hir_decode_share_arm_v1() -> bool:
+    if transient_array_scope_state_v1() != 0:
+        return false
+    val session = transient_session_heap_id_v1()
+    if not _hir_decode_share_ready or session != _hir_decode_share_session:
+        if not _hir_decode_share_ready:
+            _hir_decode_share_on = (env_get("SIMPLE_HIR_DECODE_SHARE") ?? "") != "0"
+        _hir_decode_share_ready = true
+        _hir_decode_share_session = session
+        _hir_decode_shared_texts = {}
+        _hir_decode_shared_count = 0
+        _hir_decode_share_idle = []
+        _hir_decode_share_pending = _hir_decode_share_idle
+    _hir_decode_share_armed = _hir_decode_share_on
+    _hir_decode_share_armed
+
+# Close the armed decode. Call after the caller paused its decode scope (and
+# promoted a hit) and before it ends the scope, on every path. `hit` commits
+# this load's new lines; otherwise they die with the scope. Leaves the pending
+# list pointing at the idle list made at arm time, never at a scope-owned one. False
+# only when a line refused promotion (it is then left out of the table).
+fn hir_decode_share_commit_v1(hit: bool) -> bool:
+    if not _hir_decode_share_armed:
+        return true
+    var ok = true
+    if hit:
+        for line in _hir_decode_share_pending:
+            if not _hir_decode_shared_texts.contains_key(line):
+                if transient_promote(line):
+                    _hir_decode_shared_texts[line] = line
+                    _hir_decode_shared_count = _hir_decode_shared_count + 1
+                else:
+                    ok = false
+    _hir_decode_share_pending = _hir_decode_share_idle
+    _hir_decode_share_armed = false
+    ok
+
+fn hir_decode_intern_lines(lines: [text]) -> [text]:
+    var canon: Dict<text, text> = {}
+    var out: [text] = []
+    var shared: i64 = 0
+    var cross: i64 = 0
+    var pending: [text] = []
+    val share = _hir_decode_share_armed
+    for line in lines:
+        if line.byte_len() < 3:
+            out.push(line)
+        elif canon.contains_key(line):
+            out.push(canon[line])
+            shared = shared + 1
+        elif share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1 and _hir_decode_shared_texts.contains_key(line):
+            val kept: text = _hir_decode_shared_texts[line]
+            canon[line] = kept
+            out.push(kept)
+            cross = cross + 1
+        else:
+            canon[line] = line
+            out.push(line)
+            if share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1:
+                pending.push(line)
+    _hir_decode_interned_texts = _hir_decode_interned_texts + shared
+    _hir_decode_shared_hits = _hir_decode_shared_hits + cross
+    if share:
+        _hir_decode_share_pending = pending
+    out
+
+var _hir_decode_line_splits_v1: i64 = 0
+
+# reason: diagnostic counter for whole-blob line splits in hir_module_decode
+@allow(primitive_api)
+pub fn hir_decode_line_splits_v1() -> i64:
+    _hir_decode_line_splits_v1
+
+fn hir_decode_intern_lines_from_v1(lines: [text], start_pos: i64) -> [text]:
+    var canon: Dict<text, text> = {}
+    var out = lines
+    var shared: i64 = 0
+    var cross: i64 = 0
+    var pending: [text] = []
+    val share = _hir_decode_share_armed
+    var idx: i64 = start_pos
+    val n = out.len()
+    while idx < n:
+        val line = out[idx]
+        if line.byte_len() < 3:
+            idx = idx + 1
+            continue
+        if canon.contains_key(line):
+            out[idx] = canon[line]
+            shared = shared + 1
+        elif share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1 and _hir_decode_shared_texts.contains_key(line):
+            val kept: text = _hir_decode_shared_texts[line]
+            canon[line] = kept
+            out[idx] = kept
+            cross = cross + 1
+        else:
+            canon[line] = line
+            if share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1:
+                pending.push(line)
+        idx = idx + 1
+    _hir_decode_interned_texts = _hir_decode_interned_texts + shared
+    _hir_decode_shared_hits = _hir_decode_shared_hits + cross
+    if share:
+        _hir_decode_share_pending = pending
+    out
+
+# reason: pre-split envelope line array and body start cursor for zero-resplit HIR decode
+@allow(primitive_api)
+pub fn hir_module_decode_lines_v1(lines: [text], start_pos: i64) -> HirModule?:
+    if start_pos < 0 or start_pos >= lines.len():
+        return None
+    if lines[start_pos] != hir_codec_header():
+        return None
+    var r = FlatPoolReader(lines: lines, pos: start_pos + 1, ok: true,
+        bounded: false, canonical: false, failure_kind: "", failure_detail: "",
+        max_allocation_bytes: 0, max_nodes: 0, max_depth: 0,
+        max_work_units: 0, live_reserved_bytes: 0, entered_nodes: 0,
+        current_depth: 0, maximum_depth: 0, charged_work_units: 0,
+        audit_events: 0)
+    if hir_decode_intern_enabled():
+        r.lines = hir_decode_intern_lines_from_v1(r.lines, start_pos + 1)
+    val module = hc_dec_hir_module(r)
+    if module.representation_declarations.len() > 0:
+        return None
+    if not r.ok:
+        return None
+    if r.pos != r.lines.len() - 1 or r.lines[r.pos] != "":
+        return None
+    Some(module)
+
+fn hir_module_decode(blob: text) -> HirModule?:
+    # Preserve the trusted legacy contract and its constructor exactly. The
+    # portable verifier below is the only path that selects strict bounds.
+    if blob == "":
+        return None
+    val nl = blob.index_of("\n")
+    if nl < 0:
+        return None
+    if blob.substring(0, nl) != hir_codec_header():
+        return None
+    _hir_decode_line_splits_v1 = _hir_decode_line_splits_v1 + 1
+    var r = FlatPoolReader.new(blob.substring(nl + 1, blob.byte_len()))
+    if hir_decode_intern_enabled():
+        r.lines = hir_decode_intern_lines(r.lines)
+    val module = hc_dec_hir_module(r)
+    if module.representation_declarations.len() > 0:
+        return None
+    if not r.ok:
+        return None
+    if r.pos != r.lines.len() - 1 or r.lines[r.pos] != "":
+        return None
+    Some(module)
+
+# Why hir_module_decode returned nil, for the store self-check diagnostic. Same
+# steps and order as hir_module_decode; "" when it would decode. The reader
+# failure names its kind, detail, cursor line and the token at the cursor, so a
+# `reason=decode` refusal can be traced to one field from the log alone.
+fn hir_module_decode_reason(blob: text) -> text:
+    if blob == "":
+        return "empty"
+    val nl = blob.index_of("\n")
+    if nl < 0:
+        return "no_header_line"
+    val header = blob.substring(0, nl)
+    if header != hir_codec_header():
+        return "header_mismatch len={header.len()}"
+    var r = FlatPoolReader.new(blob.substring(nl + 1, blob.byte_len()))
+    val module = hc_dec_hir_module(r)
+    val raw_at = if r.pos > 0 and r.pos <= r.lines.len(): r.lines[r.pos - 1] else: ""
+    val at = if raw_at.len() > 48: raw_at.substring(0, 48) else: raw_at
+    if module.representation_declarations.len() > 0:
+        return "representation_declarations={module.representation_declarations.len()}"
+    if not r.ok:
+        return "reader kind={r.failure_kind} detail={r.failure_detail} line={r.pos}/{r.lines.len()} token={at}"
+    if r.pos != r.lines.len() - 1:
+        return "trailing line={r.pos}/{r.lines.len()} token={at}"
+    if r.lines[r.pos] != "":
+        return "unterminated line={r.pos}"
+    ""
+
+# Cache admission is stricter than the raw codec decoder. A structurally valid
+# but lossy or non-deterministic frame must not become a cache hit or durable
+# shard completion. Callers own the temporary decode/re-encode allocations.
+fn hir_module_decode_stable(blob: text) -> HirModule?:
+    val decoded = hir_module_decode(blob)
+    if decoded.is_none():
+        return None
+    if hir_module_encode(decoded.unwrap()) != blob:
+        return None
+    decoded
+
+pub enum HirDecodeError:
+    Malformed(detail: text)
+    BoundsExceeded(detail: text)
+    Unavailable(detail: text)
+
+fn _decode_error(r: FlatPoolReader) -> HirDecodeError:
+    if r.failure_kind == "bounds":
+        return HirDecodeError.BoundsExceeded(r.failure_detail)
+    HirDecodeError.Malformed(r.failure_detail)
+
+fn _hir_module_decode_bounded_impl(
+    blob: text,
+    limits: HirDecodeLimits,
+    observer: HirDecodeAuditObserver,
+) -> Result<HirModule, HirDecodeError>:
+    if not hir_canonical_codec_generated_available_v1():
+        return Err(HirDecodeError.Unavailable(
+            "canonical_codec_generator_stale"))
+    var r = FlatPoolReader.new_bounded(blob, limits.max_input_bytes,
+        limits.max_allocation_bytes, limits.max_nodes, limits.max_depth,
+        limits.max_work_units)
+    defer observer.capture(r)
+    if not r.ok:
+        return Err(_decode_error(r))
+    val header = r.next()
+    if not r.ok:
+        return Err(_decode_error(r))
+    if header != hir_canonical_codec_header():
+        r.reject_malformed("codec_header")
+        return Err(_decode_error(r))
+    val module = hc_dec_hir_module(r)
+    if module.representation_declarations.len() > 0:
+        r.reject_malformed("E-MC-REP-004: unsupported representation metadata carrier")
+        return Err(_decode_error(r))
+    if not r.ok:
+        return Err(_decode_error(r))
+    # The canonical encoder terminates every line with a newline.  The split
+    # therefore retains one final empty element and no other unread content.
+    if r.pos != r.lines.len() - 1 or r.lines[r.pos] != "":
+        r.reject_malformed("trailing_or_missing_frame")
+        return Err(_decode_error(r))
+    val input_bytes = text_byte_len(blob)
+    val remaining_allocation = limits.max_allocation_bytes - r.live_reserved_bytes
+    val remaining_work = limits.max_work_units - r.charged_work_units
+    var writer = HirCodecWriter.create_canonical_bounded(input_bytes,
+        remaining_allocation, remaining_work)
+    # Registered immediately so every success/refusal path captures the real
+    # partial writer attempt exactly once. The outer reader capture then merges
+    # both logical ledgers independent of defer execution order.
+    defer observer.capture_reencode(writer)
+    hc_enc_hir_module(writer, module)
+    if not writer.ok:
+        if writer.failure_kind == "bounds":
+            r.reject_bounds(writer.unsupported)
+        else:
+            r.reject_malformed("canonical_encode_refused")
+        return Err(_decode_error(r))
+    val canonical = writer.finish_with_header(hir_canonical_codec_header())
+    if not writer.ok:
+        if writer.failure_kind == "bounds":
+            r.reject_bounds(writer.unsupported)
+        else:
+            r.reject_malformed("canonical_encode_refused")
+        return Err(_decode_error(r))
+    if canonical != blob:
+        r.reject_malformed("noncanonical_encoding")
+        return Err(_decode_error(r))
+    Ok(module)
+
+fn hir_module_decode_bounded_audited(
+    blob: text,
+    limits: HirDecodeLimits,
+    observer: HirDecodeAuditObserver,
+) -> Result<HirModule, HirDecodeError>:
+    _hir_module_decode_bounded_impl(blob, limits, observer)
+
+fn hir_module_decode_bounded(
+    blob: text,
+    limits: HirDecodeLimits,
+) -> Result<HirModule, HirDecodeError>:
+    hir_module_decode_bounded_audited(blob, limits,
+        HirDecodeAuditObserver.create(4 * 1024 * 1024))
+
+# --- in-process round-trip self-check (SIMPLE_HIR_CODEC_ROUNDTRIP=1) ---------
+#
+# Same shape as the flat-AST pool self-check: the driver runs it on every
+# module right after lowering, prints ONE line, and CONTINUES THE BUILD FROM
+# THE DECODED MODULE, so a lossy codec breaks the build loudly and the gate
+# (scripts/check/check-hir-codec-roundtrip.shs) can compare that build's
+# binary against an unchecked one.
+#
+#   HIRROUNDTRIP<TAB>ok=<bool><TAB>stable=<bool><TAB>bytes=<n><TAB>path=<p>[<TAB>reason=<r>]
+#
+# ok=false means encode refused (reason names the payload) or decode returned
+# nil; stable=false means decode(encode(m)) re-encoded differently. On any
+# failure the ORIGINAL module is returned so the line, not a crash, is the
+# evidence.
+
+struct HirCodecRoundTrip:
+    module: HirModule
+    ok: bool
+    stable: bool
+    bytes: i64
+    reason: text
+
+fn hir_codec_roundtrip_selfcheck(module: HirModule) -> HirCodecRoundTrip:
+    val blob = hir_module_encode(module)
+    if blob == "":
+        return HirCodecRoundTrip(module: module, ok: false, stable: false, bytes: 0,
+            reason: hir_module_encode_reason(module))
+    val decoded = hir_module_decode(blob)
+    if decoded.is_none():
+        return HirCodecRoundTrip(module: module, ok: false, stable: false, bytes: blob.len(), reason: "decode")
+    val back: HirModule = decoded.unwrap()
+    val again = hir_module_encode(back)
+    if again != blob:
+        return HirCodecRoundTrip(module: module, ok: true, stable: false, bytes: blob.len(), reason: "reencode")
+    HirCodecRoundTrip(module: back, ok: true, stable: true, bytes: blob.len(), reason: "")
+
+fn hir_codec_roundtrip_line(rt: HirCodecRoundTrip, path: text) -> text:
+    var line = "HIRROUNDTRIP\tok=" + (if rt.ok: "true" else: "false")
+    line = line + "\tstable=" + (if rt.stable: "true" else: "false")
+    line = line + "\tbytes={rt.bytes}\tpath=" + path
+    if rt.reason != "":
+        line = line + "\treason=" + rt.reason
+    line
+
+fn hir_codec_interface_schema_encode_v1(
+    module: HirModule,
+    async_classes: Dict<text, (bool, [text], text)>,
+    effective_public_by_name: Dict<text, bool>,
+    callable_readiness: Dict<text, [text]>
+) -> Result<text, text>:
+    match hir_interface_schema_from_module_v1(module, async_classes, effective_public_by_name, callable_readiness):
+        case Err(reason): Err(reason)
+        case Ok(bundle): Ok(hir_interface_schema_encode_v1(bundle))
+
+fn hir_codec_interface_schema_decode_v1(raw: text) -> Result<HirInterfaceSchemaBundleV1, text>:
+    hir_interface_schema_decode_v1(raw)
+
+fn hir_codec_validate_abi_interface_has_field_schema_v1(encoded_abi: text) -> Result<bool, text>:
+    hir_abi_interface_has_field_schema_v1(encoded_abi)
+
+fn _codec_find_ctor_schema(ctors: [HirCtorSchemaV1], name: text) -> HirCtorSchemaV1?:
+    for c in ctors:
+        if c.name == name:
+            return Some(c)
+    None
+
+fn _codec_verify_record_fields_match(ctor: HirCtorSchemaV1, fields: [HirField]) -> Result<bool, text>:
+    if ctor.fields.len() != fields.len():
+        return Err("legacy_interface_missing_schema_facts: field count mismatch on " + ctor.name)
+    var i = 0
+    while i < fields.len():
+        val hf: HirField = fields[i]
+        val sf: HirCtorFieldSchemaV1 = ctor.fields[i]
+        if sf.name != hf.name or not sf.has_default_known or not sf.required_known or sf.has_default != hf.has_default:
+            return Err("legacy_interface_missing_schema_facts: field schema mismatch on " + ctor.name + "." + hf.name)
+        i = i + 1
+    Ok(true)
+
+fn hir_codec_decoded_constructors_from_module_v1(blob: text, interface_schema_raw: text) -> Result<HirInterfaceSchemaBundleV1, text>:
+    val decoded = hir_module_decode(blob)
+    if decoded.is_none():
+        return Err("legacy_interface_missing_schema_facts: corrupt or unsupported HIR module blob")
+    val module: HirModule = decoded.unwrap()
+    val bundle_res = hir_interface_schema_decode_v1(interface_schema_raw)
+    match bundle_res:
+        case Err(reason): return Err(reason)
+        case Ok(bundle):
+            if not bundle.schema_facts_present:
+                return Err("legacy_interface_missing_schema_facts: bundle missing schema facts")
+            val class_keys: [SymbolId] = module.classes.keys()
+            for dk in class_keys:
+                var class_absent = false
+                unsafe:
+                    class_absent = module.classes[dk] == nil
+                if class_absent:
+                    continue
+                val cls: HirClass = module.classes[dk]
+                match _codec_find_ctor_schema(bundle.constructors, cls.name):
+                    case None:
+                        return Err("legacy_interface_missing_schema_facts: missing class constructor schema " + cls.name)
+                    case Some(ctor):
+                        match _codec_verify_record_fields_match(ctor, cls.fields):
+                            case Err(r): return Err(r)
+                            case Ok(_): ()
+            val struct_keys: [SymbolId] = module.structs.keys()
+            for dk in struct_keys:
+                var struct_absent = false
+                unsafe:
+                    struct_absent = module.structs[dk] == nil
+                if struct_absent:
+                    continue
+                val st: HirStruct = module.structs[dk]
+                match _codec_find_ctor_schema(bundle.constructors, st.name):
+                    case None:
+                        return Err("legacy_interface_missing_schema_facts: missing struct constructor schema " + st.name)
+                    case Some(ctor):
+                        match _codec_verify_record_fields_match(ctor, st.fields):
+                            case Err(r): return Err(r)
+                            case Ok(_): ()
+            var call_by_name: Dict<text, HirCallableReadinessSchemaV1> = {}
+            for cr in bundle.callables:
+                call_by_name[cr.name] = cr
+            val fn_keys: [SymbolId] = module.functions.keys()
+            for dk in fn_keys:
+                var fn_absent = false
+                unsafe:
+                    fn_absent = module.functions[dk] == nil
+                if fn_absent:
+                    continue
+                val func: HirFunction = module.functions[dk]
+                if func.is_public:
+                    if not call_by_name.contains_key(func.name):
+                        return Err("legacy_interface_missing_schema_facts: missing callable readiness schema " + func.name)
+                    val cr = call_by_name[func.name]
+                    if not cr.schema_facts_present:
+                        return Err("legacy_interface_missing_schema_facts: callable lacks schema facts " + func.name)
+            return Ok(bundle)
+
+export HIR_CODEC_VERSION, HIR_CANONICAL_CODEC_VERSION
+export HIR_CANONICAL_CODEC_RULES_V1, hir_codec_header
+export hir_canonical_codec_header, hir_canonical_codec_rules_identity_v1
+export hir_canonical_codec_identity_v1
+export hir_canonical_codec_generated_available_v1
+export HirDecodeLimits, HirDecodeAuditUsage, HirDecodeAuditObserver, HirDecodeError
+export hir_module_encode_calls
+export hir_decode_intern_lines, hir_decode_interned_texts
+export hir_decode_share_arm_v1, hir_decode_share_commit_v1, hir_decode_shared_hits_v1, hir_decode_shared_texts_count_v1
+export hir_module_encode, hir_module_encode_canonical, hir_module_encode_reason, hir_module_decode_reason
+export hir_module_has_rt_hal
+export hir_fn_scalars_at_v1
+export hir_module_first_fn_name_v1
+export hir_module_first_fn_name_in_v1
+export hir_module_first_fn_name_ordered_in_v1
+export hir_module_blob_in_v1
+export hir_module_first_fn_name_p_v1, hir_fn_scalars_p_v1, hir_fn_scalars_in_v1
+export hir_module_first_fn_name_wi_v1
+export hir_module_first_fn_name_via_decode_v1
+export hir_module_functions_count_p_v1, hir_module_functions_count_in_v1
+export hir_module_function_keys_in_v1, hir_fn_scalars_with_keys_in_v1
+export hir_fn_scalars_at_key_v1
+export hir_module_structs_at_v1, hir_module_classes_at_v1, hir_module_functions_at_v1
+export hir_module_name_at_v1, hir_module_symbols_at_v1
+export hir_codec_abi_interface_parts_v1, hir_codec_abi_interface_encoded_v1
+export hir_module_decode, hir_module_decode_lines_v1, hir_decode_line_splits_v1, hir_module_decode_bounded, hir_module_decode_bounded_audited
+export hir_module_decode_stable
+export HirCodecRoundTrip, hir_codec_roundtrip_selfcheck, hir_codec_roundtrip_line
+export hir_codec_interface_schema_encode_v1, hir_codec_interface_schema_decode_v1
+export hir_codec_validate_abi_interface_has_field_schema_v1, hir_codec_decoded_constructors_from_module_v1

@@ -1,0 +1,453 @@
+# @cover src/compiler/80.driver/driver.spl 60%
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+"""
+# Parser Error Recovery Specification
+
+
+**Feature IDs:** #PARSER-ERR-001 to #PARSER-ERR-016
+**Category:** Infrastructure | Parser
+**Status:** Partially implemented (see GAP notes below)
+
+Tests the self-hosted parser's common-mistake recovery table
+(`src/compiler/10.frontend/parser/recovery.spl`): token-sequence detection of
+syntax carried over from other languages, plus the message and suggestion text
+shown for each mistake.
+
+## Common Mistakes Detected
+
+- Python: `def`, `True`, `False` (`None` is valid Simple and is never flagged)
+- Rust: `let mut`, `::<T>` turbofish
+- TypeScript: `const`, `function` (parenthesised `(x) => e` is valid Simple)
+- Java: `public class`
+- C: Type-first declarations (`int x`)
+
+## Gated rules
+
+`ExplicitSelf`, `RustMacro` and `WrongBrackets` are lexically ambiguous with
+valid Simple (`f(self)`, `opt!.field`, `xs[N]`), so they fire only with a
+`MistakeContext` saying the token is in a fn/me parameter list, the bang opens
+an argument list, or the bracket follows a declaration name and the key closes
+it. The parser consults the table on its error path only, appending a
+`-- hint:` to the first error.
+
+## API
+
+```simple
+use compiler.frontend.parser.recovery.{CommonMistake, MistakeContext, mistake_context_none, mistake_message, mistake_suggestion, detect_common_mistake}
+
+# current token lexeme + kind, previous token kind, optional next token, context
+val found = detect_common_mistake("def", "Identifier", "Newline", Some("add"), Some("Identifier"), mistake_context_none())
+if val m = found:
+    val message = mistake_message(m)
+    val suggestion = mistake_suggestion(m)
+```
+
+## Purpose and audience
+
+Purpose: the behavior asserted in this spec. Audience: engineers reading this
+spec to confirm the behavior still holds.
+
+## Operator workflow
+
+1. Run `bin/simple test test/03_system/feature/usage/parser_error_recovery_spec.spl`.
+2. Every scenario must pass; a failure is a regression in the behavior under test.
+
+## Compatibility and limitations
+
+Covers the behavior asserted here; platform-specific behavior is out of scope.
+"""
+
+# doc-path: doc/01_research/local/parser_error_recovery_spec.md
+# doc-path: doc/03_plan/sys_test/parser_error_recovery_spec.md
+# doc-path: doc/04_architecture/parser_error_recovery_spec.md
+# doc-path: doc/05_design/parser_error_recovery_spec_oracles.md
+# @manual: primary
+
+use std.spec.step
+use compiler.frontend.parser.recovery.{CommonMistake, MistakeContext, mistake_context_none, mistake_message, mistake_suggestion, detect_common_mistake}
+
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+fn detect(lexeme: text, kind: text, prev_kind: text, next_lexeme: text, next_kind: text) -> CommonMistake?:
+    """Token-sequence probe: `lexeme` (of `kind`) after a `prev_kind` token, before `next_lexeme`."""
+    detect_common_mistake(lexeme, kind, prev_kind, Some(next_lexeme), Some(next_kind), mistake_context_none())
+
+fn detect_in(lexeme: text, kind: text, prev_kind: text, next_lexeme: text, next_kind: text, ctx: MistakeContext) -> CommonMistake?:
+    """Same probe with the context the gated rules need (parameter list, declaration header, token after next)."""
+    detect_common_mistake(lexeme, kind, prev_kind, Some(next_lexeme), Some(next_kind), ctx)
+
+fn detects_as(found: CommonMistake?, want: CommonMistake) -> bool:
+    if val m = found:
+        return m == want
+    false
+
+
+# ============================================================================
+# Test Group 1: Python Syntax Detection
+# ============================================================================
+
+describe "Python Syntax Detection":
+    # @manual scenario evidence
+    # ## Python-Style Mistakes
+    #
+    # Tests detection of Python syntax mistakes.
+
+    context "def keyword":
+        it "detects Python def":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects Python def")
+            # `def add(...)` -> PythonDef
+            val found = detect("def", "Identifier", "Newline", "add", "Identifier")
+            expect(detects_as(found, CommonMistake.PythonDef)).to_equal(true)
+
+        it "suggests fn instead of def":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests fn instead of def")
+            val msg = mistake_message(CommonMistake.PythonDef)
+            expect(msg.contains("'fn'")).to_equal(true)
+            expect(msg.contains("'def'")).to_equal(true)
+
+    context "None keyword":
+        it "does not flag ambiguous None without type information":
+            # @req REQ-SSPEC-SYSTEM
+            step("does not flag ambiguous None without type information")
+            # None is a valid Simple enum/unit variant, especially Option.None.
+            # Token-level recovery intentionally avoids warning on it.
+            expect(detect("None", "Identifier", "Return", "", "Newline").is_none()).to_equal(true)
+
+        it "does not flag None after = (valid Option)":
+            # @req REQ-SSPEC-SYSTEM
+            step("does not flag None after = (valid Option)")
+            # `val x: i64? = None` -- None after '=' is valid Simple syntax
+            expect(detect("None", "Identifier", "Assign", "", "Newline").is_none()).to_equal(true)
+
+        it "leaves nil guidance to typed diagnostics":
+            # @req REQ-SSPEC-SYSTEM
+            step("leaves nil guidance to typed diagnostics")
+            # The recovery pass cannot tell Python None from a valid Simple
+            # variant, so even as a call argument it reports no mistake.
+            expect(detect("None", "Identifier", "LParen", ")", "RParen").is_none()).to_equal(true)
+
+    context "True/False keywords":
+        it "detects Python True":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects Python True")
+            # `val ok = True` -> PythonTrue, suggestion says lowercase 'true'
+            val found = detect("True", "Identifier", "Assign", "", "Newline")
+            expect(detects_as(found, CommonMistake.PythonTrue)).to_equal(true)
+            expect(mistake_suggestion(CommonMistake.PythonTrue).contains("'true'")).to_equal(true)
+            # An enum variant named True at line start is a declaration, not a mistake.
+            expect(detect("True", "Identifier", "Newline", "", "Newline").is_none()).to_equal(true)
+
+        it "detects Python False":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects Python False")
+            val found = detect("False", "Identifier", "Assign", "", "Newline")
+            expect(detects_as(found, CommonMistake.PythonFalse)).to_equal(true)
+            expect(mistake_suggestion(CommonMistake.PythonFalse).contains("'false'")).to_equal(true)
+
+    context "self parameter":
+        it "detects explicit self parameter":
+            # Python `def area(self):` -- Simple methods take self implicitly.
+            # Gated: only inside a fn/me parameter list; `f(self)` is a call.
+            val found = detect_in("self", "Identifier", "LParen", ")", "RParen", MistakeContext(after_next_lexeme: ":", in_param_list: true, after_decl_name: false))
+            expect(detect("self", "Identifier", "LParen", ")", "RParen").is_none()).to_equal(true)
+            expect(detects_as(found, CommonMistake.ExplicitSelf)).to_equal(true)
+
+        it "suggests implicit self":
+            expect(mistake_message(CommonMistake.ExplicitSelf).contains("implicit")).to_equal(true)
+
+
+# ============================================================================
+# Test Group 2: Rust Syntax Detection
+# ============================================================================
+
+describe "Rust Syntax Detection":
+    # ## Rust-Style Mistakes
+    #
+    # Tests detection of Rust syntax mistakes.
+
+    context "let mut":
+        it "detects Rust let mut":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects Rust let mut")
+            # `let mut x = 5` -> RustLetMut on the `mut` token
+            val found = detect("mut", "Identifier", "Let", "x", "Identifier")
+            expect(detects_as(found, CommonMistake.RustLetMut)).to_equal(true)
+
+        it "detects let mut on the let token":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects let mut on the let token")
+            # `let` lexes as an Identifier, so no prev token is ever kind Let:
+            # `let mut x` must be caught on the `let` token by its `mut` successor.
+            val found = detect("let", "Identifier", "Newline", "mut", "Identifier")
+            expect(detects_as(found, CommonMistake.RustLetMut)).to_equal(true)
+
+        it "suggests var instead of let mut":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests var instead of let mut")
+            expect(mistake_message(CommonMistake.RustLetMut).contains("'var'")).to_equal(true)
+
+    context "turbofish syntax":
+        it "detects Rust turbofish .<T>":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects Rust turbofish .<T>")
+            # Rust's turbofish is `parse::<i64>()`: a '<' right after '::'.
+            val found = detect("<", "Lt", "DoubleColon", "i64", "Identifier")
+            expect(detects_as(found, CommonMistake.RustTurbofish)).to_equal(true)
+            expect(mistake_message(CommonMistake.RustTurbofish).contains("<T>")).to_equal(true)
+
+    context "macro syntax":
+        it "detects Rust macro !":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects Rust macro !")
+            # `println!(...)` -- identifier immediately followed by '!'.
+            # Gated: the bang must open an argument list; `opt!.field` is a postfix unwrap.
+            val found = detect_in("println", "Identifier", "Newline", "!", "Bang", MistakeContext(after_next_lexeme: "(", in_param_list: false, after_decl_name: false))
+            expect(detect_in("opt", "Identifier", "Newline", "!", "Bang", MistakeContext(after_next_lexeme: ".", in_param_list: false, after_decl_name: false)).is_none()).to_equal(true)
+            expect(detects_as(found, CommonMistake.RustMacro)).to_equal(true)
+
+        it "suggests @ instead of !":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests @ instead of !")
+            expect(mistake_suggestion(CommonMistake.RustMacro).contains("'@'")).to_equal(true)
+
+
+# ============================================================================
+# Test Group 3: TypeScript/JavaScript Syntax Detection
+# ============================================================================
+
+describe "TypeScript Syntax Detection":
+    # ## TypeScript-Style Mistakes
+    #
+    # Tests detection of TypeScript/JavaScript syntax mistakes.
+
+    context "const keyword":
+        it "detects TypeScript const":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects TypeScript const")
+            val found = detect("const", "Identifier", "Newline", "x", "Identifier")
+            expect(detects_as(found, CommonMistake.TsConst)).to_equal(true)
+
+        it "suggests val instead of const":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests val instead of const")
+            expect(mistake_message(CommonMistake.TsConst).contains("'val'")).to_equal(true)
+
+    context "function keyword":
+        it "detects TypeScript function":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects TypeScript function")
+            # `function add(...)` is flagged; a binder named `function` is not.
+            val found = detect("function", "Identifier", "Newline", "add", "Identifier")
+            expect(detects_as(found, CommonMistake.TsFunction)).to_equal(true)
+            expect(detect("function", "Identifier", "Val", "=", "Assign").is_none()).to_equal(true)
+
+        it "suggests fn instead of function":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests fn instead of function")
+            expect(mistake_message(CommonMistake.TsFunction).contains("'fn'")).to_equal(true)
+
+    context "let keyword":
+        it "detects TypeScript let":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects TypeScript let")
+            # `let x = 1` -> TsLet.
+            # GAP: detect_common_mistake has no TsLet branch.
+            val found = detect("let", "Identifier", "Newline", "x", "Identifier")
+            expect(detects_as(found, CommonMistake.TsLet)).to_equal(true)
+
+        it "suggests val/var instead of let":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests val/var instead of let")
+            val msg = mistake_message(CommonMistake.TsLet)
+            expect(msg.contains("'val'")).to_equal(true)
+            expect(msg.contains("'var'")).to_equal(true)
+
+    context "arrow function":
+        it "does not flag => (valid arrow lambda and match-arm separator)":
+            # @req REQ-SSPEC-SYSTEM
+            step("does not flag => (valid arrow lambda and match-arm separator)")
+            # Parenthesised arrow lambdas `(x) => e` are VALID Simple, and '=>'
+            # is also the match-arm separator, so token-level recovery must not
+            # flag '=>' (deliberate: see the TsArrowFunction arm of
+            # mistake_message in recovery.spl).
+            expect(detect("=>", "FatArrow", "RParen", "x", "Identifier").is_none()).to_equal(true)
+
+        it "suggests lambda instead of arrow":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests lambda instead of arrow")
+            # The message steers a bare `x => e` to the parenthesised arrow or
+            # the backslash lambda form.
+            val msg = mistake_message(CommonMistake.TsArrowFunction)
+            expect(msg.contains("(x) => x + 1")).to_equal(true)
+            expect(msg.contains("\\a, b: a + b")).to_equal(true)
+
+
+# ============================================================================
+# Test Group 4: Java Syntax Detection
+# ============================================================================
+
+describe "Java Syntax Detection":
+    # ## Java-Style Mistakes
+    #
+    # Tests detection of Java syntax mistakes.
+
+    context "public class":
+        it "detects Java public class":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects Java public class")
+            val found = detect("public", "Identifier", "Newline", "class", "Class")
+            expect(detects_as(found, CommonMistake.JavaPublicClass)).to_equal(true)
+            expect(mistake_suggestion(CommonMistake.JavaPublicClass).contains("'pub class'")).to_equal(true)
+
+
+# ============================================================================
+# Test Group 5: C Syntax Detection
+# ============================================================================
+
+describe "C Syntax Detection":
+    # ## C-Style Mistakes
+    #
+    # Tests detection of C/C++ syntax mistakes.
+
+    context "type-first declaration":
+        it "detects C-style int x":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects C-style int x")
+            val found = detect("int", "Identifier", "Newline", "x", "Identifier")
+            expect(detects_as(found, CommonMistake.CTypeFirst)).to_equal(true)
+
+        it "detects C-style float y":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects C-style float y")
+            val found = detect("float", "Identifier", "Newline", "y", "Identifier")
+            expect(detects_as(found, CommonMistake.CTypeFirst)).to_equal(true)
+
+        it "does not crash when no name follows a C type name":
+            # @req REQ-SSPEC-SYSTEM
+            step("does not crash when no name follows a C type name")
+            # An empty next lexeme used to reach text.get(0) and crash.
+            expect(detect("int", "Identifier", "Newline", "", "Newline").is_none()).to_equal(true)
+            expect(detect("int", "Identifier", "LParen", ")", "RParen").is_none()).to_equal(true)
+
+        it "suggests type-after syntax":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests type-after syntax")
+            val msg = mistake_message(CommonMistake.CTypeFirst)
+            expect(msg.contains("Type comes after")).to_equal(true)
+            expect(msg.contains("val x: i32")).to_equal(true)
+
+        it "suggests val in suggestion":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests val in suggestion")
+            expect(mistake_suggestion(CommonMistake.CTypeFirst).contains("val")).to_equal(true)
+
+
+# ============================================================================
+# Test Group 6: Bracket Syntax Detection
+# ============================================================================
+
+describe "Bracket Syntax Detection":
+    # ## Wrong Bracket Mistakes
+    #
+    # Tests detection of wrong bracket usage.
+
+    context "generic brackets":
+        it "detects wrong brackets for generics":
+            # @req REQ-SSPEC-SYSTEM
+            step("detects wrong brackets for generics")
+            # `fn first[T](xs: [T])` -- '[' right after a declaration name,
+            # opening a type-parameter list.
+            # Gated: only right after a declaration name, with the key closing the list.
+            val found = detect_in("[", "LBracket", "Identifier", "T", "Identifier", MistakeContext(after_next_lexeme: "]", in_param_list: false, after_decl_name: true))
+            expect(detect("[", "LBracket", "Identifier", "T", "Identifier").is_none()).to_equal(true)
+            expect(detects_as(found, CommonMistake.WrongBrackets)).to_equal(true)
+
+        it "does not flag index expressions":
+            # @req REQ-SSPEC-SYSTEM
+            step("does not flag index expressions")
+            # A SCREAMING_SNAKE constant or a lowercase key is an index, not a type list.
+            expect(detect("[", "LBracket", "Identifier", "MAX_LEN", "Identifier").is_none()).to_equal(true)
+            expect(detect("[", "LBracket", "Identifier", "i", "Identifier").is_none()).to_equal(true)
+
+        it "suggests angle brackets":
+            # @req REQ-SSPEC-SYSTEM
+            step("suggests angle brackets")
+            expect(mistake_suggestion(CommonMistake.WrongBrackets).contains("<>")).to_equal(true)
+
+
+# ============================================================================
+# Test Group 7: Mistake Messages
+# ============================================================================
+
+describe "Common Mistake Messages":
+    # ## Error Message Quality
+    #
+    # Tests that error messages are helpful.
+
+    it "PythonDef message mentions fn":
+        # @req REQ-SSPEC-SYSTEM
+        step("PythonDef message mentions fn")
+        expect(mistake_message(CommonMistake.PythonDef).contains("fn add(a, b):")).to_equal(true)
+
+    it "None is not exposed as a parser common-mistake message":
+        # @req REQ-SSPEC-SYSTEM
+        step("None is not exposed as a parser common-mistake message")
+        # None is valid Simple syntax: no detection context yields a mistake,
+        # so no message is ever produced for it.
+        expect(detect("None", "Identifier", "Assign", "", "Newline").is_none()).to_equal(true)
+        expect(detect("None", "Identifier", "Newline", "", "Newline").is_none()).to_equal(true)
+
+    it "RustLetMut message mentions var":
+        # @req REQ-SSPEC-SYSTEM
+        step("RustLetMut message mentions var")
+        expect(mistake_message(CommonMistake.RustLetMut).contains("var x = 5")).to_equal(true)
+
+    it "TsConst message mentions val":
+        # @req REQ-SSPEC-SYSTEM
+        step("TsConst message mentions val")
+        expect(mistake_message(CommonMistake.TsConst).contains("val")).to_equal(true)
+
+    it "TsFunction message mentions fn":
+        # @req REQ-SSPEC-SYSTEM
+        step("TsFunction message mentions fn")
+        expect(mistake_message(CommonMistake.TsFunction).contains("fn")).to_equal(true)
+
+
+# ============================================================================
+# Test Group 8: Mistake Suggestions
+# ============================================================================
+
+describe "Common Mistake Suggestions":
+    # ## Suggestion Quality
+    #
+    # Tests that suggestions are actionable.
+
+    it "PythonDef suggests fn":
+        # @req REQ-SSPEC-SYSTEM
+        step("PythonDef suggests fn")
+        expect(mistake_suggestion(CommonMistake.PythonDef)).to_equal("Replace 'def' with 'fn'")
+
+    it "None has no parser common-mistake suggestion":
+        # @req REQ-SSPEC-SYSTEM
+        step("None has no parser common-mistake suggestion")
+        # No mistake is detected for None, so no suggestion (in particular no
+        # nil suggestion) is offered at token level.
+        expect(detect("None", "Identifier", "Comma", ")", "RParen").is_none()).to_equal(true)
+
+    it "RustLetMut suggests var":
+        # @req REQ-SSPEC-SYSTEM
+        step("RustLetMut suggests var")
+        expect(mistake_suggestion(CommonMistake.RustLetMut).contains("'var'")).to_equal(true)
+
+    it "TsConst suggests val":
+        # @req REQ-SSPEC-SYSTEM
+        step("TsConst suggests val")
+        expect(mistake_suggestion(CommonMistake.TsConst).contains("'val'")).to_equal(true)

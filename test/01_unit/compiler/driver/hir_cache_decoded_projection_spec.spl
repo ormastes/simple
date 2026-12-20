@@ -1,0 +1,142 @@
+"""Exercise the decoded import path, including projection counters and symbol pairing."""
+use std.spec.*
+use std.io_runtime.{env_get_opt, env_set, env_remove_process, dir_create, dir_remove_all, time_now_unix_micros}
+use std.env.platform.{get_temp_dir}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_hir_cache.{hir_cache_store, hir_cache_load_parsed_v1,
+    hir_cache_parser_binding_v1, hir_cache_hits, hir_cache_interface_only_bodies_dropped_v1,
+    hir_cache_decoded_bodies_dropped_v1, hir_cache_decoded_row_misses_v1,
+    hir_cache_decoded_projection_summary_v1, hir_cache_finish_decoded_projection_v1}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1, hir_interface_projection_row_misses_v1}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirFunction, HirBlock}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolTable, SymbolKind, Scope, ScopeId, ScopeKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr}
+
+val PROBE_PATH = "app/probe/projection.spl"
+
+fn file_span(file: text, line: i64) -> Span:
+    Span(start: 0, end: 4, line: line, col: 1, file: file, length: 4)
+
+fn projection_function(id: i64, name: text, keep: bool) -> HirFunction:
+    val unit_type = HirType(kind: HirTypeKind.Unit, span: file_span(PROBE_PATH, 7))
+    val value = HirExpr(kind: HirExprKind.UnitLit, has_type_: true, type_: unit_type, span: file_span(PROBE_PATH, 3))
+    HirFunction(
+        symbol: SymbolId(id: id), name: name, type_params: [], params: [],
+        return_type: unit_type,
+        body: HirBlock(stmts: [], has: true, value: value, span: file_span(PROBE_PATH, 2)),
+        effects: [], visibility: Visibility.Public,
+        is_async: false, is_static: false, is_public: true, is_method: false,
+        is_mutable: false, is_const: keep, is_extern: false, func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: file_span(PROBE_PATH, 1))
+
+fn projection_module() -> HirModule:
+    var functions: Dict<SymbolId, HirFunction> = {}
+    val plain = projection_function(42, "plain", false)
+    val retained = projection_function(3, "retained", true)
+    functions[plain.symbol] = plain
+    functions[retained.symbol] = retained
+    val symbols = SymbolTable.new()
+    symbols.next_symbol_id = 3
+    symbols.define("retained", SymbolKind.Function, nil, file_span(PROBE_PATH, 1), Visibility.Public, false, Some("projection"))
+    symbols.next_symbol_id = 42
+    symbols.define("plain", SymbolKind.Function, nil, file_span(PROBE_PATH, 1), Visibility.Public, false, Some("projection"))
+    HirModule(name: "projection", path: PROBE_PATH, imports: [], exports: [],
+        domain_blocks: [], symbols: symbols, functions: functions,
+        classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {}, impls: [],
+        constants: {}, static_asserts: [], aop_advices: [], di_bindings: [],
+        arch_rules: [], mock_decls: [], types: [])
+
+fn restore_projection_env(key: text, saved: text?):
+    match saved:
+        case Some(value): env_set(key, value)
+        case None: env_remove_process(key)
+
+describe "Decoded HIR interface projection":
+    it "drops only the ordinary body on an actual cache hit without losing either row":
+        val dir = get_temp_dir() + "/hir_decoded_projection_{time_now_unix_micros()}"
+        val old_enabled = env_get_opt("SIMPLE_HIR_CACHE")
+        val old_dir = env_get_opt("SIMPLE_HIR_CACHE_DIR")
+        val old_scope = env_get_opt("SIMPLE_FRONTEND_CACHE_SCOPE")
+        expect(dir_create(dir, true)).to_equal(true)
+        expect(env_set("SIMPLE_HIR_CACHE", "1")).to_equal(true)
+        expect(env_set("SIMPLE_HIR_CACHE_DIR", dir)).to_equal(true)
+        expect(env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "decoded-projection-spec")).to_equal(true)
+        val key = sha256_text("projection-" + dir)
+        val binding = hir_cache_parser_binding_v1(key, "projection", PROBE_PATH, sha256_text("projection-source"))
+        val stored = hir_cache_store(key, projection_module(), [], "bodyful:" + binding)
+        val hits = hir_cache_hits()
+        val misses = hir_interface_projection_row_misses_v1()
+        val drops = hir_cache_interface_only_bodies_dropped_v1()
+        val decoded = hir_cache_decoded_bodies_dropped_v1()
+        val decoded_misses = hir_cache_decoded_row_misses_v1()
+        val projected = hir_cache_load_parsed_v1(key, binding, PROBE_PATH, "", true, false)
+        restore_projection_env("SIMPLE_HIR_CACHE", old_enabled)
+        restore_projection_env("SIMPLE_HIR_CACHE_DIR", old_dir)
+        restore_projection_env("SIMPLE_FRONTEND_CACHE_SCOPE", old_scope)
+        dir_remove_all(dir)
+        expect(stored).to_equal(true)
+        expect(projected.is_some()).to_equal(true)
+        expect(hir_cache_hits()).to_equal(hits + 1)
+        expect(hir_interface_projection_row_misses_v1()).to_equal(misses)
+        expect(hir_cache_interface_only_bodies_dropped_v1()).to_equal(drops + 1)
+        expect(hir_cache_decoded_bodies_dropped_v1()).to_equal(decoded + 1)
+        expect(hir_cache_decoded_row_misses_v1()).to_equal(decoded_misses)
+        val expected_drops = decoded + 1
+        expect(hir_cache_decoded_projection_summary_v1()).to_equal("decoded_bodies_dropped={expected_drops} decoded_row_misses={decoded_misses}")
+        if projected.is_some():
+            val module = projected.unwrap()
+            val keys = module.functions.keys()
+            val rows = module.functions.values()
+            expect(keys.len()).to_equal(2)
+            expect(rows.len()).to_equal(2)
+            expect(keys[0].id == keys[1].id).to_equal(false)
+            for i in 0..2:
+                val row: HirFunction = rows[i]
+                expect(row.symbol.id).to_equal(keys[i].id)
+                if keys[i].id == 3:
+                    expect(row.name).to_equal("retained")
+                    expect(row.body.has).to_equal(true)
+                else:
+                    expect(keys[i].id).to_equal(42)
+                    expect(row.name).to_equal("plain")
+                    expect(row.body.has).to_equal(false)
+
+    it "keeps the full scope table on a decoded row miss even when shard pruning is enabled":
+        var original = projection_module()
+        var symbols = original.symbols
+        symbols.scopes[1] = Scope(id: ScopeId(id: 1), parent: Some(ScopeId(id: 0)),
+            kind: ScopeKind.Function, symbols: {})
+        original.symbols = symbols
+        val misses = hir_cache_decoded_row_misses_v1()
+        val drops = hir_cache_decoded_bodies_dropped_v1()
+        # A missing row returns the input module and a negative count. Supply
+        # that result directly without relying on a native dictionary fault.
+        val kept = hir_cache_finish_decoded_projection_v1(original, -1, true).unwrap()
+        expect(kept.symbols.scopes.has(1)).to_equal(true)
+        expect(kept.functions.len()).to_equal(2)
+        expect(hir_cache_decoded_row_misses_v1()).to_equal(misses + 1)
+        expect(hir_cache_decoded_bodies_dropped_v1()).to_equal(drops)
+        # A successful projection with zero drops still permits pruning.
+        val pruned = hir_cache_finish_decoded_projection_v1(original, 0, true).unwrap()
+        expect(pruned.symbols.scopes.has(1)).to_equal(false)
+        expect(pruned.symbols.scopes.has(0)).to_equal(true)
+        expect(hir_cache_decoded_row_misses_v1()).to_equal(misses + 1)
+
+    it "preserves all bodies when a nonempty function row belongs to a different key":
+        var module = projection_module()
+        val plain = projection_function(42, "plain", false)
+        var functions: Dict<SymbolId, HirFunction> = {}
+        functions[plain.symbol] = plain
+        functions[SymbolId(id: 3)] = plain
+        module.functions = functions
+        val misses = hir_interface_projection_row_misses_v1()
+        val (projected, stripped) = hir_module_interface_only_v1(module, false)
+        expect(stripped).to_equal(-1)
+        expect(projected.functions.len()).to_equal(2)
+        for row in projected.functions.values():
+            expect(row.body.has).to_equal(true)
+        expect(hir_interface_projection_row_misses_v1()).to_equal(misses + 1)

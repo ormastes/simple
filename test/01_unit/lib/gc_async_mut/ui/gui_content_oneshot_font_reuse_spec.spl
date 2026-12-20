@@ -1,0 +1,47 @@
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 40%
+# @tag: unit, gui, ui, memory
+"""Regression spec for one-shot GUI content frame font-owner reuse and pixel determinism."""
+
+use std.spec.{describe, it, expect}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    gui_content_frame_cache_clear, gui_content_has_spare_font_owner,
+    gui_session_content_frame_on_backend, gui_session_content_frame_selected
+}
+
+fn _make_session(checked: bool) -> UISession:
+    var s = UISession.new(build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", checked),
+    ])))
+    s.dispatch(UIEvent.Resize(152, 84))
+    s
+
+describe "gui_session_content_frame_on_backend spare font reuse":
+    it "parks the font owner after a successful one-shot CPU render and keeps pixels identical":
+        gui_content_frame_cache_clear()
+        expect(gui_content_has_spare_font_owner()).to_equal(false)
+
+        val s1 = _make_session(true)
+        val f1 = gui_session_content_frame_selected(s1, "1", "", 0, 0, 152, 84, 1, 1, [], "software")
+        expect(f1.fallback_reason).to_equal("")
+        expect(f1.frame.pixels.len()).to_equal(152 * 84)
+        expect(gui_content_has_spare_font_owner()).to_equal(true)
+
+        val s2 = _make_session(true)
+        val f2 = gui_session_content_frame_selected(s2, "1", "", 0, 0, 152, 84, 2, 2, [], "software")
+        expect(f2.fallback_reason).to_equal("")
+        expect(f2.frame.pixels == f1.frame.pixels).to_equal(true)
+        expect(gui_content_has_spare_font_owner()).to_equal(true)
+
+        val s3 = _make_session(false)
+        val f3 = gui_session_content_frame_on_backend(s3, "1", "", 0, 0, 152, 84, 3, 3, [], "cpu")
+        expect(f3.fallback_reason).to_equal("")
+        expect(f3.frame.pixels == f1.frame.pixels).to_equal(false)
+        expect(gui_content_has_spare_font_owner()).to_equal(true)
+
+        gui_content_frame_cache_clear()
+        expect(gui_content_has_spare_font_owner()).to_equal(false)

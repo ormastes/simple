@@ -1,0 +1,298 @@
+# CSO-08: Stage A Simulated Worker End-to-End System Spec
+#
+# @cover src/app/orchestrator/caret_worker_dispatch_v1.spl
+# @cover src/app/orchestrator/caret_pane_mux_v1.spl
+# @cover src/app/llm_caret/workbench/remote_pane_writer_v1.spl
+# @cover src/app/llm_caret/workbench/mouse_router.spl
+# @cover src/app/orchestrator/server_config_load_v1.spl
+# @req REQ-CSO-08
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.sha256_text
+use std.common.encoding.utf8.{text_codepoints}
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use app.orchestrator.server_config_load_v1.{ServerConfigLoadHooksV1, server_config_load_with_hooks_v1}
+use app.orchestrator.caret_session_codec_v1.{
+    orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1, orchestrator_caret_arr_v1}
+use app.orchestrator.caret_worker_dispatch_v1.{
+    CaretWorkerInventoryRecordV1, CaretLaunchPlanV1, CaretWorkerReceiptV1,
+    caret_dispatch_registry_new_v1, caret_launch_plan_finalize_v1,
+    caret_launch_plan_encode_v1, caret_launch_plan_decode_v1,
+    caret_worker_receipt_encode_v1, caret_worker_receipt_decode_v1,
+    caret_registry_register_worker_v1, caret_registry_prepare_launch_v1,
+    caret_registry_apply_receipt_checked_v1, caret_registry_mark_uncertain_v1,
+    caret_registry_reconcile_restart_v1, caret_registry_relaunch_v1,
+    caret_worker_rpc_write_frame_v1, caret_worker_rpc_read_frame_v1,
+    caret_worker_rpc_call_v1}
+use app.orchestrator.caret_pane_mux_v1.{
+    pane_mux_registry_new_v1, pane_mux_active_writer_count_v1,
+    pane_mux_attach_v1, pane_mux_take_control_v1, pane_mux_release_control_v1,
+    pane_mux_push_output_v1, pane_mux_read_output_v1,
+    pane_mux_apply_input_v1, pane_mux_apply_resize_v1,
+    pane_mux_detach_v1, pane_mux_restart_recover_v1, pane_mux_reconcile_recovered_v1}
+use app.llm_caret.workbench.remote_pane_writer_v1.{
+    CaretRemoteLinkStateV1, remote_client_session_new_v1, remote_client_on_link_loss_v1,
+    remote_client_age_label_v1, remote_client_begin_reconnect_v1,
+    remote_client_apply_snapshot_v1, remote_client_grant_writer_v1,
+    remote_client_can_write_v1, remote_client_queue_raw_bytes_v1,
+    remote_client_prepare_input_v1}
+use app.llm_caret.workbench.mouse_router.{
+    CaretUiActionV1, CaretHitControlV1, CaretLayoutSnapshotV1, caret_rect_v1,
+    decode_sgr_mouse_bytes_v1, new_mouse_router_state_v1, route_mouse_event_v1}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    val cps = text_codepoints(s)
+    var out: [u8] = []
+    var i = 0
+    while i < cps.len():
+        out.push(cps[i] as u8)
+        i = i + 1
+    out
+
+fn _stage_a_worker_inv(worker_id: text, listen_addr: text, token: text) -> CaretWorkerInventoryRecordV1:
+    CaretWorkerInventoryRecordV1(
+        worker_id: worker_id,
+        listen_addr: listen_addr,
+        token: token,
+        capability_rev: 1,
+        last_heartbeat_ms: 10000,
+        stale_after_ms: 60000,
+        placement_expires_at_ms: 300000,
+        arch: "x86_64",
+        os_name: "linux",
+        runtime_class: "podman-rootless",
+        cpu_capacity_millis: 4000,
+        cpu_reserved_millis: 0,
+        mem_capacity_mib: 8192,
+        mem_reserved_mib: 0,
+        max_concurrent_launches: 4,
+        active_launches: 0,
+        provider_checks: {"codex": "ready", "sh": "ready"},
+        draining: false,
+        revoked: false
+    )
+
+fn _stage_a_plan(uid: text, worker_id: text, row_idx: i64, role: text, cols: i64, rows: i64) -> CaretLaunchPlanV1:
+    CaretLaunchPlanV1(
+        group_id: "stage-a-grp",
+        row_index: row_idx,
+        request_uid: uid,
+        controller_id: "ctrl-a",
+        worker_id: worker_id,
+        auto_place: false,
+        environment_kind: "container",
+        image_ref: "ghcr.io/simple/caret-cli:stage-a",
+        image_digest: sha256_text("caret-cli-stage-a"),
+        image_arch: "x86_64",
+        project_snapshot_digest: sha256_text("stage-a-repo"),
+        revision_ref: "release/1.0.0",
+        patch_digest: "",
+        role: role,
+        provider: "sh",
+        profile_ref: "lab-default",
+        cpu_millis: 500,
+        memory_mib: 512,
+        pty_cols: cols,
+        pty_rows: rows
+    )
+
+fn _stage_a_receipt(plan: CaretLaunchPlanV1, alloc_id: text, ctr_id: text, pane_id: text,
+        generation: i64, error_code: text) -> CaretWorkerReceiptV1:
+    val ok = error_code == ""
+    CaretWorkerReceiptV1(
+        request_uid: plan.request_uid,
+        plan_digest: plan.plan_digest,
+        worker_id: plan.worker_id,
+        allocation_id: if ok: alloc_id else: "",
+        container_id: if ok: ctr_id else: "",
+        image_digest: plan.image_digest,
+        workspace_digest: sha256_text(plan.worker_id + ":" + plan.request_uid + ":" + plan.project_snapshot_digest),
+        worktree_path: "/tmp/stage-a/wt/" + plan.request_uid,
+        read_only_mount: plan.role == "reviewer",
+        provider_pid: if ok: 4100 + plan.row_index else: -1,
+        smux_session: "sim-a-orch",
+        smux_pane: if ok: pane_id else: "",
+        generation: generation,
+        intent_retained: true,
+        process_started: ok,
+        provider_answered: ok,
+        provider_state: if ok: "ready" else: "failed",
+        error_code: error_code
+    )
+
+describe "CSO-08 Stage A simulated worker end-to-end verification":
+    it "REQ-CSO-08: routes across isolated loopback controller A and worker sim-a with container client config parity":
+        step("Resolve controller endpoint equivalently for native CS-A1 and containerized CS-A2 via SIMPLE_SERVERS_SDN")
+        val servers_sdn = ("version: 1\ncurrentContext: stage-a\nservers:\n" +
+            "    ctrl-gw:\n        transport: ssh\n        host: ctrl-a.lab.internal\n        port: 22\n" +
+            "        authRef: \"secret://lab/client-a2\"\n        tlsRef: \"trust://lab/ctrl-a\"\n" +
+            "        remoteExecutable: /opt/simple/bin/simple-orchestrator\n" +
+            "contexts:\n    stage-a:\n        sharedServer: ctrl-gw\n        consumers:\n            caret: ctrl-gw\n")
+        val a2_hooks = ServerConfigLoadHooksV1(
+            env_fn: \k: if k == "SIMPLE_SERVERS_SDN": servers_sdn else: "",
+            home_fn: \: "/home/client-a2",
+            exists_fn: \_p: false,
+            read_fn: \p: Err("inaccessible-host-path:" + p)
+        )
+        val a2_cfg = server_config_load_with_hooks_v1("-", "linux", a2_hooks).unwrap()
+        expect(a2_cfg.current_context).to_equal("stage-a")
+        var ctrl_gw_host = ""
+        for srv in a2_cfg.servers:
+            if srv.name == "ctrl-gw":
+                ctrl_gw_host = srv.host
+        expect(ctrl_gw_host).to_equal("ctrl-a.lab.internal")
+
+        step("Reject direct local launches on controller A and dispatch launch plan to sim-a over loopback TCP")
+        val sim_listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val sim_addr = sim_listener.local_addr().unwrap()
+        val sim_token = "tok-stage-a-sim-a"
+
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _stage_a_worker_inv("local", "127.0.0.1:49001", "tok-local"))
+        reg = caret_registry_register_worker_v1(reg, _stage_a_worker_inv("sim-a", sim_addr, sim_token))
+
+        expect(caret_registry_prepare_launch_v1(reg, _stage_a_plan("uid-a-local", "local", 0, "writer", 80, 24), 11000).unwrap_err()).to_equal("direct-local-launch-disabled")
+
+        val plan_res = caret_registry_prepare_launch_v1(reg, _stage_a_plan("uid-a-1", "sim-a", 0, "writer", 80, 24), 11000).unwrap()
+        reg = plan_res.0
+        val final_plan = plan_res.1
+
+        val rpc_stream = TcpStream.connect_timeout(sim_addr, 5000).unwrap()
+        val srv_stream = sim_listener.accept_timeout(5000).unwrap()
+        val wire_plan = caret_launch_plan_encode_v1(final_plan)
+        expect(caret_worker_rpc_write_frame_v1(rpc_stream, wire_plan).unwrap()).to_equal(true)
+        val sim_received_plan = caret_launch_plan_decode_v1(caret_worker_rpc_read_frame_v1(srv_stream).unwrap()).unwrap()
+        expect(sim_received_plan.worker_id).to_equal("sim-a")
+        expect(sim_received_plan.plan_digest).to_equal(final_plan.plan_digest)
+
+        val receipt = _stage_a_receipt(sim_received_plan, "agent-stage-a-1", "ctr-sim-a-1", "%s1", 1, "")
+        expect(caret_worker_rpc_write_frame_v1(srv_stream, caret_worker_receipt_encode_v1(receipt)).unwrap()).to_equal(true)
+        val dec_receipt = caret_worker_receipt_decode_v1(caret_worker_rpc_read_frame_v1(rpc_stream).unwrap()).unwrap()
+        val (reg2, alloc_res) = caret_registry_apply_receipt_checked_v1(reg, final_plan.request_uid, dec_receipt)
+        val alloc = alloc_res.unwrap()
+        expect(alloc.state).to_equal("Running")
+        expect(alloc.worker_id).to_equal("sim-a")
+        expect(alloc.receipt.unwrap().container_id).to_equal("ctr-sim-a-1")
+        val _c1 = rpc_stream.close()
+        val _c2 = srv_stream.close()
+        val _c3 = sim_listener.close()
+
+    it "REQ-CSO-08: enforces zero mouse leakage, Korean UTF-8, split/max/split resize, two-client transfer, and disconnect no-replay":
+        step("Verify an SGR click on a [+ New Session] control never leaks to the PTY, and exercise input/resize/handoff")
+        val snap = CaretLayoutSnapshotV1(
+            revision: 1,
+            terminal_rect: caret_rect_v1(29, 2, 91, 36),
+            composer_rect: caret_rect_v1(0, 39, 120, 1),
+            roster_rect: caret_rect_v1(0, 2, 28, 36),
+            controls: [CaretHitControlV1(control_id: "topbar:new_session", rect: caret_rect_v1(0, 0, 60, 1),
+                action: CaretUiActionV1.OpenNewSession, enabled: true)],
+            dialogs: []
+        )
+        var new_btn_cx = -1
+        var new_btn_cy = -1
+        for ctrl in snap.controls:
+            if ctrl.control_id == "topbar:new_session":
+                new_btn_cx = ctrl.rect.x + 1
+                new_btn_cy = ctrl.rect.y
+                break
+        expect(new_btn_cx).to_be_greater_than(0)
+        val press_seq = "\x1b[<0;" + (new_btn_cx + 1).to_text() + ";" + (new_btn_cy + 1).to_text() + "M"
+        val release_seq = "\x1b[<0;" + (new_btn_cx + 1).to_text() + ";" + (new_btn_cy + 1).to_text() + "m"
+        val ev1 = decode_sgr_mouse_bytes_v1(_ascii_bytes(press_seq), 100).unwrap()
+        val ev2 = decode_sgr_mouse_bytes_v1(_ascii_bytes(release_seq), 140).unwrap()
+        val r1 = route_mouse_event_v1(new_mouse_router_state_v1(), snap, ev1, true, true)
+        val r2 = route_mouse_event_v1(r1.state, snap, ev2, true, true)
+        expect(r2.action).to_equal(CaretUiActionV1.OpenNewSession)
+        expect(r2.consumed_locally).to_equal(true)
+        expect(r2.forward_seq).to_equal("")
+
+        step("Attach CS-A1 and CS-A2, grant writer to CS-A1, send ASCII/arrows/Ctrl+C/Korean/paste, and resize split->max->split")
+        var mux = pane_mux_registry_new_v1()
+        mux = pane_mux_attach_v1(mux, "sim-a", "uid-a-1", "%s1", 1, "alice", "cs-a1", 80, 24).unwrap()
+        mux = pane_mux_attach_v1(mux, "sim-a", "uid-a-1", "%s1", 1, "bob", "cs-a2", 80, 24).unwrap()
+        val (mux_w1, lease1) = pane_mux_take_control_v1(mux, "uid-a-1", 1, "alice", "cs-a1", "lease-1", 1000, 60000, false).unwrap()
+        mux = mux_w1
+        expect(pane_mux_active_writer_count_v1(mux.sessions["uid-a-1"])).to_equal(1)
+
+        var c1 = remote_client_apply_snapshot_v1(remote_client_session_new_v1("uid-a-1", "sim-a", "cs-a1", 1, 1000), 0, "boot", 1000)
+        c1 = remote_client_grant_writer_v1(c1, lease1.lease_id, lease1.epoch).unwrap()
+        val inputs = ["echo MARKER_A\r", "\x1b[A", "\x03", "안녕 카렛\r", "line1\nline2\n"]
+        for payload in inputs:
+            val (next_c1, iseq) = remote_client_prepare_input_v1(c1).unwrap()
+            c1 = next_c1
+            val (next_mux, outcome) = pane_mux_apply_input_v1(mux, "uid-a-1", 1, "cs-a1", lease1.lease_id, lease1.epoch, iseq, payload, 1200).unwrap()
+            mux = next_mux
+            expect(outcome).to_equal("applied")
+        expect(mux.sessions["uid-a-1"].applied_inputs).to_equal(inputs)
+
+        # Viewer CS-A2 input and resize must fail; writer CS-A1 resize split->max->split updates PTY dims
+        expect(pane_mux_apply_input_v1(mux, "uid-a-1", 1, "cs-a2", lease1.lease_id, lease1.epoch, 1, "hijack", 1250).unwrap_err()).to_equal("pane-input-unauthorized")
+        expect(pane_mux_apply_resize_v1(mux, "uid-a-1", 1, "cs-a2", lease1.lease_id, lease1.epoch, 160, 48, 1250).unwrap_err()).to_equal("pane-resize-viewer-forbidden")
+        mux = pane_mux_apply_resize_v1(mux, "uid-a-1", 1, "cs-a1", lease1.lease_id, lease1.epoch, 160, 48, 1260).unwrap()
+        expect(mux.sessions["uid-a-1"].pty_cols).to_equal(160)
+        expect(mux.sessions["uid-a-1"].pty_rows).to_equal(48)
+        mux = pane_mux_apply_resize_v1(mux, "uid-a-1", 1, "cs-a1", lease1.lease_id, lease1.epoch, 80, 24, 1270).unwrap()
+        expect(mux.sessions["uid-a-1"].pty_cols).to_equal(80)
+
+        step("Explicitly transfer writer control to CS-A2 and verify stale CS-A1 write & disconnect no-replay")
+        val (mux_w2, lease2) = pane_mux_take_control_v1(mux, "uid-a-1", 1, "bob", "cs-a2", "lease-2", 1300, 60000, true).unwrap()
+        mux = mux_w2
+        expect(pane_mux_apply_input_v1(mux, "uid-a-1", 1, "cs-a1", lease1.lease_id, lease1.epoch, 99, "stale", 1310).unwrap_err()).to_equal("pane-input-unauthorized")
+        expect(pane_mux_apply_input_v1(mux, "uid-a-1", 1, "cs-a2", lease2.lease_id, lease1.epoch, 99, "stale-ep", 1310).unwrap_err()).to_equal("writer-epoch-stale")
+
+        var c2 = remote_client_apply_snapshot_v1(remote_client_session_new_v1("uid-a-1", "sim-a", "cs-a2", 1, 1300), 1, "synced", 1310)
+        c2 = remote_client_grant_writer_v1(c2, lease2.lease_id, lease2.epoch).unwrap()
+        c2 = remote_client_queue_raw_bytes_v1(c2, _ascii_bytes("uncertain-tail"))
+        c2 = remote_client_on_link_loss_v1(c2, 5310, "transport-drop")
+        expect(remote_client_can_write_v1(c2)).to_equal(false)
+        expect(c2.pending_raw_carry.len()).to_equal(0)
+        expect(remote_client_age_label_v1(c2, 9310)).to_equal("READ-ONLY · link lost 8s ago")
+        c2 = remote_client_begin_reconnect_v1(c2)
+        c2 = remote_client_apply_snapshot_v1(c2, 2, "resynced", 9400)
+        # Re-sending input_seq 1 deduplicates at-most-once on mux
+        val (m_first, out1) = pane_mux_apply_input_v1(mux, "uid-a-1", 1, "cs-a2", lease2.lease_id, lease2.epoch, 1, "ONCE_MARKER\r", 9410).unwrap()
+        mux = m_first
+        expect(out1).to_equal("applied")
+        val (_m_dup, out2) = pane_mux_apply_input_v1(mux, "uid-a-1", 1, "cs-a2", lease2.lease_id, lease2.epoch, 1, "ONCE_MARKER\r", 9420).unwrap()
+        expect(out2).to_equal("duplicate-ignored")
+
+        # Slow viewer gap recovery
+        var m_gap = mux
+        var burst = 0
+        while burst < 70:
+            m_gap = pane_mux_push_output_v1(m_gap, "uid-a-1", "chunk-" + burst.to_text(), "snap-" + burst.to_text()).unwrap()
+            burst = burst + 1
+        val (_m_after_read, frames_a1, snap_a1) = pane_mux_read_output_v1(m_gap, "uid-a-1", "cs-a1")
+        expect(frames_a1.len()).to_equal(0)
+        expect(snap_a1.unwrap().is_snapshot).to_equal(true)
+
+    it "REQ-CSO-08: handles 2-row partial failure/retry and sim-a restart reconciliation with worktree preservation":
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _stage_a_worker_inv("sim-a", "127.0.0.1:49200", "tok-sim-a"))
+
+        val p0 = _stage_a_plan("uid-row-0", "sim-a", 0, "writer", 80, 24)
+        val p1 = _stage_a_plan("uid-row-1", "sim-a", 1, "writer", 80, 24)
+        val (r1, fp0) = caret_registry_prepare_launch_v1(reg, p0, 10000).unwrap()
+        val (r2, fp1) = caret_registry_prepare_launch_v1(r1, p1, 10000).unwrap()
+        reg = r2
+
+        reg = caret_registry_apply_receipt_checked_v1(reg, fp0.request_uid, _stage_a_receipt(fp0, "ag-0", "ctr-0", "%p0", 1, "")).0
+        reg = caret_registry_apply_receipt_checked_v1(reg, fp1.request_uid, _stage_a_receipt(fp1, "", "", "", 1, "container-start-failed")).0
+        expect(reg.allocations["uid-row-0"].state).to_equal("Running")
+        expect(reg.allocations["uid-row-1"].state).to_equal("Failed")
+
+        # Retry row 1 without touching healthy row 0
+        val (r3, fp1_retry) = caret_registry_relaunch_v1(reg, "uid-row-1", 11000).unwrap()
+        reg = caret_registry_apply_receipt_checked_v1(r3, fp1_retry.request_uid, _stage_a_receipt(fp1_retry, "ag-1", "ctr-1", "%p1", 2, "")).0
+        expect(reg.allocations["uid-row-0"].state).to_equal("Running")
+        expect(reg.allocations["uid-row-1"].state).to_equal("Running")
+        expect(reg.allocations["uid-row-1"].generation).to_equal(2)
+
+        # Simulate sim-a restart where row-0 survives and row-1 disappeared -> RecoveryRequired, no local fallback
+        reg = caret_registry_mark_uncertain_v1(reg, "uid-row-0")
+        reg = caret_registry_reconcile_restart_v1(reg, "sim-a", ["uid-row-0"])
+        expect(reg.allocations["uid-row-0"].state).to_equal("Running")
+        expect(reg.allocations["uid-row-1"].state).to_equal("RecoveryRequired")
+        expect(reg.allocations["uid-row-1"].receipt.unwrap().worktree_path).to_contain("uid-row-1")

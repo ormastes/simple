@@ -1,0 +1,308 @@
+# Type layout - platform predicates, primitives, and struct/packed layout.
+use compiler.types._TypeLayout.arch_and_verify.{compute_c_layout, compute_transparent_layout}
+use compiler.common.layout_attributes.{PlatformBit, PlatformPredicate, PlatformVariant, TypeLayoutKind, LayoutAttr}
+# Type Layout Computation
+#
+# Computes memory layout for types including:
+# - Size in bytes
+# - Alignment requirements
+# - Field offsets
+# - Padding
+#
+# Supports layout attributes:
+# - @repr("C")   - C-compatible layout
+# - @repr("packed") or @packed - No padding between fields
+# - @repr("transparent") - Same layout as single field
+# - @align(N)    - Minimum alignment (power of 2)
+#
+# Architecture-aware sizing:
+# - usize/isize scale with pointer size (8/16/32/64-bit)
+# - Alignment rules vary by architecture
+#
+# Example:
+#   @repr("C")
+#   @align(16)
+#   struct AlignedData:
+#       x: i32
+#       y: i32
+
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.hir.hir_definitions.{HirField}
+use std.common.target.{TargetArch}
+
+
+# Single field layout information
+struct FieldLayout:
+    name: text
+    type_: HirType
+    offset: i64     # Byte offset from struct start
+    size: i64       # Size of field in bytes
+    align: i64      # Alignment of field
+    has_bits: bool
+    bits_width: i64
+    bit_offset: i64 # Bit offset within the storage unit when has_bits is true
+
+
+# ============================================================================
+# FieldLayout Methods (was: impl FieldLayout:)
+# ============================================================================
+
+# Complete type layout
+struct TypeLayout:
+    size: i64               # Total size in bytes
+    align: i64              # Required alignment
+    fields: [FieldLayout]   # Field layouts (for struct/class)
+    stride: i64             # Size when used in array (size rounded up to align)
+
+
+# ============================================================================
+# TypeLayout Methods (was: impl TypeLayout:)
+# ============================================================================
+
+# Primitive type sizes (in bytes)
+pub fn primitive_size(type_name: text) -> i64?:
+    match type_name:
+        case "i8": Some(1)
+        case "u8": Some(1)
+        case "bool": Some(1)
+        case "i16": Some(2)
+        case "u16": Some(2)
+        case "i32": Some(4)
+        case "u32": Some(4)
+        case "f32": Some(4)
+        case "char": Some(4)
+        case "i64": Some(8)  # Assuming 64-bit
+        case "u64": Some(8)  # Assuming 64-bit
+        case "f64": Some(8)  # Assuming 64-bit
+        case "isize": Some(8)  # Assuming 64-bit
+        case "usize": Some(8)  # Assuming 64-bit
+        case "i128": Some(16)
+        case "u128": Some(16)
+        case "()": Some(0)
+        case "unit": Some(0)
+        case "void": Some(0)
+        case _: None
+
+# Primitive type alignment (in bytes)
+pub fn primitive_align(type_name: text) -> i64?:
+    match type_name:
+        case "i8": Some(1)
+        case "u8": Some(1)
+        case "bool": Some(1)
+        case "i16": Some(2)
+        case "u16": Some(2)
+        case "i32": Some(4)
+        case "u32": Some(4)
+        case "f32": Some(4)
+        case "char": Some(4)
+        case "i64": Some(8)
+        case "u64": Some(8)
+        case "f64": Some(8)
+        case "isize": Some(8)
+        case "usize": Some(8)
+        case "i128": Some(16)
+        case "u128": Some(16)
+        case "()": Some(1)  # ZST has alignment 1
+        case "unit": Some(1)  # ZST has alignment 1
+        case "void": Some(1)  # ZST has alignment 1
+        case _: None
+
+# Convert HirType to its primitive name for use with primitive_size/primitive_align
+pub fn type__to_text(type_: HirType) -> text:
+    match type_.kind:
+        case HirTypeKind.Int(bits, signed):
+            if signed:
+                "i{bits}"
+            else:
+                "u{bits}"
+        case HirTypeKind.Float(bits):
+            "f{bits}"
+        case HirTypeKind.Bool:
+            "bool"
+        case HirTypeKind.Char:
+            "char"
+        case HirTypeKind.Unit:
+            "unit"
+        case _:
+            ""
+
+# Return effective alignment: explicit if set, else the natural max_align
+pub fn attr_effective_align(attr: LayoutAttr, max_align: i64) -> i64:
+    if attr.has_explicit_align:
+        attr.explicit_align
+    else:
+        max_align
+
+pub fn platform_cpu_for_arch(arch: TargetArch) -> text:
+    match arch:
+        case TargetArch.X86_64: "x86_64"
+        case TargetArch.X86: "x86"
+        case TargetArch.Aarch64: "aarch64"
+        case TargetArch.Arm: "arm"
+        case TargetArch.ARM: "arm"
+        case TargetArch.Riscv64: "riscv64"
+        case TargetArch.RiscV64: "riscv64"
+        case TargetArch.Riscv32: "riscv32"
+        case TargetArch.RiscV32: "riscv32"
+        case TargetArch.Wasm64: "wasm64"
+        case TargetArch.Wasm32: "wasm32"
+        case TargetArch.AVR: "avr"
+        case TargetArch.Avr: "avr"
+        case TargetArch.MCS51: "mcs51"
+        case TargetArch.I8086: "i8086"
+        case TargetArch.MSP430: "msp430"
+        case TargetArch.Host: "x86_64"
+
+pub fn platform_pointer_bit_for_arch(arch: TargetArch) -> PlatformBit:
+    match arch:
+        case TargetArch.X86_64: PlatformBit.Bits64
+        case TargetArch.Aarch64: PlatformBit.Bits64
+        case TargetArch.Riscv64: PlatformBit.Bits64
+        case TargetArch.RiscV64: PlatformBit.Bits64
+        case TargetArch.Wasm64: PlatformBit.Bits64
+        case TargetArch.Host: PlatformBit.Bits64
+        case TargetArch.X86: PlatformBit.Bits32
+        case TargetArch.Arm: PlatformBit.Bits32
+        case TargetArch.ARM: PlatformBit.Bits32
+        case TargetArch.Riscv32: PlatformBit.Bits32
+        case TargetArch.RiscV32: PlatformBit.Bits32
+        case TargetArch.Wasm32: PlatformBit.Bits32
+        case TargetArch.AVR: PlatformBit.Bits16
+        case TargetArch.Avr: PlatformBit.Bits16
+        case TargetArch.MCS51: PlatformBit.Bits16
+        case TargetArch.I8086: PlatformBit.Bits16
+        case TargetArch.MSP430: PlatformBit.Bits16
+        case _: PlatformBit.Pointer
+
+pub fn platform_bit_matches_arch(bit: PlatformBit, arch: TargetArch) -> bool:
+    match bit:
+        case PlatformBit.Pointer: true
+        case _:
+            bit == platform_pointer_bit_for_arch(arch)
+
+pub fn platform_predicate_matches_arch(pred: PlatformPredicate, arch: TargetArch) -> bool:
+    if pred.has_cpu and pred.cpu != platform_cpu_for_arch(arch):
+        return false
+    if pred.has_bit and not platform_bit_matches_arch(pred.bit, arch):
+        return false
+    true
+
+pub fn platform_predicate_specificity(pred: PlatformPredicate) -> i64:
+    var score: i64 = 0
+    if pred.has_cpu:
+        score = score + 1
+    if pred.has_os:
+        score = score + 1
+    if pred.has_abi:
+        score = score + 1
+    if pred.has_bit:
+        score = score + 1
+    score
+
+pub fn platform_select_variant_for_arch(variants: [PlatformVariant], arch: TargetArch) -> PlatformVariant?:
+    var best_index: i64 = -1
+    var best_score: i64 = -1
+    var fallback_index: i64 = -1
+
+    var variant_index = 0
+    while variant_index < variants.len():
+        val variant: PlatformVariant = variants[variant_index]
+        if variant.predicate.has_default:
+            if fallback_index < 0:
+                fallback_index = variant_index
+            variant_index = variant_index + 1
+            continue
+
+        if platform_predicate_matches_arch(variant.predicate, arch):
+            val score = platform_predicate_specificity(variant.predicate)
+            if score > best_score:
+                best_index = variant_index
+                best_score = score
+        variant_index = variant_index + 1
+
+    if best_index >= 0:
+        return Some(variants[best_index])
+    if fallback_index >= 0:
+        return Some(variants[fallback_index])
+    None
+
+# Get size of a type
+pub fn size_of_type(type_: HirType) -> i64:
+    val name = type__to_text(type_)
+    primitive_size(name) ?? 8  # Default to pointer size
+
+# Get alignment of a type
+pub fn align_of_type(type_: HirType) -> i64:
+    val name = type__to_text(type_)
+    primitive_align(name) ?? 8  # Default to pointer alignment
+
+# Reorder struct fields by size descending (insertion sort, stable).
+pub fn reorder_fields_by_size(fields: [HirField]) -> [HirField]:
+    var indices: [i64] = []
+    var sizes: [i64] = []
+    var i: i64 = 0
+    while i < fields.len():
+        indices.push(i)
+        sizes.push(size_of_type(fields[i].type_))
+        i = i + 1
+
+    i = 1
+    while i < indices.len():
+        var j = i
+        while j > 0 and sizes[indices[j - 1]] < sizes[indices[j]]:
+            val tmp = indices[j]
+            indices[j] = indices[j - 1]
+            indices[j - 1] = tmp
+            j = j - 1
+        i = i + 1
+
+    var result: [HirField] = []
+    for idx in indices:
+        result.push(fields[idx])
+    result
+
+# Compute layout for a struct
+pub fn compute_struct_layout(fields: [HirField], attr: LayoutAttr) -> TypeLayout:
+    match attr.layout_kind:
+        case TypeLayoutKind.Packed:
+            compute_packed_layout(fields)
+        case TypeLayoutKind.C:
+            compute_c_layout(fields, attr)
+        case TypeLayoutKind.Transparent:
+            compute_transparent_layout(fields)
+        case TypeLayoutKind.Simple:
+            if attr.is_compactq:
+                compute_packed_layout(if attr.is_preserve_order: fields else: reorder_fields_by_size(fields))
+            elif attr.is_preserve_order:
+                compute_c_layout(fields, attr)
+            else:
+                compute_c_layout(reorder_fields_by_size(fields), attr)
+
+# Packed layout: no padding, alignment = 1
+pub fn compute_packed_layout(fields: [HirField]) -> TypeLayout:
+    var field_layouts: [FieldLayout] = []
+    var offset: i64 = 0
+
+    for raw_field in fields:
+        val field: HirField = raw_field
+        val size = size_of_type(field.type_)
+        field_layouts.push(FieldLayout(
+            name: field.name,
+            type_: field.type_,
+            offset: offset,
+            size: size,
+            align: 1,
+            has_bits: field.has_bits_attr,
+            bits_width: if field.has_bits_attr: field.bits_width else: 0,
+            bit_offset: 0
+        ))
+        offset = offset + size
+
+    TypeLayout(
+        size: offset,
+        align: 1,
+        fields: field_layouts,
+        stride: offset
+    )
+
+# C ABI layout: fields in order, each aligned

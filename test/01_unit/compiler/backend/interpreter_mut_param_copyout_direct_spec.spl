@@ -1,0 +1,84 @@
+# Direct (no embedded frontend) probe of `mut` container parameter copy-out.
+# Unlike interpreter_mut_param_copyout_spec, which drives parse_full_frontend
+# inside the interpreter, this spec runs the shapes as ordinary code, so the
+# Stage 2 slim-core binary (no `test` command) executes them directly via `run`.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+#
+# doc/08_tracking/bug/backend_interp_mut_array_param_index_store_lost_2026-12-12.md
+
+use std.spec.{describe, it, expect}
+
+fn set_mut(mut items: [text]):
+    items[0] = "z"
+
+fn push_mut(mut items: [text]):
+    items.push("p")
+
+fn set_i64(mut xs: [i64]):
+    xs[0] = 9
+
+fn mark2(mut live: [[bool]], o: i64, s: i64) -> (i64, i64):
+    live[o][s] = true
+    (o, s)
+
+fn grow(mut xs: [i64], n: i64):
+    if n == 0:
+        return
+    xs.push(n)
+    xs[0] = xs[0] + n
+    grow(xs, n - 1)
+
+fn copyout_probe_line() -> text:
+    var a = ["x", "y"]
+    set_mut(a)
+    var b = ["x", "y"]
+    push_mut(b)
+    var d = [1, 2]
+    set_i64(d)
+    var live = [[false, false], [false, false]]
+    val m = mark2(live, 1, 0)
+    var g = [0]
+    grow(g, 3)
+    "a={a[0]},{a[1]} b={b.len()} d={d[0]} live10={live[1][0]} m={m.0},{m.1} g0={g[0]} glen={g.len()}"
+
+# Shape of _macho_trie_insert (src/compiler/70.backend/linker/macho/export_trie.spl):
+# a recursive helper that read-modify-writes struct elements of a `mut [Struct]`
+# parameter, pushes new elements, and recurses on the same array.
+struct CoTrieNode:
+    hits: i64
+    kids: [i64]
+
+fn co_trie_insert(mut nodes: [CoTrieNode], idx: i64, depth: i64):
+    var n = nodes[idx]
+    n.hits = n.hits + 1
+    nodes[idx] = n
+    if depth == 0:
+        return
+    if nodes[idx].kids.len() > 0 and depth == 1:
+        co_trie_insert(nodes, nodes[idx].kids[0], depth - 1)
+        return
+    val child = nodes.len()
+    nodes.push(CoTrieNode(hits: 0, kids: []))
+    var parent = nodes[idx]
+    parent.kids.push(child)
+    nodes[idx] = parent
+    co_trie_insert(nodes, child, depth - 1)
+
+fn co_trie_line() -> text:
+    var nodes = [CoTrieNode(hits: 0, kids: [])]
+    co_trie_insert(nodes, 0, 2)
+    co_trie_insert(nodes, 0, 1)
+    co_trie_insert(nodes, 0, 3)
+    var hits: [text] = []
+    for node in nodes:
+        hits.push(node.hits.to_text())
+    val joined = hits.join(",")
+    "len={nodes.len()} hits={joined} k0={nodes[0].kids.len()}"
+
+describe "mut container parameter copy-out (direct)":
+    it "propagates index stores, pushes, nested stores and recursive stores":
+        expect(copyout_probe_line()).to_equal("a=z,y b=3 d=9 live10=true m=1,0 g0=6 glen=4")
+
+    it "propagates struct-element read-modify-write through a recursive mut [Struct] helper":
+        expect(co_trie_line()).to_equal("len=6 hits=3,2,1,1,1,1 k0=2")

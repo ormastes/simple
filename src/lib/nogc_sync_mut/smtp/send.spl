@@ -1,0 +1,494 @@
+@allow(unnamed_duplicate_typed_args) # reason: positional API -- arg order is conventional
+use std.nogc_sync_mut.smtp.mime.{
+    mime_type_text_plain, mime_type_text_html,
+    mime_type_multipart_alternative, mime_type_multipart_mixed,
+    mime_type_application_octet_stream,
+    mime_generate_boundary, mime_boundary_start, mime_boundary_end,
+    mime_encode_header_value
+}
+use std.nogc_sync_mut.smtp.utilities.{base64_encode_with_line_breaks}
+use std.common.base_encoding.utilities.{base_encoding_text_to_bytes}
+# Email Address Validation and Parsing
+
+fn email_is_valid_char(ch: text) -> bool:
+    if ch == "@":
+        return true
+    if ch == ".":
+        return true
+    if ch == "-":
+        return true
+    if ch == "_":
+        return true
+    if ch == "+":
+        return true
+
+    var is_alpha = ch >= "a" and ch <= "z"
+    if is_alpha:
+        return true
+
+    var is_upper = ch >= "A" and ch <= "Z"
+    if is_upper:
+        return true
+
+    var is_digit = ch >= "0" and ch <= "9"
+    return is_digit
+
+fn email_validate(email: text) -> bool:
+    var at_pos = email.index_of("@")
+    if at_pos == -1:
+        return false
+
+    var at_count = 0
+    var i = 0
+    var len = email.byte_len()
+    while i < len:
+        var ch = email.substring(i, i + 1)
+        if ch == "@":
+            at_count = at_count + 1
+        i = i + 1
+
+    if at_count != 1:
+        return false
+
+    var local_part = email.substring(0, at_pos)
+    var domain_part_start = at_pos + 1
+    var domain_part = email.substring(domain_part_start, len)
+
+    if local_part.length() == 0:
+        return false
+    if domain_part.length() == 0:
+        return false
+
+    var dot_pos = domain_part.index_of(".")
+    if dot_pos == -1:
+        return false
+
+    return true
+
+fn email_parse_local_part(email: text) -> text:
+    var at_pos = email.index_of("@")
+    if at_pos == -1:
+        return ""
+    return email.substring(0, at_pos)
+
+fn email_parse_domain(email: text) -> text:
+    var at_pos = email.index_of("@")
+    if at_pos == -1:
+        return ""
+    var start = at_pos + 1
+    var len = email.byte_len()
+    return email.substring(start, len)
+
+fn email_parse_display_name(full_address: text) -> text:
+    var start_bracket = full_address.index_of("<")
+    if start_bracket == -1:
+        return ""
+    var display = full_address.substring(0, start_bracket)
+    return display.trim()
+
+fn email_parse_address(full_address: text) -> text:
+    var start_bracket = full_address.index_of("<")
+    var end_bracket = full_address.index_of(">")
+
+    if start_bracket == -1:
+        return full_address.trim()
+
+    if end_bracket == -1:
+        return full_address.trim()
+
+    var start_pos = start_bracket + 1
+    return full_address.substring(start_pos, end_bracket)
+
+fn email_format_address(email: text, display_name: text) -> text:
+    if display_name.length() == 0:
+        return email
+    return "{display_name} <{email}>"
+
+fn email_list_to_recipients(emails: text) -> [text]:
+    var parts = emails.split(",")
+    var result: [text] = []
+    var i = 0
+    var count = parts.length()
+
+    while i < count:
+        var email = parts.get(i)
+        var trimmed = email.trim()
+        if trimmed.length() > 0:
+            result.push(trimmed)
+        i = i + 1
+
+    return result
+
+# One header-value line: CR, LF and NUL are removed, so the value can never
+# end its header field. (Bytes are scanned only to find NUL; the text is
+# returned untouched when it is already one line.)
+fn email_sanitize_subject(subject: text) -> text:
+    var result = subject.replace("\r", "")
+    var result2 = result.replace("\n", "")
+    var has_nul = false
+    for raw in base_encoding_text_to_bytes(result2):
+        if (raw as i64) == 0:
+            has_nul = true
+    if not has_nul:
+        return result2
+    var kept = ""
+    var i = 0
+    val n = result2.byte_len()
+    var start = 0
+    val bytes = base_encoding_text_to_bytes(result2)
+    while i < n:
+        if (bytes[i] as i64) == 0:
+            kept = kept + result2.substring(start, i)
+            start = i + 1
+        i = i + 1
+    kept + result2.substring(start, n)
+
+fn email_sanitize_body(body: text) -> text:
+    var result = body.replace("\n.\n", "\n..\n")
+    var result2 = result.replace("\r\n.\r\n", "\r\n..\r\n")
+    return result2
+
+fn smtp_dot_stuff(body: text) -> text:
+    """RFC 5321 §4.5.2 dot-stuffing: prefix every line beginning with '.' with
+    an extra '.'.  Also appends the DATA terminator <CRLF>.<CRLF>.
+
+    Works on CRLF-normalised input.  A line beginning with '.' is any line
+    where the first character after the preceding CRLF is '.'.
+    """
+    # Normalise bare LF and bare CR to CRLF first: a lone CR is a line break to
+    # some receivers, so "\r.\r" must not reach the wire as an unstuffed dot.
+    var normalised = body.replace("\r\n", "\n")
+    var normalised_cr = normalised.replace("\r", "\n")
+    var normalised2 = normalised_cr.replace("\n", "\r\n")
+
+    val lines = normalised2.split("\r\n")
+    var stuffed: [text] = []
+    var i = 0
+    var line_count = lines.length()
+    while i < line_count:
+        val line = lines[i]
+        if line.length() > 0:
+            val first = line.char_at(0)
+            if first == ".":
+                stuffed.push("." + line)
+            else:
+                stuffed.push(line)
+        else:
+            stuffed.push(line)
+        i = i + 1
+    stuffed.join("\r\n") + "\r\n.\r\n"
+
+fn smtp_undot_stuff(stuffed_body: text) -> text:
+    """Reverse dot-stuffing: remove the leading extra '.' from doubled-dot
+    lines.  Strips the trailing <CRLF>.<CRLF> terminator if present.
+    """
+    var body = stuffed_body
+    # Strip DATA terminator
+    if body.ends_with("\r\n.\r\n"):
+        val end = body.length() - 5
+        body = body.substring(0, end)
+
+    val lines = body.split("\r\n")
+    var out: [text] = []
+    var i = 0
+    var out_count = lines.length()
+    while i < out_count:
+        val line = lines[i]
+        if line.length() >= 2:
+            val first  = line.char_at(0)
+            val second = line.char_at(1)
+            if first == "." and second == ".":
+                val rest = line.substring(1, line.byte_len())
+                out.push(rest)
+            else:
+                out.push(line)
+        else:
+            out.push(line)
+        i = i + 1
+    out.join("\r\n")
+
+# Email Headers (RFC 5322)
+#
+# Every header line is produced by header_field: the name must match the
+# field-name grammar (§2.2: printable US-ASCII except ":"), and the value is
+# one logical line (email_sanitize_subject removes CR / LF / NUL), so caller
+# text can never start a second header field (Bcc: injection) or end the
+# header block. A name outside the grammar yields "" (no header at all).
+# A non-ASCII Subject is sent as RFC 2047 encoded-words instead of raw 8-bit.
+
+@allow(primitive_api) # reason: bool reports whether text matches the RFC 5322 field-name grammar
+pub fn header_name_is_valid(name: text) -> bool:
+    val bytes = base_encoding_text_to_bytes(name)
+    if bytes.len() == 0:
+        return false
+    for raw in bytes:
+        val b = raw as i64
+        if b < 33 or b > 126 or b == 58:
+            return false
+    true
+
+pub fn header_field(name: text, value: text) -> text:
+    if not header_name_is_valid(name):
+        return ""
+    val safe = email_sanitize_subject(value)
+    return "{name}: {safe}\r\n"
+
+# `value` as an RFC 5322 quoted-string parameter value (filename="..."): one
+# line, with `\` and `"` escaped so it cannot close the quotes and add a
+# parameter.
+pub fn header_param_quoted(value: text) -> text:
+    val one_line = email_sanitize_subject(value)
+    val esc_bs = one_line.replace("\\", "\\\\")
+    val esc_q = esc_bs.replace("\"", "\\\"")
+    "\"" + esc_q + "\""
+
+# "<id>" for Message-ID / In-Reply-To / References: one line, and the id cannot
+# close its own angle brackets.
+pub fn header_msg_id_value(id: text) -> text:
+    val one_line = email_sanitize_subject(id)
+    val no_lt = one_line.replace("<", "")
+    val no_gt = no_lt.replace(">", "")
+    "<" + no_gt + ">"
+
+pub fn header_from(email: text) -> text:
+    header_field("From", email)
+
+pub fn header_to(email: text) -> text:
+    header_field("To", email)
+
+fn header_cc(email: text) -> text:
+    header_field("Cc", email)
+
+fn header_bcc(email: text) -> text:
+    header_field("Bcc", email)
+
+# The encoded-word folding ("\r\n ") is added after the value is one line.
+pub fn header_subject(subject: text) -> text:
+    val safe = mime_encode_header_value(email_sanitize_subject(subject))
+    return "Subject: {safe}\r\n"
+
+pub fn header_date(date: text) -> text:
+    header_field("Date", date)
+
+pub fn header_message_id(id: text) -> text:
+    header_field("Message-ID", header_msg_id_value(id))
+
+pub fn header_content_type(content_type: text) -> text:
+    header_field("Content-Type", content_type)
+
+fn header_content_transfer_encoding(encoding: text) -> text:
+    header_field("Content-Transfer-Encoding", encoding)
+
+fn header_mime_version() -> text:
+    return "MIME-Version: 1.0\r\n"
+
+pub fn header_reply_to(email: text) -> text:
+    header_field("Reply-To", email)
+
+pub fn header_sender(email: text) -> text:
+    header_field("Sender", email)
+
+pub fn header_return_path(email: text) -> text:
+    header_field("Return-Path", header_msg_id_value(email))
+
+pub fn header_content_disposition(disposition: text) -> text:
+    header_field("Content-Disposition", disposition)
+
+pub fn header_custom(name: text, value: text) -> text:
+    header_field(name, value)
+
+# Header Folding (RFC 5322)
+
+fn header_fold_line(header: text, max_length: i64) -> text:
+    var len = header.length()
+    if len <= max_length:
+        return header
+
+    var parts: [text] = []
+    var current_line = ""
+    var words = header.split(" ")
+    var word_idx = 0
+    var word_count = words.length()
+
+    while word_idx < word_count:
+        var word = words.get(word_idx)
+        var test_line = current_line
+        if test_line.length() > 0:
+            test_line = test_line + " "
+        test_line = test_line + word
+
+        if test_line.length() > max_length:
+            if current_line.length() > 0:
+                parts.push(current_line + "\r\n ")
+                current_line = word
+            else:
+                parts.push(word + "\r\n ")
+                current_line = ""
+        else:
+            current_line = test_line
+
+        word_idx = word_idx + 1
+
+    if current_line.length() > 0:
+        parts.push(current_line)
+
+    return parts.join("")
+
+fn header_unfold(header: text) -> text:
+    var result = header.replace("\r\n ", " ")
+    var result2 = result.replace("\r\n\t", " ")
+    return result2
+
+# Message Building
+
+fn message_build_simple(from: text, to: text, subject: text, body: text) -> text:
+    var parts: [text] = []
+    parts.push(header_from(from))
+    parts.push(header_to(to))
+    parts.push(header_subject(subject))
+    parts.push(header_content_type(mime_type_text_plain()))
+    parts.push("\r\n")
+    parts.push(body)
+    parts.push("\r\n")
+    return parts.join("")
+
+fn message_build_html(from: text, to: text, subject: text, html_body: text) -> text:
+    var parts: [text] = []
+    parts.push(header_from(from))
+    parts.push(header_to(to))
+    parts.push(header_subject(subject))
+    parts.push(header_content_type(mime_type_text_html()))
+    parts.push("\r\n")
+    parts.push(html_body)
+    parts.push("\r\n")
+    return parts.join("")
+
+fn message_build_multipart_alternative(from: text, to: text, subject: text, text_body: text, html_body: text) -> text:
+    var boundary = mime_generate_boundary()
+    var content_type = mime_type_multipart_alternative() + "; boundary=\"{boundary}\""
+
+    var parts: [text] = []
+    parts.push(header_from(from))
+    parts.push(header_to(to))
+    parts.push(header_subject(subject))
+    parts.push(header_mime_version())
+    parts.push(header_content_type(content_type))
+    parts.push("\r\n")
+
+    parts.push(mime_boundary_start(boundary))
+    parts.push(header_content_type(mime_type_text_plain()))
+    parts.push("\r\n")
+    parts.push(text_body)
+    parts.push("\r\n\r\n")
+
+    parts.push(mime_boundary_start(boundary))
+    parts.push(header_content_type(mime_type_text_html()))
+    parts.push("\r\n")
+    parts.push(html_body)
+    parts.push("\r\n\r\n")
+
+    parts.push(mime_boundary_end(boundary))
+    return parts.join("")
+
+pub fn message_build_with_attachment(from: text, to: text, subject: text, body: text, attachment_name: text, attachment_data: text) -> text:
+    var boundary = mime_generate_boundary()
+    var content_type = mime_type_multipart_mixed() + "; boundary=\"{boundary}\""
+
+    var parts: [text] = []
+    parts.push(header_from(from))
+    parts.push(header_to(to))
+    parts.push(header_subject(subject))
+    parts.push(header_mime_version())
+    parts.push(header_content_type(content_type))
+    parts.push("\r\n")
+
+    parts.push(mime_boundary_start(boundary))
+    parts.push(header_content_type(mime_type_text_plain()))
+    parts.push("\r\n")
+    parts.push(body)
+    parts.push("\r\n\r\n")
+
+    parts.push(mime_boundary_start(boundary))
+    parts.push(header_content_type(mime_type_application_octet_stream()))
+    var disposition = "attachment; filename=" + header_param_quoted(attachment_name)
+    parts.push(header_content_disposition(disposition))
+    parts.push(header_content_transfer_encoding("base64"))
+    parts.push("\r\n")
+    var encoded_attachment = base64_encode_with_line_breaks(attachment_data, 76)
+    parts.push(encoded_attachment)
+    parts.push("\r\n\r\n")
+
+    parts.push(mime_boundary_end(boundary))
+    return parts.join("")
+
+pub fn message_build_reply(original_message_id: text, from: text, to: text, subject: text, body: text) -> text:
+    var parts: [text] = []
+    parts.push(header_from(from))
+    parts.push(header_to(to))
+    parts.push(header_subject(subject))
+    parts.push(header_custom("In-Reply-To", header_msg_id_value(original_message_id)))
+    parts.push(header_custom("References", header_msg_id_value(original_message_id)))
+    parts.push(header_content_type(mime_type_text_plain()))
+    parts.push("\r\n")
+    parts.push(body)
+    parts.push("\r\n")
+    return parts.join("")
+
+fn message_build_forward(original_from: text, from: text, to: text, subject: text, original_body: text, preamble: text) -> text:
+    var parts: [text] = []
+    parts.push(header_from(from))
+    parts.push(header_to(to))
+    parts.push(header_subject(subject))
+    parts.push(header_content_type(mime_type_text_plain()))
+    parts.push("\r\n")
+    parts.push(preamble)
+    parts.push("\r\n\r\n")
+    parts.push("---------- Forwarded message ---------\r\n")
+    parts.push("From: {original_from}\r\n")
+    parts.push("\r\n")
+    parts.push(original_body)
+    parts.push("\r\n")
+    return parts.join("")
+
+fn message_terminate() -> text:
+    return "\r\n.\r\n"
+
+# Message Parsing Utilities
+
+fn message_extract_header(message: text, header_name: text) -> text:
+    var search = header_name + ":"
+    var start = message.index_of(search)
+    if start == -1:
+        return ""
+
+    var value_start = start + search.length()
+    var line_end = message.index_of("\r\n", value_start)
+
+    if line_end == -1:
+        var len = message.byte_len()
+        return message.substring(value_start, len).trim()
+
+    return message.substring(value_start, line_end).trim()
+
+fn message_extract_body(message: text) -> text:
+    var separator = "\r\n\r\n"
+    var pos = message.index_of(separator)
+    if pos == -1:
+        return ""
+    var body_start = pos + 4
+    var len = message.byte_len()
+    return message.substring(body_start, len)
+
+fn message_has_header(message: text, header_name: text) -> bool:
+    var search = header_name + ":"
+    var pos = message.index_of(search)
+    return pos != -1
+
+fn message_id_generate(domain: text) -> text:
+    var timestamp = "1234567890"
+    var random = "abcdef"
+    return "{timestamp}.{random}@{domain}"
+
+fn date_rfc5322_format(timestamp: i64) -> text:
+    return "Mon, 01 Jan 2024 12:00:00 +0000"
+

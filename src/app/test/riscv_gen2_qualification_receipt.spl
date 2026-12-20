@@ -1,0 +1,443 @@
+# Pure-Simple RISC-V Gen2 HWIR qualification-receipt contract and writer.
+#
+# This module never executes RV32/RV64 commands. It only retains pre-existing,
+# hash-bound evidence from an admitted Stage-4 CLI into a fresh run directory.
+
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists,
+    file_is_regular_no_follow}
+use std.nogc_sync_mut.io_runtime.{file_copy, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_async_mut.io.env_ops.{cwd}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+use std.common.crypto.sha256.{sha256_text}
+use common.provenance.stage4_compiler_provenance.{
+    stage4_compiler_provenance_from_text, stage4_compiler_provenance_reason}
+use app.cli.riscv_gen2_qualification_receipt_contract.{
+    RISCV_GEN2_QUALIFICATION_SCHEMA, RISCV_GEN2_QUALIFICATION_ROOT,
+    RISCV_GEN2_BRANCH_COVERAGE_THRESHOLD_BP, RISCV_GEN2_QUALIFICATION_PRODUCT,
+    RISCV_GEN2_QUALIFICATION_EXCLUSIONS,
+    RiscvGen2QualificationRow, RiscvGen2QualificationManifest,
+    RiscvGen2QualificationArtifacts,
+    riscv_gen2_file_sha256_hex, riscv_gen2_sha256_matches,
+    g2_hex64, g2_uint, g2_safe_relative_path, g2_safe_run_id, g2_absolute,
+    riscv_gen2_owned_file_manifest_matches,
+    riscv_gen2_parse_qualification_manifest,
+    riscv_gen2_render_qualification_receipt,
+    riscv_gen2_qualification_product_manifest_matches}
+
+# Nil when a relative path cannot be resolved (cwd unreadable); never the input.
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _g2_bound_file(path: text, expected_sha256: text) -> bool:
+    val canonical = rt_path_absolute(path) ?? ""
+    val workspace = rt_path_absolute(cwd()) ?? ""
+    if canonical == "" or workspace == "":
+        # An unresolvable path cannot be proven bound to the workspace.
+        return false
+    file_is_regular_no_follow(path) and canonical == workspace + "/" + path and
+        riscv_gen2_sha256_matches(path, expected_sha256)
+
+fn _g2_staging_prefix(row: RiscvGen2QualificationRow) -> text:
+    val suffix = "/" + row.architecture + ".vhd"
+    if not row.vhdl_path.ends_with(suffix): return ""
+    g2_absolute(row.vhdl_path[0:row.vhdl_path.len() - suffix.len()])
+
+fn _g2_testbench_entities(architecture: text) -> [text]:
+    if architecture == "rv32":
+        ["strict_trap_extended_rv32_tb",
+         "strict_trap_stateful_protocol_rv32_tb",
+         "strict_trap_identity_rv32_tb"]
+    else:
+        ["strict_trap_extended_rv64_tb",
+         "strict_trap_stateful_protocol_rv64_tb",
+         "strict_trap_identity_rv64_tb"]
+
+fn _g2_commands_match(manifest: RiscvGen2QualificationManifest) -> bool:
+    val cli = g2_absolute(manifest.cli_path)
+    if not manifest.branch_coverage_log_path.ends_with(".report"):
+        return false
+    val coverage_raw = manifest.branch_coverage_log_path[0:
+        manifest.branch_coverage_log_path.len() - ".report".len()] + ".sdn"
+    val expected_coverage = "RISCV_GEN2_ADMITTED_SIMPLE=" + cli +
+        " SIMPLE_SAFETY_PROFILE=critical SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=" +
+        coverage_raw + " " + cli + " test " +
+        "test/03_system/app/hardware/feature/riscv_gen2_hwir_foundation_spec.spl " +
+        "test/01_unit/app/riscv_gen2_qualification_receipt_spec.spl " +
+        "test/01_unit/compiler/50.mir/hwir_mixed_sequential_datapath_spec.spl " +
+        "test/01_unit/compiler/50.mir/hwir_predecode_contract_spec.spl " +
+        "--coverage --no-cache\n"
+    if file_read(manifest.branch_coverage_command_path) != expected_coverage:
+        return false
+    for row in manifest.rows:
+        val staging = _g2_staging_prefix(row)
+        if staging == "": return false
+        val vhdl = g2_absolute(row.vhdl_path)
+        val testbench = g2_absolute(row.testbench_path)
+        val workdir = staging + "/" + row.architecture + "-work"
+        val expected_product = "env SIMPLE_SAFETY_PROFILE=critical " + cli +
+            " run " + cwd() + "/src/app/cli/vhdl_compile_entry.spl" +
+            " --riscv-gen2-product " + RISCV_GEN2_QUALIFICATION_PRODUCT +
+            " --riscv-gen2-target " + row.target + " --output " + vhdl + "\n"
+        val expected_analyze = "ghdl -a --std=08 --workdir=" + workdir +
+            " " + vhdl + " " + testbench + "\n"
+        val entities = _g2_testbench_entities(row.architecture)
+        val expected_elaborate = "sh -c ghdl -e --std=08 --workdir='" + workdir +
+            "' '" + entities[0] + "' && ghdl -e --std=08 --workdir='" + workdir +
+            "' '" + entities[1] + "' && ghdl -e --std=08 --workdir='" + workdir +
+            "' '" + entities[2] + "'\n"
+        val expected_run = "sh -c ghdl -r --std=08 --workdir='" + workdir +
+            "' '" + entities[0] + "' --assert-level=error && ghdl -r --std=08 --workdir='" +
+            workdir + "' '" + entities[1] +
+            "' --assert-level=error && ghdl -r --std=08 --workdir='" + workdir +
+            "' '" + entities[2] + "' --assert-level=error\n"
+        if (file_read(row.product_command_path) != expected_product or
+                file_read(row.analyze_command_path) != expected_analyze or
+                file_read(row.elaborate_command_path) != expected_elaborate or
+                file_read(row.run_command_path) != expected_run):
+            return false
+    true
+
+fn _g2_report_uint(encoded: text, key: text) -> i64:
+    var found: i64 = -1
+    var count: i64 = 0
+    for line in encoded.split("\n"):
+        if line.starts_with(key + "="):
+            match g2_uint(line.substring(key.byte_len() + 1)):
+                case Err(_): return -1
+                case Ok(v): found = v
+            count = count + 1
+    if count == 1: found else: -1
+
+fn _g2_report_text(encoded: text, key: text) -> text:
+    var found = ""
+    var count: i64 = 0
+    for line in encoded.split("\n"):
+        if line.starts_with(key + "="):
+            found = line.substring(key.byte_len() + 1)
+            count = count + 1
+    if count == 1 and found != "": found else: ""
+
+fn _g2_coverage_report_matches(encoded: text,
+        manifest: RiscvGen2QualificationManifest) -> bool:
+    if not encoded.contains("# Coverage Report") or
+            not encoded.contains("decisions |"):
+        return false
+    val basis_points = _g2_report_uint(
+        encoded, "branch_coverage_basis_points")
+    val covered = _g2_report_uint(encoded, "branch_outcomes_covered")
+    val total = _g2_report_uint(encoded, "branch_outcomes_total")
+    if basis_points != manifest.branch_coverage_basis_points or total <= 0 or
+            covered < 0 or covered > total or covered * 10000 / total != basis_points:
+        return false
+    if _g2_report_uint(encoded, "changed_file_count") !=
+            manifest.changed_files.len():
+        return false
+    if _g2_report_text(encoded, "owned_file_list_sha256") !=
+            manifest.owned_file_list_sha256:
+        return false
+    var index: i64 = 0
+    while index < manifest.changed_files.len():
+        if _g2_report_text(encoded, "changed_file_" +
+                (index + 1).to_text()) != manifest.changed_files[index]:
+            return false
+        index = index + 1
+    var changed_rows: i64 = 0
+    for line in encoded.split("\n"):
+        if line.starts_with("changed_file_") and
+                not line.starts_with("changed_file_count="):
+            changed_rows = changed_rows + 1
+    if changed_rows != manifest.changed_files.len(): return false
+    true
+
+fn _g2_inputs_bound(manifest: RiscvGen2QualificationManifest) -> bool:
+    if (not _g2_bound_file(manifest.cli_path, manifest.cli_sha256) or
+            not _g2_bound_file(manifest.cli_provenance_path,
+                manifest.cli_provenance_sha256) or
+            not _g2_bound_file(manifest.branch_coverage_command_path,
+                manifest.branch_coverage_command_sha256) or
+            not _g2_bound_file(manifest.owned_file_manifest_path,
+                manifest.owned_file_manifest_sha256) or
+            not _g2_bound_file(manifest.branch_coverage_log_path,
+                manifest.branch_coverage_log_sha256)):
+        return false
+    if (not riscv_gen2_owned_file_manifest_matches(
+                file_read(manifest.owned_file_manifest_path),
+                manifest.changed_files) or
+            not riscv_gen2_sha256_matches(manifest.owned_file_manifest_path, manifest.owned_file_manifest_sha256)):
+        return false
+    if not _g2_coverage_report_matches(file_read(
+            manifest.branch_coverage_log_path), manifest):
+        return false
+    if not _g2_commands_match(manifest): return false
+    val provenance = stage4_compiler_provenance_from_text(
+        file_read(manifest.cli_provenance_path))
+    if (stage4_compiler_provenance_reason(provenance, manifest.cli_sha256,
+            manifest.cli_provenance_sha256) != "ready" or
+            (provenance.output_path != manifest.cli_path and
+                provenance.output_path != cwd() + "/" + manifest.cli_path) or
+            provenance.source_revision != manifest.source_revision):
+        return false
+    for row in manifest.rows:
+        if (not _g2_bound_file(row.product_command_path,
+                    row.product_command_sha256) or
+                not _g2_bound_file(row.manifest_path, row.manifest_sha256) or
+                not _g2_bound_file(row.vhdl_path, row.vhdl_sha256) or
+                not _g2_bound_file(row.testbench_path, row.testbench_sha256) or
+                not _g2_bound_file(row.analyze_command_path,
+                    row.analyze_command_sha256) or
+                not _g2_bound_file(row.analyze_log_path, row.analyze_log_sha256) or
+                not _g2_bound_file(row.elaborate_command_path,
+                    row.elaborate_command_sha256) or
+                not _g2_bound_file(row.elaborate_log_path,
+                    row.elaborate_log_sha256) or
+                not _g2_bound_file(row.run_command_path,
+                    row.run_command_sha256) or
+                not _g2_bound_file(row.run_log_path, row.run_log_sha256)):
+            return false
+        val product_manifest = file_read(row.manifest_path)
+        val vhdl = file_read(row.vhdl_path)
+        val expected_xlen = if row.architecture == "rv32": "32" else: "64"
+        val expected_config_identity = sha256_text(
+            "riscv-gen2-config/v1\n" + row.target + "\n" + row.profile +
+            "\n" + expected_xlen + "\n")
+        if (not riscv_gen2_qualification_product_manifest_matches(
+                    product_manifest, row) or
+                row.config_identity_sha256 != expected_config_identity or
+                not vhdl.contains("graph=" + row.graph_identity_sha256)):
+            return false
+    true
+
+fn _g2_copy_bound(source: text, expected_sha256: text, destination: text) -> bool:
+    if file_exists(destination) or not file_copy(source, destination): return false
+    file_is_regular_no_follow(destination) and
+        riscv_gen2_sha256_matches(destination, expected_sha256)
+
+fn _g2_retained_inputs_bound(run_dir: text, manifest_path: text,
+        manifest_sha: text, manifest: RiscvGen2QualificationManifest) -> bool:
+    if (not _g2_bound_file(run_dir + "/run_manifest.env", manifest_sha) or
+            not _g2_bound_file(run_dir + "/compiler.bin", manifest.cli_sha256) or
+            not _g2_bound_file(run_dir + "/compiler.provenance.env",
+                manifest.cli_provenance_sha256) or
+            not _g2_bound_file(run_dir + "/branch_coverage.command",
+                manifest.branch_coverage_command_sha256) or
+            not _g2_bound_file(run_dir + "/owned-files.list",
+                manifest.owned_file_manifest_sha256) or
+            not _g2_bound_file(run_dir + "/branch_coverage.log",
+                manifest.branch_coverage_log_sha256)):
+        return false
+    if (not riscv_gen2_owned_file_manifest_matches(
+                file_read(run_dir + "/owned-files.list"),
+                manifest.changed_files) or
+            not riscv_gen2_sha256_matches(run_dir + "/owned-files.list", manifest.owned_file_manifest_sha256)):
+        return false
+    var index: i64 = 0
+    while index < manifest.rows.len():
+        val row = manifest.rows[index]
+        val prefix = run_dir + "/" + row.architecture
+        if (not _g2_bound_file(prefix + ".product.command", row.product_command_sha256) or
+                not _g2_bound_file(prefix + ".manifest.json", row.manifest_sha256) or
+                not _g2_bound_file(prefix + ".vhd", row.vhdl_sha256) or
+                not _g2_bound_file(prefix + ".tb.vhd", row.testbench_sha256) or
+                not _g2_bound_file(prefix + ".analyze.command", row.analyze_command_sha256) or
+                not _g2_bound_file(prefix + ".analyze.log", row.analyze_log_sha256) or
+                not _g2_bound_file(prefix + ".elaborate.command", row.elaborate_command_sha256) or
+                not _g2_bound_file(prefix + ".elaborate.log", row.elaborate_log_sha256) or
+                not _g2_bound_file(prefix + ".run.command", row.run_command_sha256) or
+                not _g2_bound_file(prefix + ".run.log", row.run_log_sha256)):
+            return false
+        index = index + 1
+    riscv_gen2_sha256_matches(manifest_path, manifest_sha)
+
+pub fn riscv_gen2_write_qualification_receipt(
+        manifest_path: text, run_id: text
+        ) -> Result<RiscvGen2QualificationArtifacts, text>:
+    if not g2_safe_relative_path(manifest_path) or not g2_safe_run_id(run_id):
+        return Err("qualification-output-path-invalid")
+    if not file_is_regular_no_follow(manifest_path):
+        return Err("qualification-manifest-not-regular-no-follow")
+    val manifest_text = file_read(manifest_path)
+    val manifest_sha = riscv_gen2_file_sha256_hex(manifest_path)
+    if manifest_sha == "": return Err("qualification-manifest-sha256-unreadable")
+    if not g2_hex64(manifest_sha): return Err("qualification-manifest-sha256-invalid")
+    val manifest = riscv_gen2_parse_qualification_manifest(manifest_text)?
+    if not _g2_inputs_bound(manifest):
+        return Err("qualification-input-binding-invalid")
+    # The runner creates the evidence root before composition. Validate that
+    # existing root before creating or removing anything through it; otherwise
+    # a symlinked parent could redirect publication and cleanup outside the
+    # repository.
+    val workspace = rt_path_absolute(cwd()) ?? ""
+    if workspace == "":
+        return Err("qualification-workspace-unresolvable")
+    val evidence_root_abs = rt_path_absolute(RISCV_GEN2_QUALIFICATION_ROOT) ?? ""
+    if (not file_exists(RISCV_GEN2_QUALIFICATION_ROOT) or
+            evidence_root_abs == "" or
+            evidence_root_abs != workspace + "/" + RISCV_GEN2_QUALIFICATION_ROOT):
+        return Err("qualification-evidence-root-noncanonical")
+    val run_dir = RISCV_GEN2_QUALIFICATION_ROOT + "/" + run_id
+    val receipt_path = run_dir + "/qualification_receipt.json"
+    if file_exists(run_dir) or file_exists(receipt_path):
+        return Err("qualification-run-directory-exists")
+    if not dir_create_all(run_dir):
+        return Err("qualification-run-directory-create-failed")
+    val run_dir_abs = rt_path_absolute(run_dir) ?? ""
+    if run_dir_abs == "" or run_dir_abs != workspace + "/" + run_dir:
+        if not dir_remove(run_dir, true):
+            return Err("qualification-partial-run-cleanup-failed")
+        return Err("qualification-run-directory-noncanonical")
+    if (not _g2_copy_bound(manifest_path, manifest_sha, run_dir + "/run_manifest.env") or
+            not _g2_copy_bound(manifest.cli_path, manifest.cli_sha256,
+                run_dir + "/compiler.bin") or
+            not _g2_copy_bound(manifest.cli_provenance_path,
+                manifest.cli_provenance_sha256, run_dir + "/compiler.provenance.env") or
+            not _g2_copy_bound(manifest.branch_coverage_command_path,
+                manifest.branch_coverage_command_sha256,
+                run_dir + "/branch_coverage.command") or
+            not _g2_copy_bound(manifest.owned_file_manifest_path,
+                manifest.owned_file_manifest_sha256,
+                run_dir + "/owned-files.list") or
+            not _g2_copy_bound(manifest.branch_coverage_log_path,
+                manifest.branch_coverage_log_sha256, run_dir + "/branch_coverage.log")):
+        if not dir_remove(run_dir, true):
+            return Err("qualification-partial-run-cleanup-failed")
+        return Err("qualification-evidence-copy-failed")
+    var row_index: i64 = 0
+    while row_index < manifest.rows.len():
+        val row = manifest.rows[row_index]
+        val prefix = run_dir + "/" + row.architecture
+        if (not _g2_copy_bound(row.product_command_path,
+                    row.product_command_sha256, prefix + ".product.command") or
+                not _g2_copy_bound(row.manifest_path, row.manifest_sha256,
+                    prefix + ".manifest.json") or
+                not _g2_copy_bound(row.vhdl_path, row.vhdl_sha256, prefix + ".vhd") or
+                not _g2_copy_bound(row.testbench_path, row.testbench_sha256,
+                    prefix + ".tb.vhd") or
+                not _g2_copy_bound(row.analyze_command_path,
+                    row.analyze_command_sha256, prefix + ".analyze.command") or
+                not _g2_copy_bound(row.analyze_log_path, row.analyze_log_sha256,
+                    prefix + ".analyze.log") or
+                not _g2_copy_bound(row.elaborate_command_path,
+                    row.elaborate_command_sha256, prefix + ".elaborate.command") or
+                not _g2_copy_bound(row.elaborate_log_path,
+                    row.elaborate_log_sha256, prefix + ".elaborate.log") or
+                not _g2_copy_bound(row.run_command_path, row.run_command_sha256,
+                    prefix + ".run.command") or
+                not _g2_copy_bound(row.run_log_path, row.run_log_sha256,
+                    prefix + ".run.log")):
+            if not dir_remove(run_dir, true):
+                return Err("qualification-partial-run-cleanup-failed")
+            return Err("qualification-evidence-copy-failed")
+        row_index = row_index + 1
+    if (not riscv_gen2_sha256_matches(manifest_path, manifest_sha) or
+            not _g2_inputs_bound(manifest) or
+            not _g2_retained_inputs_bound(run_dir, manifest_path,
+                manifest_sha, manifest)):
+        if not dir_remove(run_dir, true):
+            return Err("qualification-partial-run-cleanup-failed")
+        return Err("qualification-input-mutated-during-retention")
+    val receipt = riscv_gen2_render_qualification_receipt(
+        manifest, run_id, manifest_sha)
+    # Receipt last: no claim-bearing file exists until every retained evidence
+    # member is present, hash-bound, and stable.
+    if not file_atomic_write(receipt_path, receipt):
+        if not dir_remove(run_dir, true):
+            return Err("qualification-partial-run-cleanup-failed")
+        return Err("qualification-receipt-write-failed")
+    if not file_is_regular_no_follow(receipt_path):
+        if not dir_remove(run_dir, true):
+            return Err("qualification-partial-run-cleanup-failed")
+        return Err("qualification-receipt-postwrite-invalid")
+    val receipt_sha = riscv_gen2_file_sha256_hex(receipt_path)
+    if receipt_sha == "" or not g2_hex64(receipt_sha):
+        if not dir_remove(run_dir, true):
+            return Err("qualification-partial-run-cleanup-failed")
+        return Err("qualification-receipt-postwrite-invalid")
+    Ok(RiscvGen2QualificationArtifacts(
+        run_dir: run_dir, receipt_path: receipt_path, receipt_sha256: receipt_sha,
+        branch_coverage_basis_points: manifest.branch_coverage_basis_points))
+
+# This deliberately accepts only the composer boundary.  A shell runner must
+# create the evidence manifest from command-owned results first, then invoke
+# the admitted CLI on this source with these two switches.  There is no
+# `--emit-evidence` mode here, so this module cannot fabricate a GHDL result.
+class _G2ComposerCliArgs:
+    manifest_path: text
+    run_id: text
+
+fn _g2_parse_composer_cli(args: [text]) -> Result<_G2ComposerCliArgs, text>:
+    var manifest_path = ""
+    var run_id = ""
+    var index: i64 = 0
+    while index < args.len():
+        val option = args[index]
+        if index + 1 >= args.len():
+            return Err("qualification-cli-missing-value-" + option)
+        val value = args[index + 1]
+        if option == "--manifest":
+            if manifest_path != "": return Err("qualification-cli-duplicate-manifest")
+            manifest_path = value
+        elif option == "--run-id":
+            if run_id != "": return Err("qualification-cli-duplicate-run-id")
+            run_id = value
+        else:
+            return Err("qualification-cli-unknown-argument-" + option)
+        index = index + 2
+    if manifest_path == "" or run_id == "":
+        return Err("qualification-cli-required-argument-missing")
+    Ok(_G2ComposerCliArgs(manifest_path: manifest_path, run_id: run_id))
+
+fn _g2_composer_args() -> [text]:
+    val raw = cli_get_args()
+    if raw == nil:
+        return []
+    var start_idx: i64 = 0
+    if raw.len() > 0:
+        val first = raw[0]
+        if first.ends_with(".spl"):
+            start_idx = 1
+        elif raw.len() > 2:
+            if raw[1] == "run":
+                if raw[2].ends_with(".spl"):
+                    start_idx = 3
+        elif raw.len() > 1:
+            if raw[1].ends_with(".spl"):
+                start_idx = 2
+    var out: [text] = []
+    var i = start_idx
+    while i < raw.len():
+        out.push(raw[i])
+        i = i + 1
+    out
+
+fn main() -> i64:
+    match _g2_parse_composer_cli(_g2_composer_args()):
+        case Err(reason):
+            print "schema=" + RISCV_GEN2_QUALIFICATION_SCHEMA
+            print "status=fail"
+            print "reason=" + reason
+            2
+        case Ok(cli_args):
+            match riscv_gen2_write_qualification_receipt(cli_args.manifest_path, cli_args.run_id):
+                case Ok(artifacts):
+                    print "schema=" + RISCV_GEN2_QUALIFICATION_SCHEMA
+                    print "status=pass"
+                    print "receipt_path=" + artifacts.receipt_path
+                    print "receipt_sha256=" + artifacts.receipt_sha256
+                    0
+                case Err(reason):
+                    print "schema=" + RISCV_GEN2_QUALIFICATION_SCHEMA
+                    print "status=fail"
+                    print "reason=" + reason
+                    1
+
+export RISCV_GEN2_QUALIFICATION_SCHEMA, RISCV_GEN2_QUALIFICATION_ROOT
+export RISCV_GEN2_BRANCH_COVERAGE_THRESHOLD_BP
+export RISCV_GEN2_QUALIFICATION_PRODUCT
+export RISCV_GEN2_QUALIFICATION_EXCLUSIONS
+export RiscvGen2QualificationRow, RiscvGen2QualificationManifest
+export RiscvGen2QualificationArtifacts
+export riscv_gen2_owned_file_manifest_matches
+export riscv_gen2_parse_qualification_manifest
+export riscv_gen2_render_qualification_receipt
+export riscv_gen2_write_qualification_receipt
+export riscv_gen2_qualification_product_manifest_matches

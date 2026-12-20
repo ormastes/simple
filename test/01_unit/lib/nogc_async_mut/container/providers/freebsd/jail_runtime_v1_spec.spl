@@ -1,0 +1,255 @@
+"""FreeBSD jail provider leaf: admission, probe translation, exact argv, fail-closed and live/fixture lifecycle."""
+
+use std.spec.{describe, it, expect}
+use std.platform.{host_os}
+use std.common.contracts.container.runtime_v1.{
+    RuntimeIdentityV1, runtime_state_empty, RUNTIME_PHASE_PREPARED,
+    RUNTIME_PHASE_CREATED, RUNTIME_PHASE_RUNNING, RUNTIME_PHASE_EXITED,
+    RUNTIME_PHASE_STOPPED, RUNTIME_PHASE_DESTROYED,
+    RUNTIME_STATUS_OK, RUNTIME_STATUS_REJECTED, RUNTIME_STATUS_BLOCKED}
+use std.common.contracts.container.host_capability_v1.{
+    container_host_admission_reason_v1, ContainerHostRequirementV1,
+    CONTAINER_ISOLATION_NATIVE_V1}
+use std.nogc_async_mut.container.providers.freebsd.jail_runtime_v1.{
+    FreebsdJailRuntimeProviderV1, FreebsdCommandFixtureEntryV1,
+    freebsd_jail_provider_contract_v1,
+    freebsd_jail_request_reason_v1, freebsd_jail_command_v1,
+    freebsd_native_jail_command_v1, freebsd_ocijail_bundle_command_v1,
+    freebsd_rctl_command_v1, freebsd_jls_parse_libxo_json_v1,
+    freebsd_rctl_parse_usage_v1,
+    freebsd_jail_capability_from_probe_v1, FREEBSD_JAIL_ENGINE_V1,
+    FREEBSD_JAIL_MODE_NATIVE_JAIL_V1}
+
+fn _identity() -> RuntimeIdentityV1:
+    RuntimeIdentityV1(pod_uid: "pod-1", attempt: 1, provider_generation: 1,
+        operation_id: "op-1", engine: FREEBSD_JAIL_ENGINE_V1, native_id: "",
+        node_boot_id: "boot-1")
+
+fn _prepared_state() -> std.common.contracts.container.runtime_v1.RuntimeStateV1:
+    var state = runtime_state_empty()
+    state.phase = RUNTIME_PHASE_PREPARED
+    state.identity = _identity()
+    state
+
+fn _scripted_capable() -> FreebsdJailRuntimeProviderV1:
+    FreebsdJailRuntimeProviderV1.scripted("ocijail", "/var/db/containers",
+        "boot-1", 1, true, "")
+
+fn _libxo_sample() -> text:
+    "{\"__version\": \"2\", \"jail-information\": {\"jail\": [{\"jid\": 42, \"name\": \"pod-1\", \"path\": \"/jails/pod-1\", \"hostname\": \"pod-1.local\"}]}}"
+
+fn _rctl_sample() -> text:
+    "cputime=12\ndatasize=4096\nmemoryuse=67108864\nvmemoryuse=134217728\nmaxproc=4\npcpu=25\nreadbps=1024\nwritebps=2048\nreadiops=10\nwriteiops=20\nswapuse=0\n"
+
+describe "freebsd jail provider leaf":
+    it "advertises the v1 contract with honest optional capabilities":
+        val contract = freebsd_jail_provider_contract_v1()
+        expect(contract.provider_id).to_equal(FREEBSD_JAIL_ENGINE_V1)
+        expect(contract.version).to_equal(1)
+        expect(contract.supports_recovery).to_equal(false)
+        expect(contract.supports_logs).to_equal(true)
+
+    it "admits only attempt-bound identities with matching jail abi":
+        expect(freebsd_jail_request_reason_v1(_identity(), "pod-1", "freebsd:14.1",
+            "freebsd", "freebsd")).to_equal("")
+        expect(freebsd_jail_request_reason_v1(_identity(), "pod-1", "freebsd:14.1",
+            "freebsd", "linux")).to_equal("freebsd-jail-abi-mismatch")
+        expect(freebsd_jail_request_reason_v1(_identity(), "unrelated-name",
+            "freebsd:14.1", "freebsd", "freebsd")).to_equal(
+            "freebsd-jail-name-not-attempt-bound")
+
+    it "rejects malformed identities images and jail names":
+        var bad_engine = _identity()
+        bad_engine.engine = "other-engine"
+        expect(freebsd_jail_request_reason_v1(bad_engine, "pod-1", "freebsd:14.1",
+            "freebsd", "freebsd")).to_equal("freebsd-jail-engine-mismatch")
+        expect(freebsd_jail_request_reason_v1(_identity(), "pod-1",
+            "freebsd:14.1\ninject", "freebsd", "freebsd")).to_equal(
+            "freebsd-jail-image-ref-invalid")
+        expect(freebsd_jail_request_reason_v1(_identity(), "bad name",
+            "freebsd:14.1", "freebsd", "freebsd")).to_equal(
+            "freebsd-jail-name-invalid")
+        var bound = _identity()
+        bound.native_id = "42"
+        expect(freebsd_jail_request_reason_v1(bound, "pod-1", "freebsd:14.1",
+            "freebsd", "freebsd")).to_equal("freebsd-jail-invalid-attempt-identity")
+
+    it "constructs exact argv for each native operation without a shell":
+        val create = freebsd_jail_command_v1("create", "pod-1", "freebsd:14.1", "")
+        expect(create.program).to_equal("ocijail")
+        expect(create.args).to_equal(["create", "--name", "pod-1", "freebsd:14.1"])
+        val stop = freebsd_jail_command_v1("stop", "pod-1", "", "ocijail")
+        expect(stop.args).to_equal(["kill", "pod-1", "TERM"])
+        val destroy = freebsd_jail_command_v1("destroy", "pod-1", "", "ocijail")
+        expect(destroy.args).to_equal(["delete", "--force", "pod-1"])
+        val wait = freebsd_jail_command_v1("wait", "pod-1", "", "ocijail")
+        expect(wait.program).to_equal("jls")
+        expect(freebsd_jail_command_v1("bogus", "pod-1", "", "").program).to_equal("")
+
+    it "translates a live launch-capable probe into the delegated route":
+        val probe = _scripted_capable().probe()
+        expect(probe.launch_capable).to_equal(true)
+        val capability = freebsd_jail_capability_from_probe_v1(probe, true)
+        expect(capability.launch_capable).to_equal(true)
+        expect(capability.client_privilege).to_equal("delegated")
+        expect(capability.admin_setup).to_equal(true)
+        expect(capability.host_os).to_equal("freebsd")
+        expect(capability.guest_os).to_equal("freebsd")
+
+    it "never reports scripted probe evidence as a live capability":
+        val probe = _scripted_capable().probe()
+        val capability = freebsd_jail_capability_from_probe_v1(probe, false)
+        expect(capability.launch_capable).to_equal(false)
+        expect(capability.reason).to_equal("freebsd-jail-live-probe-unavailable")
+
+    it "satisfies exact host admission for a live delegated capability":
+        val capability = freebsd_jail_capability_from_probe_v1(
+            _scripted_capable().probe(), true)
+        expect(container_host_admission_reason_v1(capability,
+            ContainerHostRequirementV1(host_os: "freebsd", guest_os: "freebsd",
+                isolation_class: CONTAINER_ISOLATION_NATIVE_V1,
+                require_unprivileged_client: false))).to_equal("")
+
+    it "fails lifecycle requests closed on a non-live host":
+        val provider = FreebsdJailRuntimeProviderV1.new("linux", "", "/state",
+            "boot-1", 1, true)
+        val request = provider.lifecycle_request_v1(_prepared_state(), "create",
+            "pod-1", "freebsd:14.1")
+        expect(request.status).to_equal(RUNTIME_STATUS_BLOCKED)
+
+    it "blocks scripted lifecycle execution even when the probe is capable":
+        val request = _scripted_capable().lifecycle_request_v1(
+            _prepared_state(), "create", "pod-1", "freebsd:14.1")
+        expect(request.status).to_equal(RUNTIME_STATUS_BLOCKED)
+        expect(request.reason).to_equal(
+            "freebsd-jail-scripted-live-execution-unavailable")
+
+    it "rejects unsupported operations and malformed requests before probing":
+        val provider = _scripted_capable()
+        val bad_op = provider.lifecycle_request_v1(_prepared_state(), "exec",
+            "pod-1", "freebsd:14.1")
+        expect(bad_op.status).to_equal(RUNTIME_STATUS_REJECTED)
+        val bad_req = provider.lifecycle_request_v1(_prepared_state(), "create",
+            "unrelated-name", "freebsd:14.1")
+        expect(bad_req.status).to_equal(RUNTIME_STATUS_REJECTED)
+
+describe "freebsd native jail, ocijail bundle, rctl and libxo json":
+    it "builds exact native jail(8), jexec, jls --libxo json, and jail -r commands":
+        val c = freebsd_native_jail_command_v1("create", "pod-1", "/jails/pod-1", [])
+        expect(c.program).to_equal("jail")
+        expect(c.args).to_equal(["-c", "name=pod-1", "path=/jails/pod-1", "persist"])
+        val s = freebsd_native_jail_command_v1("start", "pod-1", "", ["/bin/echo", "hi"])
+        expect(s.program).to_equal("jexec")
+        expect(s.args).to_equal(["pod-1", "/bin/echo", "hi"])
+        val i = freebsd_native_jail_command_v1("inspect", "pod-1", "", [])
+        expect(i.program).to_equal("jls")
+        expect(i.args).to_equal(["-j", "pod-1", "--libxo", "json"])
+        val d = freebsd_native_jail_command_v1("destroy", "pod-1", "", [])
+        expect(d.program).to_equal("jail")
+        expect(d.args).to_equal(["-r", "pod-1"])
+        val via_mode = freebsd_jail_command_v1("create", "pod-1", "/jails/pod-1", FREEBSD_JAIL_MODE_NATIVE_JAIL_V1)
+        expect(via_mode.program).to_equal("jail")
+        expect(via_mode.args).to_equal(["-c", "name=pod-1", "path=/jails/pod-1", "persist"])
+
+    it "builds exact ocijail OCI bundle commands":
+        val c = freebsd_ocijail_bundle_command_v1("create", "pod-1", "/var/db/bundles/pod-1", "")
+        expect(c.program).to_equal("ocijail")
+        expect(c.args).to_equal(["create", "pod-1", "/var/db/bundles/pod-1"])
+        val s = freebsd_ocijail_bundle_command_v1("start", "pod-1", "", "ocijail")
+        expect(s.args).to_equal(["start", "pod-1"])
+        val k = freebsd_ocijail_bundle_command_v1("kill", "pod-1", "", "ocijail")
+        expect(k.args).to_equal(["kill", "pod-1", "TERM"])
+        val del = freebsd_ocijail_bundle_command_v1("delete", "pod-1", "", "ocijail")
+        expect(del.args).to_equal(["delete", "pod-1"])
+
+    it "builds rctl -a/-u/-r/-l commands and parses rctl -u usage":
+        val add = freebsd_rctl_command_v1("add", "pod-1", "memoryuse:deny=67108864")
+        expect(add.program).to_equal("rctl")
+        expect(add.args).to_equal(["-a", "jail:pod-1:memoryuse:deny=67108864"])
+        val usage = freebsd_rctl_command_v1("usage", "pod-1", "")
+        expect(usage.args).to_equal(["-u", "jail:pod-1"])
+        val rem = freebsd_rctl_command_v1("remove", "pod-1", "")
+        expect(rem.args).to_equal(["-r", "jail:pod-1"])
+        val stats = freebsd_rctl_parse_usage_v1("pod-1", _rctl_sample())
+        expect(stats.jail_name).to_equal("pod-1")
+        expect(stats.memoryuse_bytes).to_equal(67108864)
+        expect(stats.vmemoryuse_bytes).to_equal(134217728)
+        expect(stats.maxproc).to_equal(4)
+        expect(stats.pcpu).to_equal(25)
+        expect(stats.readbps).to_equal(1024)
+        expect(stats.writebps).to_equal(2048)
+
+    it "parses jls --libxo json output and rejects invalid payloads":
+        val parsed = freebsd_jls_parse_libxo_json_v1(_libxo_sample(), "pod-1")
+        expect(parsed.is_ok()).to_equal(true)
+        val info = parsed.unwrap()
+        expect(info.jid).to_equal(42)
+        expect(info.name).to_equal("pod-1")
+        expect(info.path).to_equal("/jails/pod-1")
+        expect(info.hostname).to_equal("pod-1.local")
+        expect(info.running).to_equal(true)
+        expect(freebsd_jls_parse_libxo_json_v1(_libxo_sample(), "other").is_err()).to_equal(true)
+        expect(freebsd_jls_parse_libxo_json_v1("not-json", "pod-1").is_err()).to_equal(true)
+
+    it "executes full lifecycle with real exit codes, stdout/stderr, and rctl stats via scripted fixture":
+        val replies: [FreebsdCommandFixtureEntryV1] = [
+            FreebsdCommandFixtureEntryV1(operation: "create", exit_code: 0, stdout: "42\n", stderr: ""),
+            FreebsdCommandFixtureEntryV1(operation: "start", exit_code: 0, stdout: "hello-freebsd\n", stderr: ""),
+            FreebsdCommandFixtureEntryV1(operation: "inspect", exit_code: 0, stdout: _libxo_sample(), stderr: ""),
+            FreebsdCommandFixtureEntryV1(operation: "logs", exit_code: 0, stdout: "booted ok\n", stderr: ""),
+            FreebsdCommandFixtureEntryV1(operation: "wait", exit_code: 1, stdout: "", stderr: "jls: jail \"pod-1\" not found"),
+            FreebsdCommandFixtureEntryV1(operation: "stop", exit_code: 0, stdout: "", stderr: ""),
+            FreebsdCommandFixtureEntryV1(operation: "destroy", exit_code: 0, stdout: "", stderr: ""),
+            FreebsdCommandFixtureEntryV1(operation: "rctl-usage", exit_code: 0, stdout: _rctl_sample(), stderr: ""),
+            FreebsdCommandFixtureEntryV1(operation: "rctl-add", exit_code: 0, stdout: "", stderr: ""),
+            FreebsdCommandFixtureEntryV1(operation: "rctl-remove", exit_code: 0, stdout: "", stderr: "")
+        ]
+        val provider = FreebsdJailRuntimeProviderV1.with_scripted_executor(
+            FREEBSD_JAIL_MODE_NATIVE_JAIL_V1, "/var/db/containers", "boot-1", 1, replies)
+        val created = provider.create(_prepared_state(), "pod-1", "/jails/pod-1")
+        expect(created.status).to_equal(RUNTIME_STATUS_OK)
+        expect(created.exit_code).to_equal(0)
+        expect(created.state.phase).to_equal(RUNTIME_PHASE_CREATED)
+        expect(created.state.identity.native_id).to_equal("42")
+
+        val started = provider.start(created.state, "pod-1", ["/bin/echo", "hello-freebsd"])
+        expect(started.status).to_equal(RUNTIME_STATUS_OK)
+        expect(started.exit_code).to_equal(0)
+        expect(started.stdout).to_equal("hello-freebsd\n")
+        expect(started.state.phase).to_equal(RUNTIME_PHASE_RUNNING)
+
+        val inspected = provider.inspect(started.state, "pod-1")
+        expect(inspected.status).to_equal(RUNTIME_STATUS_OK)
+        expect(inspected.exit_code).to_equal(0)
+        expect(inspected.state.identity.native_id).to_equal("42")
+
+        val logged = provider.logs(inspected.state, "pod-1", "/var/log/app.log")
+        expect(logged.status).to_equal(RUNTIME_STATUS_OK)
+        expect(logged.exit_code).to_equal(0)
+        expect(logged.stdout).to_equal("booted ok\n")
+
+        val stats = provider.stats_rctl("pod-1")
+        expect(stats.is_ok()).to_equal(true)
+        expect(stats.unwrap().memoryuse_bytes).to_equal(67108864)
+        expect(provider.apply_rctl_rule("pod-1", "memoryuse:deny=67108864").is_ok()).to_equal(true)
+        expect(provider.remove_rctl_rules("pod-1").is_ok()).to_equal(true)
+
+        val waited = provider.wait(inspected.state, "pod-1")
+        expect(waited.status).to_equal(RUNTIME_STATUS_OK)
+        expect(waited.exit_code).to_equal(0)
+        expect(waited.state.phase).to_equal(RUNTIME_PHASE_EXITED)
+
+        val stopped = provider.stop(waited.state, "pod-1")
+        expect(stopped.status).to_equal(RUNTIME_STATUS_OK)
+
+        val destroyed = provider.destroy(stopped.state, "pod-1", true)
+        expect(destroyed.status).to_equal(RUNTIME_STATUS_OK)
+        expect(destroyed.exit_code).to_equal(0)
+        expect(destroyed.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+
+    it "probes real FreeBSD host tools when running on FreeBSD":
+        if host_os() != "freebsd": return
+        val provider = FreebsdJailRuntimeProviderV1.new("freebsd",
+            FREEBSD_JAIL_MODE_NATIVE_JAIL_V1, "/var/db/containers", "boot-live", 1, true)
+        val probe = provider.probe()
+        expect(probe.provider).to_equal(FREEBSD_JAIL_ENGINE_V1)

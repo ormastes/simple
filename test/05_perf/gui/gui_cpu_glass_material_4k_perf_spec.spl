@@ -1,0 +1,489 @@
+# @jit_spec_entry
+# @tag:in-development
+# Reason: Requires @jit_spec_entry JIT runtime (rt_is_jit_runtime() == true).
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_glass_material.spl 60%
+# @tag: perf, gui, engine2d, glass, 4k
+"""The CPU glass material keeps its pixels and stops dominating a 4K GUI frame.
+
+A retained 4K GUI window on the software lane cost 1.12-1.15 s a frame
+(doc/10_metrics/ui/gpu_offload/gui_4k_software_glass_2026-12-01.md). The
+compositor already reuses one engine per window (`engines_created` stays 1);
+about 956 ms of the frame was `engine2d_draw_ir_glass_material_pixels`, the
+full-surface window glass (blur 4, saturate 1700, layered gradient), of which
+~670 ms was the box blur's per-pixel average/pack.
+
+`_ref_glass_pixels` below is the filter as it was before the change, kept
+verbatim as the oracle. The spec requires:
+- 0 px between product and oracle on non-uniform framebuffers over the whole
+  config matrix (blur 0/1/4, radius 0/18, gradient off / layered / plain,
+  saturation 1000/1700, a sub-rect clipped at the framebuffer edge);
+- at 3840x2160 on a flat backdrop (the GUI window case) the product takes at
+  most `FLAT_BUDGET_PERMILLE` of the oracle's time in the same process;
+- on a noisy backdrop it is not slower than the oracle (`NOISY_BUDGET_PERMILLE`).
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/gui/gui_cpu_glass_material_4k_perf_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
+    Engine2dGlassMaterialConfig, engine2d_draw_ir_glass_material_pixels
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches, gpu_perf_now_us}
+
+extern fn rt_is_jit_runtime() -> bool
+
+# 2026-12-01, seed sha256 db800f2d82523104, GB10, JIT: flat 141 permille
+# (135 vs 955 ms), noisy 737 (702 vs 953). Flat budget = 2x measured, rounded
+# up; noisy = never slower than the oracle. Ratchet: values may only go down.
+val FLAT_BUDGET_PERMILLE: i64 = 300
+val NOISY_BUDGET_PERMILLE: i64 = 1000
+
+# ---- oracle: the filter before the change, verbatim (renamed) ----------------
+val REF_GLASS_MAX_WORK_PIXELS: i64 = 67108864
+
+fn _ref_glass_clamp(value: i32, low: i32, high: i32) -> i32:
+    if value < low:
+        return low
+    if value > high:
+        return high
+    value
+
+fn _ref_glass_radius(config: Engine2dGlassMaterialConfig) -> i32:
+    var radius = config.radius
+    if radius < 0:
+        radius = 0
+    if radius > config.width / 2:
+        radius = config.width / 2
+    if radius > config.height / 2:
+        radius = config.height / 2
+    radius
+
+fn _ref_glass_blend_over(s: u32, d: u32) -> u32:
+    """CPU twin of `blend_over` in shaders/glass_material.comp (the device
+    glass kernel, SPIR-V pinned): straight-alpha src-over with truncating
+    division. The glass material is Simple's own WM surface with no Chrome
+    equivalent, so it keeps this rule rather than color.blend's Chrome rules."""
+    val sa = ((s >> 24) & 0xFFu32) as i32
+    if sa == 255:
+        return s
+    if sa == 0:
+        return d
+    val da = ((d >> 24) & 0xFFu32) as i32
+    val dst_weight = (da * (255 - sa)) / 255
+    val out_a = sa + dst_weight
+    val sr = ((s >> 16) & 0xFFu32) as i32
+    val sg = ((s >> 8) & 0xFFu32) as i32
+    val sb = (s & 0xFFu32) as i32
+    val dr = ((d >> 16) & 0xFFu32) as i32
+    val dg = ((d >> 8) & 0xFFu32) as i32
+    val db = (d & 0xFFu32) as i32
+    val or_c = (sr * sa + dr * dst_weight) / out_a
+    val og_c = (sg * sa + dg * dst_weight) / out_a
+    val ob_c = (sb * sa + db * dst_weight) / out_a
+    ((out_a as u32) << 24) | ((or_c as u32) << 16) | ((og_c as u32) << 8) | (ob_c as u32)
+
+fn _ref_glass_inside_rounded_rect(px: i32, py: i32, width: i32, height: i32, radius: i32) -> bool:
+    if radius <= 0:
+        return true
+    if px >= radius and px < width - radius:
+        return true
+    if py >= radius and py < height - radius:
+        return true
+    val cx = if px < radius: radius else: width - radius - 1
+    val cy = if py < radius: radius else: height - radius - 1
+    val dx = px - cx
+    val dy = py - cy
+    dx * dx + dy * dy <= radius * radius
+
+fn _ref_glass_pack_average(red: i64, green: i64, blue: i64, alpha: i64, count: i64) -> u32:
+    if count <= 0:
+        return 0u32
+    val r = ((red / count) & 255) as u32
+    val g = ((green / count) & 255) as u32
+    val b = ((blue / count) & 255) as u32
+    val a = ((alpha / count) & 255) as u32
+    (a << 24) | (r << 16) | (g << 8) | b
+
+fn _ref_glass_horizontal_blur(framebuffer: [u32], config: Engine2dGlassMaterialConfig, blur_radius: i32) -> [u32]:
+    val width64: i64 = config.width as i64
+    val fb_w64: i64 = config.framebuffer_width as i64
+    val fb_h64: i64 = config.framebuffer_height as i64
+    val x64: i64 = config.x as i64
+    val y64: i64 = config.y as i64
+    val blur64: i64 = blur_radius as i64
+    val expanded_height64 = (config.height as i64) + 2 * blur64
+    val count = width64 * expanded_height64
+    var horizontal: [u32] = [0u32; count]
+    if blur_radius == 0:
+        var row: i64 = 0
+        while row < expanded_height64:
+            val frame_y64 = y64 + row
+            if frame_y64 >= 0 and frame_y64 < fb_h64:
+                val src_base = frame_y64 * fb_w64 + x64
+                val dst_base = row * width64
+                var px: i64 = 0
+                while px < width64:
+                    horizontal[dst_base + px] = framebuffer[src_base + px]
+                    px = px + 1
+            row = row + 1
+        return horizontal
+    var row: i64 = 0
+    while row < expanded_height64:
+        val frame_y64 = y64 + row - blur64
+        if frame_y64 >= 0 and frame_y64 < fb_h64:
+            val row_base = frame_y64 * fb_w64
+            val out_base = row * width64
+            var red: i64 = 0
+            var green: i64 = 0
+            var blue: i64 = 0
+            var alpha: i64 = 0
+            var samples: i64 = 0
+            var offset: i64 = 0 - blur64
+            while offset <= blur64:
+                val fx = x64 + offset
+                if fx >= 0 and fx < fb_w64:
+                    val pixel = framebuffer[row_base + fx]
+                    red = red + (((pixel >> 16) & 0xFFu32) as i64)
+                    green = green + (((pixel >> 8) & 0xFFu32) as i64)
+                    blue = blue + ((pixel & 0xFFu32) as i64)
+                    alpha = alpha + (((pixel >> 24) & 0xFFu32) as i64)
+                    samples = samples + 1
+                offset = offset + 1
+            horizontal[out_base] = _ref_glass_pack_average(red, green, blue, alpha, samples)
+            var px: i64 = 1
+            while px < width64:
+                val add_x = x64 + px + blur64
+                if add_x >= 0 and add_x < fb_w64:
+                    val pixel = framebuffer[row_base + add_x]
+                    red = red + (((pixel >> 16) & 0xFFu32) as i64)
+                    green = green + (((pixel >> 8) & 0xFFu32) as i64)
+                    blue = blue + ((pixel & 0xFFu32) as i64)
+                    alpha = alpha + (((pixel >> 24) & 0xFFu32) as i64)
+                    samples = samples + 1
+                val sub_x = x64 + px - 1 - blur64
+                if sub_x >= 0 and sub_x < fb_w64:
+                    val pixel = framebuffer[row_base + sub_x]
+                    red = red - (((pixel >> 16) & 0xFFu32) as i64)
+                    green = green - (((pixel >> 8) & 0xFFu32) as i64)
+                    blue = blue - ((pixel & 0xFFu32) as i64)
+                    alpha = alpha - (((pixel >> 24) & 0xFFu32) as i64)
+                    samples = samples - 1
+                horizontal[out_base + px] = _ref_glass_pack_average(red, green, blue, alpha, samples)
+                px = px + 1
+        row = row + 1
+    horizontal
+
+fn _ref_glass_saturate(pixel: u32, saturation_milli: i32) -> u32:
+    val saturation = _ref_glass_clamp(saturation_milli, 0, 3000)
+    if saturation == 1000:
+        return pixel
+    val red = ((pixel >> 16) & 0xFFu32) as i32
+    val green = ((pixel >> 8) & 0xFFu32) as i32
+    val blue = (pixel & 0xFFu32) as i32
+    val alpha = ((pixel >> 24) & 0xFFu32) as u32
+    val luminance = (red * 54 + green * 183 + blue * 19 + 128) / 256
+    val out_red = _ref_glass_clamp(
+        luminance + (red - luminance) * saturation / 1000, 0, 255) as u32
+    val out_green = _ref_glass_clamp(
+        luminance + (green - luminance) * saturation / 1000, 0, 255) as u32
+    val out_blue = _ref_glass_clamp(
+        luminance + (blue - luminance) * saturation / 1000, 0, 255) as u32
+    (alpha << 24) | (out_red << 16) | (out_green << 8) | out_blue
+
+fn _ref_glass_lerp_channel(from_value: i32, to_value: i32, row: i32, denominator: i32) -> i32:
+    if denominator <= 0:
+        return from_value
+    val from64: i64 = from_value as i64
+    val to64: i64 = to_value as i64
+    val row64: i64 = row as i64
+    val denominator64: i64 = denominator as i64
+    ((from64 * (denominator64 - row64) + to64 * row64) / denominator64) as i32
+
+fn _ref_glass_surface_tint(config: Engine2dGlassMaterialConfig) -> u32:
+    val alpha = _ref_glass_clamp(
+        255 * _ref_glass_clamp(config.surface_alpha_milli, 0, 1000) / 1000,
+        0,
+        255
+    )
+    rgba(
+        color_r(config.surface_color),
+        color_g(config.surface_color),
+        color_b(config.surface_color),
+        alpha
+    )
+
+fn _ref_glass_gradient_tint(config: Engine2dGlassMaterialConfig, py: i32) -> u32:
+    val denominator = config.height - 1
+    val alpha = if config.gradient_layered_over_surface:
+        _ref_glass_lerp_channel(
+            color_a(config.gradient_from),
+            color_a(config.gradient_to),
+            py,
+            denominator
+        )
+    else:
+        _ref_glass_clamp(
+            255 * _ref_glass_clamp(config.surface_alpha_milli, 0, 1000) / 1000,
+            0,
+            255
+        )
+    rgba(
+        _ref_glass_lerp_channel(
+            color_r(config.gradient_from),
+            color_r(config.gradient_to),
+            py,
+            denominator
+        ),
+        _ref_glass_lerp_channel(
+            color_g(config.gradient_from),
+            color_g(config.gradient_to),
+            py,
+            denominator
+        ),
+        _ref_glass_lerp_channel(
+            color_b(config.gradient_from),
+            color_b(config.gradient_to),
+            py,
+            denominator
+        ),
+        alpha
+    )
+
+fn _ref_glass_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfig) -> [u32]:
+    """Return a rounded, blurred, saturated and alpha-composited pixel region."""
+    if (config.framebuffer_width <= 0 or config.framebuffer_height <= 0 or
+        config.width <= 0 or config.height <= 0 or
+        config.x < 0 or config.y < 0):
+        return []
+    val blur_radius = _ref_glass_clamp(config.blur_radius, 0, 4)
+    val framebuffer_width64: i64 = config.framebuffer_width as i64
+    val framebuffer_height64: i64 = config.framebuffer_height as i64
+    val width64: i64 = config.width as i64
+    val height64: i64 = config.height as i64
+    val expected = framebuffer_width64 * framebuffer_height64
+    val output_count = width64 * height64
+    val expanded_height64 = height64 + 2 * (blur_radius as i64)
+    val horizontal_count = width64 * expanded_height64
+    if ((config.x as i64) + width64 > framebuffer_width64 or
+        (config.y as i64) + height64 > framebuffer_height64 or
+        output_count <= 0 or output_count > REF_GLASS_MAX_WORK_PIXELS or
+        horizontal_count <= 0 or horizontal_count > REF_GLASS_MAX_WORK_PIXELS or
+        framebuffer.len() != expected):
+        return []
+    val radius = _ref_glass_radius(config)
+    val horizontal = _ref_glass_horizontal_blur(framebuffer, config, blur_radius)
+    val surface_tint = _ref_glass_surface_tint(config)
+    val saturation_milli = config.saturation_milli
+    var col_red: [i64] = [0; width64]
+    var col_green: [i64] = [0; width64]
+    var col_blue: [i64] = [0; width64]
+    var col_alpha: [i64] = [0; width64]
+    var valid_rows: i64 = 0
+    val blur64: i64 = blur_radius as i64
+    val y64: i64 = config.y as i64
+    if blur_radius > 0:
+        var offset: i64 = 0 - blur64
+        while offset <= blur64:
+            val fy = y64 + offset
+            if fy >= 0 and fy < framebuffer_height64:
+                val row_base = (offset + blur64) * width64
+                var px: i64 = 0
+                while px < width64:
+                    val hp = horizontal[row_base + px]
+                    col_red[px] = col_red[px] + (((hp >> 16) & 0xFFu32) as i64)
+                    col_green[px] = col_green[px] + (((hp >> 8) & 0xFFu32) as i64)
+                    col_blue[px] = col_blue[px] + ((hp & 0xFFu32) as i64)
+                    col_alpha[px] = col_alpha[px] + (((hp >> 24) & 0xFFu32) as i64)
+                    px = px + 1
+                valid_rows = valid_rows + 1
+            offset = offset + 1
+    var output: [u32] = [0u32; output_count]
+    val x64: i64 = config.x as i64
+    var py = 0
+    while py < config.height:
+        val py64 = py as i64
+        if blur_radius > 0 and py > 0:
+            val sub_fy = y64 + py64 - 1 - blur64
+            if sub_fy >= 0 and sub_fy < framebuffer_height64:
+                val sub_base = (py64 - 1) * width64
+                var px: i64 = 0
+                while px < width64:
+                    val hp = horizontal[sub_base + px]
+                    col_red[px] = col_red[px] - (((hp >> 16) & 0xFFu32) as i64)
+                    col_green[px] = col_green[px] - (((hp >> 8) & 0xFFu32) as i64)
+                    col_blue[px] = col_blue[px] - ((hp & 0xFFu32) as i64)
+                    col_alpha[px] = col_alpha[px] - (((hp >> 24) & 0xFFu32) as i64)
+                    px = px + 1
+                valid_rows = valid_rows - 1
+            val add_fy = y64 + py64 + blur64
+            if add_fy >= 0 and add_fy < framebuffer_height64:
+                val add_base = (py64 + 2 * blur64) * width64
+                var px: i64 = 0
+                while px < width64:
+                    val hp = horizontal[add_base + px]
+                    col_red[px] = col_red[px] + (((hp >> 16) & 0xFFu32) as i64)
+                    col_green[px] = col_green[px] + (((hp >> 8) & 0xFFu32) as i64)
+                    col_blue[px] = col_blue[px] + ((hp & 0xFFu32) as i64)
+                    col_alpha[px] = col_alpha[px] + (((hp >> 24) & 0xFFu32) as i64)
+                    px = px + 1
+                valid_rows = valid_rows + 1
+        val fb_row_base = (y64 + py64) * framebuffer_width64 + x64
+        val out_row_base = py64 * width64
+        val row_grad = if config.gradient_enabled: _ref_glass_gradient_tint(config, py) else: 0u32
+        val in_corner_band_y = radius > 0 and (py < radius or py >= config.height - radius)
+        var px = 0
+        while px < config.width:
+            val px64 = px as i64
+            val original = framebuffer[fb_row_base + px64]
+            var result = original
+            var inside = true
+            if in_corner_band_y and (px < radius or px >= config.width - radius):
+                inside = _ref_glass_inside_rounded_rect(
+                    px, py, config.width, config.height, radius)
+            if inside:
+                val blurred = if blur_radius == 0:
+                    horizontal[out_row_base + px64]
+                else:
+                    _ref_glass_pack_average(col_red[px64], col_green[px64], col_blue[px64], col_alpha[px64], valid_rows)
+                val saturated = _ref_glass_saturate(blurred, saturation_milli)
+                val surface = _ref_glass_blend_over(surface_tint, saturated)
+                if config.gradient_enabled:
+                    val gradient_destination = if config.gradient_layered_over_surface:
+                        surface
+                    else:
+                        saturated
+                    result = _ref_glass_blend_over(row_grad, gradient_destination)
+                else:
+                    result = surface
+            output[out_row_base + px64] = result
+            px = px + 1
+        py = py + 1
+    # `horizontal` is this call's own scratch (`_ref_glass_horizontal_blur` always
+    # builds a fresh array) and nothing here returns or stores it; the seed
+    # JIT never frees it otherwise (one glass region plus 2 * blur rows).
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(horizontal)
+    output
+
+# ---- fixtures -----------------------------------------------------------------
+
+fn noisy_framebuffer(w: i32, h: i32, seed: u64) -> [u32]:
+    """Deterministic non-uniform backdrop: flat bands, hard edges and noise,
+    so a reused blur or pixel result that is wrong shows up as a mismatch."""
+    val n = w.to_i64() * h.to_i64()
+    var out: [u32] = [0u32; n]
+    var state: u64 = seed
+    var i: i64 = 0
+    while i < n:
+        val x = i % w.to_i64()
+        val y = i / w.to_i64()
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        val noise = ((state >> 33) & 0xFFFFFFFFu64) as u32
+        out[i] = if (y / 7) % 3 == 0:
+            0xFF101824u32
+        elif x % 11 < 4:
+            0xFF000000u32 | (noise & 0x00FFFFFFu32)
+        elif (x / 5 + y / 3) % 2 == 0:
+            0x80E0C040u32
+        else:
+            noise
+        i = i + 1
+    out
+
+fn glass_config(fb_w: i32, fb_h: i32, x: i32, y: i32, w: i32, h: i32,
+                radius: i32, blur: i32, saturation: i32, gradient: i64) -> Engine2dGlassMaterialConfig:
+    """`gradient`: 0 off, 1 layered over the surface, 2 over the backdrop."""
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: fb_w, framebuffer_height: fb_h, x: x, y: y, width: w, height: h,
+        radius: radius, blur_radius: blur, saturation_milli: saturation,
+        surface_alpha_milli: 721, surface_color: 3088981539u32,
+        gradient_from: 352321535u32, gradient_to: 117440511u32,
+        gradient_enabled: gradient != 0, gradient_layered_over_surface: gradient == 1)
+
+fn timed_ms(fb: [u32], cfg: Engine2dGlassMaterialConfig, product: bool) -> i64:
+    val t0 = gpu_perf_now_us()
+    val out = if product: engine2d_draw_ir_glass_material_pixels(fb, cfg) else: _ref_glass_pixels(fb, cfg)
+    val dt = gpu_perf_now_us() - t0
+    unsafe(capabilities: [ffi]): heap_release_sole_u32_array(out)
+    dt
+
+fn median3(a: i64, b: i64, c: i64) -> i64:
+    if (a <= b and b <= c) or (c <= b and b <= a):
+        return b
+    if (b <= a and a <= c) or (c <= a and a <= b):
+        return a
+    c
+
+fn product_permille(fb: [u32], cfg: Engine2dGlassMaterialConfig, label: text) -> i64:
+    """Product time over oracle time, alternating which runs first."""
+    val r0 = timed_ms(fb, cfg, false)
+    val p0 = timed_ms(fb, cfg, true)
+    val p1 = timed_ms(fb, cfg, true)
+    val r1 = timed_ms(fb, cfg, false)
+    val r2 = timed_ms(fb, cfg, false)
+    val p2 = timed_ms(fb, cfg, true)
+    val r = median3(r0, r1, r2)
+    val p = median3(p0, p1, p2)
+    val permille = if r > 0: p * 1000 / r else: 0
+    print "[glass-4k] {label} product_ms={p / 1000} oracle_ms={r / 1000} permille={permille}"
+    permille
+
+# ---- spec ---------------------------------------------------------------------
+
+describe "CPU glass material at 4K":
+    it "matches the pre-change filter pixel for pixel over the config matrix":
+        # @req REQ-2D-OFFLOAD-002
+        val fb_w: i32 = 97
+        val fb_h: i32 = 61
+        val fb = noisy_framebuffer(fb_w, fb_h, 7u64)
+        var cases = 0
+        var mismatches: i64 = 0
+        for blur in [0, 1, 4]:
+            for radius in [0, 18]:
+                for gradient in [0, 1, 2]:
+                    for saturation in [1000, 1700]:
+                        for rect in [[0, 0, 97, 61], [5, 3, 60, 40], [40, 30, 57, 31]]:
+                            val cfg = glass_config(fb_w, fb_h, rect[0], rect[1], rect[2], rect[3],
+                                                   radius, blur, saturation, gradient)
+                            val want = _ref_glass_pixels(fb, cfg)
+                            val got = engine2d_draw_ir_glass_material_pixels(fb, cfg)
+                            expect(got.len()).to_equal(want.len())
+                            val bad = gpu_perf_count_mismatches(got, want)
+                            if bad != 0:
+                                print "[glass-4k] mismatch blur={blur} radius={radius} gradient={gradient} sat={saturation} rect={rect} px={bad}"
+                            mismatches = mismatches + bad
+                            cases = cases + 1
+        expect(cases).to_equal(108)
+        expect(mismatches).to_equal(0)
+
+    it "renders a flat 3840x2160 window glass within budget and keeps a noisy one no slower":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        # The interpreter would run the 8.3 M-pixel oracle ~10 times; the
+        # failed expect above already fails the example there.
+        if is_jit:
+            val w: i32 = 3840
+            val h: i32 = 2160
+            val cfg = glass_config(w, h, 0, 0, w, h, 18, 4, 1700, 1)
+            step("Flat backdrop: the GUI window case")
+            val flat: [u32] = [0xFF101824u32; w.to_i64() * h.to_i64()]
+            val want_flat = _ref_glass_pixels(flat, cfg)
+            val got_flat = engine2d_draw_ir_glass_material_pixels(flat, cfg)
+            expect(gpu_perf_count_mismatches(got_flat, want_flat)).to_equal(0)
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(want_flat)
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(got_flat)
+            val flat_permille = product_permille(flat, cfg, "flat")
+            step("Noisy backdrop: no reuse possible")
+            val noisy = noisy_framebuffer(w, h, 11u64)
+            val want_noisy = _ref_glass_pixels(noisy, cfg)
+            val got_noisy = engine2d_draw_ir_glass_material_pixels(noisy, cfg)
+            expect(gpu_perf_count_mismatches(got_noisy, want_noisy)).to_equal(0)
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(want_noisy)
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(got_noisy)
+            val noisy_permille = product_permille(noisy, cfg, "noisy")
+            expect(flat_permille <= FLAT_BUDGET_PERMILLE).to_equal(true)
+            expect(noisy_permille <= NOISY_BUDGET_PERMILLE).to_equal(true)

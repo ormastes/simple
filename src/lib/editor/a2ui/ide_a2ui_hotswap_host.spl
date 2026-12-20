@@ -1,0 +1,469 @@
+#![allow(primitive_api)] # IDE A2UI hot-swap host exposes generation/revision counters and timestamps
+# Generalized IDE A2UI Hot-Swap Surface Host
+#
+# Provides backend-independent IDE A2UI surface mounting, swappable per-surface
+# handler variant callback tables under `HandlerGenerationOwner` request-boundary
+# leases, content-hash guarded atomic `.screen.sdn` hot-reload with rollback,
+# owner-scoped `/draft` preservation, and UITree/HTML/wire-JSON rendering.
+
+use common.ui.widget.{UITree}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.json.parser.{json_parse_limits_default}
+use std.common.ui.a2ui.types.{
+    a2ui_basic_catalog_id,
+    A2uiValue,
+    A2uiObjectEntry,
+    A2uiArgPresence,
+    A2uiSurfaceOp
+}
+use std.common.ui.a2ui.catalog.{A2uiCatalog, a2ui_basic_catalog}
+use std.common.ui.a2ui.screen_table.{KeyedCollectionView}
+use std.common.ui.a2ui.surface_state.{
+    A2uiSurfaceRegistry,
+    a2ui_surface_to_ui_tree,
+    a2ui_surface_to_html,
+    a2ui_op_to_json,
+    a2ui_admit_wire_json
+}
+use std.common.app_interface.contracts.{AppInterfaceRegistry}
+use std.common.app_interface.authority.{AuthorityGate, AuthenticatedGrant}
+use std.common.app_interface.runtime.{
+    AppInterfaceRuntime,
+    HandlerGenerationLease,
+    HandlerGenerationStats,
+    HandlerGenerationOwner
+}
+
+pub struct IdeA2uiHandlerVariant:
+    variant_label: text
+    abi_tag: text
+    handler: fn(text, [A2uiObjectEntry], i64) -> Result<text, text>
+
+pub struct IdeA2uiSurfaceMount:
+    view_id: text
+    extension_id: text
+    principal_id: text
+    abi_tag: text
+    active_variant_label: text
+    handler_variants: [IdeA2uiHandlerVariant]
+    runtime: AppInterfaceRuntime
+    gate: AuthorityGate
+    compose_grant: AuthenticatedGrant
+    last_screen_hash: text
+    last_collections: [KeyedCollectionView]
+
+pub class IdeA2uiHost:
+    catalog: A2uiCatalog
+    surface_registry: A2uiSurfaceRegistry
+    mounts: [IdeA2uiSurfaceMount]
+
+    static fn create() -> IdeA2uiHost:
+        val cat = a2ui_basic_catalog()
+        IdeA2uiHost(
+            catalog: cat,
+            surface_registry: A2uiSurfaceRegistry.new(cat),
+            mounts: []
+        )
+
+    fn _find_mount_index(self, view_id: text) -> i64:
+        var i = 0
+        while i < self.mounts.len():
+            if self.mounts[i].view_id == view_id:
+                return i
+            i = i + 1
+        -1
+
+    fn has_surface(self, view_id: text) -> bool:
+        self._find_mount_index(view_id) >= 0
+
+    fn surface_ids(self) -> [text]:
+        var out: [text] = []
+        var i = 0
+        while i < self.mounts.len():
+            out.push(self.mounts[i].view_id)
+            i = i + 1
+        out
+
+    fn surface_extension_id(self, view_id: text) -> text:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return ""
+        self.mounts[idx].extension_id
+
+    fn surface_code_generation(self, view_id: text) -> i64:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return 0
+        self.mounts[idx].runtime.current_code_generation()
+
+    fn surface_composition_revision(self, view_id: text) -> i64:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return 0
+        self.mounts[idx].runtime.revisions.composition_revision
+
+    fn surface_active_variant(self, view_id: text) -> text:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return ""
+        self.mounts[idx].active_variant_label
+
+    fn surface_handler_stats(self, view_id: text) -> HandlerGenerationStats?:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return None
+        Some(self.mounts[idx].runtime.handler_owner.stats())
+
+    # Mount an authorized IDE A2UI surface with its initial screen and handler variant.
+    me mount_surface(
+        extension_id: text,
+        view_id: text,
+        principal_id: text,
+        gate: AuthorityGate,
+        compose_grant: AuthenticatedGrant,
+        registry: AppInterfaceRegistry,
+        initial_sdn: text,
+        abi_tag: text,
+        initial_variant: IdeA2uiHandlerVariant,
+        now_ms: i64
+    ) -> Result<i64, text>:
+        if extension_id == "" or view_id == "" or principal_id == "":
+            return Err("invalid_ide_a2ui_surface_identity")
+        if abi_tag == "" or initial_variant.variant_label == "":
+            return Err("invalid_ide_a2ui_handler_identity")
+        if initial_variant.abi_tag != abi_tag:
+            return Err("handler_variant_abi_mismatch:" + initial_variant.abi_tag)
+        if self._find_mount_index(view_id) >= 0:
+            return Err("surface_already_mounted:" + view_id)
+
+        var rt = AppInterfaceRuntime.new(
+            extension_id,
+            view_id,
+            principal_id,
+            "d_" + view_id,
+            registry,
+            self.catalog
+        )
+        rt.handler_owner = HandlerGenerationOwner.new_with_facet("ide.a2ui." + view_id, abi_tag)?
+        rt.admit_screen_composition(gate, compose_grant, principal_id, initial_sdn, 64, now_ms)?
+        val comps = rt.expand_active_screen([], 64)?
+
+        val sgen = self.surface_registry.apply_op(extension_id, A2uiSurfaceOp.CreateSurface(
+            surface_id: view_id,
+            catalog_id: a2ui_basic_catalog_id(),
+            send_data_model: false,
+            root_id: "root"
+        ))?
+        rt.revisions.surface_generation = sgen
+        match self.surface_registry.apply_op(extension_id, A2uiSurfaceOp.UpdateComponents(
+            surface_id: view_id,
+            components: comps
+        )):
+            case Err(up_err):
+                val _del = self.surface_registry.apply_op(extension_id, A2uiSurfaceOp.DeleteSurface(surface_id: view_id))
+                return Err(up_err)
+            case Ok(_):
+                ()
+
+        self.mounts.push(IdeA2uiSurfaceMount(
+            view_id: view_id,
+            extension_id: extension_id,
+            principal_id: principal_id,
+            abi_tag: abi_tag,
+            active_variant_label: initial_variant.variant_label,
+            handler_variants: [initial_variant],
+            runtime: rt,
+            gate: gate,
+            compose_grant: compose_grant,
+            last_screen_hash: sha256_text(initial_sdn),
+            last_collections: []
+        ))
+        Ok(sgen)
+
+    me unmount_surface(view_id: text) -> Result<bool, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        val ext_id = self.mounts[idx].extension_id
+        self.surface_registry.apply_op(ext_id, A2uiSurfaceOp.DeleteSurface(surface_id: view_id))?
+        var kept: [IdeA2uiSurfaceMount] = []
+        var i = 0
+        while i < self.mounts.len():
+            if i != idx:
+                kept.push(self.mounts[i])
+            i = i + 1
+        self.mounts = kept
+        Ok(true)
+
+    me unmount_extension(extension_id: text) -> i64:
+        var unmounted: i64 = 0
+        var kept: [IdeA2uiSurfaceMount] = []
+        var i = 0
+        while i < self.mounts.len():
+            val m = self.mounts[i]
+            if m.extension_id == extension_id:
+                val _del = self.surface_registry.apply_op(extension_id, A2uiSurfaceOp.DeleteSurface(surface_id: m.view_id))
+                unmounted = unmounted + 1
+            else:
+                kept.push(m)
+            i = i + 1
+        self.mounts = kept
+        unmounted
+
+    me register_handler_variant(view_id: text, variant: IdeA2uiHandlerVariant) -> Result<bool, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        if variant.variant_label == "" or variant.abi_tag == "":
+            return Err("invalid_handler_variant")
+        var mount = self.mounts[idx]
+        var replaced = false
+        var vi = 0
+        while vi < mount.handler_variants.len():
+            if mount.handler_variants[vi].variant_label == variant.variant_label:
+                mount.handler_variants[vi] = variant
+                replaced = true
+                break
+            vi = vi + 1
+        if not replaced:
+            mount.handler_variants.push(variant)
+        self.mounts[idx] = mount
+        Ok(true)
+
+    # Atomically hot-swap a surface's active handler variant; fail closed with zero mutation on error.
+    me hot_swap_handler(view_id: text, target_variant_label: text, candidate_abi_tag: text) -> Result<i64, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        var mount = self.mounts[idx]
+        var found = false
+        var variant_abi = ""
+        var vi = 0
+        while vi < mount.handler_variants.len():
+            if mount.handler_variants[vi].variant_label == target_variant_label:
+                found = true
+                variant_abi = mount.handler_variants[vi].abi_tag
+                break
+            vi = vi + 1
+        if not found:
+            return Err("unknown_handler_variant:" + target_variant_label)
+        if variant_abi != candidate_abi_tag:
+            return Err("handler_variant_abi_mismatch:" + variant_abi)
+
+        val new_gen = mount.runtime.handler_owner.hot_swap_generation(candidate_abi_tag)?
+        mount.active_variant_label = target_variant_label
+        mount.runtime.revisions.code_generation = new_gen
+        self.mounts[idx] = mount
+        Ok(new_gen)
+
+    me begin_action_lease(view_id: text) -> Result<HandlerGenerationLease, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        var mount = self.mounts[idx]
+        val lease = mount.runtime.handler_owner.begin_request(mount.runtime.current_surface_generation())?
+        self.mounts[idx] = mount
+        Ok(lease)
+
+    me complete_action_lease(view_id: text, lease: HandlerGenerationLease) -> Result<bool, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        var mount = self.mounts[idx]
+        match mount.runtime.handler_owner.check_commit_fresh(lease, mount.runtime.current_surface_generation()):
+            case Err(stale_err):
+                val _rel = mount.runtime.handler_owner.complete_request_lease(lease)
+                self.mounts[idx] = mount
+                return Err(stale_err)
+            case Ok(_):
+                mount.runtime.handler_owner.complete_request_lease(lease)?
+        self.mounts[idx] = mount
+        Ok(true)
+
+    me dispatch_surface_action(
+        view_id: text,
+        action_name: text,
+        args: [A2uiObjectEntry],
+        now_ms: i64
+    ) -> Result<text, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        var mount = self.mounts[idx]
+
+        var found_idx: i64 = -1
+        var vi = 0
+        while vi < mount.handler_variants.len():
+            if mount.handler_variants[vi].variant_label == mount.active_variant_label:
+                found_idx = vi
+                break
+            vi = vi + 1
+        if found_idx < 0:
+            return Err("active_handler_variant_missing:" + mount.active_variant_label)
+
+        val lease = mount.runtime.handler_owner.begin_request(mount.runtime.current_surface_generation())?
+        val cb = mount.handler_variants[found_idx].handler
+        val cb_res = cb(action_name, args, now_ms)
+
+        match mount.runtime.handler_owner.check_commit_fresh(lease, mount.runtime.current_surface_generation()):
+            case Err(stale_err):
+                val _rel = mount.runtime.handler_owner.complete_request_lease(lease)
+                self.mounts[idx] = mount
+                return Err(stale_err)
+            case Ok(_):
+                mount.runtime.handler_owner.complete_request_lease(lease)?
+        self.mounts[idx] = mount
+        cb_res
+
+    # Atomically admit and apply a new `.screen.sdn` composition, rolling back on failure while preserving drafts.
+    me hot_reload_screen_sdn(view_id: text, sdn_table_source: text, now_ms: i64) -> Result<i64, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        var mount = self.mounts[idx]
+        val prev_screen = mount.runtime.active_screen
+        val prev_has_screen = mount.runtime.has_screen
+        val prev_comp_rev = mount.runtime.revisions.composition_revision
+        val prev_pol_rev = mount.runtime.revisions.policy_revision
+
+        val new_comp_rev = mount.runtime.admit_screen_composition(
+            mount.gate, mount.compose_grant, mount.principal_id, sdn_table_source, 64, now_ms
+        )?
+
+        match mount.runtime.expand_active_screen(mount.last_collections, 64):
+            case Err(exp_err):
+                mount.runtime.active_screen = prev_screen
+                mount.runtime.has_screen = prev_has_screen
+                mount.runtime.revisions.composition_revision = prev_comp_rev
+                mount.runtime.revisions.policy_revision = prev_pol_rev
+                self.mounts[idx] = mount
+                return Err(exp_err)
+            case Ok(comps):
+                match self.surface_registry.apply_op(mount.extension_id, A2uiSurfaceOp.UpdateComponents(
+                    surface_id: view_id,
+                    components: comps
+                )):
+                    case Err(up_err):
+                        mount.runtime.active_screen = prev_screen
+                        mount.runtime.has_screen = prev_has_screen
+                        mount.runtime.revisions.composition_revision = prev_comp_rev
+                        mount.runtime.revisions.policy_revision = prev_pol_rev
+                        self.mounts[idx] = mount
+                        return Err(up_err)
+                    case Ok(_):
+                        ()
+
+        mount.last_screen_hash = sha256_text(sdn_table_source)
+        self.mounts[idx] = mount
+        Ok(new_comp_rev)
+
+    # Content-hash guarded screen reload: skips unchanged SDN without incrementing composition_revision.
+    me poll_screen_content_reload(view_id: text, sdn_table_source: text, now_ms: i64) -> Result<bool, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        val next_hash = sha256_text(sdn_table_source)
+        if next_hash == self.mounts[idx].last_screen_hash:
+            return Ok(false)
+        val _rev = self.hot_reload_screen_sdn(view_id, sdn_table_source, now_ms)?
+        Ok(true)
+
+    me sync_surface_collections(view_id: text, collections: [KeyedCollectionView]) -> Result<UITree, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        var mount = self.mounts[idx]
+        mount.last_collections = collections
+        val comps = mount.runtime.expand_active_screen(collections, 64)?
+        self.surface_registry.apply_op(mount.extension_id, A2uiSurfaceOp.UpdateComponents(
+            surface_id: view_id,
+            components: comps
+        ))?
+        self.mounts[idx] = mount
+        self.render_surface_ui_tree(view_id)
+
+    me publish_surface_view_data(view_id: text, path: text, value: A2uiValue) -> Result<bool, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        var mount = self.mounts[idx]
+        val qgen = mount.runtime.begin_query_generation()
+        mount.runtime.publish_view_result(
+            qgen,
+            mount.runtime.revisions.composition_revision,
+            mount.runtime.revisions.policy_revision,
+            path,
+            value
+        )?
+        self.surface_registry.apply_op(mount.extension_id, A2uiSurfaceOp.UpdateDataModel(
+            surface_id: view_id,
+            path: path,
+            value: A2uiArgPresence.Present(value: value)
+        ))?
+        self.mounts[idx] = mount
+        Ok(true)
+
+    me edit_surface_draft(
+        view_id: text,
+        caller_principal: text,
+        path: text,
+        new_value: text
+    ) -> Result<i64, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        var mount = self.mounts[idx]
+        val seq = mount.runtime.apply_draft_edit(caller_principal, view_id, path, new_value)?
+        self.mounts[idx] = mount
+        Ok(seq)
+
+    fn surface_draft_text(self, view_id: text, path: text) -> text:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return ""
+        self.mounts[idx].runtime.draft_text(path)
+
+    fn render_surface_ui_tree(self, view_id: text) -> Result<UITree, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        val ext_id = self.mounts[idx].extension_id
+        val surf = match self.surface_registry.get_surface(ext_id, view_id):
+            case Some(s): s
+            case None: return Err("ide_a2ui_surface_missing:" + view_id)
+        a2ui_surface_to_ui_tree(surf)
+
+    fn render_surface_html(self, view_id: text) -> Result<text, text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        val ext_id = self.mounts[idx].extension_id
+        val surf = match self.surface_registry.get_surface(ext_id, view_id):
+            case Some(s): s
+            case None: return Err("ide_a2ui_surface_missing:" + view_id)
+        a2ui_surface_to_html(surf)
+
+    fn export_surface_wire_json(self, view_id: text) -> Result<[text], text>:
+        val idx = self._find_mount_index(view_id)
+        if idx < 0:
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        val mount = self.mounts[idx]
+        val comps = mount.runtime.expand_active_screen(mount.last_collections, 64)?
+        val create_op = A2uiSurfaceOp.CreateSurface(
+            surface_id: view_id,
+            catalog_id: a2ui_basic_catalog_id(),
+            send_data_model: false,
+            root_id: "root"
+        )
+        val update_op = A2uiSurfaceOp.UpdateComponents(
+            surface_id: view_id,
+            components: comps
+        )
+        val create_json = a2ui_op_to_json(create_op)
+        val update_json = a2ui_op_to_json(update_op)
+        val limits = json_parse_limits_default()
+        a2ui_admit_wire_json(create_json, limits)?
+        a2ui_admit_wire_json(update_json, limits)?
+        Ok([create_json, update_json])
+
+export IdeA2uiHandlerVariant, IdeA2uiSurfaceMount, IdeA2uiHost

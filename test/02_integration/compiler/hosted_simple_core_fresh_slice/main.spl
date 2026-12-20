@@ -1,0 +1,61 @@
+# Exercise counted data borrows and the compiler's fresh-text ownership ABI.
+extern fn rt_alloc(size: i64) -> i64
+extern fn rt_free(address: i64)
+extern fn rt_memset(address: i64, value: i64, len: i64) -> i64
+extern fn rt_string_new(bytes: i64, len: i64) -> i64
+extern fn rt_string_data(value: i64) -> i64
+extern fn rt_string_len(value: i64) -> i64
+extern fn rt_string_byte_at(value: i64, index: i64) -> i64
+extern fn rt_string_free(value: i64) -> i64
+extern fn rt_string_unscoped(value: i64) -> i64
+extern fn rt_string_release_fresh(value: i64, unscoped: i64) -> i64
+extern fn rt_slice_text_bytes(value: i64, start: i64, end: i64, step: i64) -> i64
+extern fn rt_string_slice_fresh(value: i64, start: i64, end: i64, step: i64) -> i64
+extern fn rt_transient_array_scope_begin() -> i8
+extern fn rt_transient_array_scope_pause() -> i8
+extern fn rt_transient_array_scope_end() -> i8
+extern fn rt_transient_heap_promote(value: i64) -> i8
+
+fn main() -> i64:
+    val bytes = rt_alloc(5)
+    if bytes == 0:
+        return 1
+    rt_memset(bytes, 65, 1)
+    rt_memset(bytes + 1, 0, 1)
+    rt_memset(bytes + 2, 195, 1)
+    rt_memset(bytes + 3, 169, 1)
+    rt_memset(bytes + 4, 90, 1)
+    val source = rt_string_new(bytes, 5)
+    rt_free(bytes)
+    val borrow = rt_string_data(source)
+    if borrow == 0 or rt_string_len(borrow) != 5:
+        return 2
+
+    val partial = rt_slice_text_bytes(borrow, 1, 3, 1)
+    if rt_string_len(partial) != 2 or rt_string_byte_at(partial, 0) != 0 or rt_string_byte_at(partial, 1) != 195:
+        return 3
+    if rt_string_free(partial) != 1:
+        return 4
+
+    val whole = rt_string_slice_fresh(source, 0, 5, 1)
+    val token = rt_string_unscoped(whole)
+    if whole == source or rt_string_len(whole) != 5 or token != 1:
+        return 5
+    if rt_string_release_fresh(whole, token) != 1 or rt_string_byte_at(source, 3) != 169:
+        return 6
+
+    if rt_transient_array_scope_begin() != 1:
+        return 7
+    val scoped = rt_string_slice_fresh(borrow, 2, 5, 1)
+    val scoped_token = rt_string_unscoped(scoped)
+    if scoped_token != 0 or rt_string_len(scoped) != 3:
+        return 8
+    if rt_transient_array_scope_pause() != 1 or rt_transient_heap_promote(scoped) != 1:
+        return 9
+    if rt_transient_array_scope_end() != 1 or rt_string_release_fresh(scoped, scoped_token) != 0:
+        return 10
+    if rt_string_byte_at(scoped, 0) != 195 or rt_string_byte_at(scoped, 2) != 90:
+        return 11
+    if rt_string_free(scoped) != 1 or rt_string_free(source) != 1:
+        return 12
+    0

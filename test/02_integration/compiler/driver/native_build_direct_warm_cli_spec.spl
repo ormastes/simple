@@ -1,0 +1,142 @@
+# Actual Windows full-CLI regression, not an object/receipt mock. Run using
+# an admitted source-matched native test runtime; never use the Rust seed.
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_environment_v1}
+use std.nogc_sync_mut.io_runtime.{file_hash_sha256_or_empty, dir_list_optional}
+use std.io_runtime.{dir_create_all, file_exists, file_write, file_delete, getpid}
+use std.env.variables.{env_list_checked}
+use app.io.env_ops.{env_get}
+use app.io.file_ops.{path_absolute}
+
+fn direct_warm_fixture_run(root: text, executable: text, args: [text],
+        env: [(text, text)]) -> (text, i64):
+    # Use argv, not interpolated shell strings. The wrapper's only operation
+    # is changing cwd to the private checkout before executing the actual CLI.
+    val result = process_run_bounded_environment_v1("sh",
+        ["-c", "cd \"$1\" && shift && exec \"$@\"", "sh", root, executable] + args,
+        env, 180000, 262144).unwrap()
+    (result.stdout + result.stderr, result.exit_code)
+
+fn direct_warm_fixture_env(root: text, repo: text, compiler: text) -> [(text, text)]:
+    var env: [(text, text)] = []
+    val mingw = env_get("SIMPLE_MINGW_ROOT") ?? ""
+    expect(mingw != "").to_equal(true)
+    for row in env_list_checked().unwrap():
+        if not row.0.starts_with("SIMPLE_"):
+            env.push(row)
+    env.push(("SIMPLE_BINARY", compiler))
+    env.push(("SIMPLE_BIN", compiler))
+    env.push(("SIMPLE_WINDOWS_ABI", "gnu"))
+    env.push(("SIMPLE_MINGW_ROOT", mingw))
+    env.push(("SIMPLE_PROJECT_ROOT", repo))
+    env.push(("SIMPLE_LIB", repo + "/src"))
+    env.push(("SIMPLE_HOST_MAX_THREADS", "2"))
+    env.push(("SIMPLE_HOST_MAX_BUILD_JOBS", "2"))
+    env.push(("SIMPLE_BOOTSTRAP", "1"))
+    env.push(("SIMPLE_SCV_INVENTORY_COLD_INIT", "1"))
+    env.push(("SIMPLE_RT_OBJ_CACHE_DIR", root + "/runtime"))
+    env.push(("SIMPLE_CACHE", root + "/storage"))
+    env.push(("SIMPLE_USER_STORAGE_ROOT", root + "/storage/user"))
+    env.push(("SIMPLE_WORKTREE_STORAGE_ROOT", root + "/storage/worktree"))
+    env
+
+fn direct_warm_artifacts(root: text) -> [text]:
+    var found: [text] = []
+    for entry in dir_list_optional(root + "/cache/warm-artifact-v2") ?? []:
+        if entry.ends_with(".artifact"): found.push(entry)
+    found
+
+fn direct_warm_run_hello(root: text, expected: text, env: [(text, text)]):
+    val (stdout, rc) = direct_warm_fixture_run(root, root + "/out/hello.exe", [], env)
+    expect(rc).to_equal(0)
+    expect(stdout.trim()).to_equal(expected)
+
+@when(os="windows")
+describe "Windows small direct native-build retains final artifact authority":
+    slow_it "restores a deleted output, rejects changes and corruption, and never caches failed or internal work":
+        step("create a private two-module git checkout and pin the actual candidate compiler")
+        val repo = path_absolute(".")
+        val compiler = env_get("SIMPLE_BINARY") ?? ""
+        expect(compiler != "" and file_exists(compiler)).to_equal(true)
+        val root = path_absolute("build/tmp/direct-warm-cli-" + getpid().to_text())
+        expect(not file_exists(root + "/src/main.spl")).to_equal(true)
+        expect(dir_create_all(root + "/src")).to_equal(true)
+        expect(dir_create_all(root + "/out")).to_equal(true)
+        expect(file_write(root + "/src/main.spl", "use helper.{message}\nfn main():\n    print message()\n")).to_equal(true)
+        expect(file_write(root + "/src/helper.spl", "pub fn message() -> text:\n    \"direct-warm-v1\"\n")).to_equal(true)
+        val env = direct_warm_fixture_env(root, repo, compiler)
+        expect(direct_warm_fixture_run(root, "git", ["init", "-q"], env).1).to_equal(0)
+        expect(direct_warm_fixture_run(root, "git", ["add", "src"], env).1).to_equal(0)
+        expect(direct_warm_fixture_run(root, "git", ["-c", "user.name=fixture", "-c",
+            "user.email=fixture@localhost", "commit", "-qm", "fixture"], env).1).to_equal(0)
+        val args = ["native-build", "--source", "src", "--entry", "src/main.spl",
+            "--entry-closure", "--mode", "dynload", "--backend", "llvm",
+            "--runtime-bundle", "core-c-bootstrap", "--low-memory", "--threads", "2",
+            "--cache-dir", "cache", "--output", "out/hello.exe"]
+        val output = root + "/out/hello.exe"
+        val hit = "exact final artifact restored; direct compile skipped"
+        step("cold compile publishes actual native output and one artifact receipt")
+        val (cold, cold_rc) = direct_warm_fixture_run(root, compiler, args, env)
+        expect(cold_rc).to_equal(0)
+        expect(cold.contains(hit)).to_equal(false)
+        expect(cold.contains("[coordinator-route]")).to_equal(false)
+        direct_warm_run_hello(root, "direct-warm-v1", env)
+        val original_hash = file_hash_sha256_or_empty(output)
+        expect(original_hash.len()).to_equal(64)
+        val artifacts = direct_warm_artifacts(root)
+        expect(artifacts.len()).to_equal(1)
+        step("remove the actual output and require an exact byte-identical cache restore")
+        expect(file_delete(output)).to_equal(true)
+        expect(file_exists(output)).to_equal(false)
+        val (warm, warm_rc) = direct_warm_fixture_run(root, compiler, args, env)
+        expect(warm_rc).to_equal(0)
+        expect(warm).to_contain(hit)
+        expect(file_hash_sha256_or_empty(output)).to_equal(original_hash)
+        direct_warm_run_hello(root, "direct-warm-v1", env)
+        step("change the imported module while the original artifact is intact and require a real miss")
+        expect(file_write(root + "/src/helper.spl", "pub fn message() -> text:\n    \"direct-warm-v2\"\n")).to_equal(true)
+        expect(direct_warm_fixture_run(root, "git", ["add", "src/helper.spl"], env).1).to_equal(0)
+        expect(direct_warm_fixture_run(root, "git", ["-c", "user.name=fixture", "-c",
+            "user.email=fixture@localhost", "commit", "-qm", "edited fixture"], env).1).to_equal(0)
+        expect(file_delete(output)).to_equal(true)
+        val (edited, edited_rc) = direct_warm_fixture_run(root, compiler, args, env)
+        expect(edited_rc).to_equal(0)
+        expect(edited.contains(hit)).to_equal(false)
+        direct_warm_run_hello(root, "direct-warm-v2", env)
+        val edited_hash = file_hash_sha256_or_empty(output)
+        expect(edited_hash.len()).to_equal(64)
+        var edited_artifacts: [text] = []
+        for artifact in direct_warm_artifacts(root):
+            if not artifacts.contains(artifact): edited_artifacts.push(artifact)
+        expect(edited_artifacts.len()).to_equal(1)
+        step("confirm the changed-source artifact is independently warm before corrupting it")
+        expect(file_delete(output)).to_equal(true)
+        val (edited_warm, edited_warm_rc) = direct_warm_fixture_run(root, compiler, args, env)
+        expect(edited_warm_rc).to_equal(0)
+        expect(edited_warm).to_contain(hit)
+        expect(file_hash_sha256_or_empty(output)).to_equal(edited_hash)
+        direct_warm_run_hello(root, "direct-warm-v2", env)
+        step("corrupt the confirmed current-source artifact and require real native recovery")
+        expect(file_write(root + "/cache/warm-artifact-v2/" + edited_artifacts[0], "corrupt")).to_equal(true)
+        expect(file_delete(output)).to_equal(true)
+        val (corrupt, corrupt_rc) = direct_warm_fixture_run(root, compiler, args, env)
+        expect(corrupt_rc).to_equal(0)
+        expect(corrupt.contains(hit)).to_equal(false)
+        direct_warm_run_hello(root, "direct-warm-v2", env)
+        step("two failed compilations cannot publish or restore an output")
+        expect(file_write(root + "/src/helper.spl", "pub fn message( -> text:\n")).to_equal(true)
+        expect(file_delete(output)).to_equal(true)
+        val count_before_failure = direct_warm_artifacts(root).len()
+        for _ in 0..2:
+            val (failed, failed_rc) = direct_warm_fixture_run(root, compiler, args, env)
+            expect(failed_rc == 0).to_equal(false)
+            expect(failed.contains(hit)).to_equal(false)
+            expect(file_exists(output)).to_equal(false)
+        expect(direct_warm_artifacts(root).len()).to_equal(count_before_failure)
+        step("internal worker command cannot compete for direct warm receipts")
+        expect(file_write(root + "/src/helper.spl", "pub fn message() -> text:\n    \"direct-warm-v2\"\n")).to_equal(true)
+        val (internal, _internal_rc) = direct_warm_fixture_run(root, compiler, args,
+            env + [("SIMPLE_NATIVE_BUILD_WORKER", "1")])
+        expect(internal.contains(hit)).to_equal(false)
+        expect(direct_warm_artifacts(root).len()).to_equal(count_before_failure)
+@end

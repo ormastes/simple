@@ -1,0 +1,315 @@
+# Purpose and audience: executable specification of the JIR v1 container
+# (encoder and producer-side validator) for engineers writing a language
+# provider that hands validated IR to the seed JIT.
+# @cover src/lib/common/exec_contract/jir_v1.spl
+# @req REQ-SSPEC-LIB
+# design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md (section 8.3) ; tracking: TODO 663
+
+"""
+JIR v1 Container Specification
+
+JIR v1 is the only form in which JS and WASM code reaches the seed backend. A
+provider builds a `JirModule`, validates it, and encodes it; the seed decodes
+the bytes and repeats every check before it compiles anything.
+
+| rule | refusal |
+|---|---|
+| type codes, signature and block indexes in range | 10, 11, 24 |
+| operand and result types exact | 22 |
+| every register written before it is read, on every path | 23 |
+| every block ends in a known terminator; ret matches the result | 25, 26 |
+| declared limits respected | 12 |
+| a phase-A operation or type the seed does not lower yet | 900 |
+
+The golden bytes below are asserted, byte for byte, by the seed's own test
+(`jit_jir_tests.rs`), which ties the two halves of the format together.
+
+Run: `bin/simple test test/01_unit/lib/common/exec_contract/jir_v1_spec.spl`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.common.exec_contract.jir_v1.*
+
+fn hex_digit(value: i64) -> text:
+    "0123456789abcdef".substring(value, value + 1)
+
+fn hex(bytes: [u8]) -> text:
+    var out = ""
+    for byte in bytes:
+        val value = byte as i64
+        out = out + hex_digit(value / 16) + hex_digit(value % 16)
+    out
+
+fn i64_to_i64() -> JirSignature:
+    JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_I64)
+
+# sum_to(n) = 1 + 2 + ... + n as a counted loop.
+# r0 = n, r1 = acc, r2 = i, r3 = cond, r4 = one.
+fn sum_to_function(entry_counter: bool) -> JirFunction:
+    JirFunction(signature: 0,
+        locals: [JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_BOOL, JIR_TYPE_I64],
+        blocks: [
+            JirBlock(insts: [jir_const_i64(1, 0), jir_const_i64(2, 0), jir_const_i64(4, 1)], term: jir_jump(1)),
+            JirBlock(insts: [jir_op(JIR_OP_LT_S, 3, 2, 0)], term: jir_branch(3, 2, 3)),
+            JirBlock(insts: [jir_op(JIR_OP_ADD, 2, 2, 4), jir_op(JIR_OP_ADD, 1, 1, 2)], term: jir_jump(1)),
+            JirBlock(insts: [], term: jir_ret(1))],
+        entry_counter: entry_counter)
+
+fn module_of(signatures: [JirSignature], functions: [JirFunction]) -> JirModule:
+    JirModule(language: 4, semantic_version: 1, target_id: 5, host_abi_id: 6,
+        signatures: signatures, functions: functions)
+
+fn sum_to_module(entry_counter: bool) -> JirModule:
+    module_of([i64_to_i64()], [sum_to_function(entry_counter)])
+
+# One function `(i64) -> i64` with the given locals and blocks.
+fn single(locals: [i64], blocks: [JirBlock]) -> JirModule:
+    module_of([i64_to_i64()], [JirFunction(signature: 0, locals: locals, blocks: blocks, entry_counter: false)])
+
+fn check(module: JirModule) -> i64:
+    jir_validate(module, jir_limits_hard())
+
+describe "JIR v1 encoder":
+    # @manual scenario evidence
+    """
+    The container layout is fixed for version 1.
+    """
+    it "encodes the sum_to module to the golden bytes the seed test also pins":
+        # @req REQ-SSPEC-LIB
+        step("encode sum_to with the entry-counter evidence flag")
+        val bytes = jir_encode(sum_to_module(true))
+        # oracle: the same hex literal is SUM_TO_GOLDEN_HEX in jit_jir_tests.rs
+        expect(hex(bytes)).to_equal("534a49520100000004000000010000000500000000000000060000000000000003000000de000000010000000a00000001000000010000000202040000008f000000010000000000000004000000020205020400000003000000020100000000000000000000000202000000000000000000000002040000000100000000000000020100000001000000320300000002000000000000000303000000020000000300000002000000100200000002000000040000001001000000010000000200000002010000000000000001010100000005000000050000000100000001")
+
+    it "writes the header fields at their fixed offsets":
+        # @req REQ-SSPEC-LIB
+        val bytes = jir_encode(sum_to_module(true))
+        # oracle: "SJIR" then version 1, language 4, semantic version 1
+        expect(hex(bytes).substring(0, 32)).to_equal("534a4952010000000400000001000000")
+        expect(bytes[16] as i64).to_equal(5)
+        expect(bytes[24] as i64).to_equal(6)
+        expect(bytes[32] as i64).to_equal(3)
+        val total = (bytes[36] as i64) + (bytes[37] as i64) * 256
+        expect(total).to_equal(bytes.len())
+
+    it "omits the evidence section when no function asks for a counter":
+        # @req REQ-SSPEC-LIB
+        val with_counter = jir_encode(sum_to_module(true))
+        val without = jir_encode(sum_to_module(false))
+        expect(without[32] as i64).to_equal(2)
+        # oracle: section id 4 + length 4 + count 4 + one flag byte
+        expect(with_counter.len() - without.len()).to_equal(13)
+
+    it "encodes negative immediates and switch cases as two's complement":
+        # @req REQ-SSPEC-LIB
+        val module = single([JIR_TYPE_I64], [
+            JirBlock(insts: [jir_const_i64(1, -2)], term: jir_switch(0, [-1], [0], 0))])
+        expect(check(module)).to_equal(0)
+        val text = hex(jir_encode(module))
+        # oracle: const_i64 r1 = -2, then switch r0 with one case -1 -> block 0
+        expect(text.contains("0201000000feffffffffffffff")).to_equal(true)
+        expect(text.contains("040000000001000000ffffffffffffffff0000000000000000")).to_equal(true)
+
+    it "encodes the limits blob and a call descriptor":
+        # @req REQ-SSPEC-LIB
+        expect(hex(jir_encode_limits(JirLimits(max_functions: 1, max_blocks: 4, max_instructions: 6, max_registers: 5)))).to_equal("01000000040000000600000005000000")
+        expect(hex(jir_call_descriptor(i64_to_i64()))).to_equal("0202")
+        expect(hex(jir_call_descriptor(JirSignature(params: [], result: JIR_TYPE_UNIT)))).to_equal("09")
+
+describe "JIR v1 producer-side validator":
+    # @manual scenario evidence
+    """
+    Each rule has a rejecting fixture; the valid module passes.
+    """
+    it "accepts the sum_to loop":
+        # @req REQ-SSPEC-LIB
+        expect(check(sum_to_module(true))).to_equal(0)
+        expect(check(sum_to_module(false))).to_equal(0)
+
+    it "refuses unknown type codes in signatures and locals":
+        # @req REQ-SSPEC-LIB
+        val bad_param = module_of([JirSignature(params: [0], result: JIR_TYPE_I64)], [])
+        val bad_result = module_of([JirSignature(params: [JIR_TYPE_I64], result: 8)], [])
+        val bad_local = single([7], [JirBlock(insts: [], term: jir_ret(0))])
+        expect(check(bad_param)).to_equal(JIR_E_TYPE_CODE)
+        expect(check(bad_result)).to_equal(JIR_E_TYPE_CODE)
+        expect(check(bad_local)).to_equal(JIR_E_TYPE_CODE)
+
+    it "refuses an unknown language and a signature index out of range":
+        # @req REQ-SSPEC-LIB
+        val function = JirFunction(signature: 1, locals: [], blocks: [JirBlock(insts: [], term: jir_ret(0))], entry_counter: false)
+        expect(check(module_of([i64_to_i64()], [function]))).to_equal(JIR_E_SIGNATURE_INDEX)
+        val no_language = JirModule(language: 0, semantic_version: 1, target_id: 5, host_abi_id: 6, signatures: [i64_to_i64()], functions: [])
+        expect(check(no_language)).to_equal(JIR_E_HEADER_FIELD)
+
+    it "refuses a register index out of range":
+        # @req REQ-SSPEC-LIB
+        expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [jir_const_i64(2, 1)], term: jir_ret(0))]))).to_equal(JIR_E_REGISTER_INDEX)
+        expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [jir_op(JIR_OP_ADD, 1, 0, 9)], term: jir_ret(0))]))).to_equal(JIR_E_REGISTER_INDEX)
+        expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [], term: jir_ret(2))]))).to_equal(JIR_E_REGISTER_INDEX)
+
+    it "requires exact operand and result types":
+        # @req REQ-SSPEC-LIB
+        expect(check(single([JIR_TYPE_BOOL], [JirBlock(insts: [jir_const_i64(1, 1)], term: jir_ret(0))]))).to_equal(JIR_E_OPERAND_TYPE)
+        expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [jir_const_bool(1, true)], term: jir_ret(0))]))).to_equal(JIR_E_OPERAND_TYPE)
+        expect(check(single([JIR_TYPE_BOOL], [JirBlock(insts: [jir_copy(1, 0)], term: jir_ret(0))]))).to_equal(JIR_E_OPERAND_TYPE)
+        expect(check(single([JIR_TYPE_BOOL], [JirBlock(insts: [jir_op(JIR_OP_ADD, 1, 0, 0)], term: jir_ret(0))]))).to_equal(JIR_E_OPERAND_TYPE)
+        expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [jir_op(JIR_OP_LT_S, 1, 0, 0)], term: jir_ret(0))]))).to_equal(JIR_E_OPERAND_TYPE)
+        expect(check(single([], [JirBlock(insts: [], term: jir_branch(0, 0, 0))]))).to_equal(JIR_E_OPERAND_TYPE)
+
+    it "tells an unknown opcode from a phase-A opcode the seed does not lower":
+        # @req REQ-SSPEC-LIB
+        expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [jir_op(0xFF, 1, 0, 0)], term: jir_ret(0))]))).to_equal(JIR_E_OPCODE)
+        expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [jir_op(JIR_OP_ROTL, 1, 0, 0)], term: jir_ret(0))]))).to_equal(JIR_E_NOT_LOWERED)
+        expect(check(single([JIR_TYPE_F32], [JirBlock(insts: [jir_unary(JIR_OP_CONST_F32, 1, 0)], term: jir_ret(0))]))).to_equal(JIR_E_NOT_LOWERED)
+
+    it "reports types the seed does not lower yet as not lowered":
+        # @req REQ-SSPEC-LIB
+        val f32_fn = module_of([JirSignature(params: [JIR_TYPE_F32], result: JIR_TYPE_F32)],
+            [JirFunction(signature: 0, locals: [], blocks: [JirBlock(insts: [], term: jir_ret(0))], entry_counter: false)])
+        expect(check(f32_fn)).to_equal(JIR_E_NOT_LOWERED)
+        expect(check(single([JIR_TYPE_F32], [JirBlock(insts: [], term: jir_ret(0))]))).to_equal(JIR_E_NOT_LOWERED)
+
+    it "validates and lowers phase-A I32, F64, conversions, select, call, and host_call":
+        # @req REQ-SSPEC-LIB
+        val f32_i32_ok = module_of([JirSignature(params: [JIR_TYPE_I32], result: JIR_TYPE_I32)],
+            [JirFunction(signature: 0, locals: [JIR_TYPE_F64, JIR_TYPE_BOOL, JIR_TYPE_I32], blocks: [
+                JirBlock(insts: [
+                    jir_unary(JIR_OP_F64_CONVERT_I32_S, 1, 0),
+                    jir_const_f64_bits(2, 0),
+                    jir_op(JIR_OP_FLT, 2, 1, 1),
+                    jir_const_i32(3, 9),
+                    jir_select(3, 2, 0, 3)
+                ], term: jir_ret(3))
+            ], entry_counter: false)])
+        val f64_sig = JirSignature(params: [JIR_TYPE_F64], result: JIR_TYPE_F64)
+        val ok_select = JirFunction(signature: 0, locals: [JIR_TYPE_BOOL, JIR_TYPE_F64], blocks: [
+            JirBlock(insts: [
+                jir_const_f64_bits(2, 0x3FF0000000000000),
+                jir_op(JIR_OP_FGT, 1, 0, 2),
+                jir_select(2, 1, 0, 2)
+            ], term: jir_ret(2))
+        ], entry_counter: false)
+        expect(check(module_of([f64_sig], [ok_select]))).to_equal(0)
+        expect(check(f32_i32_ok)).to_equal(JIR_E_OPERAND_TYPE) # reg 2 is BOOL when jir_const_f64_bits wrote F64!
+        val import_mod = module_of([i64_to_i64()], [
+            JirFunction(signature: 0, locals: [JIR_TYPE_I64], blocks: [
+                JirBlock(insts: [jir_host_call(1, 0, [0])], term: jir_ret(1))
+            ], entry_counter: false)
+        ])
+        val imps = [jir_import(7, 0, 0)]
+        expect(jir_validate_with_imports(import_mod, imps, jir_limits_hard())).to_equal(0)
+        expect(jir_validate_with_imports(import_mod, [], jir_limits_hard())).to_equal(JIR_E_IMPORT_INDEX)
+        expect(jir_encode_with_imports(import_mod, imps).len() > jir_encode(import_mod).len()).to_equal(true)
+
+    it "refuses bad control flow":
+        # @req REQ-SSPEC-LIB
+        expect(check(single([], []))).to_equal(JIR_E_NO_BLOCKS)
+        expect(check(single([], [JirBlock(insts: [], term: jir_jump(1))]))).to_equal(JIR_E_BLOCK_INDEX)
+        expect(check(single([], [JirBlock(insts: [], term: jir_switch(0, [1], [3], 0))]))).to_equal(JIR_E_BLOCK_INDEX)
+        expect(check(single([], [JirBlock(insts: [], term: jir_switch(0, [4, 4], [0, 0], 0))]))).to_equal(JIR_E_SWITCH_DUPLICATE)
+        expect(check(single([], [JirBlock(insts: [], term: jir_trap(0))]))).to_equal(JIR_E_TRAP_CODE)
+        val unknown_tag = JirTerminator(tag: 9, reg: 0, target: 0, other: 0, case_values: [], case_blocks: [], code: 0)
+        expect(check(single([], [JirBlock(insts: [], term: unknown_tag)]))).to_equal(JIR_E_TERMINATOR)
+
+    it "requires ret to match the declared result":
+        # @req REQ-SSPEC-LIB
+        expect(check(single([], [JirBlock(insts: [], term: jir_ret_unit())]))).to_equal(JIR_E_RETURN_TYPE)
+        expect(check(single([JIR_TYPE_BOOL], [JirBlock(insts: [jir_const_bool(1, true)], term: jir_ret(1))]))).to_equal(JIR_E_RETURN_TYPE)
+
+    it "refuses a register that is read before it is written":
+        # @req REQ-SSPEC-LIB
+        expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [], term: jir_ret(1))]))).to_equal(JIR_E_UNDEFINED_REGISTER)
+        expect(check(single([JIR_TYPE_BOOL], [JirBlock(insts: [], term: jir_branch(1, 0, 0))]))).to_equal(JIR_E_UNDEFINED_REGISTER)
+
+    it "refuses a register that only one path writes before a join reads it":
+        # @req REQ-SSPEC-LIB
+        step("r2 is written on the then-path only")
+        val one_path = single([JIR_TYPE_BOOL, JIR_TYPE_I64, JIR_TYPE_I64], [
+            JirBlock(insts: [jir_const_i64(3, 0), jir_op(JIR_OP_LT_S, 1, 0, 3)], term: jir_branch(1, 1, 2)),
+            JirBlock(insts: [jir_const_i64(2, 7)], term: jir_jump(3)),
+            JirBlock(insts: [], term: jir_jump(3)),
+            JirBlock(insts: [], term: jir_ret(2))])
+        val both_paths = single([JIR_TYPE_BOOL, JIR_TYPE_I64, JIR_TYPE_I64], [
+            JirBlock(insts: [jir_const_i64(3, 0), jir_op(JIR_OP_LT_S, 1, 0, 3)], term: jir_branch(1, 1, 2)),
+            JirBlock(insts: [jir_const_i64(2, 7)], term: jir_jump(3)),
+            JirBlock(insts: [jir_const_i64(2, 8)], term: jir_jump(3)),
+            JirBlock(insts: [], term: jir_ret(2))])
+        expect(check(one_path)).to_equal(JIR_E_UNDEFINED_REGISTER)
+        expect(check(both_paths)).to_equal(0)
+
+    it "does not let a loop's back edge define the first iteration's read":
+        # @req REQ-SSPEC-LIB
+        val loop_read = single([JIR_TYPE_I64, JIR_TYPE_BOOL], [
+            JirBlock(insts: [], term: jir_jump(1)),
+            JirBlock(insts: [jir_op(JIR_OP_LT_S, 2, 1, 0)], term: jir_branch(2, 2, 3)),
+            JirBlock(insts: [jir_const_i64(1, 1)], term: jir_jump(1)),
+            JirBlock(insts: [], term: jir_ret(0))])
+        expect(check(loop_read)).to_equal(JIR_E_UNDEFINED_REGISTER)
+
+    it "enforces each declared limit independently":
+        # @req REQ-SSPEC-LIB
+        val module = sum_to_module(false)
+        # oracle: sum_to charges 1 function, 5 lowered blocks (4 + the prologue),
+        # 10 instruction units (6 instructions + 4 locals), 5 registers
+        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 5, max_instructions: 10, max_registers: 5))).to_equal(0)
+        expect(jir_validate(module, JirLimits(max_functions: 0, max_blocks: 5, max_instructions: 10, max_registers: 5))).to_equal(JIR_E_LIMIT)
+        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 4, max_instructions: 10, max_registers: 5))).to_equal(JIR_E_LIMIT)
+        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 5, max_instructions: 9, max_registers: 5))).to_equal(JIR_E_LIMIT)
+        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 5, max_instructions: 10, max_registers: 4))).to_equal(JIR_E_LIMIT)
+
+    it "prints a refusal code the way the seed does":
+        # @req REQ-SSPEC-LIB
+        expect(jir_error_text(2)).to_equal("E-JIR-002")
+        expect(jir_error_text(JIR_E_OPERAND_TYPE)).to_equal("E-JIR-022")
+        expect(jir_error_text(JIR_E_NOT_LOWERED)).to_equal("E-JIR-900")
+
+    it "refuses an immediate outside its range on a hand-built instruction":
+        # @req REQ-SSPEC-LIB
+        val bad_bool = JirInst(op: JIR_OP_CONST_BOOL, dst: 1, a: 0, b: 0, imm: 2, args: [])
+        expect(check(single([JIR_TYPE_BOOL], [JirBlock(insts: [bad_bool], term: jir_ret(0))]))).to_equal(JIR_E_IMMEDIATE)
+        val bad_ret = JirTerminator(tag: JIR_TERM_RET, reg: 0, target: 0, other: 0, case_values: [], case_blocks: [], code: 2)
+        expect(check(single([], [JirBlock(insts: [], term: bad_ret)]))).to_equal(JIR_E_IMMEDIATE)
+
+    it "charges the block cap with what the seed's lowering produces":
+        # @req REQ-SSPEC-LIB
+        step("one JIR block of repeated signed divisions")
+        var insts: [JirInst] = []
+        for index in 0..1364:
+            insts.push(jir_op(JIR_OP_DIV_S, 1, 0, 0))
+        val at_cap = single([JIR_TYPE_I64], [JirBlock(insts: insts, term: jir_ret(1))])
+        # oracle: 1 prologue + 1 block + 3 * 1364 + 2 trap blocks = 4096, the hard cap
+        expect(jir_lowered_block_count(at_cap.functions[0])).to_equal(4096)
+        expect(check(at_cap)).to_equal(0)
+        insts.push(jir_op(JIR_OP_DIV_S, 1, 0, 0))
+        val over = single([JIR_TYPE_I64], [JirBlock(insts: insts, term: jir_ret(1))])
+        expect(check(over)).to_equal(JIR_E_LIMIT)
+
+    it "counts the compare chain of a switch with a negative case and each distinct trap code":
+        # @req REQ-SSPEC-LIB
+        val function = JirFunction(signature: 0, locals: [JIR_TYPE_I64], blocks: [
+            JirBlock(insts: [], term: jir_switch(0, [-1, -2, 7], [1, 1, 1], 1)),
+            JirBlock(insts: [jir_op(JIR_OP_REM_U, 1, 0, 0), jir_op(JIR_OP_DIV_S, 1, 0, 0)], term: jir_ret(1)),
+            JirBlock(insts: [], term: jir_trap(77)),
+            JirBlock(insts: [], term: jir_trap(77)),
+            JirBlock(insts: [], term: jir_trap(1))], entry_counter: false)
+        # oracle: 1 + 5 blocks + 1 (rem_u) + 3 (div_s) + 2 (three cases) + 3 trap
+        # codes {1, 2, 77}; the seed test asserts the same 15 against real lowering
+        expect(jir_lowered_block_count(function)).to_equal(15)
+        expect(jir_instruction_units(function)).to_equal(6)
+
+    it "counts the zero check and the -1 split of a signed remainder":
+        # @req REQ-SSPEC-LIB
+        val function = JirFunction(signature: 0, locals: [JIR_TYPE_I64], blocks: [
+            JirBlock(insts: [jir_op(JIR_OP_REM_S, 1, 0, 0)], term: jir_ret(1))], entry_counter: false)
+        # oracle: 1 + 1 block + 1 (zero check) + 3 (zero, remainder, join)
+        # + 1 trap code; the seed's rem_s test asserts its count against lowering
+        expect(jir_lowered_block_count(function)).to_equal(7)
+
+    it "treats the block and instruction caps as totals over the module":
+        # @req REQ-SSPEC-LIB
+        val two = module_of([i64_to_i64()], [sum_to_function(false), sum_to_function(false)])
+        expect(jir_validate(two, JirLimits(max_functions: 2, max_blocks: 10, max_instructions: 20, max_registers: 5))).to_equal(0)
+        expect(jir_validate(two, JirLimits(max_functions: 2, max_blocks: 9, max_instructions: 20, max_registers: 5))).to_equal(JIR_E_LIMIT)
+        expect(jir_validate(two, JirLimits(max_functions: 2, max_blocks: 10, max_instructions: 19, max_registers: 5))).to_equal(JIR_E_LIMIT)

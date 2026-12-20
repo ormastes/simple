@@ -1,0 +1,194 @@
+"""
+## Purpose and audience
+Purpose: pin that a member a module RE-EXPORTS is reachable through a
+whole-module alias (`use pkg.facade as f` then `f.Record(...)` / `f.helper()`),
+resolving to the same nominal as a direct import, and that the alias exposes
+nothing the module does not export.
+Audience: compiler engineers maintaining HIR import registration.
+"""
+# @req REQ-SSPEC-UNIT
+# Bug: doc/08_tracking/bug/mir_qualified_reexported_record_constructor_stage2_2026-11-29.md
+#
+# Shape of `use std.gc_async_mut.gpu.tile as gpu` +
+# `gpu.ProcessingTileOutputRegion(row: 0, ...)`: the record is declared in
+# another module and listed in the tile module's exports. MIR refused it with
+# "undefined variable gpu" / "unresolved method call 'ProcessingTileOutputRegion'".
+#
+# Tier: HIR + MIR lowering run on the interpreter. It checks the lowered
+# shape; it does not execute native code.
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+val MAR_IR = "pub struct Region:\n    row: i64\n    col: i64\n\npub struct Hidden:\n    h: i64\n\npub fn helper(a: i64) -> i64:\n    a\n\npub const LIMIT: i64 = 7\n\nexport Region, Hidden, helper, LIMIT\n"
+# Imports Region, helper and Hidden; exports only the first two by name.
+val MAR_TILE_LIST = "use lib.q.ir.\{Region, helper, Hidden, LIMIT\}\n\npub struct Own:\n    k: i64\n\npub fn gemm(a: i64) -> i64:\n    a\n\npub const OWN_LIMIT: i64 = 3\n\nexport gemm, Region, helper, Own, LIMIT, OWN_LIMIT\n"
+val MAR_TILE_EXPORT_USE = "export use lib.q.ir.\{Region, helper\}\nuse lib.q.ir.\{Hidden\}\n\npub struct Own:\n    k: i64\n\npub fn gemm(a: i64) -> i64:\n    a\n\nexport gemm, Own\n"
+val MAR_C_REGION = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    val r = gpu.Region(row: 0, col: 1)\n    r.col\n"
+val MAR_C_DIRECT = "use lib.q.ir.\{Region\}\n\npub fn region() -> i64:\n    val r = Region(row: 0, col: 1)\n    r.col\n"
+val MAR_C_HELPER = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    gpu.helper(1) + gpu.gemm(2)\n"
+val MAR_C_OWN = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    val r = gpu.Own(k: 1)\n    r.k + gpu.gemm(2)\n"
+# Member reads without a call: the module's own member, then the re-exported one.
+val MAR_C_OWN_CONST = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    gpu.OWN_LIMIT + 1\n"
+val MAR_C_REEXPORTED_CONST = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    gpu.LIMIT + 1\n"
+val MAR_C_OWN_FN_VALUE = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    val f = gpu.gemm\n    f(1)\n"
+val MAR_C_REEXPORTED_FN_VALUE = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    val f = gpu.helper\n    f(1)\n"
+val MAR_C_HIDDEN = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    val r = gpu.Hidden(h: 1)\n    r.h\n"
+
+# Partial-closure shape: the re-export target is held only as an empty
+# placeholder surface (no declarations, exports or imports).
+val MAR_IR_PLACEHOLDER = ""
+val MAR_TILE_OVER_PLACEHOLDER = "use lib.q.ir.\{Region\}\n\npub fn gemm(a: i64) -> i64:\n    a\n\nexport gemm, Region\n"
+val MAR_C_OWN_ONLY = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    gpu.gemm(2)\n"
+
+class MarLowered:
+    errors: text
+    hir: HirModule
+    mir: MirModule
+
+fn mar_lower(tile: text, consumer: text) -> MarLowered:
+    mar_lower_with_ir(MAR_IR, tile, consumer)
+
+fn mar_lower_with_ir(ir: text, tile: text, consumer: text) -> MarLowered:
+    val logger = Logger(level: 0)
+    val names = ["lib.q.ir", "lib.q.tile", "app.q"]
+    val paths = ["lib/q/ir.spl", "lib/q/tile.spl", "app/q.spl"]
+    val srcs = [ir, tile, consumer]
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    var asts: [Module] = []
+    var i = 0
+    while i < names.len():
+        val ast = parse_full_frontend(srcs[i], paths[i], names[i], logger)
+        modules[names[i]] = ast
+        asts.push(ast)
+        sources.push(SourceFile(path: paths[i], content: srcs[i], module_name: names[i]))
+        i = i + 1
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var deps: [HirModule] = []
+    var joined = ""
+    i = 0
+    while i < 2:
+        var dep_lowering = hirlowering_for_module(paths[i], surfaces)
+        deps.push(dep_lowering.lower_module(asts[i]))
+        for e in dep_lowering.errors: joined = joined + "DEPHIR:" + e.message + "|"
+        i = i + 1
+    var consumer_lowering = hirlowering_for_module(paths[2], surfaces)
+    val consumer_hir = consumer_lowering.lower_module(asts[2])
+    for e in consumer_lowering.errors: joined = joined + "HIR:" + e.message + "|"
+    var lowering = MirLowering.new(consumer_hir.symbols)
+    val mir = lowering.lower_module(consumer_hir, deps)
+    for e in lowering.errors: joined = joined + "MIR:" + e.message + "|"
+    MarLowered(errors: joined, hir: consumer_hir, mir: mir)
+
+# Only the importer's own HIR errors ("HIR:" segments; providers are "DEPHIR:").
+fn mar_importer_hir_errors(errors: text) -> text:
+    var out = ""
+    for segment in errors.split("|"):
+        if segment.starts_with("HIR:"): out = out + segment + "|"
+    out
+
+# Defining module of the symbol bound to `name` in the consumer, "" when unbound.
+fn mar_owner_of(hir: HirModule, name: text) -> text:
+    val symbol = hir.symbols.lookup_or_invalid(name)
+    if not symbol.is_valid(): return "<unbound>"
+    hir.symbols.symbol_defining_module_scalar_raw(symbol.id)
+
+# "<aggregates>/<calls>" of function `region`.
+fn mar_region_shape(module: MirModule) -> text:
+    var aggregates = 0
+    var calls = 0
+    for symbol in module.functions.keys():
+        val function = module.functions[symbol]
+        if function.name == "region" or function.name.ends_with(".region"):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Aggregate(_, _, _): aggregates = aggregates + 1
+                        case MirInstKind.Call(_, _, _): calls = calls + 1
+                        case _: ()
+    "{aggregates}/{calls}"
+
+describe "member re-exported through a module alias":
+    it "constructs a record listed in the module's exports, as the direct import does":
+        val direct = mar_lower(MAR_TILE_LIST, MAR_C_DIRECT)
+        val aliased = mar_lower(MAR_TILE_LIST, MAR_C_REGION)
+        expect(direct.errors).to_equal("")
+        expect(aliased.errors).to_equal("")
+        expect(mar_owner_of(direct.hir, "Region")).to_equal("lib.q.ir")
+        expect(mar_owner_of(aliased.hir, "gpu.Region")).to_equal("lib.q.ir")
+        expect(mar_region_shape(direct.mir)).to_equal("1/0")
+        expect(mar_region_shape(aliased.mir)).to_equal(mar_region_shape(direct.mir))
+
+    it "constructs a record re-exported with export use":
+        val aliased = mar_lower(MAR_TILE_EXPORT_USE, MAR_C_REGION)
+        expect(aliased.errors).to_equal("")
+        expect(mar_owner_of(aliased.hir, "gpu.Region")).to_equal("lib.q.ir")
+        expect(mar_region_shape(aliased.mir)).to_equal("1/0")
+
+    it "calls a re-exported function next to the module's own function":
+        val listed = mar_lower(MAR_TILE_LIST, MAR_C_HELPER)
+        expect(listed.errors).to_equal("")
+        expect(mar_region_shape(listed.mir)).to_equal("0/2")
+        val export_use = mar_lower(MAR_TILE_EXPORT_USE, MAR_C_HELPER)
+        expect(export_use.errors).to_equal("")
+        expect(mar_region_shape(export_use.mir)).to_equal("0/2")
+
+    it "keeps the module's own record and function reachable (unchanged)":
+        val own = mar_lower(MAR_TILE_LIST, MAR_C_OWN)
+        expect(own.errors).to_equal("")
+        expect(mar_owner_of(own.hir, "gpu.Own")).to_equal("lib.q.tile")
+        expect(mar_region_shape(own.mir)).to_equal("1/1")
+
+    it "reads a re-exported constant exactly as the module's own constant":
+        val own = mar_lower(MAR_TILE_LIST, MAR_C_OWN_CONST)
+        val reexported = mar_lower(MAR_TILE_LIST, MAR_C_REEXPORTED_CONST)
+        expect(own.errors).to_equal("")
+        expect(reexported.errors).to_equal(own.errors)
+        expect(mar_region_shape(reexported.mir)).to_equal(mar_region_shape(own.mir))
+        expect(mar_owner_of(reexported.hir, "gpu.LIMIT")).to_equal("lib.q.ir")
+
+    it "treats a re-exported function value exactly as the module's own function value":
+        val own = mar_lower(MAR_TILE_LIST, MAR_C_OWN_FN_VALUE)
+        val reexported = mar_lower(MAR_TILE_LIST, MAR_C_REEXPORTED_FN_VALUE)
+        # A function VALUE read through an alias is not lowered today, for the
+        # module's own function either ("undefined variable gemm"). The
+        # re-exported member must not behave differently from the own member.
+        expect(reexported.errors).to_equal(own.errors.replace("gemm", "helper"))
+        expect(mar_region_shape(reexported.mir)).to_equal(mar_region_shape(own.mir))
+
+    it "does not bind the bare re-exported name in the importer":
+        val aliased = mar_lower(MAR_TILE_LIST, MAR_C_REGION)
+        expect(mar_owner_of(aliased.hir, "Region")).to_equal("<unbound>")
+        expect(mar_owner_of(aliased.hir, "helper")).to_equal("<unbound>")
+
+    it "still refuses a name the module imports but does not export":
+        val listed = mar_lower(MAR_TILE_LIST, MAR_C_HIDDEN)
+        expect(mar_owner_of(listed.hir, "gpu.Hidden")).to_equal("<unbound>")
+        expect(listed.errors.contains("unresolved method call: Hidden")).to_equal(true)
+        val export_use = mar_lower(MAR_TILE_EXPORT_USE, MAR_C_HIDDEN)
+        expect(mar_owner_of(export_use.hir, "gpu.Hidden")).to_equal("<unbound>")
+        expect(export_use.errors.contains("unresolved method call: Hidden")).to_equal(true)
+
+    it "does not fail an aliased import whose re-export target is a placeholder surface":
+        val lowered = mar_lower_with_ir(MAR_IR_PLACEHOLDER, MAR_TILE_OVER_PLACEHOLDER, MAR_C_OWN_ONLY)
+        # The importer never names the re-export; a worker that holds the
+        # target only as a placeholder must still lower the alias import.
+        expect(mar_importer_hir_errors(lowered.errors)).to_equal("")
+        expect(mar_owner_of(lowered.hir, "gpu.Region")).to_equal("<unbound>")
+        expect(mar_owner_of(lowered.hir, "gpu.gemm")).to_equal("lib.q.tile")
+        expect(mar_region_shape(lowered.mir)).to_equal("0/1")

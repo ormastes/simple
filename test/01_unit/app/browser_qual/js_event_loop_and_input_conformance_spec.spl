@@ -1,0 +1,277 @@
+use std.spec.{describe, context, it, expect}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser_qual.js_event_loop_and_input_conformance.{
+    JS_EVENT_LOOP_PROOF_SCHEMA,
+    EventLoopPhase,
+    event_loop_phase_label,
+    BrowserEventLoopScheduler,
+    verify_async_race_constraints,
+    HitTestTransformContext,
+    HitTestLayerNode,
+    route_transformed_hit_test,
+    DomEventNode,
+    DomEventListener,
+    DomComposedEvent,
+    dispatch_composed_event,
+    ImeCompositionSession,
+    evaluate_interactive_control_family,
+    format_js_event_loop_report_sdn,
+    run_live_js_and_repo_family_proofs
+}
+
+fn _make_layer(
+    id: text, x: i64, y: i64, w: i64, h: i64,
+    tx: i64, ty: i64, z: i64, paint: i64,
+    pe_none: BrowserFlag
+) -> HitTestLayerNode:
+    HitTestLayerNode(
+        node_id: id,
+        rect_x: x,
+        rect_y: y,
+        rect_w: w,
+        rect_h: h,
+        translate_x: tx,
+        translate_y: ty,
+        has_clip: BrowserFlag.Off,
+        clip_x: 0,
+        clip_y: 0,
+        clip_w: 0,
+        clip_h: 0,
+        z_index: z,
+        paint_order: paint,
+        pointer_events_none: pe_none
+    )
+
+describe "W5 JS Event Loop, Transformed Hit-Testing, Shadow Dispatch, IME & Live Proofs":
+
+    context "BrowserEventLoopScheduler & verify_async_race_constraints":
+        it "drains Task -> MicrotaskCheckpoint (FIFO incl. nested) -> MutationObserverBatch -> AnimationFrameBatch -> PaintCommit":
+            expect(event_loop_phase_label(EventLoopPhase.Task)).to_equal("Task")
+            expect(event_loop_phase_label(EventLoopPhase.PaintCommit)).to_equal("PaintCommit")
+
+            var sched = BrowserEventLoopScheduler.new(1, 64)
+            sched.enqueue_raf("raf_1")
+            sched.enqueue_mutation("mo_1")
+            sched.enqueue_microtask_with_nested("m_1", ["m_1_nested"])
+            sched.enqueue_microtask("m_2")
+            sched.enqueue_task("task_1", 0)
+
+            val res = sched.step_frame(0)
+            expect(res.status).to_equal("PASS")
+            expect(res.executed_tasks).to_equal(1)
+            expect(res.executed_microtasks).to_equal(3)
+            expect(res.executed_mutations).to_equal(1)
+            expect(res.executed_rafs).to_equal(1)
+            expect(res.paint_committed).to_be(true)
+            expect(res.phase_trace.join("|")).to_equal(
+                "Task:task_1|MicrotaskCheckpoint:m_1|MicrotaskCheckpoint:m_2|MicrotaskCheckpoint:m_1_nested|MutationObserverBatch:mo_1|AnimationFrameBatch:raf_1|PaintCommit:paint"
+            )
+
+            val verdict = verify_async_race_constraints(res.trace, [
+                ("task_1", "m_1"),
+                ("m_1", "m_2"),
+                ("m_2", "m_1_nested"),
+                ("m_1_nested", "mo_1"),
+                ("mo_1", "raf_1"),
+                ("raf_1", "paint")
+            ])
+            expect(verdict.ok).to_be(true)
+            expect(verdict.status).to_equal("PASS")
+
+            val bad_verdict = verify_async_race_constraints(res.trace, [("raf_1", "m_1")])
+            expect(bad_verdict.ok).to_be(false)
+            expect(bad_verdict.status).to_equal("FAIL_ORDERING_VIOLATION")
+
+        it "trips HANG_MICROTASK_STARVATION when runaway microtasks exceed max_microtasks":
+            var sched = BrowserEventLoopScheduler.new(1, 5)
+            sched.enqueue_task("task_spin", 0)
+            sched.enqueue_runaway_microtask("spin_micro")
+
+            val res = sched.step_frame(0)
+            expect(res.status).to_equal("HANG_MICROTASK_STARVATION")
+            expect(res.paint_committed).to_be(false)
+            expect(res.executed_microtasks).to_be_greater_than(5)
+
+        it "drops superseded tasks, timers, and rAFs on abort_or_navigate(new_epoch)":
+            var sched = BrowserEventLoopScheduler.new(1, 64)
+            sched.enqueue_task("old_task", 10)
+            sched.enqueue_microtask("old_micro")
+            sched.enqueue_mutation("old_mo")
+            sched.enqueue_raf("old_raf")
+
+            val dropped = sched.abort_or_navigate(2)
+            expect(dropped).to_equal(4)
+            expect(sched.nav_epoch).to_equal(2)
+
+            sched.enqueue_task_at_epoch("stale_direct_task", 0, 1)
+            sched.enqueue_raf_at_epoch("stale_direct_raf", 1)
+            sched.enqueue_task("new_task", 0)
+            sched.enqueue_raf("new_raf")
+
+            val res = sched.step_frame(20)
+            expect(res.status).to_equal("PASS")
+            expect(res.nav_epoch).to_equal(2)
+            expect(res.trace.join(",")).to_equal("new_task,new_raf,paint")
+            expect(res.dropped_stale_count).to_equal(6)
+
+    context "route_transformed_hit_test":
+        it "applies dpi, zoom, scroll, layer translation, clip bounds, pointer-events:none, z-index, and pointer capture":
+            # Physical (600, 300) at 2.0x DPI (2000) and 1.5x zoom (1500) -> CSS (200, 100).
+            # Plus scroll (50, 25) -> document (250, 125).
+            val ctx = HitTestTransformContext(
+                physical_x: 600,
+                physical_y: 300,
+                dpi_milli: 2000,
+                zoom_milli: 1500,
+                scroll_x: 50,
+                scroll_y: 25,
+                pointer_capture_id: ""
+            )
+            var clipped_top = _make_layer("clipped", 200, 100, 100, 100, 0, 0, 50, 10, BrowserFlag.Off)
+            clipped_top.has_clip = BrowserFlag.On
+            clipped_top.clip_x = 200
+            clipped_top.clip_y = 100
+            clipped_top.clip_w = 40
+            clipped_top.clip_h = 40
+
+            val glass_overlay = _make_layer("glass", 200, 100, 200, 200, 0, 0, 99, 20, BrowserFlag.On)
+            val back_btn = _make_layer("back_btn", 190, 90, 120, 80, 0, 0, 5, 1, BrowserFlag.Off)
+            val translated_btn = _make_layer("translated_btn", 200, 100, 80, 40, 20, 10, 10, 2, BrowserFlag.Off)
+
+            val res = route_transformed_hit_test(ctx, [back_btn, translated_btn, clipped_top, glass_overlay])
+            expect(res.hit).to_be(true)
+            expect(res.doc_x).to_equal(250)
+            expect(res.doc_y).to_equal(125)
+            expect(res.target_id).to_equal("translated_btn")
+            expect(res.skipped_pointer_events_none).to_equal(1)
+            expect(res.clipped_out_count).to_equal(1)
+            expect(res.used_pointer_capture).to_be(false)
+
+            val cap_ctx = HitTestTransformContext(
+                physical_x: 0, physical_y: 0, dpi_milli: 1000, zoom_milli: 1000,
+                scroll_x: 0, scroll_y: 0, pointer_capture_id: "back_btn"
+            )
+            val cap_res = route_transformed_hit_test(cap_ctx, [back_btn, translated_btn])
+            expect(cap_res.hit).to_be(true)
+            expect(cap_res.target_id).to_equal("back_btn")
+            expect(cap_res.used_pointer_capture).to_be(true)
+
+    context "dispatch_composed_event":
+        it "propagates Capture -> Target -> Bubble with Shadow DOM retargeting, once, passive warnings, and stop flags":
+            val path = [
+                DomEventNode(node_id: "doc", is_shadow_boundary: BrowserFlag.Off, retarget_id: ""),
+                DomEventNode(node_id: "host", is_shadow_boundary: BrowserFlag.Off, retarget_id: ""),
+                DomEventNode(node_id: "shadow_root", is_shadow_boundary: BrowserFlag.On, retarget_id: "host"),
+                DomEventNode(node_id: "inner_btn", is_shadow_boundary: BrowserFlag.Off, retarget_id: "")
+            ]
+            val listeners = [
+                DomEventListener(listener_id: "l_cap_doc", node_id: "doc", event_type: "click",
+                    use_capture: BrowserFlag.On, once: BrowserFlag.On, passive: BrowserFlag.Off, action: "none"),
+                DomEventListener(listener_id: "l_tgt_passive", node_id: "inner_btn", event_type: "click",
+                    use_capture: BrowserFlag.Off, once: BrowserFlag.Off, passive: BrowserFlag.On, action: "prevent_default"),
+                DomEventListener(listener_id: "l_bub_host", node_id: "host", event_type: "click",
+                    use_capture: BrowserFlag.Off, once: BrowserFlag.Off, passive: BrowserFlag.Off, action: "stop_propagation"),
+                DomEventListener(listener_id: "l_bub_doc", node_id: "doc", event_type: "click",
+                    use_capture: BrowserFlag.Off, once: BrowserFlag.Off, passive: BrowserFlag.Off, action: "none")
+            ]
+            val ev = DomComposedEvent(
+                event_type: "click", bubbles: BrowserFlag.On,
+                cancelable: BrowserFlag.On, composed: BrowserFlag.On
+            )
+            val res = dispatch_composed_event(path, listeners, ev)
+            expect(res.default_prevented).to_be(false)
+            expect(res.passive_warning_count).to_equal(1)
+            expect(res.propagation_stopped).to_be(true)
+            expect(res.removed_once_listener_ids.len()).to_equal(1)
+            expect(res.removed_once_listener_ids[0]).to_equal("l_cap_doc")
+            expect(res.remaining_listeners.len()).to_equal(3)
+            expect(res.deliveries.len()).to_equal(3)
+            expect(res.deliveries[0].observed_target_id).to_equal("host")
+            expect(res.deliveries[1].observed_target_id).to_equal("inner_btn")
+            expect(res.deliveries[2].observed_target_id).to_equal("host")
+
+            # Non-composed event stays inside shadow tree and never crosses shadow_root to host/doc
+            val non_comp = DomComposedEvent(
+                event_type: "click", bubbles: BrowserFlag.On,
+                cancelable: BrowserFlag.On, composed: BrowserFlag.Off
+            )
+            val inner_only = dispatch_composed_event(path, res.remaining_listeners, non_comp)
+            expect(inner_only.deliveries.len()).to_equal(1)
+            expect(inner_only.deliveries[0].current_target_id).to_equal("inner_btn")
+
+            # stop_immediate_propagation blocks subsequent listener on the same target node
+            val imm_listeners = [
+                DomEventListener(listener_id: "imm_1", node_id: "inner_btn", event_type: "click",
+                    use_capture: BrowserFlag.Off, once: BrowserFlag.Off, passive: BrowserFlag.Off, action: "stop_immediate_propagation"),
+                DomEventListener(listener_id: "imm_2", node_id: "inner_btn", event_type: "click",
+                    use_capture: BrowserFlag.Off, once: BrowserFlag.Off, passive: BrowserFlag.Off, action: "none")
+            ]
+            val imm_res = dispatch_composed_event(path, imm_listeners, ev)
+            expect(imm_res.immediate_propagation_stopped).to_be(true)
+            expect(imm_res.deliveries.len()).to_equal(1)
+
+    context "ImeCompositionSession":
+        it "suppresses Enter during active Hangul composition and guarantees a single commit for 한국어":
+            var ime = ImeCompositionSession.new()
+            ime.composition_start("")
+            ime.composition_update("ㅎ")
+            ime.composition_update("하")
+            expect(ime.key_enter()).to_be(false)
+            expect(ime.submit_count).to_equal(0)
+            expect(ime.suppressed_enter_count).to_equal(1)
+
+            ime.composition_update("한")
+            ime.composition_update("한국어")
+            ime.composition_commit("한국어")
+            ime.composition_commit("한국어")
+            expect(ime.commit_count).to_equal(1)
+            expect(ime.committed_text).to_equal("한국어")
+            expect(ime.is_composing).to_be(false)
+
+            expect(ime.key_enter()).to_be(true)
+            expect(ime.submit_count).to_equal(1)
+
+    context "Live JS & Dec-14 Section 5 Repo/Framework Family Proofs":
+        it "executes real positive + negative JS fixtures, enforces 1-mutation controls on all 5 families, and emits SDN":
+            val report = run_live_js_and_repo_family_proofs()
+            expect(report.schema).to_equal(JS_EVENT_LOOP_PROOF_SCHEMA)
+            expect(report.overall_ok).to_be(true)
+            expect(report.status).to_equal("PASS")
+            expect(report.live_js.positive_ok).to_be(true)
+            expect(report.live_js.positive_title).to_equal("LiveProofTimer:42")
+            expect(report.live_js.negative_exception_ok).to_be(true)
+            expect(report.live_js.exception_fingerprint.byte_len()).to_equal(64)
+            expect(report.families.len()).to_equal(5)
+
+            for fam in report.families:
+                expect(fam.ok).to_be(true)
+                expect(fam.visible_mutation_count).to_equal(1)
+
+            expect(report.families[4].family_id).to_equal("codepen_stackblitz_codesandbox")
+            expect(report.families[4].unsupported_dependencies.join(",")).to_contain("Worker")
+            expect(report.families[4].unsupported_dependencies.join(",")).to_contain("iframe")
+
+            expect(report.sdn).to_contain(JS_EVENT_LOOP_PROOF_SCHEMA)
+            expect(report.sdn).to_contain("github_gitlab_npm")
+            expect(report.sdn).to_contain("codepen_stackblitz_codesandbox")
+
+        it "rejects zero-mutation and multi-mutation controls in evaluate_interactive_control_family":
+            val zero = evaluate_interactive_control_family(
+                "neg_zero",
+                "<html><body><div id='d'>unchanged</div></body></html>",
+                "0",
+                "unchanged",
+                []
+            )
+            expect(zero.ok).to_be(false)
+            expect(zero.status).to_equal("FAIL_ZERO_MUTATION")
+
+            val multi = evaluate_interactive_control_family(
+                "neg_multi",
+                "<html><body><div id='d'>init</div></body></html>",
+                r"var d = document.getElementById('d'); if (d) { d.textContent = 'two'; } 2",
+                "two",
+                []
+            )
+            expect(multi.ok).to_be(false)
+            expect(multi.status).to_equal("FAIL_MULTI_MUTATION")

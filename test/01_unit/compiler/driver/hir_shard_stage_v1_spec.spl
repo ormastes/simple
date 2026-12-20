@@ -1,0 +1,168 @@
+# @tag: unit, compiler, driver, hir_shard
+#
+# HIR pool worker store hand-off (driver_hir_shard_stage_v1). The worker ends
+# its lowering scope before the cache store runs and hands the encoded body to
+# a second scope through a `.hirstage` file in its ledger directory. The store
+# input must come back byte-identical, anything that is not this transaction's
+# own complete stage must be refused (the module is then recorded UNCACHED),
+# and no hand-off may outlive the transaction.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, file_write, process_run, getpid}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_hir_shard_stage_v1.{
+    DriverHirShardStageV1,
+    DRIVER_HIR_SHARD_STAGE_MAGIC_V1,
+    driver_hir_shard_stage_path_v1,
+    driver_hir_shard_stage_text_v1,
+    driver_hir_shard_stage_parse_v1,
+    driver_hir_shard_stage_write_v1,
+    driver_hir_shard_stage_take_v1,
+    driver_hir_shard_stage_discard_v1}
+
+# A codec-shaped blob: header line, body lines, and a trailing newline.
+fn _blob() -> text:
+    "spl-hir-codec-v9\nM name=app.demo\nF main 2\n  ret 0\n\n"
+
+fn _key() -> text:
+    sha256_text("transaction-key")
+
+fn _stage(source_path: text, blob: text) -> DriverHirShardStageV1:
+    DriverHirShardStageV1(source_path: source_path, cache_key: _key(),
+        parser_record: "bodyful:" + sha256_text("binding"),
+        parser_binding: sha256_text("binding"), module_name: "app.demo",
+        module_path: source_path, digest: sha256_text(blob), blob: blob)
+
+fn _tmp_dir(tag: text) -> text:
+    val dir = "/tmp/hir_shard_stage_{tag}_{getpid()}"
+    val (_, _, rc) = process_run("mkdir", ["-p", dir])
+    expect(rc).to_equal(0)
+    dir
+
+fn _rm(dir: text):
+    val _ = process_run("rm", ["-rf", dir])
+
+fn _ls_count(dir: text) -> i64:
+    val (out, _, _) = process_run("ls", ["-A", dir])
+    if out.trim() == "": 0 else: out.trim().split("\n").len()
+
+describe "driver_hir_shard_stage_path_v1":
+    it "names one .hirstage per ledger row":
+        val p = driver_hir_shard_stage_path_v1("/q", "/src/a.spl")
+        expect(p).to_equal("/q/" + sha256_text("/src/a.spl") + ".hirstage")
+        expect(p == driver_hir_shard_stage_path_v1("/q", "/src/b.spl")).to_equal(false)
+
+    it "refuses an empty queue, an empty path or a multi-line path":
+        expect(driver_hir_shard_stage_path_v1("", "/src/a.spl")).to_equal("")
+        expect(driver_hir_shard_stage_path_v1("/q", "")).to_equal("")
+        expect(driver_hir_shard_stage_path_v1("/q", "/src/a\n.spl")).to_equal("")
+
+describe "driver_hir_shard_stage_text_v1 / parse_v1":
+    it "round-trips every field and the blob byte for byte":
+        val stage = _stage("/src/a.spl", _blob())
+        val text = driver_hir_shard_stage_text_v1(stage)
+        expect(text.starts_with(DRIVER_HIR_SHARD_STAGE_MAGIC_V1 + "\n")).to_equal(true)
+        val back = driver_hir_shard_stage_parse_v1(text, "/src/a.spl", _key())
+        expect(back.is_some()).to_equal(true)
+        val got = back.unwrap()
+        expect(got.source_path).to_equal("/src/a.spl")
+        expect(got.cache_key).to_equal(_key())
+        expect(got.parser_record).to_equal(stage.parser_record)
+        expect(got.parser_binding).to_equal(stage.parser_binding)
+        expect(got.module_name).to_equal("app.demo")
+        expect(got.module_path).to_equal("/src/a.spl")
+        expect(got.digest).to_equal(sha256_text(_blob()))
+        expect(got.blob).to_equal(_blob())
+        expect(got.blob.byte_len()).to_equal(_blob().byte_len())
+
+    it "keeps a blob that is only newlines, or carries no trailing newline":
+        val nl_only = "\n\n\n"
+        expect(driver_hir_shard_stage_parse_v1(driver_hir_shard_stage_text_v1(_stage("/s.spl", nl_only)), "/s.spl", _key()).unwrap().blob).to_equal(nl_only)
+        val bare = "spl-hir-codec-v9\nM name=x"
+        expect(driver_hir_shard_stage_parse_v1(driver_hir_shard_stage_text_v1(_stage("/s.spl", bare)), "/s.spl", _key()).unwrap().blob).to_equal(bare)
+
+    it "frames nothing for an empty blob or a bad header field":
+        expect(driver_hir_shard_stage_text_v1(_stage("/s.spl", ""))).to_equal("")
+        var multi_line_name = _stage("/s.spl", _blob())
+        multi_line_name.module_name = "app\ndemo"
+        expect(driver_hir_shard_stage_text_v1(multi_line_name)).to_equal("")
+        var empty_record = _stage("/s.spl", _blob())
+        empty_record.parser_record = ""
+        expect(driver_hir_shard_stage_text_v1(empty_record)).to_equal("")
+        var empty_key = _stage("/s.spl", _blob())
+        empty_key.cache_key = ""
+        expect(driver_hir_shard_stage_text_v1(empty_key)).to_equal("")
+
+    it "refuses another module's or another transaction's stage":
+        val text = driver_hir_shard_stage_text_v1(_stage("/src/a.spl", _blob()))
+        expect(driver_hir_shard_stage_parse_v1(text, "/src/b.spl", _key()).is_none()).to_equal(true)
+        expect(driver_hir_shard_stage_parse_v1(text, "", _key()).is_none()).to_equal(true)
+        expect(driver_hir_shard_stage_parse_v1(text, "/src/a.spl", sha256_text("other-key")).is_none()).to_equal(true)
+        expect(driver_hir_shard_stage_parse_v1(text, "/src/a.spl", "").is_none()).to_equal(true)
+
+    it "refuses a truncated header and a wrong magic":
+        val text = driver_hir_shard_stage_text_v1(_stage("/src/a.spl", _blob()))
+        val cut = text.slice(0, text.index_of("app.demo", 0))
+        expect(driver_hir_shard_stage_parse_v1(cut, "/src/a.spl", _key()).is_none()).to_equal(true)
+        expect(driver_hir_shard_stage_parse_v1("", "/src/a.spl", _key()).is_none()).to_equal(true)
+        val other_magic = "hirstage-v1" + text.slice(DRIVER_HIR_SHARD_STAGE_MAGIC_V1.byte_len(), text.byte_len())
+        expect(driver_hir_shard_stage_parse_v1(other_magic, "/src/a.spl", _key()).is_none()).to_equal(true)
+
+    it "passes an altered blob through with its recorded digest, for the store's decode to refuse":
+        val text = driver_hir_shard_stage_text_v1(_stage("/src/a.spl", _blob()))
+        val tampered = text.replace("ret 0", "ret 1")
+        expect(tampered == text).to_equal(false)
+        val got = driver_hir_shard_stage_parse_v1(tampered, "/src/a.spl", _key()).unwrap()
+        expect(got.digest).to_equal(sha256_text(_blob()))
+        expect(sha256_text(got.blob) == got.digest).to_equal(false)
+
+describe "driver_hir_shard_stage_write_v1 / take_v1 / discard_v1":
+    it "writes the row's hand-off and takes it back once, leaving nothing":
+        val dir = _tmp_dir("rt")
+        val stage = _stage("/src/a.spl", _blob())
+        expect(driver_hir_shard_stage_write_v1(dir, stage)).to_equal(true)
+        expect(file_exists(driver_hir_shard_stage_path_v1(dir, "/src/a.spl"))).to_equal(true)
+        val back = driver_hir_shard_stage_take_v1(dir, "/src/a.spl", _key())
+        expect(back.is_some()).to_equal(true)
+        expect(back.unwrap().blob).to_equal(_blob())
+        expect(back.unwrap().digest).to_equal(stage.digest)
+        expect(_ls_count(dir)).to_equal(0)
+        expect(driver_hir_shard_stage_take_v1(dir, "/src/a.spl", _key()).is_none()).to_equal(true)
+        _rm(dir)
+
+    it "overwrites a longer hand-off left by a killed worker":
+        val dir = _tmp_dir("ow")
+        val long_blob = _blob() + "F extra 9\n  ret 9\n" + _blob()
+        expect(driver_hir_shard_stage_write_v1(dir, _stage("/src/a.spl", long_blob))).to_equal(true)
+        expect(driver_hir_shard_stage_write_v1(dir, _stage("/src/a.spl", _blob()))).to_equal(true)
+        expect(driver_hir_shard_stage_take_v1(dir, "/src/a.spl", _key()).unwrap().blob).to_equal(_blob())
+        _rm(dir)
+
+    it "falls back (false, no file) when nothing can be staged":
+        val dir = _tmp_dir("fb")
+        expect(driver_hir_shard_stage_write_v1(dir, _stage("/src/a.spl", ""))).to_equal(false)
+        expect(driver_hir_shard_stage_write_v1("", _stage("/src/a.spl", _blob()))).to_equal(false)
+        expect(file_write(dir + "/plain", "x")).to_equal(true)
+        expect(driver_hir_shard_stage_write_v1(dir + "/plain", _stage("/src/a.spl", _blob()))).to_equal(false)
+        expect(_ls_count(dir)).to_equal(1)
+        _rm(dir)
+
+    it "removes an unreadable hand-off while refusing it":
+        val dir = _tmp_dir("bad")
+        val path = driver_hir_shard_stage_path_v1(dir, "/src/a.spl")
+        expect(file_write(path, "hirstage-v2\n/src/a.spl\ntruncated")).to_equal(true)
+        expect(driver_hir_shard_stage_take_v1(dir, "/src/a.spl", _key()).is_none()).to_equal(true)
+        expect(file_exists(path)).to_equal(false)
+        expect(driver_hir_shard_stage_write_v1(dir, _stage("/src/a.spl", _blob()))).to_equal(true)
+        expect(driver_hir_shard_stage_take_v1(dir, "/src/a.spl", sha256_text("stale-key")).is_none()).to_equal(true)
+        expect(file_exists(path)).to_equal(false)
+        _rm(dir)
+
+    it "discards the hand-off on an exit path that will not read it":
+        val dir = _tmp_dir("dc")
+        expect(driver_hir_shard_stage_write_v1(dir, _stage("/src/a.spl", _blob()))).to_equal(true)
+        expect(driver_hir_shard_stage_write_v1(dir, _stage("/src/b.spl", _blob()))).to_equal(true)
+        driver_hir_shard_stage_discard_v1(dir, "/src/a.spl")
+        expect(file_exists(driver_hir_shard_stage_path_v1(dir, "/src/a.spl"))).to_equal(false)
+        expect(file_exists(driver_hir_shard_stage_path_v1(dir, "/src/b.spl"))).to_equal(true)
+        driver_hir_shard_stage_discard_v1(dir, "/src/a.spl")
+        _rm(dir)

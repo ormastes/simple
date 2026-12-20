@@ -1,0 +1,240 @@
+# Genuine SimpleOS Hosted Shell (shs 0.2) — Bootstrap SHS driver (P1..P7 planner/orchestrator).
+# Executed directly by `shs` (HostedShell) without /bin/sh, bash, python3, or perl.
+# Design: doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
+
+from="4"
+to="5"
+explicit_from="0"
+explicit_to="0"
+full_flag="0"
+with_p6="0"
+with_p7="0"
+dry_run="0"
+output=""
+product="all"
+backend="llvm"
+build_mode="file"
+p4_link_mode="one-binary"
+debug_only="0"
+release_only="0"
+
+print_usage() {
+  echo "Usage: shs scripts/bootstrap/bootstrap-shs-driver.shs [options]"
+  echo ""
+  echo "Genuine SimpleOS Hosted Shell (shs 0.2) bootstrap phase driver."
+  echo ""
+  echo "Options:"
+  echo "  --help, -h                 Show this help message and exit 0"
+  echo "  --dry-run                  Print BOOTSTRAP_DRIVER_PLAN and PHASE_PLAN rows and exit 0"
+  echo "  --full                     Plan/run phases 1..5"
+  echo "  --from=N                   Start phase (1..7, default 4)"
+  echo "  --to=N                     End phase (1..7, default 5)"
+  echo "  --with-p6                  Include optional phase 6"
+  echo "  --with-p7                  Include optional phase 7"
+  echo "  --product=<prod>           slim-compiler|all-libs|all-tools|all (default all)"
+  echo "  --output=<dir>             Output root directory (default build/bootstrap)"
+  echo "  --backend=<llvm|cranelift> Compiler backend (default llvm)"
+  echo "  --build-mode=<file|phased> Phase 4 build mode (default file)"
+  echo "  --p4-link-mode=<mode>      one-binary|dynload (default one-binary)"
+  echo "  --debug-only               Build only the debug compiler in phase 4"
+  echo "  --release-only             Skip the debug compiler in phase 4"
+}
+
+is_phase() {
+  case "$1" in
+    1|2|3|4|5|6|7) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_product() {
+  case "$1" in
+    slim-compiler|all-libs|all-tools|all) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_backend() {
+  case "$1" in
+    llvm|cranelift) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_build_mode() {
+  case "$1" in
+    file|phased) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_link_mode() {
+  case "$1" in
+    one-binary|dynload) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+pending_opt=""
+for raw_arg in $@
+do
+  arg="$raw_arg"
+  if [ -n "$pending_opt" ]; then
+    arg="$pending_opt=$raw_arg"
+    pending_opt=""
+  fi
+  case "$arg" in
+    --help|-h)
+      print_usage
+      exit 0
+      ;;
+    --dry-run)
+      dry_run="1"
+      ;;
+    --full|--from-seed|--cold-bootstrap)
+      full_flag="1"
+      from="1"
+      if [ "$explicit_to" = "0" ]; then
+        to="5"
+      fi
+      ;;
+    --with-p6)
+      with_p6="1"
+      ;;
+    --with-p7)
+      with_p7="1"
+      ;;
+    --debug-only)
+      debug_only="1"
+      ;;
+    --release-only)
+      release_only="1"
+      ;;
+    --from|--to|--product|--output|--backend|--build-mode|--p4-link-mode)
+      pending_opt="$arg"
+      ;;
+    --from=*)
+      from=${arg#*=}
+      explicit_from="1"
+      if is_phase "$from"; then
+        true
+      else
+        echo "error: bootstrap-shs-driver.shs: --from must be 1..7 (got $from)"
+        exit 2
+      fi
+      ;;
+    --to=*)
+      to=${arg#*=}
+      explicit_to="1"
+      if is_phase "$to"; then
+        true
+      else
+        echo "error: bootstrap-shs-driver.shs: --to must be 1..7 (got $to)"
+        exit 2
+      fi
+      ;;
+    --product=*)
+      product=${arg#*=}
+      if is_product "$product"; then
+        true
+      else
+        echo "error: bootstrap-shs-driver.shs: --product must be slim-compiler, all-libs, all-tools, or all (got $product)"
+        exit 2
+      fi
+      ;;
+    --output=*)
+      output=${arg#*=}
+      if [ -z "$output" ]; then
+        echo "error: bootstrap-shs-driver.shs: --output requires a non-empty path"
+        exit 2
+      fi
+      ;;
+    --backend=*)
+      backend=${arg#*=}
+      if is_backend "$backend"; then
+        true
+      else
+        echo "error: bootstrap-shs-driver.shs: --backend must be llvm or cranelift (got $backend)"
+        exit 2
+      fi
+      ;;
+    --build-mode=*)
+      build_mode=${arg#*=}
+      if is_build_mode "$build_mode"; then
+        true
+      else
+        echo "error: bootstrap-shs-driver.shs: --build-mode must be file or phased (got $build_mode)"
+        exit 2
+      fi
+      ;;
+    --p4-link-mode=*)
+      p4_link_mode=${arg#*=}
+      if is_link_mode "$p4_link_mode"; then
+        true
+      else
+        echo "error: bootstrap-shs-driver.shs: --p4-link-mode must be one-binary or dynload (got $p4_link_mode)"
+        exit 2
+      fi
+      ;;
+    --)
+      ;;
+    *)
+      echo "error: bootstrap-shs-driver.shs: unknown option $arg"
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$pending_opt" ]; then
+  echo "error: bootstrap-shs-driver.shs: $pending_opt requires a value"
+  exit 2
+fi
+
+if [ "$from" -gt "$to" ]; then
+  echo "error: bootstrap-shs-driver.shs: --from=$from is after --to=$to"
+  exit 2
+fi
+
+if [ "$debug_only" = "1" ] && [ "$release_only" = "1" ]; then
+  echo "error: bootstrap-shs-driver.shs: --debug-only and --release-only exclude each other"
+  exit 2
+fi
+
+if [ "$from" -le 6 ] && [ "$to" -ge 6 ] && [ "$with_p6" != "1" ]; then
+  echo "error: bootstrap-shs-driver.shs: phase 6 is optional; add --with-p6"
+  exit 2
+fi
+
+if [ "$from" -le 7 ] && [ "$to" -ge 7 ] && [ "$with_p7" != "1" ]; then
+  echo "error: bootstrap-shs-driver.shs: phase 7 is optional; add --with-p7"
+  exit 2
+fi
+
+out_display="$output"
+if [ -z "$out_display" ]; then
+  out_display="build/bootstrap"
+fi
+
+if [ "$dry_run" = "1" ]; then
+  echo "BOOTSTRAP_DRIVER_PLAN|driver=bootstrap-shs-driver.shs|from=$from|to=$to|product=$product|mode=$build_mode|link=$p4_link_mode|backend=$backend|output=$out_display"
+  p="$from"
+  while [ "$p" -le "$to" ]
+  do
+    if [ "$p" = "4" ]; then
+      echo "PHASE_PLAN|phase=$p|product=$product|mode=$build_mode|--backend=$backend --build-mode=$build_mode --p4-link-mode=$p4_link_mode"
+    else
+      echo "PHASE_PLAN|phase=$p|product=$product|mode=$build_mode|--backend=$backend"
+    fi
+    p=$(expr $p + 1)
+  done
+  if [ "$to" -lt 6 ] && [ "$with_p6" = "1" ]; then
+    echo "PHASE_PLAN|phase=6|product=$product|mode=$build_mode|--backend=$backend"
+  fi
+  if [ "$to" -lt 7 ] && [ "$with_p7" = "1" ]; then
+    echo "PHASE_PLAN|phase=7|product=$product|mode=$build_mode|--backend=$backend"
+  fi
+  exit 0
+fi
+
+echo "error: bootstrap-shs-driver.shs: non-dry-run phase execution requires pure-Simple bootstrap runner (pass --dry-run to inspect plan)"
+exit 3

@@ -1,0 +1,109 @@
+"""Regression specs for compiler/CLI head-of-line wait bugs.
+
+Verifies:
+1. `native_codegen_pool_run_v1` does not block behind the 1000 ms idle cap on
+   `pids[0]` when `live > 1` and a faster sibling object finishes immediately.
+2. `ParallelBuilder.build()` refills fast worker slots while unit 0 is still
+   running, without head-of-line blocking or coarse sleep stalls.
+3. `cli_run_children_ordered` completes fast workers ahead of slow workers
+   while preserving exact input result order.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.driver.driver_build.parallel.{ParallelBuilder, ParallelBuildConfig}
+use compiler.driver.driver_build.native_codegen_pool_v1.{native_codegen_pool_run_v1}
+use app.io.cli_parallel_children.{cli_run_children_ordered}
+use std.io_runtime.{dir_create_all, dir_exists, file_exists, file_read, getpid, time_now_monotonic_ms}
+use std.nogc_sync_mut.io_runtime.{host_os}
+
+extern fn rt_process_spawn_async(cmd: text, args: [text]) -> i64
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+fn cg_emit_slow_then_fast(index: i64, ir_path: text, obj_path: text) -> [text]:
+    if index == 0:
+        return ["-c", "'sleep 1.4; printf slow > " + obj_path + "'"]
+    ["-c", "'printf fast > " + obj_path + "'"]
+
+describe "compiler parallel pool non-blocking reaping":
+    it "reaps a fast native codegen sibling while job 0 runs instead of blocking 1000 ms":
+        if host_os() == "windows":
+            return
+        val dir = "build/tmp/cg-hol-reg-" + str(getpid())
+        val ledger = dir + "/ledger"
+        if not dir_exists(ledger):
+            expect(dir_create_all(ledger)).to_equal(true)
+        val result = native_codegen_pool_run_v1("sh", ["slow.m", "fast.m"], 2, dir, ledger,
+            cg_emit_slow_then_fast(_1, _2, _3))
+        rt_process_run("/bin/sh", ["-c", "rm -rf '" + dir + "'"])
+        expect(result.passed).to_equal(2)
+        expect(result.failed).to_equal(0)
+        # Old code picked target=0 with 1000 ms cap because next_spawn == emitted.
+        expect(result.first_object_ms >= 0).to_be_true()
+        expect(result.first_object_ms).to_be_less_than(700)
+
+    it "refills fast ParallelBuilder slots immediately while unit 0 sleeps":
+        if host_os() == "windows":
+            return
+        val (mk_out, _err, mk_code) = rt_process_run("/bin/sh", ["-c", "mktemp -d"])
+        expect(mk_code).to_equal(0)
+        val dir = mk_out.trim()
+
+        val config = ParallelBuildConfig(num_threads: 3, parallel_threshold: 1,
+            deterministic: false, verbose: false, unstable: false, unit_timeout_ms: 0)
+        val builder = ParallelBuilder.create(config)
+        var i = 0
+        while i < 11:
+            builder.add_unit("u" + str(i) + ".spl", [])
+            i = i + 1
+
+        val spawn_fn = \path:
+            if path == "u0.spl":
+                rt_process_spawn_async("/bin/sh", ["-c",
+                    "sleep 0.7; date +%s%N > '" + dir + "/" + path + ".end'"])
+            else:
+                rt_process_spawn_async("/bin/sh", ["-c",
+                    "date +%s%N > '" + dir + "/" + path + ".end'"])
+        val collect_fn = \code, path:
+            if code == 0: Ok(path) else: Err("unit " + path + " exited " + str(code))
+
+        builder.set_spawn_dispatch(spawn_fn, collect_fn)
+        val result = builder.build(nil)
+        expect(result.success).to_be_true()
+        expect(result.outputs.len()).to_equal(11)
+
+        val slow_end = file_read(dir + "/u0.spl.end").trim().parse_int() ?? 0
+        val last_fast_end = file_read(dir + "/u10.spl.end").trim().parse_int() ?? 0
+        val first_fast_end = file_read(dir + "/u1.spl.end").trim().parse_int() ?? 0
+        rt_process_run("/bin/sh", ["-c", "rm -rf '" + dir + "'"])
+
+        expect(slow_end > 0).to_be_true()
+        expect(first_fast_end > 0).to_be_true()
+        expect(last_fast_end > 0).to_be_true()
+        # All 10 fast units cycled through slots 1 and 2 before slow unit 0 ended.
+        expect(last_fast_end < slow_end).to_be_true()
+        val fast_span_ms = (last_fast_end - first_fast_end) / 1000000
+        expect(fast_span_ms).to_be_less_than(450)
+
+    it "runs cli_run_children_ordered without blocking fast workers behind slow child 0":
+        if host_os() == "windows":
+            return
+        val (mk_out, _err, mk_code) = rt_process_run("/bin/sh", ["-c", "mktemp -d"])
+        expect(mk_code).to_equal(0)
+        val dir = mk_out.trim()
+        val argvs: [[text]] = [
+            ["-c", "sleep 0.45; date +%s%N > '" + dir + "/0.end'; echo zero"],
+            ["-c", "date +%s%N > '" + dir + "/1.end'; echo one"],
+            ["-c", "date +%s%N > '" + dir + "/2.end'; echo two"],
+            ["-c", "date +%s%N > '" + dir + "/3.end'; echo three"]
+        ]
+        val results = cli_run_children_ordered("/bin/sh", argvs, 2)
+        expect(results.len()).to_equal(4)
+        expect(results[0].stdout.trim()).to_equal("zero")
+        expect(results[1].stdout.trim()).to_equal("one")
+        expect(results[2].stdout.trim()).to_equal("two")
+        expect(results[3].stdout.trim()).to_equal("three")
+        val t0 = file_read(dir + "/0.end").trim().parse_int() ?? 0
+        val t3 = file_read(dir + "/3.end").trim().parse_int() ?? 0
+        rt_process_run("/bin/sh", ["-c", "rm -rf '" + dir + "'"])
+        expect(t3 > 0 and t0 > 0).to_be_true()
+        expect(t3 < t0).to_be_true()

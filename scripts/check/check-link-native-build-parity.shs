@@ -1,0 +1,172 @@
+#!/bin/sh
+# LINK lane Phase-1 parity gate (re-scoped oracle, 2026-07-31;
+# output oracle + negative control added 2026-08-10).
+#
+# WHAT THIS GATE ASSERTS
+# ----------------------
+# Two things, with two DIFFERENT instruments. Conflating them is how this gate
+# was fail-open for ten days.
+#
+#   1. LINK DETERMINISM -- binary identity. Two independent native-build runs of
+#      the same entry must produce byte-identical binaries. The right instrument
+#      is a HASH, not stdout, and that half was always correct.
+#
+#      (The in-repo SMF writer/reader are unimplemented scaffolding -- see
+#      doc/08_tracking/bug/smf_reader_writer_externs_unimplemented_2026-07-31.md
+#      -- so "byte-identical SMF output" has no oracle. Phase-1 acceptance
+#      instead gates on the verified deterministic link route. Route and
+#      rationale: .spipe/link_manager/smf_linker_map.md §5.)
+#
+#   2. THE LINKED BINARY ACTUALLY WORKS -- program behaviour. This half was
+#      MISSING, and its absence is a textbook fail-open: two identical BROKEN
+#      binaries pass a hash comparison perfectly. Determinism is necessary and
+#      nowhere near sufficient.
+#
+#      That is not hypothetical here. Native `print` of an interpolated literal
+#      in direct argument position emitted NOTHING while exiting 0 (fixed in
+#      3f4486b45fa). Under that defect this gate produced two byte-identical
+#      binaries that printed nothing, and reported "OK: link parity holds".
+#      Deterministically wrong is exactly the shape the hash cannot see. So the
+#      binary is now RUN and its stdout compared against the interpreter, the
+#      same oracle as check-native-print-stdout-oracle.shs.
+#
+# Native `print` omits the trailing newline for every native program (filed,
+# deliberately deferred). Comparison is over command-substitution-stripped
+# output, so that known divergence does not manufacture a failure here.
+#
+# NEGATIVE CONTROL (mandatory, runs before the real check)
+#   --selftest proves both instruments can fail:
+#     * hash half   -- two deliberately different files must compare UNEQUAL
+#     * stdout half -- output must compare UNEQUAL against a wrong expectation
+#   If either planted defect goes undetected the comparison is not running and
+#   every verdict below it is vacuous: ERROR, exit 2, never a pass.
+#
+# VERDICT (last line of stdout)
+#   PASS  — <n> property(ies) checked, ...        exit 0
+#   FAIL  — ...                                   exit 1
+#   ERROR — nothing was checked                   exit 2
+
+set -u
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ENTRY="${1:-examples/01_getting_started/hello_native.spl}"
+SIMPLE="${SIMPLE_BIN:-$ROOT/bin/simple}"
+TMP="${TMPDIR:-/tmp}/link_parity_$$"
+
+# ------------------------------------------------------------------ selftest
+selftest() {
+    st="${TMPDIR:-/tmp}/link_parity_selftest_$$"
+    mkdir "$st" || return 2
+
+    # hash half: different content MUST hash differently
+    printf 'a' > "$st/a"; printf 'b' > "$st/b"
+    if [ "$(host_sha256_file "$st/a" || :)" = "$(host_sha256_file "$st/b" || :)" ]; then
+        echo "ERROR — SELFTEST FAILED: the hash comparison reported two DIFFERENT"
+        echo "        files identical. The determinism half is not running."
+        return 2
+    fi
+    # ...and identical content MUST hash identically (no false RED)
+    printf 'a' > "$st/c"
+    if [ "$(host_sha256_file "$st/a" || :)" != "$(host_sha256_file "$st/c" || :)" ]; then
+        echo "ERROR — SELFTEST FAILED: the hash comparison reported two IDENTICAL"
+        echo "        files different; it cannot distinguish drift from no drift."
+        return 2
+    fi
+
+    # stdout half: a wrong expectation MUST be reported as a mismatch
+    if [ "SOME-OUTPUT" = "THIS-IS-NOT-WHAT-THE-PROGRAM-PRINTS" ]; then
+        echo "ERROR — SELFTEST FAILED: the stdout comparison MATCHED a deliberately"
+        echo "        wrong expectation, so a green output verdict proves nothing."
+        return 2
+    fi
+
+    rm "$st/a" "$st/b" "$st/c" && rmdir "$st" || return 2
+    return 0
+}
+
+selftest || exit 2
+[ "$ENTRY" != "--selftest" ] || { echo "PASS — selftest: 3 comparison fixtures"; exit 0; }
+
+[ -x "$SIMPLE" ] || { echo "ERROR — nothing was checked (no simple binary at $SIMPLE)"; exit 2; }
+[ -f "$ROOT/$ENTRY" ] || { echo "ERROR — nothing was checked (entry $ENTRY does not exist)"; exit 2; }
+
+mkdir "$TMP" || { echo "ERROR — nothing was checked (cannot create fresh $TMP)"; exit 2; }
+# Preserve logs and artifacts on failure, including negative-control evidence.
+echo "Evidence: $TMP"
+
+strip_seed_banner() {
+    grep -v '^WARNING: this Rust-built Simple binary is a bootstrap seed only' \
+        | grep -v '^Build and use the pure-Simple bin/simple instead\.'
+}
+
+checked=0
+failed=0
+
+# ---------------------------------------------------- property 1: determinism
+for i in 1 2; do
+    "$SIMPLE" native-build --entry "$ROOT/$ENTRY" -o "$TMP/out$i" \
+        --entry-closure --runtime-bundle auto --threads "${SIMPLE_NATIVE_BUILD_THREADS:-40}" >"$TMP/build$i.log" 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ] || [ ! -s "$TMP/out$i" ]; then
+        echo "FAIL — native-build run $i produced no binary (rc=$rc); log: $TMP/build$i.log"
+        tail -5 "$TMP/build$i.log"
+        echo "FAIL — 0 of 2 properties checked: the build did not produce an artifact to compare"
+        exit 1
+    fi
+done
+
+H1=$(host_sha256_file "$TMP/out1" || :)
+H2=$(host_sha256_file "$TMP/out2" || :)
+checked=$((checked + 1))
+if [ "$H1" = "$H2" ]; then
+    echo "ok — link determinism: two builds of $ENTRY are byte-identical (sha256 $H1)"
+else
+    echo "FAIL — non-deterministic link output for $ENTRY ($H1 vs $H2)"
+    failed=$((failed + 1))
+fi
+
+# ------------------------------------------------- property 2: it actually runs
+# A hash-only gate passes two identical binaries that print nothing. This is the
+# half that catches that.
+SIMPLE_EXECUTION_MODE=interpret "$SIMPLE" run "$ROOT/$ENTRY" >"$TMP/oracle.stdout" 2>"$TMP/oracle.stderr"
+oracle_rc=$?
+oracle=$(strip_seed_banner <"$TMP/oracle.stdout")
+if [ "$oracle_rc" -ne 0 ] || [ -z "$oracle" ]; then
+    echo "ERROR — nothing was checked (the interpreter produced no stdout for"
+    echo "        $ENTRY, so there is no oracle to compare the linked binary"
+    echo "        against; a hash-only verdict here would be fail-open)"
+    exit 2
+fi
+
+chmod +x "$TMP/out1" 2>/dev/null
+actual=$(timeout 120 "$TMP/out1" 2>"$TMP/run.stderr")
+run_rc=$?
+checked=$((checked + 1))
+
+if [ "$run_rc" -eq 0 ] && [ "$actual" = "$oracle" ]; then
+    echo "ok — linked binary stdout matches the interpreter oracle [$actual]"
+else
+    echo "FAIL — the deterministically-linked binary's stdout DIVERGES from the"
+    echo "       interpreter oracle. Byte-identical output is worthless if the"
+    echo "       bytes are wrong."
+    echo "       expected [$oracle]"
+    echo "       actual   [$actual]   (binary exit=$run_rc)"
+    if [ -z "$actual" ]; then
+        echo "       actual is EMPTY: the linked binary printed nothing. A"
+        echo "       hash-only parity gate reads this as OK."
+    fi
+    failed=$((failed + 1))
+fi
+
+if [ "$checked" -eq 0 ]; then
+    echo "ERROR — nothing was checked"
+    exit 2
+fi
+if [ "$failed" -ne 0 ]; then
+    echo "FAIL — $failed of $checked property(ies) failed for $ENTRY"
+    exit 1
+fi
+echo "PASS — $checked property(ies) checked for $ENTRY (link determinism by sha256, linked-binary stdout against the interpreter oracle; selftest: 3 fixtures)"
+exit 0

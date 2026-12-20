@@ -1,0 +1,79 @@
+# Real-module Phase 0 golden parity specification for T32 CLI rendering and
+# common.ui.win_text_access / common.ui.access_cli_grammar contracts.
+
+use std.spec.{describe, it, expect}
+use app.t32_cli.render.{render_result}
+use app.t32_cli.types.{T32BridgeResult}
+use common.ui.access_cli_grammar.{
+    ACCESS_OPERATION_LIST,
+    access_result_from_snapshot,
+    access_render_human,
+    access_render_json
+}
+use common.ui.win_text_access.{
+    WIN_TEXT_SOURCE_TRACE32,
+    win_text_trace32_snapshot
+}
+use common.types.{Millis}
+
+describe "T32 real-module v1 golden parity":
+    it "captures TRACE32 window text into WIN_TEXT_SOURCE_TRACE32 with plain lines":
+        val snap = win_text_trace32_snapshot(
+            "register",
+            "CPU Registers",
+            "Register.view",
+            "WinPrint.Register",
+            "print_parse",
+            "R0 0x00000001\nR1 0x00000002",
+            Millis(value: 1000),
+            Millis(value: 5000),
+            Millis(value: 1500)
+        )
+        expect(snap.sources.len()).to_equal(1)
+        expect(snap.sources[0].source_id).to_equal(WIN_TEXT_SOURCE_TRACE32)
+        expect(snap.sources[0].stale).to_be(false)
+        expect(snap.access.surfaces.len()).to_equal(1)
+        expect(snap.access.surfaces[0].surface_id).to_equal("trace32:register")
+        expect(snap.access.nodes.len()).to_equal(3)
+        expect(snap.access.nodes[0].widget_id).to_equal("root")
+        expect(snap.access.nodes[0].kind).to_equal("trace32_window")
+        expect(snap.access.nodes[1].widget_id).to_equal("line_0")
+        expect(snap.access.nodes[1].text_value).to_equal("R0 0x00000001")
+        expect(snap.access.nodes[2].widget_id).to_equal("line_1")
+        expect(snap.access.nodes[2].text_value).to_equal("R1 0x00000002")
+
+    it "renders deterministic list human table and simple.access/v1 JSON":
+        val snap = win_text_trace32_snapshot(
+            "break",
+            "Breakpoints",
+            "Break.List",
+            "WinPrint.Break.List",
+            "print_parse",
+            "0x1000 main",
+            Millis(value: 1000),
+            Millis(value: 5000),
+            Millis(value: 1500)
+        )
+        val res = access_result_from_snapshot(ACCESS_OPERATION_LIST, "t32", "sess-1", snap.access, 20)
+        val human = access_render_human(res)
+        val json = access_render_json(res)
+        expect(human).to_contain("trace32:break")
+        expect(human).to_contain("Breakpoints")
+        expect(json).to_contain("\"schema\":\"simple.access/v1\"")
+        expect(json).to_contain("\"operation\":\"list\"")
+        expect(json).to_contain("\"trace32:break\"")
+
+    it "appends debugger footer in render_result when gui_status is populated and omits when empty":
+        var with_footer = T32BridgeResult.kv("Status", [["Session", "sess-1"], ["Core", "core0"]])
+        with_footer.set_gui_status("{\"cpu_state\": \"stopped\", \"practice_state\": \"idle\", \"system_state\": \"ready\"}")
+        val expected_body = access_render_human(with_footer)
+        val rendered_with = render_result(with_footer)
+        expect(rendered_with).to_equal(expected_body + "\n[CPU: stopped | PRACTICE: idle | System: ready]")
+
+        val without_footer = T32BridgeResult.kv("Status", [["Session", "sess-1"]])
+        expect(render_result(without_footer)).to_equal(access_render_human(without_footer))
+
+    it "preserves raw plain-text captures without structured row reinterpretation":
+        val raw_text = "label: literal plain text\ncol1   col2"
+        val raw_res = T32BridgeResult.raw(raw_text)
+        expect(render_result(raw_res)).to_equal(raw_text)

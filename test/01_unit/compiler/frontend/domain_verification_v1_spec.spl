@@ -1,0 +1,220 @@
+# Purpose: Library-first frontend verifier V1/V2 contract specification (SC-07, CORE-10, DSL-04).
+# Verifies resolved-identity attachment (shadowing/alias safe), V1 bounded SDN rules,
+# V2 typed helper lifecycle (`describe`, `open_session`, `verify_batch`, `close_session`),
+# and fail-closed refusal when mandatory helper is missing or incompatible.
+
+use std.spec.*
+use std.spec.step
+use std.common.diagnostics.span.{Span}
+use compiler.common.extension_sdk.domain_verification_v1.{
+    domain_verification_contract_v1, domain_verification_helper_abi_v2,
+    ResolvedAttachmentKeyV1, DomainVerificationRuleKindV1, DomainVerificationRuleV1,
+    DomainVerificationSpecV1, DomainVerificationDiagnosticV1,
+    DomainVerificationInputV1, VerificationHelperDescriptorV2,
+    VerificationSessionV2, VerificationBatchItemV2, VerificationBatchReportV2,
+    DomainVerificationHelperV2,
+    load_domain_verification_v1_from_sdn, evaluate_domain_verification_v1
+}
+use compiler.blocks.session_catalog.{SessionCatalogBuilder, default_declared_session_catalog}
+
+fn _test_ui_describe_ok() -> VerificationHelperDescriptorV2:
+    VerificationHelperDescriptorV2(
+        helper_id: "ui.helper.v2",
+        profile_id: "simple.domain.ui",
+        abi_version: domain_verification_helper_abi_v2(),
+        supports_batch: true,
+        is_mandatory: true
+    )
+
+fn _test_ui_describe_bad_abi() -> VerificationHelperDescriptorV2:
+    VerificationHelperDescriptorV2(
+        helper_id: "ui.helper.v2",
+        profile_id: "simple.domain.ui",
+        abi_version: 1,
+        supports_batch: true,
+        is_mandatory: true
+    )
+
+fn _test_ui_open_session(spec: DomainVerificationSpecV1, session_epoch: i64) -> Result<VerificationSessionV2, DomainVerificationDiagnosticV1>:
+    Ok(VerificationSessionV2(
+        session_id: "sess-" + session_epoch.to_text(),
+        helper_id: "ui.helper.v2",
+        profile_id: spec.profile_id,
+        session_epoch: session_epoch,
+        is_open: true,
+        items_verified: 0,
+        diagnostics: []
+    ))
+
+fn _test_ui_verify_batch(session: VerificationSessionV2, spec: DomainVerificationSpecV1, items: [VerificationBatchItemV2]) -> Result<VerificationBatchReportV2, DomainVerificationDiagnosticV1>:
+    var diags: [DomainVerificationDiagnosticV1] = []
+    var matched: i64 = 0
+    for item in items:
+        val res = evaluate_domain_verification_v1(spec, item.input)
+        if res.matched:
+            matched = matched + 1
+        for d in res.diagnostics:
+            diags.push(d)
+    Ok(VerificationBatchReportV2(
+        helper_id: "ui.helper.v2",
+        admitted: diags.is_empty(),
+        checked_count: items.len(),
+        matched_count: matched,
+        diagnostics: diags
+    ))
+
+fn _test_ui_close_session(session: VerificationSessionV2) -> VerificationSessionV2:
+    VerificationSessionV2(
+        session_id: session.session_id,
+        helper_id: session.helper_id,
+        profile_id: session.profile_id,
+        session_epoch: session.session_epoch,
+        is_open: false,
+        items_verified: session.items_verified,
+        diagnostics: session.diagnostics
+    )
+
+fn _make_test_ui_helper(bad_abi: bool) -> DomainVerificationHelperV2:
+    DomainVerificationHelperV2(
+        describe_fn: if bad_abi: _test_ui_describe_bad_abi else: _test_ui_describe_ok,
+        open_session_fn: _test_ui_open_session,
+        verify_batch_fn: _test_ui_verify_batch,
+        close_session_fn: _test_ui_close_session
+    )
+
+fn _sample_v1_sdn(mandatory_helper: text) -> text:
+    "schema_version: 1\n" +
+    "contract: \"simple.domain-verification/v1\"\n" +
+    "profile_id: \"simple.domain.ui\"\n" +
+    "mandatory_helper: \"" + mandatory_helper + "\"\n" +
+    "attachment:\n" +
+    "  kind: \"resolved_call\"\n" +
+    "  module: \"std.common.ui.element\"\n" +
+    "  symbol: \"element\"\n" +
+    "limits:\n" +
+    "  max_nodes: 64\n" +
+    "  max_depth: 16\n" +
+    "rules:\n" +
+    "  tag_const:\n" +
+    "    kind: \"declared_constant_tag\"\n" +
+    "    allowed: [\"button\", \"label\"]\n" +
+    "  text_required:\n" +
+    "    kind: \"required_field\"\n" +
+    "    field: \"text\"\n" +
+    "    required: true\n" +
+    "  enabled_type:\n" +
+    "    kind: \"typed_named_fields\"\n" +
+    "    field: \"enabled\"\n" +
+    "    expected_type: \"bool\"\n" +
+    "  variant_enum:\n" +
+    "    kind: \"finite_enum\"\n" +
+    "    field: \"variant\"\n" +
+    "    allowed: [\"primary\", \"ghost\"]\n" +
+    "  children_limit:\n" +
+    "    kind: \"bounded_count\"\n" +
+    "    min_count: 0\n" +
+    "    max_count: 2\n" +
+    "  cb_contract:\n" +
+    "    kind: \"declared_callback_contract\"\n" +
+    "    required: false\n" +
+    "    callback_param: \"ctx\"\n"
+
+fn _sample_input(mod_path: text, sym_name: text, is_shadow: bool, tag_val: text, text_val: text, enabled_ty: text, variant_val: text, count: i64) -> DomainVerificationInputV1:
+    var fields: Dict<text, text> = {}
+    if text_val != "":
+        fields["text"] = text_val
+    if variant_val != "":
+        fields["variant"] = variant_val
+    var field_types: Dict<text, text> = {}
+    if enabled_ty != "":
+        field_types["enabled"] = enabled_ty
+    DomainVerificationInputV1(
+        resolved_module: mod_path,
+        resolved_symbol: sym_name,
+        attachment_kind: "resolved_call",
+        is_local_shadow: is_shadow,
+        tag_is_constant: true,
+        tag_value: tag_val,
+        fields: fields,
+        field_types: field_types,
+        item_count: count,
+        has_callback: false,
+        callback_executed: false,
+        callback_param_name: "",
+        span: Span.empty()
+    )
+
+describe "Library-first frontend domain verification contract (V1 SDN + V2 helper)":
+    it "loads bounded V1 SDN rules and rejects duplicate keys or unknown contracts":
+        val spec_res = load_domain_verification_v1_from_sdn(_sample_v1_sdn(""))
+        expect(spec_res.is_ok()).to_equal(true)
+        val spec = spec_res.unwrap()
+        expect(spec.contract_version).to_equal(domain_verification_contract_v1())
+        expect(spec.rules.len()).to_equal(6)
+
+        val bad_dup = _sample_v1_sdn("") + "  tag_const:\n    kind: \"declared_constant_tag\"\n"
+        expect(load_domain_verification_v1_from_sdn(bad_dup).is_err()).to_equal(true)
+
+        val bad_contract = "schema_version: 1\ncontract: \"simple.domain-verification/v99\"\nprofile_id: \"simple.domain.ui\"\nattachment:\n  module: \"std.common.ui.element\"\n  symbol: \"element\"\n"
+        expect(load_domain_verification_v1_from_sdn(bad_contract).is_err()).to_equal(true)
+
+    it "dispatches by resolved symbol identity (alias safe, ignores local shadow)":
+        val spec = load_domain_verification_v1_from_sdn(_sample_v1_sdn("")).unwrap()
+
+        step("resolved symbol from std.common.ui.element matches even if locally aliased")
+        val ok_in = _sample_input("std.common.ui.element", "element", false, "button", "Save", "bool", "primary", 1)
+        val ok_res = evaluate_domain_verification_v1(spec, ok_in)
+        expect(ok_res.matched).to_equal(true)
+        expect(ok_res.admitted).to_equal(true)
+
+        step("local shadow or foreign package symbol with same spelling is skipped")
+        val shadow_in = _sample_input("std.common.ui.element", "element", true, "bogus", "", "text", "bad", 99)
+        val shadow_res = evaluate_domain_verification_v1(spec, shadow_in)
+        expect(shadow_res.matched).to_equal(false)
+        expect(shadow_res.admitted).to_equal(true)
+
+        val other_pkg = _sample_input("other.pkg.widgets", "element", false, "bogus", "", "text", "bad", 99)
+        val other_res = evaluate_domain_verification_v1(spec, other_pkg)
+        expect(other_res.matched).to_equal(false)
+
+        step("invalid tag, missing required field, type mismatch, enum violation, and count overflow report diagnostics")
+        val bad_in = _sample_input("std.common.ui.element", "element", false, "carousel", "", "text", "neon", 10)
+        val bad_res = evaluate_domain_verification_v1(spec, bad_in)
+        expect(bad_res.matched).to_equal(true)
+        expect(bad_res.admitted).to_equal(false)
+        expect(bad_res.diagnostics.len()).to_equal(5)
+
+    it "wires V1/V2 into SessionBlockCatalog and fails closed on missing or incompatible mandatory helper":
+        val base = default_declared_session_catalog(1)
+
+        step("missing mandatory V2 helper fails closed with CORE-10 / DSL-04")
+        val spec_need_helper = load_domain_verification_v1_from_sdn(_sample_v1_sdn("ui.helper.v2")).unwrap()
+        var b_missing = SessionCatalogBuilder.from_catalog(base, 2)
+        expect(b_missing.register_verification_spec(spec_need_helper)).to_equal(true)
+        val cat_missing = b_missing.build().unwrap()
+
+        val item_ok = VerificationBatchItemV2(
+            item_id: "item-1",
+            input: _sample_input("std.common.ui.element", "element", false, "button", "Ok", "bool", "primary", 0)
+        )
+        val missing_res = cat_missing.verify_resolved_attachment_v2("std.common.ui.element", "element", "resolved_call", [item_ok])
+        expect(missing_res.is_err()).to_equal(true)
+        val err_diag = missing_res.unwrap_err()
+        expect(err_diag.code).to_equal("CORE-10")
+        expect(err_diag.message).to_contain("DSL-04")
+
+        step("mismatched ABI helper is refused by SessionCatalogBuilder")
+        var b_bad_abi = SessionCatalogBuilder.from_catalog(base, 3)
+        expect(b_bad_abi.register_verification_helper(_make_test_ui_helper(true))).to_equal(false)
+        expect(b_bad_abi.build().is_err()).to_equal(true)
+
+        step("valid V2 helper executes open_session -> verify_batch -> close_session")
+        var b_ok = SessionCatalogBuilder.from_catalog(base, 4)
+        expect(b_ok.register_verification_spec(spec_need_helper)).to_equal(true)
+        expect(b_ok.register_verification_helper(_make_test_ui_helper(false))).to_equal(true)
+        val cat_ok = b_ok.build().unwrap()
+        val ok_report = cat_ok.verify_resolved_attachment_v2("std.common.ui.element", "element", "resolved_call", [item_ok])
+        expect(ok_report.is_ok()).to_equal(true)
+        val rep = ok_report.unwrap()
+        expect(rep.admitted).to_equal(true)
+        expect(rep.matched_count).to_equal(1)

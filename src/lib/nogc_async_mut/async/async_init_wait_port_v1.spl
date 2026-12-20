@@ -1,0 +1,686 @@
+# AsyncInitWaitPortV1 — Runtime Wait-Port Backing for AsyncInitRegistryV1
+#
+# Provides numeric-slot wait_state_u32 tracking, waiter-node parking/wakeup
+# across FiberWaker (`fiber_scheduler.spl`), HostWaker (`async_host/waker.spl`
+# & `scheduler.spl`), and OS-thread futex/condvar (`phase_cell_wait_u32_v1` /
+# `phase_cell_wake_v1` in `nogc_sync_mut/atomic.spl`).
+#
+# Invariants:
+# - Zero-slot cost: initializes with capacity = 0 and allocates lazily only
+#   when a pending slot is declared or claimed.
+# - Cycle detection runs strictly before parking a waiter or setting HAS_WAITERS.
+# - Terminal Published/Failed states reject duplicate transitions.
+
+use std.common.task_runner.fiber_scheduler.{fiber_sched_notify_wake_token}
+use std.nogc_async_mut.async_host.waker.{Waker, waker_notify_task}
+
+var _wp_thread_wait_hooks: [fn(i64, i64, i64) -> i64] = []
+var _wp_thread_wake_hooks: [fn(i64, i64) -> i64] = []
+
+# reason: registers upward OS-thread futex wait/wake hooks from compiler_front without circular pack deps
+@allow(primitive_api)
+pub fn async_init_wait_port_register_thread_ops_v1(wait_fn: fn(i64, i64, i64) -> i64,
+                                                  wake_fn: fn(i64, i64) -> i64):
+    _wp_thread_wait_hooks = [wait_fn]
+    _wp_thread_wake_hooks = [wake_fn]
+
+pub fn async_init_wait_port_clear_thread_ops_v1():
+    _wp_thread_wait_hooks = []
+    _wp_thread_wake_hooks = []
+
+fn _wp_call_thread_wait(word_ptr: i64, expected_u32: i64, timeout_ns: i64) -> i64:
+    if word_ptr == 0 or (word_ptr & 3) != 0:
+        return -1
+    if _wp_thread_wait_hooks.len() == 0:
+        return -1
+    val wait_fn = _wp_thread_wait_hooks[0]
+    wait_fn(word_ptr, expected_u32, timeout_ns)
+
+fn _wp_call_thread_wake(word_ptr: i64, count: i64) -> i64:
+    if word_ptr == 0 or (word_ptr & 3) != 0:
+        return 0
+    if _wp_thread_wake_hooks.len() == 0:
+        return 0
+    val wake_fn = _wp_thread_wake_hooks[0]
+    wake_fn(word_ptr, count)
+
+pub val WAIT_PORT_STATE_MASK_V1: i64 = 3
+pub val WAIT_PORT_STATE_PENDING_V1: i64 = 0
+pub val WAIT_PORT_STATE_CLAIMED_V1: i64 = 1
+pub val WAIT_PORT_STATE_PUBLISHED_V1: i64 = 2
+pub val WAIT_PORT_STATE_FAILED_V1: i64 = 3
+pub val WAIT_PORT_HAS_WAITERS_BIT_V1: i64 = 4
+pub val WAIT_PORT_ATTEMPT_SHIFT_V1: i64 = 3
+pub val WAIT_PORT_ATTEMPT_MAX_V1: i64 = 536870911
+
+# reason: packs phase-cell subword (state[0..1] | has_waiters[2] | attempt_gen29[3..31])
+@allow(primitive_api)
+pub fn wait_port_pack_u32_v1(state_code: i64, has_waiters: bool, attempt: i64) -> i64:
+    val st = state_code & WAIT_PORT_STATE_MASK_V1
+    val hw = if has_waiters: WAIT_PORT_HAS_WAITERS_BIT_V1 else: 0
+    val gen29 = if attempt > 0: (attempt & WAIT_PORT_ATTEMPT_MAX_V1) << WAIT_PORT_ATTEMPT_SHIFT_V1 else: 0
+    st | hw | gen29
+
+# reason: extracts 2-bit phase-cell state code from packed u32 word
+@allow(primitive_api)
+pub fn wait_port_unpack_state_v1(word: i64) -> i64:
+    word & WAIT_PORT_STATE_MASK_V1
+
+# reason: extracts HAS_WAITERS bit from packed u32 word
+@allow(primitive_api)
+pub fn wait_port_unpack_has_waiters_v1(word: i64) -> bool:
+    (word & WAIT_PORT_HAS_WAITERS_BIT_V1) != 0
+
+# reason: extracts 29-bit attempt generation tag from packed u32 word
+@allow(primitive_api)
+pub fn wait_port_unpack_attempt_v1(word: i64) -> i64:
+    (word >> WAIT_PORT_ATTEMPT_SHIFT_V1) & WAIT_PORT_ATTEMPT_MAX_V1
+
+pub enum WaiterKindV1:
+    FiberWaker
+    HostWaker
+    ThreadFutex
+
+pub enum WaitPortAwaitOutcomeV1:
+    Waiting
+    Ready(text)
+    ProducerFailed(text)
+
+# reason: maps WaitPortAwaitOutcomeV1 to PhaseAwaitOutcomeV1 parity code (1/2/3)
+@allow(primitive_api)
+pub fn async_init_wait_port_outcome_code_v1(outcome: WaitPortAwaitOutcomeV1) -> i64:
+    match outcome:
+        case WaitPortAwaitOutcomeV1.Waiting: 1
+        case WaitPortAwaitOutcomeV1.Ready(_): 2
+        case WaitPortAwaitOutcomeV1.ProducerFailed(_): 3
+
+pub fn async_init_wait_port_outcome_value_v1(outcome: WaitPortAwaitOutcomeV1) -> text:
+    match outcome:
+        case WaitPortAwaitOutcomeV1.Waiting: ""
+        case WaitPortAwaitOutcomeV1.Ready(v): v
+        case WaitPortAwaitOutcomeV1.ProducerFailed(r): r
+
+# reason: scalar waiter node fields mirror the runtime WaiterNodeV1 ABI
+@allow(primitive_api)
+pub struct WaiterNodeV1:
+    kind: WaiterKindV1
+    consumer_key: text
+    task_id: i64
+    sched_ref: i64
+    token: i64
+    next_idx: i64
+    woken: bool
+
+# reason: scalar slot fields mirror the C AsyncInitWaitSlotV1 layout
+@allow(primitive_api)
+pub struct AsyncInitWaitSlotV1:
+    slot_id: i64
+    arena: i64
+    generation: i64
+    node_id: i64
+    attr: text
+    key: text
+    wait_state_u32: i64
+    epoch: i64
+    attempt: i64
+    claimed: bool
+    waiter_head: i64
+    payload_id: i64
+    value_identity: text
+    failure_code: i64
+    failure_reason: text
+    native_word_ptr: i64
+
+# reason: holds numeric slot capacity and epoch alongside sparse slot backing
+@allow(primitive_api)
+pub struct AsyncInitWaitPortV1:
+    epoch: i64
+    capacity: i64
+    slots: [AsyncInitWaitSlotV1]
+    waiters: [WaiterNodeV1]
+    key_to_slot: Dict<text, i64>
+    awaiting_edges: Dict<text, text>
+
+fn _wp_clone_slots(src: [AsyncInitWaitSlotV1]) -> [AsyncInitWaitSlotV1]:
+    var out: [AsyncInitWaitSlotV1] = []
+    for item in src:
+        out = out.push(item)
+    out
+
+fn _wp_clone_waiters(src: [WaiterNodeV1]) -> [WaiterNodeV1]:
+    var out: [WaiterNodeV1] = []
+    for item in src:
+        out = out.push(item)
+    out
+
+fn _wp_clone_keys(src: [text]) -> [text]:
+    var out: [text] = []
+    for item in src:
+        out = out.push(item)
+    out
+
+# reason: constructs an empty wait port with zero slots allocated
+@allow(primitive_api)
+pub fn async_init_wait_port_new_v1(epoch: i64) -> AsyncInitWaitPortV1:
+    AsyncInitWaitPortV1(
+        epoch: epoch,
+        capacity: 0,
+        slots: [],
+        waiters: [],
+        key_to_slot: {},
+        awaiting_edges: {}
+    )
+
+# reason: returns number of allocated wait-port slots (0 when no async producer exists)
+@allow(primitive_api)
+pub fn async_init_wait_port_slot_count_v1(port: AsyncInitWaitPortV1) -> i64:
+    port.slots.len()
+
+# reason: formats canonical slot key from numeric (arena, generation, node_id) and attr
+@allow(primitive_api)
+pub fn async_init_wait_port_slot_key_v1(arena: i64, generation: i64, node_id: i64, attr: text) -> text:
+    "{arena}:{generation}:{node_id}:{attr}"
+
+# reason: resolves existing numeric slot_id for key, or -1 if absent
+@allow(primitive_api)
+pub fn async_init_wait_port_find_slot_v1(port: AsyncInitWaitPortV1, key: text) -> i64:
+    if port.key_to_slot.contains_key(key):
+        return port.key_to_slot[key]
+    -1
+
+# reason: returns packed wait_state_u32 for numeric slot_id, or -1 if out of bounds
+@allow(primitive_api)
+pub fn async_init_wait_port_slot_state_u32_v1(port: AsyncInitWaitPortV1, slot_id: i64) -> i64:
+    if slot_id < 0 or slot_id >= port.slots.len():
+        return -1
+    port.slots[slot_id].wait_state_u32
+
+# reason: returns number of waiters currently linked on slot_id, or -1 if invalid
+@allow(primitive_api)
+pub fn async_init_wait_port_slot_waiter_count_v1(port: AsyncInitWaitPortV1, slot_id: i64) -> i64:
+    if slot_id < 0 or slot_id >= port.slots.len():
+        return -1
+    var cnt: i64 = 0
+    var idx = port.slots[slot_id].waiter_head
+    var steps: i64 = 0
+    while idx >= 0 and idx < port.waiters.len() and steps <= port.waiters.len():
+        cnt = cnt + 1
+        idx = port.waiters[idx].next_idx
+        steps = steps + 1
+    cnt
+
+# reason: allocates a numeric slot for (arena, generation, node_id, attr) lazily on first pending field
+@allow(primitive_api)
+pub fn async_init_wait_port_declare_v1(port: AsyncInitWaitPortV1, arena: i64, generation: i64,
+                                       node_id: i64, attr: text, native_word_ptr: i64 = 0) -> Result<(AsyncInitWaitPortV1, i64), text>:
+    if attr.len() == 0:
+        return Err("phase cell needs a phase and a module name")
+    val key = async_init_wait_port_slot_key_v1(arena, generation, node_id, attr)
+    if port.key_to_slot.contains_key(key):
+        return Err("E_ASYNC_INIT_DUPLICATE: phase cell '{key}' is already declared")
+    val slot_id = port.slots.len()
+    val init_word = wait_port_pack_u32_v1(WAIT_PORT_STATE_PENDING_V1, false, 0)
+    val slot = AsyncInitWaitSlotV1(
+        slot_id: slot_id,
+        arena: arena,
+        generation: generation,
+        node_id: node_id,
+        attr: attr,
+        key: key,
+        wait_state_u32: init_word,
+        epoch: port.epoch,
+        attempt: 0,
+        claimed: false,
+        waiter_head: -1,
+        payload_id: 0,
+        value_identity: "",
+        failure_code: 0,
+        failure_reason: "",
+        native_word_ptr: native_word_ptr
+    )
+    var next_slots = _wp_clone_slots(port.slots)
+    next_slots = next_slots.push(slot)
+    var next_map = port.key_to_slot
+    next_map[key] = slot_id
+    val next_cap = if port.capacity < next_slots.len(): next_slots.len() else: port.capacity
+    val next_port = AsyncInitWaitPortV1(
+        epoch: port.epoch,
+        capacity: next_cap,
+        slots: next_slots,
+        waiters: port.waiters,
+        key_to_slot: next_map,
+        awaiting_edges: port.awaiting_edges
+    )
+    Ok((next_port, slot_id))
+
+# reason: claims or allocates a numeric slot and transitions Pending -> Claimed | attempt_gen29
+@allow(primitive_api)
+pub fn async_init_wait_port_claim_v1(port: AsyncInitWaitPortV1, arena: i64, generation: i64,
+                                     node_id: i64, attr: text, attempt: i64,
+                                     native_word_ptr: i64 = 0) -> Result<(AsyncInitWaitPortV1, i64), text>:
+    if attempt < 0:
+        return Err("E_ASYNC_INIT_STALE: invalid producer attempt {attempt}")
+    if attr.len() == 0:
+        return Err("phase cell needs a phase and a module name")
+    val key = async_init_wait_port_slot_key_v1(arena, generation, node_id, attr)
+    var cur_port = port
+    var slot_id: i64 = -1
+    if port.key_to_slot.contains_key(key):
+        slot_id = port.key_to_slot[key]
+        val existing = port.slots[slot_id]
+        val st = wait_port_unpack_state_v1(existing.wait_state_u32)
+        if existing.claimed or st != WAIT_PORT_STATE_PENDING_V1:
+            return Err("E_ASYNC_INIT_DUPLICATE: phase cell '{key}' is already claimed")
+    else:
+        val declared = async_init_wait_port_declare_v1(port, arena, generation, node_id, attr, native_word_ptr)?
+        cur_port = declared.0
+        slot_id = declared.1
+    var next_slots = _wp_clone_slots(cur_port.slots)
+    val s = next_slots[slot_id]
+    val next_ptr = if native_word_ptr != 0: native_word_ptr else: s.native_word_ptr
+    val next_word = wait_port_pack_u32_v1(WAIT_PORT_STATE_CLAIMED_V1, wait_port_unpack_has_waiters_v1(s.wait_state_u32), attempt)
+    next_slots[slot_id] = AsyncInitWaitSlotV1(
+        slot_id: s.slot_id,
+        arena: s.arena,
+        generation: s.generation,
+        node_id: s.node_id,
+        attr: s.attr,
+        key: s.key,
+        wait_state_u32: next_word,
+        epoch: s.epoch,
+        attempt: attempt,
+        claimed: true,
+        waiter_head: s.waiter_head,
+        payload_id: s.payload_id,
+        value_identity: s.value_identity,
+        failure_code: s.failure_code,
+        failure_reason: s.failure_reason,
+        native_word_ptr: next_ptr
+    )
+    val next_port = AsyncInitWaitPortV1(
+        epoch: cur_port.epoch,
+        capacity: cur_port.capacity,
+        slots: next_slots,
+        waiters: cur_port.waiters,
+        key_to_slot: cur_port.key_to_slot,
+        awaiting_edges: cur_port.awaiting_edges
+    )
+    Ok((next_port, slot_id))
+
+# reason: binds a live 4-byte-aligned C/Rust uint32_t address onto a slot for OS-thread futex parking
+@allow(primitive_api)
+pub fn async_init_wait_port_bind_word_ptr_v1(port: AsyncInitWaitPortV1, slot_id: i64, native_word_ptr: i64) -> Result<AsyncInitWaitPortV1, text>:
+    if slot_id < 0 or slot_id >= port.slots.len():
+        return Err("E_ASYNC_INIT_MISSING: invalid slot_id {slot_id}")
+    var next_slots = _wp_clone_slots(port.slots)
+    val s = next_slots[slot_id]
+    next_slots[slot_id] = AsyncInitWaitSlotV1(
+        slot_id: s.slot_id,
+        arena: s.arena,
+        generation: s.generation,
+        node_id: s.node_id,
+        attr: s.attr,
+        key: s.key,
+        wait_state_u32: s.wait_state_u32,
+        epoch: s.epoch,
+        attempt: s.attempt,
+        claimed: s.claimed,
+        waiter_head: s.waiter_head,
+        payload_id: s.payload_id,
+        value_identity: s.value_identity,
+        failure_code: s.failure_code,
+        failure_reason: s.failure_reason,
+        native_word_ptr: native_word_ptr
+    )
+    Ok(AsyncInitWaitPortV1(
+        epoch: port.epoch,
+        capacity: port.capacity,
+        slots: next_slots,
+        waiters: port.waiters,
+        key_to_slot: port.key_to_slot,
+        awaiting_edges: port.awaiting_edges
+    ))
+
+# reason: awaits a numeric slot or registers a fiber/host/thread waiter after cycle check
+@allow(primitive_api)
+pub fn async_init_wait_port_await_v1(port: AsyncInitWaitPortV1, consumer_key: text, producer_key: text,
+                                     kind: WaiterKindV1, token: i64 = 0, sched_ref: i64 = 0,
+                                     task_id: i64 = 0) -> Result<(AsyncInitWaitPortV1, WaitPortAwaitOutcomeV1), text>:
+    if not port.key_to_slot.contains_key(producer_key):
+        return Err("phase cell '{producer_key}' is not declared; '{consumer_key}' cannot wait for it")
+    val slot_id = port.key_to_slot[producer_key]
+    val s = port.slots[slot_id]
+    val st = wait_port_unpack_state_v1(s.wait_state_u32)
+    if st == WAIT_PORT_STATE_PUBLISHED_V1:
+        return Ok((port, WaitPortAwaitOutcomeV1.Ready(s.value_identity)))
+    if st == WAIT_PORT_STATE_FAILED_V1:
+        return Ok((port, WaitPortAwaitOutcomeV1.ProducerFailed(s.failure_reason)))
+    if port.awaiting_edges.contains_key(consumer_key):
+        return Err("'{consumer_key}' already awaits '{port.awaiting_edges[consumer_key]}'; a consumer awaits one cell at a time")
+
+    # Step 1: Cycle check strictly BEFORE parking or setting HAS_WAITERS.
+    var path: [text] = [consumer_key, producer_key]
+    var current = producer_key
+    var steps: i64 = 0
+    while current != consumer_key and steps <= port.awaiting_edges.len():
+        if not port.awaiting_edges.contains_key(current):
+            break
+        current = port.awaiting_edges[current]
+        path = path.push(current)
+        steps = steps + 1
+    if current == consumer_key:
+        return Err("await cycle: " + path.join(" -> "))
+
+    # Step 2: Check if consumer is already linked in slot waiters; otherwise push waiter node.
+    var already = false
+    var scan_idx = s.waiter_head
+    var scan_steps: i64 = 0
+    while scan_idx >= 0 and scan_idx < port.waiters.len() and scan_steps <= port.waiters.len():
+        if port.waiters[scan_idx].consumer_key == consumer_key:
+            already = true
+            break
+        scan_idx = port.waiters[scan_idx].next_idx
+        scan_steps = scan_steps + 1
+
+    var next_waiters = _wp_clone_waiters(port.waiters)
+    var next_head = s.waiter_head
+    if not already:
+        val node_idx = next_waiters.len()
+        val waiter = WaiterNodeV1(
+            kind: kind,
+            consumer_key: consumer_key,
+            task_id: task_id,
+            sched_ref: sched_ref,
+            token: token,
+            next_idx: s.waiter_head,
+            woken: false
+        )
+        next_waiters = next_waiters.push(waiter)
+        next_head = node_idx
+
+    var next_edges = port.awaiting_edges
+    next_edges[consumer_key] = producer_key
+
+    val next_word = wait_port_pack_u32_v1(st, true, wait_port_unpack_attempt_v1(s.wait_state_u32))
+    var next_slots = _wp_clone_slots(port.slots)
+    next_slots[slot_id] = AsyncInitWaitSlotV1(
+        slot_id: s.slot_id,
+        arena: s.arena,
+        generation: s.generation,
+        node_id: s.node_id,
+        attr: s.attr,
+        key: s.key,
+        wait_state_u32: next_word,
+        epoch: s.epoch,
+        attempt: s.attempt,
+        claimed: s.claimed,
+        waiter_head: next_head,
+        payload_id: s.payload_id,
+        value_identity: s.value_identity,
+        failure_code: s.failure_code,
+        failure_reason: s.failure_reason,
+        native_word_ptr: s.native_word_ptr
+    )
+    val next_port = AsyncInitWaitPortV1(
+        epoch: port.epoch,
+        capacity: port.capacity,
+        slots: next_slots,
+        waiters: next_waiters,
+        key_to_slot: port.key_to_slot,
+        awaiting_edges: next_edges
+    )
+    Ok((next_port, WaitPortAwaitOutcomeV1.Waiting))
+
+# reason: parks an OS thread on slot's native 32-bit atomic word via futex/WaitOnAddress/condvar; returns ABI status code (0/1/2/-1)
+@allow(primitive_api)
+pub fn async_init_wait_port_park_thread_v1(port: AsyncInitWaitPortV1, slot_id: i64,
+                                           expected_u32: i64, timeout_ns: i64) -> i64:
+    if slot_id < 0 or slot_id >= port.slots.len():
+        return -1
+    val ptr = port.slots[slot_id].native_word_ptr
+    if ptr == 0:
+        return -1
+    _wp_call_thread_wait(ptr, expected_u32, timeout_ns)
+
+fn _wp_wake_waiter_node(w: WaiterNodeV1):
+    match w.kind:
+        case WaiterKindV1.FiberWaker:
+            if w.token > 0:
+                fiber_sched_notify_wake_token(w.token)
+        case WaiterKindV1.HostWaker:
+            if w.sched_ref >= 0 and w.task_id >= 0:
+                waker_notify_task(w.sched_ref as usize, w.task_id as usize)
+        case WaiterKindV1.ThreadFutex:
+            pass
+
+fn _wp_settle_slot(port: AsyncInitWaitPortV1, slot_id: i64, epoch: i64, target_state: i64,
+                   value_identity: text, payload_id: i64, failure_code: i64,
+                   failure_reason: text) -> Result<(AsyncInitWaitPortV1, [text]), text>:
+    if slot_id < 0 or slot_id >= port.slots.len():
+        return Err("phase cell slot {slot_id} is not declared")
+    val s = port.slots[slot_id]
+    if epoch != port.epoch:
+        return Err("E_ASYNC_INIT_STALE: '{s.key}' was completed by build epoch {epoch}, current epoch is {port.epoch}")
+    val cur_st = wait_port_unpack_state_v1(s.wait_state_u32)
+    if cur_st == WAIT_PORT_STATE_PUBLISHED_V1:
+        return Err("phase cell '{s.key}' is already published; a frozen cell cannot change")
+    if cur_st == WAIT_PORT_STATE_FAILED_V1:
+        return Err("phase cell '{s.key}' is already failed; a frozen cell cannot change")
+    if target_state == WAIT_PORT_STATE_PUBLISHED_V1 and value_identity.len() == 0:
+        return Err("phase cell '{s.key}': a published value needs an identity")
+
+    val had_waiters = wait_port_unpack_has_waiters_v1(s.wait_state_u32)
+    val attempt_tag = wait_port_unpack_attempt_v1(s.wait_state_u32)
+    val next_word = wait_port_pack_u32_v1(target_state, false, attempt_tag)
+
+    # Detach waiter list and reverse so released consumer keys preserve registration order.
+    var rev_indices: [i64] = []
+    var idx = s.waiter_head
+    var steps: i64 = 0
+    while idx >= 0 and idx < port.waiters.len() and steps <= port.waiters.len():
+        rev_indices = rev_indices.push(idx)
+        idx = port.waiters[idx].next_idx
+        steps = steps + 1
+
+    var next_waiters = _wp_clone_waiters(port.waiters)
+    var next_edges = port.awaiting_edges
+    var released: [text] = []
+    var r = rev_indices.len() - 1
+    while r >= 0:
+        val wi = rev_indices[r]
+        val w = next_waiters[wi]
+        next_waiters[wi] = WaiterNodeV1(
+            kind: w.kind,
+            consumer_key: w.consumer_key,
+            task_id: w.task_id,
+            sched_ref: w.sched_ref,
+            token: w.token,
+            next_idx: -1,
+            woken: true
+        )
+        if next_edges.contains_key(w.consumer_key) and next_edges[w.consumer_key] == s.key:
+            next_edges.remove(w.consumer_key)
+        released = released.push(w.consumer_key)
+        _wp_wake_waiter_node(w)
+        r = r - 1
+
+    var next_slots = _wp_clone_slots(port.slots)
+    next_slots[slot_id] = AsyncInitWaitSlotV1(
+        slot_id: s.slot_id,
+        arena: s.arena,
+        generation: s.generation,
+        node_id: s.node_id,
+        attr: s.attr,
+        key: s.key,
+        wait_state_u32: next_word,
+        epoch: s.epoch,
+        attempt: s.attempt,
+        claimed: s.claimed,
+        waiter_head: -1,
+        payload_id: payload_id,
+        value_identity: value_identity,
+        failure_code: failure_code,
+        failure_reason: failure_reason,
+        native_word_ptr: s.native_word_ptr
+    )
+
+    if had_waiters and s.native_word_ptr != 0:
+        _wp_call_thread_wake(s.native_word_ptr, -1)
+
+    val next_port = AsyncInitWaitPortV1(
+        epoch: port.epoch,
+        capacity: port.capacity,
+        slots: next_slots,
+        waiters: next_waiters,
+        key_to_slot: port.key_to_slot,
+        awaiting_edges: next_edges
+    )
+    Ok((next_port, released))
+
+# reason: promotes payload and transitions slot to Published while waking parked waiters
+@allow(primitive_api)
+pub fn async_init_wait_port_publish_v1(port: AsyncInitWaitPortV1, slot_id: i64, epoch: i64,
+                                       value_identity: text, payload_id: i64 = 0) -> Result<(AsyncInitWaitPortV1, [text]), text>:
+    _wp_settle_slot(port, slot_id, epoch, WAIT_PORT_STATE_PUBLISHED_V1, value_identity, payload_id, 0, "")
+
+# reason: records terminal failure reason and wakes all parked waiters with ProducerFailed
+@allow(primitive_api)
+pub fn async_init_wait_port_fail_v1(port: AsyncInitWaitPortV1, slot_id: i64, epoch: i64,
+                                    reason: text, failure_code: i64 = 1) -> Result<(AsyncInitWaitPortV1, [text]), text>:
+    val why = if reason.len() == 0: "producer failed" else: reason
+    _wp_settle_slot(port, slot_id, epoch, WAIT_PORT_STATE_FAILED_V1, "", 0, failure_code, why)
+
+# reason: cancels a pending slot as terminal failure "cancelled" and wakes parked waiters
+@allow(primitive_api)
+pub fn async_init_wait_port_cancel_v1(port: AsyncInitWaitPortV1, slot_id: i64, epoch: i64) -> Result<(AsyncInitWaitPortV1, [text]), text>:
+    async_init_wait_port_fail_v1(port, slot_id, epoch, "cancelled", 2)
+
+# reason: retires a slot by key, waking its waiters, unlinking upstream dependency wait, and terminalizing the slot
+@allow(primitive_api)
+pub fn async_init_wait_port_retire_v1(port: AsyncInitWaitPortV1, key: text) -> Result<(AsyncInitWaitPortV1, [text]), text>:
+    if not port.key_to_slot.contains_key(key):
+        return Err("phase cell '{key}' is not declared")
+    val slot_id = port.key_to_slot[key]
+    val s = port.slots[slot_id]
+    val had_waiters = wait_port_unpack_has_waiters_v1(s.wait_state_u32)
+
+    var rev_indices: [i64] = []
+    var idx = s.waiter_head
+    var steps: i64 = 0
+    while idx >= 0 and idx < port.waiters.len() and steps <= port.waiters.len():
+        rev_indices = rev_indices.push(idx)
+        idx = port.waiters[idx].next_idx
+        steps = steps + 1
+
+    var next_waiters = _wp_clone_waiters(port.waiters)
+    var next_edges = port.awaiting_edges
+    var released: [text] = []
+    var r = rev_indices.len() - 1
+    while r >= 0:
+        val wi = rev_indices[r]
+        val w = next_waiters[wi]
+        next_waiters[wi] = WaiterNodeV1(
+            kind: w.kind,
+            consumer_key: w.consumer_key,
+            task_id: w.task_id,
+            sched_ref: w.sched_ref,
+            token: w.token,
+            next_idx: -1,
+            woken: true
+        )
+        if next_edges.contains_key(w.consumer_key) and next_edges[w.consumer_key] == key:
+            next_edges.remove(w.consumer_key)
+        released = released.push(w.consumer_key)
+        _wp_wake_waiter_node(w)
+        r = r - 1
+
+    var next_slots = _wp_clone_slots(port.slots)
+    val retired_word = wait_port_pack_u32_v1(
+        WAIT_PORT_STATE_FAILED_V1, false, wait_port_unpack_attempt_v1(s.wait_state_u32))
+    next_slots[slot_id] = AsyncInitWaitSlotV1(
+        slot_id: s.slot_id,
+        arena: s.arena,
+        generation: s.generation,
+        node_id: s.node_id,
+        attr: s.attr,
+        key: s.key,
+        wait_state_u32: retired_word,
+        epoch: s.epoch,
+        attempt: s.attempt,
+        claimed: s.claimed,
+        waiter_head: -1,
+        payload_id: 0,
+        value_identity: "",
+        failure_code: 3,
+        failure_reason: "retired",
+        native_word_ptr: s.native_word_ptr
+    )
+
+    if next_edges.contains_key(key):
+        val dep_key = next_edges[key]
+        next_edges.remove(key)
+        if port.key_to_slot.contains_key(dep_key):
+            val dep_sid = port.key_to_slot[dep_key]
+            val dep_s = next_slots[dep_sid]
+            var kept: [i64] = []
+            var d_idx = dep_s.waiter_head
+            var d_steps: i64 = 0
+            while d_idx >= 0 and d_idx < next_waiters.len() and d_steps <= next_waiters.len():
+                val dw = next_waiters[d_idx]
+                if dw.consumer_key != key:
+                    kept = kept.push(d_idx)
+                d_idx = dw.next_idx
+                d_steps = d_steps + 1
+            var new_dep_head: i64 = -1
+            var k = kept.len() - 1
+            while k >= 0:
+                val wi = kept[k]
+                val dw = next_waiters[wi]
+                next_waiters[wi] = WaiterNodeV1(
+                    kind: dw.kind,
+                    consumer_key: dw.consumer_key,
+                    task_id: dw.task_id,
+                    sched_ref: dw.sched_ref,
+                    token: dw.token,
+                    next_idx: new_dep_head,
+                    woken: dw.woken
+                )
+                new_dep_head = wi
+                k = k - 1
+            val dep_st = wait_port_unpack_state_v1(dep_s.wait_state_u32)
+            val dep_att = wait_port_unpack_attempt_v1(dep_s.wait_state_u32)
+            val dep_word = wait_port_pack_u32_v1(dep_st, new_dep_head >= 0, dep_att)
+            next_slots[dep_sid] = AsyncInitWaitSlotV1(
+                slot_id: dep_s.slot_id,
+                arena: dep_s.arena,
+                generation: dep_s.generation,
+                node_id: dep_s.node_id,
+                attr: dep_s.attr,
+                key: dep_s.key,
+                wait_state_u32: dep_word,
+                epoch: dep_s.epoch,
+                attempt: dep_s.attempt,
+                claimed: dep_s.claimed,
+                waiter_head: new_dep_head,
+                payload_id: dep_s.payload_id,
+                value_identity: dep_s.value_identity,
+                failure_code: dep_s.failure_code,
+                failure_reason: dep_s.failure_reason,
+                native_word_ptr: dep_s.native_word_ptr
+            )
+
+    var next_map = port.key_to_slot
+    next_map.remove(key)
+
+    if had_waiters and s.native_word_ptr != 0:
+        _wp_call_thread_wake(s.native_word_ptr, -1)
+
+    val next_port = AsyncInitWaitPortV1(
+        epoch: port.epoch,
+        capacity: port.capacity,
+        slots: next_slots,
+        waiters: next_waiters,
+        key_to_slot: next_map,
+        awaiting_edges: next_edges
+    )
+    Ok((next_port, released))

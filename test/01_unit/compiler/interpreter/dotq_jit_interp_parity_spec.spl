@@ -1,0 +1,50 @@
+# Interpreter / JIT parity for `.?` and `??` on Option and Result.
+#
+# Owner decision 2026-11-06: the Rust seed must behave exactly like pure Simple.
+# Bug seed_jit_dotq_coalesce_parity_2026-11-06: under the JIT `Some(nil) ?? 7`
+# printed the raw nil sentinel `3`, `if Err("e").?:` was taken and
+# `not Some(0).?` was true. The probe prints one `name=value` line per shape;
+# both engines must print the pure-Simple contract value.
+use std.spec.*
+use std.io_runtime.{env_get, file_exists, file_read, file_delete, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use test.helpers.backend_mode_probe.{backend_probe_matches, marked_backend_source, run_bounded_backend_probe}
+
+val PROBE_PATH: text = "test/01_unit/compiler/interpreter/probe_dotq_jit_parity.spl"
+
+fn run_probe(mode: text) -> text:
+    var binary = env_get("SIMPLE_TEST_BINARY") ?? ""
+    if binary == "": binary = env_get("SIMPLE_BINARY") ?? ""
+    if binary == "": binary = env_get("SIMPLE_BIN") ?? ""
+    if binary == "": binary = if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+    val dir = get_temp_dir().replace("\\", "/")
+    val path = "{dir}/dotq-parity-{getpid()}-{time_now_unix_micros()}-{mode}.spl"
+    val output = run_bounded_backend_probe(binary, path, file_read(PROBE_PATH), mode)
+    val _ = file_delete(path)
+    output
+
+fn expect_contract(out: text):
+    expect(out).to_contain("some_nil_coalesce=7")
+    expect(out).to_contain("nil_coalesce=9")
+    expect(out).to_contain("some_zero_coalesce=0")
+    expect(out).to_contain("err_if_present=false")
+    expect(out).to_contain("ok_if_present=true")
+    expect(out).to_contain("not_some_zero=false")
+    expect(out).to_contain("not_nil=true")
+    expect(out).to_contain("some_zero_if=true")
+
+describe "Dot-question runtime marker control":
+    it "uses the actual JIT predicate and rejects output from the interpreter":
+        val marked = marked_backend_source(file_read(PROBE_PATH), "jit")
+        expect(marked).to_contain("extern fn rt_is_jit_runtime() -> bool")
+        expect(marked).to_contain("fn main() -> i64:\n    if rt_is_jit_runtime(): print(\"backend=jit\")")
+        expect(backend_probe_matches("backend=jit\nsome_zero_if=true\n", "jit")).to_equal(true)
+        expect(backend_probe_matches("backend=interpreter\nsome_zero_if=true\n", "jit")).to_equal(false)
+
+describe "seed JIT and interpreter agree on .? / ?? (pure-Simple contract)":
+    it "both verified engines print the expected contract values":
+        val interpreted = run_probe("interpreter")
+        val jitted = run_probe("jit")
+        expect_contract(interpreted)
+        expect_contract(jitted)
+        expect(interpreted).to_equal(jitted)

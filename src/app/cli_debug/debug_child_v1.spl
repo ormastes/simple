@@ -1,0 +1,103 @@
+# reason: process tokens, byte offsets and exit codes are raw OS scalars.
+#![allow(primitive_api)]
+# Live child of a `simple debug --bg` session: spawned with stdout/stderr redirected to
+# capture files that the owner tails while the child runs, and polled for its real exit.
+# Windows: the owned Job-object redirected spawn (exact argv, absolute image). POSIX: a
+# /bin/sh wrapper that only redirects and then exec's the program, so the pid IS the
+# program and process_wait yields its real exit status (128+N for a signal death).
+use std.io_runtime.{host_os, file_exists, file_size, file_read_bytes_at, process_run}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_redirected, process_spawn_async, process_wait, process_kill}
+
+pub struct DebugChildV1:
+    token: i64
+    out_path: text
+    err_path: text
+    out_off: i64
+    err_off: i64
+    exited: bool
+    exit_code: i64
+
+val CAPTURE_LIMIT_BYTES: i64 = 67108864
+
+# Per-stream capture cap (Windows enforces it in the spawn; POSIX in the tail below).
+pub fn debug_capture_limit_v1() -> i64:
+    CAPTURE_LIMIT_BYTES
+
+fn posix_program_runnable(prog: text) -> bool:
+    val script = "case \"$1\" in */*) [ -f \"$1\" ] && [ -x \"$1\" ]; exit $?;; esac; p=$PATH; [ -z \"$p\" ] && p=/usr/bin:/bin; IFS=:; for d in $p; do [ -z \"$d\" ] && d=.; if [ -f \"$d/$1\" ] && [ -x \"$d/$1\" ]; then exit 0; fi; done; exit 1"
+    process_run("/bin/sh", ["-c", script, "_", prog]).2 == 0
+
+pub fn debug_child_spawn_v1(argv: [text], out_path: text, err_path: text) -> Result<DebugChildV1, text>:
+    if argv.len() == 0 or argv[0] == "":
+        return Err("launch has no program")
+    # The capture files are created by the spawn itself (the Windows owner requires fresh paths).
+    var token = -1
+    if host_os() == "windows":
+        token = process_spawn_redirected(argv[0], argv[1:], out_path.replace("\\", "/"), err_path.replace("\\", "/"), 86400000, CAPTURE_LIMIT_BYTES)
+    else:
+        if not posix_program_runnable(argv[0]):
+            return Err("cannot start program '{argv[0]}'")
+        # A6: one path for both streams = one open file description (2>&1), so the bytes interleave
+        # in arrival order instead of two truncating opens clobbering each other.
+        val redirect = if out_path == err_path: "exec \"$@\" </dev/null >\"$o\" 2>&1" else: "exec \"$@\" </dev/null >\"$o\" 2>\"$e\""
+        var sh: [text] = ["-c", "o=$1; e=$2; shift 2; " + redirect, "_", out_path, err_path] + argv
+        token = process_spawn_async("/bin/sh", sh)
+    if token <= 0:
+        return Err("cannot start program '{argv[0]}'")
+    Ok(DebugChildV1(token: token, out_path: out_path, err_path: err_path, out_off: 0, err_off: 0, exited: false, exit_code: -1))
+
+# New bytes of `path` past `off` (never reading past `limit` bytes of the stream), the advanced
+# offset, and whether the capture file reached the limit, i.e. later output is not kept.
+pub fn debug_tail_capped_v1(path: text, off: i64, limit: i64) -> ([u8], i64, bool):
+    if not file_exists(path):
+        return ([], off, false)
+    val size = file_size(path)
+    val reached = size >= limit
+    val end = if reached: limit else: size
+    if end <= off:
+        return ([], off, reached)
+    val chunk = file_read_bytes_at(path, off, end - off) ?? []
+    (chunk, off + chunk.len(), reached)
+
+# process_wait result -> exit state: None while running (-2); a POSIX signal death, which the
+# runtime reports as -(128+N), becomes 128+N; any other error is -1.
+pub fn debug_exit_from_wait_v1(w: i64) -> Option<i64>:
+    if w == -2:
+        return None
+    if w <= -129 and w >= -192:
+        return Some(-w)
+    if w < 0:
+        return Some(-1)
+    Some(w)
+
+# R25: -1 is the runtime's "wait failed" answer: the child handle is gone and no exit status
+# can be read. That is a lost worker, not an exit; signal deaths (-(128+N)) stay real exits.
+pub fn debug_wait_worker_lost_v1(w: i64) -> bool:
+    w == -1
+
+# N5-P1-1: a child the runtime ended by its own policy is an EXIT with a reason, not a lost
+# worker: its journal stays readable. -3 deadline, -4 disk ceiling, -5 cleanup failure
+# (windows_redirected_terminal_code). "" for every other wait result.
+pub fn debug_wait_policy_reason_v1(w: i64) -> text:
+    if w == -3: return "killed: owned child deadline exceeded"
+    if w == -4: return "cancelled: output exceeded capture disk ceiling"
+    if w == -5: return "exited; private child scope cleanup failed"
+    ""
+
+# N6-P2-1: the raw wait value kept for the record's raw_exit_code. A policy end (-3/-4/-5)
+# keeps its own code (exit_code stays -1); every other value is its normal exit mapping.
+pub fn debug_raw_exit_from_wait_v1(w: i64) -> i64:
+    if debug_wait_policy_reason_v1(w) != "":
+        return w
+    val e = debug_exit_from_wait_v1(w)
+    if e.is_some(): e.unwrap() else: w
+
+pub fn debug_child_wait_raw_v1(c: DebugChildV1) -> i64:
+    process_wait(c.token, 1)
+
+# Real exit state: Some(code) once the child is gone, None while it runs.
+pub fn debug_child_exit_v1(c: DebugChildV1) -> Option<i64>:
+    debug_exit_from_wait_v1(process_wait(c.token, 1))
+
+pub fn debug_child_kill_v1(c: DebugChildV1) -> bool:
+    process_kill(c.token)

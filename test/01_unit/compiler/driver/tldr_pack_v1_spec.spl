@@ -1,0 +1,177 @@
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use std.io_runtime.{getpid}
+use compiler.driver.cache.tldr_summary_v1.{
+    TLDRP1_HEADER_BYTES_V1, TLDRP1_FLAG_HAS_FALLBACK, TLDRP1_FLAG_NEEDS_CLASS_HIR,
+    TldrPackModuleInputV1, TldrPackPortV1,
+    tldr_pack_port_custom_v1,
+    tldr_pack_encode_v1, tldr_pack_seal_v1,
+    tldr_pack_open_bytes_v1, tldr_pack_open_mmap_v1, tldr_pack_close_v1,
+    tldr_pack_lookup_v1, tldr_pack_render_module_v1,
+    tldr_summary_parse_v1}
+use compiler.driver.cache.reader.tldr_table_v1.{TldrTableV1}
+
+var _tldrp_mem: [u8] = []
+var _tldrp_closed: i64 = 0
+
+fn _tldrp_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if rel == "missing.tldrp1":
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    Ok(PersistentMappedFileViewV1(map_handle: 88, size: _tldrp_mem.len(), open: true))
+
+fn _tldrp_size(view: PersistentMappedFileViewV1) -> i64:
+    _tldrp_mem.len()
+
+fn _tldrp_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _tldrp_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_tldrp_mem[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _tldrp_utf8(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _tldrp_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_tldrp_mem[o + i])
+        i = i + 1
+    if not utf8_bytes_valid(out):
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    Ok(bytes_to_text(out))
+
+fn _tldrp_close(view: PersistentMappedFileViewV1) -> bool:
+    _tldrp_closed = _tldrp_closed + 1
+    true
+
+fn _tldrp_port() -> TldrPackPortV1:
+    tldr_pack_port_custom_v1(_tldrp_open, _tldrp_size, _tldrp_slice, _tldrp_utf8, _tldrp_close)
+
+fn _copy_bytes(src: [u8]) -> [u8]:
+    var out: [u8] = []
+    for b in src:
+        out.push(b)
+    out
+
+val SRC_GEO: text = "pub struct Point:\n    x: i64\n    y: i64\n\npub fn norm(p: Point) -> i64:\n    p.x + p.y\n"
+val SRC_MACRO: text = "macro m(x):\n    x\n"
+val SRC_IO: text = "pub fn flush() -> bool:\n    true\n"
+
+describe "TLDRP1 consolidated summary pack index":
+    it "encodes, maps, binary-searches, and renders summaries aligned with TldrTableV1":
+        val mods = [
+            TldrPackModuleInputV1(module_id: "pkg.geo", source: SRC_GEO),
+            TldrPackModuleInputV1(module_id: "pkg.macro", source: SRC_MACRO),
+            TldrPackModuleInputV1(module_id: "pkg.io", source: SRC_IO)
+        ]
+        val enc = tldr_pack_encode_v1(mods, 4)
+        expect(enc.is_ok()).to_equal(true)
+        val blob = enc.unwrap()
+        expect(blob.len() >= TLDRP1_HEADER_BYTES_V1 + 64).to_equal(true)
+
+        val mem_open = tldr_pack_open_bytes_v1(blob)
+        expect(mem_open.is_ok()).to_equal(true)
+        val pv = mem_open.unwrap()
+        expect(pv.module_count).to_equal(3)
+        expect(pv.generation).to_equal(4)
+
+        _tldrp_mem = _copy_bytes(blob)
+        _tldrp_closed = 0
+        val mmap_open = tldr_pack_open_mmap_v1(_tldrp_port(), "cas", "pack.tldrp1", pv.content_digest, true)
+        expect(mmap_open.is_ok()).to_equal(true)
+        val mv = mmap_open.unwrap()
+        expect(mv.mapped).to_equal(true)
+        expect(mv.bytes.len()).to_equal(0)
+
+        val geo_sha = sha256_text(SRC_GEO)
+        val lk = tldr_pack_lookup_v1(mv, "pkg.geo", geo_sha)
+        expect(lk.found).to_equal(true)
+        expect(lk.hit).to_equal(true)
+        expect(lk.has_fallback).to_equal(false)
+        expect((lk.flags & TLDRP1_FLAG_NEEDS_CLASS_HIR) != 0).to_equal(true)
+        expect(lk.entries.contains("export|Point")).to_equal(true)
+
+        val rendered = tldr_pack_render_module_v1(lk)
+        val parsed = tldr_summary_parse_v1(rendered)
+        expect(parsed.is_some()).to_equal(true)
+
+        var tbl = TldrTableV1.create()
+        expect(tbl.publish("pkg.geo", rendered)).to_equal(true)
+        expect(tbl.loaded_count()).to_equal(1)
+
+        val mac_lk = tldr_pack_lookup_v1(mv, "pkg.macro", sha256_text(SRC_MACRO))
+        expect(mac_lk.hit).to_equal(true)
+        expect(mac_lk.has_fallback).to_equal(true)
+        expect((mac_lk.flags & TLDRP1_FLAG_HAS_FALLBACK) != 0).to_equal(true)
+
+        val stale = tldr_pack_lookup_v1(mv, "pkg.geo", sha256_text(SRC_GEO + "\n"))
+        expect(stale.found).to_equal(true)
+        expect(stale.hit).to_equal(false)
+        expect(stale.error).to_equal("source-digest-mismatch")
+
+        val miss = tldr_pack_lookup_v1(mv, "pkg.absent", "")
+        expect(miss.found).to_equal(false)
+        expect(miss.error).to_equal("module-not-found")
+
+        expect(tldr_pack_close_v1(mv)).to_equal(true)
+        expect(_tldrp_closed).to_equal(1)
+
+    it "atomically seals TLDRP1 pack to disk and fails closed on corrupt/truncated inputs":
+        val mods = [TldrPackModuleInputV1(module_id: "pkg.geo", source: SRC_GEO)]
+        val root = "/tmp/tldrp1_spec_{getpid()}"
+        dir_create_all(root)
+        val seal_res = tldr_pack_seal_v1(root, "slabs/pack.tldrp1", mods, 1)
+        expect(seal_res.is_ok()).to_equal(true)
+        expect(seal_res.unwrap().len()).to_equal(64)
+        dir_remove(root, true)
+
+        val blob = tldr_pack_encode_v1(mods, 1).unwrap()
+        var trunc: [u8] = []
+        var i = 0
+        while i < 80:
+            trunc.push(blob[i])
+            i = i + 1
+        expect(tldr_pack_open_bytes_v1(trunc).unwrap_err()).to_equal("truncated-or-out-of-bounds")
+
+        _tldrp_mem = _copy_bytes(trunc)
+        _tldrp_closed = 0
+        val mmap_trunc = tldr_pack_open_mmap_v1(_tldrp_port(), "cas", "t.tldrp1", "", true)
+        expect(mmap_trunc.unwrap_err()).to_equal("truncated-or-out-of-bounds")
+        expect(_tldrp_closed).to_equal(1)
+
+        var bad_magic = _copy_bytes(blob)
+        bad_magic[0] = 0x58u8
+        expect(tldr_pack_open_bytes_v1(bad_magic).unwrap_err()).to_equal("tldrp1-bad-magic")
+
+        var bad_align = _copy_bytes(blob)
+        bad_align[32] = (bad_align[32] as i64 + 1).to_u8()
+        expect(tldr_pack_open_bytes_v1(bad_align).unwrap_err()).to_equal("tldrp1-bad-alignment")
+
+        var tampered = _copy_bytes(blob)
+        tampered[tampered.len() - 1] = if tampered[tampered.len() - 1] == 0x61u8: 0x62u8 else: 0x61u8
+        expect(tldr_pack_open_bytes_v1(tampered).unwrap_err()).to_equal("checksum-mismatch")
+
+    it "handles 0-item and 1-item binary search edge cases cleanly":
+        val empty_blob = tldr_pack_encode_v1([], 1).unwrap()
+        val empty_view = tldr_pack_open_bytes_v1(empty_blob).unwrap()
+        expect(empty_view.module_count).to_equal(0)
+        expect(tldr_pack_lookup_v1(empty_view, "pkg.geo", "").error).to_equal("module-not-found")
+
+        val single_blob = tldr_pack_encode_v1([TldrPackModuleInputV1(module_id: "pkg.geo", source: SRC_GEO)], 1).unwrap()
+        val single_view = tldr_pack_open_bytes_v1(single_blob).unwrap()
+        expect(single_view.module_count).to_equal(1)
+        val hit = tldr_pack_lookup_v1(single_view, "pkg.geo", sha256_text(SRC_GEO))
+        expect(hit.hit).to_equal(true)
+        expect(tldr_pack_lookup_v1(single_view, "pkg.other", "").error).to_equal("module-not-found")

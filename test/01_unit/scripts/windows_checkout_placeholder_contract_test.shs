@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Exercise real Git checkout and the materializer's actual C# placeholder predicates.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+python3 - "$root" <<'PY'
+import pathlib, subprocess, sys, tempfile
+
+source = (pathlib.Path(sys.argv[1]) / 'scripts/setup/materialize-symlinks-windows.shs').read_text(encoding='utf-8')
+
+start_marker = 'Add-Type -TypeDefinition @"\n'
+end_marker = '\n"@\n'
+a = source.index(start_marker)
+b = source.index(end_marker, a) + len(end_marker)
+add_type_block = source[a:b]
+
+# Verify the batched MaterializeAll path uses the live placeholder predicates.
+assert 'ValidateBlobTarget(path, blobBytes);' in source
+assert 'if (!PlaceholderLooksLikeTarget(winLink))' in source
+assert 'if (!FileEqualsBytes(winLink, blobBytes))' in source
+
+ps_exe = 'powershell.exe'
+with tempfile.TemporaryDirectory() as tmp:
+    r = pathlib.Path(tmp)
+    ps_script = r / 'check_placeholder.ps1'
+    ps_script.write_text(
+        add_type_block + r'''
+$flags = [System.Reflection.BindingFlags]'Static,NonPublic'
+$mValidate = [MaterializerApi].GetMethod('ValidateBlobTarget', $flags)
+$mLooks = [MaterializerApi].GetMethod('PlaceholderLooksLikeTarget', $flags)
+$mEq = [MaterializerApi].GetMethod('FileEqualsBytes', $flags)
+$linkPath = $env:TEST_LINK_WIN
+$blobBytes = [IO.File]::ReadAllBytes($env:TEST_BLOB_WIN)
+try {
+    [void]$mValidate.Invoke($null, @('alias', $blobBytes))
+    $looks = [bool]$mLooks.Invoke($null, @($linkPath))
+    $eq = [bool]$mEq.Invoke($null, @($linkPath, $blobBytes))
+    if ($looks -and $eq) { exit 0 } else { exit 1 }
+} catch {
+    exit 1
+}
+''',
+        encoding='utf-8',
+    )
+
+    def git(*args, input_bytes=None):
+        return subprocess.check_output(['git', '-C', str(r), *args], input=input_bytes)
+
+    git('init', '-q')
+    (r / 'target').write_text('actual source content', encoding='utf-8')
+    blob = git('hash-object', '-w', '--stdin', input_bytes=b'target').decode().strip()
+    git('update-index', '--add', '--cacheinfo', '120000', blob, 'alias')
+    (r / 'blob').write_bytes(b'target')
+
+    def to_win_path(p: pathlib.Path) -> str:
+        s = str(p)
+        if len(s) >= 3 and s[0] == '/' and s[2] == '/':
+            return f'{s[1].upper()}:\\' + s[3:].replace('/', '\\')
+        return s.replace('/', '\\')
+
+    def guard() -> int:
+        env = dict(
+            TEST_LINK_WIN=to_win_path(r / 'alias'),
+            TEST_BLOB_WIN=to_win_path(r / 'blob'),
+        )
+        import os
+        full_env = os.environ.copy()
+        full_env.update(env)
+        full_env['TEMP'] = to_win_path(r)
+        full_env['TMP'] = to_win_path(r)
+        return subprocess.run(
+            [ps_exe, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', to_win_path(ps_script)],
+            env=full_env,
+        ).returncode
+
+    git('-c', 'core.symlinks=true', 'checkout-index', '--force', 'alias')
+    if (r / 'alias').is_symlink():
+        assert guard() != 0, 'core.symlinks=true symlink must fail placeholder predicate'
+    (r / 'alias').unlink()
+
+    git('-c', 'core.symlinks=false', 'checkout-index', '--force', 'alias')
+    assert not (r / 'alias').is_symlink()
+    assert guard() == 0, 'core.symlinks=false plain placeholder must pass predicate'
+
+    for tampered in (b'target\n', b'target\x00', b'tar\x00get', b'', b'a' * 4096):
+        (r / 'alias').write_bytes(tampered)
+        assert guard() != 0, f'tampered placeholder {tampered!r} must fail predicate'
+
+print('PASS: real Git checkout true fails actual C# placeholder predicate; false passes; tampered bytes fail')
+PY

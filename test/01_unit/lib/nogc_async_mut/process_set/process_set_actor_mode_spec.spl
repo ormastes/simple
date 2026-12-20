@@ -1,0 +1,89 @@
+# @req REQ-SSPEC-UNIT
+# ProcessManager Actor mode on the std.nogc_async_mut.actor scheduler (async
+# unify R4): a cast reaches the registered handler, the handler runs under its
+# actor's log context, and per-call actors do not accumulate.
+use std.spec.*
+use std.spec.step
+use std.nogc_async_mut.process_set.types.{ProcessMode, default_process_config}
+use std.nogc_async_mut.process_set.manager.{ProcessManager}
+use std.nogc_async_mut.actor.actor.{HandlerTable}
+use std.nogc_async_mut.actor.scheduler.{get_scheduler}
+use std.nogc_async_mut.actor.spawn.{spawn_on}
+use std.log.{log_context_snapshot}
+
+class CastRecorder:
+    arg: text
+    actor_id: i64
+
+    me record(args: [text]) -> text:
+        self.arg = args[0]
+        self.actor_id = log_context_snapshot().actor_id
+        "ok"
+
+class InnerRecorder:
+    ran: i64
+    actor_id: i64
+
+    me record(args: [text]) -> text:
+        self.ran = self.ran + 1
+        self.actor_id = log_context_snapshot().actor_id
+        "ok"
+
+class OuterCaster:
+    manager: ProcessManager
+    actor_id: i64
+    cast_ok: bool
+
+    me forward(args: [text]) -> text:
+        self.actor_id = log_context_snapshot().actor_id
+        self.cast_ok = self.manager.cast("inner", "record", args[0]).is_ok()
+        "ok"
+
+describe "ProcessManager Actor mode":
+    it "casts through a scheduler actor under its log context and stops it":
+        step("Build an Actor-mode manager with one in-process handler")
+        var config = default_process_config()
+        config.mode = ProcessMode.Actor
+        match ProcessManager.from_config(config):
+            case Ok(created):
+                var manager = created
+                var handlers = HandlerTable.new()
+                var recorder = CastRecorder(arg: "", actor_id: 0)
+                handlers.register("record", \args: recorder.record(args))
+                manager.register_handler("svc", handlers)
+                val before = get_scheduler().actor_count()
+                expect(manager.cast("svc", "record", "payload").is_ok()).to_be(true)
+                expect(recorder.arg).to_equal("payload")
+                expect(recorder.actor_id == 0).to_be(false)
+                expect(log_context_snapshot().actor_id).to_equal(0)
+                expect(get_scheduler().actor_count()).to_equal(before)
+            case Err(_):
+                expect("ProcessManager").to_equal("created")
+
+    it "casts from inside a running actor handler to a distinct actor":
+        step("An actor handler casts to another Actor-mode service on the same scheduler")
+        var config = default_process_config()
+        config.mode = ProcessMode.Actor
+        match ProcessManager.from_config(config):
+            case Ok(created):
+                var manager = created
+                var inner_handlers = HandlerTable.new()
+                var inner = InnerRecorder(ran: 0, actor_id: 0)
+                inner_handlers.register("record", \args: inner.record(args))
+                manager.register_handler("inner", inner_handlers)
+                var outer = OuterCaster(manager: manager, actor_id: 0, cast_ok: false)
+                var outer_handlers = HandlerTable.new()
+                outer_handlers.register("forward", \args: outer.forward(args))
+                var scheduler = get_scheduler()
+                val outer_ref = spawn_on(scheduler, outer_handlers)
+                expect(outer_ref.send("forward", ["nested"])).to_be(true)
+                scheduler.run_until_idle()
+                step("The inner cast ran on its own actor and the outer actor survived it")
+                expect(outer.cast_ok).to_be(true)
+                expect(inner.ran).to_equal(1)
+                expect(inner.actor_id == 0).to_be(false)
+                expect(inner.actor_id == outer.actor_id).to_be(false)
+                expect(scheduler.get_actor(outer_ref.actor_id).is_some()).to_be(true)
+                outer_ref.stop()
+            case Err(_):
+                expect("ProcessManager").to_equal("created")

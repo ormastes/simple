@@ -1,0 +1,357 @@
+# PNG Scanline Filters & APNG Chunk Framing — Pure Simple
+#
+# Implements:
+# - All 5 normative PNG scanline filters (W3C PNG 3rd Ed §9):
+#   None(0), Sub(1), Up(2), Average(3), Paeth(4)
+# - Adaptive per-scanline filter selection via minimum sum-of-absolute-signed-bytes
+# - APNG `acTL` (Animation Control) and `fcTL` (Frame Control) chunk encoding
+#   and decoding with exact IEEE 802.3 CRC-32 validation (W3C PNG 3rd Ed / APNG)
+#
+# Zero C/FFI externs; works identically in interpreter and native builds.
+
+pub val PNG_FILTER_NONE: u8 = 0u8
+pub val PNG_FILTER_SUB: u8 = 1u8
+pub val PNG_FILTER_UP: u8 = 2u8
+pub val PNG_FILTER_AVERAGE: u8 = 3u8
+pub val PNG_FILTER_PAETH: u8 = 4u8
+
+pub val APNG_DISPOSE_OP_NONE: u8 = 0u8
+pub val APNG_DISPOSE_OP_BACKGROUND: u8 = 1u8
+pub val APNG_DISPOSE_OP_PREVIOUS: u8 = 2u8
+
+pub val APNG_BLEND_OP_SOURCE: u8 = 0u8
+pub val APNG_BLEND_OP_OVER: u8 = 1u8
+
+pub struct ApngControl:
+    num_frames: u32
+    num_plays: u32
+
+pub struct ApngFrameControl:
+    seq_num: u32
+    width: u32
+    height: u32
+    x_offset: u32
+    y_offset: u32
+    delay_num: u16
+    delay_den: u16
+    dispose_op: u8
+    blend_op: u8
+
+# ============================================================================
+# Normative PNG Scanline Filters (W3C PNG 3rd Ed §9)
+# ============================================================================
+
+pub fn png_paeth_predictor(a: i64, b: i64, c: i64) -> i64:
+    """Exact Paeth predictor (W3C PNG 3rd Ed §9.4): chooses a, b, or c nearest to p = a + b - c."""
+    val p = a + b - c
+    val pa = if p >= a: p - a else: a - p
+    val pb = if p >= b: p - b else: b - p
+    val pc = if p >= c: p - c else: c - p
+    if pa <= pb and pa <= pc:
+        a
+    elif pb <= pc:
+        b
+    else:
+        c
+
+pub fn png_filter_scanline(
+    filter_type: u8,
+    row: [u8],
+    prev_row: [u8],
+    bpp: i64
+) -> Result<[u8], text>:
+    """Apply PNG scanline filter 0..4 to `row` using `prev_row` (may be empty for row 0) and stride `bpp`."""
+    if bpp <= 0:
+        return Err("png_filters: bpp must be > 0, got {bpp}")
+    if filter_type > 4u8:
+        return Err("png_filters: invalid filter type {filter_type}")
+    val n = row.len()
+    val has_prev = prev_row.len() > 0
+    if has_prev and prev_row.len() != n:
+        return Err("png_filters: prev_row length {prev_row.len()} != row length {n}")
+
+    var out: [u8] = [0u8; n]
+    var x: i64 = 0
+    if filter_type == PNG_FILTER_NONE:
+        while x < n:
+            out[x] = row[x]
+            x = x + 1
+    elif filter_type == PNG_FILTER_SUB:
+        while x < n:
+            val raw = row[x] as i64
+            val a = if x >= bpp: row[x - bpp] as i64 else: 0
+            out[x] = ((raw - a) & 0xFF) as u8
+            x = x + 1
+    elif filter_type == PNG_FILTER_UP:
+        while x < n:
+            val raw = row[x] as i64
+            val b = if has_prev: prev_row[x] as i64 else: 0
+            out[x] = ((raw - b) & 0xFF) as u8
+            x = x + 1
+    elif filter_type == PNG_FILTER_AVERAGE:
+        while x < n:
+            val raw = row[x] as i64
+            val a = if x >= bpp: row[x - bpp] as i64 else: 0
+            val b = if has_prev: prev_row[x] as i64 else: 0
+            out[x] = ((raw - ((a + b) >> 1)) & 0xFF) as u8
+            x = x + 1
+    else:
+        while x < n:
+            val raw = row[x] as i64
+            val a = if x >= bpp: row[x - bpp] as i64 else: 0
+            val b = if has_prev: prev_row[x] as i64 else: 0
+            val c = if has_prev and x >= bpp: prev_row[x - bpp] as i64 else: 0
+            out[x] = ((raw - png_paeth_predictor(a, b, c)) & 0xFF) as u8
+            x = x + 1
+    Ok(out)
+
+pub fn png_unfilter_scanline(
+    filter_type: u8,
+    filtered: [u8],
+    prev_row: [u8],
+    bpp: i64
+) -> Result<[u8], text>:
+    """Reconstruct an unfiltered PNG scanline from `filtered` bytes, `prev_row`, and stride `bpp`."""
+    if bpp <= 0:
+        return Err("png_filters: bpp must be > 0, got {bpp}")
+    if filter_type > 4u8:
+        return Err("png_filters: invalid filter type {filter_type}")
+    val n = filtered.len()
+    val has_prev = prev_row.len() > 0
+    if has_prev and prev_row.len() != n:
+        return Err("png_filters: prev_row length {prev_row.len()} != filtered length {n}")
+
+    var recon: [u8] = [0u8; n]
+    var x: i64 = 0
+    if filter_type == PNG_FILTER_NONE:
+        while x < n:
+            recon[x] = filtered[x]
+            x = x + 1
+    elif filter_type == PNG_FILTER_SUB:
+        while x < n:
+            val f = filtered[x] as i64
+            val a = if x >= bpp: recon[x - bpp] as i64 else: 0
+            recon[x] = ((f + a) & 0xFF) as u8
+            x = x + 1
+    elif filter_type == PNG_FILTER_UP:
+        while x < n:
+            val f = filtered[x] as i64
+            val b = if has_prev: prev_row[x] as i64 else: 0
+            recon[x] = ((f + b) & 0xFF) as u8
+            x = x + 1
+    elif filter_type == PNG_FILTER_AVERAGE:
+        while x < n:
+            val f = filtered[x] as i64
+            val a = if x >= bpp: recon[x - bpp] as i64 else: 0
+            val b = if has_prev: prev_row[x] as i64 else: 0
+            recon[x] = ((f + ((a + b) >> 1)) & 0xFF) as u8
+            x = x + 1
+    else:
+        while x < n:
+            val f = filtered[x] as i64
+            val a = if x >= bpp: recon[x - bpp] as i64 else: 0
+            val b = if has_prev: prev_row[x] as i64 else: 0
+            val c = if has_prev and x >= bpp: prev_row[x - bpp] as i64 else: 0
+            recon[x] = ((f + png_paeth_predictor(a, b, c)) & 0xFF) as u8
+            x = x + 1
+    Ok(recon)
+
+fn _pngf_signed_abs_sum(bytes: [u8]) -> i64:
+    """W3C PNG §12.8 heuristic: sum of |signed_byte(b)| over a filtered scanline."""
+    var total: i64 = 0
+    var i: i64 = 0
+    val n = bytes.len()
+    while i < n:
+        val v = bytes[i] as i64
+        total = total + (if v <= 128: v else: 256 - v)
+        i = i + 1
+    total
+
+pub fn png_choose_best_filter(row: [u8], prev_row: [u8], bpp: i64) -> (u8, [u8]):
+    """Evaluate all 5 PNG filters and return `(best_type, filtered_row)` minimizing sum of abs signed bytes."""
+    if bpp <= 0 or (prev_row.len() > 0 and prev_row.len() != row.len()):
+        var copy: [u8] = [0u8; row.len()]
+        var i: i64 = 0
+        while i < row.len():
+            copy[i] = row[i]
+            i = i + 1
+        return (PNG_FILTER_NONE, copy)
+
+    var best_type: u8 = PNG_FILTER_NONE
+    var best_bytes: [u8] = []
+    var best_score: i64 = -1
+
+    var f: i64 = 0
+    while f <= 4:
+        val ft = f as u8
+        if val Ok(cand) = png_filter_scanline(ft, row, prev_row, bpp):
+            val score = _pngf_signed_abs_sum(cand)
+            if best_score < 0 or score < best_score:
+                best_score = score
+                best_type = ft
+                best_bytes = cand
+        f = f + 1
+
+    (best_type, best_bytes)
+
+# ============================================================================
+# APNG Chunk Framing (`acTL` and `fcTL`) with IEEE 802.3 CRC-32
+# ============================================================================
+
+pub fn apng_encode_actl(ctrl: ApngControl) -> Result<[u8], text>:
+    """Encode an APNG `acTL` chunk (length + 'acTL' + 8-byte payload + CRC-32)."""
+    val nf = (ctrl.num_frames as i64) & 0xFFFFFFFF
+    val np = (ctrl.num_plays as i64) & 0xFFFFFFFF
+    if nf <= 0:
+        return Err("apng: acTL num_frames must be > 0")
+    var out: [u8] = []
+    out = _pngf_push_u32_be(out, 8)
+    out.push(97u8)   # 'a'
+    out.push(99u8)   # 'c'
+    out.push(84u8)   # 'T'
+    out.push(76u8)   # 'L'
+    out = _pngf_push_u32_be(out, nf)
+    out = _pngf_push_u32_be(out, np)
+    val crc = _pngf_crc32_ieee(out, 4, 16)
+    out = _pngf_push_u32_be(out, crc)
+    Ok(out)
+
+pub fn apng_decode_actl(chunk: [u8]) -> Result<ApngControl, text>:
+    """Decode and CRC-validate an APNG `acTL` chunk."""
+    if chunk.len() != 20:
+        return Err("apng: acTL chunk must be 20 bytes, got {chunk.len()}")
+    val payload_len = _pngf_read_u32_be(chunk, 0)
+    if payload_len != 8:
+        return Err("apng: acTL payload length must be 8, got {payload_len}")
+    if not (chunk[4] == 97u8 and chunk[5] == 99u8 and chunk[6] == 84u8 and chunk[7] == 76u8):
+        return Err("apng: invalid chunk type (expected 'acTL')")
+    val stored_crc = _pngf_read_u32_be(chunk, 16)
+    val calc_crc = _pngf_crc32_ieee(chunk, 4, 16)
+    if stored_crc != calc_crc:
+        return Err("apng: acTL CRC-32 mismatch")
+    val nf = _pngf_read_u32_be(chunk, 8)
+    val np = _pngf_read_u32_be(chunk, 12)
+    if nf <= 0:
+        return Err("apng: acTL num_frames must be > 0")
+    Ok(ApngControl(num_frames: nf as u32, num_plays: np as u32))
+
+pub fn apng_encode_fctl(fctl: ApngFrameControl) -> Result<[u8], text>:
+    """Encode an APNG `fcTL` chunk (length + 'fcTL' + 26-byte payload + CRC-32)."""
+    val w = (fctl.width as i64) & 0xFFFFFFFF
+    val h = (fctl.height as i64) & 0xFFFFFFFF
+    if w <= 0 or h <= 0:
+        return Err("apng: fcTL dimensions must be > 0, got {w}x{h}")
+    if fctl.dispose_op > APNG_DISPOSE_OP_PREVIOUS:
+        return Err("apng: invalid fcTL dispose_op {fctl.dispose_op}")
+    if fctl.blend_op > APNG_BLEND_OP_OVER:
+        return Err("apng: invalid fcTL blend_op {fctl.blend_op}")
+
+    var out: [u8] = []
+    out = _pngf_push_u32_be(out, 26)
+    out.push(102u8)  # 'f'
+    out.push(99u8)   # 'c'
+    out.push(84u8)   # 'T'
+    out.push(76u8)   # 'L'
+    out = _pngf_push_u32_be(out, (fctl.seq_num as i64) & 0xFFFFFFFF)
+    out = _pngf_push_u32_be(out, w)
+    out = _pngf_push_u32_be(out, h)
+    out = _pngf_push_u32_be(out, (fctl.x_offset as i64) & 0xFFFFFFFF)
+    out = _pngf_push_u32_be(out, (fctl.y_offset as i64) & 0xFFFFFFFF)
+    out = _pngf_push_u16_be(out, (fctl.delay_num as i64) & 0xFFFF)
+    out = _pngf_push_u16_be(out, (fctl.delay_den as i64) & 0xFFFF)
+    out.push(fctl.dispose_op)
+    out.push(fctl.blend_op)
+    val crc = _pngf_crc32_ieee(out, 4, 34)
+    out = _pngf_push_u32_be(out, crc)
+    Ok(out)
+
+pub fn apng_decode_fctl(chunk: [u8]) -> Result<ApngFrameControl, text>:
+    """Decode and CRC-validate an APNG `fcTL` chunk."""
+    if chunk.len() != 38:
+        return Err("apng: fcTL chunk must be 38 bytes, got {chunk.len()}")
+    val payload_len = _pngf_read_u32_be(chunk, 0)
+    if payload_len != 26:
+        return Err("apng: fcTL payload length must be 26, got {payload_len}")
+    if not (chunk[4] == 102u8 and chunk[5] == 99u8 and chunk[6] == 84u8 and chunk[7] == 76u8):
+        return Err("apng: invalid chunk type (expected 'fcTL')")
+    val stored_crc = _pngf_read_u32_be(chunk, 34)
+    val calc_crc = _pngf_crc32_ieee(chunk, 4, 34)
+    if stored_crc != calc_crc:
+        return Err("apng: fcTL CRC-32 mismatch")
+
+    val seq_num = _pngf_read_u32_be(chunk, 8)
+    val w = _pngf_read_u32_be(chunk, 12)
+    val h = _pngf_read_u32_be(chunk, 16)
+    val x_off = _pngf_read_u32_be(chunk, 20)
+    val y_off = _pngf_read_u32_be(chunk, 24)
+    val delay_num = _pngf_read_u16_be(chunk, 28)
+    val delay_den = _pngf_read_u16_be(chunk, 30)
+    val dispose_op = chunk[32]
+    val blend_op = chunk[33]
+
+    if w <= 0 or h <= 0:
+        return Err("apng: fcTL dimensions must be > 0, got {w}x{h}")
+    if dispose_op > APNG_DISPOSE_OP_PREVIOUS:
+        return Err("apng: invalid fcTL dispose_op {dispose_op}")
+    if blend_op > APNG_BLEND_OP_OVER:
+        return Err("apng: invalid fcTL blend_op {blend_op}")
+
+    Ok(ApngFrameControl(
+        seq_num: seq_num as u32,
+        width: w as u32,
+        height: h as u32,
+        x_offset: x_off as u32,
+        y_offset: y_off as u32,
+        delay_num: delay_num as u16,
+        delay_den: delay_den as u16,
+        dispose_op: dispose_op,
+        blend_op: blend_op
+    ))
+
+# ============================================================================
+# Pure-Simple Big-Endian & IEEE 802.3 CRC-32 Helpers
+# ============================================================================
+
+fn _pngf_push_u16_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _pngf_push_u32_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _pngf_read_u16_be(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 8) | (data[off + 1] as i64)
+
+fn _pngf_read_u32_be(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 24) | ((data[off + 1] as i64) << 16) |
+        ((data[off + 2] as i64) << 8) | (data[off + 3] as i64)
+
+fn _pngf_crc32_ieee(buf: [u8], start: i64, end_pos: i64) -> i64:
+    """Pure-Simple IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320)."""
+    var tbl: [i64] = [0; 256]
+    var i: i64 = 0
+    while i < 256:
+        var c: i64 = i
+        var k: i64 = 0
+        while k < 8:
+            if (c & 1) != 0:
+                c = 0xEDB88320 ^ ((c >> 1) & 0x7FFFFFFF)
+            else:
+                c = (c >> 1) & 0x7FFFFFFF
+            k = k + 1
+        tbl[i] = c
+        i = i + 1
+
+    var crc: i64 = 0xFFFFFFFF
+    var p: i64 = start
+    while p < end_pos:
+        crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (buf[p] as i64)) & 0xFF]
+        p = p + 1
+    (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF

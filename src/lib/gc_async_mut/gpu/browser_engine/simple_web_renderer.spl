@@ -1,0 +1,157 @@
+use std.gc_async_mut.gpu.browser_engine.simple_web_file_renderer.{simple_web_file_render_url_to_pixels}
+use std.gc_async_mut.gpu.browser_engine.simple_web_engine2d_renderer.{
+    simple_web_engine2d_resolved_backend_name,
+    simple_web_engine2d_resolved_backend_name_with_reason,
+    simple_web_html_background_color}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    SimpleWebLayoutEngine2DReadbackResult,
+    simple_web_layout_render_html_pixels_engine2d,
+    simple_web_layout_render_html_pixels_engine2d_at_scroll,
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale,
+    simple_web_layout_render_html_readback_engine2d,
+    simple_web_layout_render_html_readback_engine2d_result,
+    simple_web_layout_render_html_readback_engine2d_result_at_time,
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale
+}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback}
+
+class SimpleWebRenderer:
+    width: i32
+    height: i32
+    backend_name: text
+
+class SimpleWebSceneCommand:
+    kind: text
+    color: u32
+
+class SimpleWebRenderScene:
+    width: i32
+    height: i32
+    commands: [SimpleWebSceneCommand]
+
+class SimpleWebRenderResult:
+    scene: SimpleWebRenderScene
+    ok: bool
+
+fn _css_background_color_for_html(html: text) -> u32:
+    simple_web_html_background_color(html)
+
+fn _render_engine2d_surface_pixels(html: text, width: i32, height: i32, backend_name: text) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d(html, width, height, backend_name)
+
+fn _render_engine2d_surface_readback(html: text, width: i32, height: i32, backend_name: text) -> Engine2DReadback:
+    simple_web_layout_render_html_readback_engine2d(html, width, height, backend_name)
+
+fn _render_engine2d_surface_readback_result(html: text, width: i32, height: i32, backend_name: text) -> SimpleWebLayoutEngine2DReadbackResult:
+    simple_web_layout_render_html_readback_engine2d_result(html, width, height, backend_name)
+
+# Single source of truth for "which engine2d backend".
+#
+# This is a PURE ALIAS of simple_web_engine2d_resolved_backend_name -- the one
+# the render/readback path itself consults. It previously pre-filtered the name
+# through a local _normalize_backend_name whitelist that collapsed baremetal,
+# virtio_gpu and directx-on-vulkan to "software" WITHOUT probing, so this facade
+# and the engine2d renderer could answer "which backend" differently for the
+# same request inside one render. Never reintroduce a local normalisation here:
+# canonicalisation and viability belong to the resolver that decides the render.
+fn _resolved_backend_name(width: i32, height: i32, backend_name: text) -> text:
+    simple_web_engine2d_resolved_backend_name(width, height, backend_name)
+
+pub fn simple_web_render_html_to_scene(html: text, width: i32, height: i32) -> SimpleWebRenderScene:
+    val color = _css_background_color_for_html(html)
+    SimpleWebRenderScene(
+        width: width,
+        height: height,
+        commands: [SimpleWebSceneCommand(kind: "fill_rect", color: color)]
+    )
+
+pub fn simple_web_renderer_create(width: i32, height: i32) -> SimpleWebRenderer:
+    SimpleWebRenderer.create(width, height)
+
+export SimpleWebRenderResult
+export simple_web_renderer_create
+export simple_web_render_html_to_scene
+
+impl SimpleWebRenderer:
+    static fn create(width: i32, height: i32) -> SimpleWebRenderer:
+        SimpleWebRenderer(width: width, height: height, backend_name: _resolved_backend_name(width, height, "auto"))
+
+    static fn create_with_backend(width: i32, height: i32, backend_name: text) -> SimpleWebRenderer:
+        SimpleWebRenderer(width: width, height: height, backend_name: _resolved_backend_name(width, height, backend_name))
+
+    fn render_html_to_pixels(html: text) -> [u32]:
+        _render_engine2d_surface_pixels(html, self.width, self.height, self.backend_name)
+
+    fn render_url_to_pixels(url: text) -> [u32]:
+        _render_engine2d_surface_pixels(simple_web_default_page_html(url), self.width, self.height, self.backend_name)
+
+pub fn simple_web_render_html_to_pixels(html: text, width: i32, height: i32) -> [u32]:
+    _render_engine2d_surface_pixels(html, width, height, _resolved_backend_name(width, height, "auto"))
+
+# reason: mirrors sibling simple_web_render_html_to_pixels(html, width, height) scalar API
+# @allow(primitive_api)
+pub fn simple_web_render_html_to_pixels_at_scroll(html: text, width: i32, height: i32, scroll_y: i32) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_scroll(
+        html, width, height, scroll_y, _resolved_backend_name(width, height, "auto")
+    )
+
+# Render at an integer device scale k: layout in css_width x css_height CSS px,
+# paint into a (css_width*k)x(css_height*k) framebuffer with text re-rasterized
+# at k x font-size. k=4 (384 dpi) is the >=300-dpi Chrome-parity resolution.
+# reason: mirrors simple_web_render_html_to_pixels (html, CSS px w/h) plus a dimensionless integer device-pixel ratio
+# @allow(primitive_api)
+pub fn simple_web_render_html_to_pixels_at_device_scale(html: text, css_width: i32, css_height: i32, device_scale: i32) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(
+        html, css_width, css_height, device_scale,
+        _resolved_backend_name(css_width * device_scale, css_height * device_scale, "auto"))
+
+# Renamed from `simple_web_render_html_to_pixels_with_engine2d_backend` — that
+# name collided with an identical-signature, different-body `pub fn` in
+# simple_web_engine2d_renderer.spl. Cross-module resolution bound every
+# `use ...simple_web_renderer.{simple_web_render_html_to_pixels_with_engine2d_backend}`
+# to the OTHER module's body regardless of which module was named, so this
+# declaration was always dead code — no caller ever reached it under the old
+# name. See doc/08_tracking/bug/web_renderer_duplicate_public_entry_binding_2026-08-04.md
+pub fn simple_web_render_html_to_pixels_with_resolved_engine2d_backend(html: text, width: i32, height: i32, backend_name: text) -> [u32]:
+    _render_engine2d_surface_pixels(html, width, height, _resolved_backend_name(width, height, backend_name))
+
+pub fn simple_web_render_html_to_readback_with_engine2d_backend(html: text, width: i32, height: i32, backend_name: text) -> Engine2DReadback:
+    _render_engine2d_surface_readback(html, width, height, _resolved_backend_name(width, height, backend_name))
+
+# reason: mirrors sibling simple_web_render_html_to_readback_with_engine2d_backend viewport/scroll API
+# @allow(primitive_api)
+pub fn simple_web_render_html_to_readback_with_engine2d_backend_at_scroll(html: text, width: i32, height: i32, scroll_y: i32, backend_name: text) -> Engine2DReadback:
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+        html, width, height, 1, _resolved_backend_name(width, height, backend_name), -1, scroll_y, []
+    ).readback
+
+pub fn simple_web_render_html_to_readback_result_with_engine2d_backend(html: text, width: i32, height: i32, backend_name: text) -> SimpleWebLayoutEngine2DReadbackResult:
+    _render_engine2d_surface_readback_result(html, width, height, _resolved_backend_name(width, height, backend_name))
+
+pub fn simple_web_render_html_to_readback_result_with_engine2d_backend_at_time(html: text, width: i32, height: i32, backend_name: text, animation_time_ms: i64) -> SimpleWebLayoutEngine2DReadbackResult:
+    simple_web_layout_render_html_readback_engine2d_result_at_time(
+        html, width, height,
+        _resolved_backend_name(width, height, backend_name),
+        animation_time_ms
+    )
+
+pub fn simple_web_resolved_engine2d_backend_name(width: i32, height: i32, backend_name: text) -> text:
+    _resolved_backend_name(width, height, backend_name)
+
+pub fn simple_web_resolved_engine2d_backend_name_with_reason(width: i32, height: i32, backend_name: text) -> (text, text):
+    simple_web_engine2d_resolved_backend_name_with_reason(width, height, backend_name)
+
+pub fn simple_web_default_page_html(url: text) -> text:
+    "<html><head><title>Simple Web</title></head><body><main class='simple-web-default'><h1>Simple Web</h1><p>" + url + "</p></main></body></html>"
+
+pub fn simple_web_render_url_to_pixels(url: text, width: i64, height: i64) -> [u8]:
+    """Fetch the resource at url and render it to an RGBA pixel buffer.
+
+    For local (file://) and about: URLs, generates a placeholder page.
+    For http(s) URLs, the actual fetch must be wired by the caller via
+    the network stack — this function produces a stub white framebuffer
+    until the network layer is connected.
+
+    Returns: RGBA bytes, row-major, width * height * 4 bytes.
+    """
+    simple_web_file_render_url_to_pixels(url, width, height)

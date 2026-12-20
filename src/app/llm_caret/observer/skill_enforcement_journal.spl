@@ -1,0 +1,326 @@
+# Caret runtime evidence journal for SPipe skill enforcement & file tools.
+# Enforces 4 separate axes (Assignment, Delivery, Observed, Verified),
+# idempotent out-of-order replay, child/generation attribution, and bounded memory.
+
+pub val SKILL_JOURNAL_RING_CAP: i64 = 256
+
+pub enum SkillDeliveryState:
+    Preloaded
+    Bound
+    Delivered
+    Restored
+    Unknown
+
+pub enum SkillAccessMode:
+    Managed
+    HookGuided
+    ObserveOnly
+
+pub enum SkillEvidenceVerdict:
+    Verified
+    Pending
+    Blocked
+    Unknown
+
+pub struct SkillAssignmentEntry:
+    assignment_id: text
+    run_id: text
+    parent_id: text
+    agent_id: text
+    generation: i64
+    attempt: i64
+    provider: text
+    module_name: text
+    skill: text
+    required: bool
+    access_mode: SkillAccessMode
+    delivery: SkillDeliveryState
+    policy_rule: text
+    policy_digest: text
+    superseded: bool
+
+pub struct SkillJournalEvent:
+    seq: i64
+    timestamp_ms: i64
+    invocation_id: text
+    idempotency_key: text
+    run_id: text
+    parent_id: text
+    agent_id: text
+    generation: i64
+    attempt: i64
+    provider: text
+    module_name: text
+    skill: text
+    skill_revision: text
+    policy_rule: text
+    policy_digest: text
+    tool_or_op: text
+    file_or_symbol_id: text
+    snapshot: text
+    decision_or_status: text
+    latency_ms: i64
+    evidence_source: text
+    replacement_command: text
+    debug_reason: text
+
+pub struct SkillInspectorRow:
+    run_id: text
+    parent_id: text
+    agent_id: text
+    generation: i64
+    attempt: i64
+    provider: text
+    module_name: text
+    skill: text
+    required: bool
+    delivery: SkillDeliveryState
+    verdict: SkillEvidenceVerdict
+    access_mode: SkillAccessMode
+    latest_detail: text
+    snapshot: text
+    replacement_command: text
+    debug_reason: text
+    superseded: bool
+
+pub struct SkillCoverageSummary:
+    run_id: text
+    scope_label: text
+    required_count: i64
+    verified_count: i64
+    pending_count: i64
+    blocked_count: i64
+    unknown_count: i64
+    coverage_numerator: i64
+    coverage_denominator: i64
+    duplicate_events_ignored: i64
+
+pub struct SkillEnforcementJournal:
+    assignments: [SkillAssignmentEntry]
+    events: [SkillJournalEvent]
+    seen_idempotency: [text]
+    duplicate_events_ignored: i64
+
+pub fn skill_journal_new() -> SkillEnforcementJournal:
+    SkillEnforcementJournal(
+        assignments: [],
+        events: [],
+        seen_idempotency: [],
+        duplicate_events_ignored: 0
+    )
+
+pub fn skill_delivery_label(d: SkillDeliveryState) -> text:
+    match d:
+        case SkillDeliveryState.Preloaded: "Preloaded"
+        case SkillDeliveryState.Bound: "Bound"
+        case SkillDeliveryState.Delivered: "Delivered"
+        case SkillDeliveryState.Restored: "Restored"
+        case SkillDeliveryState.Unknown: "Unknown"
+
+pub fn skill_access_label(a: SkillAccessMode) -> text:
+    match a:
+        case SkillAccessMode.Managed: "Managed"
+        case SkillAccessMode.HookGuided: "Hook-guided"
+        case SkillAccessMode.ObserveOnly: "Observe-only"
+
+pub fn skill_verdict_label(v: SkillEvidenceVerdict) -> text:
+    match v:
+        case SkillEvidenceVerdict.Verified: "Verified"
+        case SkillEvidenceVerdict.Pending: "Pending"
+        case SkillEvidenceVerdict.Blocked: "Blocked"
+        case SkillEvidenceVerdict.Unknown: "Unknown"
+
+pub fn skill_journal_add_assignment(j: SkillEnforcementJournal, entry: SkillAssignmentEntry) -> SkillEnforcementJournal:
+    var updated: [SkillAssignmentEntry] = []
+    var replaced = false
+    for existing in j.assignments:
+        if existing.run_id == entry.run_id and existing.agent_id == entry.agent_id and existing.skill == entry.skill and existing.module_name == entry.module_name:
+            if existing.generation == entry.generation and existing.attempt == entry.attempt:
+                updated.push(entry)
+                replaced = true
+            else:
+                # Supersede older attempts while preserving history.
+                updated.push(SkillAssignmentEntry(
+                    assignment_id: existing.assignment_id, run_id: existing.run_id, parent_id: existing.parent_id,
+                    agent_id: existing.agent_id, generation: existing.generation, attempt: existing.attempt,
+                    provider: existing.provider, module_name: existing.module_name, skill: existing.skill,
+                    required: existing.required, access_mode: existing.access_mode, delivery: existing.delivery,
+                    policy_rule: existing.policy_rule, policy_digest: existing.policy_digest, superseded: true
+                ))
+        else:
+            updated.push(existing)
+    if not replaced:
+        updated.push(entry)
+    SkillEnforcementJournal(
+        assignments: updated,
+        events: j.events,
+        seen_idempotency: j.seen_idempotency,
+        duplicate_events_ignored: j.duplicate_events_ignored
+    )
+
+fn _count_run_events(events: [SkillJournalEvent], run_id: text) -> i64:
+    var n: i64 = 0
+    for e in events:
+        if e.run_id == run_id:
+            n = n + 1
+    n
+
+pub fn skill_journal_append_event(j: SkillEnforcementJournal, ev: SkillJournalEvent) -> SkillEnforcementJournal:
+    # Pane-only observations carry no trusted attribution; ignore duplicate idempotency keys.
+    val key = ev.run_id + "|" + ev.agent_id + "|" + ev.generation.to_text() + "|" + ev.attempt.to_text() + "|" + ev.idempotency_key
+    if ev.idempotency_key != "" and j.seen_idempotency.contains(key):
+        return SkillEnforcementJournal(
+            assignments: j.assignments,
+            events: j.events,
+            seen_idempotency: j.seen_idempotency,
+            duplicate_events_ignored: j.duplicate_events_ignored + 1
+        )
+    var seen = j.seen_idempotency
+    if ev.idempotency_key != "":
+        seen.push(key)
+    var events = j.events
+    events.push(ev)
+    if _count_run_events(events, ev.run_id) > SKILL_JOURNAL_RING_CAP:
+        var trimmed: [SkillJournalEvent] = []
+        var dropped = false
+        for item in events:
+            if (not dropped) and item.run_id == ev.run_id:
+                dropped = true
+            else:
+                trimmed.push(item)
+        events = trimmed
+    SkillEnforcementJournal(
+        assignments: j.assignments,
+        events: events,
+        seen_idempotency: seen,
+        duplicate_events_ignored: j.duplicate_events_ignored
+    )
+
+fn _event_verdict(ev: SkillJournalEvent) -> SkillEvidenceVerdict:
+    # Only a trusted_reader completion can verify an obligation.
+    # Restored skills, diagnostic hooks, manual claims, and pane_only cannot elevate.
+    if ev.evidence_source == "trusted_reader" and (ev.decision_or_status == "completed" or ev.decision_or_status == "empty_completed"):
+        return SkillEvidenceVerdict.Verified
+    if ev.decision_or_status == "denied" or ev.decision_or_status == "blocked" or ev.decision_or_status == "corrupt" or ev.decision_or_status == "stale_snapshot":
+        return SkillEvidenceVerdict.Blocked
+    if ev.evidence_source == "pane_only" or ev.decision_or_status == "unknown" or ev.decision_or_status == "hook_timeout":
+        return SkillEvidenceVerdict.Unknown
+    SkillEvidenceVerdict.Pending
+
+fn _verdict_rank(v: SkillEvidenceVerdict) -> i64:
+    match v:
+        case SkillEvidenceVerdict.Verified: 4
+        case SkillEvidenceVerdict.Blocked: 3
+        case SkillEvidenceVerdict.Pending: 2
+        case SkillEvidenceVerdict.Unknown: 1
+
+pub fn skill_journal_inspector_rows(j: SkillEnforcementJournal, run_id: text, current_only: bool) -> [SkillInspectorRow]:
+    var rows: [SkillInspectorRow] = []
+    for a in j.assignments:
+        if run_id != "" and a.run_id != run_id:
+            continue
+        if current_only and a.superseded:
+            continue
+        var best_verdict = SkillEvidenceVerdict.Unknown
+        if a.delivery == SkillDeliveryState.Preloaded or a.delivery == SkillDeliveryState.Bound or a.delivery == SkillDeliveryState.Delivered or a.delivery == SkillDeliveryState.Restored:
+            best_verdict = SkillEvidenceVerdict.Pending
+        var latest_detail = if a.delivery == SkillDeliveryState.Restored: "Skills restored (awaiting fresh execution)" else: "Awaiting evidence"
+        var latest_snap = ""
+        var latest_cmd = ""
+        var latest_dbg = ""
+        var latest_seq: i64 = -1
+        var seen_runtime = false
+        for ev in j.events:
+            if ev.run_id == a.run_id and ev.agent_id == a.agent_id and ev.generation == a.generation and ev.attempt == a.attempt and ev.skill == a.skill:
+                val v = _event_verdict(ev)
+                if not seen_runtime:
+                    seen_runtime = true
+                    best_verdict = v
+                    latest_seq = ev.seq
+                    latest_detail = ev.decision_or_status + " (" + ev.tool_or_op + ")"
+                    latest_snap = ev.snapshot
+                    latest_cmd = ev.replacement_command
+                    latest_dbg = ev.debug_reason
+                elif v == SkillEvidenceVerdict.Verified or _verdict_rank(v) > _verdict_rank(best_verdict) or (_verdict_rank(v) == _verdict_rank(best_verdict) and ev.seq >= latest_seq):
+                    best_verdict = v
+                    latest_seq = ev.seq
+                    latest_detail = ev.decision_or_status + " (" + ev.tool_or_op + ")"
+                    latest_snap = ev.snapshot
+                    latest_cmd = ev.replacement_command
+                    latest_dbg = ev.debug_reason
+        rows.push(SkillInspectorRow(
+            run_id: a.run_id, parent_id: a.parent_id, agent_id: a.agent_id,
+            generation: a.generation, attempt: a.attempt, provider: a.provider,
+            module_name: a.module_name, skill: a.skill, required: a.required,
+            delivery: a.delivery, verdict: best_verdict, access_mode: a.access_mode,
+            latest_detail: latest_detail, snapshot: latest_snap,
+            replacement_command: latest_cmd, debug_reason: latest_dbg,
+            superseded: a.superseded
+        ))
+    rows
+
+pub fn skill_journal_summary(j: SkillEnforcementJournal, run_id: text, current_only: bool) -> SkillCoverageSummary:
+    val rows = skill_journal_inspector_rows(j, run_id, current_only)
+    var req: i64 = 0
+    var ver: i64 = 0
+    var pend: i64 = 0
+    var blk: i64 = 0
+    var unk: i64 = 0
+    for r in rows:
+        if r.required:
+            req = req + 1
+            match r.verdict:
+                case SkillEvidenceVerdict.Verified: ver = ver + 1
+                case SkillEvidenceVerdict.Pending: pend = pend + 1
+                case SkillEvidenceVerdict.Blocked: blk = blk + 1
+                case SkillEvidenceVerdict.Unknown: unk = unk + 1
+    SkillCoverageSummary(
+        run_id: run_id,
+        scope_label: if current_only: "current_attempts" else: "all_attempts",
+        required_count: req,
+        verified_count: ver,
+        pending_count: pend,
+        blocked_count: blk,
+        unknown_count: unk,
+        coverage_numerator: ver,
+        coverage_denominator: req,
+        duplicate_events_ignored: j.duplicate_events_ignored
+    )
+
+pub fn skill_journal_render_rows(j: SkillEnforcementJournal, run_id: text, current_only: bool) -> [text]:
+    var out: [text] = []
+    for r in skill_journal_inspector_rows(j, run_id, current_only):
+        val indent = if r.parent_id != "": "-> " else: "* "
+        out.push(indent + r.agent_id + " (" + r.provider + " / " + r.module_name + ") | " +
+            r.skill + " | " + skill_delivery_label(r.delivery) + " | " +
+            skill_verdict_label(r.verdict) + ": " + r.latest_detail + " | " +
+            skill_access_label(r.access_mode))
+    out
+
+# Process-local live journal state for Caret observer integration.
+var _live_journal: SkillEnforcementJournal = skill_journal_new()
+
+pub fn skill_journal_reset():
+    _live_journal = skill_journal_new()
+
+pub fn skill_journal_record_assignment(entry: SkillAssignmentEntry):
+    _live_journal = skill_journal_add_assignment(_live_journal, entry)
+
+pub fn skill_journal_record_event(ev: SkillJournalEvent):
+    _live_journal = skill_journal_append_event(_live_journal, ev)
+
+pub fn skill_journal_live() -> SkillEnforcementJournal:
+    _live_journal
+
+pub fn skill_journal_rows_for_session(session_id: text, generation: i64) -> [text]:
+    var out: [text] = []
+    for r in skill_journal_inspector_rows(_live_journal, "", true):
+        if r.agent_id == session_id and r.generation == generation:
+            out.push(r.skill + " [" + skill_delivery_label(r.delivery) + "] -> " + skill_verdict_label(r.verdict) + " (" + skill_access_label(r.access_mode) + ")")
+    out
+
+pub fn skill_journal_summary_for_session(session_id: text, generation: i64) -> text:
+    val rows = skill_journal_rows_for_session(session_id, generation)
+    if rows.len() == 0:
+        return ""
+    "skills_enforce: " + rows.join("; ")

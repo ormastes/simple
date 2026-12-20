@@ -1,0 +1,93 @@
+"""Opt-in native coverage for the strict Vulkan shared-arena selection-to-Tile ring."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.vulkan_ring_dispatch.{
+    ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome,
+    ProcessingVulkanSelectionTileResult
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+
+fn pending(outcome: ProcessingVulkanRingDispatchOutcome) -> Result<i64, text>:
+    match outcome:
+        case ProcessingVulkanRingDispatchOutcome.Pending(token): Ok(token)
+        case ProcessingVulkanRingDispatchOutcome.Rejected(reason): Err(reason)
+        case _: Err("unexpected-submission-outcome")
+
+fn finish(ring: ProcessingVulkanRingDispatch, token: i64) -> Result<ProcessingVulkanRingDispatchOutcome, text>:
+    for attempt in 0..200000:
+        val outcome = ring.observe(token)
+        match outcome:
+            case ProcessingVulkanRingDispatchOutcome.Pending(_): pass
+            case ProcessingVulkanRingDispatchOutcome.Unknown(_): return Err("selection-tile-completion-unknown")
+            case ProcessingVulkanRingDispatchOutcome.Failed(reason): return Err(reason)
+            case ProcessingVulkanRingDispatchOutcome.Rejected(reason): return Err(reason)
+            case _: return Ok(outcome)
+    Err("selection-tile-completion-timeout")
+
+fn completed(outcome: ProcessingVulkanRingDispatchOutcome) -> Result<ProcessingVulkanSelectionTileResult, text>:
+    match outcome:
+        case ProcessingVulkanRingDispatchOutcome.SelectionTileCompleted(result): Ok(result)
+        case _: Err("missing-selection-tile-outcome")
+
+fn check_identity(result: ProcessingVulkanSelectionTileResult, device_uuid: text, driver_uuid: text):
+    assert(result.device_uuid == device_uuid and result.driver_uuid == driver_uuid)
+    val transfers = result.transfers
+    assert(transfers.scan_upload_bytes == 24u64 and transfers.tile_operand_upload_bytes == 12u64)
+    assert(transfers.host_initialization_upload_bytes == 84u64 and transfers.device_initialization_bytes == 0u64)
+    assert(transfers.intermediate_readback_bytes == 0u64 and transfers.intermediate_upload_bytes == 0u64)
+
+fn main() -> i64:
+    if not vulkan_init(): return 1
+    val device = vulkan_get_device()
+    val identity = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_identity_v1(device).unwrap()
+    val ring = ProcessingVulkanRingDispatch.open(ProcessingVulkanProgramKey.ScanStrict)
+    assert(ring.prepare_selection_tile(device + 1).is_err())
+    assert(ring.prepare_selection_tile(device).unwrap())
+    assert(ring.program_creations == 2)
+    val keys = [8u32, 1u32, 12u32, 8u32, 4u32]
+    val scan = ProcessingDbFilterU32Ir(values: keys, minimum: 8u32, maximum: 12u32)
+    val left = [0x3c00u16, 0xfc01u16, 0x4200u16, 0xc000u16, 0u16]
+    val right = [0x4000u16, 0xbc00u16, 0u16]
+    match ring.submit_selection_tile(scan, left, [], false):
+        case ProcessingVulkanRingDispatchOutcome.Rejected(reason):
+            assert(reason == "vulkan-ring-selection-tile-no-work")
+        case _: assert(false)
+
+    val ticket = pending(ring.submit_selection_tile(scan, left, right, true)).unwrap()
+    assert(ring.prepare(device, ProcessingVulkanProgramKey.ScanStrict).unwrap_err() == "vulkan-ring-pipeline-in-flight")
+    val result = completed(finish(ring, ticket).unwrap()).unwrap()
+    check_identity(result, identity.device_uuid, identity.driver_uuid)
+    assert(result.count == 3u32 and result.transfers.final_scan_readback_bytes == 16u64 and
+        result.transfers.final_tile_readback_bytes == 36u64)
+    val ordinals: [i64] = [0, 2, 3]
+    assert(result.selection.row_ids == ordinals and result.selection.cols == 3)
+    val bit_patterns = [0x40000000u32, 0u32, 0u32, 0x40c00000u32, 0u32, 0u32, 0u32, 0x40000000u32, 0u32]
+    assert(result.selection.values.len() == bit_patterns.len())
+    for i in 0..bit_patterns.len():
+        assert(f32_to_bits(result.selection.values[i]) == bit_patterns[i])
+    match ring.observe(ticket):
+        case ProcessingVulkanRingDispatchOutcome.Rejected(_): pass
+        case _: assert(false)
+
+    assert(ring.prepare(device, ProcessingVulkanProgramKey.ScanStrict).unwrap())
+    val plain = pending(ring.submit(ProcessingVulkanProgramKey.ScanStrict, keys, [], [5u32, 8u32, 12u32], 6, false)).unwrap()
+    match finish(ring, plain).unwrap():
+        case ProcessingVulkanRingDispatchOutcome.Completed(scan_result):
+            assert(scan_result.words == [0u32, 2u32, 3u32] and scan_result.readback_bytes == 16u64)
+        case _: assert(false)
+    assert(ring.prepare_selection_tile(device).unwrap())
+    assert(ring.program_creations == 2)
+    val disjoint = ProcessingDbFilterU32Ir(values: keys, minimum: 99u32, maximum: 101u32)
+    val disjoint_ticket = pending(ring.submit_selection_tile(disjoint, left, right, false)).unwrap()
+    val empty = completed(finish(ring, disjoint_ticket).unwrap()).unwrap()
+    check_identity(empty, identity.device_uuid, identity.driver_uuid)
+    assert(empty.count == 0u32 and empty.transfers.final_scan_readback_bytes == 4u64 and
+        empty.transfers.final_tile_readback_bytes == 0u64)
+    assert(empty.selection.row_ids.len() == 0 and empty.selection.values.len() == 0 and empty.selection.cols == 3)
+
+    assert(ring.shutdown() and vulkan_shutdown())
+    print("PASS strict Vulkan shared-arena Selection-to-Tile ring")
+    0

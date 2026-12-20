@@ -1,0 +1,78 @@
+"""
+## Purpose and audience
+Purpose: Pin the partial-coverage ends of the dashes on a VERTICAL side of a
+1px `dashed` border at device scale 1. Chrome 159 paints the exact covered
+fraction of the end pixel there, as on a horizontal side; the earlier model
+(share of four sub-scanline centres: quarter steps only) was fitted on a box
+whose dash starts all fall on quarter pixels and is wrong when the fitted gap
+is fractional (css-layout `.scroll`: dash period 87/17 px).
+Audience: browser-engine maintainers.
+
+Chrome 159 arm64 headless (Playwright chromium-1255, --disable-gpu), window
+400x300, scale 1: one 97 x 90 border-box box `border:1px dashed #000` at
+(10, 10). The profile is the grey level down its left column (rows 10..99),
+`<count>:<hex>` runs; right column equals it. Tolerance 8 per pixel.
+"""
+
+"""
+Traceability: doc/00_llm_process/feature_expert/web_render_css_parity/skill.md
+("2026-12-03 1x gaps").
+"""
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_software_pixels
+}
+
+val DV_PAGE = "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'><div style='position:absolute;box-sizing:border-box;width:97px;height:90px;border-style:dashed;border-color:#000;left:10px;top:10px;border-width:1px'></div></body></html>"
+val DV_W = 400
+val DV_H = 300
+val DV_LEFT = "3:00 2:FF 1:1C 2:00 1:E4 1:FF 1:3C 2:00 1:C4 1:FF 1:58 2:00 1:A8 1:FF 1:78 2:00 1:88 1:FF 1:94 2:00 1:6C 1:FF 1:B4 2:00 1:4C 1:FF 1:D0 2:00 1:30 1:FF 1:F0 2:00 1:10 2:FF 1:0C 2:00 1:F4 1:FF 1:2C 2:00 1:D4 1:FF 1:48 2:00 1:B8 1:FF 1:68 2:00 1:98 1:FF 1:84 2:00 1:7C 1:FF 1:A4 2:00 1:5C 1:FF 1:C0 2:00 1:40 1:FF 1:E0 2:00 1:20 2:FF 3:00"
+
+fn dv_hex(s: text) -> i32:
+    val digits = "0123456789ABCDEF"
+    (digits.index_of(s.substring(0, 1)) ?? 0) * 16 + (digits.index_of(s.substring(1, 2)) ?? 0)
+
+# Expands `<count>:<hex>` runs to one grey level per pixel.
+fn dv_profile(enc: text) -> [i32]:
+    var out: [i32] = []
+    # cpu-lane-loop-ok: test pin decode; bound is the run count
+    for tok in enc.split(" "):
+        if tok.len() == 0:
+            continue
+        val colon = tok.index_of(":") ?? 0
+        val n = tok.substring(0, colon).to_int() ?? 0
+        val v = dv_hex(tok.substring(colon + 1, tok.len()))
+        var i = 0
+        # cpu-lane-loop-ok: test pin decode; bound is the run length
+        while i < n:
+            out.push(v)
+            i = i + 1
+    out
+
+# Rows of the left column more than 8 grey levels from Chrome.
+fn dv_mismatches(px: [u32], lane: text) -> i32:
+    val want = dv_profile(DV_LEFT)
+    var bad = 0
+    var i = 0
+    # cpu-lane-loop-ok: test pin scan; bound is the side length
+    while i < want.len():
+        val g = (px[(10 + i) * DV_W + 10] & 0xFFu32) as i32
+        val d = g - want[i]
+        if d > 8 or d < -8:
+            if bad < 6:
+                print "{lane} row {10 + i} got {g} want {want[i]}"
+            bad = bad + 1
+        i = i + 1
+    bad
+
+describe "vertical dashed side end coverage at device scale 1 (Chrome 159)":
+    it "raster paints the exact covered fraction of a vertical dash end":
+        val px = simple_web_layout_render_html_software_pixels(DV_PAGE, DV_W, DV_H)
+        expect(dv_mismatches(px, "raster k1")).to_equal(0)
+
+    it "cpu_simd paints the exact covered fraction of a vertical dash end":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(DV_PAGE, DV_W, DV_H, 1, "cpu_simd")
+        expect(dv_mismatches(px, "cpu_simd k1")).to_equal(0)

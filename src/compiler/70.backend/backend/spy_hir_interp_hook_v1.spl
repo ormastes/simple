@@ -1,0 +1,505 @@
+# HIR tree-walking interpreter Spy pre-effect session hook (c-backend).
+# Provides zero-overhead-when-None pre-effect checking for signed integer ops,
+# bounds faults, and cooperative __spy_pool_* intrinsics in InterpreterBackendImpl.
+
+#![allow(primitive_api)]
+# reason: HIR interpreter Spy session hook tracking activation epochs, pool slots, and scalar i64 checks.
+
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, SemanticOriginV1, MirCheckOpKindV1, mir_check_op_kind_code_v1
+}
+use std.common.rt_base.checked_ops_v1.{
+    CheckedOpErrorKindV1, CheckedI64OutcomeV1, CheckedPoolReadOutcomeV1,
+    check_object_generation_v1, check_extent_bounds_v1, check_i64_div_v1, check_i64_add_v1,
+    check_i64_sub_v1, check_i64_mul_v1, check_i64_shl_v1, check_i64_shr_v1,
+    checked_op_error_name_v1
+}
+use std.common.trace.sanitizer_profile_v1.{
+    SanitizerFamilyV1, sanitizer_family_name_v1, sanitizer_family_from_name_v1
+}
+use std.common.trace.spy_session_contract_v1.{SpyFindingV1}
+
+pub struct SpyHirPoolSlotV1:
+    slot_id: u64
+    generation: u64
+    live: bool
+    extent_bytes: i64
+    payload_value: i64
+
+pub class SpyHirInterpSessionV1:
+    run_id: text
+    active: bool
+    activation_epoch: u64
+    module_filter: text
+    selected_functions: [text]
+    families: [SanitizerFamilyV1]
+    pre_attach_unknown: bool
+    stop_before_effect: bool
+    max_findings: i64
+    slots: [SpyHirPoolSlotV1]
+    first_finding: SpyFindingV1?
+    findings: [SpyFindingV1]
+    dropped_reports: u64
+    next_seq: u64
+    checked_fn_runs: [text]
+    unselected_fn_runs: [text]
+    exercised_sites: u64
+    suppressed_keys: [text]
+    suppression_notes: [text]
+    suppressed_hits: u64
+    witness_id_opt: text?
+
+pub fn spy_hir_session_from_family_names_v1(
+    run_id: text,
+    activation_epoch: u64,
+    module_filter: text,
+    selected_functions: [text],
+    family_names: [text],
+    pre_attach_unknown: bool,
+    stop_before_effect: bool,
+    max_findings: i64,
+    witness_id_opt: text?
+) -> SpyHirInterpSessionV1:
+    var fams: [SanitizerFamilyV1] = []
+    for raw_name in family_names:
+        if val f = sanitizer_family_from_name_v1(raw_name):
+            var dup = false
+            for existing in fams:
+                if existing == f:
+                    dup = true
+            if not dup:
+                fams.push(f)
+    SpyHirInterpSessionV1(
+        run_id: run_id,
+        active: true,
+        activation_epoch: activation_epoch,
+        module_filter: module_filter,
+        selected_functions: selected_functions,
+        families: fams,
+        pre_attach_unknown: pre_attach_unknown,
+        stop_before_effect: stop_before_effect,
+        max_findings: if max_findings > 0: max_findings else: 64,
+        slots: [],
+        first_finding: None,
+        findings: [],
+        dropped_reports: 0,
+        next_seq: 1,
+        checked_fn_runs: [],
+        unselected_fn_runs: [],
+        exercised_sites: 0,
+        suppressed_keys: [],
+        suppression_notes: [],
+        suppressed_hits: 0,
+        witness_id_opt: witness_id_opt
+    )
+
+pub fn spy_hir_add_suppression_v1(mut sess: SpyHirInterpSessionV1, fn_name: text, family_name: text, reason: text):
+    sess.suppressed_keys.push("{fn_name}:{family_name}")
+    sess.suppression_notes.push(reason)
+
+fn _hir_never_checked_module(module_name: text) -> bool:
+    (module_name.starts_with("common.trace.") or
+     module_name.starts_with("common.rt_base.") or
+     module_name.starts_with("nogc_async_mut.sanitizer.") or
+     module_name.starts_with("nogc_sync_mut.sanitizer."))
+
+pub fn spy_hir_fn_selected_v1(sess_opt: SpyHirInterpSessionV1?, module_name: text, fn_name: text) -> bool:
+    if val sess = sess_opt:
+        if not sess.active:
+            return false
+        if module_name != "" and _hir_never_checked_module(module_name):
+            return false
+        if sess.module_filter != "" and module_name != "" and sess.module_filter != module_name:
+            return false
+        if sess.selected_functions.len() == 0:
+            return true
+        for sf in sess.selected_functions:
+            if sf == fn_name or fn_name.ends_with(".{sf}"):
+                return true
+        return false
+    false
+
+pub fn spy_hir_family_enabled_v1(
+    sess_opt: SpyHirInterpSessionV1?,
+    module_name: text,
+    fn_name: text,
+    fam: SanitizerFamilyV1,
+    is_required_lang_check: bool
+) -> bool:
+    if not spy_hir_fn_selected_v1(sess_opt, module_name, fn_name):
+        return false
+    if val sess = sess_opt:
+        var fam_active = false
+        for f in sess.families:
+            if f == fam:
+                fam_active = true
+                break
+        if not fam_active:
+            return is_required_lang_check
+        val fam_name = sanitizer_family_name_v1(fam)
+        var suppressed = false
+        for sk in sess.suppressed_keys:
+            if sk == "{fn_name}:{fam_name}" or sk == "*:{fam_name}":
+                suppressed = true
+                break
+            val cp = sk.index_of(":")
+            if cp >= 0:
+                val s_fn = sk.substring(0, cp)
+                val s_fam = sk.substring(cp + 1, sk.byte_len())
+                if s_fam == fam_name and (s_fn == fn_name or fn_name.ends_with(".{s_fn}")):
+                    suppressed = true
+                    break
+        if suppressed:
+            sess.suppressed_hits = sess.suppressed_hits + 1
+            if is_required_lang_check:
+                return true
+            return false
+        return true
+    false
+
+pub fn spy_hir_record_fn_enter_v1(sess_opt: SpyHirInterpSessionV1?, module_name: text, fn_name: text):
+    if val sess = sess_opt:
+        if not sess.active:
+            return
+        if spy_hir_fn_selected_v1(sess_opt, module_name, fn_name):
+            sess.checked_fn_runs.push(fn_name)
+        else:
+            sess.unselected_fn_runs.push(fn_name)
+
+fn _hir_record_finding(mut sess: SpyHirInterpSessionV1, f: SpyFindingV1):
+    if sess.first_finding.is_none():
+        sess.first_finding = Some(f)
+    if sess.findings.len() < sess.max_findings:
+        sess.findings.push(f)
+    else:
+        sess.dropped_reports = sess.dropped_reports + 1
+
+fn _hir_origin_v1(
+    sess: SpyHirInterpSessionV1,
+    module_name: text,
+    fn_name: text,
+    source_file: text,
+    line: i64,
+    col: i64,
+    op_kind: MirCheckOpKindV1
+) -> SemanticOriginV1:
+    val site_line: u32 = if line > 0: line as u32 else: 1
+    val site_col: u32 = if col > 0: col as u32 else: 1
+    SemanticOriginV1(
+        build_id: SemanticBuildIdV1(digest: "sha256:hir-interp-{sess.run_id}"),
+        module_name: if module_name != "": module_name else: "main",
+        canonical_fn: if fn_name != "": fn_name else: "<toplevel>",
+        source_file: if source_file != "": source_file else: "<hir>",
+        line: site_line,
+        column: site_col,
+        inline_parent_sites: [],
+        op_kind: op_kind,
+        discriminator: site_line,
+        synthetic: false
+    )
+
+pub fn spy_hir_check_i64_binop_v1(
+    mut sess: SpyHirInterpSessionV1,
+    op_code: text,
+    lhs: i64,
+    rhs: i64,
+    module_name: text,
+    fn_name: text,
+    source_file: text,
+    line: i64,
+    col: i64
+) -> CheckedI64OutcomeV1:
+    sess.exercised_sites = sess.exercised_sites + 1
+    val out = match op_code:
+        case "+": check_i64_add_v1(lhs, rhs)
+        case "-": check_i64_sub_v1(lhs, rhs)
+        case "*": check_i64_mul_v1(lhs, rhs)
+        case "/": check_i64_div_v1(lhs, rhs)
+        case "%":
+            val d = check_i64_div_v1(lhs, rhs)
+            if d.ok:
+                CheckedI64OutcomeV1(ok: true, value: lhs % rhs, error: CheckedOpErrorKindV1.None_)
+            else:
+                d
+        case "<<": check_i64_shl_v1(lhs, rhs)
+        case ">>": check_i64_shr_v1(lhs, rhs)
+        case _: CheckedI64OutcomeV1(ok: true, value: 0, error: CheckedOpErrorKindV1.None_)
+    if not out.ok:
+        val prop_id = match out.error:
+            case CheckedOpErrorKindV1.DivideByZero | CheckedOpErrorKindV1.SignedMinDivNegOne: "ARITH-DIV-01"
+            case CheckedOpErrorKindV1.ShiftOutOfRange: "ARITH-SHIFT-01"
+            case _: "ARITH-OVERFLOW-01"
+        val op_k = match op_code:
+            case "+": MirCheckOpKindV1.CheckedAddI64
+            case "-": MirCheckOpKindV1.CheckedSubI64
+            case "*": MirCheckOpKindV1.CheckedMulI64
+            case "/" | "%": MirCheckOpKindV1.CheckedDivI64
+            case _: MirCheckOpKindV1.CheckedShiftI64
+        val seq = sess.next_seq
+        sess.next_seq = seq + 1
+        _hir_record_finding(sess, SpyFindingV1(
+            run_id: sess.run_id,
+            producer_id: "hir_interpreter",
+            producer_version: "1.0.0",
+            producer_incarnation: 1,
+            producer_seq: seq,
+            clock_ticks: None,
+            property_id: prop_id,
+            category: "undefined.{checked_op_error_name_v1(out.error)}",
+            severity: "error",
+            origin: _hir_origin_v1(sess, module_name, fn_name, source_file, line, col, op_k),
+            actual_site: None,
+            runtime_epoch: Some(sess.activation_epoch as i64),
+            context_id: 1,
+            expected_generation: None,
+            observed_generation: None,
+            failing_offset: None,
+            failing_width: Some(8),
+            failing_lane: None,
+            witness_id: sess.witness_id_opt,
+            payload_exposed: false
+        ))
+    out
+
+pub fn spy_hir_record_bounds_fault_v1(
+    mut sess: SpyHirInterpSessionV1,
+    index_val: i64,
+    len_val: i64,
+    module_name: text,
+    fn_name: text,
+    source_file: text,
+    line: i64,
+    col: i64
+):
+    sess.exercised_sites = sess.exercised_sites + 1
+    val seq = sess.next_seq
+    sess.next_seq = seq + 1
+    _hir_record_finding(sess, SpyFindingV1(
+        run_id: sess.run_id,
+        producer_id: "hir_interpreter",
+        producer_version: "1.0.0",
+        producer_incarnation: 1,
+        producer_seq: seq,
+        clock_ticks: None,
+        property_id: "ADDR-BOUNDS-01",
+        category: "address.out_of_bounds",
+        severity: "error",
+        origin: _hir_origin_v1(sess, module_name, fn_name, source_file, line, col, MirCheckOpKindV1.BufferLoad),
+        actual_site: None,
+        runtime_epoch: Some(sess.activation_epoch as i64),
+        context_id: 1,
+        expected_generation: Some(len_val),
+        observed_generation: Some(index_val),
+        failing_offset: Some(index_val),
+        failing_width: Some(8),
+        failing_lane: None,
+        witness_id: sess.witness_id_opt,
+        payload_exposed: false
+    ))
+
+pub fn spy_hir_pool_acquire_v1(
+    mut sess: SpyHirInterpSessionV1,
+    slot_id: u64,
+    payload_value: i64,
+    extent_bytes: i64
+) -> u64:
+    var i: i64 = 0
+    while i < sess.slots.len():
+        if sess.slots[i].slot_id == slot_id:
+            val next_gen = sess.slots[i].generation + 1
+            sess.slots[i] = SpyHirPoolSlotV1(
+                slot_id: slot_id,
+                generation: next_gen,
+                live: true,
+                extent_bytes: extent_bytes,
+                payload_value: payload_value
+            )
+            return next_gen
+        i = i + 1
+    sess.slots.push(SpyHirPoolSlotV1(
+        slot_id: slot_id,
+        generation: 1,
+        live: true,
+        extent_bytes: extent_bytes,
+        payload_value: payload_value
+    ))
+    1
+
+pub fn spy_hir_pool_release_v1(mut sess: SpyHirInterpSessionV1, slot_id: u64, generation: u64) -> bool:
+    var i: i64 = 0
+    while i < sess.slots.len():
+        if sess.slots[i].slot_id == slot_id and sess.slots[i].generation == generation and sess.slots[i].live:
+            sess.slots[i].live = false
+            return true
+        i = i + 1
+    false
+
+pub fn spy_hir_check_pool_read_v1(
+    mut sess: SpyHirInterpSessionV1,
+    slot_id: u64,
+    expected_generation: u64,
+    offset: i64,
+    width: i64,
+    module_name: text,
+    fn_name: text,
+    source_file: text,
+    line: i64,
+    col: i64
+) -> (CheckedPoolReadOutcomeV1, i64?):
+    sess.exercised_sites = sess.exercised_sites + 1
+    val origin = _hir_origin_v1(sess, module_name, fn_name, source_file, line, col, MirCheckOpKindV1.PoolHandleRead)
+    var i: i64 = 0
+    while i < sess.slots.len():
+        val slot = sess.slots[i]
+        if slot.slot_id == slot_id:
+            val gen_chk = check_object_generation_v1(expected_generation, slot.generation, slot.live, true)
+            if not gen_chk.ok:
+                val seq = sess.next_seq
+                sess.next_seq = seq + 1
+                _hir_record_finding(sess, SpyFindingV1(
+                    run_id: sess.run_id,
+                    producer_id: "hir_interpreter",
+                    producer_version: "1.0.0",
+                    producer_incarnation: 1,
+                    producer_seq: seq,
+                    clock_ticks: None,
+                    property_id: "POOL-STALE-HANDLE-01",
+                    category: "address.{checked_op_error_name_v1(gen_chk.error)}",
+                    severity: "error",
+                    origin: origin,
+                    actual_site: None,
+                    runtime_epoch: Some(sess.activation_epoch as i64),
+                    context_id: 1,
+                    expected_generation: Some(expected_generation as i64),
+                    observed_generation: Some(slot.generation as i64),
+                    failing_offset: Some(offset),
+                    failing_width: Some(width),
+                    failing_lane: None,
+                    witness_id: sess.witness_id_opt,
+                    payload_exposed: false
+                ))
+                return (gen_chk, None)
+            val b_err = check_extent_bounds_v1(offset, width, slot.extent_bytes)
+            if b_err != CheckedOpErrorKindV1.None_:
+                val seq = sess.next_seq
+                sess.next_seq = seq + 1
+                _hir_record_finding(sess, SpyFindingV1(
+                    run_id: sess.run_id,
+                    producer_id: "hir_interpreter",
+                    producer_version: "1.0.0",
+                    producer_incarnation: 1,
+                    producer_seq: seq,
+                    clock_ticks: None,
+                    property_id: "POOL-OOB-01",
+                    category: "address.{checked_op_error_name_v1(b_err)}",
+                    severity: "error",
+                    origin: origin,
+                    actual_site: None,
+                    runtime_epoch: Some(sess.activation_epoch as i64),
+                    context_id: 1,
+                    expected_generation: Some(expected_generation as i64),
+                    observed_generation: Some(slot.generation as i64),
+                    failing_offset: Some(offset),
+                    failing_width: Some(width),
+                    failing_lane: None,
+                    witness_id: sess.witness_id_opt,
+                    payload_exposed: false
+                ))
+                val fail_out = CheckedPoolReadOutcomeV1(
+                    ok: false, payload_exposed: false,
+                    expected_generation: expected_generation, actual_generation: slot.generation,
+                    error: b_err
+                )
+                return (fail_out, None)
+            val ok_out = CheckedPoolReadOutcomeV1(
+                ok: true, payload_exposed: true,
+                expected_generation: expected_generation, actual_generation: slot.generation,
+                error: CheckedOpErrorKindV1.None_
+            )
+            return (ok_out, Some(slot.payload_value))
+        i = i + 1
+
+    val unk_out = check_object_generation_v1(expected_generation, 0, false, false)
+    val seq = sess.next_seq
+    sess.next_seq = seq + 1
+    _hir_record_finding(sess, SpyFindingV1(
+        run_id: sess.run_id,
+        producer_id: "hir_interpreter",
+        producer_version: "1.0.0",
+        producer_incarnation: 1,
+        producer_seq: seq,
+        clock_ticks: None,
+        property_id: "POOL-UNKNOWN-01",
+        category: if sess.pre_attach_unknown: "address.pre_attach_unknown_object" else: "address.unknown_object",
+        severity: "error",
+        origin: origin,
+        actual_site: None,
+        runtime_epoch: Some(sess.activation_epoch as i64),
+        context_id: 1,
+        expected_generation: Some(expected_generation as i64),
+        observed_generation: None,
+        failing_offset: Some(offset),
+        failing_width: Some(width),
+        failing_lane: None,
+        witness_id: sess.witness_id_opt,
+        payload_exposed: false
+    ))
+    (unk_out, None)
+
+pub fn spy_hir_session_finding_count_v1(sess: SpyHirInterpSessionV1) -> i64:
+    sess.findings.len()
+
+pub fn spy_hir_session_checked_run_count_v1(sess: SpyHirInterpSessionV1) -> i64:
+    sess.checked_fn_runs.len()
+
+pub fn spy_hir_session_unselected_run_count_v1(sess: SpyHirInterpSessionV1) -> i64:
+    sess.unselected_fn_runs.len()
+
+pub fn spy_hir_session_exercised_sites_v1(sess: SpyHirInterpSessionV1) -> i64:
+    sess.exercised_sites as i64
+
+pub fn spy_hir_session_suppressed_hits_v1(sess: SpyHirInterpSessionV1) -> i64:
+    sess.suppressed_hits as i64
+
+pub fn spy_hir_session_dropped_reports_v1(sess: SpyHirInterpSessionV1) -> i64:
+    sess.dropped_reports as i64
+
+fn _hir_sanitize_wire_field(s: text) -> text:
+    s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+
+pub fn spy_hir_session_export_records_v1(sess: SpyHirInterpSessionV1) -> [text]:
+    var out: [text] = []
+    for f in sess.findings:
+        val op_c = mir_check_op_kind_code_v1(f.origin.op_kind).value as i64
+        val ep_s = if val v = f.runtime_epoch: "{v}" else: ""
+        val exp_s = if val v = f.expected_generation: "{v}" else: ""
+        val obs_s = if val v = f.observed_generation: "{v}" else: ""
+        val off_s = if val v = f.failing_offset: "{v}" else: ""
+        val wid_s = if val v = f.failing_width: "{v}" else: ""
+        val lane_s = if val v = f.failing_lane: "{v}" else: ""
+        val w_s = if val w = f.witness_id: _hir_sanitize_wire_field(w) else: ""
+        val expd_s = if f.payload_exposed: "true" else: "false"
+        val cols: [text] = [
+            _hir_sanitize_wire_field(f.run_id),
+            _hir_sanitize_wire_field(f.producer_id),
+            "{f.producer_seq}",
+            _hir_sanitize_wire_field(f.property_id),
+            _hir_sanitize_wire_field(f.category),
+            _hir_sanitize_wire_field(f.severity),
+            _hir_sanitize_wire_field(f.origin.module_name),
+            _hir_sanitize_wire_field(f.origin.canonical_fn),
+            _hir_sanitize_wire_field(f.origin.source_file),
+            "{f.origin.line}",
+            "{f.origin.column}",
+            "{op_c}",
+            ep_s,
+            exp_s,
+            obs_s,
+            off_s,
+            wid_s,
+            lane_s,
+            w_s,
+            expd_s
+        ]
+        out.push(cols.join("\t"))
+    out

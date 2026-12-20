@@ -1,0 +1,73 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+use std.spec.step
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.driver.driver_aot_native_output.{driver_native_sources_fingerprint}
+use compiler.common.driver_source_file.{SourceFile}
+
+describe "native object cache granularity":
+    it "invalidates dependents when a provider changes from struct to class":
+        val dependent = SourceFile(
+            path: "consumer.spl",
+            content: "use provider.\{Surface\}\nfn owner(value: Surface) -> text: value.owner",
+            module_name: "consumer"
+        )
+        val struct_provider = SourceFile(
+            path: "provider.spl",
+            content: "pub struct Surface:\n    owner: text",
+            module_name: "provider"
+        )
+        val class_provider = SourceFile(
+            path: "provider.spl",
+            content: "pub class Surface:\n    owner: text",
+            module_name: "provider"
+        )
+
+        step("Keep the dependent source unchanged across the ABI change")
+        val before_sources = [struct_provider, dependent]
+        val after_sources = [class_provider, SourceFile(
+            path: "consumer.spl",
+            content: "use provider.\{Surface\}\nfn owner(value: Surface) -> text: value.owner",
+            module_name: "consumer"
+        )]
+        expect(after_sources[1].path).to_equal(before_sources[1].path)
+        expect(after_sources[1].module_name).to_equal(before_sources[1].module_name)
+        expect(after_sources[1].content).to_equal(before_sources[1].content)
+        expect(driver_native_sources_fingerprint([after_sources[1]])).to_equal(driver_native_sources_fingerprint([before_sources[1]]))
+
+        step("Require the source-closure fingerprint to invalidate dependent objects")
+        val before = driver_native_sources_fingerprint(before_sources)
+        val after = driver_native_sources_fingerprint(after_sources)
+        assert_not_equal(before, after)
+
+    it "keeps coarse invalidation until sound module dependency keys exist":
+        # @req REQ-SSPEC-UNIT
+        step("keeps coarse invalidation until sound module dependency keys exist")
+        val incremental = file_read("src/compiler/80.driver/driver_build/incremental.spl").replace("\r\n", "\n")
+        val native_output = file_read("src/compiler/80.driver/driver_aot_native_output.spl").replace("\r\n", "\n")
+
+        step("Check producer and closure identities explain full refreshes")
+        expect(incremental).to_contain("native_build_compiler_source_fingerprint()")
+        expect(incremental).to_contain(r"{compiler_only_fp}+stdlib:{lib_fp}")
+        expect(native_output).to_contain("driver_native_sources_fingerprint")
+        expect(native_output).to_contain(r"closure-comparison-only={sources_fingerprint}")
+
+        step("Check dependency-free entries cannot safely use granular reuse")
+        expect(native_output).to_contain("build_cache.update_entry(capsule.cache_source, source_fp_val,")
+        expect(native_output).to_contain("[], [object_path], capsule.module_witness)")
+        expect(native_output).to_contain("build_cache.get_cached_outputs(cache_source)")
+
+    it "rejects a cached consumer whose current MIR content changed":
+        # @req REQ-SSPEC-UNIT
+        val native_output = file_read("src/compiler/80.driver/driver_aot_native_output.spl").replace("\r\n", "\n")
+
+        step("Authenticate interface-scope hits with the current module capsule")
+        expect(native_output).to_contain("ctx.freeze_native_module_capsules_v1(")
+        expect(native_output).to_contain("_driver_native_capsule_result_bytes_impl_v1(cached_capsule, false)")
+        expect(native_output).to_contain("not capsule_matches")

@@ -1,0 +1,212 @@
+"""
+## Purpose and audience
+Executable specification of ALLOC-SCOPE-001 (`alloc_scope_boundary`) for the
+native-build and cache owners: a coordinator poll round or a cache-publication
+callback marked `@deny(alloc_scope_boundary)` must reach every
+allocation-capable call, directly or through helpers, inside a valid
+transient scope on every path.
+## Operator workflow
+Run: `bin/simple test test/01_unit/compiler/lint/alloc_scope_boundary_spec.spl`.
+Each scenario feeds a short source text to `check_alloc_scope_boundary`; the
+last context re-reads the two real sites and requires zero findings there.
+## Compatibility and limitations
+Source-pattern rule: callees are matched by name inside one file, unknown
+out-of-file callees fail closed only inside marked bodies.
+## Verification guidance and troubleshooting
+A failure names one contract: a helper chain was not followed, a failed
+scope-begin fall-through passed, a valid owner was flagged, or one of the two
+original regressions (HIR pool poll growth, publication re-parse) came back.
+"""
+# Lifecycle: bug doc/08_tracking/bug/hir_pool_coordinator_unscoped_poll_growth_2026-12-08.md ;
+# bug doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md
+# @manual_section: alloc-scope-boundary
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.semantics.lint.alloc_scope_boundary.{check_alloc_scope_boundary, alloc_scope_function_allocates}
+
+fn src(lines: [text]) -> text:
+    lines.join("\n") + "\n"
+
+fn poll_helpers() -> [text]:
+    ["fn owner_probe(x: text) -> bool:",
+     "    val receipt = \"probe {{x}}\"",
+     "    receipt.len() > 0",
+     "fn host_tick(x: text) -> bool:",
+     "    owner_probe(x)"]
+
+fn publish_helpers() -> [text]:
+    ["fn reparse(path: text) -> text:",
+     "    val parsed = parse_full_frontend(path)",
+     "    parsed",
+     "fn refresh_state(path: text) -> text:",
+     "    reparse(path)"]
+
+fn with(base: [text], extra: [text]) -> [text]:
+    var out: [text] = []
+    for l in base:
+        out.push(l)
+    for l in extra:
+        out.push(l)
+    out
+
+describe "ALLOC-SCOPE-001 allocation reached from a bounded operation":
+
+    context "Allocation-effect summary":
+        it "follows helpers and terminates on recursion":
+            # @req REQ-ALLOC-SCOPE-001
+            step("Summarize a two-deep helper chain and a mutually recursive pair")
+            val lines = with(poll_helpers(), ["fn ping(n: i64) -> i64:", "    pong(n)", "fn pong(n: i64) -> i64:", "    val xs = [n]", "    ping(xs.len())"])
+            expect(alloc_scope_function_allocates(src(lines), "host_tick")).to_contain("host_tick -> owner_probe (interpolated string)")
+            expect(alloc_scope_function_allocates(src(lines), "ping")).to_contain("ping -> pong")
+
+    context "Coordinator poll round":
+        it "rejects an unscoped poll":
+            # @req REQ-ALLOC-SCOPE-001
+            step("A marked poll round calls the allocating probe with no scope")
+            val f = check_alloc_scope_boundary(src(with(poll_helpers(), ["@deny(alloc_scope_boundary)", "fn poll_round(x: text) -> bool:", "    owner_probe(x)"])), "f.spl")
+            expect(f.len()).to_equal(1)  # oracle: one unscoped allocating call
+            expect(f[0].deny).to_equal(true)  # oracle: an opted-in boundary is an error
+            expect(f[0].code).to_equal("ALLOC-SCOPE-001")
+            expect(f[0].chain).to_contain("owner_probe")
+
+        it "still rejects the poll when the allocation moves one helper deeper":
+            # @req REQ-ALLOC-SCOPE-001
+            step("The poll round reaches the probe through host_tick")
+            val f = check_alloc_scope_boundary(src(with(poll_helpers(), ["@deny(alloc_scope_boundary)", "fn poll_round(x: text) -> bool:", "    host_tick(x)"])), "f.spl")
+            expect(f.len()).to_equal(1)  # oracle: the helper chain is followed
+            expect(f[0].chain).to_contain("host_tick -> owner_probe")
+
+        it "rejects a failed nested scope-begin that falls through (original HIR pool regression)":
+            # @req REQ-ALLOC-SCOPE-001
+            step("Replay the 2026-12-08 coordinator: begin result only logged, probe runs regardless")
+            val f = check_alloc_scope_boundary(src(with(poll_helpers(), [
+                "@deny(alloc_scope_boundary)",
+                "fn poll_round(x: text) -> bool:",
+                "    val steady_scope = shard_pool_live_probe_scope_begin_v1()",
+                "    val steady = host_tick(x)",
+                "    val closed = shard_pool_live_probe_scope_end_v1(steady_scope)",
+                "    steady"])), "f.spl")
+            expect(f.len()).to_equal(1)  # oracle: the fall-through path allocates unscoped
+            expect(f[0].message).to_contain("not checked")
+
+        it "accepts a scoped poll that returns only a scalar":
+            # @req REQ-ALLOC-SCOPE-001
+            step("Guard the begin, probe inside the scope, end it, return the bool")
+            val f = check_alloc_scope_boundary(src(with(poll_helpers(), [
+                "@deny(alloc_scope_boundary)",
+                "fn poll_round(x: text) -> bool:",
+                "    val steady_scope = shard_pool_live_probe_scope_begin_v1()",
+                "    if not steady_scope:",
+                "        return false",
+                "    val steady = host_tick(x)",
+                "    val _closed = shard_pool_live_probe_scope_end_v1(steady_scope)",
+                "    steady"])), "f.spl")
+            expect(f.len()).to_equal(0)  # oracle: every allocating path is scoped
+
+        it "accepts the shared helper called from a different valid owner":
+            # @req REQ-ALLOC-SCOPE-001
+            step("An unmarked owner calls the same helper inside `if scope:`")
+            val f = check_alloc_scope_boundary(src(with(poll_helpers(), [
+                "fn other_owner(x: text) -> bool:",
+                "    var steady = false",
+                "    val scope = transient_scope_begin()",
+                "    if scope:",
+                "        steady = owner_probe(x)",
+                "        val _e = transient_scope_end()",
+                "    steady"])), "f.spl")
+            expect(f.len()).to_equal(0)  # oracle: the helper is reached only under a valid scope
+
+        it "warns, not denies, outside opted-in boundaries":
+            # @req REQ-ALLOC-SCOPE-001
+            step("An unmarked scope-opening function lets a failed begin fall through")
+            val f = check_alloc_scope_boundary(src(with(poll_helpers(), [
+                "fn other_owner(x: text) -> bool:",
+                "    val scope = transient_scope_begin()",
+                "    val r = owner_probe(x)",
+                "    val _e = transient_scope_end()",
+                "    r"])), "f.spl")
+            expect(f.len()).to_equal(1)
+            expect(f[0].deny).to_equal(false)  # oracle: warning severity outside opted-in boundaries
+
+    context "Cache publication callback":
+        it "rejects an unscoped publish":
+            # @req REQ-ALLOC-SCOPE-001
+            step("A marked publish callback re-parses with no scope")
+            val f = check_alloc_scope_boundary(src(with(publish_helpers(), ["@deny(alloc_scope_boundary)", "fn publish_entry(path: text) -> text:", "    reparse(path)"])), "f.spl")
+            expect(f.len()).to_equal(1)
+            expect(f[0].chain).to_contain("reparse (parse_full_frontend() allocates its result)")
+
+        it "still rejects the publish when the parse moves one helper deeper":
+            # @req REQ-ALLOC-SCOPE-001
+            val f = check_alloc_scope_boundary(src(with(publish_helpers(), ["@deny(alloc_scope_boundary)", "fn publish_entry(path: text) -> text:", "    refresh_state(path)"])), "f.spl")
+            expect(f.len()).to_equal(1)
+            expect(f[0].chain).to_contain("refresh_state -> reparse")
+
+        it "rejects the publish whose failed begin re-parses unscoped (original #15285 regression)":
+            # @req REQ-ALLOC-SCOPE-001
+            step("Replay the 2026-12-07 publisher: a failed begin falls back to an unscoped parse")
+            val f = check_alloc_scope_boundary(src(with(publish_helpers(), [
+                "@deny(alloc_scope_boundary)",
+                "fn publish_entry(path: text) -> text:",
+                "    if not transient_scope_begin():",
+                "        return refresh_state(path)",
+                "    val r = refresh_state(path)",
+                "    val _p = transient_promote(r)",
+                "    val _e = transient_scope_end()",
+                "    r"])), "f.spl")
+            expect(f.len()).to_equal(1)  # oracle: only the failed-begin branch is unscoped
+            expect(f[0].message).to_contain("failed scope-begin path")
+
+        it "accepts a scoped publish that leaves on a failed begin":
+            # @req REQ-ALLOC-SCOPE-001
+            val f = check_alloc_scope_boundary(src(with(publish_helpers(), [
+                "@deny(alloc_scope_boundary)",
+                "fn publish_entry(path: text) -> text:",
+                "    if not transient_scope_begin():",
+                "        return \"no scope\"",
+                "    val r = refresh_state(path)",
+                "    val _p = transient_promote(r)",
+                "    val _e = transient_scope_end()",
+                "    r"])), "f.spl")
+            expect(f.len()).to_equal(0)
+
+        it "accepts the shared helper under a caller-held owner":
+            # @req REQ-ALLOC-SCOPE-001
+            step("The parse runs borrowed when the caller already holds a scope")
+            val f = check_alloc_scope_boundary(src(with(publish_helpers(), [
+                "@deny(alloc_scope_boundary)",
+                "fn publish_entry(path: text) -> text:",
+                "    if _EMIT_DRIVER_HOLD_V1 > 0 or transient_array_scope_state_v1() != 0:",
+                "        return reparse(path)",
+                "    if not transient_scope_begin():",
+                "        return \"no scope\"",
+                "    val r = reparse(path)",
+                "    val _e = transient_scope_end()",
+                "    r"])), "f.spl")
+            expect(f.len()).to_equal(0)
+
+    context "Real sites marked as bounded operations":
+        it "passes the HIR pool coordinator steady probe and the module-artifact publisher":
+            # @req REQ-ALLOC-SCOPE-001
+            step("Re-read both marked real files and require zero denied findings")
+            for path in ["src/app/cli/native_build_main.spl", "src/compiler/80.driver/cache/module_artifacts_v1.spl"]:
+                val source = file_read(path)
+                expect(source.contains("@deny(alloc_scope_boundary)")).to_equal(true)  # oracle: the site is marked
+                var denied = 0
+                for f in check_alloc_scope_boundary(source, path):
+                    if f.deny:
+                        denied = denied + 1
+                expect(denied).to_equal(0)  # oracle: every marked path is scoped
+
+        it "rejects each real site once its failed-begin guard is removed":
+            # @req REQ-ALLOC-SCOPE-001
+            step("Strip the guard from each real site in memory; the marker must then fire")
+            val coordinator = file_read("src/app/cli/native_build_main.spl").replace("    if not steady_scope:\n        return false\n", "")
+            val publisher = file_read("src/compiler/80.driver/cache/module_artifacts_v1.spl").replace("    if not transient_scope_begin():\n        _EMIT_UNSCOPED_V1 = _EMIT_UNSCOPED_V1 + 1\n        return \"module artifact emit: no transient scope available\"\n", "    val _scope = transient_scope_begin()\n")
+            for source in [coordinator, publisher]:
+                var denied = 0
+                for f in check_alloc_scope_boundary(source, "control.spl"):
+                    if f.deny:
+                        denied = denied + 1
+                expect(denied).to_be_greater_than(0)  # oracle: the unguarded fall-through allocates unscoped

@@ -1,0 +1,457 @@
+"""
+# RDMA Transport Prototype
+
+Pure Simple model for an opt-in RDMA/exoskeleton transport. This does not make
+RDMA a default socket path; it only represents configured memory registrations,
+queue pairs, completions, and benchmark output for controlled deployments.
+"""
+
+struct RdmaTransportConfig:
+    """Configuration gate for RDMA transport."""
+    backend_name: text
+    explicit_enable: bool
+    protection_domain: u32
+
+struct RdmaMemoryRegion:
+    """Lifetime record for registered response memory."""
+    region_id: u64
+    addr: u64
+    byte_len: u64
+    owner: text
+    lkey: u32
+    rkey: u32
+    registered: bool
+
+struct RdmaQueuePair:
+    """One RDMA queue pair used by the exoskeleton transport."""
+    qp_id: u64
+    send_cq_id: u64
+    recv_cq_id: u64
+    owner: text
+    active: bool
+
+struct RdmaCompletion:
+    """Completion queue event surfaced to the async worker loop."""
+    cq_id: u64
+    wr_id: u64
+    byte_len: u64
+    ok: bool
+
+struct RdmaBenchmarkReport:
+    """Comparable portable TCP vs RDMA benchmark summary."""
+    fixture_name: text
+    portable_requests_per_sec: u64
+    rdma_requests_per_sec: u64
+    portable_p95_us: u64
+    rdma_p95_us: u64
+    backend_summary: text
+
+struct RdmaProviderEvidence:
+    """Provider-level evidence required before RDMA can count as hardware."""
+    mode: text
+    provider_name: text
+    pci_enumerated: bool
+    memory_registration: bool
+    protection_domain: bool
+    queue_pair: bool
+    completion_queue: bool
+    dma_isolated: bool
+    iommu_or_broker: bool
+    grant_kind: text
+    namespace_mode: text
+
+fn rdma_config_disabled() -> RdmaTransportConfig:
+    """Default portable configuration: RDMA disabled."""
+    RdmaTransportConfig(
+        backend_name: "portable-tcp",
+        explicit_enable: false,
+        protection_domain: 0u32
+    )
+
+fn rdma_config_explicit(backend_name: text, protection_domain: u32) -> RdmaTransportConfig:
+    """Create an explicitly enabled RDMA configuration."""
+    RdmaTransportConfig(
+        backend_name: backend_name,
+        explicit_enable: true,
+        protection_domain: protection_domain
+    )
+
+# reason: RDMA I/O configuration predicate reports explicit enablement with a nonzero protection domain only; hardware readiness requires separate RdmaProviderEvidence.
+@allow(primitive_api)
+pub fn rdma_is_enabled(config: RdmaTransportConfig) -> bool:
+    """Check configuration intent, not hardware or provider readiness.
+
+    Actual provider readiness is the separate rdma_provider_hardware_ready
+    evidence contract. A protection-domain identifier alone is not proof.
+    """
+    config.explicit_enable and config.protection_domain != 0u32
+
+fn rdma_register_memory(config: RdmaTransportConfig, region_id: u64, addr: u64, byte_len: u64, owner: text) -> RdmaMemoryRegion:
+    """Register memory only when RDMA is explicitly enabled."""
+    val enabled = rdma_is_enabled(config) and addr != 0u64 and byte_len > 0u64
+    RdmaMemoryRegion(
+        region_id: region_id,
+        addr: addr,
+        byte_len: byte_len,
+        owner: owner,
+        lkey: if enabled: (region_id & 0xFFFF).to_u32() else: 0u32,
+        rkey: if enabled: ((region_id + 1u64) & 0xFFFF).to_u32() else: 0u32,
+        registered: enabled
+    )
+
+fn rdma_deregister_memory(region: RdmaMemoryRegion) -> RdmaMemoryRegion:
+    """End a memory-registration lifetime."""
+    RdmaMemoryRegion(
+        region_id: region.region_id,
+        addr: region.addr,
+        byte_len: region.byte_len,
+        owner: region.owner,
+        lkey: 0u32,
+        rkey: 0u32,
+        registered: false
+    )
+
+fn rdma_create_queue_pair(config: RdmaTransportConfig, qp_id: u64, owner: text) -> RdmaQueuePair:
+    """Create an active queue pair only for an enabled RDMA config."""
+    val active = rdma_is_enabled(config) and qp_id != 0u64
+    RdmaQueuePair(
+        qp_id: qp_id,
+        send_cq_id: if active: qp_id * 2u64 else: 0u64,
+        recv_cq_id: if active: qp_id * 2u64 + 1u64 else: 0u64,
+        owner: owner,
+        active: active
+    )
+
+fn rdma_poll_completion(qp: RdmaQueuePair, wr_id: u64, byte_len: u64, ok: bool) -> RdmaCompletion:
+    """Represent one completion queue poll result for worker integration."""
+    RdmaCompletion(
+        cq_id: qp.send_cq_id,
+        wr_id: wr_id,
+        byte_len: byte_len,
+        ok: qp.active and ok
+    )
+
+fn rdma_benchmark_report(fixture_name: text,
+                         portable_requests_per_sec: u64,
+                         rdma_requests_per_sec: u64,
+                         portable_p95_us: u64,
+                         rdma_p95_us: u64,
+                         backend_summary: text) -> RdmaBenchmarkReport:
+    RdmaBenchmarkReport(
+        fixture_name: fixture_name,
+        portable_requests_per_sec: portable_requests_per_sec,
+        rdma_requests_per_sec: rdma_requests_per_sec,
+        portable_p95_us: portable_p95_us,
+        rdma_p95_us: rdma_p95_us,
+        backend_summary: backend_summary
+    )
+
+fn rdma_benchmark_line(report: RdmaBenchmarkReport) -> text:
+    "{report.fixture_name}: portable_rps={report.portable_requests_per_sec}, rdma_rps={report.rdma_requests_per_sec}, portable_p95_us={report.portable_p95_us}, rdma_p95_us={report.rdma_p95_us}, backend={report.backend_summary}"
+
+fn rdma_provider_evidence(
+    mode: text,
+    provider_name: text,
+    pci_enumerated: bool,
+    memory_registration: bool,
+    protection_domain: bool,
+    queue_pair: bool,
+    completion_queue: bool,
+    dma_isolated: bool,
+    iommu_or_broker: bool,
+    grant_kind: text,
+    namespace_mode: text
+) -> RdmaProviderEvidence:
+    RdmaProviderEvidence(
+        mode: mode,
+        provider_name: provider_name,
+        pci_enumerated: pci_enumerated,
+        memory_registration: memory_registration,
+        protection_domain: protection_domain,
+        queue_pair: queue_pair,
+        completion_queue: completion_queue,
+        dma_isolated: dma_isolated,
+        iommu_or_broker: iommu_or_broker,
+        grant_kind: grant_kind,
+        namespace_mode: namespace_mode
+    )
+
+fn rdma_provider_grant_has_issued_token(grant_kind: text) -> bool:
+    grant_kind.contains("raw-device-grant:tok=") or grant_kind.contains("resource-grant-set:tok=")
+
+fn rdma_provider_readiness_reason(e: RdmaProviderEvidence) -> text:
+    if e.mode == "off" or e.mode == "none":
+        return "rdma-off"
+    if e.mode == "model":
+        return "rdma-not-hardware:model"
+    if e.mode == "sffi-host":
+        return "rdma-not-hardware:sffi-host"
+    if e.mode != "device":
+        return "unsupported-rdma-mode:" + e.mode
+    if e.provider_name != "simple-driver":
+        return "rdma-provider-not-simple-driver:" + e.provider_name
+    if not e.pci_enumerated:
+        return "missing-rdma-pci-enumeration"
+    if not e.memory_registration:
+        return "missing-rdma-memory-registration"
+    if not e.protection_domain:
+        return "missing-rdma-protection-domain"
+    if not e.queue_pair:
+        return "missing-rdma-queue-pair"
+    if not e.completion_queue:
+        return "missing-rdma-completion-queue"
+    if not e.dma_isolated:
+        return "missing-rdma-dma-isolation"
+    if not e.iommu_or_broker:
+        return "missing-rdma-iommu-or-broker"
+    if not rdma_provider_grant_has_issued_token(e.grant_kind):
+        return "missing-rdma-issued-grant-token:" + e.grant_kind
+    if e.namespace_mode != "non-secure-resource-namespace":
+        return "missing-rdma-non-secure-namespace:" + e.namespace_mode
+    "ready"
+
+@allow(primitive_api) # reason: boolean readiness predicate over RdmaProviderEvidence hardware admission record
+pub fn rdma_provider_hardware_ready(e: RdmaProviderEvidence) -> bool:
+    rdma_provider_readiness_reason(e) == "ready"
+
+# ============================================================================
+# Native SFFI Verbs Bindings (backed by src/runtime/platform/rdma_verbs.c)
+# ============================================================================
+
+# TODO: [rdma][P2] rdma-hw: verify ibv_reg_mr, QP RTS transition and RDMA write latency on a real HCA (ConnectX, devs>0); acceptance scenarios tagged in-development in test/03_system/os/rdma_hardware_acceptance_spec.spl
+@unsafe(reason: "opt-in RDMA verbs ABI via dlopen(libibverbs.so.1) or host loopback; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_probe_devices() -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_has_verbs_library() -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_has_rdmacm_library() -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_alloc_pd(dev_index: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_dealloc_pd(pd_handle: i64) -> bool
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_pd_is_hardware(pd_handle: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_reg_mr(pd_handle: i64, addr: i64, len: i64, access: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_dereg_mr(mr_handle: i64) -> bool
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_mr_lkey(mr_handle: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_mr_rkey(mr_handle: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_create_cq(pd_handle: i64, cqe: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_destroy_cq(cq_handle: i64) -> bool
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_create_qp(pd_handle: i64, send_cq: i64, recv_cq: i64, max_wr: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_destroy_qp(qp_handle: i64) -> bool
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: false means the operation failed or the handle is invalid", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_connect_loopback(qp_a: i64, qp_b: i64) -> bool
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_post_recv(qp_handle: i64, wr_id: i64, mr_handle: i64, offset: i64, len: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_post_send(qp_handle: i64, wr_id: i64, mr_handle: i64, offset: i64, len: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_poll_cq(cq_handle: i64, max_entries: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_poll_wr_id(cq_handle: i64, index: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_poll_byte_len(cq_handle: i64, index: i64) -> i64
+@unsafe(reason: "opt-in RDMA verbs ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_rdma_poll_status(cq_handle: i64, index: i64) -> i64
+
+@representation_boundary(kind: "ffi", reason: "RDMA verbs probe boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_probe_devices() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_probe_devices()
+
+@representation_boundary(kind: "ffi", reason: "RDMA verbs library probe boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_has_verbs_library() -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_has_verbs_library() != 0
+
+@representation_boundary(kind: "ffi", reason: "RDMA PD allocation boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_alloc_pd(dev_index: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_alloc_pd(dev_index)
+
+@representation_boundary(kind: "ffi", reason: "RDMA PD deallocation boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_dealloc_pd(pd_handle: i64) -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_dealloc_pd(pd_handle)
+
+@representation_boundary(kind: "ffi", reason: "RDMA PD hardware check boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_pd_is_hardware(pd_handle: i64) -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_pd_is_hardware(pd_handle) != 0
+
+@representation_boundary(kind: "ffi", reason: "RDMA MR registration boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_reg_mr(pd_handle: i64, addr: i64, len: i64, access: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_reg_mr(pd_handle, addr, len, access)
+
+@representation_boundary(kind: "ffi", reason: "RDMA MR deregistration boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_dereg_mr(mr_handle: i64) -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_dereg_mr(mr_handle)
+
+@representation_boundary(kind: "ffi", reason: "RDMA MR lkey boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_mr_lkey(mr_handle: i64) -> u32:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_mr_lkey(mr_handle).to_u32()
+
+@representation_boundary(kind: "ffi", reason: "RDMA MR rkey boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_mr_rkey(mr_handle: i64) -> u32:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_mr_rkey(mr_handle).to_u32()
+
+@representation_boundary(kind: "ffi", reason: "RDMA CQ creation boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_create_cq(pd_handle: i64, cqe: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_create_cq(pd_handle, cqe)
+
+@representation_boundary(kind: "ffi", reason: "RDMA CQ destruction boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_destroy_cq(cq_handle: i64) -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_destroy_cq(cq_handle)
+
+@representation_boundary(kind: "ffi", reason: "RDMA QP creation boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_create_qp(pd_handle: i64, send_cq: i64, recv_cq: i64, max_wr: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_create_qp(pd_handle, send_cq, recv_cq, max_wr)
+
+@representation_boundary(kind: "ffi", reason: "RDMA QP destruction boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_destroy_qp(qp_handle: i64) -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_destroy_qp(qp_handle)
+
+@representation_boundary(kind: "ffi", reason: "RDMA loopback connect boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_connect_loopback(qp_a: i64, qp_b: i64) -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_connect_loopback(qp_a, qp_b)
+
+@representation_boundary(kind: "ffi", reason: "RDMA post_recv boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_post_recv(qp_handle: i64, wr_id: i64, mr_handle: i64, offset: i64, len: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_post_recv(qp_handle, wr_id, mr_handle, offset, len)
+
+@representation_boundary(kind: "ffi", reason: "RDMA post_send boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_post_send(qp_handle: i64, wr_id: i64, mr_handle: i64, offset: i64, len: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_post_send(qp_handle, wr_id, mr_handle, offset, len)
+
+@representation_boundary(kind: "ffi", reason: "RDMA poll_cq boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_poll_cq(cq_handle: i64, max_entries: i64) -> [RdmaCompletion]:
+    var out: [RdmaCompletion] = []
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val n = spl_rdma_poll_cq(cq_handle, max_entries)
+        var i: i64 = 0
+        while i < n:
+            val wr = spl_rdma_poll_wr_id(cq_handle, i)
+            val blen = spl_rdma_poll_byte_len(cq_handle, i)
+            val st = spl_rdma_poll_status(cq_handle, i)
+            out.push(RdmaCompletion(
+                cq_id: cq_handle.to_u64(),
+                wr_id: wr.to_u64(),
+                byte_len: if blen > 0: blen.to_u64() else: 0u64,
+                ok: st == 0
+            ))
+            i = i + 1
+    out
+
+fn rdma_sffi_host_evidence(pd_handle: i64, has_mr: bool, has_qp: bool, has_cq: bool) -> RdmaProviderEvidence:
+    """Build honest RdmaProviderEvidence for host libibverbs/loopback SFFI paths.
+
+    Host SFFI paths always report mode='sffi-host' (never 'device'), so
+    `rdma_provider_hardware_ready` remains false unless a full isolated PCI
+    DMA grant and simple-driver namespace exist.
+    """
+    val has_pd = pd_handle > 0
+    val hw_dev = has_pd and rdma_pd_is_hardware(pd_handle)
+    rdma_provider_evidence(
+        "sffi-host",
+        if hw_dev: "libibverbs-host" else: "rdma-loopback-host",
+        hw_dev,
+        has_mr,
+        has_pd,
+        has_qp,
+        has_cq,
+        false,
+        false,
+        "host-sffi",
+        "host-process"
+    )
+
+# ============================================================================
+# Provider selection (real entry point)
+# ============================================================================
+
+enum RdmaError:
+    NoDevice
+    LibraryUnavailable
+    InvalidArgument
+    PdAllocFailed
+    InvalidHandle
+    OutOfBounds
+    NoReceivePosted
+    AccessDenied
+
+enum RdmaProviderRequest:
+    Auto
+    LoopbackOnly
+    HardwareOnly
+
+struct RdmaProviderChoice:
+    name: text
+    is_hardware: bool
+
+fn rdma_error_message(e: RdmaError) -> text:
+    match e:
+        case NoDevice: "rdma: no RDMA device present (devs=0)"
+        case LibraryUnavailable: "rdma: libibverbs is not available on this host"
+        case InvalidArgument: "rdma: invalid argument"
+        case PdAllocFailed: "rdma: protection domain allocation failed"
+        case InvalidHandle: "rdma: invalid or released handle"
+        case OutOfBounds: "rdma: range exceeds the registered region"
+        case NoReceivePosted: "rdma: no receive buffer posted at the peer"
+        case AccessDenied: "rdma: region does not grant the required access"
+
+fn rdma_select_provider(request: RdmaProviderRequest, device_count: i64, has_verbs_library: bool) -> Result<RdmaProviderChoice, RdmaError>:
+    """Pick a provider from probed host facts; HardwareOnly never falls back."""
+    val hw_possible = has_verbs_library and device_count > 0
+    val hw = RdmaProviderChoice(name: "libibverbs-host", is_hardware: true)
+    val lo = RdmaProviderChoice(name: "rdma-loopback-host", is_hardware: false)
+    match request:
+        case LoopbackOnly:
+            Ok(lo)
+        case Auto:
+            if hw_possible:
+                Ok(hw)
+            else:
+                Ok(lo)
+        case HardwareOnly:
+            if not has_verbs_library:
+                Err(RdmaError.LibraryUnavailable)
+            else if device_count <= 0:
+                Err(RdmaError.NoDevice)
+            else:
+                Ok(hw)
+
+fn rdma_choice_evidence(choice: RdmaProviderChoice, has_mr: bool, has_qp: bool, has_cq: bool) -> RdmaProviderEvidence:
+    """Honest evidence for a selected provider: host mode, never device-ready."""
+    rdma_provider_evidence(
+        "sffi-host",
+        choice.name,
+        choice.is_hardware,
+        has_mr,
+        true,
+        has_qp,
+        has_cq,
+        false,
+        false,
+        "host-sffi",
+        "host-process"
+    )
+
+fn rdma_open_pd_probed(request: RdmaProviderRequest, device_count: i64, has_verbs_library: bool) -> Result<i64, RdmaError>:
+    """Select a provider, then allocate its PD. HardwareOnly never falls back to soft."""
+    val choice = rdma_select_provider(request, device_count, has_verbs_library)
+    if choice.is_err():
+        return Err(choice.unwrap_err())
+    val pd = rdma_alloc_pd(if choice.unwrap().is_hardware: 0 else: -1)
+    if pd <= 0:
+        return Err(RdmaError.PdAllocFailed)
+    if choice.unwrap().is_hardware and not rdma_pd_is_hardware(pd):
+        rdma_dealloc_pd(pd)
+        return Err(RdmaError.NoDevice)
+    Ok(pd)
+
+fn rdma_open_pd(request: RdmaProviderRequest) -> Result<i64, RdmaError>:
+    """Probe the host (libibverbs presence, device count) and open a PD for the request."""
+    rdma_open_pd_probed(request, rdma_probe_devices(), rdma_has_verbs_library())

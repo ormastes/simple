@@ -1,0 +1,242 @@
+"""LLVM lane: a struct with declared scalar fields is allocated with a pointer map.
+
+Bug: doc/08_tracking/bug/mir_unit_per_module_cost_scales_with_closure_2026-11-28.md
+(round 4). The transient promote walk took an i64 struct field whose bits equal
+a live block start for a reference. The backend now passes the declared-scalar
+words to rt_alloc_ptrmap (src/runtime/rt_ptrmap.h); the runtime side is pinned
+by src/runtime/test/rt_ptrmap_selfcheck.c and the simple-runtime `ptrmap_*`
+tests.
+"""
+
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.{HirField, HirExpr, HirExprKind}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_type_def_encode_v1, portable_mir_type_def_decode_v1}
+use compiler.mir.struct_scalar_word_mask_v1.{mir_declared_scalar_word_mask_v1}
+use std.common.sdn.value.{SdnValue}
+use std.spec.*
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+val RECORD = 900
+val HOLDER = 901
+
+fn i64_type() -> MirType:
+    MirType.i64()
+
+fn struct_type(id: i64) -> MirType:
+    MirType(kind: MirTypeKind.Struct(SymbolId(id: id)))
+
+fn temp(id: i64, type_: MirType) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: Some("l{id}"), type_: type_, kind: LocalKind.Temp, is_ghost: false)
+
+fn integer(value: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(value), i64_type()))
+
+fn local(id: i64) -> MirOperand:
+    mir_operand_copy(LocalId(id: id))
+
+fn field_def(name: text, offset: i64) -> MirFieldDef:
+    MirFieldDef(name: name, type_: i64_type(), offset: offset, has_bits_attr: false, bits_width: 0)
+
+fn type_def(id: i64, name: text, field_count: i64, scalar_word_mask: i64) -> MirTypeDef:
+    var fields: [MirFieldDef] = []
+    var index = 0
+    while index < field_count:
+        fields.push(field_def("f{index}", index * 8))
+        index = index + 1
+    MirTypeDef(symbol: SymbolId(id: id), name: name, kind: MirTypeDefKind.Struct(fields),
+        is_export_c: false, export_name: "", alignment: 8, scalar_word_mask: scalar_word_mask)
+
+fn module_with(instructions: [MirInst], locals: [MirLocal], types: Dict<SymbolId, MirTypeDef>) -> MirModule:
+    val main = MirFunction(
+        symbol: SymbolId(id: 1),
+        name: "main",
+        signature: MirSignature(params: [], return_type: i64_type(), is_variadic: false),
+        locals: locals,
+        blocks: [MirBlock(
+            id: BlockId.entry(), label: Some("entry"),
+            instructions: instructions,
+            terminator: MirTerminator.Ret(Some(integer(0))))],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[main.symbol] = main
+    MirModule(name: "test.llvm.struct_ptrmap", functions: functions, statics: {}, constants: {}, types: types)
+
+fn aggregate(dest: i64, symbol: i64, operands: [MirOperand]) -> MirInst:
+    MirInst(kind: MirInstKind.Aggregate(LocalId(id: dest), AggregateKind.Struct(SymbolId(id: symbol)), operands), span: nil)
+
+# Emission is opt-in (SIMPLE_LLVM_STRUCT_PTRMAP=1) until a native build has
+# linked and run the emitted call; the translator reads the switch at creation.
+fn translate(module: MirModule) -> text:
+    rt_env_set("SIMPLE_LLVM_STRUCT_PTRMAP", "1")
+    MirToLlvm.create("test.llvm.struct_ptrmap", CodegenTarget.X86_64, nil).translate_module(module)
+
+fn hir_type(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: Span.empty())
+
+fn hir_field(name: text, type_: HirType) -> HirField:
+    val absent_default = HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: hir_type(HirTypeKind.Unit), span: Span.empty())
+    HirField(
+        symbol: SymbolId(id: 0), name: name, type_: type_,
+        has_default: false, default: absent_default,
+        visibility: Visibility.Public, is_public: true, is_volatile: false,
+        has_bits_attr: false, bits_width: 0,
+        has_fixed_address: false, fixed_address: 0, span: Span.empty()
+    )
+
+describe "LLVM struct pointer map":
+    it "passes the declared-scalar words of a struct to rt_alloc_ptrmap":
+        # Record(id: i64, owner: Holder, count: i64): words 0 and 2 are scalar,
+        # word 1 is a reference, so the pointer map is 0b010.
+        var types: Dict<SymbolId, MirTypeDef> = {}
+        types[SymbolId(id: RECORD)] = type_def(RECORD, "Record", 3, 5)
+        val output = translate(module_with(
+            [aggregate(1, HOLDER, [integer(1)]), aggregate(2, RECORD, [integer(1000000007), local(1), integer(3)])],
+            [temp(1, struct_type(HOLDER)), temp(2, struct_type(RECORD))], types))
+        expect(output).to_contain("call ptr @rt_alloc_ptrmap(i64 24, i64 2)")
+        expect(output).to_contain("declare ptr @rt_alloc_ptrmap(i64, i64)")
+        # Holder has no typedef mask: it stays an unmapped rt_alloc block.
+        expect(output).to_contain("call ptr @rt_alloc(i64 8)")
+
+    it "keeps a declared-scalar word a reference word when a pointer is stored in it":
+        # The mask says all three words are scalar, but word 1 is built from a
+        # pointer-typed value: the map must keep that word walked (0b010).
+        var types: Dict<SymbolId, MirTypeDef> = {}
+        types[SymbolId(id: RECORD)] = type_def(RECORD, "Record", 3, 7)
+        val output = translate(module_with(
+            [aggregate(1, HOLDER, [integer(1)]), aggregate(2, RECORD, [integer(4), local(1), integer(5)])],
+            [temp(1, struct_type(HOLDER)), temp(2, struct_type(RECORD))], types))
+        expect(output).to_contain("call ptr @rt_alloc_ptrmap(i64 24, i64 2)")
+
+    it "allocates an all-scalar struct with an empty pointer map":
+        var types: Dict<SymbolId, MirTypeDef> = {}
+        types[SymbolId(id: RECORD)] = type_def(RECORD, "Record", 2, 3)
+        val output = translate(module_with(
+            [aggregate(1, RECORD, [integer(1), integer(2)])], [temp(1, struct_type(RECORD))], types))
+        expect(output).to_contain("call ptr @rt_alloc_ptrmap(i64 16, i64 0)")
+
+    it "leaves a struct unmapped when nothing is proven":
+        # No typedef, a zero mask, and a word count that is not the declared
+        # field count all fall back to the plain allocator.
+        var no_mask: Dict<SymbolId, MirTypeDef> = {}
+        no_mask[SymbolId(id: RECORD)] = type_def(RECORD, "Record", 2, 0)
+        var wrong_count: Dict<SymbolId, MirTypeDef> = {}
+        wrong_count[SymbolId(id: RECORD)] = type_def(RECORD, "Record", 3, 7)
+        val instructions = [aggregate(1, RECORD, [integer(1), integer(2)])]
+        val locals = [temp(1, struct_type(RECORD))]
+        for types in [{}, no_mask, wrong_count]:
+            val output = translate(module_with(instructions, locals, types))
+            expect(output).to_contain("call ptr @rt_alloc(i64 16)")
+            expect(output.contains("rt_alloc_ptrmap")).to_equal(false)
+
+    it "leaves a tuple unmapped":
+        val tuple_type = MirType(kind: MirTypeKind.Tuple([i64_type(), i64_type()]))
+        val make = MirInst(kind: MirInstKind.Aggregate(LocalId(id: 1), AggregateKind.Tuple, [integer(1), integer(2)]), span: nil)
+        val output = translate(module_with([make], [temp(1, tuple_type)], {}))
+        expect(output).to_contain("call ptr @rt_alloc(i64 16)")
+        expect(output.contains("rt_alloc_ptrmap")).to_equal(false)
+
+    it "keeps plain rt_alloc for targets whose runtime has no rt_alloc_ptrmap":
+        var types: Dict<SymbolId, MirTypeDef> = {}
+        types[SymbolId(id: RECORD)] = type_def(RECORD, "Record", 2, 3)
+        val module = module_with(
+            [aggregate(1, RECORD, [integer(1), integer(2)])], [temp(1, struct_type(RECORD))], types)
+        rt_env_set("SIMPLE_LLVM_STRUCT_PTRMAP", "1")
+        val linux = MirToLlvm.create_explicit_target(
+            "test.llvm.struct_ptrmap", CodegenTarget.X86_64, "x86_64", "pc", "linux", "gnu", true, "", false)
+        expect(linux.translate_module(module)).to_contain("call ptr @rt_alloc_ptrmap(i64 16, i64 0)")
+        val simpleos = MirToLlvm.create_explicit_target(
+            "test.llvm.struct_ptrmap", CodegenTarget.X86_64, "x86_64", "unknown", "simpleos", "", false, "", false)
+        val simpleos_output = simpleos.translate_module(module)
+        expect(simpleos_output).to_contain("call ptr @rt_alloc(i64 16)")
+        expect(simpleos_output.contains("rt_alloc_ptrmap")).to_equal(false)
+        val bare = MirToLlvm.create_explicit_target(
+            "test.llvm.struct_ptrmap", CodegenTarget.X86_64, "x86_64", "pc", "linux", "gnu", true, "", true)
+        expect(bare.translate_module(module).contains("rt_alloc_ptrmap")).to_equal(false)
+
+    it "emits rt_alloc_ptrmap only when SIMPLE_LLVM_STRUCT_PTRMAP is 1":
+        var types: Dict<SymbolId, MirTypeDef> = {}
+        types[SymbolId(id: RECORD)] = type_def(RECORD, "Record", 2, 3)
+        val module = module_with(
+            [aggregate(1, RECORD, [integer(1), integer(2)])], [temp(1, struct_type(RECORD))], types)
+        for off in ["", "0", "true"]:
+            rt_env_set("SIMPLE_LLVM_STRUCT_PTRMAP", off)
+            val output = MirToLlvm.create_explicit_target(
+                "test.llvm.struct_ptrmap", CodegenTarget.X86_64, "x86_64", "pc", "linux", "gnu", true, "", false).translate_module(module)
+            expect(output).to_contain("call ptr @rt_alloc(i64 16)")
+            expect(output.contains("rt_alloc_ptrmap")).to_equal(false)
+        rt_env_set("SIMPLE_LLVM_STRUCT_PTRMAP", "1")
+        val on = MirToLlvm.create_explicit_target(
+            "test.llvm.struct_ptrmap", CodegenTarget.X86_64, "x86_64", "pc", "linux", "gnu", true, "", false).translate_module(module)
+        expect(on).to_contain("call ptr @rt_alloc_ptrmap(i64 16, i64 0)")
+        rt_env_set("SIMPLE_LLVM_STRUCT_PTRMAP", "")
+
+describe "declared scalar word mask":
+    it "marks only fields declared with a primitive scalar type":
+        val fields = [
+            hir_field("id", hir_type(HirTypeKind.Int(64, true))),
+            hir_field("name", hir_type(HirTypeKind.Str)),
+            hir_field("ratio", hir_type(HirTypeKind.Float(64))),
+            hir_field("owner", hir_type(HirTypeKind.Named(SymbolId(id: 77), []))),
+            hir_field("live", hir_type(HirTypeKind.Bool)),
+            hir_field("maybe", hir_type(HirTypeKind.Optional(hir_type(HirTypeKind.Int(64, true))))),
+            hir_field("generic", hir_type(HirTypeKind.TypeParam("T", []))),
+            hir_field("byte", hir_type(HirTypeKind.Int(8, false))),
+            hir_field("glyph", hir_type(HirTypeKind.Char)),
+            hir_field("items", hir_type(HirTypeKind.Array(hir_type(HirTypeKind.Int(64, true)), None)))]
+        # bits 0 (id), 2 (ratio), 4 (live), 7 (byte), 8 (glyph)
+        expect(mir_declared_scalar_word_mask_v1(fields, false)).to_equal(1 + 4 + 16 + 128 + 256)
+
+    it "proves nothing for a custom layout, a bit-field or too many fields":
+        val scalar = hir_type(HirTypeKind.Int(64, true))
+        expect(mir_declared_scalar_word_mask_v1([hir_field("a", scalar)], false)).to_equal(1)
+        expect(mir_declared_scalar_word_mask_v1([hir_field("a", scalar)], true)).to_equal(0)
+        var bits = hir_field("flags", scalar)
+        bits.has_bits_attr = true
+        expect(mir_declared_scalar_word_mask_v1([hir_field("a", scalar), bits], false)).to_equal(0)
+        var fixed = hir_field("reg", scalar)
+        fixed.has_fixed_address = true
+        expect(mir_declared_scalar_word_mask_v1([fixed], false)).to_equal(0)
+        var many: [HirField] = []
+        var index = 0
+        while index < 31:
+            many.push(hir_field("f{index}", scalar))
+            index = index + 1
+        expect(mir_declared_scalar_word_mask_v1(many, false)).to_equal(0)
+        expect(mir_declared_scalar_word_mask_v1([], false)).to_equal(0)
+
+describe "portable MIR type definition":
+    it "round-trips the scalar word mask":
+        val encoded = portable_mir_type_def_encode_v1(type_def(RECORD, "Record", 3, 5)).unwrap()
+        val decoded = portable_mir_type_def_decode_v1(encoded).unwrap()
+        expect(decoded.scalar_word_mask).to_equal(5)
+        expect(decoded.name).to_equal("Record")
+        expect(decoded.alignment).to_equal(8)
+
+    it "decodes a row written without the mask as nothing proven":
+        val encoded = portable_mir_type_def_encode_v1(type_def(RECORD, "Record", 3, 5)).unwrap()
+        val legacy = match encoded:
+            case SdnValue.Array(items): SdnValue.Array(items[0:6])
+            case _: encoded
+        val decoded = portable_mir_type_def_decode_v1(legacy).unwrap()
+        expect(decoded.scalar_word_mask).to_equal(0)
+        expect(decoded.name).to_equal("Record")

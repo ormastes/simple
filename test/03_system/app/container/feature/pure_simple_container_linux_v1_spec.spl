@@ -1,0 +1,260 @@
+# @cover src/lib/nogc_sync_mut/sosix/linux/containment_v1.spl 80%
+# @cover src/lib/nogc_sync_mut/sosix/linux/contained_write_v1.spl 80%
+# @cover src/lib/nogc_sync_mut/sosix/linux/app_container_v1.spl 80%
+# @cover src/lib/nogc_sync_mut/container/view_share_v1.spl 80%
+# @cover src/lib/nogc_sync_mut/container/view_commit_probe_v1.spl 80%
+# codex-system-test
+# @manual: primary
+# Pure-Simple container runtime end-to-end on Linux (Track 2):
+# qualify/memory-cap -> prepare -> run -> hold/stop/save -> destroy -> zero-residue,
+# plus POSIX hardlink share proof and two-container smaps_rollup memory comparison.
+use std.spec.*
+use std.platform.{is_linux}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.common.contracts.container.capability_report_v1.{ContainerCapabilityFlagV1, ContainerCapabilityRequirementV1, container_capability_requirement_v1_empty, CONTAINER_ISOLATION_KIND_NATIVE_V1, CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1, CONTAINER_CLIENT_AUTHORITY_USER_V1}
+use std.common.contracts.container.pure_backend_v1.{PureContainerEvidenceV1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1, pure_container_capability_report_v1}
+use std.common.contracts.sosix.containment_v1.{SosixContainLimitsV1, SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1, SosixContainMillisV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sosix.containment_v1.{sosix_contain_support_v1, sosix_contain_memory_cap_evidence_v1, SosixContainMemoryProbeV1}
+use std.nogc_sync_mut.sosix.linux.containment_v1.{SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1}
+use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1}
+use std.nogc_sync_mut.sosix.app_container_v1.{sosix_app_sandbox_run_v1}
+use std.nogc_sync_mut.storage.storage_view_v1.{ViewBytesV1, storage_view_v1_create, storage_view_v1_write, storage_view_v1_save, storage_view_v1_base_entries}
+use std.nogc_sync_mut.storage.immutable_store_v1.{immutable_store_v1_init, immutable_store_v1_root_head, StoreGenerationV1}
+use std.nogc_sync_mut.container.view_share_v1.{container_view_create_v1, container_view_remove_v1, container_view_verify_share_v1, container_view_residue_v1, container_file_id_v1, container_view_root_name_v1}
+use std.nogc_sync_mut.container.view_commit_probe_v1.{TwoContainerMemoryCompareRequestV1, container_compare_two_containers_memory_v1}
+use std.nogc_sync_mut.container.pure_runtime_v1.{PureContainerSpecV1, pure_container_run_v1, _prepare_v1, _execute_v1, _begin_v1, _stop_v1, _save_view_v1, _pure_teardown_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, is_dir, dir_walk}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_write, file_write_bytes, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io_runtime.{cwd, file_exists, file_read, getpid, time_now_monotonic_ms, thread_sleep}
+
+fn _find_bin(candidates: [text]) -> text:
+    for p in candidates:
+        if file_exists(p): return p
+    ""
+
+fn _fresh_base(tag: text) -> text:
+    val dir = get_temp_dir() + "/pure-linux-sys-" + tag + "-" + getpid().to_string() + "-" + time_now_monotonic_ms().to_string()
+    val _ok = dir_create_all(dir)
+    dir
+
+fn _tree_entries(path: text) -> i64:
+    if not is_dir(path): return 0
+    dir_walk(path).len()
+
+fn _text_of(path: text) -> text:
+    match file_read_regular_no_follow_bounded(path, 4096):
+        Ok(v): v
+        Err(_e): "<unreadable>"
+
+fn _seed_store(base: text, store: text, include_big: bool) -> bool:
+    if immutable_store_v1_init(store) != "": return false
+    val seeded = storage_view_v1_create(store, base + "/seedviews", "seed", "", StoreGenerationV1(0), ViewBytesV1(100000000))
+    if seeded.status != "ok": return false
+    if storage_view_v1_write(seeded.view, "bin/tool.txt", "tool-bytes".bytes()).status != "ok": return false
+    if storage_view_v1_write(seeded.view, "etc.txt", "etc-bytes".bytes()).status != "ok": return false
+    if include_big:
+        val big = "abcdefgh".repeat(1048576).bytes()
+        if storage_view_v1_write(seeded.view, "big.bin", big).status != "ok": return false
+    storage_view_v1_save(seeded.view, "main", StoreGenerationV1(0)).status == "ok"
+
+fn _linux_req_sandbox() -> ContainerCapabilityRequirementV1:
+    var req = container_capability_requirement_v1_empty()
+    req.required_host_os = "linux"
+    req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
+    req.required_launch_qualified = ContainerCapabilityFlagV1(true)
+    req.required_ephemeral_cleanup = ContainerCapabilityFlagV1(true)
+    req.required_readonly_file_backing_reuse = ContainerCapabilityFlagV1(true)
+    req.required_root_view_kind = PURE_CONTAINER_ROOT_VIEW_SPLIT_V1
+    req
+
+fn _measured_evidence(state_root: text, view_root: text, mem_enforced: bool, mem_digest: text) -> PureContainerEvidenceV1:
+    val roots_digest = sha256_text(state_root + "\n" + view_root)
+    val rev = "pure:" + sha256_text("linux-sys-e2e\n" + mem_digest + "\n" + roots_digest)
+    PureContainerEvidenceV1(
+        host_os: "linux", host_arch: "aarch64", guest_abi: "linux",
+        root_view_kind: PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+        memory_cap_enforced: ContainerCapabilityFlagV1(mem_enforced),
+        write_confinement_observed: ContainerCapabilityFlagV1(true),
+        base_fully_linked: ContainerCapabilityFlagV1(false),
+        launch_observed: ContainerCapabilityFlagV1(true),
+        cleanup_observed: ContainerCapabilityFlagV1(true),
+        roots_digest: roots_digest, evidence_revision: rev)
+
+describe "pure simple container Linux end-to-end":
+    it "verifies Linux host capabilities, pinned canary probe digest, and cgroup v2 memory cap evidence":
+        if not is_linux(): return
+        step("Probe Linux SOSIX containment capabilities and pinned canary probe digest")
+        val support = sosix_contain_support_v1()
+        expect(support.mechanism.starts_with("linux-")).to_equal(true)
+        expect(support.unprivileged.value).to_equal(true)
+        expect(support.write_confinement.value).to_equal(true)
+        expect(support.read_confinement.value).to_equal(false)
+        expect(support.network_isolation.value).to_equal(false)
+        val probe_script = cwd() + "/src/lib/nogc_sync_mut/sosix/contain_canary_probe_linux.spl"
+        expect(file_hash_sha256(probe_script).unwrap_or("")).to_equal(SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1)
+
+        if support.memory_hard_limit.value:
+            step("Measure cgroup v2 memory.max enforcement with under-cap, over-cap, and uncapped baseline")
+            val py_bin = _find_bin(["/usr/bin/python3.12", "/usr/bin/python3.11", "/usr/bin/python3.10", "/usr/bin/python3", "/bin/python3"])
+            expect(py_bin != "").to_equal(true)
+            val py_digest = file_hash_sha256(py_bin).unwrap()
+            val work = _fresh_base("memcap")
+            val alloc_code = "import sys; n=int(sys.argv[1]); b=bytearray(n*1024*1024)\nfor i in range(0,len(b),4096): b[i]=1\nprint('ALLOC_OK ' + str(n))"
+            val probe = SosixContainMemoryProbeV1(
+                program: py_bin, program_digest: py_digest,
+                under_args: ["-I", "-S", "-c", alloc_code, "4"],
+                over_args: ["-I", "-S", "-c", alloc_code, "64"],
+                cap: SosixContainBytesV1(33554432),   # 32 MiB
+                work_dir: work, wall: SosixContainMillisV1(30000))
+            val ev = sosix_contain_memory_cap_evidence_v1(probe)
+            expect(ev.reason).to_equal("")
+            expect(ev.enforced.value).to_equal(true)
+            expect(ev.evidence_digest.byte_len()).to_equal(64)
+            val _rm = dir_remove_all(work)
+
+    it "runs prepare -> execute -> hold/stop/save -> destroy -> zero-residue on Linux":
+        if not is_linux(): return
+        val support = sosix_contain_support_v1()
+        if not support.write_confinement.value or not support.kill_all_descendants.value: return
+        val py_bin = _find_bin(["/usr/bin/python3.12", "/usr/bin/python3.11", "/usr/bin/python3.10", "/usr/bin/python3", "/bin/python3"])
+        val sleep_bin = _find_bin(["/usr/bin/sleep", "/bin/sleep"])
+        expect(py_bin != "" and sleep_bin != "").to_equal(true)
+        val py_digest = file_hash_sha256(py_bin).unwrap()
+        val sleep_digest = file_hash_sha256(sleep_bin).unwrap()
+
+        step("Seed immutable store and build measured evidence bound to state_root/view_root")
+        val base = _fresh_base("life")
+        val store = base + "/store"
+        val view_root = base + "/views"
+        val state_root = base + "/state"
+        expect(dir_create_all(view_root)).to_equal(true)
+        expect(dir_create_all(state_root)).to_equal(true)
+        expect(_seed_store(base, store, false)).to_equal(true)
+        val evidence = _measured_evidence(state_root, view_root, support.memory_hard_limit.value, "mem-e2e")
+        val report = pure_container_capability_report_v1(support, evidence)
+        expect(report.isolation_kind).to_equal(CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1)
+        expect(report.client_authority).to_equal(CONTAINER_CLIENT_AUTHORITY_USER_V1)
+
+        step("Run a restricted container end-to-end: read lower, write upper+scratch, deny lower overwrite, exit 7")
+        val probe_py = "import os, sys\nlo=os.environ['SIMPLE_CONTAINER_LOWER']; up=os.environ['SIMPLE_CONTAINER_UPPER']; tp=os.environ['TEMP']\nprint('LOWER-READ ' + open(lo + '/bin/tool.txt').read())\nopen(up + '/out.txt', 'w').write('upper-bytes')\nprint('UPPER-WRITE allow')\nopen(tp + '/scratch.txt', 'w').write('scratch')\nprint('SCRATCH-WRITE allow')\ndenied=False\ntry:\n open(lo + '/bin/tool.txt', 'w').write('tampered')\nexcept PermissionError:\n denied=True\nprint('LOWER-WRITE ' + ('deny' if denied else 'allow'))\nsys.exit(7)"
+        val spec = PureContainerSpecV1(
+            container_id: "linux-e2e", store: store, view_root: view_root, state_root: state_root,
+            base_root: "main", quota: ViewBytesV1(1048576), program: py_bin, program_digest: py_digest,
+            args: ["-I", "-S", "-c", probe_py], environment: ["PATH=/usr/bin:/bin"],
+            limits: SosixContainLimitsV1(memory: SosixContainBytesV1(0), processes: SosixContainCountV1(0),
+                cpu_rate: SosixContainCpuRateV1(0), wall: SosixContainMillisV1(30000)),
+            identity: "restricted", network: "host",
+            requirement: _linux_req_sandbox(), evidence: evidence, extra_grants: [])
+        val prepared = _prepare_v1(spec)
+        expect(prepared.reason).to_equal("")
+        expect(prepared.status).to_equal("ready")
+        expect(prepared.session.report.readonly_file_backing_reuse.value).to_equal(true)
+        val executed = _execute_v1(prepared.session)
+        expect(executed.reason).to_equal("")
+        expect(executed.status).to_equal("exited")
+        expect(executed.exit_code.value).to_equal(7)
+        expect(executed.stdout.contains("LOWER-READ tool-bytes")).to_equal(true)
+        expect(executed.stdout.contains("UPPER-WRITE allow")).to_equal(true)
+        expect(executed.stdout.contains("SCRATCH-WRITE allow")).to_equal(true)
+        expect(executed.stdout.contains("LOWER-WRITE deny")).to_equal(true)
+        expect(_text_of(prepared.session.view_dir + "/upper/out.txt")).to_equal("upper-bytes")
+        expect(_text_of(prepared.session.view_dir + "/lower/bin/tool.txt")).to_equal("tool-bytes")
+        val down = _pure_teardown_v1(executed.session)
+        expect(down.reason).to_equal("")
+        expect(down.life.journal.phase).to_equal("destroyed")
+        expect(_tree_entries(view_root)).to_equal(0)
+        expect(_tree_entries(state_root + "/attempts")).to_equal(0)
+
+        step("Hold a live container, stop it, save upper state, destroy, and verify zero residue")
+        val hold_spec = PureContainerSpecV1(
+            container_id: "linux-hold", store: store, view_root: view_root, state_root: state_root,
+            base_root: "main", quota: ViewBytesV1(1048576), program: sleep_bin, program_digest: sleep_digest,
+            args: ["60"], environment: ["PATH=/usr/bin:/bin"],
+            limits: SosixContainLimitsV1(memory: SosixContainBytesV1(0), processes: SosixContainCountV1(0),
+                cpu_rate: SosixContainCpuRateV1(0), wall: SosixContainMillisV1(60000)),
+            identity: "restricted", network: "host",
+            requirement: _linux_req_sandbox(), evidence: evidence, extra_grants: [])
+        val hp = _prepare_v1(hold_spec)
+        expect(hp.status).to_equal("ready")
+        expect(storage_view_v1_write(hp.session.view, "saved.txt", "persisted".bytes()).status).to_equal("ok")
+        val began = _begin_v1(hp.session)
+        expect(began.lease.is_some()).to_equal(true)
+        thread_sleep(100)
+        val stopped = _stop_v1(hp.session, began.exec.session.life, began.lease.unwrap())
+        expect(stopped.status).to_equal("exited")
+        expect(stopped.reason).to_equal("stopped")
+        expect(_save_view_v1(stopped.session)).to_equal("")
+        expect(immutable_store_v1_root_head(store, container_view_root_name_v1("linux-hold")).status).to_equal("ok")
+        val hdown = _pure_teardown_v1(stopped.session)
+        expect(hdown.reason).to_equal("")
+        expect(hdown.life.journal.phase).to_equal("destroyed")
+        expect(immutable_store_v1_root_head(store, container_view_root_name_v1("linux-hold")).status).to_equal("missing")
+        expect(_tree_entries(view_root)).to_equal(0)
+        expect(_tree_entries(state_root + "/attempts")).to_equal(0)
+
+        step("Refuse native-container and network-none cleanly with zero residue")
+        var native_req = _linux_req_sandbox()
+        native_req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_V1
+        var native_spec = spec
+        native_spec.container_id = "linux-native"
+        native_spec.requirement = native_req
+        val native_run = pure_container_run_v1(native_spec)
+        expect(native_run.status).to_equal("rejected")
+        expect(native_run.reason).to_equal("isolation-kind-mismatch")
+        var net_spec = spec
+        net_spec.container_id = "linux-net"
+        net_spec.network = "none"
+        val net_run = pure_container_run_v1(net_spec)
+        expect(net_run.status).to_equal("rejected")
+        expect(net_run.reason).to_equal("containment-network-isolation-unsupported")
+        expect(_tree_entries(view_root)).to_equal(0)
+        expect(_tree_entries(state_root + "/attempts")).to_equal(0)
+        val _rm = dir_remove_all(base)
+
+    it "proves POSIX hardlink base sharing and lower Private_Dirty commit across two concurrent containers":
+        if not is_linux(): return
+        step("Create two views over an 8 MiB store base and verify identical st_dev:st_ino file ids")
+        val base = _fresh_base("sharemem")
+        val store = base + "/store"
+        val views = base + "/views"
+        val priv_dir = base + "/private"
+        val sync_dir = base + "/sync"
+        expect(dir_create_all(priv_dir)).to_equal(true)
+        expect(dir_create_all(sync_dir)).to_equal(true)
+        expect(_seed_store(base, store, true)).to_equal(true)
+        val ctr_a = container_view_create_v1(store, views, "ctr-a", "main", ViewBytesV1(100000000))
+        val ctr_b = container_view_create_v1(store, views, "ctr-b", "main", ViewBytesV1(100000000))
+        expect(ctr_a.status).to_equal("ok")
+        expect(ctr_b.status).to_equal("ok")
+        val proof_a = container_view_verify_share_v1(ctr_a.view)
+        val proof_b = container_view_verify_share_v1(ctr_b.view)
+        expect(proof_a.status).to_equal("ok")
+        expect(proof_a.same_file_id.value).to_equal(3)
+        expect(proof_a.read_only.value).to_equal(3)
+        expect(proof_a.write_refused.value).to_equal(3)
+        expect(proof_b.status).to_equal("ok")
+        expect(proof_b.same_file_id.value).to_equal(3)
+        val shared_a = views + "/ctr-a/lower/big.bin"
+        val shared_b = views + "/ctr-b/lower/big.bin"
+        expect(container_file_id_v1(shared_a)).to_equal(container_file_id_v1(shared_b))
+
+        step("Compare two concurrent containers mapping shared base vs copying private 8 MiB files via smaps_rollup")
+        val big_text = "abcdefgh".repeat(1048576)
+        val priv_a = priv_dir + "/priv_a.bin"
+        val priv_b = priv_dir + "/priv_b.bin"
+        expect(file_write(priv_a, big_text)).to_equal(true)
+        expect(file_write(priv_b, big_text)).to_equal(true)
+        val cmp = container_compare_two_containers_memory_v1(TwoContainerMemoryCompareRequestV1(
+            shared_a: shared_a, shared_b: shared_b, private_a: priv_a, private_b: priv_b, sync_dir: sync_dir))
+        expect(cmp.reason).to_equal("")
+        expect(cmp.status).to_equal("ok")
+        expect(cmp.private_unshared.total_commit_delta.value > 8388608).to_equal(true)
+        expect(cmp.shared_base.total_commit_delta.value < 2097152).to_equal(true)
+
+        step("Remove both views and prove zero residue")
+        expect(container_view_remove_v1(ctr_a.view).status).to_equal("ok")
+        expect(container_view_remove_v1(ctr_b.view).status).to_equal("ok")
+        expect(container_view_residue_v1(ctr_a.view).value).to_equal(0)
+        expect(container_view_residue_v1(ctr_b.view).value).to_equal(0)
+        val _rm = dir_remove_all(base)

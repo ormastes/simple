@@ -1,0 +1,451 @@
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval_member.spl
+"""
+## Purpose and audience
+Sanity guard for the JavaScript builtins that real UMD libraries (jQuery,
+lodash, underscore, React, Vue, moment, handlebars) touch while they load in
+the Simple browser: the global object, builtin prototypes, Function.prototype
+call/apply, Object statics and property descriptors, Number formatting, the
+extra Math functions, ToPrimitive coercion and the unary `+` operator. Each
+scenario runs a short script in a real `BrowserSession` page and checks the
+value the page returns. Readers: engine and web-platform maintainers who need
+to know a builtin still behaves the way a library expects.
+Category: Runtime.
+## Operator workflow
+bin/simple test test/03_system/feature/js/js_builtins_sanity_spec.spl
+## Compatibility and limitations
+Builtins that are still missing (for-of/spread over Map/Set, labels, default parameters,
+computed keys, array length semantics) are pinned separately by
+`js_builtins_in_development_spec.spl` so this file stays green.
+## Verification guidance and troubleshooting
+Every expectation is the value Chrome returns for the same script. A RED here
+means a library that used to load will now stop at that builtin; rerun the
+single script in a page to see the engine's error text.
+"""
+# Lifecycle: doc/00_llm_process/feature_expert/web_render_css_parity/skill.md
+# @manual_section: primary
+
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+fn _page_value_text(v: JsValue) -> text:
+    match v:
+        JsValue.Undefined: "undefined"
+        JsValue.Null: "null"
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n):
+            var s = "{n}"
+            if s.ends_with(".0"):
+                s = s.slice(0, s.len() - 2)
+            s
+        JsValue.String(s): s
+        _: "[object]"
+
+# @step: Run the script in a fresh page and read its completion value
+fn run_script_in_page(script: text) -> text:
+    var session = BrowserSession.new()
+    val opened = session.open_html("https://lib.test/index.html", "<div id=\"app\">hi</div>")
+    if val Err(e) = opened:
+        return "OpenError: {e}"
+    match session.eval_script(script):
+        Ok(v): _page_value_text(v)
+        Err(e): "Error: {e}"
+
+describe "JavaScript builtins used by UMD libraries":
+
+    it "binds window, globalThis and top-level this to one global object":
+        # @req REQ-JS-BUILTIN-001
+        step("Assign a global through window and read it back as a bare name and through globalThis")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("window.lib = 3; var g = 4; [lib, globalThis.g, this === window].join(',')")
+        step("Verify all three views agree")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("3,4,true")
+
+    it "exposes builtin prototype methods for call and apply":
+        # @req REQ-JS-BUILTIN-002
+        step("Borrow Object.prototype.toString, Array.prototype.slice and Math.max through call/apply")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("function f(){{ return Array.prototype.slice.call(arguments, 1).length; }} [Object.prototype.toString.call([]), Math.max.apply(null, [1, 5, 3]), f(1, 2, 3)].join(',')")
+        step("Verify the borrowed methods ran on their receivers")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("[object Array],5,2")
+
+    it "runs switch and do-while statements":
+        # @req REQ-JS-BUILTIN-003
+        step("Run a switch with fall-through and a do-while loop")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var out = ''; switch (2) {{ case 1: out += 'a'; case 2: out += 'b'; case 3: out += 'c'; break; default: out += 'd'; }} var n = 0; do {{ n = n + 1; }} while (n < 3); out + n")
+        step("Verify fall-through stopped at break and the loop ran three times")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("bc3")
+
+    it "formats numbers with toFixed, radix toString and toPrecision":
+        # @req REQ-JS-BUILTIN-004
+        step("Format numbers the way charting and date libraries do")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("[(3.14159).toFixed(2), (255).toString(16), (255).toString(2), (1234.5).toPrecision(6), (0.00015).toExponential(1)].join(',')")
+        step("Verify each formatted text")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("3.14,ff,11111111,1234.50,1.5e-4")
+
+    it "provides the ES2015 Math functions and constants":
+        # @req REQ-JS-BUILTIN-005
+        step("Call Math.trunc, sign, cbrt, hypot, log2 and read LN2")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("[Math.trunc(-4.7), Math.sign(-3), Math.cbrt(27), Math.hypot(3, 4), Math.log2(8), Math.LN2 > 0.69].join(',')")
+        step("Verify the results")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("-4,-1,3,5,3,true")
+
+    it "defines data and accessor properties with Object.defineProperty":
+        # @req REQ-JS-BUILTIN-006
+        step("Define a hidden data property, a getter and a getter/setter pair")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{}}; Object.defineProperty(o, 'x', {{value: 5}}); var s = {{_a: 1}}; Object.defineProperty(s, 'a', {{get: function(){{ return this._a; }}, set: function(v){{ this._a = v * 2; }}}}); s.a = 5; [o.x, Object.keys(o).length, s.a].join(',')")
+        step("Verify the data property is readable but not enumerable and the setter ran")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("5,0,10")
+
+    it "answers Object statics read as values and walks prototypes to null":
+        # @req REQ-JS-BUILTIN-007
+        step("Keep Object.keys in a variable, then query prototypes, Object.is and fromEntries")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var keys = Object.keys; function P(){{}} var p = new P(); [keys({{a: 1, b: 2}}).join(''), typeof Object.create, Object.getPrototypeOf(p) === P.prototype, Object.getPrototypeOf(Object.prototype) === null, Object.is(NaN, NaN), Object.is(0, -0), JSON.stringify(Object.fromEntries([['a', 1]]))].join(',')")
+        step("Verify each answer")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("ab,function,true,true,true,false,{{\"a\":1}}")
+
+    it "checks numbers without coercion in Number.isNaN and friends":
+        # @req REQ-JS-BUILTIN-008
+        step("Ask Number.isNaN, isFinite and isInteger about numbers and a string")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("[Number.isNaN(NaN), Number.isNaN('x'), Number.isFinite(3), Number.isFinite(Infinity), Number.isInteger(4), Number.MAX_SAFE_INTEGER, Array.of(1, 2, 3).length].join(',')")
+        step("Verify a string is never NaN here and the constants are present")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("true,false,true,false,true,9007199254740991,3")
+
+    it "coerces objects through valueOf for unary plus and arithmetic":
+        # @req REQ-JS-BUILTIN-009
+        step("Apply unary plus, minus and comparison to objects with valueOf")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var a = {{valueOf: function(){{ return 10; }}}}; var b = {{valueOf: function(){{ return 4; }}}}; var i = 1, j = 2; [+a, a - b, a > b, +'5' + 1, i++ + j].join(',')")
+        step("Verify valueOf supplied the numbers and `i++ + j` stayed a binary plus")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("10,6,true,6,3")
+
+    it "reports own and enumerable properties":
+        # @req REQ-JS-BUILTIN-010
+        step("Ask propertyIsEnumerable, hasOwnProperty and isPrototypeOf")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("function Q(){{}} var q = new Q(); [({{a: 1}}).propertyIsEnumerable('a'), ({{a: 1}}).propertyIsEnumerable('b'), ({{a: 1}}).hasOwnProperty('a'), Q.prototype.isPrototypeOf(q)].join(',')")
+        step("Verify the answers")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("true,false,true,true")
+
+    it "rejects a property read on undefined with a TypeError naming the property":
+        # @req REQ-JS-BUILTIN-011
+        step("Read a property of an undefined variable")
+        # @capture(exec): the uncaught error text
+        val got = run_script_in_page("var u; u.missing")
+        step("Verify the error names both the base and the property, as Chrome does")
+        expect(got).to_contain("Cannot read properties of undefined (reading 'missing')")
+
+    it "enters a non-last switch default only when no case matches":
+        # @req REQ-JS-BUILTIN-012
+        step("Run a switch whose default sits between cases, for matching and non-matching values")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var out = ''; [1, 2, 3, 4].forEach(function(x){{ var r = ''; switch (x) {{ case 1: r += 'a'; break; default: r += 'd'; case 2: r += 'b'; break; case 3: r += 'c' }} out += r + ','; }}); out")
+        step("Verify later cases are tested before default, and default falls through")
+        # oracle: node 22
+        expect(got).to_equal("a,b,c,db,")
+
+    it "keeps the value when defineProperty gets a partial descriptor":
+        # @req REQ-JS-BUILTIN-013
+        step("Redefine existing properties with enumerable, writable and configurable only")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{x: 1, y: 2, z: 3}}; Object.defineProperty(o, 'x', {{enumerable: false}}); Object.defineProperty(o, 'y', {{writable: false}}); Object.defineProperty(o, 'z', {{configurable: false}}); '' + o.x + o.y + o.z + Object.keys(o).join('')")
+        step("Verify the values survive and x became non-enumerable")
+        # oracle: node 22
+        expect(got).to_equal("123yz")
+
+    it "throws a catchable TypeError from defineProperty on a non-object":
+        # @req REQ-JS-BUILTIN-014
+        step("Call defineProperty on a number inside try/catch, as Handlebars does")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var r = 'none'; try {{ Object.defineProperty(1, 'x', {{value: 1}}); }} catch (e) {{ r = 'caught:' + (String(e).indexOf('TypeError') >= 0); }} r")
+        step("Verify the script continued in the catch block")
+        # oracle: node 22
+        expect(got).to_equal("caught:true")
+
+    it "reads accessors through computed keys and method calls":
+        # @req REQ-JS-BUILTIN-015
+        step("Read a getter with o['x'] and o[k], and call a getter that returns a function")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{}}; Object.defineProperty(o, 'x', {{get: function(){{ return 5; }}}}); Object.defineProperty(o, 'f', {{get: function(){{ return function(){{ return 'hi'; }}; }}}}); var k = 'x'; '' + o['x'] + o[k] + o.f()")
+        step("Verify every read went through the getter")
+        # oracle: node 22
+        expect(got).to_equal("55hi")
+
+    it "runs the setter for member increment and decrement":
+        # @req REQ-JS-BUILTIN-016
+        step("Apply o.x++, ++o.x, o.x-- and --o.x to an accessor property")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var n = 1; var o = {{}}; Object.defineProperty(o, 'x', {{get: function(){{ return n; }}, set: function(v){{ n = v; }}}}); o.x++; var a = n; ++o.x; var b = n; o.x--; --o.x; '' + a + b + n")
+        step("Verify each update called the setter")
+        # oracle: node 22
+        expect(got).to_equal("231")
+
+    it "updates data members with ++ and -- evaluating the target once":
+        # @req REQ-JS-BUILTIN-017
+        step("Increment and decrement dot and computed data members")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{x: 1}}; o.x++; ++o.x; var a = o.x; var b = o.x++; var q = [1]; q[0]++; var i = 0; var r = [5, 5]; r[i++]--; '' + a + b + o.x + q[0] + i + r[0]")
+        step("Verify the writes landed and i++ ran once")
+        # oracle: node 22
+        expect(got).to_equal("334214")
+
+    it "lets an accessor defined over a data property win, and ignores writes to a getter-only one":
+        # @req REQ-JS-BUILTIN-018
+        step("Define an accessor over an existing value, then write to it and to a getter-only accessor")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var s = ''; var o = {{x: 1}}; Object.defineProperty(o, 'x', {{get: function(){{ return 2; }}, set: function(v){{ s = 'set' + v; }}}}); o.x = 7; var g = {{}}; Object.defineProperty(g, 'y', {{get: function(){{ return 1; }}}}); g.y = 9; '' + o.x + s + g.y + Object.keys(g).length")
+        step("Verify the getter and setter were used and no shadowing data property appeared")
+        # oracle: node 22
+        expect(got).to_equal("2set710")
+
+    it "shows an enumerable accessor to keys, for-in, in, hasOwnProperty, assign and JSON":
+        # @req REQ-JS-BUILTIN-019
+        step("Define an enumerable getter, the webpack/TypeScript re-export shape")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{a: 0}}; Object.defineProperty(o, 'x', {{enumerable: true, get: function(){{ return 3; }}}}); var f = ''; for (var k in o) f += k; var t = Object.assign({{}}, o); Object.keys(o).join('') + '|' + f + '|' + ('x' in o) + '|' + o.hasOwnProperty('x') + '|' + t.x + '|' + JSON.stringify(o)")
+        step("Verify every enumeration path sees x and copies the getter value")
+        # oracle: node 22
+        expect(got).to_equal("ax|ax|true|true|3|{{\"a\":0,\"x\":3}}")
+
+    it "reports a null prototype for Object.create(null) and setPrototypeOf(o, null)":
+        # @req REQ-JS-BUILTIN-020
+        step("Create null-prototype objects both ways and ask getPrototypeOf")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var a = Object.create(null); var o = {{}}; Object.setPrototypeOf(o, null); var p = {{k: 1}}; var c = Object.create(p); '' + (Object.getPrototypeOf(a) === null) + (Object.getPrototypeOf(o) === null) + (Object.getPrototypeOf(c) === p) + (Object.getPrototypeOf({{}}) === Object.prototype)")
+        step("Verify null is reported and ordinary chains are unchanged")
+        # oracle: node 22
+        expect(got).to_equal("truetruetruetrue")
+
+    it "computes Math.expm1, atanh and cbrt":
+        # @req REQ-JS-BUILTIN-021
+        step("Evaluate the functions whose results feed arithmetic on an extern f64")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("[Math.expm1(0), Math.atanh(1), Math.cbrt(-8), Math.expm1(1).toFixed(6), Math.atanh(0.5).toFixed(6)].join(',')")
+        step("Verify real numbers come back, not raw f64 bit patterns")
+        # oracle: node 22
+        expect(got).to_equal("0,Infinity,-2,1.718282,0.549306")
+
+    it "applies toJSON with the key before omitting undefined members":
+        # @req REQ-JS-BUILTIN-022
+        step("Stringify objects and arrays whose toJSON returns undefined, the key, or another toJSON object")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"[JSON.stringify({a:{toJSON: function(){return undefined}},b:1}), JSON.stringify([{toJSON: function(){return undefined}}]), JSON.stringify({k:{toJSON: function(key){return key}}}), JSON.stringify([{toJSON: function(key){return key}}, 5]), JSON.stringify({a:{toJSON: function(){return {toJSON: function(){return 1}}}}}), typeof JSON.stringify(undefined)].join('|')")
+        step("Verify undefined members are omitted, array holes become null and toJSON runs once")
+        # oracle: node 22
+        expect(got).to_equal(r"""{"b":1}|[null]|{"k":"k"}|["0",5]|{"a":{}}|undefined""")
+
+    it "uses the string hint for a Date under binary plus":
+        # @req REQ-JS-BUILTIN-023
+        step("Concatenate a Date with strings and numbers, and use it arithmetically")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var d = new Date(0); var s = 'a'; s += d; [('' + d) === d.toString(), 't:' + d, d + 1, typeof (d + d), +d, d - 0, d * 1, s === 'a' + String(d)].join('|')")
+        step("Verify + gives the date text while - and unary + stay numeric")
+        # oracle: node 22, TZ=UTC
+        expect(got).to_equal("true|t:Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)|Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)1|string|0|0|0|true")
+
+    it "builds arrays and objects from Map, Set and string iterables":
+        # @req REQ-JS-BUILTIN-024
+        step("Run Array.from over a Set, a Map and a mapper, new Set over a string, and Object.fromEntries over a Map")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"[Array.from(new Set([1,2,2,3])).join(','), JSON.stringify(Array.from(new Map([[1,'a'],[2,'b']]))), Array.from(new Set([1,2]), function(x){return x*2}).join(','), new Set('abc').size, Array.from(new Set('aab')).join(''), JSON.stringify(Object.fromEntries(new Map([['a',1],['b',2]])))].join('|')")
+        step("Verify the dedupe idiom and entry pairs come back")
+        # oracle: node 22
+        expect(got).to_equal(r"""1,2,3|[[1,"a"],[2,"b"]]|2,4|3|ab|{"a":1,"b":2}""")
+
+    it "keeps Date, Map and Set internals out of keys, JSON and the page globals":
+        # @req REQ-JS-BUILTIN-025
+        step("Enumerate polyfill instances, stringify a Map, assign size and probe the helper names")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var m = new Map([[1,2]]); m.size = 10; var n = 0; for (var p in m) n++; [Object.keys(new Date(0)).length, Object.keys(m).length, Object.keys(new Set([1])).length, n, JSON.stringify(m), m.size, typeof __sd_div, typeof __sd_days, typeof __simple_map_key, typeof __simple_map_seq].join('|')")
+        step("Verify nothing internal is visible and size is a getter")
+        # oracle: node 22
+        expect(got).to_equal("0|0|0|0|{}|1|undefined|undefined|undefined|undefined")
+
+    it "fills WeakMap and WeakSet from iterables and rejects primitive keys":
+        # @req REQ-JS-BUILTIN-026
+        step("Construct weak collections from iterables and add primitive keys inside try/catch")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var k = {}; var r = [new WeakMap([[k,1]]).get(k), new WeakSet([k]).has(k), new WeakSet([k]).has({})]; try { new WeakMap().set(1,2); r.push('no'); } catch (e) { r.push(e instanceof TypeError); } try { new WeakSet().add('x'); r.push('no'); } catch (e) { r.push(e instanceof TypeError); } r.join('|')")
+        step("Verify the entries are present and both primitive keys throw TypeError")
+        # oracle: node 22
+        expect(got).to_equal("1|true|false|true|true")
+
+    it "visits entries added during Map and Set forEach and links constructors":
+        # @req REQ-JS-BUILTIN-027
+        step("Grow a Map and a Set inside forEach, delete inside forEach, and compare .constructor")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var m = new Map([[1,1]]); var a = []; m.forEach(function(v,k){ a.push(k); if (k < 3) m.set(k+1,1); }); var s = new Set([1]); var b = []; s.forEach(function(v){ b.push(v); if (v < 3) s.add(v+1); }); var d = new Map([[1,1],[2,2],[3,3]]); var c = []; d.forEach(function(v,k){ c.push(k); if (k == 1) d.delete(2); }); [a.join(','), b.join(','), c.join(','), new Map().constructor === Map, new Set().constructor === Set, new Date(0).constructor === Date, new WeakMap().constructor === WeakMap, new WeakSet().constructor === WeakSet].join('|')")
+        step("Verify live iteration and constructor identity")
+        # oracle: node 22
+        expect(got).to_equal("1,2,3|1,2,3|1,3|true|true|true|true|true")
+
+    it "deletes Map entries without rebuilding the index":
+        # @req REQ-JS-BUILTIN-028
+        step("Insert 300 keys, delete 150, then re-insert after deletes and read the order")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var m = new Map(); for (var i = 0; i < 300; i++) { m.set(i, i); } for (var i = 0; i < 150; i++) { m.delete(i * 2); } var s = 0; m.forEach(function(v){ s = s + v; }); var o = new Map([[1,1],[2,2],[3,3]]); o.delete(2); o.set(2,2); o.delete(1); o.set(1,9); [m.size, m.get(1), m.has(2), s, JSON.stringify(Array.from(o))].join('|')")
+        step("Verify the result is complete, not cut off by the step budget")
+        # oracle: node 22
+        expect(got).to_equal("150|1|false|22500|[[3,3],[2,2],[1,9]]")
+
+    it "parses the toString, toUTCString, RFC 1123 and common date forms":
+        # @req REQ-JS-BUILTIN-029
+        step("Round-trip Date strings through Date.parse and parse browser-accepted forms")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var d = new Date(Date.UTC(2020,0,15,10,20,30)); [Date.parse(d.toString()) === d.getTime(), Date.parse(d.toUTCString()) === d.getTime(), Date.parse('Wed, 01 Jan 2020 00:00:00 GMT'), Date.parse('Jan 1, 2020'), Date.parse('2020/01/02'), Date.parse('+002020-01-01T00:00:00Z'), String(new Date(undefined)), Date.parse('garbage')].join('|')")
+        step("Verify the round trips hold and each form gives its UTC time value")
+        # oracle: node 22, TZ=UTC (this engine is UTC-only)
+        expect(got).to_equal("true|true|1577836800000|1577836800000|1577923200000|1577836800000|Invalid Date|NaN")
+
+    it "binds arguments inside constructors called with new":
+        # @req REQ-JS-BUILTIN-030
+        step("Read arguments.length in a function constructor and a class constructor")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"function F(a) { this.n = arguments.length; this.b = arguments[1]; } class C { constructor(a) { this.n = arguments.length; } } [new F().n, new F(1, 2).n, new F(1, 2).b, new C(undefined).n].join(',')")
+        step("Verify the count includes passed undefined and extra arguments")
+        # oracle: node 22
+        expect(got).to_equal("0,2,2,1")
+
+    it "deletes properties named by a computed key":
+        # @req REQ-JS-BUILTIN-031
+        step("Delete string, variable and numeric computed keys")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var o = {a: 1, b: 2, c: 3}; delete o['a']; var k = 'b'; var r = delete o[k]; o[3] = 1; delete o[3]; [Object.keys(o).join(','), r, 'b' in o, o.b].join('|')")
+        step("Verify the properties are gone, not set to undefined")
+        # oracle: node 22
+        expect(got).to_equal("c|true|false|")
+
+    it "breaks and continues to a label":
+        # @req REQ-JS-BUILTIN-101
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var n = 0; outer: for (var i = 0; i < 3; i++) {{ for (var j = 0; j < 3; j++) {{ if (j === 1) continue outer; if (i === 2) break outer; n++; }} }} n")
+        step("Verify the value matches Chrome")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("2")
+
+    it "applies defaults in destructuring declarations":
+        # @req REQ-JS-BUILTIN-102
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var {{p, q = 5}} = {{p: 1}}; var [a, b = 7] = [1]; [p + q, a + b].join(',')")
+        step("Verify the value matches Chrome")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("6,8")
+
+    it "reads getters declared in object literals and classes":
+        # @req REQ-JS-BUILTIN-103
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{get two() {{ return 2; }}}}; class C {{ get three() {{ return 3; }} }} [o.two, new C().three].join(',')")
+        step("Verify the value matches Chrome")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("2,3")
+
+    it "forwards constructor arguments to super in a derived class with fields":
+        # @req REQ-JS-BUILTIN-103
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("class B {{ constructor(v) {{ this.v = v; }} }} class E extends B {{ f = 1; }} var e = new E(7); [e.v, e.f].join(',')")
+        step("Verify the value matches node 22")
+        # oracle: node 22
+        expect(got).to_equal("7,1")
+
+    it "initialises base fields before derived fields, in declaration order":
+        # @req REQ-JS-BUILTIN-103
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("class P {{ p = 'base'; q = this.p + '!'; }} class Q extends P {{ r = this.q + '?'; p2 = this.p; }} var q = new Q(); [q.p, q.q, q.r, q.p2].join(',')")
+        step("Verify the value matches node 22")
+        # oracle: node 22
+        expect(got).to_equal("base,base!,base!?,base")
+
+    it "runs derived field initialisers right after super returns":
+        # @req REQ-JS-BUILTIN-103
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var log = []; class S {{ constructor() {{ log.push('S'); this.x = 'fromS'; }} }} class T extends S {{ x = (log.push('field'), 'fromT'); constructor() {{ log.push('pre'); super(); log.push('post'); }} }} var t = new T(); log.join('>') + '|' + t.x")
+        step("Verify the value matches node 22")
+        # oracle: node 22
+        expect(got).to_equal("pre>S>field>post|fromT")
+
+    it "reads this in derived field initialisers, also after a super() nested in a block":
+        # @req REQ-JS-BUILTIN-103
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("class V {{ constructor() {{ this.v = 5; }} }} class W extends V {{ w = this.v + 1; }} class X extends V {{ y = this.v * 2; constructor() {{ if (true) {{ super(); }} this.z = this.y; }} }} var x = new X(); [new W().w, x.y, x.z].join(',')")
+        step("Verify the value matches node 22")
+        # oracle: node 22
+        expect(got).to_equal("6,10,10")
+
+    it "counts parameters before the first default or rest parameter as length":
+        # @req REQ-JS-BUILTIN-103
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("[(function(a, b = 1) {{}}).length, (function(a, b) {{}}).length, (function(a, ...r) {{}}).length, (function(a, b = 1, ...r) {{}}).length, ((a, b = 2, c) => 0).length].join(',')")
+        step("Verify the value matches node 22")
+        # oracle: node 22
+        expect(got).to_equal("1,2,1,1,1")
+
+    it "propagates a throw from a setter to the assignment":
+        # @req REQ-JS-BUILTIN-103
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{ set s(v) {{ throw new Error('bad ' + v); }} }}; class Z {{ set s(v) {{ throw new TypeError('t' + v); }} }} var r = []; try {{ o.s = 3; r.push('no'); }} catch (e) {{ r.push(e.message); }} try {{ new Z().s = 4; r.push('no'); }} catch (e) {{ r.push(e.name + ':' + e.message); }} r.join(',')")
+        step("Verify the value matches node 22")
+        # oracle: node 22
+        expect(got).to_equal("bad 3,TypeError:t4")
+
+    it "drops popped and spliced elements from the array":
+        # @req REQ-JS-BUILTIN-105
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var a = [1, 2, 3]; a.pop(); var b = [1, 2, 3]; b.splice(0, 1); var c = [1, 2, 3]; c.length = 1; [a.slice().length, JSON.stringify(b), JSON.stringify(c)].join('|')")
+        step("Verify the value matches Chrome")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("2|[2,3]|[1]")
+
+    it "converts arrays to primitives for unary plus":
+        # @req REQ-JS-BUILTIN-106
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("[+[], +[5], [] + 1].join(',')")
+        step("Verify the value matches Chrome")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("0,5,1")
+
+    it "iterates Map and Set with for-of and spread":
+        # @req REQ-JS-BUILTIN-107
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var m = new Map([['a', 1]]); var out = []; for (var e of m) {{ out.push(e[0] + e[1]); }} [out.join(''), [...new Set([1, 1, 2])].length].join(',')")
+        step("Verify the value matches Chrome")
+        # oracle: Chrome 1255 console
+        expect(got).to_equal("a1,2")
+
+    it "calls object-literal shorthand methods, including toJSON":
+        # @req REQ-JS-BUILTIN-108
+        step("Run the script in a fresh page")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var o = {m(a) { return a + 1; }}; [typeof o.m, o.m(1), JSON.stringify({k: {toJSON(key) { return key; }}})].join('|')")
+        step("Verify the value matches Chrome")
+        # oracle: node 22
+        expect(got).to_equal(r"""function|2|{"k":"k"}""")

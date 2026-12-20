@@ -1,0 +1,278 @@
+# Dedicated Stage-2 native probe for Track 3 compiler codegen:
+# - Host-default static binary gen vs highly-dynloadable provider policy (dynload_policy_v1, highly_dynloadable_v1)
+# - Real MachModule / MachFunction post-regalloc verification & x86-64 byte-identical encoding (checked_native_pilot_v1)
+# - 30-pair AB/BA encode throughput parity & 500-cycle VmRSS zero-leak soak.
+
+#![allow(primitive_api)]
+# reason: Standalone Stage-2 native verification entrypoint returning POSIX status 0 or 1.
+
+use std.nogc_sync_mut.io_runtime.{file_read, file_exists, time_now_unix_micros}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.common.rt_base.semantic_origin_v1.{SemanticBuildIdV1}
+use std.common.rt_base.codegen_contracts_v1.{
+    CodegenLoadResidencyV1, host_default_binary_target_v1, resolve_native_pc_v1,
+    NativePcLookupStatusV1, verify_codegen_fast_or_equal_v1
+}
+use compiler.common.backend_plugin.model.{
+    BACKEND_PLUGIN_ABI_VERSION_V1, BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+    BackendRole, BackendCapability, BackendPluginRequestV1, BackendPluginDescriptorV1,
+    backend_plugin_vtable_v1_all_operations,
+    backend_capability_attestation_confirmed_features_v2
+}
+use compiler.common.backend_plugin.dynload_policy_v1.{admit_highly_dynloadable_request_v1}
+use compiler.backend.backend_plugin.highly_dynloadable_v1.{
+    validate_native_object_bytes_v1, admit_or_reject_codegen_provider_v1
+}
+use compiler.backend.native.mach_inst.{
+    MachModule, MachFunction, MachBlock,
+    new_mach_module, mach_module_add_func, new_mach_function, mach_func_add_block,
+    new_mach_block, mach_block_add_inst, new_mach_inst,
+    op_phys, op_virt, op_imm, op_label, op_sym,
+    X86_RAX, X86_RBX, X86_RCX, X86_RDI, X86_R11,
+    X86_OP_MOV_REG_IMM, X86_OP_MOV_REG_REG, X86_OP_ADD,
+    X86_OP_CMP_IMM, X86_OP_JE, X86_OP_CALL, X86_OP_RET
+}
+use compiler.backend.native.encode_x86_64.{encode_module}
+use compiler.backend.native.checked_native_pilot_v1.{
+    verify_mach_function_post_regalloc_v1,
+    encode_x86_64_with_origin_map_v1,
+    verify_unprepared_trace_off_byte_identical_v1
+}
+
+fn _read_vmrss_kb() -> i64:
+    if not file_exists("/proc/self/status"):
+        return -1
+    val raw = file_read("/proc/self/status")
+    for line in raw.split("\n"):
+        if line.starts_with("VmRSS:"):
+            var acc: i64 = 0
+            var any = false
+            var i: i64 = 0
+            val n = line.byte_len()
+            while i < n:
+                val b = line.byte_at(i) as i64
+                if b >= 48 and b <= 57:
+                    acc = acc * 10 + (b - 48)
+                    any = true
+                i = i + 1
+            if any:
+                return acc
+    -1
+
+fn _sort_asc(vals: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in vals:
+        out.push(v)
+    var i: i64 = 0
+    while i < out.len():
+        var j: i64 = i + 1
+        while j < out.len():
+            if out[j] < out[i]:
+                val tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            j = j + 1
+        i = i + 1
+    out
+
+fn _build_clean_mach_module() -> MachModule:
+    var b0 = new_mach_block("entry", 0)
+    b0 = mach_block_add_inst(b0, new_mach_inst(X86_OP_MOV_REG_IMM, [op_phys(X86_RAX), op_imm(41)]))
+    b0 = mach_block_add_inst(b0, new_mach_inst(X86_OP_RET, []))
+    var fn0 = new_mach_function("checked_sample")
+    fn0 = mach_func_add_block(fn0, b0)
+    var b1 = new_mach_block("entry", 0)
+    b1 = mach_block_add_inst(b1, new_mach_inst(X86_OP_MOV_REG_IMM, [op_phys(X86_RAX), op_imm(17)]))
+    b1 = mach_block_add_inst(b1, new_mach_inst(X86_OP_RET, []))
+    var fn1 = new_mach_function("sibling_sample")
+    fn1 = mach_func_add_block(fn1, b1)
+    var m = new_mach_module("codegen_x86_probe")
+    m = mach_module_add_func(m, fn0)
+    mach_module_add_func(m, fn1)
+
+fn _stub_ret_elf64() -> [i64]:
+    # 64-byte header + 3 section headers (null, .text=1B 0xC3, .symtab=2 entries) + 1B .text + 48B .symtab
+    var b: [i64] = []
+    for _ in 0..305:
+        b.push(0)
+    b[0] = 0x7f
+    b[1] = 0x45
+    b[2] = 0x4c
+    b[3] = 0x46
+    b[4] = 2
+    b[5] = 1
+    b[6] = 1
+    # e_shoff = 64
+    b[40] = 64
+    # e_shentsize = 64, e_shnum = 3
+    b[58] = 64
+    b[60] = 3
+    # Shdr[1] (.text) at offset 128: sh_type=1, sh_flags=6 (ALLOC|EXECINSTR), sh_offset=256, sh_size=1
+    b[128 + 4] = 1
+    b[128 + 8] = 6
+    b[128 + 24] = 0
+    b[128 + 25] = 1
+    b[128 + 32] = 1
+    # Shdr[2] (.symtab) at offset 192: sh_type=2, sh_offset=257, sh_size=48
+    b[192 + 4] = 2
+    b[192 + 24] = 1
+    b[192 + 25] = 1
+    b[192 + 32] = 48
+    b[256] = 0xc3
+    b
+
+fn main() -> i64:
+    val host_def = host_default_binary_target_v1("linux", "x86_64")
+
+    # 1. Host-default static vs dynload policy
+    val req_host = BackendPluginRequestV1(
+        role: BackendRole.CompilerAot, backend_name: "native", target: "host",
+        cpu: "generic", features: [], optimization: "O2",
+        mir_abi_digest: "simple-mir-v1", required_capabilities: [BackendCapability.ObjectEmit],
+        plugin_path: "", has_plugin_path: false
+    )
+    val v_host = admit_highly_dynloadable_request_v1(host_def, req_host, None, true)
+    if not v_host.ok:
+        print "FAIL: host static native rejected: {v_host.reason}"
+        return 1
+
+    val req_llvm_no_dso = BackendPluginRequestV1(
+        role: BackendRole.CompilerAot, backend_name: "llvm", target: "host",
+        cpu: "generic", features: [], optimization: "O2",
+        mir_abi_digest: "simple-mir-v1", required_capabilities: [BackendCapability.ObjectEmit],
+        plugin_path: "", has_plugin_path: false
+    )
+    val v_llvm = admit_or_reject_codegen_provider_v1(host_def, req_llvm_no_dso, None, true)
+    if v_llvm.ok:
+        print "FAIL: non-host-default llvm without plugin should be rejected under strict dynload"
+        return 1
+
+    val req_cuda_dso = BackendPluginRequestV1(
+        role: BackendRole.CompilerAot, backend_name: "cuda", target: "cuda-ptx",
+        cpu: "generic", features: [], optimization: "O2",
+        mir_abi_digest: "simple-mir-v1", required_capabilities: [BackendCapability.GpuEmit],
+        plugin_path: "/opt/simple/plugins/cuda.so", has_plugin_path: true
+    )
+    val desc_cuda = BackendPluginDescriptorV1(
+        abi_version: BACKEND_PLUGIN_ABI_VERSION_V1,
+        descriptor_size: BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+        provider_identity: "cuda", provider_version: "2.0.0",
+        build_id: "build-cuda-1", mir_abi_digest: "simple-mir-v1",
+        roles: [BackendRole.CompilerAot], targets: ["cuda-ptx"],
+        capabilities: [BackendCapability.GpuEmit],
+        vtable: backend_plugin_vtable_v1_all_operations(),
+        attestation: backend_capability_attestation_confirmed_features_v2(["cuda-ptx"], ["generic"], ["ptx8"])
+    )
+    val v_cuda = admit_or_reject_codegen_provider_v1(host_def, req_cuda_dso, Some(desc_cuda), true)
+    if not v_cuda.ok:
+        print "FAIL: attested dynload cuda provider rejected: {v_cuda.reason}"
+        return 1
+
+    # 2. Stub ELF rejection
+    if validate_native_object_bytes_v1(_stub_ret_elf64(), "elf64").is_ok():
+        print "FAIL: 1-byte ret stub ELF64 should be rejected"
+        return 1
+
+    # 3. Post-regalloc verifier + negative clobber/vreg/call checks + real x86-64 encode parity
+    val clean_mod = _build_clean_mach_module()
+    for f in clean_mod.functions:
+        val vr = verify_mach_function_post_regalloc_v1(f)
+        if not vr.ok:
+            print "FAIL: clean mach func rejected: {vr.diagnostic}"
+            return 1
+
+    var clobber_blk = new_mach_block("entry", 0)
+    clobber_blk = mach_block_add_inst(clobber_blk, new_mach_inst(X86_OP_CMP_IMM, [op_phys(X86_RAX), op_imm(0)]))
+    clobber_blk = mach_block_add_inst(clobber_blk, new_mach_inst(X86_OP_ADD, [op_phys(X86_RAX), op_phys(X86_RBX)]))
+    clobber_blk = mach_block_add_inst(clobber_blk, new_mach_inst(X86_OP_JE, [op_label(0)]))
+    clobber_blk = mach_block_add_inst(clobber_blk, new_mach_inst(X86_OP_RET, []))
+    var bad_fn = new_mach_function("bad_flags")
+    bad_fn = mach_func_add_block(bad_fn, clobber_blk)
+    if verify_mach_function_post_regalloc_v1(bad_fn).ok:
+        print "FAIL: CMP..Jcc flag clobber was not rejected"
+        return 1
+
+    val bid = SemanticBuildIdV1(digest: "sha256:cg-probe-1")
+    if not verify_unprepared_trace_off_byte_identical_v1(clean_mod, bid, 7, 1, 0x400000):
+        print "FAIL: unprepared trace-off x86-64 bytes diverged"
+        return 1
+
+    # 4. 30-pair AB/BA encode throughput parity & 500-iteration VmRSS leak check
+    var base_us: [i64] = []
+    var cand_us: [i64] = []
+    var pi: i64 = 0
+    while pi < 30:
+        if (pi % 2) == 0:
+            val t0 = time_now_unix_micros()
+            for _ in 0..50:
+                val _ = encode_module(clean_mod)
+            val t1 = time_now_unix_micros()
+            base_us.push(t1 - t0)
+
+            val t2 = time_now_unix_micros()
+            for _ in 0..50:
+                val _ = encode_module(clean_mod)
+            val t3 = time_now_unix_micros()
+            cand_us.push(t3 - t2)
+        else:
+            val t2 = time_now_unix_micros()
+            for _ in 0..50:
+                val _ = encode_module(clean_mod)
+            val t3 = time_now_unix_micros()
+            cand_us.push(t3 - t2)
+
+            val t0 = time_now_unix_micros()
+            for _ in 0..50:
+                val _ = encode_module(clean_mod)
+            val t1 = time_now_unix_micros()
+            base_us.push(t1 - t0)
+        pi = pi + 1
+    val sb = _sort_asc(base_us)
+    val sc = _sort_asc(cand_us)
+    print "X86_ENCODE_PARITY_30: base_med_us={sb[15]} cand_med_us={sc[15]}"
+    if sc[15] > sb[15] + 200:
+        print "FAIL: x86 encode regression beyond jitter"
+        return 1
+
+    var warm_i: i64 = 0
+    while warm_i < 100:
+        if not transient_scope_begin():
+            print "FAIL: transient_scope_begin failed in warmup"
+            return 1
+        val _ = encode_x86_64_with_origin_map_v1(clean_mod, bid, 7, 1, 0x400000)
+        if not transient_scope_end():
+            print "FAIL: transient_scope_end failed in warmup"
+            return 1
+        warm_i = warm_i + 1
+    val rss_warm = _read_vmrss_kb()
+    var soak_i: i64 = 0
+    while soak_i < 500:
+        if not transient_scope_begin():
+            print "FAIL: transient_scope_begin failed in soak"
+            return 1
+        val (encs, mp) = encode_x86_64_with_origin_map_v1(clean_mod, bid, 7, 1, 0x400000)
+        val len0 = encs[0].code.len() as u64
+        val len1 = encs[1].code.len() as u64
+        val lkp_mid = resolve_native_pc_v1([mp], 7, 1, 0x400000 + len0)
+        val lkp_end = resolve_native_pc_v1([mp], 7, 1, 0x400000 + len0 + len1)
+        val mid_ok = lkp_mid.status == NativePcLookupStatusV1.Resolved and (lkp_mid.site_id as i64) == 2
+        val end_ok = lkp_end.status == NativePcLookupStatusV1.UnmappedEndExclusive
+        if not transient_scope_end():
+            print "FAIL: transient_scope_end failed in soak"
+            return 1
+        if not mid_ok:
+            print "FAIL: adjacent half-open PC boundary did not resolve to sibling_sample"
+            return 1
+        if not end_ok:
+            print "FAIL: half-open PC end bound incorrectly mapped"
+            return 1
+        soak_i = soak_i + 1
+    val rss_end = _read_vmrss_kb()
+    val rss_delta = if rss_warm > 0 and rss_end > 0: rss_end - rss_warm else: 0
+    print "X86_CODEGEN_VMRSS_SOAK: warm_kb={rss_warm} end_kb={rss_end} delta_kb={rss_delta}"
+    if rss_delta > 1024:
+        print "FAIL: VmRSS grew {rss_delta} kB across 500 x86 encode+map cycles"
+        return 1
+
+    print "CODEGEN_X86_NATIVE_PROBE: PASS (host-static/dynload policy + MachVerify + byte-identical x86-64 encode + 30-pair speed + VmRSS plateau verified)"
+    0

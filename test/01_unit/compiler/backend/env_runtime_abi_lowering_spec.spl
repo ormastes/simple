@@ -1,0 +1,75 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl 1%
+# @req REQ-SSPEC-COMPILER
+"""
+# Native rt_env_set / rt_env_get 4-word (ptr, len) extern ABI lowering
+
+Regression coverage for bug deployed_selfhost_env_set_miscompile_segv_2026-07-14
+(TODO 1321):
+Ensures `MirLowering` + `MirToLlvm` emits the 4-word `(ptr, i64, ptr, i64)`
+signature for `rt_env_set(key: text, value: text)` and 2-word `(ptr, i64)` for
+`rt_env_get(key: text)`, never collapsing `text` into a raw boxed int or single
+pointer.
+"""
+
+# @tag: unit, compiler, mir, llvm
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn lower_env_llvm_ir() -> (i64, text):
+    val src = """
+extern fn rt_env_set(key: text, value: text) -> bool
+extern fn rt_env_get(key: text) -> text?
+
+fn probe_env(k: text, v: text) -> bool:
+    val ok = rt_env_set(k, v)
+    val got = rt_env_get(k)
+    ok and got != nil
+"""
+    val file = "testdata/env_runtime_abi_lowering_spec.spl"
+    val parsed = parse_full_frontend(src, file, "env_runtime_abi_lowering_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    val ir = MirToLlvm.create("env_runtime_abi_lowering_spec", CodegenTarget.AArch64, nil).translate_module(mir)
+    (lowering.errors.len(), ir)
+
+fn find_call_line(ir: text, callee: text) -> text:
+    for line in ir.split("\n"):
+        if line.contains("call ") and line.contains(callee):
+            return line.trim()
+    ""
+
+fn call_arg_count(call_line: text, callee: text) -> i64:
+    val idx = call_line.index_of(callee) ?? -1
+    if idx < 0:
+        return -1
+    val rest = call_line.substring(idx + callee.byte_len(), call_line.byte_len())
+    val end_idx = rest.index_of(")") ?? -1
+    if end_idx < 0:
+        return -1
+    val inside = rest.substring(0, end_idx).trim()
+    if inside == "":
+        return 0
+    inside.split(",").len()
+
+describe "native rt_env_set / rt_env_get 4-word (ptr, len) extern ABI":
+    it "emits 4-argument call for rt_env_set and 2-argument call for rt_env_get on AArch64":
+        # @req REQ-SSPEC-COMPILER
+        val res = lower_env_llvm_ir()
+        expect(res.0).to_equal(0)
+        val set_line = find_call_line(res.1, "rt_env_set(")
+        val get_line = find_call_line(res.1, "rt_env_get(")
+        expect(set_line != "").to_equal(true)
+        expect(get_line != "").to_equal(true)
+        expect(call_arg_count(set_line, "rt_env_set(")).to_equal(4)
+        expect(call_arg_count(get_line, "rt_env_get(")).to_equal(2)

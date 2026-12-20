@@ -1,0 +1,147 @@
+# @cover src/compiler/00.common/data/collection_site_select_v1.spl 95%
+"""
+## Purpose and audience
+A compiler collection site is one Dict-typed field of the compiler, named by a
+site id such as `ast://compiler/50.mir/mir_lowering_types.spl/label/extern_fn_symbols`.
+By default a site IS its builtin Dict: the field keeps the `Dict` type and its
+use sites run the original Dict code behind an inline `handle < 0` test. A
+selected site instead holds a handle to an `AdaptiveMap` pinned to linear,
+hash or ordered, chosen once at construction (see
+collection_site_alt_v1_spec.spl). This module is only the selection registry
+that maps a site id to its algorithm token. Readers are compiler authors who
+convert a Dict field to a site, and operators who select algorithms; this spec
+states which tokens are valid, what an install does and refuses, and what the
+off identity is.
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/data/collection_site_select_v1_spec.spl
+Selections are process state. The driver latch installs them once from SDN
+rules (see driver_collection_policy_latch_spec.spl); this spec installs them
+directly and clears them at the end of every example.
+## Compatibility and limitations
+Interpreter lane. The registry holds two parallel arrays and is reached through
+functions only, because a module that imports another module's array gets a
+private copy in self-hosted native builds. Selecting is not a promise about
+maps that already exist: see collection_site_alt_v1_spec.spl for what an open
+map keeps.
+## Verification guidance and troubleshooting
+If a site stays on its Dict although a config names it, ask the registry with
+`collection_site_token_v1(site)`: "" means the site is off, which is also the
+answer for a misspelled site id. If an install is refused, nothing was changed:
+the message names the first bad row, and the previous selection is still live.
+"""
+# Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# test/01_unit/compiler/data/collection_site_alt_v1_spec.spl ;
+# test/01_unit/compiler/driver/driver_collection_policy_latch_spec.spl
+# @req REQ-COLLSITE-01 REQ-COLLSITE-02 REQ-COLLSITE-03 REQ-COLLSITE-04
+# @manual_section: Config-selected collection sites
+
+use std.spec.*
+use compiler.common.data.collection_site_select_v1.{collection_site_token_valid_v1, collection_site_select_install_v1, collection_site_select_clear_v1, collection_site_selected_count_v1, collection_site_token_v1, COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS, COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS, COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS}
+
+val SITE = "ast://spec/site_a"
+val OTHER_SITE = "ast://spec/site_b"
+
+fn install_outcome(r: Result<i64, text>) -> text:
+    match r:
+        case Ok(n): "ok {n}"
+        case Err(e): e
+
+describe "which algorithms a site token may name":
+    it "accepts exactly linear, hash and ordered":
+        # @req REQ-COLLSITE-01
+        step("The three pinned algorithms are valid")
+        expect(collection_site_token_valid_v1("linear")).to_equal(true)
+        expect(collection_site_token_valid_v1("hash")).to_equal(true)
+        expect(collection_site_token_valid_v1("ordered")).to_equal(true)
+        step("`auto` is a policy word, not an algorithm; case and blanks are not forgiven")
+        expect(collection_site_token_valid_v1("auto")).to_equal(false)
+        expect(collection_site_token_valid_v1("Hash")).to_equal(false)
+        expect(collection_site_token_valid_v1("")).to_equal(false)
+
+describe "the off identity":
+    it "starts empty, answers an unknown site with an empty token and returns to empty on clear":
+        # @req REQ-COLLSITE-02
+        collection_site_select_clear_v1()
+        step("Nothing is selected after a clear and every site id answers an empty token")
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: a clear leaves no selection
+        expect(collection_site_token_v1(SITE)).to_equal("")
+        step("A selected registry answers only for the sites it holds")
+        expect(install_outcome(collection_site_select_install_v1([SITE], ["hash"]))).to_equal("ok 1")  # oracle: one site installed
+        expect(collection_site_token_v1(SITE)).to_equal("hash")
+        expect(collection_site_token_v1(OTHER_SITE)).to_equal("")
+        step("Clear is the off identity again")
+        collection_site_select_clear_v1()
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: clear empties the registry
+        expect(collection_site_token_v1(SITE)).to_equal("")
+
+    it "treats an empty install as the off identity too":
+        # @req REQ-COLLSITE-02
+        collection_site_select_clear_v1()
+        expect(install_outcome(collection_site_select_install_v1([SITE], ["linear"]))).to_equal("ok 1")  # oracle: one site installed
+        step("Installing no rows replaces the selection with nothing")
+        expect(install_outcome(collection_site_select_install_v1([], []))).to_equal("ok 0")  # oracle: zero sites installed
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: the earlier selection was replaced by none
+        collection_site_select_clear_v1()
+
+describe "installing a selection":
+    it "replaces the whole previous selection and counts the installed sites":
+        # @req REQ-COLLSITE-03
+        collection_site_select_clear_v1()
+        expect(install_outcome(collection_site_select_install_v1([SITE, OTHER_SITE], ["linear", "ordered"]))).to_equal("ok 2")  # oracle: two sites installed
+        expect(collection_site_selected_count_v1()).to_equal(2)  # oracle: two sites installed
+        expect(collection_site_token_v1(SITE)).to_equal("linear")
+        expect(collection_site_token_v1(OTHER_SITE)).to_equal("ordered")
+        step("A second install replaces, it does not merge: the first site is gone")
+        expect(install_outcome(collection_site_select_install_v1([OTHER_SITE], ["hash"]))).to_equal("ok 1")  # oracle: one site installed
+        expect(collection_site_selected_count_v1()).to_equal(1)  # oracle: the earlier two were replaced by one
+        expect(collection_site_token_v1(SITE)).to_equal("")
+        expect(collection_site_token_v1(OTHER_SITE)).to_equal("hash")
+        collection_site_select_clear_v1()
+
+    it "knows the three converted compiler sites by their exported ids":
+        # @req REQ-COLLSITE-03
+        collection_site_select_clear_v1()
+        val sites: [text] = [COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS, COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS, COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS]
+        expect(install_outcome(collection_site_select_install_v1(sites, ["linear", "hash", "ordered"]))).to_equal("ok 3")  # oracle: three sites installed
+        step("Each id answers its own token, so the ids are distinct")
+        expect(collection_site_token_v1(COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS)).to_equal("linear")
+        expect(collection_site_token_v1(COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS)).to_equal("hash")
+        expect(collection_site_token_v1(COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS)).to_equal("ordered")
+        collection_site_select_clear_v1()
+
+describe "an install is all-or-nothing":
+    it "keeps the previous selection when the lengths differ":
+        # @req REQ-COLLSITE-04
+        collection_site_select_clear_v1()
+        expect(install_outcome(collection_site_select_install_v1([SITE], ["linear"]))).to_equal("ok 1")  # oracle: one site installed
+        step("Two sites but one algorithm is refused and the earlier selection survives")
+        val mismatch =install_outcome(collection_site_select_install_v1([SITE, OTHER_SITE], ["hash"]))
+        expect(mismatch.contains("2 site(s) but 1 algorithm(s)")).to_equal(true)  # oracle: two sites, one algorithm were passed
+        expect(collection_site_token_v1(SITE)).to_equal("linear")
+        expect(collection_site_selected_count_v1()).to_equal(1)  # oracle: the single earlier selection survived
+        collection_site_select_clear_v1()
+
+    it "keeps the previous selection when an algorithm is unknown, naming the site":
+        # @req REQ-COLLSITE-04
+        collection_site_select_clear_v1()
+        expect(install_outcome(collection_site_select_install_v1([SITE], ["linear"]))).to_equal("ok 1")  # oracle: one site installed
+        step("The good first row is not installed when the second row is bad")
+        val unknown = install_outcome(collection_site_select_install_v1([OTHER_SITE, SITE], ["hash", "bogus"]))
+        expect(unknown.contains("collection site {SITE}: unknown algorithm 'bogus'")).to_equal(true)
+        expect(collection_site_token_v1(OTHER_SITE)).to_equal("")
+        expect(collection_site_token_v1(SITE)).to_equal("linear")
+        collection_site_select_clear_v1()
+
+    it "keeps the previous selection when a site appears twice":
+        # @req REQ-COLLSITE-04
+        collection_site_select_clear_v1()
+        expect(install_outcome(collection_site_select_install_v1([SITE], ["ordered"]))).to_equal("ok 1")  # oracle: one site installed
+        val twice = install_outcome(collection_site_select_install_v1([SITE, OTHER_SITE, SITE], ["hash", "hash", "linear"]))
+        expect(twice.contains("collection site {SITE} is selected twice")).to_equal(true)
+        step("The earlier selection is intact, the new rows are absent")
+        expect(collection_site_selected_count_v1()).to_equal(1)  # oracle: still the single ordered selection
+        expect(collection_site_token_v1(SITE)).to_equal("ordered")
+        expect(collection_site_token_v1(OTHER_SITE)).to_equal("")
+        collection_site_select_clear_v1()

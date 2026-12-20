@@ -1,0 +1,49 @@
+# Prevention spec for Bug: llm_caret_http_attempt_timeout (ARM64 native RtTuple unboxing)
+# Verifies http_v2_response_from_runtime preserves interpreter and native HTTP v2
+# tuple fields (no header-word 258 corruption or double-unboxing of status) and
+# http_request_v2_raw / http_request_raw_timeout fail closed with populated errors.
+# @tag:linux
+# @req REQ-LIB-HTTP-V2-TUPLE
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io.http_v2_tuple.{http_v2_response_from_runtime}
+use std.nogc_sync_mut.io.http_client_core.{http_request_v2_raw, http_request_raw_timeout}
+use std.nogc_sync_mut.platform.{host_os}
+
+describe "http_v2_response_from_runtime tuple boundary":
+    it "preserves status, reason, headers, body, and error without double-unboxing":
+        step("Pass a populated HTTP 200 v2 tuple through http_v2_response_from_runtime")
+        val body: [u8] = [104, 105]
+        val raw = (200, "OK", "Content-Type: text/plain", body, "")
+        val res = http_v2_response_from_runtime(raw)
+        expect(res.0).to_equal(200)
+        expect(res.1).to_equal("OK")
+        expect(res.2).to_equal("Content-Type: text/plain")
+        expect(res.3.len()).to_equal(2)
+        expect(res.4).to_equal("")
+
+    it "preserves negative timeout status -1 and timeout error message":
+        step("Pass an already-failed -1 v2 tuple through http_v2_response_from_runtime")
+        val empty_body: [u8] = []
+        val raw = (-1, "", "", empty_body, "HTTP request timed out")
+        val res = http_v2_response_from_runtime(raw)
+        expect(res.0).to_equal(-1)
+        expect(res.4).to_contain("timed out")
+
+    it "fails closed on negative timeout without dropping the error slot":
+        step("Call http_request_v2_raw and http_request_raw_timeout with timeout_ms=-1")
+        val v2 = http_request_v2_raw("POST", "http://127.0.0.1:9/negative", "", "", -1)
+        expect(v2.0).to_equal(-1)
+        expect(v2.4).to_equal("HTTP timeout cannot be negative")
+        val raw = http_request_raw_timeout("POST", "http://127.0.0.1:9/negative", "", "", -1)
+        expect(raw.0).to_equal(-1)
+        expect(raw.2).to_equal("HTTP timeout cannot be negative")
+
+    it "reports connection error in slot 4 on closed loopback port (Linux)":
+        if host_os() != "linux":
+            return
+        step("Connect to closed loopback port and assert status=-1 and non-empty error text")
+        val res = http_request_raw_timeout("POST", "http://127.0.0.1:1/closed", "", "", 100)
+        expect(res.0).to_equal(-1)
+        expect(res.2.len()).to_be_greater_than(0)

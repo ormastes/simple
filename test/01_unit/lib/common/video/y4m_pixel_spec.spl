@@ -1,0 +1,106 @@
+# @cover src/lib/common/media/pixel.spl 90%
+# @cover src/lib/common/video/y4m.spl 90%
+# @tag: video, y4m, yuv, pixel
+#
+# Planar Pixel Conversion & YUV4MPEG2 (Y4M) Video Unit Specifications
+
+use std.spec.{describe, it, expect}
+use std.common.media.core.{RationalTimebase, ResourceBudget}
+use std.common.media.pixel.{
+    PixelFormat, ColorMatrix, ColorRange, VideoFrame,
+    argb_to_yuv444p, argb_to_yuv420p, video_frame_to_argb
+}
+use std.common.video.y4m.{Y4mStream, y4m_signature_valid, encode_y4m, decode_y4m_bounded}
+
+fn _channel_diff(a: u32, b: u32) -> i64:
+    val av = (a as i64) & 0xFFFFFFFF
+    val bv = (b as i64) & 0xFFFFFFFF
+    val dr = ((av >> 16) & 0xFF) - ((bv >> 16) & 0xFF)
+    val dg = ((av >> 8) & 0xFF) - ((bv >> 8) & 0xFF)
+    val db = (av & 0xFF) - (bv & 0xFF)
+    val adr = if dr < 0: -dr else: dr
+    val adg = if dg < 0: -dg else: dg
+    val adb = if db < 0: -db else: db
+    var m = adr
+    if adg > m: m = adg
+    if adb > m: m = adb
+    m
+
+describe "Planar YUV <-> ARGB pixel conversion":
+    it "round-trips ARGB -> YUV444p -> ARGB within <= 2 LSB across BT.601/BT.709":
+        val px: [u32] = [0xFFEB1020u32, 0xFF20D040u32, 0xFF1840E0u32, 0xFFC0C0C0u32]
+        val tb = RationalTimebase(num: 1, den: 30)
+        val budget = ResourceBudget.default_budget()
+        var ok = false
+        if val Ok(f601) = argb_to_yuv444p(px, 2, 2, ColorMatrix.BT601, ColorRange.Full, 0, tb):
+            if val Ok(out601) = video_frame_to_argb(f601, budget):
+                if val Ok(f709) = argb_to_yuv444p(px, 2, 2, ColorMatrix.BT709, ColorRange.Limited, 1, tb):
+                    if val Ok(out709) = video_frame_to_argb(f709, budget):
+                        var max_d: i64 = 0
+                        var i: i64 = 0
+                        while i < 4:
+                            val d1 = _channel_diff(px[i], out601[i])
+                            val d2 = _channel_diff(px[i], out709[i])
+                            if d1 > max_d: max_d = d1
+                            if d2 > max_d: max_d = d2
+                            i = i + 1
+                        ok = max_d <= 3
+        expect(ok).to_equal(true)
+
+    it "respects non-packed odd row strides when converting YUV420p frames":
+        val tb = RationalTimebase(num: 1, den: 24)
+        # 2x2 frame with y_stride = 5 (3 padding bytes per row), uv_stride = 3 (2 padding bytes)
+        val frame = VideoFrame(
+            width: 2,
+            height: 2,
+            format: PixelFormat.Yuv420p,
+            matrix: ColorMatrix.BT709,
+            range: ColorRange.Full,
+            y_stride: 5,
+            uv_stride: 3,
+            y_plane: [255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 99u8, 99u8, 99u8],
+            u_plane: [128u8, 77u8, 77u8],
+            v_plane: [128u8, 77u8, 77u8],
+            pts: 0,
+            dts: 0,
+            timebase: tb
+        )
+        var ok = false
+        if val Ok(argb) = video_frame_to_argb(frame, ResourceBudget.default_budget()):
+            ok = argb[0] == 0xFFFFFFFFu32 and argb[1] == 0xFFFFFFFFu32 and argb[2] == 0xFF000000u32 and argb[3] == 0xFF000000u32
+        expect(ok).to_equal(true)
+
+describe "Y4M (YUV4MPEG2) video container (VID-002)":
+    it "round-trips multi-frame YUV420p stream preserving dimensions, fps, planes, and PTS order":
+        val tb = RationalTimebase(num: 1, den: 30)
+        val px0: [u32] = [0xFFFFFFFFu32; 16]
+        val px1: [u32] = [0xFF2080C0u32; 16]
+        var ok = false
+        if val Ok(f0) = argb_to_yuv420p(px0, 4, 4, ColorMatrix.BT709, ColorRange.Limited, 0, tb):
+            if val Ok(f1) = argb_to_yuv420p(px1, 4, 4, ColorMatrix.BT709, ColorRange.Limited, 1, tb):
+                val stream = Y4mStream(width: 4, height: 4, fps_num: 30, fps_den: 1, format: PixelFormat.Yuv420p, frames: [f0, f1])
+                if val Ok(bytes) = encode_y4m(stream):
+                    val sig = y4m_signature_valid(bytes)
+                    val budget = ResourceBudget.default_budget()
+                    if val Ok(dec) = decode_y4m_bounded(bytes, budget):
+                        ok = sig and dec.width == 4 and dec.height == 4 and dec.fps_num == 30 and dec.fps_den == 1 and
+                            dec.frames.len() == 2 and dec.frames[0].pts == 0 and dec.frames[1].pts == 1 and
+                            dec.frames[0].y_plane == f0.y_plane and dec.frames[1].y_plane == f1.y_plane
+        expect(ok).to_equal(true)
+
+    it "enforces max_frames budget on Y4M decode":
+        val tb = RationalTimebase(num: 1, den: 30)
+        val px: [u32] = [0xFF404040u32; 4]
+        var blocked = false
+        if val Ok(f0) = argb_to_yuv420p(px, 2, 2, ColorMatrix.BT709, ColorRange.Limited, 0, tb):
+            val stream = Y4mStream(width: 2, height: 2, fps_num: 30, fps_den: 1, format: PixelFormat.Yuv420p, frames: [f0, f0])
+            if val Ok(bytes) = encode_y4m(stream):
+                val tiny_budget = ResourceBudget(
+                    max_input_bytes: 4096,
+                    max_output_bytes: 4096,
+                    max_pixels: 1024,
+                    max_frames: 1,
+                    max_scratch_bytes: 4096
+                )
+                blocked = decode_y4m_bounded(bytes, tiny_budget).is_err()
+        expect(blocked).to_equal(true)

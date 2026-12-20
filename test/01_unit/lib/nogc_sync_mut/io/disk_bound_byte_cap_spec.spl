@@ -1,0 +1,59 @@
+"""Unit coverage for human-readable byte-cap suffix parsing and overflow protection."""
+
+use std.spec.*
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_parse_byte_cap_v1, disk_bound_cap_bytes}
+use std.io_runtime.{env_set}
+
+describe "disk_bound_parse_byte_cap_v1":
+    it "parses plain integer byte counts unchanged":
+        expect(disk_bound_parse_byte_cap_v1("0")).to_equal(0)
+        expect(disk_bound_parse_byte_cap_v1("1024")).to_equal(1024)
+        expect(disk_bound_parse_byte_cap_v1("  268435456  ")).to_equal(268435456)
+        expect(disk_bound_parse_byte_cap_v1("1024B")).to_equal(1024)
+        expect(disk_bound_parse_byte_cap_v1("1024b")).to_equal(1024)
+
+    it "parses K/M/G/T binary unit suffixes case-insensitively":
+        expect(disk_bound_parse_byte_cap_v1("1K")).to_equal(1024)
+        expect(disk_bound_parse_byte_cap_v1("1k")).to_equal(1024)
+        expect(disk_bound_parse_byte_cap_v1("4KB")).to_equal(4096)
+        expect(disk_bound_parse_byte_cap_v1("4KiB")).to_equal(4096)
+        expect(disk_bound_parse_byte_cap_v1("512M")).to_equal(536870912)
+        expect(disk_bound_parse_byte_cap_v1("512mb")).to_equal(536870912)
+        expect(disk_bound_parse_byte_cap_v1("512MiB")).to_equal(536870912)
+        expect(disk_bound_parse_byte_cap_v1("200G")).to_equal(214748364800)
+        expect(disk_bound_parse_byte_cap_v1("200gb")).to_equal(214748364800)
+        expect(disk_bound_parse_byte_cap_v1("200GiB")).to_equal(214748364800)
+        expect(disk_bound_parse_byte_cap_v1("2T")).to_equal(2199023255552)
+        expect(disk_bound_parse_byte_cap_v1("2tb")).to_equal(2199023255552)
+        expect(disk_bound_parse_byte_cap_v1("2TiB")).to_equal(2199023255552)
+
+    it "fails closed on empty, negative, malformed, unknown-suffix, or overflowing inputs":
+        expect(disk_bound_parse_byte_cap_v1("")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("   ")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("-1024")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("+1024")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("G")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("200X")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("200GBB")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("200.5G")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("200G1")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("9223372036854775808")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("99999999T")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("8388608T")).to_equal(-1)
+        expect(disk_bound_parse_byte_cap_v1("9223372036854775807")).to_equal(9223372036854775807)
+
+    it "applies suffix parsing and safe fallback inside disk_bound_cap_bytes":
+        val env_key = "SIMPLE_DISK_BOUND_BYTE_CAP_SPEC_TEST"
+        val _c0 = env_set(env_key, "")
+        expect(disk_bound_cap_bytes(env_key, 77)).to_equal(77)
+        val _c1 = env_set(env_key, "200G")
+        expect(disk_bound_cap_bytes(env_key, 77)).to_equal(214748364800)
+        val _c2 = env_set(env_key, "512M")
+        expect(disk_bound_cap_bytes(env_key, 77)).to_equal(536870912)
+        val _c3 = env_set(env_key, "1024")
+        expect(disk_bound_cap_bytes(env_key, 77)).to_equal(1024)
+        val _c4 = env_set(env_key, "200INVALID")
+        expect(disk_bound_cap_bytes(env_key, 77)).to_equal(77)
+        val _c5 = env_set(env_key, "99999999T")
+        expect(disk_bound_cap_bytes(env_key, 77)).to_equal(77)
+        val _c6 = env_set(env_key, "")

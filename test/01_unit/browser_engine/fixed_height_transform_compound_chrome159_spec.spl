@@ -1,0 +1,126 @@
+"""
+## Purpose and audience
+Purpose: two P3 layout follow-ups pinned to Chrome 159 at device scale 1
+and 4 (the nbsp-only line case lives in nbsp_only_line_height_chrome159_spec.spl):
+F1 `height:%` / `width:%` of a fixed box inside an abs box
+inside a transformed box whose own height is auto (in-flow content) or `%`
+resolve against that transformed box; S/R a `scale` / `rotate` (property or
+`transform`) declared in a class rule and again inline applies once, and an
+inline width keeps the class rule's scale / rotation.
+Audience: layout_engine
+(`fixed_cb_padding_box`, post-layout fixed placement) and decl_apply (scale /
+rotate size fold).
+
+Chrome oracle: chrome-headless-shell 159 (chromium_headless_shell-1255)
+aarch64, `--disable-gpu --hide-scrollbars --window-size=400,300`, screenshots
+at device scale 1 and 4, measured 2026-11-29: device bounding box and pixel
+count of #aa0000. Scale pages use `transform-origin:0 0` and rotate pages
+`transform-origin:10px 10px` (a 60x20 box turns onto its own top-left
+corner), the origins the layout-time size fold reproduces.
+
+| page | region | Chrome CSS bbox |
+|------|--------|-----------------|
+| F1 | halves | 10..19 10..69, 330..359 70..129 |
+| S2 | whole: class `scale:2`, inline `scale:3` | 100..219 100..219 |
+| S3 | whole: class `scale(2)`, inline `scale(3)` | 100..219 100..219 |
+| S4 | whole: class `scale(2)`, inline `width:50px` | 100..199 100..179 |
+| R2 | whole: class and inline `rotate(90deg)` | 100..119 100..159 |
+| R3 | whole: class `rotate:90deg`, inline `width:80px` | 100..119 100..179 |
+"""
+
+"""
+Traceability: REQ-WEB-001 — fixed boxes in transformed containing blocks and transform cascade match Chrome 159.
+"""
+# @tag: unit, browser_engine, device_scale, layout, paint, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_decl_apply.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 300
+
+val F1: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"margin-left:10px;margin-top:10px;width:200px;transform:translateX(0)\"><div style=\"height:120px\"></div><div style=\"position:absolute;left:20px;top:20px;width:100px;height:60px\"><div style=\"position:fixed;left:0;top:0;width:10px;height:50%;background:#aa0000\"></div></div></div><div style=\"position:absolute;left:200px;top:0;width:200px;height:240px\"><div style=\"position:absolute;left:10px;top:10px;width:150px;height:50%;transform:translateX(0)\"><div style=\"position:absolute;left:20px;top:20px;width:100px;height:60px\"><div style=\"position:fixed;right:0;bottom:0;width:20%;height:50%;background:#aa0000\"></div></div></div></div></body></html>"
+val F3: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"margin-left:10px;margin-top:10px;width:200px;transform:translateX(0)\"><div style=\"height:120px\"></div><div style=\"position:absolute;left:20px;top:20px;width:100px;height:60px\"><div style=\"position:fixed;left:0;top:0;width:10px;height:50%\"><div style=\"height:100%;background:#aa0000\"></div></div></div></div><div style=\"position:absolute;left:200px;top:0;width:200px;height:240px\"><div style=\"position:absolute;left:10px;top:10px;width:150px;height:50%;transform:translateX(0)\"><div style=\"position:absolute;left:20px;top:20px;width:100px;height:60px\"><div style=\"position:fixed;right:0;bottom:0;width:20%;height:50%\"><div style=\"height:100%;background:#aa0000\"></div></div></div></div></div></body></html>"
+val S2: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.s{{width:40px;height:40px;background:#aa0000;transform-origin:0 0;scale:2}}</style></head><body><div class=\"s\" style=\"margin-left:100px;margin-top:100px;scale:3\"></div></body></html>"
+val S3: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.s{{width:40px;height:40px;background:#aa0000;transform-origin:0 0;transform:scale(2)}}</style></head><body><div class=\"s\" style=\"margin-left:100px;margin-top:100px;transform:scale(3)\"></div></body></html>"
+val S4: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.s{{width:40px;height:40px;background:#aa0000;transform-origin:0 0;transform:scale(2)}}</style></head><body><div class=\"s\" style=\"margin-left:100px;margin-top:100px;width:50px\"></div></body></html>"
+val R2: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.r{{width:60px;height:20px;background:#aa0000;transform-origin:10px 10px;transform:rotate(90deg)}}</style></head><body><div class=\"r\" style=\"margin-left:100px;margin-top:100px;transform:rotate(90deg)\"></div></body></html>"
+val R3: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.r{{width:60px;height:20px;background:#aa0000;transform-origin:10px 10px;rotate:90deg}}</style></head><body><div class=\"r\" style=\"margin-left:100px;margin-top:100px;width:80px\"></div></body></html>"
+
+fn _render(page: text, k: i32) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, CSS_W, CSS_H, k, "cpu_simd")
+
+# "x0..x1 y0..y1 n=<count>" device bounding box of #aa0000 in a CSS rect.
+fn _bbox_in(px: [u32], k: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> text:
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var n = 0
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if (px[y * w + x] & 0xFFFFFFu32) == 0xAA0000u32:
+                n = n + 1
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f} n={n}"
+
+fn _whole(page: text, k: i32) -> text:
+    _bbox_in(_render(page, k), k, 0, 0, CSS_W, CSS_H)
+
+fn _halves(page: text, k: i32) -> text:
+    val px = _render(page, k)
+    val l = _bbox_in(px, k, 0, 0, 200, CSS_H)
+    val r = _bbox_in(px, k, 200, 0, CSS_W, CSS_H)
+    "{l} | {r}"
+
+describe "A fixed box sizes against an auto / % height transformed containing block (Chrome 159)":
+    """
+    `height:%` of a fixed box nested in an abs box resolves against the transformed box.
+    """
+    it "AC-1: F1 auto-height and %-height transformed boxes, k=1":
+        expect(_halves(F1, 1)).to_equal("10..19 10..69 n=600 | 330..359 70..129 n=1800")
+    it "AC-2: F1 auto-height and %-height transformed boxes, k=4":
+        expect(_halves(F1, 4)).to_equal("40..79 40..279 n=9600 | 1320..1439 280..519 n=28800")
+    it "AC-13: F3 child height:100% of a % height fixed box, left box, k=1":
+        expect(_bbox_in(_render(F3, 1), 1, 0, 0, 200, CSS_H)).to_equal("10..19 10..69 n=600")
+    it "AC-14: F3 child height:100% of a % height fixed box, left box, k=4":
+        expect(_bbox_in(_render(F3, 4), 4, 0, 0, 200, CSS_H)).to_equal("40..79 40..279 n=9600")
+
+describe "scale / rotate across class and inline declarations apply once (Chrome 159)":
+    """
+    The last declared scale / rotate wins, and an inline width keeps the class scale / rotation.
+    """
+    it "AC-3: S2 class scale:2, inline scale:3, k=1":
+        expect(_whole(S2, 1)).to_equal("100..219 100..219 n=14400")
+    it "AC-4: S2 class scale:2, inline scale:3, k=4":
+        expect(_whole(S2, 4)).to_equal("400..879 400..879 n=230400")
+    it "AC-5: S3 class transform:scale(2), inline scale(3), k=1":
+        expect(_whole(S3, 1)).to_equal("100..219 100..219 n=14400")
+    it "AC-6: S3 class transform:scale(2), inline scale(3), k=4":
+        expect(_whole(S3, 4)).to_equal("400..879 400..879 n=230400")
+    it "AC-7: S4 class transform:scale(2), inline width:50px, k=1":
+        expect(_whole(S4, 1)).to_equal("100..199 100..179 n=8000")
+    it "AC-8: S4 class transform:scale(2), inline width:50px, k=4":
+        expect(_whole(S4, 4)).to_equal("400..799 400..719 n=128000")
+    it "AC-9: R2 class and inline rotate(90deg), k=1":
+        expect(_whole(R2, 1)).to_equal("100..119 100..159 n=1200")
+    it "AC-10: R2 class and inline rotate(90deg), k=4":
+        expect(_whole(R2, 4)).to_equal("400..479 400..639 n=19200")
+    it "AC-11: R3 class rotate:90deg, inline width:80px, k=1":
+        expect(_whole(R3, 1)).to_equal("100..119 100..179 n=1600")
+    it "AC-12: R3 class rotate:90deg, inline width:80px, k=4":
+        expect(_whole(R3, 4)).to_equal("400..479 400..719 n=25600")

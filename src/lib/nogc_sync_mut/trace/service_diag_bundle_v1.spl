@@ -1,0 +1,387 @@
+# Redacted Service Diagnostic Bundle & Spy-On/Off Parity Contract (SDN-first)
+#
+# Implements Gate 4 production-readiness diagnostics for long-running services:
+#   - Redacts credentials, tokens, URL userinfo, and host user home prefixes
+#     while preserving build IDs, runtime family, repo-relative paths, spans,
+#     and actionable error codes.
+#   - Captures bounded resource snapshots (RSS, open FDs, live allocations,
+#     threads, fibers, worker exits, queue depth/capacity).
+#   - Compares matched Spy-off vs. Spy-on service diagnostic bundles fail-closed.
+
+pub val SERVICE_DIAG_BUNDLE_SCHEMA_V1 = "simple-service-diag-bundle/1"
+pub val SERVICE_SPY_COMPARE_SCHEMA_V1 = "simple-service-spy-compare/1"
+
+pub struct ServiceResourceSnapshotV1:
+    rss_kib: i64
+    open_fds: i64
+    live_allocations: i64
+    active_threads: i64
+    active_fibers: i64
+    worker_exits: i64
+    queue_depth: i64
+    queue_capacity: i64
+
+pub struct ServiceDiagBundleV1:
+    schema: text
+    build_id: text
+    runtime_family: text
+    target_triple: text
+    spy_enabled: bool
+    status: text
+    requests_completed: i64
+    result_checksum: i64
+    resources: ServiceResourceSnapshotV1
+    redacted_trace_lines: [text]
+    redacted_notes: [text]
+
+pub struct ServiceSpyComparisonV1:
+    schema: text
+    matched: bool
+    build_id: text
+    runtime_family: text
+    target_triple: text
+    requests_completed: i64
+    result_checksum: i64
+    rss_delta_kib: i64
+    alloc_delta: i64
+    mismatch_reason: text
+
+fn _is_ident_char(ch: text) -> bool:
+    if ch.len() != 1:
+        return false
+    val c = ch.lower()
+    (c >= "a" and c <= "z") or (c >= "0" and c <= "9") or c == "_" or c == "-"
+
+fn _is_whitespace(ch: text) -> bool:
+    ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
+
+fn _is_token_terminator(ch: text) -> bool:
+    _is_whitespace(ch) or ch == "&" or ch == ";" or ch == "," or
+        ch == ")" or ch == "]" or ch == "}" or ch == "\"" or ch == "'"
+
+fn _is_sensitive_key(raw_key: text) -> bool:
+    val k = raw_key.trim().lower().replace("\"", "").replace("'", "")
+    k == "token" or k == "access_token" or k == "refresh_token" or
+        k == "api_key" or k == "apikey" or k == "secret" or
+        k == "client_secret" or k == "password" or k == "passwd" or
+        k == "pwd" or k == "authorization" or k == "private_key" or
+        k == "session_id" or k == "cookie"
+
+fn _redact_url_userinfo(input: text) -> text:
+    var out = ""
+    var pos = 0
+    val n = input.len()
+    while pos < n:
+        val rel = input[pos:].find("://")
+        if rel < 0:
+            out = out + input[pos:]
+            return out
+        val scheme_end = pos + rel + 3
+        out = out + input[pos:scheme_end]
+        var scan = scheme_end
+        var at_idx = -1
+        while scan < n:
+            val ch = input[scan:scan + 1]
+            if ch == "@":
+                at_idx = scan
+                scan = scan + 1
+            elif ch == "/" or ch == "?" or ch == "#" or _is_whitespace(ch) or ch == "\"" or ch == "'":
+                break
+            else:
+                scan = scan + 1
+        if at_idx >= scheme_end:
+            out = out + "[REDACTED]@"
+            pos = at_idx + 1
+        else:
+            pos = scheme_end
+    out
+
+fn _consume_quoted_or_token_end(input: text, start: i64) -> i64:
+    val n = input.len()
+    if start >= n:
+        return n
+    val first = input[start:start + 1]
+    if first == "\"" or first == "'":
+        var i = start + 1
+        while i < n:
+            val ch = input[i:i + 1]
+            if ch == "\\":
+                i = i + 2
+            elif ch == first:
+                return i + 1
+            elif ch == "\n" or ch == "\r":
+                return i
+            else:
+                i = i + 1
+        return n
+    var j = start
+    while j < n:
+        val ch = input[j:j + 1]
+        if _is_token_terminator(ch):
+            return j
+        j = j + 1
+    n
+
+fn _match_auth_scheme_len(input: text, idx: i64) -> i64:
+    val n = input.len()
+    if idx > 0 and _is_ident_char(input[idx - 1:idx]):
+        return 0
+    if idx + 7 <= n and input[idx:idx + 6].lower() == "bearer":
+        val after = input[idx + 6:idx + 7]
+        if after == " " or after == "\t":
+            return 6
+    if idx + 6 <= n and input[idx:idx + 5].lower() == "basic":
+        val after = input[idx + 5:idx + 6]
+        if after == " " or after == "\t":
+            return 5
+    0
+
+fn _redact_auth_schemes(input: text) -> text:
+    var out = ""
+    var i = 0
+    val n = input.len()
+    while i < n:
+        val scheme_len = _match_auth_scheme_len(input, i)
+        if scheme_len > 0:
+            out = out + input[i:i + scheme_len]
+            var ws = i + scheme_len
+            while ws < n and (input[ws:ws + 1] == " " or input[ws:ws + 1] == "\t"):
+                out = out + input[ws:ws + 1]
+                ws = ws + 1
+            val end_idx = _consume_quoted_or_token_end(input, ws)
+            if end_idx > ws:
+                out = out + "[REDACTED]"
+                i = end_idx
+            else:
+                i = ws
+        else:
+            out = out + input[i:i + 1]
+            i = i + 1
+    out
+
+fn _extract_preceding_key(input: text, delim_idx: i64) -> text:
+    var j = delim_idx - 1
+    while j >= 0 and (input[j:j + 1] == " " or input[j:j + 1] == "\t"):
+        j = j - 1
+    if j >= 0 and (input[j:j + 1] == "\"" or input[j:j + 1] == "'"):
+        val quote = input[j:j + 1]
+        var k = j - 1
+        while k >= 0 and _is_ident_char(input[k:k + 1]):
+            k = k - 1
+        if k >= 0 and input[k:k + 1] == quote:
+            return input[k + 1:j]
+        return ""
+    var start = j + 1
+    while start > 0 and _is_ident_char(input[start - 1:start]):
+        start = start - 1
+    if start <= j:
+        return input[start:j + 1]
+    ""
+
+fn _redact_sensitive_kv(input: text) -> text:
+    var out = ""
+    var i = 0
+    val n = input.len()
+    while i < n:
+        val ch = input[i:i + 1]
+        if ch == "=" or ch == ":":
+            val key = _extract_preceding_key(input, i)
+            if _is_sensitive_key(key):
+                out = out + ch
+                var val_start = i + 1
+                while val_start < n and (input[val_start:val_start + 1] == " " or input[val_start:val_start + 1] == "\t"):
+                    out = out + input[val_start:val_start + 1]
+                    val_start = val_start + 1
+                val val_end = _consume_quoted_or_token_end(input, val_start)
+                if val_end > val_start:
+                    out = out + "[REDACTED]"
+                    i = val_end
+                else:
+                    i = val_start
+            else:
+                out = out + ch
+                i = i + 1
+        else:
+            out = out + ch
+            i = i + 1
+    out
+
+fn _redact_home_paths(input: text) -> text:
+    var out = ""
+    var i = 0
+    val n = input.len()
+    while i < n:
+        if i + 6 <= n and (input[i:i + 6] == "/home/" or (i + 7 <= n and input[i:i + 7] == "/Users/")):
+            val prefix_len = if input[i:i + 6] == "/home/": 6 else: 7
+            var seg = i + prefix_len
+            while seg < n and input[seg:seg + 1] != "/" and not _is_whitespace(input[seg:seg + 1]) and input[seg:seg + 1] != "\"" and input[seg:seg + 1] != "'":
+                seg = seg + 1
+            if seg > i + prefix_len and seg < n and input[seg:seg + 1] == "/":
+                out = out + "<home>/"
+                i = seg + 1
+                continue
+        if i + 9 <= n and input[i + 1:i + 9].lower() == ":\\users\\":
+            val drive = input[i:i + 1].lower()
+            if drive >= "a" and drive <= "z":
+                var seg = i + 9
+                while seg < n and input[seg:seg + 1] != "\\" and input[seg:seg + 1] != "/" and not _is_whitespace(input[seg:seg + 1]) and input[seg:seg + 1] != "\"" and input[seg:seg + 1] != "'":
+                    seg = seg + 1
+                if seg > i + 9 and seg < n and input[seg:seg + 1] == "\\":
+                    out = out + "<home>\\"
+                    i = seg + 1
+                    continue
+        out = out + input[i:i + 1]
+        i = i + 1
+    out
+
+pub fn redact_service_diagnostic_text_v1(raw: text) -> text:
+    val step1 = _redact_url_userinfo(raw)
+    val step2 = _redact_auth_schemes(step1)
+    val step3 = _redact_sensitive_kv(step2)
+    _redact_home_paths(step3)
+
+pub fn build_service_diag_bundle_v1(
+    build_id: text,
+    runtime_family: text,
+    target_triple: text,
+    spy_enabled: bool,
+    status: text,
+    requests_completed: i64,
+    result_checksum: i64,
+    resources: ServiceResourceSnapshotV1,
+    trace_lines: [text],
+    notes: [text]
+) -> ServiceDiagBundleV1:
+    var redacted_traces: [text] = []
+    for line in trace_lines:
+        redacted_traces.push(redact_service_diagnostic_text_v1(line))
+    var redacted_notes: [text] = []
+    for note in notes:
+        redacted_notes.push(redact_service_diagnostic_text_v1(note))
+    ServiceDiagBundleV1(
+        schema: SERVICE_DIAG_BUNDLE_SCHEMA_V1,
+        build_id: build_id,
+        runtime_family: runtime_family,
+        target_triple: target_triple,
+        spy_enabled: spy_enabled,
+        status: redact_service_diagnostic_text_v1(status),
+        requests_completed: requests_completed,
+        result_checksum: result_checksum,
+        resources: resources,
+        redacted_trace_lines: redacted_traces,
+        redacted_notes: redacted_notes
+    )
+
+fn _sdn_quote(value: text) -> text:
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\r", " ")
+    out = out.replace("\n", " ")
+    "\"" + out + "\""
+
+fn _append_sdn_list(lines: [text], key: text, items: [text]) -> [text]:
+    var out = lines
+    if items.len() == 0:
+        out.push("  " + key + ": []")
+        return out
+    out.push("  " + key + ":")
+    for item in items:
+        out.push("    - " + _sdn_quote(item))
+    out
+
+pub fn format_service_diag_bundle_sdn_v1(bundle: ServiceDiagBundleV1) -> text:
+    val spy_str = if bundle.spy_enabled: "true" else: "false"
+    var lines: [text] = [
+        "# Redacted service diagnostic bundle (SDN)",
+        "service_diag_bundle:",
+        "  schema: " + _sdn_quote(bundle.schema),
+        "  build_id: " + _sdn_quote(bundle.build_id),
+        "  runtime_family: " + _sdn_quote(bundle.runtime_family),
+        "  target_triple: " + _sdn_quote(bundle.target_triple),
+        "  spy_enabled: " + spy_str,
+        "  status: " + _sdn_quote(bundle.status),
+        "  requests_completed: " + str(bundle.requests_completed),
+        "  result_checksum: " + str(bundle.result_checksum),
+        "  resources:",
+        "    rss_kib: " + str(bundle.resources.rss_kib),
+        "    open_fds: " + str(bundle.resources.open_fds),
+        "    live_allocations: " + str(bundle.resources.live_allocations),
+        "    active_threads: " + str(bundle.resources.active_threads),
+        "    active_fibers: " + str(bundle.resources.active_fibers),
+        "    worker_exits: " + str(bundle.resources.worker_exits),
+        "    queue_depth: " + str(bundle.resources.queue_depth),
+        "    queue_capacity: " + str(bundle.resources.queue_capacity)
+    ]
+    lines = _append_sdn_list(lines, "redacted_trace_lines", bundle.redacted_trace_lines)
+    lines = _append_sdn_list(lines, "redacted_notes", bundle.redacted_notes)
+    lines.join("\n") + "\n"
+
+fn _mismatch_comparison(
+    spy_off: ServiceDiagBundleV1,
+    reason: text
+) -> ServiceSpyComparisonV1:
+    ServiceSpyComparisonV1(
+        schema: SERVICE_SPY_COMPARE_SCHEMA_V1,
+        matched: false,
+        build_id: spy_off.build_id,
+        runtime_family: spy_off.runtime_family,
+        target_triple: spy_off.target_triple,
+        requests_completed: spy_off.requests_completed,
+        result_checksum: spy_off.result_checksum,
+        rss_delta_kib: 0,
+        alloc_delta: 0,
+        mismatch_reason: reason
+    )
+
+pub fn compare_spy_on_off_v1(
+    spy_off: ServiceDiagBundleV1,
+    spy_on: ServiceDiagBundleV1
+) -> ServiceSpyComparisonV1:
+    if spy_off.spy_enabled != false:
+        return _mismatch_comparison(spy_off, "expected spy_off bundle with spy_enabled=false")
+    if spy_on.spy_enabled != true:
+        return _mismatch_comparison(spy_off, "expected spy_on bundle with spy_enabled=true")
+    if spy_off.build_id == "" or spy_off.build_id != spy_on.build_id:
+        return _mismatch_comparison(spy_off, "build_id mismatch between spy-off and spy-on bundles")
+    if spy_off.runtime_family != spy_on.runtime_family:
+        return _mismatch_comparison(spy_off, "runtime_family mismatch between spy-off and spy-on bundles")
+    if spy_off.target_triple != spy_on.target_triple:
+        return _mismatch_comparison(spy_off, "target_triple mismatch between spy-off and spy-on bundles")
+    if spy_off.requests_completed != spy_on.requests_completed or spy_off.result_checksum != spy_on.result_checksum:
+        return _mismatch_comparison(spy_off, "functional result mismatch between spy-off and spy-on runs")
+    ServiceSpyComparisonV1(
+        schema: SERVICE_SPY_COMPARE_SCHEMA_V1,
+        matched: true,
+        build_id: spy_off.build_id,
+        runtime_family: spy_off.runtime_family,
+        target_triple: spy_off.target_triple,
+        requests_completed: spy_off.requests_completed,
+        result_checksum: spy_off.result_checksum,
+        rss_delta_kib: spy_on.resources.rss_kib - spy_off.resources.rss_kib,
+        alloc_delta: spy_on.resources.live_allocations - spy_off.resources.live_allocations,
+        mismatch_reason: ""
+    )
+
+pub fn format_spy_comparison_sdn_v1(cmp: ServiceSpyComparisonV1) -> text:
+    val matched_str = if cmp.matched: "true" else: "false"
+    var lines: [text] = [
+        "# Matched Spy-off vs. Spy-on comparison (SDN)",
+        "service_spy_comparison:",
+        "  schema: " + _sdn_quote(cmp.schema),
+        "  matched: " + matched_str,
+        "  build_id: " + _sdn_quote(cmp.build_id),
+        "  runtime_family: " + _sdn_quote(cmp.runtime_family),
+        "  target_triple: " + _sdn_quote(cmp.target_triple),
+        "  requests_completed: " + str(cmp.requests_completed),
+        "  result_checksum: " + str(cmp.result_checksum),
+        "  rss_delta_kib: " + str(cmp.rss_delta_kib),
+        "  alloc_delta: " + str(cmp.alloc_delta),
+        "  mismatch_reason: " + _sdn_quote(cmp.mismatch_reason)
+    ]
+    lines.join("\n") + "\n"
+
+export SERVICE_DIAG_BUNDLE_SCHEMA_V1, SERVICE_SPY_COMPARE_SCHEMA_V1
+export ServiceResourceSnapshotV1, ServiceDiagBundleV1, ServiceSpyComparisonV1
+export redact_service_diagnostic_text_v1
+export build_service_diag_bundle_v1, format_service_diag_bundle_sdn_v1
+export compare_spy_on_off_v1, format_spy_comparison_sdn_v1

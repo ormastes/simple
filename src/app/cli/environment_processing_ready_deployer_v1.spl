@@ -1,0 +1,274 @@
+"""Serialized deployer of measured processing publications for one scoped SOSIX ready owner."""
+
+use app.cli.environment_processing_deployment_v1.{AppIssuedStaticProcessingV1, app_issue_static_processing_files_v1}
+use app.cli.environment_processing_activation_v1.{app_stage_signed_processing_cpu_lease_v1,
+    app_issue_static_processing_cuda_signed_tile_generation_v1, app_stage_signed_processing_cuda_tile_lease_v1,
+    AppSignedCudaTileActivationV1}
+use compiler.driver.environment_composite_publication_owner_v1.{EnvironmentCompositePublicationOwnerV1,
+    EnvironmentCompositePublicationOwnerTokenV1, EnvironmentCompositePublicationOwnerErrorV1, environment_processing_cpu_publication_project_v1,
+    environment_composite_publication_owner_project_v1, environment_processing_vulkan_strict_signed_publication_project_v1,
+    environment_processing_stage_selected_vulkan_verification_v1, environment_processing_promote_verified_vulkan_strict_v1,
+    environment_processing_cpu_signed_publication_project_v1, environment_composite_publication_owner_release_v1,
+    environment_processing_cuda_signed_tile_publication_project_v1}
+use compiler.driver.host_environment_snapshot_v1.{CompilerHostEnvironmentSnapshotV1, CompilerHostSelectedVulkanSnapshotV1}
+use compiler.driver.host_environment_cuda_snapshot_v1.{CompilerHostSelectedCudaErrorV1}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingTicket}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use compiler.driver.environment_variant_composite_publication_v1.{environment_composite_publication_stage_session_v1}
+use compiler.common.structural_contracts.environment_variant_catalog_policy_bridge_v1.{environment_digest_key_v1}
+use std.gc_async_mut.processing.activation_owner_v1.{ProcessingActivationOwnerV1, ProcessingReadyDeployerClaimV1,
+    ProcessingVulkanActivationStageV1}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, ProcessingReadyControlV1, processing_ready_activated_v1}
+use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.{BindingRuntimeSessionV1, BINDING_RUNTIME_OK_V1, binding_runtime_rollback_staged_plan_v1}
+use std.nogc_sync_mut.composition.provider_generation.{provider_generation_retire_static_processing_v1, provider_generation_sweep_v1}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1}
+use std.nogc_sync_mut.cuda.buffer_probe_v1.{CudaProcessingBufferProbeV1}
+
+class _IssuedProcessingDeploymentV1:
+    token: EnvironmentCompositePublicationOwnerTokenV1
+    handle: u64
+    generation: u64
+    profile: ProcessingBackendProfile
+    plan: text
+    var retired: bool
+
+enum _DeploymentActivationInputV1:
+    CpuOnly
+    SelectedVulkan(host: CompilerHostEnvironmentSnapshotV1, retained: CompilerHostSelectedVulkanSnapshotV1)
+    SignedCudaTile(binding: AppSignedCudaTileActivationV1)
+
+pub class AppProcessingReadyDeployerV1:
+    owner: ProcessingActivationOwnerV1
+    publications: EnvironmentCompositePublicationOwnerV1
+    control: ProcessingReadyControlV1
+    claim: ProcessingReadyDeployerClaimV1
+    var pending: _IssuedProcessingDeploymentV1?
+    var current: _IssuedProcessingDeploymentV1?
+    var departing: _IssuedProcessingDeploymentV1?
+    var lease: BindingRuntimeSessionV1?
+    var pending_cuda_probe: CudaProcessingBufferProbeV1?
+    # @allow(primitive_api) Tracks whether the owner still holds a standby activation slot.
+    var standby_open: bool
+    # @allow(primitive_api) Records that shutdown has started and new preparation must be refused.
+    var closing: bool
+
+    pub static fn start(owner: ProcessingActivationOwnerV1, publications: EnvironmentCompositePublicationOwnerV1) -> Result<AppProcessingReadyDeployerV1, text>:
+        if owner.ready_deployer_is_claimed_v1() or owner.submissions_closed or owner.verifying_vulkan.is_some() or owner.recovered_unknown.is_some():
+            return Err("processing-deployer-requires-fresh-owner")
+        if owner.active.is_some() or owner.standby.is_some() or owner.departing.is_some() or owner.runtime.has_active_plan or owner.runtime.staged.is_some():
+            return Err("processing-deployer-requires-fresh-owner")
+        val control = processing_ready_activated_v1(owner)?
+        # Serialized startup commits the lifetime claim after control allocation succeeds.
+        val claim = owner.claim_ready_deployer_v1()?
+        Ok(AppProcessingReadyDeployerV1(owner: owner, publications: publications, control: control, claim: claim,
+            pending: None, current: None, departing: None, lease: None, pending_cuda_probe: None,
+            standby_open: false, closing: false))
+
+    # Transfers the catalog token only on success. The deployer keeps at most
+    # one newly issued generation even if activation has to be retried.
+    # @allow(primitive_api) Takes a native provider handle and reports whether preparation acquired standby.
+    pub me prepare(token: EnvironmentCompositePublicationOwnerTokenV1, handle: u64, target: text,
+            roots: [SffiAdmissionTrustRootV1], evidence_path: text, signature_path: text) -> Result<bool, text>:
+        if self.closing or self.pending.is_some(): return Err("processing-deployer-unavailable")
+        if environment_processing_cpu_publication_project_v1(self.publications, token).is_err():
+            return Err("processing-live-policy-unadmitted")
+        self.prepare_signed(token, handle, target, roots, evidence_path, signature_path)
+
+    # @allow(primitive_api) Retains the native generation handle and reports whether signed preparation completed.
+    pub me prepare_signed(token: EnvironmentCompositePublicationOwnerTokenV1, handle: u64, target: text,
+            roots: [SffiAdmissionTrustRootV1], evidence_path: text, signature_path: text) -> Result<bool, text>:
+        if self.closing or self.pending.is_some(): return Err("processing-deployer-unavailable")
+        val publication = match environment_composite_publication_owner_project_v1(self.publications, token):
+            case Ok(value): value
+            case Err(_): return Err("processing-live-policy-unadmitted")
+        val plan = environment_digest_key_v1(publication.admission.plan.plan_digest)
+        val saved = EnvironmentCompositePublicationOwnerTokenV1(token_id: token.token_id, owner_identity: token.owner_identity)
+        val issued = app_issue_static_processing_files_v1(self.owner.manager, self.publications, saved, handle,
+            target, roots, evidence_path, signature_path)?
+        match issued:
+            case AppIssuedStaticProcessingV1.CpuReference(generation):
+                self.pending = Some(_IssuedProcessingDeploymentV1(token: saved, handle: handle, generation: generation,
+                    profile: ProcessingBackendProfile.CpuReference, plan: plan, retired: false))
+            case AppIssuedStaticProcessingV1.VulkanStrict(generation):
+                self.pending = Some(_IssuedProcessingDeploymentV1(token: saved, handle: handle, generation: generation,
+                    profile: ProcessingBackendProfile.VulkanStrict, plan: plan, retired: false))
+        Ok(true)
+
+    # The outer token has already passed catalog and host signature admission.
+    # The selected CUDA device and independently signed image are admitted at activation.
+    # @allow(primitive_api) Takes the signed Tile native image handle and reports whether it was staged.
+    pub me prepare_signed_cuda_tile(token: EnvironmentCompositePublicationOwnerTokenV1, handle: u64) -> Result<bool, text>:
+        if self.closing or self.pending.is_some(): return Err("processing-deployer-unavailable")
+        val publication = match environment_processing_cuda_signed_tile_publication_project_v1(self.publications, token):
+            case Ok(value): value
+            case Err(_): return Err("processing-live-policy-unadmitted")
+        val saved = EnvironmentCompositePublicationOwnerTokenV1(token_id: token.token_id, owner_identity: token.owner_identity)
+        val generation = app_issue_static_processing_cuda_signed_tile_generation_v1(self.owner.manager, self.publications, saved, handle)?
+        val plan = environment_digest_key_v1(publication.admission.plan.plan_digest)
+        self.pending = Some(_IssuedProcessingDeploymentV1(token: saved, handle: handle, generation: generation,
+            profile: ProcessingBackendProfile.CudaStrict, plan: plan, retired: false))
+        Ok(true)
+
+    me _rollback() -> bool:
+        if val probe = self.pending_cuda_probe:
+            val drained = unsafe(capabilities: [ffi, raw_ptr]):
+                probe.drain()
+            if not drained: return false
+            self.pending_cuda_probe = None
+        if val lease = self.lease:
+            if self.standby_open:
+                if not self.owner.discard_standby(Some(self.claim)): return false
+            else:
+                val result = binding_runtime_rollback_staged_plan_v1(self.owner.runtime, self.owner.manager, lease)
+                if result.status != BINDING_RUNTIME_OK_V1: return false
+            self.lease = None
+            self.standby_open = false
+        true
+
+    me _release(row: _IssuedProcessingDeploymentV1) -> bool:
+        if not row.retired:
+            if not provider_generation_retire_static_processing_v1(self.owner.manager, row.handle, row.generation, row.plan):
+                return false
+            row.retired = true
+        # An exact issued generation is retired above. A previously released
+        # catalog record already satisfies the second cleanup obligation.
+        match environment_composite_publication_owner_release_v1(self.publications, row.token):
+            case Ok(_): pass
+            case Err(EnvironmentCompositePublicationOwnerErrorV1.AlreadyReleased): pass
+            case Err(_): return false
+        _ = provider_generation_sweep_v1(self.owner.manager)
+        true
+
+    # @allow(primitive_api) Reports whether the departing activation is fully drained.
+    pub me drain_departing() -> bool:
+        if val row = self.departing:
+            if not self.owner.drain_departing(Some(self.claim)) or not self._release(row): return false
+            self.departing = None
+        true
+
+    # @allow(primitive_api) Reports whether provider recovery completed for the departing ticket.
+    pub me recover_departing_unknown(ticket: ProcessingTicket) -> Result<bool, text>:
+        self.owner.recover_departing_unknown(ticket, Some(self.claim))
+
+    # @allow(primitive_api) Reports whether provider recovery completed for the active shutdown ticket.
+    pub me recover_active_unknown_for_shutdown(ticket: ProcessingTicket) -> Result<bool, text>:
+        if not self.closing: return Err("processing-deployer-shutdown-not-started")
+        self.owner.recover_active_unknown_for_shutdown(ticket, Some(self.claim))
+
+    # @allow(primitive_api) Reports whether this ticket was acknowledged as recovered.
+    pub me acknowledge_recovered_unknown(ticket: ProcessingTicket) -> bool:
+        self.owner.acknowledge_recovered_unknown(ticket, Some(self.claim))
+
+    # @allow(primitive_api) Reports whether the pending activation was fully cancelled.
+    pub me cancel_pending() -> bool:
+        if val row = self.pending:
+            if not self._rollback() or not self._release(row): return false
+            self.pending = None
+        true
+
+    @unsafe(reason: "commits a measured generation through its retained signed session", capabilities: [ffi])
+    pub me activate() -> Result<ProcessingReadyOperationsV1, text>:
+        unsafe(capabilities: [ffi]):
+            self._activate(_DeploymentActivationInputV1.CpuOnly)
+
+    @unsafe(reason: "revalidates the independently selected device and signed physical reservation", capabilities: [ffi])
+    pub me activate_with_selected_vulkan(host: CompilerHostEnvironmentSnapshotV1,
+            retained: CompilerHostSelectedVulkanSnapshotV1) -> Result<ProcessingReadyOperationsV1, text>:
+        unsafe(capabilities: [ffi]):
+            self._activate(_DeploymentActivationInputV1.SelectedVulkan(host, retained))
+
+    @unsafe(reason: "joins the independently signed CUDA image and device with the staged host service", capabilities: [ffi, raw_ptr])
+    pub me activate_with_signed_cuda_tile(binding: AppSignedCudaTileActivationV1) -> Result<ProcessingReadyOperationsV1, text>:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            self._activate(_DeploymentActivationInputV1.SignedCudaTile(binding))
+
+    @unsafe(reason: "stages and commits only the service retained at measured issuance", capabilities: [ffi])
+    me _activate(input: _DeploymentActivationInputV1) -> Result<ProcessingReadyOperationsV1, text>:
+        if self.closing: return Err("processing-deployer-closed")
+        val row = match self.pending:
+            case Some(value): value
+            case None: return Err("processing-deployer-no-candidate")
+        if row.retired: return Err("processing-deployer-cancellation-pending")
+        if row.profile == ProcessingBackendProfile.VulkanStrict:
+            match input:
+                case _DeploymentActivationInputV1.SelectedVulkan(_, _): pass
+                case _: return Err("processing-deployer-vulkan-selection-required")
+        match input:
+            case _DeploymentActivationInputV1.SignedCudaTile(_):
+                if row.profile != ProcessingBackendProfile.CudaStrict: return Err("processing-deployer-cuda-selection-mismatch")
+            case _:
+                if row.profile == ProcessingBackendProfile.CudaStrict: return Err("processing-deployer-signed-cuda-selection-required")
+        if not self._rollback(): return Err("processing-deployer-rollback-pending")
+        if not self.drain_departing(): return Err("processing-deployer-drain-pending")
+        val signed = match row.profile:
+            case ProcessingBackendProfile.CpuReference: environment_processing_cpu_signed_publication_project_v1(self.publications, row.token)
+            case ProcessingBackendProfile.VulkanStrict: environment_processing_vulkan_strict_signed_publication_project_v1(self.publications, row.token)
+            case ProcessingBackendProfile.CudaStrict: environment_processing_cuda_signed_tile_publication_project_v1(self.publications, row.token)
+            case _: return Err("processing-live-policy-unadmitted")
+        val publication = match signed:
+            case Ok(value): value
+            case Err(_): return Err("processing-live-policy-unadmitted")
+        val lease = environment_composite_publication_stage_session_v1(self.owner.runtime, self.owner.manager, publication, [row.handle])?
+        self.lease = Some(lease)
+        val committed = unsafe(capabilities: [ffi]):
+            self._commit_candidate(row, lease, input)
+        if committed.is_err():
+            if not self._rollback(): return Err("processing-deployer-rollback-pending")
+            return Err(committed.unwrap_err())
+        self.lease = None
+        self.standby_open = false
+        self.departing = self.current
+        self.current = Some(row)
+        self.pending = None
+        Ok(self.control.operations)
+
+    @unsafe(reason: "transfers lease ownership to the retained standby before signed commit", capabilities: [ffi])
+    me _commit_candidate(row: _IssuedProcessingDeploymentV1, lease: BindingRuntimeSessionV1,
+            input: _DeploymentActivationInputV1) -> Result<bool, text>:
+        if row.profile == ProcessingBackendProfile.CpuReference:
+            val opened = unsafe(capabilities: [ffi]):
+                app_stage_signed_processing_cpu_lease_v1(self.owner, self.publications, row.token, lease, Some(self.claim))
+            if opened.is_err(): return Err(opened.unwrap_err())
+            self.standby_open = true
+            return self.owner.activate_staged_environment(Some(self.claim))
+        match input:
+            case _DeploymentActivationInputV1.CpuOnly: Err("processing-deployer-vulkan-selection-required")
+            case _DeploymentActivationInputV1.SignedCudaTile(binding):
+                val opened = unsafe(capabilities: [ffi, raw_ptr]):
+                    app_stage_signed_processing_cuda_tile_lease_v1(self.owner, self.publications, row.token, lease, binding, self.claim)
+                match opened:
+                    case Err(CompilerHostSelectedCudaErrorV1.Rejected(reason)):
+                        self.standby_open = self.owner.signed_tile_cleanup_pending_v1(lease, Some(self.claim))
+                        return Err(reason)
+                    case Err(CompilerHostSelectedCudaErrorV1.PendingCleanup(probe)):
+                        self.pending_cuda_probe = Some(probe)
+                        return Err("processing-deployer-cuda-probe-cleanup-pending")
+                    case Ok(_): pass
+                self.standby_open = true
+                self.owner.activate_staged_environment(Some(self.claim))
+            case _DeploymentActivationInputV1.SelectedVulkan(host, retained):
+                val reservation = unsafe(capabilities: [ffi]):
+                    environment_processing_stage_selected_vulkan_verification_v1(self.owner, self.publications,
+                        row.token, lease, host, retained, ProcessingBackendProfile.VulkanStrict, Some(self.claim))
+                match reservation:
+                    case ProcessingVulkanActivationStageV1.Refused(reason): return Err(reason)
+                    case ProcessingVulkanActivationStageV1.CleanupRetained(reason):
+                        self.standby_open = true
+                        return Err(reason)
+                    case ProcessingVulkanActivationStageV1.Verified: self.standby_open = true
+                val promoted = unsafe(capabilities: [ffi]):
+                    environment_processing_promote_verified_vulkan_strict_v1(self.owner, self.publications,
+                        row.token, lease, host, retained, Some(self.claim))
+                if promoted.is_err(): return Err(promoted.unwrap_err())
+                Ok(true)
+
+    # @allow(primitive_api) Reports whether all leases and provider generations have retired.
+    pub me shutdown() -> bool:
+        self.closing = true
+        self.owner.stop_submissions(Some(self.claim))
+        if not self.cancel_pending() or not self.drain_departing() or not self.owner.shutdown(Some(self.claim)): return false
+        if val row = self.current:
+            if not self._release(row): return false
+            self.current = None
+        _ = self.control.revoke()
+        true

@@ -1,0 +1,202 @@
+"""CPU oracle evidence for bounded binary16 tile GEMM."""
+
+use std.common.processing.tile_ir.*
+use std.spec.*
+
+describe "binary16 tile GEMM CPU reference":
+    it "clips odd output and reduction tiles while respecting strided input views":
+        # @req TILE-01
+        # @req TILE-02
+        # @req TILE-03
+        val left = ProcessingTileF16View(
+            values: [
+                0x7c00u16,
+                0x3c00u16, 0x4000u16, 0x4200u16, 0x7c00u16,
+                0xbc00u16, 0u16, 0x4000u16, 0x7c00u16,
+                0x4000u16, 0x3c00u16, 0u16
+            ],
+            rows: 3, cols: 3, offset: 1, row_stride: 4
+        )
+        val right = ProcessingTileF16View(
+            values: [
+                0x7c00u16,
+                0x3c00u16, 0u16, 0x4000u16, 0x7c00u16,
+                0xbc00u16, 0x4000u16, 0x3c00u16, 0x7c00u16,
+                0u16, 0xc000u16, 0x3c00u16
+            ],
+            rows: 3, cols: 3, offset: 1, row_stride: 4
+        )
+        val ir = ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: true
+        )
+        val result = processing_tile_gemm_cpu_execute(ir)
+        val expected: [f32] = [0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 1.0, 2.0, 5.0]
+        expect(result.valid).to_equal(true)
+        expect(result.rows).to_equal(3)
+        expect(result.cols).to_equal(3)
+        expect(result.values).to_equal(expected)
+        val plain = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 4, tile_cols: 4, inner_step: 4, relu: false
+        ))
+        val plain_expected: [f32] = [-1.0, -2.0, 7.0, -1.0, -4.0, 0.0, 1.0, 2.0, 5.0]
+        expect(plain.valid).to_equal(true)
+        expect(plain.values).to_equal(plain_expected)
+
+    it "reports initialized output for zero K and preserves empty output shapes":
+        # @req TILE-03
+        val left = ProcessingTileF16View(values: [], rows: 3, cols: 0, offset: 0, row_stride: 0)
+        val right = ProcessingTileF16View(values: [], rows: 0, cols: 2, offset: 0, row_stride: 2)
+        val zero_k = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 4, tile_cols: 4, inner_step: 4, relu: true
+        ))
+        val zeros: [f32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        expect(zero_k.valid).to_equal(true)
+        expect(zero_k.rows).to_equal(3)
+        expect(zero_k.cols).to_equal(2)
+        expect(zero_k.values).to_equal(zeros)
+        val empty = ProcessingTileF16View(values: [], rows: 0, cols: 0, offset: 0, row_stride: 0)
+        val zero_m = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: empty, right: right, tile_rows: 4, tile_cols: 4, inner_step: 4, relu: true
+        ))
+        val zero_n = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left, right: empty, tile_rows: 4, tile_cols: 4, inner_step: 4, relu: true
+        ))
+        expect(zero_m.valid).to_equal(true)
+        expect(zero_m.rows).to_equal(0)
+        expect(zero_m.cols).to_equal(2)
+        expect(zero_m.values.len()).to_equal(0)
+        expect(zero_n.valid).to_equal(true)
+        expect(zero_n.rows).to_equal(3)
+        expect(zero_n.cols).to_equal(0)
+        expect(zero_n.values.len()).to_equal(0)
+
+    it "rounds each accumulator update to binary32 across K tiles":
+        # @req TILE-03
+        # @req TILE-07
+        val left = ProcessingTileF16View(
+            values: [0x6c00u16, 0x3c00u16, 0x6c00u16],
+            rows: 1, cols: 3, offset: 0, row_stride: 3
+        )
+        val right = ProcessingTileF16View(
+            values: [0x6c00u16, 0x3c00u16, 0xec00u16],
+            rows: 3, cols: 1, offset: 0, row_stride: 1
+        )
+        val ir = ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 1, tile_cols: 1, inner_step: 2, relu: false
+        )
+        val result = processing_tile_gemm_cpu_execute(ir)
+        val rounded: [f32] = [0.0]
+        expect(result.valid).to_equal(true)
+        # The exact sum is 1. Adding 1 to 2^24 in binary32 rounds to 2^24.
+        expect(result.values).to_equal(rounded)
+
+    it "preserves subnormal inputs and propagates valid NaNs through ReLU":
+        # @req TILE-07
+        val left = ProcessingTileF16View(
+            values: [1u16, 0x7e00u16], rows: 2, cols: 1, offset: 0, row_stride: 1
+        )
+        val right = ProcessingTileF16View(
+            values: [0x3c00u16], rows: 1, cols: 1, offset: 0, row_stride: 1
+        )
+        val result = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 1, inner_step: 3, relu: true
+        ))
+        expect(result.valid).to_equal(true)
+        expect(result.values[0]).to_equal(0.000000059604644775390625 as f32)
+        expect(result.values[1] != result.values[1]).to_equal(true)
+
+    it "rejects invalid tiles and overflowing view extents before evaluating":
+        # @req TILE-01
+        # @req TILE-07
+        val single = ProcessingTileF16View(
+            values: [0u16], rows: 1, cols: 1, offset: 0, row_stride: 1
+        )
+        val invalid_tile = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: single, right: single, tile_rows: 1, tile_cols: 1, inner_step: 0, relu: false
+        ))
+        val invalid_stride = ProcessingTileF16View(
+            values: [0u16], rows: 3, cols: 1, offset: 0, row_stride: 0x7fffffffffffffff
+        )
+        val invalid_view = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: invalid_stride, right: single, tile_rows: 1, tile_cols: 1, inner_step: 1, relu: false
+        ))
+        val invalid_right = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: single, right: invalid_stride, tile_rows: 1, tile_cols: 1, inner_step: 1, relu: false
+        ))
+        expect(invalid_tile.valid).to_equal(false)
+        expect(invalid_tile.reason).to_equal("tile-gemm-invalid-tile")
+        expect(invalid_view.valid).to_equal(false)
+        expect(invalid_view.reason).to_equal("tile-gemm-invalid-left-view")
+        expect(invalid_view.values.len()).to_equal(0)
+        expect(invalid_right.valid).to_equal(false)
+        expect(invalid_right.reason).to_equal("tile-gemm-invalid-right-view")
+
+    it "rejects incompatible reduction dimensions and outputs exceeding the reference limit":
+        # @req TILE-01
+        # @req TILE-07
+        val left = ProcessingTileF16View(values: [], rows: 20000, cols: 0, offset: 0, row_stride: 0)
+        val right = ProcessingTileF16View(values: [], rows: 0, cols: 20000, offset: 0, row_stride: 20000)
+        val too_large = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 1, tile_cols: 1, inner_step: 1, relu: false
+        ))
+        val incompatible_right = ProcessingTileF16View(
+            values: [], rows: 1, cols: 0, offset: 0, row_stride: 0
+        )
+        val incompatible = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left, right: incompatible_right, tile_rows: 1, tile_cols: 1, inner_step: 1, relu: false
+        ))
+        expect(too_large.valid).to_equal(false)
+        expect(too_large.reason).to_equal("tile-gemm-output-limit")
+        expect(incompatible.valid).to_equal(false)
+        expect(incompatible.reason).to_equal("tile-gemm-incompatible-shapes")
+
+    it "clips a strided operand by an owned result rectangle":
+        # @req TILE-01
+        val left = ProcessingTileF16View(
+            values: [0x7c00u16, 0x4000u16, 0x7c00u16, 0xbc00u16],
+            rows: 2, cols: 1, offset: 1, row_stride: 2
+        )
+        val right = ProcessingTileF16View(
+            values: [0x7c00u16, 0x4200u16, 0x4400u16, 0xbc00u16],
+            rows: 1, cols: 3, offset: 1, row_stride: 4
+        )
+        val ir = ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 3, tile_cols: 3, inner_step: 3, relu: false
+        )
+        val region = ProcessingTileOutputRegion(row: 1, col: 1, rows: 1, cols: 2)
+        match processing_tile_gemm_output_region(ir, region):
+            case Ok(selected):
+                val result = processing_tile_gemm_cpu_execute(selected)
+                val expected: [f32] = [-4.0, 1.0]
+                expect(selected.left.offset).to_equal(3)
+                expect(selected.right.offset).to_equal(2)
+                expect(result.rows).to_equal(1)
+                expect(result.cols).to_equal(2)
+                expect(result.values).to_equal(expected)
+            case Err(reason): fail(reason)
+
+    it "keeps logical empty edges valid and rejects overflows before slicing":
+        # @req TILE-01
+        val left = ProcessingTileF16View(
+            values: [0x3c00u16, 0x7c00u16, 0x4000u16],
+            rows: 2, cols: 1, offset: 0, row_stride: 2
+        )
+        val right = ProcessingTileF16View(
+            values: [0x3c00u16], rows: 1, cols: 1, offset: 0, row_stride: 1
+        )
+        val ir = ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 1, relu: false
+        )
+        val out_of_bounds = ProcessingTileOutputRegion(row: 1, col: 0, rows: 0x7fffffffffffffff, cols: 1)
+        match processing_tile_gemm_output_region(ir, out_of_bounds):
+            case Err(reason): expect(reason).to_equal("tile-gemm-output-region-out-of-bounds")
+            case Ok(_): fail("An overflowing rectangle was accepted")
+        val empty_edge = ProcessingTileOutputRegion(row: 2, col: 0, rows: 0, cols: 1)
+        match processing_tile_gemm_output_region(ir, empty_edge):
+            case Ok(selected):
+                val result = processing_tile_gemm_cpu_execute(selected)
+                expect(result.valid).to_equal(true)
+                expect(result.rows).to_equal(0)
+                expect(result.cols).to_equal(1)
+                expect(result.values.len()).to_equal(0)
+            case Err(reason): fail(reason)

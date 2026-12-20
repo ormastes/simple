@@ -1,0 +1,66 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+#
+# MetalBackend3D backs Engine3DExtended bind groups with real Metal argument
+# buffers (`MTLArgumentEncoder` + `MTLBuffer`) via `metal_sffi`. When
+# uninitialized or when the host lacks a live native Metal device (such as the
+# pure-Simple interpreter lane), bind-group creation fails closed with an
+# explicit error rather than fabricating handles. When native Metal is present,
+# create/bind/set/destroy exercise real `MTLArgumentEncoder` + `MTLBuffer`
+# allocation and encoding.
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine3d.backend_metal.{MetalBackend3D}
+use std.gc_async_mut.gpu.engine3d.backend_metal_ext.{
+    METAL_BIND_GROUP_UNINITIALIZED,
+    METAL_BIND_GROUP_NO_DEVICE,
+    metal_backend3d_arg_buffer_handle,
+    metal_backend3d_arg_buffer_encoded_length
+}
+use std.gpu.engine3d.backend.{Engine3DExtended}
+use std.gpu.engine3d.bind_group3d.{BindGroupLayoutEntry3D, BindGroupEntry3D}
+use std.gpu.engine3d.texture3d.{SamplerDescriptor3D}
+
+describe "MetalBackend3D Engine3DExtended bind groups":
+    it "fails closed when MetalBackend3D is uninitialized":
+        var b = MetalBackend3D.create()
+        var ext: Engine3DExtended = b
+        expect(ext.create_bind_group_layout([])).to_equal(-1)
+        expect(b.last_error).to_equal(METAL_BIND_GROUP_UNINITIALIZED)
+        expect(b.create_bind_group(0, [])).to_equal(-1)
+        expect(b.last_error).to_equal(METAL_BIND_GROUP_UNINITIALIZED)
+        b.set_bind_group(0, 1)
+        expect(b.last_error).to_equal(METAL_BIND_GROUP_UNINITIALIZED)
+        b.destroy_bind_group(1)
+        expect(b.last_error).to_equal(METAL_BIND_GROUP_UNINITIALIZED)
+
+    it "backs bind groups with MTLArgumentEncoder when Metal is live, or reports no-device":
+        var b = MetalBackend3D.create()
+        expect(b.init(8, 8)).to_equal(true)
+        val layout_entries = [
+            BindGroupLayoutEntry3D(binding: 0, visibility: 3, binding_type: 0, buffer_size: 16),
+            BindGroupLayoutEntry3D(binding: 1, visibility: 2, binding_type: 3, buffer_size: 0),
+            BindGroupLayoutEntry3D(binding: 2, visibility: 2, binding_type: 5, buffer_size: 0)
+        ]
+        val lid = b.create_bind_group_layout(layout_entries)
+        if b.metal_dev_handle <= 0:
+            expect(lid).to_equal(-1)
+            expect(b.last_error).to_equal(METAL_BIND_GROUP_NO_DEVICE)
+        else:
+            expect(lid > 0).to_equal(true)
+            val buf_id = b.create_storage_buffer(16)
+            val tex_id = b.create_texture(4, 4, [0xFFFFFFFFu32; 16])
+            val samp_id = b.create_sampler(SamplerDescriptor3D.create_default())
+            val entries = [
+                BindGroupEntry3D(binding: 0, buffer_id: buf_id, texture_id: -1, sampler_id: -1, offset: 0, size: 16),
+                BindGroupEntry3D(binding: 1, buffer_id: -1, texture_id: tex_id, sampler_id: -1, offset: 0, size: 0),
+                BindGroupEntry3D(binding: 2, buffer_id: -1, texture_id: -1, sampler_id: samp_id, offset: 0, size: 0)
+            ]
+            val bg_id = b.create_bind_group(lid, entries)
+            expect(bg_id > 0).to_equal(true)
+            expect(metal_backend3d_arg_buffer_handle(b, bg_id) > 0).to_equal(true)
+            expect(metal_backend3d_arg_buffer_encoded_length(b, bg_id) > 0).to_equal(true)
+            b.set_bind_group(0, bg_id)
+            expect(b.last_error).to_equal("")
+            b.destroy_bind_group(bg_id)
+            expect(metal_backend3d_arg_buffer_handle(b, bg_id)).to_equal(0)

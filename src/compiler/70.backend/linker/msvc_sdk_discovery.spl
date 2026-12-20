@@ -1,0 +1,113 @@
+# Pure-Simple MSVC LIB environment parsing and Windows SDK / toolset directory
+# version filtering (kept free of heavy compiler/linker imports).
+
+pub fn msvc_parse_lib_env_paths(lib_env: text) -> [text]:
+    """Parse semicolon-delimited LIB environment paths cleanly and deduplicate case-insensitively."""
+    var result: [text] = []
+    var seen: {text: bool} = {}
+    for raw_seg in lib_env.split(";"):
+        var item = raw_seg.trim()
+        if item.byte_len() >= 2 and item.starts_with("\"") and item.ends_with("\""):
+            item = item.substring(1, item.byte_len() - 1).trim()
+        item = item.replace("\\", "/")
+        while item.byte_len() > 1 and item.ends_with("/"):
+            if item.byte_len() == 3 and item.substring(1, 3) == ":/":
+                break
+            item = item.substring(0, item.byte_len() - 1)
+        if item == "":
+            continue
+        val key = item.to_lower()
+        if not seen.has(key):
+            seen[key] = true
+            result.push(item)
+    result
+
+fn _msvc_is_valid_dotted_version(entry: text) -> bool:
+    val clean = entry.trim()
+    if clean == "":
+        return false
+    val raw_parts = clean.split(".")
+    if raw_parts.len() < 2:
+        return false
+    for part in raw_parts:
+        val p: text = "{part}"
+        if p == "":
+            return false
+        var value: i64 = 0
+        var i: i64 = 0
+        val plen = p.byte_len()
+        while i < plen:
+            val b = p.byte_at(i) as i64
+            if b < 48 or b > 57:
+                return false
+            val digit = b - 48
+            if value > (0x7fffffffffffffff - digit) / 10:
+                return false
+            value = value * 10 + digit
+            i = i + 1
+    true
+
+fn _msvc_parse_component_at(s: text, start: i64) -> (i64, i64):
+    val st: text = "{s}"
+    val n = st.byte_len()
+    if start >= n:
+        return (0, start)
+    var pos = start
+    if (st.byte_at(pos) as i64) == 46:
+        pos = pos + 1
+    var value: i64 = 0
+    while pos < n:
+        val b = st.byte_at(pos) as i64
+        if b == 46:
+            break
+        value = value * 10 + (b - 48)
+        pos = pos + 1
+    (value, pos)
+
+fn _msvc_compare_version_desc(a: text, b: text) -> i64:
+    val sa: text = "{a}"
+    val sb: text = "{b}"
+    var ai: i64 = 0
+    var bi: i64 = 0
+    val an = sa.byte_len()
+    val bn = sb.byte_len()
+    while ai < an or bi < bn:
+        val ap = _msvc_parse_component_at(sa, ai)
+        val bp = _msvc_parse_component_at(sb, bi)
+        val av = ap.0
+        val bv = bp.0
+        ai = ap.1
+        bi = bp.1
+        if av > bv:
+            return -1
+        if av < bv:
+            return 1
+    0
+
+pub fn msvc_sorted_version_dirs_desc(entries: [text]) -> [text]:
+    """Filter to valid dotted-numeric version directories and sort descending by numeric tuple."""
+    var remaining: [text] = []
+    for raw in entries:
+        val clean = raw.trim()
+        if _msvc_is_valid_dotted_version(clean):
+            remaining.push(clean)
+    var sorted: [text] = []
+    while remaining.len() > 0:
+        var best_idx: i64 = 0
+        var best_val: text = "{remaining[0]}"
+        var i: i64 = 1
+        while i < remaining.len():
+            val cur: text = "{remaining[i]}"
+            if _msvc_compare_version_desc(cur, best_val) < 0:
+                best_idx = i
+                best_val = cur
+            i = i + 1
+        sorted.push(best_val)
+        var next_remaining: [text] = []
+        var k: i64 = 0
+        while k < remaining.len():
+            if k != best_idx:
+                next_remaining.push("{remaining[k]}")
+            k = k + 1
+        remaining = next_remaining
+    sorted

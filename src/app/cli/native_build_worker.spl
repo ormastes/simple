@@ -1,0 +1,111 @@
+use app.io.args_ops.{get_args}
+use app.io.env_ops.{env_get}
+use app.io.file_ops.{file_append}
+use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
+    native_build_worker_publish_failure_receipt_v1}
+use compiler.driver.driver_build.win_mapped_worker_pool_v1.{
+    win_shm_args_has_persistent_flag_v1}
+# This source entry remains the fallback for older CLI images. Their
+# `simple run` interpreter resolves
+# `compiler.driver.bootstrap_k1_selected` to the fail-closed stub
+# (src/compiler/80.driver/bootstrap_k1_selected.spl), never to the committed
+# composition, so the composition is named by its own path here.
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{
+    install_selected_k1_backend_table_v1, selected_k1_backend_policy_v1,
+    selected_k1_backend_table_diagnostic_v1}
+use compositions.kernel_llvm.compiler.driver.bootstrap_k1_selected.{
+    install_selected_k1_backend_table_v1 as install_llvm_k1_backend_table_v1,
+    selected_k1_backend_policy_v1 as llvm_k1_backend_policy_v1,
+    selected_k1_backend_table_diagnostic_v1 as llvm_k1_backend_table_diagnostic_v1}
+use plugins.backend_registry.full_static_backend_registry.{
+    install_full_static_backends_for_k1_policy_v1}
+
+extern fn rt_exit(code: i64)
+
+# --- Memory probe (SIMPLE_MEM_PROBE=1, default OFF) --------------------------
+# The worker is the process that OOMs this host during a bootstrap, and until
+# now nothing on the path ever read the runtime's own heap counters: the
+# counters are exported (rt_heap_* in src/compiler_rust/runtime/src/value/heap.rs)
+# and `log_mem_snapshot` (src/compiler/80.driver/driver_log_helpers.spl) has
+# ZERO callers, so a 40 GB worker could only ever be described by its RSS.
+# One line per boundary, gated, no per-allocation cost when off.
+extern fn rt_heap_registry_count() -> i64
+extern fn rt_heap_live_bytes() -> i64
+extern fn rt_heap_live_bytes_by_kind(kind: i64) -> i64
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+extern fn rt_heap_aux_live_bytes() -> i64
+extern fn rt_heap_array_capacity_bytes() -> i64
+# rt_-prefixed (not plain `memory_usage`): the JIT lane routes extern calls
+# through rt_interp_call, whose dispatch gate passes rt_/spl_ names into the
+# extern registry and rejects unprefixed names as unbacked — the probe must
+# work in the JIT worker, the shape native-build actually spawns.
+extern fn rt_process_rss_kib() -> i64
+
+fn mem_probe_enabled() -> bool:
+    (env_get("SIMPLE_MEM_PROBE") ?? "") == "1"
+
+fn mem_probe_dump(tag: text):
+    if not mem_probe_enabled():
+        return
+    print "[MEMPROBE] tag={tag} rss_kib={rt_process_rss_kib()} registry_count={rt_heap_registry_count()} header_live={rt_heap_live_bytes()} aux_live={rt_heap_aux_live_bytes()} array_cap={rt_heap_array_capacity_bytes()}"
+    var kind = 1
+    while kind <= 30:
+        val live_count = rt_heap_live_count_by_kind(kind)
+        if live_count != 0:
+            print "[MEMPROBE-KIND] tag={tag} kind={kind} live_bytes={rt_heap_live_bytes_by_kind(kind)} live_count={live_count}"
+        kind = kind + 1
+
+fn native_build_entry_args() -> [text]:
+    val raw_args = get_args()
+    var start_idx = 1
+    var i = 0
+    while i < raw_args.len():
+        if raw_args[i].ends_with("native_build_worker.spl"):
+            start_idx = i + 1
+            break
+        i = i + 1
+    var args: [text] = []
+    i = start_idx
+    while i < raw_args.len():
+        args = args.push(raw_args[i])
+        i = i + 1
+    args
+
+# reason: CLI flag predicate exposes persistent-shm mode selection for tests
+@allow(primitive_api)
+pub fn native_build_worker_is_persistent_shm_v1(args: [text]) -> bool:
+    win_shm_args_has_persistent_flag_v1(args)
+
+fn main() -> i64:
+    if (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") != "1":
+        print "error: native_build_worker.spl is an internal entrypoint"
+        val _r = native_build_worker_publish_failure_receipt_v1(native_build_entry_args(), 1, "native_build_worker.spl is an internal entrypoint")
+        rt_exit(1)
+    # Same preamble as the full CLI (main_and_help.spl). Without it the static
+    # backend table is empty, CodegenFactory.create answers PLUG-E-NOTFOUND
+    # through error() -- a ud2/SIGILL whose message the worker relay drops
+    # (native_build_worker_sigill_ud2_at_codegen_entry_2026-09-26.md).
+    val worker_k1_env = env_get("SIMPLE_KERNEL_K1_POLICY") ?? ""
+    val worker_k1_policy = if worker_k1_env == "llvm": llvm_k1_backend_policy_v1() else: selected_k1_backend_policy_v1()
+    val worker_k1_ok = if worker_k1_env == "llvm":
+        install_llvm_k1_backend_table_v1() and install_full_static_backends_for_k1_policy_v1(worker_k1_policy)
+    else:
+        install_selected_k1_backend_table_v1() and install_full_static_backends_for_k1_policy_v1(worker_k1_policy)
+    if not worker_k1_ok:
+        val diag = if worker_k1_env == "llvm": llvm_k1_backend_table_diagnostic_v1() else: selected_k1_backend_table_diagnostic_v1()
+        print "error: PLUG-E-TABLE: native-build worker backend composition refused: {diag}"
+        val _r = native_build_worker_publish_failure_receipt_v1(native_build_entry_args(), 1, "PLUG-E-TABLE: native-build worker backend composition refused: {diag}")
+        rt_exit(1)
+    val entry_args = native_build_entry_args()
+    val persistent_shm = native_build_worker_is_persistent_shm_v1(entry_args)
+    if persistent_shm and mem_probe_enabled():
+        eprint("[MEMPROBE] mode=persistent-shm")
+    if not persistent_shm:
+        mem_probe_dump("worker_entry")
+    val phase_profile_sink = env_get("SIMPLE_COMPILER_PHASE_PROFILE_FILE") ?? ""
+    if phase_profile_sink != "":
+        val _ = file_append(phase_profile_sink, "native-build:worker-enter\n")
+    val worker_rc = run_native_build_worker_entry(entry_args)
+    if not persistent_shm:
+        mem_probe_dump("worker_exit")
+    worker_rc

@@ -1,0 +1,110 @@
+# Signature-verified dynamic provider loader (unit std-security).
+#
+# A layer over the rt-base exact-digest loader: std.sffi.admission verifies the
+# signed evidence, ExactArtifactDynLib.load_exact_linux maps the sealed bytes
+# against the admitted digest, and the lifetime owner binds the receipt to the
+# handle. Split out of sffi/dynamic.spl (lib-split Q1, 2026-12-11,
+# semantic_library_units.md §6) so rt-base imports nothing above it; same
+# directory, so the pub(package) surface below is unchanged.
+
+use std.nogc_sync_mut.sffi.dynamic.{DynLib, DynI64FnSlot, ExactArtifactDynLib}
+use std.nogc_sync_mut.sffi.dynlib_lifetime_owner_v1.{
+    dynlib_lifetime_retire_v1, dynlib_lifetime_bind_admission_v1,
+    dynlib_lifetime_admission_matches_v1
+}
+use std.sffi.admission.{
+    SffiAdmissionTrustRootV1, SffiSignedNativeDeploymentV1, SffiRequiredNativeSymbolV1, SignatureVerifiedSffiAdmissionV1,
+    validate_signature_verified_native_image_v1, validate_signature_verified_native_symbols_v1, verify_sffi_evidence_v2,
+}
+
+# Exact sealed artifact paired with a cryptographically verified admission
+# receipt. Signature verification and hashing occur only during construction.
+pub class SignatureVerifiedExactArtifactDynLib:
+    sealed: ExactArtifactDynLib
+    admission: SignatureVerifiedSffiAdmissionV1
+
+impl SignatureVerifiedExactArtifactDynLib:
+    pub fn artifact_digest() -> text:
+        self.sealed.artifact_digest()
+
+    pub fn provider_identity() -> text:
+        self.admission.provider_identity()
+
+    pub fn target_identity() -> text:
+        self.admission.target_identity()
+
+    pub(package) fn verified_admission() -> SignatureVerifiedSffiAdmissionV1:
+        self.admission
+
+    @unsafe(
+        reason: "signature authenticates a caller-authorized provider but cannot prove arbitrary native code memory-safe",
+        capabilities: [ffi],
+    )
+    static fn load_signed_linux(
+        path: text,
+        admission_content: text,
+        signature: [u8],
+        trust_roots: [SffiAdmissionTrustRootV1],
+    ) -> Result<SignatureVerifiedExactArtifactDynLib, text>:
+        val admission = match verify_sffi_evidence_v2(
+            admission_content, signature, trust_roots):
+            case Ok(value): value
+            case Err(error): return Err(error)
+        unsafe(capabilities: [ffi]):
+            _map_signature_verified_image_v1(path, admission)
+
+    @unsafe(
+        reason: "the selected signed image may run native constructors after all expected identities match",
+        capabilities: [ffi],
+    )
+    pub static fn load_expected_signed_linux(
+        deployment: SffiSignedNativeDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+        required_symbols: [SffiRequiredNativeSymbolV1] = [],
+    ) -> Result<SignatureVerifiedExactArtifactDynLib, text>:
+        val admission = match verify_sffi_evidence_v2(
+            deployment.evidence, deployment.signature, trust_roots):
+            case Ok(value): value
+            case Err(error): return Err(error)
+        match validate_signature_verified_native_image_v1(admission, deployment.expected):
+            case Err(error): return Err(error)
+            case Ok(_): pass
+        match validate_signature_verified_native_symbols_v1(admission, required_symbols):
+            case Err(error): return Err(error)
+            case Ok(_):
+                unsafe(capabilities: [ffi]):
+                    _map_signature_verified_image_v1(deployment.path, admission)
+
+    # Only the same-package generation owner may adopt the mapping. The signed
+    # loader's public surface does not hand out an independently closeable lib.
+    pub(package) fn generation_mapping() -> DynLib:
+        self.sealed.lib
+
+    @allow(primitive_api)  # moved unchanged from sffi/dynamic (Q1); arity of the raw i64 slot ABI
+    @unsafe(reason: "returns a cached integer-only slot after signed exact-artifact admission", capabilities: [ffi, raw_ptr])
+    pub fn resolve_i64_checked(name: text, arg_count: i64) -> Result<DynI64FnSlot, text>:
+        match _signed_binding_check_v1(self.sealed, self.admission):
+            case Err(error): return Err(error)
+            case Ok(_): pass
+        self.sealed.resolve_i64_checked(name, arg_count)
+
+# Receipt-to-handle binding check, enforced by the lifetime owner rather than
+# by the carrier pair: the open handle's registry entry must carry exactly the
+# receipt digest, and the sealed snapshot must hash to that same digest.
+fn _signed_binding_check_v1(sealed: ExactArtifactDynLib, admission: SignatureVerifiedSffiAdmissionV1) -> Result<bool, text>:
+    val digest = admission.artifact_digest()
+    if sealed.artifact_digest() != digest or
+       not dynlib_lifetime_admission_matches_v1(sealed.lib.lifetime_identity, digest):
+        return Err("E-SFFI-021: provider handle is not bound to its admission receipt: {sealed.lib.path}")
+    Ok(true)
+
+@unsafe(reason: "maps the sealed bytes after signature and caller policy checks", capabilities: [ffi])
+fn _map_signature_verified_image_v1(path: text, admission: SignatureVerifiedSffiAdmissionV1) -> Result<SignatureVerifiedExactArtifactDynLib, text>:
+    val sealed = match ExactArtifactDynLib.load_exact_linux(
+        path, admission.artifact_digest()):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    if not dynlib_lifetime_bind_admission_v1(
+        sealed.lib.lifetime_identity, admission.artifact_digest()):
+        _ = dynlib_lifetime_retire_v1(sealed.lib.lifetime_identity)
+        return Err("E-SFFI-021: provider handle could not be bound to its admission receipt: {path}")
+    Ok(SignatureVerifiedExactArtifactDynLib(sealed: sealed, admission: admission))

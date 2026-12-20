@@ -1,0 +1,602 @@
+# Caret TUI workbench — pure SGR 1006 mouse decoder and hit-test router (Lane P1a).
+#
+# Pure leaf module (std.common.* only): decodes SGR 1006 terminal mouse sequences
+# before keyboard routing, enforces topmost modal dialog isolation (zero click
+# leakage to terminal/shell), validates press/release over the same enabled
+# control_id and layout.revision, detects 400 ms double-click pane maximize,
+# handles composer unfocus clicks, and encodes pane-relative forwarded SGR bytes
+# only when child_wants_mouse and viewer_holds_control are both active.
+
+pub val MOUSE_ENABLE_SEQ_V1 = "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+pub val MOUSE_DISABLE_SEQ_V1 = "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+pub val DOUBLE_CLICK_WINDOW_MS_V1: i64 = 400
+
+pub enum CaretMouseKindV1:
+    Press
+    Release
+    Drag
+    WheelUp
+    WheelDown
+
+pub enum CaretMouseButtonV1:
+    Left
+    Middle
+    Right
+    NoneBtn
+
+# reason: SGR 1006 0-based terminal coordinates, modifier flags, and millisecond timestamp
+@allow(primitive_api)
+pub struct CaretMouseEventV1:
+    kind: CaretMouseKindV1
+    button: CaretMouseButtonV1
+    col: i64
+    row: i64
+    shift: bool
+    alt: bool
+    ctrl: bool
+    timestamp_ms: i64
+
+# reason: 0-based terminal cell bounding rectangle (x, y, w, h)
+@allow(primitive_api)
+pub struct CaretRectV1:
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+
+pub enum CaretUiActionV1:
+    NoOp
+    OpenNewSession
+    OpenHostPicker
+    OpenAddSshHost
+    SelectHostTarget(target_id: text)
+    SelectSession(session_id: text)
+    SelectRosterRow(row: i64)
+    QuickLaunchProvider(provider: text)
+    SubmitLaunchPlan
+    ToggleDialogCheck(control_id: text)
+    AdjustCount(delta: i64)
+    ToggleMaximize
+    FocusTerminalPane
+    FocusComposer
+    ScrollRoster(delta: i64)
+    ScrollTerminal(delta: i64)
+    CancelDialog
+    ConfirmDialog
+    RefreshHosts
+    TestHostConnection
+    ShowHostDetails
+    RequestAttention
+    SwitchGridMode
+    ForwardPaneMouse(seq: text)
+
+# reason: layout hit-box with enabled flag for press/release target matching
+@allow(primitive_api)
+pub struct CaretHitControlV1:
+    control_id: text
+    rect: CaretRectV1
+    action: CaretUiActionV1
+    enabled: bool
+
+pub struct CaretDialogLayerV1:
+    dialog_id: text
+    bounds: CaretRectV1
+    controls: [CaretHitControlV1]
+
+# reason: frame layout snapshot with revision counter for press/release validation
+@allow(primitive_api)
+pub struct CaretLayoutSnapshotV1:
+    revision: i64
+    terminal_rect: CaretRectV1
+    composer_rect: CaretRectV1
+    roster_rect: CaretRectV1
+    controls: [CaretHitControlV1]
+    dialogs: [CaretDialogLayerV1]
+
+# reason: tracks active pressed control, layout revision, and double-click timing
+@allow(primitive_api)
+pub struct CaretMouseRouterStateV1:
+    pressed_control_id: text
+    pressed_revision: i64
+    last_pane_click_ms: i64
+    last_pane_click_col: i64
+    last_pane_click_row: i64
+
+# reason: mouse routing result including local consumption flag and forwarded SGR bytes
+@allow(primitive_api)
+pub struct CaretMouseRouteOutcomeV1:
+    state: CaretMouseRouterStateV1
+    action: CaretUiActionV1
+    consumed_locally: bool
+    forward_seq: text
+
+# reason: 0-based cell rectangle construction helper
+@allow(primitive_api)
+pub fn caret_rect_v1(x: i64, y: i64, w: i64, h: i64) -> CaretRectV1:
+    CaretRectV1(x: x, y: y, w: w, h: h)
+
+# reason: 0-based cell rectangle hit-test predicate
+@allow(primitive_api)
+pub fn caret_rect_contains_v1(r: CaretRectV1, col: i64, row: i64) -> bool:
+    if r.w <= 0 or r.h <= 0:
+        return false
+    col >= r.x and col < r.x + r.w and row >= r.y and row < r.y + r.h
+
+pub fn new_mouse_router_state_v1() -> CaretMouseRouterStateV1:
+    CaretMouseRouterStateV1(
+        pressed_control_id: "",
+        pressed_revision: -1,
+        last_pane_click_ms: -10000,
+        last_pane_click_col: -1,
+        last_pane_click_row: -1
+    )
+
+fn _is_digit_byte(b: u8) -> bool:
+    b >= 48 and b <= 57
+
+fn _parse_decimal_span(seq: [u8], start: i64, end: i64) -> Option<i64>:
+    if start >= end:
+        return None
+    var acc: i64 = 0
+    var i = start
+    while i < end:
+        val b = seq[i]
+        if not _is_digit_byte(b):
+            return None
+        acc = acc * 10 + ((b as i64) - 48)
+        i = i + 1
+    Some(acc)
+
+# reason: returns complete leading SGR 1006 sequence byte length or 0 if not an SGR mouse prefix
+@allow(primitive_api)
+pub fn split_mouse_prefix_len_v1(buf: [u8]) -> i64:
+    val n = buf.len()
+    if n < 9:
+        return 0
+    if buf[0] != 27 or buf[1] != 91 or buf[2] != 60:
+        return 0
+    var i = 3
+    var semis = 0
+    var seg_len = 0
+    while i < n:
+        val b = buf[i]
+        if _is_digit_byte(b):
+            seg_len = seg_len + 1
+        elif b == 59:
+            if seg_len == 0 or semis >= 2:
+                return 0
+            semis = semis + 1
+            seg_len = 0
+        elif b == 77 or b == 109:
+            if semis == 2 and seg_len > 0:
+                return i + 1
+            return 0
+        else:
+            return 0
+        i = i + 1
+    0
+
+fn _decode_button(code: i64) -> CaretMouseButtonV1:
+    val low = code & 3
+    if low == 0:
+        return CaretMouseButtonV1.Left
+    if low == 1:
+        return CaretMouseButtonV1.Middle
+    if low == 2:
+        return CaretMouseButtonV1.Right
+    CaretMouseButtonV1.NoneBtn
+
+# reason: decodes raw SGR 1006 byte sequence with explicit millisecond timestamp
+@allow(primitive_api)
+pub fn decode_sgr_mouse_bytes_v1(seq: [u8], timestamp_ms: i64) -> Option<CaretMouseEventV1>:
+    val plen = split_mouse_prefix_len_v1(seq)
+    if plen <= 0 or plen != seq.len():
+        return None
+    val final_byte = seq[plen - 1]
+    val is_release = final_byte == 109
+
+    var semi1: i64 = -1
+    var semi2: i64 = -1
+    var i: i64 = 3
+    while i < plen - 1:
+        if seq[i] == 59:
+            if semi1 < 0:
+                semi1 = i
+            else:
+                semi2 = i
+        i = i + 1
+    if semi1 < 0 or semi2 < 0:
+        return None
+
+    val cb_opt = _parse_decimal_span(seq, 3, semi1)
+    val cx_opt = _parse_decimal_span(seq, semi1 + 1, semi2)
+    val cy_opt = _parse_decimal_span(seq, semi2 + 1, plen - 1)
+    if cb_opt.is_none() or cx_opt.is_none() or cy_opt.is_none():
+        return None
+
+    val cb = cb_opt.unwrap()
+    val cx = cx_opt.unwrap()
+    val cy = cy_opt.unwrap()
+    if cx < 1 or cy < 1:
+        return None
+
+    val shift = (cb & 4) != 0
+    val alt = (cb & 8) != 0
+    val ctrl = (cb & 16) != 0
+    val is_motion = (cb & 32) != 0
+    val is_wheel = (cb & 64) != 0
+
+    var kind = CaretMouseKindV1.Press
+    var button = _decode_button(cb)
+
+    if is_wheel:
+        if is_release:
+            return None
+        val wheel_dir = cb & 3
+        if wheel_dir == 0:
+            kind = CaretMouseKindV1.WheelUp
+        elif wheel_dir == 1:
+            kind = CaretMouseKindV1.WheelDown
+        else:
+            return None
+        button = CaretMouseButtonV1.NoneBtn
+    elif is_release:
+        kind = CaretMouseKindV1.Release
+    elif is_motion:
+        kind = CaretMouseKindV1.Drag
+
+    Some(CaretMouseEventV1(
+        kind: kind,
+        button: button,
+        col: cx - 1,
+        row: cy - 1,
+        shift: shift,
+        alt: alt,
+        ctrl: ctrl,
+        timestamp_ms: timestamp_ms
+    ))
+
+fn _encode_pane_sgr_v1(ev: CaretMouseEventV1, pane_rect: CaretRectV1) -> text:
+    var btn_bits: i64 = 3
+    match ev.button:
+        case CaretMouseButtonV1.Left: btn_bits = 0
+        case CaretMouseButtonV1.Middle: btn_bits = 1
+        case CaretMouseButtonV1.Right: btn_bits = 2
+        case CaretMouseButtonV1.NoneBtn: btn_bits = 3
+
+    var mod_bits: i64 = 0
+    if ev.shift:
+        mod_bits = mod_bits + 4
+    if ev.alt:
+        mod_bits = mod_bits + 8
+    if ev.ctrl:
+        mod_bits = mod_bits + 16
+
+    var cb = btn_bits + mod_bits
+    var suffix = "M"
+    match ev.kind:
+        case CaretMouseKindV1.Press:
+            cb = btn_bits + mod_bits
+            suffix = "M"
+        case CaretMouseKindV1.Release:
+            cb = btn_bits + mod_bits
+            suffix = "m"
+        case CaretMouseKindV1.Drag:
+            cb = btn_bits + mod_bits + 32
+            suffix = "M"
+        case CaretMouseKindV1.WheelUp:
+            cb = 64 + mod_bits
+            suffix = "M"
+        case CaretMouseKindV1.WheelDown:
+            cb = 65 + mod_bits
+            suffix = "M"
+
+    val rel_cx = (ev.col - pane_rect.x) + 1
+    val rel_cy = (ev.row - pane_rect.y) + 1
+    "\x1b[<" + cb.to_text() + ";" + rel_cx.to_text() + ";" + rel_cy.to_text() + suffix
+
+fn _hit_test_controls(controls: [CaretHitControlV1], col: i64, row: i64) -> Option<CaretHitControlV1>:
+    var idx = controls.len() - 1
+    while idx >= 0:
+        val c = controls[idx]
+        if caret_rect_contains_v1(c.rect, col, row):
+            return Some(c)
+        idx = idx - 1
+    None
+
+fn _clear_pressed(state: CaretMouseRouterStateV1) -> CaretMouseRouterStateV1:
+    CaretMouseRouterStateV1(
+        pressed_control_id: "",
+        pressed_revision: -1,
+        last_pane_click_ms: state.last_pane_click_ms,
+        last_pane_click_col: state.last_pane_click_col,
+        last_pane_click_row: state.last_pane_click_row
+    )
+
+fn _with_pressed(state: CaretMouseRouterStateV1, control_id: text, revision: i64) -> CaretMouseRouterStateV1:
+    CaretMouseRouterStateV1(
+        pressed_control_id: control_id,
+        pressed_revision: revision,
+        last_pane_click_ms: state.last_pane_click_ms,
+        last_pane_click_col: state.last_pane_click_col,
+        last_pane_click_row: state.last_pane_click_row
+    )
+
+fn _route_in_dialog(state: CaretMouseRouterStateV1, layout: CaretLayoutSnapshotV1, ev: CaretMouseEventV1) -> CaretMouseRouteOutcomeV1:
+    # Hit-test topmost dialog first; any click outside topmost dialog is still
+    # consumed locally so zero clicks leak to background controls or child panes.
+    val top_idx = layout.dialogs.len() - 1
+    val top = layout.dialogs[top_idx]
+    val inside_top = caret_rect_contains_v1(top.bounds, ev.col, ev.row)
+
+    match ev.kind:
+        case CaretMouseKindV1.WheelUp:
+            val act = if inside_top: CaretUiActionV1.ScrollRoster(-1) else: CaretUiActionV1.NoOp
+            return CaretMouseRouteOutcomeV1(state: state, action: act, consumed_locally: true, forward_seq: "")
+        case CaretMouseKindV1.WheelDown:
+            val act = if inside_top: CaretUiActionV1.ScrollRoster(1) else: CaretUiActionV1.NoOp
+            return CaretMouseRouteOutcomeV1(state: state, action: act, consumed_locally: true, forward_seq: "")
+        case CaretMouseKindV1.Drag:
+            return CaretMouseRouteOutcomeV1(state: state, action: CaretUiActionV1.NoOp, consumed_locally: true, forward_seq: "")
+        case CaretMouseKindV1.Press:
+            if inside_top:
+                val hit = _hit_test_controls(top.controls, ev.col, ev.row)
+                if hit.is_some():
+                    val c = hit.unwrap()
+                    if c.enabled:
+                        return CaretMouseRouteOutcomeV1(
+                            state: _with_pressed(state, c.control_id, layout.revision),
+                            action: CaretUiActionV1.NoOp,
+                            consumed_locally: true,
+                            forward_seq: ""
+                        )
+            return CaretMouseRouteOutcomeV1(
+                state: _clear_pressed(state),
+                action: CaretUiActionV1.NoOp,
+                consumed_locally: true,
+                forward_seq: ""
+            )
+        case CaretMouseKindV1.Release:
+            val next_state = _clear_pressed(state)
+            if inside_top:
+                val hit = _hit_test_controls(top.controls, ev.col, ev.row)
+                if hit.is_some():
+                    val c = hit.unwrap()
+                    if c.enabled and state.pressed_control_id == c.control_id and state.pressed_revision == layout.revision:
+                        return CaretMouseRouteOutcomeV1(
+                            state: next_state,
+                            action: c.action,
+                            consumed_locally: true,
+                            forward_seq: ""
+                        )
+            return CaretMouseRouteOutcomeV1(
+                state: next_state,
+                action: CaretUiActionV1.NoOp,
+                consumed_locally: true,
+                forward_seq: ""
+            )
+
+# reason: routes decoded mouse event against layout snapshot with explicit child/control forwarding flags
+@allow(primitive_api)
+pub fn route_mouse_event_v1(
+    state: CaretMouseRouterStateV1,
+    layout: CaretLayoutSnapshotV1,
+    ev: CaretMouseEventV1,
+    child_wants_mouse: bool,
+    viewer_holds_control: bool
+) -> CaretMouseRouteOutcomeV1:
+    if layout.dialogs.len() > 0:
+        return _route_in_dialog(state, layout, ev)
+
+    val can_forward_pane = child_wants_mouse and viewer_holds_control
+    val in_terminal = caret_rect_contains_v1(layout.terminal_rect, ev.col, ev.row)
+    val in_composer = caret_rect_contains_v1(layout.composer_rect, ev.col, ev.row)
+    val in_roster = caret_rect_contains_v1(layout.roster_rect, ev.col, ev.row)
+
+    match ev.kind:
+        case CaretMouseKindV1.WheelUp:
+            if in_roster:
+                return CaretMouseRouteOutcomeV1(
+                    state: state,
+                    action: CaretUiActionV1.ScrollRoster(-1),
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            if in_terminal:
+                if can_forward_pane:
+                    val seq = _encode_pane_sgr_v1(ev, layout.terminal_rect)
+                    return CaretMouseRouteOutcomeV1(
+                        state: state,
+                        action: CaretUiActionV1.ForwardPaneMouse(seq),
+                        consumed_locally: false,
+                        forward_seq: seq
+                    )
+                return CaretMouseRouteOutcomeV1(
+                    state: state,
+                    action: CaretUiActionV1.ScrollTerminal(-1),
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            return CaretMouseRouteOutcomeV1(state: state, action: CaretUiActionV1.NoOp, consumed_locally: true, forward_seq: "")
+
+        case CaretMouseKindV1.WheelDown:
+            if in_roster:
+                return CaretMouseRouteOutcomeV1(
+                    state: state,
+                    action: CaretUiActionV1.ScrollRoster(1),
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            if in_terminal:
+                if can_forward_pane:
+                    val seq = _encode_pane_sgr_v1(ev, layout.terminal_rect)
+                    return CaretMouseRouteOutcomeV1(
+                        state: state,
+                        action: CaretUiActionV1.ForwardPaneMouse(seq),
+                        consumed_locally: false,
+                        forward_seq: seq
+                    )
+                return CaretMouseRouteOutcomeV1(
+                    state: state,
+                    action: CaretUiActionV1.ScrollTerminal(1),
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            return CaretMouseRouteOutcomeV1(state: state, action: CaretUiActionV1.NoOp, consumed_locally: true, forward_seq: "")
+
+        case CaretMouseKindV1.Drag:
+            if in_terminal and can_forward_pane:
+                val seq = _encode_pane_sgr_v1(ev, layout.terminal_rect)
+                return CaretMouseRouteOutcomeV1(
+                    state: state,
+                    action: CaretUiActionV1.ForwardPaneMouse(seq),
+                    consumed_locally: false,
+                    forward_seq: seq
+                )
+            return CaretMouseRouteOutcomeV1(state: state, action: CaretUiActionV1.NoOp, consumed_locally: true, forward_seq: "")
+
+        case CaretMouseKindV1.Press:
+            val hit = _hit_test_controls(layout.controls, ev.col, ev.row)
+            if hit.is_some():
+                val c = hit.unwrap()
+                if c.enabled:
+                    return CaretMouseRouteOutcomeV1(
+                        state: _with_pressed(state, c.control_id, layout.revision),
+                        action: CaretUiActionV1.NoOp,
+                        consumed_locally: true,
+                        forward_seq: ""
+                    )
+                return CaretMouseRouteOutcomeV1(
+                    state: _clear_pressed(state),
+                    action: CaretUiActionV1.NoOp,
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            if in_composer:
+                return CaretMouseRouteOutcomeV1(
+                    state: _with_pressed(state, "__composer__", layout.revision),
+                    action: CaretUiActionV1.NoOp,
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            if in_terminal:
+                val fseq = if can_forward_pane: _encode_pane_sgr_v1(ev, layout.terminal_rect) else: ""
+                val local = not can_forward_pane
+                return CaretMouseRouteOutcomeV1(
+                    state: _with_pressed(state, "__terminal_pane__", layout.revision),
+                    action: CaretUiActionV1.NoOp,
+                    consumed_locally: local,
+                    forward_seq: fseq
+                )
+            if in_roster:
+                return CaretMouseRouteOutcomeV1(
+                    state: _with_pressed(state, "__roster__", layout.revision),
+                    action: CaretUiActionV1.NoOp,
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            return CaretMouseRouteOutcomeV1(
+                state: _clear_pressed(state),
+                action: CaretUiActionV1.NoOp,
+                consumed_locally: true,
+                forward_seq: ""
+            )
+
+        case CaretMouseKindV1.Release:
+            val cleared = _clear_pressed(state)
+            val hit = _hit_test_controls(layout.controls, ev.col, ev.row)
+            if hit.is_some():
+                val c = hit.unwrap()
+                if c.enabled and state.pressed_control_id == c.control_id and state.pressed_revision == layout.revision:
+                    return CaretMouseRouteOutcomeV1(
+                        state: cleared,
+                        action: c.action,
+                        consumed_locally: true,
+                        forward_seq: ""
+                    )
+                return CaretMouseRouteOutcomeV1(
+                    state: cleared,
+                    action: CaretUiActionV1.NoOp,
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            if in_composer:
+                if state.pressed_control_id == "__composer__" and state.pressed_revision == layout.revision:
+                    return CaretMouseRouteOutcomeV1(
+                        state: cleared,
+                        action: CaretUiActionV1.FocusComposer,
+                        consumed_locally: true,
+                        forward_seq: ""
+                    )
+                return CaretMouseRouteOutcomeV1(
+                    state: cleared,
+                    action: CaretUiActionV1.NoOp,
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            if in_roster and not in_terminal:
+                if state.pressed_control_id == "__roster__" and state.pressed_revision == layout.revision:
+                    return CaretMouseRouteOutcomeV1(
+                        state: cleared,
+                        action: CaretUiActionV1.SelectRosterRow(ev.row - layout.roster_rect.y),
+                        consumed_locally: true,
+                        forward_seq: ""
+                    )
+                return CaretMouseRouteOutcomeV1(
+                    state: cleared,
+                    action: CaretUiActionV1.NoOp,
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            if in_terminal:
+                if state.pressed_control_id == "__terminal_pane__" and state.pressed_revision == layout.revision:
+                    val delta_ms = ev.timestamp_ms - state.last_pane_click_ms
+                    val is_double = state.last_pane_click_ms >= 0 and delta_ms >= 0 and delta_ms <= DOUBLE_CLICK_WINDOW_MS_V1
+                    if is_double:
+                        val reset_state = CaretMouseRouterStateV1(
+                            pressed_control_id: "",
+                            pressed_revision: -1,
+                            last_pane_click_ms: -10000,
+                            last_pane_click_col: -1,
+                            last_pane_click_row: -1
+                        )
+                        return CaretMouseRouteOutcomeV1(
+                            state: reset_state,
+                            action: CaretUiActionV1.ToggleMaximize,
+                            consumed_locally: true,
+                            forward_seq: ""
+                        )
+                    val recorded_state = CaretMouseRouterStateV1(
+                        pressed_control_id: "",
+                        pressed_revision: -1,
+                        last_pane_click_ms: ev.timestamp_ms,
+                        last_pane_click_col: ev.col,
+                        last_pane_click_row: ev.row
+                    )
+                    val fseq = if can_forward_pane: _encode_pane_sgr_v1(ev, layout.terminal_rect) else: ""
+                    val local = not can_forward_pane
+                    return CaretMouseRouteOutcomeV1(
+                        state: recorded_state,
+                        action: CaretUiActionV1.FocusTerminalPane,
+                        consumed_locally: local,
+                        forward_seq: fseq
+                    )
+                return CaretMouseRouteOutcomeV1(
+                    state: cleared,
+                    action: CaretUiActionV1.NoOp,
+                    consumed_locally: true,
+                    forward_seq: ""
+                )
+            return CaretMouseRouteOutcomeV1(
+                state: cleared,
+                action: CaretUiActionV1.NoOp,
+                consumed_locally: true,
+                forward_seq: ""
+            )
+
+export MOUSE_ENABLE_SEQ_V1, MOUSE_DISABLE_SEQ_V1, DOUBLE_CLICK_WINDOW_MS_V1,
+    CaretMouseKindV1, CaretMouseButtonV1, CaretMouseEventV1, CaretRectV1,
+    CaretUiActionV1, CaretHitControlV1, CaretDialogLayerV1,
+    CaretLayoutSnapshotV1, CaretMouseRouterStateV1, CaretMouseRouteOutcomeV1,
+    caret_rect_v1, caret_rect_contains_v1, new_mouse_router_state_v1,
+    split_mouse_prefix_len_v1, decode_sgr_mouse_bytes_v1, route_mouse_event_v1

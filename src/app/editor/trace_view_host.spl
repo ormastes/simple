@@ -1,0 +1,192 @@
+# Editor view host: renders a registered extension view (schema v2 `views`)
+# through its declared content provider. The trace explorer's provider
+# `trace.explorer_provider` is rendered by app.traceability.ide_view_render.
+# REQ-CARET-EXT-003, REQ-CARET-TRC-001.
+
+use std.editor.extensions.host.{ExtensionHost}
+use std.common.traceability.model.{TraceGraph}
+use std.common.traceability.evidence_model.{TraceQualification}
+use std.common.traceability.query_nodes_v1.{TraceNodeQueryV1}
+use std.common.traceability.query_refs_v1.{TraceReferenceQueryV1}
+use app.traceability.ide_view_render.{trace_view_lines, refs_view_lines, view_state_lines, TraceViewState}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use app.traceability.query_options_v1.{TraceQueryOptionsV1}
+use app.traceability.query_snapshot_v1.{trace_query_build_snapshot_v1}
+use std.common.traceability.trace_ids_v1.*
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.selection_v1.{TraceSelectionV1}
+use std.common.traceability.coverage_v1.{TraceCoverageRecordV1, trace_coverage_format_v1}
+use std.common.traceability.enforce_types_v1.{TraceEnforceDiagnosticV1}
+use std.common.traceability.model_v2.{TraceDefectSummaryEntryV1}
+use app.traceability.query_scenario_matrix_v1.{ScenarioMatrixProjectionV1, cell_hit_status_name}
+
+# `snapshot` is the revision the user selected; `expected_generation` (when
+# non-empty) is the graph generation the caller's delta stream expects;
+# `source_present` is false when the pinned source blob could not be read.
+struct TraceViewInput:
+    graph: TraceGraph
+    query: TraceNodeQueryV1
+    quals: [TraceQualification]
+    snapshot: text
+    refs: TraceReferenceQueryV1? = None
+    source_present: bool = true
+    expected_generation: text = ""
+
+fn _view_provider(host: ExtensionHost, view_id: text) -> text:
+    for entry in host.view_registry:
+        if entry.view.id == view_id:
+            return entry.view.provider
+    ""
+
+# True when `view_id` is registered with the trace explorer provider, i.e. a
+# snapshot is worth loading for it.
+fn view_host_uses_trace(host: ExtensionHost, view_id: text) -> bool:
+    host.view_registered(view_id) and _view_provider(host, view_id) == "trace.explorer_provider"
+
+# Canonical snapshot build (same service the trace CLI list/show/refs uses),
+# worktree preview, default list of requirements. No qualifications source is
+# wired, so badges render as structural only.
+fn view_host_load_input() -> Result<TraceViewInput, text>:
+    val options = TraceQueryOptionsV1(operation: "list", kind: "requirements", snapshot: "worktree")
+    val build = trace_query_build_snapshot_v1(options)?
+    val snapshot = build.graph.subject.snapshot_id
+    val query = TraceNodeQueryV1(snapshot_id: snapshot, operation: "list", kind: "requirements", limit: TracePageLimitV1(value: 100))
+    # The request was issued against the graph just built.
+    Ok(view_host_input_from_graph(build.graph, ".", build.graph.generation_id, query))
+
+# True when every file locator's pinned blob is still readable under `root`
+# with exactly the recorded content hash (a deleted or changed blob is missing).
+fn trace_source_blobs_present(graph: TraceGraph, root: text) -> bool:
+    for loc in graph.locators:
+        if loc.blob_id == "":
+            continue
+        match file_read_regular_no_follow_bounded(root + "/" + loc.path, 1048576):
+            case Ok(content):
+                if "sha256:" + sha256_text(content) != loc.blob_id:
+                    return false
+            case Err(_): return false
+    true
+
+# Producer for `source_present` (locator blobs vs the worktree at `root`) and
+# `expected_generation` (the generation the request was issued against).
+fn view_host_input_from_graph(graph: TraceGraph, root: text, requested_generation: text, query: TraceNodeQueryV1) -> TraceViewInput:
+    TraceViewInput(graph: graph, query: query, quals: [], snapshot: graph.subject.snapshot_id,
+        source_present: trace_source_blobs_present(graph, root), expected_generation: requested_generation)
+
+fn _input_guard(i: TraceViewInput) -> [text]:
+    if not i.source_present:
+        return view_state_lines(TraceViewState.SourceMissing)
+    if i.expected_generation != "" and i.expected_generation != i.graph.generation_id:
+        return view_state_lines(TraceViewState.DeltaMismatch)
+    []
+
+# `input` is None while no trace snapshot is loaded: the view then says so
+# explicitly instead of rendering nothing.
+fn view_host_render(host: ExtensionHost, view_id: text, input: TraceViewInput?) -> [text]:
+    if not host.view_registered(view_id):
+        return ["unavailable: view not registered: " + view_id]
+    if not host.view_visible(view_id):
+        return ["unavailable: view hidden by when clause: " + view_id]
+    val provider = _view_provider(host, view_id)
+    if provider != "trace.explorer_provider":
+        return ["unavailable: no renderer for provider " + provider]
+    if val i = input:
+        val guard = _input_guard(i)
+        if guard.len() > 0:
+            return guard
+        if val rq = i.refs:
+            return refs_view_lines(i.graph, rq, i.quals, i.snapshot)
+        return trace_view_lines(i.graph, i.query, i.quals, i.snapshot)
+    view_state_lines(TraceViewState.SourceMissing)
+
+export TraceViewInput, view_host_render, view_host_uses_trace, view_host_load_input, view_host_input_from_graph
+
+@allow(primitive_api) # TraceEvidenceBundleV2 carries source_present boolean flag
+pub struct TraceEvidenceBundleV2:
+    selection: TraceSelectionV1
+    graph: TraceGraph
+    quals: [TraceQualification]
+    coverage: [TraceCoverageRecordV1]
+    matrices: [ScenarioMatrixProjectionV1]
+    defects: [TraceDefectSummaryEntryV1]
+    diagnostics: [TraceEnforceDiagnosticV1]
+    stale_banner: text
+    page_complete: TracePageCompletenessV1
+    next_cursor: text
+    source_present: bool
+
+pub fn view_host_input_for_selection_v2(
+    selection: TraceSelectionV1,
+    graph: TraceGraph,
+    quals: [TraceQualification],
+    coverage: [TraceCoverageRecordV1],
+    matrices: [ScenarioMatrixProjectionV1],
+    defects: [TraceDefectSummaryEntryV1],
+    diagnostics: [TraceEnforceDiagnosticV1],
+    stale_banner: text,
+    page_complete: TracePageCompletenessV1,
+    next_cursor: text,
+    root: text
+) -> TraceEvidenceBundleV2:
+    TraceEvidenceBundleV2(
+        selection: selection,
+        graph: graph,
+        quals: quals,
+        coverage: coverage,
+        matrices: matrices,
+        defects: defects,
+        diagnostics: diagnostics,
+        stale_banner: stale_banner,
+        page_complete: page_complete,
+        next_cursor: next_cursor,
+        source_present: trace_source_blobs_present(graph, root)
+    )
+
+fn _render_evidence_summary_lines_v2(bundle: TraceEvidenceBundleV2) -> [text]:
+    var unique_mods: [text] = []
+    var declared_mods: [text] = []
+    for proj in bundle.matrices:
+        for cid in proj.unique_executed_ids:
+            if cid != "" and not unique_mods.contains(cid):
+                unique_mods.push(cid)
+        for cell in proj.cells:
+            for m in cell.modules:
+                if m.executed and m.canonical_id != "" and not unique_mods.contains(m.canonical_id):
+                    unique_mods.push(m.canonical_id)
+                if m.declared and m.canonical_id != "" and not declared_mods.contains(m.canonical_id):
+                    declared_mods.push(m.canonical_id)
+
+    var reopened_cnt: i64 = 0
+    var rec_sum: i64 = 0
+    for d in bundle.defects:
+        if d.reopened:
+            reopened_cnt = reopened_cnt + 1
+        rec_sum = rec_sum + d.recurrence_count
+
+    var lines: [text] = [
+        "selection: " + bundle.selection.entity_id + " @ " + bundle.selection.snapshot_id + " (gen=" + bundle.selection.graph_generation_id + ")",
+        "unique_executed_modules: " + unique_mods.len().to_text() + " (declared=" + declared_mods.len().to_text() + ")",
+        "defects_reopened: " + reopened_cnt.to_text() + " (recurrences=" + rec_sum.to_text() + ")"
+    ]
+    for rec in bundle.coverage:
+        lines.push("coverage: " + trace_coverage_format_v1(rec))
+    lines
+
+pub fn view_host_render_evidence_lines_v2(bundle: TraceEvidenceBundleV2) -> [text]:
+    var lines: [text] = []
+    if not bundle.source_present:
+        return view_state_lines(TraceViewState.SourceMissing)
+    if bundle.stale_banner != "":
+        lines.push("STALE: " + bundle.stale_banner)
+    for sl in _render_evidence_summary_lines_v2(bundle):
+        lines.push(sl)
+    if bundle.page_complete == TracePageCompletenessV1.Partial:
+        lines.push("PARTIAL_PAGE cursor=" + bundle.next_cursor)
+    else:
+        lines.push("PAGE_COMPLETE")
+    for d in bundle.diagnostics:
+        lines.push(d.code + ": " + d.message + " -> " + d.repair_target)
+    lines
+
+export TraceEvidenceBundleV2, view_host_input_for_selection_v2, view_host_render_evidence_lines_v2

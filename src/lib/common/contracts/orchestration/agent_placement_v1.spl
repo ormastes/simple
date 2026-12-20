@@ -1,0 +1,63 @@
+# Bridge retained AgentSession policy to the existing placement engine.
+# Host rows are supplied by the authenticated inventory owner, not by SDN.
+use std.common.contracts.orchestration.agent_policy_resolution_v1.AgentPolicyResolutionV1
+use std.common.contracts.orchestration.placement_v1.*
+use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
+
+pub struct AgentPlacementHostV1:
+    pool_namespace: text
+    trust_class: text
+    host: PlacementHostV1
+
+pub struct AgentPlacementProposalV1:
+    source_digest: text
+    catalog_digest: text
+    pool_namespace: text
+    runtime_policy_name: text
+    placement: PlacementPlanV1
+
+# @allow(primitive_api) reviewed: allow_preferred is the placement_v1 request flag, passed through unchanged
+pub fn plan_agent_placement_v1(policy: AgentPolicyResolutionV1, inventory: [AgentPlacementHostV1],
+        gpu_mode: text, allow_preferred: bool) -> Result<AgentPlacementProposalV1, text>:
+    if inventory.len() > 4096: return Err("host-inventory-bound")
+    if not builder_digest_valid_v1(policy.source_digest) or not builder_digest_valid_v1(policy.catalog_digest):
+        return Err("agent-policy-digest-invalid")
+    val session = policy.session
+    val pool = policy.pool
+    val runtime = policy.runtime
+    if session.meta.ns != pool.meta.ns or session.meta.ns != runtime.meta.ns or session.meta.ns != policy.profile.meta.ns:
+        return Err("agent-policy-namespace-mismatch")
+    if session.resource_profile_ref != policy.profile.meta.name or session.host_pool_ref != pool.meta.name or session.runtime_class_ref != runtime.meta.name:
+        return Err("agent-policy-reference-mismatch")
+    if not pool.runtime_class_refs.contains(runtime.meta.name): return Err("agent-runtime-not-allowed-by-pool")
+    if pool.execution_os != runtime.execution_os or session.template.os_name != runtime.execution_os:
+        return Err("agent-execution-os-conflict")
+    if pool.architecture != runtime.architecture: return Err("agent-architecture-conflict")
+    if runtime.provider != "podman" or runtime.execution_os != "linux" or runtime.isolation != "rootless":
+        return Err("agent-runtime-placement-unsupported")
+    if pool.trust_class == "": return Err("agent-trust-policy-empty")
+    # Policy resource names may be customized. The native provider identity is
+    # derived explicitly, never inferred from the spelling of the policy name.
+    val request = PlacementRequestV1(pool_id: pool.meta.name, execution_os: runtime.execution_os,
+        architecture: runtime.architecture, runtime_class: "podman-rootless", profile: policy.profile,
+        gpu_mode: gpu_mode, allow_preferred: allow_preferred)
+    var eligible: [PlacementHostV1] = []
+    var refusals: [PlacementRejectionV1] = []
+    var seen: Dict<text, bool> = {}
+    for row in inventory:
+        val id = row.host.ledger.capacity.physical_host_id
+        if not builder_identifier_valid_v1(id): return Err("invalid-physical-host-id")
+        # Validate identity uniqueness before policy filtering. A filtered row
+        # must not hide a second claim against the same physical capacity.
+        if seen.contains_key(id): return Err("duplicate-physical-host")
+        seen[id] = true
+        if row.pool_namespace != pool.meta.ns:
+            refusals.push(PlacementRejectionV1(physical_host_id: id, reason: "host-pool-namespace-mismatch"))
+        elif row.trust_class != pool.trust_class:
+            refusals.push(PlacementRejectionV1(physical_host_id: id, reason: "host-trust-class-mismatch"))
+        else:
+            eligible.push(row.host)
+    var plan = plan_host_placement_v1(request, eligible)?
+    for refusal in refusals: plan.rejected.push(refusal)
+    Ok(AgentPlacementProposalV1(source_digest: policy.source_digest, catalog_digest: policy.catalog_digest,
+        pool_namespace: pool.meta.ns, runtime_policy_name: runtime.meta.name, placement: plan))

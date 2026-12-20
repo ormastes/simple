@@ -1,0 +1,152 @@
+"""
+## Purpose and audience
+Purpose: Pin where Chrome 159 puts auto-width form controls placed by
+`right` (left auto) inside their own `position:relative` parent -- a text
+`<input>`, a `<textarea>`, an `<input type=submit>` and a `<select>` -- at
+device scale 1 and 4. The parent is the containing block, so the main
+layout pass places each box from `absolute_outer_width`; its shrink-to-fit
+arm measured the control's max-content (its label or value text, or
+nothing) instead of the control's own intrinsic width (`size` / `cols`
+columns, the widest option + arrow, the button label), so each box sat
+that difference right of Chrome: the input 177 CSS px, the textarea 135,
+the select 21. Controls under a static parent were right, because the
+containing-block pass re-places them from their laid-out width.
+At k > 1 a right-anchored `<input type=submit>` also pens its label from
+its exact left (right edge minus label + frame), not from the device
+column its box rounds to: `right:40px` `Go` was 0.31 device px right.
+A `<button>` placed by `right` alone keeps that right edge and starts at
+right minus its EXACT width (device-shaped at k > 1); base placed it the
+whole-px width back and snapped the right edge 1 px short.
+Red on base 827a1fc6272: AC-1 .. AC-7 all fail; AC-3 also fails
+with the layout fix alone.
+Audience: web renderer layout (absolute placement of form controls).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=1|4`, window 300x320). Border spans at each
+control's middle row; values are device (r,g,b), the border (148,163,184).
+1x: input 95..277, textarea 90..271, submit 253..284, select 218..274.
+4x: input 400..1110, textarea 363..1089, submit 1011..1137, select 874..1098.
+Base (2a8dd4e8307) 1x: input from 272, select 239..295, textarea and
+submit clipped at the viewport edge.
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-ABS-RIGHT-CONTROL-INTRINSIC-W-001 — a right-anchored auto-width form control whose containing block is its parent is placed from its intrinsic control width.
+"""
+# @tag: unit, browser_engine, form_controls, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 240
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .c{{position:relative;width:280px;height:220px;margin:5px}} .c>*{{position:absolute;border:1px solid #94a3b8}}</style></head><body><div class=\"c\"><input value=\"Beta\" style=\"right:7.3px;top:5px\"><textarea style=\"right:12.6px;top:45px\">Alpha</textarea><input type=\"submit\" value=\"Go\" style=\"right:0.45px;top:120px\"><select style=\"right:10.25px;top:160px\"><option>Alpha</option></select></div></body></html>"
+
+val SUBMIT_PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}</style></head><body><input type=\"submit\" value=\"Go\" style=\"position:absolute;right:40px;top:10px\"></body></html>"
+
+val FIXED_PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}</style></head><body><input value=\"Beta\" style=\"position:fixed;right:7.3px;top:5px;border:1px solid #94a3b8\"><input type=\"submit\" value=\"Go\" style=\"position:fixed;right:40px;top:60px\"></body></html>"
+
+val BUTTON_PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} button{{border:1px solid #94a3b8}}</style></head><body><button style=\"position:absolute;right:100px;top:10px\">Alpha</button><button style=\"position:absolute;right:100.25px;top:50px\">Alpha</button><button style=\"position:fixed;right:100px;top:90px\">Alpha</button><button style=\"position:fixed;right:60.6px;top:130px\">Alpha</button><div style=\"position:relative;width:280px;height:40px;top:170px;margin-left:5px\"><button style=\"position:absolute;right:7.3px;top:0\">Alpha</button></div></body></html>"
+
+val W: [i32] = [255, 255, 255]
+val B: [i32] = [148, 163, 184]
+
+# "(x,y)=r,g,b" for each cell: Chrome's value when every channel is within
+# 8, else ours.
+fn _cells(px: [u32], dev_w: i32, xs: [i32], ys: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        val p = px[ys[i] * dev_w + xs[i]]
+        val got: [i32] = [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+        var close = true
+        var ch = 0
+        while ch < 3:
+            if (got[ch] - chrome[i][ch]).abs() > 8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({xs[i]},{ys[i]})={shown[0]},{shown[1]},{shown[2]} "
+        i = i + 1
+    s
+
+fn _want(xs: [i32], ys: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        s = s + "({xs[i]},{ys[i]})={chrome[i][0]},{chrome[i][1]},{chrome[i][2]} "
+        i = i + 1
+    s
+
+describe "Right-anchored form controls in a positioned parent keep Chrome's edges (Chrome 159)":
+    it "AC-1: at 1x the input, textarea, submit and select borders sit where Chrome paints them":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * CSS_H) as i64)
+        val xs: [i32] = [94, 95, 277, 278, 89, 90, 271, 272, 252, 253, 284, 285, 217, 218]
+        val ys: [i32] = [20, 20, 20, 20, 85, 85, 85, 85, 130, 130, 130, 130, 172, 172]
+        val chrome: [[i32]] = [W, B, B, W, W, B, B, W, W, B, B, W, W, B]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-2: at 4x the same borders sit on Chrome's device columns":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        val xs: [i32] = [399, 400, 1110, 1111, 362, 363, 1089, 1090, 1010, 1011, 1137, 1138, 873, 874, 1098, 1099]
+        val ys: [i32] = [80, 80, 80, 80, 340, 340, 340, 340, 520, 520, 520, 520, 688, 688, 688, 688]
+        val chrome: [[i32]] = [W, B, B, W, W, B, B, W, W, B, B, W, W, B, B, W]
+        expect(_cells(px, CSS_W * 4, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-3: at 4x a right:40px submit inks its `Go` label on Chrome's columns":
+        # Chrome: the box paints 905..1039 (right 1040 minus the 135 device
+        # px it rounds to) and the label pens from its exact left, 1040 minus
+        # k x (label + frame); base pens 0.31 device px right of it.
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(SUBMIT_PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        val xs: [i32] = [939, 944, 958, 974, 980, 985, 1000, 1005]
+        val ys: [i32] = [82, 82, 82, 82, 82, 82, 82, 82]
+        val chrome: [[i32]] = [[130, 130, 130], [110, 110, 110], [168, 168, 168], [179, 179, 179], [174, 174, 174], [93, 93, 93], [128, 128, 128], [133, 133, 133]]
+        expect(_cells(px, CSS_W * 4, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-4: at 4x the same controls in a flex parent sit on the same device columns":
+        # A flex container places its abspos children at its own sites; base
+        # left each box its device extra width off (the input 21 device px).
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE.replace("margin:5px}}", "margin:5px;display:flex}}"), CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        val xs: [i32] = [399, 400, 1110, 1111, 362, 363, 1089, 1090, 1010, 1011, 1137, 1138, 873, 874, 1098, 1099]
+        val ys: [i32] = [80, 80, 80, 80, 340, 340, 340, 340, 520, 520, 520, 520, 688, 688, 688, 688]
+        val chrome: [[i32]] = [W, B, B, W, W, B, B, W, W, B, B, W, W, B, B, W]
+        expect(_cells(px, CSS_W * 4, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-5: at 4x viewport-fixed controls placed by right keep Chrome's edges":
+        # The main pass places a viewport-fixed box for good; base left the
+        # input 21 device px and the submit 1 device px left of Chrome.
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(FIXED_PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        val G: [i32] = [118, 118, 118]
+        val xs: [i32] = [459, 460, 1170, 1171, 904, 905, 1039, 1040]
+        val ys: [i32] = [64, 64, 64, 64, 300, 300, 300, 300]
+        val chrome: [[i32]] = [W, B, B, W, W, G, G, W]
+        expect(_cells(px, CSS_W * 4, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-6: at 1x a `<button>` placed by right alone keeps the right edge (abs and fixed)":
+        # `Alpha` with a 1 px border is 48.09 px: Chrome paints 152..199
+        # under `right:100px` and 191..238 under fixed `right:60.6px`; base
+        # placed it 49 px back and snapped its right edge (151..198).
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(BUTTON_PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * CSS_H) as i64)
+        val xs: [i32] = [151, 152, 199, 200, 190, 191, 238, 239]
+        val ys: [i32] = [15, 15, 15, 15, 135, 135, 135, 135]
+        val chrome: [[i32]] = [W, B, B, W, W, B, B, W]
+        expect(_cells(px, CSS_W, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-7: at 4x the same buttons sit on Chrome's device columns":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(BUTTON_PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        val xs: [i32] = [607, 608, 799, 800, 764, 765, 957, 958]
+        val ys: [i32] = [60, 60, 60, 60, 540, 540, 540, 540]
+        val chrome: [[i32]] = [W, B, B, W, W, B, B, W]
+        expect(_cells(px, CSS_W * 4, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))

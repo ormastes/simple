@@ -1,0 +1,1725 @@
+# Pure-Simple `simple-core` memory ABI wrappers.
+#
+# These are the first explicit host-primitive boundary for `simple-core`: the
+# Simple runtime archive owns the required `rt_*` symbols and delegates raw
+# allocation/memory operations to the platform C ABI.
+#
+# 2026-08-31: this file additionally owns the pure-Simple port of the C
+# runtime's struct-allocation registry and transient-array-scope machinery
+# (runtime_native.c is the specification; see
+# doc/08_tracking/bug/simple_core_lane_missing_heap_registry_abi_2026-08-22.md).
+#
+# Without pre-thread TLS startup, this is the existing single-threaded
+# bootstrap owner. The optional Linux AArch64 context keeps caller-local
+# transient state together. The process allocation tables below still need
+# their own synchronization before selecting this provider concurrently.
+#
+# Registries here are linear "ponytail" tables, matching the lane's existing
+# convention (core_array/core_enum/core_string): the C implementation's
+# open-addressing hash tables, tombstone-purge heuristics and side-buffer
+# release thresholds are PERFORMANCE choices, not semantics, and are
+# deliberately not ported.
+
+@unsafe(reason: "raw libc allocation; zero is the allocation-failure sentinel", capabilities: [ffi, raw_ptr])
+extern fn malloc(size: i64) -> i64
+@unsafe(reason: "raw libc zeroed allocation ABI; zero is the allocation-failure sentinel", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: i64, size: i64) -> i64
+@unsafe(reason: "raw libc release; pointer ownership is caller-established", capabilities: [ffi, raw_ptr])
+extern fn free(ptr: i64)
+@unsafe(reason: "raw libc reallocation; zero is failure and the input allocation remains owned; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn realloc(ptr: i64, size: i64) -> i64
+@unsafe(reason: "raw memory copy; source and destination extents are caller-established", capabilities: [ffi, raw_ptr])
+extern fn memcpy(dst: i64, src: i64, n: i64) -> i64
+@unsafe(reason: "raw memory fill; destination extent is caller-established", capabilities: [ffi, raw_ptr])
+extern fn memset(dst: i64, value: i64, n: i64) -> i64
+@unsafe(reason: "raw pointer read; allocation extent and alignment are validated by the wrapper", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "raw pointer write; allocation extent and alignment are validated by the wrapper", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "raw byte write; allocation extent is validated by the wrapper", capabilities: [ffi, raw_ptr])
+extern fn spl_store_u8(ptr: i64, offset: i64, value: i64)
+# Sibling-module heap registries (archive-internal, resolved at link time).
+extern fn array_is_valid(array: i64) -> i64
+extern fn array_object_release_candidate_v1(array: i64) -> bool
+extern fn array_items(array: i64) -> i64
+extern fn array_len_value(array: i64) -> i64
+extern fn array_cap(array: i64) -> i64
+extern fn array_flags(array: i64) -> i64
+extern fn rt_array_free(array: i64)
+extern fn dict_is_valid(dict: i64) -> i64
+extern fn dict_reclaim_transient(ptr: i64)
+@unsafe(reason: "dictionary owner exact header allocation size; contract: 0 means the operation failed", capabilities: [ffi])
+extern fn dict_header_bytes_v1() -> i64
+extern fn enum_is_valid(value: i64) -> i64
+extern fn enum_reclaim_transient(ptr: i64)
+extern fn rt_enum_payload(value: i64) -> i64
+extern fn closure_promotion_kind(value: i64) -> i64
+extern fn closure_reclaim_transient(ptr: i64)
+extern fn string_transient_state(value: i64) -> i64
+extern fn string_promote_clear(ptr: i64) -> i64
+extern fn string_reclaim_transient(ptr: i64) -> i64
+extern fn rt_string_len(value: i64) -> i64
+extern fn float_is_valid(value: i64) -> i64
+extern fn float_reclaim_transient(ptr: i64)
+extern fn snapshot_integer_box_is_valid(value: i64) -> i64
+extern fn snapshot_integer_box_reclaim(ptr: i64)
+@unsafe(reason: "reads ownership from a registry-validated array header", capabilities: [ffi, raw_ptr])
+extern fn snapshot_array_owner_checked(ptr: i64) -> i64
+@unsafe(reason: "queries ownership of a tagged numeric word through its registry", capabilities: [ffi])
+extern fn snapshot_box_owner(value: i64) -> i64
+
+# The bootstrap sentinel selects the original nonallocating single-thread
+# storage. Zero represents a caller with no TLS context and reads as empty.
+val TRANSIENT_BOOTSTRAP_STATE = -1
+val STATE_SCOPE_ID = 0
+val STATE_SCOPE_ACTIVE = 8
+val STATE_SCOPE_PAUSED = 16
+val STATE_PROMOTE_SHARE_OPEN = 24
+val STATE_OBJECTS_ITEMS = 32
+val STATE_OBJECTS_LEN = 40
+val STATE_OBJECTS_CAP = 48
+val STATE_RAW_ITEMS = 56
+val STATE_RAW_LEN = 64
+val STATE_RAW_CAP = 72
+val STATE_LAST_PROMOTED_NODE_COUNT = 80
+val STATE_LAST_PROMOTED_BYTE_COUNT = 88
+val STATE_SCOPE_PROMOTED_NODE_COUNT = 96
+val STATE_SCOPE_PROMOTED_BYTE_COUNT = 104
+val STATE_CLASSIFY_PTR = 112
+val STATE_CLASSIFY_BYTES = 120
+val STATE_PLAN_ITEMS = 128
+val STATE_PLAN_LEN = 136
+val STATE_PLAN_CAP = 144
+val STATE_SNAPSHOT_ACTIVE_OWNER = 152
+val STATE_SNAPSHOT_OWNER_DEPTH = 160
+val STATE_SNAPSHOT_NODES_LEFT = 168
+var legacy_transient_scope_id: i64 = 0
+var legacy_transient_scope_active: i64 = 0
+var legacy_transient_scope_paused: i64 = 0
+var legacy_transient_promote_share_open: i64 = 0
+var legacy_transient_objects_items: i64 = 0
+var legacy_transient_objects_len: i64 = 0
+var legacy_transient_objects_cap: i64 = 0
+var legacy_transient_raw_items: i64 = 0
+var legacy_transient_raw_len: i64 = 0
+var legacy_transient_raw_cap: i64 = 0
+var legacy_transient_last_promoted_node_count: i64 = 0
+var legacy_transient_last_promoted_byte_count: i64 = 0
+var legacy_transient_scope_promoted_node_count: i64 = 0
+var legacy_transient_scope_promoted_byte_count: i64 = 0
+var legacy_classify_ptr: i64 = 0
+var legacy_classify_bytes: i64 = 0
+var legacy_plan_items: i64 = 0
+var legacy_plan_len: i64 = 0
+var legacy_plan_cap: i64 = 0
+var legacy_snapshot_active_owner: i64 = 0
+var legacy_snapshot_owner_depth: i64 = 0
+var legacy_snapshot_nodes_left: i64 = 0
+var transient_scope_next_id: i64 = 1
+var snapshot_next_owner_id: i64 = 1
+
+@always_inline
+fn transient_state_read(state: i64, field: i64) -> i64:
+    if state > 0:
+        unsafe(capabilities: [ffi, raw_ptr]): return spl_load_i64(state, field)
+    if state == 0: return 0
+    match field:
+        case 0: legacy_transient_scope_id
+        case 8: legacy_transient_scope_active
+        case 16: legacy_transient_scope_paused
+        case 24: legacy_transient_promote_share_open
+        case 32: legacy_transient_objects_items
+        case 40: legacy_transient_objects_len
+        case 48: legacy_transient_objects_cap
+        case 56: legacy_transient_raw_items
+        case 64: legacy_transient_raw_len
+        case 72: legacy_transient_raw_cap
+        case 80: legacy_transient_last_promoted_node_count
+        case 88: legacy_transient_last_promoted_byte_count
+        case 96: legacy_transient_scope_promoted_node_count
+        case 104: legacy_transient_scope_promoted_byte_count
+        case 112: legacy_classify_ptr
+        case 120: legacy_classify_bytes
+        case 128: legacy_plan_items
+        case 136: legacy_plan_len
+        case 144: legacy_plan_cap
+        case 152: legacy_snapshot_active_owner
+        case 160: legacy_snapshot_owner_depth
+        case 168: legacy_snapshot_nodes_left
+        case _: 0
+
+@always_inline
+fn transient_state_write(state: i64, field: i64, value: i64):
+    if state > 0:
+        unsafe(capabilities: [ffi, raw_ptr]): spl_store_i64(state, field, value)
+        return
+    if state == 0: return
+    match field:
+        case 0: legacy_transient_scope_id = value
+        case 8: legacy_transient_scope_active = value
+        case 16: legacy_transient_scope_paused = value
+        case 24: legacy_transient_promote_share_open = value
+        case 32: legacy_transient_objects_items = value
+        case 40: legacy_transient_objects_len = value
+        case 48: legacy_transient_objects_cap = value
+        case 56: legacy_transient_raw_items = value
+        case 64: legacy_transient_raw_len = value
+        case 72: legacy_transient_raw_cap = value
+        case 80: legacy_transient_last_promoted_node_count = value
+        case 88: legacy_transient_last_promoted_byte_count = value
+        case 96: legacy_transient_scope_promoted_node_count = value
+        case 104: legacy_transient_scope_promoted_byte_count = value
+        case 112: legacy_classify_ptr = value
+        case 120: legacy_classify_bytes = value
+        case 128: legacy_plan_items = value
+        case 136: legacy_plan_len = value
+        case 144: legacy_plan_cap = value
+        case 152: legacy_snapshot_active_owner = value
+        case 160: legacy_snapshot_owner_depth = value
+        case 168: legacy_snapshot_nodes_left = value
+        case _: return
+
+@when(os="linux"):
+@when(arch="aarch64"):
+@unsafe(reason: "create an immutable TLS key during dedicated runtime startup", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_tls_create_process_owned_v1(bytes: i64, destructor: fn(*mut u8)) -> i64
+@unsafe(reason: "look up the calling pthread's local context", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_tls_peek_v1(descriptor: i64) -> i64
+@unsafe(reason: "attach a zeroed context to the calling pthread", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_tls_acquire_v1(descriptor: i64) -> i64
+@unsafe(reason: "detach the current pthread's context for explicit teardown", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_tls_take_v1(descriptor: i64) -> i64
+@unsafe(reason: "publish the generation of a fresh raw allocation before exposure", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_register_v1(address: i64) -> i64
+@unsafe(reason: "observe an existing live generation without registering or reviving it", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_live_v1(address: i64) -> i64
+@unsafe(reason: "publish only an exact enum generation detached by successful promotion", capabilities: [ffi, raw_ptr])
+extern fn core_enum_publish_promoted_v1(ptr: i64, generation: i64)
+@unsafe(reason: "claim the exact allocation before raw metadata retirement or resize", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_claim_v1(address: i64, expected: i64) -> i64
+@unsafe(reason: "finish the exact claim after its bytes have been released", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_finish_v1(address: i64, claimed: i64) -> bool
+@unsafe(reason: "cancel the claim of the original allocation on resize failure", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_cancel_v1(address: i64, claimed: i64) -> bool
+extern fn core_runtime_allocation_generation_ready_v1() -> bool
+extern fn core_runtime_allocation_generation_publish_v1() -> bool
+extern fn core_runtime_metadata_lock_start_v1() -> bool
+extern fn core_runtime_metadata_lock_ready_v1() -> bool
+extern fn core_runtime_metadata_lock_v1(slot: i64) -> bool
+extern fn core_runtime_metadata_unlock_v1(slot: i64) -> bool
+@unsafe(reason: "terminate when the initialized ownership lock cannot settle a published scope", capabilities: [ffi])
+extern fn _exit(code: i32)
+
+fn transient_reclaim_uninstalled_v1(kind: i64, ptr: i64, generation: i64) -> i8:
+    0
+
+var transient_tls_key: i64 = 0
+var transient_reclaim_generation_owner: fn(i64, i64, i64) -> i8 = transient_reclaim_uninstalled_v1
+var transient_process_owner: i64 = 0
+val ALLOCATOR_METADATA_SLOT = 0
+
+# The startup coordinator attests that every kind has generation-aware
+# publication, rollback, direct release and exact-generation reclaim wired
+# through this dispatch. A partial provider cannot start the TLS lane.
+# reason: low-level runtime TLS startup boundary accepts raw kind bitmask and status boolean
+@unsafe(reason: "call before any pure allocation or worker with every generation-aware object owner installed", capabilities: [ffi, raw_ptr])
+@allow(primitive_api)
+pub fn core_memory_transient_tls_start_v1(reclaim: fn(i64, i64, i64) -> i8, owner_kinds: i64) -> bool:
+    if owner_kinds != TRANSIENT_OWNED_KIND_MASK:
+        return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if reclaim == nil:
+            return false
+    if core_runtime_allocation_generation_ready_v1():
+        return transient_tls_key != 0
+    if not core_runtime_metadata_lock_start_v1(): return false
+    if transient_tls_key == 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            val key = core_runtime_tls_create_process_owned_v1(176, transient_dispose_callback)
+            if key == 0: return false
+            transient_reclaim_generation_owner = reclaim
+            transient_tls_key = key
+    core_runtime_allocation_generation_publish_v1()
+
+@unsafe(reason: "drain the current pthread using the same callback as normal worker exit", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_memory_transient_tls_drain_v1() -> bool:
+    if transient_tls_key == 0 or not core_runtime_allocation_generation_ready_v1(): return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if core_runtime_tls_peek_v1(transient_tls_key) == 0: return true
+        val state = core_runtime_tls_take_v1(transient_tls_key)
+        if state == 0: return false
+        transient_dispose_callback(state as *mut u8)
+    true
+
+fn transient_state_peek() -> i64:
+    if not core_runtime_allocation_generation_ready_v1(): return TRANSIENT_BOOTSTRAP_STATE
+    unsafe(capabilities: [ffi, raw_ptr]): core_runtime_tls_peek_v1(transient_tls_key)
+
+fn transient_state_acquire() -> i64:
+    if not core_runtime_allocation_generation_ready_v1(): return TRANSIENT_BOOTSTRAP_STATE
+    unsafe(capabilities: [ffi, raw_ptr]): core_runtime_tls_acquire_v1(transient_tls_key)
+
+fn transient_reserve_scope(state: i64) -> i64:
+    if state == TRANSIENT_BOOTSTRAP_STATE: return transient_next_scope_id()
+    if not core_runtime_metadata_lock_v1(ALLOCATOR_METADATA_SLOT): return 0
+    var id: i64 = 0
+    if transient_process_owner == 0:
+        id = transient_next_scope_id()
+        if id != 0: transient_process_owner = state
+    transient_unlock_owner()
+    id
+
+fn transient_release_scope(state: i64):
+    if state == TRANSIENT_BOOTSTRAP_STATE: return
+    if not core_runtime_metadata_lock_v1(ALLOCATOR_METADATA_SLOT):
+        unsafe(capabilities: [ffi]): _exit(127)
+        return
+    if transient_process_owner == state: transient_process_owner = 0
+    transient_unlock_owner()
+
+# Match the C memory owner's process-wide raw-operation gate. This check
+# precedes all registry access by public free/realloc. New allocations are
+# allowed in a foreign caller and are persistent while its own scope is idle.
+fn transient_raw_thread_allows(state: i64) -> bool:
+    if state == TRANSIENT_BOOTSTRAP_STATE: return true
+    if not core_runtime_metadata_lock_v1(ALLOCATOR_METADATA_SLOT): return false
+    val allowed = transient_process_owner == 0 or transient_process_owner == state
+    transient_unlock_owner()
+    allowed
+
+fn transient_fresh_generation(state: i64, ptr: i64) -> i64:
+    if state == TRANSIENT_BOOTSTRAP_STATE: return 0
+    unsafe(capabilities: [ffi, raw_ptr]): core_runtime_allocation_generation_register_v1(ptr)
+
+fn transient_live_generation(state: i64, ptr: i64) -> i64:
+    if state == TRANSIENT_BOOTSTRAP_STATE: return 0
+    unsafe(capabilities: [ffi, raw_ptr]): core_runtime_allocation_generation_live_v1(ptr)
+
+fn transient_claim_allocation(state: i64, ptr: i64, generation: i64) -> i64:
+    if state == TRANSIENT_BOOTSTRAP_STATE: return 0
+    unsafe(capabilities: [ffi, raw_ptr]): core_runtime_allocation_generation_claim_v1(ptr, generation)
+
+fn transient_publish_enum(ptr: i64, generation: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        core_enum_publish_promoted_v1(ptr, generation)
+
+fn transient_finish_allocation(ptr: i64, claimed: i64):
+    if claimed > 0:
+        unsafe(capabilities: [ffi, raw_ptr]): core_runtime_allocation_generation_finish_v1(ptr, claimed)
+
+fn transient_cancel_allocation(ptr: i64, claimed: i64):
+    if claimed > 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            # The original is still live and exclusively claimed. Failure
+            # here would let the caller proceed with the generation still claimed.
+            if not core_runtime_allocation_generation_cancel_v1(ptr, claimed): _exit(127)
+
+fn transient_reclaim_generation(kind: i64, ptr: i64, generation: i64):
+    if generation > 0:
+        transient_reclaim_generation_owner(kind, ptr, generation)
+
+# Slot 0 protects only the process metadata leaves. Readiness is published
+# before workers/fork and stays fixed once concurrent use begins.
+fn raw_metadata_ready() -> bool:
+    core_runtime_metadata_lock_ready_v1()
+
+fn raw_metadata_enter() -> bool:
+    not raw_metadata_ready() or core_runtime_metadata_lock_v1(ALLOCATOR_METADATA_SLOT)
+
+fn raw_metadata_leave():
+    if raw_metadata_ready():
+        transient_unlock_owner()
+
+@unsafe(reason: "fail closed rather than release storage with still-published metadata", capabilities: [ffi])
+fn raw_metadata_invariant_failure():
+    unsafe(capabilities: [ffi]): _exit(127)
+
+fn transient_unlock_owner():
+    if not core_runtime_metadata_unlock_v1(ALLOCATOR_METADATA_SLOT):
+        unsafe(capabilities: [ffi]): _exit(127)
+
+fn transient_next_snapshot_id(state: i64) -> i64:
+    if state == TRANSIENT_BOOTSTRAP_STATE: return transient_take_snapshot_id()
+    if not core_runtime_metadata_lock_v1(ALLOCATOR_METADATA_SLOT): return 0
+    val id = transient_take_snapshot_id()
+    transient_unlock_owner()
+    id
+
+@unsafe(reason: "dispose an exclusively owned detached caller context and its ledgers", capabilities: [ffi, raw_ptr])
+fn transient_dispose_callback(context: *mut u8):
+    if not core_runtime_allocation_generation_ready_v1():
+        unsafe(capabilities: [ffi]):
+            _exit(125)
+    val state = context as i64
+    transient_snapshot_dispose(state)
+    transient_scope_finish(state)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        free(transient_state_read(state, STATE_OBJECTS_ITEMS))
+        free(transient_state_read(state, STATE_RAW_ITEMS))
+        free(transient_state_read(state, STATE_PLAN_ITEMS))
+        free(state)
+
+@else:
+fn transient_state_peek() -> i64:
+    TRANSIENT_BOOTSTRAP_STATE
+fn transient_state_acquire() -> i64:
+    TRANSIENT_BOOTSTRAP_STATE
+fn transient_reserve_scope(state: i64) -> i64:
+    transient_next_scope_id()
+fn transient_release_scope(state: i64):
+    return
+fn transient_raw_thread_allows(state: i64) -> bool:
+    true
+fn transient_fresh_generation(state: i64, ptr: i64) -> i64:
+    0
+fn transient_live_generation(state: i64, ptr: i64) -> i64:
+    0
+fn transient_claim_allocation(state: i64, ptr: i64, generation: i64) -> i64:
+    0
+fn transient_publish_enum(ptr: i64, generation: i64):
+    return
+fn transient_finish_allocation(ptr: i64, claimed: i64):
+    return
+fn transient_cancel_allocation(ptr: i64, claimed: i64):
+    return
+fn transient_reclaim_generation(kind: i64, ptr: i64, generation: i64):
+    return
+fn transient_next_snapshot_id(state: i64) -> i64:
+    transient_take_snapshot_id()
+fn raw_metadata_ready() -> bool:
+    false
+fn raw_metadata_enter() -> bool:
+    true
+fn raw_metadata_leave():
+    return
+fn raw_metadata_invariant_failure():
+    return
+@end
+@else:
+fn transient_state_peek() -> i64:
+    TRANSIENT_BOOTSTRAP_STATE
+fn transient_state_acquire() -> i64:
+    TRANSIENT_BOOTSTRAP_STATE
+fn transient_reserve_scope(state: i64) -> i64:
+    transient_next_scope_id()
+fn transient_release_scope(state: i64):
+    return
+fn transient_raw_thread_allows(state: i64) -> bool:
+    true
+fn transient_fresh_generation(state: i64, ptr: i64) -> i64:
+    0
+fn transient_live_generation(state: i64, ptr: i64) -> i64:
+    0
+fn transient_claim_allocation(state: i64, ptr: i64, generation: i64) -> i64:
+    0
+fn transient_publish_enum(ptr: i64, generation: i64):
+    return
+fn transient_finish_allocation(ptr: i64, claimed: i64):
+    return
+fn transient_cancel_allocation(ptr: i64, claimed: i64):
+    return
+fn transient_reclaim_generation(kind: i64, ptr: i64, generation: i64):
+    return
+fn transient_next_snapshot_id(state: i64) -> i64:
+    transient_take_snapshot_id()
+fn raw_metadata_ready() -> bool:
+    false
+fn raw_metadata_enter() -> bool:
+    true
+fn raw_metadata_leave():
+    return
+fn raw_metadata_invariant_failure():
+    return
+@end
+
+fn transient_next_scope_id() -> i64:
+    val id = transient_scope_next_id
+    if id != 0:
+        transient_scope_next_id = if id == 4294967295: 0 else: id + 1
+    id
+
+fn transient_take_snapshot_id() -> i64:
+    val id = snapshot_next_owner_id
+    if id != 0:
+        snapshot_next_owner_id = if id == 9223372036854775807: 0 else: id + 1
+    id
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_memory_snapshot_context_v1(create: bool) -> i64:
+    if create: return transient_state_acquire()
+    transient_state_peek()
+
+pub fn core_memory_snapshot_current_owner_v1(state: i64) -> i64:
+    transient_state_read(state, STATE_SNAPSHOT_ACTIVE_OWNER)
+
+pub fn core_memory_snapshot_depth_v1(state: i64) -> i64:
+    transient_state_read(state, STATE_SNAPSHOT_OWNER_DEPTH)
+
+pub fn core_memory_snapshot_set_owner_v1(state: i64, owner: i64, depth: i64):
+    transient_state_write(state, STATE_SNAPSHOT_ACTIVE_OWNER, owner)
+    transient_state_write(state, STATE_SNAPSHOT_OWNER_DEPTH, depth)
+
+pub fn core_memory_snapshot_next_id_v1(state: i64) -> i64:
+    if state == 0: return 0
+    transient_next_snapshot_id(state)
+
+pub fn core_memory_snapshot_set_budget_v1(state: i64, budget: i64):
+    transient_state_write(state, STATE_SNAPSHOT_NODES_LEFT, budget)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_memory_snapshot_consume_node_v1(state: i64) -> bool:
+    val left = transient_state_read(state, STATE_SNAPSHOT_NODES_LEFT)
+    if left <= 0: return false
+    transient_state_write(state, STATE_SNAPSHOT_NODES_LEFT, left - 1)
+    true
+
+extern fn snapshot_owner_dispose_context_v1(state: i64)
+
+fn transient_snapshot_dispose(state: i64):
+    snapshot_owner_dispose_context_v1(state)
+
+pub fn rt_transient_promotion_stats_reset():
+    transient_stats_reset(transient_state_peek())
+
+pub fn rt_transient_array_scope_end() -> i8:
+    transient_scope_finish(transient_state_peek())
+
+# ----------------------------------------------------------------------------
+# Struct-allocation registry (spec: runtime_native.c rt_struct_alloc_register /
+# rt_struct_alloc_unregister / rt_struct_receiver_valid, :5737-:5775, :5834+).
+# Linear table, stride 16: ptr @0, bytes @8.
+# ----------------------------------------------------------------------------
+
+var struct_alloc_items: i64 = 0
+var struct_alloc_len: i64 = 0
+var struct_alloc_cap: i64 = 0
+
+fn struct_table_find_locked(ptr: i64) -> i64:
+    var i = 0
+    while i < struct_alloc_len:
+        if spl_load_i64(struct_alloc_items, i * 16) == ptr:
+            return i
+        i = i + 1
+    return -1
+
+fn struct_table_register_locked(ptr: i64, bytes: i64) -> i64:
+    if ptr < 1:
+        return 0
+    if struct_alloc_len >= struct_alloc_cap:
+        val next_cap = if struct_alloc_cap < 1: 64 else: struct_alloc_cap * 2
+        val next_items = realloc(struct_alloc_items, next_cap * 16)
+        if next_items < 1:
+            return 0
+        struct_alloc_items = next_items
+        struct_alloc_cap = next_cap
+    spl_store_i64(struct_alloc_items, struct_alloc_len * 16, ptr)
+    spl_store_i64(struct_alloc_items, struct_alloc_len * 16 + 8, bytes)
+    struct_alloc_len = struct_alloc_len + 1
+    return 1
+
+fn struct_table_unregister_locked(ptr: i64):
+    if ptr < 1:
+        return
+    val idx = struct_table_find_locked(ptr)
+    if idx < 0:
+        return
+    val last = struct_alloc_len - 1
+    if idx < last:
+        spl_store_i64(struct_alloc_items, idx * 16, spl_load_i64(struct_alloc_items, last * 16))
+        spl_store_i64(struct_alloc_items, idx * 16 + 8, spl_load_i64(struct_alloc_items, last * 16 + 8))
+    struct_alloc_len = last
+
+# ----------------------------------------------------------------------------
+# Persistent raw-allocation size registry (twin of C persistent_raw_registry_impl.h).
+# Tracks pre-scope, paused-scope, and promoted rt_alloc blocks across scope ends.
+# Linear table, stride 16: ptr @0, stored size word @8.
+# ----------------------------------------------------------------------------
+
+var persistent_raw_items: i64 = 0
+var persistent_raw_len: i64 = 0
+var persistent_raw_cap: i64 = 0
+
+fn persistent_raw_find_locked(ptr: i64) -> i64:
+    var i = 0
+    while i < persistent_raw_len:
+        if spl_load_i64(persistent_raw_items, i * 16) == ptr:
+            return i
+        i = i + 1
+    return -1
+
+fn persistent_raw_register_locked(ptr: i64, stored: i64) -> i64:
+    if ptr < 1:
+        return 0
+    val existing = persistent_raw_find_locked(ptr)
+    if existing >= 0:
+        spl_store_i64(persistent_raw_items, existing * 16 + 8, stored)
+        return 1
+    if persistent_raw_len >= persistent_raw_cap:
+        val next_cap = if persistent_raw_cap < 1: 64 else: persistent_raw_cap * 2
+        val next_items = realloc(persistent_raw_items, next_cap * 16)
+        if next_items < 1:
+            return 0
+        persistent_raw_items = next_items
+        persistent_raw_cap = next_cap
+    spl_store_i64(persistent_raw_items, persistent_raw_len * 16, ptr)
+    spl_store_i64(persistent_raw_items, persistent_raw_len * 16 + 8, stored)
+    persistent_raw_len = persistent_raw_len + 1
+    return 1
+
+fn persistent_raw_unregister_locked(ptr: i64):
+    if ptr < 1:
+        return
+    val idx = persistent_raw_find_locked(ptr)
+    if idx < 0:
+        return
+    val last = persistent_raw_len - 1
+    if idx < last:
+        spl_store_i64(persistent_raw_items, idx * 16, spl_load_i64(persistent_raw_items, last * 16))
+        spl_store_i64(persistent_raw_items, idx * 16 + 8, spl_load_i64(persistent_raw_items, last * 16 + 8))
+    persistent_raw_len = last
+
+# ----------------------------------------------------------------------------
+# Transient array scope state (spec: runtime_native.c :1052-1069, :1286-:1324).
+# C uses a process-wide atomic for next_id and _Thread_local for the rest;
+# see the thread-locality note at the top of this file.
+# ----------------------------------------------------------------------------
+
+# Open promotion share window (see rt_transient_heap_promote_share_begin).
+
+# One row per address noted in the active scope. Reuse updates that row.
+# Dense rows: ptr @0, bucket/kind @8, scope_id @16, generation @24.
+# The hash buckets follow the rows and store one-based row indices.
+# Kinds mirror the C RtCoreTransientNode kinds:
+#   1 = string, 2 = array, 3 = dict, 4 = enum, 5 = float, 6 = closure, 7 = raw.
+# Kind 9 is a private snapshot integer leaf. It uses typed promotion only.
+
+# Raw rt_alloc blocks seen while a scope is active.
+# Linear table, stride 32: ptr @0, stored size word @8, owned @16, generation @24.
+# owned mirrors the C RT_CORE_TRANSIENT_RAW_OWNED_BIT: set only when the
+# block was allocated before the scope paused (rt_core_transient_raw_register
+# passes owned = !paused); cleared by promotion; owned blocks still present at
+# scope end are reclaimed.
+
+# These process-registry helpers require the raw metadata slot when ready.
+# The only allocations inside the slot resize private backing tables through
+# raw libc; no runtime allocation, generation, TLS, or callbacks run here.
+fn persistent_raw_stored_locked(ptr: i64) -> i64:
+    val row = persistent_raw_find_locked(ptr)
+    if row < 0: return -1
+    spl_load_i64(persistent_raw_items, row * 16 + 8)
+
+fn persistent_raw_extent_locked(ptr: i64) -> i64:
+    raw_block_size(persistent_raw_stored_locked(ptr))
+
+fn struct_table_extent_locked(ptr: i64) -> i64:
+    val row = struct_table_find_locked(ptr)
+    if row < 0: return -1
+    spl_load_i64(struct_alloc_items, row * 16 + 8)
+
+fn raw_registered_extent(ptr: i64) -> i64:
+    if not raw_metadata_enter(): return -1
+    var bytes = persistent_raw_extent_locked(ptr)
+    if bytes < 0: bytes = struct_table_extent_locked(ptr)
+    raw_metadata_leave()
+    bytes
+
+fn persistent_raw_publish(ptr: i64, stored: i64) -> i64:
+    if not raw_metadata_enter(): return 0
+    val published = persistent_raw_register_locked(ptr, stored)
+    raw_metadata_leave()
+    published
+
+# Promotion statistics (spec: runtime_native.c :2073-:2091).
+# last_* is a MOST-RECENT-PROMOTE window: rt_transient_heap_promote zeroes it
+# on entry (:2124) and writes the final tallies (:2200-2201).
+# scope_* is the running total across every promote in the current scope,
+# accumulated with INT64_MAX saturation (:2202-2211) and zeroed ONLY by
+# rt_transient_array_scope_begin (:1303-1304).
+
+val TRANSIENT_ROW_BYTES = 32
+val TRANSIENT_ROW_GENERATION = 24
+# String, array, dict, enum, float, closure and integral box.
+val TRANSIENT_OWNED_KIND_MASK = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 9)
+
+fn tobj_slot(items: i64, cap: i64, ptr: i64) -> i64:
+    val buckets = items + cap * TRANSIENT_ROW_BYTES
+    val mask = cap * 2 - 1
+    var slot = ((ptr >> 3) ^ (ptr >> 17) ^ (ptr >> 31)) & mask
+    var probes = 0
+    while probes <= mask:
+        val row = spl_load_i64(buckets, slot * 8)
+        if row == 0:
+            return slot
+        if spl_load_i64(items, (row - 1) * TRANSIENT_ROW_BYTES) == ptr:
+            return slot
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    return -1
+
+fn tobj_find(state: i64, ptr: i64) -> i64:
+    if transient_state_read(state, STATE_OBJECTS_LEN) == 0:
+        return -1
+    val slot = tobj_slot(transient_state_read(state, STATE_OBJECTS_ITEMS), transient_state_read(state, STATE_OBJECTS_CAP), ptr)
+    if slot < 0:
+        return -1
+    val items = transient_state_read(state, STATE_OBJECTS_ITEMS)
+    val buckets = items + transient_state_read(state, STATE_OBJECTS_CAP) * TRANSIENT_ROW_BYTES
+    val row = spl_load_i64(buckets, slot * 8) - 1
+    if row < 0: return -1
+    if state != TRANSIENT_BOOTSTRAP_STATE:
+        val generation = spl_load_i64(items, row * TRANSIENT_ROW_BYTES + TRANSIENT_ROW_GENERATION)
+        if generation <= 0 or transient_live_generation(state, ptr) != generation: return -1
+    return row
+
+fn tobj_grow(state: i64) -> bool:
+    val next_cap = if transient_state_read(state, STATE_OBJECTS_CAP) < 1: 64 else: transient_state_read(state, STATE_OBJECTS_CAP) * 2
+    # Mirrors C's RT_CORE_TRANSIENT_SCOPE_MAX_OBJECTS (1 << 24).
+    if next_cap > 16777216:
+        return false
+    val next_items = calloc(next_cap, TRANSIENT_ROW_BYTES + 16)
+    if next_items < 1:
+        return false
+    val old_items = transient_state_read(state, STATE_OBJECTS_ITEMS)
+    if transient_state_read(state, STATE_OBJECTS_LEN) > 0:
+        memcpy(next_items, old_items, transient_state_read(state, STATE_OBJECTS_LEN) * TRANSIENT_ROW_BYTES)
+    val buckets = next_items + next_cap * TRANSIENT_ROW_BYTES
+    var i = 0
+    while i < transient_state_read(state, STATE_OBJECTS_LEN):
+        val base = i * TRANSIENT_ROW_BYTES
+        val ptr = spl_load_i64(next_items, base)
+        val kind = spl_load_i64(next_items, base + 8) & 255
+        val slot = tobj_slot(next_items, next_cap, ptr)
+        if slot < 0:
+            free(next_items)
+            return false
+        spl_store_i64(next_items, base + 8, (slot << 8) | kind)
+        spl_store_i64(buckets, slot * 8, i + 1)
+        i = i + 1
+    transient_state_write(state, STATE_OBJECTS_ITEMS, next_items)
+    transient_state_write(state, STATE_OBJECTS_CAP, next_cap)
+    if old_items > 0:
+        free(old_items)
+    return true
+
+fn tobj_note(state: i64, ptr: i64, kind: i64, scope: i64, generation: i64) -> i64:
+    if scope == 0 and transient_state_read(state, STATE_OBJECTS_LEN) == 0:
+        return 0
+    var items = transient_state_read(state, STATE_OBJECTS_ITEMS)
+    var cap = transient_state_read(state, STATE_OBJECTS_CAP)
+    var slot = -1
+    if cap > 0:
+        slot = tobj_slot(items, cap, ptr)
+        if slot < 0:
+            return -1
+        val row = spl_load_i64(items + cap * TRANSIENT_ROW_BYTES, slot * 8)
+        if row > 0:
+            val base = (row - 1) * TRANSIENT_ROW_BYTES
+            spl_store_i64(items, base + 8, (slot << 8) | kind)
+            spl_store_i64(items, base + 16, scope)
+            spl_store_i64(items, base + TRANSIENT_ROW_GENERATION, generation)
+            return if scope > 0: 1 else: 0
+    if scope == 0:
+        return 0
+    if transient_state_read(state, STATE_OBJECTS_LEN) >= cap:
+        if not tobj_grow(state):
+            return -1
+        items = transient_state_read(state, STATE_OBJECTS_ITEMS)
+        cap = transient_state_read(state, STATE_OBJECTS_CAP)
+        slot = tobj_slot(items, cap, ptr)
+        if slot < 0:
+            return -1
+    val base = transient_state_read(state, STATE_OBJECTS_LEN) * TRANSIENT_ROW_BYTES
+    spl_store_i64(items, base, ptr)
+    spl_store_i64(items, base + 8, (slot << 8) | kind)
+    spl_store_i64(items, base + 16, scope)
+    spl_store_i64(items, base + TRANSIENT_ROW_GENERATION, generation)
+    transient_state_write(state, STATE_OBJECTS_LEN, transient_state_read(state, STATE_OBJECTS_LEN) + 1)
+    spl_store_i64(items + cap * TRANSIENT_ROW_BYTES, slot * 8, transient_state_read(state, STATE_OBJECTS_LEN))
+    return 1
+
+fn transient_raw_find_generation(state: i64, ptr: i64, generation: i64) -> i64:
+    val items = transient_state_read(state, STATE_RAW_ITEMS)
+    var i = 0
+    while i < transient_state_read(state, STATE_RAW_LEN):
+        val row = i * TRANSIENT_ROW_BYTES
+        if spl_load_i64(items, row) == ptr and spl_load_i64(items, row + TRANSIENT_ROW_GENERATION) == generation:
+            return i
+        i = i + 1
+    return -1
+
+fn transient_raw_find(state: i64, ptr: i64) -> i64:
+    if transient_state_read(state, STATE_RAW_LEN) == 0: return -1
+    val generation = transient_live_generation(state, ptr)
+    if state != TRANSIENT_BOOTSTRAP_STATE and generation <= 0: return -1
+    transient_raw_find_generation(state, ptr, generation)
+
+fn transient_raw_erase(state: i64, ptr: i64, generation: i64):
+    val idx = transient_raw_find_generation(state, ptr, generation)
+    if idx < 0: return
+    val last = transient_state_read(state, STATE_RAW_LEN) - 1
+    if idx < last:
+        val items = transient_state_read(state, STATE_RAW_ITEMS)
+        memcpy(items + idx * TRANSIENT_ROW_BYTES, items + last * TRANSIENT_ROW_BYTES, TRANSIENT_ROW_BYTES)
+    transient_state_write(state, STATE_RAW_LEN, last)
+
+# Spec: rt_core_transient_raw_register_state: "if (!ptr || !active) return
+# ptr != NULL" — registration is a successful no-op when no scope is active.
+fn transient_raw_register(state: i64, ptr: i64, stored: i64, owned: i64, generation: i64) -> i64:
+    if ptr < 1:
+        return 0
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) < 1:
+        return 1
+    if transient_state_read(state, STATE_RAW_LEN) >= transient_state_read(state, STATE_RAW_CAP):
+        val next_cap = if transient_state_read(state, STATE_RAW_CAP) < 1: 256 else: transient_state_read(state, STATE_RAW_CAP) * 2
+        val next_items = realloc(transient_state_read(state, STATE_RAW_ITEMS), next_cap * TRANSIENT_ROW_BYTES)
+        if next_items < 1:
+            return 0
+        transient_state_write(state, STATE_RAW_ITEMS, next_items)
+        transient_state_write(state, STATE_RAW_CAP, next_cap)
+    val base = transient_state_read(state, STATE_RAW_LEN) * TRANSIENT_ROW_BYTES
+    spl_store_i64(transient_state_read(state, STATE_RAW_ITEMS), base, ptr)
+    spl_store_i64(transient_state_read(state, STATE_RAW_ITEMS), base + 8, stored)
+    spl_store_i64(transient_state_read(state, STATE_RAW_ITEMS), base + 16, owned)
+    spl_store_i64(transient_state_read(state, STATE_RAW_ITEMS), base + TRANSIENT_ROW_GENERATION, generation)
+    transient_state_write(state, STATE_RAW_LEN, transient_state_read(state, STATE_RAW_LEN) + 1)
+    return 1
+
+fn transient_object_generation(state: i64, ptr: i64, kind: i64) -> i64:
+    if state == TRANSIENT_BOOTSTRAP_STATE: return 0
+    if kind > 9 or (TRANSIENT_OWNED_KIND_MASK & (1 << kind)) == 0: return -1
+    val generation = transient_live_generation(state, ptr)
+    if generation <= 0: return -1
+    generation
+
+# Allocator hook for the sibling heap modules (core_array, core_array_ops,
+# core_enum, core_closure, core_string). Returns 1 when the object was noted
+# as transient (scope active AND unpaused — spec:
+# rt_core_transient_scope_for_new_object), 0 when there is nothing to note,
+# -1 when tracking failed (the caller must fail the allocation, mirroring
+# rt_core_register_scoped_immortal's failure contract).
+@export(C)
+pub fn rt_simple_core_transient_note(ptr: i64, kind: i64) -> i64:
+    val state = transient_state_peek()
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) == 0:
+        return 0
+    if ptr < 1 or kind < 1 or kind > 255:
+        return -1
+    val generation = transient_object_generation(state, ptr, kind)
+    if generation < 0: return -1
+    val scope = if transient_state_read(state, STATE_SCOPE_PAUSED) > 0: 0 else: transient_state_read(state, STATE_SCOPE_ID)
+    tobj_note(state, ptr, kind, scope, generation)
+
+# An explicit invocation allocation may reuse a retired transient address.
+# Preserve unrelated active-scope allocations while clearing its stale owner.
+# reason: allocator handoff provides a raw address and object classification
+@allow(primitive_api)
+pub fn snapshot_note_disjoint(ptr: i64, kind: i64) -> i64:
+    # The snapshot owner supports arrays and numeric boxes, never enums.
+    # A snapshot handoff cannot be used to erase enum scope ownership.
+    if kind == 4: return -1
+    val state = transient_state_peek()
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) == 0:
+        if state == TRANSIENT_BOOTSTRAP_STATE: return 0
+        if ptr < 1 or kind < 1 or kind > 255: return -1
+        return if transient_object_generation(state, ptr, kind) < 0: -1 else: 0
+    if ptr < 1 or kind < 1 or kind > 255: return -1
+    val generation = transient_object_generation(state, ptr, kind)
+    if generation < 0: return -1
+    tobj_note(state, ptr, kind, 0, generation)
+
+# ----------------------------------------------------------------------------
+# Public ABI: scope lifecycle (spec: runtime_native.c :1286-:1324)
+# ----------------------------------------------------------------------------
+
+pub fn rt_transient_array_scope_begin() -> i8:
+    val state = transient_state_acquire()
+    if state == 0: return 0
+    # Refuse when a scope is already active or leftovers from an aborted
+    # scope are still tracked (mirrors the C guard at :1287).
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) > 0 or transient_state_read(state, STATE_OBJECTS_LEN) != 0 or transient_state_read(state, STATE_RAW_LEN) != 0:
+        return 0
+    val next_id = transient_reserve_scope(state)
+    # The C id counter never hands out 0 and permanently refuses after the
+    # u32 space is exhausted (:1289-1299).
+    if next_id == 0:
+        return 0
+    transient_state_write(state, STATE_SCOPE_ID, next_id)
+    transient_state_write(state, STATE_SCOPE_ACTIVE, 1)
+    transient_state_write(state, STATE_SCOPE_PAUSED, 0)
+    # Reset asymmetry (spec :1303-1304): begin calls the reset — which zeroes
+    # ONLY the last_* pair — and then zeroes the scope_* totals separately.
+    transient_stats_reset(state)
+    transient_state_write(state, STATE_SCOPE_PROMOTED_NODE_COUNT, 0)
+    transient_state_write(state, STATE_SCOPE_PROMOTED_BYTE_COUNT, 0)
+    return 1
+
+# Observes this caller's state and grants no lease.
+pub fn rt_transient_array_scope_state_v1() -> i64:
+    val state = transient_state_peek()
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) < 1: return 0
+    if transient_state_read(state, STATE_SCOPE_PAUSED) > 0: return 2
+    1
+
+# Observe the existing allocator's actual scope id. The begin counter retires
+# at u32 exhaustion; neither pause nor observation creates a new identity.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_transient_array_scope_identity_v1() -> i64:
+    val state = transient_state_peek()
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) < 1: return 0
+    transient_state_read(state, STATE_SCOPE_ID)
+
+# MIR calls at creation, while the fresh value is live and exclusively held.
+# The resulting token only records the block's permission to release later.
+@export(C)
+pub fn rt_object_unscoped(value: i64) -> i64:
+    if value < 4096 or (value & 7) != 1: return 0
+    val state = transient_state_peek()
+    if not transient_raw_thread_allows(state): return 0
+    val ptr = value & -8
+    if state != TRANSIENT_BOOTSTRAP_STATE and transient_live_generation(state, ptr) <= 0: return 0
+    val scope = if transient_state_read(state, STATE_SCOPE_ACTIVE) > 0: transient_state_read(state, STATE_SCOPE_ID) else: 0
+    val raw_row = transient_raw_find(state, ptr)
+    if raw_row >= 0:
+        val items = transient_state_read(state, STATE_RAW_ITEMS)
+        if spl_load_i64(items, raw_row * TRANSIENT_ROW_BYTES + 16) == 0: return 1
+        return -scope
+    if not raw_metadata_enter(): return 0
+    val persistent = persistent_raw_find_locked(ptr) >= 0
+    raw_metadata_leave()
+    if persistent: return 1
+
+    # Tuples share the array registry. Exclude invocation-owned array headers
+    # even when there is no local transient row for them.
+    if not array_object_release_candidate_v1(value) and dict_is_valid(value) == 0 and enum_is_valid(value) == 0: return 0
+    val object_row = tobj_find(state, ptr)
+    if object_row < 0: return 1
+    val objects = transient_state_read(state, STATE_OBJECTS_ITEMS)
+    val owner = spl_load_i64(objects, object_row * TRANSIENT_ROW_BYTES + 16)
+    if owner == 0: return 1
+    if owner != scope: return 0
+    return -scope
+
+@export(C)
+pub fn rt_object_release_ok(token: i64) -> i64:
+    if token == 1: return 1
+    if token >= 0: return 0
+    val scope = rt_transient_array_scope_identity_v1()
+    if scope > 0 and token == -scope: return 1
+    return 0
+
+# The heap registration hook uses this same unpaused caller-local scope.
+pub fn rt_allocation_owner_identity_v1() -> i64:
+    val state = transient_state_peek()
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) < 1 or transient_state_read(state, STATE_SCOPE_PAUSED) > 0: return 0
+    transient_state_read(state, STATE_SCOPE_ID)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_transient_array_scope_pause() -> i8:
+    val state = transient_state_peek()
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) < 1:
+        return 0
+    transient_state_write(state, STATE_SCOPE_PAUSED, 1)
+    return 1
+
+fn transient_scope_finish(state: i64) -> i8:
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) < 1:
+        return 0
+    val scope = transient_state_read(state, STATE_SCOPE_ID)
+    transient_state_write(state, STATE_PROMOTE_SHARE_OPEN, 0)
+    transient_state_write(state, STATE_SCOPE_ACTIVE, 0)
+    transient_state_write(state, STATE_SCOPE_PAUSED, 0)
+    transient_reclaim_objects(state, scope)
+    transient_reclaim_raw(state)
+    transient_release_scope(state)
+    return 1
+
+# ----------------------------------------------------------------------------
+# Public ABI: promotion statistics (spec: runtime_native.c :2073-:2091)
+# ----------------------------------------------------------------------------
+
+pub fn rt_transient_last_promoted_nodes() -> i64:
+    val state = transient_state_peek()
+    transient_state_read(state, STATE_LAST_PROMOTED_NODE_COUNT)
+
+pub fn rt_transient_last_promoted_bytes() -> i64:
+    val state = transient_state_peek()
+    transient_state_read(state, STATE_LAST_PROMOTED_BYTE_COUNT)
+
+pub fn rt_transient_scope_promoted_nodes() -> i64:
+    val state = transient_state_peek()
+    transient_state_read(state, STATE_SCOPE_PROMOTED_NODE_COUNT)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_transient_scope_promoted_bytes() -> i64:
+    val state = transient_state_peek()
+    transient_state_read(state, STATE_SCOPE_PROMOTED_BYTE_COUNT)
+
+# Deliberately zeroes ONLY the last_* pair and leaves the scope_* running
+# totals untouched (spec :2089-2092). That asymmetry is the pair's whole
+# point: scope_begin zeroes the scope totals itself, right after calling this.
+fn transient_stats_reset(state: i64):
+    transient_state_write(state, STATE_LAST_PROMOTED_NODE_COUNT, 0)
+    transient_state_write(state, STATE_LAST_PROMOTED_BYTE_COUNT, 0)
+
+@always_inline
+fn transient_record_promotion(state: i64, nodes: i64, bytes: i64):
+    transient_state_write(state, STATE_LAST_PROMOTED_NODE_COUNT, nodes)
+    transient_state_write(state, STATE_LAST_PROMOTED_BYTE_COUNT, bytes)
+    # Scope totals saturate independently from the most recent operation.
+    if nodes > 9223372036854775807 - transient_state_read(state, STATE_SCOPE_PROMOTED_NODE_COUNT):
+        transient_state_write(state, STATE_SCOPE_PROMOTED_NODE_COUNT, 9223372036854775807)
+    else:
+        transient_state_write(state, STATE_SCOPE_PROMOTED_NODE_COUNT, transient_state_read(state, STATE_SCOPE_PROMOTED_NODE_COUNT) + nodes)
+    if bytes > 9223372036854775807 - transient_state_read(state, STATE_SCOPE_PROMOTED_BYTE_COUNT):
+        transient_state_write(state, STATE_SCOPE_PROMOTED_BYTE_COUNT, 9223372036854775807)
+    else:
+        transient_state_write(state, STATE_SCOPE_PROMOTED_BYTE_COUNT, transient_state_read(state, STATE_SCOPE_PROMOTED_BYTE_COUNT) + bytes)
+
+# Preserve a validated integer leaf across the end of this paused scope.
+# Tagged immediates never reach the raw-pointer lookup used by graph promotion.
+# reason: native snapshot ABI takes the allocator scope id and tagged word
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_promote_integer_v1(scope: i64, value: i64) -> i8:
+    val state = transient_state_peek()
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) < 1 or transient_state_read(state, STATE_SCOPE_PAUSED) < 1 or scope != transient_state_read(state, STATE_SCOPE_ID):
+        return 0
+    transient_stats_reset(state)
+    if (value & 7) == 0: return 1
+    if snapshot_integer_box_is_valid(value) < 1: return 0
+    if transient_state_read(state, STATE_SNAPSHOT_ACTIVE_OWNER) != 0:
+        unsafe(capabilities: [ffi]):
+            if snapshot_box_owner(value) != 0: return 0
+    val entry = tobj_find(state, value & -8)
+    if entry >= 0:
+        val row = entry * TRANSIENT_ROW_BYTES
+        val kind = spl_load_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), row + 8) & 255
+        if kind == 9 and spl_load_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), row + 16) == scope:
+            spl_store_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), row + 16, 0)
+            transient_record_promotion(state, 1, 16)
+    return 1
+
+# ----------------------------------------------------------------------------
+# Promotion (spec: runtime_native.c rt_transient_heap_promote :2122-:2218,
+# rt_core_transient_classify :2017, rt_core_transient_add :2062,
+# rt_core_transient_node_bytes :2094).
+# ----------------------------------------------------------------------------
+
+# transient_classify communicates (ptr, bytes) through these module vars; the
+# lane is single-threaded and promote is not reentrant.
+
+# Returns a negative result for a borrowed invocation value, the node kind,
+# or 0 for an immediate,
+# persistent string, or otherwise untracked value. The raw-alloc registry is
+# consulted FIRST, and for a tagged value the tag bits are stripped before the
+# raw lookup, exactly as in C (:2018-2027): the selfcheck promotes a raw
+# carrier root passed as `ptr | 1`.
+fn transient_string_scope_generation(state: i64, ptr: i64) -> i64:
+    if state == TRANSIENT_BOOTSTRAP_STATE: return 0
+    val entry = tobj_find(state, ptr)
+    if entry < 0: return -1
+    val items = transient_state_read(state, STATE_OBJECTS_ITEMS)
+    val row = entry * TRANSIENT_ROW_BYTES
+    val kind = spl_load_i64(items, row + 8) & 255
+    if kind != 1 or spl_load_i64(items, row + 16) != transient_state_read(state, STATE_SCOPE_ID): return -1
+    spl_load_i64(items, row + TRANSIENT_ROW_GENERATION)
+
+fn transient_promote_string(state: i64, ptr: i64) -> i64:
+    val generation = transient_string_scope_generation(state, ptr)
+    if generation < 0: return 0
+    val claim = transient_claim_allocation(state, ptr, generation)
+    if claim != generation: return 0
+    val promoted = string_promote_clear(ptr)
+    transient_cancel_allocation(ptr, claim)
+    return promoted
+
+fn transient_classify(state: i64, value: i64) -> i64:
+    if (value & 7) <= 1:
+        val rawp = value & -8
+        if rawp > 0:
+            val raw_idx = transient_raw_find(state, rawp)
+            if raw_idx >= 0:
+                transient_state_write(state, STATE_CLASSIFY_PTR, rawp)
+                val stored = spl_load_i64(transient_state_read(state, STATE_RAW_ITEMS), raw_idx * TRANSIENT_ROW_BYTES + 8)
+                transient_state_write(state, STATE_CLASSIFY_BYTES, raw_block_size(stored))
+                return 7
+            val raw_bytes = raw_registered_extent(rawp)
+            if raw_bytes >= 0:
+                transient_state_write(state, STATE_CLASSIFY_PTR, rawp)
+                transient_state_write(state, STATE_CLASSIFY_BYTES, raw_bytes)
+                return 7
+    # Untagged text data pointer (rt_interp_cstr decode stored in a struct
+    # field): the header sits 16 bytes below it. Twin of C
+    # rt_core_transient_text_data_pointer; membership is checked before the
+    # header is read. string_transient_state is 0 for a persistent string.
+    if (value & 7) == 0 and value > 4096 + 16:
+        val text_ptr = string_transient_state((value - 16) | 1)
+        if text_ptr > 0 and transient_string_scope_generation(state, text_ptr) >= 0:
+            transient_state_write(state, STATE_CLASSIFY_PTR, text_ptr)
+            transient_state_write(state, STATE_CLASSIFY_BYTES, 0)
+            return 1
+        return 0
+    # C rt_core_is_heap: only tag 1 is a heap reference.
+    if (value & 7) != 1:
+        return 0
+    val ptr = value & -8
+    if ptr < 4096:
+        return 0
+    # Per-kind registry membership replaces C's unified immortal registry;
+    # membership is checked BEFORE any dereference of the candidate, guarding
+    # the same tag-collision class the C comments call out. Any registered
+    # array/dict/enum/closure is a plan node regardless of scope tag (so a
+    # promote rooted at a persistent container succeeds and traverses it);
+    # strings are plan nodes only while transient-flagged (C :2048-2054).
+    if array_is_valid(value) > 0:
+        if transient_state_read(state, STATE_SNAPSHOT_ACTIVE_OWNER) != 0:
+            unsafe(capabilities: [ffi, raw_ptr]):
+                if snapshot_array_owner_checked(ptr) != 0: return -1
+        transient_state_write(state, STATE_CLASSIFY_PTR, ptr)
+        transient_state_write(state, STATE_CLASSIFY_BYTES, 0)
+        return 2
+    if dict_is_valid(value) > 0:
+        transient_state_write(state, STATE_CLASSIFY_PTR, ptr)
+        transient_state_write(state, STATE_CLASSIFY_BYTES, 0)
+        return 3
+    if enum_is_valid(value) > 0:
+        transient_state_write(state, STATE_CLASSIFY_PTR, ptr)
+        transient_state_write(state, STATE_CLASSIFY_BYTES, 0)
+        return 4
+    if float_is_valid(value) > 0:
+        if transient_state_read(state, STATE_SNAPSHOT_ACTIVE_OWNER) != 0:
+            unsafe(capabilities: [ffi]):
+                if snapshot_box_owner(value) != 0: return -1
+        transient_state_write(state, STATE_CLASSIFY_PTR, ptr)
+        transient_state_write(state, STATE_CLASSIFY_BYTES, 0)
+        return 5
+    val closure_kind = closure_promotion_kind(value)
+    if closure_kind > 0:
+        transient_state_write(state, STATE_CLASSIFY_PTR, ptr)
+        transient_state_write(state, STATE_CLASSIFY_BYTES, 0)
+        return closure_kind
+    val sptr = string_transient_state(value)
+    if sptr > 0 and transient_string_scope_generation(state, sptr) >= 0:
+        transient_state_write(state, STATE_CLASSIFY_PTR, sptr)
+        transient_state_write(state, STATE_CLASSIFY_BYTES, 0)
+        return 1
+    if transient_state_read(state, STATE_SNAPSHOT_ACTIVE_OWNER) != 0:
+        unsafe(capabilities: [ffi]):
+            if snapshot_box_owner(value) != 0: return -1
+    return 0
+
+# Plan of nodes reachable from the promote root. Doubles as the seen-set
+# (linear membership scan — C keeps a separate hash for speed only).
+# Stride 24: ptr @0, kind @8, raw bytes @16.
+
+fn plan_seen(state: i64, ptr: i64) -> i64:
+    var i = 0
+    while i < transient_state_read(state, STATE_PLAN_LEN):
+        if spl_load_i64(transient_state_read(state, STATE_PLAN_ITEMS), i * 24) == ptr:
+            return 1
+        i = i + 1
+    return 0
+
+fn plan_push(state: i64, ptr: i64, kind: i64, bytes: i64) -> i64:
+    if transient_state_read(state, STATE_PLAN_LEN) >= transient_state_read(state, STATE_PLAN_CAP):
+        val next_cap = if transient_state_read(state, STATE_PLAN_CAP) < 1: 32 else: transient_state_read(state, STATE_PLAN_CAP) * 2
+        if next_cap > 16777216:
+            return 0
+        val next_items = realloc(transient_state_read(state, STATE_PLAN_ITEMS), next_cap * 24)
+        if next_items < 1:
+            return 0
+        transient_state_write(state, STATE_PLAN_ITEMS, next_items)
+        transient_state_write(state, STATE_PLAN_CAP, next_cap)
+    val base = transient_state_read(state, STATE_PLAN_LEN) * 24
+    spl_store_i64(transient_state_read(state, STATE_PLAN_ITEMS), base, ptr)
+    spl_store_i64(transient_state_read(state, STATE_PLAN_ITEMS), base + 8, kind)
+    spl_store_i64(transient_state_read(state, STATE_PLAN_ITEMS), base + 16, bytes)
+    transient_state_write(state, STATE_PLAN_LEN, transient_state_read(state, STATE_PLAN_LEN) + 1)
+    return 1
+
+# 1 = added or skippable immediate, 0 = tracking failure (C returns -1 there;
+# either way the promote fails).
+fn transient_add(state: i64, value: i64) -> i64:
+    val kind = transient_classify(state, value)
+    if kind < 1:
+        return if kind == 0: 1 else: 0
+    if plan_seen(state, transient_state_read(state, STATE_CLASSIFY_PTR)) > 0:
+        return 1
+    return plan_push(state, transient_state_read(state, STATE_CLASSIFY_PTR), kind, transient_state_read(state, STATE_CLASSIFY_BYTES))
+
+# Pure-lane retained-byte accounting, mirroring rt_core_transient_node_bytes
+# with THIS lane's object layouts (header sizes differ from C's; byte totals
+# are a lane-local measure by design).
+fn transient_node_bytes(ptr: i64, kind: i64, raw_bytes: i64) -> i64:
+    if kind == 1:
+        return 17 + rt_string_len(ptr | 1)
+    if kind == 2:
+        val elem = if (array_flags(ptr | 1) & 8) != 0: 1 else: 8
+        return 40 + array_cap(ptr | 1) * elem
+    if kind == 3:
+        val cap = spl_load_i64(ptr, 8)
+        var header = 0
+        unsafe(capabilities: [ffi]):
+            header = dict_header_bytes_v1()
+        if cap < 0 or cap > (9223372036854775807 - header) / 16:
+            return 9223372036854775807
+        return header + cap * 16
+    if kind == 4:
+        return 32
+    if kind == 5:
+        return 16
+    if kind == 6:
+        return 32 + spl_load_i64(ptr, 16) * 8
+    if kind == 7:
+        return raw_bytes
+    return 0
+
+# Promotion share window (spec: runtime_native.c
+# rt_transient_heap_promote_share_begin/_end). In C the window lets a promote
+# skip nodes an earlier promote in the same window already committed — a pure
+# PERFORMANCE choice: the promoted set is identical with or without it. Per
+# this file's header, performance choices are not ported, so this lane keeps
+# only the window state and its ABI answers (begin: 1 iff a scope is active
+# and paused; end: 1 iff a window was open; scope end closes it) and every
+# promote still walks its whole graph.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_transient_heap_promote_share_begin() -> i8:
+    val state = transient_state_peek()
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) < 1 or transient_state_read(state, STATE_SCOPE_PAUSED) < 1:
+        return 0
+    transient_state_write(state, STATE_PROMOTE_SHARE_OPEN, 1)
+    return 1
+
+pub fn rt_transient_heap_promote_share_end() -> i8:
+    val state = transient_state_peek()
+    val was_open = transient_state_read(state, STATE_PROMOTE_SHARE_OPEN)
+    transient_state_write(state, STATE_PROMOTE_SHARE_OPEN, 0)
+    return if was_open > 0: 1 else: 0
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_transient_heap_promote(value: i64) -> i8:
+    val state = transient_state_peek()
+    # Graph-operation success, never a transient-membership probe. Explicit
+    # array roots retain transient/persistent text children on every provider.
+    # The refusal gate comes BEFORE the stats reset (spec :2123-:2125): a
+    # refused promote must not clobber the last_* window.
+    if transient_state_read(state, STATE_SCOPE_ACTIVE) < 1 or transient_state_read(state, STATE_SCOPE_PAUSED) < 1:
+        return 0
+    transient_stats_reset(state)
+    transient_state_write(state, STATE_PLAN_LEN, 0)
+    var ok = 1
+    # The ROOT must itself classify as a tracked node (spec :2127-:2128):
+    # promote of an immediate or of a persistent/non-transient string returns
+    # 0, while promote rooted at a persistent container returns 1.
+    val root_kind = transient_classify(state, value)
+    if root_kind < 1:
+        ok = 0
+    elif plan_push(state, transient_state_read(state, STATE_CLASSIFY_PTR), root_kind, transient_state_read(state, STATE_CLASSIFY_BYTES)) < 1:
+        ok = 0
+    var i = 0
+    while ok > 0 and i < transient_state_read(state, STATE_PLAN_LEN):
+        val node_ptr = spl_load_i64(transient_state_read(state, STATE_PLAN_ITEMS), i * 24)
+        val node_kind = spl_load_i64(transient_state_read(state, STATE_PLAN_ITEMS), i * 24 + 8)
+        val node_raw_bytes = spl_load_i64(transient_state_read(state, STATE_PLAN_ITEMS), i * 24 + 16)
+        if node_kind == 2:
+            # Packed byte / u64 arrays carry no boxed children (spec :2133).
+            if (array_flags(node_ptr | 1) & 24) == 0:
+                val alen = array_len_value(node_ptr | 1)
+                val aitems = array_items(node_ptr | 1)
+                var j = 0
+                while ok > 0 and j < alen:
+                    if transient_add(state, spl_load_i64(aitems, j * 8)) < 1:
+                        ok = 0
+                    j = j + 1
+        elif node_kind == 3:
+            # Pure-lane dicts are dense linear (key, value) pairs, stride 16.
+            val dlen = spl_load_i64(node_ptr, 16)
+            val ditems = spl_load_i64(node_ptr, 32)
+            var j = 0
+            while ok > 0 and j < dlen:
+                if transient_add(state, spl_load_i64(ditems, j * 16)) < 1:
+                    ok = 0
+                if ok > 0 and transient_add(state, spl_load_i64(ditems, j * 16 + 8)) < 1:
+                    ok = 0
+                j = j + 1
+        elif node_kind == 4:
+            if transient_add(state, rt_enum_payload(node_ptr | 1)) < 1:
+                ok = 0
+        elif node_kind == 6:
+            val count = spl_load_i64(node_ptr, 16)
+            var j = 0
+            while ok > 0 and j < count:
+                if transient_add(state, spl_load_i64(node_ptr, 32 + j * 8)) < 1:
+                    ok = 0
+                j = j + 1
+        elif node_kind == 7:
+            # Raw blocks are scanned word-by-word for aggregate edges
+            # (spec :2154-:2160).
+            var offset = 0
+            while ok > 0 and offset + 8 <= node_raw_bytes:
+                if transient_add(state, spl_load_i64(node_ptr, offset)) < 1:
+                    ok = 0
+                offset = offset + 8
+        i = i + 1
+    if ok > 0:
+        var promoted_nodes: i64 = 0
+        var promoted_bytes: i64 = 0
+        var first_enum: i64 = -1
+        var k = 0
+        while k < transient_state_read(state, STATE_PLAN_LEN):
+            val node_ptr = spl_load_i64(transient_state_read(state, STATE_PLAN_ITEMS), k * 24)
+            val node_kind = spl_load_i64(transient_state_read(state, STATE_PLAN_ITEMS), k * 24 + 8)
+            val node_raw_bytes = spl_load_i64(transient_state_read(state, STATE_PLAN_ITEMS), k * 24 + 16)
+            var promoted = 0
+            if node_kind == 1:
+                promoted = transient_promote_string(state, node_ptr)
+            elif node_kind == 7:
+                val ridx = transient_raw_find(state, node_ptr)
+                if ridx >= 0:
+                    val stored = spl_load_i64(transient_state_read(state, STATE_RAW_ITEMS), ridx * TRANSIENT_ROW_BYTES + 8)
+                    if persistent_raw_publish(node_ptr, stored) > 0:
+                        if spl_load_i64(transient_state_read(state, STATE_RAW_ITEMS), ridx * TRANSIENT_ROW_BYTES + 16) != 0:
+                            promoted = 1
+                        spl_store_i64(transient_state_read(state, STATE_RAW_ITEMS), ridx * TRANSIENT_ROW_BYTES + 16, 0)
+                    else:
+                        ok = 0
+            elif node_kind != 8:
+                val tidx = tobj_find(state, node_ptr)
+                if tidx >= 0:
+                    val row = tidx * TRANSIENT_ROW_BYTES
+                    val kind = spl_load_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), row + 8) & 255
+                    if kind == node_kind and spl_load_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), row + 16) == transient_state_read(state, STATE_SCOPE_ID):
+                        promoted = 1
+                        spl_store_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), row + 16, 0)
+                        if kind == 4 and state != TRANSIENT_BOOTSTRAP_STATE:
+                            # For enum plan nodes the raw byte count starts at
+                            # zero. Only a matching scope transition records a
+                            # generation here, never a previously unowned row.
+                            val generation = spl_load_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), row + TRANSIENT_ROW_GENERATION)
+                            spl_store_i64(transient_state_read(state, STATE_PLAN_ITEMS), k * 24 + 16, generation)
+                            if first_enum < 0: first_enum = k
+            if promoted > 0:
+                val bytes = transient_node_bytes(node_ptr, node_kind, node_raw_bytes)
+                promoted_nodes = promoted_nodes + 1
+                # INT64_MAX saturation, never wraparound (spec :2196-:2199).
+                if bytes > 9223372036854775807 - promoted_bytes:
+                    promoted_bytes = 9223372036854775807
+                else:
+                    promoted_bytes = promoted_bytes + bytes
+            k = k + 1
+        # A later raw publication can fail. In that case keep the enum
+        # protected even if its scope row was already cleared.
+        if ok > 0 and first_enum >= 0:
+            val plan = transient_state_read(state, STATE_PLAN_ITEMS)
+            var index = first_enum
+            while index < k:
+                val entry = plan + index * 24
+                if spl_load_i64(entry, 8) == 4:
+                    val generation = spl_load_i64(entry, 16)
+                    if generation > 0:
+                        transient_publish_enum(spl_load_i64(entry, 0), generation)
+                index = index + 1
+        transient_record_promotion(state, promoted_nodes, promoted_bytes)
+    transient_state_write(state, STATE_PLAN_LEN, 0)
+    return if ok > 0: 1 else: 0
+
+# ----------------------------------------------------------------------------
+# Scope-end reclamation (spec: runtime_native.c rt_core_reclaim_transient_
+# immortal :1669 and rt_core_reclaim_transient_raw :1521). Objects still
+# carrying this scope's tag (containers) or the transient flag (strings) die
+# SILENTLY: each sibling registry is membership-gated, so a reclaimed handle
+# reports invalid forever — no length, dropped pushes, no-op clears — exactly
+# the scope-death contract rt_transient_heap_scope_selfcheck.c pins.
+# ----------------------------------------------------------------------------
+
+fn transient_reclaim_objects(state: i64, scope: i64):
+    var i = 0
+    while i < transient_state_read(state, STATE_OBJECTS_LEN):
+        val ptr = spl_load_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), i * TRANSIENT_ROW_BYTES)
+        val bucket_and_kind = spl_load_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), i * TRANSIENT_ROW_BYTES + 8)
+        val kind = bucket_and_kind & 255
+        val entry_scope = spl_load_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), i * TRANSIENT_ROW_BYTES + 16)
+        if entry_scope == scope and state != TRANSIENT_BOOTSTRAP_STATE:
+            val generation = spl_load_i64(transient_state_read(state, STATE_OBJECTS_ITEMS), i * TRANSIENT_ROW_BYTES + TRANSIENT_ROW_GENERATION)
+            transient_reclaim_generation(kind, ptr, generation)
+        elif entry_scope == scope:
+            # Membership is rechecked before every free (spec :1673): an
+            # object already freed mid-scope (e.g. rt_array_free) must not be
+            # freed twice.
+            if kind == 1:
+                # A promoted string has cleared its transient header flag.
+                string_reclaim_transient(ptr)
+            elif kind == 2:
+                if array_is_valid(ptr | 1) > 0:
+                    rt_array_free(ptr | 1)
+            elif kind == 3:
+                if dict_is_valid(ptr | 1) > 0:
+                    dict_reclaim_transient(ptr)
+            elif kind == 4:
+                if enum_is_valid(ptr | 1) > 0:
+                    enum_reclaim_transient(ptr)
+            elif kind == 5:
+                if float_is_valid(ptr | 1) > 0:
+                    float_reclaim_transient(ptr)
+            elif kind == 6:
+                closure_reclaim_transient(ptr)
+            elif kind == 9:
+                snapshot_integer_box_reclaim(ptr)
+        val buckets = transient_state_read(state, STATE_OBJECTS_ITEMS) + transient_state_read(state, STATE_OBJECTS_CAP) * TRANSIENT_ROW_BYTES
+        spl_store_i64(buckets, (bucket_and_kind >> 8) * 8, 0)
+        i = i + 1
+    transient_state_write(state, STATE_OBJECTS_LEN, 0)
+
+fn transient_reclaim_raw(state: i64):
+    var i = 0
+    while i < transient_state_read(state, STATE_RAW_LEN):
+        val ptr = spl_load_i64(transient_state_read(state, STATE_RAW_ITEMS), i * TRANSIENT_ROW_BYTES)
+        val owned = spl_load_i64(transient_state_read(state, STATE_RAW_ITEMS), i * TRANSIENT_ROW_BYTES + 16)
+        if owned != 0:
+            val generation = spl_load_i64(transient_state_read(state, STATE_RAW_ITEMS), i * TRANSIENT_ROW_BYTES + TRANSIENT_ROW_GENERATION)
+            if state == TRANSIENT_BOOTSTRAP_STATE or generation > 0:
+                val claim = transient_claim_allocation(state, ptr, generation)
+                if claim == generation and raw_unregister_metadata(ptr):
+                    free(ptr)
+                    transient_finish_allocation(ptr, claim)
+        i = i + 1
+    transient_state_write(state, STATE_RAW_LEN, 0)
+
+# ----------------------------------------------------------------------------
+# Raw allocation ABI (transient-aware, spec: runtime_native.c :5824-:5938)
+# ----------------------------------------------------------------------------
+
+# Linux AArch64 registry encoding from rt_ptrmap.h. Bit 62 marks a mapped
+# block. Bits 32..61 store at most 30 word flags, bits 0..31 its byte size.
+# The TLS row owns its own separate ownership and generation fields.
+const RAW_PTRMAP_MARKER: i64 = 0x4000000000000000
+
+fn raw_block_stored_size(size: i64, ptrmap: i64) -> i64:
+    if size <= 0 or size > 240 or (size & 7) != 0: return size
+    val mask = (1 << (size >> 3)) - 1
+    val bits = ptrmap & mask
+    if bits == mask: return size
+    RAW_PTRMAP_MARKER | (bits << 32) | size
+
+@always_inline
+fn raw_block_size(stored: i64) -> i64:
+    if stored < 0 or (stored & RAW_PTRMAP_MARKER) == 0: return stored
+    stored & 0xffffffff
+
+# Query the matching current-thread generation first, then copy out the
+# process registry word under slot 0. Never dereference the supplied address.
+# reason: the hosted ABI returns the all-ones mask when the block has no map
+@allow(primitive_api)
+pub fn spl_transient_ptrmap_recorded_v1(value: i64) -> i64:
+    if (value & 7) > 1: return -1
+    val ptr = value & -8
+    if ptr <= 0: return -1
+    val state = transient_state_peek()
+    val row = transient_raw_find(state, ptr)
+    var stored: i64 = -1
+    if row >= 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            stored = spl_load_i64(transient_state_read(state, STATE_RAW_ITEMS), row * TRANSIENT_ROW_BYTES + 8)
+    else:
+        if not raw_metadata_enter(): return -1
+        stored = persistent_raw_stored_locked(ptr)
+        raw_metadata_leave()
+    if stored < 0 or (stored & RAW_PTRMAP_MARKER) == 0: return -1
+    (stored >> 32) & 0x3fffffff
+
+fn raw_allocate(size: i64, stored: i64, extent: bool, type_id: i64) -> i64:
+    val state = transient_state_peek()
+    val ptr = calloc(1, size)
+    if ptr < 1: return 0
+    val generation = transient_fresh_generation(state, ptr)
+    if state != TRANSIENT_BOOTSTRAP_STATE and generation <= 0:
+        free(ptr)
+        return 0
+    # Every raw allocation made in a scope gets a ledger row. Calls made
+    # after pause or outside this caller's scope are persistent.
+    val paused = transient_state_read(state, STATE_SCOPE_PAUSED) > 0
+    val owned = if paused: 0 else: 1
+    if transient_raw_register(state, ptr, stored, owned, generation) < 1:
+        raw_release_owned(state, ptr, generation)
+        return 0
+    val persistent = transient_state_read(state, STATE_SCOPE_ACTIVE) < 1 or paused
+    if not raw_publish_fresh_metadata(ptr, stored, persistent, extent, type_id):
+        raw_release_owned(state, ptr, generation)
+        return 0
+    ptr
+
+pub fn rt_alloc(size: i64) -> i64:
+    if size < 0: return 0
+    raw_allocate(size, size, false, 0)
+
+# Record the supplied map without changing the conservative graph walk.
+pub fn rt_alloc_ptrmap(size: i64, ptrmap: i64) -> i64:
+    if size < 0: return 0
+    var stored = size
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    stored = raw_block_stored_size(size, ptrmap)
+    @end
+    @end
+    raw_allocate(size, stored, false, 0)
+
+fn raw_unregister_metadata_locked(ptr: i64):
+    struct_table_unregister_locked(ptr)
+    struct_type_unregister_locked(ptr)
+    persistent_raw_unregister_locked(ptr)
+
+fn raw_unregister_metadata(ptr: i64) -> bool:
+    if not raw_metadata_enter():
+        raw_metadata_invariant_failure()
+        return false
+    raw_unregister_metadata_locked(ptr)
+    raw_metadata_leave()
+    true
+
+# Publish the complete set of records for a new allocation. The old block
+# in a resize is still owned by its caller until this transaction succeeds.
+fn raw_publish_fresh_metadata(ptr: i64, stored: i64, persistent: bool, extent: bool, type_id: i64) -> bool:
+    if not persistent and not extent and type_id == 0: return true
+    if not raw_metadata_enter(): return false
+    val published = (not persistent or persistent_raw_register_locked(ptr, stored) > 0) and
+        (not extent or struct_table_register_locked(ptr, raw_block_size(stored)) > 0) and
+        (type_id == 0 or struct_type_register_locked(ptr, type_id) > 0)
+    if not published: raw_unregister_metadata_locked(ptr)
+    raw_metadata_leave()
+    published
+
+fn raw_release_claimed(state: i64, ptr: i64, claim: i64):
+    if not raw_unregister_metadata(ptr): return
+    transient_raw_erase(state, ptr, claim)
+    free(ptr)
+    transient_finish_allocation(ptr, claim)
+
+# The direct owner may release an untracked block. Ledger owners use a
+# positive generation so retirement can never target a reused address.
+fn raw_release_owned(state: i64, ptr: i64, expected: i64):
+    val claim = transient_claim_allocation(state, ptr, expected)
+    if claim >= 0:
+        raw_release_claimed(state, ptr, claim)
+
+pub fn rt_realloc(ptr: i64, size: i64) -> i64:
+    if size < 0: return 0
+    if ptr == 0: return rt_alloc(size)
+    val state = transient_state_peek()
+    if not transient_raw_thread_allows(state): return 0
+    if size == 0:
+        raw_release_owned(state, ptr, 0)
+        return 0
+
+    val claim = transient_claim_allocation(state, ptr, 0)
+    if claim < 0: return 0
+    val tidx = transient_raw_find_generation(state, ptr, claim)
+    if not raw_metadata_enter():
+        transient_cancel_allocation(ptr, claim)
+        return 0
+    val old_persistent_size = persistent_raw_extent_locked(ptr)
+    val old_struct_size = struct_table_extent_locked(ptr)
+    val typed = struct_type_find_locked(ptr) >= 0
+    raw_metadata_leave()
+    val persistent = old_persistent_size >= 0
+    val extent = old_struct_size >= 0
+    if claim == 0 and tidx < 0 and not extent and not typed and (not persistent or not raw_metadata_ready()):
+        val next = realloc(ptr, size)
+        # Only the unselected bootstrap lane can use libc realloc on an
+        # allocation with published metadata. Concurrent moves retire its
+        # old records before physical release.
+        if next > 0 and persistent:
+            if not raw_metadata_enter():
+                raw_metadata_invariant_failure()
+                return 0
+            if next != ptr: persistent_raw_unregister_locked(ptr)
+            val _registered = persistent_raw_register_locked(next, size)
+            raw_metadata_leave()
+            if size > old_persistent_size:
+                memset(next + old_persistent_size, 0, size - old_persistent_size)
+        return next
+
+    # A tracked move keeps the old generation claimed until its metadata is
+    # retired and the bytes are released. Failed moves leave it live.
+    if tidx < 0 and not persistent and not extent:
+        transient_cancel_allocation(ptr, claim)
+        return 0
+    var old_size = old_persistent_size
+    var owned = 0
+    if tidx >= 0:
+        val items = transient_state_read(state, STATE_RAW_ITEMS)
+        old_size = raw_block_size(spl_load_i64(items, tidx * TRANSIENT_ROW_BYTES + 8))
+        owned = spl_load_i64(items, tidx * TRANSIENT_ROW_BYTES + 16)
+    if extent: old_size = old_struct_size
+
+    val next = calloc(1, size)
+    if next < 1:
+        transient_cancel_allocation(ptr, claim)
+        return 0
+    val generation = transient_fresh_generation(state, next)
+    if state != TRANSIENT_BOOTSTRAP_STATE and generation <= 0:
+        free(next)
+        transient_cancel_allocation(ptr, claim)
+        return 0
+    if tidx >= 0 and transient_raw_register(state, next, size, owned, generation) < 1:
+        raw_release_owned(state, next, generation)
+        transient_cancel_allocation(ptr, claim)
+        return 0
+    if not raw_publish_fresh_metadata(next, size, owned == 0 or persistent, extent, 0):
+        raw_release_owned(state, next, generation)
+        transient_cancel_allocation(ptr, claim)
+        return 0
+    memcpy(next, ptr, if old_size < size: old_size else: size)
+    raw_release_claimed(state, ptr, claim)
+    next
+
+# Release one raw address through the void runtime ABI.
+@allow(primitive_api)
+pub fn rt_free(ptr: i64):
+    if ptr < 1: return
+    val state = transient_state_peek()
+    if not transient_raw_thread_allows(state): return
+    raw_release_owned(state, ptr, 0)
+
+# ----------------------------------------------------------------------------
+# Struct allocation ABI (spec: runtime_native.c :5834-:5870). rt_struct_alloc
+# routes through rt_alloc so a scope-born struct block enters the transient
+# raw registry exactly like any other raw block (the selfcheck's carrier
+# case), then registers in the struct table consulted by guarded field
+# accesses. rt_struct_receiver_valid is the safety check itself: it must
+# report 0 for a freed or never-struct-allocated receiver — an unconditional
+# 1 here would silently remove a machine-checked safety net.
+# ----------------------------------------------------------------------------
+
+pub fn rt_struct_alloc(size: i64) -> i64:
+    if size < 0: return 0
+    raw_allocate(size, size, true, 0)
+
+var struct_type_items: i64 = 0
+var struct_type_len: i64 = 0
+var struct_type_cap: i64 = 0
+
+fn struct_type_find_locked(ptr: i64) -> i64:
+    var i = 0
+    while i < struct_type_len:
+        if spl_load_i64(struct_type_items, i * 16) == ptr:
+            return i
+        i = i + 1
+    return -1
+
+fn struct_type_register_locked(ptr: i64, type_id: i64) -> i64:
+    if ptr < 1 or type_id == 0:
+        return 0
+    val existing = struct_type_find_locked(ptr)
+    if existing >= 0:
+        spl_store_i64(struct_type_items, existing * 16 + 8, type_id)
+        return 1
+    if struct_type_len >= struct_type_cap:
+        val next_cap = if struct_type_cap < 1: 64 else: struct_type_cap * 2
+        val next_items = realloc(struct_type_items, next_cap * 16)
+        if next_items < 1:
+            return 0
+        struct_type_items = next_items
+        struct_type_cap = next_cap
+    spl_store_i64(struct_type_items, struct_type_len * 16, ptr)
+    spl_store_i64(struct_type_items, struct_type_len * 16 + 8, type_id)
+    struct_type_len = struct_type_len + 1
+    return 1
+
+fn struct_type_unregister_locked(ptr: i64):
+    if ptr < 1 or struct_type_len == 0:
+        return
+    val idx = struct_type_find_locked(ptr)
+    if idx < 0:
+        return
+    val last = struct_type_len - 1
+    if idx < last:
+        spl_store_i64(struct_type_items, idx * 16, spl_load_i64(struct_type_items, last * 16))
+        spl_store_i64(struct_type_items, idx * 16 + 8, spl_load_i64(struct_type_items, last * 16 + 8))
+    struct_type_len = last
+
+pub fn rt_struct_alloc_typed(size: i64, type_id: i64) -> i64:
+    if size <= 0: return 0
+    raw_allocate(size, size, false, type_id)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_struct_check_type(value: i64, expected_type_id: i64) -> i8:
+    if expected_type_id == 0: return 0
+    return if rt_struct_type_id(value) == expected_type_id: 1 else: 0
+
+pub fn rt_struct_type_id(value: i64) -> i64:
+    if (value & 7) != 1: return 0
+    val ptr = value & -8
+    if ptr < 4096 or not raw_metadata_enter(): return 0
+    val row = struct_type_find_locked(ptr)
+    val type_id = if row < 0: 0 else: spl_load_i64(struct_type_items, row * 16 + 8)
+    raw_metadata_leave()
+    type_id
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_struct_receiver_valid(receiver: i64, byte_offset: i64, access_width: i64) -> i8:
+    if receiver == 0 or byte_offset < 0 or access_width <= 0: return 0
+    # Strip the value tag bits (C: ~RT_VALUE_TAG_MASK).
+    val ptr = receiver & -8
+    if ptr == 0 or not raw_metadata_enter(): return 0
+    val bytes = struct_table_extent_locked(ptr)
+    raw_metadata_leave()
+    if byte_offset > bytes: return 0
+    if access_width > bytes - byte_offset: return 0
+    return 1
+
+# ----------------------------------------------------------------------------
+# Plain memory ABI wrappers (pre-existing)
+# ----------------------------------------------------------------------------
+
+pub fn rt_memcpy(dst: i64, src: i64, n: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        return memcpy(dst, src, n)
+
+# Core-library primitive. Callers pass a byte count; generic collections must
+# scale their element count before crossing this ABI boundary.
+pub fn copy_mem(dst: i64, src: i64, n: i64) -> i64:
+    return rt_memcpy(dst, src, n)
+
+pub fn rt_memset(dst: i64, value: i64, n: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        return memset(dst, value, n)
+
+pub fn rt_ptr_read_i64(addr: i64, offset: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_load_i64(addr, offset)
+
+pub fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_i64(addr, offset, value)
+    return 0
+
+# Match the C and core_atomic extern ABI with address, byte offset and i32 payload.
+@allow(primitive_api)
+pub fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32):
+    val bits = value as i64
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_u8(addr, offset, bits & 255)
+        spl_store_u8(addr, offset + 1, (bits >> 8) & 255)
+        spl_store_u8(addr, offset + 2, (bits >> 16) & 255)
+        spl_store_u8(addr, offset + 3, (bits >> 24) & 255)
+
+pub fn rt_ptr_write_u8(addr: i64, offset: i64, value: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_u8(addr, offset, value)
+    return 0
+
+pub fn rt_function_not_found(name: i64, len: i64) -> i64:
+    return 3
+
+pub fn rt_interp_call(name: i64, len: i64, argc: i64, argv: i64) -> i64:
+    return rt_function_not_found(name, len)

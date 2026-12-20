@@ -1,0 +1,431 @@
+# Slim parse-shard runner.
+#
+# A parse-shard child exists only to warm the front-end parse cache for the
+# modules it owns; it exits inside parse_all_committing_impl() (rt_exit(0) in
+# driver_source_pipeline_parsing.spl) and never reaches HIR/MIR/codegen. Until
+# this entry existed it still ran through cli_native_build -> compiler.driver.driver,
+# which evaluates the entire compiler closure on load: 665 modules and ~3.3 GB RSS
+# per shard for ~80 files of parsing (8 shards = ~27 GB). This runner builds the
+# same CompileOptions the native-build CLI builds for the driver's parse phase and
+# drives load_sources_impl + parse_all_committing_impl directly, importing only
+# the parse lane (measured 383 modules / 0.88 GB for the lane's closure probe).
+# See doc/08_tracking/bug/memory_retention_compiler_and_interpreter_2026-08-21.md.
+use compiler.driver.cache.tldr_layout_v1.{tldr_dir_v1}
+use compiler.driver.driver_compiler_type.{CompilerDriver, compiler_driver_next_identity_v1}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.common.driver_core_types.{
+    CompileOptions, CompileMode, driver_core_compile_options_default,
+    compileoptions_normalize_mir_optimization, driver_output_format_both
+}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.driver.driver_source_pipeline_loading.*
+use compiler.driver.driver_source_pipeline_parsing.*
+use compiler.common.structural_contracts.environment_variant_policy_collection_v1.{
+    EnvironmentVariantPolicyCollectionV1}
+use compiler.common.structural_contracts.environment_variant_policy_v1.{
+    environment_variant_policy_resolve_v1}
+use compiler.common.structural_contracts.environment_variant_startup_port_v1.{
+    environment_variant_startup_reference_cache_identity_v2}
+use compiler.frontend.frontend_advisory_preprocess_port_v1.{
+    frontend_advisory_policy_from_environment_decision_v1}
+use compiler.driver.driver_build.native_entry_closure_owner.{NativeEntryClosureRequestV1}
+use compiler.driver.driver_build.file_fiber_v1.{FileFiberEntryV1, FileFiberRunV1,
+    CarbonFileFiberOptionsV1, file_fiber_begin_v1, file_fiber_begin_carbon_v1, file_fiber_begin_tldr_async_v1,
+    file_fiber_finished_v1, file_fiber_end_v1}
+use std.common.task_runner.fiber_scheduler.{fiber_lane_caps_carbon_default, fiber_sched_with_lanes, fiber_sched_sort_pending_lpt}
+use compiler.driver.driver_build.file_fiber_tldr_bridge_v1.{FileFiberTldrBridgeErrorV1}
+use compiler.driver.driver_build.parse_fiber_claim_window_v1.{parse_fiber_claim_lpt_window_v1}
+use compiler.driver.driver_source_pipeline_parsing.{driver_parse_shard_owns_v1, driver_parse_shard_strided_start_v1,
+    driver_publish_frontend_cache_scope_v1}
+use compiler.driver.driver_source_loading.{_driver_unique_physical_sources}
+use compiler.driver.cache.module_artifacts_v1.{module_artifact_module_id_v1,
+    module_tldr_companion_path_v1}
+use compiler.core.parser.{par_had_error_clear_v1}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled, frontend_parse_cache_hits, frontend_parse_cache_misses}
+use compiler.driver.driver_phase_gates.{driver_streaming_surface_enabled}
+use compiler.driver.driver_hir_worker_surface_v1.{driver_parse_shard_skeleton_warm_v1, parse_shard_skeleton_env_v1}
+use std.nogc_async_mut.io.env_ops.{env_get}
+use compiler.driver.driver_log_helpers.{log_build_trace, build_trace_enabled, log_phase}
+
+use std.nogc_sync_mut.sffi.host_heap.{heap_live_bytes, heap_aux_live_bytes}
+
+# Runtime-owned heap (objects + container buffers). The parse-fibers child
+# attributes its growth per stage with deltas of this counter; RSS itself is
+# carried by every log_phase line under SIMPLE_PHASE_RSS=1.
+fn _parse_fiber_heap_bytes_v1() -> i64:
+    heap_live_bytes() + heap_aux_live_bytes()
+
+# Same slot layout as cli_native_build_add_bootstrap_input (compile_targets.spl):
+# the driver reads bootstrap_input_0..10 and bootstrap_input_count.
+fn driver_options_add_bootstrap_input(options: CompileOptions, input_path: text) -> CompileOptions:
+    var result = options
+    val slot = result.bootstrap_input_count
+    if slot == 0:
+        result.bootstrap_input_0 = input_path
+    elif slot == 1:
+        result.bootstrap_input_1 = input_path
+    elif slot == 2:
+        result.bootstrap_input_2 = input_path
+    elif slot == 3:
+        result.bootstrap_input_3 = input_path
+    elif slot == 4:
+        result.bootstrap_input_4 = input_path
+    elif slot == 5:
+        result.bootstrap_input_5 = input_path
+    elif slot == 6:
+        result.bootstrap_input_6 = input_path
+    elif slot == 7:
+        result.bootstrap_input_7 = input_path
+    elif slot == 8:
+        result.bootstrap_input_8 = input_path
+    elif slot == 9:
+        result.bootstrap_input_9 = input_path
+    elif slot == 10:
+        result.bootstrap_input_10 = input_path
+    result.bootstrap_input_count = slot + 1
+    result
+
+# Runs phase 1 (load sources) and phase 2 (parse) only. In shard mode phase 2
+# exits the process itself; if it returns, the shard simply did not own any
+# module, and the caller treats that as success (sharding is best-effort).
+# reason: boolean policy-application verdict matching _driver_run_parse_shard
+@allow(primitive_api)
+pub fn driver_parse_shard_apply_environment_variant_policy_v1(
+    driver: CompilerDriver, collection: EnvironmentVariantPolicyCollectionV1
+) -> bool:
+    val decision = match environment_variant_policy_resolve_v1(collection.policy_inputs):
+        case Ok(value): value
+        case Err(_): return false
+    val cache_identity: text = match environment_variant_startup_reference_cache_identity_v2(decision.policy_digest):
+        case Ok(value): value
+        case Err(_): return false
+    driver.ctx.frontend_advisory_policy =
+        frontend_advisory_policy_from_environment_decision_v1(decision)
+    driver.ctx.environment_variant_policy_digest = decision.policy_digest
+    # Selected callable sessions are process-local and are never serialized to
+    # a parse shard. This child receives only the typed reference policy.
+    driver.ctx.environment_variant_frontend_owner_id = 0u64
+    driver.ctx.environment_variant_frontend_session_id = 0u64
+    driver.ctx.environment_variant_frontend_generation = 0u64
+    driver.ctx.environment_variant_frontend_cache_identity = cache_identity
+    true
+
+# The admitted request was already bound to this child's --source roots
+# (native_build_closure_request_admit_v1). Hand its roots and snapshot to
+# load_sources exactly as the full build does (compile_targets.spl); without
+# them closure_source_roots falls back to [entry] and every preclosed parse
+# child fails "preclosed source root authority mismatch".
+pub fn driver_parse_child_bind_preclosed_roots_v1(options: CompileOptions,
+        preclosed: NativeEntryClosureRequestV1?) -> CompileOptions:
+    if preclosed.is_none(): return options
+    var bound = options
+    bound.native_source_roots = preclosed!.binding.source_roots
+    bound.native_source_snapshot_root = preclosed!.snapshot.snapshot_root
+    bound
+
+fn _driver_run_parse_shard(
+    input_files: [text], low_memory: bool,
+    collection: EnvironmentVariantPolicyCollectionV1?,
+    preclosed: NativeEntryClosureRequestV1? = None,
+    gc_off: bool = false, allowed_families: [text] = [], library_mode: text = ""
+) -> bool:
+    var options = driver_core_compile_options_default()
+    options.library_mode = library_mode
+    options.gc_off = gc_off
+    options.allowed_families = allowed_families
+    for input in input_files:
+        options = driver_options_add_bootstrap_input(options, input)
+    options.input_files = input_files
+    options.mode = CompileMode.Aot
+    options.cli_mode_text = "aot"
+    options.output_format = driver_output_format_both()
+    options.low_memory = low_memory
+    options = compileoptions_normalize_mir_optimization(options)
+    options = driver_parse_child_bind_preclosed_roots_v1(options, preclosed)
+    var driver = CompilerDriver(
+        identity_id: compiler_driver_next_identity_v1(),
+        ctx: CompileContext.create(options),
+        streaming_module_surfaces_owner: ModuleSurfacesByName.empty(),
+        streaming_surface_owner_ready: false,
+        streaming_entry_source_index_owner: -1)
+    match collection:
+        case Some(value):
+            if not driver_parse_shard_apply_environment_variant_policy_v1(driver, value):
+                eprint "error: parse child: environment-variant policy could not be applied"
+                return false
+        case None: ()
+    val (loaded_ctx, load_ok) = driver.load_sources_impl(preclosed)
+    driver.ctx = loaded_ctx
+    if not load_ok:
+        _driver_parse_child_report_load_failure_v1(driver.ctx.errors)
+        return false
+    driver.parse_all_committing_impl()
+
+fn driver_run_parse_shard(input_files: [text], low_memory: bool) -> bool:
+    _driver_run_parse_shard(input_files, low_memory, None)
+
+pub fn driver_run_parse_shard_with_environment_variant_policy_v1(
+    input_files: [text], low_memory: bool,
+    collection: EnvironmentVariantPolicyCollectionV1,
+    preclosed: NativeEntryClosureRequestV1? = None,
+    gc_off: bool = false, allowed_families: [text] = [], library_mode: text = ""
+) -> bool:
+    _driver_run_parse_shard(input_files, low_memory, Some(collection), preclosed, gc_off, allowed_families, library_mode)
+
+# ----- --parse-fibers=i/n child ------------------------------------------------
+# Same driver construction and source load as the parse shard above, then one
+# FileFiber per claimed source (claim queue shared with --parse-shard): the
+# fiber carries the pre-read content, the HOST does the one parse through the
+# driver's own parse_full_frontend_selected_v1 (identical parse-cache keys to
+# the real build), the TLDR is rendered from the just-parsed module, and a
+# fiber parks only on imports produced in this child. Design:
+# doc/05_design/compiler/incremental_build/build_runner_fiber_scheduler_v1.md §9.
+
+# Module keys produced by THIS child: imports outside it are skipped, never
+# filled (another child owns them; cross-child waits need the cache daemon).
+var _g_parse_fiber_keys: Dict<text, bool> = {}
+val _FILE_FIBER_TLDR_ASYNC_KEY_CAPACITY: i64 = 4096
+val _FILE_FIBER_TLDR_ASYNC_WAITER_CAPACITY: i64 = 65536
+
+fn _driver_parse_fiber_import_key(path: text) -> text:
+    var p = path
+    val brace = p.index_of(".{")
+    if brace > 0: p = p.substring(0, brace)
+    if p.ends_with(".*"): p = p.substring(0, p.byte_len() - 2)
+    val space = p.index_of(" ")
+    if space > 0: p = p.substring(0, space)
+    if _g_parse_fiber_keys.contains_key(p): return p
+    val dot = p.rfind(".")
+    if dot > 0 and _g_parse_fiber_keys.contains_key(p.substring(0, dot)):
+        return p.substring(0, dot)
+    ""
+
+fn driver_parse_fiber_imports_v1(source: text) -> [text]:
+    var out: [text] = []
+    for line in source.split("\n"):
+        val t = line.trim()
+        var rest = ""
+        if t.starts_with("use "): rest = t.substring(4, t.byte_len())
+        elif t.starts_with("export use "): rest = t.substring(11, t.byte_len())
+        if rest != "":
+            val key = _driver_parse_fiber_import_key(rest.trim())
+            if key != "": out = out.push(key)
+    out
+
+fn _driver_parse_fiber_budget_bytes() -> i64:
+    val mb = env_get("SIMPLE_PARSE_FIBER_BUDGET_MB").to_int() ?? 0
+    if mb > 0: mb * 1048576 else: 2048 * 1048576
+
+fn _driver_parse_fiber_carbon_caps() -> CarbonFileFiberOptionsV1:
+    val raw_fibers = env_get("SIMPLE_BUILD_POOL_FIBERS").to_int() ?? 0
+    val pool_fibers = if raw_fibers > 0: raw_fibers else: 4
+    var caps = fiber_lane_caps_carbon_default(pool_fibers)
+    val heavy_bytes = env_get("SIMPLE_CARBON_HEAVY_FILE_BYTES").to_int() ?? 0
+    if heavy_bytes > 0:
+        caps.heavy_threshold_bytes = heavy_bytes * 64
+    CarbonFileFiberOptionsV1(
+        enable_cache_check: false,
+        enable_net_fetch: false,
+        enable_lower: false,
+        sort_lpt: true,
+        lane_caps: caps)
+
+fn _driver_parse_fiber_begin_v1(entries: [FileFiberEntryV1], budget: i64,
+        driver_identity: i64, window_ordinal: i64) -> Result<FileFiberRunV1, FileFiberTldrBridgeErrorV1>:
+    val carbon_opts = _driver_parse_fiber_carbon_caps()
+    if env_get("SIMPLE_FILE_TLDR_ASYNC") != "1":
+        return Ok(file_fiber_begin_carbon_v1(entries, [0], budget, carbon_opts))
+    if (driver_identity <= 0 or driver_identity > 4294967295 or
+        window_ordinal <= 0 or window_ordinal > 4294967295):
+        return Err(FileFiberTldrBridgeErrorV1.Capacity)
+    val owner_id = driver_identity.to_u64()
+    val ring_id = (owner_id << 32) | window_ordinal.to_u64()
+    match file_fiber_begin_tldr_async_v1(entries, [0], budget,
+            _FILE_FIBER_TLDR_ASYNC_KEY_CAPACITY,
+            _FILE_FIBER_TLDR_ASYNC_WAITER_CAPACITY, ring_id, owner_id):
+        case Err(error): Err(error)
+        case Ok(value):
+            var run = value
+            run.sched = fiber_sched_with_lanes(run.sched, carbon_opts.lane_caps)
+            if carbon_opts.sort_lpt:
+                run.sched = fiber_sched_sort_pending_lpt(run.sched)
+            Ok(run)
+
+fn _driver_run_parse_fibers(
+    input_files: [text], low_memory: bool,
+    collection: EnvironmentVariantPolicyCollectionV1?,
+    preclosed: NativeEntryClosureRequestV1? = None,
+    gc_off: bool = false, allowed_families: [text] = [], library_mode: text = ""
+) -> bool:
+    var options = driver_core_compile_options_default()
+    options.library_mode = library_mode
+    options.gc_off = gc_off
+    options.allowed_families = allowed_families
+    for input in input_files:
+        options = driver_options_add_bootstrap_input(options, input)
+    options.input_files = input_files
+    options.mode = CompileMode.Aot
+    options.cli_mode_text = "aot"
+    options.output_format = driver_output_format_both()
+    options.low_memory = low_memory
+    options = compileoptions_normalize_mir_optimization(options)
+    options = driver_parse_child_bind_preclosed_roots_v1(options, preclosed)
+    var driver = CompilerDriver(
+        identity_id: compiler_driver_next_identity_v1(),
+        ctx: CompileContext.create(options),
+        streaming_module_surfaces_owner: ModuleSurfacesByName.empty(),
+        streaming_surface_owner_ready: false,
+        streaming_entry_source_index_owner: -1)
+    match collection:
+        case Some(value):
+            if not driver_parse_shard_apply_environment_variant_policy_v1(driver, value):
+                eprint "error: parse child: environment-variant policy could not be applied"
+                return false
+        case None: ()
+    val (loaded_ctx, load_ok) = driver.load_sources_impl(preclosed)
+    driver.ctx = loaded_ctx
+    if not load_ok:
+        _driver_parse_child_report_load_failure_v1(driver.ctx.errors)
+        return false
+    val _scope = driver_publish_frontend_cache_scope_v1(driver.ctx)
+    val tldr_root = env_get("SIMPLE_FRONTEND_CACHE_DIR")
+    val tldr_dir = if tldr_root != "": tldr_dir_v1(tldr_root) else: ""
+    # Claim only a bounded window before doing useful work. Claiming the whole
+    # closure here let the first child reserve every module before peers had
+    # finished source loading (3024/3024 versus zero in six other children).
+    # Imports outside the current window are treated exactly like imports
+    # owned by another child: parse cache warming never waits across owners.
+    val sources = _driver_unique_physical_sources(driver.ctx.sources)
+    var paths: [text] = []
+    var weights: [i64] = []
+    for source in sources:
+        paths.push(source.path)
+        weights.push(source.content.len())
+    val async_file_io = env_get("SIMPLE_PARSE_FIBER_ASYNC_IO") == "1"
+    val ring_offset = driver_parse_shard_strided_start_v1(sources.len())
+    var source_index = 0
+    var claimed = 0
+    var parsed = 0
+    var done = 0
+    var import_parks = 0
+    var errors = 0
+    var window_ordinal = 0
+    # Streaming HIR workers reuse the warm full-source frontend cache entry
+    # directly inside their per-file transient surface scope, so only retained
+    # non-streaming routes need a separate skeleton cache entry warmed here.
+    val streaming_reuses_full_fpc = driver_streaming_surface_enabled(driver.ctx) and frontend_parse_cache_enabled()
+    val warm_skeletons = (not streaming_reuses_full_fpc) and
+        driver_parse_shard_skeleton_warm_v1(env_get(parse_shard_skeleton_env_v1()) ?? "",
+            env_get("SIMPLE_HIR_WORKER_SKELETON") ?? "")
+    var skeletons = 0
+    var skeleton_failures = 0
+    # Heap growth per stage, summed over this child's files (bytes). Each
+    # window and the end of the loop log a phase mark with the running sums,
+    # so SIMPLE_PHASE_RSS=1 shows where the child grows while it parses.
+    var heap_parse = 0
+    var heap_tldr = 0
+    var heap_skeleton = 0
+    log_phase("phase2:parse-fibers:start sources={sources.len()} skeletons={warm_skeletons}")
+    while source_index < sources.len():
+        var entries: [FileFiberEntryV1] = []
+        _g_parse_fiber_keys = {}
+        val window = parse_fiber_claim_lpt_window_v1(paths, weights, ring_offset, source_index, driver_parse_shard_owns_v1)
+        source_index = window.next_index
+        for i in window.indices:
+            val source = sources[i]
+            val initial_content = if async_file_io and source.path != "": "" else: source.content
+            entries = entries.push(FileFiberEntryV1(module_key: source.module_name, path: source.path,
+                est_bytes: source.content.len() * 64, content: initial_content))
+            _g_parse_fiber_keys[source.module_name] = true
+        if entries.len() == 0: continue
+        claimed = claimed + entries.len()
+        window_ordinal = window_ordinal + 1
+        var run: FileFiberRunV1 = match _driver_parse_fiber_begin_v1(entries,
+                _driver_parse_fiber_budget_bytes(), driver.identity_id, window_ordinal):
+            case Ok(value): value
+            case Err(error):
+                eprint "error: FileFiber TLDR async mode refused: {error}"
+                return false
+        while not file_fiber_finished_v1(run):
+            run.advance(driver_parse_fiber_imports_v1)
+            for i in run.take_parse_requests():
+                val e: FileFiberEntryV1 = run.entries[i]
+                val src_text = if run.source[i] != "": run.source[i] else: e.content
+                if build_trace_enabled():
+                    log_build_trace("parse-fibers:file:start n={parsed} path={e.path} bytes={src_text.len()}")
+                val heap_before_parse = _parse_fiber_heap_bytes_v1()
+                # One per-file scope holds the parse, the TLDR view, its render
+                # and the companion publish; only the TLDR text or the error
+                # text survives it (CompilerDriver.parse_tldr_companion_scoped_v1).
+                val module_id = module_artifact_module_id_v1(e.path)
+                val tldr_path = if tldr_dir != "": module_tldr_companion_path_v1(tldr_dir, e.path) else: ""
+                val companion = driver.parse_tldr_companion_scoped_v1(src_text, e.path, e.module_key,
+                    module_id, tldr_path)
+                val heap_after_parse = _parse_fiber_heap_bytes_v1()
+                heap_parse = heap_parse + heap_after_parse - heap_before_parse
+                if companion.is_err():
+                    run.parse_done(i, "", companion.unwrap_err())
+                else:
+                    parsed = parsed + 1
+                    if build_trace_enabled():
+                        log_build_trace("parse-fibers:file:tldr-done n={parsed} path={e.path}")
+                    run.parse_done(i, companion.unwrap(), "")
+                    val heap_after_tldr = _parse_fiber_heap_bytes_v1()
+                    heap_tldr = heap_tldr + heap_after_tldr - heap_after_parse
+                    # HIR shard workers parse the SKELETON of every module
+                    # (driver_surface_parse_text_v1), a different cache key from
+                    # the full source above, so without this every worker
+                    # re-parsed ~2,300 skeletons (cli-f25: 1,540-2,444 misses per
+                    # worker). Warm that key too, in its own per-file scope,
+                    # after this module is already done: a skeleton Err is only a
+                    # later worker miss, never a failed full-source store. A
+                    # transient-scope panic inside the parse still kills the child;
+                    # the orphan reclaim in run_parse_shards_with_base reruns it.
+                    if warm_skeletons:
+                        match driver.warm_skeleton_frontend_cache_scoped_v1(src_text, e.path, e.module_key):
+                            case Some(warmed):
+                                if warmed:
+                                    skeletons = skeletons + 1
+                                else:
+                                    skeleton_failures = skeleton_failures + 1
+                            case None: ()
+                        par_had_error_clear_v1()
+                    heap_skeleton = heap_skeleton + _parse_fiber_heap_bytes_v1() - heap_after_tldr
+        file_fiber_end_v1(run)
+        if run.close_error != "":
+            eprint "error: parse child: FileFiber scope remains open: {run.close_error}"
+            errors = errors + 1
+        done = done + run.done_order.len()
+        import_parks = import_parks + run.dep_parks
+        var ei = 0
+        while ei < run.error.len():
+            val err = run.error[ei]
+            if err != "":
+                val err_entry: FileFiberEntryV1 = run.entries[ei]
+                if errors < 5: eprint "error: parse fiber {err_entry.path}: {err}"
+                errors = errors + 1
+            ei = ei + 1
+        log_phase("phase2:parse-fibers:window ordinal={window_ordinal} claimed={claimed} parsed={parsed} heap_parse_kib={heap_parse / 1024} heap_tldr_kib={heap_tldr / 1024} heap_skeleton_kib={heap_skeleton / 1024} heap_live_kib={_parse_fiber_heap_bytes_v1() / 1024}")
+    _g_parse_fiber_keys = {}
+    log_phase("phase2:parse-fibers:done claimed={claimed} parsed={parsed} errors={errors} heap_parse_kib={heap_parse / 1024} heap_tldr_kib={heap_tldr / 1024} heap_skeleton_kib={heap_skeleton / 1024} heap_live_kib={_parse_fiber_heap_bytes_v1() / 1024}")
+    print "[parse-fibers] files={claimed} parsed={parsed} done={done} errors={errors} import_parks={import_parks} cache_hits={frontend_parse_cache_hits()} cache_misses={frontend_parse_cache_misses()} skeletons={skeletons} skeleton_failures={skeleton_failures}"
+    # This result controls the parse-shard child's exit status.
+    errors == 0
+
+pub fn driver_run_parse_fibers_with_environment_variant_policy_v1(
+    input_files: [text], low_memory: bool,
+    collection: EnvironmentVariantPolicyCollectionV1,
+    preclosed: NativeEntryClosureRequestV1? = None,
+    gc_off: bool = false, allowed_families: [text] = [], library_mode: text = ""
+) -> bool:
+    _driver_run_parse_fibers(input_files, low_memory, Some(collection), preclosed, gc_off, allowed_families, library_mode)
+
+# A parse child that fails source loading used to exit 1 with no output (the
+# coordinator only saw `FAILED exit=1`). Name the failure and its first errors.
+fn _driver_parse_child_report_load_failure_v1(errors: [text]):
+    eprint "error: parse child: source load failed ({errors.len()} error(s))"
+    var shown = 0
+    for message in errors:
+        if shown < 5:
+            eprint "  {message}"
+            shown = shown + 1

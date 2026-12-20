@@ -1,0 +1,419 @@
+#!/bin/sh
+# gh-pr-sdn-sync.shs — make a GitHub PR mergeable when its only conflicts are in
+# sealed SDN row tables (bug_db.sdn, test_db.sdn, ...).
+#
+# A clean GitHub text merge can leave two whole-file sidecars when two
+# branches change different rows. Sync a stale PR before final review even
+# when GitHub reports MERGEABLE. A dry run verifies the proposed result only.
+# The actual sync merges the base into the PR head with the sdn-rows driver,
+# reseals the resulting tree and pushes through the normal pre-push gates.
+# Remote head and base are checked together before success. A subsequent
+# change still requires a fresh comparison before landing.
+#
+# No worktree and no checkout: `git merge-tree --write-tree` merges in the
+# object store, the driver + attributes are injected with `git -c`, so the
+# repo's own config/.gitattributes need not carry them.
+#
+# FAIL-CLOSED: any conflict the driver could not resolve (a non-SDN file, or a
+# row edited on both sides with the same timestamp) stops with the list and
+# pushes nothing. A sealed file that does not verify after the merge stops too.
+#
+# Usage:
+#   sh scripts/vcs/gh-pr-sdn-sync.shs <pr> [--dry-run]
+#   sh scripts/vcs/gh-pr-sdn-sync.shs --all [--base <branch>] [--dry-run]
+#   sh scripts/vcs/gh-pr-sdn-sync.shs --selftest
+# Verdict is the last stdout line per PR:
+#   PASS — #<n> up to date | merged <base> -> <sha> pushed | ... (dry-run)   exit 0
+#   FAIL — #<n> <reason>                                                    exit 1
+#   ERROR — nothing was checked                                             exit 2
+# A GitHub Actions twin is deliberately not provided: the push must run this
+# repo's pre-push gates, which need a full clone and local tooling.
+
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+DRIVER="$HERE/sdn-rows-merge.shs"
+SEALCHK="$HERE/../check/check-sdn-crc32-sealed.shs"
+. "$HERE/../check/sdn-seal-lib.shs"
+REMOTE=${SDN_SYNC_REMOTE:-origin}
+DRY=0
+
+# git with the sdn-rows driver bound to every sealed SDN file of <rev>.
+# $1 = attributes file, rest = git args.
+sgit() {
+    _attrs=$(cygpath -m "$1" 2>/dev/null || echo "$1"); shift
+    git -c core.attributesFile="$_attrs" \
+        -c merge.sdn-rows.name="SDN row-union merge + reseal" \
+        -c merge.sdn-rows.driver="sh '$DRIVER' %O %A %B %P" "$@"
+}
+
+sealed_list() { # workdir rev... -> sorted unique sealed SDN paths in any revision
+    _inventory=$1; shift
+    : > "$_inventory/sealed.raw" || return 2
+    for _r in "$@"; do
+        git -c core.quotePath=false ls-tree -r --name-only "$_r" > "$_inventory/tree" || return 2
+        sed -n 's|^\(.*\)\.\([^./]*_[^./]*\)\.csm$|\1.sdn|p' "$_inventory/tree" >> "$_inventory/sealed.raw" || return 2
+        # git grep returns 1 for a complete scan with no legacy headers.
+        if git -c core.quotePath=false grep -l '^#sdn-crc32:' "$_r" -- '*.sdn' > "$_inventory/legacy"; then
+            sed 's/^[^:]*://' "$_inventory/legacy" >> "$_inventory/sealed.raw" || return 2
+        else
+            [ "$?" -eq 1 ] && [ ! -s "$_inventory/legacy" ] || return 2
+        fi
+    done
+    LC_ALL=C sort -u "$_inventory/sealed.raw" || return 2
+}
+
+# extra_outside <sealed-list> : stdin = changed paths; prints those that are NOT
+# a sealed data file and NOT a `X.<algo>_<hex>.csm` seal sibling of a sealed X.sdn
+# (the reseal always adds/removes/renames those).
+extra_outside() {
+    # FILENAME (not NR == FNR) also works with an empty seal inventory.
+    awk '
+        FILENAME == ARGV[1] { sealed[$0] = 1; next }
+        $0 in sealed { next }
+        {
+            sibling = $0
+            if (sub(/\.[^./]*_[^./]*\.csm$/, ".sdn", sibling) && sibling in sealed) next
+            print
+        }
+    ' "$1" - || return 2
+}
+
+# outside_files <B> <H> <C> <workdir> <sealed-list> : files the merge result C
+# changes vs base B that the PR (B...H) did not, minus sealed data + seal siblings.
+outside_files() {
+    git -c core.quotePath=false diff --name-only "$1...$2" -- > "$4/before.raw" || return 2
+    git -c core.quotePath=false diff --name-only "$1" "$3" -- > "$4/after.raw" || return 2
+    LC_ALL=C sort "$4/before.raw" > "$4/before" || return 2
+    LC_ALL=C sort "$4/after.raw" > "$4/after" || return 2
+    LC_ALL=C comm -13 "$4/before" "$4/after" > "$4/added" || return 2
+    extra_outside "$5" < "$4/added" || return 2
+}
+
+# reseal_tree <tree> <sealed-list> <workdir> -> prints the new tree: for every
+# sealed data file still present, exactly ONE .csm for the merged content (the
+# driver merges rows only; sidecars are separate files that merge as add/add,
+# or as a rename/rename conflict when both sides wrote an anchored seal).
+reseal_tree() (
+    _tr=$1; _sl=$2
+    _rs=$(mktemp -d "$3/reseal.XXXXXXXX") || return 1
+    trap 'rm -rf "$_rs"' EXIT
+    export GIT_INDEX_FILE="$_rs/index"
+    git read-tree "$_tr" || return 1
+    _empty=$(git hash-object -w /dev/null) || return 1
+    git -c core.quotePath=false ls-files --stage -- '*.sdn' '*.csm' > "$_rs/index.list" || return 1
+
+    # Join against the merged index once. Leave deleted data to the orphan
+    # gate, and never remove a dotted neighbour's seals via a pathspec glob.
+    awk -v dir="$_rs" -v zero="$_empty" '
+        BEGIN { gsub(/./, "0", zero) }
+        FILENAME == ARGV[1] { wanted[$0] = 1; next }
+        {
+            p = substr($0, index($0, "\t") + 1)
+            if (p == "config/check/sdn_seal_policy.sdn") print $2 > (dir "/policy.oid")
+            if (p in wanted) {
+                if ($1 !~ /^100(644|755)$/) exit 1
+                print $2 > (dir "/oids")
+                print p > (dir "/paths")
+                present[p] = 1
+            } else {
+                owner = p
+                if (sub(/\.[^./]*_[^./]*\.csm$/, ".sdn", owner) && owner in wanted)
+                    old[p] = owner
+            }
+        }
+        END { for (p in old) if (old[p] in present) print "0 " zero "\t" p }
+    ' "$_sl" "$_rs/index.list" > "$_rs/updates" || return 1
+    if [ ! -s "$_rs/paths" ]; then git write-tree; return $?; fi
+
+    # Read raw blobs (never apply checkout filters). The batch protocol uses
+    # byte lengths, including for empty files and files without a final LF.
+    if command -v perl >/dev/null 2>&1; then
+        git cat-file --batch < "$_rs/oids" > "$_rs/batch" || return 1
+        perl -e '
+            use strict; use warnings;
+            my $dir = shift;
+            open my $ids, "<", "$dir/oids" or die $!;
+            binmode STDIN;
+            my $i = 0;
+            while (my $id = <$ids>) {
+                chomp $id;
+                my $header = <STDIN>;
+                defined $header && $header =~ /^\Q$id\E blob (\d+)\n$/ or die "bad blob header";
+                my ($size, $bytes, $lf) = ($1, "", "");
+                read(STDIN, $bytes, $size) == $size && read(STDIN, $lf, 1) == 1 && $lf eq "\n"
+                    or die "truncated blob";
+                ++$i;
+                open my $out, ">:raw", "$dir/$i" or die $!;
+                print {$out} $bytes or die $!;
+                close $out or die $!;
+            }
+            die "extra blob data" unless eof STDIN;
+        ' "$_rs" < "$_rs/batch" || return 1
+    else
+        _n=0
+        while IFS= read -r _oid; do
+            _n=$((_n + 1))
+            git cat-file blob "$_oid" > "$_rs/$_n" || return 1
+        done < "$_rs/oids"
+    fi
+
+    # A policy listing only the default cannot change any path's algorithm.
+    # For mixed policies retain the library's ordered suffix/glob matching.
+    _mixed=0
+    if [ -s "$_rs/policy.oid" ]; then
+        read -r _oid < "$_rs/policy.oid" || return 1
+        git cat-file blob "$_oid" > "$_rs/policy" || return 1
+        _mixed=$(awk -v def="$CSM_DEFAULT_ALGO" '/^    / {
+            sub(/^[^,]*,/, ""); gsub(/[ \t\r]/, ""); if ($0 != def) mixed=1
+        } END { print mixed+0 }' "$_rs/policy") || return 1
+    fi
+    _n=0
+    while IFS= read -r _sp; do
+        _n=$((_n + 1))
+        _alg=$CSM_DEFAULT_ALGO
+        if [ "$_mixed" = 1 ]; then
+            _alg=$(csm_policy_algo_strict "$_rs/policy" "$_sp") || return 1
+        fi
+        case "$_alg" in crc32|xxh3|blake3) ;; *) return 1 ;; esac
+        printf '%s\n' "$_n" >> "$_rs/ids.$_alg" || return 1
+        printf '%s\n' "${_sp%.sdn}" >> "$_rs/stems.$_alg" || return 1
+    done < "$_rs/paths"
+    for _alg in crc32 xxh3 blake3; do
+        [ -s "$_rs/ids.$_alg" ] || continue
+        set --
+        while IFS= read -r _n; do
+            set -- "$@" "$_rs/$_n"
+        done < "$_rs/ids.$_alg"
+        csm_hash_batch "$_alg" "$_rs/hashes" "$@" || return 1
+        _width=$(csm_hex_len "$_alg") || return 1
+        awk -v algo="$_alg" -v width="$_width" '
+            FILENAME == ARGV[1] { stem[++n] = $0; next }
+            length($0) != width || $0 !~ /^[0-9a-f]+$/ { exit 1 }
+            { print stem[++i] "." algo "_" $0 ".csm" }
+            END { if (i != n) exit 1 }
+        ' "$_rs/stems.$_alg" "$_rs/hashes" >> "$_rs/targets" || return 1
+    done
+    # A seal that already exists keeps its bytes; a new one gets the anchor
+    # line (csm_anchor), so a later concurrent reseal still conflicts.
+    : > "$_rs/new"
+    awk -v dir="$_rs" '
+        FILENAME == ARGV[1] { p = substr($0, index($0, "\t") + 1); split($0, f, " "); have[p] = f[2]; next }
+        ($0 in have) { print "100644 " have[$0] "\t" $0 >> (dir "/updates"); next }
+        { print > (dir "/new") }
+    ' "$_rs/index.list" "$_rs/targets" || return 1
+    while IFS= read -r _tp; do
+        _ab=$(csm_anchor_rel "${_tp%.*.csm}.sdn" | git hash-object -w --stdin) || return 1
+        printf '100644 %s\t%s\n' "$_ab" "$_tp" >> "$_rs/updates" || return 1
+    done < "$_rs/new"
+    git update-index --index-info < "$_rs/updates" || return 1
+    git write-tree
+)
+
+# merge <head> <base> -> prints the merge tree on stdout line 1; on conflict
+# prints CONFLICT lines. rc 0 clean, 1 conflicts, 2 error.
+merge_sync() { # head base workdir -> sets M_TREE, M_CONFLICTS
+    _h=$1; _b=$2; _w=$3
+    sealed_list "$_w" "$_h" "$_b" > "$_w/sealed.txt" || {
+        M_CONFLICTS="cannot enumerate sealed SDN files"; return 2
+    }
+    sed 's/$/ merge=sdn-rows/' "$_w/sealed.txt" > "$_w/attrs" || {
+        M_CONFLICTS="cannot build sealed SDN attributes"; return 2
+    }
+    sgit "$_w/attrs" merge-tree --write-tree --name-only --no-messages "$_h" "$_b" > "$_w/mt.out" 2>"$_w/mt.err"
+    _rc=$?
+    M_TREE=$(head -1 "$_w/mt.out")
+    M_CONFLICTS=$(tail -n +2 "$_w/mt.out" | sed '/^$/d' | sort -u | tr '\n' ' ')
+    # Both sides resealing one file is a rename/rename of its anchored seal
+    # (csm_anchor). reseal_tree replaces every seal of a sealed file, so a
+    # conflict limited to such seals is resolved; any other path stays fatal.
+    if [ "$_rc" -eq 1 ] && [ -n "$M_CONFLICTS" ] && tail -n +2 "$_w/mt.out" | sed '/^$/d' | awk '
+        FILENAME == ARGV[1] { sealed[$0] = 1; next }
+        { o = $0; if (!(sub(/\.[^./]*_[^./]*\.csm$/, ".sdn", o) && o in sealed)) bad = 1 }
+        END { exit bad }
+    ' "$_w/sealed.txt" -; then _rc=0; fi
+    if [ "$_rc" -eq 0 ] && [ -s "$_w/sealed.txt" ]; then M_TREE=$(reseal_tree "$M_TREE" "$_w/sealed.txt" "$_w") || return 2; fi
+    return $_rc
+}
+
+# A PR can already contain its base and still carry duplicate merge seals.
+# Check the committed tree on both paths. Piping to tail loses checker errors.
+verify_sync_seals() {
+    _seal_rc=0
+    sh "$SEALCHK" --no-selftest --rev "$1" >"$2/seals.log" 2>&1 || _seal_rc=$?
+    _verdict=$(tail -n 1 "$2/seals.log")
+    case "$_seal_rc:$_verdict" in
+        "0:PASS — "[1-9]*" sealed .sdn file(s) checked at $1, 0 stale") return 0 ;;
+    esac
+    sed '$d' "$2/seals.log" >&2
+    echo "FAIL — #$_pr seal check at $1 (exit $_seal_rc): $_verdict"
+    return 1
+}
+
+# A passing check belongs to one pair of commits. Read both refs in a
+# single advertisement so even the no-merge path detects a moving base.
+remote_pair_matches() {
+    git ls-remote --refs --exit-code "$REMOTE" "refs/heads/$_base" "refs/heads/$_head" >"$_w/remote" &&
+        awk -v base="refs/heads/$_base" -v head="refs/heads/$_head" -v b="$_B" -v h="$1" '
+            $2 == base && $1 == b { bases++ }
+            $2 == head && $1 == h { heads++ }
+            END { exit !(NR == 2 && bases == 1 && heads == 1) }
+        ' "$_w/remote" && return 0
+    echo "FAIL — #$_pr: remote refs changed or unavailable for $_base and $_head, retry from fetch"
+    return 1
+}
+
+sync_pr() { # pr -> verdict
+    _pr=$1
+    _w=$(csm_mktemp_dir) || { echo "ERROR — nothing was checked"; return 2; }
+    _json=$(gh pr view "$_pr" --json headRefName,baseRefName,isCrossRepository,state 2>/dev/null) \
+        || { echo "ERROR — #$_pr: gh pr view failed"; rm -rf "$_w"; return 2; }
+    _head=$(printf '%s' "$_json" | sed -n 's/.*"headRefName":"\([^"]*\)".*/\1/p')
+    _base=$(printf '%s' "$_json" | sed -n 's/.*"baseRefName":"\([^"]*\)".*/\1/p')
+    case "$_json" in *'"isCrossRepository":true'*) echo "FAIL — #$_pr is from a fork; not pushing there"; rm -rf "$_w"; return 1 ;; esac
+    case "$_json" in *'"state":"OPEN"'*) ;; *) echo "FAIL — #$_pr is not open"; rm -rf "$_w"; return 1 ;; esac
+    [ -n "$_head" ] && [ -n "$_base" ] || { echo "ERROR — #$_pr: no head/base"; rm -rf "$_w"; return 2; }
+    git fetch -q "$REMOTE" "+refs/heads/$_base:refs/remotes/$REMOTE/$_base" "+refs/heads/$_head:refs/remotes/$REMOTE/$_head" \
+        || { echo "ERROR — #$_pr: fetch failed"; rm -rf "$_w"; return 2; }
+    _H=$(git rev-parse "refs/remotes/$REMOTE/$_head"); _B=$(git rev-parse "refs/remotes/$REMOTE/$_base")
+    if git merge-base --is-ancestor "$_B" "$_H"; then
+        verify_sync_seals "$_H" "$_w" || { rm -rf "$_w"; return 1; }
+        remote_pair_matches "$_H" || { rm -rf "$_w"; return 1; }
+        echo "PASS — #$_pr up to date with $_base, seals verified"; rm -rf "$_w"; return 0
+    fi
+    merge_sync "$_H" "$_B" "$_w"; _rc=$?
+    if [ $_rc -eq 2 ]; then
+        echo "ERROR — #$_pr: merge inventory or reseal failed: $M_CONFLICTS"
+        rm -rf "$_w"; return 2
+    fi
+    if [ $_rc -ne 0 ]; then
+        echo "FAIL — #$_pr conflicts the sdn-rows driver could not resolve: ${M_CONFLICTS:-$(head -3 "$_w/mt.err")}"
+        rm -rf "$_w"; return 1
+    fi
+    _msg="Merge $_base into $_head (sdn-rows: sealed SDN row union + reseal)"
+    _C=$(git commit-tree "$M_TREE" -p "$_H" -p "$_B" -m "$_msg") || { echo "ERROR — #$_pr: commit-tree failed"; rm -rf "$_w"; return 2; }
+    verify_sync_seals "$_C" "$_w" || { rm -rf "$_w"; return 1; }
+    # Anti-rewind: the merge must not change what the PR changes vs its base,
+    # other than sealed SDN files (whose rows are unioned).
+    _extra=$(outside_files "$_B" "$_H" "$_C" "$_w" "$_w/sealed.txt") || {
+        echo "ERROR — #$_pr: cannot determine changes outside the PR"; rm -rf "$_w"; return 2
+    }
+    if [ -n "$_extra" ]; then
+        echo "FAIL — #$_pr merge result changes files outside the PR: $_extra"; rm -rf "$_w"; return 1
+    fi
+    if [ "$DRY" -eq 1 ]; then
+        remote_pair_matches "$_H" || { rm -rf "$_w"; return 1; }
+        echo "PASS — #$_pr merged $_base -> $_C, seals verified (dry-run, not pushed)"; rm -rf "$_w"; return 0
+    fi
+    _i=0
+    while [ $_i -lt 3 ]; do
+        remote_pair_matches "$_H" || { rm -rf "$_w"; return 1; }
+        _i=$((_i+1))
+        MUST_CHECK_PUSH_BUDGET_S=${MUST_CHECK_PUSH_BUDGET_S:-600} git push -q "$REMOTE" "$_C:refs/heads/$_head" >"$_w/push.log" 2>&1 && break
+    done
+    if ! remote_pair_matches "$_C"; then
+        echo "FAIL — #$_pr could not confirm synchronized branches: $(tail -3 "$_w/push.log" | tr '\n' ' ')"; rm -rf "$_w"; return 1
+    fi
+    echo "PASS — #$_pr merged $_base -> $_C pushed to $_head, seals verified"
+    rm -rf "$_w"; return 0
+}
+
+selftest() {
+    SDN_SEAL_ALGO=crc32; export SDN_SEAL_ALGO   # fixtures need no external hasher
+    _t=$(csm_mktemp_dir) || return 1
+    _fails=0; _n=0
+    _g="$_t/r"
+    mkdir -p "$_g" && cd "$_g" && git init -q . || return 1; _g=$(pwd -W 2>/dev/null || pwd)
+    git config core.autocrlf false; git config user.name t; git config user.email t@t
+    H='bugs |id, status, updated_at|'
+    seal() { sh "$HERE/../check/reseal-sdn-crc32.shs" --no-selftest "$1" >/dev/null; }
+    printf '#sdn-crc32:0\n%s\n    a, open, 2026-11-01\n' "$H" > db.sdn; seal db.sdn
+    mkdir -p config/check; printf 'seal_policy |glob, algo|
+    *.sdn, crc32
+' > config/check/sdn_seal_policy.sdn
+    printf 'x\n' > f.txt; git add -A; git commit -qm base; _O=$(git rev-parse HEAD)
+    printf '#sdn-crc32:0\n%s\n    a, open, 2026-11-01\n    b, open, 2026-11-02\n' "$H" > db.sdn; seal db.sdn
+    git add -A; git commit -qm main; _M=$(git rev-parse HEAD)
+    git checkout -q -b pr "$_O"
+    printf '#sdn-crc32:0\n%s\n    a, open, 2026-11-01\n    c, open, 2026-11-02\n' "$H" > db.sdn; seal db.sdn
+    printf 'y\n' > g.txt; git add -A; git commit -qm pr; _P=$(git rev-parse HEAD)
+
+    # 1 SDN-only conflict -> clean merge tree, both rows, seal verifies
+    _n=$((_n+1)); mkdir "$_t/w1"
+    if merge_sync "$_P" "$_M" "$_t/w1"; then
+        _C=$(git commit-tree "$M_TREE" -p "$_P" -p "$_M" -m m)
+        _v=$(sh "$SEALCHK" --no-selftest --rev "$_C" --root "$_g" 2>/dev/null | tail -1)
+        git show "$_C:db.sdn" | grep -q '^    b,' && git show "$_C:db.sdn" | grep -q '^    c,' \
+            && case "$_v" in PASS*) true ;; *) false ;; esac \
+            || { echo "selftest FAIL: sdn-only merge rows/seal ($_v)"; _fails=$((_fails+1)); }
+        # both sides resealed db.sdn: the new seal carries the anchor line again
+        _sp=$(git ls-tree -r --name-only "$_C" | grep '^db\..*\.csm$')
+        [ "$(git show "$_C:$_sp" 2>/dev/null)" = "seal-of db.sdn" ] \
+            || { echo "selftest FAIL: resealed merge seal lost its anchor ($_sp)"; _fails=$((_fails+1)); }
+    else echo "selftest FAIL: sdn-only conflict not resolved ($M_CONFLICTS)"; _fails=$((_fails+1)); fi
+
+    # 2 a non-SDN conflict -> rc 1 and the file is named
+    _n=$((_n+1)); mkdir "$_t/w2"
+    git checkout -q -b pr2 "$_O"; printf 'z\n' > f.txt; git commit -qam pr2; _P2=$(git rev-parse HEAD)
+    git checkout -q -b main2 "$_M"; printf 'w\n' > f.txt; git commit -qam main2; _M2=$(git rev-parse HEAD)
+    if merge_sync "$_P2" "$_M2" "$_t/w2"; then echo "selftest FAIL: text conflict passed"; _fails=$((_fails+1))
+    else case " $M_CONFLICTS" in *" f.txt "*) ;; *) echo "selftest FAIL: conflict list ($M_CONFLICTS)"; _fails=$((_fails+1)) ;; esac; fi
+
+    # 3 PR touches a .csm-sealed sdn while base carries 2 stale .csm siblings:
+    # sync must succeed (no "outside the PR" for .csm), leave exactly one valid seal,
+    # and still refuse a genuine non-SDN change outside the PR.
+    _n=$((_n+1)); mkdir "$_t/w3"
+    git checkout -q -b base3 "$_O"
+    printf 'seal_policy |glob, algo|\n    *.sdn, crc32\n' > config/check/sdn_seal_policy.sdn
+    printf '#sdn-crc32:0\n%s\n    a, open, 2026-11-01\n' "$H" > cs.sdn
+    sh "$HERE/../check/reseal-sdn-crc32.shs" --no-selftest cs.sdn >/dev/null
+    : > cs.crc32_00000001.csm; : > cs.crc32_00000002.csm
+    git add -A; git commit -qm base3; _O3=$(git rev-parse HEAD)
+    git checkout -q -b main3; git rm -q cs.crc32_00000001.csm cs.crc32_00000002.csm
+    printf '#sdn-crc32:0\n%s\n    a, open, 2026-11-01\n    m, open, 2026-11-03\n' "$H" > cs.sdn
+    git add cs.sdn; git commit -qm main3; _M3=$(git rev-parse HEAD)
+    git checkout -q -b pr3 "$_O3"
+    printf '#sdn-crc32:0\n%s\n    a, open, 2026-11-01\n    p, open, 2026-11-03\n' "$H" > cs.sdn
+    git add cs.sdn; git commit -qm pr3; _P3=$(git rev-parse HEAD)
+    if merge_sync "$_P3" "$_M3" "$_t/w3"; then
+        _C3=$(git commit-tree "$M_TREE" -p "$_P3" -p "$_M3" -m m)
+        _nc=$(git ls-tree -r --name-only "$_C3" | grep -c '^cs\..*\.csm$')
+        _v=$(sh "$SEALCHK" --no-selftest --rev "$_C3" --root "$_g" 2>/dev/null | tail -1)
+        _x=$(outside_files "$_O3" "$_P3" "$_C3" "$_t/w3" "$_t/w3/sealed.txt") || {
+            echo "selftest FAIL: cannot enumerate outside files"; _fails=$((_fails+1))
+        }
+        { [ "$_nc" = 1 ] && [ -z "$_x" ] && case "$_v" in PASS*) true ;; *) false ;; esac; } \
+            || { echo "selftest FAIL: stale .csm sync (csm=$_nc outside='$_x' $_v)"; _fails=$((_fails+1)); }
+        # genuine non-SDN change outside the PR must still be flagged
+        git checkout -q -b main3b "$_M3"; printf 'q\n' > extra.txt; git add extra.txt; git commit -qm x; _M3b=$(git rev-parse HEAD)
+        _x2=$(outside_files "$_O3" "$_P3" "$_M3b" "$_t/w3" "$_t/w3/sealed.txt") || {
+            echo "selftest FAIL: cannot enumerate outside files"; _fails=$((_fails+1))
+        }
+        case " $_x2 " in *" extra.txt "*) ;; *) echo "selftest FAIL: non-SDN outside change not flagged ($_x2)"; _fails=$((_fails+1)) ;; esac
+    else echo "selftest FAIL: csm fixture merge failed ($M_CONFLICTS)"; _fails=$((_fails+1)); fi
+
+    cd / && rm -rf "$_t"
+    if [ $_fails -ne 0 ]; then echo "FAIL — $_fails of $_n selftest fixture(s) failed"; return 1; fi
+    echo "PASS — $_n selftest fixture(s) passed"
+}
+
+MODE=""; BASE_FILTER=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) selftest; exit $? ;;
+        --dry-run) DRY=1 ;;
+        --all) MODE=all ;;
+        --base) BASE_FILTER=$2; shift ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 2 ;;
+        *) MODE=$1 ;;
+    esac
+    shift
+done
+[ -n "$MODE" ] || { echo "ERROR — nothing was checked (no PR given)"; exit 2; }
+if [ "$MODE" != all ]; then sync_pr "$MODE"; exit $?; fi
+_list=$(gh pr list --state open --limit 200 ${BASE_FILTER:+--base "$BASE_FILTER"} --json number --jq '.[].number') || { echo 'ERROR — cannot list open PRs'; exit 2; }
+[ -n "$_list" ] || { echo "ERROR — nothing was checked (no open PRs)"; exit 2; }
+_bad=0
+for _p in $_list; do sync_pr "$_p" || _bad=$((_bad+1)); done
+[ $_bad -eq 0 ] || exit 1
+exit 0

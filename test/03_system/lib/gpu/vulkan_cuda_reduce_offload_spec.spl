@@ -1,0 +1,71 @@
+# System spec verifying std.compute dispatch_reduce_i64 on live CUDA and Vulkan hardware (all 7 ReduceOp variants).
+# @cover src/lib/nogc_async_mut/compute/backend_dispatch.spl
+
+use std.spec.*
+use std.nogc_async_mut.compute.exec_target.{ComputeDeviceClass, ComputeBackend, EnforceMode, ExecTarget}
+use std.nogc_async_mut.compute.backend_dispatch.{gpu_payload_present, dispatch_reduce_i64}
+
+fn _op_add(a: i64, b: i64) -> i64: a + b
+fn _op_mul(a: i64, b: i64) -> i64: a * b
+fn _op_min(a: i64, b: i64) -> i64: if b < a: b else: a
+fn _op_max(a: i64, b: i64) -> i64: if b > a: b else: a
+fn _op_xor(a: i64, b: i64) -> i64: a ^ b
+fn _op_and(a: i64, b: i64) -> i64: a & b
+fn _op_or(a: i64, b: i64) -> i64: a | b
+
+fn _cpu_fold(data: [i64], init: i64, op: fn(i64, i64) -> i64) -> i64:
+    var acc = init
+    for v in data:
+        acc = op(acc, v)
+    acc
+
+fn _check_all_ops(backend: ComputeBackend, expected_name: text):
+    val target = ExecTarget.create(ComputeDeviceClass.Gpu, backend, EnforceMode.Require, true, "live-reduce-spec")
+    val add_data: [i64] = [10, -25, 42, -7, 1000, 333, -999, 55]
+    val mul_data: [i64] = [3, -2, 5, 7, -1]
+    val bit_data: [i64] = [0x0F0F, 0x00FF, 0x0AA5, 0x03C3]
+
+    val r_add = dispatch_reduce_i64(add_data, 5, _op_add, target)
+    expect(r_add.ok).to_equal(true)
+    expect(r_add.stats.backend).to_equal(expected_name)
+    expect(r_add.stats.ran_on_cpu).to_equal(false)
+    expect(r_add.value).to_equal(_cpu_fold(add_data, 5, _op_add))
+
+    val r_mul = dispatch_reduce_i64(mul_data, 2, _op_mul, target)
+    expect(r_mul.ok).to_equal(true)
+    expect(r_mul.stats.ran_on_cpu).to_equal(false)
+    expect(r_mul.value).to_equal(_cpu_fold(mul_data, 2, _op_mul))
+
+    val r_min = dispatch_reduce_i64(add_data, 1000000, _op_min, target)
+    expect(r_min.ok).to_equal(true)
+    expect(r_min.stats.ran_on_cpu).to_equal(false)
+    expect(r_min.value).to_equal(_cpu_fold(add_data, 1000000, _op_min))
+
+    val r_max = dispatch_reduce_i64(add_data, -1000000, _op_max, target)
+    expect(r_max.ok).to_equal(true)
+    expect(r_max.stats.ran_on_cpu).to_equal(false)
+    expect(r_max.value).to_equal(_cpu_fold(add_data, -1000000, _op_max))
+
+    val r_xor = dispatch_reduce_i64(bit_data, 0x0101, _op_xor, target)
+    expect(r_xor.ok).to_equal(true)
+    expect(r_xor.stats.ran_on_cpu).to_equal(false)
+    expect(r_xor.value).to_equal(_cpu_fold(bit_data, 0x0101, _op_xor))
+
+    val r_and = dispatch_reduce_i64(bit_data, 0xFFFF, _op_and, target)
+    expect(r_and.ok).to_equal(true)
+    expect(r_and.stats.ran_on_cpu).to_equal(false)
+    expect(r_and.value).to_equal(_cpu_fold(bit_data, 0xFFFF, _op_and))
+
+    val r_or = dispatch_reduce_i64(bit_data, 0x1000, _op_or, target)
+    expect(r_or.ok).to_equal(true)
+    expect(r_or.stats.ran_on_cpu).to_equal(false)
+    expect(r_or.value).to_equal(_cpu_fold(bit_data, 0x1000, _op_or))
+
+describe "std.compute live CUDA & Vulkan reduce offload (system)":
+    it "runs all 7 reduce ops on live CUDA hardware matching CPU fold":
+        expect(gpu_payload_present("cuda")).to_equal(true)
+        _check_all_ops(ComputeBackend.Cuda, "cuda")
+
+    it "runs all 7 reduce ops on live Vulkan hardware matching CPU fold":
+        expect(gpu_payload_present("vulkan")).to_equal(true)
+        _check_all_ops(ComputeBackend.Vulkan, "vulkan")

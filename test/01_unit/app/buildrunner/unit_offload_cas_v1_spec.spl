@@ -1,0 +1,325 @@
+# Unit tests for BuildRunner unit_offload_cas_v1, zero-copy CAS lookup/store,
+# host slot admission, and fail-closed Ed25519 completion verification (CO-W4).
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.crypto.ed25519.{pure_ed25519_sign_from_seed_v1}
+use std.common.build_manager.contracts.{
+    BuildTaskV1, BuildHostV1, BuildInputV1, BuildResultV1, builder_task_identity_v1}
+use std.common.build_manager.codec.{builder_encode_task_v1}
+use std.common.contracts.distributed_control_v2.{
+    ExecutionEnvironmentV2, ExecutionGrantV2, OperationEnvelopeV2}
+use std.common.contracts.distributed_authority_v2.{
+    DistributedSignedGrantV2, DistributedSignedApprovalV2}
+use std.common.contracts.distributed_control_codec_v2.{
+    distributed_environment_digest_v2, distributed_encode_operation_v2, distributed_grant_digest_v2}
+use std.nogc_sync_mut.task_runner.distributed_operation_journal_v2.{
+    distributed_operation_journal_open_v2, distributed_operation_journal_lookup_v2,
+    distributed_operation_journal_close_v2}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{secure_temp_dir}
+use compiler.driver.cache.binary_object_cas.{binary_object_cas_blob_path}
+use compiler.driver.cache.cas_store.{cas_object_blob_path}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_NATIVE, OBJ_BACKING_PINNED_FILE_RANGE,
+    object_handoff_policy_default_v1, object_handoff_queue_new_v1}
+use app.buildrunner.host_slots_v1.{build_runner_offload_slot_budget_v1}
+use app.buildrunner.remote_authority_v1.{
+    RemoteCompletionEnvelopeV1, RemoteCompletionBindingV1, RemoteUnitOffloadAuthV1,
+    remote_verify_unit_offload_completion_v1}
+use app.buildrunner.remote_evidence_v1.{RemoteEvidenceBytesV1}
+use app.buildrunner.remote_host_v1.{RemoteCompletionBundleV1, remote_host_verify_collected_object_v1}
+use app.buildrunner.unit_offload_cas_v1.{
+    unit_offload_cas_lookup_v1, unit_offload_cas_store_v1,
+    unit_offload_verify_and_admit_wal_v1}
+use test.fixtures.app.llm_caret.distributed_authority_verification_fixture_v2.{
+    verification_seed, verification_bytes, verification_key}
+use test.fixtures.buildrunner.remote_authority_v1.{remote_authority_resign_v1}
+
+val UOC_TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _elf_bytes(tag: i64, size: i64) -> [u8]:
+    var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
+    var i: i64 = 4
+    while i < size:
+        out.push(((tag + i) % 251).to_u8())
+        i = i + 1
+    out
+
+fn _offload_auth_fixture(
+    unit_request_digest: text,
+    action_digest: text,
+    obj_bytes: [u8]
+) -> (ExecutionGrantV2, OperationEnvelopeV2, BuildTaskV1, BuildHostV1, ExecutionEnvironmentV2, RemoteCompletionBundleV1, RemoteUnitOffloadAuthV1):
+    val obj_digest = sha256_u8_hex(obj_bytes)
+    val env = ExecutionEnvironmentV2(
+        host_id: "worker_1", execution_platform: "linux_x64",
+        target_platform: "linux_x64", test_runtime: "linux_native",
+        isolation_class: "native-process", toolchain_digest: "c".repeat(64),
+        sdk_digest: "f".repeat(64), abi: "gnu", isa: "x86_64", optimization: "release")
+    val env_digest = distributed_environment_digest_v2(env).unwrap()
+    val task = BuildTaskV1(
+        id: "offload_unit_1", attempt: 1, phase: "native",
+        producer_digest: unit_request_digest,
+        source_digest: "b".repeat(64),
+        toolchain_digest: "c".repeat(64),
+        dependencies: [], program: "compiler-worker",
+        args: ["compile", "unit_1.spl"],
+        inputs: [BuildInputV1(path: "unit_1.spl", digest: "d".repeat(64))],
+        outputs: ["unit_1.o"],
+        cache_key: action_digest,
+        timeout_ms: 500, memory_limit_bytes: 512, links: [], memory_policy: "enforce")
+    val payload_digest = sha256_text(builder_encode_task_v1(task))
+    val request = OperationEnvelopeV2(
+        version: 2, id: "operation_1", payload_digest: payload_digest,
+        principal: "user_1", project: "project_1", host_id: "worker_1",
+        operation: "build", environment_digest: env_digest,
+        policy_revision: 4, revocation_epoch: 2, session_generation: 3,
+        memory_bytes: 512, duration_ms: 500)
+    val request_wire = distributed_encode_operation_v2(request).unwrap()
+    val op_req_digest = sha256_text(request_wire)
+    val grant = ExecutionGrantV2(
+        id: "grant_1", principal: "user_1", project: "project_1",
+        host_id: "worker_1", operations: ["build"], environment_digest: env_digest,
+        policy_revision: 4, revocation_epoch: 2, expires_at: 200,
+        maximum_memory_bytes: 1024, maximum_duration_ms: 1000)
+    val grant_wire = "DBC_EXECUTION_GRANT_V2\ngrant_1\nuser_1\nproject_1\nworker_1\n" +
+        env_digest + "\n4\n2\n200\n1024\n1000\n1\nbuild\n"
+    val grant_digest = distributed_grant_digest_v2(grant).unwrap()
+    val grant_msg = "DBC_GRANT_SIGNATURE_V2\nissuer_1\n1\n" + grant_wire.replace("\n", "%0A") + "\n"
+    val approval_msg = "DBC_APPROVAL_SIGNATURE_V2\napprover_1\n1\n" + grant_digest +
+        "\n" + op_req_digest + "\n4\n3\n190\n"
+    val issuer_sig = pure_ed25519_sign_from_seed_v1(verification_seed(1), verification_bytes(grant_msg))
+    val approver_sig = pure_ed25519_sign_from_seed_v1(verification_seed(65), verification_bytes(approval_msg))
+    val host_sig = pure_ed25519_sign_from_seed_v1(verification_seed(129), [])
+    val signed = DistributedSignedGrantV2(grant: grant, issuer_id: "issuer_1", key_revision: 1,
+        signature: issuer_sig.signature)
+    val approval = DistributedSignedApprovalV2(approver_id: "approver_1", key_revision: 1,
+        grant_digest: grant_digest, request_digest: op_req_digest,
+        policy_revision: 4, session_generation: 3, expires_at: 190,
+        signature: approver_sig.signature)
+    val issuer = verification_key("issuer_1", "grant-issuer", issuer_sig.public_key)
+    val approver = verification_key("approver_1", "human-approver", approver_sig.public_key)
+    val host_key = verification_key("host_signer_1", "execution-host", host_sig.public_key)
+    val completion = remote_authority_resign_v1(RemoteCompletionEnvelopeV1(
+        version: 1,
+        task_identity: builder_task_identity_v1(task),
+        host_id: "worker_1",
+        assignment_digest: "1".repeat(64),
+        controller_epoch: 7,
+        operation_id: "operation_1",
+        request_digest: op_req_digest,
+        grant_digest: grant_digest,
+        result_digest: "2".repeat(64),
+        process_digest: "3".repeat(64),
+        output_inventory_digest: obj_digest,
+        tests_digest: "5".repeat(64),
+        signer_id: "host_signer_1",
+        key_revision: 1,
+        completed_at: 99,
+        tree_reaped: true,
+        signature: []))
+    val expected = RemoteCompletionBindingV1(
+        task_identity: completion.task_identity,
+        host_id: "worker_1",
+        assignment_digest: "1".repeat(64),
+        controller_epoch: 7,
+        operation_id: "operation_1",
+        result_digest: "2".repeat(64),
+        process_digest: "3".repeat(64),
+        output_inventory_digest: obj_digest,
+        tests_digest: "5".repeat(64))
+    val auth = RemoteUnitOffloadAuthV1(
+        signed: signed, approval: approval,
+        issuer: issuer, approver: approver, host_key: host_key,
+        request: request, task: task, expected: expected,
+        expected_unit_request_digest: unit_request_digest,
+        expected_action_digest: action_digest,
+        expected_object_digest: obj_digest,
+        now: 100, policy_revision: 4, revocation_epoch: 2, session_generation: 3)
+    val host = BuildHostV1(
+        id: "worker_1", transport: "local", endpoint: "",
+        workspace: "/isolated", worker_program: "compiler-worker",
+        worker_digest: "e".repeat(64), slots: 2)
+    val result = BuildResultV1(
+        task_id: task.id, attempt: 1, identity_digest: completion.task_identity,
+        host_id: "worker_1", status: "OK", exit_code: 0, outputs: ["unit_1.o"],
+        cache_hits: 0, cache_misses: 1, cache_stores: 1)
+    val evidence = RemoteEvidenceBytesV1(
+        process_payload: "", stdout: [], stderr: [], outputs: [])
+    val bundle = RemoteCompletionBundleV1(result: result, evidence: evidence, completion: completion)
+    (grant, request, task, host, env, bundle, auth)
+
+describe "unit_offload_cas_v1 zero-copy CAS and slot admission":
+    it "stores and hits object blobs with payload_writes_on_hit == 0 and rejects corruption":
+        val root = secure_temp_dir(UOC_TMP_ROOT, "uoc-cas-spec").unwrap()
+        val action_digest = sha256_text("action-key-1")
+        val obj = _elf_bytes(11, 128)
+
+        val miss = unit_offload_cas_lookup_v1(root, action_digest)
+        expect(miss.hit).to_be(false)
+        expect(miss.payload_writes_on_hit).to_equal(0)
+
+        val stored = unit_offload_cas_store_v1(root, action_digest, obj, "fp1", "dm1").unwrap()
+        expect(stored.object_digest).to_equal(sha256_u8_hex(obj))
+        expect(stored.payload_writes_on_hit).to_equal(0)
+
+        val hit = unit_offload_cas_lookup_v1(root, action_digest)
+        expect(hit.hit).to_be(true)
+        expect(hit.object_digest).to_equal(sha256_u8_hex(obj))
+        expect(hit.byte_len).to_equal(128)
+        expect(hit.payload_writes_on_hit).to_equal(0)
+
+        # Duplicate store of identical bytes performs zero payload writes
+        val dup = unit_offload_cas_store_v1(root, sha256_text("action-key-2"), obj).unwrap()
+        expect(dup.hit).to_be(true)
+        expect(dup.reason).to_equal("cas-dedup-zero-write")
+
+        # Corrupt blob on disk fails closed
+        val blob_path = binary_object_cas_blob_path(root, stored.object_digest)
+        expect(file_write_bytes(blob_path, _elf_bytes(99, 128))).to_equal(true)
+        val corrupt_hit = unit_offload_cas_lookup_v1(root, action_digest)
+        expect(corrupt_hit.hit).to_be(false)
+        expect(corrupt_hit.reason).to_equal("cas-digest-mismatch")
+
+        # Slot budget honors configured bounds for local and remote transports
+        val local_budget = build_runner_offload_slot_budget_v1(4, 1200, "local")
+        expect(local_budget).to_be_greater_than(0)
+        expect(local_budget).to_be_less_than(5)
+        expect(build_runner_offload_slot_budget_v1(8, 1200, "remote")).to_equal(8)
+        expect(build_runner_offload_slot_budget_v1(0, 1200, "local")).to_equal(0)
+
+        val _rm = dir_remove(root, true)
+
+describe "unit_offload_cas_v1 Ed25519 completion verification and WAL fail-closed gate":
+    it "verifies signed remote completion, commits WAL, stores CAS, and admits zero-copy descriptor":
+        val root = secure_temp_dir(UOC_TMP_ROOT, "uoc-wal-ok").unwrap()
+        val cas_root = "{root}/cas"
+        val wal_root = "{root}/wal"
+        val unit_req_digest = sha256_text("unit-dispatch-req-1")
+        val action_digest = sha256_text("unit-action-1")
+        val obj = _elf_bytes(23, 96)
+        val (grant, request, task, host, env, bundle, auth) = _offload_auth_fixture(
+            unit_req_digest, action_digest, obj)
+
+        val journal = distributed_operation_journal_open_v2(
+            wal_root, "a".repeat(64), "b".repeat(64), 32).unwrap()
+        val queue = object_handoff_queue_new_v1(
+            object_handoff_policy_default_v1(false), "{root}/spool", cas_root)
+
+        val res = unit_offload_verify_and_admit_wal_v1(
+            journal, grant, request, task, host, env, env,
+            100, 4, 2, 3, bundle, auth, obj,
+            cas_root, queue, "app.unit_1", 0, "x86_64-unknown-linux-gnu")
+        expect(res.is_ok()).to_be(true)
+        val (done_j, next_q, cas_res) = res.unwrap()
+        expect(cas_res.object_digest).to_equal(sha256_u8_hex(obj))
+        expect(next_q.descriptors.len()).to_equal(1)
+        expect(next_q.descriptors[0].backing_kind).to_equal(OBJ_BACKING_PINNED_FILE_RANGE)
+        expect(next_q.payload_writes_on_hit).to_equal(0)
+        expect(distributed_operation_journal_lookup_v2(done_j, "operation_1").unwrap().state).to_equal("completed")
+        expect(distributed_operation_journal_close_v2(done_j).unwrap()).to_equal(true)
+        val _rm = dir_remove(root, true)
+
+    it "rejects tampered Ed25519 signature, wrong request_digest, and wrong object bytes fail-closed":
+        val root = secure_temp_dir(UOC_TMP_ROOT, "uoc-wal-fail").unwrap()
+        val cas_root = "{root}/cas"
+        val wal_root = "{root}/wal"
+        val unit_req_digest = sha256_text("unit-dispatch-req-2")
+        val action_digest = sha256_text("unit-action-2")
+        val obj = _elf_bytes(31, 96)
+        val (grant, request, task, host, env, bundle, auth) = _offload_auth_fixture(
+            unit_req_digest, action_digest, obj)
+
+        step("tampered Ed25519 signature fails closed and never writes CAS")
+        var bad_sig_bundle = bundle
+        var bad_comp = bad_sig_bundle.completion
+        var sig = bad_comp.signature
+        sig[0] = sig[0] ^ 1u8
+        bad_comp.signature = sig
+        bad_sig_bundle.completion = bad_comp
+        val journal = distributed_operation_journal_open_v2(
+            wal_root, "a".repeat(64), "b".repeat(64), 32).unwrap()
+        val queue = object_handoff_queue_new_v1(
+            object_handoff_policy_default_v1(false), "{root}/spool", cas_root)
+        val r_sig = unit_offload_verify_and_admit_wal_v1(
+            journal, grant, request, task, host, env, env,
+            100, 4, 2, 3, bad_sig_bundle, auth, obj,
+            cas_root, queue, "app.unit_1", 0, "x86_64-unknown-linux-gnu")
+        expect(r_sig.is_err()).to_be(true)
+        expect(r_sig.unwrap_err()).to_equal("COMPLETION_SIGNATURE_INVALID")
+        expect(unit_offload_cas_lookup_v1(cas_root, action_digest).hit).to_be(false)
+        expect(distributed_operation_journal_close_v2(journal).unwrap()).to_equal(true)
+        val reopened = distributed_operation_journal_open_v2(
+            wal_root, "a".repeat(64), "c".repeat(64), 32).unwrap()
+        expect(distributed_operation_journal_lookup_v2(reopened, "operation_1").unwrap().state).to_equal("failed")
+        expect(distributed_operation_journal_close_v2(reopened).unwrap()).to_equal(true)
+
+        step("wrong unit request_digest fails closed")
+        var bad_req_auth = auth
+        bad_req_auth.expected_unit_request_digest = sha256_text("wrong-request-digest")
+        val r_req = remote_verify_unit_offload_completion_v1(bundle.completion, bad_req_auth, obj)
+        expect(r_req.is_err()).to_be(true)
+        expect(r_req.unwrap_err()).to_equal("OFFLOAD_REQUEST_DIGEST_MISMATCH")
+
+        step("tampered object payload fails SHA-256 verification")
+        val r_obj = remote_verify_unit_offload_completion_v1(bundle.completion, auth, _elf_bytes(99, 96))
+        expect(r_obj.is_err()).to_be(true)
+        expect(r_obj.unwrap_err()).to_equal("OFFLOAD_OBJECT_DIGEST_MISMATCH")
+
+        step("mismatched action_digest and empty expected_object_digest fail closed")
+        var bad_act_auth = auth
+        bad_act_auth.expected_action_digest = sha256_text("wrong-action-digest")
+        val r_act = remote_verify_unit_offload_completion_v1(bundle.completion, bad_act_auth, obj)
+        expect(r_act.is_err()).to_be(true)
+        expect(r_act.unwrap_err()).to_equal("OFFLOAD_ACTION_DIGEST_MISMATCH")
+
+        var empty_obj_auth = auth
+        empty_obj_auth.expected_object_digest = ""
+        val r_empty_obj = remote_verify_unit_offload_completion_v1(bundle.completion, empty_obj_auth, obj)
+        expect(r_empty_obj.is_err()).to_be(true)
+        expect(r_empty_obj.unwrap_err()).to_equal("OFFLOAD_OBJECT_DIGEST_MISMATCH")
+
+        val r_host_empty = remote_host_verify_collected_object_v1(bundle, obj, "", "app.unit_1")
+        expect(r_host_empty.is_err()).to_be(true)
+        expect(r_host_empty.unwrap_err()).to_equal("REMOTE_OBJECT_DIGEST_MISMATCH")
+
+        step("path traversal and non-object magic fail closed without polluting CAS")
+        expect(cas_object_blob_path(cas_root, "../etc/passwd")).to_equal("")
+        expect(cas_object_blob_path("", action_digest)).to_equal("")
+        expect(binary_object_cas_blob_path(cas_root, "../etc/passwd")).to_equal("")
+        expect(binary_object_cas_blob_path("", action_digest)).to_equal("")
+        val bad_magic: [u8] = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+        val r_bad_magic = unit_offload_cas_store_v1(cas_root, action_digest, bad_magic)
+        expect(r_bad_magic.is_err()).to_be(true)
+        expect(r_bad_magic.unwrap_err()).to_equal("invalid-object-magic")
+
+        val (m_grant, m_req, m_task, m_host, m_env, m_bundle, m_auth) = _offload_auth_fixture(
+            unit_req_digest, action_digest, bad_magic)
+        val j_magic = distributed_operation_journal_open_v2(
+            "{root}/wal_magic", "a".repeat(64), "b".repeat(64), 32).unwrap()
+        val r_wal_magic = unit_offload_verify_and_admit_wal_v1(
+            j_magic, m_grant, m_req, m_task, m_host, m_env, m_env,
+            100, 4, 2, 3, m_bundle, m_auth, bad_magic,
+            cas_root, queue, "app.unit_magic", 0, "x86_64-unknown-linux-gnu")
+        expect(r_wal_magic.is_err()).to_be(true)
+        expect(r_wal_magic.unwrap_err()).to_equal("invalid-object-magic")
+        expect(distributed_operation_journal_close_v2(j_magic).unwrap()).to_equal(true)
+        val j_magic_reopen = distributed_operation_journal_open_v2(
+            "{root}/wal_magic", "a".repeat(64), "c".repeat(64), 32).unwrap()
+        expect(distributed_operation_journal_lookup_v2(j_magic_reopen, "operation_1").unwrap().state).to_equal("failed")
+        expect(distributed_operation_journal_close_v2(j_magic_reopen).unwrap()).to_equal(true)
+
+        val j_trav = distributed_operation_journal_open_v2(
+            "{root}/wal_trav", "a".repeat(64), "b".repeat(64), 32).unwrap()
+        val r_trav = unit_offload_verify_and_admit_wal_v1(
+            j_trav, grant, request, task, host, env, env,
+            100, 4, 2, 3, bundle, auth, obj,
+            cas_root, queue, "../evil", 0, "x86_64-unknown-linux-gnu")
+        expect(r_trav.is_err()).to_be(true)
+        expect(r_trav.unwrap_err()).to_equal("OFFLOAD_INVALID_UNIT_ID")
+        expect(distributed_operation_journal_close_v2(j_trav).unwrap()).to_equal(true)
+
+        val _rm = dir_remove(root, true)

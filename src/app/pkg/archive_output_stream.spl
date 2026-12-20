@@ -1,0 +1,123 @@
+# Private output for the stored archive writer. The caller owns a stable
+# destination parent and closes this stage on every return path. Publication
+# requires a synced file and independent readback of the encoded receipt.
+use app.pkg.archive_paths.{validate_archive_path}
+use app.pkg.archive_stream_writer.{PackageStoredArchiveReceiptV1}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace, secure_temp_dir}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_read_exact_at, retained_file_sync}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.io_runtime.{dir_exists, file_delete, file_exists}
+
+pub class PackageArchiveOutputStageV1:
+    parent_prefix: text
+    root: text
+    file: text
+    destination: text
+    var writer: RetainedFile?
+    @allow(primitive_api) # reason: exact encoded archive byte count accumulated by the retained output writer
+    var written: i64
+    @allow(primitive_api) # reason: sticky native write-refusal state prevents publication after a partial output failure
+    var failed: bool
+
+    @allow(primitive_api) # reason: upper bound on exact stored-gzip output bytes
+    static fn create(parent: text, filename: text, maximum: i64) -> Result<PackageArchiveOutputStageV1, text>:
+        val root = parent.replace("\\", "/")
+        if not is_absolute_path(root) or root.starts_with("//") or not dir_is_real_no_follow(root):
+            return Err("Package output requires an existing owned local parent")
+        if maximum < 23 or maximum > 1099511627776:
+            return Err("Invalid package output byte limit")
+        validate_archive_path(filename)?
+        if filename.contains("/") or not filename.ends_with(".spk"):
+            return Err("Package output requires a single .spk filename")
+        val prefix = if root.ends_with("/"): root else: root + "/"
+        val scratch = secure_temp_dir(root, ".simple-package-output-")?.replace("\\", "/")
+        _require_private_package_output_path_v1(prefix, scratch)?
+        if not dir_is_real_no_follow(scratch): return Err("Package temporary output is not a real directory")
+        val file = scratch + "/object"
+        match retained_file_open(file, maximum as u64, true):
+            case Ok(owner):
+                Ok(PackageArchiveOutputStageV1(parent_prefix: prefix, root: scratch, file: file,
+                    destination: prefix + filename, writer: Some(owner), written: 0, failed: false))
+            case Err(reason):
+                match _remove_package_output_stage_v1(prefix, scratch):
+                    case Ok(_): Err(reason)
+                    case Err(cleanup): Err(reason + "; " + cleanup)
+
+    me append(bytes: [u8]) -> Result<(), text>:
+        if self.failed: return Err("Package output stage previously failed")
+        var writer: RetainedFile = match self.writer:
+            case Some(value): value
+            case None: return Err("Package output writer is closed")
+        if bytes.len() == 0: return Ok(())
+        self.failed = true
+        val written = writer.write(bytes)
+        self.writer = Some(writer)
+        if not written?: return Err("Package output write was refused")
+        self.written = bytes.len() + self.written
+        self.failed = false
+        Ok(())
+
+    @allow(primitive_api) # reason: preserves the native no-replace publication success result at this filesystem boundary
+    me publish(receipt: PackageStoredArchiveReceiptV1) -> Result<bool, text>:
+        if self.failed: return Err("Package output stage previously failed")
+        if receipt.length != self.written or receipt.length < 23 or not sha256_lower_hex_valid(receipt.sha256):
+            return Err("Package output does not match the declared encoding receipt")
+        var writer: RetainedFile = match self.writer:
+            case Some(value): value
+            case None: return Err("Package output writer is closed")
+        if not retained_file_sync(writer): return Err("Cannot sync staged package output")
+        self.writer = None
+        if not writer.close(): return Err("Cannot close staged package writer")
+        var reader: RetainedFile = retained_file_open(self.file, receipt.length as u64)?
+        val verified = _verify_package_output_stage_v1(reader, receipt)
+        val closed = reader.close()
+        verified?
+        if not closed: return Err("Cannot close the verified package output")
+        file_publish_noreplace(self.file, self.destination)
+
+    me close() -> Result<(), text>:
+        var close_failed = false
+        if val Some(value) = self.writer:
+            var writer: RetainedFile = value
+            self.writer = None
+            close_failed = not writer.close()
+        _remove_package_output_stage_v1(self.parent_prefix, self.root)?
+        if close_failed: return Err("Cannot close private package output writer")
+        Ok(())
+
+fn _verify_package_output_stage_v1(reader: RetainedFile, receipt: PackageStoredArchiveReceiptV1) -> Result<(), text>:
+    var hash = sha256_stream_v1_new()
+    var offset = 0
+    while offset < receipt.length:
+        val remaining = receipt.length - offset
+        val count = if remaining < 65536: remaining else: 65536
+        val bytes = retained_file_read_exact_at(reader, offset as u64, count)?
+        if bytes.len() != count or not hash.update(bytes): return Err("Cannot verify exact staged package bytes")
+        offset = count + offset
+    match hash.finish_hex():
+        case Some(value):
+            if value == receipt.sha256: return Ok(())
+        case None: ()
+    Err("Staged package output SHA-256 differs from the encoding receipt")
+
+fn _require_private_package_output_path_v1(parent_prefix: text, root: text) -> Result<(), text>:
+    val stage_prefix = ".simple-package-output-"
+    if not root.starts_with(parent_prefix): return Err("Package temporary output is outside its parent")
+    val leaf = root.substring(parent_prefix.byte_len())
+    if not leaf.starts_with(stage_prefix) or leaf.contains("/") or leaf.contains("\\") or
+            leaf.byte_len() <= stage_prefix.byte_len() or leaf.byte_len() > 128:
+        return Err("Package temporary output does not identify a private child")
+    Ok(())
+
+fn _remove_package_output_stage_v1(parent_prefix: text, root: text) -> Result<(), text>:
+    _require_private_package_output_path_v1(parent_prefix, root)?
+    if dir_is_real_no_follow(root):
+        val file = root + "/object"
+        if file_exists(file) and not file_delete(file): return Err("Cannot remove private package output: " + root)
+        if not dir_remove(root, false): return Err("Cannot remove private package output directory: " + root)
+    elif dir_exists(root) or file_exists(root):
+        return Err("Private package output path changed: " + root)
+    Ok(())

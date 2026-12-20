@@ -1,0 +1,47 @@
+# @req REQ-01
+# The HIR interpreter passes HirSymbol.defining_module to interpreter_run_abi
+# as the extern's owner. HIR lowering fills that from module_filename, so it is
+# the declaring module's SOURCE PATH (measured on the P4 interpreter with gdb:
+# owner=src/lib/common/base_encoding/utilities.spl), not a dotted module name.
+# Module-gated ABI arms must match either spelling, or they silently miss and
+# the extern falls through to its empty body.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set, env_remove_process, getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn abi_observation(name: text, owner: text, args: [Value]) -> text:
+    if val response = interpreter_run_abi(name, owner, true, args, []):
+        match response:
+            case Err(error): return "error: " + error.message
+            case Ok(value):
+                match value:
+                    case Value.Bool(b): return if b: "true" else: "false"
+                    case _: return "other value"
+    "unhandled"
+
+fn env_remove_observation(owner: text) -> text:
+    val key = "SIMPLE_TEST_INTERP_ABI_PATH_OWNER_{getpid()}_{time_now_micros()}"
+    env_set(key, "x")
+    val removed = abi_observation("rt_env_remove", owner, [Value.String(key)])
+    if removed != "true": env_remove_process(key)
+    removed
+
+describe "module-gated interpreter ABI arms with a source-path owner":
+    it "binds rt_env_remove declared in src/lib/nogc_sync_mut/io_runtime.spl":
+        expect(env_remove_observation("src/lib/nogc_sync_mut/io_runtime.spl")).to_equal("true")
+
+    it "binds an owner given as an absolute workspace path":
+        expect(env_remove_observation("/tmp/ws/simple/src/lib/nogc_sync_mut/io_runtime.spl")).to_equal("true")
+
+    it "binds rt_dir_is_real_no_follow declared in src/lib/nogc_sync_mut/io/dir_ops.spl":
+        expect(abi_observation("rt_dir_is_real_no_follow", "src/lib/nogc_sync_mut/io/dir_ops.spl", [Value.String("/")])).to_equal("true")
+
+    it "keeps the dotted owner spellings working":
+        expect(env_remove_observation("lib.nogc_sync_mut.io_runtime")).to_equal("true")
+        expect(env_remove_observation("std.nogc_sync_mut.io_runtime")).to_equal("true")
+
+    it "does not bind the same name declared in another module's file":
+        expect(abi_observation("rt_env_remove", "src/app/tool/io_runtime.spl", [Value.String("K")])).to_equal("unhandled")
+        expect(abi_observation("rt_dir_is_real_no_follow", "test/01_unit/x/dir_ops.spl", [Value.String("/")])).to_equal("unhandled")

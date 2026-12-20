@@ -1,0 +1,338 @@
+# devhub messenger — shared read-only DB adapter execution core.
+#
+# Consumed by adapter/sqlcipher_reader.spl and adapter/sqlite_reader.spl.
+# This module owns the EXECUTION half of the messenger DB read verbs: it
+# drives the std.database.server storage port (the plan's format= open
+# path) and renders typed rows into the CLI's JSON-record payload shape.
+# Adapter VALUE construction and registration live in the sibling reader
+# modules; policy gates live in messenger/policy.spl; the port contract
+# lives in messenger/plugin_access.spl (imported here for the result type —
+# the dependency graph stays acyclic: plugin_access never imports this
+# module).
+#
+# READ-ONLY (§6.8, recorded policy): the only mutation any function here can
+# perform is the storage port's close_view zeroization of the decrypted
+# snapshot. There is no write verb, no send verb, no rekey, no DDL. The
+# storage port itself exposes no write path for file backends.
+#
+# Policy re-check: every verb re-runs the same typed gates as
+# plugin_access.port_call_read (check_read; agent body access for
+# history/fetch_message) so a caller that skipped the port gate is still
+# denied. Defense in depth, not a second policy.
+
+use app.devhub.messenger.config.{
+    MessengerTarget, MessengerDbConfig, MESSENGER_DEFAULT_MAX_READ_BATCH
+}
+use app.devhub.messenger.policy.{
+    check_read, check_agent_body_access
+}
+use app.devhub.messenger.schema_profile.{
+    SchemaProfile, is_valid_sqlite_identifier
+}
+use app.devhub.messenger.plugin_access.{
+    MessengerPortResult, MESSENGER_PORT_OK, MESSENGER_PORT_CONFIG_ERROR
+}
+use std.database.server.storage_port.{
+    database_storage_port_v1, DatabaseStoragePortV1, StorageOpenResult, StoragePortError
+}
+use std.database.sql.types.{DbRow, DbValue}
+use std.common.json.value.{json_value_escape_string}
+use app.devhub.messenger.adapter.history_rows.{messenger_history_rows}
+
+val MESSENGER_ADAPTER_HISTORY_DEFAULT_LIMIT: i64 = 50
+
+# ----------------------------------------------------------------------------
+# Small JSON render helpers (house rule: braces composed, not interpolated —
+# see cmd_messenger._lb/_rb).
+# ----------------------------------------------------------------------------
+
+fn _lb() -> text:
+    "{"
+
+fn _rb() -> text:
+    "}"
+
+fn _json_escape(value: text) -> text:
+    json_value_escape_string(value)
+
+fn _json_str(value: text) -> text:
+    "\"{_json_escape(value)}\""
+
+# ----------------------------------------------------------------------------
+# Row helpers
+# ----------------------------------------------------------------------------
+
+# Value of column `name` in a typed row; nil when absent or NULL.
+fn _col(row: DbRow, name: text) -> DbValue?:
+    var i = 0
+    while i < row.columns.len() and i < row.values.len():
+        if row.columns[i] == name:
+            return Some(row.values[i])
+        i = i + 1
+    nil
+
+# Text form of a column value. An explicitly empty schema name means the
+# external schema deliberately has no such field, so it reads as "". A named
+# column the row does not carry is nil (a schema failure for the verb). A NULL
+# value in a present column stays "".
+fn _col_text(row: DbRow, name: text) -> text?:
+    if name == "":
+        return Some("")
+    match _col(row, name):
+        Some(v):
+            match v:
+                DbValue.Null:
+                    Some("")
+                other:
+                    Some(other.to_text())
+        nil:
+            nil
+
+# Integer form of a column value; nil when the column is missing, unnamed,
+# or not an integer.
+fn _col_int(row: DbRow, name: text) -> i64?:
+    if name == "":
+        return None
+    match _col(row, name):
+        Some(v):
+            v.as_int()
+        nil:
+            nil
+
+fn _missing_column_error(table: text) -> MessengerPortResult:
+    MessengerPortResult.config_error("schema column missing in table '{table}'")
+
+# ----------------------------------------------------------------------------
+# Internal read channel: typed rows or an already-rendered failure.
+# ----------------------------------------------------------------------------
+
+enum DbReadOutcome:
+    Rows(rows: [DbRow])
+    Failed(result: MessengerPortResult)
+
+# Open the target's DB through the storage port (explicit format= open
+# path), read one table fully, release the plaintext snapshot. The secret
+# argument is the target's SecretRef and reaches the port ONLY for the
+# sqlcipher4 format; plaintext formats pass "" (their backend rejects a
+# secret, and none is needed).
+fn _read_table(target: MessengerTarget, format_name: text, table: text) -> DbReadOutcome:
+    if target.db.is_none():
+        return DbReadOutcome.Failed(MessengerPortResult.config_error("target '{target.name}' has no db block"))
+    val db: MessengerDbConfig = target.db.?
+    if not is_valid_sqlite_identifier(table):
+        return DbReadOutcome.Failed(MessengerPortResult.config_error("table name '{table}' rejected by the identifier gate"))
+    val secret = if format_name == "sqlcipher4": db.secret_ref else: ""
+    val port: DatabaseStoragePortV1 = database_storage_port_v1()
+    val opened: StorageOpenResult = match port.open(db.path, format_name, secret):
+        Ok(r):
+            r
+        Err(e):
+            return DbReadOutcome.Failed(_map_open_error(e))
+    val outcome = match opened:
+        case StorageOpenResult.SqliteView(view):
+            val rows: [DbRow] = match port.read_table(view, table):
+                Ok(r):
+                    r
+                Err(e):
+                    val _z = port.close_view(view)
+                    return DbReadOutcome.Failed(_map_open_error(e))
+            val _z = port.close_view(view)
+            DbReadOutcome.Rows(rows: rows)
+        case StorageOpenResult.NativeStore(_store):
+            DbReadOutcome.Failed(MessengerPortResult.config_error("target '{target.name}' is not a file-backed messenger database"))
+    return outcome
+
+fn _map_open_error(e: StoragePortError) -> MessengerPortResult:
+    match e:
+        StoragePortError.MissingSecret(d):
+            MessengerPortResult.config_error("missing-secret: {d}")
+        StoragePortError.AuthenticationFailed(_):
+            # Never echo codec detail: a wrong-key class is config, and the
+            # message must not help a guesser.
+            MessengerPortResult.config_error("authentication-failed (wrong key or modified database)")
+        StoragePortError.CorruptSource(_):
+            MessengerPortResult.config_error("corrupt-source")
+        StoragePortError.SnapshotUnavailable(_):
+            MessengerPortResult.config_error("snapshot-unavailable")
+        StoragePortError.Io(_):
+            MessengerPortResult.config_error("source-unavailable")
+        StoragePortError.InvalidFormat(d):
+            MessengerPortResult.config_error("invalid-format: {d}")
+        StoragePortError.UnsupportedFormat(d):
+            MessengerPortResult.config_error("unsupported-format: {d}")
+
+# ----------------------------------------------------------------------------
+# Policy re-check (same gates as plugin_access.port_call_read)
+# ----------------------------------------------------------------------------
+
+fn _read_gate(target: MessengerTarget, actor_kind: text, body_op: bool) -> MessengerPortResult?:
+    val read_gate = check_read(target)
+    if not read_gate.permitted:
+        return Some(MessengerPortResult.permission_denied(read_gate.reason))
+    if body_op and actor_kind == "agent":
+        val body_gate = check_agent_body_access(target)
+        if not body_gate.permitted:
+            return Some(MessengerPortResult.permission_denied(body_gate.reason))
+    nil
+
+fn _schema_of(target: MessengerTarget) -> SchemaProfile?:
+    target.schema
+
+# ----------------------------------------------------------------------------
+# Verbs (each: policy gate -> schema profile -> read -> render)
+# ----------------------------------------------------------------------------
+
+fn messenger_db_list_rooms(target: MessengerTarget, format_name: text, actor_kind: text) -> MessengerPortResult:
+    if val gate = _read_gate(target, actor_kind, false):
+        return gate
+    match _schema_of(target):
+        case None:
+            return MessengerPortResult.config_error("target '{target.name}' has no schema profile")
+        case Some(profile):
+            val outcome = match _read_table(target, format_name, profile.room_table):
+                case DbReadOutcome.Failed(result):
+                    result
+                case DbReadOutcome.Rows(rows):
+                    var payload = _lb() + "\"rooms\":["
+                    var i = 0
+                    while i < rows.len():
+                        val rid = _col_text(rows[i], profile.room_id)
+                        val rname = _col_text(rows[i], profile.room_name)
+                        if rid.is_none() or rname.is_none():
+                            return _missing_column_error(profile.room_table)
+                        val id_text: text = rid ?? ""
+                        val name_text: text = rname ?? ""
+                        if i > 0:
+                            payload = payload + ","
+                        payload = payload + _lb() +
+                            "\"id\":{_json_str(id_text)}," +
+                            "\"name\":{_json_str(name_text)}" + _rb()
+                        i = i + 1
+                    MessengerPortResult.ok(payload + "],\"count\":{rows.len()}" + _rb())
+            return outcome
+
+fn messenger_db_list_members(target: MessengerTarget, format_name: text, room: text, actor_kind: text) -> MessengerPortResult:
+    if val gate = _read_gate(target, actor_kind, false):
+        return gate
+    match _schema_of(target):
+        case None:
+            return MessengerPortResult.config_error("target '{target.name}' has no schema profile")
+        case Some(profile):
+            val outcome = match _read_table(target, format_name, profile.member_table):
+                case DbReadOutcome.Failed(result):
+                    result
+                case DbReadOutcome.Rows(rows):
+                    var payload = _lb() + "\"members\":["
+                    var i = 0
+                    var count = 0
+                    while i < rows.len():
+                        val row_room = _col_text(rows[i], profile.member_room_id)
+                        val row_identity = _col_text(rows[i], profile.member_identity_id)
+                        val row_joined = _col_text(rows[i], profile.member_joined_at)
+                        if row_room.is_none() or row_identity.is_none() or row_joined.is_none():
+                            return _missing_column_error(profile.member_table)
+                        if room == "" or (row_room ?? "") == room:
+                            if count > 0:
+                                payload = payload + ","
+                            val room_text: text = row_room ?? ""
+                            val identity_text: text = row_identity ?? ""
+                            val joined_text: text = row_joined ?? ""
+                            payload = payload + _lb() +
+                                "\"room_id\":{_json_str(room_text)}," +
+                                "\"identity_id\":{_json_str(identity_text)}," +
+                                "\"joined_at\":{_json_str(joined_text)}" + _rb()
+                            count = count + 1
+                        i = i + 1
+                    MessengerPortResult.ok(payload + "],\"count\":{count}" + _rb())
+            return outcome
+
+# One message row rendered as a JSON object (body included: reaching this
+# point means the policy gate admitted the caller). nil when a mapped column
+# is missing from the row.
+fn _message_json(row: DbRow, profile: SchemaProfile) -> text?:
+    val id = _col_text(row, profile.message_id)
+    val room_id = _col_text(row, profile.message_room_id)
+    val sender_id = _col_text(row, profile.message_sender_id)
+    val created_at = _col_text(row, profile.message_created_at)
+    val seq = _col_text(row, profile.message_sequence)
+    val body = _col_text(row, profile.message_body)
+    if id.is_none() or room_id.is_none() or sender_id.is_none() or created_at.is_none() or seq.is_none() or body.is_none():
+        return None
+    val id_text: text = id ?? ""
+    val room_text: text = room_id ?? ""
+    val sender_text: text = sender_id ?? ""
+    val created_text: text = created_at ?? ""
+    val seq_text: text = seq ?? ""
+    val body_text: text = body ?? ""
+    val json = _lb() +
+        "\"id\":{_json_str(id_text)}," +
+        "\"room_id\":{_json_str(room_text)}," +
+        "\"sender_id\":{_json_str(sender_text)}," +
+        "\"created_at\":{_json_str(created_text)}," +
+        "\"seq\":{_json_str(seq_text)}," +
+        "\"body\":{_json_str(body_text)}" + _rb()
+    Some(json)
+
+fn messenger_db_history(target: MessengerTarget, format_name: text, room: text, limit: i64, actor_kind: text) -> MessengerPortResult:
+    if val gate = _read_gate(target, actor_kind, true):
+        return gate
+    match _schema_of(target):
+        case None:
+            return MessengerPortResult.config_error("target '{target.name}' has no schema profile")
+        case Some(profile):
+            var bounded = limit
+            if bounded <= 0:
+                bounded = MESSENGER_ADAPTER_HISTORY_DEFAULT_LIMIT
+            if bounded > MESSENGER_DEFAULT_MAX_READ_BATCH:
+                bounded = MESSENGER_DEFAULT_MAX_READ_BATCH
+            val outcome = match _read_table(target, format_name, profile.message_table):
+                case DbReadOutcome.Failed(result):
+                    result
+                case DbReadOutcome.Rows(rows):
+                    val ordered: [DbRow] = match messenger_history_rows(rows, profile.message_room_id, profile.message_sequence, room, bounded):
+                        case Ok(selected): selected
+                        case Err(_): return MessengerPortResult.config_error("invalid history sequence metadata")
+                    var payload = _lb() + "\"room\":{_json_str(room)},\"messages\":["
+                    var i = 0
+                    while i < ordered.len():
+                        if i > 0:
+                            payload = payload + ","
+                        val message_json = _message_json(ordered[i], profile)
+                        if message_json.is_none():
+                            return _missing_column_error(profile.message_table)
+                        val message_text: text = message_json ?? ""
+                        payload = payload + message_text
+                        i = i + 1
+                    val count = ordered.len()
+                    MessengerPortResult.ok(payload + "],\"count\":{count}" + _rb())
+            return outcome
+
+fn messenger_db_fetch_message(target: MessengerTarget, format_name: text, message_id: text, actor_kind: text) -> MessengerPortResult:
+    if val gate = _read_gate(target, actor_kind, true):
+        return gate
+    match _schema_of(target):
+        case None:
+            return MessengerPortResult.config_error("target '{target.name}' has no schema profile")
+        case Some(profile):
+            val outcome = match _read_table(target, format_name, profile.message_table):
+                case DbReadOutcome.Failed(result):
+                    result
+                case DbReadOutcome.Rows(rows):
+                    var i = 0
+                    while i < rows.len():
+                        val row_id = _col_text(rows[i], profile.message_id)
+                        if row_id.is_none():
+                            return _missing_column_error(profile.message_table)
+                        if (row_id ?? "") == message_id:
+                            val message_json = _message_json(rows[i], profile)
+                            if message_json.is_none():
+                                return _missing_column_error(profile.message_table)
+                            val message_text: text = message_json ?? ""
+                            return MessengerPortResult.ok(message_text)
+                        i = i + 1
+                    MessengerPortResult.ok(_lb() + "\"found\":false,\"id\":{_json_str(message_id)}" + _rb())
+            return outcome
+
+export MESSENGER_ADAPTER_HISTORY_DEFAULT_LIMIT
+export messenger_db_list_rooms, messenger_db_list_members
+export messenger_db_history, messenger_db_fetch_message

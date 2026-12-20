@@ -1,0 +1,127 @@
+# Local SSOD owner fixture. No listener, transport or operation grant.
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1, SsodClientRegistrationV1}
+use std.nogc_sync_mut.security.sso.pkce_v1.create_pkce_pair
+use std.common.json.value.json_value_escape_string
+use std.common.jwt.eddsa.jwt_sign_eddsa_v1
+use std.common.jwt.eddsa.verify_jwt_eddsa_with_jwks_v1
+
+fn new_fixture(oidc_seed: u8) -> Result<SsodServerV1, text>:
+    var server = SsodServerV1.new("fixture", "https://issuer.invalid", [oidc_seed;32],
+        [2u8;32], [3u8;32], [4u8;32], "fixture.invalid", ["https://fixture.invalid"])?
+    server.store.register_principal("alice")
+    for client in ["devhub", "other"]:
+        server.register_client(SsodClientRegistrationV1(client_id: client, redirect_uri: "http://127.0.0.1:49152/cb",
+            allowed_scopes: ["openid"], is_public_client: true))
+    Ok(server)
+
+fn main() -> i64:
+    var server = new_fixture(1u8).unwrap()
+    val verifier = "a123456789b123456789c123456789d123456789e1234"
+    val challenge = create_pkce_pair(verifier).unwrap().code_challenge
+    val redirect = "http://127.0.0.1:49152/cb"
+    val code = server.authorize_pkce("devhub", redirect, "state", "nonce", challenge, "S256", "alice", "openid", 1000).unwrap()
+    val first_id = server.auth_codes[code].session_id
+    val first = server.exchange_authorization_code("devhub", redirect, code, verifier, 1001).unwrap()
+    val device = server.device_flow.begin_device_authorization("devhub", "openid", "https://issuer.invalid", 1000, 600).unwrap()
+    server.device_flow.approve_user_code(device.user_code, "alice", 1001).unwrap()
+    val second = server.exchange_device_code("devhub", device.device_code, 1002).unwrap()
+    val second_id = server.store.refresh_families[second.refresh_family_id].session_id
+    if first_id == second_id: return 10
+    if server.verify_access_session(first.access_token, "devhub", 1003).unwrap() != server.store.sessions[first_id]: return 11
+    if server.verify_access_session(second.access_token, "devhub", 1003).unwrap() != server.store.sessions[second_id]: return 12
+    if server.verify_access_session(first.access_token, "other", 1003).is_ok(): return 13
+    if server.verify_access_session(first.id_token, "devhub", 1003).is_ok(): return 14
+    if server.verify_access_session(first.access_token, "devhub", 1000).is_ok(): return 15
+    if server.verify_access_session(first.access_token, "devhub", 1901).is_ok(): return 16
+
+    val payload = verify_jwt_eddsa_with_jwks_v1(first.access_token, server.jwks_json()).unwrap()
+    # A payload within the JSON cap can still exceed the full compact-wire cap.
+    # Use quotes to make the prospective issuer's raw and escaped lengths differ.
+    val issuer = server.issuer_url
+    val extra = 12220 - payload.byte_len()
+    val large_issuer = issuer + "\"".repeat(extra / 2) + "x".repeat(extra % 2)
+    val expanded = payload.replace(issuer, json_value_escape_string(large_issuer))
+    val over_wire = jwt_sign_eddsa_v1(expanded, [1u8;32], server.oidc_key.key_id).unwrap()
+    if expanded.byte_len() != 12220 or over_wire.byte_len() <= 16384: return 30
+    val held_code = server.authorize_pkce("devhub", redirect, "state-long", "nonce", challenge, "S256", "alice", "openid", 1002).unwrap()
+    val held_device = server.device_flow.begin_device_authorization("devhub", "openid", issuer, 1002, 600).unwrap()
+    server.device_flow.approve_user_code(held_device.user_code, "alice", 1002).unwrap()
+    val before_device = server.device_flow.records[held_device.device_code]
+    val before_refresh = server.store.refresh_families[first.refresh_family_id]
+    val before_seq = server.store.next_seq
+    val before_sessions = server.store.sessions.len()
+    val before_families = server.store.refresh_families.len()
+    # The grant and both existing sessions outlive a client-registration change.
+    val registration = server.clients["devhub"]
+    val other_registration = server.clients["other"]
+    server.clients = {}
+    server.register_client(other_registration)
+    if server.verify_access_session(first.access_token, "devhub", 1003).unwrap_err() != "SSOD_ACCESS_SCOPE": return 44
+    if server.exchange_authorization_code("devhub", redirect, held_code, verifier, 1003).unwrap_err() != "SSOD_ACCESS_SCOPE": return 45
+    if server.exchange_device_code("devhub", held_device.device_code, 1003).unwrap_err() != "SSOD_ACCESS_SCOPE": return 46
+    if server.exchange_refresh_token("devhub", first.refresh_family_id, first.refresh_token, 1003).unwrap_err() != "SSOD_ACCESS_SCOPE": return 47
+    if server.auth_codes[held_code].used or server.device_flow.records[held_device.device_code] != before_device: return 48
+    if server.store.refresh_families[first.refresh_family_id] != before_refresh or server.store.next_seq != before_seq: return 49
+    if server.store.sessions.len() != before_sessions or server.store.refresh_families.len() != before_families: return 50
+    server.register_client(registration)
+    if server.verify_access_session(first.access_token, "devhub", 1003).is_err(): return 51
+
+    server.issuer_url = large_issuer
+    if server.exchange_authorization_code("devhub", redirect, held_code, verifier, 1003).unwrap_err() != "SSOD_ACCESS_SIZE": return 31
+    if server.exchange_device_code("devhub", held_device.device_code, 1003).unwrap_err() != "SSOD_ACCESS_SIZE": return 32
+    if server.exchange_refresh_token("devhub", first.refresh_family_id, first.refresh_token, 1003).unwrap_err() != "SSOD_ACCESS_SIZE": return 33
+    if server.auth_codes[held_code].used or server.device_flow.records[held_device.device_code] != before_device: return 34
+    if server.store.refresh_families[first.refresh_family_id] != before_refresh or server.store.next_seq != before_seq: return 35
+    if server.store.sessions.len() != before_sessions or server.store.refresh_families.len() != before_families: return 36
+    # Same caller-owned credentials now succeed after restoring the trusted issuer.
+    server.issuer_url = issuer
+    val retried_code = server.exchange_authorization_code("devhub", redirect, held_code, verifier, 1003).unwrap()
+    val retried_device = server.exchange_device_code("devhub", held_device.device_code, 1003).unwrap()
+    val retried_refresh = server.exchange_refresh_token("devhub", first.refresh_family_id, first.refresh_token, 1003).unwrap()
+    if server.verify_access_session(retried_code.access_token, "devhub", 1003).is_err(): return 37
+    if server.verify_access_session(retried_device.access_token, "devhub", 1003).is_err(): return 38
+    if server.verify_access_session(retried_refresh.access_token, "devhub", 1003).unwrap().session_id.value != first_id: return 39
+
+    # The authentic signature binds Bob's signed subject to Alice's existing
+    # SID. Both principals and both sessions exist in this authority.
+    server.store.register_principal("bob")
+    val bob_session = server.store.create_session("bob", "private-bob-device", "fixture", 1000000, 28800000).unwrap()
+    if bob_session.session_id.value == first_id or server.store.sessions[first_id].principal.value != "alice": return 40
+    val foreign_subject_body = payload.replace("\"sub\":\"alice\"", "\"sub\":\"bob\"")
+    if foreign_subject_body == payload: return 41
+    val foreign_subject = jwt_sign_eddsa_v1(foreign_subject_body, [1u8;32], server.oidc_key.key_id).unwrap()
+    if server.verify_access_session(foreign_subject, "devhub", 1003).unwrap_err() != "SSOD_ACCESS_SESSION": return 42
+
+    val numeric_sid_body = foreign_subject_body.replace(first_id, bob_session.session_id.value)
+    val numeric_sid = jwt_sign_eddsa_v1(numeric_sid_body, [1u8;32], server.oidc_key.key_id).unwrap()
+    if server.verify_access_session(numeric_sid, "devhub", 1003).unwrap_err() != "SSOD_ACCESS_SESSION": return 43
+
+    val legacy_body = "{\"iss\":\"https://issuer.invalid\",\"sub\":\"alice\",\"aud\":\"devhub\",\"scope\":\"openid\",\"token_use\":\"access\",\"iat\":1001,\"exp\":1901}"
+    val legacy = jwt_sign_eddsa_v1(legacy_body, [1u8;32], server.oidc_key.key_id).unwrap()
+    val missing = jwt_sign_eddsa_v1(payload.replace("\"sid\":", "\"legacy_session\":"), [1u8;32], server.oidc_key.key_id).unwrap()
+    val wrong_realm = jwt_sign_eddsa_v1(payload.replace("\"realm\":\"fixture\"", "\"realm\":\"other\""), [1u8;32], server.oidc_key.key_id).unwrap()
+    val wrong_issuer = jwt_sign_eddsa_v1(payload.replace("https://issuer.invalid", "https://other.invalid"), [1u8;32], server.oidc_key.key_id).unwrap()
+    val other_signer = jwt_sign_eddsa_v1(payload, [9u8;32], server.oidc_key.key_id).unwrap()
+    val wrong_generation = jwt_sign_eddsa_v1(payload.replace("\"session_generation\":1", "\"session_generation\":2"), [1u8;32], server.oidc_key.key_id).unwrap()
+    val type_mismatch = jwt_sign_eddsa_v1(payload.replace("\"policy_revision\":1", "\"policy_revision\":\"1\""), [1u8;32], server.oidc_key.key_id).unwrap()
+    val duplicate = jwt_sign_eddsa_v1(payload.replace("\"token_use\":", "\"token_use\":\"access\",\"token_use\":"), [1u8;32], server.oidc_key.key_id).unwrap()
+    for denied in [legacy, missing, wrong_realm, wrong_issuer, other_signer, wrong_generation, type_mismatch, duplicate]:
+        if server.verify_access_session(denied, "devhub", 1003).is_ok(): return 17
+
+    var fresh = new_fixture(1u8).unwrap()
+    val fresh_code = fresh.authorize_pkce("devhub", redirect, "state", "nonce", challenge, "S256", "alice", "openid", 1000).unwrap()
+    val fresh_id = fresh.auth_codes[fresh_code].session_id
+    if fresh_id == first_id or not fresh_id.starts_with("sess-1-") or not first_id.starts_with("sess-1-"): return 18
+    if fresh.verify_access_session(first.access_token, "devhub", 1003).is_ok(): return 19
+
+    if not server.store.revoke_session(first_id): return 20
+    if server.verify_access_session(first.access_token, "devhub", 1004).is_ok(): return 21
+    if server.exchange_refresh_token("devhub", retried_refresh.refresh_family_id, retried_refresh.refresh_token, 1004).is_ok(): return 22
+    val rotated = server.exchange_refresh_token("devhub", second.refresh_family_id, second.refresh_token, 1004).unwrap()
+    if server.verify_access_session(rotated.access_token, "devhub", 1005).unwrap() != server.store.sessions[second_id]: return 23
+    server.store.policy_revision = server.store.policy_revision + 1
+    if server.verify_access_session(rotated.access_token, "devhub", 1005).is_ok(): return 24
+    if server.exchange_refresh_token("devhub", rotated.refresh_family_id, rotated.refresh_token, 1005).is_ok(): return 25
+    if server.store.refresh_families[rotated.refresh_family_id].current_token != rotated.refresh_token: return 26
+    print "PASS SSOD issuer-owned access token and live session binding"
+    0

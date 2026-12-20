@@ -1,0 +1,92 @@
+use std.spec.{describe, expect, it}
+use std.common.processing.db_distinct_u32_ir.{ProcessingDbDistinctU32Ir, processing_db_distinct_u32_cpu}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32CountIr}
+use std.common.processing.db_group_u32_word_abi.{
+    processing_db_group_u32_decode_words, processing_db_group_u32_readback_count, processing_db_group_u32_word_layout,
+    processing_db_group_u32_freeze_and_preflight, processing_db_group_u32_pack_masks,
+    processing_db_distinct_u32_group_request, processing_db_distinct_u32_group_rows
+}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+
+fn example(include_missing: bool, limit: i64) -> ProcessingDbGroupU32CountIr:
+    val keys = ProcessingDbJoinU32Column(
+        values: [0xffffffffu32, 123u32, 0u32, 0xffffffffu32, 42u32, 0u32],
+        present: [true, false, true, true, false, true])
+    ProcessingDbGroupU32CountIr(keys: keys, values_present: [true, false, true, false, true, false],
+        include_missing_keys: include_missing, max_groups: limit)
+
+describe "Shared optional-U32 group count word ABI":
+    it "agrees on half-full table, mask offsets and worst admitted packet size":
+        val layout = processing_db_group_u32_word_layout(4096, 4096).unwrap()
+        expect(layout.mask_words).to_equal(128)
+        expect(layout.table_slots).to_equal(8192)
+        expect(layout.row_map_offset).to_equal(37124)
+        expect(layout.output_offset).to_equal(41220)
+        expect(layout.total_words).to_equal(61702)
+        val limited = processing_db_group_u32_word_layout(4096, 0).unwrap()
+        expect(limited.total_words).to_equal(41222)
+        expect(processing_db_group_u32_word_layout(4096, 5000).unwrap().output_capacity).to_equal(4096)
+
+    it "uses only the header when closing an output-limit result":
+        expect(processing_db_group_u32_readback_count([0u32, 0u32], 6, 0).unwrap()).to_equal(0)
+        expect(processing_db_group_u32_readback_count([0u32, 3u32], 6, 3).unwrap()).to_equal(3)
+        expect(processing_db_group_u32_readback_count([1u32, 3u32], 6, 2).unwrap_err()).to_equal("db-group-output-limit")
+        expect(processing_db_group_u32_readback_count([2u32, 0u32], 6, 3).unwrap_err()).to_equal("db-group-device-invalid-state")
+        expect(processing_db_group_u32_readback_count([0u32, 3u32], 6, 2).is_err()).to_equal(true)
+        expect(processing_db_group_u32_readback_count([1u32, 2u32], 6, 2).is_err()).to_equal(true)
+        expect(processing_db_group_u32_readback_count([0u32, 7u32], 6, 6).is_err()).to_equal(true)
+        expect(processing_db_group_u32_readback_count([0u32], 6, 6).is_err()).to_equal(true)
+
+    it "preflights exact eligible groups and packs the frozen validity lanes":
+        expect(processing_db_group_u32_freeze_and_preflight(example(true, 2)).unwrap_err()).to_equal("db-group-output-limit")
+        val frozen = processing_db_group_u32_freeze_and_preflight(example(false, 2)).unwrap()
+        expect(processing_db_group_u32_pack_masks(frozen)).to_equal([45u32, 21u32])
+        expect(processing_db_group_u32_freeze_and_preflight(example(true, 3)).is_ok()).to_equal(true)
+        expect(processing_db_group_u32_freeze_and_preflight(example(true, 6)).is_ok()).to_equal(true)
+
+    it "detaches keys and both masks before device upload":
+        var keys = [7u32, 9u32]
+        var key_mask = [true, false]
+        var value_mask = [false, true]
+        val ir = ProcessingDbGroupU32CountIr(keys: ProcessingDbJoinU32Column(values: keys, present: key_mask),
+            values_present: value_mask, include_missing_keys: false, max_groups: 1)
+        val frozen = processing_db_group_u32_freeze_and_preflight(ir).unwrap()
+        keys[0] = 0u32
+        key_mask[0] = false
+        value_mask[1] = false
+        expect(frozen.keys.values).to_equal([7u32, 9u32])
+        expect(processing_db_group_u32_pack_masks(frozen)).to_equal([1u32, 2u32])
+
+    it "distinguishes missing, zero and UINT32_MAX in first-seen order":
+        val packet = [0xffffffffu32, 1u32, 0u32, 2u32, 1u32,
+            0u32, 0u32, 1u32, 2u32, 1u32, 0u32, 1u32, 2u32, 2u32, 1u32]
+        val result = processing_db_group_u32_decode_words(packet, 3, example(true, 3)).unwrap()
+        expect(result[0].key.unwrap()).to_equal(0xffffffffu32)
+        expect(result[0].first_row).to_equal(0)
+        expect(result[1].key.is_none()).to_equal(true)
+        expect(result[1].first_row).to_equal(1)
+        expect(result[2].key.unwrap()).to_equal(0u32)
+        expect(result[2].first_row).to_equal(2)
+        expect(result[2].row_count).to_equal(2)
+        expect(result[2].value_count).to_equal(1)
+        expect(processing_db_group_u32_decode_words(packet, 3, example(false, 3)).is_err()).to_equal(true)
+        expect(processing_db_group_u32_decode_words(packet, 3, example(true, 2)).is_err()).to_equal(true)
+
+    it "projects distinct ordinals from grouped device words with an empty value lane":
+        val keys = example(true, 3).keys
+        val ir = ProcessingDbDistinctU32Ir(keys: keys, include_missing: true, max_rows: 3)
+        val frozen = processing_db_group_u32_freeze_and_preflight(processing_db_distinct_u32_group_request(ir)).unwrap()
+        expect(processing_db_group_u32_pack_masks(frozen)).to_equal([45u32, 0u32])
+        val packet = [0xffffffffu32, 1u32, 0u32, 2u32, 0u32,
+            0u32, 0u32, 1u32, 2u32, 0u32, 0u32, 1u32, 2u32, 2u32, 0u32]
+        val groups = processing_db_group_u32_decode_words(packet, 3, frozen).unwrap()
+        expect(processing_db_distinct_u32_group_rows(groups)).to_equal(processing_db_distinct_u32_cpu(ir).unwrap())
+
+    it "rejects wrong ordering, duplicate keys and incomplete count totals":
+        val late = [0u32, 1u32, 2u32, 2u32, 1u32, 0xffffffffu32, 1u32, 0u32, 2u32, 1u32]
+        val duplicate = [0xffffffffu32, 1u32, 0u32, 1u32, 1u32, 0xffffffffu32, 1u32, 3u32, 1u32, 0u32]
+        val partial = [0xffffffffu32, 1u32, 0u32, 2u32, 1u32, 0u32, 1u32, 2u32, 2u32, 0u32]
+        val ir = example(false, 2)
+        expect(processing_db_group_u32_decode_words(late, 2, ir).is_err()).to_equal(true)
+        expect(processing_db_group_u32_decode_words(duplicate, 2, ir).is_err()).to_equal(true)
+        expect(processing_db_group_u32_decode_words(partial, 2, ir).is_err()).to_equal(true)

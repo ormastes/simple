@@ -1,0 +1,78 @@
+"""
+# MCP Context Tools - capture-cap boundary prevention
+
+Prevention spec for 2026-11-15_ctx_capture_truncation_windows_bounded_run_timeout.
+
+The reproducer (ctx_capture_truncation_spec.spl) pins two over-cap captures.
+This spec guards the CLASS: a bounded run whose output merely crosses the
+per-command capture cap is a CAPPED capture of a command that finished within
+its wall budget. It must never be reported as a wall timeout with an empty
+stream, and the cap boundary itself must be exact for every cap size and
+generator shape. Output at or under the cap is Whole; one byte over is Capped.
+"""
+
+# @feature mcp_ctx_tools
+# tag: unit
+
+use std.spec
+use std.io_runtime.{env_set, env_get, dir_create, dir_remove_all, time_now_unix_micros}
+use app.mcp.main_lazy_ctx_tools.{ctx_run_bounded, CtxTimeoutMs, CtxCaptureCut, CtxWallBudget}
+use app.mcp.ctx_retention.{CtxByteCount}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
+fn _fresh_store() -> text:
+    var base = env_get("SIMPLE_TEST_TMP") ?? ""
+    if base == "":
+        base = "build/tmp"
+    val dir = base + "/simple_ctx_cap_boundary_spec_" + str(time_now_unix_micros())
+    dir_remove_all(dir)
+    dir_create(dir, true)
+    env_set("SIMPLE_CTX_DIR", dir)
+    env_set("SIMPLE_CTX_CAPTURE_MAX_BYTES", "")
+    dir
+
+# A terminating generator of exactly n 'a' bytes (no `yes`, which is not reaped
+# when the downstream reader exits).
+fn _emit_bytes(n: i64) -> text:
+    "head -c " + str(n) + " /dev/zero | tr -c a a"
+
+describe "capture cap boundary":
+    it "reports an over-cap run as capped, not as a wall timeout, for several cap sizes":
+        _fresh_store()
+        for cap in [256, 512, 1024, 4096]:
+            val (sh_path, sh_args) = resolve_shell_argv(_emit_bytes(cap * 5))
+            val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 20000), CtxByteCount(bytes: cap))
+            assert_true(res.truncated == CtxCaptureCut.Capped)
+            assert_true(res.timed_out == CtxWallBudget.WithinBudget)
+            assert_true(res.stdout.len() > 0)
+
+    it "keeps retained bytes bounded by the cap plus a short marker":
+        _fresh_store()
+        val (sh_path, sh_args) = resolve_shell_argv(_emit_bytes(20000))
+        val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 20000), CtxByteCount(bytes: 512))
+        assert_true(res.truncated == CtxCaptureCut.Capped)
+        assert_true(res.stdout.len() < 512 + 200)
+        assert_true(res.stdout.contains("a"))
+
+    it "treats output exactly at the cap as whole":
+        _fresh_store()
+        val (sh_path, sh_args) = resolve_shell_argv(_emit_bytes(512))
+        val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 20000), CtxByteCount(bytes: 512))
+        assert_true(res.truncated == CtxCaptureCut.Whole)
+        assert_true(res.timed_out == CtxWallBudget.WithinBudget)
+        assert_false(res.stdout.contains("[capture truncated"))
+
+    it "treats output one byte over the cap as capped":
+        _fresh_store()
+        val (sh_path, sh_args) = resolve_shell_argv(_emit_bytes(513))
+        val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 20000), CtxByteCount(bytes: 512))
+        assert_true(res.truncated == CtxCaptureCut.Capped)
+        assert_true(res.timed_out == CtxWallBudget.WithinBudget)
+
+    it "never marks a small capture as capped or timed out":
+        _fresh_store()
+        val (sh_path, sh_args) = resolve_shell_argv("echo tiny")
+        val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 20000), CtxByteCount(bytes: 512))
+        assert_true(res.truncated == CtxCaptureCut.Whole)
+        assert_true(res.timed_out == CtxWallBudget.WithinBudget)
+        assert_true(res.stdout.contains("tiny"))

@@ -1,0 +1,157 @@
+//! E1003: a `T?` used where a function declared `-> T` (`T` a generic
+//! parameter) returns its payload. `T` erases to `any` in the seed, so the
+//! concrete `-> i64` check (`validate_declared_return_type`) never saw it.
+//! Owner rule: an optional is used as its payload only when explicitly
+//! unwrapped or presence-guarded.
+
+use super::parse_and_lower;
+
+fn lower_err(source: &str) -> String {
+    match parse_and_lower(source) {
+        Ok(_) => panic!("expected HIR lowering error, succeeded for:\n{source}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn generic_option_into_payload_return_is_e1003() {
+    let cases = [
+        ("tail", "fn g<T>(o: T?) -> T:\n    o\n"),
+        ("explicit return", "fn g<T>(o: T?, d: T) -> T:\n    return o\n"),
+        ("tail if arm", "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if k:\n        o\n    else:\n        d\n"),
+        ("guard on another name", "fn g<T>(o: T?, p: T?, d: T) -> T:\n    if p.?:\n        return o\n    d\n"),
+        ("after guarded block", "fn g<T>(o: T?, d: T) -> T:\n    if o.?:\n        val x = 1\n    o\n"),
+        ("Option<T> spelling", "fn g<T>(o: Option<T>) -> T:\n    o\n"),
+        ("generic method field", "class Holder<T>:\n    v: T?\n    fn get() -> T:\n        self.v\n"),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && msg.contains("returns an optional"),
+            "{label}: expected E1003 generic optional return, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn generic_option_return_accepts_guarded_and_unwrapped_values() {
+    let cases = [
+        ("presence guard return", "fn g<T>(o: T?, d: T) -> T:\n    if o.?:\n        return o\n    d\n"),
+        ("presence guard tail", "fn g<T>(o: T?, d: T) -> T:\n    if o.?:\n        o\n    else:\n        d\n"),
+        ("is_some guard", "fn g<T>(o: T?, d: T) -> T:\n    if o.is_some():\n        return o\n    d\n"),
+        ("absence else arm", "fn g<T>(o: T?, d: T) -> T:\n    if o.is_none():\n        d\n    else:\n        o\n"),
+        ("diverging absence guard", "fn g<T>(o: T?, d: T) -> T:\n    if o.is_none():\n        return d\n    o\n"),
+        ("coalesce", "fn g<T>(o: T?, d: T) -> T:\n    o ?? d\n"),
+        ("unwrap", "fn g<T>(o: T?) -> T:\n    o.unwrap()\n"),
+        ("if val", "fn g<T>(o: T?, d: T) -> T:\n    if val v = o:\n        return v\n    d\n"),
+        ("optional return slot", "fn g<T>(o: T?) -> T?:\n    o\n"),
+        ("plain T", "fn g<T>(x: T) -> T:\n    x\n"),
+        ("guarded method field", "class Holder<T>:\n    v: T?\n    d: T\n    fn get() -> T:\n        self.v ?? self.d\n"),
+    ];
+    for (label, src) in cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+}
+
+#[test]
+fn generic_option_return_accepts_divergence_elif_and_while_guards() {
+    let cases = [
+        ("panic guard", "fn g<T>(o: T?) -> T:\n    if o.is_none():\n        panic(\"none\")\n    o\n"),
+        ("exit guard", "fn g<T>(o: T?) -> T:\n    if o.is_none():\n        exit(1)\n    o\n"),
+        (
+            "all branches return",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        if k:\n            return d\n        else:\n            panic(\"none\")\n    o\n",
+        ),
+        (
+            "diverging guard with elif",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        return d\n    elif k:\n        val x = 1\n    o\n",
+        ),
+        ("elif presence guard", "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if k:\n        return d\n    elif o.?:\n        return o\n    d\n"),
+        (
+            "elif after absence test",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        return d\n    elif k:\n        return o\n    d\n",
+        ),
+        (
+            "else after absence test and elif",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        d\n    elif k:\n        d\n    else:\n        o\n",
+        ),
+        ("while guard", "fn g<T>(o: T?, d: T) -> T:\n    while o.?:\n        return o\n    d\n"),
+    ];
+    for (label, src) in cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+}
+
+#[test]
+fn generic_option_guard_ends_at_reassignment() {
+    // `o` is a `var` of type `T?`; each case reassigns it after (or, in a
+    // loop, around) the guard, so the returned `o` is unguarded again.
+    // A `var` of a generic `T?` is itself rejected by W1003 after lowering;
+    // E1003 fires during lowering first. Control: the same guarded `var`
+    // without a reassignment passes E1003 and reaches only W1003.
+    let control = lower_err("fn g<T>(p: T?, d: T) -> T:\n    var o = p\n    if o.?:\n        return o\n    d\n");
+    assert!(
+        control.contains("W1003") && !control.contains("returns an optional"),
+        "guarded var control: expected only W1003, got: {control}"
+    );
+    let cases = [
+        (
+            "reassigned in guarded block",
+            "fn g<T>(p: T?, q: T?, d: T) -> T:\n    var o = p\n    if o.?:\n        o = q\n        return o\n    d\n",
+        ),
+        (
+            "reassigned after diverging guard",
+            "fn g<T>(p: T?, q: T?, d: T) -> T:\n    var o = p\n    if o.is_none():\n        return d\n    o = q\n    o\n",
+        ),
+        (
+            "reassigned in elif of diverging guard",
+            "fn g<T>(p: T?, q: T?, d: T, k: bool) -> T:\n    var o = p\n    if o.is_none():\n        return d\n    elif k:\n        o = q\n    o\n",
+        ),
+        (
+            "reassigned later in loop",
+            "fn g<T>(p: T?, q: T?, d: T, k: bool) -> T:\n    var o = p\n    if o.is_none():\n        return d\n    while k:\n        if k:\n            return o\n        o = q\n    d\n",
+        ),
+        (
+            "reassigned by a tuple target in guarded block",
+            "fn g<T>(p: T?, q: T?, d: T) -> T:\n    var o = p\n    var x = 0\n    if o.?:\n        (o, x) = (q, 1)\n        return o\n    d\n",
+        ),
+        (
+            "reassigned by a tuple target after diverging guard",
+            "fn g<T>(p: T?, q: T?, d: T) -> T:\n    var o = p\n    var x = 0\n    if o.is_none():\n        return d\n    (x, o) = (1, q)\n    o\n",
+        ),
+        (
+            "reassigned by a tuple target later in loop",
+            "fn g<T>(p: T?, q: T?, d: T, k: bool) -> T:\n    var o = p\n    var x = 0\n    if o.is_none():\n        return d\n    while k:\n        if k:\n            return o\n        (o, x) = (q, 1)\n    d\n",
+        ),
+        ("not diverging: else falls through", "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        if k:\n            return d\n    o\n"),
+        ("elif presence guard is not else", "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if k:\n        d\n    elif o.?:\n        d\n    else:\n        o\n"),
+        // The `else` after `elif val v = o` runs exactly when `o` is absent.
+        (
+            "else after elif val on the subject",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if k:\n        return d\n    elif val v = o:\n        return v\n    else:\n        o\n",
+        ),
+        // Control falls out of `elif val v = o: return v` only when `o` is
+        // absent: a diverging `elif val` is not an absence test.
+        (
+            "after a diverging elif val on the subject",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if k:\n        return d\n    elif val v = o:\n        return v\n    o\n",
+        ),
+        // A nested `if`/`elif` with no `else` falls through when neither
+        // condition holds, so the absence branch does not diverge.
+        (
+            "nested if/elif without else",
+            "fn g<T>(o: T?, d: T, j: bool, k: bool) -> T:\n    if o.is_none():\n        if j:\n            return d\n        elif k:\n            panic(\"none\")\n    o\n",
+        ),
+        (
+            "nested if/elif without else inside a diverging elif",
+            "fn g<T>(o: T?, d: T, j: bool, k: bool) -> T:\n    if j:\n        return d\n    elif o.is_none():\n        if k:\n            return d\n        elif j:\n            exit(1)\n    o\n",
+        ),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && msg.contains("returns an optional"),
+            "{label}: expected E1003 generic optional return, got: {msg}"
+        );
+    }
+}

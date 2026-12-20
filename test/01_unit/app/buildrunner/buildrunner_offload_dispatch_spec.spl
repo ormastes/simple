@@ -1,0 +1,389 @@
+# Unit tests for BuildRunner external --offload-dispatch SDN consumer,
+# zero-copy CAS hits, tampered remote rejection + fallback, and LinkerTransportPlanV1
+# output parity (CO-W4).
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.crypto.ed25519.{pure_ed25519_sign_from_seed_v1}
+use std.common.build_manager.contracts.{
+    BuildTaskV1, BuildInputV1, builder_task_identity_v1}
+use std.common.build_manager.codec.{builder_encode_task_v1}
+use std.common.contracts.distributed_control_v2.{
+    ExecutionEnvironmentV2, ExecutionGrantV2, OperationEnvelopeV2}
+use std.common.contracts.distributed_authority_v2.{
+    DistributedSignedGrantV2, DistributedSignedApprovalV2}
+use std.common.contracts.distributed_control_codec_v2.{
+    distributed_environment_digest_v2, distributed_encode_operation_v2, distributed_grant_digest_v2}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{secure_temp_dir, file_exists, file_read, file_atomic_write}
+use app.bootstrap_builder.process_port.{builder_process_portable_v1}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    UnitInventoryPrebuiltPackV1, UnitInventoryEntryV1, UnitInventoryManifestV1,
+    UnitOffloadDispatchUnitV1, UnitOffloadDispatchPlanV1, UnitOffloadReceiptV1,
+    unit_inventory_manifest_new_v1, unit_offload_dispatch_plan_new_v1,
+    unit_offload_dispatch_to_sdn_v1, unit_offload_receipt_parse_sdn_v1}
+use compiler.backend.linker.object_handoff_link_bridge_v1.{
+    linker_transport_plan_parse_sdn_v1}
+use app.buildrunner.cli.{build_runner_cli_dispatch_args_v1}
+use app.buildrunner.remote_authority_v1.{
+    RemoteCompletionEnvelopeV1, RemoteCompletionBindingV1, RemoteUnitOffloadAuthV1}
+use app.buildrunner.unit_offload_cas_v1.{
+    UnitOffloadRemoteAttemptV1, RemoteUnitOffloadTrustRootV1,
+    unit_offload_cas_store_v1, unit_offload_cas_lookup_v1,
+    unit_offload_execute_dispatch_plan_v1}
+use test.fixtures.app.llm_caret.distributed_authority_verification_fixture_v2.{
+    verification_seed, verification_bytes, verification_key}
+use test.fixtures.buildrunner.remote_authority_v1.{remote_authority_resign_v1}
+
+val BOD_TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _elf_bytes(tag: i64, size: i64) -> [u8]:
+    var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
+    var i: i64 = 4
+    while i < size:
+        out.push(((tag + i) % 251).to_u8())
+        i = i + 1
+    out
+
+fn _sample_dispatch_plan(root: text) -> UnitOffloadDispatchPlanV1:
+    val u0 = UnitInventoryEntryV1(
+        logical_position: 0,
+        unit_id: "app.u0",
+        source_path: "src/app/u0.spl",
+        source_digest: sha256_text("u0-src"),
+        offload_class: "PURE_ORDINARY_OFFLOAD",
+        offloadable: true,
+        has_macro_barrier: false,
+        has_aop_barrier: false,
+        has_tldr_fallback: false,
+        scc_id: 0,
+        est_bytes: 8192,
+        worker_est_mib: 1200,
+        tldr_digest: sha256_text("u0-tldr"),
+        hirkey_digest: sha256_text("u0-hir"),
+        macro_digest: "none",
+        aop_witness_digest: "clean",
+        action_digest: sha256_text("action-u0"),
+        primary_reason: "pure-ordinary-ok")
+    val u1 = UnitInventoryEntryV1(
+        logical_position: 1,
+        unit_id: "app.u1_macro",
+        source_path: "src/app/u1_macro.spl",
+        source_digest: sha256_text("u1-src"),
+        offload_class: "MACRO_BARRIER_LOCAL",
+        offloadable: false,
+        has_macro_barrier: true,
+        has_aop_barrier: false,
+        has_tldr_fallback: false,
+        scc_id: 1,
+        est_bytes: 8192,
+        worker_est_mib: 3300,
+        tldr_digest: sha256_text("u1-tldr"),
+        hirkey_digest: sha256_text("u1-hir"),
+        macro_digest: sha256_text("u1-mac"),
+        aop_witness_digest: "clean",
+        action_digest: sha256_text("action-u1"),
+        primary_reason: "macro-decl-present")
+    val u2 = UnitInventoryEntryV1(
+        logical_position: 2,
+        unit_id: "app.u2",
+        source_path: "src/app/u2.spl",
+        source_digest: sha256_text("u2-src"),
+        offload_class: "PURE_ORDINARY_OFFLOAD",
+        offloadable: true,
+        has_macro_barrier: false,
+        has_aop_barrier: false,
+        has_tldr_fallback: false,
+        scc_id: 2,
+        est_bytes: 16384,
+        worker_est_mib: 1200,
+        tldr_digest: sha256_text("u2-tldr"),
+        hirkey_digest: sha256_text("u2-hir"),
+        macro_digest: "none",
+        aop_witness_digest: "clean",
+        action_digest: sha256_text("action-u2"),
+        primary_reason: "pure-ordinary-ok")
+    val u3 = UnitInventoryEntryV1(
+        logical_position: 3,
+        unit_id: "app.u3",
+        source_path: "src/app/u3.spl",
+        source_digest: sha256_text("u3-src"),
+        offload_class: "PURE_ORDINARY_OFFLOAD",
+        offloadable: true,
+        has_macro_barrier: false,
+        has_aop_barrier: false,
+        has_tldr_fallback: false,
+        scc_id: 3,
+        est_bytes: 12288,
+        worker_est_mib: 1200,
+        tldr_digest: sha256_text("u3-tldr"),
+        hirkey_digest: sha256_text("u3-hir"),
+        macro_digest: "none",
+        aop_witness_digest: "clean",
+        action_digest: sha256_text("action-u3"),
+        primary_reason: "pure-ordinary-ok")
+    val manifest = unit_inventory_manifest_new_v1(
+        "src/app/main.spl", "entry-closure", sha256_text("scv"),
+        "comp-v1", "x86_64-unknown-linux-gnu", "release", [], [u0, u1, u2, u3])
+    unit_offload_dispatch_plan_new_v1(
+        manifest, "{root}/unit_inventory_manifest.sdn",
+        "generic", "checked", sha256_text("flags"),
+        true, 4096, [])
+
+fn _make_signed_attempt(
+    u: UnitOffloadDispatchUnitV1,
+    plan: UnitOffloadDispatchPlanV1,
+    obj_bytes: [u8],
+    tamper_sig: bool
+) -> UnitOffloadRemoteAttemptV1:
+    val obj_digest = sha256_u8_hex(obj_bytes)
+    val env = ExecutionEnvironmentV2(
+        host_id: "worker_1", execution_platform: "linux_x64",
+        target_platform: "linux_x64", test_runtime: "linux_native",
+        isolation_class: "native-process", toolchain_digest: "c".repeat(64),
+        sdk_digest: "f".repeat(64), abi: "gnu", isa: "x86_64", optimization: "release")
+    val env_digest = distributed_environment_digest_v2(env).unwrap()
+    val task = BuildTaskV1(
+        id: "task_" + u.unit_id.replace(".", "_"), attempt: 1, phase: "native",
+        producer_digest: plan.request_digest,
+        source_digest: u.source_digest,
+        toolchain_digest: "c".repeat(64),
+        dependencies: [], program: "compiler-worker",
+        args: ["compile", u.source_path],
+        inputs: [BuildInputV1(path: u.source_path, digest: u.source_digest)],
+        outputs: [u.unit_id + ".o"],
+        cache_key: u.action_digest,
+        timeout_ms: 500, memory_limit_bytes: 512, links: [], memory_policy: "enforce")
+    val payload_digest = sha256_text(builder_encode_task_v1(task))
+    val request = OperationEnvelopeV2(
+        version: 2, id: "operation_1", payload_digest: payload_digest,
+        principal: "user_1", project: "project_1", host_id: "worker_1",
+        operation: "build", environment_digest: env_digest,
+        policy_revision: 4, revocation_epoch: 2, session_generation: 3,
+        memory_bytes: 512, duration_ms: 500)
+    val op_req_digest = sha256_text(distributed_encode_operation_v2(request).unwrap())
+    val grant = ExecutionGrantV2(
+        id: "grant_1", principal: "user_1", project: "project_1",
+        host_id: "worker_1", operations: ["build"], environment_digest: env_digest,
+        policy_revision: 4, revocation_epoch: 2, expires_at: 200,
+        maximum_memory_bytes: 1024, maximum_duration_ms: 1000)
+    val grant_wire = "DBC_EXECUTION_GRANT_V2\ngrant_1\nuser_1\nproject_1\nworker_1\n" +
+        env_digest + "\n4\n2\n200\n1024\n1000\n1\nbuild\n"
+    val grant_digest = distributed_grant_digest_v2(grant).unwrap()
+    val grant_msg = "DBC_GRANT_SIGNATURE_V2\nissuer_1\n1\n" + grant_wire.replace("\n", "%0A") + "\n"
+    val approval_msg = "DBC_APPROVAL_SIGNATURE_V2\napprover_1\n1\n" + grant_digest +
+        "\n" + op_req_digest + "\n4\n3\n190\n"
+    val issuer_sig = pure_ed25519_sign_from_seed_v1(verification_seed(1), verification_bytes(grant_msg))
+    val approver_sig = pure_ed25519_sign_from_seed_v1(verification_seed(65), verification_bytes(approval_msg))
+    val host_sig = pure_ed25519_sign_from_seed_v1(verification_seed(129), [])
+    val signed = DistributedSignedGrantV2(grant: grant, issuer_id: "issuer_1", key_revision: 1,
+        signature: issuer_sig.signature)
+    val approval = DistributedSignedApprovalV2(approver_id: "approver_1", key_revision: 1,
+        grant_digest: grant_digest, request_digest: op_req_digest,
+        policy_revision: 4, session_generation: 3, expires_at: 190,
+        signature: approver_sig.signature)
+    var completion = remote_authority_resign_v1(RemoteCompletionEnvelopeV1(
+        version: 1,
+        task_identity: builder_task_identity_v1(task),
+        host_id: "worker_1",
+        assignment_digest: "1".repeat(64),
+        controller_epoch: 7,
+        operation_id: "operation_1",
+        request_digest: op_req_digest,
+        grant_digest: grant_digest,
+        result_digest: "2".repeat(64),
+        process_digest: "3".repeat(64),
+        output_inventory_digest: obj_digest,
+        tests_digest: "5".repeat(64),
+        signer_id: "host_signer_1",
+        key_revision: 1,
+        completed_at: 99,
+        tree_reaped: true,
+        signature: []))
+    if tamper_sig:
+        var s = completion.signature
+        s[0] = s[0] ^ 1u8
+        completion.signature = s
+    val expected = RemoteCompletionBindingV1(
+        task_identity: completion.task_identity,
+        host_id: "worker_1",
+        assignment_digest: "1".repeat(64),
+        controller_epoch: 7,
+        operation_id: "operation_1",
+        result_digest: "2".repeat(64),
+        process_digest: "3".repeat(64),
+        output_inventory_digest: obj_digest,
+        tests_digest: "5".repeat(64))
+    val auth = RemoteUnitOffloadAuthV1(
+        signed: signed, approval: approval,
+        issuer: verification_key("issuer_1", "grant-issuer", issuer_sig.public_key),
+        approver: verification_key("approver_1", "human-approver", approver_sig.public_key),
+        host_key: verification_key("host_signer_1", "execution-host", host_sig.public_key),
+        request: request, task: task, expected: expected,
+        expected_unit_request_digest: plan.request_digest,
+        expected_action_digest: u.action_digest,
+        expected_object_digest: obj_digest,
+        now: 100, policy_revision: 4, revocation_epoch: 2, session_generation: 3)
+    UnitOffloadRemoteAttemptV1(
+        available: true,
+        reason: "",
+        envelope: Some(completion),
+        auth: Some(auth),
+        object_bytes: obj_bytes)
+
+describe "BuildRunner --offload-dispatch CLI consumer":
+    it "reports deterministic local fallback when remote authority is absent":
+        val root = secure_temp_dir(BOD_TMP_ROOT, "br-offload-fallback").unwrap()
+        val plan = _sample_dispatch_plan(root)
+        val dispatch_path = "{root}/unit_offload_dispatch.sdn"
+        val receipt_path = "{root}/unit_offload_receipt.sdn"
+        val lplan_path = "{root}/linker_transport_plan.sdn"
+        expect(file_atomic_write(dispatch_path, unit_offload_dispatch_to_sdn_v1(plan))).to_be(true)
+
+        val rc = build_runner_cli_dispatch_args_v1(
+            ["--", "--offload-dispatch", dispatch_path, "--offload-receipt", receipt_path,
+             "--linker-plan", lplan_path, "--cas-root", "{root}/cas", "--spool-root", "{root}/spool"],
+            builder_process_portable_v1())
+        expect(rc).to_equal(0)
+        expect(file_exists(receipt_path)).to_be(true)
+
+        val parsed = unit_offload_receipt_parse_sdn_v1(file_read(receipt_path)).unwrap()
+        expect(parsed.request_digest).to_equal(plan.request_digest)
+        expect(parsed.remote_offload_attempted).to_equal(3)
+        expect(parsed.remote_offload_verified).to_equal(0)
+        expect(parsed.remote_local_fallback_count).to_equal(3)
+        expect(parsed.cas_hits_zero_copy).to_equal(0)
+        expect(parsed.payload_writes_on_hit).to_equal(0)
+        expect(parsed.fallback_unit_ids).to_equal(["app.u0", "app.u2", "app.u3"])
+        val _rm = dir_remove(root, true)
+
+    it "serves pre-seeded CAS hits zero-copy and emits ordered linker_transport_plan.sdn":
+        val root = secure_temp_dir(BOD_TMP_ROOT, "br-offload-cashit").unwrap()
+        val cas_root = "{root}/cas"
+        val plan = _sample_dispatch_plan(root)
+        val dispatch_path = "{root}/unit_offload_dispatch.sdn"
+        val receipt_path = "{root}/unit_offload_receipt.sdn"
+        val lplan_path = "{root}/linker_transport_plan.sdn"
+
+        # Seed u0 and u3 in CAS; leave u2 as miss -> 2 CAS zero-copy hits, 1 deterministic fallback
+        val _s0 = unit_offload_cas_store_v1(cas_root, plan.units[0].action_digest, _elf_bytes(10, 80)).unwrap()
+        val _s3 = unit_offload_cas_store_v1(cas_root, plan.units[3].action_digest, _elf_bytes(30, 80)).unwrap()
+        expect(file_atomic_write(dispatch_path, unit_offload_dispatch_to_sdn_v1(plan))).to_be(true)
+
+        val rc = build_runner_cli_dispatch_args_v1(
+            ["--offload-dispatch", dispatch_path, "--offload-receipt", receipt_path,
+             "--linker-plan", lplan_path, "--cas-root", cas_root, "--spool-root", "{root}/spool"],
+            builder_process_portable_v1())
+        expect(rc).to_equal(0)
+
+        val receipt = unit_offload_receipt_parse_sdn_v1(file_read(receipt_path)).unwrap()
+        expect(receipt.remote_offload_attempted).to_equal(3)
+        expect(receipt.cas_hits_zero_copy).to_equal(2)
+        expect(receipt.remote_offload_verified).to_equal(2)
+        expect(receipt.remote_local_fallback_count).to_equal(1)
+        expect(receipt.payload_writes_on_hit).to_equal(0)
+        expect(receipt.verified_unit_ids).to_equal(["app.u0", "app.u3"])
+        expect(receipt.fallback_unit_ids).to_equal(["app.u2"])
+
+        expect(file_exists(lplan_path)).to_be(true)
+        val lplan_sdn = file_read(lplan_path)
+        expect(lplan_sdn).to_contain("inputs_ordered: true")
+        expect(lplan_sdn).to_contain("payload_writes_on_hit: 0")
+        val parsed_lp = linker_transport_plan_parse_sdn_v1(lplan_sdn).unwrap()
+        expect(parsed_lp.ok).to_be(true)
+        expect(parsed_lp.inputs_ordered).to_be(true)
+        expect(parsed_lp.zero_copy_hit_count).to_equal(2)
+        expect(parsed_lp.payload_writes_on_hit).to_equal(0)
+        expect(parsed_lp.inputs.len()).to_equal(2)
+        expect(parsed_lp.inputs[0].logical_name).to_equal("app.u0")
+        expect(parsed_lp.inputs[0].logical_position).to_equal(0)
+        expect(parsed_lp.inputs[1].logical_name).to_equal("app.u3")
+        expect(parsed_lp.inputs[1].logical_position).to_equal(3)
+        val _rm = dir_remove(root, true)
+
+describe "BuildRunner mixed CAS hit + signed remote offload + tampered rejection":
+    it "verifies signed remote units, rejects tampered unit fail-closed, and preserves link order":
+        val root = secure_temp_dir(BOD_TMP_ROOT, "br-offload-mixed").unwrap()
+        val cas_root = "{root}/cas"
+        val plan = _sample_dispatch_plan(root)
+        # Seed u3 in CAS before dispatch
+        val _s3 = unit_offload_cas_store_v1(cas_root, plan.units[3].action_digest, _elf_bytes(33, 96)).unwrap()
+
+        val outcome = unit_offload_execute_dispatch_plan_v1(
+            plan, cas_root, "{root}/spool", 4, 2, true,
+            fn(u: UnitOffloadDispatchUnitV1, p: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
+                if u.unit_id == "app.u0":
+                    return _make_signed_attempt(u, p, _elf_bytes(10, 96), false)
+                # Tamper Ed25519 signature for app.u2
+                _make_signed_attempt(u, p, _elf_bytes(20, 96), true)
+        )
+        expect(outcome.ok).to_be(true)
+        expect(outcome.local_slots).to_be_greater_than(0)
+        expect(outcome.remote_slots).to_equal(2)
+        expect(outcome.receipt.remote_offload_attempted).to_equal(3)
+        expect(outcome.receipt.cas_hits_zero_copy).to_equal(1)
+        expect(outcome.receipt.remote_offload_verified).to_equal(2)
+        expect(outcome.receipt.remote_local_fallback_count).to_equal(1)
+        expect(outcome.receipt.payload_writes_on_hit).to_equal(0)
+        expect(outcome.receipt.verified_unit_ids).to_equal(["app.u0", "app.u3"])
+        expect(outcome.receipt.fallback_unit_ids).to_equal(["app.u2"])
+
+        # Tampered u2 must NOT exist in CAS
+        expect(unit_offload_cas_lookup_v1(cas_root, plan.units[2].action_digest).hit).to_be(false)
+        # Verified u0 must now be cached in CAS
+        expect(unit_offload_cas_lookup_v1(cas_root, plan.units[0].action_digest).hit).to_be(true)
+
+        val lplan = outcome.transport_plan.unwrap()
+        expect(lplan.inputs_ordered).to_be(true)
+        expect(lplan.payload_writes_on_hit).to_equal(0)
+        expect(lplan.inputs.len()).to_equal(2)
+        expect(lplan.inputs[0].logical_name).to_equal("app.u0")
+        expect(lplan.inputs[0].logical_position).to_equal(0)
+        expect(lplan.inputs[1].logical_name).to_equal("app.u3")
+        expect(lplan.inputs[1].logical_position).to_equal(3)
+
+        step("cross-unit signed bundle substitution is rejected before touching CAS")
+        val cas_sub = "{root}/cas_sub"
+        val sub_outcome = unit_offload_execute_dispatch_plan_v1(
+            plan, cas_sub, "{root}/spool_sub", 4, 2, true,
+            fn(u: UnitOffloadDispatchUnitV1, p: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
+                # Always return a valid signed attempt for units[0], even when asked for u2/u3
+                _make_signed_attempt(p.units[0], p, _elf_bytes(10, 96), false)
+        )
+        expect(sub_outcome.receipt.verified_unit_ids).to_equal(["app.u0"])
+        expect(sub_outcome.receipt.fallback_unit_ids).to_equal(["app.u2", "app.u3"])
+        expect(unit_offload_cas_lookup_v1(cas_sub, plan.units[2].action_digest).hit).to_be(false)
+        expect(unit_offload_cas_lookup_v1(cas_sub, plan.units[3].action_digest).hit).to_be(false)
+
+        step("parent-owned trust root rejects untrusted host_key")
+        val cas_trust = "{root}/cas_trust"
+        val bad_trust = RemoteUnitOffloadTrustRootV1(
+            issuer: verification_key("issuer_1", "grant-issuer", []),
+            approver: verification_key("approver_1", "human-approver", []),
+            host_key: verification_key("wrong_host", "execution-host", []),
+            policy_revision: 4,
+            revocation_epoch: 2,
+            session_generation: 3)
+        val untrusted_outcome = unit_offload_execute_dispatch_plan_v1(
+            plan, cas_trust, "{root}/spool_trust", 4, 2, true,
+            fn(u: UnitOffloadDispatchUnitV1, p: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
+                _make_signed_attempt(u, p, _elf_bytes(10, 96), false),
+            Some(bad_trust))
+        expect(untrusted_outcome.receipt.remote_offload_verified).to_equal(0)
+        expect(untrusted_outcome.receipt.remote_local_fallback_count).to_equal(3)
+
+        step("CLI rejects invalid --max-jobs, missing dispatch file, and malformed SDN")
+        val rc_missing = build_runner_cli_dispatch_args_v1(
+            ["--offload-dispatch", "{root}/does_not_exist.sdn"], builder_process_portable_v1())
+        expect(rc_missing).to_equal(2)
+        val rc_bad_jobs = build_runner_cli_dispatch_args_v1(
+            ["--offload-dispatch", "{root}/does_not_exist.sdn", "--max-jobs", "abc"], builder_process_portable_v1())
+        expect(rc_bad_jobs).to_equal(2)
+        val bad_sdn_path = "{root}/bad_dispatch.sdn"
+        expect(file_atomic_write(bad_sdn_path, "not_a_dispatch_sdn")).to_be(true)
+        val rc_bad_sdn = build_runner_cli_dispatch_args_v1(
+            ["--offload-dispatch", bad_sdn_path], builder_process_portable_v1())
+        expect(rc_bad_sdn).to_equal(2)
+
+        val _rm = dir_remove(root, true)

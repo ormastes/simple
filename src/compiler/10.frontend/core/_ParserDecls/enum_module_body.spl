@@ -1,0 +1,3123 @@
+use compiler.core.ast.{decl_set_manifest_role_v1}
+use compiler.frontend.core._ParserDecls.named_aspect_decls.{parse_named_aspect_decl}
+use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
+use compiler.core.ast.{decl_set_param_defaults}
+# Declaration parsing: enum, top-level visibility, module body.
+use compiler.frontend.core.parser_decls.*
+use compiler.frontend.core.region_kinds.{is_domain_block_kind}
+# Parser — Declaration Module
+#
+# Declaration parsing: fn, extern fn, struct/class, enum.
+# Use/export/binding/impl declarations extracted to parser_decls_use.spl.
+
+use compiler.core.ast.{expr_call, expr_unit, expr_block, expr_binary, expr_field_access}
+use compiler.frontend.trace_policy.{frontend_compiler_trace_enabled}
+use compiler.core.ast.{expr_method_call, expr_bool_lit, expr_int_lit}
+use compiler.frontend.core._AstExpr.nodes.{expr_ident, expr_string_lit}
+use compiler.core.ast.{stmt_expr_stmt}
+use compiler.core.ast.{DECL_FN, DECL_EXTERN_FN, DECL_STRUCT, DECL_USE, DECL_EXPORT}
+use compiler.core.ast.{DECL_VAL, DECL_VAR, DECL_ENUM, DECL_LAZY_VAL}
+use compiler.core.ast.{DECL_CE, decl_ce_block}
+use compiler.core.ast.{decl_fn, decl_extern_fn, decl_struct_def}
+use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding, decl_type_alias}
+use compiler.core.ast.{decl_use_import, decl_export_names, decl_enum_def, decl_enum_payload_unnamed_marker, decl_set_lazy}
+use compiler.core.ast.{decl_set_type_params, decl_set_type_param_constraints}
+use compiler.core.ast.{decl_set_hardware, decl_set_clocked_args, decl_set_vhdl_generic_args, decl_set_flatten_struct_output}
+use compiler.core.ast.{decl_impl_block}
+use compiler.frontend.core._Ast.decl_nodes.{decl_impl_block_typed}
+use compiler.core.ast.{decl_set_comptime}
+use compiler.core.ast.{decl_set_visibility_text}
+use compiler.core.ast.{decl_set_gpu_target_text, decl_set_gpu_target_arg_name_text, decl_set_gpu_backends_text, decl_set_rt_hal_flags, decl_set_asm_placement}
+use compiler.core.ast.{decl_set_unroll_factor, decl_set_pipeline_ii, decl_set_memory_banks}
+use compiler.core.ast.{decl_is_gpu_kernel_set_at, decl_is_simd_set_at, decl_is_packed_set_at, decl_derives_set_at}
+use compiler.core.ast.{decl_get_name, decl_get_tag, decl_get_fields, decl_get_field_bits, decl_get_derives, decl_set_derives}
+use compiler.core.ast.{module_set_path}
+use compiler.frontend.core._Ast.module_state.{module_add_decl, module_decl_at, module_decl_count_get}
+use compiler.frontend.core._Ast.decl_nodes.{decl_count}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.frontend.core.lexer.{lex_token_start_get, lex_token_end_get}
+use compiler.frontend.core.lexer.{lex_source_byte_offset, lex_current_token_decl_end_byte}
+use compiler.frontend.core.lexer.{lex_source_char_at, lex_source_len, lex_source_slice}
+use compiler.core.types.{TYPE_I64, TYPE_F64, TYPE_TEXT, TYPE_BOOL, TYPE_VOID}
+use compiler.core.types.{TYPE_OPTION, TYPE_OPTION_I64, TYPE_OPTION_F64, TYPE_OPTION_TEXT, TYPE_OPTION_BOOL}
+use compiler.core.types.{TYPE_RESULT, TYPE_NAMED_BASE, TYPE_DICT, TYPE_FN, TYPE_ANY}
+use compiler.core.types.{int_to_str, type_tag_name, flat_span_new}
+use compiler.core.types.{named_type_register, named_type_update, named_type_find, custom_primitive_register, named_generic_instance_register}
+use compiler.core.types.{newunit_register, unit_decl_register_origin, unit_decl_find, unit_decl_find_in_module, unit_decl_get_current_module, unit_decl_underlying_tag_at, unit_decl_short_symbol_at, unit_decl_last_conflict_error}
+use compiler.core.types.{refinement_type_register}
+use compiler.core.unit_constraint.{unit_constraint_register, unit_constraint_eval, unit_range_predicate, unit_where_bounds, unit_where_bounds_empty, unit_bound_texts_empty}
+use compiler.core.tokens.{TOK_KW_WHERE, TOK_KW_IN, TOK_DOTDOT, TOK_DOTDOT_EQ, TOK_NEWLINE, TOK_EOF, TOK_DEDENT, TOK_INT_LIT, TOK_FLOAT_LIT}
+use compiler.core.types.{primitive_integer_bit_width_from_name, primitive_backing_bits_from_name}
+use compiler.core.types.{custom_primitive_integer_bit_width_by_name, custom_primitive_backing_bits_by_name}
+use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get, parser_has_errors}
+use compiler.core.parser.{parser_advance, parser_expect, parser_error, parser_warn, parser_warn_print_if_needed}
+use compiler.core.parser.{parser_skip_newlines, parser_skip_newlines_and_semicolons}
+use compiler.core.parser.{parser_parse_type, parser_parse_type_with_union}
+use compiler.core.parser.{parser_legacy_let_decl_ahead}
+use compiler.core.tokens.{TOK_KW_AS, TOK_KW_CE, TOK_PIPE, TOK_ASSIGN, tok_kind_name}
+use compiler.core.tokens.{TOK_KW_DYN, TOK_KW_EXTEND}
+use compiler.frontend.core._ParserDecls.extend_decls.{parse_extend_enum_decl, parser_reset_extend_enums}
+use compiler.core.tokens.{TOK_IDENT, TOK_COMMA, TOK_MINUS, TOK_DOT, TOK_STAR, TOK_SLASH}
+use compiler.frontend.core.flat_pool_codec.*
+use compiler.frontend.core.lock_level_parser.{lock_level_parse_attribute, lock_level_is_exception_attribute, lock_level_reject_non_function}
+use compiler.frontend.core.static_lock_level_metadata.{lock_level_metadata_promote}
+
+# Import from sibling split modules
+use compiler.frontend.core.parser_expr.{parse_expr, parse_int_text}
+use compiler.frontend.core.parser_stmts.{parse_block, parse_if_expr, parse_for_expr, parse_while_expr}
+use compiler.frontend.core.parser_stmts.{parse_trailing_colon_block_arg, try_parse_bare_ident_string_call, try_parse_ident_colon_block_call}
+use compiler.core.ast.{EXPR_CALL, EXPR_METHOD_CALL, expr_get_tag}
+use compiler.core.tokens.{TOK_COLON}
+use compiler.core.ast.{macro_fact_def_push}
+
+# Re-export use/export/binding/impl declarations (extracted to parser_decls_use.spl)
+use compiler.frontend.core.parser_use_path.{last_use_was_wildcard}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use compiler.frontend.core.decorator_check.{parser_check_decorator_name, parser_peek_decorated_item}
+
+# Import CLI parser
+use compiler.core.parser_cli.{parse_cli_decl}
+use compiler.frontend.layer_eq_registry.{layer_field_pending_any, layer_field_pending_get}
+use compiler.frontend.effect_registry.{effect_pending_set_budget, effect_pending_set_bounded}
+use compiler.frontend.effect_registry.{effect_pending_budget, effect_pending_bounded_flag, effect_pending_reset}
+use compiler.frontend.aspect_registry.{aspect_pending_set_advice, aspect_pending_set_readonly}
+use compiler.frontend.aspect_registry.{aspect_pending_set_noalloc, aspect_pending_set_bounded_time}
+use compiler.frontend.aspect_registry.{aspect_pending_kind_get, aspect_pending_selector_get}
+use compiler.frontend.aspect_registry.{aspect_pending_mode_get, aspect_pending_readonly_get}
+use compiler.frontend.aspect_registry.{aspect_pending_noalloc_get, aspect_pending_bounded_time_get}
+use compiler.frontend.aspect_registry.{aspect_pending_saw_advice_get, aspect_pending_reset, aspect_registry_record_parser_declaration_v2}
+use compiler.common.rt_profile_policy.{rt_implicit_profile_is_error}
+# ===== Helper Functions =====
+
+fn parser_module_trace_enabled() -> bool:
+    frontend_compiler_trace_enabled()
+
+# Soft-keyword lookahead for `layer NAME` / `layer NAME uses A, B` (M0 of
+# doc/03_plan/compiler/forwarding/zero_cost_layers_c0_c5_staged_implementation_plan_2026-08-07.md).
+# "layer" is NOT a reserved word at the lexer level -- it collides with
+# legitimate identifiers already in this codebase (e.g. `layer: i64` /
+# `layer: LayerDef` struct fields and fn params in src/compiler/85.mdsoc/,
+# same reason the "cli" soft keyword at current_ident_is_cli_decl() is not a
+# lexer token). The module-body dispatcher only treats "layer" as the start
+# of a layer decl when it is immediately followed by whitespace then an
+# identifier-start character (the layer name). Any other shape (`layer:`,
+# `layer =`, `layer.foo`, `layer(`, `layer` alone at EOL) is left as a normal
+# identifier for the generic statement/expression parser.
+fn current_ident_is_layer_decl() -> bool:
+    val pos = lex_skip_inline_ws_after_token()
+    if pos < 0:
+        return false
+    is_ident_start_char(lex_source_char_at(pos))
+
+# Recognize only `aspect NAME:`; preserve ordinary calls/variables named aspect.
+fn current_ident_is_named_aspect_decl() -> bool:
+    var pos = lex_skip_inline_ws_after_token()
+    if pos < 0: return false
+    if not is_ident_start_char(lex_source_char_at(pos)): return false
+    while pos < lex_source_len() and is_ident_char(lex_source_char_at(pos)):
+        pos = pos + 1
+    while pos < lex_source_len() and (lex_source_char_at(pos) == " " or lex_source_char_at(pos) == "\t"):
+        pos = pos + 1
+    pos < lex_source_len() and lex_source_char_at(pos) == ":"
+
+# Soft-keyword lookahead for the `on pc{...} use handler form [priority N]`
+# AOP advice decl. "on" is NOT a reserved word at the lexer level -- it is an
+# extremely common parameter/variable name (boolean toggle) and reserving it
+# globally broke any file using it as an identifier, with a badly-localized
+# error pointing at unrelated AOP pointcut grammar (see
+# doc/08_tracking/bug/aop_on_hard_keyword_blocks_identifier_2026-07-25.md).
+# The module-body dispatcher only treats "on" as the start of an AOP advice
+# decl when the current identifier is exactly "on" AND raw source lookahead
+# finds: whitespace, then the literal identifier "pc" immediately followed by
+# "{". Any other shape (`on:`, `on)`, `on` alone at EOL, `if on:`, ...) is
+# left as a normal identifier for the generic statement/expression parser.
+fn current_ident_is_on_advice_decl() -> bool:
+    val pos = lex_skip_inline_ws_after_token()
+    if pos < 0:
+        return false
+    val source_len = lex_source_len()
+    if pos + 2 >= source_len:
+        return false
+    if lex_source_char_at(pos) != "p":
+        return false
+    if lex_source_char_at(pos + 1) != "c":
+        return false
+    lex_source_char_at(pos + 2) == "{{"
+
+# Parses `layer NAME` and `layer NAME uses A, B, ...` (M0: no body, no
+# fields, no methods -- zero runtime effect). The declared facts are lowered
+# into a `__layer_decl(name, uses_csv)` marker call wrapped in an ordinary
+# val-binding decl, mirroring the `__domain_block` marker trick used by
+# parse_module_domain_block_decl above: module_assembly.spl recognizes the
+# marker by callee name and drops it entirely (di + 1; continue) instead of
+# emitting a real top-level const, so a `layer` decl is fully inert -- no
+# HIR/MIR/codegen output, matching the plan's "zero runtime effect" scope.
+# Wiring the recognized facts into layer_dag_checker.spl's LayerDagRegistry
+# is left for the frontend adapter that checker's own doc comment already
+# calls out as future work, not part of this milestone.
+fn parse_layer_decl(loop_index: i64) -> i64:
+    parser_advance()  # consume 'layer'
+    var layer_name = ""
+    if par_kind_get() != TOK_IDENT:
+        parser_error("expected layer name after 'layer'")
+    else:
+        layer_name = par_text_get()
+        parser_advance()
+    var uses_list: [text] = []
+    if par_kind_get() == TOK_IDENT and par_text_get() == "uses":
+        parser_advance()
+        while true:
+            if par_kind_get() != TOK_IDENT:
+                parser_error("expected layer name in 'uses' list")
+                break
+            uses_list.push(par_text_get())
+            parser_advance()
+            if par_kind_get() == TOK_COMMA:
+                parser_advance()
+                continue
+            break
+    val helper = expr_ident("__layer_decl", 0)
+    var args: [i64] = []
+    args.push(expr_string_lit(layer_name, 0))
+    args.push(expr_string_lit(uses_list.join(","), 0))
+    val marker = expr_call(helper, args, 0)
+    decl_val_binding("_expr_layer_" + int_to_str(loop_index), -1, marker, -1)
+
+# ===== `friend PKG` / `internal_export NAME` module access directives =====
+# Soft keywords (same lookahead as `layer`). Lowered to inert marker decls
+# (`__module_friend` / `__module_internal_export`, comma-joined names) that
+# module_assembly folds into ParserModule.friends / .internal_exports and
+# drops -- no flat-pool shape change. Consumed by HIR member visibility.
+fn parse_module_access_decl(loop_index: i64, helper_name: text) -> i64:
+    val keyword = par_text_get()
+    parser_advance()  # consume the directive keyword
+    var names: [text] = []
+    while true:
+        if par_kind_get() != TOK_IDENT:
+            parser_error("expected name after '" + keyword + "'")
+            break
+        var name = par_text_get()
+        parser_advance()
+        while par_kind_get() == TOK_DOT:
+            parser_advance()
+            if par_kind_get() != TOK_IDENT:
+                parser_error("expected name segment after '.' in '" + keyword + "'")
+                break
+            name = name + "." + par_text_get()
+            parser_advance()
+        names.push(name)
+        if par_kind_get() == TOK_COMMA:
+            parser_advance()
+            continue
+        break
+    var args: [i64] = []
+    args.push(expr_string_lit(names.join(","), 0))
+    val marker = expr_call(expr_ident(helper_name, 0), args, 0)
+    decl_val_binding("_expr_module_access_" + int_to_str(loop_index), -1, marker, -1)
+
+# ===== `macro NAME(params) -> (contract): body` declarations =====
+# "macro" is a soft keyword (an identifier elsewhere). The declaration emits no
+# decl: its facts (name, params, raw contract/body source, nested `n!(` names)
+# go to the macro fact pools in _Ast/decl_nodes.spl, which feed the macro
+# reference cache (plan 2026-10-24 §6). Expansion itself is not done here.
+fn current_ident_is_macro_decl() -> bool:
+    val pos = lex_skip_inline_ws_after_token()
+    if pos < 0:
+        return false
+    is_ident_start_char(lex_source_char_at(pos))
+
+# True when the current identifier token is immediately followed by `!(`.
+fn current_ident_is_macro_invocation() -> bool:
+    val end = lex_token_end_get()
+    if end + 1 >= lex_source_len():
+        return false
+    lex_source_char_at(end) == "!" and lex_source_char_at(end + 1) == "("
+
+fn _macro_join_unique(values: [text]) -> text:
+    var out: [text] = []
+    for v in values:
+        if not out.contains(v):
+            out.push(v)
+    out.join(",")
+
+fn parse_macro_decl(visibility: text):
+    val decl_line = par_line_get()
+    parser_advance()  # consume 'macro'
+    if par_kind_get() != TOK_IDENT:
+        parser_error("expected macro name after 'macro'")
+        return
+    val name = par_text_get()
+    parser_advance()
+    var params: [text] = []
+    if par_kind_get() == 140:
+        var depth = 0
+        var expect_name = true
+        while par_kind_get() != 190:
+            val k = par_kind_get()
+            if k == 140 or k == 144 or k == 142:
+                depth = depth + 1
+                if depth == 1:
+                    expect_name = true
+                    parser_advance()
+                    continue
+            elif k == 141 or k == 145 or k == 143:
+                depth = depth - 1
+                if depth == 0:
+                    parser_advance()
+                    break
+            elif k == TOK_COMMA and depth == 1:
+                expect_name = true
+                parser_advance()
+                continue
+            elif k == TOK_IDENT and depth == 1 and expect_name:
+                params.push(par_text_get())
+            elif depth == 1 and par_text_get() == "const" and params.len() > 0:
+                # `n: Int const` -- a compile-time (CTFE) parameter; recorded as
+                # `n=const` so the macro facts carry the declared CTFE effect.
+                params[params.len() - 1] = params[params.len() - 1] + "=const"
+            expect_name = false
+            parser_advance()
+    var contract = ""
+    if par_kind_get() == 167:
+        parser_advance()
+        if par_kind_get() == 140:
+            val start = lex_token_start_get()
+            var depth = 0
+            var end = start
+            while par_kind_get() != 190:
+                val k = par_kind_get()
+                if k == 140: depth = depth + 1
+                if k == 141:
+                    depth = depth - 1
+                    if depth == 0:
+                        end = lex_token_end_get()
+                        parser_advance()
+                        break
+                parser_advance()
+            contract = lex_source_slice(start, end)
+    if par_kind_get() != TOK_COLON:
+        parser_error("expected ':' after macro '{name}' header")
+        return
+    parser_advance()
+    # Body: the indented block (or the rest of the line). Raw source is kept;
+    # nested invocations are the identifiers directly followed by `!(`.
+    var nested: [text] = []
+    val body_start = lex_token_start_get()
+    var body_end = body_start
+    var depth = 0
+    var seen_indent = false
+    while par_kind_get() != 190:
+        val k = par_kind_get()
+        if k == 180 and not seen_indent and depth == 0:
+            parser_advance()
+            if par_kind_get() != 181:
+                break
+            continue
+        if k == 181:
+            depth = depth + 1
+            seen_indent = true
+        elif k == 182:
+            depth = depth - 1
+            if depth <= 0:
+                parser_advance()
+                break
+        elif k == TOK_IDENT and current_ident_is_macro_invocation():
+            nested.push(par_text_get())
+        if k != 180 and k != 181 and k != 182:
+            body_end = lex_token_end_get()
+        parser_advance()
+    val body = if body_end > body_start: lex_source_slice(body_start, body_end) else: ""
+    macro_fact_def_push(name, params.join(","), contract, body, _macro_join_unique(nested),
+        decl_line, visibility)
+
+# ===== WP-A: `resource` declarations + `@sffi(...)` attribute =====
+# doc/05_design/language/resource/resource_sffi_binding_design_2026-08-06.md §1
+# doc/04_architecture/language/resource/resource_declaration_architecture_2026-08-06.md
+#
+# `resource` is a CONTEXTUAL (soft) keyword, exactly like `layer`/`cli` above:
+# it is NOT a lexer token and NOT a reserved word. 112 identifier uses of
+# `resource` exist in src/ today (`var resource = ""` in 85.mdsoc/security.spl,
+# `resource: text` fields in 85.mdsoc/weaving/join_point_kind.spl, ...),
+# including inside the compiler's own source -- a hard keyword would break the
+# compiler's own rebuild. Recognition is declaration-start position only.
+# `unit Name: T [as suffix]` is recognised contextually: the identifier `unit`
+# followed (after inline whitespace) by an identifier start. `unit` stays a
+# plain identifier everywhere else, including `-> unit` return types, so no
+# keyword is added and the lookahead is one character scan.
+fn current_ident_is_unit_decl() -> bool:
+    val pos = lex_skip_inline_ws_after_token()
+    if pos < 0:
+        return false
+    is_ident_start_char(lex_source_char_at(pos))
+
+fn unit_decl_inner_is_numeric(inner_type: i64) -> bool:
+    val n = type_tag_name(inner_type)
+    if n == "i64" or n == "i32" or n == "i16" or n == "i8":
+        return true
+    if n == "u64" or n == "u32" or n == "u16" or n == "u8":
+        return true
+    if n == "f64" or n == "f32" or n == "Int" or n == "Float":
+        return true
+    false
+
+# Struct decl id produced by the most recent parser_lower_unit_decl call.
+var PARSER_LAST_UNIT_DECL_ID_V1: i64 = -1
+
+# Set by the `pub unit` arm of parse_module_decl_with_visibility so the module
+# dispatcher can bind the visibility observation row (the arm itself returns -1
+# because the unit lowering already added the decl to the module).
+var PARSER_VISIBLE_UNIT_DECL_ID_V1: i64 = -1
+
+# One lowering for `unit`, `newunit`, and numeric `newtype`: a single-field
+# struct (`value`) plus a canonical UnitDecl row. `legacy_origin` is "" for the
+# canonical spelling, else the deprecated keyword that produced the row.
+fn _parser_lower_unit_decl_checked(name: text, inner_type: i64, suffix: text, legacy_origin: text) -> bool:
+    val active_module = unit_decl_get_current_module()
+    val prev_idx = unit_decl_find_in_module(active_module, name)
+    if prev_idx >= 0:
+        if unit_decl_underlying_tag_at(prev_idx) != inner_type or unit_decl_short_symbol_at(prev_idx) != suffix:
+            parser_error("conflicting unit declaration `" + name + "` in module `" + active_module + "`")
+            return false
+    named_type_register(name, ["value"], [inner_type])
+    custom_primitive_register(name, inner_type)
+    # Bind discarded i64 return values and terminate with `()` so MIR/LLVM void
+    # tail lowering does not emit `i64 0` into a void dest (E-BACKEND-LLVM-CONST-TYPE).
+    if legacy_origin == "newunit":
+        val _reg = newunit_register(name, suffix, inner_type)
+    else:
+        val _reg = unit_decl_register_origin(name, "nominal", suffix, inner_type, "", legacy_origin)
+    val unit_conflict = unit_decl_last_conflict_error()
+    if unit_conflict != "":
+        parser_error(unit_conflict)
+        return false
+    val field_names: [text] = ["value"]
+    val field_types: [i64] = [inner_type]
+    val field_defaults: [i64] = [-1]
+    val field_bits: [i64] = [-1]
+    val d = decl_struct_def(name, field_names, field_types, field_defaults, field_bits, 0)
+    module_add_decl(d)
+    PARSER_LAST_UNIT_DECL_ID_V1 = d
+    parser_reset_pending_vhdl_decorators()
+    true
+
+fn parser_lower_unit_decl(name: text, inner_type: i64, suffix: text, legacy_origin: text) -> ():
+    val _ok = _parser_lower_unit_decl_checked(name, inner_type, suffix, legacy_origin)
+    ()
+
+# `unit Speed = Meter / Second`: same struct lowering as a nominal unit, payload
+# type taken from the left operand unit, UnitDecl row role "derived" with the
+# formula ("Meter/Second") in alias_of for the operator matrix.
+fn parser_lower_derived_unit_decl(name: text, lhs: text, formula: text) -> ():
+    val lhs_idx = unit_decl_find(lhs)
+    if lhs_idx < 0:
+        parser_error("derived unit `" + name + "` references undeclared unit `" + lhs + "`")
+        return
+    val inner_type = unit_decl_underlying_tag_at(lhs_idx)
+    if not _parser_lower_unit_decl_checked(name, inner_type, "", ""):
+        return
+    unit_decl_register_origin(name, "derived", "", inner_type, formula, "")
+    val derived_conflict = unit_decl_last_conflict_error()
+    if derived_conflict != "":
+        parser_error(derived_conflict)
+    ()
+
+fn current_ident_is_resource_decl() -> bool:
+    val pos = lex_skip_inline_ws_after_token()
+    if pos < 0:
+        return false
+    is_ident_start_char(lex_source_char_at(pos))
+
+# `@sffi(...)` metadata pending for the NEXT `resource` declaration. Captured
+# by the module-body decorator arm; consumed and RESET by parse_resource_decl.
+# Keys are exactly the design doc §1 schema -- unknown keys are a parse error
+# (fail-closed), never silently ignored.
+var PENDING_SFFI: i64 = 0
+var PENDING_SFFI_KEYS: [text] = []
+var PENDING_SFFI_VALUES: [text] = []
+
+fn parser_reset_pending_sffi() -> ():
+    PENDING_SFFI = 0
+    PENDING_SFFI_KEYS = []
+    PENDING_SFFI_VALUES = []
+
+fn sffi_known_keys() -> [text]:
+    ["prefix", "handle", "invalid", "retain", "release", "sharing", "thread_safe"]
+
+fn parser_sffi_record_key(key: text, value: text):
+    if not sffi_known_keys().contains(key):
+        parser_error("unknown `@sffi` key `" + key + "`; expected one of prefix, handle, invalid, retain, release, sharing, thread_safe")
+        return
+    PENDING_SFFI_KEYS.push(key)
+    PENDING_SFFI_VALUES.push(value)
+
+fn parser_sffi_value_get(key: text) -> text:
+    var i: i64 = 0
+    while i < PENDING_SFFI_KEYS.len():
+        if PENDING_SFFI_KEYS[i] == key:
+            return PENDING_SFFI_VALUES[i]
+        i = i + 1
+    ""
+
+# Reads one `@sffi` argument value token run. Handles the four shapes the
+# schema actually uses: string ("rt_file"), identifier (rt_image_ref, foreign,
+# false), integer (0), and a leading minus for negative sentinels (-1). A
+# minus-int is TWO tokens; treating it as one would silently drop `invalid: -1`.
+fn parse_sffi_arg_value() -> text:
+    var prefix_sign = ""
+    if par_kind_get() == TOK_MINUS:
+        prefix_sign = "-"
+        parser_advance()
+    val k = par_kind_get()
+    if k == 3 or k == 6 or k == 1 or k == 2 or k == 4 or k == 58 or k == 59:
+        val raw = parser_decorator_arg_text(par_text_get())
+        parser_advance()
+        return prefix_sign + raw
+    parser_error("expected a value after `@sffi` key")
+    prefix_sign
+
+# Parses `resource Name` (Grammar A, design §1). The `@sffi(...)` attribute
+# that precedes it has already been captured into PENDING_SFFI_* by the
+# decorator arm of parse_module_body.
+#
+# Scope is WP-A: parse + validate + pre-register the type name. NO lowering,
+# NO drop edges, NO RC, NO borrow enforcement (those are WP-C/E/G). The decl is
+# therefore lowered to an inert `__resource_decl(name, meta_csv)` marker, the
+# same trick `layer` uses -- module_assembly.spl drops it, so a `resource`
+# declaration currently produces zero HIR/MIR/codegen output.
+#
+# Metadata carried on the marker (per design Appendix A, verified 2026-08-07):
+# ownership strategy is selected by per-resource `@sffi` metadata (`sharing:`,
+# presence of `retain:`/`release:`) plus the use-site sigil (R / *R / @R) --
+# NOT by the defining tier. Tier only constrains legality later.
+fn parse_resource_decl(loop_index: i64) -> i64:
+    parser_advance()  # consume soft keyword 'resource'
+    var resource_name = ""
+    if par_kind_get() != TOK_IDENT:
+        parser_error("expected resource name after 'resource'")
+    else:
+        resource_name = par_text_get()
+        parser_advance()
+    if PENDING_SFFI != 1:
+        parser_error("`resource " + resource_name + "` requires an `@sffi(prefix: \"...\")` attribute")
+    elif parser_sffi_value_get("prefix") == "":
+        parser_error("`@sffi` on `resource " + resource_name + "` is missing the required `prefix:` key")
+    # Pre-register the name so `File`, `*File`, `File?` resolve as a type
+    # during parsing (same reason parse_struct_decl/parse_enum_decl do it --
+    # without it, type annotations fall through to TYPE_VOID).
+    if resource_name != "":
+        named_type_register(resource_name, [], [])
+    var meta_parts: [text] = []
+    var i: i64 = 0
+    while i < PENDING_SFFI_KEYS.len():
+        meta_parts.push(PENDING_SFFI_KEYS[i] + "=" + PENDING_SFFI_VALUES[i])
+        i = i + 1
+    parser_reset_pending_sffi()
+    val helper = expr_ident("__resource_decl", 0)
+    var args: [i64] = []
+    args.push(expr_string_lit(resource_name, 0))
+    args.push(expr_string_lit(meta_parts.join(";"), 0))
+    val marker = expr_call(helper, args, 0)
+    decl_val_binding("_expr_resource_" + int_to_str(loop_index), -1, marker, -1)
+
+fn parse_enum_decl() -> i64:
+    val representation_owner = representation_declaration_begin_v1("enum")
+    parser_advance()
+    val enum_name = par_text_get()
+    parser_expect(6)
+
+    # Preserve the canonical generic declaration's names and bound/default rows.
+    val parsed_type_params = parse_type_params_with_trait_bounds()
+    val type_params = parsed_type_params.0
+    val type_param_constraints = parsed_type_params.1
+
+    # Pre-register enum name so type references resolve during parsing (same
+    # reason struct decls do this -- see parse_struct_decl). Without this,
+    # `named_type_find(enum_name)` never finds the enum, so any type-annotation
+    # use of it (e.g. `-> MyEnum`, `x: MyEnum`, a struct/enum field of enum
+    # type) falls through parser_parse_type's identifier branch all the way to
+    # `return TYPE_VOID` -- an enum name silently types as void everywhere.
+    # Most of the time this goes unnoticed because enum match/construct is
+    # dispatched dynamically off the runtime-boxed value, not the static
+    # declared type. But a function whose declared return type resolves to
+    # TYPE_VOID reads as "no `-> T` was written" to decl_get_ret_type's
+    # `ret > 0` check, so the flat-AST bridge's `has_ret` goes false and HIR
+    # lowering picks the untyped-return-inference path
+    # (`infer_untyped_return_type`), which hard-errors with "returns a value
+    # but declares no return type" the moment the body actually returns one --
+    # e.g. `fn make(n: i64) -> MyEnum: return MyEnum.A(n)`.
+    val enum_type_id = named_type_register(enum_name, [], [])
+    representation_declaration_header_v1(representation_owner)
+
+    parser_expect(161)
+    parser_skip_newlines()
+    parser_expect(181)
+
+    var variant_names: [text] = []
+    var variant_discriminants: [i64] = []
+    # EPA1 (bug enum_payload_multi_arity, extends EPC1): flat, in-order
+    # concatenation of every variant's payload field types, plus a parallel
+    # per-variant count so the bridge can slice the flat list back apart.
+    # See decl_enum_def's docstring in _Ast/decl_nodes.spl.
+    var variant_payload_types_flat: [i64] = []
+    var variant_payload_counts: [i64] = []
+    # S1 (hardening plan 15 Phase 4): parallel element-for-element to
+    # variant_payload_types_flat -- see decl_enum_def's docstring.
+    var variant_payload_field_names_flat: [text] = []
+    var variant_payload_defaults_flat: [i64] = []
+    var parse_enum_method_ids: [i64] = []
+    # §2 of doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md:
+    # trailing `complete:` / `dyn:` sections declare the OPEN regions of the
+    # constructor universe. An enum with neither section is closed, which is
+    # why both start false and are only ever set, never cleared.
+    var saw_complete_section = false
+    var saw_dyn_section = false
+
+    while true:
+        parser_skip_newlines()
+        if par_kind_get() == 182:
+            parser_advance()
+            break
+        if par_kind_get() == 190:
+            break
+
+        # Trailing `complete:` / `dyn:` region sections (design §2). `complete`
+        # is a SOFT keyword -- it is an ordinary identifier everywhere else in
+        # this tree -- so it is recognized only as an IDENT whose text is
+        # exactly "complete" and which is immediately followed by `:`. `dyn` is
+        # already a hard keyword (TOK_KW_DYN, `dyn Trait` types), so it is
+        # matched on its token kind. Both sections are EMPTY in an enum body:
+        # they declare that the region is open; the constructors themselves
+        # arrive through `extend <Enum>:` (parse_extend_enum_decl). An indented
+        # block is still consumed rather than left to derail the variant loop.
+        if par_kind_get() == 6 and par_text_get() == "complete" and parser_enum_section_colon_follows():
+            parser_advance()
+            parser_expect(161)
+            parse_enum_open_section_body()
+            saw_complete_section = true
+            continue
+        if par_kind_get() == TOK_KW_DYN and parser_enum_section_colon_follows():
+            parser_advance()
+            parser_expect(161)
+            parse_enum_open_section_body()
+            saw_dyn_section = true
+            continue
+
+        # Skip docstrings in enum body
+        if par_kind_get() == 3:
+            parser_advance()
+            parser_skip_newlines_and_semicolons()
+            continue
+
+        # G10: fn method inside enum body (e.g. MatchResult.is_pass())
+        if par_kind_get() == 20:
+            val em_id = parse_class_body_method(enum_name, false, false)
+            if em_id >= 0:
+                parse_enum_method_ids.push(em_id)
+            continue
+        if par_kind_get() == 30:
+            val esm_id = parse_class_body_method(enum_name, true, false)
+            if esm_id >= 0:
+                parse_enum_method_ids.push(esm_id)
+            continue
+        if par_kind_get() == 34:
+            val emm_id = parse_class_body_method(enum_name, false, true)
+            if emm_id >= 0:
+                parse_enum_method_ids.push(emm_id)
+            continue
+
+        # G41: skip commas between same-line enum variants (e.g. A, B, C, D)
+        if par_kind_get() == 160:
+            parser_advance()
+            continue
+
+        # Skip comments that may appear as idents
+        val vname = par_text_get()
+        if par_kind_get() != 6:
+            # Non-advancing guard: report once, advance, continue so loop does not stall
+            parser_error("expected enum variant name, got " + tok_kind_name(par_kind_get()))
+            parser_advance()
+            parser_skip_newlines_and_semicolons()
+            continue
+        parser_expect(6)
+        # Handle enum variant data: Variant(field: type, ...)
+        # EPA1 (bug enum_payload_multi_arity, extends EPC1): capture EVERY
+        # field's type tag for this variant, in order, into
+        # variant_field_types; the count is recorded below so the flat
+        # cross-variant list stays sliceable.
+        var variant_field_types: [i64] = []
+        # S1 (hardening plan §15 Phase 4): parallel to variant_field_types,
+        # one entry per payload field -- the declared identifier for a NAMED
+        # field, decl_enum_payload_unnamed_marker() for a positional one.
+        var variant_field_names: [text] = []
+        var variant_field_defaults: [i64] = []
+        if par_kind_get() == 140:
+            parser_advance()
+            while true:
+                if par_kind_get() == 141:
+                    break
+                if par_kind_get() == 190:
+                    break
+                # `field_name: type` and bare positional `type` both start on
+                # an identifier and this parser has NO lookahead (par_kind_get
+                # exposes the current token only, see parser.spl), so the two
+                # cannot be told apart before consuming it. Parse a full type
+                # FIRST -- correct as-is for the positional spelling, including
+                # generic ones like `Option<i64>` that a bare advance would
+                # have left half-consumed -- and only reinterpret the consumed
+                # identifier as a FIELD NAME if a `:` turns out to follow.
+                # Before S1 this arm advanced past the identifier and pushed a
+                # type only in the `:` case, so `A(i64, text)` recorded arity
+                # ZERO: positional payload types were dropped outright.
+                if par_kind_get() == 6:
+                    val ident_text = par_text_get()
+                    val first_type = parser_parse_type()
+                    if par_kind_get() == 161:
+                        parser_advance()
+                        val fld_type = parser_parse_type()
+                        variant_field_types.push(fld_type)
+                        variant_field_names.push(ident_text)
+                    else:
+                        variant_field_types.push(first_type)
+                        variant_field_names.push(decl_enum_payload_unnamed_marker())
+                    # Handle optional ? after type
+                    if par_kind_get() == 130:
+                        parser_advance()
+                elif par_kind_get() == 142 or par_kind_get() == 144 or par_kind_get() == 140:
+                    # A positional dict, array, or tuple is one complete payload type.
+                    # Let the type parser consume its own nested delimiters.
+                    val positional_type = parser_parse_type()
+                    variant_field_types.push(positional_type)
+                    variant_field_names.push(decl_enum_payload_unnamed_marker())
+                else:
+                    parser_advance()
+                if variant_field_types.len() > variant_field_defaults.len():
+                    var field_default: i64 = -1
+                    if par_kind_get() == TOK_ASSIGN:
+                        if variant_field_names[variant_field_names.len() - 1] == decl_enum_payload_unnamed_marker():
+                            parser_error("enum payload defaults require a named field")
+                        parser_advance()
+                        field_default = parse_expr()
+                    variant_field_defaults.push(field_default)
+                if par_kind_get() == 160:
+                    parser_advance()
+            parser_expect(141)
+        var discriminant = -1
+        if par_kind_get() == TOK_ASSIGN:
+            parser_advance()
+            discriminant = parse_expr()
+        variant_names.push(vname)
+        variant_discriminants.push(discriminant)
+        variant_payload_counts.push(variant_field_types.len())
+        var vft_i = 0
+        while vft_i < variant_field_types.len():
+            variant_payload_types_flat.push(variant_field_types[vft_i])
+            variant_payload_field_names_flat.push(variant_field_names[vft_i])
+            variant_payload_defaults_flat.push(variant_field_defaults[vft_i])
+            vft_i = vft_i + 1
+        # G42: pipe-separated variants on the same line (e.g. `Escape | F1 | F2`).
+        # Pure separator, no semantic change -- loop back to the top and parse
+        # the next variant name immediately (no newline/dedent between them).
+        # Scoped to this enum-variant-list loop only; does not touch expression
+        # or match-pattern `|` handling elsewhere.
+        if par_kind_get() == TOK_PIPE:
+            parser_advance()
+            continue
+        # G41: skip trailing comma after variant (same-line or end-of-line comma separation)
+        if par_kind_get() == 160:
+            parser_advance()
+            continue
+        parser_skip_newlines_and_semicolons()
+
+    if saw_complete_section or saw_dyn_section:
+        parser_record_enum_open_regions(enum_name, saw_complete_section, saw_dyn_section)
+    val enum_d = decl_enum_def(enum_name, variant_names, variant_discriminants, variant_payload_types_flat, variant_payload_counts, variant_payload_field_names_flat, 0)
+    decl_set_param_defaults(enum_d, variant_payload_defaults_flat)
+    representation_declaration_end_v1(representation_owner, enum_d, enum_name)
+    # `enum Opt<T>:` -- thread the `<T, ...>` names parsed above onto the flat
+    # decl's shared TYPE_PARAMS slot, exactly as parse_struct_decl does for
+    # `struct Box<T>` (fn_struct_decls.spl:1098). Without this the list was
+    # dropped here, so ParserEnum.type_params was always `[]`, HIR never
+    # registered `T` as a SymbolKind.TypeParam, and every payload `T` fell
+    # through lower_type's seed-parity "bare single uppercase letter -> Any"
+    # rule -- erasing the payload type AND making a generic enum partition as
+    # non-generic, so it could never be specialized.
+    # doc/08_tracking/bug/enum_payload_type_param_erased_to_any_in_flat_ast_2026-08-21.md
+    if type_params.len() > 0:
+        decl_set_type_params(enum_d, type_params)
+        decl_set_type_param_constraints(enum_d, type_param_constraints)
+    if parse_enum_method_ids.len() > 0:
+        # This construction site proves the impl is synthetic. Preserve the
+        # enum's ordered binders and applied receiver here; a missing target
+        # tag elsewhere also denotes explicit bare impls and is not evidence
+        # that type arguments may be inferred.
+        var enum_impl_target = -1
+        if type_params.len() > 0:
+            var enum_impl_args: [i64] = []
+            for parameter_name in type_params:
+                val parameter_id = named_type_register(parameter_name, [], [])
+                enum_impl_args.push(TYPE_NAMED_BASE + parameter_id)
+            enum_impl_target = named_generic_instance_register(enum_name, enum_impl_args)
+        val enum_impl = decl_impl_block_typed(enum_name, parse_enum_method_ids, 0, enum_impl_target)
+        if type_params.len() > 0:
+            decl_set_type_params(enum_impl, type_params)
+            decl_set_type_param_constraints(enum_impl, type_param_constraints)
+        module_add_decl(enum_impl)
+    enum_d
+
+# ===== Top-Level Module Parsing =====
+
+# Source observations only. Byte offsets identify the modifier's first byte,
+# or the unmarked declaration-start token. A consumer must bind a row to
+# an actual top-level declaration before assigning scope or access authority.
+# Keeping this separate preserves legacy visibility and member/default APIs.
+var TOP_LEVEL_VISIBILITY_OFFSETS_V1: [i64] = []
+var TOP_LEVEL_VISIBILITY_MODIFIERS_V1: [text] = []
+var TOP_LEVEL_VISIBILITY_DECL_IDS_V1: [i64] = []
+var TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1: text = ""
+var TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1: text = ""
+# Admission is transient, never trusted from a serialized payload.
+var TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1: bool = false
+
+# @allow(primitive_api) core-parser raw i64 arena index/offset or bool validity flag; core frontend has no domain wrappers
+pub fn parser_top_level_visibility_intent_decl_id_v1(index: i64) -> i64:
+    if parser_has_errors() or not TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1: return -1
+    if index < 0 or index >= TOP_LEVEL_VISIBILITY_DECL_IDS_V1.len(): return -1
+    TOP_LEVEL_VISIBILITY_DECL_IDS_V1[index]
+
+pub fn parser_top_level_visibility_source_digest_v1() -> text:
+    if parser_has_errors(): return ""
+    TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1
+
+# @allow(primitive_api) core-parser raw i64 arena index/offset or bool validity flag; core frontend has no domain wrappers
+pub fn parser_top_level_visibility_source_matches_digest_v1(digest: text, path: text) -> bool:
+    TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1 == path and
+        TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1 == digest
+
+pub fn parser_top_level_visibility_begin_source_v1(selected_source: text, path: text) -> ():
+    parser_top_level_visibility_intent_clear_v1()
+    TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1 = sha256_text(selected_source)
+    TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1 = path
+
+pub fn parser_top_level_visibility_intent_clear_v1() -> ():
+    TOP_LEVEL_VISIBILITY_OFFSETS_V1 = []
+    TOP_LEVEL_VISIBILITY_MODIFIERS_V1 = []
+    TOP_LEVEL_VISIBILITY_DECL_IDS_V1 = []
+    TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1 = ""
+    TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1 = ""
+    TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1 = false
+
+# @allow(primitive_api) core-parser raw i64 arena index/offset or bool validity flag; core frontend has no domain wrappers
+pub fn parser_top_level_visibility_intent_count_v1() -> i64:
+    if parser_has_errors(): return 0
+    TOP_LEVEL_VISIBILITY_OFFSETS_V1.len()
+
+# @allow(primitive_api) core-parser raw i64 arena index/offset or bool validity flag; core frontend has no domain wrappers
+pub fn parser_top_level_visibility_intent_offset_v1(index: i64) -> i64:
+    if parser_has_errors(): return -1
+    if index < 0 or index >= TOP_LEVEL_VISIBILITY_OFFSETS_V1.len(): return -1
+    TOP_LEVEL_VISIBILITY_OFFSETS_V1[index]
+
+# @allow(primitive_api) core-parser raw i64 arena index; core frontend has no domain wrappers
+pub fn parser_top_level_visibility_intent_modifier_v1(index: i64) -> text:
+    if parser_has_errors(): return "unknown"
+    if index < 0 or index >= TOP_LEVEL_VISIBILITY_MODIFIERS_V1.len(): return "unknown"
+    TOP_LEVEL_VISIBILITY_MODIFIERS_V1[index]
+
+fn top_level_visibility_intent_rows_valid_v1() -> bool:
+    if TOP_LEVEL_VISIBILITY_OFFSETS_V1.len() != TOP_LEVEL_VISIBILITY_MODIFIERS_V1.len(): return false
+    if TOP_LEVEL_VISIBILITY_OFFSETS_V1.len() != TOP_LEVEL_VISIBILITY_DECL_IDS_V1.len(): return false
+    var previous = -1
+    for offset in TOP_LEVEL_VISIBILITY_OFFSETS_V1:
+        if offset <= previous: return false
+        previous = offset
+    for modifier in TOP_LEVEL_VISIBILITY_MODIFIERS_V1:
+        if not ["omitted", "pri", "public", "peer", "up", "internal", "package"].contains(modifier): return false
+    var seen: Dict<i64, bool> = {}
+    var module_ids: Dict<i64, bool> = {}
+    var module_index = 0
+    while module_index < module_decl_count_get():
+        module_ids[module_decl_at(module_index)] = true
+        module_index = module_index + 1
+    for source_id in TOP_LEVEL_VISIBILITY_DECL_IDS_V1:
+        if source_id < -1 or source_id >= decl_count(): return false
+        if source_id >= 0:
+            if seen.contains_key(source_id) or not module_ids.contains_key(source_id): return false
+            seen[source_id] = true
+    true
+
+# @allow(primitive_api) core-parser raw i64 arena index/offset or bool validity flag; core frontend has no domain wrappers
+pub fn parser_top_level_visibility_intent_bindings_valid_v1() -> bool:
+    TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1 and
+        not parser_has_errors() and top_level_visibility_intent_rows_valid_v1()
+
+# @allow(primitive_api) core-parser raw i64 arena index/offset or bool validity flag; core frontend has no domain wrappers
+pub fn parser_top_level_visibility_admit_restored_bindings_v1() -> bool:
+    TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1 = not parser_has_errors() and top_level_visibility_intent_rows_valid_v1()
+    TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1
+
+fn record_top_level_visibility_intent_v1(source_start: i64, explicit_pri: bool, explicit_pub: bool, parsed: text) -> i64:
+    val token = par_text_get()
+    if not explicit_pri and not explicit_pub and not ["fn", "me", "struct", "class", "enum", "trait", "actor", "extern", "async", "static", "const", "val", "var", "let", "cli", "lazy", "type", "newtype", "newunit", "unit", "resource", "layer", "mod", "macro", "bitfield"].contains(token):
+        return -1
+    val modifier = if explicit_pri: "pri" else: if explicit_pub: parsed else: "omitted"
+    val row = TOP_LEVEL_VISIBILITY_OFFSETS_V1.len()
+    TOP_LEVEL_VISIBILITY_OFFSETS_V1.push(source_start)
+    TOP_LEVEL_VISIBILITY_MODIFIERS_V1.push(modifier)
+    TOP_LEVEL_VISIBILITY_DECL_IDS_V1.push(-1)
+    row
+
+# Called only by the module dispatcher with its explicitly captured row.
+# Nested parsers may register synthetic impls before returning the source node;
+# the generic module_add_decl must never infer which declaration owns a row.
+fn module_add_source_decl_v1(source_id: i64, observation_row: i64) -> ():
+    # `pass(x)` is the pass-with-message statement, so a bare call can never
+    # reach a free function of that name. Members (`T.pass(..)`) are added to
+    # their owner, not through this module-level path, and stay legal.
+    if source_id >= 0 and decl_get_tag(source_id) == DECL_FN and decl_get_name(source_id) == "pass":
+        parser_error("reserved keyword 'pass' cannot be used as a function name")
+    module_add_decl(source_id)
+    module_bind_source_decl_row_v1(source_id, observation_row)
+
+# Binds an observation row to a decl that is ALREADY in the module (the unit
+# lowering adds its own struct decl, so adding it again would duplicate it).
+fn module_bind_source_decl_row_v1(source_id: i64, observation_row: i64) -> ():
+    if observation_row < 0: return
+    if observation_row >= TOP_LEVEL_VISIBILITY_DECL_IDS_V1.len() or
+            source_id < 0 or source_id >= decl_count():
+        parser_error("invalid source declaration visibility binding")
+        return
+    if TOP_LEVEL_VISIBILITY_DECL_IDS_V1[observation_row] != -1:
+        parser_error("duplicate source declaration visibility binding")
+        return
+    TOP_LEVEL_VISIBILITY_DECL_IDS_V1[observation_row] = source_id
+
+fn parse_top_level_visibility() -> text:
+    if par_kind_get() == 29:
+        parser_advance()
+        if par_kind_get() == 140:
+            parser_advance()
+            var modifier_name = ""
+            if par_kind_get() == 6:
+                modifier_name = par_text_get()
+                parser_advance()
+            parser_expect(141)
+            if modifier_name == "peer":
+                return "peer"
+            if modifier_name == "up":
+                return "up"
+            if modifier_name == "friend":
+                return "internal"
+            if modifier_name == "package":
+                return "package"
+            if modifier_name != "" and modifier_name != "public":
+                parser_warn("unknown visibility modifier `pub(" + modifier_name + ")`; using public")
+            return "public"
+        return "public"
+    if par_kind_get() == 6 and par_text_get() == "pri":
+        parser_advance()
+        return "private"
+    "private"
+
+fn finalize_decl_visibility(decl_id: i64, visibility: text) -> i64:
+    decl_set_visibility_text(decl_id, visibility)
+    decl_id
+
+fn parse_mod_decl_with_visibility(visibility: text) -> i64:
+    parser_advance()
+    var mod_last_seg = ""
+    var mod_segment_count = 0
+    while true:
+        var segment = ""
+        if par_kind_get() == 6:
+            segment = par_text_get()
+        else:
+            segment = use_kw_segment_text(par_kind_get())
+        if segment == "":
+            parser_error("expected module name after 'mod'")
+            return -1
+        mod_last_seg = segment
+        mod_segment_count = mod_segment_count + 1
+        parser_advance()
+        if par_kind_get() != 164:
+            break
+        parser_advance()
+    val child = decl_use_import("." + mod_last_seg, [], 0)
+    # Legacy import lowering uses the last segment. It is not an immediate
+    # child authorization for a dotted declaration. Refuse that policy shape.
+    decl_set_manifest_role_v1(child, if mod_segment_count == 1: "child" else: "child-invalid")
+    finalize_decl_visibility(child, visibility)
+
+fn parse_type_alias_decl() -> i64:
+    parser_advance()
+    var ta_name: text = ""
+    if par_kind_get() == 6:
+        ta_name = par_text_get()
+        parser_advance()
+    val ta_parameters = parse_type_params_with_trait_bounds()
+    var ta_type_tag: i64 = 0
+    if parser_expect(TOK_ASSIGN):
+        ta_type_tag = parser_parse_type()
+    var ta_d: i64 = -1
+    if ta_name != "":
+        ta_d = decl_type_alias(ta_name, ta_type_tag, 0)
+        decl_set_type_params(ta_d, ta_parameters.0)
+        decl_set_type_param_constraints(ta_d, ta_parameters.1)
+    # Preserve the existing recovery boundary for unsupported trailing
+    # syntax; generic parameters and the RHS have been consumed.
+    while true:
+        val type_is_nl: bool = par_kind_get() == 180
+        val type_is_ded: bool = par_kind_get() == 182
+        val type_is_eof: bool = par_kind_get() == 190
+        val type_done: bool = type_is_nl or type_is_ded
+        val type_done2: bool = type_done or type_is_eof
+        if type_done2:
+            break
+        parser_advance()
+    ta_d
+
+fn parse_module_decl_with_visibility(loop_index: i64, visibility: text) -> i64:
+    if par_kind_get() == 53:
+        parser_advance()
+        if par_kind_get() == 20:
+            return finalize_decl_visibility(parse_fn_decl(1), visibility)
+        parser_error("expected 'fn' after 'async'")
+        return -1
+    if par_kind_get() == 20:
+        return finalize_decl_visibility(parse_fn_decl(0), visibility)
+    if par_kind_get() == 34:
+        # `pub me name(...)`: a free me fn (mode 2), like the private form below.
+        return finalize_decl_visibility(parse_fn_decl(2), visibility)
+    if par_kind_get() == 25:
+        parser_advance()
+        return finalize_decl_visibility(parse_extern_fn_decl(), visibility)
+    if par_kind_get() == 23:
+        return finalize_decl_visibility(parse_struct_decl(false), visibility)
+    if par_kind_get() == 24:
+        return finalize_decl_visibility(parse_enum_decl(), visibility)
+    if par_kind_get() == 31:
+        return finalize_decl_visibility(parse_struct_decl(true), visibility)
+    if par_kind_get() == 33:
+        return finalize_decl_visibility(parse_struct_or_trait_decl(false, true), visibility)
+    if par_kind_get() == 21:
+        return finalize_decl_visibility(parse_val_decl(), visibility)
+    if par_kind_get() == 194:
+        parser_advance()
+        return finalize_decl_visibility(parse_lazy_val_decl(), visibility)
+    if par_kind_get() == 22:
+        return finalize_decl_visibility(parse_var_decl(), visibility)
+    if par_kind_get() == 188:
+        val decl_start = lex_token_start_get()
+        val decl_line = par_line_get()
+        val decl_col = par_col_get()
+        parser_advance()
+        if par_kind_get() == 20:
+            val cfd = parse_fn_decl(0)
+            decl_set_comptime(cfd)
+            return finalize_decl_visibility(cfd, visibility)
+        val const_name = par_text_get()
+        parser_expect(6)
+        var const_type = 0
+        if par_kind_get() == 161:
+            parser_advance()
+            const_type = parser_parse_type_with_union()
+        parser_expect(100)
+        val const_init = parse_expr()
+        val decl_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
+        return finalize_decl_visibility(decl_val_binding(const_name, const_type, const_init, decl_span), visibility)
+    if par_kind_get() == 27:
+        # `pub use path.{names}` / `pub use path.Sym` — re-export, identical to `export use`
+        if visibility == "public":
+            val pub_use_d = parse_use_decl()
+            return _export_record_reexport_surface(pub_use_d, last_use_was_wildcard())
+        return parse_use_decl()
+    if par_kind_get() == 26:
+        # `pub export ...` — delegate to export-decl parser
+        return parse_export_decl()
+    if par_kind_get() == 6 and par_text_get() == "mod":
+        return parse_mod_decl_with_visibility(visibility)
+    if par_kind_get() == 6 and par_text_get() == "layer" and current_ident_is_layer_decl():
+        return finalize_decl_visibility(parse_layer_decl(loop_index), visibility)
+    if par_kind_get() == 6 and par_text_get() == "resource" and current_ident_is_resource_decl():
+        # WP-A: `pub resource File` -- soft keyword, see current_ident_is_resource_decl().
+        return finalize_decl_visibility(parse_resource_decl(loop_index), visibility)
+    if par_kind_get() == 6 and par_text_get() == "unit" and current_ident_is_unit_decl():
+        # `pub unit FreeBytes: i64 as fbytes` -- the seed accepts a visibility
+        # modifier on a unit declaration. The lowering adds its own struct decl
+        # to the module, so return -1 (no second module_add) after stamping the
+        # visibility on that decl.
+        val unit_decl_id = parse_unit_decl_after_keyword_v1()
+        if unit_decl_id >= 0:
+            decl_set_visibility_text(unit_decl_id, visibility)
+            PARSER_VISIBLE_UNIT_DECL_ID_V1 = unit_decl_id
+        return -1
+    if par_kind_get() == 35:
+        val ta_d = parse_type_alias_decl()
+        if ta_d >= 0:
+            return finalize_decl_visibility(ta_d, visibility)
+        return -1
+    parser_error("expected declaration after visibility modifier")
+    return -1
+
+# unit ByteCount: u64 as Bc -- canonical nominal unit declaration. Called at the
+# `unit` soft keyword. `as suffix` is optional; a suffix-less unit is
+# full-name-only in the registry. Returns the lowered struct decl id (also
+# for a derived unit), or -1 when lowering failed.
+fn parse_unit_decl_after_keyword_v1() -> i64:
+    PARSER_LAST_UNIT_DECL_ID_V1 = -1
+    parser_advance()
+    val u_name = par_text_get()
+    parser_expect(6)
+    if par_kind_get() == TOK_ASSIGN:
+        # unit Speed = Meter / Second -- declared derived unit
+        # (owner decision 4A, 2026-11-16). The formula is recorded as
+        # "A/B" or "A*B" in alias_of with role "derived".
+        parser_advance()
+        val d_lhs = par_text_get()
+        parser_expect(6)
+        var d_op = ""
+        if par_kind_get() == TOK_STAR:
+            d_op = "*"
+        elif par_kind_get() == TOK_SLASH:
+            d_op = "/"
+        else:
+            parser_error("expected `*` or `/` in derived unit declaration `unit " + u_name + " = A / B`")
+        parser_advance()
+        val d_rhs = par_text_get()
+        parser_expect(6)
+        parser_lower_derived_unit_decl(u_name, d_lhs, d_lhs + d_op + d_rhs)
+        return PARSER_LAST_UNIT_DECL_ID_V1
+    parser_expect(161)
+    val u_inner = parser_parse_type()
+    var u_suffix = ""
+    if par_kind_get() == TOK_KW_AS:
+        parser_advance()
+        u_suffix = par_text_get()
+        parser_expect(6)
+    # Constrained unit (owner decision 2026-11-17, keyword `unit` only):
+    #   unit Port: u16 where 1 <= self <= 65535   -- any predicate on `self`
+    #   unit Port: u16 in 1..=65535               -- sugar for the same `where`
+    # Both register ONE predicate (unit_constraint.spl) through the refinement
+    # registry, so there is a single constraint system.
+    var u_pred = ""
+    var u_min = ""
+    var u_max = ""
+    if par_kind_get() == TOK_KW_WHERE:
+        u_pred = parse_unit_where_predicate_text()
+        val u_bounds = unit_where_bounds(u_pred)
+        u_min = u_bounds[0]
+        u_max = u_bounds[1]
+        if unit_where_bounds_empty():
+            parser_error("`unit " + u_name + "` where-predicate is empty: no value satisfies its bounds")
+    elif par_kind_get() == TOK_KW_IN:
+        parser_advance()
+        u_min = parse_unit_range_bound_text()
+        var inclusive = false
+        if par_kind_get() == TOK_DOTDOT_EQ:
+            inclusive = true
+            parser_advance()
+        elif par_kind_get() == TOK_DOTDOT:
+            parser_advance()
+        else:
+            parser_error("expected `..` or `..=` in `unit " + u_name + ": T in lo..hi`")
+        val u_hi = parse_unit_range_bound_text()
+        u_pred = unit_range_predicate(u_min, u_hi, inclusive)
+        # ConstraintError bounds are inclusive texts: `lo..hi` on an integer
+        # bound reports hi-1 as max_text; the predicate itself keeps `<`.
+        u_max = if inclusive or u_hi == "": u_hi else: unit_exclusive_max_text(u_hi)
+        if unit_bound_texts_empty(u_min, u_max):
+            parser_error("`unit " + u_name + "` range is empty: lower bound exceeds upper bound")
+        if u_min == "" and u_hi == "":
+            parser_error("`unit " + u_name + "` range needs at least one bound")
+    parser_lower_unit_decl(u_name, u_inner, u_suffix, "")
+    if u_pred != "":
+        if unit_constraint_eval(u_pred, 0.0) < 0:
+            parser_error("unsupported constraint predicate for unit `" + u_name + "`: `" + u_pred + "` (numbers, self, + - * / %, comparisons, and/or/not)")
+        else:
+            val u_ref = refinement_type_register(u_inner, u_pred)
+            unit_constraint_register(u_name, u_pred, u_ref, u_min, u_max)
+    PARSER_LAST_UNIT_DECL_ID_V1
+
+# `where <predicate>` on a unit declaration: the predicate is the raw source
+# text from after `where` to the end of the line (comment stripped), so any
+# expression shape reaches the evaluator verbatim. Tokens are then skipped to
+# the line end.
+fn parse_unit_where_predicate_text() -> text:
+    val start = lex_token_end_get()
+    var end = start
+    val n = lex_source_len()
+    while end < n:
+        val ch = lex_source_char_at(end)
+        if ch == "\n" or ch == "\r" or ch == "#":
+            break
+        end = end + 1
+    val pred = lex_source_slice(start, end).trim()
+    parser_advance()
+    while par_kind_get() != TOK_NEWLINE and par_kind_get() != TOK_EOF and par_kind_get() != TOK_DEDENT:
+        parser_advance()
+    pred
+
+# One bound of `in lo..hi`: optional `-`, then an int/float literal; "" when
+# the side is open (`..=hi`, `lo..`).
+fn parse_unit_range_bound_text() -> text:
+    var sign = ""
+    if par_kind_get() == TOK_MINUS:
+        sign = "-"
+        parser_advance()
+    if par_kind_get() == TOK_INT_LIT or par_kind_get() == TOK_FLOAT_LIT:
+        val t = par_text_get()
+        parser_advance()
+        return sign + t
+    if sign != "":
+        parser_error("expected a numeric bound after `-` in unit range")
+    ""
+
+fn unit_exclusive_max_text(hi: text) -> text:
+    var i = 0
+    while i < hi.len():
+        val c = hi[i:i+1]
+        if c < "0" or c > "9":
+            return hi + " - 1"
+        i = i + 1
+    int_to_str(int(hi) - 1)
+
+fn parser_decorator_arg_text(raw: text) -> text:
+    if raw.len() >= 2:
+        val first = raw.substring(0, 1)
+        val last = raw.substring(raw.byte_len() - 1, raw.byte_len())
+        if (first == "\"" and last == "\"") or (first == "'" and last == "'"):
+            return raw.substring(1, raw.len() - 1)
+    raw
+
+# Pending VHDL annotations: they stack ahead of the fn decl
+# (each decorator is consumed by its own module-body loop iteration), so the
+# flags must survive until the fn itself is parsed.
+var PENDING_HARDWARE: i64 = 0
+var PENDING_CLOCKED_ARGS: [text] = []
+var PENDING_VHDL_GENERIC_ARGS: [i64] = []
+var PENDING_FLATTEN_STRUCT_OUTPUT: i64 = 0
+
+# Pending `@unsafe(reason: "...", capabilities: [raw_ptr, ffi, mmio])`
+# annotation. Metadata-only capture (no enforcement): attached to the NEXT
+# parsed decl by name into UNSAFE_ANNOTATIONS. Block-level `@unsafe` is NOT
+# captured here (module-decl loop only) — see the gap note in
+# doc/08_tracking/bug/safety_checker_pass_never_invoked_2026-07-27.md.
+use compiler.frontend.core.representation_declarations_v1.{representation_parse_attribute_v1, representation_declaration_begin_v1, representation_declaration_header_v1, representation_declaration_end_v1, representation_reject_pending_v1, representation_parser_promote_transient_owner_v1}
+
+var PENDING_UNSAFE: i64 = 0
+var PENDING_UNSAFE_REASON: text = ""
+var PENDING_UNSAFE_CAPS: [text] = []
+# One entry per annotated decl: "decl_idx|cap1,cap2|reason". Keyed by the
+# flat decl index, not the name, so two classes' same-named `@unsafe` methods
+# cannot collide. The reason is last because it is free text and may itself
+# contain `|`. Reset per module; carried through the parse cache with the
+# other declaration metadata.
+var UNSAFE_ANNOTATIONS: [text] = []
+
+fn parser_unsafe_annotations_get() -> [text]:
+    UNSAFE_ANNOTATIONS
+
+# reason: flat-AST declaration index side-table recorder matching parser_unsafe_annotation_* sibling API
+@allow(primitive_api)
+pub fn parser_record_unsafe_annotation(decl_idx: i64) -> ():
+    if PENDING_UNSAFE == 1 and decl_idx >= 0:
+        UNSAFE_ANNOTATIONS.push("{decl_idx}|" + PENDING_UNSAFE_CAPS.join(",") + "|" + PENDING_UNSAFE_REASON)
+
+fn _unsafe_annotation_entry_for(decl_idx: i64) -> text:
+    val prefix = "{decl_idx}|"
+    for entry in UNSAFE_ANNOTATIONS:
+        if entry.starts_with(prefix):
+            return entry.substring(prefix.byte_len(), entry.byte_len())
+    ""
+
+pub fn parser_unsafe_annotation_present(decl_idx: i64) -> bool:
+    """True when the decl at `decl_idx` carried a declaration-level `@unsafe`."""
+    val prefix = "{decl_idx}|"
+    for entry in UNSAFE_ANNOTATIONS:
+        if entry.starts_with(prefix):
+            return true
+    false
+
+pub fn parser_unsafe_annotation_caps(decl_idx: i64) -> [text]:
+    """Capability names from `@unsafe(capabilities: [...])` on that decl."""
+    val rest = _unsafe_annotation_entry_for(decl_idx)
+    val bar = rest.find("|")
+    val caps_text = if bar >= 0: rest.substring(0, bar) else: rest
+    var caps: [text] = []
+    for cap in caps_text.split(","):
+        if cap != "":
+            caps.push(cap)
+    caps
+
+pub fn parser_unsafe_annotation_reason(decl_idx: i64) -> text:
+    """The `reason:` text from `@unsafe(...)` on that decl ("" when absent)."""
+    val rest = _unsafe_annotation_entry_for(decl_idx)
+    val bar = rest.find("|")
+    if bar < 0:
+        return ""
+    rest.substring(bar + 1, rest.byte_len())
+
+pub fn parser_reset_pending_unsafe() -> ():
+    """Clear the pending `@unsafe` slots after they have been attached.
+
+    The module-decl loop clears these through
+    `parser_reset_pending_vhdl_decorators`, which also resets hardware/VHDL/
+    SFFI state that a class body never sets. Member-position attributes need
+    the narrow reset so one annotated method cannot leak its reason and
+    capabilities onto the next, unannotated one."""
+    PENDING_UNSAFE = 0
+    PENDING_UNSAFE_REASON = ""
+    PENDING_UNSAFE_CAPS = []
+
+pub fn parser_parse_member_attribute() -> bool:
+    """Parse ONE member-position `@name` / `@name(...)` attribute inside a
+    class, struct or trait body. Returns true when one was consumed.
+
+    Member-position decorators were only ever recognised as `@layer_field(...)`;
+    every other spelling fell through to `unexpected token in class body`, so
+    the 310 `@unsafe(reason: ..., capabilities: [...])` methods across
+    src/std/** and src/lib/** could not be parsed by the self-hosted frontend
+    at all (`src/std/nogc_sync_mut/atomic.spl:136` is the first one hit). The
+    module-decl loop in this file already accepts the same spelling on a
+    top-level `fn`; this is the member-position twin of that arm, capturing the
+    same metadata into the same PENDING_UNSAFE_* slots so
+    `parser_record_unsafe_annotation` still sees it.
+
+    Metadata-only, exactly like the top-level arm — no enforcement is added or
+    removed here (see the gap note on PENDING_UNSAFE above).
+
+    Refs: doc/08_tracking/bug/caret_suite_native_build_blocked_stage2_windows_2026-09-03.md (B1)"""
+    if par_kind_get() != 171:
+        return false
+    val representation_start = lex_source_byte_offset(lex_token_start_get())
+    val representation_line = par_line_get()
+    val representation_col = par_col_get()
+    parser_advance()
+    val attr_name = declaration_identifier_text(par_kind_get(), par_text_get())
+    if attr_name == "":
+        parser_error("expected attribute name after `@` in class body")
+        parser_clear_pending_member_attrs_v1()
+        parser_reset_pending_unsafe()
+        return true
+    parser_advance()
+    # Member-position attributes deliberately do NOT run the unknown-decorator
+    # check (core/decorator_check.spl): the warning is scoped to module-level
+    # function decorators (seed parity), and member vocabularies (unsafe/
+    # danger, lock_level, layer_field, AOP attr markers, ...) are owned by
+    # other lanes -- unknown spellings here stay silent preserved metadata.
+    if attr_name == "lock_level" or lock_level_is_exception_attribute(attr_name):
+        lock_level_parse_attribute(attr_name)
+        parser_skip_newlines_and_semicolons()
+        return true
+    if attr_name == "representation_boundary":
+        representation_parse_attribute_v1(representation_start, representation_line, representation_col)
+        parser_skip_newlines_and_semicolons()
+        return true
+    var attr_reason = ""
+    var attr_caps: [text] = []
+    var member_raw_args = ""
+    if par_kind_get() == 140:
+        parser_advance()
+        var depth = 1
+        while depth > 0:
+            val k = par_kind_get()
+            if k == 190:
+                # EOF inside the argument list: stop rather than spin. The
+                # surrounding member loop reports the real structural error.
+                break
+            if attr_name == "requires_ready":
+                if k == 141 and depth == 1:
+                    depth = 0
+                    parser_advance()
+                    continue
+                if k == 140:
+                    depth = depth + 1
+                elif k == 141:
+                    depth = depth - 1
+                member_raw_args = member_raw_args + parser_attr_token_text()
+                parser_advance()
+                continue
+            if k == 140:
+                depth = depth + 1
+                parser_advance()
+                continue
+            if k == 141:
+                depth = depth - 1
+                parser_advance()
+                continue
+            if k == 6 and depth == 1:
+                val arg_name = par_text_get()
+                parser_advance()
+                if par_kind_get() == 161 or par_kind_get() == 100:
+                    parser_advance()
+                    if arg_name == "reason" and par_kind_get() == 3:
+                        attr_reason = parser_decorator_arg_text(par_text_get())
+                        parser_advance()
+                    elif arg_name == "capabilities" and par_kind_get() == 144:
+                        parser_advance()
+                        while par_kind_get() != 145 and par_kind_get() != 190:
+                            if par_kind_get() == 6:
+                                attr_caps.push(par_text_get())
+                            parser_advance()
+                        if par_kind_get() == 145:
+                            parser_advance()
+                continue
+            parser_advance()
+    if attr_name == "unsafe" or attr_name == "danger":
+        PENDING_UNSAFE = 1
+        PENDING_UNSAFE_REASON = attr_reason
+        PENDING_UNSAFE_CAPS = attr_caps
+    elif attr_name == "requires_ready":
+        if member_raw_args == "":
+            PENDING_MEMBER_ATTRS.push(attr_name)
+        else:
+            PENDING_MEMBER_ATTRS.push(attr_name + "(" + member_raw_args + ")")
+    parser_skip_newlines_and_semicolons()
+    true
+
+fn parser_attr_token_text() -> text:
+    """Text of the current token for decorator-argument capture.
+
+    Punctuation is spelled from its kind because par_text_get() is not
+    guaranteed to carry a text for structural tokens."""
+    val k = par_kind_get()
+    if k == 160:
+        return ","
+    if k == 145:
+        return "]"
+    if k == 144:
+        return "["
+    if k == 140:
+        return "("
+    if k == 141:
+        return ")"
+    if k == 161:
+        return ":"
+    if k == 162:
+        return "::"
+    if k == 100:
+        return "="
+    val t = par_text_get()
+    if t == "":
+        return ""
+    t
+
+# Pending decorators for the NEXT declaration, in source order. Each entry is
+# the raw spelling without the leading `@`: "closed" or
+# "evolving(repr:u16,unknown:Unknown)". They STACK (each decorator is its own
+# module-body loop iteration) and are cleared per-declaration by
+# parser_reset_pending_vhdl_decorators, exactly like PENDING_UNSAFE_*.
+var PENDING_DECL_ATTRS: [text] = []
+var PENDING_MEMBER_ATTRS: [text] = []
+# One entry per decorated enum: "enum_name|attr1|attr2". Reset per module.
+# Read by module_assembly.spl so the annotation reaches ParserEnum -> HirEnum
+# (doc/08_tracking/bug/enum_decorators_dropped_before_hir_2026-08-21.md).
+var ENUM_ATTRIBUTES: [text] = []
+
+fn parser_pending_asm_placement() -> text:
+    """Asm-embedding contract (design A.2): the subset of the pending
+    decorator spellings that place or shape a function symbol
+    (`naked`, `section(...)`, `align(n)`, `global`, `noreturn`, `entry`,
+    `interrupt`, `export(C[,name:sym])`, `inline`, `simd`), "|"-joined for
+    decl_set_asm_placement. Everything else in PENDING_DECL_ATTRS keeps its
+    existing rt/gpu/vhdl routing. `export` is here because it fixes the
+    symbol's linkage name: dropped from the flat pool, HirFunction lost
+    `has_export_attr` and the MIR provider naming module-qualified every
+    `@export("C")` function (`os.kernel...cm33_policy_fs_add_file`), so the
+    Cortex-M shim could not link."""
+    if PENDING_DECL_ATTRS.len() == 0:
+        return ""
+    var out: [text] = []
+    for spelling in PENDING_DECL_ATTRS:
+        val paren = spelling.index_of("(")
+        val attr_name = if paren >= 0: spelling[0:paren] else: spelling
+        if attr_name == "naked" or attr_name == "section" or attr_name == "align" or attr_name == "global" or attr_name == "noreturn" or attr_name == "entry" or attr_name == "interrupt" or attr_name == "export" or attr_name == "inline" or attr_name == "simd" or attr_name == "requires_ready" or attr_name == "extern" or attr_name == "target" or attr_name == "must" or attr_name == "prefer" or attr_name == "error_not" or attr_name == "warn_not" or attr_name == "plugin_meta" or attr_name == "metadata" or attr_name == "layout" or attr_name == "sanitize" or attr_name == "no_sanitize" or attr_name == "sklee":
+            # `extern(runtime,rt_x)` / `extern(name:rt_x)`: a body-less fn
+            # carrying a runtime link target is an extern alias (todo 1138).
+            out.push(spelling)
+        elif paren < 0:
+            # Bare marker decorators (`@logged`) reach ParserFunction.attributes
+            # as name-only Attributes so AOP `attr(...)` selectors can see them
+            # (frontend/join_point_attr_registry). Name-only: no argument is
+            # reinterpreted, and every existing consumer matches by name.
+            out.push(spelling)
+    out.join("|")
+
+pub fn parser_pending_member_asm_placement() -> text:
+    if PENDING_MEMBER_ATTRS.len() == 0:
+        return ""
+    PENDING_MEMBER_ATTRS.join("|")
+
+pub fn parser_clear_pending_member_attrs_v1() -> ():
+    PENDING_MEMBER_ATTRS = []
+
+# Trailing decimal run inside a decorator spelling's parentheses, e.g.
+# "unroll(4)" -> 4, "pipeline(ii=3)" -> 3, "memory(banks=2)" -> 2. Returns 0
+# when the spelling carries no digits, so a malformed decorator leaves the
+# slot at its "absent" default rather than inventing a factor.
+fn parser_decorator_trailing_int(spelling: text) -> i64:
+    val digits = "0123456789"
+    var value: i64 = 0
+    var seen = false
+    var i: i64 = 0
+    while i < spelling.byte_len():
+        val d = digits.index_of(spelling.substring(i, i + 1))
+        if d >= 0:
+            value = value * 10 + d
+            seen = true
+        elif seen:
+            break
+        i = i + 1
+    if seen: value else: 0
+
+# W3.2: route the pending `@unroll(n)` / `@pipeline(ii=n)` / `@memory(banks=n)`
+# kernel decorators onto the decl the parser just produced. Until this ran, the
+# three setters were imported (line 25) but never called, so the VHDL kernel
+# backend always saw the zero defaults.
+fn parser_apply_pending_kernel_attrs(decl_idx: i64) -> ():
+    if decl_idx < 0:
+        return
+    for spelling in PENDING_DECL_ATTRS:
+        val paren = spelling.index_of("(")
+        if paren < 0:
+            continue
+        val attr_name = spelling[0:paren]
+        if attr_name == "unroll":
+            decl_set_unroll_factor(decl_idx, parser_decorator_trailing_int(spelling))
+        elif attr_name == "pipeline":
+            decl_set_pipeline_ii(decl_idx, parser_decorator_trailing_int(spelling))
+        elif attr_name == "memory":
+            decl_set_memory_banks(decl_idx, parser_decorator_trailing_int(spelling))
+
+fn parser_record_enum_attributes(enum_name: text) -> ():
+    if PENDING_DECL_ATTRS.len() > 0:
+        ENUM_ATTRIBUTES.push(enum_name + "|" + PENDING_DECL_ATTRS.join("|"))
+
+# Class decorators share the ENUM_ATTRIBUTES pool (so the flat parse-cache
+# blob format is unchanged), keyed "class:<name>|...". "class:" cannot begin
+# an enum name, so the two key spaces never collide.
+fn parser_record_class_attributes(class_name: text) -> ():
+    # "classdecl:<name>|" marks every class (decorated or not) so a no-init
+    # module var of class type can be rejected (owner decision item 14).
+    ENUM_ATTRIBUTES.push("classdecl:" + class_name + "|")
+    if PENDING_DECL_ATTRS.len() > 0:
+        ENUM_ATTRIBUTES.push("class:" + class_name + "|" + PENDING_DECL_ATTRS.join("|"))
+
+pub fn parser_is_class_decl_v1(name: text) -> bool:
+    """True when `name` was declared with `class` earlier in this module."""
+    val key = "classdecl:" + name + "|"
+    for entry in ENUM_ATTRIBUTES:
+        if entry == key:
+            return true
+    false
+
+pub fn parser_class_attributes_for(class_name: text) -> [text]:
+    """Raw decorator spellings recorded for class `class_name` in this module."""
+    parser_enum_attributes_for("class:" + class_name)
+
+fn parser_record_struct_attributes(struct_name: text) -> ():
+    if PENDING_DECL_ATTRS.len() > 0:
+        ENUM_ATTRIBUTES.push("struct:" + struct_name + "|" + PENDING_DECL_ATTRS.join("|"))
+
+pub fn parser_struct_attributes_for(struct_name: text) -> [text]:
+    """Raw decorator spellings recorded for struct `struct_name` in this module."""
+    var has_struct_attr = false
+    for entry in ENUM_ATTRIBUTES:
+        if entry.starts_with("struct:"):
+            has_struct_attr = true
+            break
+    if not has_struct_attr:
+        return []
+    parser_enum_attributes_for("struct:" + struct_name)
+
+pub fn parser_enum_attributes_for(enum_name: text) -> [text]:
+    """Raw decorator spellings recorded for `enum_name` in this module."""
+    var out: [text] = []
+    val prefix = enum_name + "|"
+    for entry in ENUM_ATTRIBUTES:
+        if entry.starts_with(prefix):
+            val rest = entry.substring(prefix.byte_len(), entry.byte_len())
+            for part in rest.split("|"):
+                if part != "":
+                    out = out.push(part)
+    out
+
+# One entry per enum that declared an open region: "enum_name|complete|dyn"
+# where each flag is "1"/"0". Reset per module together with ENUM_ATTRIBUTES.
+# Read by module_assembly.spl so the flags reach ParserEnum -> HirEnum.
+var ENUM_OPEN_REGIONS: [text] = []
+
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+# The bridge copies these into rich declarations, but the public last-parse
+# accessors must also remain valid until the next parser reset.
+pub fn parser_declaration_metadata_promote_transient_owner() -> bool:
+    rt_transient_heap_promote(TOP_LEVEL_VISIBILITY_OFFSETS_V1) and
+        rt_transient_heap_promote(TOP_LEVEL_VISIBILITY_MODIFIERS_V1) and
+        rt_transient_heap_promote(TOP_LEVEL_VISIBILITY_DECL_IDS_V1) and
+        rt_transient_heap_promote(TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1) and
+        rt_transient_heap_promote(TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1) and
+        rt_transient_heap_promote(UNSAFE_ANNOTATIONS) and
+        rt_transient_heap_promote(ENUM_ATTRIBUTES) and
+        rt_transient_heap_promote(ENUM_OPEN_REGIONS) and
+        representation_parser_promote_transient_owner_v1() and
+        lock_level_metadata_promote()
+
+# Transient-scope owner promotion (peer of type_pools_promote_hir_owners and
+# parser_declaration_metadata_promote_transient_owner): the PENDING_* pools
+# are module-private here and read after the per-file transient parse scope
+# ends, so promote their backing allocations before scope teardown.
+
+pub fn parser_pending_pools_promote_transient_owners() -> bool:
+    var promoted = true
+    promoted = rt_transient_heap_promote(PENDING_SFFI_KEYS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_SFFI_VALUES) and promoted
+    promoted = rt_transient_heap_promote(PENDING_CLOCKED_ARGS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_VHDL_GENERIC_ARGS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_UNSAFE_CAPS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_DECL_ATTRS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_MEMBER_ATTRS) and promoted
+    promoted
+
+fn parser_record_enum_open_regions(enum_name: text, complete_open: bool, dyn_open: bool):
+    val c = if complete_open: "1" else: "0"
+    val d = if dyn_open: "1" else: "0"
+    ENUM_OPEN_REGIONS.push(enum_name + "|" + c + "|" + d)
+
+pub fn parser_enum_open_regions_for(enum_name: text) -> (bool, bool):
+    """(complete_open, dyn_open) recorded for `enum_name` in this module."""
+    var complete_open = false
+    var dyn_open = false
+    val prefix = enum_name + "|"
+    for entry in ENUM_OPEN_REGIONS:
+        if entry.starts_with(prefix):
+            val parts = entry.split("|")
+            if parts.len() >= 3:
+                if parts[1] == "1":
+                    complete_open = true
+                if parts[2] == "1":
+                    dyn_open = true
+    (complete_open, dyn_open)
+
+# True when the token AFTER the current one is `:`. Uses raw-source lookahead
+# (the same technique as current_ident_is_layer_decl / _on_advice_decl) because
+# the parser has no general two-token peek: skip inline whitespace after the
+# current token and require the next source char to be ':'.
+fn parser_enum_section_colon_follows() -> bool:
+    var pos = lex_token_end_get()
+    val source_len = lex_source_len()
+    while pos < source_len:
+        val ch = lex_source_char_at(pos)
+        if ch == " " or ch == "\t":
+            pos = pos + 1
+            continue
+        break
+    if pos >= source_len:
+        return false
+    lex_source_char_at(pos) == ":"
+
+# Consumes an OPTIONAL indented block after a `complete:` / `dyn:` header
+# inside an enum body. The design puts constructors in `extend`, not here, so
+# the well-formed shape is an empty section; anything indented is consumed
+# whole (depth-tracked) so it cannot leak into the variant loop and be
+# misreported as "expected enum variant name".
+fn parse_enum_open_section_body() -> ():
+    parser_skip_newlines()
+    if par_kind_get() != 181:
+        return
+    parser_advance()
+    var depth = 1
+    while depth > 0:
+        val k = par_kind_get()
+        if k == 190:
+            return
+        if k == 181:
+            depth = depth + 1
+        elif k == 182:
+            depth = depth - 1
+        parser_advance()
+
+fn parser_reset_pending_vhdl_decorators() -> ():
+    representation_reject_pending_v1()
+    PENDING_DECL_ATTRS = []
+    PENDING_MEMBER_ATTRS = []
+    PENDING_HARDWARE = 0
+    PENDING_CLOCKED_ARGS = []
+    PENDING_VHDL_GENERIC_ARGS = []
+    PENDING_FLATTEN_STRUCT_OUTPUT = 0
+    PENDING_UNSAFE = 0
+    PENDING_UNSAFE_REASON = ""
+    PENDING_UNSAFE_CAPS = []
+    # WP-A: an `@sffi` that never reached a `resource` decl must not leak onto
+    # a later one. The decorator arm itself does NOT call this reset (pending
+    # decorators must survive to the decl they annotate), so clearing here is
+    # per-declaration, matching the other PENDING_* slots.
+    parser_reset_pending_sffi()
+
+# Per-module parser pools reset at the start of every module body: the
+# pending, top-level visibility, unsafe-annotation, enum-attribute and extend
+# families of flat_pending_pools_dump / flat_extend_pools_dump. Whole-owner
+# replacement, so no stale (possibly reclaimed) owner is read afterwards.
+# Also the live parse-session port's reset (parse_session_live_port_v1.spl).
+pub fn parser_module_body_pools_reset_v1() -> ():
+    parser_reset_pending_vhdl_decorators()
+    TOP_LEVEL_VISIBILITY_OFFSETS_V1 = []
+    TOP_LEVEL_VISIBILITY_MODIFIERS_V1 = []
+    TOP_LEVEL_VISIBILITY_DECL_IDS_V1 = []
+    TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1 = false
+    UNSAFE_ANNOTATIONS = []
+    ENUM_ATTRIBUTES = []
+    ENUM_OPEN_REGIONS = []
+    parser_reset_extend_enums()
+
+pub fn parse_module_body() -> ():
+    parser_module_body_pools_reset_v1()
+    var named_aspects: [text] = []
+    var i: i64 = 0 - 1
+    # Forward-progress invariant (defense in depth).
+    #
+    # This loop's ONLY exit is EOF (190). Every arm is expected to consume at
+    # least one token, so the (kind, line, col) triple at the top of the loop
+    # must differ from the previous iteration's. When it does not, the parser is
+    # re-reporting the same error at the same position forever: on 2026-08-09 a
+    # dead Stage-2 lexer handed back `Unknown(0) ''` at 1:1 indefinitely and this
+    # loop produced a 444 MB / 6.3M-line log and 32 GB RSS before being killed
+    # (see doc/08_tracking/bug/stage2_binary_lexer_reads_every_source_as_empty_
+    # infinite_parser_loop_2026-08-09.md). Fail CLOSED with one bounded
+    # diagnostic instead of looping.
+    var pm_prev_kind: i64 = 0 - 1
+    var pm_prev_line: i64 = 0 - 1
+    var pm_prev_col: i64 = 0 - 1
+    while true:
+        i = i + 1
+        parser_skip_newlines_and_semicolons()
+        # Module scope is indentation level 0, so a Dedent (182) arriving here is
+        # always structural residue from a nested block that the statement parser
+        # left unconsumed -- most commonly at EOF, where a file whose last line
+        # sits N>1 levels deep emits N Dedents and only some are absorbed. No
+        # module-level declaration ever starts with a Dedent, so nothing can
+        # consume it and the loop below re-reads the same (kind,line,col) triple,
+        # tripping the forward-progress guard and aborting the whole module.
+        # That regressed 55 compiler modules in Stage 3 self-host with
+        # "parser made no forward progress at this token (Dedent '')" at
+        # <last-line>+1:1. Absorb them here, where they are unambiguously noise.
+        while par_kind_get() == 182:
+            parser_advance()
+            parser_skip_newlines_and_semicolons()
+        if par_kind_get() == 190:
+            lock_level_reject_non_function(190)
+            representation_reject_pending_v1()
+            break
+        val pm_kind = par_kind_get()
+        val pm_line = par_line_get()
+        val pm_col = par_col_get()
+        if pm_kind == pm_prev_kind and pm_line == pm_prev_line and pm_col == pm_prev_col:
+            parser_error("parser made no forward progress at this token (" + tok_kind_name(pm_kind) + " '" + par_text_get() + "'); aborting module parse to avoid an unbounded error loop")
+            break
+        pm_prev_kind = pm_kind
+        pm_prev_line = pm_line
+        pm_prev_col = pm_col
+        if parser_module_trace_enabled():
+            eprint("[parser-module] decl:start i={i} kind={par_kind_get()} text={par_text_get()} line={par_line_get()} col={par_col_get()}")
+        val visibility_source_start = lex_source_byte_offset(lex_token_start_get())
+        val explicit_pri = par_kind_get() == 6 and par_text_get() == "pri"
+        val explicit_pub = par_kind_get() == 29
+        val parsed_visibility = parse_top_level_visibility()
+        val visibility_observation_row = record_top_level_visibility_intent_v1(visibility_source_start, explicit_pri, explicit_pub, parsed_visibility)
+        val representation_target = par_kind_get()
+        if not [20, 34, 23, 24, 25, 31, 53, 30, 171].contains(representation_target):
+            representation_reject_pending_v1()
+        if parsed_visibility != "private" and par_kind_get() == 6 and par_text_get() == "macro" and current_ident_is_macro_decl():
+            parse_macro_decl(parsed_visibility)
+            parser_reset_pending_vhdl_decorators()
+            continue
+        if parsed_visibility != "private":
+            parser_skip_newlines_and_semicolons()
+            lock_level_reject_non_function(par_kind_get())
+            PARSER_VISIBLE_UNIT_DECL_ID_V1 = -1
+            val visible_decl = parse_module_decl_with_visibility(i, parsed_visibility)
+            if visible_decl < 0 and PARSER_VISIBLE_UNIT_DECL_ID_V1 >= 0:
+                module_bind_source_decl_row_v1(PARSER_VISIBLE_UNIT_DECL_ID_V1, visibility_observation_row)
+                PARSER_VISIBLE_UNIT_DECL_ID_V1 = -1
+            if visible_decl >= 0:
+                decl_set_asm_placement(visible_decl, parser_pending_asm_placement())
+                parser_apply_pending_kernel_attrs(visible_decl)
+                if PENDING_HARDWARE == 1:
+                    decl_set_hardware(visible_decl, 1)
+                    decl_set_clocked_args(visible_decl, PENDING_CLOCKED_ARGS)
+                    decl_set_vhdl_generic_args(visible_decl, PENDING_VHDL_GENERIC_ARGS)
+                    decl_set_flatten_struct_output(visible_decl, PENDING_FLATTEN_STRUCT_OUTPUT)
+                parser_record_unsafe_annotation(visible_decl)
+                module_add_source_decl_v1(visible_decl, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+            continue
+        lock_level_reject_non_function(par_kind_get())
+        if par_kind_get() == 182:
+            # Stray dedent at module level -- skip it
+            parser_advance()
+        elif par_kind_get() == TOK_KW_EXTEND:
+            # `extend <Enum>:` completeness extension (design §2). Records its
+            # facts in the extend_decls registry and emits no decl, so nothing
+            # is added to the module here.
+            parse_extend_enum_decl()
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 53:
+            # Async function: async fn name()
+            parser_advance()
+            if par_kind_get() == 20:
+                val d = parse_fn_decl(1)  # 1 = is_async
+                decl_set_asm_placement(d, parser_pending_asm_placement())
+                parser_apply_pending_kernel_attrs(d)
+                parser_record_unsafe_annotation(d)
+                module_add_source_decl_v1(d, visibility_observation_row)
+                parser_reset_pending_vhdl_decorators()
+            else:
+                representation_reject_pending_v1()
+                parser_error("expected 'fn' after 'async'")
+                parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 20:
+            val d = parse_fn_decl(0)  # 0 = not async
+            decl_set_asm_placement(d, parser_pending_asm_placement())
+            parser_apply_pending_kernel_attrs(d)
+            if PENDING_HARDWARE == 1:
+                decl_set_hardware(d, 1)
+                decl_set_clocked_args(d, PENDING_CLOCKED_ARGS)
+                decl_set_vhdl_generic_args(d, PENDING_VHDL_GENERIC_ARGS)
+                decl_set_flatten_struct_output(d, PENDING_FLATTEN_STRUCT_OUTPUT)
+            parser_record_unsafe_annotation(d)
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 34:
+            # Module-level `me name(self: T, ...)` — parsed as a fn with an
+            # explicit receiver param (parity with the Rust parser, which routes
+            # top-level Me to parse_function). Mode 2 marks it `me`, exactly as
+            # a `me` method, so HIR/MIR see is_mutable and bind param 0 by
+            # reference (native_free_me_fn_receiver_write_lost_2026-12-16).
+            val me_d = parse_fn_decl(2)
+            decl_set_asm_placement(me_d, parser_pending_asm_placement())
+            parser_record_unsafe_annotation(me_d)
+            module_add_source_decl_v1(me_d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 30:
+            # Module-level static (canonical parse_static): `static fn` /
+            # `static me` route to the function parser; otherwise
+            # `static [mut] name [: type] = value` becomes a module-level
+            # binding — var when mutable, val otherwise. The pure AST has no
+            # separate static-storage node; the binding form preserves the
+            # name, type, and initializer through every downstream layer.
+            val static_start = lex_token_start_get()
+            val static_line = par_line_get()
+            val static_col = par_col_get()
+            parser_advance()
+            if par_kind_get() == 20 or par_kind_get() == 34:
+                val static_fn_d = parse_fn_decl(if par_kind_get() == 34: 2 else: 0)
+                decl_set_asm_placement(static_fn_d, parser_pending_asm_placement())
+                parser_record_unsafe_annotation(static_fn_d)
+                module_add_source_decl_v1(static_fn_d, visibility_observation_row)
+                parser_reset_pending_vhdl_decorators()
+            else:
+                representation_reject_pending_v1()
+                val static_is_mut = par_kind_get() == 6 and par_text_get() == "mut"
+                lock_level_reject_non_function(-1)
+                if static_is_mut:
+                    parser_advance()
+                val static_name = par_text_get()
+                parser_expect(6)
+                var static_type: i64 = 0
+                if par_kind_get() == TOK_COLON:
+                    parser_advance()
+                    static_type = parser_parse_type_with_union()
+                parser_expect(TOK_ASSIGN)
+                val static_init = parse_expr()
+                val static_span = flat_span_new(static_start, lex_token_start_get(), static_line, static_col)
+                val static_d = if static_is_mut:
+                    decl_var_binding(static_name, static_type, static_init, static_span)
+                else:
+                    decl_val_binding(static_name, static_type, static_init, static_span)
+                module_add_source_decl_v1(static_d, visibility_observation_row)
+                parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 25:
+            parser_advance()
+            val d = parse_extern_fn_decl()
+            decl_set_asm_placement(d, parser_pending_asm_placement())
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 23:
+            val d = parse_struct_decl(false)
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 24:
+            val d = parse_enum_decl()
+            parser_record_enum_attributes(decl_get_name(d))
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 31:
+            # class is treated like struct (fields + methods) but keeps
+            # reference semantics — see decl_set_is_value_type in parse_struct_decl.
+            val d = parse_struct_decl(true)
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 32:
+            val d = parse_impl_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 27:
+            val d = parse_use_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 26:
+            val d = parse_export_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 21:
+            val d = parse_val_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+            module_require_statement_boundary(pm_line)
+        elif par_kind_get() == 194:
+            parser_advance()
+            val d = parse_lazy_val_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+            module_require_statement_boundary(pm_line)
+        elif par_kind_get() == 22:
+            val d = parse_var_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+            module_require_statement_boundary(pm_line)
+        elif par_kind_get() == TOK_IDENT and par_text_get() == "let" and parser_legacy_let_decl_ahead():
+            # Legacy `let [mut]` module-level binding (seed parity: parse_let
+            # lowers to the same mutable global as `var`).
+            val d = parse_var_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+            module_require_statement_boundary(pm_line)
+        elif par_kind_get() == 188:
+            # const fn name(): or const binding: same as val/fn at module level
+            val decl_start = lex_token_start_get()
+            val decl_line = par_line_get()
+            val decl_col = par_col_get()
+            parser_advance()
+            if par_kind_get() == 20:
+                # const fn -- parse as normal function with comptime flag
+                val cfd = parse_fn_decl(0)
+                decl_set_comptime(cfd)
+                decl_set_asm_placement(cfd, parser_pending_asm_placement())
+                parser_record_unsafe_annotation(cfd)
+                module_add_source_decl_v1(cfd, visibility_observation_row)
+                parser_reset_pending_vhdl_decorators()
+            else:
+                val const_name = par_text_get()
+                parser_expect(6)
+                var const_type = 0
+                if par_kind_get() == 161:
+                    parser_advance()
+                    const_type = parser_parse_type_with_union()
+                parser_expect(100)
+                val const_init = parse_expr()
+                val decl_span = flat_span_new(decl_start, lex_token_start_get(), decl_line, decl_col)
+                val cd = decl_val_binding(const_name, const_type, const_init, decl_span)
+                module_add_source_decl_v1(cd, visibility_observation_row)
+                parser_reset_pending_vhdl_decorators()
+                module_require_statement_boundary(pm_line)
+        elif par_kind_get() == 40:
+            val source_start = lex_token_start_get()
+            val source_line = par_line_get()
+            val source_col = par_col_get()
+            val if_expr = parse_if_expr()
+            val source_span = flat_span_new(source_start, lex_token_start_get(), source_line, source_col)
+            # The bridge recognizes parser-owned _expr_ declarations as script
+            # statements when synthesizing main; authored bindings stay values.
+            val d = decl_val_binding("_expr_if_" + int_to_str(i), -1, if_expr, source_span)
+            module_add_decl(d)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 45:
+            val source_start = lex_token_start_get()
+            val source_line = par_line_get()
+            val source_col = par_col_get()
+            val for_expr = parse_for_expr()
+            val source_span = flat_span_new(source_start, lex_token_start_get(), source_line, source_col)
+            val d = decl_val_binding("_expr_for_" + int_to_str(i), -1, for_expr, source_span)
+            module_add_decl(d)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 46:
+            val source_start = lex_token_start_get()
+            val source_line = par_line_get()
+            val source_col = par_col_get()
+            val while_expr = parse_while_expr()
+            val source_span = flat_span_new(source_start, lex_token_start_get(), source_line, source_col)
+            val d = decl_val_binding("_expr_while_" + int_to_str(i), -1, while_expr, source_span)
+            module_add_decl(d)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 28:
+            # import X.{Y, Z} -- treat like use
+            val d = parse_use_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 6 and par_text_get() == "mod":
+            # `mod pkg.member` package-member declaration (260+ uses across
+            # src/lib, e.g. std.common.json's `mod json.types`). Not a lexer
+            # keyword here, so it used to fall through to the expression-
+            # statement path and die as "unresolved name: mod". Lower it as a
+            # SIBLING import (`.member`) — the path after `mod` is rooted at
+            # the declaring file's own package, so the last segment names the
+            # sibling file; the relative-import machinery resolves the rest.
+            val mod_d = parse_mod_decl_with_visibility("private")
+            if mod_d >= 0:
+                module_add_source_decl_v1(mod_d, visibility_observation_row)
+                parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 6 and is_domain_block_kind(par_text_get()) and current_ident_followed_by_lbrace():
+            val block_kind = par_text_get()
+            val d = parse_module_domain_block_decl(i, block_kind)
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+            parser_skip_newlines_and_semicolons()
+        elif par_kind_get() == 33:
+            # trait is parsed like struct (skip body), but must NOT
+            # synthesize a phantom impl block for its own methods (see
+            # parse_struct_or_trait_decl's is_trait doc comment) -- doing
+            # so collides with real `impl Trait for Struct` dispatch.
+            val d = parse_struct_or_trait_decl(false, true)
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 196:
+            # extend TypeName: adds methods to an existing type
+            val d = parse_impl_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 209:
+            val d = parse_bitfield_decl()
+            module_add_source_decl_v1(d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 6 and par_text_get() == "macro" and current_ident_is_macro_decl():
+            parse_macro_decl("private")
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 6 and (par_text_get() == "friend" or par_text_get() == "internal_export") and current_ident_is_layer_decl():
+            val access_helper = if par_text_get() == "friend": "__module_friend" else: "__module_internal_export"
+            val access_d = parse_module_access_decl(i, access_helper)
+            if access_d >= 0:
+                module_add_source_decl_v1(access_d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 6 and par_text_get() == "layer" and current_ident_is_layer_decl():
+            # layer NAME / layer NAME uses A, B ("layer" is a soft keyword,
+            # not reserved, so it never shadows identifiers like
+            # `layer: i64` fields/params; see current_ident_is_layer_decl()).
+            val layer_d = parse_layer_decl(i)
+            if layer_d >= 0:
+                module_add_source_decl_v1(layer_d, visibility_observation_row)
+                parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 6 and par_text_get() == "resource" and current_ident_is_resource_decl():
+            # WP-A: `@sffi(...) resource Name` ("resource" is a soft keyword,
+            # not reserved -- 112 identifier uses of `resource` exist in src/,
+            # including the compiler's own source; see
+            # current_ident_is_resource_decl()).
+            val res_d = parse_resource_decl(i)
+            if res_d >= 0:
+                module_add_source_decl_v1(res_d, visibility_observation_row)
+                parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 6 and par_text_get() == "cli" and current_ident_is_cli_decl():
+            # cli Name: declarative arg parsing block ("cli" is a soft
+            # keyword, not reserved, so it never shadows identifiers like
+            # `fn cli(): ...`; see current_ident_is_cli_decl()).
+            val cli_d = parse_cli_decl()
+            module_add_source_decl_v1(cli_d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 205:
+            # ce NAME: computation expression block at module level
+            parser_advance()
+            val ce_d = parse_ce_decl()
+            module_add_source_decl_v1(ce_d, visibility_observation_row)
+            parser_reset_pending_vhdl_decorators()
+        elif par_kind_get() == 171:
+            # Decorator: @gpu, @gpu_kernel, @simd, @bounds(...), @derive(Eq, Hash, Debug), etc.
+            # Also: @allow(...), @inline, @no_gc, @tag:... and other file-level annotations
+            val representation_start = lex_source_byte_offset(lex_token_start_get())
+            val representation_line = par_line_get()
+            val representation_col = par_col_get()
+            parser_advance()
+            var decorator_name = ""
+            if par_kind_get() == 6:
+                decorator_name = par_text_get()
+                parser_advance()
+            elif par_kind_get() != 190:
+                # Keyword token used as annotation name (e.g. `allow` kind 218, `forbid` kind 217)
+                # Capture its text and consume it so we don't mis-dispatch to AOP parser
+                decorator_name = par_text_get()
+                parser_advance()
+            # Warn (or error under SIMPLE_STRICT_DECORATORS=1) on a spelling no
+            # pass consumes; known names are a no-op. The check gates itself to
+            # stacks whose decorated item is a module-level FUNCTION (seed
+            # parity); enum/struct/val stacks stay silent. See
+            # core/decorator_check.spl.
+            parser_check_decorator_name(decorator_name, parser_peek_decorated_item())
+            if decorator_name == "lock_level" or lock_level_is_exception_attribute(decorator_name):
+                lock_level_parse_attribute(decorator_name)
+                parser_skip_newlines_and_semicolons()
+                continue
+            if decorator_name == "representation_boundary":
+                representation_parse_attribute_v1(representation_start, representation_line, representation_col)
+                parser_skip_newlines_and_semicolons()
+                continue
+            # SPipe helper labels use the compact `@step "label"` spelling.
+            # The label is source metadata; consume it here so the following
+            # declaration remains the next module item.
+            if decorator_name == "step" and par_kind_get() == 3:
+                parser_advance()
+            # Parse parenthesized arguments, collecting ident names for @derive
+            var derive_traits: [text] = []
+            var gpu_target_arg = ""
+            var gpu_target_arg_name = ""
+            var gpu_backends_arg = ""
+            # M1 (doc/03_plan/compiler/forwarding/
+            # zero_cost_layers_c0_c5_staged_implementation_plan_2026-08-07.md):
+            # `@layer(NAME)` module tag. Reuses this same generic decorator
+            # dispatch (not the disjoint tree-based AttributeParser in
+            # parser_extensions.spl, whose only caller is the LSP/outline
+            # path and which never sees the flat-arena token stream this
+            # function reads via par_kind_get()/par_text_get()) -- a single
+            # ident arg, same shape as @derive's trait-name collection above.
+            var layer_tag_names: [text] = []
+            # C4 `@copy_budget(N)` payload, raw decimal text ("" = absent).
+            var effect_budget_arg = ""
+            # Raw argument spelling, rebuilt from the token texts this loop
+            # walks (no whitespace: "repr:u16,unknown:Unknown"). Generic
+            # decorators such as @evolving take the one-token-per-iteration
+            # fallback arms below, so appending at the top of the body sees
+            # every argument token.
+            var attr_raw_args = ""
+            if par_kind_get() == 140:
+                parser_advance()
+                while true:
+                    val dec_end1: bool = par_kind_get() == 141
+                    val dec_end2: bool = par_kind_get() == 190
+                    if dec_end1 or dec_end2:
+                        break
+                    attr_raw_args = attr_raw_args + parser_attr_token_text()
+                    if decorator_name == "layer" or decorator_name == "layer_eq" or decorator_name == "advice":
+                        # All take bare ident args: `@layer(NAME)` (M1
+                        # module tag), `@layer_eq(TargetType)` (C1 view-type
+                        # equivalence claim) and `@advice(KIND, SELECTOR[,
+                        # MODE])` (C3 logical join point -- two or three idents;
+                        # the non-ident branch below consumes the separating
+                        # commas). Sharing this collection arm is deliberate --
+                        # a second, divergent ident-arg parser is exactly the
+                        # drift the C0/C1 plan warns about.
+                        if par_kind_get() == 6:
+                            layer_tag_names.push(par_text_get())
+                            parser_advance()
+                        else:
+                            parser_advance()
+                    elif decorator_name == "copy_budget":
+                        # C4 `@copy_budget(N)`: a single integer-literal arg.
+                        # Token kinds 1/2 are the int-literal kinds the rest of
+                        # this parser already uses (see `@bits(N)` in
+                        # fn_struct_decls.spl). The RAW TEXT is captured here
+                        # and decoded by effect_registry.effect_parse_budget --
+                        # keeping one decoder means a malformed payload cannot
+                        # decode two different ways in two places.
+                        if par_kind_get() == 1 or par_kind_get() == 2:
+                            effect_budget_arg = par_text_get()
+                            parser_advance()
+                        else:
+                            parser_advance()
+                    elif decorator_name == "derive":
+                        if par_kind_get() == 6:
+                            derive_traits.push(par_text_get())
+                            parser_advance()
+                            if par_kind_get() == 160:
+                                parser_advance()
+                        else:
+                            parser_advance()
+                    elif decorator_name == "gpu" or decorator_name == "gpu_kernel":
+                        if par_kind_get() == 6:
+                            val arg_name = par_text_get()
+                            parser_advance()
+                            if par_kind_get() == 161 or par_kind_get() == 100:
+                                parser_advance()
+                                val arg_value = parser_decorator_arg_text(par_text_get())
+                                if par_kind_get() == 3 or par_kind_get() == 6:
+                                    if arg_name == "target" or arg_name == "backend":
+                                        gpu_target_arg = arg_value
+                                        gpu_target_arg_name = arg_name
+                                    elif arg_name == "backends":
+                                        gpu_backends_arg = arg_value
+                                    parser_advance()
+                            elif gpu_target_arg == "":
+                                gpu_target_arg = parser_decorator_arg_text(arg_name)
+                        elif par_kind_get() == 3:
+                            if gpu_target_arg == "":
+                                gpu_target_arg = parser_decorator_arg_text(par_text_get())
+                            parser_advance()
+                        else:
+                            parser_advance()
+                        if par_kind_get() == 160:
+                            parser_advance()
+                    elif decorator_name == "clocked":
+                        if par_kind_get() == 6:
+                            PENDING_CLOCKED_ARGS.push(par_text_get())
+                        parser_advance()
+                        if par_kind_get() == 160:
+                            parser_advance()
+                    elif decorator_name == "generic":
+                        PENDING_VHDL_GENERIC_ARGS.push(parse_expr())
+                        if par_kind_get() == 160:
+                            parser_advance()
+                    elif decorator_name == "sffi":
+                        # WP-A: @sffi(prefix: "rt_file", invalid: -1, ...)
+                        # Keyed args only; unknown keys are a hard parse error
+                        # (design §1 schema is closed, fail-closed by design).
+                        if par_kind_get() == 6:
+                            val s_key = par_text_get()
+                            parser_advance()
+                            if par_kind_get() == 161 or par_kind_get() == 100:
+                                parser_advance()
+                                parser_sffi_record_key(s_key, parse_sffi_arg_value())
+                            else:
+                                parser_error("`@sffi` arguments must be `key: value` pairs; got bare `" + s_key + "`")
+                        elif par_kind_get() == 160:
+                            parser_advance()
+                        else:
+                            parser_error("`@sffi` arguments must be `key: value` pairs")
+                            parser_advance()
+                        if par_kind_get() == 160:
+                            parser_advance()
+                    elif decorator_name == "unsafe":
+                        # @unsafe(reason: "...", capabilities: [raw_ptr, ffi, mmio])
+                        # Metadata-only capture; unknown arg forms are skipped.
+                        if par_kind_get() == 6:
+                            val u_arg_name = par_text_get()
+                            parser_advance()
+                            if par_kind_get() == 161 or par_kind_get() == 100:
+                                parser_advance()
+                                if u_arg_name == "reason":
+                                    if par_kind_get() == 3:
+                                        PENDING_UNSAFE_REASON = parser_decorator_arg_text(par_text_get())
+                                        parser_advance()
+                                elif u_arg_name == "capabilities":
+                                    if par_kind_get() == 144:
+                                        parser_advance()
+                                        while true:
+                                            if par_kind_get() == 145 or par_kind_get() == 190:
+                                                break
+                                            if par_kind_get() == 6:
+                                                PENDING_UNSAFE_CAPS.push(par_text_get())
+                                            parser_advance()
+                                        if par_kind_get() == 145:
+                                            parser_advance()
+                        elif par_kind_get() == 160:
+                            parser_advance()
+                        else:
+                            parser_advance()
+                    else:
+                        parser_advance()
+                parser_expect(141)
+            parser_skip_newlines_and_semicolons()
+            if decorator_name != "":
+                if attr_raw_args == "":
+                    PENDING_DECL_ATTRS.push(decorator_name)
+                else:
+                    PENDING_DECL_ATTRS.push(decorator_name + "(" + attr_raw_args + ")")
+            if decorator_name == "hardware":
+                PENDING_HARDWARE = 1
+            elif decorator_name == "sffi":
+                # Args already collected into PENDING_SFFI_* above; mark the
+                # attribute present so the NEXT `resource` decl consumes it.
+                PENDING_SFFI = 1
+            elif decorator_name == "clocked":
+                # Args already collected into PENDING_CLOCKED_ARGS above.
+                pass_dn
+            elif decorator_name == "generic":
+                # Args already collected into PENDING_VHDL_GENERIC_ARGS above.
+                pass_dn
+            elif decorator_name == "flatten_struct_output":
+                PENDING_FLATTEN_STRUCT_OUTPUT = 1
+            elif decorator_name == "no_gc" and attr_raw_args == "strict":
+                # `@no_gc(strict)`: opt-in no-GC ownership-sigil mode for the
+                # whole module (doc/05_design/language/misc/memory.md). Same
+                # inert-marker trick as `@layer(NAME)` below: module_assembly
+                # records it in the resource_registry strict-module set and
+                # drops the marker. Plain `@no_gc` stays an ignored annotation.
+                var nogc_marker_args: [i64] = []
+                val nogc_marker = expr_call(expr_ident("__module_nogc_strict", 0), nogc_marker_args, 0)
+                module_add_decl(decl_val_binding("_expr_nogc_strict_" + int_to_str(i), -1, nogc_marker, -1))
+                parser_reset_pending_vhdl_decorators()
+            elif decorator_name == "required_init" and (attr_raw_args == "error" or attr_raw_args == "warning"):
+                # `@required_init(error|warning)`: per-module opt-in to the
+                # required-field verifier. Same inert-marker trick as
+                # `@no_gc(strict)` above; module_assembly records the mode and
+                # drops the marker.
+                var required_init_marker_args: [i64] = []
+                val required_init_marker = expr_call(expr_ident("__module_required_init_" + attr_raw_args, 0), required_init_marker_args, 0)
+                module_add_decl(decl_val_binding("_expr_required_init_" + int_to_str(i), -1, required_init_marker, -1))
+                parser_reset_pending_vhdl_decorators()
+            elif decorator_name == "layer":
+                # `@layer(NAME)` module tag (M1). Unlike @gpu/@derive/etc,
+                # this attribute does not decorate the *next* declaration --
+                # it tags the whole module -- so it is lowered to its own
+                # inert marker decl right here (mirrors parse_layer_decl's
+                # `__layer_decl` marker trick) instead of setting a PENDING_*
+                # flag consumed by the following decl. module_assembly.spl
+                # recognizes `__module_layer_tag(name)` by callee name, feeds
+                # it into the per-module tagged_layer fact, validates it
+                # against the same LayerDagRegistry the `layer NAME` decls
+                # populate, and drops the marker (zero HIR/MIR/codegen
+                # output, same as `__layer_decl`).
+                if layer_tag_names.len() > 0:
+                    val tag_helper = expr_ident("__module_layer_tag", 0)
+                    var tag_args: [i64] = []
+                    tag_args.push(expr_string_lit(layer_tag_names[0], 0))
+                    val tag_marker = expr_call(tag_helper, tag_args, 0)
+                    val tag_decl = decl_val_binding("_expr_layer_tag_" + int_to_str(i), -1, tag_marker, -1)
+                    module_add_decl(tag_decl)
+                else:
+                    parser_error("expected layer name in '@layer(NAME)'")
+                parser_reset_pending_vhdl_decorators()
+            elif decorator_name == "layer_eq":
+                # C1 `@layer_eq(Target) struct View:` (doc/03_plan/compiler/
+                # forwarding/
+                # zero_cost_layers_c0_c5_staged_implementation_plan_2026-08-07.md;
+                # obligations in doc/05_design/language/forwarding/
+                # layer_forwarding_and_layer_eq_types.md §3).
+                #
+                # Structurally identical to the @packed / @derive arms: parse
+                # the decorated struct/class normally and emit it, then lower
+                # the CLAIM into the same inert `__..._decl(...)` marker trick
+                # `@layer(NAME)`/`layer NAME` already use, so module_assembly
+                # can record it and drop the marker (zero HIR/MIR/codegen
+                # output for the attribute itself). The struct itself is a
+                # completely ordinary decl -- `@layer_eq` adds a proof
+                # obligation, never a representation change.
+                val leq_is_class: bool = par_kind_get() == 31
+                val leq_is_struct: bool = par_kind_get() == 23
+                if leq_is_class or leq_is_struct:
+                    if layer_tag_names.len() == 0:
+                        parser_error("expected target type name in '@layer_eq(TYPE)'")
+                    val leq_d = parse_struct_decl(leq_is_class)
+                    module_add_decl(leq_d)
+                    if layer_tag_names.len() > 0:
+                        # Rename slots published by parse_struct_decl above,
+                        # parallel to the view's real field order. Encoded as
+                        # "" when the struct carried no @layer_field tag at all
+                        # so the marker payload stays honest (see
+                        # layer_eq_registry.spl).
+                        var leq_renames_csv = ""
+                        if layer_field_pending_any():
+                            leq_renames_csv = layer_field_pending_get().join(",")
+                        val leq_helper = expr_ident("__layer_eq_decl", 0)
+                        var leq_args: [i64] = []
+                        leq_args.push(expr_string_lit(decl_get_name(leq_d), 0))
+                        leq_args.push(expr_string_lit(layer_tag_names[0], 0))
+                        leq_args.push(expr_string_lit(leq_renames_csv, 0))
+                        val leq_marker = expr_call(leq_helper, leq_args, 0)
+                        val leq_decl = decl_val_binding("_expr_layer_eq_" + int_to_str(i), -1, leq_marker, -1)
+                        module_add_decl(leq_decl)
+                    parser_reset_pending_vhdl_decorators()
+                else:
+                    parser_error("`@layer_eq(TYPE)` must decorate a struct or class declaration")
+            elif decorator_name == "copy_budget" or decorator_name == "bounded_loop":
+                # C4 `@copy_budget(N)` / `@bounded_loop` on a function
+                # (doc/03_plan/compiler/forwarding/
+                # zero_cost_layers_c0_c5_staged_implementation_plan_2026-08-07.md;
+                # closes §3 line 203 of the render-perf plan).
+                #
+                # Structurally identical to the `@layer_eq` arm directly above:
+                # parse the decorated fn normally and emit it, then lower the
+                # CONTRACT into the same inert `__..._decl(...)` marker
+                # `@layer(NAME)` / `@layer_eq(TYPE)` already use, so
+                # module_assembly can record it in effect_registry and DROP the
+                # marker (zero HIR/MIR/codegen output for the attribute
+                # itself). The fn is a completely ordinary decl -- these
+                # attributes add a proof obligation, never a behaviour change.
+                #
+                # The two attributes STACK, and `parse_module_body` consumes
+                # one `@` per iteration, so the first one parked its fact in
+                # effect_pending_* and this iteration merges into it.
+                if decorator_name == "copy_budget":
+                    effect_pending_set_budget(effect_budget_arg)
+                else:
+                    effect_pending_set_bounded()
+                val eff_is_fn: bool = par_kind_get() == 20 or par_kind_get() == 34
+                if eff_is_fn:
+                    val eff_d = parse_fn_decl(if par_kind_get() == 34: 2 else: 0)
+                    decl_set_asm_placement(eff_d, parser_pending_asm_placement())
+                    parser_record_unsafe_annotation(eff_d)
+                    module_add_decl(eff_d)
+                    val eff_helper = expr_ident("__effect_decl", 0)
+                    var eff_args: [i64] = []
+                    eff_args.push(expr_string_lit(decl_get_name(eff_d), 0))
+                    eff_args.push(expr_string_lit(effect_pending_budget(), 0))
+                    var eff_bounded_text = "0"
+                    if effect_pending_bounded_flag():
+                        eff_bounded_text = "1"
+                    eff_args.push(expr_string_lit(eff_bounded_text, 0))
+                    val eff_marker = expr_call(eff_helper, eff_args, 0)
+                    val eff_decl = decl_val_binding("_expr_effect_" + int_to_str(i), -1, eff_marker, -1)
+                    module_add_decl(eff_decl)
+                    effect_pending_reset()
+                    parser_reset_pending_vhdl_decorators()
+                elif par_kind_get() == 171:
+                    # Another decorator follows: keep the pending fact alive so
+                    # the stacked spelling above records BOTH contracts on one
+                    # function.
+                    pass_dn
+                else:
+                    # Rejecting is deliberate and is the anti-fail-open move:
+                    # silently dropping a misplaced effect contract is exactly
+                    # how C4 would go back to being "annotated but unchecked".
+                    effect_pending_reset()
+                    parser_error("`@copy_budget(N)` / `@bounded_loop` must decorate a function declaration")
+            elif decorator_name == "rt":
+                # Compiler-recognized RT declaration. `@rt` is the staged
+                # legacy spelling; `@rt(critical)` is explicit. The inert
+                # marker is consumed before HIR and therefore has zero runtime
+                # representation.
+                val rt_is_fn: bool = par_kind_get() == 20 or par_kind_get() == 34
+                if rt_is_fn:
+                    val rt_parts = attr_raw_args.split(",")
+                    val is_hal_tag = rt_parts.len() > 0 and rt_parts[0] == "hal"
+                    if attr_raw_args == "":
+                        if rt_implicit_profile_is_error():
+                            parser_error("E-RT-PROFILE-001: implicit @rt defaults to critical; write @rt(critical)")
+                        else:
+                            parser_warn("W-RT-PROFILE-001: implicit @rt defaults to critical; write @rt(critical)")
+                    val rt_d = parse_fn_decl(if par_kind_get() == 34: 2 else: 0)
+                    decl_set_asm_placement(rt_d, parser_pending_asm_placement())
+                    parser_record_unsafe_annotation(rt_d)
+                    if is_hal_tag:
+                        var rt_hal_flags = 1
+                        var rt_hal_index = 1
+                        while rt_hal_index < rt_parts.len():
+                            val rt_provider = rt_parts[rt_hal_index].lower()
+                            if rt_provider == "c":
+                                rt_hal_flags = rt_hal_flags | 2
+                            elif rt_provider == "rust":
+                                rt_hal_flags = rt_hal_flags | 4
+                            elif rt_provider != "pure" and rt_provider != "pure-simple":
+                                rt_hal_flags = rt_hal_flags | 8
+                            rt_hal_index = rt_hal_index + 1
+                        decl_set_rt_hal_flags(rt_d, rt_hal_flags)
+                    module_add_decl(rt_d)
+                    # HAL declarations are RT declarations too. Register them
+                    # as explicit critical so transitive RT/noalloc validation
+                    # cannot be bypassed by selecting the HAL profile.
+                    val rt_helper = expr_ident("__rt_criticality_decl", 0)
+                    var rt_args: [i64] = []
+                    rt_args.push(expr_string_lit(decl_get_name(rt_d), 0))
+                    rt_args.push(expr_string_lit(if is_hal_tag: "critical" else: attr_raw_args, 0))
+                    val rt_marker = expr_call(rt_helper, rt_args, 0)
+                    module_add_decl(decl_val_binding("_expr_rt_criticality_" + int_to_str(i), -1, rt_marker, -1))
+                    parser_reset_pending_vhdl_decorators()
+                else:
+                    parser_error("`@rt` must decorate a function declaration")
+            elif decorator_name == "advice" or decorator_name == "readonly" or decorator_name == "noalloc" or decorator_name == "bounded_time":
+                # C3 `@advice(KIND, SELECTOR[, MODE])` + the three advice
+                # obligations `@readonly` / `@noalloc` / `@bounded_time`
+                # (doc/03_plan/ui/perf/
+                # render_perf_redesign_plan_2026-08-06.md §3, "C3 - logical AOP
+                # join points"; milestone M5 of the C0-C5 staged plan).
+                #
+                # Structurally identical to the `@copy_budget` / `@bounded_loop`
+                # arm directly above -- same stacking discipline, same inert
+                # `__..._decl(...)` marker, same "attributes add a proof
+                # obligation, never a behaviour change" rule. The advice fn is
+                # a completely ordinary function.
+                #
+                # No kind/mode validation here on purpose: 10.frontend records
+                # the raw spelling and `35.semantics/aspect_validation.spl`
+                # owns every verdict. Validating in two places is how a typo
+                # ends up accepted by one and rejected by the other.
+                if decorator_name == "advice":
+                    var adv_kind = ""
+                    var adv_selector = ""
+                    var adv_mode = ""
+                    if layer_tag_names.len() > 0:
+                        adv_kind = layer_tag_names[0]
+                    if layer_tag_names.len() > 1:
+                        adv_selector = layer_tag_names[1]
+                    if layer_tag_names.len() > 2:
+                        adv_mode = layer_tag_names[2]
+                    aspect_pending_set_advice(adv_kind, adv_selector, adv_mode)
+                elif decorator_name == "readonly":
+                    aspect_pending_set_readonly()
+                elif decorator_name == "noalloc":
+                    aspect_pending_set_noalloc()
+                else:
+                    aspect_pending_set_bounded_time()
+                val adv_is_fn: bool = par_kind_get() == 20 or par_kind_get() == 34
+                if adv_is_fn:
+                    val adv_d = parse_fn_decl(if par_kind_get() == 34: 2 else: 0)
+                    decl_set_asm_placement(adv_d, parser_pending_asm_placement())
+                    parser_record_unsafe_annotation(adv_d)
+                    module_add_decl(adv_d)
+                    # A BARE `@readonly` with no `@advice` above it is not an
+                    # advice declaration at all -- recording one would invent a
+                    # pointcut the author never wrote, and the validator would
+                    # then reject a perfectly ordinary function.
+                    if aspect_pending_saw_advice_get():
+                        aspect_registry_record_parser_declaration_v2(decl_get_name(adv_d),
+                            aspect_pending_kind_get(), aspect_pending_selector_get(), aspect_pending_mode_get(),
+                            aspect_pending_readonly_get(), aspect_pending_noalloc_get(), aspect_pending_bounded_time_get())
+                        val adv_helper = expr_ident("__advice_decl", 0)
+                        var adv_args: [i64] = []
+                        adv_args.push(expr_string_lit(decl_get_name(adv_d), 0))
+                        adv_args.push(expr_string_lit(aspect_pending_kind_get(), 0))
+                        adv_args.push(expr_string_lit(aspect_pending_selector_get(), 0))
+                        adv_args.push(expr_string_lit(aspect_pending_mode_get(), 0))
+                        # Three obligation flags in the plan's own order,
+                        # packed as one "111"-style payload so the marker keeps
+                        # a fixed arity.
+                        var adv_flags = ""
+                        if aspect_pending_readonly_get():
+                            adv_flags = adv_flags + "1"
+                        else:
+                            adv_flags = adv_flags + "0"
+                        if aspect_pending_noalloc_get():
+                            adv_flags = adv_flags + "1"
+                        else:
+                            adv_flags = adv_flags + "0"
+                        if aspect_pending_bounded_time_get():
+                            adv_flags = adv_flags + "1"
+                        else:
+                            adv_flags = adv_flags + "0"
+                        adv_args.push(expr_string_lit(adv_flags, 0))
+                        val adv_marker = expr_call(adv_helper, adv_args, 0)
+                        val adv_decl = decl_val_binding("_expr_advice_" + int_to_str(i), -1, adv_marker, -1)
+                        module_add_decl(adv_decl)
+                    aspect_pending_reset()
+                    parser_reset_pending_vhdl_decorators()
+                elif par_kind_get() == 171:
+                    # Another decorator follows: keep the pending facts alive so
+                    # the stacked spelling records the pointcut AND all three
+                    # obligations on one function.
+                    pass_dn
+                else:
+                    # Rejecting is deliberate and is the anti-fail-open move:
+                    # silently dropping a misplaced advice declaration is
+                    # exactly how C3 would go back to being "annotated but
+                    # unchecked".
+                    aspect_pending_reset()
+                    parser_error("`@advice(KIND, SELECTOR)` / `@readonly` / `@noalloc` / `@bounded_time` must decorate a function declaration")
+            elif decorator_name == "unsafe":
+                # Args already collected into PENDING_UNSAFE_* above; the next
+                # parsed decl records itself via parser_record_unsafe_annotation.
+                PENDING_UNSAFE = 1
+            elif decorator_name == "gpu_kernel" or decorator_name == "gpu":
+                if par_kind_get() == 20 or par_kind_get() == 34:
+                    val d = parse_fn_decl(if par_kind_get() == 34: 2 else: 0)
+                    decl_set_asm_placement(d, parser_pending_asm_placement())
+                    parser_record_unsafe_annotation(d)
+                    decl_is_gpu_kernel_set_at(d, 1)
+                    if gpu_target_arg.len() > 0:
+                        decl_set_gpu_target_text(d, gpu_target_arg)
+                        if gpu_target_arg_name.len() > 0:
+                            decl_set_gpu_target_arg_name_text(d, gpu_target_arg_name)
+                    if gpu_backends_arg.len() > 0:
+                        decl_set_gpu_backends_text(d, gpu_backends_arg)
+                    module_add_decl(d)
+                    parser_reset_pending_vhdl_decorators()
+            elif decorator_name == "simd":
+                if par_kind_get() == 20 or par_kind_get() == 34:
+                    val d = parse_fn_decl(if par_kind_get() == 34: 2 else: 0)
+                    decl_is_simd_set_at(d, 1)
+                    decl_set_asm_placement(d, parser_pending_asm_placement())
+                    parser_apply_pending_kernel_attrs(d)
+                    parser_record_unsafe_annotation(d)
+                    module_add_decl(d)
+                    parser_reset_pending_vhdl_decorators()
+            elif decorator_name == "packed":
+                if par_kind_get() == 23:
+                    val d = parse_struct_decl(false)
+                    val packed_field_bits = decl_get_field_bits(d)
+                    var pfi = 0
+                    while pfi < packed_field_bits.len():
+                        if packed_field_bits[pfi] <= 0:
+                            parser_error("@packed struct fields must use explicit bit widths; use an explicit nested struct instead")
+                        pfi = pfi + 1
+                    decl_is_packed_set_at(d, 1)
+                    module_add_decl(d)
+                    parser_reset_pending_vhdl_decorators()
+            elif decorator_name == "derive":
+                val is_class: bool = par_kind_get() == 31
+                val is_struct: bool = par_kind_get() == 23
+                if is_class or is_struct:
+                    val d = parse_struct_decl(is_class)
+                    decl_derives_set_at(d, derive_traits)
+                    module_add_decl(d)
+                    # Generate derived trait method implementations
+                    generate_derive_impls(d, derive_traits)
+                    parser_reset_pending_vhdl_decorators()
+            else:
+                # Fall-through annotation (e.g. @allow(...), @inline, @no_gc,
+                # @bounds(...), or a genuinely unknown tag). The annotation
+                # tokens have already been consumed above (@ + name + args).
+                # The following declaration is handled by the next outer loop
+                # iteration, which dispatches via the full elif chain (fn, use,
+                # struct, val, etc.). Multiple stacked annotations also work:
+                # each loop iteration consumes one @. Unknown names were
+                # already warned about (or hard-errored under
+                # SIMPLE_STRICT_DECORATORS=1) at the top of this arm; the
+                # spelling still rides PENDING_DECL_ATTRS as inert metadata.
+                pass_dn
+        elif par_kind_get() == 6 and par_text_get() == "unit" and current_ident_is_unit_decl():
+            parse_unit_decl_after_keyword_v1()
+        elif par_kind_get() == 219:
+            # newunit UserId: i64 as uid -- deprecated spelling of `unit`.
+            # Lowers into the same canonical record (legacy_origin "newunit")
+            # and raises SPL-UNIT-001 as a WARNING; it is never rejected.
+            parser_warn("SPL-UNIT-001: `newunit` is deprecated; declare `unit Name: T as suffix` instead")
+            parser_advance()
+            val nt_name = par_text_get()
+            parser_expect(6)
+            parser_expect(161)
+            val inner_type = parser_parse_type()
+            if par_kind_get() == TOK_KW_AS:
+                parser_advance()
+            else:
+                parser_error("expected 'as' in newunit declaration")
+            val suffix_name = par_text_get()
+            parser_expect(6)
+            parser_lower_unit_decl(nt_name, inner_type, suffix_name, "newunit")
+            # The constraint syntax belongs to `unit` only (owner decision
+            # 2026-11-17): the deprecated spelling never grows new syntax.
+            if par_kind_get() == TOK_KW_WHERE or par_kind_get() == TOK_KW_IN:
+                parser_error("`newunit` does not accept a constraint; declare `unit " + nt_name + ": " + type_tag_name(inner_type) + " as " + suffix_name + " " + par_text_get() + " ...` instead")
+        elif par_kind_get() == 198:
+            # newtype Meters = i64 -- wrapper struct with single 'value' field
+            # For numeric inner types, auto-derives __add__, __sub__, __mul__, __div__, __eq__, __lt__, __gt__
+            parser_advance()
+            val nt_name = par_text_get()
+            parser_expect(6)
+            parser_expect(100)
+            val inner_type = parser_parse_type()
+            # Pre-register newtype so type references resolve (same as parse_struct_decl)
+            val is_numeric: bool = unit_decl_inner_is_numeric(inner_type)
+            if is_numeric:
+                # A numeric newtype is a unit in compat mode: same canonical
+                # record (legacy_origin "newtype"), own warning code, and its
+                # auto-derived operators are kept (never silently dropped).
+                parser_warn("SPL-UNIT-003: numeric `newtype` auto-derives arithmetic; migrate to `unit " + nt_name + ": " + type_tag_name(inner_type) + " as <suffix>` and declare approved operators")
+                parser_lower_unit_decl(nt_name, inner_type, "", "newtype")
+            else:
+                named_type_register(nt_name, ["value"], [inner_type])
+                custom_primitive_register(nt_name, inner_type)
+                val nt_field_names: [text] = ["value"]
+                val nt_field_types: [i64] = [inner_type]
+                val nt_field_defaults: [i64] = [-1]
+                val nt_field_bits: [i64] = [-1]
+                val nt_d = decl_struct_def(nt_name, nt_field_names, nt_field_types, nt_field_defaults, nt_field_bits, 0)
+                module_add_source_decl_v1(nt_d, visibility_observation_row)
+                parser_reset_pending_vhdl_decorators()
+
+            if is_numeric:
+                # Resolve the newtype's type tag for return types
+                val nt_type_id = named_type_find(nt_name)
+                var nt_type_tag: i64 = 0
+                if nt_type_id >= 0:
+                    nt_type_tag = TYPE_NAMED_BASE + nt_type_id
+                else:
+                    nt_type_tag = inner_type
+
+                var nt_method_ids: [i64] = []
+
+                # Generate arithmetic dunder methods: __add__, __sub__, __mul__, __div__
+                # Each: fn __op__(self, other: T) -> T: T(value: self.value OP other.value)
+                var arith_ops: [text] = ["__add__", "__sub__", "__mul__", "__div__"]
+                var arith_toks: [i64] = [60, 61, 62, 63]
+                for ai in 0..4:
+                    val op_name = arith_ops[ai]
+                    val op_tok = arith_toks[ai]
+                    # Build body: self.value OP other.value -> wrap in constructor
+                    val self_e = expr_ident("self", 0)
+                    val self_val = expr_field_access(self_e, "value", 0)
+                    val other_e = expr_ident("other", 0)
+                    val other_val = expr_field_access(other_e, "value", 0)
+                    val bin_expr = expr_binary(op_tok, self_val, other_val, 0)
+                    # Constructor call: TypeName(result) — single positional arg for single-field struct
+                    val ctor = expr_ident(nt_name, 0)
+                    var ctor_args: [i64] = []
+                    ctor_args.push(bin_expr)
+                    val ctor_call = expr_call(ctor, ctor_args, 0)
+                    val body_stmt = stmt_expr_stmt(ctor_call, 0)
+                    var body: [i64] = []
+                    body.push(body_stmt)
+                    var pnames: [text] = ["self", "other"]
+                    var ptypes: [i64] = [nt_type_tag, nt_type_tag]
+                    var tparams: [text] = []
+                    val m = decl_fn(op_name, pnames, ptypes, nt_type_tag, body, 0, tparams, 0)
+                    nt_method_ids.push(m)
+
+                # Generate comparison dunder methods: __eq__, __lt__, __gt__
+                # Each: fn __op__(self, other: T) -> bool: self.value OP other.value
+                var cmp_ops: [text] = ["__eq__", "__lt__", "__gt__"]
+                var cmp_toks: [i64] = [80, 82, 83]
+                for ci in 0..3:
+                    val cmp_name = cmp_ops[ci]
+                    val cmp_tok = cmp_toks[ci]
+                    val self_c = expr_ident("self", 0)
+                    val self_cv = expr_field_access(self_c, "value", 0)
+                    val other_c = expr_ident("other", 0)
+                    val other_cv = expr_field_access(other_c, "value", 0)
+                    val cmp_expr = expr_binary(cmp_tok, self_cv, other_cv, 0)
+                    val cmp_body_stmt = stmt_expr_stmt(cmp_expr, 0)
+                    var cmp_body: [i64] = []
+                    cmp_body.push(cmp_body_stmt)
+                    var cpnames: [text] = ["self", "other"]
+                    var cptypes: [i64] = [nt_type_tag, nt_type_tag]
+                    var ctparams: [text] = []
+                    val cm = decl_fn(cmp_name, cpnames, cptypes, TYPE_BOOL, cmp_body, 0, ctparams, 0)
+                    nt_method_ids.push(cm)
+
+                # Create impl block for the auto-derived methods
+                val nt_impl = decl_impl_block(nt_name, nt_method_ids, 0)
+                module_add_decl(nt_impl)
+
+            parser_skip_newlines_and_semicolons()
+        elif par_kind_get() == 3:
+            # Skip module-level docstrings
+            parser_advance()
+            parser_skip_newlines_and_semicolons()
+        elif par_kind_get() == 35:
+            # Type aliases share declaration generic syntax, bounds/default
+            # transport, and the existing semantic alias owner.
+            val ta_d = parse_type_alias_decl()
+            if ta_d >= 0:
+                module_add_source_decl_v1(ta_d, visibility_observation_row)
+            parser_skip_newlines_and_semicolons()
+        elif par_kind_get() == 36:
+            val asm_expr = parse_expr()
+            val d = decl_val_binding("_asm_" + int_to_str(i), -1, asm_expr, -1)
+            module_add_decl(d)
+            parser_reset_pending_vhdl_decorators()
+            parser_skip_newlines_and_semicolons()
+        elif par_kind_get() == 181:
+            # Stray indent at module level -- skip it
+            parser_advance()
+        elif par_kind_get() == 6 and par_text_get() == "aspect" and current_ident_is_named_aspect_decl():
+            val aspect_name = parse_named_aspect_decl()
+            if named_aspects.contains(aspect_name):
+                parser_error("duplicate named aspect: " + aspect_name)
+            else:
+                named_aspects.push(aspect_name)
+            parser_reset_pending_vhdl_decorators()
+            parser_skip_newlines_and_semicolons()
+        elif par_kind_get() == 6 and par_text_get() == "on" and current_ident_is_on_advice_decl():
+            # on pc{...} use handler form [priority N] ("on" is a soft
+            # keyword, not reserved, so it never shadows identifiers/params
+            # like `fn showcase_trace(on: bool, ...)`; see
+            # current_ident_is_on_advice_decl()).
+            parser_warn("W-AOP-LEGACY-OWNER: wrap top-level on pc advice in a named aspect")
+            val d = parse_aop_advice_decl()
+            module_add_decl(d)
+            parser_reset_pending_vhdl_decorators()
+            parser_skip_newlines_and_semicolons()
+        elif par_kind_get() == 217:
+            # forbid pc{...} "message"
+            val d = parse_arch_rule_decl("forbid")
+            module_add_decl(d)
+            parser_reset_pending_vhdl_decorators()
+            parser_skip_newlines_and_semicolons()
+        elif par_kind_get() == 218:
+            # allow pc{...} "message"
+            val d = parse_arch_rule_decl("allow")
+            module_add_decl(d)
+            parser_reset_pending_vhdl_decorators()
+            parser_skip_newlines_and_semicolons()
+        else:
+            # Handle bare 'print' and 'from' at module level
+            if par_kind_get() == 6:
+                # Preserve the authored interval for synthetic expression
+                # declarations. A consumer may then slice at parser-owned
+                # byte offsets instead of guessing declaration boundaries.
+                val top_expr_start = lex_token_start_get()
+                val top_expr_line = par_line_get()
+                val top_expr_col = par_col_get()
+                if par_text_get() == "from":
+                    # from X import {Y, Z} — X may be a relative path
+                    # (from ..core import {A}, from .sibling import {B}),
+                    # matching the use-decl relative forms and the canonical
+                    # parser. Leading dots become the same "..." / ".." / "."
+                    # path prefix spelling parse_use_decl produces.
+                    parser_advance()
+                    var from_path: text = ""
+                    if par_kind_get() == 173:
+                        parser_advance()
+                        from_path = "..."
+                    elif par_kind_get() == 165:
+                        parser_advance()
+                        from_path = ".."
+                        if par_kind_get() == 164:
+                            parser_advance()
+                            from_path = "..."
+                    elif par_kind_get() == 164:
+                        parser_advance()
+                        from_path = "."
+                    # Module path segments may be contextual keywords
+                    # (`from match import {match_pattern}`) — same acceptance
+                    # as the use-decl and mod-decl segment readers.
+                    var from_seg = ""
+                    if par_kind_get() == 6:
+                        from_seg = par_text_get()
+                    else:
+                        from_seg = use_kw_segment_text(par_kind_get())
+                    if from_seg != "":
+                        from_path = from_path + from_seg
+                        parser_advance()
+                    while true:
+                        if par_kind_get() != 164:
+                            break
+                        parser_advance()
+                        var from_seg2 = ""
+                        if par_kind_get() == 6:
+                            from_seg2 = par_text_get()
+                        else:
+                            from_seg2 = use_kw_segment_text(par_kind_get())
+                        if from_seg2 != "":
+                            from_path = from_path + "." + from_seg2
+                            parser_advance()
+                        else:
+                            break
+                    # Expect 'import' keyword
+                    if par_kind_get() == 28:
+                        parser_advance()
+                    # Parse import list {name1, name2}
+                    var from_names: [text] = []
+                    val from_has_brace: bool = par_kind_get() == 142
+                    val from_has_paren: bool = par_kind_get() == 140
+                    val from_has_list: bool = from_has_brace or from_has_paren
+                    if from_has_list:
+                        parser_advance()
+                        while true:
+                            val from_at_end1: bool = par_kind_get() == 143
+                            val from_at_end2: bool = par_kind_get() == 141
+                            val from_at_end: bool = from_at_end1 or from_at_end2
+                            if from_at_end:
+                                break
+                            if par_kind_get() == 190:
+                                break
+                            # Import-list names may be contextual keywords
+                            # (`from x import {type}`) — same acceptance as
+                            # the use-decl import list.
+                            var from_name: text = ""
+                            if par_kind_get() == 6:
+                                from_name = par_text_get()
+                            else:
+                                from_name = use_kw_segment_text(par_kind_get())
+                            val from_is_name: bool = from_name != ""
+                            if from_is_name:
+                                from_names.push(from_name)
+                                parser_advance()
+                            if par_kind_get() == 160:
+                                parser_advance()
+                            elif not from_is_name:
+                                # Termination witness. This loop is unbounded
+                                # (it used to be `for j in 0..100`, capping an
+                                # export-from list at 100 entries), so every
+                                # pass must retire a token. The guards above
+                                # cover `}`, `)` and EOF; this arm consumes any
+                                # other unexpected token as error recovery.
+                                parser_advance()
+                        parser_advance()
+                    val fd = decl_use_import(from_path, from_names, 0)
+                    module_add_decl(fd)
+                    parser_reset_pending_vhdl_decorators()
+                    parser_skip_newlines_and_semicolons()
+                elif par_text_get() == "comptime":
+                    # comptime val name = expr -- evaluated eagerly (treat like val)
+                    parser_advance()
+                    if par_kind_get() == 21 or par_kind_get() == 22:
+                        val d = parse_val_decl()
+                        module_add_decl(d)
+                        parser_reset_pending_vhdl_decorators()
+                    elif par_kind_get() == 20:
+                        val ctfd = parse_fn_decl(0)
+                        decl_set_comptime(ctfd)
+                        decl_set_asm_placement(ctfd, parser_pending_asm_placement())
+                        parser_record_unsafe_annotation(ctfd)
+                        module_add_decl(ctfd)
+                        parser_reset_pending_vhdl_decorators()
+                    elif par_kind_get() == 161:
+                        # comptime: block at module level -- wrap body stmts in an expr_block
+                        parser_advance()
+                        val ct_blk_body = parse_block()
+                        val ct_blk_unit = expr_unit(0)
+                        val ct_blk_expr = expr_block(ct_blk_body, ct_blk_unit, 0)
+                        val ctbd = decl_val_binding("_ct_blk_" + int_to_str(i), -1, ct_blk_expr, -1)
+                        module_add_decl(ctbd)
+                        parser_reset_pending_vhdl_decorators()
+                    else:
+                        val ct_expr = parse_expr()
+                        val ctd = decl_val_binding("_ct_" + int_to_str(i), -1, ct_expr, -1)
+                        module_add_decl(ctd)
+                        parser_reset_pending_vhdl_decorators()
+                    parser_skip_newlines_and_semicolons()
+                elif par_text_get() == "print" or par_text_get() == "eprint":
+                    val print_ident_name = par_text_get()
+                    if print_ident_name == "print":
+                        parser_warn_print_if_needed()
+                    parser_advance()
+                    val is_nl = par_kind_get() == 180
+                    val is_ded = par_kind_get() == 182
+                    val is_eof = par_kind_get() == 190
+                    val no_arg = is_nl or is_ded
+                    val no_arg2 = no_arg or is_eof
+                    var print_call: i64 = 0
+                    if no_arg2:
+                        val callee0 = expr_ident(print_ident_name, 0)
+                        var args0: [i64] = []
+                        print_call = expr_call(callee0, args0, 0)
+                    else:
+                        val print_arg = parse_expr()
+                        val callee1 = expr_ident(print_ident_name, 0)
+                        var args1: [i64] = []
+                        args1.push(print_arg)
+                        print_call = expr_call(callee1, args1, 0)
+                    # Byte offsets: LexSpan and source slicing are byte-based; the
+                    # raw lexer positions are char-based and broke UTF-8 spans.
+                    val top_expr_span = flat_span_new(lex_source_byte_offset(top_expr_start), lex_current_token_decl_end_byte(), top_expr_line, top_expr_col)
+                    val d = decl_val_binding("_expr_" + int_to_str(i), -1, print_call, top_expr_span)
+                    module_add_decl(d)
+                    parser_reset_pending_vhdl_decorators()
+                    parser_skip_newlines_and_semicolons()
+                else:
+                    # `describe "x":` / `describe("x"):` at module level
+                    # (spec DSL top-level calls): try the bare
+                    # identifier+string no-paren call shape first (see
+                    # try_parse_bare_ident_string_call's doc comment), then
+                    # apply trailing colon-block sugar (appended as an
+                    # implicit zero-arg lambda argument; see
+                    # parse_trailing_colon_block_arg's doc comment) to
+                    # whichever call expression resulted.
+                    val (bc0_matched, bc0_call) = try_parse_bare_ident_string_call()
+                    val expression0 = if bc0_matched: bc0_call else: parse_expr()
+                    val is_call0 = bc0_matched or expr_get_tag(expression0) == EXPR_CALL or expr_get_tag(expression0) == EXPR_METHOD_CALL
+                    var expression = expression0
+                    if par_kind_get() == TOK_COLON and is_call0:
+                        expression = parse_trailing_colon_block_arg(expression0)
+                    else:
+                        val (icb0_matched, icb0_expr) = try_parse_ident_colon_block_call(expression0)
+                        if icb0_matched:
+                            expression = icb0_expr
+                    # Byte offsets: LexSpan and source slicing are byte-based; the
+                    # raw lexer positions are char-based and broke UTF-8 spans.
+                    val top_expr_span = flat_span_new(lex_source_byte_offset(top_expr_start), lex_current_token_decl_end_byte(), top_expr_line, top_expr_col)
+                    val d = decl_val_binding("_expr_" + int_to_str(i), -1, expression, top_expr_span)
+                    module_add_decl(d)
+                    parser_reset_pending_vhdl_decorators()
+                    module_require_statement_boundary(top_expr_line)
+                    parser_skip_newlines_and_semicolons()
+            else:
+                # Module-level expression/statement
+                val top_expr_start = lex_token_start_get()
+                val top_expr_line = par_line_get()
+                val top_expr_col = par_col_get()
+                val expression1 = parse_expr()
+                val is_call1 = expr_get_tag(expression1) == EXPR_CALL or expr_get_tag(expression1) == EXPR_METHOD_CALL
+                val expression = if par_kind_get() == TOK_COLON and is_call1: parse_trailing_colon_block_arg(expression1) else: expression1
+                # Byte offsets: LexSpan and source slicing are byte-based; the
+                # raw lexer positions are char-based and broke UTF-8 spans.
+                val top_expr_span = flat_span_new(lex_source_byte_offset(top_expr_start), lex_current_token_decl_end_byte(), top_expr_line, top_expr_col)
+                val d = decl_val_binding("_expr_" + int_to_str(i), -1, expression, top_expr_span)
+                module_add_decl(d)
+                parser_reset_pending_vhdl_decorators()
+                module_require_statement_boundary(top_expr_line)
+                parser_skip_newlines_and_semicolons()
+
+    if not parser_has_errors():
+        if not parser_top_level_visibility_admit_restored_bindings_v1():
+            parser_error("invalid top-level source declaration binding table")
+
+# Top-level expression statements follow the same separator rule as block
+# statements: a second expression on the same line requires `;`. A trailing
+# block absorbs the Newline before its Dedent, so a later-line token is fine.
+fn module_require_statement_boundary(stmt_start_line: i64) -> ():
+    if parser_has_errors():
+        return
+    val k = par_kind_get()
+    if k == TOK_NEWLINE or k == TOK_SEMICOLON or k == TOK_DEDENT or k == TOK_EOF:
+        return
+    if k == TOK_KW_ELSE or k == TOK_KW_ELIF:
+        return
+    if par_line_get() > stmt_start_line:
+        return
+    parser_error("expected newline or ';' after statement, got " + tok_kind_name(k) + " '" + par_text_get() + "'")
+
+# ===== Exports =====
+
+export parse_enum_decl, parse_module_body, parser_enum_attributes_for, parser_class_attributes_for, parser_record_class_attributes, parser_struct_attributes_for, parser_record_struct_attributes, parser_is_class_decl_v1
+export parser_enum_open_regions_for
+export parser_pending_pools_promote_transient_owners
+export parser_pending_member_asm_placement, parser_clear_pending_member_attrs_v1, parser_record_unsafe_annotation, parser_reset_pending_unsafe
+
+# ===== Bitfield Declaration =====
+
+
+# --- flat-AST pool codec: pending annotations + enum side-channels ------------------------------
+#
+# Dump/restore for this file's per-parse state, in a FIXED SORTED ORDER that
+# dump and restore share. Order is the whole contract: the blob carries no
+# names, so a reordering on one side silently pairs each item with its
+# neighbour's data.
+#
+# Completeness is enforced by scripts/check/check-flat-ast-codec-complete.shs,
+# whose oracle is the per-parse RESET functions. Do not add state here by hand
+# without running it.
+
+pub fn flat_pending_pools_dump() -> text:
+    # Sub-blobs are collected and joined once. `out = out + <sub-blob>` across
+    # ~165 pools re-copied the whole growing multi-megabyte blob on every pool,
+    # which is quadratic in the pool count and paid on every cache-MISS store.
+    # The bytes emitted are unchanged: the same pieces, in the same order.
+    # doc/08_tracking/bug/frontend_shard_and_cache_hit_cost_2026-08-21.md
+    var parts: [text] = []
+    parts = parts.push(flat_pool_enc_text(ENUM_ATTRIBUTES))
+    parts = parts.push(flat_pool_enc_text(ENUM_OPEN_REGIONS))
+    parts = parts.push(flat_pool_enc_text(PENDING_CLOCKED_ARGS))
+    parts = parts.push(flat_pool_enc_text(PENDING_DECL_ATTRS))
+    parts = parts.push(flat_pool_enc_text(PENDING_MEMBER_ATTRS))
+    parts = parts.push(flat_pool_enc_scalar_i64(PENDING_FLATTEN_STRUCT_OUTPUT))
+    parts = parts.push(flat_pool_enc_scalar_i64(PENDING_HARDWARE))
+    parts = parts.push(flat_pool_enc_scalar_i64(PENDING_SFFI))
+    parts = parts.push(flat_pool_enc_text(PENDING_SFFI_KEYS))
+    parts = parts.push(flat_pool_enc_text(PENDING_SFFI_VALUES))
+    parts = parts.push(flat_pool_enc_scalar_i64(PENDING_UNSAFE))
+    parts = parts.push(flat_pool_enc_text(PENDING_UNSAFE_CAPS))
+    parts = parts.push(flat_pool_enc_scalar_text(PENDING_UNSAFE_REASON))
+    parts = parts.push(flat_pool_enc_i64(PENDING_VHDL_GENERIC_ARGS))
+    parts = parts.push(flat_pool_enc_i64(TOP_LEVEL_VISIBILITY_DECL_IDS_V1))
+    parts = parts.push(flat_pool_enc_text(TOP_LEVEL_VISIBILITY_MODIFIERS_V1))
+    parts = parts.push(flat_pool_enc_i64(TOP_LEVEL_VISIBILITY_OFFSETS_V1))
+    parts = parts.push(flat_pool_enc_scalar_text(TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1))
+    parts = parts.push(flat_pool_enc_scalar_text(TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1))
+    parts = parts.push(flat_pool_enc_text(UNSAFE_ANNOTATIONS))
+    parts.join("")
+
+# Returns false when the blob ran short or was malformed; the caller must
+# treat that as a cache MISS and reparse, never as an empty parse.
+pub fn flat_pending_pools_restore(r: FlatPoolReader) -> bool:
+    # Pending data alone cannot authorize IDs in another live AST snapshot.
+    TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1 = false
+    ENUM_ATTRIBUTES = flat_pool_dec_text(r)
+    ENUM_OPEN_REGIONS = flat_pool_dec_text(r)
+    PENDING_CLOCKED_ARGS = flat_pool_dec_text(r)
+    PENDING_DECL_ATTRS = flat_pool_dec_text(r)
+    PENDING_MEMBER_ATTRS = flat_pool_dec_text(r)
+    PENDING_FLATTEN_STRUCT_OUTPUT = flat_pool_dec_scalar_i64(r)
+    PENDING_HARDWARE = flat_pool_dec_scalar_i64(r)
+    PENDING_SFFI = flat_pool_dec_scalar_i64(r)
+    PENDING_SFFI_KEYS = flat_pool_dec_text(r)
+    PENDING_SFFI_VALUES = flat_pool_dec_text(r)
+    PENDING_UNSAFE = flat_pool_dec_scalar_i64(r)
+    PENDING_UNSAFE_CAPS = flat_pool_dec_text(r)
+    PENDING_UNSAFE_REASON = flat_pool_dec_scalar_text(r)
+    PENDING_VHDL_GENERIC_ARGS = flat_pool_dec_i64(r)
+    TOP_LEVEL_VISIBILITY_DECL_IDS_V1 = flat_pool_dec_i64(r)
+    TOP_LEVEL_VISIBILITY_MODIFIERS_V1 = flat_pool_dec_text(r)
+    TOP_LEVEL_VISIBILITY_OFFSETS_V1 = flat_pool_dec_i64(r)
+    TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1 = flat_pool_dec_scalar_text(r)
+    TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1 = flat_pool_dec_scalar_text(r)
+    UNSAFE_ANNOTATIONS = flat_pool_dec_text(r)
+    if not r.ok or not top_level_visibility_intent_rows_valid_v1():
+        parser_top_level_visibility_intent_clear_v1()
+        return false
+    true
+
+export flat_pending_pools_dump, flat_pending_pools_restore
+
+# ===== PendingDeclAttrState snapshot (ParseContext stage 1) =====
+# See doc/05_design/compiler/frontend/parse_context_per_context_state.md.
+# take moves this file's parse state out and installs fresh initial
+# owners; install makes a taken snapshot active again.
+pub struct PendingDeclAttrState:
+    PENDING_SFFI: i64
+    PENDING_SFFI_KEYS: [text]
+    PENDING_SFFI_VALUES: [text]
+    PENDING_HARDWARE: i64
+    PENDING_CLOCKED_ARGS: [text]
+    PENDING_VHDL_GENERIC_ARGS: [i64]
+    PENDING_FLATTEN_STRUCT_OUTPUT: i64
+    PENDING_UNSAFE: i64
+    PENDING_UNSAFE_REASON: text
+    PENDING_UNSAFE_CAPS: [text]
+    UNSAFE_ANNOTATIONS: [text]
+    PENDING_DECL_ATTRS: [text]
+    PENDING_MEMBER_ATTRS: [text]
+    ENUM_ATTRIBUTES: [text]
+    ENUM_OPEN_REGIONS: [text]
+    TOP_LEVEL_VISIBILITY_OFFSETS_V1: [i64]
+    TOP_LEVEL_VISIBILITY_MODIFIERS_V1: [text]
+    TOP_LEVEL_VISIBILITY_DECL_IDS_V1: [i64]
+    TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1: text
+    TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1: text
+    TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1: bool
+
+pub fn pending_decl_attr_state_take() -> PendingDeclAttrState:
+    val s = PendingDeclAttrState(
+        PENDING_SFFI: PENDING_SFFI,
+        PENDING_SFFI_KEYS: PENDING_SFFI_KEYS,
+        PENDING_SFFI_VALUES: PENDING_SFFI_VALUES,
+        PENDING_HARDWARE: PENDING_HARDWARE,
+        PENDING_CLOCKED_ARGS: PENDING_CLOCKED_ARGS,
+        PENDING_VHDL_GENERIC_ARGS: PENDING_VHDL_GENERIC_ARGS,
+        PENDING_FLATTEN_STRUCT_OUTPUT: PENDING_FLATTEN_STRUCT_OUTPUT,
+        PENDING_UNSAFE: PENDING_UNSAFE,
+        PENDING_UNSAFE_REASON: PENDING_UNSAFE_REASON,
+        PENDING_UNSAFE_CAPS: PENDING_UNSAFE_CAPS,
+        UNSAFE_ANNOTATIONS: UNSAFE_ANNOTATIONS,
+        PENDING_DECL_ATTRS: PENDING_DECL_ATTRS,
+        PENDING_MEMBER_ATTRS: PENDING_MEMBER_ATTRS,
+        ENUM_ATTRIBUTES: ENUM_ATTRIBUTES,
+        ENUM_OPEN_REGIONS: ENUM_OPEN_REGIONS,
+        TOP_LEVEL_VISIBILITY_OFFSETS_V1: TOP_LEVEL_VISIBILITY_OFFSETS_V1,
+        TOP_LEVEL_VISIBILITY_MODIFIERS_V1: TOP_LEVEL_VISIBILITY_MODIFIERS_V1,
+        TOP_LEVEL_VISIBILITY_DECL_IDS_V1: TOP_LEVEL_VISIBILITY_DECL_IDS_V1,
+        TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1: TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1,
+        TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1: TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1,
+        TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1: TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1
+    )
+    PENDING_SFFI = 0
+    PENDING_SFFI_KEYS = []
+    PENDING_SFFI_VALUES = []
+    PENDING_HARDWARE = 0
+    PENDING_CLOCKED_ARGS = []
+    PENDING_VHDL_GENERIC_ARGS = []
+    PENDING_FLATTEN_STRUCT_OUTPUT = 0
+    PENDING_UNSAFE = 0
+    PENDING_UNSAFE_REASON = ""
+    PENDING_UNSAFE_CAPS = []
+    UNSAFE_ANNOTATIONS = []
+    PENDING_DECL_ATTRS = []
+    PENDING_MEMBER_ATTRS = []
+    ENUM_ATTRIBUTES = []
+    ENUM_OPEN_REGIONS = []
+    TOP_LEVEL_VISIBILITY_OFFSETS_V1 = []
+    TOP_LEVEL_VISIBILITY_MODIFIERS_V1 = []
+    TOP_LEVEL_VISIBILITY_DECL_IDS_V1 = []
+    TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1 = ""
+    TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1 = ""
+    TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1 = false
+    s
+
+pub fn pending_decl_attr_state_install(s: PendingDeclAttrState) -> ():
+    PENDING_SFFI = s.PENDING_SFFI
+    PENDING_SFFI_KEYS = s.PENDING_SFFI_KEYS
+    PENDING_SFFI_VALUES = s.PENDING_SFFI_VALUES
+    PENDING_HARDWARE = s.PENDING_HARDWARE
+    PENDING_CLOCKED_ARGS = s.PENDING_CLOCKED_ARGS
+    PENDING_VHDL_GENERIC_ARGS = s.PENDING_VHDL_GENERIC_ARGS
+    PENDING_FLATTEN_STRUCT_OUTPUT = s.PENDING_FLATTEN_STRUCT_OUTPUT
+    PENDING_UNSAFE = s.PENDING_UNSAFE
+    PENDING_UNSAFE_REASON = s.PENDING_UNSAFE_REASON
+    PENDING_UNSAFE_CAPS = s.PENDING_UNSAFE_CAPS
+    UNSAFE_ANNOTATIONS = s.UNSAFE_ANNOTATIONS
+    PENDING_DECL_ATTRS = s.PENDING_DECL_ATTRS
+    PENDING_MEMBER_ATTRS = s.PENDING_MEMBER_ATTRS
+    ENUM_ATTRIBUTES = s.ENUM_ATTRIBUTES
+    ENUM_OPEN_REGIONS = s.ENUM_OPEN_REGIONS
+    TOP_LEVEL_VISIBILITY_OFFSETS_V1 = s.TOP_LEVEL_VISIBILITY_OFFSETS_V1
+    TOP_LEVEL_VISIBILITY_MODIFIERS_V1 = s.TOP_LEVEL_VISIBILITY_MODIFIERS_V1
+    TOP_LEVEL_VISIBILITY_DECL_IDS_V1 = s.TOP_LEVEL_VISIBILITY_DECL_IDS_V1
+    TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1 = s.TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1
+    TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1 = s.TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1
+    # Only the whole ParseContext owner can admit IDs after installing the AST.
+    TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1 = false
+
+export PendingDeclAttrState, pending_decl_attr_state_take, pending_decl_attr_state_install

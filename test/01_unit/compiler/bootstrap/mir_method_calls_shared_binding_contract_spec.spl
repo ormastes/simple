@@ -1,0 +1,75 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+
+
+#
+# Retargeted 2026-11-12: instance-method resolution is statement-shaped over
+# a raw i64 sentinel `resolved_instance_method_raw` (-1 = unresolved) instead
+# of an Option-valued if/elif/else (7d2a779f9be, stage2 miscompiles that
+# shape). Static factory resolution carried `static_method_raw: i64`
+# (3901d1be287) until b4a07b71d00 restored the `SymbolId?` accumulator; the
+# declared record owner still comes first and the ordered static fallback is
+# unchanged.
+
+use std.spec.step
+
+use std.spec
+use std.io_runtime.{file_read}
+
+use std.spec.step
+
+describe "MIR method-call strict shared bindings":
+    it "derives Result payload types without optional reassignment":
+        # @req REQ-SSPEC-COMPILER
+        step("derives Result payload types without optional reassignment")
+        val source = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl")
+
+        expect(source).to_contain("val result_ok_type: HirType? = if method == \"unwrap\" or method == \"unwrap_or\":")
+        expect(source).to_contain("val result_err_type: HirType? = if method == \"unwrap_err\":")
+        # e8417fc4054 put the exact declared record owner first; the
+        # owner-qualified struct key remains the next `elif` arm.
+        val instance_decl_at = source.find("var resolved_instance_method_raw: i64 = -1") ?? -1
+        val instance_owner_at = source.find("resolved_instance_method_raw = self.symbols.record_instance_method_scalar_raw(declared_record_owner, method)") ?? -1
+        val instance_key_at = source.find("elif self.struct_method_key_present_v1(unresolved_method_key):") ?? -1
+        expect(instance_decl_at).to_be_greater_than(-1)
+        expect(instance_owner_at).to_be_greater_than(instance_decl_at)
+        expect(instance_key_at).to_be_greater_than(instance_owner_at)
+        expect(source).to_not_contain("var result_ok_type: HirType? = nil")
+        expect(source).to_not_contain("var result_err_type: HirType? = nil")
+        expect(source).to_not_contain("var unresolved_method_id: SymbolId? = nil")
+        expect(source).to_not_contain("var resolved_instance_method_raw: SymbolId?")
+
+    it "resolves a static factory through an ordered owner fallback":
+        # @req REQ-SSPEC-COMPILER
+        # a8a5268c680 (preserve unresolved static factory owner) replaced the
+        # single `val static_method_id = if ...` with an ordered fallback:
+        # exact struct method key, then the receiver symbol's own methods,
+        # then a module-unique static method only for an unnamed receiver.
+        step("resolves a static factory through an ordered owner fallback")
+        val source = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl")
+
+        # Retargeted 2026-11-29: b4a07b71d00 removed the frozen-stage2 raw-i64
+        # sentinel and restored the idiomatic `SymbolId?` accumulator; the
+        # ordered fallback (exact key, receiver methods, module-unique last)
+        # is unchanged.
+        val decl_at = source.find("var static_method_id: SymbolId? = None") ?? -1
+        val exact_at = source.find("if static_receiver_name != \"\" and self.struct_method_key_present_v1(static_method_key):") ?? -1
+        val exact_set_at = source.find("static_method_id = Some(static_key_symbol)") ?? -1
+        # e8417fc4054: the module-unique fallback is also barred when the
+        # receiver carries a known record owner.
+        val unique_gate_at = source.find("if static_method_id.is_none() and static_receiver_name == \"\" and known_record_owner < 0 and not proven_scalar_receiver") ?? -1
+        val unique_lookup_at = source.find("if val unique_static_method = self.symbols.lookup_unique_static_method(method):") ?? -1
+        val unique_set_at = source.find("static_method_id = Some(unique_static_method)") ?? -1
+        val use_at = source.find("if val resolved_static_method_id = static_method_id:") ?? -1
+        expect(decl_at).to_be_greater_than(-1)
+        expect(exact_at).to_be_greater_than(decl_at)
+        expect(exact_set_at).to_be_greater_than(exact_at)
+        expect(unique_gate_at).to_be_greater_than(exact_set_at)
+        expect(unique_lookup_at).to_be_greater_than(unique_gate_at)
+        expect(unique_set_at).to_be_greater_than(unique_lookup_at)
+        expect(use_at).to_be_greater_than(unique_set_at)
+        expect(source).to_not_contain("val static_method_id: SymbolId? = if static_receiver_name != \"\"")

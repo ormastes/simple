@@ -1,0 +1,138 @@
+"""
+## Purpose and audience
+Incremental backlink maintenance for the Notes vault (WP-10). Audience: the
+Notes/editor maintainer who wires vault edits to the wiki index and needs proof
+that editing, deleting or renaming one note updates backlinks exactly as a full
+rebuild would, without re-parsing the whole vault.
+## Operator workflow
+Build an `MdWikiLinkGraph` once from the vault, then call `update_note`,
+`remove_note` or `rename_note` per change and read `backlinks(path)` /
+`dangling_links()`. `matches_full_rebuild()` re-checks against
+`md_wiki_index_documents` + `md_wiki_backlinks`.
+## Compatibility and limitations
+Rename does not rewrite links in other notes: links to the old title are
+reported as dangling. Tokenisation is the existing `[[...]]` parser only.
+## Verification guidance and troubleshooting
+Each scenario compares exact backlink signature lists
+(`source|target|display|line:col|state`). A stale entry after an edit means
+the old outgoing links were not removed from the forward/reverse maps.
+"""
+# Lifecycle: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: notes-vault-incremental-backlinks
+
+use std.spec
+use std.editor.services.md_wiki_index.*
+
+fn vault() -> [MdWikiDocument]:
+    [
+        md_wiki_document("notes/Alpha.md", "Alpha links [[Beta]] and [[Gamma]]."),
+        md_wiki_document("notes/Beta.md", "Beta links [[Gamma|g]]."),
+        md_wiki_document("notes/Gamma.md", "Gamma links [[Alpha]].")
+    ]
+
+fn backlink_sigs(graph: MdWikiLinkGraph, path: text) -> [text]:
+    md_wiki_link_signatures(graph.backlinks(path))
+
+describe "Notes vault incremental backlinks":
+
+    it "drops the backlink when an edit removes the link":
+        # @req REQ-WP10-001
+        # @capture(statistics): backlink signature list of Gamma before and after the edit
+        step("Build the link graph for a three-note vault")
+        val graph = MdWikiLinkGraph.build(vault())
+        expect(backlink_sigs(graph, "notes/Gamma.md")).to_equal([
+            "notes/Alpha.md|Gamma|Gamma|0:25|resolved",
+            "notes/Beta.md|Gamma|g|0:11|resolved"
+        ])
+        step("Edit Alpha so it no longer links to Gamma")
+        graph.update_note("notes/Alpha.md", "Alpha links [[Beta]] only.")
+        expect(backlink_sigs(graph, "notes/Gamma.md")).to_equal(["notes/Beta.md|Gamma|g|0:11|resolved"])
+        expect(graph.matches_full_rebuild()).to_equal(true)
+
+    it "shows the new backlink when an edit adds a link":
+        # @req REQ-WP10-002
+        # @capture(statistics): backlink signature list of Beta after the edit
+        step("Build the link graph and edit Gamma to also link Beta")
+        val graph = MdWikiLinkGraph.build(vault())
+        graph.update_note("notes/Gamma.md", "Gamma links [[Alpha]].\nSee [[Beta]].")
+        expect(backlink_sigs(graph, "notes/Beta.md")).to_equal([
+            "notes/Alpha.md|Beta|Beta|0:12|resolved",
+            "notes/Gamma.md|Beta|Beta|1:4|resolved"
+        ])
+        expect(graph.matches_full_rebuild()).to_equal(true)
+
+    it "reports links to a deleted note as dangling and drops its outgoing backlinks":
+        # @req REQ-WP10-003
+        # @capture(statistics): dangling link list returned by remove_note
+        step("Delete Gamma from the vault")
+        val graph = MdWikiLinkGraph.build(vault())
+        val dangling = graph.remove_note("notes/Gamma.md")
+        expect(md_wiki_link_signatures(dangling)).to_equal([
+            "notes/Alpha.md|Gamma|Gamma|0:25|dangling",
+            "notes/Beta.md|Gamma|g|0:11|dangling"
+        ])
+        step("Check that Gamma's own outgoing link no longer backlinks Alpha")
+        expect(backlink_sigs(graph, "notes/Alpha.md")).to_equal([])
+        expect(md_wiki_link_signatures(graph.dangling_links())).to_equal([
+            "notes/Alpha.md|Gamma|Gamma|0:25|dangling",
+            "notes/Beta.md|Gamma|g|0:11|dangling"
+        ])
+        expect(graph.matches_full_rebuild()).to_equal(true)
+
+    it "reports links to the old title as dangling after a rename instead of dropping them":
+        # @req REQ-WP10-004
+        # @capture(statistics): dangling list returned by rename_note and new backlinks
+        step("Rename Beta to Delta")
+        val graph = MdWikiLinkGraph.build(vault())
+        val dangling = graph.rename_note("notes/Beta.md", "notes/Delta.md")
+        expect(md_wiki_link_signatures(dangling)).to_equal(["notes/Alpha.md|Beta|Beta|0:12|dangling"])
+        step("Check the renamed note keeps its outgoing link to Gamma")
+        expect(backlink_sigs(graph, "notes/Gamma.md")).to_equal([
+            "notes/Alpha.md|Gamma|Gamma|0:25|resolved",
+            "notes/Delta.md|Gamma|g|0:11|resolved"
+        ])
+        expect(graph.matches_full_rebuild()).to_equal(true)
+
+    it "resolves earlier dangling links when the missing note is created":
+        # @req REQ-WP10-005
+        # @capture(statistics): backlink signature list of the created note
+        step("Link to a missing note, then create it")
+        val graph = MdWikiLinkGraph.build(vault())
+        graph.update_note("notes/Beta.md", "Beta links [[Omega]].")
+        expect(md_wiki_link_signatures(graph.dangling_links())).to_equal(["notes/Beta.md|Omega|Omega|0:11|dangling"])
+        graph.update_note("notes/Omega.md", "Omega is new.")
+        expect(backlink_sigs(graph, "notes/Omega.md")).to_equal(["notes/Beta.md|Omega|Omega|0:11|resolved"])
+        expect(graph.dangling_links().len()).to_equal(0)  # oracle: Omega now exists
+        expect(graph.matches_full_rebuild()).to_equal(true)
+
+    it "equals a full rebuild after a fixed mixed edit sequence":
+        # @req REQ-WP10-006
+        # @capture(statistics): equivalence verdict after each of the fixed edits
+        step("Apply a fixed sequence of edits, adds, deletes and renames")
+        val graph = MdWikiLinkGraph.build(vault())
+        graph.update_note("notes/Alpha.md", "[[Gamma]] [[Gamma]] [[Missing]]")
+        expect(graph.matches_full_rebuild()).to_equal(true)
+        graph.update_note("notes/Epsilon.md", "[[Alpha]] [[Missing|m]]\n[[Beta#Intro]]")
+        expect(graph.matches_full_rebuild()).to_equal(true)
+        graph.remove_note("notes/Beta.md")
+        expect(graph.matches_full_rebuild()).to_equal(true)
+        graph.update_note("notes/Missing.md", "back to [[Epsilon]]")
+        expect(graph.matches_full_rebuild()).to_equal(true)
+        graph.rename_note("notes/Gamma.md", "archive/Zeta.md")
+        expect(graph.matches_full_rebuild()).to_equal(true)
+        graph.update_note("notes/Beta.md", "[[Zeta]] restored")
+        expect(graph.matches_full_rebuild()).to_equal(true)
+        step("Compare the final link set with a full rebuild of the same notes")
+        val full = md_wiki_index_documents(graph.documents)
+        expect(md_wiki_link_signatures(graph.links())).to_equal(md_wiki_link_signatures(full.links))
+        expect(backlink_sigs(graph, "archive/Zeta.md")).to_equal(["notes/Beta.md|Zeta|Zeta|0:0|resolved"])
+
+    it "rejects updates to an unknown note on remove and rename without changing the graph":
+        # @req REQ-WP10-007
+        # @capture(statistics): returned dangling lists for unknown paths
+        step("Remove and rename a path that is not in the vault")
+        val graph = MdWikiLinkGraph.build(vault())
+        expect(graph.remove_note("notes/Nope.md").len()).to_equal(0)  # oracle: unknown path is a no-op
+        expect(graph.rename_note("notes/Nope.md", "notes/X.md").len()).to_equal(0)  # oracle: unknown path is a no-op
+        expect(graph.documents.len()).to_equal(3)  # oracle: vault() holds three notes
+        expect(graph.matches_full_rebuild()).to_equal(true)

@@ -1,0 +1,593 @@
+# @manual_section: primary
+# @req REQ-PROD-010 NFR-PROD-005
+"""
+# Offline Frozen-Lock Diamond Rebuild, Expiry/Tamper Rejection & Air-Gapped Refresh Drill
+
+**Feature ID:** #PROD-010-B
+**Category:** Package Management & Air-Gapped Operations
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_1_0_production_readiness.md
+**Plan:** doc/03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md
+**Design:** doc/05_design/simple_1_0_production_readiness_design.md
+**Research:** N/A
+
+## Overview
+Verifies Gate 3 air-gapped package replay, tamper/expiry fail-closed containment,
+and interrupted-activation preservation across a four-package diamond graph
+(`@drill/app -> {@drill/lib-a-244, @drill/lib-b-217} -> @drill/lib-core-22`):
+1. Solves, locks, and replays a frozen diamond graph against a real local offline
+   snapshot directory (`snapshot.sdn`, `snapshot.ed25519`, SHA-256 content-addressed
+   `.sdn` sidecars and `.spk` archives under `objects/sha256/`).
+2. Fails closed on path traversal, malformed SHA-256 digests, tampered sidecar bytes,
+   and truncated/padded `.spk` archives without accepting unverified content.
+3. Fails closed on expired snapshots/policies, missing or truncated `snapshot.ed25519`
+   signatures, and invalid export validity windows or generation rollbacks.
+4. Confirms an interrupted or defective generation B replay identifies the exact
+   failed dependency (`@drill/lib-core-22`, `@drill/lib-b-217`) while leaving
+   active generation A untouched and launchable.
+5. Verifies `doc/07_guide/install/airgapped_offline_refresh_guide.md` documents
+   connected-host export, disconnected `--frozen --offline` rebuild, snapshot expiry
+   refresh, and deterministic rollback.
+
+## Syntax
+```simple
+use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_snapshot,
+    read_offline_registry_document, read_offline_registry_bound_document, read_offline_registry_archive}
+use app.pkg.registry_graph_replay.{replay_authenticated_registry_graph}
+use app.pkg.registry_graph_resolver.{solve_registry_package_graph}
+use app.pkg.registry_graph_lock.{encode_registry_graph_lock, decode_registry_graph_lock}
+```
+
+## Operator workflow
+```bash
+SIMPLE_BINARY=bin/simple SIMPLE_LIB=src bin/simple test test/03_system/app/pkg/feature/offline_frozen_diamond_drill_spec.spl
+```
+
+## Compatibility and limitations
+Exercises offline snapshot admission, SHA-256 content-addressed object reads,
+frozen diamond replay, and generation A preservation inside isolated temporary
+directories under `/tmp` without network access or live prefix mutation.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection, select_package_archive}
+use app.pkg.registry_dependency.{PackageRegistryDependency, decode_registry_dependency, encode_registry_dependencies}
+use app.pkg.registry_graph_lock.{PackageRegistryGraphLock, encode_registry_graph_lock, decode_registry_graph_lock}
+use app.pkg.registry_graph_replay.{replay_authenticated_registry_graph}
+use app.pkg.registry_graph_resolver.{PackageRegistryGraph, solve_registry_package_graph}
+use app.pkg.registry_install.{PackageRegistryInstallRoot, PackageRegistryInstallPlan, PackageRegistryMetadataSource}
+use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_snapshot,
+    read_offline_registry_document, read_offline_registry_bound_document, read_offline_registry_archive}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, PackageRegistryPolicy}
+use app.pkg.registry_release_shard.{PackageReleaseShardCatalog, PackageReleaseShardReference, registry_release_shard_key}
+use app.pkg.registry_snapshot.{PackageSnapshotReference, PackageSnapshotTrust, verify_package_snapshot}
+use app.pkg.registry_snapshot_export.{PackageSnapshotExportInput, export_unsigned_package_snapshot}
+use app.pkg.release_sidecar.{PackageReleaseSidecar, PackageReleaseSidecarBinding, decode_package_release_sidecar}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_write, file_write_bytes, file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use app.io.mod.{env_get}
+use std.io_runtime.{getpid}
+
+val DRILL_REGISTRY = "simple.drill"
+val DRILL_HOST_TRIPLE = "x86_64-unknown-linux-gnu"
+val DRILL_APP = "@drill/app"
+val DRILL_LIB_A = "@drill/lib-a-244"
+val DRILL_LIB_B = "@drill/lib-b-217"
+val DRILL_LIB_CORE = "@drill/lib-core-22"
+val DRILL_SHARD = "4b"
+val DRILL_INPUTS_DIGEST = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+val AIRGAP_GUIDE_PATH = "doc/07_guide/install/airgapped_offline_refresh_guide.md"
+
+struct DiamondPackageFixture:
+    identity: PackageDescriptorIdentity
+    sidecar: PackageReleaseSidecar
+    sidecar_bytes: [u8]
+    sidecar_binding: PackageReleaseSidecarBinding
+    archive_bytes: [u8]
+    archive_sha256: text
+    shard_ref: PackageReleaseShardReference
+
+struct OfflineDiamondFixture:
+    base_dir: text
+    snap_dir: text
+    host: PackageArchiveHost
+    lock: PackageRegistryGraphLock
+    root: PackageRegistryInstallRoot
+    snapshot: PackageSnapshotReference
+    policy: PackageRegistryPolicy
+    snapshot_bytes: [u8]
+    app_pkg: DiamondPackageFixture
+    lib_a_pkg: DiamondPackageFixture
+    lib_b_pkg: DiamondPackageFixture
+    lib_core_pkg: DiamondPackageFixture
+
+fn _simple_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "":
+        return configured
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    "bin/simple"
+
+fn _drill_sha256(bytes: [u8]) -> text:
+    match package_bytes_sha256(bytes):
+        case Ok(digest): digest
+        case Err(reason): panic("Fixture SHA-256 failed: " + reason)
+
+fn _drill_host() -> PackageArchiveHost:
+    PackageArchiveHost(triple: DRILL_HOST_TRIPLE, cpu_baselines: [], libc: None, libc_version: None,
+        package_epoch: 3, compiler_abi: None, runtime_abi: None, plugin_abi: None)
+
+fn _drill_dep(name: text, constraint: text) -> PackageRegistryDependency:
+    val record = SdnValue.Dict({
+        "registry": SdnValue.String(DRILL_REGISTRY),
+        "name": SdnValue.String(name),
+        "constraint": SdnValue.String(constraint),
+        "kind": SdnValue.String("library"),
+        "role": SdnValue.String("distribution")
+    })
+    match decode_registry_dependency(record):
+        case Ok(dep): dep
+        case Err(reason): panic("Invalid drill dependency: " + reason)
+
+fn _drill_key_bytes(seed_byte: u8) -> [u8]:
+    var bytes: [u8] = []
+    for _ in 0..32:
+        bytes.push(seed_byte)
+    bytes
+
+fn _drill_sig_bytes(seed_byte: u8) -> [u8]:
+    var bytes: [u8] = []
+    for _ in 0..64:
+        bytes.push(seed_byte)
+    bytes
+
+fn _build_pkg_fixture(name: text, version: text, kind: text, deps: [PackageRegistryDependency],
+        archive_label: text, snap_sha: text, shard_sha: text) -> DiamondPackageFixture:
+    val identity = PackageDescriptorIdentity(registry: DRILL_REGISTRY, name: name, version: version, kind: kind)
+    val archive_bytes = text_to_bytes_linear("SIMPLE-SPK-FIXTURE:" + archive_label + ":" + version + "\n")
+    val archive_sha = _drill_sha256(archive_bytes)
+    val encoded_deps = match encode_registry_dependencies(deps):
+        case Ok(v): v
+        case Err(reason): panic("Failed encoding drill deps: " + reason)
+    val artifact_record = SdnValue.Dict({
+        "sha256": SdnValue.String(archive_sha),
+        "length": SdnValue.Int(archive_bytes.len()),
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String(DRILL_HOST_TRIPLE), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})
+    })
+    val pkg_record = SdnValue.Dict({
+        "registry": SdnValue.String(identity.registry),
+        "name": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version),
+        "kind": SdnValue.String(identity.kind)
+    })
+    val sidecar_record = SdnValue.Dict({
+        "schema": SdnValue.String("simple-registry-release/1"),
+        "package": pkg_record,
+        "dependencies": encoded_deps,
+        "artifacts": SdnValue.Array([artifact_record])
+    })
+    val sidecar_bytes = text_to_bytes_linear(sdn_encode_canonical(sidecar_record) + "\n")
+    val sidecar_sha = _drill_sha256(sidecar_bytes)
+    val binding = PackageReleaseSidecarBinding(identity: identity, sha256: sidecar_sha, length: sidecar_bytes.len())
+    val sidecar = match decode_package_release_sidecar(sidecar_bytes, binding):
+        case Ok(s): s
+        case Err(reason): panic("Failed decoding drill sidecar: " + reason)
+    val locations = SdnValue.Dict({
+        archive_sha: SdnValue.Dict({
+            "length": SdnValue.Int(archive_bytes.len()),
+            "https": SdnValue.String("https://mirror.example/objects/sha256/" + archive_sha + ".spk")
+        })
+    })
+    val shard_ref = PackageReleaseShardReference(
+        generation: 5,
+        shard_sha256: shard_sha,
+        snapshot_sha256: snap_sha,
+        publisher_id: "drill-publisher-1",
+        policy_revision: 2,
+        expires_unix_seconds: 2000,
+        sidecar: binding,
+        locations: Some(locations)
+    )
+    DiamondPackageFixture(
+        identity: identity,
+        sidecar: sidecar,
+        sidecar_bytes: sidecar_bytes,
+        sidecar_binding: binding,
+        archive_bytes: archive_bytes,
+        archive_sha256: archive_sha,
+        shard_ref: shard_ref
+    )
+
+fn _write_pkg_objects(snap_dir: text, pkg: DiamondPackageFixture):
+    val obj_dir = snap_dir + "/objects/sha256"
+    assert(file_write_bytes(obj_dir + "/" + pkg.sidecar_binding.sha256 + ".sdn", pkg.sidecar_bytes))
+    assert(file_write_bytes(obj_dir + "/" + pkg.archive_sha256 + ".spk", pkg.archive_bytes))
+
+fn _build_offline_diamond_fixture(tag: text) -> OfflineDiamondFixture:
+    val pid = getpid()
+    val base_dir = "/tmp/simple_offline_diamond_{tag}_{pid}"
+    val snap_dir = base_dir + "/snapshot"
+    val obj_dir = snap_dir + "/objects/sha256"
+    assert(dir_create_all(obj_dir))
+
+    val policy_record = SdnValue.Dict({
+        "schema": SdnValue.String("simple-registry-policy/1"),
+        "registry": SdnValue.String(DRILL_REGISTRY),
+        "revision": SdnValue.Int(2),
+        "expires_unix_seconds": SdnValue.Int(2000),
+        "install_denials": SdnValue.Array([])
+    })
+    val policy_bytes = text_to_bytes_linear(sdn_encode_canonical(policy_record) + "\n")
+    val policy_sha = _drill_sha256(policy_bytes)
+    assert(file_write_bytes(obj_dir + "/" + policy_sha + ".sdn", policy_bytes))
+
+    val shard_bytes = text_to_bytes_linear("schema: \"simple-registry-release-shard/1\"\nregistry: \"" + DRILL_REGISTRY + "\"\nshard: \"" + DRILL_SHARD + "\"\n")
+    val shard_sha = _drill_sha256(shard_bytes)
+    assert(file_write_bytes(obj_dir + "/" + shard_sha + ".sdn", shard_bytes))
+    assert(file_write_bytes(obj_dir + "/" + shard_sha + ".ed25519", _drill_sig_bytes(7u8)))
+
+    val snap_record = SdnValue.Dict({
+        "schema": SdnValue.String("simple-registry-snapshot/1"),
+        "registry": SdnValue.String(DRILL_REGISTRY),
+        "generation": SdnValue.Int(5),
+        "policy_revision": SdnValue.Int(2),
+        "issued_unix_seconds": SdnValue.Int(1000),
+        "expires_unix_seconds": SdnValue.Int(2000),
+        "policy": SdnValue.Dict({"sha256": SdnValue.String(policy_sha), "length": SdnValue.Int(policy_bytes.len())}),
+        "shards": SdnValue.Dict({DRILL_SHARD: SdnValue.String(shard_sha)})
+    })
+    val snap_bytes = text_to_bytes_linear(sdn_encode_canonical(snap_record) + "\n")
+    val snap_sha = _drill_sha256(snap_bytes)
+    assert(file_write_bytes(snap_dir + "/snapshot.sdn", snap_bytes))
+    assert(file_write_bytes(snap_dir + "/snapshot.ed25519", _drill_sig_bytes(9u8)))
+
+    val core_12 = _build_pkg_fixture(DRILL_LIB_CORE, "1.2.0", "library", [], "lib-core-12", snap_sha, shard_sha)
+    val core_15 = _build_pkg_fixture(DRILL_LIB_CORE, "1.5.0", "library", [], "lib-core-15", snap_sha, shard_sha)
+    val core_20 = _build_pkg_fixture(DRILL_LIB_CORE, "2.0.0", "library", [], "lib-core-20", snap_sha, shard_sha)
+    val lib_a = _build_pkg_fixture(DRILL_LIB_A, "1.0.0", "library", [_drill_dep(DRILL_LIB_CORE, "^1.0.0")], "lib-a", snap_sha, shard_sha)
+    val lib_b = _build_pkg_fixture(DRILL_LIB_B, "1.0.0", "library", [_drill_dep(DRILL_LIB_CORE, ">=1.5.0 <2.0.0")], "lib-b", snap_sha, shard_sha)
+    val app_pkg = _build_pkg_fixture(DRILL_APP, "1.0.0", "app",
+        [_drill_dep(DRILL_LIB_A, "^1.0.0"), _drill_dep(DRILL_LIB_B, "^1.0.0")], "app", snap_sha, shard_sha)
+
+    _write_pkg_objects(snap_dir, app_pkg)
+    _write_pkg_objects(snap_dir, lib_a)
+    _write_pkg_objects(snap_dir, lib_b)
+    _write_pkg_objects(snap_dir, core_15)
+
+    val host = _drill_host()
+    val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: None)
+    val root_sel = select_package_archive(app_pkg.sidecar.artifacts, request, host).unwrap()
+    val solved = solve_registry_package_graph(root_sel, app_pkg.sidecar,
+        [lib_a.sidecar, core_20.sidecar, lib_b.sidecar, core_12.sidecar, core_15.sidecar], host).unwrap()
+    val lock_bytes = encode_registry_graph_lock(solved, DRILL_INPUTS_DIGEST).unwrap()
+    val lock = decode_registry_graph_lock(lock_bytes, DRILL_INPUTS_DIGEST).unwrap()
+
+    val snapshot = PackageSnapshotReference(
+        sha256: snap_sha,
+        generation: 5,
+        policy_revision: 2,
+        expires_unix_seconds: 2000,
+        policy_sha256: policy_sha,
+        policy_length: policy_bytes.len(),
+        registry: DRILL_REGISTRY,
+        release_shard_key: _drill_key_bytes(2u8),
+        now_unix_seconds: 1500,
+        minimum_policy_revision: 2,
+        shards: SdnValue.Dict({DRILL_SHARD: SdnValue.String(shard_sha)})
+    )
+    val policy = PackageRegistryPolicy(
+        registry: DRILL_REGISTRY,
+        snapshot_sha256: snap_sha,
+        generation: 5,
+        revision: 2,
+        expires_unix_seconds: 2000,
+        denials: []
+    )
+    val catalog = PackageReleaseShardCatalog(
+        registry: DRILL_REGISTRY,
+        shard: DRILL_SHARD,
+        sha256: shard_sha,
+        snapshot_sha256: snap_sha,
+        releases: [app_pkg.shard_ref, lib_a.shard_ref, lib_b.shard_ref, core_15.shard_ref]
+    )
+    val root_plan = PackageRegistryInstallPlan(
+        selection: root_sel,
+        policy_context: PackageInstallPolicyContext(policy: policy, release: app_pkg.shard_ref, now_unix_seconds: 1500)
+    )
+    val root = PackageRegistryInstallRoot(
+        snapshot: snapshot,
+        catalog: catalog,
+        sidecar: app_pkg.sidecar,
+        plan: root_plan
+    )
+    OfflineDiamondFixture(
+        base_dir: base_dir,
+        snap_dir: snap_dir,
+        host: host,
+        lock: lock,
+        root: root,
+        snapshot: snapshot,
+        policy: policy,
+        snapshot_bytes: snap_bytes,
+        app_pkg: app_pkg,
+        lib_a_pkg: lib_a,
+        lib_b_pkg: lib_b,
+        lib_core_pkg: core_15
+    )
+
+fn _cleanup_dir(path: text):
+    dir_remove(path, true)
+
+fn _find_plan_version(nodes: [PackageRegistryInstallPlan], name: text) -> text:
+    for node in nodes:
+        if node.selection.identity.name == name:
+            return node.selection.identity.version
+    ""
+
+fn _find_selection(nodes: [PackageRegistryInstallPlan], name: text) -> PackageArchiveSelection:
+    for node in nodes:
+        if node.selection.identity.name == name:
+            return node.selection
+    panic("Missing planned node: " + name)
+
+describe "Offline frozen-lock diamond rebuild, expiry/tamper rejection, and air-gapped refresh":
+    context "valid offline snapshot directory and frozen diamond graph replay":
+        it "reads content-addressed diamond objects and replays app -> {lib_a, lib_b} -> lib_core deterministically":
+            step("Build an isolated offline snapshot directory for the four-package diamond graph")
+            val fx = _build_offline_diamond_fixture("valid")
+
+            step("Verify snapshot directory admission and all diamond packages map to the expected shard")
+            val validated_root = require_registry_snapshot_directory(fx.snap_dir)
+            expect(validated_root.is_ok()).to_equal(true)
+            expect(registry_release_shard_key(DRILL_APP).unwrap()).to_equal(DRILL_SHARD)
+            expect(registry_release_shard_key(DRILL_LIB_A).unwrap()).to_equal(DRILL_SHARD)
+            expect(registry_release_shard_key(DRILL_LIB_B).unwrap()).to_equal(DRILL_SHARD)
+            expect(registry_release_shard_key(DRILL_LIB_CORE).unwrap()).to_equal(DRILL_SHARD)
+
+            step("Read snapshot.sdn, snapshot.ed25519, and content-addressed sidecar .sdn objects offline")
+            val snap_read = read_offline_registry_snapshot(validated_root.unwrap(), false).unwrap()
+            expect(_drill_sha256(snap_read)).to_equal(fx.snapshot.sha256)
+            val sig_read = read_offline_registry_snapshot(validated_root.unwrap(), true).unwrap()
+            expect(sig_read.len()).to_equal(64)
+            val core_doc = read_offline_registry_document(validated_root.unwrap(), fx.lib_core_pkg.sidecar_binding.sha256).unwrap()
+            expect(core_doc).to_equal(fx.lib_core_pkg.sidecar_bytes)
+            val core_bound = read_offline_registry_bound_document(validated_root.unwrap(),
+                fx.lib_core_pkg.sidecar_binding.sha256, fx.lib_core_pkg.sidecar_binding.length).unwrap()
+            expect(core_bound).to_equal(fx.lib_core_pkg.sidecar_bytes)
+
+            step("Replay the frozen diamond lock against PackageRegistryMetadataSource.Offline")
+            val source = PackageRegistryMetadataSource.Offline(validated_root.unwrap())
+            val replayed = replay_authenticated_registry_graph(fx.lock, fx.root, source, fx.host)
+            expect(replayed.is_ok()).to_equal(true)
+            val plan = replayed.unwrap()
+            expect(plan.nodes.len()).to_equal(4)
+            expect(plan.graph.edges.len()).to_equal(4)
+            expect(_find_plan_version(plan.nodes, DRILL_APP)).to_equal("1.0.0")
+            expect(_find_plan_version(plan.nodes, DRILL_LIB_A)).to_equal("1.0.0")
+            expect(_find_plan_version(plan.nodes, DRILL_LIB_B)).to_equal("1.0.0")
+            expect(_find_plan_version(plan.nodes, DRILL_LIB_CORE)).to_equal("1.5.0")
+
+            step("Read the authenticated .spk archive bytes offline by SHA-256 selection")
+            val core_sel = _find_selection(plan.nodes, DRILL_LIB_CORE)
+            val core_spk = read_offline_registry_archive(validated_root.unwrap(), core_sel, 65536).unwrap()
+            expect(_drill_sha256(core_spk)).to_equal(fx.lib_core_pkg.archive_sha256)
+
+            _cleanup_dir(fx.base_dir)
+
+    context "tampered digest and malformed digest rejection":
+        it "fails closed on path traversal, malformed SHA-256 references, tampered sidecar bytes, and altered archive sizes":
+            val fx = _build_offline_diamond_fixture("tamper")
+            val root_dir = require_registry_snapshot_directory(fx.snap_dir).unwrap()
+
+            step("Reject relative paths, traversal paths, and malformed SHA-256 object digests")
+            expect(require_registry_snapshot_directory("relative/offline/snapshot").is_err()).to_equal(true)
+            expect(require_registry_snapshot_directory(fx.snap_dir + "/../escape").is_err()).to_equal(true)
+            expect(read_offline_registry_document(root_dir, "../escape").is_err()).to_equal(true)
+            expect(read_offline_registry_document(root_dir, "A".repeat(64)).is_err()).to_equal(true)
+            expect(read_offline_registry_bound_document(root_dir, "deadbeef", 8).is_err()).to_equal(true)
+
+            step("Tamper lib-core sidecar bytes on disk with identical byte length and expect replay refusal")
+            val core_sidecar_path = root_dir + "/objects/sha256/" + fx.lib_core_pkg.sidecar_binding.sha256 + ".sdn"
+            var tampered_sidecar: [u8] = []
+            for idx in 0..fx.lib_core_pkg.sidecar_bytes.len():
+                if idx == 0:
+                    tampered_sidecar.push(fx.lib_core_pkg.sidecar_bytes[idx] ^ 1u8)
+                else:
+                    tampered_sidecar.push(fx.lib_core_pkg.sidecar_bytes[idx])
+            assert(file_write_bytes(core_sidecar_path, tampered_sidecar))
+            val tampered_replay = replay_authenticated_registry_graph(fx.lock, fx.root,
+                PackageRegistryMetadataSource.Offline(root_dir), fx.host)
+            expect(tampered_replay.is_err()).to_equal(true)
+            match tampered_replay:
+                case Err(reason): expect(reason).to_contain("SHA-256 mismatch")
+                case Ok(_): panic("Tampered sidecar replay must fail closed")
+
+            step("Restore sidecar and truncate lib-core .spk archive on disk; expect archive read refusal")
+            assert(file_write_bytes(core_sidecar_path, fx.lib_core_pkg.sidecar_bytes))
+            val core_spk_path = root_dir + "/objects/sha256/" + fx.lib_core_pkg.archive_sha256 + ".spk"
+            assert(file_write_bytes(core_spk_path, text_to_bytes_linear("SHORT")))
+            val valid_plan = replay_authenticated_registry_graph(fx.lock, fx.root,
+                PackageRegistryMetadataSource.Offline(root_dir), fx.host).unwrap()
+            val core_sel = _find_selection(valid_plan.nodes, DRILL_LIB_CORE)
+            val truncated_spk = read_offline_registry_archive(root_dir, core_sel, 65536)
+            expect(truncated_spk.is_err()).to_equal(true)
+            match truncated_spk:
+                case Err(reason): expect(reason).to_contain("length differs")
+                case Ok(_): panic("Truncated offline archive must fail closed")
+
+            _cleanup_dir(fx.base_dir)
+
+    context "expired snapshot and missing signature rejection":
+        it "fails closed when snapshot or policy is expired, signature is missing/truncated, or export regresses":
+            val fx = _build_offline_diamond_fixture("expiry")
+            val root_dir = require_registry_snapshot_directory(fx.snap_dir).unwrap()
+
+            step("Advance trusted replay clock to snapshot expiry and expect fail-closed replay refusal")
+            var expired_root = fx.root
+            expired_root.plan = PackageRegistryInstallPlan(
+                selection: fx.root.plan.selection,
+                policy_context: PackageInstallPolicyContext(
+                    policy: fx.policy,
+                    release: fx.app_pkg.shard_ref,
+                    now_unix_seconds: 2000
+                )
+            )
+            val expired_replay = replay_authenticated_registry_graph(fx.lock, expired_root,
+                PackageRegistryMetadataSource.Offline(root_dir), fx.host)
+            expect(expired_replay.is_err()).to_equal(true)
+            match expired_replay:
+                case Err(reason): expect(reason).to_contain("expired")
+                case Ok(_): panic("Expired snapshot replay must fail closed")
+
+            step("Reject empty detached signature in verify_package_snapshot")
+            val trust = PackageSnapshotTrust(
+                registry: DRILL_REGISTRY,
+                snapshot_key: _drill_key_bytes(1u8),
+                release_shard_key: _drill_key_bytes(2u8),
+                now_unix_seconds: 1500,
+                minimum_generation: 5,
+                previous_sha256: Some(fx.snapshot.sha256),
+                minimum_policy_revision: 2
+            )
+            val unsigned_check = verify_package_snapshot(fx.snapshot_bytes, [], trust)
+            expect(unsigned_check.is_err()).to_equal(true)
+            match unsigned_check:
+                case Err(reason): expect(reason).to_contain("detached signature")
+                case Ok(_): panic("Unsigned snapshot must fail closed")
+
+            step("Reject missing or truncated snapshot.ed25519 in offline snapshot directory")
+            val sig_path = root_dir + "/snapshot.ed25519"
+            assert(file_delete(sig_path))
+            expect(read_offline_registry_snapshot(root_dir, true).is_err()).to_equal(true)
+            assert(file_write_bytes(sig_path, text_to_bytes_linear("too-short-sig")))
+            expect(read_offline_registry_snapshot(root_dir, true).is_err()).to_equal(true)
+
+            step("Reject expired export window and generation rollback in export_unsigned_package_snapshot")
+            val expired_export = PackageSnapshotExportInput(
+                registry: DRILL_REGISTRY,
+                generation: 6,
+                previous_generation: 5,
+                policy_revision: 3,
+                previous_policy_revision: 2,
+                previous_denial_content_sha256: Some(_drill_sha256(text_to_bytes_linear("[]\n"))),
+                issued_unix_seconds: 1000,
+                now_unix_seconds: 2000,
+                expires_unix_seconds: 2000,
+                snapshot_public_key: _drill_key_bytes(1u8),
+                release_shard_public_key: _drill_key_bytes(2u8),
+                releases: [],
+                denials: []
+            )
+            expect(export_unsigned_package_snapshot(expired_export).is_err()).to_equal(true)
+
+            var rollback_export = expired_export
+            rollback_export.generation = 5
+            rollback_export.now_unix_seconds = 1500
+            rollback_export.expires_unix_seconds = 2500
+            expect(export_unsigned_package_snapshot(rollback_export).is_err()).to_equal(true)
+
+            _cleanup_dir(fx.base_dir)
+
+    context "interrupted activation containment and dependency failure diagnosis":
+        it "keeps active generation A launchable and names the failed dependency when generation B replay fails":
+            val fx = _build_offline_diamond_fixture("interrupt")
+            val root_dir = require_registry_snapshot_directory(fx.snap_dir).unwrap()
+            val prefix_dir = fx.base_dir + "/prefix"
+            val gen_a_dir = prefix_dir + "/generations/gen-1.0.0-a"
+            val pointer_path = prefix_dir + "/active_generation.sdn"
+            val gen_a_entry = gen_a_dir + "/app.spl"
+
+            step("Stage active generation A with a launchable entrypoint and verify it exits 0")
+            assert(dir_create_all(gen_a_dir))
+            assert(file_write(gen_a_entry, "fn main():\n    print \"generation: \\\"gen-1.0.0-a\\\"\"\n    print \"status: \\\"launchable\\\"\"\n"))
+            val pointer_a = "active_generation: \"gen-1.0.0-a\"\nstatus: \"active\"\nentrypoint: \"" + gen_a_entry + "\"\n"
+            assert(file_write(pointer_path, pointer_a))
+            val (a1_out, a1_err, a1_rc) = process_run(_simple_bin(), ["run", gen_a_entry])
+            expect(a1_rc).to_equal(0)
+            expect(a1_out).to_contain("generation: \"gen-1.0.0-a\"")
+            expect(a1_out).to_contain("status: \"launchable\"")
+
+            step("Simulate generation B replay where lib-core is absent from the offline catalog")
+            var incomplete_root = fx.root
+            incomplete_root.catalog = PackageReleaseShardCatalog(
+                registry: DRILL_REGISTRY,
+                shard: DRILL_SHARD,
+                sha256: fx.root.catalog.sha256,
+                snapshot_sha256: fx.snapshot.sha256,
+                releases: [fx.app_pkg.shard_ref, fx.lib_a_pkg.shard_ref, fx.lib_b_pkg.shard_ref]
+            )
+            val missing_dep_res = replay_authenticated_registry_graph(fx.lock, incomplete_root,
+                PackageRegistryMetadataSource.Offline(root_dir), fx.host)
+            expect(missing_dep_res.is_err()).to_equal(true)
+            match missing_dep_res:
+                case Err(reason):
+                    expect(reason).to_contain(DRILL_LIB_CORE)
+                    expect(reason).to_contain("1.5.0")
+                case Ok(_): panic("Missing dependency replay must fail closed")
+
+            step("Simulate generation B replay where lib-b sidecar digest drifts in the catalog")
+            var drifted_b_ref = fx.lib_b_pkg.shard_ref
+            drifted_b_ref.sidecar = PackageReleaseSidecarBinding(
+                identity: fx.lib_b_pkg.identity,
+                sha256: "f".repeat(64),
+                length: fx.lib_b_pkg.sidecar_binding.length
+            )
+            var drifted_root = fx.root
+            drifted_root.catalog = PackageReleaseShardCatalog(
+                registry: DRILL_REGISTRY,
+                shard: DRILL_SHARD,
+                sha256: fx.root.catalog.sha256,
+                snapshot_sha256: fx.snapshot.sha256,
+                releases: [fx.app_pkg.shard_ref, fx.lib_a_pkg.shard_ref, drifted_b_ref, fx.lib_core_pkg.shard_ref]
+            )
+            val drifted_res = replay_authenticated_registry_graph(fx.lock, drifted_root,
+                PackageRegistryMetadataSource.Offline(root_dir), fx.host)
+            expect(drifted_res.is_err()).to_equal(true)
+            match drifted_res:
+                case Err(reason):
+                    expect(reason).to_contain(DRILL_LIB_B)
+                    expect(reason).to_contain("sidecar digest differs")
+                case Ok(_): panic("Drifted dependency sidecar replay must fail closed")
+
+            step("Confirm active generation A pointer is untouched and generation A remains launchable")
+            expect(file_read(pointer_path)).to_equal(pointer_a)
+            val (a2_out, a2_err, a2_rc) = process_run(_simple_bin(), ["run", gen_a_entry])
+            expect(a2_rc).to_equal(0)
+            expect(a2_out).to_contain("generation: \"gen-1.0.0-a\"")
+            expect(a2_out).to_contain("status: \"launchable\"")
+
+            _cleanup_dir(fx.base_dir)
+
+    context "air-gapped offline refresh guide":
+        it "publishes connected-host export, disconnected rebuild, expiry refresh, and deterministic rollback procedures":
+            step("Verify air-gapped offline refresh guide exists on disk")
+            expect(file_exists(AIRGAP_GUIDE_PATH)).to_equal(true)
+
+            step("Verify guide covers diamond export, disconnected frozen rebuild, expiry handling, and rollback")
+            val guide = file_read(AIRGAP_GUIDE_PATH)
+            expect(guide).to_contain("snapshot.sdn")
+            expect(guide).to_contain("snapshot.ed25519")
+            expect(guide).to_contain("objects/sha256/")
+            expect(guide).to_contain(".spk")
+            expect(guide).to_contain("--frozen --offline")
+            expect(guide).to_contain("--registry-snapshot-dir=")
+            expect(guide).to_contain("--registry-lock=")
+            expect(guide).to_contain("expires_unix_seconds")
+            expect(guide).to_contain("Air-Gapped Refresh Procedure")
+            expect(guide).to_contain("Interrupted Activation Containment")
+            expect(guide).to_contain("Deterministic Rollback")
+            expect(guide).to_contain("active.sdn")
+            expect(guide).to_contain("previous_receipt_sha256")

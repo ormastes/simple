@@ -1,0 +1,65 @@
+use std.spec.*
+use std.spec.step
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.{HirBlock, HirExpr, HirExprKind, HirMatchArm, HirPattern, HirPatternKind}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolTable}
+use compiler.hir.exhaustiveness.value_match_coverage.{vm_check_arms}
+
+fn member_arm(name: text, guarded: bool) -> HirMatchArm:
+    val span = Span.empty()
+    val type_ = HirType(kind: HirTypeKind.Named(SymbolId(id: 1), []), span: span)
+    val guard = HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: type_, span: span)
+    val pattern = HirPattern(kind: HirPatternKind.Enum(type_, name, nil), has_type_: false, type_: type_, span: span)
+    val body = HirBlock(stmts: [], has: true, value: guard, span: span)
+    HirMatchArm(pattern: pattern, has_guard: guarded, guard: guard, body: body, span: span)
+
+describe "value match ordered membership projection":
+    it "preserves ordering and multiplicity across the ordered fast-path threshold":
+        step("Verify: 31, 32, and 33 covered names preserve the declaration-order missing output")
+        for count in [31, 32, 33]:
+            var names: [text] = ["MissingZ"]
+            var arms: [HirMatchArm] = []
+            for i in 0..count:
+                names = names.push("V{i}")
+                arms = arms.push(member_arm("V{i}", false))
+            names = names.push("MissingA")
+            names = names.push("MissingZ")
+            arms = arms.push(member_arm("MissingA", true))
+            val verdict = vm_check_arms(arms, SymbolTable.new(), "enum", names)
+            expect(verdict.exhaustive).to_equal(false)
+            expect(verdict.missing).to_equal("MissingZ, MissingA, MissingZ")
+
+    it "keeps guarded coverage and duplicate coverage semantics on a large enum":
+        step("Verify: 256 names, unrelated coverage and duplicate coverage preserve the missing variant")
+        var names: [text] = []
+        var arms: [HirMatchArm] = []
+        for i in 0..256:
+            names = names.push("V{i}")
+            arms = arms.push(member_arm("V{i}", i == 117))
+        arms = arms.push(member_arm("V0", false))
+        arms = arms.push(member_arm("Unrelated", false))
+        val verdict = vm_check_arms(arms, SymbolTable.new(), "enum", names)
+        expect(verdict.exhaustive).to_equal(false)
+        expect(verdict.missing).to_equal("V117")
+        arms = arms.push(member_arm("V117", false))
+        val full = vm_check_arms(arms, SymbolTable.new(), "enum", names)
+        expect(full.exhaustive).to_equal(true)
+        expect(full.missing).to_equal("")
+
+    it "preserves exact membership with reverse coverage and Unicode and prefix names":
+        step("Verify: ordered projection uses exact text equality without changing variant order")
+        var names: [text] = ["é", "a", "aa", "A", "中", "😀", "", "Z", "a"]
+        var arms: [HirMatchArm] = []
+        for i in 0..64:
+            names = names.push("R{i}")
+            arms = arms.push(member_arm("R{63-i}", false))
+        arms = arms.push(member_arm("a", false))
+        arms = arms.push(member_arm("é", false))
+        val verdict = vm_check_arms(arms, SymbolTable.new(), "enum", names)
+        expect(verdict.exhaustive).to_equal(false)
+        expect(verdict.missing).to_equal("aa, A, 中, 😀, , Z")
+
+    it "preserves empty and unknown owner errors":
+        step("Verify: no ordered coverage bypasses non-literal and unresolved diagnostics")
+        expect(vm_check_arms([], SymbolTable.new(), "other", []).missing).to_equal("non-literal values")
+        expect(vm_check_arms([], SymbolTable.new(), "unresolved", []).missing).to_equal("could not resolve enum owner")

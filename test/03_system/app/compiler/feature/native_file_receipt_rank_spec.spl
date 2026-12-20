@@ -1,0 +1,126 @@
+# @cover src/app/compiler_perf/native_file_receipt_rank.spl 80%
+# codex-system-test
+"""# Native file-worker wall interval ranking
+
+Use the actual native receipt codec. Do not fabricate per-file measurements
+from global phase totals, split role stamps, or identical batch intervals.
+"""
+use std.spec.*
+use app.compiler_perf.native_file_receipt_rank.{rank_native_file_receipts_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{NativeFileWorkerReceiptV1,
+    native_file_worker_receipt_encode_v1, native_file_worker_rank_source_v1}
+
+fn receipt(module: text, hs: i64, hd: i64, dr: i64, md: i64, od: i64, status: text, object: text, source_path: text = "") -> text:
+    native_file_worker_receipt_encode_v1(NativeFileWorkerReceiptV1(module: module,
+        hir_start_ms: hs, hir_done_ms: hd, deps_ready_ms: dr,
+        mir_done_ms: md, obj_done_ms: od, status: status, object: object, source_path: source_path))
+
+fn complete(module: text, hs: i64, od: i64) -> text:
+    receipt(module, hs, -1, -1, -1, od, "PASS", "obj/{module}.o", "src/{module}.spl")
+
+describe "Native file receipt ranking":
+    it "sorts by elapsed interval, not absolute clock or observer arrival order":
+        step("Rank independently clocked completed rows within one invocation")
+        val r = rank_native_file_receipts_v1([complete("late", 500, 550),
+            complete("a", 200, 280), complete("z", 20, 100), complete("zero", 1000, 1000)])
+        expect(r.ranked_count).to_equal(4)
+        expect(r.rows[0].module).to_equal("a")
+        expect(r.rows[1].module).to_equal("z")
+        expect(r.rows[0].wall_ms).to_equal(80)
+        expect(r.rows[0].source_path).to_equal("src/a.spl")
+        expect(r.rows[2].wall_ms).to_equal(50)
+        expect(r.rows[3].wall_ms).to_equal(0)
+        expect(r.cache_state).to_equal("unavailable")
+
+    it "keeps exactly the top twenty rows and reports full coverage":
+        step("Provide more than twenty nonoverlapping measured intervals")
+        var rows: [text] = []
+        for i in 0..25:
+            rows = rows.push(complete("m{i}", 100 * i, 100 * i + i))
+        val r = rank_native_file_receipts_v1(rows)
+        expect(r.receipt_count).to_equal(25)
+        expect(r.ranked_count).to_equal(25)
+        expect(r.rows.len()).to_equal(20)
+        expect(r.rows[0].wall_ms).to_equal(24)
+        expect(r.rows[9].wall_ms).to_equal(15)
+        expect(r.rows[10].wall_ms).to_equal(14)
+        expect(r.rows[19].wall_ms).to_equal(5)
+
+    it "keeps missing timestamps, failed status, malformed rows and duplicate modules out":
+        step("Check mixed observed and non-attributable native receipts")
+        val r = rank_native_file_receipts_v1([
+            receipt("full", 10, 12, 14, 17, 20, "PASS", "o/full.o", "src/full.spl"),
+            receipt("hir-only", 1, 2, -1, -1, -1, "PASS", ""),
+            receipt("mir-only", -1, -1, -1, 4, 5, "PASS", "o/mir.o"),
+            receipt("incomplete", 1, -1, -1, -1, -1, "CLOSURE-INCOMPLETE", ""),
+            receipt("failed", 2, -1, -1, 3, 4, "FAILED", ""),
+            receipt("out-of-order", 100, 9, -1, -1, 110, "PASS", "o/bad.o"),
+            receipt("no-object", 1, -1, -1, -1, 8, "PASS", ""),
+            "invalid line",
+            complete("duplicate-field", 10, 30) + "obj_done_ms=99\n",
+            complete("dupe", 20, 22), complete("dupe", 23, 26)])
+        expect(r.receipt_count).to_equal(11)
+        expect(r.ranked_count).to_equal(1)
+        expect(r.rows[0].module).to_equal("full")
+        expect(r.rows[0].wall_ms).to_equal(10)
+        expect(r.unknown_count).to_equal(3)
+        expect(r.failed_count).to_equal(1)
+        expect(r.invalid_count).to_equal(4)
+        expect(r.ambiguous_count).to_equal(2)
+
+    it "does not rank a potentially shared batch interval as two file costs":
+        step("Reject exact duplicate boundaries for distinct modules")
+        val r = rank_native_file_receipts_v1([complete("batch-a", 10, 20),
+            complete("batch-b", 10, 20), complete("single", 30, 40)])
+        expect(r.ranked_count).to_equal(1)
+        expect(r.ambiguous_count).to_equal(2)
+        expect(r.rows[0].module).to_equal("single")
+
+    it "counts failed and unproved siblings before accepting a wall interval":
+        step("A successful row shares boundaries with failed or objectless siblings")
+        val r = rank_native_file_receipts_v1([
+            complete("with-failed", 10, 20),
+            receipt("failed-sibling", 10, -1, -1, -1, 20, "FAILED", ""),
+            complete("with-objectless", 30, 40),
+            receipt("objectless", 30, -1, -1, -1, 40, "PASS", ""),
+            receipt("historical", 50, -1, -1, -1, 60, "PASS", "o/old.o"),
+            complete("isolated", 70, 80)])
+        expect(r.ranked_count).to_equal(1)
+        expect(r.rows[0].module).to_equal("isolated")
+        expect(r.failed_count).to_equal(1)
+        expect(r.invalid_count).to_equal(1)
+        expect(r.unknown_count).to_equal(1)
+        expect(r.ambiguous_count).to_equal(2)
+        val legacy = NativeFileWorkerReceiptV1(module: "legacy", hir_start_ms: 10, hir_done_ms: -1,
+            deps_ready_ms: -1, mir_done_ms: -1, obj_done_ms: 20, status: "PASS", object: "o/legacy.o")
+        val older = rank_native_file_receipts_v1([native_file_worker_receipt_encode_v1(legacy)])
+        expect(older.ranked_count).to_equal(0)
+        expect(older.unknown_count).to_equal(1)
+
+    it "withholds attribution until the actual sealed HIR and MIR identities agree":
+        step("Prove the profile stamp from one successful unit and its recorded source")
+        val hir = ["src/a.spl"]
+        val mir = ["a"]
+        expect(native_file_worker_rank_source_v1(hir, mir, "a", "src/a.spl", true)).to_equal("src/a.spl")
+        expect(native_file_worker_rank_source_v1(hir, mir, "a", "src/b.spl", true)).to_equal("")
+        expect(native_file_worker_rank_source_v1(hir, mir, "b", "src/a.spl", true)).to_equal("")
+        expect(native_file_worker_rank_source_v1(hir, mir, "a", "", true)).to_equal("")
+        expect(native_file_worker_rank_source_v1(hir, mir, "a", "src/a.spl", false)).to_equal("")
+        expect(native_file_worker_rank_source_v1([], mir, "a", "src/a.spl", true)).to_equal("")
+        expect(native_file_worker_rank_source_v1(["src/a.spl", "src/b.spl"], mir, "a", "src/a.spl", true)).to_equal("")
+        expect(native_file_worker_rank_source_v1(hir, ["a", "b"], "a", "src/a.spl", true)).to_equal("")
+
+    it "does not rank two completed modules claiming the same source path":
+        step("Identify multiply attributed file identity")
+        val r = rank_native_file_receipts_v1([
+            receipt("a", 10, -1, -1, -1, 20, "PASS", "o/a.o", "src/a.spl"),
+            receipt("b", 30, -1, -1, -1, 40, "PASS", "o/b.o", "src/a.spl")])
+        expect(r.ranked_count).to_equal(0)
+        expect(r.ambiguous_count).to_equal(2)
+
+    it "reports empty evidence without inventing a measured row":
+        step("Rank an empty ledger")
+        val r = rank_native_file_receipts_v1([])
+        expect(r.receipt_count).to_equal(0)
+        expect(r.ranked_count).to_equal(0)
+        expect(r.rows.len()).to_equal(0)

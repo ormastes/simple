@@ -1,0 +1,122 @@
+#![allow(export_outside_init)] # reason: mod.spl is the unified package facade re-exporting config_loader, bg_cache_builder, and packed_lib_builder
+
+# Unified Script Cache Facade
+#
+# Bridges declarative configuration (`config/script_compile.sdn` + env + CLI),
+# host loading (`config_loader`), non-blocking background cache compilation
+# (`bg_cache_builder`), and switchable `.lsm`/grouped-`dynlib` packed library
+# construction (`packed_lib_builder`).
+
+use std.common.script_host.script_compile_config.{
+    ScriptArtifactFormat,
+    ScriptCompileTargetKind,
+    ScriptCompileConfig,
+    script_compile_config_default,
+    script_compile_config_parse_sdn,
+    script_compile_config_apply_sdn,
+    script_compile_dynlib_ext,
+    script_compile_resolve_format,
+    script_compile_should_bg_build,
+    script_compile_apply_env_and_args,
+    script_compile_cache_key_v1
+}
+use std.nogc_sync_mut.script_cache.config_loader.{
+    script_compile_config_user_path,
+    script_compile_config_load_from_paths,
+    script_compile_config_load_with_repo_root,
+    script_compile_config_load,
+    script_compile_config_resolve_host,
+    script_compile_config_host_dynlib_ext
+}
+use std.nogc_sync_mut.script_cache.bg_cache_builder.{
+    ScriptCachePolicy,
+    ScriptCacheArtifactSpec,
+    ScriptCacheRunDecision,
+    ScriptCacheLookupResult,
+    ScriptCacheBgDispatchResult,
+    script_cache_default_policy,
+    script_cache_host_triple,
+    script_cache_dynlib_ext,
+    script_cache_format_ext,
+    script_cache_resolve_format_v1,
+    script_cache_sanitize_key,
+    script_cache_runs_path,
+    script_cache_inflight_lock_path,
+    script_cache_artifact_path,
+    script_cache_meta_path,
+    script_cache_verify_magic_bytes_v1,
+    script_cache_verify_magic_v1,
+    script_cache_render_meta_sdn_v1,
+    script_cache_record_run_v1,
+    script_cache_lookup_v1,
+    script_cache_active_inflight_count_v1,
+    script_cache_publish_artifact_v1,
+    script_cache_promote_staged_v1,
+    script_cache_enqueue_bg_v1
+}
+use std.nogc_sync_mut.script_cache.packed_lib_builder.{
+    PackedLibPolicy,
+    PackedLibModuleInput,
+    PackedLibModCacheEntry,
+    PackedLibBuildResult,
+    PackedLibLoadPlan,
+    packed_lib_default_policy,
+    packed_lib_policy_from_script_cache,
+    script_lib_compute_digest_v1,
+    script_lib_pack_lsm_v1,
+    script_lib_pack_dynlib_v1,
+    script_lib_pack_v1,
+    script_lib_load_plan_v1
+}
+
+export use std.common.script_host.script_compile_config.*
+export use std.nogc_sync_mut.script_cache.config_loader.*
+export use std.nogc_sync_mut.script_cache.bg_cache_builder.*
+export use std.nogc_sync_mut.script_cache.packed_lib_builder.*
+
+fn _artifact_format_text(fmt: ScriptArtifactFormat) -> text:
+    match fmt:
+        case ScriptArtifactFormat.Auto: "auto"
+        case ScriptArtifactFormat.Smf: "smf"
+        case ScriptArtifactFormat.Dynlib: "dynlib"
+
+pub fn script_cache_policy_from_config(cfg: ScriptCompileConfig) -> ScriptCachePolicy:
+    """Convert a loaded `ScriptCompileConfig` into a runtime `ScriptCachePolicy`."""
+    ScriptCachePolicy(
+        artifact_format: _artifact_format_text(cfg.artifact_format),
+        pack_libraries: cfg.pack_libraries,
+        background: cfg.background,
+        cache_dir: cfg.cache_dir,
+        leaf_script_bg_min_runs: cfg.leaf_script_bg_min_runs,
+        max_bg_workers: cfg.max_bg_workers,
+        web_hostile_format: cfg.web_hostile_format
+    )
+
+pub fn script_cache_packed_policy_from_config(cfg: ScriptCompileConfig) -> PackedLibPolicy:
+    """Convert a loaded `ScriptCompileConfig` into a `PackedLibPolicy`."""
+    packed_lib_policy_from_script_cache(script_cache_policy_from_config(cfg))
+
+pub fn script_cache_load_policy(repo_root: text = "", cli_args: [text] = []) -> Result<ScriptCachePolicy, text>:
+    """Load config from repo/user SDN, env vars, and CLI flags into a `ScriptCachePolicy`."""
+    val loaded = script_compile_config_load_with_repo_root(repo_root, cli_args)
+    match loaded:
+        case Ok(cfg): Ok(script_cache_policy_from_config(cfg))
+        case Err(err): Err(err)
+
+@allow(primitive_api) # reason: compile_cb and link_cb mirror script_lib_pack_v1 child process exit-code callbacks
+@allow(too_many_arguments) # reason: mirrors script_lib_pack_v1 signature
+@allow(unnamed_duplicate_typed_args) # reason: mirrors script_lib_pack_v1 signature with config bridge
+pub fn script_lib_pack_with_config_v1(
+    cfg: ScriptCompileConfig,
+    lib_id: text,
+    modules: [PackedLibModuleInput],
+    out_path_or_dir: text,
+    abi_version: text,
+    target_triple: text,
+    compile_cb: fn(PackedLibModuleInput, text) -> i64,
+    link_cb: fn(text, [PackedLibModCacheEntry], text) -> i64,
+    target_kind: text = "trusted_library"
+) -> PackedLibBuildResult:
+    """Pack a multi-module script library using the effective `ScriptCompileConfig` policy."""
+    val policy = script_cache_packed_policy_from_config(cfg)
+    script_lib_pack_v1(policy, lib_id, modules, out_path_or_dir, abi_version, target_triple, compile_cb, link_cb, target_kind)

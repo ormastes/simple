@@ -1,0 +1,55 @@
+"""
+## Purpose and audience
+Purpose: Integration: nested-return summaries keep text-level surface agreement and a foreign root through the full lowering.
+Audience: compiler engineers maintaining robust-boundary origin facts (todo 903).
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines.
+## Compatibility and limitations
+One file at a time; cross-module tracking is lane L7 and not covered here.
+"""
+# @req: REQ-DIAG-POLICY-001
+
+use std.spec.*
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.semantics.lint.bound_origin_facts.{bound_origin_facts}
+use compiler.semantics.lint.hir_origin_table.{hir_origin_table_for_module, hir_origin_table_facts, HirOriginTable, ValueSemanticOrigin}
+
+fn table_of(source: text) -> HirOriginTable:
+    val parsed = parse_full_frontend(source, "origin_fixture.spl", "origin_fixture", Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var lowering = HirLowering.with_filename("origin_fixture.spl")
+    hir_origin_table_for_module(lowering.lower_module(parsed))
+
+fn root_of(src: text, subject: text) -> text:
+    for f in hir_origin_table_facts(table_of(src)):
+        if f.subject == subject:
+            return f.root_origin
+    "missing"
+
+fn surface_of(src: text, subject: text) -> text:
+    for f in bound_origin_facts(src, "origin_fixture.spl"):
+        if f.subject == subject:
+            return f.origin
+    "missing"
+
+val NESTED_SRC = "extern fn c_read() -> i32\nfn guarded(n: i64) -> i32:\n    if n > 0:\n        return c_read() as i32\n    0\nfn outer(n: i64) -> i32:\n    guarded(n)\nfn consumer() -> i32:\n    val a = outer(1)\n    a\n"
+val ADAPTER_SRC = "extern fn c_read() -> i32\n@unsafe(reason: \"adapter\", capabilities: [ffi])\nfn tame(n: i64) -> i32:\n    if n > 0:\n        return c_read() as i32\n    0\nfn outer(n: i64) -> i32:\n    tame(n)\nfn consumer() -> i32:\n    val a = outer(1)\n    a\n"
+
+describe "HIR origin nested-return summaries (integration)":
+    it "keeps the text-level surface origin as call while the root is foreign":
+        # @req: REQ-DIAG-POLICY-001
+        step("nested cast return behind a wrapper hop")
+        expect(surface_of(NESTED_SRC, "a")).to_equal("call")
+        expect(root_of(NESTED_SRC, "a")).to_equal("extern_return")
+
+    it "leaves the root non-foreign behind an ffi adapter":
+        # @req: REQ-DIAG-POLICY-001
+        step("tame is the boundary")
+        expect(surface_of(ADAPTER_SRC, "a")).to_equal("call")
+        expect(root_of(ADAPTER_SRC, "a")).to_equal("call")

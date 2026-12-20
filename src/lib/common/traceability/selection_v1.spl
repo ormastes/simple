@@ -1,0 +1,159 @@
+#![allow(primitive_api)] # Selection state tracks pin/attempt booleans and history depth
+"""Shared Caret / Slop / IDE / CLI / MCP TraceSelectionV1 state and history isolation."""
+# @req REQ-CARET-TRC-V2-001
+
+use std.common.traceability.model.{TraceNodeKind}
+
+pub enum TraceRevisionPinModeV1:
+    FollowAgentWorktree
+    PinnedSnapshot
+
+pub struct TraceSelectionFilterV1:
+    feature_key: text
+    target_profile: text
+    only_gaps: bool
+    show_inferred_edges: bool
+
+pub struct TraceSelectionFrameV1:
+    entity_id: text
+    entity_kind: TraceNodeKind
+    snapshot_id: text
+    attempt_id: text?
+    step_index: i64?
+    filters: TraceSelectionFilterV1
+
+pub struct TraceSelectionV1:
+    repository_id: text
+    snapshot_id: text
+    graph_generation_id: text
+    entity_id: text
+    entity_kind: TraceNodeKind
+    worktree_or_agent_id: text
+    pin_mode: TraceRevisionPinModeV1
+    attempt_id: text?
+    step_index: i64?
+    target_profile: text
+    filters: TraceSelectionFilterV1
+    back_stack: [TraceSelectionFrameV1]
+
+pub fn trace_selection_default_filter_v1() -> TraceSelectionFilterV1:
+    TraceSelectionFilterV1(feature_key: "", target_profile: "", only_gaps: false, show_inferred_edges: false)
+
+pub fn trace_selection_new_v1(
+    repository_id: text,
+    snapshot_id: text,
+    graph_generation_id: text,
+    entity_id: text,
+    entity_kind: TraceNodeKind,
+    worktree_or_agent_id: text
+) -> TraceSelectionV1:
+    TraceSelectionV1(
+        repository_id: repository_id,
+        snapshot_id: snapshot_id,
+        graph_generation_id: graph_generation_id,
+        entity_id: entity_id,
+        entity_kind: entity_kind,
+        worktree_or_agent_id: worktree_or_agent_id,
+        pin_mode: TraceRevisionPinModeV1.FollowAgentWorktree,
+        attempt_id: None,
+        step_index: None,
+        target_profile: "host-default",
+        filters: trace_selection_default_filter_v1(),
+        back_stack: []
+    )
+
+pub fn trace_selection_push_frame_v1(
+    sel: TraceSelectionV1,
+    next_entity_id: text,
+    next_kind: TraceNodeKind,
+    next_attempt_id: text?,
+    next_step_index: i64?
+) -> TraceSelectionV1:
+    val frame = TraceSelectionFrameV1(
+        entity_id: sel.entity_id,
+        entity_kind: sel.entity_kind,
+        snapshot_id: sel.snapshot_id,
+        attempt_id: sel.attempt_id,
+        step_index: sel.step_index,
+        filters: sel.filters
+    )
+    var stack = sel.back_stack
+    stack.push(frame)
+    TraceSelectionV1(
+        repository_id: sel.repository_id,
+        snapshot_id: sel.snapshot_id,
+        graph_generation_id: sel.graph_generation_id,
+        entity_id: next_entity_id,
+        entity_kind: next_kind,
+        worktree_or_agent_id: sel.worktree_or_agent_id,
+        pin_mode: sel.pin_mode,
+        attempt_id: next_attempt_id,
+        step_index: next_step_index,
+        target_profile: sel.target_profile,
+        filters: sel.filters,
+        back_stack: stack
+    )
+
+pub fn trace_selection_pop_frame_v1(sel: TraceSelectionV1) -> TraceSelectionV1:
+    if sel.back_stack.len() == 0:
+        return sel
+    val last_idx = sel.back_stack.len() - 1
+    val prev = sel.back_stack[last_idx]
+    var trimmed: [TraceSelectionFrameV1] = []
+    var i = 0
+    while i < last_idx:
+        trimmed.push(sel.back_stack[i])
+        i = i + 1
+    TraceSelectionV1(
+        repository_id: sel.repository_id,
+        snapshot_id: prev.snapshot_id,
+        graph_generation_id: sel.graph_generation_id,
+        entity_id: prev.entity_id,
+        entity_kind: prev.entity_kind,
+        worktree_or_agent_id: sel.worktree_or_agent_id,
+        pin_mode: sel.pin_mode,
+        attempt_id: prev.attempt_id,
+        step_index: prev.step_index,
+        target_profile: sel.target_profile,
+        filters: prev.filters,
+        back_stack: trimmed
+    )
+
+pub fn trace_selection_switch_agent_v1(
+    sel: TraceSelectionV1,
+    agent_id: text,
+    agent_snapshot_id: text
+) -> TraceSelectionV1:
+    """When FollowAgentWorktree is active, switching agent updates snapshot; when Pinned, snapshot stays locked."""
+    val next_snap = if sel.pin_mode == TraceRevisionPinModeV1.PinnedSnapshot: sel.snapshot_id else: agent_snapshot_id
+    TraceSelectionV1(
+        repository_id: sel.repository_id,
+        snapshot_id: next_snap,
+        graph_generation_id: sel.graph_generation_id,
+        entity_id: sel.entity_id,
+        entity_kind: sel.entity_kind,
+        worktree_or_agent_id: agent_id,
+        pin_mode: sel.pin_mode,
+        attempt_id: sel.attempt_id,
+        step_index: sel.step_index,
+        target_profile: sel.target_profile,
+        filters: sel.filters,
+        back_stack: sel.back_stack
+    )
+
+pub fn trace_selection_accepts_attempt_v1(
+    sel: TraceSelectionV1,
+    attempt_agent_id: text,
+    attempt_snapshot_id: text
+) -> bool:
+    """Late arriving runs for another agent or old revision never clobber the active selection."""
+    if attempt_snapshot_id != sel.snapshot_id:
+        return false
+    if sel.worktree_or_agent_id != "" and attempt_agent_id != "" and attempt_agent_id != sel.worktree_or_agent_id:
+        return false
+    true
+
+export TraceRevisionPinModeV1, TraceSelectionFilterV1, TraceSelectionFrameV1, TraceSelectionV1
+export trace_selection_default_filter_v1, trace_selection_new_v1
+export trace_selection_push_frame_v1, trace_selection_pop_frame_v1
+export trace_selection_switch_agent_v1, trace_selection_accepts_attempt_v1

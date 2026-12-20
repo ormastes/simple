@@ -1,0 +1,58 @@
+# Reproducer spec for stage2_cache_reuse_sealed_hir_ledger_2026-10-12:
+# When SIMPLE_HIR_CACHE_DIR points at a sealed read-only HIR cache (e.g.
+# `stage2-native-cache/hir` after `chmod -R a-w`), establishing the transient
+# HIR/MIR/parse shard invocation ledger must fall back to a writable directory
+# instead of blocking with "cannot establish invocation ledger".
+#
+# @cover src/app/cli/shard_ledger_queue_v1.spl
+# @cover src/app/cli/native_build_main.spl
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_exists, dir_remove_all, env_get, env_set, env_unset, process_run, getpid, time_now_unix_micros}
+use app.cli.shard_ledger_queue_v1.{shard_ledger_queue_dir_with_fallback_v1}
+
+describe "sealed HIR cache ledger fallback reproducer":
+    it "establishes a writable HIR and MIR invocation ledger when cache dir is sealed read-only":
+        val base = "build/test_tmp/sealed_hir_ledger_{getpid()}_{time_now_unix_micros()}"
+        val sealed_hir = base + "/hir"
+        val fallback_tmp = base + "/tmp"
+        val _rm0 = dir_remove_all(base)
+        expect(dir_create_all(sealed_hir)).to_equal(true)
+        expect(dir_create_all(fallback_tmp)).to_equal(true)
+        val old_tmpdir = env_get("TMPDIR") ?? ""
+        val _st = env_set("TMPDIR", fallback_tmp)
+        val (_out, _err, chmod_rc) = process_run("/bin/chmod", ["-R", "a-w", sealed_hir])
+        expect(chmod_rc).to_equal(0)
+
+        val hir_q = shard_ledger_queue_dir_with_fallback_v1(
+            sealed_hir, "ambient SIMPLE_HIR_CACHE_DIR", "queue", "hir-shard")
+        val mir_q = shard_ledger_queue_dir_with_fallback_v1(
+            sealed_hir, "ambient SIMPLE_HIR_CACHE_DIR", "mir-queue", "mir-shard")
+        val parse_q = shard_ledger_queue_dir_with_fallback_v1(
+            sealed_hir, "SIMPLE_FRONTEND_CACHE_DIR", "parse-queue", "")
+
+        expect(hir_q != "").to_equal(true)
+        expect(mir_q != "").to_equal(true)
+        expect(parse_q != "").to_equal(true)
+        expect(dir_exists(hir_q)).to_equal(true)
+        expect(dir_exists(mir_q)).to_equal(true)
+        expect(dir_exists(parse_q)).to_equal(true)
+        expect(hir_q.starts_with(fallback_tmp)).to_equal(true)
+        expect(mir_q.starts_with(fallback_tmp)).to_equal(true)
+        expect(parse_q.starts_with(fallback_tmp)).to_equal(true)
+
+        val (_u1, _u2, _urc) = process_run("/bin/chmod", ["-R", "u+w", sealed_hir])
+        val _rt = if old_tmpdir == "": env_unset("TMPDIR") else: env_set("TMPDIR", old_tmpdir)
+        val _rm1 = dir_remove_all(base)
+
+    it "places ledgers inside the HIR cache dir when it is writable":
+        val base = "build/test_tmp/writable_hir_ledger_{getpid()}_{time_now_unix_micros()}"
+        val writable_hir = base + "/hir"
+        val _rm0 = dir_remove_all(base)
+        expect(dir_create_all(writable_hir)).to_equal(true)
+        val hir_q = shard_ledger_queue_dir_with_fallback_v1(
+            writable_hir, "ambient SIMPLE_HIR_CACHE_DIR", "queue", "hir-shard")
+        expect(hir_q.starts_with(writable_hir + "/queue-")).to_equal(true)
+        expect(dir_exists(hir_q)).to_equal(true)
+        val _rm1 = dir_remove_all(base)

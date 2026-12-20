@@ -1,0 +1,59 @@
+# @req REQ-TRC-003 REQ-TRC-012 REQ-TRC-013
+use std.spec.*
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBinaryDigest, TestDefinitionDigest, TestEventAtMicros}
+use std.common.traceability.run_plan.{TracePlannedCase, TraceRunPlan, TraceCaseEventFile, reconcile_trace_case_events}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+
+fn planned_pair(first: TraceCaseFacts?, last: TraceCaseFacts?) -> Result<bool, text>:
+    val planned = TracePlannedCase(case_id: "case", test_path: "a.spl", case_name: "work", test_definition_id: "def", lane_id: "lane")
+    val plan = TraceRunPlan(run_id: "run", subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: "binary", cases: [planned])
+    val events = [
+        TraceCaseEvent(case_name: "work", phase: "started", outcome: "not_finished", facts: first),
+        TraceCaseEvent(case_name: "work", phase: "finished", outcome: "passed", facts: last)]
+    val completion = reconcile_trace_case_events(plan, [TraceCaseEventFile(test_path: "a.spl", events: events)])?
+    Ok(completion.complete == TraceCompletenessV1.Complete)
+
+describe "Planned trace event identity":
+    it "rejects terminal evidence from a different attempt or parameter":
+        val start = TraceCaseFacts(attempt_id: Some("first"), parameter_digest: Some("params"))
+        val retry = TraceCaseFacts(attempt_id: Some("second"), parameter_digest: Some("params"))
+        val other = TraceCaseFacts(attempt_id: Some("first"), parameter_digest: Some("other"))
+        expect(planned_pair(Some(start), Some(retry)).is_err()).to_equal(true)
+        expect(planned_pair(Some(start), Some(other)).is_err()).to_equal(true)
+
+    it "rejects different binary or source identities":
+        val first = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val second = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val start = TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: first)), definition_digest: Some(TestDefinitionDigest(value: first)))
+        val binary = TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: second)), definition_digest: start.definition_digest)
+        val source = TraceCaseFacts(binary_digest: start.binary_digest, definition_digest: Some(TestDefinitionDigest(value: second)))
+        expect(planned_pair(Some(start), Some(binary)).is_err()).to_equal(true)
+        expect(planned_pair(Some(start), Some(source)).is_err()).to_equal(true)
+
+    it "rejects removal or injection of a planned attempt identity":
+        val facts = TraceCaseFacts(attempt_id: Some("attempt"))
+        expect(planned_pair(Some(facts), None).is_err()).to_equal(true)
+        expect(planned_pair(None, Some(facts)).is_err()).to_equal(true)
+
+    it "permits legacy pairs and independent phase observations":
+        expect(planned_pair(None, None).unwrap()).to_equal(true)
+        val first = TraceCaseFacts(attempt_id: Some("same"), at: Some(TestEventAtMicros(value: 5)),
+            binary_digest: Some(TestBinaryDigest(value: "worker")))
+        val last = TraceCaseFacts(attempt_id: Some("same"), at: Some(TestEventAtMicros(value: 9)),
+            binary_digest: Some(TestBinaryDigest(value: "worker")), module_hits: ["module"])
+        expect(planned_pair(Some(first), Some(last)).unwrap()).to_equal(true)
+
+    it "pairs interleaved cases by identity and preserves interrupted attempts":
+        val a = TracePlannedCase(case_id: "a", test_path: "f.spl", case_name: "one", test_definition_id: "d1", lane_id: "lane")
+        val b = TracePlannedCase(case_id: "b", test_path: "f.spl", case_name: "two", test_definition_id: "d2", lane_id: "lane")
+        val plan = TraceRunPlan(run_id: "r", subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: "binary", cases: [b, a])
+        val left = Some(TraceCaseFacts(attempt_id: Some("left")))
+        val right = Some(TraceCaseFacts(attempt_id: Some("right")))
+        val events = [
+            TraceCaseEvent(case_name: "one", phase: "started", outcome: "not_finished", facts: left),
+            TraceCaseEvent(case_name: "two", phase: "started", outcome: "not_finished", facts: right),
+            TraceCaseEvent(case_name: "one", phase: "finished", outcome: "failed", facts: left)]
+        val partial = reconcile_trace_case_events(plan, [TraceCaseEventFile(test_path: "f.spl", events: events)]).unwrap()
+        expect(partial.complete).to_equal(TraceCompletenessV1.Incomplete)
+        expect(partial.missing_case_ids).to_equal(["b"])
+        expect(partial.attempts[1].outcome).to_equal("failed")

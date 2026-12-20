@@ -1,0 +1,102 @@
+# @req REQ-DIAG-POLICY-001
+"""
+## Purpose and audience
+
+Purpose: prove todo 1091 (residue of todo 1008) — `origin_import_graph.spl`
+resolves method-receiver owner types inferred from:
+1. Call results (`make_tainted().get()`, `val x = make_tainted(); x.get()`,
+   `h.tainted_ref().get()`, `Factory.build_tainted().get()`)
+2. Aggregate fields (`h.t.get()`, `val x = h.t; x.get()`, `o.holder.t.get()`)
+3. Generic containers and generic functions (`Box<Tainted>.item.get()`,
+   `Box<Tainted>.unbox().get()`, constructor-inferred `Box(item: t).unbox().get()`,
+   `id_item(t).get()`, `wrap_box(t).unbox().get()`)
+when `Tainted.get` and `Clean.get` share the bare method name `get` across imported
+modules and transitive SIF hops.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/lint/origin_inferred_receiver_spec.spl`.
+2. Every scenario must pass.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.driver.sif.sif_origin.{FnOriginSummary}
+use compiler.tools.lint.rules.origin_import_graph.{OriginModuleSummary, origin_import_summaries, origin_summary_of_source}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/origin_inferred_receiver"
+
+fn _origin(fns: [FnOriginSummary], name: text) -> text:
+    for f in fns:
+        if f.fn_name == name:
+            return f.return_origin
+    "<absent>"
+
+fn _origin_in(sums: [OriginModuleSummary], name: text) -> text:
+    for m in sums:
+        for f in m.fns:
+            if f.fn_name == name:
+                return f.return_origin
+    "<absent>"
+
+fn _a_mod() -> OriginModuleSummary:
+    OriginModuleSummary(module: "oir_a", fns: origin_summary_of_source(file_read(FIX_DIR + "/oir_a.spl"), []))
+
+fn _b_fns() -> [FnOriginSummary]:
+    origin_summary_of_source(file_read(FIX_DIR + "/oir_b.spl"), [_a_mod()])
+
+describe "todo 1091: inferred method receiver owner resolution":
+    it "resolves receivers typed by call results (direct, let-bound, method, static)":
+        step("Verify call_tainted / call_let_tainted / method_call_tainted / static_call_tainted vs Clean")
+        val fns = _b_fns()
+        expect(_origin(fns, "call_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "call_clean")).to_equal("")
+        expect(_origin(fns, "call_let_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "call_let_clean")).to_equal("")
+        expect(_origin(fns, "method_call_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "method_call_clean")).to_equal("")
+        expect(_origin(fns, "static_call_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "static_call_clean")).to_equal("")
+
+    it "resolves receivers typed by aggregate fields (direct, let-bound, nested)":
+        step("Verify h.t.get(), val x = h.t; x.get(), o.holder.t.get() vs Clean")
+        val fns = _b_fns()
+        expect(_origin(fns, "field_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "field_clean")).to_equal("")
+        expect(_origin(fns, "field_let_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "field_let_clean")).to_equal("")
+        expect(_origin(fns, "nested_field_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "nested_field_clean")).to_equal("")
+
+    it "resolves receivers typed by generic containers and generic functions":
+        step("Verify Box<Tainted> field/unbox, inferred Box(item: t), id_item(t), wrap_box(t) vs Clean")
+        val fns = _b_fns()
+        expect(_origin(fns, "generic_param_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "generic_param_clean")).to_equal("")
+        expect(_origin(fns, "generic_method_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "generic_method_clean")).to_equal("")
+        expect(_origin(fns, "generic_ctor_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "generic_ctor_clean")).to_equal("")
+        expect(_origin(fns, "generic_fn_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "generic_fn_clean")).to_equal("")
+        expect(_origin(fns, "generic_wrap_tainted")).to_equal("extern_return")
+        expect(_origin(fns, "generic_wrap_clean")).to_equal("")
+
+    it "preserves field/return/generic metadata across transitive SIF hops":
+        step("Summarise oir_c across oir_a -> oir_b -> oir_c via origin_import_summaries")
+        val path = FIX_DIR + "/oir_c.spl"
+        val sums = origin_import_summaries(file_read(path), path)
+        expect(_origin_in(sums, "call_tainted")).to_equal("extern_return")
+        expect(_origin_in(sums, "call_clean")).to_equal("")
+        expect(_origin_in(sums, "field_tainted")).to_equal("extern_return")
+        expect(_origin_in(sums, "field_clean")).to_equal("")
+        expect(_origin_in(sums, "generic_wrap_tainted")).to_equal("extern_return")
+        expect(_origin_in(sums, "generic_wrap_clean")).to_equal("")
+        val c_fns = origin_summary_of_source(file_read(path), sums)
+        expect(_origin(c_fns, "c_call_tainted")).to_equal("extern_return")
+        expect(_origin(c_fns, "c_call_clean")).to_equal("")
+        expect(_origin(c_fns, "c_field_tainted")).to_equal("extern_return")
+        expect(_origin(c_fns, "c_field_clean")).to_equal("")
+        expect(_origin(c_fns, "c_generic_tainted")).to_equal("extern_return")
+        expect(_origin(c_fns, "c_generic_clean")).to_equal("")

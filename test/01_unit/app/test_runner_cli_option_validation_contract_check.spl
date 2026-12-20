@@ -1,0 +1,193 @@
+use app.test_runner.nogc_async_mut.test_runner_args.{parse_test_args, test_args_validation_error}
+use app.test_runner.nogc_async_mut.test_runner_output.{test_run_result_sdn}
+use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestRunResult}
+use std.io.{process_run_bounded}
+use app.io.cli_ops.{_cli_source_entry_executable, cli_current_exe_path}
+use app.io.env_ops.{env_get, env_set}
+use app.io.file_ops.{file_exists}
+
+extern fn rt_exit(code: i32)
+extern fn rt_file_read_text(path: text) -> text?
+
+fn json_contract_tail(value: text) -> text:
+    val limit: i64 = 2048
+    if value.len() > limit:
+        return value.substring(value.len() - limit)
+    value
+
+val unknown = test_args_validation_error(["--not-a-test-option"])
+val missing_tag = test_args_validation_error(["--tag"])
+val tag_swallows_unknown = test_args_validation_error(["--tag", "--unknown"])
+val tag_swallows_unit = test_args_validation_error(["--tag", "--unit"])
+val empty_tag = test_args_validation_error(["--tag", ""])
+val empty_mode = test_args_validation_error(["--mode="])
+val signed_value = test_args_validation_error(["--timeout", "-1"])
+val trailing_equals_value = test_args_validation_error(["--sdoctest-env=KEY="])
+val text_format = test_args_validation_error(["--format", "text"])
+# dec3b361c19 retired JSON output: the production validator rejects --format
+# json with an actionable SDN pointer instead of accepting it.
+val json_format = test_args_validation_error(["--format", "json"])
+val sdn_format = test_args_validation_error(["--format", "sdn"])
+val doc_format = test_args_validation_error(["--format", "doc"])
+val xml_format = test_args_validation_error(["--format", "xml"])
+# The retired json spelling must not be honored: parsing falls back to text.
+val parsed_json = parse_test_args(["--format", "json"])
+val result_sdn = test_run_result_sdn(TestRunResult(
+    files: [TestFileResult(
+        path: "quote\"spec.spl",
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        pending: 0,
+        duration_ms: 2,
+        setup_ms: 0,
+        error: "",
+        timed_out: false,
+        cached: false
+    )],
+    total_passed: 1,
+    total_failed: 0,
+    total_skipped: 0,
+    total_pending: 0,
+    total_timed_out: 0,
+    total_duration_ms: 2,
+    total_setup_ms: 0,
+    total_cached: 0
+))
+val configured_source_binary = _cli_source_entry_executable(
+    "/repo/src/app/test_runner_new/main.spl",
+    "/repo/bin/simple",
+    true
+)
+val missing_source_binary = _cli_source_entry_executable(
+    "/repo/src/app/test_runner_new/main.spl",
+    "/repo/bin/simple",
+    false
+)
+val compiled_binary = _cli_source_entry_executable(
+    "/repo/bin/simple",
+    "/repo/bin/simple",
+    true
+)
+val cli_source = rt_file_read_text("src/app/cli/_CliMain/main_and_help.spl") ?? ""
+val entry_source = rt_file_read_text("src/app/test_runner_new/main.spl") ?? ""
+val runner_source = rt_file_read_text("src/app/test_runner_new/test_runner_main.spl") ?? ""
+val wrapper_source = rt_file_read_text("src/app/test_runner_new/json_wrapper.spl") ?? ""
+val cli_executable = cli_current_exe_path()
+# `simple test` dispatches to a native simple_test_runner sibling (optional_tool_dispatch_v1).
+# A built runner is mandatory evidence: SIMPLE_TOOL_DIR must name a directory holding it.
+val tool_dir = env_get("SIMPLE_TOOL_DIR") ?? ""
+val runner_exe_name = if cli_current_exe_path().ends_with(".exe"): "simple_test_runner.exe" else: "simple_test_runner"
+if tool_dir == "" or not file_exists(tool_dir + "/" + runner_exe_name):
+    print "ERROR: no built simple_test_runner found; set SIMPLE_TOOL_DIR to a directory containing {runner_exe_name} (Stage-5 tool of build-phase3-phase4.shs)"
+    rt_exit(1)
+# Tool-absent case first: an empty tool dir and empty PATH must refuse with exit 2.
+val empty_tool_dir = tool_dir + "/.absent_probe_dir"
+env_set("SIMPLE_TOOL_DIR", empty_tool_dir)
+val saved_path = env_get("PATH") ?? ""
+env_set("PATH", empty_tool_dir)
+val (absent_stdout, absent_stderr, absent_code) = process_run_bounded(
+    cli_executable,
+    ["run", "src/app/cli/_CliMain/main_and_help.spl", "test", "--no-db"],
+    60000,
+    4194304
+)
+env_set("SIMPLE_TOOL_DIR", tool_dir)
+env_set("PATH", saved_path)
+val (cli_stdout, cli_stderr, cli_code) = process_run_bounded(
+    cli_executable,
+    [
+        "run",
+        "src/app/cli/_CliMain/main_and_help.spl",
+        "test",
+        "scripts/check/fixtures/font_evidence_runner_fail_spec.spl",
+        "--format",
+        "json",
+        "--no-db",
+        "--no-self-protect",
+        "--sequential",
+        "--no-session-share",
+        "--no-session-daemon",
+        "--no-cover-check",
+        "--assert-ran"
+    ],
+    240000,
+    4194304
+)
+val trimmed_cli_stdout = cli_stdout.trim()
+val (forged_stdout, forged_stderr, forged_code) = process_run_bounded(
+    cli_executable,
+    [
+        "run",
+        "src/app/cli/_CliMain/main_and_help.spl",
+        "test",
+        "--test-json-worker",
+        "scripts/check/fixtures/font_evidence_runner_fail_spec.spl",
+        "--format",
+        "json"
+    ],
+    30000,
+    4194304
+)
+val (forged_source_stdout, forged_source_stderr, forged_source_code) = process_run_bounded(
+    cli_executable,
+    [
+        "run",
+        "src/app/test_runner_new/main.spl",
+        "--test-json-worker",
+        "scripts/check/fixtures/font_evidence_runner_fail_spec.spl",
+        "--format",
+        "json"
+    ],
+    30000,
+    4194304
+)
+
+# 5830d26f209 restored json_wrapper.spl as a shim retired onto the SDN
+# result-file transport: it reports the --test-sdn-worker marker and delegates
+# to run_test_sdn_wrapper; the old JSON worker protocol is gone. The runner
+# entrypoint authorizes its private worker through SIMPLE_TEST_SDN_WORKER_AUTH.
+# `simple test --format json` now translates to --sdn and answers with a
+# single-line SDN envelope (SDN canonical is not JSON). The failing fixture
+# keeps the exit nonzero in every transport state. A forged --test-json-worker
+# is rejected by the SDN argument parser: via the CLI shim it surfaces as an
+# SDN failure envelope (exit 1); via the runner entrypoint it is a hard
+# preflight error (exit 2).
+if (unknown == "" or missing_tag == "" or tag_swallows_unknown == "" or
+    tag_swallows_unit == "" or empty_tag == "" or empty_mode == "" or
+    signed_value != "" or trailing_equals_value != "" or text_format != "" or
+    not json_format.contains("JSON test output is retired") or
+    sdn_format != "" or doc_format != "" or xml_format == "" or
+    parsed_json.format != "json" or result_sdn.is_err() or
+    not (result_sdn.unwrap()).contains("success: true") or
+    configured_source_binary != "/repo/bin/simple" or
+    missing_source_binary != "/repo/src/app/test_runner_new/main.spl" or
+    compiled_binary != "/repo/bin/simple" or
+    not entry_source.contains("if _depth >= 1 and not json_worker:") or
+    not entry_source.contains("if _depth < 1:") or
+    not entry_source.contains("env_set(\"SIMPLE_TEST_DEPTH\", \"1\")") or
+    entry_source.contains("env_set(\"SIMPLE_TEST_DEPTH\", (_depth + 1).to_text())") or
+    not runner_source.contains("parse_private_sdn_worker_args(get_cli_args(), env_get(\"SIMPLE_TEST_SDN_WORKER_AUTH\") == \"1\")") or
+    not runner_source.contains("env_set(\"SIMPLE_TEST_SDN_WORKER_AUTH\", \"\")") or
+    not wrapper_source.contains("use app.test_runner_new.sdn_wrapper.\{run_test_sdn_wrapper}") or
+    not wrapper_source.contains("args.contains(\"--test-sdn-worker\")") or
+    not wrapper_source.contains("run_test_sdn_wrapper(sdn_args) as i64") or
+    wrapper_source.contains("TEST_JSON_WORKER_ARG") or
+    cli_executable == "" or absent_code != 2 or not (absent_stdout + absent_stderr).contains("CORE-E-OPTIONAL-TOOL") or cli_code == 0 or
+    not trimmed_cli_stdout.starts_with("{") or not trimmed_cli_stdout.ends_with("}") or
+    not trimmed_cli_stdout.contains("schema:") or
+    not trimmed_cli_stdout.contains("success: false") or
+    forged_code != 1 or
+    not (forged_stdout + forged_stderr).contains("JSON test output is retired") or
+    forged_source_code != 2 or
+    not (forged_source_stdout + forged_source_stderr).contains("JSON test output is retired")):
+    print "FAIL: test runner option preflight did not fail closed"
+    print "child rc: {cli_code}"
+    print "child stdout tail:"
+    print json_contract_tail(cli_stdout)
+    print "child stderr tail:"
+    print json_contract_tail(cli_stderr)
+    rt_exit(1)
+
+print "PASS: retired JSON test requests fail closed into one SDN envelope"
+rt_exit(0)

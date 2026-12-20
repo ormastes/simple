@@ -1,0 +1,2606 @@
+# In-process constrained Simple DOM Script VM for <script type="text/simple">.
+#
+# Provides safe DOM query/mutation, style/classList/attribute helpers,
+# form control properties, DataTransfer, console logging, and capture/bubble
+# DOM event listener dispatch without spawning host compilers or processes.
+
+use std.common.script_host.execution_budget.{ScriptExecutionBudget}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, BeDomEvent}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, DomNodeRoute, DomIdentityIndex, dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_get_attr, be_dom_has_attr, be_dom_get_text_content,
+    be_dom_serialize_children, be_dom_set_children,
+    be_dom_query_selector_all, be_dom_find_by_id, be_dom_find_by_node_id,
+    be_dom_find_by_tag, be_dom_query_selector_indexed,
+    be_dom_query_selector_all_indexed
+}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{DomCapabilityContext, DomCapabilitySet, dom_subtree_contains}
+use std.gc_async_mut.gpu.browser_engine.style_block.{CssDecl}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{parse_declarations}
+use std.gc_async_mut.web.browser_session_form.{
+    browser_select_value, browser_select_update
+}
+use std.gc_async_mut.gpu.browser_simple_parser_host.{
+    ParserModule,
+    Stmt,
+    ExprKind,
+    BinOp,
+    UnaryOp,
+    TOK_IDENT,
+    TOK_INT_LIT,
+    TOK_FLOAT_LIT,
+    TOK_STRING_LIT,
+    TOK_BOOL_LIT,
+    TOK_NIL_LIT,
+    browser_simple_lex_tokens,
+    browser_simple_parse_module_isolated
+}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_admission.{
+    SIMPLE_SCRIPT_VM_MAX_PLANS,
+    SimpleScriptAstCache,
+    ss_ast_get_or_parse_module,
+    simple_script_security_check,
+    simple_script_is_dom_statement,
+    simple_script_source_uses_dom
+}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_ast_eval.{
+    SIMPLE_SCRIPT_VM_MAX_DEPTH,
+    SimpleScriptVal,
+    SimpleScriptFn,
+    SimpleScriptExecFrame,
+    SimpleScriptAstStore,
+    SimpleScriptAstHost,
+    ss_parse_number_literal,
+    ss_eval_fmod,
+    ss_eval_mod,
+    ss_ast_call_fn_struct,
+    ss_ast_call_fn_index,
+    ss_ast_exec_stmts,
+    ss_ast_exec_module
+}
+
+pub use std.gc_async_mut.gpu.browser_engine.script.simple_script_admission.{
+    SIMPLE_SCRIPT_VM_MAX_PLANS,
+    simple_script_security_check,
+    simple_script_is_dom_statement,
+    simple_script_source_uses_dom
+}
+pub use std.gc_async_mut.gpu.browser_engine.script.simple_script_ast_eval.{
+    SIMPLE_SCRIPT_VM_MAX_DEPTH,
+    SimpleScriptVal,
+    SimpleScriptFn,
+    SimpleScriptExecFrame
+}
+
+class SimpleScriptDomListener:
+    node_id: i64
+    event_type: text
+    fn_name: text
+    fn_idx: i64
+    inline_params: [text]
+    inline_stmts: [Stmt]
+    capture: bool
+    once: bool
+
+val SS_X_NONE: i64 = 0
+val SS_X_LAMBDA: i64 = 1
+val SS_X_OR: i64 = 2
+val SS_X_AND: i64 = 3
+val SS_X_CMP: i64 = 4
+val SS_X_ADD: i64 = 5
+val SS_X_SUB: i64 = 6
+val SS_X_MUL: i64 = 7
+val SS_X_NOT: i64 = 8
+val SS_X_NEG: i64 = 9
+val SS_X_STR: i64 = 10
+val SS_X_LIT: i64 = 11
+val SS_X_LIST: i64 = 12
+val SS_X_MAP: i64 = 13
+val SS_X_CALL_METHOD: i64 = 14
+val SS_X_CALL: i64 = 15
+val SS_X_INDEX: i64 = 16
+val SS_X_PROP: i64 = 17
+val SS_X_NAME: i64 = 18
+val SS_X_UNSUPPORTED: i64 = 19
+
+val SS_S_EXPR: i64 = 0
+val SS_S_ASSIGN: i64 = 1
+val SS_S_SKIP: i64 = 2
+val SS_S_UNSUPPORTED: i64 = 3
+
+val SS_T_VAR: i64 = 0
+val SS_T_INDEX: i64 = 1
+val SS_T_PROP: i64 = 2
+
+class SimpleScriptExprPlan:
+    kind: i64
+    op: text
+    a: text
+    b: text
+    parts: [text]
+    keys: [text]
+    lit: SimpleScriptVal
+
+class SimpleScriptStmtPlan:
+    kind: i64
+    declare_local: bool
+    op: text
+    lhs: text
+    rhs: text
+    target: i64
+    recv: text
+    prop: text
+
+fn _ss_is_ident_expr(name: text) -> bool:
+    val trimmed = name.trim()
+    if trimmed == "":
+        return false
+    val tok_res = browser_simple_lex_tokens(trimmed, 16)
+    if tok_res.is_err():
+        return false
+    val toks = tok_res.unwrap()
+    toks.len() == 1 and toks[0].kind == TOK_IDENT
+
+fn _ss_xplan_kind(kind: i64, op: text, lit: SimpleScriptVal) -> SimpleScriptExprPlan:
+    SimpleScriptExprPlan(kind: kind, op: op, a: "", b: "", parts: [], keys: [], lit: lit)
+
+fn _ss_is_atom_tok(kind: i64) -> bool:
+    (kind == TOK_IDENT or kind == TOK_INT_LIT or kind == TOK_FLOAT_LIT or
+     kind == TOK_STRING_LIT or kind == TOK_BOOL_LIT or kind == TOK_NIL_LIT)
+
+fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
+    val trimmed = raw_expr.trim()
+    if trimmed == "":
+        return _ss_xplan_kind(SS_X_NONE, "", SimpleScriptVal.none())
+    if trimmed == "-" or trimmed == "!":
+        return _ss_xplan_kind(SS_X_UNSUPPORTED, "malformed expression", SimpleScriptVal.none())
+    val tok_res = browser_simple_lex_tokens(trimmed, 4096)
+    if tok_res.is_ok():
+        val toks = tok_res.unwrap()
+        var ti: i64 = 0
+        while ti + 1 < toks.len():
+            if _ss_is_atom_tok(toks[ti].kind) and _ss_is_atom_tok(toks[ti + 1].kind):
+                return _ss_xplan_kind(SS_X_UNSUPPORTED, "malformed expression", SimpleScriptVal.none())
+            ti = ti + 1
+    val probe_src = "val __ss_probe__ = " + trimmed + "\n"
+    val parsed = browser_simple_parse_module_isolated(probe_src, "expr_probe.spl")
+    if parsed.is_err():
+        return _ss_xplan_kind(SS_X_UNSUPPORTED, "malformed expression", SimpleScriptVal.none())
+    val m = parsed.unwrap()
+    if m.function_order.len() > 0 or m.constants.len() != 1 or not m.constants.contains("__ss_probe__"):
+        return _ss_xplan_kind(SS_X_UNSUPPORTED, "malformed expression", SimpleScriptVal.none())
+    val e = m.constants["__ss_probe__"].value
+    match e.kind:
+        case ExprKind.Ident(name):
+            return SimpleScriptExprPlan(kind: SS_X_NAME, op: "", a: name, b: "", parts: [], keys: [], lit: SimpleScriptVal.none())
+        case ExprKind.IntLit(v): return _ss_xplan_kind(SS_X_LIT, "", SimpleScriptVal.from_int(v))
+        case ExprKind.FloatLit(v): return _ss_xplan_kind(SS_X_LIT, "", SimpleScriptVal.from_float(v))
+        case ExprKind.BoolLit(v): return _ss_xplan_kind(SS_X_LIT, "", SimpleScriptVal.from_bool(v))
+        case ExprKind.StringLit(s, _):
+            return SimpleScriptExprPlan(kind: SS_X_STR, op: "", a: s, b: "", parts: [], keys: [], lit: SimpleScriptVal.none())
+        case ExprKind.Binary(op, _, _):
+            match op:
+                case BinOp.Add: return _ss_xplan_kind(SS_X_ADD, "+", SimpleScriptVal.none())
+                case BinOp.Sub: return _ss_xplan_kind(SS_X_SUB, "-", SimpleScriptVal.none())
+                case BinOp.Mul: return _ss_xplan_kind(SS_X_MUL, "*", SimpleScriptVal.none())
+                case BinOp.Div: return _ss_xplan_kind(SS_X_MUL, "/", SimpleScriptVal.none())
+                case BinOp.Mod: return _ss_xplan_kind(SS_X_MUL, "%", SimpleScriptVal.none())
+                case BinOp.And: return _ss_xplan_kind(SS_X_AND, "and", SimpleScriptVal.none())
+                case BinOp.Or: return _ss_xplan_kind(SS_X_OR, "or", SimpleScriptVal.none())
+                case _: return _ss_xplan_kind(SS_X_CMP, "cmp", SimpleScriptVal.none())
+        case ExprKind.Unary(op, _):
+            match op:
+                case UnaryOp.Neg: return _ss_xplan_kind(SS_X_NEG, "-", SimpleScriptVal.none())
+                case UnaryOp.Not: return _ss_xplan_kind(SS_X_NOT, "not", SimpleScriptVal.none())
+                case _: return _ss_xplan_kind(SS_X_UNSUPPORTED, "malformed expression", SimpleScriptVal.none())
+        case ExprKind.ArrayLit(_): return _ss_xplan_kind(SS_X_LIST, "", SimpleScriptVal.none())
+        case ExprKind.DictLit(_): return _ss_xplan_kind(SS_X_MAP, "", SimpleScriptVal.none())
+        case ExprKind.Call(_, _): return _ss_xplan_kind(SS_X_CALL, "", SimpleScriptVal.none())
+        case ExprKind.MethodCall(_, _, _): return _ss_xplan_kind(SS_X_CALL_METHOD, "", SimpleScriptVal.none())
+        case ExprKind.Index(_, _): return _ss_xplan_kind(SS_X_INDEX, "", SimpleScriptVal.none())
+        case ExprKind.Field(_, _): return _ss_xplan_kind(SS_X_PROP, "", SimpleScriptVal.none())
+        case ExprKind.Lambda(_, _): return _ss_xplan_kind(SS_X_LAMBDA, "", SimpleScriptVal.none())
+        case ExprKind.Error: return _ss_xplan_kind(SS_X_UNSUPPORTED, "malformed expression", SimpleScriptVal.none())
+        case _: return _ss_xplan_kind(SS_X_LIT, "", SimpleScriptVal.none())
+
+# Default per-task step budget: one step per loop iteration and per script
+# function call. Exhausting it stops the script with an error.
+val SIMPLE_SCRIPT_VM_DEFAULT_STEPS: i64 = 262144
+
+fn _ss_css_name(name: text) -> text:
+    if name == "cssFloat":
+        return "float"
+    if name.starts_with("--"):
+        return name
+    val n = name.byte_len()
+    var has_upper = false
+    var ci: i64 = 0
+    while ci < n:
+        val b = name.byte_at(ci)
+        if b >= 65 and b <= 90:
+            has_upper = true
+            break
+        ci = ci + 1
+    if not has_upper:
+        return name
+    var out = ""
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = name.byte_at(i)
+        if b >= 65 and b <= 90:
+            if i > seg_start:
+                out = out + name.substring(seg_start, i)
+            out = out + "-" + name.substring(i, i + 1).lower()
+            seg_start = i + 1
+        i = i + 1
+    if n > seg_start:
+        out = out + name.substring(seg_start, n)
+    out
+
+fn _ss_style_set(style_text: text, prop: text, value: text) -> text:
+    val target = _ss_css_name(prop)
+    var decls = parse_declarations(style_text)
+    var kept: [CssDecl] = []
+    for decl in decls:
+        val p = decl.property.trim()
+        val matches = if target.starts_with("--"): p == target else: p.lower() == target.lower()
+        if not matches:
+            kept.push(decl)
+    if value.trim() != "":
+        kept.push(CssDecl(property: target, value: value.trim()))
+    var out = ""
+    for decl in kept:
+        out = out + decl.property + ":" + decl.value + ";"
+    out
+
+fn _ss_style_get(style_text: text, prop: text) -> text:
+    val target = _ss_css_name(prop)
+    val decls = parse_declarations(style_text)
+    var found = ""
+    for decl in decls:
+        val p = decl.property.trim()
+        val matches = if target.starts_with("--"): p == target else: p.lower() == target.lower()
+        if matches:
+            found = decl.value
+    found
+
+fn _ss_max_node_id(node: BeDomNode) -> i64:
+    var m = node.node_id
+    for child in node.children:
+        val cm = _ss_max_node_id(child)
+        if cm > m:
+            m = cm
+    m
+
+fn _ss_assign_ids(node: BeDomNode, parent_id: i64, mut next_id: i64) -> (BeDomNode, i64):
+    var cur = node
+    if cur.node_id <= 0:
+        cur.node_id = next_id
+        next_id = next_id + 1
+    cur.parent_id = parent_id
+    var new_children: [BeDomNode] = []
+    for child in cur.children:
+        val res = _ss_assign_ids(child, cur.node_id, next_id)
+        new_children.push(res.0)
+        next_id = res.1
+    cur.children = new_children
+    (cur, next_id)
+
+fn _ss_replace_node_by_id_inner(node: BeDomNode, replacement: BeDomNode, ancestors: [BeDomNode]) -> (BeDomNode, bool):
+    if node.node_id == replacement.node_id:
+        return (replacement, true)
+    val child_count = node.children.len()
+    if child_count == 0:
+        return (node, false)
+    var i: i64 = 0
+    while i < child_count:
+        val cr = _ss_replace_node_by_id_inner(node.children[i], replacement, ancestors)
+        if cr.1:
+            var new_children: [BeDomNode] = []
+            var j: i64 = 0
+            while j < i:
+                new_children.push(node.children[j])
+                j = j + 1
+            new_children.push(cr.0)
+            var k = i + 1
+            while k < child_count:
+                new_children.push(node.children[k])
+                k = k + 1
+            val updated = be_dom_set_children(node, new_children)
+            ancestors.push(updated)
+            return (updated, true)
+        i = i + 1
+    (node, false)
+
+fn _ss_replace_node_by_id(root: BeDomNode, replacement: BeDomNode) -> (BeDomNode, bool):
+    var ancestors: [BeDomNode] = []
+    _ss_replace_node_by_id_inner(root, replacement, ancestors)
+
+fn _ss_find_parent_id(root: BeDomNode, target_id: i64) -> i64:
+    for child in root.children:
+        if child.node_id == target_id:
+            return root.node_id
+        val nested = _ss_find_parent_id(child, target_id)
+        if nested >= 0:
+            return nested
+    -1
+
+fn _ss_select_index(node: BeDomNode) -> i64:
+    var idx: i64 = 0
+    var fallback: i64 = -1
+    for child in node.children:
+        if child.tag_name == "option":
+            if fallback < 0:
+                fallback = idx
+            if be_dom_has_attr(child, "selected"):
+                return idx
+            idx = idx + 1
+    fallback
+
+# Option descendants of a select in document order (through optgroups).
+fn _ss_select_options(node: BeDomNode) -> [BeDomNode]:
+    var out: [BeDomNode] = []
+    for child in node.children:
+        if child.tag_name == "option":
+            out.push(child)
+        else:
+            for o in _ss_select_options(child):
+                out.push(o)
+    out
+
+
+
+fn _ss_fmod(x: f64, d_in: f64) -> f64:
+    ss_eval_fmod(x, d_in)
+
+fn _ss_mod(a: SimpleScriptVal, b: SimpleScriptVal) -> SimpleScriptVal:
+    ss_eval_mod(a, b)
+
+# reason: in-process constrained Simple DOM VM matching BeDomEvent pixel coordinates and dirty/prevented flags
+# @allow(primitive_api)
+pub class SimpleScriptDomVm:
+    dom: BeDomNode
+    dom_dirty: bool
+    structural_dirty: bool
+    title: text
+    title_dirty: bool
+    console: ConsoleBuffer
+    logs: [text]
+    var_names: [text]
+    var_values: [SimpleScriptVal]
+    fns: [SimpleScriptFn]
+    closure_envs_names: [[text]]
+    closure_envs_vals: [[SimpleScriptVal]]
+    map_keys_store: [[text]]
+    map_vals_store: [[SimpleScriptVal]]
+    map_shape_ids: [i64]
+    ss_shape_offsets: [Dict<text, i64>]
+    ss_shape_transitions: [Dict<text, i64>]
+    scroll_node_ids: [i64]
+    scroll_tops: [i32]
+    scroll_lefts: [i32]
+    listeners: [SimpleScriptDomListener]
+    staged_nodes: [BeDomNode]
+    data_transfer_keys: [text]
+    data_transfer_vals: [text]
+    event_prevent_default: bool
+    event_stop_prop: bool
+    event_stop_imm_prop: bool
+    current_event_type: text
+    current_target_id: i64
+    current_current_target_id: i64
+    current_client_x: i32
+    current_client_y: i32
+    current_offset_x: i32
+    current_offset_y: i32
+    current_delta_x: f64
+    current_delta_y: f64
+    current_delta_mode: i64
+    current_key: text
+    current_code: text
+    current_data: text
+    scroll_x: i64
+    scroll_y: i64
+    next_alloc_id: i64
+    error: text
+    id_to_node_id: Dict<text, i64>
+    nid_to_node: Dict<i64, BeDomNode>
+    parent_by_nid: Dict<i64, i64>
+    child_ord_by_nid: Dict<i64, i32>
+    in_dom_by_nid: Dict<i64, bool>
+    body_node_id: i64
+    node_cache_valid: bool
+    dom_index: DomIdentityIndex?
+    dom_index_valid: bool
+    dom_index_gen: i64
+    dom_index_rebuild_count: i64
+    dom_index_incremental_count: i64
+    # Name -> slot in var_names/var_values (global names are unique)
+    var_index: Dict<text, i64>
+    # Parse caches keyed by source text -> index into the plan lists
+    expr_plan_ids: Dict<text, i64>
+    expr_plans: [SimpleScriptExprPlan]
+    stmt_plan_ids: Dict<text, i64>
+    stmt_plans: [SimpleScriptStmtPlan]
+    ast_cache: SimpleScriptAstCache
+    store: SimpleScriptAstStore
+    depth_exceeded: bool
+    # Loop iterations and script function calls allowed per task (one execute
+    # or one dispatch_event). A host may lower or raise `budget.step_limit`.
+    budget: ScriptExecutionBudget
+    # DOM authority of this realm and the mutations of the current task.
+    dom_ctx: DomCapabilityContext
+    # Evidence counters (design §2.1 SS event setup, Appendix R L3): whole-tree
+    # walks and lookup-cache resets performed by install_document.
+    document_scan_count: i64
+    cache_reset_count: i64
+
+impl SimpleScriptDomVm:
+    static fn new(console: ConsoleBuffer) -> SimpleScriptDomVm:
+        SimpleScriptDomVm(
+            dom: BeDomNode.element("div"),
+            dom_dirty: false,
+            structural_dirty: false,
+            title: "",
+            title_dirty: false,
+            console: console,
+            logs: [],
+            var_names: [],
+            var_values: [],
+            fns: [],
+            closure_envs_names: [],
+            closure_envs_vals: [],
+            map_keys_store: [],
+            map_vals_store: [],
+            map_shape_ids: [],
+            ss_shape_offsets: [{}],
+            ss_shape_transitions: [{}],
+            scroll_node_ids: [],
+            scroll_tops: [],
+            scroll_lefts: [],
+            listeners: [],
+            staged_nodes: [],
+            data_transfer_keys: [],
+            data_transfer_vals: [],
+            event_prevent_default: false,
+            event_stop_prop: false,
+            event_stop_imm_prop: false,
+            current_event_type: "",
+            current_target_id: -1,
+            current_current_target_id: -1,
+            current_client_x: 0,
+            current_client_y: 0,
+            current_offset_x: 0,
+            current_offset_y: 0,
+            current_delta_x: 0.0,
+            current_delta_y: 0.0,
+            current_delta_mode: 0,
+            current_key: "",
+            current_code: "",
+            current_data: "",
+            scroll_x: 0,
+            scroll_y: 0,
+            next_alloc_id: 100000,
+            error: "",
+            id_to_node_id: {},
+            nid_to_node: {},
+            parent_by_nid: {},
+            child_ord_by_nid: {},
+            in_dom_by_nid: {},
+            body_node_id: -1,
+            node_cache_valid: false,
+            dom_index: None,
+            dom_index_valid: false,
+            dom_index_gen: 1,
+            dom_index_rebuild_count: 0,
+            dom_index_incremental_count: 0,
+            var_index: {},
+            expr_plan_ids: {},
+            expr_plans: [],
+            stmt_plan_ids: {},
+            stmt_plans: [],
+            ast_cache: SimpleScriptAstCache.new(),
+            store: SimpleScriptAstStore.new(SIMPLE_SCRIPT_VM_DEFAULT_STEPS),
+            depth_exceeded: false,
+            budget: ScriptExecutionBudget.with_steps(SIMPLE_SCRIPT_VM_DEFAULT_STEPS),
+            dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all()),
+            document_scan_count: 0,
+            cache_reset_count: 0
+        )
+
+    # reason: matches SimpleScriptExecutor.install_document_state document replacement flag
+    # @allow(primitive_api)
+    me install_document(dom_root: BeDomNode, replaces_document: bool):
+        self.dom = dom_root
+        val m = _ss_max_node_id(dom_root) + 1
+        self.document_scan_count = self.document_scan_count + 1
+        if m > self.next_alloc_id:
+            self.next_alloc_id = m
+        self.dom_dirty = false
+        self.structural_dirty = false
+        self.id_to_node_id = {}
+        self.nid_to_node = {}
+        self.parent_by_nid = {}
+        self.child_ord_by_nid = {}
+        self.in_dom_by_nid = {}
+        self.body_node_id = -1
+        self.node_cache_valid = false
+        self.dom_index = None
+        self.dom_index_valid = false
+        self.cache_reset_count = self.cache_reset_count + 1
+        if replaces_document:
+            self.title = ""
+            self.title_dirty = false
+            self.var_names = []
+            self.var_values = []
+            self.var_index = {}
+            self.expr_plan_ids = {}
+            self.expr_plans = []
+            self.stmt_plan_ids = {}
+            self.stmt_plans = []
+            self.ast_cache.clear()
+            self.store.clear_doc()
+            self.fns = []
+            self.closure_envs_names = []
+            self.closure_envs_vals = []
+            self.map_keys_store = []
+            self.map_vals_store = []
+            self.map_shape_ids = []
+            self.ss_shape_offsets = [{}]
+            self.ss_shape_transitions = [{}]
+            self.scroll_node_ids = []
+            self.scroll_tops = []
+            self.scroll_lefts = []
+            self.listeners = []
+            self.staged_nodes = []
+            self.data_transfer_keys = []
+            self.data_transfer_vals = []
+            self.logs = []
+            self.scroll_x = 0
+            self.scroll_y = 0
+            self.error = ""
+
+    me close():
+        self.store.clear_doc()
+
+    me _log(msg: text):
+        self.logs.push(msg)
+        self.console.append("log", msg, 0)
+
+    # Stops the script at the first limit or unsupported construct; afterwards
+    # every evaluation yields none and blocks/loops stop, so no partial result
+    # is written anywhere.
+    me _halt(message: text):
+        if not self.depth_exceeded:
+            self.depth_exceeded = true
+            self.error = message
+            self.console.append("error", self.error, 0)
+
+    # Stops the script when the DOM capability refused an operation.
+    me _dom_denied() -> bool:
+        if self.dom_ctx.denied == "":
+            return false
+        self._halt("SimpleScript: {self.dom_ctx.denied}")
+        true
+
+    # Sets the attribute, or removes it when the value is empty.
+    me _set_or_remove_attr(node: BeDomNode, name: text, value: text) -> BeDomNode:
+        if value == "":
+            return self.dom_ctx.remove_attribute(node, name)
+        self.dom_ctx.set_attribute(node, name, value)
+
+    # Boolean attribute: present with its own name as value, or absent.
+    me _set_bool_attr(node: BeDomNode, name: text, on: bool) -> BeDomNode:
+        if on:
+            return self.dom_ctx.set_attribute(node, name, name)
+        self.dom_ctx.remove_attribute(node, name)
+
+    # Selects option `target_idx` among the select's option children. Each
+    # option change goes through the capability, so it is recorded.
+    me _select_by_index(node: BeDomNode, target_idx: i64) -> BeDomNode:
+        var next = node
+        var opt_idx: i64 = 0
+        var new_children: [BeDomNode] = []
+        for child in next.children:
+            var c = child
+            if c.tag_name == "option":
+                if opt_idx == target_idx and not be_dom_has_attr(c, "disabled"):
+                    if not be_dom_has_attr(c, "selected"):
+                        c = self.dom_ctx.set_attribute(c, "selected", "selected")
+                else:
+                    c = self.dom_ctx.remove_attribute(c, "selected")
+                opt_idx = opt_idx + 1
+            new_children.push(c)
+        next.children = new_children
+        next
+
+    # browser_select_update (shared with BrowserSession) writes option state
+    # directly. Replay each option it changed through the capability: undo the
+    # raw write, then redo it as a recorded set or remove. `options` alias the
+    # live nodes, so `before` is their state ahead of the update.
+    me _record_option_changes(options: [BeDomNode], before: [bool]):
+        var i: i64 = 0
+        while i < options.len():
+            var o = options[i]
+            val now = be_dom_has_attr(o, "selected")
+            if now != before[i]:
+                if now:
+                    o.remove_attr("selected")
+                    o = self.dom_ctx.set_attribute(o, "selected", "selected")
+                else:
+                    o.set_attr("selected", "selected")
+                    o = self.dom_ctx.remove_attribute(o, "selected")
+            i = i + 1
+
+    me _depth_limit_hit() -> SimpleScriptVal:
+        self._halt("SimpleScript: maximum recursion depth exceeded")
+        SimpleScriptVal.none()
+
+    me _get_scroll_top(node_id: i64) -> i32:
+        var i: i64 = 0
+        while i < self.scroll_node_ids.len():
+            if self.scroll_node_ids[i] == node_id:
+                return self.scroll_tops[i]
+            i = i + 1
+        0
+
+    me _get_scroll_left(node_id: i64) -> i32:
+        var i: i64 = 0
+        while i < self.scroll_node_ids.len():
+            if self.scroll_node_ids[i] == node_id:
+                return self.scroll_lefts[i]
+            i = i + 1
+        0
+
+    me _set_scroll_top(node_id: i64, val_in: i32):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
+        val clamped = if val_in < 0: 0 else: val_in
+        var i: i64 = 0
+        while i < self.scroll_node_ids.len():
+            if self.scroll_node_ids[i] == node_id:
+                self.scroll_tops[i] = clamped
+                self.dom_dirty = true
+                return
+            i = i + 1
+        self.scroll_node_ids.push(node_id)
+        self.scroll_tops.push(clamped)
+        self.scroll_lefts.push(0)
+        self.dom_dirty = true
+
+    me _set_scroll_left(node_id: i64, val_in: i32):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
+        val clamped = if val_in < 0: 0 else: val_in
+        var i: i64 = 0
+        while i < self.scroll_node_ids.len():
+            if self.scroll_node_ids[i] == node_id:
+                self.scroll_lefts[i] = clamped
+                self.dom_dirty = true
+                return
+            i = i + 1
+        self.scroll_node_ids.push(node_id)
+        self.scroll_tops.push(0)
+        self.scroll_lefts.push(clamped)
+        self.dom_dirty = true
+
+    me _ss_transition_shape(shape_id: i64, key: text, expected_offset: i64) -> i64:
+        if shape_id < 0 or shape_id >= self.ss_shape_transitions.len():
+            return -1
+        val existing = self.ss_shape_transitions[shape_id].get(key) ?? -1
+        if existing >= 0:
+            if (self.ss_shape_offsets[existing].get(key) ?? -1) == expected_offset:
+                return existing
+            return -1
+        val prev_offsets = self.ss_shape_offsets[shape_id]
+        if prev_offsets.contains_key(key):
+            return -1
+        var next_offsets: Dict<text, i64> = {}
+        for k in prev_offsets.keys():
+            next_offsets[k] = prev_offsets[k]
+        next_offsets[key] = expected_offset
+        val next_shape = self.ss_shape_offsets.len()
+        self.ss_shape_offsets.push(next_offsets)
+        self.ss_shape_transitions.push({})
+        self.ss_shape_transitions[shape_id][key] = next_shape
+        next_shape
+
+    me _ss_shape_for_keys(keys: [text]) -> i64:
+        if keys.len() > 32 or self.ss_shape_offsets.len() >= 4096:
+            return -1
+        var sid: i64 = 0
+        var i: i64 = 0
+        while i < keys.len():
+            sid = self._ss_transition_shape(sid, keys[i], i)
+            if sid < 0:
+                return -1
+            i = i + 1
+        sid
+
+    me _alloc_map(keys: [text], vals: [SimpleScriptVal]) -> SimpleScriptVal:
+        val id = self.map_keys_store.len()
+        self.map_keys_store.push(keys)
+        self.map_vals_store.push(vals)
+        val sid = self._ss_shape_for_keys(keys)
+        while self.map_shape_ids.len() < id:
+            self.map_shape_ids.push(-1)
+        self.map_shape_ids.push(sid)
+        SimpleScriptVal.obj("map", id)
+
+    me _capture_closure_env(mut frame: SimpleScriptExecFrame) -> i64:
+        if frame.is_module:
+            return -1
+        if frame.closure_env_id >= 0 and frame.closure_env_id < self.closure_envs_names.len():
+            var cnames = self.closure_envs_names[frame.closure_env_id]
+            var cvals = self.closure_envs_vals[frame.closure_env_id]
+            var fi: i64 = 0
+            while fi < frame.names.len():
+                var updated = false
+                var ci: i64 = 0
+                while ci < cnames.len():
+                    if cnames[ci] == frame.names[fi]:
+                        cvals[ci] = frame.values[fi]
+                        updated = true
+                        break
+                    ci = ci + 1
+                if not updated:
+                    cnames.push(frame.names[fi])
+                    cvals.push(frame.values[fi])
+                fi = fi + 1
+            self.closure_envs_names[frame.closure_env_id] = cnames
+            self.closure_envs_vals[frame.closure_env_id] = cvals
+            return frame.closure_env_id
+        var names: [text] = []
+        var vals: [SimpleScriptVal] = []
+        var fi: i64 = 0
+        while fi < frame.names.len():
+            names.push(frame.names[fi])
+            vals.push(frame.values[fi])
+            fi = fi + 1
+        val eid = self.closure_envs_names.len()
+        self.closure_envs_names.push(names)
+        self.closure_envs_vals.push(vals)
+        frame.closure_env_id = eid
+        eid
+
+    me _get_var(frame: SimpleScriptExecFrame, name: text) -> SimpleScriptVal?:
+        var i = frame.names.len() - 1
+        while i >= 0:
+            if frame.names[i] == name:
+                return Some(frame.values[i])
+            i = i - 1
+        if frame.closure_env_id >= 0 and frame.closure_env_id < self.closure_envs_names.len():
+            val cnames = self.closure_envs_names[frame.closure_env_id]
+            val cvals = self.closure_envs_vals[frame.closure_env_id]
+            var ci = cnames.len() - 1
+            while ci >= 0:
+                if cnames[ci] == name:
+                    return Some(cvals[ci])
+                ci = ci - 1
+        if self.var_index.contains_key(name):
+            return Some(self.var_values[self.var_index[name]])
+        None
+
+    me _set_var(mut frame: SimpleScriptExecFrame, name: text, value: SimpleScriptVal, declare_local: bool):
+        if frame.is_module:
+            self._set_global(name, value)
+            return
+        if declare_local:
+            var i: i64 = 0
+            while i < frame.names.len():
+                if frame.names[i] == name:
+                    frame.values[i] = value
+                    if frame.closure_env_id >= 0 and frame.closure_env_id < self.closure_envs_names.len():
+                        var cnames = self.closure_envs_names[frame.closure_env_id]
+                        var cvals = self.closure_envs_vals[frame.closure_env_id]
+                        var ci: i64 = 0
+                        while ci < cnames.len():
+                            if cnames[ci] == name:
+                                cvals[ci] = value
+                            ci = ci + 1
+                        self.closure_envs_vals[frame.closure_env_id] = cvals
+                    return
+                i = i + 1
+            frame.names.push(name)
+            frame.values.push(value)
+            return
+        var li = frame.names.len() - 1
+        while li >= 0:
+            if frame.names[li] == name:
+                frame.values[li] = value
+                if frame.closure_env_id >= 0 and frame.closure_env_id < self.closure_envs_names.len():
+                    var cnames = self.closure_envs_names[frame.closure_env_id]
+                    var cvals = self.closure_envs_vals[frame.closure_env_id]
+                    var ci: i64 = 0
+                    while ci < cnames.len():
+                        if cnames[ci] == name:
+                            cvals[ci] = value
+                        ci = ci + 1
+                    self.closure_envs_vals[frame.closure_env_id] = cvals
+                return
+            li = li - 1
+        if frame.closure_env_id >= 0 and frame.closure_env_id < self.closure_envs_names.len():
+            var cnames = self.closure_envs_names[frame.closure_env_id]
+            var cvals = self.closure_envs_vals[frame.closure_env_id]
+            var ci = cnames.len() - 1
+            while ci >= 0:
+                if cnames[ci] == name:
+                    cvals[ci] = value
+                    self.closure_envs_vals[frame.closure_env_id] = cvals
+                    return
+                ci = ci - 1
+        self._set_global(name, value)
+
+    me _set_global(name: text, value: SimpleScriptVal):
+        if self.var_index.contains_key(name):
+            self.var_values[self.var_index[name]] = value
+            return
+        self.var_index[name] = self.var_names.len()
+        self.var_names.push(name)
+        self.var_values.push(value)
+
+    me _invalidate_dom_caches():
+        self.node_cache_valid = false
+        self.dom_index_valid = false
+        self.dom_index = None
+
+    me _invalidate_dom_index():
+        self.dom_index_valid = false
+        self.dom_index = None
+
+    me _ensure_dom_index() -> DomIdentityIndex?:
+        if self.dom_index_valid:
+            return self.dom_index
+        if self.dom.node_id <= 0:
+            return None
+        match DomDocumentGeneration.create(self.dom_index_gen):
+            Ok(gen):
+                match dom_identity_index_build(self.dom, gen):
+                    Ok(idx):
+                        self.dom_index = Some(idx)
+                        self.dom_index_valid = true
+                        self.dom_index_gen = self.dom_index_gen + 1
+                        self.dom_index_rebuild_count = self.dom_index_rebuild_count + 1
+                        return self.dom_index
+                    Err(_):
+                        return None
+            Err(_):
+                return None
+
+    me _sync_dom_index_attr(node: BeDomNode, attr_name: text, prev_val: text):
+        if self.dom_index_valid:
+            if val Some(idx) = self.dom_index:
+                val route = DomNodeRoute(generation: idx.generation, node_id: node.node_id)
+                if idx.contains_route(route):
+                    idx._sync_node_attr(route, node, attr_name, prev_val)
+                    self.dom_index = Some(idx)
+                    self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+        if attr_name.lower() == "id":
+            if self.dom.node_id <= 0:
+                self.node_cache_valid = false
+            elif self.node_cache_valid:
+                val in_dom = self.in_dom_by_nid.contains_key(node.node_id) or node.node_id == self.dom.node_id
+                if in_dom:
+                    if prev_val != "" and self.id_to_node_id.contains_key(prev_val):
+                        if self.dom_index_valid:
+                            if val Some(idx) = self.dom_index:
+                                if val Some(r) = idx.route_for_author_id(prev_val):
+                                    self.id_to_node_id[prev_val] = r.node_id
+                                else:
+                                    self.id_to_node_id.remove(prev_val)
+                        elif self.id_to_node_id[prev_val] == node.node_id:
+                            self.id_to_node_id.remove(prev_val)
+                    val new_id = be_dom_get_attr(node, "id")
+                    if new_id != "":
+                        if self.dom_index_valid:
+                            if val Some(idx) = self.dom_index:
+                                if val Some(r) = idx.route_for_author_id(new_id):
+                                    self.id_to_node_id[new_id] = r.node_id
+                                else:
+                                    self.id_to_node_id[new_id] = node.node_id
+                        elif not self.id_to_node_id.contains_key(new_id):
+                            self.id_to_node_id[new_id] = node.node_id
+
+    me _sync_dom_index_style(node: BeDomNode, prev_style: text):
+        if self.dom_index_valid:
+            if val Some(idx) = self.dom_index:
+                val route = DomNodeRoute(generation: idx.generation, node_id: node.node_id)
+                if idx.contains_route(route):
+                    idx._sync_node_style(route, node, prev_style)
+                    self.dom_index = Some(idx)
+                    self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+
+    me _sync_dom_index_text():
+        if self.dom_index_valid:
+            if val Some(idx) = self.dom_index:
+                idx._mark_text_mutated()
+                self.dom_index = Some(idx)
+                self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+
+    me _sync_node_cache_subtree_detach(parent_node: BeDomNode, child_id: i64):
+        if not self.node_cache_valid:
+            return
+        if self.dom.node_id <= 0:
+            self.node_cache_valid = false
+            return
+        var ci: i64 = 0
+        while ci < parent_node.children.len():
+            val sib = parent_node.children[ci]
+            self.child_ord_by_nid[sib.node_id] = ci.to_i32()
+            ci = ci + 1
+        self.parent_by_nid[child_id] = -1
+        self.child_ord_by_nid[child_id] = -1
+        var stack: [i64] = [child_id]
+        while stack.len() > 0:
+            val cur_id = stack.pop()
+            if self.in_dom_by_nid.contains_key(cur_id):
+                self.in_dom_by_nid.remove(cur_id)
+            if self.nid_to_node.contains_key(cur_id):
+                val cur = self.nid_to_node[cur_id]
+                val cid_attr = be_dom_get_attr(cur, "id")
+                if cid_attr != "" and self.id_to_node_id.contains_key(cid_attr):
+                    if self.dom_index_valid:
+                        if val Some(idx) = self.dom_index:
+                            if val Some(r) = idx.route_for_author_id(cid_attr):
+                                self.id_to_node_id[cid_attr] = r.node_id
+                            else:
+                                self.id_to_node_id.remove(cid_attr)
+                    elif self.id_to_node_id[cid_attr] == cur_id:
+                        self.id_to_node_id.remove(cid_attr)
+                var si: i64 = 0
+                while si < cur.children.len():
+                    stack.push(cur.children[si].node_id)
+                    si = si + 1
+
+    me _sync_node_cache_subtree_attach(parent_node: BeDomNode, child_node: BeDomNode, insert_ord: i32):
+        if not self.node_cache_valid:
+            return
+        if self.dom.node_id <= 0:
+            self.node_cache_valid = false
+            return
+        var ci: i64 = 0
+        while ci < parent_node.children.len():
+            val sib = parent_node.children[ci]
+            self.child_ord_by_nid[sib.node_id] = ci.to_i32()
+            ci = ci + 1
+        val parent_in_dom = self.in_dom_by_nid.contains_key(parent_node.node_id) or parent_node.node_id == self.dom.node_id
+        self.parent_by_nid[child_node.node_id] = parent_node.node_id
+        self.child_ord_by_nid[child_node.node_id] = insert_ord
+        var stack: [BeDomNode] = [child_node]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            self.nid_to_node[cur.node_id] = cur
+            if parent_in_dom:
+                self.in_dom_by_nid[cur.node_id] = true
+                if self.body_node_id < 0 and cur.tag_name == "body":
+                    self.body_node_id = cur.node_id
+                val cid_attr = be_dom_get_attr(cur, "id")
+                if cid_attr != "":
+                    if self.dom_index_valid:
+                        if val Some(idx) = self.dom_index:
+                            if val Some(r) = idx.route_for_author_id(cid_attr):
+                                self.id_to_node_id[cid_attr] = r.node_id
+                            else:
+                                self.id_to_node_id[cid_attr] = cur.node_id
+                    elif not self.id_to_node_id.contains_key(cid_attr):
+                        self.id_to_node_id[cid_attr] = cur.node_id
+            var sci: i64 = cur.children.len() - 1
+            while sci >= 0:
+                val sc = cur.children[sci]
+                self.parent_by_nid[sc.node_id] = cur.node_id
+                self.child_ord_by_nid[sc.node_id] = sci.to_i32()
+                stack.push(sc)
+                sci = sci - 1
+
+    me _ensure_node_cache():
+        if self.node_cache_valid:
+            return
+        var id_map: Dict<text, i64> = {}
+        var nid_map: Dict<i64, BeDomNode> = {}
+        var parent_map: Dict<i64, i64> = {}
+        var ord_map: Dict<i64, i32> = {}
+        var in_dom_map: Dict<i64, bool> = {}
+        var found_body_id: i64 = -1
+        parent_map[self.dom.node_id] = -1
+        ord_map[self.dom.node_id] = -1
+        var stack: [BeDomNode] = [self.dom]
+        while stack.len() > 0:
+            val cur = stack[stack.len() - 1]
+            val _pop_cur = stack.pop()
+            nid_map[cur.node_id] = cur
+            in_dom_map[cur.node_id] = true
+            if found_body_id < 0 and cur.tag_name == "body":
+                found_body_id = cur.node_id
+            val id_val = be_dom_get_attr(cur, "id")
+            if id_val != "" and not id_map.contains_key(id_val):
+                id_map[id_val] = cur.node_id
+            var ci = cur.children.len() - 1
+            while ci >= 0:
+                val child = cur.children[ci]
+                parent_map[child.node_id] = cur.node_id
+                ord_map[child.node_id] = ci.to_i32()
+                stack.push(child)
+                ci = ci - 1
+        var si: i64 = 0
+        while si < self.staged_nodes.len():
+            val sroot = self.staged_nodes[si]
+            parent_map[sroot.node_id] = -1
+            ord_map[sroot.node_id] = -1
+            var s_stack: [BeDomNode] = [sroot]
+            while s_stack.len() > 0:
+                val cur = s_stack[s_stack.len() - 1]
+                val _pop_scur = s_stack.pop()
+                nid_map[cur.node_id] = cur
+                var sci = cur.children.len() - 1
+                while sci >= 0:
+                    val schild = cur.children[sci]
+                    parent_map[schild.node_id] = cur.node_id
+                    ord_map[schild.node_id] = sci.to_i32()
+                    s_stack.push(schild)
+                    sci = sci - 1
+            si = si + 1
+        self.id_to_node_id = id_map
+        self.nid_to_node = nid_map
+        self.parent_by_nid = parent_map
+        self.child_ord_by_nid = ord_map
+        self.in_dom_by_nid = in_dom_map
+        self.body_node_id = found_body_id
+        self.node_cache_valid = true
+
+    # The read gate: a refused read stops the script.
+    me _admit_dom_read() -> bool:
+        if self.dom_ctx.admit_read():
+            return true
+        val _ = self._dom_denied()
+        false
+
+    # Every node read starts here; document lookups call _admit_dom_read.
+    me _find_node(node_id: i64) -> BeDomNode?:
+        if not self._admit_dom_read():
+            return None
+        if node_id < 0:
+            return None
+        self._ensure_node_cache()
+        if self.nid_to_node.contains_key(node_id):
+            return Some(self.nid_to_node[node_id])
+        None
+
+    # BeDomNode is a class: `var next = node` aliases the live tree node, so a
+    # field write or `set_attr` on it changes the DOM at once, before this
+    # call. Authority is therefore checked BEFORE each write: by the capability
+    # operation that performs it, or by `admit_mutation` at the top of the
+    # helper that does (`_set_prop`, `_set_element_text`,
+    # `_set_element_inner_html`, the tree helpers, the scroll setters). The
+    # check here is a backstop: it keeps a write that slipped past those from
+    # being cached and published as dirty, it does not undo it.
+    me _commit_node(node: BeDomNode):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
+        if self.node_cache_valid and not self.nid_to_node.contains_key(node.node_id):
+            return
+        if self.node_cache_valid and self.parent_by_nid.contains_key(node.node_id):
+            if node.node_id == self.dom.node_id:
+                self.dom = node
+                self.dom_dirty = true
+                self.nid_to_node[node.node_id] = node
+                return
+            var rev_ords: [i32] = []
+            var rev_nids: [i64] = []
+            var cur_nid = node.node_id
+            var hops: i64 = 0
+            var reached_root_nid: i64 = -1
+            while hops < 512:
+                if not self.parent_by_nid.contains_key(cur_nid):
+                    break
+                val p_nid = self.parent_by_nid[cur_nid]
+                if p_nid < 0:
+                    reached_root_nid = cur_nid
+                    break
+                rev_ords.push(self.child_ord_by_nid[cur_nid])
+                rev_nids.push(cur_nid)
+                cur_nid = p_nid
+                hops = hops + 1
+            if reached_root_nid == self.dom.node_id and rev_ords.len() > 0:
+                var chain: [BeDomNode] = [self.dom]
+                var cursor = self.dom
+                var ok = true
+                var ri = rev_ords.len() - 1
+                while ri >= 0:
+                    val ord = rev_ords[ri].to_i64()
+                    if ord < 0 or ord >= cursor.children.len():
+                        ok = false
+                        break
+                    val ch = cursor.children[ord]
+                    if ch.node_id != rev_nids[ri]:
+                        ok = false
+                        break
+                    if ri > 0:
+                        chain.push(ch)
+                    cursor = ch
+                    ri = ri - 1
+                if ok:
+                    var rebuilt = node
+                    self.nid_to_node[node.node_id] = node
+                    var bi: i64 = 0
+                    while bi < rev_ords.len():
+                        val anc = chain[chain.len() - 1 - bi]
+                        val ord = rev_ords[bi].to_i64()
+                        var kids = anc.children
+                        kids[ord] = rebuilt
+                        rebuilt = be_dom_set_children(anc, kids)
+                        self.nid_to_node[rebuilt.node_id] = rebuilt
+                        bi = bi + 1
+                    self.dom = rebuilt
+                    self.dom_dirty = true
+                    return
+            elif reached_root_nid >= 0:
+                var si: i64 = 0
+                while si < self.staged_nodes.len():
+                    if self.staged_nodes[si].node_id == reached_root_nid:
+                        if rev_ords.len() == 0:
+                            self.staged_nodes[si] = node
+                            self.nid_to_node[node.node_id] = node
+                            return
+                        var chain: [BeDomNode] = [self.staged_nodes[si]]
+                        var cursor = self.staged_nodes[si]
+                        var ok = true
+                        var ri = rev_ords.len() - 1
+                        while ri >= 0:
+                            val ord = rev_ords[ri].to_i64()
+                            if ord < 0 or ord >= cursor.children.len() or cursor.children[ord].node_id != rev_nids[ri]:
+                                ok = false
+                                break
+                            val ch = cursor.children[ord]
+                            if ri > 0:
+                                chain.push(ch)
+                            cursor = ch
+                            ri = ri - 1
+                        if ok:
+                            var rebuilt = node
+                            self.nid_to_node[node.node_id] = node
+                            var bi: i64 = 0
+                            while bi < rev_ords.len():
+                                val anc = chain[chain.len() - 1 - bi]
+                                val ord = rev_ords[bi].to_i64()
+                                var kids = anc.children
+                                kids[ord] = rebuilt
+                                rebuilt = be_dom_set_children(anc, kids)
+                                self.nid_to_node[rebuilt.node_id] = rebuilt
+                                bi = bi + 1
+                            self.staged_nodes[si] = rebuilt
+                            return
+                    si = si + 1
+        var ancestors: [BeDomNode] = []
+        val dom_res = _ss_replace_node_by_id_inner(self.dom, node, ancestors)
+        if dom_res.1:
+            self.dom = dom_res.0
+            self.dom_dirty = true
+            if self.node_cache_valid:
+                self.nid_to_node[node.node_id] = node
+                for anc in ancestors:
+                    self.nid_to_node[anc.node_id] = anc
+            return
+        var i: i64 = 0
+        while i < self.staged_nodes.len():
+            var s_ancestors: [BeDomNode] = []
+            val st_res = _ss_replace_node_by_id_inner(self.staged_nodes[i], node, s_ancestors)
+            if st_res.1:
+                self.staged_nodes[i] = st_res.0
+                if self.node_cache_valid:
+                    self.nid_to_node[node.node_id] = node
+                    for anc in s_ancestors:
+                        self.nid_to_node[anc.node_id] = anc
+                return
+            i = i + 1
+
+    me _remove_staged_root(node_id: i64):
+        var kept: [BeDomNode] = []
+        for s in self.staged_nodes:
+            if s.node_id != node_id:
+                kept.push(s)
+        self.staged_nodes = kept
+
+    me _alloc_id() -> i64:
+        val id = self.next_alloc_id
+        self.next_alloc_id = self.next_alloc_id + 1
+        id
+
+    me _set_element_text(node_id: i64, content: text):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
+        if val Some(node) = self._find_node(node_id):
+            var has_elem_child = false
+            var old_child_ids: [i64] = []
+            for oc in node.children:
+                if oc.tag_name != "#text":
+                    has_elem_child = true
+                old_child_ids.push(oc.node_id)
+            var new_text_id: i64 = -1
+            if node.tag_name != "#text" and content != "":
+                if not has_elem_child and old_child_ids.len() == 1 and old_child_ids[0] > 0:
+                    new_text_id = old_child_ids[0]
+                else:
+                    new_text_id = self._alloc_id()
+            val before = self.dom_ctx.mutations.len()
+            val next = self.dom_ctx.set_text(node, content, new_text_id)
+            if self._dom_denied() or self.dom_ctx.mutations.len() == before:
+                return
+            self._commit_node(next)
+            if has_elem_child:
+                if self.dom.node_id <= 0:
+                    self._invalidate_dom_caches()
+                else:
+                    if self.dom_index_valid:
+                        if val Some(idx) = self.dom_index:
+                            val p_route = DomNodeRoute(generation: idx.generation, node_id: next.node_id)
+                            if idx.contains_route(p_route):
+                                var ok = true
+                                for ocid in old_child_ids:
+                                    val c_route = DomNodeRoute(generation: idx.generation, node_id: ocid)
+                                    if not idx._remove_child_subtree(p_route, c_route):
+                                        ok = false
+                                        break
+                                if ok and next.children.len() > 0:
+                                    if idx._insert_child_subtree(p_route, next.children[0], None).is_none():
+                                        ok = false
+                                if ok:
+                                    idx._mark_text_mutated()
+                                    self.dom_index = Some(idx)
+                                    self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                                else:
+                                    self._invalidate_dom_index()
+                    if self.node_cache_valid:
+                        for ocid in old_child_ids:
+                            self._sync_node_cache_subtree_detach(next, ocid)
+                        var nci: i64 = 0
+                        for nc in next.children:
+                            self._sync_node_cache_subtree_attach(next, nc, nci.to_i32())
+                            nci = nci + 1
+            else:
+                if self.node_cache_valid and next.tag_name != "#text":
+                    for ocid in old_child_ids:
+                        if self.nid_to_node.contains_key(ocid):
+                            self.nid_to_node.remove(ocid)
+                        if self.parent_by_nid.contains_key(ocid):
+                            self.parent_by_nid.remove(ocid)
+                        if self.child_ord_by_nid.contains_key(ocid):
+                            self.child_ord_by_nid.remove(ocid)
+                        if self.in_dom_by_nid.contains_key(ocid):
+                            self.in_dom_by_nid.remove(ocid)
+                    val parent_in_dom = self.in_dom_by_nid.contains_key(next.node_id)
+                    var nci: i64 = 0
+                    for nc in next.children:
+                        self.nid_to_node[nc.node_id] = nc
+                        self.parent_by_nid[nc.node_id] = next.node_id
+                        self.child_ord_by_nid[nc.node_id] = nci.to_i32()
+                        if parent_in_dom:
+                            self.in_dom_by_nid[nc.node_id] = true
+                        nci = nci + 1
+                if next.tag_name == "#text" or (old_child_ids.len() == 1 and next.children.len() == 1 and old_child_ids[0] == next.children[0].node_id):
+                    self._sync_dom_index_text()
+                elif self.dom_index_valid:
+                    if val Some(idx) = self.dom_index:
+                        val p_route = DomNodeRoute(generation: idx.generation, node_id: next.node_id)
+                        if idx.contains_route(p_route):
+                            if idx._sync_text_children_only(p_route, next):
+                                self.dom_index = Some(idx)
+                                self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                            else:
+                                self._invalidate_dom_index()
+
+    me _set_element_inner_html(node_id: i64, html_frag: text):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
+        if val Some(node) = self._find_node(node_id):
+            var old_child_ids: [i64] = []
+            for oc in node.children:
+                old_child_ids.push(oc.node_id)
+            val parsed = html_tree_builder_build("<html><body>" + html_frag + "</body></html>")
+            val bodies = be_dom_find_by_tag(parsed, "body")
+            var children: [BeDomNode] = []
+            if bodies.len() > 0:
+                var nid = self.next_alloc_id
+                for child in bodies[0].children:
+                    val assigned = _ss_assign_ids(child, node.node_id, nid)
+                    children.push(assigned.0)
+                    nid = assigned.1
+                self.next_alloc_id = nid
+            val updated = be_dom_set_children(node, children)
+            self._commit_node(updated)
+            self.structural_dirty = true
+            if node_id == self.dom.node_id or self.dom.node_id <= 0:
+                self._invalidate_dom_caches()
+                return
+            if self.dom_index_valid:
+                if val Some(idx) = self.dom_index:
+                    val p_route = DomNodeRoute(generation: idx.generation, node_id: node_id)
+                    if idx.contains_route(p_route):
+                        var ok = true
+                        for ocid in old_child_ids:
+                            val c_route = DomNodeRoute(generation: idx.generation, node_id: ocid)
+                            if not idx._remove_child_subtree(p_route, c_route):
+                                ok = false
+                                break
+                        if ok:
+                            for nc in updated.children:
+                                if idx._insert_child_subtree(p_route, nc, None).is_none():
+                                    ok = false
+                                    break
+                        if ok:
+                            self.dom_index = Some(idx)
+                            self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                        else:
+                            self._invalidate_dom_index()
+            if self.node_cache_valid:
+                for ocid in old_child_ids:
+                    self._sync_node_cache_subtree_detach(updated, ocid)
+                var nci: i64 = 0
+                for nc in updated.children:
+                    self._sync_node_cache_subtree_attach(updated, nc, nci.to_i32())
+                    nci = nci + 1
+
+    me _append_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
+        self._insert_child_op("appendChild", parent_id, child_id, -1)
+
+    me _insert_before(parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
+        self._insert_child_op("insertBefore", parent_id, child_id, ref_id)
+
+    # Moves `child_id` under `parent_id`, before `ref_id` or last when no
+    # child has that handle. Every tree change goes through the DOM capability.
+    # Inserting a node into itself or into its own subtree is a DOM
+    # HierarchyRequestError: the script stops before any detach, so the tree
+    # stays unchanged and no mutation record is published.
+    me _insert_child_op(op: text, parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
+        if val Some(parent) = self._find_node(parent_id):
+            if val Some(child) = self._find_node(child_id):
+                if dom_subtree_contains(child, parent_id):
+                    self._halt("SimpleScript: HierarchyRequestError: {op}")
+                    return SimpleScriptVal.none()
+                # Detach from previous live parent if any
+                var old_parent_id: i64 = -1
+                if self.node_cache_valid and self.in_dom_by_nid.contains_key(child_id):
+                    old_parent_id = self.parent_by_nid[child_id]
+                else:
+                    old_parent_id = _ss_find_parent_id(self.dom, child_id)
+                if old_parent_id >= 0:
+                    if val Some(old_parent) = self._find_node(old_parent_id):
+                        val detached = self.dom_ctx.remove_child(old_parent, child_id)
+                        if self._dom_denied():
+                            return SimpleScriptVal.none()
+                        self._commit_node(detached)
+                        if self.dom_index_valid:
+                            if val Some(idx) = self.dom_index:
+                                val old_p_route = DomNodeRoute(generation: idx.generation, node_id: old_parent_id)
+                                if idx.contains_route(old_p_route):
+                                    val c_route = DomNodeRoute(generation: idx.generation, node_id: child_id)
+                                    if idx._remove_child_subtree(old_p_route, c_route):
+                                        self.dom_index = Some(idx)
+                                        self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                                    else:
+                                        self._invalidate_dom_index()
+                        self._sync_node_cache_subtree_detach(detached, child_id)
+                if val Some(fresh_parent) = self._find_node(parent_id):
+                    val updated = self.dom_ctx.insert_child(fresh_parent, child, ref_id)
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    # A created node leaves the staged list only once the
+                    # insert is admitted; a refused one stays detached.
+                    self._remove_staged_root(child_id)
+                    self._commit_node(updated)
+                    self.structural_dirty = true
+                    var insert_ord: i32 = (updated.children.len() - 1).to_i32()
+                    var oi: i64 = 0
+                    while oi < updated.children.len():
+                        if updated.children[oi].node_id == child_id:
+                            insert_ord = oi.to_i32()
+                            break
+                        oi = oi + 1
+                    if self.dom_index_valid:
+                        if val Some(idx) = self.dom_index:
+                            val p_route = DomNodeRoute(generation: idx.generation, node_id: parent_id)
+                            if idx.contains_route(p_route):
+                                val ref_route: DomNodeRoute? = if ref_id >= 0: Some(DomNodeRoute(generation: idx.generation, node_id: ref_id)) else: None
+                                if idx._insert_child_subtree(p_route, child, ref_route).is_some():
+                                    self.dom_index = Some(idx)
+                                    self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                                else:
+                                    self._invalidate_dom_index()
+                    self._sync_node_cache_subtree_attach(updated, child, insert_ord)
+                    return SimpleScriptVal.dom(child_id)
+        SimpleScriptVal.none()
+
+    me _remove_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return SimpleScriptVal.none()
+        if val Some(parent) = self._find_node(parent_id):
+            val before = self.dom_ctx.mutations.len()
+            val updated = self.dom_ctx.remove_child(parent, child_id)
+            if self._dom_denied():
+                return SimpleScriptVal.none()
+            if self.dom_ctx.mutations.len() > before:
+                self._commit_node(updated)
+                self.structural_dirty = true
+                if self.dom_index_valid:
+                    if val Some(idx) = self.dom_index:
+                        val p_route = DomNodeRoute(generation: idx.generation, node_id: parent_id)
+                        if idx.contains_route(p_route):
+                            val c_route = DomNodeRoute(generation: idx.generation, node_id: child_id)
+                            if idx._remove_child_subtree(p_route, c_route):
+                                self.dom_index = Some(idx)
+                                self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                            else:
+                                self._invalidate_dom_index()
+                self._sync_node_cache_subtree_detach(updated, child_id)
+            return SimpleScriptVal.dom(child_id)
+        SimpleScriptVal.none()
+
+    me _find_fn_idx(fn_name: text) -> i64:
+        var i = self.store.fns.len() - 1
+        while i >= 0:
+            if self.store.fns[i].name == fn_name:
+                return i
+            i = i - 1
+        -1
+
+    me _call_fn_struct(f: SimpleScriptFn, args: [SimpleScriptVal], depth: i64) -> SimpleScriptVal:
+        ss_ast_call_fn_struct(self, self.store, f, args, depth)
+
+    me _call_fn_index(fn_idx: i64, args: [SimpleScriptVal], depth: i64) -> SimpleScriptVal:
+        ss_ast_call_fn_index(self, self.store, fn_idx, args, depth)
+
+    me _call_user_fn(fn_name: text, args: [SimpleScriptVal], depth: i64) -> SimpleScriptVal:
+        if depth > SIMPLE_SCRIPT_VM_MAX_DEPTH:
+            return self._depth_limit_hit()
+        val fidx = self._find_fn_idx(fn_name)
+        if fidx >= 0:
+            return ss_ast_call_fn_index(self, self.store, fidx, args, depth)
+        SimpleScriptVal.none()
+
+    me _map_get_key(map_id: i64, key: text) -> SimpleScriptVal:
+        if map_id < 0 or map_id >= self.map_keys_store.len():
+            return SimpleScriptVal.none()
+        if map_id < self.map_shape_ids.len():
+            val sid = self.map_shape_ids[map_id]
+            if sid >= 0 and self.ss_shape_offsets[sid].len() == self.map_keys_store[map_id].len():
+                val slot = self.ss_shape_offsets[sid].get(key) ?? -1
+                if slot >= 0:
+                    return self.map_vals_store[map_id][slot]
+                return SimpleScriptVal.none()
+        val n = self.map_keys_store[map_id].len()
+        var i: i64 = 0
+        while i < n:
+            if self.map_keys_store[map_id][i] == key:
+                return self.map_vals_store[map_id][i]
+            i = i + 1
+        SimpleScriptVal.none()
+
+    me _map_set_key(map_id: i64, key: text, value: SimpleScriptVal):
+        if map_id < 0 or map_id >= self.map_keys_store.len():
+            return
+        if map_id < self.map_shape_ids.len():
+            val sid = self.map_shape_ids[map_id]
+            if sid >= 0 and self.ss_shape_offsets[sid].len() == self.map_keys_store[map_id].len():
+                val slot = self.ss_shape_offsets[sid].get(key) ?? -1
+                if slot >= 0:
+                    self.map_vals_store[map_id][slot] = value
+                    return
+                val cur_len = self.map_keys_store[map_id].len()
+                if cur_len < 32 and self.ss_shape_offsets.len() < 4096:
+                    val next_sid = self._ss_transition_shape(sid, key, cur_len)
+                    if next_sid >= 0:
+                        self.map_keys_store[map_id].push(key)
+                        self.map_vals_store[map_id].push(value)
+                        self.map_shape_ids[map_id] = next_sid
+                        return
+                self.map_shape_ids[map_id] = -1
+        val n = self.map_keys_store[map_id].len()
+        var i: i64 = 0
+        while i < n:
+            if self.map_keys_store[map_id][i] == key:
+                self.map_vals_store[map_id][i] = value
+                return
+            i = i + 1
+        self.map_keys_store[map_id].push(key)
+        self.map_vals_store[map_id].push(value)
+        if map_id < self.map_shape_ids.len():
+            self.map_shape_ids[map_id] = -1
+
+    me _eval_text_byte_slice_call(s: text, method: text, arg_vals: [SimpleScriptVal]) -> SimpleScriptVal:
+        val b_len = s.byte_len().to_i64()
+        if method == "split" and arg_vals.len() >= 1:
+            val sep = arg_vals[0].as_text()
+            var parts: [SimpleScriptVal] = []
+            if sep == "":
+                var ci: i64 = 0
+                while ci < b_len:
+                    parts.push(SimpleScriptVal.from_text(s.substring(ci, ci + 1)))
+                    ci = ci + 1
+            else:
+                for part in s.split(sep):
+                    parts.push(SimpleScriptVal.from_text(part))
+            return SimpleScriptVal.from_list(parts)
+        if method == "slice":
+            var start_i: i64 = if arg_vals.len() >= 1 and arg_vals[0].kind != "none": arg_vals[0].as_int() else: 0
+            var end_i: i64 = if arg_vals.len() >= 2 and arg_vals[1].kind != "none": arg_vals[1].as_int() else: b_len
+            if start_i < 0: start_i = b_len + start_i
+            if end_i < 0: end_i = b_len + end_i
+            if start_i < 0: start_i = 0
+            if end_i > b_len: end_i = b_len
+            if end_i <= start_i:
+                return SimpleScriptVal.from_text("")
+            return SimpleScriptVal.from_text(s.substring(start_i, end_i))
+        if method == "substring":
+            var a: i64 = if arg_vals.len() >= 1: arg_vals[0].as_int() else: 0
+            var b: i64 = if arg_vals.len() >= 2: arg_vals[1].as_int() else: b_len
+            if a < 0: a = 0
+            if b < 0: b = 0
+            if a > b_len: a = b_len
+            if b > b_len: b = b_len
+            if a > b:
+                val tmp = a
+                a = b
+                b = tmp
+            return SimpleScriptVal.from_text(s.substring(a, b))
+        SimpleScriptVal.none()
+
+    me _eval_text_method_call(s: text, method: text, arg_vals: [SimpleScriptVal]) -> SimpleScriptVal:
+        if method == "len" or method == "length": return SimpleScriptVal.from_int(s.byte_len())
+        if method == "trim": return SimpleScriptVal.from_text(s.trim())
+        if method == "lower" or method == "toLowerCase": return SimpleScriptVal.from_text(s.lower())
+        if method == "upper" or method == "toUpperCase": return SimpleScriptVal.from_text(s.upper())
+        val arg_count = arg_vals.len()
+        if (method == "contains" or method == "includes") and arg_count >= 1:
+            val needle = arg_vals[0].as_text()
+            return SimpleScriptVal.from_bool(s.contains(needle))
+        if method == "starts_with" and arg_count >= 1:
+            val prefix = arg_vals[0].as_text()
+            return SimpleScriptVal.from_bool(s.starts_with(prefix))
+        if method == "ends_with" and arg_count >= 1:
+            val suffix = arg_vals[0].as_text()
+            return SimpleScriptVal.from_bool(s.ends_with(suffix))
+        if method == "replace" and arg_count >= 2:
+            val pat = arg_vals[0].as_text()
+            val rep = arg_vals[1].as_text()
+            return SimpleScriptVal.from_text(s.replace(pat, rep))
+        if (method == "indexOf" or method == "index_of") and arg_count >= 1:
+            val target = arg_vals[0].as_text()
+            val found = s.index_of(target) ?? -1
+            return SimpleScriptVal.from_int(found)
+        if method == "split" or method == "slice" or method == "substring":
+            return self._eval_text_byte_slice_call(s, method, arg_vals)
+        if method == "to_i64" or method == "to_int": return SimpleScriptVal.from_int(s.trim().parse_i64() ?? 0)
+        SimpleScriptVal.none()
+
+    me _eval_method_ast(recv: SimpleScriptVal, method: text, args: [SimpleScriptVal], arg_names: [text]) -> (SimpleScriptVal, SimpleScriptVal?):
+        if recv.kind == "list":
+            if method == "push" and args.len() >= 1:
+                var next_items = recv.items
+                for a in args:
+                    next_items.push(a)
+                val next_list = SimpleScriptVal.from_list(next_items)
+                return (SimpleScriptVal.from_int(next_items.len().to_i64()), Some(next_list))
+            if method == "pop":
+                if recv.items.len() == 0:
+                    return (SimpleScriptVal.none(), None)
+                val last_idx = recv.items.len() - 1
+                val popped = recv.items[last_idx]
+                var next_items: [SimpleScriptVal] = []
+                var ii: i64 = 0
+                while ii < last_idx:
+                    next_items.push(recv.items[ii])
+                    ii = ii + 1
+                return (popped, Some(SimpleScriptVal.from_list(next_items)))
+        (self._eval_call_core(recv, method, args, arg_names), None)
+
+    me _eval_call_core(recv: SimpleScriptVal, method: text, args: [SimpleScriptVal], arg_names: [text]) -> SimpleScriptVal:
+        if self.depth_exceeded:
+            return SimpleScriptVal.none()
+
+        if recv.kind == "global_document":
+            # Document lookups read the tree (and attribute values through
+            # selectors), so they pass the same read gate as a node read.
+            if (method == "getElementById" or method == "querySelector" or method == "querySelectorAll" or
+                method == "getElementsByTagName" or method == "getElementsByClassName"):
+                if not self._admit_dom_read():
+                    return SimpleScriptVal.none()
+            if method == "getElementById" and args.len() >= 1:
+                val target_id = args[0].as_text()
+                if target_id == "":
+                    return SimpleScriptVal.none()
+                if val Some(idx) = self._ensure_dom_index():
+                    val r_opt = idx.route_for_author_id(target_id)
+                    if val Some(route) = r_opt:
+                        return SimpleScriptVal.dom(route.node_id)
+                    return SimpleScriptVal.none()
+                self._ensure_node_cache()
+                if self.id_to_node_id.contains_key(target_id):
+                    return SimpleScriptVal.dom(self.id_to_node_id[target_id])
+                return SimpleScriptVal.none()
+            if method == "querySelector" and args.len() >= 1:
+                val sel = args[0].as_text()
+                if sel.starts_with("#") and not sel.contains(" ") and not sel.contains(">") and not sel.contains(",") and not sel.contains("[") and not sel.contains(".") and not sel.contains(":"):
+                    val target_id = sel.slice(1, sel.byte_len())
+                    if target_id == "" or target_id.contains("#"):
+                        return SimpleScriptVal.none()
+                    if val Some(idx) = self._ensure_dom_index():
+                        if val Some(route) = idx.route_for_author_id(target_id):
+                            return SimpleScriptVal.dom(route.node_id)
+                        return SimpleScriptVal.none()
+                    self._ensure_node_cache()
+                    if self.id_to_node_id.contains_key(target_id):
+                        return SimpleScriptVal.dom(self.id_to_node_id[target_id])
+                    return SimpleScriptVal.none()
+                if val Some(idx) = self._ensure_dom_index():
+                    if val Some(found) = be_dom_query_selector_indexed(self.dom, idx, sel):
+                        return SimpleScriptVal.dom(found.node_id)
+                    return SimpleScriptVal.none()
+                val list = be_dom_query_selector_all(self.dom, sel)
+                if list.len() > 0:
+                    return SimpleScriptVal.dom(list[0].node_id)
+                return SimpleScriptVal.none()
+            if method == "querySelectorAll" and args.len() >= 1:
+                val sel = args[0].as_text()
+                if val Some(idx) = self._ensure_dom_index():
+                    val list = be_dom_query_selector_all_indexed(self.dom, idx, sel)
+                    var out: [SimpleScriptVal] = []
+                    for item in list:
+                        out.push(SimpleScriptVal.dom(item.node_id))
+                    return SimpleScriptVal.from_list(out)
+                val list = be_dom_query_selector_all(self.dom, sel)
+                var out: [SimpleScriptVal] = []
+                for item in list:
+                    out.push(SimpleScriptVal.dom(item.node_id))
+                return SimpleScriptVal.from_list(out)
+            if method == "getElementsByTagName" and args.len() >= 1:
+                val tag = args[0].as_text().lower()
+                if tag == "":
+                    return SimpleScriptVal.from_list([])
+                if tag != "*":
+                    if val Some(idx) = self._ensure_dom_index():
+                        val routes = idx.routes_for_tag(tag)
+                        var out: [SimpleScriptVal] = []
+                        for r in routes:
+                            out.push(SimpleScriptVal.dom(r.node_id))
+                        return SimpleScriptVal.from_list(out)
+                val list = be_dom_query_selector_all(self.dom, tag)
+                var out: [SimpleScriptVal] = []
+                for item in list:
+                    out.push(SimpleScriptVal.dom(item.node_id))
+                return SimpleScriptVal.from_list(out)
+            if method == "getElementsByClassName" and args.len() >= 1:
+                val cls = args[0].as_text().trim()
+                if cls == "":
+                    return SimpleScriptVal.from_list([])
+                if val Some(idx) = self._ensure_dom_index():
+                    if not cls.contains(" "):
+                        val routes = idx.routes_for_class(cls)
+                        var out: [SimpleScriptVal] = []
+                        for r in routes:
+                            out.push(SimpleScriptVal.dom(r.node_id))
+                        return SimpleScriptVal.from_list(out)
+                    val list = be_dom_query_selector_all_indexed(self.dom, idx, "." + cls.replace(" ", "."))
+                    var out: [SimpleScriptVal] = []
+                    for item in list:
+                        out.push(SimpleScriptVal.dom(item.node_id))
+                    return SimpleScriptVal.from_list(out)
+                val list = be_dom_query_selector_all(self.dom, "." + cls.replace(" ", "."))
+                var out: [SimpleScriptVal] = []
+                for item in list:
+                    out.push(SimpleScriptVal.dom(item.node_id))
+                return SimpleScriptVal.from_list(out)
+            if method == "createElement" and args.len() >= 1:
+                val nid = self._alloc_id()
+                val created = BeDomNode.element_with_id(nid, args[0].as_text().lower())
+                self.staged_nodes.push(created)
+                if self.node_cache_valid:
+                    self.nid_to_node[nid] = created
+                    self.parent_by_nid[nid] = -1
+                    self.child_ord_by_nid[nid] = -1
+                return SimpleScriptVal.dom(nid)
+            if method == "createTextNode" and args.len() >= 1:
+                val nid = self._alloc_id()
+                val created = BeDomNode.text_node(nid, args[0].as_text())
+                self.staged_nodes.push(created)
+                if self.node_cache_valid:
+                    self.nid_to_node[nid] = created
+                    self.parent_by_nid[nid] = -1
+                    self.child_ord_by_nid[nid] = -1
+                return SimpleScriptVal.dom(nid)
+            if method == "addEventListener" and args.len() >= 2:
+                val ev_type = args[0].as_text().trim().lower()
+                val cb_idx = if args[1].kind == "fn": args[1].int_val else: -1
+                val hint = if arg_names.len() >= 2: arg_names[1] else: ""
+                val cb_name = if args[1].kind == "fn": args[1].text_val else: hint
+                val capture = if args.len() >= 3: args[2].is_truthy() else: false
+                self.listeners.push(SimpleScriptDomListener(
+                    node_id: -1,
+                    event_type: ev_type,
+                    fn_name: cb_name,
+                    fn_idx: cb_idx,
+                    inline_params: [],
+                    inline_stmts: [],
+                    capture: capture,
+                    once: false
+                ))
+                return SimpleScriptVal.none()
+            return SimpleScriptVal.none()
+
+        if recv.kind == "global_window":
+            if method == "addEventListener" and args.len() >= 2:
+                val ev_type = args[0].as_text().trim().lower()
+                val cb_idx = if args[1].kind == "fn": args[1].int_val else: -1
+                val hint = if arg_names.len() >= 2: arg_names[1] else: ""
+                val cb_name = if args[1].kind == "fn": args[1].text_val else: hint
+                val capture = if args.len() >= 3: args[2].is_truthy() else: false
+                self.listeners.push(SimpleScriptDomListener(
+                    node_id: -2,
+                    event_type: ev_type,
+                    fn_name: cb_name,
+                    fn_idx: cb_idx,
+                    inline_params: [],
+                    inline_stmts: [],
+                    capture: capture,
+                    once: false
+                ))
+                return SimpleScriptVal.none()
+            if method == "scrollTo" and args.len() >= 2:
+                val nx = args[0].as_int()
+                val ny = args[1].as_int()
+                self.scroll_x = if nx < 0: 0 else: nx
+                self.scroll_y = if ny < 0: 0 else: ny
+                return SimpleScriptVal.none()
+            if method == "scrollBy" and args.len() >= 2:
+                val nx = self.scroll_x + args[0].as_int()
+                val ny = self.scroll_y + args[1].as_int()
+                self.scroll_x = if nx < 0: 0 else: nx
+                self.scroll_y = if ny < 0: 0 else: ny
+                return SimpleScriptVal.none()
+            return SimpleScriptVal.none()
+
+        if recv.kind == "global_console":
+            if method == "log" or method == "warn" or method == "error" or method == "info":
+                var parts: [text] = []
+                for a in args:
+                    parts.push(a.as_text())
+                self._log(parts.join(" "))
+            return SimpleScriptVal.none()
+
+        if recv.kind == "global_math":
+            if method == "round" and args.len() >= 1:
+                val f = args[0].as_float()
+                val r = if f >= 0.0: (f + 0.5).to_i64() else: (f - 0.5).to_i64()
+                return SimpleScriptVal.from_int(r)
+            if method == "floor" and args.len() >= 1:
+                val f = args[0].as_float()
+                val iv = f.to_i64()
+                return SimpleScriptVal.from_int(if f < 0.0 and iv.to_f64() != f: iv - 1 else: iv)
+            if method == "ceil" and args.len() >= 1:
+                val f = args[0].as_float()
+                val i = f.to_i64()
+                return SimpleScriptVal.from_int(if f > i.to_f64(): i + 1 else: i)
+            if method == "abs" and args.len() >= 1:
+                val f = args[0].as_float()
+                val res = if f < 0.0: -f else: f
+                if args[0].kind == "int":
+                    return SimpleScriptVal.from_int(res.to_i64())
+                return SimpleScriptVal.from_float(res)
+            if method == "min" and args.len() >= 2:
+                val a = args[0].as_float()
+                val b = args[1].as_float()
+                val res = if a < b: a else: b
+                if args[0].kind == "int" and args[1].kind == "int":
+                    return SimpleScriptVal.from_int(res.to_i64())
+                return SimpleScriptVal.from_float(res)
+            if method == "max" and args.len() >= 2:
+                val a = args[0].as_float()
+                val b = args[1].as_float()
+                val res = if a > b: a else: b
+                if args[0].kind == "int" and args[1].kind == "int":
+                    return SimpleScriptVal.from_int(res.to_i64())
+                return SimpleScriptVal.from_float(res)
+            if method == "clamp" and args.len() >= 3:
+                val v = args[0].as_float()
+                val lo = args[1].as_float()
+                val hi = args[2].as_float()
+                val clamped = if v < lo: lo elif v > hi: hi else: v
+                if args[0].kind == "int" and args[1].kind == "int" and args[2].kind == "int":
+                    return SimpleScriptVal.from_int(clamped.to_i64())
+                return SimpleScriptVal.from_float(clamped)
+            if method == "sqrt" and args.len() >= 1:
+                return SimpleScriptVal.from_float(args[0].as_float() ** 0.5)
+            if method == "pow" and args.len() >= 2:
+                return SimpleScriptVal.from_float(args[0].as_float() ** args[1].as_float())
+            return SimpleScriptVal.none()
+
+        if recv.kind == "dom":
+            val nid = recv.node_id
+            if method == "getAttribute" and args.len() >= 1:
+                if val Some(n) = self._find_node(nid):
+                    val got = self.dom_ctx.get_attribute(n, args[0].as_text())
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    if got.found:
+                        return SimpleScriptVal.from_text(got.value)
+                return SimpleScriptVal.none()
+            if method == "hasAttribute" and args.len() >= 1:
+                if val Some(n) = self._find_node(nid):
+                    val got = self.dom_ctx.get_attribute(n, args[0].as_text())
+                    if self._dom_denied():
+                        return SimpleScriptVal.from_bool(false)
+                    return SimpleScriptVal.from_bool(got.found)
+                return SimpleScriptVal.from_bool(false)
+            if method == "setAttribute" and args.len() >= 2:
+                if val Some(n) = self._find_node(nid):
+                    val attr_k = args[0].as_text()
+                    val prev_val = be_dom_get_attr(n, attr_k)
+                    val before = self.dom_ctx.mutations.len()
+                    val next = self.dom_ctx.set_attribute(n, attr_k, args[1].as_text())
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    if self.dom_ctx.mutations.len() > before:
+                        self._commit_node(next)
+                        self._sync_dom_index_attr(next, attr_k, prev_val)
+                return SimpleScriptVal.none()
+            if method == "removeAttribute" and args.len() >= 1:
+                if val Some(n) = self._find_node(nid):
+                    val attr_k = args[0].as_text()
+                    val prev_val = be_dom_get_attr(n, attr_k)
+                    val before = self.dom_ctx.mutations.len()
+                    val next = self.dom_ctx.remove_attribute(n, attr_k)
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    if self.dom_ctx.mutations.len() > before:
+                        self._commit_node(next)
+                        self._sync_dom_index_attr(next, attr_k, prev_val)
+                return SimpleScriptVal.none()
+            if method == "appendChild" and args.len() >= 1:
+                return self._append_child(nid, args[0].node_id)
+            if method == "insertBefore" and args.len() >= 2:
+                return self._insert_before(nid, args[0].node_id, args[1].node_id)
+            if method == "removeChild" and args.len() >= 1:
+                return self._remove_child(nid, args[0].node_id)
+            if method == "replaceChild" and args.len() >= 2:
+                val new_cid = args[0].node_id
+                val old_cid = args[1].node_id
+                if new_cid == old_cid:
+                    return SimpleScriptVal.dom(old_cid)
+                val inserted = self._insert_before(nid, new_cid, old_cid)
+                if self.depth_exceeded or inserted.kind == "none":
+                    return SimpleScriptVal.none()
+                return self._remove_child(nid, old_cid)
+            if method == "querySelector" and args.len() >= 1:
+                if val Some(n) = self._find_node(nid):
+                    val list = be_dom_query_selector_all(n, args[0].as_text())
+                    if list.len() > 0:
+                        return SimpleScriptVal.dom(list[0].node_id)
+                return SimpleScriptVal.none()
+            if method == "querySelectorAll" and args.len() >= 1:
+                if val Some(n) = self._find_node(nid):
+                    val list = be_dom_query_selector_all(n, args[0].as_text())
+                    var out: [SimpleScriptVal] = []
+                    for item in list:
+                        out.push(SimpleScriptVal.dom(item.node_id))
+                    return SimpleScriptVal.from_list(out)
+                return SimpleScriptVal.from_list([])
+            if method == "addEventListener" and args.len() >= 2:
+                val ev_type = args[0].as_text().trim().lower()
+                val cb_idx = if args[1].kind == "fn": args[1].int_val else: -1
+                val hint = if arg_names.len() >= 2: arg_names[1] else: ""
+                val cb_name = if args[1].kind == "fn": args[1].text_val else: hint
+                val capture = if args.len() >= 3: args[2].is_truthy() else: false
+                self.listeners.push(SimpleScriptDomListener(
+                    node_id: nid,
+                    event_type: ev_type,
+                    fn_name: cb_name,
+                    fn_idx: cb_idx,
+                    inline_params: [],
+                    inline_stmts: [],
+                    capture: capture,
+                    once: false
+                ))
+                return SimpleScriptVal.none()
+            if method == "focus":
+                if val Some(n) = self._find_node(nid):
+                    val prev_f = be_dom_get_attr(n, "data-focused")
+                    var next = n
+                    next = self.dom_ctx.set_attribute(next, "data-focused", "true")
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-focused", prev_f)
+                return SimpleScriptVal.none()
+            if method == "scrollTo" and args.len() >= 2:
+                if val Some(n) = self._find_node(nid):
+                    val nx = args[0].as_int()
+                    val ny = args[1].as_int()
+                    val cx = if nx < 0: 0 else: nx
+                    var cy = if ny < 0: 0 else: ny
+                    val max_st = self._max_scroll_top(n)
+                    if max_st >= 0 and cy > max_st: cy = max_st
+                    self._set_scroll_left(nid, cx.to_i32())
+                    self._set_scroll_top(nid, cy.to_i32())
+                    val prev_sl = be_dom_get_attr(n, "data-scroll-left")
+                    val prev_st = be_dom_get_attr(n, "data-scroll-top")
+                    var next = n
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{cx}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{cy}")
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-scroll-left", prev_sl)
+                    self._sync_dom_index_attr(next, "data-scroll-top", prev_st)
+                return SimpleScriptVal.none()
+            if method == "scrollBy" and args.len() >= 2:
+                if val Some(n) = self._find_node(nid):
+                    val cur_x = if be_dom_has_attr(n, "data-scroll-left"): (be_dom_get_attr(n, "data-scroll-left").trim().parse_i64()) ?? 0 else: self._get_scroll_left(nid).to_i64()
+                    val cur_y = if be_dom_has_attr(n, "data-scroll-top"): (be_dom_get_attr(n, "data-scroll-top").trim().parse_i64()) ?? 0 else: self._get_scroll_top(nid).to_i64()
+                    val nx = cur_x + args[0].as_int()
+                    var cy = cur_y + args[1].as_int()
+                    val cx = if nx < 0: 0 else: nx
+                    if cy < 0: cy = 0
+                    val max_st = self._max_scroll_top(n)
+                    if max_st >= 0 and cy > max_st: cy = max_st
+                    self._set_scroll_left(nid, cx.to_i32())
+                    self._set_scroll_top(nid, cy.to_i32())
+                    val prev_sl = be_dom_get_attr(n, "data-scroll-left")
+                    val prev_st = be_dom_get_attr(n, "data-scroll-top")
+                    var next = n
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{cx}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{cy}")
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-scroll-left", prev_sl)
+                    self._sync_dom_index_attr(next, "data-scroll-top", prev_st)
+                return SimpleScriptVal.none()
+            return SimpleScriptVal.none()
+
+        if recv.kind == "classlist":
+            if val Some(n) = self._find_node(recv.node_id):
+                val raw = be_dom_get_attr(n, "class").trim()
+                var cls_list: [text] = []
+                if raw != "":
+                    for part in raw.split(" "):
+                        val p = part.trim()
+                        if p != "":
+                            cls_list.push(p)
+                if method == "contains" and args.len() >= 1:
+                    val target = args[0].as_text()
+                    for c in cls_list:
+                        if c == target:
+                            return SimpleScriptVal.from_bool(true)
+                    return SimpleScriptVal.from_bool(false)
+                if method == "add" and args.len() >= 1:
+                    val prev_cls = be_dom_get_attr(n, "class")
+                    for a in args:
+                        val target = a.as_text().trim()
+                        if target != "":
+                            var exists = false
+                            for c in cls_list:
+                                if c == target: exists = true
+                            if not exists:
+                                cls_list.push(target)
+                    var next = n
+                    val joined = cls_list.join(" ")
+                    next = self._set_or_remove_attr(next, "class", joined)
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "class", prev_cls)
+                    return SimpleScriptVal.none()
+                if method == "remove" and args.len() >= 1:
+                    val prev_cls = be_dom_get_attr(n, "class")
+                    var kept: [text] = []
+                    for c in cls_list:
+                        var rm = false
+                        for a in args:
+                            if c == a.as_text(): rm = true
+                        if not rm:
+                            kept.push(c)
+                    var next = n
+                    val joined = kept.join(" ")
+                    next = self._set_or_remove_attr(next, "class", joined)
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "class", prev_cls)
+                    return SimpleScriptVal.none()
+                if method == "toggle" and args.len() >= 1:
+                    val prev_cls = be_dom_get_attr(n, "class")
+                    val target = args[0].as_text().trim()
+                    var exists = false
+                    var kept: [text] = []
+                    for c in cls_list:
+                        if c == target:
+                            exists = true
+                        else:
+                            kept.push(c)
+                    var added = false
+                    if not exists and target != "":
+                        kept.push(target)
+                        added = true
+                    var next = n
+                    val joined = kept.join(" ")
+                    next = self._set_or_remove_attr(next, "class", joined)
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "class", prev_cls)
+                    return SimpleScriptVal.from_bool(added)
+            return SimpleScriptVal.none()
+
+        if recv.kind == "style":
+            if val Some(n) = self._find_node(recv.node_id):
+                val cur_style = be_dom_get_attr(n, "style")
+                if method == "setProperty" and args.len() >= 2:
+                    var next = n
+                    val updated = _ss_style_set(cur_style, args[0].as_text(), args[1].as_text())
+                    next = self._set_or_remove_attr(next, "style", updated)
+                    self._commit_node(next)
+                    self._sync_dom_index_style(next, cur_style)
+                    return SimpleScriptVal.none()
+                if method == "getPropertyValue" and args.len() >= 1:
+                    return SimpleScriptVal.from_text(_ss_style_get(cur_style, args[0].as_text()))
+                if method == "removeProperty" and args.len() >= 1:
+                    val old = _ss_style_get(cur_style, args[0].as_text())
+                    var next = n
+                    val updated = _ss_style_set(cur_style, args[0].as_text(), "")
+                    next = self._set_or_remove_attr(next, "style", updated)
+                    self._commit_node(next)
+                    self._sync_dom_index_style(next, cur_style)
+                    return SimpleScriptVal.from_text(old)
+            return SimpleScriptVal.none()
+
+        if recv.kind == "event":
+            if method == "preventDefault":
+                self.event_prevent_default = true
+            elif method == "stopPropagation":
+                self.event_stop_prop = true
+            elif method == "stopImmediatePropagation":
+                self.event_stop_imm_prop = true
+                self.event_stop_prop = true
+            return SimpleScriptVal.none()
+
+        if recv.kind == "datatransfer":
+            if method == "setData" and args.len() >= 2:
+                val key = args[0].as_text()
+                val val_txt = args[1].as_text()
+                var i: i64 = 0
+                var updated = false
+                while i < self.data_transfer_keys.len():
+                    if self.data_transfer_keys[i] == key:
+                        self.data_transfer_vals[i] = val_txt
+                        updated = true
+                    i = i + 1
+                if not updated:
+                    self.data_transfer_keys.push(key)
+                    self.data_transfer_vals.push(val_txt)
+            elif method == "getData" and args.len() >= 1:
+                val key = args[0].as_text()
+                var i: i64 = 0
+                while i < self.data_transfer_keys.len():
+                    if self.data_transfer_keys[i] == key:
+                        return SimpleScriptVal.from_text(self.data_transfer_vals[i])
+                    i = i + 1
+                return SimpleScriptVal.from_text("")
+            elif method == "clearData":
+                self.data_transfer_keys = []
+                self.data_transfer_vals = []
+            return SimpleScriptVal.none()
+
+        if recv.kind == "text":
+            return self._eval_text_method_call(recv.text_val, method, args)
+
+        if recv.kind == "int" or recv.kind == "float":
+            if method == "to_text": return SimpleScriptVal.from_text(recv.as_text())
+            if method == "to_i64" or method == "to_int": return SimpleScriptVal.from_int(recv.as_int())
+            return SimpleScriptVal.none()
+
+        if recv.kind == "list":
+            if method == "len" or method == "length":
+                return SimpleScriptVal.from_int(recv.items.len().to_i64())
+            if method == "join":
+                val sep = if args.len() >= 1: args[0].as_text() else: ","
+                var parts: [text] = []
+                for item in recv.items:
+                    parts.push(item.as_text())
+                return SimpleScriptVal.from_text(parts.join(sep))
+            if method == "slice":
+                val n = recv.items.len().to_i64()
+                var s_idx: i64 = if args.len() >= 1 and args[0].kind != "none": args[0].as_int() else: 0
+                var e_idx: i64 = if args.len() >= 2 and args[1].kind != "none": args[1].as_int() else: n
+                if s_idx < 0: s_idx = n + s_idx
+                if e_idx < 0: e_idx = n + e_idx
+                if s_idx < 0: s_idx = 0
+                if e_idx > n: e_idx = n
+                var sliced: [SimpleScriptVal] = []
+                var ii = s_idx
+                while ii < e_idx:
+                    sliced.push(recv.items[ii])
+                    ii = ii + 1
+                return SimpleScriptVal.from_list(sliced)
+            if (method == "indexOf" or method == "index_of") and args.len() >= 1:
+                val target = args[0]
+                var ii: i64 = 0
+                while ii < recv.items.len():
+                    if recv.items[ii].as_text() == target.as_text() and recv.items[ii].kind == target.kind:
+                        return SimpleScriptVal.from_int(ii)
+                    ii = ii + 1
+                return SimpleScriptVal.from_int(-1)
+            return SimpleScriptVal.none()
+
+        if recv.kind == "map":
+            val mid = recv.node_id
+            if mid >= 0 and mid < self.map_keys_store.len():
+                if method == "len" or method == "length":
+                    return SimpleScriptVal.from_int(self.map_keys_store[mid].len().to_i64())
+                if method == "keys":
+                    var out: [SimpleScriptVal] = []
+                    for k in self.map_keys_store[mid]:
+                        out.push(SimpleScriptVal.from_text(k))
+                    return SimpleScriptVal.from_list(out)
+                if (method == "has" or method == "contains") and args.len() >= 1:
+                    val key = args[0].as_text()
+                    if mid < self.map_shape_ids.len():
+                        val sid = self.map_shape_ids[mid]
+                        if sid >= 0 and self.ss_shape_offsets[sid].len() == self.map_keys_store[mid].len():
+                            return SimpleScriptVal.from_bool(self.ss_shape_offsets[sid].contains_key(key))
+                    for k in self.map_keys_store[mid]:
+                        if k == key:
+                            return SimpleScriptVal.from_bool(true)
+                    return SimpleScriptVal.from_bool(false)
+            return SimpleScriptVal.none()
+
+        SimpleScriptVal.none()
+
+    fn _max_scroll_top(n: BeDomNode) -> i64:
+        val sh = (be_dom_get_attr(n, "data-scroll-height").trim().parse_i64()) ?? -1
+        val ch = (be_dom_get_attr(n, "data-client-height").trim().parse_i64()) ?? -1
+        if sh >= 0 and ch >= 0:
+            val m = sh - ch
+            return if m > 0: m else: 0
+        -1
+
+    me _get_prop(recv: SimpleScriptVal, prop: text) -> SimpleScriptVal:
+        if recv.kind == "global_window":
+            if prop == "scrollX" or prop == "pageXOffset":
+                return SimpleScriptVal.from_int(self.scroll_x)
+            if prop == "scrollY" or prop == "pageYOffset":
+                return SimpleScriptVal.from_int(self.scroll_y)
+            if prop == "document":
+                return SimpleScriptVal.obj("global_document", -1)
+            return SimpleScriptVal.none()
+
+        if recv.kind == "global_document":
+            if prop == "title" or prop == "body":
+                if not self._admit_dom_read():
+                    return SimpleScriptVal.none()
+            if prop == "title":
+                return SimpleScriptVal.from_text(self.title)
+            if prop == "body":
+                if self.dom_index_valid:
+                    if val Some(idx) = self.dom_index:
+                        if val Some(br) = idx.body_route:
+                            return SimpleScriptVal.dom(br.node_id)
+                self._ensure_node_cache()
+                if self.node_cache_valid:
+                    if self.body_node_id >= 0:
+                        return SimpleScriptVal.dom(self.body_node_id)
+                    return SimpleScriptVal.none()
+                val bodies = be_dom_find_by_tag(self.dom, "body")
+                if bodies.len() > 0:
+                    return SimpleScriptVal.dom(bodies[0].node_id)
+                return SimpleScriptVal.none()
+            return SimpleScriptVal.none()
+
+        if recv.kind == "dom":
+            if val Some(n) = self._find_node(recv.node_id):
+                if prop == "id": return SimpleScriptVal.from_text(be_dom_get_attr(n, "id"))
+                if prop == "tagName" or prop == "nodeName": return SimpleScriptVal.from_text(n.tag_name.upper())
+                if prop == "className": return SimpleScriptVal.from_text(be_dom_get_attr(n, "class"))
+                if prop == "value":
+                    if n.tag_name == "select":
+                        return SimpleScriptVal.from_text(browser_select_value(n))
+                    if n.tag_name == "textarea":
+                        return SimpleScriptVal.from_text(be_dom_get_text_content(n))
+                    return SimpleScriptVal.from_text(be_dom_get_attr(n, "value"))
+                if prop == "checked": return SimpleScriptVal.from_bool(be_dom_has_attr(n, "checked"))
+                if prop == "disabled": return SimpleScriptVal.from_bool(be_dom_has_attr(n, "disabled"))
+                if prop == "selected": return SimpleScriptVal.from_bool(be_dom_has_attr(n, "selected"))
+                if prop == "selectedIndex": return SimpleScriptVal.from_int(_ss_select_index(n))
+                if prop == "scrollTop":
+                    if be_dom_has_attr(n, "data-scroll-top"):
+                        val raw_st = be_dom_get_attr(n, "data-scroll-top").trim()
+                        return SimpleScriptVal.from_int(raw_st.parse_i64() ?? 0)
+                    return SimpleScriptVal.from_int(self._get_scroll_top(n.node_id).to_i64())
+                if prop == "scrollLeft":
+                    if be_dom_has_attr(n, "data-scroll-left"):
+                        val raw_sl = be_dom_get_attr(n, "data-scroll-left").trim()
+                        return SimpleScriptVal.from_int(raw_sl.parse_i64() ?? 0)
+                    return SimpleScriptVal.from_int(self._get_scroll_left(n.node_id).to_i64())
+                if prop == "scrollHeight":
+                    val raw_sh = be_dom_get_attr(n, "data-scroll-height").trim()
+                    return SimpleScriptVal.from_int(raw_sh.parse_i64() ?? 0)
+                if prop == "clientHeight":
+                    val raw_ch = be_dom_get_attr(n, "data-client-height").trim()
+                    return SimpleScriptVal.from_int(raw_ch.parse_i64() ?? 0)
+                if prop == "textContent" or prop == "innerText":
+                    val text_now = self.dom_ctx.get_text(n)
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    return SimpleScriptVal.from_text(text_now)
+                if prop == "innerHTML": return SimpleScriptVal.from_text(be_dom_serialize_children(n))
+                if prop == "style": return SimpleScriptVal.obj("style", n.node_id)
+                if prop == "classList": return SimpleScriptVal.obj("classlist", n.node_id)
+                if prop == "parentNode":
+                    if self.node_cache_valid and self.in_dom_by_nid.contains_key(n.node_id):
+                        return SimpleScriptVal.dom(self.parent_by_nid[n.node_id])
+                    val pid = _ss_find_parent_id(self.dom, n.node_id)
+                    return SimpleScriptVal.dom(pid)
+                if prop == "children" or prop == "childNodes":
+                    var items: [SimpleScriptVal] = []
+                    for c in n.children:
+                        if prop == "childNodes" or c.tag_name != "#text":
+                            items.push(SimpleScriptVal.dom(c.node_id))
+                    return SimpleScriptVal.from_list(items)
+            return SimpleScriptVal.none()
+
+        if recv.kind == "style":
+            if val Some(n) = self._find_node(recv.node_id):
+                val raw = be_dom_get_attr(n, "style")
+                if prop == "cssText":
+                    return SimpleScriptVal.from_text(raw)
+                return SimpleScriptVal.from_text(_ss_style_get(raw, prop))
+            return SimpleScriptVal.from_text("")
+
+        if recv.kind == "event":
+            if prop == "type": return SimpleScriptVal.from_text(self.current_event_type)
+            if prop == "target": return SimpleScriptVal.dom(self.current_target_id)
+            if prop == "currentTarget": return SimpleScriptVal.dom(self.current_current_target_id)
+            if prop == "clientX" or prop == "pageX" or prop == "screenX": return SimpleScriptVal.from_int(self.current_client_x.to_i64())
+            if prop == "clientY" or prop == "pageY" or prop == "screenY": return SimpleScriptVal.from_int(self.current_client_y.to_i64())
+            if prop == "offsetX": return SimpleScriptVal.from_int(self.current_offset_x.to_i64())
+            if prop == "offsetY": return SimpleScriptVal.from_int(self.current_offset_y.to_i64())
+            if prop == "key": return SimpleScriptVal.from_text(self.current_key)
+            if prop == "code": return SimpleScriptVal.from_text(self.current_code)
+            if prop == "data": return SimpleScriptVal.from_text(self.current_data)
+            if prop == "deltaX": return SimpleScriptVal.from_float(self.current_delta_x)
+            if prop == "deltaY": return SimpleScriptVal.from_float(self.current_delta_y)
+            if prop == "deltaMode": return SimpleScriptVal.from_int(self.current_delta_mode)
+            if prop == "defaultPrevented": return SimpleScriptVal.from_bool(self.event_prevent_default)
+            if prop == "dataTransfer": return SimpleScriptVal.obj("datatransfer", -1)
+            return SimpleScriptVal.none()
+
+        if recv.kind == "text" and (prop == "len" or prop == "length"):
+            return SimpleScriptVal.from_int(recv.text_val.byte_len())
+        if recv.kind == "list" and (prop == "len" or prop == "length"):
+            return SimpleScriptVal.from_int(recv.items.len().to_i64())
+        if recv.kind == "map":
+            if prop == "len" or prop == "length":
+                if recv.node_id >= 0 and recv.node_id < self.map_keys_store.len():
+                    return SimpleScriptVal.from_int(self.map_keys_store[recv.node_id].len().to_i64())
+                return SimpleScriptVal.from_int(0)
+            return self._map_get_key(recv.node_id, prop)
+        SimpleScriptVal.none()
+
+    me _set_prop(recv: SimpleScriptVal, prop: text, value: SimpleScriptVal):
+        # A property write on the document or a node changes page state.
+        if recv.kind == "dom" or recv.kind == "global_document":
+            if not self.dom_ctx.admit_mutation():
+                val _ = self._dom_denied()
+                return
+        if recv.kind == "global_document":
+            if prop == "title":
+                self.title = value.as_text()
+                self.title_dirty = true
+            elif prop == "body":
+                pass_dn
+            return
+        if recv.kind == "dom":
+            if val Some(n) = self._find_node(recv.node_id):
+                if prop == "textContent" or prop == "innerText":
+                    self._set_element_text(n.node_id, value.as_text())
+                    return
+                if prop == "innerHTML":
+                    self._set_element_inner_html(n.node_id, value.as_text())
+                    return
+                if prop == "selectedIndex" and n.tag_name == "select":
+                    val prev_val = be_dom_get_attr(n, "value")
+                    var before_sel: [bool] = []
+                    for oc in n.children:
+                        before_sel.push(be_dom_has_attr(oc, "selected"))
+                    var next = self._select_by_index(n, value.as_int())
+                    val next_val = browser_select_value(next)
+                    if next_val != "":
+                        next = self.dom_ctx.set_attribute(next, "value", next_val)
+                    self._commit_node(next)
+                    if next_val != "":
+                        self._sync_dom_index_attr(next, "value", prev_val)
+                    var oi: i64 = 0
+                    while oi < next.children.len() and oi < before_sel.len():
+                        val oc = next.children[oi]
+                        if oc.tag_name == "option":
+                            val now_sel = be_dom_has_attr(oc, "selected")
+                            if now_sel != before_sel[oi]:
+                                self._sync_dom_index_attr(oc, "selected", if before_sel[oi]: "selected" else: "")
+                        oi = oi + 1
+                    return
+                if prop == "scrollTop":
+                    var st = value.as_int()
+                    if st < 0: st = 0
+                    val max_st = self._max_scroll_top(n)
+                    if max_st >= 0 and st > max_st: st = max_st
+                    self._set_scroll_top(n.node_id, st.to_i32())
+                    val prev_st = be_dom_get_attr(n, "data-scroll-top")
+                    var next = n
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{st}")
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-scroll-top", prev_st)
+                    return
+                if prop == "scrollLeft":
+                    var sl = value.as_int()
+                    if sl < 0: sl = 0
+                    self._set_scroll_left(n.node_id, sl.to_i32())
+                    val prev_sl = be_dom_get_attr(n, "data-scroll-left")
+                    var next = n
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{sl}")
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-scroll-left", prev_sl)
+                    return
+                if prop == "value" and n.tag_name == "select":
+                    val prev_val = be_dom_get_attr(n, "value")
+                    val options = _ss_select_options(n)
+                    var before: [bool] = []
+                    for o in options:
+                        before.push(be_dom_has_attr(o, "selected"))
+                    val upd = browser_select_update(n, value.as_text())
+                    self._record_option_changes(options, before)
+                    if upd.found:
+                        var next_sel = upd.node
+                        next_sel = self.dom_ctx.set_attribute(next_sel, "value", browser_select_value(next_sel))
+                        self._commit_node(next_sel)
+                        self._sync_dom_index_attr(next_sel, "value", prev_val)
+                    var oi: i64 = 0
+                    while oi < options.len():
+                        val o = options[oi]
+                        val now = be_dom_has_attr(o, "selected")
+                        if now != before[oi]:
+                            self._sync_dom_index_attr(o, "selected", if before[oi]: "selected" else: "")
+                        oi = oi + 1
+                    return
+                var next = n
+                if prop == "id":
+                    val prev_id = be_dom_get_attr(n, "id")
+                    val s = value.as_text()
+                    next = self._set_or_remove_attr(next, "id", s)
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "id", prev_id)
+                    return
+                elif prop == "className":
+                    val prev_cls = be_dom_get_attr(n, "class")
+                    val s = value.as_text()
+                    next = self._set_or_remove_attr(next, "class", s)
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "class", prev_cls)
+                    return
+                elif prop == "value":
+                    if next.tag_name == "textarea":
+                        self._set_element_text(n.node_id, value.as_text())
+                        return
+                    val prev_val = be_dom_get_attr(n, "value")
+                    next = self.dom_ctx.set_attribute(next, "value", value.as_text())
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "value", prev_val)
+                    return
+                elif prop == "checked":
+                    val prev_v = be_dom_get_attr(n, "checked")
+                    next = self._set_bool_attr(next, "checked", value.is_truthy())
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "checked", prev_v)
+                    return
+                elif prop == "disabled":
+                    val prev_v = be_dom_get_attr(n, "disabled")
+                    next = self._set_bool_attr(next, "disabled", value.is_truthy())
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "disabled", prev_v)
+                    return
+                elif prop == "selected":
+                    val prev_v = be_dom_get_attr(n, "selected")
+                    next = self._set_bool_attr(next, "selected", value.is_truthy())
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "selected", prev_v)
+                    return
+            return
+        if recv.kind == "style":
+            if val Some(n) = self._find_node(recv.node_id):
+                val prev_style = be_dom_get_attr(n, "style")
+                var next = n
+                if prop == "cssText":
+                    val s = value.as_text().trim()
+                    next = self._set_or_remove_attr(next, "style", s)
+                else:
+                    val updated = _ss_style_set(prev_style, prop, value.as_text())
+                    next = self._set_or_remove_attr(next, "style", updated)
+                self._commit_node(next)
+                self._sync_dom_index_style(next, prev_style)
+            return
+        if recv.kind == "map":
+            self._map_set_key(recv.node_id, prop, value)
+
+    me _record_ast_plan_telemetry(ec: i64, sc: i64):
+        if self.expr_plans.len() + ec > SIMPLE_SCRIPT_VM_MAX_PLANS:
+            self.expr_plan_ids = {}
+            self.expr_plans = []
+        if self.stmt_plans.len() + sc > SIMPLE_SCRIPT_VM_MAX_PLANS:
+            self.stmt_plan_ids = {}
+            self.stmt_plans = []
+        var ei: i64 = 0
+        while ei < ec and self.expr_plans.len() < SIMPLE_SCRIPT_VM_MAX_PLANS:
+            self.expr_plans.push(SimpleScriptExprPlan(kind: SS_X_NONE, op: "", a: "", b: "", parts: [], keys: [], lit: SimpleScriptVal.none()))
+            ei = ei + 1
+        var si: i64 = 0
+        while si < sc and self.stmt_plans.len() < SIMPLE_SCRIPT_VM_MAX_PLANS:
+            self.stmt_plans.push(SimpleScriptStmtPlan(kind: SS_S_EXPR, declare_local: false, op: "", lhs: "", rhs: "", target: SS_T_VAR, recv: "", prop: ""))
+            si = si + 1
+
+    me _sync_to_store():
+        self.store.budget = self.budget
+        self.store.logs = self.logs
+        self.store.depth_exceeded = false
+        self.store.error = ""
+
+    me _sync_from_store():
+        self.fns = self.store.fns
+        self.var_names = self.store.var_names
+        self.var_values = self.store.var_values
+        self.var_index = self.store.var_index
+        self.map_keys_store = self.store.map_keys_store
+        self.map_vals_store = self.store.map_vals_store
+        var mi: i64 = 0
+        while mi < self.map_keys_store.len():
+            if mi >= self.map_shape_ids.len():
+                self.map_shape_ids.push(self._ss_shape_for_keys(self.map_keys_store[mi]))
+            else:
+                val msid = self.map_shape_ids[mi]
+                if msid < 0 or self.ss_shape_offsets[msid].len() != self.map_keys_store[mi].len():
+                    self.map_shape_ids[mi] = self._ss_shape_for_keys(self.map_keys_store[mi])
+            mi = mi + 1
+        self.logs = self.store.logs
+        self.budget = self.store.budget
+        if self.store.depth_exceeded:
+            self.depth_exceeded = true
+            self.error = self.store.error
+
+    # reason: returns execution status matching SimpleScriptExecutor boolean execute contract
+    # @allow(primitive_api)
+    me execute(source: text) -> bool:
+        self.error = ""
+        self.depth_exceeded = false
+        self.budget.begin_task(0)
+        self.dom_ctx.begin_task()
+        val sec = simple_script_security_check(source)
+        if sec != "":
+            self.error = sec
+            return false
+        val cached = ss_ast_get_or_parse_module(self.ast_cache, source, "page_script.spl")
+        if cached.is_err():
+            self._halt(cached.err().unwrap())
+            return false
+        val entry = cached.unwrap()
+        if entry.3:
+            self._record_ast_plan_telemetry(entry.1, entry.2)
+        self._sync_to_store()
+        val ok = ss_ast_exec_module(self, self.store, entry.0)
+        self._sync_from_store()
+        ok
+
+    # reason: matches BeDomEvent pixel coordinates and returns (default_prevented, propagation_stopped) flags
+    # @allow(primitive_api)
+    me dispatch_event(
+        event_type: text, target_node_id: i64, path_node_ids: [i64],
+        bubbles: bool, client_x: i32, client_y: i32,
+        offset_x: i32, offset_y: i32, key: text, code: text, data: text,
+        prevented_in: bool, stopped_in: bool
+    ) -> (bool, bool):
+        val norm = event_type.trim().lower()
+        self.depth_exceeded = false
+        self.budget.begin_task(0)
+        self.dom_ctx.begin_task()
+        self.error = ""
+        self._sync_to_store()
+        self.current_event_type = norm
+        self.current_target_id = target_node_id
+        self.current_client_x = client_x
+        self.current_client_y = client_y
+        self.current_offset_x = offset_x
+        self.current_offset_y = offset_y
+        self.current_key = key
+        self.current_code = code
+        self.current_data = data
+        self.event_prevent_default = prevented_in
+        self.event_stop_prop = stopped_in
+        self.event_stop_imm_prop = false
+
+        var phases_nodes: [i64] = []
+        var phases_capture: [bool] = []
+        # Capture phase (window -> document -> ancestors outer -> parent)
+        if target_node_id >= 0:
+            phases_nodes.push(-2)
+            phases_capture.push(true)
+            phases_nodes.push(-1)
+            phases_capture.push(true)
+        var ci: i64 = 0
+        while ci < path_node_ids.len() - 1:
+            phases_nodes.push(path_node_ids[ci])
+            phases_capture.push(true)
+            ci = ci + 1
+        # Target phase
+        phases_nodes.push(target_node_id)
+        phases_capture.push(false)
+        # Bubble phase (parent -> outer -> document -> window)
+        if bubbles:
+            var bi: i64 = path_node_ids.len() - 2
+            while bi >= 0:
+                phases_nodes.push(path_node_ids[bi])
+                phases_capture.push(false)
+                bi = bi - 1
+            if target_node_id >= 0:
+                phases_nodes.push(-1)
+                phases_capture.push(false)
+                phases_nodes.push(-2)
+                phases_capture.push(false)
+
+        var pi: i64 = 0
+        while pi < phases_nodes.len() and not self.event_stop_prop:
+            val cur_id = phases_nodes[pi]
+            val cap = phases_capture[pi]
+            self.current_current_target_id = cur_id
+            var li: i64 = 0
+            while li < self.listeners.len() and not self.event_stop_imm_prop:
+                val listener = self.listeners[li]
+                if listener.node_id == cur_id and listener.event_type == norm and (listener.capture == cap or cur_id == target_node_id):
+                    val ev_val = SimpleScriptVal.obj("event", -1)
+                    if listener.fn_idx >= 0:
+                        val _ = self._call_fn_index(listener.fn_idx, [ev_val], 0)
+                    elif listener.fn_name != "":
+                        val _ = self._call_user_fn(listener.fn_name, [ev_val], 0)
+                    else:
+                        var sub = SimpleScriptExecFrame(is_module: false, closure_env_id: -1, returned: false, broke: false, continued: false, ret_val: SimpleScriptVal.none(), names: [], values: [])
+                        if listener.inline_params.len() >= 1:
+                            sub.names.push(listener.inline_params[0])
+                            sub.values.push(ev_val)
+                        val _ = ss_ast_exec_stmts(self, self.store, listener.inline_stmts, sub, 0)
+                li = li + 1
+            pi = pi + 1
+        self._sync_from_store()
+        self.current_delta_x = 0.0
+        self.current_delta_y = 0.0
+        self.current_delta_mode = 0
+        (self.event_prevent_default, self.event_stop_prop)
+
+impl SimpleScriptAstHost for SimpleScriptDomVm:
+    me ss_eval_dom_method(recv: SimpleScriptVal, method: text, args: [SimpleScriptVal], arg_names: [text], mut store: SimpleScriptAstStore) -> (SimpleScriptVal, SimpleScriptVal?):
+        self.depth_exceeded = store.depth_exceeded
+        self.logs = store.logs
+        val before_logs = self.logs.len()
+        val res = self._eval_method_ast(recv, method, args, arg_names)
+        if self.logs.len() > before_logs:
+            store.logs = self.logs
+        if self.depth_exceeded:
+            store.halt(self.error)
+        res
+
+    me ss_get_prop(recv: SimpleScriptVal, prop: text, mut store: SimpleScriptAstStore) -> SimpleScriptVal:
+        self.depth_exceeded = store.depth_exceeded
+        val v = self._get_prop(recv, prop)
+        if self.depth_exceeded:
+            store.halt(self.error)
+        v
+
+    me ss_set_prop(recv: SimpleScriptVal, prop: text, value: SimpleScriptVal, mut store: SimpleScriptAstStore):
+        self.depth_exceeded = store.depth_exceeded
+        self._set_prop(recv, prop, value)
+        if self.depth_exceeded:
+            store.halt(self.error)
+
+    me ss_console_append(kind: text, msg: text):
+        self.console.append(kind, msg, 0)

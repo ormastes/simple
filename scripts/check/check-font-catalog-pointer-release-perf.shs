@@ -1,0 +1,194 @@
+#!/bin/sh
+set -u
+
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script root)"
+    exit 2
+}
+ROOT=${ROOT_DIR:-$SCRIPT_ROOT}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            ROOT=$2
+            shift 2
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2
+            ;;
+    esac
+done
+
+[ -f "$ROOT/scripts/lib/host.shs" ] || {
+    echo "ERROR — nothing was checked (missing scripts/lib/host.shs under $ROOT)"
+    exit 2
+}
+[ -f "$ROOT/scripts/check/lib/require-self-hosted.shs" ] || {
+    echo "ERROR — nothing was checked (missing scripts/check/lib/require-self-hosted.shs under $ROOT)"
+    exit 2
+}
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT/scripts/lib/host.shs"
+. "$ROOT/scripts/check/lib/require-self-hosted.shs"
+
+SIMPLE_BIN=${SIMPLE_BIN:-$ROOT/bin/simple}
+TIMEOUT_SECS=${FONT_CATALOG_TIMEOUT_SECS:-15}
+IDENTITY_TIMEOUT_SECS=${FONT_CATALOG_IDENTITY_TIMEOUT_SECS:-5}
+RSS_MAX_KIB=${FONT_CATALOG_RSS_MAX_KIB:-524288}
+AS_MAX_KIB=${FONT_CATALOG_AS_MAX_KIB:-1048576}
+PRLIMIT_BIN=${FONT_CATALOG_PRLIMIT:-prlimit}
+TIME_BIN=${FONT_CATALOG_TIME_BIN:-/usr/bin/time}
+PROBE=$ROOT/test/05_perf/graphics_2d/font_catalog_pointer_release_perf_probe.spl
+REGISTRY=$ROOT/src/lib/common/encoding/font_registry.spl
+
+command -v "$PRLIMIT_BIN" >/dev/null 2>&1 || check_untestable "prlimit ($PRLIMIT_BIN) is required for the hard address-space bound"
+[ -x "$TIME_BIN" ] || command -v "$TIME_BIN" >/dev/null 2>&1 || check_untestable "GNU time ($TIME_BIN) unavailable"
+
+case "$AS_MAX_KIB:$RSS_MAX_KIB:$TIMEOUT_SECS:$IDENTITY_TIMEOUT_SECS" in
+    *[!0-9:]*) check_untestable "invalid numeric resource bound" ;;
+esac
+[ -n "$TIMEOUT_SECS" ] && [ -n "$IDENTITY_TIMEOUT_SECS" ] && [ -n "$RSS_MAX_KIB" ] && [ -n "$AS_MAX_KIB" ] ||
+    check_untestable "empty numeric resource bound"
+[ "$TIMEOUT_SECS" -gt 0 ] && [ "$IDENTITY_TIMEOUT_SECS" -gt 0 ] ||
+    check_untestable "timeout bounds must be positive"
+[ "$TIMEOUT_SECS" -le 60 ] && [ "$IDENTITY_TIMEOUT_SECS" -le 15 ] &&
+[ "$AS_MAX_KIB" -le 2097152 ] ||
+    check_untestable "resource bounds exceed the guard's safe maximum"
+[ "$AS_MAX_KIB" -ge "$RSS_MAX_KIB" ] ||
+    check_untestable "address-space bound must cover the RSS acceptance ceiling"
+
+[ -f "$REGISTRY" ] && [ -r "$REGISTRY" ] || check_untestable "missing or unreadable font registry: $REGISTRY"
+[ -f "$PROBE" ] && [ -r "$PROBE" ] || check_untestable "missing or unreadable probe: $PROBE"
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/simple-font-catalog-perf.XXXXXX" 2>/dev/null) ||
+    check_untestable "mktemp failed"
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+SIMPLE_BIN=$(resolve_binary "$SIMPLE_BIN") ||
+    check_untestable "font-catalog runtime is not executable"
+SIMPLE_REAL=$(real_path "$SIMPLE_BIN")
+PROVENANCE=${FONT_CATALOG_PROVENANCE:-${SIMPLE_REAL}.provenance.env}
+[ -f "$PROVENANCE" ] && [ ! -L "$PROVENANCE" ] ||
+    check_untestable "adjacent Stage4 provenance is missing or is a symlink: $PROVENANCE"
+prov_bytes=$(wc -c <"$PROVENANCE" 2>/dev/null) ||
+    check_untestable "failed sizing Stage4 provenance: $PROVENANCE"
+[ "$prov_bytes" -le 65536 ] ||
+    check_untestable "Stage4 provenance exceeds 64 KiB"
+
+prov_value() {
+    _pv_c=0
+    _pv_cnt=$(grep -c "^$1=" "$PROVENANCE" 2>/dev/null) || _pv_c=$?
+    [ "$_pv_c" -le 1 ] || return 2
+    [ "${_pv_cnt:-0}" -eq 1 ] || return 1
+    sed -n "s/^$1=//p" "$PROVENANCE"
+}
+
+p_schema=$(prov_value schema) || check_untestable "Stage4 provenance missing unique schema"
+p_status=$(prov_value status) || check_untestable "Stage4 provenance missing unique status"
+p_kind=$(prov_value artifact_kind) || check_untestable "Stage4 provenance missing unique artifact_kind"
+p_path=$(prov_value output_path) || check_untestable "Stage4 provenance missing unique output_path"
+p_sha=$(prov_value output_sha256) || check_untestable "Stage4 provenance missing unique output_sha256"
+actual_sha=$(host_sha256_file "$SIMPLE_REAL" 2>/dev/null) ||
+    check_untestable "failed hashing font-catalog runtime: $SIMPLE_REAL"
+
+[ "$p_schema" = simple-bootstrap-stage4-provenance-v1 ] &&
+[ "$p_status" = pass ] &&
+[ "$p_kind" = pure-simple-full-cli ] &&
+[ "$p_path" = "$SIMPLE_REAL" ] &&
+[ "$p_sha" = "$actual_sha" ] ||
+    check_untestable "Stage4 provenance does not positively bind this pure-Simple full CLI"
+
+(ulimit -f 16 2>/dev/null || true
+ exec timeout -k 2 "$IDENTITY_TIMEOUT_SECS" \
+     "$PRLIMIT_BIN" --as="$((AS_MAX_KIB * 1024))" -- \
+     "$SIMPLE_BIN" --version) >"$WORK/version" 2>&1
+version_status=$?
+[ "$version_status" -eq 0 ] ||
+    check_untestable "bounded font-catalog runtime identity probe failed status=$version_status"
+version=$(cat "$WORK/version" 2>/dev/null) || check_untestable "failed reading version output"
+case "$version" in
+    *"bootstrap seed only"*|*"Rust-built Simple binary"*|*"Rust-built"*)
+        check_untestable "font-catalog runtime is the Rust bootstrap seed" ;;
+esac
+case "$version" in
+    *"self-hosted"*|*"pure-Simple"*) : ;;
+    *) check_untestable "runtime version lacks a positive self-hosted identity marker" ;;
+esac
+
+# The behavioral boundary alone is intentionally loose enough for slower
+# admitted hosts. Pair it with a source-owner contract that retains the exact
+# cf09420b88e cache declaration, cache-hit return, fill, and builder split.
+check_fixed_count_1() {
+    _rc=0
+    _cnt=$(grep -Fxc "$1" "$REGISTRY" 2>/dev/null) || _rc=$?
+    if [ "$_rc" -gt 1 ]; then
+        check_untestable "grep failed scanning font registry"
+    fi
+    [ "${_cnt:-0}" -eq 1 ]
+}
+check_fixed_present() {
+    _rc=0
+    grep -Fq "$1" "$REGISTRY" 2>/dev/null || _rc=$?
+    if [ "$_rc" -gt 1 ]; then
+        check_untestable "grep failed scanning font registry"
+    fi
+    [ "$_rc" -eq 0 ]
+}
+
+check_fixed_count_1 'var _selected_font_asset_candidates_cache: [FontAssetCandidate] = []' &&
+check_fixed_present 'if _selected_font_asset_candidates_cache.len() > 0:' &&
+check_fixed_present 'return _selected_font_asset_candidates_cache' &&
+check_fixed_present '_selected_font_asset_candidates_cache = built' &&
+check_fixed_present 'fn _selected_font_asset_candidates_build() -> [FontAssetCandidate]:' || {
+    echo "FAIL — font catalog memoization owner contract missing in $REGISTRY"
+    exit 1
+}
+echo "font_catalog_memoization_source_contract=pass"
+
+(ulimit -f 2048 2>/dev/null || true
+ exec timeout -k 2 "$TIMEOUT_SECS" "$TIME_BIN" -f 'max_rss_kib=%M' -o "$WORK/time" \
+     "$PRLIMIT_BIN" --as="$((AS_MAX_KIB * 1024))" -- \
+     "$SIMPLE_BIN" run "$PROBE") >"$WORK/stdout" 2>"$WORK/stderr"
+status=$?
+if [ "$status" -ge 126 ]; then
+    cat "$WORK/stdout"
+    cat "$WORK/stderr" >&2
+    check_untestable "font catalog probe runner failed to execute status=$status"
+fi
+if [ "$status" -ne 0 ]; then
+    cat "$WORK/stdout"
+    cat "$WORK/stderr" >&2
+    echo "FAIL — font catalog pointer-release probe exited status=$status timeout_secs=$TIMEOUT_SECS"
+    exit 1
+fi
+
+cat "$WORK/stdout"
+check_probe_out() {
+    _rc=0
+    grep -Fq "$1" "$WORK/stdout" || _rc=$?
+    if [ "$_rc" -gt 1 ]; then
+        check_untestable "grep failed inspecting font catalog probe stdout"
+    fi
+    [ "$_rc" -eq 0 ]
+}
+check_probe_out 'font_catalog_pointer_release iterations=152 ' || {
+    echo "FAIL — missing completed-iteration receipt in font catalog probe output"
+    exit 1
+}
+check_probe_out 'checksum=259678016' || {
+    echo "FAIL — font catalog work checksum changed"
+    exit 1
+}
+[ -f "$WORK/time" ] || check_untestable "missing GNU time output receipt"
+max_rss_kib=$(sed -n 's/^max_rss_kib=//p' "$WORK/time" | tail -n 1) ||
+    check_untestable "failed parsing max RSS receipt"
+case "$max_rss_kib" in
+    ''|*[!0-9]*) check_untestable "missing or non-numeric max RSS receipt" ;;
+esac
+if [ "$max_rss_kib" -gt "$RSS_MAX_KIB" ]; then
+    echo "FAIL — font catalog max_rss_kib=$max_rss_kib exceeds $RSS_MAX_KIB"
+    exit 1
+fi
+echo "font_catalog_pointer_release_max_rss_kib=$max_rss_kib"
+echo "font_catalog_pointer_release_as_limit_kib=$AS_MAX_KIB"
+echo "PASS — 2 font catalog pointer-release contracts checked (memoization + probe max_rss_kib=$max_rss_kib)"

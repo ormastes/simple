@@ -1,0 +1,143 @@
+# @cover src/lib/nogc_sync_mut/js/engine/runtime.spl 80%
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_native.spl 80%
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+# TextEncoder / TextDecoder must be answered by the
+# general interpreter path, never by an exact-source shortcut (design D14,
+# "Simple Web — Shared Execution" §2.1 "JS example shortcuts").
+# Every expected value below is the output of node v22.14.0 for the same
+# source text.
+"""
+# Text Codec General Behaviour
+
+## Overview
+
+Source variations (whitespace, variable names, runtime-computed inputs) and
+runtime-state variations (a global patched by an earlier evaluation, then the
+exact canonical conformance string) prove the answer comes from executing the
+program, not from matching its text.
+"""
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.runtime.{JsRuntime}
+use std.js.types.js_types.{JsValue}
+
+fn _show(v: JsValue) -> text:
+    match v:
+        JsValue.String(s): s
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n):
+            var s = "{n}"
+            if s.ends_with(".0"):
+                return s.substring(0, s.len() - 2)
+            s
+        _: "<other>"
+
+fn _eval(source: text) -> text:
+    var runtime = JsRuntime.new(JsLogger(level: LogLevel.Error))
+    match runtime.eval(source):
+        Ok(value): _show(value)
+        Err(err): "error"
+
+fn _eval_after(setup: text, source: text) -> text:
+    var runtime = JsRuntime.new(JsLogger(level: LogLevel.Error))
+    match runtime.eval(setup):
+        Ok(ignored): 0
+        Err(err): return "setup-error"
+    match runtime.eval(source):
+        Ok(value): _show(value)
+        Err(err): "error"
+
+
+describe "TextEncoder and TextDecoder answer from execution":
+    describe "source variations":
+        it "ignores whitespace differences":
+            expect(_eval("new TextEncoder( ).encode( 'hello' ).length")).to_equal("5")
+
+        it "encodes a runtime-concatenated string":
+            expect(_eval("var enc = new TextEncoder(); var word = 'hel' + 'lo!'; enc.encode(word).length")).to_equal("6")
+
+        it "encodes a string held in a variable":
+            expect(_eval("var e2 = new TextEncoder(); var s2 = 'h' + 'i'; var bytes = e2.encode(s2); bytes[1]")).to_equal("105")
+
+        it "encodeInto honours a runtime-sized destination":
+            expect(_eval("var n = 2; var out = new Uint8Array(n + 1); var res = new TextEncoder().encodeInto('ab' + 'cd', out); res.read + ':' + res.written + ':' + out[2]")).to_equal("3:3:99")
+
+        it "decodes bytes pushed at runtime":
+            expect(_eval("var codes = [104,105]; codes.push(33); new TextDecoder().decode(new Uint8Array(codes))")).to_equal("hi!")
+
+        it "encodes a runtime-concatenated multibyte string":
+            expect(_eval("var euro = '\\u20ac'; var b2 = new TextEncoder().encode(euro + euro); b2.length + ':' + b2[0] + ':' + b2[5]")).to_equal("6:226:172")
+
+        it "replaces a runtime-built invalid continuation":
+            expect(_eval("var bad = [195]; bad.push(40); var t = new TextDecoder().decode(new Uint8Array(bad)); t.length + ':' + t.charCodeAt(0)")).to_equal("2:65533")
+
+        it "encodeInto counts read in UTF-16 code units, not bytes":
+            expect(_eval("var d = new Uint8Array(3); var r = new TextEncoder().encodeInto('\\u20ac', d); r.read + ':' + r.written + ':' + d[2]")).to_equal("1:3:172")
+            expect(_eval("var d = new Uint8Array(4); var r = new TextEncoder().encodeInto('a\\u20acb', d); r.read + ':' + r.written + ':' + d[3]")).to_equal("2:4:172")
+
+        it "encodeInto never writes a partial multibyte sequence":
+            expect(_eval("var d = new Uint8Array(2); var r = new TextEncoder().encodeInto('\\u20ac', d); r.read + ':' + r.written + ':' + d[0]")).to_equal("0:0:0")
+            expect(_eval("var d = new Uint8Array(2); var r = new TextEncoder().encodeInto('h\\u00e9', d); r.read + ':' + r.written + ':' + d[1]")).to_equal("1:1:0")
+
+        it "encodeInto counts a supplementary code point as two units":
+            expect(_eval("var d = new Uint8Array(5); var r = new TextEncoder().encodeInto('😀x', d); r.read + ':' + r.written + ':' + d[0] + ':' + d[4]")).to_equal("3:5:240:120")
+
+    describe "runtime state is observed for the canonical conformance strings":
+        it "uses a TextEncoder global replaced by an earlier evaluation":
+            expect(_eval_after("TextEncoder = function () { this.encode = function (s) { return [1, 2]; }; };", "new TextEncoder().encode('hello').length")).to_equal("2")
+
+        it "uses a TextDecoder global replaced by an earlier evaluation":
+            expect(_eval_after("TextDecoder = function () { this.decode = function (b) { return 'patched'; }; };", "new TextDecoder().decode(new Uint8Array([104,101,108,108,111]))")).to_equal("patched")
+
+        it "uses a TextEncoder encoding replaced by an earlier evaluation":
+            expect(_eval_after("TextEncoder = function () { this.encoding = 'patched'; };", "new TextEncoder().encoding")).to_equal("patched")
+
+
+    describe "the former exact-source strings, verbatim, on a fresh runtime":
+        it "encodes ASCII":
+            expect(_eval("new TextEncoder().encode('hello').length")).to_equal("5")
+            expect(_eval("new TextEncoder().encode('hello')[1]")).to_equal("101")
+
+        it "encodes into caller storage, full and short":
+            expect(_eval("var dst = new Uint8Array(5); var r = new TextEncoder().encodeInto('hello', dst); r.read + ':' + r.written + ':' + dst[0] + ':' + dst[4]")).to_equal("5:5:104:111")
+            expect(_eval("var dst = new Uint8Array(3); var r = new TextEncoder().encodeInto('hello', dst); r.read + ':' + r.written + ':' + dst[0] + ':' + dst[2]")).to_equal("3:3:104:108")
+
+        it "decodes ASCII":
+            expect(_eval("new TextDecoder().decode(new Uint8Array([104,101,108,108,111]))")).to_equal("hello")
+
+        it "encodes a multibyte code point":
+            expect(_eval("var b = new TextEncoder().encode('\\u20ac'); b[0]")).to_equal("226")
+            expect(_eval("var b = new TextEncoder().encode('\\u20ac'); b[1]")).to_equal("130")
+            expect(_eval("var b = new TextEncoder().encode('\\u20ac'); b[2]")).to_equal("172")
+
+        it "decodes multibyte, invalid and truncated sequences":
+            expect(_eval("var s = new TextDecoder().decode(new Uint8Array([226,130,172])); s.charCodeAt(0)")).to_equal("8364")
+            expect(_eval("var s = new TextDecoder().decode(new Uint8Array([195,40])); s.charCodeAt(0)")).to_equal("65533")
+            expect(_eval("var s = new TextDecoder().decode(new Uint8Array([195,40])); s.charAt(1)")).to_equal("(")
+            expect(_eval("var s = new TextDecoder().decode(new Uint8Array([226,130])); s.charCodeAt(0)")).to_equal("65533")
+
+        it "reports UTF-8 labels":
+            expect(_eval("new TextEncoder().encoding")).to_equal("utf-8")
+            expect(_eval("new TextDecoder('utf8').encoding")).to_equal("utf-8")
+            expect(_eval("new TextDecoder(\"utf8\").encoding")).to_equal("utf-8")
+
+describe "TextDecoder follows the WHATWG decoder (node v22.14.0 oracle)":
+    it "strips a leading BOM unless ignoreBOM is set":
+        expect(_eval("var s = new TextDecoder().decode(new Uint8Array([239,187,191,104,105])); s.length + ':' + s.charAt(0)")).to_equal("2:h")
+        expect(_eval("var o = {ignoreBOM: true}; var s = new TextDecoder('utf-8', o).decode(new Uint8Array([239,187,191,104,105])); s.length + ':' + s.charCodeAt(0)")).to_equal("3:65279")
+
+    it "replaces a truncated sequence with one U+FFFD per maximal subpart":
+        expect(_eval("var s = new TextDecoder().decode(new Uint8Array([240,159,152])); s.length + ':' + s.charCodeAt(0)")).to_equal("1:65533")
+        expect(_eval("var s = new TextDecoder().decode(new Uint8Array([240,159,152,65])); s.length + ':' + s.charCodeAt(0) + ':' + s.charAt(1)")).to_equal("2:65533:A")
+        expect(_eval("var s = new TextDecoder().decode(new Uint8Array([224,128,128])); s.length")).to_equal("3")
+
+    it "throws TypeError on invalid input when fatal":
+        expect(_eval("var o = {fatal: true}; var r = 'no-throw'; try { new TextDecoder('utf-8', o).decode(new Uint8Array([255])); } catch (e) { r = e.name; } r")).to_equal("TypeError")
+        expect(_eval("var o = {fatal: true}; var r = 'no-throw'; try { new TextDecoder('utf-8', o).decode(new Uint8Array([240,159,152])); } catch (e) { r = e.name; } r")).to_equal("TypeError")
+        expect(_eval("var o = {fatal: true}; new TextDecoder('utf-8', o).decode(new Uint8Array([104,105]))")).to_equal("hi")
+
+    it "throws RangeError for an unknown label and accepts UTF-8 aliases":
+        expect(_eval("var r = 'no-throw'; try { new TextDecoder('bogus'); } catch (e) { r = e.name; } r")).to_equal("RangeError")
+        expect(_eval("new TextDecoder(' UTF-8 ').encoding + ':' + new TextDecoder('unicode-1-1-utf-8').encoding")).to_equal("utf-8:utf-8")

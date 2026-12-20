@@ -1,0 +1,183 @@
+# @cover scripts/check/check-hash-algos-coverage.shs 80%
+# @req: REQ-B2-02-06-CRYPTO-NATIVE-BRANCH-QUAL
+"""
+## Purpose and audience
+Purpose: Verify in-tree crypto/hash production owners, coverage gate scripts,
+and qualification ledger unconditionally, and gate live >=99% native branch
+qualification and binary oracle checks on `SIMPLE_CRYPTO_NATIVE_COV_BINARY`.
+Audience: Security, crypto, and runtime qualification engineers (`B2-02..06`).
+
+# Crypto native branch qualification acceptance
+
+Static contract checks run unconditionally to pin:
+- Production crypto/hash owner modules (XXH3-128, gxHash, BLAKE3, X25519,
+  RSA-PSS, ECDSA-P256, ChaCha20-Poly1305, AES-GCM).
+- Coverage and collision gate scripts (`check-hash-algos-coverage.shs`,
+  `check-x25519mlkem768-branch-coverage-receipt.shs`,
+  `check-crypto-verify-symbol-collisions.shs`) and qualification ledger.
+- Fail-closed candidate validation when `SIMPLE_CRYPTO_NATIVE_COV_BINARY` is
+  unset or points to a nonexistent path.
+
+Live verification cases bind through environment variables:
+- `SIMPLE_CRYPTO_NATIVE_COV_BINARY`: path to an admitted source-matched native
+  Simple runner binary supporting `SIMPLE_COVERAGE=1` decision/condition output.
+
+When `SIMPLE_CRYPTO_NATIVE_COV_BINARY` is unset, live cases report
+`pending("BLOCKED: ...")`. When set to a nonexistent path, validation fails closed.
+"""
+# @tag: system, crypto, hash, coverage, qualification, acceptance
+use std.io_runtime.{process_run, env_get, file_exists, file_read}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+use std.spec.*
+
+fn validate_candidate_binary(candidate: text) -> text:
+    if candidate == "":
+        return "BLOCKED: SIMPLE_CRYPTO_NATIVE_COV_BINARY is unset (requires admitted source-matched native Simple runner)"
+    if not file_exists(candidate):
+        return "INVALID: candidate binary does not exist: " + candidate
+    ""
+
+fn require_live_candidate() -> (text, text):
+    val candidate = env_get("SIMPLE_CRYPTO_NATIVE_COV_BINARY")
+    val check_msg = validate_candidate_binary(candidate)
+    if check_msg != "":
+        return ("", check_msg)
+    (candidate, "")
+
+fn check_candidate_or_gate() -> text:
+    val (candidate, gate_msg) = require_live_candidate()
+    if gate_msg != "":
+        if gate_msg.starts_with("BLOCKED:"):
+            pending(gate_msg)
+            return ""
+        fail(gate_msg)
+        return ""
+    candidate
+
+describe "Crypto native branch qualification acceptance (B2-02..06)":
+    it "pins in-tree crypto and hash production owner modules":
+        step("Verify production crypto/hash owner modules exist and export core APIs")
+        val owners = [
+            "src/lib/common/crypto/xxh3.spl",
+            "src/lib/common/hash/xxh3.spl",
+            "src/lib/common/hash/gxhash.spl",
+            "src/lib/common/crypto/blake3.spl",
+            "src/lib/common/crypto/x25519.spl",
+            "src/lib/common/crypto/rsa_pss.spl",
+            "src/lib/common/crypto/ecdsa_p256.spl",
+            "src/lib/common/crypto/chacha20_poly1305.spl",
+            "src/lib/common/crypto/aes_gcm.spl"
+        ]
+        var missing: [text] = []
+        for path in owners:
+            if not file_exists(path):
+                missing.push(path)
+        expect(missing.len()).to_equal(0)
+
+        expect(file_read("src/lib/common/crypto/xxh3.spl")).to_contain("_k_xxh3_128_hex")
+        expect(file_read("src/lib/common/hash/xxh3.spl")).to_contain("xxh3_128")
+        expect(file_read("src/lib/common/hash/gxhash.spl")).to_contain("gxhash128")
+        expect(file_read("src/lib/common/crypto/blake3.spl")).to_contain("blake3_hash")
+        expect(file_read("src/lib/common/crypto/x25519.spl")).to_contain("x25519_pubkey")
+        expect(file_read("src/lib/common/crypto/rsa_pss.spl")).to_contain("rsa_pss_verify_sha256")
+        expect(file_read("src/lib/common/crypto/ecdsa_p256.spl")).to_contain("ecdsa_p256_verify")
+        expect(file_read("src/lib/common/crypto/chacha20_poly1305.spl")).to_contain("chacha20_poly1305_open")
+        expect(file_read("src/lib/common/crypto/aes_gcm.spl")).to_contain("aes256_encrypt_block")
+
+    it "pins coverage gate scripts, collision guard, and algorithm qualification ledger":
+        step("Verify coverage gate scripts and qualification ledger markers")
+        val hash_cov_script = "scripts/check/check-hash-algos-coverage.shs"
+        val kem_cov_script = "scripts/check/check-x25519mlkem768-branch-coverage-receipt.shs"
+        val collision_script = "scripts/check/check-crypto-verify-symbol-collisions.shs"
+        val ledger = "doc/08_tracking/todo/algorithm_hardening_qualification_2026-11-03.md"
+        expect(file_exists(hash_cov_script)).to_equal(true)
+        expect(file_exists(kem_cov_script)).to_equal(true)
+        expect(file_exists(collision_script)).to_equal(true)
+        expect(file_exists(ledger)).to_equal(true)
+
+        val hash_cov_text = file_read(hash_cov_script)
+        expect(hash_cov_text).to_contain("SIMPLE_COVERAGE=1")
+        expect(hash_cov_text).to_contain("SIMPLE_EXECUTION_MODE=interpreter")
+        expect(hash_cov_text).to_contain("src/lib/common/crypto/xxh3.spl")
+        expect(hash_cov_text).to_contain("src/lib/common/hash/xxh3.spl")
+        expect(hash_cov_text).to_contain("src/lib/common/crypto/blake3.spl")
+        expect(hash_cov_text).to_contain("src/lib/common/crypto/ed25519.spl")
+        expect(hash_cov_text).to_contain("100% decision and condition")
+
+        val kem_cov_text = file_read(kem_cov_script)
+        expect(kem_cov_text).to_contain("x25519mlkem768-branch-coverage-v2")
+        expect(kem_cov_text).to_contain("branch_coverage_basis_points")
+        expect(kem_cov_text).to_contain("9800")
+
+        val collision_text = file_read(collision_script)
+        expect(collision_text).to_contain("CRYPTO-DUP001")
+        expect(collision_text).to_contain("ed25519_verify")
+        expect(collision_text).to_contain("ecdsa_p256_verify")
+        expect(collision_text).to_contain("rsa_pss_sha256_verify")
+
+        val ledger_text = file_read(ledger)
+        expect(ledger_text).to_contain("XXH3-128")
+        expect(ledger_text).to_contain("gxHash 4.0.0")
+        expect(ledger_text).to_contain("BLAKE3-256")
+        expect(ledger_text).to_contain("X25519/X448")
+        expect(ledger_text).to_contain("RSA-PSS/ECDSA")
+        expect(ledger_text).to_contain("ChaCha20-Poly1305")
+        expect(ledger_text).to_contain("99%")
+
+    it "fails closed when SIMPLE_CRYPTO_NATIVE_COV_BINARY is empty or missing":
+        step("Validate empty candidate returns BLOCKED")
+        expect(validate_candidate_binary("")).to_start_with("BLOCKED:")
+        step("Validate nonexistent candidate returns INVALID")
+        expect(validate_candidate_binary("build/nonexistent/simple_cov")).to_start_with("INVALID:")
+
+    it "passes coverage collector selftest and crypto collision guard on native candidate":
+        step("Resolve admitted coverage runner from SIMPLE_CRYPTO_NATIVE_COV_BINARY")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        val (ver_out, ver_err, ver_code) = process_run(candidate, ["--version"])
+        expect(ver_code).to_equal(0)
+        expect(ver_out.len()).to_be_greater_than(0)
+        expect(ver_err).to_equal("")
+
+        val (selftest_bin, selftest_args) = resolve_shell_argv("sh scripts/check/check-hash-algos-coverage.shs --selftest --bin " + candidate)
+        val (st_out, st_err, st_code) = process_run(selftest_bin, selftest_args)
+        if st_code != 0:
+            fail("check-hash-algos-coverage.shs --selftest failed (exit " + st_code.to_text() + "): stdout=" + st_out + " stderr=" + st_err)
+            return
+        expect(st_out).to_contain("PASS")
+
+        val (col_bin, col_args) = resolve_shell_argv("sh scripts/check/check-crypto-verify-symbol-collisions.shs")
+        val (col_out, col_err, col_code) = process_run(col_bin, col_args)
+        if col_code != 0:
+            fail("check-crypto-verify-symbol-collisions.shs failed (exit " + col_code.to_text() + "): stdout=" + col_out + " stderr=" + col_err)
+            return
+        expect(col_out).to_contain("PASS")
+
+    it "measures >=99% native branch qualification and executes crypto binary oracle specs":
+        step("Resolve admitted coverage runner from SIMPLE_CRYPTO_NATIVE_COV_BINARY")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        val (cov_bin, cov_args) = resolve_shell_argv("sh scripts/check/check-hash-algos-coverage.shs --bin " + candidate + " --report")
+        val (cov_out, cov_err, cov_code) = process_run(cov_bin, cov_args)
+        if cov_code != 0:
+            fail("check-hash-algos-coverage.shs failed (exit " + cov_code.to_text() + "): stdout=" + cov_out + " stderr=" + cov_err)
+            return
+        expect(cov_out).to_contain("PASS")
+
+        val oracle_specs = [
+            "test/03_system/lib/hash/gxhash128_spec.spl",
+            "test/01_unit/lib/common/crypto/blake3_binary_oracle_spec.spl",
+            "test/01_unit/lib/common/crypto/x25519_rfc7748_kat_spec.spl",
+            "test/01_unit/lib/common/crypto/rsa_pss_dimension_overflow_spec.spl",
+            "test/01_unit/lib/common/crypto/ecdsa_p256_spec.spl"
+        ]
+        var failures: [text] = []
+        for sp in oracle_specs:
+            val (out, err, code) = process_run(candidate, ["test", sp])
+            if code != 0:
+                failures.push(sp + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)

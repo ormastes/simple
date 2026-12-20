@@ -1,0 +1,41 @@
+#!/bin/sh
+# Verify module resolution and the native calls used by each legacy IO owner.
+set -eu
+cd "$(dirname "$0")/../../../src/compiler_rust/lib/std/src/host"
+io=common/io
+async=async_nogc_mut/io/fs
+provider=$io/fs_sffi.spl
+test -s "$provider"
+grep -Fxq 'export fs_sffi.*' "$io/__init__.spl"
+grep -Fxq 'export host.common.io.fs_sffi.*' "$async/__init__.spl"
+for consumer in "$io/file_ops_common.spl" "$io/mmap_common.spl" "$io/fs_ops.spl" "$async/__init__.spl"; do
+    grep -Fxq 'use host.common.io.fs_sffi.*' "$consumer"
+done
+if grep -nE '^(use|export) (host\.common\.io\.)?fs_ffi\.' "$io"/*.spl "$async"/*.spl; then
+    exit 1
+fi
+for consumer in "$io/file_ops_common.spl" "$io/mmap_common.spl" "$io/fs_ops.spl"; do
+    calls=$(sed '/^[[:space:]]*#/d' "$consumer" | grep -Eo 'native_[a-z0-9_]+\(' | sort -u)
+    test -n "$calls"
+    for call in $calls; do
+        grep -Fq "extern fn $call" "$provider" || { echo "missing $call for $consumer" >&2; exit 1; }
+    done
+done
+echo 'PASS legacy filesystem imports and native declarations'
+
+# Tooling passes path text directly. Both the file and directory operations
+# must expose the names re-exported by the asynchronous host.
+grep -Fxq 'pub type FilePath = text' ../units/file.spl
+grep -Fxq 'pub type DirPath = text' ../units/file.spl
+grep -Fxq 'use units.file.*' "$io/fs_ops.spl"
+for name in exists exists_sync; do
+    grep -Fq "pub fn $name(path: FilePath)" "$io/fs_ops.spl"
+done
+grep -Fq 'pub fn read_dir(path: DirPath)' "$io/fs_ops.spl"
+for consumer in ../tooling/core/project_detector.spl ../tooling/core/project_ops.spl ../tooling/testing/discovery.spl ../tooling/testing/filter.spl; do
+    grep -Fq 'fs.read_dir(dir)' "$consumer"
+    if grep -Eq 'as (DirPath|FilePath)|io\.types\..*(DirPath|FilePath)' "$consumer"; then
+        exit 1
+    fi
+done
+echo 'PASS legacy tooling path provider and callers'

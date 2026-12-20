@@ -1,0 +1,181 @@
+# ELF section GC root retention and reachability contract
+#
+# @cover src/compiler/70.backend/linker/elf/section_gc.spl
+
+use std.spec
+use compiler.backend.linker.elf_parser.{ElfObject, ElfSymbol, ElfRelocation, ElfStringTable}
+use compiler.backend.linker.elf_inspect.{ElfHeader, ElfSectionHeader}
+use compiler.backend.linker.elf.section_gc.{elf_section_gc}
+use compiler.backend.linker.sym_resolver.{sym_resolve_objects}
+
+fn _push_u32(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    out.push((value & 0xff) as u8)
+    out.push(((value >> 8) & 0xff) as u8)
+    out.push(((value >> 16) & 0xff) as u8)
+    out.push(((value >> 24) & 0xff) as u8)
+    out
+
+fn _put_u32(raw: [u8], at: i64, value: i64) -> [u8]:
+    var out = raw
+    out[at] = (value & 0xff) as u8
+    out[at + 1] = ((value >> 8) & 0xff) as u8
+    out[at + 2] = ((value >> 16) & 0xff) as u8
+    out[at + 3] = ((value >> 24) & 0xff) as u8
+    out
+
+fn _build_shstrtab(names: [text]) -> (ElfStringTable, [i64]):
+    var data: [u8] = [0u8]
+    var offsets: [i64] = []
+    for name in names:
+        offsets.push(data.len())
+        for ch in name.bytes():
+            data.push(ch as u8)
+        data.push(0u8)
+    (ElfStringTable(data: data, offset: 0), offsets)
+
+fn _make_raw_with_shlinks(e_shoff: i64, links: [i64], min_size: i64) -> [u8]:
+    val needed = e_shoff + links.len() * 64
+    val total = if min_size > needed: min_size else: needed
+    var raw: [u8] = []
+    while raw.len() < total:
+        raw.push(0u8)
+    # Minimal ELF64 ident (bytes 0..4 magic + class=2 at byte 4)
+    raw[0] = 0x7fu8
+    raw[1] = 0x45u8
+    raw[2] = 0x4cu8
+    raw[3] = 0x46u8
+    raw[4] = 2u8
+    var idx: i64 = 0
+    while idx < links.len():
+        # Elf64_Shdr.sh_link sits at offset +40 inside each 64-byte header
+        raw = _put_u32(raw, e_shoff + idx * 64 + 40, links[idx])
+        idx = idx + 1
+    raw
+
+fn _init_fini_tls_object() -> ElfObject:
+    val sec_names = [
+        ".text._start",       # 1
+        ".text.ctor_fn",      # 2
+        ".text.dtor_fn",      # 3
+        ".text.dead_fn",      # 4
+        ".init_array",        # 5 (SHT_INIT_ARRAY=14)
+        ".fini_array",        # 6 (SHT_FINI_ARRAY=15)
+        ".preinit_array",     # 7 (SHT_PREINIT_ARRAY=16)
+        ".ctors",             # 8
+        ".dtors",             # 9
+        ".tdata.live",        # 10 (SHF_ALLOC|SHF_WRITE|SHF_TLS = 0x403)
+        ".tdata.dead",        # 11
+        ".tbss.live",         # 12 (SHT_NOBITS=8, 0x403)
+        ".tbss.dead"          # 13
+    ]
+    val (shstr, off) = _build_shstrtab(sec_names)
+    val links = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    val raw = _make_raw_with_shlinks(64, links, 1024)
+    val empty = ElfStringTable(data: [], offset: 0)
+    ElfObject(
+        header: ElfHeader(e_type: 1, e_machine: 62, e_entry: 0, e_phoff: 0,
+            e_shoff: 64, e_shnum: 14, e_shstrndx: 0),
+        sections: [
+            ElfSectionHeader(sh_name: 0, sh_type: 0, sh_flags: 0, sh_addr: 0, sh_size: 0, sh_info: 0),
+            ElfSectionHeader(sh_name: off[0], sh_type: 1, sh_flags: 6, sh_addr: 0x40, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[1], sh_type: 1, sh_flags: 6, sh_addr: 0x48, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[2], sh_type: 1, sh_flags: 6, sh_addr: 0x50, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[3], sh_type: 1, sh_flags: 6, sh_addr: 0x58, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[4], sh_type: 14, sh_flags: 3, sh_addr: 0x60, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[5], sh_type: 15, sh_flags: 3, sh_addr: 0x68, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[6], sh_type: 16, sh_flags: 3, sh_addr: 0x70, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[7], sh_type: 1, sh_flags: 3, sh_addr: 0x78, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[8], sh_type: 1, sh_flags: 3, sh_addr: 0x80, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[9], sh_type: 1, sh_flags: 0x403, sh_addr: 0x88, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[10], sh_type: 1, sh_flags: 0x403, sh_addr: 0x90, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[11], sh_type: 8, sh_flags: 0x403, sh_addr: 0, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[12], sh_type: 8, sh_flags: 0x403, sh_addr: 0, sh_size: 8, sh_info: 0)
+        ],
+        symbols: [
+            ElfSymbol(st_name: 0, st_info: 0, st_other: 0, st_shndx: 0, st_value: 0, st_size: 0, name: ""),
+            ElfSymbol(st_name: 0, st_info: 0x12, st_other: 0, st_shndx: 1, st_value: 0, st_size: 8, name: "_start"),
+            ElfSymbol(st_name: 0, st_info: 0x12, st_other: 0, st_shndx: 2, st_value: 0, st_size: 8, name: "ctor_fn"),
+            ElfSymbol(st_name: 0, st_info: 0x12, st_other: 0, st_shndx: 3, st_value: 0, st_size: 8, name: "dtor_fn"),
+            ElfSymbol(st_name: 0, st_info: 0x12, st_other: 0, st_shndx: 4, st_value: 0, st_size: 8, name: "dead_fn"),
+            ElfSymbol(st_name: 0, st_info: 0x11, st_other: 0, st_shndx: 10, st_value: 0, st_size: 8, name: "tls_live_data"),
+            ElfSymbol(st_name: 0, st_info: 0x11, st_other: 0, st_shndx: 11, st_value: 0, st_size: 8, name: "tls_dead_data"),
+            ElfSymbol(st_name: 0, st_info: 0x11, st_other: 0, st_shndx: 12, st_value: 0, st_size: 8, name: "tls_live_bss"),
+            ElfSymbol(st_name: 0, st_info: 0x11, st_other: 0, st_shndx: 13, st_value: 0, st_size: 8, name: "tls_dead_bss")
+        ],
+        relocations: [
+            # .init_array (5) -> ctor_fn (sym 2)
+            ElfRelocation(r_offset: 0, r_info: (2 << 32) | 1, r_addend: 0, section_idx: 0, target_section_idx: 5),
+            # .fini_array (6) -> dtor_fn (sym 3)
+            ElfRelocation(r_offset: 0, r_info: (3 << 32) | 1, r_addend: 0, section_idx: 0, target_section_idx: 6),
+            # .text._start (1) -> tls_live_data (sym 5) and tls_live_bss (sym 7)
+            ElfRelocation(r_offset: 0, r_info: (5 << 32) | 1, r_addend: 0, section_idx: 0, target_section_idx: 1),
+            ElfRelocation(r_offset: 4, r_info: (7 << 32) | 1, r_addend: 0, section_idx: 0, target_section_idx: 1)
+        ],
+        strtab: empty, shstrtab: shstr, raw: raw)
+
+fn _xray_and_start_stop_object() -> ElfObject:
+    val sec_names = [
+        ".text._start",       # 1
+        ".text.dead_fn",      # 2
+        "xray_instr_map",     # 3 (SHF_ALLOC | SHF_LINK_ORDER = 0x82, sh_link = 1)
+        "xray_instr_map",     # 4 (SHF_ALLOC | SHF_LINK_ORDER = 0x82, sh_link = 2)
+        "custom_sec"          # 5 (SHF_ALLOC = 0x2, reached via __start_custom_sec)
+    ]
+    val (shstr, off) = _build_shstrtab(sec_names)
+    val links = [0, 0, 0, 1, 2, 0]
+    val raw = _make_raw_with_shlinks(64, links, 512)
+    val empty = ElfStringTable(data: [], offset: 0)
+    ElfObject(
+        header: ElfHeader(e_type: 1, e_machine: 62, e_entry: 0, e_phoff: 0,
+            e_shoff: 64, e_shnum: 6, e_shstrndx: 0),
+        sections: [
+            ElfSectionHeader(sh_name: 0, sh_type: 0, sh_flags: 0, sh_addr: 0, sh_size: 0, sh_info: 0),
+            ElfSectionHeader(sh_name: off[0], sh_type: 1, sh_flags: 6, sh_addr: 0x40, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[1], sh_type: 1, sh_flags: 6, sh_addr: 0x48, sh_size: 8, sh_info: 0),
+            ElfSectionHeader(sh_name: off[2], sh_type: 1, sh_flags: 0x82, sh_addr: 0x50, sh_size: 32, sh_info: 0),
+            ElfSectionHeader(sh_name: off[3], sh_type: 1, sh_flags: 0x82, sh_addr: 0x70, sh_size: 32, sh_info: 0),
+            ElfSectionHeader(sh_name: off[4], sh_type: 1, sh_flags: 2, sh_addr: 0x90, sh_size: 8, sh_info: 0)
+        ],
+        symbols: [
+            ElfSymbol(st_name: 0, st_info: 0, st_other: 0, st_shndx: 0, st_value: 0, st_size: 0, name: ""),
+            ElfSymbol(st_name: 0, st_info: 0x12, st_other: 0, st_shndx: 1, st_value: 0, st_size: 8, name: "_start"),
+            ElfSymbol(st_name: 0, st_info: 0x12, st_other: 0, st_shndx: 2, st_value: 0, st_size: 8, name: "dead_fn"),
+            ElfSymbol(st_name: 0, st_info: 0x10, st_other: 0, st_shndx: 0, st_value: 0, st_size: 0, name: "__start_custom_sec")
+        ],
+        relocations: [
+            # _start references __start_custom_sec (sym 3)
+            ElfRelocation(r_offset: 0, r_info: (3 << 32) | 1, r_addend: 0, section_idx: 0, target_section_idx: 1)
+        ],
+        strtab: empty, shstrtab: shstr, raw: raw)
+
+describe "elf_section_gc root retention and SHF_LINK_ORDER":
+    it "retains init/fini/preinit/ctors/dtors roots and drops unreachable TLS/code":
+        val obj = _init_fini_tls_object()
+        val res = sym_resolve_objects([obj])
+        val live = elf_section_gc([obj], res, "_start", [], []).live[0]
+
+        expect(live[1]).to_equal(true)   # .text._start
+        expect(live[2]).to_equal(true)   # .text.ctor_fn via .init_array
+        expect(live[3]).to_equal(true)   # .text.dtor_fn via .fini_array
+        expect(live[4]).to_equal(false)  # .text.dead_fn GC'd
+        expect(live[5]).to_equal(true)   # .init_array
+        expect(live[6]).to_equal(true)   # .fini_array
+        expect(live[7]).to_equal(true)   # .preinit_array
+        expect(live[8]).to_equal(true)   # .ctors
+        expect(live[9]).to_equal(true)   # .dtors
+        expect(live[10]).to_equal(true)  # .tdata.live
+        expect(live[11]).to_equal(false) # .tdata.dead GC'd
+        expect(live[12]).to_equal(true)  # .tbss.live
+        expect(live[13]).to_equal(false) # .tbss.dead GC'd
+
+    it "tracks SHF_LINK_ORDER xray_instr_map parents and __start_ boundary symbols":
+        val obj = _xray_and_start_stop_object()
+        val res = sym_resolve_objects([obj])
+        val live = elf_section_gc([obj], res, "_start", [], []).live[0]
+
+        expect(live[1]).to_equal(true)   # .text._start
+        expect(live[2]).to_equal(false)  # .text.dead_fn
+        expect(live[3]).to_equal(true)   # xray_instr_map linked to live .text._start
+        expect(live[4]).to_equal(false)  # xray_instr_map linked to dead .text.dead_fn
+        expect(live[5]).to_equal(true)   # custom_sec retained via __start_custom_sec

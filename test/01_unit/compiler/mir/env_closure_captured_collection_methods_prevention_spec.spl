@@ -1,0 +1,41 @@
+# Prevention spec for bug native_env_closure_unsupported_methods_2026-07-16:
+# Verifies MIR lowering for text and array methods (.find, .substring, .contains,
+# .join, .last, .pop, .push) on both direct parameters/locals and variables
+# captured by lambda closures, plus the loud-fail oracle on unknown methods.
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+
+fn lower_captured_closure_mir(src: text, fname: text) -> (i64, text):
+    val module = parse_full_frontend(src, fname + ".spl", fname + ".spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(fname + ".spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir_mod = mir_lowering.lower_module(hir)
+    (mir_lowering.errors.len(), serialize_mir_module(mir_mod))
+
+describe "captured closure text and array method lowering prevention":
+    it "lowers text find and substring on a variable captured by a closure":
+        val source = "fn run_text(expr: text) -> text:\n    val extractor = \\fallback:\n        val idx = expr.find(\":-\")\n        if idx >= 0:\n            return expr.substring(0, idx)\n        fallback\n    extractor(\"default\")\n"
+        val (errors, mir) = lower_captured_closure_mir(source, "closure_captured_text_find")
+        expect(errors).to_equal(0)
+        expect(mir).to_contain("rt_string_find")
+        expect(mir.contains("unresolved method call")).to_be(false)
+
+    it "lowers array push, join, last, and pop on a [text] variable captured by a closure":
+        val source = "fn run_array(items: [text]) -> text:\n    val collector = \\extra:\n        var copy: [text] = []\n        for it in items:\n            copy.push(it)\n        copy.push(extra)\n        val joined = copy.join(\",\")\n        val tail = copy.last()\n        val popped = copy.pop()\n        if popped.?:\n            return joined + \":\" + popped!\n        if tail.?:\n            return joined + \":\" + tail!\n        joined\n    collector(\"end\")\n"
+        val (errors, mir) = lower_captured_closure_mir(source, "closure_captured_array_methods")
+        expect(errors).to_equal(0)
+        expect(mir.contains("unresolved method call")).to_be(false)
+        expect(mir).to_contain("rt_array_pop")
+        val join_hits = mir.split("rt_array_join").len() - 1 + (mir.split("rt_string_join").len() - 1)
+        expect(join_hits).to_be_greater_than(0)
+
+    it "still fails loudly when an unknown method is invoked on a captured text variable":
+        val source = "fn bad_closure(expr: text) -> i64:\n    val f = \\_unused:\n        expr.frobnicate(\":-\")\n    f(0)\n"
+        val (errors, mir) = lower_captured_closure_mir(source, "closure_captured_unknown_oracle")
+        expect(errors).to_be_greater_than(0)
+        expect(mir).to_contain("unresolved method call")

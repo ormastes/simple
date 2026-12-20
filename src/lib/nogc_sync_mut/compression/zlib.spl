@@ -1,0 +1,226 @@
+# compression/zlib.spl - LZ77 compression implementation
+#
+# LZ77 (Lempel-Ziv 1977) compression
+# LZ77 Token: (offset, length, next_char)
+# Example: (5, 3, 'x') means "copy 3 chars from 5 positions back, then add 'x'"
+
+use std.common.compress.deflate.{deflate_compress_sync_flush, deflate_decompress_eof}
+
+fn _zlib_adler32(data: [u8]) -> u32:
+    var a: u32 = 1u32
+    var b: u32 = 0u32
+    var i = 0
+    while i < data.len():
+        a = (a + data[i].to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+        i = i + 1
+    (b << 16u32) | a
+
+pub fn zlib_compress(data: [u8]) -> [u8]:
+    val raw = deflate_compress_sync_flush(data)
+    if raw.is_err():
+        return []
+    var out: [u8] = [0x78u8, 0x01u8]
+    for byte in raw.unwrap():
+        out.push(byte)
+    val checksum = _zlib_adler32(data)
+    out.push(((checksum >> 24u32) & 0xFFu32).to_u8())
+    out.push(((checksum >> 16u32) & 0xFFu32).to_u8())
+    out.push(((checksum >> 8u32) & 0xFFu32).to_u8())
+    out.push((checksum & 0xFFu32).to_u8())
+    out
+
+fn zlib_decompress(data: [u8]) -> [u8]?:
+    if data.len() < 6:
+        return None
+    val cmf = data[0].to_u32()
+    val flg = data[1].to_u32()
+    if (cmf & 0x0Fu32) != 8u32 or ((cmf << 8u32) + flg) % 31u32 != 0u32:
+        return None
+    if (flg & 0x20u32) != 0u32:
+        return None
+    var raw: [u8] = []
+    var i = 2
+    while i < data.len() - 4:
+        raw.push(data[i])
+        i = i + 1
+    val decoded_result = deflate_decompress_eof(raw)
+    if decoded_result.is_err():
+        return None
+    val decoded = decoded_result.unwrap()
+    val expected = (data[data.len() - 4].to_u32() << 24u32) |
+        (data[data.len() - 3].to_u32() << 16u32) |
+        (data[data.len() - 2].to_u32() << 8u32) |
+        data[data.len() - 1].to_u32()
+    if _zlib_adler32(decoded) != expected:
+        return None
+    Some(decoded)
+
+# Find longest match in sliding window
+fn lz77_find_match(text, pos, window_size, lookahead_size):
+    if text == nil:
+        return [0, 0]
+
+    val len = text.length()
+    if pos >= len:
+        return [0, 0]
+
+    var best_offset = 0
+    var best_length = 0
+
+    val search_start = 0
+    var search_start_adj = pos - window_size
+    if search_start_adj < 0:
+        search_start_adj = 0
+
+    val search_end = pos
+
+    # Search for matches in the window
+    var i = search_start_adj
+
+    loop:
+        if i >= search_end:
+            break
+
+        # Try to match starting at position i
+        var match_len = 0
+        var j = 0
+
+        loop:
+            if j >= lookahead_size:
+                break
+            if pos + j >= len:
+                break
+            if i + j >= pos:
+                break
+
+            if text[i + j] == text[pos + j]:
+                match_len = match_len + 1
+            else:
+                break
+
+            j = j + 1
+
+        if match_len > best_length:
+            best_length = match_len
+            best_offset = pos - i
+
+        i = i + 1
+
+    return [best_offset, best_length]
+
+# Compress text using LZ77
+fn lz77_compress(text):
+    if text == nil:
+        return nil
+
+    val len = text.length()
+    if len == 0:
+        return []
+
+    val window_size = 4096
+    val lookahead_size = 18
+
+    var tokens = []
+    var pos = 0
+
+    loop:
+        if pos >= len:
+            break
+
+        val matched = lz77_find_match(text, pos, window_size, lookahead_size)
+        val offset = matched[0]
+        val length = matched[1]
+
+        if length >= 3:
+            # Encode as reference
+            var next_char = ""
+            if pos + length < len:
+                next_char = text[pos + length]
+
+            val token = [offset, length, next_char]
+            tokens.push(token)
+            pos = pos + length + 1
+        else:
+            # Encode as literal
+            val token = [0, 0, text[pos]]
+            tokens.push(token)
+            pos = pos + 1
+
+    return tokens
+
+# Decompress LZ77 tokens
+fn lz77_decompress(tokens):
+    if tokens == nil:
+        return nil
+
+    var parts: [text] = []
+    var i = 0
+
+    loop:
+        if i >= tokens.length():
+            break
+
+        val token = tokens[i]
+        val offset = token[0]
+        val length = token[1]
+        val next_char = token[2]
+
+        if length > 0:
+            # Copy from window - need current result to index back into it
+            val current = parts.join("")
+            val copy_start = current.length() - offset
+            var j = 0
+
+            loop:
+                if j >= length:
+                    break
+
+                val idx = copy_start + j
+                if idx >= 0:
+                    if idx < current.length():
+                        parts.push(current[idx])
+
+                j = j + 1
+
+        if next_char != "":
+            parts.push(next_char)
+
+        i = i + 1
+
+    return parts.join("")
+
+# Compress with custom window size
+fn lz77_compress_windowed(text, window_size, lookahead_size):
+    if text == nil:
+        return nil
+
+    val len = text.length()
+    if len == 0:
+        return []
+
+    var tokens = []
+    var pos = 0
+
+    loop:
+        if pos >= len:
+            break
+
+        val matched = lz77_find_match(text, pos, window_size, lookahead_size)
+        val offset = matched[0]
+        val length = matched[1]
+
+        if length >= 3:
+            var next_char = ""
+            if pos + length < len:
+                next_char = text[pos + length]
+
+            val token = [offset, length, next_char]
+            tokens.push(token)
+            pos = pos + length + 1
+        else:
+            val token = [0, 0, text[pos]]
+            tokens.push(token)
+            pos = pos + 1
+
+    return tokens

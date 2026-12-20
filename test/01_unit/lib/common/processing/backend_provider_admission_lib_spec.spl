@@ -1,0 +1,75 @@
+"""
+## Purpose and audience
+Purpose: Prove the lib-owned backend provider admission (no app.build import)
+exposes the STile tile capability vocabulary (`tile.op.*`, `tile.dtype.*`,
+`tile.layout.*`, `tile.route.*`, `tile.hw.*`), keeps the core non-tile
+vocabulary free of `tile.*` entries, and admits/refuses providers explicitly.
+Audience: engineers adding STile (Simple Tile) backend providers.
+"""
+use std.common.processing.backend_provider_admission.{
+    BackendProviderDescriptor, backend_provider_capability_names,
+    tile_op_capability_names, tile_dtype_capability_names,
+    tile_layout_capability_names, tile_route_capability_names,
+    tile_hw_capability_names, tile_capability_names,
+    all_backend_provider_capability_names, is_tile_capability,
+    is_known_backend_provider_capability, admit_backend_provider_abi
+}
+use std.spec.step
+
+val HOST = "x86_64-unknown-linux-gnu"
+
+fn _d(caps: [text]) -> BackendProviderDescriptor:
+    BackendProviderDescriptor(group: "tile", abi_version: 1, host_triple: HOST, capabilities: caps)
+
+describe "lib backend provider admission":
+    it "admits a covered capability set":
+        expect(admit_backend_provider_abi(_d(["object_emit", "optimization"]), 1, HOST, ["object_emit"])).to_equal("")
+
+    it "refuses an unsupported capability with missing-capability":
+        expect(admit_backend_provider_abi(_d(["object_emit"]), 1, HOST, ["optimization"])).to_equal("SPL-PROVIDER-ABI-001: backend-admission: missing-capability: tile: optimization")
+
+    it "refuses a name outside the vocabulary":
+        expect(admit_backend_provider_abi(_d(["object_emit"]), 1, HOST, ["tile.op.unknown_op"]).contains("unknown-capability")).to_equal(true)
+        expect(admit_backend_provider_abi(_d(["object_emit", "bogus_cap"]), 1, HOST, ["object_emit"]).contains("unknown-capability")).to_equal(true)
+
+    it "refuses an ABI mismatch":
+        expect(admit_backend_provider_abi(_d(["object_emit"]), 2, HOST, ["object_emit"]).contains("abi-mismatch")).to_equal(true)
+
+    it "keeps the core vocabulary free of tile.* entries for a non-tile build":
+        step("Verify: no tile capability name is present in the core non-tile list")
+        var tile_entries = 0
+        for c in backend_provider_capability_names():
+            if c.starts_with("tile."):
+                tile_entries = tile_entries + 1
+        expect(tile_entries).to_equal(0)
+        expect(backend_provider_capability_names().len()).to_equal(6)
+
+    it "exposes tile capability namespaces (op, dtype, layout, route, hw)":
+        expect(tile_op_capability_names().contains("tile.op.gemm")).to_equal(true)
+        expect(tile_op_capability_names().contains("tile.op.reduce_row")).to_equal(true)
+        expect(tile_dtype_capability_names().contains("tile.dtype.f16f32")).to_equal(true)
+        expect(tile_layout_capability_names().contains("tile.layout.row_major")).to_equal(true)
+        expect(tile_route_capability_names().contains("tile.route.portable")).to_equal(true)
+        expect(tile_route_capability_names().contains("tile.route.cuda_tile_ir")).to_equal(true)
+        expect(tile_hw_capability_names().contains("tile.hw.sm121")).to_equal(true)
+        val all_tile = tile_capability_names()
+        expect(all_tile.len()).to_equal(
+            tile_op_capability_names().len() +
+            tile_dtype_capability_names().len() +
+            tile_layout_capability_names().len() +
+            tile_route_capability_names().len() +
+            tile_hw_capability_names().len()
+        )
+        expect(all_backend_provider_capability_names().len()).to_equal(6 + all_tile.len())
+        expect(is_tile_capability("tile.op.gemm")).to_equal(true)
+        expect(is_tile_capability("object_emit")).to_equal(false)
+        expect(is_known_backend_provider_capability("tile.hw.sm121")).to_equal(true)
+        expect(is_known_backend_provider_capability("tile.op.unknown_op")).to_equal(false)
+
+    it "admits and refuses STile tile capabilities explicitly":
+        val caps = [
+            "tile.op.gemm", "tile.dtype.f16f32", "tile.layout.row_major",
+            "tile.route.cuda_tile_ir", "tile.hw.sm121"
+        ]
+        expect(admit_backend_provider_abi(_d(caps), 1, HOST, ["tile.op.gemm", "tile.route.cuda_tile_ir", "tile.hw.sm121"])).to_equal("")
+        expect(admit_backend_provider_abi(_d(caps), 1, HOST, ["tile.op.reduce_row"])).to_equal("SPL-PROVIDER-ABI-001: backend-admission: missing-capability: tile: tile.op.reduce_row")

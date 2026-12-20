@@ -1,0 +1,260 @@
+# @req REQ-PSC-004
+"""
+## Purpose and audience
+Executable spec of the lockless collection-profile publication owner
+(`src/app/optimize/sprof_collection_publication.spl`). Readers are maintainers
+of `collection_run_publish` and anyone appending measured container load from
+several capture owners into one `.sprof` profile.
+## Operator workflow
+Run: bin/simple test test/01_unit/app/optimize/sprof_collection_publication_spec.spl
+Scenarios drive real AdaptiveTextSet captures through prepare / stage / commit
+in explicit interleavings under a fresh temp directory and delete it after.
+## Compatibility and limitations
+Interleavings are sequential steps in one process: the no-replace publish is
+the commit point, so the order of commits, not threads, decides the outcome.
+## Verification guidance and troubleshooting
+The reproducer scenario is the lost update the old read-merge-replace path
+allowed (two owners appending against the same base). A failure in a prevention
+scenario names which guarantee broke: preserved bytes, invisible partial
+publication, cohort deduplication, fail-closed head, or helping materialization.
+"""
+
+use std.spec.*
+use app.optimize.sprof_collection_profile.{
+    sprof_serialize_collection_profile, sprof_load_collection_profile_text,
+    sprof_collection_record_from_set, sprof_write_collection_profile_file
+}
+use app.optimize.sprof_collection_publication.{
+    sprof_publication_prepare, sprof_publication_stage, sprof_publication_commit_staged,
+    sprof_publication_commit, sprof_publication_publish, sprof_publication_read_head,
+    sprof_publication_materialize, sprof_publication_generation_path,
+    sprof_publication_new_cohort
+}
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveTextSet, AdaptiveSetProfile}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_exists, file_hash_sha256, file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
+use std.io.{time_now_unix_micros}
+use std.env.platform.{get_temp_dir}
+
+val MODULE = "module-hash"
+val WORKLOAD = "publish-workload"
+val TARGET = "x86_64-v3"
+val SITE = "ast://module/publish#stable"
+
+fn _pub_root(tag: text) -> text:
+    val root = get_temp_dir() + "/simple_sprof_publication_{tag}_{time_now_unix_micros()}"
+    dir_create(root, true)
+    root
+
+# One capture owner: its own measured AdaptiveTextSet at the shared site.
+fn _pub_capture(inserts: i64, probes: i64) -> AdaptiveTextSet:
+    val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 4, allow_hash: true)
+    var set = AdaptiveTextSet.with_site_and_target(policy, SITE, TARGET)
+    for i in 0..inserts:
+        set.insert("k{i}")
+    for i in 0..probes:
+        set.contains("k{i}")
+    set
+
+fn _pub_body(set: AdaptiveTextSet) -> text:
+    sprof_serialize_collection_profile(MODULE, WORKLOAD, [], [sprof_collection_record_from_set(set)])
+
+fn _pub_samples(body: text) -> i64:
+    val loaded = sprof_load_collection_profile_text(body, MODULE, WORKLOAD)
+    if loaded.status != "loaded":
+        return -1
+    loaded.samples.len()
+
+describe "collection profile publication owner":
+    it "reproducer: two owners appending against one base both land":
+        step("Publish a base cohort, then let owners A and B prepare against that same head")
+        val root = _pub_root("race")
+        val path = root + "/profile.sprof"
+        val base = sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-base", _pub_body(_pub_capture(2, 1)), true, 4)
+        expect(base.status).to_equal("published")
+        val owner_a = _pub_capture(3, 3)
+        val owner_b = _pub_capture(9, 12)
+        val plan_a = sprof_publication_prepare(path, MODULE, WORKLOAD, "cohort-a", _pub_body(owner_a), true)
+        val plan_b = sprof_publication_prepare(path, MODULE, WORKLOAD, "cohort-b", _pub_body(owner_b), true)
+        expect(plan_a.generation).to_equal(2)  # oracle: both owners observed head generation 1
+        expect(plan_b.generation).to_equal(2)
+        step("B commits first; A's commit to the same generation must be refused, not replace B")
+        expect(sprof_publication_commit(plan_b).status).to_equal("published")
+        val a_observed = owner_a.observation()
+        expect(sprof_publication_commit(plan_a).status).to_equal("conflict")
+        expect(_pub_samples(sprof_publication_read_head(path).body)).to_equal(2)  # oracle: base + B; the lost race replaced nothing
+        step("A retries through the owner, which re-merges against B's generation")
+        val retried = sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-a", _pub_body(owner_a), true, 4)
+        expect(retried.status).to_equal("published")
+        expect(retried.generation).to_equal(3)
+        val head = sprof_publication_read_head(path)
+        expect(head.cohorts).to_equal(["cohort-base", "cohort-b", "cohort-a"])
+        expect(_pub_samples(head.body)).to_equal(3)  # oracle: one sample per cohort, none lost or doubled
+        expect(file_read(path)).to_equal(head.body)
+        step("Capture ownership stayed isolated: publishing B did not touch A's counters")
+        expect(owner_a.observation().lookups).to_equal(a_observed.lookups)
+        expect(owner_a.observation().size).to_equal(3)
+        expect(owner_b.observation().size).to_equal(9)
+        dir_remove_all(root)
+
+    it "rejected appends preserve the previous bytes and publish no generation":
+        step("Publish one valid cohort and fingerprint the profile and its generation")
+        val root = _pub_root("reject")
+        val path = root + "/profile.sprof"
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-ok", _pub_body(_pub_capture(2, 2)), true, 4).status).to_equal("published")
+        val before = file_hash_sha256(path) ?? ""
+        val gen_before = file_hash_sha256(sprof_publication_generation_path(path, 1)) ?? ""
+        expect(before == "").to_be(false)
+        step("Offer corrupt, duplicate-sample, wrong-workload and malformed-cohort captures")
+        val record = "collection;sample=0;site={SITE};target={TARGET};samples=1;size_p95=1;lookup_p95=2;hits_p95=1;misses_p95=1"
+        val header = "header;schema=sprof-v2;module={MODULE};workload={WORKLOAD}"
+        val duplicate = "{header}\n{record}\n{record}"
+        val corrupt = "{header}\ncollection;sample=0;site={SITE};target={TARGET};samples=1;size_p95="
+        val wrong_workload = sprof_serialize_collection_profile(MODULE, "other-workload", [], [sprof_collection_record_from_set(_pub_capture(1, 1))])
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-dup", duplicate, true, 4).status).to_equal("refused")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-cut", corrupt, true, 4).status).to_equal("refused")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-wl", wrong_workload, true, 4).status).to_equal("refused")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "bad;cohort", _pub_body(_pub_capture(1, 1)), true, 4).status).to_equal("refused")
+        expect(file_hash_sha256(path) ?? "").to_equal(before)
+        expect(file_hash_sha256(sprof_publication_generation_path(path, 1)) ?? "").to_equal(gen_before)
+        expect(file_exists(sprof_publication_generation_path(path, 2))).to_be(false)
+        dir_remove_all(root)
+
+    it "an interrupted publication is never visible and a stale stage cannot replace newer work":
+        step("Owner A prepares and stages its generation, then stops before the commit point")
+        val root = _pub_root("interrupt")
+        val path = root + "/profile.sprof"
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-base", _pub_body(_pub_capture(2, 1)), true, 4).status).to_equal("published")
+        val before = file_hash_sha256(path) ?? ""
+        val plan_a = sprof_publication_prepare(path, MODULE, WORKLOAD, "cohort-a", _pub_body(_pub_capture(4, 4)), true)
+        val staged = sprof_publication_stage(plan_a)
+        expect(staged == "").to_be(false)
+        expect(file_exists(staged)).to_be(true)
+        expect(sprof_publication_read_head(path).generation).to_equal(1)  # oracle: the staged file is not a generation
+        expect(file_hash_sha256(path) ?? "").to_equal(before)
+        step("Owner B publishes meanwhile; then A's stale stage reaches the commit point")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-b", _pub_body(_pub_capture(5, 5)), true, 4).status).to_equal("published")
+        val after_b = sprof_publication_read_head(path)
+        expect(sprof_publication_commit_staged(plan_a, staged).status).to_equal("conflict")
+        expect(file_exists(staged)).to_be(false)
+        expect(sprof_publication_read_head(path).cohorts).to_equal(after_b.cohorts)
+        step("Recovery is a retry of the same cohort through the owner")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-a", _pub_body(_pub_capture(4, 4)), true, 4).status).to_equal("published")
+        expect(_pub_samples(file_read(path))).to_equal(3)  # oracle: base, B and A exactly once each
+        dir_remove_all(root)
+
+    it "retrying a cohort that already landed publishes nothing new":
+        step("Publish one cohort, then repeat the identical publication")
+        val root = _pub_root("dedup")
+        val path = root + "/profile.sprof"
+        val body = _pub_body(_pub_capture(3, 2))
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-x", body, true, 4).status).to_equal("published")
+        val bytes = file_hash_sha256(path) ?? ""
+        val again = sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-x", body, true, 4)
+        expect(again.status).to_equal("already_published")
+        expect(again.generation).to_equal(1)
+        expect(file_exists(sprof_publication_generation_path(path, 2))).to_be(false)
+        expect(file_hash_sha256(path) ?? "").to_equal(bytes)
+        step("A distinct cohort with identical measurements is a second, distinct sample")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-y", body, true, 4).status).to_equal("published")
+        expect(_pub_samples(file_read(path))).to_equal(2)
+        expect(sprof_publication_new_cohort() == sprof_publication_new_cohort()).to_be(false)
+        dir_remove_all(root)
+
+    it "refuses a head whose envelope or digest does not verify":
+        step("Truncate the newest generation as an external corruption would")
+        val root = _pub_root("corrupt")
+        val path = root + "/profile.sprof"
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(2, 2)), true, 4).status).to_equal("published")
+        val profile_bytes = file_hash_sha256(path) ?? ""
+        val gen1 = sprof_publication_generation_path(path, 1)
+        val content = file_read(gen1)
+        expect(file_write(gen1, content.substring(0, content.byte_len() - 5))).to_be(true)
+        val head = sprof_publication_read_head(path)
+        expect(head.status).to_equal("invalid")
+        expect(head.reason).to_equal("digest_mismatch")
+        expect(file_write(gen1, "header;schema=sprof-v2;module=x;workload=y\n")).to_be(true)
+        expect(sprof_publication_read_head(path).reason).to_equal("envelope_invalid")
+        step("Neither append nor materialization may build on it")
+        val refused = sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(1, 1)), true, 4)
+        expect(refused.status).to_equal("refused")
+        expect(refused.reason).to_equal("head_envelope_invalid")
+        expect(sprof_publication_materialize(path, 1)).to_equal(-1)
+        expect(file_hash_sha256(path) ?? "").to_equal(profile_bytes)
+        dir_remove_all(root)
+
+    it "a late writer of an older generation is corrected by helping":
+        step("Publish two generations, then put generation 1's body back into the profile")
+        val root = _pub_root("help")
+        val path = root + "/profile.sprof"
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(2, 2)), true, 4).status).to_equal("published")
+        val first = file_read(path)
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(6, 6)), true, 4).status).to_equal("published")
+        val second = file_read(path)
+        expect(file_write(path, first)).to_be(true)
+        step("The slow publisher of generation 1 finishes its materialization loop")
+        expect(sprof_publication_materialize(path, 1)).to_equal(2)
+        expect(file_read(path)).to_equal(second)
+        dir_remove_all(root)
+
+    it "refuses to append over a profile edited or deleted outside the owner":
+        step("Start from a plain profile, publish once, then corrupt the consumer profile file by hand")
+        val root = _pub_root("diverged")
+        val path = root + "/profile.sprof"
+        expect(sprof_write_collection_profile_file(path, MODULE, WORKLOAD, [], [sprof_collection_record_from_set(_pub_capture(2, 1))])).to_be(true)
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(2, 2)), true, 4).status).to_equal("published")
+        val corrupt = "header;schema=sprof-v2;module={MODULE};workload={WORKLOAD}\ncollection;sample=0;site=invalid"
+        expect(file_write(path, corrupt)).to_be(true)
+        val refused = sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(1, 1)), true, 4)
+        expect(refused.status).to_equal("refused")
+        expect(refused.reason).to_equal("profile_diverged")
+        expect(file_read(path)).to_equal(corrupt)
+        expect(file_exists(sprof_publication_generation_path(path, 2))).to_be(false)
+        step("A deleted profile is refused too instead of resurrecting old cohorts")
+        expect(file_delete(path)).to_be(true)
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(1, 1)), true, 4).reason).to_equal("profile_missing")
+        expect(file_exists(path)).to_be(false)
+        step("Replace mode is an explicit reset and still publishes")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-3", _pub_body(_pub_capture(1, 1)), false, 4).status).to_equal("published")
+        expect(_pub_samples(file_read(path))).to_equal(1)
+        dir_remove_all(root)
+
+    it "reproducer: a crash between the first commit and materialization does not wedge appends":
+        step("Empty base: commit g1 and stop before materializing, so no profile file exists")
+        val root = _pub_root("window")
+        val empty_path = root + "/empty.sprof"
+        val first = sprof_publication_prepare(empty_path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(2, 2)), true)
+        expect(sprof_publication_commit(first).status).to_equal("published")
+        expect(file_exists(empty_path)).to_be(false)
+        val next = sprof_publication_publish(empty_path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(3, 3)), true, 4)
+        expect(next.status).to_equal("published")
+        expect(next.reason).to_equal("")
+        expect(_pub_samples(file_read(empty_path))).to_equal(2)  # oracle: g1's cohort plus the new one
+        step("Legacy base: commit g1 over a plain profile and stop, leaving the plain bytes in place")
+        val legacy_path = root + "/legacy.sprof"
+        expect(sprof_write_collection_profile_file(legacy_path, MODULE, WORKLOAD, [], [sprof_collection_record_from_set(_pub_capture(1, 1))])).to_be(true)
+        val legacy_bytes = file_hash_sha256(legacy_path) ?? ""
+        val over_legacy = sprof_publication_prepare(legacy_path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(2, 2)), true)
+        expect(sprof_publication_commit(over_legacy).status).to_equal("published")
+        expect(file_hash_sha256(legacy_path) ?? "").to_equal(legacy_bytes)
+        expect(sprof_publication_publish(legacy_path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(3, 3)), true, 4).status).to_equal("published")
+        expect(_pub_samples(file_read(legacy_path))).to_equal(3)  # oracle: plain sample, g1's cohort, the new cohort
+        step("An external edit after the window is still refused")
+        expect(file_write(legacy_path, "edited")).to_be(true)
+        expect(sprof_publication_publish(legacy_path, MODULE, WORKLOAD, "cohort-3", _pub_body(_pub_capture(1, 1)), true, 4).reason).to_equal("profile_diverged")
+        expect(file_read(legacy_path)).to_equal("edited")
+        dir_remove_all(root)
+
+    it "appends onto a plain profile written before the chain existed":
+        step("Write a profile with the plain writer, then append one cohort")
+        val root = _pub_root("legacy")
+        val path = root + "/profile.sprof"
+        expect(sprof_write_collection_profile_file(path, MODULE, WORKLOAD, [], [sprof_collection_record_from_set(_pub_capture(2, 2))])).to_be(true)
+        expect(sprof_publication_read_head(path).status).to_equal("legacy")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(3, 3)), true, 4).status).to_equal("published")
+        expect(_pub_samples(file_read(path))).to_equal(2)  # oracle: the plain profile's sample plus the appended cohort
+        step("Replace mode publishes only the new capture")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(1, 1)), false, 4).status).to_equal("published")
+        expect(_pub_samples(file_read(path))).to_equal(1)
+        expect(sprof_publication_read_head(path).cohorts).to_equal(["cohort-2"])
+        dir_remove_all(root)

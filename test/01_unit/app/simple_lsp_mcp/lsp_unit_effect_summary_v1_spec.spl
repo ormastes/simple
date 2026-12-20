@@ -1,0 +1,152 @@
+# Unit & Effect Hover Summaries V1 Spec (Stronger Types P6)
+#
+# Verifies pure-Simple extraction of unified `unit` declarations (basic,
+# suffixed, constrained `where`/`in`, derived), function/method effect
+# classification (`pure`, `io`, `async`, `unsafe`, `ffi`, fail-closed `unknown`),
+# deterministic SDN export, and `lsp_query_inproc` hover enrichment.
+
+use std.spec.*
+use app.simple_lsp_mcp.lsp_unit_effect_summary_v1.{
+    lsp_unit_effect_hover_lines,
+    lsp_unit_effect_sdn
+}
+use app.simple_lsp_mcp.lsp_query_inproc.{lsp_query_inproc_dispatch_v1}
+
+val SAMPLE_FIXTURE: text = "test/fixtures/lsp_query_session/sample_module.spl"
+
+val SAMPLE_UNITS_SOURCE: text = "unit ByteSize: i64\n" +
+    "pub unit Port: u16 as pt where 1 <= self <= 65535 # TCP port\n" +
+    "unit Percent: i64 in 0..=100\n" +
+    "unit Speed = Meter / Second\n" +
+    "\n" +
+    "fn check_port(p: Port) -> bool:\n" +
+    "    true\n"
+
+val SAMPLE_EFFECTS_SOURCE: text = "@pure\n" +
+    "fn add_pure(a: i64, b: i64) -> i64:\n" +
+    "    a + b\n" +
+    "\n" +
+    "fn write_log(msg: text):\n" +
+    "    print(msg)\n" +
+    "\n" +
+    "fn call_io_helper(msg: text):\n" +
+    "    write_log(msg)\n" +
+    "\n" +
+    "async fn fetch_count(x: i64) -> i64:\n" +
+    "    await compute_step(x)\n" +
+    "\n" +
+    "@unsafe(reason: \"raw pointer access\")\n" +
+    "fn raw_peek() -> i64:\n" +
+    "    unsafe:\n" +
+    "        42\n" +
+    "\n" +
+    "extern fn rt_clock_now() -> i64\n" +
+    "\n" +
+    "fn apply_callback(cb: fn(i64) -> i64, x: i64) -> i64:\n" +
+    "    cb(x)\n" +
+    "\n" +
+    "fn call_unresolved(x: i64) -> i64:\n" +
+    "    external_mystery_fn(x)\n" +
+    "\n" +
+    "fn call_dynamic_method(handler: Handler, x: i64) -> i64:\n" +
+    "    handler.dispatch(x)\n"
+
+describe "LSP unit and effect hover summaries v1":
+    it "extracts basic, suffixed, constrained, and derived unit declarations":
+        val byte_lines = lsp_unit_effect_hover_lines(SAMPLE_UNITS_SOURCE, 1, "ByteSize")
+        expect(byte_lines.len()).to_equal(1)
+        expect(byte_lines[0]).to_equal("Unit: ByteSize (i64)")
+
+        val port_lines = lsp_unit_effect_hover_lines(SAMPLE_UNITS_SOURCE, 2, "Port")
+        expect(port_lines.len()).to_equal(3)
+        expect(port_lines[0]).to_equal("Unit: Port (u16)")
+        expect(port_lines[1]).to_equal("Unit Suffix: pt")
+        expect(port_lines[2]).to_equal("Unit Constraint: where 1 <= self <= 65535")
+
+        val pct_lines = lsp_unit_effect_hover_lines(SAMPLE_UNITS_SOURCE, 3, "Percent")
+        expect(pct_lines.len()).to_equal(2)
+        expect(pct_lines[0]).to_equal("Unit: Percent (i64)")
+        expect(pct_lines[1]).to_equal("Unit Constraint: in 0..=100")
+
+        val speed_lines = lsp_unit_effect_hover_lines(SAMPLE_UNITS_SOURCE, 4, "Speed")
+        expect(speed_lines.len()).to_equal(1)
+        expect(speed_lines[0]).to_equal("Unit: Speed = Meter / Second")
+
+        # Hovering at a use site resolves the declared unit in the file.
+        val use_lines = lsp_unit_effect_hover_lines(SAMPLE_UNITS_SOURCE, 6, "Port")
+        expect(use_lines.len()).to_equal(3)
+        expect(use_lines[2]).to_equal("Unit Constraint: where 1 <= self <= 65535")
+
+    it "classifies pure, io, async, unsafe, ffi, and fail-closed unknown effects":
+        val pure_lines = lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 2, "add_pure")
+        expect(pure_lines.len()).to_equal(1)
+        expect(pure_lines[0]).to_equal("Effect: pure")
+
+        val io_lines = lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 5, "write_log")
+        expect(io_lines.len()).to_equal(1)
+        expect(io_lines[0]).to_equal("Effect: io")
+
+        val trans_io_lines = lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 8, "call_io_helper")
+        expect(trans_io_lines.len()).to_equal(1)
+        expect(trans_io_lines[0]).to_equal("Effect: io")
+
+        val async_lines = lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 11, "fetch_count")
+        expect(async_lines.len()).to_equal(1)
+        expect(async_lines[0]).to_equal("Effect: async")
+
+        val unsafe_lines = lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 15, "raw_peek")
+        expect(unsafe_lines.len()).to_equal(1)
+        expect(unsafe_lines[0]).to_equal("Effect: unsafe")
+
+        val ffi_lines = lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 19, "rt_clock_now")
+        expect(ffi_lines.len()).to_equal(1)
+        expect(ffi_lines[0]).to_equal("Effect: ffi")
+
+        val cb_lines = lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 21, "apply_callback")
+        expect(cb_lines.len()).to_equal(1)
+        expect(cb_lines[0]).to_equal("Effect: unknown")
+
+        val unres_lines = lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 24, "call_unresolved")
+        expect(unres_lines.len()).to_equal(1)
+        expect(unres_lines[0]).to_equal("Effect: unknown")
+
+        val dyn_lines = lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 27, "call_dynamic_method")
+        expect(dyn_lines.len()).to_equal(1)
+        expect(dyn_lines[0]).to_equal("Effect: unknown")
+
+    it "returns empty hover lines for unrelated or missing symbols":
+        expect(lsp_unit_effect_hover_lines(SAMPLE_UNITS_SOURCE, 1, "UnrelatedSymbol").len()).to_equal(0)
+        expect(lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 2, "missing_fn").len()).to_equal(0)
+        expect(lsp_unit_effect_hover_lines("", 1, "add_pure").len()).to_equal(0)
+        expect(lsp_unit_effect_hover_lines(SAMPLE_EFFECTS_SOURCE, 2, "").len()).to_equal(0)
+
+    it "exports a deterministic SDN summary report":
+        val combined = SAMPLE_UNITS_SOURCE + "\n" + SAMPLE_EFFECTS_SOURCE
+        val sdn1 = lsp_unit_effect_sdn(combined)
+        val sdn2 = lsp_unit_effect_sdn(combined)
+        expect(sdn1).to_equal(sdn2)
+        expect(sdn1).to_contain("unit_effect_summary_v1:")
+        expect(sdn1).to_contain("unit_count: 4")
+        expect(sdn1).to_contain("Port:")
+        expect(sdn1).to_contain("constraint: \"where 1 <= self <= 65535\"")
+        expect(sdn1).to_contain("add_pure:")
+        expect(sdn1).to_contain("effects: \"pure\"")
+        expect(sdn1).to_contain("effects: \"io\"")
+        expect(sdn1).to_contain("effects: \"async\"")
+        expect(sdn1).to_contain("effects: \"unsafe\"")
+        expect(sdn1).to_contain("effects: \"ffi\"")
+        expect(sdn1).to_contain("effects: \"unknown\"")
+
+    it "enriches in-process hover for functions and leaves structs untouched":
+        val fn_hover = lsp_query_inproc_dispatch_v1("hover", SAMPLE_FIXTURE, 9, 4)
+        expect(fn_hover.handled).to_be(true)
+        expect(fn_hover.code).to_equal(0)
+        expect(fn_hover.text).to_contain("Symbol: sample_helper")
+        expect(fn_hover.text).to_contain("Effect: pure")
+
+        val struct_hover = lsp_query_inproc_dispatch_v1("hover", SAMPLE_FIXTURE, 5, 8)
+        expect(struct_hover.handled).to_be(true)
+        expect(struct_hover.code).to_equal(0)
+        expect(struct_hover.text).to_contain("Symbol: SampleRecord")
+        expect(struct_hover.text.contains("Effect:")).to_equal(false)
+        expect(struct_hover.text.contains("Unit:")).to_equal(false)

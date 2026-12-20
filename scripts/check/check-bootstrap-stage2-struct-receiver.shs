@@ -1,0 +1,237 @@
+#!/bin/sh
+# Fail-fast capability probe for a freshly built bootstrap-stage compiler.
+set -eu
+
+if [ "$#" -lt 2 ] || [ "$#" -gt 4 ]; then
+    echo "usage: $0 <stage2-compiler> <runtime-archive-or-directory> [target] [backend]" >&2
+    exit 2
+fi
+
+stage2_compiler=$1
+stage2_runtime=$2
+stage2_target=${3:-x86_64-unknown-linux-gnu}
+stage2_backend=${4:-cranelift}
+
+[ -x "$stage2_compiler" ] || {
+    echo "error: stage2 compiler is not executable: $stage2_compiler" >&2
+    exit 2
+}
+[ -e "$stage2_runtime" ] || {
+    echo "error: stage2 runtime is missing: $stage2_runtime" >&2
+    exit 2
+}
+if [ -d "$stage2_runtime" ]; then
+    stage2_runtime_dir=$stage2_runtime
+else
+    stage2_runtime_dir=$(dirname -- "$stage2_runtime")
+fi
+
+# Concurrency stress of the receiver probe (regression for the 2026-12-13
+# struct_prescan spin, doc/08_tracking/bug/stage2_struct_receiver_probe_intermittent_spin_2026-12-13.md).
+# A Stage 2 whose parser teardown freed the live custom-primitive registry read
+# a stale array length in mir_setup:struct_prescan; one probe usually passed,
+# several at once mostly spun. STAGE2_RECEIVER_STRESS_COPIES=<n> (n > 1) runs
+# n receiver-only probes at a time for STAGE2_RECEIVER_STRESS_ROUNDS rounds
+# (default 3), each bounded by STAGE2_RECEIVER_STRESS_TIMEOUT_SECONDS (default
+# 120; a healthy probe takes 5-30 s), and fails when any copy fails. Every copy
+# gets a fresh SIMPLE_CACHE_SCOPE: with a warm frontend cache the stale slot was
+# not reused and the pre-fix compiler passed 12 of 12 (cold scopes: 3 of 12).
+stage2_stress_copies=${STAGE2_RECEIVER_STRESS_COPIES:-0}
+if [ "$stage2_stress_copies" -gt 1 ]; then
+    stage2_stress_rounds=${STAGE2_RECEIVER_STRESS_ROUNDS:-3}
+    stage2_stress_timeout=${STAGE2_RECEIVER_STRESS_TIMEOUT_SECONDS:-120}
+    stage2_stress_total=0
+    stage2_stress_failed=0
+    stage2_stress_round=0
+    while [ "$stage2_stress_round" -lt "$stage2_stress_rounds" ]; do
+        stage2_stress_pids=''
+        stage2_stress_copy=0
+        while [ "$stage2_stress_copy" -lt "$stage2_stress_copies" ]; do
+            env STAGE2_RECEIVER_STRESS_COPIES=0 STAGE2_RECEIVER_PROBE_ONLY=1 \
+                SIMPLE_CACHE_SCOPE="stage2-receiver-stress-$$-$stage2_stress_round-$stage2_stress_copy" \
+                STAGE2_RECEIVER_PROBE_TIMEOUT_SECONDS="$stage2_stress_timeout" \
+                sh "$0" "$@" >/dev/null &
+            stage2_stress_pids="$stage2_stress_pids $!"
+            stage2_stress_copy=$((stage2_stress_copy + 1))
+        done
+        for stage2_stress_pid in $stage2_stress_pids; do
+            stage2_stress_total=$((stage2_stress_total + 1))
+            wait "$stage2_stress_pid" || stage2_stress_failed=$((stage2_stress_failed + 1))
+        done
+        stage2_stress_round=$((stage2_stress_round + 1))
+    done
+    # The per-copy scopes are throwaway; drop the frontend caches they left.
+    rm -rf "build/bootstrap/native_cache/stage2-receiver-stress-$$-"[0-9]*
+    if [ "$stage2_stress_failed" -ne 0 ]; then
+        echo "bootstrap_stage2_struct_receiver_stress=FAIL failed=$stage2_stress_failed of $stage2_stress_total probe(s)" >&2
+        exit 1
+    fi
+    echo "bootstrap_stage2_struct_receiver_stress=PASS $stage2_stress_total probe(s), $stage2_stress_copies at a time"
+    exit 0
+fi
+
+stage2_probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/simple-stage2-receiver.XXXXXX")
+# Preserve failed probes for diagnosis; successful probes may be retained explicitly.
+trap 'stage2_cleanup_status=$?; if [ "$stage2_cleanup_status" -ne 0 ] || [ "${STAGE2_RECEIVER_KEEP_PROBE_DIR:-0}" = 1 ]; then printf "stage2_receiver_probe_dir=%s\n" "$stage2_probe_dir" >&2; else rm -rf "$stage2_probe_dir"; fi; exit "$stage2_cleanup_status"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+stage2_probe_suffix=''
+case "$stage2_target" in
+    *windows*) stage2_probe_suffix=.exe ;;
+esac
+stage2_probe_bin="$stage2_probe_dir/bootstrap-struct-receiver-guard$stage2_probe_suffix"
+# Both admission probes must reject unresolved-symbol stubs on every target.
+# A macOS fixture printed the expected output after linking seven generated
+# stubs when this gate cleared the caller's strict flag outside windows-msvc.
+# Correct stdout alone does not prove a complete receiver/runtime capability.
+# Derive the Windows ABI/linker flavor from the REQUESTED target rather than
+# trusting the caller's ambient environment. Target::linker_flavor() (Rust)
+# and _is_mingw()/_is_mingw_env() (self-hosted Simple) both fall back to an
+# MSYSTEM heuristic when SIMPLE_WINDOWS_ABI/SIMPLE_LINKER_FLAVOR are unset --
+# MSYSTEM is always set under Git Bash/MSYS2, so an msvc-targeted invocation
+# of this script that does not itself export those two vars silently builds
+# GNU flavor: compile flags go GNU-style (clang-cl warns and ignores them)
+# and the link step pulls in windows-mingw-only libraries such as gcc_eh,
+# which do not exist for an MSVC/clang-cl link -- LNK1181 "cannot open input
+# file 'gcc_eh.lib'". This reproduced exactly by invoking this script
+# directly (as its own usage line invites) without pre-exporting
+# SIMPLE_WINDOWS_ABI/SIMPLE_LINKER_FLAVOR, even though the full bootstrap
+# caller (bootstrap-from-scratch.sh) already exports both ambiently. Setting
+# them here, keyed off $stage2_target, makes the probe self-sufficient
+# regardless of what the caller's shell happened to export. No effect on
+# non-Windows targets: both vars are exported empty, which every consumer
+# treats as "no override, auto-detect" (see target.rs linker_flavor() and
+# runtime_compiler.spl _is_mingw()).
+case "$stage2_target" in
+    *windows-msvc*) stage2_windows_abi=msvc; stage2_linker_flavor=msvc ;;
+    *windows-gnu*)  stage2_windows_abi=gnu;  stage2_linker_flavor=gnu ;;
+    *) stage2_windows_abi=; stage2_linker_flavor= ;;
+esac
+# Bounded: a Stage 2 that spins in this probe (2026-12-13, release 2f2aeb4b1b9:
+# >2 h at 99% CPU in MIR lowering) must fail the gate, not hold the build.
+stage2_receiver_timeout=${STAGE2_RECEIVER_PROBE_TIMEOUT_SECONDS:-600}
+stage2_receiver_timeout_bin=$(command -v timeout || command -v gtimeout) || {
+    echo "error: stage2 struct-receiver probe requires timeout or gtimeout" >&2
+    exit 2
+}
+if env SIMPLE_BOOTSTRAP=1 SIMPLE_NO_DEPRECATED_WARNINGS=1 \
+    SIMPLE_NO_STUB_FALLBACK=1 \
+    SIMPLE_WINDOWS_ABI="$stage2_windows_abi" \
+    SIMPLE_LINKER_FLAVOR="$stage2_linker_flavor" \
+    "$stage2_receiver_timeout_bin" -k 5s "${stage2_receiver_timeout}s" \
+    "$stage2_compiler" native-build \
+    --target "$stage2_target" \
+    --backend "$stage2_backend" \
+    --runtime-bundle core-c-bootstrap \
+    --source src/compiler --source src/app --source src/lib \
+    --entry-closure \
+    --threads 1 \
+    --cache-dir "$stage2_probe_dir/cache" \
+    --entry src/compiler/bootstrap_admission/bootstrap_struct_receiver_guard.spl \
+    --runtime-path "$stage2_runtime_dir" \
+    -o "$stage2_probe_bin"; then
+    :
+else
+    stage2_compile_status=$?
+    if [ "$stage2_compile_status" -eq 124 ] || [ "$stage2_compile_status" -eq 137 ]; then
+        echo "error: stage2 receiver probe compilation timed out after ${stage2_receiver_timeout}s (STAGE2_RECEIVER_PROBE_TIMEOUT_SECONDS)" >&2
+    else
+        echo "error: stage2 receiver compilation failed with status $stage2_compile_status" >&2
+    fi
+    exit "$stage2_compile_status"
+fi
+
+[ -x "$stage2_probe_bin" ] || {
+    echo "error: stage2 receiver probe produced no executable" >&2
+    exit 1
+}
+
+set +e
+stage2_probe_output=$("$stage2_probe_bin" 2>&1)
+stage2_probe_status=$?
+set -e
+[ "$stage2_probe_status" -eq 0 ] || {
+    echo "error: stage2 receiver probe failed with status $stage2_probe_status: $stage2_probe_output" >&2
+    exit 1
+}
+[ "$stage2_probe_output" = "bootstrap struct receiver guard" ] || {
+    echo "error: stage2 receiver probe returned unexpected output: $stage2_probe_output" >&2
+    exit 1
+}
+
+if [ "${STAGE2_RECEIVER_PROBE_ONLY:-0}" = 1 ]; then
+    echo "bootstrap_stage2_struct_receiver=PASS (probe only; route probe skipped)"
+    exit 0
+fi
+echo "bootstrap_stage2_struct_receiver=PASS"
+
+# Phase-2 admission must exercise the route that Phase 3 actually uses.  The
+# receiver probe above names its entry with `--entry`; bootstrap_main routes
+# that shape through rt_native_build, so it proves seed/delegate compatibility
+# but not the admitted compiler's pure-Simple in-process driver.
+stage2_route_bin="$stage2_probe_dir/bootstrap-stage3-route-guard$stage2_probe_suffix"
+stage2_route_log="$stage2_probe_dir/bootstrap-stage3-route-guard.log"
+stage2_route_fixture=src/compiler/bootstrap_admission/stage2_module_path_naming.spl
+stage2_route_timeout=${STAGE2_SELFHOST_ROUTE_TIMEOUT_SECONDS:-180}
+if command -v timeout >/dev/null 2>&1; then
+    stage2_route_timeout_bin=$(command -v timeout)
+elif command -v gtimeout >/dev/null 2>&1; then
+    stage2_route_timeout_bin=$(command -v gtimeout)
+else
+    echo "error: stage2 positional Stage-3 route requires timeout or gtimeout" >&2
+    exit 2
+fi
+
+# Canonical Stage 3 retains surfaces to preserve mandatory MC/DC.
+# Explicit streaming keeps its compiler rejection when MC/DC is enabled.
+set +e
+env SIMPLE_BINARY="$stage2_compiler" \
+    SIMPLE_BOOTSTRAP=1 \
+    SIMPLE_NO_DEPRECATED_WARNINGS=1 \
+    SIMPLE_STAGE3_STREAMING_SURFACES=0 \
+    SIMPLE_FRONTEND_CACHE=0 \
+    SIMPLE_NATIVE_ARENA_DECLS=1 \
+    SIMPLE_NO_STUB_FALLBACK=1 \
+    SIMPLE_BOOTSTRAP_STAGE3_REQUESTED_ROUTE=direct \
+    SIMPLE_BOOTSTRAP_STAGE3_FALLBACK_ROUTE=none \
+    SIMPLE_NATIVE_BUILD_TARGET="$stage2_target" \
+    SIMPLE_NATIVE_BUILD_THREADS=1 \
+    SIMPLE_NATIVE_BUILD_CACHE_DIR="$stage2_probe_dir/stage3-route-cache" \
+    SIMPLE_PACKAGE_INDEX_COLD_INIT=1 \
+    SIMPLE_RUNTIME_PATH="$stage2_runtime_dir" \
+    SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap \
+    SIMPLE_WINDOWS_ABI="$stage2_windows_abi" \
+    SIMPLE_LINKER_FLAVOR="$stage2_linker_flavor" \
+    "$stage2_route_timeout_bin" -k 5s "${stage2_route_timeout}s" \
+    "$stage2_compiler" native-build \
+    --target "$stage2_target" \
+    --backend "$stage2_backend" \
+    --runtime-bundle core-c-bootstrap \
+    --threads 1 \
+    --cache-dir "$stage2_probe_dir/stage3-route-cache" \
+    --mode dynload \
+    --runtime-path "$stage2_runtime_dir" \
+    -o "$stage2_route_bin" \
+    "$stage2_route_fixture" >"$stage2_route_log" 2>&1
+stage2_route_status=$?
+set -e
+
+[ "$stage2_route_status" -eq 0 ] || {
+    echo "error: stage2 failed the positional pure-Simple Stage-3 route (status $stage2_route_status)" >&2
+    tail -c 65536 "$stage2_route_log" >&2
+    exit 1
+}
+[ -x "$stage2_route_bin" ] || {
+    echo "error: stage2 positional Stage-3 route reported success without an executable" >&2
+    exit 1
+}
+stage2_route_output=$("$stage2_route_bin" 2>&1)
+stage2_route_expected=$(printf 'app.cli.native_build_main\ncompiler.driver.driver\napp.cli.main')
+[ "$stage2_route_output" = "$stage2_route_expected" ] || {
+    echo "error: stage2 positional Stage-3 route returned unexpected output: $stage2_route_output" >&2
+    exit 1
+}
+
+echo "bootstrap_stage2_positional_stage3_route=PASS"

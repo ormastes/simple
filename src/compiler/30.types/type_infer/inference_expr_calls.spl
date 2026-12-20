@@ -1,0 +1,472 @@
+# Expression Type Inference — Call Helpers
+#
+# Split from inference_expr.spl. Contains ordinary function-call and method-call
+# inference, including bidirectional argument checking and MethodCall transport
+# safeguards for nested value aggregates.
+
+use compiler.types.type_infer.inference_effects.*
+use compiler.types.type_infer.inference_expr.*
+use compiler.hir.hir.*
+use compiler.frontend.core.lexer.*
+use compiler.types.type_infer_types.*
+use compiler.types.type_infer_types.{HmInferContext, HmPendingBoundCall}
+use compiler.types.type_infer.generic_calls.*
+
+fn result_builtin_method_name(method_name: text) -> bool:
+    """True for the members of Result (and universal object methods) that need no impl."""
+    val members = ["is_ok", "is_err", "unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_err",
+        "expect_err", "ok", "err", "or", "map", "map_err", "and_then", "or_else", "flatten",
+        "to_string", "to_text", "clone", "eq", "ne", "hash", "cmp", "partial_cmp", "lt", "le",
+        "gt", "ge", "fmt", "type_name", "class_name"]
+    members.contains(method_name)
+
+impl HmInferContext:
+    # E-OPTION-ARG (bug seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08,
+    # gap 2 stage 1). A `T?` value passed straight to a non-optional parameter.
+    # The argument is checked in Check mode first, so a guarded local
+    # (`if not x.?: return`, `if x.?:`, `if val`, `is_none()` early return)
+    # is already narrowed to `T` and never reaches here; `??` and `.unwrap()`
+    # yield `T`. Classified only for argument shapes where an unguarded value
+    # is certain: an immutable local, or a call / method call result. A `var`
+    # local, a field or an index is never narrowed, so a guarded one would
+    # look unguarded; those keep the plain Mismatch. Only the TOP-LEVEL
+    # argument type is classified: `[text?]` into `[text]` stays a Mismatch.
+    me option_arg_shape_is_certain(arg_value: HirExpr) -> bool:
+        var sym_id = -1
+        match arg_value.kind:
+            case Var(symbol): sym_id = symbol.id
+            case NamedVar(symbol, _): sym_id = symbol.id
+            case Call(_, _, _): return true
+            case MethodCall(_, _, _, _): return true
+            case _: return false
+        not (self.mutable_symbols.contains_key(sym_id) and self.mutable_symbols[sym_id])
+
+    fn option_arg_callee_name(callee: HirExpr) -> text:
+        match callee.kind:
+            case NamedVar(_, name): name
+            case Var(symbol):
+                if self.symbol_names.contains_key(symbol.id): self.symbol_names[symbol.id] else: ""
+            case _: ""
+
+    fn option_arg_kind_tag(t: HirType) -> text:
+        match t.kind:
+            case Int(bits, signed):
+                val prefix = if signed: "i" else: "u"
+                "{prefix}{bits}"
+            case Float(bits): "f{bits}"
+            case HirTypeKind.Bool: "bool"
+            case HirTypeKind.Char: "char"
+            case Str: "text"
+            case Unit: "unit"
+            case Tuple(_): "tuple"
+            case Array(_, _): "array"
+            case Slice(_): "slice"
+            case Dict(_, _): "dict"
+            case Result(_, _): "result"
+            case Function(_, _, _): "fn"
+            case Named(sym, _): "named#{sym.id}"
+            case _: ""
+
+    me option_arg_message(found: HirType, declared: HirType, callee_name: text) -> text:
+        var found_name = self.nil_compare_type_name(found)
+        match found.kind:
+            case Optional(inner): found_name = self.nil_compare_type_name(self.resolve(inner)) + "?"
+            case _: pass
+        val where_ = if callee_name != "": " in call to `{callee_name}`" else: ""
+        val in_fn = if self.current_fn_name != "": " (in `{self.current_fn_name}`)" else: ""
+        "E-OPTION-ARG: optional value of type '{found_name}' passed to the non-optional parameter type '{self.nil_compare_type_name(declared)}'{where_}{in_fn} without a presence guard; guard it (`if val v = x`, `if not x.?: return`), supply a default with `??`, or declare the parameter optional"
+
+    fn is_optional_payload_arg(arg: HirExpr) -> bool:
+        match arg.kind:
+            case Var(sym): self.optional_payload_symbols.contains_key(sym.id)
+            case NamedVar(sym, _): self.optional_payload_symbols.contains_key(sym.id)
+            case _: false
+
+    me classify_option_arg_error(arg: HirExpr, err: TypeInferError, expected_param: HirType, callee_name: text) -> TypeInferError:
+        match err:
+            case TypeInferError.Mismatch(declared, found, span):
+                val f = self.resolve(found)
+                val d = self.resolve(declared)
+                val p = self.resolve(expected_param)
+                val found_is_optional = match f.kind:
+                    case Optional(_): true
+                    case _: false
+                val param_tag = self.option_arg_kind_tag(p)
+                # `d` is the declared side of the reported mismatch; it is the
+                # parameter type itself only for a top-level mismatch.
+                if found_is_optional and param_tag != "" and self.option_arg_kind_tag(d) == param_tag:
+                    val message = self.option_arg_message(f, p, callee_name)
+                    if self.is_optional_payload_arg(arg):
+                        match f.kind:
+                            case Optional(inner):
+                                if self.option_arg_kind_tag(inner) == param_tag:
+                                    return TypeInferError.Other("[enum payload] " + message, span)
+                            case _: pass
+                    return TypeInferError.Other(message, span)
+                err
+            case _: err
+
+    me tag_option_arg_scalar_errors(err_mark: i64, arg: HirExpr, callee_name: text):
+        """The scalar arm of _subsume_fallback reports `T?` into `i64`/`f64`/
+        `bool`/`char` itself and returns Ok. Mark the one reported on THIS
+        argument expression (same span) as E-OPTION-ARG; the same message at
+        a binding/field/assignment site is left at pass severity."""
+        val where_ = if callee_name != "": " in call to `{callee_name}`" else: ""
+        val in_fn = if self.current_fn_name != "": " (in `{self.current_fn_name}`)" else: ""
+        var k = err_mark
+        while k < self.errors.len():
+            match self.errors[k]:
+                case TypeInferError.Other(msg, sp):
+                    if msg.starts_with("optional value of type '") and sp.start == arg.span.start and sp.end == arg.span.end:
+                        if self.is_optional_payload_arg(arg):
+                            self.errors[k] = TypeInferError.Other("[enum payload] E-OPTION-ARG: " + msg + where_ + in_fn, sp)
+                            k = k + 1
+                            continue
+                        self.errors[k] = TypeInferError.Other("E-OPTION-ARG{where_}{in_fn}: " + msg, sp)
+                case _: pass
+            k = k + 1
+
+    fn named_argument_slot(callee: HirExpr, name: text, fallback: i64, arity: i64) -> i64:
+        # A function type alone has no parameter names. Only use a declaration
+        # when the callee resolves to that exact symbol in this module.
+        val id = match callee.kind:
+            case Var(sym): sym.id
+            case NamedVar(sym, _): sym.id
+            case _: return fallback
+        if val context = self.function_bound_context:
+            if context.signatures.has(id):
+                val names = context.signatures[id].argument_names
+                if names.len() != arity: return fallback
+                for slot in 0..names.len():
+                    if names[slot] == name: return slot
+        fallback
+
+    fn local_constructor(callee: HirExpr) -> HirStruct?:
+        val context = self.function_bound_context
+        if context.is_none(): return None
+        val constructors = context.unwrap().local_structs
+        match callee.kind:
+            case Var(symbol) | NamedVar(symbol, _):
+                if constructors.contains_key(symbol):
+                    val record: HirStruct = constructors[symbol]
+                    if record.type_params.len() == 0: return Some(record)
+            case _: ()
+        None
+
+    me infer_local_constructor(record: HirStruct, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
+        if type_args.len() > 0:
+            return Err(TypeInferError.Other("non-generic struct '{record.name}' does not accept type arguments", span))
+        val result = HirType(kind: HirTypeKind.Named(record.symbol, []), span: span)
+        # Match MIR construction: named arguments reserve fields before
+        # positional arguments fill the remaining fields in declaration order.
+        var named: Dict<text, bool> = {}
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if not arg.has_name: continue
+            if named.has(arg.name):
+                return Err(TypeInferError.Other("duplicate field '{arg.name}' in constructor '{record.name}'", arg.span))
+            named[arg.name] = true
+        var position = 0
+        var has_spread = false
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            var field_index = -1
+            if arg.has_name:
+                for index in 0..record.fields.len():
+                    if record.fields[index].name == arg.name:
+                        field_index = index
+                        break
+                if field_index < 0:
+                    return Err(TypeInferError.Other("unknown field '{arg.name}' in constructor '{record.name}'", arg.span))
+            else:
+                match arg.value.kind:
+                    case Range(start, end, _, _):
+                        if start.is_none() and end.is_some():
+                            if has_spread:
+                                return Err(TypeInferError.Other("multiple spread bases in constructor '{record.name}'", arg.span))
+                            self.check_expr(end.unwrap(), result)?
+                            has_spread = true
+                            continue
+                    case _: ()
+                while position < record.fields.len() and named.has(record.fields[position].name):
+                    position = position + 1
+                if position >= record.fields.len():
+                    return Err(TypeInferError.Other("too many positional fields in constructor '{record.name}'", arg.span))
+                field_index = position
+                position = position + 1
+            val field: HirField = record.fields[field_index]
+            self.check_expr(arg.value, field.type_)?
+        # Field defaults and omitted-slot initialization remain owned by
+        # constructor lowering. HM checks the explicit values and spread.
+        Ok(result)
+
+    me infer_function_call(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
+        if val record = self.local_constructor(callee):
+            return self.infer_local_constructor(record, args, type_args, span)
+        val direct_symbol = self.direct_function_symbol(callee)
+        match self._infer_expr_synth(callee, direct_symbol.?):
+            case Ok(synthesized_callee):
+                var callee_ty = synthesized_callee
+                var inferred_arguments: [HirType] = []
+                if val function_symbol = direct_symbol:
+                    match self.instantiate_declared_call(function_symbol, type_args, span):
+                        case Ok(instance):
+                            callee_ty = instance.0
+                            inferred_arguments = instance.1
+                        case Err(error): return Err(error)
+                val resolved_callee = self.resolve(callee_ty)
+                val callee_effects: [Effect] = match resolved_callee.kind:
+                    case HirTypeKind.Function(_, _, effects): effects
+                    case _: []
+                for eff in callee_effects:
+                    self.accumulate_effect(eff)
+
+                val expected_params: [HirType] = match resolved_callee.kind:
+                    case HirTypeKind.Function(params, _, _): params
+                    case _: []
+                val has_expected_params: bool = match resolved_callee.kind:
+                    case HirTypeKind.Function(_, _, _): true
+                    case _: false
+                val callee_name = self.option_arg_callee_name(callee)
+                var arg_types: [HirType] = []
+                var i = 0
+                for raw_arg in args:
+                    val arg: HirCallArg = raw_arg
+                    val arg_result = if has_expected_params and i < expected_params.len():
+                        val slot = if arg.has_name: self.named_argument_slot(callee, arg.name, i, expected_params.len()) else: i
+                        val expected_param: HirType = expected_params[slot]
+                        val classify_option_arg = self.option_arg_shape_is_certain(arg.value)
+                        val err_mark = self.errors.len()
+                        match self.check_expr(arg.value, expected_param):
+                            case Ok(_):
+                                if classify_option_arg:
+                                    self.tag_option_arg_scalar_errors(err_mark, arg.value, callee_name)
+                                # The function type unifies in declaration order.
+                                Ok(expected_params[i])
+                            case Err(e):
+                                if classify_option_arg:
+                                    Err(self.classify_option_arg_error(arg.value, e, expected_param, callee_name))
+                                else:
+                                    Err(e)
+                    else:
+                        self.synthesize_expr(arg.value)
+                    match arg_result:
+                        case Ok(ty): arg_types = arg_types.push(ty)
+                        case Err(e): return Err(e)
+                    i = i + 1
+
+                val ret_ty = self.fresh_var(span)
+                val expected_fn_ty = HirType(
+                    kind: HirTypeKind.Function(arg_types, ret_ty, []),
+                    span: span
+                )
+                match self.unify(callee_ty, expected_fn_ty):
+                    case Err(e): Err(e)
+                    case _:
+                        if val function_symbol = direct_symbol:
+                            self.pending_bound_calls = self.pending_bound_calls.push(HmPendingBoundCall(
+                                function: function_symbol, arguments: inferred_arguments,
+                                caller: self.current_function_symbol, span: span))
+                        Ok(self.resolve(ret_ty))
+            case Err(e): Err(e)
+
+    me infer_method_call(receiver: HirExpr, method: text, args: [HirCallArg], resolution: MethodResolution, span: Span) -> Result<HirType, TypeInferError>:
+        # HirExpr/HirCallArg are nested value aggregates. Stage-3 native
+        # recursion may materialize a fresh aggregate copy. Snapshot scalar
+        # resolution metadata, and retain only the args array's tagged owner
+        # handle across recursive calls. Do not bind a HirCallArg/HirExpr
+        # element across an inference boundary.
+        val method_name = method
+        val argument_count = args.len()
+        var resolved_method_id = -1
+        var has_resolved_method = false
+        val needs_trait_obligation = match resolution:
+            case InstanceMethod(_, method_id):
+                resolved_method_id = method_id.id
+                has_resolved_method = true
+                false
+            case TraitMethod(_, method_id):
+                resolved_method_id = method_id.id
+                has_resolved_method = true
+                true
+            case FreeFunction(func_id):
+                resolved_method_id = func_id.id
+                has_resolved_method = true
+                false
+            case StaticMethod(_, method_id):
+                resolved_method_id = method_id.id
+                has_resolved_method = true
+                false
+            case Unresolved: true
+            case BuiltinCollection(_): false
+        match self.synthesize_expr(receiver):
+            case Ok(receiver_ty):
+                # Option accessors on a receiver that can never be optional.
+                # Mirrors infer_option_pattern's scrutinee rule (same bug row):
+                # the flat runtime encoding makes this undecidable at run time.
+                val recv_resolved = self.resolve(receiver_ty)
+                val is_option_method_name = (method_name == "unwrap" or method_name == "unwrap_or" or method_name == "expect" or method_name == "is_some" or method_name == "is_none")
+                if is_option_method_name:
+                    val never_optional = match recv_resolved.kind:
+                        case Int(_, _) | Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit | Tuple(_) | Array(_, _) | Slice(_) | Dict(_, _) | Function(_, _, _): true
+                        case Result(_, _): method_name == "is_some" or method_name == "is_none"
+                        case Named(sym, _):
+                            val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                            val sym_kind = if self.symbol_kinds.contains_key(sym.id): self.symbol_kinds[sym.id] else: ""
+                            if sym_name == "Option":
+                                false
+                            elif sym_name == "Result":
+                                method_name == "is_some" or method_name == "is_none"
+                            elif sym_kind == "struct" or sym_kind == "class" or sym_kind == "enum":
+                                val is_external_type = (self.external_type_symbols.contains_key(sym.id) and self.external_type_symbols[sym.id])
+                                if has_resolved_method or is_external_type:
+                                    false
+                                else:
+                                    val owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                                    not self.has_declared_type_method(owner, sym_name, method_name)
+                            else:
+                                false
+                        case _: false
+                    if never_optional:
+                        return Err(TypeInferError.Other(
+                            "Option method '{method_name}' requires an optional receiver; found '{recv_resolved.kind}'",
+                            span))
+                if not has_resolved_method:
+                    var opt_inner_opt: HirType? = None
+                    var is_result_recv = false
+                    var result_ok_opt: HirType? = None
+                    match recv_resolved.kind:
+                        case Optional(inner):
+                            opt_inner_opt = Some(inner)
+                        case Named(sym, type_args):
+                            if self.symbol_names.contains_key(sym.id):
+                                val sym_name = self.symbol_names[sym.id]
+                                if sym_name == "Option" and type_args.len() == 1:
+                                    opt_inner_opt = Some(type_args[0])
+                                elif sym_name == "Result" and type_args.len() == 2:
+                                    is_result_recv = true
+                                    result_ok_opt = Some(type_args[0])
+                        case Result(ok, _):
+                            is_result_recv = true
+                            result_ok_opt = Some(ok)
+                        case _: ()
+                    if val opt_inner = opt_inner_opt:
+                        if method_name == "is_some" or method_name == "is_none":
+                            if argument_count != 0:
+                                return Err(TypeInferError.Other("Option method '{method_name}' expects 0 arguments, found {argument_count}", span))
+                            return Ok(HirType(kind: HirTypeKind.Bool, span: span))
+                        if method_name == "unwrap":
+                            if argument_count != 0:
+                                return Err(TypeInferError.Other("Option method 'unwrap' expects 0 arguments, found {argument_count}", span))
+                            return Ok(self.resolve(opt_inner))
+                        if method_name == "expect":
+                            if argument_count != 1:
+                                return Err(TypeInferError.Other("Option method 'expect' expects 1 argument, found {argument_count}", span))
+                            val str_ty = HirType(kind: HirTypeKind.Str, span: span)
+                            match self.check_expr(args[0].value, str_ty):
+                                case Err(e):
+                                    return Err(TypeInferError.Other("Option method 'expect' message argument type mismatch: {e.message()}", span))
+                                case _: ()
+                            return Ok(self.resolve(opt_inner))
+                        if method_name == "unwrap_or":
+                            if argument_count != 1:
+                                return Err(TypeInferError.Other("Option method 'unwrap_or' expects 1 argument, found {argument_count}", span))
+                            match self.check_expr(args[0].value, opt_inner):
+                                case Err(e):
+                                    return Err(TypeInferError.Other("Option method 'unwrap_or' default argument type mismatch: {e.message()}", span))
+                                case _: ()
+                            return Ok(self.resolve(opt_inner))
+                    if is_result_recv:
+                        val result_ok = result_ok_opt ?? self.fresh_var(span)
+                        # A method that is not a Result member and did not resolve to a
+                        # user impl/trait/free function is a type error, never a sentinel
+                        # (method_call_on_result_returns_garbage_sentinel_2026-09-06).
+                        if not result_builtin_method_name(method_name):
+                            return Err(TypeInferError.Other(
+                                "no method '{method_name}' on Result<..>; unwrap or match the Result first", span))
+                        if method_name == "is_ok" or method_name == "is_err":
+                            if argument_count != 0:
+                                return Err(TypeInferError.Other("Result method '{method_name}' expects 0 arguments, found {argument_count}", span))
+                            return Ok(HirType(kind: HirTypeKind.Bool, span: span))
+                        if method_name == "unwrap":
+                            if argument_count != 0:
+                                return Err(TypeInferError.Other("Result method 'unwrap' expects 0 arguments, found {argument_count}", span))
+                            return Ok(self.resolve(result_ok))
+                        if method_name == "expect":
+                            if argument_count != 1:
+                                return Err(TypeInferError.Other("Result method 'expect' expects 1 argument, found {argument_count}", span))
+                            val str_ty = HirType(kind: HirTypeKind.Str, span: span)
+                            match self.check_expr(args[0].value, str_ty):
+                                case Err(e):
+                                    return Err(TypeInferError.Other("Result method 'expect' message argument type mismatch: {e.message()}", span))
+                                case _: ()
+                            return Ok(self.resolve(result_ok))
+                        if method_name == "unwrap_or":
+                            if argument_count != 1:
+                                return Err(TypeInferError.Other("Result method 'unwrap_or' expects 1 argument, found {argument_count}", span))
+                            match self.check_expr(args[0].value, result_ok):
+                                case Err(e):
+                                    return Err(TypeInferError.Other("Result method 'unwrap_or' default argument type mismatch: {e.message()}", span))
+                                case _: ()
+                            return Ok(self.resolve(result_ok))
+                var argument_index = 0
+                while argument_index < argument_count:
+                    match self.synthesize_expr(args[argument_index].value):
+                        case Err(e): return Err(e)
+                        case _: pass
+                    argument_index = argument_index + 1
+
+                if needs_trait_obligation:
+                    self.generate_obligation_for_method_call(receiver_ty, method_name, span)
+                if has_resolved_method and resolved_method_id < 0:
+                    return Err(TypeInferError.Other("invalid resolved method id", span))
+                # `Dict<K, V>.get(k)` is `V?` (policy since 2026-11-03), as in
+                # the seed HIR (expr/mod.rs `get` arm), so returning it bare from
+                # `-> V` is a mismatch. The seed keeps a u64 value bare (its
+                # JIT cannot decode `u64?` yet); mirror that.
+                if method_name == "get" and argument_count == 1:
+                    match self.resolve(receiver_ty).kind:
+                        case Dict(_, value_ty):
+                            val bare_u64 = match self.resolve(value_ty).kind:
+                                case Int(bits, signed): bits == 64 and not signed
+                                case _: false
+                            if not bare_u64:
+                                return Ok(HirType(kind: HirTypeKind.Optional(value_ty), span: span))
+                        case _: pass
+                if not has_resolved_method:
+                    match recv_resolved.kind:
+                        case Named(sym, type_args):
+                            if type_args.len() == 0:
+                                val owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                                val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                                if owner != "" and sym_name != "":
+                                    val owner_key = "{owner}::{sym_name}::{method_name}"
+                                    if self._type_method_symbol_known_v1(owner_key):
+                                        resolved_method_id = self._type_method_symbol_at_v1(owner_key)
+                                        has_resolved_method = true
+                                if not has_resolved_method:
+                                    val is_ext = self.external_type_symbols.contains_key(sym.id) and self.external_type_symbols[sym.id]
+                                    if not is_ext:
+                                        val sym_key = "{sym.id}::{method_name}"
+                                        if self.declared_type_method_symbols.contains_key(sym_key):
+                                            resolved_method_id = self.declared_type_method_symbols[sym_key]
+                                            has_resolved_method = true
+                        case _: pass
+                if has_resolved_method:
+                    val method_key = resolved_method_id.to_text()
+                    if self.env.contains_key(method_key):
+                        val scheme: TypeScheme = self.env[method_key]
+                        if scheme.vars.len() == 0:
+                            match scheme.ty.kind:
+                                case Function(_, ret, _):
+                                    val resolved_ret = self.resolve(ret)
+                                    val is_opt_ret = match resolved_ret.kind:
+                                        case Optional(_): true
+                                        case Named(ret_sym, ret_args):
+                                            ret_args.len() == 1 and self.symbol_names.contains_key(ret_sym.id) and self.symbol_names[ret_sym.id] == "Option"
+                                        case _: false
+                                    if is_opt_ret:
+                                        return Ok(resolved_ret)
+                                case _: pass
+                Ok(self.fresh_var(span))
+            case Err(e): Err(e)

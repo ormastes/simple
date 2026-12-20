@@ -1,0 +1,259 @@
+"""
+# No-GC Sync Mutex Backend
+
+Synchronous mutex runtime-hook owner for no-GC library families.
+Async compatibility modules should import or re-export this backend instead of
+declaring duplicate lock hooks.
+"""
+
+# --- SFFI declarations ---
+@unsafe(reason: "raw runtime mutex allocation ABI; contract: returned handle is runtime-owned", capabilities: [ffi])
+extern fn rt_mutex_new<T>(initial: T) -> i64?
+@unsafe(reason: "raw runtime mutex lock ABI; contract: nil means stale or foreign handle", capabilities: [ffi])
+# The result is the PROTECTED VALUE as an already-tagged word, or nil for a
+# stale handle. Declared `-> i64?` (not `-> i64`) so the slot is carried as a
+# tagged optional word without double-boxing into `T?`, while remaining concrete
+# for non-generic gate callers (`mutex_lock_gate`, `mutex_lock_gate_handle`).
+# See doc/08_tracking/bug/mutex_lock_i64_return_double_boxes_protected_value_2026-11-12.md
+extern fn rt_mutex_lock(mutex: i64) -> i64?
+@unsafe(reason: "raw runtime mutex try-lock ABI; contract: nil means contended or invalid handle", capabilities: [ffi])
+extern fn rt_mutex_try_lock(mutex: i64) -> i64?
+@unsafe(reason: "raw runtime mutex unlock ABI; contract: one means released and zero means invalid handle", capabilities: [ffi])
+extern fn rt_mutex_unlock<T>(mutex: i64, new_value: T) -> i64
+
+# The runtime returns nil only when the mutex allocation itself fails.
+fn _mutex_handle(handle: i64?) -> Result<i64, text>:
+    if val h = handle:
+        return Ok(h)
+    Err("E-SFFI-MUTEX-001: rt_mutex_new returned no handle")
+
+# Allocation-failure boundary for the non-optional constructors: the module-global
+# gates cannot carry an Option, so an OOM here aborts at the FFI edge.
+fn _mutex_handle_or_abort(handle: i64?) -> i64:
+    match _mutex_handle(handle):
+        case Ok(h): h
+        case Err(msg): panic(msg)
+
+# --- Mutex ---
+# @tag:api
+#
+# Handle to a mutual exclusion lock protecting a value.
+# Only one thread can hold the lock at any time.
+
+pub class Mutex:
+    _handle: i64  # Runtime mutex handle (opaque)
+
+    # Runs `f` while holding the lock, then releases — the guard pattern.
+    #
+    # Locks, calls `f(current_value)`, stores `f`'s return as the new
+    # protected value, unlocks, and returns the new value. The lock is
+    # held only for the duration of `f`; use-after-unlock is impossible
+    # by construction (no lock token ever escapes).
+    #
+    # Chosen over a `defer`/`with`-based RAII guard because those are
+    # compiler-only features (skipped in interpreter mode; see bug #172:
+    # FlatAstBridge silently drops Defer statements) — this closure form
+    # behaves identically on both engines.
+    #
+    # Generic over `T`, NOT `Any`: an `Any`-typed closure parameter
+    # silently destroys the value passed through it (verified: calling
+    # a `fn(Any) -> Any` callback through an `Any`-typed higher-order
+    # parameter returns `nil` instead of the real value — see
+    # doc/08_tracking/bug/any_typed_closure_param_destroys_value_2026-07-28.md).
+    # `<T>` round-trips correctly; `Any` does not.
+    # @tag:api
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in with_lock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    pub fn with_lock<T>(f: fn(T) -> T) -> T:
+        val current: T? = unsafe(capabilities: [ffi]):
+            rt_mutex_lock(self._handle)
+        if current.is_none():
+            panic("E-SFFI-MUTEX-002: rt_mutex_lock failed on a stale or foreign handle")
+        val updated = f(current.unwrap())
+        unsafe(capabilities: [ffi]):
+            rt_mutex_unlock(self._handle, updated)
+        updated
+
+    # DEPRECATED: prefer with_lock(f) — manual lock() with no matching
+    # unlock() leaks the lock forever (no RAII guard exists). Kept for
+    # compatibility; removal is a later profile decision.
+    #
+    # Acquires lock and returns protected value (blocking).
+    # Blocks current thread until lock is available.
+    # Must call unlock() to release - no automatic unlock.
+    #
+    # OPTIONAL on purpose: rt_mutex_lock yields nil when the handle is not a
+    # live runtime mutex (stale/foreign handle). A silent default on a failed
+    # lock would hand the caller a fabricated "protected value" while holding
+    # nothing, so absence is surfaced instead of coalesced.
+    # @tag:api
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in lock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    pub fn lock<T>() -> T?:
+        unsafe(capabilities: [ffi]):
+            rt_mutex_lock(self._handle)
+
+    # Non-blocking lock attempt - returns nil if lock held (or the handle is
+    # not a live runtime mutex). Optional return: nil is the contended case,
+    # never a value.
+    # Returns protected value if lock acquired successfully.
+    # If successful, must call unlock() to release.
+    # @tag:api
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_lock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    pub fn try_lock<T>() -> T?:
+        unsafe(capabilities: [ffi]):
+            rt_mutex_try_lock(self._handle)
+
+    # DEPRECATED: prefer with_lock(f) — see lock().
+    # Releases lock and updates protected value atomically.
+    # new_value becomes the new protected value.
+    # After unlock, other threads can acquire the lock.
+    # @tag:api
+    # @allow(primitive_api) legacy deprecated mutex unlock ABI returning runtime status i64
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in unlock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    pub fn unlock<T>(new_value: T) -> i64:
+        unsafe(capabilities: [ffi]):
+            rt_mutex_unlock(self._handle, new_value)
+
+# --- API ---
+
+# Creates a new mutex protecting the given initial value.
+# Lock starts in unlocked state - first lock() succeeds immediately.
+# @tag:api
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_new", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_new<T>(initial: T) -> Mutex:
+    val handle = unsafe(capabilities: [ffi]):
+        rt_mutex_new(initial)
+    Mutex(_handle: _mutex_handle_or_abort(handle))
+
+# Free-function forms keep the Mutex value in an explicit argument. Use these
+# in pure-native paths until method-call lowering reliably preserves receivers.
+
+# Guard-pattern free function: locks, runs `f(current)`, stores the result as
+# the new protected value, unlocks, returns the new value. Preferred form.
+#
+# Calls `f(current)` DIRECTLY (no intermediate trampoline function) — mirrors
+# rwlock_with_read's shape below, which is the single-hop closure-call form
+# verified to round-trip values on both engines. A prior revision routed the
+# call through a `_mutex_apply(f, v) -> f(v)` trampoline "to keep the callback
+# invocation as the final expression of its own frame"; that EXTRA hop is what
+# actually hangs — a two-hop cross-module closure invocation while the real
+# native mutex lock is held reliably deadlocks the interpreter (single-hop
+# cross-module closure calls, and any-hop same-module closure calls, do not).
+# Minimal repro and full bisection:
+# doc/08_tracking/bug/cross_module_closure_call_hangs_under_held_native_lock_2026-07-28.md
+#
+# Generic over `T` — see with_lock above for why `Any` is rejected here.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_with_lock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_with_lock<T>(mutex: Mutex, f: fn(T) -> T) -> T:
+    val current: T? = unsafe(capabilities: [ffi]):
+        rt_mutex_lock(mutex._handle)
+    if current.is_none():
+        panic("E-SFFI-MUTEX-002: rt_mutex_lock failed on a stale or foreign handle")
+    val updated = f(current.unwrap())
+    unsafe(capabilities: [ffi]):
+        rt_mutex_unlock(mutex._handle, updated)
+    updated
+
+# Guard-pattern variant for callers using the mutex purely as an exclusion
+# gate/semaphore (its "protected value" is a fixed placeholder, never real
+# data — see RwLock._write_gate). Locks the gate, runs `f()` (the gate's own
+# stored sentinel is never meaningful, so `f` takes no argument instead of an
+# ignored one), stores `keep_value` (NOT f's result) back into the mutex
+# slot, unlocks, and returns f's result to the caller. Same single-hop
+# direct-call shape as mutex_with_lock (see the comment there for why the
+# call must stay direct).
+#
+# Generic over `T` (f's real result type, e.g. the RwLock's protected value)
+# — `keep_value` stays `Any` on purpose: it is always the fixed gate
+# sentinel, never real data, so it never round-trips through user code.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_with_lock_keeping", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_with_lock_keeping<T, K>(mutex: Mutex, keep_value: K, f: fn() -> T) -> T:
+    val held = unsafe(capabilities: [ffi]):
+        rt_mutex_lock(mutex._handle)
+    if held == nil:
+        panic("E-SFFI-MUTEX-002: rt_mutex_lock failed on a stale or foreign handle")
+    val result = f()
+    unsafe(capabilities: [ffi]):
+        rt_mutex_unlock(mutex._handle, keep_value)
+    result
+
+# DEPRECATED: prefer mutex_with_lock — manual lock/unlock pairing is unguarded.
+# Optional for the same reason as Mutex.lock() above.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_lock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_lock<T>(mutex: Mutex) -> T?:
+    unsafe(capabilities: [ffi]):
+        rt_mutex_lock(mutex._handle)
+
+# Non-generic gate lock for the exclusion-guard shape: callers that only test
+# nil vs non-nil and pair it with mutex_unlock(m, <integer sentinel>). The
+# generic mutex_lock<T> cannot be specialized here
+# because T is return-only and uninferable from the argument, and call-site
+# explicit type args are currently ignored (bug
+# mutex_lock_return_only_generic_needs_call_type_2026-10-10 — the
+# workaround comments at rt_hal/boundary.spl and mcdc/dynamic_probe.spl
+# predate this finding). Same runtime contract as mutex_lock<i64>.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_lock_gate", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_lock_gate(mutex: Mutex) -> i64?:
+    unsafe(capabilities: [ffi]):
+        rt_mutex_lock(mutex._handle)
+
+# Optional: nil means the lock was already held (or the handle is not live).
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_try_lock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_try_lock<T>(mutex: Mutex) -> T?:
+    unsafe(capabilities: [ffi]):
+        rt_mutex_try_lock(mutex._handle)
+
+# DEPRECATED: prefer mutex_with_lock — see mutex_lock.
+# @allow(primitive_api) legacy deprecated mutex unlock ABI returning runtime status i64
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_unlock", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_unlock<T>(mutex: Mutex, new_value: T) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_mutex_unlock(mutex._handle, new_value)
+
+# Non-generic i64 gate constructors/unlockers mirroring `mutex_lock_gate`.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_new_gate", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_new_gate(initial: i64) -> Mutex:
+    val handle = unsafe(capabilities: [ffi]):
+        rt_mutex_new(initial)
+    Mutex(_handle: _mutex_handle_or_abort(handle))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_unlock_gate", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_unlock_gate(mutex: Mutex, new_value: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_mutex_unlock(mutex._handle, new_value)
+
+# Scalar-handle gate facade for process globals. The runtime owns this handle;
+# keeping it as i64 avoids storing a managed Mutex wrapper in a long-lived
+# module global that may first initialize during a build session.
+# @allow(primitive_api) raw runtime mutex handle kept scalar on purpose: a managed wrapper cannot live in a module global initialised mid build session
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_new_gate_handle", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_new_gate_handle(initial: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        _mutex_handle_or_abort(rt_mutex_new(initial))
+
+# @allow(primitive_api) raw runtime mutex handle kept scalar on purpose: a managed wrapper cannot live in a module global initialised mid build session
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_lock_gate_handle", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_lock_gate_handle(handle: i64) -> i64?:
+    unsafe(capabilities: [ffi]):
+        rt_mutex_lock(handle)
+
+# @allow(primitive_api) raw runtime mutex handle kept scalar on purpose: a managed wrapper cannot live in a module global initialised mid build session
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in mutex_unlock_gate_handle", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn mutex_unlock_gate_handle(handle: i64, new_value: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_mutex_unlock(handle, new_value)
+
+export Mutex
+export mutex_new, mutex_with_lock, mutex_with_lock_keeping
+export mutex_lock, mutex_try_lock, mutex_unlock
+export mutex_lock_gate, mutex_new_gate, mutex_unlock_gate
+export mutex_new_gate_handle, mutex_lock_gate_handle, mutex_unlock_gate_handle
+
+# Option-returning constructor: None when the runtime cannot allocate the mutex.
+pub fn try_mutex_new<T>(initial: T) -> Mutex?:
+    val handle = unsafe(capabilities: [ffi]):
+        rt_mutex_new(initial)
+    match _mutex_handle(handle):
+        case Ok(h): Some(Mutex(_handle: h))
+        case Err(_): None
+
+export try_mutex_new

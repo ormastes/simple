@@ -1,0 +1,52 @@
+# Browser session `this` and host-name shadowing, checked against Chromium as
+# the oracle: in a page, sloppy-mode `this` at the top level and in a plain
+# call is the window, and a local variable named like a host object shadows it.
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.types.js_types.{JsValue}
+
+# Run `script` in a fresh page and return global `r` as text.
+fn page_r(script: text) -> text:
+    var session = BrowserSession.new()
+    val opened = session.open_html("https://safe.test/app", "<html><body>safe</body></html>")
+    if opened.is_err():
+        return "OPEN-ERR"
+    match session.eval_script(script):
+        Err(message): return "ERR: {message}"
+        Ok(_): pass_dn
+    match session.eval_script("r"):
+        Ok(JsValue.String(value)): value
+        Ok(JsValue.Boolean(flag)): if flag: "true" else: "false"
+        Ok(_): "<other>"
+        Err(message): "ERR2: {message}"
+
+describe "BrowserSession JS this binding":
+    it "makes top-level this the window":
+        expect(page_r("var r = this === window;")).to_equal("true")
+        expect(page_r("var r = typeof this.document;")).to_equal("object")
+
+    it "makes this the window in a plain function call":
+        expect(page_r("var r; (function() { r = this === window; })();")).to_equal("true")
+        expect(page_r("function f() { return this; } var r = f() === window;")).to_equal("true")
+
+    it "keeps `var self = this` and `var window = this` working in a function":
+        expect(page_r("var r; (function() { var self = this; r = typeof self; })();")).to_equal("object")
+        expect(page_r("var r; (function() { var window = this; r = typeof window; })();")).to_equal("object")
+        expect(page_r("var r; (function() { var self = this; r = typeof self; }).call(this);")).to_equal("object")
+
+    it "passes the window through a wrapper's root parameter":
+        expect(page_r("var r; (function(root) { var window = root; r = typeof window.document; })(this);")).to_equal("object")
+
+    it "keeps the receiver as this in a method call":
+        expect(page_r(r"var o = { v: 4, m: function() { var self = this; return self.v; } }; var r = '' + o.m();")).to_equal("4")
+        expect(page_r(r"function f() { return this.v; } var r = '' + f.call({ v: 9 });")).to_equal("9")
+
+    it "lets a local or a parameter shadow a host object name":
+        expect(page_r("var r; (function() { var window = 5; r = '' + window; })();")).to_equal("5")
+        expect(page_r("function f(document) { return document; } var r = '' + f(6);")).to_equal("6")
+
+    it "keeps the host object for a global var of the same name":
+        expect(page_r("var document = 5; var r = typeof document;")).to_equal("object")

@@ -1,0 +1,76 @@
+#!/bin/sh
+# Exercise the real no-argument scanner without launching containers.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/docker-memory-cap.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+guard=$work/scripts/check/check-docker-memory-cap.shs
+mkdir -p "$work/scripts/check" "$work/src/app" "$work/src/lib"
+cp scripts/check/check-docker-memory-cap.shs "$guard"
+
+check_case() {
+    label=$1
+    expected=$2
+    sample=$work/src/app/${3:-launch.shs}
+    cat > "$sample"
+    status=0
+    sh "$guard" > "$work/result" 2>&1 || status=$?
+    if [ "$status" -ne "$expected" ]; then
+        echo "FAIL $label expected $expected, got $status" >&2
+        cat "$work/result" >&2
+        exit 1
+    fi
+    rm "$sample"
+}
+
+check_case positive 0 <<'CASE'
+docker run --memory=512m alpine true
+CASE
+check_case continuation 0 <<'CASE'
+podman create --name probe \
+    --memory "${PROBE_DOCKER_MEMORY:-1g}" alpine
+CASE
+check_case swap-only 1 <<'CASE'
+docker run --memory-swap=2g alpine true
+CASE
+check_case unrelated 1 <<'CASE'
+docker run --rm alpine true
+docker run --memory=1g alpine true
+CASE
+check_case flagless 1 <<'CASE'
+docker run alpine true
+CASE
+check_case spaces 1 "uncapped launcher.shs" <<'CASE'
+podman create --name uncapped alpine
+CASE
+check_case zero 1 <<'CASE'
+docker run --memory=0 alpine true
+CASE
+check_case same-line 1 <<'CASE'
+docker run image true && docker run --memory=2g alpine true
+CASE
+check_case comment 1 <<'CASE'
+podman create --name small alpine # --memory=1g
+CASE
+check_case empty 2 <<'CASE'
+# docker run alpine
+CASE
+check_case adapter 0 adapter.spl <<'CASE'
+val cmd = "{rt} create --name {container_name} {self.resource_flags} image"
+CASE
+rmdir "$work/src/lib"
+check_case missing-root 2 <<'CASE'
+docker run --memory=1g alpine true
+CASE
+echo "PASS — 12 Docker memory cap guard cases"
+
+# Environment overrides must not silently remove the limit.
+. scripts/lib/container-memory.shs
+require_container_memory 268435456 128m 1G 40g
+for invalid in 0 00m 0g -1 1gg "" "1 g"; do
+    rc=0
+    require_container_memory 1g "$invalid" 2g 2>/dev/null || rc=$?
+    [ "$rc" = 2 ] || { echo "accepted invalid cap '$invalid'" >&2; exit 1; }
+done
+echo "PASS — container memory override validation"

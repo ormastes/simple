@@ -1,0 +1,152 @@
+"""
+## Purpose and audience
+Executable acceptance for the universal-platform plan section 7.2 CALC-MAT
+(matrix operations in Calc). Audience: the Calc/office engineers who own
+formula and spill semantics, and the linalg owners whose kernels Calc reuses.
+Calc owns formula compatibility, dimensions and spill placement; the numeric
+work (MMULT, MDETERM, MINVERSE) is delegated to the linalg owner `std.linalg`
+(nogc_async_mut/linalg: gemm, det, inv; ADR-008).
+
+## Operator workflow
+Run the spec file directly; each scenario builds a fresh sheet, writes the
+Excel-compatible worksheet from the plan (A1:B2 = [[1,2],[3,4]],
+D1:E2 = [[5,6],[7,8]]), recalculates, and reads cell display text back.
+
+## Compatibility and limitations
+Expected values follow Excel semantics: a shape mismatch is #VALUE!, a
+singular MINVERSE is #NUM!, and an occupied spill target makes the origin show
+#SPILL! while the blocking cell keeps its content. Legacy CSE array formulas
+and typed matrix named values are out of scope here.
+
+## Verification guidance and troubleshooting
+Every numeric oracle is annotated with its Excel/hand-computed source. If the
+MMULT scenario turns red while MDETERM stays green, suspect the GEMM path
+(owner linalg gemm) or the grid-to-matrix flattening in formula.spl.
+"""
+# @manual_section: calc-matrix-operations
+
+use std.spec.{describe, it, expect, step}
+use app.office.sheets.spreadsheet.{Sheet}
+use app.office.sheets.cell.{cell_display_text}
+use app.office.file_formats.{recalculate_formula_cells}
+
+
+fn _disp(sh: Sheet, ref: text) -> text:
+    """Display text of one cell."""
+    cell_display_text(sh.get_cell(ref))
+
+fn setup_plan_worksheet() -> Sheet:
+    """The plan's example worksheet: A1:B2 = [[1,2],[3,4]], D1:E2 = [[5,6],[7,8]]."""
+    var sh = Sheet.new("calc_mat")
+    sh.set_value("A1", "1")
+    sh.set_value("B1", "2")
+    sh.set_value("A2", "3")
+    sh.set_value("B2", "4")
+    sh.set_value("D1", "5")
+    sh.set_value("E1", "6")
+    sh.set_value("D2", "7")
+    sh.set_value("E2", "8")
+    sh
+
+describe "Calc matrix operations — results and spill":
+    it "MMULT of the plan worksheet spills [[19,22],[43,50]] into G1:H2":
+        # @req REQ-CALC-MAT-001
+        # @capture(statistics): G1:H2 display values after recalculation
+        step("Multiply A1:B2 by D1:E2 from G1 and read the spilled rectangle")
+        var sh = setup_plan_worksheet()
+        sh.set_value("G1", "=MMULT(A1:B2,D1:E2)")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "G1")).to_equal("19")  # oracle: Excel MMULT example [[1,2],[3,4]]x[[5,6],[7,8]]=[[19,22],[43,50]]
+        expect(_disp(sh, "H1")).to_equal("22")  # oracle: Excel MMULT example [[1,2],[3,4]]x[[5,6],[7,8]]=[[19,22],[43,50]]
+        expect(_disp(sh, "G2")).to_equal("43")  # oracle: Excel MMULT example [[1,2],[3,4]]x[[5,6],[7,8]]=[[19,22],[43,50]]
+        expect(_disp(sh, "H2")).to_equal("50")  # oracle: Excel MMULT example [[1,2],[3,4]]x[[5,6],[7,8]]=[[19,22],[43,50]]
+        expect(_disp(sh, "I1")).to_equal("")
+        expect(_disp(sh, "G3")).to_equal("")
+
+    it "MDETERM of A1:B2 is -2":
+        # @req REQ-CALC-MAT-002
+        # @capture(statistics): J1 display value after recalculation
+        step("Compute the determinant of A1:B2 in J1")
+        var sh = setup_plan_worksheet()
+        sh.set_value("J1", "=MDETERM(A1:B2)")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "J1")).to_equal("-2")  # oracle: Excel MDETERM [[1,2],[3,4]] = 1*4-2*3 = -2
+
+    it "TRANSPOSE of a 2x3 range spills a 3x2 rectangle with rows and columns swapped":
+        # @req REQ-CALC-MAT-003
+        # @capture(statistics): K1:L3 display values and the cells just outside the 3x2 shape
+        step("Transpose A5:C6 = [[1,2,3],[4,5,6]] from K1 and read the 3x2 spill")
+        var sh = Sheet.new("calc_mat")
+        sh.set_value("A5", "1")
+        sh.set_value("B5", "2")
+        sh.set_value("C5", "3")
+        sh.set_value("A6", "4")
+        sh.set_value("B6", "5")
+        sh.set_value("C6", "6")
+        sh.set_value("K1", "=TRANSPOSE(A5:C6)")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "K1")).to_equal("1")  # oracle: Excel TRANSPOSE [[1,2,3],[4,5,6]] = [[1,4],[2,5],[3,6]]
+        expect(_disp(sh, "L1")).to_equal("4")  # oracle: Excel TRANSPOSE [[1,2,3],[4,5,6]] = [[1,4],[2,5],[3,6]]
+        expect(_disp(sh, "K2")).to_equal("2")  # oracle: Excel TRANSPOSE [[1,2,3],[4,5,6]] = [[1,4],[2,5],[3,6]]
+        expect(_disp(sh, "L2")).to_equal("5")  # oracle: Excel TRANSPOSE [[1,2,3],[4,5,6]] = [[1,4],[2,5],[3,6]]
+        expect(_disp(sh, "K3")).to_equal("3")  # oracle: Excel TRANSPOSE [[1,2,3],[4,5,6]] = [[1,4],[2,5],[3,6]]
+        expect(_disp(sh, "L3")).to_equal("6")  # oracle: Excel TRANSPOSE [[1,2,3],[4,5,6]] = [[1,4],[2,5],[3,6]]
+        expect(_disp(sh, "M1")).to_equal("")
+        expect(_disp(sh, "K4")).to_equal("")
+
+    it "MINVERSE of A1:B2 spills its inverse and MUNIT spills the identity":
+        # @req REQ-CALC-MAT-004
+        # @capture(statistics): G1:H2 inverse values and J1:K2 identity values
+        step("Invert A1:B2 from G1 and build MUNIT(2) from J1")
+        var sh = setup_plan_worksheet()
+        sh.set_value("G1", "=MINVERSE(A1:B2)")
+        sh.set_value("J1", "=MUNIT(2)")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "G1")).to_equal("-2")  # oracle: Excel MINVERSE [[1,2],[3,4]] = [[-2,1],[1.5,-0.5]]
+        expect(_disp(sh, "H1")).to_equal("1")  # oracle: Excel MINVERSE [[1,2],[3,4]] = [[-2,1],[1.5,-0.5]]
+        expect(_disp(sh, "G2")).to_equal("1.5")  # oracle: Excel MINVERSE [[1,2],[3,4]] = [[-2,1],[1.5,-0.5]]
+        expect(_disp(sh, "H2")).to_equal("-0.5")  # oracle: Excel MINVERSE [[1,2],[3,4]] = [[-2,1],[1.5,-0.5]]
+        expect(_disp(sh, "J1")).to_equal("1")  # oracle: Excel MUNIT(2) = [[1,0],[0,1]]
+        expect(_disp(sh, "K1")).to_equal("0")  # oracle: Excel MUNIT(2) = [[1,0],[0,1]]
+        expect(_disp(sh, "J2")).to_equal("0")  # oracle: Excel MUNIT(2) = [[1,0],[0,1]]
+        expect(_disp(sh, "K2")).to_equal("1")  # oracle: Excel MUNIT(2) = [[1,0],[0,1]]
+
+describe "Calc matrix operations — error and rejection behavior":
+    it "MMULT with incompatible shapes reports a #VALUE! error and spills nothing":
+        # @req REQ-CALC-MAT-005
+        # @capture(statistics): G1 error display and the empty neighbour H1
+        step("Multiply a 2x2 by a 1x2 range, where cols(A)=2 differs from rows(B)=1")
+        var sh = setup_plan_worksheet()
+        sh.set_value("G1", "=MMULT(A1:B2,D1:E1)")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "G1")).to_equal("#VALUE!")
+        expect(_disp(sh, "H1")).to_equal("")
+
+    it "MDETERM of a non-square range and MINVERSE of a singular matrix report errors":
+        # @req REQ-CALC-MAT-006
+        # @capture(statistics): J1 MDETERM error text and G1 MINVERSE error display
+        step("Take MDETERM of the 2x1 range A1:A2 and MINVERSE of singular [[1,2],[2,4]]")
+        var sh = setup_plan_worksheet()
+        sh.set_value("J1", "=MDETERM(A1:A2)")
+        sh.set_value("A8", "1")
+        sh.set_value("B8", "2")
+        sh.set_value("A9", "2")
+        sh.set_value("B9", "4")
+        sh.set_value("G1", "=MINVERSE(A8:B9)")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "J1")).to_contain("#VALUE!")
+        expect(_disp(sh, "G1")).to_equal("#NUM!")
+        expect(_disp(sh, "H1")).to_equal("")
+
+    it "MMULT into an obstructed spill rectangle reports #SPILL! and leaves the blocking cell unchanged":
+        # @req REQ-CALC-MAT-007
+        # @capture(statistics): G1 origin display, blocking cell H2 content, and unwritten H1/G2
+        step("Put text in H2, then spill a 2x2 MMULT from G1 over it")
+        var sh = setup_plan_worksheet()
+        sh.set_value("H2", "keep")
+        sh.set_value("G1", "=MMULT(A1:B2,D1:E2)")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "G1")).to_equal("#SPILL!")
+        expect(_disp(sh, "H2")).to_equal("keep")
+        expect(_disp(sh, "H1")).to_equal("")
+        expect(_disp(sh, "G2")).to_equal("")

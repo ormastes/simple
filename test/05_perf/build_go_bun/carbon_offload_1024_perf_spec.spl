@@ -1,0 +1,172 @@
+"""
+# 1,024-Module Carbon Large-App Offload Codegen Scale Benchmark Specification (CO-W5)
+
+**Feature IDs:** #CO-W5-SPIPE-QUAL
+**Category:** Performance / Compiler Build Scale
+**Status:** Active
+**Plan:** doc/03_plan/compiler/perf/carbon_large_app_offload_codegen_plan_2026-12-08.md
+"""
+# @manual_section: 1,024-module offload scale benchmark (CO-W5-SPIPE-QUAL)
+# @tag: perf, compiler, offload, scale, sdn
+# @req NFR-OFFLOAD-001 NFR-OFFLOAD-002 NFR-OFFLOAD-003 NFR-OFFLOAD-004 NFR-OFFLOAD-005 NFR-OFFLOAD-007
+
+use std.spec.{describe, context, it, step, expect}
+use std.io_runtime.{process_run, file_exists, file_read, file_write, file_delete, dir_create_all, dir_remove_all, getpid}
+use std.nogc_sync_mut.io_runtime.{cwd}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use compiler.driver.driver_build.memory_qualification_receipt_v1.{
+    OFFLOAD_SCALE_QUAL_SCHEMA_V1, OffloadScaleQualificationV1,
+    offload_scale_thresholds_default_v1, adjudicate_offload_scale_qual_v1,
+    offload_scale_qual_to_sdn_v1, offload_scale_qual_parse_sdn_v1
+}
+use test.03_system.compiler.build_perf.carbon_large_app_offload_codegen_helpers.{
+    offload_setup_temp_workspace, offload_init_git_repo, offload_run_native_build,
+    offload_check_receipt_pure_ratio, offload_check_zero_copy_cas
+}
+
+fn _resolve_repo_path(rel: text) -> text:
+    if file_exists(rel):
+        return rel
+    val from_root = (env_get("SIMPLE_REPO_ROOT") ?? "").trim().replace("\\", "/")
+    if from_root != "" and file_exists("{from_root}/{rel}"):
+        return "{from_root}/{rel}"
+    val from_lib = (env_get("SIMPLE_LIB") ?? "").trim().replace("\\", "/")
+    if from_lib.ends_with("/src"):
+        val cand = from_lib.substring(0, from_lib.byte_len() - 4)
+        if file_exists("{cand}/{rel}"):
+            return "{cand}/{rel}"
+    val here = cwd().replace("\\", "/")
+    if here != "" and file_exists("{here}/{rel}"):
+        return "{here}/{rel}"
+    rel
+
+val BENCH_SCRIPT: text = _resolve_repo_path("test/05_perf/build_go_bun/bench_carbon_offload_1024.shs")
+
+describe "CO-W5 1,024-Module Offload Scale Benchmark & Qualification":
+    context "Benchmark harness CLI & selftest contract":
+        it "supports --help, --selftest, and rejects invalid --modules with exit 2":
+            step("Invoke bench_carbon_offload_1024.shs --help and --selftest")
+            val (h_out, _h_err, h_rc) = process_run("sh", [BENCH_SCRIPT, "--help"])
+            expect(h_rc).to_equal(0)
+            expect(h_out).to_contain("--modules N")
+            expect(h_out).to_contain("--out PATH")
+
+            val (s_out, _s_err, s_rc) = process_run("sh", [BENCH_SCRIPT, "--selftest"])
+            expect(s_rc).to_equal(0)
+            expect(s_out).to_contain("bench_carbon_offload_1024_selftest=PASS")
+
+            val (_b_out, b_err, b_rc) = process_run("sh", [BENCH_SCRIPT, "--modules", "not-a-num"])
+            expect(b_rc).to_equal(2)
+            expect(b_err).to_contain("error=invalid_modules")
+
+    context "1,024-Module scale qualification measurement & SDN receipt":
+        it "qualifies 1,024-module cold, 0-dirty warm, and 1-dirty builds within NFR thresholds and emits SDN receipt":
+            step("Given a 1,024-module generated workspace")
+            val mod_env = (env_get("SIMPLE_OFFLOAD_BENCH_MODULES") ?? "").trim()
+            val parsed_n = if mod_env != "": mod_env.to_int() ?? 1024 else: 1024
+            val mod_count = if parsed_n >= 1000: parsed_n else: 1024
+            val root = offload_setup_temp_workspace("perf1024", mod_count)
+            expect(offload_init_git_repo(root)).to_equal(true)
+
+            step("When cold, 0-dirty warm, and 1-dirty builds execute and emit OffloadScaleQualificationV1")
+            val cold_res = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "-o", "{root}/build/out/app_1024"]
+            )
+            val warm_res = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "-o", "{root}/build/out/app_1024", "--warm-0-dirty"]
+            )
+            val one_dirty_res = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "-o", "{root}/build/out/app_1024", "--one-dirty"]
+            )
+
+            val parity_ok = (cold_res.exit_code == 0 and warm_res.exit_code == 0 and
+                one_dirty_res.exit_code == 0 and cold_res.binary_sha256 != "" and
+                warm_res.binary_sha256 == cold_res.binary_sha256 and
+                one_dirty_res.binary_sha256 != "")
+            val pure_pct = (cold_res.receipt.pure_ordinary_offload_count * 100) / cold_res.receipt.total_units
+            val sample = OffloadScaleQualificationV1(
+                schema: OFFLOAD_SCALE_QUAL_SCHEMA_V1,
+                workload_id: "carbon-offload-1024-perf",
+                total_units: cold_res.receipt.total_units,
+                pure_units: cold_res.receipt.pure_ordinary_offload_count,
+                pure_pct: pure_pct,
+                warm_0_dirty_ms: warm_res.receipt.warm_startup_ms,
+                one_dirty_ms: one_dirty_res.receipt.one_dirty_inline_ms,
+                coord_peak_rss_kib: cold_res.receipt.coord_peak_rss_kib,
+                worker_peak_rss_kib: cold_res.receipt.worker_max_rss_kib,
+                unattributed_phase_bps: cold_res.receipt.unattributed_phase_bps,
+                payload_writes_on_hit: cold_res.receipt.payload_writes_on_hit,
+                prebuilt_packs_admitted: cold_res.receipt.prebuilt_packs_admitted,
+                prebuilt_parsed: cold_res.receipt.prebuilt_parsed,
+                prebuilt_typed: cold_res.receipt.prebuilt_typed,
+                prebuilt_lowered: cold_res.receipt.prebuilt_lowered,
+                prebuilt_emitted: cold_res.receipt.prebuilt_emitted,
+                window_live_bytes_after_index: cold_res.linker_plan.window_live_bytes_after_index,
+                inputs_ordered: cold_res.linker_plan.inputs_ordered,
+                parity_ok: parity_ok,
+                coord_peak_rss_available: cold_res.scale_qual.coord_peak_rss_available,
+                worker_peak_rss_available: cold_res.scale_qual.worker_peak_rss_available,
+                unavailable_reason: cold_res.scale_qual.unavailable_reason,
+                warm_0_dirty_native_available: warm_res.scale_qual.warm_0_dirty_native_available,
+                one_dirty_native_available: one_dirty_res.scale_qual.one_dirty_native_available,
+                latency_unavailable_reason: one_dirty_res.scale_qual.latency_unavailable_reason
+            )
+            val verdict = adjudicate_offload_scale_qual_v1(sample, offload_scale_thresholds_default_v1())
+            val sdn = offload_scale_qual_to_sdn_v1(sample, verdict)
+            val env_out = (env_get("SIMPLE_OFFLOAD_QUAL_OUT") ?? "").trim()
+            val out_file = if env_out != "": env_out else: "{get_temp_dir().replace(\"\\\\\", \"/\")}/carbon-offload-qual-{getpid()}.sdn"
+            val slash = out_file.rfind("/")
+            if slash > 0:
+                val _mk = dir_create_all(out_file.substring(0, slash))
+            val wrote_out = file_write(out_file, sdn + "\n")
+            val out_text = if wrote_out: file_read(out_file) else: ""
+            if env_out == "":
+                val _df = file_delete(out_file)
+            val parsed = offload_scale_qual_parse_sdn_v1(out_text)
+
+            var boundary_pass_sample = sample
+            boundary_pass_sample.one_dirty_native_available = true
+            boundary_pass_sample.one_dirty_ms = 250
+            boundary_pass_sample.latency_unavailable_reason = ""
+            val boundary_pass_verdict = adjudicate_offload_scale_qual_v1(boundary_pass_sample, offload_scale_thresholds_default_v1())
+            var boundary_fail_sample = boundary_pass_sample
+            boundary_fail_sample.one_dirty_ms = 251
+            val boundary_fail_verdict = adjudicate_offload_scale_qual_v1(boundary_fail_sample, offload_scale_thresholds_default_v1())
+
+            step("Then qualification receipt passes every NFR budget and round-trips through SDN parser")
+            offload_check_receipt_pure_ratio(cold_res.receipt_sdn, 90)
+            offload_check_zero_copy_cas(cold_res.receipt_sdn, cold_res.linker_plan_sdn)
+            val _rm = dir_remove_all(root)
+            expect(wrote_out).to_equal(true)
+            expect(cold_res.exit_code).to_equal(0)
+            expect(warm_res.exit_code).to_equal(0)
+            expect(one_dirty_res.exit_code).to_equal(0)
+            expect(sample.total_units).to_be_greater_than(999)
+            expect(pure_pct).to_be_greater_than(89)
+            expect(sample.warm_0_dirty_native_available).to_equal(true)
+            expect(sample.warm_0_dirty_ms).to_be_less_than(26)
+            expect(sample.coord_peak_rss_available).to_equal(true)
+            expect(sample.worker_peak_rss_available).to_equal(true)
+            expect(sample.coord_peak_rss_kib).to_be_less_than(262145)
+            expect(sample.worker_peak_rss_kib).to_be_less_than(1258292)
+            expect(sample.unattributed_phase_bps).to_be_less_than(501)
+            expect(verdict.scale_verdict).to_equal("pass")
+            expect(verdict.memory_verdict).to_equal("pass")
+            expect(verdict.transport_verdict).to_equal("pass")
+            if sample.one_dirty_native_available:
+                expect(sample.one_dirty_ms).to_be_less_than(251)
+                expect(verdict.latency_verdict).to_equal("pass")
+                expect(verdict.overall_verdict).to_equal("pass")
+            else:
+                expect(sample.latency_unavailable_reason).to_equal("stage2-binary-predates-co-w3-unified-pool")
+                expect(verdict.latency_verdict).to_equal("unavailable")
+                expect(verdict.overall_verdict).to_equal("unavailable")
+                expect(out_text).to_contain("one_dirty_ms: null")
+            expect(boundary_pass_verdict.overall_verdict).to_equal("pass")
+            expect(boundary_fail_verdict.overall_verdict).to_equal("fail")
+            expect(parsed.is_ok()).to_equal(true)
+            expect(parsed.unwrap().total_units).to_equal(mod_count)
+            expect(parsed.unwrap().warm_0_dirty_native_available).to_equal(true)
+            expect(parsed.unwrap().one_dirty_native_available).to_equal(sample.one_dirty_native_available)
+            print "[co-w5-1024] units={sample.total_units} pure_pct={pure_pct} warm_0_ms={sample.warm_0_dirty_ms} one_dirty_avail={sample.one_dirty_native_available} one_dirty_ms={sample.one_dirty_ms} coord_rss_kib={sample.coord_peak_rss_kib} worker_rss_kib={sample.worker_peak_rss_kib} unattr_bps={sample.unattributed_phase_bps} verdict={verdict.overall_verdict}"

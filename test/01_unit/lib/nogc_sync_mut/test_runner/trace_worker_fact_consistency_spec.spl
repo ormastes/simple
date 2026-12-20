@@ -1,0 +1,28 @@
+# @req TESTDB-003
+use std.spec.{describe, it, expect}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestDefinitionDigest, TestBinaryDigest}
+use app.test_runner.nogc_sync_mut.trace_digests.{trace_events_for_recording}
+
+fn batch_event(phase: text, facts: TraceCaseFacts) -> TraceCaseEvent:
+    val outcome = if phase == "started": "not_finished" else: "passed"
+    TraceCaseEvent(case_name: "case", phase: phase, outcome: outcome, facts: Some(facts))
+
+describe "Digest coverage in one worker batch":
+    val planned = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val binary = Some(TestBinaryDigest(value: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+    val full = TraceCaseFacts(definition_digest: Some(TestDefinitionDigest(value: planned)), binary_digest: binary)
+    val child = TraceCaseFacts(binary_digest: binary)
+    val empty = TraceCaseFacts()
+
+    it "rejects one-sided source evidence even when preparation would fill the gap":
+        expect(trace_events_for_recording([batch_event("started", full), batch_event("finished", child)], planned).is_err()).to_equal(true)
+        expect(trace_events_for_recording([batch_event("started", child), batch_event("finished", full)], planned).is_err()).to_equal(true)
+
+    it "rejects one-sided binary evidence without a plan":
+        expect(trace_events_for_recording([batch_event("started", child), batch_event("finished", empty)], "").is_err()).to_equal(true)
+        expect(trace_events_for_recording([batch_event("started", empty), batch_event("finished", child)], "").is_err()).to_equal(true)
+
+    it "accepts consistent worker and legacy observations":
+        expect(trace_events_for_recording([batch_event("started", full), batch_event("finished", full)], planned).unwrap().len()).to_equal(2)
+        expect(trace_events_for_recording([batch_event("started", child), batch_event("finished", child)], planned).unwrap().len()).to_equal(2)
+        expect(trace_events_for_recording([batch_event("started", empty), batch_event("finished", empty)], "").unwrap().len()).to_equal(2)

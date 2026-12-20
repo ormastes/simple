@@ -1,0 +1,257 @@
+# @req REQ-MIR-RECORD-ARRAY-OWNER
+# @tag: unit, compiler, mir, record_array_owner
+"""
+# Prevention spec: record array loop element ownership across nested loops
+
+Guards `mcp_record_array_owner_loss_2026_10_11` (#3079):
+- Real multi-module HIR+MIR lowering of `test/fixtures/compiler/record_array_owner/{provider,decoy,main}.spl`
+  must retain `Table` and `Row` ownership through `Optional(Table)` match patterns,
+  nested `for table in tables(): for row in table.rows:` loops, and `row.get(...)` calls
+  regardless of provider prescan/lower order.
+- Never falls back to `i64` or fails closed with `for-in over non-array` / unresolved `.get`.
+- Scalar `Table.rows: i64` (`negative_scalar.spl`) must still be rejected by MIR lowering.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirBlock}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolTable, HirSymbol, SymbolKind, ScopeId}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_types.{LocalId, MirType, MirTypeKind, MirSignature}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+val PROVIDER_PATH = "test/fixtures/compiler/record_array_owner/provider.spl"
+val DECOY_PATH = "test/fixtures/compiler/record_array_owner/decoy.spl"
+val MAIN_PATH = "test/fixtures/compiler/record_array_owner/main.spl"
+val NEGATIVE_SCALAR_PATH = "test/fixtures/compiler/record_array_owner/negative_scalar.spl"
+
+val PROVIDER_MOD = "test.fixtures.compiler.record_array_owner.provider"
+val DECOY_MOD = "test.fixtures.compiler.record_array_owner.decoy"
+val MAIN_MOD = "test.fixtures.compiler.record_array_owner.main"
+val NEG_MOD = "test.fixtures.compiler.record_array_owner.negative_scalar"
+
+struct FixtureLowerResult:
+    mir: MirModule
+    hir_errors: [text]
+    mir_errors: [text]
+    lowering: MirLowering
+
+fn read_fixture(path: text) -> text:
+    val content = rt_file_read_text(path) ?? ""
+    expect(content.len()).to_be_greater_than(0)
+    content
+
+fn lower_record_array_fixture(entry_path: text, entry_mod: text, decoy_first: bool) -> FixtureLowerResult:
+    val log = Logger(level: 0)
+    val provider_src = read_fixture(PROVIDER_PATH)
+    val decoy_src = read_fixture(DECOY_PATH)
+    val entry_src = read_fixture(entry_path)
+
+    val provider_ast = parse_full_frontend(provider_src, PROVIDER_PATH, PROVIDER_MOD, log)
+    val decoy_ast = parse_full_frontend(decoy_src, DECOY_PATH, DECOY_MOD, log)
+    val entry_ast = parse_full_frontend(entry_src, entry_path, entry_mod, log)
+
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    if decoy_first:
+        modules[DECOY_MOD] = decoy_ast
+        modules[PROVIDER_MOD] = provider_ast
+        modules[entry_mod] = entry_ast
+        sources.push(SourceFile(path: DECOY_PATH, content: decoy_src, module_name: DECOY_MOD))
+        sources.push(SourceFile(path: PROVIDER_PATH, content: provider_src, module_name: PROVIDER_MOD))
+        sources.push(SourceFile(path: entry_path, content: entry_src, module_name: entry_mod))
+    else:
+        modules[PROVIDER_MOD] = provider_ast
+        modules[DECOY_MOD] = decoy_ast
+        modules[entry_mod] = entry_ast
+        sources.push(SourceFile(path: PROVIDER_PATH, content: provider_src, module_name: PROVIDER_MOD))
+        sources.push(SourceFile(path: DECOY_PATH, content: decoy_src, module_name: DECOY_MOD))
+        sources.push(SourceFile(path: entry_path, content: entry_src, module_name: entry_mod))
+
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl_provider = hirlowering_for_module(PROVIDER_PATH, surfaces)
+    var hl_decoy = hirlowering_for_module(DECOY_PATH, surfaces)
+    var hl_entry = hirlowering_for_module(entry_path, surfaces)
+
+    val hir_provider = hl_provider.lower_module(provider_ast)
+    val hir_decoy = hl_decoy.lower_module(decoy_ast)
+    val hir_entry = hl_entry.lower_module(entry_ast)
+
+    var hir_errors: [text] = []
+    for e in hl_provider.errors:
+        hir_errors.push("provider: " + e.message)
+    for e in hl_decoy.errors:
+        hir_errors.push("decoy: " + e.message)
+    for e in hl_entry.errors:
+        hir_errors.push("entry: " + e.message)
+
+    var lowering = MirLowering.new_for_target(hir_entry.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    var prescan: Dict<text, HirModule> = {}
+    var providers: [HirModule] = []
+    if decoy_first:
+        prescan[DECOY_MOD] = hir_decoy
+        prescan[PROVIDER_MOD] = hir_provider
+        prescan[entry_mod] = hir_entry
+        lowering.prescan_module_struct_names(prescan, DECOY_MOD)
+        lowering.prescan_module_struct_names(prescan, PROVIDER_MOD)
+        lowering.prescan_module_struct_names(prescan, entry_mod)
+        providers = [hir_decoy, hir_provider, hir_entry]
+    else:
+        prescan[PROVIDER_MOD] = hir_provider
+        prescan[DECOY_MOD] = hir_decoy
+        prescan[entry_mod] = hir_entry
+        lowering.prescan_module_struct_names(prescan, PROVIDER_MOD)
+        lowering.prescan_module_struct_names(prescan, DECOY_MOD)
+        lowering.prescan_module_struct_names(prescan, entry_mod)
+        providers = [hir_provider, hir_decoy, hir_entry]
+
+    val mir = lowering.lower_module(hir_entry, providers)
+    var mir_errors: [text] = []
+    for e in lowering.errors:
+        if e.message.starts_with("non-exhaustive enum match on '"):
+            continue
+        mir_errors.push(e.message)
+
+    FixtureLowerResult(mir: mir, hir_errors: hir_errors, mir_errors: mir_errors, lowering: lowering)
+
+fn find_mir_fn(mir: MirModule, name_suffix: text) -> MirFunction?:
+    for f in mir_module_functions_sorted(mir):
+        if f.name == name_suffix or f.name.ends_with("." + name_suffix):
+            return Some(f)
+    nil
+
+fn collect_call_callees(f: MirFunction) -> [text]:
+    var callees: [text] = []
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            callees.push(name)
+                        case _: ()
+                case _: ()
+    callees
+
+describe "prevention: record array loop element ownership across nested loops and .get":
+    it r"lowers record_array_owner/{provider,decoy,main}.spl cleanly with decoy registered first":
+        val res = lower_record_array_fixture(MAIN_PATH, MAIN_MOD, true)
+        expect(res.hir_errors.len()).to_equal(0)
+        expect(res.mir_errors.len()).to_equal(0)
+
+        val main_fn = find_mir_fn(res.mir, "main").unwrap()
+        val callees = collect_call_callees(main_fn)
+        var row_get_calls = 0
+        var tables_calls = 0
+        var maybe_table_calls = 0
+        for c in callees:
+            if c.contains("Row") and c.ends_with(".get"):
+                row_get_calls = row_get_calls + 1
+            if c.ends_with(".tables") or c == "tables":
+                tables_calls = tables_calls + 1
+            if c.ends_with(".maybe_table") or c == "maybe_table":
+                maybe_table_calls = maybe_table_calls + 1
+
+        expect(maybe_table_calls).to_equal(2)
+        expect(tables_calls).to_equal(1)
+        expect(row_get_calls).to_equal(3)
+
+    it r"lowers record_array_owner/{provider,decoy,main}.spl cleanly with provider registered first":
+        val res = lower_record_array_fixture(MAIN_PATH, MAIN_MOD, false)
+        expect(res.hir_errors.len()).to_equal(0)
+        expect(res.mir_errors.len()).to_equal(0)
+
+        val main_fn = find_mir_fn(res.mir, "main").unwrap()
+        val callees = collect_call_callees(main_fn)
+        var row_get_calls = 0
+        for c in callees:
+            if c.contains("Row") and c.ends_with(".get"):
+                row_get_calls = row_get_calls + 1
+        expect(row_get_calls).to_equal(3)
+
+    it "retains Table and Row ownership across nested indexed for-in bindings in MirLowering":
+        var symbols = SymbolTable.new()
+        symbols.register_preserved_symbol(HirSymbol(id: SymbolId(id: 77), name: "Row",
+            kind: SymbolKind.Class, type_: nil, scope: ScopeId(id: 0), span: Span.empty(),
+            visibility: Visibility.Public, is_public: true, is_mutable: false,
+            defining_module: Some("src/decoy.spl")))
+        symbols.register_preserved_symbol(HirSymbol(id: SymbolId(id: 78), name: "Row",
+            kind: SymbolKind.Class, type_: nil, scope: ScopeId(id: 0), span: Span.empty(),
+            visibility: Visibility.Public, is_public: true, is_mutable: false,
+            defining_module: Some("src/provider.spl")))
+        symbols.bind_qualified_type("provider", "Row", SymbolId(id: 78))
+        symbols.register_preserved_symbol(HirSymbol(id: SymbolId(id: 79), name: "Table",
+            kind: SymbolKind.Class, type_: nil, scope: ScopeId(id: 0), span: Span.empty(),
+            visibility: Visibility.Public, is_public: true, is_mutable: false,
+            defining_module: Some("src/provider.spl")))
+        symbols.bind_qualified_type("provider", "Table", SymbolId(id: 79))
+
+        var lowering = MirLowering.new(symbols)
+        lowering.struct_field_type_ownership_key["Table"] = ["provider.Row"]
+        var builder = lowering.builder
+        builder.begin_function(SymbolId(id: 95), "nested_loop_probe", MirSignature(params: [],
+            return_type: MirType.unit(), is_variadic: false), Span.empty())
+        val tables_local = builder.new_temp(MirType.i64())
+        lowering.builder = builder
+        lowering.runtime_array_locals[tables_local.id] = true
+        lowering.array_element_struct_syms[tables_local.id] = "provider.Table"
+        val table_elem = HirType(kind: HirTypeKind.Named(SymbolId(id: 79), []), span: Span.empty())
+        lowering.remember_local_hir_type(tables_local.id, HirType(kind: HirTypeKind.Array(table_elem, nil), span: Span.empty()), 0, 0)
+
+        val empty = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: nil, span: Span.empty())
+        val body = HirBlock(stmts: [], has: false, value: empty, span: Span.empty())
+        lowering.lower_for_array_indexed(SymbolId(id: 31), tables_local, MirType.i64(), body, Span.empty(), Some(table_elem), nil)
+        val table_binding = lowering.symbol_bound_local(31)
+        expect(table_binding.id).to_be_greater_than(-1)
+        expect(lowering.struct_value_syms[table_binding.id]).to_equal("provider.Table")
+
+        val foreign_row = HirType(kind: HirTypeKind.Named(SymbolId(id: 77), []), span: Span.empty())
+        val rebound_rows = lowering.declared_field_type_in_current_table("Table", 0, HirType(kind: HirTypeKind.Array(foreign_row, nil), span: Span.empty()))
+        var builder2 = lowering.builder
+        val rows_local = builder2.new_temp(MirType.i64())
+        lowering.builder = builder2
+        lowering.runtime_array_locals[rows_local.id] = true
+        lowering.array_element_struct_syms[rows_local.id] = "provider.Row"
+        lowering.remember_local_hir_type(rows_local.id, rebound_rows, 0, 0)
+
+        val row_elem = HirType(kind: HirTypeKind.Named(SymbolId(id: 78), []), span: Span.empty())
+        lowering.lower_for_array_indexed(SymbolId(id: 32), rows_local, MirType.i64(), body, Span.empty(), Some(row_elem), nil)
+        val row_binding = lowering.symbol_bound_local(32)
+        expect(row_binding.id).to_be_greater_than(-1)
+        var table_owner = -1
+        if val known_table = lowering.find_local_hir_type(table_binding.id):
+            match known_table.kind:
+                case HirTypeKind.Named(symbol, _): table_owner = symbol.id
+                case _: ()
+        expect(table_owner).to_equal(79)
+        var row_owner = -1
+        if val known_row = lowering.find_local_hir_type(row_binding.id):
+            match known_row.kind:
+                case HirTypeKind.Named(symbol, _): row_owner = symbol.id
+                case _: ()
+        expect(row_owner).to_equal(78)
+        expect(lowering.struct_value_syms[row_binding.id]).to_equal("provider.Row")
+
+    it "still rejects scalar Table.rows in negative_scalar.spl":
+        val res = lower_record_array_fixture(NEGATIVE_SCALAR_PATH, NEG_MOD, false)
+        expect(res.hir_errors.len()).to_equal(0)
+        expect(res.mir_errors.len()).to_be_greater_than(0)
+        var saw_non_array = false
+        for err in res.mir_errors:
+            if err.contains("for-in") or err.contains("non-array") or err.contains("i64"):
+                saw_non_array = true
+        expect(saw_non_array).to_equal(true)

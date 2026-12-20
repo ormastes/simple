@@ -1,0 +1,435 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# # Async Buffered I/O Specification
+#
+# **Feature IDs:** #IO-ASYNC-BUFFER
+# **Category:** Stdlib
+# **Difficulty:** 3/5
+# **Status:** Implemented
+#
+# ## Overview
+#
+# AsyncBufferedReader and AsyncBufferedWriter wrap any AsyncRead/AsyncWrite,
+# reducing async call overhead with in-memory buffering. Same structure as
+# sync variants, with Future-wrapped operations.
+#
+# ## Syntax
+#
+# ```simple
+# val raw = await AsyncFileHandle.read_file("big.bin")?
+# val reader = AsyncBufferedReader.new(raw)
+# val line = await reader.read_line()?
+# await reader.close()?
+#
+# val out = await AsyncFileHandle.create("output.log")?
+# val writer = AsyncBufferedWriter.new(out)
+# await writer.write_text("buffered line\\n")?
+# await writer.flush()?
+# await writer.close()?
+# ```
+#
+# ## Key Concepts
+#
+# | Concept | Description |
+# |---------|-------------|
+# | AsyncBufferedReader | Wraps AsyncRead — buffers reads (default 8KB) |
+# | AsyncBufferedWriter | Wraps AsyncWrite — buffers writes (default 8KB) |
+# | with_capacity | Custom buffer size constructor |
+#
+# ## Behavior
+#
+# - AsyncBufferedReader reads from buffer first, refills from inner async
+# - AsyncBufferedWriter accumulates writes, flushes when full or on flush()
+# - close() on AsyncBufferedWriter flushes then closes inner
+# - Works with any AsyncRead/AsyncWrite (AsyncFileHandle, AsyncTcpStream, etc.)
+#
+# ## Sync vs Async Comparison
+#
+# ```simple
+# # Sync:
+# val reader = BufferedReader.new(file_handle)
+# val line = reader.read_line()?
+#
+# # Async — same API:
+# val reader = AsyncBufferedReader.new(async_file_handle)
+# val line = await reader.read_line()?
+# ```
+
+use std.spec.step
+
+use std.spec
+use std.spec.step
+use std.io.async_traits.{AsyncRead}
+use std.io.types.{IoError}
+use std.async.future.{Future}
+use std.nogc_async_mut.async_core.{Poll}
+use std.nogc_async_mut.io.buffer.{AsyncBufferedReader}
+use std.common.string_core.{char_from_code}
+use std.io.async_traits.{AsyncRead, AsyncWrite, AsyncClose}
+use std.nogc_async_mut.io.buffer.{AsyncBufferedReader, AsyncBufferedWriter}
+
+class AsyncMemoryReader with AsyncRead:
+    data: [u8]
+    pos: i64
+
+    static fn new(data: [u8]) -> AsyncMemoryReader:
+        AsyncMemoryReader(data: data, pos: 0)
+
+    fn read(size: i64) -> Future<Result<[u8], IoError>>:
+        val end = if self.pos + size > self.data.len(): self.data.len() else: self.pos + size
+        val chunk = self.data.slice(self.pos, end)
+        self.pos = end
+        Future.from_value(Ok(chunk))
+
+    fn read_exact(size: i64) -> Future<Result<[u8], IoError>>:
+        self.read(size)
+
+    fn read_all() -> Future<Result<[u8], IoError>>:
+        self.read(self.data.len() - self.pos)
+
+    fn read_text() -> Future<Result<text, IoError>>:
+        Future.from_value(Ok(""))
+
+    fn read_line() -> Future<Result<text, IoError>>:
+        Future.from_value(Ok(""))
+
+
+# ============================================================================
+# Executable regression coverage
+# ============================================================================
+
+# In-memory AsyncRead stand-in for files and sockets under the interpreter.
+class AsyncStringReader with AsyncRead:
+    data: text
+
+    fn read(size: i64) -> Future<Result<[u8], IoError>>:
+        Future.from_value(Ok(_spec_text_to_bytes(self.data)))
+
+    fn read_exact(size: i64) -> Future<Result<[u8], IoError>>:
+        self.read(size)
+
+    fn read_all() -> Future<Result<[u8], IoError>>:
+        self.read(0)
+
+    fn read_text() -> Future<Result<text, IoError>>:
+        Future.from_value(Ok(self.data))
+
+    fn read_line() -> Future<Result<text, IoError>>:
+        Future.from_value(Ok(self.data))
+
+# Byte/text conversion for the in-memory stand-ins (ASCII payloads only).
+fn _spec_text_to_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+fn _spec_bytes_to_text(data: [u8]) -> text:
+    var out = ""
+    for b in data:
+        out = out + char_from_code(b as i64)
+    out
+
+# Resolve an already-ready future to its text, or a marker that fails the oracle.
+fn _ready_text(f: Future<Result<text, IoError>>) -> text:
+    match f.poll():
+        Poll.Ready(result):
+            match result:
+                Ok(value): value
+                Err(err): "ERR:" + err.message
+        Poll.Pending: "PENDING"
+
+fn _ready_bytes(f: Future<Result<[u8], IoError>>) -> text:
+    match f.poll():
+        Poll.Ready(result):
+            match result:
+                Ok(data):
+                    var parts: [text] = []
+                    for b in data:
+                        parts.push("{b as i64}")
+                    parts.join(",")
+                Err(err): "ERR:" + err.message
+        Poll.Pending: "PENDING"
+
+fn _ready_unit(f: Future<Result<(), IoError>>) -> text:
+    match f.poll():
+        Poll.Ready(result):
+            match result:
+                Ok(_): "ok"
+                Err(err): "ERR:" + err.message
+        Poll.Pending: "PENDING"
+
+# In-memory AsyncWrite + AsyncClose stand-in that records what reached it.
+class SpecMemoryWriter with AsyncWrite, AsyncClose:
+    written: text
+
+    fn write(data: [u8]) -> Future<Result<i64, IoError>>:
+        self.written = self.written + _spec_bytes_to_text(data)
+        Future.from_value(Ok(data.len()))
+
+    fn write_all(data: [u8]) -> Future<Result<(), IoError>>:
+        self.write(data).then(\r:
+            Future.from_value(Ok(())))
+
+    fn write_text(s: text) -> Future<Result<(), IoError>>:
+        self.write_all(_spec_text_to_bytes(s))
+
+    fn flush() -> Future<Result<(), IoError>>:
+        Future.from_value(Ok(()))
+
+    me close() -> Future<Result<(), IoError>>:
+        Future.from_value(Ok(()))
+
+    fn is_open() -> bool:
+        true
+
+describe "AsyncBufferedReader byte conversion":
+    # @manual scenario evidence
+    it "decodes text without text.from_bytes":
+        # @req REQ-SSPEC-UNIT
+        step("decodes text without text.from_bytes")
+        val raw = AsyncMemoryReader.new([111u8, 107u8, 255u8])
+        val reader = AsyncBufferedReader.with_capacity(raw, 2)
+        match reader.read_text().poll():
+            Poll.Ready(result):
+                match result:
+                    Ok(text_value):
+                        expect(text_value).to_equal("ok?")
+                    Err(err):
+                        expect(err.message).to_equal("")
+            Poll.Pending:
+                expect("pending").to_equal("")
+
+    it "preserves line controls while decoding buffered lines":
+        # @req REQ-SSPEC-UNIT
+        step("preserves line controls while decoding buffered lines")
+        val raw = AsyncMemoryReader.new([111u8, 107u8, 10u8])
+        val reader = AsyncBufferedReader(inner: raw, buf: [111u8, 107u8, 10u8], buf_size: 4, pos: 0, filled: 3)
+        match reader.read_line().poll():
+            Poll.Ready(result):
+                match result:
+                    Ok(text_value):
+                        expect(text_value).to_equal("ok\n")
+                    Err(err):
+                        expect(err.message).to_equal("")
+            Poll.Pending:
+                expect("pending").to_equal("")
+
+
+# ============================================================================
+# AsyncBufferedReader
+# ============================================================================
+
+describe "AsyncBufferedReader":
+    # ## Async Buffered Read Wrapper
+    #
+    # Reduces async read calls with an in-memory buffer.
+
+    context "construction":
+        it "documents default construction":
+            # @req REQ-SSPEC-UNIT
+            step("documents default construction")
+            # val raw = await AsyncFileHandle.read_file("data.csv")?
+            # val reader = AsyncBufferedReader.new(raw)
+            # expect reader.buf_size == 8192
+            val reader = AsyncBufferedReader.new(AsyncMemoryReader.new([97u8, 98u8]))
+            expect(reader.buf_size).to_equal(8192)  # oracle: default capacity is DEFAULT_BUF_SIZE
+            expect(reader.buffered_bytes()).to_equal(0)  # oracle: nothing is read until the first read call
+            assert_true(reader.is_open())  # oracle: a plain AsyncRead source with no closer reports open
+
+        it "documents custom capacity":
+            # @req REQ-SSPEC-UNIT
+            step("documents custom capacity")
+            # val raw = await AsyncFileHandle.read_file("data.csv")?
+            # val reader = AsyncBufferedReader.with_capacity(raw, 16384)
+            # expect reader.buf_size == 16384
+            val reader = AsyncBufferedReader.with_capacity(AsyncMemoryReader.new([1u8, 2u8, 3u8, 4u8, 5u8]), 2)
+            expect(_ready_bytes(reader.read(5))).to_equal("1,2")  # oracle: one refill pulls at most buf_size bytes from the source
+            expect(_ready_bytes(reader.read(5))).to_equal("3,4")  # oracle: the next refill continues where the source left off
+
+    context "reading":
+        # ### Async Buffered Reading
+
+        it "documents read_text":
+            # @req REQ-SSPEC-UNIT
+            step("documents read_text")
+            # val raw = await AsyncFileHandle.read_file("data.txt")?
+            # val reader = AsyncBufferedReader.new(raw)
+            # val content = await reader.read_text()?
+            val reader = AsyncBufferedReader.new(AsyncMemoryReader.new([104u8, 105u8, 10u8, 33u8]))
+            expect(_ready_text(reader.read_text())).to_equal("hi\n!")  # oracle: read_text decodes every remaining byte, newline included
+
+        it "documents read_line":
+            # @req REQ-SSPEC-UNIT
+            step("documents read_line")
+            # val raw = await AsyncFileHandle.read_file("data.csv")?
+            # val reader = AsyncBufferedReader.new(raw)
+            # val header = await reader.read_line()?
+            # val row1 = await reader.read_line()?
+            val csv: [u8] = [97u8, 44u8, 98u8, 10u8, 49u8, 44u8, 50u8, 10u8]
+            val reader = AsyncBufferedReader(inner: AsyncMemoryReader.new([]), closer: None, buf: csv, buf_size: 16, pos: 0, filled: 8)
+            expect(_ready_text(reader.read_line())).to_equal("a,b\n")  # oracle: the header line ends at the first 0x0A
+            expect(_ready_text(reader.read_line())).to_equal("1,2\n")  # oracle: the cursor advances past the header to row 1
+            expect(reader.buffered_bytes()).to_equal(0)  # oracle: both lines consumed the whole buffer
+
+        it "documents read_all":
+            # @req REQ-SSPEC-UNIT
+            step("documents read_all")
+            # val raw = await AsyncFileHandle.read_file("data.bin")?
+            # val reader = AsyncBufferedReader.new(raw)
+            # val data = await reader.read_all()?
+            val reader = AsyncBufferedReader.new(AsyncMemoryReader.new([7u8, 8u8, 9u8]))
+            expect(_ready_bytes(reader.read_all())).to_equal("7,8,9")  # oracle: an empty buffer delegates read_all to the source
+
+    context "close":
+        it "documents async close":
+            # @req REQ-SSPEC-UNIT
+            step("documents async close")
+            # val raw = await AsyncFileHandle.read_file("data.txt")?
+            # val reader = AsyncBufferedReader.new(raw)
+            # await reader.close()?
+            var reader = AsyncBufferedReader.new(AsyncMemoryReader.new([1u8]))
+            expect(_ready_unit(reader.close())).to_equal("ok")  # oracle: closing a reader without a closer resolves Ok
+            assert_true(reader.is_open())  # oracle: with no AsyncClose view there is nothing to mark closed
+
+    it "custom capacity":
+        # @req REQ-IO-ASYNC-BUF-002
+        # @capture(statistics): custom reader buffer size vs the 16KB request
+        step("Construct the buffered reader with with_capacity(16384) and read back its buffer size")
+        val reader = AsyncBufferedReader.with_capacity(AsyncStringReader(data: "alpha\nbeta"), 16384)  # oracle: the requested capacity is honored verbatim in bytes
+        expect(reader.buf_size).to_equal(16384)  # oracle: with_capacity must size the buffer to the caller's 16KB request, not the 8KB default
+
+    it "default construction":
+        # @req REQ-IO-ASYNC-BUF-001
+        # @capture(statistics): default reader buffer size vs the 8KB default
+        step("Construct the buffered reader with the default factory and read back its buffer size")
+        # NOTE: field reads precede any async call — the receiver is untouched.
+        val reader = AsyncBufferedReader.new(AsyncStringReader(data: "alpha\nbeta"))
+        expect(reader.buf_size).to_equal(8192)  # oracle: DEFAULT_BUF_SIZE pins the default buffer at 8KB to bound per-reader memory
+        expect(reader.pos).to_equal(0)  # oracle: a fresh reader has consumed nothing, so the read cursor starts at 0
+
+# ============================================================================
+# AsyncBufferedWriter
+# ============================================================================
+
+describe "AsyncBufferedWriter":
+    # ## Async Buffered Write Wrapper
+    #
+    # Batches async writes in an in-memory buffer.
+
+    context "construction":
+        it "documents default construction":
+            # @req REQ-SSPEC-UNIT
+            step("documents default construction")
+            # val raw = await AsyncFileHandle.create("output.log")?
+            # val writer = AsyncBufferedWriter.new(raw)
+            val sink = SpecMemoryWriter(written: "")
+            val writer = AsyncBufferedWriter.new(sink)
+            expect(_ready_unit(writer.write_text("abc"))).to_equal("ok")  # oracle: a small write is accepted
+            expect(writer.pos).to_equal(3)  # oracle: a write below capacity stays in the 8KB buffer
+            expect(sink.written).to_equal("")  # oracle: nothing reaches the sink before a flush
+
+        it "documents custom capacity":
+            # @req REQ-SSPEC-UNIT
+            step("documents custom capacity")
+            # val raw = await AsyncFileHandle.create("output.log")?
+            # val writer = AsyncBufferedWriter.with_capacity(raw, 32768)
+            val sink = SpecMemoryWriter(written: "")
+            val writer = AsyncBufferedWriter.with_capacity(sink, 4)
+            expect(_ready_unit(writer.write_text("ab"))).to_equal("ok")  # oracle: fits in the 4-byte buffer
+            expect(_ready_unit(writer.write_text("cde"))).to_equal("ok")  # oracle: overflowing write flushes the earlier bytes first
+            expect(sink.written).to_equal("ab")  # oracle: only the buffered prefix was flushed to the sink
+            expect(writer.pos).to_equal(3)  # oracle: the overflowing write now occupies the buffer
+
+    context "writing":
+        # ### Async Buffered Writing
+
+        it "documents buffered write + flush":
+            # @req REQ-SSPEC-UNIT
+            step("documents buffered write + flush")
+            # val raw = await AsyncFileHandle.create("output.log")?
+            # val writer = AsyncBufferedWriter.new(raw)
+            # await writer.write_text("line 1\\n")?
+            # await writer.write_text("line 2\\n")?
+            # await writer.flush()?
+            val sink = SpecMemoryWriter(written: "")
+            val writer = AsyncBufferedWriter.new(sink)
+            expect(_ready_unit(writer.write_text("line 1\n"))).to_equal("ok")  # oracle: buffered
+            expect(_ready_unit(writer.write_text("line 2\n"))).to_equal("ok")  # oracle: buffered
+            expect(writer.pos).to_equal(14)  # oracle: both lines are held in the buffer
+            expect(_ready_unit(writer.flush())).to_equal("ok")  # oracle: flush resolves Ok
+            expect(writer.pos).to_equal(0)  # oracle: flush empties the buffer
+            expect(sink.written).to_equal("line 1\nline 2\n")  # oracle: flush delivers the bytes in order
+
+    context "close flushes":
+        # ### Auto-Flush on Close
+
+        it "documents close auto-flush":
+            # @req REQ-SSPEC-UNIT
+            step("documents close auto-flush")
+            # val raw = await AsyncFileHandle.create("output.log")?
+            # val writer = AsyncBufferedWriter.new(raw)
+            # await writer.write_text("auto-flushed\\n")?
+            # await writer.close()?  # flushes then closes inner
+            val sink = SpecMemoryWriter(written: "")
+            var writer = AsyncBufferedWriter.new(sink)
+            expect(_ready_unit(writer.write_text("auto-flushed\n"))).to_equal("ok")  # oracle: buffered
+            expect(_ready_unit(writer.close())).to_equal("ok")  # oracle: close resolves Ok
+            expect(writer.pos).to_equal(0)  # oracle: close flushed the buffer
+            expect(sink.written).to_equal("auto-flushed\n")  # oracle: buffered bytes reach the sink on close
+
+    it "custom capacity":
+        # @req REQ-IO-ASYNC-BUF-008
+        # @capture(statistics): custom writer buffer size vs the 32KB request
+        step("Construct the buffered writer with with_capacity(32768) and read back its buffer size")
+        val writer = AsyncBufferedWriter.with_capacity(SpecMemoryWriter(written: ""), 32768)  # oracle: the requested capacity is honored verbatim in bytes
+        expect(writer.buf_size).to_equal(32768)  # oracle: with_capacity must size the write buffer to the caller's 32KB request
+
+    it "default construction":
+        # @req REQ-IO-ASYNC-BUF-007
+        # @capture(statistics): default writer buffer size vs the 8KB default
+        step("Construct the buffered writer with the default factory and read back its buffer size and cursor")
+        val writer = AsyncBufferedWriter.new(SpecMemoryWriter(written: ""))
+        expect(writer.buf_size).to_equal(8192)  # oracle: DEFAULT_BUF_SIZE pins the default write buffer at 8KB
+        expect(writer.pos).to_equal(0)  # oracle: a fresh writer has buffered nothing, so the fill cursor starts at 0
+
+# ============================================================================
+# Composition with Different Async Types
+# ============================================================================
+
+describe "Async Buffer Composition":
+    # ## Wrapping Different AsyncRead/AsyncWrite Types
+    #
+    # AsyncBufferedReader/Writer work with any async I/O implementor.
+
+    context "wrapping AsyncFileHandle":
+        it "documents file buffering":
+            # @req REQ-SSPEC-UNIT
+            step("documents file buffering")
+            # val fh = await AsyncFileHandle.read_file("big.csv")?
+            # val reader = AsyncBufferedReader.new(fh)
+            # while true:
+            #     val line = await reader.read_line()?
+            #     if line.is_empty(): break
+            #     process(line)
+            val data: [u8] = [120u8, 10u8, 121u8, 10u8, 122u8, 10u8]
+            val reader = AsyncBufferedReader(inner: AsyncMemoryReader.new([]), closer: None, buf: data, buf_size: 8, pos: 0, filled: 6)
+            var lines: [text] = []
+            while reader.buffered_bytes() > 0:
+                lines.push(_ready_text(reader.read_line()))
+            expect(lines.len()).to_equal(3)  # oracle: one read_line per buffered line
+            expect(lines.join("")).to_equal("x\ny\nz\n")  # oracle: lines are returned in order with their terminators
+
+    context "wrapping AsyncTcpStream":
+        it "documents network buffering":
+            # @req REQ-SSPEC-UNIT
+            step("documents network buffering")
+            # val stream = await AsyncTcpStream.connect("127.0.0.1:8080")?
+            # val reader = AsyncBufferedReader.new(stream)
+            # val header = await reader.read_line()?
+            val reader = AsyncBufferedReader.new(AsyncStringReader(data: "HTTP/1.1 200 OK"))
+            expect(_ready_text(reader.read_line())).to_equal("HTTP/1.1 200 OK")  # oracle: with no buffered newline, read_line delegates to the stream

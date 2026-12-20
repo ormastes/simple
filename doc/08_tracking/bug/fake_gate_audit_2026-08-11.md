@@ -1,0 +1,450 @@
+# Fake-gate audit — specs that cannot detect a violation (2026-08-11)
+
+**Status:** OPEN 2026-11-11 — lane ne8 re-verified: the requested sixth guard now exists and passes, but it is tracked unwired, and the formatter/depgraph + literal-only redesign follow-ups remain (see addendum).
+
+A *fake gate* is a spec that is structurally incapable of failing, or that
+measures something other than what its name claims. It is worse than no spec:
+it is cited as evidence.
+
+Three specimens were found by accident on 2026-08-10 (`cli_help_alignment_spec`
+literal-vs-literal; `multiarch_audit_report` hardcoded output; four interpreter
+source-grep specs). This audit searched for the rest systematically.
+
+Detector: `scripts/check/` has no gate for this yet — see "Follow-up" below.
+The scan used for this pass is recorded in the Method section.
+
+---
+
+## Method, and a correction to the first-pass numbers
+
+A first-pass grep for `expect(` / `assert_` / `to_equal` reported **1,099**
+assertion-free spec files. **That number is wrong** and is recorded here so it
+is not re-quoted. Three assertion idioms in this tree do not match it:
+
+- the **paren-less** form `expect path.ends_with(".spl") == true`
+- `check(...)` / `check_msg(...)` (165 + 83 uses in the sampled subset alone)
+- `should_equal(...)` / `should_contain(...)` / `should_be_true(...)`
+
+The paren-less form was **verified to be a real assertion**, not a no-op: a
+probe spec asserting `expect 1 == 2` and `expect "hello.spl".ends_with(".ZZZ")
+== true` returned `Results: 1 total, 0 passed, 1 failed`, exit 1. It fails
+correctly. Any audit that treats `expect X == Y` as a fake gate is wrong.
+
+Corrected scan (all idioms, excluding `test/fixture*`):
+**125 spec files contain no assertion of any kind; 56 of those declare `it`
+blocks** (28 unique + their `test/unit` mirrors).
+
+---
+
+## Pattern inventory
+
+### P1 — Literal-vs-literal (assert a property of a string the spec just wrote)
+
+The confirmed specimen shape. **`test/01_unit/app/tooling/command_dispatch_spec.spl`
+is the largest instance found and is the one fixed in this change.**
+
+| file | lines | what it purported to test | what it actually tested |
+|---|---|---|---|
+| `test/01_unit/app/tooling/command_dispatch_spec.spl` (+ `test/unit/` mirror) | 46-98 (was 39-91) | `describe "Simple app files exist"` — 12 `it` blocks, one per migrated command | Each bound `val path = "src/app/<tool>/main.spl"` then asserted `path.ends_with(".spl")`. True by construction for any string. **Never touched the filesystem.** |
+
+The rest of that same file (~100 further `it` blocks: guard naming, flag
+detection, path resolution) is the *same* shape — it authors a list of strings
+and asserts properties of its own literals. It measures no product code. Only
+section 1 is fixed here because only section 1 made a checkable claim about the
+repository; the remainder needs a redesign, not a patch. **Filed, not fixed.**
+
+### P2 — Kill-switch constant (whole spec gated behind a `false`)
+
+New pattern, not in the original three. A module-level or block-level constant
+is set to `false` and every assertion sits behind `if <const>:`, with an `else`
+that prints `SKIP`. Permanently green; the runner reports the `it` blocks as
+passing examples.
+
+| file:line | evidence |
+|---|---|
+| `test/02_integration/compiler/core_interpreter_intensive_spec.spl:11` (+ `test/integration/` mirror) | `val _can_run = false`; 6 `it` blocks; **imports commented out**; calls `run_expr_ok` / `run_ok` which are **never defined anywhere in the file or repo** |
+| `test/02_integration/compiler/c_backend_e2e_spec.spl:15` (+ mirror) | `val _can_run = false` |
+| `test/01_unit/app/tooling/coverage_spec.spl:20,30,134` (+ mirror) | `val enabled = false` ×3 |
+| `test/01_unit/app/tooling/startup_spec.spl:99` (+ mirror) | `val enabled = false` |
+| `test/01_unit/compiler/backend/stub_elimination_spec.spl:35` (+ mirror) | `val enabled = false` |
+| `test/01_unit/lib/gpu/engine2d/ffi_dispatch_spec.spl:47` (+ mirror) | `val available = false` |
+| `test/01_unit/app/mcp_unit/logger_rotation_spec.spl:29` (+ mirror) | `val logger_available = false` |
+| `test/03_system/feature/usage/cli_args_file_spec.spl:87` (+ `test/feature/` mirror) | `val prefetch_enabled = false` |
+| `test/05_perf/pure_dl_perf.spl:76` (+ `test/perf/` mirror) | `val ffi_available = false  # Set to true when FFI is actually available` |
+
+**11 unique files, 22 sites with mirrors.** A broader `print "SKIP"` scan
+matched **143 files** — that superset needs triage.
+
+### P3 — Scaffold bodies (`pass` with the assertion in a comment) — SSDOC-ORA-001
+
+56 spec files declare `it` blocks and contain **zero** assertions. The dominant
+shape is a `pass` body with the intended oracle commented out directly above it:
+
+```
+it "converts to text":
+    # SimdElementType.I32.to_text() == "i32"
+    pass
+```
+
+Largest instances (`it`-block count, unique file — each also has a `test/unit`
+mirror):
+
+| its | file |
+|---|---|
+| 61 | `test/01_unit/compiler/native/simd_check_spec.spl` |
+| 61 | `test/01_unit/app/test_runner/quickcheck_spec.spl` |
+| 61 | `test/01_unit/app/interpreter/ast_convert_expr_spec.spl` |
+| 55 | `test/01_unit/compiler/semantics/const_keys_spec.spl` |
+| 41 | `test/01_unit/compiler/macros/macro_check_spec.spl` |
+| 31 | `test/system/coupling_analysis_spec.spl` |
+| 25 | `test/01_unit/compiler/mir/mir_opt_benchmark_spec.spl` |
+| 15 | `test/03_system/feature/usage/gc_managed_default_spec.spl` |
+| 8 | `test/03_system/feature/usage/context_blocks_spec.spl` |
+| 7 | `test/03_system/app/simple_wm/feature/wm_glass_theme_host_simpleos_spec.spl` |
+
+That is **≈380 green "examples" that assert nothing**, in the top 10 files alone.
+
+### P4 — Source-grep-as-behaviour
+
+246 spec files (excluding fixtures/mirrors) read source with
+`rt_file_read_text` and assert only `to_contain` / `index_of` on the text. Not
+all are illegitimate — a *structural regression pin* is a valid artifact when it
+says so. The illegitimate case is one that stands in for behavioural coverage
+that is believed to exist.
+
+**The four named interpreter specs — root cause now proven, see below.**
+
+---
+
+## Root cause behind the four interpreter grep-specs — MEASURED, not assumed
+
+`evalops_export_and_text_at_spec.spl`, `dict_literal_dispatch_spec.spl`,
+`text_byte_at_dispatch_spec.spl` and `option_result_method_dispatch_spec.spl`
+are `rt_file_read_text` + `to_contain`. Three of the four carry an explicit
+"ENGINE NOTE" saying a behavioural version *cannot* be written because a spec
+that imports the interpreter fails to compile.
+
+**That excuse was tested and is TRUE.** A minimal probe:
+
+```
+use compiler.frontend.core.interpreter.{core_interpret_expr, val_get_int}
+describe "probe": 
+    it "evaluates 1 + 2 * 3":
+        expect(val_get_int(core_interpret_expr("1 + 2 * 3"))).to_equal(7)
+```
+
+→ `error: semantic: variable 'cache_initialized' not found`
+→ `error: test-runner: spec executed nothing (zero-examples)`, exit 1.
+
+This is the known cross-module module-level-global defect (`value.spl`'s
+globals). It is a **compiler defect, not a spec defect**, and it is the reason
+these four specs are structural. They should NOT be rewritten as behavioural
+specs until it is fixed — doing so produces a spec that cannot load at all.
+
+Two corrections to the original report of specimen 3:
+
+1. `val_struct_upsert_field` is **not** an uncalled function. It has three live
+   call sites (`_EvalOps/access_literal_assign_eval.spl:656`,
+   `_EvalOps/call_method_eval.spl:661`, `eval_stmts.spl:314`), a definition at
+   `value.spl:288` and an export at `__init__.spl:169`. It "never runs" only in
+   the sense that the whole pure-Simple interpreter is unreachable from the
+   spec harness — which is the finding below.
+2. `text_byte_at_dispatch_spec.spl` and `option_result_method_dispatch_spec.spl`
+   are **not** purely structural: each opens with a genuinely behavioural `it`
+   block that executes on the host engine. Only `dict_literal_dispatch_spec.spl`
+   is 100% source-grep with no behavioural block and no engine note.
+
+### The finding that matters
+
+**The pure-Simple core interpreter has ZERO executing test coverage.** The only
+spec that drives it (`core_interpreter_intensive_spec.spl`) is kill-switched to
+`false` with undefined helpers, and any spec that tries to drive it directly
+dies on `cache_initialized`. Every "interpreter" spec in `test/01_unit/compiler/
+interpreter/` is a source-text pin standing in for that void.
+
+Unblock condition: fix cross-module module-level global initialisation so an
+importer of `compiler.frontend.core.interpreter` can call `core_interpret_expr`.
+
+---
+
+## Fixed in this change
+
+### `test/01_unit/app/tooling/command_dispatch_spec.spl` (+ byte-identical `test/unit/` mirror)
+
+The 12 tautological `it` blocks are replaced by one that reads the filesystem,
+carries a manual-first docstring, a `# @req` tag, and **two in-spec controls**
+so it cannot pass vacuously:
+
+- negative control: `assert_false(app_entry_exists("src/app/__no_such_app__/main.spl"))`
+- positive control: `assert_true(app_entry_exists("src/app/lint/main.spl"))`
+- non-vacuity: `assert_equal(checked, 12)`
+
+**It is RED, and that is the correct artifact** — it immediately exposed a real
+drift the fake gate had hidden for its entire life:
+
+```
+✗ has a main.spl on disk for every command dispatch routes to Simple
+  assert_equal failed: expected , got src/app/formatter/main.spl src/app/depgraph/main.spl
+Results: 100 total, 99 passed, 1 failed
+```
+
+`src/app/formatter/` **does not exist at all**, and `src/app/depgraph/` exists
+but has **no `main.spl`** (only `render_adapter.spl`, `test_*.spl`). The spec's
+own header still claims "Migrated Commands (12 total)". Per
+`.claude/rules/testing.md` this is left RED and filed rather than weakened.
+
+**Fail-closed proof:** both controls pass (so the probe discriminates present
+from absent in both directions) while the real assertion fails naming exactly
+the two genuine misses. Two failed injection attempts are recorded below because
+they are themselves measurement traps worth keeping.
+
+---
+
+## Measurement traps hit while doing this audit
+
+1. **A spec can fail for a reason that is not your assertion.** The first run of
+   the rewritten spec was RED and was briefly read as "the oracle works". The
+   actual message was `semantic: function 'step' not found` — `step()` needs
+   `use std.spec.{step}` and the block never reached its assertions. Always read
+   the failure *message*, never just the exit code or the ✗.
+2. **`use std.spec` / `use std.io_runtime` can blow the daemon budget.** Adding
+   either import to this spec turned the whole file into
+   `reason=daemon-worker-timeout budget_ms=15191` / `26063` — zero `it` blocks
+   run, exit 255. Resolved by using the `rt_file_read_text` extern (no import)
+   and plain `# STEP:` comments. **A modern-SSpec rewrite can silently cost you
+   the entire file.**
+3. **Creating files to inject a violation perturbs the module graph.** Writing
+   `src/app/formatter/main.spl` (containing `fn main()`) to force a GREEN made
+   the run exit 255 outright — the known wildcard-imported-`main` phantom
+   failure. Injection must not add entry points.
+4. **The daemon is flaky under load.** Identical invocations produced
+   `daemon-worker-timeout` (16s), then `daemon-no-response` (120s), then a
+   clean `Results: 100 total`. Re-run before concluding.
+
+---
+
+## Follow-up (not done here)
+
+- **No automated gate exists for any of this.** The five pre-push guards do not
+  look at spec content. A sixth guard should fail-close on: a spec file with
+  `it` blocks and zero assertions; a module-level `val <x> = false` that gates
+  every assertion; and `expect(<literal>).to_equal(<literal>)`.
+- Triage the 143-file `print "SKIP"` superset.
+- Fix or delete the 56 assertion-free `it`-declaring spec files (SSDOC-ORA-001).
+- Redesign the remaining ~100 literal-only `it` blocks in
+  `command_dispatch_spec.spl`.
+- File the missing `src/app/formatter/main.spl` and `src/app/depgraph/main.spl`
+  (or correct the dispatch table's migrated-command list) to clear the new RED.
+
+---
+
+## 2026-11-11 addendum — lane ne8 (P3 traverse, batch ne8)
+
+**Verdict: LIVE — the audit's follow-up list is partially discharged; residue remains. Kept
+OPEN.**
+
+Follow-up state measured at release tip (branch `work/p3-ne8-20261111`, seed 46fe8f6b6def):
+
+- **"A sixth guard should exist" — DONE (guard exists, green, but tracked unwired).**
+  `scripts/check/check-vacuous-specs.shs` is a fail-closed detector for exactly the requested
+  family: V0 no-assert-file, V1 zero-assert `it`, V2 literal-subject assertion
+  (`expect(<literal>).to_equal(<literal>)` class), V3 tautology, V4 weak-contain, V5 shape-only,
+  V6 stub-helper. Fatal 22-fixture `--selftest` PASSES (22/22); full corpus run PASSES —
+  "21917 files scanned, 23056 flagged" against the frozen 56-file zero-assertion baseline
+  (`scripts/check/vacuous_spec_zero_assertion_baseline.txt`). It is deliberately tracked as an
+  unwired guard (`scripts/check/guard_wiring_unwired_baseline.txt:335`) with its fail-open
+  patterns pinned in `scripts/check/silent_fail_open_baseline.txt:561`; promoting it to a push
+  gate is a governance decision still open. The SSDOC-ORA-001 "No real executed assertion"
+  class also lives in `src/app/sspec_maintain/rules.spl` for `sspec-maintain scan`.
+- **`print "SKIP"` kill-switch superset — appears DISCHARGED:** a precise
+  `print "SKIP"` scan over `test/` (fixtures excluded) now matches **0 files** (was a 143-file
+  superset).
+- **formatter/depgraph — STILL OPEN:** `src/app/formatter/main.spl` and
+  `src/app/depgraph/main.spl` still do not exist, and `test/01_unit/app/tooling/
+  command_dispatch_spec.spl` still contains the literal-only `it` blocks ("formatter app
+  path", "depgraph app path" asserting properties of `val path = "src/app/..."` literals).
+  No separate bug doc for this pair was found under `doc/08_tracking/bug/`.
+- **command_dispatch_spec remainder — STILL OPEN:** the ~100 literal-only `it` blocks outside
+  section 1 were not redesigned in this lane (the doc itself classifies that as "needs a
+  redesign, not a patch").
+
+## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
+
+**LIVE (confirmed)** — ne8: the requested sixth guard exists (check-vacuous-specs.shs, 22/22 selftest, corpus PASS) but is deliberately tracked unwired — promotion is a governance decision. formatter/depgraph literal-only blocks + command_dispatch_spec redesign remain.
+
+
+---
+
+## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
+
+**Verdict: LIVE (deferred).** Prior-lane state stands at this base: `check-vacuous-specs.shs` exists, selftest green, deliberately tracked unwired; formatter/depgraph + literal-only redesign follow-ups remain; `src/app/formatter/main.spl` / `src/app/depgraph/main.spl` still absent. Promoting the guard to a push gate is a governance decision outside a P3 lane.
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64):
+- `sh scripts/check/check-vacuous-specs.shs --selftest` passes (`22/22 fixtures behaved correctly`), and remains tracked unwired at `scripts/check/guard_wiring_unwired_baseline.txt:334`.
+- `SIMPLE_LIB=src bin/simple test test/01_unit/app/tooling/command_dispatch_spec.spl --mode=interpreter` passes (`144 total, 144 passed, 0 failed`; `formatter app path` now points at `src/app/cli/lint_entry.spl`), while `src/app/formatter/` still does not exist, `src/app/depgraph/` still has no `main.spl`, and literal-only blocks outside section 1 remain unredesigned.
+
+
+## Update 2026-11-30 (lane p3-x4, Windows host, `work/p3-x4-20261129`)
+
+**Fixed here — the last literal-only blocks in section 1 of `command_dispatch_spec.spl`.**
+Two `it` blocks still asserted `path.ends_with(".spl")` on a string the spec had
+just written (`test-daemon ...`, `test daemon child runs ...`), and a third
+(`depgraph app path`) asserted the same of `src/app/depgraph/main.spl`, which
+does not exist and is not a dispatched command (no `depgraph` entry in
+`src/app/cli/command_registry.spl` or the CLI main). The first two now call
+`rt_file_exists_str(path)`; the third is replaced by a negative control (`src/app/__no_such_app__/main.spl`) that
+must answer `false` for that missing path.
+
+- Clean run (`C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/app/tooling/command_dispatch_spec.spl`):
+  `Results: 144 total, 144 passed, 0 failed`, rc 0.
+- Deliberately broken fixture (temporary edit, reverted): test_daemon path
+  changed to `src/app/test_daemon/__gone__.spl` and the negative control pointed
+  at the existing `src/app/lint/main.spl`:
+  `✗ test-daemon routes through lightweight daemon app path`,
+  `✗ rejects a dispatch target that is not on disk`,
+  `Results: 144 total, 142 passed, 2 failed`, rc 1. The failures are these
+  assertions, not a load error.
+
+**New finding — the "sixth guard" `check-vacuous-specs.shs` is itself a fake gate.**
+Its only scan verdict is an unconditional `echo "PASS — $scanned files scanned,
+$nflag flagged"; exit 0`. Measured on this tree it reports
+`PASS — 22982 files scanned, 22734 flagged`, rc 0 (42m50s on this Windows host).
+No finding count can turn it red. Only a sweep error can (exit 2). Wiring it
+anywhere as-is would add a gate that cannot detect a violation.
+
+A ratchet against the existing frozen list was evaluated and **not added**,
+because the two predicates disagree almost completely:
+
+| set | count |
+|---|---|
+| shell V0 `NO_ASSERT_FILE` files | 556 |
+| `scripts/check/vacuous_spec_zero_assertion_baseline.txt` (runner's zero-evaluated-expectation list, read by `test_runner_single.spl` / `test_executor_parsing.spl`) | 44 |
+| in both | 3 |
+| V0 but not baselined | 553 (incl. `test/01_unit/app/complete/*_complete_spec.spl`, `src/lib/*/test/{coverage,mcdc}_spec.spl`, `scripts/check/fixtures/*`) |
+| baselined but not V0 | 41 |
+
+The baseline's header says each listed file "contains no assertion call of any
+kind". Yet 41 of its 44 entries are not V0, and two sampled entries are full of
+assertions: `grep -cE "expect|assert|check\("` gives 56 for
+`test/01_unit/compiler/backend/avx2_cmp_emit_spec.spl` and 176 for
+`test/01_unit/compiler/hir/hir_eval_spec.spl`. Those lines are probably stale:
+the specs were fixed but their lines were never deleted. The runner, which only
+consults the list under `SIMPLE_TEST_VACUOUS_STRICT=1`, cannot notice that.
+They were not deleted here, because each needs a strict-mode run to confirm.
+Reusing the baseline for V0 would be RED on 553 files, and a second frozen V0
+list would be a new policy artefact. That choice is for the owner. Remaining work, still open:
+(a) give the guard a failing verdict (V0 ratchet with its own reviewed list, or
+a scoped `test/` corpus) and then wire it into `code-idiom-gates.yml`;
+(b) the ~100 literal-only blocks in sections 2+ of `command_dispatch_spec.spl`;
+(c) the 553 V0 files.
+
+## Resolved 2026-12-01
+
+- `test/01_unit/app/test_runner/quickcheck_spec.spl` and `test/01_unit/app/test_runner/integration_spec.spl` were deleted (100% `pass` skeletons, zero `expect`, API `Rng`/`IntGen`/`ExpectedResult` absent from `src/`); implement-or-delete.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`):
+  - `sh scripts/check/check-vacuous-specs.shs --selftest` -> `PASS — selftest only, 22 fixtures checked, 0 flagged in corpus`.
+  - `test/01_unit/app/tooling/command_dispatch_spec.spl` -> `144 total, 144 passed, 0 failed`.
+- `check-vacuous-specs.shs` still exits 0 unconditionally on corpus scan and remains unwired; sections 2+ of `command_dispatch_spec.spl` and V0 baseline ratchet remain open.
+
+## 2026-12-14 release branch update
+
+The code-idiom workflow runs `check-vacuous-specs.shs --range BASE..HEAD`
+on committed changes under `test/`. A new spec without assertions or a spec
+that loses its last assertion fails. Existing V0 files can be edited without
+introducing a second frozen inventory. Other lexical findings remain advisory.
+Use `--root DIR` to enforce V0 across a directory or add `--report-only`
+for a census. A missing corpus or unreadable revision remains an error.
+
+The range fixture covers committed and working-tree differences, new and
+existing findings, deletion, empty files and incomplete scans. All 144
+command-dispatch examples passed in the compiler-library interpreter.
+Replacing the production daemon fallback with the test runner path in a
+temporary copy failed the new route assertion. TODO 1264 covers the remaining
+literal-only blocks and legacy V0 triage.
+
+## 2026-12-14 dispatch and assertion triage
+
+The dispatch suite now has 35 examples covering the registry, help routing,
+optional tools and actual test-client arguments. It retains the source-file
+and multi-target checks. The previous 144 examples included simulations of
+contradictory Rust fallback decisions. A temporary copy with a Rust override,
+missing shared-provider verb and incorrect worker-count handling failed all
+three targeted checks. The separate three-example path integrity suite passed.
+The same compiler-library table probe took 6.68 seconds before and 1.33
+seconds after building one path lookup per projection. These timings include
+interpreter startup and do not measure native CLI latency.
+
+A report-only scan under `test/` covered 25,113 files and identified 525 V0
+candidates. Both `check(false)` and `check_msg(false, ...)` from `std.spec`
+failed in the compiler-library interpreter. The scan now recognizes imported
+helpers while excluding unrelated methods and locally shadowed functions.
+Reclassifying the original 525 files left 65 V0 candidates. These include
+10 unit, 3 integration, 39 system, 4 feature and 1 performance spec plus 8
+fixtures. Only two of the original 525 paths also appeared in the runner's
+zero-expectation baseline.
+
+Within that same sample 451 files have at least one V2 constant assertion.
+A recognized helper call alone cannot establish useful coverage. TODO 1264
+tracks the remaining V0 review and TODO 1265 tracks constant assertions.
+
+### 2026-12-14 — Negated and postfix assertions
+
+The compiler-library interpreter failed both intentionally wrong controls
+(`expect_not true` and a two-element array length compared to five).
+Recognizing negated statements and known postfix matchers on simple call
+chains removes five false positives from the original sample. They cover
+audio pitch, both chained matcher specs, disk boot and QEMU smoke. This
+classifies source syntax only. The OS tests were not executed.
+TODO 1264 retains 60 candidates for review.
+
+### 2026-12-14 — Configuration and environment
+
+The four skipped config_env scenarios now read the environment and parse a
+typed SDN fixture. The compiler-library interpreter passed all four. Changing
+the worker count and supplying the missing key broke three scenarios as
+expected. The manual now includes the executed source. Removing this case
+from the 60 outstanding candidates leaves 59 for TODO 1264.
+
+### 2026-12-16 — V0 & Fake-Gate Unit Burn-Down (14 Specs)
+
+Commit `9ab806a80201cbeda46c470763f1c479dd48f473` (`IMPL_SHA`, rebased onto
+`origin/release/1.0.0`) repairs 14 V0 / fake-gate unit specs under `test/01_unit/`
+(65 passing examples total on deployed Stage-4 `rc.71` `simple.exe`, 0 failed):
+
+- `test/01_unit/app/tooling/coverage_spec.spl` (6/6 ok)
+- `test/01_unit/app/tooling/compile_commands_spec.spl` (6/6 ok)
+- `test/01_unit/app/todo/todo_parser_spec.spl` (4/4 ok)
+- `test/01_unit/app/tooling/pkg_commands_spec.spl` (5/5 ok)
+- `test/01_unit/compiler/parser/optimize_spec.spl` (5/5 ok; removed from baseline)
+- `test/01_unit/lib/ml/engine_spec.spl` (5/5 ok)
+- `test/01_unit/lib/nogc_async_mut/ml/engine_spec.spl` (5/5 ok)
+- `test/01_unit/app/tooling/startup_spec.spl` (4/4 ok)
+- `test/01_unit/app/tooling/basic_spec.spl` (4/4 ok)
+- `test/01_unit/lib/ml/linalg_spec.spl` (4/4 ok)
+- `test/01_unit/lib/nogc_async_mut/ml/linalg_spec.spl` (4/4 ok)
+- `test/01_unit/compiler/mir/mir_opt_benchmark_spec.spl` (4/4 ok; removed from baseline)
+- `test/01_unit/app/tooling/web_commands_spec.spl` (4/4 ok)
+- `test/01_unit/app/tooling/sandbox_spec.spl` (5/5 ok)
+
+Stage-4 interpreter compatibility fixes were applied in 8 production modules
+(`src/app/pkg/version.spl`, `src/lib/common/path_pure.spl`,
+`src/lib/gc_async_mut/pure/{tensor,tensor_f64,tensor_ops,training}.spl`,
+`src/lib/nogc_sync_mut/composition/cli_option_route.spl`,
+`src/lib/nogc_sync_mut/hooks/detectors/todo.spl`).
+
+Verification & corpus counts:
+- `test/02_integration`: `check-vacuous-specs.shs --root test/02_integration --report-only --tsv` reported 0 `V0_NO_ASSERT_FILE` findings.
+- `scripts/check/vacuous_spec_zero_assertion_baseline.txt`: reduced from 43 to 41 entries (`optimize_spec.spl` and `mir_opt_benchmark_spec.spl` removed); scanning the 41 remaining entries reported 4 missing from disk and 37 scanned with `0 assertion-free` (`50 flagged`).
+- Scoped `check-vacuous-specs.shs` across the 14 repaired specs went from `14 files scanned, 60 flagged, 4 assertion-free` on `HEAD` to `PASS — 14 files scanned, 0 advisory findings` (`--selftest` `24/24`).
+- `check-doc06-spec-layout-migration.shs --require-migrated`: `PASS: 18612 manuals checked` (`0` `*_spec.spl` under `doc/06_spec`; `spipe-docgen` did not run because `app.cli` fails parse on `plugins.backend_registry.full_static_backend_registry` in this lane).
+- Red/green production mutations:
+  1. `src/app/coverage/main.spl` (`get_arg` returning `default_val`): `coverage_spec.spl` failed (`Expected report.json, got ; Expected 92.5, got 80.0`), reverted -> 6/6 ok.
+  2. `src/app/pkg/version.spl` (`is_exact_package_semver` requiring 4 dot-parts): `pkg_commands_spec.spl` failed (`Expected true, got false`), reverted -> 5/5 ok.
+
+Status remains **`open`** pending broader corpus cleanup.

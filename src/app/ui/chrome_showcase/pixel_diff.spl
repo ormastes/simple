@@ -1,0 +1,303 @@
+# Pure-Simple pixel differ for the Chrome-vs-Simple catalog comparison.
+#
+# Compares a Chrome headless screenshot (PNG) against a Simple web-renderer
+# frame (binary P6 PPM) and prints one machine-readable line per page plus a
+# fail-closed verdict. No external image tool is used: PNG is decoded by
+# `common.image.png_decode` and PPM by `common.image.ppm_decode`.
+#
+# Usage:
+#   simple run src/app/ui/chrome_showcase/pixel_diff.spl <dir> <page> [page...]
+#   simple run src/app/ui/chrome_showcase/pixel_diff.spl --pair <a.png> <b.ppm>
+#   ... --ref-viewport-rows <n> ...   (before the other arguments)
+#
+# For each <page> it reads <dir>/<page>.chrome.png and <dir>/<page>.simple.ppm.
+# A pixel counts as a mismatch when any channel differs by more than TOLERANCE.
+#
+# --ref-viewport-rows <n>: `chrome --headless=new --window-size=W,H` gives the
+# page a viewport SHORTER than H (browser UI, 87 rows on Chrome 131) and pads
+# the screenshot below it. The gate therefore captures a taller window so the
+# viewport is exactly H, and states here that only the top <n> rows of the
+# reference are page. Without the option a taller reference stays a dimension
+# mismatch -- the crop is never inferred.
+
+use std.nogc_sync_mut.ui.compare_view_host.{compare_view_inspect}
+use std.sffi.cli.{cli_get_args}
+use std.io_runtime.{file_exists}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
+use common.image.png_decode.{decode_png_to_argb}
+use common.image.ppm_decode.{decode_ppm_to_argb}
+use common.ui.pixel_diff_core.{argb_channel_max_delta}
+
+val TOLERANCE: i32 = 8
+
+struct DiffResult:
+    ok: bool
+    reason: text
+    pixels: i64
+    mismatch: i64
+    mismatch_pct_x100: i64
+    max_delta: i32
+
+fn _diff_argb_rows_interp(a: [u32], b: [u32], w: i64, h: i64) -> (i64, i32):
+    """Interpreter-optimized ARGB row/block diff using bulk array ops."""
+    var mismatch: i64 = 0
+    var max_delta: i32 = 0
+    var row_a: [u32] = [0u32; w]
+    var row_b: [u32] = [0u32; w]
+    var prev_a: [u32] = [0u32; w]
+    var prev_b: [u32] = [0u32; w]
+    var prev_valid = false
+    var prev_mismatch: i64 = 0
+    var prev_max_delta: i32 = 0
+    val blk: i64 = 64
+    val sub_blk: i64 = 16
+    var y: i64 = 0
+    while y < h:  # cpu-lane-loop-ok: one iteration per image row; identical/flat blocks skip bulk
+        val off = y * w
+        row_a.write_span(a, 0, off, w)
+        row_b.write_span(b, 0, off, w)
+        if row_a != row_b:
+            if prev_valid and row_a == prev_a and row_b == prev_b:
+                mismatch = mismatch + prev_mismatch
+                if prev_max_delta > max_delta:
+                    max_delta = prev_max_delta
+            else:
+                var row_mismatch: i64 = 0
+                var row_max_delta: i32 = 0
+                var x: i64 = 0
+                while x < w:  # cpu-lane-loop-ok: one iteration per 64-pixel block
+                    var n = blk
+                    if x + n > w:
+                        n = w - x
+                    val sa = row_a.slice(x, x + n)
+                    val sb = row_b.slice(x, x + n)
+                    if sa != sb:
+                        if sa.min() == sa.max() and sb.min() == sb.max():
+                            val d = argb_channel_max_delta(sa[0], sb[0])
+                            if d > row_max_delta:
+                                row_max_delta = d
+                            if d > TOLERANCE:
+                                row_mismatch = row_mismatch + n
+                        else:
+                            val bend = x + n
+                            var mx = x
+                            while mx < bend:  # cpu-lane-loop-ok: one iteration per 16-pixel sub-block
+                                var mn = sub_blk
+                                if mx + mn > bend:
+                                    mn = bend - mx
+                                if row_a.slice(mx, mx + mn) != row_b.slice(mx, mx + mn):
+                                    var k = mx
+                                    val mend = mx + mn
+                                    while k < mend:  # cpu-lane-loop-ok: differing pixels in sub-block
+                                        val pa = row_a[k]
+                                        val pb = row_b[k]
+                                        if pa != pb:
+                                            val d = argb_channel_max_delta(pa, pb)
+                                            if d > row_max_delta:
+                                                row_max_delta = d
+                                            if d > TOLERANCE:
+                                                row_mismatch = row_mismatch + 1
+                                        k = k + 1
+                                mx = mx + mn
+                    x = x + n
+                mismatch = mismatch + row_mismatch
+                if row_max_delta > max_delta:
+                    max_delta = row_max_delta
+                prev_a.write_span(row_a, 0, 0, w)
+                prev_b.write_span(row_b, 0, 0, w)
+                prev_mismatch = row_mismatch
+                prev_max_delta = row_max_delta
+                prev_valid = true
+        y = y + 1
+    (mismatch, max_delta)
+
+pub fn diff_argb(a: [u32], aw: i32, ah: i32, b: [u32], bw: i32, bh: i32) -> DiffResult:
+    if aw != bw or ah != bh:
+        return DiffResult(ok: false, reason: "dimension mismatch " + aw.to_string() + "x" + ah.to_string() +
+            " vs " + bw.to_string() + "x" + bh.to_string(), pixels: 0, mismatch: 0, mismatch_pct_x100: 0, max_delta: 0)
+    val w = aw as i64
+    val h = ah as i64
+    val n = w * h
+    if n <= 0:
+        return DiffResult(ok: false, reason: "empty image", pixels: 0, mismatch: 0, mismatch_pct_x100: 0, max_delta: 0)
+    if a.len() < n or b.len() < n:
+        return DiffResult(ok: false, reason: "truncated pixel buffer", pixels: 0, mismatch: 0, mismatch_pct_x100: 0, max_delta: 0)
+    if heap_arrays_owned_by_value() and n >= 1024:
+        val (mismatch, max_delta) = _diff_argb_rows_interp(a, b, w, h)
+        return DiffResult(
+            ok: true, reason: "", pixels: n, mismatch: mismatch,
+            mismatch_pct_x100: (mismatch * 10000) / n, max_delta: max_delta)
+    var mismatch: i64 = 0
+    var max_delta = 0
+    var i: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: one iteration per compared pixel
+        val pa = a[i]
+        val pb = b[i]
+        if pa != pb:
+            val d = argb_channel_max_delta(pa, pb)
+            if d > max_delta:
+                max_delta = d
+            if d > TOLERANCE:
+                mismatch = mismatch + 1
+        i = i + 1
+    DiffResult(
+        ok: true, reason: "", pixels: n, mismatch: mismatch,
+        mismatch_pct_x100: (mismatch * 10000) / n, max_delta: max_delta)
+
+fn _pct_text(x100: i64) -> text:
+    val whole = x100 / 100
+    val frac = x100 - whole * 100
+    val frac_text = if frac < 10: "0" + frac.to_string() else: frac.to_string()
+    whole.to_string() + "." + frac_text
+
+fn _u32_le(d: [u8], o: i64) -> i64:
+    (d[o] as i64) | ((d[o + 1] as i64) << 8) | ((d[o + 2] as i64) << 16) | ((d[o + 3] as i64) << 24)
+
+fn _i32_le(d: [u8], o: i64) -> i64:
+    val v = _u32_le(d, o)
+    if v >= 2147483648: v - 4294967296 else: v
+
+# Uncompressed 24/32-bit BMP reader. Chrome writes PNG; a host converter
+# (sips / magick / pngtopnm) turns that into BMP when the pure-Simple PNG
+# decoder cannot read a particular stream. Kept deliberately small: only the
+# BI_RGB shapes those converters emit are accepted, anything else is an error.
+fn _decode_bmp(d: [u8]) -> Result<([u32], i32, i32), text>:
+    if d.len() < 54 or d[0] != 66u8 or d[1] != 77u8:
+        return Err("not a BMP")
+    val off = _u32_le(d, 10)
+    val w = _i32_le(d, 18)
+    val raw_h = _i32_le(d, 22)
+    val bpp = (d[28] as i64) | ((d[29] as i64) << 8)
+    if bpp != 24 and bpp != 32:
+        return Err("unsupported BMP depth " + bpp.to_string())
+    val bottom_up = raw_h > 0
+    val h = if bottom_up: raw_h else: 0 - raw_h
+    if w <= 0 or h <= 0:
+        return Err("empty BMP")
+    val bytes_per = bpp / 8
+    val row_bytes = ((w * bytes_per + 3) / 4) * 4
+    var out: [u32] = [0u32; w * h]
+    var y: i64 = 0
+    while y < h:  # cpu-lane-loop-ok: one iteration per BMP row
+        val sy = if bottom_up: h - 1 - y else: y
+        val base = off + sy * row_bytes
+        var x: i64 = 0
+        while x < w:  # cpu-lane-loop-ok: one iteration per BMP column
+            val b = base + x * bytes_per
+            if b + 2 >= d.len():
+                return Err("BMP data is truncated")
+            out[y * w + x] = ((d[b + 2] as u32) << 16) | ((d[b + 1] as u32) << 8) | (d[b] as u32)
+            x = x + 1
+        y = y + 1
+    Ok((out, w as i32, h as i32))
+
+fn _load_reference(path: text) -> Result<([u32], i32, i32), text>:
+    if not file_exists(path):
+        return Err("missing " + path)
+    val bytes = file_read_bytes(path)
+    if path.ends_with(".bmp"):
+        return _decode_bmp(bytes)
+    if path.ends_with(".ppm"):
+        val p = decode_ppm_to_argb(bytes)?
+        return Ok((p.pixels, p.width, p.height))
+    val decoded = decode_png_to_argb(bytes)
+    if val Err(e) = decoded:
+        return Err(e)
+    val img = decoded.unwrap()
+    Ok((img.pixels, img.width, img.height))
+
+fn _load_ppm(path: text) -> Result<([u32], i32, i32), text>:
+    if not file_exists(path):
+        return Err("missing " + path)
+    val img = decode_ppm_to_argb(file_read_bytes(path))?
+    Ok((img.pixels, img.width, img.height))
+
+pub fn compare_pair(png_path: text, ppm_path: text, ref_viewport_rows: i32 = 0) -> DiffResult:
+    val loaded_a = _load_reference(png_path)
+    if val Err(e) = loaded_a:
+        return DiffResult(ok: false, reason: e, pixels: 0, mismatch: 0, mismatch_pct_x100: 0, max_delta: 0)
+    val loaded_b = _load_ppm(ppm_path)
+    if val Err(e2) = loaded_b:
+        return DiffResult(ok: false, reason: e2, pixels: 0, mismatch: 0, mismatch_pct_x100: 0, max_delta: 0)
+    val a = loaded_a.unwrap()
+    val b = loaded_b.unwrap()
+    compare_view_inspect("chrome catalog " + ppm_path, "simple web", b.0, b.1, b.2, "chrome", a.0, a.1, a.2)
+    if ref_viewport_rows > 0 and a.2 > ref_viewport_rows:
+        return diff_argb(a.0, a.1, ref_viewport_rows, b.0, b.1, b.2)
+    diff_argb(a.0, a.1, a.2, b.0, b.1, b.2)
+
+fn _emit(page: text, r: DiffResult) -> bool:
+    if not r.ok:
+        print("page=" + page + " status=error reason=" + r.reason)
+        return false
+    print(
+        "page=" + page +
+        " pixels=" + r.pixels.to_string() +
+        " mismatch_px=" + r.mismatch.to_string() +
+        " mismatch_pct=" + _pct_text(r.mismatch_pct_x100) +
+        " max_delta=" + r.max_delta.to_string())
+    true
+
+fn main():
+    val args = cli_get_args()
+    var pages: [text] = []
+    var dir = ""
+    var pair_png = ""
+    var pair_ppm = ""
+    var ref_rows = 0
+    var i = 0
+    while i < args.len():  # cpu-lane-loop-ok: one iteration per CLI argument
+        val a = args[i]
+        if a == "--pair":
+            if i + 2 < args.len():
+                pair_png = args[i + 1]
+                pair_ppm = args[i + 2]
+            i = i + 3
+        elif a == "--ref-viewport-rows":
+            if i + 1 < args.len():
+                ref_rows = args[i + 1].to_i32()
+            i = i + 2
+        elif a.ends_with(".spl"):
+            i = i + 1
+        elif dir == "":
+            dir = a
+            i = i + 1
+        else:
+            pages = pages + [a]
+            i = i + 1
+    if pair_png != "":
+        val r = compare_pair(pair_png, pair_ppm, ref_rows)
+        if not _emit("pair", r):
+            print("ERROR — nothing was checked (" + r.reason + ")")
+            return
+        print("PASS — 1 page(s) compared, worst=" + _pct_text(r.mismatch_pct_x100))
+        return
+    if dir == "" or pages.len() == 0:
+        print("ERROR — nothing was checked (no pages given)")
+        return
+    var worst: i64 = 0
+    var compared = 0
+    var failed = 0
+    var j = 0
+    while j < pages.len():  # cpu-lane-loop-ok: one iteration per requested page
+        val page = pages[j]
+        # Prefer a host-converted BMP when one exists; the raw Chrome PNG
+        # otherwise.
+        val bmp = dir + "/" + page + ".chrome.bmp"
+        val reference = if file_exists(bmp): bmp else: dir + "/" + page + ".chrome.png"
+        val r = compare_pair(reference, dir + "/" + page + ".simple.ppm", ref_rows)
+        if _emit(page, r):
+            compared = compared + 1
+            if r.mismatch_pct_x100 > worst:
+                worst = r.mismatch_pct_x100
+        else:
+            failed = failed + 1
+        j = j + 1
+    if compared == 0:
+        print("ERROR — nothing was checked (0 pages compared)")
+    elif failed > 0:
+        print("FAIL — " + compared.to_string() + " page(s) compared, " +
+            failed.to_string() + " unreadable, worst=" + _pct_text(worst))
+    else:
+        print("PASS — " + compared.to_string() + " page(s) compared, worst=" + _pct_text(worst))

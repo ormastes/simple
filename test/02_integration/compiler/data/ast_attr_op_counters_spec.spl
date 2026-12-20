@@ -1,0 +1,137 @@
+"""
+## Purpose and audience
+Extends the node-attribute switch of the real compiler AST pool to the `op`
+attribute (the `i_val` slot of BINARY / UNARY / COMPOUND_ASSIGN nodes), adds
+opt-in read/write access counters per attribute so placement can be chosen from
+measured data, and latches the switch once in the compiler driver (C.2).
+Readers are compiler authors and storage owners.
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/02_integration/compiler/data/ast_attr_op_counters_spec.spl
+## Compatibility and limitations
+Interpreter lane. Default off builds no store and counts nothing.
+## Verification guidance and troubleshooting
+A fingerprint mismatch between off and on means a store changed a parse result.
+## Lifecycle links
+Research: doc/01_research/local/node_attributes.md
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+Architecture: doc/04_architecture/compiler/node_attributes.md
+Design: doc/05_design/compiler/node_attributes.md
+Requirements: doc/02_requirements/feature/node_attributes.md (REQ-006, REQ-009, REQ-010, REQ-011, REQ-012)
+"""
+# @req NODEATTR-OP-01 NODEATTR-OP-02 NODEATTR-OP-03 NODEATTR-CNT-01 NODEATTR-CNT-02 NODEATTR-DRV-01 REQ-006 REQ-009 REQ-010 REQ-011 REQ-012
+# @manual_section: Node attribute op, access counters and driver latch
+
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{env_set}
+use compiler.core.ast.{expr_attr_op_placement, expr_attr_op_present, expr_attr_access_counts, expr_attr_access_summary, expr_attr_latch_clear, expr_count, expr_get_tag, expr_get_int, expr_store_state_take, expr_store_state_install}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.common.driver_compile_options.{CompileOptions}
+use test.helpers.ast_attr_parse_fixture.{AST_ATTR_BASELINE_SHAPE_FINGERPRINT, parse_fingerprint, parse_shape_fingerprint, parse_fixed_input, parse_fixed_with}
+
+fn parse_with(config: text) -> i64:
+    parse_fixed_with(config)
+
+fn ints() -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < expr_count():
+        out.push(expr_get_int(i))
+        i = i + 1
+    out
+
+fn op_nodes() -> i64:
+    var n = 0
+    var i = 0
+    while i < expr_count():
+        val t = expr_get_tag(i)
+        if t == 7 or t == 8 or t == 24:
+            n = n + 1
+        i = i + 1
+    n
+
+describe "op applied to the real AST":
+    it "keeps the parse at the pinned shape when op is off":
+        # @req NODEATTR-OP-01 REQ-011 REQ-012
+        step("Parse the fixed input with no attribute config")
+        val off_fp = parse_with("")
+        expect(parse_shape_fingerprint()).to_equal(AST_ATTR_BASELINE_SHAPE_FINGERPRINT)
+        expect(expr_attr_op_placement()).to_equal("direct")
+        expect(expr_attr_op_present()).to_equal(-1)  # oracle: -1 means no store was built (switch off)
+        step("Parse again with op explicitly direct and compare raw fingerprints")
+        expect(parse_with("op=direct")).to_equal(off_fp)
+
+    it "answers identical op values and presence on the sparse hash and the column":
+        # @req NODEATTR-OP-02 REQ-006
+        step("Parse the fixed input with op off and record its op values")
+        val off_fp = parse_with("")
+        val off_ints = ints()
+        val off_ops = op_nodes()
+        expect(off_ops > 0).to_equal(true)
+        step("Parse with op on the sparse hash, the column, direct and the sparse hash again")
+        for cfg in ["op=sparse_hash", "op=column", "op=direct", "op=sparse_hash"]:
+            expect(parse_with(cfg)).to_equal(off_fp)
+            expect(ints()).to_equal(off_ints)
+            if cfg != "op=direct":
+                expect(expr_attr_op_present()).to_equal(off_ops)
+        expect(expr_attr_op_placement()).to_equal("sparse_hash")
+
+    it "keeps op values across a store state take and install while op is on":
+        # @req NODEATTR-OP-03 REQ-006
+        val off_fp = parse_with("")
+        step("Take the op store state and install it again")
+        val fp = parse_with("op=sparse_hash,extra=sparse_hash,s_val=column")
+        expect(fp).to_equal(off_fp)
+        val before = ints()
+        val s = expr_store_state_take()
+        expr_store_state_install(s)
+        expect(ints()).to_equal(before)
+        expect(parse_fingerprint()).to_equal(off_fp)
+        parse_with("")
+
+describe "node attribute access counters":
+    it "counts nothing and reports an empty summary when counting is off":
+        # @req NODEATTR-CNT-01 REQ-009 REQ-012
+        step("Parse with counting off and read the summary")
+        env_set("SIMPLE_NODE_ATTR_COUNT", "")
+        parse_with("")
+        expect(expr_attr_access_counts("op")).to_equal([-1, -1])
+        expect(expr_attr_access_summary()).to_equal("")
+
+    it "counts reads and writes per attribute without changing the parse":
+        # @req NODEATTR-CNT-02 REQ-009
+        step("Parse with counting on and read the per-attribute counters")
+        val off_fp = parse_with("")
+        env_set("SIMPLE_NODE_ATTR_COUNT", "1")
+        expect(parse_with("")).to_equal(off_fp)
+        val op_before = expr_attr_access_counts("op")
+        val ex_before = expr_attr_access_counts("extra")
+        expect(op_before[1] >= op_nodes()).to_equal(true)
+        expect(ex_before[1] > 0).to_equal(true)
+        expect(expr_attr_access_counts("s_val")[1] > 0).to_equal(true)
+        parse_fingerprint()
+        val op_after = expr_attr_access_counts("op")
+        expect(op_after[0] - op_before[0]).to_equal(op_nodes())
+        expect(expr_attr_access_counts("extra")[0] - ex_before[0]).to_equal(expr_count())
+        expect(expr_attr_access_summary().contains("op reads=")).to_equal(true)
+        env_set("SIMPLE_NODE_ATTR_COUNT", "")
+        parse_with("")
+        expect(expr_attr_access_counts("op")).to_equal([-1, -1])
+
+describe "driver adoption of the node attribute switch":
+    it "latches SIMPLE_NODE_ATTR once when the driver is created":
+        # @req NODEATTR-DRV-01 REQ-010
+        step("Create two drivers under different SIMPLE_NODE_ATTR values")
+        val off_fp = parse_with("")
+        env_set("SIMPLE_NODE_ATTR", "op=sparse_hash")
+        val d = CompilerDriver.create(CompileOptions.default())
+        expect(d.identity_id > 0).to_equal(true)
+        env_set("SIMPLE_NODE_ATTR", "op=column")
+        CompilerDriver.create(CompileOptions.default())
+        env_set("SIMPLE_NODE_ATTR", "")
+        parse_fixed_input()
+        expect(expr_attr_op_placement()).to_equal("sparse_hash")
+        expect(parse_fingerprint()).to_equal(off_fp)
+        expr_attr_latch_clear()
+        parse_with("")
+        expect(expr_attr_op_placement()).to_equal("direct")

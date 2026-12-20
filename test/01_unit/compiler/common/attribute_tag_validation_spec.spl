@@ -1,0 +1,106 @@
+# @req: REQ-CTL-007, REQ-CTL-008, REQ-CTL-009
+# @tag: unit, compiler, common, attributes
+
+use std.spec
+use compiler.common.attributes.{
+    parse_layout_attrs, parse_export_attrs, parse_target_attrs,
+    validate_attribute_tags, AttrTagAllowance, extract_tag_arg
+}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.parser_types.{Attribute, Expr, ExprKind}
+use compiler.types.type_layout.{TypeLayoutKind}
+
+fn empty_span() -> Span:
+    Span(start: 0, end: 0, line: 10, col: 1)
+
+fn ident_expr(name: text) -> Expr:
+    Expr(kind: ExprKind.Ident(name), span: empty_span())
+
+fn str_expr(s: text) -> Expr:
+    Expr(kind: ExprKind.StringLit(s, None), span: empty_span())
+
+describe "Typed attribute argument tags":
+    it "parses bare @repr(C) identically to quoted @repr(\"C\")":
+        val bare = parse_layout_attrs([Attribute(name: "repr", args: [ident_expr("C")], span: empty_span())])
+        val quoted = parse_layout_attrs([Attribute(name: "repr", args: [str_expr("C")], span: empty_span())])
+        expect(bare.layout_kind == TypeLayoutKind.C).to_equal(true)
+        expect(quoted.layout_kind == TypeLayoutKind.C).to_equal(true)
+        expect(bare.is_preserve_order).to_equal(quoted.is_preserve_order)
+
+        val bare_packed = parse_layout_attrs([Attribute(name: "repr", args: [ident_expr("packed")], span: empty_span())])
+        expect(bare_packed.layout_kind == TypeLayoutKind.Packed).to_equal(true)
+        expect(bare_packed.is_packed).to_equal(true)
+
+    it "parses bare @export(C) identically to @export(\"C\") while preserving free-text name":
+        val bare_exp = parse_export_attrs([
+            Attribute(name: "export", args: [
+                ident_expr("C"),
+                Expr(kind: ExprKind.Assign(ident_expr("name"), nil, str_expr("c_sym")), span: empty_span())
+            ], span: empty_span())
+        ])
+        val quoted_exp = parse_export_attrs([
+            Attribute(name: "export", args: [
+                str_expr("C"),
+                Expr(kind: ExprKind.Assign(ident_expr("name"), nil, str_expr("c_sym")), span: empty_span())
+            ], span: empty_span())
+        ])
+        expect(bare_exp.?).to_equal(true)
+        expect(quoted_exp.?).to_equal(true)
+        expect(bare_exp.unwrap().export_name).to_equal("c_sym")
+        expect(quoted_exp.unwrap().export_name).to_equal("c_sym")
+
+    it "separates unknown @target spelling from target-unsupported feature":
+        val typo_diags = validate_attribute_tags(
+            [Attribute(name: "target", args: [ident_expr("avx521")], span: empty_span())],
+            "x86_64-unknown-linux-gnu", "dev", "moderate", []
+        )
+        expect(typo_diags.len()).to_equal(1)
+        expect(typo_diags[0].code).to_equal("E_UNKNOWN_TAG")
+        expect(typo_diags[0].suggestion).to_contain("avx512")
+
+        val unsup_diags = validate_attribute_tags(
+            [Attribute(name: "target", args: [ident_expr("avx512")], span: empty_span())],
+            "aarch64-unknown-linux-gnu", "dev", "moderate", []
+        )
+        expect(unsup_diags.len()).to_equal(1)
+        expect(unsup_diags[0].code).to_equal("E_UNSUPPORTED_TARGET_FEATURE")
+
+        val ok_diags = validate_attribute_tags(
+            [Attribute(name: "target", args: [ident_expr("avx512")], span: empty_span())],
+            "x86_64-unknown-linux-gnu", "dev", "moderate", []
+        )
+        expect(ok_diags.len()).to_equal(0)
+
+    it "handles extensible metadata W_UNKNOWN_TAG and domain-scoped allowances":
+        val attrs = [Attribute(name: "plugin_meta", args: [ident_expr("future_opt")], span: empty_span())]
+        val dev_diags = validate_attribute_tags(attrs, "x86_64-unknown-linux-gnu", "dev", "moderate", [])
+        expect(dev_diags.len()).to_equal(1)
+        expect(dev_diags[0].code).to_equal("W_UNKNOWN_TAG")
+        expect(dev_diags[0].severity).to_equal("warning")
+        expect(dev_diags[0].preserved_opaque).to_equal(true)
+
+        val rel_denied = validate_attribute_tags(attrs, "x86_64-unknown-linux-gnu", "release", "moderate", [])
+        expect(rel_denied[0].code).to_equal("W_UNKNOWN_TAG")
+        expect(rel_denied[0].severity).to_equal("error")
+
+        val rel_allowed = validate_attribute_tags(
+            attrs, "x86_64-unknown-linux-gnu", "release", "reliable",
+            [AttrTagAllowance(domain: "plugin_meta", member: "future_opt")]
+        )
+        expect(rel_allowed[0].code).to_equal("PASS_THROUGH_ALLOWED")
+        expect(rel_allowed[0].severity).to_equal("info")
+        expect(rel_allowed[0].preserved_opaque).to_equal(true)
+
+    it "rejects quoted invalid closed-domain tags and preserves free-text attributes":
+        val bad_quoted = validate_attribute_tags(
+            [Attribute(name: "repr", args: [str_expr("Bogus")], span: empty_span())],
+            "x86_64-unknown-linux-gnu", "dev", "moderate", []
+        )
+        expect(bad_quoted.len()).to_equal(1)
+        expect(bad_quoted[0].code).to_equal("E_UNKNOWN_TAG")
+
+        val free_text = validate_attribute_tags(
+            [Attribute(name: "deprecated", args: [str_expr("Use new_fn instead")], span: empty_span())],
+            "x86_64-unknown-linux-gnu", "release", "reliable", []
+        )
+        expect(free_text.len()).to_equal(0)

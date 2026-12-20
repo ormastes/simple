@@ -1,0 +1,214 @@
+"""CPU control for ownership transfer and retained SOSIX tickets."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTakeDisposition, processing_binding_snapshot, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.processing_ir.{processing_ir_fill_u32, processing_ir_outputs_equal}
+use std.gc_async_mut.processing.activation_owner_v1.{ProcessingActivationOwnerV1, ProcessingVulkanActivationStageV1}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult,
+    ProcessingVulkanPhysicalDevice, ProcessingVulkanStandbyBindingV1
+}
+use std.gc_async_mut.processing.ready_sosix_v1.{
+    ProcessingReadyOperationsV1, processing_ready_activated_v1, processing_ready_direct_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.*
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.*
+use std.nogc_sync_mut.composition.provider_generation.*
+use std.processing.tile_provider_selection.{processing_selected_tile_aot_required}
+
+fn digest(value: u64) -> EnvironmentDigest256V1:
+    EnvironmentDigest256V1(w0: value, w1: 0u64, w2: 0u64, w3: 0u64)
+
+fn candidate(manager: ProviderGenerationManagerV1, publication: u64, handle: u64) -> (BindingPlanV1, VariantFacetBindingV1):
+    val image = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val activated = provider_generation_activate_v1(manager, ProviderActivationCandidateV1(
+        provider_handle: handle, provider_identity_digest: 257u64,
+        implementation_digest: publication + 100u64, abi_digest: 771u64,
+        expected_artifact_digest: image, artifact_digest: image,
+        query_symbol_address: 4096, admitted: true, process_callable: true))
+    val facet = VariantFacetBindingV1(facet_id: ENV_FACET_FRONTEND_V1,
+        interface_major: 1u16, interface_minor: 0u16, slot_index: 0u32,
+        provider_identity: digest(257u64), variant_identity: digest(513u64),
+        provider_generation: activated.generation, interface_handle: 100u64, provider_context: 0u64)
+    val one = EnvironmentArenaRangeV1(offset: 0u32, count: 1u32)
+    val plan = BindingPlanV1(descriptor_size: 224u32, schema_version: ENV_VARIANT_SCHEMA_V1,
+        plan_digest: digest(publication + 1000u64), environment_identity: digest(1u64),
+        environment_generation: 1u64, catalog_digest: digest(2u64), catalog_generation: publication,
+        policy_digest: digest(3u64), dependency_lock_digest: digest(4u64),
+        publication_generation: publication, facet_bindings: one, selected_variant_identities: one,
+        rejections: EnvironmentArenaRangeV1(offset: 0u32, count: 0u32))
+    (plan, facet)
+
+fn ticket_has_words(result: Result<ProcessingSosixResult, text>, expected: [u32]) -> bool:
+    match result:
+        case Ok(done):
+            match done.output:
+                case ProcessingCpuOutput.Legacy(words): processing_ir_outputs_equal(words, expected)
+                case _: false
+        case Err(_): false
+
+fn route_error<T>(result: Result<T, text>) -> text:
+    match result:
+        case Ok(_): ""
+        case Err(error): error
+
+fn exercise_ready(ready: ProcessingReadyOperationsV1) -> bool:
+    val operation = ProcessingCpuOperation.Legacy(processing_ir_fill_u32(2, 6u32))
+    val plan = ready.prepare(operation).unwrap()
+    val ticket = ready.submit(plan).unwrap()
+    match ready.observe(ticket):
+        case Ok(ProcessingObservation.Terminal(_)):
+            ticket_has_words(ready.take_result(ticket), [6u32, 6u32])
+        case _: false
+
+fn exercise_direct_lifetime() -> bool:
+    val session = SosixCapabilityRef(slot: 17u32, generation: 1u32)
+    var direct = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 4u32).unwrap()
+    val control = processing_ready_direct_v1(direct).unwrap()
+    val ready = control.operations
+    if not exercise_ready(ready):
+        return false
+    val operation = ProcessingCpuOperation.Legacy(processing_ir_fill_u32(2, 8u32))
+    val plan = ready.prepare(operation).unwrap()
+    val unrelated = processing_ready_direct_v1(direct).unwrap()
+    if route_error(unrelated.operations.submit(plan)) != "processing-ready-plan-scope-mismatch" or
+       not unrelated.revoke():
+        return false
+    val ticket = ready.submit(plan).unwrap()
+    var stale = processing_binding_snapshot(ticket.binding)
+    stale.provider_generation = stale.provider_generation + 1u64
+    if route_error(ready.submit_on_binding(operation, stale)) != "processing-ready-binding-changed" or
+       route_error(ready.submit_on_binding(operation, ticket.binding)) != "processing-sosix-result-outstanding":
+        return false
+    val retained_submit = ready.submit_plan
+    val retained_consume = ready.consume_ticket
+    if not control.revoke():
+        return false
+    val denied = "processing-ready-access-revoked"
+    if route_error(ready.prepare(operation)) != denied or route_error(retained_submit(plan)) != denied or
+       route_error(ready.observe(ticket)) != denied or route_error(ready.take_result(ticket)) != denied:
+        return false
+    match retained_consume(ticket):
+        case ProcessingTakeDisposition.Retained(reason):
+            if reason != denied: return false
+        case ProcessingTakeDisposition.Consumed(_): return false
+    val replacement = processing_ready_direct_v1(direct).unwrap()
+    if route_error(replacement.operations.submit(plan)) != "processing-ready-plan-scope-mismatch":
+        return false
+    # Revocation is a view change. The original owner still has the ticket
+    # and is the only authority that consumes and retires its work.
+    if not ticket_has_words(direct.take_result(ticket), [8u32, 8u32]):
+        return false
+    val next_ticket = replacement.operations.submit_on_binding(operation, ticket.binding).unwrap()
+    if next_ticket.operation.generation <= ticket.operation.generation:
+        return false
+    ticket_has_words(replacement.operations.take_result(next_ticket), [8u32, 8u32]) and
+        replacement.revoke() and direct.shutdown()
+
+fn main() -> i32:
+    val runtime = BindingRuntimeV1.create()
+    val manager = ProviderGenerationManagerV1.create()
+    val first = candidate(manager, 1u64, 41u64)
+    if binding_runtime_publish_plan_v1(runtime, manager, first.0, [first.1],
+            [digest(513u64)], [], [41u64]).status != BINDING_RUNTIME_OK_V1:
+        return 1
+    val old_lease = binding_runtime_open_session_v1(runtime, manager)
+    var owner = ProcessingActivationOwnerV1.create(SosixCapabilityRef(slot: 11u32, generation: 1u32), 3u32, runtime, manager)
+    val initial = unsafe(capabilities: [ffi, raw_ptr]):
+        owner.stage_selected(old_lease, None)
+    if processing_selected_tile_aot_required():
+        if route_error(initial) != "tile-aot-required-deployment-unavailable":
+            return 17
+        if binding_runtime_release_session_v1(runtime, manager, old_lease).status != BINDING_RUNTIME_OK_V1:
+            return 18
+        print "PASS required selection refuses a missing deployment without taking the environment session"
+        return 0
+    if not initial.unwrap() or not owner.activate().unwrap():
+        return 2
+    if not exercise_direct_lifetime():
+        return 20
+    val control = processing_ready_activated_v1(owner).unwrap()
+    val ready = control.operations
+    if not exercise_ready(ready):
+        return 21
+    val old_plan = ready.prepare(ProcessingCpuOperation.Legacy(processing_ir_fill_u32(2, 7u32))).unwrap()
+    val old_ticket = ready.submit(old_plan).unwrap()
+    val duplicate_lease = unsafe(capabilities: [ffi]):
+        owner.stage_direct(ProcessingBackendProfile.CpuReference, old_lease)
+    if route_error(duplicate_lease) != "processing-activation-session-already-owned":
+        return 3
+
+    val rejected_lease = binding_runtime_open_session_v1(runtime, manager)
+    val provisional = unsafe(capabilities: [ffi]):
+        owner.stage_direct(ProcessingBackendProfile.CpuReference, rejected_lease)
+    if not provisional.unwrap() or not owner.discard_standby():
+        return 4
+    if binding_runtime_validate_session_v1(runtime, manager, rejected_lease) == BINDING_RUNTIME_OK_V1:
+        return 5
+    match ready.observe(old_ticket):
+        case Ok(ProcessingObservation.Terminal(_)): pass
+        case _: return 6
+
+    val next = candidate(manager, 2u64, 42u64)
+    val next_lease = binding_runtime_stage_plan_v1(runtime, manager, next.0, [next.1],
+        [digest(513u64)], [], [42u64])
+    if next_lease.status != BINDING_RUNTIME_OK_V1 or runtime.active_publication_generation != 1u64:
+        return 7
+    val no_vulkan_generation = ProcessingVulkanStandbyBindingV1(device_token: 0,
+        identity: ProcessingVulkanPhysicalDevice(device_uuid: "", driver_uuid: ""))
+    val refused_vulkan = unsafe(capabilities: [ffi]):
+        owner.stage_vulkan_verification(ProcessingBackendProfile.VulkanStrict, next_lease, no_vulkan_generation,
+            \: Err("unexpected-reserved-validation"))
+    match refused_vulkan:
+        case ProcessingVulkanActivationStageV1.Refused(reason):
+            if reason != "vulkan-standby-device-generation-required":
+                return 25
+        case _: return 25
+    if binding_runtime_validate_session_v1(runtime, manager, next_lease) != BINDING_RUNTIME_OK_V1 or
+            runtime.active_publication_generation != 1u64:
+        return 26
+    val staged = unsafe(capabilities: [ffi, raw_ptr]):
+        owner.stage_admitted_profile(ProcessingBackendProfile.CpuReference, next_lease, None)
+    if not staged.unwrap() or route_error(owner.activate()) != "processing-activation-standby-environment-not-current":
+        return 8
+    if not owner.activate_staged_environment().unwrap() or runtime.active_publication_generation != 2u64 or owner.drain_departing():
+        return 8
+    match ready.submit(old_plan):
+        case Err(reason):
+            if reason != "processing-activation-stale-plan":
+                return 9
+        case Ok(_): return 9
+    # This departing CPU ticket has no backend unknown-completion proof.
+    # A refused supervisor call leaves both its result and lease owned.
+    if route_error(owner.recover_departing_unknown(old_ticket)) != "processing-unknown-quiescence-unsupported" or
+       owner.acknowledge_recovered_unknown(old_ticket):
+        return 23
+    if binding_runtime_validate_session_v1(runtime, manager, old_lease) != BINDING_RUNTIME_OK_V1:
+        return 24
+    val next_plan = ready.prepare(ProcessingCpuOperation.Legacy(processing_ir_fill_u32(3, 9u32))).unwrap()
+    val next_ticket = ready.submit(next_plan).unwrap()
+    if processing_tickets_match(old_ticket, next_ticket):
+        return 10
+    if not ticket_has_words(ready.take_result(old_ticket), [7u32, 7u32]) or not owner.drain_departing():
+        return 11
+    if binding_runtime_validate_session_v1(runtime, manager, old_lease) == BINDING_RUNTIME_OK_V1:
+        return 12
+    if binding_runtime_validate_session_v1(runtime, manager, next_lease) != BINDING_RUNTIME_OK_V1:
+        return 13
+    if not ticket_has_words(ready.take_result(next_ticket), [9u32, 9u32, 9u32]):
+        return 14
+    match ready.take_result(old_ticket):
+        case Err(reason):
+            if reason != "processing-activation-stale-ticket":
+                return 15
+        case Ok(_): return 15
+    if not control.revoke():
+        return 22
+    if not owner.shutdown() or binding_runtime_validate_session_v1(runtime, manager, next_lease) == BINDING_RUNTIME_OK_V1:
+        return 16
+    print "PASS provisional rejection, SOSIX cutover, original ticket routing and environment retirement"
+    0

@@ -1,0 +1,140 @@
+"""Qualify strict Vulkan optional-U32 Semi and Anti joins through one ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir, processing_db_join_u32_cpu
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_last_error, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn begin(ready: ProcessingReadyOperationsV1, operation: ProcessingCpuOperation, generation: u32) -> ProcessingTicket:
+    val plan = ready.prepare(operation).unwrap()
+    val ticket = ready.submit(plan).unwrap()
+    assert(ticket.operation.slot == 6u32 and ticket.operation.generation == generation)
+    ticket
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+    for attempt in 0..200000:
+        match ready.observe(ticket):
+            case Ok(ProcessingObservation.Pending): pass
+            case Ok(ProcessingObservation.Terminal(completion)):
+                if not processing_tickets_match(completion.ticket, ticket): return Err("existence-join-ticket-mismatch")
+                return ready.take_result(ticket)
+            case Ok(ProcessingObservation.Unknown): return Err("existence-join-completion-unknown")
+            case Err(reason): return Err(reason)
+    Err("existence-join-completion-timeout")
+
+fn same_optional(actual: i64?, expected: i64?) -> bool:
+    if actual.is_some() != expected.is_some(): return false
+    if actual.is_none(): return true
+    actual.unwrap() == expected.unwrap()
+
+fn check(ready: ProcessingReadyOperationsV1, ir: ProcessingDbJoinU32Ir, generation: u32,
+        origin: ProcessingBackendOrigin, device_uuid: text, driver_uuid: text):
+    val expected = processing_db_join_u32_cpu(ir).unwrap()
+    val ticket = begin(ready, ProcessingCpuOperation.JoinU32(ir), generation)
+    if origin == ProcessingBackendOrigin.Vulkan:
+        match ready.take_result_with_disposition(ticket):
+            case ProcessingTakeDisposition.Retained(_): pass
+            case _: assert(false)
+    val result = finish(ready, ticket).unwrap()
+    assert(result.origin == origin)
+    val logical_bytes: u64 = expected.len().to_u64() * 16u64
+    val device_bytes: u64 = if origin == ProcessingBackendOrigin.Vulkan: 4u64 + expected.len().to_u64() * 8u64 else: 0u64
+    assert(result.device_readback_bytes.unwrap() == device_bytes)
+    assert(result.completion.completion.transferred == logical_bytes)
+    match result.device:
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            assert(origin == ProcessingBackendOrigin.Vulkan)
+            assert(identity.device_uuid == device_uuid and identity.driver_uuid == driver_uuid)
+        case ProcessingDeviceEvidence.NoDevice: assert(origin != ProcessingBackendOrigin.Vulkan)
+        case _: assert(false)
+    match result.output:
+        case ProcessingCpuOutput.JoinU32(rows):
+            assert(rows.len() == expected.len())
+            for index in 0..expected.len():
+                assert(same_optional(rows[index].left, expected[index].left))
+                assert(same_optional(rows[index].right, expected[index].right))
+        case _: assert(false)
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+
+fn join(left: ProcessingDbJoinU32Column, right: ProcessingDbJoinU32Column, kind: ProcessingDbJoinKind,
+        match_missing: bool, max_pairs: i64) -> ProcessingDbJoinU32Ir:
+    ProcessingDbJoinU32Ir(left: left, right: right, kind: kind, match_missing: match_missing, max_pairs: max_pairs)
+
+fn main() -> i64:
+    if processing_selected_backend() != ProcessingBackendProfile.VulkanStrict: return 1
+    if not vulkan_init():
+        val reason = vulkan_last_error()
+        print("Vulkan initialization failed: {reason}")
+        return 2
+    val token = vulkan_get_device()
+    val identity = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_identity_v1(token).unwrap()
+    val session = SosixCapabilityRef(slot: 57u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 6u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val empty = ProcessingDbJoinU32Column(values: [], present: [])
+    val left = ProcessingDbJoinU32Column(
+        values: [99u32, 0u32, 0xffffffffu32, 8u32, 77u32, 0u32, 0x80000000u32],
+        present: [false, true, true, true, false, true, true])
+    val right = ProcessingDbJoinU32Column(
+        values: [0u32, 42u32, 0xffffffffu32, 0u32, 17u32, 7u32, 0x80000000u32, 0xffffffffu32],
+        present: [true, false, true, true, false, true, true, true])
+
+    val semi = ProcessingDbJoinKind.Semi
+    val anti = ProcessingDbJoinKind.Anti
+    val native = ProcessingBackendOrigin.Vulkan
+    val no_work = ProcessingBackendOrigin.NoWork
+
+    # The first work reaches the join pipeline without an available build Rank.
+    check(ready, join(left, empty, semi, true, 0), 1u32, native, identity.device_uuid, identity.driver_uuid)
+    check(ready, join(left, empty, anti, false, 7), 2u32, native, identity.device_uuid, identity.driver_uuid)
+    check(ready, join(empty, right, semi, true, 0), 3u32, no_work, "", "")
+    check(ready, join(empty, right, anti, false, 0), 4u32, no_work, "", "")
+
+    assert(ready.prepare(ProcessingCpuOperation.JoinU32(join(left, right, semi, true, 5))).unwrap_err() ==
+        "db-join-output-limit")
+    val semi_missing = join(left, right, semi, true, 64)
+    val anti_missing = join(left, right, anti, true, 64)
+    check(ready, join(left, right, semi, false, 64), 5u32, native, identity.device_uuid, identity.driver_uuid)
+    check(ready, semi_missing, 6u32, native, identity.device_uuid, identity.driver_uuid)
+    check(ready, join(left, right, anti, false, 64), 7u32, native, identity.device_uuid, identity.driver_uuid)
+    check(ready, anti_missing, 8u32, native, identity.device_uuid, identity.driver_uuid)
+
+    val disjoint = ProcessingDbJoinU32Column(values: [11u32], present: [true])
+    check(ready, join(disjoint, right, semi, true, 0), 9u32, native, identity.device_uuid, identity.driver_uuid)
+    check(ready, join(right, right, anti, true, 0), 10u32, native, identity.device_uuid, identity.driver_uuid)
+    var many_keys: [u32] = []
+    var many_presence: [bool] = []
+    for row in 0..4096:
+        many_keys.push(11u32)
+        many_presence.push(true)
+    val at_limit = ProcessingDbJoinU32Column(values: many_keys, present: many_presence)
+    check(ready, join(at_limit, disjoint, semi, true, 4096), 11u32, native, identity.device_uuid, identity.driver_uuid)
+    many_keys.push(11u32)
+    many_presence.push(true)
+    val over_limit = ProcessingDbJoinU32Column(values: many_keys, present: many_presence)
+    assert(ready.prepare(ProcessingCpuOperation.JoinU32(join(over_limit, disjoint, anti, false, 4097))).unwrap_err() ==
+        "db-existence-join-u32-input-capacity")
+    assert(control.revoke() and owner.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 6u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    check(hybrid_control.operations, semi_missing, 1u32, ProcessingBackendOrigin.Host, "", "")
+    check(hybrid_control.operations, anti_missing, 2u32, ProcessingBackendOrigin.Host, "", "")
+    assert(hybrid_control.revoke() and hybrid.shutdown() and vulkan_shutdown())
+    print("PASS configured strict Vulkan Semi and Anti joins")
+    0

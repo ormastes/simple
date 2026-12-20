@@ -1,0 +1,109 @@
+"""Qualify strict CUDA Semi and Anti through one configured SOSIX ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir, processing_db_join_u32_cpu
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn execute(ready: ProcessingReadyOperationsV1, ir: ProcessingDbJoinU32Ir, generation: u32) -> ProcessingSosixResult:
+    val ticket = ready.submit(ready.prepare(ProcessingCpuOperation.JoinU32(ir)).unwrap()).unwrap()
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.slot == 7u32)
+    assert(ticket.binding.session.slot == 57u32 and ticket.binding.session.generation == 1u32)
+    assert(ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt): assert(processing_tickets_match(receipt.ticket, ticket))
+        case _: panic("existence join did not reach terminal")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    result
+
+fn repeat_key(count: i64, key: u32) -> ProcessingDbJoinU32Column:
+    var values: [u32] = []
+    var present: [bool] = []
+    for row in 0..count:
+        values.push(key)
+        present.push(true)
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+fn request(probe: ProcessingDbJoinU32Column, build: ProcessingDbJoinU32Column,
+        kind: ProcessingDbJoinKind, missing: bool, limit: i64) -> ProcessingDbJoinU32Ir:
+    ProcessingDbJoinU32Ir(left: probe, right: build, kind: kind, match_missing: missing, max_pairs: limit)
+
+fn check_result(result: ProcessingSosixResult, ir: ProcessingDbJoinU32Ir, expected: [i64],
+        origin: ProcessingBackendOrigin, identity: i64):
+    val oracle = processing_db_join_u32_cpu(ir).unwrap()
+    val count = expected.len().to_u64()
+    assert(oracle.len().to_u64() == count and result.origin == origin)
+    assert(result.completion.completion.transferred == count * 16u64)
+    val physical = if origin == ProcessingBackendOrigin.Cuda: 4u64 + count * 8u64 else: 0u64
+    assert(result.device_readback_bytes.unwrap() == physical)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(device):
+            assert(origin == ProcessingBackendOrigin.Cuda and device == identity and device > 0)
+        case ProcessingDeviceEvidence.NoDevice: assert(origin != ProcessingBackendOrigin.Cuda)
+        case _: panic("existence join returned the wrong device origin")
+    match result.output:
+        case ProcessingCpuOutput.JoinU32(actual):
+            assert(actual.len() == expected.len())
+            for index in 0..actual.len():
+                assert(actual[index].left.unwrap() == expected[index] and oracle[index].left.unwrap() == expected[index])
+                assert(actual[index].right.is_none() and oracle[index].right.is_none())
+        case _: panic("existence join returned the wrong typed result")
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 57u32, generation: 1u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val empty = repeat_key(0, 0u32)
+    val probe = ProcessingDbJoinU32Column(values: [0xffffffffu32, 77u32, 0xffffffffu32, 0u32, 9u32],
+        present: [true, false, true, true, true])
+    val build = ProcessingDbJoinU32Column(values: [88u32, 0xffffffffu32, 0xffffffffu32, 0xffffffffu32, 0u32, 11u32],
+        present: [false, true, false, true, true, true])
+    val over = request(probe, repeat_key(4097, 0u32), ProcessingDbJoinKind.Anti, false, 5)
+    assert(ready.prepare(ProcessingCpuOperation.JoinU32(over)).unwrap_err() == "db-existence-join-u32-input-capacity")
+    val no_probe = request(empty, build, ProcessingDbJoinKind.Semi, true, 0)
+    check_result(execute(ready, no_probe, 1u32), no_probe, [], ProcessingBackendOrigin.NoWork, 0)
+    val semi_empty = request(probe, empty, ProcessingDbJoinKind.Semi, true, 0)
+    val header_only = execute(ready, semi_empty, 2u32)
+    val identity = cuda_device_identity(cuda_device_get(0))
+    check_result(header_only, semi_empty, [], ProcessingBackendOrigin.Cuda, identity)
+    val anti_empty = request(repeat_key(129, 0xffffffffu32), empty, ProcessingDbJoinKind.Anti, false, 129)
+    var all_rows: [i64] = []
+    for row in 0..129: all_rows.push(row)
+    check_result(execute(ready, anti_empty, 3u32), anti_empty, all_rows, ProcessingBackendOrigin.Cuda, identity)
+
+    val capped = request(probe, build, ProcessingDbJoinKind.Semi, true, 3)
+    val capped_plan = ready.prepare(ProcessingCpuOperation.JoinU32(capped)).unwrap()
+    assert(ready.submit(capped_plan).unwrap_err() == "db-join-output-limit")
+    val semi = request(probe, build, ProcessingDbJoinKind.Semi, true, 4)
+    check_result(execute(ready, semi, 4u32), semi, [0, 1, 2, 3], ProcessingBackendOrigin.Cuda, identity)
+    val anti = request(probe, build, ProcessingDbJoinKind.Anti, true, 1)
+    check_result(execute(ready, anti, 5u32), anti, [4], ProcessingBackendOrigin.Cuda, identity)
+    val semi_present = request(probe, build, ProcessingDbJoinKind.Semi, false, 3)
+    check_result(execute(ready, semi_present, 6u32), semi_present, [0, 2, 3], ProcessingBackendOrigin.Cuda, identity)
+    val anti_present = request(probe, build, ProcessingDbJoinKind.Anti, false, 2)
+    check_result(execute(ready, anti_present, 7u32), anti_present, [1, 4], ProcessingBackendOrigin.Cuda, identity)
+    val disjoint = request(probe, repeat_key(4096, 14u32), ProcessingDbJoinKind.Semi, false, 0)
+    check_result(execute(ready, disjoint, 8u32), disjoint, [], ProcessingBackendOrigin.Cuda, identity)
+    assert(control.revoke() and owner.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaHybrid, 7u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    check_result(execute(hybrid_control.operations, anti_present, 1u32),
+        anti_present, [1, 4], ProcessingBackendOrigin.Host, 0)
+    assert(hybrid_control.revoke() and hybrid.shutdown())
+    print("PASS strict CUDA Semi/Anti stable ordinals with exact header, pair receipts, and one SOSIX scope")
+    0

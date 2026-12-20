@@ -1,0 +1,85 @@
+#![allow(primitive_api)] # CLI entry returns process exit code i64
+"""CLI handler for `spipe artifact ensure|settle` emitting canonical SDN."""
+# @req REQ-TRC-ENSURE-001
+
+use std.common.traceability.model_v2.{TraceArtifactKindV2}
+use std.common.traceability.enforce_types_v1.{TraceArtifactEnsureRequestV1, TraceArtifactEnsureResultV1}
+use app.spipe.artifact_ensure.allocator_v1.{
+    spipe_allocator_new_v1, spipe_artifact_ensure_v1, spipe_settle_provisional_v1
+}
+
+fn _flag_value(args: [text], name: text, default_val: text) -> text:
+    var i = 0
+    while i < args.len():
+        if args[i] == name and i + 1 < args.len():
+            return args[i + 1]
+        i = i + 1
+    default_val
+
+fn _parse_kind(raw: text) -> TraceArtifactKindV2:
+    match raw:
+        case "draft": TraceArtifactKindV2.DraftRequirement
+        case "research": TraceArtifactKindV2.ResearchFinding
+        case "requirement": TraceArtifactKindV2.Requirement
+        case "ac": TraceArtifactKindV2.AcceptanceCriterion
+        case "acceptance_spec": TraceArtifactKindV2.AcceptanceSpec
+        case "architecture": TraceArtifactKindV2.ArchitectureDecision
+        case "design": TraceArtifactKindV2.DesignDoc
+        case "manual": TraceArtifactKindV2.GeneratedManual
+        case "unit_spec": TraceArtifactKindV2.UnitSpec
+        case "integration_spec": TraceArtifactKindV2.IntegrationSpec
+        case "rtl_spec": TraceArtifactKindV2.RtlSpec
+        case "bug": TraceArtifactKindV2.BugRecord
+        case "formal": TraceArtifactKindV2.FormalModel
+        case _: TraceArtifactKindV2.Requirement
+
+pub fn format_artifact_ensure_sdn_v1(res: TraceArtifactEnsureResultV1) -> text:
+    var out = "spipe_artifact_ensure:\n"
+    out = out + "  schema: simple.spipe-artifact-ensure/v1\n"
+    out = out + "  status: \"{res.status}\"\n"
+    out = out + "  stable_id: \"{res.stable_id}\"\n"
+    out = out + "  human_id: \"{res.human_id}\"\n"
+    out = out + "  canonical_path: \"{res.canonical_path}\"\n"
+    out = out + "  section_anchor: \"{res.section_anchor}\"\n"
+    out = out + "  template_id: \"{res.template_id}\"\n"
+    if val al = res.alias_of:
+        out = out + "  alias_of: \"{al}\"\n"
+    out
+
+pub fn run_spipe_artifact_ensure_cli_v1(args: [text]) -> i64:
+    if args.len() == 0:
+        print "Usage: spipe artifact ensure --feature F --kind K --owner O --purpose P --request-key K [--ns NS] [--mode online|leased|provisional]"
+        return 1
+    val sub = args[0]
+    val ns = _flag_value(args, "--ns", "QUEUE")
+    var state = spipe_allocator_new_v1(ns, 42)
+    if sub == "ensure":
+        val req = TraceArtifactEnsureRequestV1(
+            feature: _flag_value(args, "--feature", ""),
+            kind: _parse_kind(_flag_value(args, "--kind", "requirement")),
+            owner: _flag_value(args, "--owner", ""),
+            purpose: _flag_value(args, "--purpose", ""),
+            request_key: _flag_value(args, "--request-key", ""),
+            parent_id: None,
+            mode: _flag_value(args, "--mode", "online")
+        )
+        match spipe_artifact_ensure_v1(state, req):
+            case Ok(pair):
+                print format_artifact_ensure_sdn_v1(pair.1)
+                return 0
+            case Err(msg):
+                print msg
+                return 1
+    if sub == "settle":
+        val prov_id = _flag_value(args, "--id", "")
+        match spipe_settle_provisional_v1(state, prov_id):
+            case Ok(pair):
+                print format_artifact_ensure_sdn_v1(pair.1)
+                return 0
+            case Err(msg):
+                print msg
+                return 1
+    print "artifact: unknown subcommand '{sub}'"
+    1
+
+export format_artifact_ensure_sdn_v1, run_spipe_artifact_ensure_cli_v1

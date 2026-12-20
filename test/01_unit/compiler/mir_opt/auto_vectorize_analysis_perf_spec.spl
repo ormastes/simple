@@ -1,0 +1,137 @@
+# @cover src/compiler/60.mir_opt/mir_opt/auto_vectorize_analysis.spl 80%
+# @cover src/compiler/60.mir_opt/mir_opt/auto_vectorize_alias.spl 80%
+"""
+# AutoVectorize Analysis & Alias Performance + Loop Detection Specification
+
+Verifies:
+- Linear O(N) `check_array_aliasing` equivalence across alias / non-alias cases
+- 2-block canonical `header -> body -> Goto(header)` loop recognition in `is_simple_loop`
+- Commutative `1 + i` unit-step detection in `detect_bounds_from_block`
+- Early-exit `Unsafe` verdict in `decide_recipe_aliasing`
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.{MirBuilder}
+use compiler.mir.mir_instructions.{MirBlock, MirFunction}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{
+    BlockId, MirBinOp, MirOperand, MirOperandKind, MirTerminator,
+    mir_operand_copy, mir_operand_const_int
+}
+use compiler.mir.mir_types.{LocalId, MirConstValue, MirSignature, MirType, MirTypeKind}
+use compiler.mir_opt.auto_vectorize_types.{ArrayAccess}
+use compiler.mir_opt.auto_vectorize_analysis.{
+    check_array_aliasing, is_simple_loop, detect_bounds_from_block
+}
+use compiler.mir_opt.auto_vectorize_alias.{
+    AliasVerdict, alias_base, decide_recipe_aliasing
+}
+
+fn av_build_two_block_loop(const_bound: bool, inverted: bool) -> MirFunction:
+    val i64_ty = MirType.i64()
+    val sig = MirSignature(params: [i64_ty], return_type: i64_ty, is_variadic: false, params_known: true)
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 701), "two_block_loop", sig, Span.empty())
+    val n_local = b.locals[0].id
+    val idx = b.emit_const_int(0)
+    val header = b.new_block(Some("header"))
+    val body = b.new_block(Some("body"))
+    val exit = b.new_block(Some("exit"))
+    b.terminate_goto(header)
+
+    b.switch_to_block(header)
+    val upper = if const_bound: mir_operand_const_int(64) else: mir_operand_copy(n_local)
+    val cond = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx), upper, MirType.bool())
+    if inverted:
+        b.terminate_if(mir_operand_copy(cond), exit, body)
+    else:
+        b.terminate_if(mir_operand_copy(cond), body, exit)
+
+    b.switch_to_block(body)
+    val next_idx = b.emit_binop(MirBinOp.Add, mir_operand_const_int(1), mir_operand_copy(idx), i64_ty)
+    b.emit_copy(idx, next_idx)
+    b.terminate_goto(header)
+
+    b.switch_to_block(exit)
+    b.terminate_return(Some(mir_operand_copy(idx)))
+    b.end_function()
+
+describe "auto_vectorize_analysis linear aliasing and 2-block loops":
+    it "allows independent induction-indexed read/write on same base":
+        val ind = LocalId(id: 4)
+        val accesses = [
+            ArrayAccess(base_array: LocalId(id: 1), index_expr: ind, is_load: true),
+            ArrayAccess(base_array: LocalId(id: 1), index_expr: ind, is_load: false),
+            ArrayAccess(base_array: LocalId(id: 2), index_expr: ind, is_load: true)
+        ]
+        expect(check_array_aliasing(accesses, ind)).to_equal(false)
+
+    it "detects write vs non-induction load on same base":
+        val ind = LocalId(id: 4)
+        val accesses = [
+            ArrayAccess(base_array: LocalId(id: 1), index_expr: ind, is_load: false),
+            ArrayAccess(base_array: LocalId(id: 1), index_expr: LocalId(id: 9), is_load: true)
+        ]
+        expect(check_array_aliasing(accesses, ind)).to_equal(true)
+
+    it "detects two writes with different indices to same base":
+        val ind = LocalId(id: 4)
+        val accesses = [
+            ArrayAccess(base_array: LocalId(id: 1), index_expr: ind, is_load: false),
+            ArrayAccess(base_array: LocalId(id: 1), index_expr: LocalId(id: 7), is_load: false)
+        ]
+        expect(check_array_aliasing(accesses, ind)).to_equal(true)
+
+    it "handles large disjoint access list linearly without false positives":
+        val ind = LocalId(id: 4)
+        var accesses: [ArrayAccess] = []
+        var k = 0
+        while k < 120:
+            accesses.push(ArrayAccess(base_array: LocalId(id: 100 + k), index_expr: ind, is_load: true))
+            accesses.push(ArrayAccess(base_array: LocalId(id: 100 + k), index_expr: ind, is_load: false))
+            k = k + 1
+        expect(check_array_aliasing(accesses, ind)).to_equal(false)
+
+    it "recognizes canonical 2-block header -> body -> Goto(header) loop with constant bound":
+        val func = av_build_two_block_loop(true, false)
+        val info_opt = is_simple_loop(func, func.blocks[1].id)
+        expect(info_opt.?).to_equal(true)
+        val info = info_opt.unwrap()
+        expect(info.end_value).to_equal(64)
+        expect(info.step).to_equal(1)
+        expect(info.body_blocks.len()).to_equal(1)
+
+    it "rejects inverted 2-block loop where Lt true branch exits":
+        val func = av_build_two_block_loop(true, true)
+        val info_opt = is_simple_loop(func, func.blocks[1].id)
+        expect(info_opt.?).to_equal(false)
+
+    it "recognizes commutative 1 + i unit-step increment in detect_bounds_from_block":
+        val block = MirBlock(
+            id: BlockId(id: 10),
+            label: Some("hdr"),
+            instructions: [
+                MirInst(kind: MirInstKind.BinOp(
+                    LocalId(id: 20), MirBinOp.Lt,
+                    mir_operand_copy(LocalId(id: 4)), mir_operand_copy(LocalId(id: 30))
+                ), span: None),
+                MirInst(kind: MirInstKind.BinOp(
+                    LocalId(id: 5), MirBinOp.Add,
+                    mir_operand_const_int(1), mir_operand_copy(LocalId(id: 4))
+                ), span: None)
+            ],
+            terminator: MirTerminator.If(mir_operand_copy(LocalId(id: 20)), BlockId(id: 10), BlockId(id: 99))
+        )
+        val bounds = detect_bounds_from_block(block, mir_operand_copy(LocalId(id: 20)), BlockId(id: 99))
+        expect(bounds.?).to_equal(true)
+        expect(bounds.unwrap().upper).to_equal("_l30")
+        expect(bounds.unwrap().step).to_equal(1)
+
+    it "short-circuits Unsafe verdict in decide_recipe_aliasing":
+        val out_b = alias_base(1, 10, false)
+        val ins = [alias_base(2, 10, false), alias_base(3, -1, true), alias_base(4, 11, false)]
+        val decision = decide_recipe_aliasing(out_b, ins)
+        expect(decision.verdict == AliasVerdict.Unsafe).to_equal(true)

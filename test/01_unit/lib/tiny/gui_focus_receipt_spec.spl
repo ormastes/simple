@@ -1,0 +1,67 @@
+# Purpose: distinguish successful focus transitions from unchanged focus.
+# @req REQ-LIB-TINY_GUI_EVENT_DISPATCH-001
+"""Component-level U03/U04 input readiness acceptance.
+
+Pointer focus and Tab change receipts must match actual focus state. The spec
+does not claim OS input delivery, a presented frame or latency measurement.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.tiny.common.event.{TinyEvent, TINY_EVENT_KEY, TINY_EVENT_POINTER_DOWN, TINY_EVENT_TEXT}
+use std.tiny.common.types.{TinyHandle, TinyPoint, TinyRect}
+use std.tiny.gui.component.{TINY_COMPONENT_BUTTON, TINY_COMPONENT_TEXT_INPUT}
+use std.tiny.gui.state.{TinyGuiState}
+use std.tiny.gui.event_dispatch.{tiny_gui_dispatch, TINY_KEY_TAB}
+
+fn focus_event(kind: i32, x: i32, y: i32, code: i32) -> TinyEvent:
+    TinyEvent(kind: kind, point: TinyPoint(x: x, y: y), code: code, value: 0)
+
+describe "tiny GUI focus receipt":
+    it "clicks text input successfully and only reports a real focus transition":
+        step("Create a button and input with distinct bounds and focus the button")
+        var state = TinyGuiState.bounded(2)
+        expect(state.add(TinyHandle.invalid(), TINY_COMPONENT_BUTTON, TinyRect(x: 0, y: 0, width: 20, height: 10), "go").is_ok()).to_equal(true)
+        expect(state.add(TinyHandle.invalid(), TINY_COMPONENT_TEXT_INPUT, TinyRect(x: 0, y: 12, width: 20, height: 10), "").is_ok()).to_equal(true)
+        val first = tiny_gui_dispatch(state, focus_event(TINY_EVENT_KEY, 0, 0, TINY_KEY_TAB))
+        expect(first.status.is_ok()).to_equal(true)
+        expect(first.changed).to_equal(true)
+        expect(first.state.focused_index).to_equal(0)
+
+        step("Click the input, enter a character and click the same input again")
+        val selected = tiny_gui_dispatch(first.state, focus_event(TINY_EVENT_POINTER_DOWN, 4, 16, 0))
+        expect(selected.status.is_ok()).to_equal(true)
+        expect(selected.target_index).to_equal(1)
+        expect(selected.action_id).to_equal(0)
+        expect(selected.changed).to_equal(true)
+        expect(selected.state.focused_index).to_equal(1)
+        val typed = tiny_gui_dispatch(selected.state, focus_event(TINY_EVENT_TEXT, 0, 0, 65))
+        expect(typed.status.is_ok()).to_equal(true)
+        expect(typed.changed).to_equal(true)
+        expect(typed.state.nodes[1].text_value).to_equal("A")
+        val repeated = tiny_gui_dispatch(typed.state, focus_event(TINY_EVENT_POINTER_DOWN, 4, 16, 0))
+        expect(repeated.status.is_ok()).to_equal(true)
+        expect(repeated.changed).to_equal(false)
+        expect(repeated.state.focused_index).to_equal(1)
+        expect(repeated.state.nodes[1].text_value).to_equal("A")
+
+        step("Click outside every component and retain prior focus and value")
+        val outside = tiny_gui_dispatch(repeated.state, focus_event(TINY_EVENT_POINTER_DOWN, 40, 40, 0))
+        expect(outside.status.is_ok()).to_equal(false)
+        expect(outside.changed).to_equal(false)
+        expect(outside.state.focused_index).to_equal(1)
+        expect(outside.state.nodes[1].text_value).to_equal("A")
+
+    it "does not request a redraw for Tab that wraps to the same input":
+        step("Focus the only valid input then Tab again")
+        var state = TinyGuiState.bounded(1)
+        expect(state.add(TinyHandle.invalid(), TINY_COMPONENT_TEXT_INPUT, TinyRect(x: 0, y: 0, width: 20, height: 10), "").is_ok()).to_equal(true)
+        val first = tiny_gui_dispatch(state, focus_event(TINY_EVENT_KEY, 0, 0, TINY_KEY_TAB))
+        expect(first.status.is_ok()).to_equal(true)
+        expect(first.changed).to_equal(true)
+        expect(first.state.focused_index).to_equal(0)
+        val again = tiny_gui_dispatch(first.state, focus_event(TINY_EVENT_KEY, 0, 0, TINY_KEY_TAB))
+        expect(again.status.is_ok()).to_equal(true)
+        expect(again.target_index).to_equal(0)
+        expect(again.changed).to_equal(false)
+        expect(again.state.focused_index).to_equal(0)

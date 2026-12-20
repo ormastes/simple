@@ -1,0 +1,152 @@
+# The v1 corpus uses canonical single-line SDN records. Only file-backed
+# sources from the three fixture directories participate in the comparison.
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.sffi.file_hash.{file_hash_sha256}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+
+val DEFAULT_PARITY_MANIFEST = "test/fixtures/chrome_component_renderer_parity/manifest.sdn"
+export DEFAULT_PARITY_MANIFEST
+val PARITY_FONT = "assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf"
+
+pub struct ParityFixtureCase:
+    id: text
+    corpus: text
+    source_kind: text
+    source_ref: text
+    width: i64
+    height: i64
+    dpr_milli: i64
+    source_sha256: text
+    config_hash: text
+    font_hash: text
+    locale: text
+    timezone: text
+    clock_ms: i64
+    interaction: text
+    supported_features: [text]
+    required_backends: [text]
+    policy_id: text
+    policy_version: i64
+    channel_delta: i64
+    max_differing_pixels: i64
+
+pub struct ParityManifest:
+    cases: [ParityFixtureCase]
+    issues: [text]
+
+impl ParityManifest:
+    fn valid(self) -> bool:
+        self.issues.len() == 0 and self.cases.len() == 232
+
+fn _parity_header(font_hash: text) -> text:
+    "(chrome_component_renderer_parity schema: \"v1\" fixture_schema: \"v1\" comparison_policy_version: \"policy/v1\" locale: \"en-US\" timezone: \"UTC\" color_profile: \"srgb\" animation_time_ms: 0 width: 1024 height: 768 dpr_milli: 1000 policy_id: \"exact\" policy_version: 1 channel_delta: 0 max_differing_pixels: 0 font_ref: \"{PARITY_FONT}\" font_hash: \"{font_hash}\""
+
+fn _parity_source(corpus: text, id: text) -> text:
+    var prefix = corpus + "_"
+    var directory = ""
+    if corpus == "famous_site":
+        directory = "famous_site_corpus"
+    elif corpus == "html_compat":
+        directory = "html_compat"
+    elif corpus == "focused_generated":
+        directory = "chrome_component_renderer_parity/cases"
+        prefix = "focused_"
+    else:
+        return ""
+    if not id.starts_with(prefix) or id.byte_len() <= prefix.byte_len():
+        return ""
+    val stem = id.substring(prefix.byte_len())
+    for i in 0..stem.byte_len():
+        val b = stem.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 45):
+            return ""
+    "test/fixtures/{directory}/{stem}.html"
+
+pub fn decode_parity_manifest(content: text) -> ParityManifest:
+    """Decode the fixed v1 rendering profile and its ordered fixture records."""
+    val lines = content.split("\n")
+    var issues: [text] = []
+    var cases: [ParityFixtureCase] = []
+    var seen: Dict<text, bool> = {}
+    var famous = 0
+    var compat = 0
+    var focused = 0
+    val header = if lines.len() > 0: lines[0] else: ""
+    val fields = header.split("\"")
+    val font = if fields.len() == 21: fields[17] else: ""
+    val config = if fields.len() == 21: fields[19] else: ""
+    val profile = _parity_header(font)
+    if not sha256_lower_hex_valid(font):
+        issues.push("Invalid font SHA-256")
+    if config != sha256_text(profile):
+        issues.push("Configuration digest mismatch")
+    if header != profile + " config_hash: \"{config}\")":
+        issues.push("Unexpected schema or rendering policy")
+    for index in 1..lines.len():
+        val line = lines[index]
+        if line == "" and index == lines.len() - 1:
+            continue
+        val parts = line.split("\"")
+        if parts.len() != 11:
+            issues.push("Malformed case on line {index + 1}")
+            continue
+        val id = parts[1]
+        val corpus = parts[3]
+        val source = _parity_source(corpus, id)
+        val digest = parts[9]
+        if source == "" or line != "(case id: \"{id}\" corpus: \"{corpus}\" source_kind: \"file\" source_ref: \"{source}\" source_sha256: \"{digest}\")":
+            issues.push("Invalid source or case fields on line {index + 1}")
+            continue
+        if not sha256_lower_hex_valid(digest):
+            issues.push("Invalid source digest for {id}")
+            continue
+        if seen.has(id):
+            issues.push("Duplicate case {id}")
+            continue
+        seen[id] = true
+        if corpus == "famous_site":
+            famous = famous + 1
+        elif corpus == "html_compat":
+            compat = compat + 1
+        else:
+            focused = focused + 1
+        cases.push(ParityFixtureCase(id: id, corpus: corpus, source_kind: "file",
+            source_ref: source, width: 1024, height: 768, dpr_milli: 1000,
+            source_sha256: digest, config_hash: config, font_hash: font,
+            locale: "en-US", timezone: "UTC", clock_ms: 0, interaction: "none",
+            supported_features: ["html", "css"], required_backends: ["simple_cpu", "simple_simd"],
+            policy_id: "exact", policy_version: 1, channel_delta: 0, max_differing_pixels: 0))
+    if famous != 132:
+        issues.push("Expected 132 famous-site pages, got {famous}")
+    if compat != 92:
+        issues.push("Expected 92 HTML compatibility pages, got {compat}")
+    if focused != 8:
+        issues.push("Expected eight focused pages, got {focused}")
+    ParityManifest(cases: cases, issues: issues)
+
+pub fn validate_parity_manifest_sources(manifest: ParityManifest) -> [text]:
+    """Check actual fixture bytes against the pinned digests."""
+    var issues: [text] = []
+    if not manifest.valid():
+        if manifest.issues.len() == 0:
+            return ["Incomplete fixture inventory"]
+        return manifest.issues
+    if (file_hash_sha256(PARITY_FONT) ?? "") != manifest.cases[0].font_hash:
+        issues.push("Font digest mismatch")
+    for item in manifest.cases:
+        if (file_hash_sha256(item.source_ref) ?? "") != item.source_sha256:
+            issues.push("Source digest mismatch for {item.id}")
+    issues
+
+pub fn load_parity_manifest(path: text) -> ParityManifest:
+    val manifest = decode_parity_manifest(file_read_text(path))
+    ParityManifest(cases: manifest.cases, issues: validate_parity_manifest_sources(manifest))
+
+pub fn parity_manifest_case(manifest: ParityManifest, id: text) -> Result<ParityFixtureCase, text>:
+    if not manifest.valid():
+        return Err("Invalid manifest")
+    for item in manifest.cases:
+        if item.id == id:
+            return Ok(item)
+    Err("Unknown parity fixture {id}")

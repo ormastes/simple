@@ -1,0 +1,575 @@
+use compiler.common.cache.canonical_identity.{
+    canonical_identity_sort_texts, canonical_identity_text_lt
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.crypto.blake3.{blake3_text}
+use compiler.driver.cache.cache_text_join.{cache_text_join_v1}
+
+val PACKAGE_TLDR_SCHEMA_V1: i64 = 1
+
+struct ConfigVariantKeyV1:
+    target_triple: text
+    backend: text
+    features: [text]
+    build_mode: text
+    language_abi: text
+    normalized_options: [text]
+    environment_inputs: [text]
+
+struct PackageSmfSectionV1:
+    kind: text
+    offset: i64
+    extent: i64
+    digest: text
+
+struct PackageExportSmfV1:
+    schema_version: i64
+    package_identity: text
+    module_identity: text
+    variant_digest: text
+    sections: [PackageSmfSectionV1]
+    payload_digest: text
+
+struct PackageSmfPayloadSectionV1:
+    kind: text
+    payload: text
+
+struct PackageExportSmfBytesV1:
+    record: PackageExportSmfV1
+    payload: text
+
+struct PackageTldrHeaderV1:
+    schema_version: i64
+    producer_digest: text
+    package_identity: text
+    module_identity: text
+    source_identity: text
+    variant: ConfigVariantKeyV1
+    source_digest: text
+    source_witness_digest: text
+    smf_digest: text
+    smf_sections: [PackageSmfSectionV1]
+    export_digest: text
+    abi_digest: text
+    initializer_digest: text
+    provider_digest: text
+    generated_source_digest: text
+    reverse_projection_digest: text
+    direct_imports: [text]
+    reverse_dependents: [text]
+    scc_identity: text
+    scc_members: [text]
+    interface_archive_digest: text
+    action_archive_digest: text
+
+struct PackageMetadataAdmissionV1:
+    valid: bool
+    reason: text
+    source_open_required: bool
+    early_cutoff_allowed: bool
+    variant_digest: text
+    interface_key: text
+    action_key: text
+
+fn package_tldr_text_valid_v1(value: text) -> bool:
+    value != "" and not value.contains("\n") and not value.contains("\r")
+
+fn package_tldr_digest_valid_v1(value: text) -> bool:
+    if value.byte_len() != 64:
+        return false
+    # Native text relational operators can compare tagged addresses. Digest
+    # syntax is ASCII bytes, so validate byte codes directly.
+    var index = 0
+    while index < value.byte_len():
+        val code = value.byte_at(index) as i64
+        if not ((code >= 48 and code <= 57) or
+                (code >= 97 and code <= 102)):
+            return false
+        index = index + 1
+    true
+
+fn package_tldr_sorted_unique_v1(values: [text]) -> [text]:
+    val sorted = canonical_identity_sort_texts(values)
+    var result: [text] = []
+    for value in sorted:
+        if not package_tldr_text_valid_v1(value):
+            return []
+        if result.len() == 0 or result[result.len() - 1] != value:
+            result = result.push(value)
+    result
+
+fn package_tldr_list_is_canonical_v1(values: [text]) -> bool:
+    val canonical = package_tldr_sorted_unique_v1(values)
+    if canonical.len() != values.len():
+        return false
+    var index = 0
+    while index < values.len():
+        if canonical[index] != values[index]:
+            return false
+        index = index + 1
+    true
+
+fn package_tldr_frame_v1(value: text) -> text:
+    "{value.byte_len()}:{value}"
+
+fn package_tldr_list_v1(values: [text]) -> text:
+    val canonical = package_tldr_sorted_unique_v1(values)
+    if values.len() > 0 and canonical.len() == 0:
+        return ""
+    var parts: [text] = ["{canonical.len()};"]
+    for value in canonical:
+        parts.push(package_tldr_frame_v1(value))
+    parts.join("")
+
+fn package_smf_sections_validate_v1(
+    sections: [PackageSmfSectionV1]
+) -> text:
+    var previous_kind = ""
+    var previous_end = 0
+    for section in sections:
+        if (not package_tldr_text_valid_v1(section.kind) or
+                not package_tldr_digest_valid_v1(section.digest) or
+                section.offset < 0 or section.extent <= 0 or
+                section.extent > 9223372036854775807 - section.offset):
+            return "smf-section-invalid"
+        if previous_kind != "" and
+                not canonical_identity_text_lt(previous_kind, section.kind):
+            return "smf-section-order-or-duplicate"
+        if section.offset < previous_end:
+            return "smf-section-overlap"
+        previous_kind = section.kind
+        previous_end = section.offset + section.extent
+    if sections.len() == 0: "smf-section-directory-empty" else: "ok"
+
+fn package_export_smf_validate_v1(record: PackageExportSmfV1) -> text:
+    if record.schema_version != PACKAGE_TLDR_SCHEMA_V1:
+        return "smf-incompatible-schema"
+    if (not package_tldr_text_valid_v1(record.package_identity) or
+            not package_tldr_text_valid_v1(record.module_identity) or
+            not package_tldr_digest_valid_v1(record.variant_digest) or
+            not package_tldr_digest_valid_v1(record.payload_digest)):
+        return "smf-identity-or-digest-invalid"
+    package_smf_sections_validate_v1(record.sections)
+
+fn package_export_smf_payload_validate_v1(
+    record: PackageExportSmfV1, payload: text
+) -> text:
+    val metadata_reason = package_export_smf_validate_v1(record)
+    if metadata_reason != "ok":
+        return metadata_reason
+    if sha256_text(payload) != record.payload_digest:
+        return "smf-payload-digest-mismatch"
+    var cursor = 0
+    for section in record.sections:
+        if section.offset != cursor:
+            return "smf-section-gap"
+        val end = section.offset + section.extent
+        if end > payload.len():
+            return "smf-section-out-of-bounds"
+        if sha256_text(payload.slice(section.offset, end)) != section.digest:
+            return "smf-section-digest-mismatch"
+        cursor = end
+    if cursor != payload.len():
+        return "smf-payload-trailing-bytes"
+    "ok"
+
+fn package_export_smf_build_v1(
+    package_identity: text, module_identity: text, variant_digest: text,
+    parts: [PackageSmfPayloadSectionV1]
+) -> Result<PackageExportSmfBytesV1, text>:
+    if parts.len() == 0:
+        return Err("smf-section-directory-empty")
+    var by_kind: Dict<text, text> = {}
+    var kinds: [text] = []
+    for part in parts:
+        if not package_tldr_text_valid_v1(part.kind) or part.payload.len() == 0:
+            return Err("smf-section-invalid")
+        if by_kind.has(part.kind):
+            return Err("smf-section-order-or-duplicate")
+        by_kind[part.kind] = part.payload
+        kinds.push(part.kind)
+    var payload_chunks: [text] = []
+    var offset = 0
+    var sections: [PackageSmfSectionV1] = []
+    for kind in canonical_identity_sort_texts(kinds):
+        val bytes = by_kind[kind]
+        sections.push(PackageSmfSectionV1(
+            kind, offset, bytes.len(), sha256_text(bytes)))
+        payload_chunks.push(bytes)
+        offset = offset + bytes.len()
+    if val payload = cache_text_join_v1(payload_chunks, ""):
+        val record = PackageExportSmfV1(
+            PACKAGE_TLDR_SCHEMA_V1, package_identity, module_identity,
+            variant_digest, sections, sha256_text(payload))
+        val reason = package_export_smf_payload_validate_v1(record, payload)
+        if reason != "ok":
+            return Err(reason)
+        return Ok(PackageExportSmfBytesV1(record, payload))
+    Err("smf-payload-join-failed")
+
+fn package_export_smf_section_v1(
+    record: PackageExportSmfV1, kind: text
+) -> PackageSmfSectionV1?:
+    if package_export_smf_validate_v1(record) != "ok":
+        return nil
+    for section in record.sections:
+        if section.kind == kind:
+            return Some(section)
+    nil
+
+fn config_variant_encode_v1(key: ConfigVariantKeyV1) -> text:
+    val features = package_tldr_list_v1(key.features)
+    val options = package_tldr_list_v1(key.normalized_options)
+    val environment = package_tldr_list_v1(key.environment_inputs)
+    if (not package_tldr_text_valid_v1(key.target_triple) or
+            not package_tldr_text_valid_v1(key.backend) or
+            not package_tldr_text_valid_v1(key.build_mode) or
+            not package_tldr_text_valid_v1(key.language_abi) or
+            features == "" or options == "" or environment == ""):
+        return ""
+    var encoded = "simple/config-variant/v1"
+    for field in [
+            key.target_triple, key.backend, features, key.build_mode,
+            key.language_abi, options, environment]:
+        encoded = encoded + package_tldr_frame_v1(field)
+    encoded
+
+fn config_variant_digest_v1(key: ConfigVariantKeyV1) -> text:
+    val encoded = config_variant_encode_v1(key)
+    if encoded == "": "" else: sha256_text(encoded)
+
+fn package_tldr_header_validate_v1(header: PackageTldrHeaderV1) -> text:
+    if header.schema_version != PACKAGE_TLDR_SCHEMA_V1:
+        return "metadata-incompatible-schema"
+    if (not package_tldr_text_valid_v1(header.package_identity) or
+            not package_tldr_text_valid_v1(header.module_identity) or
+            not package_tldr_text_valid_v1(header.source_identity) or
+            not package_tldr_text_valid_v1(header.scc_identity)):
+        return "metadata-identity-invalid"
+    if config_variant_digest_v1(header.variant) == "":
+        return "metadata-variant-invalid"
+    for digest in [
+            header.producer_digest, header.source_digest,
+            header.source_witness_digest, header.smf_digest,
+            header.export_digest,
+            header.abi_digest, header.initializer_digest,
+            header.provider_digest, header.generated_source_digest,
+            header.reverse_projection_digest, header.interface_archive_digest,
+            header.action_archive_digest]:
+        if not package_tldr_digest_valid_v1(digest):
+            return "metadata-digest-invalid"
+    if package_smf_sections_validate_v1(header.smf_sections) != "ok":
+        return "metadata-smf-directory-invalid"
+    if (not package_tldr_list_is_canonical_v1(header.direct_imports) or
+            not package_tldr_list_is_canonical_v1(header.reverse_dependents) or
+            not package_tldr_list_is_canonical_v1(header.scc_members)):
+        return "metadata-list-invalid"
+    if not header.scc_members.contains(header.module_identity):
+        return "metadata-scc-member-missing"
+    "ok"
+
+# Archive keys are BLAKE3-256 in pure Simple. A false hit here is a silent
+# miscompile, so check the official empty-input vector once per process; if
+# the hash is broken, every key is "" and the caller recomputes.
+var _package_tldr_blake3_ok: i64 = -1
+
+fn package_tldr_blake3_ok_v1() -> bool:
+    if _package_tldr_blake3_ok < 0:
+        _package_tldr_blake3_ok = if blake3_text("") == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262": 1 else: 0
+    _package_tldr_blake3_ok == 1
+
+fn package_tldr_interface_key_v1(header: PackageTldrHeaderV1) -> text:
+    if package_tldr_header_validate_v1(header) != "ok" or not package_tldr_blake3_ok_v1():
+        return ""
+    val variant = config_variant_digest_v1(header.variant)
+    var encoded = "simple/package-interface-archive/v2"
+    for field in [
+            header.producer_digest, header.package_identity,
+            header.module_identity, variant, header.smf_digest,
+            header.export_digest,
+            header.abi_digest, header.initializer_digest,
+            header.provider_digest, header.generated_source_digest,
+            header.reverse_projection_digest]:
+        encoded = encoded + package_tldr_frame_v1(field)
+    blake3_text(encoded)
+
+fn package_tldr_action_key_v1(
+    header: PackageTldrHeaderV1, dependency_interface_keys: [text]
+) -> text:
+    if package_tldr_header_validate_v1(header) != "ok" or not package_tldr_blake3_ok_v1():
+        return ""
+    val dependencies = package_tldr_list_v1(dependency_interface_keys)
+    if dependencies == "":
+        return ""
+    var encoded = "simple/package-action-archive/v2"
+    for field in [
+            header.producer_digest, header.package_identity,
+            header.module_identity, config_variant_digest_v1(header.variant),
+            header.source_digest, header.source_witness_digest,
+            header.generated_source_digest, dependencies]:
+        encoded = encoded + package_tldr_frame_v1(field)
+    blake3_text(encoded)
+
+fn package_tldr_admit_v1(
+    header: PackageTldrHeaderV1?, expected_variant: ConfigVariantKeyV1,
+    current_source_digest: text, source_marked_dirty: bool,
+    dependency_interface_keys: [text]
+) -> PackageMetadataAdmissionV1:
+    val expected_variant_digest = config_variant_digest_v1(expected_variant)
+    if expected_variant_digest == "":
+        return PackageMetadataAdmissionV1(
+            false, "requested-variant-invalid", false, false, "", "", "")
+    if header == nil:
+        return PackageMetadataAdmissionV1(
+            false, "metadata-missing", true, false,
+            expected_variant_digest, "", "")
+    val validation = package_tldr_header_validate_v1(header!)
+    if validation != "ok":
+        return PackageMetadataAdmissionV1(
+            false, validation, true, false,
+            expected_variant_digest, "", "")
+    if config_variant_digest_v1(header!.variant) != expected_variant_digest:
+        return PackageMetadataAdmissionV1(
+            false, "metadata-variant-incompatible", true, false,
+            expected_variant_digest, "", "")
+    if source_marked_dirty or header!.source_digest != current_source_digest:
+        return PackageMetadataAdmissionV1(
+            false, "metadata-dirty", true, false,
+            expected_variant_digest, "", "")
+    val interface_key = package_tldr_interface_key_v1(header!)
+    val action_key = package_tldr_action_key_v1(
+        header!, dependency_interface_keys)
+    if interface_key == "" or action_key == "":
+        return PackageMetadataAdmissionV1(
+            false, "archive-key-invalid", false, false,
+            expected_variant_digest, "", "")
+    PackageMetadataAdmissionV1(
+        true, "ok", false, true, expected_variant_digest,
+        interface_key, action_key)
+
+fn package_tldr_early_cutoff_v1(
+    previous: PackageTldrHeaderV1, rebuilt: PackageTldrHeaderV1
+) -> bool:
+    package_tldr_header_validate_v1(previous) == "ok" and
+        package_tldr_header_validate_v1(rebuilt) == "ok" and
+        previous.producer_digest == rebuilt.producer_digest and
+        previous.package_identity == rebuilt.package_identity and
+        previous.module_identity == rebuilt.module_identity and
+        config_variant_digest_v1(previous.variant) ==
+            config_variant_digest_v1(rebuilt.variant) and
+        previous.smf_digest == rebuilt.smf_digest and
+        previous.export_digest == rebuilt.export_digest and
+        previous.abi_digest == rebuilt.abi_digest and
+        previous.initializer_digest == rebuilt.initializer_digest and
+        previous.provider_digest == rebuilt.provider_digest and
+        previous.generated_source_digest == rebuilt.generated_source_digest and
+        previous.reverse_projection_digest == rebuilt.reverse_projection_digest and
+        previous.interface_archive_digest == rebuilt.interface_archive_digest
+
+# ------------------------------------------------------------------
+# Extended TLDR dependency facts: negative matches, new declarations,
+# expanded compile-time I/O, and generic template body dependencies.
+# Kept as an additive contract beside PackageTldrHeaderV1 so formal
+# EarlyCutoffV1 equality over the 12 header fields stays invariant.
+# ------------------------------------------------------------------
+
+pub struct PackageTldrNegativeQueryV1:
+    scope_or_module: text
+    symbol_name: text
+    query_kind: text        # "symbol" | "trait-impl" | "macro" | "module"
+
+pub struct PackageTldrIoInputV1:
+    path: text
+    content_digest: text
+    kind: text              # "embed" | "include" | "config" | "macro-io"
+
+pub struct PackageTldrGenericDepV1:
+    provider_module: text
+    symbol_id: text
+    body_digest: text
+
+pub struct PackageTldrExtendedFactsV1:
+    module_identity: text
+    declared_symbols: [text]
+    wildcard_consumers: [text]
+    negative_queries: [PackageTldrNegativeQueryV1]
+    expanded_io_inputs: [PackageTldrIoInputV1]
+    generic_deps: [PackageTldrGenericDepV1]
+
+@allow(primitive_api) # reason: TLDR extended admission record mirrors PackageMetadataAdmissionV1 boolean admission flags
+pub struct PackageTldrExtendedAdmissionV1:
+    admitted: bool
+    reason: text
+    early_cutoff_allowed: bool
+    invalidated_reasons: [text]
+    affected_wildcard_consumers: [text]
+
+fn _package_tldr_ext_sorted_unique_v1(values: [text]) -> [text]:
+    val sorted = canonical_identity_sort_texts(values)
+    var out: [text] = []
+    for v in sorted:
+        if v != "" and (out.len() == 0 or out[out.len() - 1] != v):
+            out = out.push(v)
+    out
+
+pub fn package_tldr_extended_facts_digest_v1(facts: PackageTldrExtendedFactsV1) -> text:
+    if not package_tldr_text_valid_v1(facts.module_identity):
+        return ""
+    var parts: [text] = [
+        "simple/package-tldr-extended-facts/v1",
+        package_tldr_frame_v1(facts.module_identity),
+        package_tldr_list_v1(facts.declared_symbols),
+        package_tldr_list_v1(facts.wildcard_consumers)
+    ]
+    var neg_rows: [text] = []
+    for q in facts.negative_queries:
+        neg_rows.push("{q.query_kind}|{q.scope_or_module}|{q.symbol_name}")
+    parts.push(package_tldr_list_v1(neg_rows))
+    var io_rows: [text] = []
+    for io in facts.expanded_io_inputs:
+        io_rows.push("{io.kind}|{io.path}|{io.content_digest}")
+    parts.push(package_tldr_list_v1(io_rows))
+    var gen_rows: [text] = []
+    for gd in facts.generic_deps:
+        gen_rows.push("{gd.provider_module}|{gd.symbol_id}|{gd.body_digest}")
+    parts.push(package_tldr_list_v1(gen_rows))
+    sha256_text(parts.join(""))
+
+pub fn package_tldr_check_negative_matches_v1(
+    queries: [PackageTldrNegativeQueryV1],
+    current_declarations_by_scope: Dict<text, [text]>
+) -> [text]:
+    var invalidated: [text] = []
+    for q in queries:
+        if q.scope_or_module == "" or q.symbol_name == "":
+            invalidated.push("negative-query-malformed")
+            continue
+        if current_declarations_by_scope.contains_key(q.scope_or_module):
+            val decls = current_declarations_by_scope[q.scope_or_module]
+            if q.query_kind == "module":
+                # Module previously absent now has declarations/exists in scope
+                invalidated.push("negative-match-hit:module:{q.scope_or_module}")
+            elif decls.contains(q.symbol_name):
+                invalidated.push("negative-match-hit:{q.query_kind}:{q.scope_or_module}.{q.symbol_name}")
+    _package_tldr_ext_sorted_unique_v1(invalidated)
+
+pub fn package_tldr_check_new_declarations_v1(
+    prev_decls: [text],
+    curr_decls: [text],
+    wildcard_consumers: [text]
+) -> ([text], [text]):
+    var prev_set: Dict<text, bool> = {}
+    for d in prev_decls:
+        prev_set[d] = true
+    var added: [text] = []
+    for d in curr_decls:
+        if d != "" and not prev_set.contains_key(d):
+            added.push(d)
+    val sorted_added = _package_tldr_ext_sorted_unique_v1(added)
+    if sorted_added.len() == 0:
+        return ([], [])
+    (sorted_added, _package_tldr_ext_sorted_unique_v1(wildcard_consumers))
+
+pub fn package_tldr_check_expanded_io_v1(
+    recorded_io: [PackageTldrIoInputV1],
+    current_digests: Dict<text, text>
+) -> [text]:
+    var invalidated: [text] = []
+    for io in recorded_io:
+        if io.path == "" or io.content_digest == "":
+            invalidated.push("expanded-io-invalid:{io.path}")
+            continue
+        if not current_digests.contains_key(io.path):
+            invalidated.push("expanded-io-missing:{io.kind}:{io.path}")
+        else:
+            val now_digest = current_digests[io.path]
+            if now_digest == "" or now_digest != io.content_digest:
+                invalidated.push("expanded-io-changed:{io.kind}:{io.path}")
+    _package_tldr_ext_sorted_unique_v1(invalidated)
+
+pub fn package_tldr_check_generic_deps_v1(
+    recorded_generics: [PackageTldrGenericDepV1],
+    current_generic_digests: Dict<text, text>
+) -> [text]:
+    var invalidated: [text] = []
+    for gd in recorded_generics:
+        val key = "{gd.provider_module}::{gd.symbol_id}"
+        if gd.provider_module == "" or gd.symbol_id == "" or gd.body_digest == "":
+            invalidated.push("generic-dep-invalid:{key}")
+            continue
+        if not current_generic_digests.contains_key(key):
+            invalidated.push("generic-dep-missing:{key}")
+        else:
+            val now_digest = current_generic_digests[key]
+            if now_digest == "" or now_digest != gd.body_digest:
+                invalidated.push("generic-dep-changed:{key}")
+    _package_tldr_ext_sorted_unique_v1(invalidated)
+
+@allow(primitive_api) # reason: TLDR extended admission boundary accepts dirty-source flag matching package_tldr_admit_v1
+pub fn package_tldr_admit_extended_v1(
+    header: PackageTldrHeaderV1?,
+    expected_variant: ConfigVariantKeyV1,
+    current_source_digest: text,
+    source_marked_dirty: bool,
+    dependency_interface_keys: [text],
+    prev_facts: PackageTldrExtendedFactsV1,
+    curr_declared_symbols: [text],
+    current_declarations_by_scope: Dict<text, [text]>,
+    current_io_digests: Dict<text, text>,
+    current_generic_digests: Dict<text, text>
+) -> PackageTldrExtendedAdmissionV1:
+    val base = package_tldr_admit_v1(
+        header, expected_variant, current_source_digest,
+        source_marked_dirty, dependency_interface_keys)
+    var reasons: [text] = []
+    if not base.valid:
+        reasons.push(base.reason)
+    val neg_hits = package_tldr_check_negative_matches_v1(
+        prev_facts.negative_queries, current_declarations_by_scope)
+    for r in neg_hits:
+        reasons.push(r)
+    val io_hits = package_tldr_check_expanded_io_v1(
+        prev_facts.expanded_io_inputs, current_io_digests)
+    for r in io_hits:
+        reasons.push(r)
+    val gen_hits = package_tldr_check_generic_deps_v1(
+        prev_facts.generic_deps, current_generic_digests)
+    for r in gen_hits:
+        reasons.push(r)
+    val (added_decls, affected_wildcards) = package_tldr_check_new_declarations_v1(
+        prev_facts.declared_symbols, curr_declared_symbols, prev_facts.wildcard_consumers)
+    if added_decls.len() > 0:
+        for decl in added_decls:
+            reasons.push("new-declaration:{decl}")
+    val unique_reasons = _package_tldr_ext_sorted_unique_v1(reasons)
+    if unique_reasons.len() > 0:
+        return PackageTldrExtendedAdmissionV1(
+            admitted: false,
+            reason: unique_reasons[0],
+            early_cutoff_allowed: false,
+            invalidated_reasons: unique_reasons,
+            affected_wildcard_consumers: affected_wildcards)
+    PackageTldrExtendedAdmissionV1(
+        admitted: true,
+        reason: "ok",
+        early_cutoff_allowed: base.early_cutoff_allowed,
+        invalidated_reasons: [],
+        affected_wildcard_consumers: [])
+
+export PACKAGE_TLDR_SCHEMA_V1
+export ConfigVariantKeyV1, PackageSmfSectionV1, PackageExportSmfV1
+export PackageSmfPayloadSectionV1, PackageExportSmfBytesV1
+export PackageTldrHeaderV1, PackageMetadataAdmissionV1
+export config_variant_encode_v1, config_variant_digest_v1
+export package_smf_sections_validate_v1, package_export_smf_validate_v1
+export package_export_smf_payload_validate_v1, package_export_smf_build_v1
+export package_export_smf_section_v1
+export package_tldr_header_validate_v1, package_tldr_interface_key_v1
+export package_tldr_action_key_v1, package_tldr_admit_v1
+export package_tldr_early_cutoff_v1
+export PackageTldrNegativeQueryV1, PackageTldrIoInputV1, PackageTldrGenericDepV1
+export PackageTldrExtendedFactsV1, PackageTldrExtendedAdmissionV1
+export package_tldr_extended_facts_digest_v1
+export package_tldr_check_negative_matches_v1, package_tldr_check_new_declarations_v1
+export package_tldr_check_expanded_io_v1, package_tldr_check_generic_deps_v1
+export package_tldr_admit_extended_v1

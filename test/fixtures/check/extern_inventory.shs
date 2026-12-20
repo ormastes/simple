@@ -1,0 +1,70 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+jit=scripts/check/check-jit-runtime-symbol-manifest.shs
+rust="$tmp/src/compiler_rust"
+mkdir -p "$tmp/scripts/check" "$tmp/test" "$tmp/bin" "$rust/compiler/src/codegen" \
+    "$rust/runtime/src" "$rust/common/src"
+ext="$tmp/scripts/check/check-extern-registration.shs"
+cp scripts/check/check-extern-registration.shs "$ext"
+awk 'BEGIN { for (i=1; i<=5000; i++) print "@extern(\"bare\", \"fixture\") fn fixture()" }' >"$tmp/test/sites.spl"
+cat >"$tmp/src/host.spl" <<'SPL'
+extern fn rt_array_len()
+extern fn rt_file_read_text()
+extern fn vscode_window_show_message()
+SPL
+cat >"$tmp/src/host.c" <<'C'
+void rt_array_len(void) {}
+void rt_file_read_text(void) {}
+void vscode_window_show_message(void) {}
+C
+export REAL_GREP="$(command -v grep)"
+cat >"$tmp/bin/grep" <<'SH'
+#!/bin/sh
+"$REAL_GREP" "$@" || exit $?
+[ "$1" != -a ] || shift
+case "$FAULT:$1" in
+    declarations:-rnE|registrations:-rhFf) exit 2 ;;
+esac
+SH
+chmod +x "$tmp/bin/grep"
+checks=0
+check() {
+    fault=$1 expected=$2 message=$3
+    shift 3
+    rc=0
+    PATH="$tmp/bin:$PATH" FAULT="$fault" sh "$@" >"$tmp/result" 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected" ] || ! grep -Fq "$message" "$tmp/result"; then
+        echo "unexpected result for $fault (rc=$rc)" >&2
+        cat "$tmp/result" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+check clean 0 'OK: scanned 5003 declaration sites' "$ext" --strict
+check declarations 2 'nothing was checked' "$ext"
+check registrations 2 'nothing was checked' "$ext"
+printf "# embedded NUL \000\n" >> "$tmp/src/host.spl"
+echo 'extern fn missing_binding()' >> "$tmp/src/host.spl"
+check report 0 '1 non-bare sites unregistered' "$ext"
+check strict 1 'extern_registration_ok=false' "$ext" --strict
+rm -r "$tmp/test"
+check partial 2 'nothing was checked' "$ext"
+
+manifest="$rust/common/src/runtime_symbols.rs"
+printf '%s\n' 'pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[' '    "rt_probe",' '];' >"$manifest"
+consumer="$rust/compiler/src/codegen/two
+lines.rs"
+echo 'const SYMBOL: &str = "rt_probe";' >"$consumer"
+provider="$rust/runtime/src/one file.rs"
+echo 'pub fn unrelated() {}' >"$provider"
+check no-definitions 2 'no runtime definition sites' "$jit" "$tmp"
+printf '%s\n' '#[no_mangle]' 'pub extern "C" fn rt_probe() {}' >"$provider"
+check matched 0 'PASS — 1 codegen file(s) and 1 runtime file(s) checked' "$jit" "$tmp"
+echo 'const SYMBOL: &str = "other";' >"$consumer"
+check no-symbols 0 'PASS — 1 codegen file(s) and 1 runtime file(s) checked' "$jit" "$tmp"
+printf '%s\n' 'pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[' '];' >"$manifest"
+check no-manifest-entries 2 'no runtime manifest entries' "$jit" "$tmp"
+echo "PASS $checks extern inventory controls"

@@ -1,0 +1,30 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.spec.*
+use std.io.{file_write, file_delete, file_read, file_exists, time_now_unix_micros}
+use std.env.platform.{get_temp_dir}
+use app.test_runner.nogc_sync_mut.test_runner_execute.{remove_native_completion_evidence_v1, make_native_completion_result_v1}
+
+describe "Native trace diagnostic retention":
+    it "retains only the corrupt trace while removing completion files":
+        val path = get_temp_dir() + "/simple_trace_cleanup_{time_now_unix_micros()}"
+        val trace = path + ".trace-events.sdnstream"
+        for suffix in ["", ".complete", ".expectations", ".trace-events.sdnstream"]:
+            expect(file_write(path + suffix, "evidence")).to_equal(true)
+        remove_native_completion_evidence_v1(path, "existing error; TRACE-CASE-EVENT-CORRUPT: append failed")
+        for suffix in ["", ".complete", ".expectations"]:
+            expect(file_exists(path + suffix)).to_equal(false)
+        expect(file_read(trace)).to_equal("evidence")
+        remove_native_completion_evidence_v1(path)
+        expect(file_exists(trace)).to_equal(false)
+
+    it "retains a partial trace when the worker also fails to complete":
+        val path = get_temp_dir() + "/simple_trace_crash_{time_now_unix_micros()}"
+        val trace = path + ".trace-events.sdnstream"
+        expect(file_write(trace, "prefix")).to_equal(true)
+        val row = make_native_completion_result_v1("one_spec.spl",
+            "SIMPLE_TRACE_EVENT_ERROR could not persist case event\n", "", 1, 1, 30, path, "spec")
+        expect(row.error).to_contain("normal completion evidence missing")
+        expect(row.failed).to_equal(1)
+        remove_native_completion_evidence_v1(path, row.error)
+        expect(file_read(trace)).to_equal("prefix")
+        file_delete(trace)

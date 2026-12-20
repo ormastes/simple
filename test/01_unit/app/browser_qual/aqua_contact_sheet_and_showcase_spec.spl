@@ -1,0 +1,156 @@
+"""
+## Purpose and audience
+Unit specification for W5 Aqua Contact Sheet, multi-scale DPI geometry & hit-test parity,
+8-state/5-mode WCAG 2.1 accessibility matrix, multi-script i18n & 11-scene Engine2D contact sheets,
+7-theme Studio showcase matrix, and 46-app + 17-action icon catalog audit (`REQ-SBVP-016`).
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/browser_qual/aqua_contact_sheet_and_showcase_spec.spl --mode=interpreter`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserBackendPreference, BrowserPortNumber,
+    BrowserShellConfig, BrowserViewportExtent, BrowserPixelSize,
+    BrowserPoint, BrowserCoord, BrowserChromeTargetKind
+}
+use app.browser.interactive_shell.{
+    BrowserShellSession,
+    browser_chrome_hit_test
+}
+use common.ui.liquid_glass_optical.{liquid_wcag_contrast_milli}
+use app.browser_qual.aqua_contact_sheet_and_a11y_audit.{
+    AQUA_CONTACT_AUDIT_SCHEMA_V1,
+    audit_aqua_multiscale_chrome,
+    audit_state_and_a11y_matrix,
+    audit_i18n_and_render_11_contact_sheets,
+    format_aqua_contact_audit_sdn
+}
+use app.liquid_showcase.theme_scale_matrix.{
+    studio_showcase_all_theme_ids,
+    studio_showcase_theme_index_for_id,
+    studio_showcase_next_theme_index,
+    studio_showcase_theme_entry,
+    studio_showcase_all_theme_entries,
+    audit_studio_icon_catalog_10pt
+}
+
+describe "REQ-SBVP-016 W5 Aqua contact sheet, a11y matrix, 7-theme showcase, and icon catalog":
+
+    it "audits multi-scale DPI geometry, narrow overflow, 50-tab strip, and 0-px hit-test parity":
+        step("Run audit_aqua_multiscale_chrome across 1000, 1250, 1500, and 2000 milli scales")
+        val ms = audit_aqua_multiscale_chrome([1000, 1250, 1500, 2000])
+        expect(ms.ok).to_equal(true)
+        expect(ms.desktop_grid_ok).to_equal(true)
+        expect(ms.narrow_origin_ok).to_equal(true)
+        expect(ms.tabs_50_ok).to_equal(true)
+        expect(ms.hit_test_mismatch_px).to_equal(0)
+        expect(ms.checked_rects_count).to_be_greater_than(40)
+        expect(ms.verdict).to_start_with("PASS|")
+
+        step("Verify BrowserShellSession current_chrome_layout aligns with browser_chrome_hit_test")
+        val cfg = BrowserShellConfig(
+            initial_url: "simple://home",
+            backend_preference: BrowserBackendPreference.Cpu,
+            bookmarks_file: "",
+            export_bookmarks_json: "",
+            import_bookmarks_json: "",
+            ui_access_port: BrowserPortNumber(value: 0),
+            open_window: BrowserFlag.Off,
+            theme_id: "aqua_light",
+            reduced_motion: BrowserFlag.Off
+        )
+        val ext = BrowserViewportExtent(width: BrowserPixelSize(value: 1280), height: BrowserPixelSize(value: 800))
+        val shell = BrowserShellSession.create_headless(cfg, ext).unwrap()
+        val lay = shell.current_chrome_layout()
+        val addr_pt = BrowserPoint(
+            x: BrowserCoord(value: lay.address_rect.x.value + 12),
+            y: BrowserCoord(value: lay.address_rect.y.value + 12)
+        )
+        expect(browser_chrome_hit_test(lay, addr_pt).kind == BrowserChromeTargetKind.AddressInput).to_equal(true)
+
+    it "verifies 8-state x 5-mode WCAG contrast, accessible names, focus order, and zero color-only indicators":
+        val a11y = audit_state_and_a11y_matrix()
+        expect(a11y.ok).to_equal(true)
+        expect(a11y.state_count).to_equal(8)
+        expect(a11y.mode_count).to_equal(5)
+        expect(a11y.cell_count).to_equal(40)
+        expect(a11y.min_text_contrast_milli).to_be_greater_than(4499)
+        expect(a11y.min_graphic_contrast_milli).to_be_greater_than(2999)
+        expect(a11y.min_focus_ring_contrast_milli).to_be_greater_than(2999)
+        expect(a11y.logical_focus_order_ok).to_equal(true)
+        expect(a11y.zero_color_only_ok).to_equal(true)
+        for cell in a11y.cells:
+            expect(cell.passed).to_equal(true)
+            expect(cell.accessible_name != "").to_equal(true)
+            expect(cell.non_color_cue != "").to_equal(true)
+
+    it "verifies ko-KR/ar-SA/ja-JP/de-DE i18n, renders 11 Engine2D scenes with zero traffic lights, and emits SDN":
+        val ms = audit_aqua_multiscale_chrome([1000, 1250, 1500, 2000])
+        val a11y = audit_state_and_a11y_matrix()
+        val sheets = audit_i18n_and_render_11_contact_sheets()
+        expect(sheets.ok).to_equal(true)
+        expect(sheets.ko_kr_ok).to_equal(true)
+        expect(sheets.ar_sa_rtl_ok).to_equal(true)
+        expect(sheets.ja_jp_ok).to_equal(true)
+        expect(sheets.de_de_overflow_ok).to_equal(true)
+        expect(sheets.missing_favicon_sep_ok).to_equal(true)
+        expect(sheets.scene_count).to_equal(11)
+        expect(sheets.traffic_lights_total).to_equal(0)
+        for sc in sheets.scenes:
+            expect(sc.passed).to_equal(true)
+            expect(sc.non_bg_pixels).to_be_greater_than(500)
+            expect(sc.distinct_colors).to_be_greater_than(5)
+            expect(sc.traffic_lights_found).to_equal(0)
+
+        val sdn = format_aqua_contact_audit_sdn(ms, a11y, sheets)
+        expect(sdn).to_contain("schema: \"{AQUA_CONTACT_AUDIT_SCHEMA_V1}\"")
+        expect(sdn).to_contain("verdict: \"PASS\"")
+        expect(sdn).to_contain("\"new_tab\"")
+        expect(sdn).to_contain("\"certificate_error\"")
+        expect(sdn).to_contain("\"dense_live_page\"")
+
+    it "resolves all 7 Studio showcase themes and cycles 0..6 for T/Space":
+        val ids = studio_showcase_all_theme_ids()
+        expect(ids.len()).to_equal(7)
+        expect(ids[0]).to_equal("liquid_dark")
+        expect(ids[1]).to_equal("liquid_light")
+        expect(ids[2]).to_equal("aqua_light")
+        expect(ids[3]).to_equal("aqua_dark")
+        expect(ids[4]).to_equal("fluid_light")
+        expect(ids[5]).to_equal("fluid_dark")
+        expect(ids[6]).to_equal("aetheric_dark")
+
+        var idx: i64 = 0
+        var step_i: i64 = 0
+        while step_i < 7:
+            expect(studio_showcase_theme_index_for_id(ids[step_i])).to_equal(idx)
+            idx = studio_showcase_next_theme_index(idx)
+            step_i = step_i + 1
+        expect(idx).to_equal(0)
+
+        val entries = studio_showcase_all_theme_entries()
+        expect(entries.len()).to_equal(7)
+        for e in entries:
+            expect(e.gui_profile.theme_id).to_equal(e.theme_id)
+            val cr = liquid_wcag_contrast_milli(e.text_primary, e.content_well) as i64
+            expect(cr).to_be_greater_than(4499)
+
+        val f_light = studio_showcase_theme_entry("fluid_light")
+        expect(f_light.is_light).to_equal(true)
+        val aeth = studio_showcase_theme_entry("aetheric_dark")
+        expect(aeth.is_light).to_equal(false)
+
+    it "passes the 10-point Studio catalog audit across 46 app icons and 17+ action glyphs":
+        val cat = audit_studio_icon_catalog_10pt()
+        expect(cat.ok).to_equal(true)
+        expect(cat.app_icon_count).to_equal(46)
+        expect(cat.action_glyph_count).to_be_greater_than(16)
+        expect(cat.core_17_action_count).to_equal(17)
+        expect(cat.max_plate_delta_pct).to_be_less_than(15)
+        expect(cat.min_focal_contrast_milli).to_be_greater_than(6999)
+        expect(cat.min_accent_contrast_milli).to_be_greater_than(4499)
+        expect(cat.tui_badge_2char_count).to_equal(46)
+        expect(cat.banned_motif_count).to_equal(0)
+        expect(cat.rendered_sample_non_bg).to_be_greater_than(100)
+        expect(cat.verdict).to_start_with("PASS|")

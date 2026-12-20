@@ -1,0 +1,25 @@
+use std.common.process.observation_v4.{ProcessObservationPacketV4,
+    ProcessObservationClockKindV4, POV4_VALID_CLOCK,
+    PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS}
+
+pub struct TraceWorkerBudgetNs:
+    value: i64
+
+pub fn verify_trace_worker_deadline(packet: ProcessObservationPacketV4, budget: TraceWorkerBudgetNs) -> Result<(), text>:
+    val budget_ns = budget.value
+    if budget_ns <= 0 or budget_ns > PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS:
+        return Err("trace worker wall budget is invalid")
+    if (packet.validity_bits & POV4_VALID_CLOCK) == 0 or packet.clock_kind != ProcessObservationClockKindV4.Monotonic or
+            not packet.leader_reaped or packet.request_started_ns < 0 or
+            packet.process_started_ns < packet.request_started_ns or
+            packet.leader_waited_ns < packet.process_started_ns:
+        return Err("trace worker has no valid monotonic exit observation")
+
+    # The provider starts the budget before request preparation. Once both
+    # stamps are nonnegative and ordered, subtraction cannot overflow.
+    if packet.execution_deadline_ns <= packet.request_started_ns or
+            packet.execution_deadline_ns - packet.request_started_ns != budget_ns:
+        return Err("trace worker execution deadline differs from the requested budget")
+    if packet.leader_waited_ns >= packet.execution_deadline_ns:
+        return Err("trace worker exit was observed at or after its execution deadline")
+    Ok(())

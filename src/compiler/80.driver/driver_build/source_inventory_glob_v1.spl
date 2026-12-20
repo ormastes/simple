@@ -1,0 +1,92 @@
+# Glob resolution for build-unit source inventory (slice F, plan section 4).
+#
+# Pure: resolves include/exclude globs against an already-scanned path list.
+# `*` matches within one path segment, `?` one non-separator char, `**` any
+# number of whole segments (including none). Output feeds
+# source_inventory_receipt_v1 after the caller attaches content digests.
+
+fn _glob_segments_v1(s: text) -> [text]:
+    s.split("/")
+
+# Match one segment pattern against one segment, with `*` and `?`.
+fn _glob_seg_match_v1(pat: text, seg: text) -> bool:
+    if pat == "*":
+        return true
+    if not pat.contains("*") and not pat.contains("?"):
+        return pat == seg
+    if pat.starts_with("*."):
+        val rest = pat.substring(2)
+        if not rest.contains("*") and not rest.contains("?"):
+            return seg.ends_with("." + rest)
+    val p = pat.chars()
+    val s = seg.chars()
+    var pi = 0
+    var si = 0
+    var star = -1
+    var mark = 0
+    while si < s.len():
+        if pi < p.len() and (p[pi] == "?" or p[pi] == s[si]) and p[pi] != "*":
+            pi = pi + 1
+            si = si + 1
+        elif pi < p.len() and p[pi] == "*":
+            star = pi
+            mark = si
+            pi = pi + 1
+        elif star >= 0:
+            pi = star + 1
+            mark = mark + 1
+            si = mark
+        else:
+            return false
+    while pi < p.len() and p[pi] == "*":
+        pi = pi + 1
+    pi == p.len()
+
+fn _glob_match_from_v1(ps: [text], pi: i64, ss: [text], si: i64) -> bool:
+    if pi == ps.len():
+        return si == ss.len()
+    if ps[pi] == "**":
+        if pi + 1 == ps.len():
+            return true
+        var k = si
+        while k <= ss.len():
+            if _glob_match_from_v1(ps, pi + 1, ss, k):
+                return true
+            k = k + 1
+        return false
+    if si == ss.len():
+        return false
+    if not _glob_seg_match_v1(ps[pi], ss[si]):
+        return false
+    _glob_match_from_v1(ps, pi + 1, ss, si + 1)
+
+pub fn source_inventory_glob_match_v1(pattern: text, path: text) -> bool:
+    _glob_match_from_v1(_glob_segments_v1(pattern), 0, _glob_segments_v1(path), 0)
+
+fn _glob_compile_patterns_v1(patterns: [text]) -> [[text]]:
+    var compiled: [[text]] = []
+    for pat in patterns:
+        compiled.push(_glob_segments_v1(pat))
+    compiled
+
+fn _glob_any_compiled_v1(compiled_patterns: [[text]], path_segs: [text]) -> bool:
+    for ps in compiled_patterns:
+        if _glob_match_from_v1(ps, 0, path_segs, 0):
+            return true
+    false
+
+# Paths matching any include and no exclude; sorted, exact duplicates dropped.
+pub fn source_inventory_resolve_unit_v1(includes: [text], excludes: [text],
+        scanned: [text]) -> [text]:
+    val inc_segs = _glob_compile_patterns_v1(includes)
+    val exc_segs = _glob_compile_patterns_v1(excludes)
+    var seen: {text: bool} = {}
+    var kept: [text] = []
+    for path in scanned:
+        if seen.contains_key(path):
+            continue
+        seen[path] = true
+        val path_segs = _glob_segments_v1(path)
+        if _glob_any_compiled_v1(inc_segs, path_segs) and not _glob_any_compiled_v1(exc_segs, path_segs):
+            kept.push(path)
+    kept.sorted()

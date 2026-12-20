@@ -1,0 +1,579 @@
+# File-worker P-E coordinator I/O: manifest/object cache on disk, TLDR
+# interface digests, and the link-or-place decision. Pure planning lives in
+# native_file_worker_incremental_v1.spl (kept free of driver_aot_native_output
+# so its spec loads in the interpreter).
+use std.common.crypto.sha256.{sha256_text}
+use std.common.source_change.contracts_v1.{SourceChangeLimitsV1}
+use std.common.source_change.reconcile_v1.{source_reconcile_v1}
+use std.io_runtime.{file_exists, file_read, file_delete,
+    dir_create_all, getpid, file_size_raw}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.io_runtime.{file_copy, file_hash_sha256_or_empty}
+use compiler.driver.cache.incremental_rebuild_plan_v1.{incremental_link_decision_v1}
+use compiler.driver.driver_aot_native_output.{driver_native_source_interface_text}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_deps_read_v1,
+    native_file_worker_source_path_record_v1}
+use compiler.driver.driver_build.native_file_worker_reuse_v1.{FileWorkerReuseRowV1,
+    file_worker_reuse_encode_v1, file_worker_reuse_load_v1}
+use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIncRowV1,
+    file_worker_inc_manifest_encode_v2,
+    file_worker_inc_manifest_parse_v1,
+    file_worker_inc_manifest_v2_header_digests_v1,
+    FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2,
+    file_worker_inc_select_v1,
+    file_worker_inc_link_objects_v1,
+    file_worker_inc_unit_reuse_receipts_v1}
+use compiler.driver.driver_build.native_file_worker_incremental_receipt_io.{
+    FileWorkerUnitReuseReceiptV1,
+    FILE_WORKER_UNIT_REUSE_RECEIPT_FILE_V1,
+    file_worker_inc_reuse_receipt_path_v1,
+    file_worker_inc_write_reuse_receipt_v1,
+    file_worker_inc_read_reuse_receipt_v1}
+use compiler.driver.cache.macro_forward_transport_v1.{macro_forward_candidate_capture_v1}
+use compiler.driver.cache.macro_forward_transport_v1.{macro_forward_candidate_invalidation_v1}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{MacroForwardModuleCandidateV1}
+use compiler.driver.cache.aspect_tldr_section_writer_v1.{
+    aspect_tldr_pointcut_changes_from_dir_v1,
+    aspect_tldr_persist_pointcuts_v1}
+
+# ------------------------------------------------------------------ paths --
+
+@allow(primitive_api)  # reason: telemetry counters for read/hash/iface accounting in incremental file worker
+pub struct FileWorkerIncReadCountersV1:
+    manifest_reads: i64 = 0
+    witnessed_source_hits: i64 = 0
+    witnessed_iface_hits: i64 = 0
+    disk_source_hashes: i64 = 0
+    disk_iface_reads: i64 = 0
+    disk_object_hashes: i64 = 0
+
+pub struct FileWorkerIncSnapshotV1:
+    generation_digest: text = ""
+    snapshot_root: text = ""
+    source_digests: Dict<text, text> = {}
+    source_texts: Dict<text, text> = {}
+
+@allow(primitive_api)  # reason: structured prepare result carrying reuse_path, reused count, and read counters
+pub struct FileWorkerIncPrepareResultV1:
+    reuse_path: text
+    reused: i64
+    counters: FileWorkerIncReadCountersV1
+
+pub struct FileWorkerIncFinishWithCountersV1:
+    finish: FileWorkerIncFinishV1
+    counters: FileWorkerIncReadCountersV1
+
+pub fn file_worker_inc_producer_v1(scope: text, args: [text]) -> text:
+    if scope == "":
+        return ""
+    sha256_text(scope + "\n" + args.join("\n"))
+
+# One directory per (producer, output): another compiler, lane or option set
+# never sees this cache.
+pub fn file_worker_inc_dir_v1(cache_root: text, producer: text, output: text) -> text:
+    if producer == "" or output == "":
+        return ""
+    "{cache_root}/file-worker-incremental/{producer}/{sha256_text(output)}"
+
+fn _manifest_path_v1(dir: text) -> text:
+    "{dir}/manifest"
+
+fn _publish_v1(path: text, content: text) -> bool:
+    file_atomic_write(path, content)
+
+pub fn file_worker_inc_iface_digest_v1(path: text) -> text:
+    if not file_exists(path):
+        return ""
+    sha256_text(driver_native_source_interface_text(file_read(path)))
+
+pub fn file_worker_inc_source_digest_v1(path: text) -> text:
+    if not file_exists(path):
+        return ""
+    file_hash_sha256_or_empty(path)
+
+# --------------------------------------------------------- coordinator I/O --
+
+fn _reuse_rows_v1(rows: [FileWorkerIncRowV1]) -> [FileWorkerReuseRowV1]:
+    var out: [FileWorkerReuseRowV1] = []
+    for r in rows:
+        out = out.push(FileWorkerReuseRowV1(path: r.path, cached_object: r.cached_object,
+            functions: r.functions, statics: r.statics, capsule: r.capsule))
+    out
+
+# Before the pool. Returns the reuse-file path ("" = nothing reusable),
+# the number of reused modules, and read/hash telemetry counters.
+pub fn file_worker_inc_prepare_with_snapshot_v1(dir: text, producer: text, selected_scope_paths: [text],
+        selected_source_digests: Dict<text, text>, selected_scope_digest: text,
+        selected_inventory_digest: text, tldr_root: text,
+        snapshot: FileWorkerIncSnapshotV1) -> FileWorkerIncPrepareResultV1:
+    var counters = FileWorkerIncReadCountersV1()
+    if dir == "" or selected_scope_digest == "" or selected_inventory_digest == "" or
+            not file_exists(_manifest_path_v1(dir)):
+        return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+    if file_size_raw(_manifest_path_v1(dir)) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2:
+        return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+    counters.manifest_reads = counters.manifest_reads + 1
+    val previous_text = file_read(_manifest_path_v1(dir))
+    val prev_hdr = file_worker_inc_manifest_v2_header_digests_v1(
+        previous_text, producer)
+    val previous_scope_digest = prev_hdr.0
+    val previous_inventory_digest = prev_hdr.1
+    if previous_scope_digest == "" or previous_inventory_digest == "" or
+            previous_scope_digest != selected_scope_digest or
+            previous_inventory_digest != selected_inventory_digest:
+        return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+    val prev_parsed = file_worker_inc_manifest_parse_v1(previous_text, producer)
+    val prev = prev_parsed.0
+    if prev.len() == 0:
+        return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+    var previous_by_path: Dict<text, FileWorkerIncRowV1> = {}
+    for r in prev:
+        if previous_by_path.contains_key(r.path):
+            return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+        previous_by_path[r.path] = r
+    var selected_seen: Dict<text, bool> = {}
+    var source_changed = false
+    var src: Dict<text, text> = {}
+    var iface: Dict<text, text> = {}
+    for path in selected_scope_paths:
+        if selected_seen.contains_key(path):
+            return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+        selected_seen[path] = true
+        if not selected_source_digests.contains_key(path): source_changed = true
+    val snapshot_active = (snapshot.generation_digest != "" and
+        snapshot.generation_digest == selected_inventory_digest and
+        snapshot.snapshot_root != "")
+    val snap_prefix = if snapshot_active: snapshot.snapshot_root + "/" else: ""
+    for r in prev:
+        if not selected_seen.contains_key(r.path) or
+                not selected_source_digests.contains_key(r.path):
+            source_changed = true
+        else:
+            var source_digest = ""
+            if (snapshot_active and r.path.starts_with(snap_prefix) and
+                    snapshot.source_digests.contains_key(r.path)):
+                source_digest = snapshot.source_digests[r.path]
+                counters.witnessed_source_hits = counters.witnessed_source_hits + 1
+            else:
+                source_digest = file_worker_inc_source_digest_v1(r.path)
+                counters.disk_source_hashes = counters.disk_source_hashes + 1
+            if source_digest == "" or source_digest != selected_source_digests[r.path] or
+                    source_digest != r.source_digest:
+                source_changed = true
+            else:
+                src[r.path] = source_digest
+                # Exact byte-for-byte source SHA-256 match guarantees identical interface text.
+                if r.iface_digest != "":
+                    iface[r.path] = r.iface_digest
+                    counters.witnessed_iface_hits = counters.witnessed_iface_hits + 1
+                elif snapshot_active and snapshot.source_texts.contains_key(r.path):
+                    iface[r.path] = sha256_text(driver_native_source_interface_text(snapshot.source_texts[r.path]))
+                    counters.witnessed_iface_hits = counters.witnessed_iface_hits + 1
+                else:
+                    iface[r.path] = file_worker_inc_iface_digest_v1(r.path)
+                    counters.disk_iface_reads = counters.disk_iface_reads + 1
+    # Authority for "did any source change": a content-digest reconcile of the
+    # manifest's recorded digests against the selected digests. The loop above
+    # additionally validates snapshot-witnessed or disk digests; either signal forces the conservative path.
+    var previous_digests: Dict<text, text> = {}
+    for r in prev:
+        previous_digests[r.path] = r.source_digest
+    var current_digests: Dict<text, text> = {}
+    # A selected scope that is a superset of the manifest is still reusable, so
+    # only the manifest's own paths are compared (adds are not invalidations).
+    for path in selected_scope_paths:
+        if previous_digests.contains_key(path) and selected_source_digests.contains_key(path):
+            current_digests[path] = selected_source_digests[path]
+    val reconcile_limits = SourceChangeLimitsV1(max_path_bytes: 4096, max_identity_bytes: 64,
+        max_metadata_bytes: 1073741824, max_capture_bytes: 1073741824,
+        max_files: 4294967295, max_edits: 4294967295)
+    val reconciled = source_reconcile_v1(sha256_text(producer), previous_digests,
+        current_digests, 1, reconcile_limits)
+    if reconciled.batch.edits.len() > 0 or not reconciled.shape.valid:
+        source_changed = true
+    var prev_paths: [text] = []
+    for r in prev:
+        prev_paths.push(r.path)
+    val pointcuts = aspect_tldr_pointcut_changes_from_dir_v1(
+        tldr_root, dir, prev_paths, selected_scope_paths)
+    val sel = file_worker_inc_select_v1(prev, src, iface, pointcuts)
+    # Macro candidates are not bound to the object generation. Any source or
+    # selected-scope change therefore invalidates the whole prior source scope.
+    # A candidate table can never authorize a reuse-file entry.
+    if source_changed or sel.rebuild.len() > 0:
+        var previous_candidates: [MacroForwardModuleCandidateV1] = []
+        for row in prev:
+            previous_candidates.push(MacroForwardModuleCandidateV1(path: row.path,
+                source_digest: row.source_digest, candidate: row.macro_candidate))
+        # Inversion runs before the conservative return so body changes can
+        # contribute parsed macro users. Its result remains advisory: an absent
+        # current source mapping is passed through and forces full recheck.
+        val invalidation = macro_forward_candidate_invalidation_v1(previous_candidates,
+            selected_scope_paths, selected_source_digests, tldr_root)
+        var rebuild: [text] = []
+        for rb in sel.rebuild:
+            rebuild.push(rb)
+        for user in invalidation.users:
+            if selected_seen.contains_key(user) and not rebuild.contains(user):
+                rebuild.push(user)
+        if source_changed or sel.rebuild.len() > 0 or rebuild.len() > 0 or
+                invalidation.needs_full_recheck:
+            return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+    var verified: [FileWorkerIncRowV1] = []
+    for r in sel.reuse:
+        if r.cached_object == "":
+            verified = verified.push(r)
+        else:
+            counters.disk_object_hashes = counters.disk_object_hashes + 1
+            if file_exists(r.cached_object) and file_hash_sha256_or_empty(r.cached_object) == r.object_digest:
+                verified = verified.push(r)
+    if verified.len() == 0:
+        return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+    val reuse_path = "{dir}/reuse.{getpid()}"
+    if not _publish_v1(reuse_path, file_worker_reuse_encode_v1(_reuse_rows_v1(verified))):
+        return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
+    FileWorkerIncPrepareResultV1(reuse_path: reuse_path, reused: verified.len(), counters: counters)
+
+# Before the pool. Returns the reuse-file path ("" = nothing reusable) and
+# the number of reused modules.
+pub fn file_worker_inc_prepare_v1(dir: text, producer: text, selected_scope_paths: [text],
+        selected_source_digests: Dict<text, text>, selected_scope_digest: text,
+        selected_inventory_digest: text, tldr_root: text) -> (text, i64):
+    val res = file_worker_inc_prepare_with_snapshot_v1(dir, producer, selected_scope_paths,
+        selected_source_digests, selected_scope_digest, selected_inventory_digest,
+        tldr_root, FileWorkerIncSnapshotV1())
+    (res.reuse_path, res.reused)
+
+pub struct FileWorkerIncFinishV1:
+    rebuilt: i64
+    reused: i64
+    relink: bool
+    unit_receipts: [FileWorkerUnitReuseReceiptV1] = []
+
+pub fn file_worker_inc_record_cache_hit_receipts_v1(
+        dir: text,
+        producer: text,
+        reused_paths: [text]) -> [FileWorkerUnitReuseReceiptV1]:
+    if dir == "" or producer == "":
+        return []
+    val manifest_p = _manifest_path_v1(dir)
+    if not file_exists(manifest_p):
+        return []
+    if file_size_raw(manifest_p) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2:
+        return []
+    val prev_parsed = file_worker_inc_manifest_parse_v1(file_read(manifest_p), producer)
+    val prev = prev_parsed.0
+    if prev.len() == 0:
+        return []
+    val receipts = file_worker_inc_unit_reuse_receipts_v1(producer, prev, reused_paths)
+    val _written = file_worker_inc_write_reuse_receipt_v1(dir, producer, receipts)
+    receipts
+
+fn _sidecar_v1(queue: text, name: text) -> [text]:
+    val p = "{queue}/{sha256_text(name)}.object"
+    if not file_exists(p):
+        return []
+    file_read(p).split("\n")
+
+@allow(primitive_api)  # reason: preserves file_worker_inc_finish_v1 reused count contract while accepting generation snapshot
+pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_queue: text, hir_queue: text, output: text,
+        reused: i64, tldr_root: text, selected_source_digests: Dict<text, text>,
+        selected_scope_digest: text, selected_inventory_digest: text,
+        snapshot: FileWorkerIncSnapshotV1) -> FileWorkerIncFinishWithCountersV1:
+    var counters = FileWorkerIncReadCountersV1()
+    val fallback = FileWorkerIncFinishV1(rebuilt: 0, reused: reused, relink: true)
+    if dir == "" or not dir_create_all("{dir}/obj"):
+        return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+    val pending_path = "{dir}/pending"
+    if file_exists(pending_path) and not file_delete(pending_path):
+        return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+    var prev: [FileWorkerIncRowV1] = []
+    var prev_by_path: Dict<text, FileWorkerIncRowV1> = {}
+    var prev_output = ""
+    if file_exists(_manifest_path_v1(dir)):
+        if file_size_raw(_manifest_path_v1(dir)) <= FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2:
+            counters.manifest_reads = counters.manifest_reads + 1
+            val prev_parsed = file_worker_inc_manifest_parse_v1(file_read(_manifest_path_v1(dir)), producer)
+            prev = prev_parsed.0
+            prev_output = prev_parsed.1
+            for r in prev:
+                prev_by_path[r.path] = r
+    val snapshot_active = (snapshot.generation_digest != "" and
+        snapshot.generation_digest == selected_inventory_digest and
+        snapshot.snapshot_root != "")
+    val snap_prefix = if snapshot_active: snapshot.snapshot_root + "/" else: ""
+    val inventory = file_read("{mir_queue}/inventory").split("\n")
+    var rows: [FileWorkerIncRowV1] = []
+    var recorded_paths: Dict<text, bool> = {}
+    var sc_obj_by_path: Dict<text, text> = {}
+    var cached_obj_by_path: Dict<text, text> = {}
+    var i = 1
+    while i < inventory.len():
+        val name = inventory[i]
+        i = i + 1
+        if name == "":
+            continue
+        val path_record = native_file_worker_source_path_record_v1(mir_queue, name)
+        val source_path = if file_exists(path_record): file_read(path_record) else: name
+        if recorded_paths.contains_key(source_path) or not selected_source_digests.contains_key(source_path):
+            return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+        var source_digest = ""
+        if (snapshot_active and source_path.starts_with(snap_prefix) and
+                snapshot.source_digests.contains_key(source_path)):
+            source_digest = snapshot.source_digests[source_path]
+            counters.witnessed_source_hits = counters.witnessed_source_hits + 1
+        else:
+            source_digest = file_worker_inc_source_digest_v1(source_path)
+            counters.disk_source_hashes = counters.disk_source_hashes + 1
+        if source_digest == "" or source_digest != selected_source_digests[source_path]:
+            return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+        recorded_paths[source_path] = true
+        val sc = _sidecar_v1(mir_queue, name)
+        var cached = ""
+        var digest = "objectless"
+        var ok = sc.len() == 5
+        if ok and sc[0] != "":
+            cached = "{dir}/obj/{sha256_text(name)}.o"
+            counters.disk_object_hashes = counters.disk_object_hashes + 1
+            digest = file_hash_sha256_or_empty(sc[0])
+            ok = digest != "" and (sc[0] == cached or file_copy(sc[0], cached))
+        if not ok:
+            # Failed production never erases the prior committed inventory.
+            # Only a staged candidate from this attempt may be discarded.
+            if file_exists(pending_path):
+                val _pending_dropped = file_delete(pending_path)
+            return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+        val deps = native_file_worker_deps_read_v1(hir_queue, source_path)
+        var deps_ok = false
+        var imports: [text] = []
+        match deps:
+            case Ok(list):
+                deps_ok = true
+                imports = list
+            case Err(_):
+                deps_ok = false
+        val known = deps_ok and ((snapshot_active and source_path.starts_with(snap_prefix) and snapshot.source_digests.contains_key(source_path)) or file_exists(source_path))
+        val macro_candidate = macro_forward_candidate_capture_v1(source_path, tldr_root, source_digest)
+        var iface_digest = ""
+        if prev_by_path.contains_key(source_path):
+            val prev_row = prev_by_path[source_path]
+            if prev_row.source_digest == source_digest and prev_row.iface_digest != "":
+                iface_digest = prev_row.iface_digest
+                counters.witnessed_iface_hits = counters.witnessed_iface_hits + 1
+        if iface_digest == "":
+            if snapshot_active and snapshot.source_texts.contains_key(source_path):
+                iface_digest = sha256_text(driver_native_source_interface_text(snapshot.source_texts[source_path]))
+                counters.witnessed_iface_hits = counters.witnessed_iface_hits + 1
+            else:
+                iface_digest = file_worker_inc_iface_digest_v1(source_path)
+                counters.disk_iface_reads = counters.disk_iface_reads + 1
+        sc_obj_by_path[source_path] = sc[0]
+        cached_obj_by_path[source_path] = cached
+        rows = rows.push(FileWorkerIncRowV1(path: source_path,
+            source_digest: source_digest,
+            iface_digest: iface_digest, imports_known: known,
+            imports: imports, object_digest: digest, cached_object: cached,
+            functions: sc[1].to_int() ?? 0, statics: sc[2].to_int() ?? 0, capsule: sc[3],
+            macro_candidate: macro_candidate))
+    val cached_output = "{dir}/output"
+    val output_present = prev_output != "" and file_exists(cached_output) and
+        file_hash_sha256_or_empty(cached_output) == prev_output
+    val decision = incremental_link_decision_v1(file_worker_inc_link_objects_v1(prev, rows), output_present)
+    val rebuilt = rows.len() - reused
+    if rows.len() == 0:
+        return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+    var row_paths: [text] = []
+    for r in rows:
+        row_paths.push(r.path)
+    var reused_paths: [text] = []
+    if reused > 0 and prev.len() > 0:
+        var cur_source: Dict<text, text> = {}
+        var cur_iface: Dict<text, text> = {}
+        for r in rows:
+            cur_source[r.path] = r.source_digest
+            cur_iface[r.path] = r.iface_digest
+        var prev_paths: [text] = []
+        for pr in prev:
+            prev_paths.push(pr.path)
+        val sel_pointcuts = aspect_tldr_pointcut_changes_from_dir_v1(
+            tldr_root, dir, prev_paths, row_paths)
+        val sel = file_worker_inc_select_v1(prev, cur_source, cur_iface, sel_pointcuts)
+        for rr in sel.reuse:
+            reused_paths.push(rr.path)
+        if reused_paths.len() > reused:
+            var verified_reuse: [text] = []
+            for rp in reused_paths:
+                if sc_obj_by_path.contains_key(rp):
+                    if cached_obj_by_path.contains_key(rp):
+                        if sc_obj_by_path[rp] == cached_obj_by_path[rp]:
+                            verified_reuse.push(rp)
+            if verified_reuse.len() == reused:
+                reused_paths = verified_reuse
+    val unit_receipts = file_worker_inc_unit_reuse_receipts_v1(producer, rows, reused_paths)
+    val _pointcuts_saved = aspect_tldr_persist_pointcuts_v1(dir, tldr_root, row_paths)
+    if decision.place_cached and output != "" and file_copy(cached_output, output):
+        val encoded_cached = file_worker_inc_manifest_encode_v2(rows, prev_output, producer,
+            selected_scope_digest, selected_inventory_digest)
+        if encoded_cached == "" or not _publish_v1(pending_path, encoded_cached):
+            return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+        val _reuse_receipt_saved = file_worker_inc_write_reuse_receipt_v1(dir, producer, unit_receipts)
+        return FileWorkerIncFinishWithCountersV1(
+            finish: FileWorkerIncFinishV1(rebuilt: rebuilt, reused: reused, relink: false, unit_receipts: unit_receipts),
+            counters: counters)
+    val encoded_pending = file_worker_inc_manifest_encode_v2(rows, "", producer,
+        selected_scope_digest, selected_inventory_digest)
+    if encoded_pending == "" or not _publish_v1(pending_path, encoded_pending):
+        return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+    val _reuse_receipt_saved = file_worker_inc_write_reuse_receipt_v1(dir, producer, unit_receipts)
+    FileWorkerIncFinishWithCountersV1(
+        finish: FileWorkerIncFinishV1(rebuilt: rebuilt, reused: reused, relink: true, unit_receipts: unit_receipts),
+        counters: counters)
+
+# After a "link" outcome. Copies every ledger object into the cache, writes
+# the pending manifest, and places the cached output when no object changed
+# and no module was added or removed. An unreadable ledger preserves the
+# previous committed manifest; the next run will widen to a full
+# rebuild if its selected-scope binding no longer matches.
+pub fn file_worker_inc_finish_v1(dir: text, producer: text, mir_queue: text, hir_queue: text, output: text,
+        reused: i64, tldr_root: text, selected_source_digests: Dict<text, text>,
+        selected_scope_digest: text, selected_inventory_digest: text) -> FileWorkerIncFinishV1:
+    file_worker_inc_finish_with_snapshot_v1(dir, producer, mir_queue, hir_queue, output,
+        reused, tldr_root, selected_source_digests, selected_scope_digest,
+        selected_inventory_digest, FileWorkerIncSnapshotV1()).finish
+
+# After a successful link: cache the output and promote the pending manifest.
+pub fn file_worker_inc_commit_v1(dir: text, producer: text, output: text, relinked: bool) -> bool:
+    val pending = "{dir}/pending"
+    if dir == "" or not file_exists(pending):
+        return false
+    if file_size_raw(pending) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2: return false
+    val pending_text = file_read(pending)
+    val pending_parsed = file_worker_inc_manifest_parse_v1(pending_text, producer)
+    val rows = pending_parsed.0
+    val digest = pending_parsed.1
+    val pending_scope_digest = file_worker_inc_manifest_selected_scope_digest_v2(pending_text, producer)
+    val pending_inventory_digest = file_worker_inc_manifest_inventory_digest_v2(pending_text, producer)
+    if pending_scope_digest == "" or pending_inventory_digest == "" or rows.len() == 0: return false
+    var out_digest = digest
+    if relinked:
+        if output == "" or not file_exists(output) or not file_copy(output, "{dir}/output"):
+            return false
+        out_digest = file_hash_sha256_or_empty("{dir}/output")
+    val committed = file_worker_inc_manifest_encode_v2(rows, out_digest, producer,
+        pending_scope_digest, pending_inventory_digest)
+    if committed == "" or not _publish_v1(_manifest_path_v1(dir), committed):
+        return false
+    file_delete(pending)
+
+# reason: unified prepare result carries dirty/reused path lists, dirty byte size, and cached-output validity
+@allow(primitive_api)
+pub struct FileWorkerIncUnifiedPrepareV1:
+    prepare: FileWorkerIncPrepareResultV1
+    reused_paths: [text]
+    dirty_paths: [text]
+    dirty_bytes: i64
+    cached_output_valid: bool
+    cached_output_digest: text = ""
+
+# reason: boolean fast-restore verdict using an already-verified output digest avoids re-reading manifest
+@allow(primitive_api)
+pub fn file_worker_inc_fast_restore_with_digest_v1(dir: text, output: text, out_digest: text) -> bool:
+    if dir == "" or output == "" or out_digest == "":
+        return false
+    val cached_out = "{dir}/output"
+    if not file_exists(cached_out):
+        return false
+    if file_exists(output) and file_hash_sha256_or_empty(output) == out_digest:
+        return true
+    if file_hash_sha256_or_empty(cached_out) != out_digest:
+        return false
+    val slash = output.replace("\\", "/").last_index_of("/")
+    if slash > 0:
+        val _mk = dir_create_all(output.replace("\\", "/").substring(0, slash))
+    file_copy(cached_out, output)
+
+# reason: boolean restore verdict matches file_worker_inc_commit_v1 status contract
+@allow(primitive_api)
+pub fn file_worker_inc_fast_restore_output_v1(dir: text, producer: text, output: text) -> bool:
+    if dir == "" or producer == "" or output == "":
+        return false
+    val manifest_p = _manifest_path_v1(dir)
+    if not file_exists(manifest_p):
+        return false
+    if file_size_raw(manifest_p) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2:
+        return false
+    val parsed_manifest = file_worker_inc_manifest_parse_v1(file_read(manifest_p), producer)
+    val out_digest = parsed_manifest.1
+    file_worker_inc_fast_restore_with_digest_v1(dir, output, out_digest)
+
+pub fn file_worker_inc_prepare_unified_v1(
+        dir: text,
+        producer: text,
+        selected_scope_paths: [text],
+        selected_source_digests: Dict<text, text>,
+        selected_scope_digest: text,
+        selected_inventory_digest: text,
+        tldr_root: text,
+        output: text,
+        snapshot: FileWorkerIncSnapshotV1) -> FileWorkerIncUnifiedPrepareV1:
+    val prep = file_worker_inc_prepare_with_snapshot_v1(
+        dir, producer, selected_scope_paths, selected_source_digests,
+        selected_scope_digest, selected_inventory_digest, tldr_root, snapshot)
+    var reused_paths: [text] = []
+    var dirty_paths: [text] = []
+    var reused_set: Dict<text, bool> = {}
+    if prep.reuse_path != "" and file_exists(prep.reuse_path):
+        val rows = file_worker_reuse_load_v1(prep.reuse_path)
+        for k in rows.keys():
+            reused_set[k] = true
+    for p in selected_scope_paths:
+        if reused_set.contains_key(p):
+            reused_paths.push(p)
+        else:
+            dirty_paths.push(p)
+    var out_digest = ""
+    var scope_matched = false
+    val manifest_p = _manifest_path_v1(dir)
+    if (dirty_paths.len() == 0 and selected_scope_paths.len() > 0 and
+            dir != "" and producer != "" and file_exists(manifest_p) and
+            file_size_raw(manifest_p) <= FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2):
+        val mtext = file_read(manifest_p)
+        val hdr = file_worker_inc_manifest_v2_header_digests_v1(mtext, producer)
+        val ps = hdr.0
+        val pi = hdr.1
+        if ps != "" and pi != "" and ps == selected_scope_digest and pi == selected_inventory_digest:
+            scope_matched = true
+            val parsed_m = file_worker_inc_manifest_parse_v1(mtext, producer)
+            out_digest = parsed_m.1
+    var dirty_bytes: i64 = 0
+    for dp in dirty_paths:
+        if file_exists(dp):
+            val sz = file_size_raw(dp)
+            if sz > 0:
+                dirty_bytes = dirty_bytes + sz
+    var cached_valid = false
+    if (scope_matched and dirty_paths.len() == 0 and
+            reused_paths.len() == selected_scope_paths.len() and
+            out_digest != "" and file_exists("{dir}/output")):
+        if output != "" and file_exists(output) and file_hash_sha256_or_empty(output) == out_digest:
+            cached_valid = true
+        elif file_hash_sha256_or_empty("{dir}/output") == out_digest:
+            cached_valid = true
+    FileWorkerIncUnifiedPrepareV1(
+        prepare: prep,
+        reused_paths: reused_paths,
+        dirty_paths: dirty_paths,
+        dirty_bytes: dirty_bytes,
+        cached_output_valid: cached_valid,
+        cached_output_digest: out_digest)
+
+export FileWorkerIncFinishV1, FileWorkerIncReadCountersV1, FileWorkerIncSnapshotV1
+export FileWorkerIncPrepareResultV1, FileWorkerIncFinishWithCountersV1
+export FileWorkerIncUnifiedPrepareV1
+export file_worker_inc_producer_v1, file_worker_inc_dir_v1, file_worker_inc_iface_digest_v1, file_worker_inc_source_digest_v1
+export file_worker_inc_prepare_v1, file_worker_inc_prepare_with_snapshot_v1, file_worker_inc_prepare_unified_v1
+export file_worker_inc_fast_restore_output_v1, file_worker_inc_fast_restore_with_digest_v1
+export file_worker_inc_finish_v1, file_worker_inc_finish_with_snapshot_v1
+export file_worker_inc_commit_v1
+export file_worker_inc_reuse_receipt_path_v1, file_worker_inc_write_reuse_receipt_v1
+export file_worker_inc_read_reuse_receipt_v1, file_worker_inc_record_cache_hit_receipts_v1

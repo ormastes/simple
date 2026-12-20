@@ -1,0 +1,260 @@
+# Bounded binary evidence stream writer (*.spy.evd), atomic run-index publisher (*.spy.idx.sdn),
+# crash/torn-tail recovery fixture writer, and paired AB/BA bootstrap CI perf gate (SPY-08, SPY-12, S20).
+
+#![allow(primitive_api)]
+# reason: File evidence writer and paired bootstrap nanosecond benchmark gate.
+
+use std.common.rt_base.semantic_origin_v1.{SemanticBuildIdV1}
+use std.common.rt_base.checked_ops_v1.{fnv1a_hash64_bytes_v1}
+use std.common.trace.spy_session_contract_v1.{
+    SpyFindingV1, SpyCountersV1, SpyVerdictV1, SpySessionKindV1
+}
+use std.common.trace.spy_evidence_codec_v1.{
+    SpyEvdRecordKindV1, SpyEvdDecodeResultV1, SpyRunIndexV1, SpyRunArtifactRefV1,
+    spy_evd_encode_stream_header_v1, spy_evd_encode_frame_v1,
+    spy_evd_encode_finding_payload_v1, spy_evd_decode_stream_v1,
+    spy_run_index_to_sdn_v1
+}
+use std.nogc_sync_mut.io_runtime.{
+    dir_create_all, file_write, file_write_bytes, file_read_bytes,
+    file_rename, file_exists
+}
+
+pub enum SpyPerfGateStatusV1:
+    Pass
+    Fail
+    Inconclusive
+
+pub struct SpyPerfGateVerdictV1:
+    status: SpyPerfGateStatusV1
+    sample_pairs: i64
+    median_delta_bps: i64
+    ci95_low_bps: i64
+    ci95_high_bps: i64
+    text_growth_bps: i64
+    reason: text
+
+pub fn spy_perf_status_name_v1(s: SpyPerfGateStatusV1) -> text:
+    match s:
+        case SpyPerfGateStatusV1.Pass: "pass"
+        case SpyPerfGateStatusV1.Fail: "fail"
+        case SpyPerfGateStatusV1.Inconclusive: "inconclusive"
+
+fn _append_all_bytes(dst: [u8], src: [u8]) -> [u8]:
+    var out = dst
+    for b in src:
+        out.push(b)
+    out
+
+fn _build_evd_bytes(
+    run_id: text,
+    build_id: text,
+    findings: [SpyFindingV1],
+    include_terminal: bool,
+    truncate_tail_bytes: i64
+) -> [u8]:
+    var stream = spy_evd_encode_stream_header_v1(run_id, build_id, 0)
+    var last_seq: u64 = 1
+    for f in findings:
+        val payload = spy_evd_encode_finding_payload_v1(f)
+        match spy_evd_encode_frame_v1(SpyEvdRecordKindV1.Finding, 0, f.producer_incarnation, f.producer_seq, payload):
+            case Ok(frame): stream = _append_all_bytes(stream, frame)
+            case Err(_): ()
+        if f.producer_seq >= last_seq:
+            last_seq = f.producer_seq + 1
+
+    if include_terminal:
+        val term_payload: [u8] = [1 as u8, 0 as u8, 0 as u8, 0 as u8]
+        match spy_evd_encode_frame_v1(SpyEvdRecordKindV1.TerminalSummary, 0, 1, last_seq, term_payload):
+            case Ok(tframe): stream = _append_all_bytes(stream, tframe)
+            case Err(_): ()
+
+    if truncate_tail_bytes > 0 and stream.len() > truncate_tail_bytes:
+        val keep = stream.len() - truncate_tail_bytes
+        var trunc: [u8] = []
+        var i: i64 = 0
+        while i < keep:
+            trunc.push(stream[i])
+            i = i + 1
+        return trunc
+    stream
+
+pub fn spy_write_evidence_bundle_v1(
+    out_dir: text,
+    run_id: text,
+    session_kind: SpySessionKindV1,
+    build_id: SemanticBuildIdV1,
+    parent_analysis_id: text?,
+    witness_id: text?,
+    execution_mode: text,
+    counters: SpyCountersV1,
+    verdict: SpyVerdictV1,
+    findings: [SpyFindingV1]
+) -> Result<text, text>:
+    if not dir_create_all(out_dir):
+        return Err("failed to create evidence output dir: {out_dir}")
+    val evd_path = "{out_dir}/evidence.spy.evd"
+    val idx_tmp = "{out_dir}/run.spy.idx.sdn.tmp"
+    val idx_path = "{out_dir}/run.spy.idx.sdn"
+
+    val evd_bytes = _build_evd_bytes(run_id, build_id.digest, findings, true, 0)
+    if not file_write_bytes(evd_path, evd_bytes):
+        return Err("failed to write evidence stream: {evd_path}")
+
+    val evd_digest = fnv1a_hash64_bytes_v1(evd_bytes)
+    val idx = SpyRunIndexV1(
+        schema_id: "simple.spy/run-index-v1",
+        schema_version: 1,
+        run_id: run_id,
+        session_kind: session_kind,
+        semantic_build_id: build_id,
+        parent_analysis_id: parent_analysis_id,
+        witness_id: witness_id,
+        execution_mode: execution_mode,
+        terminal_state: "completed",
+        counters: counters,
+        verdict: verdict,
+        artifacts: [SpyRunArtifactRefV1(
+            role: "evidence_stream",
+            path: "evidence.spy.evd",
+            byte_len: evd_bytes.len(),
+            digest64: evd_digest
+        )]
+    )
+    val sdn = spy_run_index_to_sdn_v1(idx)
+    if not file_write(idx_tmp, sdn):
+        return Err("failed to write temporary run index: {idx_tmp}")
+    if not file_rename(idx_tmp, idx_path):
+        return Err("failed atomic index rename: {idx_path}")
+    Ok(idx_path)
+
+pub fn spy_write_torn_evidence_fixture_v1(
+    out_dir: text,
+    run_id: text,
+    build_id: SemanticBuildIdV1,
+    findings: [SpyFindingV1],
+    truncate_tail_bytes: i64
+) -> Result<text, text>:
+    if not dir_create_all(out_dir):
+        return Err("failed to create torn fixture dir: {out_dir}")
+    val evd_path = "{out_dir}/torn.spy.evd"
+    val bytes = _build_evd_bytes(run_id, build_id.digest, findings, false, truncate_tail_bytes)
+    if not file_write_bytes(evd_path, bytes):
+        return Err("failed to write torn evidence stream")
+    Ok(evd_path)
+
+pub fn spy_read_evidence_file_v1(evd_path: text, expected_build_id: text?) -> Result<SpyEvdDecodeResultV1, text>:
+    if not file_exists(evd_path):
+        return Err("evidence file missing: {evd_path}")
+    val bytes = file_read_bytes(evd_path)
+    Ok(spy_evd_decode_stream_v1(bytes, expected_build_id))
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var arr: [i64] = []
+    for v in values:
+        arr.push(v)
+    var i: i64 = 1
+    while i < arr.len():
+        val key = arr[i]
+        var j: i64 = i - 1
+        while j >= 0 and arr[j] > key:
+            arr[j + 1] = arr[j]
+            j = j - 1
+        arr[j + 1] = key
+        i = i + 1
+    arr
+
+fn _median_sorted_i64(sorted: [i64]) -> i64:
+    val n = sorted.len()
+    if n == 0:
+        return 0
+    if (n % 2) == 1:
+        return sorted[n / 2]
+    (sorted[(n / 2) - 1] + sorted[n / 2]) / 2
+
+pub fn spy_eval_paired_perf_gate_v1(
+    baseline_ns: [i64],
+    candidate_ns: [i64],
+    baseline_text_bytes: i64,
+    candidate_text_bytes: i64,
+    bootstrap_reps: i64
+) -> SpyPerfGateVerdictV1:
+    # Evaluates paired AB/BA percentage throughput deltas (bps) against <=2% (200 bps) median CI upper bound
+    # and <=5% (500 bps) text size growth (SPY-12, S20).
+    val n = baseline_ns.len()
+    if n < 30 or candidate_ns.len() != n or baseline_text_bytes <= 0:
+        return SpyPerfGateVerdictV1(
+            status: SpyPerfGateStatusV1.Inconclusive,
+            sample_pairs: n,
+            median_delta_bps: 0,
+            ci95_low_bps: 0,
+            ci95_high_bps: 0,
+            text_growth_bps: 0,
+            reason: "requires >= 30 matched AB/BA baseline/candidate pairs"
+        )
+
+    val text_growth_bps = ((candidate_text_bytes - baseline_text_bytes) * 10000) / baseline_text_bytes
+    var deltas_bps: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        val base_v = if baseline_ns[i] > 0: baseline_ns[i] else: 1
+        val delta = ((candidate_ns[i] - base_v) * 10000) / base_v
+        deltas_bps.push(delta)
+        i = i + 1
+
+    val sorted_obs = _sort_i64(deltas_bps)
+    val obs_med = _median_sorted_i64(sorted_obs)
+    val reps = if bootstrap_reps > 0: bootstrap_reps else: 2000
+    var boot_meds: [i64] = []
+    var state: u64 = 88172645463325252
+    var r: i64 = 0
+    while r < reps:
+        var resamp: [i64] = []
+        var k: i64 = 0
+        while k < n:
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            val pick = (state % (n as u64)) as i64
+            resamp.push(deltas_bps[pick])
+            k = k + 1
+        boot_meds.push(_median_sorted_i64(_sort_i64(resamp)))
+        r = r + 1
+
+    val sorted_boot = _sort_i64(boot_meds)
+    var lo_idx = (reps * 25) / 1000
+    var hi_idx = (reps * 975) / 1000
+    if lo_idx < 0: lo_idx = 0
+    if hi_idx >= reps: hi_idx = reps - 1
+    val ci_lo = sorted_boot[lo_idx]
+    val ci_hi = sorted_boot[hi_idx]
+
+    if text_growth_bps > 500 or ci_lo > 200:
+        return SpyPerfGateVerdictV1(
+            status: SpyPerfGateStatusV1.Fail,
+            sample_pairs: n,
+            median_delta_bps: obs_med,
+            ci95_low_bps: ci_lo,
+            ci95_high_bps: ci_hi,
+            text_growth_bps: text_growth_bps,
+            reason: "exceeded prepared-idle 2.0% median regression or 5.0% text growth budget"
+        )
+    if ci_hi <= 200 and text_growth_bps <= 500:
+        return SpyPerfGateVerdictV1(
+            status: SpyPerfGateStatusV1.Pass,
+            sample_pairs: n,
+            median_delta_bps: obs_med,
+            ci95_low_bps: ci_lo,
+            ci95_high_bps: ci_hi,
+            text_growth_bps: text_growth_bps,
+            reason: "within 2.0% CI upper bound and 5.0% text budget"
+        )
+    SpyPerfGateVerdictV1(
+        status: SpyPerfGateStatusV1.Inconclusive,
+        sample_pairs: n,
+        median_delta_bps: obs_med,
+        ci95_low_bps: ci_lo,
+        ci95_high_bps: ci_hi,
+        text_growth_bps: text_growth_bps,
+        reason: "95% CI crosses 2.0% threshold"
+    )

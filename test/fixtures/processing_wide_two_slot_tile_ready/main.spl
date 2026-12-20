@@ -1,0 +1,144 @@
+"""Same-source wide/narrow staged Tile qualification under strict CUDA or Vulkan."""
+
+use std.common.binary_io.{f32_from_bits, f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput, ProcessingTileGemmTwoSlotStoreIr}
+use std.common.processing.tile_ir.{
+    ProcessingTileF32OutputView, ProcessingTileGemmIr, ProcessingTileOutputRegion,
+    processing_tile_gemm_cpu_execute, processing_tile_gemm_output_region
+}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu.tile.{matrix_f16_bits}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32) -> ProcessingSosixResult:
+    assert(ticket.operation.generation == generation and ticket.operation.slot == 4u32)
+    for poll in 0..200000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(done):
+                assert(processing_tickets_match(ticket, done.ticket))
+                val result = ready.take_result(ticket).unwrap()
+                assert(processing_tickets_match(ticket, result.completion.ticket) and ready.take_result(ticket).is_err())
+                return result
+            case _: panic("unknown wide staged Tile completion")
+    panic("staged Tile operation did not retire")
+
+fn check_receipt(result: ProcessingSosixResult, cells: u64, vulkan: bool):
+    val expected_origin = if vulkan: ProcessingBackendOrigin.Vulkan else: ProcessingBackendOrigin.Cuda
+    assert(result.origin == expected_origin)
+    assert(result.completion.completion.transferred == cells * 4u64)
+    assert(result.device_readback_bytes.unwrap() == cells * 4u64)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(device):
+            assert(not vulkan and device > 0 and device == cuda_device_identity(cuda_device_get(0)))
+        case ProcessingDeviceEvidence.Vulkan(device):
+            val selected = unsafe(capabilities: [ffi]):
+                vulkan_sffi_selected_device_identity_v1(vulkan_get_device()).unwrap()
+            assert(vulkan and device.device_uuid == selected.device_uuid and device.driver_uuid == selected.driver_uuid)
+        case _: panic("staged Tile did not return selected device evidence")
+
+fn check_values(result: ProcessingSosixResult, expected: [f32], rows: i64 = 35, cols: i64 = 37):
+    match result.output:
+        case ProcessingCpuOutput.TileGemm(dense):
+            assert(dense.rows == rows and dense.cols == cols and dense.values.len() == expected.len())
+            for index in 0..expected.len():
+                assert(f32_to_bits(dense.values[index]) == f32_to_bits(expected[index]))
+        case _: panic("dense staged Tile result unavailable")
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val args = cli_get_args()
+    if args.contains("--expect-cuda_strict") and profile != ProcessingBackendProfile.CudaStrict: return 1
+    if args.contains("--expect-vulkan_strict") and profile != ProcessingBackendProfile.VulkanStrict: return 1
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    assert(vulkan or profile == ProcessingBackendProfile.CudaStrict)
+    if vulkan: assert(vulkan_init())
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 90u32, generation: 1u32), 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val pattern = [0x3c00u16, 0xfbffu16, 0x0001u16, 0x8000u16, 0xc000u16, 0x7bffu16, 0x4000u16]
+    var lhs: [u16] = []
+    var rhs: [u16] = []
+    for index in 0..595:
+        lhs.push(pattern[(index * 3 + 1) % pattern.len()])
+    for index in 0..629:
+        rhs.push(pattern[(index * 5 + 2) % pattern.len()])
+    val left = matrix_f16_bits(lhs, 35, 17)
+    val right = matrix_f16_bits(rhs, 17, 37)
+    val wide = ProcessingTileGemmIr(left: left, right: right, tile_rows: 16, tile_cols: 16, inner_step: 8, relu: true)
+    val narrow = ProcessingTileGemmIr(left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: true)
+    val expected = processing_tile_gemm_cpu_execute(wide)
+    assert(expected.valid and expected.values.len() == 1295)
+    val wide_plan = ready.prepare(ProcessingCpuOperation.TileGemmTwoSlot(wide)).unwrap()
+    val narrow_plan = ready.prepare(ProcessingCpuOperation.TileGemmTwoSlot(narrow)).unwrap()
+
+    # A program prepared later must not replace the stored identity of the first plan.
+    val first = finish(ready, ready.submit(wide_plan).unwrap(), 1u32)
+    check_receipt(first, 1295u64, vulkan)
+    check_values(first, expected.values)
+    val second = finish(ready, ready.submit(narrow_plan).unwrap(), 2u32)
+    check_receipt(second, 1295u64, vulkan)
+    check_values(second, expected.values)
+
+    val poison = 0x4badc0deu32
+    var backing: [f32] = []
+    for index in 0..1401:
+        backing.push(f32_from_bits(poison))
+    val destination = ProcessingTileF32OutputView(values: backing, rows: 35, cols: 37, offset: 1, row_stride: 40)
+    val region = ProcessingTileOutputRegion(row: 1, col: 1, rows: 17, cols: 19)
+    val clipped = processing_tile_gemm_output_region(wide, region).unwrap()
+    val store_plan = ready.prepare(ProcessingCpuOperation.TileGemmTwoSlotStore(ProcessingTileGemmTwoSlotStoreIr(
+        gemm: clipped, destination: destination, region: region))).unwrap()
+    backing[0] = 1.0f32
+    val stored = finish(ready, ready.submit(store_plan).unwrap(), 3u32)
+    check_receipt(stored, 323u64, vulkan)
+    match stored.output:
+        case ProcessingCpuOutput.TileStore(result):
+            assert(result.region.rows == 17 and result.region.cols == 19)
+            assert(result.destination.offset == 1 and result.destination.row_stride == 40)
+            for index in 0..1401:
+                var desired = poison
+                if index > 0:
+                    val row = (index - 1) / 40
+                    val col = (index - 1) % 40
+                    if row >= 1 and row < 18 and col >= 1 and col < 20:
+                        desired = f32_to_bits(expected.values[row * 37 + col])
+                assert(f32_to_bits(result.destination.values[index]) == desired)
+        case _: panic("wide staged Tile did not preserve typed destination")
+    val k0 = ProcessingTileGemmIr(left: matrix_f16_bits([], 3, 0), right: matrix_f16_bits([], 0, 2),
+        tile_rows: 2, tile_cols: 2, inner_step: 2, relu: true)
+    val zero = finish(ready, ready.submit(ready.prepare(ProcessingCpuOperation.TileGemmTwoSlot(k0)).unwrap()).unwrap(), 4u32)
+    check_receipt(zero, 6u64, vulkan)
+    val zeros: [f32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    check_values(zero, zeros, 3, 2)
+
+    val empty = ProcessingTileGemmIr(left: matrix_f16_bits([], 0, 0), right: k0.right,
+        tile_rows: 16, tile_cols: 16, inner_step: 8, relu: true)
+    val none = finish(ready, ready.submit(ready.prepare(ProcessingCpuOperation.TileGemmTwoSlot(empty)).unwrap()).unwrap(), 5u32)
+    assert(none.origin == ProcessingBackendOrigin.NoWork and none.completion.completion.transferred == 0u64)
+    assert(none.device_readback_bytes.unwrap() == 0u64)
+    match none.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: assert(false)
+    match none.output:
+        case ProcessingCpuOutput.TileGemm(result):
+            assert(result.rows == 0 and result.cols == 2 and result.values.len() == 0)
+        case _: assert(false)
+
+    assert(control.revoke() and owner.shutdown())
+    if vulkan: assert(vulkan_shutdown())
+    print("PASS strict staged Tile 16x16x8 and 2x2x2 dispatch and owned store")
+    0

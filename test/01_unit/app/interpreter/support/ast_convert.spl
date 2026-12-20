@@ -1,0 +1,81 @@
+# AST Conversion Module
+#
+# Converts std.common.parser (parser_pure) output to the interpreter AST.
+#
+# - ast_types: interpreter AST type definitions
+# - ast_convert_stmt: statement conversion
+# - ast_convert_expr: expression conversion
+# - ast_convert_pattern: literal and pattern conversion
+#
+# Every conversion failure is returned as Err; nothing is skipped silently.
+
+use std.common.parser.ast.{PureAstModule, Expr, Stmt, ImportTarget}
+use test.01_unit.app.interpreter.support.ast_types.{Module, Statement, Import, Expr as IExpr}
+use test.01_unit.app.interpreter.support.ast_convert_stmt.{convert_statement, convert_import}
+use test.01_unit.app.interpreter.support.ast_convert_expr.{convert_expression}
+
+# =============================================================================
+# Top-Level Conversion Functions
+# =============================================================================
+
+# Convert a parsed module to an interpreter module
+pub fn tree_to_module(tree: PureAstModule) -> Result<Module, String>:
+    var statements: Array<Statement> = []
+    var imports: Array<Import> = []
+
+    for stmt in tree.statements:
+        match stmt:
+            case Stmt.Import(path, names):
+                imports.push(convert_import(path, names))
+            case Stmt.ImportAs(path, alias):
+                imports.push(Import {
+                    path: path,
+                    names: [],
+                    alias: Some(alias)
+                })
+            case Stmt.ImportTargets(path, targets):
+                var names: Array<String> = []
+                var alias: Option<String> = None
+                for target in targets:
+                    match target:
+                        case ImportTarget.Named(n): names.push(n)
+                        case ImportTarget.Glob: names.push("*")
+                        case ImportTarget.Aliased(n, a):
+                            if targets.len() > 1:
+                                return Err("unsupported by interpreter AST: multiple aliased imports from {path}")
+                            names.push(n)
+                            alias = Some(a)
+                        case ImportTarget.Group(_):
+                            return Err("unsupported by interpreter AST: nested import group in {path}")
+                imports.push(Import {
+                    path: path,
+                    names: names,
+                    alias: alias
+                })
+            case Stmt.Public(inner):
+                match inner:
+                    case Stmt.Import(path, names):
+                        imports.push(convert_import(path, names))
+                    case Stmt.ImportAs(path, alias):
+                        imports.push(Import {
+                            path: path,
+                            names: [],
+                            alias: Some(alias)
+                        })
+                    case _:
+                        match convert_statement(stmt):
+                            case Ok(s): statements.push(s)
+                            case Err(e): return Err(e)
+            case _:
+                match convert_statement(stmt):
+                    case Ok(s): statements.push(s)
+                    case Err(e): return Err(e)
+
+    return Ok(Module {
+        statements: statements,
+        imports: imports
+    })
+
+# Convert a parsed expression to an interpreter expression
+pub fn tree_to_expression(tree: Expr) -> Result<IExpr, String>:
+    return convert_expression(tree)

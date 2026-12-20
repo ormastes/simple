@@ -1,0 +1,52 @@
+# Prevention spec for windows_redirected_stack_marker_inheritance_2026_12_01.
+# Class guarded: the redirected-child environment filter in
+# windows_redirected_process.spl compares a LOWERCASED key against its skip
+# list. Any process-local or owner-replaced variable must appear there in
+# lowercase, or it is silently inherited (or duplicated) in the child.
+# Source-level and host independent; the sibling windows_redirected_stack_marker_spec
+# is the actual-child reproducer.
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn owner_source() -> text:
+    rt_file_read_text("src/lib/nogc_sync_mut/io/windows_redirected_process.spl") ?? ""
+
+fn skip_list_entries(source: text) -> [text]:
+    var entries: [text] = []
+    for line in source.split("\n"):
+        if line.contains("].contains(name): continue"):
+            val parts = line.split("\"")
+            var i = 1
+            while i < parts.len():
+                entries = entries.push(parts[i])
+                i = i + 2
+    entries
+
+describe "redirected child environment filter":
+    it "compares keys case-insensitively against a lowercase-only skip list":
+        step("The filter lowers the key before consulting the list")
+        val source = owner_source()
+        expect(source.len()).to_be_greater_than(0)
+        expect(source).to_contain("val name = key.lower()")
+        val entries = skip_list_entries(source)
+        expect(entries.len()).to_be_greater_than(0)
+        step("A mixed-case literal would never match a lowered key")
+        for entry in entries:
+            expect(entry).to_equal(entry.lower())
+
+    it "filters every process-local marker the parent owns":
+        val entries = skip_list_entries(owner_source())
+        expect(entries.contains("_simple_stack_set")).to_equal(true)
+
+    it "filters every variable the owner re-emits so the child never sees duplicates":
+        step("Each explicit KEY=value push needs a matching lowercase skip entry")
+        val source = owner_source()
+        val entries = skip_list_entries(source)
+        for key in ["HOME", "TMP", "TEMP", "TMPDIR", "SIMPLE_CACHE_DIR", "SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_NATIVE_BUILD_CACHE_DIR"]:
+            expect(source).to_contain("environment.push(\"{key}=\" + private_root")
+            expect(entries.contains(key.lower())).to_equal(true)
+
+    it "drops hidden drive assignments and empty keys before copying":
+        val source = owner_source()
+        expect(source).to_contain("if key == \"\" or key.starts_with(\"=\"): continue")

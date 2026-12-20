@@ -1,0 +1,132 @@
+# Prevention spec for bug struct_two_traits_same_method_resolve_silently_native_2026-11-26:
+# Verifies module-qualified owner isolation, inherent-override precedence over
+# multi-trait ambiguity, and clean lowering for single-trait and disambiguated
+# trait-typed receiver calls.
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_types.{HirType, HirTypeKind, HirSymbol, SymbolId, SymbolKind, SymbolTable, ScopeId, MethodResolution}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir.mir_types.{MirType, MirSignature}
+use compiler.mir.mir_instructions.{MirConstValue}
+use compiler.mir.mir_serialization.{serialize_mir_function}
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+
+fn prev_type(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: Span.empty())
+
+fn prev_symbol(id: i64, name: text, kind: SymbolKind, owner: text?, type_: HirType?) -> HirSymbol:
+    HirSymbol(id: SymbolId(id: id), name: name, kind: kind, type_: type_,
+        scope: ScopeId(id: 0), span: Span.empty(), visibility: Visibility.Public,
+        is_public: true, is_mutable: false, defining_module: owner)
+
+fn trait_dispatch_symbols() -> SymbolTable:
+    var symbols = SymbolTable.new()
+    val p_ty = prev_type(HirTypeKind.Named(SymbolId(id: 10), []))
+    symbols.register_preserved_symbol(prev_symbol(10, "P", SymbolKind.Struct, Some("src/mod_a.spl"), None))
+    symbols.register_preserved_symbol(prev_symbol(11, "P", SymbolKind.Struct, Some("src/mod_b.spl"), None))
+    symbols.register_preserved_symbol(prev_symbol(20, "recv", SymbolKind.Parameter, None, Some(p_ty)))
+    val sig_p = prev_type(HirTypeKind.Function([p_ty], prev_type(HirTypeKind.Int(64, true)), []))
+    symbols.register_preserved_symbol(prev_symbol(30, "mod_a.P::mark", SymbolKind.Method, Some("src/mod_a.spl"), Some(sig_p)))
+    symbols
+
+fn lower_disambiguated_module(source: text) -> (MirModule, [text]):
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/disambig.spl", "app.disambig", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.disambig"] = ast
+    val sources = [SourceFile(path: "app/disambig.spl", content: source, module_name: "app.disambig")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hir_lowering = hirlowering_for_module("app.disambig", surfaces)
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir, [hir])
+    var msgs: [text] = []
+    for e in mir_lowering.errors:
+        msgs.push(e.message)
+    (mir, msgs)
+
+describe "struct two traits disambiguated dispatch prevention":
+    it "rejects unqualified ambiguous two-trait calls with fatal diagnostic":
+        var lowering = MirLowering.new(trait_dispatch_symbols())
+        lowering.struct_trait_method_ambiguous["mod_a.P::mark"] = true
+        val blocked = lowering.check_struct_trait_method_ambiguity_v1("mod_a.P", "mark", Span.empty(), false)
+        expect(blocked).to_be(true)
+        expect(lowering.errors.len()).to_equal(1)
+        expect(lowering.errors[0].message).to_contain("ambiguous trait method:")
+        expect(lowering.errors[0].message).to_contain("mark")
+        expect(mir_error_is_fatal(lowering.errors[0])).to_be(true)
+
+    it "allows inherent override precedence even when two traits also define mark":
+        var lowering = MirLowering.new(trait_dispatch_symbols())
+        lowering.struct_trait_method_ambiguous["mod_a.P::mark"] = true
+        lowering.struct_inherent_method_syms["mod_a.P::mark"] = true
+        val blocked = lowering.check_struct_trait_method_ambiguity_v1("mod_a.P", "mark", Span.empty(), false)
+        expect(blocked).to_be(false)
+        expect(lowering.errors.len()).to_equal(0)
+
+    it "isolates ambiguity flags across module-qualified struct owners sharing a leaf name":
+        var lowering = MirLowering.new(trait_dispatch_symbols())
+        lowering.struct_trait_method_ambiguous["mod_a.P::mark"] = true
+        val other_blocked = lowering.check_struct_trait_method_ambiguity_v1("mod_b.P", "mark", Span.empty(), false)
+        expect(other_blocked).to_be(false)
+        expect(lowering.errors.len()).to_equal(0)
+        val owner_blocked = lowering.check_struct_trait_method_ambiguity_v1("mod_a.P", "mark", Span.empty(), false)
+        expect(owner_blocked).to_be(true)
+        expect(lowering.errors.len()).to_equal(1)
+
+    it "lowers single-trait instance and disambiguated trait-typed dispatch cleanly":
+        val src = """
+trait SingleTrait:
+    fn mark() -> i64
+
+trait MarkerA:
+    fn mark() -> i64
+
+trait MarkerB:
+    fn mark() -> i64
+
+struct S:
+    x: i64
+
+impl SingleTrait for S:
+    fn mark() -> i64:
+        self.x + 1
+
+struct P:
+    x: i64
+
+impl MarkerA for P:
+    fn mark() -> i64:
+        self.x + 10
+
+impl MarkerB for P:
+    fn mark() -> i64:
+        self.x + 20
+
+fn call_single(s: S) -> i64:
+    s.mark()
+
+fn call_trait_a(m: MarkerA) -> i64:
+    m.mark()
+
+fn main() -> i64:
+    val s = S(x: 5)
+    val p = P(x: 5)
+    call_single(s) + call_trait_a(p)
+"""
+        val res = lower_disambiguated_module(src)
+        val mir = res.0
+        val msgs = res.1
+        expect(mir.functions.len()).to_be_greater_than(0)
+        expect(msgs.len()).to_equal(0)

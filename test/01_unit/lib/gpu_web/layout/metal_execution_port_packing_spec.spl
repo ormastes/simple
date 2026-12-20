@@ -1,0 +1,354 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/gpu_web/layout/metal_execution_port.spl 85%
+# @tag: unit, gpu, metal, web_browser, layout
+"""
+## Purpose and audience
+Unit specification for Metal Web layout node-order validation, 52-byte (`13 u32`)
+ABI packing (`flex`, `grid`, `absolute-sticky`, `scroll`), and honest failure
+provenance in `metal_execution_port.spl`.
+"""
+
+use std.spec.*
+use std.common.gpu.metal_2d_web_gui_offload_contract.{
+    METAL_OFFLOAD_TICKET_MISMATCH_REASON,
+    MetalOffloadProfile,
+    MetalPlacementOrigin,
+    metal_offload_artifact,
+    metal_offload_default_binding
+}
+use std.common.structural.layout.{
+    LAYOUT_POSITION_ABSOLUTE,
+    LAYOUT_OVERFLOW_SCROLL,
+    LayoutBoxConstraints,
+    LayoutExecutionProfile,
+    LayoutExecutionRequest,
+    LayoutFlexConstraints,
+    LayoutGridConstraints,
+    LayoutIsland,
+    LayoutNodeInput,
+    LayoutNodeSemantics,
+    LayoutOverflowPolicy,
+    LayoutPositionConstraints,
+    LayoutWave,
+    layout_box,
+    layout_box_constraints_default,
+    layout_execution_profile,
+    layout_execution_request,
+    layout_flex_constraints_default,
+    layout_grid_constraints_default,
+    layout_input,
+    layout_length_auto,
+    layout_length_px,
+    layout_node,
+    layout_node_semantics_default,
+    layout_overflow_policy_default,
+    layout_position_constraints_default
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.metal_execution_port.{
+    WEB_METAL_LAYOUT_INPUT_WORDS,
+    web_metal_layout_execution_port_with_profile,
+    web_metal_layout_execute_with_provider,
+    web_metal_layout_pack_request
+}
+
+fn fixed_box(w: i64, h: i64) -> LayoutBoxConstraints:
+    val d = layout_box_constraints_default()
+    LayoutBoxConstraints(
+        width: layout_length_px(w),
+        height: layout_length_px(h),
+        min_width_px: d.min_width_px,
+        max_width_px: d.max_width_px,
+        min_height_px: d.min_height_px,
+        max_height_px: d.max_height_px,
+        border_box: d.border_box,
+        padding: d.padding,
+        border: d.border,
+        margin_left: d.margin_left,
+        margin_top: d.margin_top,
+        margin_right: d.margin_right,
+        margin_bottom: d.margin_bottom,
+        margin_auto_bits: d.margin_auto_bits,
+        gap_px: d.gap_px,
+        row_gap_px: d.row_gap_px,
+        column_gap_px: d.column_gap_px
+    )
+
+fn flex_child_default() -> LayoutFlexConstraints:
+    val df = layout_flex_constraints_default()
+    LayoutFlexConstraints(
+        direction: df.direction,
+        wrap: df.wrap,
+        justify_content: df.justify_content,
+        align_items: "flex-start",
+        align_self: "auto",
+        align_content: df.align_content,
+        grow: 0,
+        shrink: 0,
+        basis: layout_length_auto(),
+        order: 0,
+        direction_rtl: false
+    )
+
+fn make_request(
+    profile_id: text,
+    nodes: [LayoutNodeInput],
+    island_node_ids: [i64],
+    root_id: i64,
+    grid_tracks: [i64]
+) -> LayoutExecutionRequest:
+    val exec = layout_execution_profile("hybrid_vector_gpu", 1000, 1, 1, 24, 40, 1, 1, 1)
+    val input = layout_input(nodes, [], [], exec, 4, 320, 240, grid_tracks, [])
+    val island = LayoutIsland(
+        root_id: root_id,
+        profile_id: profile_id,
+        node_ids: island_node_ids,
+        estimated_work: nodes.len(),
+        dirty_bits: 0,
+        dirty: input.nodes[0].dirty,
+        text_measure_required: false,
+        gpu_admission_flags: 0
+    )
+    layout_execution_request(
+        input,
+        [island],
+        [LayoutWave(island_ids: [root_id])],
+        [root_id],
+        [],
+        [],
+        "hybrid_vector_gpu",
+        0
+    )
+
+describe "Metal Web layout packing & admission":
+    it "packs flex nodes in validated island.node_ids order even when input.nodes is out of order":
+        # @req REQ-MTL-WEB-001
+        val d = layout_node_semantics_default("flex")
+        val df = flex_child_default()
+        val root_flex = LayoutFlexConstraints(
+            direction: "row",
+            wrap: "nowrap",
+            justify_content: "flex-start",
+            align_items: "flex-start",
+            align_self: "auto",
+            align_content: "stretch",
+            grow: 0,
+            shrink: 0,
+            basis: layout_length_auto(),
+            order: 0,
+            direction_rtl: false
+        )
+        val root_sem = LayoutNodeSemantics(
+            first_child_id: 3, next_sibling_id: 0, child_count: 2,
+            node_kind: "normal", display: "flex",
+            box: fixed_box(120, 40),
+            flex: root_flex, grid: d.grid, position: d.position, overflow: d.overflow, gpu_admission_flags: 0
+        )
+        val child_first_sem = LayoutNodeSemantics(
+            first_child_id: 0, next_sibling_id: 2, child_count: 0,
+            node_kind: "normal", display: "flex",
+            box: fixed_box(30, 20),
+            flex: df, grid: d.grid, position: d.position, overflow: d.overflow, gpu_admission_flags: 0
+        )
+        val child_second_sem = LayoutNodeSemantics(
+            first_child_id: 0, next_sibling_id: 0, child_count: 0,
+            node_kind: "normal", display: "flex",
+            box: fixed_box(50, 20),
+            flex: df, grid: d.grid, position: d.position, overflow: d.overflow, gpu_admission_flags: 0
+        )
+        # Deliberately pass input.nodes out of sibling order: [2, 3, 1].
+        val req = make_request(
+            "flex",
+            [
+                layout_node(2, 1, "flex", false, false, 0, 1, false, child_second_sem),
+                layout_node(3, 1, "flex", false, false, 0, 1, false, child_first_sem),
+                layout_node(1, 0, "flex", true, false, 0, 1, false, root_sem)
+            ],
+            [1, 3, 2],
+            1,
+            []
+        )
+        val packed_res = web_metal_layout_pack_request(req)
+        expect(packed_res.is_ok()).to_be(true)
+        val words = packed_res.unwrap()
+        expect(words.len()).to_equal(3 * WEB_METAL_LAYOUT_INPUT_WORDS)
+        expect(words[0]).to_equal(1u32)
+        expect(words[2]).to_equal(2u32)
+        expect(words[13]).to_equal(3u32)
+        expect(words[13 + 3]).to_equal(30u32)
+        expect(words[26]).to_equal(2u32)
+        expect(words[26 + 3]).to_equal(50u32)
+
+    it "packs grid, absolute-sticky, and scroll profiles into exact 52B ABI words":
+        # @req REQ-MTL-WEB-001
+        val dg = layout_node_semantics_default("grid")
+        val grid_root_sem = LayoutNodeSemantics(
+            first_child_id: 2, next_sibling_id: 0, child_count: 1,
+            node_kind: "normal", display: "grid",
+            box: fixed_box(200, 100),
+            flex: dg.flex,
+            grid: LayoutGridConstraints(
+                column_track_start: 0, column_track_count: 2,
+                row_track_start: 2, row_track_count: 2,
+                column_start: 0, column_span: 1, row_start: 0, row_span: 1,
+                align_items_authored: false
+            ),
+            position: dg.position, overflow: dg.overflow, gpu_admission_flags: 0
+        )
+        val grid_child_sem = LayoutNodeSemantics(
+            first_child_id: 0, next_sibling_id: 0, child_count: 0,
+            node_kind: "normal", display: "grid",
+            box: fixed_box(80, 40),
+            flex: dg.flex,
+            grid: LayoutGridConstraints(
+                column_track_start: 0, column_track_count: 0,
+                row_track_start: 0, row_track_count: 0,
+                column_start: 1, column_span: 1, row_start: 0, row_span: 2,
+                align_items_authored: false
+            ),
+            position: dg.position, overflow: dg.overflow, gpu_admission_flags: 0
+        )
+        val grid_req = make_request(
+            "grid",
+            [
+                layout_node(1, 0, "grid", true, false, 0, 1, false, grid_root_sem),
+                layout_node(2, 1, "grid", false, false, 0, 1, false, grid_child_sem)
+            ],
+            [1, 2],
+            1,
+            [60, 140, 50, 50]
+        )
+        val grid_packed = web_metal_layout_pack_request(grid_req).unwrap()
+        expect(grid_packed[13 + 2]).to_equal(4u32)
+        expect(grid_packed[13 + 5]).to_equal(0u32)
+        expect(grid_packed[13 + 6]).to_equal(2u32)
+        expect(grid_packed[13 + 7]).to_equal(2u32)
+        expect(grid_packed[13 + 8]).to_equal(2u32)
+        expect(grid_packed[13 + 9]).to_equal(1u32)
+        expect(grid_packed[13 + 10]).to_equal(1u32)
+        expect(grid_packed[13 + 11]).to_equal(0u32)
+        expect(grid_packed[13 + 12]).to_equal(2u32)
+
+        val da = layout_node_semantics_default("absolute-sticky")
+        val abs_root_sem = LayoutNodeSemantics(
+            first_child_id: 2, next_sibling_id: 0, child_count: 1,
+            node_kind: "normal", display: "absolute-sticky",
+            box: fixed_box(200, 120),
+            flex: da.flex, grid: da.grid, position: layout_position_constraints_default(),
+            overflow: da.overflow, gpu_admission_flags: 0
+        )
+        val abs_child_sem = LayoutNodeSemantics(
+            first_child_id: 0, next_sibling_id: 0, child_count: 0,
+            node_kind: "normal", display: "absolute-sticky",
+            box: fixed_box(40, 20),
+            flex: da.flex, grid: da.grid,
+            position: LayoutPositionConstraints(
+                kind: LAYOUT_POSITION_ABSOLUTE,
+                left: layout_length_auto(),
+                top: layout_length_px(12),
+                right: layout_length_px(16),
+                bottom: layout_length_auto()
+            ),
+            overflow: da.overflow, gpu_admission_flags: 0
+        )
+        val abs_req = make_request(
+            "absolute-sticky",
+            [
+                layout_node(1, 0, "absolute-sticky", true, false, 0, 1, false, abs_root_sem),
+                layout_node(2, 1, "absolute-sticky", false, false, 0, 1, false, abs_child_sem)
+            ],
+            [1, 2],
+            1,
+            []
+        )
+        val abs_packed = web_metal_layout_pack_request(abs_req).unwrap()
+        expect(abs_packed[13 + 2]).to_equal(5u32)
+        expect(abs_packed[13 + 6]).to_equal(0u32)
+        expect(abs_packed[13 + 7]).to_equal(12u32)
+        expect(abs_packed[13 + 8]).to_equal(1u32)
+        expect(abs_packed[13 + 9]).to_equal(16u32)
+        expect(abs_packed[13 + 10]).to_equal(1u32)
+        expect(abs_packed[13 + 12]).to_equal(0u32)
+
+        val ds = layout_node_semantics_default("scroll")
+        val scroll_root_sem = LayoutNodeSemantics(
+            first_child_id: 2, next_sibling_id: 0, child_count: 1,
+            node_kind: "normal", display: "scroll",
+            box: fixed_box(160, 80),
+            flex: ds.flex, grid: ds.grid, position: ds.position,
+            overflow: LayoutOverflowPolicy(x: ds.overflow.x, y: LAYOUT_OVERFLOW_SCROLL),
+            gpu_admission_flags: 0
+        )
+        val scroll_child_sem = LayoutNodeSemantics(
+            first_child_id: 0, next_sibling_id: 0, child_count: 0,
+            node_kind: "normal", display: "scroll",
+            box: fixed_box(160, 240),
+            flex: ds.flex, grid: ds.grid, position: ds.position,
+            overflow: layout_overflow_policy_default(),
+            gpu_admission_flags: 0
+        )
+        val scroll_req = make_request(
+            "scroll",
+            [
+                layout_node(1, 0, "scroll", true, false, 0, 1, false, scroll_root_sem),
+                layout_node(2, 1, "scroll", false, false, 0, 1, false, scroll_child_sem)
+            ],
+            [1, 2],
+            1,
+            []
+        )
+        val scroll_packed = web_metal_layout_pack_request(scroll_req).unwrap()
+        expect(scroll_packed[2]).to_equal(6u32)
+        expect(scroll_packed[13 + 2]).to_equal(6u32)
+
+    it "rejects mismatched node_ids order and keeps unsubmitted failure provenance honest":
+        # @req REQ-MTL-WEB-001
+        val d = layout_node_semantics_default("block")
+        val root_sem = LayoutNodeSemantics(
+            first_child_id: 2, next_sibling_id: 0, child_count: 1,
+            node_kind: "normal", display: "block",
+            box: fixed_box(100, 80),
+            flex: d.flex, grid: d.grid, position: d.position, overflow: d.overflow, gpu_admission_flags: 0
+        )
+        val child_sem = LayoutNodeSemantics(
+            first_child_id: 0, next_sibling_id: 0, child_count: 0,
+            node_kind: "normal", display: "block",
+            box: fixed_box(100, 40),
+            flex: d.flex, grid: d.grid, position: d.position, overflow: d.overflow, gpu_admission_flags: 0
+        )
+        # Missing node ID 99 in island.node_ids must fail admission cleanly.
+        val bad_req = make_request(
+            "block",
+            [
+                layout_node(1, 0, "block", true, false, 0, 1, false, root_sem),
+                layout_node(2, 1, "block", false, false, 0, 1, false, child_sem)
+            ],
+            [1, 99],
+            1,
+            []
+        )
+        val bad_pack = web_metal_layout_pack_request(bad_req)
+        expect(bad_pack.is_err()).to_be(true)
+        expect(bad_pack.unwrap_err()).to_equal("metal-layout-node-order-unsupported")
+
+        val good_req = make_request(
+            "block",
+            [
+                layout_node(1, 0, "block", true, false, 0, 1, false, root_sem),
+                layout_node(2, 1, "block", false, false, 0, 1, false, child_sem)
+            ],
+            [1, 2],
+            1,
+            []
+        )
+        val stale_provider = metal_offload_default_binding(1u32, 1u32, 77u64)
+        val port = web_metal_layout_execution_port_with_profile(
+            [layout_box(1, 0, 0, 100, 80), layout_box(2, 0, 0, 100, 40)],
+            MetalOffloadProfile.MetalStrict,
+            metal_offload_default_binding(1u32, 1u32, 1u64),
+            metal_offload_artifact("web_layout_boxes", "kernel void x(){}", "bad-semantic-key")
+        )
+        val out = web_metal_layout_execute_with_provider(port, good_req, stale_provider)
+        expect(out.result.fault).to_equal(METAL_OFFLOAD_TICKET_MISMATCH_REASON)
+        expect(out.result.proof.executed).to_be(false)
+        expect(out.result.proof.executed_backend).to_equal("serial_cpu")
+        expect(out.receipt.origin).to_equal(MetalPlacementOrigin.NoDevice)
+        expect(out.receipt.binding).to_equal(stale_provider)

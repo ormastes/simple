@@ -1,0 +1,263 @@
+# Linear-Scan-In-Loop Hot-Path Lint
+#
+# A primitive that scans or compacts an ENTIRE container costs O(n). Calling one
+# once per item — inside a `for`/`while` body, or once per element of a
+# collection being built — makes the enclosing work O(n^2). The cost is invisible
+# at authoring time because each individual call looks cheap.
+#
+# PERF-SCAN-001: whole-container scan invoked inside a loop body        WARNING
+# PERF-SCAN-002: slice materialised only to be compared, per iteration  WARNING
+#   (`s[i:i + n] == sub` in a loop: one allocation per step. Measured: 890 s
+#   of SCV cold init in str_index_of, fixed 3ccff56de67; see
+#   doc/08_tracking/bug/stage2_scv_cold_init_str_contains_per_byte_slice_2026-10-09.md)
+#
+# NOTE ON THE MOTIVATING EXAMPLE (corrected 2026-09-02): this rule was written
+# after a Stage-3 stall in `rt_transient_heap_promote`, which was FIRST diagnosed
+# as this exact shape — a per-item call to an O(n) whole-container scan. That
+# diagnosis turned out to be WRONG: promote has a single call site and the Simple
+# side already batches. The bug record carries the correction. The rule is kept
+# because the SHAPE it detects is a real and well-established cost class (it is
+# the same family as the PERF-COW-00x rules, whose bug record documents genuine
+# O(n^2) collection building), not because it would have caught that particular
+# stall. Do not cite the Stage-3 stall as a positive example of this rule firing.
+# See doc/08_tracking/bug/stage3_quadratic_transient_heap_promote_2026-09-02.md
+#
+# Why a lint and not only a profiler finding: a profiler needs a reproduction
+# that is already slow enough to notice. This shape is detectable from the source
+# at authoring time, before it is ever run at scale.
+#
+# Severity is WARNING, never Deny — the tree already carries offenders, matching
+# the precedent set by PERF-COW-00x and RAW-RT-00x: a rule is not escalated
+# before its population is converted.
+#
+# Analysis is line-based text heuristics (no AST dependency), one linear pass —
+# this lint must not itself commit the defect it detects.
+
+use compiler.semantics.lint.lint_text.{code_line_snapshot, CodeLineSnapshot}
+
+pub struct LinearScanFinding:
+    code: text
+    severity: text
+    message: text
+    hint: text
+    line_num: i64
+
+# Primitives whose cost is proportional to the WHOLE container, not to the
+# argument. Each entry is a substring match against the code line.
+#
+# Deliberately a short, evidence-backed list rather than every plausible name:
+# a perf lint that cries wolf gets disabled, and the precedent rules here all
+# started narrow. Add a name only with a measured call site.
+pub fn linear_scan_primitives() -> [text]:
+    [
+        "rt_transient_heap_promote",   # collections.rs:1949 -> scope.objects.retain
+        ".retain(",                    # Vec::retain — full scan + compaction
+        ".index_of(",                  # linear search
+        ".contains(",                  # linear search on array receivers
+        ".remove_at(",                 # shifts the tail
+        ".keys()",                     # materialises every key
+        ".values()",                   # materialises every value
+    ]
+
+fn line_indent(raw: text) -> i64:
+    var n = 0
+    # raw is a non-blank code line (blank lines are skipped by the caller), so a
+    # non-space byte always ends the run before the end of the text.
+    while raw.byte_at(n) == 32:
+        n = n + 1
+    n
+
+fn opens_loop(code: text) -> bool:
+    val t = code.trim()
+    t.starts_with("for ") or t.starts_with("while ")
+
+fn is_ident_byte(b: i64) -> bool:
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+
+fn is_equality_op_at(code: text, at: i64) -> bool:
+    """`==` or `!=` starting at byte `at`."""
+    if at < 0 or at + 1 >= code.byte_len():
+        return false
+    val first = code.byte_at(at)
+    code.byte_at(at + 1) == 61 and (first == 61 or first == 33)
+
+fn is_quote_byte(b: i64) -> bool:
+    b == 34 or b == 39
+
+fn one_char_literal_starts_at(code: text, at: i64) -> bool:
+    """A quoted literal of exactly one character (or one escape) starts at `at`."""
+    if at + 2 >= code.byte_len() or not is_quote_byte(code.byte_at(at)):
+        return false
+    val quote = code.byte_at(at)
+    if code.byte_at(at + 1) == 92:
+        return at + 3 < code.byte_len() and code.byte_at(at + 3) == quote
+    code.byte_at(at + 1) != quote and code.byte_at(at + 2) == quote
+
+fn one_char_literal_ends_at(code: text, at: i64) -> bool:
+    """A quoted literal of exactly one character (or one escape) ends at `at`."""
+    if at < 2 or not is_quote_byte(code.byte_at(at)):
+        return false
+    val quote = code.byte_at(at)
+    if code.byte_at(at - 2) == quote and code.byte_at(at - 1) != quote:
+        return true
+    at >= 3 and code.byte_at(at - 3) == quote and code.byte_at(at - 2) == 92
+
+fn slice_is_one_wide(code: text, open: i64, colon: i64, close: i64) -> bool:
+    """`[lo:lo + 1]`: the upper bound is textually the lower bound plus one."""
+    val lo = code[open + 1:colon].replace(" ", "")
+    val hi = code[colon + 1:close].replace(" ", "")
+    lo != "" and hi == lo + "+1"
+
+pub fn slice_compared_for_equality(code: text) -> bool:
+    """True when the line compares a slice `recv[a:b]` with `==` / `!=`.
+
+    PERF-SCAN-002 shape: `s[i:i + n] == sub` materialises one substring (or
+    sub-array) per evaluation only to compare and drop it. Not reported: a
+    slice whose bounds are both literals; a one-wide slice compared with a
+    one-character literal (`s[i:i + 1] == "*"`, a single-byte test, not a
+    scan); anything inside a `"` or `'` literal or after a `#` comment.
+    One left-to-right pass over the line's bytes."""
+    val n = code.byte_len()
+    var i = 0
+    var quote = 0
+    while i < n:
+        val b = code.byte_at(i)
+        if quote != 0:
+            if b == 92:
+                i = i + 1
+            elif b == quote:
+                quote = 0
+            i = i + 1
+            continue
+        if is_quote_byte(b):
+            quote = b
+            i = i + 1
+            continue
+        if b == 35:
+            return false
+        var opens_index = false
+        if b == 91 and i > 0:
+            val before = code.byte_at(i - 1)
+            opens_index = is_ident_byte(before) or before == 41 or before == 93
+        if not opens_index:
+            i = i + 1
+            continue
+        # Scan to the matching `]`, noting a top-level `:` and any identifier.
+        var depth = 1
+        var j = i + 1
+        var colon = -1
+        var has_variable = false
+        var inner_quote = 0
+        while j < n and depth > 0:
+            val c = code.byte_at(j)
+            if inner_quote != 0:
+                if c == 92:
+                    j = j + 1
+                elif c == inner_quote:
+                    inner_quote = 0
+            elif is_quote_byte(c):
+                inner_quote = c
+            elif c == 91 or c == 40:
+                depth = depth + 1
+            elif c == 93 or c == 41:
+                depth = depth - 1
+            elif c == 58 and depth == 1 and colon < 0:
+                colon = j
+            elif (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95:
+                has_variable = true
+            j = j + 1
+        if depth == 0 and colon >= 0 and has_variable:
+            val one_wide = slice_is_one_wide(code, i, colon, j - 1)
+            # `recv[a:b] == x`
+            var after = j
+            while after < n and code.byte_at(after) == 32:
+                after = after + 1
+            if is_equality_op_at(code, after):
+                var operand = after + 2
+                while operand < n and code.byte_at(operand) == 32:
+                    operand = operand + 1
+                if not (one_wide and one_char_literal_starts_at(code, operand)):
+                    return true
+            # `x == recv[a:b]`
+            var start = i - 1
+            while start >= 0 and (is_ident_byte(code.byte_at(start)) or code.byte_at(start) == 46):
+                start = start - 1
+            while start >= 0 and code.byte_at(start) == 32:
+                start = start - 1
+            if is_equality_op_at(code, start - 1):
+                var operand_end = start - 2
+                while operand_end >= 0 and code.byte_at(operand_end) == 32:
+                    operand_end = operand_end - 1
+                if not (one_wide and one_char_literal_ends_at(code, operand_end)):
+                    return true
+        i = j
+    false
+
+fn slice_compare_finding(line_num: i64) -> LinearScanFinding:
+    LinearScanFinding(
+        "PERF-SCAN-002",
+        "warning",
+        "slice materialised and compared once per loop iteration — one allocation per step, O(n*m) over the scan",
+        "search with `.index_of(sub, start)` and jump between matches, or compare in place with `.starts_with`/`byte_at`. This exact shape cost 890 s of SCV cold init (str_index_of: `s[i:i + n] == sub` per input byte).",
+        line_num)
+
+pub fn check_linear_scan_in_loop_snapshot(
+    snapshot: CodeLineSnapshot, file_path: text
+) -> [LinearScanFinding]:
+    """Report PERF-SCAN-001 for whole-container scans inside a loop body, and
+    PERF-SCAN-002 for a slice materialised only to be compared, per iteration.
+
+    One linear pass. A stack of enclosing loop-header indents tracks loop depth;
+    a line is 'inside a loop' when its indent exceeds the innermost recorded
+    header. The stack is reset at every function header so a loop in one function
+    cannot capture calls in the next."""
+    val _ = file_path
+    var findings: [LinearScanFinding] = []
+    var loop_indents: [i64] = []
+    var prims = linear_scan_primitives()
+
+    for cl in snapshot.lines:
+        val raw = cl.raw
+        val code = cl.trimmed
+        # Blank and comment-only lines are not code: a `# ... .retain(` note
+        # inside a loop must not be reported, and must not open/close a loop.
+        if code == "" or code.starts_with("#"):
+            continue
+        val indent = line_indent(raw)
+
+        # Function header resets loop context entirely.
+        val t = code.trim()
+        if t.starts_with("fn ") or t.starts_with("me ") or t.starts_with("pub fn "):
+            loop_indents = []
+            continue
+
+        # Pop loops we have dedented out of.
+        while loop_indents.len() > 0 and indent <= loop_indents[loop_indents.len() - 1]:
+            loop_indents = loop_indents[0:loop_indents.len() - 1]
+
+        if opens_loop(code):
+            # A `while` condition is re-evaluated every iteration.
+            if t.starts_with("while ") and slice_compared_for_equality(code):
+                findings = findings.push(slice_compare_finding(cl.line_num))
+            loop_indents = loop_indents.push(indent)
+            continue
+
+        if loop_indents.len() == 0:
+            continue
+
+        if slice_compared_for_equality(code):
+            findings = findings.push(slice_compare_finding(cl.line_num))
+
+        for p in prims:
+            if code.contains(p):
+                findings = findings.push(LinearScanFinding(
+                    "PERF-SCAN-001",
+                    "warning",
+                    "whole-container scan `{p}` called inside a loop body — the enclosing work is O(n^2)",
+                    "hoist it out of the loop, accumulate into a set and apply once after the loop, or use an O(1) keyed structure. This exact shape stalled Stage 3 (rt_transient_heap_promote -> Vec::retain, 760 modules).",
+                    cl.line_num))
+                break
+    findings
+
+pub fn check_linear_scan_in_loop(source: text, file_path: text) -> [LinearScanFinding]:
+    check_linear_scan_in_loop_snapshot(code_line_snapshot(source), file_path)

@@ -1,0 +1,128 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 5%
+# @tag: perf, web, engine2d, software, font, gpu_offload
+"""A memoized glyph quad on the software lane must stay cheap.
+
+Text command execution is the largest host cost of a small web page on every
+lane. On the software surfaces each glyph of a steady frame is a hit in the
+glyph-quad memo (`Engine2D._draw_glyph_quad_memo`). The hit used to build its
+lookup key as an interpolated text of seven fields: 2.9 us per glyph under the
+seed JIT, more than the rest of the hit (read 0.55, compare 0.5, cell copy
+0.4, span draw 0.6 us), and about half of a text-heavy 1280x720 software
+frame. The key is now an integer mix, verified field by field.
+
+The spec draws one 100-glyph LCD run on a software engine over and over (every
+glyph a memo hit after the first frame) and requires:
+
+- the steady frame equals the first (cold-memo) frame, pixel for pixel;
+- the time per glyph, in units of "summing 1000 pixels in a JIT loop" taken in
+  the same process (so host load cancels), within the committed row
+  `software_glyph_memo_jit_permille` of
+  `test/05_perf/gui/gpu_offload_perf_budgets.sdn`. A missing row fails closed.
+
+JIT only: the interpreter is 100x slower and has its own rows elsewhere.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/browser/glyph_memo/web_software_glyph_memo_perf_spec.spl`
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_count_mismatches,
+    gpu_perf_verdict, gpu_perf_engine
+}
+
+val GLYPHS: i64 = 100
+val DRAWS: i64 = 40
+val ROUNDS: i64 = 5
+val SUM_PIXELS: i64 = 1000000
+
+fn run_text() -> text:
+    var out = ""
+    while out.len() < GLYPHS:
+        out = out + "The quick brown fox jumps over the lazy dog "
+    out.slice(0, GLYPHS)
+
+fn run_advances() -> [i32]:
+    var advances: [i32] = []
+    var i: i64 = 0
+    while i < GLYPHS:
+        advances.push(12)
+        i = i + 1
+    advances
+
+fn draw_frame(eng: Engine2D, run: text, advances: [i32], with_text: bool):
+    var e = eng
+    e.clear(0xFFFFFFFFu32)
+    if with_text:
+        e.draw_text_with_advances(8, 8, run, advances, 0xFF1F2937u32, 16)
+    e.submit_batch()
+
+fn timed_draws(eng: Engine2D, run: text, advances: [i32], with_text: bool) -> i64:
+    val t0 = gpu_perf_now_us()
+    var n: i64 = 0
+    while n < DRAWS:
+        draw_frame(eng, run, advances, with_text)
+        n = n + 1
+    gpu_perf_now_us() - t0
+
+fn timed_sum(px: [u32]) -> i64:
+    val t0 = gpu_perf_now_us()
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < px.len():
+        sum = sum + (px[i] as i64)
+        i = i + 1
+    val us = gpu_perf_now_us() - t0
+    if sum < 0: 0 else: us
+
+describe "Software glyph-quad memo hit cost":
+    it "draws a memoized LCD run within its ratchet and identical to the cold frame":
+        # @req REQ-2D-OFFLOAD-002
+        if gpu_perf_engine() != "jit":
+            print "[perf] software_glyph_memo: not exercised (engine={gpu_perf_engine()}; JIT only)"
+            return
+        val run = run_text()
+        val advances = run_advances()
+        var eng = Engine2D.create_with_backend(1280, 48, "software")
+        eng.set_lcd_text(true)
+        step("Cold frame, then warm frames: every glyph becomes a memo hit")
+        draw_frame(eng, run, advances, true)
+        val cold = eng.read_pixels()
+        var ink: i64 = 0
+        for p in cold:
+            if p != 0xFFFFFFFFu32:
+                ink = ink + 1
+        expect(ink > GLYPHS).to_equal(true)
+        draw_frame(eng, run, advances, true)
+        draw_frame(eng, run, advances, true)
+        expect(gpu_perf_count_mismatches(eng.read_pixels(), cold)).to_equal(0)
+        step("Per-glyph time against a 1000-pixel JIT sum, same process")
+        val px: [u32] = [0xFF123456u32; SUM_PIXELS]
+        # The fastest round of each: load only ever adds time, and it does not
+        # add the same share to a memory-bound sum and to the glyph path.
+        var glyph_ns_all: [i64] = []
+        var unit_ns_all: [i64] = []
+        var glyph_ns_min: i64 = -1
+        var unit_ns_min: i64 = -1
+        var r: i64 = 0
+        while r < ROUNDS:
+            val text_us = timed_draws(eng, run, advances, true)
+            val clear_us = timed_draws(eng, run, advances, false)
+            val sum_us = timed_sum(px)
+            val glyph_ns = ((text_us - clear_us) * 1000) / (DRAWS * GLYPHS)
+            # ns per 1000 summed pixels
+            val unit_ns = (sum_us * 1000 * 1000) / SUM_PIXELS
+            glyph_ns_all.push(glyph_ns)
+            unit_ns_all.push(unit_ns)
+            if glyph_ns_min < 0 or glyph_ns < glyph_ns_min:
+                glyph_ns_min = glyph_ns
+            if unit_ns_min < 0 or unit_ns < unit_ns_min:
+                unit_ns_min = unit_ns
+            r = r + 1
+        draw_frame(eng, run, advances, true)
+        expect(gpu_perf_count_mismatches(eng.read_pixels(), cold)).to_equal(0)
+        eng.shutdown()
+        val permille = (glyph_ns_min * 1000) / (if unit_ns_min > 0: unit_ns_min else: 1)
+        print "[perf] software_glyph_memo: engine={gpu_perf_engine()} glyph_ns_min={glyph_ns_min} unit_ns_min={unit_ns_min} permille={permille} glyph_ns={glyph_ns_all} unit_ns={unit_ns_all}"
+        expect(gpu_perf_verdict("software_glyph_memo_permille", permille)).to_equal("")

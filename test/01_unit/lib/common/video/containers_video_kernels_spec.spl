@@ -1,0 +1,323 @@
+# @cover src/lib/common/audio/flac_bits.spl 90%
+# @cover src/lib/common/audio/flac.spl 90%
+# @cover src/lib/common/audio/rf64.spl 90%
+# @cover src/lib/common/media/container.spl 90%
+# @cover src/lib/common/video/kernels.spl 90%
+# @tag: audio, flac, lpc, rf64, container, ogg, ebml, bmff, video, kernels, vid002
+#
+# FLAC LPC, RF64, Media Containers (Ogg/EBML/BMFF), and Video Kernels Unit Specs
+
+use std.spec.{describe, it, expect}
+use std.common.audio.flac.{
+    flac_compute_lpc_coeffs, encode_flac_with_lpc, decode_flac_bounded
+}
+use std.common.audio.rf64.{
+    rf64_signature_valid, encode_rf64_pcm, decode_rf64_pcm_bounded
+}
+use std.common.media.container.{
+    OGG_FLAG_BOS, OGG_FLAG_EOS,
+    OggPage, ogg_crc32, ogg_encode_page, ogg_decode_pages_bounded,
+    ebml_encode_vint, ebml_decode_vint, ebml_encode_element, ebml_parse_elements_bounded,
+    ebml_encode_simple_block, ebml_decode_simple_block,
+    bmff_encode_box, bmff_walk_boxes_bounded, remux_ogg_to_bmff_mdat
+}
+use std.common.media.core.{ResourceBudget}
+use std.common.video.kernels.{
+    sad_block, satd_4x4, motion_search_diamond,
+    dct_4x4_int, idct_4x4_int,
+    interpolate_halfpel, deblock_edge_vertical,
+    FrameReorderSlot, FrameReorderQueue
+}
+
+describe "FLAC LPC encoder (RFC 9639)":
+    it "computes quantized LPC coefficients and round-trips order-4 LPC stream bit-exact":
+        # Smooth AR-like waveform ideal for order-4 linear prediction
+        var pcm16: [i32] = []
+        var i64_ch: [i64] = []
+        var i: i64 = 0
+        while i < 96:
+            val phase = i % 16
+            val tri = if phase < 8: phase * 400 - 1600 else: (16 - phase) * 400 - 1600
+            val v = tri + ((i * 37) % 19) - 9
+            pcm16.push(v as i32)
+            i64_ch.push(v)
+            i = i + 1
+
+        val (coeffs, shift) = flac_compute_lpc_coeffs(i64_ch, 4, 12)
+        val coeffs_ok = coeffs.len() == 4 and shift >= 0 and shift <= 15
+
+        var rt16_ok = false
+        var lpc_subframe_ok = false
+        if val Ok(bytes) = encode_flac_with_lpc(pcm16, 48000, 1, 16, 4):
+            # Stream layout: 4 ("fLaC") + 38 (STREAMINFO) + frame header:
+            # 2 (sync/res/strat) + 2 (bs=7,sr=0,ch=0,ss=4) + 1 (frame_num=0) + 2 (bs16) + 1 (crc8) = 8 bytes
+            # Subframe header byte is at offset 42 + 8 = 50: bits [6:1] = stype = 31 + 4 = 35
+            if bytes.len() > 50:
+                val stype = ((bytes[50] as i64) >> 1) & 0x3F
+                lpc_subframe_ok = stype == 35
+            if val Ok(dec) = decode_flac_bounded(bytes, 4096):
+                rt16_ok = dec.sample_rate == 48000 and dec.channels == 1 and dec.bits_per_sample == 16 and dec.samples == pcm16
+
+        # Also verify 24-bit stereo order-4 LPC round-trip
+        var pcm24: [i32] = []
+        i = 0
+        while i < 32:
+            val base = (i * 40000) - 600000
+            pcm24.push(base as i32)
+            pcm24.push((base + 77) as i32)
+            i = i + 1
+        var rt24_ok = false
+        if val Ok(b24) = encode_flac_with_lpc(pcm24, 96000, 2, 24, 4):
+            if val Ok(d24) = decode_flac_bounded(b24, 4096):
+                rt24_ok = d24.bits_per_sample == 24 and d24.channels == 2 and d24.samples == pcm24
+
+        expect(coeffs_ok and lpc_subframe_ok and rt16_ok and rt24_ok).to_equal(true)
+
+describe "RF64 extended WAV codec (EBU Tech 3306)":
+    it "round-trips 16-bit stereo and 24-bit mono RF64 PCM and enforces max_samples budget":
+        val s16: [i32] = [-32768i32, 32767i32, -1024i32, 2048i32, 0i32, -1i32]
+        val s24: [i32] = [-8388608i32, 8388607i32, -123456i32, 654321i32, 42i32]
+
+        var ok16 = false
+        if val Ok(b16) = encode_rf64_pcm(s16, 48000, 2, 16):
+            val sig_ok = rf64_signature_valid(b16)
+            val budget_rejected = decode_rf64_pcm_bounded(b16, 4).is_err()
+            if val Ok(dec) = decode_rf64_pcm_bounded(b16, 1024):
+                ok16 = sig_ok and budget_rejected and dec.sample_rate == 48000 and dec.channels == 2 and dec.bits_per_sample == 16 and dec.sample_count == 3 and dec.data_size == 12 and dec.samples == s16
+
+        var ok24 = false
+        if val Ok(b24) = encode_rf64_pcm(s24, 96000, 1, 24):
+            val budget_rejected = decode_rf64_pcm_bounded(b24, 3).is_err()
+            if val Ok(dec) = decode_rf64_pcm_bounded(b24, 1024):
+                ok24 = budget_rejected and dec.sample_rate == 96000 and dec.channels == 1 and dec.bits_per_sample == 24 and dec.sample_count == 5 and dec.data_size == 15 and dec.samples == s24
+
+        expect(ok16 and ok24).to_equal(true)
+
+describe "Media containers (Ogg, EBML, ISO BMFF, packet-preserving remux)":
+    it "muxes and demuxes multi-segment Ogg pages (>255 bytes) and rejects CRC-32 corruption":
+        var big_pkt: [u8] = []
+        var i: i64 = 0
+        while i < 530:
+            big_pkt.push(((i * 13 + 7) & 0xFF) as u8)
+            i = i + 1
+        val small_pkt: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8]
+        val p0 = OggPage(
+            header_type: OGG_FLAG_BOS,
+            granule_pos: 1024,
+            serial_number: 0x12345678u32,
+            page_sequence: 0u32,
+            packets: [big_pkt, small_pkt]
+        )
+        val p1 = OggPage(
+            header_type: OGG_FLAG_EOS,
+            granule_pos: 2048,
+            serial_number: 0x12345678u32,
+            page_sequence: 1u32,
+            packets: [[9u8, 8u8, 7u8]]
+        )
+
+        var ok = false
+        if val Ok(e0) = ogg_encode_page(p0):
+            if val Ok(e1) = ogg_encode_page(p1):
+                var stream = e0
+                var k: i64 = 0
+                while k < e1.len():
+                    stream.push(e1[k])
+                    k = k + 1
+                val crc_nonzero = ogg_crc32(e0) != 0u32
+                var corrupted = e0
+                corrupted[corrupted.len() - 1] = ((corrupted[corrupted.len() - 1] as i64) ^ 0x01) as u8
+                val crc_rejected = ogg_decode_pages_bounded(corrupted, 8, 4096).is_err()
+
+                if val Ok(pages) = ogg_decode_pages_bounded(stream, 8, 4096):
+                    ok = crc_nonzero and crc_rejected and pages.len() == 2 and
+                        pages[0].header_type == OGG_FLAG_BOS and pages[0].granule_pos == 1024 and
+                        pages[0].packets.len() == 2 and pages[0].packets[0] == big_pkt and
+                        pages[0].packets[1] == small_pkt and pages[1].header_type == OGG_FLAG_EOS and
+                        pages[1].granule_pos == 2048
+        expect(ok).to_equal(true)
+
+    it "round-trips EBML VINT sizes, elements, and Matroska SimpleBlock":
+        var vint_ok = false
+        if val Ok(v1) = ebml_encode_vint(42):
+            if val Ok(v2) = ebml_encode_vint(300):
+                if val Ok(v3) = ebml_encode_vint(70000):
+                    if val Ok((d1, l1)) = ebml_decode_vint(v1, 0):
+                        if val Ok((d2, l2)) = ebml_decode_vint(v2, 0):
+                            if val Ok((d3, l3)) = ebml_decode_vint(v3, 0):
+                                vint_ok = d1 == 42 and l1 == 1 and d2 == 300 and l2 == 2 and d3 == 70000 and l3 == 3
+
+        val frame: [u8] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+        var sb_ok = false
+        if val Ok(ebml_hdr) = ebml_encode_element(0x1A45DFA3, [0x42u8, 0x86u8]):
+            if val Ok(sb_bytes) = ebml_encode_simple_block(1, -120, 0x80u8, frame):
+                var concat = ebml_hdr
+                var i: i64 = 0
+                while i < sb_bytes.len():
+                    concat.push(sb_bytes[i])
+                    i = i + 1
+                if val Ok(elems) = ebml_parse_elements_bounded(concat, 8, 1024):
+                    if elems.len() == 2 and elems[0].element_id == 0x1A45DFA3 and elems[1].element_id == 0xA3:
+                        if val Ok(sb) = ebml_decode_simple_block(elems[1].payload):
+                            sb_ok = sb.track_number == 1 and sb.timecode_rel == -120 and sb.flags == 0x80u8 and sb.frame_data == frame
+
+        expect(vint_ok and sb_ok).to_equal(true)
+
+    it "walks 32-bit and 64-bit largesize ISO BMFF boxes and remuxes Ogg packets verbatim":
+        var bmff_ok = false
+        if val Ok(b_ftyp) = bmff_encode_box("ftyp", "isom".bytes(), false):
+            if val Ok(b_meta) = bmff_encode_box("meta", [1u8, 2u8, 3u8], true):
+                var combined = b_ftyp
+                var i: i64 = 0
+                while i < b_meta.len():
+                    combined.push(b_meta[i])
+                    i = i + 1
+                if val Ok(boxes) = bmff_walk_boxes_bounded(combined, 8, 1024):
+                    bmff_ok = boxes.len() == 2 and
+                        boxes[0].box_type == "ftyp" and not boxes[0].used_largesize and
+                        boxes[1].box_type == "meta" and boxes[1].used_largesize and
+                        boxes[1].payload == [1u8, 2u8, 3u8]
+
+        val pkt_a: [u8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        val pkt_b: [u8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+        val page = OggPage(
+            header_type: OGG_FLAG_BOS | OGG_FLAG_EOS,
+            granule_pos: 512,
+            serial_number: 7u32,
+            page_sequence: 0u32,
+            packets: [pkt_a, pkt_b]
+        )
+        var remux_ok = false
+        if val Ok(ogg_bytes) = ogg_encode_page(page):
+            if val Ok(res) = remux_ogg_to_bmff_mdat(ogg_bytes, "mp42", 8, 4096):
+                if val Ok(boxes) = bmff_walk_boxes_bounded(res.bmff_bytes, 8, 4096):
+                    val expected_mdat: [u8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+                    remux_ok = res.packet_count == 2 and res.packet_lengths == [4, 5] and
+                        boxes.len() == 3 and boxes[0].box_type == "ftyp" and
+                        boxes[1].box_type == "moov" and boxes[2].box_type == "mdat" and
+                        boxes[2].payload == expected_mdat
+
+        expect(bmff_ok and remux_ok).to_equal(true)
+
+describe "Video codec shared kernels & FrameReorderQueue (VID-002)":
+    it "computes exact SAD, 4x4 Walsh-Hadamard SATD, and diamond motion search vector":
+        val a: [u8] = [10u8; 16]
+        val b: [u8] = [12u8; 16]
+        val sad_zero = sad_block(a, 4, a, 4, 4, 4) == 0
+        val sad_const = sad_block(a, 4, b, 4, 4, 4) == 32
+        val satd_zero = satd_4x4(a, 4, a, 4) == 0
+        # Constant diff of 2 across 4x4 -> DC=32, all AC=0 -> (32 + 1)/2 = 16
+        val satd_const = satd_4x4(a, 4, b, 4) == 16
+
+        # Build a 16x16 textured reference plane and shift a 4x4 block from (7, 4) to (4, 6)
+        # So best MV from cur(4, 6) -> ref(7, 4) is dx = +3, dy = -2, cost = 0
+        val w = 16
+        val h = 16
+        var ref_plane: [u8] = [0u8; 256]
+        var cur_plane: [u8] = [0u8; 256]
+        var y: i64 = 0
+        while y < h:
+            var x: i64 = 0
+            while x < w:
+                val dxp = x - 8
+                val dyp = y - 5
+                val r2 = dxp * dxp + dyp * dyp
+                val bump = if r2 < 25: (25 - r2) * 3 else: 0
+                ref_plane[y * w + x] = (30 + x * 5 + y * 4 + bump) as u8
+                x = x + 1
+            y = y + 1
+
+        var by: i64 = 0
+        while by < 4:
+            var bx: i64 = 0
+            while bx < 4:
+                cur_plane[(6 + by) * w + (4 + bx)] = ref_plane[(4 + by) * w + (7 + bx)]
+                bx = bx + 1
+            by = by + 1
+
+        val mv = motion_search_diamond(cur_plane, w, ref_plane, w, h, w, 4, 6, 4, 4, 6)
+        val mv_ok = mv.dx == 3 and mv.dy == -2 and mv.cost == 0
+
+        expect(sad_zero and sad_const and satd_zero and satd_const and mv_ok).to_equal(true)
+
+    it "round-trips 4x4 integer butterfly DCT -> IDCT bit-exact":
+        val blk: [i64] = [
+            12, -5, 44, 100,
+            -33, 18, 0, -90,
+            64, 64, -12, 7,
+            -120, 55, 29, -3
+        ]
+        val coeffs = dct_4x4_int(blk)
+        val recon = idct_4x4_int(coeffs)
+        expect(recon == blk).to_equal(true)
+
+    it "interpolates half-pel samples accurately and deblocks step edges while preserving sharp edges":
+        # Linear ramp f(x, y) = 20 + 10*x + 20*y on 8x8 plane
+        val w = 8
+        val h = 8
+        var ramp: [u8] = [0u8; 64]
+        var y: i64 = 0
+        while y < h:
+            var x: i64 = 0
+            while x < w:
+                ramp[y * w + x] = (20 + 10 * x + 20 * y) as u8
+                x = x + 1
+            y = y + 1
+
+        val p_int = interpolate_halfpel(ramp, w, h, w, 3, 3, false, false)
+        val p_hx = interpolate_halfpel(ramp, w, h, w, 3, 3, true, false)
+        val p_hy = interpolate_halfpel(ramp, w, h, w, 3, 3, false, true)
+        val p_hxy = interpolate_halfpel(ramp, w, h, w, 3, 3, true, true)
+        val subpel_ok = p_int == 110u8 and p_hx == 115u8 and p_hy == 120u8 and p_hxy == 125u8
+
+        # Vertical block boundary at x=4 on 8x4 plane:
+        # Row 0..1: blocking artifact 100 | 120 (diff=20 < threshold=30 -> smoothed!)
+        # Row 2..3: true sharp edge  100 | 220 (diff=120 >= threshold=30 -> preserved!)
+        var img: [u8] = [100u8; 32]
+        var r: i64 = 0
+        while r < 4:
+            var c: i64 = 4
+            while c < 8:
+                img[r * 8 + c] = if r < 2: 120u8 else: 220u8
+                c = c + 1
+            r = r + 1
+
+        val filt = deblock_edge_vertical(img, 8, 4, 0, 4, 30)
+        val diff_soft = (filt[4] as i64) - (filt[3] as i64)
+        val soft_smoothed = diff_soft >= 0 and diff_soft < 20 and filt[3] > 100u8 and filt[4] < 120u8
+        val sharp_preserved = filt[2 * 8 + 3] == 100u8 and filt[2 * 8 + 4] == 220u8
+
+        expect(subpel_ok and soft_smoothed and sharp_preserved).to_equal(true)
+
+    it "reorders frames by PTS, drops on budget overflow, and cancels cleanly (VID-002)":
+        val budget = ResourceBudget(
+            max_input_bytes: 1024,
+            max_output_bytes: 1024,
+            max_pixels: 1024,
+            max_frames: 3,
+            max_scratch_bytes: 1024
+        )
+        val q = FrameReorderQueue.new(budget)
+        val p1 = q.push_frame(FrameReorderSlot(pts: 30, dts: 10, is_keyframe: false, payload: [3u8]))
+        val p2 = q.push_frame(FrameReorderSlot(pts: 10, dts: 20, is_keyframe: true, payload: [1u8]))
+        val p3 = q.push_frame(FrameReorderSlot(pts: 20, dts: 30, is_keyframe: false, payload: [2u8]))
+        # 4th push exceeds max_frames=3 -> ResourceLimitExceeded & dropped_count() == 1
+        val overflow = q.push_frame(FrameReorderSlot(pts: 40, dts: 40, is_keyframe: false, payload: [4u8]))
+        val overflow_ok = p1.is_ok() and p2.is_ok() and p3.is_ok() and overflow.is_err() and q.dropped_count() == 1
+
+        var pts_order: [i64] = []
+        var k: i64 = 0
+        while k < 3:
+            if val Ok(opt_slot) = q.pop_ready():
+                if val Some(slot) = opt_slot:
+                    pts_order.push(slot.pts)
+            k = k + 1
+        val order_ok = pts_order == [10, 20, 30] and q.len() == 0
+
+        val _repush = q.push_frame(FrameReorderSlot(pts: 50, dts: 50, is_keyframe: true, payload: [5u8]))
+        q.cancel_stream()
+        val cancel_ok = q.is_canceled() and q.len() == 0 and
+            q.push_frame(FrameReorderSlot(pts: 60, dts: 60, is_keyframe: false, payload: [6u8])).is_err() and
+            q.pop_ready().is_err()
+
+        expect(overflow_ok and order_ok and cancel_ok).to_equal(true)

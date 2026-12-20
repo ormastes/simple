@@ -1,0 +1,506 @@
+# Lightweight entrypoint for `simple check`.
+#
+# Cost model and the measurements behind the chunking below:
+# doc/08_tracking/bug/check_costs_two_seconds_per_function_decl_2026-08-10.md
+
+use app.cli.entry_args.{get_cli_args}
+use std.nogc_async_mut.io.file_meta.{file_exists}
+use app.io.env_ops.{env_get, env_set}
+use app.io.process_ops.{process_run_timeout}
+use app.io.cli_ops.{cli_current_exe_path}
+use app.io.time_ops.{time_now_micros}
+use std.cli.log_modes.{parse_log_options}
+use app.cli.check_options.{check_option_error, check_worker_args, check_worker_flags}
+use app.check.targets.{expand_check_targets}
+use app.check.worker_failure.{check_worker_failure_diagnostic, check_worker_public_exit_code}
+use app.io.source_input_diagnostic.{source_input_read_error_json}
+
+val OUTPUT_LIMIT = 12000
+val CHECK_WORKER_TIMEOUT_MS = 300000
+# The worker entry is interpreted from SOURCE by whichever binary is chosen
+# below, so a deployed release binary older than the current tree can fail to
+# PARSE it. That is a failure of the worker, never of the user's target files.
+val CHECK_WORKER_ENTRY = "src/app/check/main.spl"
+val CHECK_WORKER_FALLBACK = "bin/simple"
+
+# `simple check` is run from arbitrary working directories, but the worker
+# binary (bin/release/<triple>/simple), its source entry and the bin/simple
+# fallback all live in the checkout that dispatched us. Resolving them against
+# cwd made every check outside the repo root fail with "no admitted cached
+# self-hosted check worker artifact". Anchor them on the running executable:
+# doc/08_tracking/bug/check_worker_missing_outside_repo_root_2026-09-28.md
+fn check_install_root(exe_path: text) -> text:
+    val marker = "/bin/release/"
+    val at = exe_path.find(marker) ?? -1
+    if at <= 0:
+        return ""
+    exe_path.substring(0, at)
+
+fn check_rooted_path(root: text, rel: text) -> text:
+    if root == "":
+        return rel
+    "{root}/{rel}"
+
+var _check_root_cache = ""
+var _check_root_resolved = false
+
+fn check_root() -> text:
+    if not _check_root_resolved:
+        _check_root_cache = check_install_root(cli_current_exe_path())
+        _check_root_resolved = true
+    _check_root_cache
+
+fn worker_entry_path() -> text:
+    check_rooted_path(check_root(), CHECK_WORKER_ENTRY)
+
+fn worker_fallback_path() -> text:
+    check_rooted_path(check_root(), CHECK_WORKER_FALLBACK)
+# Every worker invocation pays a fixed ~15-25s cost before main() even runs,
+# re-interpreting src/app/check/main.spl and its `compiler.core.parser` import
+# closure from source. Measured 2026-08-10 (load 79-117, so these overstate):
+#   run hello.spl (no imports)          0.08s
+#   run a file that only imports parser 13.7s / 25.9s
+#   check a 1-fn file   wall 17.7s, in-main 2.49s -> 15.2s pre-main
+#   check a 41-fn file  wall 109.2s, in-main 84.0s -> 25.2s pre-main
+# Chunking removes only the pre-main term; the dominant cost is parse itself
+# at ~2s per function declaration (see the bug note referenced in the module
+# header). A failing chunk is re-run file-by-file so per-file attribution and
+# crash isolation survive.
+val CHECK_CHUNK_SIZE = 32
+val CHECK_CHUNK_TIMEOUT_PER_FILE_MS = 60000
+
+# Spawn the worker via the real release binary path. The bin/simple wrapper
+# may resolve to a different runtime; the worker must execute in the selected
+# pure-Simple release runtime unless bootstrap delegation is explicit.
+# The test runner re-exports SIMPLE_BINARY to children in Windows verbatim
+# (`\\?\C:\...`) form, which file_exists rejects on some Windows builds.
+# Trying both the raw value and its 4-char-stripped form needs no prefix
+# literal (escaping a backslash prefix portably is lexer-version-sensitive).
+fn resolve_existing_path(candidate: text) -> text:
+    if file_exists(candidate):
+        return candidate
+    if candidate.len() > 4:
+        val stripped = candidate.substring(4, candidate.byte_len())
+        if file_exists(stripped):
+            return stripped
+    ""
+
+fn resolve_worker_binary() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != nil and configured != "":
+        val worker = resolve_existing_path(configured)
+        if worker != "":
+            return worker
+    val configured_bin = env_get("SIMPLE_BIN")
+    if configured_bin != nil and configured_bin != "":
+        val worker_bin = resolve_existing_path(configured_bin)
+        if worker_bin != "":
+            return worker_bin
+    val (os_out, _os_err, os_code) = process_run_timeout("uname", ["-s"], 10000)
+    val (arch_out, _arch_err, arch_code) = process_run_timeout("uname", ["-m"], 10000)
+    if os_code != 0 or arch_code != 0:
+        return resolve_self_binary()
+    val os_name = os_out.trim()
+    var arch = arch_out.trim()
+    if arch == "arm64":
+        arch = "aarch64"
+    if arch == "amd64":
+        arch = "x86_64"
+    # Windows (Git Bash / MSYS2 / Cygwin report MINGW*/MSYS*/CYGWIN* from
+    # uname -s). The release artifacts are `simple.exe` under
+    # bin/release/<arch>-pc-windows-<abi>/; ABI is not derivable from uname
+    # (Git Bash always says MINGW64 -> gnu while a given box may hold the msvc
+    # build), so probe both in the order setup.shs prefers.
+    if os_name.starts_with("MINGW") or os_name.starts_with("MSYS") or os_name.starts_with("CYGWIN"):
+        var windows_triples: [text] = []
+        if arch == "x86_64" or arch == "amd64":
+            windows_triples.push("x86_64-pc-windows-gnu")
+            windows_triples.push("x86_64-pc-windows-msvc")
+        elif arch == "aarch64" or arch == "arm64":
+            windows_triples.push("aarch64-pc-windows-gnu")
+            windows_triples.push("aarch64-pc-windows-msvc")
+        else:
+            return ""
+        for triple in windows_triples:
+            val candidate = check_rooted_path(check_root(), "bin/release/{triple}/simple.exe")
+            if file_exists(candidate):
+                return candidate
+        return resolve_self_binary()
+    var triple = ""
+    if os_name == "Darwin":
+        triple = "{arch}-apple-darwin"
+    elif os_name == "Linux":
+        triple = "{arch}-unknown-linux-gnu"
+    elif os_name == "FreeBSD":
+        triple = "{arch}-unknown-freebsd"
+    else:
+        return ""
+    val candidate = check_rooted_path(check_root(), "bin/release/{triple}/simple")
+    if file_exists(candidate):
+        return candidate
+    resolve_self_binary()
+
+# Last-resort worker: the binary running this `check` entry interprets the
+# worker entry from source right now, so by construction it can load it.
+# Inheriting the invoking binary keeps `<self> check` (the lint any-rules
+# child, `bin/simple check` from a source checkout with no deployed release
+# artifact) from failing purely because SIMPLE_BINARY was not exported —
+# the lint driver used to surface that as a spurious per-file W-ANY-NOTRUN.
+# Still fail-closed ("") when even the current exe path does not probe clean.
+fn resolve_self_binary() -> text:
+    resolve_existing_path(cli_current_exe_path())
+
+fn require_worker_binary() -> text:
+    val worker_bin = resolve_worker_binary()
+    if worker_bin == "":
+        eprint "ERROR: no admitted cached self-hosted check worker artifact is available"
+        eprint "  looked under install root '{check_root()}' (empty = cwd); deploy bin/release/<triple>/simple or set SIMPLE_BINARY"
+    worker_bin
+
+fn print_help():
+    print "Usage: simple check <file.spl> [file2.spl ...]"
+    print ""
+    print "Parse and validate Simple source files."
+    print ""
+    print "Options:"
+    # Keep this list in step with check_option_error() in check_options.spl —
+    # every option accepted there has to be discoverable here.
+    print "  --log-mode <human|llm|json>  Select log rendering mode"
+    print "  --human | --llm | --json     Shorthand log modes"
+    print "  --surface=<stdout|tui>       Select output surface"
+    print "  --progress <summary|count|dot|none>"
+    print "  --dots | --count | --no-progress"
+    print "  --quiet | --verbose"
+    print "  --source-root <dir>          Add a directory for import warnings (repeatable)"
+    print "  --syntax-only                Parse only; semantic coverage is not claimed"
+    print "  -h, --help                   Show this help"
+
+fn normalize_args(args: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        # Dispatch may preserve the command token, while `simple run` already
+        # passes only user arguments. Consume the explicit token only: a source
+        # basename is data and must never be guessed to be this entrypoint.
+        if i == 0 and arg == "check":
+            i = i + 1
+            continue
+        out.push(arg)
+        i = i + 1
+    out
+
+fn last_json_line(output: text) -> text:
+    var found = ""
+    val lines = output.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("{{") and trimmed.ends_with("}}"):
+            found = trimmed
+    found
+
+fn print_bounded_stdout(output: text, as_json: bool):
+    if output.len() == 0:
+        return
+    if as_json:
+        val json = last_json_line(output)
+        if json != "":
+            print json
+            return
+    if output.len() <= OUTPUT_LIMIT:
+        print output
+        return
+    print output[0:OUTPUT_LIMIT]
+    print "[stdout truncated by check entry]"
+
+fn print_bounded_stderr(output: text):
+    if output.len() == 0:
+        return
+    if output.len() > OUTPUT_LIMIT:
+        eprint output[0:OUTPUT_LIMIT]
+        eprint "[stderr truncated by check entry]"
+    else:
+        eprint output
+
+fn print_worker_failure(worker_bin: text, code: i32, stdout: text, stderr: text):
+    print_bounded_stderr(stderr)
+    val diagnostic = check_worker_failure_diagnostic(worker_bin, code, stdout, stderr)
+    if diagnostic != "":
+        eprint diagnostic
+
+fn is_check_option(arg: text) -> bool:
+    if arg == "--human" or arg == "--llm" or arg == "--json":
+        return true
+    if arg == "--quiet" or arg == "--verbose" or arg == "--dots":
+        return true
+    if arg == "--count" or arg == "--no-progress" or arg == "--syntax-only":
+        return true
+    if arg.starts_with("--log-mode=") or arg.starts_with("--surface="):
+        return true
+    arg.starts_with("--progress=")
+
+fn check_files_from_args(args: [text]) -> [text]:
+    var files: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--log-mode" or arg == "--surface" or arg == "--progress" or arg == "--source-root":
+            i = i + 1
+        elif is_check_option(arg):
+            val _skip = 0
+        elif not arg.starts_with("-"):
+            files.push(arg)
+        i = i + 1
+    files
+
+# A worker invocation that could not even load `CHECK_WORKER_ENTRY` says nothing
+# about the files it was asked to check. The entry's own parse/compile failure is
+# reported on stderr and names the entry path; the checker reports real target
+# findings as "<path>: <error>" on stdout instead, so the two never collide.
+# Retry once on `bin/simple` -- the binary that dispatched us, which by
+# construction can load the entry.
+fn worker_entry_load_failed(stderr: text) -> bool:
+    stderr.contains("compile failed") and stderr.contains(CHECK_WORKER_ENTRY)
+
+fn run_worker(worker_bin: text, worker_args: [text], timeout_ms: i64) -> (text, text, i32):
+    # The invoking test runner may hand children a Windows verbatim-path
+    # SIMPLE_BINARY; the worker's own file probes reject that form. Re-export
+    # the resolved clean path so the whole worker tree inherits it.
+    val raw_bin = env_get("SIMPLE_BINARY")
+    if raw_bin != nil and raw_bin != "" and raw_bin != worker_bin:
+        val _set = env_set("SIMPLE_BINARY", worker_bin)
+    val (stdout, stderr, code) = process_run_timeout(worker_bin, worker_args, timeout_ms)
+    val fallback = worker_fallback_path()
+    if code != 0 and worker_bin != fallback and worker_entry_load_failed(stderr):
+        eprint "check: worker {worker_bin} cannot load {CHECK_WORKER_ENTRY}; retrying on {fallback} (that deployed binary is stale and needs a redeploy)"
+        return process_run_timeout(fallback, worker_args, timeout_ms)
+    (stdout, stderr, code)
+
+# Progress receipts for the composed command. The entry only observes whole
+# worker invocations (their output is captured until each returns), so it
+# reports around every spawn instead of inside one; the worker itself reports
+# per file/per phase on its own stderr. Receipts reuse the worker's
+# event=check_phase shape (see
+# doc/08_tracking/bug/full_compiler_check_no_progress_over_five_minutes_2026-08-21.md)
+# and go to stderr, so --json stdout stays machine-readable.
+fn check_progress_enabled(args: [text], as_json: bool) -> bool:
+    if as_json:
+        return false
+    parse_log_options(args).progress != "none"
+
+fn check_progress_mark(enabled: bool, phase: text, started_us: i64, done: i64, total: i64, current: text, terminal: text) -> i64:
+    if not enabled:
+        return started_us
+    val now_us = time_now_micros()
+    val elapsed_ms = (now_us - started_us) / 1000
+    eprint "event=check_phase phase={phase} elapsed_ms={elapsed_ms} done={done} total={total} current={current} terminal={terminal}"
+    now_us
+
+fn run_single_worker(worker_bin: text, args: [text], as_json: bool, receipts: bool, current: text, target: text) -> i64:
+    var worker_args = ["run", worker_entry_path()]
+    for arg in args:
+        worker_args.push(arg)
+    var mark_us: i64 = 0
+    if receipts:
+        mark_us = time_now_micros()
+        val _start_mark = check_progress_mark(true, "file_start", mark_us, 0, 1, current, "running")
+    val (stdout, stderr, code) = run_worker(worker_bin, worker_args, CHECK_WORKER_TIMEOUT_MS)
+    if receipts:
+        val terminal = if code == 0: "succeeded" else: "failed"
+        val _done_mark = check_progress_mark(true, "file_done", mark_us, 1, 1, current, terminal)
+    if as_json and code != 0:
+        val summary = check_summary_with_diagnostics(last_json_line(stdout), check_failure_records(target, stderr))
+        if summary != "":
+            print summary
+        else:
+            print_bounded_stdout(stdout, as_json)
+    else:
+        print_bounded_stdout(stdout, as_json)
+    if as_json and code == 0:
+        print_bounded_stderr(stderr)
+    if code != 0:
+        print_worker_failure(worker_bin, code, stdout, stderr)
+    check_worker_public_exit_code(code)
+
+# JSON records for one failed file, in the shape `app.cli.check.run_check`
+# puts in its summary: an unreadable input is the shared E0001 record (help is
+# an array there); anything else is the worker's own check-diagnostic events.
+fn check_failure_records(file: text, stderr: text) -> [text]:
+    if file != "" and not file_exists(file):
+        return [source_input_read_error_json(file)]
+    var records: [text] = []
+    for line in stderr.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with(r"{") and trimmed.contains("\"type\": \"check-diagnostic\""):
+            records.push(trimmed)
+    records
+
+# Append `"diagnostics":[...]` to a worker summary line. No records keeps the
+# summary byte-identical; a missing summary yields "".
+fn check_summary_with_diagnostics(summary: text, records: [text]) -> text:
+    if summary == "" or not summary.ends_with(r"}"):
+        return ""
+    if records.len() == 0:
+        return summary
+    summary.substring(0, summary.byte_len() - 1) + ",\"diagnostics\":[" + records.join(",") + "]" + r"}"
+
+# The worker emits diagnostic events on stderr and one summary on stdout.
+# Read only the final summary so earlier output cannot override its status.
+fn check_chunk_warned(stdout: text) -> bool:
+    val summary = last_json_line(stdout)
+    summary.starts_with("{\"command\":\"check\",\"status\":\"warning\"")
+
+fn check_batch_status(errors: i64, warned: bool) -> text:
+    if errors > 0: "error" elif warned: "warning" else: "ok"
+
+fn check_batch_summary_json(syntax_only: bool, checked: i64, files: i64, errors: i64, files_with_errors: i64, warned: bool) -> text:
+    val status = check_batch_status(errors, warned)
+    val coverage = if syntax_only: "syntax-only" else: "semantic"
+    val semantic_complete = if syntax_only or errors > 0: "false" else: "true"
+    "{{\"command\":\"check\",\"status\":\"{status}\",\"coverage\":\"{coverage}\",\"semantic_complete\":{semantic_complete},\"checked\":{checked},\"files\":{files},\"errors\":{errors},\"files_with_errors\":{files_with_errors}}}"
+
+# Drop a worker's own per-invocation summary line (error total or pass
+# line); a multi-file run reports one aggregate instead.
+fn check_strip_worker_summary(stdout: text) -> text:
+    var kept: [text] = []
+    for line in stdout.split("\n"):
+        val trimmed = line.trim()
+        val words = trimmed.split(" ")
+        if words.len() > 1 and (words[0].to_int() ?? -1) >= 0 and trimmed.contains(" error(s) found in ") and trimmed.ends_with(" file(s)"):
+            continue
+        if trimmed.starts_with("Semantic check passed with complete syntax and semantic coverage (") or trimmed.starts_with("Syntax-only check passed ("):
+            continue
+        kept.push(line)
+    kept.join("\n")
+
+# Text form of the batch summary; counts match check_batch_summary_json.
+fn check_batch_summary_text(syntax_only: bool, checked: i64, errors: i64, files_with_errors: i64) -> text:
+    if errors > 0:
+        return "{errors} error(s) found in {files_with_errors} of {checked} file(s)"
+    if syntax_only:
+        return "Syntax-only check passed ({checked} file(s)); semantic coverage was not requested"
+    "Semantic check passed with complete syntax and semantic coverage ({checked} file(s))"
+
+fn run_worker_chunk(
+    worker_bin: text,
+    args: [text],
+    chunk: [text],
+    as_json: bool,
+    receipts: bool,
+    checked: i64,
+    total: i64
+) -> (i64, bool, [text]):
+    var worker_args = ["run", worker_entry_path()]
+    for file in chunk:
+        worker_args.push(file)
+    for arg in check_worker_flags(args):
+        worker_args.push(arg)
+    var timeout_ms = CHECK_WORKER_TIMEOUT_MS + chunk.len() * CHECK_CHUNK_TIMEOUT_PER_FILE_MS
+    var mark_us: i64 = 0
+    if receipts:
+        mark_us = time_now_micros()
+        val _start_mark = check_progress_mark(true, "chunk_start", mark_us, checked, total, chunk[0], "running")
+    val (stdout, stderr, code) = run_worker(worker_bin, worker_args, timeout_ms)
+    if receipts:
+        val terminal = if code == 0: "succeeded" else: "failed"
+        val done_now = if code == 0: checked + chunk.len() else: checked
+        val _done_mark = check_progress_mark(true, "chunk_done", mark_us, done_now, total, chunk[0], terminal)
+    # A failing multi-file chunk is re-run one file at a time by the caller, so
+    # printing here would duplicate every diagnostic. Single-file invocations
+    # are terminal and always print.
+    val terminal = code == 0 or chunk.len() == 1
+    if terminal and not as_json:
+        # The parent prints one aggregate summary for the whole run.
+        val body = check_strip_worker_summary(stdout)
+        if body.trim() != "":
+            print_bounded_stdout(body, false)
+    if as_json and code == 0:
+        print_bounded_stderr(stderr)
+    if terminal and code != 0:
+        print_worker_failure(worker_bin, code, stdout, stderr)
+    var records: [text] = []
+    if as_json and terminal and code != 0:
+        records = check_failure_records(chunk[0], stderr)
+    (check_worker_public_exit_code(code), as_json and code == 0 and check_chunk_warned(stdout), records)
+
+fn main() -> i64:
+    val args = normalize_args(get_cli_args())
+    if args.len() == 0:
+        print_help()
+        return 1
+
+    val option_error = check_option_error(args)
+    if option_error != "":
+        print "ERROR: {option_error}"
+        return 2
+
+    if args.contains("-h") or args.contains("--help"):
+        print_help()
+        return 0
+
+    val as_json = parse_log_options(args).log_mode == "json"
+    val receipts = check_progress_enabled(args, as_json)
+    val files = check_files_from_args(args)
+    val worker_bin = require_worker_binary()
+    if worker_bin == "":
+        return 1
+    if files.len() == 0:
+        return run_single_worker(worker_bin, args, as_json, receipts, "worker", "")
+
+    val (expanded_files, empty_directories) = expand_check_targets(files)
+    if expanded_files.len() == 1 and empty_directories.len() == 0:
+        return run_single_worker(
+            worker_bin,
+            check_worker_args(args, expanded_files[0]),
+            as_json,
+            receipts,
+            expanded_files[0],
+            expanded_files[0]
+        )
+
+    var warned = false
+    var checked = 0
+    var errors = empty_directories.len()
+    var files_with_errors = 0
+    var records: [text] = []
+    if not as_json:
+        for directory in empty_directories:
+            print "ERROR: {directory}: no Simple source files found"
+    var chunk_start = 0
+    while chunk_start < expanded_files.len():
+        var chunk: [text] = []
+        var i = chunk_start
+        while i < expanded_files.len() and chunk.len() < CHECK_CHUNK_SIZE:
+            chunk.push(expanded_files[i])
+            i = i + 1
+        chunk_start = i
+        val (chunk_code, chunk_warned, chunk_records) = run_worker_chunk(worker_bin, args, chunk, as_json, receipts, checked, expanded_files.len())
+        records = records + chunk_records
+        if chunk_code == 0:
+            checked = checked + chunk.len()
+            warned = warned or chunk_warned
+        elif chunk.len() == 1:
+            # A failed singleton already reported its terminal diagnostic.
+            checked = checked + 1
+            errors = errors + 1
+            files_with_errors = files_with_errors + 1
+        else:
+            # A chunk only reports pass/fail for the whole group, so re-run its
+            # members one at a time to recover per-file attribution and to
+            # isolate a file that crashed or timed out the shared worker.
+            for file in chunk:
+                val (single_code, single_warned, single_records) = run_worker_chunk(worker_bin, args, [file], as_json, receipts, checked, expanded_files.len())
+                records = records + single_records
+                checked = checked + 1
+                warned = warned or single_warned
+                if single_code != 0:
+                    errors = errors + 1
+                    files_with_errors = files_with_errors + 1
+
+    if as_json:
+        print check_summary_with_diagnostics(check_batch_summary_json(args.contains("--syntax-only"), checked, expanded_files.len(), errors, files_with_errors, warned), records)
+    else:
+        print check_batch_summary_text(args.contains("--syntax-only"), checked, errors, files_with_errors)
+    if errors == 0:
+        return 0
+    1

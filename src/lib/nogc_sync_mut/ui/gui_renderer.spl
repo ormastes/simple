@@ -1,0 +1,713 @@
+# GuiRenderer — backend-isolated GUI window facade (backend-isolation Gap A).
+#
+# Fronts a real OS window (create / poll_events / present_rgba / close) for
+# app-layer code WITHOUT any rt_winit_* extern declarations. The deployed
+# self-hosted binary does not register that extern family, so this facade
+# reaches the winit backend through the sanctioned SFFI sibling-cdylib
+# pattern: spl_dlopen("build/sffi/libspl_winit.<ext>") + cached fn pointers +
+# spl_wffi_call_i64. Build the cdylib with scripts/build/build_spl_winit.shs.
+#
+# Engines:
+#   "winit"          — dlopen'd winit+softbuffer cdylib (provenance "winit-dyn")
+#   "metal"          — Apple Metal-verified window facade (fails closed if Metal unavailable; provenance "metal")
+#   "auto"           — selects "metal" when Apple Metal is verified available, else "winit-dyn"
+#   "electron"       — API stub only; returns nil with an honest log line
+#
+# Boundary rules (why the shape is what it is):
+#   * All dlopen'd calls cross as int64 scalars (spl_wffi_call_i64); the window
+#     title crosses as a C-string pointer (spl_str_ptr); fractional mouse and
+#     wheel coordinates cross as milli-units (x1000 integers).
+#   * Pixels never cross inline: the cdylib owns a staging buffer
+#     (rt_winit_window_staging_ptr) that present_rgba fills two pixels per
+#     rt_ptr_write_i64 poke, then rt_winit_window_present_staged blits it.
+#   * Symbols are resolved ONCE at create and cached as fn-pointer fields.
+#
+# macOS: callers must run with SIMPLE_GUI=1 so the interpreter is on the
+# process main thread (winit requirement); the cdylib performs explicit
+# NSApplication activation so the window is frontmost and receives input.
+
+use std.sffi.dynamic.{DynLib}
+use std.nogc_sync_mut.gpu.native_session_owner_v1.{NativeSessionOwnerV1,
+    native_session_owner_new_v1, native_session_owner_register_v1,
+    native_session_owner_begin_v1, native_session_owner_end_v1,
+    native_session_owner_is_live_v1, native_session_owner_claim_destroy_v1,
+    native_session_owner_finish_destroy_v1}
+use std.diag.{dbg_stage, dbg_event_hop, dbg_events_on}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64, raw_read_u8}
+
+@unsafe(reason: "raw function address and dynamic integer ABI remain caller-owned", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+@unsafe(reason: "calls a resolved C boolean function with one integer argument; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_bool1_checked(fptr: i64, arg0: i64, out_value: i64) -> i64
+@unsafe(reason: "borrows an untyped foreign string pointer; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn spl_str_ptr(s: text) -> i64
+@unsafe(reason: "nonnull raw store; staging buffer owner validates bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
+@unsafe(reason: "nonnull raw store; staging buffer owner validates bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
+@unsafe(reason: "bulk writes validated u32 pixels into a foreign staging pointer", capabilities: [ffi, raw_ptr])
+extern fn rt_write_u32s_to_raw(addr: i64, pixels: [u32]) -> i64
+use std.io_runtime.{env_get}
+use std.nogc_sync_mut.io.metal_sffi.{metal_sffi_is_available, metal_sffi_init, metal_sffi_device_count}
+
+# Names that failed to resolve in the current create() attempt, so a stale
+# provider is reported by symbol instead of a bare "incomplete ABI".
+var _gui_missing_symbols: [text] = []
+
+fn _gui_renderer_resolve(lib: DynLib, name: text) -> i64:
+    val result = unsafe(capabilities: [ffi, raw_ptr]):
+        lib.sym_checked(name)
+    match result:
+        case Ok(symbol): symbol
+        case Err(_):
+            _gui_missing_symbols.push(name)
+            0
+
+@always_inline
+fn _gui_frame_extent_valid(w: i64, h: i64, pixel_count: i64) -> bool:
+    if w <= 0 or h <= 0 or pixel_count < 0:
+        return false
+    pixel_count % w == 0 and pixel_count / w == h
+
+# Event kind codes — identical to the seed interpreter's winit_sffi constants.
+pub val GUI_EVT_NONE: i64 = 0
+pub val GUI_EVT_RESIZED: i64 = 1
+val GUI_EVT_MOVED: i64 = 2
+pub val GUI_EVT_CLOSE: i64 = 3
+pub val GUI_EVT_FOCUSED: i64 = 5
+pub val GUI_EVT_UNFOCUSED: i64 = 6
+pub val GUI_EVT_SCALE_CHANGED: i64 = 7
+pub val GUI_EVT_KEYBOARD: i64 = 10
+pub val GUI_EVT_TEXT_INPUT: i64 = 11
+pub val GUI_EVT_MOUSE_BUTTON: i64 = 20
+pub val GUI_EVT_MOUSE_MOVED: i64 = 21
+pub val GUI_EVT_MOUSE_WHEEL: i64 = 22
+
+# Typed event record. kind == GUI_EVT_NONE means "no event pending".
+class GuiWindowEvent:
+    native_id: i64
+    kind: i64
+    scancode: i64
+    keycode: i64
+    btn: i64
+    pressed: bool
+    x: f64
+    y: f64
+    mods: i64 = 0
+    text_ch: text = ""
+    scale_milli: i64 = 0
+
+impl GuiWindowEvent:
+    static fn none() -> GuiWindowEvent:
+        GuiWindowEvent(native_id: 0, kind: GUI_EVT_NONE, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+
+class GuiRenderer:
+    engine: text
+    library: DynLib?
+    session_owner: NativeSessionOwnerV1?
+    session_ticket: u64
+    el: i64
+    win: i64
+    width: i64
+    height: i64
+    fp_poll: i64
+    fp_type: i64
+    fp_key_scancode: i64
+    fp_key_keycode: i64
+    fp_key_pressed: i64
+    fp_mouse_button: i64
+    fp_mouse_pressed: i64
+    fp_mouse_x: i64
+    fp_mouse_y: i64
+    fp_wheel_x: i64
+    fp_wheel_y: i64
+    fp_inner_width: i64
+    fp_inner_height: i64
+    # Optional: backing scale factor * 1000 and modifier/text accessors
+    # (0 when the provider predates them).
+    fp_scale_milli: i64
+    fp_key_shifted: i64
+    fp_text_len: i64
+    fp_text_byte: i64
+    fp_surface_window: i64
+    fp_staging: i64
+    fp_stage_clear: i64
+    fp_stage_fill_rect: i64
+    fp_present: i64
+    fp_event_free: i64
+    fp_window_free: i64
+    fp_loop_window_count: i64
+    fp_loop_free: i64
+
+struct _GuiCallLease:
+    library: DynLib
+    owner: NativeSessionOwnerV1
+    ticket: u64
+
+@unsafe(reason: "pins cached GUI symbols and the window through one renderer operation", capabilities: [ffi, raw_ptr])
+fn _gui_begin_call(renderer: GuiRenderer) -> _GuiCallLease?:
+    val library_opt = renderer.library
+    val owner_opt = renderer.session_owner
+    val ticket = renderer.session_ticket
+    val win = renderer.win
+    val el = renderer.el
+    val fp_loop_window_count = renderer.fp_loop_window_count
+    if library_opt.is_none() or owner_opt.is_none() or ticket == 0u64 or win <= 0:
+        return None
+    val library = library_opt.?
+    if not library.begin_raw_call():
+        return None
+    val owner = owner_opt.unwrap()
+    val raw = native_session_owner_begin_v1(owner, ticket)
+    if raw != win:
+        if raw > 0:
+            _ = native_session_owner_end_v1(owner, ticket)
+        library.end_raw_call()
+        return None
+    # The provider pump is thread-local. Check its unique loop ID before
+    # dispatching any window or event call on this admitted session.
+    if spl_wffi_call_i64(fp_loop_window_count, [el], 1) < 0:
+        _ = native_session_owner_end_v1(owner, ticket)
+        library.end_raw_call()
+        return None
+    Some(_GuiCallLease(library: library, owner: owner, ticket: ticket))
+
+@unsafe(reason: "releases a pinned GUI provider operation and window admission", capabilities: [ffi, raw_ptr])
+fn _gui_end_call(lease: _GuiCallLease):
+    _ = native_session_owner_end_v1(lease.owner, lease.ticket)
+    lease.library.end_raw_call()
+
+@unsafe(reason: "reads an exact boolean destructor result through typed SFFI", capabilities: [ffi, raw_ptr])
+fn _gui_free_bool(fptr: i64, raw: i64) -> bool:
+    if fptr <= 0 or raw <= 0:
+        return false
+    val out_slot = raw_alloc(8)
+    if out_slot <= 0:
+        return false
+    raw_write_i64(out_slot, 0, 0)
+    val status = spl_wffi_call_bool1_checked(fptr, raw, out_slot)
+    val released = raw_read_u8(out_slot, 0) != 0
+    raw_free(out_slot, 8)
+    status == 0 and released
+
+@unsafe(reason: "releases a provider event loop only after its last window", capabilities: [ffi, raw_ptr])
+fn _gui_release_loop_if_idle(el: i64, fp_count: i64, fp_free: i64) -> bool:
+    val remaining = spl_wffi_call_i64(fp_count, [el], 1)
+    if remaining < 0:
+        return false
+    if remaining > 0:
+        return true
+    _gui_free_bool(fp_free, el)
+
+# Candidate library paths, tried in order by actual dlopen attempt (platform
+# detection via env vars is unreliable — OSTYPE is usually not exported).
+fn gui_renderer_lib_candidates() -> [text]:
+    var out: [text] = []
+    val override = env_get("SIMPLE_SPL_WINIT_PATH") ?? ""
+    if override != "":
+        out.push(override)
+    out.push("build/sffi/libspl_winit.dylib")
+    out.push("build/sffi/libspl_winit.so")
+    out.push("build/sffi/libspl_winit.dll")
+    out
+
+impl GuiRenderer:
+    # Sentinel instance (win == 0) for non-optional storage slots.
+    static fn empty() -> GuiRenderer:
+        GuiRenderer(
+            engine: "", library: None, session_owner: None,
+            session_ticket: 0u64, el: 0, win: 0, width: 0, height: 0,
+            fp_poll: 0, fp_type: 0,
+            fp_key_scancode: 0, fp_key_keycode: 0, fp_key_pressed: 0,
+            fp_mouse_button: 0, fp_mouse_pressed: 0,
+            fp_mouse_x: 0, fp_mouse_y: 0, fp_wheel_x: 0, fp_wheel_y: 0,
+            fp_inner_width: 0, fp_inner_height: 0, fp_scale_milli: 0,
+            fp_key_shifted: 0, fp_text_len: 0, fp_text_byte: 0, fp_surface_window: 0,
+            fp_staging: 0, fp_stage_clear: 0, fp_stage_fill_rect: 0, fp_present: 0,
+            fp_event_free: 0, fp_window_free: 0,
+            fp_loop_window_count: 0, fp_loop_free: 0
+        )
+
+    # Open a real window. Returns nil (with one clear log line) on failure.
+    @unsafe(reason: "loads a foreign provider and retains raw library, object, and function handles", capabilities: [ffi, raw_ptr])
+    static fn create(engine: text, w: i32, h: i32, title: text) -> GuiRenderer?:
+        dbg_stage("gui", "renderer_create_start")
+        if engine == "electron":
+            print "GuiRenderer: engine 'electron' is an API stub (not implemented) — no window opened"
+            dbg_stage("gui", "renderer_create_failed_electron_stub")
+            return None
+        if engine != "winit" and engine != "auto" and engine != "metal" and engine != "":
+            print "GuiRenderer: unknown engine '{engine}' (supported: metal, winit, auto, electron-stub)"
+            dbg_stage("gui", "renderer_create_failed_unknown_engine")
+            return None
+
+        val want_metal = (engine == "metal")
+        val auto_mode = (engine == "auto" or engine == "")
+        var metal_ready = false
+        if want_metal or auto_mode:
+            metal_ready = metal_sffi_is_available() and metal_sffi_init() and metal_sffi_device_count() > 0
+            if want_metal and not metal_ready:
+                print "GuiRenderer: engine 'metal' requested, but Apple Metal GPU is unavailable"
+                dbg_stage("gui", "metal_unavailable")
+                return None
+        val resolved_engine = if metal_ready and (want_metal or auto_mode): "metal" else: "winit-dyn"
+
+        dbg_stage("gui", "winit_dylib_open_start")
+        val candidates = gui_renderer_lib_candidates()
+        var loaded: DynLib? = None
+        var errors: [text] = []
+        var i = 0
+        while i < candidates.len() and loaded.is_none():
+            val attempt = unsafe(capabilities: [ffi]):
+                DynLib.load_checked(candidates[i])
+            match attempt:
+                case Ok(lib):
+                    loaded = Some(lib)
+                case Err(error):
+                    errors.push(error)
+            i = i + 1
+        if loaded.is_none():
+            print "GuiRenderer: cannot load the winit provider — build it with: sh scripts/build/build_spl_winit.shs (or set SIMPLE_SPL_WINIT_PATH)"
+            for error in errors:
+                print "GuiRenderer:   {error}"
+            dbg_stage("gui", "winit_dylib_open_failed")
+            return None
+        var l = loaded.unwrap()
+        dbg_stage("gui", "winit_dylib_open_done")
+        _gui_missing_symbols = []
+
+        val fp_loop_new = _gui_renderer_resolve(l, "rt_winit_event_loop_new")
+        val fp_window_new = _gui_renderer_resolve(l, "rt_winit_window_new")
+        val fp_poll = _gui_renderer_resolve(l, "rt_winit_window_poll_event")
+        val fp_type = _gui_renderer_resolve(l, "rt_winit_event_get_type")
+        val fp_key_scancode = _gui_renderer_resolve(l, "rt_winit_event_key_scancode")
+        val fp_key_keycode = _gui_renderer_resolve(l, "rt_winit_event_key_keycode")
+        val fp_key_pressed = _gui_renderer_resolve(l, "rt_winit_event_key_pressed")
+        val fp_mouse_button = _gui_renderer_resolve(l, "rt_winit_event_mouse_button")
+        val fp_mouse_pressed = _gui_renderer_resolve(l, "rt_winit_event_mouse_pressed")
+        val fp_mouse_x = _gui_renderer_resolve(l, "rt_winit_event_mouse_x_milli")
+        val fp_mouse_y = _gui_renderer_resolve(l, "rt_winit_event_mouse_y_milli")
+        val fp_wheel_x = _gui_renderer_resolve(l, "rt_winit_event_wheel_x_milli")
+        val fp_wheel_y = _gui_renderer_resolve(l, "rt_winit_event_wheel_y_milli")
+        val fp_inner_width = _gui_renderer_resolve(l, "rt_winit_window_inner_width")
+        val fp_inner_height = _gui_renderer_resolve(l, "rt_winit_window_inner_height")
+        val fp_staging = _gui_renderer_resolve(l, "rt_winit_window_staging_ptr")
+        val fp_stage_clear = _gui_renderer_resolve(l, "rt_winit_window_stage_clear")
+        val fp_stage_fill_rect = _gui_renderer_resolve(l, "rt_winit_window_stage_fill_rect")
+        val fp_present = _gui_renderer_resolve(l, "rt_winit_window_present_staged")
+        val fp_event_free = _gui_renderer_resolve(l, "rt_winit_event_free")
+        val fp_window_free = _gui_renderer_resolve(l, "rt_winit_window_free")
+        val fp_loop_window_count = _gui_renderer_resolve(l, "rt_winit_event_loop_window_count")
+        val fp_loop_free = _gui_renderer_resolve(l, "rt_winit_event_loop_free")
+        if fp_loop_new == 0 or fp_window_new == 0:
+            print "GuiRenderer: '{l.path}' is missing rt_winit_* exports — rebuild with scripts/build/build_spl_winit.shs"
+            dbg_stage("gui", "winit_symbols_missing")
+            unsafe(capabilities: [ffi]):
+                l.close()
+            return None
+        if fp_poll == 0 or fp_type == 0 or fp_key_scancode == 0 or
+            fp_key_keycode == 0 or fp_key_pressed == 0 or fp_mouse_button == 0 or
+            fp_mouse_pressed == 0 or fp_mouse_x == 0 or fp_mouse_y == 0 or
+            fp_wheel_x == 0 or fp_wheel_y == 0 or fp_staging == 0 or
+            fp_present == 0 or fp_event_free == 0 or fp_window_free == 0 or
+            fp_loop_window_count == 0 or
+            fp_loop_free == 0:
+            print "GuiRenderer: '{l.path}' has an incomplete mandatory rt_winit_* ABI (missing: {_gui_missing_symbols.join(", ")}) — rebuild with scripts/build/build_spl_winit.shs"
+            dbg_stage("gui", "winit_symbols_incomplete")
+            unsafe(capabilities: [ffi]):
+                l.close()
+            return nil
+        # Optional accessors, resolved after the mandatory-ABI check so an old
+        # provider without them is not reported as missing a mandatory symbol.
+        val fp_scale_milli = _gui_renderer_resolve(l, "rt_winit_window_scale_factor_milli")
+        val fp_key_shifted = _gui_renderer_resolve(l, "rt_winit_event_key_shifted")
+        val fp_text_len = _gui_renderer_resolve(l, "rt_winit_event_text_len")
+        val fp_text_byte = _gui_renderer_resolve(l, "rt_winit_event_text_byte")
+        val fp_surface_window = _gui_renderer_resolve(l, "rt_winit_window_surface_window")
+        dbg_stage("gui", "winit_event_loop_create_start")
+        # One retained mapping use keeps both native objects' destructors
+        # callable even if a copied DynLib alias retires the mapping.
+        if not l.begin_raw_call():
+            unsafe(capabilities: [ffi]):
+                l.close()
+            return None
+        val el = spl_wffi_call_i64(fp_loop_new, [], 0)
+        if el == 0:
+            print "GuiRenderer: event loop creation failed (macOS needs SIMPLE_GUI=1 for main-thread execution)"
+            dbg_stage("gui", "winit_event_loop_create_failed")
+            l.end_raw_call()
+            unsafe(capabilities: [ffi]):
+                l.close()
+            return None
+        dbg_stage("gui", "winit_event_loop_create_done")
+        val title_ptr = spl_str_ptr(title)
+        dbg_stage("gui", "winit_window_create_start")
+        val win = spl_wffi_call_i64(fp_window_new, [el, w.to_i64(), h.to_i64(), title_ptr], 4)
+        if win == 0:
+            print "GuiRenderer: window creation failed"
+            dbg_stage("gui", "winit_window_create_failed")
+            if _gui_release_loop_if_idle(el, fp_loop_window_count, fp_loop_free):
+                l.end_raw_call()
+                unsafe(capabilities: [ffi]):
+                    l.close()
+            return None
+        dbg_stage("gui", "winit_window_create_done")
+        val owner = native_session_owner_new_v1()
+        val ticket = native_session_owner_register_v1(owner, win)
+        if ticket == 0u64:
+            val window_freed = _gui_free_bool(fp_window_free, win)
+            val loop_freed = if window_freed:
+                _gui_release_loop_if_idle(el, fp_loop_window_count, fp_loop_free)
+            else:
+                false
+            if window_freed and loop_freed:
+                l.end_raw_call()
+                unsafe(capabilities: [ffi]):
+                    l.close()
+            return None
+        GuiRenderer(
+            engine: resolved_engine,
+            library: Some(l),
+            session_owner: Some(owner),
+            session_ticket: ticket,
+            el: el,
+            win: win,
+            width: w.to_i64(),
+            height: h.to_i64(),
+            fp_poll: fp_poll,
+            fp_type: fp_type,
+            fp_key_scancode: fp_key_scancode,
+            fp_key_keycode: fp_key_keycode,
+            fp_key_pressed: fp_key_pressed,
+            fp_mouse_button: fp_mouse_button,
+            fp_mouse_pressed: fp_mouse_pressed,
+            fp_mouse_x: fp_mouse_x,
+            fp_mouse_y: fp_mouse_y,
+            fp_wheel_x: fp_wheel_x,
+            fp_wheel_y: fp_wheel_y,
+            fp_inner_width: fp_inner_width,
+            fp_inner_height: fp_inner_height,
+            fp_scale_milli: fp_scale_milli,
+            fp_key_shifted: fp_key_shifted,
+            fp_text_len: fp_text_len,
+            fp_text_byte: fp_text_byte,
+            fp_surface_window: fp_surface_window,
+            fp_staging: fp_staging,
+            fp_stage_clear: fp_stage_clear,
+            fp_stage_fill_rect: fp_stage_fill_rect,
+            fp_present: fp_present,
+            fp_event_free: fp_event_free,
+            fp_window_free: fp_window_free,
+            fp_loop_window_count: fp_loop_window_count,
+            fp_loop_free: fp_loop_free
+        )
+
+    # Provenance label for honest evidence trails.
+    fn engine_label() -> text:
+        self.engine
+
+    # Current drawable (inner) extent in PHYSICAL pixels, [width, height]
+    # (= logical points * backing scale factor). The OS may have clamped the
+    # requested size to the screen, so callers that render 1:1 must size
+    # their frame from this, not from what they asked for. [-1, -1] when the
+    # window is gone or the provider predates the accessor.
+    @unsafe(reason: "invokes cached foreign size accessors with a raw window handle", capabilities: [ffi, raw_ptr])
+    fn inner_size() -> [i64]:
+        if self.win == 0 or self.fp_inner_width == 0 or self.fp_inner_height == 0:
+            return [-1, -1]
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return [-1, -1]
+        val w = spl_wffi_call_i64(self.fp_inner_width, [self.win], 1)
+        val h = spl_wffi_call_i64(self.fp_inner_height, [self.win], 1)
+        _gui_end_call(lease.?)
+        [w, h]
+
+    # Backing scale factor * 1000 (2000 on a 2x Retina display), or -1 when
+    # the window is gone or the provider predates the accessor.
+    @unsafe(reason: "invokes a cached foreign scale accessor with a raw window handle", capabilities: [ffi, raw_ptr])
+    fn scale_factor_milli() -> i64:
+        if self.win == 0 or self.fp_scale_milli == 0:
+            return -1
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return -1
+        val s = spl_wffi_call_i64(self.fp_scale_milli, [self.win], 1)
+        _gui_end_call(lease.?)
+        s
+
+    # Native OS window/view handle (HWND on Windows, NSView* on macOS,
+    # Window on X11) via rt_winit_window_surface_window, or 0 when headless,
+    # closed, or the provider predates the accessor.
+    @unsafe(reason: "invokes a cached foreign native-surface accessor with a raw window handle", capabilities: [ffi, raw_ptr])
+    fn native_view_handle() -> i64:
+        if self.win <= 0 or self.fp_surface_window <= 0:
+            return 0
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return 0
+        val handle = spl_wffi_call_i64(self.fp_surface_window, [self.win], 1)
+        _gui_end_call(lease.?)
+        if handle <= 0:
+            return 0
+        handle
+
+    fn is_open() -> bool:
+        if self.win == 0:
+            return false
+        if self.session_owner.is_none():
+            return true
+        native_session_owner_is_live_v1(self.session_owner.?, self.session_ticket)
+
+    # Poll one pending event. kind == GUI_EVT_NONE when the queue is empty.
+    # The native event handle is freed before returning — callers only ever
+    # see the typed record.
+    @unsafe(reason: "invokes cached foreign event functions with raw object handles", capabilities: [ffi, raw_ptr])
+    fn poll_event() -> GuiWindowEvent:
+        if self.win == 0:
+            return GuiWindowEvent.none()
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return GuiWindowEvent.none()
+        val ev = spl_wffi_call_i64(self.fp_poll, [self.win, 1], 2)
+        if ev <= 0:
+            _gui_end_call(lease.?)
+            return GuiWindowEvent.none()
+        val ty = spl_wffi_call_i64(self.fp_type, [ev], 1)
+        if dbg_events_on():
+            dbg_event_hop("native-{ev}", "winit_poll", "kind={ty}")
+        var out = GuiWindowEvent.none()
+        if ty == GUI_EVT_KEYBOARD:
+            val sc = spl_wffi_call_i64(self.fp_key_scancode, [ev], 1)
+            val kc = spl_wffi_call_i64(self.fp_key_keycode, [ev], 1)
+            val kp = spl_wffi_call_i64(self.fp_key_pressed, [ev], 1)
+            var mods: i64 = 0
+            if self.fp_key_shifted != 0:
+                val shifted = spl_wffi_call_i64(self.fp_key_shifted, [ev], 1)
+                if shifted != 0:
+                    mods = 1
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: sc, keycode: kc, btn: 0, pressed: kp == 1, x: 0.0, y: 0.0, mods: mods)
+        elif ty == GUI_EVT_TEXT_INPUT:
+            val kc = spl_wffi_call_i64(self.fp_key_keycode, [ev], 1)
+            var txt = ""
+            if self.fp_text_len != 0 and self.fp_text_byte != 0:
+                val tlen = spl_wffi_call_i64(self.fp_text_len, [ev], 1)
+                var ti: i64 = 0
+                while ti < tlen and ti < 64:
+                    val b = spl_wffi_call_i64(self.fp_text_byte, [ev, ti], 2)
+                    if b >= 32 and b < 127:
+                        val ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+                        val idx = b - 32
+                        txt = txt + ascii.slice(idx, idx + 1)
+                    ti = ti + 1
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: kc, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: txt)
+        elif ty == GUI_EVT_SCALE_CHANGED:
+            var rw: i64 = 0
+            var rh: i64 = 0
+            if self.fp_inner_width != 0 and self.fp_inner_height != 0:
+                rw = spl_wffi_call_i64(self.fp_inner_width, [self.win], 1)
+                rh = spl_wffi_call_i64(self.fp_inner_height, [self.win], 1)
+            var sm: i64 = -1
+            if self.fp_scale_milli != 0:
+                sm = spl_wffi_call_i64(self.fp_scale_milli, [self.win], 1)
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: rw.to_f64(), y: rh.to_f64(), scale_milli: sm)
+        elif ty == GUI_EVT_MOUSE_BUTTON:
+            val btn = spl_wffi_call_i64(self.fp_mouse_button, [ev], 1)
+            val mp = spl_wffi_call_i64(self.fp_mouse_pressed, [ev], 1)
+            # winit MouseInput carries no pointer position; the dylib stamps
+            # button events with the last CursorMoved position, readable
+            # through the same milli accessors MouseMoved uses. An older
+            # dylib returns 0,0 here -- same behaviour as before this field
+            # existed, so old/new pairings degrade, never corrupt.
+            val bx = spl_wffi_call_i64(self.fp_mouse_x, [ev], 1)
+            val by = spl_wffi_call_i64(self.fp_mouse_y, [ev], 1)
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: btn, pressed: mp == 1, x: bx.to_f64() / 1000.0, y: by.to_f64() / 1000.0)
+        elif ty == GUI_EVT_MOUSE_MOVED:
+            val mx = spl_wffi_call_i64(self.fp_mouse_x, [ev], 1)
+            val my = spl_wffi_call_i64(self.fp_mouse_y, [ev], 1)
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: mx.to_f64() / 1000.0, y: my.to_f64() / 1000.0)
+        elif ty == GUI_EVT_MOUSE_WHEEL:
+            val wx = spl_wffi_call_i64(self.fp_wheel_x, [ev], 1)
+            val wy = spl_wffi_call_i64(self.fp_wheel_y, [ev], 1)
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: wx.to_f64() / 1000.0, y: wy.to_f64() / 1000.0)
+        elif ty == GUI_EVT_RESIZED:
+            # The cdylib stores the new extent on the event record but exports
+            # no per-event accessor for it; rt_winit_window_inner_width/height
+            # query the same post-resize extent from the window handle.
+            # Missing symbols (older cdylib) fall back to 0x0, and the host
+            # treats non-positive dimensions as fail-closed.
+            var rw: i64 = 0
+            var rh: i64 = 0
+            if self.fp_inner_width != 0 and self.fp_inner_height != 0:
+                rw = spl_wffi_call_i64(self.fp_inner_width, [self.win], 1)
+                rh = spl_wffi_call_i64(self.fp_inner_height, [self.win], 1)
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: rw.to_f64(), y: rh.to_f64())
+        else:
+            out = GuiWindowEvent(native_id: ev, kind: ty, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+        if dbg_events_on():
+            dbg_event_hop("native-{ev}", "gui_event_decode", "kind={out.kind} keycode={out.keycode} button={out.btn} pressed={out.pressed} x={out.x} y={out.y}")
+        val event_freed = _gui_free_bool(self.fp_event_free, ev)
+        _gui_end_call(lease.?)
+        if not event_freed:
+            return GuiWindowEvent.none()
+        out
+
+    # Present an XRGB frame (one i64 per pixel, 0x00RRGGBB). The staging
+    # buffer is filled two pixels per poke, then blitted by the cdylib.
+    @unsafe(reason: "writes a validated frame into a foreign staging pointer", capabilities: [ffi, raw_ptr])
+    fn present_rgba(w: i64, h: i64, pixels: [i64]) -> bool:
+        if self.win == 0 or not _gui_frame_extent_valid(w, h, pixels.len().to_i64()):
+            return false
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return false
+        val sp = spl_wffi_call_i64(self.fp_staging, [self.win, w, h], 3)
+        if sp == 0:
+            _gui_end_call(lease.?)
+            return false
+        val count = pixels.len()
+        var i = 0
+        while i + 1 < count:
+            val packed = pixels[i] + pixels[i + 1] * 4294967296
+            rt_ptr_write_i64(sp, (i * 4).to_i64(), packed)
+            i = i + 2
+        if i < count:
+            rt_ptr_write_i32(sp, (i * 4).to_i64(), pixels[i] as i32)
+        val presented = spl_wffi_call_i64(self.fp_present, [self.win, w, h], 3) == 1
+        _gui_end_call(lease.?)
+        presented
+
+    @unsafe(reason: "writes a validated frame into a foreign staging pointer", capabilities: [ffi, raw_ptr])
+    fn present_argb_u32(w: i64, h: i64, pixels: [u32]) -> bool:
+        if self.win == 0 or not _gui_frame_extent_valid(w, h, pixels.len().to_i64()):
+            return false
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return false
+        val sp = spl_wffi_call_i64(self.fp_staging, [self.win, w, h], 3)
+        if sp == 0:
+            _gui_end_call(lease.?)
+            return false
+        val expected = pixels.len().to_i64()
+        val written = rt_write_u32s_to_raw(sp, pixels)
+        if written != expected:
+            _gui_end_call(lease.?)
+            return false
+        val presented = spl_wffi_call_i64(self.fp_present, [self.win, w, h], 3) == 1
+        _gui_end_call(lease.?)
+        presented
+
+    @unsafe(reason: "writes a bounded source rectangle into a foreign staging pointer", capabilities: [ffi, raw_ptr])
+    fn stage_blit_argb_u32(x: i64, y: i64, w: i64, h: i64, dst_w: i64, dst_h: i64, pixels: [u32]) -> bool:
+        if (self.win == 0 or dst_w <= 0 or dst_h <= 0 or
+            not _gui_frame_extent_valid(w, h, pixels.len().to_i64())):
+            return false
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return false
+        val sp = spl_wffi_call_i64(self.fp_staging, [self.win, dst_w, dst_h], 3)
+        if sp == 0 or w <= 0 or h <= 0:
+            _gui_end_call(lease.?)
+            return false
+        val src_len = pixels.len().to_i64()
+        var row: i64 = 0
+        while row < h:
+            val dy = y + row
+            if dy >= 0 and dy < dst_h:
+                var col0: i64 = if x < 0: 0 - x else: 0
+                var col1: i64 = w
+                if x + col1 > dst_w:
+                    col1 = dst_w - x
+                var col = col0
+                var src_idx = row * w + col0
+                var dst_idx = dy * dst_w + x + col0
+                while col < col1:
+                    if src_idx >= 0 and src_idx < src_len and dst_idx >= 0:
+                        rt_ptr_write_i32(sp, dst_idx * 4, pixels[src_idx.to_i32()])
+                    src_idx = src_idx + 1
+                    dst_idx = dst_idx + 1
+                    col = col + 1
+            row = row + 1
+        _gui_end_call(lease.?)
+        true
+
+    @unsafe(reason: "invokes a cached foreign staging function with raw window authority", capabilities: [ffi, raw_ptr])
+    fn stage_clear(w: i64, h: i64, color: u32) -> bool:
+        if self.win == 0 or self.fp_stage_clear == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return false
+        val cleared = spl_wffi_call_i64(self.fp_stage_clear, [self.win, w, h, color.to_i64()], 4) == 1
+        _gui_end_call(lease.?)
+        cleared
+
+    @unsafe(reason: "invokes a cached foreign staging function with raw window authority", capabilities: [ffi, raw_ptr])
+    fn stage_fill_rect(x: i64, y: i64, w: i64, h: i64, color: u32) -> bool:
+        if self.win == 0 or self.fp_stage_fill_rect == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return false
+        val filled = spl_wffi_call_i64(self.fp_stage_fill_rect, [self.win, x, y, w, h, color.to_i64()], 6) == 1
+        _gui_end_call(lease.?)
+        filled
+
+    @unsafe(reason: "invokes a cached foreign presentation function with raw window authority", capabilities: [ffi, raw_ptr])
+    fn present_staged(w: i64, h: i64) -> bool:
+        if self.win == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease == nil:
+            return false
+        val presented = spl_wffi_call_i64(self.fp_present, [self.win, w, h], 3) == 1
+        _gui_end_call(lease.?)
+        presented
+
+    # A busy call or a retained alias refuses teardown. A failed native free
+    # leaves the session quarantined and its mapping pin held for safety.
+    @unsafe(reason: "destroys raw foreign objects and closes their provider library", capabilities: [ffi, raw_ptr])
+    me close() -> bool:
+        if self.library.is_none() or self.session_owner.is_none() or
+           self.session_ticket == 0u64:
+            return false
+        val owner = self.session_owner.unwrap()
+        val ticket = self.session_ticket
+        # A foreign thread has its own TLS pump. Refuse before claiming
+        # Destroying so the creator thread can still close this window.
+        val borrowed = native_session_owner_begin_v1(owner, ticket)
+        if borrowed <= 0:
+            return false
+        val on_creator_thread = spl_wffi_call_i64(
+            self.fp_loop_window_count, [self.el], 1) >= 0
+        _ = native_session_owner_end_v1(owner, ticket)
+        if not on_creator_thread:
+            return false
+        val raw = native_session_owner_claim_destroy_v1(owner, ticket)
+        if raw <= 0:
+            return false
+        if not _gui_free_bool(self.fp_window_free, raw):
+            return false
+        if not _gui_release_loop_if_idle(
+            self.el, self.fp_loop_window_count, self.fp_loop_free):
+            return false
+        if not native_session_owner_finish_destroy_v1(owner, ticket):
+            return false
+        var library = self.library.?
+        library.end_raw_call()
+        unsafe(capabilities: [ffi]):
+            library.close()
+        true
+
+export GUI_EVT_NONE
+export GUI_EVT_RESIZED
+export GUI_EVT_MOVED
+export GUI_EVT_CLOSE
+export GUI_EVT_FOCUSED
+export GUI_EVT_UNFOCUSED
+export GUI_EVT_SCALE_CHANGED
+export GUI_EVT_KEYBOARD
+export GUI_EVT_TEXT_INPUT
+export GUI_EVT_MOUSE_BUTTON
+export GUI_EVT_MOUSE_MOVED
+export GUI_EVT_MOUSE_WHEEL

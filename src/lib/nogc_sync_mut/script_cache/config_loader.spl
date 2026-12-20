@@ -1,0 +1,91 @@
+# Host loader for background script compilation & packed library cache config.
+#
+# Precedence (lowest to highest):
+#   default < repo config/script_compile.sdn < user ~/.config/simple/script_compile.sdn
+#   < env (SIMPLE_SCRIPT_FORMAT, SIMPLE_SCRIPT_BG_COMPILE, SIMPLE_SCRIPT_PACK_LIBS)
+#   < CLI (--script-format=..., --no-script-bg-compile, --script-bg-compile, --script-pack-libs=...)
+#
+# Uses std.io_runtime facades only (no raw rt_* calls).
+
+use std.io_runtime.{
+    env_get_nullable,
+    file_exists,
+    file_read_result,
+    host_os,
+    platform_name
+}
+use std.common.script_host.script_compile_config.{
+    ScriptCompileConfig,
+    ScriptCompileTargetKind,
+    script_compile_config_default,
+    script_compile_config_apply_sdn,
+    script_compile_apply_env_and_args,
+    script_compile_resolve_format,
+    script_compile_dynlib_ext
+}
+
+fn _env_text(name: text) -> text:
+    env_get_nullable(name) ?? ""
+
+@allow(primitive_api) # reason: path text string for config file discovery matching ScriptCompileConfig.cache_dir
+pub fn script_compile_config_user_path() -> text:
+    """Return `~/.config/simple/script_compile.sdn`, or empty text when HOME/USERPROFILE is unset."""
+    var home_dir = _env_text("HOME")
+    if home_dir == "":
+        home_dir = _env_text("USERPROFILE")
+    if home_dir == "":
+        return ""
+    home_dir + "/.config/simple/script_compile.sdn"
+
+fn _apply_config_file(cfg: ScriptCompileConfig, path: text, source_label: text) -> Result<ScriptCompileConfig, text>:
+    if path == "" or not file_exists(path):
+        return Ok(cfg)
+    val content = match file_read_result(path):
+        case Ok(text_body): text_body
+        case Err(err): return Err("failed to read script_compile config '{path}': {err}")
+    script_compile_config_apply_sdn(base: cfg, content: content, source_label: source_label)
+
+@allow(unnamed_duplicate_typed_args) # reason: positional (repo_config_path, user_config_path) follows path-pair loader convention
+pub fn script_compile_config_load_from_paths(
+    repo_config_path: text,
+    user_config_path: text,
+    cli_args: [text]
+) -> Result<ScriptCompileConfig, text>:
+    """Load script compile config from explicit repo/user SDN paths, env vars, and CLI args."""
+    var cfg = script_compile_config_default()
+    cfg = match _apply_config_file(cfg: cfg, path: repo_config_path, source_label: "repo_config"):
+        case Ok(next_cfg): next_cfg
+        case Err(err): return Err(err)
+    cfg = match _apply_config_file(cfg: cfg, path: user_config_path, source_label: "user_config"):
+        case Ok(next_cfg): next_cfg
+        case Err(err): return Err(err)
+
+    val env_fmt = _env_text("SIMPLE_SCRIPT_FORMAT")
+    val env_bg = _env_text("SIMPLE_SCRIPT_BG_COMPILE")
+    val env_pack = _env_text("SIMPLE_SCRIPT_PACK_LIBS")
+    script_compile_apply_env_and_args(cfg, env_fmt, env_bg, env_pack, cli_args)
+
+@allow(primitive_api) # reason: repo_root text mirrors script_compile_config_load_from_paths contract
+pub fn script_compile_config_load_with_repo_root(repo_root: text, cli_args: [text]) -> Result<ScriptCompileConfig, text>:
+    """Load config from `<repo_root>/config/script_compile.sdn` and `~/.config/simple/script_compile.sdn`."""
+    val repo_path = if repo_root == "":
+        "config/script_compile.sdn"
+    else:
+        repo_root + "/config/script_compile.sdn"
+    script_compile_config_load_from_paths(repo_config_path: repo_path, user_config_path: script_compile_config_user_path(), cli_args: cli_args)
+
+pub fn script_compile_config_load(cli_args: [text]) -> Result<ScriptCompileConfig, text>:
+    """Load config using repo `config/script_compile.sdn`, user override, env, and CLI args."""
+    script_compile_config_load_with_repo_root("", cli_args)
+
+@allow(primitive_api) # reason: resolved format token ("auto"|"smf"|"dynlib"|"jir_smf") returned by script_compile_resolve_format
+pub fn script_compile_config_resolve_host(cfg: ScriptCompileConfig, kind: ScriptCompileTargetKind) -> text:
+    """Resolve artifact format for the current host OS and SimpleOS platform state."""
+    val current_os = host_os()
+    val is_simpleos = platform_name() == "simpleos"
+    script_compile_resolve_format(cfg, kind, current_os, is_simpleos)
+
+@allow(primitive_api) # reason: shared library file extension token (".so"|".dylib"|".dll") returned by script_compile_dynlib_ext
+pub fn script_compile_config_host_dynlib_ext() -> text:
+    """Return the shared library extension for the current host OS."""
+    script_compile_dynlib_ext(host_os())

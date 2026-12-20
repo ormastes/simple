@@ -1,0 +1,114 @@
+# @req REQ-SSPEC-APP
+# R27 default-on (todo 1132): the launcher proves, in a throwaway CHILD of the same binary, that
+# the interpreter dispatches the socket-lane externs before it asks an owner to listen. The
+# verdict is cached per interpreter identity (path|size|mtime). A deployed seed without the
+# externs falls back to file IPC without aborting the caller; SIMPLE_DEBUG_BROKER_LANE=file opts
+# out. Every broker request call path goes through transport.spl's lane-aware calls.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, file_write, file_exists, read_file_text, dir_remove_all, mkdir_p, dir_list_or_empty, is_dir}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.debug_broker.lane.{IpcLaneV1, IpcLaneProbeV1, ipc_lane_word, ipc_lane_file, ipc_lane_exe_identity, ipc_lane_probe_verdict, ipc_lane_cap_lookup, ipc_lane_cap_put, ipc_lane_capability_for, ipc_lane_launch_flags, ipc_lane_probe_script_for, ipc_lane_owner_probe_for}
+
+val ROOT: text = "build/tmp/broker_lane_default_spec"
+val PROBE: text = "src/app/cli_debug/debug_lane_probe_main_v1.spl"
+
+fn sock() -> IpcLaneProbeV1:
+    IpcLaneProbeV1(lane: IpcLaneV1.Socket, reason: "capable", endpoint: "")
+
+describe "probe verdict":
+    it "is ok only for the sentinel as the last line and exit 0":
+        expect(ipc_lane_probe_verdict("noise\nlane-probe ok\n", 0)).to_equal("ok")
+        expect(ipc_lane_probe_verdict("lane-probe ok", 1)).to_equal("no")
+        expect(ipc_lane_probe_verdict("lane-probe ok\nlater", 0)).to_equal("no")
+        expect(ipc_lane_probe_verdict("", 0)).to_equal("no")
+        expect(ipc_lane_probe_verdict("", 1)).to_equal("no")
+
+    it "a timeout or kill is unknown (never cached as a refusal)":
+        expect(ipc_lane_probe_verdict("", -1)).to_equal("unknown")
+        expect(ipc_lane_probe_verdict("", 124)).to_equal("unknown")
+        expect(ipc_lane_probe_verdict("", 137)).to_equal("unknown")
+
+describe "capability cache":
+    it "looks up by exact identity and replaces a stale row":
+        var c = ""
+        expect(ipc_lane_cap_lookup(c, "A|1|2")).to_equal("")
+        c = ipc_lane_cap_put(c, "A|1|2", "no")
+        c = ipc_lane_cap_put(c, "B|1|2", "ok")
+        expect(ipc_lane_cap_lookup(c, "A|1|2")).to_equal("no")
+        expect(ipc_lane_cap_lookup(c, "B|1|2")).to_equal("ok")
+        expect(ipc_lane_cap_lookup(c, "A|1|3")).to_equal("")
+        c = ipc_lane_cap_put(c, "A|1|2", "ok")
+        expect(ipc_lane_cap_lookup(c, "A|1|2")).to_equal("ok")
+
+    it "the identity names size and mtime, and is empty for a missing binary":
+        val exe = self_exe_path() ?? ""
+        expect(ipc_lane_exe_identity(exe).split("|").len()).to_equal(3)
+        expect(ipc_lane_exe_identity("{ROOT}/no-such-binary")).to_equal("")
+
+    it "a cached ok row is a capable interpreter without running the probe":
+        dir_remove_all("{ROOT}/cached")
+        mkdir_p("{ROOT}/cached")
+        val exe = self_exe_path() ?? ""
+        file_write("{ROOT}/cached/lane_capability", ipc_lane_cap_put("", ipc_lane_exe_identity(exe), "ok"))
+        # A missing probe script proves the probe did not run.
+        val p = ipc_lane_capability_for("{ROOT}/cached", exe, "{ROOT}/no-probe.spl")
+        expect(ipc_lane_word(p.lane)).to_equal("socket")
+
+describe "launcher lane flags":
+    it "default is socket when capable, file when not; SIMPLE_DEBUG_BROKER_LANE=file opts out":
+        expect(ipc_lane_launch_flags("", sock())).to_equal(["--lane=socket"])
+        expect(ipc_lane_launch_flags("socket", sock())).to_equal(["--lane=socket"])
+        expect(ipc_lane_launch_flags("file", sock()).len()).to_equal(0)
+        expect(ipc_lane_launch_flags("", ipc_lane_file("incapable")).len()).to_equal(0)
+
+    it "the probe script is the owner script's sibling":
+        expect(ipc_lane_probe_script_for("/s/src/app/cli_debug/debug_owner_main_v1.spl")).to_equal("/s/src/app/cli_debug/debug_lane_probe_main_v1.spl")
+
+    it "an owner told --lane=socket downgrades to file when its interpreter is cached incapable":
+        dir_remove_all("{ROOT}/owner")
+        mkdir_p("{ROOT}/owner")
+        val exe = self_exe_path() ?? ""
+        file_write("{ROOT}/owner/lane_capability", ipc_lane_cap_put("", ipc_lane_exe_identity(exe), "no"))
+        expect(ipc_lane_word(ipc_lane_owner_probe_for("{ROOT}/owner", "socket").lane)).to_equal("file")
+        expect(ipc_lane_word(ipc_lane_owner_probe_for("{ROOT}/owner", "file").lane)).to_equal("file")
+
+describe "real child probe on this interpreter":
+    it "returns a verdict without aborting this process and caches it":
+        dir_remove_all("{ROOT}/real")
+        mkdir_p("{ROOT}/real")
+        val exe = self_exe_path() ?? ""
+        val p = ipc_lane_capability_for("{ROOT}/real", exe, PROBE)
+        # This line running at all proves the caller survived an incapable interpreter.
+        expect(p.reason == "").to_equal(false)
+        val cached = ipc_lane_cap_lookup(read_file_text("{ROOT}/real/lane_capability"), ipc_lane_exe_identity(exe))
+        expect(cached == "ok" or cached == "no").to_equal(true)
+        expect(ipc_lane_word(p.lane)).to_equal(if cached == "ok": "socket" else: "file")
+
+    it "a missing probe script is file IPC":
+        dir_remove_all("{ROOT}/miss")
+        mkdir_p("{ROOT}/miss")
+        val p = ipc_lane_capability_for("{ROOT}/miss", self_exe_path() ?? "", "{ROOT}/absent.spl")
+        expect(ipc_lane_word(p.lane)).to_equal("file")
+
+fn spl_files(dir: text) -> [text]:
+    var out: [text] = []
+    for name in dir_list_or_empty(dir):
+        val p = "{dir}/{name}"
+        if is_dir(p):
+            for q in spl_files(p):
+                out.push(q)
+        elif name.ends_with(".spl"):
+            out.push(p)
+    out
+
+describe "every broker request goes through the lane-aware transport":
+    it "no client file sends on the file spool directly":
+        var offenders: [text] = []
+        for dir in ["src/app/debug_broker", "src/app/cli_debug", "src/app/dap", "examples/10_tooling/trace32_tools/t32_cli"]:
+            for f in spl_files(dir):
+                if f.ends_with("debug_broker/transport.spl"):
+                    continue
+                val t = read_file_text(f)
+                if t.contains("daemon_submit") or t.contains("daemon_poll_result"):
+                    offenders.push(f)
+        expect(offenders.len()).to_equal(0)

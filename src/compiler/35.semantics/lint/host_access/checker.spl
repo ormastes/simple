@@ -1,0 +1,520 @@
+# Semantic Host-Access Checker (SoSIX and HAL)
+#
+# Resolves @host_access("<id>") tags, aliases/re-exports, extern declarations,
+# inline asm/syscalls, public raw-handle leaks, and pure local functions against
+# compiler.common.host_access.policy.
+# Architecture: doc/04_architecture/runtime/rt_api/host_access_sosix_hal.md
+
+use compiler.common.host_access.policy.{
+    HostAccessPolicy, HostAccessRequest, HostAccessDecision,
+    classify_native_origin, evaluate_host_access_grant,
+    host_access_site_fingerprint, default_host_access_policy,
+    is_forbidden_public_raw_type
+}
+use compiler.semantics.lint.lint_string_utils.{is_ident_char}
+use compiler.semantics.lint.raw_rt_access.{raw_rt_lexical_code_lines}
+
+# reason: lint finding DTO carries source line/column and safe_autofix flag
+@allow(primitive_api)
+pub struct HostAccessFinding:
+    code: text
+    severity: text
+    caller_module: text
+    caller_fn: text
+    symbol: text
+    resolved_target: text
+    origin_kind: text
+    execution_domain: text
+    target: text
+    phase: text
+    dependency_path: text
+    policy_decision: text
+    grant_id: text
+    replacement: text
+    import_module: text
+    safe_autofix: bool
+    fingerprint: text
+    message: text
+    note: text
+    line_num: i64
+    column: i64
+
+pub fn format_host_access_finding(f: HostAccessFinding) -> text:
+    var fix_part = ""
+    if f.replacement != "":
+        val auto_tag = if f.safe_autofix: "safe-autofix" else: "review-required"
+        fix_part = " | replacement: {f.import_module}.{f.replacement} ({auto_tag})"
+    "[{f.code}] {f.severity}: {f.message} | path: {f.dependency_path} | target: {f.target} | decision: {f.policy_decision}{fix_part} — {f.note}"
+
+fn _hac_list_contains(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+fn _hac_extract_ident_after(s: text, start: i64) -> text:
+    var out = ""
+    var i = start
+    val blen = s.byte_len()
+    while i < blen:
+        val ch = s.substring(i, i + 1)
+        if is_ident_char(ch):
+            out = out + ch
+        else:
+            break
+        i = i + 1
+    out
+
+fn _hac_extract_fn_name(trimmed: text) -> text:
+    var rest = trimmed
+    if rest.starts_with("pub "):
+        rest = rest.substring(4, rest.byte_len()).trim()
+    if rest.starts_with("static "):
+        rest = rest.substring(7, rest.byte_len()).trim()
+    if rest.starts_with("async "):
+        rest = rest.substring(6, rest.byte_len()).trim()
+    if rest.starts_with("fn "):
+        return _hac_extract_ident_after(rest, 3)
+    if rest.starts_with("me "):
+        return _hac_extract_ident_after(rest, 3)
+    ""
+
+fn _hac_extract_extern_fn_name(trimmed: text) -> text:
+    var rest = trimmed
+    if rest.starts_with("pub "):
+        rest = rest.substring(4, rest.byte_len()).trim()
+    if not rest.starts_with("extern fn "):
+        return ""
+    _hac_extract_ident_after(rest.substring(10, rest.byte_len()).trim(), 0)
+
+fn _hac_extract_host_access_tag(raw_line: text) -> text:
+    val trimmed = raw_line.trim()
+    if not trimmed.starts_with("@host_access("):
+        return ""
+    val q1 = trimmed.index_of("\"", 13)
+    if q1 < 0:
+        return ""
+    val q2 = trimmed.index_of("\"", q1 + 1)
+    if q2 <= q1:
+        return ""
+    trimmed.substring(q1 + 1, q2)
+
+struct _HacAliasBinding:
+    alias_name: text
+    resolved_symbol: text
+    line_num: i64
+    column: i64
+
+fn _hac_parse_import_item(raw_item: text, line_num: i64, code_line: text) -> _HacAliasBinding?:
+    var item = raw_item.trim()
+    if item == "" or item == "*":
+        return None
+    val as_pos = item.find(" as ")
+    var orig = item
+    var alias = item
+    if as_pos > 0:
+        orig = item.substring(0, as_pos).trim()
+        alias = item.substring(as_pos + 4, item.byte_len()).trim()
+    val dot_pos = orig.last_index_of(".")
+    if dot_pos >= 0:
+        orig = orig.substring(dot_pos + 1, orig.byte_len()).trim()
+        if as_pos < 0:
+            alias = orig
+    if orig == "" or alias == "":
+        return None
+    val col = code_line.find(orig) + 1
+    Some(_HacAliasBinding(alias_name: alias, resolved_symbol: orig, line_num: line_num, column: col))
+
+fn _hac_extract_import_bindings(code_line: text, line_num: i64, in_group: bool) -> [_HacAliasBinding]:
+    var out: [_HacAliasBinding] = []
+    var t = code_line.trim()
+    if not in_group and not t.starts_with("use ") and not t.starts_with("export use "):
+        return out
+    if t.starts_with("export use "):
+        t = t.substring(11, t.byte_len()).trim()
+    elif t.starts_with("use "):
+        t = t.substring(4, t.byte_len()).trim()
+    # Handle `{a, b as c}` or `(a, b as c)` selective imports
+    val b_open = t.find("{")
+    val b_close = t.find("}")
+    val p_open = t.find("(")
+    val p_close = t.find(")")
+    var body = ""
+    if b_open >= 0 and b_close > b_open:
+        body = t.substring(b_open + 1, b_close)
+    elif b_open >= 0:
+        body = t.substring(b_open + 1, t.byte_len())
+    elif p_open >= 0 and p_close > p_open:
+        body = t.substring(p_open + 1, p_close)
+    elif p_open >= 0:
+        body = t.substring(p_open + 1, t.byte_len())
+    elif in_group:
+        if t.ends_with("}") or t.ends_with(")"):
+            body = t.substring(0, t.byte_len() - 1)
+        else:
+            body = t
+    else:
+        body = t
+
+    for raw_part in body.split(","):
+        val maybe_b = _hac_parse_import_item(raw_part, line_num, code_line)
+        match maybe_b:
+            case Some(b):
+                out.push(b)
+            case None:
+                pass
+    out
+
+fn _hac_lookup_alias(aliases: [_HacAliasBinding], name: text) -> text:
+    for a in aliases:
+        if a.alias_name == name:
+            return a.resolved_symbol
+    ""
+
+fn _hac_call_identifiers(code_line: text) -> [text]:
+    """Extract identifier tokens immediately followed by `(` (ignoring declarations)."""
+    var names: [text] = []
+    var i = 0
+    val blen = code_line.byte_len()
+    while i < blen:
+        val ch = code_line.substring(i, i + 1)
+        val prev_ok = i == 0 or not is_ident_char(code_line.substring(i - 1, i))
+        if prev_ok and is_ident_char(ch):
+            var j = i + 1
+            while j < blen and is_ident_char(code_line.substring(j, j + 1)):
+                j = j + 1
+            var k = j
+            while k < blen and (code_line.substring(k, k + 1) == " " or code_line.substring(k, k + 1) == "\t"):
+                k = k + 1
+            if k < blen and code_line.substring(k, k + 1) == "(":
+                val ident = code_line.substring(i, j)
+                if ident != "if" and ident != "while" and ident != "for" and
+                   ident != "match" and ident != "return" and ident != "not" and
+                   ident != "and" and ident != "or" and ident != "await" and
+                   not _hac_list_contains(names, ident):
+                    names.push(ident)
+            i = j
+        else:
+            i = i + 1
+    names
+
+fn _hac_find_tag_binding_line(raw_lines: [text], idx: i64) -> text:
+    """Return tag id from raw lines (since lexical pass blanks strings)."""
+    if idx < 0 or idx >= raw_lines.len():
+        return ""
+    _hac_extract_host_access_tag(raw_lines[idx])
+
+fn _hac_severity_for_decision(decision: HostAccessDecision) -> text:
+    if decision.status == "Unresolved":
+        return "WARNING"
+    "ERROR"
+
+fn _hac_make_finding(
+    decision: HostAccessDecision, file_path: text, caller_fn: text,
+    symbol: text, resolved_target: text, origin_kind: text,
+    execution_domain: text, target: text, phase: text,
+    dep_path: text, anchor: text, line_num: i64, col: i64
+) -> HostAccessFinding:
+    HostAccessFinding(
+        code: decision.rule_id,
+        severity: _hac_severity_for_decision(decision),
+        caller_module: file_path,
+        caller_fn: caller_fn,
+        symbol: symbol,
+        resolved_target: resolved_target,
+        origin_kind: origin_kind,
+        execution_domain: execution_domain,
+        target: target,
+        phase: phase,
+        dependency_path: dep_path,
+        policy_decision: decision.status,
+        grant_id: decision.grant_id,
+        replacement: decision.replacement,
+        import_module: decision.import_module,
+        safe_autofix: decision.safe_autofix,
+        fingerprint: host_access_site_fingerprint(file_path, resolved_target, origin_kind, anchor),
+        message: decision.reason,
+        note: decision.note,
+        line_num: line_num,
+        column: col
+    )
+
+pub fn check_host_access(
+    source: text,
+    file_path: text,
+    policy: HostAccessPolicy,
+    execution_domain: text,
+    target: text,
+    phase: text,
+    entry: text,
+    today_iso: text
+) -> [HostAccessFinding]:
+    """Run semantic host/HAL access policy checks over one source module."""
+    var findings: [HostAccessFinding] = []
+    val raw_lines = source.split("\n")
+    val code_lines = raw_rt_lexical_code_lines(source)
+
+    # Pass 1: collect local pure Simple fn names, extern fn decls, and import aliases.
+    var local_fns: [text] = []
+    var extern_fns: [text] = []
+    var aliases: [_HacAliasBinding] = []
+    var in_import_group = false
+    var file_header_tag = ""
+
+    var i = 0
+    while i < code_lines.len():
+        val raw_line = if i < raw_lines.len(): raw_lines[i] else: ""
+        val code_line = code_lines[i]
+        val t = code_line.trim()
+        val tag = _hac_extract_host_access_tag(raw_line)
+        if tag != "" and i < 15 and file_header_tag == "":
+            # Check if next non-empty line is another declaration or module code
+            var is_decl_attr = false
+            if i + 1 < code_lines.len():
+                val nxt = code_lines[i + 1].trim()
+                if nxt.starts_with("extern fn ") or nxt.starts_with("fn ") or
+                   nxt.starts_with("pub fn ") or nxt.starts_with("@"):
+                    is_decl_attr = true
+            if not is_decl_attr:
+                file_header_tag = tag
+
+        val ext_name = _hac_extract_extern_fn_name(t)
+        if ext_name != "":
+            if not _hac_list_contains(extern_fns, ext_name):
+                extern_fns.push(ext_name)
+        else:
+            val fn_name = _hac_extract_fn_name(t)
+            if fn_name != "" and not _hac_list_contains(local_fns, fn_name):
+                local_fns.push(fn_name)
+
+        val starts_use = t.starts_with("use ") or t.starts_with("export use ")
+        if starts_use or in_import_group:
+            if starts_use and (t.contains("{") and not t.contains("}")):
+                in_import_group = true
+            elif starts_use and (t.contains("(") and not t.contains(")")):
+                in_import_group = true
+            val parsed_aliases = _hac_extract_import_bindings(code_line, i + 1, in_import_group)
+            for b in parsed_aliases:
+                aliases.push(b)
+            if in_import_group and (t.contains("}") or t.contains(")")):
+                in_import_group = false
+        i = i + 1
+
+    # Pass 2: evaluate tags, externs, imports, calls, inline asm, and raw public types.
+    var pending_tag = ""
+    var current_fn = "<module>"
+    var current_fn_tag = ""
+    var seen_import_group = false
+    var idx = 0
+    while idx < code_lines.len():
+        val line_num = idx + 1
+        val raw_line = if idx < raw_lines.len(): raw_lines[idx] else: ""
+        val code_line = code_lines[idx]
+        val t = code_line.trim()
+
+        val tag_here = _hac_extract_host_access_tag(raw_line)
+        if tag_here != "":
+            pending_tag = tag_here
+            idx = idx + 1
+            continue
+
+        val active_tag = if pending_tag != "": pending_tag elif current_fn_tag != "": current_fn_tag else: file_header_tag
+
+        # Check public API raw-handle leaks (HOST-ACCESS-008)
+        if t.starts_with("pub fn ") or t.starts_with("pub struct ") or
+           t.starts_with("pub class ") or t.starts_with("pub type "):
+            for ft in policy.forbidden_public_types:
+                if t.contains(ft.type_name):
+                    val col = code_line.find(ft.type_name) + 1
+                    findings.push(HostAccessFinding(
+                        code: "HOST-ACCESS-008",
+                        severity: "ERROR",
+                        caller_module: file_path,
+                        caller_fn: current_fn,
+                        symbol: ft.type_name,
+                        resolved_target: ft.type_name,
+                        origin_kind: "public_raw_handle",
+                        execution_domain: execution_domain,
+                        target: target,
+                        phase: phase,
+                        dependency_path: "{file_path} -> {ft.type_name}",
+                        policy_decision: "Denied",
+                        grant_id: "",
+                        replacement: ft.replacement,
+                        import_module: "std.common.contracts.sosix",
+                        safe_autofix: false,
+                        fingerprint: host_access_site_fingerprint(file_path, ft.type_name, "public_raw_handle", "line:{line_num}"),
+                        message: "public portable API exposes forbidden raw handle type `{ft.type_name}`",
+                        note: ft.note,
+                        line_num: line_num,
+                        column: col
+                    ))
+
+        # Track current function name and validate @host_access tags placed on fn decls
+        val decl_fn = _hac_extract_fn_name(t)
+        if decl_fn != "":
+            current_fn = decl_fn
+            current_fn_tag = pending_tag
+            if pending_tag != "":
+                val tag_req = HostAccessRequest(
+                    module_binding: file_path,
+                    symbol: decl_fn,
+                    origin_kind: "tagged_decl",
+                    execution_domain: execution_domain,
+                    target: target,
+                    phase: phase,
+                    entry: if entry != "": entry else: decl_fn,
+                    declared_tag_id: pending_tag,
+                    today_iso: today_iso
+                )
+                val tag_dec = evaluate_host_access_grant(policy, tag_req)
+                if tag_dec.status != "Approved" and (
+                    tag_dec.rule_id == "HOST-ACCESS-004" or
+                    tag_dec.rule_id == "HOST-ACCESS-005" or
+                    tag_dec.rule_id == "HOST-ACCESS-006" or
+                    tag_dec.rule_id == "HOST-ACCESS-007"
+                ):
+                    findings.push(_hac_make_finding(
+                        tag_dec, file_path, decl_fn, decl_fn, pending_tag,
+                        "tagged_decl", execution_domain, target, phase,
+                        "{file_path}.{decl_fn} (@host_access \"{pending_tag}\")",
+                        "tag:{pending_tag}", line_num, 1
+                    ))
+                pending_tag = ""
+            idx = idx + 1
+            continue
+
+        # Check extern fn declarations
+        val ext_name = _hac_extract_extern_fn_name(t)
+        if ext_name != "":
+            val origin = classify_native_origin(ext_name, true, false, false)
+            val eff_entry = if entry != "": entry else: current_fn
+            val req = HostAccessRequest(
+                module_binding: file_path,
+                symbol: ext_name,
+                origin_kind: origin,
+                execution_domain: execution_domain,
+                target: target,
+                phase: phase,
+                entry: eff_entry,
+                declared_tag_id: active_tag,
+                today_iso: today_iso
+            )
+            val dec = evaluate_host_access_grant(policy, req)
+            if dec.status != "Approved":
+                findings.push(_hac_make_finding(
+                    dec, file_path, current_fn, ext_name, ext_name,
+                    origin, execution_domain, target, phase,
+                    "{file_path} -> extern fn {ext_name} [{origin}]",
+                    "extern:{ext_name}", line_num, code_line.find(ext_name) + 1
+                ))
+            pending_tag = ""
+            idx = idx + 1
+            continue
+
+        if t != "" and not t.starts_with("@"):
+            pending_tag = ""
+
+        # Check direct/aliased imports of raw intrinsics or HAL primitives
+        val starts_use = t.starts_with("use ") or t.starts_with("export use ")
+        if starts_use or seen_import_group:
+            if starts_use and ((t.contains("{") and not t.contains("}")) or (t.contains("(") and not t.contains(")"))):
+                seen_import_group = true
+            val imported = _hac_extract_import_bindings(code_line, line_num, seen_import_group)
+            for b in imported:
+                val origin = classify_native_origin(b.resolved_symbol, false, false, false)
+                if origin != "pure_simple" and origin != "pure_foreign_math":
+                    val req = HostAccessRequest(
+                        module_binding: file_path,
+                        symbol: b.resolved_symbol,
+                        origin_kind: origin,
+                        execution_domain: execution_domain,
+                        target: target,
+                        phase: phase,
+                        entry: entry,
+                        declared_tag_id: active_tag,
+                        today_iso: today_iso
+                    )
+                    val dec = evaluate_host_access_grant(policy, req)
+                    if dec.status != "Approved":
+                        val alias_note = if b.alias_name != b.resolved_symbol: " as {b.alias_name}" else: ""
+                        findings.push(_hac_make_finding(
+                            dec, file_path, "<import>", b.alias_name, b.resolved_symbol,
+                            origin, execution_domain, target, phase,
+                            "{file_path} -> import {b.resolved_symbol}{alias_note} [{origin}]",
+                            "import:{b.resolved_symbol}", line_num, b.column
+                        ))
+            if seen_import_group and (t.contains("}") or t.contains(")")):
+                seen_import_group = false
+            idx = idx + 1
+            continue
+
+        # Check inline asm! / asm( / syscall_raw sites
+        if t.contains("asm!(") or t.contains("asm("):
+            val req = HostAccessRequest(
+                module_binding: file_path,
+                symbol: "syscall_raw",
+                origin_kind: "hal_asm_syscall",
+                execution_domain: execution_domain,
+                target: target,
+                phase: phase,
+                entry: if entry != "": entry else: current_fn,
+                declared_tag_id: active_tag,
+                today_iso: today_iso
+            )
+            val dec = evaluate_host_access_grant(policy, req)
+            if dec.status != "Approved":
+                val col = code_line.find("asm") + 1
+                findings.push(_hac_make_finding(
+                    dec, file_path, current_fn, "asm", "syscall_raw",
+                    "hal_asm_syscall", execution_domain, target, phase,
+                    "{file_path}.{current_fn} -> asm [hal_asm_syscall]",
+                    "asm:{current_fn}", line_num, col
+                ))
+
+        # Check call sites (including aliased imports and locally declared externs)
+        val calls = _hac_call_identifiers(code_line)
+        for call_name in calls:
+            val is_local = _hac_list_contains(local_fns, call_name)
+            val is_ext = _hac_list_contains(extern_fns, call_name)
+            val aliased_sym = _hac_lookup_alias(aliases, call_name)
+            val resolved = if aliased_sym != "": aliased_sym else: call_name
+            val origin = classify_native_origin(resolved, is_ext, false, is_local and aliased_sym == "")
+            if origin != "pure_simple" and origin != "pure_foreign_math":
+                val eff_entry = if entry != "": entry else: current_fn
+                val req = HostAccessRequest(
+                    module_binding: file_path,
+                    symbol: resolved,
+                    origin_kind: origin,
+                    execution_domain: execution_domain,
+                    target: target,
+                    phase: phase,
+                    entry: eff_entry,
+                    declared_tag_id: active_tag,
+                    today_iso: today_iso
+                )
+                val dec = evaluate_host_access_grant(policy, req)
+                if dec.status != "Approved":
+                    val dep = if aliased_sym != "": "{file_path}.{current_fn} -> {call_name} (alias) -> {resolved} [{origin}]" else: "{file_path}.{current_fn} -> {resolved} [{origin}]"
+                    findings.push(_hac_make_finding(
+                        dec, file_path, current_fn, call_name, resolved,
+                        origin, execution_domain, target, phase,
+                        dep, "call:{current_fn}->{resolved}", line_num, code_line.find(call_name) + 1
+                    ))
+
+        idx = idx + 1
+
+    findings
+
+pub fn check_host_access_default(source: text, file_path: text) -> [HostAccessFinding]:
+    """Convenience entry point using the precompiled default policy and runtime defaults."""
+    check_host_access(
+        source,
+        file_path,
+        default_host_access_policy(),
+        "target_runtime",
+        "x86_64-linux-gnu",
+        "runtime",
+        "",
+        ""
+    )

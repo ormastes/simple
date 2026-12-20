@@ -1,0 +1,97 @@
+# Directory Operations - Pure Simple I/O
+# Extracted from mod.spl for modularity
+
+# Extern fn declarations (runtime resolves at file level)
+
+@unsafe(reason: "raw directory-create ABI; false is the explicit provider failure status", capabilities: [ffi])
+extern fn rt_dir_create(path: text, recursive: bool) -> bool
+@unsafe(reason: "raw directory-remove ABI; false is the explicit provider failure status", capabilities: [ffi])
+extern fn rt_dir_remove(path: text, recursive: bool) -> bool
+@unsafe(reason: "raw recursive directory-remove ABI; false is the explicit provider failure status", capabilities: [ffi])
+extern fn rt_dir_remove_all(path: text) -> bool
+@unsafe(reason: "legacy directory-walk ABI cannot distinguish an empty directory from provider failure", capabilities: [ffi])
+extern fn rt_dir_walk(path: text) -> [text]
+@unsafe(reason: "raw directory-exists ABI; false is the explicit provider failure status", capabilities: [ffi])
+extern fn rt_dir_exists(path: text) -> bool
+@unsafe(reason: "raw nullable directory listing; nil conflates invalid path, absence, permission, allocation, and runtime failure", capabilities: [ffi])
+extern fn rt_dir_list(path: text) -> [text]?
+@unsafe(reason: "directory-entry no-follow ABI; false rejects non-directory or reparse entries; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_dir_is_real_no_follow(path: text) -> bool
+use std.nogc_sync_mut.fs.host_path.{host_path_native, host_path_canonical}
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _dir_create_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _dir_create_raw(path: text, recursive: bool) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_dir_create(host_path_native(path), recursive)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _dir_remove_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _dir_remove_raw(path: text, recursive: bool) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_dir_remove(host_path_native(path), recursive)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _dir_remove_all_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _dir_remove_all_raw(path: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_dir_remove_all(host_path_native(path))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _dir_walk_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _dir_walk_raw(path: text) -> [text]:
+    unsafe(capabilities: [ffi]):
+        rt_dir_walk(path)
+
+# ============================================================================
+# Directory Operations
+# ============================================================================
+
+pub fn dir_create(path: text, recursive: bool) -> bool:
+    _dir_create_raw(path, recursive)
+
+pub fn dir_create_all(path: text) -> bool:
+    dir_create(path, true)
+
+pub fn dir_walk(path: text) -> [text]:
+    # Use the same native provider as io_runtime. The seed can resolve this
+    # facade while loading io_runtime; /bin/sh silently hid every Windows
+    # test and source doctest. Paths are data, never shell command fragments.
+    # See seed_directory_discovery_shell_provider_2026_10_05.md.
+    val entries = _dir_walk_raw(host_path_native(path))
+    var paths: [text] = []
+    for entry in entries:
+        paths.push(host_path_canonical(entry))
+    paths.sort()
+    paths
+
+@unsafe(reason: "legacy native walk collapses provider failure to an empty array", capabilities: [ffi])
+pub fn dir_walk_native(path: text) -> [text]:
+    _dir_walk_raw(path)
+
+pub fn dir_remove_all(path: text) -> bool:
+    _dir_remove_all_raw(path)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in is_dir", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn is_dir(path: text) -> bool:
+    # Was `_dir_shell_bool("test -d '{path}'")` -- same unsubstituted-
+    # placeholder defect as std.io_runtime.is_dir (see
+    # doc/08_tracking/bug/is_dir_always_false_shell_dependency_2026-09-02.md);
+    # rt_dir_exists is the real, already-used-elsewhere extern.
+    unsafe(capabilities: [ffi]):
+        rt_dir_exists(host_path_native(path))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in dir_is_real_no_follow", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn dir_is_real_no_follow(path: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_dir_is_real_no_follow(host_path_native(path))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in dir_list", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn dir_list(path: text) -> [text]:
+    unsafe(capabilities: [ffi]):
+        rt_dir_list(host_path_native(path)) ?? []
+
+pub fn dir_remove(path: text, recursive: bool) -> bool:
+    if recursive:
+        return dir_remove_all(path)
+    _dir_remove_raw(path, false)

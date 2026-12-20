@@ -1,0 +1,130 @@
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{SosixOperationId, SOSIX_OPERATION_COMPLETED, SOSIX_OPERATION_PENDING}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding, ProcessingTicket, ProcessingObservation}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput, processing_prepare_cpu}
+use std.common.processing.processing_ir.{processing_ir_fill_u32}
+use std.common.processing.tile_ir.{ProcessingTileGemmIr}
+use std.gc_async_mut.gpu.tile.{matrix_f16_bits}
+use std.gc_async_mut.processing.sosix_backend.{ProcessingSosixExecutor}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_get_device, vulkan_shutdown}
+use std.gc_async_mut.processing.vulkan_ring_sosix.{ProcessingVulkanSosixOutput, ProcessingVulkanSosixScan}
+
+fn _rejected(owner: ProcessingVulkanSosixScan, ticket: ProcessingTicket) -> bool:
+    match owner.observe(ticket):
+        case Err(reason): reason == "processing-ticket-mismatch"
+        case _: false
+
+fn main() -> i64:
+    if not vulkan_init():
+        return 1
+    val device = vulkan_get_device()
+    val capability = SosixCapabilityRef(slot: 8, generation: 21)
+    val scan = processing_ir_db_filter_u32([3u32, 0u32, 2u32, 3u32, 5u32], 2u32, 3u32)
+    val cpu = ProcessingSosixExecutor.open(capability, ProcessingBackendProfile.CpuReference, 17).unwrap()
+    val plan = cpu.prepare(ProcessingCpuOperation.FilterU32(scan)).unwrap()
+    val cpu_ticket = cpu.submit(plan).unwrap()
+    val owner = ProcessingVulkanSosixScan.open(capability, 17).unwrap()
+    if not owner.prepare(device).is_ok() or vulkan_shutdown():
+        return 2
+    val ticket = match owner.submit(scan):
+        case Ok(accepted): accepted
+        case _: return 3
+    if ticket.api_id != SOSIX_ID_PROCESSING_EXECUTE or ticket.operation.slot != 17u32:
+        return 4
+    if ticket.operation.generation != cpu_ticket.operation.generation or ticket.operation.slot != cpu_ticket.operation.slot:
+        return 22
+    if ticket.binding.provider_generation == cpu_ticket.binding.provider_generation:
+        return 23
+    if not _rejected(owner, cpu_ticket) or not owner.take_result(cpu_ticket).is_err():
+        return 24
+    match cpu.observe(ticket):
+        case Err(reason):
+            if reason != "processing-ticket-mismatch":
+                return 25
+        case _: return 25
+    if not cpu.take_result(ticket).is_err():
+        return 26
+    val cpu_result = cpu.take_result(cpu_ticket).unwrap()
+    match cpu_result.output:
+        case ProcessingCpuOutput.FilterU32(rows):
+            if rows.len() != 3 or rows[0] != 0 or rows[1] != 2 or rows[2] != 3:
+                return 27
+        case _: return 27
+    if not cpu.shutdown() or vulkan_shutdown():
+        return 28
+    val wrong_binding = ProcessingBinding(session: SosixCapabilityRef(slot: 9, generation: 21),
+        provider_generation: ticket.binding.provider_generation)
+    val foreign = ProcessingTicket(binding: wrong_binding, operation: ticket.operation, api_id: ticket.api_id)
+    val wrong_api = ProcessingTicket(binding: ticket.binding, operation: ticket.operation, api_id: 1)
+    val wrong_slot = ProcessingTicket(binding: ticket.binding,
+        operation: SosixOperationId(slot: 18, generation: ticket.operation.generation), api_id: ticket.api_id)
+    if not _rejected(owner, foreign) or not _rejected(owner, wrong_api) or not _rejected(owner, wrong_slot):
+        return 5
+    if owner.slot.state != SOSIX_OPERATION_PENDING or owner.unknown or not owner.take_result(ticket).is_err():
+        return 6
+    var complete = false
+    var attempts = 0
+    while not complete and attempts < 200000:
+        val observed = match owner.observe(ticket):
+            case Ok(value): value
+            case _: return 7
+        match observed:
+            case ProcessingObservation.Terminal(result):
+                if result.completion.terminal_state != SOSIX_OPERATION_COMPLETED or result.completion.transferred != 24u64:
+                    return 8
+                complete = true
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: return 9
+        attempts = attempts + 1
+    if not complete:
+        return 10
+    val output = match owner.take_result(ticket):
+        case Ok(value): value
+        case _: return 11
+    if output.row_ids.len() != 3 or output.row_ids[0] != 0 or output.row_ids[1] != 2 or output.row_ids[2] != 3:
+        return 12
+    if output.device_uuid.len() != 32 or output.driver_uuid.len() != 32 or not _rejected(owner, ticket):
+        return 13
+    val abandoned = match owner.submit(scan):
+        case Ok(value): value
+        case _: return 14
+    if abandoned.operation.generation != ticket.operation.generation + 1u32 or not owner.shutdown():
+        return 15
+    match owner.observe(abandoned):
+        case Ok(ProcessingObservation.Unknown): pass
+        case _: return 16
+    if not owner.take_result(abandoned).is_err():
+        return 17
+    val reopened = ProcessingVulkanSosixScan.open(capability, 17).unwrap()
+    if not reopened.prepare(device).is_ok():
+        return 18
+    val fresh = match reopened.submit(scan):
+        case Ok(value): value
+        case _: return 19
+    if fresh.operation.generation != ticket.operation.generation or not _rejected(reopened, ticket):
+        return 20
+    if not reopened.shutdown():
+        return 21
+    val strict = ProcessingVulkanSosixScan.open(capability, 17, true).unwrap()
+    val host_plan = processing_prepare_cpu(strict.binding, ProcessingCpuOperation.Legacy(processing_ir_fill_u32(3, 9u32))).unwrap()
+    if strict.submit_host_legacy(host_plan).unwrap_err() != "processing-vulkan-strict-operation-unsupported":
+        return 22
+    val empty = strict.submit_empty_scan().unwrap()
+    if empty.operation.generation != fresh.operation.generation or strict.take_result(empty).is_err():
+        return 23
+    val no_tile = ProcessingTileGemmIr(left: matrix_f16_bits([], 0, 0), right: matrix_f16_bits([], 0, 2),
+        tile_rows: 2, tile_cols: 2, inner_step: 2, relu: false)
+    val tile_ticket = strict.submit_tile(no_tile).unwrap()
+    if strict.take_result(tile_ticket).unwrap_err() != "vulkan-sosix-scan-result-unavailable":
+        return 24
+    match strict.take_output(tile_ticket):
+        case Ok(ProcessingVulkanSosixOutput.TileNoWork(result)):
+            if result.rows != 0 or result.cols != 2 or result.values.len() != 0: return 25
+        case _: return 26
+    if not strict.shutdown() or not vulkan_shutdown():
+        return 27
+    print "vulkan-sosix-scan verified independent CPU/Vulkan owner epochs, row IDs [0, 2, 3], 24 bytes, foreign tickets, unknown after quiescence and clean reopen"
+    0

@@ -1,0 +1,217 @@
+# @cover src/app/ui.android_vulkan/backend.spl 80%
+# @cover src/app/ui.android_vulkan/native_bridge.spl 80%
+# @cover src/app/ui/backend_factory.spl 80%
+# @tag: integration, ui, android, vulkan
+
+"""
+# Android Pure-Simple Vulkan Host Integration Specification
+
+Verifies `AndroidVulkanBackend` (`RenderBackend` + `ScreenHost`), `backend_factory`
+selection (`"android_vulkan"`), `AndroidNativeBridge` NativeActivity/GameActivity
+event translation, `DrawIrV3Scene` presentation, Android Vulkan loader path
+additions (`vk_compute.vk_loader_name("android")`, `vulkan_icd_sffi`), and
+honest `AndroidSurfaceProvenance` reporting on Linux hosts.
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use common.ui.android.{
+    ANDROID_EXTERNAL_SURFACE_KIND,
+    VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+    AndroidDisplayMetrics,
+    AndroidGestureKind,
+    AndroidImeEvent,
+    AndroidLifecycleEvent,
+    AndroidLifecycleState,
+    AndroidMotionAction,
+    AndroidSurfaceProvenance,
+    AndroidSurfaceRotation,
+    AndroidWindowInsets,
+    android_provenance_label,
+    android_surface_descriptor_new,
+    android_touch_point_new
+}
+use common.ui.capability.{Capability, has_capability}
+use common.ui.draw_ir_v3.{
+    DRAW_IR_V3_FLAG_NONE,
+    DRAW_IR_V3_KIND_RECT,
+    DRAW_IR_V3_NO_ID,
+    DrawIrV3Scene,
+    draw_ir_v3_command,
+    draw_ir_v3_empty_scene,
+    draw_ir_v3_geometry_append,
+    draw_ir_v3_paint_append,
+    draw_ir_v3_scene_push_command
+}
+use common.ui.host_input_event.{HostInputEvent, host_pointer_down}
+use common.ui.widget.{UIEvent, UIState, UITree}
+use common.ui.builder.{panel, label, button}
+use app.ui.backend_factory.{create_backend}
+use app.ui.android_vulkan.backend.{AndroidVulkanBackend}
+use app.ui.android_vulkan.native_bridge.{
+    AndroidNativeBridge,
+    AndroidNativeEvent,
+    AndroidScriptedHostHarness,
+    android_script_parse
+}
+use std.gc_async_mut.gpu.vulkan.vk_compute.{vk_loader_name}
+use std.nogc_async_mut.gpu.vulkan_icd_sffi.{vk_icd_probe_leaf}
+
+fn make_test_ui_state() -> UIState:
+    val root = panel("host-root", "Android Host Spec", [
+        label("host-lbl", "Vulkan Integration"),
+        button("host-btn", "Tap Me", "tap_action")
+    ])
+    val tree = UITree.new(root).with_theme("glass_dark")
+    UIState.new(tree)
+
+fn make_v3_rect_scene() -> DrawIrV3Scene:
+    var scene = draw_ir_v3_empty_scene(1u32, 1u32)
+    scene.geometry = draw_ir_v3_geometry_append(scene.geometry, 0, 0, 160, 120, 0)
+    scene.geometry = draw_ir_v3_geometry_append(scene.geometry, 12, 12, 96, 40, 4)
+    scene.paint = draw_ir_v3_paint_append(scene.paint, 0xff161b26u32, 0u32, 0, 1000, 0u16)
+    scene.paint = draw_ir_v3_paint_append(scene.paint, 0xff2563ebu32, 0u32, 0, 1000, 0u16)
+    val cmd0 = draw_ir_v3_command(
+        DRAW_IR_V3_KIND_RECT, DRAW_IR_V3_FLAG_NONE, 1u32, 1u32, DRAW_IR_V3_NO_ID,
+        0u32, 0u32, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID,
+        DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID
+    )
+    val cmd1 = draw_ir_v3_command(
+        DRAW_IR_V3_KIND_RECT, DRAW_IR_V3_FLAG_NONE, 2u32, 1u32, 1u32,
+        1u32, 1u32, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID,
+        DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID
+    )
+    scene = draw_ir_v3_scene_push_command(scene, cmd0)
+    draw_ir_v3_scene_push_command(scene, cmd1)
+
+fn linux_provenance_honest(prov: AndroidSurfaceProvenance, backend_name: text, device_present: bool) -> bool:
+    if backend_name == "vulkan":
+        if device_present:
+            return prov == AndroidSurfaceProvenance.AndroidVulkanSwapchain
+        return prov == AndroidSurfaceProvenance.HeadlessLavapipeSwapchain
+    if backend_name == "software":
+        return prov == AndroidSurfaceProvenance.SimulatedSurface and not device_present
+    false
+
+describe "AndroidVulkanBackend RenderBackend and ScreenHost integration":
+
+    context "backend_factory registration and capabilities":
+        it "selects android_vulkan mode cleanly and reports touch capabilities":
+            step("Create android_vulkan backend through backend_factory")
+            val res = create_backend("android_vulkan", 0)
+            expect(res.is_ok()).to_equal(true)
+            val backend = res.unwrap()
+            expect(backend.backend_name()).to_equal("android_vulkan")
+            expect(backend.supports_touch()).to_equal(true)
+            expect(backend.supports_color()).to_equal(true)
+            expect(backend.supports_images()).to_equal(true)
+            expect(backend.supports_mouse()).to_equal(false)
+            val caps = backend.capabilities()
+            expect(has_capability(caps, Capability.Touch)).to_equal(true)
+            expect(has_capability(caps, Capability.Color)).to_equal(true)
+            expect(has_capability(caps, Capability.Images)).to_equal(true)
+            expect(has_capability(caps, Capability.ImeCompose)).to_equal(true)
+            backend.shutdown()
+
+    context "RenderBackend and ScreenHost rendering with honest provenance":
+        it "initializes, renders UIState and HTML, presents DrawIrV3Scene, and reads back pixels":
+            step("Open AndroidVulkanBackend at 160x120")
+            val opened = AndroidVulkanBackend.open(160, 120, true)
+            expect(opened.is_ok()).to_equal(true)
+            var backend = opened.unwrap()
+            expect(backend.host_name()).to_equal("android_vulkan")
+            val sz = backend.size()
+            expect(sz.0).to_equal(160)
+            expect(sz.1).to_equal(120)
+
+            step("Render UIState via RenderBackend.render and render_html")
+            val state = make_test_ui_state()
+            val html = backend.render_html(state)
+            expect(html).to_contain("Android Host Spec")
+            expect(backend.render(state).is_ok()).to_equal(true)
+            expect(backend.render_count()).to_equal(1)
+
+            val r1_opt = backend.last_frame_receipt()
+            expect(r1_opt.is_some()).to_equal(true)
+            val r1 = r1_opt.unwrap()
+            expect(r1.non_empty).to_equal(true)
+            expect(r1.checksum > 0u64).to_equal(true)
+            expect(linux_provenance_honest(r1.provenance, r1.backend_name, r1.device_present_used)).to_equal(true)
+            expect(r1.provenance == AndroidSurfaceProvenance.AndroidVulkanSwapchain).to_equal(false)
+
+            step("Present DrawIrV3Scene via ScreenHost.present_scene")
+            val scene = make_v3_rect_scene()
+            expect(backend.present_scene(scene)).to_equal(true)
+            expect(backend.render_count()).to_equal(2)
+            expect(backend.read_pixels().len().to_i64()).to_equal(160 * 120)
+            expect(backend.pixel_checksum() > 0u64).to_equal(true)
+
+            step("Inject UIEvent and HostInputEvent and drain queues")
+            backend.inject_event(UIEvent.TouchPress(x: 24, y: 32))
+            val polled_ui = backend.poll_event(0)
+            expect(polled_ui.is_some()).to_equal(true)
+            val polled_host = backend.poll_input()
+            expect(polled_host.is_some()).to_equal(true)
+            backend.inject_host_input(host_pointer_down(10, 20, 1))
+            expect(backend.poll_input().is_some()).to_equal(true)
+            expect(backend.poll_input().is_none()).to_equal(true)
+
+            backend.shutdown()
+
+    context "AndroidNativeBridge and scripted harness":
+        it "dispatches NativeActivity lifecycle, touch gestures, keys, IME, and scripts":
+            step("Enqueue NativeActivity lifecycle and input callbacks")
+            var harness = AndroidScriptedHostHarness.new()
+            harness.bridge.on_create()
+            harness.bridge.on_start()
+            harness.bridge.on_resume()
+            harness.bridge.on_native_window_created(4096, 160, 120)
+            harness.bridge.on_window_insets_changed(24, 16, 0, 0, 120, 24)
+            harness.bridge.on_touch(AndroidMotionAction.Down, [android_touch_point_new(0, 80, 60, 500)], 100)
+            harness.bridge.on_touch(AndroidMotionAction.Up, [android_touch_point_new(0, 82, 61, 0)], 150)
+            harness.bridge.on_key(66, true)
+            harness.bridge.on_ime(AndroidImeEvent.Commit(text_val: "vk"))
+            harness.bridge.on_choreographer_tick(16666666)
+
+            val events = harness.bridge.drain_events()
+            expect(events.len()).to_equal(10)
+
+            var saw_tap = false
+            var saw_enter = false
+            var saw_commit = false
+            for ev in events:
+                val res = harness.bridge.dispatch_event(ev)
+                for g in res.gestures:
+                    if g == AndroidGestureKind.Tap:
+                        saw_tap = true
+                for uev in res.ui_events:
+                    match uev:
+                        case UIEvent.KeyPress(k):
+                            if k == "enter":
+                                saw_enter = true
+                        case UIEvent.CompositionCommit(t):
+                            if t == "vk":
+                                saw_commit = true
+                        case _:
+                            pass_do_nothing
+
+            expect(harness.bridge.lifecycle.state).to_equal(AndroidLifecycleState.Resumed)
+            expect(harness.bridge.lifecycle.can_render()).to_equal(true)
+            expect(harness.bridge.tick_count).to_equal(1)
+            expect(saw_tap).to_equal(true)
+            expect(saw_enter).to_equal(true)
+            expect(saw_commit).to_equal(true)
+
+            step("Parse deterministic text script via android_script_parse")
+            val parsed = android_script_parse("create;start;resume;surface:create:10:160:120;ime:commit:ok;tick:1000;destroy")
+            expect(parsed.len()).to_equal(7)
+
+    context "Android Vulkan library search paths":
+        it "returns libvulkan.so for android in vk_compute and valid probe in vulkan_icd_sffi":
+            step("Verify vk_loader_name and vk_icd_probe_leaf")
+            expect(vk_loader_name("android")).to_equal("libvulkan.so")
+            expect(vk_loader_name("linux")).to_equal("libvulkan.so.1")
+            expect(vk_loader_name("windows")).to_equal("vulkan-1.dll")
+            expect(vk_loader_name("macos")).to_equal("libvulkan.1.dylib")
+            val leaf = vk_icd_probe_leaf()
+            val valid_leaf = leaf == "leaf=dlopen" or leaf == "leaf=structured"
+            expect(valid_leaf).to_equal(true)

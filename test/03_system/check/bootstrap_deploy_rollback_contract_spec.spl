@@ -1,0 +1,112 @@
+# @cover scripts/bootstrap/bootstrap-from-scratch.sh 80%
+# @cover scripts/bootstrap/rollback-bootstrap-deploy.shs 80%
+# @cover scripts/check/lib/bootstrap-stage3-provenance.shs 80%
+"""
+## Purpose and audience
+Purpose: retains a known-good backup and atomically publishes scoped deployment evidence
+Audience: compiler and tooling engineers who maintain this spec
+"""
+
+# @req: REQ-CHECK-BootDeplRollCont-001
+
+use std.io.{file_read}
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, process_run_timeout}
+use std.spec.*
+
+val DEPLOY = "scripts/bootstrap/bootstrap-from-scratch.sh"
+val ROLLBACK = "scripts/bootstrap/rollback-bootstrap-deploy.shs"
+val DEPLOY_TX = "scripts/bootstrap/bootstrap-deploy-transaction.shs"
+
+fn step_bootstrap_deploy_rollback() -> (text, text, text):
+    step("Inspect durable bootstrap deployment rollback contracts")
+    (file_read(DEPLOY), file_read(ROLLBACK), file_read(DEPLOY_TX))
+
+fn step_run_rollback_fixture(tamper_backup: bool) -> (text, text, i64):
+    step("Run rollback against an isolated compiler deployment fixture")
+    val tamper = if tamper_backup: "printf tampered >> bin/release/test-platform/simple.pre_deploy; " else: ""
+    val command =
+        "set -eu; raw_root=\"${" + "TMPDIR:-/tmp}/bootstrap-rollback-contract-$$\"; " +
+        "mkdir -p \"$raw_root\"; root=$(CDPATH= cd -- \"$raw_root\" && pwd -P); " +
+        "trap 'rm -rf \"$root\"' EXIT INT TERM; mkdir -p \"$root/scripts/bootstrap\" \"$root/scripts/setup\" \"$root/bin/release/test-platform\"; " +
+        "cp " + ROLLBACK + " \"$root/scripts/bootstrap/rollback-bootstrap-deploy.shs\"; " +
+        "cp " + DEPLOY_TX + " \"$root/scripts/bootstrap/bootstrap-deploy-transaction.shs\"; " +
+        "printf '%s\\n' '#!/bin/sh' 'exit 0' > \"$root/scripts/setup/setup.shs\"; " +
+        "cd \"$root\"; " +
+        "printf '%s\\n' '#!/bin/sh' '# enum construction: unregistered enum' '# current-generation' 'echo 2' > \"$root/bin/release/test-platform/simple\"; " +
+        "printf '%s\\n' '#!/bin/sh' '# enum construction: unregistered enum' '# backup-generation' 'echo 2' > \"$root/bin/release/test-platform/simple.pre_deploy\"; " +
+        "chmod 755 \"$root/scripts/setup/setup.shs\" \"$root/bin/release/test-platform/simple\" \"$root/bin/release/test-platform/simple.pre_deploy\"; " +
+        "if command -v sha256sum >/dev/null 2>&1; then cur=$(sha256sum bin/release/test-platform/simple); back=$(sha256sum bin/release/test-platform/simple.pre_deploy); cur=${" + "cur%%[[:space:]]*}; back=${" + "back%%[[:space:]]*}; elif command -v shasum >/dev/null 2>&1; then cur=$(shasum -a 256 bin/release/test-platform/simple); back=$(shasum -a 256 bin/release/test-platform/simple.pre_deploy); cur=${" + "cur%%[[:space:]]*}; back=${" + "back%%[[:space:]]*}; else cur=$(sha256 -q bin/release/test-platform/simple); back=$(sha256 -q bin/release/test-platform/simple.pre_deploy); fi; " +
+        "printf '%s\\n' schema=bootstrap-deploy-receipt-v1 platform=test-platform current_path=bin/release/test-platform/simple current_sha256=$cur backup_path=bin/release/test-platform/simple.pre_deploy backup_sha256=$back deployment_status=pass platform_acceptance_claimed=false > bin/release/test-platform/bootstrap-deploy-receipt.env; " +
+        tamper + "set +e; sh scripts/bootstrap/rollback-bootstrap-deploy.shs test-platform; rc=$?; set -e; " +
+        "if grep -q backup-generation bin/release/test-platform/simple; then echo active_generation=backup; else echo active_generation=current; fi; " +
+        "if grep -q current-generation bin/release/test-platform/simple.pre_deploy; then echo backup_generation=current; else echo backup_generation=backup; fi; exit $rc"
+    val (sh_bin, sh_args) = resolve_shell_argv(command)
+    val (stdout, stderr, code) = process_run_timeout(sh_bin, sh_args, 150000)
+    (stdout, stderr, code as i64)
+
+describe "Bootstrap deployment rollback contract":
+    it "retains a known-good backup and atomically publishes scoped deployment evidence":
+        step("Verify: retains a known-good backup and atomically publishes scoped deployment evidence")
+        # @req: REQ-CHECK-BootDeplRollCont-001
+        val (deploy, _rollback, _tx) = step_bootstrap_deploy_rollback()
+        expect(deploy).to_contain("bootstrap-deploy-receipt-v3")
+        expect(deploy).to_contain("bootstrap_deploy_tx_begin")
+        expect(deploy).to_contain("bootstrap_deploy_tx_seal")
+        expect(deploy).to_contain("bootstrap_deploy_tx_apply")
+        expect(deploy).to_contain("bootstrap_deploy_tx_commit")
+        expect(deploy).to_contain("platform_acceptance_claimed=false")
+        expect(deploy).to_contain("stage3_current_acceptance_sha256")
+        expect(deploy).to_contain("stage4_provenance_sha256")
+
+    it "rejects unconfined paths symlinks and tampered hashes before swapping":
+        step("Verify: rejects unconfined paths symlinks and tampered hashes before swapping")
+        # @req: REQ-CHECK-BootDeplRollCont-001
+        val (_deploy, rollback, tx) = step_bootstrap_deploy_rollback()
+        expect(rollback).to_contain("fail_receipt current_path")
+        expect(rollback).to_contain("fail_receipt backup_path")
+        expect(rollback).to_contain("[ ! -L \"${" + "backup}\" ]")
+        expect(rollback).to_contain("fail_receipt current_hash")
+        expect(rollback).to_contain("fail_receipt backup_hash")
+        expect(rollback).to_contain("fail_receipt dangling_bin_simple")
+        expect(rollback).to_contain("bootstrap_deploy_tx_rollback_generation")
+        expect(tx).to_contain("bootstrap_deploy_tx_verify_authority")
+
+    it "prevalidates the backup and restores the old compiler when setup fails":
+        step("Verify: prevalidates the backup and restores the old compiler when setup fails")
+        # @req: REQ-CHECK-BootDeplRollCont-001
+        val (_deploy, rollback, _tx) = step_bootstrap_deploy_rollback()
+        expect(rollback).to_contain("bounded_smoke \"${" + "candidate}\"")
+        expect(rollback).to_contain("mv \"${" + "candidate}\" \"${" + "current}\"")
+        expect(rollback).to_contain("mv \"${" + "old}\" \"${" + "current}\"")
+        expect(rollback).to_contain("fail_receipt rollback_smoke")
+        expect(rollback).to_contain("rollback_status=pass")
+        expect(rollback).to_contain("platform_acceptance_claimed=false")
+
+    it "executes a valid confined rollback and publishes scoped evidence":
+        step("Verify: executes a valid confined rollback and publishes scoped evidence")
+        # @req: REQ-CHECK-BootDeplRollCont-001
+        val (stdout, stderr, code) = step_run_rollback_fixture(false)
+        expect(code).to_equal(0)  # oracle: value fixed by the spec contract
+        expect(stderr).to_equal("")
+        expect(stdout).to_contain("rollback_status=pass")
+        expect(stdout).to_contain("active_generation=backup")
+        expect(stdout).to_contain("backup_generation=current")
+
+    it "rejects a tampered backup without replacing the active compiler":
+        step("Verify: rejects a tampered backup without replacing the active compiler")
+        # @req: REQ-CHECK-BootDeplRollCont-001
+        val (stdout, stderr, code) = step_run_rollback_fixture(true)
+        expect(code).to_equal(1)  # oracle: value fixed by the spec contract
+        expect(stderr).to_contain("rollback failed: backup_hash")
+        expect(stdout).to_contain("active_generation=current")
+        expect(stdout).to_contain("backup_generation=backup")
+
+    it "rejects parent-directory platform traversal before touching deployment state":
+        step("Verify: rejects parent-directory platform traversal before touching deployment state")
+        # @req: REQ-CHECK-BootDeplRollCont-001
+        val (sh_bin, sh_args) = resolve_shell_argv("sh " + ROLLBACK + " ..")
+        val (stdout, stderr, code) = process_run(sh_bin, sh_args)
+        expect(code).to_equal(2)  # oracle: value fixed by the spec contract
+        expect(stdout).to_contain("ERROR — nothing was rolled back (invalid platform)")
+        expect(stderr).to_contain("invalid platform")

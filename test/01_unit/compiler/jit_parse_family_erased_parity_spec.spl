@@ -1,0 +1,127 @@
+# Purpose and audience: compiler engineers verifying parse_* family parity
+# across JIT and interpreter when crossing erased (`any`) boundaries, in
+# `match x: Some(v)`, and with `??`.
+# @req REQ-SSPEC-UNIT
+# Tracks: parse_family_strips_option_jit_native_2026-08-02
+"""
+# `parse_*` family keeps Option form and payload parity across JIT and interpreter
+
+Covers `parse_int`, `parse_i32`, `parse_i64`, `parse_float`, `parse_f64`, and
+`parse_f64_safe` on `"3"`, `"12"`, and `"zz"` through erased `any` parameters,
+erased `relay(x)`, `match x: Some(v)`, and `??`.
+
+**This spec must shell out**: `bin/simple test` runs specs under the
+interpreter. Set `SIMPLE_BIN` (or `SIMPLE_BINARY`) to target a binary.
+"""
+use std.spec
+use std.io_runtime.{env_get, file_exists, getpid, file_delete}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
+
+val FIXTURE = """fn erased_text(x) -> text:
+    "{x}"
+
+fn relay(x):
+    x
+
+fn match_int(x) -> i64:
+    match x:
+        Some(v): v + 100
+        None: -1
+        _: -2
+
+fn match_flt(x) -> text:
+    match x:
+        Some(v): "flt:{v}"
+        None: "flt:none"
+        _: "flt:other"
+
+fn main():
+    val pi3 = "3".parse_int()
+    val pi12 = "12".parse_int()
+    val pizz = "zz".parse_int()
+    val p32 = "12".parse_i32()
+    val p32n = "zz".parse_i32()
+    val p64 = "12".parse_i64()
+    val p64n = "zz".parse_i64()
+    val pf = "3".parse_float()
+    val pfn = "zz".parse_float()
+    val pf64 = "12".parse_f64()
+    val pf64n = "zz".parse_f64()
+    val pfs = "3.5".parse_f64_safe()
+    val pfsn = "zz".parse_f64_safe()
+
+    print "et_int={erased_text(pi3)}|{erased_text(pi12)}|{erased_text(pizz)}"
+    print "et_i32={erased_text(p32)}|{erased_text(p32n)}"
+    print "et_i64={erased_text(p64)}|{erased_text(p64n)}"
+    print "et_flt={erased_text(pf)}|{erased_text(pfn)}"
+    print "et_f64={erased_text(pf64)}|{erased_text(pf64n)}"
+    print "et_safe={erased_text(pfs)}|{erased_text(pfsn)}"
+
+    print "relay_int={relay(pi3)}|{relay(pi12)}|{relay(pizz)}"
+    print "relay_i32={relay(p32)}|{relay(p32n)}"
+    print "relay_i64={relay(p64)}|{relay(p64n)}"
+    print "relay_flt={relay(pf)}|{relay(pfn)}"
+    print "relay_f64={relay(pf64)}|{relay(pf64n)}"
+    print "relay_safe={relay(pfs)}|{relay(pfsn)}"
+
+    print "match_int={match_int(pi3)}|{match_int(pi12)}|{match_int(pizz)}|{match_int(p32)}|{match_int(p64)}|{match_int(p64n)}"
+    print "match_flt={match_flt(pf)}|{match_flt(pfn)}|{match_flt(pf64)}|{match_flt(pfs)}|{match_flt(pfsn)}"
+
+    val ci3 = pi3 ?? -9
+    val ci12 = pi12 ?? -9
+    val cizz = pizz ?? -9
+    val c32 = p32 ?? -9
+    val c64 = p64 ?? -9
+    val cf = pf ?? -1.0
+    val cfn = pfn ?? -1.0
+    val cf64 = pf64 ?? -1.0
+    val cfs = pfs ?? -1.0
+    val cfsn = pfsn ?? -1.0
+    print "coalesce={ci3}|{ci12}|{cizz}|{c32}|{c64}|{cf}|{cfn}|{cf64}|{cfs}|{cfsn}"
+"""
+
+fn simple_binary() -> text:
+    for key in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
+        val v = env_get(key)
+        if v != "" and file_exists(v):
+            return v
+    for candidate in ["bin/local/simple.exe", "bin/local/simple", "bin/simple.exe", "bin/simple"]:
+        if file_exists(candidate):
+            return candidate
+    "bin/simple"
+
+fn _temp_dir() -> text:
+    for key in ["TEMP", "TMPDIR", "TMP"]:
+        val v = env_get(key)
+        if v != "":
+            return v
+    "/tmp"
+
+fn run_mode(mode: text) -> text:
+    val path = _temp_dir() + "/simple-parse-erased-parity-{getpid()}-{mode}.spl"
+    val result = run_bounded_backend_probe(simple_binary(), path, FIXTURE, mode)
+    val _ = file_delete(path)
+    result.trim()
+
+describe "parse_* family erased boundary and pattern parity":
+    it "matches interpreter output in verified JIT mode across all parse_* variants":
+        val interp_out = run_mode("interpreter")
+        val jit_out = run_mode("jit")
+        assert_equal(jit_out, interp_out)
+
+    it "renders Option::Some / Option::None through erased_text and relay under JIT":
+        val jit_out = run_mode("jit")
+        expect(jit_out).to_contain("et_int=Option::Some(3)|Option::Some(12)|Option::None")
+        expect(jit_out).to_contain("et_i32=Option::Some(12)|Option::None")
+        expect(jit_out).to_contain("et_i64=Option::Some(12)|Option::None")
+        expect(jit_out).to_contain("et_flt=Option::Some(3.0)|Option::None")
+        expect(jit_out).to_contain("et_f64=Option::Some(12.0)|Option::None")
+        expect(jit_out).to_contain("et_safe=Option::Some(3.5)|Option::None")
+        expect(jit_out).to_contain("relay_int=Option::Some(3)|Option::Some(12)|Option::None")
+        expect(jit_out).to_contain("relay_safe=Option::Some(3.5)|Option::None")
+
+    it "binds match Some(v) and ?? coalesce values identically under JIT":
+        val jit_out = run_mode("jit")
+        expect(jit_out).to_contain("match_int=103|112|-1|112|112|-1")
+        expect(jit_out).to_contain("match_flt=flt:3.0|flt:none|flt:12.0|flt:3.5|flt:none")
+        expect(jit_out).to_contain("coalesce=3|12|-9|12|12|3.0|-1.0|12.0|3.5|-1.0")

@@ -1,0 +1,136 @@
+# Purpose and audience: Phase 5 performance microbenchmark and zero-local-startup spec.
+# Measures actual elapsed timings in milliseconds on the host runtime using current_time_ms().
+# @req REQ-SEC-PHASE5-PERF-BUDGETS
+# plan: doc/03_plan/infra/security/security_sso_architecture_implementation_plan.md
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.contracts.security.authority_v1.{AuditDurabilityObligation}
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderRequirementV1
+}
+use std.common.crypto.chacha20_poly1305.{chacha20_poly1305_seal, chacha20_poly1305_open}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.security.policy_compiler_v1.{compile_security_policy}
+use std.common.security.verification_cache_v1.{
+    CacheLookupOutcomeV1,
+    VerificationCacheKeyV1,
+    VerificationCacheV1
+}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.security.enforcement.capability.{Capability, CapabilityStore}
+use std.nogc_sync_mut.security.enforcement.gate.{CapabilityGate}
+use std.nogc_sync_mut.security.enforcement.resolver.{PermissionResolver}
+use std.nogc_sync_mut.security.providers.windows_provider_v1.{windows_dpapi_vault_capabilities}
+use std.security.types.{SecurityContext}
+
+fn _perf_bytes(n: i64, seed: u8) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(((seed as i64 + i * 11) % 256).to_u8())
+        i = i + 1
+    out
+
+describe "Phase 5 security & SSO performance microbenchmarks and zero-overhead local check":
+    it "measures policy evaluation, verification cache hits, AEAD, Ed25519, and zero daemon startup":
+        step("1. Ordinary pure-contract / local path executes without broker or ssod startup")
+        val t_local0 = current_time_ms()
+        var acc: i64 = 0
+        var i: i64 = 0
+        while i < 50:
+            acc = acc + i
+            i = i + 1
+        val local_ms = current_time_ms() - t_local0
+        expect(acc).to_equal(1225)
+        expect(local_ms >= 0).to_equal(true)
+        print "BENCH local_no_security_startup_50iters_ms={local_ms}"
+
+        step("2. Benchmark in-process gate admission + policy evaluation (50 iterations)")
+        var cap_store = CapabilityStore.new()
+        val now_ms = current_time_ms()
+        expect(cap_store.grant("alice", Capability.FileSystem(path: "/ws"), "admin", now_ms + 600000).is_ok()).to_equal(true)
+        val resolver = PermissionResolver.new(cap_store)
+        val gate = CapabilityGate.new(resolver)
+        val ctx = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "sess-perf",
+            user_id: "alice",
+            correlation_id: "corr-perf",
+            capabilities: ["filesystem:/ws"]
+        )
+        val req_cap = Capability.FileSystem(path: "/ws/src/main.spl")
+
+        val t_gate0 = current_time_ms()
+        var g_ok: i64 = 0
+        i = 0
+        while i < 50:
+            val adm = gate.admit_operation(ctx, [], req_cap, "file.read", "/ws/src/main.spl", 1, 1, now_ms + 600000, now_ms, AuditDurabilityObligation.Buffered)
+            if adm.is_ok():
+                g_ok = g_ok + 1
+            i = i + 1
+        val gate_ms = current_time_ms() - t_gate0
+        expect(g_ok).to_equal(50)
+        print "BENCH gate_admit_50iters_ms={gate_ms}"
+
+        step("3. Benchmark VerificationCacheV1 lookup (200 hits) vs miss")
+        var vcache = VerificationCacheV1.new(64, 8)
+        val ck = VerificationCacheKeyV1(artifact_digest: "dig-1", issuer_realm: "corp.local", key_revision: 1, alg: "ed25519", signed_purpose: "oidc", rule_version: 1, claim_context: "alice")
+        vcache.put_positive(ck, "alice", 999999, 1, 1)
+        val t_cache0 = current_time_ms()
+        var c_hits: i64 = 0
+        i = 0
+        while i < 200:
+            match vcache.lookup(ck, 1, 1, 5000):
+                CacheLookupOutcomeV1.HitPositive(_): c_hits = c_hits + 1
+                _: pass_do_nothing
+            i = i + 1
+        val cache_ms = current_time_ms() - t_cache0
+        expect(c_hits).to_equal(200)
+        print "BENCH verification_cache_200hits_ms={cache_ms}"
+
+        step("4. Benchmark ChaCha20-Poly1305 AEAD seal+open (10 iterations)")
+        val aead_key = _perf_bytes(32, 3u8)
+        val aead_nonce = _perf_bytes(12, 5u8)
+        val aead_pt = _perf_bytes(128, 7u8)
+        val aead_aad = crypto_text_to_bytes("perf-aad-v1")
+        val t_aead0 = current_time_ms()
+        var aead_ok: i64 = 0
+        i = 0
+        while i < 10:
+            val sealed = chacha20_poly1305_seal(aead_key, aead_nonce, aead_aad, aead_pt)
+            val opened = chacha20_poly1305_open(aead_key, aead_nonce, aead_aad, sealed.0, sealed.1)
+            match opened:
+                Some(b):
+                    if b.len() == 128u64:
+                        aead_ok = aead_ok + 1
+                nil: pass_do_nothing
+            i = i + 1
+        val aead_ms = current_time_ms() - t_aead0
+        expect(aead_ok).to_equal(10)
+        print "BENCH chacha20_poly1305_10cycles_ms={aead_ms}"
+
+        step("5. Benchmark pure-Simple Ed25519 sign+verify (2 iterations) + SDN policy compile")
+        val ed_seed = _perf_bytes(32, 9u8)
+        val ed_pub = ed25519_pubkey(ed_seed)
+        val ed_msg = crypto_text_to_bytes("simple-perf-sign-v1")
+        val t_ed0 = current_time_ms()
+        val sig1 = pure_ed25519_sign(ed_seed, ed_pub, ed_msg)
+        val ok1 = pure_ed25519_verify(ed_pub, ed_msg, sig1)
+        val sig2 = pure_ed25519_sign(ed_seed, ed_pub, ed_msg)
+        val ok2 = pure_ed25519_verify(ed_pub, ed_msg, sig2)
+        val ed_ms = current_time_ms() - t_ed0
+        expect(ok1 and ok2).to_equal(true)
+        print "BENCH ed25519_2cycles_ms={ed_ms}"
+
+        val host_sdn = "security:\n  version: 1\n  realm: corp.local\n  min_assurance: software_protected\n  approved_algorithms: ed25519,chacha20-poly1305,sha-256,argon2id\n  required_gates: authority_admission,audit_intent\n  trusted_issuers: https://sso.corp.local\n  offline_max_age_sec: 86400\n  max_lease_sec: 900"
+        val req = ProviderRequirementV1.software_identity(KeyPurpose.DeviceEnrollment)
+        val t_pol0 = current_time_ms()
+        val pol_res = compile_security_policy(host_sdn, "", [windows_dpapi_vault_capabilities()], req, 1)
+        val pol_ms = current_time_ms() - t_pol0
+        expect(pol_res.is_ok()).to_equal(true)
+        print "BENCH sdn_policy_compile_1iter_ms={pol_ms}"

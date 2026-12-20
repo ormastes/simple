@@ -1,0 +1,219 @@
+# Aspect-pack mapping and I/O policy (design
+# doc/05_design/language/aop/aspect_facet_dynload_smf_pack_design_2026-08-04.md
+# §15; interface fixed in
+# doc/04_architecture/compiler/aspect_dynload/blocking_infrastructure_interfaces_2026-08-19.md).
+#
+# WHY THIS IS NOT smf_mmap_native.spl / smf_cache.spl: those map the WHOLE file
+# and issue MADV_SEQUENTIAL. §15 states that policy is correct for ordinary
+# modules and WRONG for large cold aspect packs, which must read only the
+# trailer and the uncompressed directory, must not trigger whole-file
+# readahead, and must map only selected chunk ranges.
+#
+# The one thing the existing layer cannot do: `native_mmap_file` passes the
+# caller's offset straight to mmap(2), which rejects any offset that is not a
+# multiple of the page size with EINVAL. So the only offset that works there is
+# 0 -- i.e. whole-file. This module supplies the aligned-window arithmetic that
+# makes a partial read of a pack possible at all.
+#
+# There is no byte-oriented pread extern in the tree (rt_file_read_text_at
+# returns `text`, which is lossy for binary pack bytes), so an aligned mmap
+# window IS the pread here: map, read out, unmap.
+
+# The raw descriptor family owns the tokens consumed by rt_mmap_raw on both
+# Unix and Windows. The positioned-read fast path uses its separate
+# rt_io_file_* owner; the cached Windows interpreter returns -1 from its
+# unsupported open provider, so that case uses the aligned-window owner.
+# Tokens never cross provider families. Only requested bytes are copied,
+# with no readahead hint.
+use std.nogc_sync_mut.io_runtime.{file_size_signed}
+use .smf_mmap_native.{native_mmap_read_bytes}
+
+@unsafe(reason: "raw file descriptor provider boundary", capabilities: [ffi])
+extern fn rt_open_fd(path: text, flags: i64, mode: i64) -> i64
+@unsafe(reason: "raw file descriptor provider boundary", capabilities: [ffi])
+extern fn rt_close_fd(fd: i64) -> i64
+@unsafe(reason: "positioned file descriptor provider boundary", capabilities: [ffi])
+extern fn rt_io_file_open(path: text, mode: i64) -> i64
+@unsafe(reason: "positioned file descriptor provider boundary", capabilities: [ffi])
+extern fn rt_io_file_seek(fd: i64, offset: i64, whence: i64) -> i64
+@unsafe(reason: "positioned file descriptor provider boundary", capabilities: [ffi])
+extern fn rt_io_file_read(fd: i64, size: i64) -> [u8]?
+@unsafe(reason: "positioned file descriptor provider boundary", capabilities: [ffi])
+extern fn rt_io_file_close(fd: i64) -> bool
+@unsafe(reason: "raw borrowed file mapping and pointer result", capabilities: [ffi, raw_ptr])
+extern fn rt_mmap_raw(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, offset: i64) -> i64
+@unsafe(reason: "raw mapped-pointer extent release", capabilities: [ffi, raw_ptr])
+extern fn rt_munmap_raw(addr: i64, length: i64) -> i64
+val APKIO_OPEN_READ_ONLY: i64 = 0
+val APKIO_MODE_READ: i64 = 0
+val APKIO_SEEK_SET: i64 = 0
+val APKIO_PROT_READ: i64 = 0x1
+val APKIO_MAP_PRIVATE: i64 = 0x2
+val APKIO_MAP_FAILED: i64 = -1
+
+# Declared-size bound on ANY single range this module will materialize.
+# §15 requires the index path to stay small; a pack whose directory CLAIMS to
+# be gigabytes is a resource-exhaustion input exactly like an over-declared
+# deflate frame, and is refused on the DECLARATION, before any mapping is
+# attempted. 64 MiB is far above any plausible pack directory and far below
+# anything that threatens the process.
+pub val APKIO_MAX_RANGE_BYTES: i64 = 67108864
+
+struct PackWindow:
+    """An aligned mapping that COVERS [want_offset, want_offset+want_length).
+
+    `address` is the page-aligned mmap base, never the requested offset.
+    `data_offset` is the intra-page delta the caller must add. Callers should
+    use pack_window_bytes rather than doing that arithmetic themselves."""
+    address: i64
+    map_length: i64
+    data_offset: i64
+    want_offset: i64
+    want_length: i64
+    ok: bool
+    error_code: text
+    error_message: text
+
+fn _apkio_window_error(code: text, message: text) -> PackWindow:
+    PackWindow(address: 0, map_length: 0, data_offset: 0, want_offset: 0,
+        want_length: 0, ok: false, error_code: code, error_message: message)
+
+fn _apkio_page_size() -> i64:
+    """Alignment granule for mmap offsets.
+
+    Deliberately 64 KiB, not the host page size. mmap(2) requires the offset to
+    be a multiple of the REAL page size, and 65536 is a multiple of every page
+    size in use on the targets here (4 KiB x86_64/riscv, 16 KiB and 64 KiB
+    aarch64), so a 64 KiB-aligned offset is valid everywhere. Querying the host
+    (rt_page_size) is not an option: that extern is declared in the loader but
+    is not in the runtime's extern registry, so calling it fails at semantic
+    analysis. Over-aligning costs at most 64 KiB of extra mapped virtual
+    address space per window, which is never faulted in."""
+    65536
+
+fn pack_window_map(path: text, want_offset: i64, want_length: i64) -> PackWindow:
+    """Map the smallest page-aligned window covering the requested range.
+
+    Fail-closed on: negative geometry, an over-declared length, a range that
+    runs past end-of-file (a SHORT map would silently hand back the wrong
+    bytes), and mmap failure. No madvise of any kind is issued -- see the note
+    above pack_read_range."""
+    if want_offset < 0 or want_length <= 0:
+        return _apkio_window_error("APKIO_BAD_RANGE", "negative or empty range")
+    if want_length > APKIO_MAX_RANGE_BYTES:
+        return _apkio_window_error("APKIO_RANGE_TOO_LARGE",
+            "declared range of {want_length} bytes exceeds the {APKIO_MAX_RANGE_BYTES}-byte mapping limit; refusing to map")
+    val fsize = file_size_signed(path)
+    if fsize <= 0:
+        return _apkio_window_error("APKIO_NO_FILE", "pack file missing or empty: {path}")
+    if want_length > fsize or want_offset > fsize - want_length:
+        return _apkio_window_error("APKIO_RANGE_PAST_EOF",
+            "range [{want_offset}, +{want_length}) runs past the {fsize}-byte file")
+
+    val ps = _apkio_page_size()
+    val aligned_base = (want_offset / ps) * ps
+    val delta = want_offset - aligned_base
+    val raw_len = delta + want_length
+    val rounded = ((raw_len + ps - 1) / ps) * ps
+    # Clamp to what the file actually holds so no page beyond EOF is mapped
+    # (touching one would SIGBUS).
+    val remaining = fsize - aligned_base
+    val map_length = if rounded > remaining: remaining else: rounded
+
+    var fd: i64 = -1
+    unsafe(capabilities: [ffi]):
+        fd = rt_open_fd(path, APKIO_OPEN_READ_ONLY, 0)
+    if fd < 0:
+        return _apkio_window_error("APKIO_OPEN_FAILED", "cannot open {path}")
+    var addr: i64 = APKIO_MAP_FAILED
+    unsafe(capabilities: [ffi, raw_ptr]):
+        addr = rt_mmap_raw(0, map_length, APKIO_PROT_READ, APKIO_MAP_PRIVATE, fd, aligned_base)
+    unsafe(capabilities: [ffi]):
+        _ = rt_close_fd(fd)
+    if addr == APKIO_MAP_FAILED or addr == 0:
+        return _apkio_window_error("APKIO_MMAP_FAILED",
+            "mmap of {map_length} bytes at aligned offset {aligned_base} failed")
+    PackWindow(address: addr, map_length: map_length, data_offset: delta,
+        want_offset: want_offset, want_length: want_length, ok: true,
+        error_code: "", error_message: "")
+
+fn pack_window_bytes(w: PackWindow) -> [u8]:
+    """Exactly want_length bytes of the requested range, alignment handled."""
+    if not w.ok or w.address <= 0 or w.data_offset < 0 or w.want_length <= 0:
+        return []
+    if w.want_length > APKIO_MAX_RANGE_BYTES or w.want_length > w.map_length or
+            w.data_offset > w.map_length - w.want_length:
+        return []
+    if w.address > 9223372036854775807 - w.data_offset:
+        return []
+    # One borrowed-range copy through the existing native owner; no per-byte
+    # FFI calls on the index-cache path. The caller retains the live window.
+    unsafe(capabilities: [raw_ptr]):
+        native_mmap_read_bytes(w.address, w.data_offset, w.want_length)
+
+fn pack_window_unmap(w: PackWindow) -> bool:
+    if w.address == 0 or w.map_length <= 0:
+        return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_munmap_raw(w.address, w.map_length) == 0
+
+# WILLNEED IS DELIBERATELY ABSENT. §15 says "Issue WILLNEED only for explicit
+# startup/preload closures", and there is no such closure to serve yet -- the
+# startup-preload path (§14.2 ChunksLoaded onward) is not implemented. Adding a
+# pack_window_willneed() now would also be untestable: no madvise extern is
+# registered in the interpreter, which is the engine the spec suite runs on, so
+# the function could only ever be asserted to exist, never to do anything. The
+# half of the policy this module DOES enforce is the load-bearing half and is
+# enforced by construction: no madvise call exists here at all, so no
+# whole-file MADV_SEQUENTIAL readahead can be issued on a pack.
+
+fn pack_read_range(path: text, offset: i64, length: i64) -> [u8]:
+    """Read exactly the requested range through its available provider owner.
+
+    Keep the positioned bulk path when supported, and fall back to a bounded
+    aligned-window bulk copy when its open provider is unavailable. Adjacent
+    mapped bytes are never read. Declaration and EOF guards run before either
+    path. Returns [] on failure."""
+    if offset < 0 or length <= 0 or length > APKIO_MAX_RANGE_BYTES:
+        return []
+    val fsize = file_size_signed(path)
+    if fsize <= 0 or length > fsize or offset > fsize - length:
+        return []
+    var fd: i64 = -1
+    unsafe(capabilities: [ffi]):
+        fd = rt_io_file_open(path, APKIO_MODE_READ)
+    if fd >= 0:
+        var positioned: i64 = -1
+        unsafe(capabilities: [ffi]):
+            positioned = rt_io_file_seek(fd, offset, APKIO_SEEK_SET)
+        if positioned != offset:
+            unsafe(capabilities: [ffi]):
+                _ = rt_io_file_close(fd)
+            return []
+        var bytes: [u8] = []
+        unsafe(capabilities: [ffi]):
+            bytes = rt_io_file_read(fd, length) ?? []
+            _ = rt_io_file_close(fd)
+        if bytes.len() != length:
+            return []
+        return bytes
+    val window = pack_window_map(path, offset, length)
+    if not window.ok:
+        return []
+    val bytes = pack_window_bytes(window)
+    val released = pack_window_unmap(window)
+    if not released or bytes.len() != length:
+        return []
+    bytes
+
+fn pack_read_trailer(path: text, trailer_size: i64) -> [u8]:
+    """Read the fixed trailer without knowing the pack layout (§15 step 1)."""
+    if trailer_size <= 0:
+        return []
+    val fsize = file_size_signed(path)
+    if fsize < trailer_size:
+        return []
+    pack_read_range(path, fsize - trailer_size, trailer_size)
+
+fn pack_file_size(path: text) -> i64:
+    file_size_signed(path)

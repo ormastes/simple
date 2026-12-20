@@ -1,0 +1,554 @@
+#!/bin/sh
+# UI backend-isolation gate (3-facade rendering architecture).
+#
+# Enforces doc/04_architecture/ui/rendering/backend_isolation_architecture.md /
+# doc/03_plan/ui/rendering/backend_isolation_plan.md: apps, examples, and UI
+# libraries must call only the Simple2D/WebRenderer/GuiRenderer FACADES —
+# never declare/call `rt_*` backend externs or construct a backend class
+# directly. Only backend-implementation code (allowlisted below) may do that.
+#
+# Scan roots: src/app examples src/lib/*/ui, RESTRICTED to UI/rendering paths
+# by UI_INCLUDE_GLOBS below (.spl only, vendored excluded).
+#
+# Why the restriction (2026-08-30): the roots swept ALL of src/app, so every
+# `rt_*` decl/call anywhere in the app tree scored as a "UI backend isolation"
+# violation. Measured at origin/main that was 169 new violations, and the
+# symbols driving them were rt_file_exists (99), rt_file_read_text (87),
+# rt_process_run (58), rt_env_get (33), rt_cli_get_args (31) -- filesystem,
+# process, env and CLI, in src/app/io, editor, spm, interpreter, jj and
+# compile. Only 38 of the 169 files referenced rendering at all. Direct rt_*
+# use OUTSIDE rendering is already ratcheted by check-no-direct-rt.shs (its own
+# baseline, 12948 sites), so the two gates overlapped and this one failed on
+# file I/O it was never written to police. Narrowing the scope keeps the
+# rendering rule intact and fully enforced on the code it names in its title.
+# Fixtures: --selftest (a local Simple rt_* definition/call must NOT be flagged;
+# an rt_* extern declaration/call MUST be).
+# Violation classes:
+#   (a) rt_[a-z0-9_]* USED AS CODE with an extern owner — an `extern fn rt_*`
+#       declaration, or a `rt_*(` call whose symbol is declared extern in the
+#       source tree. A bare token or local Simple function is NOT enough.
+#   (b) Direct construction or .create() calls on MetalBackend, VulkanBackend,
+#       DirectXBackend or SoftwareBackend (use the Engine2D facade instead).
+#
+# Why decl-or-call, and why comments are stripped (2026-08-01):
+# The original rule matched the bare token `\brt_[a-z0-9_]+` anywhere in a .spl
+# file. That mis-scored three distinct classes of NON-violation, each observed
+# in-tree:
+#   * Local variables that merely start with `rt_`. src/app/ide/draw_sdd_sanity.spl
+#     binds `val rt_nodes = again.nodes.len()` — no extern, no FFI, flagged anyway.
+#   * Prose in `#` comments and docstrings. src/app/devhub/retry.spl was flagged
+#     for a comment stating it routes through `std.nogc_sync_mut.sffi.system.
+#     sleep_secs` INSTEAD of calling `rt_sleep_secs` — i.e. flagged for
+#     documenting its own compliance. examples/06_io/ui/wm_widget_showcase_gui.spl
+#     and src/lib/common/ui/draw_ir_v3_backend_enums.spl are comment-only too.
+#   * Runtime names inside user-facing strings, e.g. the error text in
+#     src/app/devhub/cmd_minio.spl explaining what the transport cannot do.
+# Requiring decl-or-call form and ignoring `#`-comment tails removes 63 such
+# files repo-wide (545 -> 482) without dropping a single real declaration or
+# call — every eliminated file was re-read by hand and contained prose only.
+# The extern-owner filter (2026-11-08) also rejects local Simple rt_* functions
+# while preserving every extern declaration and every call to an extern symbol.
+#
+# Existing debt is baselined in ui_backend_isolation_baseline.txt (one
+# "CATEGORY:path" entry per line). The gate RATCHETS: a violating file already
+# in the baseline only warns; any NEW violating file fails the check. Shrink
+# the baseline as files migrate onto a facade (see backend_isolation_guide.md);
+# never add to it without a plan note.
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$ROOT_DIR"
+BASELINE="scripts/check/ui_backend_isolation_baseline.txt"
+
+# Allowlist (mirrors doc/03_plan/ui/rendering/backend_isolation_plan.md P2):
+# directories under the scan roots where rt_* / backend-class use is the
+# legitimate backend implementation, not an app-layer bypass.
+# src/app/ui.chromium/backend.spl and the x86_32 wm host seam ARE the backend
+# implementation -- presenting a framebuffer via rt_winit_window_present_rgba
+# and binding a multiboot scanout is the job those files exist to do. They are
+# allowlisted here (the mechanism this gate documents for exactly that), not
+# baselined: a baseline entry would call them debt to be migrated, and there is
+# nothing below them to migrate onto.
+EXCLUDE_GLOBS="--glob !**/vendor/** --glob !**/node_modules/** --glob !src/app/interpreter/ffi/** --glob !src/lib/nogc_sync_mut/ui/** --glob !src/app/ui.chromium/backend.spl --glob !examples/09_embedded/simple_os/arch/**/wm_host_seam_entry.spl"
+
+# Positive include set: rg treats any positive --glob as an allowlist, so these
+# confine the scan to UI/rendering-bearing paths. Negative EXCLUDE_GLOBS still
+# apply on top. Keep this list in sync with the scan roots below.
+# NOTE: every include glob must end in *.spl. rg ORs positive globs, so leaving
+# a bare `--glob '*.spl'` on the command line would re-admit the whole tree and
+# silently neutralise this list (observed: 169 -> 169, no change).
+UI_INCLUDE_GLOBS="--glob **/ui/**/*.spl --glob **/gui*.spl --glob **/*_gui.spl --glob **/wm_*.spl --glob **/*_wm.spl --glob **/render*/**/*.spl --glob **/*render*.spl --glob **/*backend*.spl"
+
+RT_PATTERN='(extern\s+fn\s+rt_[a-z0-9_]+|\brt_[a-z0-9_]+\s*\()'
+
+# Post-filter for the rg passes above. rg cannot tell a comment from code, so a
+# candidate line is re-checked after its `#`-comment tail is removed. A `#`
+# inside a double-quoted string does not start a comment, so quoting is tracked.
+# Records stay verbatim ("path:line:content") for the reporter below.
+# $1 = POSIX ERE the comment-stripped code must still match.
+# (Patterns use [(] rather than \( so no backslash survives `awk -v`.)
+CODE_RT_RE='extern[[:blank:]]+fn[[:blank:]]+rt_[a-z0-9_]+|(^|[^A-Za-z0-9_])rt_[a-z0-9_]+[[:blank:]]*[(]'
+CODE_BACKEND_TYPE_RE='(^|[^A-Za-z0-9_])(MetalBackend|VulkanBackend|DirectXBackend|SoftwareBackend)'
+CODE_BACKEND_RE="${CODE_BACKEND_TYPE_RE}"'[[:blank:]]*([.][[:blank:]]*create[[:blank:]]*)?[(]'
+
+code_only() {
+    awk -v pat="$1" '{
+        orig = $0
+        # rg on Windows prints walked paths with `\` separators; normalize the
+        # path prefix to `/` so entries match the baseline on every host.
+        if (match(orig, /^[^:]*:[0-9]+:/)) {
+            pre = substr(orig, 1, RLENGTH)
+            bs = sprintf("%c", 92)
+            while ((k = index(pre, bs)) > 0) pre = substr(pre, 1, k - 1) "/" substr(pre, k + 1)
+            orig = pre substr(orig, RLENGTH + 1)
+        }
+        rest = orig
+        sub(/^[^:]*:[0-9]+:/, "", rest)
+        code = ""
+        inq = 0
+        n = length(rest)
+        for (i = 1; i <= n; i++) {
+            c = substr(rest, i, 1)
+            if (c == "\"") { inq = 1 - inq }
+            if (c == "#" && inq == 0) { break }
+            code = code c
+        }
+        if (code ~ pat) { print orig }
+    }'
+}
+
+scan_error() {
+    echo "ui_backend_isolation_ok=false"
+    echo "ERROR — incomplete UI backend scan: $1"
+    exit 2
+}
+
+run_selftest() {
+    _st_dir=$(mktemp -d) || return 2
+    mkdir -p "$_st_dir/ui" || { rm -rf "$_st_dir"; return 2; }
+    printf 'pub fn rt_selftest_local() -> i64:\n    1\nfn call_local() -> i64:\n    rt_selftest_local()\n' > "$_st_dir/ui/local.spl"
+    cat >"$_st_dir/ui/prose.spl" <<'PROSE'
+fn present():
+    """Present via VulkanBackend (honest
+    device readback) or SoftwareBackend (CPU).
+    MetalBackend() is an example.""" # """ DirectXBackend()
+    1
+PROSE
+    cat >"$_st_dir/ui/factory_prose.spl" <<'FACTORY_PROSE'
+fn explain():
+    """
+    VulkanBackend.create() is documentation only.
+    """
+    # DirectXBackend . create ()
+    val ordinary = "MetalBackend.create() # not a comment"
+    val escaped = "quote: \"SoftwareBackend.create()\""
+    val raw = r"raw {VulkanBackend.create()}"
+    val multiline = """
+        SoftwareBackend . create () is also text.
+    """
+    val raw_multi = r"""
+        {DirectXBackend.create()}
+    """
+    val escaped_braces = "{{VulkanBackend.create()}}"
+    val almost = NotVulkanBackend.create()
+    val other = VulkanBackend.create_info()
+    val backend_reference = VulkanBackend
+    (unrelated)
+    val factory_reference = MetalBackend.create
+    (other)
+FACTORY_PROSE
+    cat >"$_st_dir/ui/factory_pending.spl" <<'FACTORY_PENDING'
+fn build():
+    val unfinished = (VulkanBackend.
+FACTORY_PENDING
+    cat >"$_st_dir/ui/factory_remainder.spl" <<'FACTORY_REMAINDER'
+create())
+FACTORY_REMAINDER
+    if _st_local_output=$(sh "$0" --scan-dir "$_st_dir" 2>&1); then
+        _st_local_rc=0
+    else
+        _st_local_rc=$?
+    fi
+    printf 'extern fn rt_selftest_backend() -> i64\nfn call_backend() -> i64:\n    rt_selftest_backend()\n' > "$_st_dir/ui/local.spl"
+    cat >"$_st_dir/ui/interpolation.spl" <<'INTERPOLATION'
+fn build():
+    """Show # {VulkanBackend()}"""
+INTERPOLATION
+    cat >"$_st_dir/ui/trailing.spl" <<'TRAILING'
+fn build():
+    """Description
+    ends here."""; SoftwareBackend()
+TRAILING
+    cat >"$_st_dir/ui/following.spl" <<'FOLLOWING'
+fn build():
+    """Description.""" # """
+    DirectXBackend()
+FOLLOWING
+    cat >"$_st_dir/ui/factory.spl" <<'FACTORY'
+fn build():
+    VulkanBackend.create()
+    MetalBackend . create ()
+    pkg.DirectXBackend . create()
+    SoftwareBackend.create ()
+FACTORY
+    cat >"$_st_dir/ui/factory_interpolation.spl" <<'FACTORY_INTERPOLATION'
+fn build():
+    "show {VulkanBackend.create()} and {format("literal MetalBackend.create()", SoftwareBackend . create ())}"
+FACTORY_INTERPOLATION
+    cat >"$_st_dir/ui/factory_multiline.spl" <<'FACTORY_MULTILINE'
+fn build():
+    val direct = (VulkanBackend .
+        # Continue the same parenthesized call.
+        create
+        ())
+    val qualified = (pkg.SoftwareBackend
+        . create ())
+FACTORY_MULTILINE
+    if _st_backend_output=$(sh "$0" --scan-dir "$_st_dir" 2>&1); then
+        _st_backend_rc=0
+    else
+        _st_backend_rc=$?
+    fi
+    _st_failed=0
+    # A successful discovery followed by a partial search must not pass.
+    mkdir -p "$_st_dir/bin" "$_st_dir/empty"
+    cat >"$_st_dir/bin/rg" <<'STUB'
+#!/bin/sh
+if [ "$1" = --files ]; then
+    printf '%s\0' "$ST_FILE"
+    exit 0
+fi
+exit 2
+STUB
+    chmod +x "$_st_dir/bin/rg"
+    for _st_case in missing empty failed-search; do
+        _st_root=$_st_dir/$_st_case
+        _st_path=$PATH
+        if [ "$_st_case" = failed-search ]; then
+            _st_root=$_st_dir
+            _st_path=$_st_dir/bin:$PATH
+        fi
+        _st_rc=0
+        _st_output=$(PATH="$_st_path" ST_FILE="$_st_dir/ui/local.spl" sh "$0" --scan-dir "$_st_root" 2>&1) || _st_rc=$?
+        case "$_st_rc:$_st_output" in
+            2:*ui_backend_isolation_ok=false*ERROR*) ;;
+            *) echo "selftest: $_st_case must report ERROR, got $_st_rc: $_st_output" >&2; _st_failed=1 ;;
+        esac
+    done
+    for name in interpolation trailing following factory factory_interpolation factory_multiline; do
+        case "$_st_backend_output" in
+            *"ui_backend_isolation_new_violation=BACKEND:$_st_dir/ui/$name.spl"*) ;;
+            *) echo "selftest: backend construction missed in $name.spl" >&2; _st_failed=1 ;;
+        esac
+    done
+    _st_factory_hits=$(printf '%s\n' "$_st_backend_output" | awk -v p="$_st_dir/ui/factory.spl" 'index($0, p ":") == 1 { n++ } END { print n+0 }')
+    _st_interp_hits=$(printf '%s\n' "$_st_backend_output" | awk -v p="$_st_dir/ui/factory_interpolation.spl" 'index($0, p ":") == 1 { n++ } END { print n+0 }')
+    _st_multiline_hits=$(printf '%s\n' "$_st_backend_output" | awk -v p="$_st_dir/ui/factory_multiline.spl" 'index($0, p ":") == 1 { n++ } END { print n+0 }')
+    if [ "$_st_factory_hits" -ne 4 ] || [ "$_st_interp_hits" -ne 1 ] || [ "$_st_multiline_hits" -ne 2 ]; then
+        echo "selftest: expected four factory lines, one interpolated line and two multiline calls, got $_st_factory_hits, $_st_interp_hits and $_st_multiline_hits" >&2
+        _st_failed=1
+    fi
+    rm -rf "$_st_dir"
+    if [ "$_st_local_rc" -ne 0 ]; then
+        echo "selftest: local Simple rt_* definition/call must PASS, got rc=$_st_local_rc output='$_st_local_output'" >&2
+        _st_failed=1
+    fi
+    if [ "$_st_backend_rc" -ne 1 ]; then
+        echo "selftest: extern backend declaration/call must FAIL, got rc=$_st_backend_rc output='$_st_backend_output'" >&2
+        _st_failed=1
+    else
+        case "$_st_backend_output" in
+            *ui_backend_isolation_new_violation=RT:*) : ;;
+            *) echo "selftest: extern fixture did not report an RT violation: '$_st_backend_output'" >&2; _st_failed=1 ;;
+        esac
+    fi
+    [ "$_st_failed" -eq 0 ] || return 1
+    echo "PASS — check-ui-backend-isolation: selftest fixtures correct"
+}
+
+UPDATE_BASELINE=0
+SCAN_DIR_OVERRIDE=""
+SELFTEST=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest)
+            SELFTEST=1
+            shift
+            ;;
+        --update-baseline)
+            UPDATE_BASELINE=1
+            shift
+            ;;
+        --scan-dir)
+            SCAN_DIR_OVERRIDE="${2:-}"
+            [ -n "$SCAN_DIR_OVERRIDE" ] || scan_error "missing --scan-dir value"
+            shift 2
+            ;;
+        --scan-dir=*)
+            SCAN_DIR_OVERRIDE="${1#--scan-dir=}"
+            [ -n "$SCAN_DIR_OVERRIDE" ] || scan_error "missing --scan-dir value"
+            shift
+            ;;
+        *)
+            echo "check-ui-backend-isolation: unknown arg: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ "$SELFTEST" -eq 1 ]; then
+    run_selftest || exit $?
+    exit 0
+fi
+
+if [ -n "$SCAN_DIR_OVERRIDE" ]; then
+    set -- "$SCAN_DIR_OVERRIDE"
+else
+    set -- src/app examples src/lib/*/ui
+fi
+
+for root in "$@"; do
+    [ -d "$root" ] || scan_error "missing directory: $root"
+done
+if [ "$UPDATE_BASELINE" -eq 0 ]; then
+    [ -f "$BASELINE" ] && [ -r "$BASELINE" ] || scan_error "missing baseline: $BASELINE"
+fi
+tmp_dir="$(mktemp -d)" || scan_error "cannot create temporary directory"
+trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+
+raw_rt_hits="$tmp_dir/raw_rt_hits.txt"
+rt_hits="$tmp_dir/rt_hits.txt"
+extern_rt_symbols="$tmp_dir/extern_rt_symbols.txt"
+backend_hits="$tmp_dir/backend_hits.txt"
+current="$tmp_dir/current.txt"
+
+# Freeze the eligible paths before searching. A missing scanner, unreadable
+# file or empty inventory is different from a successful search with no hits.
+ui_files="$tmp_dir/ui_files"
+UI_INCLUDE_RE='(^|/)ui/|(^|/)gui[^/]*\.spl$|_gui\.spl$|(^|/)wm_[^/]*\.spl$|_wm\.spl$|(^|/)render[^/]*/|render[^/]*\.spl$|backend[^/]*\.spl$'
+UI_EXCLUDE_RE='(^|/)(vendor|node_modules)/|^src/app/interpreter/ffi/|^src/lib/nogc_sync_mut/ui/|^src/app/ui\.chromium/backend\.spl$|^examples/09_embedded/simple_os/arch/.*/wm_host_seam_entry\.spl$'
+if command -v rg >/dev/null 2>&1; then
+    set -f
+    # shellcheck disable=SC2086
+    rg --files -0 $UI_INCLUDE_GLOBS $EXCLUDE_GLOBS -- "$@" >"$ui_files" ||
+        scan_error "no UI files or failed discovery under $*"
+    set +f
+    scanner=rg
+else
+    find "$@" -type f -name '*.spl' -print >"$tmp_dir/all" || scan_error "find failed"
+    include="$UI_INCLUDE_RE" exclude="$UI_EXCLUDE_RE" awk '
+        { sub(/^[.][/]/, "") }
+        $0 ~ ENVIRON["include"] && $0 !~ ENVIRON["exclude"] { print }
+    ' "$tmp_dir/all" >"$tmp_dir/selected" || scan_error "filter failed"
+    tr '\n' '\0' <"$tmp_dir/selected" >"$ui_files" || scan_error "path conversion failed"
+    scanner=grep
+    RT_PATTERN=$CODE_RT_RE
+fi
+[ -s "$ui_files" ] || scan_error "no eligible UI files under $*"
+tr -cd '\0' <"$ui_files" >"$tmp_dir/count" || scan_error "inventory count failed"
+checked=$(wc -c <"$tmp_dir/count") || scan_error "inventory count failed"
+[ "$checked" -gt 0 ] || scan_error "empty inventory"
+
+search_ui() {
+    # Normalize no matches per batch, before xargs folds all nonzero statuses.
+    xargs -0 sh -c '
+        scanner=$1 pattern=$2
+        shift 2
+        if [ "$scanner" = rg ]; then
+            rg -n -H -e "$pattern" -- "$@"
+        else
+            grep -n -H -E -e "$pattern" -- "$@"
+        fi
+        rc=$?
+        [ "$rc" -le 1 ]
+    ' search-ui "$scanner" "$1" <"$ui_files" >"$tmp_dir/hits" || scan_error "$scanner search failed"
+    code_only "$2" <"$tmp_dir/hits" >"$3" || scan_error "code filtering failed"
+}
+search_ui "$RT_PATTERN" "$CODE_RT_RE" "$raw_rt_hits"
+# Check files in order so multiline strings can mask prose. Interpolation
+# enters a code frame, including when its expression opens another string.
+xargs -0 awk -v pat="$CODE_BACKEND_RE" -v backend="$CODE_BACKEND_TYPE_RE" '
+    BEGIN {
+        dot = "[[:blank:]]*[.]"
+        factory = backend dot "[[:blank:]]*create[[:blank:]]*[(]"
+        prefix = backend "(" dot "([[:blank:]]*create)?)?[[:blank:]]*$"
+    }
+    FNR == 1 { depth = 0; delimiter[0] = ""; grouping[0] = 0; pending = "" }
+    depth == 0 && grouping[0] == 0 && pending == "" &&
+        !index($0, "\"") && !index($0, "\047") && !index($0, "(") && !index($0, "[") && $0 !~ prefix { next }
+    {
+        code = ""
+        n = length($0)
+        for (i = 1; i <= n; i++) {
+            c = substr($0, i, 1)
+            if (delimiter[depth] != "") {
+                if (!raw[depth] && c == "\\") { i++; continue }
+                width = length(delimiter[depth])
+                if (substr($0, i, width) == delimiter[depth]) {
+                    depth--
+                    i += width - 1
+                    code = code ";"
+                } else if (!raw[depth] && delimiter[depth] != "\047" && c == "{") {
+                    if (substr($0, i, 2) == "{{") { i++; continue }
+                    delimiter[++depth] = ""
+                    braces[depth] = 1
+                    grouping[depth] = 1
+                    code = code ";"
+                }
+                continue
+            }
+            if (c == "#") break
+            if (c == "\"" || c == "\047") {
+                width = substr($0, i, 3) == "\"\"\"" ? 3 : 1
+                raw[depth + 1] = c == "\"" && i > 1 && substr($0, i - 1, 1) == "r" &&
+                    (i == 2 || substr($0, i - 2, 1) !~ /[A-Za-z0-9_]/)
+                delimiter[++depth] = substr($0, i, width)
+                i += width - 1
+                code = code ";"
+                continue
+            }
+            if (c == "(" || c == "[") grouping[depth]++
+            if ((c == ")" || c == "]") && grouping[depth] > 0) grouping[depth]--
+            if (depth > 0 && c == "{") braces[depth]++
+            if (depth > 0 && c == "}" && --braces[depth] == 0) depth--
+            code = code c
+        }
+        joined = pending " " code
+        if (code ~ pat || (pending != "" && joined ~ factory)) {
+            path = FILENAME
+            gsub(/\\/, "/", path)
+            print path ":" FNR ":" $0
+        }
+        # A trailing dot or an open group permits continuation across a line
+        # break. A complete standalone type or method reference does not.
+        pending = ""
+        if (delimiter[depth] == "" && match(joined, prefix)) {
+            candidate = substr(joined, RSTART, RLENGTH)
+            gsub(/[[:blank:]]+/, "", candidate)
+            if (grouping[depth] > 0 || candidate ~ /[.]$/) pending = candidate
+        }
+    }
+' <"$ui_files" >"$backend_hits" || scan_error "backend scan failed"
+
+# An rt_* call is a backend bypass only when an extern declaration owns the
+# symbol. Index declarations from the source tree and any fixture scan root;
+# local Simple definitions and calls with the same spelling are not backend
+# primitives. Strip comments here too so a comment cannot supply a declaration.
+find src "$@" -type f -name '*.spl' ! -path '*/vendor/*' ! -path '*/node_modules/*' -print0 >"$tmp_dir/sources" ||
+    scan_error "extern discovery failed"
+[ -s "$tmp_dir/sources" ] || scan_error "no extern sources"
+xargs -0 awk '/extern[[:blank:]]+fn[[:blank:]]+rt_/ {
+        code = ""
+        inq = 0
+        n = length($0)
+        for (i = 1; i <= n; i++) {
+            c = substr($0, i, 1)
+            if (c == "\"") { inq = 1 - inq }
+            if (c == "#" && inq == 0) { break }
+            code = code c
+        }
+        if (match(code, /extern[[:blank:]]+fn[[:blank:]]+rt_[a-z0-9_]+/)) {
+            symbol = substr(code, RSTART, RLENGTH)
+            sub(/^extern[[:blank:]]+fn[[:blank:]]+/, "", symbol)
+            print symbol
+        }
+    }' <"$tmp_dir/sources" >"$extern_rt_symbols" || scan_error "extern indexing failed"
+
+# Keep only candidate lines containing at least one call to an indexed extern.
+awk -v symbols="$extern_rt_symbols" '
+    BEGIN {
+        while ((status = getline symbol < symbols) > 0) backed[symbol] = 1
+        if (status < 0) exit 2
+    }
+    {
+        orig = $0
+        rest = orig
+        sub(/^[^:]*:[0-9]+:/, "", rest)
+        code = ""
+        inq = 0
+        n = length(rest)
+        for (i = 1; i <= n; i++) {
+            c = substr(rest, i, 1)
+            if (c == "\"") { inq = 1 - inq }
+            if (c == "#" && inq == 0) { break }
+            code = code c
+        }
+        while (match(code, /rt_[a-z0-9_]+[[:blank:]]*[(]/)) {
+            symbol = substr(code, RSTART, RLENGTH)
+            sub(/[[:blank:]]*[(]$/, "", symbol)
+            if (symbol in backed) { print orig; next }
+            code = substr(code, RSTART + RLENGTH)
+        }
+    }
+' "$raw_rt_hits" >"$rt_hits" || scan_error "extern matching failed"
+
+awk -F: 'NF {print "RT:" $1}' "$rt_hits" >"$tmp_dir/entries" || scan_error "RT report failed"
+awk -F: 'NF {print "BACKEND:" $1}' "$backend_hits" >>"$tmp_dir/entries" || scan_error "backend report failed"
+sort -u "$tmp_dir/entries" >"$current" || scan_error "sorting failed"
+current_total=$(awk 'END {print NR}' "$current") || scan_error "finding count failed"
+
+if [ "$UPDATE_BASELINE" -eq 1 ]; then
+    cp "$current" "$BASELINE"
+    echo "ui_backend_isolation_baseline_updated=$current_total"
+    exit 0
+fi
+
+print_lines_for_path() {
+    # $1 = hits file, $2 = path — exact match on the first colon-delimited field.
+    awk -F: -v p="$2" '$1==p' "$1"
+}
+
+new_count=0
+while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    if grep -qxF "$entry" "$BASELINE"; then
+        continue
+    else
+        [ "$?" -eq 1 ] || scan_error "baseline lookup failed"
+        cat_prefix="${entry%%:*}"
+        path="${entry#*:}"
+        echo "ui_backend_isolation_new_violation=$entry"
+        case "$cat_prefix" in
+            RT) print_lines_for_path "$rt_hits" "$path" ;;
+            BACKEND) print_lines_for_path "$backend_hits" "$path" ;;
+        esac
+        new_count=$((new_count + 1))
+    fi
+done <"$current"
+
+# Baseline entries no longer reproduced — candidates for shrinking the baseline.
+# Skipped under --scan-dir: that mode scans an arbitrary directory (e.g. a test
+# fixture), so a mismatch against the whole-repo baseline is not "staleness",
+# just scope difference.
+if [ -z "$SCAN_DIR_OVERRIDE" ] && [ -f "$BASELINE" ]; then
+    while IFS= read -r b; do
+        [ -n "$b" ] || continue
+        # '#'-prefixed lines are human annotations (ratchet-absorb provenance,
+        # e.g. source commits) — not violation entries; skip them.
+        case "$b" in
+            \#*) continue ;;
+        esac
+        if grep -qxF "$b" "$current"; then
+            continue
+        else
+            [ "$?" -eq 1 ] || scan_error "stale entry lookup failed"
+            echo "ui_backend_isolation_baseline_stale=$b"
+        fi
+    done <"$BASELINE"
+fi
+
+# Count only real entries: exclude '#' annotation lines and blanks.
+baseline_total=$(awk 'NF && !/^#/ {n++} END {print n+0}' "$BASELINE") || scan_error "baseline count failed"
+echo "ui_backend_isolation_checked=$checked"
+echo "ui_backend_isolation_baselined=$baseline_total"
+echo "ui_backend_isolation_current=$current_total"
+echo "ui_backend_isolation_new=$new_count"
+
+if [ "$new_count" -gt 0 ]; then
+    echo "ui_backend_isolation_ok=false"
+    echo "FAIL — $checked UI files checked, $new_count new violations"
+    exit 1
+fi
+echo "ui_backend_isolation_ok=true"
+echo "PASS — $checked UI files checked, 0 new violations"

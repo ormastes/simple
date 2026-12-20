@@ -1,0 +1,182 @@
+# AUTHORED_UNRUN. Public RFC 8032 test seeds below are test vectors, never
+# production credentials. No key files, provisioning, deployment or live signing.
+use std.spec.*
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
+use app.pkg.registry_snapshot_export.{PackageReviewedArtifactLocation, PackageReviewedReleaseExport,
+    PackageSnapshotExportInput, PackageSnapshotSigningRole, PackageUnsignedRegistryObject,
+    PackageUnsignedSnapshotExport, export_unsigned_package_snapshot}
+use app.pkg.registry_snapshot_signing.{PackageSnapshotSigningScope, PackageSnapshotRoleSeeds,
+    PackageSnapshotDetachedSignatures, sign_package_snapshot_export}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.binary_inspect.{hex_char_value}
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+
+fn _signing_test_hex(value: text) -> [u8]:
+    var bytes: [u8] = []
+    var index = 0
+    while index < value.byte_len():
+        val high = hex_char_value(value.substring(index, index + 1))
+        val low = hex_char_value(value.substring(index + 1, index + 2))
+        if high < 0 or low < 0:
+            panic("Invalid fixed public test vector")
+        bytes.push((high * 16 + low) as u8)
+        index = index + 2
+    bytes
+
+fn _signing_test_digest(bytes: [u8]) -> text:
+    match package_bytes_sha256(bytes):
+        case Ok(value): value
+        case Err(reason): panic("Signing fixture hash failed: " + reason)
+
+fn _signing_test_release() -> PackageReviewedReleaseExport:
+    val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@test/greeting", version: "1.0.0", kind: "library")
+    val archive_digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val package = SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)})
+    val artifact = SdnValue.Dict({"sha256": SdnValue.String(archive_digest), "length": SdnValue.Int(4096),
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"), "package": package,
+        "dependencies": SdnValue.Array([]), "artifacts": SdnValue.Array([artifact])})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(record) + "\n")
+    PackageReviewedReleaseExport(publisher_id: "fixture-publisher",
+        sidecar: PackageReleaseSidecarBinding(identity: identity, sha256: _signing_test_digest(bytes), length: bytes.len()),
+        sidecar_bytes: bytes, locations: [PackageReviewedArtifactLocation(sha256: archive_digest, length: 4096,
+            https: "https://publisher.example/releases/greeting.spk")])
+
+fn _signing_test_export() -> PackageUnsignedSnapshotExport:
+    val input = PackageSnapshotExportInput(registry: "simple.fixture", generation: 1, previous_generation: 0,
+        policy_revision: 1, previous_policy_revision: 0, previous_denial_content_sha256: None,
+        issued_unix_seconds: 100, expires_unix_seconds: 200, now_unix_seconds: 110,
+        snapshot_public_key: _signing_test_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+        release_shard_public_key: _signing_test_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"),
+        releases: [_signing_test_release()], denials: [])
+    match export_unsigned_package_snapshot(input):
+        case Ok(value): value
+        case Err(reason): panic("Signing fixture export failed: " + reason)
+
+fn _signing_test_scope(approved: PackageUnsignedSnapshotExport) -> PackageSnapshotSigningScope:
+    # The test harness owns this fixed fixture. Production must obtain these
+    # digest bindings independently from approved state, never untrusted input.
+    PackageSnapshotSigningScope(registry: "simple.fixture", generation: 1, policy_revision: 1, now_unix_seconds: 110,
+        snapshot_sha256: approved.snapshot.sha256, denial_content_sha256: approved.denial_content_sha256,
+        snapshot_public_key: _signing_test_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+        release_shard_public_key: _signing_test_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"))
+
+fn _signing_test_seeds() -> PackageSnapshotRoleSeeds:
+    PackageSnapshotRoleSeeds(
+        snapshot_seed: _signing_test_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+        release_shard_seed: _signing_test_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+
+fn _signing_test_result(unsigned: PackageUnsignedSnapshotExport, scope: PackageSnapshotSigningScope,
+        seeds: PackageSnapshotRoleSeeds) -> PackageSnapshotDetachedSignatures:
+    match sign_package_snapshot_export(unsigned, scope, seeds):
+        case Ok(value): value
+        case Err(reason): panic("Fixture signing failed: " + reason)
+
+fn _signing_test_refused(unsigned: PackageUnsignedSnapshotExport, scope: PackageSnapshotSigningScope,
+        seeds: PackageSnapshotRoleSeeds) -> bool:
+    match sign_package_snapshot_export(unsigned, scope, seeds):
+        case Ok(_): false
+        case Err(_): true
+
+fn _signing_test_refused_with(unsigned: PackageUnsignedSnapshotExport, scope: PackageSnapshotSigningScope,
+        seeds: PackageSnapshotRoleSeeds, diagnostic: text) -> bool:
+    match sign_package_snapshot_export(unsigned, scope, seeds):
+        case Ok(_): false
+        case Err(reason): reason.contains(diagnostic)
+
+describe "scoped detached registry snapshot signing":
+    it "returns verified detached signatures over the exact two role-bound requests":
+        val unsigned = _signing_test_export()
+        val scope = _signing_test_scope(unsigned)
+        val result = _signing_test_result(unsigned, scope, _signing_test_seeds())
+        expect(result.registry).to_equal(scope.registry)
+        expect(result.snapshot_sha256).to_equal(scope.snapshot_sha256)
+        expect(result.signatures.len()).to_equal(2)
+        for index in 0..result.signatures.len():
+            val signed = result.signatures[index]
+            val expected = unsigned.signing_requests[index]
+            expect(signed.signature_path).to_equal(expected.signature_path)
+            expect(signed.object_path).to_equal(expected.object.relative_path)
+            expect(signed.object_sha256).to_equal(expected.object.sha256)
+            expect(signed.public_key).to_equal(expected.expected_public_key)
+            expect(signed.bytes.len()).to_equal(64)
+            expect(pure_ed25519_verify(signed.public_key, expected.object.bytes, signed.bytes)).to_be(true)
+            expect(pure_ed25519_verify(signed.public_key, text_to_bytes_linear("different bytes"), signed.bytes)).to_be(false)
+
+    it "refuses seeds with the wrong length or a swapped role before returning signatures":
+        val unsigned = _signing_test_export()
+        val scope = _signing_test_scope(unsigned)
+        val seeds = _signing_test_seeds()
+        val short = PackageSnapshotRoleSeeds(snapshot_seed: [], release_shard_seed: seeds.release_shard_seed)
+        expect(_signing_test_refused(unsigned, scope, short)).to_be(true)
+        val swapped = PackageSnapshotRoleSeeds(snapshot_seed: seeds.release_shard_seed, release_shard_seed: seeds.snapshot_seed)
+        expect(_signing_test_refused(unsigned, scope, swapped)).to_be(true)
+
+    it "requires the separately reviewed root, counters, denial projection and distinct expected keys":
+        val unsigned = _signing_test_export()
+        val seeds = _signing_test_seeds()
+        var scope = _signing_test_scope(unsigned)
+        scope.snapshot_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        expect(_signing_test_refused(unsigned, scope, seeds)).to_be(true)
+        scope = _signing_test_scope(unsigned)
+        scope.generation = 2
+        expect(_signing_test_refused(unsigned, scope, seeds)).to_be(true)
+        scope = _signing_test_scope(unsigned)
+        scope.denial_content_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        expect(_signing_test_refused(unsigned, scope, seeds)).to_be(true)
+        scope = _signing_test_scope(unsigned)
+        scope.release_shard_public_key = scope.snapshot_public_key
+        expect(_signing_test_refused(unsigned, scope, seeds)).to_be(true)
+
+    it "refuses forged request bytes, path traversal, role substitution and missing or duplicated requests":
+        val unsigned = _signing_test_export()
+        val scope = _signing_test_scope(unsigned)
+        val seeds = _signing_test_seeds()
+        var changed = unsigned
+        var request = unsigned.signing_requests[0]
+        var object = request.object
+        object.bytes = text_to_bytes_linear("forged bytes")
+        request.object = object
+        changed.signing_requests = [request, unsigned.signing_requests[1]]
+        expect(_signing_test_refused(changed, scope, seeds)).to_be(true)
+        request = unsigned.signing_requests[0]
+        request.signature_path = "../snapshot.ed25519"
+        changed.signing_requests = [request, unsigned.signing_requests[1]]
+        expect(_signing_test_refused(changed, scope, seeds)).to_be(true)
+        request = unsigned.signing_requests[0]
+        request.role = PackageSnapshotSigningRole.Snapshot
+        changed.signing_requests = [request, unsigned.signing_requests[1]]
+        expect(_signing_test_refused(changed, scope, seeds)).to_be(true)
+        changed.signing_requests = []
+        expect(_signing_test_refused(changed, scope, seeds)).to_be(true)
+        changed.signing_requests = [unsigned.signing_requests[0], unsigned.signing_requests[0]]
+        expect(_signing_test_refused(changed, scope, seeds)).to_be(true)
+
+    it "rejects missing, duplicated or unreferenced metadata instead of signing an arbitrary public model":
+        val unsigned = _signing_test_export()
+        val scope = _signing_test_scope(unsigned)
+        val seeds = _signing_test_seeds()
+        var changed = unsigned
+        changed.objects = []
+        expect(_signing_test_refused_with(changed, scope, seeds, "missing a referenced metadata object")).to_be(true)
+        var duplicates: [PackageUnsignedRegistryObject] = []
+        for object in unsigned.objects:
+            duplicates.push(object)
+        duplicates.push(unsigned.objects[0])
+        changed.objects = duplicates
+        expect(_signing_test_refused_with(changed, scope, seeds, "duplicate metadata objects")).to_be(true)
+        val extra_bytes = text_to_bytes_linear("{{unreferenced: true}}\n")
+        val digest = _signing_test_digest(extra_bytes)
+        var extras: [PackageUnsignedRegistryObject] = []
+        for object in unsigned.objects:
+            extras.push(object)
+        extras.push(PackageUnsignedRegistryObject(relative_path: "objects/sha256/" + digest + ".sdn", sha256: digest, bytes: extra_bytes))
+        changed.objects = extras
+        expect(_signing_test_refused_with(changed, scope, seeds, "not reachable from the reviewed snapshot")).to_be(true)

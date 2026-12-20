@@ -1,0 +1,135 @@
+"""Physical qualification through the configured strict Vulkan ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_distinct_u32_ir.{ProcessingDbDistinctU32Ir, processing_db_distinct_u32_cpu}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_last_error, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+    for attempt in 0..200000:
+        match ready.observe(ticket):
+            case Ok(ProcessingObservation.Pending): pass
+            case Ok(ProcessingObservation.Terminal(completion)):
+                if not processing_tickets_match(completion.ticket, ticket): return Err("distinct-ticket-mismatch")
+                return ready.take_result(ticket)
+            case Ok(ProcessingObservation.Unknown): return Err("distinct-completion-unknown")
+            case Err(reason): return Err(reason)
+    Err("distinct-completion-timeout")
+
+fn distinct_rows(result: ProcessingSosixResult) -> [i64]:
+    match result.output:
+        case ProcessingCpuOutput.DistinctU32(rows): rows
+        case _:
+            assert(false)
+            []
+
+fn distinct_input(count: i64) -> ProcessingDbDistinctU32Ir:
+    var keys: [u32] = []
+    var present: [bool] = []
+    for row in 0..count:
+        keys.push(row.to_u32())
+        present.push(true)
+    ProcessingDbDistinctU32Ir(keys: ProcessingDbJoinU32Column(values: keys, present: present),
+        include_missing: false, max_rows: count)
+
+fn check_vulkan(result: ProcessingSosixResult, device_uuid: text, driver_uuid: text,
+        logical_bytes: u64, readback_bytes: u64):
+    assert(result.origin == ProcessingBackendOrigin.Vulkan)
+    assert(result.completion.completion.transferred == logical_bytes)
+    assert(result.device_readback_bytes.unwrap() == readback_bytes)
+    match result.device:
+        case ProcessingDeviceEvidence.Vulkan(selected):
+            assert(selected.device_uuid == device_uuid and selected.driver_uuid == driver_uuid)
+        case _: assert(false)
+
+fn main() -> i64:
+    if processing_selected_backend() != ProcessingBackendProfile.VulkanStrict: return 1
+    if not vulkan_init():
+        val reason = vulkan_last_error()
+        print("Vulkan initialization failed: {reason}")
+        return 2
+    val token = vulkan_get_device()
+    val identity = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_identity_v1(token).unwrap()
+    val session = SosixCapabilityRef(slot: 52u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val keys = ProcessingDbJoinU32Column(values: [0xffffffffu32, 123u32, 0u32, 0xffffffffu32, 77u32, 0u32],
+        present: [true, false, true, true, false, true])
+    val capped = ProcessingDbDistinctU32Ir(keys: keys, include_missing: true, max_rows: 2)
+    val capped_plan = ready.prepare(ProcessingCpuOperation.DistinctU32(capped)).unwrap()
+    assert(ready.submit(capped_plan).unwrap_err() == "db-distinct-output-limit")
+    assert(ready.prepare(ProcessingCpuOperation.DistinctU32(distinct_input(4097))).unwrap_err() == "vulkan-distinct-u32-capacity")
+
+    val ir = ProcessingDbDistinctU32Ir(keys: keys, include_missing: true, max_rows: 3)
+    val operation = ProcessingCpuOperation.DistinctU32(ir)
+    val plan = ready.prepare(operation).unwrap()
+    val ticket = ready.submit(plan).unwrap()
+    assert(ticket.operation.generation == 1u32 and ticket.operation.slot == 7u32 and ticket.binding.session.slot == 52u32)
+    match ready.take_result_with_disposition(ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: assert(false)
+    val success = finish(ready, ticket).unwrap()
+    check_vulkan(success, identity.device_uuid, identity.driver_uuid, 24u64, 68u64)
+    val expected = processing_db_distinct_u32_cpu(ir).unwrap()
+    assert(distinct_rows(success) == expected and expected == [0, 1, 2])
+    assert(ready.take_result(ticket).is_err())
+
+    val full_plan = ready.prepare(ProcessingCpuOperation.DistinctU32(distinct_input(4096))).unwrap()
+    val full_ticket = ready.submit(full_plan).unwrap()
+    assert(full_ticket.operation.generation == 2u32 and full_ticket.binding.provider_generation == ticket.binding.provider_generation)
+    val full = finish(ready, full_ticket).unwrap()
+    check_vulkan(full, identity.device_uuid, identity.driver_uuid, 32768u64, 81928u64)
+    val all_rows = distinct_rows(full)
+    assert(all_rows.len() == 4096)
+    for row in 0..all_rows.len():
+        assert(all_rows[row] == row)
+
+    val absent = ProcessingDbJoinU32Column(values: [0xffffffffu32, 9u32], present: [false, false])
+    val excluded = ProcessingDbDistinctU32Ir(keys: absent, include_missing: false, max_rows: 0)
+    val excluded_plan = ready.prepare(ProcessingCpuOperation.DistinctU32(excluded)).unwrap()
+    val excluded_ticket = ready.submit(excluded_plan).unwrap()
+    val excluded_result = finish(ready, excluded_ticket).unwrap()
+    check_vulkan(excluded_result, identity.device_uuid, identity.driver_uuid, 0u64, 8u64)
+    assert(distinct_rows(excluded_result).len() == 0)
+
+    val empty_plan = ready.prepare(ProcessingCpuOperation.DistinctU32(distinct_input(0))).unwrap()
+    val empty_ticket = ready.submit(empty_plan).unwrap()
+    val empty = finish(ready, empty_ticket).unwrap()
+    assert(empty_ticket.operation.generation == 4u32)
+    assert(empty.origin == ProcessingBackendOrigin.NoWork and empty.device_readback_bytes.unwrap() == 0u64)
+    assert(empty.completion.completion.transferred == 0u64 and distinct_rows(empty).len() == 0)
+    match empty.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: assert(false)
+    assert(control.revoke() and owner.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 7u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    val hybrid_ready = hybrid_control.operations
+    assert(hybrid_ready.submit(plan).unwrap_err() == "processing-ready-plan-scope-mismatch")
+    val hybrid_plan = hybrid_ready.prepare(operation).unwrap()
+    val hybrid_ticket = hybrid_ready.submit(hybrid_plan).unwrap()
+    val host = finish(hybrid_ready, hybrid_ticket).unwrap()
+    assert(host.origin == ProcessingBackendOrigin.Host and host.device_readback_bytes.unwrap() == 0u64)
+    assert(host.completion.completion.transferred == 24u64 and distinct_rows(host) == expected)
+    match host.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: assert(false)
+    assert(hybrid_control.revoke() and hybrid.shutdown() and vulkan_shutdown())
+    print("PASS configured strict Vulkan distinct on one ready scope with physical cap and Hybrid parity")
+    0

@@ -1,0 +1,100 @@
+# Unit-aware import admission (semantic_library_units.md §5 item 5).
+#
+# Pure: the caller supplies the declarations (library_unit_decl_parse_v1) and
+# repo-relative paths. A path belongs to the unit with the most specific
+# source entry containing it: `project.source_paths` entries when listed, else
+# the manifest directory. Files beat directories, a nested manifest beats its
+# parent, and a sibling sharing only a name prefix never matches.
+#
+# Enforcement is keyed on the IMPORTER: only an importer whose unit lists its
+# sources is checked, so a tree with no listed unit (today's: src/lib is one
+# directory unit) is inert by construction. A checked import must land in the
+# importer's own unit or a DIRECT dependency (§4 lists direct dependencies
+# exhaustively); anything else, including a target no declared unit owns, is
+# an error, never a silent pick. Files no unit owns are one implicit client
+# unit, except under the scope's GOVERNED roots (set only by the opt-in, Fable
+# ruling item 7: src/lib, src/compiler, src/app): a governed file no unit owns
+# is LIBRARY_UNIT_IMPORTER_UNOWNED, and under the opt-in the client unit may
+# not import the unchecked rt-base loader (sffi/dynamic.spl) directly --
+# LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER. Directory units (no source list) are
+# still not enforced as importers: their dependency rule waits for the
+# compiler/app unit manifests.
+
+use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1}
+
+pub struct LibraryUnitScopeV1:
+    units: [LibraryUnitDeclV1]
+    # Repo-relative roots whose every file must belong to a declared unit;
+    # empty unless the opt-in is on.
+    governed: [text]
+
+pub fn library_unit_scope_v1(decls: [LibraryUnitDeclV1]) -> LibraryUnitScopeV1:
+    LibraryUnitScopeV1(units: decls, governed: [])
+
+pub fn library_unit_governed_scope_v1(decls: [LibraryUnitDeclV1], governed: [text]) -> LibraryUnitScopeV1:
+    LibraryUnitScopeV1(units: decls, governed: governed)
+
+fn _library_unit_within_v1(path: text, entry: text) -> bool:
+    if entry == "" or entry == ".":
+        return not path.starts_with("../") and not path.starts_with("/")
+    path == entry or path.starts_with(entry + "/")
+
+# Index of the owning unit, -1 when none.
+fn _library_unit_owner_index_v1(scope: LibraryUnitScopeV1, path: text) -> i64:
+    var best = -1
+    var best_len: i64 = -1
+    var i = 0
+    while i < scope.units.len():
+        val u = scope.units[i]
+        val entries = if u.sources.len() > 0: u.sources else: [u.dir]
+        for e in entries:
+            if _library_unit_within_v1(path, e):
+                # A whole-file match outranks any directory of equal text length.
+                val score = if path == e: e.byte_len() + 1 else: e.byte_len()
+                if score > best_len:
+                    best_len = score
+                    best = i
+        i = i + 1
+    best
+
+# The governed root containing `path`, "" when none.
+fn _library_unit_governed_root_v1(scope: LibraryUnitScopeV1, path: text) -> text:
+    for r in scope.governed:
+        if _library_unit_within_v1(path, r):
+            return r
+    ""
+
+# The unchecked rt-base loader (std.nogc_sync_mut.sffi.dynamic, also reached
+# as std.sffi.dynamic): keyed on the resolved file, so every alias is caught.
+val _LIBRARY_UNIT_UNCHECKED_LOADER_V1: text = "src/lib/nogc_sync_mut/sffi/dynamic.spl"
+
+pub fn library_unit_owner_v1(scope: LibraryUnitScopeV1, path: text) -> text:
+    val i = _library_unit_owner_index_v1(scope, path)
+    if i < 0: "" else: scope.units[i].name
+
+pub fn library_unit_import_check_v1(scope: LibraryUnitScopeV1, importer: text,
+        target: text, module_path: text) -> Result<(), text>:
+    val ii = _library_unit_owner_index_v1(scope, importer)
+    if ii < 0:
+        # Files outside the governed roots (user code, test/, examples/) are
+        # one implicit client unit; a governed file no unit owns is an error,
+        # never an unchecked importer.
+        val root = _library_unit_governed_root_v1(scope, importer)
+        if root != "":
+            return Err("LIBRARY_UNIT_IMPORTER_UNOWNED: {importer} is under the governed root {root} but no declared unit owns it; import '{module_path}' cannot be checked")
+        if scope.governed.len() > 0 and target == _LIBRARY_UNIT_UNCHECKED_LOADER_V1:
+            return Err("LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER: import '{module_path}' in {importer} (implicit client unit) resolves to the unchecked rt-base loader {target}; a client loads through a unit's checked API (std.sffi.dynamic_signed, or a governed unit's DynLoadPolicyV1 caller)")
+        return Ok(())
+    val iu = scope.units[ii]
+    if iu.sources.len() == 0:
+        return Ok(())
+    val ti = _library_unit_owner_index_v1(scope, target)
+    if ti == ii:
+        return Ok(())
+    if ti < 0:
+        return Err("LIBRARY_UNIT_IMPORT_UNDECLARED: import '{module_path}' in {importer} (unit '{iu.name}') resolves to {target}, which no declared unit owns")
+    val tu = scope.units[ti]
+    for dep in iu.deps:
+        if dep == tu.dir:
+            return Ok(())
+    Err("LIBRARY_UNIT_IMPORT_UNDECLARED: import '{module_path}' in {importer} (unit '{iu.name}') resolves to {target} in unit '{tu.name}', which '{iu.name}' does not declare as a dependency")

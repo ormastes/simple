@@ -1,0 +1,58 @@
+# Native-build smoke probe for std.spec expect_panic / expect_panic_with / spec_catch_panic.
+# Built with `--backend cranelift --runtime-bundle core-c-bootstrap --entry-closure`.
+
+use std.spec.*
+use std.spec.{expect_panic, expect_panic_with, spec_catch_panic, print_summary, get_exit_code}
+
+fn _native_panic_at(depth: i64, limit: i64) -> i64:
+    if depth >= limit:
+        panic("invariant broken at depth {depth}")
+    _native_panic_at(depth + 1, limit)
+
+fn _native_add(a: i64, b: i64) -> i64:
+    a + b
+
+fn main() -> i64:
+    describe "native expect_panic":
+        it "catches a direct panic and returns its message":
+            val msg = expect_panic(fn(): panic("capacity exceeded: 8 of 8"))
+            expect(msg).to_equal("capacity exceeded: 8 of 8")
+            expect(_native_add(2, 3)).to_equal(5)
+
+        it "catches a panic raised through nested calls":
+            val msg = expect_panic(fn(): _native_panic_at(0, 3))
+            expect(msg).to_equal("invariant broken at depth 3")
+
+        it "supports multiple expect_panic calls in one example":
+            val m1 = expect_panic(fn(): panic("first boom"))
+            expect(m1).to_equal("first boom")
+            val m2 = expect_panic_with(fn(): panic("second boom"), "second")
+            expect(m2).to_equal("second boom")
+
+        it "supports nested expect_panic inside a panicking block":
+            val outer = expect_panic(fn():
+                val inner = expect_panic(fn(): panic("inner"))
+                panic("outer saw " + inner)
+            )
+            expect(outer).to_equal("outer saw inner")
+
+        it "matches message fragment in expect_panic_with":
+            val msg = expect_panic_with(fn(): _native_panic_at(0, 1), "invariant broken")
+            expect(msg).to_equal("invariant broken at depth 1")
+
+        it "returns None from spec_catch_panic when block completes normally":
+            val res = spec_catch_panic(fn(): _native_add(1, 2))
+            expect(res.is_none()).to_equal(true)
+
+        it "returns Some(message) from spec_catch_panic when block panics":
+            val res = spec_catch_panic(fn(): panic("boundary"))
+            expect(res ?? "").to_equal("boundary")
+
+        it "preserves multi-byte UTF-8 panic messages across extraction and replay":
+            val msg = expect_panic_with(fn(): panic("패닉 café"), "café")
+            expect(msg).to_equal("패닉 café")
+            val next_msg = expect_panic(fn(): panic("after utf8"))
+            expect(next_msg).to_equal("after utf8")
+
+    print_summary()
+    return get_exit_code()

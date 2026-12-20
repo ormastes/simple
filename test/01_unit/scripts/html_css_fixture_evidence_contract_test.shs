@@ -1,0 +1,78 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+cd "$root"
+mkdir -p "$root/build"
+work=$(mktemp -d "$root/build/html-css-fixture-evidence.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+checker=scripts/check/check-html-css-rendering-manifest-traceability.shs
+
+python3 - "$checker" "$work" <<'PY'
+from pathlib import Path
+import json
+import re
+import sys
+
+checker = Path(sys.argv[1]).read_text()
+work = Path(sys.argv[2])
+fixture_source = Path("scripts/check/check-electron-simple-web-layout-bitmap-evidence.shs").read_text()
+css_source = Path("scripts/check/check-html-css-sspec-traceability.shs").read_text()
+tags = re.search(r'FALLBACK_HTML_TAGS = """(.*?)"""\.split\(\)', checker, re.S).group(1).split()
+css_set = re.search(r"CSS_SUPPORTED\s*=\s*\{(.*?)\n\}", css_source, re.S).group(1)
+properties = re.findall(r'"([^"]+)"', css_set)
+scenes = re.findall(r'if "\$SCENE" == "([^"]+)":\n\s*html = "', fixture_source)
+assert len(scenes) > 49 and "div" in tags and len(properties) > 30
+
+tags_markup = " ".join(f"<{name}>" for name in tags)
+declarations = " ".join(f"{name}:decoy;" for name in properties)
+
+def write(name, markup):
+    lines = [f'if "$SCENE" == "{scene}":\n    html = {json.dumps(markup)}\n' for scene in scenes]
+    (work / name).write_text("".join(lines))
+
+write("comments", f"<!-- {tags_markup} {declarations} -->")
+write("inert", f"<div data-css='{declarations}'>{declarations}</div>"
+              f"<textarea>{tags_markup}</textarea><style>/* {declarations} */</style>")
+PY
+
+run_traceability() {
+    name=$1
+    BUILD_DIR="$work/$name-out" REPORT_PATH="$work/$name-out/report.md" \
+        HTML_CSS_RENDERING_MANIFEST_FETCH=0 sh "$checker" > "$work/$name.log" 2>&1
+}
+
+run_traceability genuine || { cat "$work/genuine.log"; exit 1; }
+grep -Fxq 'html_css_rendering_manifest_traceability_evidence_scope=fixture-structure' "$work/genuine-out/evidence.env"
+grep -Fxq 'html_css_rendering_manifest_traceability_status=pass' "$work/genuine-out/evidence.env"
+
+for name in comments inert; do
+    rc=0
+    HTML_CSS_RENDERING_FIXTURE_PATH="$work/$name" run_traceability "$name" || rc=$?
+    [ "$rc" -eq 1 ] || { cat "$work/$name.log"; exit 1; }
+    grep -Fxq 'html_css_rendering_manifest_traceability_status=fail' "$work/$name-out/evidence.env"
+    grep -Fxq 'html_css_rendering_manifest_traceability_css_property_covered_count=0' "$work/$name-out/evidence.env"
+done
+grep -Fxq 'html_css_rendering_manifest_traceability_html_tag_fixture_covered_count=0' "$work/comments-out/evidence.env"
+grep -Fxq 'html_css_rendering_manifest_traceability_html_tag_covered=div,style,textarea' "$work/inert-out/evidence.env"
+
+rc=0
+BUILD_DIR="$work/full" REPORT_PATH="$work/full/report.md" HTML_CSS_RENDERING_MANIFEST_FETCH=0 \
+    HTML_CSS_SSPEC_FETCH=0 sh scripts/check/check-html-css-full-rendering-goal-status.shs > "$work/full.log" 2>&1 || rc=$?
+case "$rc" in
+    0|1) ;;
+    2)
+        grep -Fxq 'html_css_full_rendering_goal_sspec_status=evidence-blocked' "$work/full/evidence.env" ||
+            { cat "$work/full.log"; exit 1; }
+        ;;
+    *) cat "$work/full.log"; exit 1 ;;
+esac
+grep -Fxq 'html_css_full_rendering_goal_rendering_manifest_evidence_scope=fixture-structure' "$work/full/evidence.env"
+grep -Fxq 'html_css_full_rendering_goal_rendering_manifest_status=pass' "$work/full/evidence.env"
+for metric in html_tag implemented_css full_css animation_css; do
+    grep -Fxq "html_css_full_rendering_goal_${metric}_rendered_count=0" "$work/full/evidence.env"
+done
+if grep -Fxq 'html_css_full_rendering_goal_ready_status=pass' "$work/full/evidence.env"; then
+    echo 'Fixture structure unexpectedly admitted full rendering readiness' >&2
+    exit 1
+fi
+echo 'PASS: genuine fixture structure admitted, inert inputs rejected, and no rendered-feature credit from fixture structure'

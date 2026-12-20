@@ -1,0 +1,139 @@
+# @cover src/lib/nogc_sync_mut/database/todo.spl
+# @cover src/lib/nogc_sync_mut/database/bug.spl
+"""
+Purpose: verifies TodoDatabase and BugDatabase expose active work/fix claims
+(working_by, active_claim, active_claims) and validate claim side tables.
+"""
+
+use std.spec.{describe, it, expect}
+use nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
+use nogc_sync_mut.database.todo.{TodoDatabase, todo_work_claim_columns}
+use nogc_sync_mut.database.bug.{
+    BugDatabase, Bug, BugSeverity, BugStatus,
+    create_bug_database, bug_fix_claim_columns
+}
+
+fn _make_todo_db() -> TodoDatabase:
+    val db = SdnDatabase.new("memory/todo_db.sdn")
+    var todos = SdnTable.new("todos", [
+        "id", "keyword", "area", "priority", "description",
+        "file", "line", "issue", "blocked", "status", "valid"
+    ])
+    val r1 = SdnRow.empty()
+    r1.set("id", "725")
+    r1.set("keyword", "TODO")
+    r1.set("area", "bootstrap")
+    r1.set("priority", "P1")
+    r1.set("description", "Rebuild stage4")
+    r1.set("file", "src/lib/nogc_sync_mut/database/todo.spl")
+    r1.set("line", "1")
+    r1.set("issue", "")
+    r1.set("blocked", "stage4")
+    r1.set("status", "blocked")
+    r1.set("valid", "true")
+    todos.add_row(r1)
+
+    val r2 = SdnRow.empty()
+    r2.set("id", "727")
+    r2.set("keyword", "TODO")
+    r2.set("area", "compiler")
+    r2.set("priority", "P1")
+    r2.set("description", "Benchmark M00")
+    r2.set("file", "src/lib/nogc_sync_mut/database/todo.spl")
+    r2.set("line", "2")
+    r2.set("issue", "")
+    r2.set("blocked", "")
+    r2.set("status", "in_progress")
+    r2.set("valid", "true")
+    todos.add_row(r2)
+    db.set_table("todos", todos)
+
+    var claims = SdnTable.new("todo_work_claims", todo_work_claim_columns())
+    val c1 = SdnRow.empty()
+    c1.set("todo_id", "725")
+    c1.set("state", "working")
+    c1.set("session_id", "session-alpha")
+    c1.set("claimed_at", "2026-12-11T01:00:00Z")
+    c1.set("heartbeat_at", "2026-12-11T01:00:00Z")
+    c1.set("prev_status", "blocked")
+    c1.set("note", "win bootstrap")
+    claims.add_row(c1)
+
+    val c2 = SdnRow.empty()
+    c2.set("todo_id", "727")
+    c2.set("state", "working")
+    c2.set("session_id", "session-old")
+    c2.set("claimed_at", "2026-12-11T01:00:00Z")
+    c2.set("heartbeat_at", "2026-12-11T01:00:00Z")
+    c2.set("prev_status", "open")
+    c2.set("note", "first")
+    claims.add_row(c2)
+
+    val c3 = SdnRow.empty()
+    c3.set("todo_id", "727")
+    c3.set("state", "released")
+    c3.set("session_id", "session-old")
+    c3.set("claimed_at", "2026-12-11T02:00:00Z")
+    c3.set("heartbeat_at", "2026-12-11T02:00:00Z")
+    c3.set("prev_status", "open")
+    c3.set("note", "released")
+    claims.add_row(c3)
+
+    db.set_table("todo_work_claims", claims)
+    TodoDatabase(db: db)
+
+describe "TodoDatabase and BugDatabase work claims":
+    it "resolves active working session for todos and ignores released claims":
+        val tdb = _make_todo_db()
+        expect(tdb.working_by("725")).to_equal("session-alpha")
+        expect(tdb.working_by("727")).to_equal("")
+        val active = tdb.active_claims()
+        expect(active.len()).to_equal(1)
+        expect(active[0].todo_id).to_equal("725")
+        expect(active[0].session_id).to_equal("session-alpha")
+
+    it "validates todo_work_claims schema and status values":
+        val tdb = _make_todo_db()
+        val issues = tdb.validate()
+        var errors = 0
+        for issue in issues:
+            if issue.severity == "error":
+                errors = errors + 1
+        expect(errors).to_equal(0)
+
+    it "initializes bug_fix_claims in create_bug_database and resolves working_by":
+        var bdb = create_bug_database("memory/bug_db.sdn")
+        val added = bdb.add_bug(Bug(
+            id: "win_p4_test",
+            severity: BugSeverity.P1,
+            status: BugStatus.Open,
+            title: "Test bug",
+            description: ["desc"],
+            file: "src/lib/nogc_sync_mut/database/bug.spl",
+            line: 1,
+            reproducible_by: "spec",
+            fix_strategy: ["fix"],
+            investigation_log: [],
+            created_at: "2026-12-11",
+            updated_at: "2026-12-11",
+            valid: true
+        ))
+        expect(added).to_equal(true)
+        var claims = match bdb.db.get_table("bug_fix_claims"):
+            case Some(t): t
+            case None: SdnTable.new("bug_fix_claims", bug_fix_claim_columns())
+        val row = SdnRow.empty()
+        row.set("bug_id", "win_p4_test")
+        row.set("state", "fixing")
+        row.set("session_id", "antigravity-win-rel100-736605f6")
+        row.set("claimed_at", "2026-12-11T01:00:00Z")
+        row.set("heartbeat_at", "2026-12-11T01:00:00Z")
+        row.set("prev_status", "open")
+        row.set("note", "stage4 closure")
+        claims.add_row(row)
+        bdb.db.set_table("bug_fix_claims", claims)
+
+        expect(bdb.working_by("win_p4_test")).to_equal("antigravity-win-rel100-736605f6")
+        val active = bdb.active_claims()
+        expect(active.len()).to_equal(1)
+        expect(active[0].bug_id).to_equal("win_p4_test")

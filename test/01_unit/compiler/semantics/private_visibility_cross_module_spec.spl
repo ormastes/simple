@@ -1,0 +1,325 @@
+# @cover src/compiler/35.semantics/visibility_checker.spl 100%
+# @cover src/compiler/35.semantics/visibility_integration.spl 100%
+# @req REQ-VIS-PRIVATE-IMPORT-SELFHOST
+"""Unit tests for 35.semantics cross-module private-fn visibility checking.
+
+Verifies parity between `VisibilityChecker` / `check_module_visibility` and the
+Rust seed's `check_private_use_names` / `is_test_caller` visibility rules:
+- Same-module and `pub` / `Visibility.Public` calls are allowed
+- Same-directory siblings share plain private names, while `_`-prefixed names stay file-private
+- `test/**` callers are exempt (POSIX and Windows separators, `./` prefix)
+- Cross-directory private `fn` calls (direct, UFCS `MethodResolution.FreeFunction`, and const initializers) emit `W0401`
+- Namespace (`SymbolKind.Module`) and synthetic (`<...>`) symbols do not emit false warnings
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.dependency.visibility.{Visibility, DirManifest}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{
+    HirModule, HirSymbol, SymbolId, SymbolKind, ScopeId, SymbolTable,
+    HirType, HirTypeKind, MethodResolution, BUILTIN_METHOD_NONE
+}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirBlock, HirStmt, HirStmtKind, HirExpr, HirExprKind,
+    HirCallArg, HirConst
+}
+use compiler.common.attributes.{FunctionAttr, function_attr_absent_shared_v1}
+use compiler.semantics.visibility_checker.{
+    VisibilityChecker, VisibilityWarning, check_and_warn,
+    visibility_is_test_caller, visibility_same_dir_sibling
+}
+use compiler.semantics.visibility_integration.{check_module_visibility, visibility_owner_key}
+
+fn vis_dummy_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+
+fn vis_make_symbol(id: i64, name: text, kind: SymbolKind, visibility: Visibility, is_public: bool, defining_module: text?) -> HirSymbol:
+    HirSymbol(
+        id: SymbolId(id: id),
+        name: name,
+        kind: kind,
+        type_: None,
+        scope: ScopeId(id: 0),
+        span: Span.empty(),
+        visibility: visibility,
+        is_public: is_public,
+        is_mutable: false,
+        defining_module: defining_module,
+        builtin_method_tag: BUILTIN_METHOD_NONE
+    )
+
+fn vis_empty_func_attr() -> FunctionAttr:
+    function_attr_absent_shared_v1()
+
+fn vis_make_hir_module(name: text, path: text, symbols: SymbolTable, functions: Dict<SymbolId, HirFunction>, constants: Dict<SymbolId, HirConst>) -> HirModule:
+    HirModule(
+        name: name,
+        path: path,
+        imports: [],
+        exports: [],
+        domain_blocks: [],
+        symbols: symbols,
+        functions: functions,
+        gpu_function_targets: {},
+        gpu_function_backend_orders: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: constants,
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: []
+    )
+
+fn vis_make_call_module(caller_name: text, caller_path: text, callee_name: text, callee_vis: Visibility, callee_pub: bool, callee_module: text, use_ufcs: bool) -> HirModule:
+    var table = SymbolTable.new()
+    val callee_id = table.define(callee_name, SymbolKind.Function, None, Span.empty(), callee_vis, false, Some(callee_module))
+    if callee_pub and not callee_vis.is_public():
+        var sym = table.symbols[callee_id.id]
+        sym.is_public = true
+        table.symbols[callee_id.id] = sym
+    val caller_id = table.define("caller_fn", SymbolKind.Function, None, Span.empty(), Visibility.Private, false, Some(caller_name))
+    val ty = vis_dummy_type()
+    val sp = Span.empty()
+    val call_expr = if use_ufcs:
+        val recv = HirExpr(kind: HirExprKind.IntLit(1, None), has_type_: true, type_: ty, span: sp)
+        HirExpr(
+            kind: HirExprKind.MethodCall(recv, callee_name, [], MethodResolution.FreeFunction(callee_id)),
+            has_type_: true,
+            type_: ty,
+            span: sp
+        )
+    else:
+        val callee_expr = HirExpr(kind: HirExprKind.Var(callee_id), has_type_: false, type_: ty, span: sp)
+        HirExpr(
+            kind: HirExprKind.Call(callee_expr, [], []),
+            has_type_: true,
+            type_: ty,
+            span: sp
+        )
+    val body = HirBlock(
+        stmts: [HirStmt(kind: HirStmtKind.Expr(call_expr), span: sp)],
+        has: false,
+        value: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: ty, span: sp),
+        span: sp
+    )
+    val hir_fn = HirFunction(
+        symbol: caller_id,
+        name: "caller_fn",
+        type_params: [],
+        params: [],
+        return_type: ty,
+        body: body,
+        effects: [],
+        visibility: Visibility.Private,
+        is_async: false,
+        is_static: false,
+        is_public: false,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: false,
+        func_attr: vis_empty_func_attr(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: sp,
+        is_gpu_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_generic_template: false
+    )
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    funcs[caller_id] = hir_fn
+    vis_make_hir_module(caller_name, caller_path, table, funcs, {})
+
+describe "VisibilityChecker cross-module private-fn rules":
+    it "allows same-module access across path and dotted module spellings":
+        step("Check same module with identical and normalized spellings")
+        val checker = VisibilityChecker.with_path("app.sub.lib_mod", "src/app/sub/lib_mod.spl")
+        val sym = vis_make_symbol(1, "secret_helper", SymbolKind.Function, Visibility.Private, false, Some("src/app/sub/lib_mod.spl"))
+        expect(checker.check_symbol_access(sym, "src/app/sub/lib_mod.spl", Span.empty()).is_none()).to_equal(true)
+        expect(checker.check_symbol_access(sym, "app.sub.lib_mod", Span.empty()).is_none()).to_equal(true)
+
+    it "allows public and exported symbols across directories":
+        step("Check is_public=true and Visibility.Public symbols from another directory")
+        val checker = VisibilityChecker.with_path("app.main", "src/app/main.spl")
+        val pub_sym = vis_make_symbol(2, "open_api", SymbolKind.Function, Visibility.Public, true, Some("src/app/sub/lib_mod.spl"))
+        val exp_sym = vis_make_symbol(3, "exported_helper", SymbolKind.Function, Visibility.Private, true, Some("src/app/sub/lib_mod.spl"))
+        expect(checker.check_symbol_access(pub_sym, "src/app/sub/lib_mod.spl", Span.empty()).is_none()).to_equal(true)
+        expect(checker.check_symbol_access(exp_sym, "src/app/sub/lib_mod.spl", Span.empty()).is_none()).to_equal(true)
+
+    it "emits W0401 on cross-directory private fn access":
+        step("Check cross-directory private fn emits W0401 with expected fields")
+        var checker = VisibilityChecker.with_path("app.main", "src/app/main.spl")
+        val priv_sym = vis_make_symbol(4, "secret_helper", SymbolKind.Function, Visibility.Private, false, Some("src/app/sub/lib_mod.spl"))
+        val w = checker.check_symbol_access(priv_sym, "src/app/sub/lib_mod.spl", Span.empty())
+        expect(w.is_some()).to_equal(true)
+        val uw = w.unwrap()
+        expect(uw.code).to_equal("W0401")
+        expect(uw.symbol_name).to_equal("secret_helper")
+        expect(uw.defining_module).to_equal("src/app/sub/lib_mod.spl")
+        expect(uw.accessing_module).to_equal("app.main")
+        expect(uw.message).to_contain("secret_helper")
+        check_and_warn(checker, priv_sym, "src/app/sub/lib_mod.spl", Span.empty())
+        expect(checker.warning_count()).to_equal(1)
+
+    it "emits W0401 for unrelated top-level modules without a shared directory":
+        step("Check other.spl accessing test_case.spl emits W0401")
+        val checker = VisibilityChecker.new("other.spl")
+        val priv_sym = vis_make_symbol(5, "Helper", SymbolKind.Class, Visibility.Private, false, Some("test_case.spl"))
+        val w = checker.check_symbol_access(priv_sym, "test_case.spl", Span.empty())
+        expect(w.is_some()).to_equal(true)
+        expect(w.unwrap().code).to_equal("W0401")
+
+    it "allows same-directory siblings for plain private fns but rejects underscore-prefixed fns":
+        step("Check same-directory sibling exemption and underscore restriction")
+        val checker = VisibilityChecker.with_path("app.sub.sibling", "src/app/sub/sibling.spl")
+        val plain_sym = vis_make_symbol(6, "sibling_helper", SymbolKind.Function, Visibility.Private, false, Some("src/app/sub/lib_mod.spl"))
+        val under_sym = vis_make_symbol(7, "_file_internal", SymbolKind.Function, Visibility.Private, false, Some("src/app/sub/lib_mod.spl"))
+        expect(visibility_same_dir_sibling("app.sub.sibling", "src/app/sub/sibling.spl", "src/app/sub/lib_mod.spl")).to_equal(true)
+        expect(checker.check_symbol_access(plain_sym, "src/app/sub/lib_mod.spl", Span.empty()).is_none()).to_equal(true)
+        val w = checker.check_symbol_access(under_sym, "src/app/sub/lib_mod.spl", Span.empty())
+        expect(w.is_some()).to_equal(true)
+        expect(w.unwrap().code).to_equal("W0401")
+
+    it "exempts test/** callers across POSIX and Windows paths while keeping src/contest strict":
+        step("Verify visibility_is_test_caller and test caller exemption")
+        expect(visibility_is_test_caller("test/01_unit/app/lib_spec.spl")).to_equal(true)
+        expect(visibility_is_test_caller("./test/01_unit/app/lib_spec.spl")).to_equal(true)
+        expect(visibility_is_test_caller("test\\01_unit\\app\\lib_spec.spl")).to_equal(true)
+        expect(visibility_is_test_caller("/repo/test/system/lib_spec.spl")).to_equal(true)
+        expect(visibility_is_test_caller("src/contest/main.spl")).to_equal(false)
+
+        val test_checker = VisibilityChecker.with_path("lib_spec", "test/01_unit/app/lib_spec.spl")
+        val priv_sym = vis_make_symbol(8, "_secret", SymbolKind.Function, Visibility.Private, false, Some("src/app/sub/lib_mod.spl"))
+        expect(test_checker.check_symbol_access(priv_sym, "src/app/sub/lib_mod.spl", Span.empty()).is_none()).to_equal(true)
+
+        val contest_checker = VisibilityChecker.with_path("contest.main", "src/contest/main.spl")
+        val w_contest = contest_checker.check_symbol_access(priv_sym, "src/app/sub/lib_mod.spl", Span.empty())
+        expect(w_contest.is_some()).to_equal(true)
+        expect(w_contest.unwrap().code).to_equal("W0401")
+
+        # Defining side under test/ does not exempt a src/ caller
+        val test_def_sym = vis_make_symbol(9, "helper_priv", SymbolKind.Function, Visibility.Private, false, Some("test/helpers/priv_helper.spl"))
+        val src_checker = VisibilityChecker.with_path("app.main", "src/app/main.spl")
+        expect(src_checker.check_symbol_access(test_def_sym, "test/helpers/priv_helper.spl", Span.empty()).is_some()).to_equal(true)
+
+    it "checks Package and Internal visibility with friend support":
+        step("Verify W0403 for Package and W0402/friend for Internal")
+        val same_pkg_checker = VisibilityChecker.with_path("app.sub.b", "src/app/sub/b.spl")
+        val other_pkg_checker = VisibilityChecker.with_path("other.mod", "src/other/mod.spl")
+        val pkg_sym = vis_make_symbol(10, "pkg_helper", SymbolKind.Function, Visibility.Package, false, Some("src/app/sub/a.spl"))
+        expect(same_pkg_checker.check_symbol_access(pkg_sym, "src/app/sub/a.spl", Span.empty()).is_none()).to_equal(true)
+        val w_pkg = other_pkg_checker.check_symbol_access(pkg_sym, "src/app/sub/a.spl", Span.empty())
+        expect(w_pkg.is_some()).to_equal(true)
+        expect(w_pkg.unwrap().code).to_equal("W0403")
+
+        var manifest = DirManifest.new("app.sub")
+        manifest.add_friend("client")
+        val friend_checker = VisibilityChecker.with_package("client.caller", "client")
+        val nonfriend_checker = VisibilityChecker.with_package("stranger.caller", "stranger")
+        expect(friend_checker.check_symbol_access_with_friends("internal_fn", Visibility.Internal, "src/app/sub/a.spl", "app.sub", Some(manifest), Span.empty()).is_none()).to_equal(true)
+        val w_nf = nonfriend_checker.check_symbol_access_with_friends("internal_fn", Visibility.Internal, "src/app/sub/a.spl", "app.sub", Some(manifest), Span.empty())
+        expect(w_nf.is_some()).to_equal(true)
+        expect(w_nf.unwrap().code).to_equal("W0402")
+
+    it "skips module namespace and synthetic internal symbols":
+        step("Verify SymbolKind.Module and <...> owner modules do not emit warnings")
+        val checker = VisibilityChecker.with_path("app.main", "src/app/main.spl")
+        val mod_sym = vis_make_symbol(11, "lib_mod", SymbolKind.Module, Visibility.Private, false, Some("src/app/sub/lib_mod.spl"))
+        val syn_sym = vis_make_symbol(12, "<builtin:Eq>", SymbolKind.Trait, Visibility.Private, false, Some("<simple:builtin-traits:v1>"))
+        expect(checker.check_symbol_access(mod_sym, "src/app/sub/lib_mod.spl", Span.empty()).is_none()).to_equal(true)
+        expect(checker.check_symbol_access(syn_sym, "<simple:builtin-traits:v1>", Span.empty()).is_none()).to_equal(true)
+
+describe "check_module_visibility HIR integration":
+    it "detects direct Call to a cross-directory private fn":
+        val mod_hir = vis_make_call_module(
+            "app.main", "src/app/main.spl",
+            "secret_helper", Visibility.Private, false, "src/app/sub/lib_mod.spl", false
+        )
+        val warnings = check_module_visibility(mod_hir, "app.main")
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0].code).to_equal("W0401")
+        expect(warnings[0].symbol_name).to_equal("secret_helper")
+
+    it "detects UFCS MethodCall FreeFunction resolution to a cross-directory private fn":
+        val mod_hir = vis_make_call_module(
+            "app.main", "src/app/main.spl",
+            "secret_ufcs", Visibility.Private, false, "src/app/sub/lib_mod.spl", true
+        )
+        val warnings = check_module_visibility(mod_hir, "app.main")
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0].code).to_equal("W0401")
+        expect(warnings[0].symbol_name).to_equal("secret_ufcs")
+
+    it "allows public calls, same-module calls, same-dir sibling calls, and test/** callers":
+        val pub_hir = vis_make_call_module(
+            "app.main", "src/app/main.spl",
+            "open_api", Visibility.Public, true, "src/app/sub/lib_mod.spl", false
+        )
+        expect(check_module_visibility(pub_hir, "app.main").len()).to_equal(0)
+
+        val self_hir = vis_make_call_module(
+            "app.sub.lib_mod", "src/app/sub/lib_mod.spl",
+            "_self_priv", Visibility.Private, false, "src/app/sub/lib_mod.spl", false
+        )
+        expect(check_module_visibility(self_hir, "app.sub.lib_mod").len()).to_equal(0)
+
+        val sib_ok_hir = vis_make_call_module(
+            "app.sub.sibling", "src/app/sub/sibling.spl",
+            "sib_helper", Visibility.Private, false, "src/app/sub/lib_mod.spl", false
+        )
+        expect(check_module_visibility(sib_ok_hir, "app.sub.sibling").len()).to_equal(0)
+
+        val sib_under_hir = vis_make_call_module(
+            "app.sub.sibling", "src/app/sub/sibling.spl",
+            "_file_priv", Visibility.Private, false, "src/app/sub/lib_mod.spl", false
+        )
+        expect(check_module_visibility(sib_under_hir, "app.sub.sibling").len()).to_equal(1)
+
+        val test_hir = vis_make_call_module(
+            "lib_mod_spec", "test/01_unit/app/lib_mod_spec.spl",
+            "_file_priv", Visibility.Private, false, "src/app/sub/lib_mod.spl", false
+        )
+        expect(check_module_visibility(test_hir, "lib_mod_spec").len()).to_equal(0)
+
+    it "detects private fn references inside constant initializers":
+        var table = SymbolTable.new()
+        val priv_id = table.define("secret_init", SymbolKind.Function, None, Span.empty(), Visibility.Private, false, Some("src/app/sub/lib_mod.spl"))
+        val const_id = table.define("MY_CONST", SymbolKind.Const, None, Span.empty(), Visibility.Private, false, Some("src/app/main.spl"))
+        val ty = vis_dummy_type()
+        val sp = Span.empty()
+        val callee = HirExpr(kind: HirExprKind.Var(priv_id), has_type_: false, type_: ty, span: sp)
+        val init_call = HirExpr(kind: HirExprKind.Call(callee, [], []), has_type_: true, type_: ty, span: sp)
+        var consts: Dict<SymbolId, HirConst> = {}
+        consts[const_id] = HirConst(
+            symbol: const_id,
+            name: "MY_CONST",
+            type_: ty,
+            value: init_call,
+            is_mutable: false,
+            visibility: Visibility.Private,
+            is_public: false,
+            is_volatile: false,
+            has_fixed_address: false,
+            fixed_address: 0,
+            span: sp
+        )
+        val mod_hir = vis_make_hir_module("app.main", "src/app/main.spl", table, {}, consts)
+        val warnings = check_module_visibility(mod_hir, "app.main")
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0].symbol_name).to_equal("secret_init")
+
+    it "normalizes visibility_owner_key across repo, absolute, Windows, and tier paths":
+        expect(visibility_owner_key("src/app/io/env_access_host.spl")).to_equal("app.io.env_access_host")
+        expect(visibility_owner_key("/workspace/project/src/app/io/env_access_host.spl")).to_equal("app.io.env_access_host")
+        expect(visibility_owner_key("src\\compiler\\50.mir\\mir_rt_hal_boundary.spl")).to_equal("compiler.mir.mir_rt_hal_boundary")
+        expect(visibility_owner_key("50.mir/mir_rt_hal_boundary.spl")).to_equal("mir.mir_rt_hal_boundary")

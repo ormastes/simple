@@ -1,0 +1,42 @@
+# @req REQ-SSPEC-UNIT
+# Prevention spec for p3_dynlib_stage3_unpinnable_runpath_blocks_p3b_hir_shards_2026-11-29:
+# pins WorkerHirOwnerV1 shared/owned executable pin lifecycle contracts and
+# verifies that the adversarial Linux dynlib bundle C suite compiles and passes.
+use std.spec.{describe, it, expect}
+use app.cli.worker_hir_owner_v1.{
+    WorkerHirExecPinActionV1,
+    WorkerHirPoolPinActionV1,
+    worker_hir_exec_pin_close_action_v1,
+    worker_hir_pool_pin_close_action_v1
+}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.io_runtime.{platform_name}
+
+describe "worker HIR dynlib bundle pin prevention":
+    it "retains active shared pins and closes only when reservations drain":
+        expect(worker_hir_exec_pin_close_action_v1(true, false)).to_equal(WorkerHirExecPinActionV1.RetainActive)
+        expect(worker_hir_exec_pin_close_action_v1(true, true)).to_equal(WorkerHirExecPinActionV1.CloseOwned)
+        expect(worker_hir_exec_pin_close_action_v1(false, true)).to_equal(WorkerHirExecPinActionV1.DetachBorrowed)
+        expect(worker_hir_pool_pin_close_action_v1(false, true, false)).to_equal(WorkerHirPoolPinActionV1.RetainUnstopped)
+        expect(worker_hir_pool_pin_close_action_v1(true, true, false)).to_equal(WorkerHirPoolPinActionV1.ClosePoolPin)
+        expect(worker_hir_pool_pin_close_action_v1(true, true, true)).to_equal(WorkerHirPoolPinActionV1.NoOp)
+
+    it "passes the Linux adversarial dynlib bundle selfcheck":
+        if platform_name() != "linux":
+            expect(platform_name() != "").to_be(true)
+        else:
+            val tmp = "/tmp/dynlib_adv_selfcheck_{getpid()}"
+            expect(dir_create_all(tmp)).to_be(true)
+            val bin = "{tmp}/pin-dynlib"
+            val cc = process_run("clang", [
+                "-std=gnu11", "-O0", "-pthread", "-fuse-ld=lld",
+                "src/runtime/test/runtime_process_pin_dynlib_bundle_adversarial_linux_selfcheck.c",
+                "src/runtime/runtime_process_tree.c",
+                "-o", bin
+            ])
+            expect(cc[2]).to_equal(0)
+            val run = process_run("env", ["TMPDIR={tmp}", bin])
+            expect(run[2]).to_equal(0)
+            val _cleanup = process_run("rm", ["-rf", tmp])

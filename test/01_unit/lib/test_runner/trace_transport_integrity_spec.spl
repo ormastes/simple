@@ -1,0 +1,45 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.spec.*
+use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult}
+use app.test_runner.nogc_sync_mut.trace_transport.{validate_requested_trace_transport}
+use std.common.traceability.case_events.{TraceCaseEvent, encode_trace_case_event}
+
+fn _observed(trace: text) -> TestFileResult:
+    TestFileResult(path: "test/gate_spec.spl", passed: 1, failed: 0, skipped: 0, pending: 0,
+        duration_ms: 1, setup_ms: 0, error: "", timed_out: false, cached: false, trace_case_events_sdn: trace)
+
+describe "Trace transport integrity":
+    it "rejects cached rows before considering gate exemptions":
+        var row = _observed("")
+        row.passed = 0
+        row.skipped = 1
+        row.feature_gated = "feature disabled"
+        row.cached = true
+        expect(validate_requested_trace_transport([row]).is_err()).to_equal(true)
+
+    it "does not let a gate reason hide execution or a worker timeout":
+        var row = _observed("")
+        row.feature_gated = "feature disabled"
+        expect(validate_requested_trace_transport([row]).is_err()).to_equal(true)
+        row.passed = 0
+        row.timed_out = true
+        expect(validate_requested_trace_transport([row]).is_err()).to_equal(true)
+
+    it "rejects empty or malformed evidence from executed files":
+        expect(validate_requested_trace_transport([_observed("[]")]).is_err()).to_equal(true)
+        expect(validate_requested_trace_transport([_observed("[ ]")]).is_err()).to_equal(true)
+        expect(validate_requested_trace_transport([_observed("[42]")]).is_err()).to_equal(true)
+
+    it "keeps a valid started event from an interrupted worker for later reconciliation":
+        val event = encode_trace_case_event(TraceCaseEvent(case_name: "case", phase: "started", outcome: "not_finished"))
+        var row = _observed("[" + event + "]")
+        row.passed = 0
+        row.timed_out = true
+        expect(validate_requested_trace_transport([row]).is_ok()).to_equal(true)
+
+    it "does not exempt a skipped row that carries a worker error":
+        var row = _observed("")
+        row.passed = 0
+        row.skipped = 1
+        row.error = "worker interrupted"
+        expect(validate_requested_trace_transport([row]).unwrap_err()).to_contain("test/gate_spec.spl")

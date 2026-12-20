@@ -1,0 +1,96 @@
+# OpenBSD Platform Security Provider Adapter (Phase 4)
+#
+# Distinct OpenBSD security model:
+#   - Explicit pledge(2) promise set & unveil(2) filesystem confinement + lock
+#   - Unix socket peer credentials (SO_PEERCRED / getpeereid)
+#   - Independently verified; does not borrow FreeBSD Capsicum assumptions
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderErrorV1
+}
+
+pub struct OpenBsdPledgeUnveilPolicyV1:
+    pledges: [text]
+    unveil_paths: [text]
+    unveil_locked: bool
+
+pub struct OpenBsdPeerCredentialsV1:
+    uid: i64
+    gid: i64
+    pid: i64
+    policy: OpenBsdPledgeUnveilPolicyV1
+
+pub fn openbsd_pledged_capabilities() -> ProviderCapabilitiesV1:
+    ProviderCapabilitiesV1(
+        provider_id: "openbsd.pledge_unveil_vault",
+        platform: "openbsd",
+        supported_algorithms: [
+            CryptoAlgorithmId.Ed25519,
+            CryptoAlgorithmId.X25519,
+            CryptoAlgorithmId.ChaCha20Poly1305,
+            CryptoAlgorithmId.Sha256,
+            CryptoAlgorithmId.Argon2id
+        ],
+        supported_purposes: [
+            KeyPurpose.DeviceEnrollment,
+            KeyPurpose.SshUserAuth,
+            KeyPurpose.SshHostIdentity,
+            KeyPurpose.GrantIssuance,
+            KeyPurpose.OidcSigning,
+            KeyPurpose.TrustBundlePublication,
+            KeyPurpose.VaultMasterWrap
+        ],
+        achieved_assurance: AssuranceLevel.SoftwareProtected,
+        hardware_nonexportable: false,
+        user_verification_supported: false,
+        app_isolated: false,
+        attestation_supported: false,
+        available_when_locked: false,
+        pq_hybrid_supported: false,
+        fips_validated_module: false,
+        max_concurrency: 16,
+        crash_consistent_durability: true
+    )
+
+fn _has_pledge(pledges: [text], required: text) -> bool:
+    for p in pledges:
+        if p == required:
+            return true
+    false
+
+pub fn verify_openbsd_pledge_and_caller(
+    expected_uid: i64,
+    required_pledge: text,
+    require_unveil_locked: bool,
+    peer: OpenBsdPeerCredentialsV1
+) -> Result<(), ProviderErrorV1>:
+    if peer.uid < 0 or peer.pid <= 0:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "openbsd.pledge_unveil_vault",
+            "missing OpenBSD getpeereid caller identity"
+        ))
+    if peer.uid != expected_uid:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "openbsd.pledge_unveil_vault",
+            "OpenBSD caller UID {peer.uid} does not match expected UID {expected_uid}"
+        ))
+    if required_pledge != "" and not _has_pledge(peer.policy.pledges, required_pledge):
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UnsupportedRequirement,
+            "openbsd.pledge_unveil_vault",
+            "OpenBSD pledge promise '{required_pledge}' is absent"
+        ))
+    if require_unveil_locked and not peer.policy.unveil_locked:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "openbsd.pledge_unveil_vault",
+            "OpenBSD unveil(NULL, NULL) lock has not been committed"
+        ))
+    Ok(())

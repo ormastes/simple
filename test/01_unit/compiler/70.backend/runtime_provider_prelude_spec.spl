@@ -1,0 +1,36 @@
+use std.spec
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_ir_builder.{llvm_ir_builder_build}
+
+fn runtime_prelude(providers: Dict<text, bool>) -> text:
+    val tr = MirToLlvm.create("runtime.prelude", CodegenTarget.X86_64, nil)
+    tr.emit_runtime_declarations(providers)
+    llvm_ir_builder_build(tr.builder)
+
+describe "LLVM runtime prelude":
+    it "suppresses only the selected providers in complementary sets":
+        val control = runtime_prelude({})
+        var left: Dict<text, bool> = {}
+        var right: Dict<text, bool> = {}
+        var declarations: [text] = []
+        for line in control.split("\n"):
+            if line.starts_with("declare "):
+                val symbol = line.split("@")[1].split("(")[0]
+                if declarations.len() % 2 == 0:
+                    left[symbol] = true
+                else:
+                    right[symbol] = true
+                declarations.push(line)
+        expect(declarations.len()).to_be_greater_than(90)
+        val a = runtime_prelude(left)
+        val b = runtime_prelude(right)
+        for line in declarations:
+            val symbol = line.split("@")[1].split("(")[0]
+            expect(a.contains(line)).to_equal(right.has(symbol))
+            expect(b.contains(line)).to_equal(left.has(symbol))
+
+    it "allows the typed f64 runtime getter to update registry state":
+        val declaration = "declare double @rt_typed_f64_at(ptr, i64) nounwind willreturn"
+        val control = runtime_prelude({})
+        expect(control.split("\n").contains(declaration)).to_equal(true)

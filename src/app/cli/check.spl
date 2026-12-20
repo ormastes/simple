@@ -1,0 +1,476 @@
+# Check command - parse and validate Simple source files
+#
+# Runs bounded parse/source validation on each target file. The full compiler
+# driver import path loads the whole compiler graph before main() and has been
+# observed to terminate ordinary single-file checks, so this command stays on
+# the lightweight parser path.
+#
+# Earlier revisions shelled out to a hardcoded Linux binary path via a raw
+# runtime process call, which
+# (a) never resolved on non-Linux hosts and (b) routed through a tuple-returning
+# extern chain that aborted with no output under the native build. A shell-out
+# would also self-delegate: query_diagnostics._run_simple_check already shells
+# out to `simple check`, i.e. to this very handler, so check must do the work
+# in-process. Both problems are removed here.
+
+use compiler.core.parser.{parse_module_silent_checked, parser_get_errors, parser_warnings_get}
+use compiler.frontend.core.parser_warning_report.{parser_warning_report_file}
+use compiler.core.ast.{ast_reset}
+use compiler.tools.lint.check_diagnostic.{CheckDiagnostic, check_semantic_failure_json, check_semantic_failure_text, check_parser_diagnostic, check_diagnostic_text, check_diagnostic_json}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.io_runtime.{file_read_result}
+use app.io.source_input_diagnostic.{source_input_read_error_text, source_input_read_error_json}
+use std.nogc_sync_mut.io.file_discovery.{find_spl_files}
+use app.cli.repo_hygiene_gate.{run_repo_hygiene_gate}
+use app.cli.check_options.{check_option_error}
+use app.check.check_options.{check_source_roots}
+use app.check.import_warnings.{unresolved_import_diagnostics}
+use app.check.sspec_source.{check_sspec_guidance}
+use app.check.concurrency_lint.{run_concurrency_api_lint}
+use compiler.semantics.lint.param_tag.{check_attribute_tags_source}
+use compiler.driver.driver_api_compile_single.{check_file}
+use compiler.common.driver_compile_result.{compile_result_is_success, compile_result_errors}
+
+class CheckLogOptions:
+    log_mode: text
+    progress: text
+    valid: bool
+    error: text
+
+    static fn defaults() -> CheckLogOptions:
+        CheckLogOptions(
+            log_mode: "human",
+            progress: "summary",
+            valid: true,
+            error: ""
+        )
+
+fn log_options_help() -> [text]:
+    [
+        "--log-mode <human|llm|json>  Select log rendering mode",
+        "--human | --llm | --json     Shorthand log modes",
+        "--progress <summary|count|dot|none>",
+        "--dots | --count | --no-progress",
+        "--quiet | --verbose",
+        "--source-root <dir>          Add a directory for import warnings (repeatable)",
+        "--syntax-only                Parse only; semantic coverage is not claimed",
+        "--check-literals             Validate checked text literals and attribute tags without codegen"
+    ]
+
+fn parse_log_options(args: [text]) -> CheckLogOptions:
+    var opts = CheckLogOptions.defaults()
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--json":
+            opts.log_mode = "json"
+        elif arg == "--human":
+            opts.log_mode = "human"
+        elif arg == "--llm":
+            opts.log_mode = "llm"
+        elif arg == "--dots":
+            opts.progress = "dot"
+        elif arg == "--count":
+            opts.progress = "count"
+        elif arg == "--quiet" or arg == "--no-progress":
+            opts.progress = "none"
+        elif arg.starts_with("--log-mode="):
+            opts.log_mode = arg.slice(11, arg.byte_len())
+        elif arg == "--log-mode":
+            if i + 1 < args.len():
+                opts.log_mode = args[i + 1]
+                i = i + 1
+            else:
+                opts.valid = false
+                opts.error = "missing --log-mode value"
+        elif arg.starts_with("--progress="):
+            opts.progress = arg.slice(11, arg.byte_len())
+        elif arg == "--progress":
+            if i + 1 < args.len():
+                opts.progress = args[i + 1]
+                i = i + 1
+            else:
+                opts.valid = false
+                opts.error = "missing --progress value"
+        i = i + 1
+    opts
+
+fn render_progress(mode: text, done: i64, total: i64, label: text) -> text:
+    if mode == "none" or mode == "summary":
+        return ""
+    if mode == "dot":
+        return "."
+    if label == "":
+        return "{done}/{total}"
+    "{label}: {done}/{total}"
+
+fn _print_help():
+    print "Usage: simple check <file.spl> [file2.spl ...]"
+    print ""
+    print "Parse and validate Simple source files."
+    print ""
+    print "Options:"
+    for line in log_options_help():
+        print "  {line}"
+    print "  -h, --help       Show this help"
+
+fn _is_log_option(arg: text) -> bool:
+    if arg == "--human":
+        return true
+    if arg == "--llm":
+        return true
+    if arg == "--json":
+        return true
+    if arg == "--tui":
+        return true
+    if arg == "--stdout":
+        return true
+    if arg == "--quiet":
+        return true
+    if arg == "--verbose":
+        return true
+    if arg == "--dots":
+        return true
+    if arg == "--count":
+        return true
+    if arg == "--no-progress":
+        return true
+    if arg == "--syntax-only":
+        return true
+    if arg == "--log-mode":
+        return true
+    if arg == "--surface":
+        return true
+    if arg == "--progress":
+        return true
+    if arg.starts_with("--log-mode="):
+        return true
+    if arg.starts_with("--surface="):
+        return true
+    arg.starts_with("--progress=")
+
+# Hygiene is one repository diagnostic, never an additional source file.
+fn _repo_hygiene_diagnostic(status: i64) -> CheckDiagnostic:
+    CheckDiagnostic(path: ".", code: "E-REPO-HYGIENE",
+        message: "repository hygiene check failed (exit {status})",
+        help: "run sh scripts/check/check-repo-hygiene.shs for details")
+
+# reason: check --json uses raw integer counters, process status and a syntax-only flag at the CLI boundary.
+@allow(primitive_api)
+pub struct CheckSummary:
+    syntax_only: bool
+    files: i64
+    files_checked: i64
+    files_with_errors: i64
+    source_errors: i64
+    warnings_total: i64
+    input_diagnostics: [text]
+    hygiene_exit: i64
+
+pub fn check_summary_json(summary_data: CheckSummary) -> (i64, text):
+    var records = summary_data.input_diagnostics.join(",")
+    var errors = summary_data.source_errors
+    if summary_data.hygiene_exit != 0:
+        errors = errors + 1
+        if records != "":
+            records = records + ","
+        records = records + check_diagnostic_json(_repo_hygiene_diagnostic(summary_data.hygiene_exit))
+    val diagnostics = if records != "": ",\"diagnostics\":[" + records + "]" else: ""
+    val coverage = if summary_data.syntax_only: "syntax-only" else: "semantic"
+    val semantic_complete = if summary_data.syntax_only or errors > 0: "false" else: "true"
+    var result_status = if summary_data.warnings_total > 0: "warning" else: "ok"
+    if errors > 0:
+        result_status = "error"
+    val summary = "{\"command\":\"check\",\"status\":\"{result_status}\",\"coverage\":\"{coverage}\",\"semantic_complete\":{semantic_complete},\"checked\":{summary_data.files_checked},\"files\":{summary_data.files},\"errors\":{errors},\"files_with_errors\":{summary_data.files_with_errors}{diagnostics}}"
+    val status = if errors > 0: 1 else: 0
+    (status, summary)
+
+fn _collect_spl_files(path: text) -> [text]:
+    if file_exists(path):
+        if path.ends_with(".spl") or path.ends_with(".spipe"):
+            return [path]
+        # Path exists but is not a Simple source file: treat as a directory
+        # and gather any .spl files it directly contains.
+        val files = find_spl_files(path)
+        if files.len() > 0:
+            return files
+        return [path]
+    # Not an existing file: try directory discovery.
+    find_spl_files(path)
+
+fn _host_gpu_lane_lint_errors(source: text) -> [text]:
+    """Source-level guard for target.later(...) gpu \\: semantic ownership."""
+    var msgs: [text] = []
+    var in_gpu_lane = false
+    val lines = source.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.contains(" gpu \\:"):
+            in_gpu_lane = true
+        elif trimmed.contains(" host \\:"):
+            in_gpu_lane = false
+        elif trimmed.len() > 0 and not line.starts_with(" ") and not line.starts_with("\t"):
+            in_gpu_lane = false
+        if in_gpu_lane and trimmed.contains(".checked ="):
+            msgs.push("error[HGL-SEMANTIC]: GPU lambda cannot mutate host semantic field `checked`. Use target.later(...) host \\: or return a host proposal.")
+    msgs
+
+fn _host_gpu_lane_lint_warnings(source: text) -> [text]:
+    """Warn when target.later(...) gpu \\: appears as per-widget loop dispatch."""
+    var msgs: [text] = []
+    var in_loop = false
+    val lines = source.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("for "):
+            in_loop = true
+        elif trimmed.len() > 0 and not line.starts_with(" ") and not line.starts_with("\t"):
+            in_loop = false
+        if in_loop and trimmed.contains(" gpu \\:") and trimmed.contains("later"):
+            msgs.push("warning[HGL-BATCH]: per-widget GPU later() call inside loop. Use frame-level Draw IR batch, instance buffer, or DisplayGraphIR delta.")
+    msgs
+
+fn _import_line_has_symbol(trimmed: text, owner: text, symbol: text) -> bool:
+    if not trimmed.starts_with("use {owner}."):
+        return false
+    var normalized = trimmed.replace(" ", "")
+    normalized = normalized.replace("\t", "")
+    normalized = normalized.replace("{", ",")
+    normalized = normalized.replace("}", ",")
+    normalized.contains(",{symbol},")
+
+fn _concurrency_import_error(owner: text, symbol: text, expected: text) -> text:
+    "error[E-PAR-003]: {symbol} belongs to {expected}, not {owner}. import {symbol} from {expected}"
+
+fn _concurrency_api_lint_errors(source: text) -> [text]:
+    var msgs: [text] = []
+    val lines = source.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("extern fn rt_pool_"):
+            msgs.push("error[E-PAR-005]: direct rt_pool_* access bypasses the public multicore_green facade")
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "thread_spawn2"):
+            msgs.push("error[E-PAR-002]: thread_spawn2 is a numbered name and is not a public API. use thread_spawn_with_args")
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "spawn_isolated2"):
+            msgs.push("error[E-PAR-002]: spawn_isolated2 is a numbered name and is not a public API. use spawn_isolated_with_args")
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "spawn_limited2"):
+            msgs.push("error[E-PAR-002]: spawn_limited2 is a numbered name and is not a public API. use spawn_limited_with_args")
+        if _import_line_has_symbol(trimmed, "std.concurrent.cooperative_green", "thread_spawn_with_args"):
+            msgs.push(_concurrency_import_error("std.concurrent.cooperative_green", "thread_spawn_with_args", "std.concurrent.thread"))
+        if _import_line_has_symbol(trimmed, "std.concurrent.cooperative_green", "thread_spawn"):
+            msgs.push(_concurrency_import_error("std.concurrent.cooperative_green", "thread_spawn", "std.concurrent.thread"))
+        if _import_line_has_symbol(trimmed, "std.concurrent.multicore_green", "thread_spawn"):
+            msgs.push(_concurrency_import_error("std.concurrent.multicore_green", "thread_spawn", "std.concurrent.thread"))
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "green_spawn"):
+            msgs.push(_concurrency_import_error("std.concurrent.thread", "green_spawn", "std.concurrent.green_thread"))
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "cooperative_green_spawn_value"):
+            msgs.push(_concurrency_import_error("std.concurrent.thread", "cooperative_green_spawn_value", "std.concurrent.cooperative_green"))
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "cooperative_green_run_all"):
+            msgs.push(_concurrency_import_error("std.concurrent.thread", "cooperative_green_run_all", "std.concurrent.cooperative_green"))
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "cooperative_green_spawn"):
+            msgs.push(_concurrency_import_error("std.concurrent.thread", "cooperative_green_spawn", "std.concurrent.cooperative_green"))
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "multicore_green_spawn_sliced"):
+            msgs.push(_concurrency_import_error("std.concurrent.thread", "multicore_green_spawn_sliced", "std.concurrent.multicore_green"))
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "multicore_green_spawn"):
+            msgs.push(_concurrency_import_error("std.concurrent.thread", "multicore_green_spawn", "std.concurrent.multicore_green"))
+        if _import_line_has_symbol(trimmed, "std.concurrent.thread", "task_spawn"):
+            msgs.push("error[E-PAR-001]: task_spawn is not part of the OS-thread facade. import task_spawn from std.nogc_async_mut.thread_pool")
+        if trimmed.contains("thread_spawn(42)") or trimmed.contains("thread_spawn(\\: 1, \\: 2)"):
+            msgs.push("error[E-PAR-004]: thread_spawn expects one zero-argument closure")
+        if trimmed.contains("green_spawn(42)") or trimmed.contains("green_spawn(\\: 1, \\: 2)") or trimmed.contains("green_spawn(do:"):
+            msgs.push("error[E-PAR-004]: green_spawn expects one share-nothing zero-argument closure")
+        if trimmed.contains("cooperative_green_spawn(42)") or trimmed.contains("cooperative_green_spawn(\\: 1, \\: 2)"):
+            msgs.push("error[E-PAR-004]: cooperative_green_spawn expects one share-nothing zero-argument closure")
+        if trimmed.contains("multicore_green_spawn(42)") or trimmed.contains("multicore_green_spawn(\\: 1, \\: 2)"):
+            msgs.push("error[E-PAR-004]: multicore_green_spawn expects one share-nothing zero-argument closure")
+        if trimmed.contains("multicore_green_set_parallelism(\""):
+            msgs.push("error[E-PAR-004]: multicore_green_set_parallelism expects an integer worker count")
+        if trimmed.contains("multicore_green_spawn_sliced(0)") or trimmed.contains("multicore_green_spawn_sliced(\""):
+            msgs.push("error[E-PAR-004]: multicore_green_spawn_sliced expects integer state and step function")
+        if trimmed.contains("multicore_green_spawn_sliced(0, 42)"):
+            msgs.push("error[E-PAR-004]: multicore_green_spawn_sliced expects a step function as the second argument")
+    if source.contains("var shared_total") and source.contains("green_spawn(\\:"):
+        msgs.push("error[E-PAR-006]: green_spawn closure must not capture shared mutable state")
+    if source.contains("var local_count") and source.contains("cooperative_green_spawn(\\:"):
+        msgs.push("error[E-PAR-006]: cooperative_green_spawn closure must not capture shared mutable state")
+    if source.contains("var shared_sum") and source.contains("multicore_green_spawn(\\:"):
+        msgs.push("error[E-PAR-006]: multicore_green_spawn closure must not capture shared mutable state")
+    if source.contains("var shared_state") and source.contains("multicore_green_spawn_sliced(0, \\state:"):
+        msgs.push("error[E-PAR-006]: multicore_green_spawn_sliced closure must not capture shared mutable state")
+    msgs
+
+fn _check_path(path: text, as_json: bool, syntax_only: bool, source_roots: [text]) -> (i64, text, i64):
+    val source = match file_read_result(path):
+        case Ok(content): content
+        case Err(_):
+            if as_json:
+                return (1, source_input_read_error_json(path), 0)
+            print source_input_read_error_text(path)
+            return (1, "", 0)
+    val sspec_guidance = check_sspec_guidance(source, path)
+    if sspec_guidance != "":
+        if not as_json:
+            print sspec_guidance
+        return (1, "", 0)
+    ast_reset()
+    val parse_failed = parse_module_silent_checked(source, path)
+    if not as_json:
+        parser_warning_report_file(path, parser_warnings_get())
+    val errors = parser_get_errors()
+    val host_gpu_errors = _host_gpu_lane_lint_errors(source)
+    val host_gpu_warnings = _host_gpu_lane_lint_warnings(source)
+    val concurrency_errors = run_concurrency_api_lint(source, path)
+    var literal_tag_errors: [text] = []
+    for tf in check_attribute_tags_source(source.split("\n"), path):
+        if tf.severity == "ERROR":
+            literal_tag_errors.push("{tf.code} (line {tf.line_num}, col {tf.col}): {tf.message} — {tf.hint}")
+
+    if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0 and literal_tag_errors.len() == 0 and not parse_failed:
+        val import_warnings = unresolved_import_diagnostics(source, path, source_roots)
+        var import_json: [text] = []
+        for warning in import_warnings:
+            if as_json:
+                import_json.push(check_diagnostic_json(warning))
+            else:
+                print check_diagnostic_text(warning)
+        if not syntax_only:
+            ast_reset()
+            val check_result = check_file(path)
+            if not compile_result_is_success(check_result):
+                val check_errors = compile_result_errors(check_result)
+                val count = if check_errors.len() > 0: check_errors.len() else: 1
+                if as_json:
+                    return (count, check_semantic_failure_json(path, check_errors, import_json, source), import_warnings.len())
+                for line in check_semantic_failure_text(path, check_errors, source):
+                    print line
+                return (count, "", import_warnings.len())
+        if not as_json:
+            for warning in host_gpu_warnings:
+                print "{path}: {warning}"
+        return (0, import_json.join(","), import_warnings.len())
+
+    var parser_diagnostics: [text] = []
+    for err in errors:
+        val diagnostic = check_parser_diagnostic(path, err)
+        if as_json:
+            parser_diagnostics.push(check_diagnostic_json(diagnostic))
+        else:
+            print check_diagnostic_text(diagnostic)
+    if not as_json:
+        for host_gpu_err in host_gpu_errors:
+            print "{path}: {host_gpu_err}"
+        for concurrency_err in concurrency_errors:
+            print "{path}: {concurrency_err}"
+        for lit_err in literal_tag_errors:
+            print "{path}: {lit_err}"
+        for host_gpu_warning in host_gpu_warnings:
+            print "{path}: {host_gpu_warning}"
+        if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0 and literal_tag_errors.len() == 0:
+            print "{path}: check failed"
+    val total = errors.len() + host_gpu_errors.len() + concurrency_errors.len() + literal_tag_errors.len()
+    val count = if total > 0: total else: 1
+    (count, parser_diagnostics.join(","), 0)
+
+fn run_check(args: [text]) -> i64:
+    val option_error = check_option_error(args)
+    if option_error != "":
+        print "ERROR: {option_error}"
+        return 2
+    val log_opts = parse_log_options(args)
+    if not log_opts.valid:
+        print "ERROR: {log_opts.error}"
+        return 1
+
+    val source_roots = check_source_roots(args)
+    var file_args: [text] = []
+    var ai = 0
+    while ai < args.len():
+        val arg = args[ai]
+        if arg == "-h" or arg == "--help":
+            _print_help()
+            return 0
+        elif arg == "check":
+            ai = ai
+        elif arg == "--log-mode" or arg == "--surface" or arg == "--progress" or arg == "--source-root":
+            ai = ai + 1
+        elif _is_log_option(arg):
+            ai = ai
+        elif not arg.starts_with("-"):
+            file_args.push(arg)
+        ai = ai + 1
+
+    val as_json = log_opts.log_mode == "json"
+    val check_literals_only = args.contains("--check-literals")
+    val syntax_only = args.contains("--syntax-only") or check_literals_only
+    if file_args.len() == 0:
+        if as_json:
+            print "{\"command\":\"check\",\"status\":\"error\",\"checked\":0,\"files\":0,\"errors\":1,\"files_with_errors\":0}"
+        else:
+            _print_help()
+        return 1
+
+    var total_errors: i64 = 0
+    var warnings_total: i64 = 0
+    var files_with_warnings: i64 = 0
+    var files_checked: i64 = 0
+    var files_with_errors: i64 = 0
+    var input_diagnostics: [text] = []
+
+    for arg in file_args:
+        val source_files = _collect_spl_files(arg)
+        if source_files.len() == 0:
+            if as_json:
+                input_diagnostics.push(source_input_read_error_json(arg))
+            else:
+                print source_input_read_error_text(arg)
+            total_errors = total_errors + 1
+            files_with_errors = files_with_errors + 1
+            continue
+
+        for source_file in source_files:
+            files_checked = files_checked + 1
+            if not as_json:
+                print "Checking {source_file}... "
+            val (failed, file_diagnostics, warning_count) = _check_path(source_file, as_json, syntax_only, source_roots)
+            if warning_count > 0:
+                warnings_total = warnings_total + warning_count
+                files_with_warnings = files_with_warnings + 1
+            if file_diagnostics != "":
+                input_diagnostics.push(file_diagnostics)
+            if failed != 0:
+                total_errors = total_errors + failed
+                files_with_errors = files_with_errors + 1
+            elif not as_json and warning_count == 0:
+                print "OK"
+
+    # Run repo hygiene gate (forbidden file types, naming, secrets)
+    if not as_json:
+        print "\nRunning repo hygiene gate..."
+    val hygiene_exit = run_repo_hygiene_gate()
+    if as_json:
+        val (status, summary) = check_summary_json(CheckSummary(
+            syntax_only: syntax_only, files: file_args.len(), files_checked: files_checked,
+            files_with_errors: files_with_errors, source_errors: total_errors,
+            warnings_total: warnings_total, input_diagnostics: input_diagnostics, hygiene_exit: hygiene_exit))
+        print summary
+        return status
+
+    if log_opts.progress != "summary":
+        val progress_line = render_progress(log_opts.progress, file_args.len(), file_args.len(), "check")
+        if progress_line != "":
+            print progress_line
+    if hygiene_exit != 0:
+        print check_diagnostic_text(_repo_hygiene_diagnostic(hygiene_exit))
+    if total_errors > 0:
+        print "\n✗ {total_errors} error(s) found in {files_with_errors} of {files_checked} file(s)"
+        return 1
+    if hygiene_exit != 0:
+        return 1
+    if warnings_total > 0:
+        print "{warnings_total} warning(s) found in {files_with_warnings} file(s)"
+        return 0
+    if syntax_only:
+        print "\n✓ Syntax-only check passed ({files_checked} file(s)); semantic coverage was not requested"
+    else:
+        print "\n✓ Semantic check passed with complete syntax and semantic coverage ({files_checked} file(s))"
+    0

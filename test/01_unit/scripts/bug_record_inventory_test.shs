@@ -1,0 +1,63 @@
+#!/bin/sh
+# Compare committed objects even with dirty working files or a broken Git reader.
+set -eu
+cd "$(dirname "$0")/../../.."
+guard=$PWD/scripts/check/check-bug-records-not-truncated.shs
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+tmp=$(mktemp -d)
+trap 'rm -r "$tmp"' EXIT
+cd "$tmp"
+export REAL_GIT=$(command -v git) CHECK_BUG_RECORDS_SKIP_SELFTEST=1
+git init -q
+git config user.email fixture@example.invalid
+git config user.name Fixture
+git config commit.gpgsign false
+git config core.hooksPath /dev/null
+commit() { git add -A; git commit -qm "$1"; }
+dir=doc/08_tracking/bug
+mkdir -p "$dir" bin
+doc="$dir/버그 report.md"
+printf '# title\n\nlong investigation\n## Details\n' >"$doc"
+printf '# title\nold\n' >"$dir/ok.md"
+commit base
+base=$(git rev-parse HEAD)
+printf 'long investigation without its title\n## Details\n' >"$doc"
+printf '# title\nnew and longer\n' >"$dir/ok.md"
+commit lost
+lost=$(git rev-parse HEAD)
+printf '\n# title\nrestored\n## Details\n' >"$doc"
+commit restored
+good=$(git rev-parse HEAD)
+printf '#\n' >"$doc"
+commit short
+short=$(git rev-parse HEAD)
+mv "$doc" "$tmp/saved"
+ln -s "$tmp/saved" "$doc"
+commit link
+link=$(git rev-parse HEAD)
+cat >bin/git <<'EOF'
+#!/bin/sh
+case "$FAULT:$1" in
+    diff:diff) "$REAL_GIT" "$@"; exit 9 ;;
+    blob:cat-file|blob:show) exit 9 ;;
+esac
+exec "$REAL_GIT" "$@"
+EOF
+chmod +x bin/git
+export PATH="$tmp/bin:$PATH"
+check() {
+    rc=0
+    FAULT=$1 sh "$guard" "$base" "$2" >log 2>&1 || rc=$?
+    if [ "$rc" != "$3" ] || ! grep -Fq "$4" log; then
+        cat log >&2
+        exit 1
+    fi
+}
+check none "$lost" 1 'lost its heading'
+check none "$good" 0 '2 record(s) checked'
+check none "$short" 1 'shrank'
+check none "$link" 1 'changed file type'
+check diff "$good" 2 'ERROR'
+check blob "$good" 2 'ERROR'
+check none missing 2 'ERROR'
+echo 'PASS - 7 committed bug record controls'

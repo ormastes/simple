@@ -1,0 +1,626 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (Option A, slice S2)
+# bug: doc/08_tracking/bug/2026-11-24_native_struct_array_field_read_leaks_copy.md
+#
+# Slice S2 of the seed JIT's proven-unique array release adds two things to
+# slice S1 (jit_block_array_release_spec.spl):
+#
+# - A local passed as an argument to a free function is still released when
+#   every co-compiled definition of that function only BORROWS the parameter
+#   (scalar index read or store, `len`, or passing it on to another borrowing
+#   parameter).
+# - A `return`, `break` or `continue` after the declaration releases the local
+#   on that edge, instead of disqualifying the whole block.
+#
+# Positive examples: 1,000 iterations leave at most 2 live arrays and perform
+# at least 1,000 frees. Negative examples: the callee keeps the array, so
+# 1,000 iterations still hold at least 1,000 arrays (the release did not
+# fire) and every kept array still reads its own values afterwards.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+extern fn rt_heap_free_count() -> i64
+
+val HEAP_KIND_ARRAY: i64 = 2
+
+struct Holder:
+    xs: [i64]
+    n: i64
+
+class Bytes:
+    bytes: [u8]
+
+class Sink:
+    seen: i64
+
+    me take(x: [i64]) -> i64:
+        self.seen = self.seen + x.len()
+        x[0]
+
+var g_slot: [i64] = [0]
+var g_rows: [[i64]] = []
+var g_holders: [Holder] = []
+
+fn live_arrays() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+
+# ---- borrowing callees ---------------------------------------------------------
+
+fn take_len(x: [i64]) -> i64:
+    x.len()
+
+fn rd(b: [i64], i: i64) -> i64:
+    b[i]
+
+fn rd_u8(b: [u8], i: i64) -> i64:
+    b[i] as i64
+
+fn mut_index(x: [i64]) -> i64:
+    x[0] = 9
+    x[0]
+
+fn rd_twice(x: [i64]) -> i64:
+    rd(x, 0) + take_len(x)
+
+fn rsum(x: [i64], i: i64) -> i64:
+    if i >= x.len():
+        return 0
+    x[i] + rsum(x, i + 1)
+
+# ---- keeping callees -----------------------------------------------------------
+
+fn ident(x: [i64]) -> [i64]:
+    x
+
+fn keep_global(x: [i64]) -> i64:
+    g_slot = x
+    x.len()
+
+fn keep_transitive(x: [i64]) -> i64:
+    keep_global(x) + 1
+
+fn keep_rows(x: [i64]) -> i64:
+    g_rows.push(x)
+    x.len()
+
+fn keep_struct(x: [i64]) -> i64:
+    g_holders.push(Holder(xs: x, n: 1))
+    x.len()
+
+fn keep_capture(x: [i64]) -> i64:
+    val f = \k: k + x[0]
+    f(1)
+
+fn glen<T>(x: [T]) -> i64:
+    x.len()
+
+# ---- positive bodies -----------------------------------------------------------
+
+fn p_call_arg_literal() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + take_len(a)
+        i = i + 1
+    acc
+
+fn p_call_arg_field(h: Holder) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val b = h.xs
+        acc = acc + rd(b, 1)
+        i = i + 1
+    acc
+
+fn via_local(h: Holder) -> i64:
+    val b = h.xs
+    rd(b, 1)
+
+fn p_call_arg_tail(h: Holder) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + via_local(h)
+        i = i + 1
+    acc
+
+fn via_local_u8(h: Bytes) -> i64:
+    val b = h.bytes
+    rd_u8(b, 2)
+
+fn p_call_arg_u8(h: Bytes) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + via_local_u8(h)
+        i = i + 1
+    acc
+
+fn p_call_transitive() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + rd_twice(a)
+        i = i + 1
+    acc
+
+fn p_call_recursive() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + rsum(a, 0)
+        i = i + 1
+    acc
+
+fn p_callee_mutates(src: [i64]) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val c = src
+        acc = acc + mut_index(c) + src[0]
+        i = i + 1
+    acc
+
+fn p_break() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 2000:
+        val a = [i, 1]
+        if i == 1000:
+            break
+        acc = acc + a[0]
+        i = i + 1
+    acc
+
+fn p_continue() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1]
+        i = i + 1
+        if a[0] % 2 == 0:
+            continue
+        acc = acc + a[0]
+    acc
+
+fn early_return(h: Holder, k: i64) -> i64:
+    val b = h.xs
+    if k % 2 == 0:
+        return rd(b, 0)
+    if b.len() < 2:
+        return -1
+    rd(b, 1)
+
+fn p_early_return(h: Holder) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + early_return(h, i)
+        i = i + 1
+    acc
+
+fn return_in_loop(h: Holder, k: i64) -> i64:
+    var j = 0
+    while j < 10:
+        val b = h.xs
+        if j == k:
+            return b[1] + j
+        j = j + 1
+    -1
+
+fn p_return_in_loop(h: Holder) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + return_in_loop(h, 0)
+        i = i + 1
+    acc
+
+# The exit comes BEFORE the declaration on half of the iterations: only the
+# iterations that ran the `Let` may release.
+fn p_exit_before_let() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        i = i + 1
+        if i % 2 == 0:
+            continue
+        val a = [i, 1]
+        acc = acc + a[0]
+    acc
+
+# A `break` of an INNER loop stays inside the declaring list: the local is
+# still read afterwards, so that edge must not release it.
+fn p_inner_break() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1]
+        var j = 0
+        while j < 5:
+            if j == 2:
+                break
+            j = j + 1
+        acc = acc + a[0] + j
+        i = i + 1
+    acc
+
+# ---- negative bodies -----------------------------------------------------------
+
+fn n_callee_returns() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        val b = ident(a)
+        acc = acc + b[0]
+        i = i + 1
+    acc
+
+fn n_callee_keeps_global() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + keep_global(a)
+        i = i + 1
+    acc + g_slot[0]
+
+fn n_callee_keeps_transitively() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + keep_transitive(a)
+        i = i + 1
+    acc + g_slot[0]
+
+fn n_callee_keeps_rows() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + keep_rows(a)
+        i = i + 1
+    var j = 0
+    while j < g_rows.len():
+        acc = acc + g_rows[j][0]
+        j = j + 1
+    acc
+
+fn n_callee_keeps_struct() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + keep_struct(a)
+        i = i + 1
+    var j = 0
+    while j < g_holders.len():
+        acc = acc + g_holders[j].xs[0]
+        j = j + 1
+    acc
+
+fn n_callee_captures() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + keep_capture(a)
+        i = i + 1
+    acc
+
+fn n_function_value() -> i64:
+    val f = take_len
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + f(a)
+        i = i + 1
+    acc
+
+# Todo 878: `Sink.take` only borrows `x`; since then the local is released.
+fn n_method_arg() -> i64:
+    var sink = Sink(seen: 0)
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + sink.take(a)
+        i = i + 1
+    acc + sink.seen
+
+fn n_generic_callee() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = [i, 1, 2]
+        acc = acc + glen(a)
+        i = i + 1
+    acc
+
+# ---- todo 878: an array local lent to a borrowing method ------------------------
+
+var g_kept_u32: [u32] = [0u32]
+
+class Rows:
+    memo: [u32]
+    buf: [u32]
+
+    me write_rows(span: [u32], n: i64):
+        var i = 0
+        while i < n:
+            self.buf[i] = span[i]
+            i = i + 1
+
+    fn read_len(span: [u32]) -> i64:
+        span.len()
+
+    me keep_rows(span: [u32]):
+        self.buf = span
+
+    fn keep_global(span: [u32]) -> i64:
+        g_kept_u32 = span
+        1
+
+    me fill(n: i64) -> i64:
+        val memo = self.memo
+        if n > 0:
+            self.write_rows(memo, n)
+            return 1
+        0
+
+    me fill_keep() -> i64:
+        val memo = self.memo
+        self.keep_rows(memo)
+        1
+
+fn rows_fill_loop(r: Rows) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + r.fill(4)
+        i = i + 1
+    acc
+
+fn rows_literal_loop(r: Rows) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a: [u32] = [i as u32, 2u32, 3u32]
+        acc = acc + r.read_len(a)
+        i = i + 1
+    acc
+
+fn rows_keep_global_loop(r: Rows) -> i64:
+    var i = 0
+    var acc = 0
+    var keep: [[u32]] = []
+    while i < 1000:
+        val a: [u32] = [i as u32, 9u32]
+        acc = acc + r.keep_global(a)
+        keep.push(g_kept_u32)
+        i = i + 1
+    acc + (keep[999][0] as i64) + (keep[0][1] as i64)
+
+describe "seed JIT releases an array local passed to a borrowing callee":
+    it "fresh literal argument: take_len(a)":
+        step("Verify: 1,000 iterations leave the live-array count flat")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_call_arg_literal()).to_equal(3000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "field copy argument: val b = h.xs; rd(b, 1)":
+        step("Verify: the per-iteration field copy is released and the field survives")
+        val h = Holder(xs: [5, 6, 7], n: 0)
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_call_arg_field(h)).to_equal(6000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+        expect(h.xs[2]).to_equal(7)
+
+    it "field copy argument in the function tail call":
+        step("Verify: the copy made by each call is released before the call returns")
+        val h = Holder(xs: [5, 6, 7], n: 0)
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_call_arg_tail(h)).to_equal(6000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+        expect(h.xs[1]).to_equal(6)
+
+    it "byte array field of a class parameter":
+        step("Verify: the [u8] copy is released and the field survives")
+        val h = Bytes(bytes: [1 as u8, 2 as u8, 3 as u8, 4 as u8])
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_call_arg_u8(h)).to_equal(3000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+        expect(h.bytes[3] as i64).to_equal(4)
+
+    it "callee passes the parameter on to borrowing callees":
+        step("Verify: a transitive borrow still releases")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_call_transitive()).to_equal(502500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "recursive borrowing callee":
+        step("Verify: self-recursion does not hide a borrow")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_call_recursive()).to_equal(502500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "callee stores a scalar into its parameter":
+        step("Verify: the copy is released and the source is untouched")
+        val src = [1, 2, 3]
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_callee_mutates(src)).to_equal(10000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+        expect(src[0]).to_equal(1)
+
+describe "seed JIT releases an array local on early exits":
+    it "break after the declaration":
+        step("Verify: the fall-through and the break edge both release")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_break()).to_equal(499500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1001).to_equal(true)
+
+    it "continue after the declaration":
+        step("Verify: the continue edge releases")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_continue()).to_equal(250000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "return after the declaration":
+        step("Verify: every return edge releases after computing its value")
+        val h = Holder(xs: [5, 6, 7], n: 0)
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_early_return(h)).to_equal(5500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+        expect(h.xs[0]).to_equal(5)
+
+    it "return from inside a loop body":
+        step("Verify: the loop-body local is released on the return edge")
+        val h = Holder(xs: [5, 6, 7], n: 0)
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_return_in_loop(h)).to_equal(6000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "exit before the declaration releases nothing":
+        step("Verify: only the 500 iterations that ran the declaration release")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_exit_before_let()).to_equal(250000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        val freed = rt_heap_free_count() - frees
+        expect(freed >= 500).to_equal(true)
+        expect(freed <= 520).to_equal(true)
+
+    it "break of an inner loop keeps the outer local":
+        step("Verify: the local is read after the inner break and released once")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_inner_break()).to_equal(501500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        val freed = rt_heap_free_count() - frees
+        expect(freed >= 1000).to_equal(true)
+        expect(freed <= 1020).to_equal(true)
+
+describe "seed JIT does not release an array its callee may keep":
+    it "callee returns the parameter":
+        step("Verify: 1,000 iterations still hold at least 1,000 arrays and the value is unchanged")
+        val before = live_arrays()
+        expect(n_callee_returns()).to_equal(499500)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "callee stores the parameter in a global":
+        step("Verify: the arrays stay live and the global reads the last one")
+        val before = live_arrays()
+        expect(n_callee_keeps_global()).to_equal(3999)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+        expect(g_slot[1]).to_equal(1)
+
+    it "callee keeps the parameter through another callee":
+        step("Verify: the arrays stay live and the global reads the last one")
+        val before = live_arrays()
+        expect(n_callee_keeps_transitively()).to_equal(4999)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+        expect(g_slot[2]).to_equal(2)
+
+    it "callee pushes the parameter into a global array":
+        step("Verify: every kept row still reads its own value")
+        val before = live_arrays()
+        expect(n_callee_keeps_rows()).to_equal(502500)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "callee stores the parameter in a struct":
+        step("Verify: every kept struct field still reads its own value")
+        val before = live_arrays()
+        expect(n_callee_keeps_struct()).to_equal(502500)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "callee captures the parameter in a closure":
+        step("Verify: 1,000 iterations still hold at least 1,000 arrays and the value is unchanged")
+        val before = live_arrays()
+        expect(n_callee_captures()).to_equal(500500)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "call through a function value":
+        step("Verify: an indirect callee is never assumed to borrow")
+        val before = live_arrays()
+        expect(n_function_value()).to_equal(3000)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "generic callee":
+        step("Verify: a generic callee is never assumed to borrow")
+        val before = live_arrays()
+        expect(n_generic_callee()).to_equal(3000)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+describe "seed JIT releases an array local lent to a borrowing method (todo 878)":
+    it "field copy lent to a me method, return after the call":
+        step("Verify: 1,000 calls leave the live-array count flat and the field unchanged")
+        var r = Rows(memo: [7u32, 8u32, 9u32, 10u32], buf: [0u32, 0u32, 0u32, 0u32])
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(rows_fill_loop(r)).to_equal(1000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+        expect(r.memo[0] as i64).to_equal(7)
+        expect(r.buf[3] as i64).to_equal(10)
+
+    it "annotated literal lent to a borrowing fn method":
+        step("Verify: 1,000 calls leave the live-array count flat")
+        var r = Rows(memo: [1u32], buf: [0u32])
+        val before = live_arrays()
+        expect(rows_literal_loop(r)).to_equal(3000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+
+    it "a method that stores its argument in a field keeps it":
+        step("Verify: the field holds the copy after the call")
+        var r = Rows(memo: [5u32, 6u32], buf: [0u32])
+        expect(r.fill_keep()).to_equal(1)
+        expect(r.buf.len()).to_equal(2)
+        expect(r.buf[1] as i64).to_equal(6)
+        r.memo[1] = 60u32
+        expect(r.buf[1] as i64).to_equal(6)
+
+    it "a method that stores its argument in a global keeps it":
+        step("Verify: every kept array still reads its own value")
+        var r = Rows(memo: [1u32], buf: [0u32])
+        val before = live_arrays()
+        expect(rows_keep_global_loop(r)).to_equal(2008)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "method argument of a borrowing me method":
+        step("Verify: Sink.take only borrows its argument, so the local is released")
+        val before = live_arrays()
+        expect(n_method_arg()).to_equal(502500)
+        expect(live_arrays() - before <= 2).to_equal(true)

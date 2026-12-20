@@ -1,0 +1,84 @@
+"""
+## Purpose and audience
+
+Pins that a macro `intro ... enclosing.module.let NAME: T` contract publishes
+the VALUE its `emit` block bound, under the clean public name `NAME`. Written
+for compiler engineers touching macro expansion (`macro/expansion.rs`) or
+interpreter block scoping (`interpreter/block_exec.rs`).
+
+## Operator workflow
+
+Run `simple test test/03_system/feature/usage/macro_intro_let_value_spec.spl`.
+
+## Compatibility and limitations
+
+Hygiene renames emit-local binders to `NAME_gensym_N`; the intro contract maps
+them back to `NAME` (`strip_gensym_suffix` in `macro/expansion.rs`). The
+regression this pins: emit blocks ran through block-scoped execution, which
+dropped their `val` bindings before extraction, so every introduced variable
+was registered as `nil` (single and multi intro alike).
+
+## Verification guidance and troubleshooting
+
+A `nil` result means emit declarations are being scoped away again before
+`extract_introduced_vars` runs; fix the expansion path, not the expectation.
+"""
+# @manual_section: macro-intro-let-value
+
+use std.spec.step
+
+describe "Macro intro let value":
+    it "publishes a single introduced let value":
+        step("Expand a single-intro let macro and read the public name")
+        macro init_single() -> (
+            intro r1: enclosing.module.let single_var: i64
+        ):
+            emit r1:
+                val single_var = 42
+        init_single!()
+        expect(single_var).to_equal(42)  # oracle: emit bound 42 to single_var
+
+    it "publishes every multi-intro let under its clean name":
+        step("Expand a two-intro let macro; each name carries its own emit value")
+        macro init_pair() -> (
+            intro r1: enclosing.module.let var1: i64,
+            intro r2: enclosing.module.let var2: i64
+        ):
+            emit r1:
+                val var1 = 1
+            emit r2:
+                val var2 = 2
+        init_pair!()
+        expect(var1).to_equal(1)  # oracle: first emit bound 1
+        expect(var2).to_equal(2)  # oracle: second emit bound 2
+
+    it "computes the introduced value from a macro argument":
+        step("Expand an intro let whose value depends on the macro parameter")
+        macro init_scaled(n: i64) -> (
+            intro r1: enclosing.module.let scaled: i64
+        ):
+            emit r1:
+                val scaled = n * 3
+        init_scaled!(14)
+        expect(scaled).to_equal(42)  # oracle: 14 * 3
+
+    it "keeps const_eval consts visible to a later emit":
+        step("A const bound in const_eval is read by the emit that follows")
+        macro make_sum() -> (returns result: i64):
+            const_eval:
+                const x = 10
+                const y = 20
+            emit result:
+                x + y
+        expect(make_sum!()).to_equal(30)  # oracle: 10 + 20
+
+describe "Block scoping unaffected":
+    it "keeps an ordinary nested-block val scoped to its block":
+        step("A val declared in an if-body must not leak past the block")
+        val outer = 5
+        var seen = 0
+        if true:
+            val outer = 9
+            seen = outer
+        expect(seen).to_equal(9)  # oracle: inner binding visible inside the block
+        expect(outer).to_equal(5)  # oracle: outer binding restored after the block

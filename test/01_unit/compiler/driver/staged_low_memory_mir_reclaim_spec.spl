@@ -1,0 +1,97 @@
+# @tag: unit, compiler, driver
+# Reproducer spec for Wave P3-R1 MIR memory reclaim, BuildSession gating,
+# MirLowering alias clearing, and C runtime retention fixes.
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get_opt, env_set, file_read}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use compiler.driver.driver_pipeline_lowering.{
+    driver_pipeline_batch_mir_reclaim_active_v1,
+    driver_pipeline_batch_mir_reclaim_memo_reset_v1}
+use compiler.driver.session.build_session.{build_session_inactive}
+
+describe "P3-R1 MIR reclaim and session gating reproducers":
+    it "auto-enables batch MIR reclaim for SIMPLE_FILE_WORKER_UNIT=1 when SIMPLE_BATCH_MIR_RECLAIM is unset":
+        val saved_reclaim = env_get_opt("SIMPLE_BATCH_MIR_RECLAIM")
+        val saved_unit = env_get_opt("SIMPLE_FILE_WORKER_UNIT")
+
+        step("unset SIMPLE_BATCH_MIR_RECLAIM and set SIMPLE_FILE_WORKER_UNIT=1")
+        env_unset("SIMPLE_BATCH_MIR_RECLAIM")
+        env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(true)
+
+        step("explicit SIMPLE_BATCH_MIR_RECLAIM=0 still disables batch reclaim")
+        env_set("SIMPLE_BATCH_MIR_RECLAIM", "0")
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(false)
+
+        step("unset SIMPLE_FILE_WORKER_UNIT stays off when ir_shm and fork_child are false")
+        env_unset("SIMPLE_BATCH_MIR_RECLAIM")
+        env_unset("SIMPLE_FILE_WORKER_UNIT")
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(false)
+
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        if val prev_reclaim = saved_reclaim:
+            env_set("SIMPLE_BATCH_MIR_RECLAIM", prev_reclaim)
+        else:
+            env_unset("SIMPLE_BATCH_MIR_RECLAIM")
+        if val prev_unit = saved_unit:
+            env_set("SIMPLE_FILE_WORKER_UNIT", prev_unit)
+        else:
+            env_unset("SIMPLE_FILE_WORKER_UNIT")
+
+    it "does not open a BuildSession heap unless SIMPLE_BUILD_SESSION_END=1 is also enabled":
+        val saved_sess = env_get_opt("SIMPLE_BUILD_SESSION")
+        val saved_end = env_get_opt("SIMPLE_BUILD_SESSION_END")
+
+        env_unset("SIMPLE_BUILD_SESSION")
+        env_unset("SIMPLE_BUILD_SESSION_END")
+        var s1 = build_session_inactive()
+        expect(s1.begin()).to_equal(false)
+        expect(s1.active()).to_equal(false)
+
+        env_set("SIMPLE_BUILD_SESSION", "1")
+        env_set("SIMPLE_BUILD_SESSION_END", "0")
+        var s2 = build_session_inactive()
+        expect(s2.begin()).to_equal(false)
+        expect(s2.active()).to_equal(false)
+
+        env_set("SIMPLE_BUILD_SESSION", "0")
+        env_set("SIMPLE_BUILD_SESSION_END", "1")
+        var s3 = build_session_inactive()
+        expect(s3.begin()).to_equal(false)
+        expect(s3.active()).to_equal(false)
+
+        if val prev_sess = saved_sess:
+            env_set("SIMPLE_BUILD_SESSION", prev_sess)
+        else:
+            env_unset("SIMPLE_BUILD_SESSION")
+        if val prev_end = saved_end:
+            env_set("SIMPLE_BUILD_SESSION_END", prev_end)
+        else:
+            env_unset("SIMPLE_BUILD_SESSION_END")
+
+    it "preserves MIR modules across compile_to_native when staged_active is true and clears lowering aliases":
+        val aot_out = file_read("src/compiler/80.driver/driver_aot_native_output.spl") ?? ""
+        expect(aot_out).to_contain("if low_memory and not staged_active:")
+        expect(aot_out).to_contain("ctx.mir_modules.remove(name)")
+        expect(aot_out).to_contain("ctx.evict_mir_modules(uncached_names)")
+
+        val mod_lower = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl") ?? ""
+        expect(mod_lower).to_contain("self.provider_layout_demand_end_v1()")
+        expect(mod_lower).to_contain("self.external_layout_traces = []")
+
+        val pipe_lower = file_read("src/compiler/80.driver/driver_pipeline_lowering.spl") ?? ""
+        expect(pipe_lower).to_contain("direct_lowering.builder = MirBuilder.new()")
+        expect(pipe_lower).to_contain("direct_lowering.symbols = SymbolTable.new()")
+        expect(pipe_lower).to_contain("lowering.builder = MirBuilder.new()")
+        expect(pipe_lower).to_contain("lowering.symbols = SymbolTable.new()")
+
+    it "bounds transient raw table retention and avoids rt_env_owned per rc call in runtime_native.c":
+        val rt_c = file_read("src/runtime/runtime_native.c") ?? ""
+        expect(rt_c).to_contain("#define RT_CORE_TRANSIENT_RAW_RETAIN_CAP ((size_t)1 << 14)")
+        expect(rt_c).to_contain("const char* e = getenv(\"SIMPLE_RC_RAW_GRAPH\");")
+        expect(rt_c).to_contain("if (freed_nodes >= 256)")
+        expect(rt_c).to_contain("(void)malloc_trim(0);")

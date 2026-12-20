@@ -1,0 +1,202 @@
+#!/bin/sh
+# Release CI: build the next phase with the compiler config/bootstrap.sdn selects
+# (resolve-bootstrap-compiler.shs), so a release builds on the newest proven
+# local or released binary instead of the Rust seed when one qualifies.
+#
+#   sh scripts/bootstrap/build-next-phase-ci.shs <platform> <threads>
+#
+# Exit 0 with NEW_RUNTIME_* / BUILT_PHASE in $GITHUB_ENV and built=true in
+# $GITHUB_OUTPUT on success; exit 1 when no compiler qualified or the build
+# failed (the workflow then runs its Rust-seed step).
+set -u
+platform=${1:?platform}
+threads=${2:-4}
+exe=
+case $platform in windows-*|*-windows-*) exe=.exe ;; esac
+
+picked=$(sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$platform") || {
+  echo "No previous compiler qualified; using the Rust seed"
+  exit 1
+}
+compiler=${picked% *}
+# An absolute path: macOS native-build cannot resolve a relative invoking exe.
+case $compiler in /*|[A-Za-z]:*) ;; *) compiler=$(pwd)/$compiler ;; esac
+phase=${picked##* }
+# A release package payload needs SIMPLE_ASSET_ROOT; the resolver exported it
+# only inside its own $(...) subshell.
+if [ -f "$(dirname "$compiler")/../PHASE" ]; then
+  SIMPLE_ASSET_ROOT=$(cd "$(dirname "$compiler")/.." && pwd)
+  export SIMPLE_ASSET_ROOT
+fi
+next=$((phase + 1))
+# Phase 4 = phase-3 sources rebuilt by a phase-3 (fixpoint) compiler; a
+# phase-4 compiler rebuilding itself stays phase 4.
+[ "$next" -le 4 ] || next=4
+out=build/bootstrap/stage$next/simple$exe
+cache=$(pwd)/build/ladder/cache/phase$next
+mkdir -p "build/bootstrap/stage$next"
+echo "Building phase $next with $compiler (phase $phase)"
+# Diagnostics only: arm WER for the exact resolved producer, never for a
+# guessed binary or seed. The workflow collects/restores outside the watchdog.
+case $platform in
+  windows-*|*-windows-*)
+    if [ -n "${PHASE_LADDER_CRASH_CAPTURE_DIR:-}" ]; then
+      crash_producer=$(cygpath -w "$compiler")
+      crash_evidence=$(cygpath -u "$PHASE_LADDER_CRASH_CAPTURE_DIR")
+      mkdir -p "$crash_evidence"
+      crash_setup_rc=0
+      pwsh -NoProfile -File scripts/check/windows-native-crash-capture.ps1 \
+          -Mode setup -EvidenceDirectory "$PHASE_LADDER_CRASH_CAPTURE_DIR" -Producer "$crash_producer" ||
+        crash_setup_rc=$?
+      printf 'schema: phase-ladder-windows-crash-setup-exit/1\nexit_status: %s\n' "$crash_setup_rc" > "$crash_evidence/setup-exit.sdn"
+      if [ "$crash_setup_rc" -ne 0 ]; then
+        echo "phase-ladder: optional Windows crash setup failed; build status unchanged"
+      fi
+    fi
+    ;;
+esac
+# Preserve the explicit source authority used by build-phase4-direct-product:
+# bootstrap_driver_provider_client_v1 imports os.smf/provider and os.posix,
+# and native_build_worker names its selected composition by its full namespace.
+# Keep selected composition roots first; their overrides precede general roots.
+# package_ownership carries the canonical SDN ownership authority, not SPL code.
+# --entry-closure does not prune --source before the loader walks it, and
+# `--source src` (all of src/) was the main difference from those stage
+# builds when phase 2 ran out of memory on hosted runners.
+# --low-memory (the bootstrap's opt-in) evicts lowered sources and frees per-
+# phase data: measured 9.3 GB at the end of HIR on 2 threads, and the 16 GB
+# runners died in the post-HIR passes.
+# Root discovery rewrites only reachable mono roots (-3.8 MB/module measured,
+# doc/08_tracking/bug/native_build_per_worker_baseline_rss_2026_10_24.md); it is
+# the default in current source but opt-in in older handed-over compilers.
+# Limited CI runners (7-16 GB RAM) select --threads 1; without
+# SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 the per-file worker pool refuses a
+# single worker and falls back to 36-40 GiB whole-program HIR/MIR.
+# Preserve any explicit caller value when already set in the environment.
+case $threads in
+  ''|*[!0-9]*) ;;
+  *)
+    if [ "$threads" -le 1 ] && [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ]; then
+      SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+      export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+    fi
+    ;;
+esac
+# CI checkouts are fresh: SCV needs its one-time cold init.
+# Default CI mode is file -> obj per-file build runner for performance. Pass
+# --build-mode=phased or --parse-sharding=1 (with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
+# only when debugging phase-based HIR/MIR build issues. --threads stays authoritative.
+# Default SIMPLE_CACHE_MAX_BYTES to 16 GiB so older RC binaries without the
+# disk_bound .tmp.* exclusion do not sweep live temp files mid-build.
+ci_build_mode=file
+ci_extra_args=
+shift 2 || true
+for ci_opt in "$@"; do
+  case "$ci_opt" in
+    --build-mode=phased|--compile-mode=shard)
+      ci_build_mode=phased ;;
+    --build-mode=file|--compile-mode=file)
+      ci_build_mode=file ;;
+    --parse-sharding|--parse-sharding=1)
+      ci_build_mode=phased
+      ci_extra_args="$ci_extra_args $ci_opt" ;;
+    *)
+      ci_extra_args="$ci_extra_args $ci_opt" ;;
+  esac
+done
+set --
+case $platform in
+  x86_64-pc-windows-msvc|windows-msvc|windows-x86_64-msvc)
+    SIMPLE_NATIVE_BUILD_TARGET=x86_64-pc-windows-msvc
+    SIMPLE_LINKER_FLAVOR=msvc
+    SIMPLE_WINDOWS_ABI=msvc
+    SIMPLE_NATIVE_RUNTIME_BUNDLE=${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}
+    SIMPLE_SCV_FREEZE_FALLBACK=1
+    export SIMPLE_NATIVE_BUILD_TARGET SIMPLE_LINKER_FLAVOR SIMPLE_WINDOWS_ABI SIMPLE_NATIVE_RUNTIME_BUNDLE SIMPLE_SCV_FREEZE_FALLBACK
+    case ";${MSYS2_ENV_CONV_EXCL:-};" in
+      *';CL=;'*) : ;;
+      *) MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+${MSYS2_ENV_CONV_EXCL};}CL="
+         export MSYS2_ENV_CONV_EXCL ;;
+    esac
+    set -- --target x86_64-pc-windows-msvc
+    ;;
+esac
+# Every lane links the core-C runtime, like the canonical bootstrap
+# (bootstrap-phase-verification.shs). The ordinary profile lacks the core-C
+# owners the compiler now calls (rt_cranelift_*, rt_cache_host_*, rt_driver_*):
+# doc/08_tracking/bug/linux_phase2_ordinary_runtime_link_undefined_2026-12-17.md
+SIMPLE_NATIVE_RUNTIME_BUNDLE=${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}
+export SIMPLE_NATIVE_RUNTIME_BUNDLE
+set -- "$@" --runtime-bundle "$SIMPLE_NATIVE_RUNTIME_BUNDLE"
+for ci_opt in $ci_extra_args; do
+  set -- "$@" "$ci_opt"
+done
+if [ "$ci_build_mode" = phased ]; then
+  if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
+    echo "build-next-phase-ci: phased/shard mode is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 if absolutely needed" >&2
+    exit 64
+  fi
+  export SIMPLE_FILE_WORKERS=0
+  case " $* " in
+    *" --parse-sharding"*) ;;
+    *) set -- "$@" --parse-sharding=1 ;;
+  esac
+  echo "[bootstrap] build-mode=phased (diagnostic phase-based build enabled via explicit option)" >&2
+else
+  unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null || :
+  export SIMPLE_FILE_WORKERS=1
+  echo "[bootstrap] build-mode=file (default file -> obj build runner for performance; pass --build-mode=phased with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debug troubleshooting)" >&2
+fi
+if [ "${SIMPLE_BOOTSTRAP_COMPOSITION:-core-host-slim}" = "default" ]; then
+  source_args="--source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compiler --source src/app --source src/lib --source src/os --source src/plugins --source src/package_ownership --source src/compositions"
+else
+  source_args="--source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compositions/core_host_slim --source src/compiler --source src/app --source src/lib"
+fi
+if [ -r /proc/meminfo ]; then
+  linux_mem_snap=$(awk '
+    /^MemAvailable:/ { mem_avail = int($2 / 1024) }
+    /^MemFree:/      { mem_free = int($2 / 1024) }
+    /^SwapTotal:/    { swap_total = int($2 / 1024) }
+    /^SwapFree:/     { swap_free = int($2 / 1024) }
+    END {
+      printf "MemAvailable=%dMiB MemFree=%dMiB SwapFree=%d/%dMiB",
+        mem_avail + 0, mem_free + 0, swap_free + 0, swap_total + 0
+    }
+  ' /proc/meminfo 2>/dev/null || printf 'MemAvailable=na SwapFree=na')
+  if [ -n "${TMPDIR:-}" ] && [ -d "${TMPDIR}" ]; then
+    linux_disk_snap=$(df -Pk . "$TMPDIR" 2>/dev/null | awk '
+      NR == 2 { cwd_mib = int($4 / 1024) }
+      NR == 3 { tmp_mib = int($4 / 1024) }
+      END {
+        if (NR >= 3) printf "cwd_disk_free=%dMiB tmpdir_disk_free=%dMiB", cwd_mib + 0, tmp_mib + 0
+        else if (NR == 2) printf "cwd_disk_free=%dMiB", cwd_mib + 0
+        else printf "cwd_disk_free=na"
+      }
+    ' || printf 'cwd_disk_free=na')
+  else
+    linux_disk_snap=$(df -Pk . 2>/dev/null | awk '
+      NR == 2 { printf "cwd_disk_free=%dMiB", int($4 / 1024) }
+      END { if (NR < 2) printf "cwd_disk_free=na" }
+    ' || printf 'cwd_disk_free=na')
+  fi
+  echo "[phase-ladder-preflight] phase=$next $linux_mem_snap $linux_disk_snap"
+fi
+RUST_LOG=error SIMPLE_MONO_ROOT_DISCOVERY=1 SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 \
+  SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
+  "$compiler" native-build \
+  $source_args \
+  --entry-closure --entry src/app/cli/main.spl \
+  --mode dynload --low-memory --threads "$threads" --cache-dir "$cache" "$@" --output "$out"
+rc=$?
+if [ "$rc" -ne 0 ] || ! "./$out" --version; then
+  echo "Phase $next build with $compiler failed (rc=$rc); falling back to the Rust seed"
+  exit 1
+fi
+{
+  echo "NEW_RUNTIME_BUILT=true"
+  echo "NEW_RUNTIME_PATH=$(pwd)/$out"
+  echo "HAVE_BOOTSTRAP=true"
+  echo "BUILT_PHASE=$next"
+} >> "${GITHUB_ENV:-/dev/null}"
+echo "built=true" >> "${GITHUB_OUTPUT:-/dev/null}"
+echo "Phase $next binary: $out"

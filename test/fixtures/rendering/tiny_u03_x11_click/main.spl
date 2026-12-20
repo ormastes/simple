@@ -1,0 +1,75 @@
+use std.tiny.common.abi.{TinyDrawStreamV1, TINY_2D_CAP_DRAW_STREAM_V1}
+use std.tiny.common.event.{TinyEvent, TINY_EVENT_POINTER_DOWN}
+use std.tiny.common.types.{TinyHandle, TinyPoint, TinyRect}
+use std.tiny.gui.component.{TINY_COMPONENT_BUTTON}
+use std.tiny.gui.state.{TinyGuiState}
+use std.tiny.gui.event_dispatch.{tiny_gui_dispatch}
+use std.tiny.draw.writer.{TinyDrawWriter}
+use std.tiny.engine2d.software.{TinySoftware2D}
+use std.tiny.engine2d.pixel_format.{TINY_PIXEL_ARGB8888}
+use std.nogc_sync_mut.io.window_sffi.{Window, SdlEventLoop, Event, window_create_event_loop, window_create, window_destroy, window_destroy_event_loop, window_wait_events, event_parse_type, event_mouse_moved}
+use os.compositor.host_services.tiny_sdl2_present.{TinySdl2Present}
+
+fn _scene_stream(color: i32) -> TinyDrawStreamV1:
+    var writer = TinyDrawWriter.create(64)
+    writer.clear(-16777216)
+    writer.fill_rect(10, 10, 60, 40, color)
+    writer.glyph_mono(32, 24, 8, 8, -1, [24, 36, 66, 126, 66, 66, 66, 0])
+    writer.end_stream()
+    writer.envelope(TINY_2D_CAP_DRAW_STREAM_V1)
+
+fn _run_scene(loop: SdlEventLoop, window: Window) -> i64:
+    val bound = TinySdl2Present.bind(window, 80, 60, 4800, 1)
+    if bound == nil: return 3
+    var adapter = bound.unwrap()
+    var gui = TinyGuiState.bounded(1)
+    val added = gui.add(TinyHandle.invalid(), TINY_COMPONENT_BUTTON, TinyRect(x: 10, y: 10, width: 60, height: 40), "A")
+    if not added.is_ok(): return 4
+    var renderer = TinySoftware2D.create(80, 60, TINY_PIXEL_ARGB8888)
+    val damage = [TinyRect(x: 0, y: 0, width: 80, height: 60)]
+    if not renderer.execute_stream(_scene_stream(-65536)).is_ok(): return 5
+    if not adapter.begin(damage, 1).is_ok(): return 6
+    if not adapter.finish(renderer.surface_receipt()).is_ok(): return 7
+    print "frame-submitted=red"
+    var attempt = 0
+    var clicked = false
+    while attempt < 80 and not clicked:
+        val batch = window_wait_events(loop, 100)
+        if not batch.is_valid: return 8
+        if batch.handle == 5:
+            val event = Event(handle: batch.handle, event_type: event_parse_type(batch.handle), window_id: window.handle, is_valid: true)
+            val point = event_mouse_moved(event)
+            val x = point.x as i32
+            val y = point.y as i32
+            if x == 20 and y == 20:
+                val dispatched = tiny_gui_dispatch(gui, TinyEvent(kind: TINY_EVENT_POINTER_DOWN, point: TinyPoint(x: x, y: y), code: 0, value: 0))
+                if not dispatched.status.is_ok() or dispatched.target_index != 0 or not dispatched.changed: return 9
+                clicked = true
+        attempt = attempt + 1
+    if not clicked: return 10
+    print "host-click=20,20,target=0"
+    if not renderer.execute_stream(_scene_stream(-16711936)).is_ok(): return 11
+    if not adapter.begin(damage, 1).is_ok(): return 12
+    if not adapter.finish(renderer.surface_receipt()).is_ok(): return 13
+    print "frame-submitted=green"
+    # Held presentation diagnostic: allow the independent observer to sample.
+    attempt = 0
+    while attempt < 20:
+        val batch = window_wait_events(loop, 100)
+        if not batch.is_valid: return 14
+        attempt = attempt + 1
+    0
+
+fn main() -> i64:
+    val loop = window_create_event_loop()
+    if not loop.is_valid: return 1
+    val window = window_create(loop, 80, 60, "simple-tiny-u03-native-observer-20261206")
+    if not window.is_valid:
+        window_destroy_event_loop(loop)
+        return 2
+    val result = _run_scene(loop, window)
+    val destroyed = window_destroy(window)
+    val quit = window_destroy_event_loop(loop)
+    print "cleanup={destroyed},{quit}"
+    if not destroyed or not quit: return 15
+    result

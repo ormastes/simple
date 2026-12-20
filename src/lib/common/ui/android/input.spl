@@ -1,0 +1,438 @@
+#![allow(primitive_api)] # Android keycode, multi-touch gesture, and IME mappers accept/return integer keycodes and coordinates
+# Pure Android Keycode, Multi-Touch Gesture & IME Input Translation
+#
+# Maps Android NDK AKEYCODE_* integers to canonical key codes (CANON_*),
+# recognizes single- and multi-touch gestures (tap, long-press, scroll, fling,
+# pinch-zoom, back-gesture) emitting UIEvent values, and translates
+# AndroidImeEvent variants to UIEvent composition / key actions.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.android.types.{
+    AndroidImeEvent,
+    AndroidMotionAction,
+    AndroidTouchPoint
+}
+use common.ui.key_code.{
+    CANON_UNKNOWN,
+    CANON_BACKSPACE, CANON_TAB, CANON_ENTER, CANON_SHIFT, CANON_CTRL,
+    CANON_ALT, CANON_CAPSLOCK, CANON_ESCAPE, CANON_SPACE,
+    CANON_PAGEUP, CANON_PAGEDOWN, CANON_END, CANON_HOME,
+    CANON_LEFT, CANON_UP, CANON_RIGHT, CANON_DOWN,
+    CANON_INSERT, CANON_DELETE, CANON_META,
+    CANON_0, CANON_A, CANON_F1,
+    CANON_SEMICOLON, CANON_EQUALS, CANON_COMMA, CANON_MINUS,
+    CANON_PERIOD, CANON_SLASH, CANON_BACKTICK,
+    CANON_LEFT_BRACKET, CANON_BACKSLASH, CANON_RIGHT_BRACKET, CANON_QUOTE
+}
+use common.ui.widget.{UIEvent}
+
+# Touch recognition thresholds (Android standard defaults).
+pub val ANDROID_TOUCH_SLOP_PX: i64 = 10
+pub val ANDROID_LONG_PRESS_MS: i64 = 500
+pub val ANDROID_BACK_EDGE_PX: i64 = 32
+pub val ANDROID_BACK_SWIPE_MIN_DX: i64 = 80
+pub val ANDROID_FLING_MAX_DT_MS: i64 = 50
+pub val ANDROID_FLING_MIN_STEP_SQ: i64 = 400
+pub val ANDROID_IME_MAX_DELETE_REPEAT: i64 = 64
+
+# ============================================================================
+# Android AKEYCODE_* -> Canonical Key Code
+# ============================================================================
+
+pub fn android_keycode_to_canon(akeycode: i64) -> i64:
+    """Map an Android NDK AKEYCODE_* value to a canonical key_code.CANON_* integer."""
+    if akeycode == 4: return CANON_ESCAPE               # AKEYCODE_BACK
+    if akeycode >= 7 and akeycode <= 16:
+        return CANON_0 + (akeycode - 7)                 # AKEYCODE_0..9
+    if akeycode == 19: return CANON_UP                  # AKEYCODE_DPAD_UP
+    if akeycode == 20: return CANON_DOWN                # AKEYCODE_DPAD_DOWN
+    if akeycode == 21: return CANON_LEFT                # AKEYCODE_DPAD_LEFT
+    if akeycode == 22: return CANON_RIGHT               # AKEYCODE_DPAD_RIGHT
+    if akeycode == 23: return CANON_ENTER               # AKEYCODE_DPAD_CENTER
+    if akeycode == 24: return CANON_UNKNOWN             # AKEYCODE_VOLUME_UP (system)
+    if akeycode == 25: return CANON_UNKNOWN             # AKEYCODE_VOLUME_DOWN (system)
+    if akeycode >= 29 and akeycode <= 54:
+        return CANON_A + (akeycode - 29)                # AKEYCODE_A..Z
+    if akeycode == 55: return CANON_COMMA               # AKEYCODE_COMMA
+    if akeycode == 56: return CANON_PERIOD              # AKEYCODE_PERIOD
+    if akeycode == 57 or akeycode == 58: return CANON_ALT       # AKEYCODE_ALT_LEFT/RIGHT
+    if akeycode == 59 or akeycode == 60: return CANON_SHIFT     # AKEYCODE_SHIFT_LEFT/RIGHT
+    if akeycode == 61: return CANON_TAB                 # AKEYCODE_TAB
+    if akeycode == 62: return CANON_SPACE               # AKEYCODE_SPACE
+    if akeycode == 66: return CANON_ENTER               # AKEYCODE_ENTER
+    if akeycode == 67: return CANON_BACKSPACE           # AKEYCODE_DEL (backspace)
+    if akeycode == 68: return CANON_BACKTICK            # AKEYCODE_GRAVE
+    if akeycode == 69: return CANON_MINUS               # AKEYCODE_MINUS
+    if akeycode == 70: return CANON_EQUALS              # AKEYCODE_EQUALS
+    if akeycode == 71: return CANON_LEFT_BRACKET        # AKEYCODE_LEFT_BRACKET
+    if akeycode == 72: return CANON_RIGHT_BRACKET       # AKEYCODE_RIGHT_BRACKET
+    if akeycode == 73: return CANON_BACKSLASH           # AKEYCODE_BACKSLASH
+    if akeycode == 74: return CANON_SEMICOLON           # AKEYCODE_SEMICOLON
+    if akeycode == 75: return CANON_QUOTE               # AKEYCODE_APOSTROPHE
+    if akeycode == 76: return CANON_SLASH               # AKEYCODE_SLASH
+    if akeycode == 82: return CANON_META                # AKEYCODE_MENU
+    if akeycode == 92: return CANON_PAGEUP              # AKEYCODE_PAGE_UP
+    if akeycode == 93: return CANON_PAGEDOWN            # AKEYCODE_PAGE_DOWN
+    if akeycode == 111: return CANON_ESCAPE             # AKEYCODE_ESCAPE
+    if akeycode == 112: return CANON_DELETE             # AKEYCODE_FORWARD_DEL
+    if akeycode == 113 or akeycode == 114: return CANON_CTRL    # AKEYCODE_CTRL_LEFT/RIGHT
+    if akeycode == 115: return CANON_CAPSLOCK           # AKEYCODE_CAPS_LOCK
+    if akeycode == 117 or akeycode == 118: return CANON_META    # AKEYCODE_META_LEFT/RIGHT
+    if akeycode == 122: return CANON_HOME               # AKEYCODE_MOVE_HOME
+    if akeycode == 123: return CANON_END                # AKEYCODE_MOVE_END
+    if akeycode == 124: return CANON_INSERT             # AKEYCODE_INSERT
+    if akeycode >= 131 and akeycode <= 142:
+        return CANON_F1 + (akeycode - 131)              # AKEYCODE_F1..F12
+    if akeycode == 160: return CANON_ENTER              # AKEYCODE_NUMPAD_ENTER
+    CANON_UNKNOWN
+
+# ============================================================================
+# Gesture Kinds & Pure Geometry Helpers
+# ============================================================================
+
+pub enum AndroidGestureKind:
+    None
+    Tap
+    LongPress
+    Scroll
+    Fling
+    PinchZoom
+    BackGesture
+
+pub struct AndroidTouchResult:
+    events: [UIEvent]
+    gestures: [AndroidGestureKind]
+
+fn _isqrt_i64(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    var x = n
+    var y = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    x
+
+pub fn touch_distance_px(a: AndroidTouchPoint, b: AndroidTouchPoint) -> i64:
+    """Compute integer Euclidean pixel distance between two touch points."""
+    val dx = a.x - b.x
+    val dy = a.y - b.y
+    _isqrt_i64(dx * dx + dy * dy)
+
+pub fn compute_pinch_ratio_permille(prev_dist: i64, curr_dist: i64) -> i64:
+    """Compute pinch scale ratio in permille (1000 = 1.0x)."""
+    if prev_dist <= 0:
+        return 1000
+    (curr_dist * 1000) / prev_dist
+
+pub fn is_tap_within_slop(down_x: i64, down_y: i64, up_x: i64, up_y: i64) -> bool:
+    """True when pointer movement stayed strictly below ANDROID_TOUCH_SLOP_PX (10px)."""
+    val dx = up_x - down_x
+    val dy = up_y - down_y
+    (dx * dx + dy * dy) < (ANDROID_TOUCH_SLOP_PX * ANDROID_TOUCH_SLOP_PX)
+
+pub fn is_long_press_duration(down_ms: i64, now_ms: i64) -> bool:
+    """True when elapsed press duration is at least ANDROID_LONG_PRESS_MS (500ms)."""
+    (now_ms - down_ms) >= ANDROID_LONG_PRESS_MS
+
+fn _upsert_point(points: [AndroidTouchPoint], pt: AndroidTouchPoint) -> [AndroidTouchPoint]:
+    var out: [AndroidTouchPoint] = []
+    var replaced = false
+    for existing in points:
+        if existing.pointer_id == pt.pointer_id:
+            out.push(pt)
+            replaced = true
+        else:
+            out.push(existing)
+    if not replaced:
+        out.push(pt)
+    out
+
+fn _remove_point(points: [AndroidTouchPoint], pointer_id: i64) -> [AndroidTouchPoint]:
+    var out: [AndroidTouchPoint] = []
+    for existing in points:
+        if existing.pointer_id != pointer_id:
+            out.push(existing)
+    out
+
+# ============================================================================
+# Multi-Touch & Gesture Recognizer
+# ============================================================================
+
+pub class AndroidTouchRecognizer:
+    active_points: [AndroidTouchPoint]
+    down_x: i64
+    down_y: i64
+    down_time_ms: i64
+    prev_x: i64
+    prev_y: i64
+    prev_time_ms: i64
+    moved_beyond_slop: bool
+    long_press_emitted: bool
+    last_scroll_dx: i64
+    last_scroll_dy: i64
+    prev_pinch_dist: i64
+    curr_pinch_dist: i64
+    pinch_ratio_permille: i64
+    last_gesture: AndroidGestureKind
+
+    me reset():
+        """Reset all active pointer and gesture recognizer state."""
+        self.active_points = []
+        self.down_x = 0
+        self.down_y = 0
+        self.down_time_ms = 0
+        self.prev_x = 0
+        self.prev_y = 0
+        self.prev_time_ms = 0
+        self.moved_beyond_slop = false
+        self.long_press_emitted = false
+        self.last_scroll_dx = 0
+        self.last_scroll_dy = 0
+        self.prev_pinch_dist = 0
+        self.curr_pinch_dist = 0
+        self.pinch_ratio_permille = 1000
+        self.last_gesture = AndroidGestureKind.None
+
+    fn active_pointer_count() -> i64:
+        """Return count of currently active touch pointers."""
+        self.active_points.len()
+
+    me handle_motion(action: AndroidMotionAction, points: [AndroidTouchPoint], timestamp_ms: i64) -> AndroidTouchResult:
+        """Process an Android motion action + pointer list, emitting UIEvents and gestures."""
+        var events: [UIEvent] = []
+        var gestures: [AndroidGestureKind] = []
+
+        match action:
+            case AndroidMotionAction.Down:
+                if points.len() > 0:
+                    val p0 = points[0]
+                    self.active_points = points
+                    self.down_x = p0.x
+                    self.down_y = p0.y
+                    self.down_time_ms = timestamp_ms
+                    self.prev_x = p0.x
+                    self.prev_y = p0.y
+                    self.prev_time_ms = timestamp_ms
+                    self.moved_beyond_slop = false
+                    self.long_press_emitted = false
+                    self.last_scroll_dx = 0
+                    self.last_scroll_dy = 0
+                    self.pinch_ratio_permille = 1000
+                    self.last_gesture = AndroidGestureKind.None
+                    events.push(UIEvent.TouchPress(x: p0.x as i32, y: p0.y as i32))
+                    if self.active_points.len() >= 2:
+                        val d = touch_distance_px(self.active_points[0], self.active_points[1])
+                        self.prev_pinch_dist = d
+                        self.curr_pinch_dist = d
+                    else:
+                        self.prev_pinch_dist = 0
+                        self.curr_pinch_dist = 0
+
+            case AndroidMotionAction.PointerDown:
+                if points.len() >= 2:
+                    self.active_points = points
+                    val p_new = points[points.len() - 1]
+                    events.push(UIEvent.TouchPress(x: p_new.x as i32, y: p_new.y as i32))
+                elif points.len() == 1:
+                    val p_new = points[0]
+                    self.active_points = _upsert_point(self.active_points, p_new)
+                    events.push(UIEvent.TouchPress(x: p_new.x as i32, y: p_new.y as i32))
+                if self.active_points.len() >= 2:
+                    val d = touch_distance_px(self.active_points[0], self.active_points[1])
+                    self.prev_pinch_dist = d
+                    self.curr_pinch_dist = d
+                    self.pinch_ratio_permille = 1000
+
+            case AndroidMotionAction.Move:
+                if points.len() == 0:
+                    return AndroidTouchResult(events: events, gestures: gestures)
+                if points.len() == 1 and self.active_points.len() > 1:
+                    self.active_points = _upsert_point(self.active_points, points[0])
+                else:
+                    self.active_points = points
+
+                if self.active_points.len() >= 2:
+                    val p0 = self.active_points[0]
+                    val p1 = self.active_points[1]
+                    val curr_dist = touch_distance_px(p0, p1)
+                    events.push(UIEvent.TouchMove(x: p0.x as i32, y: p0.y as i32))
+                    if self.prev_pinch_dist > 0 and curr_dist > 0 and curr_dist != self.prev_pinch_dist:
+                        self.curr_pinch_dist = curr_dist
+                        self.pinch_ratio_permille = compute_pinch_ratio_permille(self.prev_pinch_dist, curr_dist)
+                        self.prev_pinch_dist = curr_dist
+                        gestures.push(AndroidGestureKind.PinchZoom)
+                        self.last_gesture = AndroidGestureKind.PinchZoom
+                    elif self.prev_pinch_dist == 0:
+                        self.prev_pinch_dist = curr_dist
+                        self.curr_pinch_dist = curr_dist
+                    self.prev_x = p0.x
+                    self.prev_y = p0.y
+                    self.prev_time_ms = timestamp_ms
+                elif self.active_points.len() == 1:
+                    val p0 = self.active_points[0]
+                    val dx = p0.x - self.prev_x
+                    val dy = p0.y - self.prev_y
+                    if not is_tap_within_slop(self.down_x, self.down_y, p0.x, p0.y):
+                        self.moved_beyond_slop = true
+                    events.push(UIEvent.TouchMove(x: p0.x as i32, y: p0.y as i32))
+                    if self.moved_beyond_slop:
+                        if dx != 0 or dy != 0:
+                            self.last_scroll_dx = dx
+                            self.last_scroll_dy = dy
+                            events.push(UIEvent.ScrollEvent(
+                                x: p0.x.to_f64(),
+                                y: p0.y.to_f64(),
+                                dx: dx.to_f64(),
+                                dy: dy.to_f64()
+                            ))
+                            gestures.push(AndroidGestureKind.Scroll)
+                            self.last_gesture = AndroidGestureKind.Scroll
+                    elif not self.long_press_emitted and is_long_press_duration(self.down_time_ms, timestamp_ms):
+                        self.long_press_emitted = true
+                        gestures.push(AndroidGestureKind.LongPress)
+                        self.last_gesture = AndroidGestureKind.LongPress
+                    self.prev_x = p0.x
+                    self.prev_y = p0.y
+                    self.prev_time_ms = timestamp_ms
+
+            case AndroidMotionAction.PointerUp:
+                if points.len() == 1:
+                    val lifted = points[0]
+                    self.active_points = _remove_point(self.active_points, lifted.pointer_id)
+                    events.push(UIEvent.TouchRelease(x: lifted.x as i32, y: lifted.y as i32))
+                elif points.len() >= 2:
+                    val lifted = points[points.len() - 1]
+                    var remaining: [AndroidTouchPoint] = []
+                    var idx: i64 = 0
+                    while idx < points.len() - 1:
+                        remaining.push(points[idx])
+                        idx = idx + 1
+                    self.active_points = remaining
+                    events.push(UIEvent.TouchRelease(x: lifted.x as i32, y: lifted.y as i32))
+                if self.active_points.len() < 2:
+                    self.prev_pinch_dist = 0
+                    self.curr_pinch_dist = 0
+
+            case AndroidMotionAction.Up:
+                var up_pt = AndroidTouchPoint(
+                    pointer_id: 0,
+                    x: self.prev_x,
+                    y: self.prev_y,
+                    pressure_permille: 0
+                )
+                if points.len() > 0:
+                    up_pt = points[0]
+                elif self.active_points.len() > 0:
+                    up_pt = self.active_points[0]
+
+                events.push(UIEvent.TouchRelease(x: up_pt.x as i32, y: up_pt.y as i32))
+
+                val total_dx = up_pt.x - self.down_x
+                val total_dy = up_pt.y - self.down_y
+                val step_dx = up_pt.x - self.prev_x
+                val step_dy = up_pt.y - self.prev_y
+                val step_dist_sq = step_dx * step_dx + step_dy * step_dy
+                val total_dist_sq = total_dx * total_dx + total_dy * total_dy
+                val step_dt = timestamp_ms - self.prev_time_ms
+                val total_dt = timestamp_ms - self.down_time_ms
+
+                val is_back_gesture = (self.down_x <= ANDROID_BACK_EDGE_PX and
+                    total_dx >= ANDROID_BACK_SWIPE_MIN_DX and
+                    total_dy >= -40 and total_dy <= 40)
+
+                if is_back_gesture:
+                    gestures.push(AndroidGestureKind.BackGesture)
+                    self.last_gesture = AndroidGestureKind.BackGesture
+                elif not self.moved_beyond_slop and is_tap_within_slop(self.down_x, self.down_y, up_pt.x, up_pt.y):
+                    if is_long_press_duration(self.down_time_ms, timestamp_ms):
+                        if not self.long_press_emitted:
+                            self.long_press_emitted = true
+                            gestures.push(AndroidGestureKind.LongPress)
+                            self.last_gesture = AndroidGestureKind.LongPress
+                    else:
+                        gestures.push(AndroidGestureKind.Tap)
+                        self.last_gesture = AndroidGestureKind.Tap
+                else:
+                    val fast_step_fling = step_dt >= 0 and step_dt <= ANDROID_FLING_MAX_DT_MS and step_dist_sq >= ANDROID_FLING_MIN_STEP_SQ
+                    val fast_total_fling = total_dt > 0 and total_dt < 250 and total_dist_sq >= 2500
+                    if fast_step_fling or fast_total_fling:
+                        gestures.push(AndroidGestureKind.Fling)
+                        self.last_gesture = AndroidGestureKind.Fling
+                    elif self.last_scroll_dx == 0 and self.last_scroll_dy == 0 and (total_dx != 0 or total_dy != 0):
+                        self.last_scroll_dx = total_dx
+                        self.last_scroll_dy = total_dy
+                        events.push(UIEvent.ScrollEvent(
+                            x: up_pt.x.to_f64(),
+                            y: up_pt.y.to_f64(),
+                            dx: total_dx.to_f64(),
+                            dy: total_dy.to_f64()
+                        ))
+                        gestures.push(AndroidGestureKind.Scroll)
+                        self.last_gesture = AndroidGestureKind.Scroll
+
+                self.active_points = []
+                self.prev_pinch_dist = 0
+                self.curr_pinch_dist = 0
+
+            case AndroidMotionAction.Cancel:
+                if self.active_points.len() > 0:
+                    val p0 = self.active_points[0]
+                    events.push(UIEvent.TouchRelease(x: p0.x as i32, y: p0.y as i32))
+                self.active_points = []
+                self.moved_beyond_slop = false
+                self.long_press_emitted = false
+                self.prev_pinch_dist = 0
+                self.curr_pinch_dist = 0
+                self.last_gesture = AndroidGestureKind.None
+
+        AndroidTouchResult(events: events, gestures: gestures)
+
+pub fn android_touch_recognizer_new() -> AndroidTouchRecognizer:
+    """Create a fresh AndroidTouchRecognizer with no active pointers."""
+    AndroidTouchRecognizer(
+        active_points: [],
+        down_x: 0,
+        down_y: 0,
+        down_time_ms: 0,
+        prev_x: 0,
+        prev_y: 0,
+        prev_time_ms: 0,
+        moved_beyond_slop: false,
+        long_press_emitted: false,
+        last_scroll_dx: 0,
+        last_scroll_dy: 0,
+        prev_pinch_dist: 0,
+        curr_pinch_dist: 0,
+        pinch_ratio_permille: 1000,
+        last_gesture: AndroidGestureKind.None
+    )
+
+# ============================================================================
+# Android IME Event -> UIEvent Translation
+# ============================================================================
+
+pub fn android_ime_to_ui_events(ev: AndroidImeEvent) -> [UIEvent]:
+    """Translate an AndroidImeEvent into semantic UIEvent items."""
+    var out: [UIEvent] = []
+    match ev:
+        case AndroidImeEvent.Show:
+            return out
+        case AndroidImeEvent.Hide:
+            return out
+        case AndroidImeEvent.Preedit(text_val):
+            out.push(UIEvent.CompositionUpdate(text: text_val))
+        case AndroidImeEvent.Commit(text_val):
+            out.push(UIEvent.CompositionCommit(text: text_val))
+        case AndroidImeEvent.EditorAction(action_code):
+            out.push(UIEvent.KeyPress(key: "enter"))
+        case AndroidImeEvent.DeleteSurrounding(before, after):
+            var count = before
+            if count > ANDROID_IME_MAX_DELETE_REPEAT:
+                count = ANDROID_IME_MAX_DELETE_REPEAT
+            var i: i64 = 0
+            while i < count:
+                out.push(UIEvent.KeyPress(key: "backspace"))
+                i = i + 1
+    out

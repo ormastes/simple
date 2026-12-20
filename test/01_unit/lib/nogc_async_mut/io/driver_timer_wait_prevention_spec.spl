@@ -1,0 +1,50 @@
+"""
+# Prevention spec for async_io_timer_poll_wait_and_clock_refresh_2026_11_30
+
+Verifies IoDriver timer-only bounded waiting, earliest-deadline cap against
+longer pending timers, one-shot completion without double-delivery, and source
+invariants for post-wait clock refresh.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+describe "IoDriver timer poll wait and clock refresh prevention":
+    it "completes zero-delay timeout once and leaves empty queue on subsequent poll":
+        # @req REQ-SSPEC-UNIT
+        val driver = IoDriver.new()
+        val op = driver.submit_timeout(0)
+        expect(op).to_be_greater_than(0)
+        val first = driver.poll(8, 0)
+        expect(first.len()).to_equal(1)
+        expect(first[0].id).to_equal(op)
+        expect(first[0].result).to_equal(0)
+        expect(driver.flush()).to_equal(0)
+        val second = driver.poll(8, 0)
+        expect(second.len()).to_equal(0)
+        driver.close()
+
+    it "bounds timer-only wait to earliest deadline and retains later pending timer":
+        # @req REQ-SSPEC-UNIT
+        val driver = IoDriver.new()
+        val short_op = driver.submit_timeout(20)
+        val long_op = driver.submit_timeout(60000)
+        expect(short_op).to_be_greater_than(0)
+        expect(long_op).to_be_greater_than(short_op)
+        val completions = driver.poll(8, 500)
+        expect(completions.len()).to_equal(1)
+        expect(completions[0].id).to_equal(short_op)
+        expect(completions[0].result).to_equal(0)
+        expect(driver.flush()).to_equal(1)
+        driver.close()
+        expect(driver.flush()).to_equal(0)
+
+    it "retains bounded timer wait and post-wait clock refresh in driver.spl":
+        # @req REQ-SSPEC-UNIT
+        val src = (file_read("src/lib/nogc_async_mut/io/driver.spl") ?? "").replace("\r\n", "\n")
+        expect(src).to_contain("io_timer_wait_budget_ms_v1(poll_started_ms, self._now_ms(), min_timer_deadline_ms, timeout_ms)")
+        expect(src).to_contain("elif timer_only and has_timer and ev_timeout > 0:")
+        expect(src).to_contain("sleep_ms(ev_timeout)")
+        expect(src).to_contain("elif ot == _OP_TIMEOUT:")
+        expect(src).to_contain("now_ms = self._now_ms()")

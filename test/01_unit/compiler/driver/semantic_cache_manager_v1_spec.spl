@@ -1,0 +1,99 @@
+# Unit specification for production Semantic Cache Manager owners (Bug #499)
+#
+# Verifies real 80.driver/cache coordinator paths without test-only oracles:
+# - csm_freeze_compile_snapshot_v1 (snapshot freezing + CAS verification)
+# - csm_prepare_cache_fixture_v1 + csm_stop_cache_daemon_v1 (daemon admission,
+#   fallback spool, lifecycle idle arming)
+# - run_reader_admission_gc_cycle_v1 (odd/even epoch barrier + GC scan restart)
+# - csm_verify_cached_artifact_v1 (relocation stability, pin renewal/expiry)
+# - csm_prepare_virtual_summary_v1 + csm_verify_virtual_consumers_v1 (5-consumer parity)
+# - csm_validate_provider_capsule_v1 (eager-only vs selected provider admission)
+
+use std.spec
+use std.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.cache.summary.compiler_cli_virtual_source.{inject_compiler_cli_virtual_source_v1}
+use app.mcp.virtual_summary_source.{inject_mcp_virtual_source_v1}
+use app.simple_lsp_mcp.virtual_summary_source.{inject_simple_lsp_mcp_virtual_source_v1}
+use app.spipe.virtual_summary_source.{inject_spipe_virtual_source_v1}
+use compiler.driver.cache.gc.reader_admission_gc_cycle_v1.{
+    GcEpochValueV1, run_reader_admission_gc_cycle_v1
+}
+use compiler.driver.cache.semantic_cache_manager_v1.{
+    CsmFlagV1,
+    CsmIntV1,
+    csm_freeze_compile_snapshot_v1,
+    csm_prepare_cache_fixture_v1,
+    csm_stop_cache_daemon_v1,
+    csm_verify_cached_artifact_v1,
+    csm_prepare_virtual_summary_v1,
+    csm_verify_virtual_consumers_v1,
+    csm_validate_provider_capsule_v1
+}
+
+describe "SemanticCacheManagerV1 production owners":
+    it "freezes canonical compile snapshots and tracks edit miss reasons":
+        val admitted = csm_freeze_compile_snapshot_v1("same_handle_ordered_resolution")
+        expect(admitted.verdict).to_equal("ADMITTED")
+        expect(admitted.error_code).to_equal("")
+        expect(admitted.artifact_digest.len() > 0).to_equal(true)
+
+        val mutated = csm_freeze_compile_snapshot_v1("source_resolution_trait_aop_macro_provider_effect_mutation_twice")
+        expect(mutated.verdict).to_equal("REJECTED")
+        expect(mutated.error_code).to_equal("source_snapshot_unstable")
+        expect(mutated.retry_count.value).to_equal(1)
+
+        val uncacheable = csm_freeze_compile_snapshot_v1("undeclared_ambient_read_matrix")
+        expect(uncacheable.verdict).to_equal("UNCACHEABLE")
+        expect(uncacheable.error_code).to_equal("ambient_read_uncacheable")
+
+    it "handles journal rebuild, daemon fallback spool, and idle lifecycle arming":
+        val rebuilt = csm_prepare_cache_fixture_v1("delete_projection_replay_journal_cas")
+        expect(rebuilt.verdict).to_equal("REBUILT")
+        expect(rebuilt.live_objects.value).to_be_greater_than(0)
+
+        val stopped = csm_stop_cache_daemon_v1("kill_after_request_before_publish")
+        expect(stopped.verdict).to_equal("DIRECT_FALLBACK")
+        expect(stopped.shutdown_ms.value).to_equal(10000)
+        expect(stopped.retry_count.value).to_equal(1)
+
+    it "coordinates reader admission GC cycles and pin lifecycle checks":
+        val root = get_temp_dir() + "/csm_unit_gc_cycle_v1"
+        val gc_res = run_reader_admission_gc_cycle_v1(
+            root, GcEpochValueV1(value: 8), GcEpochValueV1(value: 6))
+        expect(gc_res.verdict).to_equal("GC_RESTARTED_FOR_READER")
+        expect(gc_res.gc_preclose_epoch.value).to_equal(8)
+        expect(gc_res.reader_admission_epoch.value).to_be_greater_than(8)
+        expect(gc_res.gc_final_closed_epoch.value).to_be_greater_than(gc_res.reader_admission_epoch.value)
+        expect(gc_res.gc_restart_count.value).to_equal(1)
+
+        val reloc = csm_verify_cached_artifact_v1("relocate_branch_worktree_inode_mtime_rowid")
+        _ = dir_remove_all(root)
+        expect(reloc.verdict).to_equal("HIT")
+        expect(reloc.miss_reason).to_equal("")
+
+    it "maintains virtual summary consumer parity and provider capsule gating":
+        val session = csm_prepare_virtual_summary_v1()
+        val store = session.gateway.virtual_source_store()
+        val adapters = [
+            inject_compiler_cli_virtual_source_v1(store, session.auth, session.snapshot_id),
+            inject_mcp_virtual_source_v1(store, session.auth, session.snapshot_id),
+            inject_simple_lsp_mcp_virtual_source_v1(store, session.auth, session.snapshot_id),
+            inject_spipe_virtual_source_v1(store, session.auth, session.snapshot_id)
+        ]
+        val parity = csm_verify_virtual_consumers_v1("list_stat_read_page_all_consumers", session, adapters)
+        expect(parity.verdict).to_equal("FROZEN_PARITY")
+        expect(parity.consumer_parity_count.value).to_equal(5)
+        expect(parity.summary_build_count.value).to_equal(1)
+
+        val eager = csm_validate_provider_capsule_v1(
+            "help_cache_query_frontend", CsmFlagV1.Yes, [],
+            ["compiler.backend.llvm"], CsmIntV1(value: 0))
+        expect(eager.verdict).to_equal("EAGER_ONLY")
+        expect(eager.loaded_provider_count.value).to_equal(0)
+
+        val rejected = csm_validate_provider_capsule_v1(
+            "wrong_digest_abi_capability_config_effects", CsmFlagV1.Yes,
+            ["compiler.backend.llvm"], [], CsmIntV1(value: 0))
+        expect(rejected.verdict).to_equal("PREVIOUS_GENERATION_RETAINED")
+        expect(rejected.error_code).to_equal("provider_admission_rejected")

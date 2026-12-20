@@ -1,0 +1,147 @@
+# @tag:linux
+# @cover src/compiler/70.backend/backend/llvm_native_link.spl
+use std.spec.*
+use std.nogc_async_mut.io.env_ops.{host_os}
+use std.io_runtime.{file_write, file_delete, file_exists, dir_create_all, getpid, process_run}
+use compiler.backend.llvm_native_link.{hosted_check_no_fabricated_extern_definitions, link_llvm_native, NativeLinkOptions}
+
+describe "Hosted Linux extern fallback inspection":
+    it "rejects a failed symbol scan and identifies the uninspected input":
+        if host_os() != "linux":
+            pending("requires Linux hosted nm inspection")
+        else:
+            dir_create_all("build")
+            val path = "build/scan-failure-{getpid()}.o"
+            file_write(path, "not an object file")
+            val verdict = hosted_check_no_fabricated_extern_definitions([path], "probe.bin")
+            file_delete(path)
+            match verdict:
+                case Err(reason):
+                    expect(reason).to_contain(path)
+                    expect(reason).to_contain("nm")
+                case Ok(_): fail("accepted an uninspected input after nm failed")
+
+    it "accepts a valid archive with no defined symbols":
+        if host_os() != "linux":
+            pending("requires Linux hosted nm inspection")
+        else:
+            dir_create_all("build")
+            val path = "build/scan-empty-{getpid()}.a"
+            file_write(path, "!<arch>\n")
+            val verdict = hosted_check_no_fabricated_extern_definitions([path], "probe.bin")
+            file_delete(path)
+            match verdict:
+                case Ok(clean): expect(clean).to_equal(true)
+                case Err(reason): fail(reason)
+
+    it "identifies the empty weak definition inside a real archive":
+        if host_os() != "linux":
+            pending("requires Linux hosted nm inspection")
+        else:
+            dir_create_all("build")
+            val base = "build/scan-weak-{getpid()}"
+            val src = base + ".s"
+            val obj = base + ".o"
+            val archive = base + ".a"
+            file_write(src, ".text\n.weak hosted_archive_missing_impl\n.type hosted_archive_missing_impl, @function\nhosted_archive_missing_impl:\n")
+            val (_, cc_err, cc_rc) = process_run("cc", ["-c", src, "-o", obj])
+            file_delete(src)
+            if cc_rc != 0:
+                fail(cc_err)
+            val (_, ar_err, ar_rc) = process_run("ar", ["rcs", archive, obj])
+            file_delete(obj)
+            if ar_rc != 0:
+                fail(ar_err)
+            val verdict = hosted_check_no_fabricated_extern_definitions([archive], "probe.bin")
+            file_delete(archive)
+            match verdict:
+                case Err(reason):
+                    expect(reason).to_contain("hosted_archive_missing_impl")
+                    expect(reason).to_contain(archive)
+                case Ok(_): fail("accepted a weak empty definition from an archive")
+
+    it "inspects an archive whose name would otherwise expand as an nm response file":
+        if host_os() != "linux":
+            pending("requires Linux hosted nm inspection")
+        else:
+            dir_create_all("build")
+            val base = "build/scan-response-{getpid()}"
+            val src = base + ".s"
+            val obj = base + ".o"
+            val response = "scan-response-{getpid()}.rsp"
+            val archive = "@{response}"
+            expect(file_write(src, ".text\n.weak response_archive_missing_impl\n.type response_archive_missing_impl, @function\nresponse_archive_missing_impl:\n")).to_equal(true)
+            val (_, cc_err, cc_rc) = process_run("cc", ["-c", src, "-o", obj])
+            file_delete(src)
+            if cc_rc != 0:
+                fail(cc_err)
+            val (_, ar_err, ar_rc) = process_run("ar", ["rcs", "./{archive}", obj])
+            file_delete(obj)
+            if ar_rc != 0:
+                fail(ar_err)
+            expect(file_write(response, "--version\n")).to_equal(true)
+            val verdict = hosted_check_no_fabricated_extern_definitions([archive], "probe.bin")
+            file_delete(archive)
+            file_delete(response)
+            match verdict:
+                case Err(reason):
+                    expect(reason).to_contain("response_archive_missing_impl")
+                    expect(reason).to_contain(archive)
+                case Ok(_): fail("accepted an archive after interpreting its name as a response file")
+
+    it "rejects a skipped archive member even when nm reports success":
+        if host_os() != "linux":
+            pending("requires Linux hosted archive inspection")
+        else:
+            dir_create_all("build")
+            val base = "build/scan-mixed-{getpid()}"
+            val archive = base + ".a"
+            val src = base + ".c"
+            val obj = base + ".o"
+            val broken = base + "-bad.o"
+            expect(file_write(src, "int hosted_archive_present(void) {{ return 1; }}\n")).to_equal(true)
+            val (_, cc_err, cc_rc) = process_run("cc", ["-c", src, "-o", obj])
+            file_delete(src)
+            if cc_rc != 0:
+                fail(cc_err)
+            expect(file_write(broken, "not an object file")).to_equal(true)
+            val (_, ar_err, ar_rc) = process_run("ar", ["rcs", archive, obj, broken])
+            file_delete(obj)
+            file_delete(broken)
+            if ar_rc != 0:
+                fail(ar_err)
+            val output = base + ".bin"
+            expect(file_exists(output)).to_equal(false)
+            val verdict = link_llvm_native([archive], output, NativeLinkOptions.default())
+            expect(file_exists(output)).to_equal(false)
+            file_delete(archive)
+            match verdict:
+                case Err(reason):
+                    expect(reason).to_contain("incomplete archive scan")
+                    expect(reason).to_contain(archive)
+                case Ok(_): fail("accepted a partially inspected archive")
+
+    it "accepts duplicate symbol-free members in regular and thin archives":
+        if host_os() != "linux":
+            pending("requires Linux hosted archive inspection")
+        else:
+            dir_create_all("build")
+            val base = "build/scan-duplicate-{getpid()}"
+            val src = base + ".c"
+            val obj = base + ".o"
+            expect(file_write(src, "extern int no_definition_here;\n")).to_equal(true)
+            val (_, cc_err, cc_rc) = process_run("cc", ["-c", src, "-o", obj])
+            file_delete(src)
+            if cc_rc != 0:
+                fail(cc_err)
+            for flags in ["qcs", "qcsT"]:
+                val archive = base + flags + ".archive"
+                val (_, ar_err, ar_rc) = process_run("ar", [flags, archive, obj, obj])
+                if ar_rc != 0:
+                    fail(ar_err)
+                val verdict = hosted_check_no_fabricated_extern_definitions([archive], "probe.bin")
+                file_delete(archive)
+                match verdict:
+                    case Ok(clean): expect(clean).to_equal(true)
+                    case Err(reason): fail(reason)
+            file_delete(obj)

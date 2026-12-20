@@ -1,0 +1,111 @@
+# reason: OS transport boundary -- pipe/socket paths are host text, frames are raw bytes, handles/deadlines/lengths are native i64 by the Win64 and local_ipc_v1 ABIs.
+#![allow(primitive_api)]
+# One-frame request/reply over the canonical local Unix owner (local_ipc_v1), for the debug
+# broker socket lane (todo 1132). Same ipc_frame_v1 framing as the Windows named-pipe lane.
+# Peer identity: both ends require the kernel peer credential to equal this process's
+# effective uid (local_unix_current_uid_v1); the socket lives in the broker's 0700 dir.
+# AUTHORED_NOT_RUN on the Windows dev host (no local Unix owner there); POSIX verification
+# is pending.
+use std.nogc_sync_mut.io.local_ipc_v1.{LocalUnixListenerV1, LocalUnixConnectionV1, local_unix_listen_v1, local_unix_accept_v1, local_unix_connect_v1, local_unix_read_v1, local_unix_write_some_v1, local_unix_close_v1, local_unix_listener_close_v1}
+use std.nogc_sync_mut.io.ipc_frame_v1.{ipc_frame_complete_v1, ipc_frame_declared_len_v1}
+use std.io_runtime.{time_now_monotonic_ms}
+@when(os="linux"):
+use std.nogc_sync_mut.io.retained_file_abi.{geteuid}
+@end
+
+pub struct LocalUnixRpcCallV1:
+    sent: bool
+    reply: [u8]?
+    error: text
+
+# Effective uid of this process; None where std has no accessor (non-Linux hosts).
+@unsafe(reason: "reads this process's effective uid", capabilities: [ffi])
+pub fn local_unix_current_uid_v1() -> i64?:
+    @when(os="linux"):
+    return Some(geteuid() as i64)
+    @else:
+    return None
+    @end
+
+pub fn local_unix_rpc_listen_v1(path: text) -> Result<LocalUnixListenerV1, text>:
+    val uid = local_unix_current_uid_v1() ?? -1
+    if uid < 0:
+        return Err("no current-uid accessor on this host")
+    val t = local_unix_listen_v1(path, uid, 8)
+    match t.owner:
+        case Some(l):
+            if t.error == "": return Ok(l)
+            Err(t.error)
+        case None: Err(t.error)
+
+# Zero-wait accept; Ok(None) = no pending client.
+pub fn local_unix_rpc_accept_now_v1(l: LocalUnixListenerV1) -> Result<LocalUnixConnectionV1?, text>:
+    val uid = local_unix_current_uid_v1() ?? -1
+    val t = local_unix_accept_v1(l, uid)
+    if t.error == "local_unix_would_block":
+        return Ok(None)
+    if t.error != "":
+        match t.connection:
+            case Some(c): local_unix_close_v1(c)
+            case None: pass
+        return Err(t.error)
+    Ok(t.connection)
+
+pub fn local_unix_rpc_read_frame_v1(c: LocalUnixConnectionV1, deadline_ms: i64) -> Result<[u8], text>:
+    var buf: [u8] = []
+    while not ipc_frame_complete_v1(buf):
+        val n = ipc_frame_declared_len_v1(buf)
+        if n == -2:
+            return Err("frame over the size limit")
+        var want = if n >= 0: 4 + n - buf.len() else: 4 - buf.len()
+        if want > 65536: want = 65536
+        val r = local_unix_read_v1(c, want, deadline_ms)
+        for b in r.bytes: buf.push(b)
+        if r.error != "":
+            return Err(r.error)
+        if r.eof and not ipc_frame_complete_v1(buf):
+            return Err("peer closed before a complete frame ({buf.len()} bytes)")
+    Ok(buf)
+
+pub fn local_unix_rpc_write_v1(c: LocalUnixConnectionV1, frame: [u8], deadline_ms: i64) -> Result<i64, text>:
+    var off = 0
+    while off < frame.len():
+        var n = frame.len() - off
+        if n > 65536: n = 65536
+        val w = local_unix_write_some_v1(c, frame, off, n, deadline_ms)
+        if w.error != "":
+            return Err(w.error)
+        off = off + w.accepted_bytes
+    Ok(off)
+
+pub fn local_unix_rpc_close_v1(c: LocalUnixConnectionV1) -> bool:
+    local_unix_close_v1(c).closed
+
+pub fn local_unix_rpc_listener_close_v1(l: LocalUnixListenerV1) -> bool:
+    local_unix_listener_close_v1(l).closed
+
+pub fn local_unix_rpc_call_v1(path: text, frame: [u8], timeout_ms: i64) -> LocalUnixRpcCallV1:
+    val uid = local_unix_current_uid_v1() ?? -1
+    if uid < 0:
+        return LocalUnixRpcCallV1(sent: false, reply: None, error: "no current-uid accessor on this host")
+    val deadline = time_now_monotonic_ms() + timeout_ms
+    val t = local_unix_connect_v1(path, uid, deadline)
+    var conn: LocalUnixConnectionV1? = None
+    match t.owner:
+        case Some(c): conn = Some(c)
+        case None: pass
+    if t.error != "" or conn.is_none():
+        match conn:
+            case Some(c): local_unix_close_v1(c)
+            case None: pass
+        return LocalUnixRpcCallV1(sent: false, reply: None, error: "connect failed ({t.error})")
+    val c = conn.unwrap()
+    var result = LocalUnixRpcCallV1(sent: true, reply: None, error: "")
+    match local_unix_rpc_write_v1(c, frame, deadline):
+        case Err(e): result = LocalUnixRpcCallV1(sent: true, reply: None, error: e)
+        case Ok(_):
+            match local_unix_rpc_read_frame_v1(c, deadline):
+                case Ok(r): result = LocalUnixRpcCallV1(sent: true, reply: Some(r), error: "")
+                case Err(e): result = LocalUnixRpcCallV1(sent: true, reply: None, error: e)
+    local_unix_close_v1(c)
+    result

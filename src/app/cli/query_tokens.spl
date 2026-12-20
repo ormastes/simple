@@ -1,0 +1,351 @@
+# Simple Language - Query Tokens Subcommands
+#
+# Token-related query implementations: semantic-tokens, inlay-hints.
+
+use app.cli.query_sanitize.{sanitize_path}
+use app.cli.query_helpers.{_collect_symbol_sets, _classify_token, _collect_fn_outline, _infer_type_from_rhs, _extract_flag}
+use app.cli.query_rich_common.{query_file_read_rich, _find_in_line_from}
+
+fn query_tokens_nonnegative_int_or_default(value: text, default_value: i64) -> i64:
+    val trimmed = value.trim()
+    if trimmed == "":
+        return default_value
+    for ch in trimmed:
+        if ch < "0" or ch > "9":
+            return default_value
+    trimmed.to_int() ?? default_value
+
+fn query_semantic_tokens(file: text, cmd_args: [text]) -> i64:
+    val clean_file = sanitize_path(file)
+    if clean_file == "":
+        print "Error: invalid file path"
+        return 1
+    val start_line_str = _extract_flag(cmd_args, "--start-line", "1")
+    val end_line_str = _extract_flag(cmd_args, "--end-line", "0")
+    val start_line = query_tokens_nonnegative_int_or_default(start_line_str, 1)
+    var end_line = query_tokens_nonnegative_int_or_default(end_line_str, 0)
+
+    val content = query_file_read_rich(clean_file)
+    if content == "":
+        print "Could not read file: {clean_file}"
+        return 1
+
+    val lines = content.split("\n")
+    if end_line <= 0 or end_line > lines.len():
+        end_line = lines.len()
+
+    # Build symbol sets from outline for classification
+    var fn_names: [text] = []
+    var type_names: [text] = []
+    var param_names: [text] = []
+    _collect_symbol_sets(content, fn_names, type_names, param_names)
+
+    val keywords = "fn,class,struct,enum,trait,if,elif,else,for,while,match,case,return,val,var,use,import,export,extern,static,me,break,continue,in,not,and,or,true,false,nil,self,impl,type,alias"
+    val kw_list = keywords.split(",")
+
+    val operators = "->,:=,==,!=,>=,<=,|>,>>,~>,**,+=,-=,*=,/=,%=,??,?.,.?"
+    val op_list = operators.split(",")
+
+    var token_count = 0
+    var li = start_line
+    while li <= end_line and li <= lines.len():
+        val line = lines[li - 1]
+        val line_bytes = line.byte_len()
+        var ci = 0
+        while ci < line_bytes and token_count < 500:
+            val b = line.byte_at(ci)
+
+            if b == 32 or b == 9:
+                ci = ci + 1
+                continue
+
+            # Comment
+            if b == 35:
+                val comment_len = line_bytes - ci
+                print "{li}:{ci}:{comment_len}:comment"
+                token_count = token_count + 1
+                break
+
+            # String literal
+            if b == 34:
+                var si = ci + 1
+                while si < line_bytes:
+                    val sb = line.byte_at(si)
+                    if sb == 92:
+                        if si + 1 < line_bytes:
+                            val nb = line.byte_at(si + 1)
+                            val nw = if nb < 128: 1 elif nb < 224: 2 elif nb < 240: 3 else: 4
+                            si = si + 1 + nw
+                        else:
+                            si = si + 1
+                        continue
+                    if sb == 34:
+                        si = si + 1
+                        break
+                    val sw = if sb < 128: 1 elif sb < 224: 2 elif sb < 240: 3 else: 4
+                    si = si + sw
+                val str_len = si - ci
+                print "{li}:{ci}:{str_len}:string"
+                token_count = token_count + 1
+                ci = si
+                continue
+
+            # Number
+            val is_digit = b >= 48 and b <= 57
+            if is_digit:
+                var ni = ci + 1
+                while ni < line_bytes:
+                    val nb = line.byte_at(ni)
+                    val nd = nb >= 48 and nb <= 57
+                    val is_hex = (nb >= 97 and nb <= 102) or (nb >= 65 and nb <= 70)
+                    if (not nd and not is_hex and nb != 46 and nb != 95 and
+                        nb != 120 and nb != 98 and nb != 111):
+                        break
+                    ni = ni + 1
+                val num_len = ni - ci
+                print "{li}:{ci}:{num_len}:number"
+                token_count = token_count + 1
+                ci = ni
+                continue
+
+            # Identifier or keyword
+            val is_alpha = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95
+            if is_alpha:
+                var wi = ci + 1
+                while wi < line_bytes:
+                    val wb = line.byte_at(wi)
+                    val ww = (wb >= 97 and wb <= 122) or (wb >= 65 and wb <= 90) or (wb >= 48 and wb <= 57) or wb == 95
+                    if not ww:
+                        break
+                    wi = wi + 1
+                val word = line.substring(ci, wi)
+                val word_len = wi - ci
+
+                val token_type = _classify_token(word, ci, line, kw_list, fn_names, type_names, param_names)
+                print "{li}:{ci}:{word_len}:{token_type}"
+                token_count = token_count + 1
+                ci = wi
+                continue
+
+            # Operator (multi-char)
+            if ci + 1 < line_bytes and b < 128 and line.byte_at(ci + 1) < 128:
+                val two = line.substring(ci, ci + 2)
+                var is_op = false
+                for op in op_list:
+                    if two == op:
+                        is_op = true
+                        break
+                if is_op:
+                    print "{li}:{ci}:2:operator"
+                    token_count = token_count + 1
+                    ci = ci + 2
+                    continue
+
+            val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+            ci = ci + cw
+
+        li = li + 1
+
+    if token_count >= 500:
+        print "# (truncated at 500 tokens)"
+    0
+
+fn query_inlay_hints(file: text, cmd_args: [text]) -> i64:
+    val clean_file = sanitize_path(file)
+    if clean_file == "":
+        print "Error: invalid file path"
+        return 1
+    val start_line_str = _extract_flag(cmd_args, "--start-line", "1")
+    val end_line_str = _extract_flag(cmd_args, "--end-line", "0")
+    val start_line = query_tokens_nonnegative_int_or_default(start_line_str, 1)
+    var end_line = query_tokens_nonnegative_int_or_default(end_line_str, 0)
+    val format = _extract_flag(cmd_args, "--format", "text")
+
+    val content = query_file_read_rich(clean_file)
+    if content == "":
+        print "Could not read file: {clean_file}"
+        return 1
+
+    val lines = content.split("\n")
+    if end_line <= 0 or end_line > lines.len():
+        end_line = lines.len()
+
+    # Build both function maps in one pass over the already-split source.
+    val fn_outline = _collect_fn_outline(lines)
+
+    var hint_count = 0
+    var li = start_line
+    while li <= end_line and li <= lines.len():
+        val line = lines[li - 1]
+        val trimmed = line.trim()
+
+        # --- Type hints for val/var bindings ---
+        var binding_prefix = ""
+        var name_start = 0
+        if trimmed.starts_with("val "):
+            binding_prefix = "val"
+            name_start = 4
+        elif trimmed.starts_with("var "):
+            binding_prefix = "var"
+            name_start = 4
+
+        if binding_prefix != "":
+            val after_kw = trimmed.substring(name_start)
+            var name_chars: [text] = []
+            var ni = 0
+            for nc in after_kw:
+                val nw = (nc >= "a" and nc <= "z") or (nc >= "A" and nc <= "Z") or (nc >= "0" and nc <= "9") or nc == "_"
+                if not nw:
+                    break
+                name_chars.push(nc)
+                ni = ni + 1
+            val var_name = name_chars.join("")
+
+            if var_name != "":
+                val after_name = after_kw.substring(ni).trim()
+                var has_annotation = false
+                if after_name.starts_with(":"):
+                    if after_name.byte_len() > 1:
+                        if after_name.byte_at(1) != 61:
+                            has_annotation = true
+
+                if not has_annotation and after_name.contains("="):
+                    val eq_pos = after_name.index_of("=") ?? -1
+                    if eq_pos >= 0:
+                        val rhs = after_name.substring(eq_pos + 1).trim()
+                        val inferred = _infer_type_from_rhs(rhs, fn_outline.return_types)
+                        if inferred != "":
+                            val indent_len = line.byte_len() - trimmed.byte_len()
+                            val col_pos = indent_len + name_start + var_name.byte_len()
+                            if format == "json":
+                                print "{\"line\":{li},\"col\":{col_pos},\"label\":\": {inferred}\",\"kind\":\"type\"}"
+                            else:
+                                print "{li}:{col_pos}: {var_name}: {inferred} [type]"
+                            hint_count = hint_count + 1
+
+        # --- Parameter name hints at call sites ---
+        hint_count = hint_count + _emit_param_hints_for_line(line, li, fn_outline.parameter_names, format)
+
+        li = li + 1
+
+    if hint_count == 0:
+        print "No inlay hints in range"
+    0
+
+fn _emit_param_hints_for_line(line: text, line_num: i64, fn_params: Dict<text, text>, format: text) -> i64:
+    """Scan a line for function calls and emit parameter name hints.
+    Returns the number of hints emitted.
+    """
+    var count = 0
+    val line_bytes = line.byte_len()
+    var ci = 0
+    while ci < line_bytes:
+        val b = line.byte_at(ci)
+        val is_alpha = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95
+        if is_alpha:
+            var end_ci = ci + 1
+            while end_ci < line_bytes:
+                val wb = line.byte_at(end_ci)
+                val ww = (wb >= 97 and wb <= 122) or (wb >= 65 and wb <= 90) or (wb >= 48 and wb <= 57) or wb == 95
+                if not ww:
+                    break
+                end_ci = end_ci + 1
+            val call_name = line.substring(ci, end_ci)
+            # Check if followed by (
+            if end_ci < line_bytes and line.byte_at(end_ci) == 40:
+                # Look up parameter names for this function
+                val param_str = if fn_params.contains_key(call_name): fn_params[call_name] else: ""
+                if param_str != "":
+                    val param_list = param_str.split(",")
+                    # Find the arguments in the call
+                    val args_info = _extract_call_arg_positions(line, end_ci)
+                    var ai = 0
+                    while ai < args_info.len() and ai < param_list.len():
+                        val arg_col = args_info[ai]
+                        val pname = param_list[ai]
+                        # Only emit if the argument doesn't already have a named label
+                        val arg_text = _get_arg_text_at(line, arg_col)
+                        if not arg_text.contains(pname + ":"):
+                            if format == "json":
+                                print "{\"line\":{line_num},\"col\":{arg_col},\"label\":\"{pname}:\",\"kind\":\"parameter\"}"
+                            else:
+                                print "{line_num}:{arg_col}: {pname}: [parameter]"
+                            count = count + 1
+                        ai = ai + 1
+            ci = end_ci
+        else:
+            val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+            ci = ci + cw
+    count
+
+fn _extract_call_arg_positions(line: text, paren_pos: i64) -> [i64]:
+    """Extract the column positions where each argument starts in a function call.
+    paren_pos is the position of the opening parenthesis.
+    Returns a list of 0-based column positions.
+    """
+    var positions: [i64] = []
+    var depth = 0
+    val line_bytes = line.byte_len()
+    var ci = paren_pos
+    var in_string = false
+    while ci < line_bytes:
+        val b = line.byte_at(ci)
+        if b == 34 and not in_string:
+            in_string = true
+            ci = ci + 1
+            continue
+        if b == 34 and in_string:
+            in_string = false
+            ci = ci + 1
+            continue
+        if b == 92 and in_string:
+            if ci + 1 < line_bytes:
+                val nb = line.byte_at(ci + 1)
+                val nw = if nb < 128: 1 elif nb < 224: 2 elif nb < 240: 3 else: 4
+                ci = ci + 1 + nw
+            else:
+                ci = ci + 1
+            continue
+        if in_string:
+            val sw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+            ci = ci + sw
+            continue
+
+        if b == 40:
+            depth = depth + 1
+            if depth == 1:
+                # Start of first argument
+                val arg_start = _skip_whitespace(line, ci + 1)
+                if arg_start < line_bytes and line.byte_at(arg_start) != 41:
+                    positions.push(arg_start)
+        elif b == 41:
+            depth = depth - 1
+            if depth == 0:
+                break
+        elif b == 44 and depth == 1:
+            val arg_start = _skip_whitespace(line, ci + 1)
+            positions.push(arg_start)
+        val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+        ci = ci + cw
+    positions
+
+fn _skip_whitespace(line: text, pos: i64) -> i64:
+    """Skip whitespace characters starting at pos. Returns the new position."""
+    val line_bytes = line.byte_len()
+    var ci = pos
+    while ci < line_bytes:
+        val b = line.byte_at(ci)
+        if b != 32 and b != 9:
+            break
+        ci = ci + 1
+    ci
+
+fn _get_arg_text_at(line: text, col: i64) -> text:
+    """Get a short preview of the argument text at a column position."""
+    val line_bytes = line.byte_len()
+    if col >= line_bytes:
+        return ""
+    var end_pos = if col + 30 < line_bytes: col + 30 else: line_bytes
+    while end_pos > col and end_pos < line_bytes and line.byte_at(end_pos) >= 128 and line.byte_at(end_pos) < 192:
+        end_pos = end_pos - 1
+    line.substring(col, end_pos)

@@ -1,0 +1,75 @@
+# Generalization for doc/08_tracking/bug/db/codegen_ssa_cross_block_live_quadratic_memory_2026-12-10.sdn
+#
+# The reproducer (ssa_cross_block_live_linear_memory_spec.spl) pins the one
+# helper that was quadratic. This spec runs every block-wide step of the alloca
+# transform (multi-def scan, cross-block-live scan, slot allocation, load/store
+# rewrite) over the same shape: a loop whose body is one very wide block.
+#
+# The memory bound only discriminates in a NATIVE build of this file:
+#   <self-hosted simple> native-build --mode one-binary \
+#       --entry test/01_unit/compiler/mir_opt/ssa_alloca_transform_wide_block_memory_spec.spl -o <bin> && <bin>
+use std.spec
+use compiler.mir.mir_instructions.{
+    BlockId, MirBlock, MirInst, MirInstKind, MirOperand, MirOperandKind,
+    MirTerminator, MirBinOp
+}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirLocal, MirType}
+use compiler.mir_opt.var_reassign_ssa.{ssa_alloca_transform_blocks}
+use std.nogc_sync_mut.io.sysinfo_ops.{process_peak_rss_kb}
+
+fn lid(id: i64) -> LocalId:
+    LocalId(id: id)
+
+fn copied(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(lid(id)))
+
+fn int_operand(value: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(value), MirType.i64()))
+
+fn add(dest: i64, left: MirOperand, right: MirOperand) -> MirInst:
+    MirInst(kind: MirInstKind.BinOp(lid(dest), MirBinOp.Add, left, right), span: None)
+
+fn declared(id: i64) -> MirLocal:
+    MirLocal(id: lid(id), name: None, type_: MirType.i64(), kind: LocalKind.Var, is_ghost: false)
+
+fn block(id: i64, instructions: [MirInst], terminator: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId.new(id), label: "b{id}", instructions: instructions, terminator: terminator)
+
+# entry defines 1 and 2; the loop body holds `count` adds that each read the
+# previous temp and an entry local; the exit block returns the last temp.
+fn wide_loop_blocks(count: i64) -> [MirBlock]:
+    var body: [MirInst] = []
+    var index = 0
+    while index < count:
+        val left = if index == 0: 1 else: 100 + index - 1
+        body = body.push(add(100 + index, copied(left), copied(2)))
+        index = index + 1
+    [
+        block(0, [add(1, int_operand(3), int_operand(4)), add(2, int_operand(5), int_operand(6))],
+            MirTerminator.Goto(BlockId.new(1))),
+        block(1, body, MirTerminator.If(copied(100 + count - 1), BlockId.new(1), BlockId.new(2))),
+        block(2, [], MirTerminator.Ret(Some(copied(100 + count - 1))))
+    ]
+
+describe "SSA alloca transform stays linear on one very wide loop block":
+    it "slots only the cross-block locals of a small loop":
+        val result = ssa_alloca_transform_blocks(wide_loop_blocks(4), [declared(1), declared(2)], BlockId.new(0))
+        assert_true(result.applied)
+        expect(result.renamed_count).to_equal(3)
+        expect(result.blocks.len()).to_equal(3)
+
+    it "runs the whole alloca transform over the same loop body within linear memory":
+        # Every block-wide step of the transform
+        # (multi-def scan, slot allocation, load/store rewrite) on the same
+        # shape. Locals 1, 2 and the returned temp are the only slots.
+        val locals = [declared(1), declared(2)]
+        val blocks = wide_loop_blocks(12000)
+        val before_kib = process_peak_rss_kb()
+        val result = ssa_alloca_transform_blocks(blocks, locals, BlockId.new(0))
+        val grown_kib = process_peak_rss_kb() - before_kib
+        print "ssa_alloca_transform_blocks peak growth: {grown_kib} KiB for 12000 instructions"
+        assert_true(result.applied)
+        expect(result.renamed_count).to_equal(3)
+        expect(result.blocks.len()).to_equal(3)
+        expect(result.blocks[1].instructions.len()).to_be_greater_than(24000)
+        expect(grown_kib).to_be_less_than(262144)

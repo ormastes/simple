@@ -1,0 +1,1512 @@
+# LintDiag config, levels, profiles, and the LintDiag/LintRunResult/Linter model.
+use compiler.tools.lint._LintMain.semantic_markdown_lints.{semantic_markdown_authority_option_v1}
+use compiler.tools.lint._LintMain.traceability_and_assertions.{get_parent_directory}
+use compiler.semantics.symbol_id.semantic_markdown.{SemanticMarkdownSourceV1}
+# Simple Language Linter
+# Semantic lints for code quality and safety
+# Usage: simple_lint <file.spl> [--deny-all] [--warn-all]
+
+# I/O imports
+use std.nogc_sync_mut.io.file_ops (file_read, file_exists, file_write)
+use std.nogc_sync_mut.io.dir_ops (is_dir)
+use app.io.cli_ops (get_args)
+
+# Logging imports
+use std.log.{error, info}
+
+use compiler.common.diagnostics.lint_policy_codes.{
+    build_default_levels,
+    lint_name_is_known,
+    lint_policy_rule_ids,
+    lint_policy_code_for_rule,
+    map_lint_code_to_config_name
+}
+export build_default_levels, lint_name_is_known, lint_policy_rule_ids, lint_policy_code_for_rule, map_lint_code_to_config_name
+# Shared lint contract from the tooling layer.
+# Re-export-compatible enum identities must remain canonical to avoid
+# false-positive bare-name collisions when lint and tooling are both imported
+# by the same module (canonical failure mode: compiler.tools.lint.main).
+use std.tooling.easy_fix.types.{EasyFix, easyfix_is_effective, LintLevel, LintCategory}
+use compiler.semantics.lint.riscv_rtl_debuggability_lint.{lint_riscv_rtl_debuggability}
+use compiler.common.assurance.policy_names.{normalize_profile_name, deprecated_profile_alias_replacement}
+use compiler.common.assurance.warning_phase.{warning_phase_enabled_for_value,
+    warning_phase_env_var_name, downgrade_severity_rank,
+    severity_rank_warn, severity_rank_deny}
+use compiler.common.assurance.mc_exceptions.{McException, parse_mc_exceptions,
+    mc_exception_reason_for}
+use compiler.semantics.lint.option_me_call.{OptionMeCallWarning}
+use compiler.semantics.lint.raw_rt_access.{RawRtLexState}
+use compiler.common.diagnostics.diagnostic_rule_policy.{
+    DiagnosticPolicyInputV1, DiagnosticPolicySnapshot, DiagnosticRuleLevel,
+    ResolvedSeverity, diagnostic_policy_default_edition,
+    diagnostic_policy_default_path, lint_level_name_for_rule_level,
+    load_diagnostic_policy_text, resolve_policy_with_input
+}
+use compiler.tools.lint._LintMain.rule_cost_tier.{
+    LintTierProfile, lint_apply_perf_profile, lint_rule_cost_tier, lint_tier_admits
+}
+
+extern fn rt_env_get(key: text) -> text?  # nil when unset; callers here use `?? ""` because unset == empty is the intended semantics
+
+# File I/O wrapper
+
+enum LintReadFileResult:
+    ReadFileOk(String)
+    ReadFileErr(String)
+
+pub fn lint_read_file(path: String) -> LintReadFileResult:
+    val file_content = file_read(path)
+    if file_content == "":
+        return LintReadFileResult.ReadFileErr("Failed to read file: {path}")
+    return LintReadFileResult.ReadFileOk(file_content)
+
+# Strictness tiers (script modes) — the lint-tier axis, orthogonal to the stdlib
+# memory tiers (nogc_sync_mut, ...). See
+# doc/03_plan/compiler/reliable_mode/reliable_mode_plan.md,
+# doc/02_requirements/language/mission_critical_profile.md § Profile ladder
+# rename, and glossary.md.
+#   moderate — relaxed: deny defaults downgraded to warn (advisory only)
+#   strict   — current defaults (the regression-safe baseline); formerly `lib`
+#   robust   — strictest: public-surface + safety/correctness lints raised to
+#              deny; Rust-parity level; formerly `reliable`
+#   critical — robust + REQ-MC rules (bare_primitive_internal=warn); formerly
+#              `mission-critical` / `mission_critical`
+#
+# Renamed 2026-07-28 (user-approved). Old names (`lib`, `reliable`,
+# `mission-critical`/`mission_critical`) are kept working as deprecated
+# aliases in parse_lint_profile below — they still resolve to the new
+# variant, but emit a one-time deprecation warning per distinct old
+# spelling (see _warn_deprecated_profile_alias_once).
+enum LintProfile:
+    Moderate
+    Strict
+    Robust
+    Critical
+
+pub enum PerfLintProfile:
+    PerfFast
+    Perf
+    PerfDeep
+
+# reason: profile strings are canonical CLI/SDN identifiers at the lint configuration boundary
+@allow(primitive_api)
+pub fn parse_perf_lint_profile(profile_str: String) -> Option<PerfLintProfile>:
+    val lower = profile_str.lower()
+    if lower == "perf-fast" or lower == "perf_fast":
+        return Some(PerfLintProfile.PerfFast)
+    if lower == "perf":
+        return Some(PerfLintProfile.Perf)
+    if lower == "perf-deep" or lower == "perf_deep":
+        return Some(PerfLintProfile.PerfDeep)
+    None
+
+# reason: profile name formatter at the CLI/receipt boundary
+@allow(primitive_api)
+pub fn perf_lint_profile_name(profile: PerfLintProfile) -> text:
+    match profile:
+        case PerfLintProfile.PerfFast: "perf-fast"
+        case PerfLintProfile.Perf: "perf"
+        case PerfLintProfile.PerfDeep: "perf-deep"
+
+var _ACTIVE_CLI_PERF_PROFILE_V1: [PerfLintProfile] = []
+
+pub fn set_active_cli_perf_profile_v1(profile: Option<PerfLintProfile>):
+    match profile:
+        case Some(p): _ACTIVE_CLI_PERF_PROFILE_V1 = [p]
+        case None: _ACTIVE_CLI_PERF_PROFILE_V1 = []
+
+pub fn active_cli_perf_profile_v1() -> Option<PerfLintProfile>:
+    if _ACTIVE_CLI_PERF_PROFILE_V1.len() == 0:
+        return None
+    Some(_ACTIVE_CLI_PERF_PROFILE_V1[0])
+
+# Tracks which deprecated profile spellings have already warned this
+# process. Module-level state, not a struct field: a once-only flag
+# threaded through a struct would not persist (structs are value types) and
+# a per-call-site warning would spam an entire build for one file attribute.
+# Keyed by the exact old spelling; counts (not just a bool) so specs can
+# prove "fires once, not N times" without scraping log output.
+var _DEPRECATED_PROFILE_ALIAS_WARN_COUNTS: Dict<String, i64> = {}
+
+# Emit the deprecation notice for `old_name` -> `new_name` exactly once per
+# process, no matter how many times parse_lint_profile is called with it.
+fn _warn_deprecated_profile_alias_once(old_name: String, new_name: String):
+    if _DEPRECATED_PROFILE_ALIAS_WARN_COUNTS.contains_key(old_name):
+        return
+    _DEPRECATED_PROFILE_ALIAS_WARN_COUNTS[old_name] = 1
+    info("lint", "lint profile '{old_name}' is deprecated, use '{new_name}' instead")
+
+# Test-support accessor: how many times has the deprecation notice actually
+# fired for this old spelling (0 or 1, never more)? Not used by production
+# logic — exists so specs can prove the warn-once contract directly.
+fn deprecated_profile_alias_warn_count(old_name: String) -> i64:
+    if _DEPRECATED_PROFILE_ALIAS_WARN_COUNTS.contains_key(old_name):
+        return _DEPRECATED_PROFILE_ALIAS_WARN_COUNTS[old_name]
+    return 0
+
+# Parse a profile string into LintProfile. Returns nil for unknown strings.
+# Accepts both current names and deprecated pre-2026-07-28 aliases.
+#
+# WP-3 (2026-08-07): the name/alias table itself now lives in
+# compiler.common.assurance.policy_names — this function is lint's PROJECTION
+# of it onto LintProfile (the driver projects the same table onto
+# SafetyPassSeverity and the interpreter onto a bool; three meanings, one
+# table). The warn-once counter dict stays here on purpose: the driver's own
+# header says deprecation warnings are the lint CLI's job, and policy_names.spl
+# must keep zero module-level state.
+fn parse_lint_profile(profile_str: String) -> Option<LintProfile>:
+    val lower = profile_str.lower()
+    val canonical = normalize_profile_name(lower)
+    if canonical == "":
+        return None
+    # --- Deprecated aliases (pre-rename spellings); warn once, keep working ---
+    val alias_target = deprecated_profile_alias_replacement(lower)
+    if alias_target != "":
+        _warn_deprecated_profile_alias_once(lower, alias_target)
+    if canonical == "moderate":
+        return Some(LintProfile.Moderate)
+    if canonical == "strict":
+        return Some(LintProfile.Strict)
+    if canonical == "robust":
+        return Some(LintProfile.Robust)
+    if canonical == "critical" or canonical == "verified":
+        # `verified` is an accepted canonical profile name with no LintProfile
+        # variant of its own. Project it onto the strongest V1 rung, matching
+        # policy_schema.from_name(); returning nil here made lint REJECT the
+        # strictest profile on the ladder.
+        #
+        # (Merged 2026-08-17: the other lane fixed the same defect with a
+        # separate `verified` branch below this one. Same verdict, so the
+        # duplicate branch was unreachable; its rationale is kept here.)
+        # `verified` adds FV2 receipt closure above critical; lint is its
+        # engineering-restriction projection and must therefore deny exactly as
+        # critical rather than reject or weaken the profile.
+        return Some(LintProfile.Critical)
+    None
+
+# All configurable lint names.
+fn all_lint_names() -> [text]:
+    # The default-level catalog is the single authoritative list. This
+    # projection replaces the formerly independent hand-maintained name array.
+    build_default_levels().keys()
+
+pub struct CanonicalLintRuleDescriptor:
+    name: text
+    default_level: text
+
+pub struct CanonicalLintRuleProfileDescriptor:
+    name: text
+    moderate_level: text
+    strict_level: text
+    robust_level: text
+    critical_level: text
+
+pub fn canonical_lint_rule_descriptors() -> [CanonicalLintRuleDescriptor]:
+    val levels = build_default_levels()
+    var descriptors: [CanonicalLintRuleDescriptor] = []
+    for name in levels.keys():
+        descriptors.push(CanonicalLintRuleDescriptor(
+            name: name, default_level: levels[name]))
+    descriptors
+
+pub fn canonical_lint_rule_profile_descriptors() -> [CanonicalLintRuleProfileDescriptor]:
+    val moderate = profile_default_levels(LintProfile.Moderate)
+    val strict = profile_default_levels(LintProfile.Strict)
+    val robust = profile_default_levels(LintProfile.Robust)
+    val critical = profile_default_levels(LintProfile.Critical)
+    var descriptors: [CanonicalLintRuleProfileDescriptor] = []
+    for rule in canonical_lint_rule_descriptors():
+        descriptors.push(CanonicalLintRuleProfileDescriptor(
+            name: rule.name,
+            moderate_level: moderate[rule.name],
+            strict_level: strict[rule.name],
+            robust_level: robust[rule.name],
+            critical_level: critical[rule.name]))
+    descriptors
+
+# Default lint levels and rule-name membership live in
+# compiler.common.diagnostics.lint_policy_codes and are re-exported above.
+
+# Per-tier default levels, layered on top of build_default_levels().
+#   Strict   = current defaults (regression-safe baseline); formerly `Lib`
+#   Moderate = advisory: every "deny" default downgraded to "warn"
+#   Robust   = strict: public-surface + safety/correctness lints elevated to
+#              "deny"; formerly `Reliable`
+#   Critical = Robust + REQ-MC rules; formerly `MissionCritical`
+pub fn profile_default_levels(profile: LintProfile) -> Dict<String, String>:
+    policy_overlay_levels(profile_table_levels(profile), lint_diagnostic_policy(), policy_mode_of_profile(profile))
+
+# Policy rule ID tables (lint_policy_rule_ids, lint_policy_code_for_rule) live
+# in compiler.common.diagnostics.lint_policy_codes and are re-exported above.
+
+# reason: lint names and policy codes are canonical string identifiers
+@allow(primitive_api)
+pub fn lint_resolve_policy_rule(
+    snapshot: DiagnosticPolicySnapshot,
+    lint_or_code: text,
+    input: DiagnosticPolicyInputV1,
+    emitted: DiagnosticRuleLevel
+) -> ResolvedSeverity:
+    val code = lint_policy_code_for_rule(lint_or_code)
+    val effective_code = if code != "": code else: lint_or_code
+    resolve_policy_with_input(snapshot, effective_code, input, emitted)
+
+fn _lint_name_is_security_policy(lint_name: text) -> bool:
+    val code = lint_policy_code_for_rule(lint_name)
+    if code == "":
+        return false
+    match lint_diagnostic_policy():
+        case Some(snapshot):
+            if snapshot.has_rule(code):
+                return snapshot.rule(code).is_security()
+            false
+        case None:
+            false
+
+fn policy_mode_of_profile(profile: LintProfile) -> text:
+    match profile:
+        case Moderate: return "moderate"
+        case Strict: return "strict"
+        case Robust: return "robust"
+        case Critical: return "critical"
+
+# reason: explicit deterministic policy resolution inputs at the lint configuration boundary
+@allow(primitive_api)
+pub fn policy_overlay_levels_with_context(
+    levels: Dict<String, String>,
+    policy: DiagnosticPolicySnapshot?,
+    mode: text,
+    language_edition: text,
+    warning_phase: bool,
+    target_triple: text,
+    source_path: text
+) -> Dict<String, String>:
+    match policy:
+        case None:
+            return levels
+        case Some(snapshot):
+            var out = levels
+            val input = DiagnosticPolicyInputV1.for_mode(
+                mode, language_edition, warning_phase, target_triple, source_path)
+            val bindings = lint_policy_rule_ids()
+            for name in bindings.keys():
+                val code = bindings[name]
+                if snapshot.has_rule(code):
+                    val resolved = resolve_policy_with_input(
+                        snapshot, code, input, DiagnosticRuleLevel.Warn)
+                    out[name] = lint_level_name_for_rule_level(resolved.level)
+            return out
+
+# Policy row wins; a lint with no row (or no snapshot) keeps the table level.
+# reason: lint level tables and policy mode names use canonical string keys at the configuration boundary
+@allow(primitive_api)
+pub fn policy_overlay_levels(levels: Dict<String, String>, policy: DiagnosticPolicySnapshot?, mode: text) -> Dict<String, String>:
+    policy_overlay_levels_with_context(
+        levels, policy, mode, diagnostic_policy_default_edition(), false, "", "")
+
+# reason: policy digest is a canonical sha256 string identifier
+@allow(primitive_api)
+pub fn lint_policy_digest_for_snapshot(policy: DiagnosticPolicySnapshot?) -> text:
+    match policy:
+        case Some(snapshot): snapshot.policy_digest()
+        case None: ""
+
+# reason: policy digest is a canonical sha256 string identifier
+@allow(primitive_api)
+pub fn lint_diagnostic_policy_digest() -> text:
+    lint_policy_digest_for_snapshot(lint_diagnostic_policy())
+
+# Loaded at most once per process; a missing or malformed file is remembered
+# too, so the profile table stays the fallback without re-reading the file.
+var _LINT_DIAGNOSTIC_POLICY_LOADED = false
+var _LINT_DIAGNOSTIC_POLICY: [DiagnosticPolicySnapshot] = []
+
+fn lint_diagnostic_policy() -> DiagnosticPolicySnapshot?:
+    if not _LINT_DIAGNOSTIC_POLICY_LOADED:
+        _LINT_DIAGNOSTIC_POLICY_LOADED = true
+        val path = diagnostic_policy_default_path()
+        if file_exists(path):
+            match load_diagnostic_policy_text(file_read(path)):
+                case Ok(snapshot): _LINT_DIAGNOSTIC_POLICY.push(snapshot)
+                case Err(e): info("lint", "diagnostic policy not applied: {e}")
+    if _LINT_DIAGNOSTIC_POLICY.len() == 0:
+        return None
+    Some(_LINT_DIAGNOSTIC_POLICY[0])
+
+pub fn profile_table_levels(profile: LintProfile) -> Dict<String, String>:
+    val levels = build_default_levels()
+    match profile:
+        case Strict:
+            return levels
+        case Moderate:
+            var out: Dict<String, String> = {}
+            for key in levels.keys():
+                if levels[key] == "deny":
+                    out[key] = "warn"
+                else:
+                    out[key] = levels[key]
+            return out
+        case Robust:
+            return _strict_robust_levels(levels)
+        case Critical:
+            # Critical = robust strictness PLUS the REQ-MC-011
+            # bare-primitive-internal rule and the REQ-MC-023
+            # unwrapped-foreign-resource rule at warn (deny at profile v2).
+            # const_ref_default keeps its existing default level.
+            var mc = _strict_robust_levels(levels)
+            mc["bare_primitive_internal"] = "warn"
+            mc["representation_boundary"] = "deny"
+            mc["unwrapped_foreign_resource"] = "warn"
+            return mc
+    levels
+
+# Robust-tier elevation, shared by Robust and Critical.
+fn _strict_robust_levels(levels: Dict<String, String>) -> Dict<String, String>:
+    var strict = levels
+    strict["primitive_api"] = "deny"
+    strict["bare_bool"] = "deny"
+    strict["bare_text_domain"] = "deny"
+    strict["unsafe_pattern"] = "deny"
+    strict["raw_sffi_call"] = "deny"
+    strict["memory_safety"] = "deny"
+    strict["collection_performance"] = "deny"
+    strict["concurrency_misuse"] = "deny"
+    strict["visibility_boundary"] = "deny"
+    strict["non_exhaustive_match"] = "deny"
+    strict["resource_leak"] = "deny"
+    strict["init_boundary_violation"] = "deny"
+    strict["written_any_decl"] = "warn"
+    strict["any_fallback_use"] = "warn"
+    strict["any_receiver_use"] = "warn"
+    strict["robust_option_surface"] = "warn"
+    strict["nil_outside_unsafe"] = "warn"
+    strict["unsafe_call_site"] = "warn"
+    strict
+
+# Explicit family severities take priority; an environment level overrides
+# only the profile default. Keep this projection shared with relay tests.
+fn any_rule_relay_level(config: LintConfig, name: text, keep: bool, level: LintLevel, env_level: text) -> LintLevel:
+    if env_level == "off": return LintLevel.Allow
+    if config.levels.has(name): return config.get_level(name)
+    if env_level != "":
+        if env_level == "deny": return phased_lint_level(LintLevel.Deny, config.warning_phase)
+        return LintLevel.Warn
+    if keep: return level
+    LintLevel.Allow
+
+# --- Engine-default axis (REQ-MC-012 priority tier 3) -----------------------
+# Profile resolution priority (highest first): explicit --profile= CLI flag
+# > simple.sdn lints.profile > engine default. The first two tiers are
+# wired at the CLI/sdn-loader call sites (see resolve_lint_config below and
+# entry_and_fixes.spl); this is the third tier's pure resolution logic,
+# parameterized on which engine is asking. Actual --engine=interpreter|jit|
+# native CLI plumbing is a separate lane (REQ-MC-012, not implemented here) —
+# this only computes what that plumbing should fall back to once wired.
+enum LintEngineDefault:
+    InterpreterOrJit
+    CompilerLoader
+
+# interpreter/JIT -> moderate (today's behavior, unchanged).
+# compiler/loader (native build + module loading) -> robust: the full
+# Rust-parity rule set is active, at WARN severity during the migration
+# window (see engine_default_levels — escalation to deny is a later change).
+fn engine_default_profile(engine: LintEngineDefault) -> LintProfile:
+    match engine:
+        case InterpreterOrJit:
+            return LintProfile.Moderate
+        case CompilerLoader:
+            return LintProfile.Robust
+
+# Effective default levels dict for the engine axis. compiler/loader gets
+# robust's full rule set with every "deny" downgraded to "warn" — a
+# deliberate migration window; escalating those warnings to errors is a
+# LATER change, explicitly not this lane. interpreter/JIT gets moderate's
+# dict unchanged.
+fn engine_default_levels(engine: LintEngineDefault) -> Dict<String, String>:
+    val levels = profile_default_levels(engine_default_profile(engine))
+    match engine:
+        case CompilerLoader:
+            return _cap_at_warn(levels)
+        case InterpreterOrJit:
+            return levels
+
+# Downgrade every "deny" entry to "warn"; leave "allow"/"warn" untouched.
+fn _cap_at_warn(levels: Dict<String, String>) -> Dict<String, String>:
+    var capped: Dict<String, String> = {}
+    for key in levels.keys():
+        if levels[key] == "deny":
+            capped[key] = "warn"
+        else:
+            capped[key] = levels[key]
+    capped
+
+# Parse a level string ("allow", "warn", "deny") into LintLevel.
+# Returns nil for unknown strings.
+fn parse_lint_level(level_str: String) -> Option<LintLevel>:
+    val lower = level_str.lower()
+    if lower == "allow":
+        return Some(LintLevel.Allow)
+    if lower == "warn":
+        return Some(LintLevel.Warn)
+    if lower == "deny":
+        return Some(LintLevel.Deny)
+    None
+
+# ---------------------------------------------------------------------------
+# WARNING PHASE — lint's projection of the one-level severity downgrade.
+#
+# Ladder: Deny -> Warn -> (clamped at Warn). Lint's enum has an `Allow` rung
+# below Warn, but `Allow` means "do not report at all", and the feature is
+# explicitly NOT a way to silence diagnostics — so lint clamps one rung ABOVE
+# its enum's bottom. An error becomes a warning; a warning stays a warning and
+# is still reported.
+#
+# A level that is ALREADY `Allow` is returned unchanged: the downgrade never
+# raises a severity, it only lowers one, and a rule the user turned off stays
+# off.
+# ---------------------------------------------------------------------------
+fn downgrade_lint_level(level: LintLevel) -> LintLevel:
+    val rank = _lint_level_rank(level)
+    val lowered = downgrade_severity_rank(rank, severity_rank_warn())
+    _lint_level_of_rank(lowered, level)
+
+fn _lint_level_rank(level: LintLevel) -> i64:
+    match level:
+        LintLevel.Deny: severity_rank_deny()
+        LintLevel.Warn: severity_rank_warn()
+        LintLevel.Allow: severity_rank_warn() - 1
+
+# `fallback` is returned for any rank below the Warn floor, which is only ever
+# reachable for a level that was already `Allow`.
+fn _lint_level_of_rank(rank: i64, fallback: LintLevel) -> LintLevel:
+    if rank >= severity_rank_deny():
+        return LintLevel.Deny
+    if rank == severity_rank_warn():
+        return LintLevel.Warn
+    fallback
+
+# Non-warning phase returns `level` untouched, so "unchanged when off" is a
+# property of this one function rather than of every call site.
+fn phased_lint_level(level: LintLevel, warning_phase: bool) -> LintLevel:
+    if not warning_phase:
+        return level
+    downgrade_lint_level(level)
+
+# Immutable command policy parsed once by repository lint. Keeping positional
+# targets out of the per-file hot path prevents N files from causing N scans of
+# an N-sized argument array. Standalone compatibility wrappers may still build
+# one policy for their single file.
+class LintCliPolicy:
+    deny_all: bool
+    warn_all: bool
+    json_output: bool
+    fix_mode: bool
+    fix_all: bool
+    fix_dry_run: bool
+    wm_lane: bool
+    gpu_2d_perf: bool
+    fast: bool
+    profile: Option<LintProfile>
+    error: String
+    semantic_options: Dict<text, text>
+    perf_profile: Option<PerfLintProfile> = None
+    changed_only: bool = false
+    explain_code: String = ""
+    fix_safe: bool = false
+    output_format: String = ""
+    diagnostic: String = ""
+    host_access: bool = false
+
+impl LintCliPolicy:
+    static fn from_args(args: [text]) -> LintCliPolicy:
+        var policy = LintCliPolicy(
+            deny_all: false, warn_all: false, json_output: false,
+            fix_mode: false, fix_all: false, fix_dry_run: false,
+            wm_lane: false, gpu_2d_perf: false, fast: false, profile: None, error: "", semantic_options: {},
+            perf_profile: None, changed_only: false, explain_code: "", fix_safe: false, output_format: "", diagnostic: "", host_access: false)
+        var expect_profile = false
+        var expect_format = false
+        var expect_diagnostic = false
+        var expect_explain = false
+        var semantic_key = ""
+        for arg in args:
+            if semantic_key != "":
+                if arg == "" or arg.starts_with("-") or policy.semantic_options.contains_key(semantic_key):
+                    policy.error = "duplicate or missing semantic source authority: " + semantic_key
+                else:
+                    policy.semantic_options[semantic_key] = arg
+                semantic_key = ""
+            elif semantic_markdown_authority_option_v1(arg):
+                semantic_key = arg
+            elif expect_diagnostic:
+                val diag_arg = arg.lower()
+                if diag_arg == "medium" or diag_arg == "high":
+                    policy.diagnostic = diag_arg
+                else:
+                    policy.error = "unknown diagnostic tier: {diag_arg} (expected medium|high)"
+                expect_diagnostic = false
+            elif expect_format:
+                val fmt_lower = arg.lower()
+                if fmt_lower == "json":
+                    policy.json_output = true
+                    policy.output_format = "json"
+                elif fmt_lower == "text":
+                    policy.output_format = "text"
+                else:
+                    policy.error = "unknown format: {arg}"
+                expect_format = false
+            elif expect_explain:
+                if arg == "" or arg.starts_with("-"):
+                    policy.error = "--explain requires a rule code"
+                else:
+                    policy.explain_code = arg
+                expect_explain = false
+            elif expect_profile:
+                match parse_perf_lint_profile(arg):
+                    case Some(perf_p):
+                        policy.perf_profile = Some(perf_p)
+                    case None:
+                        val parsed = parse_lint_profile(arg)
+                        match parsed:
+                            case Some(profile): policy.profile = Some(profile)
+                            case None: policy.error = "unknown profile: {arg}"
+                expect_profile = false
+            elif arg == "--deny-all": policy.deny_all = true
+            elif arg == "--warn-all": policy.warn_all = true
+            elif arg == "--json":
+                policy.json_output = true
+                policy.output_format = "json"
+            elif arg == "--fix": policy.fix_mode = true
+            elif arg == "--fix-all": policy.fix_all = true
+            elif arg == "--fix-dry-run": policy.fix_dry_run = true
+            elif arg == "--fix-safe": policy.fix_safe = true
+            elif arg == "--changed": policy.changed_only = true
+            elif arg == "--wm-lane": policy.wm_lane = true
+            elif arg == "--gpu-2d-perf": policy.gpu_2d_perf = true
+            elif arg == "--host-access": policy.host_access = true
+            elif arg == "--fast" or arg == "--quick": policy.fast = true
+            elif arg == "--analytic": policy.diagnostic = "high"
+            elif arg == "--diagnostic": expect_diagnostic = true
+            elif arg.starts_with("--diagnostic="):
+                val diag_val = arg.slice(13, arg.byte_len()).lower()
+                if diag_val == "medium" or diag_val == "high":
+                    policy.diagnostic = diag_val
+                else:
+                    policy.error = "unknown diagnostic tier: {diag_val} (expected medium|high)"
+            elif arg == "--format": expect_format = true
+            elif arg.starts_with("--format="):
+                val fmt_val = arg.slice(9, arg.byte_len()).lower()
+                if fmt_val == "json":
+                    policy.json_output = true
+                    policy.output_format = "json"
+                elif fmt_val == "text":
+                    policy.output_format = "text"
+                else:
+                    policy.error = "unknown format: {fmt_val}"
+            elif arg == "--explain": expect_explain = true
+            elif arg.starts_with("--explain="):
+                val exp_val = arg.slice(10, arg.byte_len())
+                if exp_val == "":
+                    policy.error = "--explain requires a rule code"
+                else:
+                    policy.explain_code = exp_val
+            elif arg == "--profile": expect_profile = true
+            elif arg.starts_with("--profile="):
+                val profile_text = arg.slice(10, arg.byte_len())
+                match parse_perf_lint_profile(profile_text):
+                    case Some(perf_p):
+                        policy.perf_profile = Some(perf_p)
+                    case None:
+                        val parsed = parse_lint_profile(profile_text)
+                        match parsed:
+                            case Some(profile): policy.profile = Some(profile)
+                            case None: policy.error = "unknown profile: {profile_text}"
+        if semantic_key != "":
+            policy.error = "missing semantic source authority: " + semantic_key
+        if expect_format and policy.error == "":
+            policy.error = "--format requires 'json' or 'text'"
+        if expect_explain and policy.error == "":
+            policy.error = "--explain requires a rule code"
+        if expect_diagnostic and policy.error == "":
+            policy.error = "--diagnostic requires medium or high"
+        if policy.fast and policy.diagnostic != "" and policy.error == "":
+            policy.error = "--fast and --diagnostic cannot be combined (--fast already selects the Low tier)"
+        if (policy.profile.is_some() or policy.perf_profile.is_some()) and policy.diagnostic != "" and policy.error == "":
+            policy.error = "--profile and --diagnostic cannot be combined (--diagnostic selects the rule tier)"
+        if expect_profile and policy.error == "":
+            policy.error = "--profile requires a tier"
+        policy
+
+# LintDiag configuration — overrides for lint levels.
+# Loaded from the simple.sdn `lints:` section and/or file-level attributes.
+struct LintSuppressionIssue:
+    line: i64
+    column: i64
+    message: text
+
+use compiler.common.assurance.representation_context_v1.{RepresentationProjectContextV1, representation_context_missing_v1, representation_context_from_project_v1}
+
+class LintConfig:
+    levels: Dict<String, String>
+    # Immutable effective defaults for this selected profile. Built once when
+    # the config/profile changes, never once per diagnostic lookup.
+    effective_defaults: Dict<String, String>
+    # Exact simple.sdn path from which this config was parsed; empty for
+    # programmatic/inline configurations.
+    source_path: String
+    # Selected strictness tier; nil = unset (legacy build_default_levels behavior).
+    profile: Option<LintProfile>
+    error: String
+    # WARNING PHASE (2026-08-23): when true, every effective level this config
+    # yields drops EXACTLY ONE severity rung. Lint's floor is Warn, NOT Allow —
+    # `Allow` is silence, and this feature is a severity transform, never a mute
+    # switch. Default false, so a config that never sets it behaves byte-identically
+    # to before. See compiler.common.assurance.warning_phase.
+    warning_phase: bool
+    # MISSION-CRITICAL EXCEPTIONS (2026-08-28): repo-relative path scopes that
+    # are NOT held to the critical tier yet, each with a reason. A file inside
+    # one is linted at `strict` and the skip is REPORTED. Parsed from the
+    # `mc_exceptions:` key under `lints:`; see
+    # compiler.common.assurance.mc_exceptions for the grammar.
+    mc_exceptions: [McException]
+    suppression_issues: [LintSuppressionIssue] = []
+    representation_project: RepresentationProjectContextV1 = representation_context_missing_v1()
+    language_edition: text = "2026.11"
+    target_triple: text = ""
+    tier_profile: LintTierProfile = LintTierProfile.DefaultLint
+    perf_profile: Option<PerfLintProfile> = None
+
+    # Create a default config (all defaults, no overrides).
+impl LintConfig:
+    static fn new() -> LintConfig:
+        # Warning phase is seeded from the shared env knob so that ONE knob
+        # reaches all three projections (lint level dict, driver
+        # SafetyPassSeverity, interpreter bool). The SDN `warning_phase:` key
+        # and `LintConfig.set_warning_phase` both override it afterwards.
+        # Unset/unrecognised => false => today's exact behaviour.
+        # Unprofiled lint IS the Strict table (profile_table_levels(Strict)
+        # returns build_default_levels() unchanged), so it reads the policy's
+        # `strict` column.
+        var cfg = LintConfig(levels: {}, effective_defaults: profile_default_levels(LintProfile.Strict),
+                   source_path: "", profile: None, error: "",
+                   warning_phase: warning_phase_enabled_for_value(
+                       rt_env_get(warning_phase_env_var_name()) ?? ""),
+                   mc_exceptions: [],
+                   language_edition: diagnostic_policy_default_edition(),
+                   target_triple: "",
+                   tier_profile: LintTierProfile.DefaultLint,
+                   perf_profile: None)
+        match active_cli_perf_profile_v1():
+            case Some(perf_p):
+                lint_apply_perf_profile(cfg, perf_p)
+            case None:
+                val _ = 0
+        cfg
+
+    # Load config from an SDN file.  Parses the canonical `lints:` section.
+    static fn from_sdn_file(path: String) -> LintConfig:
+        if not file_exists(path):
+            return LintConfig.new()
+        val content = file_read(path)
+        if content == "":
+            return LintConfig.new()
+        var config = LintConfig.from_sdn_string(content)
+        config.source_path = path
+        config.representation_project = representation_context_from_project_v1(content, path)
+        config
+
+    # Parse config from an SDN string.
+    #
+    # Accepts the CANONICAL SDN indent/colon form only:
+    #
+    #     lints:
+    #       profile: critical
+    #       stub_impl: deny
+    #
+    # (documented at doc/06_spec/system/compiler/modules/tooling/formatting_lints.md
+    # :345,:438). The former TOML-ish `[lints]` / `name = "level"` shape was
+    # removed in WP-4 of the aerospace hardening plan: premise 4 of that plan
+    # established that NO simple.sdn in the tree ever carried a `lints` key in
+    # either shape, so there is no legacy form to stay compatible with.
+    #
+    # Hand-rolled rather than routed through std.common.sdn.parser or
+    # ProjectContext.load_from_sdn: executing extra module init inside
+    # lint-main's graph is the documented trigger of
+    # doc/08_tracking/bug/interp_lint_main_then_frontend_dict_to_int_2026-07-28.md.
+    # The typed loader (compiler.driver.project.ProjectContext.load_from_sdn)
+    # does use the real parser and is the canonical mapping; collapsing this
+    # copy into it is WP-3's job, not WP-4's.
+    static fn from_sdn_string(content: String) -> LintConfig:
+        var config = LintConfig.new()
+        var in_lints_section = false
+        var in_project_section = false
+
+        val lines = content.split("\n")
+        for line in lines:
+            val trimmed = line.trim()
+
+            # Skip empty lines and comments
+            if trimmed == "" or trimmed.starts_with("#"):
+                continue
+
+            val indented = line.starts_with(" ") or line.starts_with("\t")
+
+            # `lints:` or `project:` with no inline value opens its section.
+            if not indented:
+                in_lints_section = trimmed == "lints:"
+                in_project_section = trimmed == "project:"
+                continue
+
+            if in_project_section and trimmed.contains(":"):
+                val psep = trimmed.index_of(":") ?? -1
+                if psep > 0:
+                    val pkey = trimmed.substring(0, psep).trim()
+                    var pval = trimmed.substring(psep + 1).trim()
+                    pval = pval.replace("\"", "").replace("'", "").trim()
+                    if pkey == "edition" and pval != "":
+                        config.set_language_edition(pval)
+                continue
+
+            # Parse `name: level` entries nested under `lints:`
+            if in_lints_section and trimmed.contains(":"):
+                val sep = trimmed.index_of(":") ?? -1
+                if sep > 0:
+                    val lint_name = trimmed.substring(0, sep).trim()
+                    var level_str = trimmed.substring(sep + 1).trim()
+                    # Strip surrounding quotes
+                    level_str = level_str.replace("\"", "")
+                    level_str = level_str.replace("'", "")
+                    level_str = level_str.trim()
+
+                    # profile: <tier> selects the strictness tier (not a lint name).
+                    # Handle it BEFORE the all_lint_names() gate or it is dropped.
+                    # warning_phase: <bool> is the assurance WARNING PHASE
+                    # modifier — orthogonal to `profile`, never encoded inside
+                    # it. See compiler.common.assurance.warning_phase for why a
+                    # separate key fails CLOSED where a name suffix fails OPEN.
+                    if lint_name == "warning_phase":
+                        config.set_warning_phase_from_value(level_str)
+                    elif lint_name == "mc_exceptions":
+                        # Flat scalar on purpose: the typed ProjectContext loader
+                        # reads the same key and must never see a shape it
+                        # rejects (a parse error there drops the whole manifest).
+                        config.mc_exceptions = parse_mc_exceptions(level_str)
+                    elif lint_name == "profile":
+                        if parse_perf_lint_profile(level_str).?:
+                            config.set_profile_from_string(level_str)
+                        elif parse_lint_profile(level_str).?:
+                            config.set_profile_from_string(level_str)
+                        else:
+                            config.set_error_once("unknown profile: {level_str}")
+                    # Validate the lint name is known
+                    elif lint_name_is_known(lint_name):
+                        match parse_lint_level(level_str):
+                            case Some(level):
+                                config.set_level(lint_name, level)
+                            case None:
+                                config.set_error_once("invalid level for {lint_name}: {level_str}")
+                    elif lint_name == "default_level":
+                        # Section-wide default (formatting_lints.md:438). LintConfig
+                        # has no default-level field yet; recognised so it is not
+                        # reported as an unknown lint, but not yet honoured.
+                        ()
+                    else:
+                        config.set_error_once("unknown lint: {lint_name}")
+
+        config
+
+    fn _effective_warning_phase(lint_name: String) -> bool:
+        if not self.warning_phase:
+            return false
+        not _lint_name_is_security_policy(lint_name)
+
+    me _recompute_effective_defaults():
+        val effective_profile = match self.profile:
+            case Some(p): p
+            case None: LintProfile.Strict
+        self.effective_defaults = policy_overlay_levels_with_context(
+            profile_table_levels(effective_profile),
+            lint_diagnostic_policy(),
+            policy_mode_of_profile(effective_profile),
+            self.language_edition,
+            false,
+            self.target_triple,
+            self.source_path
+        )
+
+    # Get the effective level for a lint name.
+    # Checks overrides first, then falls back to built-in defaults.
+    fn get_level(lint_name: String) -> LintLevel:
+        val apply_phase = self._effective_warning_phase(lint_name)
+        var level_str = ""
+        if self.levels.has(lint_name):
+            level_str = self.levels[lint_name]
+        else:
+            if self.effective_defaults.has(lint_name):
+                level_str = self.effective_defaults[lint_name]
+            else:
+                return phased_lint_level(LintLevel.Warn, apply_phase)  # Unknown lint defaults to Warn
+
+        val parsed = parse_lint_level(level_str)
+        match parsed:
+            case Some(level):
+                return phased_lint_level(level, apply_phase)
+            case None:
+                return phased_lint_level(LintLevel.Warn, apply_phase)
+
+    # Select the strictness tier directly.
+    me set_profile(profile: LintProfile):
+        self.profile = Some(profile)
+        self._recompute_effective_defaults()
+
+    # reason: language edition is an explicit string identifier from simple.sdn or CLI
+    # @allow(primitive_api)
+    pub me set_language_edition(edition: text):
+        if edition != "":
+            self.language_edition = edition
+            self._recompute_effective_defaults()
+
+    # reason: target triple is an explicit toolchain identifier string
+    # @allow(primitive_api)
+    pub me set_target_triple(triple: text):
+        self.target_triple = triple
+        self._recompute_effective_defaults()
+
+    # reason: policy digest is a canonical sha256 string identifier
+    # @allow(primitive_api)
+    pub fn policy_digest() -> text:
+        lint_diagnostic_policy_digest()
+
+    # Enable/disable the one-level severity downgrade (assurance warning phase).
+    me set_warning_phase(on: bool):
+        self.warning_phase = on
+
+    # Seed the warning phase from the shared env knob's VALUE. The caller reads
+    # the environment; this stays a pure function of its argument.
+    me set_warning_phase_from_value(raw: String):
+        self.warning_phase = warning_phase_enabled_for_value(raw)
+
+    # The mission-critical exception reason covering `path`, or "" when the
+    # file is held to the configured profile. Pure lookup; the caller reports.
+    fn mc_exception_reason(path: String) -> String:
+        mc_exception_reason_for(self.mc_exceptions, path)
+
+    me set_error_once(message: String):
+        if self.error == "":
+            self.error = message
+
+    # Select the strictness tier from a string; unknown strings are ignored.
+    me set_profile_from_string(profile_str: String):
+        match parse_perf_lint_profile(profile_str):
+            case Some(perf_p):
+                self.set_perf_profile(perf_p)
+                return
+            case None:
+                val _ = 0
+        val parsed = parse_lint_profile(profile_str)
+        match parsed:
+            case Some(p):
+                self.set_profile(p)
+            case None:
+                val _ = 0
+
+    pub me set_perf_profile(perf_p: PerfLintProfile):
+        lint_apply_perf_profile(self, perf_p)
+
+    # Set the level for a specific lint name.
+    me set_level(lint_name: String, level: LintLevel):
+        var value = "warn"
+        match level:
+            case Allow:
+                value = "allow"
+            case Warn:
+                value = "warn"
+            case Deny:
+                value = "deny"
+        self.levels[lint_name] = value
+        if lint_name == "unknown_annotation":
+            self.levels["unknown_decorator"] = value
+            self.levels["unknown_attribute"] = value
+        elif lint_name == "unknown_decorator" or lint_name == "unknown_attribute":
+            self.levels["unknown_annotation"] = value
+
+    # Apply file-level attribute overrides.
+    # Scans the first N lines (before first definition) for:
+    #   @allow(lint1, lint2) # reason: why these warnings are intentional
+    #   @warn(lint1, lint2)
+    #   @deny(lint1, lint2)
+    #   @allow(lint1) # reason: why this warning is intentional
+    me apply_file_attributes(content: String):
+        self.apply_file_attributes_lines(content.split("\n"))
+
+    me apply_file_attributes_lines(lines: [String]):
+        self.suppression_issues = []
+        var lexical = RawRtLexState.new()
+        var line_number = 0
+        for line in lines:
+            line_number = line_number + 1
+            # Reuse the existing incremental string/comment scanner in this
+            # header walk. Attribute-like text in comments/docstrings is inert.
+            val code_line = lexical.scan_line(line)
+            val trimmed = code_line.trim()
+
+            # Stop scanning at the first definition (fn, class, enum, struct, trait, etc.)
+            if trimmed.starts_with("fn ") or trimmed.starts_with("me ") or trimmed.starts_with("class ") or trimmed.starts_with("enum ") or trimmed.starts_with("struct ") or trimmed.starts_with("trait "):
+                return
+
+            # Also stop at module-level val/var assignments that aren't attributes
+            # but continue past use/import and comments
+            if trimmed.starts_with("val ") or trimmed.starts_with("var "):
+                return
+
+            # Match @allow(...), @warn(...), @deny(...)
+            var attr_line = trimmed
+
+            if not attr_line.starts_with("@"):
+                continue
+
+            # @lint_profile(<tier>) selects the strictness tier for this file.
+            # Distinct from the R9 must-use `@profile(critical)` annotation.
+            # Most-local-wins: a file attribute overrides the project sdn profile.
+            if attr_line.starts_with("@lint_profile("):
+                val close_prof = attr_line.find(")")
+                if close_prof >= 14:
+                    val prof_str = attr_line.slice(14, close_prof).trim()
+                    self.set_profile_from_string(prof_str)
+                continue
+
+            # Parse @allow(...), @warn(...), @deny(...)
+            var level_opt: Option<LintLevel> = None
+            var inner_start = 0
+
+            if attr_line.starts_with("@allow("):
+                level_opt = Some(LintLevel.Allow)
+                inner_start = 7
+            elif attr_line.starts_with("@warn("):
+                level_opt = Some(LintLevel.Warn)
+                inner_start = 6
+            elif attr_line.starts_with("@deny("):
+                level_opt = Some(LintLevel.Deny)
+                inner_start = 6
+
+            match level_opt:
+                case None:
+                    continue
+                case Some(level):
+                    # Extract the content between parens
+                    val close_paren = attr_line.find(")")
+                    if close_paren < 0:
+                        continue
+                    val lint_list_str = attr_line.slice(inner_start, close_paren)
+                    val lint_names = lint_list_str.split(",")
+                    if level == LintLevel.Allow:
+                        val suffix = line.trim().slice(close_paren + 1).trim()
+                        var has_reason = false
+                        if suffix.starts_with("# reason:"):
+                            has_reason = suffix.slice(9).trim() != ""
+                        var blanket = false
+                        for name in lint_names:
+                            val target = name.trim()
+                            if target == "all" or target == "warnings" or target == "*": blanket = true
+                        if not has_reason or blanket:
+                            val problem = if blanket: "blanket warning suppression is not supported" else: "named warning suppression is missing its description"
+                            self.suppression_issues.push(LintSuppressionIssue(
+                                line: line_number, column: code_line.find("@") + 1,
+                                message: "{problem}; prefer a safe idiom, or use @allow(rule) # reason: <why this warning is intentional>; the warning remains enabled"))
+                            continue
+                    for name in lint_names:
+                        val clean_name = name.trim()
+                        if clean_name == "":
+                            continue
+                        # Handle meta-lint unknown_annotation
+                        if clean_name == "unknown_annotation":
+                            self.set_level("unknown_annotation", level)
+                        elif lint_name_is_known(clean_name):
+                            self.set_level(clean_name, level)
+
+    # Create a child config that inherits all current settings.
+    fn child() -> LintConfig:
+        var new_levels: Dict<String, String> = {}
+        val src_levels = self.levels
+        if src_levels != nil:
+            val src_keys = src_levels.keys()
+            if src_keys != nil:
+                for key in src_keys:
+                    new_levels[key] = src_levels[key]
+        LintConfig(levels: new_levels,
+                   effective_defaults: self.effective_defaults,
+                   source_path: self.source_path,
+                   profile: self.profile, error: self.error,
+                   warning_phase: self.warning_phase,
+                   mc_exceptions: self.mc_exceptions,
+                   representation_project: self.representation_project,
+                   language_edition: self.language_edition,
+                   target_triple: self.target_triple,
+                   tier_profile: self.tier_profile,
+                   perf_profile: self.perf_profile)
+
+fn resolve_lint_config(base: LintConfig, path: String, content: String) -> LintConfig:
+    resolve_lint_config_with_lines(base, path, content.split("\n"))
+
+fn resolve_lint_config_with_lines(
+    base: LintConfig, path: String, lines: [String]
+) -> LintConfig:
+    var config = base.child()
+    config.apply_file_attributes_lines(lines)
+
+    val sdn_path = find_project_sdn(path)
+    # Policy inheritance does not prove namespace ownership. Rebind identity
+    # to this source's nearest selected manifest, including explicit absence.
+    if sdn_path == "":
+        config.representation_project = representation_context_missing_v1()
+    elif sdn_path == base.source_path:
+        config.representation_project = base.representation_project
+    if sdn_path != "" and sdn_path != base.source_path:
+        val file_config = LintConfig.from_sdn_file(sdn_path)
+        config.representation_project = file_config.representation_project
+        config.source_path = sdn_path
+        for key in file_config.levels.keys():
+            if not config.levels.has(key):
+                config.levels[key] = file_config.levels[key]
+    config
+
+# Suppression admission is a configuration diagnostic, not a suppressible
+# lint family. Only explicit robust/critical profiles require a description
+# as an error; the existing warning-phase migration still lowers it to Warn.
+fn lint_suppression_issue_level(config: LintConfig) -> LintLevel:
+    match config.profile:
+        case Some(LintProfile.Robust):
+            return phased_lint_level(LintLevel.Deny, config.warning_phase)
+        case Some(LintProfile.Critical):
+            return phased_lint_level(LintLevel.Deny, config.warning_phase)
+        case _:
+            return LintLevel.Warn
+
+# Check if a lint result should be suppressed based on config.
+# Returns true if the result should be kept (not suppressed).
+fn should_keep_lint_result(config: LintConfig, lint_code: String) -> bool:
+    if not lint_tier_admits(config.tier_profile, lint_rule_cost_tier(lint_code)):
+        return false
+    # Map internal lint codes to config lint names where possible
+    val config_name = map_lint_code_to_config_name(lint_code)
+    if config_name == "":
+        return true  # Unknown lint code — keep it
+    if not lint_tier_admits(config.tier_profile, lint_rule_cost_tier(config_name)):
+        return false
+    val level = config.get_level(config_name)
+    match level:
+        case Allow:
+            return false  # Suppressed
+        case Warn:
+            return true
+        case Deny:
+            return true
+
+# Promote lint levels according to config without downgrading stricter diagnostics.
+fn apply_config_level(config: LintConfig, lint_code: String, original_level: LintLevel) -> LintLevel:
+    val config_name = map_lint_code_to_config_name(lint_code)
+    if config_name == "":
+        return original_level
+    val config_level = config.get_level(config_name)
+    match config_level:
+        case Deny:
+            return LintLevel.Deny
+        case Allow:
+            return original_level  # Suppression handled by should_keep_lint_result
+        case Warn:
+            if original_level == LintLevel.Allow:
+                return LintLevel.Warn
+            return original_level
+
+# Diagnostic-code-to-config-family mapping (`map_lint_code_to_config_name`) lives
+# in compiler.common.diagnostics.lint_policy_codes and is re-exported above.
+
+# Try to find simple.sdn by walking up from a file path.
+fn find_project_sdn(file_path: String) -> String:
+    # Try to find simple.sdn in parent directories
+    var dir = get_parent_directory(file_path)
+    var depth = 0
+    while depth < 10:
+        val candidate = "{dir}/simple.sdn"
+        if file_exists(candidate):
+            return candidate
+        val parent = get_parent_directory(dir)
+        if parent == dir:
+            return ""  # Reached root
+        dir = parent
+        depth = depth + 1
+    ""
+
+# Lint categories are imported from std.tooling.easy_fix.types (see line 19).
+# A second local `enum LintCategory` used to be declared here, colliding with
+# that import at the same terminal name -- the same defect already fixed for
+# LintLevel. The two declarations had byte-identical variant sets, so the local
+# one was pure duplication. (Merged 2026-08-17: the other lane still carried
+# the local enum; kept the removal, since the import at line 19 supplies the
+# same five variants.)
+
+enum LintEvidenceTier:
+    LegacyCompatible
+    SourcePattern
+    ParsedStructural
+    TypedProven
+    Incomplete
+
+fn lint_evidence_tier_name(tier: LintEvidenceTier) -> text:
+    match tier:
+        case LegacyCompatible: "legacy-compatible"
+        case SourcePattern: "source-pattern"
+        case ParsedStructural: "parsed-structural"
+        case TypedProven: "typed-proven"
+        case Incomplete: "incomplete"
+
+class LintDiag:
+    code: String
+    level: LintLevel
+    category: LintCategory
+    message: String
+    fix_hint: Option<String>
+    easy_fix: Option<EasyFix>
+    evidence: [String]
+    uncertainty: Option<String>
+    evidence_tier: LintEvidenceTier
+    # A hint is printed as `hint[CODE]`, is not counted as a warning and is
+    # never promoted to an error by `--deny-all`. The level stays `Warn` so the
+    # per-rule level in the config still switches the rule on and off.
+    is_hint: bool = false
+
+impl LintDiag:
+    # WA-MIR-UNRESOLVED-new: explicit static; see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md
+    static fn new(code: String, level: LintLevel, category: LintCategory, message: String) -> LintDiag:
+        LintDiag(
+            code: code,
+            level: level,
+            category: category,
+            message: message,
+            fix_hint: None,
+            easy_fix: None,
+            evidence: [],
+            uncertainty: None,
+            evidence_tier: LintEvidenceTier.LegacyCompatible
+        )
+
+    fn with_fix(hint: String) -> LintDiag:
+        LintDiag(
+            code: self.code,
+            level: self.level,
+            category: self.category,
+            message: self.message,
+            fix_hint: Some(hint),
+            easy_fix: self.easy_fix,
+            evidence: self.evidence,
+            uncertainty: self.uncertainty,
+            evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
+        )
+
+    fn with_easy_fix(fix: EasyFix) -> LintDiag:
+        LintDiag(
+            code: self.code,
+            level: self.level,
+            category: self.category,
+            message: self.message,
+            fix_hint: self.fix_hint,
+            easy_fix: Some(fix),
+            evidence: self.evidence,
+            uncertainty: self.uncertainty,
+            evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
+        )
+
+    fn with_evidence(evidence: [String]) -> LintDiag:
+        LintDiag(
+            code: self.code, level: self.level, category: self.category,
+            message: self.message, fix_hint: self.fix_hint,
+            easy_fix: self.easy_fix, evidence: evidence,
+            uncertainty: self.uncertainty,
+            evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
+        )
+
+    fn with_uncertainty(reason: String) -> LintDiag:
+        LintDiag(
+            code: self.code, level: self.level, category: self.category,
+            message: self.message, fix_hint: self.fix_hint,
+            easy_fix: self.easy_fix, evidence: self.evidence,
+            uncertainty: Some(reason), evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
+        )
+
+    fn with_evidence_tier(tier: LintEvidenceTier) -> LintDiag:
+        LintDiag(
+            code: self.code, level: self.level, category: self.category,
+            message: self.message, fix_hint: self.fix_hint,
+            easy_fix: self.easy_fix, evidence: self.evidence,
+            uncertainty: self.uncertainty, evidence_tier: tier,
+            is_hint: self.is_hint
+        )
+
+    fn without_easy_fix() -> LintDiag:
+        LintDiag(
+            code: self.code, level: self.level, category: self.category,
+            message: self.message, fix_hint: self.fix_hint,
+            easy_fix: None, evidence: self.evidence,
+            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
+        )
+
+    fn with_level(level: LintLevel) -> LintDiag:
+        LintDiag(
+            code: self.code, level: level, category: self.category,
+            message: self.message, fix_hint: self.fix_hint,
+            easy_fix: self.easy_fix, evidence: self.evidence,
+            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
+        )
+
+    fn as_hint() -> LintDiag:
+        LintDiag(
+            code: self.code, level: self.level, category: self.category,
+            message: self.message, fix_hint: self.fix_hint,
+            easy_fix: self.easy_fix, evidence: self.evidence,
+            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier,
+            is_hint: true
+        )
+
+fn lint_code_is_performance(code: text) -> bool:
+    code.starts_with("COLL") or code.starts_with("LOOP") or
+    code.starts_with("MEM") or code.starts_with("COPY") or
+    code.starts_with("LAYOUT") or code.starts_with("ALLOC") or
+    code.starts_with("ESCAPE") or code.starts_with("RETENTION") or
+    code.starts_with("CACHE") or code.starts_with("STACK") or
+    (code.starts_with("PERF-") and not code.starts_with("PERF-CONTRACT-"))
+
+fn lint_evidence_tier_is_unproven(tier: LintEvidenceTier) -> bool:
+    match tier:
+        case SourcePattern | ParsedStructural | Incomplete: true
+        case LegacyCompatible | TypedProven: false
+
+fn lint_diag_is_unproven_performance_advisory(lint: LintDiag) -> bool:
+    lint_code_is_performance(lint.code) and
+        lint_evidence_tier_is_unproven(lint.evidence_tier)
+
+fn apply_config_level_for_evidence(
+    config: LintConfig, code: String, default_level: LintLevel,
+    evidence_tier: LintEvidenceTier
+) -> LintLevel:
+    val configured = apply_config_level(config, code, default_level)
+    if configured == LintLevel.Deny and lint_code_is_performance(code) and
+       lint_evidence_tier_is_unproven(evidence_tier):
+        return LintLevel.Warn
+    configured
+
+struct LintPolicyDecision:
+    keep: bool
+    level: LintLevel
+
+fn lint_policy_decision(
+    config: LintConfig, code: String, default_level: LintLevel,
+    evidence_tier: LintEvidenceTier
+) -> LintPolicyDecision:
+    """Resolve suppression and severity with one code map and level lookup."""
+    if not lint_tier_admits(config.tier_profile, lint_rule_cost_tier(code)):
+        return LintPolicyDecision(false, default_level)
+    val config_name = map_lint_code_to_config_name(code)
+    if config_name == "":
+        return LintPolicyDecision(true, default_level)
+    if not lint_tier_admits(config.tier_profile, lint_rule_cost_tier(config_name)):
+        return LintPolicyDecision(false, default_level)
+    val configured = config.get_level(config_name)
+    match configured:
+        case Allow:
+            return LintPolicyDecision(false, default_level)
+        case Deny:
+            if lint_code_is_performance(code) and
+               lint_evidence_tier_is_unproven(evidence_tier):
+                return LintPolicyDecision(true, LintLevel.Warn)
+            return LintPolicyDecision(true, LintLevel.Deny)
+        case Warn:
+            if default_level == LintLevel.Allow:
+                return LintPolicyDecision(true, LintLevel.Warn)
+            return LintPolicyDecision(true, default_level)
+
+fn lint_diag_effective_level(lint: LintDiag, deny_all: bool) -> LintLevel:
+    if lint.level != LintLevel.Warn or not deny_all or lint.is_hint:
+        return lint.level
+    # `--deny-all` is not evidence. Source-shape performance guesses remain
+    # advisory until a producer explicitly supplies typed-proven receiver,
+    # effect, alias, and cardinality facts. Missing uncertainty text alone is
+    # never interpreted as proof.
+    if lint_diag_is_unproven_performance_advisory(lint):
+        return LintLevel.Warn
+    LintLevel.Deny
+
+class LintRunResult:
+    file_path: String
+    line: i64
+    column: i64
+    lint: LintDiag
+
+impl LintRunResult:
+    # WA-MIR-UNRESOLVED-new: explicit static; see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md
+    static fn new(file_path: String, line: i64, column: i64, lint: LintDiag) -> LintRunResult:
+        LintRunResult(
+            file_path: file_path,
+            line: line,
+            column: column,
+            lint: lint
+        )
+
+    fn format() -> String:
+        var level_str = "unknown"
+        match self.lint.level:
+            case Allow:
+                level_str = "allow"
+            case Warn:
+                level_str = if self.lint.is_hint: "hint" else: "warning"
+            case Deny:
+                level_str = "error"
+
+        var lines: [text] = [
+            self.file_path + ":" + self.line.to_string() + ":" +
+            self.column.to_string() + ": " + level_str + "[" +
+            self.lint.code + "]: " + self.lint.message
+        ]
+        # RB-DIAG-01: the policy rule ID (config/policy/diagnostic_policy.sdn) is
+        # printed by the surface itself so CLI, LSP, and interpreter agree on it.
+        val policy_id = lint_policy_code_for_rule(self.lint.code)
+        if policy_id != "" and policy_id != self.lint.code:
+            lines.push("  policy: " + policy_id)
+
+        match self.lint.fix_hint:
+            case Some(hint):
+                lines.push("  hint: " + hint)
+            case None:
+                val _ = 0
+
+        match self.lint.easy_fix:
+            case Some(fix):
+                lines.push("  fix: available [{fix.id}] ({fix.confidence_str()})")
+            case None:
+                val rule_name = map_lint_code_to_config_name(self.lint.code)
+                if rule_name != "" and self.lint.level != LintLevel.Allow:
+                    lines.push("  fix: no machine-applicable rewrite; prefer a safe idiom. If intentional, scope @allow({rule_name}) with # reason: <description>. Mark an operation unsafe only when its contract actually requires it.")
+
+        for evidence_line in self.lint.evidence:
+            lines.push("  evidence: " + evidence_line)
+
+        if self.lint.evidence_tier != LintEvidenceTier.LegacyCompatible:
+            lines.push("  confidence: " + lint_evidence_tier_name(self.lint.evidence_tier))
+
+        match self.lint.uncertainty:
+            case Some(reason):
+                lines.push("  uncertainty: " + reason)
+            case None:
+                val _ = 0
+
+        lines.join("\n")
+
+    fn has_easy_fix() -> bool:
+        match self.lint.easy_fix:
+            case Some(_): true
+            case None: false
+
+fn lint_run_result_apply_cli_policy(result: LintRunResult, deny_all: bool) -> LintRunResult:
+    val effective_level = lint_diag_effective_level(result.lint, deny_all)
+    if effective_level == result.lint.level:
+        return result
+    LintRunResult.new(
+        result.file_path, result.line, result.column,
+        result.lint.with_level(effective_level))
+
+# Drops the "fix available" claim when the attached fix changes nothing in the
+# analysed source; the diagnostic itself is kept.
+fn lint_run_result_drop_noop_fix(result: LintRunResult, source: text) -> LintRunResult:
+    match result.lint.easy_fix:
+        case Some(fix):
+            var sources: Dict<text, text> = {}
+            sources[result.file_path] = source
+            if easyfix_is_effective(fix, sources):
+                return result
+            LintRunResult.new(
+                result.file_path, result.line, result.column,
+                result.lint.without_easy_fix())
+        case None:
+            result
+
+enum LintFileResult:
+    LintFileOk([LintRunResult])
+    LintFileErr(String)
+
+class Linter:
+    lints: [LintDiag]
+    results: [LintRunResult]
+    config: LintConfig
+    last_resolved_path: String
+    last_resolved_config: LintConfig?
+    retain_combined_view: bool
+    last_source_locations_valid: bool
+    last_source_function_lines: Dict<String, i64>
+    last_source_collection_fix_lines: Dict<String, i64>
+    last_source_export_star_lines: Dict<String, i64>
+    # Compact source-rule output retained only until the parsed append. Never
+    # retain the file-sized canonical line array across the parser boundary.
+    last_option_me_warnings: [OptionMeCallWarning]
+    # Command-scoped parsed-policy cache. An index plus flat storage avoids
+    # struct-valued dictionary retrieval and remains explicitly bounded.
+    parsed_sdn_index: Dict<String, i64>
+    parsed_sdn_configs: [LintConfig]
+    parsed_sdn_count: i64
+    manifest_free_config: LintConfig
+    critical_dynamic_acquire_loaded: bool
+    critical_dynamic_acquire_mode: String
+    manifest_dir_cache: Dict<String, String>
+    manifest_dir_cache_count: i64
+    prepared_config_path: String
+    last_diagnostic_count: i64
+    last_error_count: i64
+    last_warning_count: i64
+    last_not_analyzed: bool
+    semantic_markdown_sources: [SemanticMarkdownSourceV1]
+
+fn linter_find_project_sdn(linter: Linter, file_path: String) -> String:
+    """Resolve one source's project manifest with a bounded command cache."""
+    val source_directory = get_parent_directory(file_path)
+    var directory = source_directory
+    var depth = 0
+    while depth < 10:
+        if linter.manifest_dir_cache.contains_key(directory):
+            val resolved = linter.manifest_dir_cache[directory]
+            linter_cache_manifest_dir(linter, source_directory, resolved)
+            return resolved
+        val candidate = "{directory}/simple.sdn"
+        if file_exists(candidate):
+            linter_cache_manifest_dir(linter, directory, candidate)
+            linter_cache_manifest_dir(linter, source_directory, candidate)
+            return candidate
+        val parent = get_parent_directory(directory)
+        if parent == directory:
+            linter_cache_manifest_dir(linter, source_directory, "")
+            return ""
+        directory = parent
+        depth = depth + 1
+    linter_cache_manifest_dir(linter, source_directory, "")
+    ""
+
+fn linter_cache_manifest_dir(
+    linter: Linter, directory: String, resolved: String
+):
+    if linter.manifest_dir_cache.contains_key(directory):
+        return
+    # Bound command memory for generated trees with many distinct directories.
+    if linter.manifest_dir_cache_count < 4096:
+        linter.manifest_dir_cache[directory] = resolved
+        linter.manifest_dir_cache_count = linter.manifest_dir_cache_count + 1
+
+fn resolve_prepared_lint_config_with_lines(
+    base: LintConfig, lines: [String]
+) -> LintConfig:
+    """Apply file attributes when manifest discovery already belongs to caller."""
+    var config = base.child()
+    config.apply_file_attributes_lines(lines)
+    config

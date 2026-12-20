@@ -1,0 +1,138 @@
+# @cover src/compiler/00.common/data/node_lifecycle_contracts.spl 95%
+"""
+## Purpose and audience
+Phase cells are the compiler's wait-free hand-off between a phase that produces a
+value for a module and the phases that consume it: a cell is declared pending, then
+frozen as published or failed, and a consumer may wait on at most one cell with cycles
+refused. Readers are compiler authors who schedule phases on top of the cell table.
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/data/coverage/node_lifecycle_phase_cells_mcdc_spec.spl
+## Compatibility and limitations
+The node-construction state machine in the same module is covered by its own spec; this
+one pins only the phase cell table.
+## Verification guidance and troubleshooting
+A RED await scenario prints the cycle path; the arrows name the consumers in order.
+"""
+# Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+# @manual_section: Phase cells
+
+use std.spec.*
+use compiler.common.data.node_lifecycle_contracts.*
+
+fn table_with(keys: [(text, text)]) -> PhaseCellTableV1:
+    var table = phase_cell_table_new_v1()
+    for key in keys:
+        table = phase_cell_declare_v1(table, key.0, key.1).unwrap()
+    table
+
+describe "Phase cell declaration":
+    it "declares a cell once and refuses empty names":
+        # @req NODEATTR-LIFE-01
+        step("Declare a cell, declare it again, and declare with an empty phase and an empty module")
+        val table = table_with([("parse", "m")])
+        val again = phase_cell_declare_v1(table, "parse", "m")
+        val no_phase = phase_cell_declare_v1(table, "", "m")
+        val no_module = phase_cell_declare_v1(table, "parse", "")
+        step("Verify the refusals and the key shape")
+        # @capture(exec): refusal messages and cell key
+        expect(phase_cell_key_v1("parse", "m")).to_equal("parse:m")
+        expect(again.unwrap_err()).to_contain("already declared")
+        expect(no_phase.unwrap_err()).to_contain("needs a phase and a module")
+        expect(no_module.unwrap_err()).to_contain("needs a phase and a module")
+        expect(phase_cell_value_v1(table, "parse:m")).to_equal("")  # oracle: a pending cell has no value
+        expect(phase_cell_value_v1(table, "missing:m")).to_equal("")
+
+describe "Phase cell settling":
+    it "publishes a value once and refuses a second settle":
+        # @req NODEATTR-LIFE-01
+        step("Publish, publish again, fail a published cell, and settle an undeclared cell")
+        val table = table_with([("parse", "m")])
+        val published = phase_cell_publish_v1(table, "parse:m", "ident-1").unwrap()
+        val again = phase_cell_publish_v1(published.0, "parse:m", "ident-2")
+        val fail_after = phase_cell_fail_v1(published.0, "parse:m", "late")
+        val undeclared = phase_cell_publish_v1(table, "nope:m", "x")
+        val empty_value = phase_cell_publish_v1(table, "parse:m", "")
+        step("Verify the value, the refusals and the state codes")
+        # @capture(exec): value and refusal messages
+        expect(phase_cell_value_v1(published.0, "parse:m")).to_equal("ident-1")
+        expect(phase_cell_state_code_v1(published.0.cells["parse:m"].state)).to_equal(1)  # oracle: Published is code 1
+        expect(again.unwrap_err()).to_contain("already published")
+        expect(fail_after.unwrap_err()).to_contain("already published")
+        expect(undeclared.unwrap_err()).to_contain("not declared")
+        expect(empty_value.unwrap_err()).to_contain("needs an identity")
+
+    it "fails a cell with a default or given reason and refuses a second settle":
+        # @req NODEATTR-LIFE-01
+        step("Fail with no reason, fail with a reason, fail a failed cell")
+        val table = table_with([("parse", "m"), ("lower", "m")])
+        val defaulted = phase_cell_fail_v1(table, "parse:m", "").unwrap()
+        val given = phase_cell_fail_v1(table, "lower:m", "boom").unwrap()
+        val twice = phase_cell_fail_v1(defaulted.0, "parse:m", "again")
+        step("Verify the recorded reasons and the refusal")
+        # @capture(exec): failure reasons
+        expect(defaulted.0.cells["parse:m"].failure).to_equal("producer failed")
+        expect(given.0.cells["lower:m"].failure).to_equal("boom")
+        expect(phase_cell_state_code_v1(given.0.cells["lower:m"].state)).to_equal(2)  # oracle: Failed is code 2
+        expect(twice.unwrap_err()).to_contain("already failed")
+
+describe "Phase cell waiting":
+    it "reports ready and failed producers immediately":
+        # @req NODEATTR-LIFE-01
+        step("Await a published and a failed producer")
+        val table = table_with([("a", "m"), ("b", "m")])
+        val published = phase_cell_publish_v1(table, "a:m", "v").unwrap().0
+        val failed = phase_cell_fail_v1(published, "b:m", "broke").unwrap().0
+        val ready = phase_cell_await_v1(failed, "c", "a:m").unwrap()
+        val broken = phase_cell_await_v1(failed, "c", "b:m").unwrap()
+        step("Verify the outcomes carry the value and the reason")
+        # @capture(exec): await outcomes
+        expect(phase_await_outcome_code_v1(ready.1)).to_equal(2)
+        expect(phase_await_value_v1(ready.1)).to_equal("v")
+        expect(phase_await_outcome_code_v1(broken.1)).to_equal(3)
+        expect(phase_await_value_v1(broken.1)).to_equal("broke")
+
+    it "parks a consumer on a pending producer and releases it on settle":
+        # @req NODEATTR-LIFE-01
+        step("Await a pending producer twice from different consumers, then publish")
+        val table = table_with([("a", "m")])
+        val first = phase_cell_await_v1(table, "c1", "a:m").unwrap()
+        val second = phase_cell_await_v1(first.0, "c2", "a:m").unwrap()
+        val published = phase_cell_publish_v1(second.0, "a:m", "v").unwrap()
+        step("Verify the waiting outcome, the registered waiters, and that both were released")
+        # @capture(exec): waiting state and released consumers
+        expect(phase_await_outcome_code_v1(first.1)).to_equal(1)
+        expect(phase_await_value_v1(first.1)).to_equal("")
+        expect(phase_cell_awaiting_v1(second.0, "c1")).to_equal("a:m")
+        expect(phase_cell_awaiting_v1(second.0, "unknown")).to_equal("")
+        expect(published.1).to_equal(["c1", "c2"])  # oracle: both consumers were parked
+        expect(phase_cell_awaiting_v1(published.0, "c1")).to_equal("")
+
+    it "refuses an undeclared producer, a second wait by one consumer and a cycle":
+        # @req NODEATTR-LIFE-01
+        step("Await an undeclared producer, await twice, and close a two-step cycle")
+        val table = table_with([("a", "m"), ("b", "m")])
+        val undeclared = phase_cell_await_v1(table, "c", "nope:m")
+        val first = phase_cell_await_v1(table, "c", "a:m").unwrap().0
+        val twice = phase_cell_await_v1(first, "c", "b:m")
+        val chain = phase_cell_await_v1(table, "a:m", "b:m").unwrap().0
+        val cycle = phase_cell_await_v1(chain, "b:m", "a:m")
+        step("Verify the refusals and the cycle path")
+        # @capture(exec): refusal messages
+        expect(undeclared.unwrap_err()).to_contain("cannot wait for it")
+        expect(twice.unwrap_err()).to_contain("awaits one cell at a time")
+        expect(cycle.unwrap_err()).to_contain("await cycle")
+        expect(cycle.unwrap_err()).to_contain("b:m -> a:m")
+
+    it "does not duplicate a waiter that awaits the same producer again after settling elsewhere":
+        # @req NODEATTR-LIFE-01
+        step("Await twice from one consumer on a long chain that does not close")
+        val table = table_with([("a", "m"), ("b", "m"), ("c", "m")])
+        val one = phase_cell_await_v1(table, "x", "a:m").unwrap().0
+        val two = phase_cell_await_v1(one, "a:m", "b:m").unwrap().0
+        val three = phase_cell_await_v1(two, "b:m", "c:m")
+        step("Verify the open chain is accepted")
+        # @capture(exec): chain acceptance
+        expect(three.is_ok()).to_be(true)
+        expect(phase_await_outcome_code_v1(three.unwrap().1)).to_equal(1)

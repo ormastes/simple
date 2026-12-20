@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+checkpoint="$root/scripts/release/convergence-checkpoint.shs"
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/release-checkpoint-remote.XXXXXX")
+trap 'rm -r -- "$fixture"' EXIT HUP INT TERM
+origin="$fixture/origin.git"
+client="$fixture/client"
+release_ref=release/1.0.0
+
+git init --quiet --bare "$origin"
+git init --quiet -b main "$client"
+git -C "$client" remote add origin "$origin"
+git -C "$client" -c user.name=release-test -c user.email=release-test@example.invalid \
+    commit --allow-empty --quiet -m root
+git -C "$client" push --quiet origin main
+
+run_checkpoint() {
+    expected="$1"
+    message="$2"
+    shift 2
+    status=0
+    sh "$checkpoint" --root="$client" --release-ref="$release_ref" "$@" \
+        >"$fixture/observed.log" 2>&1 || status=$?
+    if [ "$status" -ne "$expected" ] || ! grep -Fq "$message" "$fixture/observed.log"; then
+        cat "$fixture/observed.log" >&2
+        echo "checkpoint expected exit $expected and message '$message', got exit $status" >&2
+        exit 1
+    fi
+}
+
+run_checkpoint 0 "SKIP (no active $release_ref)"
+run_checkpoint 1 "required remote release line is absent: $release_ref" --require-release-line
+
+git -C "$client" push --quiet origin "HEAD:refs/heads/$release_ref"
+run_checkpoint 1 'protected lines are not independent'
+
+git -C "$client" remote set-url origin "$fixture/missing-origin.git"
+run_checkpoint 1 "failed to query $release_ref on origin (git exit 128)"
+run_checkpoint 1 "failed to query $release_ref on origin (git exit 128)" --require-release-line
+
+test ! -e "$client/build/release-convergence-checkpoint"
+echo 'PASS — five release checkpoint lookup cases checked'

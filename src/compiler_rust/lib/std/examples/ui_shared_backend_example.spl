@@ -1,0 +1,215 @@
+# Shared UI Backend Example
+#
+# Demonstrates that the same widget-tree builder code works across backends:
+#   - Headless (`app.ui.none.backend.NoneBackend`)
+#   - Web (`app.ui.web.backend.WebBackend`)
+#   - VS Code Webview (`app.ui.vscode.backend.VscodeBackend`)
+#   - Unified Session (`nogc_sync_mut.ui.session.UISession`)
+#
+# Run from the repository root with:
+#   SIMPLE_LIB=src bin/release/<triple>/simple run src/compiler_rust/lib/std/examples/ui_shared_backend_example.spl
+
+use common.ui.builder.{
+    column, row, panel, text_widget, text_input, button, build_tree_with_title
+}
+use common.ui.widget.{WidgetNode, WidgetRecord, UITree, UIState, UIEvent}
+use common.ui.widget_store.{WidgetStore, new_widget_store}
+use common.ui.state.{init_state}
+use common.ui.diff.{diff_trees_stores}
+use common.ui.patch.{UIPatch}
+use nogc_sync_mut.ui.session.{UISession}
+use app.ui.none.backend.{NoneBackend}
+use app.ui.web.backend.{WebBackend}
+use app.ui.vscode.backend.{VscodeBackend}
+
+# =============================================================================
+# Shared UI Code (Backend-Agnostic)
+# =============================================================================
+
+struct DashboardMetrics:
+    cpu_usage: i64
+    mem_usage: i64
+    net_traffic: i64
+    disk_usage: i64
+
+fn create_counter_ui(count: i64) -> UITree:
+    val title = text_widget("counter-title", "Counter App")
+    val counter_text = text_widget("counter-value", "Count: {count}")
+    val buttons = row("counter-buttons", [
+        button("counter-inc", "+ Increment", "increment"),
+        button("counter-dec", "- Decrement", "decrement"),
+        button("counter-reset", "Reset", "reset")
+    ])
+    val root = column("counter-root", [title, counter_text, buttons])
+    build_tree_with_title(root, "Shared Counter", "dark")
+
+fn create_todo_ui(todos: [text]) -> UITree:
+    val title = text_widget("todo-title", "Todo List")
+    val input_box = text_input("todo-input", "Enter new todo...")
+    val add_button = button("todo-add", "Add", "add_todo")
+    var todo_rows: [WidgetNode] = []
+    var idx = 0
+    for todo_text in todos:
+        val item = row("todo-item-{idx}", [
+            text_widget("todo-label-{idx}", todo_text),
+            button("todo-done-{idx}", "Done", "done_{idx}"),
+            button("todo-del-{idx}", "Delete", "delete_{idx}")
+        ])
+        todo_rows.push(item)
+        idx = idx + 1
+    val list_col = column("todo-list", todo_rows)
+    val root = column("todo-root", [title, input_box, add_button, list_col])
+    build_tree_with_title(root, "Shared Todo", "dark")
+
+fn create_dashboard_ui(metrics: DashboardMetrics) -> UITree:
+    val title = text_widget("dash-title", "System Dashboard")
+    val cpu_box = panel("dash-cpu", "CPU", [
+        text_widget("dash-cpu-val", "{metrics.cpu_usage}%")
+    ])
+    val mem_box = panel("dash-mem", "Memory", [
+        text_widget("dash-mem-val", "{metrics.mem_usage}%")
+    ])
+    val net_box = panel("dash-net", "Network", [
+        text_widget("dash-net-val", "{metrics.net_traffic} MB/s")
+    ])
+    val disk_box = panel("dash-disk", "Disk", [
+        text_widget("dash-disk-val", "{metrics.disk_usage}%")
+    ])
+    val row_top = row("dash-row-top", [cpu_box, mem_box])
+    val row_bot = row("dash-row-bot", [net_box, disk_box])
+    val root = column("dash-root", [title, row_top, row_bot])
+    build_tree_with_title(root, "System Dashboard", "dark")
+
+fn apply_counter_action(count: i64, action: text) -> i64:
+    if action == "increment":
+        return count + 1
+    if action == "decrement":
+        return count - 1
+    if action == "reset":
+        return 0
+    count
+
+# =============================================================================
+# Backend Runners
+# =============================================================================
+
+fn _copy_subtree_to_store(node: WidgetNode, store_in: WidgetStore) -> WidgetStore:
+    var store = store_in
+    store.upsert_record(WidgetRecord(
+        id: node.id,
+        kind: node.kind_name(),
+        layout: node.layout_name(),
+        visible: node.is_visible(),
+        focused: node.is_focused()
+    ))
+    for key in node.prop_keys():
+        val _n = node.set_prop_in(store, key, node.get_prop(key))
+    for child in node.children():
+        store.register_child(node.id, child.id)
+        store = _copy_subtree_to_store(child, store)
+    store
+
+fn snapshot_tree_store(tree: UITree) -> WidgetStore:
+    val store = new_widget_store()
+    _copy_subtree_to_store(tree.root_node(), store)
+
+fn run_with_none_backend() -> i64:
+    var count: i64 = 0
+    val old_tree = create_counter_ui(count)
+    val old_store = snapshot_tree_store(old_tree)
+    val state0 = init_state(old_tree)
+
+    match NoneBackend.new():
+        case Ok(backend):
+            var b = backend
+            val _init = b.init()
+            val _r0 = b.render(state0)
+
+            b.inject_event(UIEvent.Action(name: "increment"))
+            match b.poll_event(0):
+                case Some(ev):
+                    match ev:
+                        UIEvent.Action(name):
+                            count = apply_counter_action(count, name)
+                        _:
+                            pass_dn
+                case _:
+                    pass_dn
+
+            val new_tree = create_counter_ui(count)
+            val new_store = snapshot_tree_store(new_tree)
+            val patches: [UIPatch] = diff_trees_stores(old_tree.root_node(), old_store, new_tree.root_node(), new_store)
+            val state1 = init_state(new_tree)
+            val _r1 = b.render(state1)
+            b.shutdown()
+            return patches.len()
+        case Err(_):
+            print "NoneBackend init error"
+            return -1
+
+fn run_with_web_backend(count: i64) -> text:
+    val tree = create_counter_ui(count)
+    val state = init_state(tree)
+    var backend = WebBackend.new(8080)
+    val _init = backend.init()
+    val _r = backend.render(state)
+    val html = backend.render_html(state)
+    backend.shutdown()
+    html
+
+fn run_with_vscode_backend(metrics: DashboardMetrics) -> text:
+    val tree = create_dashboard_ui(metrics)
+    val state = init_state(tree)
+    val backend = VscodeBackend.new()
+    val _init = backend.init()
+    val _r = backend.render(state)
+    val html = backend.render_html(state)
+    backend.shutdown()
+    html
+
+fn run_todo_session() -> i64:
+    val todos = [
+        "Implement Headless backend",
+        "Implement Web backend",
+        "Implement VSCode backend"
+    ]
+    val tree = create_todo_ui(todos)
+    var session = UISession.new(tree)
+    session.set_active_backend("none")
+    session.dispatch(UIEvent.FocusNext)
+    val todo_tree = session.current_tree()
+    todo_tree.all_widget_ids().len()
+
+fn main() -> i64:
+    val patch_count = run_with_none_backend()
+    if patch_count <= 0:
+        print "Headless backend failed to detect tree diff"
+        return 1
+    print "[1/4] NoneBackend ok: patches={patch_count}"
+
+    val web_html = run_with_web_backend(1)
+    if not web_html.contains("Count: 1"):
+        print "Web backend failed to render counter HTML"
+        return 1
+    print "[2/4] WebBackend ok: html_len={web_html.len()}"
+
+    val metrics = DashboardMetrics(
+        cpu_usage: 45,
+        mem_usage: 63,
+        net_traffic: 12,
+        disk_usage: 73
+    )
+    val vscode_html = run_with_vscode_backend(metrics)
+    if not vscode_html.contains("System Dashboard"):
+        print "VSCode backend failed to render dashboard HTML"
+        return 1
+    print "[3/4] VscodeBackend ok: html_len={vscode_html.len()}"
+
+    val todo_widgets = run_todo_session()
+    if todo_widgets <= 0:
+        print "Todo session produced empty widget tree"
+        return 1
+    print "[4/4] UISession ok: todo_widgets={todo_widgets}"
+
+    print "Shared backend example complete: patches={patch_count}, todo_widgets={todo_widgets}"
+    0

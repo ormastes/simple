@@ -1,0 +1,460 @@
+@allow(unnamed_duplicate_typed_args) # reason: positional API -- arg order is conventional
+# File System Utilities
+#
+# Miscellaneous utilities: temporary files, glob patterns, tree operations,
+# symbolic links, disk usage, file type detection.
+# Real host-backed implementations; where the runtime has no primitive
+# (symlink create/read) the function fails closed instead of faking success.
+
+use std.nogc_sync_mut.file_system.types.{TempFile}
+use std.nogc_sync_mut.file_system.file_ops.{file_create, file_delete, file_exists, file_read_lines}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+# `glob_match(path, pattern)` has one real owner, std.glob. The copy that used
+# to live here took (pattern, path): identical parameter types in the opposite
+# order, so by-name binding could silently swap the arguments.
+export use std.nogc_sync_mut.glob.{glob_match}
+use std.nogc_sync_mut.file_system.dir_ops.{dir_create, dir_create_all, dir_exists, dir_list, dir_size, dir_walk_files}
+use std.nogc_sync_mut.file_system.path_ops.{path_dirname, path_extension, path_has_extension, path_join2}
+use std.nogc_sync_mut.file_system.metadata.{file_is_directory, file_is_file, file_size}
+
+# ============================================================================
+# Temporary Files
+# ============================================================================
+
+fn temp_file_create() -> TempFile?:
+    """Create a temporary file.
+
+    Returns:
+        Some(TempFile) or nil on error
+    """
+    val path = "/tmp/simple_temp_" + random_suffix()
+    if not file_create(path):
+        return None
+    val temp = TempFile(path: path, cleanup_on_drop: true)
+    Some(temp)
+
+fn temp_file_create_with_name(name: text) -> TempFile?:
+    """Create a temporary file with specific name.
+
+    Args:
+        name: File name
+
+    Returns:
+        Some(TempFile) or nil on error
+    """
+    val path = "/tmp/" + name
+    if not file_create(path):
+        return None
+    val temp = TempFile(path: path, cleanup_on_drop: true)
+    Some(temp)
+
+fn temp_dir_create() -> text?:
+    """Create a temporary directory.
+
+    Returns:
+        Some(path) or nil on error
+    """
+    val path = "/tmp/simple_temp_dir_" + random_suffix()
+    if not dir_create(path, false):
+        return None
+    Some(path)
+
+fn temp_file_cleanup(temp: TempFile) -> bool:
+    """Clean up temporary file.
+
+    Args:
+        temp: TempFile handle
+
+    Returns:
+        true on success, false on error
+    """
+    file_delete(temp.path)
+
+fn random_suffix() -> text:
+    """Process- and time-unique suffix for temp paths."""
+    "{getpid()}_{time_now_unix_micros()}"
+
+# ============================================================================
+# Glob Pattern Matching
+# ============================================================================
+
+fn glob_find_under(pattern: text, root: text) -> [text]:
+    """Find all files matching glob pattern.
+
+    Args:
+        pattern: Glob pattern
+        root: Root directory to search
+
+    Returns:
+        Array of matching paths
+    """
+    val all_files = dir_walk_files(root)
+    var matches = []
+    for file in all_files:
+        if glob_match(file, pattern):
+            matches.push(file)
+    matches
+
+fn glob_find_files(pattern: text) -> [text]:
+    """Find files matching pattern in current directory.
+
+    Args:
+        pattern: Glob pattern
+
+    Returns:
+        Array of matching paths
+    """
+    glob_find_under(pattern, ".")
+
+fn glob_filter(paths: [text], pattern: text) -> [text]:
+    """Filter paths by glob pattern.
+
+    Args:
+        paths: Array of paths
+        pattern: Glob pattern
+
+    Returns:
+        Filtered array
+    """
+    var matches = []
+    for p in paths:
+        if glob_match(p, pattern):
+            matches.push(p)
+    matches
+
+# ============================================================================
+# Directory Tree Operations
+# ============================================================================
+
+fn tree_create(root: text, structure: [text]) -> bool:
+    """Create directory tree from path list.
+
+    Args:
+        root: Root directory
+        structure: Array of relative paths
+
+    Returns:
+        true on success, false on error
+    """
+    if not dir_create_all(root):
+        return false
+
+    for rel_path in structure:
+        val full_path = path_join2(base: root, child: rel_path)
+        if rel_path.ends_with("/"):
+            if not dir_create_all(full_path):
+                return false
+        else:
+            val dir = path_dirname(full_path)
+            if not dir_create_all(dir):
+                return false
+            if not file_create(full_path):
+                return false
+
+    true
+
+fn tree_print(root: text) -> text:
+    """Generate tree structure string.
+
+    Args:
+        root: Root directory
+
+    Returns:
+        Tree visualization
+    """
+    var output = root + "\n"
+    tree_print_recursive(path: root, indent: "", output: output)
+    output
+
+fn tree_print_recursive(path: text, indent: text, output):
+    """Helper for tree printing."""
+    val entries = dir_list(path)
+    for i in 0..entries.len():
+        val entry = entries[i]
+        val is_last = i == entries.len() - 1
+        val branch = if is_last:
+            "└── "
+        else:
+            "├── "
+
+        output.push(indent + branch + entry + "\n")
+
+        val full_path = path_join2(base: path, child: entry)
+        if dir_exists(full_path):
+            val new_indent = if is_last:
+                indent + "    "
+            else:
+                indent + "│   "
+            tree_print_recursive(path: full_path, indent: new_indent, output: output)
+
+# ============================================================================
+# Symbolic Links
+# ============================================================================
+
+fn symlink_create(target: text, link: text) -> bool:
+    """Create symbolic link.
+
+    The runtime exposes no symlink(2) primitive, so this always fails closed
+    (returns false) rather than reporting a link that was never made.
+    """
+    false
+
+fn symlink_read(link: text) -> text?:
+    """Read symbolic link target.
+
+    The runtime exposes no readlink(2) primitive, so this always fails closed
+    with nil. Use `symlink_resolve` for the final canonical target.
+    """
+    nil
+
+fn symlink_resolve(path: text) -> text?:
+    """Resolve every symbolic link in `path` (realpath(3)); nil on error."""
+    if path == "":
+        return None
+    file_canonicalize(path)
+
+# ============================================================================
+# Disk Usage
+# ============================================================================
+
+fn disk_usage(path: text) -> i64:
+    """Calculate disk usage of path recursively.
+
+    Args:
+        path: File or directory path
+
+    Returns:
+        Total size in bytes
+    """
+    if file_is_file(path):
+        return file_size(path)
+    elif file_is_directory(path):
+        return dir_size(path)
+    else:
+        return 0
+
+fn disk_usage_human(bytes: i64) -> text:
+    """Format bytes as human-readable size.
+
+    Args:
+        bytes: Size in bytes
+
+    Returns:
+        Formatted string (e.g., "1.5 MB")
+    """
+    if bytes < 1024:
+        return "{bytes} B"
+    elif bytes < 1048576:
+        val kb = bytes / 1024
+        return "{kb} KB"
+    elif bytes < 1073741824:
+        val mb = bytes / 1048576
+        return "{mb} MB"
+    else:
+        val gb = bytes / 1073741824
+        return "{gb} GB"
+
+# ============================================================================
+# File Type Detection
+# ============================================================================
+
+fn file_type_from_extension(ext: text) -> text:
+    """Guess file type from extension.
+
+    Args:
+        ext: File extension
+
+    Returns:
+        File type description
+    """
+    if ext == "txt" or ext == "md":
+        return "text"
+    elif ext == "jpg" or ext == "png" or ext == "gif":
+        return "image"
+    elif ext == "mp3" or ext == "wav" or ext == "flac":
+        return "audio"
+    elif ext == "mp4" or ext == "avi" or ext == "mkv":
+        return "video"
+    elif ext == "pdf":
+        return "document"
+    elif ext == "zip" or ext == "tar" or ext == "gz":
+        return "archive"
+    elif ext == "spl" or ext == "py" or ext == "js":
+        return "code"
+    else:
+        return "unknown"
+
+fn file_mime_type(path: text) -> text:
+    """Guess MIME type from file extension.
+
+    Args:
+        path: File path
+
+    Returns:
+        MIME type string
+    """
+    val ext = path_extension(path)
+
+    if ext == "txt":
+        return "text/plain"
+    elif ext == "html" or ext == "htm":
+        return "text/html"
+    elif ext == "css":
+        return "text/css"
+    elif ext == "js":
+        return "application/javascript"
+    elif ext == "json":
+        return "application/json"
+    elif ext == "xml":
+        return "application/xml"
+    elif ext == "jpg" or ext == "jpeg":
+        return "image/jpeg"
+    elif ext == "png":
+        return "image/png"
+    elif ext == "gif":
+        return "image/gif"
+    elif ext == "svg":
+        return "image/svg+xml"
+    elif ext == "pdf":
+        return "application/pdf"
+    elif ext == "zip":
+        return "application/zip"
+    else:
+        return "application/octet-stream"
+
+fn file_is_text(path: text) -> bool:
+    """Check if file is likely text based on extension.
+
+    Args:
+        path: File path
+
+    Returns:
+        true if likely text
+    """
+    val ext = path_extension(path)
+    val text_exts = ["txt", "md", "spl", "py", "js", "html", "css", "json", "xml", "csv"]
+
+    for text_ext in text_exts:
+        if ext == text_ext:
+            return true
+
+    false
+
+fn file_is_binary(path: text) -> bool:
+    """Check if file is likely binary based on extension.
+
+    Args:
+        path: File path
+
+    Returns:
+        true if likely binary
+    """
+    not file_is_text(path)
+
+fn files_filter_by_extension(paths: [text], ext: text) -> [text]:
+    """Filter files by extension.
+
+    Args:
+        paths: Array of paths
+        ext: Extension to filter
+
+    Returns:
+        Filtered array
+    """
+    var result = []
+    for p in paths:
+        if path_has_extension(path: p, ext: ext):
+            result.push(p)
+    result
+
+fn files_group_by_extension(paths: [text]) -> [(text, [text])]:
+    """Group files by extension.
+
+    Args:
+        paths: Array of paths
+
+    Returns:
+        Array of (extension, paths) tuples
+    """
+    var groups = []
+    var extensions = []
+
+    # Collect unique extensions
+    for p in paths:
+        val ext = path_extension(p)
+        var found = false
+        for e in extensions:
+            if e == ext:
+                found = true
+                break
+        if not found:
+            extensions.push(ext)
+
+    # Group by extension
+    for ext in extensions:
+        val filtered = files_filter_by_extension(paths: paths, ext: ext)
+        groups.push((ext, filtered))
+
+    groups
+
+fn file_line_count(path: text) -> i64?:
+    """Count lines in text file.
+
+    Args:
+        path: File path
+
+    Returns:
+        Some(line count) or nil on error
+    """
+    if not file_exists(path):
+        return None
+    match file_read_lines(path):
+        Ok(lines): Some(lines.len())
+        Err(_): nil
+
+fn file_word_count(path: text) -> i64?:
+    """Count words in text file.
+
+    Args:
+        path: File path
+
+    Returns:
+        Some(word count) or nil on error
+    """
+    val content_opt = file_read_nullable(path)
+    if not content_opt.?:
+        return None
+    val content = content_opt ?? ""
+    Some(content.split(" ").len())
+
+fn file_char_count(path: text) -> i64?:
+    """Count characters in text file.
+
+    Args:
+        path: File path
+
+    Returns:
+        Some(char count) or nil on error
+    """
+    val content_opt = file_read_nullable(path)
+    if not content_opt.?:
+        return None
+    val content = content_opt ?? ""
+    Some(content.len())
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+# Temporary files
+
+# Glob patterns
+
+# Directory tree
+
+# Symbolic links
+
+# Disk usage
+
+# File type detection

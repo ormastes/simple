@@ -1,0 +1,125 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) buffer WindowWords { uint words[]; };
+layout(push_constant) uniform WindowBounds {
+    uint rows;
+    uint width;
+    uint min_observations;
+    uint phase;
+} bounds;
+
+const uint LANES = 128u;
+const uint SCAN_ROWS = 0u;
+const uint SCAN_GROUPS = 1u;
+const uint WINDOW_RESULTS = 2u;
+const uint PRESENT_BIT = 0x80000000u;
+
+// Each state is (sum low word, sum high word, number of present values).
+shared uvec3 prefix[128];
+shared uvec3 preceding_groups;
+
+uvec3 add_state(uvec3 a, uvec3 b) {
+    uint low = a.x + b.x;
+    return uvec3(low, a.y + b.y + uint(low < a.x), a.z + b.z);
+}
+
+uvec3 subtract_state(uvec3 a, uvec3 b) {
+    return uvec3(a.x - b.x, a.y - b.y - uint(a.x < b.x), a.z - b.z);
+}
+
+void scan_local(uint lane, uvec3 state) {
+    prefix[lane] = state;
+    barrier();
+    for (uint step = 1u; step < LANES; step <<= 1u) {
+        uvec3 prior = lane >= step ? prefix[lane - step] : uvec3(0u);
+        barrier();
+        prefix[lane] = add_state(prefix[lane], prior);
+        barrier();
+    }
+}
+
+uvec3 load_state(uint base) {
+    return uvec3(words[base], words[base + 1u], words[base + 2u]);
+}
+
+void store_state(uint base, uvec3 value) {
+    words[base] = value.x;
+    words[base + 1u] = value.y;
+    words[base + 2u] = value.z;
+}
+
+uvec3 present_value(uint row) {
+    if (row >= bounds.rows) {
+        return uvec3(0u);
+    }
+    uint present = (words[bounds.rows + row / 32u] >> (row % 32u)) & 1u;
+    return uvec3(present == 0u ? 0u : words[row], 0u, present);
+}
+
+// Device dispatch barriers separate these phases. Phase 0 reads packed
+// input within the first 3*rows words; phase 2 overwrites that region with
+// results after all input use ends. Prefixes and group state stay disjoint.
+void scan_groups(uint lane, uint group_count, uint group_base) {
+    if (lane == 0u) {
+        preceding_groups = uvec3(0u);
+    }
+    barrier();
+    for (uint start = 0u; start < group_count; start += LANES) {
+        uint group_index = start + lane;
+        uvec3 total = group_index < group_count ? load_state(group_base + 3u * group_index) : uvec3(0u);
+        scan_local(lane, total);
+        if (group_index < group_count) {
+            uvec3 exclusive = subtract_state(prefix[lane], total);
+            store_state(group_base + 3u * group_index, add_state(preceding_groups, exclusive));
+        }
+        barrier();
+        if (lane == 0u) {
+            preceding_groups = add_state(preceding_groups, prefix[LANES - 1u]);
+        }
+        barrier();
+    }
+}
+
+uvec3 global_inclusive(uint row, uint prefix_base, uint group_base) {
+    return add_state(load_state(prefix_base + 3u * row),
+                     load_state(group_base + 3u * (row / LANES)));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint group_count = (bounds.rows + LANES - 1u) / LANES;
+    uint prefix_base = 3u * bounds.rows;
+    uint group_base = prefix_base + 3u * bounds.rows;
+    if (bounds.phase == SCAN_GROUPS) {
+        scan_groups(lane, group_count, group_base);
+        return;
+    }
+    uint group_index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (group_index >= group_count) {
+        return;
+    }
+    uint row = group_index * LANES + lane;
+    if (bounds.phase == SCAN_ROWS) {
+        scan_local(lane, present_value(row));
+        if (row < bounds.rows) {
+            store_state(prefix_base + 3u * row, prefix[lane]);
+        }
+        if (lane == LANES - 1u) {
+            store_state(group_base + 3u * group_index, prefix[lane]);
+        }
+    } else if (bounds.phase == WINDOW_RESULTS && row < bounds.rows) {
+        uint end = row + 1u;
+        uint start = end > bounds.width ? end - bounds.width : 0u;
+        uvec3 result = global_inclusive(row, prefix_base, group_base);
+        if (start != 0u) {
+            result = subtract_state(result, global_inclusive(start - 1u, prefix_base, group_base));
+        }
+        if (result.z >= bounds.min_observations) {
+            result.z |= PRESENT_BIT;
+        } else {
+            result.xy = uvec2(0u);
+        }
+        store_state(3u * row, result);
+    }
+}

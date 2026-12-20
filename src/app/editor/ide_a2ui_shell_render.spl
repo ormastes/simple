@@ -1,0 +1,372 @@
+#![allow(primitive_api)] # IDE A2UI shell rendering and event helpers accept width/line bounds and timestamps
+# IDE A2UI Shell Rendering & Event Dispatch Helpers
+#
+# Shared by IDE GUI (`gui_shell*.spl`) and TUI (`tui_shell*.spl`) shells and
+# `EditorController` to embed A2UI dock panels without duplicating logic.
+
+use common.ui.widget.{UITree, WidgetNode}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry}
+use std.common.ui.a2ui.surface_state.{a2ui_surface_to_html_fragment}
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.extensions.a2ui_bridge.{extension_a2ui_route_action}
+use std.editor.view.dock_zone.{DockLayout}
+use std.editor.a2ui.{
+    IdeA2uiHost,
+    IdeA2uiFileWatchCoordinator,
+    IdeA2uiReloadDiagnostic
+}
+
+fn _esc_html_attr(s: text) -> text:
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+
+fn _fit_tui_line(line: text, max_width: i64) -> text:
+    if max_width <= 0:
+        return ""
+    if line.len() <= max_width:
+        return line
+    if max_width <= 3:
+        return line.slice(0, max_width)
+    line.slice(0, max_width - 3) + "..."
+
+fn _push_bounded_line(lines: [text], line: text, max_width: i64, max_lines: i64) -> [text]:
+    var out = lines
+    if out.len() >= max_lines:
+        return out
+    val trimmed = line.trim_end()
+    if trimmed == "":
+        return out
+    out.push(_fit_tui_line(trimmed, max_width))
+    out
+
+# Normalize `"a2ui:<view_id>"` or `"<view_id>"` dock panel IDs to the underlying surface ID.
+pub fn ide_a2ui_resolve_view_id(panel_id: text) -> text:
+    if panel_id.starts_with("a2ui:"):
+        return panel_id.slice(5, panel_id.byte_len())
+    panel_id
+
+# Render a mounted A2UI view as an embeddable dock-pane HTML wrapper.
+pub fn ide_a2ui_render_panel_html(host: IdeA2uiHost, view_id: text) -> text:
+    val resolved = ide_a2ui_resolve_view_id(view_id)
+    val ext_id = host.surface_extension_id(resolved)
+    if ext_id == "":
+        return "<div class=\"a2ui-dock-pane a2ui-dock-missing\" data-a2ui-view=\"" +
+            _esc_html_attr(resolved) + "\" data-event=\"a2ui-action\">A2UI surface unavailable: " +
+            _esc_html_attr(resolved) + "</div>"
+    match host.surface_registry.get_surface(ext_id, resolved):
+        case None:
+            "<div class=\"a2ui-dock-pane a2ui-dock-missing\" data-a2ui-view=\"" +
+                _esc_html_attr(resolved) + "\" data-event=\"a2ui-action\">A2UI surface missing: " +
+                _esc_html_attr(resolved) + "</div>"
+        case Some(surf):
+            val fragment = a2ui_surface_to_html_fragment(surf)
+            val code_gen = host.surface_code_generation(resolved)
+            val comp_rev = host.surface_composition_revision(resolved)
+            val variant = host.surface_active_variant(resolved)
+            "<div class=\"a2ui-dock-pane\" data-a2ui-view=\"" + _esc_html_attr(resolved) +
+                "\" data-event=\"a2ui-action\" data-code-gen=\"" + code_gen.to_text() +
+                "\" data-comp-rev=\"" + comp_rev.to_text() +
+                "\" data-variant=\"" + _esc_html_attr(variant) + "\">" +
+                fragment + "</div>"
+
+fn _collect_button_label(node: WidgetNode, depth: i64) -> text:
+    if depth > 8:
+        return ""
+    var parts: [text] = []
+    for child in node.children():
+        val ck = child.kind_name()
+        if ck == "text":
+            val c = child.get_prop("content")
+            if c != "":
+                parts.push(c)
+        elif ck == "panel":
+            val sub = _collect_button_label(child, depth + 1)
+            if sub != "":
+                parts.push(sub)
+    parts.join(" ")
+
+fn _format_inline_leaf(node: WidgetNode) -> text:
+    val kind = node.kind_name()
+    if kind == "text":
+        return node.get_prop("content")
+    if kind == "button":
+        val lbl = _collect_button_label(node, 0)
+        val act = node.get_prop("action")
+        val shown = if lbl != "" then lbl else: act
+        return if shown != "" then "[" + shown + "]" else: "[Button]"
+    if kind == "textfield":
+        val lbl = node.get_prop("label")
+        val v = node.get_prop("value")
+        return if lbl != "" then lbl + ": [" + v + "]" else: "[" + v + "]"
+    if kind == "checkbox":
+        val lbl = node.get_prop("label")
+        val mark = if node.get_prop("checked") == "true" then "[x]" else: "[ ]"
+        return if lbl != "" then mark + " " + lbl else: mark
+    ""
+
+fn _render_widget_tui_lines(
+    node: WidgetNode,
+    depth: i64,
+    max_width: i64,
+    max_lines: i64,
+    lines: [text]
+) -> [text]:
+    var out = lines
+    if out.len() >= max_lines or depth > 32:
+        return out
+    val kind = node.kind_name()
+    var indent = ""
+    var di: i64 = 0
+    while di < depth and di < 4:
+        indent = indent + "  "
+        di = di + 1
+    if kind == "text" or kind == "button" or kind == "textfield" or kind == "checkbox":
+        val leaf = _format_inline_leaf(node)
+        if leaf != "":
+            out = _push_bounded_line(out, indent + leaf, max_width, max_lines)
+        return out
+
+    val children = node.children()
+    if node.layout_name() == "hbox":
+        var row_parts: [text] = []
+        var all_leaf = true
+        for child in children:
+            val ck = child.kind_name()
+            if ck == "panel":
+                all_leaf = false
+                break
+            val part = _format_inline_leaf(child)
+            if part != "":
+                row_parts.push(part)
+        if all_leaf and row_parts.len() > 0:
+            return _push_bounded_line(out, indent + row_parts.join(" | "), max_width, max_lines)
+
+    for child in children:
+        if out.len() >= max_lines:
+            break
+        out = _render_widget_tui_lines(child, depth + 1, max_width, max_lines, out)
+    out
+
+# Render a mounted A2UI surface's `UITree` into bounded TUI lines cleanly.
+pub fn ide_a2ui_render_panel_tui_lines(
+    host: IdeA2uiHost,
+    view_id: text,
+    max_width: i64,
+    max_lines: i64
+) -> [text]:
+    if max_width <= 0 or max_lines <= 0:
+        return []
+    val resolved = ide_a2ui_resolve_view_id(view_id)
+    match host.render_surface_ui_tree(resolved):
+        case Err(err):
+            [_fit_tui_line("A2UI [" + resolved + "]: " + err, max_width)]
+        case Ok(tree):
+            var lines: [text] = []
+            val hdr = "A2UI " + resolved + " [gen=" + host.surface_code_generation(resolved).to_text() +
+                " rev=" + host.surface_composition_revision(resolved).to_text() + "]"
+            lines = _push_bounded_line(lines, hdr, max_width, max_lines)
+            _render_widget_tui_lines(tree.root_node(), 0, max_width, max_lines, lines)
+
+# Parse action argument payloads (`k=v`, `k1=v1&k2=v2`, or scalar defaults).
+pub fn ide_a2ui_parse_action_args(action_name: text, payload: text) -> [A2uiObjectEntry]:
+    val trimmed = payload.trim()
+    if trimmed == "":
+        return []
+    if action_name.starts_with("cmd:"):
+        return [A2uiObjectEntry(key: "payload", value: A2uiValue.Text(value: trimmed))]
+    if trimmed.contains("="):
+        val normalized = trimmed.replace("&", ";")
+        var entries: [A2uiObjectEntry] = []
+        for pair in normalized.split(";"):
+            val p = pair.trim()
+            if p == "":
+                continue
+            val eq_idx = p.index_of("=") ?? -1
+            if eq_idx > 0:
+                val k = p.slice(0, eq_idx).trim()
+                val v = p.slice(eq_idx + 1, p.byte_len()).trim()
+                entries.push(A2uiObjectEntry(key: k, value: A2uiValue.Text(value: v)))
+        if entries.len() > 0:
+            return entries
+    if action_name.ends_with(".select"):
+        return [A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: trimmed))]
+    if action_name.ends_with(".refresh"):
+        return [A2uiObjectEntry(key: "filter", value: A2uiValue.Text(value: trimmed))]
+    if action_name == "db_admin.save_state":
+        return [A2uiObjectEntry(key: "mode", value: A2uiValue.Text(value: trimmed))]
+    [A2uiObjectEntry(key: "payload", value: A2uiValue.Text(value: trimmed))]
+
+# Look up the owner principal registered for a mounted IDE A2UI view.
+pub fn ide_a2ui_surface_principal(a2ui_host: IdeA2uiHost, view_id: text) -> text:
+    val resolved = ide_a2ui_resolve_view_id(view_id)
+    var i = 0
+    while i < a2ui_host.mounts.len():
+        if a2ui_host.mounts[i].view_id == resolved:
+            return a2ui_host.mounts[i].principal_id
+        i = i + 1
+    ""
+
+# Route a GUI `"a2ui-action"` event (`view_id|action_name|payload`) through `extension_a2ui_route_action`.
+pub fn ide_a2ui_handle_gui_action(
+    ext_host: ExtensionHost,
+    a2ui_host: IdeA2uiHost,
+    event_data: text,
+    now_ms: i64
+) -> text:
+    val p1 = event_data.index_of("|") ?? -1
+    if p1 <= 0:
+        return "a2ui invalid action payload"
+    val view_id = ide_a2ui_resolve_view_id(event_data.slice(0, p1).trim())
+    val rest1 = event_data.slice(p1 + 1, event_data.byte_len())
+    val p2 = rest1.index_of("|") ?? -1
+    val action_name = if p2 >= 0 then rest1.slice(0, p2).trim() else: rest1.trim()
+    val payload = if p2 >= 0 then rest1.slice(p2 + 1, rest1.byte_len()) else: ""
+    if view_id == "" or action_name == "":
+        return "a2ui invalid action payload"
+    val args = ide_a2ui_parse_action_args(action_name, payload)
+    match extension_a2ui_route_action(ext_host, a2ui_host, view_id, action_name, args, now_ms):
+        case Ok(res):
+            "a2ui action: " + res
+        case Err(err):
+            "a2ui action error: " + err
+
+# Route a GUI `"a2ui-draft"` event (`view_id|path|value` or `view_id|principal|path|value`).
+pub fn ide_a2ui_handle_gui_draft(a2ui_host: IdeA2uiHost, event_data: text) -> text:
+    val p1 = event_data.index_of("|") ?? -1
+    if p1 <= 0:
+        return "a2ui invalid draft payload"
+    val view_id = ide_a2ui_resolve_view_id(event_data.slice(0, p1).trim())
+    val rest1 = event_data.slice(p1 + 1, event_data.byte_len())
+    val p2 = rest1.index_of("|") ?? -1
+    if p2 < 0:
+        return "a2ui invalid draft payload"
+    val second = rest1.slice(0, p2).trim()
+    val rest2 = rest1.slice(p2 + 1, rest1.byte_len())
+    var principal = ""
+    var path = ""
+    var new_value = ""
+    if second.starts_with("/"):
+        principal = ide_a2ui_surface_principal(a2ui_host, view_id)
+        path = second
+        new_value = rest2
+    else:
+        val p3 = rest2.index_of("|") ?? -1
+        if p3 >= 0:
+            principal = second
+            path = rest2.slice(0, p3).trim()
+            new_value = rest2.slice(p3 + 1, rest2.byte_len())
+        else:
+            principal = ide_a2ui_surface_principal(a2ui_host, view_id)
+            path = second
+            new_value = rest2
+    match a2ui_host.edit_surface_draft(view_id, principal, path, new_value):
+        case Ok(seq):
+            "a2ui draft: " + view_id + " " + path + " (seq=" + seq.to_text() + ")"
+        case Err(err):
+            "a2ui draft error: " + err
+
+# Poll `IdeA2uiFileWatchCoordinator` and return `(changed_or_error, status_message)`.
+pub fn ide_a2ui_poll_watcher_into_status(
+    watcher: IdeA2uiFileWatchCoordinator,
+    host: IdeA2uiHost,
+    elapsed_ms: i64,
+    debounced: bool,
+    now_ms: i64
+) -> (bool, text):
+    val diags = if debounced:
+        watcher.poll_and_reload_debounced(host, elapsed_ms, now_ms)
+    else:
+        watcher.poll_and_reload(host, now_ms)
+    var changed = false
+    var status = ""
+    var i = 0
+    while i < diags.len():
+        val d = diags[i]
+        if d.reloaded:
+            changed = true
+            status = "a2ui reloaded: " + d.view_id + " (rev " + d.composition_revision.to_text() + ")"
+        elif d.rolled_back or d.event_kind != "unchanged":
+            changed = true
+            status = "a2ui " + d.event_kind + ": " + d.view_id + " (" + d.message + ")"
+        i = i + 1
+    (changed, status)
+
+# Execute `:a2ui <subcommand>` commands on an IDE controller's A2UI host, watcher, and dock layout.
+pub fn ide_a2ui_execute_command(
+    ext_host: ExtensionHost,
+    a2ui_host: IdeA2uiHost,
+    a2ui_watcher: IdeA2uiFileWatchCoordinator,
+    dock_layout: DockLayout,
+    payload: text,
+    now_ms: i64
+) -> (bool, text):
+    val trimmed = payload.trim()
+    if trimmed == "" or trimmed == "list":
+        val ids = a2ui_host.surface_ids()
+        val msg = if ids.len() == 0 then "a2ui surfaces: none" else: "a2ui surfaces: " + ids.join(", ")
+        return (false, msg)
+    if trimmed == "hide" or trimmed == "close":
+        dock_layout.hide_right()
+        return (true, "a2ui hidden")
+    if trimmed.starts_with("show ") or trimmed.starts_with("open "):
+        val view_id = ide_a2ui_resolve_view_id(trimmed.slice(5, trimmed.byte_len()).trim())
+        if not a2ui_host.has_surface(view_id):
+            return (false, "a2ui error: unknown_surface:" + view_id)
+        dock_layout.show_right(view_id)
+        return (true, "a2ui view: " + view_id)
+    if trimmed.starts_with("watch "):
+        val rest = trimmed.slice(6, trimmed.byte_len()).trim()
+        val pipe_idx = rest.index_of("|") ?? -1
+        val sep_idx = if pipe_idx >= 0 then pipe_idx else: (rest.index_of(" ") ?? -1)
+        if sep_idx <= 0:
+            return (false, "a2ui watch usage: :a2ui watch <view_id> <path>")
+        val view_id = ide_a2ui_resolve_view_id(rest.slice(0, sep_idx).trim())
+        val screen_path = rest.slice(sep_idx + 1, rest.byte_len()).trim()
+        match a2ui_watcher.bind_screen_file(view_id, screen_path):
+            case Ok(_):
+                return (true, "a2ui watching: " + view_id + " -> " + screen_path)
+            case Err(err):
+                return (false, "a2ui watch error: " + err)
+    if trimmed.starts_with("unwatch "):
+        val view_id = ide_a2ui_resolve_view_id(trimmed.slice(8, trimmed.byte_len()).trim())
+        val removed = a2ui_watcher.unbind_view(view_id)
+        if removed:
+            return (true, "a2ui unwatched: " + view_id)
+        return (false, "a2ui not watching: " + view_id)
+    if trimmed.starts_with("action "):
+        val rest = trimmed.slice(7, trimmed.byte_len()).trim()
+        var pipe_data = rest
+        if not rest.contains("|"):
+            val s1 = rest.index_of(" ") ?? -1
+            if s1 > 0:
+                val vid = rest.slice(0, s1).trim()
+                val after1 = rest.slice(s1 + 1, rest.byte_len()).trim()
+                val s2 = after1.index_of(" ") ?? -1
+                if s2 > 0:
+                    pipe_data = vid + "|" + after1.slice(0, s2).trim() + "|" + after1.slice(s2 + 1, after1.byte_len()).trim()
+                else:
+                    pipe_data = vid + "|" + after1 + "|"
+        val msg = ide_a2ui_handle_gui_action(ext_host, a2ui_host, pipe_data, now_ms)
+        return (true, msg)
+    if trimmed.starts_with("draft "):
+        val rest = trimmed.slice(6, trimmed.byte_len()).trim()
+        val msg = ide_a2ui_handle_gui_draft(a2ui_host, rest)
+        return (true, msg)
+    val bare_view = ide_a2ui_resolve_view_id(trimmed)
+    if a2ui_host.has_surface(bare_view):
+        dock_layout.show_right(bare_view)
+        return (true, "a2ui view: " + bare_view)
+    (false, "a2ui unknown subcommand: " + trimmed)
+
+export ide_a2ui_resolve_view_id
+export ide_a2ui_render_panel_html
+export ide_a2ui_render_panel_tui_lines
+export ide_a2ui_parse_action_args
+export ide_a2ui_surface_principal
+export ide_a2ui_handle_gui_action
+export ide_a2ui_handle_gui_draft
+export ide_a2ui_poll_watcher_into_status
+export ide_a2ui_execute_command

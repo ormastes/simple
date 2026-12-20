@@ -1,0 +1,104 @@
+"""Optional Text record join on the same ready contract for all three profiles."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, processing_open_configured_sosix}
+use std.gc_async_mut.processing.dataframe_u32_join.{ProcessingU32RecordJoin, processing_submit_text_join_query_ready as join_text}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+
+struct LeftRow:
+    id: i64
+    key: text?
+
+struct RightRow:
+    place: text
+    key: text?
+
+var order: i64 = 0
+
+fn scope_operand(scope: ProcessingReadyOperationsV1) -> ProcessingReadyOperationsV1:
+    order = order * 10 + 1
+    scope
+
+fn left_operand(rows: [LeftRow]) -> [LeftRow]:
+    order = order * 10 + 2
+    rows
+
+fn right_operand(rows: [RightRow]) -> [RightRow]:
+    order = order * 10 + 3
+    rows
+
+fn kind_operand() -> ProcessingDbJoinKind:
+    order = order * 10 + 4
+    ProcessingDbJoinKind.Left
+
+fn missing_operand() -> bool:
+    order = order * 10 + 5
+    false
+
+fn limit_operand() -> i64:
+    order = order * 10 + 6
+    4
+
+fn left_text(rows: [LeftRow]) -> [text?]:
+    rows[.key]
+
+fn right_text(rows: [RightRow]) -> [text?]:
+    rows[.key]
+
+fn submit_text(scope: ProcessingReadyOperationsV1, left: [LeftRow], right: [RightRow]) -> Result<ProcessingU32RecordJoin<LeftRow, RightRow>, text>:
+    join_text(scope_operand(scope), left_operand(left), right_operand(right), left_text, right_text,
+        kind_operand(), missing_operand(), limit_operand())
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    if vulkan: assert(vulkan_init())
+    val origin = match profile:
+        case ProcessingBackendProfile.CpuReference: ProcessingBackendOrigin.Host
+        case ProcessingBackendProfile.CudaStrict: ProcessingBackendOrigin.Cuda
+        case ProcessingBackendProfile.VulkanStrict: ProcessingBackendOrigin.Vulkan
+        case _: return 1
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 92u32, generation: 1u32), 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    var left: [LeftRow] = [LeftRow(id: 0, key: Some("")), LeftRow(id: 1, key: None), LeftRow(id: 2, key: Some("서울"))]
+    var right: [RightRow] = [RightRow(place: "first Seoul", key: Some("서울")),
+        RightRow(place: "right missing", key: None), RightRow(place: "right empty", key: Some("")),
+        RightRow(place: "second Seoul", key: Some("서울"))]
+    var join = submit_text(control.operations, left, right).unwrap()
+    val ticket = join.ticket()
+    assert(ticket.operation.generation == 1u32)
+    assert(order == 123456)
+    left[2] = LeftRow(id: 99, key: None)
+    right[0] = RightRow(place: "changed", key: None)
+    for poll in 0..200000:
+        match join.observe().unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(receipt.ticket, ticket))
+                val result = join.take_records().unwrap()
+                assert(result.origin == origin and result.rows.len() == 4)
+                assert(result.rows[0].left.unwrap().id == 0 and result.rows[0].right.unwrap().place == "right empty")
+                assert(result.rows[1].left.unwrap().id == 1 and result.rows[1].right.is_none())
+                assert(result.rows[2].left.unwrap().id == 2 and result.rows[2].right.unwrap().place == "first Seoul")
+                assert(result.rows[3].left.unwrap().id == 2 and result.rows[3].right.unwrap().place == "second Seoul")
+                assert(result.completion.completion.transferred == 64u64)
+                val readback: u64 = if origin == ProcessingBackendOrigin.Host: 0u64 else: 36u64
+                assert(result.device_readback_bytes.unwrap() == readback)
+                match result.device:
+                    case ProcessingDeviceEvidence.NoDevice: assert(origin == ProcessingBackendOrigin.Host)
+                    case ProcessingDeviceEvidence.Cuda(identity): assert(origin == ProcessingBackendOrigin.Cuda and identity > 0)
+                    case ProcessingDeviceEvidence.Vulkan(identity):
+                        assert(origin == ProcessingBackendOrigin.Vulkan and identity.device_uuid.len() == 32 and identity.driver_uuid.len() == 32)
+                assert(join.shutdown() and join.take_records().is_err())
+                assert(control.revoke() and owner.shutdown())
+                if vulkan: assert(vulkan_shutdown())
+                print("PASS authored Text records joined through common SOSIX ready scope")
+                return 0
+            case _: panic("text join did not reach known completion")
+    panic("text join completion timed out")

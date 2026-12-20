@@ -1,0 +1,91 @@
+# @tag: unit, gpu, engine2d, text, lcd
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 1%
+#
+# A glyph quad that straddles the surface edge keeps its LCD coverage on the
+# rows and columns that land inside the surface. Chrome 159 rasters the text
+# line that crosses the bottom of a 900x760 viewport with LCD fringes
+# (web_catalog/html.html, row 758: #ad6340 #2659a9 on white); Engine2D read the
+# off-surface part of the destination back as 0x00000000, took it for a
+# translucent destination, declined the LCD composite and painted those glyphs
+# gray (#656b78 #5b626f): 107 of the page's 333 mismatched pixels (tol 8).
+#
+# Oracle: the same line drawn on a taller surface. The pixels inside the
+# shorter surface must be identical to it -- clipping by the surface edge must
+# not change the antialiasing of what stays visible. Device scale 1 is the
+# lane under test: LCD text only exists up to 48 device px.
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+
+val FONT_PATH: text = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+val FRAME_W = 360
+val FULL_H = 60
+val LINE = "Edge glyphs: bdfhklt AVATAR 0123"
+
+fn paint(width: i32, height: i32, x: i32, y: i32) -> [u32]:
+    var eng = Engine2D.create_with_backend(width, height, "cpu_simd")
+    expect(eng.load_font_bytes(FONT_PATH, file_read_bytes(FONT_PATH))).to_equal(true)
+    eng.clear(0xFFFFFFFFu32)
+    eng.set_lcd_text(true)
+    val advances = eng.fonts().measure_text_advances(LINE, 16)
+    expect(eng.draw_text_with_advances(x, y, LINE, advances, 0xFF172033u32, 16)).to_equal(true)
+    val pixels = eng.read_pixels()
+    eng.shutdown()
+    pixels
+
+# Rows [row0, row0 + rows) and columns [col0, col0 + cols) of `full`
+# (full_w wide), row-major.
+fn window(full: [u32], full_w: i32, col0: i32, row0: i32, cols: i32, rows: i32) -> [u32]:
+    var out: [u32] = []
+    var r = 0
+    while r < rows:
+        var c = 0
+        while c < cols:
+            out.push(full[((row0 + r) * full_w + col0 + c).to_i64()])
+            c = c + 1
+        r = r + 1
+    out
+
+fn mismatches(a: [u32], b: [u32]) -> i64:
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+# Pixels whose red and blue differ: LCD fringes (gray text has r == g == b
+# over white).
+fn fringed(pixels: [u32]) -> i64:
+    var n: i64 = 0
+    for p in pixels:
+        if ((p >> 16) & 0xFFu32) != (p & 0xFFu32):
+            n = n + 1
+    n
+
+describe "Engine2D LCD text at the surface edge":
+    it "keeps LCD coverage on the visible rows of a line crossing the bottom edge":
+        val full = paint(FRAME_W, FULL_H, 8, 20)
+        # The line starts at y=20; a 26-row surface cuts it through the
+        # ascenders, like html.html's last visible row.
+        val cut = paint(FRAME_W, 26, 8, 20)
+        val expected = window(full, FRAME_W, 0, 0, FRAME_W, 26)
+        expect(cut.len()).to_equal(expected.len())
+        expect(fringed(window(cut, FRAME_W, 0, 20, FRAME_W, 6)) > 0).to_equal(true)
+        expect(mismatches(cut, expected)).to_equal(0)
+
+    it "keeps LCD coverage on the visible rows of a line crossing the top edge":
+        val full = paint(FRAME_W, FULL_H, 8, 20)
+        # Same line drawn 26 rows higher (top above row 0): surface row r is
+        # full row r + 26.
+        val cut = paint(FRAME_W, FULL_H - 26, 8, -6)
+        val expected = window(full, FRAME_W, 0, 26, FRAME_W, FULL_H - 26)
+        expect(mismatches(cut, expected)).to_equal(0)
+
+    it "keeps LCD coverage on the visible columns of a line crossing the right edge":
+        val full = paint(FRAME_W, FULL_H, 8, 20)
+        val cut = paint(97, FULL_H, 8, 20)
+        val expected = window(full, FRAME_W, 0, 0, 97, FULL_H)
+        expect(mismatches(cut, expected)).to_equal(0)

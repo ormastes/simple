@@ -1,0 +1,153 @@
+# Reproducer spec for block_enum_use_before_declaration_half_hoisted_2026-12-05.
+#
+# Verifies that referencing a block-local enum's variant, static method,
+# mangled static, or a nested fn calling it before the `enum` declaration
+# statement executes fails with the TDZ uninitialized error rather than
+# half-hoisting or leaking to a module-level enum, while succeeding after the
+# declaration runs.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_exists}
+
+fn _runner_bin() -> text:
+    for env_name in ["SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_SPEC_COMPILER"]:
+        val v = shell("printenv {env_name} 2>/dev/null || true").stdout.trim()
+        if v != "" and file_exists(v):
+            return v
+    for rel in ["bin/local/simple", "bin/simple", "src/compiler_rust/target/bootstrap/simple"]:
+        if file_exists(rel):
+            return rel
+    shell("command -v simple 2>/dev/null || true").stdout.trim()
+
+fn _run_interp(runner: text, body: text) -> (i64, text):
+    val cmd = (
+        "d=$(mktemp -d) && cat > $d/case.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
+        "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=interpret '" + runner + "' run $d/case.spl 2>&1; rc=$?; rm -rf $d; exit $rc"
+    )
+    val res = shell(cmd)
+    (res.exit_code, res.stdout + res.stderr)
+
+describe "block enum TDZ use-before-declaration reproducer":
+    it "fails with TDZ error on variant, static, mangled static, and nested fn before declaration":
+        val runner = _runner_bin()
+        expect(runner != "").to_equal(true)
+
+        val early_variant = r"""enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    val v = Opt.Yes
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    0
+
+fn main():
+    print local()
+"""
+        val early_static = r"""enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    val v = Opt.c()
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    0
+
+fn main():
+    print local()
+"""
+        val early_mangled = r"""enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    val v = Opt__c()
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    0
+
+fn main():
+    print local()
+"""
+        val early_nested_fn = r"""enum Opt:
+    Yes
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    fn before() -> i64:
+        Opt.c()
+    val bad = before()
+    enum Opt:
+        Yes
+        static fn c() -> i64:
+            1
+    bad
+
+fn main():
+    print local()
+"""
+        for snippet in [early_variant, early_static, early_mangled, early_nested_fn]:
+            val (rc, out) = _run_interp(runner, snippet)
+            expect(rc != 0).to_equal(true)
+            expect(out).to_contain("block-local enum `Opt` used before its declaration")
+
+    it "succeeds once the block-local enum declaration statement executes":
+        val runner = _runner_bin()
+        expect(runner != "").to_equal(true)
+
+        val after_decl = r"""enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    match Opt.c():
+        case Opt.Local: 42
+        case _: 0
+
+fn nested_after() -> i64:
+    fn before() -> Opt:
+        Opt.Local
+    enum Opt:
+        Yes
+        Local
+        static fn c() -> i64:
+            1
+    match before():
+        case Opt.Local: 7
+        case _: 0
+
+fn main():
+    print "OK:{local()}:{nested_after()}"
+"""
+        val (rc, out) = _run_interp(runner, after_decl)
+        expect(rc).to_equal(0)
+        expect(out).to_contain("OK:42:7")

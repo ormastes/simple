@@ -1,0 +1,906 @@
+# Deck Format Parser
+#
+# Text format for presentation decks targeting the Slides surface.
+# Format: slides separated by `---`, each slide has a title line
+# followed by body lines. Blank lines are skipped.
+#
+# Body lines may be nested bullets: a line whose content starts with `- ` is a
+# bullet; its level comes from leading indentation (0 spaces = level 0,
+# 2 spaces = level 1, 4 spaces = level 2; deeper indents clamp to level 2).
+# Bullet levels are stored in the element id (`bullet<level>_<n>`); plain body
+# lines keep the `body<n>` ids.
+#
+# A body line whose whole content is `![alt](path)` is an image element
+# (id `image<n>`, kind ImageEl) — the same whole-line markdown-image
+# convention the Word lane uses in odf_ooxml.spl. Image elements occupy the
+# ordinary body slot geometry and serialize back to the exact `![alt](path)`
+# line.
+#
+# A run of markdown table lines (`| a | b |` rows where the SECOND line is a
+# `|---|---|` separator — the Word lane's detection, see word/table_ops.spl)
+# is a table element (id `table<n>`, kind TableEl). The whole run consumes
+# ONE body slot; rows are stored canonically (cells trimmed, single-space
+# padding, `---` separator) as newline-joined text — a scalar payload, so no
+# nested arrays cross call boundaries (interpreter array-param bug). Like
+# body lines, spacing inside table lines normalizes to the canonical form.
+#
+# Three optional directive lines may appear anywhere within a slide section:
+#   @layout: title-only|title-body|section
+#   @notes: <speaker notes text>
+#   @transition: fade|wipe|push
+# plus any number of geometry directives for elements moved or resized off
+# their default slot (slot = index of the element parse_deck rebuilds):
+#   @geom: <slot> <x> <y> <width> <height>
+# A missing `@geom:` line means the slot's default geometry, so older files
+# load unchanged.
+# Notes that a plain `@notes:` line cannot carry exactly (a line break, a CR,
+# or leading/trailing whitespace) are written as
+#   @notes-text: "<escaped>"
+# with `\\`, `\n`, `\r`, `\t` escapes; the value is everything between the
+# first and the last `"`. A slide with no title/body content line is written
+# with an `@slide:` marker line so it is kept on reload (a section with no
+# content and no marker — e.g. a stray trailing `---` — is still skipped).
+# On-slide element builds (the animation pane order) are one line per step:
+#   @build: <target_id> <effect> <category> <trigger> <duration_ms> <delay_ms>
+# in sequence order. A deck without `@build:` lines loads with no builds.
+# Text fields are escaped (`_encode_build_field`: `%-` empty, `%25 %20 %09
+# %0A %0D`), so any field round-trips; malformed lines are listed by
+# `deck_build_problems`.
+# A slide's transition duration and CSS easing are one optional line, written
+# only when not the default (0 ms, linear):
+#   @transition-timing: <duration_ms> <easing>
+# where <easing> is the rest of the line (`ease-in`, `cubic-bezier(0.1, 0.7, 1, 0.1)`,
+# ...), validated by `transition_timing_new`. A deck without it loads with the
+# default; a malformed line loads as the default and is listed by
+# `deck_transition_problems`.
+# Directive lines are not treated as title/body content. An empty transition
+# (the directive line absent) means "no transition"; an absent or `title-body`
+# layout tag means the default title+body arrangement.
+
+use app.office.slides.slide.{Slide, SlideElement, SlideLayout, blank_slide, add_text_box, add_slide_element, SlideElementKind}
+use app.office.slides.anim_sequence.{AnimSequence, AnimStep, anim_step_new}
+use app.office.slides.transitions.{TransitionTiming, transition_timing_new, transition_timing_default, transition_timing_is_default}
+
+val _NOTES_PREFIX = "@notes:"
+val _TRANSITION_PREFIX = "@transition:"
+val _LAYOUT_PREFIX = "@layout:"
+val _GEOM_PREFIX = "@geom:"
+val _NOTES_TEXT_PREFIX = "@notes-text:"
+val _SLIDE_MARKER = "@slide:"
+val _BUILD_PREFIX = "@build:"
+val _TRANSITION_TIMING_PREFIX = "@transition-timing:"
+
+# =========================================================================
+# Bullet helpers (shared with pptx export and html render)
+# =========================================================================
+
+fn bullet_id_level(id: text) -> i32:
+    """Bullet level (0..2) encoded in a `bullet<level>_<n>` element id."""
+    val c = id.slice(6, 7)
+    if c == "1":
+        return 1
+    if c == "2":
+        return 2
+    0
+
+fn _bullet_indent(level: i32) -> text:
+    if level == 1:
+        return "  "
+    if level == 2:
+        return "    "
+    ""
+
+fn _leading_spaces(line: text) -> i32:
+    var n = 0
+    while n < line.len() and line.slice(n, n + 1) == " ":
+        n = n + 1
+    n
+
+struct DeckImage:
+    """Result of matching a body line against the whole-line `![alt](path)`
+    image convention (mirrors odf_ooxml.spl's `_parse_md_image`)."""
+    is_image: bool
+    alt: text
+    src: text
+
+fn _find_sub(s: text, needle: text) -> i32:
+    """Index of the first occurrence of `needle` in `s`, or -1."""
+    var i = 0
+    while i + needle.byte_len() <= s.byte_len():
+        if s.slice(i, i + needle.byte_len()) == needle:
+            return i
+        i = i + 1
+    -1
+
+fn parse_image_line(line: text) -> DeckImage:
+    """Match a body line against `![alt](path)`. Whole-line matches only;
+    paths containing `"`, `<`, or `>` are rejected (not a valid local path,
+    and unsafe to re-emit into XML/HTML attributes)."""
+    val t = line.trim()
+    if not t.starts_with("!["):
+        return DeckImage(is_image: false, alt: "", src: "")
+    val close_bracket = _find_sub(t, "](")
+    if close_bracket < 0 or not t.ends_with(")"):
+        return DeckImage(is_image: false, alt: "", src: "")
+    val alt = t.slice(2, close_bracket)
+    val src = t.slice(close_bracket + 2, t.byte_len() - 1)
+    if src.contains("\"") or src.contains("<") or src.contains(">"):
+        return DeckImage(is_image: false, alt: "", src: "")
+    DeckImage(is_image: true, alt: alt, src: src)
+
+# =========================================================================
+# Table helpers (shared with pptx export and html render)
+# =========================================================================
+
+fn is_table_row_line(line: text) -> bool:
+    """True when a line looks like a markdown table row (starts and ends
+    with `|`) — the Word lane's detection (word/table_ops.spl)."""
+    val t = line.trim()
+    if t.len() < 2:
+        return false
+    t.starts_with("|") and t.ends_with("|")
+
+fn is_table_separator_line(line: text) -> bool:
+    """True for a table separator row (`|---|---|`-style: only pipes,
+    dashes, colons, and spaces) — mirrors word/table_ops.spl."""
+    val t = line.trim()
+    if not is_table_row_line(t):
+        return false
+    var i = 0
+    var dashes = 0
+    # Separators allow only ASCII pipe, dash, colon and space.
+    while i < t.byte_len():
+        val ch = t.byte_at(i)
+        if ch != 124 and ch != 45 and ch != 58 and ch != 32:
+            return false
+        if ch == 45:
+            dashes = dashes + 1
+        i = i + 1
+    dashes > 0
+
+fn table_row_cells(line: text) -> [text]:
+    """Cells of a markdown table row, trimmed. [] for a non-row line."""
+    var cells: [text] = []
+    val t = line.trim()
+    if not is_table_row_line(t):
+        return cells
+    val inner = t.slice(1, t.byte_len() - 1)
+    val parts = inner.split("|")
+    for part in parts:
+        cells.push(part.trim())
+    cells
+
+fn _canon_table_row(line: text) -> text:
+    """Canonical form of a table row: `| a | b |` (cells trimmed,
+    single-space padding)."""
+    var out = "|"
+    val cells = table_row_cells(line)
+    for cell in cells:
+        out = "{out} {cell} |"
+    out
+
+fn _table_separator_row(ncols: i32) -> text:
+    """Canonical separator row for `ncols` columns: `| --- | --- |`."""
+    var out = "|"
+    var i = 0
+    while i < ncols:
+        out = "{out} --- |"
+        i = i + 1
+    out
+
+fn _table_ncols(line: text) -> i32:
+    """Number of cells in a table row line."""
+    var n = 0
+    val cells = table_row_cells(line)
+    for c in cells:
+        n = n + 1
+    n
+
+fn deck_layout_tag(layout: SlideLayout) -> text:
+    """Deck directive tag for a slide layout. Empty for the default
+    title-body arrangement (Blank and any non-deck layout)."""
+    match layout:
+        SlideLayout.TitleSlide:
+            return "title-only"
+        SlideLayout.SectionHeader:
+            return "section"
+        _:
+            return ""
+
+fn _layout_from_tag(tag: text) -> SlideLayout:
+    """Map an `@layout:` value to a slide layout. `title-body`, empty, and
+    unknown values all mean the default arrangement."""
+    if tag == "title-only":
+        return SlideLayout.TitleSlide
+    if tag == "section":
+        return SlideLayout.SectionHeader
+    SlideLayout.Blank
+
+# =========================================================================
+# Parsing
+# =========================================================================
+
+fn _split_slide_sections(content: text) -> [text]:
+    """Split deck text into slide sections on lines whose trimmed content is
+    exactly `---` (never splitting inside markdown table separator rows like
+    `| --- | --- |`)."""
+    var sections: [text] = []
+    var current = ""
+    var first_line = true
+    for line in content.split("\n"):
+        if line.trim() == "---":
+            sections.push(current)
+            current = ""
+            first_line = true
+        else:
+            if first_line:
+                current = line
+                first_line = false
+            else:
+                current = "{current}\n{line}"
+    sections.push(current)
+    sections
+
+fn parse_deck(content: text) -> [Slide]:
+    """Parse deck text format into a list of Slides.
+
+    Format:
+    - Slides separated by lines containing only `---`
+    - Within a slide: first non-blank line is title (id "title", x=60 y=60 w=840 h=120)
+    - Following non-blank lines are body boxes (id "body1", "body2", ... x=60, y=220+90*(n-1), w=840, h=80)
+    - Body lines starting with `- ` are bullets; leading spaces / 2 = level
+      (max level 2), stored as id "bullet<level>_<n>"
+    - Body lines wholly of the form `![alt](path)` become image elements
+      (id "image<n>", kind ImageEl) in the same body slot geometry
+    - A `| a | b |` row followed by a `|---|---|` separator starts a table;
+      the run of table lines becomes ONE table element (id "table<n>",
+      kind TableEl) in a single body slot, rows stored canonically
+    - Blank lines skipped within slides
+    - Empty slides skipped, unless the section carries an `@slide:` marker
+      (then an element-less slide is kept)
+    - `@notes-text: "<escaped>"` sets notes exactly (multi-line, untrimmed)
+
+    Returns list of slides with auto-generated ids "slide1", "slide2", etc.
+    """
+    var slides: [Slide] = []
+    val slide_sections = _split_slide_sections(content)
+    var slide_num = 1
+
+    for section in slide_sections:
+        val all_lines = _extract_slide_lines(section)
+        val notes = _extract_notes(all_lines)
+        val transition = _extract_directive(all_lines, _TRANSITION_PREFIX)
+        val layout_tag = _extract_directive(all_lines, _LAYOUT_PREFIX)
+        val slide_lines = _strip_directives(all_lines)
+        if slide_lines.len() > 0 or _has_slide_marker(all_lines):
+            val slide_id = "slide{slide_num}"
+            var s = blank_slide(slide_id)
+
+            # Add title (first non-blank line)
+            if slide_lines.len() > 0:
+                val title_line = slide_lines[0]
+                s = add_text_box(s, "title", title_line.trim(), 60, 60, 840, 120)
+
+            # Add body boxes (remaining lines)
+            var body_idx = 1
+            var line_idx = 1
+            while line_idx < slide_lines.len():
+                val y = 220 + 90 * (body_idx - 1)
+                val raw = slide_lines[line_idx]
+                val trimmed = raw.trim()
+                # Table detection: a `| a | b |` row whose NEXT line is a
+                # `|---|---|` separator starts a table; the whole run of
+                # consecutive table lines becomes ONE TableEl in this body
+                # slot, stored as canonical newline-joined rows.
+                var table_start = false
+                if is_table_row_line(trimmed) and line_idx + 1 < slide_lines.len():
+                    val next_line = slide_lines[line_idx + 1]
+                    if is_table_separator_line(next_line):
+                        table_start = true
+                val img = parse_image_line(trimmed)
+                if table_start:
+                    val ncols = _table_ncols(trimmed)
+                    val header_row = _canon_table_row(trimmed)
+                    val sep_row = _table_separator_row(ncols)
+                    var rows_text = "{header_row}\n{sep_row}"
+                    var j = line_idx + 2
+                    var more_rows = true
+                    while more_rows and j < slide_lines.len():
+                        val data_line = slide_lines[j]
+                        if is_table_row_line(data_line):
+                            val data_row = _canon_table_row(data_line)
+                            rows_text = "{rows_text}\n{data_row}"
+                            j = j + 1
+                        else:
+                            more_rows = false
+                    val tel = SlideElement(
+                        id: "table{body_idx}",
+                        kind: SlideElementKind.TableEl(rows: rows_text),
+                        x: 60,
+                        y: y,
+                        width: 840,
+                        height: 80
+                    )
+                    s = add_slide_element(s, tel)
+                    line_idx = j - 1
+                elif img.is_image:
+                    val el = SlideElement(
+                        id: "image{body_idx}",
+                        kind: SlideElementKind.ImageEl(src: img.src, alt: img.alt),
+                        x: 60,
+                        y: y,
+                        width: 840,
+                        height: 80
+                    )
+                    s = add_slide_element(s, el)
+                elif trimmed.starts_with("- "):
+                    var level = _leading_spaces(raw) / 2
+                    if level > 2:
+                        level = 2
+                    val bullet_text = trimmed.slice(2, trimmed.byte_len())
+                    val bullet_id = "bullet{level}_{body_idx}"
+                    s = add_text_box(s, bullet_id, bullet_text.trim(), 60, y, 840, 80)
+                else:
+                    val body_id = "body{body_idx}"
+                    s = add_text_box(s, body_id, trimmed, 60, y, 840, 80)
+                body_idx = body_idx + 1
+                line_idx = line_idx + 1
+
+            s = Slide(
+                id: s.id,
+                layout: _layout_from_tag(layout_tag),
+                elements: _apply_geometry(s.elements, all_lines),
+                notes: notes,
+                background: s.background,
+                transition: transition,
+                builds: _extract_builds(all_lines),
+                transition_timing: _extract_transition_timing(all_lines)
+            )
+
+            slides.push(s)
+            slide_num = slide_num + 1
+
+    slides
+
+fn _rstrip(line: text) -> text:
+    """Strip trailing whitespace only, preserving leading bullet indentation."""
+    # Byte offsets throughout: `slice` is byte-indexed, so a code-point
+    # `len()` end would cut the last bytes of any non-ASCII line.
+    var end = line.byte_len()
+    while end > 0:
+        val b = line.byte_at(end - 1)
+        if b == 32 or b == 9 or b == 13:
+            end = end - 1
+        else:
+            break
+    line.slice(0, end)
+
+fn _extract_slide_lines(section: text) -> [text]:
+    """Extract non-blank lines from a slide section. Leading spaces are
+    preserved (they carry bullet nesting levels); trailing whitespace is
+    stripped."""
+    var lines: [text] = []
+    val raw_lines = section.split("\n")
+    for line in raw_lines:
+        val trimmed = line.trim()
+        if trimmed != "":
+            lines.push(_rstrip(line))
+    lines
+
+fn _extract_directive(lines: [text], prefix: text) -> text:
+    """Return the value of the first line starting with `prefix`, trimmed.
+    Returns "" if no such directive line is present."""
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(prefix):
+            return t.slice(prefix.byte_len(), t.byte_len()).trim()
+    ""
+
+fn _strip_directives(lines: [text]) -> [text]:
+    """Remove `@layout:` / `@notes:` / `@notes-text:` / `@transition:` /
+    `@geom:` / `@slide:` / `@build:` directive lines, leaving title/body
+    content lines."""
+    var out: [text] = []
+    for line in lines:
+        val t = line.trim()
+        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_NOTES_TEXT_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX) or t.starts_with(_SLIDE_MARKER) or t.starts_with(_BUILD_PREFIX) or t.starts_with(_TRANSITION_TIMING_PREFIX)):
+            out.push(line)
+    out
+
+fn _parse_transition_timing_line(t: text) -> TransitionTiming?:
+    """One trimmed `@transition-timing: <ms> <easing>` line -> timing; None
+    when the duration is not a non-negative integer (at most 9 digits) or the
+    easing is missing / not admitted by `transition_timing_new`."""
+    val rest = t.slice(_TRANSITION_TIMING_PREFIX.byte_len(), t.byte_len()).trim()
+    val n = rest.byte_len()
+    var sp = 0
+    while sp < n and rest.byte_at(sp) != 32:
+        sp = sp + 1
+    val ms_tok = rest.slice(0, sp)
+    if ms_tok.byte_len() > 9 or not _is_int_token(ms_tok) or sp >= n:
+        return None
+    match transition_timing_new(ms_tok.to_i32(), rest.slice(sp, n).trim()):
+        Ok(timing):
+            Some(timing)
+        Err(_):
+            None
+
+fn _extract_transition_timing(lines: [text]) -> TransitionTiming:
+    """The first valid `@transition-timing:` line of a slide section, else
+    the default (0 ms, linear)."""
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(_TRANSITION_TIMING_PREFIX):
+            if val timing = _parse_transition_timing_line(t):
+                return timing
+    transition_timing_default()
+
+fn deck_transition_problems(content: text) -> [text]:
+    """One `line <n>: malformed @transition-timing: line: <text>` entry
+    (1-based line of `content`) per timing line parse_deck cannot load, so
+    a refused duration/easing is never dropped silently; and one
+    `line <n>: duplicate @transition-timing: line ignored: <text>` per valid
+    line after the first valid one of the same slide section (parse_deck
+    keeps the first, so a re-save would drop the later ones)."""
+    var out: [text] = []
+    var n = 1
+    var have_valid = false
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t == "---":
+            have_valid = false
+        elif t.starts_with(_TRANSITION_TIMING_PREFIX):
+            if _parse_transition_timing_line(t).is_none():
+                out.push("line {n}: malformed @transition-timing: line: {t}")
+            elif have_valid:
+                out.push("line {n}: duplicate @transition-timing: line ignored: {t}")
+            else:
+                have_valid = true
+        n = n + 1
+    out
+
+fn _extract_builds(lines: [text]) -> AnimSequence:
+    """Build steps from `@build: <target> <effect> <category> <trigger> <dur> <delay>`
+    lines, in file order. A malformed line yields no step here; it is
+    reported by `deck_build_problems`."""
+    var steps: [AnimStep] = []
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(_BUILD_PREFIX):
+            if val step = _parse_build_line(t):
+                steps.push(step)
+    AnimSequence(steps: steps)
+
+fn _parse_build_line(t: text) -> AnimStep?:
+    """One trimmed `@build:` line -> step; None when it does not have six
+    tokens, integer timings, and validly encoded text fields."""
+    var toks: [text] = []
+    for part in t.slice(_BUILD_PREFIX.byte_len(), t.byte_len()).trim().split(" "):
+        if part != "":
+            toks.push(part)
+    if toks.len() != 6 or not _is_int_token(toks[4]) or not _is_int_token(toks[5]):
+        return None
+    var fields: [text] = []
+    var i = 0
+    while i < 4:
+        if val f = _decode_build_field(toks[i]):
+            fields.push(f)
+        else:
+            return None
+        i = i + 1
+    Some(anim_step_new(fields[0], fields[1], fields[2], fields[3], toks[4].to_i32(), toks[5].to_i32()))
+
+fn deck_build_problems(content: text) -> [text]:
+    """One `line <n>: malformed @build: line: <text>` entry (1-based line of
+    `content`) per `@build:` line parse_deck cannot turn into a step, so a
+    load never drops a build silently."""
+    var out: [text] = []
+    var n = 1
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t.starts_with(_BUILD_PREFIX):
+            if _parse_build_line(t).is_none():
+                out.push("line {n}: malformed @build: line: {t}")
+        n = n + 1
+    out
+
+# Build text fields are written as one space-free token: `%-` is the empty
+# field; `%`, space, tab, LF and CR are written `%25` `%20` `%09` `%0A` `%0D`.
+# Every other byte (non-ASCII included) is written as is.
+fn _encode_build_field(s: text) -> text:
+    if s == "":
+        return "%-"
+    val n = s.byte_len()
+    var out = ""
+    var run = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        var esc = ""
+        if b == 37:
+            esc = "%25"
+        elif b == 32:
+            esc = "%20"
+        elif b == 9:
+            esc = "%09"
+        elif b == 10:
+            esc = "%0A"
+        elif b == 13:
+            esc = "%0D"
+        if esc != "":
+            out = "{out}{s.slice(run, i)}{esc}"
+            run = i + 1
+        i = i + 1
+    "{out}{s.slice(run, n)}"
+
+fn _decode_build_field(tok: text) -> text?:
+    """Inverse of `_encode_build_field`; None on an unknown `%` escape."""
+    if tok == "%-":
+        return Some("")
+    val n = tok.byte_len()
+    var out = ""
+    var run = 0
+    var i = 0
+    while i < n:
+        if tok.byte_at(i) == 37:
+            if i + 3 > n:
+                return None
+            val code = tok.slice(i + 1, i + 3)
+            var ch = ""
+            if code == "25":
+                ch = "%"
+            elif code == "20":
+                ch = " "
+            elif code == "09":
+                ch = "\t"
+            elif code == "0A":
+                ch = "\n"
+            elif code == "0D":
+                ch = "\r"
+            else:
+                return None
+            out = "{out}{tok.slice(run, i)}{ch}"
+            i = i + 3
+            run = i
+        else:
+            i = i + 1
+    Some("{out}{tok.slice(run, n)}")
+
+fn _has_slide_marker(lines: [text]) -> bool:
+    for line in lines:
+        if line.trim().starts_with(_SLIDE_MARKER):
+            return true
+    false
+
+fn _extract_notes(lines: [text]) -> text:
+    """Exact notes from the first `@notes-text:` line when present, else the
+    (trimmed) value of the first plain `@notes:` line."""
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(_NOTES_TEXT_PREFIX):
+            return _unescape_notes(t.slice(_NOTES_TEXT_PREFIX.byte_len(), t.byte_len()))
+    _extract_directive(lines, _NOTES_PREFIX)
+
+fn _notes_need_escape(notes: text) -> bool:
+    """Whether a plain `@notes:` line would change `notes` on reload."""
+    notes != notes.trim() or notes.contains("\n") or notes.contains("\r")
+
+fn _escape_notes(notes: text) -> text:
+    """`"`-wrapped notes with `\\`, `\n`, `\r`, `\t` escaped (byte scan; the
+    escaped bytes are ASCII, so UTF-8 sequences are copied untouched)."""
+    var out = ""
+    val n = notes.byte_len()
+    var run = 0
+    var i = 0
+    while i < n:
+        val b = notes.byte_at(i)
+        var esc = ""
+        if b == 92:
+            esc = "\\\\"
+        elif b == 10:
+            esc = "\\n"
+        elif b == 13:
+            esc = "\\r"
+        elif b == 9:
+            esc = "\\t"
+        if esc != "":
+            out = "{out}{notes.slice(run, i)}{esc}"
+            run = i + 1
+        i = i + 1
+    "\"{out}{notes.slice(run, n)}\""
+
+fn _unescape_notes(value: text) -> text:
+    """Inverse of `_escape_notes`: the text between the first and last `"`,
+    with `\\`, `\n`, `\r`, `\t` decoded (an unknown escape keeps its char)."""
+    val n = value.byte_len()
+    var first = -1
+    var last = -1
+    var k = 0
+    while k < n:
+        if value.byte_at(k) == 34:
+            if first < 0:
+                first = k
+            last = k
+        k = k + 1
+    if first < 0 or last <= first:
+        return value.trim()
+    var out = ""
+    var run = first + 1
+    var i = first + 1
+    while i < last:
+        if value.byte_at(i) == 92 and i + 1 < last:
+            val c = value.byte_at(i + 1)
+            var dec = value.slice(i + 1, i + 2)
+            if c == 110:
+                dec = "\n"
+            elif c == 114:
+                dec = "\r"
+            elif c == 116:
+                dec = "\t"
+            out = "{out}{value.slice(run, i)}{dec}"
+            i = i + 2
+            run = i
+        else:
+            i = i + 1
+    "{out}{value.slice(run, last)}"
+
+fn _apply_geometry(elements: [SlideElement], lines: [text]) -> [SlideElement]:
+    """Override slot geometry from `@geom: <slot> <x> <y> <w> <h>` lines.
+    Malformed lines and out-of-range slots are ignored (default geometry)."""
+    var out: [SlideElement] = []
+    for e in elements:
+        out.push(e)
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(_GEOM_PREFIX):
+            var nums: [text] = []
+            for part in t.slice(_GEOM_PREFIX.byte_len(), t.byte_len()).trim().split(" "):
+                if part != "":
+                    nums.push(part)
+            var numeric = nums.len() == 5
+            for tok in nums:
+                if not _is_int_token(tok):
+                    numeric = false
+            if numeric:
+                val slot = nums[0].to_i32()
+                if slot >= 0 and slot < out.len():
+                    val e = out[slot]
+                    out[slot] = SlideElement(
+                        id: e.id,
+                        kind: e.kind,
+                        x: nums[1].to_i32(),
+                        y: nums[2].to_i32(),
+                        width: nums[3].to_i32(),
+                        height: nums[4].to_i32()
+                    )
+    out
+
+fn _is_int_token(tok: text) -> bool:
+    """An optional `-` followed by one or more ASCII digits."""
+    val n = tok.byte_len()
+    var i = 0
+    if n > 0 and tok.byte_at(0) == 45:
+        i = 1
+    if i >= n:
+        return false
+    while i < n:
+        val b = tok.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn _same_payload(a: SlideElement, b: SlideElement) -> bool:
+    """Whether a reparsed element `b` is element `a` reproduced (same kind
+    and content), so `a`'s geometry can be keyed to `b`'s slot."""
+    match a.kind:
+        SlideElementKind.TextBox(content: ca):
+            match b.kind:
+                SlideElementKind.TextBox(content: cb): return ca == cb
+                _: return false
+        SlideElementKind.ImageEl(src: sa, alt: aa):
+            match b.kind:
+                SlideElementKind.ImageEl(src: sb, alt: ab): return sa == sb and aa == ab
+                _: return false
+        SlideElementKind.TableEl(rows: ra):
+            match b.kind:
+                SlideElementKind.TableEl(rows: rb): return ra == rb
+                _: return false
+        _: return false
+
+fn _emitted_elements(slide: Slide) -> [SlideElement]:
+    """Elements `_slide_content_lines` writes, in written order: the title
+    (when its text is non-empty), then body/bullet/image/table elements."""
+    var title: [SlideElement] = []
+    var bodies: [SlideElement] = []
+    for e in slide.elements:
+        match e.kind:
+            SlideElementKind.TextBox(content: content):
+                if e.id == "title":
+                    if content != "":
+                        title = [e]
+                elif e.id.starts_with("bullet") or e.id.starts_with("body"):
+                    bodies.push(e)
+            SlideElementKind.ImageEl(src: src, alt: alt):
+                bodies.push(e)
+            SlideElementKind.TableEl(rows: rows):
+                bodies.push(e)
+            _:
+                pass_do_nothing("shape / free text box: not written")
+    var out: [SlideElement] = []
+    for t in title:
+        out.push(t)
+    for b in bodies:
+        out.push(b)
+    out
+
+fn _element_lines(e: SlideElement) -> [text]:
+    """The deck lines one emitted element is written as."""
+    match e.kind:
+        SlideElementKind.TextBox(content: content):
+            if e.id.starts_with("bullet"):
+                return ["{_bullet_indent(bullet_id_level(e.id))}- {content}"]
+            return [content]
+        SlideElementKind.ImageEl(src: src, alt: alt):
+            return ["![{alt}]({src})"]
+        SlideElementKind.TableEl(rows: rows):
+            return rows.split("\n")
+        _:
+            return []
+
+fn _reparsed_elements(content_lines: [text]) -> [SlideElement]:
+    """What parse_deck rebuilds from one slide's content lines (no @geom)."""
+    val back = parse_deck(content_lines.join("\n"))
+    if back.len() == 0:
+        return []
+    back[0].elements
+
+fn _geometry_slots(emitted: [SlideElement], reparsed: [SlideElement]) -> [i32]:
+    """For each emitted element, the index of the reparsed element that
+    reproduces it, or -1. An element's slot is where the parser's rebuilt
+    order puts it: the number of elements parse_deck rebuilds from the lines
+    written BEFORE it. It is reproduced only when its own lines add exactly
+    one element there with the same payload (an empty or multi-line box adds
+    0 or several, and is -1 without shifting later slots). If the prefix
+    counts do not add up to the full reparse (a later line changed how an
+    earlier one parses), every slot is -1."""
+    var slots: [i32] = []
+    var prefix: [text] = []
+    var before = 0
+    for e in emitted:
+        for line in _element_lines(e):
+            prefix.push(line)
+        val after = _reparsed_elements(prefix).len()
+        if after == before + 1 and before < reparsed.len() and _same_payload(e, reparsed[before]):
+            slots.push(before)
+        else:
+            slots.push(-1)
+        before = after
+    if before != reparsed.len():
+        var none: [i32] = []
+        for s in slots:
+            none.push(-1)
+        return none
+    slots
+
+# reason: bool predicate reporting whether slide geometry round-trips in deck format
+@allow(primitive_api)
+pub fn deck_geometry_lossless(slide: Slide) -> bool:
+    """True when every title/body/bullet/image/table element of `slide` is
+    reproduced as its own element on reload, so `@geom:` lines can key all
+    their geometry. False for an empty title box, or an empty / multi-line
+    body box (blank lines are skipped and each line is its own box), and for
+    a slide with no title element whose first body would be promoted to the
+    title on reload."""
+    for e in slide.elements:
+        if e.id == "title":
+            match e.kind:
+                SlideElementKind.TextBox(content: content):
+                    if content == "":
+                        return false
+                _: pass_do_nothing("non-text title handled below")
+    val emitted = _emitted_elements(slide)
+    if emitted.len() > 0 and emitted[0].id != "title":
+        return false
+    val slots = _geometry_slots(emitted, _reparsed_elements(_slide_content_lines(slide)))
+    for s in slots:
+        if s < 0:
+            return false
+    true
+
+# =========================================================================
+# Serialization
+# =========================================================================
+
+fn deck_to_text(slides: [Slide]) -> text:
+    """Serialize slides back to deck text format.
+
+    Returns text with one title line, followed by body lines per slide,
+    with slides separated by blank lines and `---`. Bullet elements are
+    re-indented (2 spaces per level) with a `- ` marker; image elements emit
+    their `![alt](path)` line; table elements emit their canonical markdown
+    rows (one line each); non-default layouts emit an `@layout:` directive
+    line before `@notes:`/`@transition:`.
+    """
+    var out = ""
+    var first_slide = true
+
+    for slide in slides:
+        if not first_slide:
+            out = "{out}\n---\n"
+
+        # Extract title and body lines
+        val lines = _slide_to_lines(slide)
+        var first_line = true
+        for line in lines:
+            if first_line:
+                out = if out == "": line else: "{out}{line}"
+                first_line = false
+            else:
+                out = "{out}\n{line}"
+
+        first_slide = false
+
+    out
+
+fn _slide_to_lines(slide: Slide) -> [text]:
+    """Content lines, then one `@geom:` line per element that sits off the
+    geometry the parser rebuilds for it. Slots are the reparsed element
+    indices (`_geometry_slots`), so they match what parse_deck reconstructs;
+    elements the text cannot reproduce get no line (reported as the
+    `element_geometry` dropped feature by the save path)."""
+    var lines = _slide_content_lines(slide)
+    val emitted = _emitted_elements(slide)
+    val reparsed = _reparsed_elements(lines)
+    val slots = _geometry_slots(emitted, reparsed)
+    var i = 0
+    while i < emitted.len():
+        val slot = slots[i]
+        if slot >= 0:
+            val e = emitted[i]
+            val d = reparsed[slot]
+            if e.x != d.x or e.y != d.y or e.width != d.width or e.height != d.height:
+                lines.push("{_GEOM_PREFIX} {slot} {e.x} {e.y} {e.width} {e.height}")
+        i = i + 1
+    lines
+
+fn _slide_content_lines(slide: Slide) -> [text]:
+    """Extract text lines from a slide in order (title first, then bodies),
+    then the layout / notes / transition directive lines."""
+    var lines: [text] = []
+    var has_content = false
+    for e in _emitted_elements(slide):
+        for line in _element_lines(e):
+            lines.push(line)
+            if line.trim() != "":
+                has_content = true
+
+    # A slide with no content line would vanish on reload: mark it.
+    if not has_content:
+        lines.push(_SLIDE_MARKER)
+
+    # Directive lines (layout / notes / transition) come last
+    val layout_tag = deck_layout_tag(slide.layout)
+    if layout_tag != "":
+        lines.push("{_LAYOUT_PREFIX} {layout_tag}")
+    if slide.notes != "":
+        if _notes_need_escape(slide.notes):
+            lines.push("{_NOTES_TEXT_PREFIX} {_escape_notes(slide.notes)}")
+        else:
+            lines.push("{_NOTES_PREFIX} {slide.notes}")
+    if slide.transition != "":
+        lines.push("{_TRANSITION_PREFIX} {slide.transition}")
+    val tt = slide.transition_timing
+    if not transition_timing_is_default(tt):
+        # Defence in depth: a timing built without `transition_timing_new`
+        # may carry a line break. Its easing is then written %-escaped as one
+        # token, so it cannot inject deck structure; the line is refused on
+        # load and listed by `deck_transition_problems`, never lost silently.
+        var easing = tt.easing
+        if transition_timing_new(tt.duration_ms, tt.easing).is_err():
+            easing = _encode_build_field(tt.easing)
+        lines.push("{_TRANSITION_TIMING_PREFIX} {tt.duration_ms} {easing}")
+    for b in slide.builds.steps:
+        lines.push("{_BUILD_PREFIX} {_encode_build_field(b.target_id)} {_encode_build_field(b.effect)} {_encode_build_field(b.category)} {_encode_build_field(b.trigger)} {b.duration_ms} {b.delay_ms}")
+
+    lines

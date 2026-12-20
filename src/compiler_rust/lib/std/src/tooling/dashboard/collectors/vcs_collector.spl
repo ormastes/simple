@@ -1,0 +1,141 @@
+# VCS (Jujutsu) Collector
+#
+# Collects version control state from Jujutsu repository including
+# current bookmark, commit info, and working copy status.
+
+use core.time.{now_iso8601}
+use tooling.dashboard.types.{VcsState}
+
+# =========================================================================
+# VCS Collector
+# =========================================================================
+
+class VcsCollector:
+    repo_path: text
+
+    static fn new() -> VcsCollector:
+        return VcsCollector { repo_path: "." }
+
+    static fn with_path(path: text) -> VcsCollector:
+        return VcsCollector { repo_path: path }
+
+    # Collect VCS state; Err names the first failing jj/sh command
+    fn collect() -> Result<VcsState, text>:
+        val bookmark = match get_current_bookmark():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
+        val commit_id = match get_current_commit_id():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
+        val commit_message = match get_current_commit_message():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
+        val uncommitted = match count_uncommitted_files():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
+        val untracked = match count_untracked_files():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
+
+        return Ok(VcsState.new(
+            bookmark,
+            commit_id,
+            commit_message,
+            uncommitted,
+            untracked,
+            now_iso8601()
+        ))
+
+# =========================================================================
+# Jujutsu Command Wrappers
+# =========================================================================
+
+# Get current bookmark name
+fn get_current_bookmark() -> Result<text, text>:
+    # Execute: jj log -r @ --no-graph -T 'bookmarks'
+    return trimmed(execute_command("jj log -r @ --no-graph -T bookmarks"))
+
+# Get current commit ID
+fn get_current_commit_id() -> Result<text, text>:
+    # Execute: jj log -r @ --no-graph -T 'commit_id.short()'
+    return trimmed(execute_command("jj log -r @ --no-graph -T 'commit_id.short()'"))
+
+# Get current commit message
+fn get_current_commit_message() -> Result<text, text>:
+    # Execute: jj log -r @ --no-graph -T 'description.first_line()'
+    return trimmed(execute_command("jj log -r @ --no-graph -T 'description.first_line()'"))
+
+# Count uncommitted files
+fn count_uncommitted_files() -> Result<i32, text>:
+    # Execute: jj status --no-pager
+    return match execute_command("jj status --no-pager"):
+        Ok(output) -> Ok(count_lines_starting_with(output, "M "))
+        Err(e) -> Err(e)
+
+# Count untracked files
+fn count_untracked_files() -> Result<i32, text>:
+    # Execute: jj status --no-pager
+    return match execute_command("jj status --no-pager"):
+        Ok(output) -> Ok(count_lines_starting_with(output, "A "))
+        Err(e) -> Err(e)
+
+# =========================================================================
+# Helper Functions
+# =========================================================================
+
+fn trimmed(r: Result<text, text>) -> Result<text, text>:
+    return match r:
+        Ok(output) -> Ok(output.trim())
+        Err(e) -> Err(e)
+
+# Turn a finished process into Ok(stdout) or an explicit Err naming the
+# command, exit code and stderr. A missing sh/jj must never read as empty output.
+# @allow(primitive_api): exit code from rt_process_run tuple
+pub fn classify_process_result(cmd: text, out: text, err: text, code: i64) -> Result<text, text>:
+    if code != 0:
+        return Err("command failed (exit {code}): {cmd}: {err.trim()}")
+    return Ok(out)
+
+# Execute shell command and return its stdout, or Err on non-zero exit
+fn execute_command(cmd: text) -> Result<text, text>:
+    # Backed by the registered rt_process_run (env_process.rs), not the
+    # never-registered rt_execute_command.
+    @extern("runtime", "rt_process_run")
+    fn _rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+    val (out, err, code) = _rt_process_run("sh", ["-c", cmd])
+    return classify_process_result(cmd, out, err, code)
+
+# Clearly marked placeholder state for a dashboard that could not read the VCS
+pub fn vcs_unavailable_state(reason: text) -> VcsState:
+    return VcsState.new("(vcs unavailable)", "(vcs unavailable)", reason, 0, 0, now_iso8601())
+
+# Count lines starting with prefix
+fn count_lines_starting_with(content: text, prefix: text) -> i32:
+    var count = 0
+    val lines = content.split("\n")
+
+    for line in lines:
+        if line.trim().starts_with(prefix):
+            count = count + 1
+
+    return count
+
+# =========================================================================
+# Convenience Functions
+# =========================================================================
+
+# Collect VCS state from default location
+pub fn collect_vcs_state() -> Result<VcsState, text>:
+    val collector = VcsCollector.new()
+    return collector.collect()
+
+# Collect VCS state from custom path
+fn collect_vcs_state_from(path: text) -> Result<VcsState, text>:
+    val collector = VcsCollector.with_path(path)
+    return collector.collect()
+
+# =========================================================================
+# Exports
+# =========================================================================
+

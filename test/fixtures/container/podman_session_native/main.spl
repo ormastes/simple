@@ -1,0 +1,46 @@
+# Direct diagnostic of the existing grant-free local session provider.
+# Caller supplies a unique fixture identity and an exact already-local image ID.
+# No host mounts, external network, remote host, or signed dispatch is involved.
+use std.nogc_sync_mut.container_session.podman_session_v1.*
+use std.io_runtime.{get_args}
+
+fn local_only_runner(argv: [text], timeout_ms: i64) -> (text, text, i64):
+    # The fixture is explicitly offline. Keep all provider argv intact and
+    # add a no-pull engine option only to the local run.
+    if argv.len() >= 2 and argv[0] == "podman" and argv[1] == "run":
+        var local = [argv[0], argv[1], "--pull=never"]
+        for i in 2..argv.len(): local.push(argv[i])
+        return podman_session_host_runner_v1(local, timeout_ms)
+    podman_session_host_runner_v1(argv, timeout_ms)
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 4: return 90
+    val name = args[args.len() - 3]
+    val image = args[args.len() - 2]
+    val mode = args[args.len() - 1]
+    if not podman_session_token_valid_v1(name): return 91
+    if not image.starts_with("sha256:") or image.len() != 71: return 92
+    for i in 7..image.len():
+        if not "0123456789abcdef".contains(image.substring(i, i + 1)): return 93
+    val existing = podman_session_exists_v1(name, local_only_runner)
+    if existing.is_err() or existing.unwrap(): return 94
+    val command = if mode == "normal": ["/bin/busybox", "sleep", "8"] else: if mode == "timeout": ["/bin/busybox", "sleep", "30"] else: []
+    if command.len() == 0: return 95
+    val spec = PodmanSessionSpecV1(name: name, owner: name, image: image,
+        command: command, network: "none", timeout_seconds: 15, instance: name)
+    val argv = podman_session_run_argv_v1(spec)
+    if argv.is_err(): return 96
+    val ran = local_only_runner(argv.unwrap(), if mode == "normal": 20000 else: 3000)
+    # Cleanup is bound to the actual inspected container identity. Never
+    # force-remove a different container merely because it has the name.
+    val removed = podman_session_reap_instance_v1(name, name, local_only_runner)
+    if removed.is_err():
+        print "FAIL session cleanup " + removed.unwrap_err()
+        return 97
+    val after = podman_session_exists_v1(name, local_only_runner)
+    if after.is_err() or after.unwrap(): return 98
+    print "SESSION mode={mode} exit={ran.2} reaped=true"
+    if mode == "normal" and ran.2 != 0: return 1
+    if mode == "timeout" and ran.2 != -1: return 2
+    0

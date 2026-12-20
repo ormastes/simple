@@ -1,0 +1,66 @@
+#!/bin/sh
+# Exercise just the production source inventory, without compiler admission.
+set -eu
+cd "$(dirname "$0")/../../.."
+gate=scripts/check/check-mci-v2-compiler-admission.shs
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+. scripts/lib/host.shs
+sed -n '/^fail()/p; /^regular()/p; /^check_live_source_status()/,/^}/p; /^derive_live_source_manifest()/,/^}/p' "$gate" >"$tmp/helpers"
+. "$tmp/helpers"
+export REAL_GIT="$(command -v git)"
+mkdir "$tmp/bin"
+cat >"$tmp/bin/git" <<'SH'
+#!/bin/sh
+"$REAL_GIT" "$@" || exit $?
+case "$FAULT:$1" in
+    partial:ls-files|status:status) exit 9 ;;
+esac
+SH
+chmod +x "$tmp/bin/git"
+root="$tmp/input repo"
+mkdir -p "$root/src/app" "$root/src/lib" "$root/src/compiler"
+cd "$root"
+git init -q
+source_roots=src/compiler:src/app:src/lib
+printf 'fn fixture():\n' >'src/compiler/one file.spl'
+echo app >src/app/a.spl
+git add src
+PATH="$tmp/bin:$PATH"
+checks=0
+check() {
+  FAULT=$1 expected=$2
+  export FAULT
+  shift 2
+  rc=0
+  ( "$@" ) >"$tmp/log" 2>&1 || rc=$?
+  if [ "$rc" -ne "$expected" ]; then
+    echo "unexpected result for $FAULT ($rc)" >&2
+    cat "$tmp/log" >&2
+    exit 1
+  fi
+  checks=$((checks+1))
+}
+derive() {
+  derive_live_source_manifest "$tmp/files" "$tmp/manifest" || fail incomplete
+  echo "$source_count"
+}
+check empty-root 2 derive
+echo lib >src/lib/l.spl
+git add src
+git -c user.name=test -c user.email=test@example.com commit -qm fixture
+check clean 0 derive
+grep -Fxq 3 "$tmp/log"
+printf '%s\n' src/app/a.spl 'src/compiler/one file.spl' src/lib/l.spl >"$tmp/expected"
+cmp "$tmp/expected" "$tmp/files"
+grep -Eq '^src/compiler/one file\.spl=[0-9a-f]{64}$' "$tmp/manifest"
+check partial 2 derive
+check status 2 check_live_source_status
+check clean-status 0 check_live_source_status
+echo dirty >>src/app/a.spl
+check dirty 2 check_live_source_status
+check missing-hash 2 sh -c '. "$1"; host_sha256_file() { return 1; }; root=$PWD; source_roots=src/app; derive_live_source_manifest "$2/list" "$2/hash" || exit 2' probe "$tmp/helpers" "$tmp"
+rm -r src/lib
+check missing-root 2 derive
+echo "PASS $checks MCI source inventory controls"

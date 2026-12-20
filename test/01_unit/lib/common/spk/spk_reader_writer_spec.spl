@@ -1,0 +1,103 @@
+# @req REQ-SPK-002 REQ-SPK-003 REQ-SPK-004
+# @manual_section SPK1 reader/writer determinism, SSMF wire compatibility, and SIMD variants
+
+use std.spec.*
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.spk.format.{
+    default_spk_limits, SpkManifestSection, SpkSimdTier, SpkRuntimeVariant
+}
+use std.common.spk.writer.{
+    SpkBuildOptions, SpkResourceInput, spk_executable_options, spk_library_options, build_spk_bytes
+}
+use std.common.spk.reader.{
+    inspect_spk_bytes, read_spk_resource_bytes, read_spk_settlement_bytes,
+    spk_validate_host_variant, spk_select_embedded_runtime
+}
+use compiler.loader.settlement.ssmf_wire.{
+    SSMF_HEADER_SIZE, SSMF_FLAG_EXECUTABLE, default_ssmf_header_v1,
+    encode_ssmf_header_v1, decode_ssmf_header_v1
+}
+
+describe "SPK1 reader, writer, SSMF wire, and SIMD variant selection":
+    it "builds deterministic stubless and executable SPK1 containers and reads lazy resources":
+        val limits = default_spk_limits()
+        val ssmf_hdr = default_ssmf_header_v1(2, SSMF_FLAG_EXECUTABLE)
+        val settlement = encode_ssmf_header_v1(ssmf_hdr, [0xC3u8], [0x01u8, 0x02u8]).unwrap()
+        val decoded_ssmf = decode_ssmf_header_v1(settlement).unwrap()
+        expect(decoded_ssmf.code_size).to_equal(1)
+        expect(decoded_ssmf.data_size).to_equal(2)
+        expect((settlement.len() as i64) >= SSMF_HEADER_SIZE).to_equal(true)
+
+        val manifest = SpkManifestSection(
+            manifest_toml: "[package]\nname = \"@demo/app\"\nversion = \"1.0.0\"\n",
+            lock_toml: None,
+            target_triple: Some("aarch64-unknown-linux-gnu"),
+            simd_tier: SpkSimdTier.Aarch64Neon,
+            runtime_variants: [
+                SpkRuntimeVariant(
+                    target_triple: "aarch64-unknown-linux-gnu",
+                    simd_tier: SpkSimdTier.Scalar,
+                    resource_path: "rt/scalar.so"
+                ),
+                SpkRuntimeVariant(
+                    target_triple: "aarch64-unknown-linux-gnu",
+                    simd_tier: SpkSimdTier.Aarch64Neon,
+                    resource_path: "rt/neon.so"
+                )
+            ]
+        )
+        val res = [
+            SpkResourceInput(path: "rt/scalar.so", data: text_to_bytes_linear("scalar-rt")),
+            SpkResourceInput(path: "rt/neon.so", data: text_to_bytes_linear("neon-rt-payload-aaaaaaa"))
+        ]
+        val opts = spk_executable_options([0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8])
+        val b1 = build_spk_bytes(opts, settlement, Some(manifest), res, limits).unwrap()
+        val b2 = build_spk_bytes(opts, settlement, Some(manifest), res, limits).unwrap()
+        expect(b1.len() as i64).to_equal(b2.len() as i64)
+
+        val info = inspect_spk_bytes(b1, limits).unwrap()
+        expect(info.container).to_equal("spk-executable/1")
+        expect(info.is_executable).to_equal(true)
+        expect(info.resource_index.len() as i64).to_equal(2)
+
+        val picked = spk_select_embedded_runtime(info, "aarch64-unknown-linux-gnu", SpkSimdTier.Aarch64Sve).unwrap()
+        expect(picked.path).to_equal("rt/neon.so")
+        val neon_bytes = read_spk_resource_bytes(b1, info, "rt/neon.so", limits).unwrap()
+        expect(neon_bytes.len() as i64).to_equal(23)
+
+        val baseline = spk_select_embedded_runtime(info, "aarch64-unknown-linux-gnu", SpkSimdTier.Scalar).unwrap()
+        expect(baseline.path).to_equal("rt/scalar.so")
+
+        expect(spk_validate_host_variant(manifest, "x86_64-unknown-linux-gnu", SpkSimdTier.X86_64Avx2).is_err()).to_equal(true)
+
+    it "rejects traversal paths, duplicates, and equal-rank ambiguous SIMD variants":
+        val limits = default_spk_limits()
+        val settlement = encode_ssmf_header_v1(default_ssmf_header_v1(0, 0), [], []).unwrap()
+        val lib_opts = spk_library_options()
+
+        expect(build_spk_bytes(lib_opts, settlement, None, [
+            SpkResourceInput(path: "../evil", data: [1u8])
+        ], limits).is_err()).to_equal(true)
+
+        expect(build_spk_bytes(lib_opts, settlement, None, [
+            SpkResourceInput(path: "a/b.txt", data: [1u8]),
+            SpkResourceInput(path: "a/b.txt", data: [2u8])
+        ], limits).is_err()).to_equal(true)
+
+        val ambig_manifest = SpkManifestSection(
+            manifest_toml: "name = \"ambig\"\n",
+            lock_toml: None,
+            target_triple: Some("x86_64-unknown-linux-gnu"),
+            simd_tier: SpkSimdTier.Scalar,
+            runtime_variants: [
+                SpkRuntimeVariant(target_triple: "x86_64-unknown-linux-gnu", simd_tier: SpkSimdTier.X86_64Avx2, resource_path: "rt/a.so"),
+                SpkRuntimeVariant(target_triple: "x86_64-unknown-linux-gnu", simd_tier: SpkSimdTier.X86_64Avx2, resource_path: "rt/b.so")
+            ]
+        )
+        val ambig_bytes = build_spk_bytes(lib_opts, settlement, Some(ambig_manifest), [
+            SpkResourceInput(path: "rt/a.so", data: [1u8]),
+            SpkResourceInput(path: "rt/b.so", data: [2u8])
+        ], limits).unwrap()
+        val ambig_info = inspect_spk_bytes(ambig_bytes, limits).unwrap()
+        expect(ambig_info.container).to_equal("spk-library/1")
+        expect(spk_select_embedded_runtime(ambig_info, "x86_64-unknown-linux-gnu", SpkSimdTier.X86_64Avx2).is_err()).to_equal(true)

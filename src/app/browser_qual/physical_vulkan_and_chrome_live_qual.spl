@@ -1,0 +1,390 @@
+# Live Physical Vulkan GPU + Headless Chrome Qualification Harness (REQ-SBVP-022 / REQ-SBVP-023)
+#
+# Probes the host's physical Vulkan GPU (via `vulkaninfo --summary`), renders a
+# deterministic 320x200 inline-styled HTML fixture across:
+#   1. Pure-Simple CPU (`render_html_to_pixel_array`),
+#   2. Pure-Simple Engine2D Physical Vulkan (`simple_web_layout_render_html_engine2d_result`),
+#   3. Independent Headless Chrome (`discover_chrome_executable()`),
+#   4. `BrowserShellSession` with `BrowserBackendPreference.Vulkan` (`liquid_dark`, 320x200),
+#   5. `execute_agent_step_script` with `render_mode: "vulkan"` (320x200).
+
+use std.io_runtime.{
+    env_get, file_exists, file_write, file_read_bytes, file_write_bytes,
+    process_run_bounded, remove_file_if_exists, mkdir_p
+}
+use std.common.types.{Length}
+use std.common.image.png_decode.{decode_png_to_argb, PngImage}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixel_array}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_engine2d_result
+}
+use app.browser.browser_types.{
+    BrowserBackendPreference, BrowserFlag, BrowserPixelSize,
+    BrowserPortNumber, BrowserShellConfig, BrowserViewportExtent
+}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_GPU_READBACK, browser_vulkan_is_hardware_device_name
+}
+use app.browser.interactive_shell.{BrowserShellSession}
+use app.browser.service.agent_steps_runner.{
+    AgentStepOptions, execute_agent_step_script
+}
+use app.browser.vulkan_cpu_chrome_bench.{
+    ComparePanelInput, PixelBufferInput,
+    build_side_by_side_compare_image, compute_quality_metrics,
+    discover_chrome_executable
+}
+
+pub val PHYSICAL_VULKAN_CHROME_QUAL_SCHEMA: text = "simple.browser-physical-vulkan-chrome-qual/v1"
+
+val QUAL_VIEWPORT_W: i32 = 320
+val QUAL_VIEWPORT_H: i32 = 200
+val QUAL_TMP_HTML: text = "/tmp/simple_vk_chrome_qual_fixture.html"
+val QUAL_TMP_PNG: text = "/tmp/simple_vk_chrome_qual_out.png"
+val QUAL_VULKANINFO_TIMEOUT_MS: i64 = 8000
+val QUAL_CHROME_TIMEOUT_MS: i64 = 45000
+val QUAL_OUTPUT_LIMIT: i64 = 65536
+
+@allow(primitive_api)  # Live Vulkan + Chrome qualification report with scalar counters, device IDs, and booleans
+pub struct PhysicalVulkanChromeQualReport:
+    ok: bool
+    error_msg: text
+    schema: text
+    gpu_device_name: text
+    is_hardware_gpu: bool
+    chrome_bin: text
+    cpu_pixel_count: i64
+    cpu_nonblank_pixels: i64
+    vulkan_selected_backend: text
+    vulkan_readback_source: text
+    vulkan_device_identity: i64
+    vulkan_backend_handle: i64
+    vulkan_skipped_command_count: i64
+    vulkan_pixel_count: i64
+    vulkan_nonblank_pixels: i64
+    chrome_executed: bool
+    chrome_pixel_count: i64
+    chrome_nonblank_pixels: i64
+    vulkan_vs_chrome_psnr_db: text
+    vulkan_vs_chrome_mean_delta: text
+    vulkan_vs_chrome_rmse: text
+    vulkan_vs_chrome_tol8_pct: text
+    vulkan_vs_cpu_exact_pct: text
+    compare_png_path: text
+    shell_backend: text
+    shell_paint_tier: text
+    shell_bytes_readback: i64
+    shell_pixel_count: i64
+    agent_verdict: text
+    agent_backend: text
+    agent_vulkan_tier: text
+    agent_counts_toward_window_release: bool
+
+fn _parse_gpu0_device_name(stdout: text) -> text:
+    val lines = stdout.split("\n")
+    var in_gpu0 = false
+    var i = 0
+    while i < lines.len():
+        val trimmed = lines[i].trim()
+        if trimmed == "GPU0:" or trimmed.starts_with("GPU0:"):
+            in_gpu0 = true
+        elif in_gpu0 and trimmed.starts_with("GPU") and not trimmed.starts_with("GPU0"):
+            break
+        elif in_gpu0 and trimmed.starts_with("deviceName"):
+            val eq_idx = trimmed.index_of("=") ?? -1
+            if eq_idx >= 0:
+                val name = trimmed.slice(eq_idx + 1, trimmed.byte_len()).trim()
+                if name != "":
+                    return name
+        i = i + 1
+    ""
+
+pub fn probe_physical_vulkan_device_name() -> text:
+    """Probe the physical Vulkan GPU0 deviceName via `vulkaninfo --summary`."""
+    val home = env_get("HOME")
+    var candidates: [text] = []
+    if home != "":
+        candidates.push(home + "/.local/bin/vulkaninfo")
+    candidates.push("/usr/bin/vulkaninfo")
+    candidates.push("/usr/local/bin/vulkaninfo")
+    candidates.push("vulkaninfo")
+    var i = 0
+    while i < candidates.len():
+        val bin = candidates[i]
+        if bin == "vulkaninfo" or file_exists(bin):
+            val (stdout, _stderr, _exit_code) = process_run_bounded(
+                bin, ["--summary"], 15000, QUAL_OUTPUT_LIMIT
+            )
+            val parsed = _parse_gpu0_device_name(stdout)
+            if parsed != "":
+                return parsed
+        i = i + 1
+    ""
+
+fn _qual_fixture_html() -> text:
+    "<html><head><title>Physical Vulkan Chrome Qual</title></head>" +
+    "<body style=\"margin:0;padding:12px;background:#0f172a;color:#f8fafc;\">" +
+    "<div style=\"background:#1e293b;padding:10px;\">" +
+    "<div style=\"background:#007aff;height:10px;margin-bottom:8px;\"></div>" +
+    "<div style=\"background:#dc2626;width:80px;height:14px;margin-bottom:8px;\"></div>" +
+    "<div style=\"background:#ffffff;color:#0f172a;padding:10px;\">" +
+    "<h1 style=\"margin:0 0 6px 0;font-size:20px;\">Physical Vulkan Qual</h1>" +
+    "<p style=\"margin:0;font-size:13px;\">Pure-Simple GPU vs Chrome parity.</p>" +
+    "</div></div></body></html>"
+
+fn _count_nonblank_pixels(pixels: [u32]) -> i64:
+    if pixels.len() == 0:
+        return 0
+    val bg = pixels[0] & 0xFFFFFFu32
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < pixels.len():
+        if (pixels[i] & 0xFFFFFFu32) != bg:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _ensure_parent_dir(path: text):
+    val slash = path.last_index_of("/") ?? -1
+    if slash > 0:
+        val dir = path.slice(0, slash)
+        if dir != "":
+            val _ = mkdir_p(dir)
+
+fn _cleanup_tmp_files():
+    val _r1 = remove_file_if_exists(QUAL_TMP_HTML)
+    val _r2 = remove_file_if_exists(QUAL_TMP_PNG)
+
+fn _run_chrome_qual_capture(chrome_bin: text, html: text) -> (bool, text, [u32]):
+    if chrome_bin == "" or not file_exists(chrome_bin):
+        return (false, "chrome executable missing: " + chrome_bin, [])
+    if not file_write(QUAL_TMP_HTML, html):
+        return (false, "failed to write temp HTML fixture: " + QUAL_TMP_HTML, [])
+    val _rm = remove_file_if_exists(QUAL_TMP_PNG)
+    val win_arg = "--window-size=" + QUAL_VIEWPORT_W.to_text() + "," + QUAL_VIEWPORT_H.to_text()
+    val (_out, _err, rc) = process_run_bounded(chrome_bin, [
+        "--headless=new", "--no-sandbox", "--disable-gpu",
+        "--disable-dev-shm-usage", "--no-first-run",
+        "--no-default-browser-check", "--hide-scrollbars",
+        win_arg, "--force-device-scale-factor=1",
+        "--run-all-compositor-stages-before-draw", "--virtual-time-budget=1000",
+        "--screenshot=" + QUAL_TMP_PNG,
+        "file://" + QUAL_TMP_HTML
+    ], QUAL_CHROME_TIMEOUT_MS, QUAL_OUTPUT_LIMIT)
+    if rc != 0:
+        _cleanup_tmp_files()
+        return (false, "chrome exited with code " + rc.to_text(), [])
+    if not file_exists(QUAL_TMP_PNG):
+        _cleanup_tmp_files()
+        return (false, "chrome did not produce screenshot: " + QUAL_TMP_PNG, [])
+    val bytes = file_read_bytes(QUAL_TMP_PNG)
+    val decoded = decode_png_to_argb(bytes)
+    _cleanup_tmp_files()
+    match decoded:
+        Ok(img):
+            if img.width != QUAL_VIEWPORT_W or img.height != QUAL_VIEWPORT_H:
+                return (false, "chrome PNG dimension mismatch: " + img.width.to_text() + "x" + img.height.to_text(), [])
+            (true, "", img.pixels)
+        Err(msg):
+            (false, "chrome PNG decode failed: " + msg, [])
+
+fn _run_shell_vulkan_check(html: text, gpu_device_name: text) -> (text, text, i64, i64, text):
+    val cfg = BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Vulkan,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: "liquid_dark",
+        reduced_motion: BrowserFlag.Off
+    )
+    val extent = BrowserViewportExtent(
+        width: BrowserPixelSize(value: QUAL_VIEWPORT_W),
+        height: BrowserPixelSize(value: QUAL_VIEWPORT_H)
+    )
+    var shell = match BrowserShellSession.create_headless(cfg, extent):
+        Ok(s): s
+        Err(e):
+            return ("error", "", 0, 0, "shell create failed: " + e)
+    match shell.open_fixture_html("https://qual.example.org/vk", html):
+        Err(e):
+            return ("error", "", 0, 0, "shell open_fixture_html failed: " + e)
+        Ok(_):
+            ()
+    val frame = shell.render_current_frame()
+    val telem = shell.latest_vulkan_telemetry_record(gpu_device_name, 1000)
+    (frame.backend, telem.paint_tier, telem.bytes_readback, frame.pixels.len(), "")
+
+fn _run_agent_vulkan_check() -> (text, text, text, bool):
+    val opts = AgentStepOptions(
+        script_path: "inline_qual.sdn",
+        output_format: "sdn",
+        render_mode: "vulkan",
+        capture_path: "",
+        theme_id: "liquid_dark",
+        width: QUAL_VIEWPORT_W,
+        height: QUAL_VIEWPORT_H,
+        show_help: false
+    )
+    val script = "steps:\n" +
+        "  - register_fixture url=\"https://qual.example.org/agent\" html=\"<html><head><title>Qual</title></head><body style='margin:0;padding:16px;background:#0f172a;color:#f8fafc;'><h1>Agent Qual</h1></body></html>\"\n" +
+        "  - open url=\"https://qual.example.org/agent\"\n" +
+        "  - snapshot\n"
+    val report = execute_agent_step_script(script, opts)
+    (report.verdict, report.backend_label, report.vulkan_tier, report.counts_toward_window_release)
+
+pub fn run_live_physical_vulkan_and_chrome_qual(compare_png_out: text) -> PhysicalVulkanChromeQualReport:
+    """Execute end-to-end live qualification across CPU, physical Vulkan GPU, Chrome, Shell, and Agent."""
+    val gpu_name = probe_physical_vulkan_device_name()
+    val is_hw = browser_vulkan_is_hardware_device_name(gpu_name) == BrowserFlag.On
+    val chrome_bin = discover_chrome_executable()
+    val html = _qual_fixture_html()
+    val expected_pixels = (QUAL_VIEWPORT_W as i64) * (QUAL_VIEWPORT_H as i64)
+
+    val cpu_pixels = render_html_to_pixel_array(html, QUAL_VIEWPORT_W, QUAL_VIEWPORT_H)
+    val cpu_nonblank = _count_nonblank_pixels(cpu_pixels)
+
+    val vk_res = simple_web_layout_render_html_engine2d_result(html, QUAL_VIEWPORT_W, QUAL_VIEWPORT_H, "vulkan")
+    val vk_nonblank = _count_nonblank_pixels(vk_res.pixels)
+
+    val (chrome_ok, chrome_err, chrome_pixels) = _run_chrome_qual_capture(chrome_bin, html)
+    val chrome_nonblank = _count_nonblank_pixels(chrome_pixels)
+
+    val cpu_buf = PixelBufferInput(
+        label: "cpu", width: Length(value: QUAL_VIEWPORT_W as i64),
+        height: Length(value: QUAL_VIEWPORT_H as i64), pixels: cpu_pixels
+    )
+    val vk_buf = PixelBufferInput(
+        label: "vulkan", width: Length(value: QUAL_VIEWPORT_W as i64),
+        height: Length(value: QUAL_VIEWPORT_H as i64), pixels: vk_res.pixels
+    )
+    val chr_buf = PixelBufferInput(
+        label: "chrome", width: Length(value: QUAL_VIEWPORT_W as i64),
+        height: Length(value: QUAL_VIEWPORT_H as i64), pixels: chrome_pixels
+    )
+    val metrics = compute_quality_metrics(cpu_buf, cpu_buf, vk_buf, chr_buf)
+
+    var written_png = ""
+    var png_err = ""
+    if compare_png_out != "" and cpu_pixels.len() == expected_pixels and vk_res.pixels.len() == expected_pixels and chrome_pixels.len() == expected_pixels:
+        _ensure_parent_dir(compare_png_out)
+        val panel = ComparePanelInput(
+            fixture_name: "qual",
+            width: Length(value: QUAL_VIEWPORT_W as i64),
+            height: Length(value: QUAL_VIEWPORT_H as i64),
+            cpu_pixels: cpu_pixels,
+            vulkan_pixels: vk_res.pixels,
+            chrome_pixels: chrome_pixels
+        )
+        val encoded = build_side_by_side_compare_image([panel])
+        if file_write_bytes(compare_png_out, encoded.png_bytes):
+            written_png = compare_png_out
+        else:
+            png_err = "failed to write compare PNG: " + compare_png_out
+
+    val (shell_backend, shell_tier, shell_rb, shell_px, shell_err) = _run_shell_vulkan_check(html, gpu_name)
+    val (agent_verdict, agent_backend, agent_tier, agent_release) = _run_agent_vulkan_check()
+
+    var errs: [text] = []
+    if not is_hw:
+        errs.push("no hardware Vulkan GPU detected (gpu_device_name='" + gpu_name + "')")
+    if cpu_pixels.len() != expected_pixels or cpu_nonblank <= 0:
+        errs.push("CPU render blank or wrong size")
+    if vk_res.selected_backend != "vulkan" or vk_res.readback_source != "device_readback" or vk_res.device_identity <= 0:
+        errs.push("Vulkan render did not execute physical device_readback")
+    if vk_res.pixels.len() != expected_pixels or vk_nonblank <= 0:
+        errs.push("Vulkan render blank or wrong size")
+    if not chrome_ok:
+        errs.push(chrome_err)
+    elif chrome_pixels.len() != expected_pixels or chrome_nonblank <= 0:
+        errs.push("Chrome render blank or wrong size")
+    if png_err != "":
+        errs.push(png_err)
+    if shell_err != "":
+        errs.push(shell_err)
+    elif shell_backend != "vulkan" or shell_tier != BROWSER_GPU_TIER_GPU_READBACK or shell_rb != expected_pixels * 4:
+        errs.push("Shell Vulkan check failed (backend=" + shell_backend + ", tier=" + shell_tier + ", rb=" + shell_rb.to_text() + ")")
+    if agent_verdict != "PASS" or agent_backend != "vulkan" or agent_release:
+        errs.push("Agent Vulkan check failed (verdict=" + agent_verdict + ", backend=" + agent_backend + ")")
+
+    val ok = errs.len() == 0
+    val error_msg = errs.join("; ")
+
+    PhysicalVulkanChromeQualReport(
+        ok: ok,
+        error_msg: error_msg,
+        schema: PHYSICAL_VULKAN_CHROME_QUAL_SCHEMA,
+        gpu_device_name: gpu_name,
+        is_hardware_gpu: is_hw,
+        chrome_bin: chrome_bin,
+        cpu_pixel_count: cpu_pixels.len(),
+        cpu_nonblank_pixels: cpu_nonblank,
+        vulkan_selected_backend: vk_res.selected_backend,
+        vulkan_readback_source: vk_res.readback_source,
+        vulkan_device_identity: vk_res.device_identity,
+        vulkan_backend_handle: vk_res.backend_handle,
+        vulkan_skipped_command_count: vk_res.skipped_command_count.to_i64(),
+        vulkan_pixel_count: vk_res.pixels.len(),
+        vulkan_nonblank_pixels: vk_nonblank,
+        chrome_executed: chrome_ok,
+        chrome_pixel_count: chrome_pixels.len(),
+        chrome_nonblank_pixels: chrome_nonblank,
+        vulkan_vs_chrome_psnr_db: metrics.vulkan_vs_chrome_psnr_db,
+        vulkan_vs_chrome_mean_delta: metrics.vulkan_vs_chrome_mean_delta,
+        vulkan_vs_chrome_rmse: metrics.vulkan_vs_chrome_rmse,
+        vulkan_vs_chrome_tol8_pct: metrics.vulkan_vs_chrome_tol8_pct,
+        vulkan_vs_cpu_exact_pct: metrics.vulkan_vs_cpu_sw_exact_pct,
+        compare_png_path: written_png,
+        shell_backend: shell_backend,
+        shell_paint_tier: shell_tier,
+        shell_bytes_readback: shell_rb,
+        shell_pixel_count: shell_px,
+        agent_verdict: agent_verdict,
+        agent_backend: agent_backend,
+        agent_vulkan_tier: agent_tier,
+        agent_counts_toward_window_release: agent_release
+    )
+
+fn _q(s: text) -> text:
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+pub fn format_physical_vulkan_chrome_qual_sdn(r: PhysicalVulkanChromeQualReport) -> text:
+    """Format PhysicalVulkanChromeQualReport as canonical SDN."""
+    val lines: [text] = [
+        "physical_vulkan_chrome_qual:",
+        "  schema: " + _q(r.schema),
+        "  ok: {r.ok}",
+        "  error_msg: " + _q(r.error_msg),
+        "  gpu_device_name: " + _q(r.gpu_device_name),
+        "  is_hardware_gpu: {r.is_hardware_gpu}",
+        "  chrome_bin: " + _q(r.chrome_bin),
+        "  cpu_pixel_count: {r.cpu_pixel_count}",
+        "  cpu_nonblank_pixels: {r.cpu_nonblank_pixels}",
+        "  vulkan_selected_backend: " + _q(r.vulkan_selected_backend),
+        "  vulkan_readback_source: " + _q(r.vulkan_readback_source),
+        "  vulkan_device_identity: {r.vulkan_device_identity}",
+        "  vulkan_backend_handle: {r.vulkan_backend_handle}",
+        "  vulkan_skipped_command_count: {r.vulkan_skipped_command_count}",
+        "  vulkan_pixel_count: {r.vulkan_pixel_count}",
+        "  vulkan_nonblank_pixels: {r.vulkan_nonblank_pixels}",
+        "  chrome_executed: {r.chrome_executed}",
+        "  chrome_pixel_count: {r.chrome_pixel_count}",
+        "  chrome_nonblank_pixels: {r.chrome_nonblank_pixels}",
+        "  vulkan_vs_chrome_psnr_db: " + _q(r.vulkan_vs_chrome_psnr_db),
+        "  vulkan_vs_chrome_mean_delta: " + _q(r.vulkan_vs_chrome_mean_delta),
+        "  vulkan_vs_chrome_rmse: " + _q(r.vulkan_vs_chrome_rmse),
+        "  vulkan_vs_chrome_tol8_pct: " + _q(r.vulkan_vs_chrome_tol8_pct),
+        "  vulkan_vs_cpu_exact_pct: " + _q(r.vulkan_vs_cpu_exact_pct),
+        "  compare_png_path: " + _q(r.compare_png_path),
+        "  shell_backend: " + _q(r.shell_backend),
+        "  shell_paint_tier: " + _q(r.shell_paint_tier),
+        "  shell_bytes_readback: {r.shell_bytes_readback}",
+        "  shell_pixel_count: {r.shell_pixel_count}",
+        "  agent_verdict: " + _q(r.agent_verdict),
+        "  agent_backend: " + _q(r.agent_backend),
+        "  agent_vulkan_tier: " + _q(r.agent_vulkan_tier),
+        "  agent_counts_toward_window_release: {r.agent_counts_toward_window_release}"
+    ]
+    lines.join("\n")

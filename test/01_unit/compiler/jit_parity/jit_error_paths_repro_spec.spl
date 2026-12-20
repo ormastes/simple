@@ -1,0 +1,55 @@
+# Reproducer spec for jit_error_paths_diverge_from_interpreter_2026-12-03.
+#
+# Verifies all 5 error paths (OOB array index, div-by-zero locals, div-by-zero
+# module globals under SIMPLE_JIT_SCRIPT_ENTRY=1, force-unwrap of None, failed
+# assert, and panic) fail with exit code 1 and interpreter-matching diagnostics
+# under strict Cranelift JIT rather than returning 0 or aborting with 132/134.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_exists}
+
+fn _jit_runner_bin() -> text:
+    for env_name in ["SIMPLE_BINARY", "SIMPLE_PARITY_BIN"]:
+        val v = shell("printenv {env_name} 2>/dev/null || true").stdout.trim()
+        if v != "" and file_exists(v):
+            return v
+    for rel in ["bin/local/simple", "bin/simple", "src/compiler_rust/target/bootstrap/simple"]:
+        if file_exists(rel):
+            return rel
+    shell("command -v simple 2>/dev/null || true").stdout.trim()
+
+fn _run_snippet(runner: text, body: text, mode: text, extra_env: text) -> (i64, text):
+    val strict = if mode == "jit": "SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1 " else: ""
+    val cmd = (
+        "d=$(mktemp -d) && cat > $d/case.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
+        "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=" + mode + " " + strict + extra_env + " '" + runner + "' run $d/case.spl 2>&1; rc=$?; rm -rf $d; exit $rc"
+    )
+    val res = shell(cmd)
+    (res.exit_code, res.stdout + res.stderr)
+
+describe "seed JIT error paths match interpreter reproducers":
+    it "fails with exit 1 and matching error text across all 5 error classes":
+        val runner = _jit_runner_bin()
+        expect(runner != "").to_equal(true)
+
+        val cases: [(text, text, text, text)] = [
+            ("oob_index", "fn main():\n    val xs = [1, 2, 3]\n    val k = 7\n    print \"start\"\n    print xs[k]\n    print \"after\"", "", "array index out of bounds"),
+            ("div_zero_local", "fn main():\n    val a = 10\n    val z = a - 10\n    print \"start\"\n    print a / z\n    print \"after\"", "", "division by zero"),
+            ("div_zero_global", "val a = 10\nval z = a - 10\nprint \"start\"\nprint a / z\nprint \"after\"", "SIMPLE_JIT_SCRIPT_ENTRY=1 ", "division by zero"),
+            ("force_unwrap_none", "fn find(n: i64) -> i64?:\n    if n > 0:\n        return Some(n)\n    None\nfn main():\n    val m = find(-1)\n    print \"start\"\n    print m!\n    print \"after\"", "", "force unwrap failed: expected Some or Ok"),
+            ("failed_assert", "fn main():\n    val x = 3\n    print \"start\"\n    assert x == 4\n    print \"after\"", "", "assertion failed"),
+            ("panic_call", "fn boom(n: i64) -> i64:\n    if n > 2:\n        panic(\"boom\")\n    n\nfn main():\n    print \"start\"\n    print boom(5)\n    print \"after\"", "", "panic: boom")
+        ]
+
+        for row in cases:
+            val (name, body, extra_env, expected_msg) = row
+            val (interp_rc, interp_out) = _run_snippet(runner, body, "interpret", extra_env)
+            val (jit_rc, jit_out) = _run_snippet(runner, body, "jit", extra_env)
+            expect(interp_rc).to_equal(1)
+            expect(jit_rc).to_equal(1)
+            expect(interp_out).to_contain("start")
+            expect(jit_out).to_contain("start")
+            expect(interp_out.contains("after")).to_equal(false)
+            expect(jit_out.contains("after")).to_equal(false)
+            expect(interp_out).to_contain(expected_msg)
+            expect(jit_out).to_contain(expected_msg)

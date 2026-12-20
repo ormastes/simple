@@ -1,0 +1,281 @@
+# Writers of the aspect module TLDR sections (aspect plan stages AW-1, AW-2).
+#
+# Called with the live HIR owner of one module, at the point that module's TLDR
+# sections are assembled. Every decision (limits, missing digests, fail-closed
+# rules) lives in the pure section modules under cache_contract; this file only
+# reads the HIR.
+use std.io_runtime.{file_exists, file_read}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.common.cache_contract.directory_aspect_projection_v2.{DirectoryAspectSemanticV2}
+use compiler.common.cache_contract.aspect_decl_section_v1.{
+    ASPECT_SECTION_OK_V1, ASPECT_DECL_SECTION_KIND_V1,
+    AspectDeclSectionV1,
+    aspect_body_span_digest_v1,
+    aspect_decl_section_of_semantic_v1, aspect_decl_section_entry_v1,
+    aspect_decl_section_of_entries_v1}
+use compiler.common.cache_contract.aspect_match_shard_v1.{
+    DirectoryJoinPointFactsV1, PointcutMatchShardV1,
+    directory_join_point_facts_guarded_v1,
+    pointcut_selector_parse_v1, pointcut_match_shard_compute_v1}
+use compiler.common.cache_contract.guard_id_v1.{GuardEvalV1, active_guard_root_empty_v1}
+use compiler.common.cache_contract.join_point_section_v2.{
+    JOIN_POINT_SECTION_KIND_V2, JoinPointRowInputV2, JoinPointSectionV2,
+    join_point_section_v2, join_point_section_entry_v2,
+    join_point_section_of_entries_v2, directory_join_point_facts_of_sections_v2}
+use compiler.hir.abi_interface.{hir_abi_function_digest_v1}
+use compiler.semantics.join_point_model.{forward_join_points_for_module_v1}
+use compiler.frontend.join_point_attr_registry.{join_point_attr_names_of}
+use compiler.driver.cache.incremental_rebuild_plan_v1.{PointcutDirChangeV1}
+use compiler.driver.cache.module_artifacts_v1.{
+    module_tldr_companion_path_v1, module_tldr_companion_render_sections_v1,
+    module_tldr_companion_sections_v1, module_tldr_companion_sections_raw_v1,
+    module_artifact_publish_atomic_v1}
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1}
+
+pub fn aspect_function_body_digests_v1(module: HirModule, source: text) -> Dict<text, text>:
+    """Function name -> body digest over that function's own source span.
+    `source` is the text the module was parsed from."""
+    var out: Dict<text, text> = {}
+    val keys = module.functions.keys()
+    var i = 0
+    while i < keys.len():
+        val function: HirFunction = module.functions[keys[i]]
+        out[function.name] = aspect_body_span_digest_v1(source, function.span.start,
+            function.span.end, function.name)
+        i = i + 1
+    out
+
+pub fn aspect_decl_tldr_entry_v1(semantic: DirectoryAspectSemanticV2, module: HirModule,
+        source: text) -> Result<text, text>:
+    """The `aspect-decl|` TLDR entry of one module from its typed-HIR capture."""
+    match aspect_decl_section_of_semantic_v1(semantic, aspect_function_body_digests_v1(module, source)):
+        case Ok(section): aspect_decl_section_entry_v1(section)
+        case Err(reason): Err(reason)
+
+fn _signature_digest_v1(module: HirModule, function: HirFunction) -> text:
+    match hir_abi_function_digest_v1(module, function):
+        case Ok(digest): digest
+        case Err(reason): ""
+
+pub fn join_point_tldr_entry_v2(module_key: text, module: HirModule, source: text,
+        guard_profile: text, guards: [GuardEvalV1]) -> Result<text, text>:
+    """The `join-point|` TLDR entry of one module: every forward join point,
+    exported or not, with its signature digest and base body digest. `guards`
+    are the module's static guard evaluations for `guard_profile`."""
+    val path = if module.path != "": module.path else: module_key
+    var index_of_name: Dict<text, i64> = {}
+    val keys = module.functions.keys()
+    var i = 0
+    while i < keys.len():
+        val function: HirFunction = module.functions[keys[i]]
+        index_of_name[function.name] = i
+        i = i + 1
+    var inputs: [JoinPointRowInputV2] = []
+    for jp in forward_join_points_for_module_v1(module, 1):
+        val function: HirFunction = module.functions[keys[index_of_name[jp.source_symbol]]]
+        inputs.push(JoinPointRowInputV2(kind: jp.kind, symbol: jp.source_symbol,
+            attrs: join_point_attr_names_of(path, jp.source_symbol),
+            signature_digest: _signature_digest_v1(module, function),
+            base_body_digest: aspect_body_span_digest_v1(source, function.span.start,
+                function.span.end, function.name)))
+    match join_point_section_v2(module_key, path.replace("\\", "/"), guard_profile, guards, inputs):
+        case Ok(section): join_point_section_entry_v2(section)
+        case Err(reason): Err(reason)
+
+pub fn aspect_tldr_publish_sections_v1(
+    tldr_root: text,
+    logical_path: text,
+    module_id: text,
+    semantic: DirectoryAspectSemanticV2,
+    module: HirModule,
+    source: text,
+    guard_profile: text,
+    guards: [GuardEvalV1],
+) -> Result<text, text>:
+    """Publish base TLDR companion sections together with `aspect-decl|` and `join-point|`."""
+    if tldr_root == "" or logical_path == "":
+        return Err("aspect-tldr-path-empty")
+    val aspect_entry = aspect_decl_tldr_entry_v1(semantic, module, source)?
+    val jp_entry = join_point_tldr_entry_v2(module_id, module, source, guard_profile, guards)?
+    var sections = module_tldr_sections_of_source_v1(source)
+    sections.push(aspect_entry)
+    sections.push(jp_entry)
+    val rendered = module_tldr_companion_render_sections_v1(module_id, source, sections)
+    val companion_path = module_tldr_companion_path_v1(tldr_root, logical_path)
+    if not module_artifact_publish_atomic_v1(companion_path, rendered):
+        return Err("aspect-tldr-publish-failed:" + companion_path)
+    Ok(companion_path)
+
+pub fn aspect_tldr_read_sections_v1(
+    tldr_root: text,
+    logical_path: text,
+    source: text,
+) -> ([text], [text]):
+    """Read `(aspect-decl|, join-point|)` sections from the module's `.tldr` companion."""
+    if tldr_root == "" or logical_path == "":
+        return ([], [])
+    val companion_path = module_tldr_companion_path_v1(tldr_root, logical_path)
+    if not file_exists(companion_path):
+        return ([], [])
+    val content = file_read(companion_path)
+    var sections: [text] = []
+    if source != "":
+        sections = module_tldr_companion_sections_v1(content, source)
+    else:
+        val (ok, raw_sections) = module_tldr_companion_sections_raw_v1(content)
+        if ok:
+            sections = raw_sections
+    var aspect_entries: [text] = []
+    var jp_entries: [text] = []
+    val aspect_prefix = ASPECT_DECL_SECTION_KIND_V1 + "|"
+    val jp_prefix = JOIN_POINT_SECTION_KIND_V2 + "|"
+    for s in sections:
+        if s.starts_with(aspect_prefix):
+            aspect_entries.push(s)
+        elif s.starts_with(jp_prefix):
+            jp_entries.push(s)
+    (aspect_entries, jp_entries)
+
+fn _aspect_tldr_norm_path_v1(path: text) -> text:
+    path.replace("\\", "/")
+
+fn _aspect_tldr_snapshot_eval_v1(
+    tldr_root: text,
+    paths: [text],
+    check_source: bool,
+) -> (bool, DirectoryJoinPointFactsV1, PointcutMatchShardV1, Dict<text, text>):
+    var members: [text] = []
+    var jp_sections: [JoinPointSectionV2] = []
+    var decl_sections: [AspectDeclSectionV1] = []
+    var guard_profile = ""
+    var complete = paths.len() > 0
+    for p in paths:
+        val norm = _aspect_tldr_norm_path_v1(p)
+        members.push(norm)
+        val src = if check_source and file_exists(p): file_read(p) else: ""
+        val (aspect_entries, jp_entries) = aspect_tldr_read_sections_v1(tldr_root, p, src)
+        if aspect_entries.len() > 0:
+            val dec = aspect_decl_section_of_entries_v1(aspect_entries)
+            if dec.status == ASPECT_SECTION_OK_V1:
+                decl_sections.push(dec.section)
+            else:
+                complete = false
+        if jp_entries.len() > 0:
+            val jdec = join_point_section_of_entries_v2(jp_entries)
+            if jdec.status == ASPECT_SECTION_OK_V1:
+                if guard_profile == "":
+                    guard_profile = jdec.section.guard_profile
+                jp_sections.push(jdec.section)
+            else:
+                complete = false
+    val has_aop = decl_sections.len() > 0 or jp_sections.len() > 0
+    if not has_aop:
+        val empty_facts = directory_join_point_facts_guarded_v1(
+            "root", [], [], [], false, active_guard_root_empty_v1(""))
+        val empty_sel = pointcut_selector_parse_v1("execution(*)")
+        val empty_shard = pointcut_match_shard_compute_v1(empty_sel, empty_facts)
+        return (false, empty_facts, empty_shard, {})
+    val prof = if guard_profile != "": guard_profile else: "default"
+    var facts = directory_join_point_facts_of_sections_v2("root", members, jp_sections, prof)
+    if not complete:
+        facts.complete = false
+    var selector_src = ""
+    var apply_map: Dict<text, text> = {}
+    for ds in decl_sections:
+        for row in ds.rows:
+            if selector_src == "" and row.selector != "":
+                selector_src = row.selector
+    val sel = pointcut_selector_parse_v1(if selector_src != "": selector_src else: "execution(*)")
+    val shard = pointcut_match_shard_compute_v1(sel, facts)
+    for ds in decl_sections:
+        for row in ds.rows:
+            for jpid in shard.sorted_matching_ids:
+                val key = jpid + "|" + row.advice_id
+                apply_map[key] = sha256_text(
+                    row.advice_id + "|" + row.body_digest + "|" + row.signature_digest)
+        apply_map["decl:" + ds.module_identity] = ds.leaf_digest
+    (true, facts, shard, apply_map)
+
+fn _aspect_tldr_pointcut_snapshot_digest_v1(
+    facts: DirectoryJoinPointFactsV1,
+    shard: PointcutMatchShardV1,
+    apply_map: Dict<text, text>,
+) -> text:
+    var parts: [text] = [facts.facts_key, shard.match_digest]
+    val keys = canonical_identity_sort_texts(apply_map.keys())
+    for k in keys:
+        parts.push(k + "=" + apply_map[k])
+    sha256_text(parts.join("\n"))
+
+@allow(primitive_api)  # Pointcut persistence success status
+pub fn aspect_tldr_persist_pointcuts_v1(
+    cache_dir: text,
+    tldr_root: text,
+    paths: [text],
+) -> bool:
+    """Persist verified AOP TLDR directory facts/shard baseline alongside the cache."""
+    if cache_dir == "" or tldr_root == "":
+        return true
+    val (has_aop, facts, shard, apply_map) = _aspect_tldr_snapshot_eval_v1(tldr_root, paths, true)
+    if not has_aop:
+        return true
+    val snap_digest = _aspect_tldr_pointcut_snapshot_digest_v1(facts, shard, apply_map)
+    var lines: [text] = [
+        "pointcuts-v1",
+        "digest=" + snap_digest,
+        "facts=" + facts.facts_key,
+        "shard=" + shard.match_digest,
+        "complete=" + (if facts.complete and shard.complete: "1" else: "0")
+    ]
+    for k in apply_map.keys():
+        lines.push("apply=" + k + "\t" + apply_map[k])
+    file_atomic_write(cache_dir + "/pointcuts.tldr", lines.join("\n") + "\n")
+
+pub fn aspect_tldr_pointcut_changes_from_dir_v1(
+    tldr_root: text,
+    cache_dir: text,
+    previous_paths: [text],
+    selected_paths: [text],
+) -> [PointcutDirChangeV1]:
+    """Compute PointcutDirChangeV1 from TLDR `aspect-decl|` and `join-point|` sections."""
+    if tldr_root == "":
+        return []
+    val (old_aop, old_facts, old_shard, old_apply) = _aspect_tldr_snapshot_eval_v1(
+        tldr_root, previous_paths, false)
+    val (new_aop, new_facts, new_shard, new_apply) = _aspect_tldr_snapshot_eval_v1(
+        tldr_root, selected_paths, true)
+    if not old_aop and not new_aop:
+        return []
+    var recorded_digest = ""
+    if cache_dir != "" and file_exists(cache_dir + "/pointcuts.tldr"):
+        for line in file_read(cache_dir + "/pointcuts.tldr").split("\n"):
+            if line.starts_with("digest="):
+                recorded_digest = line.substring(7)
+    val current_digest = _aspect_tldr_pointcut_snapshot_digest_v1(new_facts, new_shard, new_apply)
+    if recorded_digest != "" and recorded_digest == current_digest and new_facts.complete and new_shard.complete:
+        return [PointcutDirChangeV1(
+            old_facts: new_facts,
+            new_facts: new_facts,
+            old_shard: new_shard,
+            new_shard: new_shard,
+            old_apply: new_apply,
+            new_apply: new_apply)]
+    var effective_old_facts = old_facts
+    if recorded_digest != "" and recorded_digest != current_digest:
+        effective_old_facts.facts_key = "stale:" + recorded_digest
+        effective_old_facts.complete = false
+    [PointcutDirChangeV1(
+        old_facts: effective_old_facts,
+        new_facts: new_facts,
+        old_shard: old_shard,
+        new_shard: new_shard,
+        old_apply: old_apply,
+        new_apply: new_apply)]
+
+export aspect_function_body_digests_v1, aspect_decl_tldr_entry_v1, join_point_tldr_entry_v2
+export aspect_tldr_publish_sections_v1, aspect_tldr_read_sections_v1
+export aspect_tldr_persist_pointcuts_v1, aspect_tldr_pointcut_changes_from_dir_v1

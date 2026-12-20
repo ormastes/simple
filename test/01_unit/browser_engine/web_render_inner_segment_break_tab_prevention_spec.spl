@@ -1,0 +1,74 @@
+"""
+## Purpose and audience
+Purpose: Prevention tests for `web_render_inner_segment_break_tab_not_collapsed_2026-12-01`
+pinning the CSS Text 3 whitespace helpers (`html_collapse_ascii_ws`,
+`html_collapse_keep_edges_ascii_ws`, `html_collapse_pre_line`, `html_resolved_text`),
+U+00A0 NBSP non-collapsing behavior, and layout geometry parity.
+Audience: browser-engine HTML projection and text layout maintainers.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    HNode,
+    parse_html,
+    hnode_set_text_in_place,
+    html_collapse_ascii_ws,
+    html_collapse_keep_edges_ascii_ws,
+    html_collapse_pre_line
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
+    renderer_default_style,
+    html_resolved_text
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{
+    simple_web_layout_debug_layout_by_id
+}
+
+describe "Web whitespace collapsing prevention":
+    it "collapses inner runs while keeping U+00A0 non-collapsible":
+        expect(html_collapse_ascii_ws("  foo\t\n\r\x0c  bar  ")).to_equal("foo bar")
+        expect(html_collapse_ascii_ws(" \t\r\n ")).to_equal("")
+        expect(html_collapse_ascii_ws("already single")).to_equal("already single")
+        val nbsp = "\u{00A0}"
+        expect(html_collapse_ascii_ws("{nbsp}a  \tb{nbsp}")).to_equal("{nbsp}a b{nbsp}")
+
+    it "collapses inner whitespace for nowrap while preserving single outer edges":
+        expect(html_collapse_keep_edges_ascii_ws("   x\t\n y   ")).to_equal(" x y ")
+        expect(html_collapse_keep_edges_ascii_ws("   \t\n  ")).to_equal(" ")
+        expect(html_collapse_keep_edges_ascii_ws("plain")).to_equal("plain")
+
+    it "collapses pre-line horizontal whitespace around preserved newlines":
+        expect(html_collapse_pre_line("  a\t  b  \r\n  c\t\td  ")).to_equal("a b\nc d")
+        expect(html_collapse_pre_line("a\n\nb")).to_equal("a\n\nb")
+
+    it "routes html_resolved_text across normal, nowrap, pre-line, and spaces-kept modes":
+        val nodes = parse_html("<p>a\t\n  b</p>")
+        var text_node = nodes[nodes.len() - 1]
+        expect(text_node.text_data).to_equal("a\t\n  b")
+        expect(text_node.text_trimmed).to_equal("a b")
+
+        var st_norm = renderer_default_style()
+        expect(html_resolved_text(text_node, st_norm)).to_equal("a b")
+
+        var st_nowrap = renderer_default_style()
+        st_nowrap.white_space_nowrap = true
+        expect(html_resolved_text(text_node, st_nowrap)).to_equal("a b")
+
+        var st_preline = renderer_default_style()
+        st_preline.white_space_newline = true
+        expect(html_resolved_text(text_node, st_preline)).to_equal("a\nb")
+
+        var st_prewrap = renderer_default_style()
+        st_prewrap.white_space_newline = true
+        st_prewrap.white_space_spaces_kept = true
+        expect(html_resolved_text(text_node, st_prewrap)).to_equal("a\t\n  b")
+
+        val updated_node = hnode_set_text_in_place(text_node, "  x\t\n y  ")
+        expect(updated_node.text_trimmed).to_equal("x y")
+
+    it "matches layout width of inline span with inner tab/newline to single-space reference":
+        val messy = "<!doctype html><html><body style=\"margin:0\"><span id=\"s\">hello\t\n   world</span></body></html>"
+        val clean = "<!doctype html><html><body style=\"margin:0\"><span id=\"s\">hello world</span></body></html>"
+        val w_messy = simple_web_layout_debug_layout_by_id(messy, 400, 100, "s", "w")
+        val w_clean = simple_web_layout_debug_layout_by_id(clean, 400, 100, "s", "w")
+        expect(w_messy).to_equal(w_clean)

@@ -1,0 +1,45 @@
+#!/bin/sh
+# Exercise a real SCV publication without replacing the checkout's CURRENT.
+# Usage: sh scripts/check/check-scv-frozen-diagnostic.shs /absolute/path/to/simple [--interpret|--sspec-worker]
+set -eu
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+root=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$root/scripts/lib/host.shs"
+case "$#:${2:-}" in
+    1:) mode=diagnostic; marker=SCV_FROZEN_DIAGNOSTIC_OK ;;
+    2:--interpret) mode=interpret; marker=SCV_FROZEN_INTERPRET_OK ;;
+    2:--sspec-worker) mode=sspec_worker; marker=SCV_FROZEN_SSPEC_WORKER_OK ;;
+    *) fail 'expected a Simple CLI path and optional --interpret or --sspec-worker' ;;
+esac
+case $1 in
+    /*) cli=$1 ;;
+    *) cli=$PWD/$1 ;;
+esac
+[ -x "$cli" ] && [ -f "$cli" ] || fail 'missing Simple CLI'
+work=$(mktemp -d "${TMPDIR:-/tmp}/scv-frozen-diagnostic.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$work/src"
+for tree in lib compiler app runtime; do
+    host_symlink "$root/src/$tree" "$work/src/$tree" || fail "cannot link src/$tree"
+done
+fixture=$root/test/fixtures/scv_frozen_${mode}/main.spl
+if ! (cd "$work" && SIMPLE_LIB="$root/src" timeout 420 "$cli" run --mode=interpreter "$fixture") >"$work/output" 2>&1; then
+    tail -n 8 "$work/output" >&2
+    fail "$mode process failed"
+fi
+[ "$(grep -cx "$marker" "$work/output" || :)" = 1 ] || fail 'missing or repeated completion marker'
+set -- "$work"/build/scv/snapshots/scv-revision-v1-*
+[ "$#" = 1 ] && [ -s "$1/SCV_COMPILE_INVENTORY" ] || fail 'expected one published inventory'
+[ -s "$work/build/scv/receipts/${1##*/}.receipt" ] || fail 'missing snapshot receipt'
+if [ "$mode" != diagnostic ]; then
+    for entry in "$1/src/os/main.spl" "$work/src/os/main.spl"; do
+        grep -Fxq 'fn main() -> i64: 99' "$entry" || fail 'replacement missing'
+    done
+    printf 'PASS: interpreted frozen source after checkout and snapshot replacement\n'
+    exit 0
+fi
+[ -s "$work/build/captured.smf" ] || fail 'no diagnostic artifact'
+grep -Fxq 'fn main() -> i64: 17' "$1/src/os/main.spl" || fail 'admitted entry changed'
+grep -Fxq 'fn main() -> i64: missing_symbol()' "$work/src/os/main.spl" || fail 'checkout replacement missing'
+printf 'PASS: frozen diagnostic compiled after checkout replacement\n'

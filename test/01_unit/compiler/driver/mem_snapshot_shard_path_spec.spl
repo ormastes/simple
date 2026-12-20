@@ -1,0 +1,137 @@
+"""MIR shard workers record provider_session rows to their own sink file.
+
+Workers never own SIMPLE_MEM_SNAPSHOT_FILE (O_EXCL; see
+mem_snapshot_owner_v1_spec), so an N-shard replay wrote no provider_session
+rows and the MIR peak could not be attributed. Each worker now claims
+`<SIMPLE_MEM_SNAPSHOT_FILE>.shard<index>` (O_EXCL, like the parent), derived
+from its SIMPLE_MIR_SHARD "<index>/<count>" spec, so workers never share a file.
+"""
+
+# TODO: a persistent-shm worker keeps a constant pid, so job 3+ with an identical
+# shard spec finds both <file>.shard<N> and <file>.shard<N>.p<pid> and disables
+# its sink (rows lost); needs a per-job counter suffix.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_delete}
+use std.nogc_sync_mut.io_runtime.{env_get_opt, env_set, getpid}
+use compiler.driver.driver_mem_snapshot.{mem_snapshot_worker_path_v1, mem_snapshot_begin, mem_snapshot_finish,
+    mem_snapshot_record_provider_session, mem_snapshot_mir_open_v1, mem_snapshot_mir_finish_v1,
+    mem_snapshot_mir_finish_with_outcome_v1}
+
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+describe "mem_snapshot_worker_path_v1":
+    it "gives each shard its own file derived from the parent path":
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "0/8")).to_equal("/tmp/m.snap.shard0")
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "7/8")).to_equal("/tmp/m.snap.shard7")
+
+    it "never collides between distinct shard indexes":
+        expect(mem_snapshot_worker_path_v1("a", "1/8") != mem_snapshot_worker_path_v1("a", "2/8")).to_equal(true)
+
+    it "yields no path when snapshots are disabled":
+        expect(mem_snapshot_worker_path_v1("", "3/8")).to_equal("")
+
+    it "yields no path for a non-shard process or malformed spec":
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "")).to_equal("")
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "x/8")).to_equal("")
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "/8")).to_equal("")
+
+describe "provider_session rows after the HIR terminal row":
+    it "are dropped by the owner sink once HIR finish closed it (the gap)":
+        val prior = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+        val sink = "{TMP_ROOT}/mem-snapshot-owner-after-hir-unit.events"
+        val _d0 = file_delete(sink)
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", sink)
+        val rc = mem_snapshot_begin()
+        if rc == 1:
+            expect(mem_snapshot_finish()).to_equal(true)
+            val _ps = mem_snapshot_record_provider_session(0, "a.spl", 1, 1, 0, 0, 0, 0, 0, 0)
+            expect(file_read(sink).contains("provider_session")).to_equal(false)
+        else:
+            # Hosts whose rt_mem_snapshot_open is unavailable (seed on Windows) cannot
+            # establish a sink at all; the O_EXCL sink is then not exercised here.
+            expect(rc).to_equal(-1)
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", prior)
+        val _d1 = file_delete(sink)
+
+    it "are recorded to <file>.mir with a terminal row, lazily opened after HIR":
+        val prior = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+        val sink = "{TMP_ROOT}/mem-snapshot-mir-unit.events"
+        val _d0 = file_delete(sink)
+        val _d1 = file_delete(sink + ".mir")
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", sink)
+        val rc = mem_snapshot_begin()
+        if rc == 1:
+            expect(mem_snapshot_finish()).to_equal(true)
+            expect(mem_snapshot_mir_open_v1("")).to_equal(true)
+            val _ps = mem_snapshot_record_provider_session(0, "a.spl", 1, 1, 0, 0, 0, 0, 0, 0)
+            expect(mem_snapshot_mir_finish_v1()).to_equal(true)
+            val mir_text = file_read(sink + ".mir")
+            expect(mir_text).to_contain("provider_session")
+            expect(mir_text).to_contain("mir-complete")
+            expect(mir_text).to_contain(",mir,")
+        else:
+            expect(rc).to_equal(-1)
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", prior)
+        val _d2 = file_delete(sink)
+        val _d3 = file_delete(sink + ".mir")
+
+    it "keeps a MIR sink failure non-fatal and a terminal finish a no-op without a sink":
+        val prior = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", "")
+        expect(mem_snapshot_mir_finish_v1()).to_equal(true)
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", prior)
+
+    it "wires the MIR loop through the lazy MIR sink open and terminal finish":
+        val lowering = file_read("src/compiler/80.driver/driver_pipeline_lowering.spl")
+        val open_at = lowering.index_of("mem_snapshot_mir_open_v1(native_mir_shard_spec_v1())")
+        val rec_at = lowering.index_of("val _ps = mem_snapshot_record_provider_session(")
+        expect(open_at > 0).to_equal(true)
+        expect(open_at < rec_at).to_equal(true)
+        expect(lowering).to_contain("val _mir_snap_done = mem_snapshot_mir_finish_v1()")
+
+    it "opens a real .shard<N> sink for a worker spec with a mir-phase open row":
+        val prior = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+        val sink = "{TMP_ROOT}/mem-snapshot-shard-real-unit.events"
+        val _d0 = file_delete(sink + ".shard3")
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", sink)
+        if mem_snapshot_mir_open_v1("3/8"):
+            val _ps = mem_snapshot_record_provider_session(0, "a.spl", 1, 1, 0, 0, 0, 0, 0, 0)
+            expect(mem_snapshot_mir_finish_with_outcome_v1("mir-failed")).to_equal(true)
+            val shard_text = file_read(sink + ".shard3")
+            expect(shard_text).to_contain("provider_session")
+            expect(shard_text).to_contain("mir-failed")
+        else:
+            # Host without a working rt_mem_snapshot_open (seed on Windows).
+            expect(file_read(sink + ".shard3")).to_equal("")
+            val _r = mem_snapshot_mir_finish_v1()
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", prior)
+        val _d1 = file_delete(sink + ".shard3")
+
+    it "treats a failed claim as non-fatal: open false, record no-op, finish true":
+        val prior = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+        # Un-claimable target: its parent component does not exist.
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", "{TMP_ROOT}/no-such-dir-mem-snap/x.events")
+        expect(mem_snapshot_mir_open_v1("")).to_equal(false)
+        val rec = mem_snapshot_record_provider_session(0, "a.spl", 1, 1, 0, 0, 0, 0, 0, 0)
+        expect(rec).to_equal(false)
+        expect(mem_snapshot_mir_finish_v1()).to_equal(true)
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", prior)
+
+    it "falls back to <file>.mir.p<pid> when a same-N rerun finds the earlier file (EEXIST)":
+        val prior = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+        val sink = "{TMP_ROOT}/mem-snapshot-rerun-unit.events"
+        val fallback = "{sink}.mir.p{getpid()}"
+        val _f0 = file_delete(fallback)
+        val _d0 = file_delete(sink + ".mir")
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", sink)
+        if file_write(sink + ".mir", "earlier run\n") and mem_snapshot_mir_open_v1(""):
+            val _ps = mem_snapshot_record_provider_session(0, "a.spl", 1, 1, 0, 0, 0, 0, 0, 0)
+            expect(mem_snapshot_mir_finish_v1()).to_equal(true)
+            expect(file_read(sink + ".mir")).to_equal("earlier run\n")
+        else:
+            val _r = mem_snapshot_mir_finish_v1()
+        env_set("SIMPLE_MEM_SNAPSHOT_FILE", prior)
+        val _d1 = file_delete(sink + ".mir")

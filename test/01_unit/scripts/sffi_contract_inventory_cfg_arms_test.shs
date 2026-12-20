@@ -1,0 +1,95 @@
+#!/bin/sh
+# Variants are counted per target: @when/@else arms are not divergent
+# signatures, a real cross-file divergence still is, and the ratchet fails closed.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT INT TERM
+
+cat >"$work/arms.spl" <<'EOF2'
+@when(arch="x86"):
+@unsafe(reason: "x", capabilities: [ffi])
+extern fn rt_cfg_ok(h: u32) -> i32
+@else:
+@unsafe(reason: "x", capabilities: [ffi])
+extern fn rt_cfg_ok(h: i64) -> i32
+@end
+
+@when(os="windows"):
+@unsafe(reason: "x", capabilities: [ffi])
+extern fn rt_elif_ok(h: u32) -> i32
+@elif(os="linux"):
+@unsafe(reason: "x", capabilities: [ffi])
+extern fn rt_elif_ok(h: i64) -> i32
+@else:
+@unsafe(reason: "x", capabilities: [ffi])
+extern fn rt_elif_ok(h: u64) -> i32
+@end
+
+    @when(os="linux"):
+        @when(arch="x86_64"):
+        @unsafe(reason: "x", capabilities: [ffi])
+        extern fn rt_nested_inner(h: u64) -> i32
+        @else:
+        @unsafe(reason: "x", capabilities: [ffi])
+        extern fn rt_nested_inner(h: u32) -> i32
+        @end
+        @unsafe(reason: "x", capabilities: [ffi])
+        extern fn rt_nested_after(h: u64) -> i32
+    @else:
+        @unsafe(reason: "x", capabilities: [ffi])
+        extern fn rt_nested_after(h: i64) -> i32
+    @end
+EOF2
+cat >"$work/a.spl" <<'EOF2'
+extern fn rt_real_diverge(x: i64) -> i32
+EOF2
+cat >"$work/b.spl" <<'EOF2'
+extern fn rt_real_diverge(x: i64) -> i64
+EOF2
+cat >"$work/parent_child_diverge.spl" <<'EOF2'
+@when(os="linux"):
+extern fn rt_parent_child(x: i32) -> i32
+    @when(arch="x86_64"):
+    extern fn rt_parent_child(x: i64) -> i32
+    @end
+@end
+EOF2
+printf 'symbol\tclass\tscoped_callsites\tfirst_declaring_file\tsource_languages\n' >"$work/backing.tsv"
+
+run() { # $1 = file list, rest = env
+    list=$1; shift
+    env "$@" SFFI_CENSUS_INPUT="$work/backing.tsv" SFFI_SOURCE_FILE_LIST="$list" \
+        sh "$root/scripts/audit/sffi-contract-inventory.shs" "$work/d.tsv" "$work/s.tsv" \
+        >"$work/out" 2>"$work/err"
+}
+
+printf '%s\n' "$work/arms.spl" >"$work/l1"
+run "$work/l1" SFFI_MAX_SOURCE_SIGNATURE_VARIANTS=0 || { cat "$work/err" >&2; exit 1; }
+expected_header=$(printf 'symbol\tbacking\tprovider_language\tprovider_id\tsource_signature_sha256\tfile\tline\tunsafe_tag\tcontract\tcryptographic_admission\tevidence\tstate\tscoped_callsite_estimate\tbacking_first_declaring_file')
+actual_header=$(head -n 1 "$work/d.tsv")
+test "$actual_header" = "$expected_header"
+test "$(awk -F '\t' 'NR == 1 { print NF }' "$work/d.tsv")" -eq 14
+test "$(awk -F '\t' 'NR > 1 && NF != 14 { bad++ } END { print bad + 0 }' "$work/d.tsv")" -eq 0
+awk -F '\t' '$1 == "rt_cfg_ok" && $5 == 1' "$work/s.tsv" | grep -q . || exit 1
+awk -F '\t' '$1 == "rt_elif_ok" && $5 == 1' "$work/s.tsv" | grep -q . || exit 1
+awk -F '\t' '$1 == "rt_nested_inner" && $5 == 1' "$work/s.tsv" | grep -q . || exit 1
+awk -F '\t' '$1 == "rt_nested_after" && $5 == 1' "$work/s.tsv" | grep -q . || exit 1
+
+printf '%s\n%s\n' "$work/a.spl" "$work/b.spl" >"$work/l2"
+if run "$work/l2" SFFI_MAX_SOURCE_SIGNATURE_VARIANTS=0; then echo 'real divergence must FAIL' >&2; exit 1; fi
+grep -Fq 'FAIL source_variants=1/0' "$work/err"
+
+printf '%s\n' "$work/parent_child_diverge.spl" >"$work/l3"
+if run "$work/l3" SFFI_MAX_SOURCE_SIGNATURE_VARIANTS=0; then echo 'parent/child divergence must FAIL' >&2; exit 1; fi
+grep -Fq 'FAIL source_variants=1/0' "$work/err"
+
+# Non-numeric ceiling must be an error, not a silent pass.
+rc=0; run "$work/l1" SFFI_MAX_SOURCE_SIGNATURE_VARIANTS=abc || rc=$?
+test "$rc" -eq 2
+# Ratchet runs even when no symbols file is requested (stdout mode).
+rc=0
+SFFI_CENSUS_INPUT="$work/backing.tsv" SFFI_SOURCE_FILE_LIST="$work/l2" SFFI_MAX_SOURCE_SIGNATURE_VARIANTS=0 \
+    sh "$root/scripts/audit/sffi-contract-inventory.shs" >/dev/null 2>"$work/err2" || rc=$?
+test "$rc" -eq 1
+echo 'PASS sffi_contract_inventory_cfg_arms_test'

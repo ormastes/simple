@@ -1,0 +1,39 @@
+#!/bin/sh
+# Exercise scoped vacuity scans against a disposable baseline.
+set -eu
+cd "$(dirname "$0")/../../.."
+guard="$PWD/scripts/check/check-spec-vacuity.shs"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+git init -q
+mkdir -p scripts/check 'test/a folder' test/ab
+base=scripts/check/spec_vacuity_baseline.txt
+printf 'test/ab/else_spec.spl\tF2_PENDING_STUB\n' > "$base"
+printf 'expect(actual).to_equal(3)\n' > test/ok_spec.spl
+printf 'it "pending":\n    val pending_reason = "blocked"\n' > 'test/a folder/bad_spec.spl'
+
+run_case() {
+    expected=$1
+    shift
+    status=0
+    sh "$guard" "$@" > result 2>&1 || status=$?
+    if [ "$status" != "$expected" ]; then
+        cat result
+        echo "FAIL expected exit $expected, got $status for $*"
+        exit 1
+    fi
+}
+run_case 0 test/ok_spec.spl
+run_case 2 test/ok_spec.spl test/missing
+run_case 1 './test/a folder/'
+grep -Fq '1 new vacuous finding(s), 0 stale' result
+run_case 0 --generate-baseline 'test/a folder'
+grep -Fq 'test/ab/else_spec.spl' "$base"
+run_case 0 'test/a folder'
+mv 'test/a folder/bad_spec.spl' test/ab/else_spec.spl
+cp test/ok_spec.spl 'test/a folder/ok_spec.spl'
+run_case 1 'test/a folder'
+grep -Fq '0 new vacuous finding(s), 1 stale' result
+echo 'PASS — scoped scans, partial inventory failure, baseline refresh and deleted entries'

@@ -1,0 +1,531 @@
+#!/bin/sh
+# Canonical producer for planner admission v2.
+#
+# This is the missing half of the admission design: the verifier in
+# scripts/check/lib/bootstrap-planner-admission-bound.shs checks structure,
+# pinned paths, and re-derived argv/env digests, but until this script existed
+# nothing ever EMITTED a receipt that could satisfy it, so the admission path
+# was not fail-closed — it was closed, and no bootstrap could start. See
+# doc/08_tracking/bug/bootstrap_admission_v2_fail_closed_blocks_all_bootstraps_2026-08-17.md
+#
+# Non-circular by construction, in order:
+#   1. take a pre-exec lock so nothing measured can change under us
+#   2. verify the parent authority (stage2 compiler + sanity + provenance) —
+#      fail closed, never the Rust seed, never an unverified binary
+#   3. hash parent, runtime snapshot, planner source + closure, git state
+#   4. build the planner with the parent compiler
+#   5. EXECUTE it under the canonical argv/env and hash what was actually run
+#   6. run the negative smoke check and record its transcript
+#   7. re-measure everything and only then emit the 29-field receipt
+#
+# Verdict is the last line of stdout:
+#   bootstrap-admission: produced <receipt>            exit 0
+#   bootstrap-admission-error: <typed-reason>          exit 64
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+root=$(CDPATH= cd -- "$root/.." && pwd -P)
+. "$root/scripts/bootstrap/lib/centralized-storage.shs"
+simple_bootstrap_storage_init "$root" || exit 70
+BOOTSTRAP_STAGE3_VERSION_ROOT=$root
+export BOOTSTRAP_STAGE3_VERSION_ROOT
+. "$root/scripts/check/lib/bootstrap-planner-admission-bound.shs"
+. "$root/scripts/check/lib/bootstrap-stage3/authority.shs"
+. "$root/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
+. "$root/scripts/check/lib/bootstrap-stage3/sanity.shs"
+
+# The Stage-2 admission receipt records the ABI policy the bootstrap ran under,
+# and bootstrap_stage3_verify_stage2_admission_receipt re-derives it from the
+# AMBIENT SIMPLE_ABI_POLICY and requires the two to agree -- deliberately, so a
+# replay cannot admit a Stage 2 built under a different ABI. This producer is
+# invoked standalone, outside bootstrap-from-scratch.sh (which exports it at
+# :1222), so with nothing establishing it the verifier's `case` fell through to
+# `return 1` and every real admission was reported
+# `parent-stage2-admission-invalid` -- a receipt-shaped failure for an
+# environment-shaped cause. Derive it from the SAME canonical authority
+# bootstrap-from-scratch.sh reads (kernel_closure.sdn), never from an
+# unvalidated caller value: a pre-set policy that drifts from canonical is
+# refused rather than honoured.
+adm_abi_manifest="$root/doc/04_architecture/compiler/plugin_arch/kernel_closure.sdn"
+adm_abi_canonical=$(awk '$1 == "simple_abi_policy:" { count++; value=$2 }
+    END { if (count != 1 || value == "") exit 1; print value }' \
+    "$adm_abi_manifest" 2>/dev/null) || {
+    echo "bootstrap-admission-error: canonical-abi-policy-unavailable" >&2
+    exit 64
+}
+if [ -n "${SIMPLE_ABI_POLICY:-}" ] &&
+   [ "${SIMPLE_ABI_POLICY}" != "$adm_abi_canonical" ]; then
+    echo "bootstrap-admission-error: abi-policy-drifts-from-canonical" >&2
+    exit 64
+fi
+SIMPLE_ABI_POLICY=$adm_abi_canonical
+export SIMPLE_ABI_POLICY
+
+adm_fail() {
+    echo "bootstrap-admission-error: $1" >&2
+    echo "bootstrap-admission-error: $1"
+    exit 64
+}
+
+usage() {
+    echo "usage: $0 --target=<//bootstrap:stageN> --reason=<typed-reason> --parent-compiler=<path> [--planner-backend=<llvm|llvm-lib|cranelift>] [--bootstrap-output=<path>] [--runtime-dir=<path>] [--out=<path>]" >&2
+    echo "       --validate-parent-only checks the complete existing Stage-2 authority and exits before planner compilation" >&2
+    echo "       $0 --selftest" >&2
+}
+
+selftest=0
+validate_parent_only=0
+adm_target=''
+adm_reason=''
+adm_parent=''
+adm_runtime=''
+adm_out=''
+adm_planner_backend=llvm
+adm_root=$root
+# Left EMPTY on purpose; resolved after argv parsing, because the correct
+# default depends on --root. Presetting it to the ambient centralized storage
+# root (which is keyed to the REAL worktree) made every `--root=<fixture>`
+# invocation -- i.e. the whole selftest -- refuse its own well-formed fixture
+# with `bootstrap-output-outside-allowlisted-root`, since the storage root is
+# not under the fixture's build/.
+adm_bootstrap_output=''
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --selftest) selftest=1 ;;
+        --validate-parent-only) validate_parent_only=1 ;;
+        --target=*) adm_target=${1#*=} ;;
+        --reason=*) adm_reason=${1#*=} ;;
+        --parent-compiler=*) adm_parent=${1#*=} ;;
+        --bootstrap-output=*) adm_bootstrap_output=${1#*=} ;;
+        --runtime-dir=*) adm_runtime=${1#*=} ;;
+        --planner-backend=*) adm_planner_backend=${1#*=} ;;
+        --out=*) adm_out=${1#*=} ;;
+        --root=*) adm_root=${1#*=} ;;
+        --help|-h) usage; exit 0 ;;
+        *) usage; exit 2 ;;
+    esac
+    shift
+done
+
+if [ "$selftest" -eq 1 ]; then
+    sh "$root/scripts/check/check-bootstrap-planner-admission-producer.shs"
+    exit $?
+fi
+
+[ -n "$adm_target" ] && [ -n "$adm_reason" ] && [ -n "$adm_parent" ] || { usage; exit 2; }
+case "$adm_planner_backend" in llvm|llvm-lib|cranelift) ;; *) adm_fail planner-backend-unsupported ;; esac
+
+adm_root=$(bootstrap_planner_v2_canonical_dir "$adm_root") || adm_fail root-not-canonical
+bootstrap_planner_v2_reason_allowed "$adm_target" "$adm_reason" || adm_fail typed-reason-not-allowed-for-target
+
+physical_cwd=$(pwd -P) || adm_fail cwd-not-canonical
+if [ -z "$adm_bootstrap_output" ]; then
+    # Ambient centralized storage is the default ONLY for the real worktree it
+    # was initialized for; any other --root gets that root's own build/bootstrap.
+    if [ "$adm_root" = "$root" ] && [ -n "${SIMPLE_BOOTSTRAP_BUILD_ROOT:-}" ]; then
+        adm_bootstrap_output=$SIMPLE_BOOTSTRAP_BUILD_ROOT
+    else
+        adm_bootstrap_output="$adm_root/build/bootstrap"
+    fi
+fi
+case "$adm_bootstrap_output" in /*) ;; *) adm_bootstrap_output="$physical_cwd/$adm_bootstrap_output" ;; esac
+adm_bootstrap_output=$(bootstrap_planner_v2_canonical_dir "$adm_bootstrap_output") || adm_fail bootstrap-output-missing
+bootstrap_stage3_resume_output_path "$adm_bootstrap_output" "$adm_root" \
+    "${SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT:-}" ||
+    adm_fail bootstrap-output-outside-allowlisted-root
+adm_bootstrap_output=$BOOTSTRAP_STAGE3_RESUME_OUTPUT
+
+case "$adm_parent" in /*) ;; *) adm_parent="$physical_cwd/$adm_parent" ;; esac
+if [ -z "$adm_runtime" ]; then adm_runtime="$adm_root/src/runtime"; fi
+case "$adm_runtime" in /*) ;; *) adm_runtime="$physical_cwd/$adm_runtime" ;; esac
+
+# --- 2. parent authority -----------------------------------------------------
+# The parent must be a stage2 artifact carrying sanity + provenance evidence.
+# A Rust seed, a hand-placed binary, or a stage2 dir with no evidence is
+# refused: the whole point of v2 is that admission descends from an admitted
+# parent, so an unverifiable parent must not produce an authoritative receipt.
+stage2_root="$adm_bootstrap_output/stage2"
+case "$adm_parent" in
+    "$stage2_root"/*) ;;
+    *) adm_fail parent-compiler-not-under-build-bootstrap-stage2 ;;
+esac
+parent_file=$(bootstrap_planner_v2_canonical_file "$adm_parent") || adm_fail parent-compiler-missing-or-not-canonical
+parent_dir=$(dirname -- "$parent_file")
+sanity_file="$parent_dir/stage2-sanity.receipt"
+prov_file="$parent_dir/stage2-provenance.receipt"
+bootstrap_planner_v2_canonical_file "$sanity_file" >/dev/null 2>&1 || adm_fail parent-stage2-sanity-unavailable
+bootstrap_planner_v2_canonical_file "$prov_file" >/dev/null 2>&1 || adm_fail parent-stage2-provenance-unavailable
+
+parent_field() {
+    pf_file=$1 pf_key=$2
+    [ "$(grep -c "^${pf_key}=" "$pf_file" 2>/dev/null || true)" -eq 1 ] || return 1
+    sed -n "s/^${pf_key}=//p" "$pf_file"
+}
+parent_sha=$(bootstrap_planner_v2_hash_file "$parent_file")
+[ "$(parent_field "$sanity_file" schema || true)" = simple-bootstrap-stage2-parent-sanity-v1 ] || adm_fail parent-stage2-sanity-schema-mismatch
+[ "$(grep -c '^stage2-sanity: pass$' "$sanity_file" 2>/dev/null || true)" -eq 1 ] || adm_fail parent-stage2-sanity-not-pass
+[ "$(parent_field "$sanity_file" candidate_sha256 || true)" = "$parent_sha" ] || adm_fail parent-stage2-sanity-candidate-mismatch
+[ "$(parent_field "$prov_file" schema || true)" = simple-bootstrap-stage2-parent-provenance-v1 ] || adm_fail parent-stage2-provenance-schema-mismatch
+[ "$(grep -c '^stage2-provenance: pure-simple$' "$prov_file" 2>/dev/null || true)" -eq 1 ] || adm_fail parent-stage2-provenance-not-pure-simple
+case "$(parent_field "$prov_file" authority || true)" in
+    explicit-full-bootstrap-stage2-trust-root|\
+    admitted-pure-simple-runtime-stage2-trust-root) ;;
+    *) adm_fail parent-stage2-provenance-authority-mismatch ;;
+esac
+[ "$(parent_field "$prov_file" candidate_sha256 || true)" = "$parent_sha" ] || adm_fail parent-stage2-provenance-candidate-mismatch
+admission_file=$(parent_field "$sanity_file" admission_receipt_path || true)
+[ -n "$admission_file" ] && [ "$admission_file" = "$(parent_field "$prov_file" admission_receipt_path || true)" ] || adm_fail parent-stage2-admission-path-mismatch
+admission_file=$(bootstrap_planner_v2_canonical_file "$admission_file") || adm_fail parent-stage2-admission-unavailable
+case "$admission_file" in "$adm_bootstrap_output"/*) ;; *) adm_fail parent-stage2-admission-outside-bootstrap-output ;; esac
+admission_sha=$(bootstrap_planner_v2_hash_file "$admission_file")
+[ "$(parent_field "$sanity_file" admission_receipt_sha256 || true)" = "$admission_sha" ] || adm_fail parent-stage2-sanity-admission-mismatch
+[ "$(parent_field "$prov_file" admission_receipt_sha256 || true)" = "$admission_sha" ] || adm_fail parent-stage2-provenance-admission-mismatch
+admission_candidate=$(parent_field "$admission_file" candidate_path || true)
+admission_source=$(parent_field "$admission_file" source_snapshot_path || true)
+admission_runtime=$(parent_field "$admission_file" runtime_snapshot_path || true)
+admission_tool=$(parent_field "$admission_file" tool_authority_path || true)
+admission_args_sha=$(parent_field "$admission_file" build_args_sha256 || true)
+admission_sanity=$(parent_field "$admission_file" sanity_evidence_path || true)
+admission_receiver=$(parent_field "$admission_file" receiver_evidence_path || true)
+admission_root=$(dirname -- "$(dirname -- "$admission_file")")
+# The receipt binds the immutable candidate's canonical absolute path. Both
+# native artifact names are valid (Windows uses .exe); never replace that
+# binding with a POSIX-only guess or accept an arbitrary receipt path.
+case "$admission_candidate" in
+    "$admission_root/stage2-admitted/simple"|\
+    "$admission_root/stage2-admitted/simple.exe") ;;
+    *) adm_fail parent-stage2-admission-candidate-path-invalid ;;
+esac
+admission_source=$admission_root/source-inputs-before.txt
+admission_runtime=$admission_root/runtime-admitted.txt
+admission_tool=$admission_root/tool-authority-before.txt
+admission_sanity=$admission_root/stage2-sanity.env
+admission_receiver=$admission_root/stage2-receiver.env
+bootstrap_stage3_verify_stage2_admission_receipt \
+    "$admission_file" "$admission_file" "$admission_candidate" "$admission_candidate" \
+    "$admission_source" "$admission_source" "$admission_runtime" "$admission_runtime" \
+    "$admission_root/stage2-runtime-authority" "$admission_root/stage2-runtime-authority" \
+    "$admission_tool" "$admission_tool" "$admission_args_sha" \
+    "$admission_sanity" "$admission_sanity" "$(dirname -- "$admission_sanity")" \
+    "$admission_receiver" "$admission_receiver" \
+    "$(dirname -- "$admission_receiver")/stage2-receiver.log" "$(dirname -- "$admission_receiver")/stage2-receiver.log" \
+    "$root" || adm_fail parent-stage2-admission-invalid
+[ "$(bootstrap_planner_v2_hash_file "$admission_candidate")" = "$parent_sha" ] || adm_fail parent-stage2-admission-candidate-mismatch
+
+# Reuse the entire canonical parent verifier when refreshing a generation from
+# an admitted Phase 2. Do not synthesize a weaker runtime-provenance receipt or
+# compile a planner just to establish the already measured parent authority.
+if [ "$validate_parent_only" -eq 1 ]; then
+    printf 'parent_path=%s\nparent_sha256=%s\nparent_admission_receipt=%s\n' \
+        "$parent_file" "$parent_sha" "$admission_file"
+    printf 'parent_runtime_path=%s\nparent_runtime_snapshot=%s\nparent_runtime_snapshot_sha256=%s\n' \
+        "$admission_root/stage2-runtime-authority" "$admission_runtime" \
+        "$(bootstrap_planner_v2_hash_file "$admission_runtime")"
+    exit 0
+fi
+
+# --- MSVC lane environment for the planner build -----------------------------
+# An MSVC-triple parent must build its planner on the MSVC lane. The compiler
+# selects the Windows ABI from SIMPLE_LINKER_FLAVOR / SIMPLE_WINDOWS_ABI and
+# defaults to the llvm-mingw (gnu) lane when they are unset
+# (src/compiler/70.backend/backend/llvm_target.spl:37-42,
+# runtime_compiler.spl:120-125). bootstrap-from-scratch.sh derives and exports
+# both, but this producer is also run out of band: measured 2026-11-22 (ledger
+# W19), a run with only LIB/INCLUDE exported failed `planner-build-failed`
+# rc=64 while the same command with windows-msvc-bootstrap-env.shs sourced
+# produced the receipt. LIB/INCLUDE carry neither selector, so the planner build
+# fell to the gnu lane against an MSVC runtime authority. Source the canonical
+# lane env when either selector is missing (never when both are already set,
+# so the in-run path is untouched), then fail naming any variable still absent.
+# See doc/08_tracking/bug/planner_smoke_refusal_exit_status_lost_windows_2026-11-22.md
+case "$parent_dir" in
+    *-windows-msvc)
+        if [ "${SIMPLE_WINDOWS_ABI:-}" != msvc ] || [ "${SIMPLE_LINKER_FLAVOR:-}" != msvc ]; then
+            adm_msvc_env="$adm_root/scripts/setup/windows-msvc-bootstrap-env.shs"
+            [ -f "$adm_msvc_env" ] || adm_fail msvc-lane-env-script-missing
+            echo "bootstrap-admission-note: msvc parent with SIMPLE_WINDOWS_ABI=${SIMPLE_WINDOWS_ABI:-<unset>} SIMPLE_LINKER_FLAVOR=${SIMPLE_LINKER_FLAVOR:-<unset>}; sourcing $adm_msvc_env" >&2
+            SIMPLE_PROJECT_ROOT=$adm_root
+            export SIMPLE_PROJECT_ROOT
+            set +u
+            if . "$adm_msvc_env" >&2; then adm_msvc_env_rc=0; else adm_msvc_env_rc=$?; fi
+            set -u
+            [ "$adm_msvc_env_rc" -eq 0 ] || adm_fail msvc-lane-env-unavailable
+        fi
+        [ "${SIMPLE_WINDOWS_ABI:-}" = msvc ] || adm_fail msvc-lane-env-missing-SIMPLE_WINDOWS_ABI
+        [ "${SIMPLE_LINKER_FLAVOR:-}" = msvc ] || adm_fail msvc-lane-env-missing-SIMPLE_LINKER_FLAVOR
+        ;;
+esac
+
+planner_source="$adm_root/src/app/cli/bootstrap_reason_planner.spl"
+bootstrap_planner_v2_canonical_file "$planner_source" >/dev/null || adm_fail planner-source-missing
+bootstrap_planner_v2_canonical_dir "$adm_runtime" >/dev/null || adm_fail runtime-dir-missing
+case "$adm_runtime" in "$adm_root"/*) ;; *) adm_fail runtime-dir-outside-root ;; esac
+
+# --- 1. pre-exec lock --------------------------------------------------------
+lock_dir="$adm_bootstrap_output/admission/.lock"
+mkdir -p "$adm_bootstrap_output/admission"
+mkdir "$lock_dir" 2>/dev/null || adm_fail admission-lock-held
+trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT HUP INT TERM
+
+# --- 3. measure --------------------------------------------------------------
+sanity_sha=$(bootstrap_planner_v2_hash_file "$sanity_file")
+prov_sha=$(bootstrap_planner_v2_hash_file "$prov_file")
+planner_source_sha=$(bootstrap_planner_v2_hash_file "$planner_source")
+
+stage=$(mktemp -d "${SIMPLE_BOOTSTRAP_TMP_ROOT}/simple-admission.XXXXXX")
+trap 'rm -rf -- "$stage"; rmdir "$lock_dir" 2>/dev/null || true' EXIT HUP INT TERM
+
+# Runtime snapshot: sorted relative-path + sha256 over every runtime file, so
+# the digest names content rather than a directory mtime.
+( cd "$adm_runtime" && find . -type f ! -path './vendor/*' -print0 |
+    LC_ALL=C sort -z |
+    xargs -0 -r sh -c '. "$1"; shift; bootstrap_planner_v2_sha256 -- "$@"' \
+        sh "$root/scripts/check/lib/bootstrap-planner-admission-bound.shs" \
+    ) >"$stage/runtime.snapshot" || adm_fail runtime-snapshot-unavailable
+runtime_sha=$(bootstrap_planner_v2_hash_file "$stage/runtime.snapshot")
+
+# Source closure: the planner imports no modules (only externs), so its closure
+# is itself plus the runtime extern surface it names. Recorded explicitly.
+{
+    printf 'closure-schema: simple-planner-source-closure-v1\n'
+    printf '%s  %s\n' "$planner_source_sha" "src/app/cli/bootstrap_reason_planner.spl"
+    grep -n '^extern fn ' "$planner_source" || true
+} >"$stage/planner-source-closure.snapshot"
+closure_sha=$(bootstrap_planner_v2_hash_file "$stage/planner-source-closure.snapshot")
+
+{
+    printf 'git-head: %s\n' "$(cd "$adm_root" && git rev-parse HEAD 2>/dev/null || echo unknown)"
+    printf 'git-dirty-paths:\n'
+    ( cd "$adm_root" && git status --porcelain 2>/dev/null || true )
+} >"$stage/git-state.txt"
+
+scope_key=$(printf '%s:%s\n' "$runtime_sha" "$closure_sha" | bootstrap_planner_v2_hash_stdin) || adm_fail scope-key-unavailable
+adm_dir=$(bootstrap_planner_v2_admission_dir "$adm_bootstrap_output" "$scope_key" "$adm_target") || adm_fail admission-dir-unavailable
+rm -rf -- "$adm_dir"
+mkdir -p "$adm_dir"
+adm_dir=$(bootstrap_planner_v2_canonical_dir "$adm_dir") || adm_fail admission-dir-not-canonical
+cp -- "$stage/runtime.snapshot" "$adm_dir/runtime.snapshot"
+cp -- "$stage/planner-source-closure.snapshot" "$adm_dir/planner-source-closure.snapshot"
+cp -- "$stage/git-state.txt" "$adm_dir/git-state.txt"
+git_sha=$(bootstrap_planner_v2_hash_file "$adm_dir/git-state.txt")
+
+# --- 4. build the planner with the parent compiler ---------------------------
+# --entry-closure: compile ONLY the modules reachable from the planner entry.
+# Without it the parent compiles the entire stdlib, including the baremetal boot
+# stubs under src/lib/nogc_async_mut_noalloc/baremetal/, whose inline-asm operand
+# placeholders the stale parent cannot lower -- an assembler error in code the
+# one-file planner never calls. The closure is exactly what the closure snapshot
+# already records, so narrowing the compile set does not narrow the receipt.
+#
+# Source inventory admission owns paths relative to the real checkout. A fresh
+# temporary cwd makes every absolute source selector appear outside that owner.
+# Keep cwd at the measured checkout, with an explicit admitted runtime provider
+# and a private planner cache so ambient repo-root archives are never selected.
+# Closure receipts bind logical source roots, so selectors must be checkout-relative.
+# That includes --entry. On Windows an absolute "$planner_source" reaches the
+# parent as C:/... (MSYS argv conversion) while its cwd reads back as C:\...,
+# so the frozen cold-entry route cannot strip the checkout prefix and probes
+# <snapshot>/C:/... -> "frozen cold entry rejected: artifact-unavailable".
+planner_entry_rel=src/app/cli/bootstrap_reason_planner.spl
+[ "$adm_root/$planner_entry_rel" = "$planner_source" ] || adm_fail planner-entry-not-checkout-relative
+build_planner_out=$(bootstrap_planner_v2_planner_path "$adm_dir" "$parent_file") || adm_fail planner-path-invalid
+planner_build_argv=$(bootstrap_planner_v2_canonical_build_argv_text \
+    "$parent_file" "$adm_planner_backend" \
+    "$admission_root/stage2-runtime-authority" \
+    "$adm_dir/planner-cache" "$planner_entry_rel" "$build_planner_out")
+planner_build_argv_sha=$(bootstrap_planner_v2_hash_text "$planner_build_argv") || adm_fail planner-build-argv-unavailable
+# Default to the per-file worker pool (SIMPLE_FILE_WORKERS=1 when unset);
+# explicit caller SIMPLE_FILE_WORKERS=0 opts out to the two-pass phase route.
+# Prebuilt Stage 2 binaries predating the clang IR-to-object cutover could
+# intermittently hit an inert per-unit-child spawn (`llc-no-object`,
+# doc/08_tracking/bug/per_file_pool_llc_spawn_flaky_noop_2026-11-05.md).
+# Run the canonical argv on the per-file default first, and ONLY on that exact
+# spawn-noop signature retry once cleanly (keeping planner_build_argv_sha
+# identical by reusing the exact `$adm_dir/planner-cache` path).
+adm_run_planner_build() {
+    # The ambient SIMPLE_HIR_CACHE_DIR points into the stage2 native cache,
+    # which is sealed read-only once Stage 2 admission completes; a warm
+    # rerun's planner build then cannot create its per-file worker ledger
+    # (queue-<pid>-N / mir-queue-<pid>-N). Keep the planner's HIR/MIR ledger
+    # in an admission-owned dir instead.
+    # doc/08_tracking/bug/managed_planner_build_sealed_stage2_native_cache_2026-11-25.md
+    ( cd "$adm_root" && SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_BOOTSTRAP=1 SIMPLE_FILE_WORKERS="$1" SIMPLE_RUNTIME_PATH="$admission_root/stage2-runtime-authority" SIMPLE_HIR_CACHE_DIR="$adm_dir/planner-hir-cache" "$parent_file" \
+        native-build "--backend=$adm_planner_backend" --source src/app/cli --source src/lib \
+        --runtime-path "$admission_root/stage2-runtime-authority" --runtime-bundle core-c-bootstrap \
+        --cache-dir "$adm_dir/planner-cache" \
+        --entry-closure --entry "$planner_entry_rel" -o "$build_planner_out" ) >"$adm_dir/planner-build.log" 2>&1
+}
+adm_requested_fw=${SIMPLE_FILE_WORKERS:-1}
+if ! adm_run_planner_build "$adm_requested_fw"; then
+    if [ -z "${SIMPLE_FILE_WORKERS:-}" ] && grep -Eq 'llc-no-object|llc produced no object file|Failed to read compiled object file' "$adm_dir/planner-build.log"; then
+        cp "$adm_dir/planner-build.log" "$adm_dir/planner-build.attempt1.log" 2>/dev/null || :
+        rm -rf "$adm_dir/planner-cache" "$build_planner_out"
+        if ! adm_run_planner_build 1; then
+            if grep -Eq 'llc-no-object|llc produced no object file|Failed to read compiled object file' "$adm_dir/planner-build.log"; then
+                cp "$adm_dir/planner-build.log" "$adm_dir/planner-build.attempt2.log" 2>/dev/null || :
+                rm -rf "$adm_dir/planner-cache" "$build_planner_out"
+                adm_run_planner_build 0 || adm_fail planner-build-failed
+            else
+                adm_fail planner-build-failed
+            fi
+        fi
+    else
+        adm_fail planner-build-failed
+    fi
+fi
+# A per-file pool that cannot admit two workers (low reported free memory, e.g.
+# a Hyper-V ballooned guest) aborts the closure, yet native-build still exits 0
+# with no executable. Retry once on the phase route, as for the spawn-noop case.
+if [ ! -x "$build_planner_out" ] && [ -z "${SIMPLE_FILE_WORKERS:-}" ] &&
+    grep -q 'per-file worker pool refused' "$adm_dir/planner-build.log"; then
+    cp "$adm_dir/planner-build.log" "$adm_dir/planner-build.pool-refused.log" 2>/dev/null || :
+    rm -rf "$adm_dir/planner-cache" "$build_planner_out"
+    adm_run_planner_build 0 || adm_fail planner-build-failed
+fi
+[ -x "$build_planner_out" ] || adm_fail planner-build-produced-no-executable
+planner_sha=$(bootstrap_planner_v2_hash_file "$build_planner_out")
+
+# --- 5. execute under the canonical argv/env --------------------------------
+# The digests below are hashed from the argv/env actually used for this exec,
+# which the verifier re-derives from the receipt fields. Both sides read the
+# same two functions in the bound library, so they cannot drift apart.
+auth_path="$adm_dir/authorization.receipt"
+argv_text=$(bootstrap_planner_v2_canonical_argv_text \
+    "$build_planner_out" "$adm_reason" "$adm_target" \
+    "$parent_sha" "$runtime_sha" "$closure_sha" "$planner_sha" "$auth_path")
+env_text=$(bootstrap_planner_v2_canonical_env_text "$adm_runtime")
+argv_sha=$(bootstrap_planner_v2_hash_text "$argv_text")
+env_sha=$(bootstrap_planner_v2_hash_text "$env_text")
+
+planner_rc=0
+# The exec must carry EXACTLY what canonical_env_text declares -- the receipt's
+# build_env_sha256 is hashed from that text and re-derived by the verifier, so
+# both sides read the same helper and cannot drift.  Empty on Unix, where the
+# expansion vanishes and this line is byte-for-byte the previous command.
+# See bootstrap_planner_v2_msys_arg_conv_excl for why Windows needs it.
+adm_env_excl=$(bootstrap_planner_v2_msys_arg_conv_excl)
+adm_env_excl_arg=''
+[ -n "$adm_env_excl" ] && adm_env_excl_arg="MSYS2_ARG_CONV_EXCL=$adm_env_excl"
+env -i LC_ALL=C LANG=C TZ=UTC PATH=/usr/bin:/bin SOURCE_DATE_EPOCH=0 \
+    ${adm_env_excl_arg} \
+    SIMPLE_BOOTSTRAP=1 SIMPLE_RUNTIME_PATH="$adm_runtime" \
+    "$build_planner_out" \
+    "--bootstrap-reason=$adm_reason" \
+    "--bootstrap-target=$adm_target" \
+    "--parent-compiler-sha256=$parent_sha" \
+    "--runtime-snapshot-sha256=$runtime_sha" \
+    "--planner-source-closure-sha256=$closure_sha" \
+    "--planner-sha256=$planner_sha" \
+    "--bootstrap-receipt=$auth_path" >"$adm_dir/planner-stdout.txt" 2>&1 || planner_rc=$?
+[ "$planner_rc" -eq 0 ] || adm_fail planner-execution-nonzero-exit
+bootstrap_planner_v2_canonical_file "$auth_path" >/dev/null || adm_fail planner-emitted-no-authorization
+
+expected_auth=$(bootstrap_planner_v2_authorization_text \
+    "$adm_target" "$adm_reason" "$parent_sha" "$runtime_sha" "$closure_sha" "$planner_sha")
+[ "$(cat -- "$auth_path")" = "$expected_auth" ] || adm_fail authorization-text-mismatch
+
+# --- 6. negative smoke check -------------------------------------------------
+# An admitted planner must REFUSE an untyped reason. A planner that accepts
+# anything is not a policy gate, so we prove refusal before trusting its pass.
+smoke_rc=0
+# Same MSYS argv-conversion exclusion as the positive exec above: without it
+# the target reaches a native planner as /bootstrap:stage3, so any refusal is
+# about the mangled TARGET rather than the untyped reason and the smoke stops
+# proving what it claims. Empty on Unix, where this line is unchanged.
+env -i LC_ALL=C LANG=C TZ=UTC PATH=/usr/bin:/bin SOURCE_DATE_EPOCH=0 \
+    ${adm_env_excl_arg} \
+    SIMPLE_BOOTSTRAP=1 SIMPLE_RUNTIME_PATH="$adm_runtime" \
+    "$build_planner_out" \
+    '--bootstrap-reason=none' \
+    "--bootstrap-target=$adm_target" \
+    "--parent-compiler-sha256=$parent_sha" \
+    "--runtime-snapshot-sha256=$runtime_sha" \
+    "--planner-source-closure-sha256=$closure_sha" \
+    "--planner-sha256=$planner_sha" \
+    "--bootstrap-receipt=$stage/smoke.receipt" >"$stage/smoke.out" 2>&1 || smoke_rc=$?
+# The refusal TEXT is authoritative as well as the status. Measured 2026-11-22
+# on the Windows MSVC lane (release 8dae652711e, ledger W19): the in-run planner
+# printed `bootstrap-policy-error: typed-reason-required` yet the process exit
+# status read back here was 0, so the producer reported it had ACCEPTED the
+# untyped reason -- the opposite of what it printed. The status read above is
+# direct (no pipe, tee or subshell); the 0 came from the planner process itself,
+# while a standalone run of the same source exited 2. A planner that refuses
+# in words and writes no receipt has refused; the receipt check below stays
+# unconditional, so a "refusal" that still wrote a receipt is never admitted.
+# See doc/08_tracking/bug/planner_smoke_refusal_exit_status_lost_windows_2026-11-22.md
+smoke_refused_text=no
+if grep -Eq '^bootstrap-policy-error: typed-reason-required[[:space:]]*$' "$stage/smoke.out"; then
+    smoke_refused_text=yes
+fi
+if [ "$smoke_rc" -eq 0 ] && [ "$smoke_refused_text" = yes ]; then
+    echo "bootstrap-admission-note: planner printed typed-reason-required but exited 0; counting the smoke as refused by its text (exit status recorded as 0 in planner-smoke.txt)" >&2
+fi
+if [ "$smoke_rc" -eq 0 ] && [ "$smoke_refused_text" = no ]; then
+    # $stage is removed on exit, so keep the transcript in the admission dir;
+    # a zero exit is otherwise undiagnosable. The check itself is unchanged.
+    cp -- "$stage/smoke.out" "$adm_dir/planner-smoke-accepted.out" 2>/dev/null || :
+    smoke_bytes=$(wc -c <"$stage/smoke.out" 2>/dev/null || echo unknown)
+    echo "bootstrap-admission-note: smoke transcript ($smoke_bytes bytes) kept at $adm_dir/planner-smoke-accepted.out; first lines:" >&2
+    head -n 20 -- "$stage/smoke.out" >&2 2>/dev/null || :
+    adm_fail planner-smoke-accepted-untyped-reason
+fi
+[ ! -e "$stage/smoke.receipt" ] || adm_fail planner-smoke-wrote-receipt-on-refusal
+{
+    printf 'smoke-schema: simple-planner-smoke-v1\n'
+    printf 'untyped-reason-exit: %s\n' "$smoke_rc"
+    printf 'untyped-reason-refusal-text: %s\n' "$smoke_refused_text"
+    printf 'untyped-reason-wrote-receipt: no\n'
+    cat -- "$stage/smoke.out"
+} >"$adm_dir/planner-smoke.txt"
+smoke_sha=$(bootstrap_planner_v2_hash_file "$adm_dir/planner-smoke.txt")
+auth_sha=$(bootstrap_planner_v2_hash_file "$auth_path")
+
+# --- 7. re-measure, then emit ------------------------------------------------
+# The lock has been held throughout; re-hashing proves it, so the receipt
+# describes one consistent instant rather than a drifting tree.
+[ "$(bootstrap_planner_v2_hash_file "$parent_file")" = "$parent_sha" ] || adm_fail parent-compiler-changed-during-admission
+[ "$(bootstrap_planner_v2_hash_file "$planner_source")" = "$planner_source_sha" ] || adm_fail planner-source-changed-during-admission
+[ "$(bootstrap_planner_v2_hash_file "$build_planner_out")" = "$planner_sha" ] || adm_fail planner-changed-during-admission
+[ "$(bootstrap_planner_v2_hash_file "$adm_dir/runtime.snapshot")" = "$runtime_sha" ] || adm_fail runtime-snapshot-changed-during-admission
+
+if [ -z "$adm_out" ]; then adm_out="$adm_dir/planner-admission-v2.env"; fi
+case "$adm_out" in /*) ;; *) adm_out="$PWD/$adm_out" ;; esac
+platform=$(uname -m 2>/dev/null || echo unknown)
+
+{
+    printf 'schema=simple-bootstrap-planner-admission-v3\n'
+    printf 'status=pass\n'
+    printf 'platform=%s\n' "$platform"
+    printf 'target=%s\n' "$adm_target"
+    printf 'reason=%s\n' "$adm_reason"
+    printf 'parent_compiler_path=%s\n' "$parent_file"
+    printf 'parent_compiler_sha256=%s\n' "$parent_sha"
+    printf 'parent_stage2_sanity_path=%s\n' "$sanity_file"
+    printf 'parent_stage2_sanity_sha256=%s\n' "$sanity_sha"
+    printf 'parent_stage2_provenance_path=%s\n' "$prov_file"
+    printf 'parent_stage2_provenance_sha256=%s\n' "$prov_sha"
+    printf 'runtime_dir=%s\n' "$adm_runtime"
+    printf 'runtime_snapshot_path=%s\n' "$adm_dir/runtime.snapshot"
+    printf 'runtime_snapshot_sha256=%s\n' "$runtime_sha"
+    printf 'planner_source_path=%s\n' "$planner_source"
+    printf 'planner_source_sha256=%s\n' "$planner_source_sha"
+    printf 'planner_source_closure_snapshot_path=%s\n' "$adm_dir/planner-source-closure.snapshot"
+    printf 'planner_source_closure_snapshot_sha256=%s\n' "$closure_sha"
+    printf 'git_state_path=%s\n' "$adm_dir/git-state.txt"
+    printf 'git_state_sha256=%s\n' "$git_sha"
+    printf 'build_argv_sha256=%s\n' "$argv_sha"
+    printf 'build_env_sha256=%s\n' "$env_sha"
+    printf 'planner_build_backend=%s\n' "$adm_planner_backend"
+    printf 'planner_build_argv_sha256=%s\n' "$planner_build_argv_sha"
+    printf 'cache_scope_key=%s\n' "$scope_key"
+    printf 'planner_path=%s\n' "$build_planner_out"
+    printf 'planner_sha256=%s\n' "$planner_sha"
+    printf 'planner_smoke_path=%s\n' "$adm_dir/planner-smoke.txt"
+    printf 'planner_smoke_sha256=%s\n' "$smoke_sha"
+    printf 'authorization_receipt_path=%s\n' "$auth_path"
+    printf 'authorization_receipt_sha256=%s\n' "$auth_sha"
+} >"$adm_out"
+
+bootstrap_planner_v2_verify "$adm_out" "$adm_root" || adm_fail produced-receipt-fails-own-verifier
+echo "bootstrap-admission: produced $adm_out"

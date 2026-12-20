@@ -1,0 +1,36 @@
+# Reproducer spec for stage2_cranelift_hir_codec_break_reencode_segv_2026-10-19:
+# An unlabeled `break` lowers to `HirExprKind.Break(label: "", value: None)`.
+# Encoding, decoding, and re-encoding that module via `hir_module_encode` /
+# `hir_module_decode` must round-trip cleanly without faulting or corrupting
+# the two-slot enum payload.
+#
+# @cover src/compiler/20.hir/generated/hir_codec.spl
+# @cover src/compiler/20.hir/hir_codec_support.spl
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.statements.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode}
+
+fn _lower_break_probe(src: text) -> HirModule:
+    val parsed = parse_full_frontend(src, "break_probe.spl", "break_probe", Logger(level: 0))
+    var hl = HirLowering.with_filename("break_probe.spl")
+    hl.lower_module(parsed)
+
+val BREAK_SRC = "fn f() -> i64:\n    loop:\n        break\n    0\n\nfn g(n: i64) -> i64:\n    var i = 0\n    while i < n:\n        if i == 3:\n            break\n        i = i + 1\n    i\n"
+
+describe "HIR codec round trip on unlabeled break":
+    it "encodes, decodes, and re-encodes unlabeled break modules without faulting":
+        val hm = _lower_break_probe(BREAK_SRC)
+        val blob = hir_module_encode(hm)
+        expect(blob != "").to_equal(true)
+        val decoded = hir_module_decode(blob)
+        expect(decoded.is_some()).to_equal(true)
+        val reencoded = hir_module_encode(decoded.unwrap())
+        expect(reencoded.len()).to_equal(blob.len())
+        expect(reencoded == blob).to_equal(true)

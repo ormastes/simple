@@ -1,0 +1,26 @@
+# A12 allocation lifecycle and A16 parallel reduction admission
+
+Status: pending a qualified runtime and an agreed matched representation. Do not substitute related legacy workloads for these IDs.
+
+## A12 — allocate, traverse and release
+
+Use a deterministic fixed-size record corpus with explicit live-set sizes, identical values and traversal order. Record object count and an independently computed digest. Prepare and traverse the same number of records, and prove the release boundary rather than assuming that process exit or clearing a container releases all records.
+
+Existing ownership and registry controls (scripts/check/check-memory-deallocation-ownership.shs and scripts/check/check-allocation-registry-churn.shs) are useful prerequisites. They do not by themselves establish that a cross-language fixture has equivalent object representation, ownership, allocator lifetime or live-set policy. A dense array or a foreign allocator call is a separate diagnostic lane. Match ordinary language allocator modes first; document tracing/collection/purge policy and distinguish allocated, live, committed and resident quantities.
+
+Acceptance: small exact record vectors, empty corpus, varying live-set sizes, checked allocation failure, post-release lifecycle/ownership evidence, independent full digest, and repeated process-level samples with normal allocator policy. No forced collection or explicit purge in the main comparison unless every lane is intentionally matched.
+
+## A16 — parallel reduction
+
+Use the existing concurrency owner and evidence contract in test/05_perf/stress/multicore_green_cross_language_gate_spec.spl rather than relabeling cooperative scheduling as native multicore work. Specify an identical fixed total input, deterministic independent reduction oracle, worker counts 1/2/4 where supported, and real completion/join. Preserve safe array checks and data ownership: workers return private partial results, and the parent reduces them in a deterministic order.
+
+For hosted multicore green, require actual runtime-pool execution evidence (MulticoreGreenHandle.used_runtime_pool()), acquire a supported worker provider with an admitted runtime, and pin Go GOMAXPROCS to the same CPU worker count. Native thread, cooperative-green and multicore-green modes stay separate. Do not time startup/fanout alone as a reduction throughput metric. Missing providers, unavailable cores or failed execution are explicit unavailable/failed rows, never zero or PASS.
+
+Acceptance: exact independent result for no work and nondivisible input sizes, unchanged total work across worker counts, no data race or unsafe bounds shortcut, joined worker cleanup, separate first-task/steady/peak memory observations and per-mode provenance. Actual matched A12/A16 fixture qualification remains pending; no completed benchmark or speed claim is made.
+
+## Narrow source fixtures implemented, qualification pending
+
+- `alloc_u32_owned`: explicit single-owner 16-u32 record allocation, traversal and release, live set at most one record. CLI count 0..1000000. C `malloc/free` and Rust `Vec` allocation/drop are the only initial peers; Go/GC comparison and general object-node/live-set ladders remain pending. Simple uses the existing sole-owner heap release helper and refuses unsupported interpreter ownership semantics and actual active or paused ambient transient scopes before allocation. The new scope-refusal regression is pending native SSpec execution. The `witness` argument checks allocator capacity counters before, during and after each release; this diagnostic is separate from clean timing. Admission requires a passing nonzero witness from the same independently identified artifact, not only its digest or eventual process exit. Record logical u32 values and actual allocation representation before comparing memory. Expected digests n=0:0, 1:857081086, 17:853125421, 1000:201818653.
+- `parallel_reduce_pool`: deterministic fixed total work count 0..10000000 and worker counts 1/2/4, private partials, explicit joins, checked runtime-pool handle witness and actual post-join worker count in the fresh process (zero/partial startup rejected), and exit 77 without success output if provider admission fails. Go configures GOMAXPROCS exactly; native OS-thread and cooperative modes are not equivalent. Expected sums n=0:0, 1:12345, 3:116327, 17:550226, 10000:327015189. Provider-backed positive SSpec is mandatory; a pure range result or a false-witness rejection alone does not prove a worker pool.
+
+Evidence at source staging: 22 C/Rust peer control assertions and 24 Go peer controls passed. A focused old-host P1 emission of the exact A12 kernel and pure A16 range owner linked with current runtime owners after specifying their required `SIMPLE_CORE_C_STANDALONE` build definition. It passed exact output and exit checks, including actual A12 release capacity witness at n=17 and ordinary digest at n=1000. This source-component control is not the full fixture executable or an integrated SSpec. No actual provider-backed worker execution, integrated SSpec, startup, memory or performance result is claimed. Register qualified rows only after the native artifact and provider witness gates pass on an admitted host.

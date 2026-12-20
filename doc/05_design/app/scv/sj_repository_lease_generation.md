@@ -1,0 +1,24 @@
+# SJ repository lease generations
+
+All participating writers use the same private repository root and trust its directory ancestry. A clean upgrade requires old writers to stop. Existing occupied or incomplete lease directories require offline inspection. Recovery has no timeout that can evict a running writer.
+
+| Operation | Condition for acknowledgement |
+| --- | --- |
+| Acquire | The owner creates `.sj/lease` with exclusive mode-0700 mkdir. It writes the human label and the SHA-256 digest of fresh, checked 128-bit OS entropy to two exclusive files. It synchronizes both files, the leaf and its parent, then checks the complete marker bytes. The caller receives the generation secret. |
+| Perform held work | The caller retains the secret through its final mutation. Helpers that accept an existing generation check both marker files against its digest. All work under a generation must complete before its owner releases it. |
+| Release | After validating both files, the caller must successfully unlink the generation-specific claim before touching shared names. Exactly one releaser can win that unlink. It removes the shared marker and the empty leaf nonrecursively, then synchronizes the parent. The caller can acknowledge its release even when a successor has acquired the leaf. |
+
+The checked entropy provider supplies fresh generation secrets. Reused labels have no authority. The on-disk marker and claim contain only the digest, label and format version. The trusted directory assumption covers intermediate path components and cooperating writers through each operation. An unexpected child can keep the directory occupied after a failed release. An I/O or synchronization failure after taking or consuming a claim requires reconciliation before callers can assume the mutation completed.
+
+The legacy label-only acquire and release entry points return an error without mutating the repository. Read-only occupancy and label observations remain available. The table describes the required acknowledgement contract. On POSIX, the selected native provider calls `fsync` on the opened path. The owner’s `directory_fsync` checks the directory and calls `rt_file_fsync`. Its Windows backend attempts `FlushFileBuffers` on a directory handle and propagates failure. A separate Windows `rt_dir_sync` implementation only checks directory existence and cannot supply this acknowledgement. Windows execution, equivalent metadata durability and crash/power-loss qualification remain open. [Directory facade](../../../../src/lib/nogc_sync_mut/io/file_ops.spl) · [Shared flush implementation](../../../../src/runtime/runtime_file_fsync_impl.h) · [Separate directory-sync provider](../../../../src/runtime/runtime_legacy_core.c)
+
+The native fixture launches independent processes in a newly allocated private checkout. On Linux x86-64 the harness uses GDB to pause a releaser at entry to its exact claim unlink. While it is stopped, a peer releases that generation and another acquires a same-label successor. The stale process must return the spent-claim error, and both successor records must retain their exact bytes. Its controls cover simultaneous acquisitions and duplicate releases, repeated labels with distinct generations, stale and wrong handles, corrupted markers, durable-marker byte comparison, and retention of an unexpected child. The fixture can be run against an independently produced executable. [Fixture harness](../../../../test/fixtures/scv/sj_lease_generation/run.shs)
+
+## Native qualification receipt (Linux x86-64)
+
+- **Tested source:** `a4c9168ebd8f217602a0c055ab00d52b0d396100` (all `.spl`, `.shs`, and `.gdb` blobs unchanged).
+- **Admitted Stage 2 producer:** `/home/yoon/dev/simple-completion-m0-build-attempt6/stage3/x86_64-unknown-linux-gnu/stage2-admitted/simple` (SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`), 2 workers, `--entry-closure --runtime-bundle core-c-bootstrap --strip`.
+- **Cycle 1:** build exited `0` (798s, `build.log` SHA-256 `605d227905e4ff15917bc593b015443613243d8e8a34305255eafe8419d291bc`), probe SHA-256 `01d9c5fafc4040e4697aa38a2a43f9e9dc66196c66a165b4ab45379604fc445c`.
+- **Harness execution:** exited `0` (5s, `run.log` SHA-256 `3a088ca698c1c794c00ec870d1ac614efa4a4aa78150b34636b19bf92e39563f`, peak RSS `87,664` KiB). Output confirmed `PASS delayed release stopped after ownership validation, successor acquired, stale claim refused` (GDB `catch syscall unlink` stop on exact claim path) and `PASS private SJ lease contention, marker readback, duplicate release, same-label successor and nonrecursive refusal`.
+- **Logs:** `/home/yoon/dev/simple-completion-sj-generation-native-20261209/cycle1`.
+- **Scope:** qualifies Linux x86-64 `core-c-bootstrap` generation-fenced lease acquisition/ownership/release and stale-release refusal; Windows/FreeBSD/macOS directory durability and full crash/power-loss qualification remain open.

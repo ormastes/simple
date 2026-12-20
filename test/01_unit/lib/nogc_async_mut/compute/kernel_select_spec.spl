@@ -1,0 +1,141 @@
+"""
+## Purpose and audience
+Executable specification of the cost-aware compute provider selector
+(`select_kernel_provider`). Audience: engineers wiring a kernel registry or
+calibration table into `std.nogc_async_mut.compute`, who need to know exactly
+when a device provider is chosen and when the selector refuses.
+
+## Contract
+One choice per operation/batch. A device wins only when
+T_submit + T_transfer_in + T_kernel + T_sync + T_transfer_out < T_CPU and the
+deadline and device memory hold. A missing precision is a typed rejection,
+never a silent reduction; decimal never runs on a device. CPU scalar is always
+a candidate unless the caller disallows CPU.
+
+## Cost table used by every scenario (absolute oracles)
+- cpu scalar: fixed 100ns, 1000ps/element (1ns/element), every dtype.
+- cuda: device, dtypes {f32, f16, i64}, 1 GiB free, fixed 20000ns
+  (submit+sync), 10ps/element kernel, 100ps/byte in, 100ps/byte out.
+"""
+# @manual_section: Compute provider selection
+# Lifecycle: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md doc/01_research/lib/gpu_containers_unified/gpu_containers_algorithms_stdlib_cuda_parity_2026-06-16.md
+# @cover src/lib/nogc_async_mut/compute/kernel_select.spl
+
+use std.spec.*
+use std.spec.step
+use std.nogc_async_mut.compute.exec_target.{ComputeBackend, compute_backend_name}
+use std.nogc_async_mut.compute.kernel_select.{
+    KernelDtype, ProviderProfile, KernelDescriptor, KernelSelectRequest,
+    KernelChoice, KernelSelectError, kernel_predicted_ns, select_kernel_provider
+}
+
+fn cpu_scalar_profile() -> ProviderProfile:
+    ProviderProfile(
+        backend: ComputeBackend.Scalar, is_device: false,
+        dtypes: [KernelDtype.I64, KernelDtype.F16, KernelDtype.F32, KernelDtype.F64, KernelDtype.Decimal],
+        free_memory_bytes: 0, fixed_ns: 100, kernel_ps_per_element: 1000,
+        transfer_in_ps_per_byte: 0, transfer_out_ps_per_byte: 0)
+
+fn cuda_fp32_profile() -> ProviderProfile:
+    ProviderProfile(
+        backend: ComputeBackend.Cuda, is_device: true,
+        dtypes: [KernelDtype.F32, KernelDtype.F16, KernelDtype.I64],
+        free_memory_bytes: 1073741824, fixed_ns: 20000, kernel_ps_per_element: 10,
+        transfer_in_ps_per_byte: 100, transfer_out_ps_per_byte: 100)
+
+fn kernel_of(dtype: KernelDtype, n: i64, elem_bytes: i64, resident: bool) -> KernelDescriptor:
+    KernelDescriptor(name: "axpy", dtype: dtype, element_count: n, element_bytes: elem_bytes,
+        providers: [ComputeBackend.Cuda], input_resident: resident)
+
+fn request_of(k: KernelDescriptor, gpu: ProviderProfile, deadline_ns: i64, allow_cpu: bool) -> KernelSelectRequest:
+    KernelSelectRequest(kernel: k, cpu_scalar: cpu_scalar_profile(), accelerators: [gpu],
+        deadline_ns: deadline_ns, allow_cpu: allow_cpu)
+
+fn chosen_backend(r: Result<KernelChoice, KernelSelectError>) -> text:
+    match r:
+        case Ok(c): compute_backend_name(c.backend)
+        case Err(KernelSelectError.UnsupportedPrecision(_)): "err:unsupported_precision"
+        case Err(KernelSelectError.DeadlineUnmet(_)): "err:deadline_unmet"
+
+fn chosen_ns(r: Result<KernelChoice, KernelSelectError>) -> i64:
+    match r:
+        case Ok(c): c.predicted_ns
+        case Err(_): -1
+
+describe "cost-aware compute provider selection":
+    it "keeps a small batch on the CPU scalar path even when a GPU is present":
+        # @req REQ-WP08-001
+        step("Select a provider for a 1000-element f32 batch with cuda available")
+        # @capture(statistics): chosen backend and predicted nanoseconds for the small batch
+        val r = select_kernel_provider(request_of(kernel_of(KernelDtype.F32, 1000, 4, false), cuda_fp32_profile(), 0, true))
+        expect(chosen_backend(r)).to_equal("scalar")
+        expect(chosen_ns(r)).to_equal(1100)  # oracle: 100 + 1000*1000ps = 1100ns; cuda = 20000+10+400+400 = 20810ns
+        step("Confirm the rejected GPU total really exceeds the CPU total")
+        # @capture(statistics): predicted cuda nanoseconds for the same batch
+        expect(kernel_predicted_ns(cuda_fp32_profile(), kernel_of(KernelDtype.F32, 1000, 4, false))).to_equal(20810)  # oracle: 20000 + 10 + 4000*100ps*2
+
+    it "offloads a large batch to the GPU when its full round trip beats the CPU":
+        # @req REQ-WP08-002
+        step("Select a provider for a 1,000,000-element f32 batch under a 900us deadline")
+        # @capture(statistics): chosen backend and predicted nanoseconds for the large batch
+        val r = select_kernel_provider(request_of(kernel_of(KernelDtype.F32, 1000000, 4, false), cuda_fp32_profile(), 900000, true))
+        expect(chosen_backend(r)).to_equal("cuda")
+        expect(chosen_ns(r)).to_equal(830000)  # oracle: 20000 + 10000 + 400000 in + 400000 out; cpu = 1000100ns
+
+    it "flips to the GPU once the input is already resident on the device":
+        # @req REQ-WP08-003
+        step("Select for a 1,000,000-element i64 batch whose input lives on the host")
+        # @capture(statistics): host-input decision and predicted nanoseconds
+        val host = select_kernel_provider(request_of(kernel_of(KernelDtype.I64, 1000000, 8, false), cuda_fp32_profile(), 0, true))
+        expect(chosen_backend(host)).to_equal("scalar")
+        expect(chosen_ns(host)).to_equal(1000100)  # oracle: cpu 1000100ns < cuda 20000+10000+800000+800000 = 1630000ns
+        step("Select again for the same batch with the input resident on the device")
+        # @capture(statistics): resident-input decision and predicted nanoseconds
+        val resident = select_kernel_provider(request_of(kernel_of(KernelDtype.I64, 1000000, 8, true), cuda_fp32_profile(), 0, true))
+        expect(chosen_backend(resident)).to_equal("cuda")
+        expect(chosen_ns(resident)).to_equal(830000)  # oracle: transfer-in skipped: 20000+10000+800000 out
+
+    it "rejects an f64 kernel on an fp32-only GPU instead of reducing precision":
+        # @req REQ-WP08-004
+        step("Select for a resident f64 batch that the cuda profile cannot run in f64")
+        # @capture(statistics): decision for f64 when cuda lists only f32/f16/i64
+        val with_cpu = select_kernel_provider(request_of(kernel_of(KernelDtype.F64, 1000000, 8, true), cuda_fp32_profile(), 0, true))
+        expect(chosen_backend(with_cpu)).to_equal("scalar")
+        expect(chosen_ns(with_cpu)).to_equal(1000100)  # oracle: cuda ineligible (would cost 830000ns); cpu = 1000100ns
+        step("Disallow the CPU and expect a typed unsupported-precision error")
+        # @capture(statistics): error kind when no provider supports f64
+        val no_cpu = select_kernel_provider(request_of(kernel_of(KernelDtype.F64, 1000000, 8, true), cuda_fp32_profile(), 0, false))
+        expect(chosen_backend(no_cpu)).to_equal("err:unsupported_precision")
+
+    it "never places a decimal kernel on a device even when the device claims decimal":
+        # @req REQ-WP08-005
+        step("Offer a transfer-free GPU that lists decimal and would be far cheaper")
+        var gpu = cuda_fp32_profile()
+        gpu.dtypes = [KernelDtype.Decimal]
+        gpu.transfer_in_ps_per_byte = 0
+        gpu.transfer_out_ps_per_byte = 0
+        # @capture(statistics): decimal decision with an over-claiming GPU
+        val r = select_kernel_provider(request_of(kernel_of(KernelDtype.Decimal, 1000000, 16, true), gpu, 0, true))
+        expect(chosen_backend(r)).to_equal("scalar")
+        expect(chosen_ns(r)).to_equal(1000100)  # oracle: gpu would be 30000ns but decimal is device-ineligible
+        step("Disallow the CPU and expect the decimal request to be refused")
+        # @capture(statistics): error kind for decimal without CPU
+        val no_cpu = select_kernel_provider(request_of(kernel_of(KernelDtype.Decimal, 1000000, 16, true), gpu, 0, false))
+        expect(chosen_backend(no_cpu)).to_equal("err:unsupported_precision")
+
+    it "rejects a device whose free memory is below the batch footprint":
+        # @req REQ-WP08-006
+        step("Shrink cuda free memory below the 4,000,000-byte batch")
+        var gpu = cuda_fp32_profile()
+        gpu.free_memory_bytes = 1000000
+        # @capture(statistics): decision when the device cannot hold the batch
+        val r = select_kernel_provider(request_of(kernel_of(KernelDtype.F32, 1000000, 4, false), gpu, 0, true))
+        expect(chosen_backend(r)).to_equal("scalar")
+        expect(chosen_ns(r)).to_equal(1000100)  # oracle: cuda (830000ns) excluded by memory; cpu 1000100ns
+
+    it "returns a typed deadline error when no provider meets the deadline":
+        # @req REQ-WP08-007
+        step("Ask for a 1,000,000-element f32 batch within 500us")
+        # @capture(statistics): error kind when the best provider (830000ns) misses 500000ns
+        val r = select_kernel_provider(request_of(kernel_of(KernelDtype.F32, 1000000, 4, false), cuda_fp32_profile(), 500000, true))
+        expect(chosen_backend(r)).to_equal("err:deadline_unmet")

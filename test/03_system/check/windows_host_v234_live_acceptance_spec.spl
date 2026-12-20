@@ -1,0 +1,194 @@
+# @cover src/app/orchestrator/host_primary_service_v5.spl 80%
+# @req: REQ-B7-05-WINDOWS-HOST-V234-LIVE
+"""
+## Purpose and audience
+Purpose: Verify Windows host v2/v3/v4 primary service, geometry/connection/attach
+orchestration owners, and Windows IO admission/stream/identity modules
+unconditionally, and gate live Windows host execution qualification on
+`SIMPLE_WINDOWS_HOST_V234_BINARY`.
+Audience: Platform, orchestrator, and Windows runtime engineers qualifying
+`B7-05` live Windows host v2/v3/v4 execution.
+
+# Windows host v2/v3/v4 live acceptance
+
+Static contract checks run unconditionally to pin:
+- Primary foreground service v5 and primary geometry/connection/attach
+  orchestration owners (`host_primary_service_v5.spl`,
+  `host_primary_geometry_{record_v1,service_v2}.spl`,
+  `host_primary_connection_service_v3.spl`, `host_primary_attach_owner_v1.spl`).
+- Windows v2/v3/v4 host identity, service logon namespace, connection admission,
+  broker stdio, engine pipe, managed stream, and ready reader owners
+  (`windows_{host_identity_v1,service_logon_namespace_v1,primary_connection_admission_v2,broker_stdio_owner_v1,engine_pipe_owner_v1,managed_stream_owner_v2,host_service_ready_reader_v1}.spl`).
+- Fail-closed candidate validation when `SIMPLE_WINDOWS_HOST_V234_BINARY` is
+  unset or points to a nonexistent path.
+
+Live verification cases bind through environment variables:
+- `SIMPLE_WINDOWS_HOST_V234_BINARY`: path to a deployed Windows host
+  `simple.exe` binary on a live Windows host environment.
+
+When `SIMPLE_WINDOWS_HOST_V234_BINARY` is unset, live cases report
+`pending("BLOCKED: ...")`. When set to a nonexistent path, validation fails closed.
+"""
+# @tag: system, windows, orchestrator, host_primary, acceptance
+use std.io_runtime.{process_run, env_get, file_exists, file_read}
+use std.spec.*
+
+fn validate_candidate_binary(candidate: text) -> text:
+    if candidate == "":
+        return "BLOCKED: SIMPLE_WINDOWS_HOST_V234_BINARY is unset (requires live Windows host simple.exe binary)"
+    if not file_exists(candidate):
+        return "INVALID: candidate binary does not exist: " + candidate
+    ""
+
+fn require_live_candidate() -> (text, text):
+    val candidate = env_get("SIMPLE_WINDOWS_HOST_V234_BINARY")
+    val check_msg = validate_candidate_binary(candidate)
+    if check_msg != "":
+        return ("", check_msg)
+    (candidate, "")
+
+fn check_candidate_or_gate() -> text:
+    val (candidate, gate_msg) = require_live_candidate()
+    if gate_msg != "":
+        if gate_msg.starts_with("BLOCKED:"):
+            pending(gate_msg)
+            return ""
+        fail(gate_msg)
+        return ""
+    candidate
+
+describe "Windows host v2/v3/v4 live acceptance (B7-05)":
+    it "pins orchestrator primary service v5 and geometry/connection/attach owners":
+        step("Verify host_primary_service_v5 and primary orchestration modules")
+        val svc_v5 = "src/app/orchestrator/host_primary_service_v5.spl"
+        val geom_rec = "src/lib/nogc_sync_mut/orchestration/host_primary_geometry_record_v1.spl"
+        val geom_svc = "src/lib/nogc_sync_mut/orchestration/host_primary_geometry_service_v2.spl"
+        val conn_svc = "src/lib/nogc_sync_mut/orchestration/host_primary_connection_service_v3.spl"
+        val attach_owner = "src/lib/nogc_sync_mut/orchestration/host_primary_attach_owner_v1.spl"
+
+        val required_files = [svc_v5, geom_rec, geom_svc, conn_svc, attach_owner]
+        var missing: [text] = []
+        for path in required_files:
+            if not file_exists(path):
+                missing.push(path)
+        expect(missing.len()).to_equal(0)
+
+        val svc_text = file_read(svc_v5)
+        expect(svc_text).to_contain("host_primary_service_shape_v5")
+        expect(svc_text).to_contain("host_primary_service_command_v5")
+        expect(svc_text).to_contain("host-primary-service-linux-service-v6-only")
+
+        val geom_rec_text = file_read(geom_rec)
+        expect(geom_rec_text).to_contain("HostPrimaryGeometryReceiptV1")
+        expect(geom_rec_text).to_contain("host_primary_geometry_receipt_decode_v1")
+
+        val geom_svc_text = file_read(geom_svc)
+        expect(geom_svc_text).to_contain("host_primary_geometry_begin_v2")
+        expect(geom_svc_text).to_contain("host_primary_geometry_step_v2")
+
+        val conn_text = file_read(conn_svc)
+        expect(conn_text).to_contain("host_primary_connection_open_v3")
+        expect(conn_text).to_contain("host_primary_connection_progress_v3")
+
+        expect(file_read(attach_owner)).to_contain("host_primary_attach_open_v1")
+
+    it "pins Windows v2/v3/v4 identity, logon namespace, admission, and stream owners":
+        step("Verify Windows IO identity, logon namespace, admission, pipe, stream, and ready reader owners")
+        val win_id = "src/lib/nogc_sync_mut/io/windows_host_identity_v1.spl"
+        val win_logon = "src/lib/nogc_sync_mut/io/windows_service_logon_namespace_v1.spl"
+        val win_admit = "src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl"
+        val win_stdio = "src/lib/nogc_sync_mut/io/windows_broker_stdio_owner_v1.spl"
+        val win_pipe = "src/lib/nogc_sync_mut/io/windows_engine_pipe_owner_v1.spl"
+        val win_stream = "src/lib/nogc_sync_mut/io/windows_managed_stream_owner_v2.spl"
+        val win_ready = "src/lib/nogc_sync_mut/io/windows_host_service_ready_reader_v1.spl"
+
+        val required_files = [
+            win_id, win_logon, win_admit, win_stdio,
+            win_pipe, win_stream, win_ready
+        ]
+        var missing: [text] = []
+        for path in required_files:
+            if not file_exists(path):
+                missing.push(path)
+        expect(missing.len()).to_equal(0)
+
+        val id_text = file_read(win_id)
+        expect(id_text).to_contain("WindowsNativeHostIdentityV1")
+        expect(id_text).to_contain("windows_machine_guid_decode_v1")
+        expect(id_text).to_contain("windows_native_architecture_decode_v1")
+        expect(id_text).to_contain("windows_host_identity_v1")
+
+        val logon_text = file_read(win_logon)
+        expect(logon_text).to_contain("WindowsServiceLogonNamespaceOwnerV1")
+        expect(logon_text).to_contain("windows_service_logon_namespace_open_v1")
+
+        val admit_text = file_read(win_admit)
+        expect(admit_text).to_contain("WindowsPrimaryConnectionVerifiedV2")
+        expect(admit_text).to_contain("windows_primary_connection_authorize_v2")
+        expect(admit_text).to_contain("windows_primary_connection_claim_v2")
+
+        val stdio_text = file_read(win_stdio)
+        expect(stdio_text).to_contain("windows_broker_stdio_open_v1")
+        expect(stdio_text).to_contain("windows_broker_stdio_poll_v1")
+
+        val pipe_text = file_read(win_pipe)
+        expect(pipe_text).to_contain("windows_engine_pipe_control_state_v2")
+        expect(pipe_text).to_contain("windows_engine_pipe_install_control_v2")
+
+        val stream_text = file_read(win_stream)
+        expect(stream_text).to_contain("windows_managed_stream_admit_v2")
+        expect(stream_text).to_contain("windows_managed_stream_collect_v2")
+
+        val ready_text = file_read(win_ready)
+        expect(ready_text).to_contain("WindowsHostServiceReadyReaderV1")
+        expect(ready_text).to_contain("windows_host_service_ready_reader_open_v1")
+
+    it "fails closed when SIMPLE_WINDOWS_HOST_V234_BINARY is empty or missing":
+        step("Validate empty candidate returns BLOCKED")
+        expect(validate_candidate_binary("")).to_start_with("BLOCKED:")
+        step("Validate nonexistent candidate returns INVALID")
+        expect(validate_candidate_binary("build/nonexistent/windows_host_v234.exe")).to_start_with("INVALID:")
+
+    it "type-checks Windows host v2/v3/v4 and primary service v5 modules on live candidate":
+        step("Resolve deployed Windows host candidate from SIMPLE_WINDOWS_HOST_V234_BINARY")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        val (ver_out, ver_err, ver_code) = process_run(candidate, ["--version"])
+        expect(ver_code).to_equal(0)
+        expect(ver_out.len()).to_be_greater_than(0)
+        expect(ver_err).to_equal("")
+        val targets = [
+            "src/app/orchestrator/host_primary_service_v5.spl",
+            "src/lib/nogc_sync_mut/orchestration/host_primary_geometry_service_v2.spl",
+            "src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl",
+            "src/lib/nogc_sync_mut/io/windows_managed_stream_owner_v2.spl"
+        ]
+        var failures: [text] = []
+        for target in targets:
+            val (out, err, code) = process_run(candidate, ["check", target])
+            if code != 0:
+                failures.push(target + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)
+
+    it "runs Windows host v2/v3/v4 and primary service qualification specs on live candidate":
+        step("Resolve deployed Windows host candidate from SIMPLE_WINDOWS_HOST_V234_BINARY")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        val specs = [
+            "test/01_unit/lib/nogc_sync_mut/io/windows_host_identity_v1_spec.spl",
+            "test/01_unit/lib/io/windows_service_logon_namespace_v1_spec.spl",
+            "test/03_system/app/orchestrator/feature/host_primary_service_v5_refusal_spec.spl",
+            "test/03_system/app/orchestrator/feature/windows_managed_stream_cleanup_v2_spec.spl"
+        ]
+        var failures: [text] = []
+        for sp in specs:
+            val (out, err, code) = process_run(candidate, ["test", sp])
+            if code != 0:
+                failures.push(sp + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)

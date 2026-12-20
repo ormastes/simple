@@ -1,0 +1,220 @@
+# Purpose and audience: reproducer specification for shared MAP_SHARED provider.fpt2 slab sealing and attach.
+# @req REQ-IR-SHM-FPT2-SHARED-SLAB
+# @cover src/compiler/80.driver/driver_frozen_provider_bridge_v1.spl 80%
+# @cover src/compiler/20.hir/frozen_provider_table_v1.spl 80%
+# @cover src/compiler/50.mir/mir_frozen_provider_port_v1.spl 80%
+# @cover src/compiler/80.driver/driver_hir_cache.spl 80%
+"""
+# Shared FPT2 Provider Slab Sealing & Attach Spec (Wave P4-R2)
+
+Reproduces and guards against:
+1. `driver_ir_shm_coordinator_seal_fpt2_pack_v1` sealing `hir.fpt2` instead of
+   `provider.fpt2` alongside `tldr.tldrp1`.
+2. Concurrent worker or second-unit sealing colliding or overwriting `pack_manifest.sdn`.
+3. `driver_ir_shm_startup_probe_and_attach_v1` + `MirFrozenProviderPortV1` failing
+   to discover/attach `<slab_root>/provider.fpt2` read-only via `rt_mmap` (`r--s`)
+   and serve `lookup_module` / `lookup_decl` / `module_layout_names` with `inline_body_loads == 0`.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read_nullable, getpid}
+use std.nogc_sync_mut.env.variables.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.attributes.{FunctionAttr, LayoutAttr, ExportAttr}
+use compiler.hir.hir_types.{
+    HirModule, HirType, HirTypeKind, SymbolId, SymbolTable}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirStruct, HirField, HirBlock, HirExpr, HirExprKind}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FrozenProviderMmapPortV1, frozen_provider_mmap_port_custom_v2,
+    frozen_provider_mmap_detach_v1}
+use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_live_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    frozen_provider_fpt2_probe_generation_v1}
+use compiler.mir.mir_frozen_provider_port_v1.{
+    MirFrozenProviderPortV1,
+    mir_frozen_provider_port_inactive_v1,
+    mir_frozen_provider_port_attach_provider_slab_v1,
+    mir_frozen_provider_port_lookup_module_v1,
+    mir_frozen_provider_port_lookup_decl_v1,
+    mir_frozen_provider_port_module_layout_names_v1}
+use compiler.driver.driver_compiler_type.{
+    CompilerDriver, driver_ir_shm_memo_reset_v1, driver_ir_shm_manifest_read_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{
+    DRIVER_IR_SHM_FPT2_FILENAME_V1,
+    driver_ir_shm_coordinator_seal_tldr_pack_v1,
+    driver_ir_shm_coordinator_seal_fpt2_pack_v1,
+    driver_ir_shm_startup_probe_and_attach_v1}
+use compiler.driver.driver_hir_cache.{
+    hir_cache_ir_shm_memo_reset_v1,
+    hir_fpt2_provider_clear_v1,
+    hir_fpt2_provider_handles_v1,
+    hir_fpt2_provider_has_module_v1,
+    hir_fpt2_provider_lookup_decl_v1,
+    hir_fpt2_provider_module_layout_names_v1}
+
+fn _fsa_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "fsa_test.spl", length: 0)
+
+fn _fsa_unit_type() -> HirType:
+    HirType(kind: HirTypeKind.Unit, span: _fsa_span())
+
+fn _fsa_empty_block() -> HirBlock:
+    HirBlock(
+        stmts: [], has: false,
+        value: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: _fsa_unit_type(), span: _fsa_span(), is_uninit_marker: false),
+        span: _fsa_span(), unsafe_caps: [])
+
+fn _fsa_make_field(id: i64, name: text) -> HirField:
+    HirField(
+        symbol: SymbolId(id: id), name: name,
+        type_: HirType(kind: HirTypeKind.Int(64, true), span: _fsa_span()),
+        has_default: false,
+        default: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: _fsa_unit_type(), span: _fsa_span(), is_uninit_marker: false),
+        visibility: Visibility.Public, is_public: true, is_volatile: false,
+        has_bits_attr: false, bits_width: 0, has_fixed_address: false, fixed_address: 0,
+        span: _fsa_span())
+
+fn _fsa_make_struct(id: i64, name: text) -> HirStruct:
+    HirStruct(
+        symbol: SymbolId(id: id), name: name, type_params: [],
+        fields: [_fsa_make_field(id + 1, "x"), _fsa_make_field(id + 2, "y")],
+        visibility: Visibility.Public, is_public: true,
+        has_doc_comment: false, doc_comment: "", span: _fsa_span(),
+        has_layout_attr: false, layout_attr: LayoutAttr.default(),
+        has_platform_attr: false, platform_has_error: false, platform_has_warning: false,
+        platform_diagnostic_message: "", platform_diagnostic_line: 0,
+        is_generic_template: false, has_specialization_of: false,
+        specialization_of: "", type_bindings: {})
+
+fn _fsa_make_fn(id: i64, name: text) -> HirFunction:
+    HirFunction(
+        symbol: SymbolId(id: id), name: name, type_params: [], params: [],
+        return_type: _fsa_unit_type(), body: _fsa_empty_block(),
+        effects: [], visibility: Visibility.Public,
+        is_async: false, is_static: false, is_public: true, is_method: false,
+        is_mutable: false, is_const: false, is_extern: false,
+        func_attr: FunctionAttr.default(), has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: _fsa_span(),
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false)
+
+fn _fsa_make_module(mod_name: text, struct_name: text, fn_name: text) -> HirModule:
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    funcs[SymbolId(id: 10)] = _fsa_make_fn(10, fn_name)
+    var structs: Dict<SymbolId, HirStruct> = {}
+    structs[SymbolId(id: 20)] = _fsa_make_struct(20, struct_name)
+    HirModule(
+        name: mod_name, path: "{mod_name}.spl", imports: [], exports: [struct_name, fn_name],
+        domain_blocks: [], symbols: SymbolTable.new(), functions: funcs,
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: structs, enums: {}, bitfields: {}, traits: {}, impls: [],
+        constants: {}, static_asserts: [], aop_advices: [], di_bindings: [],
+        arch_rules: [], mock_decls: [], types: [])
+
+fn _fsa_restore_env(key: text, saved: text):
+    if saved != "":
+        val _s = env_set(key, saved)
+    else:
+        val _u = env_unset(key)
+
+describe "Wave P4-R2 shared MAP_SHARED provider.fpt2 slab":
+    it "seals provider.fpt2 alongside tldr.tldrp1, survives concurrent second-unit seal, and attaches read-only across workers":
+        val tmp_root = "/tmp/simple_p4_r2_fpt2_{getpid()}"
+        val _rm0 = dir_remove(tmp_root, true)
+        expect(dir_create_all(tmp_root)).to_equal(true)
+
+        val saved_shm = env_get("SIMPLE_IR_SHM")
+        val saved_dir = env_get("SIMPLE_IR_SHM_DIR")
+        expect(env_set("SIMPLE_IR_SHM", "1")).to_equal(true)
+        expect(env_set("SIMPLE_IR_SHM_DIR", tmp_root)).to_equal(true)
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+        hir_fpt2_provider_clear_v1(None)
+
+        expect(DRIVER_IR_SHM_FPT2_FILENAME_V1).to_equal("provider.fpt2")
+
+        var coord = CompilerDriver.create(driver_core_compile_options_default())
+        coord.ensure_ir_shm_configured_v1()
+        expect(coord.ir_shm_enabled).to_equal(true)
+
+        val tldr_paths = driver_ir_shm_coordinator_seal_tldr_pack_v1(
+            coord, ["pkg.alpha", "pkg.beta"], ["pub fn alpha_api() -> i64:\n    1\n", "pub fn beta_api() -> i64:\n    2\n"])
+        expect(tldr_paths.len()).to_equal(1)
+        expect(file_exists("{tmp_root}/tldr.tldrp1")).to_equal(true)
+
+        var mods_full: Dict<text, HirModule> = {}
+        mods_full["pkg.alpha"] = _fsa_make_module("pkg.alpha", "AlphaRow", "alpha_api")
+        mods_full["pkg.beta"] = _fsa_make_module("pkg.beta", "BetaRow", "beta_api")
+        val sealed_fpt2 = driver_ir_shm_coordinator_seal_fpt2_pack_v1(coord, mods_full, "x86_64-linux")
+        expect(sealed_fpt2.len()).to_equal(1)
+        expect(sealed_fpt2[0]).to_end_with("/provider.fpt2")
+        expect(file_exists("{tmp_root}/provider.fpt2")).to_equal(true)
+
+        # Second unit sealing a subset/variant must attach cleanly without collision failure or clobbering tldr.tldrp1.
+        var mods_unit2: Dict<text, HirModule> = {}
+        mods_unit2["pkg.gamma"] = _fsa_make_module("pkg.gamma", "GammaRow", "gamma_api")
+        val unit2_fpt2 = driver_ir_shm_coordinator_seal_fpt2_pack_v1(coord, mods_unit2, "x86_64-linux")
+        expect(unit2_fpt2.len()).to_equal(1)
+        expect(unit2_fpt2[0]).to_end_with("/provider.fpt2")
+
+        val manifest_r = driver_ir_shm_manifest_read_v1("{tmp_root}/pack_manifest.sdn")
+        expect(manifest_r.is_ok()).to_equal(true)
+        val manifest = manifest_r.unwrap()
+        expect(manifest.fpt2_pack_paths).to_contain("provider.fpt2")
+        expect(manifest.tldr_pack_paths).to_contain("tldr.tldrp1")
+
+        # Simulate fresh worker startup attaching provider.fpt2 read-only via rt_mmap.
+        hir_fpt2_provider_clear_v1(None)
+        val worker_base = CompilerDriver.create(driver_core_compile_options_default())
+        val worker = driver_ir_shm_startup_probe_and_attach_v1(worker_base)
+        expect(worker.ir_shm_enabled).to_equal(true)
+        expect(worker.ir_shm_fpt2_pack_paths.len()).to_equal(1)
+        expect(worker.ir_shm_fpt2_pack_paths[0]).to_end_with("/provider.fpt2")
+
+        val handles = hir_fpt2_provider_handles_v1()
+        expect(handles.len()).to_be_greater_than(0)
+        expect(hir_fpt2_provider_has_module_v1("pkg.alpha", None)).to_equal(true)
+        val decl_q = hir_fpt2_provider_lookup_decl_v1("pkg.alpha", "AlphaRow", None)
+        expect(decl_q.is_ok()).to_equal(true)
+        val layout_names = hir_fpt2_provider_module_layout_names_v1("pkg.beta", None)
+        expect(layout_names).to_contain("BetaRow")
+
+        # On Linux hosts where /proc/self/maps is readable, verify r--s mapping of provider.fpt2.
+        val maps_txt = file_read_nullable("/proc/self/maps") ?? ""
+        if maps_txt != "" and maps_txt.contains("provider.fpt2"):
+            expect(maps_txt).to_contain("r--s")
+
+        # Verify MirFrozenProviderPortV1 direct attach & queries against provider.fpt2 with 0 inline body loads.
+        val live_port = frozen_provider_mmap_port_live_v1()
+        val probed_gen_r = frozen_provider_fpt2_probe_generation_v1(live_port, tmp_root, "provider.fpt2")
+        expect(probed_gen_r.is_ok()).to_equal(true)
+
+        var mir_port = mir_frozen_provider_port_inactive_v1(live_port)
+        val attached_port_r = mir_frozen_provider_port_attach_provider_slab_v1(mir_port, tmp_root, "provider.fpt2", true)
+        expect(attached_port_r.is_ok()).to_equal(true)
+        mir_port = attached_port_r.unwrap()
+        expect(mir_port.enabled).to_equal(true)
+
+        val mod_r = mir_frozen_provider_port_lookup_module_v1(mir_port, "pkg.alpha")
+        expect(mod_r.is_ok()).to_equal(true)
+        val d_q = mir_frozen_provider_port_lookup_decl_v1(mir_port, "pkg.alpha", "AlphaRow")
+        expect(d_q.result.is_ok()).to_equal(true)
+        expect(d_q.port.fpt2_slab_hits).to_equal(1)
+        expect(d_q.port.inline_body_loads).to_equal(0)
+        val mir_layouts = mir_frozen_provider_port_module_layout_names_v1(d_q.port, "pkg.beta")
+        expect(mir_layouts).to_contain("BetaRow")
+
+        for h in mir_port.slab_handles:
+            _ = frozen_provider_mmap_detach_v1(live_port, h)
+        hir_fpt2_provider_clear_v1(None)
+        _fsa_restore_env("SIMPLE_IR_SHM", saved_shm)
+        _fsa_restore_env("SIMPLE_IR_SHM_DIR", saved_dir)
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+        val _rm1 = dir_remove(tmp_root, true)

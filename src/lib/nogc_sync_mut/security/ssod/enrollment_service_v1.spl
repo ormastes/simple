@@ -1,0 +1,148 @@
+# Device Enrollment Protocol (Phase 2)
+#
+# Implements the 7-step enrollment contract (Section 9.1):
+#   1. Require active authenticated session against the trusted realm authority
+#   2. Generate/receive device public key & compute key fingerprint
+#   3. Issue single-use bound challenge (realm, tx_id, principal, role, fingerprint)
+#   4. Verify Ed25519 challenge signature over canonical domain-separated bytes
+#   5. Apply enrollment policy / explicit approval (pending != approved)
+#   6. Publish EnrollmentReceiptV1 and bump trust revision
+#   7. Confirm local device pubkey matches authority receipt
+
+use std.common.contracts.security.authority_v1.{
+    AuthenticatedSessionV1,
+    DeviceId,
+    PrincipalId,
+    RealmId
+}
+use std.common.contracts.security.authority_descriptor_v1.{
+    AuthorityDescriptorV1,
+    EnrollmentChallengeV1,
+    EnrollmentReceiptV1,
+    EnrollmentStatusV1
+}
+use std.common.contracts.security.provider_v1.{KeyPurpose}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+use std.nogc_sync_mut.security.providers.registry_v1.{verify_purpose_signature}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+pub fn device_key_fingerprint(pubkey_bytes: [u8]) -> text:
+    sha256_text(bytes_to_hex(pubkey_bytes))
+
+pub fn enrollment_challenge_bytes(ch: EnrollmentChallengeV1) -> [u8]:
+    val canonical = "enroll-v1|realm={ch.realm.value}|tx={ch.tx_id}|principal={ch.principal.value}|role={ch.requested_role}|fp={ch.key_fingerprint}|nonce={ch.nonce_hex}"
+    crypto_text_to_bytes(canonical)
+
+pub fn begin_device_enrollment(
+    mut store: AuthorityStoreV1,
+    authority: AuthorityDescriptorV1,
+    session: AuthenticatedSessionV1,
+    expected_session_gen: i64,
+    device_pubkey: [u8],
+    requested_role: text,
+    now_sec: i64,
+    challenge_ttl_sec: i64
+) -> Result<EnrollmentChallengeV1, text>:
+    if not authority.is_valid_at(now_sec):
+        return Err("authority descriptor invalid or expired")
+    if authority.realm.value != store.realm or session.realm.value != store.realm:
+        return Err("realm mismatch on enrollment authority")
+    if not session.is_active_at(now_sec * 1000, expected_session_gen, store.policy_revision):
+        return Err("authenticated active session required for device enrollment")
+    if device_pubkey.len() != 32u64:
+        return Err("device Ed25519 public key must be 32 bytes")
+    if requested_role == "":
+        return Err("requested_role is required")
+
+    val tx_id = store.next_id("enroll-tx")
+    val pub_hex = bytes_to_hex(device_pubkey)
+    val fp = device_key_fingerprint(device_pubkey)
+    val nonce_hex = sha256_text("{tx_id}|{fp}|{now_sec}")
+    val challenge = EnrollmentChallengeV1(
+        tx_id: tx_id,
+        realm: RealmId(value: store.realm),
+        principal: session.principal,
+        requested_role: requested_role,
+        device_pubkey_hex: pub_hex,
+        key_fingerprint: fp,
+        nonce_hex: nonce_hex,
+        expires_at_sec: now_sec + challenge_ttl_sec
+    )
+    store.challenges[tx_id] = challenge
+    Ok(challenge)
+
+pub fn complete_device_enrollment(
+    mut store: AuthorityStoreV1,
+    authority: AuthorityDescriptorV1,
+    tx_id: text,
+    presented_pubkey: [u8],
+    challenge_signature: [u8],
+    auto_approve: bool,
+    now_sec: i64
+) -> Result<EnrollmentReceiptV1, text>:
+    if not authority.is_valid_at(now_sec):
+        return Err("authority descriptor invalid or expired")
+    if store.consumed_challenges.contains_key(tx_id) and store.consumed_challenges[tx_id]:
+        return Err("enrollment challenge replay rejected")
+    if not store.challenges.contains_key(tx_id):
+        return Err("unknown enrollment transaction '{tx_id}'")
+
+    val ch = store.challenges[tx_id]
+    if now_sec >= ch.expires_at_sec:
+        return Err("enrollment challenge expired")
+    val presented_hex = bytes_to_hex(presented_pubkey)
+    if presented_hex != ch.device_pubkey_hex:
+        return Err("swapped public key rejected during enrollment completion")
+    val fp = device_key_fingerprint(presented_pubkey)
+    if fp != ch.key_fingerprint:
+        return Err("key fingerprint mismatch")
+
+    val payload = enrollment_challenge_bytes(ch)
+    if not verify_purpose_signature(presented_pubkey, KeyPurpose.DeviceEnrollment, payload, challenge_signature):
+        return Err("enrollment possession signature invalid")
+
+    # Single-use consumption
+    store.consumed_challenges[tx_id] = true
+
+    val dev_id = store.next_id("dev")
+    store.policy_revision = store.policy_revision + 1
+    val status = if auto_approve: EnrollmentStatusV1.Approved else: EnrollmentStatusV1.PendingApproval
+    val receipt = EnrollmentReceiptV1(
+        device_id: DeviceId(value: dev_id),
+        realm: ch.realm,
+        principal: ch.principal,
+        device_pubkey_hex: presented_hex,
+        key_fingerprint: fp,
+        role: ch.requested_role,
+        status: status,
+        trust_revision: store.policy_revision,
+        issued_at_sec: now_sec
+    )
+    if auto_approve:
+        store.devices[dev_id] = receipt
+    Ok(receipt)
+
+pub fn approve_pending_enrollment(
+    mut store: AuthorityStoreV1,
+    pending: EnrollmentReceiptV1,
+    approver_principal: PrincipalId,
+    now_sec: i64
+) -> Result<EnrollmentReceiptV1, text>:
+    # Separate approver role check: self-approval of pending registration is forbidden.
+    if approver_principal.value == "" or approver_principal.value == pending.principal.value:
+        return Err("separate approver principal required (self-approval forbidden)")
+    store.policy_revision = store.policy_revision + 1
+    val approved = EnrollmentReceiptV1(
+        device_id: pending.device_id,
+        realm: pending.realm,
+        principal: pending.principal,
+        device_pubkey_hex: pending.device_pubkey_hex,
+        key_fingerprint: pending.key_fingerprint,
+        role: pending.role,
+        status: EnrollmentStatusV1.Approved,
+        trust_revision: store.policy_revision,
+        issued_at_sec: now_sec
+    )
+    store.devices[approved.device_id.value] = approved
+    Ok(approved)

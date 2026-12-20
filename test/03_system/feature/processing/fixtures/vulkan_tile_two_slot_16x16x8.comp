@@ -1,0 +1,131 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer TileWords { uint words[]; } tile;
+layout(push_constant, std430) uniform TileParameters {
+    uint rows;
+    uint columns;
+    uint inner;
+    uint rightWord;
+    uint outputWord;
+    uint innerStep;
+    uint relu;
+    uint tileRows;
+    uint tileColumns;
+} params;
+
+// A 16x8 A panel and an 8x16 B panel each have 128 FP32 lanes.
+// Two complete paired slots use 2048 workgroup bytes.
+shared float leftPanel[2][128];
+shared float rightPanel[2][128];
+
+// Bit-exact widening, including signed zeros, half subnormals, and NaNs.
+float readHalf(uint baseWord, uint halfIndex) {
+    uint packedWord = tile.words[baseWord + (halfIndex >> 1u)];
+    uint bits = (packedWord >> (16u * (halfIndex & 1u))) & 0xffffu;
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exponent = (bits >> 10u) & 31u;
+    uint fraction = bits & 1023u;
+    if (exponent == 0u) {
+        if (fraction == 0u) {
+            return uintBitsToFloat(sign);
+        }
+        int topBit = findMSB(fraction);
+        uint normalized = fraction << uint(10 - topBit);
+        return uintBitsToFloat(sign | (uint(topBit + 103) << 23u) |
+            ((normalized & 1023u) << 13u));
+    }
+    if (exponent == 31u) {
+        uint payload = fraction == 0u ? 0u : (fraction << 13u) | 0x400000u;
+        return uintBitsToFloat(sign | 0x7f800000u | payload);
+    }
+    return uintBitsToFloat(sign | ((exponent + 112u) << 23u) | (fraction << 13u));
+}
+
+void issuePanels(uint slot, uint firstK, uint rowOrigin, uint columnOrigin, uint lane) {
+    uint sourceRow = rowOrigin + lane / 8u;
+    uint sourceColumn = columnOrigin + lane % 16u;
+    uint leftK = firstK + lane % 8u;
+    uint rightK = firstK + lane / 16u;
+    leftPanel[slot][lane] = 0.0;
+    rightPanel[slot][lane] = 0.0;
+    if (sourceRow < params.rows && leftK < params.inner) {
+        leftPanel[slot][lane] = readHalf(0u, sourceRow * params.inner + leftK);
+    }
+    if (sourceColumn < params.columns && rightK < params.inner) {
+        rightPanel[slot][lane] = readHalf(params.rightWord, rightK * params.columns + sourceColumn);
+    }
+}
+
+void main() {
+    const uint maxElements = 16777216u;
+    if (params.tileRows != 16u || params.tileColumns != 16u || params.innerStep != 8u ||
+            params.relu > 1u || params.rows == 0u || params.columns == 0u ||
+            params.rows > maxElements / params.columns ||
+            params.inner > maxElements / params.rows || params.inner > maxElements / params.columns) {
+        return;
+    }
+    uint leftWords = (params.rows * params.inner + 1u) >> 1u;
+    uint rightWords = (params.columns * params.inner + 1u) >> 1u;
+    uint totalWords = leftWords + rightWords + params.rows * params.columns;
+    if (params.rightWord != leftWords || params.outputWord != leftWords + rightWords ||
+            uint(tile.words.length()) < totalWords) {
+        return;
+    }
+    uint columnTiles = (params.columns + 15u) / 16u;
+    uint groupCount = ((params.rows + 15u) / 16u) * columnTiles;
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (groupCount > 131072u || group >= groupCount) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint rowOrigin = (group / columnTiles) * 16u;
+    uint columnOrigin = (group % columnTiles) * 16u;
+    uint localRow = lane / 16u;
+    uint localColumn = lane % 16u;
+    uint row = rowOrigin + localRow;
+    uint column = columnOrigin + localColumn;
+    bool low = row < params.rows && column < params.columns;
+    bool high = row + 8u < params.rows && column < params.columns;
+    uint panels = (params.inner + 7u) / 8u;
+    precise float sumLow = 0.0;
+    precise float sumHigh = 0.0;
+    if (panels > 0u) {
+        issuePanels(0u, 0u, rowOrigin, columnOrigin, lane);
+        if (panels > 1u) {
+            issuePanels(1u, 8u, rowOrigin, columnOrigin, lane);
+        }
+        barrier(); // Publish both initial pairs to all consumers.
+        for (uint ordinal = 0u; ordinal < panels; ++ordinal) {
+            uint slot = ordinal & 1u;
+            uint valid = min(8u, params.inner - 8u * ordinal);
+            if (low || high) {
+                for (uint k = 0u; k < valid; ++k) {
+                    float b = rightPanel[slot][k * 16u + localColumn];
+                    if (low) {
+                        precise float productLow = leftPanel[slot][localRow * 8u + k] * b;
+                        sumLow = sumLow + productLow;
+                    }
+                    if (high) {
+                        precise float productHigh = leftPanel[slot][(localRow + 8u) * 8u + k] * b;
+                        sumHigh = sumHigh + productHigh;
+                    }
+                }
+            }
+            barrier(); // All readers retire before any lane reuses this slot.
+            if (panels - ordinal > 2u) {
+                issuePanels(slot, 8u * (ordinal + 2u), rowOrigin, columnOrigin, lane);
+                barrier(); // Publish the new generation to all lanes.
+            }
+        }
+    }
+    if (low) {
+        if (params.relu != 0u && sumLow < 0.0) sumLow = 0.0;
+        tile.words[params.outputWord + row * params.columns + column] = floatBitsToUint(sumLow);
+    }
+    if (high) {
+        if (params.relu != 0u && sumHigh < 0.0) sumHigh = 0.0;
+        tile.words[params.outputWord + (row + 8u) * params.columns + column] = floatBitsToUint(sumHigh);
+    }
+}

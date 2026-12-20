@@ -1,0 +1,66 @@
+"""
+# Live Physical Vulkan GPU + Headless Chrome Qualification Spec (REQ-SBVP-022 / REQ-SBVP-023)
+
+Verifies:
+1. `probe_physical_vulkan_device_name()` discovers the host physical Vulkan GPU (`NVIDIA GB10`) and `browser_vulkan_is_hardware_device_name` accepts it while rejecting software ICDs (`llvmpipe`).
+2. `discover_chrome_executable()` discovers an existing host Chrome/Chromium binary.
+3. `run_live_physical_vulkan_and_chrome_qual("")` passes end-to-end across Pure-Simple CPU, Engine2D Physical Vulkan (`device_readback`), Headless Chrome (`320x200` = `64000` pixels), `BrowserShellSession` (`liquid_dark`, `bytes_readback == 256000`), and `execute_agent_step_script`.
+4. `format_physical_vulkan_chrome_qual_sdn` emits structured SDN containing `physical_vulkan_chrome_qual` and `NVIDIA GB10`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_GPU_READBACK, browser_vulkan_is_hardware_device_name
+}
+use app.browser.vulkan_cpu_chrome_bench.{discover_chrome_executable}
+use app.browser_qual.physical_vulkan_and_chrome_live_qual.{
+    PHYSICAL_VULKAN_CHROME_QUAL_SCHEMA,
+    probe_physical_vulkan_device_name,
+    run_live_physical_vulkan_and_chrome_qual,
+    format_physical_vulkan_chrome_qual_sdn
+}
+
+describe "Physical Vulkan GPU + Headless Chrome Live Qualification (REQ-SBVP-022 / REQ-SBVP-023)":
+
+    it "discovers hardware physical Vulkan GPU and rejects software ICDs":
+        step("Probe GPU0 deviceName from vulkaninfo --summary")
+        val gpu_name = probe_physical_vulkan_device_name()
+        expect(gpu_name).to_equal("NVIDIA GB10")
+        expect(browser_vulkan_is_hardware_device_name(gpu_name) == BrowserFlag.On).to_equal(true)
+        expect(browser_vulkan_is_hardware_device_name("llvmpipe") == BrowserFlag.Off).to_equal(true)
+
+    it "discovers an existing host Chrome or Chromium executable":
+        step("Locate host Chrome/Chromium binary")
+        val chrome_bin = discover_chrome_executable()
+        expect(chrome_bin != "").to_equal(true)
+        expect(file_exists(chrome_bin)).to_equal(true)
+
+    it "passes live physical Vulkan, Chrome, BrowserShellSession, and Agent step qualification and formats SDN":
+        step("Run live qualification across CPU, Vulkan, Chrome, Shell, and Agent")
+        val report = run_live_physical_vulkan_and_chrome_qual("")
+        expect(report.error_msg).to_equal("")
+        expect(report.ok).to_equal(true)
+        expect(report.schema).to_equal(PHYSICAL_VULKAN_CHROME_QUAL_SCHEMA)
+        expect(report.is_hardware_gpu).to_equal(true)
+        expect(report.vulkan_selected_backend).to_equal("vulkan")
+        expect(report.vulkan_readback_source).to_equal("device_readback")
+        expect(report.vulkan_device_identity).to_be_greater_than(0)
+        expect(report.vulkan_pixel_count).to_equal(64000)
+        expect(report.vulkan_nonblank_pixels).to_be_greater_than(0)
+        expect(report.chrome_executed).to_equal(true)
+        expect(report.chrome_pixel_count).to_equal(64000)
+        expect(report.chrome_nonblank_pixels).to_be_greater_than(0)
+        expect(report.vulkan_vs_chrome_psnr_db != "").to_equal(true)
+        expect(report.shell_backend).to_equal("vulkan")
+        expect(report.shell_paint_tier).to_equal(BROWSER_GPU_TIER_GPU_READBACK)
+        expect(report.shell_bytes_readback).to_equal(256000)
+        expect(report.agent_verdict).to_equal("PASS")
+        expect(report.agent_backend).to_equal("vulkan")
+        expect(report.agent_counts_toward_window_release).to_equal(false)
+
+        step("Verify SDN formatting includes section header and GPU device name")
+        val sdn = format_physical_vulkan_chrome_qual_sdn(report)
+        expect(sdn).to_contain("physical_vulkan_chrome_qual")
+        expect(sdn).to_contain("NVIDIA GB10")

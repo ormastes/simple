@@ -1,0 +1,82 @@
+# AUTHORED_UNRUN: bounded real compression fixtures; independent decoder execution pending.
+use std.spec.*
+use std.nogc_sync_mut.compression.gzip.package_fixed_encoder_v1.{GzipFixedEncoderV1,
+    GzipFixedEncodeLimitsV1, GzipFixedEncodeErrorV1, gzip_fixed_encoded_upper_bound_v1}
+use std.nogc_sync_mut.compression.gzip.decompress.{gzip_decompress_single_bounded}
+
+fn fixed_encode_fixture(data: [u8], split: i64) -> [u8]:
+    val maximum = gzip_fixed_encoded_upper_bound_v1(data.len()).unwrap()
+    var encoder = GzipFixedEncoderV1.create(GzipFixedEncodeLimitsV1(
+        max_input_bytes: data.len(), max_output_bytes: maximum, max_chunk_bytes: split)).unwrap()
+    var wire = encoder.start().unwrap()
+    var position = 0
+    while position < data.len():
+        var chunk: [u8] = []
+        while chunk.len() < split and position < data.len():
+            chunk.push(data[position])
+            position = position + 1
+        val emitted = encoder.update(chunk).unwrap()
+        expect(emitted.len()).to_be_less_than(32774)
+        expect(encoder.pending.len()).to_be_less_than(32768)
+        for byte in emitted: wire.push(byte)
+    for byte in encoder.finish().unwrap(): wire.push(byte)
+    val receipt = encoder.receipt().unwrap()
+    expect(receipt.input_bytes).to_equal(data.len())
+    expect(receipt.output_bytes).to_equal(wire.len())
+    expect(wire.len()).to_be_less_than(maximum + 1)
+    expect(encoder.update([]).unwrap_err()).to_equal(GzipFixedEncodeErrorV1.AlreadyFinished)
+    wire
+
+describe "deterministic bounded adaptive fixed gzip":
+    it "compresses repeated payload across exact block boundaries independent of caller splits":
+        for length in [32767,32768,32769,65536]:
+            var payload: [u8] = []
+            for index in 0..length: payload.push(97u8)
+            val wire = fixed_encode_fixture(payload, 8192)
+            expect(fixed_encode_fixture(payload, 511)).to_equal(wire)
+            expect(wire.len()).to_be_less_than(length / 2)
+            expect(gzip_decompress_single_bounded(wire, length).unwrap()).to_equal(payload)
+
+    it "roundtrips empty and arbitrary binary input while retaining a stored fallback upper bound":
+        expect(gzip_decompress_single_bounded(fixed_encode_fixture([], 1), 1).unwrap()).to_equal([])
+        var payload: [u8] = []
+        var state = 7
+        for index in 0..66000:
+            state = (state * 251 + 17) % 65521
+            payload.push((state & 255) as u8)
+        val wire = fixed_encode_fixture(payload, 8192)
+        expect(fixed_encode_fixture(payload, 4096)).to_equal(wire)
+        expect(gzip_decompress_single_bounded(wire, payload.len()).unwrap()).to_equal(payload)
+
+    it "permanently refuses chunk, input and output exhaustion without issuing a receipt":
+        var encoder = GzipFixedEncoderV1.create(GzipFixedEncodeLimitsV1(
+            max_input_bytes: 100, max_output_bytes: 28, max_chunk_bytes: 8)).unwrap()
+        encoder.start().unwrap()
+        expect(encoder.update([1u8]).unwrap()).to_equal([])
+        expect(encoder.finish().unwrap_err()).to_equal(GzipFixedEncodeErrorV1.OutputLimit)
+        expect(encoder.finish().unwrap_err()).to_equal(GzipFixedEncodeErrorV1.Failed)
+        expect(encoder.receipt().is_err()).to_be(true)
+        var chunked = GzipFixedEncoderV1.create(GzipFixedEncodeLimitsV1(
+            max_input_bytes: 1, max_output_bytes: 100, max_chunk_bytes: 1)).unwrap()
+        chunked.start().unwrap()
+        expect(chunked.update([1u8,2u8]).unwrap_err()).to_equal(GzipFixedEncodeErrorV1.ChunkLimit)
+        expect(chunked.update([]).unwrap_err()).to_equal(GzipFixedEncodeErrorV1.Failed)
+        var limited = GzipFixedEncoderV1.create(GzipFixedEncodeLimitsV1(
+            max_input_bytes: 0, max_output_bytes: 100, max_chunk_bytes: 1)).unwrap()
+        limited.start().unwrap()
+        expect(limited.update([1u8]).unwrap_err()).to_equal(GzipFixedEncodeErrorV1.InputLimit)
+
+    it "applies the output ceiling to the selected compressed bytes":
+        var encoder = GzipFixedEncoderV1.create(GzipFixedEncodeLimitsV1(
+            max_input_bytes: 32768, max_output_bytes: 1024, max_chunk_bytes: 8192)).unwrap()
+        var wire = encoder.start().unwrap()
+        var chunk: [u8] = []
+        for index in 0..8192:
+            chunk.push(0u8)
+        for index in 0..4:
+            for byte in encoder.update(chunk).unwrap():
+                wire.push(byte)
+        for byte in encoder.finish().unwrap():
+            wire.push(byte)
+        expect(wire.len()).to_be_less_than(1024)
+        expect(gzip_decompress_single_bounded(wire, 32768).unwrap().len()).to_equal(32768)

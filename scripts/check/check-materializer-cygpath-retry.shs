@@ -1,0 +1,51 @@
+#!/bin/sh
+# Exercises the bounded cygpath retry in materialize-symlinks-windows.shs
+# to_win_path() (WORKAROUND host-spawn-starvation, see
+# doc/08_tracking/bug/msys_child_spawn_starvation_bootstrap_2026-12-01.md).
+# The real function body is extracted from the producer and run against a fake
+# cygpath that fails a controlled number of times, as a starved MSYS spawn does
+# (non-zero exit, empty stdout).
+# Verdict: PASS exit 0 / FAIL exit 1 / ERROR exit 2.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+producer="$here/../setup/materialize-symlinks-windows.shs"
+[ -f "$producer" ] || { echo "ERROR — nothing was checked (producer missing)"; exit 2; }
+body=$(sed -n '/^to_win_path() {/,/^}/p' "$producer")
+[ -n "$body" ] || { echo "ERROR — nothing was checked (to_win_path not found)"; exit 2; }
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/cygpath-retry.XXXXXX") || exit 2
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/cygpath" <<'EOF'
+#!/bin/sh
+n=$(cat "$FAKE_CYGPATH_COUNT" 2>/dev/null || echo 0)
+n=$((n + 1)); echo "$n" > "$FAKE_CYGPATH_COUNT"
+[ "$n" -le "$FAKE_CYGPATH_FAILS" ] && exit 1
+printf 'C:\\fake\\%s\n' "$(basename "$2")"
+EOF
+chmod +x "$tmp/bin/cygpath"
+
+fail=0; checked=0
+run_case() {
+    # $1 = scripted failures, $2 = expected rc, $3 = expected output, $4 = expected calls
+    checked=$((checked + 1))
+    rm -f "$tmp/count"
+    out=$(PATH="$tmp/bin:$PATH" FAKE_CYGPATH_COUNT="$tmp/count" FAKE_CYGPATH_FAILS="$1" \
+        MATERIALIZER_SPAWN_RETRY_SLEEP=0 sh -c "$body
+to_win_path /c/x/coding.md")
+    rc=$?
+    calls=$(cat "$tmp/count" 2>/dev/null || echo 0)
+    if [ "$rc" -ne "$2" ] || [ "$out" != "$3" ] || [ "$calls" -ne "$4" ]; then
+        echo "FAIL case fails=$1: rc=$rc out='$out' calls=$calls (want rc=$2 out='$3' calls=$4)"
+        fail=1
+    fi
+}
+run_case 0 0 'C:\fake\coding.md' 1
+run_case 2 0 'C:\fake\coding.md' 3
+run_case 5 1 '' 3
+
+if [ "$fail" -ne 0 ]; then
+    echo "FAIL — $checked case(s) checked, cygpath retry contract broken"
+    exit 1
+fi
+echo "PASS — $checked case(s) checked, cygpath spawn retried at most 3 times"

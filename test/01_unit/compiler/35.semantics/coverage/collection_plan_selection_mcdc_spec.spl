@@ -1,0 +1,416 @@
+# @cover src/compiler/35.semantics/perf/collection_plan_selection.spl 95%
+"""
+## Purpose and audience
+collection_plan_select chooses a physical collection algorithm only when every
+semantic, target and policy guard holds, and otherwise keeps the original while
+naming the reason and the rejection of each candidate. Readers are compiler
+authors who extend the planner and need each guard pinned one at a time.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/35.semantics/coverage/collection_plan_selection_mcdc_spec.spl
+## Compatibility and limitations
+The spec starts from one fully proven fact set and breaks a single field per case, so
+each reason string identifies exactly one guard.
+## Verification guidance and troubleshooting
+A RED case prints the reason the planner returned; compare it with the guard order in
+collection_plan_select, since an earlier guard wins.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Collection plan selection
+
+use std.spec.*
+use compiler.semantics.perf.collection_plan_selection.*
+
+# A fully proven set with a roomy memory budget. Static size and lookups are both
+# large, so an auto choice is under pressure and hash is the normal answer.
+fn ready() -> CollectionSelectionFacts:
+    var f = collection_plan_unproven_facts()
+    f.collection_kind = "set"
+    f.equality_pure = true
+    f.duplicate_semantics_preserved = true
+    f.order_insensitive = true
+    f.mutation_epoch_stable = true
+    f.key_hashable = true
+    f.key_orderable = true
+    f.target_has_hash = true
+    f.target_has_ordered = true
+    f.ordered_update_bound_proven = true
+    f.p0_correctness_ready = true
+    f.static_size = 100
+    f.static_lookups = 100
+    f.memory_budget_bytes = 1000
+    f.linear_extra_memory_bytes = 10
+    f.hash_extra_memory_bytes = 10
+    f.ordered_extra_memory_bytes = 10
+    f
+
+fn why(f: CollectionSelectionFacts) -> text:
+    collection_plan_select(f).reason
+
+describe "Collection plan input validation":
+    it "starts from a fail-closed fact set":
+        # @req REQ-PSC-005
+        step("Select over the unproven starting facts")
+        val decision = collection_plan_select(collection_plan_unproven_facts())
+        step("Verify the original is kept because the kind is unknown")
+        # @capture(exec): the original is kept with an unsupported-kind reason
+        expect(decision.selected).to_equal(CollectionPlanAlgorithm.Original)
+        expect(decision.reason).to_equal("unsupported-collection-kind")
+        expect(decision.evidence).to_equal("none")
+
+    it "accepts set and map and refuses any other kind":
+        # @req REQ-PSC-005
+        step("Select for kinds set, map and list")
+        var map = ready()
+        map.collection_kind = "map"
+        var list = ready()
+        list.collection_kind = "list"
+        step("Verify only set and map pass the kind guard")
+        # @capture(exec): kind guard outcomes
+        expect(why(map)).to_not_equal("unsupported-collection-kind")
+        expect(why(ready())).to_not_equal("unsupported-collection-kind")
+        expect(why(list)).to_equal("unsupported-collection-kind")
+
+    it "refuses an unknown attribute and each unknown policy":
+        # @req REQ-PSC-005
+        step("Break the attribute, then the policy, and try every valid name")
+        var bad_attribute = ready()
+        bad_attribute.attribute = "btree"
+        var bad_policy = ready()
+        bad_policy.policy = "lax"
+        step("Verify the two refusals and that every valid name passes")
+        # @capture(exec): attribute and policy guard outcomes
+        expect(why(bad_attribute)).to_equal("invalid-collection-attribute")
+        expect(why(bad_policy)).to_equal("invalid-complexity-policy")
+        for name in ["auto", "linear", "hash", "ordered"]:
+            var f = ready()
+            f.attribute = name
+            expect(why(f)).to_not_equal("invalid-collection-attribute")
+        for name in ["moderate", "strict", "robust", "critical"]:
+            var f = ready()
+            f.policy = name
+            expect(why(f)).to_not_equal("invalid-complexity-policy")
+
+    it "refuses each impossible static cost, memory and profile fact":
+        # @req REQ-PSC-005
+        step("Break one numeric fact at a time")
+        var limit = ready()
+        limit.linear_size_limit = -1
+        var promotion = ready()
+        promotion.lookup_promotion_count = 0
+        var size = ready()
+        size.static_size = -2
+        var lookups = ready()
+        lookups.static_lookups = -2
+        var bound = ready()
+        bound.hard_size_bound = -2
+        var budget = ready()
+        budget.memory_budget_bytes = -2
+        var linear_mem = ready()
+        linear_mem.linear_extra_memory_bytes = -2
+        var hash_mem = ready()
+        hash_mem.hash_extra_memory_bytes = -2
+        var ordered_mem = ready()
+        ordered_mem.ordered_extra_memory_bytes = -2
+        var profile_size = ready()
+        profile_size.profile_admitted = true
+        profile_size.profile_size_p95 = -1
+        profile_size.profile_lookups_p95 = 5
+        var profile_lookups = ready()
+        profile_lookups.profile_admitted = true
+        profile_lookups.profile_size_p95 = 5
+        profile_lookups.profile_lookups_p95 = -1
+        step("Verify the static, memory and profile refusals")
+        # @capture(exec): one refusal reason per broken fact
+        for f in [limit, promotion, size, lookups, bound]:
+            expect(why(f)).to_equal("invalid-static-cost-facts")
+        for f in [budget, linear_mem, hash_mem, ordered_mem]:
+            expect(why(f)).to_equal("invalid-memory-facts")
+        expect(why(profile_size)).to_equal("invalid-profile-facts")
+        expect(why(profile_lookups)).to_equal("invalid-profile-facts")
+
+    it "refuses sizes that contradict the proven upper bound":
+        # @req REQ-PSC-005
+        step("Offer a static size above the bound, an admitted profile above it, and an unadmitted profile above it")
+        var static_over = ready()
+        static_over.hard_size_bound = 10
+        var profile_over = ready()
+        profile_over.hard_size_bound = 10
+        static_over.static_size = 50
+        profile_over.static_size = 5
+        profile_over.profile_admitted = true
+        profile_over.profile_size_p95 = 50
+        profile_over.profile_lookups_p95 = 5
+        var stale = ready()
+        stale.hard_size_bound = 10
+        stale.static_size = 5
+        stale.profile_size_p95 = 50
+        step("Verify the first two contradict and a stale unadmitted profile is ignored")
+        # @capture(exec): bound contradiction outcomes
+        expect(why(static_over)).to_equal("contradictory-size-bound")
+        expect(why(profile_over)).to_equal("contradictory-size-bound")
+        expect(why(stale)).to_not_equal("contradictory-size-bound")
+
+    it "refuses inconsistent profile hash probe and collision facts":
+        # @req REQ-PSC-005
+        step("Offer a half-measured pair, a pair below the sentinel, collisions above probes and probes without a profile")
+        var half = ready()
+        half.profile_admitted = true
+        half.profile_size_p95 = 5
+        half.profile_lookups_p95 = 5
+        half.profile_hash_probes_p95 = 5
+        var below = ready()
+        below.profile_admitted = true
+        below.profile_size_p95 = 5
+        below.profile_lookups_p95 = 5
+        below.profile_hash_probes_p95 = -2
+        below.profile_hash_collisions_p95 = -2
+        var below_collisions = ready()
+        below_collisions.profile_admitted = true
+        below_collisions.profile_size_p95 = 5
+        below_collisions.profile_lookups_p95 = 5
+        below_collisions.profile_hash_probes_p95 = -1
+        below_collisions.profile_hash_collisions_p95 = -2
+        var inverted = ready()
+        inverted.profile_admitted = true
+        inverted.profile_size_p95 = 5
+        inverted.profile_lookups_p95 = 5
+        inverted.profile_hash_probes_p95 = 3
+        inverted.profile_hash_collisions_p95 = 4
+        var orphan = ready()
+        orphan.profile_hash_probes_p95 = 5
+        orphan.profile_hash_collisions_p95 = 2
+        step("Verify all five are refused")
+        # @capture(exec): hash-fact refusal for each inconsistency
+        for f in [half, below, below_collisions, inverted, orphan]:
+            expect(why(f)).to_equal("invalid-profile-hash-facts")
+
+describe "Collection plan proof gates":
+    it "keeps the original until correctness, semantics and memory are proven":
+        # @req REQ-PSC-005
+        step("Withdraw each proof in turn")
+        var p0 = ready()
+        p0.p0_correctness_ready = false
+        var pure = ready()
+        pure.equality_pure = false
+        var dup = ready()
+        dup.duplicate_semantics_preserved = false
+        var order = ready()
+        order.order_insensitive = false
+        var epoch = ready()
+        epoch.mutation_epoch_stable = false
+        var budget = ready()
+        budget.memory_budget_bytes = -1
+        step("Verify the reason for each")
+        # @capture(exec): the gate reason for each withdrawn proof
+        expect(why(p0)).to_equal("p0-correctness-gate")
+        for f in [pure, dup, order, epoch]:
+            expect(why(f)).to_equal("semantic-proof-missing")
+        expect(why(budget)).to_equal("memory-budget-unproven")
+        expect(collection_plan_select(p0).linear_rejection).to_equal("p0-correctness-gate")
+
+describe "Explicit attribute selection":
+    it "honours an explicit linear request unless a robust policy lacks a bound or memory fails":
+        # @req REQ-PSC-005
+        step("Request linear under moderate, under robust with and without a bound, and with bad memory")
+        var moderate = ready()
+        moderate.attribute = "linear"
+        var robust_unbound = ready()
+        robust_unbound.attribute = "linear"
+        robust_unbound.policy = "robust"
+        var critical_big = ready()
+        critical_big.attribute = "linear"
+        critical_big.policy = "critical"
+        critical_big.hard_size_bound = 100
+        var robust_bound = ready()
+        robust_bound.attribute = "linear"
+        robust_bound.policy = "robust"
+        robust_bound.hard_size_bound = 4
+        robust_bound.static_size = 4
+        var unproven_memory = ready()
+        unproven_memory.attribute = "linear"
+        unproven_memory.linear_extra_memory_bytes = -1
+        var over_budget = ready()
+        over_budget.attribute = "linear"
+        over_budget.linear_extra_memory_bytes = 5000
+        step("Verify the selections and refusals")
+        # @capture(exec): selection or refusal reason per request
+        expect(collection_plan_select(moderate).selected).to_equal(CollectionPlanAlgorithm.Linear)
+        expect(why(moderate)).to_equal("explicit-linear")
+        expect(why(robust_unbound)).to_equal("explicit-linear-bound-unproven")
+        expect(why(critical_big)).to_equal("explicit-linear-bound-unproven")
+        expect(why(robust_bound)).to_equal("explicit-linear")
+        expect(why(unproven_memory)).to_equal("explicit-linear-rejected")
+        expect(collection_plan_select(unproven_memory).linear_rejection).to_equal("memory-estimate-unproven")
+        expect(collection_plan_select(over_budget).linear_rejection).to_equal("memory-budget-exceeded")
+
+    it "honours an explicit hash request unless the key, target, policy or memory forbids it":
+        # @req REQ-PSC-005
+        step("Request hash and withdraw one capability at a time")
+        var ok = ready()
+        ok.attribute = "hash"
+        var key = ok
+        key.key_hashable = false
+        var target = ready()
+        target.attribute = "hash"
+        target.target_has_hash = false
+        var robust = ready()
+        robust.attribute = "hash"
+        robust.policy = "robust"
+        var memory = ready()
+        memory.attribute = "hash"
+        memory.hash_extra_memory_bytes = 5000
+        step("Verify the reasons")
+        # @capture(exec): hash request outcome per withdrawn capability
+        expect(why(ok)).to_equal("explicit-hash")
+        expect(collection_plan_select(ok).selected).to_equal(CollectionPlanAlgorithm.Hash)
+        expect(collection_plan_select(key).hash_rejection).to_equal("key-not-hashable")
+        expect(collection_plan_select(target).hash_rejection).to_equal("target-hash-unavailable")
+        expect(collection_plan_select(robust).hash_rejection).to_equal("unbounded-hash-worst-case")
+        expect(collection_plan_select(memory).hash_rejection).to_equal("memory-budget-exceeded")
+        expect(why(robust)).to_equal("explicit-hash-rejected")
+
+    it "honours an explicit ordered request unless the key, target, update bound or memory forbids it":
+        # @req REQ-PSC-005
+        step("Request ordered and withdraw one capability at a time")
+        var ok = ready()
+        ok.attribute = "ordered"
+        var key = ready()
+        key.attribute = "ordered"
+        key.key_orderable = false
+        var target = ready()
+        target.attribute = "ordered"
+        target.target_has_ordered = false
+        var bound = ready()
+        bound.attribute = "ordered"
+        bound.ordered_update_bound_proven = false
+        var memory = ready()
+        memory.attribute = "ordered"
+        memory.ordered_extra_memory_bytes = 5000
+        step("Verify the reasons")
+        # @capture(exec): ordered request outcome per withdrawn capability
+        expect(why(ok)).to_equal("explicit-ordered")
+        expect(collection_plan_select(key).ordered_rejection).to_equal("key-not-orderable")
+        expect(collection_plan_select(target).ordered_rejection).to_equal("target-ordered-unavailable")
+        expect(collection_plan_select(bound).ordered_rejection).to_equal("ordered-update-bound-unproven")
+        expect(collection_plan_select(memory).ordered_rejection).to_equal("memory-budget-exceeded")
+        expect(why(key)).to_equal("explicit-ordered-rejected")
+
+describe "Automatic selection":
+    it "picks linear for a small quiet collection from static or admitted-profile evidence":
+        # @req REQ-PSC-005
+        step("Offer a small quiet static collection and a small quiet admitted profile")
+        var static_small = ready()
+        static_small.static_size = 4
+        static_small.static_lookups = 4
+        var profiled = ready()
+        profiled.profile_admitted = true
+        profiled.profile_size_p95 = 4
+        profiled.profile_lookups_p95 = 4
+        step("Verify linear with the matching evidence label")
+        # @capture(exec): linear selection and evidence label
+        expect(collection_plan_select(static_small).selected).to_equal(CollectionPlanAlgorithm.Linear)
+        expect(collection_plan_select(static_small).evidence).to_equal("static")
+        expect(collection_plan_select(profiled).evidence).to_equal("admitted-profile")
+        expect(why(profiled)).to_equal("small-quiet-collection")
+
+    it "explains why linear was not taken":
+        # @req REQ-PSC-005
+        step("Offer a collection that is big, one under lookup pressure, one with unknown cost, one over memory and one lacking a hard bound")
+        var big = ready()
+        var pressure = ready()
+        pressure.static_size = 4
+        var unknown = ready()
+        unknown.static_size = -1
+        unknown.static_lookups = -1
+        var memory = ready()
+        memory.static_size = 4
+        memory.static_lookups = 4
+        memory.linear_extra_memory_bytes = 5000
+        var robust = ready()
+        robust.policy = "robust"
+        robust.static_size = 4
+        robust.static_lookups = 4
+        step("Verify each linear rejection")
+        # @capture(exec): linear rejection per case
+        expect(collection_plan_select(big).linear_rejection).to_equal("size-exceeds-linear-limit")
+        expect(collection_plan_select(pressure).linear_rejection).to_equal("lookup-pressure")
+        expect(collection_plan_select(unknown).linear_rejection).to_equal("insufficient-cost-evidence")
+        expect(collection_plan_select(memory).linear_rejection).to_equal("memory-budget-exceeded")
+        expect(collection_plan_select(robust).linear_rejection).to_equal("hard-size-bound-unproven")
+
+    it "keeps the original when nothing shows pressure":
+        # @req REQ-PSC-005
+        step("Offer unknown cost under a moderate policy")
+        var unknown = ready()
+        unknown.static_size = -1
+        unknown.static_lookups = -1
+        step("Verify the original is kept for lack of evidence")
+        # @capture(exec): the original is kept
+        expect(collection_plan_select(unknown).selected).to_equal(CollectionPlanAlgorithm.Original)
+        expect(why(unknown)).to_equal("insufficient-cost-evidence")
+
+    it "takes ordered under a robust policy when it is available and keeps the original when it is not":
+        # @req REQ-PSC-005
+        step("Select under robust and critical policies with and without an orderable key")
+        var robust = ready()
+        robust.policy = "robust"
+        var critical = ready()
+        critical.policy = "critical"
+        var unorderable = ready()
+        unorderable.policy = "robust"
+        unorderable.key_orderable = false
+        step("Verify the bounded choice and the fallback")
+        # @capture(exec): bounded selection and fallback
+        expect(collection_plan_select(robust).selected).to_equal(CollectionPlanAlgorithm.Ordered)
+        expect(why(robust)).to_equal("bounded-lookup-policy")
+        expect(collection_plan_select(critical).selected).to_equal(CollectionPlanAlgorithm.Ordered)
+        expect(why(unorderable)).to_equal("bounded-algorithm-unavailable")
+
+    it "prefers ordered when admitted profile data shows hash collision pressure":
+        # @req REQ-PSC-005
+        step("Offer a profile with many probes and many collisions, then with few collisions, then one lacking an orderable key")
+        var collide = ready()
+        collide.profile_admitted = true
+        collide.profile_size_p95 = 100
+        collide.profile_lookups_p95 = 100
+        collide.profile_hash_probes_p95 = 100
+        collide.profile_hash_collisions_p95 = 50
+        var calm = ready()
+        calm.profile_admitted = true
+        calm.profile_size_p95 = 100
+        calm.profile_lookups_p95 = 100
+        calm.profile_hash_probes_p95 = 100
+        calm.profile_hash_collisions_p95 = 5
+        var no_order = collide
+        no_order.key_orderable = false
+        var few_probes = ready()
+        few_probes.profile_admitted = true
+        few_probes.profile_size_p95 = 100
+        few_probes.profile_lookups_p95 = 100
+        few_probes.profile_hash_probes_p95 = 10
+        few_probes.profile_hash_collisions_p95 = 9
+        step("Verify ordered only under real pressure with both candidates available")
+        # @capture(exec): selection under collision evidence
+        expect(why(collide)).to_equal("hash-collision-pressure")
+        expect(collection_plan_select(collide).hash_rejection).to_equal("profile-hash-collisions")
+        expect(why(calm)).to_equal("lookup-or-size-pressure")
+        expect(collection_plan_select(calm).selected).to_equal(CollectionPlanAlgorithm.Hash)
+        expect(collection_plan_select(no_order).selected).to_equal(CollectionPlanAlgorithm.Hash)
+        expect(collection_plan_select(few_probes).selected).to_equal(CollectionPlanAlgorithm.Hash)  # oracle: 10 probes are below the promotion count 32
+
+    it "falls back to ordered when hash is unavailable and to the original when neither is":
+        # @req REQ-PSC-005
+        step("Offer a key that cannot hash, then a key that can neither hash nor order")
+        var no_hash = ready()
+        no_hash.key_hashable = false
+        var neither = ready()
+        neither.key_hashable = false
+        neither.key_orderable = false
+        step("Verify the fallback chain")
+        # @capture(exec): fallback decisions
+        expect(collection_plan_select(no_hash).selected).to_equal(CollectionPlanAlgorithm.Ordered)
+        expect(why(no_hash)).to_equal("hash-unavailable")
+        expect(collection_plan_select(neither).selected).to_equal(CollectionPlanAlgorithm.Original)
+        expect(why(neither)).to_equal("no-proven-candidate")

@@ -1,0 +1,61 @@
+#![allow(primitive_api)] # Hosted file permission mode and written byte-count boundary for SPK1 files
+# Hosted Filesystem IO Wrapper for SPK1 Containers
+#
+# Uses bounded no-follow reads, positional reads, and atomic writes + chmod
+# via std.nogc_sync_mut facades, keeping std.common.spk 100% OS-independent
+# (usable on SimpleOS and Wasm as well as Linux/macOS/Windows/FreeBSD).
+
+use std.common.path_pure.{path_basename, path_dirname}
+use std.common.spk.format.{SpkLimits}
+use std.common.spk.reader.{
+    SpkInspection, spk_crc32_bytes, inspect_spk_bytes
+}
+use std.common.spk.rle.{spk_rle_decompress_bounded}
+use std.nogc_sync_mut.io.external_file.{external_file_read_bytes_at}
+use std.nogc_sync_mut.io.file_ops.{
+    file_read_regular_no_follow_bounded_bytes, file_apply_staged_mode_under_root
+}
+use std.nogc_sync_mut.sffi.file_bytes.{file_atomic_write_bytes_tagged_native}
+
+pub fn inspect_spk_file(path: text, limits: SpkLimits) -> Result<SpkInspection, text>:
+    val bytes = file_read_regular_no_follow_bounded_bytes(path, limits.max_file_bytes)?
+    inspect_spk_bytes(bytes, limits)
+
+pub fn read_spk_resource_from_file(
+    path: text,
+    inspection: SpkInspection,
+    resource_path: text,
+    limits: SpkLimits
+) -> Result<[u8], text>:
+    for entry in inspection.resource_index:
+        if entry.path == resource_path:
+            val raw = match external_file_read_bytes_at(path, entry.data_offset, entry.stored_len):
+                case Ok(b): b
+                case Err(_): return Err("Failed positional read for SPK resource: {resource_path}")
+            if (raw.len() as i64) != entry.stored_len:
+                return Err("Short positional read for SPK resource: {resource_path}")
+            val payload = if entry.compressed:
+                spk_rle_decompress_bounded(raw, entry.uncompressed_size, limits.max_resources_expanded_bytes)?
+            else:
+                raw
+            if spk_crc32_bytes(payload) != entry.checksum:
+                return Err("SPK resource entry CRC-32 mismatch: {resource_path}")
+            return Ok(payload)
+    Err("SPK resource not found: {resource_path}")
+
+pub fn spk_chmod_executable(path: text) -> Result<bool, text>:
+    val base = path_basename(path)
+    if base == "":
+        return Err("Invalid file path for chmod 0755: {path}")
+    val raw_parent = path_dirname(path)
+    val parent = if raw_parent == "": "." else: raw_parent
+    match file_apply_staged_mode_under_root(parent, base, 493):
+        case Ok(_): Ok(true)
+        case Err(msg): Err("Failed setting executable permissions on {path}: {msg}")
+
+pub fn write_spk_file_with_mode(path: text, bytes: [u8], executable: bool) -> Result<i64, text>:
+    if not file_atomic_write_bytes_tagged_native(path, bytes):
+        return Err("Failed atomic SPK write to {path}")
+    if executable:
+        spk_chmod_executable(path)?
+    Ok(bytes.len() as i64)

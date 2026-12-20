@@ -1,0 +1,1072 @@
+bootstrap_stage3_write_command_transcript() {
+    bootstrap_stage3_transcript=$1
+    bootstrap_stage3_command_cwd=$2
+    bootstrap_stage3_command_home=$3
+    bootstrap_stage3_command_tmpdir=$4
+    bootstrap_stage3_command_path=$5
+    shift 5
+    [ -d "$bootstrap_stage3_command_cwd" ] &&
+        [ ! -L "$bootstrap_stage3_command_cwd" ] &&
+        [ "$(bootstrap_stage3_canonical_path \
+            "$bootstrap_stage3_command_cwd")" = \
+            "$bootstrap_stage3_command_cwd" ] || return 1
+    bootstrap_stage3_transcript_tmp="${bootstrap_stage3_transcript}.tmp.$$"
+    (
+        echo "schema=simple-bootstrap-command-transcript-v2"
+        echo "runtime-env-contract:bootstrap-session-v1"
+        printf 'cwd:%s:%s\n' "${#bootstrap_stage3_command_cwd}" \
+            "$bootstrap_stage3_command_cwd"
+        # Emitted one call at a time rather than through `for ... in` over
+        # `set --`, because "$@" still carries the explicit-env list that is
+        # parsed immediately below and must not be clobbered.
+        bootstrap_stage3_emit_host_env() {
+            case "$1" in
+                *'
+'*) exit 1 ;;
+            esac
+            printf 'host-env:%s:%s\n' "${#1}" "$1"
+        }
+        bootstrap_stage3_emit_host_env \
+            "HOME=$bootstrap_stage3_command_home"
+        bootstrap_stage3_emit_host_env \
+            "PATH=$bootstrap_stage3_command_path"
+        bootstrap_stage3_emit_host_env \
+            "TMPDIR=$bootstrap_stage3_command_tmpdir"
+        # Windows only: MinGW g++ does not read TMPDIR at all -- it reads TMP
+        # and TEMP. With the hermetic env supplying neither, it falls back to
+        # GetTempPath() and Stage 2 dies with "Cannot create temporary file in
+        # C:\WINDOWS\: Permission denied". Both are pinned to the stage's OWN
+        # tmp directory, so hermeticity and determinism are preserved: no host
+        # temp location leaks in. Unix still records exactly five entries.
+        case "$(uname -s 2>/dev/null || echo unknown)" in
+            MSYS*|MINGW*|CYGWIN*)
+                bootstrap_stage3_windows_system_root=\
+${SystemRoot:-${SYSTEMROOT:-${WINDIR:-${windir:-}}}}
+                bootstrap_stage3_windows_system_drive=\
+${SystemDrive:-${SYSTEMDRIVE:-}}
+                bootstrap_stage3_windows_program_data=\
+${ProgramData:-${PROGRAMDATA:-}}
+                [ -n "$bootstrap_stage3_windows_system_root" ] &&
+                    [ -n "$bootstrap_stage3_windows_system_drive" ] &&
+                    [ -n "$bootstrap_stage3_windows_program_data" ] || exit 1
+                bootstrap_stage3_emit_host_env \
+                    "TMP=$bootstrap_stage3_command_tmpdir"
+                bootstrap_stage3_emit_host_env \
+                    "TEMP=$bootstrap_stage3_command_tmpdir"
+                bootstrap_stage3_emit_host_env \
+                    "SystemRoot=$bootstrap_stage3_windows_system_root"
+                bootstrap_stage3_emit_host_env \
+                    "SystemDrive=$bootstrap_stage3_windows_system_drive"
+                bootstrap_stage3_emit_host_env \
+                    "ProgramData=$bootstrap_stage3_windows_program_data"
+                ;;
+        esac
+        bootstrap_stage3_emit_host_env "LC_ALL=C"
+        bootstrap_stage3_emit_host_env "LANG=C"
+        bootstrap_stage3_seen_env=:
+        while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+            case "$1" in
+                *'
+'*) exit 1 ;;
+                [A-Z_][A-Z0-9_]*=*) ;;
+                *) exit 1 ;;
+            esac
+            bootstrap_stage3_env_name=${1%%=*}
+            case "$bootstrap_stage3_env_name" in
+                SIMPLE_BOOTSTRAP_SESSION_ID|SIMPLE_BOOTSTRAP_SESSION_EXEC|SIMPLE_BOOTSTRAP_RSS_CAP_MODE)
+                    echo "bootstrap-transcript-error: reserved session environment name" >&2
+                    exit 1 ;;
+            esac
+            case "$bootstrap_stage3_seen_env" in
+                *":$bootstrap_stage3_env_name:"*) exit 1 ;;
+            esac
+            bootstrap_stage3_seen_env=\
+"$bootstrap_stage3_seen_env$bootstrap_stage3_env_name:"
+            printf 'explicit-env:%s:%s\n' "${#1}" "$1"
+            shift
+        done
+        [ "${1-}" = -- ] || exit 1
+        shift
+        [ "$#" -gt 0 ] || exit 1
+        case "$1" in
+            *'
+'*) exit 1 ;;
+        esac
+        printf 'executable:%s:%s\n' "${#1}" "$1"
+        shift
+        for bootstrap_stage3_command_arg in "$@"; do
+            case "$bootstrap_stage3_command_arg" in
+                *'
+'*) exit 1 ;;
+            esac
+            printf 'argv:%s:%s\n' "${#bootstrap_stage3_command_arg}" \
+                "$bootstrap_stage3_command_arg"
+        done
+    ) >"$bootstrap_stage3_transcript_tmp" || {
+        rm -f "$bootstrap_stage3_transcript_tmp"
+        return 1
+    }
+    mv "$bootstrap_stage3_transcript_tmp" "$bootstrap_stage3_transcript"
+}
+
+bootstrap_stage3_verify_command_transcript() (
+    [ "$#" -ge 3 ] || return 1
+    bootstrap_stage3_transcript=$1
+    bootstrap_stage3_command_cwd=$2
+    shift 2
+    bootstrap_stage3_transcript_descriptor_mode=0
+    case "$bootstrap_stage3_transcript" in
+        /proc/*)
+            if expr "$bootstrap_stage3_transcript" : \
+                '/proc/[1-9][0-9]*/fd/[1-9][0-9]*$' >/dev/null; then
+                :
+            elif expr "$bootstrap_stage3_transcript" : \
+                '/proc/[1-9][0-9]*/fd/[1-9][0-9]*/[A-Za-z0-9][A-Za-z0-9._-]*$' \
+                >/dev/null; then
+                :
+            else
+                return 1
+            fi
+            [ -f "$bootstrap_stage3_transcript" ] || return 1
+            [ -n "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX-}" ] || return 1
+            case "$BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX" in
+                /*) ;;
+                *) return 1 ;;
+            esac
+            bootstrap_stage3_expected="${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-expected"
+            bootstrap_stage3_host="${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-host"
+            bootstrap_stage3_transcript_descriptor_mode=1
+            ;;
+        *)
+            [ -f "$bootstrap_stage3_transcript" ] &&
+                [ ! -L "$bootstrap_stage3_transcript" ] || return 1
+            bootstrap_stage3_expected="${bootstrap_stage3_transcript}.expected.$$"
+            bootstrap_stage3_host="${bootstrap_stage3_transcript}.host.$$"
+            ;;
+    esac
+    trap 'rm -f -- "$bootstrap_stage3_expected" "$bootstrap_stage3_host"' EXIT
+    if [ "$bootstrap_stage3_transcript_descriptor_mode" = 1 ]; then
+        (
+            umask 077
+            set -C
+            : >"$bootstrap_stage3_expected" && : >"$bootstrap_stage3_host"
+        ) || return 1
+        chmod 600 "$bootstrap_stage3_expected" "$bootstrap_stage3_host" || return 1
+    fi
+    # Inherited records are forbidden: the producer executes with env -i.
+    ! grep -Eq '^inherited-env:' "$bootstrap_stage3_transcript" || return 1
+    grep '^host-env:' "$bootstrap_stage3_transcript" \
+        >"$bootstrap_stage3_host" || {
+        rm -f "$bootstrap_stage3_expected" "$bootstrap_stage3_host"
+        return 1
+    }
+    # Windows pins TMP and TEMP alongside TMPDIR (see the writer above), so the
+    # host-env set is exactly 10 there and exactly 5 everywhere else. The count
+    # stays EXACT on both -- this widens the contract by platform, it does not
+    # relax it into "5 or more".
+    bootstrap_stage3_host_env_expected=5
+    bootstrap_stage3_host_env_windows=0
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+        MSYS*|MINGW*|CYGWIN*)
+            bootstrap_stage3_host_env_expected=10
+            bootstrap_stage3_host_env_windows=1
+            ;;
+    esac
+    [ "$(wc -l <"$bootstrap_stage3_host" | tr -d ' ')" = \
+        "$bootstrap_stage3_host_env_expected" ] || {
+        rm -f "$bootstrap_stage3_expected" "$bootstrap_stage3_host"
+        return 1
+    }
+    awk -F: -v win="$bootstrap_stage3_host_env_windows" '
+        function valid(record, declared, payload) {
+            payload = substr(record, index(record, $3))
+            return declared == length(payload)
+        }
+        /^host-env:[0-9]+:(HOME|PATH|TMPDIR|TMP|TEMP|SystemRoot|SystemDrive|ProgramData)=/ {
+            if (!valid($0, $2)) exit 1
+            name = $3
+            sub(/=.*/, "", name)
+            seen[name]++
+            next
+        }
+        /^host-env:[0-9]+:(LC_ALL|LANG)=C$/ {
+            if (!valid($0, $2)) exit 1
+            name = $3
+            sub(/=.*/, "", name)
+            seen[name]++
+            next
+        }
+        { exit 1 }
+        END {
+            if (seen["HOME"] != 1 || seen["PATH"] != 1 ||
+                seen["TMPDIR"] != 1 || seen["LC_ALL"] != 1 ||
+                seen["LANG"] != 1) exit 1
+            # Fail closed BOTH ways: Windows must carry TMP and TEMP, and a
+            # non-Windows transcript must not smuggle them in.
+            if (win == 1 && (seen["TMP"] != 1 || seen["TEMP"] != 1 ||
+                seen["SystemRoot"] != 1 || seen["SystemDrive"] != 1 ||
+                seen["ProgramData"] != 1)) exit 1
+            if (win != 1 && (seen["TMP"] > 0 || seen["TEMP"] > 0 ||
+                seen["SystemRoot"] > 0 || seen["SystemDrive"] > 0 ||
+                seen["ProgramData"] > 0)) exit 1
+        }
+    ' "$bootstrap_stage3_host" || {
+        rm -f "$bootstrap_stage3_expected" "$bootstrap_stage3_host"
+        return 1
+    }
+    bootstrap_stage3_recorded_home=$(
+        sed -n 's/^host-env:[0-9][0-9]*:HOME=//p' \
+            "$bootstrap_stage3_host"
+    ) || return 1
+    bootstrap_stage3_recorded_tmpdir=$(
+        sed -n 's/^host-env:[0-9][0-9]*:TMPDIR=//p' \
+            "$bootstrap_stage3_host"
+    ) || return 1
+    bootstrap_stage3_recorded_path=$(
+        sed -n 's/^host-env:[0-9][0-9]*:PATH=//p' \
+            "$bootstrap_stage3_host"
+    ) || return 1
+    for bootstrap_stage3_recorded_directory in \
+        "$bootstrap_stage3_recorded_home" "$bootstrap_stage3_recorded_tmpdir"; do
+        [ -d "$bootstrap_stage3_recorded_directory" ] &&
+            [ ! -L "$bootstrap_stage3_recorded_directory" ] &&
+            [ "$(bootstrap_stage3_canonical_path \
+                "$bootstrap_stage3_recorded_directory")" = \
+                "$bootstrap_stage3_recorded_directory" ] || {
+            rm -f "$bootstrap_stage3_expected" "$bootstrap_stage3_host"
+            return 1
+        }
+    done
+    case "$bootstrap_stage3_recorded_path" in
+        /*) ;;
+        *)
+            rm -f "$bootstrap_stage3_expected" "$bootstrap_stage3_host"
+            return 1
+            ;;
+    esac
+    if printf '%s\n' "$bootstrap_stage3_recorded_path" |
+        grep -Eq '(^|:)([^/]|$)'; then
+        rm -f "$bootstrap_stage3_expected" "$bootstrap_stage3_host"
+        return 1
+    fi
+    (
+        echo "schema=simple-bootstrap-command-transcript-v2"
+        echo "runtime-env-contract:bootstrap-session-v1"
+        printf 'cwd:%s:%s\n' "${#bootstrap_stage3_command_cwd}" \
+            "$bootstrap_stage3_command_cwd"
+        cat "$bootstrap_stage3_host" || exit 1
+        while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+            case "${1%%=*}" in
+                SIMPLE_BOOTSTRAP_SESSION_ID|SIMPLE_BOOTSTRAP_SESSION_EXEC|SIMPLE_BOOTSTRAP_RSS_CAP_MODE) exit 1 ;;
+            esac
+            printf 'explicit-env:%s:%s\n' "${#1}" "$1"
+            shift
+        done
+        [ "${1-}" = -- ] || exit 1
+        shift
+        [ "$#" -gt 0 ] || exit 1
+        printf 'executable:%s:%s\n' "${#1}" "$1"
+        shift
+        for bootstrap_stage3_command_arg in "$@"; do
+            printf 'argv:%s:%s\n' "${#bootstrap_stage3_command_arg}" \
+                "$bootstrap_stage3_command_arg"
+        done
+    ) >"$bootstrap_stage3_expected" || {
+        rm -f "$bootstrap_stage3_expected" "$bootstrap_stage3_host"
+        return 1
+    }
+    cmp -s "$bootstrap_stage3_expected" "$bootstrap_stage3_transcript"
+    bootstrap_stage3_transcript_status=$?
+    rm -f "$bootstrap_stage3_expected" "$bootstrap_stage3_host"
+    return "$bootstrap_stage3_transcript_status"
+)
+
+# Frontend subprocesses each reconstruct a substantial source closure. Windows
+# bootstrap owners must not translate an 80-codegen request into 80 frontends.
+# Keep this policy in the transcribed environment; the RSS watchdog still owns
+# enforcement. A separate positive scheduling budget admits one frontend;
+# monitoring the RSS does not remove that scheduling budget.
+bootstrap_stage3_windows_frontend_policy() {
+    for bootstrap_stage3_policy_env in "$@"; do
+        [ "$bootstrap_stage3_policy_env" != -- ] || break
+        bootstrap_stage3_policy_name=${bootstrap_stage3_policy_env%%=*}
+        bootstrap_stage3_policy_name=$(printf '%s' "$bootstrap_stage3_policy_name" | tr '[:lower:]' '[:upper:]')
+        case "$bootstrap_stage3_policy_name" in
+            SIMPLE_SHARD_MEM_CLAMP|SIMPLE_PARSE_SHARD_MAX|SIMPLE_PARSE_SHARD_WORKER_KB|SIMPLE_HIR_SHARD_WORKER_KB)
+                echo 'bootstrap-transcript-error: reserved Windows frontend policy' >&2
+                return 1 ;;
+        esac
+    done
+    printf '%s\n' SIMPLE_SHARD_MEM_CLAMP=1 SIMPLE_PARSE_SHARD_MAX=1 \
+        SIMPLE_PARSE_SHARD_WORKER_KB=1650000 SIMPLE_HIR_SHARD_WORKER_KB=3000000
+}
+
+# Emit the same Windows scheduling share for every compiler process owner.
+# This is not a host reservation or an RSS limit: callers still own those.
+bootstrap_stage3_windows_frontend_environment() {
+    bootstrap_stage3_policy_cap=$1
+    bootstrap_stage3_policy_mode=$2
+    bootstrap_stage3_policy_budget=$3
+    # Optional 4th argument: the job-scaled hard ceiling the caller resolved
+    # through tree-rss-policy.shs. Absent, the static tree ceiling holds
+    # (BOOTSTRAP_TREE_RSS_STATIC_CEILING_KIB; measured compiler peak evidence).
+    bootstrap_stage3_policy_ceiling=${4:-8388608}
+    # Optional 5th argument: largest admissible frontend budget (default one
+    # 3 GB worker); product lanes on fanout hosts pass the enforced cap.
+    bootstrap_stage3_policy_budget_max=${5:-3000000}
+    case "$bootstrap_stage3_policy_cap:$bootstrap_stage3_policy_budget:$bootstrap_stage3_policy_ceiling" in
+        *[!0-9:]*|:*|*:|*::*) return 1 ;;
+    esac
+    [ "$bootstrap_stage3_policy_cap" -gt 0 ] &&
+        [ "$bootstrap_stage3_policy_cap" -le "$bootstrap_stage3_policy_ceiling" ] &&
+        [ "$bootstrap_stage3_policy_budget" -gt 0 ] &&
+        [ "$bootstrap_stage3_policy_budget" -le "$bootstrap_stage3_policy_budget_max" ] || return 1
+    case "$bootstrap_stage3_policy_mode" in
+        enforce)
+            if [ "$bootstrap_stage3_policy_cap" -lt "$bootstrap_stage3_policy_budget" ]; then
+                bootstrap_stage3_policy_budget=$bootstrap_stage3_policy_cap
+            fi ;;
+        monitor) ;;
+        *) return 1 ;;
+    esac
+    bootstrap_stage3_windows_frontend_policy || return 1
+    printf '%s\n' "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$bootstrap_stage3_policy_budget"
+}
+
+bootstrap_stage3_is_windows_shell() {
+    case "$(uname -s 2>/dev/null)" in
+        MSYS*|MINGW*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+bootstrap_stage3_run_transcribed() {
+    bootstrap_stage3_run_transcript=$1
+    bootstrap_stage3_run_cwd=$2
+    bootstrap_stage3_run_log=$3
+    bootstrap_stage3_run_home=$4
+    bootstrap_stage3_run_tmpdir=$5
+    bootstrap_stage3_run_path=$6
+    shift 6
+    # A raised compiler ceiling is an explicit, hashed invocation input. The
+    # caller cannot substitute it, duplicate it, or hide it behind env -i.
+    bootstrap_stage3_run_ceiling_env=$(bootstrap_stage3_compiler_ceiling_environment) || {
+        echo 'bootstrap-transcript-error: invalid compiler RSS ceiling' >&2
+        return 1
+    }
+    bootstrap_stage3_run_ceiling_seen=0
+    bootstrap_stage3_run_parallel_hir_required=0
+    for bootstrap_stage3_run_env in "$@"; do
+        [ "$bootstrap_stage3_run_env" != -- ] || break
+        if [ "$bootstrap_stage3_run_env" = SIMPLE_BOOTSTRAP_STAGE3=1 ]; then
+            bootstrap_stage3_run_parallel_hir_required=1
+        fi
+        bootstrap_stage3_run_env_name=${bootstrap_stage3_run_env%%=*}
+        bootstrap_stage3_run_env_upper=$(printf '%s' "$bootstrap_stage3_run_env_name" | tr '[:lower:]' '[:upper:]')
+        if [ "$bootstrap_stage3_run_env_upper" = SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB ]; then
+            [ "$bootstrap_stage3_run_ceiling_seen" = 0 ] &&
+                [ -n "$bootstrap_stage3_run_ceiling_env" ] &&
+                [ "$bootstrap_stage3_run_env" = "$bootstrap_stage3_run_ceiling_env" ] || {
+                echo 'bootstrap-transcript-error: conflicting or duplicate compiler RSS ceiling' >&2
+                return 1
+            }
+            bootstrap_stage3_run_ceiling_seen=1
+        fi
+    done
+    [ -z "$bootstrap_stage3_run_ceiling_env" ] || [ "$bootstrap_stage3_run_ceiling_seen" = 1 ] || {
+        echo 'bootstrap-transcript-error: compiler RSS ceiling missing from explicit environment' >&2
+        return 1
+    }
+    # The same finite cap feeds the watchdog and the child's shard admission.
+    # Carry it as explicit-env before freezing the transcript; do not widen the
+    # fixed host-env schema or allow a caller to substitute a different budget.
+    # The cap scales with the worker count of the command it governs (its own
+    # --threads), under a hard ceiling bounded by host RAM; policy and
+    # measurements: scripts/bootstrap/lib/tree-rss-policy.shs. A refusal used
+    # to be a bare `return 1`: no build log, no reason, and the caller's log
+    # reader then died on the missing file. Record why, where the stage
+    # diagnosis reads it.
+    . "$bootstrap_stage3_run_cwd/scripts/bootstrap/lib/tree-rss-policy.shs" || {
+        echo 'bootstrap-transcript-error: tree RSS policy is unavailable' >&2
+        return 1
+    }
+    bootstrap_stage3_run_rss_jobs=$(bootstrap_tree_rss_command_jobs "$@")
+    bootstrap_tree_rss_resolve "$bootstrap_stage3_run_rss_jobs" "$bootstrap_stage3_run_cwd" || {
+        {
+            printf 'error: pre-exec refusal: %s\n' "$bootstrap_tree_rss_refusal"
+            bootstrap_tree_rss_ceiling_metadata
+        } > "$bootstrap_stage3_run_log.refusal" || :
+        printf 'bootstrap-transcript-error: %s\n' "$bootstrap_tree_rss_refusal" >&2
+        bootstrap_tree_rss_ceiling_metadata >&2
+        return 1
+    }
+    bootstrap_stage3_run_rss_cap=$bootstrap_tree_rss_cap_kib
+    bootstrap_stage3_run_rss_ceiling=$bootstrap_tree_rss_ceiling_kib
+    bootstrap_stage3_run_rss_ceiling_arg=
+    if [ -n "$bootstrap_stage3_run_ceiling_env" ]; then
+        [ "$bootstrap_tree_rss_ceiling_request_kib" = "$SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB" ] || return 1
+        bootstrap_stage3_run_rss_ceiling_arg=--compiler-ceiling-kib=$bootstrap_tree_rss_ceiling_request_kib
+    fi
+    # Recorded in the watchdog receipt: which layer chose the cap, and which
+    # rule bounded it.
+    bootstrap_stage3_run_rss_source=$bootstrap_tree_rss_source
+    bootstrap_stage3_run_rss_bound=$bootstrap_tree_rss_bound
+    echo "  process-tree RSS policy: $bootstrap_tree_rss_summary" >&2
+    bootstrap_stage3_run_rss_jobs_arg=
+    [ "$bootstrap_stage3_run_rss_jobs" -eq 0 ] ||
+        bootstrap_stage3_run_rss_jobs_arg=--compiler-jobs=$bootstrap_stage3_run_rss_jobs
+    for bootstrap_stage3_run_env in "$@"; do
+        [ "$bootstrap_stage3_run_env" != -- ] || break
+        case "$bootstrap_stage3_run_env" in
+            [Ss][Ii][Mm][Pp][Ll][Ee]_[Ss][Hh][Aa][Rr][Dd]_[Tt][Rr][Ee][Ee]_[Mm][Ee][Mm][Oo][Rr][Yy]_[Bb][Uu][Dd][Gg][Ee][Tt]_[Kk][Ii][Bb]=*)
+                echo 'bootstrap-transcript-error: reserved shard budget' >&2
+                return 1 ;;
+        esac
+    done
+    # Explicit transport makes a requested supplement fail closed against an
+    # older watchdog instead of silently ignoring a new policy environment key.
+    bootstrap_stage3_run_footprint_arg=
+    if [ "${SIMPLE_BOOTSTRAP_PROCESS_TREE_PHYS_FOOTPRINT_CAP_KIB+x}" = x ]; then
+        case "$SIMPLE_BOOTSTRAP_PROCESS_TREE_PHYS_FOOTPRINT_CAP_KIB" in
+            ''|*[!0-9]*) echo 'bootstrap-transcript-error: invalid physical footprint cap' >&2; return 1 ;;
+        esac
+        bootstrap_stage3_run_footprint_arg="--max-phys-footprint-kib=$SIMPLE_BOOTSTRAP_PROCESS_TREE_PHYS_FOOTPRINT_CAP_KIB"
+    fi
+    bootstrap_stage3_run_shard_budget=0
+    if [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ]; then
+        bootstrap_stage3_run_shard_budget=$bootstrap_stage3_run_rss_cap
+    fi
+    if bootstrap_stage3_is_windows_shell; then
+        bootstrap_stage3_windows_frontend_policy "$@" >/dev/null || return 1
+        # This frontend share is distinct from the enclosing reservation
+        # and from RSS enforcement: leave room for the parent and tools.
+        # Owners may allocate a smaller share, never enlarge this default
+        # into CPU-count fanout. Record the effective share in explicit-env.
+        # The compiler has a one-worker floor: a smaller share is NOT an
+        # RSS limit. The enclosing owner must still admit one whole worker
+        # plus its parent, and the watchdog retains memory enforcement.
+        bootstrap_stage3_run_frontend_rows=$(bootstrap_stage3_windows_frontend_environment \
+            "$bootstrap_stage3_run_rss_cap" "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" \
+            "${SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB:-3000000}" \
+            "$bootstrap_stage3_run_rss_ceiling") || return 1
+        while IFS= read -r bootstrap_stage3_run_frontend_row; do
+            case "$bootstrap_stage3_run_frontend_row" in
+                SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=*)
+                    bootstrap_stage3_run_shard_budget=${bootstrap_stage3_run_frontend_row#*=} ;;
+                *) set -- "$bootstrap_stage3_run_frontend_row" "$@" ;;
+            esac
+        done <<EOF
+$bootstrap_stage3_run_frontend_rows
+EOF
+    fi
+    set -- "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$bootstrap_stage3_run_shard_budget" "$@"
+    for bootstrap_stage3_run_directory in "$bootstrap_stage3_run_home" \
+        "$bootstrap_stage3_run_tmpdir"; do
+        if [ ! -d "$bootstrap_stage3_run_directory" ] ||
+           [ -L "$bootstrap_stage3_run_directory" ] ||
+           [ "$(bootstrap_stage3_canonical_path \
+                "$bootstrap_stage3_run_directory")" != \
+                "$bootstrap_stage3_run_directory" ]; then
+            echo "bootstrap-transcript-error: non-canonical stage directory: $bootstrap_stage3_run_directory" >&2
+            return 1
+        fi
+    done
+    case "$bootstrap_stage3_run_path" in
+        /*) ;;
+        *) echo "bootstrap-transcript-error: PATH is not absolute" >&2; return 1 ;;
+    esac
+    printf '%s\n' "$bootstrap_stage3_run_path" |
+        grep -Eq '(^|:)([^/]|$)' && {
+            echo "bootstrap-transcript-error: PATH contains a non-absolute entry" >&2
+            return 1
+        }
+    bootstrap_stage3_write_command_transcript \
+        "$bootstrap_stage3_run_transcript" "$bootstrap_stage3_run_cwd" \
+        "$bootstrap_stage3_run_home" "$bootstrap_stage3_run_tmpdir" \
+        "$bootstrap_stage3_run_path" \
+        "$@" || {
+            echo "bootstrap-transcript-error: could not write command transcript" >&2
+            return 1
+        }
+    bootstrap_stage3_run_transcript_sha_before=$(
+        bootstrap_stage3_hash_file "$bootstrap_stage3_run_transcript"
+    ) || {
+        echo "bootstrap-transcript-error: could not hash command transcript" >&2
+        return 1
+    }
+    (
+        cd "$bootstrap_stage3_run_cwd" || exit 1
+        # Must mirror the host-env recorded by
+        # bootstrap_stage3_write_command_transcript exactly, including the
+        # Windows-only TMP/TEMP pinned to this stage's own tmp directory --
+        # the transcript is verified against this set.
+        case "$(uname -s 2>/dev/null || echo unknown)" in
+            MSYS*|MINGW*|CYGWIN*)
+                bootstrap_stage3_run_system_root=\
+${SystemRoot:-${SYSTEMROOT:-${WINDIR:-${windir:-}}}}
+                bootstrap_stage3_run_system_drive=\
+${SystemDrive:-${SYSTEMDRIVE:-}}
+                bootstrap_stage3_run_program_data=\
+${ProgramData:-${PROGRAMDATA:-}}
+                # Windows has a native Job Object RSS backend too. The guard
+                # must wrap env-i, as on POSIX, so each attempt publishes its
+                # own mandatory RSS receipt before a cache retry archives it.
+                bootstrap_stage3_rss_runner="$bootstrap_stage3_run_cwd/scripts/resource/process-tree-rss-watchdog.pl"
+                bootstrap_stage3_rss_session_mode=new
+                if [ "${SIMPLE_BOOTSTRAP_SESSION_ID+x}${SIMPLE_BOOTSTRAP_SESSION_EXEC+x}" != "" ]; then
+                    bootstrap_stage3_rss_session_mode=inherit
+                fi
+                PATH="$bootstrap_stage3_run_path" perl "$bootstrap_stage3_rss_runner" \
+                    --session-mode="$bootstrap_stage3_rss_session_mode" \
+                    --rss-cap-mode="${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" \
+                    --max-rss-kib="$bootstrap_stage3_run_rss_cap" \
+            $bootstrap_stage3_run_footprint_arg \
+                    $bootstrap_stage3_run_rss_jobs_arg \
+                    $bootstrap_stage3_run_rss_ceiling_arg \
+                    --cap-source="$bootstrap_stage3_run_rss_source" \
+                    --cap-bound="$bootstrap_stage3_run_rss_bound" \
+                    --interval-ms="${SIMPLE_PROCESS_TREE_RSS_INTERVAL_MS:-100}" \
+                    --timeout-seconds="${SIMPLE_BOOTSTRAP_NATIVE_BUILD_TIMEOUT_SECONDS:-0}" \
+                    --receipt="$bootstrap_stage3_run_log.rss.env" -- \
+                env -i "HOME=$bootstrap_stage3_run_home" \
+                    "PATH=$bootstrap_stage3_run_path" \
+                    "TMPDIR=$bootstrap_stage3_run_tmpdir" \
+                    "TMP=$bootstrap_stage3_run_tmpdir" \
+                    "TEMP=$bootstrap_stage3_run_tmpdir" \
+                    "SystemRoot=$bootstrap_stage3_run_system_root" \
+                    "SystemDrive=$bootstrap_stage3_run_system_drive" \
+                    "ProgramData=$bootstrap_stage3_run_program_data" \
+                    "LC_ALL=C" "LANG=C" /bin/sh -c '
+                        while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+                            case "${1%%=*}" in
+                                SIMPLE_BOOTSTRAP_SESSION_ID|SIMPLE_BOOTSTRAP_SESSION_EXEC|SIMPLE_BOOTSTRAP_RSS_CAP_MODE) exit 125 ;;
+                            esac
+                            export "$1" || exit 1
+                            shift
+                        done
+                        [ "${1-}" = -- ] || exit 1
+                        shift
+                        [ "$#" -gt 0 ] || exit 1
+                        exec "$@"
+                    ' sh "$@"
+                exit $?
+                ;;
+        esac
+        # The guard allocates SID after this transcript is frozen. Preserve
+        # its validated session pair and RSS policy across env -i; the guard receipt
+        # owns their concrete values. Fixed host/explicit env remains exact.
+        # Every Stage 2 retry, Stage 3 build, and admitted resume enters here.
+        # Wrap env so the compiler environment and transcript remain exact.
+        bootstrap_stage3_rss_runner="$bootstrap_stage3_run_cwd/scripts/resource/process-tree-rss-watchdog.pl"
+        bootstrap_stage3_rss_session_mode=new
+        if [ "${SIMPLE_BOOTSTRAP_SESSION_ID+x}${SIMPLE_BOOTSTRAP_SESSION_EXEC+x}" != "" ]; then
+            bootstrap_stage3_rss_session_mode=inherit
+        fi
+        perl "$bootstrap_stage3_rss_runner" \
+            --session-mode="$bootstrap_stage3_rss_session_mode" \
+            --rss-cap-mode="${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" \
+            --max-rss-kib="$bootstrap_stage3_run_rss_cap" \
+            $bootstrap_stage3_run_footprint_arg \
+            $bootstrap_stage3_run_rss_jobs_arg \
+            $bootstrap_stage3_run_rss_ceiling_arg \
+            --cap-source="$bootstrap_stage3_run_rss_source" \
+            --cap-bound="$bootstrap_stage3_run_rss_bound" \
+            --interval-ms="${SIMPLE_PROCESS_TREE_RSS_INTERVAL_MS:-100}" \
+            --timeout-seconds="${SIMPLE_BOOTSTRAP_NATIVE_BUILD_TIMEOUT_SECONDS:-0}" \
+            --receipt="$bootstrap_stage3_run_log.rss.env" -- \
+        /bin/sh -c '
+            if [ "${SIMPLE_BOOTSTRAP_SESSION_ID+x}${SIMPLE_BOOTSTRAP_SESSION_EXEC+x}" != "" ]; then
+                case "${SIMPLE_BOOTSTRAP_SESSION_EXEC:-}" in /*) ;; *) exit 125 ;; esac
+                "$SIMPLE_BOOTSTRAP_SESSION_EXEC" --check || exit 125
+                exec env -i "SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID" \
+                    "SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC" \
+                    "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$SIMPLE_BOOTSTRAP_RSS_CAP_MODE" "$@"
+            fi
+            exec env -i "$@"
+        ' sh "HOME=$bootstrap_stage3_run_home" \
+            "PATH=$bootstrap_stage3_run_path" \
+            "TMPDIR=$bootstrap_stage3_run_tmpdir" \
+            "LC_ALL=C" "LANG=C" /bin/sh -c '
+                while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+                    case "${1%%=*}" in
+                        SIMPLE_BOOTSTRAP_SESSION_ID|SIMPLE_BOOTSTRAP_SESSION_EXEC|SIMPLE_BOOTSTRAP_RSS_CAP_MODE) exit 125 ;;
+                    esac
+                    export "$1" || exit 1
+                    shift
+                done
+                [ "${1-}" = -- ] || exit 1
+                shift
+                [ "$#" -gt 0 ] || exit 1
+                exec "$@"
+            ' sh "$@"
+    ) >"$bootstrap_stage3_run_log" 2>&1
+    bootstrap_stage3_run_status=$?
+    bootstrap_stage3_run_transcript_sha_after=$(
+        bootstrap_stage3_hash_file "$bootstrap_stage3_run_transcript"
+    ) || return 1
+    [ "$bootstrap_stage3_run_transcript_sha_before" = \
+        "$bootstrap_stage3_run_transcript_sha_after" ] || return 125
+    bootstrap_stage3_verify_command_transcript \
+        "$bootstrap_stage3_run_transcript" "$bootstrap_stage3_run_cwd" \
+        "$@" || return 125
+    if [ "$bootstrap_stage3_run_status" -eq 0 ] &&
+       [ "$bootstrap_stage3_run_parallel_hir_required" -eq 1 ]; then
+        (
+            . "$bootstrap_stage3_run_cwd/scripts/bootstrap/lib/stage3-hir-parallelism.shs"
+            bootstrap_stage3_require_parallel_hir stage3 native-build "$bootstrap_stage3_run_log"
+        ) || return $?
+    fi
+    return "$bootstrap_stage3_run_status"
+}
+
+bootstrap_stage3_transcript_host_value() {
+    bootstrap_stage3_host_transcript=$1
+    bootstrap_stage3_host_name=$2
+    bootstrap_stage3_host_count=$(
+        grep -c "^host-env:[0-9][0-9]*:${bootstrap_stage3_host_name}=" \
+            "$bootstrap_stage3_host_transcript" || true
+    )
+    [ "$bootstrap_stage3_host_count" = 1 ] || return 1
+    sed -n \
+        "s/^host-env:[0-9][0-9]*:${bootstrap_stage3_host_name}=//p" \
+        "$bootstrap_stage3_host_transcript"
+}
+
+# Return one explicitly recorded environment value after checking that the
+# transcript contains exactly one well-formed, length-prefixed record for it.
+bootstrap_stage3_transcript_explicit_env_value() {
+    bootstrap_stage3_explicit_transcript=$1
+    bootstrap_stage3_explicit_name=$2
+    case "$bootstrap_stage3_explicit_name" in
+        ''|[0-9]*|*[!A-Z0-9_]*) return 1 ;;
+        *) ;;
+    esac
+    bootstrap_stage3_explicit_record=$(
+        grep "^explicit-env:[0-9][0-9]*:${bootstrap_stage3_explicit_name}=" \
+            "$bootstrap_stage3_explicit_transcript" || true
+    )
+    [ -n "$bootstrap_stage3_explicit_record" ] &&
+        [ "$(printf '%s\n' "$bootstrap_stage3_explicit_record" | wc -l | tr -d ' ')" = 1 ] ||
+        return 1
+    bootstrap_stage3_explicit_declared=${bootstrap_stage3_explicit_record#explicit-env:}
+    bootstrap_stage3_explicit_declared=${bootstrap_stage3_explicit_declared%%:*}
+    bootstrap_stage3_explicit_payload=${bootstrap_stage3_explicit_record#*:*:}
+    [ "${#bootstrap_stage3_explicit_payload}" = \
+        "$bootstrap_stage3_explicit_declared" ] || return 1
+    printf '%s\n' "${bootstrap_stage3_explicit_payload#*=}"
+}
+
+# Return the argv record immediately following one exact option. Every argv
+# row is length-prefixed; reject malformed, missing, duplicate, or terminal
+# options so recovery never guesses at an admitted command.
+bootstrap_stage3_transcript_argv_value_after() {
+    [ "$#" = 2 ] || return 1
+    awk -v wanted="$2" '
+        BEGIN { waiting = 0; found = 0 }
+        /^argv:[0-9]+:/ {
+            declared = $0
+            sub(/^argv:/, "", declared)
+            sub(/:.*/, "", declared)
+            payload = $0
+            sub(/^argv:[0-9]+:/, "", payload)
+            if (length(payload) != declared) exit 2
+            if (waiting) {
+                print payload
+                waiting = 0
+                found++
+                next
+            }
+            if (payload == wanted) waiting = 1
+        }
+        END { if (waiting || found != 1) exit 1 }
+    ' "$1"
+}
+
+# One independent byte/link-target pass. The public wrapper performs this
+# twice and accepts only byte-identical, independently hashed results.
+bootstrap_stage3_source_snapshot_once() {
+    bootstrap_stage3_snapshot=$1
+    bootstrap_stage3_root=$2
+    bootstrap_stage3_tmp="${bootstrap_stage3_snapshot}.tmp.$$"
+    perl -MDigest::SHA=sha256_hex -MFile::Find -MFcntl=O_RDONLY -e '
+        use strict;
+        use warnings;
+        my ($root, @roots) = @ARGV;
+        # Build-input scope (bug stage2_admission_source_quiescence_unsatisfiable_in_shared_tree_2026-08-31):
+        # only src/app top-level directories named in the checked-in list are
+        # quiescence authority; unrelated app churn must not refuse admission.
+        # The list is loaded after the authority-root checks below.
+        my %app_dirs;
+        sub lexical_absolute {
+            my ($base, $path) = @_;
+            my $joined = $path =~ m{^/} ? $path : "$base/$path";
+            my @normalized;
+            for my $part (split m{/+}, $joined) {
+                next if $part eq "" || $part eq ".";
+                if ($part eq "..") {
+                    @normalized or die "link escapes filesystem root\n";
+                    pop @normalized;
+                    next;
+                }
+                push @normalized, $part;
+            }
+            return "/" . join("/", @normalized);
+        }
+        sub pruned_path {
+            if ($_[0] =~ m{^\Q$root\E/src/app/([^/]+)(?:/|$)}) {
+                my $top = "$root/src/app/$1";
+                return 1 if -d $top && !-l $top && !$app_dirs{$1};
+            }
+            return $_[0] =~ m{/(?:src/app/vscode_extension/(?:[.]vscode-test|node_modules)|src/compiler_rust/(?:vendor|target))(?:/|$)};
+        }
+        sub canonical_missing {
+            my ($path) = @_;
+            my @suffix;
+            my $cursor = $path;
+            while (!lstat($cursor)) {
+                $cursor =~ m{^(.*)/([^/]+)$} or die "missing target path\n";
+                unshift @suffix, $2;
+                $cursor = $1 eq "" ? "/" : $1;
+            }
+            grep { $_ eq "." || $_ eq ".." } @suffix and
+                die "ambiguous missing target path\n";
+            my $base = Cwd::abs_path($cursor);
+            defined($base) && (!@suffix || -d $base)
+                or die "invalid missing target parent\n";
+            return lexical_absolute($base, join("/", @suffix));
+        }
+        sub identity {
+            my (@stat) = @_;
+            return join(":", @stat[0, 1, 2, 7, 9, 10]);
+        }
+        sub read_regular {
+            my ($path) = @_;
+            my @path_before = lstat($path);
+            @path_before && !-l _ && -f _
+                or die "source file type changed\n";
+            my $flags = O_RDONLY;
+            my $no_follow = eval { Fcntl::O_NOFOLLOW() } || 0;
+            $flags |= $no_follow;
+            sysopen(my $fh, $path, $flags) or die "open\n";
+            binmode($fh, ":raw") or die "binmode\n";
+            my @fd_before = stat($fh);
+            @fd_before && -f $fh &&
+                $path_before[0] == $fd_before[0] &&
+                $path_before[1] == $fd_before[1]
+                or die "source file identity changed\n";
+            local $/;
+            my $bytes = <$fh>;
+            defined($bytes) or die "read\n";
+            my @fd_after = stat($fh);
+            identity(@fd_before) eq identity(@fd_after)
+                or die "source file changed while reading\n";
+            close $fh or die "close\n";
+            my @path_after = lstat($path);
+            @path_after &&
+                identity(@path_before) eq identity(@path_after)
+                or die "source path changed while reading\n";
+            return ($bytes, identity(@path_after));
+        }
+        my @records;
+        my @links;
+        my @missing_links;
+        my %direct_hash;
+        my %direct_identity;
+        my @owned = map { "$root/$_" } @roots;
+        for my $required (qw(src/compiler src/app src/lib src/os src/runtime
+                src/package_ownership src/plugins src/compositions)) {
+            -d "$root/$required" or die "missing authority root\n";
+        }
+        -d "$root/$_" or die "missing authority root\n" for @roots;
+        my $app_list = "$root/scripts/bootstrap/stage2-build-input-app-dirs.txt";
+        open(my $alf, "<", $app_list) or die "missing build-input app list\n";
+        while (my $line = <$alf>) {
+            $line =~ s/\s+$//;
+            next if $line eq "" || $line =~ /^#/;
+            $line =~ m{^[A-Za-z0-9_.-]+$} or die "invalid build-input app list entry\n";
+            $app_dirs{$line} = 1;
+        }
+        close $alf;
+        %app_dirs or die "empty build-input app list\n";
+        for my $relative_root (@roots) {
+            my $authority = "$root/$relative_root";
+            -d $authority or die "missing authority root\n";
+            find(
+                {
+                    no_chdir => 1,
+                    wanted => sub {
+                        my $absolute = $File::Find::name;
+                        if (pruned_path($absolute)) {
+                            $File::Find::prune = 1 if -d $absolute;
+                            return;
+                        }
+                        if (-l $absolute) {
+                            my $link_text = readlink($absolute);
+                            defined($link_text) or die "readlink\n";
+                            require Cwd;
+                            my $parent = $absolute;
+                            $parent =~ s{/[^/]+$}{};
+                            my $target_path = $link_text =~ m{^/}
+                                ? $link_text : "$parent/$link_text";
+                            if (!lstat($target_path)) {
+                                my $missing =
+                                    canonical_missing($target_path);
+                                index($missing, "$root/") == 0 &&
+                                    !pruned_path($missing)
+                                    or die "external missing authority symlink\n";
+                                my $relative = substr(
+                                    $absolute, length($root) + 1
+                                );
+                                my $missing_relative = substr(
+                                    $missing, length($root) + 1
+                                );
+                                push @missing_links, [
+                                    $absolute, $link_text, $target_path,
+                                    $missing, $relative, $missing_relative
+                                ];
+                                return;
+                            }
+                            my $resolved = Cwd::abs_path($target_path);
+                            defined($resolved) &&
+                                (-f $resolved || -d $resolved) &&
+                                !-l $resolved && !pruned_path($resolved)
+                                or die "invalid authority symlink\n";
+                            my $inside = 0;
+                            for my $owned_root (@owned) {
+                                if ($resolved eq $owned_root ||
+                                    index($resolved, "$owned_root/") == 0) {
+                                    $inside = 1;
+                                    last;
+                                }
+                            }
+                            $inside or die "external authority symlink\n";
+                            my $relative = substr(
+                                $absolute, length($root) + 1
+                            );
+                            my $resolved_relative = substr(
+                                $resolved, length($root) + 1
+                            );
+                            my $kind = -d $resolved ? "dir" : "file";
+                            push @links, [
+                                $absolute, $link_text, $target_path,
+                                $resolved, $relative, $resolved_relative,
+                                $kind
+                            ];
+                            return;
+                        }
+                        return unless -f $absolute;
+                        my ($bytes, $file_identity) =
+                            read_regular($absolute);
+                        my $relative = substr($absolute, length($root) + 1);
+                        my $path_hex = unpack("H*", $relative);
+                        my $executable = -x $absolute ? 1 : 0;
+                        my $content_hash = sha256_hex($bytes);
+                        $direct_hash{$absolute} = $content_hash;
+                        $direct_identity{$absolute} = $file_identity;
+                        push @records, join(
+                            ":", "file-hex", length($relative),
+                            $path_hex, $executable, $content_hash
+                        );
+                    },
+                },
+                $authority
+            );
+        }
+        for my $missing (@missing_links) {
+            my ($absolute, $link_text, $target_path, $resolved_missing,
+                $relative,
+                $missing_relative) = @$missing;
+            -l $absolute or die "missing authority symlink changed\n";
+            my $current_text = readlink($absolute);
+            defined($current_text) && $current_text eq $link_text
+                or die "missing authority symlink changed\n";
+            !lstat($target_path)
+                or die "missing authority symlink target appeared\n";
+            canonical_missing($target_path) eq $resolved_missing
+                or die "missing authority symlink target changed\n";
+            push @records, join(
+                ":", "link-missing-hex", unpack("H*", $relative),
+                unpack("H*", $link_text),
+                unpack("H*", $missing_relative)
+            );
+        }
+        for my $path (keys %direct_identity) {
+            my @current = lstat($path);
+            @current && !-l _ && -f _ &&
+                identity(@current) eq $direct_identity{$path}
+                or die "source file changed after reading\n";
+        }
+        for my $link (@links) {
+            my ($absolute, $link_text, $target_path, $resolved, $relative,
+                $resolved_relative, $kind) = @$link;
+            -l $absolute or die "authority symlink changed\n";
+            my $current_text = readlink($absolute);
+            defined($current_text) && $current_text eq $link_text
+                or die "authority symlink changed\n";
+            my $current_resolved = Cwd::abs_path($target_path);
+            defined($current_resolved) && $current_resolved eq $resolved
+                or die "authority symlink target changed\n";
+            if ($kind eq "dir") {
+                -d $resolved or die "authority symlink type changed\n";
+                push @records, join(
+                    ":", "link-dir-hex", unpack("H*", $relative),
+                    unpack("H*", $link_text),
+                    unpack("H*", $resolved_relative)
+                );
+                next;
+            }
+            -f $resolved && exists($direct_hash{$resolved})
+                or die "unbound authority symlink target\n";
+            push @records, join(
+                ":", "link-hex", unpack("H*", $relative),
+                unpack("H*", $link_text),
+                unpack("H*", $resolved_relative), $direct_hash{$resolved}
+            );
+        }
+        @records or die "empty authority\n";
+        print join("\n", sort @records), "\n";
+    ' "$bootstrap_stage3_root" src examples/10_tooling \
+        scripts/bootstrap scripts/check/lib \
+        test/03_system/app/bootstrap_builder/feature test/fixtures/bootstrap_builder \
+        >"$bootstrap_stage3_tmp" || {
+        rm -f "$bootstrap_stage3_tmp"
+        return 1
+    }
+    mv "$bootstrap_stage3_tmp" "$bootstrap_stage3_snapshot"
+}
+
+bootstrap_stage3_source_snapshot() {
+    bootstrap_stage3_source_output=$1
+    bootstrap_stage3_root=$2
+    bootstrap_stage3_first="${bootstrap_stage3_source_output}.first.$$"
+    bootstrap_stage3_second="${bootstrap_stage3_source_output}.second.$$"
+    bootstrap_stage3_source_snapshot_once "$bootstrap_stage3_first" \
+        "$bootstrap_stage3_root" || return 1
+    bootstrap_stage3_first_sha=$(
+        bootstrap_stage3_hash_file "$bootstrap_stage3_first"
+    ) || {
+        rm -f "$bootstrap_stage3_first" "$bootstrap_stage3_second"
+        return 1
+    }
+    bootstrap_stage3_source_snapshot_once "$bootstrap_stage3_second" \
+        "$bootstrap_stage3_root" || {
+        rm -f "$bootstrap_stage3_first" "$bootstrap_stage3_second"
+        return 1
+    }
+    bootstrap_stage3_second_sha=$(
+        bootstrap_stage3_hash_file "$bootstrap_stage3_second"
+    ) || {
+        rm -f "$bootstrap_stage3_first" "$bootstrap_stage3_second"
+        return 1
+    }
+    [ "$bootstrap_stage3_first_sha" = "$bootstrap_stage3_second_sha" ] &&
+        cmp -s "$bootstrap_stage3_first" "$bootstrap_stage3_second" || {
+        rm -f "$bootstrap_stage3_first" "$bootstrap_stage3_second"
+        return 1
+    }
+    mv "$bootstrap_stage3_second" "$bootstrap_stage3_source_output" || {
+        rm -f "$bootstrap_stage3_first" "$bootstrap_stage3_second"
+        return 1
+    }
+    rm -f "$bootstrap_stage3_first"
+}
+
+bootstrap_stage3_manifest_value() (
+    [ "$#" -eq 2 ] || return 1
+    bootstrap_stage3_key=$1
+    bootstrap_stage3_manifest=$2
+    bootstrap_stage3_count=$(
+        grep -c "^${bootstrap_stage3_key}=" "$bootstrap_stage3_manifest" ||
+            true
+    )
+    [ "$bootstrap_stage3_count" = 1 ] || return 1
+    sed -n "s/^${bootstrap_stage3_key}=//p" "$bootstrap_stage3_manifest"
+)
+
+bootstrap_stage3_verify_bound_file() {
+    bootstrap_stage3_binding_manifest=$1
+    bootstrap_stage3_binding_path_key=$2
+    bootstrap_stage3_binding_sha_key=$3
+    bootstrap_stage3_binding_path=$(
+        bootstrap_stage3_manifest_value "$bootstrap_stage3_binding_path_key" \
+            "$bootstrap_stage3_binding_manifest"
+    ) || return 1
+    [ -f "$bootstrap_stage3_binding_path" ] &&
+        [ ! -L "$bootstrap_stage3_binding_path" ] || return 1
+    [ "$(bootstrap_stage3_canonical_file "$bootstrap_stage3_binding_path")" = \
+        "$bootstrap_stage3_binding_path" ] || return 1
+    [ "$(bootstrap_stage3_manifest_value "$bootstrap_stage3_binding_sha_key" \
+        "$bootstrap_stage3_binding_manifest")" = \
+        "$(bootstrap_stage3_hash_file "$bootstrap_stage3_binding_path")" ]
+}
+
+# The builder hashes the requested explicit environment and argv. The
+# transcript owner prepends resource controls only when it launches the worker.
+# Recover the original length-prefixed byte vector for comparison with the
+# independently admitted parent digest. Never filter caller-selected words.
+bootstrap_stage3_parent_command_hash() (
+    [ "$#" -eq 2 ] || return 1
+    case "$2" in *-windows-*) win=1 ;; *) win=0 ;; esac
+    vector=$(LC_ALL=C awk -v win="$win" '
+        BEGIN {
+            split("SIMPLE_HIR_SHARD_WORKER_KB=3000000 SIMPLE_PARSE_SHARD_WORKER_KB=1650000 SIMPLE_PARSE_SHARD_MAX=1 SIMPLE_SHARD_MEM_CLAMP=1", windows)
+        }
+        function reject() { bad=1; exit 1 }
+        /^explicit-env:|^argv:|^executable:/ {
+            kind=substr($0,1,index($0,":")-1)
+            record=substr($0,length(kind)+2)
+            split_at=index(record,":")
+            value=substr(record,split_at+1)
+            if (!split_at || substr(record,1,split_at-1) != sprintf("%d",length(value)) ||
+                record != length(value) ":" value) reject()
+            if (kind=="executable") {
+                if (exe++ || !env || !length(value)) reject()
+                next
+            }
+            if (kind=="explicit-env") {
+                if (exe || value !~ /^[A-Z_][A-Z0-9_]*=/) reject()
+                name=substr(value,1,index(value,"=")-1)
+                if (seen[name]++) reject()
+                ++env
+                if (env==1 && name=="SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB") {
+                    if (value !~ /=(0|[1-9][0-9]*)$/) reject()
+                    budget=1
+                    next
+                }
+                if (win && budget && env>=2 && env<=5) {
+                    if (value!=windows[env-1]) reject()
+                    next
+                }
+                if (name ~ /^SIMPLE_(SHARD_TREE_MEMORY_BUDGET_KIB|HIR_SHARD_WORKER_KB|PARSE_SHARD_WORKER_KB|PARSE_SHARD_MAX|SHARD_MEM_CLAMP)$/) reject()
+            } else {
+                if (exe!=1 || (!argv && value!="native-build")) reject()
+                ++argv
+            }
+            print record
+        }
+        END { if (bad || !argv || !env || (win && budget && env<6)) exit 1 }
+    ' "$1") || return 1
+    printf '%s\n' "$vector" | bootstrap_stage3_hash_stream
+)
+
+# Freeze the resume worker's expected shard admission before starting it.
+# Linux transports an attributed cap through the cgroup boundary. Other
+# platforms can use the ordinary tree policy when no explicit cap is needed.
+bootstrap_stage3_resume_shard_budget() (
+    root=$1 jobs=$2 cap=${3%%:*} mode=$4
+    case "$mode" in enforce|monitor) ;; *) return 1 ;; esac
+    if [ -z "$cap" ]; then
+        . "$root/scripts/bootstrap/lib/tree-rss-policy.shs" || return 1
+        bootstrap_tree_rss_resolve "$jobs" "$root" || return 1
+        cap=$bootstrap_tree_rss_cap_kib
+    fi
+    if bootstrap_stage3_is_windows_shell; then
+        rows=$(bootstrap_stage3_windows_frontend_environment "$cap" "$mode" \
+            "${SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB:-3000000}" "${bootstrap_tree_rss_ceiling_kib:-$cap}") || return 1
+        printf '%s\n' "$rows" | sed -n 's/^SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=//p'
+    elif [ "$mode" = enforce ]; then
+        printf '%s\n' "$cap"
+    else
+        printf '0\n'
+    fi
+)

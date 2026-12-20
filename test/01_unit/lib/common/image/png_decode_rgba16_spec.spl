@@ -1,0 +1,182 @@
+"""
+## Purpose and audience
+Pins the full-precision 16-bit decode path of the PNG owner
+(`std.common.image.png_decode.decode_png_to_rgba16`) for the engineers who own
+the image decoders and the WP-19 photo pipeline. A 16-bit sample is a
+0..65535 value and must reach the caller intact; the ARGB8888 view
+(`decode_png_to_argb`) keeps its documented high-byte rule
+(`png_decode_16bit_interlace_spec.spl`) and is unchanged.
+## Operator workflow
+Run
+`SIMPLE_TIMEOUT_SECONDS=900 ./src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/common/image/png_decode_rgba16_spec.spl`
+from the repo root. Fixtures are built in-spec (stored deflate block, real
+CRC-32 and Adler-32); no files, no network.
+## Compatibility and limitations
+The carrier is `PngImage16.samples: [u16]`, interleaved R, G, B, A per pixel in
+raster order. Depths below 16 are widened by the PNG bit-replication rule
+(ISO/IEC 15948 §13.12): v * 65535 / (2^depth - 1), i.e. 0xAB -> 0xABAB.
+There is still no depth-16 encoder (bug record below).
+## Verification guidance and troubleshooting
+Bug record: doc/08_tracking/bug/png_16bit_sample_precision_lost_2026-12-09.md.
+A failure here means 16-bit precision is lost again; do not weaken the oracles.
+"""
+# @req REQ-WP19-006
+# @manual_section: photo-pipeline-png16
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.common.image.png_decode.{decode_png_to_argb, decode_png_to_rgba16}
+use std.common.compress.gzip.{gzip_crc32}
+
+fn be32(v: i64) -> [u8]:
+    [((v >> 24) & 255).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()]
+
+fn chunk(kind: [u8], body: [u8]) -> [u8]:
+    var typed: [u8] = []
+    for b in kind: typed.push(b)
+    for b in body: typed.push(b)
+    var out = be32(body.len())
+    for b in typed: out.push(b)
+    for b in be32(gzip_crc32(typed).to_i64()): out.push(b)
+    out
+
+fn adler32(data: [u8]) -> i64:
+    var a: i64 = 1
+    var b: i64 = 0
+    for byte in data:
+        a = (a + byte.to_i64()) % 65521
+        b = (b + a) % 65521
+    (b << 16) | a
+
+fn zlib_stored(raw: [u8]) -> [u8]:
+    val n = raw.len()
+    var out: [u8] = [0x78u8, 0x01u8, 0x01u8, (n & 255).to_u8(), ((n >> 8) & 255).to_u8(),
+        ((n & 255) ^ 255).to_u8(), (((n >> 8) & 255) ^ 255).to_u8()]
+    for b in raw: out.push(b)
+    for b in be32(adler32(raw)): out.push(b)
+    out
+
+fn png(width: i64, height: i64, depth: i64, color: i64, interlace: i64, extra: [[u8]], scanlines: [u8]) -> [u8]:
+    var out: [u8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    var ihdr = be32(width)
+    for b in be32(height): ihdr.push(b)
+    ihdr.push(depth.to_u8())
+    ihdr.push(color.to_u8())
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(interlace.to_u8())
+    for b in chunk([73u8, 72u8, 68u8, 82u8], ihdr): out.push(b)
+    for c in extra:
+        for b in c: out.push(b)
+    for b in chunk([73u8, 68u8, 65u8, 84u8], zlib_stored(scanlines)): out.push(b)
+    for b in chunk([73u8, 69u8, 78u8, 68u8], []): out.push(b)
+    out
+
+fn samples_of(data: [u8]) -> [i64]:
+    """16-bit samples as i64 (R, G, B, A per pixel), or [-1] on a decode error."""
+    match decode_png_to_rgba16(data):
+        Ok(image):
+            var out: [i64] = []
+            for s in image.samples: out.push(s.to_i64())
+            out
+        Err(message):
+            print "decode error: {message}"
+            [-1]
+
+fn argb_of(data: [u8]) -> [u32]:
+    match decode_png_to_argb(data):
+        Ok(image): image.pixels
+        Err(message):
+            print "decode error: {message}"
+            []
+
+describe "16-bit PNG samples keep full precision":
+    # @manual scenario evidence
+    it "keeps two 16-bit gray samples that differ only in the low byte distinct":
+        # @req REQ-WP19-006
+        # oracle: ISO/IEC 15948 §7.1 — a 16-bit sample is a big-endian 0..65535 value; gray expands to R=G=B, opaque A=65535
+        step("Decode 1x1 gray16 0x1200 and 0x12FF through the 16-bit path")
+        val lo = samples_of(png(1, 1, 16, 0, 0, [], [0u8, 0x12u8, 0x00u8]))
+        val hi = samples_of(png(1, 1, 16, 0, 0, [], [0u8, 0x12u8, 0xFFu8]))
+        # @capture(statistics): decoded RGBA16 samples
+        expect(lo).to_equal([0x1200, 0x1200, 0x1200, 0xFFFF])
+        expect(hi).to_equal([0x12FF, 0x12FF, 0x12FF, 0xFFFF])
+
+    it "returns RGB16 samples exactly, including 0x1234":
+        # oracle: ISO/IEC 15948 §7.1 — truecolor 16: three big-endian samples per pixel
+        step("Decode 1x1 RGB16 0x1234 0xABCD 0xFF01")
+        val s = samples_of(png(1, 1, 16, 2, 0, [], [0u8, 0x12u8, 0x34u8, 0xABu8, 0xCDu8, 0xFFu8, 0x01u8]))
+        expect(s).to_equal([0x1234, 0xABCD, 0xFF01, 0xFFFF])
+
+    it "returns RGBA16 alpha exactly while the 8-bit view keeps the high byte":
+        # oracle: ISO/IEC 15948 §7.1 for RGBA16; 8-bit view rule = high byte (png_decode_16bit_interlace_spec.spl), so 0x80FF -> 0x80
+        step("Decode 1x1 RGBA16 (0x0001, 0x7FFF, 0x8000, alpha 0x80FF)")
+        val data = png(1, 1, 16, 6, 0, [], [0u8, 0x00u8, 0x01u8, 0x7Fu8, 0xFFu8, 0x80u8, 0x00u8, 0x80u8, 0xFFu8])
+        expect(samples_of(data)).to_equal([0x0001, 0x7FFF, 0x8000, 0x80FF])
+        step("The ARGB8888 view of the same bytes is unchanged: A=80 R=00 G=7F B=80")
+        expect(argb_of(data)).to_equal([0x80007F80u32])
+
+    it "returns 16-bit gray+alpha exactly":
+        # oracle: ISO/IEC 15948 §7.1 — gray+alpha 16: two big-endian samples per pixel
+        val s = samples_of(png(1, 1, 16, 4, 0, [], [0u8, 0xC8u8, 0x07u8, 0x32u8, 0x09u8]))
+        expect(s).to_equal([0xC807, 0xC807, 0xC807, 0x3209])
+
+    it "scatters an Adam7-interlaced 16-bit image into raster order with low bytes intact":
+        # oracle: ISO/IEC 15948 §8.2 Adam7 pass origins/steps; pixel (x, y) holds gray 0x1000 + k*0x0101, k = x + 3y
+        step("3x3 gray16, passes 1,4,5,6,7 (passes 2 and 3 are empty at this size)")
+        val scanlines: [u8] = [
+            0u8, 0x10u8, 0x00u8,                              # pass 1: (0,0) k=0
+            0u8, 0x12u8, 0x02u8,                              # pass 4: (2,0) k=2
+            0u8, 0x16u8, 0x06u8, 0x18u8, 0x08u8,              # pass 5: (0,2) k=6, (2,2) k=8
+            0u8, 0x11u8, 0x01u8, 0u8, 0x17u8, 0x07u8,         # pass 6: (1,0) k=1 / (1,2) k=7
+            0u8, 0x13u8, 0x03u8, 0x14u8, 0x04u8, 0x15u8, 0x05u8  # pass 7: row y=1, k=3..5
+        ]
+        val s = samples_of(png(3, 3, 16, 0, 1, [], scanlines))
+        var expected: [i64] = []
+        var k: i64 = 0
+        while k < 9:
+            val v = 0x1000 + k * 0x0101
+            expected.push(v)
+            expected.push(v)
+            expected.push(v)
+            expected.push(0xFFFF)
+            k = k + 1
+        expect(s).to_equal(expected)
+
+describe "16-bit path generalises to every PNG format":
+    it "widens 8-bit samples by bit replication (0xAB -> 0xABAB)":
+        # oracle: ISO/IEC 15948 §13.12 — v * 65535 / 255 == v * 257
+        val s = samples_of(png(1, 1, 8, 2, 0, [], [0u8, 0xABu8, 0x00u8, 0xFFu8]))
+        expect(s).to_equal([0xABAB, 0x0000, 0xFFFF, 0xFFFF])
+
+    it "widens 1-bit and 2-bit gray to the full 16-bit range":
+        # oracle: ISO/IEC 15948 §13.12 — v * 65535 / (2^depth - 1): 1-bit 1 -> 65535; 2-bit 1 -> 21845
+        val one = samples_of(png(2, 1, 1, 0, 0, [], [0u8, 0x80u8]))
+        expect(one).to_equal([0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF])
+        val two = samples_of(png(1, 1, 2, 0, 0, [], [0u8, 0x40u8]))
+        expect(two).to_equal([21845, 21845, 21845, 0xFFFF])
+
+    it "widens palette entries and tRNS alpha":
+        # oracle: ISO/IEC 15948 §11.2.3/§11.3.2 — PLTE/tRNS are 8-bit, widened by *257
+        val plte = chunk([80u8, 76u8, 84u8, 69u8], [0x12u8, 0x34u8, 0x56u8])
+        val alpha = chunk([116u8, 82u8, 78u8, 83u8], [0x80u8])
+        val s = samples_of(png(1, 1, 8, 3, 0, [plte, alpha], [0u8, 0u8]))
+        expect(s).to_equal([0x1212, 0x3434, 0x5656, 0x8080])
+
+    it "keys 16-bit tRNS on the full sample: only the exact key is transparent":
+        # oracle: ISO/IEC 15948 §11.3.2 — tRNS gray key is compared at full sample depth
+        val key = chunk([116u8, 82u8, 78u8, 83u8], [0x01u8, 0x02u8])
+        val s = samples_of(png(2, 1, 16, 0, 0, [key], [0u8, 0x01u8, 0x02u8, 0x01u8, 0x03u8]))
+        expect(s).to_equal([0x0102, 0x0102, 0x0102, 0, 0x0103, 0x0103, 0x0103, 0xFFFF])
+
+    it "unfilters 16-bit Sub rows on the 2-byte pixel unit":
+        # oracle: ISO/IEC 15948 §9.2 — Sub adds the byte bpp=2 bytes back: (0x12,0x34)+(0x01,0x01) -> 0x1335
+        val s = samples_of(png(2, 1, 16, 0, 0, [], [1u8, 0x12u8, 0x34u8, 0x01u8, 0x01u8]))
+        expect(s).to_equal([0x1234, 0x1234, 0x1234, 0xFFFF, 0x1335, 0x1335, 0x1335, 0xFFFF])
+
+    it "rejects the same malformed input as the 8-bit path":
+        # oracle: data safety — a corrupt PNG is an Err on both paths, never partial samples
+        step("Truncate the IDAT payload: 1x1 RGB16 with one missing byte")
+        val data = png(1, 1, 16, 2, 0, [], [0u8, 0x12u8, 0x34u8, 0xABu8, 0xCDu8, 0xFFu8])
+        expect(samples_of(data)).to_equal([-1])
+        expect(argb_of(data)).to_equal([])

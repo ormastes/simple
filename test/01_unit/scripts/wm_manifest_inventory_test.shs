@@ -1,0 +1,86 @@
+#!/bin/sh
+# Exercise the production manifest and revision functions without a GUI or build.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+. ./scripts/lib/host.shs
+sed -n '/^manifest_error() {/,/^artifact_status() {/ { /^artifact_status() {/d; p; }' \
+    scripts/check/check-linux-hosted-wm-live-window-evidence.shs >"$tmp/helpers"
+. "$tmp/helpers"
+cd "$tmp"
+ENTRY=src/os/hosted/hosted_entry.spl
+SOURCE_DIFF="$tmp/source.diff"
+mkdir -p src/os/hosted src/lib/common bin
+export REAL_GIT=$(command -v git) REAL_FIND=$(command -v find) REAL_SHA=$(command -v sha256sum)
+cat >bin/find <<'SH'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit 7
+[ "$FAULT" != traversal ] || exit 9
+SH
+cat >bin/sha256sum <<'SH'
+#!/bin/sh
+if [ "$#" -gt 0 ]; then
+    case "$FAULT" in
+        omit) exec "$REAL_SHA" "$1" ;;
+        duplicate) exec "$REAL_SHA" "$1" "$1" ;;
+        malformed) echo "invalid  $1"; "$REAL_SHA" "$2"; exit 0 ;;
+        extra) "$REAL_SHA" "$1" ;;
+    esac
+fi
+exec "$REAL_SHA" "$@"
+SH
+cat >bin/git <<'SH'
+#!/bin/sh
+case "$FAULT:$*" in
+    discovery:*ls-files*) exit 9 ;;
+    revision:'rev-parse HEAD') "$REAL_GIT" "$@"; exit 9 ;;
+esac
+exec "$REAL_GIT" "$@"
+SH
+cat >bin/jj <<'SH'
+#!/bin/sh
+[ "$FAULT" = jj_revision ] || exit 1
+case "$1" in
+    root) pwd ;;
+    log) echo 0123456789012345678901234567890123456789; exit 9 ;;
+    diff) exit 0 ;;
+esac
+SH
+chmod +x bin/*
+export PATH="$tmp/bin:$PATH" FAULT=none
+cases=0
+reject_manifest() {
+    FAULT=$1
+    rc=0
+    write_native_source_manifest manifest >log 2>&1 || rc=$?
+    [ "$rc" = 2 ] && [ ! -e manifest ] && grep -q 'nothing was checked' log ||
+        { cat log; echo "FAIL $FAULT rc=$rc"; exit 1; }
+    cases=$((cases + 1))
+}
+reject_manifest empty
+echo entry >"$ENTRY"
+reject_manifest no_library
+echo lib >'src/lib/common/space name.spl'
+for fault in traversal omit duplicate malformed extra; do reject_manifest "$fault"; done
+FAULT=none
+write_native_source_manifest manifest
+[ "$source_manifest_count" = 2 ]
+sha256sum -c manifest >/dev/null
+[ "$source_manifest_sha" = "$(host_sha256_file manifest)" ]
+git init -q
+git add src
+git -c user.name=fixture -c user.email=fixture@example.invalid -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm base
+resolve_source_provenance
+[ "$source_vcs" = git ]
+cases=$((cases + 2))
+for fault in discovery revision jj_revision; do
+    FAULT=$fault
+    if resolve_source_provenance; then echo "FAIL accepted $fault"; exit 1; fi
+    cases=$((cases + 1))
+done
+FAULT=none
+echo untracked >'src/lib/common/未追跡.spl'
+if git_dependency_tree_clean; then echo 'FAIL untracked dependency'; exit 1; fi
+echo "PASS — $((cases + 1)) native manifest controls checked"

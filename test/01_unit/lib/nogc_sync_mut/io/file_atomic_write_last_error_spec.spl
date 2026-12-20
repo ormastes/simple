@@ -1,0 +1,83 @@
+# A refused atomic write names the step that refused and its errno.
+#
+# rt_file_atomic_write returns a bare bool. Bootstrap Phase 4 saw ~0.3% of
+# HIR cache publications refused with no errno anywhere, and strace cannot
+# reach the shard workers, so the failing step was unknown
+# (doc/08_tracking/bug/hir_shard_cache_publication_io_refusal_2026-12-04.md).
+# Every lane now records a thread-local failure word on each failure path and
+# clears it at entry; file_atomic_write_last_error() decodes it.
+#
+# Each example forces one step deterministically with a filesystem fixture:
+#   read-only directory          -> temp-open, EACCES
+#   target is an existing dir    -> rename, EISDIR
+#   a parent is a regular file   -> parent-create
+# (An empty path is a contract refusal in the C and Rust runtimes, but the
+# host-path layer above them rewrites it, so it is pinned in their own tests.)
+
+use std.spec.*
+use std.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, package_chmod, file_atomic_write,
+    file_atomic_write_last_error, file_atomic_write_last_error_code, file_atomic_write_error_text}
+use std.nogc_sync_mut.io.dir_ops.{dir_create}
+
+fn fixture_dir() -> text:
+    match secure_temp_dir("/tmp", "atomic-write-last-error-"):
+        case Ok(path): path
+        case Err(_): ""
+
+describe "atomic write failure record":
+    it "names temp-open and EACCES for a read-only directory":
+        val dir = fixture_dir()
+        expect(dir).to_not_equal("")
+        expect(package_chmod(dir, 0o500)).to_equal(0)
+        val written = file_atomic_write(dir + "/f.txt", "x")
+        val detail = file_atomic_write_last_error()
+        expect(package_chmod(dir, 0o700)).to_equal(0)
+        dir_remove_all(dir)
+        expect(written).to_equal(false)
+        expect(detail).to_equal("step=temp-open errno=13 (EACCES: permission denied)")
+
+    it "names rename and EISDIR when the target is a directory":
+        val dir = fixture_dir()
+        expect(dir).to_not_equal("")
+        expect(dir_create(dir + "/occupied", false)).to_equal(true)
+        val written = file_atomic_write(dir + "/occupied", "x")
+        val detail = file_atomic_write_last_error()
+        dir_remove_all(dir)
+        expect(written).to_equal(false)
+        expect(detail).to_equal("step=rename errno=21 (EISDIR: is a directory)")
+
+    it "names parent-create when a parent is a regular file":
+        val dir = fixture_dir()
+        expect(dir).to_not_equal("")
+        expect(file_atomic_write(dir + "/plain", "x")).to_equal(true)
+        val written = file_atomic_write(dir + "/plain/child.txt", "x")
+        val detail = file_atomic_write_last_error()
+        dir_remove_all(dir)
+        expect(written).to_equal(false)
+        expect(detail).to_start_with("step=parent-create ")
+
+    it "clears the record after a successful write":
+        val dir = fixture_dir()
+        expect(dir).to_not_equal("")
+        expect(dir_create(dir + "/occupied", false)).to_equal(true)
+        expect(file_atomic_write(dir + "/occupied", "x")).to_equal(false)
+        expect(file_atomic_write_last_error_code()).to_not_equal(0)
+        val written = file_atomic_write(dir + "/ok.txt", "x")
+        val code = file_atomic_write_last_error_code()
+        dir_remove_all(dir)
+        expect(written).to_equal(true)
+        expect(code).to_equal(0)
+        expect(file_atomic_write_last_error()).to_equal("")
+
+    it "decodes the packed word layout":
+        # domain << 40 | step << 32 | code; ids are 1-based table positions.
+        expect(file_atomic_write_error_text(0)).to_equal("")
+        expect(file_atomic_write_error_text((4 << 40) | (14 << 32) | 28))
+            .to_equal("step=commit errno=28 (ENOSPC: no space left on device)")
+        expect(file_atomic_write_error_text((4 << 40) | (16 << 32) | 200))
+            .to_equal("step=rename errno=200")
+        expect(file_atomic_write_error_text((5 << 40) | (16 << 32) | 5))
+            .to_equal("step=rename win32=5")
+        expect(file_atomic_write_error_text((3 << 40) | (6 << 32)))
+            .to_equal("step=temp-alloc domain=allocation")

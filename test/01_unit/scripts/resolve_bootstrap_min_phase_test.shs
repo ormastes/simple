@@ -1,0 +1,367 @@
+#!/bin/sh
+# Unit contract test for scripts/bootstrap/resolve-bootstrap-compiler.shs --min-phase
+# and config/bootstrap/windows-msvc.sdn P3+ policy.
+set -eu
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+resolver="$repo/scripts/bootstrap/resolve-bootstrap-compiler.shs"
+msvc_cfg="$repo/config/bootstrap/windows-msvc.sdn"
+
+fx=$(mktemp -d) || { echo "ERROR — mktemp failed" >&2; exit 2; }
+trap 'rm -rf "$fx"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fail() {
+  echo "FAIL — $*" >&2
+  exit 1
+}
+
+sdn_key() {
+  awk -v key="$2" '
+    /^[[:space:]]*#/ { next }
+    { line=$0; sub(/[[:space:]]*#.*/, "", line)
+      if (line ~ "^[[:space:]]*" key "[[:space:]]*:") {
+        sub(/^[[:space:]]*[^:]+:[[:space:]]*/, "", line); sub(/[[:space:]]*$/, "", line)
+        print line; exit } }' "$1"
+}
+
+# 1. Verify config/bootstrap/windows-msvc.sdn required policy fields.
+[ -f "$msvc_cfg" ] || fail "missing $msvc_cfg"
+[ "$(sdn_key "$msvc_cfg" min_phase)" = "3" ] || fail "windows-msvc.sdn min_phase must be 3"
+[ "$(sdn_key "$msvc_cfg" target)" = "x86_64-pc-windows-msvc" ] || fail "windows-msvc.sdn target mismatch"
+[ "$(sdn_key "$msvc_cfg" runtime_bundle)" = "core-c-bootstrap" ] || fail "windows-msvc.sdn runtime_bundle mismatch"
+[ "$(sdn_key "$msvc_cfg" stack_reserve)" = "67108864" ] || fail "windows-msvc.sdn stack_reserve mismatch"
+[ "$(sdn_key "$msvc_cfg" allow_seed_fallback)" = "false" ] || fail "windows-msvc.sdn allow_seed_fallback must be false"
+[ "$(sdn_key "$msvc_cfg" linker_flavor)" = "msvc" ] || fail "windows-msvc.sdn linker_flavor must be msvc"
+[ "$(sdn_key "$msvc_cfg" windows_abi)" = "msvc" ] || fail "windows-msvc.sdn windows_abi must be msvc"
+[ "$(sdn_key "$msvc_cfg" stage3_cli_role)" = "bootstrap_only" ] || fail "windows-msvc.sdn stage3_cli_role must be bootstrap_only"
+
+# Set up an isolated git repo so SCV probe sources stay inside $fx/repo.
+mkdir -p "$fx/repo/config/bootstrap" "$fx/lane/stage1" "$fx/lane/stage2" "$fx/lane/stage3" "$fx/work" "$fx/fakebin"
+git -C "$fx/repo" init -q
+cp "$repo/config/bootstrap.sdn" "$fx/repo/config/bootstrap.sdn"
+cp "$msvc_cfg" "$fx/repo/config/bootstrap/windows-msvc.sdn"
+
+make_mock_compiler() {
+  dst=$1
+  marker=$2
+  cat > "$dst" <<EOF
+#!/bin/sh
+set -eu
+printf '%s\n' "$marker" >> "$fx/invoked.log"
+if [ "\${1:-}" = "--version" ]; then
+  echo "mock-simple-$marker"
+  exit 0
+fi
+if [ "\${1:-}" = "native-build" ] && [ "\${3:-}" = "-o" ]; then
+  cat > "\$4" <<'PROG'
+#!/bin/sh
+echo "bootstrap-compiler-probe"
+PROG
+  chmod +x "\$4"
+  exit 0
+fi
+exit 9
+EOF
+  chmod +x "$dst"
+}
+
+make_mock_compiler "$fx/lane/stage1/simple.exe" "stage1"
+make_mock_compiler "$fx/lane/stage2/simple.exe" "stage2"
+
+# 2. --help exits 0.
+sh "$resolver" --help >/dev/null 2>&1 || fail "--help failed"
+
+# 3. Invalid --min-phase values exit 2.
+for bad in 0 abc -1; do
+  set +e
+  sh "$resolver" --platform windows-x86_64 --min-phase "$bad" >/dev/null 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 2 ] || fail "expected exit 2 for --min-phase $bad, got $rc"
+done
+set +e
+sh "$resolver" --platform windows-x86_64 --min-phase >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || fail "expected exit 2 for missing --min-phase value, got $rc"
+
+# 4. Local lane with only stage1+stage2: default config picks stage2 (backwards compat).
+: > "$fx/invoked.log"
+out=$(cd "$fx/repo" && env -u SIMPLE_BOOTSTRAP_COMPILER -u SIMPLE_BOOTSTRAP_MIN_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform windows-x86_64 --config config/bootstrap.sdn \
+  --lane-dir "$fx/lane" --work-dir "$fx/work")
+[ "$out" = "$fx/lane/stage2/simple.exe 2" ] || fail "expected stage2 with default config, got '$out'"
+
+# 5. Same lane (only stage1+stage2) with --min-phase 3 MUST refuse without invoking stage1/stage2.
+: > "$fx/invoked.log"
+set +e
+out=$(cd "$fx/repo" && env -u SIMPLE_BOOTSTRAP_COMPILER -u SIMPLE_BOOTSTRAP_MIN_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform windows-x86_64 --config config/bootstrap.sdn --min-phase 3 \
+  --lane-dir "$fx/lane" --work-dir "$fx/work" 2>"$fx/err5")
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "expected exit 1 with --min-phase 3 on stage1+stage2 lane, got $rc"
+[ -z "$out" ] || fail "expected empty stdout on refusal, got '$out'"
+[ ! -s "$fx/invoked.log" ] || fail "stage1/stage2 must not be invoked when min_phase=3"
+grep -Fq "phase >= 3" "$fx/err5" || fail "expected min_phase diagnostic in stderr"
+
+# 6. Same lane with --config config/bootstrap/windows-msvc.sdn MUST refuse (min_phase: 3).
+: > "$fx/invoked.log"
+set +e
+out=$(cd "$fx/repo" && env -u SIMPLE_BOOTSTRAP_COMPILER -u SIMPLE_BOOTSTRAP_MIN_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform windows-x86_64 --config config/bootstrap/windows-msvc.sdn \
+  --lane-dir "$fx/lane" --work-dir "$fx/work" 2>"$fx/err6")
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "expected exit 1 with windows-msvc.sdn on stage1+stage2 lane, got $rc"
+[ ! -s "$fx/invoked.log" ] || fail "stage1/stage2 must not be invoked under windows-msvc.sdn"
+
+# 7. Auto-select windows-msvc.sdn when --platform x86_64-pc-windows-msvc and --config omitted.
+: > "$fx/invoked.log"
+set +e
+out=$(cd "$fx/repo" && env -u SIMPLE_BOOTSTRAP_COMPILER -u SIMPLE_BOOTSTRAP_MIN_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform x86_64-pc-windows-msvc \
+  --lane-dir "$fx/lane" --work-dir "$fx/work" 2>"$fx/err7")
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "expected exit 1 when platform=x86_64-pc-windows-msvc and only P1/P2 exist, got $rc"
+[ ! -s "$fx/invoked.log" ] || fail "stage1/stage2 must not be invoked for x86_64-pc-windows-msvc"
+
+# 8. Add stage3: now --platform x86_64-pc-windows-msvc and --min-phase 3 MUST pick stage3.
+make_mock_compiler "$fx/lane/stage3/simple.exe" "stage3"
+: > "$fx/invoked.log"
+out=$(cd "$fx/repo" && env -u SIMPLE_BOOTSTRAP_COMPILER -u SIMPLE_BOOTSTRAP_MIN_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform x86_64-pc-windows-msvc \
+  --lane-dir "$fx/lane" --work-dir "$fx/work")
+[ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected stage3 for x86_64-pc-windows-msvc, got '$out'"
+grep -Fq "stage3" "$fx/invoked.log" || fail "expected stage3 invocation"
+if grep -Fq "stage2" "$fx/invoked.log"; then fail "stage2 should not have been invoked"; fi
+
+# 9. --min-phase 4 rejects stage3.
+: > "$fx/invoked.log"
+set +e
+out=$(cd "$fx/repo" && env -u SIMPLE_BOOTSTRAP_COMPILER -u SIMPLE_BOOTSTRAP_MIN_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform x86_64-pc-windows-msvc --min-phase 4 \
+  --lane-dir "$fx/lane" --work-dir "$fx/work" 2>"$fx/err9")
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "expected exit 1 with --min-phase 4 when only stage3 exists, got $rc"
+[ ! -s "$fx/invoked.log" ] || fail "stage3 must not be invoked when min_phase=4"
+
+# 10. Explicit compiler path with phase 2 (or unset phase) refused under min_phase=3; phase 3 accepted.
+: > "$fx/invoked.log"
+set +e
+(cd "$fx/repo" && env -u SIMPLE_BOOTSTRAP_MIN_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER="$fx/lane/stage2/simple.exe" SIMPLE_BOOTSTRAP_COMPILER_PHASE=2 \
+  sh "$resolver" --platform x86_64-pc-windows-msvc --work-dir "$fx/work") >/dev/null 2>"$fx/err10a"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "expected exit 1 for explicit phase 2 compiler under min_phase=3, got $rc"
+[ ! -s "$fx/invoked.log" ] || fail "explicit phase 2 compiler must not be invoked"
+
+set +e
+(cd "$fx/repo" && env -u SIMPLE_BOOTSTRAP_MIN_PHASE -u SIMPLE_BOOTSTRAP_COMPILER_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER="$fx/lane/stage2/simple.exe" \
+  sh "$resolver" --platform x86_64-pc-windows-msvc --work-dir "$fx/work") >/dev/null 2>"$fx/err10b"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "expected exit 1 for unlabelled explicit compiler under min_phase=3, got $rc"
+
+out=$(cd "$fx/repo" && env -u SIMPLE_BOOTSTRAP_MIN_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER="$fx/lane/stage3/simple.exe" SIMPLE_BOOTSTRAP_COMPILER_PHASE=3 \
+  sh "$resolver" --platform x86_64-pc-windows-msvc --work-dir "$fx/work")
+[ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected explicit phase 3 compiler accepted, got '$out'"
+
+# 11. seed mode refused with diagnostic under windows-msvc.sdn.
+set +e
+(cd "$fx/repo" && SIMPLE_BOOTSTRAP_COMPILER=seed \
+  sh "$resolver" --platform x86_64-pc-windows-msvc --work-dir "$fx/work") >/dev/null 2>"$fx/err11"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "expected exit 1 for seed mode under windows-msvc.sdn, got $rc"
+grep -Fq "refusing seed mode" "$fx/err11" || fail "expected seed refusal diagnostic"
+
+# 12. Release mode skips PHASE=2 SPK and selects PHASE=3 SPK under --min-phase 3.
+mkdir -p "$fx/spks"
+for p in 2 3; do
+  pkg_dir="$fx/spks/simple-bootstrap-1.0.0-rc.${p}-windows-x86_64"
+  mkdir -p "$pkg_dir/bin"
+  make_mock_compiler "$pkg_dir/bin/simple.exe" "rel-phase$p"
+  printf '%s\n' "$p" > "$pkg_dir/PHASE"
+  (cd "$fx/spks" && tar -czf "rc-1.0.0-rc.${p}.spk" "simple-bootstrap-1.0.0-rc.${p}-windows-x86_64")
+done
+
+cat > "$fx/fakebin/gh" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "release" ] && [ "\${2:-}" = "list" ]; then
+  printf 'rc-1.0.0-rc.2\nrc-1.0.0-rc.3\n'
+  exit 0
+fi
+if [ "\${1:-}" = "release" ] && [ "\${2:-}" = "download" ]; then
+  tag=\$3
+  dir=
+  triple="simple-bootstrap-\${tag#rc-}-x86_64-pc-windows-msvc.spk"
+  triple_matches=0
+  shift 3
+  while [ \$# -gt 0 ]; do
+    case "\$1" in
+      --pattern)
+        case "\$triple" in \$2) triple_matches=1 ;; esac
+        shift 2 ;;
+      -D) dir=\$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "\${FIXTURE_RELEASE_NAMING:-legacy}" in
+    triple|ambiguous)
+      [ "\$triple_matches" -eq 1 ] || exit 1
+      cp "$fx/spks/\${tag}.spk" "\$dir/\$triple"
+      if [ "\$FIXTURE_RELEASE_NAMING" = ambiguous ]; then
+        cp "$fx/spks/\${tag}.spk" "\$dir/simple-bootstrap-\${tag#rc-}-windows-x86_64-msvc.spk"
+      fi ;;
+    *) cp "$fx/spks/\${tag}.spk" "\$dir/simple-bootstrap-\${tag#rc-}-windows-x86_64.spk" ;;
+  esac
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$fx/fakebin/gh"
+
+: > "$fx/invoked.log"
+out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" env -u SIMPLE_BOOTSTRAP_MIN_PHASE \
+  SIMPLE_BOOTSTRAP_COMPILER=release \
+  sh "$resolver" --platform windows-x86_64 --config config/bootstrap/windows-msvc.sdn \
+  --work-dir "$fx/work" 2>"$fx/err12")
+case "$out" in
+  *"/release-rc-1.0.0-rc.3/"*" 3") ;;
+  *) fail "expected release phase 3 selected, got '$out'" ;;
+esac
+grep -Fq "rel-phase3" "$fx/invoked.log" || fail "expected release phase 3 probed"
+if grep -Fq "rel-phase2" "$fx/invoked.log"; then fail "release phase 2 must be skipped before probing"; fi
+grep -Fq "phase 2 < min_phase 3" "$fx/err12" || fail "expected phase 2 skip diagnostic"
+
+# 13. A published target-triple spelling still passes the original phase/Hello gates.
+: > "$fx/invoked.log"
+out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" FIXTURE_RELEASE_NAMING=triple \
+  SIMPLE_BOOTSTRAP_COMPILER=release \
+  sh "$resolver" --platform windows-x86_64-msvc --config config/bootstrap/windows-msvc.sdn \
+  --work-dir "$fx/work-triple" 2>"$fx/err-triple")
+case "$out" in
+  *"/release-rc-1.0.0-rc.3/"*" 3") ;;
+  *) fail "expected target-triple release phase 3, got '$out'" ;;
+esac
+[ -f "$fx/work-triple/release-rc-1.0.0-rc.3/simple-bootstrap-1.0.0-rc.3-x86_64-pc-windows-msvc.spk" ] || fail "target-triple SPK missing"
+grep -Fq "rel-phase3" "$fx/invoked.log" || fail "target-triple compiler never probed"
+if grep -Fq "rel-phase2" "$fx/invoked.log"; then fail "target-triple phase 2 compiler was probed"; fi
+
+# 14-15. A different ABI and two matching archives must both be refused.
+for naming in triple ambiguous; do
+  platform=windows-x86_64
+  if [ "$naming" = ambiguous ]; then platform=windows-x86_64-msvc; fi
+  : > "$fx/invoked.log"
+  set +e
+  out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" FIXTURE_RELEASE_NAMING="$naming" \
+    SIMPLE_BOOTSTRAP_COMPILER=release sh "$resolver" --platform "$platform" \
+    --config config/bootstrap/windows-msvc.sdn --work-dir "$fx/refused-$naming" 2>"$fx/error-$naming")
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] && [ -z "$out" ] || fail "$naming archive falsely qualified"
+  [ ! -s "$fx/invoked.log" ] || fail "$naming archive reached the compiler probe"
+done
+grep -Fq 'expected one SPK' "$fx/error-ambiguous" || fail "missing ambiguous package diagnostic"
+
+# 16-18. Operational failures remain distinct, redacted and never qualify.
+# These are resolver fixtures, not actual compiler/release admission evidence.
+cat > "$fx/fakebin/gh" <<'GH_FAILURE'
+#!/bin/sh
+if [ "$2" = list ]; then
+  if [ "$FIXTURE_FAILURE" = list ]; then
+    echo 'HTTP 403 https://example.invalid/api?token=secret-query' >&2
+    echo 'Authorization: Bearer secret-header' >&2
+    echo 'credential ghp_fixtureSecret123 token=secret-value' >&2
+    exit 23
+  fi
+  echo rc-fixture
+  exit 0
+fi
+echo 'HTTP 429 https://user:secret-password@example.invalid/asset?signature=secret-signature' >&2
+exit 29
+GH_FAILURE
+chmod +x "$fx/fakebin/gh"
+for failure in list download; do
+  set +e
+  out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" FIXTURE_FAILURE="$failure" \
+    SIMPLE_BOOTSTRAP_COMPILER=release sh "$resolver" --platform windows-x86_64 \
+    --config config/bootstrap/windows-msvc.sdn --work-dir "$fx/failure-$failure" 2>"$fx/error-$failure")
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] && [ -z "$out" ] || fail "$failure failure falsely qualified"
+  case $failure in list) expected=23 ;; download) expected=29 ;; esac
+  grep -Fq "operation=release-$failure exit=$expected classification=release_${failure}_failed" "$fx/error-$failure" || fail "missing $failure diagnostic"
+  grep -Rq "exit_status: $expected" "$fx/failure-$failure" || fail "missing retained $failure status"
+  if grep -REq 'secret-|fixtureSecret123' "$fx/error-$failure" "$fx/failure-$failure"; then
+    fail "credential leaked in $failure diagnostic"
+  fi
+  [ -z "$(find "$fx/failure-$failure" -name '*.raw' -print)" ] || fail "raw stderr retained"
+done
+
+cat > "$fx/lane/stage3/simple.exe" <<'VERSION_FAILURE'
+#!/bin/sh
+echo 'missing runtime DLL https://example.invalid/runtime?token=secret-version' >&2
+exit 37
+VERSION_FAILURE
+set +e
+out=$(cd "$fx/repo" && SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform windows-x86_64 --config config/bootstrap/windows-msvc.sdn \
+  --lane-dir "$fx/lane" --work-dir "$fx/failure-version" 2>"$fx/error-version")
+rc=$?
+set -e
+[ "$rc" -eq 1 ] && [ -z "$out" ] || fail "failed version falsely qualified"
+grep -Fq 'operation=candidate-version exit=37 classification=candidate_version_failed' "$fx/error-version" || fail "missing version classification"
+grep -Rq 'exit_status: 37' "$fx/failure-version" || fail "missing retained candidate exit"
+grep -Rq 'missing runtime DLL' "$fx/failure-version" || fail "missing decisive version stderr"
+if grep -Rq 'secret-version' "$fx/error-version" "$fx/failure-version"; then fail "version URL credential leaked"; fi
+[ -z "$(find "$fx/failure-version" -name 'build.log' -print)" ] || fail "version failure reached Hello compile"
+
+# 19-20. Hello probe defaults SIMPLE_BUILD_MEMORY_RESERVE_BYTES to 256 MiB when unset
+# and preserves an explicit caller override.
+cat > "$fx/lane/stage3/simple.exe" <<EOF
+#!/bin/sh
+set -eu
+if [ "\${1:-}" = "--version" ]; then
+  echo "mock-simple-reserve"
+  exit 0
+fi
+if [ "\${1:-}" = "native-build" ] && [ "\${3:-}" = "-o" ]; then
+  printf '%s\n' "\${SIMPLE_BUILD_MEMORY_RESERVE_BYTES-unset}" > "$fx/captured-reserve"
+  cat > "\$4" <<'PROG'
+#!/bin/sh
+echo "bootstrap-compiler-probe"
+PROG
+  chmod +x "\$4"
+  exit 0
+fi
+exit 9
+EOF
+chmod +x "$fx/lane/stage3/simple.exe"
+out=$(cd "$fx/repo" && env -u SIMPLE_BUILD_MEMORY_RESERVE_BYTES SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform x86_64-pc-windows-msvc \
+  --lane-dir "$fx/lane" --work-dir "$fx/work-reserve-default")
+[ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected stage3 for default reserve check, got '$out'"
+[ "$(cat "$fx/captured-reserve")" = "268435456" ] || fail "expected default 256 MiB reserve, got '$(cat "$fx/captured-reserve")'"
+
+out=$(cd "$fx/repo" && SIMPLE_BUILD_MEMORY_RESERVE_BYTES=536870912 SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform x86_64-pc-windows-msvc \
+  --lane-dir "$fx/lane" --work-dir "$fx/work-reserve-override")
+[ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected stage3 for override reserve check, got '$out'"
+[ "$(cat "$fx/captured-reserve")" = "536870912" ] || fail "expected caller 512 MiB reserve preserved, got '$(cat "$fx/captured-reserve")'"
+
+echo "PASS — resolver floor, release qualification, reserve defaults and operational diagnostic contracts verified (20 checks)"

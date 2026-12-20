@@ -1,0 +1,37 @@
+"""Authorize passive PureDatabase query inspection and record value-free outcomes."""
+use app.debug.common.service_v1.{DebugServiceV1}
+use std.common.debug.contracts_v1.{DebugSessionId, DebugRootOperationV1, DebugPerturbationV1}
+use std.database.pure_sql.{PureDatabase}
+use std.database.pure_sql.debug_query_v1.{
+    PureQueryDebugContextV1, PureQueryDebugResultV1, pure_query_debug_observe_v1,
+}
+use std.database.sql.types.{DbValue, DbError}
+
+pub fn pure_query_debug_service_inspect_v1(mut service: DebugServiceV1, session_id: DebugSessionId, mut db: PureDatabase, sql: text, params: [DbValue], context: PureQueryDebugContextV1) -> Result<PureQueryDebugResultV1, DbError>:
+    val session = match service.session(session_id):
+        case None: return Err(DbError.Other(message: "debug session not found"))
+        case Some(value): value
+    val authorization = service.authorize(
+        session_id, DebugRootOperationV1.Inspect,
+        DebugPerturbationV1.Passive, "pure-sql.query.inspect",
+    )
+    if not authorization.allowed:
+        return Err(DbError.Other(message: "pure SQL query inspection denied"))
+    match pure_query_debug_observe_v1(db, sql, params, context):
+        case Err(reason):
+            service.record_outcome_receipt(
+                session_id, DebugRootOperationV1.Inspect,
+                DebugPerturbationV1.Passive, "pure-sql.query.inspect.outcome",
+                false, false, "pure SQL query failed",
+            )
+            Err(reason)
+        case Ok(value):
+            service.record_outcome_receipt(
+                session_id, DebugRootOperationV1.Inspect,
+                DebugPerturbationV1.Passive, "pure-sql.query.inspect.outcome",
+                true, false, "",
+            )
+            var result = value
+            result.session_id = session_id
+            result.build_id = session.build_id
+            Ok(result)

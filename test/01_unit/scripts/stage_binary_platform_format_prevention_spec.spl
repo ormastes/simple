@@ -1,0 +1,94 @@
+"""
+## Purpose and audience
+Prevention spec for windows_stage_runnable_pe_admission_2026-11-07.
+Maintainers of `scripts/check/lib/stage-binary-platform.shs` and
+`scripts/check/check-stage-binaries-runnable.shs`.
+
+The reproducer is a Windows-only host regression. This spec is host-neutral and
+guards the CLASS: `artifact_format` classifies an artifact from its header
+bytes alone, so every PE/COFF machine, every malformed PE header, and every
+foreign format must be classified distinctly. A malformed PE must never be
+reported as a valid machine or as `unknown` (which is skipped), and the PE
+signature must be located through e_lfanew, not assumed at a fixed offset.
+Fixtures are tiny header-only files built with printf in a private temp dir.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn run_script_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+# Raw strings: the shell text contains braces and backslashes that must reach
+# sh verbatim. mk_pe <out> <e_lfanew> <signature> <machine>: MZ, 58 zero bytes,
+# e_lfanew (4 bytes LE) at offset 60, signature at offset e_lfanew (64), then a
+# 2-byte machine and 18 filler bytes (24-byte header window).
+fn _fixture_script() -> text:
+    val lines = [
+        r"d=$(mktemp -d) || exit 9",
+        r"trap 'rm -rf $d' EXIT",
+        r". scripts/check/lib/stage-binary-platform.shs",
+        r"mk_pe() ( printf 'MZ'; head -c 58 /dev/zero; printf $2; printf $3; printf $4; head -c 18 /dev/zero ) > $1",
+        r"mk_pe $d/pe_x64 '\100\000\000\000' 'PE\000\000' '\144\206'",
+        r"mk_pe $d/pe_arm64 '\100\000\000\000' 'PE\000\000' '\144\252'",
+        r"mk_pe $d/pe_i386 '\100\000\000\000' 'PE\000\000' '\114\001'",
+        r"mk_pe $d/pe_other '\100\000\000\000' 'PE\000\000' '\001\002'",
+        r"mk_pe $d/pe_badsig '\100\000\000\000' 'PX\000\000' '\144\206'",
+        r"mk_pe $d/pe_lowoff '\020\000\000\000' 'PE\000\000' '\144\206'",
+        r"printf 'MZ' > $d/pe_tiny",
+        r"( printf 'MZ'; head -c 58 /dev/zero; printf '\100\000\000\000' ) > $d/pe_nohdr",
+        r"( printf '\177ELF'; head -c 14 /dev/zero; printf '\076\000'; head -c 8 /dev/zero ) > $d/elf_x64",
+        r"( printf '\177ELF'; head -c 14 /dev/zero; printf '\267\000'; head -c 8 /dev/zero ) > $d/elf_arm64",
+        r"( printf '\177ELF'; head -c 14 /dev/zero; printf '\003\000'; head -c 8 /dev/zero ) > $d/elf_other",
+        r"printf '\317\372\355\376abcd' > $d/macho",
+        r"printf '#!/bin/sh\nexit 0\n' > $d/script",
+        r"printf 'abcdefgh' > $d/unknown",
+        r"for n in pe_x64 pe_arm64 pe_i386 pe_other pe_badsig pe_lowoff pe_tiny pe_nohdr elf_x64 elf_arm64 elf_other macho script unknown; do printf '%s=%s\n' $n $(artifact_format $d/$n); done"
+    ]
+    lines.join("\n")
+
+fn _classify_all() -> (text, i64):
+    val (out, err, code) = run_script_sh(_fixture_script())
+    (out, code)
+
+fn _has_line(out: text, line: text) -> bool:
+    var found = false
+    for got in out.split("\n"):
+        if got.trim() == line:
+            found = true
+    found
+
+describe "artifact_format classifies by header bytes alone":
+    it "has a POSIX shell to run the fixtures":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+
+    it "decodes every PE machine through e_lfanew":
+        step("Build header-only PE fixtures and classify them")
+        val (out, code) = _classify_all()
+        expect(code).to_equal(0)
+        expect(_has_line(out, "pe_x64=pe-x86_64")).to_equal(true)
+        expect(_has_line(out, "pe_arm64=pe-aarch64")).to_equal(true)
+        expect(_has_line(out, "pe_i386=pe-i386")).to_equal(true)
+        expect(_has_line(out, "pe_other=pe-other")).to_equal(true)
+
+    it "names malformed PE headers pe-invalid instead of skipping or admitting them":
+        val (out, code) = _classify_all()
+        expect(code).to_equal(0)
+        expect(_has_line(out, "pe_badsig=pe-invalid")).to_equal(true)
+        expect(_has_line(out, "pe_lowoff=pe-invalid")).to_equal(true)
+        expect(_has_line(out, "pe_tiny=pe-invalid")).to_equal(true)
+        expect(_has_line(out, "pe_nohdr=pe-invalid")).to_equal(true)
+
+    it "keeps ELF, Mach-O, script and unknown distinct from PE":
+        val (out, code) = _classify_all()
+        expect(code).to_equal(0)
+        expect(_has_line(out, "elf_x64=elf-x86_64")).to_equal(true)
+        expect(_has_line(out, "elf_arm64=elf-aarch64")).to_equal(true)
+        expect(_has_line(out, "elf_other=elf-other")).to_equal(true)
+        expect(_has_line(out, "macho=macho")).to_equal(true)
+        expect(_has_line(out, "script=script")).to_equal(true)
+        expect(_has_line(out, "unknown=unknown")).to_equal(true)

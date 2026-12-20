@@ -1,0 +1,406 @@
+# Shared browser semantic adapter for common.ui.access.
+# Provides normalized WinTextSnapshot browser sources, privacy redaction,
+# bounded compact semantic tree rendering, semantic find/ambiguity reporting,
+# node description, and grant/model cache partitioning keys.
+
+use common.types.{Count, Millis}
+use common.ui.access_types.{
+    UI_ACCESS_PROTOCOL_VERSION,
+    UiAccessProp,
+    UiAccessNode,
+    UiAccessSurface,
+    UiAccessSnapshot,
+    ui_access_canonical_id
+}
+use common.ui.access_query.{ui_access_find_node, ui_access_node_name, ui_access_node_value}
+use common.ui.win_text_access.{
+    WIN_TEXT_SOURCE_BROWSER,
+    WinTextSnapshot,
+    win_text_source,
+    win_text_snapshot_from_parts
+}
+
+@allow(primitive_api)  # Shared browser tab metadata active flag matching UiAccessSurface ABI
+pub struct UiBrowserTabMeta:
+    tab_id: text
+    profile_id: text
+    title: text
+    url: text
+    origin: text
+    active: bool
+    document_generation: Count
+    viewport_width: Count
+    viewport_height: Count
+    attachment_count: Count
+    capabilities: [text]
+
+@allow(primitive_api)  # Compact semantic tree render options boolean flag
+pub struct UiCompactRenderOptions:
+    surface_id: text
+    root_id: text
+    frame_id: text
+    max_depth: Count
+    max_nodes: Count
+    include_unsupported: bool
+
+@allow(primitive_api)  # Compact semantic tree render result truncated flag matching UiAccessQueryResult ABI
+pub struct UiCompactRenderResult:
+    lines: [text]
+    returned_nodes: Count
+    total_nodes: Count
+    truncated: bool
+    unsupported_count: Count
+
+@allow(primitive_api)  # Semantic find result ambiguity and truncation flags matching UiAccessQueryResult ABI
+pub struct UiSemanticFindResult:
+    nodes: [UiAccessNode]
+    match_count: Count
+    ambiguous: bool
+    truncated: bool
+    hint: text
+
+fn _ab_prop(node: UiAccessNode, key: text) -> text:
+    for prop in node.props:
+        if prop.key == key:
+            return prop.value
+    ""
+
+fn _ab_set_prop(props: [UiAccessProp], key: text, value: text) -> [UiAccessProp]:
+    var out: [UiAccessProp] = []
+    var replaced = false
+    for prop in props:
+        if prop.key == key:
+            out.push(UiAccessProp(key: key, value: value))
+            replaced = true
+        else:
+            out.push(prop)
+    if not replaced:
+        out.push(UiAccessProp(key: key, value: value))
+    out
+
+fn _ab_strip_props(props: [UiAccessProp], strip_label: bool) -> [UiAccessProp]:
+    var out: [UiAccessProp] = []
+    for prop in props:
+        val k = prop.key
+        if k == "value" or k == "placeholder" or k == "content":
+            out.push(UiAccessProp(key: k, value: ""))
+        elif strip_label and (k == "label" or k == "accessible_name" or k == "text"):
+            out.push(UiAccessProp(key: k, value: ""))
+        else:
+            out.push(prop)
+    out
+
+pub fn ui_access_cache_partition_key(principal_id: text, profile_id: text, grant_digest: text, model_destination: text) -> text:
+    "p{principal_id.len()}:{principal_id}|pr{profile_id.len()}:{profile_id}|g{grant_digest.len()}:{grant_digest}|m{model_destination.len()}:{model_destination}"
+
+pub fn ui_access_redact_snapshot(snapshot: UiAccessSnapshot, allowed_origin: text) -> UiAccessSnapshot:
+    var clean_nodes: [UiAccessNode] = []
+    for node in snapshot.nodes:
+        val input_type = _ab_prop(node, "input_type").lower()
+        val sensitive = _ab_prop(node, "sensitive") == "true"
+        val is_password = node.kind == "password" or input_type == "password" or sensitive
+        val frame_origin = _ab_prop(node, "frame_origin")
+        val restricted_frame = frame_origin != "" and allowed_origin != "" and frame_origin != allowed_origin
+        if is_password or restricted_frame:
+            var redacted = node
+            redacted.text_value = ""
+            var updated_props = _ab_strip_props(node.props, restricted_frame)
+            updated_props = _ab_set_prop(updated_props, "redacted", "true")
+            if restricted_frame:
+                updated_props = _ab_set_prop(updated_props, "unsupported_reason", "cross_origin_frame_restricted")
+                redacted.action_names = []
+            redacted.props = updated_props
+            clean_nodes.push(redacted)
+        else:
+            clean_nodes.push(node)
+    UiAccessSnapshot(
+        protocol_version: snapshot.protocol_version,
+        snapshot_revision: snapshot.snapshot_revision,
+        mode: snapshot.mode,
+        active_surface: snapshot.active_surface,
+        surfaces: snapshot.surfaces,
+        nodes: clean_nodes,
+        recent_events: snapshot.recent_events
+    )
+
+pub fn win_text_browser_snapshot(meta: UiBrowserTabMeta, nodes: [UiAccessNode], revision: Count, captured_at_ms: Millis, max_age_ms: Millis, now_ms: Millis) -> WinTextSnapshot:
+    val caps = if meta.capabilities.len() > 0: meta.capabilities else: ["snapshot", "find", "describe", "act"]
+    val source = win_text_source(
+        source_id: WIN_TEXT_SOURCE_BROWSER,
+        source_kind: "browser_semantic",
+        confidence: "high",
+        capabilities: caps,
+        captured_at_ms: captured_at_ms,
+        max_age_ms: max_age_ms,
+        now_ms: now_ms
+    )
+    val surface_id = "browser:{meta.tab_id}"
+    val root_id = ui_access_canonical_id(surface_id, "root")
+    val surface = UiAccessSurface(
+        surface_id: surface_id,
+        title: meta.title,
+        active: meta.active,
+        window_id: meta.tab_id,
+        app_id: "simple_browser",
+        root_canonical_id: root_id
+    )
+    var top_child_ids: [text] = []
+    var normalized_nodes: [UiAccessNode] = []
+    var idx: i64 = 0
+    while idx < nodes.len():
+        var n = nodes[idx]
+        if n.canonical_id == root_id:
+            idx = idx + 1
+            continue
+        if n.surface_id == "":
+            n.surface_id = surface_id
+        if n.canonical_id == "":
+            n.canonical_id = ui_access_canonical_id(n.surface_id, n.widget_id)
+        var parent_id = _ab_prop(n, "parent_id")
+        if parent_id == "" or parent_id == root_id:
+            parent_id = root_id
+            n.props = _ab_set_prop(n.props, "parent_id", root_id)
+            top_child_ids.push(n.canonical_id)
+        if _ab_prop(n, "order") == "":
+            n.props = _ab_set_prop(n.props, "order", "{idx}")
+        if _ab_prop(n, "document_generation") == "":
+            n.props = _ab_set_prop(n.props, "document_generation", "{meta.document_generation.value}")
+        if _ab_prop(n, "source") == "":
+            n.props = _ab_set_prop(n.props, "source", WIN_TEXT_SOURCE_BROWSER)
+        normalized_nodes.push(n)
+        idx = idx + 1
+
+    val root_node = UiAccessNode(
+        canonical_id: root_id,
+        surface_id: surface_id,
+        widget_id: "root",
+        kind: "browser_document",
+        visible: true,
+        focused: meta.active,
+        enabled: true,
+        selected: meta.active,
+        text_value: meta.title,
+        props: [
+            UiAccessProp(key: "source", value: WIN_TEXT_SOURCE_BROWSER),
+            UiAccessProp(key: "surface_kind", value: "browser_tab"),
+            UiAccessProp(key: "tab_id", value: meta.tab_id),
+            UiAccessProp(key: "profile_id", value: meta.profile_id),
+            UiAccessProp(key: "url", value: meta.url),
+            UiAccessProp(key: "origin", value: meta.origin),
+            UiAccessProp(key: "document_generation", value: "{meta.document_generation.value}"),
+            UiAccessProp(key: "generation", value: "{meta.document_generation.value}"),
+            UiAccessProp(key: "viewport", value: "{meta.viewport_width.value}x{meta.viewport_height.value}"),
+            UiAccessProp(key: "attachment_count", value: "{meta.attachment_count.value}"),
+            UiAccessProp(key: "captured_at", value: "{captured_at_ms.value}"),
+            UiAccessProp(key: "stale", value: if source.stale: "true" else: "false")
+        ],
+        child_ids: top_child_ids,
+        action_names: caps
+    )
+    var all_nodes: [UiAccessNode] = [root_node]
+    for node in normalized_nodes:
+        all_nodes.push(node)
+
+    val active = if meta.active: surface_id else: ""
+    var snap = win_text_snapshot_from_parts(
+        mode: "browser",
+        active_surface: active,
+        surfaces: [surface],
+        nodes: all_nodes,
+        sources: [source]
+    ).access
+    snap.snapshot_revision = revision.value
+    val clean_snap = ui_access_redact_snapshot(snap, meta.origin)
+    WinTextSnapshot(access: clean_snap, sources: [source])
+
+fn _ab_node_role(node: UiAccessNode) -> text:
+    val explicit = _ab_prop(node, "role")
+    if explicit != "":
+        return explicit
+    node.kind
+
+fn _ab_node_display_name(node: UiAccessNode) -> text:
+    val explicit = _ab_prop(node, "accessible_name")
+    if explicit != "":
+        return explicit
+    ui_access_node_name(node)
+
+fn _ab_child_nodes(snapshot: UiAccessSnapshot, parent: UiAccessNode) -> [UiAccessNode]:
+    var children: [UiAccessNode] = []
+    if parent.child_ids.len() > 0:
+        for cid in parent.child_ids:
+            val found = ui_access_find_node(snapshot, cid)
+            if found.is_some():
+                children.push(found!)
+        return children
+    for candidate in snapshot.nodes:
+        if candidate.canonical_id != parent.canonical_id and _ab_prop(candidate, "parent_id") == parent.canonical_id:
+            children.push(candidate)
+    children
+
+fn _ab_render_indent(depth: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < depth:
+        out = out + "  "
+        i = i + 1
+    out
+
+fn _ab_state_suffix(node: UiAccessNode) -> text:
+    var flags: [text] = []
+    if not node.enabled:
+        flags.push("disabled")
+    if node.focused:
+        flags.push("focused")
+    if node.selected:
+        flags.push("selected")
+    if not node.visible:
+        flags.push("hidden")
+    if _ab_prop(node, "redacted") == "true":
+        flags.push("redacted")
+    if flags.len() == 0:
+        return ""
+    " [" + flags.join(",") + "]"
+
+class _AbTreeWalkState:
+    lines: [text]
+    visited: [text]
+    returned: i64
+    total: i64
+    unsupported: i64
+    truncated: bool
+
+fn _ab_walk_compact(snapshot: UiAccessSnapshot, node: UiAccessNode, depth: i64, options: UiCompactRenderOptions, walk: _AbTreeWalkState):
+    if walk.visited.contains(node.canonical_id):
+        return
+    walk.visited.push(node.canonical_id)
+    val frame_ok = options.frame_id == "" or depth == 0 or _ab_prop(node, "frame_id") == options.frame_id
+    val unsupported = _ab_prop(node, "unsupported_reason")
+    if frame_ok and (unsupported == "" or options.include_unsupported):
+        walk.total = walk.total + 1
+        val within_limit = options.max_nodes.value <= 0 or walk.returned < options.max_nodes.value
+        if within_limit:
+            val indent = _ab_render_indent(depth)
+            if unsupported != "":
+                walk.unsupported = walk.unsupported + 1
+                walk.lines.push("{indent}[unsupported:{node.kind}] reason={unsupported} ref={node.canonical_id}")
+            else:
+                val role = _ab_node_role(node)
+                val name = _ab_node_display_name(node)
+                val suffix = _ab_state_suffix(node)
+                walk.lines.push("{indent}{role} \"{name}\" ref={node.canonical_id}{suffix}")
+            walk.returned = walk.returned + 1
+        else:
+            walk.truncated = true
+    if options.max_depth.value >= 0 and depth >= options.max_depth.value:
+        return
+    for child in _ab_child_nodes(snapshot, node):
+        _ab_walk_compact(snapshot, child, depth + 1, options, walk)
+
+pub fn ui_access_render_compact_tree(snapshot: UiAccessSnapshot, options: UiCompactRenderOptions) -> UiCompactRenderResult:
+    var root_id = options.root_id
+    if root_id == "":
+        val target_surface = if options.surface_id != "": options.surface_id else: snapshot.active_surface
+        for s in snapshot.surfaces:
+            if s.surface_id == target_surface or target_surface == "":
+                root_id = s.root_canonical_id
+                break
+    val root_opt = ui_access_find_node(snapshot, root_id)
+    if not root_opt.is_some():
+        return UiCompactRenderResult(lines: [], returned_nodes: Count(value: 0), total_nodes: Count(value: 0), truncated: false, unsupported_count: Count(value: 0))
+    val walk = _AbTreeWalkState(lines: [], visited: [], returned: 0, total: 0, unsupported: 0, truncated: false)
+    _ab_walk_compact(snapshot, root_opt!, 0, options, walk)
+    UiCompactRenderResult(
+        lines: walk.lines,
+        returned_nodes: Count(value: walk.returned),
+        total_nodes: Count(value: walk.total),
+        truncated: walk.truncated,
+        unsupported_count: Count(value: walk.unsupported)
+    )
+
+fn _ab_matches_state(node: UiAccessNode, required_state: text) -> bool:
+    if required_state == "":
+        return true
+    val wanted = required_state.lower()
+    if wanted == "enabled":
+        return node.enabled
+    if wanted == "disabled":
+        return not node.enabled
+    if wanted == "focused":
+        return node.focused
+    if wanted == "visible":
+        return node.visible
+    if wanted == "selected":
+        return node.selected
+    if wanted == "unsupported":
+        return _ab_prop(node, "unsupported_reason") != ""
+    if wanted == "redacted":
+        return _ab_prop(node, "redacted") == "true"
+    false
+
+pub fn ui_access_find_semantic(snapshot: UiAccessSnapshot, surface_id: text, role: text, name_query: text, frame_id: text, required_state: text, limit: Count) -> UiSemanticFindResult:
+    var all_matches: [UiAccessNode] = []
+    val role_l = role.lower()
+    val name_l = name_query.lower()
+    for node in snapshot.nodes:
+        if surface_id != "" and node.surface_id != surface_id:
+            continue
+        if role_l != "" and _ab_node_role(node).lower() != role_l:
+            continue
+        if name_l != "" and not _ab_node_display_name(node).lower().contains(name_l):
+            continue
+        if frame_id != "" and _ab_prop(node, "frame_id") != frame_id:
+            continue
+        if not _ab_matches_state(node, required_state):
+            continue
+        all_matches.push(node)
+
+    val total = all_matches.len().to_i64()
+    val truncated = limit.value > 0 and total > limit.value
+    var returned: [UiAccessNode] = []
+    val cap = if limit.value > 0 and total > limit.value: limit.value else: total
+    var i: i64 = 0
+    while i < cap:
+        returned.push(all_matches[i])
+        i = i + 1
+    val ambiguous = total > 1
+    val hint = if ambiguous: "Multiple matches found; refine by role, name, frame_id, or parent subtree" else: ""
+    UiSemanticFindResult(
+        nodes: returned,
+        match_count: Count(value: total),
+        ambiguous: ambiguous,
+        truncated: truncated,
+        hint: hint
+    )
+
+pub fn ui_access_describe_node(snapshot: UiAccessSnapshot, canonical_id: text) -> text:
+    val found = ui_access_find_node(snapshot, canonical_id)
+    if not found.is_some():
+        return "not_found: {canonical_id}"
+    val node = found!
+    val role = _ab_node_role(node)
+    val name = _ab_node_display_name(node)
+    val redacted = _ab_prop(node, "redacted") == "true"
+    val value_text = if redacted: "<redacted>" else: ui_access_node_value(node)
+    val frame_id = _ab_prop(node, "frame_id")
+    val parent_id = _ab_prop(node, "parent_id")
+    val unsupported = _ab_prop(node, "unsupported_reason")
+    val state = "visible={node.visible} enabled={node.enabled} focused={node.focused} selected={node.selected} redacted={redacted}"
+    var lines = [
+        "canonical_id: {node.canonical_id}",
+        "role: {role}",
+        "name: {name}",
+        "state: {state}",
+        "frame_id: {frame_id}",
+        "parent_id: {parent_id}",
+        "value: {value_text}",
+        "actions: " + node.action_names.join(",")
+    ]
+    if unsupported != "":
+        lines.push("unsupported_reason: {unsupported}")
+    lines.join("\n")
+
+export UiBrowserTabMeta, UiCompactRenderOptions, UiCompactRenderResult, UiSemanticFindResult
+export ui_access_cache_partition_key, ui_access_redact_snapshot
+export win_text_browser_snapshot, ui_access_render_compact_tree
+export ui_access_find_semantic, ui_access_describe_node

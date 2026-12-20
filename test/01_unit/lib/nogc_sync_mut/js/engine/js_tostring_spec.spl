@@ -1,0 +1,93 @@
+# JS engine ToString of arrays and numbers, and signed zero, checked against
+# Chromium as the oracle:
+#   - Array ToString is join(","), recursive, with null/undefined elements
+#     printed as "" and a cyclic reference printed as "";
+#   - Number ToString switches to exponent form at 1e21 and below 1e-6;
+#   - -0 survives unary minus, `*` and `%`, so 1 / -0 is -Infinity.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-tostring-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "JS Array ToString":
+    it "flattens nested arrays in String()":
+        expect(run_js("var r = String([1, [2, 3]]);")).to_equal("1,2,3")
+        expect(run_js("var r = String([1, [2, [3, [4]]]]);")).to_equal("1,2,3,4")
+        expect(run_js("var r = String([]);")).to_equal("")
+
+    it "prints null and undefined elements as empty":
+        expect(run_js("var r = String([1, null, undefined, 2]);")).to_equal("1,,,2")
+        expect(run_js("var r = [null, 1, undefined].join('-');")).to_equal("-1-")
+
+    it "joins nested arrays with commas inside a custom separator":
+        expect(run_js("var r = [1, [2, 3], 4].join(' ');")).to_equal("1 2,3 4")
+
+    it "concatenates with a string":
+        expect(run_js("var r = '' + [1, 2];")).to_equal("1,2")
+        expect(run_js("var r = [1, 2] + '!';")).to_equal("1,2!")
+        expect(run_js("var r = 'a' + [[1, 2], 3];")).to_equal("a1,2,3")
+
+    it "interpolates in a template literal":
+        expect(run_js("var r = `<${{[1, [2, 3]]}}>`;")).to_equal("<1,2,3>")
+
+    it "has Array.prototype.toString":
+        expect(run_js("var r = [1, 2].toString();")).to_equal("1,2")
+        expect(run_js("var r = [1, [2, null]].toString();")).to_equal("1,2,")
+
+    it "sorts nested arrays by their ToString":
+        expect(run_js("var a = [[2], [1], [10]]; a.sort(); var r = a.join('|');")).to_equal("1|10|2")
+
+    it "prints a cyclic reference as empty":
+        expect(run_js("var a = [1, 2]; a.push(a); var r = String(a);")).to_equal("1,2,")
+        expect(run_js("var a = [1]; var b = [a, a]; var r = String(b);")).to_equal("1,1")
+        expect(run_js("var a = [1]; var b = [a]; a.push(b); var r = String(a);")).to_equal("1,")
+
+describe "JS Number ToString":
+    it "uses exponent form from 1e21":
+        expect(run_js("var r = String(1e21);")).to_equal("1e+21")
+        expect(run_js("var r = String(1.23e22);")).to_equal("1.23e+22")
+        expect(run_js("var r = String(-1e21);")).to_equal("-1e+21")
+        expect(run_js("var r = String(1e20);")).to_equal("100000000000000000000")
+
+    it "uses exponent form below 1e-6":
+        expect(run_js("var r = String(1e-7);")).to_equal("1e-7")
+        expect(run_js("var r = String(1.5e-10);")).to_equal("1.5e-10")
+        expect(run_js("var r = String(-1e-7);")).to_equal("-1e-7")
+        expect(run_js("var r = String(0.000001);")).to_equal("0.000001")
+
+describe "JS signed zero":
+    it "keeps -0 through unary minus and multiplication":
+        expect(run_js("var r = String(1 / -0);")).to_equal("-Infinity")
+        expect(run_js("var r = String(1 / (0 * -1));")).to_equal("-Infinity")
+        expect(run_js("var z = 0; var r = String(1 / -z);")).to_equal("-Infinity")
+        expect(run_js("var r = String(1 / -(-0));")).to_equal("Infinity")
+
+    it "keeps the dividend's sign on a zero remainder":
+        expect(run_js("var r = String(1 / (-4 % 2));")).to_equal("-Infinity")
+        expect(run_js("var r = String(1 / (4 % -2));")).to_equal("Infinity")
+
+    it "still prints -0 as 0":
+        expect(run_js("var r = String(-0);")).to_equal("0")
+        expect(run_js("var r = String(-4 % 2);")).to_equal("0")
+
+    it "serializes -0 as 0 and non-finite numbers as null in JSON":
+        expect(run_js("var r = JSON.stringify(0 * -1);")).to_equal("0")
+        expect(run_js("var r = JSON.stringify([-0, 1 / 0, 0 / 0, 2.5]);")).to_equal("[0,null,null,2.5]")

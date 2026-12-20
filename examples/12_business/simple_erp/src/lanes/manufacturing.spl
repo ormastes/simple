@@ -1,0 +1,69 @@
+# Manufacturing / MRP Lane — BOMs, work orders, yield math, and guarded writes
+
+use framework.guarded.{Tenant, Actor, Session, WriteResult, gate_write_for}
+use framework.registry.{LaneDef}
+
+struct BomLine:
+    val component_sku: text
+    val qty_per_unit: i64
+    val unit_cost_minor: i64
+
+struct Bom:
+    val id: i64
+    val finished_sku: text
+    val lines: [BomLine]
+
+struct WorkOrder:
+    val id: i64
+    val finished_sku: text
+    val qty_planned: i64
+    val qty_produced: i64
+    val qty_scrap: i64
+    val status: text
+
+pub fn validate_bom(bom: Bom) -> bool:
+    if bom.id <= 0 or bom.finished_sku.len() == 0 or bom.lines.length() == 0:
+        return false
+    for ln in bom.lines:
+        if ln.component_sku.len() == 0 or ln.qty_per_unit <= 0 or ln.unit_cost_minor < 0:
+            return false
+    return true
+
+pub fn validate_work_order(wo: WorkOrder) -> bool:
+    return (wo.id > 0 and wo.finished_sku.len() > 0 and wo.qty_planned > 0 and wo.qty_produced >= 0 and wo.qty_scrap >= 0)
+
+pub fn bom_unit_cost_minor(bom: Bom) -> i64:
+    var total = 0
+    for ln in bom.lines:
+        total = total + ln.qty_per_unit * ln.unit_cost_minor
+    return total
+
+pub fn required_component_qty(bom: Bom, component_sku: text, units: i64) -> i64:
+    if units <= 0:
+        return 0
+    var total = 0
+    for ln in bom.lines:
+        if ln.component_sku == component_sku:
+            total = total + ln.qty_per_unit * units
+    return total
+
+pub fn start_work_order(wo: WorkOrder) -> WorkOrder:
+    if wo.status != "planned":
+        return wo
+    return WorkOrder { id: wo.id, finished_sku: wo.finished_sku, qty_planned: wo.qty_planned, qty_produced: wo.qty_produced, qty_scrap: wo.qty_scrap, status: "in_progress" }
+
+pub fn complete_work_order(wo: WorkOrder, produced: i64, scrap: i64) -> WorkOrder:
+    if wo.status != "in_progress":
+        return wo
+    if produced < 0 or scrap < 0 or (produced + scrap) <= 0:
+        return wo
+    return WorkOrder { id: wo.id, finished_sku: wo.finished_sku, qty_planned: wo.qty_planned, qty_produced: produced, qty_scrap: scrap, status: "completed" }
+
+pub fn yield_bps(wo: WorkOrder) -> i64:
+    val total = wo.qty_produced + wo.qty_scrap
+    if total <= 0:
+        return 0
+    return (wo.qty_produced * 10000) / total
+
+pub fn submit_work_order_write(lanes: [LaneDef], session: Session, tenant: Tenant, user: Actor, wo: WorkOrder, key: text, used_keys: [text]) -> WriteResult:
+    return gate_write_for(lanes, session, tenant, user, "manufacturing.write", validate_work_order(wo), key, used_keys)

@@ -1,0 +1,48 @@
+# Portable MIR basic blocks preserve ordered instructions and source spans.
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir_instruction_graph.{MirBlock, MirInst}
+use compiler.mir.mir_instruction_support.{BlockId}
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_fields_v1}
+use compiler.mir.portable_mir_opcode_decode_v1.{portable_mir_opcode_decode_v1}
+use compiler.mir.portable_mir_opcode_encode_v1.{portable_mir_opcode_encode_v1}
+use compiler.mir.portable_mir_operands_codec_v1.{portable_mir_span_decode_v1, portable_mir_span_encode_v1}
+use compiler.mir.portable_mir_terminators_codec_v1.{
+    portable_mir_terminator_decode_v1, portable_mir_terminator_encode_v1}
+use compiler.mir.portable_mir_type_codec_v1.{
+    portable_mir_array_v1, portable_mir_int_v1, portable_mir_text_v1}
+use std.common.sdn.value.{SdnValue}
+
+fn portable_mir_instruction_encode_v1(instruction: MirInst) -> Result<SdnValue, text>:
+    val span = match instruction.span:
+        case Some(location): portable_mir_span_encode_v1(location)
+        case None: SdnValue.Null
+    Ok(SdnValue.Array([portable_mir_opcode_encode_v1(instruction.kind)?, span]))
+
+fn portable_mir_instruction_decode_v1(value: SdnValue) -> Result<MirInst, text>:
+    val fields = portable_mir_fields_v1(value, 2, "instruction")?
+    val location: Span? = match fields[1]:
+        case SdnValue.Null: None
+        case _: Some(portable_mir_span_decode_v1(fields[1])?)
+    Ok(MirInst(kind: portable_mir_opcode_decode_v1(fields[0])?, span: location))
+
+pub fn portable_mir_block_encode_v1(block: MirBlock) -> Result<SdnValue, text>:
+    val label = match block.label:
+        case Some(name): SdnValue.String(name)
+        case None: SdnValue.Null
+    var instructions: [SdnValue] = []
+    for inst in block.instructions:
+        instructions.push(portable_mir_instruction_encode_v1(inst)?)
+    Ok(SdnValue.Array([SdnValue.Int(block.id.id), label, SdnValue.Array(instructions),
+        portable_mir_terminator_encode_v1(block.terminator)?]))
+
+pub fn portable_mir_block_decode_v1(value: SdnValue) -> Result<MirBlock, text>:
+    val fields = portable_mir_fields_v1(value, 4, "block")?
+    val label: text? = match fields[1]:
+        case SdnValue.Null: None
+        case _: Some(portable_mir_text_v1(fields[1])?)
+    val records = portable_mir_array_v1(fields[2])?
+    var instructions: [MirInst] = []
+    for record in records:
+        instructions.push(portable_mir_instruction_decode_v1(record)?)
+    Ok(MirBlock(id: BlockId(id: portable_mir_int_v1(fields[0])?), label: label,
+        instructions: instructions, terminator: portable_mir_terminator_decode_v1(fields[3])?))

@@ -1,0 +1,279 @@
+# Complete Cross-Platform UI Example
+#
+# Demonstrates that the SAME UI builder code works across backends:
+#   - Headless (`app.ui.none.backend.NoneBackend`)
+#   - Web (`app.ui.web.backend.WebBackend`)
+#   - Electron (`app.ui.electron.backend.ElectronBackend`)
+#   - VS Code (`app.ui.vscode.backend.VscodeBackend`)
+#
+# Run from the repository root with:
+#   SIMPLE_LIB=src bin/release/<triple>/simple run src/compiler_rust/lib/std/examples/ui_cross_platform_complete.spl
+
+use common.time_utils.{timestamp_get_year, timestamp_get_month, timestamp_get_day}
+use common.ui.builder.{
+    column, row, panel, text_widget, button, checkbox, dropdown, build_tree_with_title
+}
+use common.ui.widget.{WidgetNode, WidgetRecord, UITree, UIState, UIEvent}
+use common.ui.widget_store.{WidgetStore, new_widget_store}
+use common.ui.state.{init_state}
+use common.ui.diff.{diff_trees_stores}
+use app.ui.none.backend.{NoneBackend}
+use app.ui.web.backend.{WebBackend}
+use app.ui.electron.backend.{ElectronBackend}
+use app.ui.vscode.backend.{VscodeBackend}
+
+# =============================================================================
+# Data Structures
+# =============================================================================
+
+struct AppSettings:
+    theme: text
+    language: text
+    email_notifications: bool
+    push_notifications: bool
+    sound_enabled: bool
+    analytics_enabled: bool
+    crash_reports: bool
+
+struct FileEntry:
+    name: text
+    is_directory: bool
+    size_bytes: i64
+    modified_timestamp_sec: i64
+
+    fn icon() -> text:
+        if self.is_directory: "[DIR]" else: "[FILE]"
+
+    fn size_string() -> text:
+        if self.is_directory:
+            return "--"
+        if self.size_bytes < 1024:
+            return "{self.size_bytes} B"
+        if self.size_bytes < 1024 * 1024:
+            return "{self.size_bytes / 1024} KB"
+        "{self.size_bytes / (1024 * 1024)} MB"
+
+    fn modified_string() -> text:
+        if self.modified_timestamp_sec <= 0:
+            return "--"
+        val micros = self.modified_timestamp_sec * 1000000
+        val y = timestamp_get_year(micros)
+        val m = timestamp_get_month(micros)
+        val d = timestamp_get_day(micros)
+        val mm = if m < 10: "0{m}" else: "{m}"
+        val dd = if d < 10: "0{d}" else: "{d}"
+        "{y}-{mm}-{dd}"
+
+struct ChartData:
+    period: text
+    total_sales: i64
+    total_orders: i64
+    total_customers: i64
+    growth_pct: i64
+
+# =============================================================================
+# Shared UI Code (Backend-Agnostic)
+# =============================================================================
+
+fn create_settings_ui(settings: AppSettings) -> UITree:
+    val title = text_widget("settings-title", "Application Settings")
+    val general_section = panel("settings-general", "General", [
+        text_widget("settings-theme-lbl", "Theme: {settings.theme}"),
+        dropdown("settings-theme", ["Light", "Dark", "Auto"]),
+        text_widget("settings-lang-lbl", "Language: {settings.language}"),
+        dropdown("settings-lang", ["English", "Spanish", "French", "German", "Japanese"])
+    ])
+    val notifications_section = panel("settings-notif", "Notifications", [
+        checkbox("settings-email", "Email notifications", settings.email_notifications),
+        checkbox("settings-push", "Push notifications", settings.push_notifications),
+        checkbox("settings-sound", "Sound effects", settings.sound_enabled)
+    ])
+    val privacy_section = panel("settings-privacy", "Privacy", [
+        checkbox("settings-analytics", "Share analytics data", settings.analytics_enabled),
+        checkbox("settings-crash", "Send crash reports", settings.crash_reports)
+    ])
+    val buttons = row("settings-actions", [
+        button("settings-save", "Save Settings", "save_settings"),
+        button("settings-reset", "Reset to Defaults", "reset_settings")
+    ])
+    val root = column("settings-root", [
+        title,
+        general_section,
+        notifications_section,
+        privacy_section,
+        buttons
+    ])
+    build_tree_with_title(root, "Application Settings", "dark")
+
+fn create_file_browser_ui(current_path: text, files: [FileEntry]) -> UITree:
+    val header = panel("fb-header", "File Browser", [
+        text_widget("fb-path", "Path: {current_path}")
+    ])
+    val toolbar = row("fb-toolbar", [
+        button("fb-new-folder", "New Folder", "new_folder"),
+        button("fb-upload", "Upload", "upload"),
+        button("fb-refresh", "Refresh", "refresh")
+    ])
+    var rows: [WidgetNode] = []
+    var idx = 0
+    for file in files:
+        val item = row("fb-item-{idx}", [
+            text_widget("fb-icon-{idx}", file.icon()),
+            text_widget("fb-name-{idx}", file.name),
+            text_widget("fb-size-{idx}", file.size_string()),
+            text_widget("fb-date-{idx}", file.modified_string())
+        ])
+        rows.push(item)
+        idx = idx + 1
+    val file_list = column("fb-list", rows)
+    val root = column("fb-root", [header, toolbar, file_list])
+    build_tree_with_title(root, "File Browser", "dark")
+
+fn create_data_viz_ui(data: ChartData) -> UITree:
+    val title = text_widget("viz-title", "Sales Dashboard")
+    val controls = row("viz-controls", [
+        text_widget("viz-period-lbl", "Period: {data.period}"),
+        dropdown("viz-period", ["Daily", "Weekly", "Monthly", "Yearly"])
+    ])
+    val stats_grid = row("viz-stats", [
+        panel("viz-sales", "Total Sales", [text_widget("viz-sales-v", "${data.total_sales}")]),
+        panel("viz-orders", "Orders", [text_widget("viz-orders-v", "{data.total_orders}")]),
+        panel("viz-customers", "Customers", [text_widget("viz-customers-v", "{data.total_customers}")]),
+        panel("viz-growth", "Growth", [text_widget("viz-growth-v", "{data.growth_pct}%")])
+    ])
+    val chart_area = panel("viz-chart", "Chart", [
+        text_widget("viz-chart-body", "Sales Trend ({data.period})")
+    ])
+    val root = column("viz-root", [title, controls, stats_grid, chart_area])
+    build_tree_with_title(root, "Sales Dashboard", "dark")
+
+# =============================================================================
+# Cross-Platform Backend Runners
+# =============================================================================
+
+fn render_with_none_backend(tree: UITree) -> text:
+    val state = init_state(tree)
+    match NoneBackend.new():
+        case Ok(backend):
+            var b = backend
+            val _init = b.init()
+            val _r = b.render(state)
+            val html = b.last_html()
+            b.shutdown()
+            return html
+        case Err(_):
+            return "error:none_init"
+
+fn render_with_web_backend(tree: UITree) -> text:
+    val state = init_state(tree)
+    var backend = WebBackend.new(8080)
+    val _init = backend.init()
+    val html = backend.render_html(state)
+    backend.shutdown()
+    html
+
+fn render_with_electron_backend(tree: UITree) -> text:
+    val state = init_state(tree)
+    match ElectronBackend.new(9000):
+        case Ok(backend):
+            var b = backend
+            val _init = b.init()
+            val html = b.render_html(state)
+            val ipc = b.snapshot_envelope_json("main", 1u64, html)
+            b.shutdown()
+            return ipc
+        case Err(_):
+            return "error:electron_init"
+
+fn render_with_vscode_backend(tree: UITree) -> text:
+    val state = init_state(tree)
+    val backend = VscodeBackend.new()
+    val _init = backend.init()
+    val html = backend.render_html(state)
+    backend.shutdown()
+    html
+
+fn _copy_subtree_to_store(node: WidgetNode, store_in: WidgetStore) -> WidgetStore:
+    var store = store_in
+    store.upsert_record(WidgetRecord(
+        id: node.id,
+        kind: node.kind_name(),
+        layout: node.layout_name(),
+        visible: node.is_visible(),
+        focused: node.is_focused()
+    ))
+    for key in node.prop_keys():
+        val _n = node.set_prop_in(store, key, node.get_prop(key))
+    for child in node.children():
+        store.register_child(node.id, child.id)
+        store = _copy_subtree_to_store(child, store)
+    store
+
+fn snapshot_tree_store(tree: UITree) -> WidgetStore:
+    val store = new_widget_store()
+    _copy_subtree_to_store(tree.root_node(), store)
+
+fn main() -> i64:
+    val settings = AppSettings(
+        theme: "Dark",
+        language: "English",
+        email_notifications: true,
+        push_notifications: false,
+        sound_enabled: true,
+        analytics_enabled: false,
+        crash_reports: true
+    )
+    val updated_settings = AppSettings(
+        theme: "Light",
+        language: "English",
+        email_notifications: true,
+        push_notifications: false,
+        sound_enabled: true,
+        analytics_enabled: false,
+        crash_reports: true
+    )
+    val settings_tree = create_settings_ui(settings)
+    val settings_old_store = snapshot_tree_store(settings_tree)
+    val settings_updated_tree = create_settings_ui(updated_settings)
+    val settings_new_store = snapshot_tree_store(settings_updated_tree)
+    val settings_patches = diff_trees_stores(settings_tree.root_node(), settings_old_store, settings_updated_tree.root_node(), settings_new_store)
+    if settings_patches.len() <= 0:
+        print "Settings diff failed to produce patches"
+        return 1
+
+    val none_html = render_with_none_backend(settings_tree)
+    if not none_html.contains("Application Settings"):
+        print "Headless backend failed on settings UI"
+        return 1
+
+    val web_html = render_with_web_backend(settings_tree)
+    if not web_html.contains("Save Settings"):
+        print "Web backend failed on settings UI"
+        return 1
+
+    val files = [
+        FileEntry(name: "Documents", is_directory: true, size_bytes: 0, modified_timestamp_sec: 0),
+        FileEntry(name: "report.pdf", is_directory: false, size_bytes: 1024 * 512, modified_timestamp_sec: 1704067200),
+        FileEntry(name: "image.png", is_directory: false, size_bytes: 1024 * 256, modified_timestamp_sec: 1704153600)
+    ]
+    val fb_tree = create_file_browser_ui("/home/user", files)
+    val electron_ipc = render_with_electron_backend(fb_tree)
+    if not electron_ipc.contains("report.pdf"):
+        print "Electron backend failed on file browser UI"
+        return 1
+
+    val chart_data = ChartData(
+        period: "Monthly",
+        total_sales: 145250,
+        total_orders: 342,
+        total_customers: 128,
+        growth_pct: 12
+    )
+    val viz_tree = create_data_viz_ui(chart_data)
+    val vscode_html = render_with_vscode_backend(viz_tree)
+    if not vscode_html.contains("Sales Dashboard"):
+        print "VSCode backend failed on data viz UI"
+        return 1
+
+    print "Cross-platform UI complete: settings_patches={settings_patches.len()}"
+    0

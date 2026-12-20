@@ -1,0 +1,80 @@
+use std.spec.{describe, it, expect}
+use std.common.diagnostics.span.{Span}
+use compiler.frontend.c_import.{CImport, CImportDefine, CImportMatch, process_c_import}
+use common.c_parser.{parse_c_header}
+
+describe "C import header pipeline":
+    it "converts forwarded defines, bitfields and fixed arrays using normalized names":
+        val request = CImport(
+            header_path: "packet.h",
+            struct_matches: [CImportMatch(simple_name: "packet", c_name: "", strict: false, is_automatch: true)],
+            define_forwards: [CImportDefine(name: "SERIAL", value: "1")],
+            strict_match: false,
+            span: Span.empty()
+        )
+        val result = process_c_import(request, ["test/fixtures/c_parser"])
+        expect(result.errors.len()).to_equal(0)
+        expect(result.structs[0].name).to_equal("packet")
+        val fields = result.structs[0].fields
+        expect(fields[0].bit_width).to_equal(3)
+        expect(fields[0].simple_type).to_equal("u32")
+        expect(fields[1].simple_type).to_equal("[u8; 4]")
+    it "keeps C integer suffixes attached through expansion and parsing":
+        val result = parse_c_header("#define COUNT 4U\nstruct S {{ int data[COUNT]; }}; enum Id {{ Base = 0X2aUL, Next }};")
+        expect(result.errors.join(",")).to_equal("")
+        expect(result.structs[0].fields[0].array_size).to_equal(4)
+        expect(result.enums[0].values[1].value).to_equal(43)
+
+describe "C import conditional layout rejection":
+    it "does not convert a struct from a malformed alternative branch":
+        val request = CImport(
+            header_path: "invalid_conditional.h",
+            struct_matches: [CImportMatch(simple_name: "packet", c_name: "Packet", strict: true, is_automatch: false)],
+            define_forwards: [],
+            strict_match: true,
+            span: Span.empty()
+        )
+        val result = process_c_import(request, ["test/fixtures/c_parser"])
+        expect(result.errors.join(",")).to_contain("unexpected tokens after #else")
+        expect(result.structs.len()).to_equal(0)
+        expect(result.extern_fns.len()).to_equal(0)
+
+    it "imports only the live layout when comments cross a directive":
+        val request = CImport(
+            header_path: "comment_layout.h",
+            struct_matches: [CImportMatch(simple_name: "packet", c_name: "", strict: false, is_automatch: true)],
+            define_forwards: [],
+            strict_match: false,
+            span: Span.empty()
+        )
+        val result = process_c_import(request, ["test/fixtures/c_parser"])
+        expect(result.errors.len()).to_equal(0)
+        expect(result.structs.len()).to_equal(1)
+        expect(result.structs[0].fields.len()).to_equal(1)
+        expect(result.structs[0].fields[0].simple_type).to_equal("[u8; 4]")
+
+    it "rejects duplicate layout fields before publishing bindings":
+        val request = CImport(
+            header_path: "duplicate_layout.h",
+            struct_matches: [CImportMatch(simple_name: "packet", c_name: "Packet", strict: true, is_automatch: false)],
+            define_forwards: [],
+            strict_match: true,
+            span: Span.empty()
+        )
+        val result = process_c_import(request, ["test/fixtures/c_parser"])
+        expect(result.errors.join(",")).to_contain("duplicate field 'flags'")
+        expect(result.structs.len()).to_equal(0)
+        expect(result.extern_fns.len()).to_equal(0)
+
+    it "does not import a later declaration after an invalid endif":
+        val request = CImport(
+            header_path: "invalid_endif.h",
+            struct_matches: [CImportMatch(simple_name: "packet", c_name: "Packet", strict: true, is_automatch: false)],
+            define_forwards: [],
+            strict_match: true,
+            span: Span.empty()
+        )
+        val result = process_c_import(request, ["test/fixtures/c_parser"])
+        expect(result.errors.join(",")).to_contain("unexpected tokens after #endif")
+        expect(result.structs.len()).to_equal(0)
+        expect(result.extern_fns.len()).to_equal(0)

@@ -1,0 +1,333 @@
+"""Provider-neutral preflight for a required AOT Tile GEMM route."""
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.structural.digest.hash256.{hash256_hex_valid}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr, processing_tile_gemm_validate,
+    processing_tile_f16_pack_size_fits, processing_tile_pack_f16_view_words
+}
+
+val _F32_EXACT_INTEGER_LIMIT: i64 = 16777216
+
+# Standard four Tile AOT ABI signature rows followed by:
+# # simple.processing.tile-aot-exact-extents.v1
+# The existing SFFI signature authenticates the ABI registry digest. A
+# caller cannot switch an exact child to the legacy variable policy.
+val _TILE_AOT_EXACT_ABI_REGISTRY_SHA256_V1 = "69e0662562ba2db9081f9ecf9d357fc833bd1394f3fa53bad02787d9a784da2f"
+
+# The signed prepared image authenticates all seven rows, including its
+# capture hook. Ordinary SOSIX only calls prepare, submit and retire.
+val _TILE_AOT_PREPARED_ABI_REGISTRY_SHA256_V1 = "ee7640bb0fe12c138b43f0fcb8acaa113b0ce47ebbd1ec10c7e924cece8fef6a"
+val _TILE_AOT_RETIRED_PREPARED_ABI_REGISTRY_SHA256_V1 = "164604779c4890b52afbbf755218e8e7b39346ed1152bf235cf482c0eca74008"
+
+enum ProcessingTileAotOperationV1:
+    Unspecified
+    F16F16F32Gemm
+    F16F16F32GemmWithRelu
+
+enum ProcessingTileAotLayoutV1:
+    Unspecified
+    CompactRowMajor
+
+enum ProcessingTileAotNumericsV1:
+    Unspecified
+    IntegralF32AnyOrder
+    # Widen binary16 exactly, multiply and add in binary32 RNE without
+    # contraction, starting at +0 and visiting k in ascending order.
+    # Ordered ReLU clamps negatives and propagates NaN as a value class.
+    OrderedF32Rne
+
+enum ProcessingTileAotZeroV1:
+    Unspecified
+    CanonicalPositive
+
+# Project producer/target identities and these Tile capabilities from the
+# environment variant's admitted manifest. Artifact bytes, dependencies,
+# signatures, and callable generations remain the environment/SFFI owners'
+# responsibility. Capability declarations do not establish device execution,
+# oracle parity, or measured performance.
+struct ProcessingTileAotCapabilityV1:
+    schema_version: u32
+    producer_identity: text
+    target_identity: text
+    operation: ProcessingTileAotOperationV1
+    layout: ProcessingTileAotLayoutV1
+    numerics: ProcessingTileAotNumericsV1
+    zero: ProcessingTileAotZeroV1
+    tile_rows: i64
+    tile_cols: i64
+    inner_step: i64
+    max_rows: i64
+    max_cols: i64
+    max_depth: i64
+    exact_extents: bool = false
+    prepared_executor: bool = false
+
+struct ProcessingTileAotAdmissionV1:
+    producer_identity: text
+    target_identity: text
+    max_abs_partial_sum: i64
+
+struct ProcessingTileAotPackedOperandsV1:
+    left: [u32]
+    right: [u32]
+
+# Bound the sum of absolute products. All integers through 2^24 are exactly
+# representable in F32, so every term and any partial sum is exact. Divide
+# before multiplying, including when the input bounds are untrusted i64.
+fn processing_tile_aot_f32_bound_v1(left: i64, right: i64, depth: i64) -> Result<i64, text>:
+    if left < 0 or right < 0 or depth <= 0:
+        return Err("tile-aot-invalid-integral-bound")
+    if left == 0 or right == 0:
+        return Ok(0)
+    if left > _F32_EXACT_INTEGER_LIMIT / right:
+        return Err("tile-aot-f32-proof-bound-exceeded")
+    val product = left * right
+    if depth > _F32_EXACT_INTEGER_LIMIT / product:
+        return Err("tile-aot-f32-proof-bound-exceeded")
+    Ok(product * depth)
+
+fn _tile_aot_half_integral_magnitude_v1(bits: u16) -> Result<i64, text>:
+    if bits == 0x8000u16:
+        return Err("tile-aot-negative-zero-input-unsupported")
+    val unsigned = bits.to_u32() & 0x7fffu32
+    if unsigned == 0u32:
+        return Ok(0)
+    val exponent = (unsigned >> 10).to_i64()
+    if exponent < 15 or exponent == 31:
+        return Err("tile-aot-input-is-not-finite-integral-f16")
+    val significand = ((unsigned & 0x3ffu32) + 1024u32).to_i64()
+    if exponent >= 25:
+        return Ok(significand << (exponent - 25))
+    val unit = 1i64 << (25 - exponent)
+    if significand % unit != 0:
+        return Err("tile-aot-input-is-not-finite-integral-f16")
+    Ok(significand / unit)
+
+struct _TileAotIntegralFactsV1:
+    maximum: i64
+    has_zero: bool
+    has_negative: bool
+    words: [u32]
+
+fn _tile_aot_integral_facts_v1(view: ProcessingTileF16View,
+        track_zero_sign: bool, pack: bool) -> Result<_TileAotIntegralFactsV1, text>:
+    # The checked compact view bounds the product by the backing array length.
+    val count = view.rows * view.cols
+    var i = 0
+    var maximum: i64 = 0
+    var has_zero = false
+    var has_negative = false
+    var words: [u32] = []
+    var low = 0u32
+    while i < count:
+        val bits: u16 = view.values[i]
+        match _tile_aot_half_integral_magnitude_v1(bits):
+            case Ok(magnitude):
+                if magnitude > maximum:
+                    maximum = magnitude
+                if track_zero_sign:
+                    has_zero = has_zero or magnitude == 0
+                    has_negative = has_negative or (bits.to_u32() & 0x8000u32) != 0u32
+            case Err(reason): return Err(reason)
+        # Pack the very bits used for the numerical proof. Submission never
+        # goes back to the retained operand array to obtain upload bytes.
+        if pack:
+            if (i & 1) == 0:
+                low = bits.to_u32()
+            else:
+                words.push(low | (bits.to_u32() << 16))
+        i = i + 1
+    if pack and (count & 1) != 0:
+        words.push(low)
+    Ok(_TileAotIntegralFactsV1(maximum: maximum, has_zero: has_zero, has_negative: has_negative, words: words))
+
+# Cold validation knows the published contract and its selected identity.
+# Operand shape, values, and precision proof are checked for each operation.
+fn _tile_aot_check_capability_v1(
+    producer_identity: text, target_identity: text, available: ProcessingTileAotCapabilityV1?,
+    allow_ordered: bool
+) -> Result<ProcessingTileAotCapabilityV1, text>:
+    if producer_identity == "" or target_identity == "":
+        return Err("tile-aot-required-route-not-declared")
+    val capability = match available:
+        case Some(value): value
+        case None: return Err("tile-aot-required-route-unavailable")
+    if capability.schema_version != 1u32:
+        return Err("tile-aot-capability-version-unsupported")
+    if capability.producer_identity != producer_identity or capability.target_identity != target_identity:
+        return Err("tile-aot-required-route-mismatch")
+    if capability.operation != ProcessingTileAotOperationV1.F16F16F32Gemm and
+            capability.operation != ProcessingTileAotOperationV1.F16F16F32GemmWithRelu:
+        return Err("tile-aot-operation-unsupported")
+    if capability.layout != ProcessingTileAotLayoutV1.CompactRowMajor:
+        return Err("tile-aot-layout-unsupported")
+    if capability.numerics != ProcessingTileAotNumericsV1.IntegralF32AnyOrder and
+            (not allow_ordered or capability.numerics != ProcessingTileAotNumericsV1.OrderedF32Rne):
+        return Err("tile-aot-numerical-contract-unsupported")
+    if capability.prepared_executor and capability.numerics != ProcessingTileAotNumericsV1.IntegralF32AnyOrder:
+        return Err("tile-aot-prepared-executor-requires-integral-proof")
+    if capability.exact_extents and capability.numerics != ProcessingTileAotNumericsV1.OrderedF32Rne:
+        return Err("tile-aot-exact-extents-require-ordered-report")
+    if capability.zero != ProcessingTileAotZeroV1.CanonicalPositive:
+        return Err("tile-aot-positive-zero-contract-required")
+    if capability.tile_rows <= 0 or capability.tile_cols <= 0 or capability.inner_step <= 0:
+        return Err("tile-aot-schedule-unsupported")
+    if capability.max_rows <= 0 or capability.max_cols <= 0 or capability.max_depth <= 0:
+        return Err("tile-aot-extent-unsupported")
+    Ok(capability)
+
+fn processing_tile_aot_admit_capability_v1(
+    producer_identity: text, target_identity: text, available: ProcessingTileAotCapabilityV1?
+) -> Result<ProcessingTileAotCapabilityV1, text>:
+    _tile_aot_check_capability_v1(producer_identity, target_identity, available, false)
+
+# Canonical verification report preimage for the ordered policy. The evidence
+# digest commits the separate qualification and dependency report. Provider
+# and target use their full UTF-8 SHA-256 to keep SDN quoting unambiguous.
+# This verifies report identity only. The signed loader authenticates it.
+fn processing_tile_aot_ordered_report_digest_v1(
+    capability: ProcessingTileAotCapabilityV1, artifact_sha256: text,
+    abi_registry_sha256: text, evidence_sha256: text
+) -> Result<text, text>:
+    _ = _tile_aot_check_capability_v1(capability.producer_identity, capability.target_identity, Some(capability), true)?
+    if capability.numerics != ProcessingTileAotNumericsV1.OrderedF32Rne:
+        return Err("tile-aot-numerical-contract-unsupported")
+    if not hash256_hex_valid(artifact_sha256) or not hash256_hex_valid(abi_registry_sha256) or
+       not hash256_hex_valid(evidence_sha256):
+        return Err("tile-aot-capability-report-digest-invalid")
+    val operation = if capability.operation == ProcessingTileAotOperationV1.F16F16F32GemmWithRelu:
+        "f16-f16-f32-gemm-relu"
+    else:
+        "f16-f16-f32-gemm"
+    val report = "schema: \"simple.processing.tile-aot-ordered-report.v1\"\n" +
+        "provider_sha256: \"" + sha256_text(capability.producer_identity) + "\"\n" +
+        "target_sha256: \"" + sha256_text(capability.target_identity) + "\"\n" +
+        "artifact:\n    sha256: \"" + artifact_sha256 + "\"\n" +
+        "abi_registry_sha256: \"" + abi_registry_sha256 + "\"\n" +
+        "evidence_sha256: \"" + evidence_sha256 + "\"\n" +
+        "operation: \"" + operation + "\"\n" +
+        "layout: \"compact-row-major\"\n" +
+        "numerics: \"ordered-f32-rne\"\n" +
+        "zero: \"canonical-positive\"\n" +
+        "schedule: [{capability.tile_rows}, {capability.tile_cols}, {capability.inner_step}]\n" +
+        "max_extents: [{capability.max_rows}, {capability.max_cols}, {capability.max_depth}]\n"
+    if capability.exact_extents:
+        return Ok(sha256_text(report + "exact_extents: true\n"))
+    Ok(sha256_text(report))
+
+fn processing_tile_aot_validate_signed_capability_v1(
+    capability: ProcessingTileAotCapabilityV1, producer_identity: text, target_identity: text,
+    artifact_sha256: text, abi_registry_sha256: text, evidence_sha256: text, expected_report_sha256: text
+) -> Result<(), text>:
+    _ = _tile_aot_check_capability_v1(producer_identity, target_identity, Some(capability), true)?
+    if abi_registry_sha256 == _TILE_AOT_RETIRED_PREPARED_ABI_REGISTRY_SHA256_V1:
+        return Err("tile-aot-prepared-executor-registry-retired")
+    val prepared_registry = abi_registry_sha256 == _TILE_AOT_PREPARED_ABI_REGISTRY_SHA256_V1
+    if capability.prepared_executor != prepared_registry:
+        return Err("tile-aot-prepared-executor-registry-mismatch")
+    val exact_registry = abi_registry_sha256 == _TILE_AOT_EXACT_ABI_REGISTRY_SHA256_V1
+    if capability.exact_extents != exact_registry:
+        return Err("tile-aot-exact-extent-registry-mismatch")
+    if capability.numerics == ProcessingTileAotNumericsV1.OrderedF32Rne:
+        val digest = processing_tile_aot_ordered_report_digest_v1(capability, artifact_sha256, abi_registry_sha256, evidence_sha256)?
+        if digest != expected_report_sha256:
+            return Err("tile-aot-capability-report-mismatch")
+    Ok(())
+
+fn _tile_aot_validate_gemm_shape_v1(ir: ProcessingTileGemmIr, capability: ProcessingTileAotCapabilityV1) -> Result<(), text>:
+    if ir.relu and capability.operation != ProcessingTileAotOperationV1.F16F16F32GemmWithRelu:
+        return Err("tile-aot-operation-unsupported")
+    if ir.left.offset != 0 or ir.right.offset != 0 or
+       ir.left.column_stride != 1 or ir.right.column_stride != 1 or
+       ir.left.row_stride != ir.left.cols or ir.right.row_stride != ir.right.cols:
+        return Err("tile-aot-layout-unsupported")
+    if ir.tile_rows != capability.tile_rows or ir.tile_cols != capability.tile_cols or
+       ir.inner_step != capability.inner_step:
+        return Err("tile-aot-schedule-unsupported")
+    val validation = processing_tile_gemm_validate(ir)
+    if not validation.valid:
+        return Err(validation.reason)
+    if ir.left.rows <= 0 or ir.right.cols <= 0 or ir.left.cols <= 0:
+        return Err("tile-aot-empty-gemm-unsupported")
+    if capability.exact_extents and (ir.left.rows != capability.max_rows or
+            ir.right.cols != capability.max_cols or ir.left.cols != capability.max_depth):
+        return Err("tile-aot-exact-extent-required")
+    if ir.left.rows > capability.max_rows or ir.right.cols > capability.max_cols or ir.left.cols > capability.max_depth:
+        return Err("tile-aot-extent-unsupported")
+    Ok(())
+
+# Legacy preflight retains its exact integral proof and admissible inputs.
+fn processing_tile_gemm_admit_required_aot_v1(
+    ir: ProcessingTileGemmIr, producer_identity: text, target_identity: text,
+    available: ProcessingTileAotCapabilityV1?
+) -> Result<ProcessingTileAotAdmissionV1, text>:
+    val capability = processing_tile_aot_admit_capability_v1(producer_identity, target_identity, available)?
+    if capability.prepared_executor:
+        return Err("tile-aot-prepared-executor-requires-signed-binding")
+    val proof = _tile_aot_integral_gemm_proof_v1(ir, capability, false)?
+    Ok(ProcessingTileAotAdmissionV1(producer_identity: capability.producer_identity,
+        target_identity: capability.target_identity, max_abs_partial_sum: proof.bound))
+
+struct _TileAotIntegralGemmProofV1:
+    bound: i64
+    operands: ProcessingTileAotPackedOperandsV1
+
+fn _tile_aot_integral_gemm_proof_v1(ir: ProcessingTileGemmIr,
+        capability: ProcessingTileAotCapabilityV1, pack: bool) -> Result<_TileAotIntegralGemmProofV1, text>:
+    _ = _tile_aot_validate_gemm_shape_v1(ir, capability)?
+    val left = match _tile_aot_integral_facts_v1(ir.left, capability.prepared_executor, pack):
+        case Ok(facts): facts
+        case Err(reason): return Err(reason)
+    val right = match _tile_aot_integral_facts_v1(ir.right, capability.prepared_executor, pack):
+        case Ok(facts): facts
+        case Err(reason): return Err(reason)
+    # A prepared provider can emit a lone +0 * negative term as -0.
+    # Whole-operand facts conservatively cover every contracted index pair.
+    if (left.has_zero and right.has_negative) or (right.has_zero and left.has_negative):
+        return Err("tile-aot-prepared-negative-zero-product-unsupported")
+    match processing_tile_aot_f32_bound_v1(left.maximum, right.maximum, ir.left.cols):
+        case Ok(bound):
+            Ok(_TileAotIntegralGemmProofV1(bound: bound,
+                operands: ProcessingTileAotPackedOperandsV1(left: left.words, right: right.words)))
+        case Err(reason): Err(reason)
+
+# Semantic checks only. The binder authenticates the ordered report before
+# publishing and adopts the same capability into the pinned invocation.
+fn processing_tile_aot_validate_gemm_request_v1(ir: ProcessingTileGemmIr,
+        producer_identity: text, target_identity: text, capability: ProcessingTileAotCapabilityV1) -> Result<(), text>:
+    if capability.numerics == ProcessingTileAotNumericsV1.OrderedF32Rne:
+        _ = _tile_aot_check_capability_v1(producer_identity, target_identity, Some(capability), true)?
+        return _tile_aot_validate_gemm_shape_v1(ir, capability)
+    _ = processing_tile_aot_admit_capability_v1(producer_identity, target_identity, Some(capability))?
+    _ = _tile_aot_integral_gemm_proof_v1(ir, capability, false)?
+    Ok(())
+
+fn processing_tile_aot_pack_gemm_request_v1(ir: ProcessingTileGemmIr, capability: ProcessingTileAotCapabilityV1
+                                            ) -> Result<ProcessingTileAotPackedOperandsV1, text>:
+    """Validate the observed signed-AOT operand bits and return the same dense words for upload."""
+    val fits = processing_tile_f16_pack_size_fits(ir.left.rows, ir.left.cols) and
+        processing_tile_f16_pack_size_fits(ir.right.rows, ir.right.cols)
+    if capability.numerics == ProcessingTileAotNumericsV1.OrderedF32Rne:
+        _ = processing_tile_aot_validate_gemm_request_v1(ir, capability.producer_identity,
+            capability.target_identity, capability)?
+        if not fits:
+            return Err("tile-gemm-packed-input-limit")
+        val left = processing_tile_pack_f16_view_words(ir.left)?
+        val right = processing_tile_pack_f16_view_words(ir.right)?
+        return Ok(ProcessingTileAotPackedOperandsV1(left: left, right: right))
+    _ = processing_tile_aot_admit_capability_v1(capability.producer_identity, capability.target_identity, Some(capability))?
+    # Retain the original numerical refusal order for an oversized request,
+    # without allocating packing storage outside the checked compact envelope.
+    val proof = _tile_aot_integral_gemm_proof_v1(ir, capability, fits)?
+    if not fits:
+        return Err("tile-gemm-packed-input-limit")
+    Ok(proof.operands)
+
+export ProcessingTileAotOperationV1, ProcessingTileAotLayoutV1, ProcessingTileAotNumericsV1
+export ProcessingTileAotZeroV1, ProcessingTileAotCapabilityV1, ProcessingTileAotAdmissionV1
+export processing_tile_aot_f32_bound_v1, processing_tile_gemm_admit_required_aot_v1
+export processing_tile_aot_admit_capability_v1
+export processing_tile_aot_ordered_report_digest_v1, processing_tile_aot_validate_signed_capability_v1
+export processing_tile_aot_validate_gemm_request_v1
+export ProcessingTileAotPackedOperandsV1, processing_tile_aot_pack_gemm_request_v1

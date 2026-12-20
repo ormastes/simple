@@ -1,0 +1,263 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# Parameter bound to a local: entry copy, bound local and caller literal (seed #14205 / #14228 twin)
+
+Pure-Simple MIR twin of the seed's `struct_bind_local_release.rs` (9 tests) and the
+`BIND_SOURCE` cases of `struct_param_copy_exit_free.rs`.
+
+A by-value, non-`mut` struct parameter bound to a local of its own type
+(`val x = m` / `var x = m`) is deep-copied by the binding, so:
+
+* the entry copy of `m` is dead after the binding and freed on exit (#14205);
+* `x` is a private block and joins the literal-local release (freed at list
+  fall-through and before every later `return`, inner blocks too when every other
+  mention is a scalar field chain or a lend) (#14228 A);
+* a parameter whose only bare mention is such a binding is "bound-then-dead": a
+  caller's literal local lent to it is freed after the call (#14228 B).
+
+Negatives: `x` returned, pushed, aliased, reassigned or captured is kept; a `mut`
+parameter is never bound-then-dead; a callee that also stores `m` gets no lend.
+
+Counts are `rt_free` calls in the named MIR function. Opt-in: `free_param_struct_copies`
++ `free_returned_structs` (AOT LLVM lane). MIR level only: not a native-build result.
+See doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val BIND_SOURCE = """struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+var STASH: [Memo] = []
+var STASH_INNER: [Inner] = []
+
+fn helper(x: i64) -> i64:
+    x + 1
+
+fn relay(x: Memo) -> Memo:
+    x
+
+fn bind_var(m: Memo) -> i64:
+    var x = m
+    x.length = x.length + 1
+    x.length
+
+fn bind_val_inner_read(m: Memo) -> i64:
+    val x = m
+    x.inner.v + x.length
+
+fn bind_inner_out(m: Memo) -> i64:
+    val x = m
+    STASH_INNER.push(x.inner)
+    x.length
+
+fn bind_lend(m: Memo) -> i64:
+    val x = m
+    relay(x)
+    x.length
+
+fn bind_two(m: Memo) -> i64:
+    val a = m
+    val b = m
+    a.length + b.length
+
+fn bind_early(m: Memo, n: i64) -> i64:
+    val x = m
+    if n < 0:
+        return 0
+    x.length
+
+fn bind_stores_m(m: Memo) -> i64:
+    val x = m
+    STASH.push(m)
+    x.length
+
+fn bind_returned(m: Memo) -> Memo:
+    var x = m
+    x.length = 9
+    x
+
+fn bind_pushed(m: Memo) -> i64:
+    val x = m
+    STASH.push(x)
+    x.length
+
+fn bind_captured(m: Memo) -> i64:
+    val x = m
+    val f = \: x.length
+    f()
+
+fn bind_aliased(m: Memo) -> i64:
+    val x = m
+    val y = x
+    y.length
+
+fn bind_reassigned(m: Memo) -> i64:
+    var x = m
+    x = m
+    x.length
+
+fn bind_mut_param(mut m: Memo) -> i64:
+    var x = m
+    x.length = 1
+    m.length
+
+fn bound_callee(m: Memo) -> i64:
+    var x = m
+    x.length = x.length + 1
+    x.length
+
+fn bound_pushes_copy(m: Memo) -> i64:
+    val x = m
+    STASH.push(x)
+    x.length
+
+fn bound_stores_m(m: Memo) -> i64:
+    val x = m
+    STASH.push(m)
+    x.length
+
+fn bound_mut(mut m: Memo) -> i64:
+    var x = m
+    x.length = 1
+    x.length
+
+fn call_bound(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val p = Memo(content: "m", length: i, inner: Inner(v: i))
+        acc = acc + bound_callee(p)
+        i = i + 1
+    acc
+
+fn call_pushes_copy(n: i64) -> i64:
+    val p = Memo(content: "m", length: n, inner: Inner(v: n))
+    bound_pushes_copy(p)
+
+fn call_stores_m(n: i64) -> i64:
+    val p = Memo(content: "m", length: n, inner: Inner(v: n))
+    bound_stores_m(p)
+
+fn call_mut(n: i64) -> i64:
+    val p = Memo(content: "m", length: n, inner: Inner(v: n))
+    bound_mut(p)
+"""
+
+fn bind_mir_with(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = enabled
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _BIND_MIR: MirModule? = nil
+
+fn bind_mir() -> MirModule:
+    if not _BIND_MIR.?:
+        _BIND_MIR = Some(bind_mir_with(BIND_SOURCE, true))
+    _BIND_MIR.unwrap()
+
+fn rt_free_calls_in(mir: MirModule, mir_function_name: text) -> i64:
+    """Calls to rt_free in the named function; -1 when missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "parameter bound to a local (A: bound copy freed)":
+    it "frees the entry copy and the bound copy with their inner blocks":
+        val mir = bind_mir()
+        # entry copy (outer + inner) + `x` (outer + inner)
+        expect(rt_free_calls_in(mir, "bind_var")).to_equal(4)
+        expect(rt_free_calls_in(mir, "bind_val_inner_read")).to_equal(4)
+        # `a` and `b` as well
+        expect(rt_free_calls_in(mir, "bind_two")).to_equal(6)
+
+    it "frees the bound copy outer-only when its inner block is handed out":
+        # entry copy 2 + `x` outer only 1
+        expect(rt_free_calls_in(bind_mir(), "bind_inner_out")).to_equal(3)
+
+    it "frees a bound copy lent to a copying parameter":
+        # dropped relay result 2 + `x` 2 + entry copy 2
+        expect(rt_free_calls_in(bind_mir(), "bind_lend")).to_equal(6)
+
+    it "frees the bound copy on every exit":
+        # `return 0` edge (x 2 + entry 2) + fall-through (x 2 + entry 2)
+        expect(rt_free_calls_in(bind_mir(), "bind_early")).to_equal(8)
+
+    it "frees the bound copy when the parameter itself is stored":
+        # `m` is stored (entry copy kept); `x` is a separate block
+        expect(rt_free_calls_in(bind_mir(), "bind_stores_m")).to_equal(2)
+
+    it "keeps a bound copy that is returned, pushed or aliased (only the entry copy is freed)":
+        val mir = bind_mir()
+        for name in ["bind_returned", "bind_pushed", "bind_aliased"]:
+            expect(rt_free_calls_in(mir, name)).to_equal(2)
+
+    it "keeps everything for a reassigned binding":
+        # `x = m` is a second bare mention of `m` and a reassignment of `x`
+        expect(rt_free_calls_in(bind_mir(), "bind_reassigned")).to_equal(0)
+
+    it "keeps everything when a lambda is in the frame":
+        expect(rt_free_calls_in(bind_mir(), "bind_captured")).to_equal(0)
+
+    it "keeps the copy of a mut parameter":
+        expect(rt_free_calls_in(bind_mir(), "bind_mut_param")).to_equal(0)
+
+    it "emits no free when the lowering is not opted in":
+        val off = bind_mir_with(BIND_SOURCE, false)
+        expect(rt_free_calls_in(off, "bind_var")).to_equal(0)
+        expect(rt_free_calls_in(off, "call_bound")).to_equal(0)
+
+describe "parameter bound to a local (B: literal lent to a bound-then-dead parameter)":
+    it "frees a literal passed to a callee that only binds it":
+        val mir = bind_mir()
+        # `p` outer + inner
+        expect(rt_free_calls_in(mir, "call_bound")).to_equal(2)
+        # `x` is a pushed copy: the incoming block is still never kept
+        expect(rt_free_calls_in(mir, "call_pushes_copy")).to_equal(2)
+
+    it "keeps the literal when the callee may keep the incoming block":
+        val mir = bind_mir()
+        for name in ["call_stores_m", "call_mut"]:
+            expect(rt_free_calls_in(mir, name)).to_equal(0)

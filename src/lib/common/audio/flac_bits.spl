@@ -1,0 +1,513 @@
+# FLAC Bitstream, Checksum, Residual & LPC Math Helpers (RFC 9639) — Pure Simple
+#
+# Low-level primitives split from `flac.spl`:
+# - Normative CRC-8 (poly 0x07) & CRC-16 (poly 0x8005)
+# - MSB-first bit writer & bit reader
+# - Zigzag signed mapping & UTF-8 coded frame/sample numbers
+# - Fixed predictors (orders 0..4), Rice / Rice2 residual coding
+# - Autocorrelation + Levinson-Durbin LPC coefficient estimation & quantization
+
+# ============================================================================
+# Normative CRC-8 (poly 0x07) & CRC-16 (poly 0x8005)
+# ============================================================================
+
+pub fn flac_crc8(data: [u8], start: i64, end_excl: i64) -> u8:
+    """RFC 9639 §9.1.8: CRC-8 polynomial x^8 + x^2 + x^1 + 1 (0x07)."""
+    var crc: i64 = 0
+    var i = start
+    while i < end_excl:
+        crc = crc ^ (data[i] as i64)
+        var b: i64 = 0
+        while b < 8:
+            if (crc & 0x80) != 0:
+                crc = ((crc << 1) ^ 0x07) & 0xFF
+            else:
+                crc = (crc << 1) & 0xFF
+            b = b + 1
+        i = i + 1
+    crc as u8
+
+pub fn flac_crc16(data: [u8], start: i64, end_excl: i64) -> u16:
+    """RFC 9639 §9.3: CRC-16 polynomial x^16 + x^15 + x^2 + 1 (0x8005)."""
+    var crc: i64 = 0
+    var i = start
+    while i < end_excl:
+        crc = crc ^ ((data[i] as i64) << 8)
+        var b: i64 = 0
+        while b < 8:
+            if (crc & 0x8000) != 0:
+                crc = ((crc << 1) ^ 0x8005) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+            b = b + 1
+        i = i + 1
+    crc as u16
+
+# ============================================================================
+# MSB-First Bit Writer / Reader
+# ============================================================================
+
+pub class FlacBitWriter:
+    buf: [u8]
+    acc: i64
+    nbits: i64
+
+impl FlacBitWriter:
+    pub static fn new() -> FlacBitWriter:
+        FlacBitWriter(buf: [], acc: 0, nbits: 0)
+
+    pub me write_bits(value: i64, count: i64):
+        var i = count - 1
+        while i >= 0:
+            val bit = (value >> i) & 1
+            self.acc = (self.acc << 1) | bit
+            self.nbits = self.nbits + 1
+            if self.nbits == 8:
+                self.buf.push((self.acc & 0xFF) as u8)
+                self.acc = 0
+                self.nbits = 0
+            i = i - 1
+
+    pub me write_signed(value: i64, count: i64):
+        val mask = (1 << count) - 1
+        self.write_bits(value & mask, count)
+
+    pub me write_unary(zeros: i64):
+        var z: i64 = 0
+        while z < zeros:
+            self.write_bits(0, 1)
+            z = z + 1
+        self.write_bits(1, 1)
+
+    pub me align_zero():
+        if self.nbits > 0:
+            val pad = 8 - self.nbits
+            self.write_bits(0, pad)
+
+    pub me write_bytes(bytes: [u8]):
+        self.align_zero()
+        var i: i64 = 0
+        while i < bytes.len():
+            self.buf.push(bytes[i])
+            i = i + 1
+
+pub class FlacBitReader:
+    data: [u8]
+    byte_pos: i64
+    bit_pos: i64     # 0..7 within current byte (0 = MSB)
+
+impl FlacBitReader:
+    pub static fn new(data: [u8], start_byte: i64) -> FlacBitReader:
+        FlacBitReader(data: data, byte_pos: start_byte, bit_pos: 0)
+
+    pub fn remaining_bits() -> i64:
+        val rem_bytes = self.data.len() - self.byte_pos
+        if rem_bytes <= 0:
+            return 0
+        rem_bytes * 8 - self.bit_pos
+
+    pub me read_bits(count: i64) -> Result<i64, text>:
+        if count == 0:
+            return Ok(0)
+        if count < 0 or count > 56 or self.remaining_bits() < count:
+            return Err("flac: unexpected EOF reading {count} bits")
+        var out: i64 = 0
+        var i: i64 = 0
+        while i < count:
+            val b = self.data[self.byte_pos] as i64
+            val bit = (b >> (7 - self.bit_pos)) & 1
+            out = (out << 1) | bit
+            self.bit_pos = self.bit_pos + 1
+            if self.bit_pos == 8:
+                self.bit_pos = 0
+                self.byte_pos = self.byte_pos + 1
+            i = i + 1
+        Ok(out)
+
+    pub me read_signed(count: i64) -> Result<i64, text>:
+        val u_r = self.read_bits(count)
+        if val Err(e) = u_r:
+            return Err(e)
+        var v = u_r.unwrap()
+        val sign_bit = 1 << (count - 1)
+        if (v & sign_bit) != 0:
+            v = v - (1 << count)
+        Ok(v)
+
+    pub me read_unary() -> Result<i64, text>:
+        var count: i64 = 0
+        while true:
+            if self.remaining_bits() <= 0:
+                return Err("flac: unexpected EOF in unary code")
+            val b = self.data[self.byte_pos] as i64
+            val bit = (b >> (7 - self.bit_pos)) & 1
+            self.bit_pos = self.bit_pos + 1
+            if self.bit_pos == 8:
+                self.bit_pos = 0
+                self.byte_pos = self.byte_pos + 1
+            if bit == 1:
+                return Ok(count)
+            count = count + 1
+            if count > 1048576:
+                return Err("flac: runaway unary code")
+        Ok(0)
+
+    pub me align_byte():
+        if self.bit_pos > 0:
+            self.bit_pos = 0
+            self.byte_pos = self.byte_pos + 1
+
+# ============================================================================
+# Zigzag & UTF-8 Coded Numbers
+# ============================================================================
+
+pub fn flac_zigzag_encode(v: i64) -> i64:
+    if v >= 0: v << 1 else: ((-v) << 1) - 1
+
+pub fn flac_zigzag_decode(u: i64) -> i64:
+    if (u & 1) == 0: u >> 1 else: -((u >> 1) + 1)
+
+pub fn flac_encode_utf8_num(v: i64) -> [u8]:
+    if v < 0x80:
+        return [v as u8]
+    if v < 0x800:
+        return [(0xC0 | (v >> 6)) as u8, (0x80 | (v & 0x3F)) as u8]
+    if v < 0x10000:
+        return [
+            (0xE0 | (v >> 12)) as u8,
+            (0x80 | ((v >> 6) & 0x3F)) as u8,
+            (0x80 | (v & 0x3F)) as u8
+        ]
+    [
+        (0xF0 | (v >> 18)) as u8,
+        (0x80 | ((v >> 12) & 0x3F)) as u8,
+        (0x80 | ((v >> 6) & 0x3F)) as u8,
+        (0x80 | (v & 0x3F)) as u8
+    ]
+
+pub fn flac_read_utf8_num(reader: FlacBitReader) -> Result<i64, text>:
+    val b0_r = reader.read_bits(8)
+    if val Err(e) = b0_r:
+        return Err(e)
+    val b0 = b0_r.unwrap()
+    if (b0 & 0x80) == 0:
+        return Ok(b0)
+    var extra: i64 = 0
+    var value: i64 = 0
+    if (b0 & 0xE0) == 0xC0:
+        extra = 1
+        value = b0 & 0x1F
+    elif (b0 & 0xF0) == 0xE0:
+        extra = 2
+        value = b0 & 0x0F
+    elif (b0 & 0xF8) == 0xF0:
+        extra = 3
+        value = b0 & 0x07
+    elif (b0 & 0xFC) == 0xF8:
+        extra = 4
+        value = b0 & 0x03
+    elif (b0 & 0xFE) == 0xFC:
+        extra = 5
+        value = b0 & 0x01
+    else:
+        return Err("flac: invalid UTF-8 frame number lead byte")
+    var i: i64 = 0
+    while i < extra:
+        val bx_r = reader.read_bits(8)
+        if val Err(e) = bx_r:
+            return Err(e)
+        val bx = bx_r.unwrap()
+        if (bx & 0xC0) != 0x80:
+            return Err("flac: invalid UTF-8 continuation byte")
+        value = (value << 6) | (bx & 0x3F)
+        i = i + 1
+    Ok(value)
+
+# ============================================================================
+# Fixed Predictors, Rice Residuals & Header Code Decoders
+# ============================================================================
+
+pub fn flac_fixed_predict(samples: [i64], idx: i64, order: i64) -> i64:
+    if order == 0:
+        return 0
+    if order == 1:
+        return samples[idx - 1]
+    if order == 2:
+        return 2 * samples[idx - 1] - samples[idx - 2]
+    if order == 3:
+        return 3 * samples[idx - 1] - 3 * samples[idx - 2] + samples[idx - 3]
+    4 * samples[idx - 1] - 6 * samples[idx - 2] + 4 * samples[idx - 3] - samples[idx - 4]
+
+pub fn flac_is_constant_channel(ch_samples: [i64]) -> bool:
+    if ch_samples.len() == 0:
+        return true
+    val first = ch_samples[0]
+    var i: i64 = 1
+    while i < ch_samples.len():
+        if ch_samples[i] != first:
+            return false
+        i = i + 1
+    true
+
+pub fn flac_choose_best_fixed_order(ch_samples: [i64]) -> (i64, [i64]):
+    val n = ch_samples.len()
+    val max_order = if n < 4: n else: 4
+    var best_order: i64 = 0
+    var best_sum: i64 = -1
+    var best_res: [i64] = []
+    var order: i64 = 0
+    while order <= max_order:
+        var res: [i64] = []
+        var abs_sum: i64 = 0
+        var i = order
+        while i < n:
+            val pred = flac_fixed_predict(ch_samples, i, order)
+            val r = ch_samples[i] - pred
+            res.push(r)
+            abs_sum = abs_sum + (if r < 0: -r else: r)
+            i = i + 1
+        if best_sum < 0 or abs_sum < best_sum:
+            best_sum = abs_sum
+            best_order = order
+            best_res = res
+        order = order + 1
+    (best_order, best_res)
+
+pub fn flac_estimate_rice_bits(residuals: [i64], k: i64) -> i64:
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < residuals.len():
+        val u = flac_zigzag_encode(residuals[i])
+        val q = u >> k
+        total = total + q + 1 + k
+        i = i + 1
+    total
+
+pub fn flac_choose_best_rice_k(residuals: [i64]) -> (i64, i64):
+    var best_k: i64 = 0
+    var best_bits: i64 = flac_estimate_rice_bits(residuals, 0)
+    var k: i64 = 1
+    while k <= 30:
+        val bits = flac_estimate_rice_bits(residuals, k)
+        if bits < best_bits:
+            best_bits = bits
+            best_k = k
+        k = k + 1
+    (best_k, best_bits)
+
+pub fn flac_write_residuals(bw: FlacBitWriter, residuals: [i64], best_k: i64):
+    val use_rice2 = best_k >= 15
+    if use_rice2:
+        bw.write_bits(1, 2)       # RICE2
+        bw.write_bits(0, 4)       # partition order 0
+        bw.write_bits(best_k, 5)
+    else:
+        bw.write_bits(0, 2)       # RICE
+        bw.write_bits(0, 4)       # partition order 0
+        bw.write_bits(best_k, 4)
+
+    val rem_mask = (1 << best_k) - 1
+    var r: i64 = 0
+    while r < residuals.len():
+        val u = flac_zigzag_encode(residuals[r])
+        val q = u >> best_k
+        val rem = u & rem_mask
+        bw.write_unary(q)
+        if best_k > 0:
+            bw.write_bits(rem, best_k)
+        r = r + 1
+
+pub fn flac_decode_residuals(
+    br: FlacBitReader,
+    block_size: i64,
+    pred_order: i64
+) -> Result<[i64], text>:
+    val method_r = br.read_bits(2)
+    if val Err(e) = method_r:
+        return Err(e)
+    val method = method_r.unwrap()
+    if method != 0 and method != 1:
+        return Err("flac: reserved residual coding method {method}")
+    val param_bits = if method == 0: 4 else: 5
+    val escape_val = if method == 0: 15 else: 31
+
+    val porder_r = br.read_bits(4)
+    if val Err(e) = porder_r:
+        return Err(e)
+    val porder = porder_r.unwrap()
+    val num_parts = 1 << porder
+    if block_size % num_parts != 0:
+        return Err("flac: block_size {block_size} not divisible by {num_parts} partitions")
+    val part_base = block_size / num_parts
+    if part_base < pred_order:
+        return Err("flac: partition size {part_base} < predictor order {pred_order}")
+
+    var residuals: [i64] = []
+    var p: i64 = 0
+    while p < num_parts:
+        val count = if p == 0: part_base - pred_order else: part_base
+        val k_r = br.read_bits(param_bits)
+        if val Err(e) = k_r:
+            return Err(e)
+        val k = k_r.unwrap()
+        if k == escape_val:
+            val raw_bits_r = br.read_bits(5)
+            if val Err(e) = raw_bits_r:
+                return Err(e)
+            val raw_bits = raw_bits_r.unwrap()
+            var i: i64 = 0
+            while i < count:
+                if raw_bits == 0:
+                    residuals.push(0)
+                else:
+                    val rv_r = br.read_signed(raw_bits)
+                    if val Err(e) = rv_r:
+                        return Err(e)
+                    residuals.push(rv_r.unwrap())
+                i = i + 1
+        else:
+            var i: i64 = 0
+            while i < count:
+                val q_r = br.read_unary()
+                if val Err(e) = q_r:
+                    return Err(e)
+                val rem_r = br.read_bits(k)
+                if val Err(e) = rem_r:
+                    return Err(e)
+                val u = (q_r.unwrap() << k) | rem_r.unwrap()
+                residuals.push(flac_zigzag_decode(u))
+                i = i + 1
+        p = p + 1
+
+    Ok(residuals)
+
+pub fn flac_decode_block_size_code(code: i64, br: FlacBitReader) -> Result<i64, text>:
+    if code == 1: return Ok(192)
+    if code >= 2 and code <= 5: return Ok(576 << (code - 2))
+    if code >= 8 and code <= 15: return Ok(256 << (code - 8))
+    if code == 6:
+        val v_r = br.read_bits(8)
+        if val Err(e) = v_r: return Err(e)
+        return Ok(v_r.unwrap() + 1)
+    if code == 7:
+        val v_r = br.read_bits(16)
+        if val Err(e) = v_r: return Err(e)
+        return Ok(v_r.unwrap() + 1)
+    Err("flac: reserved block size code {code}")
+
+pub fn flac_decode_sample_rate_code(code: i64, stream_sr: i64, br: FlacBitReader) -> Result<i64, text>:
+    if code == 0: return Ok(stream_sr)
+    if code == 1: return Ok(88200)
+    if code == 2: return Ok(176400)
+    if code == 3: return Ok(192000)
+    if code == 4: return Ok(8000)
+    if code == 5: return Ok(16000)
+    if code == 6: return Ok(22050)
+    if code == 7: return Ok(24000)
+    if code == 8: return Ok(32000)
+    if code == 9: return Ok(44100)
+    if code == 10: return Ok(48000)
+    if code == 11: return Ok(96000)
+    if code == 12:
+        val v_r = br.read_bits(8)
+        if val Err(e) = v_r: return Err(e)
+        return Ok(v_r.unwrap() * 1000)
+    if code == 13:
+        val v_r = br.read_bits(16)
+        if val Err(e) = v_r: return Err(e)
+        return Ok(v_r.unwrap())
+    if code == 14:
+        val v_r = br.read_bits(16)
+        if val Err(e) = v_r: return Err(e)
+        return Ok(v_r.unwrap() * 10)
+    Err("flac: invalid sample rate code 15")
+
+# ============================================================================
+# LPC Autocorrelation + Levinson-Durbin + Quantization (RFC 9639 §9.2.6)
+# ============================================================================
+
+pub fn flac_compute_lpc_coeffs(samples: [i64], order: i64, precision: i64) -> ([i64], i64):
+    """Compute quantized integer LPC coefficients and right-shift via autocorrelation + Levinson-Durbin."""
+    if order <= 0 or order > 32 or samples.len() <= order:
+        return ([], 0)
+    var prec = precision
+    if prec < 2:
+        prec = 2
+    if prec > 15:
+        prec = 15
+
+    val n = samples.len()
+    # Autocorrelation lags 0..order with small diagonal loading for Toeplitz stability
+    var r: [f64] = [0.0; order + 1]
+    var lag: i64 = 0
+    while lag <= order:
+        var sum = 0.0
+        var i = lag
+        while i < n:
+            sum = sum + (samples[i] as f64) * (samples[i - lag] as f64)
+            i = i + 1
+        r[lag] = sum
+        lag = lag + 1
+
+    if r[0] <= 1e-12:
+        return ([0; order], 0)
+    r[0] = r[0] * 1.0001 + 1e-9
+
+    # Levinson-Durbin recursion
+    var a: [f64] = [0.0; order]
+    var err = r[0]
+    var m: i64 = 0
+    while m < order:
+        var acc = r[m + 1]
+        var j: i64 = 0
+        while j < m:
+            acc = acc - a[j] * r[m - j]
+            j = j + 1
+        if err <= 1e-12:
+            break
+        var k = acc / err
+        if k > 0.9999:
+            k = 0.9999
+        if k < -0.9999:
+            k = -0.9999
+        var a_next: [f64] = [0.0; order]
+        a_next[m] = k
+        j = 0
+        while j < m:
+            a_next[j] = a[j] - k * a[m - 1 - j]
+            j = j + 1
+        a = a_next
+        err = err * (1.0 - k * k)
+        m = m + 1
+
+    # Find largest shift in 0..15 fitting quantized coefficients inside signed `prec`-bit range
+    var max_abs = 0.0
+    var idx: i64 = 0
+    while idx < order:
+        val av = if a[idx] < 0.0: -a[idx] else: a[idx]
+        if av > max_abs:
+            max_abs = av
+        idx = idx + 1
+    if max_abs <= 1e-12:
+        return ([0; order], 0)
+
+    val max_q = (1 << (prec - 1)) - 1
+    val min_q = -(1 << (prec - 1))
+    var shift: i64 = 15
+    while shift > 0 and max_abs * ((1 << shift) as f64) > (max_q as f64):
+        shift = shift - 1
+
+    val scale = (1 << shift) as f64
+    var q_coeffs: [i64] = [0; order]
+    idx = 0
+    while idx < order:
+        val scaled = a[idx] * scale
+        var q = if scaled >= 0.0: (scaled + 0.5) as i64 else: -((-scaled + 0.5) as i64)
+        if q > max_q:
+            q = max_q
+        if q < min_q:
+            q = min_q
+        q_coeffs[idx] = q
+        idx = idx + 1
+
+    (q_coeffs, shift)

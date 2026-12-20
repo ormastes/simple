@@ -1,0 +1,80 @@
+#!/bin/sh
+# Host controls for the guest script and preboot evidence. No VM is launched.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+orch=$root/scripts/check/check-linux-orchestrator-host-qemu.shs
+wm=$root/scripts/check/check-simpleos-riscv64-wm-render-smoke-opensbi.shs
+sed -n '/^classify_spec_log() {$/,/^}$/p' "$orch" >classify
+sed -n '/^check_nonce_inventory() {$/,/^}$/p' "$wm" >nonce
+. ./classify
+. ./nonce
+# Replace only the guest's unit configuration directory and stub its commands.
+sed -n '/^guest_unit_spec_script() {$/,/^GUEST$/p' "$orch" |
+    sed '1,2d;$d;s|^D=/etc/systemd/system/|D=./|' >guest
+grep -q '^sample_unit_pids()' guest
+install() { mkdir -p simple-orchestrator-host.service.d; }
+sleep() { :; }
+systemctl() {
+    case "$1" in
+        start) echo 'SPEC FILE VERDICT: passed=1 failed=0' >"$LOG" ;;
+        is-active) if [ -e sampled ]; then return 1; fi; touch sampled ;;
+        show) case "$3" in
+            ControlGroup) [ "$mode" = empty ] || echo "/system.slice/$UNIT" ;;
+            ExecMainPID) echo 42 ;;
+            *) echo 0 ;;
+        esac ;;
+    esac
+}
+find() {
+    [ "$1" = "/sys/fs/cgroup/system.slice/$UNIT" ] || exit 99
+    case "$mode" in
+        partial) echo 42; return 1 ;;
+        other) echo 43 ;;
+        children) printf '42\n43\n' ;;
+        *) echo 42 ;;
+    esac
+}
+cases=0
+for mode in main children other partial empty; do
+    rm -f sampled log
+    (set -- spec log 30; . ./guest)
+    case "$mode" in main|children) expected=PASS ;; *) expected=ERROR ;; esac
+    [ "$(classify_spec_log 1 <log)" = "$expected" ] || { cat log >&2; exit 1; }
+    cases=$((cases+1))
+done
+printf 'SPEC FILE VERDICT: passed=1 failed=0\nrc=0\n' >log
+[ "$(classify_spec_log 1 <log)" = ERROR ]
+[ "$(classify_spec_log 0 <log)" = PASS ]
+cases=$((cases+2))
+# Only the final launcher status can qualify a successful unit run.
+printf 'SPEC FILE VERDICT: passed=1 failed=0\nrc=0\n# unit-route: MAINPID-ONLY: 42\n' >conflict
+for final in rc=1 truncated rc=0; do
+    { cat conflict; echo "$final"; } >log
+    expected=ERROR
+    [ "$final" != rc=0 ] || expected=PASS
+    [ "$(classify_spec_log 1 <log)" = "$expected" ]
+    cases=$((cases+1))
+done
+unset -f find
+nothing() { echo "$*" >&2; exit 2; }
+WORK=$work/run
+NONCE=abcdef12
+mkdir "$WORK"
+check_nonce() {
+    rc=0
+    (check_nonce_inventory) 2>result || rc=$?
+    [ "$rc" -eq "$1" ] && grep -Fq "$2" result || { cat result >&2; exit 1; }
+    cases=$((cases+1))
+}
+check_nonce 0 '0 pre-boot files'
+echo clean >"$WORK/old file"
+check_nonce 0 '1 pre-boot files'
+printf '\000%s' "$NONCE" >"$WORK/binary"
+check_nonce 2 'already carries'
+rm "$WORK/binary"
+find() { command find "$@"; return 1; }
+check_nonce 2 'incomplete pre-boot'
+echo "PASS — $cases guest evidence controls"

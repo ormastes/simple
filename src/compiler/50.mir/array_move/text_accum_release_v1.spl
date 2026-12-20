@@ -1,0 +1,876 @@
+# Release the replaced value of a uniquely owned text accumulator (TODO 510).
+#
+# Bug: doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-04.md.
+# In native code `out = out + piece` lowers to
+#
+#     c1 = rt_strcat_tagged(out, piece)   # fresh allocation
+#     ...                                 # optional chain steps / temp frees
+#     out = Copy c_k
+#
+# and nothing freed the value `out` held before, so a loop of n appends kept
+# every prefix alive: O(n^2) bytes. A general drop-on-reassign is unsound
+# (text values are Copy words; `val a = out` aliases), so this pass proves,
+# per function and on the finished MIR, that a local L is the ONLY holder of
+# each value it ever holds, and only then emits `rt_string_free(L)` directly
+# before each copy-back `L = Copy/Move(c_k)` that re-reads L in its block:
+#
+#   1. L is a LocalKind.Var local typed Opaque("str") (params, the return
+#      slot and temps never qualify: a param's value belongs to the caller).
+#   2. Every write of L is `L = Copy/Move(t)` or `Const(L, Str)`, where t is
+#      defined earlier in the SAME block (a hoisted def could be stored twice),
+#      defined exactly once, by `rt_strcat_tagged` (always a fresh
+#      allocation) or by a `Const` text literal, and t has no other use.
+#      A literal is refused by rt_string_free (interned/shared, raw pointer or
+#      unregistered), so freeing it is a no-op, never a corruption.
+#   3. A read of L that is not an argument of an allowlisted runtime call
+#      that copies or only inspects the bytes (TAR_BORROWING_CALLS) is an
+#      ESCAPE: a Copy/Move into another local, a call argument, a store, a
+#      capture, a cast, a `Ret`, a conversion that may return its argument
+#      unchanged (rt_interp_cstr, rt_to_string). L is disqualified when any
+#      release site can run after an escape (same block later, or any block
+#      reachable from it, back edges included). So `print(out)` inside the
+#      loop disables it, while `sha256(out)` / `return out` after the loop
+#      do not: the escaped value is never freed by this pass.
+#   4. An instruction or terminator kind this pass does not model may mention
+#      any local: the function is left unchanged (fail closed).
+#   5. The site re-reads L in an allowlisted call earlier in the same block,
+#      so L is initialised on every path that reaches the free.
+#
+# With 2 and 3, every value a release frees was created for L alone and was
+# only read in place since, so it has no other holder: freeing it cannot
+# dangle, and since each fresh value enters L once and leaves it at the next
+# release, nothing is freed twice. Handles loop accumulation, `+=`,
+# conditional appends, several sites, and interpolation accumulators.
+# Not handled (left leaking, never miscompiled): parameter accumulators,
+# fields, module globals, accumulators seeded from a call/param, and any
+# accumulator that is printed, pushed, passed or aliased where a later append
+# can still run.
+# StringBuilderOpt (60.mir_opt, opt-in) recognises the release as part of the
+# chain it rewrites and drops it there.
+
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirFunction, MirBlock}
+use compiler.mir.mir_types.{MirLocal}
+use compiler.common.diagnostics.span.{Span}
+
+val TAR_CONCAT_FN: text = "rt_strcat_tagged"
+val TAR_FREE_FN: text = "rt_string_free"
+# Runtime calls that read a text argument's bytes and never return or retain
+# it: rt_strcat_tagged copies both operands into a fresh string; the others
+# return a scalar.
+val TAR_BORROWING_CALLS: [text] = ["rt_strcat_tagged", "rt_string_char_count", "rt_string_len", "rt_text_eq_any"]
+
+fn tar_callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn tar_operand_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn tar_opt_dest(dest: LocalId?) -> i64:
+    if val d = dest:
+        return d.id
+    -1
+
+fn tar_const_is_str(value: MirConstValue) -> bool:
+    match value:
+        case Str(_): true
+        case _: false
+
+struct TarInstShape:
+    """`modelled` false = unknown kind (fail closed). `borrowing` = the reads
+    are arguments of a TAR_BORROWING_CALLS call. `concat` = rt_strcat_tagged."""
+    modelled: bool
+    def_id: i64
+    reads: [i64]
+    borrowing: bool
+    concat: bool
+    str_const: bool
+    copy_src: i64
+
+fn tar_shape(def_id: i64, reads: [i64]) -> TarInstShape:
+    TarInstShape(modelled: true, def_id: def_id, reads: reads, borrowing: false, concat: false, str_const: false, copy_src: -1)
+
+fn tar_ops(ops: [MirOperand]) -> [i64]:
+    var out: [i64] = []
+    for op in ops:
+        val id = tar_operand_local(op)
+        if id >= 0:
+            out.push(id)
+    out
+
+fn tar_inst_shape(inst: MirInst) -> TarInstShape:
+    match inst.kind:
+        case Const(dest, value, _):
+            var s = tar_shape(dest.id, [])
+            s.str_const = tar_const_is_str(value)
+            s
+        case Copy(dest, src):
+            var s = tar_shape(dest.id, [src.id])
+            s.copy_src = src.id
+            s
+        case Move(dest, src):
+            var s = tar_shape(dest.id, [src.id])
+            s.copy_src = src.id
+            s
+        case BinOp(dest, _, l, r): tar_shape(dest.id, tar_ops([l, r]))
+        case CheckedBinOp(dest, _, l, r): tar_shape(dest.id, tar_ops([l, r]))
+        case UnaryOp(dest, _, o): tar_shape(dest.id, tar_ops([o]))
+        case Cast(dest, o, _): tar_shape(dest.id, tar_ops([o]))
+        case Bitcast(dest, o, _): tar_shape(dest.id, tar_ops([o]))
+        case Alloc(dest, _): tar_shape(dest.id, [])
+        case Load(dest, p): tar_shape(dest.id, tar_ops([p]))
+        case Store(p, v): tar_shape(-1, tar_ops([p, v]))
+        case GetField(dest, b, _): tar_shape(dest.id, tar_ops([b]))
+        case SetField(b, _, v): tar_shape(-1, tar_ops([b, v]))
+        case Aggregate(dest, _, ops): tar_shape(dest.id, tar_ops(ops))
+        case GetElementPtr(dest, b, idx):
+            var all: [MirOperand] = [b]
+            for x in idx:
+                all.push(x)
+            tar_shape(dest.id, tar_ops(all))
+        case Intrinsic(dest, _, args): tar_shape(tar_opt_dest(dest), tar_ops(args))
+        case CallIndirect(dest, p, args, _):
+            var all: [MirOperand] = [p]
+            for x in args:
+                all.push(x)
+            tar_shape(tar_opt_dest(dest), tar_ops(all))
+        case Call(dest, func, args):
+            var all: [MirOperand] = [func]
+            for x in args:
+                all.push(x)
+            var s = tar_shape(tar_opt_dest(dest), tar_ops(all))
+            # Only the runtime's own entry points: a user fn of the same name
+            # could retain its argument.
+            var name = ""
+            if func.call_origin == MirCallOrigin.Runtime:
+                name = tar_callee_name(func)
+            s.borrowing = tar_operand_local(func) < 0 and TAR_BORROWING_CALLS.contains(name)
+            s.concat = name == TAR_CONCAT_FN
+            s
+        case DebugValue(_, _): tar_shape(-1, [])
+        case LoadGlobal(dest, _): tar_shape(dest.id, [])
+        case GlobalAddr(dest, _, _): tar_shape(dest.id, [])
+        case StoreGlobal(_, v): tar_shape(-1, tar_ops([v]))
+        # Drop is a codegen no-op today; count it as an escape so a future
+        # real drop can never pair with a release.
+        case Drop(local): tar_shape(-1, [local.id])
+        # Ghost witness: no runtime effect, but count every mentioned local
+        # as read and never as a write source.
+        case ResultMatchSemantic(scrutinee, destination, _, _, _, ok_payload, err_payload):
+            tar_shape(-1, [scrutinee.id, destination.id, ok_payload.id, err_payload.id])
+        case _: TarInstShape(modelled: false, def_id: -1, reads: [], borrowing: false, concat: false, str_const: false, copy_src: -1)
+
+fn tar_term_reads(term: MirTerminator) -> [i64]?:
+    """Locals a terminator reads; None for an unmodelled terminator."""
+    match term:
+        case Goto(_): Some([])
+        case Unreachable: Some([])
+        case Abort(_): Some([])
+        case If(cond, _, _): Some(tar_ops([cond]))
+        case Switch(value, _, _): Some(tar_ops([value]))
+        case Ret(value):
+            if val v = value:
+                return Some(tar_ops([v]))
+            Some([])
+        case _: None
+
+fn tar_local_is_text_var(l: MirLocal) -> bool:
+    var is_var = false
+    match l.kind:
+        case LocalKind.Var: is_var = true
+        case _: ()
+    if not is_var:
+        return false
+    match l.type_.kind:
+        case Opaque(name): name == "str"
+        case _: false
+
+fn tar_bump(counts: Dict<i64, i64>, id: i64) -> Dict<i64, i64>:
+    var c = counts
+    c[id] = (c.get(id) ?? 0) + 1
+    c
+
+fn tar_successors(term: MirTerminator) -> [i64]:
+    match term:
+        case Goto(target): [target.id]
+        case If(_, then_, else_): [then_.id, else_.id]
+        case Switch(_, cases, default):
+            var out: [i64] = []
+            for sc in cases:
+                out.push(sc.target.id)
+            out.push(default.id)
+            out
+        case _: []
+
+struct TarSite:
+    block_id: i64
+    index: i64
+    local_id: i64
+
+fn tar_free_inst(target: i64, span: Span?) -> MirInst:
+    val free_fn = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(TAR_FREE_FN),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    # WORKAROUND(stage2-optmerge-void): bind the empty dest to a typed local (see string_builder_opt.spl apply).
+    val no_dest: LocalId? = None
+    MirInst(kind: MirInstKind.Call(no_dest, free_fn, [mir_operand_copy(LocalId(id: target))]), span: span)
+
+fn tar_site_reachable(succ_of: Dict<i64, [i64]>, sites: [TarSite], local_id: i64, block_id: i64, index: i64) -> bool:
+    """True when a release site of `local_id` can execute after position
+    (block_id, index): later in the same block, or in any block reachable
+    from its successors (including block_id itself through a back edge)."""
+    var site_blocks: Dict<i64, bool> = {}
+    for site in sites:
+        if site.local_id == local_id:
+            if site.block_id == block_id and site.index > index:
+                return true
+            site_blocks[site.block_id] = true
+    if site_blocks.len() == 0:
+        return false
+    var seen: Dict<i64, bool> = {}
+    var work: [i64] = succ_of.get(block_id) ?? []
+    var wi = 0
+    while wi < work.len():
+        val b = work[wi]
+        wi = wi + 1
+        if seen.contains(b):
+            continue
+        seen[b] = true
+        if site_blocks.contains(b):
+            return true
+        for nb in succ_of.get(b) ?? []:
+            if not seen.contains(nb):
+                work.push(nb)
+    false
+
+fn text_accum_release_v1(func: MirFunction) -> MirFunction:
+    """Emit a free of L (TAR_FREE_FN) before each self-append copy-back of a text
+    local proven to be the only holder of its values (rules in the header).
+    Returns `func` unchanged when nothing qualifies."""
+    var candidates: Dict<i64, bool> = {}
+    for l in func.locals:
+        if tar_local_is_text_var(l):
+            candidates[l.id.id] = true
+    if candidates.len() == 0:
+        return func
+    # One shape per instruction, computed once. Pre-filter: without a copy
+    # of a concat result into a candidate there is no site, so stop early.
+    var shapes: [[TarInstShape]] = []
+    var concat_dest: Dict<i64, bool> = {}
+    var any_copy_back = false
+    for block in func.blocks:
+        var row: [TarInstShape] = []
+        for inst in block.instructions:
+            val s = tar_inst_shape(inst)
+            if not s.modelled:
+                return func
+            if s.concat and s.def_id >= 0:
+                concat_dest[s.def_id] = true
+            if s.copy_src >= 0 and candidates.contains(s.def_id) and concat_dest.contains(s.copy_src):
+                any_copy_back = true
+            row.push(s)
+        shapes.push(row)
+    if not any_copy_back:
+        return func
+    # Per-local facts over the whole function. An escape is any read of a
+    # candidate that is not an argument of a TAR_BORROWING_CALLS call.
+    var def_count: Dict<i64, i64> = {}
+    var use_count: Dict<i64, i64> = {}
+    var escapes: [TarSite] = []
+    var bi = 0
+    for block in func.blocks:
+        var idx = 0
+        for s in shapes[bi]:
+            if s.def_id >= 0:
+                def_count = tar_bump(def_count, s.def_id)
+            for r in s.reads:
+                use_count = tar_bump(use_count, r)
+                if candidates.contains(r) and not s.borrowing:
+                    escapes.push(TarSite(block_id: block.id.id, index: idx, local_id: r))
+            idx = idx + 1
+        match tar_term_reads(block.terminator):
+            case Some(reads):
+                for r in reads:
+                    use_count = tar_bump(use_count, r)
+                    if candidates.contains(r):
+                        escapes.push(TarSite(block_id: block.id.id, index: block.instructions.len(), local_id: r))
+            case None:
+                return func
+        bi = bi + 1
+    # Every write of a candidate must store a fresh, otherwise-unused value
+    # created EARLIER IN THE SAME BLOCK: a fresh def elsewhere (a hoisted
+    # literal or concat outside a loop) could be stored more than once.
+    var bad: Dict<i64, bool> = {}
+    bi = 0
+    for block in func.blocks:
+        var fresh_here: Dict<i64, bool> = {}
+        for s in shapes[bi]:
+            if s.def_id >= 0 and candidates.contains(s.def_id):
+                if s.str_const:
+                    ()
+                elif s.copy_src >= 0:
+                    val t = s.copy_src
+                    val t_fresh = fresh_here.contains(t) and (def_count.get(t) ?? 0) == 1 and (use_count.get(t) ?? 0) == 1
+                    if not t_fresh or candidates.contains(t):
+                        bad[s.def_id] = true
+                else:
+                    bad[s.def_id] = true
+            if s.def_id >= 0 and (s.concat or s.str_const):
+                fresh_here[s.def_id] = true
+        bi = bi + 1
+    # Release sites: a copy-back `L = Copy/Move(concat result)` after a
+    # borrowing read of L in the same block (L is initialised there).
+    var sites: [TarSite] = []
+    bi = 0
+    for block in func.blocks:
+        var read_here: Dict<i64, bool> = {}
+        var idx = 0
+        for s in shapes[bi]:
+            val target = s.def_id
+            if target >= 0 and candidates.contains(target) and not bad.contains(target) and s.copy_src >= 0 and concat_dest.contains(s.copy_src) and read_here.contains(target):
+                sites.push(TarSite(block_id: block.id.id, index: idx, local_id: target))
+            if s.borrowing:
+                for r in s.reads:
+                    read_here[r] = true
+            idx = idx + 1
+        bi = bi + 1
+    if sites.len() == 0:
+        return func
+    # An escaped value may be held elsewhere: no release may run after it.
+    var succ_of: Dict<i64, [i64]> = {}
+    for block in func.blocks:
+        succ_of[block.id.id] = tar_successors(block.terminator)
+    for e in escapes:
+        if not bad.contains(e.local_id) and tar_site_reachable(succ_of, sites, e.local_id, e.block_id, e.index):
+            bad[e.local_id] = true
+    var changed = false
+    var blocks: [MirBlock] = []
+    for block in func.blocks:
+        var insts: [MirInst] = []
+        var idx = 0
+        for inst in block.instructions:
+            for site in sites:
+                if site.block_id == block.id.id and site.index == idx and not bad.contains(site.local_id):
+                    insts.push(tar_free_inst(site.local_id, inst.span))
+                    changed = true
+            insts.push(inst)
+            idx = idx + 1
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    if not changed:
+        return func
+    MirFunction(..func, blocks: blocks)
+
+# ----------------------------------------------------------------------------
+# Release the character string of each text-loop iteration (twin of seed
+# #14468 `text_loop_var_only_read` / `drop_char_local`).
+#
+# `for ch in s:` and `for ch in s.chars():` lower to
+#
+#     chars = rt_string_chars(s)           # fresh array of fresh strings
+#     n = rt_array_len(chars); i = 0
+#   cond: if i < n: body else: exit
+#   body: e = rt_array_get(chars, i)       # the element, a tagged string
+#         p = rt_interp_cstr(e)            # its bytes: an interior pointer
+#         ch = Copy p
+#         ...
+#   inc:  i = i + 1; goto cond
+#
+# and nothing freed `e`, so a loop over n characters kept n strings alive. The
+# pass frees `e` at the top of `inc` when the finished MIR proves nothing can
+# still hold it there:
+#
+#   1. `chars` is defined once, by the runtime's `rt_string_chars`, and read
+#      only by `rt_array_len` and this one `rt_array_get`: the array is the
+#      loop's own, and no other code reads an element out of it.
+#   2. The ALIASES of `e` are `e` itself, the result of `rt_interp_cstr` on an
+#      alias, and a `Copy` / `Move` of an alias, each into a local defined
+#      exactly once. Every other read of an alias is an argument of a
+#      TAR_BORROWING_CALLS runtime call, which copies or inspects the bytes and
+#      retains nothing. Any other read (a store, a push, a call argument, a
+#      capture, a cast, a return, a copy into a reassigned local) is an escape
+#      and keeps the string.
+#   3. A read of an alias runs only after that alias was defined in the SAME
+#      iteration: it sits later in the defining block, or in a block every
+#      path from the entry reaches through the defining block. A value carried
+#      into a later iteration or out of the loop is therefore never read.
+#   4. The counter has two definitions: its start, a `Copy` of the constant 0
+#      in the block that creates `chars` and after it (so a restarted count
+#      always walks a new array from its first element), and
+#      `i = Copy(i + 1)` in ONE block, `inc`. Indices therefore only grow per
+#      array, and the element freed at `inc` is never read again.
+#   5. `inc` is only reached through `body`, cannot reach itself without
+#      passing `body` again, reads no alias, and no block reachable from it
+#      without passing `body` reads one.
+#
+# `continue` targets `inc` and is released; a `break` / `return` leaves without
+# passing `inc` and keeps that one string. A single-byte character is a shared
+# cache entry, which rt_string_free refuses. Unmodelled instructions and
+# terminators leave the function unchanged (fail closed), as above.
+# ----------------------------------------------------------------------------
+
+val TLC_CHARS_FN: text = "rt_string_chars"
+val TLC_GET_FN: text = "rt_array_get"
+val TLC_LEN_FN: text = "rt_array_len"
+val TLC_BYTES_FN: text = "rt_interp_cstr"
+
+struct TlcLoop:
+    """One `elem = rt_array_get(chars, counter)` on a characters array."""
+    elem: i64
+    chars: i64
+    counter: i64
+
+struct TlcRead:
+    """One read of `local_id`: by the instruction at `index` of block
+    `block_id` (`index` = the instruction count for the terminator).
+    `runtime_fn` names a runtime-origin direct call, else "". `def_id` is the
+    local the instruction writes, `copy` whether it is a Copy / Move."""
+    block_id: i64
+    index: i64
+    local_id: i64
+    runtime_fn: text
+    def_id: i64
+    copy: bool
+
+fn tlc_runtime_call_name(inst: MirInst) -> text:
+    """Name of a direct call to the runtime's own entry point, else ""."""
+    match inst.kind:
+        case Call(_, func, _):
+            if func.call_origin == MirCallOrigin.Runtime and tar_operand_local(func) < 0:
+                return tar_callee_name(func)
+            ""
+        case _: ""
+
+fn tlc_call_arg_locals(inst: MirInst) -> [i64]:
+    match inst.kind:
+        case Call(_, _, args):
+            var out: [i64] = []
+            for a in args:
+                out.push(tar_operand_local(a))
+            out
+        case _: []
+
+fn tlc_const_int(value: MirConstValue, fallback: i64) -> i64:
+    match value:
+        case Int(n): n
+        case _: fallback
+
+fn tlc_is_add(op: MirBinOp) -> bool:
+    match op:
+        case Add: true
+        case _: false
+
+fn tlc_reachable_without(succ_of: Dict<i64, [i64]>, starts: [i64], removed: i64) -> Dict<i64, bool>:
+    """Blocks reachable from `starts` (inclusive) on paths that never enter `removed`."""
+    var seen: Dict<i64, bool> = {}
+    var work: [i64] = []
+    for s in starts:
+        work.push(s)
+    var wi = 0
+    while wi < work.len():
+        val b = work[wi]
+        wi = wi + 1
+        if b == removed or seen.contains(b):
+            continue
+        seen[b] = true
+        for nb in succ_of.get(b) ?? []:
+            work.push(nb)
+    seen
+
+fn tlc_reads_of(reads: [TlcRead], local_id: i64) -> [TlcRead]:
+    var out: [TlcRead] = []
+    for r in reads:
+        if r.local_id == local_id:
+            out.push(r)
+    out
+
+fn tlc_release_block(func: MirFunction, succ_of: Dict<i64, [i64]>, reads: [TlcRead], def_count: Dict<i64, i64>,
+        def_block: Dict<i64, i64>, def_index: Dict<i64, i64>, lp: TlcLoop) -> i64:
+    """Block id of `inc` when the loop's element may be freed there (rules 1-5), else -1."""
+    val elem = lp.elem
+    val chars = lp.chars
+    val counter = lp.counter
+    # Rule 1: the array is read by its length query and this one element read.
+    var gets = 0
+    for r in tlc_reads_of(reads, chars):
+        if r.runtime_fn == TLC_GET_FN and r.def_id == elem:
+            gets = gets + 1
+        elif r.runtime_fn != TLC_LEN_FN:
+            return -1
+    if gets != 1:
+        return -1
+    # Rule 2: collect the aliases; every other read borrows.
+    var aliases: [i64] = [elem]
+    var ai = 0
+    while ai < aliases.len():
+        val a = aliases[ai]
+        ai = ai + 1
+        for r in tlc_reads_of(reads, a):
+            if r.copy or r.runtime_fn == TLC_BYTES_FN:
+                if r.def_id < 0 or (def_count.get(r.def_id) ?? 0) != 1:
+                    return -1
+                aliases.push(r.def_id)
+            elif not TAR_BORROWING_CALLS.contains(r.runtime_fn):
+                return -1
+    # Rule 3: each read follows its alias's definition in the same iteration.
+    val entry = func.entry_block.id
+    for a in aliases:
+        val home = def_block.get(a) ?? -1
+        val before_def = tlc_reachable_without(succ_of, [entry], home)
+        for r in tlc_reads_of(reads, a):
+            if r.block_id == home:
+                if r.index <= (def_index.get(a) ?? -1):
+                    return -1
+            elif before_def.contains(r.block_id):
+                return -1
+    # Rule 4: the counter's two definitions, its start and its `+ 1` step.
+    val body = def_block.get(elem) ?? -1
+    val chars_block = def_block.get(chars) ?? -1
+    var zeros: Dict<i64, bool> = {}
+    var ones: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Const(dest, value, _):
+                    if (def_count.get(dest.id) ?? 0) == 1:
+                        val small = tlc_const_int(value, -1)
+                        if small == 0:
+                            zeros[dest.id] = true
+                        if small == 1:
+                            ones[dest.id] = true
+                case _: ()
+    var inc = -1
+    var started = false
+    for block in func.blocks:
+        var stepped: Dict<i64, bool> = {}
+        var idx = 0
+        for inst in block.instructions:
+            match inst.kind:
+                case BinOp(dest, op, lhs, rhs):
+                    if tlc_is_add(op) and tar_operand_local(lhs) == counter and ones.contains(tar_operand_local(rhs)) and (def_count.get(dest.id) ?? 0) == 1:
+                        stepped[dest.id] = true
+                case Copy(dest, src):
+                    if dest.id == counter:
+                        if stepped.contains(src.id):
+                            if inc >= 0:
+                                return -1
+                            inc = block.id.id
+                        elif zeros.contains(src.id) and block.id.id == chars_block and idx > (def_index.get(chars) ?? -1):
+                            started = true
+                case _: ()
+            idx = idx + 1
+    if inc < 0 or inc == body or not started or (def_count.get(counter) ?? 0) != 2:
+        return -1
+    if tlc_reachable_without(succ_of, [entry], body).contains(inc):
+        return -1
+    val after_free = tlc_reachable_without(succ_of, succ_of.get(inc) ?? [], body)
+    if after_free.contains(inc):
+        return -1
+    for a in aliases:
+        for r in tlc_reads_of(reads, a):
+            if r.block_id == inc or after_free.contains(r.block_id):
+                return -1
+    inc
+
+fn tlc_exit_blocks(func: MirFunction, succ_of: Dict<i64, [i64]>, body: i64, inc: i64) -> [i64]:
+    """Blocks that leave the iteration of the loop whose element is defined in
+    `body` without passing its increment block `inc`: a `break` (a `Goto` to a
+    block outside the region `body` dominates) or a `return`. The element is
+    the current one there and, by rules 2-3, no alias is read after the block
+    (the only reads are borrowing calls dominated by their definitions), so
+    freeing it at the end of the block is its last use. A conditional exit
+    (`If` / `Switch` with a successor outside) is skipped: that iteration's
+    string leaks, it is never freed early."""
+    val entry = func.entry_block.id
+    val outside = tlc_reachable_without(succ_of, [entry], body)
+    # Code after `inc` (before the next `body`) already saw the free there.
+    val after_free = tlc_reachable_without(succ_of, succ_of.get(inc) ?? [], body)
+    var out: [i64] = []
+    for block in func.blocks:
+        val bid = block.id.id
+        if bid == inc or outside.contains(bid) or after_free.contains(bid):
+            continue
+        match block.terminator:
+            case Ret(_):
+                out.push(bid)
+            case Goto(target):
+                if outside.contains(target.id):
+                    out.push(bid)
+            case _: ()
+    out
+
+fn text_loop_char_release_v1(func: MirFunction) -> MirFunction:
+    """Emit `rt_string_free(e)` at the top of the increment block of each text
+    loop whose element string `e` is proven only read within its iteration
+    (rules in the section header). Returns `func` unchanged when nothing qualifies."""
+    var chars_defs: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            if tlc_runtime_call_name(inst) == TLC_CHARS_FN:
+                val d = tar_inst_shape(inst).def_id
+                if d >= 0:
+                    chars_defs[d] = true
+    if chars_defs.len() == 0:
+        return func
+    var reads: [TlcRead] = []
+    var def_count: Dict<i64, i64> = {}
+    var def_block: Dict<i64, i64> = {}
+    var def_index: Dict<i64, i64> = {}
+    var succ_of: Dict<i64, [i64]> = {}
+    var loops: [TlcLoop] = []
+    for block in func.blocks:
+        val bid = block.id.id
+        var idx = 0
+        for inst in block.instructions:
+            val s = tar_inst_shape(inst)
+            if not s.modelled:
+                return func
+            val runtime_fn = tlc_runtime_call_name(inst)
+            if s.def_id >= 0:
+                def_count = tar_bump(def_count, s.def_id)
+                def_block[s.def_id] = bid
+                def_index[s.def_id] = idx
+            for r in s.reads:
+                reads.push(TlcRead(block_id: bid, index: idx, local_id: r, runtime_fn: runtime_fn, def_id: s.def_id, copy: s.copy_src >= 0))
+            if runtime_fn == TLC_GET_FN and s.def_id >= 0:
+                val args = tlc_call_arg_locals(inst)
+                if args.len() == 2 and args[1] >= 0 and chars_defs.contains(args[0]):
+                    loops.push(TlcLoop(elem: s.def_id, chars: args[0], counter: args[1]))
+            idx = idx + 1
+        match tar_term_reads(block.terminator):
+            case Some(term_reads):
+                for r in term_reads:
+                    reads.push(TlcRead(block_id: bid, index: idx, local_id: r, runtime_fn: "", def_id: -1, copy: false))
+            case None:
+                return func
+        succ_of[bid] = tar_successors(block.terminator)
+    var free_at: Dict<i64, [i64]> = {}
+    var free_at_end: Dict<i64, [i64]> = {}
+    for lp in loops:
+        if (def_count.get(lp.elem) ?? 0) != 1 or (def_count.get(lp.chars) ?? 0) != 1:
+            continue
+        val inc = tlc_release_block(func, succ_of, reads, def_count, def_block, def_index, lp)
+        if inc >= 0:
+            var elems = free_at.get(inc) ?? []
+            elems.push(lp.elem)
+            free_at[inc] = elems
+            for exit_block in tlc_exit_blocks(func, succ_of, def_block.get(lp.elem) ?? -1, inc):
+                var at_end = free_at_end.get(exit_block) ?? []
+                at_end.push(lp.elem)
+                free_at_end[exit_block] = at_end
+    if free_at.len() == 0:
+        return func
+    var blocks: [MirBlock] = []
+    for block in func.blocks:
+        var insts: [MirInst] = []
+        for elem in free_at.get(block.id.id) ?? []:
+            # `inc` holds the counter step (rule 4), so it has a first instruction to take the span from.
+            insts.push(tar_free_inst(elem, block.instructions[0].span))
+        for inst in block.instructions:
+            insts.push(inst)
+        val end_span = if block.instructions.len() > 0: block.instructions[block.instructions.len() - 1].span else: None
+        for elem in free_at_end.get(block.id.id) ?? []:
+            insts.push(tar_free_inst(elem, end_span))
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    MirFunction(..func, blocks: blocks)
+
+val TEXT_LOCAL_PRODUCERS: [text] = [
+    "rt_raw_i64_to_string", "rt_raw_u64_to_string", "rt_raw_f32_to_string",
+    "rt_raw_f64_to_string", "rt_raw_bool_to_string", TAR_CONCAT_FN
+]
+
+fn text_local_producer_v1(name: text, arg_count: i64) -> bool:
+    if name == "rt_slice_text_bytes": return arg_count == 4
+    TEXT_LOCAL_PRODUCERS.contains(name)
+
+fn text_local_replace_borrows_v1(inst: MirInst, local: i64) -> bool:
+    match inst.kind:
+        case Call(_, _, args):
+            if args.len() != 3 or tar_operand_local(args[0]) == local:
+                return false
+            return tar_operand_local(args[1]) == local or tar_operand_local(args[2]) == local
+        case _: false
+
+fn text_local_affix_v1(name: text) -> bool:
+    name == "rt_string_starts_with" or name == "rt_string_ends_with"
+
+fn text_local_affix_arg_v1(inst: MirInst, local: i64) -> bool:
+    match inst.kind:
+        case Call(_, _, args):
+            if args.len() != 2 or tar_operand_local(args[0]) == local:
+                return false
+            return tar_operand_local(args[1]) == local
+        case _: false
+
+fn text_local_last_read_v1(root: i64, home: i64, def_count: Dict<i64, i64>,
+        def_index: Dict<i64, i64>, uses: Dict<i64, [TlcRead]>) -> i64:
+    var aliases: [i64] = [root]
+    var last = def_index[root]
+    var ai = 0
+    while ai < aliases.len():
+        val alias = aliases[ai]
+        ai = ai + 1
+        for read in uses.get(alias) ?? []:
+            if read.block_id != home or read.index <= def_index[alias]:
+                return -1
+            if read.copy or read.runtime_fn == TLC_BYTES_FN:
+                if read.def_id < 0 or (def_count.get(read.def_id) ?? 0) != 1:
+                    return -1
+                aliases.push(read.def_id)
+            elif text_local_affix_v1(read.runtime_fn):
+                if alias != root:
+                    return -1
+            elif read.runtime_fn != "rt_string_count" and read.runtime_fn != "rt_string_replace" and not TAR_BORROWING_CALLS.contains(read.runtime_fn):
+                return -1
+            if read.index > last:
+                last = read.index
+    last
+
+fn text_local_runtime_inst_v1(name: text, result: LocalId?, args: [MirOperand], span: Span?) -> MirInst:
+    var params: [MirType] = []
+    for _ in args:
+        params.push(MirType.i64())
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    MirInst(kind: MirInstKind.Call(result, callee, args), span: span)
+
+fn text_local_release_v1(func: MirFunction) -> MirFunction:
+    """Release fresh text after its last same-block borrow. Reject escaping,
+    redefined, and cross-block aliases before changing the function."""
+    var producers: [i64] = []
+    var home: Dict<i64, i64> = {}
+    # Membership tracks all producers and aliases. Only a direct tagged
+    # integer render qualifies for the affix argument proof.
+    var relevant: Dict<i64, bool> = {}
+    # A valid alias is defined after its source in the same block. Record those
+    # candidates before indexing reads, including reads that precede a definition
+    # or appear in another block. The proof below rejects both.
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Copy(dest, src) | Move(dest, src):
+                    if relevant.has(src.id):
+                        relevant[dest.id] = false
+                case Call(dest, _, args):
+                    val name = tlc_runtime_call_name(inst)
+                    if val result_local = dest:
+                        if text_local_producer_v1(name, args.len()):
+                            producers.push(result_local.id)
+                            home[result_local.id] = block.id.id
+                            relevant[result_local.id] = name == "rt_raw_i64_to_string" and args.len() == 1
+                        elif name == TLC_BYTES_FN and args.len() == 1 and relevant.has(tar_operand_local(args[0])):
+                            relevant[result_local.id] = false
+                case _: ()
+    if producers.len() == 0:
+        return func
+    var def_count: Dict<i64, i64> = {}
+    var def_index: Dict<i64, i64> = {}
+    var uses: Dict<i64, [TlcRead]> = {}
+    for block in func.blocks:
+        val bid = block.id.id
+        var index = 0
+        for inst in block.instructions:
+            val shape = tar_inst_shape(inst)
+            if not shape.modelled:
+                return func
+            if relevant.has(shape.def_id):
+                def_count = tar_bump(def_count, shape.def_id)
+                def_index[shape.def_id] = index
+            val name = tlc_runtime_call_name(inst)
+            for local in shape.reads:
+                if not relevant.has(local):
+                    continue
+                # Replace may return its receiver but only reads the pattern
+                # and replacement. Refuse the receiver even when the same
+                # local also appears in one of the borrowing slots.
+                var read_name = name
+                if name == "rt_string_replace" and not text_local_replace_borrows_v1(inst, local):
+                    read_name = ""
+                # Both predicates inspect bytes and return a boolean. A read
+                # through a receiver alias must still disqualify the root.
+                if text_local_affix_v1(name):
+                    if not relevant[local] or not text_local_affix_arg_v1(inst, local):
+                        read_name = ""
+                var local_uses = uses.get(local) ?? []
+                local_uses.push(TlcRead(block_id: bid, index: index, local_id: local,
+                    runtime_fn: read_name, def_id: shape.def_id, copy: shape.copy_src >= 0))
+                uses[local] = local_uses
+            index = index + 1
+        match tar_term_reads(block.terminator):
+            case Some(reads):
+                for local in reads:
+                    if not relevant.has(local):
+                        continue
+                    var local_uses = uses.get(local) ?? []
+                    local_uses.push(TlcRead(block_id: bid, index: index, local_id: local,
+                        runtime_fn: "", def_id: -1, copy: false))
+                    uses[local] = local_uses
+            case None:
+                return func
+    var last_reads: Dict<i64, i64> = {}
+    for root in producers:
+        if (def_count.get(root) ?? 0) == 1:
+            val last = text_local_last_read_v1(root, home[root], def_count, def_index, uses)
+            if last >= 0:
+                last_reads[root] = last
+    if last_reads.len() == 0:
+        return func
+    var result = func
+    var locals = func.locals
+    var next_id = 0
+    for local in locals:
+        if local.id.id >= next_id:
+            next_id = local.id.id + 1
+    var blocks: [MirBlock] = []
+    for block in func.blocks:
+        var instructions: [MirInst] = []
+        var releases: Dict<i64, [MirInst]> = {}
+        var index = 0
+        for inst in block.instructions:
+            val name = tlc_runtime_call_name(inst)
+            match inst.kind:
+                case Call(dest, _, args):
+                    val root = tar_opt_dest(dest)
+                    if last_reads.has(root) and text_local_producer_v1(name, args.len()):
+                        # Whole byte slices can alias the receiver. Select the
+                        # fresh ABI only after proving all uses borrow.
+                        if name == "rt_slice_text_bytes":
+                            instructions.push(text_local_runtime_inst_v1("rt_string_slice_fresh", dest, args, inst.span))
+                        else:
+                            instructions.push(inst)
+                        val owned = LocalId(id: next_id)
+                        next_id = next_id + 1
+                        locals.push(MirLocal(id: owned, name: None, type_: MirType.i64(),
+                            kind: LocalKind.Temp, is_ghost: false))
+                        val value = mir_operand_copy(LocalId(id: root))
+                        instructions.push(text_local_runtime_inst_v1("rt_string_unscoped", Some(owned), [value], inst.span))
+                        val last = last_reads[root]
+                        var pending = releases.get(last) ?? []
+                        pending.push(text_local_runtime_inst_v1("rt_string_release_fresh", None,
+                            [value, mir_operand_copy(owned)], inst.span))
+                        releases[last] = pending
+                    else:
+                        instructions.push(inst)
+                case _:
+                    instructions.push(inst)
+            for release in releases.get(index) ?? []:
+                instructions.push(release)
+            index = index + 1
+        var updated = block
+        updated.instructions = instructions
+        blocks.push(updated)
+    result.locals = locals
+    result.blocks = blocks
+    result
+
+export text_accum_release_v1, text_loop_char_release_v1, text_local_release_v1

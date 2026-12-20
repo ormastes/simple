@@ -1,0 +1,95 @@
+#!/bin/sh
+# Verification for BUG-STAGE3-RESUME-SOURCE-POLICY-20261011: the Stage 3 resume
+# path must carry the authenticated ordered --source roots and --entry-closure
+# policy from the Stage 2 argv into the Stage 3 worker branches.
+# Fails on the bug (helper drops sources/closure, or the resume script stops
+# forwarding the policy); passes once the transfer is in place.
+# Usage: sh scripts/check/check-stage3-resume-source-policy.shs [--root DIR] | --selftest
+# Verdict (last stdout line): PASS|FAIL|ERROR; exit 0|1|2.
+set -u
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+computed_root=$(CDPATH= cd -- "$here/../.." && pwd -P)
+default_root=${ROOT_DIR:-$computed_root}
+
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+scan() {
+  root=$1
+  helper="$root/scripts/bootstrap/lib/stage3-source-policy.shs"
+  resume="$root/scripts/bootstrap/resume-stage3-from-admitted.sh"
+  [ -f "$helper" ] && [ -r "$helper" ] || verdict "ERROR — nothing was checked: missing or unreadable $helper" 2
+  [ -f "$resume" ] && [ -r "$resume" ] || verdict "ERROR — nothing was checked: missing or unreadable $resume" 2
+  checked=0 bad=''
+  # shellcheck disable=SC1090
+  . "$helper" || verdict "ERROR — nothing was checked: failed to source $helper" 2
+  command -v bootstrap_stage3_source_policy >/dev/null 2>&1 || verdict "ERROR — nothing was checked: bootstrap_stage3_source_policy not defined by $helper" 2
+  out=$(bootstrap_stage3_source_policy stage2 native-build --source rootA --source rootB --entry-closure --threads 4 src/app/cli/main.spl) || bad="$bad helper-rc"
+  want=$(printf '%s\n' --source rootA --source rootB --entry-closure)
+  checked=$((checked + 1))
+  [ "$out" = "$want" ] || bad="$bad ordered-roots-and-closure-transfer"
+  out=$(bootstrap_stage3_source_policy stage2 native-build --source rootA) || bad="$bad helper-rc2"
+  checked=$((checked + 1))
+  [ "$out" = "$(printf '%s\n' --source rootA)" ] || bad="$bad no-closure-stays-all-objects"
+  for case_args in "stage2 native-build" "stage2 native-build --entry-closure" "stage2 native-build --source rootA --entry-closure --entry-closure" "stage2 native-build --source rootA --bogus" "stage2 native-build --source -x"; do
+    checked=$((checked + 1))
+    # shellcheck disable=SC2086
+    if bootstrap_stage3_source_policy $case_args >/dev/null 2>&1; then bad="$bad accepted:[$case_args]"; fi
+  done
+  checked=$((checked + 1))
+  grep -q 'stage3-source-policy.shs' "$resume"
+  grc=$?
+  [ "$grc" -le 1 ] || verdict "ERROR — nothing was checked: grep failed reading $resume (rc=$grc)" 2
+  [ "$grc" -eq 0 ] || bad="$bad resume-does-not-source-helper"
+  checked=$((checked + 1))
+  n=$(grep -c -e '--stage3-source-policy-v1' "$resume")
+  grc=$?
+  [ "$grc" -le 1 ] || verdict "ERROR — nothing was checked: grep failed counting policy flags in $resume (rc=$grc)" 2
+  [ "$n" -ge 4 ] || bad="$bad worker-branches-forwarding($n<4)"
+  [ "$checked" -gt 0 ] || verdict "ERROR — nothing was checked: 0 invariants executed" 2
+  if [ -n "$bad" ]; then
+    verdict "FAIL — $checked invariant(s) checked, violated:$bad" 1
+  fi
+  verdict "PASS — $checked invariant(s) checked, source/closure policy transferred in all worker branches" 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  [ "$#" -eq 1 ] || verdict "ERROR — nothing was checked: --selftest takes no extra arguments" 2
+  [ -f "$default_root/scripts/bootstrap/lib/stage3-source-policy.shs" ] || verdict "ERROR — nothing was checked: missing $default_root/scripts/bootstrap/lib/stage3-source-policy.shs" 2
+  [ -f "$default_root/scripts/bootstrap/resume-stage3-from-admitted.sh" ] || verdict "ERROR — nothing was checked: missing $default_root/scripts/bootstrap/resume-stage3-from-admitted.sh" 2
+  tmp=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+  mk() {
+    mkdir -p "$1/scripts/bootstrap/lib" &&
+      cp "$default_root/scripts/bootstrap/lib/stage3-source-policy.shs" "$1/scripts/bootstrap/lib/" &&
+      cp "$default_root/scripts/bootstrap/resume-stage3-from-admitted.sh" "$1/scripts/bootstrap/"
+  }
+  mk "$tmp/good" || verdict "ERROR — nothing was checked: selftest fixture copy failed" 2
+  r=$(sh "$0" --root "$tmp/good"); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 0 ] && case "$last" in "PASS — "*) true ;; *) false ;; esac || verdict "FAIL — selftest good fixture (rc=$rc): $last" 1
+  mk "$tmp/nosrc" || verdict "ERROR — nothing was checked: selftest fixture copy failed" 2
+  grep -v -e 'printf.*--source "$2"' "$tmp/nosrc/scripts/bootstrap/lib/stage3-source-policy.shs" > "$tmp/x"; grc=$?
+  [ "$grc" -le 1 ] && [ -s "$tmp/x" ] && mv "$tmp/x" "$tmp/nosrc/scripts/bootstrap/lib/stage3-source-policy.shs" || verdict "ERROR — nothing was checked: selftest nosrc mutation failed" 2
+  r=$(sh "$0" --root "$tmp/nosrc"); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 1 ] && case "$last" in "FAIL — "*) true ;; *) false ;; esac || verdict "FAIL — selftest did not catch dropped sources (rc=$rc): $last" 1
+  mk "$tmp/noclosure" || verdict "ERROR — nothing was checked: selftest fixture copy failed" 2
+  grep -v -e 'printf.*--entry-closure' "$tmp/noclosure/scripts/bootstrap/lib/stage3-source-policy.shs" > "$tmp/x"; grc=$?
+  [ "$grc" -le 1 ] && [ -s "$tmp/x" ] && mv "$tmp/x" "$tmp/noclosure/scripts/bootstrap/lib/stage3-source-policy.shs" || verdict "ERROR — nothing was checked: selftest noclosure mutation failed" 2
+  r=$(sh "$0" --root "$tmp/noclosure"); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 1 ] && case "$last" in "FAIL — "*) true ;; *) false ;; esac || verdict "FAIL — selftest did not catch dropped closure (rc=$rc): $last" 1
+  mk "$tmp/nofwd" || verdict "ERROR — nothing was checked: selftest fixture copy failed" 2
+  sed 's/--stage3-source-policy-v1/--dropped/g' "$tmp/nofwd/scripts/bootstrap/resume-stage3-from-admitted.sh" > "$tmp/x" && [ -s "$tmp/x" ] && mv "$tmp/x" "$tmp/nofwd/scripts/bootstrap/resume-stage3-from-admitted.sh" || verdict "ERROR — nothing was checked: selftest nofwd mutation failed" 2
+  r=$(sh "$0" --root "$tmp/nofwd"); rc=$?; last=$(printf '%s\n' "$r" | tail -n 1)
+  [ "$rc" -eq 1 ] && case "$last" in "FAIL — "*) true ;; *) false ;; esac || verdict "FAIL — selftest did not catch dropped forwarding (rc=$rc): $last" 1
+  verdict "PASS — 4 selftest fixture(s) checked" 0
+fi
+
+root=$default_root
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || verdict "ERROR — nothing was checked: missing --root value" 2
+      root=$2; shift 2 ;;
+    *) verdict "ERROR — nothing was checked: unknown argument '$1'" 2 ;;
+  esac
+done
+scan "$root"

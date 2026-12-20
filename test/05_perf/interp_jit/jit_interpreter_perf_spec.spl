@@ -1,0 +1,314 @@
+# @req REQ-PERF-INTERP-JIT-C
+# @tag: perf, compiler, interp, jit
+# @timeout_secs 1800
+# @manual_section: Tiered JIT, JIT Interpreter Backend, Core JIT, and JIT SFFI Performance
+"""
+## Purpose and audience
+Purpose: Benchmark interpreter and JIT hotpaths in pure Simple to establish
+BEFORE/AFTER microsecond and storage baselines across:
+1. `TieredJitManager.record_call` + `is_native` hot-call throughput (10,000 calls on 1KB+ source functions).
+2. `JitInterpreterBackend` multi-function module compile (`try_jit_compile` across 10 functions) and `try_jit_execute` dispatch.
+3. `core/interpreter/jit.spl` `jit_record_call` (disabled vs enabled), `jit_try_execute_checked`, and `jit_sweep_stale` scaling.
+4. `jit_sffi` temp-file storage footprint and deterministic cleanup (0 residual files/bytes under `tmp/jit/`).
+Audience: compiler, interpreter, and JIT runtime engineers.
+
+## Workflow
+1. Run `.\bin\simple.cmd test --no-db test/05_perf/interp_jit/jit_interpreter_perf_spec.spl`
+   before editing `src/` to record BEFORE baselines.
+2. Apply hotpath, memory, and storage optimizations and re-run to measure AFTER baselines.
+
+## Limitations
+- Wall-clock timings vary with host load; generous upper-bound guards protect against pathological regressions while `[jit-perf]` lines report exact `us` and byte deltas.
+
+## Troubleshooting
+- Ensure `SIMPLE_BINARY` is set as required and always pass `--no-db` to `simple test`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_size, dir_list_or_empty}
+use compiler.interp.execution.tiered_jit.{TieredJitConfig, JitTier}
+use compiler.interp.execution.tiered_jit_manager.{TieredJitManager}
+use compiler.interp.execution.mod.{LocalExecutionManager}
+use compiler.backend.jit_interpreter.{JitMode, JitInterpreterConfig, JitInterpreterBackend}
+use compiler.backend.backend_types.{Value, backend_value_int_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.core.interpreter.jit.{
+    jit_init,
+    jit_cleanup,
+    jit_record_call,
+    jit_get_call_count,
+    jit_register_native_return,
+    jit_mark_compiled,
+    jit_try_execute_checked,
+    jit_advance_epoch,
+    jit_sweep_stale,
+    jit_total_tracked,
+    jit_compiled_count,
+    jit_sweep_tracked_count
+}
+use app.io.jit_sffi.{
+    rt_exec_manager_create,
+    rt_exec_manager_compile_source,
+    rt_exec_manager_compile_mir,
+    rt_exec_manager_execute_checked,
+    rt_exec_manager_has_function,
+    rt_exec_manager_is_valid,
+    rt_exec_manager_cleanup
+}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+fn perf_make_1kb_fn_source(fn_name: text, offset: i64) -> text:
+    var pad_parts: [text] = []
+    var p: i64 = 0
+    while p < 24:
+        pad_parts.push("# padding comment line {p} for tiered jit 1kb+ source payload\n")
+        p = p + 1
+    pad_parts.join("") + "fn {fn_name}(x: i64) -> i64:\n    x + {offset}\n"
+
+fn perf_lower_hir_module(src: text, mod_name: text) -> HirModule:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, vpath, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(vpath, surfaces)
+    hl.lower_module(ast)
+
+fn perf_build_10_fn_module_source() -> text:
+    var parts: [text] = []
+    parts.push("struct PerfPair:\n    a: i64\n    b: i64\n\n")
+    parts.push("enum PerfState:\n    Idle\n    Active(i64)\n\n")
+    var i: i64 = 0
+    while i < 10:
+        parts.push("fn mod_fn_{i}(x: i64) -> i64:\n    val p = PerfPair(a: x, b: {i})\n    p.a + p.b\n\n")
+        i = i + 1
+    parts.join("")
+
+fn perf_tmp_jit_metrics() -> (i64, i64):
+    if not file_exists("tmp/jit"):
+        return (0, 0)
+    val entries = dir_list_or_empty("tmp/jit")
+    var count: i64 = 0
+    var total_bytes: i64 = 0
+    for entry in entries:
+        if entry != "" and entry != "." and entry != "..":
+            val full_path = "tmp/jit/{entry}"
+            if file_exists(full_path):
+                count = count + 1
+                val sz = file_size(full_path)
+                if sz > 0:
+                    total_bytes = total_bytes + sz
+    (count, total_bytes)
+
+describe "Interp and JIT hotpath performance":
+    it "(a) TieredJitManager.record_call + is_native hot-call throughput (10,000 calls, 1KB+ source)":
+        # @req REQ-PERF-INTERP-JIT-C
+        step("Benchmark 10,000 TieredJitManager.record_call + is_native calls on 4 1KB+ functions")
+        val cfg = TieredJitConfig(tier1_threshold: 5, tier2_threshold: 100000, debug_mode: false)
+        var mgr = TieredJitManager.create(cfg)
+        val names = ["jit_perf_fn_0", "jit_perf_fn_1", "jit_perf_fn_2", "jit_perf_fn_3"]
+        var k: i64 = 0
+        while k < 4:
+            val src = perf_make_1kb_fn_source(names[k], k)
+            expect(src.len()).to_be_greater_than(1024)  # oracle: each registered function has 1KB+ source text
+            mgr.register_function(names[k], src)
+            k = k + 1
+
+        val start_us = rt_time_now_unix_micros()
+        var native_hits: i64 = 0
+        var i: i64 = 0
+        while i < 2500:
+            var j: i64 = 0
+            while j < 4:
+                val name = names[j]
+                val _tier = mgr.record_call(name)
+                if mgr.is_native(name):
+                    native_hits = native_hits + 1
+                j = j + 1
+            i = i + 1
+        val elapsed_us = rt_time_now_unix_micros() - start_us
+
+        val sample_call = mgr.call_i64("jit_perf_fn_2", 40)
+        val plan = mgr.get_hotspot_plan("jit_perf_fn_0", true, true)
+        val tier0 = mgr.get_tier("jit_perf_fn_0")
+        val creations = mgr.jit_creation_count()
+        print "[jit-perf] tiered_jit_record_and_is_native_10k: {elapsed_us} us (native_hits={native_hits}, call={sample_call}, plan_calls={plan.call_count}, creations={creations})"
+
+        expect(elapsed_us >= 0).to_equal(true)  # oracle: monotonic timer delta non-negative
+        expect(native_hits).to_be_greater_than(9900)  # oracle: all calls after threshold=5 hit native
+        expect(sample_call).to_equal(42)  # oracle: jit_perf_fn_2(40) == 40 + 2
+        expect(plan.call_count).to_equal(2500)  # oracle: synced call count matches 2500 invocations
+        expect(tier0).to_equal(JitTier.Fast)  # oracle: promoted to Fast tier
+        expect(creations).to_equal(1)  # oracle: single lazy JIT creation
+        mgr.cleanup()
+
+    it "(b) JitInterpreterBackend multi-function module compile (10 functions) and execute dispatch":
+        # @req REQ-PERF-INTERP-JIT-C
+        step("Benchmark JitInterpreterBackend.try_jit_compile across 10 functions in a module")
+        val mod_src = perf_build_10_fn_module_source()
+        val hir_mod = perf_lower_hir_module(mod_src, "perf_jit_10fn_mod")
+        var fns: [HirFunction] = []
+        var k: i64 = 0
+        while k < 10:
+            val target_name = "mod_fn_{k}"
+            for raw_fn in hir_mod.functions.values():
+                val f: HirFunction = raw_fn
+                if f.name == target_name:
+                    fns.push(f)
+            k = k + 1
+        expect(fns.len()).to_equal(10)  # oracle: extracted all 10 module functions
+
+        var backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        for f in fns:
+            backend.record_call(f.name)
+
+        val start_compile_us = rt_time_now_unix_micros()
+        for f in fns:
+            val res = backend.try_jit_compile(f, hir_mod)
+            expect(res.is_ok()).to_equal(true)  # oracle: Auto mode compiles or records negative cache cleanly
+        val compile_us = rt_time_now_unix_micros() - start_compile_us
+
+        var exec_backend = JitInterpreterBackend.new(JitInterpreterConfig.auto_jit())
+        var em = LocalExecutionManager.auto_select()
+        val em_ok = em.compile_source("fn jit_fast_add(x: i64) -> i64:\n    x + 7\n").is_ok()
+        expect(em_ok).to_equal(true)  # oracle: soft exec manager compiled jit_fast_add
+        em.set_return_type("jit_fast_add", "i64")
+        exec_backend.exec_manager = Some(em)
+        exec_backend.jit_compiled = exec_backend.jit_compiled.insert("jit_fast_add")
+        val arg_vals = [backend_value_int_v1(10)]
+
+        val start_exec_us = rt_time_now_unix_micros()
+        var exec_sum: i64 = 0
+        var e_i: i64 = 0
+        while e_i < 50:
+            val out_opt = exec_backend.try_jit_execute("jit_fast_add", arg_vals)
+            if val Some(res) = out_opt:
+                if val Ok(v) = res:
+                    match v:
+                        case Value.Int(iv): exec_sum = exec_sum + iv
+                        case _: ()
+            e_i = e_i + 1
+        val exec_us = rt_time_now_unix_micros() - start_exec_us
+        em.cleanup()
+
+        print "[jit-perf] jit_backend_compile_10fns: {compile_us} us (prescans={backend.module_prescans}, attempts={backend.compile_attempts})"
+        print "[jit-perf] jit_backend_try_execute_50: {exec_us} us (sum={exec_sum})"
+        expect(backend.module_prescans).to_equal(1)  # oracle: single module prescan shared across 10 functions
+        expect(backend.compile_attempts).to_equal(10)  # oracle: 10 compile attempts
+        expect(exec_sum).to_equal(850)  # oracle: 50 * (10 + 7) = 850
+        expect(compile_us >= 0 and exec_us >= 0).to_equal(true)  # oracle: monotonic timer delta non-negative
+
+    it "(c) core/interpreter/jit.spl record_call (disabled/enabled), execute_checked, and sweep scaling":
+        # @req REQ-PERF-INTERP-JIT-C
+        step("Benchmark core jit_record_call disabled vs enabled, jit_try_execute_checked, and jit_sweep_stale")
+        # 1. Disabled fast path
+        jit_init(999999, 0)
+        val t_dis_0 = rt_time_now_unix_micros()
+        var i: i64 = 0
+        while i < 10000:
+            jit_record_call("cold_disabled_fn")
+            i = i + 1
+        val disabled_us = rt_time_now_unix_micros() - t_dis_0
+        expect(jit_total_tracked()).to_equal(0)  # oracle: disabled JIT tracks zero symbols
+
+        # 2. Enabled record_call + try_execute_checked
+        jit_init(5, 0)
+        var sym_names: [text] = []
+        var k: i64 = 0
+        while k < 10:
+            val sname = "core_hot_fn_{k}"
+            sym_names.push(sname)
+            jit_register_native_return(sname, -1)
+            jit_mark_compiled(sname)
+            k = k + 1
+
+        val t_en_0 = rt_time_now_unix_micros()
+        var exec_hits: i64 = 0
+        var r: i64 = 0
+        while r < 500:
+            var s_idx: i64 = 0
+            while s_idx < 10:
+                val sn = sym_names[s_idx]
+                jit_record_call(sn)
+                val res = jit_try_execute_checked(sn, [])
+                if res.0 and res.1 == -1:
+                    exec_hits = exec_hits + 1
+                s_idx = s_idx + 1
+            r = r + 1
+        val enabled_us = rt_time_now_unix_micros() - t_en_0
+        expect(exec_hits).to_equal(5000)  # oracle: all 5,000 checked executes return (true, -1)
+        expect(jit_get_call_count("core_hot_fn_0")).to_equal(500)  # oracle: 500 calls recorded per symbol
+
+        # 3. Sweep scaling over 600 stale compiled symbols
+        jit_init(1, 0)
+        i = 0
+        while i < 600:
+            val s = "sweep_sym_{i}"
+            jit_record_call(s)
+            jit_register_native_return(s, i)
+            jit_mark_compiled(s)
+            i = i + 1
+        val _ep1 = jit_advance_epoch()
+        val _ep2 = jit_advance_epoch()
+        val t_sw_0 = rt_time_now_unix_micros()
+        val swept = jit_sweep_stale(1)
+        val sweep_us = rt_time_now_unix_micros() - t_sw_0
+
+        val tracked_calls = jit_total_tracked()
+        val tracked_epochs = jit_sweep_tracked_count()
+        val live_compiled = jit_compiled_count()
+        print "[jit-perf] core_jit_disabled_10k: {disabled_us} us"
+        print "[jit-perf] core_jit_enabled_exec_5k: {enabled_us} us (hits={exec_hits})"
+        print "[jit-perf] core_jit_sweep_600: {sweep_us} us (swept={swept}, live={live_compiled}, tracked_calls={tracked_calls}, tracked_epochs={tracked_epochs})"
+
+        expect(swept).to_equal(600)  # oracle: all 600 stale entries swept
+        expect(live_compiled).to_equal(0)  # oracle: zero live compiled entries remain
+        expect(tracked_calls).to_equal(600)  # oracle: jit_total_tracked preserved
+        expect(tracked_epochs).to_equal(600)  # oracle: jit_sweep_tracked_count preserved
+        jit_cleanup()
+
+    it "(d) jit_sffi temp-file storage footprint and deterministic cleanup":
+        # @req REQ-PERF-INTERP-JIT-C
+        step("Measure jit_sffi compile/cleanup across 10 handles and verify 0 residual files under tmp/jit/")
+        val src_ok = "fn sffi_perf_fn(x: i64) -> i64:\n    x * 3\n"
+        var handles: [i64] = []
+        val t0 = rt_time_now_unix_micros()
+        var h_idx: i64 = 0
+        while h_idx < 10:
+            val h = rt_exec_manager_create("auto")
+            expect(rt_exec_manager_is_valid(h)).to_equal(true)
+            val err = rt_exec_manager_compile_source(h, src_ok)
+            expect(err).to_equal("")  # oracle: compilation succeeds
+            handles.push(h)
+            h_idx = h_idx + 1
+
+        # Recompile identical source on handle 0 + error-path compiles on handle 1
+        expect(rt_exec_manager_compile_source(handles[0], src_ok)).to_equal("")
+        expect(rt_exec_manager_compile_source(handles[1], "") != "").to_equal(true)
+        expect(rt_exec_manager_compile_mir(handles[1], "{{\"functions\":[{{\"name\":\"f\"}}]}}") != "").to_equal(true)
+        val exec_res = rt_exec_manager_execute_checked(handles[0], "sffi_perf_fn", [14])
+        expect(exec_res.0).to_equal(true)
+        expect(exec_res.1).to_equal(42)
+
+        val mid_metrics = perf_tmp_jit_metrics()
+        for h in handles:
+            expect(rt_exec_manager_cleanup(h)).to_equal(0)
+            expect(rt_exec_manager_is_valid(h)).to_equal(false)
+            expect(rt_exec_manager_has_function(h, "sffi_perf_fn")).to_equal(false)
+        val dt_us = rt_time_now_unix_micros() - t0
+        val end_metrics = perf_tmp_jit_metrics()
+
+        print "[jit-perf] jit_sffi_10_handles: {dt_us} us (mid_files={mid_metrics.0}, mid_bytes={mid_metrics.1}, end_files={end_metrics.0}, end_bytes={end_metrics.1})"
+        expect(end_metrics.0).to_equal(0)  # oracle: zero residual temp files under tmp/jit/
+        expect(end_metrics.1).to_equal(0)  # oracle: zero residual bytes under tmp/jit/

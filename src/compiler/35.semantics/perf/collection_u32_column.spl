@@ -1,0 +1,263 @@
+"""Project the canonical U32 plan within the declaration artifact that produced it."""
+use compiler.hir.hir_definitions.{HirStruct, HirExprKind, HirExpr, HirParam, HirBlock, HirStmtKind}
+use compiler.hir.function_cold_attrs_v1.{cold_verification_contract_v1}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.semantics.perf_facts.column_field_identity.{is_query_row}
+use compiler.semantics.perf.collection_plan.{CollectionPlan, CollectionPlanKind, validate_collection_plan, admit_collection_u32_range_indexed, admit_collection_bracket_chain}
+use compiler.semantics.perf.collection_plan_field_uses.{CollectionFieldStep, CollectionFieldUse, collection_plan_field_uses}
+use compiler.semantics.perf_facts.u32_range_field_identity.{U32DeclarationIndex}
+use std.common.processing.declared_u32_column.{ProcessingDeclaredU32Range, processing_declared_u32_schema}
+
+pub fn collection_declared_u32_range(plan: CollectionPlan, module_path: text, body_digest: text,
+        structs: Dict<SymbolId, HirStruct>) -> Result<ProcessingDeclaredU32Range, text>:
+    collection_declared_u32_range_indexed(plan, module_path, body_digest, U32DeclarationIndex.single_use(structs))
+
+pub fn collection_declared_u32_range_indexed(plan: CollectionPlan, module_path: text, body_digest: text,
+        index: U32DeclarationIndex) -> Result<ProcessingDeclaredU32Range, text>:
+    if plan.nodes.len() != 2 or plan.output_id != 1:
+        return Err("collection-column-requires-single-filter")
+    val checked = validate_collection_plan(plan)?
+    val node = plan.nodes[1]
+    if plan.nodes[0].kind != CollectionPlanKind.Source or node.kind != CollectionPlanKind.Filter or not node.u32_range.?:
+        return Err("collection-column-requires-declared-u32-range")
+    val range = node.u32_range.unwrap()
+    if not index.declarations.has(range.record_symbol):
+        return Err("collection-column-record-unavailable")
+    if not index.matches(range):
+        return Err("collection-column-declaration-mismatch")
+    # Numeric symbols have meaning only inside the exact module body.
+    val schema = processing_declared_u32_schema(module_path, body_digest, range.record_symbol.id)?
+    Ok(ProcessingDeclaredU32Range(schema: schema, member: range.field_name,
+        minimum: range.minimum, maximum: range.maximum))
+
+struct PlainUnaryQuery:
+    formal: HirParam
+    expression: HirExpr
+
+fn plain_unary_body_expression(body: HirBlock) -> Result<HirExpr, text>:
+    if body.has and body.stmts.len() == 0: return Ok(body.value)
+    if not body.has and body.stmts.len() == 1:
+        match body.stmts[0].kind:
+            case HirStmtKind.Expr(statement):
+                match statement.kind:
+                    case HirExprKind.Return(returned):
+                        if val value = returned: return Ok(value)
+                    case _: pass
+            case _: pass
+    Err("collection-query-requires-single-tail")
+
+fn _plain_unary_query(module: HirModule, id: SymbolId) -> Result<PlainUnaryQuery, text>:
+    if id.id < 0 or not module.functions.has(id): return Err("collection-query-function-unavailable")
+    val query = module.functions[id]
+    if query.symbol.id != id.id or query.params.len() != 1 or query.params[0].is_mutable or
+            query.params[0].has_default or query.params[0].symbol.id < 0 or query.type_params.len() != 0 or
+            query.is_generic_template or query.is_method or query.is_async or query.is_extern or
+            query.has_suspension or query.effects.len() != 0 or query.effect_region != "" or
+            query.unsafe_caps.len() != 0 or query.body.unsafe_caps.len() != 0 or
+            cold_verification_contract_v1(query.cold).? or query.cfg.len() != 0 or query.is_gpu_kernel:
+        return Err("collection-query-requires-plain-unary-function")
+    if query.func_attr.is_volatile or query.func_attr.is_no_reorder or query.func_attr.is_rt_hal:
+        return Err("collection-query-requires-plain-unary-function")
+    val expr = plain_unary_body_expression(query.body)?
+    if not expr.has_type_ or not hir_types_equal(query.return_type, expr.type_):
+        return Err("collection-query-output-schema-mismatch")
+    Ok(PlainUnaryQuery(formal: query.params[0], expression: expr))
+
+pub fn collection_unary_u32_query_plan(module: HirModule, id: SymbolId, declarations: U32DeclarationIndex) -> Result<CollectionPlan, text>:
+    """Describe a plain unary function whose complete tail filters exactly its batch formal."""
+    val query = _plain_unary_query(module, id)?
+    collection_query_formal_filter(query.expression, query.formal, id, declarations)
+
+pub fn collection_query_formal_filter(expr: HirExpr, param: HirParam, id: SymbolId,
+        declarations: U32DeclarationIndex) -> Result<CollectionPlan, text>:
+    val receiver = closed_filter_receiver(expr, param)?
+    if not filter_formal_reference(receiver, param): return Err("collection-query-receiver-mismatch")
+    admit_collection_u32_range_indexed(expr, id, "declared-unary-u32-v1", declarations)
+
+fn filter_formal_reference(receiver: HirExpr, param: HirParam) -> bool:
+    match receiver.kind:
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _): sym.id == param.symbol.id
+        case _: false
+
+fn closed_filter_receiver(expr: HirExpr, param: HirParam) -> Result<HirExpr, text>:
+    if param.is_mutable or param.has_default or param.symbol.id < 0: return Err("collection-query-receiver-mismatch")
+    match expr.kind:
+        case HirExprKind.MethodCall(receiver, "filter", args, _):
+            if not receiver.has_type_ or not hir_types_equal(receiver.type_, param.type_) or args.len() != 1:
+                return Err("collection-query-receiver-mismatch")
+            match args[0].value.kind:
+                case HirExprKind.Lambda(rows, _, captures):
+                    if rows.len() != 1 or captures.len() != 0 or not is_query_row(rows[0]) or rows[0].symbol.id == param.symbol.id:
+                        return Err("collection-query-requires-bracket-predicate")
+                case _: return Err("collection-query-requires-bracket-predicate")
+            return Ok(receiver)
+        case _: return Err("collection-query-requires-single-filter")
+
+pub struct DeclaredU32ScanRecipe:
+    batch: HirType
+    record: SymbolId
+    field: SymbolId
+    descriptor: ProcessingDeclaredU32Range
+    # @allow(primitive_api) Carries the proven empty scan outcome in the compiler recipe.
+    empty: bool
+
+pub fn collection_formal_u32_scan_recipe(expr: HirExpr, param: HirParam, id: SymbolId,
+        path: text, digest: text, declarations: U32DeclarationIndex) -> Result<DeclaredU32ScanRecipe, text>:
+    # Each exact logical filter retains its own predicate and row binder. Only
+    # intersect the physical bounds after validating each declaration and
+    # proving that the innermost source is this query's original batch.
+    var cursor = expr
+    var record = SymbolId(id: -1)
+    var field = SymbolId(id: -1)
+    var minimum = 0u32
+    var maximum = 0xffffffffu32
+    while true:
+        val receiver = closed_filter_receiver(cursor, param)?
+        val stage = admit_collection_u32_range_indexed(cursor, id, "declared-unary-u32-v1", declarations)?
+        val range = stage.nodes[1].u32_range.unwrap()
+        if field.id >= 0 and (record.id != range.record_symbol.id or field.id != range.field_symbol.id):
+            return Err("prepared-query-range-chain-requires-one-declared-field")
+        record = range.record_symbol
+        field = range.field_symbol
+        if range.minimum > minimum: minimum = range.minimum
+        if range.maximum < maximum: maximum = range.maximum
+        if filter_formal_reference(receiver, param):
+            val schema = processing_declared_u32_schema(path, digest, record.id)?
+            val empty = minimum > maximum
+            # For the explicit empty operation keep a real, validated source
+            # range. Inverted bounds never cross the public descriptor ABI.
+            val descriptor = ProcessingDeclaredU32Range(schema: schema, member: range.field_name,
+                minimum: if empty: range.minimum else: minimum, maximum: if empty: range.maximum else: maximum)
+            return Ok(DeclaredU32ScanRecipe(batch: param.type_, record: record, field: field, descriptor: descriptor, empty: empty))
+        match receiver.kind:
+            case HirExprKind.MethodCall(_, "filter", _, _): cursor = receiver
+            case _: return Err("collection-query-receiver-mismatch")
+    Err("collection-query-receiver-mismatch")
+
+pub fn collection_named_u32_scan_recipe(module: HirModule, id: SymbolId, digest: text,
+        declarations: U32DeclarationIndex) -> Result<DeclaredU32ScanRecipe, text>:
+    val query = _plain_unary_query(module, id)?
+    collection_formal_u32_scan_recipe(query.expression, query.formal, id, module.path, digest, declarations)
+
+fn _optional_projection_stage_field(plan: CollectionPlan, index: i64,
+        structs: Dict<SymbolId, HirStruct>, scalar: HirTypeKind,
+        named_nested: bool = false) -> Result<CollectionFieldStep, text>:
+    val wrong_type = if scalar == HirTypeKind.Str: "collection-join-requires-optional-text"
+        elif scalar == HirTypeKind.Float(64): "collection-reduction-requires-optional-f64"
+        else: "collection-reduction-requires-optional-u32"
+    val node = plan.nodes[index]
+    if node.kind != CollectionPlanKind.Map or not node.bracket.?:
+        return Err("collection-reduction-requires-single-projection")
+    if not node.output_type.?: return Err(wrong_type)
+    val output = node.output_type.unwrap()
+    val element = match output.kind:
+        case HirTypeKind.Array(value, extent):
+            if extent.?: return Err(wrong_type)
+            value
+        case _: return Err(wrong_type)
+    match element.kind:
+        case HirTypeKind.Optional(inner):
+            if inner.kind != scalar: return Err(wrong_type)
+        case _: return Err(wrong_type)
+    val uses = match collection_plan_field_uses(plan, structs):
+        case Ok(value): value
+        case Err(reason): return Err(reason)
+    match uses[index]:
+        # Source-read reporting treats any Optional wrapper as composite.
+        # The exact element-type check proves a single optional scalar here.
+        case CollectionFieldUse.Paths(reads, false, _):
+            if reads.len() == 1 and reads[0].steps.len() == 1:
+                val field = reads[0].steps[0]
+                if hir_types_equal(element, field.type_): return Ok(field)
+            # A named projector executes its original declaration. Its terminal
+            # member is a type witness only; inline reconstruction needs a direct member.
+            if named_nested and reads.len() == 1 and reads[0].steps.len() > 1 and node.call_arguments.len() == 1:
+                match node.call_arguments[0].value.kind:
+                    case HirExprKind.Lambda(_, body, captures):
+                        match body.kind:
+                            case HirExprKind.Field(_, _, _):
+                                val steps = reads[0].steps
+                                val field = steps[steps.len() - 1]
+                                if captures.len() == 0 and hir_types_equal(element, field.type_): return Ok(field)
+                            case _: pass
+                    case _: pass
+        case _: pass
+    Err("collection-reduction-field-declaration-mismatch")
+
+pub fn collection_unary_direct_optional_u32_projection_field(module: HirModule, id: SymbolId) -> Result<CollectionFieldStep, text>:
+    _collection_unary_direct_optional_projection_field(module, id, HirTypeKind.Int(32, false))
+
+pub fn collection_unary_direct_optional_f64_projection_field(module: HirModule, id: SymbolId) -> Result<CollectionFieldStep, text>:
+    _collection_unary_direct_optional_projection_field(module, id, HirTypeKind.Float(64))
+
+pub fn collection_unary_direct_optional_text_projection_field(module: HirModule, id: SymbolId) -> Result<CollectionFieldStep, text>:
+    _collection_unary_direct_optional_projection_field(module, id, HirTypeKind.Str)
+
+fn _collection_unary_direct_optional_projection_field(module: HirModule, id: SymbolId,
+        scalar: HirTypeKind) -> Result<CollectionFieldStep, text>:
+    val projection_required = if scalar == HirTypeKind.Str: "prepared-join-requires-positional-projection"
+        elif scalar == HirTypeKind.Float(64): "prepared-distinct-requires-positional-projection"
+        else: "prepared-window-requires-positional-projection"
+    val query = _plain_unary_query(module, id)?
+    val source = match query.expression.kind:
+        case HirExprKind.MethodCall(receiver, "map", _, _): receiver
+        case _: return Err(projection_required)
+    match source.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            if symbol.id != query.formal.symbol.id: return Err("collection-query-receiver-mismatch")
+        case _: return Err(projection_required)
+    if not source.has_type_ or not hir_types_equal(source.type_, query.formal.type_):
+        return Err("collection-query-receiver-mismatch")
+    val label = if scalar == HirTypeKind.Str: "optional-text-join-v1"
+        elif scalar == HirTypeKind.Float(64): "optional-f64-distinct-v1" else: "optional-u32-window-v1"
+    val plan = admit_collection_bracket_chain(query.expression, id, label, module.structs)?
+    if plan.nodes.len() != 2 or plan.output_id != 1: return Err(projection_required)
+    _optional_projection_stage_field(plan, 1, module.structs, scalar)
+
+enum OptionalU32ProjectionForm:
+    Inline
+    Named
+
+fn _collection_formal_optional_u32_projection_field(expr: HirExpr, formal: HirParam, id: SymbolId,
+        structs: Dict<SymbolId, HirStruct>, declarations: U32DeclarationIndex,
+        form: OptionalU32ProjectionForm) -> Result<CollectionFieldStep, text>:
+    """Authenticate a projection of the formal or its closed U32 range filter."""
+    if formal.is_mutable or formal.has_default or formal.symbol.id < 0:
+        return Err("collection-query-receiver-mismatch")
+    val receiver = match expr.kind:
+        case HirExprKind.MethodCall(input, "map", _, _): input
+        case _: return Err("collection-reduction-requires-single-projection")
+    val named = form == OptionalU32ProjectionForm.Named
+    var filtered = false
+    val source = match receiver.kind:
+        case HirExprKind.MethodCall(input, "filter", _, _):
+            if not named: return Err("collection-reduction-requires-single-projection")
+            filtered = true
+            input
+        case _: receiver
+    match source.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            if symbol.id != formal.symbol.id: return Err("collection-query-receiver-mismatch")
+        case _: return Err("collection-query-receiver-mismatch")
+    if not source.has_type_ or not hir_types_equal(source.type_, formal.type_):
+        return Err("collection-query-receiver-mismatch")
+    val plan = admit_collection_bracket_chain(expr, id, "optional-u32-reduction-v1", structs)?
+    val output = if filtered: 2 else: 1
+    if plan.nodes.len() != output + 1 or plan.output_id != output or plan.nodes[0].kind != CollectionPlanKind.Source:
+        return Err("collection-reduction-requires-single-projection")
+    if filtered:
+        if plan.nodes[1].kind != CollectionPlanKind.Filter:
+            return Err("collection-reduction-requires-range-before-projection")
+        _ = collection_query_formal_filter(receiver, formal, id, declarations)?
+    _optional_projection_stage_field(plan, output, structs, HirTypeKind.Int(32, false), named)
+
+pub fn collection_formal_direct_optional_u32_projection_field(expr: HirExpr, formal: HirParam, id: SymbolId,
+        structs: Dict<SymbolId, HirStruct>, declarations: U32DeclarationIndex) -> Result<CollectionFieldStep, text>:
+    _collection_formal_optional_u32_projection_field(expr, formal, id, structs, declarations, OptionalU32ProjectionForm.Inline)
+
+pub fn collection_unary_optional_u32_projection_field(module: HirModule, id: SymbolId,
+        declarations: U32DeclarationIndex) -> Result<CollectionFieldStep, text>:
+    val query = _plain_unary_query(module, id)?
+    _collection_formal_optional_u32_projection_field(query.expression, query.formal, id, module.structs, declarations,
+        OptionalU32ProjectionForm.Named)

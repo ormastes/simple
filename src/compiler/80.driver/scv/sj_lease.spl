@@ -1,0 +1,81 @@
+# Exclusive repository lease for cooperating writers in a trusted private checkout.
+# The shared holder record is informational. Only the unrecorded generation
+# returned by acquisition can consume its generation-specific release claim.
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex, secure_entropy_hex_valid}
+use std.nogc_sync_mut.io.dir_entry_ops.{directory_create_mode, directory_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_fsync, directory_fsync, file_read_regular_no_follow_bounded}
+
+fn _sj_label_valid(label: text) -> bool:
+    if label.byte_len() < 1 or label.byte_len() > 192: return false
+    for i in 0..label.byte_len():
+        val b = label.byte_at(i)
+        if b < 32 or b > 126: return false
+    true
+
+fn _sj_root_valid(root: text) -> bool:
+    root != "" and not root.contains("\u{0}") and dir_is_real_no_follow(root)
+
+fn _sj_marker(leaf: text) -> text:
+    match file_read_regular_no_follow_bounded("{leaf}/holder", 300):
+        case Ok(value): value
+        case Err(_): ""
+
+pub fn scv_sj_lease_holder(root: text) -> text:
+    if not _sj_root_valid(root) or not dir_is_real_no_follow("{root}/.sj") or not dir_is_real_no_follow("{root}/.sj/lease"): return "unknown"
+    val rows = _sj_marker("{root}/.sj/lease").split("\n")
+    if rows.len() >= 3 and rows[0] == "sj-lease-v2" and _sj_label_valid(rows[2]): return rows[2]
+    "unknown"
+
+# The presence of both exact generation records is a predicate for an existing handle.
+@allow(primitive_api)
+pub fn scv_sj_lease_owns(root: text, generation: text) -> bool:
+    if not secure_entropy_hex_valid(generation) or not _sj_root_valid(root): return false
+    val leaf = "{root}/.sj/lease"
+    if not dir_is_real_no_follow("{root}/.sj") or not dir_is_real_no_follow(leaf): return false
+    val id = sha256_text(generation)
+    val marker = _sj_marker(leaf)
+    val rows = marker.split("\n")
+    if rows.len() < 3: return false
+    val label = rows[2]
+    if not _sj_label_valid(label) or marker != "sj-lease-v2\n{id}\n{label}\n": return false
+    match file_read_regular_no_follow_bounded("{leaf}/claim-{id}", 300):
+        case Ok(value): value == marker
+        case Err(_): false
+
+pub fn scv_sj_lease_begin(root: text, label: text) -> Result<text, text>:
+    if not _sj_label_valid(label) or not _sj_root_valid(root): return Err("SCVDB_STORE_LEASE_SCOPE")
+    val generation = random_hex(16) ?? ""
+    if not secure_entropy_hex_valid(generation): return Err("SCVDB_STORE_ENTROPY")
+    val sj = "{root}/.sj"
+    val parent_status = directory_create_mode(sj, 0o700)
+    if parent_status != 0 and parent_status != -17: return Err("SCVDB_STORE_LEASE_PARENT")
+    if not dir_is_real_no_follow(sj) or not directory_fsync(root): return Err("SCVDB_STORE_LEASE_PARENT")
+    val leaf = "{sj}/lease"
+    val made = directory_create_mode(leaf, 0o700)
+    if made == -17: return Err("SCVDB_STORE_BUSY")
+    if made != 0: return Err("SCVDB_STORE_LEASE_CREATE")
+    # Any subsequent failure leaves the leaf occupied for offline inspection.
+    val id = sha256_text(generation)
+    val marker = "sj-lease-v2\n{id}\n{label}\n"
+    val claim = "{leaf}/claim-{id}"
+    if not file_create_exclusive("{leaf}/holder", marker) or not file_create_exclusive(claim, marker): return Err("SCVDB_STORE_LEASE_ACQUIRE_UNCERTAIN")
+    if not file_fsync("{leaf}/holder") or not file_fsync(claim) or not directory_fsync(leaf) or not directory_fsync(sj): return Err("SCVDB_STORE_LEASE_ACQUIRE_UNCERTAIN")
+    if _sj_marker(leaf) != marker or not scv_sj_lease_owns(root, generation): return Err("SCVDB_STORE_LEASE_ACQUIRE_UNCERTAIN")
+    Ok(generation)
+
+pub fn scv_sj_lease_finish(root: text, generation: text) -> Result<(), text>:
+    if not scv_sj_lease_owns(root, generation): return Err("SCVDB_STORE_LEASE_IDENTITY")
+    val sj = "{root}/.sj"
+    val leaf = "{sj}/lease"
+    val id = sha256_text(generation)
+    # The unlink winner alone may touch the shared names. A delayed duplicate
+    # cannot consume its old claim inside a subsequent generation.
+    if directory_remove("{leaf}/claim-{id}") != 0: return Err("SCVDB_STORE_LEASE_RELEASE_CLAIM")
+    if directory_remove("{leaf}/holder") != 0: return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
+    # A foreign child prevents rmdir and remains intact, blocking admission.
+    if directory_remove(leaf) != 0: return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
+    # Only the parent barrier follows rmdir; a successor may already own leaf.
+    if not directory_fsync(sj): return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
+    Ok(())

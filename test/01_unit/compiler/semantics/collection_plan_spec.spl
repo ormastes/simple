@@ -1,0 +1,223 @@
+"""
+## Purpose and audience
+Executable spec of logical CollectionPlan validation for the compiler engineers
+who own `src/compiler/35.semantics/perf/collection_plan.spl` (REQ-007, the
+logical CollectionPlan). The plan is a typed DAG of Source and operator nodes.
+The spec pins which plans validate (backward-only references, canonical node
+ids, a final output node, bound sources and operation symbols, structurally
+equal types at distinct spans) and which missing rewrite proofs are reported as
+explicit blockers (equality, alias, allocation, key type, profitability,
+evidence receipt) instead of authorizing a transform.
+
+## Operator workflow
+Run `simple test test/01_unit/compiler/semantics/collection_plan_spec.spl`.
+The plan_test_* helpers build nodes by hand with a populated output type, a
+source expression for Source nodes, and an operation symbol for operators; the
+negative scenarios clear exactly the field they test, and the positive controls
+reject an implementation that reports every binding as missing.
+
+## Compatibility and limitations
+These unit scenarios do not prove production extraction, MIR lowering, backend
+execution, callback semantics, or any NFR. The full CP-007 acceptance rows stay
+in `doc/03_plan/sys_test/collection_planner.md` and are not closed here. Source
+typing regressions (a node type that disagrees with its expression, an untyped
+retained expression) were authored before the source fix; the loop-origin spec
+covers the matching Bool-output regression.
+
+## Verification guidance and troubleshooting
+A failing structural scenario means a forward reference, wrong operator arity,
+non-canonical node id, invalid root, missing binding, or disconnected node was
+admitted, or a structurally equal type was refused. A failing blocker scenario
+means a missing proof (key type, operation symbol, source binding, output type,
+alias, profitability, evidence) was hidden, or a supplied binding was reported
+as missing.
+"""
+# @req REQ-007
+# @cover src/compiler/35.semantics/perf/collection_plan.spl
+# Lifecycle: doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/03_plan/sys_test/collection_planner.md ;
+# doc/04_architecture/collection_planner.md ;
+# doc/05_design/collection_planner_source_cardinality.md
+# @manual_section: collection-plan-structure
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.semantics.perf_facts.types.{HirPerfEffectFacts, HirPerfCostClass, HirPerfCardinality, HirPerfAllocationClass}
+use compiler.semantics.perf.collection_plan.*
+
+fn plan_test_facts() -> CollectionPlanFacts:
+    CollectionPlanFacts(
+        effects: HirPerfEffectFacts(
+            reads: true, writes: false, allocates: false, throws: false,
+            suspends: false, observable: false, unknown: false),
+        cost: HirPerfCostClass.LinearReceiver,
+        cardinality: HirPerfCardinality.SameAsReceiver,
+        allocation: HirPerfAllocationClass.Unknown,
+        order: CollectionPlanOrder.PreservesInput,
+        uniqueness: CollectionPlanUniqueness.MayRepeat,
+        equality_proven: false, alias_proven: false,
+        callback_pure: false, escape_proven: false,
+        profitability_proven: false, evidence_receipt: "")
+
+fn plan_test_node(id: i64, kind: CollectionPlanKind, inputs: [i64]) -> CollectionPlanNode:
+    val output_type = HirType(kind: HirTypeKind.Unit, span: Span.default())
+    var source_expr: HirExpr? = nil
+    var operation_symbol_id: i64? = Some(id + 10)
+    match kind:
+        case CollectionPlanKind.Source:
+            source_expr = Some(HirExpr(
+                kind: HirExprKind.NamedVar(SymbolId(id: id + 20), "items"),
+                has_type_: true, type_: output_type, span: Span.default()))
+            operation_symbol_id = nil
+        case _: pass_do_nothing
+    CollectionPlanNode(
+        id: id, kind: kind, inputs: inputs, source_span: Span.default(),
+        source_expr: source_expr, call_arguments: [],
+        operation_symbol_id: operation_symbol_id,
+        output_type: Some(output_type), key_type: nil,
+        facts: plan_test_facts())
+
+fn plan_test_plan(nodes: [CollectionPlanNode], output_id: i64) -> CollectionPlan:
+    CollectionPlan(
+        function_symbol_id: 7, registry_version: "collection-cost-v1",
+        nodes: nodes, output_id: output_id)
+
+describe "CollectionPlan structural contract":
+    it "rejects a source output type that disagrees with its expression":
+        # @req REQ-007
+        # @capture(statistics): validation verdict after the source output type is changed to Bool
+        step("Reject stale source output metadata")
+        var source = plan_test_node(0, CollectionPlanKind.Source, [])
+        source.output_type = Some(HirType(kind: HirTypeKind.Bool, span: Span.default()))
+        expect(validate_collection_plan(plan_test_plan([source], 0)).is_err()).to_equal(true)
+
+    it "rejects an untyped retained source expression":
+        # @req REQ-007
+        # @capture(statistics): validation verdict for a retained source expression whose typing flag is cleared
+        step("Require actual HIR typing rather than only a node output type")
+        var source = plan_test_node(0, CollectionPlanKind.Source, [])
+        var expr = source.source_expr.unwrap()
+        expr.has_type_ = false
+        source.source_expr = Some(expr)
+        expect(validate_collection_plan(plan_test_plan([source], 0)).is_err()).to_equal(true)
+
+    it "accepts structurally equal source types at distinct spans":
+        # @req REQ-007
+        # @capture(statistics): validation verdict for equal array types declared at different spans
+        step("Ignore source locations while comparing type structure")
+        var source = plan_test_node(0, CollectionPlanKind.Source, [])
+        var expr = source.source_expr.unwrap()
+        val first = HirType(kind: HirTypeKind.Int(64, true), span: Span.at(1, 2, 3))
+        expr.type_ = HirType(kind: HirTypeKind.Array(first, nil), span: Span.at(4, 5, 6))
+        source.source_expr = Some(expr)
+        val second = HirType(kind: HirTypeKind.Int(64, true), span: Span.at(7, 8, 9))
+        source.output_type = Some(HirType(kind: HirTypeKind.Array(second, nil), span: Span.at(10, 11, 12)))
+        expect(validate_collection_plan(plan_test_plan([source], 0)).is_ok()).to_equal(true)
+
+    it "accepts a source followed by a unary filter":
+        # @req REQ-007
+        # @capture(statistics): validation verdict for a Source followed by a Filter node
+        step("Validate a backward-only logical plan")
+        val plan = plan_test_plan([
+            plan_test_node(0, CollectionPlanKind.Source, []),
+            plan_test_node(1, CollectionPlanKind.Filter, [0])
+        ], 1)
+        expect(validate_collection_plan(plan).is_ok()).to_equal(true)
+
+    it "rejects forward references and wrong operator arity":
+        # @req REQ-007
+        # @capture(statistics): validation verdicts for a self-referencing filter and for a join with one input
+        step("Prevent cyclic and malformed plans before optimization")
+        val forward = plan_test_plan([
+            plan_test_node(0, CollectionPlanKind.Source, []),
+            plan_test_node(1, CollectionPlanKind.Filter, [1])
+        ], 1)
+        expect(validate_collection_plan(forward).is_err()).to_equal(true)
+        val wrong_arity = plan_test_plan([
+            plan_test_node(0, CollectionPlanKind.Source, []),
+            plan_test_node(1, CollectionPlanKind.JoinBy, [0])
+        ], 1)
+        expect(validate_collection_plan(wrong_arity).is_err()).to_equal(true)
+
+    it "rejects invalid roots and noncanonical node identities":
+        # @req REQ-007
+        # @capture(statistics): validation verdicts for an out-of-range output id and for a node id that differs from its position
+        step("Keep plan references stable for the later MIR planner")
+        val source = plan_test_node(0, CollectionPlanKind.Source, [])
+        expect(validate_collection_plan(plan_test_plan([source], 1)).is_err()).to_equal(true)
+        val wrong_id = plan_test_node(3, CollectionPlanKind.Source, [])
+        expect(validate_collection_plan(plan_test_plan([wrong_id], 0)).is_err()).to_equal(true)
+
+    it "rejects missing bindings and disconnected plan nodes":
+        # @req REQ-007
+        # @capture(statistics): validation verdicts for a missing source expression, a missing operation symbol, and a disconnected source
+        step("Require typed bindings and one path from each node to the output")
+        var missing_source = plan_test_node(0, CollectionPlanKind.Source, [])
+        missing_source.source_expr = nil
+        expect(validate_collection_plan(plan_test_plan([missing_source], 0)).is_err()).to_equal(true)
+        var missing_operation = plan_test_node(1, CollectionPlanKind.Filter, [0])
+        missing_operation.operation_symbol_id = nil
+        expect(validate_collection_plan(plan_test_plan([
+            plan_test_node(0, CollectionPlanKind.Source, []), missing_operation
+        ], 1)).is_err()).to_equal(true)
+        expect(validate_collection_plan(plan_test_plan([
+            plan_test_node(0, CollectionPlanKind.Source, []),
+            plan_test_node(1, CollectionPlanKind.Source, []),
+            plan_test_node(2, CollectionPlanKind.Filter, [0])
+        ], 2)).is_err()).to_equal(true)
+
+    it "keeps missing typed keys visible while rejecting nonfinal outputs":
+        # @req REQ-007
+        # @capture(statistics): validation verdicts and the unproven-fact text for a DistinctBy plan and a nonfinal output
+        step("Retain unknown key evidence for explanation without authorizing a rewrite")
+        val keyed = plan_test_plan([
+            plan_test_node(0, CollectionPlanKind.Source, []),
+            plan_test_node(1, CollectionPlanKind.DistinctBy, [0])
+        ], 1)
+        expect(validate_collection_plan(keyed).is_ok()).to_equal(true)
+        expect(collection_plan_unproven_facts(keyed.nodes[1])).to_contain("key type")
+        expect(validate_collection_plan(plan_test_plan([
+            plan_test_node(0, CollectionPlanKind.Source, []),
+            plan_test_node(1, CollectionPlanKind.Filter, [0])
+        ], 0)).is_err()).to_equal(true)
+
+    it "reports missing rewrite proofs without authorizing a transform":
+        # @req REQ-007
+        # @capture(statistics): unproven-fact list for a node with no output type and no source binding
+        step("Expose absent equality, alias, and profitability evidence")
+        var node = plan_test_node(0, CollectionPlanKind.Source, [])
+        node.output_type = nil
+        node.source_expr = nil
+        val missing = collection_plan_unproven_facts(node)
+        expect(missing).to_contain("equality")
+        expect(missing).to_contain("allocation")
+        expect(missing).to_contain("output type")
+        expect(missing).to_contain("source binding")
+        expect(missing).to_contain("alias")
+        expect(missing).to_contain("profitability")
+        expect(missing).to_contain("evidence receipt")
+
+    it "requires a typed key for equality planning":
+        # @req REQ-007
+        # @capture(statistics): unproven-fact list for an IndexBy node lacking a key type and an operation symbol
+        step("Keep an index candidate blocked until its key type is resolved")
+        var node = plan_test_node(1, CollectionPlanKind.IndexBy, [0])
+        node.operation_symbol_id = nil
+        expect(collection_plan_unproven_facts(node)).to_contain("key type")
+        expect(collection_plan_unproven_facts(node)).to_contain("operation symbol")
+
+    it "distinguishes existing typed bindings from absent rewrite proofs":
+        # @req REQ-007
+        # @capture(statistics): unproven-fact lists for a bound Source node and a bound IndexBy node
+        step("Keep provided source and operation bindings out of the missing-proof list")
+        val source = plan_test_node(0, CollectionPlanKind.Source, [])
+        val source_missing = collection_plan_unproven_facts(source)
+        expect(source_missing.contains("output type")).to_be(false)
+        expect(source_missing.contains("source binding")).to_be(false)
+        expect(source_missing).to_contain("alias")
+        val operation = plan_test_node(1, CollectionPlanKind.IndexBy, [0])
+        val operation_missing = collection_plan_unproven_facts(operation)
+        expect(operation_missing.contains("operation symbol")).to_be(false)
+        expect(operation_missing).to_contain("key type")

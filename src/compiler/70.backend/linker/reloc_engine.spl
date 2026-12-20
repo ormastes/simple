@@ -1,0 +1,1544 @@
+# Relocation Engine
+#
+# Applies ELF relocation formulas to section bytes. Pure computation —
+# caller owns the output buffer. x86_64 S+A / S+A-P formulas delegate to
+# smf_reloc_compute (gpu_smf/smf_reloc_formulas.spl), the single value
+# oracle — out-of-width results REJECT, never mask. aarch64 covers ABS64/
+# ABS32/CALL26 plus the ADRP+ADD/LDR page-relative pair
+# (ADR_PREL_PG_HI21/ADD_ABS_LO12_NC/LDST64_ABS_LO12_NC). RISC-V paired
+# PCREL low relocations require the ELF driver's high-place index; this
+# context-free evaluator rejects them rather than guessing an adjacent high.
+
+use compiler.backend.linker.elf_parser.{ElfRelocation, elf_reloc_sym, elf_reloc_type}
+use compiler.backend.linker.smf_writer.{RelocationType}
+use compiler.backend.linker.riscv_static_reloc.{riscv_static_width, riscv_static_delta, riscv_static_branch, riscv_static_arithmetic}
+use compiler.backend.linker.gpu_smf.smf_reloc_formulas.{
+    smf_reloc_compute, smf_reloc_compute_rel64, smf_reloc_compute_abs32s,
+    smf_reloc_compute_rel_signed, smf_reloc_compute_abs_unsigned
+}
+
+# ============================================================================
+# x86_64 Relocation Types (elf.h R_X86_64_*)
+# ============================================================================
+
+val R_X86_64_NONE: i64       = 0
+val R_X86_64_64: i64         = 1   # S + A
+val R_X86_64_PC32: i64       = 2   # S + A - P
+val R_X86_64_PC64: i64       = 24  # S + A - P
+val R_X86_64_GOTOFF64: i64   = 25  # S + A - GOT (64-bit)
+val R_X86_64_GOTPC32: i64    = 26  # GOT + A - P (S is the synthesized GOT base)
+val R_X86_64_GOT32: i64      = 3
+val R_X86_64_GOT64: i64      = 27  # G + A (64-bit GOT-entry offset)
+val R_X86_64_GOTPCREL64: i64 = 28  # G + GOT + A - P (64-bit)
+val R_X86_64_GOTPC64: i64    = 29  # GOT + A - P (64-bit)
+val R_X86_64_GOTPLT64: i64   = 30  # G + A; requests a PLT for global functions
+val R_X86_64_PLTOFF64: i64   = 31  # L + A - GOT (64-bit)
+val R_X86_64_SIZE32: i64     = 32  # Z + A (checked unsigned 32-bit)
+val R_X86_64_SIZE64: i64     = 33  # Z + A (64-bit)
+val R_X86_64_PLT32: i64      = 4   # L + A - P (treated as S + A - P for static)
+val R_X86_64_32: i64         = 10  # S + A (truncated u32)
+val R_X86_64_32S: i64        = 11  # S + A (checked signed 32-bit)
+val R_X86_64_16: i64         = 12  # S + A (checked unsigned 16-bit)
+val R_X86_64_PC16: i64       = 13  # S + A - P (checked signed 16-bit)
+val R_X86_64_8: i64          = 14  # S + A (checked unsigned 8-bit)
+val R_X86_64_PC8: i64        = 15  # S + A - P (checked signed 8-bit)
+val R_X86_64_DTPMOD64: i64   = 16  # TLS module identifier (64-bit word)
+val R_X86_64_DTPOFF64: i64   = 17  # Offset from TLS block start (64-bit word)
+val R_X86_64_TPOFF64: i64    = 18  # Offset from thread pointer (64-bit word)
+val R_X86_64_GOTPCREL: i64   = 9   # G + GOT + A - P
+val R_X86_64_GOTPCRELX: i64  = 41  # G + GOT + A - P (relaxable; linker may rewrite to PC32)
+val R_X86_64_REX_GOTPCRELX: i64 = 42  # G + GOT + A - P (relaxable, REX-prefixed)
+val R_X86_64_CODE_4_GOTPCRELX: i64 = 43  # G + GOT + A - P (4-byte prefix, unrelaxed)
+val R_X86_64_CODE_4_GOTTPOFF: i64 = 44   # IE TLS GOT slot + A - P (4-byte prefix)
+val R_X86_64_CODE_6_GOTTPOFF: i64 = 50   # IE TLS GOT slot + A - P (6-byte prefix)
+
+# ============================================================================
+# ARM32 Relocation Types (AAELF32 subset)
+# ============================================================================
+
+val R_ARM_NONE: i64 = 0
+val R_ARM_PC24: i64 = 1       # S + A - P, ARM B/BL imm24
+val R_ARM_ABS32: i64 = 2      # S + A
+val R_ARM_REL32: i64 = 3      # S + A - P
+val R_ARM_ABS16: i64 = 5      # S + A, signed-or-unsigned 16-bit data
+val R_ARM_ABS8: i64 = 8       # S + A, signed-or-unsigned 8-bit data
+val R_ARM_THM_CALL: i64 = 10  # S + A - P, Thumb-2 BL/BLX
+val R_ARM_THM_PC8: i64 = 11   # S + A - Pa, Thumb literal/ADR imm8 * 4
+val R_ARM_CALL: i64 = 28      # S + A - P, ARM BL/BLX imm24
+val R_ARM_JUMP24: i64 = 29    # S + A - P, ARM B imm24
+val R_ARM_THM_JUMP24: i64 = 30
+val R_ARM_TARGET1: i64 = 38    # bare-metal default: R_ARM_ABS32
+val R_ARM_V4BX: i64 = 40       # linker marker; instruction bytes are unchanged
+val R_ARM_PREL31: i64 = 42     # (S + A - P) in signed low 31 bits
+val R_ARM_MOVW_ABS_NC: i64 = 43
+val R_ARM_MOVT_ABS: i64 = 44
+val R_ARM_MOVW_PREL_NC: i64 = 45
+val R_ARM_MOVT_PREL: i64 = 46
+val R_ARM_THM_MOVW_ABS_NC: i64 = 47
+val R_ARM_THM_MOVT_ABS: i64 = 48
+val R_ARM_THM_MOVW_PREL_NC: i64 = 49
+val R_ARM_THM_MOVT_PREL: i64 = 50
+val R_ARM_THM_PC12: i64 = 54  # S + A - Pa, signed Thumb-2 literal imm12
+val R_ARM_THM_JUMP11: i64 = 102 # S + A - P, Thumb-1 unconditional B imm11
+val R_ARM_THM_JUMP8: i64 = 103  # S + A - P, Thumb-1 conditional B imm8
+val R_ARM_THM_JUMP19: i64 = 51  # S + A - P, Thumb-2 conditional B.W imm21
+
+# i386 (psABI, SHT_REL implicit addends; the parser extracts A from the field)
+val R_386_NONE: i64 = 0
+val R_386_32: i64 = 1        # S + A
+val R_386_PC32: i64 = 2      # S + A - P
+val R_386_GOT32: i64 = 3     # G + A - GOT (driver: S = slot, P = GOT)
+val R_386_PLT32: i64 = 4     # L + A - P (static: S + A - P)
+val R_386_GOTOFF: i64 = 9    # S + A - GOT (driver: P = GOT)
+val R_386_GOTPC: i64 = 10    # GOT + A - P (driver: S = GOT)
+val R_386_16: i64 = 20
+val R_386_PC16: i64 = 21
+val R_386_8: i64 = 22
+val R_386_PC8: i64 = 23
+val R_386_GOT32X: i64 = 43   # relaxable GOT32 (applied unrelaxed)
+
+# ============================================================================
+# AArch64 Relocation Types (subset)
+# ============================================================================
+
+val R_AARCH64_NONE: i64      = 0
+val R_AARCH64_ABS64: i64     = 257  # S + A
+val R_AARCH64_ABS32: i64     = 258  # S + A (checked signed-or-unsigned 32-bit)
+val R_AARCH64_ABS16: i64     = 259  # S + A (checked signed-or-unsigned 16-bit)
+val R_AARCH64_LDST8_ABS_LO12_NC: i64 = 278   # (S+A) & 0xfff, into imm12 (byte, unscaled)
+val R_AARCH64_TSTBR14: i64      = 279  # S + A - P, TBZ/TBNZ imm14
+val R_AARCH64_CONDBR19: i64     = 280  # S + A - P, conditional branch imm19
+val R_AARCH64_JUMP26: i64    = 282  # S + A - P (bits 27:2), B — same formula as CALL26
+val R_AARCH64_CALL26: i64    = 283  # S + A - P (bits 27:2), BL
+val R_AARCH64_LDST16_ABS_LO12_NC: i64 = 284  # ((S+A) & 0xfff) >> 1, into imm12 (2-byte scaled)
+val R_AARCH64_LDST32_ABS_LO12_NC: i64 = 285  # ((S+A) & 0xfff) >> 2, into imm12 (4-byte scaled)
+val R_AARCH64_LD_PREL_LO19: i64 = 273  # S + A - P, literal-load imm19
+val R_AARCH64_ADR_PREL_LO21: i64 = 274  # S + A - P, split immlo[1:0]/immhi[20:2]
+val R_AARCH64_ADR_PREL_PG_HI21: i64 = 275  # (Page(S+A) - Page(P)) >> 12, split immlo[1:0]/immhi[20:2]
+val R_AARCH64_ADR_PREL_PG_HI21_NC: i64 = 276
+val R_AARCH64_ADD_ABS_LO12_NC: i64 = 277   # (S+A) & 0xfff, into imm12
+val R_AARCH64_LDST64_ABS_LO12_NC: i64 = 286  # ((S+A) & 0xfff) >> 3, into imm12 (8-byte scaled)
+val R_AARCH64_MOVW_PREL_G0: i64 = 287
+val R_AARCH64_MOVW_PREL_G0_NC: i64 = 288
+val R_AARCH64_MOVW_PREL_G1: i64 = 289
+val R_AARCH64_MOVW_PREL_G1_NC: i64 = 290
+val R_AARCH64_MOVW_PREL_G2: i64 = 291
+val R_AARCH64_MOVW_PREL_G2_NC: i64 = 292
+val R_AARCH64_MOVW_PREL_G3: i64 = 293
+val R_AARCH64_LDST128_ABS_LO12_NC: i64 = 299 # ((S+A) & 0xfff) >> 4, into imm12 (16-byte scaled)
+val R_AARCH64_PREL64: i64    = 260  # S + A - P (64-bit data)
+val R_AARCH64_PREL32: i64    = 261  # S + A - P (32-bit data, e.g. .eh_frame)
+val R_AARCH64_PREL16: i64    = 262  # S + A - P (checked signed 16-bit)
+val R_AARCH64_MOVW_UABS_G0: i64 = 263
+val R_AARCH64_MOVW_UABS_G0_NC: i64 = 264
+val R_AARCH64_MOVW_UABS_G1: i64 = 265
+val R_AARCH64_MOVW_UABS_G1_NC: i64 = 266
+val R_AARCH64_MOVW_UABS_G2: i64 = 267
+val R_AARCH64_MOVW_UABS_G2_NC: i64 = 268
+val R_AARCH64_MOVW_UABS_G3: i64 = 269
+val R_AARCH64_MOVW_SABS_G0: i64 = 270
+val R_AARCH64_MOVW_SABS_G1: i64 = 271
+val R_AARCH64_MOVW_SABS_G2: i64 = 272
+val R_AARCH64_MOVW_GOTOFF_G0: i64 = 300
+val R_AARCH64_MOVW_GOTOFF_G0_NC: i64 = 301
+val R_AARCH64_MOVW_GOTOFF_G1: i64 = 302
+val R_AARCH64_MOVW_GOTOFF_G1_NC: i64 = 303
+val R_AARCH64_MOVW_GOTOFF_G2: i64 = 304
+val R_AARCH64_MOVW_GOTOFF_G2_NC: i64 = 305
+val R_AARCH64_MOVW_GOTOFF_G3: i64 = 306
+val R_AARCH64_GOTREL64: i64 = 307
+val R_AARCH64_GOTREL32: i64 = 308
+val R_AARCH64_GOT_LD_PREL19: i64 = 309  # G(GDAT(S+A)) - P, literal-load imm19
+val R_AARCH64_LD64_GOTOFF_LO15: i64 = 310 # G(GDAT(S+A)) - GOT, LDR imm12
+val R_AARCH64_ADR_GOT_PAGE: i64 = 311      # Page(G(GDAT(S+A))) - Page(P), ADRP encoding
+val R_AARCH64_LD64_GOT_LO12_NC: i64 = 312  # G(GDAT(S+A)) & 0xff8, LDR imm12 (8-byte scaled)
+val R_AARCH64_LD64_GOTPAGE_LO15: i64 = 313 # G(GDAT(S+A)) - Page(GOT), LDR imm12
+val R_AARCH64_PLT32: i64       = 314  # L + A - P (checked signed 32-bit data)
+val R_AARCH64_GOTPCREL32: i64  = 315  # G(GDAT(S)) - P + A (checked signed 32-bit data)
+val R_AARCH64_TLSLD_MOVW_DTPREL_G2: i64 = 523
+val R_AARCH64_TLSLD_MOVW_DTPREL_G1: i64 = 524
+val R_AARCH64_TLSLD_MOVW_DTPREL_G1_NC: i64 = 525
+val R_AARCH64_TLSLD_MOVW_DTPREL_G0: i64 = 526
+val R_AARCH64_TLSLD_MOVW_DTPREL_G0_NC: i64 = 527
+val R_AARCH64_TLSLD_ADD_DTPREL_HI12: i64 = 528
+val R_AARCH64_TLSLD_ADD_DTPREL_LO12: i64 = 529
+val R_AARCH64_TLSLD_ADD_DTPREL_LO12_NC: i64 = 530
+val R_AARCH64_TLSLD_LDST8_DTPREL_LO12: i64 = 531
+val R_AARCH64_TLSLD_LDST8_DTPREL_LO12_NC: i64 = 532
+val R_AARCH64_TLSLD_LDST16_DTPREL_LO12: i64 = 533
+val R_AARCH64_TLSLD_LDST16_DTPREL_LO12_NC: i64 = 534
+val R_AARCH64_TLSLD_LDST32_DTPREL_LO12: i64 = 535
+val R_AARCH64_TLSLD_LDST32_DTPREL_LO12_NC: i64 = 536
+val R_AARCH64_TLSLD_LDST64_DTPREL_LO12: i64 = 537
+val R_AARCH64_TLSLD_LDST64_DTPREL_LO12_NC: i64 = 538
+val R_AARCH64_TLSIE_MOVW_GOTTPREL_G1: i64 = 539
+val R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC: i64 = 540
+val R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21: i64 = 541
+val R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC: i64 = 542
+val R_AARCH64_TLSIE_LD_GOTTPREL_PREL19: i64 = 543
+val R_AARCH64_TLSLE_MOVW_TPREL_G2: i64 = 544
+val R_AARCH64_TLSLE_MOVW_TPREL_G1: i64 = 545
+val R_AARCH64_TLSLE_MOVW_TPREL_G1_NC: i64 = 546
+val R_AARCH64_TLSLE_MOVW_TPREL_G0: i64 = 547
+val R_AARCH64_TLSLE_MOVW_TPREL_G0_NC: i64 = 548
+val R_AARCH64_TLSLE_ADD_TPREL_HI12: i64 = 549
+val R_AARCH64_TLSLE_ADD_TPREL_LO12: i64 = 550
+val R_AARCH64_TLSLE_ADD_TPREL_LO12_NC: i64 = 551
+val R_AARCH64_TLSLE_LDST8_TPREL_LO12: i64 = 552
+val R_AARCH64_TLSLE_LDST8_TPREL_LO12_NC: i64 = 553
+val R_AARCH64_TLSLE_LDST16_TPREL_LO12: i64 = 554
+val R_AARCH64_TLSLE_LDST16_TPREL_LO12_NC: i64 = 555
+val R_AARCH64_TLSLE_LDST32_TPREL_LO12: i64 = 556
+val R_AARCH64_TLSLE_LDST32_TPREL_LO12_NC: i64 = 557
+val R_AARCH64_TLSLE_LDST64_TPREL_LO12: i64 = 558
+val R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC: i64 = 559
+val R_AARCH64_TLSLE_LDST128_TPREL_LO12: i64 = 570
+val R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC: i64 = 571
+val R_AARCH64_TLSLD_LDST128_DTPREL_LO12: i64 = 572
+val R_AARCH64_TLSLD_LDST128_DTPREL_LO12_NC: i64 = 573
+val R_AARCH64_TLS_DTPMOD64: i64 = 1028
+val R_AARCH64_TLS_DTPREL64: i64 = 1029
+val R_AARCH64_TLS_TPREL64: i64 = 1030
+
+# ============================================================================
+# RISC-V Relocation Types (subset)
+# ============================================================================
+
+val R_RISCV_NONE: i64        = 0
+val R_RISCV_32: i64          = 1   # S + A (u32)
+val R_RISCV_64: i64          = 2   # S + A
+val R_RISCV_CALL: i64        = 18  # S + A - P (auipc+jalr pair)
+val R_RISCV_CALL_PLT: i64    = 19  # resolved S/PLT + A - P (auipc+jalr pair)
+val R_RISCV_PCREL_HI20: i64  = 23  # S + A - P (bits 31:12)
+val R_RISCV_PCREL_LO12_I: i64 = 24 # S - referenced HI20 base
+val R_RISCV_HI20: i64        = 26  # S + A (bits 31:12)
+val R_RISCV_LO12_I: i64      = 27  # S + A (bits 11:0)
+
+# ============================================================================
+# Architecture Enum
+# ============================================================================
+
+enum RelocArch:
+    X86_64
+    Arm32
+    AArch64
+    Riscv32
+    Riscv64
+    I386
+
+# ============================================================================
+# Relocation Target
+# ============================================================================
+
+struct RelocTarget:
+    address: i64
+    addend: i64
+
+struct RelocResult:
+    success: bool
+    offset: i64
+    value: i64
+    error: text
+
+# ============================================================================
+# Byte patch helpers (little-endian)
+# ============================================================================
+
+fn patch_u32_le(bytes: [i64], offset: i64, value: i64) -> [i64]:
+    val b0 = value & 0xff
+    val b1 = (value >> 8) & 0xff
+    val b2 = (value >> 16) & 0xff
+    val b3 = (value >> 24) & 0xff
+    var result: [i64] = []
+    var i = 0
+    while i < bytes.len():
+        if i == offset:
+            result = result.push(b0)
+        else if i == offset + 1:
+            result = result.push(b1)
+        else if i == offset + 2:
+            result = result.push(b2)
+        else if i == offset + 3:
+            result = result.push(b3)
+        else:
+            result = result.push(bytes[i])
+        i = i + 1
+    result
+
+fn patch_u16_le(bytes: [i64], offset: i64, value: i64) -> [i64]:
+    var result: [i64] = []
+    var i = 0
+    while i < bytes.len():
+        if i == offset:
+            result = result.push(value & 0xff)
+        else if i == offset + 1:
+            result = result.push((value >> 8) & 0xff)
+        else:
+            result = result.push(bytes[i])
+        i = i + 1
+    result
+
+fn patch_u8(bytes: [i64], offset: i64, value: i64) -> [i64]:
+    var result: [i64] = []
+    var i = 0
+    while i < bytes.len():
+        if i == offset:
+            result = result.push(value & 0xff)
+        else:
+            result = result.push(bytes[i])
+        i = i + 1
+    result
+
+fn patch_u64_le(bytes: [i64], offset: i64, value: i64) -> [i64]:
+    val b0 = value & 0xff
+    val b1 = (value >> 8) & 0xff
+    val b2 = (value >> 16) & 0xff
+    val b3 = (value >> 24) & 0xff
+    val b4 = (value >> 32) & 0xff
+    val b5 = (value >> 40) & 0xff
+    val b6 = (value >> 48) & 0xff
+    val b7 = (value >> 56) & 0xff
+    var result: [i64] = []
+    var i = 0
+    while i < bytes.len():
+        if i == offset:
+            result = result.push(b0)
+        else if i == offset + 1:
+            result = result.push(b1)
+        else if i == offset + 2:
+            result = result.push(b2)
+        else if i == offset + 3:
+            result = result.push(b3)
+        else if i == offset + 4:
+            result = result.push(b4)
+        else if i == offset + 5:
+            result = result.push(b5)
+        else if i == offset + 6:
+            result = result.push(b6)
+        else if i == offset + 7:
+            result = result.push(b7)
+        else:
+            result = result.push(bytes[i])
+        i = i + 1
+    result
+
+fn read_u32_le(bytes: [i64], offset: i64) -> i64:
+    bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)
+
+fn read_u16_le(bytes: [i64], offset: i64) -> i64:
+    bytes[offset] | (bytes[offset + 1] << 8)
+
+# ============================================================================
+# x86_64 Relocation Application
+# ============================================================================
+
+# reason: positional linker reloc_engine API
+#
+# S+A and S+A-P formulas route through smf_reloc_compute (gpu_smf/smf_reloc_formulas.spl),
+# the single value oracle shared with the SMF L8 relocation stage — never a local
+# reimplementation. Out-of-width results REJECT (success: false) rather than the
+# masking this function used to do (`v & 0xffffffff` on R_X86_64_32); see
+# doc/08_tracking/bug/smf_gotrel32_applied_as_symbol_value_2026-09-18.md and
+# design §4 for why silent truncation is the defect class the oracle exists to catch.
+fn reloc_apply_x86_64(bytes: [i64], offset: i64, rtype: i64, s: i64, a: i64, p: i64) -> RelocResult:
+    if rtype == R_X86_64_NONE:
+        return RelocResult(success: true, offset: offset, value: 0, error: "")
+
+    if rtype == R_X86_64_64 or rtype == R_X86_64_GOT64 or
+            rtype == R_X86_64_GOTPLT64 or
+            rtype == R_X86_64_DTPMOD64 or
+            rtype == R_X86_64_DTPOFF64 or rtype == R_X86_64_TPOFF64:
+        val r = smf_reloc_compute(RelocationType.Abs64, s, a, p)
+        return RelocResult(success: r.ok, offset: offset, value: r.value, error: "")
+
+    if rtype == R_X86_64_PC32 or rtype == R_X86_64_GOTPC32:
+        val r = smf_reloc_compute(RelocationType.Rel32, s, a, p)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        var name = "R_X86_64_PC32"
+        if rtype == R_X86_64_GOTPC32:
+            name = "R_X86_64_GOTPC32"
+        return RelocResult(success: false, offset: offset, value: 0, error: "{name} out of signed 32-bit range (S + A - P)")
+
+    if rtype == R_X86_64_PC64 or rtype == R_X86_64_GOTOFF64 or
+            rtype == R_X86_64_GOTPCREL64 or
+            rtype == R_X86_64_GOTPC64 or rtype == R_X86_64_PLTOFF64:
+        val r = smf_reloc_compute_rel64(s, a, p)
+        return RelocResult(success: r.ok, offset: offset, value: r.value, error: "")
+
+    if rtype == R_X86_64_PC16:
+        val r = smf_reloc_compute_rel_signed(s, a, p, -32768, 32767)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        return RelocResult(success: false, offset: offset, value: 0, error: "R_X86_64_PC16 out of signed 16-bit range (S + A - P)")
+
+    if rtype == R_X86_64_PC8:
+        val r = smf_reloc_compute_rel_signed(s, a, p, -128, 127)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        return RelocResult(success: false, offset: offset, value: 0, error: "R_X86_64_PC8 out of signed 8-bit range (S + A - P)")
+
+    if rtype == R_X86_64_PLT32:
+        val r = smf_reloc_compute(RelocationType.PltRel32, s, a, p)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        return RelocResult(success: false, offset: offset, value: 0, error: "R_X86_64_PLT32 out of signed 32-bit range (S + A - P)")
+
+    if rtype == R_X86_64_32:
+        val r = smf_reloc_compute(RelocationType.Abs32, s, a, p)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        return RelocResult(success: false, offset: offset, value: 0, error: "R_X86_64_32 out of unsigned 32-bit range (S + A)")
+
+    if rtype == R_X86_64_GOT32:
+        val r = smf_reloc_compute_abs32s(s, a)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        return RelocResult(success: false, offset: offset, value: 0,
+            error: "R_X86_64_GOT32 out of signed 32-bit range (G + A)")
+
+    if rtype == R_X86_64_32S:
+        val r = smf_reloc_compute_abs32s(s, a)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        return RelocResult(success: false, offset: offset, value: 0, error: "R_X86_64_32S out of signed 32-bit range (S + A)")
+
+    if rtype == R_X86_64_16:
+        val r = smf_reloc_compute_abs_unsigned(s, a, 65535)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        return RelocResult(success: false, offset: offset, value: 0, error: "R_X86_64_16 out of unsigned 16-bit range (S + A)")
+
+    if rtype == R_X86_64_8:
+        val r = smf_reloc_compute_abs_unsigned(s, a, 255)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        return RelocResult(success: false, offset: offset, value: 0, error: "R_X86_64_8 out of unsigned 8-bit range (S + A)")
+
+    if rtype == R_X86_64_GOTPCREL or rtype == R_X86_64_GOTPCRELX or
+            rtype == R_X86_64_REX_GOTPCRELX or
+            rtype == R_X86_64_CODE_4_GOTPCRELX:
+        # GOTPCRELX / REX_GOTPCRELX share GOTPCREL's formula; relaxation to
+        # PC32 (mov -> lea) is the linker's decision, made before this call.
+        # Wire-4 rule (design §4): S here must be the GOT-entry address (S == G),
+        # never the symbol's own address — see the bug doc above.
+        val r = smf_reloc_compute(RelocationType.GotRel32, s, a, p)
+        if r.ok:
+            return RelocResult(success: true, offset: offset, value: r.value, error: "")
+        return RelocResult(success: false, offset: offset, value: 0, error: "R_X86_64_GOTPCREL[X] out of signed 32-bit range (G + A - P)")
+
+    RelocResult(success: false, offset: offset, value: 0, error: "unsupported x86_64 reloc type {rtype}")
+
+# ============================================================================
+# i386 Relocation Application
+# ============================================================================
+
+fn reloc_i386_fit(offset: i64, v: i64, bits: i64, name: text) -> RelocResult:
+    """Accept v when it fits `bits` as signed or unsigned (ld.lld checkIntUInt);
+    the result value is the low `bits` of v."""
+    val span = 1 << bits
+    if v < -(span >> 1) or v >= span:
+        return RelocResult(success: false, offset: offset, value: 0,
+            error: "{name} out of range: value must fit {bits} bits")
+    RelocResult(success: true, offset: offset, value: v & (span - 1), error: "")
+
+# reason: positional linker reloc_engine API
+fn reloc_apply_i386(bytes: [i64], offset: i64, rtype: i64, s: i64, a: i64, p: i64) -> RelocResult:
+    if rtype == R_386_NONE:
+        return RelocResult(success: true, offset: offset, value: 0, error: "")
+    if rtype == R_386_32:
+        return reloc_i386_fit(offset, s + a, 32, "R_386_32")
+    # GOT-relative kinds: the driver folds GOT into S (GOTPC) or P (GOTOFF,
+    # GOT32, GOT32X), so each evaluates as S + A - P in 32-bit wrap-around
+    # arithmetic, as on the i386 hardware.
+    if rtype == R_386_PC32 or rtype == R_386_PLT32 or rtype == R_386_GOTPC or
+            rtype == R_386_GOTOFF or rtype == R_386_GOT32 or rtype == R_386_GOT32X:
+        return reloc_i386_fit(offset, s + a - p, 32, "R_386 32-bit relative")
+    if rtype == R_386_16:
+        return reloc_i386_fit(offset, s + a, 16, "R_386_16")
+    if rtype == R_386_PC16:
+        return reloc_i386_fit(offset, s + a - p, 16, "R_386_PC16")
+    if rtype == R_386_8:
+        return reloc_i386_fit(offset, s + a, 8, "R_386_8")
+    if rtype == R_386_PC8:
+        return reloc_i386_fit(offset, s + a - p, 8, "R_386_PC8")
+    RelocResult(success: false, offset: offset, value: 0, error: "unsupported i386 reloc type {rtype}")
+
+# ============================================================================
+# ARM32 Relocation Application
+# ============================================================================
+
+# reason: positional linker reloc_engine API
+fn reloc_apply_arm32(bytes: [i64], offset: i64, rtype: i64, s: i64, a: i64, p: i64) -> RelocResult:
+    if rtype == R_ARM_NONE:
+        return RelocResult(success: true, offset: offset, value: 0, error: "")
+
+    if rtype == R_ARM_ABS32:
+        val v = s + a
+        if v < -2147483648 or v >= 4294967296:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_ABS32 out of range: (S + A) must be in [-2^31, 2^32)")
+        return RelocResult(success: true, offset: offset, value: v & 0xffffffff, error: "")
+
+    if rtype == R_ARM_REL32:
+        val v = s + a - p
+        if v < -2147483648 or v >= 2147483648:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_REL32 out of signed 32-bit range (S + A - P)")
+        return RelocResult(success: true, offset: offset, value: v & 0xffffffff, error: "")
+
+    if rtype == R_ARM_ABS16:
+        val v = s + a
+        if v < -32768 or v >= 65536:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_ABS16 out of range: (S + A) must fit signed or unsigned 16-bit")
+        return RelocResult(success: true, offset: offset, value: v & 0xffff, error: "")
+
+    if rtype == R_ARM_ABS8:
+        val v = s + a
+        if v < -128 or v >= 256:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_ABS8 out of range: (S + A) must fit signed or unsigned 8-bit")
+        return RelocResult(success: true, offset: offset, value: v & 0xff, error: "")
+
+    if rtype == R_ARM_TARGET1:
+        val v = s + a
+        if v < -2147483648 or v >= 4294967296:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_TARGET1 out of range under bare-metal ABS32 policy")
+        return RelocResult(success: true, offset: offset, value: v & 0xffffffff, error: "")
+
+    if rtype == R_ARM_CALL and (s & 1) != 0:
+        # ARM BL to a Thumb function: interwork as BLX (ld.lld ARM::relocate).
+        # value = imm24 | H << 24 | 1 << 25 (BLX marker for the patcher).
+        val v = (s & -2) + a - p
+        if v & 0x1 != 0:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_CALL BLX target is not 2-byte aligned")
+        if v < -33554432 or v >= 33554432:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM branch displacement exceeds signed 26-bit range")
+        return RelocResult(success: true, offset: offset,
+            value: ((v >> 2) & 0xffffff) | (((v >> 1) & 1) << 24) | (1 << 25), error: "")
+
+    if rtype == R_ARM_PC24 or rtype == R_ARM_CALL or rtype == R_ARM_JUMP24:
+        val v = s + a - p
+        if v & 0x3 != 0:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM branch target is not 4-byte aligned")
+        if v < -33554432 or v >= 33554432:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM branch displacement exceeds signed 26-bit range")
+        return RelocResult(success: true, offset: offset, value: (v >> 2) & 0xffffff, error: "")
+
+    if rtype == R_ARM_THM_CALL and s != 0 and ((s + a) & 1) == 0:
+        # Thumb BL to an ARM function: interwork as BLX, offset from Align(P,4)
+        # (ld.lld ARM::relocate). Bit 26 marks BLX for the patcher.
+        val v = s + a - (p & -4)
+        if v & 0x3 != 0:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM_CALL BLX target is not 4-byte aligned")
+        if v < -16777216 or v >= 16777216:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM branch displacement exceeds signed 25-bit range")
+        return RelocResult(success: true, offset: offset, value: (v & 0x1ffffff) | (1 << 26), error: "")
+
+    if rtype == R_ARM_THM_CALL or rtype == R_ARM_THM_JUMP24:
+        val v = ((s + a) & -2) - p
+        if v & 0x1 != 0:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM branch target is not 2-byte aligned")
+        if v < -16777216 or v >= 16777216:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM branch displacement exceeds signed 25-bit range")
+        # masked to 25 bits so a negative v never sets the bit-26 BLX marker
+        return RelocResult(success: true, offset: offset, value: v & 0x1ffffff, error: "")
+
+    if rtype == R_ARM_THM_PC8:
+        val v = s + a - (p & -4)
+        if v & 0x3 != 0:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM_PC8 target is not 4-byte aligned from aligned place")
+        if v < 0 or v > 1020:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM_PC8 displacement exceeds unsigned 10-bit range")
+        return RelocResult(success: true, offset: offset, value: v, error: "")
+
+    if rtype == R_ARM_THM_PC12:
+        val v = s + a - (p & -4)
+        if v < -4095 or v > 4095:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM_PC12 displacement exceeds signed-magnitude 12-bit range")
+        return RelocResult(success: true, offset: offset, value: v, error: "")
+
+    if rtype == R_ARM_THM_JUMP19:
+        if s != 0 and (s & 1) == 0:
+            # ld.lld: a conditional branch cannot interwork and no veneer exists for it
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM_JUMP19 to ARM-mode target {s}: Thumb conditional branch cannot interwork")
+        val v = ((s + a) & -2) - p
+        if v < -1048576 or v >= 1048576:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM_JUMP19 displacement exceeds signed 21-bit range")
+        return RelocResult(success: true, offset: offset, value: v, error: "")
+
+    if rtype == R_ARM_THM_JUMP11 or rtype == R_ARM_THM_JUMP8:
+        val v = ((s + a) & -2) - p
+        if v & 0x1 != 0:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM narrow branch target is not 2-byte aligned")
+        val lower = if rtype == R_ARM_THM_JUMP11: -2048 else: -256
+        val upper = if rtype == R_ARM_THM_JUMP11: 2048 else: 256
+        if v < lower or v >= upper:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_THM narrow branch displacement is out of range")
+        return RelocResult(success: true, offset: offset, value: v, error: "")
+
+    if rtype == R_ARM_V4BX:
+        return RelocResult(success: true, offset: offset, value: 0, error: "")
+
+    if rtype == R_ARM_PREL31:
+        val v = s + a - p
+        if v < -1073741824 or v >= 1073741824:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_ARM_PREL31 out of signed 31-bit range")
+        return RelocResult(success: true, offset: offset, value: v & 0x7fffffff, error: "")
+
+    if rtype == R_ARM_MOVW_ABS_NC or rtype == R_ARM_MOVT_ABS or
+            rtype == R_ARM_MOVW_PREL_NC or rtype == R_ARM_MOVT_PREL:
+        var v = s + a
+        if rtype == R_ARM_MOVW_PREL_NC or rtype == R_ARM_MOVT_PREL:
+            v = v - p
+        if rtype == R_ARM_MOVT_ABS or rtype == R_ARM_MOVT_PREL:
+            v = v >> 16
+        return RelocResult(success: true, offset: offset, value: v & 0xffff, error: "")
+
+    if rtype == R_ARM_THM_MOVW_ABS_NC or rtype == R_ARM_THM_MOVT_ABS or
+            rtype == R_ARM_THM_MOVW_PREL_NC or rtype == R_ARM_THM_MOVT_PREL:
+        var v = s + a
+        if rtype == R_ARM_THM_MOVW_PREL_NC or rtype == R_ARM_THM_MOVT_PREL:
+            v = v - p
+        if rtype == R_ARM_THM_MOVT_ABS or rtype == R_ARM_THM_MOVT_PREL:
+            v = v >> 16
+        return RelocResult(success: true, offset: offset, value: v & 0xffff, error: "")
+
+    RelocResult(success: false, offset: offset, value: 0, error: "unsupported arm32 reloc type {rtype}")
+
+# ============================================================================
+# AArch64 Relocation Application (scaffold)
+# ============================================================================
+
+# reason: positional linker reloc_engine API
+fn reloc_apply_aarch64(bytes: [i64], offset: i64, rtype: i64, s: i64, a: i64, p: i64) -> RelocResult:
+    if rtype == R_AARCH64_NONE:
+        return RelocResult(success: true, offset: offset, value: 0, error: "")
+
+    if rtype == R_AARCH64_ABS64:
+        val v = s + a
+        return RelocResult(success: true, offset: offset, value: v, error: "")
+
+    if rtype == R_AARCH64_ABS32:
+        val v = s + a
+        if v < -2147483648 or v >= 4294967296:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_ABS32 out of range: (S + A) must be in [-2^31, 2^32)")
+        return RelocResult(success: true, offset: offset, value: v & 0xffffffff, error: "")
+
+    if rtype == R_AARCH64_ABS16:
+        val v = s + a
+        if v < -32768 or v >= 65536:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_ABS16 out of range: (S + A) must be in [-2^15, 2^16)")
+        return RelocResult(success: true, offset: offset, value: v & 0xffff, error: "")
+
+    if rtype == R_AARCH64_CALL26 or rtype == R_AARCH64_JUMP26:
+        # AAELF64: BL (CALL26) and B (JUMP26) share the formula and imm26
+        # encoding. (S+A-P) must be 4-byte aligned and the raw byte offset
+        # must fit the signed-26-bit-x4-scaled field, i.e. lie in
+        # [-2^27, 2^27). Reject rather than silently masking an
+        # out-of-range or truncating a misaligned target.
+        val v = s + a - p
+        if v & 0x3 != 0:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_CALL26/JUMP26 branch target not 4-byte aligned: (S + A - P) & 0x3 != 0")
+        # Kept inline on purpose: delegating this range check and imm26 field
+        # to std.common.isa.a64_encode_v1 measured 1.6x slower per relocation
+        # (xray_v1_integration_status_2026-11-03.md "Step 3c").
+        if v < -134217728 or v >= 134217728:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_CALL26/JUMP26 branch offset out of range: (S + A - P) must be in [-2^27, 2^27)")
+        return RelocResult(success: true, offset: offset, value: (v >> 2) & 0x3ffffff, error: "")
+
+    if rtype == R_AARCH64_TSTBR14 or rtype == R_AARCH64_CONDBR19:
+        val v = s + a - p
+        if v & 0x3 != 0:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_TSTBR14/CONDBR19 target not 4-byte aligned")
+        if rtype == R_AARCH64_TSTBR14 and (v < -32768 or v >= 32768):
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_TSTBR14 branch offset out of range [-2^15, 2^15)")
+        if rtype == R_AARCH64_CONDBR19 and (v < -1048576 or v >= 1048576):
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_CONDBR19 branch offset out of range [-2^20, 2^20)")
+        return RelocResult(success: true, offset: offset, value: v >> 2, error: "")
+
+    if rtype == R_AARCH64_PREL32:
+        # AAELF64 PREL32: -2^31 <= S + A - P < 2^31; reject rather than mask.
+        val v = s + a - p
+        if v < -2147483648 or v >= 2147483648:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_PREL32 out of range: (S + A - P) must be in [-2^31, 2^31)")
+        return RelocResult(success: true, offset: offset, value: v & 0xffffffff, error: "")
+
+    if rtype == R_AARCH64_PLT32:
+        val v = s + a - p
+        if v < -2147483648 or v >= 2147483648:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_PLT32 out of signed 32-bit range (L + A - P)")
+        return RelocResult(success: true, offset: offset, value: v & 0xffffffff, error: "")
+
+    if rtype == R_AARCH64_PREL16:
+        val v = s + a - p
+        if v < -32768 or v >= 32768:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_PREL16 out of signed 16-bit range (S + A - P)")
+        return RelocResult(success: true, offset: offset, value: v & 0xffff, error: "")
+
+    if rtype == R_AARCH64_PREL64:
+        return RelocResult(success: true, offset: offset, value: s + a - p, error: "")
+
+    if rtype == R_AARCH64_TLS_DTPREL64 or rtype == R_AARCH64_TLS_TPREL64:
+        return RelocResult(success: true, offset: offset, value: s + a, error: "")
+
+    if rtype == R_AARCH64_TLS_DTPMOD64:
+        return RelocResult(success: true, offset: offset, value: s, error: "")
+
+    if rtype == R_AARCH64_GOTREL64:
+        return RelocResult(success: true, offset: offset, value: s + a - p, error: "")
+
+    if rtype == R_AARCH64_GOTREL32:
+        val v = s + a - p
+        if v < -0x80000000 or v >= 0x80000000:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_AARCH64_GOTREL32 out of signed 32-bit range (S + A - GOT)")
+        return RelocResult(success: true, offset: offset, value: v & 0xffffffff, error: "")
+
+    if rtype == R_AARCH64_GOTPCREL32:
+        val v = s + a - p
+        if v < -0x80000000 or v >= 0x80000000:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_AARCH64_GOTPCREL32 out of signed 32-bit range (G + A - P)")
+        return RelocResult(success: true, offset: offset, value: v & 0xffffffff, error: "")
+
+    if rtype >= R_AARCH64_MOVW_UABS_G0 and rtype <= R_AARCH64_MOVW_UABS_G3:
+        val v = s + a
+        var shift = 0
+        if rtype == R_AARCH64_MOVW_UABS_G1 or rtype == R_AARCH64_MOVW_UABS_G1_NC: shift = 16
+        elif rtype == R_AARCH64_MOVW_UABS_G2 or rtype == R_AARCH64_MOVW_UABS_G2_NC: shift = 32
+        elif rtype == R_AARCH64_MOVW_UABS_G3: shift = 48
+        val checked = rtype == R_AARCH64_MOVW_UABS_G0 or
+            rtype == R_AARCH64_MOVW_UABS_G1 or
+            rtype == R_AARCH64_MOVW_UABS_G2 or
+            rtype == R_AARCH64_MOVW_UABS_G3
+        if checked and (v < 0 or (shift < 48 and (v >> (shift + 16)) != 0)):
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_AARCH64_MOVW_UABS_G{shift / 16} overflow")
+        return RelocResult(success: true, offset: offset,
+            value: (v >> shift) & 0xffff, error: "")
+
+    if rtype >= R_AARCH64_MOVW_SABS_G0 and rtype <= R_AARCH64_MOVW_SABS_G2:
+        val v = s + a
+        val shift = (rtype - R_AARCH64_MOVW_SABS_G0) * 16
+        val limit = 1 << (shift + 16)
+        if v < 0 - limit or v >= limit:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_AARCH64_MOVW_SABS_G{shift / 16} overflow")
+        val selected = if v < 0: ((~v) >> shift) & 0xffff else: (v >> shift) & 0xffff
+        return RelocResult(success: true, offset: offset, value: selected, error: "")
+
+    if rtype >= R_AARCH64_MOVW_PREL_G0 and rtype <= R_AARCH64_MOVW_PREL_G3:
+        val v = s + a - p
+        var shift = 0
+        if rtype == R_AARCH64_MOVW_PREL_G1 or rtype == R_AARCH64_MOVW_PREL_G1_NC: shift = 16
+        elif rtype == R_AARCH64_MOVW_PREL_G2 or rtype == R_AARCH64_MOVW_PREL_G2_NC: shift = 32
+        elif rtype == R_AARCH64_MOVW_PREL_G3: shift = 48
+        val checked = rtype == R_AARCH64_MOVW_PREL_G0 or
+            rtype == R_AARCH64_MOVW_PREL_G1 or
+            rtype == R_AARCH64_MOVW_PREL_G2 or
+            rtype == R_AARCH64_MOVW_PREL_G3
+        if checked and shift < 48:
+            val limit = 1 << (shift + 16)
+            if v < 0 - limit or v >= limit:
+                return RelocResult(success: false, offset: offset, value: 0,
+                    error: "R_AARCH64_MOVW_PREL_G{shift / 16} overflow")
+        val selected = if checked and v < 0:
+            ((~v) >> shift) & 0xffff
+        else:
+            (v >> shift) & 0xffff
+        return RelocResult(success: true, offset: offset, value: selected, error: "")
+
+    if rtype >= R_AARCH64_MOVW_GOTOFF_G0 and rtype <= R_AARCH64_MOVW_GOTOFF_G3:
+        val v = s + a - p
+        var shift = 0
+        if rtype == R_AARCH64_MOVW_GOTOFF_G1 or rtype == R_AARCH64_MOVW_GOTOFF_G1_NC: shift = 16
+        elif rtype == R_AARCH64_MOVW_GOTOFF_G2 or rtype == R_AARCH64_MOVW_GOTOFF_G2_NC: shift = 32
+        elif rtype == R_AARCH64_MOVW_GOTOFF_G3: shift = 48
+        val checked = rtype == R_AARCH64_MOVW_GOTOFF_G0 or
+            rtype == R_AARCH64_MOVW_GOTOFF_G1 or
+            rtype == R_AARCH64_MOVW_GOTOFF_G2 or
+            rtype == R_AARCH64_MOVW_GOTOFF_G3
+        if checked and (v < 0 or (shift < 48 and (v >> (shift + 16)) != 0)):
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_AARCH64_MOVW_GOTOFF_G{shift / 16} overflow")
+        return RelocResult(success: true, offset: offset,
+            value: (v >> shift) & 0xffff, error: "")
+
+    if rtype == R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 or
+            rtype == R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC:
+        val v = s + a - p
+        if rtype == R_AARCH64_TLSIE_MOVW_GOTTPREL_G1:
+            if v < -0x100000000 or v >= 0x100000000:
+                return RelocResult(success: false, offset: offset, value: 0,
+                    error: "R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 overflow")
+            val selected = if v < 0: ((~v) >> 16) & 0xffff else: (v >> 16) & 0xffff
+            return RelocResult(success: true, offset: offset, value: selected, error: "")
+        return RelocResult(success: true, offset: offset, value: v & 0xffff, error: "")
+
+    if rtype == R_AARCH64_LD_PREL_LO19 or rtype == R_AARCH64_GOT_LD_PREL19 or
+            rtype == R_AARCH64_TLSIE_LD_GOTTPREL_PREL19:
+        var literal_name = "R_AARCH64_LD_PREL_LO19"
+        if rtype == R_AARCH64_GOT_LD_PREL19: literal_name = "R_AARCH64_GOT_LD_PREL19"
+        elif rtype == R_AARCH64_TLSIE_LD_GOTTPREL_PREL19: literal_name = "R_AARCH64_TLSIE_LD_GOTTPREL_PREL19"
+        val delta = s + a - p
+        if delta & 0x3 != 0:
+            return RelocResult(success: false, offset: offset, value: 0, error: "{literal_name} target not 4-byte aligned")
+        if delta < -1048576 or delta >= 1048576:
+            return RelocResult(success: false, offset: offset, value: 0, error: "{literal_name} delta out of range [-2^20, 2^20)")
+        return RelocResult(success: true, offset: offset, value: delta >> 2, error: "")
+
+    if rtype == R_AARCH64_ADR_PREL_LO21:
+        val delta = s + a - p
+        if delta < -1048576 or delta >= 1048576:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_ADR_PREL_LO21 delta out of signed 21-bit range (S + A - P)")
+        return RelocResult(success: true, offset: offset, value: delta, error: "")
+
+    if rtype == R_AARCH64_ADR_PREL_PG_HI21 or rtype == R_AARCH64_ADR_PREL_PG_HI21_NC or rtype == R_AARCH64_ADR_GOT_PAGE or
+            rtype == R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21:
+        # ADR_GOT_PAGE: the caller passes S = the GOT-entry address (G) and
+        # A = 0, so the ADRP page formula below is shared verbatim.
+        # Page(S+A) - Page(P), right-shifted 12 to a signed 21-bit page count.
+        # Page(x) = x with the low 12 bits cleared (x - (x & 0xfff) avoids
+        # needing a 64-bit-wide bitwise-not literal).
+        val target_page = (s + a) - ((s + a) & 0xfff)
+        val place_page = p - (p & 0xfff)
+        val page_delta_pages = (target_page - place_page) >> 12
+        # AAELF64: the field is a signed 21-bit page count (raw byte delta
+        # Page(S+A)-Page(P) in [-2^32, 2^32)). Reject rather than silently
+        # mask immlo/immhi on overflow.
+        if rtype != R_AARCH64_ADR_PREL_PG_HI21_NC and
+                (page_delta_pages < -1048576 or page_delta_pages > 1048575):
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_ADR_PREL_PG_HI21 page delta out of signed 21-bit range (Page(S+A) - Page(P)) >> 12")
+        return RelocResult(success: true, offset: offset, value: page_delta_pages, error: "")
+
+    if rtype == R_AARCH64_ADD_ABS_LO12_NC:
+        val lo12 = (s + a) & 0xfff
+        return RelocResult(success: true, offset: offset, value: lo12, error: "")
+
+    if rtype >= R_AARCH64_TLSLD_MOVW_DTPREL_G2 and
+            rtype <= R_AARCH64_TLSLD_MOVW_DTPREL_G0_NC:
+        var shift: i64 = 0
+        if rtype == R_AARCH64_TLSLD_MOVW_DTPREL_G2: shift = 32
+        elif rtype == R_AARCH64_TLSLD_MOVW_DTPREL_G1 or
+                rtype == R_AARCH64_TLSLD_MOVW_DTPREL_G1_NC: shift = 16
+        val checked = rtype == R_AARCH64_TLSLD_MOVW_DTPREL_G2 or
+            rtype == R_AARCH64_TLSLD_MOVW_DTPREL_G1 or
+            rtype == R_AARCH64_TLSLD_MOVW_DTPREL_G0
+        if checked:
+            val limit = 1 << (shift + 16)
+            if s < 0 - limit or s >= limit:
+                return RelocResult(success: false, offset: offset, value: 0,
+                    error: "R_AARCH64_TLSLD_MOVW_DTPREL_G* overflow")
+        val selected = if checked and s < 0: ((~s) >> shift) & 0xffff else: (s >> shift) & 0xffff
+        return RelocResult(success: true, offset: offset, value: selected, error: "")
+
+    if rtype == R_AARCH64_TLSLD_ADD_DTPREL_HI12:
+        if s < 0 or s >= 0x1000000:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_AARCH64_TLSLD_ADD_DTPREL_HI12 out of unsigned 24-bit range")
+        return RelocResult(success: true, offset: offset, value: (s >> 12) & 0xfff, error: "")
+
+    if rtype == R_AARCH64_TLSLD_ADD_DTPREL_LO12 or
+            rtype == R_AARCH64_TLSLD_ADD_DTPREL_LO12_NC:
+        if rtype == R_AARCH64_TLSLD_ADD_DTPREL_LO12 and (s < 0 or s >= 0x1000):
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_AARCH64_TLSLD_ADD_DTPREL_LO12 out of unsigned 12-bit range")
+        return RelocResult(success: true, offset: offset, value: s & 0xfff, error: "")
+
+    if (rtype >= R_AARCH64_TLSLD_LDST8_DTPREL_LO12 and
+            rtype <= R_AARCH64_TLSLD_LDST64_DTPREL_LO12_NC) or
+            rtype == R_AARCH64_TLSLD_LDST128_DTPREL_LO12 or
+            rtype == R_AARCH64_TLSLD_LDST128_DTPREL_LO12_NC:
+        val checked = rtype == R_AARCH64_TLSLD_LDST8_DTPREL_LO12 or
+            rtype == R_AARCH64_TLSLD_LDST16_DTPREL_LO12 or
+            rtype == R_AARCH64_TLSLD_LDST32_DTPREL_LO12 or
+            rtype == R_AARCH64_TLSLD_LDST64_DTPREL_LO12 or
+            rtype == R_AARCH64_TLSLD_LDST128_DTPREL_LO12
+        if checked and (s < 0 or s >= 0x1000):
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_AARCH64_TLSLD_LDST*_DTPREL_LO12 out of unsigned 12-bit range")
+        var shift: i64 = 0
+        if rtype == R_AARCH64_TLSLD_LDST16_DTPREL_LO12 or rtype == R_AARCH64_TLSLD_LDST16_DTPREL_LO12_NC: shift = 1
+        elif rtype == R_AARCH64_TLSLD_LDST32_DTPREL_LO12 or rtype == R_AARCH64_TLSLD_LDST32_DTPREL_LO12_NC: shift = 2
+        elif rtype == R_AARCH64_TLSLD_LDST64_DTPREL_LO12 or rtype == R_AARCH64_TLSLD_LDST64_DTPREL_LO12_NC: shift = 3
+        elif rtype == R_AARCH64_TLSLD_LDST128_DTPREL_LO12 or rtype == R_AARCH64_TLSLD_LDST128_DTPREL_LO12_NC: shift = 4
+        val alignment = 1 << shift
+        if s & (alignment - 1) != 0:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "R_AARCH64_TLSLD_LDST*_DTPREL_LO12 target is not naturally aligned")
+        return RelocResult(success: true, offset: offset, value: (s & 0xfff) >> shift, error: "")
+
+    if rtype == R_AARCH64_TLSLE_ADD_TPREL_HI12:
+        if s < 0 or s >= 0x1000000:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_TLSLE_ADD_TPREL_HI12 TPREL out of unsigned 24-bit range")
+        return RelocResult(success: true, offset: offset, value: (s >> 12) & 0xfff, error: "")
+
+    if rtype >= R_AARCH64_TLSLE_MOVW_TPREL_G2 and rtype <= R_AARCH64_TLSLE_MOVW_TPREL_G0_NC:
+        if s < 0:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_TLSLE_MOVW_TPREL_G* requires a non-negative TPREL")
+        var shift: i64 = 0
+        var checked_limit: i64 = 0x10000
+        if rtype == R_AARCH64_TLSLE_MOVW_TPREL_G2:
+            shift = 32
+            checked_limit = 0x1000000000000
+        elif rtype == R_AARCH64_TLSLE_MOVW_TPREL_G1 or rtype == R_AARCH64_TLSLE_MOVW_TPREL_G1_NC:
+            shift = 16
+            checked_limit = 0x100000000
+        val checked = rtype == R_AARCH64_TLSLE_MOVW_TPREL_G2 or
+            rtype == R_AARCH64_TLSLE_MOVW_TPREL_G1 or
+            rtype == R_AARCH64_TLSLE_MOVW_TPREL_G0
+        if checked and s >= checked_limit:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_TLSLE_MOVW_TPREL_G* value exceeds checked group range")
+        return RelocResult(success: true, offset: offset, value: (s >> shift) & 0xffff, error: "")
+
+    if rtype == R_AARCH64_TLSLE_ADD_TPREL_LO12 or rtype == R_AARCH64_TLSLE_ADD_TPREL_LO12_NC:
+        if rtype == R_AARCH64_TLSLE_ADD_TPREL_LO12 and (s < 0 or s >= 0x1000):
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_TLSLE_ADD_TPREL_LO12 TPREL out of unsigned 12-bit range")
+        return RelocResult(success: true, offset: offset, value: s & 0xfff, error: "")
+
+    if rtype >= R_AARCH64_TLSLE_LDST8_TPREL_LO12 and rtype <= R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC or
+            rtype == R_AARCH64_TLSLE_LDST128_TPREL_LO12 or rtype == R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC:
+        val checked = rtype == R_AARCH64_TLSLE_LDST8_TPREL_LO12 or
+            rtype == R_AARCH64_TLSLE_LDST16_TPREL_LO12 or
+            rtype == R_AARCH64_TLSLE_LDST32_TPREL_LO12 or
+            rtype == R_AARCH64_TLSLE_LDST64_TPREL_LO12 or
+            rtype == R_AARCH64_TLSLE_LDST128_TPREL_LO12
+        if checked and (s < 0 or s >= 0x1000):
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_TLSLE_LDST*_TPREL_LO12 TPREL out of unsigned 12-bit range")
+        var shift: i64 = 0
+        if rtype == R_AARCH64_TLSLE_LDST16_TPREL_LO12 or rtype == R_AARCH64_TLSLE_LDST16_TPREL_LO12_NC: shift = 1
+        elif rtype == R_AARCH64_TLSLE_LDST32_TPREL_LO12 or rtype == R_AARCH64_TLSLE_LDST32_TPREL_LO12_NC: shift = 2
+        elif rtype == R_AARCH64_TLSLE_LDST64_TPREL_LO12 or rtype == R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC: shift = 3
+        elif rtype == R_AARCH64_TLSLE_LDST128_TPREL_LO12 or rtype == R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC: shift = 4
+        val alignment = 1 << shift
+        if s & (alignment - 1) != 0:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_TLSLE_LDST*_TPREL_LO12 target is not naturally aligned")
+        return RelocResult(success: true, offset: offset, value: (s & 0xfff) >> shift, error: "")
+
+    if rtype == R_AARCH64_LDST64_ABS_LO12_NC or rtype == R_AARCH64_LD64_GOT_LO12_NC or
+            rtype == R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC:
+        # LD64_GOT_LO12_NC: S = GOT-entry address (G), A = 0 — same encoding.
+        # 64-bit LDR/STR (unsigned offset) requires 8-byte alignment; the
+        # AAELF64 relocation is only valid when (S+A) is 8-byte aligned.
+        if (s + a) & 0x7 != 0:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_LDST64_ABS_LO12_NC target not 8-byte aligned: (S + A) & 0x7 != 0")
+        val lo12 = (s + a) & 0xfff
+        return RelocResult(success: true, offset: offset, value: lo12 >> 3, error: "")
+
+    if rtype == R_AARCH64_LDST8_ABS_LO12_NC:
+        # Byte access: scale 1, no alignment constraint — every byte offset
+        # is valid, so this is the one LDST*_ABS_LO12_NC variant with no
+        # reject path on the target itself.
+        val lo12 = (s + a) & 0xfff
+        return RelocResult(success: true, offset: offset, value: lo12, error: "")
+
+    if rtype == R_AARCH64_LDST16_ABS_LO12_NC:
+        if (s + a) & 0x1 != 0:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_LDST16_ABS_LO12_NC target not 2-byte aligned: (S + A) & 0x1 != 0")
+        val lo12 = (s + a) & 0xfff
+        return RelocResult(success: true, offset: offset, value: lo12 >> 1, error: "")
+
+    if rtype == R_AARCH64_LDST32_ABS_LO12_NC:
+        if (s + a) & 0x3 != 0:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_LDST32_ABS_LO12_NC target not 4-byte aligned: (S + A) & 0x3 != 0")
+        val lo12 = (s + a) & 0xfff
+        return RelocResult(success: true, offset: offset, value: lo12 >> 2, error: "")
+
+    if rtype == R_AARCH64_LDST128_ABS_LO12_NC:
+        if (s + a) & 0xf != 0:
+            return RelocResult(success: false, offset: offset, value: 0, error: "R_AARCH64_LDST128_ABS_LO12_NC target not 16-byte aligned: (S + A) & 0xf != 0")
+        val lo12 = (s + a) & 0xfff
+        return RelocResult(success: true, offset: offset, value: lo12 >> 4, error: "")
+
+    if rtype == R_AARCH64_LD64_GOTOFF_LO15 or rtype == R_AARCH64_LD64_GOTPAGE_LO15:
+        val got_offset = s + a - p
+        val name = if rtype == R_AARCH64_LD64_GOTOFF_LO15:
+            "R_AARCH64_LD64_GOTOFF_LO15"
+        else:
+            "R_AARCH64_LD64_GOTPAGE_LO15"
+        if got_offset < 0 or got_offset > 32767:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "{name} GOT offset exceeds unsigned 15-bit range")
+        if got_offset & 0x7 != 0:
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "{name} GOT entry is not 8-byte aligned")
+        return RelocResult(success: true, offset: offset, value: got_offset >> 3, error: "")
+
+    RelocResult(success: false, offset: offset, value: 0, error: "unsupported aarch64 reloc type {rtype}")
+
+# ============================================================================
+# RISC-V Relocation Application (scaffold)
+# ============================================================================
+
+# reason: positional linker reloc_engine API
+fn reloc_apply_riscv(bytes: [i64], offset: i64, rtype: i64, s: i64, a: i64, p: i64) -> RelocResult:
+    # Historical direct API uses 64-bit arithmetic. Unified dispatch supplies
+    # the actual XLEN so RV32 rounds modulo32 before extracting signed HI20.
+    reloc_apply_riscv_xlen(bytes, offset, rtype, s, a, p, 64)
+
+# reason: positional linker reloc_engine API plus target XLEN
+fn reloc_apply_riscv_xlen(bytes: [i64], offset: i64, rtype: i64, s: i64, a: i64, p: i64, xlen: i64) -> RelocResult:
+    if rtype == 32:
+        if not reloc_patch_range_valid(bytes.len(), offset, 4):
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "RISC-V TPREL_ADD requires a four-byte instruction")
+        val instruction = read_u32_le(bytes, offset)
+        val rs1 = (instruction >> 15) & 31
+        val rs2 = (instruction >> 20) & 31
+        if (instruction & 0xfe00707f) != 0x33 or (rs1 != 4 and rs2 != 4):
+            return RelocResult(success: false, offset: offset, value: 0,
+                error: "RISC-V TPREL_ADD requires ADD with tp")
+        return RelocResult(success: true, offset: offset, value: 0, error: "")
+    if rtype == R_RISCV_NONE or rtype == 51:
+        return RelocResult(success: true, offset: offset, value: 0, error: "")
+
+    if rtype == R_RISCV_32:
+        val v = riscv_static_arithmetic(0, s, a, 4, false)
+        return RelocResult(success: true, offset: offset, value: v, error: "")
+
+    if rtype == R_RISCV_64:
+        val v = riscv_static_arithmetic(0, s, a, 8, false)
+        return RelocResult(success: true, offset: offset, value: v, error: "")
+
+    if rtype == R_RISCV_PCREL_LO12_I or rtype == 25:
+        return RelocResult(success: false, offset: offset, value: 0,
+            error: "R_RISCV_PCREL_LO12_I requires paired HI20 place and target context")
+
+    val call = rtype == R_RISCV_CALL or rtype == R_RISCV_CALL_PLT
+    if call or rtype == R_RISCV_HI20 or rtype == R_RISCV_PCREL_HI20 or rtype == 20:
+        if call:
+            if not reloc_patch_range_valid(bytes.len(), offset, 8):
+                return RelocResult(success: false, offset: offset, value: 0,
+                    error: "RISC-V CALL requires an eight-byte instruction pair")
+            val upper = read_u32_le(bytes, offset)
+            val lower = read_u32_le(bytes, offset + 4)
+            val base_register = (upper >> 7) & 31
+            if (upper & 0x7f) != 0x17 or (lower & 0x707f) != 0x67 or
+                    base_register == 0 or ((lower >> 15) & 31) != base_register:
+                return RelocResult(success: false, offset: offset, value: 0,
+                    error: "RISC-V CALL requires AUIPC/JALR with a matching base register")
+        val relative = call or rtype == R_RISCV_PCREL_HI20 or rtype == 20
+        var v: i64 = 0
+        if xlen == 32:
+            v = (s & 0xffffffff) + (a & 0xffffffff)
+            if relative: v = v - (p & 0xffffffff)
+            v = v & 0xffffffff
+            if v >= 0x80000000: v = v - 4294967296
+        else:
+            val maximum: i64 = 9223372036854775807
+            val minimum: i64 = -9223372036854775807 - 1
+            if (a > 0 and s > maximum - a) or (a < 0 and s < minimum - a):
+                return RelocResult(success: false, offset: offset, value: 0,
+                    error: "RISC-V relocation S + A overflows signed 64-bit arithmetic")
+            v = s + a
+            if relative:
+                if (p > 0 and v < minimum + p) or (p < 0 and v > maximum + p):
+                    return RelocResult(success: false, offset: offset, value: 0,
+                        error: "RISC-V relocation S + A - P overflows signed 64-bit arithmetic")
+                v = v - p
+            # Check before rounding so v+0x800 cannot itself overflow.
+            if v < -2147485696 or v > 2147481599:
+                return RelocResult(success: false, offset: offset, value: 0,
+                    error: "RISC-V relocation rounded high part exceeds signed 20-bit range")
+        var rounded = v + 0x800
+        if xlen == 32:
+            rounded = rounded & 0xffffffff
+            if rounded >= 0x80000000: rounded = rounded - 4294967296
+        val high = rounded >> 12
+        if call:
+            if (v & 1) != 0 or (p & 1) != 0:
+                return RelocResult(success: false, offset: offset, value: 0,
+                    error: "RISC-V CALL target and place must be two-byte aligned")
+            return RelocResult(success: true, offset: offset, value: v, error: "")
+        return RelocResult(success: true, offset: offset, value: high, error: "")
+
+    if rtype == R_RISCV_LO12_I or rtype == 28:
+        val low = ((s & 0xfff) + (a & 0xfff)) & 0xfff
+        return RelocResult(success: true, offset: offset, value: low, error: "")
+
+    if rtype == 16 or rtype == 17 or rtype == 44 or rtype == 45:
+        val width = riscv_static_width(rtype)
+        if not reloc_patch_range_valid(bytes.len(), offset, width):
+            return RelocResult(success: false, offset: offset, value: 0, error: "RISC-V branch patch exceeds section")
+        val delta = if xlen == 32:
+            riscv_static_delta(s & 0xffffffff, a & 0xffffffff, p & 0xffffffff)
+        else:
+            riscv_static_delta(s, a, p)
+        if delta.is_err(): return RelocResult(success: false, offset: offset, value: 0, error: delta.unwrap_err())
+        var instruction: i64 = 0
+        var i: i64 = 0
+        while i < width:
+            instruction = instruction | ((bytes[offset + i] & 255) << (i * 8))
+            i = i + 1
+        var branch_delta = delta.unwrap()
+        if xlen == 32:
+            branch_delta = branch_delta & 0xffffffff
+            if branch_delta >= 0x80000000: branch_delta = branch_delta - 4294967296
+        val encoded = riscv_static_branch(rtype, instruction, branch_delta)
+        if encoded.is_err(): return RelocResult(success: false, offset: offset, value: 0, error: encoded.unwrap_err())
+        return RelocResult(success: true, offset: offset, value: encoded.unwrap(), error: "")
+    if rtype == 41 or rtype == 57 or rtype == 59:
+        val delta = riscv_static_delta(s, a, p)
+        if delta.is_err(): return RelocResult(success: false, offset: offset, value: 0, error: delta.unwrap_err())
+        val value = delta.unwrap()
+        if value < -2147483648 or value > 2147483647:
+            return RelocResult(success: false, offset: offset, value: 0, error: "RISC-V PCREL32 relocation {rtype} overflow")
+        return RelocResult(success: true, offset: offset, value: value, error: "")
+    if (rtype >= 33 and rtype <= 40) or (rtype >= 52 and rtype <= 56):
+        if rtype == 56:
+            val checked = riscv_static_delta(s, a, 0)
+            if checked.is_err(): return RelocResult(success: false, offset: offset, value: 0, error: checked.unwrap_err())
+            if checked.unwrap() < -2147483648 or checked.unwrap() > 2147483647:
+                return RelocResult(success: false, offset: offset, value: 0, error: "R_RISCV_SET32 overflow")
+        val width = riscv_static_width(rtype)
+        if not reloc_patch_range_valid(bytes.len(), offset, width):
+            return RelocResult(success: false, offset: offset, value: 0, error: "RISC-V arithmetic patch exceeds section")
+        var current: i64 = 0
+        var i: i64 = 0
+        while i < width:
+            current = current | ((bytes[offset + i] & 255) << (i * 8))
+            i = i + 1
+        val subtract = (rtype >= 37 and rtype <= 40) or rtype == 52
+        val initial = if rtype >= 53: 0 else: current
+        var value = riscv_static_arithmetic(initial, s, a, width, subtract)
+        if rtype == 52 or rtype == 53: value = (current & 0xc0) | (value & 63)
+        return RelocResult(success: true, offset: offset, value: value, error: "")
+    RelocResult(success: false, offset: offset, value: 0, error: "unsupported riscv reloc type {rtype}")
+
+# ============================================================================
+# Unified dispatch
+# ============================================================================
+
+fn reloc_patch_width(arch: RelocArch, rtype: i64) -> i64:
+    match arch:
+        case X86_64:
+            if rtype == R_X86_64_NONE: return 0
+            if rtype == R_X86_64_64 or rtype == R_X86_64_PC64 or
+                    rtype == R_X86_64_GOTOFF64 or rtype == R_X86_64_GOTPCREL64 or
+                    rtype == R_X86_64_GOTPC64 or rtype == R_X86_64_PLTOFF64 or
+                    rtype == R_X86_64_GOT64 or rtype == R_X86_64_GOTPLT64 or
+                    rtype == R_X86_64_SIZE64 or
+                    rtype == R_X86_64_DTPMOD64 or
+                    rtype == R_X86_64_DTPOFF64 or rtype == R_X86_64_TPOFF64:
+                return 8
+            if rtype == R_X86_64_16 or rtype == R_X86_64_PC16: return 2
+            if rtype == R_X86_64_8 or rtype == R_X86_64_PC8: return 1
+            4
+        case Arm32:
+            if rtype == R_ARM_NONE or rtype == R_ARM_V4BX: return 0
+            if rtype == R_ARM_ABS8: return 1
+            if rtype == R_ARM_ABS16 or rtype == R_ARM_THM_JUMP11 or
+                    rtype == R_ARM_THM_JUMP8 or rtype == R_ARM_THM_PC8:
+                return 2
+            4
+        case AArch64:
+            if rtype == R_AARCH64_NONE: return 0
+            if rtype == R_AARCH64_ABS64 or rtype == R_AARCH64_PREL64 or
+                    rtype == R_AARCH64_GOTREL64 or rtype == R_AARCH64_TLS_DTPREL64 or
+                    rtype == R_AARCH64_TLS_DTPMOD64 or rtype == R_AARCH64_TLS_TPREL64:
+                return 8
+            if rtype == R_AARCH64_ABS16 or rtype == R_AARCH64_PREL16: return 2
+            4
+        case Riscv32:
+            riscv_static_width(rtype)
+        case Riscv64:
+            riscv_static_width(rtype)
+        case I386:
+            if rtype == R_386_NONE: return 0
+            if rtype == R_386_16 or rtype == R_386_PC16: return 2
+            if rtype == R_386_8 or rtype == R_386_PC8: return 1
+            4
+
+fn reloc_patch_range_valid(byte_len: i64, offset: i64, width: i64) -> bool:
+    offset >= 0 and width >= 0 and offset <= byte_len and width <= byte_len - offset
+
+# reason: positional linker reloc_engine API
+fn reloc_apply(arch: RelocArch, bytes: [i64], offset: i64, rtype: i64, s: i64, a: i64, p: i64) -> RelocResult:
+    match arch:
+        case X86_64:
+            reloc_apply_x86_64(bytes, offset, rtype, s, a, p)
+        case Arm32:
+            reloc_apply_arm32(bytes, offset, rtype, s, a, p)
+        case AArch64:
+            reloc_apply_aarch64(bytes, offset, rtype, s, a, p)
+        case Riscv32:
+            reloc_apply_riscv_xlen(bytes, offset, rtype, s, a, p, 32)
+        case Riscv64:
+            reloc_apply_riscv(bytes, offset, rtype, s, a, p)
+        case I386:
+            reloc_apply_i386(bytes, offset, rtype, s, a, p)
+
+# reason: positional linker reloc_engine API
+fn reloc_patch_bytes(arch: RelocArch, bytes: [i64], offset: i64, rtype: i64, s: i64, a: i64, p: i64) -> [i64]:
+    val result = reloc_apply(arch, bytes, offset, rtype, s, a, p)
+    if not result.success:
+        return bytes
+    reloc_patch_value(arch, bytes, offset, rtype, s, a, p, result.value)
+
+# reason: positional linker reloc_engine API
+fn reloc_patch_value(arch: RelocArch, bytes: [i64], offset: i64, rtype: i64, s: i64, a: i64, p: i64,
+        value: i64) -> [i64]:
+    """Patch an already-checked reloc_apply value (reloc_patch_bytes without the second apply)."""
+    match arch:
+        case X86_64:
+            if rtype == R_X86_64_64 or rtype == R_X86_64_PC64 or
+                    rtype == R_X86_64_GOTOFF64 or
+                    rtype == R_X86_64_GOTPCREL64 or
+                    rtype == R_X86_64_GOTPC64 or
+                    rtype == R_X86_64_PLTOFF64 or
+                    rtype == R_X86_64_GOT64 or rtype == R_X86_64_GOTPLT64 or
+                    rtype == R_X86_64_DTPMOD64 or
+                    rtype == R_X86_64_DTPOFF64 or
+                    rtype == R_X86_64_TPOFF64:
+                patch_u64_le(bytes, offset, value)
+            else if rtype == R_X86_64_16 or rtype == R_X86_64_PC16:
+                patch_u16_le(bytes, offset, value)
+            else if rtype == R_X86_64_8 or rtype == R_X86_64_PC8:
+                patch_u8(bytes, offset, value)
+            else:
+                patch_u32_le(bytes, offset, value)
+        case Arm32:
+            if rtype == R_ARM_V4BX:
+                bytes
+            else if rtype == R_ARM_ABS16:
+                patch_u16_le(bytes, offset, value)
+            else if rtype == R_ARM_ABS8:
+                patch_u8(bytes, offset, value)
+            else if rtype == R_ARM_PC24 or rtype == R_ARM_CALL or rtype == R_ARM_JUMP24:
+                val insn = read_u32_le(bytes, offset)
+                if (value >> 25) & 1 != 0:
+                    patch_u32_le(bytes, offset, 0xfa000000 | (value & 0x1ffffff))
+                else:
+                    # an existing BLX (0xfa/0xfb) to an ARM-mode target becomes BL (ld.lld)
+                    val op = if (insn >> 25) == 0x7d: 0xeb000000 else: insn & 0xff000000
+                    patch_u32_le(bytes, offset, op | (value & 0xffffff))
+            else if rtype == R_ARM_PREL31:
+                val word = read_u32_le(bytes, offset)
+                patch_u32_le(bytes, offset, (word & 0x80000000) | (value & 0x7fffffff))
+            else if rtype == R_ARM_MOVW_ABS_NC or rtype == R_ARM_MOVT_ABS or
+                    rtype == R_ARM_MOVW_PREL_NC or rtype == R_ARM_MOVT_PREL:
+                val insn = read_u32_le(bytes, offset)
+                patch_u32_le(bytes, offset,
+                    (insn & 0xfff0f000) | (((value >> 12) & 0xf) << 16) |
+                    (value & 0xfff))
+            else if rtype == R_ARM_THM_CALL or rtype == R_ARM_THM_JUMP24:
+                val high_half = read_u16_le(bytes, offset)
+                val low_half = read_u16_le(bytes, offset + 2)
+                val sign = (value >> 24) & 1
+                val j1 = 1 - (((value >> 23) & 1) ^ sign)
+                val j2 = 1 - (((value >> 22) & 1) ^ sign)
+                val imm10 = (value >> 12) & 0x3ff
+                val imm11 = (value >> 1) & 0x7ff
+                var patched = patch_u16_le(bytes, offset,
+                    (high_half & 0xf800) | (sign << 10) | imm10)
+                # THM_CALL: bit 12 of the low half selects BL (1) / BLX (0)
+                var x_bit = low_half & 0x1000
+                if rtype == R_ARM_THM_CALL:
+                    x_bit = if (value >> 26) & 1 != 0: 0 else: 0x1000
+                patched = patch_u16_le(patched, offset + 2,
+                    (low_half & 0xc000) | x_bit | (j1 << 13) | (j2 << 11) | imm11)
+                patched
+            else if rtype == R_ARM_THM_JUMP19:
+                val high_half = read_u16_le(bytes, offset)
+                val low_half = read_u16_le(bytes, offset + 2)
+                val v = value
+                var patched = patch_u16_le(bytes, offset,
+                    (high_half & 0xfbc0) | (((v >> 20) & 1) << 10) | ((v >> 12) & 0x3f))
+                patched = patch_u16_le(patched, offset + 2,
+                    (low_half & 0xd000) | (((v >> 18) & 1) << 13) | (((v >> 19) & 1) << 11) |
+                    ((v >> 1) & 0x7ff))
+                patched
+            else if rtype == R_ARM_THM_JUMP11:
+                val half = read_u16_le(bytes, offset)
+                patch_u16_le(bytes, offset,
+                    (half & 0xf800) | ((value >> 1) & 0x7ff))
+            else if rtype == R_ARM_THM_JUMP8:
+                val half = read_u16_le(bytes, offset)
+                patch_u16_le(bytes, offset,
+                    (half & 0xff00) | ((value >> 1) & 0xff))
+            else if rtype == R_ARM_THM_PC8:
+                val half = read_u16_le(bytes, offset)
+                patch_u16_le(bytes, offset,
+                    (half & 0xff00) | ((value >> 2) & 0xff))
+            else if rtype == R_ARM_THM_PC12:
+                val high_half = read_u16_le(bytes, offset)
+                val low_half = read_u16_le(bytes, offset + 2)
+                val magnitude = if value < 0: -value else: value
+                var patched = patch_u16_le(bytes, offset,
+                    (high_half & 0xff7f) | (if value >= 0: 0x80 else: 0))
+                patched = patch_u16_le(patched, offset + 2,
+                    (low_half & 0xf000) | (magnitude & 0xfff))
+                patched
+            else if rtype == R_ARM_THM_MOVW_ABS_NC or rtype == R_ARM_THM_MOVT_ABS or
+                    rtype == R_ARM_THM_MOVW_PREL_NC or rtype == R_ARM_THM_MOVT_PREL:
+                val high_half = read_u16_le(bytes, offset)
+                val low_half = read_u16_le(bytes, offset + 2)
+                var patched = patch_u16_le(bytes, offset,
+                    (high_half & 0xfbf0) | (((value >> 11) & 1) << 10) |
+                    ((value >> 12) & 0xf))
+                patched = patch_u16_le(patched, offset + 2,
+                    (low_half & 0x8f00) | (((value >> 8) & 0x7) << 12) |
+                    (value & 0xff))
+                patched
+            else:
+                patch_u32_le(bytes, offset, value)
+        case AArch64:
+            if rtype == R_AARCH64_ABS64 or rtype == R_AARCH64_PREL64 or
+                    rtype == R_AARCH64_GOTREL64 or
+                    rtype == R_AARCH64_TLS_DTPREL64 or
+                    rtype == R_AARCH64_TLS_DTPMOD64 or
+                    rtype == R_AARCH64_TLS_TPREL64:
+                patch_u64_le(bytes, offset, value)
+            else if rtype >= R_AARCH64_MOVW_SABS_G0 and rtype <= R_AARCH64_MOVW_SABS_G2:
+                val insn = read_u32_le(bytes, offset)
+                val opcode = if s + a < 0: 0 else: 0x40000000
+                patch_u32_le(bytes, offset,
+                    (insn & 0x9fe0001f) | opcode | ((value & 0xffff) << 5))
+            else if rtype >= R_AARCH64_MOVW_UABS_G0 and rtype <= R_AARCH64_MOVW_UABS_G3:
+                val insn = read_u32_le(bytes, offset)
+                val checked = rtype == R_AARCH64_MOVW_UABS_G0 or
+                    rtype == R_AARCH64_MOVW_UABS_G1 or
+                    rtype == R_AARCH64_MOVW_UABS_G2 or
+                    rtype == R_AARCH64_MOVW_UABS_G3
+                val keep = if checked: 0x9fe0001f else: 0xffe0001f
+                val opcode = if checked: 0x40000000 else: 0
+                patch_u32_le(bytes, offset,
+                    (insn & keep) | opcode | ((value & 0xffff) << 5))
+            else if rtype >= R_AARCH64_MOVW_PREL_G0 and rtype <= R_AARCH64_MOVW_PREL_G3:
+                val insn = read_u32_le(bytes, offset)
+                val checked = rtype == R_AARCH64_MOVW_PREL_G0 or
+                    rtype == R_AARCH64_MOVW_PREL_G1 or
+                    rtype == R_AARCH64_MOVW_PREL_G2 or
+                    rtype == R_AARCH64_MOVW_PREL_G3
+                val keep = if checked: 0x9fe0001f else: 0xffe0001f
+                val opcode = if checked and s + a - p >= 0: 0x40000000 else: 0
+                patch_u32_le(bytes, offset,
+                    (insn & keep) | opcode | ((value & 0xffff) << 5))
+            else if rtype >= R_AARCH64_MOVW_GOTOFF_G0 and rtype <= R_AARCH64_MOVW_GOTOFF_G3:
+                val insn = read_u32_le(bytes, offset)
+                val checked = rtype == R_AARCH64_MOVW_GOTOFF_G0 or
+                    rtype == R_AARCH64_MOVW_GOTOFF_G1 or
+                    rtype == R_AARCH64_MOVW_GOTOFF_G2 or
+                    rtype == R_AARCH64_MOVW_GOTOFF_G3
+                val keep = if checked: 0x9fe0001f else: 0xffe0001f
+                val opcode = if checked: 0x40000000 else: 0
+                patch_u32_le(bytes, offset,
+                    (insn & keep) | opcode | ((value & 0xffff) << 5))
+            else if rtype == R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 or
+                    rtype == R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC:
+                val insn = read_u32_le(bytes, offset)
+                val checked = rtype == R_AARCH64_TLSIE_MOVW_GOTTPREL_G1
+                val keep = if checked: 0x9fe0001f else: 0xffe0001f
+                val opcode = if checked and s + a - p >= 0: 0x40000000 else: 0
+                patch_u32_le(bytes, offset,
+                    (insn & keep) | opcode | ((value & 0xffff) << 5))
+            else if rtype >= R_AARCH64_TLSLD_MOVW_DTPREL_G2 and
+                    rtype <= R_AARCH64_TLSLD_MOVW_DTPREL_G0_NC:
+                val insn = read_u32_le(bytes, offset)
+                val checked = rtype == R_AARCH64_TLSLD_MOVW_DTPREL_G2 or
+                    rtype == R_AARCH64_TLSLD_MOVW_DTPREL_G1 or
+                    rtype == R_AARCH64_TLSLD_MOVW_DTPREL_G0
+                val keep = if checked: 0x9fe0001f else: 0xffe0001f
+                val opcode = if checked and s >= 0: 0x40000000 else: 0
+                patch_u32_le(bytes, offset,
+                    (insn & keep) | opcode | ((value & 0xffff) << 5))
+            else if rtype >= R_AARCH64_TLSLE_MOVW_TPREL_G2 and rtype <= R_AARCH64_TLSLE_MOVW_TPREL_G0_NC:
+                val insn = read_u32_le(bytes, offset)
+                val checked = rtype == R_AARCH64_TLSLE_MOVW_TPREL_G2 or
+                    rtype == R_AARCH64_TLSLE_MOVW_TPREL_G1 or
+                    rtype == R_AARCH64_TLSLE_MOVW_TPREL_G0
+                val keep = if checked: 0x9fe0001f else: 0xffe0001f
+                val opcode = if checked and s + a >= 0: 0x40000000 else: 0
+                patch_u32_le(bytes, offset,
+                    (insn & keep) | opcode | ((value & 0xffff) << 5))
+            else if rtype == R_AARCH64_ABS16 or rtype == R_AARCH64_PREL16:
+                patch_u16_le(bytes, offset, value)
+            else if rtype == R_AARCH64_CALL26 or rtype == R_AARCH64_JUMP26:
+                val insn = read_u32_le(bytes, offset)
+                val patched = (insn & 0xfc000000) | (value & 0x3ffffff)
+                patch_u32_le(bytes, offset, patched)
+            else if rtype == R_AARCH64_TSTBR14:
+                val insn = read_u32_le(bytes, offset)
+                val patched = (insn & 0xfff8001f) | ((value & 0x3fff) << 5)
+                patch_u32_le(bytes, offset, patched)
+            else if rtype == R_AARCH64_CONDBR19 or rtype == R_AARCH64_LD_PREL_LO19 or
+                    rtype == R_AARCH64_GOT_LD_PREL19 or rtype == R_AARCH64_TLSIE_LD_GOTTPREL_PREL19:
+                val insn = read_u32_le(bytes, offset)
+                val patched = (insn & 0xff00001f) | ((value & 0x7ffff) << 5)
+                patch_u32_le(bytes, offset, patched)
+            else if rtype == R_AARCH64_ADR_PREL_LO21 or rtype == R_AARCH64_ADR_PREL_PG_HI21 or rtype == R_AARCH64_ADR_PREL_PG_HI21_NC or rtype == R_AARCH64_ADR_GOT_PAGE or rtype == R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21:
+                # immlo (2 bits) -> insn[30:29], immhi (19 bits) -> insn[23:5].
+                # Keep-mask 0x9f00001f preserves op(31), fixed bits(28:24), Rd(4:0).
+                val insn = read_u32_le(bytes, offset)
+                val immlo = value & 0x3
+                val immhi = (value >> 2) & 0x7ffff
+                val patched = (insn & 0x9f00001f) | (immlo << 29) | (immhi << 5)
+                patch_u32_le(bytes, offset, patched)
+            else if rtype == R_AARCH64_ADD_ABS_LO12_NC or (rtype >= R_AARCH64_TLSLD_ADD_DTPREL_HI12 and rtype <= R_AARCH64_TLSLD_LDST64_DTPREL_LO12_NC) or rtype == R_AARCH64_TLSLD_LDST128_DTPREL_LO12 or rtype == R_AARCH64_TLSLD_LDST128_DTPREL_LO12_NC or rtype == R_AARCH64_TLSLE_ADD_TPREL_HI12 or rtype == R_AARCH64_TLSLE_ADD_TPREL_LO12 or rtype == R_AARCH64_TLSLE_ADD_TPREL_LO12_NC or (rtype >= R_AARCH64_TLSLE_LDST8_TPREL_LO12 and rtype <= R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC) or rtype == R_AARCH64_TLSLE_LDST128_TPREL_LO12 or rtype == R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC or rtype == R_AARCH64_LDST64_ABS_LO12_NC or rtype == R_AARCH64_LDST8_ABS_LO12_NC or rtype == R_AARCH64_LDST16_ABS_LO12_NC or rtype == R_AARCH64_LDST32_ABS_LO12_NC or rtype == R_AARCH64_LDST128_ABS_LO12_NC or rtype == R_AARCH64_LD64_GOT_LO12_NC or rtype == R_AARCH64_LD64_GOTOFF_LO15 or rtype == R_AARCH64_LD64_GOTPAGE_LO15 or rtype == R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC:
+                # imm12 -> insn[21:10]; keep-mask 0xffc003ff clears exactly that field.
+                val insn = read_u32_le(bytes, offset)
+                val patched = (insn & 0xffc003ff) | ((value & 0xfff) << 10)
+                patch_u32_le(bytes, offset, patched)
+            else:
+                patch_u32_le(bytes, offset, value)
+        case Riscv32:
+            reloc_patch_riscv_bytes(bytes, offset, rtype, value)
+        case Riscv64:
+            reloc_patch_riscv_bytes(bytes, offset, rtype, value)
+        case I386:
+            if rtype == R_386_NONE:
+                bytes
+            else if rtype == R_386_16 or rtype == R_386_PC16:
+                patch_u16_le(bytes, offset, value)
+            else if rtype == R_386_8 or rtype == R_386_PC8:
+                patch_u8(bytes, offset, value)
+            else:
+                patch_u32_le(bytes, offset, value)
+
+fn reloc_patch_riscv_bytes(bytes: [i64], offset: i64, rtype: i64, value: i64) -> [i64]:
+    if rtype == R_RISCV_NONE or rtype == 51 or rtype == 32: return bytes
+    val width = reloc_patch_width(RelocArch.Riscv64, rtype)
+    if not reloc_patch_range_valid(bytes.len(), offset, width): return bytes
+    if rtype == R_RISCV_64 or rtype == 36 or rtype == 40: return patch_u64_le(bytes, offset, value)
+    if rtype == R_RISCV_CALL or rtype == R_RISCV_CALL_PLT:
+        # Both XLENs encode the same low32 instruction bit pattern after the
+        # evaluator has checked the appropriate rounded signed high part.
+        val high = (value + 0x800) & 0xfffff000
+        val upper = (read_u32_le(bytes, offset) & 0xfff) | high
+        val lower = (read_u32_le(bytes, offset + 4) & 0xfffff) | ((value & 0xfff) << 20)
+        val patched = patch_u32_le(bytes, offset, upper)
+        return patch_u32_le(patched, offset + 4, lower)
+    if rtype == R_RISCV_HI20 or rtype == R_RISCV_PCREL_HI20 or rtype == 20:
+        val instruction = read_u32_le(bytes, offset)
+        return patch_u32_le(bytes, offset, (instruction & 0xfff) | ((value & 0xfffff) << 12))
+    if rtype == R_RISCV_LO12_I:
+        val instruction = read_u32_le(bytes, offset)
+        return patch_u32_le(bytes, offset, (instruction & 0xfffff) | ((value & 0xfff) << 20))
+    if rtype == 28:
+        val instruction = read_u32_le(bytes, offset)
+        return patch_u32_le(bytes, offset, (instruction & 0x01fff07f) |
+            ((value & 0xfe0) << 20) | ((value & 31) << 7))
+    if width == 1:
+        var result = bytes
+        result[offset] = value & 255
+        return result
+    if width == 2:
+        var result = bytes
+        result[offset] = value & 255
+        result[offset + 1] = (value >> 8) & 255
+        return result
+    patch_u32_le(bytes, offset, value)
+
+fn reloc_arch_from_machine(machine: i64) -> RelocArch:
+    if machine == 62:
+        RelocArch.X86_64
+    else if machine == 40:
+        RelocArch.Arm32
+    else if machine == 183:
+        RelocArch.AArch64
+    else if machine == 243:
+        RelocArch.Riscv64
+    else if machine == 3:
+        RelocArch.I386
+    else:
+        RelocArch.X86_64
+
+fn reloc_arch_from_machine_checked(machine: i64) -> Result<RelocArch, text>:
+    # Fail-closed lookup: an unsupported e_machine (e.g. EM_MIPS = 8) must not be
+    # patched with x86_64 formulas, which reloc_arch_from_machine silently does.
+    if machine == 62 or machine == 40 or machine == 183 or machine == 243 or machine == 3:
+        return Ok(reloc_arch_from_machine(machine))
+    Err("reloc_engine: unsupported ELF e_machine {machine}")
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+export RelocArch, RelocTarget, RelocResult
+export reloc_apply, reloc_apply_x86_64, reloc_apply_arm32, reloc_apply_i386, reloc_apply_aarch64, reloc_apply_riscv
+export reloc_patch_bytes, reloc_patch_value, reloc_patch_width, reloc_patch_range_valid, reloc_arch_from_machine
+export reloc_arch_from_machine_checked
+export patch_u8, patch_u16_le, patch_u32_le, patch_u64_le, read_u16_le, read_u32_le
+export R_X86_64_NONE, R_X86_64_64, R_X86_64_PC32, R_X86_64_PC64, R_X86_64_GOTPC32
+export R_X86_64_GOTOFF64
+export R_X86_64_16, R_X86_64_PC16, R_X86_64_8, R_X86_64_PC8, R_X86_64_GOT32, R_X86_64_GOT64
+export R_X86_64_GOTPCREL64, R_X86_64_GOTPC64, R_X86_64_GOTPLT64, R_X86_64_PLTOFF64
+export R_X86_64_SIZE32, R_X86_64_SIZE64
+export R_X86_64_DTPMOD64, R_X86_64_DTPOFF64, R_X86_64_TPOFF64
+export R_X86_64_PLT32, R_X86_64_32, R_X86_64_32S, R_X86_64_GOTPCREL
+export R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX
+export R_X86_64_CODE_4_GOTPCRELX
+export R_X86_64_CODE_4_GOTTPOFF, R_X86_64_CODE_6_GOTTPOFF
+export R_ARM_NONE, R_ARM_PC24, R_ARM_ABS32, R_ARM_REL32, R_ARM_ABS16, R_ARM_ABS8, R_ARM_THM_CALL, R_ARM_THM_PC8
+export R_ARM_CALL, R_ARM_JUMP24, R_ARM_THM_JUMP24
+export R_ARM_TARGET1, R_ARM_V4BX, R_ARM_PREL31
+export R_ARM_MOVW_ABS_NC, R_ARM_MOVT_ABS, R_ARM_MOVW_PREL_NC, R_ARM_MOVT_PREL
+export R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVT_ABS, R_ARM_THM_MOVW_PREL_NC, R_ARM_THM_MOVT_PREL
+export R_ARM_THM_PC12
+export R_ARM_THM_JUMP11, R_ARM_THM_JUMP8, R_ARM_THM_JUMP19
+export R_386_NONE, R_386_32, R_386_PC32, R_386_GOT32, R_386_PLT32, R_386_GOTOFF, R_386_GOTPC
+export R_386_16, R_386_PC16, R_386_8, R_386_PC8, R_386_GOT32X
+export R_AARCH64_PREL16, R_AARCH64_PREL32, R_AARCH64_PREL64, R_AARCH64_PLT32
+export R_AARCH64_MOVW_UABS_G0, R_AARCH64_MOVW_UABS_G0_NC
+export R_AARCH64_MOVW_UABS_G1, R_AARCH64_MOVW_UABS_G1_NC
+export R_AARCH64_MOVW_UABS_G2, R_AARCH64_MOVW_UABS_G2_NC, R_AARCH64_MOVW_UABS_G3
+export R_AARCH64_MOVW_SABS_G0, R_AARCH64_MOVW_SABS_G1, R_AARCH64_MOVW_SABS_G2
+export R_AARCH64_MOVW_PREL_G0, R_AARCH64_MOVW_PREL_G0_NC
+export R_AARCH64_MOVW_PREL_G1, R_AARCH64_MOVW_PREL_G1_NC
+export R_AARCH64_MOVW_PREL_G2, R_AARCH64_MOVW_PREL_G2_NC, R_AARCH64_MOVW_PREL_G3
+export R_AARCH64_MOVW_GOTOFF_G0, R_AARCH64_MOVW_GOTOFF_G0_NC
+export R_AARCH64_MOVW_GOTOFF_G1, R_AARCH64_MOVW_GOTOFF_G1_NC
+export R_AARCH64_MOVW_GOTOFF_G2, R_AARCH64_MOVW_GOTOFF_G2_NC, R_AARCH64_MOVW_GOTOFF_G3
+export R_AARCH64_GOTREL64, R_AARCH64_GOTREL32
+export R_AARCH64_GOTPCREL32
+export R_AARCH64_ADR_GOT_PAGE, R_AARCH64_LD64_GOT_LO12_NC
+export R_AARCH64_GOT_LD_PREL19
+export R_AARCH64_LD64_GOTOFF_LO15
+export R_AARCH64_LD64_GOTPAGE_LO15
+export R_AARCH64_TLSIE_MOVW_GOTTPREL_G1, R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC
+export R_AARCH64_NONE, R_AARCH64_ABS64, R_AARCH64_ABS32, R_AARCH64_ABS16, R_AARCH64_CALL26, R_AARCH64_JUMP26
+export R_AARCH64_TSTBR14, R_AARCH64_CONDBR19
+export R_AARCH64_LD_PREL_LO19, R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21
+export R_AARCH64_ADR_PREL_PG_HI21_NC
+export R_AARCH64_TLSLD_MOVW_DTPREL_G2, R_AARCH64_TLSLD_MOVW_DTPREL_G1, R_AARCH64_TLSLD_MOVW_DTPREL_G1_NC
+export R_AARCH64_TLSLD_MOVW_DTPREL_G0, R_AARCH64_TLSLD_MOVW_DTPREL_G0_NC
+export R_AARCH64_TLSLD_ADD_DTPREL_HI12, R_AARCH64_TLSLD_ADD_DTPREL_LO12, R_AARCH64_TLSLD_ADD_DTPREL_LO12_NC
+export R_AARCH64_TLSLD_LDST8_DTPREL_LO12, R_AARCH64_TLSLD_LDST8_DTPREL_LO12_NC
+export R_AARCH64_TLSLD_LDST16_DTPREL_LO12, R_AARCH64_TLSLD_LDST16_DTPREL_LO12_NC
+export R_AARCH64_TLSLD_LDST32_DTPREL_LO12, R_AARCH64_TLSLD_LDST32_DTPREL_LO12_NC
+export R_AARCH64_TLSLD_LDST64_DTPREL_LO12, R_AARCH64_TLSLD_LDST64_DTPREL_LO12_NC
+export R_AARCH64_TLSLD_LDST128_DTPREL_LO12, R_AARCH64_TLSLD_LDST128_DTPREL_LO12_NC
+export R_AARCH64_TLS_DTPREL64, R_AARCH64_TLS_DTPMOD64, R_AARCH64_TLS_TPREL64
+export R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21, R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC
+export R_AARCH64_TLSIE_LD_GOTTPREL_PREL19
+export R_AARCH64_TLSLE_MOVW_TPREL_G2, R_AARCH64_TLSLE_MOVW_TPREL_G1, R_AARCH64_TLSLE_MOVW_TPREL_G1_NC
+export R_AARCH64_TLSLE_MOVW_TPREL_G0, R_AARCH64_TLSLE_MOVW_TPREL_G0_NC
+export R_AARCH64_TLSLE_ADD_TPREL_HI12, R_AARCH64_TLSLE_ADD_TPREL_LO12, R_AARCH64_TLSLE_ADD_TPREL_LO12_NC
+export R_AARCH64_TLSLE_LDST8_TPREL_LO12, R_AARCH64_TLSLE_LDST8_TPREL_LO12_NC
+export R_AARCH64_TLSLE_LDST16_TPREL_LO12, R_AARCH64_TLSLE_LDST16_TPREL_LO12_NC
+export R_AARCH64_TLSLE_LDST32_TPREL_LO12, R_AARCH64_TLSLE_LDST32_TPREL_LO12_NC
+export R_AARCH64_TLSLE_LDST64_TPREL_LO12, R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC
+export R_AARCH64_TLSLE_LDST128_TPREL_LO12, R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC
+export R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC
+export R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC
+export R_RISCV_NONE, R_RISCV_32, R_RISCV_64, R_RISCV_CALL, R_RISCV_CALL_PLT
+export R_RISCV_PCREL_HI20, R_RISCV_PCREL_LO12_I, R_RISCV_HI20, R_RISCV_LO12_I

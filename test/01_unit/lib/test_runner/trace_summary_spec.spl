@@ -1,0 +1,39 @@
+use std.spec.*
+use app.test_runner.nogc_sync_mut.trace_summary.{validate_trace_summary}
+use app.test_runner.nogc_sync_mut.test_db_record.{test_db_run_record_from_result}
+use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestRunResult}
+use std.common.traceability.case_events.{TraceCaseEvent}
+use std.common.traceability.run_plan.{TracePlannedCase, TraceRunPlan, TraceCaseEventFile}
+
+fn check_summary(file_failed: i64, total_failed: i64, outcome: text) -> text:
+    val path = "test/a_spec.spl"
+    val file = TestFileResult(path: path, passed: 2 - file_failed, failed: file_failed, skipped: 0, pending: 0,
+        duration_ms: 4, setup_ms: 0, error: "", timed_out: false, cached: false)
+    val run = TestRunResult(files: [file], total_passed: 2 - total_failed, total_failed: total_failed,
+        total_skipped: 0, total_pending: 0, total_timed_out: 0, total_duration_ms: 4, total_setup_ms: 0, total_cached: 0)
+    var cases: [TracePlannedCase] = []
+    var events: [TraceCaseEvent] = []
+    for name in ["first", "second"]:
+        cases.push(TracePlannedCase(case_id: name, test_path: path, case_name: name, test_definition_id: "definition-1", lane_id: "lane-unit"))
+        events.push(TraceCaseEvent(case_name: name, phase: "started", outcome: "not_finished"))
+        val terminal = if name == "first": "passed" else: outcome
+        events.push(TraceCaseEvent(case_name: name, phase: "finished", outcome: terminal))
+    val plan = TraceRunPlan(run_id: "run-1", subject_id: "subject-1", configuration_id: "config-1", expectation_id: "expectation-1", binary_id: "binary-1", cases: cases)
+    val actual = TraceCaseEventFile(test_path: path, events: events)
+    match validate_trace_summary(test_db_run_record_from_result(run, 1, 5), plan, [actual]):
+        case Ok(_): "complete"
+        case Err(reason): reason
+
+describe "Planned TestDB summary reconciliation":
+    it "rejects a passed file with a failed case":
+        expect(check_summary(0, 1, "failed")).to_contain("test/a_spec.spl")
+    it "rejects a failed file with only passing cases":
+        expect(check_summary(1, 0, "passed")).to_contain("test/a_spec.spl")
+    it "rejects a passing total even when the file records its failure":
+        expect(check_summary(1, 0, "failed")).to_contain("totals")
+    it "completes a consistent mixed result without turning it into a pass":
+        expect(check_summary(1, 1, "failed")).to_equal("complete")
+    it "counts two passing cases within one file":
+        expect(check_summary(0, 0, "passed")).to_equal("complete")
+    it "keeps pending cases incomplete":
+        expect(check_summary(0, 0, "pending")).to_contain("incomplete")

@@ -1,0 +1,976 @@
+use app.buildrunner.stage_trace_v1.{build_runner_journal_trace_encode_v1, build_runner_stage_trace_v1}
+use app.buildrunner.scv_cli_options_v1.{build_runner_scv_options_v1}
+use app.buildrunner.scv_session_v1.{BuildRunnerScvSessionV1, build_runner_scv_session_open_v1,
+    build_runner_scv_task_root_v1, build_runner_scv_source_paths_v1}
+use app.buildrunner.cli_files_v1.{builder_cli_hash_outputs_v1, builder_cli_input_error_v1, builder_cli_inputs_match_v1, builder_cli_publish_v1, builder_cli_resolve_roots_v1, builder_cli_output_modes_match_v1}
+use app.buildrunner.database_session.{BuildRunnerDatabaseSessionV1, build_runner_database_session_open_v1}
+use compiler.driver.cache.scv_semantic_validation_v1.{
+    ScvSemanticValidationRequestV1, ScvSemanticValidationStatusV1}
+use compiler.driver.cache.gateway.scv_semantic_validation_adapter_v1.{
+    ScvSemanticValidationAdapterV1, scv_semantic_validate_adapter_v1}
+use compiler.driver.cache.gateway.scv_build_validation_receipt_v1.{
+    ScvBuildValidationReceiptV1, scv_build_validation_receipt_seal_v1}
+use compiler.driver.cache.gateway.scv_build_validation_receipt_archive_v1.{
+    scv_build_validation_receipt_archive_v1}
+# The manager owns every canonical transition and published output. Worker
+# processes own isolated attempt directories and return encoded receipts.
+use app.io.args_ops.{get_args}
+use app.io.env_ops.{cwd, host_os}
+use app.io.file_ops.{file_exists, file_read, file_read_regular_no_follow_bounded,
+    file_atomic_write, file_append, file_lock, file_unlock, file_copy, file_delete,
+    file_hash_sha256, file_is_regular_no_follow, file_publish_noreplace,
+    secure_temp_dir, path_absolute}
+use std.nogc_sync_mut.io_runtime.{dir_exists, dir_remove}
+use app.io.process_ops.{process_run_timeout}
+use app.io.dir_ops.{dir_create_all}
+use app.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.windows_redirected_process.{WINDOWS_REDIRECTED_TOKEN_BASE}
+use std.nogc_async_mut.fiber.child_exit_wait.{ChildExitWaitV1, child_exit_wait_new, child_exit_wait_close, child_exit_wait_register, child_exit_wait_forget, child_exit_wait_block, child_exit_wait_pending}
+use std.nogc_sync_mut.io.time_ops.{time_sample_monotonic_nanos_or_failure}
+use app.bootstrap_builder.cli_args.{BuilderCliV1, builder_cli_parse_v1}
+use app.bootstrap_builder.process_port.{BuilderProcessPortV1, builder_process_portable_v1}
+use app.bootstrap_builder.contracts.{BuildInputV1, BuildHostV1, BuildTaskV1, BuildResultV1, BuildRunV1, builder_task_identity_v1, builder_validate_result_v1}
+use app.bootstrap_builder.codec.{builder_read_run_v1, builder_read_result_v1, builder_write_result_v1,
+    builder_encode_result_v1}
+use std.common.task_runner.scheduler.{TaskRunnerV1}
+use std.common.task_runner.append_journal.{TaskJournalBatchV1, task_journal_batch_new_v1,
+    task_journal_batch_push_v1, task_journal_batch_needs_checkpoint_v1,
+    task_journal_batch_mark_flushed_v1, task_journal_batch_mark_checkpointed_v1,
+    task_journal_wal_header_v1, task_journal_batch_encode_v1}
+use app.buildrunner.runner.{build_runner_start, build_runner_task_index, build_runner_ready, build_runner_dependencies_ready, build_runner_host_slots, build_runner_dispatch, build_runner_reap, build_runner_unresolved, build_runner_accept, build_runner_resume, build_runner_done, build_runner_succeeded, build_runner_output_error, build_runner_decode_v1,
+    build_runner_decode_with_wal_v1, build_runner_journal_manifest_digest_v1, build_runner_encode_bound_journal_v1}
+use app.buildrunner.host_slots_v1.{build_runner_live_host_slots_v1}
+use app.buildrunner.unit_offload_cas_v1.{unit_offload_dispatch_cli_v1}
+use app.bootstrap_builder.worker.{builder_worker_execute_v1, builder_worker_environment_digest_v1}
+use app.bootstrap_builder.failure_policy.{builder_failure_class_v1}
+use app.bootstrap_builder.phase_admission.{managed_phase_cli_v1}
+use app.bootstrap_builder.grouped_native_run.{NativeGroupedCapacityV1}
+use app.bootstrap_builder.link_inputs.{builder_link_inputs_match_v1,
+    builder_regular_input_parents_safe_v1}
+use app.bootstrap_builder.transport.{BuilderAttemptV1, builder_transport_start_v1,
+    builder_transport_recover_v1, builder_transport_poll_v1, builder_transport_cancel_v1,
+    builder_transport_collect_v1, builder_transport_reaped_v1,
+    builder_transport_prune_terminal_inputs_v1,
+    builder_transport_prune_failed_inputs_v1}
+
+fn builder_cli_persist_v1(state: TaskRunnerV1, directory: text, manifest_digest: text,
+        trace_stages: bool, reason: text) -> bool:
+    val started = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
+    val payload = build_runner_encode_bound_journal_v1(state, manifest_digest)
+    val encoded = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
+    val saved = payload != "" and file_atomic_write(directory + "/journal.sdn", payload)
+    if trace_stages:
+        val written = if payload != "": time_sample_monotonic_nanos_or_failure() else: -1
+        print build_runner_journal_trace_encode_v1(reason, payload.byte_len(), started, encoded, written, saved)
+    saved
+
+fn builder_cli_wal_flush_v1(batch: TaskJournalBatchV1, wal_path: text,
+        trace_stages: bool, reason: text) -> (TaskJournalBatchV1, bool):
+    if batch.pending_events.len() == 0:
+        return (batch, true)
+    val started = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
+    val payload = task_journal_batch_encode_v1(batch.manifest_digest, batch.pending_events)
+    val encoded = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
+    val saved = payload != "" and file_append(wal_path, payload)
+    if trace_stages:
+        val written = if payload != "": time_sample_monotonic_nanos_or_failure() else: -1
+        print build_runner_journal_trace_encode_v1(reason, payload.byte_len(), started, encoded, written, saved)
+    if not saved:
+        return (batch, false)
+    (task_journal_batch_mark_flushed_v1(batch), true)
+
+fn builder_cli_wal_compact_v1(state: TaskRunnerV1, batch: TaskJournalBatchV1,
+        directory: text, trace_stages: bool, reason: text) -> (TaskJournalBatchV1, bool):
+    if not builder_cli_persist_v1(state, directory, batch.manifest_digest, trace_stages, reason):
+        return (batch, false)
+    val header = task_journal_wal_header_v1(batch.manifest_digest)
+    if header == "" or not file_atomic_write(directory + "/journal.events.wal", header):
+        return (batch, false)
+    (task_journal_batch_mark_checkpointed_v1(batch), true)
+
+fn builder_cli_exact_repeat_ok_v1(run: BuildRunV1, config: BuilderCliV1,
+        manifest_digest: text, source_root: text, output_root: text,
+        process: BuilderProcessPortV1, scv: BuildRunnerScvSessionV1?) -> bool:
+    if manifest_digest == "" or file_exists(config.state + "/cancel.request"):
+        return false
+    val stamp_path = config.state + "/verified_run.sdn"
+    if not file_exists(stamp_path) or not file_exists(config.state + "/journal.sdn"):
+        return false
+    if file_read(stamp_path) != "BUILDER_VERIFIED_RUN_V1\t{manifest_digest}\n":
+        return false
+    for task in run.tasks:
+        if not builder_cli_inputs_match_v1(task, source_root, scv):
+            return false
+        val receipt_path = config.state + "/receipts/" + task.id + ".sdn"
+        if not file_exists(receipt_path):
+            return false
+        match builder_read_result_v1(receipt_path):
+            case Ok(cached):
+                if cached.status != "OK" or builder_validate_result_v1(task, cached) != "":
+                    return false
+                val observed = builder_cli_hash_outputs_v1(task, output_root, process)
+                if build_runner_output_error(task, cached, observed) != "":
+                    return false
+            case Err(_):
+                return false
+    true
+
+fn builder_cli_host_indices_v1(hosts: [BuildHostV1]) -> Dict<text, i64>:
+    var indices: Dict<text, i64> = {}
+    for i in 0..hosts.len():
+        indices[hosts[i].id] = i
+    indices
+
+fn builder_cli_find_host_v1(hosts: [BuildHostV1], host_indices: Dict<text, i64>, host_id: text) -> BuildHostV1?:
+    if host_id == "": return None
+    if host_indices.contains_key(host_id):
+        val idx = host_indices[host_id]
+        if idx >= 0 and idx < hosts.len() and hosts[idx].id == host_id:
+            return Some(hosts[idx])
+    if host_indices.len() == 0:
+        for host in hosts:
+            if host.id == host_id: return Some(host)
+    None
+
+fn builder_cli_restore_v1(task: BuildTaskV1, cached: BuildResultV1, run: BuildRunV1,
+        directory: text, source_root: text, output_root: text, process: BuilderProcessPortV1,
+        scv: BuildRunnerScvSessionV1? = None, host_indices: Dict<text, i64> = {}) -> bool:
+    # A damaged published copy need not discard a valid immutable attempt.
+    # Recovery proves the old compiler tree was reaped before we collect files.
+    if val host = builder_cli_find_host_v1(run.hosts, host_indices, cached.host_id):
+        match builder_transport_recover_v1(task, host, directory, process):
+            case Err(_): return false
+            case Ok(attempt):
+                if builder_transport_poll_v1(attempt) < 0: return false
+                match builder_transport_collect_v1(attempt):
+                    case Err(_): return false
+                    case Ok(receipt):
+                        if receipt.status != "OK" or builder_validate_result_v1(task, receipt) != "": return false
+                        val observed = builder_cli_hash_outputs_v1(task,
+                            attempt.local_root + "/work", process)
+                        if build_runner_output_error(task, cached, observed) != "": return false
+                        if not builder_cli_inputs_match_v1(task, source_root, scv): return false
+                        return builder_cli_publish_v1(task, cached, attempt.local_root,
+                            output_root, process)
+    false
+
+fn builder_cli_cached_modes_v1(task: BuildTaskV1, cached: BuildResultV1, run: BuildRunV1,
+        state_root: text, output_root: text, process: BuilderProcessPortV1,
+        host_indices: Dict<text, i64> = {}) -> bool:
+    # Collection retains a local copy for both local and SSH attempts. A byte-
+    # matching cache hit needs no remote worker or new process observation.
+    # Read the admitted source bytes and permissions from that retained copy.
+    if val host = builder_cli_find_host_v1(run.hosts, host_indices, cached.host_id):
+        val attempt_root = state_root + "/attempts/" + task.id + "/" +
+            str(task.attempt) + "/" + host.id
+        return builder_cli_publish_v1(task, cached, attempt_root, output_root, process)
+    false
+
+fn builder_cli_poll_sleep_ms_v1(idle_rounds: i64) -> i64:
+    if idle_rounds <= 0: return 1
+    if idle_rounds == 1: return 2
+    if idle_rounds <= 4: return 5
+    if idle_rounds <= 10: return 10
+    25
+
+# Longest park on the child-exit completion per idle round: the attempt poll
+# still runs for cancel-request / journal bookkeeping, 4x less often than the
+# 25 ms pause. A park wakes early on any child exit; a sleep does not.
+val BUILDER_CLI_PARK_MAX_MS: i64 = 100
+
+fn builder_cli_idle_budget_ms_v1(idle_rounds: i64, parked: bool) -> i64:
+    val pause = builder_cli_poll_sleep_ms_v1(idle_rounds)
+    if not parked or pause > BUILDER_CLI_PARK_MAX_MS: pause else: BUILDER_CLI_PARK_MAX_MS
+
+fn builder_cli_child_exit_track_v1(w: ChildExitWaitV1, attempt: BuilderAttemptV1) -> ChildExitWaitV1:
+    """Register a local attempt child with the waiter; remote or token-handle
+    attempts stay on the poll path."""
+    if attempt.host.transport != "local" or attempt.pid <= 0 or attempt.pid >= WINDOWS_REDIRECTED_TOKEN_BASE:
+        return w
+    child_exit_wait_register(w, attempt.pid)
+
+fn builder_cli_cancel_v1(attempts: [BuilderAttemptV1]) -> bool:
+    for attempt in attempts:
+        if attempt.pid > 0 and attempt.host.transport == "local":
+            val _signalled = file_atomic_write(attempt.local_root + "/cancel.request", "cancel\n")
+    var all_reaped = true
+    for attempt in attempts:
+        if not builder_transport_cancel_v1(attempt): all_reaped = false
+    all_reaped
+
+fn builder_cli_prune_success_v1(task: BuildTaskV1, receipt: BuildResultV1,
+        run: BuildRunV1, state_root: text, source_root: text, output_root: text,
+        process: BuilderProcessPortV1, host_indices: Dict<text, i64> = {}) -> text:
+    # Legacy runs publish into the source tree and retain their original
+    # attempt layout. The isolated local inventory lane opts into pruning.
+    if output_root == source_root: return ""
+    if val host = builder_cli_find_host_v1(run.hosts, host_indices, receipt.host_id):
+        if host.transport != "local": return ""
+        val root = state_root + "/attempts/" + task.id + "/" + str(task.attempt) + "/" + host.id
+        val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
+            host: host, pid: 0, local_root: root, remote_root: "", error: "",
+            identity_digest: builder_task_identity_v1(task), process: process)
+        return match builder_transport_prune_terminal_inputs_v1(task, attempt, receipt, output_root):
+            case Ok(_deleted): ""
+            case Err(reason): reason
+    "input prune host is unknown"
+
+fn builder_cli_prune_failure_v1(task: BuildTaskV1, receipt: BuildResultV1,
+        run: BuildRunV1, state_root: text, source_root: text,
+        output_root: text, process: BuilderProcessPortV1,
+        host_indices: Dict<text, i64> = {}) -> text:
+    if output_root == source_root: return ""
+    if val host = builder_cli_find_host_v1(run.hosts, host_indices, receipt.host_id):
+        if host.transport != "local": return ""
+        val root = state_root + "/attempts/" + task.id + "/" +
+            str(task.attempt) + "/" + host.id
+        val attempt = BuilderAttemptV1(task_id: task.id,
+            attempt: task.attempt, host: host, pid: 0,
+            local_root: root, remote_root: "", error: "",
+            identity_digest: builder_task_identity_v1(task),
+            process: process)
+        return match builder_transport_prune_failed_inputs_v1(
+                task, attempt, receipt, source_root, output_root):
+            case Ok(_deleted): ""
+            case Err(reason): reason
+    "failed input prune host is unknown"
+
+fn builder_cli_failure_v1(task: BuildTaskV1, host: text, status: text, code: i64) -> BuildResultV1:
+    BuildResultV1(task_id: task.id, attempt: task.attempt, identity_digest: builder_task_identity_v1(task), host_id: host, status: status, exit_code: code, outputs: [], cache_hits: -1, cache_misses: -1, cache_stores: -1)
+
+fn builder_cli_readmit_failures_v1(state: TaskRunnerV1, config: BuilderCliV1,
+        source_root: text, process: BuilderProcessPortV1,
+        database: BuildRunnerDatabaseSessionV1?, scv: BuildRunnerScvSessionV1? = None,
+        host_indices: Dict<text, i64> = {}) -> i64:
+    var admitted_failures = 0
+    for index in 0..state.tasks.len():
+        if state.statuses[index] == "UNRESOLVED": return -1
+        if state.statuses[index] != "FAILED": continue
+        val task = state.tasks[index]
+        if not builder_cli_inputs_match_v1(task, source_root, scv): return -1
+        val retained = match builder_read_result_v1(config.state + "/receipts/" + task.id + ".sdn"):
+            Ok(value): value
+            Err(_): return -1
+        if builder_validate_result_v1(task, retained) != "": return -1
+        val host_id = state.host_ids[index]
+        if host_id != retained.host_id: return -1
+        val host_opt = builder_cli_find_host_v1(state.run.hosts, host_indices, host_id)
+        if host_opt.is_none(): return -1
+        val host = host_opt.unwrap()
+        val root = config.state + "/attempts/" + task.id + "/" + str(task.attempt) + "/" + host.id
+        val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
+            host: host, pid: 0, local_root: root, remote_root: "", error: "",
+            identity_digest: builder_task_identity_v1(task), process: process)
+        val failure_class = builder_failure_class_v1(retained.status,
+            retained.exit_code, builder_transport_reaped_v1(attempt))
+        if host.transport != "local" or
+                (failure_class != "compile-failure" and failure_class != "compiler-crash"): return -1
+        val collected = match builder_transport_collect_v1(attempt):
+            Ok(value): value
+            Err(_): return -1
+        if builder_encode_result_v1(collected) != builder_encode_result_v1(retained): return -1
+        if val session = database:
+            match session.record(task, retained, [], attempt):
+                Ok(_): pass
+                Err(_): return -1
+        admitted_failures = admitted_failures + 1
+    admitted_failures
+
+pub fn builder_cli_validate_and_archive_scv_receipt_v1(
+    state_root: text,
+    request: ScvSemanticValidationRequestV1,
+    adapter: ScvSemanticValidationAdapterV1,
+    compiler_digest: text,
+    target_digest: text,
+    runtime_digest: text,
+    configuration_digest: text,
+    environment_digest: text,
+    provider_lock_digest: text,
+) -> Result<ScvBuildValidationReceiptV1, text>:
+    val outcome = scv_semantic_validate_adapter_v1(request, adapter)
+    if outcome.status != ScvSemanticValidationStatusV1.Verified:
+        return Err("builder: SCV semantic validation refused: " + outcome.reason)
+    val receipt = ScvBuildValidationReceiptV1(
+        requested_snapshot_id: outcome.requested_snapshot_id,
+        action_digest: outcome.action_digest,
+        read_manifest_digest: outcome.recorded_manifest_digest,
+        semantic_generation_digest: outcome.semantic_generation_digest,
+        compiler_digest: compiler_digest,
+        target_digest: target_digest,
+        runtime_digest: runtime_digest,
+        configuration_digest: configuration_digest,
+        environment_digest: environment_digest,
+        provider_lock_digest: provider_lock_digest,
+        receipt_id: "",
+        coverage: "semantic-complete-v1")
+    val sealed = scv_build_validation_receipt_seal_v1(receipt)?
+    val archive_root = state_root + "/scv-receipts"
+    if not dir_create_all(archive_root):
+        return Err("builder: cannot create SCV receipt archive directory")
+    val _id = scv_build_validation_receipt_archive_v1(archive_root, sealed)?
+    Ok(sealed)
+
+fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: BuilderProcessPortV1,
+        database: BuildRunnerDatabaseSessionV1?, scv: BuildRunnerScvSessionV1? = None,
+        semantic_validation: (ScvSemanticValidationRequestV1, ScvSemanticValidationAdapterV1, text, text, text, text, text, text)? = None) -> i64:
+    build_runner_stage_trace_v1(config.trace_stages, "manager", "scheduler", "begin")
+    # Bind to the original manifest before recovery restores attempt numbers.
+    val manifest_digest = build_runner_journal_manifest_digest_v1(run)
+    var source_root = config.source_root
+    if source_root == "": source_root = cwd()
+    val output_root = if config.output_root == "": source_root else: config.output_root
+    val wal_path = config.state + "/journal.events.wal"
+    if database.is_none() and semantic_validation.is_none() and
+            builder_cli_exact_repeat_ok_v1(run, config, manifest_digest, source_root, output_root, process, scv):
+        print "builder: completed success=true verified_cache_hits={run.tasks.len()} exact_repeat_short_circuit=true"
+        return 0
+    var state = build_runner_start(run)
+    if state.error != "":
+        print "builder: {state.error}"
+        return 2
+    val journal = config.state + "/journal.sdn"
+    if file_exists(journal):
+        val wal_content = if file_exists(wal_path): file_read(wal_path) else: ""
+        match build_runner_decode_with_wal_v1(run, file_read(journal), wal_content):
+            case Ok(restored): state = restored
+            case Err(message):
+                print "builder: cannot resume: {message}"
+                return 2
+    if not dir_create_all(config.state + "/receipts"):
+        print "builder: cannot create receipt directory"
+        return 2
+    val host_indices = builder_cli_host_indices_v1(run.hosts)
+    var active: [BuilderAttemptV1] = []
+    var unknown: [BuilderAttemptV1] = []
+    var reused = 0
+    var prune_failed = false
+    # Revalidate every available completed dependency before attaching an
+    # interrupted live descendant. Each task whose dependencies are ready is
+    # evaluated at most once: a miss cannot turn into a hit in later rounds.
+    var pending_cache_indices: [i64] = []
+    for index in 0..state.tasks.len():
+        if state.statuses[index] == "PENDING":
+            pending_cache_indices.push(index)
+    var cache_changed = true
+    var cache_round = 0
+    while cache_changed and cache_round < state.tasks.len() and pending_cache_indices.len() > 0:
+        cache_changed = false
+        cache_round = cache_round + 1
+        var next_pending: [i64] = []
+        for index in pending_cache_indices:
+            if state.statuses[index] != "PENDING":
+                continue
+            if not build_runner_dependencies_ready(state, index):
+                next_pending.push(index)
+                continue
+            val task = state.tasks[index]
+            val path = config.state + "/receipts/" + task.id + ".sdn"
+            if file_exists(path) and builder_cli_inputs_match_v1(task, source_root, scv):
+                match builder_read_result_v1(path):
+                    case Ok(cached):
+                        if cached.status == "OK" and builder_validate_result_v1(task, cached) == "":
+                            # Byte equality alone misses lost executable permissions.
+                            var observed = builder_cli_hash_outputs_v1(task, output_root, process)
+                            var restored = false
+                            if build_runner_output_error(task, cached, observed) == "":
+                                restored = builder_cli_cached_modes_v1(task, cached, run,
+                                    config.state, output_root, process, host_indices)
+                            else:
+                                restored = builder_cli_restore_v1(task, cached, run, config.state,
+                                    source_root, output_root, process, scv, host_indices)
+                                if restored:
+                                    observed = builder_cli_hash_outputs_v1(task, output_root, process)
+                                    print "builder: {task.id} restored=verified-artifact"
+                            if restored and build_runner_output_error(task, cached, observed) == "":
+                                state = build_runner_resume(state, cached, observed)
+                                if val session = database:
+                                    match session.record_cached(run, task, cached, observed, process):
+                                        Ok(_): pass
+                                        Err(reason): state.error = reason
+                                val prune_error = if state.error == "":
+                                    builder_cli_prune_success_v1(task, cached, run, config.state, source_root, output_root, process, host_indices)
+                                else: ""
+                                if prune_error != "":
+                                    prune_failed = true
+                                    print "builder: {task.id} terminal input cleanup failed: {prune_error}"
+                                reused = reused + 1
+                                cache_changed = true
+                    case Err(_): ()
+        pending_cache_indices = next_pending
+    for index in 0..state.tasks.len():
+        if state.statuses[index] == "RUNNING":
+            val task = state.tasks[index]
+            if val host = builder_cli_find_host_v1(run.hosts, host_indices, state.host_ids[index]):
+                match builder_transport_recover_v1(task, host, config.state, process):
+                    case Ok(attempt): active = active.push(attempt)
+                    case Err(message):
+                        # Earlier recovery already acquired worker authority.
+                        # Request its bounded cleanup before dropping local
+                        # handles; the unchanged journal retains every lease
+                        # when this or the unresolved worker needs recovery.
+                        val cleaned = builder_cli_cancel_v1(active)
+                        print "builder: live attempt recovery remains unresolved: {message}; recovered cleanup={cleaned}"
+                        return 2
+            if not build_runner_dependencies_ready(state, index) or not builder_cli_inputs_match_v1(task, source_root, scv):
+                val cleaned = builder_cli_cancel_v1(active)
+                print "builder: recovered task has unverified dependencies; cleanup={cleaned}"
+                return 2
+    if file_exists(config.state + "/verified_run.sdn"):
+        val _rm_stamp = file_delete(config.state + "/verified_run.sdn")
+    var wal_batch = task_journal_batch_new_v1(manifest_digest, 1, 64)
+    val init_compact = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "initialize")
+    wal_batch = init_compact.0
+    if not init_compact.1:
+        val cleaned = builder_cli_cancel_v1(active)
+        print "builder: recovery journal write failed; cleanup={cleaned}"
+        return 2
+    # Recover owned live attempts first so an invalid retained failure can
+    # cancel them. No new task may launch until this replay gate succeeds.
+    if builder_cli_readmit_failures_v1(state, config, source_root, process, database, scv, host_indices) < 0:
+        val cleaned = builder_cli_cancel_v1(active)
+        print "builder: retained failure authority invalid; cleanup={cleaned}"
+        return 2
+    var idle_rounds: i64 = 0
+    var exit_wait = child_exit_wait_new(64)
+    for attempt in active: exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
+    while not build_runner_done(state):
+        if file_exists(config.state + "/cancel.request"):
+            val cleaned = builder_cli_cancel_v1(active)
+            val unknown_cleaned = builder_cli_cancel_v1(unknown)
+            print "builder: cancelled; worker cleanup confirmed={cleaned}; unknown cleanup={unknown_cleaned}"
+            return 130
+        var changed = false
+        var state_dirty = false
+        # Manifest order gives deterministic commit ordering for this poll batch.
+        var remaining: [BuilderAttemptV1] = []
+        for attempt in active:
+            val exit_code = builder_transport_poll_v1(attempt)
+            if exit_code != -2 and attempt.pid > 0: exit_wait = child_exit_wait_forget(exit_wait, attempt.pid)
+            if exit_code == -2:
+                remaining = remaining.push(attempt)
+            elif exit_code == -1:
+                # Observation failure is NOT proof of process death.
+                # Retain the reserved RUNNING slot but stop polling this handle
+                # repeatedly. Independent tasks may use other available slots.
+                unknown = unknown.push(attempt)
+                state.error = "worker observation authority unresolved"
+                print "builder: {attempt.task_id} observation unresolved; retaining owned attempt"
+            else:
+                state = build_runner_reap(state, attempt.task_id, attempt.attempt)
+                val index = build_runner_task_index(state, attempt.task_id)
+                if index < 0:
+                    state.error = "transport returned unknown task"
+                else:
+                    val task = state.tasks[index]
+                    val prev_attempt = task.attempt
+                    val prev_status = state.statuses[index]
+                    build_runner_stage_trace_v1(config.trace_stages, "manager", "reap", "observed", task, exit_code)
+                    var receipt = builder_cli_failure_v1(task, attempt.host.id, "CRASHED", exit_code)
+                    var collected_ok = false
+                    build_runner_stage_trace_v1(config.trace_stages, "manager", "collect", "begin", task)
+                    match builder_transport_collect_v1(attempt):
+                        case Ok(collected):
+                            build_runner_stage_trace_v1(config.trace_stages, "manager", "collect", "received", task, collected.exit_code)
+                            receipt = collected
+                            collected_ok = true
+                        case Err(message):
+                            # A transport/receipt fetch error is not compiler
+                            # failure. Preserve this attempt for later recovery.
+                            state = build_runner_unresolved(state, task.id, task.attempt)
+                            wal_batch = task_journal_batch_push_v1(wal_batch, "UNRESOLVED", state.tasks[index], index, attempt.host.id, "UNRESOLVED")
+                            unknown = unknown.push(attempt)
+                            state.error = "worker result collection authority unresolved"
+                            print "builder: {task.id} result collection unresolved: {message}"
+                    if collected_ok:
+                        if not builder_cli_inputs_match_v1(task, source_root, scv):
+                            state.error = "producer/input changed during execution of " + task.id
+                        val observed = builder_cli_hash_outputs_v1(task,
+                            attempt.local_root + "/work", process)
+                        state = build_runner_accept(state, receipt, observed)
+                        if state.error == "":
+                            val post_status = state.statuses[index]
+                            if post_status == "SUCCEEDED":
+                                wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_OK", state.tasks[index], index, attempt.host.id, "SUCCEEDED")
+                            elif post_status == "FAILED":
+                                wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_FAIL", state.tasks[index], index, attempt.host.id, "FAILED")
+                            elif post_status == "PENDING" and state.tasks[index].attempt > prev_attempt:
+                                wal_batch = task_journal_batch_push_v1(wal_batch, "RETRY", state.tasks[index], index, "", "PENDING")
+                        if state.error == "" and receipt.status == "OK":
+                            build_runner_stage_trace_v1(config.trace_stages, "manager", "publish", "begin", task)
+                            if not builder_cli_publish_v1(task, receipt, attempt.local_root,
+                                    output_root, process):
+                                state.error = "cannot publish verified task output"
+                        if state.error == "" and not builder_write_result_v1(config.state + "/receipts/" + task.id + ".sdn", receipt):
+                            state.error = "cannot persist admitted result"
+                        if state.error == "" and builder_failure_class_v1(receipt.status,
+                                receipt.exit_code, builder_transport_reaped_v1(attempt)) == "infrastructure-abort":
+                            state.error = "worker admission, resource or containment failure for " + task.id
+                        if state.error == "":
+                            if val session = database:
+                                match session.record(task, receipt, observed, attempt):
+                                    Ok(_): pass
+                                    Err(reason): state.error = reason
+                        if state.error == "" and receipt.status == "OK":
+                            val prune_error = builder_cli_prune_success_v1(task, receipt,
+                                run, config.state, source_root, output_root, process, host_indices)
+                            if prune_error != "":
+                                prune_failed = true
+                                print "builder: {task.id} terminal input cleanup failed: {prune_error}"
+                        if state.error == "" and receipt.status != "OK":
+                            val prune_error = builder_cli_prune_failure_v1(task, receipt,
+                                run, config.state, source_root, output_root, process, host_indices)
+                            if prune_error != "":
+                                prune_failed = true
+                                print "builder: {task.id} failed input cleanup deferred: {prune_error}"
+                        if state.error == "":
+                            print "builder: {attempt.task_id} attempt={attempt.attempt} status={receipt.status}"
+                changed = true
+                state_dirty = true
+        active = remaining
+        if state.error != "":
+            val cleaned = builder_cli_cancel_v1(active)
+            val unknown_cleaned = builder_cli_cancel_v1(unknown)
+            val flushed_err = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "cleanup-wal")
+            wal_batch = flushed_err.0
+            val compacted_err = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "cleanup")
+            wal_batch = compacted_err.0
+            val saved = compacted_err.1
+            print "builder: {state.error}; cleanup={cleaned}; unknown cleanup={unknown_cleaned}; journal={saved}"
+            return 2
+        # Dispatch only after dependencies have been admitted and published.
+        var dispatch_wave: [(i64, BuildTaskV1, BuildHostV1)] = []
+        for index in build_runner_ready(state):
+            val task = state.tasks[index]
+            build_runner_stage_trace_v1(config.trace_stages, "manager", "input-admission", "begin", task)
+            val input_error = builder_cli_input_error_v1(task, source_root, scv)
+            if input_error != "":
+                state.error = "producer/input digest mismatch for " + task.id + ": " + input_error
+                break
+            build_runner_stage_trace_v1(config.trace_stages, "manager", "input-admission", "accepted", task)
+            val cached_path = config.state + "/receipts/" + task.id + ".sdn"
+            var cache_hit = false
+            if file_exists(cached_path):
+                match builder_read_result_v1(cached_path):
+                    case Ok(cached):
+                        val observed = builder_cli_hash_outputs_v1(task, output_root, process)
+                        if cached.status == "OK" and builder_validate_result_v1(task, cached) == "" and build_runner_output_error(task, cached, observed) == "" and
+                                builder_cli_cached_modes_v1(task, cached, run, config.state,
+                                    output_root, process, host_indices):
+                            state = build_runner_resume(state, cached, observed)
+                            wal_batch = task_journal_batch_push_v1(wal_batch, "RESUME", state.tasks[index], index, cached.host_id, "SUCCEEDED")
+                            if val session = database:
+                                match session.record_cached(run, task, cached, observed, process):
+                                    Ok(_): pass
+                                    Err(reason): state.error = reason
+                            val prune_error = if state.error == "":
+                                builder_cli_prune_success_v1(task, cached, run, config.state, source_root, output_root, process, host_indices)
+                            else: ""
+                            if prune_error != "":
+                                prune_failed = true
+                                print "builder: {task.id} terminal input cleanup failed: {prune_error}"
+                            cache_hit = true
+                            reused = reused + 1
+                            changed = true
+                            state_dirty = true
+                            build_runner_stage_trace_v1(config.trace_stages, "manager", "cache", "verified-hit", task)
+                            print "builder: {task.id} cache=verified-hit"
+                    case Err(message):
+                        print "builder: {task.id} cache=miss reason={message}"
+            if state.error != "": break
+            if not cache_hit:
+                val task_worker_kib = if task.memory_limit_bytes > 0: (task.memory_limit_bytes + 1023) / 1024 else: 0
+                for host in run.hosts:
+                    if build_runner_live_host_slots_v1(state, host.id, host.transport, task_worker_kib) > 0:
+                        state = build_runner_dispatch(state, index, host.id)
+                        wal_batch = task_journal_batch_push_v1(wal_batch, "DISPATCH", state.tasks[index], index, host.id, "RUNNING")
+                        dispatch_wave = dispatch_wave.push((index, task, host))
+                        state_dirty = true
+                        changed = true
+                        break
+            if state.error != "": break
+        if state.error == "" and dispatch_wave.len() > 0:
+            # Append-only durable batch flush BEFORE spawning any worker in the wave.
+            val flushed_dispatch = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "dispatch-intent")
+            wal_batch = flushed_dispatch.0
+            if not flushed_dispatch.1:
+                state.error = "cannot persist dispatch intent"
+            else:
+                state_dirty = false
+                for item in dispatch_wave:
+                    val index = item.0
+                    val task = item.1
+                    val host = item.2
+                    build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "begin", task)
+                    val attempt = builder_transport_start_v1(task, host, source_root, config.state, process,
+                        build_runner_scv_task_root_v1(scv, task), build_runner_scv_source_paths_v1(scv, task), config.trace_stages)
+                    if file_exists(config.state + "/cancel.request"):
+                        if attempt.pid > 0:
+                            active = active.push(attempt)
+                            exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
+                        val cleaned = builder_cli_cancel_v1(active)
+                        val unknown_cleaned = builder_cli_cancel_v1(unknown)
+                        print "builder: cancelled during dispatch; worker cleanup confirmed={cleaned}; unknown cleanup={unknown_cleaned}"
+                        return 130
+                    if attempt.error != "":
+                        # Transport must guarantee no live process on a
+                        # failed start; otherwise it returns a live handle.
+                        state = build_runner_reap(state, task.id, task.attempt)
+                        val failed = builder_cli_failure_v1(task, host.id, "ERROR", 1)
+                        state = build_runner_accept(state, failed, [])
+                        wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_FAIL", state.tasks[index], index, host.id, "FAILED")
+                        if state.error == "" and not builder_write_result_v1(config.state + "/receipts/" + task.id + ".sdn", failed):
+                            state.error = "cannot persist launch failure"
+                        print "builder: {task.id} launch failed: {attempt.error}"
+                        state.error = "transport launch failed for " + task.id + ": " + attempt.error
+                        state_dirty = true
+                        break
+                    else:
+                        build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "started", task)
+                        active = active.push(attempt)
+                        exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
+                        print "builder: {task.id} dispatched host={host.id} attempt={task.attempt}"
+        if state.error != "":
+            val cleaned = builder_cli_cancel_v1(active)
+            val flushed_err2 = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "cleanup-wal")
+            wal_batch = flushed_err2.0
+            val compacted_err2 = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "cleanup")
+            wal_batch = compacted_err2.0
+            val saved = compacted_err2.1
+            print "builder: {state.error}; cleanup={cleaned}; journal={saved}"
+            return 2
+        if task_journal_batch_needs_checkpoint_v1(wal_batch):
+            val compacted = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "checkpoint")
+            wal_batch = compacted.0
+            if not compacted.1:
+                val cleaned = builder_cli_cancel_v1(active)
+                print "builder: journal checkpoint failed; cleanup={cleaned}"
+                return 2
+            state_dirty = false
+        elif wal_batch.pending_events.len() > 0 or state_dirty:
+            val flushed = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "checkpoint")
+            wal_batch = flushed.0
+            if not flushed.1:
+                val cleaned = builder_cli_cancel_v1(active)
+                print "builder: journal write failed; cleanup={cleaned}"
+                return 2
+            state_dirty = false
+        if active.len() == 0 and not changed and not build_runner_done(state):
+            print "builder: no further runnable work; unresolved owned attempts={unknown.len()}"
+            return 2
+        if changed:
+            idle_rounds = 0
+        elif active.len() > 0:
+            val parked = exit_wait.enabled and child_exit_wait_pending(exit_wait) > 0
+            val budget = builder_cli_idle_budget_ms_v1(idle_rounds, parked)
+            if parked: exit_wait = child_exit_wait_block(exit_wait, budget)
+            else: sleep_ms(budget)
+            idle_rounds = idle_rounds + 1
+    child_exit_wait_close(exit_wait)
+    val final_compact = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "complete")
+    if not final_compact.1:
+        print "builder: final journal checkpoint failed"
+        return 2
+    val _rm_wal = file_delete(wal_path)
+    val succeeded = build_runner_succeeded(state)
+    print "builder: completed success={succeeded} verified_cache_hits={reused}"
+    if prune_failed: return 2
+    if succeeded:
+        if database.is_none() and semantic_validation.is_none():
+            val _stamp = file_atomic_write(config.state + "/verified_run.sdn", "BUILDER_VERIFIED_RUN_V1\t{manifest_digest}\n")
+        if val sv = semantic_validation:
+            match builder_cli_validate_and_archive_scv_receipt_v1(
+                    config.state, sv.0, sv.1, sv.2, sv.3, sv.4, sv.5, sv.6, sv.7):
+                case Err(reason):
+                    print "{reason}"
+                    return 2
+                case Ok(_): pass
+        if val session = database:
+            if session.settle(state).is_err(): return 2
+        return 0
+    # Recheck the actual terminal evidence before exit 1 permits continuation.
+    val admitted_failures = builder_cli_readmit_failures_v1(state, config, source_root, process, database, scv, host_indices)
+    if admitted_failures <= 0: return 2
+    if val session = database:
+        if session.settle(state).is_err(): return 2
+    1
+
+fn builder_cli_run_v1(run: BuildRunV1, config: BuilderCliV1, process: BuilderProcessPortV1,
+        scv_plan: text = "",
+        semantic_validation: (ScvSemanticValidationRequestV1, ScvSemanticValidationAdapterV1, text, text, text, text, text, text)? = None) -> i64:
+    build_runner_stage_trace_v1(config.trace_stages, "manager", "root-admission", "begin")
+    val resolved = match builder_cli_resolve_roots_v1(config, process):
+        case Ok(value): value
+        case Err(message):
+            print "builder: {message}"
+            return 2
+    if not dir_create_all(resolved.state):
+        print "builder: cannot create state directory"
+        return 2
+    # Kernel-owned lock is released on crash; never delete/recreate its inode.
+    val lock = file_lock(resolved.state + "/manager.lock", 1)
+    if lock < 0:
+        print "builder: another manager owns this state directory"
+        return 2
+    val source_root = if resolved.source_root == "": cwd() else: resolved.source_root
+    build_runner_stage_trace_v1(config.trace_stages, "manager", "source-session", "begin")
+    val scv = match build_runner_scv_session_open_v1(run, resolved, scv_plan, false):
+        case Ok(value): value
+        case Err(reason):
+            print "buildrunner: SCV source session refused: {reason}"
+            file_unlock(lock)
+            return 2
+    build_runner_stage_trace_v1(config.trace_stages, "manager", "database", "begin")
+    val database = match build_runner_database_session_open_v1(run, resolved.state, source_root):
+        Ok(value): value
+        Err(reason):
+            print "buildrunner: task database open failed: {reason}"
+            file_unlock(lock)
+            return 2
+    var code = builder_cli_run_locked_v1(run, resolved, process, database, scv, semantic_validation)
+    if val session = database:
+        # Only ordinary terminal returns prove that no unknown live trees remain.
+        # Infrastructure/cancellation retain the lease for supervised recovery.
+        if code == 0 or code == 1:
+            match session.finish():
+                Ok(revision): print "buildrunner: task database revision={revision}"
+                Err(reason):
+                    print "buildrunner: task database finalization failed: {reason}"
+                    code = 2
+    file_unlock(lock)
+    build_runner_stage_trace_v1(config.trace_stages, "manager", "run", "end", nil, code)
+    code
+
+# Read-only post-run admission. A published file alone is insufficient: each
+# task must have a matching completed journal row, immutable result receipt,
+# exact tree-reap proof, and the same verified output inside the attempt.
+# Read-only settlement proof for an unsuccessful dependency task. This never
+# certifies compiler content, output usability, or successful package/index work.
+# Lockless optimistic verification: `journal.sdn` is written atomically and
+# verified before & after so read-only callers never contend on `manager.lock`.
+fn build_runner_verify_settled_v1(run: BuildRunV1, config: BuilderCliV1,
+        process: BuilderProcessPortV1, scv_plan: text = "") -> i64:
+    val resolved = match builder_cli_resolve_roots_v1(config, process):
+        Ok(value): value
+        Err(_): return 2
+    val scv = match build_runner_scv_session_open_v1(run, resolved, scv_plan, true):
+        case Ok(value): value
+        case Err(_): return 2
+    builder_cli_verify_settled_locked_v1(run, resolved, process, scv)
+
+fn builder_cli_verify_settled_locked_v1(run: BuildRunV1, resolved: BuilderCliV1,
+        process: BuilderProcessPortV1, scv: BuildRunnerScvSessionV1? = None) -> i64:
+    val journal = match file_read_regular_no_follow_bounded(resolved.state + "/journal.sdn", 16777216):
+        Ok(value): value
+        Err(_): return 2
+    val state = match build_runner_decode_v1(run, journal):
+        Ok(value): value
+        Err(_): return 2
+    if file_exists(resolved.state + "/cancel.request"): return 2
+    val host_indices = builder_cli_host_indices_v1(run.hosts)
+    val journal_rows = journal.split("\n")
+    for index in 0..state.tasks.len():
+        val task = state.tasks[index]
+        # Decode deliberately normalizes UNRESOLVED to RUNNING for recovery.
+        # Settlement queries must preserve the original refusal boundary.
+        val recorded_status = journal_rows[index + 1].split("\t")[2]
+        if recorded_status != "FAILED" and recorded_status != "SUCCEEDED": return 2
+        if not builder_cli_inputs_match_v1(task, resolved.source_root, scv): return 2
+        val retained = match builder_read_result_v1(resolved.state + "/receipts/" + task.id + ".sdn"):
+            Ok(value): value
+            Err(_): return 2
+        if builder_validate_result_v1(task, retained) != "" or
+                retained.host_id != state.host_ids[index] or
+                retained.status == "TIMEOUT" or retained.exit_code == 124 or retained.exit_code == 125:
+            return 2
+        val host_opt = builder_cli_find_host_v1(run.hosts, host_indices, retained.host_id)
+        if host_opt.is_none(): return 2
+        val host = host_opt.unwrap()
+        if host.transport != "local": return 2
+        val root = resolved.state + "/attempts/" + task.id + "/" + str(task.attempt) + "/" + host.id
+        val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
+            host: host, pid: 0, local_root: root, remote_root: "", error: "",
+            identity_digest: builder_task_identity_v1(task), process: process)
+        # A not-started receipt is not evidence of a settled index run.
+        if not builder_transport_reaped_v1(attempt): return 2
+        val collected = match builder_transport_collect_v1(attempt):
+            Ok(value): value
+            Err(_): return 2
+        if builder_encode_result_v1(collected) != builder_encode_result_v1(retained): return 2
+    val current = match file_read_regular_no_follow_bounded(resolved.state + "/journal.sdn", 16777216):
+        Ok(value): value
+        Err(_): return 2
+    if current != journal or file_exists(resolved.state + "/cancel.request"): return 2
+    print "builder: settled tasks={state.tasks.len()}; output qualification not asserted"
+    0
+fn builder_cli_verify_v1(run: BuildRunV1, config: BuilderCliV1, process: BuilderProcessPortV1,
+        scv_plan: text = "") -> i64:
+    val resolved = match builder_cli_resolve_roots_v1(config, process):
+        case Ok(value): value
+        case Err(message):
+            print "builder: {message}"
+            return 2
+    val scv = match build_runner_scv_session_open_v1(run, resolved, scv_plan, true):
+        case Ok(value): value
+        case Err(_): return 2
+    builder_cli_verify_locked_v1(run, resolved, process, scv)
+
+fn builder_cli_verify_locked_v1(run: BuildRunV1, resolved: BuilderCliV1,
+        process: BuilderProcessPortV1, scv: BuildRunnerScvSessionV1? = None) -> i64:
+    val journal = match file_read_regular_no_follow_bounded(resolved.state + "/journal.sdn", 16777216):
+        case Ok(value): value
+        case Err(message):
+            print "builder: journal unavailable: {message}"
+            return 2
+    val state = match build_runner_decode_v1(run, journal):
+        case Ok(value): value
+        case Err(message):
+            print "builder: journal invalid: {message}"
+            return 2
+    val host_indices = builder_cli_host_indices_v1(run.hosts)
+    val lines = journal.split("\n")
+    for index in 0..state.tasks.len():
+        val task = state.tasks[index]
+        val fields = lines[index + 1].split("\t")
+        if fields[2] != "SUCCEEDED":
+            print "builder: task is not completed: {task.id}"
+            return 1
+        val input_error = builder_cli_input_error_v1(task, resolved.source_root, scv)
+        if input_error != "":
+            print "builder: source input differs: {task.id}: {input_error}"
+            return 1
+        val cached = match builder_read_result_v1(resolved.state + "/receipts/" + task.id + ".sdn"):
+            case Ok(value): value
+            case Err(message):
+                print "builder: task receipt unavailable: {task.id}: {message}"
+                return 1
+        if cached.status != "OK" or cached.host_id != state.host_ids[index] or
+                builder_validate_result_v1(task, cached) != "":
+            print "builder: task receipt is not admitted: {task.id}"
+            return 1
+        val host_opt = builder_cli_find_host_v1(run.hosts, host_indices, cached.host_id)
+        if host_opt.is_none():
+            print "builder: task host is unknown: {task.id}"
+            return 1
+        val host = host_opt.unwrap()
+        if host.transport != "local":
+            print "builder: verify requires a local retained attempt: {task.id}"
+            return 2
+        val attempt_root = resolved.state + "/attempts/" + task.id + "/" +
+            str(task.attempt) + "/" + host.id
+        val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
+            host: host, pid: 0, local_root: attempt_root, remote_root: "", error: "",
+            identity_digest: builder_task_identity_v1(task), process: process)
+        if not builder_transport_reaped_v1(attempt):
+            print "builder: exact terminal proof unavailable: {task.id}"
+            return 1
+        val collected = match builder_transport_collect_v1(attempt):
+            case Ok(value): value
+            case Err(message):
+                print "builder: attempt result unavailable: {task.id}: {message}"
+                return 1
+        if builder_encode_result_v1(collected) != builder_encode_result_v1(cached):
+            print "builder: attempt and published result differ: {task.id}"
+            return 1
+        if not builder_cli_output_modes_match_v1(task, attempt_root, resolved.output_root, process):
+            print "builder: published output permissions differ: {task.id}"
+            return 1
+        val observed = builder_cli_hash_outputs_v1(task, resolved.output_root, process)
+        if build_runner_output_error(task, cached, observed) != "":
+            print "builder: published output differs: {task.id}"
+            return 1
+    val current = match file_read_regular_no_follow_bounded(resolved.state + "/journal.sdn", 16777216):
+        case Ok(value): value
+        case Err(_): return 2
+    if current != journal or file_exists(resolved.state + "/cancel.request"):
+        print "builder: state changed during verification"
+        return 2
+    print "builder: verified tasks={state.tasks.len()}"
+    0
+
+fn build_runner_cli_dispatch_args_v1(raw_slice: [text], process: BuilderProcessPortV1,
+        phase_capacity: NativeGroupedCapacityV1? = None) -> i64:
+    var args: [text] = []
+    var skip_sep = raw_slice.len() > 0 and raw_slice[0] == "--"
+    for idx in 0..raw_slice.len():
+        if skip_sep and idx == 0:
+            continue
+        args = args.push(raw_slice[idx])
+    if args.len() > 0 and (args[0] == "offload-dispatch" or args.contains("--offload-dispatch")):
+        return unit_offload_dispatch_cli_v1(args)
+    if args.len() > 0 and (args[0] == "managed-phases" or args[0] == "managed-phases-verify" or args[0] == "managed-tasks" or args[0] == "managed-tasks-verify" or args[0] == "managed-tasks-phase1-barrier" or args[0] == "managed-tasks-next-producer" or args[0] == "managed-tasks-next-hello"):
+        if phase_capacity.is_none():
+            print "builder: composed phase capacity authority is unavailable"
+            return 2
+        return managed_phase_cli_v1(args, process, phase_capacity!)
+    if args.len() == 1 and args[0] == "task-environment-digest":
+        match builder_worker_environment_digest_v1():
+            Ok(digest):
+                print digest
+                return 0
+            Err(reason):
+                print "buildrunner: {reason}"
+                return 2
+    if args.len() == 1 and args[0] == "rt-map-checks":
+        # Same entry as the bootstrap must-check row; the script owns the verdict and exit status.
+        if not file_exists("scripts/check/run-rt-map-checks.shs"):
+            print "buildrunner: rt-map-checks entry missing (run from the repository root)"
+            return 2
+        val (rt_out, rt_err, rt_code) = process_run_timeout("sh", ["scripts/check/run-rt-map-checks.shs"], 900000)
+        print rt_out
+        if rt_err != "":
+            print rt_err
+        if rt_code == 0:
+            return 0
+        return 1
+    val scv_options = match build_runner_scv_options_v1(args):
+        case Ok(value): value
+        case Err(reason):
+            print "buildrunner: {reason}"
+            return 2
+    val config = builder_cli_parse_v1(scv_options.args)
+    if config.error != "":
+        print "builder: {config.error}"
+        return 2
+    if config.command == "--help" or config.command == "-h":
+        print "buildrunner run --manifest FILE --state DIR [--source-root DIR] [--output-root DIR] [--trace-stages]"
+        print "buildrunner verify --manifest FILE --state DIR [--source-root DIR] [--output-root DIR]"
+        print "buildrunner verify-settled --manifest FILE --state DIR [--source-root DIR] [--output-root DIR]"
+        print "source snapshot opt-in for run/verify/verify-settled: --scv-session FILE"
+        print "buildrunner check --manifest FILE"
+        print "buildrunner rt-map-checks"
+        print "buildrunner worker --request FILE --attempt-root DIR --host ID"
+        print "buildrunner --offload-dispatch FILE [--offload-receipt FILE] [--linker-plan FILE] [--cas-root DIR] [--spool-root DIR]"
+        return 0
+    if config.command == "worker":
+        return builder_worker_execute_v1(config.request, config.attempt_root, config.host, config.trace_stages)
+    match builder_read_run_v1(config.manifest):
+        case Err(message):
+            print "builder: {message}"
+            return 2
+        case Ok(run):
+            if config.command == "check":
+                print "builder: manifest valid tasks={run.tasks.len()} hosts={run.hosts.len()}"
+                return 0
+            if config.command == "verify": return builder_cli_verify_v1(run, config, process, scv_options.session_file)
+            if config.command == "verify-settled": return build_runner_verify_settled_v1(run, config, process, scv_options.session_file)
+            return builder_cli_run_v1(run, config, process, scv_options.session_file)
+
+fn build_runner_cli_main_v1(process: BuilderProcessPortV1,
+        phase_capacity: NativeGroupedCapacityV1? = None) -> i64:
+    # Compiled native application argv; avoid the general CLI command facade,
+    # which links unrelated compiler/formatter command providers into this tool.
+    val raw_args = get_args()
+    var args: [text] = []
+    for index in 1..raw_args.len():
+        args = args.push(raw_args[index])
+    build_runner_cli_dispatch_args_v1(args, process, phase_capacity)
+
+export build_runner_cli_main_v1
+export build_runner_cli_dispatch_args_v1
+export build_runner_verify_settled_v1
+export builder_cli_verify_v1
+export builder_cli_validate_and_archive_scv_receipt_v1
+export builder_cli_run_v1
+export builder_cli_run_locked_v1
+export builder_cli_host_indices_v1
+export builder_cli_find_host_v1

@@ -1,0 +1,107 @@
+"""Check the canonical authored Tile source through LLVM and link that same IR."""
+
+use compiler.backend.llvm_native_link.{NativeLinkOptions, link_llvm_native}
+use compiler.driver.driver_source_llvm_ir.{compile_source_to_llvm_ir}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io_runtime.{env_get}
+
+fn one_cooperative_region_call(ir: text, function_name: text, call_name: text) -> bool:
+    var active = false
+    var definitions = 0
+    var calls = 0
+    for line in ir.split("\n"):
+        if line.starts_with("define "):
+            val symbol = line.split("(")[0]
+            active = symbol.ends_with(function_name) or symbol.ends_with(function_name + "\"")
+            if active: definitions = definitions + 1
+        elif line == "}":
+            active = false
+        elif active and (line.contains("call ") or line.contains("invoke ")):
+            if line.contains("tile_domain") or line.contains("submit_region") or line.contains("submit_staged_dense"):
+                return false
+            if call_name == "gemm_region_two_slot_ready" and line.contains("gemm_region_two_slot_ready_cpu"):
+                return false
+            if call_name == "gemm_store_region_two_slot_ready" and line.contains("gemm_store_region_two_slot_ready_cpu"):
+                return false
+            if (call_name == "gemm_store_region_two_slot_ready" or call_name == "gemm_region_two_slot_ready") and
+                    line.contains(call_name) and
+                    not line.contains("gc_async_mut.gpu.tile." + call_name): return false
+            if line.contains(call_name + "(") or line.contains(call_name + "\"("):
+                calls = calls + 1
+    definitions == 1 and calls == 1
+
+fn main() -> i64:
+    val target = "aarch64-unknown-linux-gnu"
+    val paired = env_get("SIMPLE_TILE_RELEASE_TWO_SLOT") == "1"
+    if paired and env_get("SIMPLE_TILE_RELEASE_REJECT_GEOMETRY") == "1":
+        val rejected = compile_source_to_llvm_ir(
+            "test/fixtures/compiler/tile_two_slot_cooperative/rejected.spl", target, false)
+        if rejected.is_success() or not rejected.error.contains("[E-TILE-DOMAIN]") or
+            not rejected.error.contains("exactly two stages") or
+            rejected.error.split("explicit positive 0.0 FP32 fill").len() != 4 or
+            not rejected.error.contains("must update the accumulator unconditionally") or
+            not rejected.error.contains("cooperative GEMM tile sizes must agree with its output domain"):
+            print(rejected.error)
+            return 11
+        print("PASS authored two-slot Tile rejected unsupported dependencies and stages")
+        return 0
+    if env_get("SIMPLE_TILE_RELEASE_REJECT_GEOMETRY") == "1":
+        val rejected = compile_source_to_llvm_ir(
+            "test/fixtures/compiler/tile_cooperative_gemm_profiles/rejected_geometry.spl", target, false)
+        if rejected.is_success():
+            return 1
+        if not rejected.error.contains("[E-TILE-DOMAIN] cooperative GEMM tile sizes must agree with its output domain"):
+            print(rejected.error)
+            return 2
+        print("PASS authored Tile declared extent mismatch")
+        return 0
+
+    val output = env_get("SIMPLE_TILE_RELEASE_OUTPUT")
+    val runtime = env_get("SIMPLE_TILE_RELEASE_RUNTIME")
+    val llc = env_get("SIMPLE_TILE_RELEASE_LLC")
+    if output == "" or runtime == "" or llc == "": return 3
+    val entry = if paired: "test/fixtures/compiler/tile_two_slot_cooperative/main.spl"
+        else: "test/fixtures/compiler/tile_cooperative_gemm_profiles/main.spl"
+    val function_name = if paired: "authored" else: "cooperative_gemm"
+    val call_name = if paired: "gemm_store_region_two_slot_ready" else: "gemm_region_ready"
+    val built = compile_source_to_llvm_ir(entry, target, false)
+    if not built.is_success():
+        print(built.error)
+        return 4
+
+    var entry_ok = false
+    var objects: [text] = []
+    for i in 0..built.module_count():
+        val ir = built.module_irs[i]
+        if built.module_names[i] == built.entry_module_name:
+            entry_ok = one_cooperative_region_call(ir, function_name, call_name)
+            if paired:
+                entry_ok = entry_ok and one_cooperative_region_call(
+                    ir, "authored_dense", "gemm_region_two_slot_ready")
+                entry_ok = entry_ok and one_cooperative_region_call(
+                    ir, "authored_suffixed_zero", "gemm_store_region_two_slot_ready")
+        val path = "{output}/unit-{i}"
+        val source = path + ".ll"
+        val object = path + ".o"
+        if not file_write(source, ir): return 5
+        val (_, diagnostic, code) = process_run(llc, ["--filetype=obj", "--relocation-model=pic", source, "-o", object])
+        if code != 0:
+            print(diagnostic)
+            return 6
+        objects.push(object)
+    if not entry_ok: return 7
+
+    val options = NativeLinkOptions(target_triple: target, debug: false, verbose: false,
+        pie: true, bare_metal: false, opt_level: 0, stage4_backend: "llvm",
+        stage4_compiler_hash: "", runtime_path: runtime, runtime_bundle: "host-gpu-native-all")
+    match link_llvm_native(objects, output + "/check-authored-tile", options):
+        case Err(reason):
+            print(reason)
+            return 8
+        case Ok(_):
+            if paired:
+                print("PASS canonical authored two-slot Tile LLVM owned-store call and native link")
+            else:
+                print("PASS canonical authored Tile GEMM LLVM call and native link")
+            0

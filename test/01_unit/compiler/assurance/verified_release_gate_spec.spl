@@ -1,0 +1,283 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec.step
+
+use std.spec
+use std.spec.step
+use compiler.common.assurance.formal_status.{FormalStatus}
+use compiler.common.assurance.verified_release_gate.{ReleaseEvidenceOutcomeV1,
+    VerifiedReleaseEvidenceV1, SignedVerifiedReleaseBundleV1,
+    ApprovedReleaseSignerV1, ReleaseSignatureVerificationV1,
+    VerifiedReleaseEvidenceV2, evaluate_verified_release_v1,
+    SignedVerifiedReleaseBundleV2, evaluate_verified_release_v2,
+    release_evidence_hash_v1, validate_signed_verified_release_bundle_v1,
+    validate_signed_verified_release_bundle_v2}
+use compiler.common.assurance.dynamic_composition.{SignatureVerificationReceiptV1}
+use compiler.common.assurance.policy_schema.{AssuranceStrictnessV2,
+    ResolvedAssurancePolicyV2, AssuranceGrade, AssuranceConvention}
+use std.common.crypto.sha256.{sha256_text}
+
+
+val _H_VRG_ARTIFACT: text = sha256_text("artifact")
+val _H_VRG_PROOF: text = sha256_text("proof-receipt")
+val _H_VRG_COMPILER: text = sha256_text("compiler-certificate")
+val _H_VRG_TRUST: text = sha256_text("closed-trust")
+val _H_VRG_REPLAY: text = sha256_text("independent-replay")
+val _H_VRG_MUTATION: text = sha256_text("mutation-receipt")
+val _H_VRG_NON_VACUITY: text = sha256_text("non-vacuity-receipt")
+val _H_VRG_DELIVERY: text = sha256_text("delivery-gates")
+
+fn release_evidence(
+    outcome: ReleaseEvidenceOutcomeV1 = ReleaseEvidenceOutcomeV1.ProvedWithCertificate,
+    artifact_status: FormalStatus = FormalStatus.ArtifactVerified,
+    reachable_status: FormalStatus = FormalStatus.ArtifactVerified,
+    profile: text = "verified",
+    evidence_artifact: text = "artifact",
+    bounded_tcb: text = "",
+    unsupported: i64 = 0,
+    stale: i64 = 0,
+    warnings: i64 = 0,
+    environment_errors: i64 = 0,
+    delivery_manifest: text = "delivery-gates"
+) -> VerifiedReleaseEvidenceV1:
+    VerifiedReleaseEvidenceV1(profile, artifact_status, [reachable_status],
+        _H_VRG_ARTIFACT, if evidence_artifact == "artifact":
+            _H_VRG_ARTIFACT else: evidence_artifact,
+        [_H_VRG_PROOF], [_H_VRG_COMPILER],
+        _H_VRG_TRUST, bounded_tcb,
+        _H_VRG_REPLAY, _H_VRG_MUTATION,
+        _H_VRG_NON_VACUITY,
+        [outcome], unsupported, stale, warnings, environment_errors,
+        if delivery_manifest == "delivery-gates":
+            _H_VRG_DELIVERY else: delivery_manifest)
+
+fn verified_release_policy_v2(
+    runtime_family: text = "nogc_async_mut_noalloc"
+) -> ResolvedAssurancePolicyV2:
+    ResolvedAssurancePolicyV2(AssuranceStrictnessV2.Verified,
+        runtime_family, AssuranceGrade.NoGrade,
+        AssuranceConvention.NoConvention)
+
+describe "Verification 2.0 fail-closed release gate":
+    # @manual scenario evidence
+    it "binds signer authority to the canonical full policy SHA-256":
+        # @req REQ-SSPEC-COMPILER
+        step("binds signer authority to the canonical full policy SHA-256")
+        val policy = verified_release_policy_v2()
+        val changed = verified_release_policy_v2("different-runtime")
+        val authority = assurance_policy_authority_hash_v3(policy)
+        expect(sha256_lower_hex_valid(authority)).to_be(true)
+        expect(authority == assurance_policy_authority_hash_v3(changed)).to_be(false)
+
+    it "requires a resolved V2 verified policy at the typed release boundary":
+        # @req REQ-SSPEC-COMPILER
+        step("requires a resolved V2 verified policy at the typed release boundary")
+        val verified = ResolvedAssurancePolicyV2(AssuranceStrictnessV2.Verified,
+            "nogc_async_mut_noalloc", AssuranceGrade.NoGrade,
+            AssuranceConvention.NoConvention)
+        val critical = ResolvedAssurancePolicyV2(AssuranceStrictnessV2.Critical,
+            "nogc_async_mut_noalloc", AssuranceGrade.NoGrade,
+            AssuranceConvention.NoConvention)
+        expect(evaluate_verified_release_v2(VerifiedReleaseEvidenceV2(
+            verified, release_evidence())).passed()).to_equal(true)
+        val downgraded = evaluate_verified_release_v2(VerifiedReleaseEvidenceV2(
+            critical, release_evidence()))
+        expect(downgraded.passed()).to_equal(false)
+        expect(downgraded.diagnostic_codes).to_contain("FV2-RELEASE-POLICY-V2")
+        val mismatched_ev = release_evidence(
+            ReleaseEvidenceOutcomeV1.ProvedWithCertificate,
+            FormalStatus.ArtifactVerified, FormalStatus.ArtifactVerified,
+            "critical")
+        val mismatched = evaluate_verified_release_v2(VerifiedReleaseEvidenceV2(
+            verified, mismatched_ev))
+        expect(mismatched.passed()).to_equal(false)
+        expect(mismatched.diagnostic_codes).to_contain("FV2-RELEASE-POLICY-BINDING")
+
+    it "signs the V2 policy identity together with the release evidence":
+        # @req REQ-SSPEC-COMPILER
+        step("signs the V2 policy identity together with the release evidence")
+        val policy = ResolvedAssurancePolicyV2(AssuranceStrictnessV2.Verified,
+            "nogc_async_mut_noalloc", AssuranceGrade.NoGrade,
+            AssuranceConvention.NoConvention)
+        val evidence = VerifiedReleaseEvidenceV2(policy, release_evidence())
+        val payload = evaluate_verified_release_v2(evidence).evidence_hash
+        val signature = SignatureVerificationReceiptV1(payload, "release-key",
+            "pure-ed25519-v1", sha256_text("signature-evidence"), true)
+        val accepted = validate_signed_verified_release_bundle_v2(
+            SignedVerifiedReleaseBundleV2(evidence, payload, "release-key",
+                ReleaseSignatureVerificationV1("release-key", sha256_text("public-key"),
+                    signature)), [ApprovedReleaseSignerV1("release-key",
+                    sha256_text("public-key"))])
+        expect(accepted.admitted).to_equal(true)
+        val changed_policy = ResolvedAssurancePolicyV2(AssuranceStrictnessV2.Verified,
+            "different-runtime", AssuranceGrade.NoGrade,
+            AssuranceConvention.NoConvention)
+        val drifted = validate_signed_verified_release_bundle_v2(
+            SignedVerifiedReleaseBundleV2(VerifiedReleaseEvidenceV2(changed_policy,
+                release_evidence()), payload, "release-key",
+                ReleaseSignatureVerificationV1("release-key", sha256_text("public-key"),
+                    signature)), [ApprovedReleaseSignerV1("release-key",
+                    sha256_text("public-key"))])
+        expect(drifted.admitted).to_equal(false)
+        expect(drifted.diagnostic).to_contain("PAYLOAD-V2")
+
+    it "passes only a complete exact artifact-verified evidence set":
+        # @req REQ-SSPEC-COMPILER
+        step("passes only a complete exact artifact-verified evidence set")
+        val decision = evaluate_verified_release_v1(release_evidence())
+        expect(decision.passed()).to_equal(true)
+        expect(decision.diagnostic_codes.len()).to_equal(0)
+
+    it "uses unambiguous framing for list-valued evidence identities":
+        # @req REQ-SSPEC-COMPILER
+        step("uses unambiguous framing for list-valued evidence identities")
+        var left = release_evidence()
+        var right = release_evidence()
+        left.proof_receipt_hashes = [sha256_text("a,b"), sha256_text("c")]
+        right.proof_receipt_hashes = [sha256_text("a"), sha256_text("b,c")]
+        expect(release_evidence_hash_v1(left) ==
+            release_evidence_hash_v1(right)).to_equal(false)
+
+    it "rejects every non-proof external tool outcome":
+        # @req REQ-SSPEC-COMPILER
+        step("rejects every non-proof external tool outcome")
+        val outcomes = [ReleaseEvidenceOutcomeV1.Unknown,
+            ReleaseEvidenceOutcomeV1.Timeout,
+            ReleaseEvidenceOutcomeV1.MissingTool,
+            ReleaseEvidenceOutcomeV1.ToolFailure,
+            ReleaseEvidenceOutcomeV1.EnvironmentFailure]
+        for outcome in outcomes:
+            val decision = evaluate_verified_release_v1(
+                release_evidence(outcome))
+            expect(decision.passed()).to_equal(false)
+        expect(evaluate_verified_release_v1(release_evidence(
+            ReleaseEvidenceOutcomeV1.Unknown)).diagnostic_codes).to_contain(
+            "FV2-RELEASE-UNKNOWN")
+        expect(evaluate_verified_release_v1(release_evidence(
+            ReleaseEvidenceOutcomeV1.Timeout)).diagnostic_codes).to_contain(
+            "FV2-RELEASE-TIMEOUT")
+        expect(evaluate_verified_release_v1(release_evidence(
+            ReleaseEvidenceOutcomeV1.MissingTool)).diagnostic_codes).to_contain(
+            "FV2-RELEASE-MISSING-TOOL")
+
+    it "rejects stale unsupported warning and environment counts":
+        # @req REQ-SSPEC-COMPILER
+        step("rejects stale unsupported warning and environment counts")
+        var ev_unsupported = release_evidence()
+        ev_unsupported.unsupported_construct_count = 1
+        expect(evaluate_verified_release_v1(ev_unsupported).diagnostic_codes).to_contain(
+            "FV2-RELEASE-UNSUPPORTED")
+        var ev_stale = release_evidence()
+        ev_stale.stale_evidence_count = 1
+        expect(evaluate_verified_release_v1(ev_stale).diagnostic_codes).to_contain("FV2-RELEASE-STALE")
+        var ev_warnings = release_evidence()
+        ev_warnings.warning_control_count = 1
+        expect(evaluate_verified_release_v1(ev_warnings).diagnostic_codes).to_contain(
+            "FV2-RELEASE-WARNING-CONTROL")
+        var ev_env = release_evidence()
+        ev_env.environment_error_count = 1
+        expect(evaluate_verified_release_v1(ev_env).diagnostic_codes).to_contain(
+            "FV2-RELEASE-ENVIRONMENT-COUNT")
+        var ev_manifest = release_evidence()
+        ev_manifest.delivery_gate_manifest_hash = ""
+        expect(evaluate_verified_release_v1(ev_manifest).diagnostic_codes).to_contain(
+            "FV2-RELEASE-DELIVERY-GATES")
+
+    it "rejects model-only status profile drift and artifact mismatch":
+        # @req REQ-SSPEC-COMPILER
+        step("rejects model-only status profile drift and artifact mismatch")
+        var ev_art_status = release_evidence()
+        ev_art_status.artifact_status = FormalStatus.ModelProven
+        expect(evaluate_verified_release_v1(ev_art_status).diagnostic_codes).to_contain(
+            "FV2-RELEASE-ARTIFACT-STATUS")
+        var ev_reach = release_evidence()
+        ev_reach.reachable_symbol_statuses = [FormalStatus.Stale]
+        expect(evaluate_verified_release_v1(ev_reach).diagnostic_codes).to_contain(
+            "FV2-RELEASE-CLOSURE-STATUS")
+        var ev_prof = release_evidence()
+        ev_prof.assurance_profile = "critical"
+        expect(evaluate_verified_release_v1(ev_prof).diagnostic_codes).to_contain(
+            "FV2-RELEASE-PROFILE")
+        var ev_mismatch = release_evidence()
+        ev_mismatch.evidence_artifact_hash = "other"
+        expect(evaluate_verified_release_v1(ev_mismatch).diagnostic_codes).to_contain(
+            "FV2-RELEASE-ARTIFACT-IDENTITY")
+
+    it "requires an explicit bounded TCB for trusted boundaries":
+        # @req REQ-SSPEC-COMPILER
+        step("requires an explicit bounded TCB for trusted boundaries")
+        val missing = evaluate_verified_release_v1(release_evidence(
+            ReleaseEvidenceOutcomeV1.ApprovedExternalTcb,
+            FormalStatus.ArtifactVerified,
+            FormalStatus.TrustedBoundary))
+        expect(missing.passed()).to_equal(false)
+        expect(missing.diagnostic_codes).to_contain("FV2-RELEASE-TCB-MANIFEST")
+        val bounded = evaluate_verified_release_v1(release_evidence(
+            ReleaseEvidenceOutcomeV1.ApprovedExternalTcb,
+            FormalStatus.ArtifactVerified,
+            FormalStatus.TrustedBoundary,
+            "verified", "artifact",
+            sha256_text("bounded-tcb-manifest")))
+        expect(bounded.passed()).to_equal(true)
+
+    it "admits only a signature bound to exact release evidence and policy":
+        # @req REQ-SSPEC-COMPILER
+        step("admits only a signature bound to exact release evidence and policy")
+        val evidence = release_evidence()
+        val payload = release_evidence_hash_v1(evidence)
+        val signature = SignatureVerificationReceiptV1(payload, "release-key",
+            "pure-ed25519-v1", sha256_text("signature-evidence"), true)
+        val bundle = SignedVerifiedReleaseBundleV1(evidence, payload,
+            "release-key", ReleaseSignatureVerificationV1("release-key",
+                sha256_text("public-key"), signature))
+        val accepted = validate_signed_verified_release_bundle_v1(bundle,
+            [ApprovedReleaseSignerV1("release-key", sha256_text("public-key"))])
+        expect(accepted.admitted).to_equal(true)
+        expect(accepted.release_decision.passed()).to_equal(true)
+        expect(accepted.bundle_hash == "").to_equal(false)
+
+    it "rejects payload drift failed signature and unapproved signer":
+        # @req REQ-SSPEC-COMPILER
+        step("rejects payload drift failed signature and unapproved signer")
+        val evidence = release_evidence()
+        val payload = release_evidence_hash_v1(evidence)
+        val valid = SignatureVerificationReceiptV1(payload, "release-key",
+            "pure-ed25519-v1", sha256_text("signature-evidence"), true)
+        val drifted = validate_signed_verified_release_bundle_v1(
+            SignedVerifiedReleaseBundleV1(evidence, "other", "release-key",
+                ReleaseSignatureVerificationV1("release-key", sha256_text("public-key"),
+                    valid)), [ApprovedReleaseSignerV1("release-key", sha256_text("public-key"))])
+        expect(drifted.diagnostic).to_contain("PAYLOAD")
+        val failed = SignatureVerificationReceiptV1(payload, "release-key",
+            "pure-ed25519-v1", sha256_text("signature-evidence"), false)
+        expect(validate_signed_verified_release_bundle_v1(
+            SignedVerifiedReleaseBundleV1(evidence, payload, "release-key",
+                ReleaseSignatureVerificationV1("release-key", sha256_text("public-key"),
+                    failed)), [ApprovedReleaseSignerV1("release-key",
+                    sha256_text("public-key"))]).admitted).to_equal(false)
+        val unapproved = validate_signed_verified_release_bundle_v1(
+            SignedVerifiedReleaseBundleV1(evidence, payload, "release-key",
+                ReleaseSignatureVerificationV1("release-key", sha256_text("public-key"),
+                    valid)), [ApprovedReleaseSignerV1("other-key", sha256_text("public-key"))])
+        expect(unapproved.diagnostic).to_contain("POLICY")
+
+    it "rejects signer-name reuse with a different public key":
+        # @req REQ-SSPEC-COMPILER
+        step("rejects signer-name reuse with a different public key")
+        val evidence = release_evidence()
+        val payload = release_evidence_hash_v1(evidence)
+        val receipt = SignatureVerificationReceiptV1(payload, "release-key",
+            "pure-ed25519-v1", sha256_text("signature-evidence"), true)
+        val bundle = SignedVerifiedReleaseBundleV1(evidence, payload,
+            "release-key", ReleaseSignatureVerificationV1("release-key",
+                sha256_text("attacker-key"), receipt))
+        val decision = validate_signed_verified_release_bundle_v1(bundle,
+            [ApprovedReleaseSignerV1("release-key", sha256_text("approved-key"))])
+        expect(decision.admitted).to_equal(false)
+        expect(decision.diagnostic).to_contain("POLICY")

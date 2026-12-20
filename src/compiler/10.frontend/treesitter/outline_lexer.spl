@@ -1,0 +1,657 @@
+# TreeSitter Outline Lexer - TreeSitter Struct & Token Handling
+#
+# Defines the TreeSitter struct and core token-level operations:
+# constructors, advance, peek, check, match, expect, is_at_end.
+#
+# Split from outline.spl for modularity.
+
+use compiler.frontend.core.lexer.*
+use compiler.frontend.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col, core_lexer_token_start, core_lexer_token_end}
+use compiler.frontend.core.lexer_types.{Token, TokenKind, LexSpan, lex_token_eof, lex_span_new, span_merge, token_kind_from_code}
+use compiler.frontend.treesitter_types.*
+use compiler.frontend.block_types.{PreLexInfo, BlockSkipPolicy, BlockOutlineInfo}
+use compiler.blocks.session_catalog.{SessionBlockCatalog}
+use compiler.blocks.registry.{block_registry_to_session_catalog}
+use lazy compiler.blocks.default_composition.{block_registry}
+use compiler.frontend.core.region_kinds.{is_custom_block_kind}
+
+fn ts_core_char_to_byte(core: CoreLexer, char_off: i64) -> i64:
+    val char_count = core.source_chars.len()
+    var target = char_off
+    if target < 0:
+        target = 0
+    if target > char_count:
+        target = char_count
+    if core.source.byte_len() == char_count:
+        return target
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < target:
+        acc = acc + core.source_chars[i].byte_len()
+        i = i + 1
+    acc
+
+# ============================================================================
+# TreeSitter Parser
+# ============================================================================
+
+struct TreeSitter:
+    """Outline parser for Simple source code."""
+    lexer: Lexer
+    current: Token
+    previous: Token
+    errors: [ParseError]
+    source: text
+    doc_comment: text?
+    inline_blocks: [BlockOutline]  # Blocks found while skipping expressions
+    asm_blocks: [AsmBlockOutline]  # Inline asm found while skipping function bodies
+    current_context: text?
+    fast_mode: bool         # If true, skip Skippable blocks and only outline OutlineRequired
+    heuristic_mode: bool    # If true, use line-based error-tolerant parsing instead of lexer
+    catalog: SessionBlockCatalog?
+    core_lexer: CoreLexer = make_core_lexer("")
+    use_core_lexer: bool = false
+    core_byte_cursor_char: i64 = 0
+    core_byte_cursor_byte: i64 = 0
+
+
+# ============================================================================
+# TreeSitter Methods (was: impl TreeSitter:)
+# ============================================================================
+
+fn treesitter_new(source: text) -> TreeSitter:
+        val lexer = Lexer(dummy: 0)
+        var ts = TreeSitter(
+            lexer: lexer,
+            current: lex_token_eof(1),
+            previous: lex_token_eof(1),
+            errors: [],
+            source: source,
+            doc_comment: None,
+            inline_blocks: [],
+            asm_blocks: [],
+            current_context: None,
+            fast_mode: false,
+            heuristic_mode: false,
+            catalog: None,
+            core_lexer: make_core_lexer(source),
+            use_core_lexer: true
+        )
+        ts.advance()  # Prime this actual mutable parser, not a by-value helper copy
+        ts
+
+
+fn treesitter_with_catalog(source: text, catalog: SessionBlockCatalog) -> TreeSitter:
+        """Create a TreeSitter bound to an immutable SessionBlockCatalog."""
+        val lexer = Lexer(dummy: 0)
+        var ts = TreeSitter(
+            lexer: lexer,
+            current: lex_token_eof(1),
+            previous: lex_token_eof(1),
+            errors: [],
+            source: source,
+            doc_comment: None,
+            inline_blocks: [],
+            asm_blocks: [],
+            current_context: None,
+            fast_mode: false,
+            heuristic_mode: false,
+            catalog: Some(catalog),
+            core_lexer: make_core_lexer(source),
+            use_core_lexer: true
+        )
+        ts.advance()
+        ts
+
+
+fn treesitter_with_fast_mode(fast_mode: bool) -> TreeSitter:
+        """Create a TreeSitter with fast_mode setting.
+
+        In fast mode, Skippable blocks are stored as opaque outlines,
+        and only OutlineRequired blocks get treesitter_outline called.
+        """
+        treesitter_with_fast_mode_catalog(
+            fast_mode,
+            block_registry_to_session_catalog(block_registry(), 0)
+        )
+
+
+fn treesitter_with_fast_mode_catalog(fast_mode: bool, catalog: SessionBlockCatalog) -> TreeSitter:
+        """Create a fast-mode TreeSitter backed by an explicit SessionBlockCatalog."""
+        val lexer = Lexer(dummy: 0)
+        TreeSitter(
+            lexer: lexer,
+            current: lex_token_eof(1),
+            previous: lex_token_eof(1),
+            errors: [],
+            source: "",
+            doc_comment: None,
+            inline_blocks: [],
+            asm_blocks: [],
+            current_context: None,
+            fast_mode: fast_mode,
+            heuristic_mode: false,
+            catalog: Some(catalog),
+            core_lexer: make_core_lexer(""),
+            use_core_lexer: true
+        )
+
+
+fn treesitter_with_heuristic_mode(enabled: bool) -> TreeSitter:
+        """Create TreeSitter with heuristic mode for error-tolerant parsing.
+
+        Heuristic mode uses line-based scanning instead of full lexer tokenization.
+        Always produces results, even with syntax errors.
+        Ideal for LSP/IDE use where speed and tolerance matter more than accuracy.
+        """
+        val lexer = lexer_new("")
+        TreeSitter(
+            lexer: lexer,
+            current: lex_token_eof(1),
+            previous: lex_token_eof(1),
+            errors: [],
+            source: "",
+            doc_comment: None,
+            inline_blocks: [],
+            asm_blocks: [],
+            current_context: None,
+            fast_mode: false,
+            heuristic_mode: enabled,
+            catalog: None,
+            core_lexer: make_core_lexer(""),
+            use_core_lexer: false
+        )
+
+
+fn treesitter_with_heuristic_mode_catalog(enabled: bool, catalog: SessionBlockCatalog) -> TreeSitter:
+        """Create heuristic-mode TreeSitter bound to an explicit SessionBlockCatalog."""
+        val lexer = Lexer(dummy: 0)
+        TreeSitter(
+            lexer: lexer,
+            current: lex_token_eof(1),
+            previous: lex_token_eof(1),
+            errors: [],
+            source: "",
+            doc_comment: None,
+            inline_blocks: [],
+            asm_blocks: [],
+            current_context: None,
+            fast_mode: false,
+            heuristic_mode: enabled,
+            catalog: Some(catalog),
+            core_lexer: make_core_lexer(""),
+            use_core_lexer: false
+        )
+
+
+fn treesitter_with_source(self: TreeSitter, source: text) -> TreeSitter:
+        self.with_source(source)
+
+fn treesitter_with_session_catalog(self: TreeSitter, catalog: SessionBlockCatalog) -> TreeSitter:
+        self.with_session_catalog(catalog)
+
+me treesitter_advance(self: TreeSitter) -> Token:
+        self.advance()
+
+fn ts_advance(ts: TreeSitter) -> Token:
+        treesitter_advance(ts)
+
+
+fn treesitter_peek(self: TreeSitter) -> TokenKind:
+        self.peek()
+
+fn treesitter_check(self: TreeSitter, kind: TokenKind) -> bool:
+        self.check(kind)
+
+me treesitter_match_token(self: TreeSitter, kind: TokenKind) -> bool:
+        self.match_token(kind)
+
+me treesitter_expect(self: TreeSitter, kind: TokenKind, message: text) -> bool:
+        self.expect(kind, message)
+
+fn treesitter_is_at_end(self: TreeSitter) -> bool:
+        self.is_at_end()
+
+me treesitter_error(self: TreeSitter, message: text):
+        self.error(message)
+
+me treesitter_warning(self: TreeSitter, message: text):
+        self.warning(message)
+
+me treesitter_skip_newlines(self: TreeSitter):
+        self.skip_newlines()
+
+me treesitter_take_doc_comment(self: TreeSitter) -> text?:
+        val doc = self.doc_comment
+        self.doc_comment = None
+        doc
+
+me treesitter_collect_core_doc_comments(self: TreeSitter, prev_pos: i64, scan_end: i64):
+        self.doc_comment = collect_core_doc_comments_between(self.core_lexer.source_chars, prev_pos, scan_end, self.doc_comment)
+
+fn collect_core_doc_comments_between(chars: [text], prev_pos: i64, scan_end: i64, existing_doc: text?) -> text?:
+        """Capture `##` doc-comment lines skipped by CoreLexer between tokens."""
+        var acc = existing_doc
+        if scan_end <= prev_pos:
+            return acc
+        val total = chars.len()
+        val limit = if scan_end < total: scan_end else: total
+        var i = if prev_pos < 0: 0 else: prev_pos
+        if i >= limit:
+            return acc
+        var at_line_start = true
+        if i > 0:
+            at_line_start = chars[i - 1] == "\n"
+        while i < limit:
+            if at_line_start:
+                while i < limit:
+                    val ws = chars[i]
+                    if ws == " " or ws == "\t" or ws == "\r":
+                        i = i + 1
+                    else:
+                        break
+                var is_doc = false
+                if i + 1 < limit:
+                    if chars[i] == "#" and chars[i + 1] == "#":
+                        is_doc = true
+                if is_doc:
+                    i = i + 2
+                    var parts: [text] = []
+                    while i < limit:
+                        val ch = chars[i]
+                        if ch == "\n":
+                            break
+                        if ch != "\r":
+                            parts.push(ch)
+                        i = i + 1
+                    val comment = parts.join("").trim()
+                    if val existing = acc:
+                        acc = Some(existing + "\n" + comment)
+                    else:
+                        acc = Some(comment)
+                    if i < limit:
+                        if chars[i] == "\n":
+                            i = i + 1
+                    at_line_start = true
+                elif i < limit and chars[i] == "\n":
+                    i = i + 1
+                    at_line_start = true
+                else:
+                    while i < limit:
+                        if chars[i] == "\n":
+                            break
+                        i = i + 1
+                    if i < limit:
+                        i = i + 1
+                        at_line_start = true
+                    else:
+                        at_line_start = false
+            else:
+                while i < limit:
+                    if chars[i] == "\n":
+                        break
+                    i = i + 1
+                if i < limit:
+                    i = i + 1
+                    at_line_start = true
+        acc
+
+me treesitter_try_parse_body_docstring(self: TreeSitter) -> text?:
+        self.try_parse_body_docstring()
+
+me treesitter_skip_expression(self: TreeSitter):
+        self.skip_expression()
+
+me treesitter_synchronize(self: TreeSitter):
+        self.synchronize()
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+# Canonical receiver bodies; free entry points above preserve compatibility.
+impl TreeSitter:
+    static fn new(source: text) -> TreeSitter:
+        treesitter_new(source)
+
+    static fn with_catalog(source: text, catalog: SessionBlockCatalog) -> TreeSitter:
+        treesitter_with_catalog(source, catalog)
+
+    static fn with_fast_mode(fast_mode: bool) -> TreeSitter:
+        treesitter_with_fast_mode(fast_mode)
+
+    static fn with_fast_mode_catalog(fast_mode: bool, catalog: SessionBlockCatalog) -> TreeSitter:
+        treesitter_with_fast_mode_catalog(fast_mode, catalog)
+
+    static fn with_heuristic_mode(enabled: bool) -> TreeSitter:
+        treesitter_with_heuristic_mode(enabled)
+
+    static fn with_heuristic_mode_catalog(enabled: bool, catalog: SessionBlockCatalog) -> TreeSitter:
+        treesitter_with_heuristic_mode_catalog(enabled, catalog)
+
+    fn with_source(source: text) -> TreeSitter:
+        var next = self
+        next.core_lexer = make_core_lexer(source)
+        next.use_core_lexer = true
+        next.core_byte_cursor_char = 0
+        next.core_byte_cursor_byte = 0
+        next.source = source
+        next.advance()
+        next
+
+    fn with_session_catalog(catalog: SessionBlockCatalog) -> TreeSitter:
+        var next = self
+        next.catalog = Some(catalog)
+        if next.use_core_lexer:
+            next.core_lexer = make_core_lexer(next.source)
+            next.core_byte_cursor_char = 0
+            next.core_byte_cursor_byte = 0
+            next.previous = lex_token_eof(1)
+            next.current = lex_token_eof(1)
+            next.advance()
+        next
+
+    fn is_block_keyword(kind: text) -> bool:
+        if val cat = self.catalog:
+            return cat.is_block_keyword(kind)
+        is_custom_block_kind(kind)
+
+    fn is_block_start_token(tok_text: text, end_char: i64) -> bool:
+        val chars_len = self.core_lexer.source_chars.len()
+        if end_char >= chars_len or self.core_lexer.source_chars[end_char] != "{{":
+            return false
+        self.is_block_keyword(tok_text)
+
+
+    me collect_core_doc_comments(prev_pos: i64, scan_end: i64):
+        """Capture `##` doc-comment lines skipped by CoreLexer between tokens."""
+        self.doc_comment = collect_core_doc_comments_between(self.core_lexer.source_chars, prev_pos, scan_end, self.doc_comment)
+
+
+    me core_char_to_byte(char_off: i64) -> i64:
+        val char_count = self.core_lexer.source_chars.len()
+        var target = char_off
+        if target < 0:
+            target = 0
+        if target > char_count:
+            target = char_count
+        if self.core_lexer.source.byte_len() == char_count:
+            return target
+        if target < self.core_byte_cursor_char:
+            self.core_byte_cursor_char = 0
+            self.core_byte_cursor_byte = 0
+        while self.core_byte_cursor_char < target:
+            self.core_byte_cursor_byte = self.core_byte_cursor_byte + self.core_lexer.source_chars[self.core_byte_cursor_char].byte_len()
+            self.core_byte_cursor_char = self.core_byte_cursor_char + 1
+        self.core_byte_cursor_byte
+
+    me next_token_from_source() -> Token:
+        if self.use_core_lexer:
+            val prev_pos = self.core_lexer.pos
+            # Copy-out / advance in place / store-back, as lex_next does: the
+            # by-value tuple handoff copied every CoreLexer array per token
+            # (stage2_lexer_per_token_lexer_copy_quadratic_parse_rss_2026-12-16).
+            # The field itself is never the receiver.
+            var advanced: CoreLexer = self.core_lexer
+            var kind_code: i64 = advanced.next_token_kind()
+            self.core_lexer = advanced
+            if kind_code == 0:
+                kind_code = 190
+            val tok_text = core_lexer_token_text(self.core_lexer)
+            val line = core_lexer_token_line(self.core_lexer)
+            val col = core_lexer_token_col(self.core_lexer)
+            val end_char = core_lexer_token_end(self.core_lexer)
+            val start_char = if kind_code == 182 or kind_code == 190: end_char else: core_lexer_token_start(self.core_lexer)
+            val scan_end = if kind_code == 190: self.core_lexer.pos else: core_lexer_token_start(self.core_lexer)
+            self.doc_comment = collect_core_doc_comments_between(self.core_lexer.source_chars, prev_pos, scan_end, self.doc_comment)
+            val start_byte = self.core_char_to_byte(start_char)
+            val end_byte = self.core_char_to_byte(end_char)
+            if kind_code == 6 and self.is_block_start_token(tok_text, end_char):
+                kind_code = 240
+            return Token(
+                kind: token_kind_from_code(kind_code),
+                span: lex_span_new(start_byte, end_byte, line, col),
+                text: tok_text
+            )
+        var lexer = self.lexer
+        val tok = lexer_next_token(lexer)
+        self.lexer = lexer
+        tok
+
+
+    me advance() -> Token:
+        """Advance to next token."""
+        self.previous = self.current
+        self.current = self.next_token_from_source()
+
+        # Accumulate doc comments
+        # Guard against EOF and nil tokens before checking text
+        while self.current.kind == TokenKind.Ident:
+            if not self.current.text.starts_with("##"):
+                break
+            val comment = self.current.text[2:].trim()
+            if val existing = self.doc_comment:
+                self.doc_comment = Some(existing + "\n" + comment)
+            else:
+                self.doc_comment = Some(comment)
+            self.current = self.next_token_from_source()
+
+        self.previous
+
+    me scan_raw_asm_braced_outline(start: LexSpan, is_volatile: bool, open_span: LexSpan) -> AsmBlockOutline:
+        """Scan `asm { ... }` payload raw from source so `#` immediates and braces stay intact."""
+        val content_start_char = core_lexer_token_end(self.core_lexer)
+        val chars = self.core_lexer.source_chars
+        val total = chars.len()
+        var pos = content_start_char
+        var line = open_span.line
+        var col = open_span.col + 1
+        var depth = 1
+        var in_string = false
+        var string_quote = ""
+        var escaped = false
+        var found_close = false
+        var close_char = total
+        var close_line = line
+        var close_col = col
+        while pos < total:
+            val ch = chars[pos]
+            if in_string:
+                if escaped:
+                    escaped = false
+                elif ch == "\\":
+                    escaped = true
+                elif ch == string_quote:
+                    in_string = false
+            else:
+                if ch == "\"" or ch == "'":
+                    in_string = true
+                    string_quote = ch
+                elif ch == "{{":
+                    depth = depth + 1
+                elif ch == "}}":
+                    depth = depth - 1
+                    if depth == 0:
+                        found_close = true
+                        close_char = pos
+                        close_line = line
+                        close_col = col
+                        break
+            if ch == "\n":
+                line = line + 1
+                col = 1
+            else:
+                col = col + 1
+            pos = pos + 1
+
+        val raw_payload = if found_close:
+            self.core_lexer.char_slice(content_start_char, close_char)
+        else:
+            self.core_lexer.char_slice(content_start_char, total)
+        val close_start_byte = self.core_char_to_byte(close_char)
+        val close_end_byte = if found_close:
+            self.core_char_to_byte(close_char + 1)
+        else:
+            close_start_byte
+        val close_span = lex_span_new(close_start_byte, close_end_byte, close_line, close_col)
+
+        var lx = self.core_lexer
+        if lx.paren_depth > 0:
+            lx.paren_depth = lx.paren_depth - 1
+        if found_close:
+            lx.pos = close_char + 1
+            lx.line = close_line
+            lx.col = close_col + 1
+            lx.at_line_start = false
+            self.previous = Token(kind: TokenKind.RBrace, span: close_span, text: "}}")
+        else:
+            lx.pos = total
+            lx.line = line
+            lx.col = col
+            lx.at_line_start = false
+            self.previous = Token(kind: TokenKind.Eof, span: close_span, text: "")
+        self.core_lexer = lx
+        self.current = self.next_token_from_source()
+
+        AsmBlockOutline(
+            payload: raw_payload.trim(),
+            payload_span: lex_span_new(open_span.end_pos, close_start_byte, open_span.line, open_span.col),
+            span: span_merge(start, close_span),
+            is_volatile: is_volatile,
+            syntax_form: "braced",
+            is_legacy: false
+        )
+
+
+    fn peek() -> TokenKind:
+        """Peek at current token kind."""
+        self.current.kind
+
+
+    fn peek_next_kind() -> TokenKind:
+        """Kind of the token after `current`, without consuming anything.
+
+        Both lexers are value structs, so scanning a copy leaves self intact."""
+        if self.use_core_lexer:
+            var next_lx: CoreLexer = self.core_lexer
+            var kind_code: i64 = next_lx.next_token_kind()
+            if kind_code == 0:
+                kind_code = 190
+            if kind_code == 6:
+                val tok_text = core_lexer_token_text(next_lx)
+                val end_char = core_lexer_token_end(next_lx)
+                if self.is_block_start_token(tok_text, end_char):
+                    kind_code = 240
+            return token_kind_from_code(kind_code)
+        var lexer = self.lexer
+        lexer_next_token(lexer).kind
+
+
+    fn check(kind: TokenKind) -> bool:
+        """Check if current token matches kind."""
+        self.current.kind == kind
+
+
+    me match_token(kind: TokenKind) -> bool:
+        """Match and consume token if it matches."""
+        if self.check(kind):
+            self.advance()
+            true
+        else:
+            false
+
+
+    me expect(kind: TokenKind, message: text) -> bool:
+        """Expect a token, report error if not found."""
+        if self.current.kind == kind:
+            self.advance()
+            true
+        else:
+            self.error(message)
+            false
+
+
+    fn is_at_end() -> bool:
+        """Check if at end of input (Eof or nil token)."""
+        val kind = self.current.kind
+        kind == TokenKind.Eof
+
+
+    me error(message: text):
+        self.errors = self.errors.push(ParseError(
+            message: message,
+            span: self.current.span,
+            severity: ErrorSeverity.Error
+        ))
+
+
+    me warning(message: text):
+        self.errors = self.errors.push(ParseError(
+            message: message,
+            span: self.current.span,
+            severity: ErrorSeverity.Warning
+        ))
+
+
+    me skip_newlines():
+        while self.check(TokenKind.Newline):
+            self.advance()
+
+
+    me take_doc_comment() -> text?:
+        val doc = self.doc_comment
+        self.doc_comment = None
+        doc
+
+
+    me try_parse_body_docstring() -> text?:
+        if self.check(TokenKind.StringLit):
+            val doc = self.current.text
+            self.advance()
+            self.skip_newlines()
+            return Some(doc)
+        None
+
+
+    me skip_expression():
+        var paren_depth = 0
+        var bracket_depth = 0
+        var brace_depth = 0
+
+        while not self.is_at_end():
+            if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                if self.check(TokenKind.Newline) or self.check(TokenKind.Dedent) or self.check(TokenKind.Comma):
+                    break
+
+            match self.peek():
+                case TokenKind.LParen:
+                    paren_depth = paren_depth + 1
+                case TokenKind.RParen:
+                    if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                        break
+                    paren_depth = paren_depth - 1
+                case TokenKind.LBracket:
+                    bracket_depth = bracket_depth + 1
+                case TokenKind.RBracket:
+                    if bracket_depth == 0 and paren_depth == 0 and brace_depth == 0:
+                        break
+                    bracket_depth = bracket_depth - 1
+                case TokenKind.LBrace:
+                    brace_depth = brace_depth + 1
+                case TokenKind.RBrace:
+                    if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                        break
+                    brace_depth = brace_depth - 1
+                case _:
+                    pass
+            self.advance()
+
+
+    me synchronize():
+        while not self.is_at_end():
+            if self.check(TokenKind.Newline):
+                self.advance()
+                return
+            if self.check(TokenKind.Dedent):
+                return
+            self.advance()

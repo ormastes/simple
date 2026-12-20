@@ -1,0 +1,126 @@
+# Canonical JSON-RPC Content-Length framing primitives.
+#
+# These are the PURE parts of the LSP/MCP/DAP stdio framing that were
+# reimplemented verbatim in several servers. The stdin-reading loops stay in
+# each server (they differ in their read primitive and in their JSON-lines
+# auto-detect policy -- see
+# doc/08_tracking/bug/jsonrpc_framing_divergence_2026-08-11.md), but the header
+# parsing and the frame encoder are shared here.
+#
+# Behaviour is fixed by test/01_unit/app/protocol/jsonrpc_framing_spec.spl.
+
+const FRAME_MAX_CONTENT_LENGTH: i64 = 67108864
+const FRAME_MAX_HEADER_LINES: i64 = 64
+
+# Strip a single trailing line terminator (CRLF, LF, or bare CR).
+# Only one terminator is removed; interior newlines are preserved.
+fn frame_strip_line_end(line: text) -> text:
+    val n = line.byte_len()
+    if n >= 2 and line.substring(n - 2, n) == "\r\n":
+        return line.substring(0, n - 2)
+    if n >= 1 and line.substring(n - 1, n) == "\n":
+        return line.substring(0, n - 1)
+    if n >= 1 and line.substring(n - 1, n) == "\r":
+        return line.substring(0, n - 1)
+    line
+
+# JSONL admission is a transport decision, not JSON validation. A nonempty
+# line is payload unless it has a syntactically valid header field name and
+# colon. Scalars, arrays and malformed JSON must reach the envelope parser so
+# it can return an error and still read the next message.
+fn frame_line_is_jsonl_payload(line: text) -> bool:
+    if line.byte_len() > FRAME_MAX_CONTENT_LENGTH:
+        return false
+    val content = frame_strip_line_end(line).trim_start()
+    if content.byte_len() == 0:
+        return false
+    var i = 0
+    while i < content.byte_len():
+        val byte = content.byte_at(i)
+        if byte == 58:
+            return i == 0
+        val alphanumeric = (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122)
+        val punctuation = byte == 33 or byte == 35 or byte == 36 or byte == 37 or byte == 38 or byte == 39 or byte == 42 or byte == 43 or byte == 45 or byte == 46 or byte == 94 or byte == 95 or byte == 96 or byte == 124 or byte == 126
+        if not alphanumeric and not punctuation:
+            return true
+        i = i + 1
+    true
+
+# Parse a leading run of ASCII decimal digits. Stops at the first non-digit and
+# returns what was accumulated so far; a string with no leading digit yields 0.
+# Deliberately total: framing must never abort the server on a bad header.
+fn frame_parse_decimal(s: text) -> i64:
+    var result: i64 = 0
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return result
+        val digit = b - 48
+        # Fail closed before signed i64 arithmetic can wrap. A wrapped positive
+        # length could otherwise make a stdio server read or retain an
+        # attacker-controlled amount of input.
+        if result > 922337203685477580 or (
+            result == 922337203685477580 and digit > 7):
+            return 0
+        result = result * 10 + digit
+        i = i + 1
+    result
+
+fn _frame_starts_with_content_length_ci(line: text) -> bool:
+    val target = "content-length:"
+    val tlen = target.byte_len()
+    if line.byte_len() < tlen:
+        return false
+    var i = 0
+    while i < tlen:
+        var b = line.byte_at(i)
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != target.byte_at(i):
+            return false
+        i = i + 1
+    true
+
+# Return the declared body length for a header line, or -1 when the line is not
+# a Content-Length header. Callers ignore -1 so that unrelated headers
+# (Content-Type, vendor extensions) are tolerated rather than fatal.
+fn frame_content_length_of(line: text) -> i64:
+    val stripped = frame_strip_line_end(line)
+    if not _frame_starts_with_content_length_ci(stripped):
+        return -1
+    frame_parse_decimal(stripped.substring(15, stripped.byte_len()).trim())
+
+# Canonical header-part policy (LSP 3.17 / MCP stdio): scan the header lines of
+# ONE message and return the declared body length, or -1 when no Content-Length
+# was present. Unrecognized header fields -- Content-Type, vendor extensions --
+# are SKIPPED, never treated as payload and never fatal. An empty line ends the
+# header part; anything after it is body and is not scanned.
+#
+# This is the behaviour every stdio server's read loop must implement. The loops
+# themselves cannot share code (they differ in their read primitive: `input()`
+# vs `stdin_read_char()`), so this function is the specified oracle they are
+# checked against. See
+# doc/08_tracking/bug/jsonrpc_framing_divergence_2026-08-11.md
+fn frame_scan_headers(lines: [text]) -> i64:
+    var declared: i64 = -1
+    var i = 0
+    while i < lines.len():
+        if i >= FRAME_MAX_HEADER_LINES:
+            return -1
+        val stripped = frame_strip_line_end(lines[i])
+        if stripped == "":
+            return declared
+        val n = frame_content_length_of(lines[i])
+        if n >= 0:
+            declared = n
+        i = i + 1
+    declared
+
+# Encode a body as a complete Content-Length framed message.
+fn frame_encode(body: text) -> text:
+    "Content-Length: " + str(body.byte_len()) + "\r\n\r\n" + body
+
+export FRAME_MAX_CONTENT_LENGTH, FRAME_MAX_HEADER_LINES
+export frame_strip_line_end, frame_line_is_jsonl_payload, frame_parse_decimal, frame_content_length_of, frame_scan_headers, frame_encode

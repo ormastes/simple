@@ -1,0 +1,169 @@
+# @cover src/lib/common/audio/aiff.spl 90%
+# @cover src/lib/common/audio/flac.spl 90%
+# @cover src/lib/common/media/dsp.spl 90%
+# @tag: audio, aiff, flac, dsp, fft, mdct, resampler
+#
+# AIFF, FLAC (RFC 9639), and Shared DSP Kernel Unit Specifications
+
+use std.spec.{describe, it, expect}
+use std.common.audio.aiff.{
+    encode_ieee80_sample_rate, decode_ieee80_sample_rate,
+    encode_aiff_pcm, decode_aiff_pcm_bounded
+}
+use std.common.audio.flac.{flac_crc8, flac_crc16, encode_flac, decode_flac_bounded}
+use std.common.media.dsp.{
+    DSP_PI, ComplexF64, BiquadFilter,
+    dsp_abs, dsp_sin, dsp_cos,
+    fft_radix2, ifft_radix2,
+    mdct_sine_window, mdct_forward, imdct_inverse,
+    resample_windowed_sinc, matrix_mix_frame, soft_peak_limiter
+}
+
+describe "AIFF PCM codec":
+    it "encodes and decodes 80-bit IEEE 754 sample rates accurately":
+        val r44100 = decode_ieee80_sample_rate(encode_ieee80_sample_rate(44100), 0)
+        val r48000 = decode_ieee80_sample_rate(encode_ieee80_sample_rate(48000), 0)
+        val r96000 = decode_ieee80_sample_rate(encode_ieee80_sample_rate(96000), 0)
+        expect(r44100 == 44100 and r48000 == 48000 and r96000 == 96000).to_equal(true)
+
+    it "round-trips 16-bit stereo and 24-bit mono AIFF streams bit-exact":
+        val s16: [i32] = [-32768i32, 32767i32, -1234i32, 5678i32, 0i32, -1i32]
+        val s24: [i32] = [-8388608i32, 8388607i32, -123456i32, 654321i32]
+        var ok16 = false
+        if val Ok(b16) = encode_aiff_pcm(s16, 48000, 2, 16):
+            if val Ok(dec) = decode_aiff_pcm_bounded(b16, 1024):
+                ok16 = dec.sample_rate == 48000 and dec.channels == 2 and dec.bits_per_sample == 16 and dec.samples == s16
+        var ok24 = false
+        if val Ok(b24) = encode_aiff_pcm(s24, 44100, 1, 24):
+            val budget_err = decode_aiff_pcm_bounded(b24, 2).is_err()
+            if val Ok(dec) = decode_aiff_pcm_bounded(b24, 1024):
+                ok24 = dec.sample_rate == 44100 and dec.channels == 1 and dec.bits_per_sample == 24 and dec.samples == s24 and budget_err
+        expect(ok16 and ok24).to_equal(true)
+
+describe "FLAC lossless audio codec (SND-001)":
+    it "round-trips 16-bit correlated stereo stream bit-exact via mid-side + fixed + Rice":
+        var stereo: [i32] = []
+        var i: i64 = 0
+        while i < 128:
+            val base = ((i * 173) % 4000) - 2000
+            val l = base + (i % 7)
+            val r = base - (i % 5)
+            stereo.push(l as i32)
+            stereo.push(r as i32)
+            i = i + 1
+        val enc_r = encode_flac(stereo, 48000, 2, 16)
+        var ok = false
+        if val Ok(bytes) = enc_r:
+            val dec_r = decode_flac_bounded(bytes, 4096)
+            if val Ok(audio) = dec_r:
+                ok = audio.sample_rate == 48000 and audio.channels == 2 and audio.bits_per_sample == 16 and audio.samples == stereo
+        expect(ok).to_equal(true)
+
+    it "round-trips 24-bit stereo and constant mono streams bit-exact":
+        var s24: [i32] = []
+        var i: i64 = 0
+        while i < 40:
+            val v = (i * 50000) - 1000000
+            s24.push(v as i32)
+            s24.push((v + 123) as i32)
+            i = i + 1
+        var ok24 = false
+        if val Ok(b24) = encode_flac(s24, 96000, 2, 24):
+            if val Ok(a24) = decode_flac_bounded(b24, 4096):
+                ok24 = a24.bits_per_sample == 24 and a24.samples == s24
+        val constant_mono: [i32] = [1234i32; 32]
+        var ok_const = false
+        if val Ok(bc) = encode_flac(constant_mono, 44100, 1, 16):
+            if val Ok(ac) = decode_flac_bounded(bc, 4096):
+                ok_const = ac.samples == constant_mono and bc.len() < 80
+        expect(ok24 and ok_const).to_equal(true)
+
+    it "rejects corrupted FLAC frame CRC-16":
+        val pcm: [i32] = [100i32, 200i32, 300i32, 400i32, 500i32, 600i32]
+        val enc_r = encode_flac(pcm, 44100, 1, 16)
+        var rejected = false
+        if val Ok(bytes) = enc_r:
+            var mutated = bytes
+            val last = mutated.len() - 1
+            mutated[last] = ((mutated[last] as i64) ^ 0xFF) as u8
+            rejected = decode_flac_bounded(mutated, 1024).is_err()
+        expect(rejected).to_equal(true)
+
+describe "Shared pure-Simple DSP kernels":
+    it "round-trips radix-2 FFT -> IFFT within 1e-9 tolerance":
+        var sig: [ComplexF64] = []
+        var i: i64 = 0
+        while i < 16:
+            val v = dsp_sin(2.0 * DSP_PI * 3.0 * (i as f64) / 16.0) + 0.5 * dsp_cos(2.0 * DSP_PI * 5.0 * (i as f64) / 16.0)
+            sig.push(ComplexF64(re: v, im: 0.0))
+            i = i + 1
+        var max_err = 1.0
+        if val Ok(spec) = fft_radix2(sig):
+            if val Ok(rec) = ifft_radix2(spec):
+                max_err = 0.0
+                i = 0
+                while i < 16:
+                    val er = dsp_abs(rec[i].re - sig[i].re)
+                    val ei = dsp_abs(rec[i].im - sig[i].im)
+                    if er > max_err: max_err = er
+                    if ei > max_err: max_err = ei
+                    i = i + 1
+        expect(max_err < 1e-9).to_equal(true)
+
+    it "achieves perfect 50% overlap-add reconstruction with sine-windowed MDCT/IMDCT":
+        # Two consecutive overlapping 2N=16 blocks (hop N=8) reconstruct middle N=8 samples exactly
+        val n = 8
+        val n2 = 16
+        val win = mdct_sine_window(n2)
+        var signal: [f64] = [0.0; 24]
+        var i: i64 = 0
+        while i < 24:
+            signal[i] = ((i + 1) as f64) * 0.1 - 1.0
+            i = i + 1
+
+        var blk0: [f64] = [0.0; n2]
+        var blk1: [f64] = [0.0; n2]
+        i = 0
+        while i < n2:
+            blk0[i] = signal[i] * win[i]
+            blk1[i] = signal[i + n] * win[i]
+            i = i + 1
+
+        var max_err = 1.0
+        if val Ok(c0) = mdct_forward(blk0):
+            if val Ok(c1) = mdct_forward(blk1):
+                if val Ok(y0) = imdct_inverse(c0):
+                    if val Ok(y1) = imdct_inverse(c1):
+                        max_err = 0.0
+                        i = 0
+                        while i < n:
+                            val recon = y0[n + i] * win[n + i] + y1[i] * win[i]
+                            val err = dsp_abs(recon - signal[n + i])
+                            if err > max_err:
+                                max_err = err
+                            i = i + 1
+        expect(max_err < 1e-9).to_equal(true)
+
+    it "resamples DC signal accurately across 44100 -> 48000 Hz and bounds limiter output":
+        val dc: [f64] = [0.75; 441]
+        var resamp_ok = false
+        if val Ok(out) = resample_windowed_sinc(dc, 44100, 48000, 8):
+            # Interior sample should stay within 1e-6 of 0.75
+            resamp_ok = out.len() == 480 and dsp_abs(out[240] - 0.75) < 1e-6
+
+        val lpf = BiquadFilter.lowpass(48000.0, 1000.0, 0.7071)
+        var y_dc = 0.0
+        var k: i64 = 0
+        while k < 200:
+            y_dc = lpf.process_sample(1.0)
+            k = k + 1
+        val biquad_ok = dsp_abs(y_dc - 1.0) < 0.02
+
+        val limited = soft_peak_limiter([-10.0, -0.2, 0.2, 10.0], 0.8)
+        val lim_ok = dsp_abs(limited[0]) <= 0.8 and dsp_abs(limited[3]) <= 0.8 and dsp_abs(limited[2] - 0.2) < 1e-9
+
+        var mix_ok = false
+        if val Ok(m) = matrix_mix_frame([1.0, 0.5], 1, [0.5, 0.5]):
+            mix_ok = dsp_abs(m[0] - 0.75) < 1e-9
+
+        expect(resamp_ok and biquad_ok and lim_ok and mix_ok).to_equal(true)

@@ -1,0 +1,109 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/collection_literal_membership.spl
+# @cover src/compiler/95.interp/mir_interpreter.spl
+"""
+## Purpose and audience
+Differential execution of the literal-membership MIR consumer against O0 MIR,
+for its MIR maintainers. Partial S7-I07-AC05 evidence.
+## Operator workflow
+Run: bin/simple test test/01_unit/compiler/mir_opt/collection_literal_membership_execution_spec.spl
+## Compatibility and limitations
+The MIR interpreter models the runtime membership calls for integer keys only
+(`integer_collection_model`). Set and map literals only; hash, merge, nested and
+join lowering do not exist. No native backend is exercised.
+## Verification guidance and troubleshooting
+A result of the form "1/0" is membership 1 with no runtime membership call.
+"""
+use std.spec.*
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use app.optimize.collection_typed_plan_cli.{collection_typed_plan_options}
+
+# Duplicate element/key 3: membership and last-write semantics must survive.
+val ALLOWED = "fn set_hit() -> i64:\n    val k: i64 = 3\n    if [3, 5, 3, 9].contains(k):\n        return 1\n    0\n\nfn set_miss() -> i64:\n    val k: i64 = 4\n    if [3, 5, 3, 9].contains(k):\n        return 1\n    0\n\nfn map_hit() -> i64:\n    val k: i64 = 5\n    if {{3: 30, 5: 50, 3: 31}}.contains_key(k):\n        return 1\n    0\n\nfn map_miss() -> i64:\n    val k: i64 = 4\n    if {{3: 30, 5: 50, 3: 31}}.contains_key(k):\n        return 1\n    0\n"
+
+# A non-literal element (order/effect unproved) and an oversized map literal
+# (maps have only the linear form; arrays above 8 keys lower to ordered, see
+# collection_ordered_literal_membership_spec.spl).
+val DENIED = "fn computed() -> i64:\n    val k: i64 = 5\n    if [k, 7].contains(k):\n        return 1\n    0\n\nfn oversized() -> i64:\n    val k: i64 = 9\n    if {{1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}}.contains_key(k):\n        return 1\n    0\n"
+
+# Literal keys whose equality/ordering contract the linear lowering does not model.
+val UNSUPPORTED = "fn float_set() -> i64:\n    val k: f64 = 1.5\n    if [1.5, 2.5].contains(k):\n        return 1\n    0\n\nfn wide_set() -> i64:\n    val k: i64 = 3\n    if [3, 4611686018427387904].contains(k):\n        return 1\n    0\n\nfn text_map() -> i64:\n    val k: text = \"a\"\n    if {{\"a\": 1, \"b\": 2}}.contains_key(k):\n        return 1\n    0\n"
+
+struct Lowered:
+    module: MirModule
+    receipts: text
+
+fn lower(source: text, budget: text, level: text) -> Lowered:
+    val parsed = parse_full_frontend(source, "testdata/i07.spl", "i07", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/i07.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    val options = collection_typed_plan_options("moderate", budget, "x86_64-unknown-linux-gnu", level).unwrap()
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(options))
+    val module = lowering.lower_module(hir)
+    Lowered(module: module, receipts: module.collection_plan_explanations.join("\n"))
+
+# Returns "<result>/<runtime membership calls>", or the interpreter error.
+fn execute(lowered: Lowered, name: text) -> text:
+    for function in lowered.module.functions.values():
+        if function.name == name:
+            var interpreter = MirInterpreter.create()
+            interpreter.integer_collection_model = true
+            val outcome = interpreter.execute_function(function)
+            if outcome.1.?:
+                return interpreter.format_error(outcome.1.unwrap())
+            return "{outcome.0 ?? -1}/{interpreter.membership_runtime_calls}"
+    "missing function"
+
+fn occurrences(report: text, needle: text) -> i64:
+    report.split(needle).len() - 1
+
+describe "literal collection membership lowering executes like the original":
+    it "runs the selected linear lowering with the same results as O0":
+        val original = lower(ALLOWED, "4096", "O0")
+        val selected = lower(ALLOWED, "4096", "O2")
+        expect(occurrences(original.receipts, "typed_mir=original")).to_equal(4)
+        expect(occurrences(selected.receipts, "typed_mir=consumed")).to_equal(4)
+        expect(occurrences(selected.receipts, "selected=linear")).to_equal(4)
+        # Same results; the original asks the runtime, the lowering does not.
+        expect(execute(original, "set_hit")).to_equal("1/1")
+        expect(execute(original, "set_miss")).to_equal("0/1")
+        expect(execute(original, "map_hit")).to_equal("1/1")
+        expect(execute(original, "map_miss")).to_equal("0/1")
+        expect(execute(selected, "set_hit")).to_equal("1/0")
+        expect(execute(selected, "set_miss")).to_equal("0/0")
+        expect(execute(selected, "map_hit")).to_equal("1/0")
+        expect(execute(selected, "map_miss")).to_equal("0/0")
+
+    it "keeps the original lookup when a guard denies substitution":
+        val denied = lower(DENIED, "4096", "O2")
+        expect(occurrences(denied.receipts, "typed_mir=consumed")).to_equal(0)
+        expect(occurrences(denied.receipts, "typed_mir=original")).to_equal(2)
+        expect(execute(denied, "computed")).to_equal("1/1")
+        expect(execute(denied, "oversized")).to_equal("1/1")
+
+    it "names the key contract it admits":
+        val selected = lower(ALLOWED, "4096", "O2")
+        expect(occurrences(selected.receipts, "key_contract=admitted")).to_equal(4)
+        expect(occurrences(selected.receipts, "key_contract=refused")).to_equal(0)
+
+    it "refuses unsupported key equality contracts clearly":
+        val denied = lower(DENIED, "4096", "O2")
+        expect(denied.receipts).to_contain("key_contract=refused:non-literal-key-order-effect-unproved")
+        expect(denied.receipts).to_contain("key_contract=refused:literal-exceeds-8-keys")
+        val unsupported = lower(UNSUPPORTED, "4096", "O2")
+        expect(occurrences(unsupported.receipts, "typed_mir=consumed")).to_equal(0)
+        expect(unsupported.receipts).to_contain("key_contract=refused:float-equality-not-canonical")
+        expect(unsupported.receipts).to_contain("key_contract=refused:wide-integer-boxed-equality")
+        expect(unsupported.receipts).to_contain("key_contract=refused:text-equality-not-modelled")
+        expect(execute(unsupported, "wide_set")).to_equal("1/1")
+
+    it "refuses substitution without a memory budget and names the reason":
+        val starved = lower(ALLOWED, "0", "O2")
+        expect(occurrences(starved.receipts, "typed_mir=consumed")).to_equal(0)
+        expect(starved.receipts).to_contain("memory-budget-exceeded")
+        expect(execute(starved, "set_hit")).to_equal("1/1")

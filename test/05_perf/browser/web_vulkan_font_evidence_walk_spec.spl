@@ -1,0 +1,144 @@
+# @req REQ-2D-OFFLOAD-002
+# @tag: perf, web, rendering, engine2d, vulkan, gpu_offload
+"""Simple Web on Vulkan: no font-evidence frame walk on entries that drop it.
+
+After a queued Vulkan font batch is flushed and read back,
+`vulkan_font_promote_flushed_batch` folds a whole-frame checksum and a
+non-zero pixel count into the saved font evidence. Both are host loops over
+every pixel of the frame (8 ms at 1280x720, see
+`doc/10_metrics/ui/gpu_offload/web_jit_size_sweep_2026-12-01.md`).
+
+This spec pins, with a deterministic counter
+(`vulkan_font_evidence_pixels_walked`) instead of wall time:
+
+- an entry that returns only a readback or pixels
+  (`simple_web_render_html_to_readback_with_engine2d_backend`) walks 0
+  pixels for font evidence on every frame, and stays `device_readback` and
+  0 px against the software frame;
+- an entry that returns the font evidence
+  (`simple_web_render_html_to_readback_result_with_engine2d_backend`) still
+  carries the same values as before: the checksum of the whole readback and
+  the count of its non-zero pixels, one walk of the frame per frame.
+
+A host without an initialized Vulkan backend prints `not exercised`.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/browser/web_vulkan_font_evidence_walk_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_with_engine2d_backend,
+    simple_web_render_html_to_readback_result_with_engine2d_backend
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    Engine2dResolvedDrawIrImage, engine2d_draw_ir_adv_composition_with_images
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result
+}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{
+    vulkan_font_pixels_checksum, vulkan_font_evidence_pixels_walked
+}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+val PAGE_W: i32 = 320
+val PAGE_H: i32 = 200
+val FRAMES: i64 = 3
+
+fn page_html() -> text:
+    "<html><body style=\"margin:8px;background:#f4f6fb;font-family:sans-serif\">" +
+        "<h1 style=\"color:#1d4ed8\">GPU offload</h1>" +
+        "<p>Software and device lanes render the same page.</p>" +
+        "<div style=\"background:#10b981;width:120px;height:24px;border-radius:6px\"></div>" +
+        "<ul><li>alpha</li><li>beta</li></ul>" +
+        "<button>Apply</button></body></html>"
+
+fn nonzero_pixels(pixels: [u32]) -> i64:
+    var count: i64 = 0
+    for px in pixels:
+        if px != 0u32: count = count + 1
+    count
+
+describe "Simple Web on Vulkan, font evidence frame walk":
+    it "walks no pixels for font evidence when the entry returns only a readback":
+        # @req REQ-2D-OFFLOAD-002
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[perf] web vulkan font evidence walk: not exercised (probe not initialized)"
+        else:
+            val html = page_html()
+            step("Software frame (the parity oracle) and one warm Vulkan frame")
+            val oracle = simple_web_render_html_to_readback_with_engine2d_backend(
+                html, PAGE_W, PAGE_H, "software")
+            val _warm = simple_web_render_html_to_readback_with_engine2d_backend(
+                html, PAGE_W, PAGE_H, "vulkan")
+            step("Steady readback-only frames")
+            val before = vulkan_font_evidence_pixels_walked()
+            var mismatches: i64 = 0
+            var n: i64 = 0
+            while n < FRAMES:
+                val rb = simple_web_render_html_to_readback_with_engine2d_backend(
+                    html, PAGE_W, PAGE_H, "vulkan")
+                expect(rb.source).to_equal("device_readback")
+                mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle.pixels)
+                n = n + 1
+            val walked = vulkan_font_evidence_pixels_walked() - before
+            print "[perf] web vulkan readback-only: font_evidence_pixels_walked={walked} over {FRAMES} frames mismatches={mismatches}"
+            expect(mismatches).to_equal(0)
+            expect(walked).to_equal(0)  # oracle: the entry returns no font evidence, so none is computed
+
+    it "keeps the whole-frame font evidence values on the entry that returns them":
+        # @req REQ-2D-OFFLOAD-002
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[perf] web vulkan font evidence values: not exercised (probe not initialized)"
+        else:
+            val html = page_html()
+            val frame_pixels = (PAGE_W * PAGE_H).to_i64()
+            step("One readback-only frame first, so a retained engine starts with the walk off")
+            val _discarded = simple_web_render_html_to_readback_with_engine2d_backend(
+                html, PAGE_W, PAGE_H, "vulkan")
+            step("Result frames carry the checksum and non-zero count of their own readback")
+            var n: i64 = 0
+            while n < FRAMES:
+                val before = vulkan_font_evidence_pixels_walked()
+                val result = simple_web_render_html_to_readback_result_with_engine2d_backend(
+                    html, PAGE_W, PAGE_H, "vulkan")
+                val walked = vulkan_font_evidence_pixels_walked() - before
+                expect(result.readback.source).to_equal("device_readback")
+                expect(result.readback.pixels.len()).to_equal(frame_pixels)
+                expect(result.vector_font_device_executed).to_be(true)
+                expect(result.vector_font_readback_source).to_equal("device_readback")
+                expect(result.vector_font_device_checksum).to_equal(
+                    vulkan_font_pixels_checksum(result.readback.pixels))
+                expect(result.vector_font_readback_nonblank_pixels).to_equal(
+                    nonzero_pixels(result.readback.pixels))
+                expect(walked).to_equal(frame_pixels)  # oracle: one pass over the frame, not two
+                n = n + 1
+
+    it "folds the font evidence by default on an engine no owner configured":
+        # @req REQ-2D-OFFLOAD-002
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[perf] vulkan font evidence default: not exercised (probe not initialized)"
+        else:
+            step("A fresh Vulkan engine, never told whether to fold font evidence")
+            val composition = simple_web_layout_render_html_draw_ir_result(
+                page_html(), PAGE_W, PAGE_H).composition
+            val created = Engine2D.create_requested_backend(PAGE_W, PAGE_H, "vulkan")
+            expect(created.is_ok()).to_be(true)
+            if val Ok(live) = created:
+                var engine = live
+                engine.clear(0u32)
+                val images: [Engine2dResolvedDrawIrImage] = []
+                val before = vulkan_font_evidence_pixels_walked()
+                val render = engine2d_draw_ir_adv_composition_with_images(
+                    engine, composition, true, images)
+                val walked = vulkan_font_evidence_pixels_walked() - before
+                engine.shutdown()
+                expect(render.readback_source).to_equal("device_readback")
+                expect(walked).to_equal((PAGE_W * PAGE_H).to_i64())
+                expect(render.font_device_checksum).to_equal(
+                    vulkan_font_pixels_checksum(render.pixels))
+                expect(render.font_readback_nonblank_pixels).to_equal(
+                    nonzero_pixels(render.pixels))

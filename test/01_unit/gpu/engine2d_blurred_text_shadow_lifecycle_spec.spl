@@ -1,0 +1,40 @@
+"""Blurred Draw IR text shadows retire their private offscreen framebuffer."""
+
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{file_read}
+use std.common.ui.draw_ir.{draw_ir_text_resolved_font}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{_engine2d_draw_ir_blurred_text_shadow}
+
+describe "Draw IR blurred text shadow mask lifecycle":
+    it "retires the offscreen mask after readback and before the draw failure return":
+        val source = file_read("src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl")
+        val start = source.find("fn _engine2d_draw_ir_blurred_text_shadow(")
+        if start < 0:
+            fail("blurred text shadow owner is missing")
+            return
+        val suffix = source.substring(start, source.byte_len())
+        val end = suffix.find("\nfn _engine2d_draw_ir_append_unsupported_reason")
+        if end < 0:
+            fail("could not bound the blurred text shadow owner")
+            return
+        val owner = suffix.substring(0, end)
+        expect(owner).to_contain("val cov = if drawn: mask.read_pixels() else: []\n    mask.shutdown()\n    if not drawn:")
+        val mask_started = owner.find("var mask = Engine2D.create_offscreen")
+        val mask_closed = owner.find("mask.shutdown()")
+        if mask_started < 0 or mask_closed <= mask_started:
+            fail("missing offscreen lifecycle")
+            return
+        expect(owner.substring(mask_started, mask_closed).contains("return")).to_equal(false)
+
+    it "leaves the parent surface unchanged when the mask font is unavailable":
+        val background = 0xFF112233u32
+        var engine = Engine2D.create_offscreen(8, 8)
+        engine.clear(background)
+        val command = draw_ir_text_resolved_font("unavailable-font-shadow", 2, 2, "x",
+            0xFF000000u32, "Unregistered", "unregistered-test-face", [4], 4, 4, 4)
+        val rendered = _engine2d_draw_ir_blurred_text_shadow(engine, 2, 2, command, [4], 1)
+        val pixels = engine.read_pixels()
+        engine.shutdown()
+        expect(rendered).to_equal(false)
+        expect(pixels).to_equal([background; 64])

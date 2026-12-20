@@ -1,0 +1,47 @@
+#!/bin/sh
+# Select once: subtracting samples from different clock domains is invalid.
+# Linux/WSL and Git Bash expose uptime without a helper process. Other hosts
+# can use Perl's monotonic clock when available and keep the legacy wall fallback.
+gate_clock_read_ms() {
+    GATE_CLOCK_MS=
+    case "$GATE_CLOCK_BACKEND" in
+        uptime)
+            IFS=' ' read -r _gc_uptime _gc_idle < /proc/uptime || return 1
+            case "$_gc_uptime" in
+                *[!0-9.]*|.*|*.|*.*.*) return 1 ;;
+                *.*) _gc_secs=${_gc_uptime%.*}; _gc_frac=${_gc_uptime#*.} ;;
+                *) return 1 ;;
+            esac
+            _gc_ms=${_gc_frac}000
+            _gc_ms=${_gc_ms%"${_gc_ms#???}"}
+            GATE_CLOCK_MS=$(( _gc_secs * 1000 + 1$_gc_ms - 1000 ))
+            ;;
+        perl)
+            GATE_CLOCK_MS=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000), "\n"') || return 1
+            ;;
+        wall)
+            _gc_wall=$(date +%s%N 2>/dev/null)
+            case "$_gc_wall" in
+                *[!0-9]*|'')
+                    _gc_wall=$(date +%s) || return 1
+                    case "$_gc_wall" in *[!0-9]*|'') return 1 ;; esac
+                    GATE_CLOCK_MS=$(( _gc_wall * 1000 ))
+                    ;;
+                *) GATE_CLOCK_MS=$(( _gc_wall / 1000000 )) ;;
+            esac
+            ;;
+    esac
+    case "$GATE_CLOCK_MS" in ''|*[!0-9]*) return 1 ;; esac
+}
+
+gate_clock_init() {
+    GATE_CLOCK_BACKEND=uptime
+    if [ -r /proc/uptime ] && gate_clock_read_ms >/dev/null 2>&1; then
+        return 0
+    fi
+    GATE_CLOCK_BACKEND=perl
+    if command -v perl >/dev/null 2>&1 && gate_clock_read_ms >/dev/null 2>&1; then
+        return 0
+    fi
+    GATE_CLOCK_BACKEND=wall
+}

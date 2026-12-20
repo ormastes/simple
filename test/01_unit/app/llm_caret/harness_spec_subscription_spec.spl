@@ -1,0 +1,108 @@
+"""
+## Purpose and audience
+Proves that `HarnessSpec` supports the optional `@<subscription>` segment in
+`harness[@subscription][:provider][/model]`, rejects malformed `@` forms,
+round-trips via `harness_spec_display`, and stays 100% backward-compatible for
+all existing `harness[:provider][/model]` callers.
+"""
+# @req: REQ-APP-LLM-CARET-HARNESS-SUB-001
+
+use std.spec.*
+use app.llm_caret.harness_spec.{
+    HarnessSpec, parse_harness_spec, harness_spec_display,
+    harness_is_cli, harness_agent_provider
+}
+
+describe "cs harness_spec @subscription grammar":
+    it "parses CLI harnesses with @subscription and optional /model":
+        val claude = parse_harness_spec("claude@work/opus")
+        assert_true(claude.valid)
+        expect(claude.harness).to_equal("claude")
+        expect(claude.subscription).to_equal("work")
+        expect(claude.provider).to_equal("")
+        expect(claude.model).to_equal("opus")
+        expect(claude.error).to_equal("")
+        expect(harness_spec_display(claude)).to_equal("claude@work/opus")
+
+        val codex = parse_harness_spec("codex@personal")
+        assert_true(codex.valid)
+        expect(codex.harness).to_equal("codex")
+        expect(codex.subscription).to_equal("personal")
+        expect(codex.provider).to_equal("")
+        expect(codex.model).to_equal("")
+        expect(harness_spec_display(codex)).to_equal("codex@personal")
+
+        val kimi = parse_harness_spec("kimi@global")
+        assert_true(kimi.valid)
+        expect(kimi.harness).to_equal("kimi")
+        expect(kimi.subscription).to_equal("global")
+        expect(harness_spec_display(kimi)).to_equal("kimi@global")
+
+        val agy = parse_harness_spec("agy@pro")
+        assert_true(agy.valid)
+        expect(agy.harness).to_equal("agy")
+        expect(agy.subscription).to_equal("pro")
+        expect(harness_spec_display(agy)).to_equal("agy@pro")
+
+    it "parses caret@subscription:provider/model and preserves classification helpers":
+        val caret = parse_harness_spec("caret@work:glm/glm-4.6")
+        assert_true(caret.valid)
+        expect(caret.harness).to_equal("caret")
+        expect(caret.subscription).to_equal("work")
+        expect(caret.provider).to_equal("glm")
+        expect(caret.model).to_equal("glm-4.6")
+        expect(harness_spec_display(caret)).to_equal("caret@work:glm/glm-4.6")
+        assert_false(harness_is_cli(caret))
+        expect(harness_agent_provider(caret)).to_equal("")
+
+        val cli = parse_harness_spec("claude@work/opus")
+        assert_true(harness_is_cli(cli))
+        expect(harness_agent_provider(cli)).to_equal("claude")
+
+    it "rejects empty and malformed @subscription specs":
+        val empty_at = parse_harness_spec("claude@")
+        assert_false(empty_at.valid)
+        assert_true(empty_at.error != "")
+        expect(empty_at.error).to_contain("empty subscription")
+
+        val leading_at = parse_harness_spec("@work")
+        assert_false(leading_at.valid)
+        assert_true(leading_at.error != "")
+
+        val double_at = parse_harness_spec("claude@@work")
+        assert_false(double_at.valid)
+        expect(double_at.error).to_contain("at most one '@'")
+
+        val empty_before_slash = parse_harness_spec("claude@/opus")
+        assert_false(empty_before_slash.valid)
+        expect(empty_before_slash.error).to_contain("empty subscription")
+
+        val at_after_slash = parse_harness_spec("claude/opus@work")
+        assert_false(at_after_slash.valid)
+        expect(at_after_slash.error).to_contain("must precede")
+
+        val at_after_colon = parse_harness_spec("caret:glm@work")
+        assert_false(at_after_colon.valid)
+        expect(at_after_colon.error).to_contain("must precede")
+
+        val invalid_chars = parse_harness_spec("claude@work space")
+        assert_false(invalid_chars.valid)
+        expect(invalid_chars.error).to_contain("invalid subscription")
+
+    it "preserves 100% backward compatibility for harness[:provider][/model] without @":
+        val bare = parse_harness_spec("claude")
+        assert_true(bare.valid)
+        expect(bare.subscription).to_equal("")
+        expect(harness_spec_display(bare)).to_equal("claude")
+
+        val caret_full = parse_harness_spec("caret:glm/glm-4.6")
+        assert_true(caret_full.valid)
+        expect(caret_full.harness).to_equal("caret")
+        expect(caret_full.subscription).to_equal("")
+        expect(caret_full.provider).to_equal("glm")
+        expect(caret_full.model).to_equal("glm-4.6")
+        expect(harness_spec_display(caret_full)).to_equal("caret:glm/glm-4.6")
+
+        val cli_with_provider = parse_harness_spec("claude:glm")
+        assert_false(cli_with_provider.valid)
+        expect(cli_with_provider.error).to_contain("does not take a provider")

@@ -1,0 +1,159 @@
+# Purpose: verify TLC model check adapter, trace replay projection, and freshness invalidation (V2, V3, V5).
+# @req REQ-FV2-TLC-001
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.traceability.case_events.{
+    TraceAttemptObservationBundleV1, TraceCaptureCompletenessV1, TraceTransitionEventV1
+}
+use compiler.common.assurance.scenario_property_v1.{FormalOutcomeV1}
+use compiler.tools.verify.tlc_runner.{
+    TlcCheckStatusV1, TlcModelConfigV1, parse_tlc_output_v1,
+    run_tlc_model_check_v1, encode_tlc_receipt_sdn_v1
+}
+use compiler.tools.verify.tlc_trace_replay.{
+    TlcReplayStatusV1, TlaActionMappingRuleV1, TlaActionMappingV1,
+    replay_trace_against_publication_model_v1, encode_tlc_trace_replay_sdn_v1
+}
+use compiler.tools.verify.verification_freshness_v1.{
+    VerificationFreshnessInputsV1, compute_freshness_digest_v1,
+    evaluate_receipt_freshness_v1, PublicationCoordinatorV1
+}
+
+fn _tlc_cfg() -> TlcModelConfigV1:
+    TlcModelConfigV1(
+        workers: 1, exploration_mode: "bfs", bounds: "Workers={1,2},None=2",
+        fairness: "none", reductions: "none", timeout_ms: 30000, state_limit: 10000
+    )
+
+fn _publication_mapping() -> TlaActionMappingV1:
+    TlaActionMappingV1(
+        version: "v1",
+        rules: [
+            TlaActionMappingRuleV1(impl_action: "start_worker", tla_action: "Start", is_commit_point: true, is_stuttering: false, is_error_path: false),
+            TlaActionMappingRuleV1(impl_action: "edit_revision", tla_action: "Edit", is_commit_point: true, is_stuttering: false, is_error_path: false),
+            TlaActionMappingRuleV1(impl_action: "prepare_publish", tla_action: "Finish", is_commit_point: false, is_stuttering: false, is_error_path: false),
+            TlaActionMappingRuleV1(impl_action: "commit_publish", tla_action: "Finish", is_commit_point: true, is_stuttering: false, is_error_path: false),
+            TlaActionMappingRuleV1(impl_action: "noop_poll", tla_action: "UNCHANGED", is_commit_point: true, is_stuttering: true, is_error_path: false),
+            TlaActionMappingRuleV1(impl_action: "reject_publish", tla_action: "Finish", is_commit_point: true, is_stuttering: false, is_error_path: true)
+        ],
+        known_writers: ["result_store"]
+    )
+
+describe "TLC provider, trace replay, and freshness (V2, V3, V5)":
+    it "parses Appendix A guarded pass, mutant violation, and all V2 failure modes honestly":
+        step("verify guarded Appendix A fixture stats and no formal proof promotion")
+        val cfg = _tlc_cfg()
+        val guarded_out = file_read("test/fixtures/verification/publication/expected_guarded_tlc.txt")
+        val guarded_rec = parse_tlc_output_v1(
+            "Publication.tla", "guarded.cfg", "msha", [], "csha",
+            "Fresh", "psha", "jsha", cfg, 0, guarded_out
+        )
+        expect(guarded_rec.status == TlcCheckStatusV1.Passed).to_equal(true)
+        expect(guarded_rec.states_generated).to_equal(59)
+        expect(guarded_rec.distinct_states).to_equal(25)
+        expect(guarded_rec.queue_remaining).to_equal(0)
+        expect(guarded_rec.search_depth).to_equal(6)
+        expect(guarded_rec.formal_promotion_allowed).to_equal(false)
+        expect(encode_tlc_receipt_sdn_v1(guarded_rec)).to_contain("simple.verification.tlc-receipt/v1")
+
+        step("verify mutant Appendix A fixture captures 4 witness states and stale shown=0")
+        val mutant_out = file_read("test/fixtures/verification/publication/expected_mutant_tlc.txt")
+        val mutant_rec = parse_tlc_output_v1(
+            "Publication.tla", "mutant.cfg", "msha", [], "csha2",
+            "Fresh", "psha", "jsha", cfg, 12, mutant_out
+        )
+        expect(mutant_rec.status == TlcCheckStatusV1.InvariantViolated).to_equal(true)
+        expect(mutant_rec.counterexample.len()).to_equal(4)
+        expect(mutant_rec.counterexample[3].variables["shown"]).to_equal("0")
+
+        step("verify parse error, disabled property, vacuous action, cutoff, cancellation, and ToolUnavailable")
+        expect(parse_tlc_output_v1("P.tla", "c.cfg", "m", [], "c", "Fresh", "p", "j", cfg, 1, "*** Parse Error ***").status == TlcCheckStatusV1.ParseError).to_equal(true)
+        expect(parse_tlc_output_v1("P.tla", "c.cfg", "m", [], "c", "Fresh", "p", "j", cfg, 1, "Warning: Invariant Fresh is disabled").status == TlcCheckStatusV1.PropertyDisabled).to_equal(true)
+        expect(parse_tlc_output_v1("P.tla", "c.cfg", "m", [], "c", "Fresh", "p", "j", cfg, 0, "Action Edit executed 0 times").status == TlcCheckStatusV1.VacuousAction).to_equal(true)
+        expect(parse_tlc_output_v1("P.tla", "c.cfg", "m", [], "c", "Fresh", "p", "j", cfg, 1, "State limit reached").status == TlcCheckStatusV1.CutoffReached).to_equal(true)
+        expect(parse_tlc_output_v1("P.tla", "c.cfg", "m", [], "c", "Fresh", "p", "j", cfg, 130, "Cancelled by user").status == TlcCheckStatusV1.Cancelled).to_equal(true)
+
+        val live = run_tlc_model_check_v1(
+            "test/fixtures/verification/publication/Publication.tla",
+            "test/fixtures/verification/publication/guarded.cfg",
+            "Fresh", "psha", cfg, "/nonexistent/tla2tools.jar"
+        )
+        expect(live.status == TlcCheckStatusV1.ToolUnavailable).to_equal(true)
+        expect(live.formal_promotion_allowed).to_equal(false)
+
+    it "replays 2-step commit projections, stuttering, error paths, and rejects incomplete/ambiguous/unmapped traces (V3)":
+        step("replay valid trace including 2-step-to-1-commit, stuttering, and error rejection")
+        val mapping = _publication_mapping()
+        val trs = [
+            TraceTransitionEventV1(step: 1, worker_id: "w1", sequence: 1, causal_parent: 0, action: "start_worker", module_id: "result_store", source_locator: "s:1", before_state: "head=0", after_state: "head=0", state_delta: "p1=0"),
+            TraceTransitionEventV1(step: 2, worker_id: "w1", sequence: 2, causal_parent: 1, action: "noop_poll", module_id: "result_store", source_locator: "s:2", before_state: "head=0", after_state: "head=0", state_delta: ""),
+            TraceTransitionEventV1(step: 3, worker_id: "dev", sequence: 3, causal_parent: 2, action: "edit_revision", module_id: "result_store", source_locator: "s:3", before_state: "head=0", after_state: "head=1", state_delta: "head=1"),
+            TraceTransitionEventV1(step: 4, worker_id: "w1", sequence: 4, causal_parent: 3, action: "prepare_publish", module_id: "result_store", source_locator: "s:4", before_state: "head=1", after_state: "head=1", state_delta: ""),
+            TraceTransitionEventV1(step: 5, worker_id: "w1", sequence: 5, causal_parent: 4, action: "commit_publish", module_id: "result_store", source_locator: "s:5", before_state: "head=1", after_state: "head=1", state_delta: "superseded")
+        ]
+        val ok_bundle = TraceAttemptObservationBundleV1(
+            run_id: "r1", attempt_id: "att-1", attempt_number: 1, case_name: "late_result",
+            parameter_digest: "pd", revision_id: "r1", backend: "native", target: "linux",
+            test_outcome: "passed", capture_completeness: TraceCaptureCompletenessV1.Complete,
+            dropped_events: 0, outliving_tasks: 0, module_hits: ["result_store"], transitions: trs
+        )
+        val r_ok = replay_trace_against_publication_model_v1(ok_bundle, mapping, "in-1", "in-1", true)
+        expect(r_ok.status == TlcReplayStatusV1.Matched).to_equal(true)
+        expect(r_ok.projected_actions).to_equal(["Start", "UNCHANGED", "Edit", "Finish"])
+        expect(r_ok.qualifies_only_observed_attempt).to_equal(true)
+        expect(encode_tlc_trace_replay_sdn_v1(r_ok)).to_contain("simple.verification.tlc-trace-receipt/v1")
+
+        step("mutant replay with guard_enabled=false violates Fresh")
+        val r_mut = replay_trace_against_publication_model_v1(ok_bundle, mapping, "in-1", "in-1", false)
+        expect(r_mut.status == TlcReplayStatusV1.Violated).to_equal(true)
+
+        step("detect dropped events, ambiguous interleaving, unmapped writer, and stale input digest")
+        var dropped = ok_bundle
+        dropped.dropped_events = 1
+        expect(replay_trace_against_publication_model_v1(dropped, mapping, "in-1", "in-1", true).status == TlcReplayStatusV1.IncompleteTrace).to_equal(true)
+
+        var unmapped = ok_bundle
+        unmapped.transitions = [TraceTransitionEventV1(step: 1, worker_id: "w1", sequence: 1, causal_parent: 0, action: "start_worker", module_id: "rogue_writer", source_locator: "x:1", before_state: "", after_state: "", state_delta: "")]
+        expect(replay_trace_against_publication_model_v1(unmapped, mapping, "in-1", "in-1", true).status == TlcReplayStatusV1.UnmappedWriter).to_equal(true)
+
+        var ambig = ok_bundle
+        ambig.transitions = [
+            TraceTransitionEventV1(step: 1, worker_id: "w1", sequence: 5, causal_parent: 0, action: "start_worker", module_id: "result_store", source_locator: "s:1", before_state: "", after_state: "", state_delta: ""),
+            TraceTransitionEventV1(step: 2, worker_id: "w2", sequence: 5, causal_parent: -1, action: "edit_revision", module_id: "result_store", source_locator: "s:2", before_state: "", after_state: "", state_delta: "")
+        ]
+        expect(replay_trace_against_publication_model_v1(ambig, mapping, "in-1", "in-1", true).status == TlcReplayStatusV1.AmbiguousInterleaving).to_equal(true)
+
+        expect(replay_trace_against_publication_model_v1(ok_bundle, mapping, "in-1", "in-2", true).status == TlcReplayStatusV1.StaleInputDigest).to_equal(true)
+
+    it "invalidates stale receipts across all 8 input dimensions and supersedes late workers (V5)":
+        step("verify every input mutation flips freshness to Stale")
+        val base = VerificationFreshnessInputsV1(
+            property_digest: "p", implementation_digest: "i", target_profile: "t",
+            model_digest: "m", config_digest: "c", import_digests: ["imp1"],
+            tool_version: "tlc-2.19", trust_and_mapping_digest: "tm"
+        )
+        val digest = compute_freshness_digest_v1(base)
+        expect(evaluate_receipt_freshness_v1(digest, base).0 == FormalOutcomeV1.Verified).to_equal(true)
+
+        var m1 = base; m1.property_digest = "p2"
+        var m2 = base; m2.implementation_digest = "i2"
+        var m3 = base; m3.target_profile = "t2"
+        var m4 = base; m4.model_digest = "m2"
+        var m5 = base; m5.config_digest = "c2"
+        var m6 = base; m6.import_digests = ["imp2"]
+        var m7 = base; m7.tool_version = "tlc-2.20"
+        var m8 = base; m8.trust_and_mapping_digest = "tm2"
+        for mutated in [m1, m2, m3, m4, m5, m6, m7, m8]:
+            expect(evaluate_receipt_freshness_v1(digest, mutated).0 == FormalOutcomeV1.Stale).to_equal(true)
+
+        step("late worker on r0 cannot overwrite r1 when guard is enabled")
+        var coord = PublicationCoordinatorV1.new("r0", true)
+        val _ = coord.start_worker("old")
+        coord.change_revision("r1")
+        val _ = coord.start_worker("current")
+        expect(coord.finish_worker("current")).to_equal("published")
+        expect(coord.finish_worker("old")).to_equal("superseded")
+        expect(coord.current_receipt_revision()).to_equal("r1")
+        expect(coord.attempt_status("old")).to_equal("superseded")

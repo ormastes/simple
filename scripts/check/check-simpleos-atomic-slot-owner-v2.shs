@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+error() { echo "ERROR — nothing was checked: $*" >&2; exit 2; }
+fail() { echo "FAIL — $*" >&2; exit 1; }
+work_dir=$(mktemp -d) || error "cannot create probe directory"
+trap 'rm -rf "$work_dir"' EXIT
+host_cc=${CC:-clang}
+cross_cc=${CROSS_CC:-clang}
+if [ -z "${CROSS_CC:-}" ] && [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
+    cross_cc=/opt/homebrew/opt/llvm/bin/clang
+fi
+case "$(host_os)" in
+    macos) strip_flag=-Wl,-dead_strip ;;
+    *) strip_flag=-Wl,--gc-sections ;;
+esac
+
+x86_runtime="$repo_root/examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c"
+x86_tests="$repo_root/test/01_unit/os/libc"
+
+[ -s "$x86_runtime" ] || error "missing x86 atomic owner"
+# Use the same shared host and AArch64/RV64 checks as the provider gate.
+# Keep its success line private until the additional x86 checks pass.
+provider="$repo_root/scripts/check/check-simpleos-multiplatform-atomic-provider.shs"
+[ -s "$provider" ] || error "missing shared atomic provider gate"
+sh "$provider" >"$work_dir/shared.log" || exit $?
+grep -q '^PASS — 3 probes checked' "$work_dir/shared.log" || fail "missing shared probe verdict"
+
+for case_name in contention bool_tag lifecycle; do
+    "$host_cc" -O2 -pthread -ffunction-sections -fdata-sections "$strip_flag" \
+        "$x86_tests/simpleos_x86_baremetal_atomic_${case_name}_test.c" \
+        "$x86_runtime" -o "$work_dir/x86-$case_name" || fail "x86 $case_name compilation"
+    "$work_dir/x86-$case_name" || fail "x86 $case_name probe"
+done
+
+"$cross_cc" --target=x86_64-unknown-elf -S -O2 -ffreestanding -nostdlib \
+    -fno-pie -mno-red-zone "$x86_runtime" -o "$work_dir/x86.s" || fail "x86 assembly compilation"
+for op in cmpxchgq xaddq; do
+    grep -Eq "^[[:space:]]*lock[[:space:]]+$op[[:space:]]" "$work_dir/x86.s" || fail "x86 missing lock $op"
+done
+echo 'PASS — 7 probes checked for shared atomic ownership, contention, ABI and hardware instructions'

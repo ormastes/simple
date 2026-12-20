@@ -1,0 +1,40 @@
+"""
+Verify the test command's exit status when checkpoint totals and
+coverage admission results share one invocation.
+"""
+
+use std.spec
+use app.test_runner_new.cover_admission.{cover_append_failures}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult, classify_test_run_result, test_run_outcome_exit_code, test_file_result_outcome_class}
+
+# doc-path: doc/01_research/local/test_1_complete.md
+# doc-path: doc/03_plan/sys_test/test_1_complete.md
+# doc-path: doc/04_architecture/test_1_complete.md
+# doc-path: doc/05_design/test_1_complete.md
+
+fn checkpoint_totals(failed: i64, carried: bool) -> TestRunResult:
+    TestRunResult(files: [], total_passed: 0, total_failed: failed, total_skipped: 0,
+        total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0,
+        total_cached: 0, carried_from_checkpoint: carried)
+
+fn command_status(result: TestRunResult) -> i64:
+    test_run_outcome_exit_code(classify_test_run_result(result, false))
+
+describe "Test command verdicts after resume":
+    it "distinguishes a completed checkpoint from a fresh empty selection":
+        expect(command_status(checkpoint_totals(0, true))).to_equal(0)
+        expect(command_status(checkpoint_totals(0, false))).to_equal(4)
+
+    it "reports new coverage rejections without inventing checkpoint failures":
+        val rejected = ["test/03_system/one_spec.spl", "test/03_system/two_spec.spl"]
+        val result = cover_append_failures(checkpoint_totals(0, true), rejected)
+        expect(command_status(result)).to_equal(2)
+        expect(result.total_failed).to_equal(0)
+        expect(result.files[1].path).to_equal(rejected[1])
+        expect(test_file_result_outcome_class(result.files[0])).to_equal("ADMISSION")
+
+    it "keeps an earlier assertion failure primary when another file is rejected":
+        val result = cover_append_failures(checkpoint_totals(3, true), ["test/03_system/missing_spec.spl"])
+        expect(command_status(result)).to_equal(1)
+        expect(result.total_failed).to_equal(3)
+        expect(result.files[0].failed).to_equal(0)

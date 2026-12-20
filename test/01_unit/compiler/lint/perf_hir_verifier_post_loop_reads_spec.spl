@@ -1,0 +1,40 @@
+"""
+# Reads after the loop stay allowed
+
+Prevention for the verifier post-loop scan: widening it to `if` arms, stores
+and lambdas must not report statements that only read the builder.
+"""
+
+use std.spec.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule}
+use compiler.tools.lint.rules.perf_hir_lint_verifier_v1.{
+    HirFnPerfContextV1, build_hir_fn_perf_context_v1, verify_hir_builder_in_block_v1
+}
+
+fn context_of(source: text) -> HirFnPerfContextV1:
+    var lowering = HirLowering.new()
+    val module = lowering.lower_module(parse_and_build_module(source, "post_loop"))
+    for f in module.functions.values():
+        if f.name == "f":
+            return build_hir_fn_perf_context_v1(module, f, false)
+    fail("function f was not lowered")
+
+fn mutated_after(after: [text]) -> bool:
+    var lines = ["fn f(items: [i64], flag: bool) -> [i64]:", "    var other: [i64] = []",
+        "    var out: [i64] = []", "    for x in items:", "        out.push(x)"]
+    for line in after:
+        lines.push("    " + line)
+    lines.push("    other")
+    lines.push("")
+    val source = lines.join("\n")
+    val ctx = context_of(source)
+    verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 4).unwrap().post_or_other_mutation
+
+describe "builder reads after the loop":
+    it "stays quiet for reads and for statements that do not touch the builder":
+        expect(mutated_after(["if flag:", "    other.push(out.len())"])).to_equal(false)
+        expect(mutated_after(["other.push(1)", "other[0] = 2"])).to_equal(false)
+        expect(mutated_after(["val count = \\: other.len()", "count()"])).to_equal(false)

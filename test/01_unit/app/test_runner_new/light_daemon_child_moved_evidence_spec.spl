@@ -1,0 +1,51 @@
+"""Regression spec: single_prepare_direct_launch and test_runner_single must
+anchor `evidence_path` to `runner_cwd` before `chdir` into a subproject's
+`child_dir`, so `SIMPLE_TEST_RESULT_FILE` / `--test-result-file` resolves to the
+parent's work dir rather than relative to `child_dir`."""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, read_file_text}
+use app.test_runner_new.single_spec_exec.{single_prepare_direct_launch, single_remove_structured_result_evidence}
+
+val SUBPROJECT_SPEC: text = "examples/10_tooling/obsidian-search/test/unit/tag_manager_spec.spl"
+val ROOT_SPEC: text = "test/fixtures/concurrency/conc_a_spec.spl"
+
+describe "light daemon evidence_path anchoring across child_dir chdir":
+    it "anchors relative temp_dir evidence_path to runner_cwd when child_moved is true":
+        expect(file_exists(SUBPROJECT_SPEC)).to_equal(true)
+        val plan = single_prepare_direct_launch(
+            SUBPROJECT_SPEC,
+            60,
+            "bin/simple",
+            ".build/test_daemon_light/work",
+            1,
+            true
+        )
+        expect(plan.ready).to_equal(true)
+        expect(plan.child_dir).to_not_equal("")
+        expect(plan.child_dir).to_not_equal(plan.runner_cwd)
+        expect(plan.evidence_path.starts_with(plan.runner_cwd + "/.build/test_daemon_light/work/")).to_equal(true)
+        var bound_result_file = ""
+        for pair in plan.env_pairs:
+            if pair.0 == "SIMPLE_TEST_RESULT_FILE":
+                bound_result_file = pair.1
+        expect(bound_result_file).to_equal(plan.evidence_path)
+        single_remove_structured_result_evidence(plan.evidence_path)
+
+    it "anchors relative temp_dir evidence_path for root specs too":
+        val plan = single_prepare_direct_launch(
+            ROOT_SPEC,
+            60,
+            "bin/simple",
+            ".build/test_daemon_light/work",
+            2,
+            true
+        )
+        expect(plan.ready).to_equal(true)
+        expect(plan.child_dir).to_equal("")
+        expect(plan.evidence_path.starts_with(plan.runner_cwd + "/.build/test_daemon_light/work/")).to_equal(true)
+        single_remove_structured_result_evidence(plan.evidence_path)
+
+    it "anchors evidence_path in test_runner_single.spl via child_cwd_anchor_path":
+        val single_src = read_file_text("src/app/test_runner_new/test_runner_single.spl")
+        expect(single_src).to_contain("val evidence_path = child_cwd_anchor_path(")

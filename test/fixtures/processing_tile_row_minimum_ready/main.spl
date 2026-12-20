@@ -1,0 +1,147 @@
+"""Same authored row-minimum request and independent word oracle on CPU and strict devices."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_row_reduction_word_abi.{processing_tile_row_reduction_pack_words}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.gpu.tile.{ProcessingTileRowReductionIr, ProcessingTileRowReductionKind, ProcessingTileRowReductionResult, matrix_f16_bits, reduce_rows_ready}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32) -> ProcessingSosixResult:
+    assert(ticket.operation.generation == generation and ticket.operation.slot == 4u32)
+    for poll in 0..200000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(done):
+                assert(processing_tickets_match(ticket, done.ticket))
+                val result = ready.take_result(ticket).unwrap()
+                assert(processing_tickets_match(ticket, result.completion.ticket))
+                assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+                return result
+            case _: panic("unexpected row minimum observation")
+    panic("row minimum did not retire")
+
+fn check_receipt(result: ProcessingSosixResult, profile: ProcessingBackendProfile, rows: u64):
+    assert(result.completion.completion.transferred == rows * 12u64)
+    val expected_origin = if rows == 0u64: ProcessingBackendOrigin.NoWork
+        elif profile == ProcessingBackendProfile.CudaStrict: ProcessingBackendOrigin.Cuda
+        elif profile == ProcessingBackendProfile.VulkanStrict: ProcessingBackendOrigin.Vulkan
+        else: ProcessingBackendOrigin.Host
+    assert(result.origin == expected_origin)
+    val readback = if expected_origin == ProcessingBackendOrigin.Cuda or expected_origin == ProcessingBackendOrigin.Vulkan:
+        rows * 4u64
+    else:
+        0u64
+    assert(result.device_readback_bytes.unwrap() == readback)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity):
+            assert(expected_origin == ProcessingBackendOrigin.Cuda)
+            assert(identity > 0 and identity == cuda_device_identity(cuda_device_get(0)))
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            assert(expected_origin == ProcessingBackendOrigin.Vulkan)
+            val actual = unsafe(capabilities: [ffi]):
+                vulkan_sffi_selected_device_identity_v1(vulkan_get_device()).unwrap()
+            assert(identity.device_uuid == actual.device_uuid and identity.driver_uuid == actual.driver_uuid)
+        case ProcessingDeviceEvidence.NoDevice: assert(readback == 0u64)
+        case _: panic("unexpected row minimum device")
+
+fn check_minimum(output: ProcessingCpuOutput, expected_bits: [u32], expected_observations: [i64]):
+    match output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Minimum(rows)):
+            assert(rows.len() == expected_bits.len())
+            assert(rows.len() == expected_observations.len())
+            for index in 0..rows.len():
+                val row = rows[index]
+                val value = row.minimum
+                assert(row.observations == expected_observations[index])
+                if expected_bits[index] == 0xffffffffu32:
+                    assert(value.is_none())
+                else:
+                    assert(value.is_some())
+                    assert(f32_to_bits(value.unwrap()) == expected_bits[index])
+        case _: panic("missing typed row minimum")
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val args = get_args()
+    val expected = if args.contains("--expect-cuda-strict"): ProcessingBackendProfile.CudaStrict
+        elif args.contains("--expect-vulkan-strict"): ProcessingBackendProfile.VulkanStrict
+        elif args.contains("--expect-cuda-hybrid"): ProcessingBackendProfile.CudaHybrid
+        elif args.contains("--expect-vulkan-hybrid"): ProcessingBackendProfile.VulkanHybrid
+        else: ProcessingBackendProfile.CpuReference
+    assert(profile == expected)
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict or profile == ProcessingBackendProfile.VulkanHybrid
+    if vulkan: assert(vulkan_init())
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 99u32, generation: 1u32), 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val kind = ProcessingTileRowReductionKind.Minimum
+    val x = 0xffffffffu32
+    val source = matrix_f16_bits([0x8000u16, 0u16, 0x3c00u16,
+        0u16, 0x8000u16, 0x4000u16,
+        0x3c00u16, 0x7c01u16, 0xbc00u16,
+        0x7c00u16, 0xbc00u16, 0xc000u16], 4, 3)
+
+    val empty_tile = source.load_tile_cpu(0, 0, 0, 3, pad: 0u16).unwrap()
+    val empty = ProcessingTileRowReductionIr(tile: empty_tile, min_observations: 0, kind: kind)
+    val no_work = finish(ready, reduce_rows_ready(ready, empty).unwrap(), 1u32)
+    check_receipt(no_work, profile, 0u64)
+    check_minimum(no_work.output, [], [])
+
+    var loaded = source.load_tile_cpu(0, 0, 5, 4, pad: 0x7e55u16).unwrap()
+    val minimum = ProcessingTileRowReductionIr(tile: loaded, min_observations: 2, kind: kind)
+    val maximum = ProcessingTileRowReductionIr(tile: loaded, min_observations: 2,
+        kind: ProcessingTileRowReductionKind.Maximum)
+    val sum = ProcessingTileRowReductionIr(tile: loaded, min_observations: 2,
+        kind: ProcessingTileRowReductionKind.Sum)
+    val packet = processing_tile_row_reduction_pack_words(minimum).unwrap()
+    assert(packet.kind == kind and packet.push == [5u32, 4u32, 3u32, 2u32, 2u32, 6u32])
+    assert(processing_tile_row_reduction_pack_words(maximum).unwrap().push[4] == 0u32)
+    assert(processing_tile_row_reduction_pack_words(sum).unwrap().push[4] == 1u32)
+    val min_plan = ready.prepare(ProcessingCpuOperation.TileRowReduction(minimum)).unwrap()
+    val max_plan = ready.prepare(ProcessingCpuOperation.TileRowReduction(maximum)).unwrap()
+    val sum_plan = ready.prepare(ProcessingCpuOperation.TileRowReduction(sum)).unwrap()
+    loaded.values[0] = 0xfc00u16
+    val min_result = finish(ready, ready.submit(min_plan).unwrap(), 2u32)
+    check_receipt(min_result, profile, 5u64)
+    check_minimum(min_result.output, [0x80000000u32, 0u32, 0x7fc00000u32, 0xc0000000u32, x],
+        [3, 3, 3, 3, 0])
+
+    val max_result = finish(ready, ready.submit(max_plan).unwrap(), 3u32)
+    check_receipt(max_result, profile, 5u64)
+    match max_result.output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Maximum(rows)):
+            assert(rows.len() == 5 and f32_to_bits(rows[0].maximum.unwrap()) == 0x3f800000u32)
+        case _: panic("missing typed row maximum")
+    val sum_result = finish(ready, ready.submit(sum_plan).unwrap(), 4u32)
+    check_receipt(sum_result, profile, 5u64)
+    match sum_result.output:
+        case ProcessingCpuOutput.TileRowReduction(ProcessingTileRowReductionResult.Sum(rows)):
+            assert(rows.len() == 5 and f32_to_bits(rows[0].sum.unwrap()) == 0x3f800000u32)
+        case _: panic("missing typed row sum")
+
+    val threshold = ProcessingTileRowReductionIr(tile: minimum.tile, min_observations: 4, kind: kind)
+    val below = finish(ready, reduce_rows_ready(ready, threshold).unwrap(), 5u32)
+    check_receipt(below, profile, 5u64)
+    check_minimum(below.output, [x, x, x, x, x], [3, 3, 3, 3, 0])
+    val zero_width = source.load_tile_cpu(0, 0, 2, 0, pad: 0u16).unwrap()
+    val zero = ProcessingTileRowReductionIr(tile: zero_width, min_observations: 0, kind: kind)
+    val shaped = finish(ready, reduce_rows_ready(ready, zero).unwrap(), 6u32)
+    check_receipt(shaped, profile, 2u64)
+    check_minimum(shaped.output, [x, x], [0, 0])
+    assert(control.revoke() and owner.shutdown())
+    if vulkan: assert(vulkan_shutdown())
+    print("PASS Tile row minimum, maximum and sum prepared with exact receipts")
+    0

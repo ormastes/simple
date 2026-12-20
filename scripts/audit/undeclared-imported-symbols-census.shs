@@ -1,0 +1,487 @@
+#!/bin/sh
+# undeclared-imported-symbols-census.shs
+#
+# Reproducible static census & audit for P2 `undeclared_imported_symbols_census`:
+# finds braced `use <mod>.{sym, ...}` / `export use <mod>.{sym, ...}` imports
+# where `<sym>` is declared NOWHERE in owned Simple source/test files, and
+# classifies each entry as:
+#   - CONCEALED         (target module resolves to no owned file)
+#   - LIVE-AND-BROKEN   (target module resolves; imported symbol used in body)
+#   - DEAD-AND-HARMLESS (target module resolves; imported symbol unused in body)
+#
+# Usage:
+#   sh scripts/audit/undeclared-imported-symbols-census.shs --selftest
+#   sh scripts/audit/undeclared-imported-symbols-census.shs --summary [--root DIR]
+#   sh scripts/audit/undeclared-imported-symbols-census.shs --tsv [--root DIR]
+#   sh scripts/audit/undeclared-imported-symbols-census.shs --check [--root DIR] [--max-entries N]
+#
+# Verdict (last stdout line):
+#   PASS  — <files> file(s) scanned, <entries> undeclared import(s) ...   exit 0
+#   FAIL  — ...                                                          exit 1
+#   ERROR — nothing was checked (<reason>)                               exit 2
+
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+
+command -v python3 >/dev/null 2>&1 || {
+    echo "ERROR — nothing was checked (python3 not found)"
+    exit 2
+}
+
+exec python3 - "$REPO_ROOT" "$@" <<'PY'
+import os
+import re
+import sys
+import tempfile
+import shutil
+
+BUILTIN_SPELLING = {
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+    "f32", "f64", "bool", "char", "str", "text", "void", "unit",
+    "Any", "Self", "nil", "Nil", "Option", "Result", "Some", "None", "Ok", "Err",
+    "Dict", "Map", "HashMap", "List", "Set", "Vec", "Array",
+    "print", "eprint", "panic", "assert", "pass_dn", "pass_todo", "pass_do_nothing",
+}
+
+PRELUDE_MODULES = {"prelude", "std.prelude", "core.prelude"}
+
+LIB_FAMILIES = {
+    "common",
+    "nogc_sync_mut",
+    "nogc_async_mut",
+    "nogc_async_mut_noalloc",
+    "gc_async_mut",
+    "gc_sync_mut",
+}
+
+DECL_RE = re.compile(
+    r"^[ \t]*(?:(?:pub(?:\([^)]*\))?|export|extern|async|static|unsafe|pri|@[A-Za-z_]\w*(?:\([^)]*\))?)[ \t]+)*"
+    r"(?:fn|me|class|struct|enum|trait|mixin|actor|interface|type|alias|macro|val|var|let|const|global|object|bitfield|unit)[ \t]+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.MULTILINE,
+)
+
+ENUM_HEADER_RE = re.compile(
+    r"^([ \t]*)(?:(?:pub(?:\([^)]*\))?|export|pri)[ \t]+)*enum[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+ENUM_VARIANT_RE = re.compile(r"^([ \t]+)([A-Za-z_][A-Za-z0-9_]*)\b")
+ENUM_NON_VARIANT_KW = {
+    "fn", "me", "static", "pub", "val", "var", "let", "const", "pass", "pass_dn",
+    "pass_todo", "pass_do_nothing", "if", "elif", "else", "match", "case", "for",
+    "while", "loop", "return", "use", "export", "import", "type", "impl", "doc",
+}
+
+USE_LINE_RE = re.compile(r"^([ \t]*)(?:export[ \t]+)?use[ \t]+(.+)$")
+
+
+STRIP_RE = re.compile(
+    r'"""[\s\S]*?"""'
+    r"|'''[\s\S]*?'''"
+    r'|"(?:[^"\\\n]|\\.)*"'
+    r"|'(?:[^'\\\n]|\\.)*'"
+    r"|#[^\n]*",
+)
+
+
+def _strip_match(m):
+    s = m.group(0)
+    if "\n" in s:
+        return "\n" * s.count("\n")
+    return " "
+
+
+def strip_comments_and_strings(src: str) -> str:
+    """Replace string literals and comments while preserving line numbers."""
+    return STRIP_RE.sub(_strip_match, src)
+
+
+def is_excluded_rel(rel: str) -> bool:
+    parts = rel.split("/")
+    for p in parts:
+        if p in {"vendor", "target", "build", ".git"} or p.startswith(".spipe_matchers_"):
+            return True
+    if rel.startswith("src/compiler_rust/vendor/") or rel.startswith("src/runtime/vendor/"):
+        return True
+    if rel.startswith("test/cert/") and "/negative/" in rel:
+        return True
+    return False
+
+
+def collect_owned_spl_files(root: str):
+    files = []
+    scan_dirs = []
+    for top in ("src", "test"):
+        top_dir = os.path.join(root, top)
+        if os.path.isdir(top_dir):
+            scan_dirs.append((top, top_dir))
+    if not scan_dirs and os.path.isdir(root):
+        scan_dirs.append((os.path.basename(os.path.abspath(root)), root))
+    for top_label, top_dir in scan_dirs:
+        for dirpath, dirnames, filenames in os.walk(top_dir):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in {"vendor", "target", "build", ".git"} and not d.startswith(".spipe_matchers_")
+            )
+            for fname in sorted(filenames):
+                if not fname.endswith(".spl"):
+                    continue
+                full = os.path.join(dirpath, fname)
+                if top_label in ("src", "test") and os.path.isdir(os.path.join(root, top_label)):
+                    rel = os.path.relpath(full, root).replace(os.sep, "/")
+                else:
+                    rel = top_label + "/" + os.path.relpath(full, top_dir).replace(os.sep, "/")
+                if is_excluded_rel(rel):
+                    continue
+                files.append((rel, full))
+    return files
+
+
+def strip_layer_digits(parts):
+    out = []
+    for p in parts:
+        m = re.match(r"^\d+\.(.+)$", p)
+        out.append(m.group(1) if m else p)
+    return out
+
+
+def module_keys_for_rel(rel: str):
+    """Return canonical module keys resolving to `rel`."""
+    keys = set()
+    no_ext = rel[:-4] if rel.endswith(".spl") else rel
+    if no_ext.endswith("/__init__"):
+        base_variants = [no_ext[:-9], no_ext]
+    elif no_ext.endswith("/mod"):
+        base_variants = [no_ext[:-4], no_ext]
+    else:
+        base_variants = [no_ext]
+
+    for base in base_variants:
+        parts = base.split("/")
+        if parts[0] == "src" and len(parts) >= 2:
+            sub = parts[1:]
+            keys.add(".".join(sub))
+            keys.add(".".join(strip_layer_digits(sub)))
+            if sub[0] == "lib" and len(sub) >= 2:
+                rest = sub[1:]
+                keys.add("std." + ".".join(rest))
+                keys.add("lib." + ".".join(rest))
+                if rest[0] in LIB_FAMILIES and len(rest) >= 2:
+                    keys.add("std." + ".".join(rest[1:]))
+                    keys.add("lib." + ".".join(rest[1:]))
+                    if len(rest) == 2:
+                        keys.add(rest[1])
+        elif parts[0] == "test" and len(parts) >= 2:
+            keys.add(".".join(parts))
+            keys.add(".".join(parts[1:]))
+    return keys
+
+
+def collect_declarations(clean_text: str):
+    names = set(DECL_RE.findall(clean_text))
+    lines = clean_text.split("\n")
+    in_enum = False
+    enum_indent = -1
+    for line in lines:
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" \t"))
+        hm = ENUM_HEADER_RE.match(line)
+        if hm:
+            names.add(hm.group(2))
+            in_enum = True
+            enum_indent = len(hm.group(1))
+            continue
+        if in_enum:
+            if indent <= enum_indent:
+                in_enum = False
+            else:
+                vm = ENUM_VARIANT_RE.match(line)
+                if vm:
+                    vname = vm.group(2)
+                    if vname not in ENUM_NON_VARIANT_KW:
+                        names.add(vname)
+    return names
+
+
+def resolve_relative_module(mod_path: str, importer_rel: str, mod_keys: set) -> bool:
+    if mod_path in mod_keys:
+        return True
+    if not mod_path.startswith("."):
+        return False
+    dots = 0
+    while dots < len(mod_path) and mod_path[dots] == ".":
+        dots += 1
+    tail = mod_path[dots:]
+    imp_dir_parts = os.path.dirname(importer_rel).split("/")
+    up = dots - 1
+    if up > len(imp_dir_parts):
+        return False
+    base_parts = imp_dir_parts[: len(imp_dir_parts) - up] if up > 0 else imp_dir_parts
+    target_parts = [p for p in (base_parts + (tail.split(".") if tail else [])) if p]
+    if not target_parts:
+        return False
+    cand_rel_base = "/".join(target_parts)
+    for cand in module_keys_for_rel(cand_rel_base + ".spl") | module_keys_for_rel(cand_rel_base + "/__init__.spl"):
+        if cand in mod_keys:
+            return True
+    return False
+
+
+def parse_braced_uses(clean_text: str):
+    """Yield (line_num, is_export, module_path, [(orig_name, local_name)], used_lines_set)."""
+    lines = clean_text.split("\n")
+    used_lines = set()
+    results = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        m = USE_LINE_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        stmt_start_line = i + 1
+        is_export = lines[i].lstrip(" \t").startswith("export ")
+        body = m.group(2).strip()
+        used_lines.add(i)
+        if ".{" not in body:
+            i += 1
+            continue
+        while "}" not in body and i + 1 < n:
+            i += 1
+            used_lines.add(i)
+            body += " " + lines[i].strip()
+        brace_open = body.find(".{")
+        brace_close = body.find("}", brace_open + 2)
+        if brace_open <= 0 or brace_close < 0:
+            i += 1
+            continue
+        mod_path = body[:brace_open].strip()
+        inner = body[brace_open + 2:brace_close]
+        items = []
+        for raw_item in inner.split(","):
+            tok = raw_item.strip()
+            if not tok or tok == "*":
+                continue
+            as_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)[ \t]+as[ \t]+([A-Za-z_][A-Za-z0-9_]*)$", tok)
+            if as_m:
+                items.append((as_m.group(1), as_m.group(2)))
+            else:
+                id_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)$", tok)
+                if id_m:
+                    items.append((id_m.group(1), id_m.group(1)))
+        if items:
+            results.append((stmt_start_line, is_export, mod_path, items))
+        i += 1
+    return results, used_lines
+
+
+def canonical_dedupe_rel(rel: str) -> str:
+    """Collapse legacy twin test trees for deduped counts."""
+    if rel.startswith("test/unit/"):
+        return "test/01_unit/" + rel[len("test/unit/"):]
+    if rel.startswith("test/integration/"):
+        return "test/02_integration/" + rel[len("test/integration/"):]
+    if rel.startswith("test/system/"):
+        return "test/03_system/" + rel[len("test/system/"):]
+    if rel.startswith("test/feature/web_platform/"):
+        return "test/08_web_platform/" + rel[len("test/feature/web_platform/"):]
+    return rel
+
+
+def run_census(root: str):
+    files = collect_owned_spl_files(root)
+    if not files:
+        return None
+    mod_keys = set()
+    declared_names = set(BUILTIN_SPELLING)
+    parsed_files = []
+
+    for rel, full in files:
+        for k in module_keys_for_rel(rel):
+            mod_keys.add(k)
+        try:
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        clean = strip_comments_and_strings(raw)
+        declared_names.update(collect_declarations(clean))
+        uses, use_line_indices = parse_braced_uses(clean)
+        if uses:
+            for _lno, is_export, _mp, items in uses:
+                if is_export:
+                    for orig_name, local_name in items:
+                        if local_name != orig_name:
+                            declared_names.add(local_name)
+            parsed_files.append((rel, clean, uses, use_line_indices))
+
+    raw_rows = []
+    for rel, clean, uses, use_line_indices in parsed_files:
+        subtree = "src" if rel.startswith("src/") else "test"
+        body_lines = [ln for idx, ln in enumerate(clean.split("\n")) if idx not in use_line_indices]
+        body_text = "\n".join(body_lines)
+        for line_no, _is_export, mod_path, items in uses:
+            if mod_path in PRELUDE_MODULES:
+                continue
+            mod_ok = resolve_relative_module(mod_path, rel, mod_keys)
+            for orig_name, local_name in items:
+                if orig_name in declared_names:
+                    continue
+                if not mod_ok:
+                    bucket = "CONCEALED"
+                    refs = 0
+                else:
+                    refs = len(re.findall(r"\b" + re.escape(local_name) + r"\b", body_text))
+                    bucket = "LIVE-AND-BROKEN" if refs > 0 else "DEAD-AND-HARMLESS"
+                raw_rows.append((bucket, subtree, rel, line_no, mod_path, orig_name, local_name, refs))
+
+    dedup_seen = set()
+    dedup_rows = []
+    for row in raw_rows:
+        bucket, subtree, rel, line_no, mod_path, orig_name, local_name, refs = row
+        d_key = (bucket, subtree, canonical_dedupe_rel(rel), mod_path, orig_name)
+        if d_key not in dedup_seen:
+            dedup_seen.add(d_key)
+            dedup_rows.append(row)
+
+    return {
+        "files_scanned": len(files),
+        "raw_rows": raw_rows,
+        "dedup_rows": dedup_rows,
+    }
+
+
+def summarize_rows(rows):
+    counts = {
+        ("CONCEALED", "src"): 0, ("CONCEALED", "test"): 0,
+        ("LIVE-AND-BROKEN", "src"): 0, ("LIVE-AND-BROKEN", "test"): 0,
+        ("DEAD-AND-HARMLESS", "src"): 0, ("DEAD-AND-HARMLESS", "test"): 0,
+    }
+    files = set()
+    names = set()
+    for bucket, subtree, rel, _line, _mod, orig_name, _local, _refs in rows:
+        counts[(bucket, subtree)] += 1
+        files.add(rel)
+        names.add(orig_name)
+    return counts, len(files), len(names)
+
+
+def run_selftest():
+    tmp = tempfile.mkdtemp(prefix="undecl-census-selftest-")
+    try:
+        os.makedirs(os.path.join(tmp, "src/app/demo"), exist_ok=True)
+        os.makedirs(os.path.join(tmp, "src/compiler/35.semantics"), exist_ok=True)
+        os.makedirs(os.path.join(tmp, "test/01_unit"), exist_ok=True)
+        with open(os.path.join(tmp, "src/app/demo/provider.spl"), "w") as f:
+            f.write(
+                "pub fn declared_fn() -> i64:\n    1\n"
+                "pub extern fn rt_declared_extern() -> i64\n"
+                "pub struct DeclaredStruct:\n    v: i64\n"
+                "pub enum DeclaredEnum:\n    VariantOne\n"
+                "export use compiler.semantics.resolve.{resolved_helper, resolved_helper as aliased_export_helper}\n"
+            )
+        with open(os.path.join(tmp, "src/compiler/35.semantics/resolve.spl"), "w") as f:
+            f.write("pub fn resolved_helper() -> i64:\n    2\n")
+        with open(os.path.join(tmp, "src/app/demo/consumer.spl"), "w") as f:
+            f.write(
+                "# use missing.comment.{ignored_comment_sym}\n"
+                "use app.demo.provider.{declared_fn, rt_declared_extern, DeclaredStruct, DeclaredEnum, resolved_helper, aliased_export_helper, undecl_live, undecl_dead}\n"
+                "use app.demo.provider.*\n"
+                "use app.demo.provider\n"
+                "use missing.mod.{undecl_concealed}\n"
+                "use std.core.{Option, Result}\n"
+                "fn main() -> i64:\n"
+                "    val s = \"use missing.str.{ignored_str_sym}\"\n"
+                "    undecl_live() + declared_fn()\n"
+            )
+        res = run_census(tmp)
+        if res is None or res["files_scanned"] != 3:
+            print(f"FAIL — selftest expected 3 files scanned, got {res}")
+            return False
+        rows = res["dedup_rows"]
+        got = {(r[0], r[5]) for r in rows}
+        expected = {
+            ("CONCEALED", "undecl_concealed"),
+            ("LIVE-AND-BROKEN", "undecl_live"),
+            ("DEAD-AND-HARMLESS", "undecl_dead"),
+        }
+        if got != expected:
+            print(f"FAIL — selftest mismatch: expected {sorted(expected)}, got {sorted(got)}")
+            return False
+        return True
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main():
+    args = sys.argv[2:]
+    repo_root = sys.argv[1]
+    mode = "--summary"
+    scan_root = repo_root
+    max_entries = None
+    skip_selftest = False
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--selftest", "--summary", "--tsv", "--check"):
+            mode = a
+        elif a == "--no-selftest":
+            skip_selftest = True
+        elif a == "--root" and i + 1 < len(args):
+            scan_root = args[i + 1]
+            i += 1
+        elif a == "--max-entries" and i + 1 < len(args):
+            max_entries = int(args[i + 1])
+            i += 1
+        else:
+            print(f"ERROR — nothing was checked (unknown argument: {a})")
+            sys.exit(2)
+        i += 1
+
+    if mode == "--selftest":
+        if run_selftest():
+            print("PASS — undeclared-imported-symbols-census selftest verified (CONCEALED, LIVE-AND-BROKEN, DEAD-AND-HARMLESS, FP guards)")
+            sys.exit(0)
+        sys.exit(1)
+
+    if not skip_selftest and not run_selftest():
+        sys.exit(1)
+
+    res = run_census(scan_root)
+    if res is None or res["files_scanned"] == 0:
+        print(f"ERROR — nothing was checked (0 .spl files found under {scan_root})")
+        sys.exit(2)
+
+    if mode == "--tsv":
+        print("bucket\tsubtree\tfile\tline\tmodule\tsymbol\tlocal_name\trefs_in_file")
+        for row in sorted(res["dedup_rows"], key=lambda r: (r[0], r[1], r[2], r[3], r[5])):
+            print("\t".join(str(x) for x in row))
+        sys.exit(0)
+
+    dedup_counts, dedup_files, dedup_names = summarize_rows(res["dedup_rows"])
+    raw_counts, raw_files, raw_names = summarize_rows(res["raw_rows"])
+    total_dedup = len(res["dedup_rows"])
+    total_raw = len(res["raw_rows"])
+
+    print(f"files_scanned\t{res['files_scanned']}")
+    print(f"dedup_total\t{total_dedup}\tsrc={dedup_counts[('CONCEALED','src')]+dedup_counts[('LIVE-AND-BROKEN','src')]+dedup_counts[('DEAD-AND-HARMLESS','src')]}\ttest={dedup_counts[('CONCEALED','test')]+dedup_counts[('LIVE-AND-BROKEN','test')]+dedup_counts[('DEAD-AND-HARMLESS','test')]}\tdistinct_names={dedup_names}\timporter_files={dedup_files}")
+    for b in ("CONCEALED", "LIVE-AND-BROKEN", "DEAD-AND-HARMLESS"):
+        s_cnt = dedup_counts[(b, "src")]
+        t_cnt = dedup_counts[(b, "test")]
+        print(f"  {b}\tsrc={s_cnt}\ttest={t_cnt}\ttotal={s_cnt + t_cnt}")
+    print(f"raw_total\t{total_raw}\tdistinct_names={raw_names}\timporter_files={raw_files}")
+
+    if mode == "--check" and max_entries is not None and total_dedup > max_entries:
+        print(f"FAIL — {res['files_scanned']} file(s) scanned, {total_dedup} deduped undeclared import(s) > ceiling {max_entries}")
+        sys.exit(1)
+
+    print(f"PASS — {res['files_scanned']} file(s) scanned, {total_dedup} deduped ({total_raw} raw) undeclared import(s), {dedup_names} distinct name(s), {dedup_files} file(s)")
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
+PY

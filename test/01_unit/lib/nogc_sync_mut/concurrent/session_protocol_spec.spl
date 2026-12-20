@@ -1,0 +1,64 @@
+# @req REQ-STRONGER-TYPES-P5-SESSION
+use std.spec.*
+use std.nogc_sync_mut.concurrent.session.*
+
+describe "Session Protocol Endpoints":
+    it "advances a send -> recv -> end protocol pair cleanly over paired channels":
+        val pair: (SessionEndpoint<SendStep<text, RecvStep<i64, SessionEnd> > >, SessionEndpoint<RecvStep<text, SendStep<i64, SessionEnd> > >) = session_pair()
+        val c0 = pair.0
+        val s0 = pair.1
+
+        val c1_res = session_send(c0, "ping")
+        expect(c1_res.is_ok()).to_equal(true)
+        val c1 = c1_res.unwrap()
+        expect(c0.is_consumed()).to_equal(true)
+        expect(c1.is_consumed()).to_equal(false)
+
+        val s_step_res = session_recv(s0)
+        expect(s_step_res.is_ok()).to_equal(true)
+        val s_step = s_step_res.unwrap()
+        val req = s_step.0
+        val s1 = s_step.1
+        expect(req).to_equal("ping")
+        expect(s0.is_consumed()).to_equal(true)
+
+        val s2_res = session_send(s1, 42)
+        expect(s2_res.is_ok()).to_equal(true)
+        val s2 = s2_res.unwrap()
+        expect(s1.is_consumed()).to_equal(true)
+
+        val c_step_res = session_recv(c1)
+        expect(c_step_res.is_ok()).to_equal(true)
+        val c_step = c_step_res.unwrap()
+        val reply = c_step.0
+        val c2 = c_step.1
+        expect(reply).to_equal(42)
+
+        expect(session_close(c2).is_ok()).to_equal(true)
+        expect(session_close(s2).is_ok()).to_equal(true)
+
+    it "rejects reusing a consumed continuation handle with AlreadyConsumed":
+        val ep0: SessionEndpoint<SendStep<i64, SessionEnd> > = session_single()
+        val ep1_res = session_send(ep0, 7)
+        expect(ep1_res.is_ok()).to_equal(true)
+        val ep1 = ep1_res.unwrap()
+        expect(session_send(ep0, 8)).to_equal(Err(SessionError.AlreadyConsumed))
+        expect(session_close(ep1).is_ok()).to_equal(true)
+        expect(session_close(ep1)).to_equal(Err(SessionError.AlreadyConsumed))
+
+    it "keeps recv endpoint unconsumed on TryRecv Empty until peer sends or closes":
+        val pair: (SessionEndpoint<RecvStep<text, SessionEnd> >, SessionEndpoint<SendStep<text, SessionEnd> >) = session_pair()
+        val rx = pair.0
+        val tx = pair.1
+        expect(session_try_recv(rx)).to_equal(Err(SessionError.Empty))
+        expect(rx.is_consumed()).to_equal(false)
+        val tx_done_res = session_send(tx, "ready")
+        expect(tx_done_res.is_ok()).to_equal(true)
+        val tx_done = tx_done_res.unwrap()
+        expect(session_close(tx_done).is_ok()).to_equal(true)
+        val rx_step_res = session_try_recv(rx)
+        expect(rx_step_res.is_ok()).to_equal(true)
+        val rx_step = rx_step_res.unwrap()
+        expect(rx_step.0).to_equal("ready")
+        expect(rx.is_consumed()).to_equal(true)
+        expect(session_close(rx_step.1).is_ok()).to_equal(true)

@@ -1,0 +1,169 @@
+# @tag: unit, compiler, mir
+"""
+# MIR: a method call on a field of a tier-inner twin type binds the inner owner
+
+`99.loader/jit_instantiator.spl` (tier root) and
+`99.loader/loader/jit_instantiator.spl` (tier-inner twin) both declare
+`JitInstantiator`; the root's `exec_mapper` is a `JitExecMapper`, the inner
+twin's is a `SharedExecMapper`. A collapsed importer
+(`compiler.loader.module_loader`) using `use .jit_instantiator.*` binds the
+inner twin in HIR. Native P3b MIR still lowered `jit.exec_mapper.retain_owner`
+against the root's `JitExecMapper` (doc/08_tracking/bug/
+loader_relative_import_binds_toplevel_jit_instantiator_2026-12-05.md).
+These examples lower the importer with both twins as providers, in both
+provider orders.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.provider_metadata.*
+
+val twin_root_path = "src/compiler/99.loader/jit_instantiator.spl"
+val twin_inner_path = "src/compiler/99.loader/loader/jit_instantiator.spl"
+val twin_services_path = "src/compiler/99.loader/loader/module_loader_services.spl"
+val twin_importer_path = "src/compiler/99.loader/loader/module_loader.spl"
+
+val twin_root_src = "pub class JitExecMapper:\n    records: i64\n    fn record_count() -> i64:\n        self.records\n\npub class JitInstantiator:\n    exec_mapper: JitExecMapper\n    static fn new() -> JitInstantiator:\n        JitInstantiator(exec_mapper: JitExecMapper(records: 0))\n    fn count() -> i64:\n        self.exec_mapper.record_count()\n\npub fn make_root_jit() -> JitInstantiator:\n    JitInstantiator(exec_mapper: JitExecMapper(records: 3))\n"
+
+val twin_inner_src = "pub class SharedExecMapper:\n    owners: i64\n    fn retain_owner(path: text) -> i64:\n        self.owners + path.len()\n\npub struct JitInstantiator:\n    exec_mapper: SharedExecMapper\n    static fn new() -> JitInstantiator:\n        JitInstantiator(exec_mapper: SharedExecMapper(owners: 0))\n"
+
+val twin_services_src = "use .jit_instantiator.*\n\npub fn ensure_jit() -> JitInstantiator:\n    JitInstantiator(exec_mapper: SharedExecMapper(owners: 1))\n"
+
+val twin_importer_src = "use .jit_instantiator.*\nuse .module_loader_services.\{ensure_jit\}\n\nfn local_jit() -> JitInstantiator:\n    JitInstantiator(exec_mapper: SharedExecMapper(owners: 2))\n\nfn retain_local(path: text) -> i64:\n    val jit = local_jit()\n    jit.exec_mapper.retain_owner(path)\n\nfn retain_imported(path: text) -> i64:\n    val jit = ensure_jit()\n    jit.exec_mapper.retain_owner(path)\n"
+
+fn lower_twin_modules() -> TwinHir:
+    lower_twin_modules_with(twin_importer_src)
+
+struct TwinHir:
+    root: HirModule
+    inner: HirModule
+    services: HirModule
+    importer: HirModule
+    hir_errors: i64
+
+fn lower_twin_modules_with(importer_src: text) -> TwinHir:
+    val log = Logger(level: 0)
+    val paths = [twin_root_path, twin_inner_path, twin_services_path, twin_importer_path]
+    val texts = [twin_root_src, twin_inner_src, twin_services_src, importer_src]
+    var builder = ModuleSurfaceBuilder.new()
+    var index = 0
+    while index < paths.len():
+        val name = module_logical_name_from_path(paths[index])
+        val parsed = parse_full_frontend(texts[index], paths[index], name, log)
+        expect(builder.add_parsed(parsed,
+            SourceFile(path: paths[index], content: texts[index], module_name: name), index).is_ok()).to_equal(true)
+        index = index + 1
+    val registry = builder.finish().unwrap()
+    var hirs: [HirModule] = []
+    var errors = 0
+    index = 0
+    while index < paths.len():
+        val name = module_logical_name_from_path(paths[index])
+        var lowering = hirlowering_for_module(paths[index], registry)
+        val module = parse_full_frontend(texts[index], paths[index], name, log)
+        hirs.push(lowering.lower_module(module))
+        errors = errors + lowering.errors.len()
+        index = index + 1
+    TwinHir(root: hirs[0], inner: hirs[1], services: hirs[2], importer: hirs[3], hir_errors: errors)
+
+fn twin_mir_errors(providers: [HirModule], importer: HirModule) -> [text]:
+    bootstrap_fn_registries_reset_after_session_v1()
+    val target = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(importer.symbols, target)
+    lowering.use_explicit_semantic_policy()
+    lowering.begin_provider_session_v1(mir_provider_session_content_key_v1(providers))
+    var provider_map: Dict<text, HirModule> = {}
+    for provider in providers:
+        provider_map[provider.name] = provider
+    for provider in providers:
+        lowering.prescan_module_functions_v1(provider_map, provider.name, provider.name, provider.symbols)
+    val _mir = lowering.lower_module(importer, providers, false)
+    var out: [text] = []
+    for error in lowering.errors:
+        if error.fatal:
+            out.push(error.message)
+    out
+
+describe "MIR method owner on a field of a tier-inner twin type":
+    it "lowers the HIR of all four modules without errors":
+        val twins = lower_twin_modules()
+        expect(twins.hir_errors).to_equal(0)
+
+    it "binds retain_owner to the inner twin with the root twin listed first":
+        step("Root twin registers before the inner twin")
+        val twins = lower_twin_modules()
+        val errors = twin_mir_errors([twins.root, twins.inner, twins.services], twins.importer)
+        expect(errors.join("\n")).to_equal("")
+
+    it "binds retain_owner to the inner twin with the inner twin listed first":
+        step("Inner twin registers before the root twin")
+        val twins = lower_twin_modules()
+        val errors = twin_mir_errors([twins.inner, twins.root, twins.services], twins.importer)
+        expect(errors.join("\n")).to_equal("")
+
+    it "binds retain_owner when the services module registers first":
+        step("Callee module first, then root, then inner")
+        val twins = lower_twin_modules()
+        val errors = twin_mir_errors([twins.services, twins.root, twins.inner], twins.importer)
+        expect(errors.join("\n")).to_equal("")
+
+    it "reports the root-only method as unresolved on the inner twin's field (control)":
+        step("record_count exists only on the root twin's JitExecMapper")
+        val twins = lower_twin_modules()
+        val control_src = "use .jit_instantiator.*\n\nfn local_jit() -> JitInstantiator:\n    JitInstantiator(exec_mapper: SharedExecMapper(owners: 2))\n\nfn count_local() -> i64:\n    val jit = local_jit()\n    jit.exec_mapper.record_count()\n"
+        val errors = twin_mir_errors([twins.root, twins.inner, twins.services], lower_twin_modules_with(control_src).importer)
+        expect(errors.join("\n").contains("record_count")).to_equal(true)
+
+fn shared_mir_errors(order: [HirModule], importer_name: text) -> [text]:
+    """One MirLowering lowers every module in `order`, as the native driver's
+    per-worker loop does (driver_pipeline_lowering.spl direct_lowering)."""
+    bootstrap_fn_registries_reset_after_session_v1()
+    val target = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(order[0].symbols, target)
+    lowering.use_explicit_semantic_policy()
+    lowering.begin_provider_session_v1(mir_provider_session_content_key_v1(order))
+    var provider_map: Dict<text, HirModule> = {}
+    for provider in order:
+        provider_map[provider.name] = provider
+    for provider in order:
+        lowering.prescan_module_functions_v1(provider_map, provider.name, provider.name, provider.symbols)
+    var out: [text] = []
+    for module in order:
+        val before = lowering.errors.len()
+        lowering.symbols = module.symbols
+        val _mir = lowering.lower_module(module, order, false)
+        if module.name == importer_name:
+            var index = before
+            while index < lowering.errors.len():
+                if lowering.errors[index].fatal:
+                    out.push(lowering.errors[index].message)
+                index = index + 1
+    out
+
+describe "MIR method owner on a twin field when one lowering serves every module":
+    it "binds retain_owner to the inner twin after the root twin was lowered":
+        step("Root twin, inner twin, services, importer on one MirLowering")
+        val twins = lower_twin_modules()
+        val errors = shared_mir_errors([twins.root, twins.inner, twins.services, twins.importer], twins.importer.name)
+        expect(errors.join("\n")).to_equal("")
+
+    it "binds retain_owner to the inner twin when the inner twin is lowered first":
+        step("Inner twin, root twin, services, importer on one MirLowering")
+        val twins = lower_twin_modules()
+        val errors = shared_mir_errors([twins.inner, twins.root, twins.services, twins.importer], twins.importer.name)
+        expect(errors.join("\n")).to_equal("")
+
+    it "binds unmap-style calls in the services module after the root twin was lowered":
+        step("Root twin, services, importer; inner twin lowered last")
+        val twins = lower_twin_modules()
+        val errors = shared_mir_errors([twins.root, twins.services, twins.importer, twins.inner], twins.importer.name)
+        expect(errors.join("\n")).to_equal("")

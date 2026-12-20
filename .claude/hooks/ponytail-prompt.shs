@@ -1,0 +1,87 @@
+#!/bin/sh
+# UserPromptSubmit hook: track ponytail toggles deterministically.
+#
+# Reads the hook JSON on stdin, looks at the prompt text only, and writes
+# .simple/ponytail.level when it sees:
+#   /ponytail lite|full|ultra|off      -> that level
+#   /ponytail (bare)                   -> full
+#   "stop ponytail" / "normal mode"    -> off
+# Prints a one-line notice on change (added to context). Anything else: silent.
+#
+# --selftest: feed fixture prompts, print Results: <passed> passed, <failed> failed
+#
+# ponytail: grep on the raw JSON instead of a JSON parser — the prompt field is
+# the only string these phrases can plausibly appear in; parse properly if it misfires.
+
+# Fork-free (builtins only): on a loaded Windows/Git Bash host each process
+# spawn measured ~4-8 s and the old sed|grep|tr|awk pipeline spawned ~10,
+# blowing the 5 s hook timeout on EVERY prompt. Never add external commands
+# to the no-toggle path.
+ROOT="${CLAUDE_PROJECT_DIR:-${0%/*}/../..}"
+LEVEL_FILE="${PONYTAIL_LEVEL_FILE:-$ROOT/.simple/ponytail.level}"
+
+apply() {  # reads prompt json from stdin
+    input=""
+    while IFS= read -r l || [ -n "$l" ]; do input="$input$l "; done
+    case "$input" in *[Pp][Oo][Nn][Yy][Tt][Aa][Ii][Ll]*|*[Nn][Oo][Rr][Mm][Aa][Ll]\ [Mm][Oo][Dd][Ee]*) ;; *) return 0 ;; esac
+    new=""
+    # Deactivation phrases must be the WHOLE prompt (trailing punctuation
+    # ignored), as the original plugin does (ponytail-config.js:40-43) — a
+    # substring match would switch the mode off on "don't stop ponytail".
+    prompt=""
+    case "$input" in *'"prompt"'*)
+        prompt="${input#*\"prompt\"}"; prompt="${prompt#*\"}"; prompt="${prompt%%\"*}" ;;
+    esac
+    while :; do case "$prompt" in [[:space:]]*) prompt="${prompt#?}" ;; *) break ;; esac; done
+    while :; do case "$prompt" in *[[:space:]!.?]) prompt="${prompt%?}" ;; *) break ;; esac; done
+    # ponytail: glob, not ERE — one whitespace char between /ponytail and the
+    # level; "/ponytail  lite" (two spaces) falls through to bare -> full.
+    case "$prompt" in
+        [Ss][Tt][Oo][Pp]\ [Pp][Oo][Nn][Yy][Tt][Aa][Ii][Ll]|[Nn][Oo][Rr][Mm][Aa][Ll]\ [Mm][Oo][Dd][Ee]) new=off ;;
+    esac
+    if [ -z "$new" ]; then
+        case "$input" in
+            */[Pp][Oo][Nn][Yy][Tt][Aa][Ii][Ll][[:space:]][Oo][Ff][Ff]*) new=off ;;
+            */ponytail[[:space:]]lite*) new=lite ;;
+            */ponytail[[:space:]]full*) new=full ;;
+            */ponytail[[:space:]]ultra*) new=ultra ;;
+            */ponytail|*/ponytail[!-a-z]*) new=full ;;
+        esac
+    fi
+    [ -z "$new" ] && return 0
+    [ -d "${LEVEL_FILE%/*}" ] || mkdir -p "${LEVEL_FILE%/*}"
+    printf '%s\n' "$new" > "$LEVEL_FILE"
+    if [ "$new" = off ]; then
+        echo "PONYTAIL MODE OFF"
+    else
+        echo "PONYTAIL MODE CHANGED — level: $new"
+    fi
+}
+
+selftest() {
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/ponytail-prompt.XXXXXX")
+    pass=0; fail=0
+    check() {  # name prompt expected_level_file_content
+        printf '{"prompt":"%s"}' "$2" | PONYTAIL_LEVEL_FILE="$tmp/level" sh "$0" >/dev/null
+        got=$(cat "$tmp/level" 2>/dev/null || echo "")
+        if [ "$got" = "$3" ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL $1: got '$got' want '$3'"; fi
+    }
+    check lite      "/ponytail lite please"      lite
+    check ultra     "/ponytail ultra"            ultra
+    check bare      "/ponytail"                  full
+    check stop      "Stop ponytail!"             off
+    check normal    "normal mode"                off
+    check noop      "unrelated prompt"           off
+    check help-noop "/ponytail-help"             off
+    printf 'ultra\n' > "$tmp/level"
+    check embedded  "do not stop ponytail yet"   ultra
+    check embedded2 "back to normal mode later"  ultra
+    rm -rf "$tmp"
+    echo "Results: $pass passed, $fail failed"
+    [ "$fail" -eq 0 ]
+}
+
+case "${1:-}" in
+    --selftest) selftest ;;
+    *) apply ;;
+esac

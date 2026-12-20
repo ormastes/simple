@@ -1,0 +1,96 @@
+"""
+# MCP Context Tools — bounded-run capture prevention
+
+**Requirements:** N/A
+
+## Overview
+
+Prevention spec for bug 2026-11-15_ctx_capture_truncation_windows_bounded_run_timeout.
+The reproducer (`ctx_capture_truncation_spec.spl`) used a producer shaped
+`yes ... | head -c N`. Under Git Bash on Windows `yes` never receives SIGPIPE
+when `head` exits, so the bounded run hit its wall timeout and the truncation
+marker was lost. This spec guards the CLASS of defect rather than the one
+command: any producer that exceeds the capture cap must finish inside its wall
+budget and be reported as capped, and no ctx spec may reintroduce the
+SIGPIPE-dependent `yes | head` producer.
+
+## Behavior
+
+- An over-cap producer that terminates on its own completes within budget and
+  is marked `Capped`, with the cap marker and one counted truncation.
+- A producer under the cap is `Whole`, never timed out, and not counted.
+- Over-cap capture through the batch handler keeps the visible marker.
+- The ctx specs contain no `yes | head` producer.
+"""
+
+# @feature mcp_ctx_tools
+# tag: unit
+
+use std.spec
+use std.io_runtime.{env_set, env_get, dir_create, dir_remove_all, file_read, time_now_unix_micros}
+use app.mcp.main_lazy_ctx_tools.{handle_simple_ctx_batch_execute, ctx_stats_text, ctx_run_bounded}
+use app.mcp.main_lazy_ctx_tools.{CtxTimeoutMs, CtxCaptureCut, CtxWallBudget}
+use app.mcp.ctx_retention.{CtxByteCount}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
+fn _fresh_store() -> text:
+    var base = env_get("SIMPLE_TEST_TMP") ?? ""
+    if base == "":
+        base = "build/tmp"
+    val dir = base + "/simple_ctx_bounded_prev_spec_" + str(time_now_unix_micros())
+    dir_remove_all(dir)
+    dir_create(dir, true)
+    env_set("SIMPLE_CTX_DIR", dir)
+    env_set("SIMPLE_CTX_CAPTURE_MAX_BYTES", "")
+    dir
+
+fn _truncations() -> i64:
+    for line in ctx_stats_text().split("\n"):
+        if line.starts_with("capture_truncations: "):
+            return line.substring(21).to_int() ?? -1
+    -1
+
+# Self-terminating over-cap producer: no reader exit is needed to stop it.
+val OVER_CAP_CMD = "head -c 20000 /dev/zero | tr -c a a"
+
+describe "bounded-run capture prevention":
+    it "finishes an over-cap producer inside the wall budget and marks it capped":
+        _fresh_store()
+        val (sh_path, sh_args) = resolve_shell_argv(OVER_CAP_CMD)
+        val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 15000), CtxByteCount(bytes: 512))
+        assert_true(res.timed_out == CtxWallBudget.WithinBudget)
+        assert_true(res.truncated == CtxCaptureCut.Capped)
+        assert_true(res.stdout.contains("truncated"))
+        assert_equal(_truncations(), 1)
+
+    it "reports an under-cap producer as whole and not timed out":
+        _fresh_store()
+        val (sh_path, sh_args) = resolve_shell_argv("head -c 100 /dev/zero | tr -c a a")
+        val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 15000), CtxByteCount(bytes: 4096))
+        assert_true(res.timed_out == CtxWallBudget.WithinBudget)
+        assert_true(res.truncated == CtxCaptureCut.Whole)
+        assert_false(res.stdout.contains("truncated"))
+        assert_equal(_truncations(), 0)
+
+    it "keeps the batch truncation marker for an over-cap producer":
+        _fresh_store()
+        val body = "{\"commands\":[\"" + OVER_CAP_CMD + "\"],\"queries\":[],\"source\":\"prev:cap\",\"capture_bytes\":1024}"
+        val r = handle_simple_ctx_batch_execute("1", body)
+        assert_contains(r, "[0] exit 0")
+        assert_contains(r, "[capture truncated at 1024 bytes]")
+        assert_false(r.contains("timed out"))
+        assert_equal(_truncations(), 1)
+
+    it "keeps the SIGPIPE-dependent yes-into-head producer out of the ctx specs":
+        # Built by concatenation so this file does not contain the pattern.
+        val bad = "ye" + "s abcdefgh | head"
+        val bad2 = "ye" + "s zzzzzzzz | head"
+        val files = [
+            "test/01_unit/app/mcp/ctx_capture_truncation_spec.spl",
+            "test/01_unit/app/mcp/ctx_capture_bounded_run_prevention_spec.spl"
+        ]
+        for f in files:
+            val src = file_read(f)
+            assert_true(src.len() > 0)
+            assert_false(src.contains(bad))
+            assert_false(src.contains(bad2))

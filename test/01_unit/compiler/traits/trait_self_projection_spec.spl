@@ -1,0 +1,52 @@
+# @req REQ-GENERIC-BOUND-TRANSPORT
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirTypeKind}
+
+describe "Trait method associated type projections":
+    it "lowers an optional declared member against the enclosing trait":
+        val source = "trait Feed:\n    type Entry\n    fn next(self) -> Option<Self.Entry>\n"
+        val parsed = parse_and_build_module_scoped(source, "feed.spl", false)
+        expect(parser_has_errors()).to_equal(false)
+        var lowering = HirLowering.with_filename("feed.spl")
+        val module = lowering.lower_module(parsed)
+        expect(lowering.errors.len()).to_equal(0)
+        var found = false
+        for owner in module.traits.values():
+            if owner.name == "Feed":
+                found = true
+                match owner.methods[0].return_type.kind:
+                    case HirTypeKind.Optional(inner):
+                        match inner.kind:
+                            case HirTypeKind.Projection(base, member):
+                                expect(member).to_equal("Entry")
+                                match base.kind:
+                                    case HirTypeKind.Named(id, _): expect(id).to_equal(owner.symbol)
+                                    case _: fail("missing trait receiver")
+                            case _: fail("missing associated projection")
+                    case _: fail("missing optional")
+        expect(found).to_equal(true)
+
+    it "rejects a different member and does not leak declarations between traits":
+        val source = "trait First:\n    type Entry\n    fn next(self) -> Self.Entry\ntrait Other:\n    type Output\n    fn next(self) -> Self.Entry\n"
+        val parsed = parse_and_build_module_scoped(source, "other.spl", false)
+        expect(parser_has_errors()).to_equal(false)
+        var lowering = HirLowering.with_filename("other.spl")
+        val module = lowering.lower_module(parsed)
+        expect(lowering.errors.len()).to_be_greater_than(0)
+        expect(lowering.errors[0].message).to_contain("Self.Entry")
+
+    it "lowers the iterator projection fixture and its concrete implementation":
+        val path = "test/01_unit/compiler/traits/fixtures/iterator_assoc_item_projection.spl"
+        val parsed = parse_and_build_module_scoped(file_read(path), path, false)
+        expect(parser_has_errors()).to_equal(false)
+        var lowering = HirLowering.with_filename(path)
+        val module = lowering.lower_module(parsed)
+        for problem in lowering.errors:
+            print problem.message
+        expect(lowering.errors.len()).to_equal(0)
+        expect(module.impls.len()).to_be_greater_than(0)

@@ -1,0 +1,88 @@
+#!/bin/sh
+# Unit tests for scripts/audit/compiler-sync-io-audit.shs and
+# scripts/audit/compiler_sync_io_baseline.sdn.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+AUDIT="$ROOT/scripts/audit/compiler-sync-io-audit.shs"
+BASELINE="$ROOT/scripts/audit/compiler_sync_io_baseline.sdn"
+TMP=$(mktemp -d /tmp/simple-compiler-sync-io-audit-test.XXXXXX)
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+
+fail() {
+    echo "compiler_sync_io_audit_test: FAIL: $*" >&2
+    exit 1
+}
+
+# 1. POSIX shell syntax
+sh -n "$AUDIT" || fail "syntax error in $AUDIT"
+
+# 2. Built-in selftest
+out=$(sh "$AUDIT" --selftest) || fail "--selftest exited non-zero"
+printf '%s\n' "$out" | grep -q '^PASS — ' || fail "--selftest missing PASS verdict: $out"
+
+# 3. Live repo check against frozen SDN baseline
+[ -f "$BASELINE" ] || fail "missing baseline $BASELINE"
+out=$(sh "$AUDIT" --check) || fail "--check failed on repo: $out"
+printf '%s\n' "$out" | grep -q '^PASS — 5 pure async/Carbon core(s) clean, 12 compiler/interpreter/CLI layer(s) within sync-IO ratchet' \
+    || fail "unexpected --check verdict: $out"
+
+# 4. SDN schema check
+sdn=$(sh "$AUDIT" --sdn) || fail "--sdn failed"
+printf '%s\n' "$sdn" | grep -q '^schema: simple-compiler-sync-io-audit-v1$' || fail "missing SDN schema header"
+printf '%s\n' "$sdn" | grep -q '95\.interp, src/compiler/95.interp,' || fail "missing 95.interp row"
+printf '%s\n' "$sdn" | grep -q '80\.driver, src/compiler/80.driver,' || fail "missing 80.driver row"
+
+# 5. Isolated fixture tests: pure-async core violation, thread regression, and shrink-only pass
+mkdir -p "$TMP/src/lib/common/task_runner" \
+         "$TMP/src/compiler/80.driver/driver_build" \
+         "$TMP/src/compiler/95.interp" \
+         "$TMP/src/lib/nogc_async_mut/fiber"
+cat <<'EOF' > "$TMP/src/lib/common/task_runner/fiber_scheduler.spl"
+use std.nogc_async_mut.fiber.work_queue.{WorkQueueV1}
+EOF
+cat <<'EOF' > "$TMP/src/compiler/80.driver/driver_build/parse_fiber_claim_window_v1.spl"
+# pure LPT claim window
+EOF
+cat <<'EOF' > "$TMP/src/compiler/80.driver/driver_build/file_fiber_tldr_bridge_v1.spl"
+use std.nogc_async_mut.async_ring.simple_ring.{RingV1}
+EOF
+cat <<'EOF' > "$TMP/src/lib/nogc_async_mut/fiber/io_reactor.spl"
+use std.nogc_async_mut.io_runtime.{platform_name}
+EOF
+cat <<'EOF' > "$TMP/src/lib/nogc_async_mut/fiber/work_queue.spl"
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+EOF
+cat <<'EOF' > "$TMP/src/compiler/80.driver/sample.spl"
+use std.nogc_sync_mut.io.file_ops.{file_read}
+EOF
+cat <<'EOF' > "$TMP/src/compiler/95.interp/sample.spl"
+use std.nogc_sync_mut.io.process_ops.{process_run}
+EOF
+
+COMPILER_SYNC_IO_AUDIT_ROOT="$TMP" COMPILER_SYNC_IO_BASELINE="$TMP/base.sdn" \
+    sh "$AUDIT" --update-baseline >/dev/null || fail "fixture --update-baseline failed"
+
+# 5a. Pure Carbon core blocking process_ops import must fail
+printf 'use std.nogc_sync_mut.io.process_ops.{process_run}\n' >> "$TMP/src/compiler/80.driver/driver_build/parse_fiber_claim_window_v1.spl"
+if COMPILER_SYNC_IO_AUDIT_ROOT="$TMP" COMPILER_SYNC_IO_BASELINE="$TMP/base.sdn" \
+    sh "$AUDIT" --check >/dev/null 2>&1; then
+    fail "expected FAIL when pure async core imports nogc_sync_mut.io.process_ops"
+fi
+printf '# pure LPT claim window\n' > "$TMP/src/compiler/80.driver/driver_build/parse_fiber_claim_window_v1.spl"
+
+# 5b. Adding nogc_sync_mut.concurrent.thread to 80.driver must fail
+printf 'use std.nogc_sync_mut.concurrent.thread.{thread_spawn}\n' >> "$TMP/src/compiler/80.driver/sample.spl"
+if COMPILER_SYNC_IO_AUDIT_ROOT="$TMP" COMPILER_SYNC_IO_BASELINE="$TMP/base.sdn" \
+    sh "$AUDIT" --check >/dev/null 2>&1; then
+    fail "expected FAIL when 80.driver adds nogc_sync_mut.concurrent.thread"
+fi
+printf 'use std.nogc_sync_mut.io.file_ops.{file_read}\n' > "$TMP/src/compiler/80.driver/sample.spl"
+
+# 5c. Removing sync import from 95.interp must PASS and report improvement
+printf '# async-clean interpreter file\n' > "$TMP/src/compiler/95.interp/sample.spl"
+imp=$(COMPILER_SYNC_IO_AUDIT_ROOT="$TMP" COMPILER_SYNC_IO_BASELINE="$TMP/base.sdn" \
+    sh "$AUDIT" --check) || fail "expected PASS when 95.interp shrinks sync imports"
+printf '%s\n' "$imp" | grep -q 'INFO layer 95.interp improved:' || fail "missing improved message: $imp"
+
+echo "PASS — compiler_sync_io_audit_test"

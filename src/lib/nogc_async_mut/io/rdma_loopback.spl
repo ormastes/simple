@@ -1,0 +1,158 @@
+"""
+# Pure-Simple RDMA Loopback Provider
+
+Hardware-free half of the RDMA transport (provider selection and `RdmaError`
+live in rdma.spl). `RdmaLoopback` is an in-process send/recv/RDMA-write model with bounds, access
+and handle checks. It never reports `is_hardware() == true`.
+
+Hardware behavior (real HCA memory registration, QP state transitions, wire
+latency) is not modelled here; see the rdma-hw TODO markers in rdma.spl.
+"""
+
+use std.io.rdma.{RdmaCompletion, RdmaError}
+
+val RDMA_ACCESS_LOCAL_WRITE: i64 = 1
+val RDMA_ACCESS_REMOTE_WRITE: i64 = 2
+
+struct RdmaSge:
+    """One scatter-gather element: a slice of a registered region."""
+    mr: i64
+    offset: i64
+    len: i64
+
+class RdmaLoopback:
+    bufs: [[u8]]
+    access: [i64]
+    live: [bool]
+    rx_wr: [i64]
+    rx_mr: [i64]
+    rx_off: [i64]
+    rx_len: [i64]
+    done: [RdmaCompletion]
+
+    static fn create() -> RdmaLoopback:
+        RdmaLoopback(bufs: [], access: [], live: [], rx_wr: [], rx_mr: [], rx_off: [], rx_len: [], done: [])
+
+    fn is_hardware() -> bool:
+        false
+
+    fn mr_ok(mr: i64) -> bool:
+        mr >= 1 and mr <= self.live.len() and self.live[mr - 1]
+
+    fn range_ok(mr: i64, off: i64, len: i64) -> bool:
+        off >= 0 and len >= 0 and off <= self.bufs[mr - 1].len() and len <= self.bufs[mr - 1].len() - off
+
+    fn check(mr: i64, off: i64, len: i64) -> Result<bool, RdmaError>:
+        if not self.mr_ok(mr):
+            return Err(RdmaError.InvalidHandle)
+        if not self.range_ok(mr, off, len):
+            return Err(RdmaError.OutOfBounds)
+        Ok(true)
+
+    me reg_mr(len: i64, access: i64) -> Result<i64, RdmaError>:
+        if len <= 0:
+            return Err(RdmaError.InvalidArgument)
+        var zero: [u8] = []
+        var i: i64 = 0
+        while i < len:
+            zero.push(0u8)
+            i = i + 1
+        self.bufs.push(zero)
+        self.access.push(access)
+        self.live.push(true)
+        Ok(self.live.len())
+
+    me dereg_mr(mr: i64) -> Result<bool, RdmaError>:
+        if not self.mr_ok(mr):
+            return Err(RdmaError.InvalidHandle)
+        self.live[mr - 1] = false
+        Ok(true)
+
+    me write_mr(mr: i64, off: i64, data: [u8]) -> Result<bool, RdmaError>:
+        val c = self.check(mr, off, data.len())
+        if c.is_err():
+            return c
+        var buf = self.bufs[mr - 1]
+        var i: i64 = 0
+        while i < data.len():
+            buf[off + i] = data[i]
+            i = i + 1
+        self.bufs[mr - 1] = buf
+        Ok(true)
+
+    fn read_mr(mr: i64, off: i64, len: i64) -> Result<[u8], RdmaError>:
+        val c = self.check(mr, off, len)
+        if c.is_err():
+            return Err(c.unwrap_err())
+        var out: [u8] = []
+        var i: i64 = 0
+        while i < len:
+            out.push(self.bufs[mr - 1][off + i])
+            i = i + 1
+        Ok(out)
+
+    me post_recv(wr_id: i64, mr: i64, off: i64, len: i64) -> Result<bool, RdmaError>:
+        val c = self.check(mr, off, len)
+        if c.is_err():
+            return c
+        self.rx_wr.push(wr_id)
+        self.rx_mr.push(mr)
+        self.rx_off.push(off)
+        self.rx_len.push(len)
+        Ok(true)
+
+    me deliver(wr_id: i64, data: [u8]) -> Result<bool, RdmaError>:
+        if self.rx_wr.len() == 0:
+            return Err(RdmaError.NoReceivePosted)
+        val rmr = self.rx_mr[0]
+        val roff = self.rx_off[0]
+        val rlen = self.rx_len[0]
+        val rwr = self.rx_wr[0]
+        if data.len() > rlen or not self.mr_ok(rmr):
+            return Err(RdmaError.OutOfBounds)
+        self.rx_wr = self.rx_wr[1:]
+        self.rx_mr = self.rx_mr[1:]
+        self.rx_off = self.rx_off[1:]
+        self.rx_len = self.rx_len[1:]
+        self.write_mr(rmr, roff, data).unwrap()
+        self.done.push(RdmaCompletion(cq_id: 2u64, wr_id: rwr.to_u64(), byte_len: data.len().to_u64(), ok: true))
+        self.done.push(RdmaCompletion(cq_id: 1u64, wr_id: wr_id.to_u64(), byte_len: data.len().to_u64(), ok: true))
+        Ok(true)
+
+    me post_send(wr_id: i64, mr: i64, off: i64, len: i64) -> Result<bool, RdmaError>:
+        val c = self.check(mr, off, len)
+        if c.is_err():
+            return c
+        self.deliver(wr_id, self.read_mr(mr, off, len).unwrap())
+
+    me post_send_sg(wr_id: i64, sges: [RdmaSge]) -> Result<bool, RdmaError>:
+        var gathered: [u8] = []
+        for s in sges:
+            val part = self.read_mr(s.mr, s.offset, s.len)
+            if part.is_err():
+                return Err(part.unwrap_err())
+            for b in part.unwrap():
+                gathered.push(b)
+        self.deliver(wr_id, gathered)
+
+    me post_write(wr_id: i64, mr: i64, off: i64, len: i64, remote_mr: i64, remote_off: i64) -> Result<bool, RdmaError>:
+        val c = self.check(mr, off, len)
+        if c.is_err():
+            return c
+        val rc = self.check(remote_mr, remote_off, len)
+        if rc.is_err():
+            return rc
+        if (self.access[remote_mr - 1] & RDMA_ACCESS_REMOTE_WRITE) == 0:
+            return Err(RdmaError.AccessDenied)
+        self.write_mr(remote_mr, remote_off, self.read_mr(mr, off, len).unwrap()).unwrap()
+        self.done.push(RdmaCompletion(cq_id: 1u64, wr_id: wr_id.to_u64(), byte_len: len.to_u64(), ok: true))
+        Ok(true)
+
+    me poll(max_entries: i64) -> [RdmaCompletion]:
+        var out: [RdmaCompletion] = []
+        var n: i64 = 0
+        while n < max_entries and n < self.done.len():
+            out.push(self.done[n])
+            n = n + 1
+        self.done = self.done[n:]
+        out

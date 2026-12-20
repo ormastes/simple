@@ -1,0 +1,472 @@
+#![allow(primitive_api)] # Script compile config fields and predicates mirror explicit CLI/SDN booleans and run thresholds
+#![allow(bare_primitive_internal)] # reason: byte-index, state flags, and accumulator scalars inside pure config parser and hex key formatter
+# Background script compilation & packed library cache configuration policy.
+#
+# Pure value logic (no OS, IO, or env imports) shared between runtime cache
+# loaders and compiler/script-host drivers.
+# Design: doc/05_design/compiler/script_background_dynlib_smf_cache.md
+
+use std.common.hash.runtime_text.{runtime_text_hash_v1}
+
+pub enum ScriptArtifactFormat:
+    Auto
+    Smf
+    Dynlib
+
+pub enum ScriptCompileTargetKind:
+    TrustedLibrary
+    TrustedLeafScript
+    HostileWebPage
+
+@allow(primitive_api) # reason: explicit configuration flags and thresholds from SDN/env/CLI
+pub struct ScriptCompileConfig:
+    artifact_format: ScriptArtifactFormat
+    pack_libraries: bool
+    background: bool
+    cache_dir: text
+    leaf_script_bg_min_runs: i64
+    max_bg_workers: i64
+    web_hostile_format: text
+    source: text
+
+pub fn script_compile_config_default() -> ScriptCompileConfig:
+    """Return the default fail-closed script compile & cache configuration."""
+    ScriptCompileConfig(
+        artifact_format: ScriptArtifactFormat.Auto,
+        pack_libraries: true,
+        background: true,
+        cache_dir: ".build/script_cache",
+        leaf_script_bg_min_runs: 2,
+        max_bg_workers: 2,
+        web_hostile_format: "jir_smf",
+        source: "default"
+    )
+
+@allow(bare_primitive_internal) # reason: byte-index scalar loop over ASCII uppercase bytes
+fn _ascii_lower(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b >= 65 and b <= 90:
+            val delta = b - 65
+            parts.push("abcdefghijklmnopqrstuvwxyz".substring(delta, delta + 1))
+        else:
+            parts.push(s.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+fn _parse_artifact_format(raw: text) -> Result<ScriptArtifactFormat, text>:
+    val norm = _ascii_lower(raw.trim())
+    if norm == "auto":
+        return Ok(ScriptArtifactFormat.Auto)
+    if norm == "smf":
+        return Ok(ScriptArtifactFormat.Smf)
+    if norm == "dynlib":
+        return Ok(ScriptArtifactFormat.Dynlib)
+    Err("invalid script artifact_format '{raw}'; expected auto, smf, or dynlib")
+
+fn _parse_sdn_bool(field: text, raw: text) -> Result<bool, text>:
+    val norm = raw.trim()
+    if norm == "true":
+        return Ok(true)
+    if norm == "false":
+        return Ok(false)
+    Err("invalid boolean for {field}: '{raw}'; expected true or false")
+
+fn _parse_env_bool(field: text, raw: text) -> Result<bool, text>:
+    val norm = _ascii_lower(raw.trim())
+    if norm == "true" or norm == "1":
+        return Ok(true)
+    if norm == "false" or norm == "0":
+        return Ok(false)
+    Err("invalid boolean override for {field}: '{raw}'; expected true, false, 1, or 0")
+
+@allow(bare_primitive_internal) # reason: decimal accumulator and byte-index cursor inside strict integer parser
+fn _parse_positive_i64(field: text, raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n == 0:
+        return Err("invalid integer for {field}: empty value")
+    var acc: i64 = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return Err("invalid positive integer for {field}: '{raw}'")
+        if acc > 900000000000000000:
+            return Err("integer overflow for {field}: '{raw}'")
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    if acc < 1:
+        return Err("{field} must be >= 1, got {acc}")
+    Ok(acc)
+
+@allow(bare_primitive_internal) # reason: byte-index cursor inside single-byte search helper
+fn _find_byte(s: text, target: i64) -> i64:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        if s.byte_at(i) == target:
+            return i
+        i = i + 1
+    return -1
+
+@allow(bare_primitive_internal) # reason: byte-index cursor for leading whitespace measurement
+fn _leading_spaces(line: text) -> i64:
+    val n = line.byte_len()
+    var i = 0
+    while i < n:
+        val b = line.byte_at(i)
+        if b != 32 and b != 9:
+            return i
+        i = i + 1
+    return n
+
+@allow(bare_primitive_internal) # reason: quote-state flags and byte-index cursor inside comment stripper
+fn _strip_unquoted_comment(raw: text) -> Result<text, text>:
+    val n = raw.byte_len()
+    var in_double = false
+    var in_single = false
+    var escaped = false
+    var end_idx = n
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if in_double:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_double = false
+        elif in_single:
+            if b == 39:
+                in_single = false
+        else:
+            if b == 35:
+                end_idx = i
+                break
+            elif b == 34:
+                in_double = true
+            elif b == 39:
+                in_single = true
+        i = i + 1
+    if in_double or in_single:
+        return Err("unterminated quote in script_compile config")
+    Ok(raw.substring(0, end_idx).trim())
+
+@allow(bare_primitive_internal) # reason: quote-escape flag and byte-index cursor inside unquote scanner
+fn _strip_comment_and_unquote(raw: text) -> Result<text, text>:
+    val cleaned_res = _strip_unquoted_comment(raw)
+    val cleaned = match cleaned_res:
+        case Ok(v): v
+        case Err(e): return Err(e)
+    val n = cleaned.byte_len()
+    if n < 2:
+        return Ok(cleaned)
+    val first = cleaned.byte_at(0)
+    if first != 34 and first != 39:
+        return Ok(cleaned)
+    # Walk from byte 1 to locate the matching closing quote so trailing garbage fails closed.
+    var escaped = false
+    var close_idx: i64 = -1
+    var i = 1
+    while i < n:
+        val b = cleaned.byte_at(i)
+        if first == 34:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                close_idx = i
+                break
+        else:
+            if b == 39:
+                close_idx = i
+                break
+        i = i + 1
+    if close_idx < 0:
+        return Err("unterminated quote in script_compile config")
+    if close_idx != n - 1:
+        return Err("unexpected trailing characters after quoted value in script_compile config")
+    Ok(cleaned.substring(1, close_idx))
+
+fn _validate_config(cfg: ScriptCompileConfig) -> Result<ScriptCompileConfig, text>:
+    if cfg.cache_dir.trim() == "":
+        return Err("script_compile.cache_dir must not be empty")
+    if cfg.leaf_script_bg_min_runs < 1:
+        return Err("script_compile.leaf_script_bg_min_runs must be >= 1")
+    if cfg.max_bg_workers < 1:
+        return Err("script_compile.max_bg_workers must be >= 1")
+    if cfg.web_hostile_format != "jir_smf":
+        return Err("script_compile.web_hostile_format must be 'jir_smf' (fail-closed)")
+    Ok(cfg)
+
+@allow(bare_primitive_internal, unnamed_duplicate_typed_args) # reason: section-parser state flags and positional (base, content, source_label) config_layers convention
+pub fn script_compile_config_apply_sdn(base: ScriptCompileConfig, content: text, source_label: text) -> Result<ScriptCompileConfig, text>:
+    """Layer a `script_compile:` SDN document onto `base`, failing closed on invalid settings."""
+    var artifact_format = base.artifact_format
+    var pack_libraries = base.pack_libraries
+    var background = base.background
+    var cache_dir = base.cache_dir
+    var leaf_min_runs = base.leaf_script_bg_min_runs
+    var max_workers = base.max_bg_workers
+    var web_hostile_format = base.web_hostile_format
+    var source = base.source
+
+    var in_section = false
+    var saw_section = false
+    for raw_line in content.split("\n"):
+        val line_len = raw_line.byte_len()
+        val line = if line_len > 0 and raw_line.byte_at(line_len - 1) == 13:
+            raw_line.substring(0, line_len - 1)
+        else:
+            raw_line
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val indent = _leading_spaces(line)
+        if indent == 0:
+            val header_res = _strip_unquoted_comment(trimmed)
+            val header = match header_res:
+                case Ok(v): v
+                case Err(e): return Err(e)
+            if header == "script_compile:":
+                in_section = true
+                saw_section = true
+            else:
+                in_section = false
+            continue
+        if not in_section:
+            continue
+
+        val line_no_comment_res = _strip_unquoted_comment(trimmed)
+        val effective = match line_no_comment_res:
+            case Ok(v): v
+            case Err(e): return Err(e)
+        if effective == "":
+            continue
+
+        val sep = _find_byte(trimmed, 58)
+        if sep < 0:
+            return Err("malformed line in script_compile section: '{trimmed}'")
+        val key = trimmed.substring(0, sep).trim()
+        val raw_val = trimmed.substring(sep + 1, trimmed.byte_len())
+        val val_res = _strip_comment_and_unquote(raw_val)
+        val parsed_val = match val_res:
+            case Ok(v): v
+            case Err(e): return Err(e)
+
+        if key == "artifact_format":
+            artifact_format = match _parse_artifact_format(parsed_val):
+                case Ok(f): f
+                case Err(e): return Err(e)
+        elif key == "pack_libraries":
+            pack_libraries = match _parse_sdn_bool(field: "pack_libraries", raw: parsed_val):
+                case Ok(b): b
+                case Err(e): return Err(e)
+        elif key == "background":
+            background = match _parse_sdn_bool(field: "background", raw: parsed_val):
+                case Ok(b): b
+                case Err(e): return Err(e)
+        elif key == "cache_dir":
+            val dir_trimmed = parsed_val.trim()
+            if dir_trimmed == "":
+                return Err("script_compile.cache_dir must not be empty")
+            cache_dir = dir_trimmed
+        elif key == "leaf_script_bg_min_runs":
+            leaf_min_runs = match _parse_positive_i64(field: "leaf_script_bg_min_runs", raw: parsed_val):
+                case Ok(n): n
+                case Err(e): return Err(e)
+        elif key == "max_bg_workers":
+            max_workers = match _parse_positive_i64(field: "max_bg_workers", raw: parsed_val):
+                case Ok(n): n
+                case Err(e): return Err(e)
+        elif key == "web_hostile_format":
+            if parsed_val != "jir_smf":
+                return Err("script_compile.web_hostile_format must be 'jir_smf', got '{parsed_val}'")
+            web_hostile_format = parsed_val
+        else:
+            return Err("unknown key in script_compile section: '{key}'")
+
+    if saw_section and source_label != "":
+        source = source_label
+
+    _validate_config(ScriptCompileConfig(
+        artifact_format: artifact_format,
+        pack_libraries: pack_libraries,
+        background: background,
+        cache_dir: cache_dir,
+        leaf_script_bg_min_runs: leaf_min_runs,
+        max_bg_workers: max_workers,
+        web_hostile_format: web_hostile_format,
+        source: source
+    ))
+
+pub fn script_compile_config_parse_sdn(content: text) -> Result<ScriptCompileConfig, text>:
+    """Parse a `script_compile:` SDN config string from default baseline."""
+    script_compile_config_apply_sdn(base: script_compile_config_default(), content: content, source_label: "sdn")
+
+pub fn script_compile_dynlib_ext(host_os: text) -> text:
+    """Return the host shared library file extension for `host_os`."""
+    val os_norm = _ascii_lower(host_os.trim())
+    if os_norm == "macos" or os_norm == "darwin":
+        return ".dylib"
+    if os_norm == "windows" or os_norm == "win32" or os_norm == "win64" or os_norm == "mingw":
+        return ".dll"
+    ".so"
+
+@allow(primitive_api) # reason: boolean SimpleOS flag mirrors caller target predicate
+pub fn script_compile_resolve_format(cfg: ScriptCompileConfig, kind: ScriptCompileTargetKind, host_os: text, is_simpleos: bool) -> text:
+    """Resolve the compile artifact format, enforcing fail-closed `jir_smf` for hostile web pages."""
+    match kind:
+        case ScriptCompileTargetKind.HostileWebPage:
+            "jir_smf"
+        case ScriptCompileTargetKind.TrustedLibrary:
+            match cfg.artifact_format:
+                case ScriptArtifactFormat.Auto:
+                    if is_simpleos:
+                        return "smf"
+                    if cfg.pack_libraries:
+                        return "dynlib"
+                    "smf"
+                case ScriptArtifactFormat.Smf:
+                    "smf"
+                case ScriptArtifactFormat.Dynlib:
+                    "dynlib"
+        case ScriptCompileTargetKind.TrustedLeafScript:
+            match cfg.artifact_format:
+                case ScriptArtifactFormat.Auto:
+                    "smf"
+                case ScriptArtifactFormat.Smf:
+                    "smf"
+                case ScriptArtifactFormat.Dynlib:
+                    "dynlib"
+
+@allow(primitive_api, unnamed_duplicate_typed_args) # reason: runtime execution count and millisecond budget thresholds in positional spec API
+pub fn script_compile_should_bg_build(cfg: ScriptCompileConfig, kind: ScriptCompileTargetKind, observed_runs: i64, elapsed_ms: i64) -> bool:
+    """Return true when background compilation/caching should be scheduled."""
+    if not cfg.background:
+        return false
+    match kind:
+        case ScriptCompileTargetKind.TrustedLibrary:
+            true
+        case ScriptCompileTargetKind.TrustedLeafScript:
+            observed_runs >= cfg.leaf_script_bg_min_runs or elapsed_ms >= 50
+        case ScriptCompileTargetKind.HostileWebPage:
+            true
+
+@allow(bare_primitive_internal, unnamed_duplicate_typed_args) # reason: boolean cli_applied flag and positional spec API (cfg, env_format, env_bg, env_pack, cli_args)
+pub fn script_compile_apply_env_and_args(
+    cfg: ScriptCompileConfig,
+    env_format: text,
+    env_bg: text,
+    env_pack: text,
+    cli_args: [text]
+) -> Result<ScriptCompileConfig, text>:
+    """Apply environment overrides and CLI flags (CLI highest precedence), failing closed on invalid inputs."""
+    val validated_base = match _validate_config(cfg):
+        case Ok(v): v
+        case Err(e): return Err(e)
+
+    var artifact_format = validated_base.artifact_format
+    var pack_libraries = validated_base.pack_libraries
+    var background = validated_base.background
+    var source = validated_base.source
+
+    if env_format.trim() != "":
+        artifact_format = match _parse_artifact_format(env_format):
+            case Ok(f): f
+            case Err(e): return Err(e)
+        source = "env"
+
+    if env_bg.trim() != "":
+        background = match _parse_env_bool(field: "SIMPLE_SCRIPT_BG_COMPILE", raw: env_bg):
+            case Ok(b): b
+            case Err(e): return Err(e)
+        source = "env"
+
+    if env_pack.trim() != "":
+        pack_libraries = match _parse_env_bool(field: "SIMPLE_SCRIPT_PACK_LIBS", raw: env_pack):
+            case Ok(b): b
+            case Err(e): return Err(e)
+        source = "env"
+
+    var cli_applied = false
+    for arg in cli_args:
+        if arg.starts_with("--script-format="):
+            val raw_fmt = arg.substring(16, arg.byte_len())
+            artifact_format = match _parse_artifact_format(raw_fmt):
+                case Ok(f): f
+                case Err(e): return Err(e)
+            cli_applied = true
+        elif arg == "--script-format":
+            return Err("--script-format requires '=auto|smf|dynlib'")
+        elif arg == "--no-script-bg-compile":
+            background = false
+            cli_applied = true
+        elif arg == "--script-bg-compile":
+            background = true
+            cli_applied = true
+        elif arg.starts_with("--script-pack-libs="):
+            val raw_pack = arg.substring(19, arg.byte_len())
+            pack_libraries = match _parse_sdn_bool(field: "--script-pack-libs", raw: raw_pack):
+                case Ok(b): b
+                case Err(e): return Err(e)
+            cli_applied = true
+        elif arg == "--script-pack-libs":
+            return Err("--script-pack-libs requires '=true|false'")
+
+    if cli_applied:
+        source = "cli"
+
+    _validate_config(ScriptCompileConfig(
+        artifact_format: artifact_format,
+        pack_libraries: pack_libraries,
+        background: background,
+        cache_dir: validated_base.cache_dir,
+        leaf_script_bg_min_runs: validated_base.leaf_script_bg_min_runs,
+        max_bg_workers: validated_base.max_bg_workers,
+        web_hostile_format: validated_base.web_hostile_format,
+        source: source
+    ))
+
+fn _target_kind_tag(kind: ScriptCompileTargetKind) -> text:
+    match kind:
+        case ScriptCompileTargetKind.TrustedLibrary: "trusted_lib"
+        case ScriptCompileTargetKind.TrustedLeafScript: "trusted_leaf"
+        case ScriptCompileTargetKind.HostileWebPage: "hostile_web"
+
+@allow(bare_primitive_internal) # reason: bit-shift loop index for 64-bit hex formatting
+fn _i64_to_hex16(v: i64) -> text:
+    val digits = "0123456789abcdef"
+    var parts: [text] = []
+    var shift = 60
+    while shift >= 0:
+        val nib = (v >> shift) & 15
+        parts.push(digits.substring(nib, nib + 1))
+        shift = shift - 4
+    parts.join("")
+
+fn _len_tag(field: text) -> text:
+    val n = field.byte_len()
+    "{n}:{field}"
+
+@allow(unnamed_duplicate_typed_args) # reason: positional 6-axis cache key constructor matches spec API
+pub fn script_compile_cache_key_v1(
+    kind: ScriptCompileTargetKind,
+    resolved_format: text,
+    source_sha256: text,
+    dep_digest: text,
+    target_triple: text,
+    abi_version: text
+) -> text:
+    """Compute a deterministic, filesystem-safe v1 cache key over all compile axes."""
+    val kind_tag = _target_kind_tag(kind)
+    val canonical = "v1|" + _len_tag(kind_tag) + "|" + _len_tag(resolved_format) + "|" + _len_tag(source_sha256) + "|" + _len_tag(dep_digest) + "|" + _len_tag(target_triple) + "|" + _len_tag(abi_version)
+    val h_lo = runtime_text_hash_v1("sc1-a|" + canonical)
+    val h_hi = runtime_text_hash_v1("sc1-b|" + canonical)
+    "scv1_" + _i64_to_hex16(h_lo) + _i64_to_hex16(h_hi)

@@ -1,0 +1,85 @@
+"""Fixed backend success-path specification tests."""
+
+use app.io.{shell}
+use compiler.backend.linker.lib_smf_writer.{LibSmfBuilder}
+use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig}
+use compiler.backend.linker.smf_header.{SMF_HEADER_SIZE, smf_header_from_bytes}
+use compiler.driver.cache.compile_options_hash.{
+    compile_options_hash_compute,
+    compile_options_hash_to_bytes
+}
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_raw_code_options}
+use std.io_runtime.{file_read_bytes}
+
+extern fn rt_file_exists(path: text) -> bool
+extern fn rt_file_delete(path: text) -> bool
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+fn delete_if_exists(path: text):
+    if rt_file_exists(path):
+        rt_file_delete(path)
+
+fn build_fixed_backend_smf(object_bytes: [u8]) -> [u8]:
+    # Canonical driver writer output: Code section holding the ELF object plus
+    # a .simple_meta record carrying the llvm compile-options hash. PIC is a
+    # header flag, re-stamped on the 96-byte trailer.
+    val options = compile_options_hash_compute("llvm", 3, true, false, false, "default", [])
+    var build_options = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+    build_options.compile_options_bytes = compile_options_hash_to_bytes(options)
+    val smf_bytes = generate_smf_with_raw_code_options(object_bytes, build_options)
+    val header_offset = smf_bytes.len() - SMF_HEADER_SIZE
+    var header = smf_header_from_bytes(smf_bytes).unwrap()
+    header.set_pic(true)
+    smf_bytes[0:header_offset] + header.to_bytes()
+
+describe "Fixed backend success path":
+    it "links a valid library module when --fixed-be is enabled":
+        val tmpdir = shell("mktemp -d").stdout.trim()
+        if tmpdir == "":
+            fail("failed to create a temporary directory")
+
+        val src_path = "{tmpdir}/fixed_backend_fixture.c"
+        val obj_path = "{tmpdir}/fixed_backend_fixture.o"
+        val lib_path = "{tmpdir}/fixed_backend_fixture.lsm"
+        val out_path = "{tmpdir}/fixed_backend_fixture.out"
+
+        delete_if_exists(src_path)
+        delete_if_exists(obj_path)
+        delete_if_exists(lib_path)
+        delete_if_exists(out_path)
+
+        expect(rt_file_write_text(src_path, "int main(void) { return 0; }\n")).to_equal(true)
+
+        val compile = shell("$\{CC:-clang} -c -O0 -fPIC -fPIE -o '{obj_path}' '{src_path}' 2>&1")
+        if compile.exit_code != 0:
+            _ = shell("rm -rf '{tmpdir}' >/dev/null 2>&1 || true")
+            fail("cc failed: {compile.stdout}{compile.stderr}")
+
+        val object_bytes = file_read_bytes(obj_path)
+        val smf_bytes = build_fixed_backend_smf(object_bytes)
+
+        var builder = LibSmfBuilder.new()
+        expect(builder.add_module_data_with_object("pkg/fixed_backend", smf_bytes, object_bytes).is_ok()).to_equal(true)
+        expect(builder.write(lib_path).is_ok()).to_equal(true)
+
+        val cfg = NativeLinkConfig.default()
+        val fixed_cfg = NativeLinkConfig(
+            libraries: cfg.libraries,
+            library_paths: cfg.library_paths,
+            runtime_path: "none",
+            pie: cfg.pie,
+            debug: cfg.debug,
+            verbose: cfg.verbose,
+            extra_flags: cfg.extra_flags.push("--fixed-be")
+        )
+
+        val link_result = link_to_native([lib_path], out_path, fixed_cfg)
+        expect(link_result.is_ok()).to_equal(true)
+        expect(link_result.unwrap()).to_equal(out_path)
+        expect(rt_file_exists(out_path)).to_equal(true)
+
+        delete_if_exists(src_path)
+        delete_if_exists(obj_path)
+        delete_if_exists(lib_path)
+        delete_if_exists(out_path)
+        _ = shell("rm -rf '{tmpdir}' >/dev/null 2>&1 || true")

@@ -1,0 +1,48 @@
+# Regression guard for test_runner_exports_interpreter_mode_to_child_jit_2026-12-01:
+# Child processes spawned from a spec via std.io_runtime.process_run_timeout
+# must not inherit SIMPLE_EXECUTION_MODE=interpret / SIMPLE_RUNTIME_MODE=interpreter
+# from the test runner, and an explicit --mode=jit / --mode=interpreter on `run`
+# must override any inherited env pin.
+#
+# @cover src/lib/nogc_sync_mut/io_runtime.spl
+# @cover src/lib/nogc_sync_mut/io/process_ops.spl
+# @cover src/compiler_rust/driver/src/cli/commands/misc_commands.rs
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, file_write, dir_create_all, getpid, time_now_unix_micros}
+
+fn _tr_simple_bin() -> text:
+    val from_env = env_get("SIMPLE_BINARY") ?? ""
+    if from_env != "":
+        return from_env
+    "bin/local/simple"
+
+fn _write_env_probe() -> text:
+    val dir = "build/test/tr_child_jit_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/probe.spl"
+    val _ = file_write(path,
+        "use std.io_runtime.{{env_get}}\n" +
+        "fn main():\n" +
+        "    val em = env_get(\"SIMPLE_EXECUTION_MODE\") ?? \"\"\n" +
+        "    val rm = env_get(\"SIMPLE_RUNTIME_MODE\") ?? \"\"\n" +
+        "    print \"CHILD em=[{{em}}] rm=[{{rm}}]\"\n")
+    path
+
+describe "test runner child process mode isolation":
+    it "scrubs inherited runner mode pins on process_run_timeout children":
+        val probe = _write_env_probe()
+        val (out, err, rc) = process_run_timeout(_tr_simple_bin(), ["run", probe, "--mode=jit"], 120000)
+        if rc != 0:
+            print "child failed rc={rc} out={out} err={err}"
+        expect(rc).to_equal(0)
+        expect(out.contains("interpret")).to_equal(false)
+        expect(out).to_contain("rm=[]")
+
+    it "also leaves default-mode child runs unpinned":
+        val probe = _write_env_probe()
+        val (out, err, rc) = process_run_timeout(_tr_simple_bin(), ["run", probe], 120000)
+        if rc != 0:
+            print "child failed rc={rc} out={out} err={err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("CHILD em=[] rm=[]")

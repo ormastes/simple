@@ -1,0 +1,102 @@
+# Inputs are signed statuses after native_build_normalize_exit_code.
+# reason: internal CLI exit-status classification helper exported for unit specs
+@allow(primitive_api)
+pub fn native_build_is_dll_init_failed_v1(code: i64) -> bool:
+    code == -1073741502 or code == 3221225794
+
+pub fn native_build_windows_status_label(code: i64) -> text:
+    match code:
+        case -1073741819: "0xC0000005 (access violation)"
+        case -1073741795: "0xC000001D (illegal instruction)"
+        case -1073741676: "0xC0000094 (integer divide by zero)"
+        case -1073741571: "0xC00000FD (stack overflow)"
+        case -1073741510: "0xC000013A (control-C exit)"
+        case -1073741502 | 3221225794: "0xC0000142 (STATUS_DLL_INIT_FAILED)"
+        case -1073740940: "0xC0000374 (heap corruption)"
+        case -1073740791: "0xC0000409 (fail-fast termination)"
+        case _: ""
+
+pub fn native_build_posix_signal(code: i64) -> i64:
+    # rt_process_wait encodes a POSIX signal as -(128 + signal). Limit the
+    # signal domain to 1..127; Windows NTSTATUS values are not this encoding.
+    if code >= -255 and code <= -129:
+        return 0 - code - 128
+    0
+
+pub fn native_build_signal_name(signo: i64) -> text:
+    # Only numbers that mean the same signal on Linux, the BSDs and macOS;
+    # 7 and 10 (SIGBUS/SIGEMT/SIGUSR1) differ, so they stay numeric.
+    if signo == 1: "SIGHUP"
+    elif signo == 2: "SIGINT"
+    elif signo == 3: "SIGQUIT"
+    elif signo == 4: "SIGILL"
+    elif signo == 5: "SIGTRAP"
+    elif signo == 6: "SIGABRT"
+    elif signo == 8: "SIGFPE"
+    elif signo == 9: "SIGKILL"
+    elif signo == 11: "SIGSEGV"
+    elif signo == 13: "SIGPIPE"
+    elif signo == 14: "SIGALRM"
+    elif signo == 15: "SIGTERM"
+    else: "signal {signo}"
+
+pub fn native_build_exit_cause_field_v1(code: i64) -> text:
+    # ` signal=SIGABRT(6)` / ` ntstatus=<label>` for a worker that died, ""
+    # for an ordinary exit status or a wait sentinel.
+    val signo = native_build_posix_signal(code)
+    if signo > 0:
+        return " signal={native_build_signal_name(signo)}({signo})"
+    val windows_status = native_build_windows_status_label(code)
+    if windows_status != "":
+        return " ntstatus={windows_status}"
+    ""
+
+# Final pool error prefix naming the first failing owner's cause. `first_error`
+# is "owner=<o> unit exit=<n>[ crash=true] ..." (native_file_unit_loop_v1) or
+# any other published reason; "" -> "". A crashed unit (an encoded POSIX
+# signal) is named by its signal instead of the generic pool verdict.
+pub fn native_build_pool_crash_summary_v1(first_error: text) -> text:
+    if first_error == "":
+        return ""
+    val marker = "unit exit="
+    val at = first_error.index_of(marker)
+    if at >= 0:
+        val rest = first_error.substring(at + marker.byte_len())
+        val space = rest.index_of(" ")
+        val token = if space >= 0: rest.substring(0, space) else: rest
+        val code = token.to_int() ?? 0
+        val cause = native_build_exit_cause_field_v1(code)
+        if cause != "":
+            return "worker unit crashed{cause} [{first_error}]; "
+    "first-error [{first_error}]; "
+
+# reason: diagnostic formatter for silent dispatch starvation in run_ledger_shards
+@allow(primitive_api)
+pub fn native_build_spawn_starvation_reason_v1(
+    pending_count: i64,
+    window: i64,
+    headroom_kib: i64,
+    reserve_kib: i64,
+    tree_budget_kib: i64,
+    est_kib: i64
+) -> text:
+    "spawn admission refused with 0 live workers (pending={pending_count} window={window} headroom_kib={headroom_kib} reserve_kib={reserve_kib} tree_budget_kib={tree_budget_kib} est_kib={est_kib})"
+
+# reason: unified pool failure formatter preserving blocked_reason and worker_termination across fail/fallback verdicts
+@allow(primitive_api)
+pub fn native_build_file_worker_pool_fail_reason_v1(
+    outcome: text,
+    code: i64,
+    failed_modules: i64,
+    total_claims: i64,
+    blocked_reason: text,
+    worker_termination: text,
+    first_error: text
+) -> text:
+    val crash = native_build_pool_crash_summary_v1(first_error)
+    val clean_blocked = blocked_reason.trim()
+    val term_part = if worker_termination != "": " termination=[{worker_termination}]" else: ""
+    val blocked_part = if clean_blocked != "": " blocked={clean_blocked}" else: ""
+    if outcome == "fail":
+        return "file-worker pool {crash}exit={code} failed_modules={failed_modules} claims={total_claims}{term_part} blocked={clean_blocked}; see the [file-worker] owner= lines above"
+    "file-worker pool {crash}recorded no MIR module verdict exit={code} claims={total_claims}{term_part}{blocked_part}"

@@ -1,0 +1,213 @@
+# Validate and transfer a numeric array returned to the immediate caller.
+# A returned value may share caller-owned data. Writes into older arrays must
+# already have been checked: a caller-owned node cannot borrow a child node.
+
+@unsafe(reason: "allocates private transfer scratch, or returns zero", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: i64, size: i64) -> i64
+@unsafe(reason: "releases private transfer scratch allocated in this module", capabilities: [ffi, raw_ptr])
+extern fn free(ptr: i64)
+@unsafe(reason: "copies checked live scratch rows between separate allocations", capabilities: [ffi, raw_ptr])
+extern fn memcpy(dst: i64, src: i64, bytes: i64) -> i64
+@unsafe(reason: "loads a word within a validated array or scratch allocation", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "stores a checked word within private transfer scratch", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "reads flags from a validated live array", capabilities: [ffi, raw_ptr])
+extern fn array_flags(value: i64) -> i64
+@unsafe(reason: "reads length from a validated live array", capabilities: [ffi, raw_ptr])
+extern fn array_len_value(value: i64) -> i64
+@unsafe(reason: "borrows item storage for the checked array length", capabilities: [ffi, raw_ptr])
+extern fn array_items(value: i64) -> i64
+@unsafe(reason: "validates a tagged invocation array and reads its owner", capabilities: [ffi])
+extern fn snapshot_array_owner_indexed(value: i64) -> i64
+@unsafe(reason: "reads the identity of a registered numeric box", capabilities: [ffi])
+extern fn snapshot_box_owner(value: i64) -> i64
+@unsafe(reason: "identifies the kind of a registered numeric box", capabilities: [ffi])
+extern fn numeric_box_kind(value: i64) -> i64
+@unsafe(reason: "checks shared snapshot rank, kind and word limits", capabilities: [ffi])
+extern fn snapshot_shape_valid(rank: i64, kind: i64, words: i64) -> bool
+@unsafe(reason: "checks that an array has an allowed layout for its numeric rank", capabilities: [ffi])
+extern fn snapshot_layout_valid(layout: i64, rank: i64, kind: i64) -> bool
+@unsafe(reason: "validates the active invocation and immediate parent tokens", capabilities: [ffi])
+extern fn snapshot_owner_parent_matches(child: i64, parent: i64) -> bool
+@unsafe(reason: "commits a validated transfer plan and closes the active child", capabilities: [ffi, raw_ptr])
+extern fn snapshot_owner_return_plan(child: i64, parent: i64, rows: i64, cap: i64, len: i64, moves: i64) -> i64
+
+const TRANSFER_ROWS: i64 = 0
+const TRANSFER_LEN: i64 = 8
+const TRANSFER_CAP: i64 = 16
+const TRANSFER_WORDS: i64 = 24
+const TRANSFER_NODES: i64 = 32
+const TRANSFER_MOVES: i64 = 40
+const TRANSFER_MAX_CAP: i64 = 33554432
+
+@always_inline
+fn transfer_read(ptr: i64, offset: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_load_i64(ptr, offset)
+
+@always_inline
+fn transfer_write(ptr: i64, offset: i64, value: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_i64(ptr, offset, value)
+
+# Dense records are [handle, object kind, rank, original owner]. The slots
+# after the records store one-based row indexes. At least half remain empty.
+fn transfer_slot(rows: i64, cap: i64, value: i64) -> i64:
+    val mask = cap - 1
+    val slots = rows + cap * 32
+    var slot = ((value >> 3) ^ (value >> 17) ^ (value >> 31)) & mask
+    var probes = 0
+    while probes < cap:
+        val row = transfer_read(slots, slot * 8)
+        if row == 0 or transfer_read(rows, (row - 1) * 32) == value:
+            return slot
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    -1
+
+fn transfer_lookup(rows: i64, cap: i64, value: i64) -> i64:
+    if cap == 0: return -1
+    val slot = transfer_slot(rows, cap, value)
+    if slot < 0: return -1
+    val row = transfer_read(rows + cap * 32, slot * 8)
+    row - 1
+
+# reason: invocation teardown borrows the completed transfer hash table
+@allow(primitive_api)
+pub fn snapshot_transfer_contains(rows: i64, cap: i64, value: i64) -> bool:
+    transfer_lookup(rows, cap, value) >= 0
+
+fn transfer_grow(plan: i64) -> bool:
+    val old = transfer_read(plan, TRANSFER_ROWS)
+    val cap = transfer_read(plan, TRANSFER_CAP)
+    val len = transfer_read(plan, TRANSFER_LEN)
+    if cap >= TRANSFER_MAX_CAP: return false
+    val next_cap = if cap == 0: 16 else: cap * 2
+    var rows = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rows = calloc(next_cap, 40)
+        if rows == 0: return false
+        if len > 0: memcpy(rows, old, len * 32)
+    val slots = rows + next_cap * 32
+    var i = 0
+    while i < len:
+        val slot = transfer_slot(rows, next_cap, transfer_read(rows, i * 32))
+        if slot < 0:
+            unsafe(capabilities: [ffi, raw_ptr]):
+                free(rows)
+            return false
+        transfer_write(slots, slot * 8, i + 1)
+        i = i + 1
+    transfer_write(plan, TRANSFER_ROWS, rows)
+    transfer_write(plan, TRANSFER_CAP, next_cap)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if old != 0: free(old)
+    true
+
+fn transfer_add(plan: i64, value: i64, kind: i64, rank: i64, owner: i64, child: i64) -> bool:
+    val len = transfer_read(plan, TRANSFER_LEN)
+    if len >= transfer_read(plan, TRANSFER_CAP) / 2 and not transfer_grow(plan):
+        return false
+    val rows = transfer_read(plan, TRANSFER_ROWS)
+    val cap = transfer_read(plan, TRANSFER_CAP)
+    val slot = transfer_slot(rows, cap, value)
+    if slot < 0: return false
+    val offset = len * 32
+    transfer_write(rows, offset, value)
+    transfer_write(rows, offset + 8, kind)
+    transfer_write(rows, offset + 16, rank)
+    transfer_write(rows, offset + 24, owner)
+    transfer_write(rows + cap * 32, slot * 8, len + 1)
+    transfer_write(plan, TRANSFER_LEN, len + 1)
+    if owner == child:
+        transfer_write(plan, TRANSFER_MOVES, transfer_read(plan, TRANSFER_MOVES) + 1)
+    true
+
+fn transfer_owned_by(owner: i64, child: i64, parent: i64, caller_array: bool) -> bool:
+    owner == parent or (owner == child and not caller_array)
+
+fn transfer_visit_leaf(plan: i64, value: i64, scalar: i64, child: i64, parent: i64, caller_array: bool) -> bool:
+    if (value & 7) == 0: return scalar == 1
+    if (value & 7) != 1: return false
+    val rows = transfer_read(plan, TRANSFER_ROWS)
+    val seen = transfer_lookup(rows, transfer_read(plan, TRANSFER_CAP), value)
+    if seen >= 0:
+        val row = seen * 32
+        return transfer_read(rows, row + 16) == 0 and transfer_owned_by(transfer_read(rows, row + 24), child, parent, caller_array)
+    var owner = 0
+    var tag = 0
+    unsafe(capabilities: [ffi]):
+        owner = snapshot_box_owner(value)
+        tag = numeric_box_kind(value)
+    if not transfer_owned_by(owner, child, parent, caller_array): return false
+    var expected = 0x464C5431
+    if scalar == 1:
+        expected = 0x494E5431
+    elif scalar == 2:
+        expected = 0x55494E54
+    if tag != expected: return false
+    val object_kind = if scalar == 3: 5 else: 9
+    transfer_add(plan, value, object_kind, 0, owner, child)
+
+fn transfer_visit_array(plan: i64, value: i64, rank: i64, scalar: i64, child: i64, parent: i64, caller_array: bool) -> bool:
+    if (value & 7) != 1: return false
+    val rows = transfer_read(plan, TRANSFER_ROWS)
+    val seen = transfer_lookup(rows, transfer_read(plan, TRANSFER_CAP), value)
+    if seen >= 0:
+        val row = seen * 32
+        return transfer_read(rows, row + 16) == rank and transfer_owned_by(transfer_read(rows, row + 24), child, parent, caller_array)
+    val nodes = transfer_read(plan, TRANSFER_NODES)
+    val words = transfer_read(plan, TRANSFER_WORDS)
+    if nodes <= 0 or words < 3: return false
+    var owner = 0
+    var layout = 0
+    var len = 0
+    var items = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        owner = snapshot_array_owner_indexed(value)
+        if not transfer_owned_by(owner, child, parent, caller_array): return false
+        layout = array_flags(value)
+        if not snapshot_layout_valid(layout, rank, scalar): return false
+        len = array_len_value(value)
+        items = array_items(value)
+    if len < 0 or len > words - 3: return false
+    transfer_write(plan, TRANSFER_NODES, nodes - 1)
+    transfer_write(plan, TRANSFER_WORDS, words - 3 - len)
+    if not transfer_add(plan, value, 2, rank, owner, child): return false
+    if layout != 0: return true
+    val older = owner == parent
+    var i = 0
+    while i < len:
+        val item = transfer_read(items, i * 8)
+        if rank > 1:
+            if not transfer_visit_array(plan, item, rank - 1, scalar, child, parent, older):
+                return false
+        elif not transfer_visit_leaf(plan, item, scalar, child, parent, older):
+            return false
+        i = i + 1
+    true
+
+# Success consumes the child and leaves the same tagged root in the parent.
+# Failure leaves both owners unchanged. A caller with external side effects
+# must complete or undo any older-container writes before closing the child.
+# reason: compiler ABI supplies the two owner identities and typed array root
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_return_array_v1(child: i64, parent: i64, root: i64, rank: i64, scalar: i64, budget: i64) -> i64:
+    var plan = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if not snapshot_owner_parent_matches(child, parent) or not snapshot_shape_valid(rank, scalar, budget):
+            return 0
+        plan = calloc(1, 48)
+    if plan == 0: return 0
+    transfer_write(plan, TRANSFER_WORDS, budget)
+    transfer_write(plan, TRANSFER_NODES, 4096)
+    var ok = 0
+    if transfer_visit_array(plan, root, rank, scalar, child, parent, false):
+        unsafe(capabilities: [ffi, raw_ptr]):
+            ok = snapshot_owner_return_plan(child, parent, transfer_read(plan, TRANSFER_ROWS), transfer_read(plan, TRANSFER_CAP), transfer_read(plan, TRANSFER_LEN), transfer_read(plan, TRANSFER_MOVES))
+    val rows = transfer_read(plan, TRANSFER_ROWS)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if rows != 0: free(rows)
+        free(plan)
+    ok

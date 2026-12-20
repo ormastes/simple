@@ -1,0 +1,275 @@
+"""
+## Purpose and audience
+Verifies the Windows Stage 2 one-module runtime C cache batch compilation and
+in-process COFF callback symbol inspection path so single-module builds avoid
+the >1800 s serial runtime C recompilation bottleneck. Intended for compiler
+maintainers and release operators qualifying Windows Stage 2/3 builds.
+Feature IDs: #STAGE2-WIN-PERF. Category: Compiler.
+## Operator workflow
+bin/simple test test/03_system/app/compiler/feature/stage2_one_module_windows_build_perf_spec.spl
+## Compatibility and limitations
+Exercises the pure-Simple Windows runtime cache batch coordinator and COFF
+symbol scanner in-process; end-to-end native-build timing on a newly rebuilt
+Stage 2 executable requires the next bootstrap generation.
+## Verification guidance and troubleshooting
+A failure in the batch scenario indicates cold Windows runtime TUs fell back
+to unbatched per-TU serialization or dropped shared header verification. A
+failure in the COFF scenario indicates runtime_tagged_callback_owner_v1 fell
+back to external llvm-nm for COFF objects or failed to reject missing symbols.
+"""
+# Lifecycle: doc/08_tracking/bug/stage2_one_module_build_276s_vs_10s_first_object_2026-11-19.md
+# @manual_section: primary
+
+use std.spec.*
+use std.io_runtime.{env_get_nullable, env_set, file_write, file_read, file_exists, dir_create_all, dir_remove_all, file_hash_sha256_or_empty, getpid}
+use compiler.backend.runtime_object_cache_windows.{
+    runtime_windows_cache_toolchain_v1,
+    runtime_windows_cached_compile_batch_with_runner_v1,
+    runtime_windows_cache_publish_batch_v1,
+    runtime_windows_bundle_key_v1,
+    runtime_windows_bundle_publish_v1,
+    runtime_windows_bundle_warm_lookup_v1,
+    RuntimeWindowsBatchCompileResultV1
+}
+use compiler.backend.runtime_tagged_callback_owner_v1.{runtime_tagged_callback_owner_v1}
+
+fn _sp_scratch_dir(tag: text) -> text:
+    val base = (env_get_nullable("TEMP") ?? env_get_nullable("TMP") ?? "build").replace("\\", "/")
+    val path = "{base}/simple_sp_stage2_win_perf_{tag}_{getpid()}"
+    val _rm = dir_remove_all(path)
+    val _mk = dir_create_all(path)
+    path
+
+var _sp_runner_events: [text] = []
+
+fn _sp_arg_after(args: [text], flag: text) -> text:
+    var idx = 0
+    while idx + 1 < args.len():
+        if args[idx] == flag:
+            return args[idx + 1]
+        idx = idx + 1
+    ""
+
+fn _sp_arg_ending(args: [text], suffix: text) -> text:
+    for item in args:
+        if item.ends_with(suffix):
+            return item
+    ""
+
+fn _sp_count_events(kind: text) -> i64:
+    var total: i64 = 0
+    for ev in _sp_runner_events:
+        if ev == kind:
+            total = total + 1
+    total
+
+fn _sp_mock_compiler_runner(compiler: text, args: [text]) -> (text, text, i64):
+    if args.len() > 0 and args[0] == "-###":
+        _sp_runner_events.push("plan")
+        val obj = _sp_arg_after(args, "-o")
+        val inp = _sp_arg_ending(args, ".i")
+        return ("\"{compiler}\" \"-x\" \"cpp-output\" \"-o\" \"" + obj.replace("\\", "\\\\") + "\" \"" + inp.replace("\\", "\\\\") + "\"", "", 0)
+    var is_preprocess = false
+    for item in args:
+        if item == "-E":
+            is_preprocess = true
+    if is_preprocess:
+        _sp_runner_events.push("preprocess")
+        val pre_out = _sp_arg_after(args, "-o")
+        val src = _sp_arg_ending(args, ".c")
+        if not file_exists(src):
+            return ("", "missing source: " + src, 1)
+        val rt_dir = src[0:src.rfind("/")]
+        val shared_h = rt_dir + "/runtime.h"
+        var lines: [text] = ["# 1 \"<built-in>\"", "# 1 \"" + src.replace("/", "\\\\") + "\""]
+        if file_exists(shared_h):
+            lines.push("# 1 \"" + shared_h.replace("/", "\\\\") + "\" 1")
+            lines.push(file_read(shared_h))
+        lines.push("# 2 \"" + src.replace("/", "\\\\") + "\" 2")
+        lines.push(file_read(src))
+        if not file_write(pre_out, lines.join("\n") + "\n"):
+            return ("", "failed to write preprocessed input", 1)
+        return ("", "", 0)
+    _sp_runner_events.push("compile")
+    val obj_out = _sp_arg_after(args, "-o")
+    val inp = _sp_arg_ending(args, ".i")
+    var kept: [text] = []
+    for line in file_read(inp).split("\n"):
+        val t = line.trim()
+        if t != "" and not t.starts_with("#"):
+            kept.push(t)
+    if not file_write(obj_out, "OBJ:" + kept.join("|")):
+        return ("", "failed to write object", 1)
+    ("", "", 0)
+
+fn _sp_push_u16(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+    out
+
+fn _sp_push_u32(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+    out.push(((v >> 16) & 255) as u8)
+    out.push(((v >> 24) & 255) as u8)
+    out
+
+fn _sp_build_coff_object(sym_names: [text]) -> [u8]:
+    var strtab: [u8] = [0x00, 0x00, 0x00, 0x00]
+    var offs: [i64] = []
+    for s in sym_names:
+        offs.push(strtab.len())
+        var idx = 0
+        while idx < s.byte_len():
+            strtab.push((s.byte_at(idx) & 255) as u8)
+            idx = idx + 1
+        strtab.push(0x00)
+    val slen = strtab.len()
+    strtab[0] = (slen & 255) as u8
+    strtab[1] = ((slen >> 8) & 255) as u8
+    strtab[2] = ((slen >> 16) & 255) as u8
+    strtab[3] = ((slen >> 24) & 255) as u8
+    var obj: [u8] = []
+    obj = _sp_push_u16(obj, 0x8664)
+    obj = _sp_push_u16(obj, 1)
+    obj = _sp_push_u32(obj, 0)
+    obj = _sp_push_u32(obj, 60)
+    obj = _sp_push_u32(obj, sym_names.len())
+    obj = _sp_push_u16(obj, 0)
+    obj = _sp_push_u16(obj, 0)
+    for b in [0x2e, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00]:
+        obj.push(b as u8)
+    var pad = 0
+    while pad < 32:
+        obj.push(0x00)
+        pad = pad + 1
+    for off in offs:
+        obj = _sp_push_u32(obj, 0)
+        obj = _sp_push_u32(obj, off)
+        obj = _sp_push_u32(obj, 0)
+        obj = _sp_push_u16(obj, 1)
+        obj = _sp_push_u16(obj, 0x20)
+        obj.push(2 as u8)
+        obj.push(0 as u8)
+    for b in strtab:
+        obj.push(b)
+    obj
+
+# @step: Prepare a clean Windows runtime cache fixture workspace
+fn prepare_windows_runtime_workspace(tag: text) -> text:
+    val root = _sp_scratch_dir(tag)
+    dir_create_all(root + "/cache")
+    dir_create_all(root + "/tc/bin")
+    dir_create_all(root + "/rt")
+    dir_create_all(root + "/out")
+    file_write(root + "/tc/bin/clang.exe", "llvm-mingw-clang-driver-v1")
+    file_write(root + "/rt/runtime.h", "ABI=v1")
+    file_write(root + "/rt/runtime_native.c", "MOD=native")
+    file_write(root + "/rt/runtime_alloc_observer.c", "MOD=alloc")
+    file_write(root + "/rt/runtime_fork.c", "MOD=fork")
+    root
+
+# @step: Execute batch runtime compilation for the fixture sources
+fn run_windows_runtime_batch(root: text, names: [text], srcs: [text], objs: [text]) -> RuntimeWindowsBatchCompileResultV1:
+    val cache = root + "/cache"
+    val compiler = root + "/tc/bin/clang.exe"
+    val comp_dig = file_hash_sha256_or_empty(compiler)
+    val toolchain = runtime_windows_cache_toolchain_v1(cache, compiler)
+    var argvs: [[text]] = []
+    var idx = 0
+    while idx < names.len():
+        argvs.push(["-c", "--target=x86_64-w64-windows-gnu", "-O2", "-I", root + "/rt", "-o", objs[idx], srcs[idx]])
+        idx = idx + 1
+    runtime_windows_cached_compile_batch_with_runner_v1(
+        cache, compiler, comp_dig, toolchain,
+        names, argvs, srcs, objs,
+        ["target=x86_64-pc-windows-gnu", "profile=core-c-bootstrap"],
+        4, false, _sp_mock_compiler_runner, {})
+
+# @step: Inspect COFF runtime callback symbols without external nm
+fn verify_coff_callback_owner(src_path: text, obj_path: text, missing_nm_path: text) -> Result<bool, text>:
+    val prev = env_get_nullable("SIMPLE_NM") ?? ""
+    env_set("SIMPLE_NM", missing_nm_path)
+    val outcome = runtime_tagged_callback_owner_v1(src_path, obj_path)
+    env_set("SIMPLE_NM", prev)
+    outcome
+
+describe "Windows Stage 2 one-module runtime cache and COFF admission":
+
+    it "compiles cold Windows runtime C units as a deduplicated batch and serves warm hits with zero spawns":
+        # @req REQ-STAGE2-WIN-PERF-001
+        step("Prepare a clean Windows runtime cache fixture workspace")
+        val root = prepare_windows_runtime_workspace("warm")
+        val names = ["runtime_native", "runtime_alloc_observer", "runtime_fork"]
+        val srcs = [root + "/rt/runtime_native.c", root + "/rt/runtime_alloc_observer.c", root + "/rt/runtime_fork.c"]
+        val objs = [root + "/out/runtime_native.o", root + "/out/runtime_alloc_observer.o", root + "/out/runtime_fork.o"]
+        _sp_runner_events = []
+        # @capture(exec): cold batch compilation result and shared header dependency map
+        step("Execute cold batch runtime compilation and publish the Windows bundle")
+        val cold_res = run_windows_runtime_batch(root, names, srcs, objs)
+        val compiler = root + "/tc/bin/clang.exe"
+        val toolchain = runtime_windows_cache_toolchain_v1(root + "/cache", compiler)
+        val published = runtime_windows_cache_publish_batch_v1(root + "/cache", compiler, toolchain, cold_res.pending_keys, cold_res.pending_objects)
+        val bkey = runtime_windows_bundle_key_v1(root + "/cache", file_hash_sha256_or_empty(compiler), toolchain, ["target=x86_64-pc-windows-gnu", "opt=2"], names)
+        val bundle_path = runtime_windows_bundle_publish_v1(root + "/cache", bkey, ".o", cold_res.bundle_keys, cold_res.verified_deps)
+        step("Verify cold batch outputs, shared plan reuse, and warm bundle lookup")
+        expect(cold_res.failed_error).to_equal("")
+        expect(published).to_equal(true)
+        expect(bundle_path != "").to_equal(true)
+        # oracle: 3 unique TUs sharing identical normalized flags reuse 2 plan checks instead of 6
+        expect(_sp_count_events("plan")).to_equal(2)
+        _sp_runner_events = []
+        val warm_paths = runtime_windows_bundle_warm_lookup_v1(root + "/cache", bkey, ".o", names)
+        val warm_objs = [root + "/out/w0.o", root + "/out/w1.o", root + "/out/w2.o"]
+        val warm_res = run_windows_runtime_batch(root, names, srcs, warm_objs)
+        # oracle: warm bundle lookup returns 1 object per input source (3 sources -> 3 objects)
+        expect(warm_paths.len()).to_equal(3)
+        expect(warm_res.failed_error).to_equal("")
+        # oracle: warm direct manifest hits emit 0 preprocess and 0 compile spawns
+        expect(_sp_count_events("preprocess")).to_equal(0)
+        # oracle: warm direct manifest hits emit 0 compile spawns
+        expect(_sp_count_events("compile")).to_equal(0)
+        val _rm = dir_remove_all(root)
+
+    it "verifies all required COFF callback runtime symbols in-process without spawning llvm-nm":
+        # @req REQ-STAGE2-WIN-PERF-002
+        step("Prepare a COFF object defining all twelve required tagged callback exports")
+        val root = prepare_windows_runtime_workspace("coff_ok")
+        val obj_path = root + "/out/runtime_native.o"
+        val required = [
+            "rt_tagged_add", "rt_value_int_wide", "rt_value_float", "rt_value_as_float",
+            "rt_closure_new", "rt_closure_func_ptr", "rt_closure_get_capture",
+            "rt_closure_set_capture", "rt_transient_array_scope_begin",
+            "rt_transient_array_scope_pause", "rt_transient_array_scope_end",
+            "rt_transient_array_scope_state_v1"
+        ]
+        file_write_bytes(obj_path, _sp_build_coff_object(required))
+        # @capture(exec): COFF symbol verification result with external nm disabled
+        step("Inspect COFF callback runtime symbols with external nm unavailable")
+        val verdict = verify_coff_callback_owner(root + "/rt/runtime_native.c", obj_path, root + "/missing-llvm-nm")
+        step("Verify admission succeeds in-process")
+        expect(verdict.is_ok()).to_equal(true)
+        val _rm = dir_remove_all(root)
+
+    it "rejects a failing runtime TU batch and a COFF object missing required callback exports instead of admitting partial state":
+        # @req REQ-STAGE2-WIN-PERF-003
+        step("Prepare a runtime batch containing a missing source file and an incomplete COFF object")
+        val root = prepare_windows_runtime_workspace("adverse")
+        val names = ["runtime_native", "runtime_missing"]
+        val srcs = [root + "/rt/runtime_native.c", root + "/rt/does_not_exist.c"]
+        val objs = [root + "/out/runtime_native.o", root + "/out/runtime_missing.o"]
+        # @capture(exec): batch failure message and COFF rejection reason
+        step("Execute the failing batch and verify the incomplete COFF object")
+        val batch_res = run_windows_runtime_batch(root, names, srcs, objs)
+        val bad_obj = root + "/out/runtime_native_bad.o"
+        file_write_bytes(bad_obj, _sp_build_coff_object(["rt_tagged_add"]))
+        val coff_verdict = verify_coff_callback_owner(root + "/rt/runtime_native.c", bad_obj, root + "/missing-llvm-nm")
+        step("Verify both fail closed without publishing partial pending keys")
+        expect(batch_res.failed_error != "").to_equal(true)
+        # oracle: failed batch returns 0 pending keys so partial entries are never published
+        expect(batch_res.pending_keys.len()).to_equal(0)
+        expect(coff_verdict.is_err()).to_equal(true)
+        expect(coff_verdict.unwrap_err()).to_contain("lacks defined function")
+        val _rm = dir_remove_all(root)

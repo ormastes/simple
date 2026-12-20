@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+runner="$root/scripts/os/run_simpleos_cortex_m33_qemu.shs"
+work=$(mktemp -d "${TMPDIR:-/tmp}/cortex-m33-phases.XXXXXX")
+trap 'chmod u+r "$work/unreadable.elf" 2>/dev/null || :; rm -r "$work"' EXIT HUP INT TERM
+
+refuse() {
+    message=$1
+    shift
+    code=0
+    "$@" >"$work/output" 2>&1 || code=$?
+    if [ "$code" -eq 0 ] || ! grep -Fq -- "$message" "$work/output" ||
+       grep -Fq '[cm33] Launching QEMU' "$work/output"; then
+        cat "$work/output" >&2
+        echo "FAIL: expected pre-QEMU refusal ($message), got $code" >&2
+        exit 1
+    fi
+}
+
+refuse 'mutually exclusive' sh "$runner" --no-build --build-only --smoke
+refuse 'ELF missing, empty or unreadable' env SIMPLEOS_CM33_ELF="$work/missing.elf" sh "$runner" --no-build --smoke
+: >"$work/empty.elf"
+refuse 'ELF missing, empty or unreadable' env SIMPLEOS_CM33_ELF="$work/empty.elf" sh "$runner" --no-build --smoke
+printf 'nonempty\n' >"$work/unreadable.elf"
+chmod 000 "$work/unreadable.elf"
+if [ -r "$work/unreadable.elf" ]; then
+    echo 'ERROR: unreadable-image test requires an unprivileged host user' >&2
+    exit 2
+fi
+refuse 'ELF missing, empty or unreadable' env SIMPLEOS_CM33_ELF="$work/unreadable.elf" sh "$runner" --no-build --smoke
+refuse 'policy object build failed' env SIMPLE_BIN=/bin/false SIMPLEOS_CM33_ELF="$work/failed.elf" sh "$runner" --build-only --smoke
+test ! -e "$work/failed.elf"
+printf '%s\n' 'PASS — five Cortex-M33 phase refusal cases'

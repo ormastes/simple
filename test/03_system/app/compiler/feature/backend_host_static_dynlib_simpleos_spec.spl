@@ -1,0 +1,255 @@
+# Purpose and audience: executable SSpec system tests for host-only static backend
+# composition, stage 3/4 dynlib policy, dual-mode provider admission, and SimpleOS contracts.
+# @req REQ-HOST-DYN-SIMPLEOS-001
+# @req REQ-HOST-DYN-SIMPLEOS-002
+# @req REQ-HOST-DYN-SIMPLEOS-003
+# @req REQ-HOST-DYN-SIMPLEOS-004
+# @tag:unix
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all, dir_remove_all, process_run}
+use app.build.targets.build_targets.{parse_targets_text, find_target, BACKEND_PROVIDER_ABI_VERSION}
+use app.build.targets.provider_entry.{render_provider_descriptor, emit_provider_sidecar}
+use app.build.targets.provider_gate.{provider_gate, provider_sidecar_path, parse_provider_descriptor}
+use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_ABI_VERSION_V1, BackendRole, BackendCapability, BackendPluginRequestV1}
+use compiler.common.backend_plugin.receipt.{validate_backend_plugin_request, backend_plugin_receipt}
+use compiler.backend.static_backend_registry.{resolve_backend_composition_mode_v1, backend_composition_receipt_v1, format_backend_composition_receipt_v1}
+use std.common.trace.observer_contract_v1.{TraceInstrumentationV1, TraceBackendV1, TraceFailureV1}
+use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, trace_build_route_v1}
+
+fn _simpleos_scratch_root() -> text:
+    "build/tmp/backend_host_static_dynlib_simpleos_spec"
+
+fn _cleanup_simpleos_scratch():
+    val root = _simpleos_scratch_root()
+    if file_exists(root):
+        dir_remove_all(root)
+
+fn _simpleos_line_index(src: text, needle: text) -> i64:
+    var idx = 0
+    for raw_line in src.split("\n"):
+        if raw_line.contains(needle):
+            return idx
+        idx = idx + 1
+    -1
+
+fn _simpleos_targets_sdn(output_path: text) -> text:
+    "group backends_c:\n" +
+    "    default: false\n" +
+    "    members: //backend:c\n\n" +
+    "target //backend:c:\n" +
+    "    kind: shared\n" +
+    "    entry: src/plugins/backend_c/c_backend.spl\n" +
+    "    output: " + output_path + "\n"
+
+fn _is_unsupported_target(target: text, inst: TraceInstrumentationV1, bk: TraceBackendV1) -> bool:
+    val res = trace_build_route_v1(target, inst, bk)
+    match res:
+        case Err(TraceFailureV1.UnsupportedTarget): true
+        case _: false
+
+fn _is_route_off(target: text) -> bool:
+    val res = trace_build_route_v1(target, TraceInstrumentationV1.Off, TraceBackendV1.None)
+    match res:
+        case Ok(route): route.kind == TraceBuildRouteKindV1.Off
+        case _: false
+
+describe "Backend host static + dynlib policy (SimpleOS)":
+    it "REQ-HOST-DYN-SIMPLEOS-001: resolves Stage 3 policy across all 3 SimpleOS CPU profiles and refuses cross-CPU mismatch":
+        val profiles: [(text, text, text)] = [
+            ("simpleos-x86_64", "x86_64-unknown-simpleos", "libsimple-primitive-simpleos-x86_64.a"),
+            ("simpleos-aarch64", "aarch64-unknown-simpleos", "libsimple-primitive-simpleos-aarch64.a"),
+            ("simpleos-riscv64", "riscv64gc-unknown-simpleos", "libsimple-primitive-simpleos-riscv64.a")
+        ]
+        for item in profiles:
+            val sim_host = item.0
+            val triple = item.1
+            val archive = item.2
+            step "Evaluate Stage 3 policy env for " + sim_host
+            val (out, err, code) = process_run("sh", [
+                "scripts/bootstrap/stage3-native-host-link-policy.shs",
+                "--simulate-host=" + sim_host,
+                "--print-env"
+            ])
+            expect(code).to_equal(0)
+            expect(out).to_contain("STAGE3_RESOLVED_TARGET=\"" + triple + "\"")
+            expect(out).to_contain("SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE=\"" + archive + "\"")
+            expect(out).to_contain("SIMPLE_STAGE3_LIB_DYNLIB=\"1\"")
+            expect(out).to_contain("SIMPLE_STAGE3_NATIVE_HOST_MATCH=\"1\"")
+
+        step "Verify host-only composition receipt matches Stage 3 marker"
+        expect(resolve_backend_composition_mode_v1("", "1")).to_equal("host-only")
+        val receipt = backend_composition_receipt_v1("host-only", "llvm-cranelift", false)
+        val formatted = format_backend_composition_receipt_v1(receipt)
+        expect(formatted).to_contain("composition_mode: host-only")
+        expect(formatted).to_contain("optional_static_backends_installed: false")
+
+        step "Verify cross-CPU mismatch (riscv64 target on simpleos-x86_64 host) is refused"
+        val (out_mis, err_mis, code_mis) = process_run("sh", [
+            "scripts/bootstrap/stage3-native-host-link-policy.shs",
+            "--simulate-host=simpleos-x86_64",
+            "--target=riscv64gc-unknown-simpleos",
+            "--check"
+        ])
+        expect(code_mis).to_be_greater_than(0)
+        expect(out_mis + err_mis).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
+        expect(out_mis + err_mis).to_contain("native_host_match=false")
+
+    it "REQ-HOST-DYN-SIMPLEOS-002: passes build-phase3-phase4.shs path-check across x86_64, aarch64, and riscv64 (Tier 1 plain-debug xray=0 until bm_spy_emitter lowering)":
+        val profiles: [(text, text, text)] = [
+            ("simpleos-x86_64", "x86_64", "x86_64-unknown-simpleos"),
+            ("simpleos-aarch64", "aarch64", "aarch64-unknown-simpleos"),
+            ("simpleos-riscv64", "riscv64", "riscv64gc-unknown-simpleos")
+        ]
+        for item in profiles:
+            val sim_host = item.0
+            val cpu = item.1
+            val triple = item.2
+            step "Run build-phase3-phase4.shs --path-check for " + sim_host
+            val (out, err, code) = process_run("sh", [
+                "scripts/bootstrap/build-phase3-phase4.shs",
+                "--path-check",
+                "--phase=all",
+                "--simulate-host=" + sim_host
+            ])
+            expect(code).to_equal(0)
+            expect(out).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=0|")
+            expect(out).to_contain("step=verify-dynlib-units-no-extra-backends")
+            expect(out).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=0|release=0|")
+            expect(out).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=0|release=0|")
+            expect(out).to_contain("step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=0|release=0|")
+            expect(out).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+            expect(out).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+            expect(out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=simpleos|cpu=" + cpu + "|target=" + triple + "|actions=17|status=PASS")
+
+            val idx_dbg = _simpleos_line_index(out, "step=cli-debug-xray|")
+            val idx_dyn_dbg = _simpleos_line_index(out, "step=dynlib-backends-debug|")
+            val idx_dyn_san = _simpleos_line_index(out, "step=dynlib-backends-sanity|")
+            val idx_rel = _simpleos_line_index(out, "step=cli-release|")
+            val idx_dyn_rel = _simpleos_line_index(out, "step=dynlib-backends-release|")
+            expect(idx_dbg).to_be_greater_than(-1)
+            expect(idx_dyn_dbg).to_be_greater_than(idx_dbg)
+            expect(idx_dyn_san).to_be_greater_than(idx_dyn_dbg)
+            expect(idx_rel).to_be_greater_than(idx_dyn_san)
+            expect(idx_dyn_rel).to_be_greater_than(idx_rel)
+
+        val (dr_sos, _dr_err, dr_code) = process_run("sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--dry-run",
+            "--phase=all",
+            "--simulate-host=simpleos-x86_64"
+        ])
+        expect(dr_sos).to_contain("P4_LINK_MODE=one-binary")
+        expect(dr_sos).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,lean,lua,vhdl")
+        expect(dr_code).to_equal(0)
+
+    it "REQ-HOST-DYN-SIMPLEOS-003: verifies dual-mode cross-hosted admission and in-guest self-hosted Linux .so rejection":
+        _cleanup_simpleos_scratch()
+        val scratch = _simpleos_scratch_root()
+        expect(dir_create_all(scratch)).to_equal(true)
+        expect(BACKEND_PROVIDER_ABI_VERSION).to_equal(BACKEND_PLUGIN_ABI_VERSION_V1)
+
+        step "Cross-hosted mode: admit darwin/linux host provider while targeting riscv64gc-unknown-simpleos"
+        val cross_hosts: [text] = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+        for host_triple in cross_hosts:
+            val case_dir = scratch + "/cross_" + host_triple
+            val receipt_dir = case_dir + "/receipts"
+            val artifact = case_dir + "/backend_c-v1.dylib"
+            expect(dir_create_all(case_dir)).to_equal(true)
+            expect(file_write(artifact, "HOST-PROVIDER-" + host_triple)).to_equal(true)
+
+            val ts = parse_targets_text(_simpleos_targets_sdn(artifact))
+            val target = ts.targets[find_target(ts, "//backend:c")]
+            expect(emit_provider_sidecar("backends_c", artifact, host_triple)).to_equal("")
+            expect(provider_gate(ts, target, artifact, artifact, host_triple, receipt_dir)).to_equal("")
+
+            val req = BackendPluginRequestV1(
+                role: BackendRole.CompilerAot,
+                backend_name: "c",
+                target: "riscv64gc-unknown-simpleos",
+                cpu: "rv64gc",
+                features: [],
+                optimization: "O2",
+                mir_abi_digest: "mir-abi-v1",
+                required_capabilities: [BackendCapability.ObjectEmit, BackendCapability.CrossTarget],
+                plugin_path: artifact,
+                has_plugin_path: true
+            )
+            expect(validate_backend_plugin_request(req).is_ok()).to_equal(true)
+
+        step "In-guest self-hosted mode: riscv64gc-unknown-simpleos rejects Linux .so sidecar with SPL-PROVIDER-ABI-001"
+        val linux_dir = scratch + "/guest_reject_linux"
+        val linux_so = linux_dir + "/backend_c-v1.so"
+        expect(dir_create_all(linux_dir)).to_equal(true)
+        expect(file_write(linux_so, "ELF-LINUX-PROVIDER")).to_equal(true)
+        val linux_ts = parse_targets_text(_simpleos_targets_sdn(linux_so))
+        val linux_target = linux_ts.targets[find_target(linux_ts, "//backend:c")]
+        expect(emit_provider_sidecar("backends_c", linux_so, "x86_64-unknown-linux-gnu")).to_equal("")
+
+        val refusal = provider_gate(
+            linux_ts, linux_target, linux_so, linux_so,
+            "riscv64gc-unknown-simpleos", linux_dir + "/receipts"
+        )
+        expect(refusal).to_start_with("SPL-PROVIDER-ABI-001")
+        expect(refusal).to_contain("triple-mismatch")
+
+        step "In-guest self-hosted mode: matching riscv64gc-unknown-simpleos sidecar is admitted"
+        val guest_dir = scratch + "/guest_native"
+        val guest_so = guest_dir + "/backend_c-v1.so"
+        expect(dir_create_all(guest_dir)).to_equal(true)
+        expect(file_write(guest_so, "ELF-SIMPLEOS-PROVIDER")).to_equal(true)
+        val guest_ts = parse_targets_text(_simpleos_targets_sdn(guest_so))
+        val guest_target = guest_ts.targets[find_target(guest_ts, "//backend:c")]
+        expect(emit_provider_sidecar("backends_c", guest_so, "riscv64gc-unknown-simpleos")).to_equal("")
+        expect(provider_gate(
+            guest_ts, guest_target, guest_so, guest_so,
+            "riscv64gc-unknown-simpleos", guest_dir + "/receipts"
+        )).to_equal("")
+
+        _cleanup_simpleos_scratch()
+
+    it "REQ-HOST-DYN-SIMPLEOS-004: verifies SimpleOS SMF role-2 dynload contract, guest_dlopen, BmSpyDrainV1 + ingest(), and plain-debug lowering boundary":
+        step "Inspect SimpleOS SMF role-2 dynload contract across gui_perf, kernel loader, os/smf session, startup bridge, and smf_enums"
+        val smf_dynload_src = file_read("src/app/gui_perf/simpleos_smf_dynload.spl")
+        expect(smf_dynload_src).to_contain("class GuiSimpleOsSmfDynloadEvidence:")
+        expect(smf_dynload_src).to_contain("fn gui_simpleos_smf_dynload_probe(path: text, bytes: [u8], symbol_name: text) -> GuiSimpleOsSmfDynloadEvidence:")
+        expect(smf_dynload_src).to_contain("loader_dynopen_smf_library_bytes_for_arch")
+
+        val loader_api_src = file_read("src/os/kernel/loader/loader_api.spl")
+        expect(loader_api_src).to_contain("fn loader_dynopen_smf_library_bytes_for_arch(path: text, bytes: [u8], arch: Architecture) -> i64:")
+        expect(loader_api_src).to_contain("fn loader_dynsym(handle: i64, name: text) -> i64:")
+        expect(loader_api_src).to_contain("fn loader_dynsym_is_process_callable(handle: i64, name: text) -> bool:")
+        expect(loader_api_src).to_contain("fn loader_dynclose(handle: i64) -> i64:")
+
+        val dynsmf_sess_src = file_read("src/os/smf/dynsmf_session.spl")
+        expect(dynsmf_sess_src).to_contain("class DynSmfSession:")
+        expect(dynsmf_sess_src).to_contain("fn dynsmf_default_manifest() -> [DynSmfManifestEntry]:")
+
+        val dynsmf_bridge_src = file_read("src/app/startup/dynsmf_component_bridge.spl")
+        expect(dynsmf_bridge_src).to_contain("fn dynsmf_component_catalog(")
+        expect(dynsmf_bridge_src).to_contain("fn dynsmf_component_startup_plan(")
+
+        val smf_enums_src = file_read("src/compiler/70.backend/linker/smf_enums.spl")
+        expect(smf_enums_src).to_contain("enum Platform:")
+        expect(smf_enums_src).to_contain("enum Arch:")
+
+        step "Inspect guest_dlopen.spl freestanding loader contract"
+        val guest_src = file_read("src/lib/nogc_sync_mut/sffi/guest_dlopen.spl")
+        expect(guest_src).to_contain("struct DlopenResult:")
+        expect(guest_src).to_contain("pub fn guest_dlopen(path: text) -> DlopenResult:")
+        expect(guest_src).to_contain("pub fn guest_dlsym(handle: i64, symbol: text) -> i64:")
+        expect(guest_src).to_contain("pub fn guest_dlclose(handle: i64) -> bool:")
+
+        step "Inspect bm_spy_drain_v1.spl and xray_spy_v1.spl baremetal spy drain contract"
+        val drain_src = file_read("src/lib/nogc_sync_mut/trace/bm_spy_drain_v1.spl")
+        expect(drain_src).to_contain("pub class BmSpyDrainV1:")
+        expect(drain_src).to_contain("me drain() -> Result<[TraceEventV1], TraceFailureV1>:")
+
+        val spy_src = file_read("src/lib/nogc_sync_mut/trace/xray_spy_v1.spl")
+        expect(spy_src).to_contain("BmSpyDrainV1")
+        expect(spy_src).to_contain("me ingest(events: [TraceEventV1]) -> Result<i64, TraceFailureV1>:")
+
+        step "Verify trace_build_route_v1 fails closed with UnsupportedTarget on riscv64gc-unknown-simpleos (runs plain debug until bm_spy_emitter lowering lands)"
+        expect(_is_unsupported_target("riscv64gc-unknown-simpleos", TraceInstrumentationV1.Dynamic, TraceBackendV1.Llvm)).to_equal(true)
+        expect(_is_unsupported_target("riscv64gc-unknown-simpleos", TraceInstrumentationV1.AlwaysOn, TraceBackendV1.Simple)).to_equal(true)
+        expect(_is_route_off("riscv64gc-unknown-simpleos")).to_equal(true)

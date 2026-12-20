@@ -1,0 +1,60 @@
+# @cover src/lib/nogc_sync_mut/js/engine/jobs/coroutine.spl
+#
+# Coroutine walker coverage for for-in, for-of, switch, do-while, labeled
+# break/continue across await/yield, yield* in async generators (todo 614),
+# and per-iteration for (let ...) bindings across await (todo 615).
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.interpreter_async.*
+
+fn co_log(body: text) -> text:
+    val src = r"var __r = ''; function log(x) { __r = __r + ' ' + x; } " + body
+    val logger = JsLogger.new("js-coroutine-control-flow-spec", LogLevel.Error)
+    match JsParser.new(src, logger).parse_program():
+        Ok(statements):
+            var interp = JsInterpreter.new(logger)
+            interp.node_compat_enabled = false
+            interp.setup_globals()
+            var tail = ""
+            match interp.execute(statements):
+                Ok(_):
+                    match interp.run_until_idle(10000):
+                        Ok(_): tail = ""
+                        Err(e): tail = " LOOP-ERR:" + e
+                Err(e): tail = " EXEC-ERR:" + e.message
+            match interp.lookup_global_value("__r"):
+                Some(v): js_to_string(v).trim() + tail
+                None: "<no log>" + tail
+        Err(e): "PARSE-ERR:" + e.message
+
+describe "JS coroutine walker control flow and lexical loops":
+    it "resumes await and yield inside for-in loops":
+        expect(co_log(r"async function f() { var o = {a: 1, b: 2, c: 3}; for (let k in o) { await null; log(k + ':' + o[k]); } } f();")).to_equal("a:1 b:2 c:3")
+        expect(co_log(r"async function f() { var o = {x: 10, y: 20, z: 30}; for (var k in o) { if (k === 'y') continue; await null; log(k); if (k === 'x') continue; break; } log('after:' + k); } f();")).to_equal("x z after:z")
+        expect(co_log(r"function* g() { var o = {p: 1, q: 2}; for (const k in o) { yield k; } } for (const x of g()) log(x);")).to_equal("p q")
+
+    it "resumes await inside for-of loops with var and let":
+        expect(co_log(r"async function f() { var fns = []; for (let x of [1, 2, 3]) { await null; fns.push(() => x); } log(fns.map(fn => fn()).join(',')); } f();")).to_equal("1,2,3")
+        expect(co_log(r"async function f() { for (var x of [4, 5]) { await null; log(x); } log('end:' + x); } f();")).to_equal("4 5 end:5")
+
+    it "gives each iteration of for (let ...) its own binding across await":
+        expect(co_log(r"async function f() { var fns = []; for (let i = 0; i < 3; i++) { await null; fns.push(() => i); } log(fns.map(fn => fn()).join(',')); } f();")).to_equal("0,1,2")
+        expect(co_log(r"async function f() { var fns = []; for (let i = 0, j = 10; i < 3; i++, j--) { await null; fns.push(() => i + ':' + j); } log(fns.map(fn => fn()).join(',')); } f();")).to_equal("0:10,1:9,2:8")
+        expect(co_log(r"function* g() { var fns = []; for (let i = 0; i < 3; i++) { yield i; fns.push(() => i); } return fns.map(fn => fn()).join(','); } var it = g(); log(it.next().value); log(it.next().value); log(it.next().value); log(it.next().value);")).to_equal("0 1 2 0,1,2")
+
+    it "resumes await and yield inside switch and do-while":
+        expect(co_log(r"async function f(k) { switch (await Promise.resolve(k)) { case 1: await null; log('one'); case 2: await null; log('two'); break; default: await null; log('def'); } } f(1).then(() => f(9));")).to_equal("one two def")
+        expect(co_log(r"async function f() { var i = 0; do { await null; i++; log(i); } while (i < 3); } f();")).to_equal("1 2 3")
+
+    it "supports labelled continue and break across await":
+        expect(co_log(r"async function f() { outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { await null; if (j === 1) continue outer; if (i === 2 && j === 0) break outer; log(i + ',' + j); } } log('done'); } f();")).to_equal("0,0 1,0 done")
+
+    it "supports yield* inside async generators for async and sync iterables":
+        expect(co_log(r"async function* inner() { yield 1; await null; yield 2; return 'fin'; } async function* outer() { const res = yield* inner(); yield res; } (async () => { for await (const x of outer()) log(x); })();")).to_equal("1 2 fin")
+        expect(co_log(r"async function* ag() { yield* [Promise.resolve('a'), 'b']; } (async () => { for await (const x of ag()) log(x); })();")).to_equal("a b")
+        expect(co_log(r"async function* inner() { try { yield 1; yield 2; } catch (e) { log('c:' + e); yield 3; } } async function* outer() { yield* inner(); } var it = outer(); it.next().then(r => { log(r.value); return it.throw('boom'); }).then(r => { log(r.value); return it.next(); }).then(r => log(r.done));")).to_equal("1 c:boom 3 true")

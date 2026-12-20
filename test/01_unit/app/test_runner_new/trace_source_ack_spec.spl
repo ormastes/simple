@@ -1,0 +1,40 @@
+use std.spec.{describe, it, expect}
+use std.common.traceability.run_plan.{TracePlannedCase, trace_plan_with_sources}
+use std.common.traceability.run_request.{TraceRunRequest, materialize_trace_run_plan}
+use std.common.traceability.run_preparation.{build_trace_run_preparation, encode_trace_run_preparation}
+use app.test_runner_new.trace_preparation.{verify_trace_preparation_output}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.database.test_extended.database.{TestDatabaseExtended}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+
+describe "Parent and TestDB source agreement":
+    it "binds the acknowledgement to prepared bytes and rejects a later replacement":
+        val dir = "target/trace-source-ack"
+        dir_remove_all(dir)
+        dir_create_all(dir)
+        val path = dir + "/test.spl"
+        file_write(path, "first")
+        var owner = RunnerTestDb(db: TestDatabaseExtended.create(dir + "/test_db.sdn"), current_run_id: "")
+        val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect",
+            binary_id: "worker-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            cases: [TracePlannedCase(case_id: "case", test_path: path, case_name: "work", test_definition_id: "def", lane_id: "lane")])
+        val plan = owner.prepare_trace_request(request).unwrap()
+        val ack = encode_trace_run_preparation(build_trace_run_preparation(request, plan).unwrap()).unwrap()
+        val checked = verify_trace_preparation_output(request, ack, 0).unwrap()
+        expect(checked.cases[0].source_sha256.len()).to_equal(64)
+        file_write(path, "second")
+        expect(verify_trace_preparation_output(request, ack, 0).is_err()).to_equal(true)
+        dir_remove_all(dir)
+
+    it "compares requested identities even when the stored plan adds source pins":
+        val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect",
+            binary_id: "worker-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            cases: [TracePlannedCase(case_id: "case", test_path: "fixture.spl", case_name: "work", test_definition_id: "def", lane_id: "lane")])
+        val intent = materialize_trace_run_plan(request, "run").unwrap()
+        var hashes: Dict<text, text> = {}
+        hashes["fixture.spl"] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        var changed = trace_plan_with_sources(intent, hashes)
+        changed.configuration_id = "different"
+        expect(build_trace_run_preparation(request, changed).unwrap_err()).to_contain("differs from the exact request")
+        expect(request.cases[0].source_sha256).to_equal("")

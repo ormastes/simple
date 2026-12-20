@@ -1,0 +1,172 @@
+"""
+## Purpose and audience
+Purpose: a P3 cluster of layout / transform parity defects, each pinned to
+Chrome 159 at device scale 1 and 4:
+Q1 a class-rule `transform` must reach every element the rule matches (the
+second and third `.w` are containing blocks of their fixed descendants);
+Q2 an absolutely / fixed positioned box with a `translate(5px,3px)` (class
+rule or inline) paints translated; Q3 a static box with `left` / `top` and a
+transform moves by the translation only (insets do not apply to a static
+box); Q4 `height:.1em` on a 600px / 40em font block is 0.1 of that font
+size, not the viewport; Q5 `height:%` / `width:%` of a fixed box inside an
+abs box inside a transformed box resolve against the transformed box.
+Audience: style cascade (`simple_web_html_layout_renderer_declarations.spl`),
+decl_apply, layout_engine (`abspos_containing_block_pass`) and paint.
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --window-size=400,300`, screenshots at
+device scale 1 and 4, measured 2026-11-29: device bounding box and pixel
+count of #aa0000 in each CSS region.
+
+| page | region | Chrome CSS bbox |
+|------|--------|-----------------|
+| Q1 | thirds | 22..117 20..99, 150..249 20..99, 270..279 10..59 |
+| Q2 | quarters | 25..64 23..52, 225..264 23..52, 25..64 163..192, 225..264 163..192 |
+| Q3 | halves | 285..324 75..104, 85..124 205..234 |
+| Q4 | whole | 0..399 0..59 |
+| Q4B | whole | 0..319 0..63 |
+| Q5 | halves | 10..19 10..69, 150..209 240..269 |
+| Q6 | quarters (rows 0..100, 100..300) | 25..64 23..52, 225..264 23..52, 25..64 113..142, 225..264 113..142 |
+| Q10 | whole: two `.c{contain:size}` boxes (50px child) + 10px markers | 0..39 0..19 |
+| Q11 | whole: `line-height:.5` and `.25` on a 40px font (1px inline-block strut), cols 100..400 and 0..100 | 100..399 0..22, 0..99 0..60 |
+"""
+
+"""
+Traceability: REQ-WEB-001 — CSS transforms, insets and em lengths match Chrome 159.
+"""
+# @tag: unit, browser_engine, device_scale, layout, paint, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_decl_apply.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 300
+
+val Q1: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.w{{position:absolute;top:10px;width:120px;height:100px;transform:translateX(0)}}</style></head><body><div class=\"w\" style=\"left:10px\"><div style=\"position:fixed;inset:10%;background:#aa0000\"></div></div><div class=\"w\" style=\"left:140px\"><div style=\"position:fixed;left:10px;right:10px;top:10px;bottom:10px;background:#aa0000\"></div></div><div class=\"w\" style=\"left:270px\"><div style=\"position:fixed;left:0;top:0;width:10px;height:50%;background:#aa0000\"></div></div></body></html>"
+val Q2: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.t{{position:absolute;width:40px;height:30px;background:#aa0000;transform:translate(5px,3px)}}</style></head><body><div class=\"t\" style=\"left:20px;top:20px\"></div><div class=\"t\" style=\"left:220px;top:20px\"></div><div style=\"position:absolute;left:20px;top:160px;width:40px;height:30px;background:#aa0000;transform:translate(5px,3px)\"></div><div style=\"position:fixed;left:220px;top:160px;width:40px;height:30px;background:#aa0000;transform:translate(5px,3px)\"></div></body></html>"
+val Q3: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"margin-left:280px;margin-top:70px;width:40px;height:30px;left:10px;top:10px;transform:translate(5px,5px);background:#aa0000\"></div><div style=\"position:static;margin-left:80px;margin-top:100px;width:40px;height:30px;left:10px;top:10px;transform:translate(5px,5px);background:#aa0000\"></div></body></html>"
+val Q4: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"font-size:600px;height:.1em;background:#aa0000\"></div></body></html>"
+val Q4B: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"font-size:40em;line-height:1\"><div style=\"width:.5em;height:.1em;background:#aa0000\"></div></div></body></html>"
+val Q5: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"position:absolute;left:10px;top:10px;width:200px;height:120px;transform:translateX(0)\"><div style=\"position:absolute;left:20px;top:20px;width:100px;height:60px\"><div style=\"position:fixed;left:0;top:0;width:10px;height:50%;background:#aa0000\"></div></div></div><div style=\"position:absolute;left:10px;top:150px;width:200px;height:120px;transform:translateX(0)\"><div style=\"position:absolute;left:20px;top:20px;width:100px;height:60px\"><div style=\"position:fixed;right:0;bottom:0;width:30%;height:25%;background:#aa0000\"></div></div></div></body></html>"
+val Q6: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.a{{position:absolute;left:20px;top:20px;width:40px;height:30px;background:#aa0000;transform:translate(5px,3px)}}.b{{position:absolute;left:220px;top:20px;width:40px;height:30px;background:#aa0000}}.c{{width:40px;height:30px;background:#aa0000;transform:translate(5px,3px)}}.d{{width:40px;height:30px;left:10px;top:10px;background:#aa0000}}</style></head><body><div class=\"a\"></div><div class=\"b\" style=\"transform:translate(5px,3px)\"></div><div class=\"c\" style=\"margin-left:20px;margin-top:110px;left:10px;top:10px\"></div><div class=\"d\" style=\"margin-left:220px;margin-top:-30px;transform:translate(5px,3px)\"></div></body></html>"
+val Q10: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.c{{contain:size;width:40px;background:#aa0000}}.m{{width:40px;height:10px;background:#aa0000}}</style></head><body><div class=\"c\"><div style=\"height:50px\"></div></div><div class=\"m\"></div><div class=\"c\"><div style=\"height:50px\"></div></div><div class=\"m\"></div></body></html>"
+val Q11: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"font-size:40px;line-height:.5;background:#aa0000\"><span style=\"display:inline-block;width:1px\"></span></div><div style=\"font-size:40px;line-height:.25;margin-top:20px;width:100px;background:#aa0000\"><span style=\"display:inline-block;width:1px\"></span></div></body></html>"
+
+fn _render(page: text, k: i32) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, CSS_W, CSS_H, k, "cpu_simd")
+
+# "x0..x1 y0..y1 n=<count>" device bounding box of #aa0000 in a CSS rect.
+fn _bbox_in(px: [u32], k: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> text:
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var n = 0
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if (px[y * w + x] & 0xFFFFFFu32) == 0xAA0000u32:
+                n = n + 1
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f} n={n}"
+
+fn _whole(page: text, k: i32) -> text:
+    _bbox_in(_render(page, k), k, 0, 0, CSS_W, CSS_H)
+
+fn _rows(page: text, k: i32) -> text:
+    val px = _render(page, k)
+    val t = _bbox_in(px, k, 0, 0, CSS_W, 150)
+    val b = _bbox_in(px, k, 0, 150, CSS_W, CSS_H)
+    "{t} | {b}"
+
+fn _thirds(page: text, k: i32) -> text:
+    val px = _render(page, k)
+    val a = _bbox_in(px, k, 0, 0, 135, CSS_H)
+    val b = _bbox_in(px, k, 135, 0, 265, CSS_H)
+    val c = _bbox_in(px, k, 265, 0, CSS_W, CSS_H)
+    "{a} | {b} | {c}"
+
+fn _quarters(page: text, k: i32) -> text:
+    val px = _render(page, k)
+    val a = _bbox_in(px, k, 0, 0, 200, 150)
+    val b = _bbox_in(px, k, 200, 0, CSS_W, 150)
+    val c = _bbox_in(px, k, 0, 150, 200, CSS_H)
+    val d = _bbox_in(px, k, 200, 150, CSS_W, CSS_H)
+    "{a} | {b} | {c} | {d}"
+
+fn _quarters_q6(page: text, k: i32) -> text:
+    val px = _render(page, k)
+    val a = _bbox_in(px, k, 0, 0, 200, 100)
+    val b = _bbox_in(px, k, 200, 0, CSS_W, 100)
+    val c = _bbox_in(px, k, 0, 100, 200, CSS_H)
+    val d = _bbox_in(px, k, 200, 100, CSS_W, CSS_H)
+    "{a} | {b} | {c} | {d}"
+
+describe "A class-rule transform reaches every element it matches (Chrome 159)":
+    it "AC-1: Q1 second and third .w are fixed containing blocks, k=1":
+        expect(_thirds(Q1, 1)).to_equal("22..117 20..99 n=7680 | 150..249 20..99 n=8000 | 270..279 10..59 n=500")
+    it "AC-2: Q1 second and third .w are fixed containing blocks, k=4":
+        expect(_thirds(Q1, 4)).to_equal("88..471 80..399 n=122880 | 600..999 80..399 n=128000 | 1080..1119 40..239 n=8000")
+
+describe "An out-of-flow box paints its translate (Chrome 159)":
+    it "AC-3: Q2 class and inline translate on abs / fixed boxes, k=1":
+        expect(_quarters(Q2, 1)).to_equal("25..64 23..52 n=1200 | 225..264 23..52 n=1200 | 25..64 163..192 n=1200 | 225..264 163..192 n=1200")
+    it "AC-4: Q2 class and inline translate on abs / fixed boxes, k=4":
+        expect(_quarters(Q2, 4)).to_equal("100..259 92..211 n=19200 | 900..1059 92..211 n=19200 | 100..259 652..771 n=19200 | 900..1059 652..771 n=19200")
+
+describe "A static transformed box ignores left / top (Chrome 159)":
+    it "AC-5: Q3 static box moves by its translate only, k=1":
+        expect(_rows(Q3, 1)).to_equal("285..324 75..104 n=1200 | 85..124 205..234 n=1200")
+    it "AC-6: Q3 static box moves by its translate only, k=4":
+        expect(_rows(Q3, 4)).to_equal("1140..1299 300..419 n=19200 | 340..499 820..939 n=19200")
+
+describe "An em height on a huge font resolves against that font (Chrome 159)":
+    it "AC-7: Q4 font-size:600px height:.1em is 60px tall, k=1":
+        expect(_whole(Q4, 1)).to_equal("0..399 0..59 n=24000")
+    it "AC-8: Q4 font-size:600px height:.1em is 60px tall, k=4":
+        expect(_whole(Q4, 4)).to_equal("0..1599 0..239 n=384000")
+    it "AC-9: Q4B 40em font, width:.5em height:.1em, k=1":
+        expect(_whole(Q4B, 1)).to_equal("0..319 0..63 n=20480")
+    it "AC-10: Q4B 40em font, width:.5em height:.1em, k=4":
+        expect(_whole(Q4B, 4)).to_equal("0..1279 0..255 n=327680")
+
+describe "A fixed box in an abs box in a transformed box sizes against the transformed box (Chrome 159)":
+    it "AC-11: Q5 height:50%, and width:30% height:25% right/bottom:0, k=1":
+        expect(_rows(Q5, 1)).to_equal("10..19 10..69 n=600 | 150..209 240..269 n=1800")
+    it "AC-12: Q5 height:50%, and width:30% height:25% right/bottom:0, k=4":
+        expect(_rows(Q5, 4)).to_equal("40..79 40..279 n=9600 | 600..839 960..1079 n=28800")
+
+describe "A translate split across class and inline declarations (Chrome 159)":
+    it "AC-13: Q6 abs and static boxes, transform and insets from different sources, k=1":
+        expect(_quarters_q6(Q6, 1)).to_equal("25..64 23..52 n=1200 | 225..264 23..52 n=1200 | 25..64 113..142 n=1200 | 225..264 113..142 n=1200")
+    it "AC-14: Q6 abs and static boxes, transform and insets from different sources, k=4":
+        expect(_quarters_q6(Q6, 4)).to_equal("100..259 92..211 n=19200 | 900..1059 92..211 n=19200 | 100..259 452..571 n=19200 | 900..1059 452..571 n=19200")
+
+fn _q11(page: text, k: i32) -> text:
+    val px = _render(page, k)
+    val a = _bbox_in(px, k, 100, 0, CSS_W, CSS_H)
+    val b = _bbox_in(px, k, 0, 0, 100, CSS_H)
+    "{a} | {b}"
+
+describe "A class-rule contain:size and a leading-dot unitless line-height (Chrome 159)":
+    it "AC-15: Q10 both .c{contain:size} boxes collapse, k=1":
+        expect(_whole(Q10, 1)).to_equal("0..39 0..19 n=800")
+    it "AC-16: Q10 both .c{contain:size} boxes collapse, k=4":
+        expect(_whole(Q10, 4)).to_equal("0..159 0..79 n=12800")
+    it "AC-17: Q11 line-height:.5 / .25 on a 40px font, k=1":
+        expect(_q11(Q11, 1)).to_equal("100..399 0..22 n=6900 | 0..99 0..60 n=4100")
+    it "AC-18: Q11 line-height:.5 / .25 on a 40px font, k=4":
+        expect(_q11(Q11, 4)).to_equal("400..1599 0..93 n=112800 | 0..399 0..247 n=67200")

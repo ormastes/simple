@@ -1,0 +1,108 @@
+"""Short-borrow non-escape verification for verified_cas_store buffered read slices (TODO 1142)."""
+use std.spec
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.borrow.borrow_check.mod.{BorrowCheckResult, create_borrow_checker}
+use compiler.mir.mir_instruction_graph.{MirBody, MirBlock, MirInst}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{
+    BlockId, MirTerminator, MirOperand, MirOperandKind, MirCallOrigin,
+    MirBorrowKind, MirPlace, mir_operand_copy, mir_operand_const_int
+}
+use compiler.mir.mir_types.{LocalId, MirType, MirTypeKind, MirConstValue, MirLocal, LocalKind}
+
+describe "verified_cas_store short-borrow non-escape (TODO 1142)":
+    it "verified_cas_store passes ReadOnlyFileViewV1 by handle value without &fview ref borrows":
+        step("Inspect verified_cas_store.spl signature and buffered call sites")
+        val cas_src = file_read("src/compiler/80.driver/cache/cas/verified_cas_store.spl")
+        expect(cas_src).to_contain("fn _cas_buffered_read_slice_v1(\n    fview: ReadOnlyFileViewV1,")
+        expect(cas_src).to_contain("file_view_buffered_read_v1(")
+        expect(cas_src.contains("_cas_buffered_read_slice_v1(\n            &fview")).to_equal(false)
+        expect(cas_src.contains("_cas_buffered_read_slice_v1(&fview")).to_equal(false)
+
+    it "accepts handle-value call returning a class-1 Result<[u8], text> in nogc_strict mode":
+        step("Lower MIR model of _cas_open_buffered_fallback returning class-1 Result<[u8], text> from handle call")
+        val byte_slice_ty = MirType(kind: MirTypeKind.Slice(MirType(kind: MirTypeKind.U8)))
+        val fview_local = LocalId(id: 0)
+        val result_local = LocalId(id: 1)
+        val callee = MirOperand(
+            kind: MirOperandKind.Const(MirConstValue.Str("verified_cas._cas_buffered_read_slice_v1"), MirType.i64()),
+            call_origin: MirCallOrigin.Source
+        )
+        val args = [mir_operand_copy(fview_local), mir_operand_const_int(0), mir_operand_const_int(64)]
+        val call_inst = MirInst(kind: MirInstKind.Call(Some(result_local), callee, args), span: nil)
+        val block = MirBlock(
+            id: BlockId(id: 0),
+            label: nil,
+            instructions: [call_inst],
+            terminator: MirTerminator.Ret(Some(mir_operand_copy(result_local)))
+        )
+        val locals = [
+            MirLocal(id: fview_local, name: Some("fview"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: result_local, name: Some("res"), type_: byte_slice_ty, kind: LocalKind.Temp, is_ghost: false)
+        ]
+        var contracts: Dict<text, [text]> = {}
+        contracts["verified_cas._cas_buffered_read_slice_v1"] = ["consume", "consume", "consume"]
+        val body = MirBody(
+            name: "verified_cas._cas_open_buffered_fallback",
+            blocks: [block],
+            locals: locals,
+            arg_count: 1,
+            return_ty: byte_slice_ty,
+            nogc_strict: true,
+            short_call_contracts: contracts
+        )
+        var checker = create_borrow_checker()
+        val ok = match checker.check_function(body, 0):
+            case BorrowCheckResult.Ok: true
+            case BorrowCheckResult.Errors(_): false
+        expect(ok).to_equal(true)
+        expect(checker.errors.len()).to_equal(0)
+
+    it "still rejects genuine short-borrow escapes through a &local reference in nogc_strict mode":
+        step("Run negative control with &owner short borrow returned from strict call")
+        val byte_slice_ty = MirType(kind: MirTypeKind.Slice(MirType(kind: MirTypeKind.U8)))
+        val owner_local = LocalId(id: 0)
+        val ref_local = LocalId(id: 1)
+        val result_local = LocalId(id: 2)
+        val callee = MirOperand(
+            kind: MirOperandKind.Const(MirConstValue.Str("verified_cas._borrowed_slice"), MirType.i64()),
+            call_origin: MirCallOrigin.Source
+        )
+        val ref_inst = MirInst(
+            kind: MirInstKind.Ref(ref_local, MirBorrowKind.Shared, MirPlace(local: owner_local, projection: [])),
+            span: nil
+        )
+        val call_inst = MirInst(
+            kind: MirInstKind.Call(Some(result_local), callee, [mir_operand_copy(ref_local)]),
+            span: nil
+        )
+        val block = MirBlock(
+            id: BlockId(id: 0),
+            label: nil,
+            instructions: [ref_inst, call_inst],
+            terminator: MirTerminator.Ret(Some(mir_operand_copy(result_local)))
+        )
+        val locals = [
+            MirLocal(id: owner_local, name: Some("fview"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: ref_local, name: Some("fview_ref"), type_: MirType(kind: MirTypeKind.Ref(MirType.i64(), false)), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: result_local, name: Some("res"), type_: byte_slice_ty, kind: LocalKind.Temp, is_ghost: false)
+        ]
+        var contracts: Dict<text, [text]> = {}
+        contracts["verified_cas._borrowed_slice"] = ["read-short"]
+        val body = MirBody(
+            name: "verified_cas._escaping_borrow_control",
+            blocks: [block],
+            locals: locals,
+            arg_count: 1,
+            return_ty: byte_slice_ty,
+            nogc_strict: true,
+            short_call_contracts: contracts
+        )
+        var checker = create_borrow_checker()
+        match checker.check_function(body, 0):
+            case BorrowCheckResult.Ok:
+                expect("expected short-borrow escape error").to_equal("")
+            case BorrowCheckResult.Errors(errs):
+                expect(errs.len()).to_be_greater_than(0)
+                expect(checker.format_all_errors().join("\n")).to_contain("returned out of the short-borrow boundary")

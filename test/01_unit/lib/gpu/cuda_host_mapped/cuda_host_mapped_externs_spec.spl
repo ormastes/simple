@@ -1,0 +1,115 @@
+# @cover src/lib/nogc_sync_mut/cuda/sffi.spl 50%
+# @tag: unit, gpu, cuda
+"""
+CUDA mapped host memory + device attribute externs (device-free).
+
+Bug: doc/08_tracking/bug/cuda_resident_session_missing_mapped_memory_and_watchdog_sffi_2026-08-07.md
+
+Every extern declared in std.cuda must exist, with the same arity, in all
+three backings: the Rust runtime, the interpreter adapter registration and
+the C runtime forwarder (runtime_dynload.c). Without a CUDA device each entry
+must FAIL with a negative code, never return a fabricated success.
+Hardware half: todo row `cuda-mapped-host-memory-on-device-run`.
+"""
+
+use std.spec
+use std.fs.{read_file}
+use std.nogc_sync_mut.cuda.{cuda_mem_host_alloc, cuda_mem_host_alloc_mapped, cuda_mem_host_free, cuda_mem_host_device_pointer, cuda_device_get_attribute, cuda_device_kernel_exec_timeout, cuda_available}
+
+val SFFI = "src/lib/nogc_sync_mut/cuda/sffi.spl"
+val RUNTIME = "src/compiler_rust/runtime/src/cuda_runtime.rs"
+val ADAPTER_REG = "src/compiler_rust/compiler/src/interpreter_extern/mod.rs"
+val C_RUNTIME = "src/runtime/runtime_dynload.c"
+val NAMES = ["rt_cuda_mem_host_alloc", "rt_cuda_mem_host_free", "rt_cuda_mem_host_get_device_pointer", "rt_cuda_device_get_attribute"]
+
+fn declared_arity(path: text, name: text) -> i64:
+    for line in read_file(path).split("\n"):
+        if line.starts_with("extern fn " + name + "("):
+            val inner = line.split("(")[1].split(")")[0].trim()
+            if inner == "":
+                return 0
+            return inner.split(",").len()
+    -1
+
+fn runtime_arity(src: text, name: text) -> i64:
+    val start = src.index_of("pub extern \"C\" fn " + name + "(")
+    if start < 0:
+        return -1
+    val rest = src.substring(start, src.len())
+    val head = rest.split(") ->")[0]
+    val inner = head.substring(head.index_of("(") + 1, head.len())
+    var n = 0
+    for piece in inner.split(","):
+        if piece.trim() != "":
+            n = n + 1
+    n
+
+describe "mapped host memory / attribute externs are backed in every layer":
+    it "declares each extern in std.cuda with the Rust runtime's arity":
+        step("Verify: sffi.spl arity equals cuda_runtime.rs arity for the 4 new externs")
+        # @req: REQ-CUDA-HOSTMAP-001
+        val runtime_src = read_file(RUNTIME)
+        for name in NAMES:
+            val have = declared_arity(SFFI, name)
+            expect(have).to_be_greater_than(0)
+            expect(runtime_arity(runtime_src, name)).to_equal(have)
+
+    it "registers each extern in the seed interpreter":
+        step("Verify: interpreter_extern/mod.rs registers all 4 names")
+        # @req: REQ-CUDA-HOSTMAP-002
+        val reg = read_file(ADAPTER_REG)
+        for name in NAMES:
+            expect(reg.contains("insert_simple!(\"" + name + "\"")).to_equal(true)
+
+    it "forwards each extern from the C runtime with the -3 unavailable sentinel":
+        step("Verify: runtime_dynload.c has an explicit non-static C forwarder per extern returning -3")
+        # @req: REQ-CUDA-HOSTMAP-003
+        val c_src = read_file(C_RUNTIME)
+        for name in NAMES:
+            val fn_start = c_src.index_of("int64_t " + name + "(")
+            expect(fn_start).to_be_greater_than(-1)
+            val rest = c_src.substring(fn_start, c_src.len())
+            val fn_end = rest.index_of("\n}")
+            expect(fn_end).to_be_greater_than(0)
+            val body = rest.substring(0, fn_end)
+            expect(body.contains("simple_gpu_call_acquire_v1(")).to_equal(true)
+            expect(body.contains("SIMPLE_GPU_BACKEND_CUDA, \"" + name + "\", &pin)")).to_equal(true)
+            expect(body.contains("return -3;")).to_equal(true)
+
+    it "names KERNEL_EXEC_TIMEOUT as attribute 17, not the compute-capability id 75":
+        step("Verify: the wrapper passes attribute 17")
+        # @req: REQ-CUDA-HOSTMAP-004
+        val mod_src = read_file("src/lib/nogc_sync_mut/cuda/mod.spl")
+        expect(mod_src.contains("val CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT = 17")).to_equal(true)
+
+describe "mapped host memory / attribute wrappers fail correctly without a device":
+    it "returns negative codes on a host with no CUDA device":
+        step("Verify: every wrapper returns a negative failure code without a device")
+        # @req: REQ-CUDA-HOSTMAP-005
+        if not cuda_available():
+            expect(cuda_mem_host_alloc(4096, 3)).to_be_less_than(0)
+            expect(cuda_mem_host_alloc_mapped(4096)).to_be_less_than(0)
+            expect(cuda_mem_host_free(4096)).to_be_less_than(0)
+            expect(cuda_mem_host_device_pointer(4096)).to_be_less_than(0)
+            expect(cuda_device_get_attribute(0, 17)).to_be_less_than(0)
+            expect(cuda_device_kernel_exec_timeout(0)).to_be_less_than(0)
+
+    it "rejects bad input with a negative code (prevention: no fabricated success)":
+        step("Verify: zero size / null pointer / negative device never succeed")
+        # @req: REQ-CUDA-HOSTMAP-006
+        expect(cuda_mem_host_alloc(0, 0)).to_be_less_than(0)
+        expect(cuda_mem_host_free(0)).to_be_less_than(0)
+        expect(cuda_mem_host_device_pointer(0)).to_be_less_than(0)
+        expect(cuda_device_get_attribute(-1, 17)).to_be_less_than(0)
+
+describe "mapped host memory on a real CUDA device (SIMPLE on-device run, todo 908)":
+    it "allocates, maps, and frees a mapped host buffer and reads the watchdog flag":
+        step("Verify: alloc > 0, device pointer > 0, free == 0, attribute 17 in {0, 1}")
+        # @req: REQ-CUDA-HOSTMAP-013
+        if cuda_available():
+            val host = cuda_mem_host_alloc_mapped(65536)
+            expect(host).to_be_greater_than(0)
+            expect(cuda_mem_host_device_pointer(host)).to_be_greater_than(0)
+            expect(cuda_mem_host_free(host)).to_equal(0)
+            val flag = cuda_device_kernel_exec_timeout(0)
+            expect(flag >= 0).to_equal(true)

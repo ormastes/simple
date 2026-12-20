@@ -1,0 +1,120 @@
+"""
+# Supervised Bounded Command Runner V1 Specification
+
+**Requirements:** SUP-01, REPORT-01 (bounded command execution via process_ops,
+supervisor_v1 classification, and SpoolIncidentSinkV1 incident emission)
+"""
+
+# @feature process_supervisor_runner_v1
+# tag: unit
+
+use std.spec.*
+use std.io_runtime.{dir_remove_all, time_now_unix_micros}
+use std.common.incident.model_v1.{IncidentCategory, IncidentCountV1}
+use std.common.process.supervisor_v1.{
+    SupervisorCleanupStatusV1, SupervisorFaultKindV1, SupervisorMicrosV1,
+    SupervisorOutputRequirementV1, SupervisorPolicyV1,
+    SupervisorTerminalWinnerV1
+}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceStoreV1}
+use std.nogc_sync_mut.incident.spool_sink_v1.{SpoolIncidentSinkV1}
+use std.nogc_sync_mut.process.supervisor_runner_v1.{
+    SupervisedCommandSpecV1, supervisor_run_command_v1
+}
+
+fn _runner_policy(exec_us: i64, req_out: SupervisorOutputRequirementV1) -> SupervisorPolicyV1:
+    SupervisorPolicyV1(
+        launch_budget_us: SupervisorMicrosV1(value: 2000000),
+        queue_budget_us: SupervisorMicrosV1(value: 1000000),
+        execution_budget_us: SupervisorMicrosV1(value: exec_us),
+        shutdown_reap_budget_us: SupervisorMicrosV1(value: 1000000),
+        stall_budget_us: SupervisorMicrosV1(value: exec_us),
+        output_requirement: req_out
+    )
+
+fn _scratch_spool(tag: text) -> text:
+    val dir = "build/tmp_sup_runner_{tag}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(dir)
+    dir
+
+describe "supervisor_run_command_v1 bounded execution and incident sink":
+    it "succeeds cleanly on exit 0 with output and emits no incident":
+        # @req SUP-01
+        step("Run bounded echo command with RequiredNonEmpty policy")
+        val spool = _scratch_spool("ok")
+        var sink = SpoolIncidentSinkV1.default_at(spool)
+        val spec = SupervisedCommandSpecV1(
+            program: "sh",
+            args: ["-c", "printf 'hello_supervisor\n'"],
+            policy: _runner_policy(5000000, SupervisorOutputRequirementV1.RequiredNonEmpty),
+            build_id: "bld-test",
+            component: "test.runner",
+            rule: "SUP-RUN-01"
+        )
+        val res = supervisor_run_command_v1(spec, Some(sink))
+        expect(res.outcome.winner == SupervisorTerminalWinnerV1.NormalResponse).to_equal(true)
+        expect(res.outcome.fault == SupervisorFaultKindV1.None).to_equal(true)
+        expect(res.outcome.exit_code.value).to_equal(0)
+        expect(res.outcome.cleanup.status == SupervisorCleanupStatusV1.Verified).to_equal(true)
+        expect(res.outcome.cleanup.remaining_children.value).to_equal(0)
+        expect(res.stdout).to_contain("hello_supervisor")
+        expect(sink.recorded().value).to_equal(0)
+        val _rm = dir_remove_all(spool)
+
+    it "reclassifies empty exit 0 as SilentSuccess when RequiredNonEmpty and emits to spool":
+        # @req SUP-01 REPORT-01
+        step("Run silent true command under RequiredNonEmpty policy")
+        val spool = _scratch_spool("silent")
+        var sink = SpoolIncidentSinkV1.default_at(spool)
+        val spec = SupervisedCommandSpecV1(
+            program: "sh",
+            args: ["-c", "true"],
+            policy: _runner_policy(5000000, SupervisorOutputRequirementV1.RequiredNonEmpty),
+            build_id: "bld-test",
+            component: "test.runner",
+            rule: "SUP-RUN-02"
+        )
+        val res = supervisor_run_command_v1(spec, Some(sink))
+        expect(res.outcome.winner == SupervisorTerminalWinnerV1.Fault).to_equal(true)
+        expect(res.outcome.fault == SupervisorFaultKindV1.SilentSuccess).to_equal(true)
+        expect(res.outcome.exit_code.value).to_equal(0)
+        expect(sink.recorded().value).to_equal(1)
+        val stored = OccurrenceStoreV1.default_at(spool).list_occurrences_readonly(IncidentCountV1(value: 10))
+        expect(stored.records.len()).to_equal(1)
+        expect(stored.records[0].category == IncidentCategory.SilentSuccess).to_equal(true)
+        val _rm = dir_remove_all(spool)
+
+    it "classifies nonzero exit and bounded timeout and persists incidents to spool":
+        # @req SUP-01 REPORT-01
+        step("Run command failing with exit code 7")
+        val spool = _scratch_spool("faults")
+        var sink = SpoolIncidentSinkV1.default_at(spool)
+        val fail_spec = SupervisedCommandSpecV1(
+            program: "sh",
+            args: ["-c", "exit 7"],
+            policy: _runner_policy(5000000, SupervisorOutputRequirementV1.Optional),
+            build_id: "bld-test",
+            component: "test.runner",
+            rule: "SUP-RUN-03"
+        )
+        val fail_res = supervisor_run_command_v1(fail_spec, Some(sink))
+        expect(fail_res.outcome.winner == SupervisorTerminalWinnerV1.Fault).to_equal(true)
+        expect(fail_res.outcome.exit_code.value).to_equal(7)
+
+        step("Run slow sleep command exceeding 100ms execution_budget_us -> WallTimeout")
+        val tout_spec = SupervisedCommandSpecV1(
+            program: "sh",
+            args: ["-c", "sleep 2"],
+            policy: _runner_policy(100000, SupervisorOutputRequirementV1.Optional),
+            build_id: "bld-test",
+            component: "test.runner",
+            rule: "SUP-RUN-04"
+        )
+        val tout_res = supervisor_run_command_v1(tout_spec, Some(sink))
+        expect(tout_res.outcome.winner == SupervisorTerminalWinnerV1.Fault).to_equal(true)
+        expect(tout_res.outcome.fault == SupervisorFaultKindV1.WallTimeout).to_equal(true)
+        expect(tout_res.outcome.cleanup.status == SupervisorCleanupStatusV1.Verified).to_equal(true)
+
+        val stored = OccurrenceStoreV1.default_at(spool).list_occurrences_readonly(IncidentCountV1(value: 10))
+        expect(stored.records.len()).to_equal(2)
+        val _rm = dir_remove_all(spool)

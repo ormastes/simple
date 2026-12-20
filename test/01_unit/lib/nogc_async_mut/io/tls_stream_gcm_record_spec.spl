@@ -1,0 +1,95 @@
+use std.spec.*
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_seal_record, tls12_gcm_open_record}
+use std.http_server.worker_wire.{TlsSessionState, tls_encrypt_record, tls_decrypt_record}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.common.string_core.{bytes_to_text, text_to_bytes}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn wire_key(fill: i64, n: i64) -> text:
+    var bytes: [u8] = []
+    var i = 0
+    while i < n:
+        bytes.push(((fill + i) % 256).to_u8())
+        i = i + 1
+    bytes_to_text(bytes)
+
+fn worker_session(key: text, salt: text, seq: i64) -> TlsSessionState:
+    TlsSessionState(
+        keys: TlsSessionKeys(
+            client_write_key: key, server_write_key: key,
+            client_write_iv: salt, server_write_iv: salt,
+            client_write_mac_key: "", server_write_mac_key: ""
+        ),
+        cipher_suite: 0,
+        client_seq: seq,
+        server_seq: seq
+    )
+
+describe "AsyncTlsStream TLS 1.2 AES-GCM record framing (RFC 5288)":
+    it "round-trips plaintext through seal and open":
+        val key = wire_key(1, 16)
+        val salt = wire_key(100, 4)
+        val record = tls12_gcm_seal_record(text_to_bytes("hello stream"), key, salt, 9)
+        val plain = tls12_gcm_open_record(record, key, salt, 9)
+        expect(bytes_to_text(plain ?? [])).to_equal("hello stream")
+
+    it "sends the explicit nonce (the sequence) in the clear after the header":
+        val record = tls12_gcm_seal_record(text_to_bytes("hello"), wire_key(1, 16), wire_key(100, 4), 66051)
+        # header(5) + explicit nonce(8) + ciphertext(5) + tag(16)
+        expect(record.len()).to_equal(34)
+        expect(record[3].to_i64() * 256 + record[4].to_i64()).to_equal(29)
+        expect(record[5].to_i64()).to_equal(0)
+        expect(record[10].to_i64()).to_equal(1)
+        expect(record[11].to_i64()).to_equal(2)
+        expect(record[12].to_i64()).to_equal(3)
+
+    it "binds the plaintext length, not the record length, in the AAD (identical to worker_wire)":
+        val key = wire_key(1, 16)
+        val salt = wire_key(100, 4)
+        val shared = tls12_gcm_seal_record(text_to_bytes("same inputs"), key, salt, 42)
+        val worker = tls_encrypt_record("same inputs", worker_session(key, salt, 42))
+        expect(shared == worker).to_equal(true)
+        # A record the worker sealed opens through the shared stream helper.
+        val opened = tls12_gcm_open_record(worker, key, salt, 42)
+        expect(bytes_to_text(opened ?? [])).to_equal("same inputs")
+        # And the reverse: a stream-sealed record opens through the worker path.
+        val back = tls_decrypt_record(shared, worker_session(key, salt, 42))
+        expect(back ?? "<failed>").to_equal("same inputs")
+
+    it "rejects a tampered explicit nonce, ciphertext, tag or sequence":
+        val key = wire_key(1, 16)
+        val salt = wire_key(100, 4)
+        val good = tls12_gcm_seal_record(text_to_bytes("hello"), key, salt, 3)
+        var bad_nonce = good
+        bad_nonce[12] = (bad_nonce[12].to_i64() + 1).to_u8()
+        expect(tls12_gcm_open_record(bad_nonce, key, salt, 3).is_none()).to_equal(true)
+        var bad_ct = good
+        bad_ct[13] = (bad_ct[13].to_i64() + 1).to_u8()
+        expect(tls12_gcm_open_record(bad_ct, key, salt, 3).is_none()).to_equal(true)
+        var bad_tag = good
+        val last = bad_tag.len() - 1
+        bad_tag[last] = (bad_tag[last].to_i64() + 1).to_u8()
+        expect(tls12_gcm_open_record(bad_tag, key, salt, 3).is_none()).to_equal(true)
+        expect(tls12_gcm_open_record(good, key, salt, 4).is_none()).to_equal(true)
+
+    it "rejects a record shorter than explicit nonce plus tag":
+        var short: [u8] = [23, 3, 3, 0, 23]
+        var i = 0
+        while i < 23:
+            short.push(0)
+            i = i + 1
+        expect(tls12_gcm_open_record(short, wire_key(1, 16), wire_key(100, 4), 0).is_none()).to_equal(true)
+
+    it "fails closed on a wrong key or salt length":
+        val salt = wire_key(100, 4)
+        expect(tls12_gcm_seal_record(text_to_bytes("x"), wire_key(1, 15), salt, 0).len()).to_equal(0)
+        expect(tls12_gcm_seal_record(text_to_bytes("x"), wire_key(1, 16), wire_key(100, 5), 0).len()).to_equal(0)
+        val good = tls12_gcm_seal_record(text_to_bytes("x"), wire_key(1, 16), salt, 0)
+        expect(tls12_gcm_open_record(good, wire_key(1, 17), salt, 0).is_none()).to_equal(true)
+
+    it "routes AsyncTlsStream read and write through the shared explicit-nonce helpers":
+        val source = rt_file_read_text("src/lib/nogc_async_mut/io/tls.spl") ?? ""
+        expect(source).to_contain("tls12_gcm_open_record(")
+        expect(source).to_contain("tls12_gcm_seal_record(")
+        expect(source.contains("build_gcm_nonce_hex")).to_equal(false)

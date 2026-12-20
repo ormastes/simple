@@ -1,0 +1,333 @@
+# Interpret-only CompilerDriver split impl provider.
+#
+# Narrow execution route for in-process frozen interpretation
+# (driver_admitted_epoch_interpret_frozen_v1). Intentionally excludes
+# driver_orchestration, driver_aot_output, driver_aot_pipeline, driver_pipeline*,
+# driver_vhdl_lane, and driver_backend_plugin_selection so test-runner closures
+# do not pull AOT/VHDL/provider-contract/backend-plugin graphs.
+
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use lazy compiler.backend.backend_types.{BackendResult, Value}
+use compiler.hir.hir_types.{HirModule, HirTypeKind}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_with_live_providers_v1}
+use compiler.semantics.param_effects.ownership_source_authority.{ownership_provider_index_v1}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.driver.driver_compiler_type.{CompilerDriver, compiler_driver_next_identity_v1}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.cache.aop_match_cache_driver_v1.{aop_match_driver_warm_v1}
+use compiler.driver.driver_source_pipeline_impl.*
+use compiler.driver.driver_stage_hir_v1.*
+use compiler.driver.driver_collection_planner.*
+use compiler.driver.driver_api_publication_guard_v1.{guard_api_publication_v1}
+use compiler.driver.driver_log_helpers.{
+    build_trace_enabled,
+    log_build_trace,
+    build_trace_list,
+    log_debug,
+    log_error,
+    log_phase,
+    log_build_progress
+}
+use compiler.driver.driver_phase_gates.{driver_streaming_surface_enabled, driver_streaming_surface_route}
+use compiler.driver.driver_streaming_surface_policy.{driver_streaming_surface_rejection}
+use compiler.driver.driver_source_loading.{driver_entry_scan_cache_release}
+use compiler.driver.cache.phase_compatibility_admission.{driver_reset_phase2_frontend_frozen_raw_v1}
+use compiler.driver.driver_hir_pipeline_lowering.{driver_hir_source_body_custody_reset_v1}
+use compiler.driver.perf.compiler_work_counters.{compiler_work_counters_reset_v1}
+use compiler.driver.session.build_session.{SessionKept, session_kept_begin, keep}
+use compiler.common.cache.reverse_reference_facts.{
+    reverse_reference_owner_begin_v1, reverse_reference_owner_end_v1
+}
+use compiler.common.driver_compile_options.{CompileOptions}
+use compiler.common.driver_compile_result.{CompileResult}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.core.ast_coverage_inventory.{
+    compiler_coverage_inventory_reset,
+    compiler_coverage_inventory_valid,
+    compiler_coverage_inventory_error,
+    compiler_coverage_inventory_emit,
+    compiler_mcdc_obligation_manifest_emit
+}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+
+pub fn compiler_driver_create(options: CompileOptions) -> CompilerDriver:
+    val ctx = CompileContext.create(options)
+    CompilerDriver(
+        identity_id: compiler_driver_next_identity_v1(),
+        ctx: ctx,
+        streaming_module_surfaces_owner: ModuleSurfacesByName.empty(),
+        streaming_surface_owner_ready: false,
+        streaming_entry_source_index_owner: -1)
+
+impl CompilerDriver:
+    fn session_kept_values_v1(result: CompileResult) -> SessionKept:
+        var k = session_kept_begin(self.ctx.session)
+        k = keep(k, self.ctx.errors)
+        k = keep(k, self.ctx.warnings)
+        k = keep(k, self.ctx.visibility_warnings)
+        if (self.ctx.config["build-session-retain-products"] ?? "") == "1":
+            k = keep(k, self.ctx.api_signature_facts)
+            k = keep(k, self.ctx.api_export_route_facts)
+            k = keep(k, self.ctx.api_export_closure_facts)
+            k = keep(k, self.ctx.mir_modules)
+            k = keep(k, self.ctx.cold_hir_typed_receipts)
+            k = keep(k, self.ctx.runtime_std_hir_emissions)
+            k = keep(k, self.ctx.runtime_std_mir_emissions)
+        keep(k, result)
+
+    # --------------------------------------------------------------------------
+    # Mode: Interpret
+    # --------------------------------------------------------------------------
+
+    fn interpret() -> CompileResult:
+        self.interpret_pipeline()
+
+    fn interpret_pipeline() -> CompileResult:
+        val log = self.ctx.logger
+
+        if self.ctx.sources.len() == 0:
+            return CompileResult.RuntimeError("No source file specified for interpret mode")
+
+        if self.ctx.has_errors():
+            return CompileResult.TypeError(self.ctx.errors)
+        # Validate the entire retained closure before any module can execute.
+        # The backend repeats bounded checks for direct callers until immutable
+        # checked-HIR authority can replace this defensive second validation.
+        var ownership_errors: [text] = []
+        var ownership_modules: [HirModule] = []
+        for module_name in self.ctx.hir_modules.keys():
+            ownership_modules.push(self.ctx.hir_modules[module_name])
+        val providers = ownership_provider_index_v1(ownership_modules, self.ctx.nogc_source_authorities, 10000000)
+        if providers.errors.len() != 0: return CompileResult.BorrowError(providers.errors)
+        for module_name in self.ctx.hir_modules.keys():
+            for error in check_hir_ownership_with_live_providers_v1(self.ctx.hir_modules[module_name], 1000000, providers.modules):
+                if ownership_errors.len() < 64: ownership_errors.push(error)
+        if ownership_errors.len() > 0:
+            return CompileResult.BorrowError(ownership_errors)
+
+        log_debug("interpret: running {self.ctx.sources.len()} modules through compiler frontend output")
+
+        # Bypass BackendPort.run_fn closure dispatch; see driver.spl note for
+        # native-build closure-captured method dispatch hazards.
+        val interp = InterpreterBackendImpl.with_program_args(self.ctx.options.program_args)
+
+        # Only the entry module (sources[0], loaded first) runs; every other
+        # retained module is a provider whose functions the entry calls.
+        val name = self.ctx.sources[0].module_name
+        if not self.ctx.hir_modules.has(name):
+            return CompileResult.RuntimeError("Interpret error: entry module {name} has no HIR")
+        val hir_module = self.ctx.hir_modules[name]
+        match interp.interpret_verified_hir_module_with_live_providers(hir_module, self.ctx.hir_modules):
+            case Ok(execution):
+                if self.ctx.options.capture_interpreter_command_status:
+                    return _interpret_command_completion(execution)
+                if self.ctx.options.capture_interpreter_script_status:
+                    for item in hir_module.functions.values():
+                        val entry: HirFunction = item
+                        if entry.name == "main":
+                            return _interpret_script_completion(entry.return_type.kind, execution)
+            case Err(e):
+                var at = ""
+                if val s = e.span: at = " at {s.file}:{s.line}:{s.col}"
+                return CompileResult.RuntimeError("Interpret error in {name}: {e.message}{at}")
+
+        CompileResult.Success(None)
+
+    me stage_parse_coverage_reset_v1():
+        val mcdc_mode_text = self.ctx.config["mcdc_mode"] ?? "off"
+        val mcdc_enabled = mcdc_mode_text == "on" or mcdc_mode_text == "dynamic"
+        compiler_coverage_inventory_reset(
+            self.ctx.config.contains_key("coverage") or mcdc_enabled,
+            self.ctx.config["mcdc_include"] ?? "",
+            self.ctx.config["mcdc_exclude"] ?? "")
+
+    me stage_parse_coverage_check_and_emit_v1() -> Option<CompileResult>:
+        val mcdc_mode_text = self.ctx.config["mcdc_mode"] ?? "off"
+        val mcdc_enabled = mcdc_mode_text == "on" or mcdc_mode_text == "dynamic"
+        if self.ctx.config.contains_key("coverage") or mcdc_enabled:
+            if not compiler_coverage_inventory_valid():
+                self.ctx.add_error(compiler_coverage_inventory_error())
+                return Some(CompileResult.ParseError(self.ctx.errors))
+        if self.ctx.config.contains_key("coverage"):
+            compiler_coverage_inventory_emit()
+        if mcdc_enabled:
+            compiler_mcdc_obligation_manifest_emit()
+        None
+
+    me stage_parse_finish_v1():
+        log_phase("phase2:parse:post-checks:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        log_debug("phase 2 done")
+        val parse_streaming_carrier = driver_streaming_surface_enabled(self.ctx)
+        val parsed_module_count = self.ctx.modules.keys().len()
+        val parsed_module_carrier = if parse_streaming_carrier: "surfaces" else: "modules"
+        log_phase("phase2:parse:done n_modules={parsed_module_count} carrier={parsed_module_carrier}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        if build_trace_enabled():
+            log_build_trace("driver:parse:done n_modules={parsed_module_count} carrier={parsed_module_carrier} modules={build_trace_list(self.ctx.modules.keys())}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        log_build_progress("parse", "modules", parsed_module_count,
+            parsed_module_count, "complete", 2, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+
+        if self.ctx.source_contents_reclaimable() and not driver_streaming_surface_enabled(self.ctx):
+            log_phase("phase2:source_reclaim:start low_memory=true", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            log_debug("low-memory: evicting source text")
+            lexer_release_parse_source_globals()
+            val reclaimed_sources = self.ctx.reclaim_source_contents()
+            log_debug("low-memory: reclaimed source buffers={reclaimed_sources}")
+            self.ctx.evict_sources()
+            log_phase("phase2:source_reclaim:done reclaimed={reclaimed_sources}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+
+    me stage_parse_interpret_v1() -> Option<CompileResult>:
+        log_phase("phase2:parse:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        log_debug("phase 2: parsing...")
+        self.stage_parse_coverage_reset_v1()
+        val parse_ok = self.parse_all_committing_impl()
+        log_phase("phase2:parse:returned ok={parse_ok} errors={self.ctx.error_count_value}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        if not parse_ok:
+            log_error("phase 2 FAILED ({self.ctx.error_count_value} recorded error(s))", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            if self.ctx.error_count_value == 0:
+                log_error("  phase 2 returned a failing verdict with ZERO recorded errors -- internal invariant break in the parse lane (stale CompileContext snapshot under native value semantics), not a source error", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            var phase2_err_idx = 0
+            while phase2_err_idx < self.ctx.error_count_value:
+                val phase2_message = self.ctx.error_message_at(phase2_err_idx)
+                if phase2_message == "":
+                    log_error("  error {phase2_err_idx}: message lost in CompileContext transport; the root error is the [first-compile-error] / [streaming-parse-failure] stderr line", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                else:
+                    log_error("  {phase2_message}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                phase2_err_idx = phase2_err_idx + 1
+            log_build_progress("parse", "files", -1, self.ctx.sources.len(),
+                "failed", 1, 6, 1, 0, "failed", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            log_build_trace("driver:parse:failed errors={self.ctx.error_count_value} first={self.build_trace_first_error()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            return Some(CompileResult.ParseError(self.ctx.errors))
+        match self.stage_parse_coverage_check_and_emit_v1():
+            case Some(stop): return Some(stop)
+            case None: pass
+        self.stage_parse_finish_v1()
+        None
+
+    me compile_interpret_only_v1() -> CompileResult:
+        self.ctx.api_signature_facts = {}
+        self.ctx.api_signature_node_count = 0
+        self.ctx.api_signature_retention_exhausted = false
+        self.ctx.api_exposure = {}
+        self.ctx.api_publication_decision = None
+        self.ctx.api_export_route_facts = None
+        self.ctx.api_export_closure_facts = None
+        if not reverse_reference_owner_begin_v1():
+            return CompileResult.RuntimeError(
+                "reverse-reference owner already active in this process")
+        aop_match_driver_warm_v1()
+        val _session_on = self.ctx.session.begin()
+        log_phase("build-session: id={self.ctx.session.heap}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        val result = self.compile_interpret_in_session_v1()
+        val _session_ended = self.ctx.session.end(self.session_kept_values_v1(result))
+        result
+
+    me compile_interpret_in_session_v1() -> CompileResult:
+        val result = self.compile_interpret_with_reverse_reference_owner_v1()
+        driver_entry_scan_cache_release()
+        driver_reset_phase2_frontend_frozen_raw_v1()
+        driver_hir_source_body_custody_reset_v1()
+        reverse_reference_owner_end_v1()
+        result
+
+    me compile_interpret_with_reverse_reference_owner_v1() -> CompileResult:
+        if self.ctx.options.backend_plugin_path != "":
+            return CompileResult.CodegenError("interpret-only driver does not support backend plugins")
+        if (self.ctx.options.backend != "" and
+                self.ctx.options.backend != "auto" and
+                self.ctx.options.backend != "interpreter"):
+            return CompileResult.CodegenError(
+                "interpret-only driver does not support backend '{self.ctx.options.backend}'")
+        var compile_mode_text = self.ctx.options.mode.to_text()
+        if self.ctx.options.cli_mode_text != "":
+            compile_mode_text = self.ctx.options.cli_mode_text
+        if self.ctx.options.mode != CompileMode.Interpret or compile_mode_text != "interpret":
+            return CompileResult.CodegenError("interpret-only driver requires interpret mode")
+        if self.ctx.config.contains_key("mcdc_config_error"):
+            val mcdc_config_error = self.ctx.config["mcdc_config_error"] ?? "invalid MC/DC configuration"
+            self.ctx.add_error(mcdc_config_error)
+            return CompileResult.CodegenError(mcdc_config_error)
+        if self.ctx.config.contains_key("xray_config_error"):
+            val xray_config_error = self.ctx.config["xray_config_error"] ?? "invalid XRay configuration"
+            self.ctx.add_error(xray_config_error)
+            return CompileResult.CodegenError(xray_config_error)
+
+        val streaming_route = driver_streaming_surface_route(self.ctx)
+        if streaming_route < 0:
+            val streaming_error = driver_streaming_surface_rejection(streaming_route)
+            self.ctx.add_error(streaming_error)
+            return CompileResult.CodegenError(streaming_error)
+
+        compiler_work_counters_reset_v1()
+        log_phase("compile:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        if build_trace_enabled():
+            val traced_output = self.ctx.options.output_file ?? "(none)"
+            log_build_trace("driver:compile:start mode=interpret backend={self.ctx.options.backend} inputs={self.ctx.options.input_files.len()} input_files={build_trace_list(self.ctx.options.input_files)} output={traced_output}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        log_build_progress("load_sources", "files", -1, -1,
+            "starting", 0, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        log_phase("phase1:load_sources:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        val sources_streaming_in_place = streaming_route == 1
+        val (loaded_ctx, load_ok) = self.load_sources_impl()
+        if not sources_streaming_in_place:
+            self.ctx = loaded_ctx
+        if not load_ok:
+            log_error("phase 1 FAILED", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            log_build_trace("driver:load_sources:failed errors={self.ctx.error_count_value} first={self.build_trace_first_error()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            log_build_progress("load_sources", "files", -1, -1,
+                "failed", 0, 6, 1, 0, "failed", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            return CompileResult.ParseError(self.ctx.errors)
+        self.hir_archive_managed_runtime_selection = None
+        if sources_streaming_in_place:
+            val reclaimed_preparse_sources = self.ctx.reclaim_streaming_preparse_source_records()
+            log_phase("phase1:streaming_preparse_source_reclaim:done sources={reclaimed_preparse_sources} owners={self.ctx.source_contents_owner.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        log_phase("phase1:load_sources:done n_sources={self.ctx.sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        if build_trace_enabled():
+            var traced_source_paths: [text] = []
+            var traced_source_bytes = 0
+            for traced_source in self.ctx.sources:
+                traced_source_paths = traced_source_paths.push(traced_source.path)
+                traced_source_bytes = traced_source_bytes + traced_source.content.len()
+            log_build_trace("driver:load_sources:done n_sources={self.ctx.sources.len()} bytes={traced_source_bytes} paths={build_trace_list(traced_source_paths)}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        log_build_progress("load_sources", "files", self.ctx.sources.len(),
+            self.ctx.sources.len(), "complete", 1, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+
+        log_build_trace("driver:stage_parse:start n_sources={self.ctx.sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        match self.stage_parse_interpret_v1():
+            case Some(stop): return stop
+            case None: pass
+        log_build_trace("driver:stage_lower_hir:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        match self.stage_lower_hir_check_v1():
+            case Some(stop): return stop
+            case None: pass
+        log_build_trace("driver:stage_lower_hir:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+
+        log_phase("phase4:collection_analysis:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        if not self.analyze_collections_before_mir(true):
+            log_error("phase 4 FAILED", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            return CompileResult.TypeError(self.ctx.errors)
+        log_phase("phase4:collection_analysis:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+
+        log_phase("phase5:mode_dispatch:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        log_debug("phase 5: mode-specific processing...")
+        log_phase("phase5:extreme_public_api:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        val api_decision = guard_api_publication_v1(self.ctx)
+        log_phase("phase5:extreme_public_api:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        if not api_decision.allowed:
+            return CompileResult.TypeError(self.ctx.errors)
+        log_debug("interpret mode")
+        self.interpret()
+
+fn _interpret_script_completion(kind: HirTypeKind, execution: BackendResult) -> CompileResult:
+    match kind:
+        case HirTypeKind.Int(_, _): _interpret_command_completion(execution)
+        case _: CompileResult.Success(None)
+
+# Commands always require a status. Ordinary interpretation and compile
+# output keep their existing ABI.
+fn _interpret_command_completion(execution: BackendResult) -> CompileResult:
+    match execution:
+        case BackendResult.Value(Value.Int(status)):
+            if status >= 0 and status <= 255:
+                return CompileResult.Success(Some(status.to_text()))
+        case _: ()
+    CompileResult.RuntimeError("Command main must return an integer exit status from 0 through 255")

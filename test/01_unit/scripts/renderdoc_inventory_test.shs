@@ -1,0 +1,56 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -r "$tmp"' EXIT
+guard=${1:-scripts/check/check-renderdoc-capture-inventory.shs}
+wrapper=scripts/check/check-renderdoc-vulkan-capture.shs
+mkdir -p "$tmp/scripts/check"
+cp "$guard" "$wrapper" "$tmp/scripts/check/"
+cd "$tmp"
+mkdir old fresh bin
+printf RDOC >old/stale.rdc
+check() {
+    rc=0
+    sh "$guard" fresh list "$1" >out 2>err || rc=$?
+    [ "$rc" = "$2" ] && [ "$(cat out)" = "$3" ] && grep -Fq "$4" err || {
+        cat out err >&2
+        exit 1
+    }
+}
+check old/stale.rdc 1 '' 'no captures'
+printf RDOC >'fresh/a one.rdc'
+printf RDOC >fresh/b.rdc
+check old/stale.rdc 0 'fresh/a one.rdc' '2 RenderDoc'
+check fresh/b.rdc 0 fresh/b.rdc '2 RenderDoc'
+ln -s ../old/stale.rdc fresh/link.rdc
+check '' 2 '' invalid-capture
+mv fresh/link.rdc old/link.rdc
+ln old/stale.rdc fresh/link.rdc
+check '' 2 '' invalid-capture
+mv fresh/link.rdc old/alias.rdc
+printf fake >fresh/b.rdc
+check '' 2 '' bad-magic
+printf RDOC >fresh/b.rdc
+printf '#!/bin/sh\necho fresh/b.rdc\nexit 1\n' >bin/find
+chmod +x bin/find
+PATH="$tmp/bin:$PATH" check '' 2 '' traversal
+mv bin/find bin/sort
+PATH="$tmp/bin:$PATH" check '' 2 '' sort
+
+# Run the Vulkan wrapper with a simulated producer. A previous capture
+# remains untouched and cannot be accepted as output from the new session.
+mkdir -p src/compiler_rust/target/release
+touch src/compiler_rust/target/release/simple
+cat >bin/renderdoccmd <<'EOF'
+#!/bin/sh
+[ "$1" = capture ] || exit 1
+echo 'renderdoc_record_valid=1 fixture'
+EOF
+chmod +x src/compiler_rust/target/release/simple bin/renderdoccmd
+rc=0
+RDVC_REBUILD=0 RDVC_OUT="$tmp/old" RENDERDOC_DIR="$tmp" sh "$wrapper" >out 2>err || rc=$?
+[ "$rc" = 1 ]
+grep -q 'no captures' err
+[ "$(cat old/stale.rdc)" = RDOC ]
+echo 'PASS - 9 RenderDoc capture controls'

@@ -1,0 +1,41 @@
+"""
+# JS Bytecode Register Writeback and Option None Prevention
+
+Prevention coverage for pure-Simple JS engine fixes:
+1. `JsInterpreter.lookup_global_value` and `EnvironmentStack.get_var` return
+   `None` (not `nil`) so `.is_none()` checks never fail on `nil`.
+2. `_bc_unbox` and `_bc_copy_reg` mutate `JsInterpreter` register arrays in
+   place (`self.bc_reg_*`) so `JS_BC_THIS`, argument passing, and register
+   writes persist under value-semantics array passing.
+"""
+
+use std.spec.*
+use std.js.types.js_types.{JsValue}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{js_parse_program_subset}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+
+describe "JS engine Option None and bytecode register writeback":
+    it "returns Option None instead of nil from lookup_global_value and env_stack.get_var":
+        step("Create a fresh JsInterpreter without globals registered")
+        var interp = JsInterpreter.new(JsLogger.new("option-none-prev", LogLevel.Error))
+        step("Verify missing lookups return true for .is_none()")
+        expect(interp.lookup_global_value("Proxy").is_none()).to_equal(true)
+        expect(interp.env_stack.get_var(interp.global_env, "MissingName").is_none()).to_equal(true)
+
+    it "preserves JS_BC_THIS, arguments, and register copies in bytecode-compiled functions":
+        step("Execute a bytecode-eligible function and method receiver via JsInterpreter")
+        var interp = JsInterpreter.new(JsLogger.new("bc-unbox-prev", LogLevel.Error))
+        expect(interp.bytecode.enabled).to_equal(true)
+        val stmts = js_parse_program_subset(
+            "function add_two(a, b) {{ var sum = a + b; return sum; }} " +
+            "var obj = {{ prefix: 'ok:', fmt: function(x) {{ return this.prefix + x; }} }}; " +
+            "obj.fmt(String(add_two(4, 5)));"
+        )
+        val res = interp.execute(stmts)
+        expect(res.is_ok()).to_equal(true)
+        var out = ""
+        match res.unwrap():
+            case JsValue.String(s): out = s
+            case _: out = ""
+        expect(out).to_equal("ok:9")

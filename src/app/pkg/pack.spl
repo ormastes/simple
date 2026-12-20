@@ -1,0 +1,315 @@
+# Deterministic archive creation from a declared, bounded payload closure.
+use app.pkg.archive.{PackageArchiveLimits, encode_package_archive}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant, _validate_package_descriptor_identity, _validate_package_descriptor_variant}
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.archive_integrity.{INTEGRITY_MAX_BYTES, INTEGRITY_METADATA_PATH, INTEGRITY_SCHEMA, package_bytes_sha256}
+use app.pkg.archive_output_stream.{PackageArchiveOutputStageV1}
+use app.pkg.archive_paths.{validate_archive_path, validate_package_archive_paths}
+use app.pkg.archive_stream_writer.{PackageStoredArchiveWriterV1}
+use app.pkg.register.{validate_registration_package, validate_registration_registry_id}
+use app.pkg.release_sidecar.{_decode_release_variant, _release_integer, _release_mapping, _release_text, encode_packed_release_sidecar}
+use app.pkg.version.{is_exact_package_semver}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.compression.gzip.package_fixed_encoder_v1.{gzip_fixed_encoded_upper_bound_v1}
+use std.nogc_sync_mut.compression.gzip.package_stored_encoder_v1.{gzip_stored_encoded_size_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_read_under_root_bytes}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_identity_unchanged, retained_file_open_under_root_v1, retained_file_read_exact_at}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.nogc_sync_mut.path.{basename, dirname}
+use std.log.{warn}
+
+val PACKAGE_PACK_PLAN_LIMIT = 1048576
+
+struct PackagePackInput:
+    path: text
+    mode: i64
+
+struct PackagePackPlan:
+    identity: PackageDescriptorIdentity
+    variant: PackageDescriptorVariant
+    descriptor: text
+    descriptor_record: SdnValue
+    inputs: [PackagePackInput]
+
+struct PackedPackageArchive:
+    sha256: text
+    length: i64
+    output: text
+    release_sidecar: text?
+
+fn pack_package_archive(plan_path: text, payload_root: text, output: text,
+        target: text, limits: PackageArchiveLimits, emit_release_sidecar: bool,
+        streaming_stored: bool = false, streaming_fixed: bool = false) -> Result<PackedPackageArchive, text>:
+    if streaming_stored and streaming_fixed: return Err("Select only one streaming gzip profile")
+    if not is_absolute_path(plan_path) or not is_absolute_path(payload_root) or not is_absolute_path(output):
+        return Err("Package packing requires absolute plan, payload and output paths")
+    if not dir_is_real_no_follow(payload_root):
+        return Err("Package payload root must be an existing real directory")
+    val filename = basename(output)
+    if not output.ends_with(".spk"):
+        return Err("Package output must be a .spk file")
+    validate_archive_path(filename)?
+    val parent = dirname(output)
+    if not dir_is_real_no_follow(parent):
+        return Err("Package output parent must be an existing real directory")
+    val plan_bytes = file_read_regular_no_follow_bounded_bytes(plan_path, PACKAGE_PACK_PLAN_LIMIT)?
+    val plan = _decode_package_pack_plan(plan_bytes, limits.files, target)?
+    if streaming_stored or streaming_fixed:
+        return _pack_streamed_declared_archive_v1(plan, payload_root, parent, filename, output, limits, emit_release_sidecar, streaming_fixed)
+    val files = _read_package_pack_payload(plan, payload_root, limits.expanded_bytes)?
+    val bytes = encode_package_archive(files, limits)?
+    val digest = package_bytes_sha256(bytes)?
+    var sidecar: text? = None
+    if emit_release_sidecar:
+        sidecar = Some(encode_packed_release_sidecar(plan.identity, plan.descriptor_record, digest, bytes.len())?)
+    if not publish_package_bytes_noreplace(parent, filename, bytes)?:
+        return Err("The package output already exists")
+    Ok(PackedPackageArchive(sha256: digest, length: bytes.len(), output: output, release_sidecar: sidecar))
+
+fn _decode_package_pack_plan(bytes: [u8], max_files: i64, target: text) -> Result<PackagePackPlan, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: PACKAGE_PACK_PLAN_LIMIT, max_depth: 16,
+        max_nodes: 32768, max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): _bind_package_pack_plan(document.value, max_files, target)
+        case Err(issue): Err("Invalid package pack plan ({issue.code}) at line {issue.line}: {issue.message}")
+
+fn _bind_package_pack_plan(record: SdnValue, max_files: i64, target: text) -> Result<PackagePackPlan, text>:
+    if _release_text(record, "schema")? != "simple-package-pack-plan/1":
+        return Err("Unsupported package pack plan schema")
+    val descriptor = _release_mapping(record, "descriptor")?
+    val package = _release_mapping(descriptor, "package")?
+    val identity = PackageDescriptorIdentity(registry: _release_text(package, "registry")?,
+        name: _release_text(package, "name")?, version: _release_text(package, "version")?,
+        kind: _release_text(package, "kind")?)
+    validate_registration_registry_id(identity.registry)?
+    validate_registration_package(identity.name)?
+    if not is_exact_package_semver(identity.version):
+        return Err("Package descriptor requires an exact semantic version")
+    val variant = _decode_release_variant(descriptor, identity.kind)?
+    if variant.package_epoch < 1 or (target != "" and variant.host != target):
+        return Err("Package descriptor target or compatibility epoch is invalid for this pack")
+    _validate_package_descriptor_identity(descriptor, identity)?
+    _validate_package_descriptor_variant(descriptor, identity.kind, variant)?
+    val encoded = sdn_encode_canonical(descriptor) + "\n"
+    if encoded.byte_len() > 65536:
+        return Err("Package descriptor exceeds its archive limit")
+    val entries = match record.get("entries"):
+        case Some(SdnValue.Array(values)): values
+        case _: return Err("Package pack plan requires an explicit entries list")
+    if entries.len() == 0 or entries.len() > 8192 or entries.len() + 2 > max_files:
+        return Err("Package pack plan has an invalid payload count")
+    var inputs: [PackagePackInput] = []
+    var paths: [UstarFile] = []
+    for entry in entries:
+        val path = _release_text(entry, "path")?
+        val mode = _release_integer(entry, "mode")?
+        val folded = str_to_lower(path)
+        if folded == "metadata" or folded.starts_with("metadata/") or mode > 511:
+            return Err("Invalid package entry path or permission mode")
+        inputs.push(PackagePackInput(path: path, mode: mode))
+        paths.push(UstarFile(path: path, mode: mode, data: []))
+    validate_package_archive_paths(paths)?
+    Ok(PackagePackPlan(identity: identity, variant: variant, descriptor: encoded, descriptor_record: descriptor, inputs: inputs))
+
+fn _read_package_pack_payload(plan: PackagePackPlan, payload_root: text, max_bytes: i64) -> Result<[UstarFile], text>:
+    val descriptor = text_to_bytes_linear(plan.descriptor)
+    var remaining = max_bytes - descriptor.len()
+    if remaining < 0:
+        return Err("Package descriptor exceeds the expanded archive budget")
+    var files = [UstarFile(path: "metadata/package.sdn", mode: 420, data: descriptor)]
+    for input in plan.inputs:
+        val bytes = file_read_under_root_bytes(payload_root, input.path, remaining)?
+        remaining = remaining - bytes.len()
+        files.push(UstarFile(path: input.path, mode: input.mode, data: bytes))
+    Ok(files)
+
+struct StreamedPackageInputV1:
+    path: text
+    mode: i64
+    size: i64
+    sha256: text
+
+struct StreamedPackagePlanV1:
+    inputs: [StreamedPackageInputV1]
+    descriptor: [u8]
+    integrity: [u8]
+    encoded_length: i64
+
+fn _package_ustar_member_length_v1(size: i64) -> i64:
+    512 + size + (512 - size % 512) % 512
+
+fn _measure_streamed_package_input_v1(owner: RetainedFile, input: PackagePackInput) -> Result<StreamedPackageInputV1, text>:
+    val size = owner.size as i64
+    var digest = sha256_stream_v1_new()
+    var offset = 0
+    while offset < size:
+        val remaining = size - offset
+        val count = if remaining < 8192: remaining else: 8192
+        val bytes = retained_file_read_exact_at(owner, offset as u64, count)?
+        if bytes.len() != count or not digest.update(bytes): return Err("Cannot hash complete package input: " + input.path)
+        offset = count + offset
+    retained_file_identity_unchanged(owner)?
+    match digest.finish_hex():
+        case Some(value): Ok(StreamedPackageInputV1(path: input.path, mode: input.mode, size: size, sha256: value))
+        case None: Err("Cannot finalize package input hash: " + input.path)
+
+fn _prepare_streamed_package_plan_v1(plan: PackagePackPlan, root: text, limits: PackageArchiveLimits, fixed: bool) -> Result<StreamedPackagePlanV1, text>:
+    val descriptor = text_to_bytes_linear(plan.descriptor)
+    var remaining = limits.expanded_bytes - 1024 - _package_ustar_member_length_v1(descriptor.len())
+    if remaining < 0: return Err("Package descriptor exceeds the streamed archive budget")
+    var by_path: Dict<text, PackagePackInput> = {}
+    for input in plan.inputs: by_path[input.path] = input
+    var inputs: [StreamedPackageInputV1] = []
+    var hashes: Dict<text, SdnValue> = {}
+    for path in sdn_canonical_key_order(by_path.keys()):
+        if remaining < 512: return Err("Package payload exceeds the streamed archive budget")
+        var owner: RetainedFile = retained_file_open_under_root_v1(root, path, (remaining - 512) as u64)?
+        val measurement = _measure_streamed_package_input_v1(owner, by_path[path])
+        if not owner.close(): return Err("Cannot close package input after hashing: " + path)
+        val measured = measurement?
+        val length = _package_ustar_member_length_v1(measured.size)
+        if length > remaining: return Err("Package payload exceeds the streamed archive budget")
+        remaining = remaining - length
+        inputs.push(measured)
+        hashes[path] = SdnValue.String(measured.sha256)
+    val integrity = text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String(INTEGRITY_SCHEMA), "files": SdnValue.Dict(hashes)})))
+    val table_length = _package_ustar_member_length_v1(integrity.len())
+    if integrity.len() > INTEGRITY_MAX_BYTES or table_length > remaining:
+        return Err("Package integrity table exceeds the streamed archive budget")
+    val archive_length = limits.expanded_bytes - remaining + table_length
+    val encoded_length = if fixed:
+        match gzip_fixed_encoded_upper_bound_v1(archive_length):
+            case Ok(value): value
+            case Err(_): return Err("Package exceeds the fixed gzip format limit")
+    else:
+        match gzip_stored_encoded_size_v1(archive_length):
+            case Ok(value): value
+            case Err(_): return Err("Package exceeds the stored gzip format limit")
+    if not fixed and encoded_length > limits.compressed_bytes:
+        return Err("Package exceeds the stored gzip output byte limit")
+    val sink_limit = if encoded_length < limits.compressed_bytes: encoded_length else: limits.compressed_bytes
+    Ok(StreamedPackagePlanV1(inputs: inputs, descriptor: descriptor, integrity: integrity, encoded_length: sink_limit))
+
+class StreamedPackagePackV1:
+    var encoder: PackageStoredArchiveWriterV1
+    var stage: PackageArchiveOutputStageV1
+
+    me emit(bytes: [u8]) -> Result<(), text>:
+        var stage: PackageArchiveOutputStageV1 = self.stage
+        val written = stage.append(bytes)
+        self.stage = stage
+        written
+
+    me start_entry(entry: UstarEntryHeader) -> Result<(), text>:
+        var encoder: PackageStoredArchiveWriterV1 = self.encoder
+        val started = encoder.begin_entry(entry)
+        self.encoder = encoder
+        self.emit(started?)
+
+    me write(bytes: [u8]) -> Result<(), text>:
+        var encoder: PackageStoredArchiveWriterV1 = self.encoder
+        val result = encoder.append(bytes)
+        self.encoder = encoder
+        self.emit(result?)
+
+    me end_entry() -> Result<(), text>:
+        var encoder: PackageStoredArchiveWriterV1 = self.encoder
+        val ended = encoder.end_entry()
+        self.encoder = encoder
+        self.emit(ended?)
+
+    me metadata(path: text, bytes: [u8]) -> Result<(), text>:
+        self.start_entry(UstarEntryHeader(path: path, mode: 420, size: bytes.len()))?
+        var offset = 0
+        while offset < bytes.len():
+            val remaining = bytes.len() - offset
+            val count = if remaining < 8192: remaining else: 8192
+            var chunk: [u8] = []
+            for index in 0..count: chunk.push(bytes[offset + index])
+            self.write(chunk)?
+            offset = count + offset
+        self.end_entry()
+
+    me payload(owner: RetainedFile, input: StreamedPackageInputV1) -> Result<(), text>:
+        if owner.size != input.size as u64: return Err("Package input size changed: " + input.path)
+        self.start_entry(UstarEntryHeader(path: input.path, mode: input.mode, size: input.size))?
+        var digest = sha256_stream_v1_new()
+        var offset = 0
+        while offset < input.size:
+            val remaining = input.size - offset
+            val count = if remaining < 8192: remaining else: 8192
+            val bytes = retained_file_read_exact_at(owner, offset as u64, count)?
+            if bytes.len() != count or not digest.update(bytes): return Err("Cannot read complete package input: " + input.path)
+            self.write(bytes)?
+            offset = count + offset
+        retained_file_identity_unchanged(owner)?
+        match digest.finish_hex():
+            case Some(value):
+                if value != input.sha256: return Err("Package input changed after integrity planning: " + input.path)
+            case None: return Err("Cannot finalize package payload hash: " + input.path)
+        self.end_entry()
+
+    me pack(plan: PackagePackPlan, stream: StreamedPackagePlanV1, root: text,
+            output: text, emit_release_sidecar: bool, fixed: bool) -> Result<PackedPackageArchive, text>:
+        var encoder: PackageStoredArchiveWriterV1 = self.encoder
+        val started = encoder.start()
+        self.encoder = encoder
+        self.emit(started?)?
+        self.metadata("metadata/package.sdn", stream.descriptor)?
+        self.metadata(INTEGRITY_METADATA_PATH, stream.integrity)?
+        for input in stream.inputs:
+            var owner: RetainedFile = retained_file_open_under_root_v1(root, input.path, input.size as u64)?
+            val copied = self.payload(owner, input)
+            if not owner.close(): return Err("Cannot close package input after streaming: " + input.path)
+            copied?
+        encoder = self.encoder
+        val completed = encoder.finish()
+        self.encoder = encoder
+        val encoded = completed?
+        if encoded.receipt.length > stream.encoded_length or (not fixed and encoded.receipt.length != stream.encoded_length): return Err("Package stream length differs from its plan")
+        self.emit(encoded.before_footer)?
+        self.emit(encoded.final_chunk)?
+        var sidecar: text? = None
+        if emit_release_sidecar:
+            sidecar = Some(encode_packed_release_sidecar(plan.identity, plan.descriptor_record,
+                encoded.receipt.sha256, encoded.receipt.length)?)
+        var stage: PackageArchiveOutputStageV1 = self.stage
+        val published = stage.publish(encoded.receipt)
+        self.stage = stage
+        if not published?: return Err("The package output already exists")
+        Ok(PackedPackageArchive(sha256: encoded.receipt.sha256, length: encoded.receipt.length,
+            output: output, release_sidecar: sidecar))
+
+    me close() -> Result<(), text>:
+        var stage: PackageArchiveOutputStageV1 = self.stage
+        val closed = stage.close()
+        self.stage = stage
+        closed
+
+fn _pack_streamed_declared_archive_v1(plan: PackagePackPlan, root: text, parent: text, filename: text,
+        output: text, limits: PackageArchiveLimits, emit_release_sidecar: bool, fixed: bool) -> Result<PackedPackageArchive, text>:
+    val stream = _prepare_streamed_package_plan_v1(plan, root, limits, fixed)?
+    val encoder = if fixed: PackageStoredArchiveWriterV1.create_fixed(limits)? else: PackageStoredArchiveWriterV1.create(limits)?
+    val stage = PackageArchiveOutputStageV1.create(parent, filename, stream.encoded_length)?
+    var transaction = StreamedPackagePackV1(encoder: encoder, stage: stage)
+    val packed = transaction.pack(plan, stream, root, output, emit_release_sidecar, fixed)
+    val cleanup = transaction.close()
+    match packed:
+        case Ok(value):
+            match cleanup:
+                case Err(reason): warn("pkg", reason)
+                case Ok(_): ()
+            Ok(value)
+        case Err(reason):
+            match cleanup:
+                case Ok(_): Err(reason)
+                case Err(cleanup_reason): Err(reason + "; " + cleanup_reason)

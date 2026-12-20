@@ -1,0 +1,267 @@
+# Pure mapping from the authoritative runner options into a trace snapshot.
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use app.test_runner_new.trace_worker_deadline.{TraceWorkerBudgetNs}
+use app.test_runner.nogc_async_mut.test_runner_types.{TestExecutionMode, TestOptions, TestLevel}
+use app.test_runner_new.trace_worker_observation.{TraceWorkerObservation}
+use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source, spec_declared_exec_limit, spec_has_jit_entry}
+use std.nogc_sync_mut.test_runner.mode_filter.{content_mode_matches}
+use std.nogc_sync_mut.spec.env_detect.{SpecRuntimeSelectors, spec_runtime_mode}
+use std.spec.requires_feature.{spec_required_features}
+use std.nogc_sync_mut.test_runner.test_runner_files.{file_get_platform_tags}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.traceability.execution_config.{TraceExecutionConfiguration, validate_trace_execution_configuration}
+use std.common.process.observation_v4.{ProcessObservationEnvironmentV4, PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS}
+use std.common.traceability.execution_config_codec.{trace_execution_configuration_id}
+use std.common.traceability.envelope_types_v1.*
+
+pub struct TraceWorkerLaunch:
+    environment: [ProcessObservationEnvironmentV4]
+    directory: text
+    # argv0 label followed by requested CLI arguments before internal framing.
+    args: [text]
+
+pub struct TraceSpecSource:
+    path: text
+    content: text
+    source_sha256: text
+
+pub struct TraceExecutionConfigCapture:
+    configuration: TraceExecutionConfiguration
+    configuration_id: text
+
+pub fn verify_trace_source_mode(source: TraceSpecSource, mode: text) -> Result<(), text>:
+    # Ordinary execution skips excluded files. A frozen plan cannot silently
+    # drop a selected path, so refuse it before recording planned cases.
+    if not content_mode_matches(source.content, mode):
+        return Err("trace source {source.path} excludes execution mode {mode}")
+    Ok(())
+
+fn _trace_mode_name(mode: TestExecutionMode) -> text:
+    match mode:
+        case TestExecutionMode.Interpreter: "interpreter"
+        case TestExecutionMode.Smf: "smf"
+        case TestExecutionMode.Native: "native"
+        case TestExecutionMode.Compile: "compile"
+        case TestExecutionMode.Composite(spec): "composite:" + spec
+
+fn _trace_cache_policy(options: TestOptions) -> text:
+    # no_cache bypasses discovery and requests a clean daemon run.
+    # Direct workers already run without result replay.
+    if options.no_cache: return "disabled"
+    "unresolved"
+
+fn _trace_unresolved_fields(options: TestOptions, fixed_timeout: bool, gate_unresolved: bool, launch_digest: text) -> [text]:
+    var fields: [text] = []
+    if not fixed_timeout:
+        fields.push("effective_timeout_per_file")
+        fields.push("slow_file_timeout_adjustment")
+        fields.push("spec_timeout_header_directive")
+    if launch_digest == "": fields.push("worker_environment")
+    if gate_unresolved:
+        fields.push("feature_gate_disposition")
+    if not options.no_cache:
+        fields.push("effective_cache_policy")
+    # Interpreter launches never resolve a native backend. Preserve unbound v1 IDs.
+    if options.native_backend == "" and (launch_digest == "" or options.mode != TestExecutionMode.Interpreter):
+        fields.push("native_backend_default_resolution")
+    # Even explicit requests can be capped by host max_threads at admission.
+    # Keep the requested count in the digest until the admitted count is bound.
+    if options.parallel and not options.sequential and options.max_workers != 1:
+        fields.push("effective_worker_count")
+    fields
+
+fn _trace_unsupported_fields(options: TestOptions) -> [text]:
+    var fields: [text] = []
+    if _trace_mode_name(options.mode).starts_with("composite:"):
+        fields.push("composite_execution_mode")
+    if options.tag != "": fields.push("tag_filter")
+    if options.level != TestLevel.All: fields.push("test_level_filter")
+    if options.only_skipped: fields.push("only_skipped_filter")
+    # This policy rejects a child verdict without structured BDD evidence.
+    if options.assert_ran: fields.push("assert_ran")
+    # Either request can route execution through a persistent worker.
+    # Capture the requests without claiming the daemon was actually used.
+    if options.session_daemon: fields.push("session_daemon")
+    if options.session_share: fields.push("session_share")
+    # Fork/COW starts an inherited interpreter instead of launching a worker.
+    if options.fork_mode: fields.push("fork_mode")
+    # Process execution applies only positive caps and ignores them when limits
+    # are disabled. V1 cannot qualify capped workers, but the receipt must still
+    # distinguish different caps instead of collapsing them to the same ID.
+    if not options.no_limits:
+        if options.max_mem_gb > 0:
+            fields.push("worker_max_memory_gib={options.max_mem_gb}")
+        if options.max_procs > 0:
+            fields.push("worker_max_processes={options.max_procs}")
+    # The worker can run a different executable, target or GC policy. Keep
+    # these overrides unsupported until the effective values are bound.
+    if options.compiler != "" or options.compiler_binary != "":
+        fields.push("worker_compiler")
+    if options.arch != "": fields.push("worker_architecture")
+    # The v1 configuration cannot bind source search order, library policy
+    # or coverage instrumentation. Do not qualify these as default execution.
+    if options.native_source_roots.len() > 0: fields.push("native_source_roots")
+    if options.library_mode != "": fields.push("library_mode")
+    if options.coverage: fields.push("coverage")
+    if options.gc_log: fields.push("gc_log")
+    if options.gc_off: fields.push("gc_off")
+    # A checkpoint can skip the entire inventory and supply prior results.
+    if options.resume: fields.push("checkpoint_resume")
+    if options.safe_mode: fields.push("safe_mode")
+    if options.fuzz_mode: fields.push("fuzz_mode")
+    if options.chaos_mode: fields.push("chaos_mode")
+    if options.deploy_mode: fields.push("deploy_mode")
+    if options.security_mode: fields.push("security_mode")
+    if options.execution_mode != "": fields.push("alternate_execution_mode")
+    if options.container_sequential: fields.push("container_sequential")
+    if options.unstable_mode: fields.push("unstable_mode")
+    fields
+
+pub fn capture_trace_execution_configuration(
+    options: TestOptions,
+    selected_paths: [text],
+    lane_id: text,
+    shard_id: text,
+    shard_index: i64,
+    shard_count: i64,
+    sources: [TraceSpecSource] = [],
+    launch: TraceWorkerLaunch? = None
+) -> Result<TraceExecutionConfigCapture, text>:
+    if selected_paths.len() == 0:
+        return Err("trace configuration capture requires selected paths")
+    # v1 has one timeout per shard. Never silently raise a shorter member's budget.
+    val fixed_timeout = sources.len() > 0
+    var gate_unresolved = sources.len() == 0
+    var unsupported = _trace_unsupported_fields(options)
+    var timeout = options.timeout
+    if fixed_timeout:
+        if sources.len() != selected_paths.len():
+            return Err("trace source count differs from selected paths")
+        if options.fuzz_mode or options.chaos_mode:
+            return Err("trace source timeout cannot bind fuzz or chaos budgets")
+        for i in 0..sources.len():
+            val snapshot = sources[i]
+            if snapshot.path != selected_paths[i]:
+                return Err("trace source path differs from selected path")
+            if snapshot.source_sha256 != "sha256:" + sha256_u8_hex(snapshot.content.to_bytes()):
+                return Err("trace source digest mismatch")
+            verify_trace_source_mode(snapshot, _trace_mode_name(options.mode))?
+            # Only a complete ungated shard is independent of host policy.
+            # Reuse the runner parsers without reading live files or the environment.
+            if not gate_unresolved:
+                if snapshot.content == "" or spec_required_features(snapshot.content).len() > 0:
+                    gate_unresolved = true
+                elif file_get_platform_tags(snapshot.content).len() > 0:
+                    gate_unresolved = true
+            # The v1 shard configuration cannot represent per-file worker overrides.
+            if not unsupported.contains("jit_spec_entry") and spec_has_jit_entry(snapshot.content):
+                unsupported.push("jit_spec_entry")
+            if not unsupported.contains("exec_limit") and spec_declared_exec_limit(snapshot.content).value > 0:
+                unsupported.push("exec_limit")
+            val effective = spec_timeout_from_source(snapshot.content, SpecTimeoutSecs(value: options.timeout),
+                SpecTimeoutSecs(value: TRACE_WORKER_MAX_SECONDS))
+            if i > 0 and timeout != effective.value:
+                return Err("trace shard needs separate per-file timeouts")
+            timeout = effective.value
+    val parallel = options.parallel and not options.sequential
+    val workers = if parallel and options.max_workers > 0: options.max_workers else: if parallel: 0 else: 1
+    var launch_digest = ""
+    if val snapshot = launch:
+        launch_digest = trace_worker_launch_digest(snapshot)?
+    val config = TraceExecutionConfiguration(
+        execution_mode: _trace_mode_name(options.mode),
+        backend: if options.native_backend == "": "default" else: options.native_backend,
+        lane_id: lane_id,
+        timeout_secs: TraceTimeoutSecsV1(value: timeout),
+        timeout_binding: if fixed_timeout: "fixed" else: "per_file_unresolved",
+        slow_policy: if options.only_slow: "only_slow" else: "include_slow",
+        seed: TraceSeedV1(value: options.seed),
+        seed_set: (if options.seed_set: TraceSeedStateV1.Set else: TraceSeedStateV1.Unset),
+        fail_fast: (if options.fail_fast: TraceFailFastV1.FailFast else: TraceFailFastV1.Continue),
+        cache_policy: _trace_cache_policy(options),
+        parallel: (if parallel: TraceParallelismV1.Parallel else: TraceParallelismV1.Serial),
+        worker_count: TraceWorkerCountV1(value: workers),
+        shard_id: shard_id,
+        shard_index: TraceShardIndexV1(value: shard_index),
+        shard_count: TraceShardCountV1(value: shard_count),
+        shard_membership: selected_paths,
+        unresolved_fields: _trace_unresolved_fields(options, fixed_timeout, gate_unresolved, launch_digest),
+        worker_launch_digest: launch_digest,
+        unsupported_fields: unsupported)
+    val config_id = trace_execution_configuration_id(config)?
+    Ok(TraceExecutionConfigCapture(configuration: config, configuration_id: config_id))
+
+# Only the digest crosses the preparation boundary. Lengths are UTF-8 byte
+# counts so adjacent fields, empty arguments and embedded separators differ.
+fn trace_worker_launch_digest(launch: TraceWorkerLaunch) -> Result<text, text>:
+    if launch.directory == "" or launch.directory.contains("\0") or launch.directory.byte_len() > 4096:
+        return Err("invalid trace worker directory")
+    if launch.args.len() == 0 or launch.args.len() > 4096 or launch.environment.len() > 1024:
+        return Err("invalid trace worker launch size")
+    var parts = ["simple.trace.worker-launch/v1", launch.directory, launch.args.len().to_text()]
+    var remaining = 131072
+    for arg in launch.args:
+        remaining -= arg.byte_len() + 1
+        if remaining < 0 or arg.contains("\0"): return Err("invalid trace worker argument")
+        parts.push(arg)
+    parts.push(launch.environment.len().to_text())
+    remaining = 131072
+    var previous = ""
+    for entry in launch.environment:
+        remaining -= entry.key.byte_len() + entry.value.byte_len() + 2
+        if remaining < 0 or entry.key <= previous or entry.key.contains("=") or entry.key.contains("\0") or entry.value.contains("\0"):
+            return Err("invalid or unsorted trace worker environment")
+        parts.push(entry.key)
+        parts.push(entry.value)
+        previous = entry.key
+    var framed: [text] = []
+    for part in parts:
+        framed.push(part.byte_len().to_text() + ":" + part)
+    Ok("sha256:" + sha256_u8_hex(framed.join("").to_bytes()))
+
+pub fn verify_trace_worker_binding(capture: TraceExecutionConfigCapture, configuration_id: text,
+        environment: [ProcessObservationEnvironmentV4], directory: text, args: [text]) -> Result<(), text>:
+    val config = capture.configuration
+    validate_trace_execution_configuration(config)?
+    if capture.configuration_id != configuration_id or trace_execution_configuration_id(config)? != configuration_id:
+        return Err("trace worker configuration differs from prepared plan")
+    val actual = TraceWorkerLaunch(environment: environment, directory: directory, args: args)
+    if config.worker_launch_digest == "" or trace_worker_launch_digest(actual)? != config.worker_launch_digest:
+        return Err("trace worker launch differs from preparation")
+    # A matching launch digest can still describe a mislabeled interpreter.
+    if config.execution_mode == "interpreter":
+        # The frozen inventory includes both normal and slow examples. SSpec
+        # applies inherited filters independently of the CLI selection.
+        if config.slow_policy != "include_slow":
+            return Err("frozen trace worker requires all planned cases")
+        var selectors = SpecRuntimeSelectors(mode: "", interpreter: "", jit: "")
+        for entry in environment:
+            # Panic children deliberately suppress SSpec tallies and events.
+            if entry.key == "SIMPLE_SPEC_PANIC_TARGET" and entry.value != "":
+                return Err("frozen trace worker cannot run as a panic child")
+            if entry.key == "SIMPLE_TEST_FILTER" and (entry.value == "slow" or entry.value == "skipped"):
+                return Err("frozen trace worker requires all planned cases")
+            if entry.key == "SIMPLE_RUNTIME_MODE": selectors.mode = entry.value
+            if entry.key == "SIMPLE_INTERPRETER": selectors.interpreter = entry.value
+            if entry.key == "SIMPLE_JIT": selectors.jit = entry.value
+        if spec_runtime_mode(selectors) != config.execution_mode:
+            return Err("trace worker runtime mode differs from interpreter plan")
+    Ok(())
+
+
+pub fn observed_trace_launch(worker: TraceWorkerObservation) -> TraceWorkerLaunch:
+    var environment: [ProcessObservationEnvironmentV4] = []
+    for item in worker.environment:
+        environment.push(ProcessObservationEnvironmentV4(key: item.0, value: item.1))
+    TraceWorkerLaunch(environment: environment, directory: worker.directory, args: worker.args)
+
+pub const TRACE_WORKER_MAX_SECONDS: i64 = PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS / 1000000000
+
+pub fn trace_worker_wall_budget_ns(config: TraceExecutionConfiguration) -> Result<TraceWorkerBudgetNs, text>:
+    """Bound the one-file worker lifetime, including startup, before converting units."""
+    val seconds = config.timeout_secs.value
+    if config.timeout_binding != "fixed" or seconds < 1:
+        return Err("SDN trace worker requires a fixed positive timeout")
+    if seconds > TRACE_WORKER_MAX_SECONDS:
+        return Err("SDN trace timeout exceeds the V4 worker wall budget")
+    Ok(TraceWorkerBudgetNs(value: seconds * 1000000000))

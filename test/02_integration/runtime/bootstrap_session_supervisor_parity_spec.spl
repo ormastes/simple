@@ -1,0 +1,167 @@
+# @tag:unix
+"""
+## Purpose and audience
+Integration specification for `app.bootstrap_builder.session_supervisor_v1`,
+`app.bootstrap_builder.pure_simple_cli_v1`, and live SOSIX POSIX session parity
+against `scripts/bootstrap/bootstrap-session-exec.c` contracts: validates session
+ID and absolute-exec contracts (exit 125 diagnostics), output byte-limit
+enforcement, runaway-descendant kill contracts, whole-tree RSS budgets, and exact
+exit-code propagation (0 and 37) on host execution.
+Audience: Bootstrap, SOSIX, runtime, and release maintainers.
+"""
+
+use std.spec.{describe, it, expect}
+use app.bootstrap_builder.session_supervisor_v1.{
+    validate_bootstrap_session_contract_v1,
+    validate_bootstrap_session_with_sid_v1,
+    build_supervisor_plan_v1,
+    enforce_output_byte_limit_v1,
+    verify_runaway_descendant_kill_contract_v1,
+    check_whole_tree_rss_limit_v1,
+    verify_exit_code_propagation_v1
+}
+use app.bootstrap_builder.pure_simple_cli_v1.{run_pure_simple_bootstrap_cli_v1}
+use std.nogc_async_mut.sosix.process_session_posix_exec_v1.{
+    sosix_exec_bounded_session_v1,
+    sosix_spawn_and_reap_session_v1
+}
+use std.nogc_async_mut.sosix.host_facade.{sosix_is_running}
+
+describe "Bootstrap session supervisor parity and pure-Simple CLI contracts":
+
+    it "matches bootstrap-session-exec.c exit 125 diagnostics for missing, invalid, and unexpected session contracts":
+        val valid = validate_bootstrap_session_contract_v1("4242", "/usr/local/bin/bootstrap-session-exec")
+        expect(valid.valid).to_equal(true)
+        expect(valid.session_id).to_equal(4242)
+        expect(valid.exit_code).to_equal(0)
+
+        val missing_id = validate_bootstrap_session_contract_v1("", "/usr/local/bin/bootstrap-session-exec")
+        expect(missing_id.valid).to_equal(false)
+        expect(missing_id.exit_code).to_equal(125)
+        expect(missing_id.diagnostic).to_equal("bootstrap-session: missing session contract")
+
+        val rel_exec = validate_bootstrap_session_contract_v1("4242", "bin/bootstrap-session-exec")
+        expect(rel_exec.valid).to_equal(false)
+        expect(rel_exec.exit_code).to_equal(125)
+        expect(rel_exec.diagnostic).to_equal("bootstrap-session: missing session contract")
+
+        val bad_id = validate_bootstrap_session_contract_v1("notanumber", "/usr/local/bin/bootstrap-session-exec")
+        expect(bad_id.valid).to_equal(false)
+        expect(bad_id.exit_code).to_equal(125)
+        expect(bad_id.diagnostic).to_equal("bootstrap-session: invalid session ID")
+
+        val zero_id = validate_bootstrap_session_contract_v1("0", "/usr/local/bin/bootstrap-session-exec")
+        expect(zero_id.valid).to_equal(false)
+        expect(zero_id.exit_code).to_equal(125)
+        expect(zero_id.diagnostic).to_equal("bootstrap-session: invalid session ID")
+
+        val sid_mismatch = validate_bootstrap_session_with_sid_v1("4242", "/usr/local/bin/bootstrap-session-exec", 9999)
+        expect(sid_mismatch.valid).to_equal(false)
+        expect(sid_mismatch.exit_code).to_equal(125)
+        expect(sid_mismatch.diagnostic).to_equal("bootstrap-session: unexpected session ID")
+
+        val sid_match = validate_bootstrap_session_with_sid_v1("4242", "/usr/local/bin/bootstrap-session-exec", 4242)
+        expect(sid_match.valid).to_equal(true)
+        expect(sid_match.exit_code).to_equal(0)
+
+    it "enforces supervisor plan invariants, output byte limits, RSS budgets, and descendant reaping":
+        val plan = build_supervisor_plan_v1(
+            "linux",
+            "1001",
+            "/usr/local/bin/bootstrap-session-exec",
+            5000,
+            64,
+            262144,
+            "bin/simple",
+            ["--version"]
+        ).unwrap()
+        expect(plan.backend_name).to_equal("posix_setsid_cgroup")
+        expect(plan.forbid_breakaway).to_equal(true)
+        expect(plan.kill_descendants_on_exit).to_equal(true)
+
+        val ok_out = enforce_output_byte_limit_v1(plan.policy, 16, "hello-world")
+        expect(ok_out.within_limit).to_equal(true)
+        expect(ok_out.exit_code).to_equal(0)
+
+        val over_out = enforce_output_byte_limit_v1(plan.policy, 128, "payload")
+        expect(over_out.within_limit).to_equal(false)
+        expect(over_out.exit_code).to_equal(125)
+        expect(over_out.truncated_bytes).to_equal(64)
+        expect(over_out.diagnostic).to_equal("OUTPUT_EXCEEDED_BUDGET")
+
+        val reaped = verify_runaway_descendant_kill_contract_v1(plan.policy, 100, [101], [102], [], true)
+        expect(reaped.verdict).to_equal("REAPED_TIMEOUT")
+        expect(reaped.exit_code).to_equal(124)
+        expect(reaped.reaped_count).to_equal(2)
+        expect(reaped.survivor_count).to_equal(0)
+
+        val leaked = verify_runaway_descendant_kill_contract_v1(plan.policy, 100, [101], [102], [102], true)
+        expect(leaked.verdict).to_equal("FAILED")
+        expect(leaked.reason).to_equal("RUNAWAY_DESCENDANTS_SURVIVED")
+        expect(leaked.exit_code).to_equal(125)
+
+        val rss_ok = check_whole_tree_rss_limit_v1(plan.policy, 131072)
+        expect(rss_ok.verdict).to_equal("PASS")
+        expect(rss_ok.exit_code).to_equal(0)
+
+        val rss_over = check_whole_tree_rss_limit_v1(plan.policy, 524288)
+        expect(rss_over.verdict).to_equal("MEMORY_LIMIT_EXCEEDED")
+        expect(rss_over.reason).to_equal("TREE_MEMORY_EXCEEDED_BUDGET")
+        expect(rss_over.exit_code).to_equal(137)
+
+        val prop_37 = verify_exit_code_propagation_v1(plan.policy, 37)
+        expect(prop_37.verdict).to_equal("PASS")
+        expect(prop_37.exit_code).to_equal(37)
+
+    it "supports --supervise-validate, --authority-plan, and --hello-sanity-plan in pure_simple_cli_v1":
+        val sup_ok = run_pure_simple_bootstrap_cli_v1([
+            "--supervise-validate",
+            "--os=linux",
+            "--session-id=777",
+            "--session-exec=/tmp/bootstrap-session-exec",
+            "--actual-sid=777",
+            "--max-rss-kib=131072"
+        ]).unwrap()
+        expect(sup_ok).to_contain("SUPERVISE_PLAN|status=VALID|backend=posix_setsid_cgroup|session_id=777")
+
+        val sup_bad = run_pure_simple_bootstrap_cli_v1([
+            "--supervise-validate",
+            "--session-id=777",
+            "--session-exec=relative/exec"
+        ])
+        expect(sup_bad.is_err()).to_equal(true)
+        expect(sup_bad.unwrap_err()).to_contain("bootstrap-session: missing session contract")
+
+        val auth_ok = run_pure_simple_bootstrap_cli_v1([
+            "--authority-plan",
+            "--product=all"
+        ]).unwrap()
+        expect(auth_ok).to_contain("AUTHORITY_PLAN|status=CLEAN|launcher=phase1.shs|authority_check=scripts/bootstrap/authority-check-shs.shs|audit=PROCESS_TREE_CLEAN")
+
+        val auth_dirty = run_pure_simple_bootstrap_cli_v1([
+            "--authority-plan",
+            "--spawned=bin/simple,python3 helper.py"
+        ])
+        expect(auth_dirty.is_err()).to_equal(true)
+        expect(auth_dirty.unwrap_err()).to_contain("FORBIDDEN_INTERPRETER_POST_PHASE1")
+
+        val hello_ok = run_pure_simple_bootstrap_cli_v1([
+            "--hello-sanity-plan",
+            "--target=aarch64-unknown-linux-gnu",
+            "--backend=llvm"
+        ]).unwrap()
+        expect(hello_ok).to_contain("HELLO_SANITY_PLAN|status=READY|target=aarch64-unknown-linux-gnu|backend=llvm")
+
+    it "matches live POSIX host execution for exit 0, exact exit 37, and timeout process reaping":
+        val ok_res = sosix_exec_bounded_session_v1("parity-ok", "sh", ["-c", "exit 0"], 5000, 65536).unwrap()
+        expect(ok_res.receipt.verdict).to_equal("PASS")
+        expect(ok_res.receipt.exit_code).to_equal(0)
+
+        val exit37_res = sosix_exec_bounded_session_v1("parity-37", "sh", ["-c", "exit 37"], 5000, 65536).unwrap()
+        expect(exit37_res.receipt.verdict).to_equal("PASS")
+        expect(exit37_res.receipt.exit_code).to_equal(37)
+
+        val reap_res = sosix_spawn_and_reap_session_v1("parity-reap", "sleep", ["30"], 5000, 2000).unwrap()
+        expect(reap_res.killed_cleanly).to_equal(true)
+        expect(reap_res.receipt.survivor_count).to_equal(0)
+        expect(sosix_is_running(reap_res.root_pid)).to_equal(false)

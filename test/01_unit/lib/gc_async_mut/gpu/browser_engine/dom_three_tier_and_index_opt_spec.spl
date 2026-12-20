@@ -1,0 +1,255 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/dom.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/dom_accessors.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/dom_identity_index.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/js/dom_bridge.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/dom_api.spl
+# @cover src/lib/blink/dom/node.spl
+# @cover src/lib/blink/dom/document.spl
+# @cover src/lib/common/web/attribute_types.spl
+# @cover src/lib/common/web/node_types.spl
+# @cover src/lib/common/web/dom.spl
+# @tag: unit, dom, blink, browser_engine
+"""Three-tier attribute storage, DomIdentityIndex incremental updates, and indexed query specs."""
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.dom.{
+    BeDomNode, DOM_INLINE_ATTR_CAP,
+    DOM_ATTR_ID_BIT, DOM_ATTR_CLASS_BIT, DOM_ATTR_HREF_BIT, DOM_ATTR_TYPE_BIT,
+    DOM_ATTR_NAME_BIT, DOM_ATTR_DISABLED_BIT, DOM_ATTR_CHECKED_BIT,
+    DOM_ATTR_HIDDEN_BIT, DOM_ATTR_OVERFLOW_BIT,
+    DOM_EXTRA_VALUE_BIT, DOM_EXTRA_MANAGED_BIT,
+    be_dom_query_selector, be_dom_query_selector_all
+}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_remove_child, be_dom_insert_before, be_dom_get_attr, be_dom_has_attr,
+    be_dom_find_by_id_indexed, be_dom_find_by_tag_indexed,
+    be_dom_query_selector_indexed, be_dom_query_selector_all_indexed,
+    be_dom_node_for_route
+}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, DomNodeRoute, DomIdentityIndex, dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.js.dom_bridge.{JsDomBridge}
+use std.gc_async_mut.gpu.browser_engine.script.dom_api.{
+    document_get_element_by_id_indexed, document_query_selector_indexed,
+    document_query_selector_all_indexed,
+    node_class_list_add, node_class_list_remove, node_class_list_contains,
+    node_remove_child, node_insert_before
+}
+use std.blink.dom.node.{DomTree, dom_tree_new}
+use std.blink.dom.document.{Document, document_new}
+use std.common.web.attribute_types.{AttrStore, Attr, attr_new}
+use std.common.web.node_types.{Element}
+use std.common.web.dom.{WebDomTree}
+
+fn _make_2000_tree() -> BeDomNode:
+    var doc = BeDomNode.document()
+    doc.node_id = 1
+    var body = BeDomNode.element_with_id(2, "body")
+    var next_id: i64 = 3
+    var sec_i: i64 = 0
+    while sec_i < 25:
+        var sec = BeDomNode.element_with_id(next_id, "section")
+        next_id = next_id + 1
+        sec.set_attr("id", "s-" + sec_i.to_text())
+        var item_i: i64 = 0
+        while item_i < 40:
+            val g = sec_i * 40 + item_i
+            var el = BeDomNode.element_with_id(next_id, if (g % 2) == 0: "div" else: "button")
+            next_id = next_id + 1
+            el.set_attr("id", "n-" + g.to_text())
+            if (g % 25) == 0:
+                el.set_attr("class", "card special")
+            else:
+                el.set_attr("class", "card")
+            if (g % 50) == 1:
+                el.set_attr("disabled", "")
+            el.set_attr("data-idx", g.to_text())
+            var txt = BeDomNode.text_node(next_id, "t-" + g.to_text())
+            next_id = next_id + 1
+            el.add_child(txt)
+            sec.add_child(el)
+            item_i = item_i + 1
+        body.add_child(sec)
+        sec_i = sec_i + 1
+    doc.add_child(body)
+    doc
+
+describe "BeDomNode 3-tier hot slots & Tier 3->2 demotion":
+    it "promotes href, type, name, value and inline-encodes boolean hot attrs without Tier 2/3 allocations":
+        var inp = BeDomNode.element_with_id(10, "input")
+        expect((inp.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32).to_equal(true)
+        inp.set_attr("href", "https://example.org")
+        inp.set_attr("type", "checkbox")
+        inp.set_attr("name", "agree")
+        inp.set_attr("value", "")
+        inp.set_attr("disabled", "")
+        inp.set_attr("checked", "checked")
+        inp.set_attr("hidden", "true")
+
+        expect(inp.href_attr).to_equal("https://example.org")
+        expect(inp.type_attr).to_equal("checkbox")
+        expect(inp.name_attr).to_equal("agree")
+        expect(inp.value_attr).to_equal("")
+        expect((inp.extra_attr_mask & DOM_EXTRA_VALUE_BIT) != 0u32).to_equal(true)
+        expect(inp.has_attr("value")).to_equal(true)
+        expect(inp.get_attr("value")).to_equal("")
+        expect(inp.has_attr("disabled")).to_equal(true)
+        expect(inp.get_attr("disabled")).to_equal("")
+        expect(inp.get_attr("checked")).to_equal("checked")
+        expect(inp.get_attr("hidden")).to_equal("true")
+        expect(inp.attr_keys.len()).to_equal(0)
+        expect(inp.attributes.len()).to_equal(0)
+
+        inp.set_attr("hidden", "until-found")
+        expect(inp.get_attr("hidden")).to_equal("until-found")
+        expect(inp.attr_keys.len()).to_equal(1)
+
+        inp.remove_attr("value")
+        expect(inp.has_attr("value")).to_equal(false)
+        expect((inp.extra_attr_mask & DOM_EXTRA_VALUE_BIT) == 0u32).to_equal(true)
+
+    it "demotes Tier 3 overflow attributes back to Tier 2 when Tier 2 slots free up":
+        var el = BeDomNode.element_with_id(20, "div")
+        var k: i64 = 0
+        while k < 10:
+            el.set_attr("data-k" + k.to_text(), "v" + k.to_text())
+            k = k + 1
+        expect(el.attr_keys.len()).to_equal(DOM_INLINE_ATTR_CAP)
+        expect(el.attributes.len()).to_equal(2)
+        expect((el.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32).to_equal(true)
+
+        el.remove_attr("data-k2")
+        expect(el.has_attr("data-k2")).to_equal(false)
+        expect(el.attr_keys.len()).to_equal(8)
+        expect(el.attributes.len()).to_equal(1)
+        expect((el.attr_mask & DOM_ATTR_OVERFLOW_BIT) != 0u32).to_equal(true)
+
+        el.remove_attr("data-k5")
+        expect(el.has_attr("data-k5")).to_equal(false)
+        expect(el.attr_keys.len()).to_equal(8)
+        expect(el.attributes.len()).to_equal(0)
+        expect((el.attr_mask & DOM_ATTR_OVERFLOW_BIT) == 0u32).to_equal(true)
+        expect(el.get_attr("data-k8")).to_equal("v8")
+        expect(el.get_attr("data-k9")).to_equal("v9")
+
+describe "DomIdentityIndex indexed queries & incremental mutations (2000+ nodes)":
+    it "routes #id, .class, tag, and [attr] queries through DomIdentityIndex in document order":
+        val dom = _make_2000_tree()
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val index = dom_identity_index_build(dom, gen).unwrap()
+        expect(index.counters.node_count).to_equal(2027)
+
+        val by_id = be_dom_find_by_id_indexed(dom, index, "n-777").unwrap()
+        expect(by_id.get_attr("data-idx")).to_equal("777")
+
+        val first_special = be_dom_query_selector_indexed(dom, index, ".special").unwrap()
+        expect(first_special.get_attr("id")).to_equal("n-0")
+
+        val specials = be_dom_query_selector_all_indexed(dom, index, ".special")
+        expect(specials.len()).to_equal(40)
+        expect(specials[39].get_attr("id")).to_equal("n-975")
+
+        val btns = be_dom_query_selector_all_indexed(dom, index, "button")
+        expect(btns.len()).to_equal(500)
+
+        val disabled_els = be_dom_query_selector_all_indexed(dom, index, "[disabled]")
+        expect(disabled_els.len()).to_equal(20)
+
+        val exact_attr = be_dom_query_selector_indexed(dom, index, "[data-idx=\"888\"]").unwrap()
+        expect(exact_attr.get_attr("id")).to_equal("n-888")
+
+    it "incrementally updates DomIdentityIndex and JsDomBridge across attr, classList, appendChild, insertBefore, removeChild":
+        val dom = _make_2000_tree()
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val index = dom_identity_index_build(dom, gen).unwrap()
+        var bridge = JsDomBridge.new(dom, index)
+
+        val target_route = bridge.query_selector("#n-500").unwrap()
+        expect(bridge.add_class(target_route, "vip")).to_equal(true)
+        expect(bridge.has_class(target_route, "vip")).to_equal(true)
+        val vip_route = bridge.query_selector(".vip").unwrap()
+        expect(vip_route.node_id).to_equal(target_route.node_id)
+
+        expect(bridge.set_attribute(target_route, "data-flag", "yes")).to_equal(true)
+        expect(bridge.get_attribute(target_route, "data-flag")).to_equal("yes")
+        expect(bridge.query_selector("[data-flag=\"yes\"]").unwrap().node_id).to_equal(target_route.node_id)
+
+        expect(bridge.remove_class(target_route, "vip")).to_equal(true)
+        expect(bridge.query_selector(".vip").is_none()).to_equal(true)
+
+        val sec_route = bridge.query_selector("#s-10").unwrap()
+        var fresh = BeDomNode.element_with_id(99001, "article")
+        fresh.set_attr("id", "inserted-first")
+        fresh.set_attr("class", "vip")
+        val ref_route = bridge.query_selector("#n-400").unwrap()
+        expect(bridge.insert_before(sec_route, fresh, ref_route)).to_equal(true)
+        val all_articles = bridge.query_selector_all("article.vip")
+        expect(all_articles.len()).to_equal(1)
+        expect(all_articles[0].node_id).to_equal(99001)
+
+        expect(bridge.remove_child(sec_route, all_articles[0])).to_equal(true)
+        expect(bridge.query_selector("#inserted-first").is_none()).to_equal(true)
+        expect(bridge.dirty()).to_equal(true)
+
+    it "supports indexed script/dom_api queries on 2000+ nodes":
+        val dom = _make_2000_tree()
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val index = dom_identity_index_build(dom, gen).unwrap()
+        expect(document_get_element_by_id_indexed(dom, index, "n-999").unwrap().get_attr("data-idx")).to_equal("999")
+        expect(document_query_selector_indexed(dom, index, "button.card").is_some()).to_equal(true)
+        expect(document_query_selector_all_indexed(dom, index, ".special").len()).to_equal(40)
+
+describe "Blink & CommonWeb 3-tier attribute upgrades":
+    it "supports 3-tier attributes, id_index, and O(1) sibling removal/insert in blink DomTree & Document":
+        var doc = document_new("https://example.org")
+        val div_id = doc.create_element("div")
+        doc.set_attribute(div_id, "id", "hero")
+        doc.set_attribute(div_id, "class", "card hot")
+        var k: i64 = 0
+        while k < 10:
+            doc.set_attribute(div_id, "data-b" + k.to_text(), "val" + k.to_text())
+            k = k + 1
+        doc.append_child(0, div_id)
+
+        expect(doc.get_element_by_id("hero")).to_equal(div_id)
+        expect(doc.has_attribute(div_id, "data-b9")).to_equal(true)
+        expect(doc.get_attribute(div_id, "data-b9").unwrap()).to_equal("val9")
+        expect(doc.query_selector(".hot")).to_equal(div_id)
+
+        doc.remove_attribute(div_id, "data-b1")
+        doc.remove_attribute(div_id, "data-b2")
+        expect(doc.has_attribute(div_id, "data-b1")).to_equal(false)
+        expect(doc.get_attribute(div_id, "data-b9").unwrap()).to_equal("val9")
+
+        val node = doc.dom.get_node(div_id).unwrap()
+        expect(node.attributes.len().to_i64()).to_equal(10)
+
+    it "supports 3-tier AttrStore, Element, and WebDomTree in common/web":
+        var store = AttrStore.empty()
+        store.set("id", "w1")
+        store.set("class", "alpha beta")
+        store.set("disabled", "")
+        var i: i64 = 0
+        while i < 10:
+            store.set("data-w" + i.to_text(), "v" + i.to_text())
+            i = i + 1
+        expect(store.get("id")).to_equal("w1")
+        expect(store.has("disabled")).to_equal(true)
+        expect(store.get("data-w9")).to_equal("v9")
+        store.remove("data-w1")
+        store.remove("data-w2")
+        expect(store.has("data-w1")).to_equal(false)
+        expect(store.get("data-w8")).to_equal("v8")
+
+        var elem = Element.create(1, "button")
+        elem.set_attr("id", "go")
+        elem.set_attr("disabled", "")
+        expect(elem.attr_exists("disabled")).to_equal(true)
+        elem.remove_attr("disabled")
+        expect(elem.attr_exists("disabled")).to_equal(false)
+
+        var wtree = WebDomTree.empty()
+        val e1 = wtree.create_element("div")
+        wtree.set_attribute(e1.element_id, "id", "wroot")
+        expect(wtree.get_element_by_id("wroot").unwrap().element_id).to_equal(e1.element_id)

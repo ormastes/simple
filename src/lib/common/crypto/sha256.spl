@@ -1,0 +1,1136 @@
+# SHA-256 hash implementation per FIPS 180-4.
+# Provides sha256_bytes (bytes -> bytes) and sha256_text (text -> hex).
+#
+# DUPLICATE-OF: src/lib/nogc_sync_mut/enterprise_store/audit_hash.spl
+# (`audit_sha256_hex`). That file is a deliberate second SHA-256 implementation,
+# not dead code: this module cannot be imported into an enterprise vertical
+# because standalone-SMF cross-compilation rejects the slice helpers reached via
+# std.common.string_core and the sized literal `[0; n]` in sha256_bytes below.
+# Read that file's header before changing hash behaviour here — the two MUST
+# stay digest-identical or the audit chain diverges between SimpleOS and host.
+#
+# Parity is enforced by
+# test/01_unit/lib/nogc_sync_mut/enterprise_store/enterprise_store_audit_hash_parity_spec.spl
+# (13 vectors pinned to external reference digests). Run it after any change here.
+
+use std.common.crypto.word_ops.{rotr32}
+use std.common.crypto.sha256_core.{sha256_initial_hash, sha256_pad_message, sha256_process_block}
+use std.common.crypto.secure_memory.{SecureZeroReport, secure_zero_u8_slots}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text}
+
+# SHA-256 round constants (first 32 bits of fractional parts of cube roots of first 64 primes).
+# Do not cache in a module `var` array: if first initialized inside an
+# `rt_transient_array_scope_begin()` scratch scope, the backing array is freed
+# on scope teardown while a module readiness flag stays true, causing a UAF on
+# the next call (e.g. Sha256StreamV1.process_block after parse transient scope).
+fn _sha256_k() -> [i64]:
+    [
+        1116352408, 1899447441, 3049323471, 3921009573,
+         961987163, 1508970993, 2453635748, 2870763221,
+        3624381080,  310598401,  607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774,  264347078,  604807628,
+         770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711,  113926993,  338241895,
+         666307205,  773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909,  275423344,
+         430227734,  506948616,  659060556,  883997877,
+         958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298
+    ]
+
+# SHA-256 of a byte list. Returns 32-byte list (raw hash bytes).
+pub fn sha256_bytes(data: [u8]) -> [u8]:
+    val mask32 = 4294967295  # 0xFFFFFFFF
+    val k = _sha256_k()
+
+    # Initial hash values (square roots of first 8 primes).
+    var h0: i64 = 1779033703
+    var h1: i64 = 3144134277
+    var h2: i64 = 1013904242
+    var h3: i64 = 2773480762
+    var h4: i64 = 1359893119
+    var h5: i64 = 2600822924
+    var h6: i64 =  528734635
+    var h7: i64 = 1541459225
+
+    # Pre-processing: copy data then pad.
+    #
+    # PERF (2026-07-25): this used to build `padded` (and the per-block `w`
+    # schedule below) with `.push()` in a `while` loop instead of pre-sizing
+    # and index-assigning. The documented interpreter landmine is
+    # `arr = arr.push(v)` (reassignment) cloning the whole backing array per
+    # call, O(N^2) for N one-at-a-time appends; see
+    # reference_seed_array_push_clones_no_fast_path. This code used the bare
+    # `padded.push(v)` form (no reassignment), which measured as true O(N) on
+    # the seed interpreter available for verification here — so this change
+    # is a hardening fix, not a proven fix of quadratic behavior on that
+    # binary. It removes any dependence on `push()`'s growth strategy by
+    # using the same allocation-light, pre-sized + direct-index pattern
+    # already proven correct in the sibling `sha256_u8_hex` below (added for
+    # exactly this class of problem on a 1.7MB font), which is unambiguously
+    # O(N) regardless of interpreter. This path runs on every font load (the
+    # default selected font, Noto Sans SC, is ~17.8MB) as part of
+    # `font_registry._validate_selected_font_asset`, one contributor
+    # investigated for the 2D-headless-showcase regression; see
+    # doc/08_tracking/bug/sha256_bytes_push_quadratic_font_hash_2026-07-25.md
+    # for the full before/after measurement and the separate, larger
+    # remaining cause (interpreter_gc_root_scan_blowup_large_array). Output
+    # is unchanged — verified against NIST FIPS 180-4 vectors.
+    # Stream full 64-byte blocks directly from `data` with a fixed 128-byte
+    # tail buffer (O(1) extra RAM instead of copying the entire input) and
+    # reuse one hoisted 64-word schedule `w` across all blocks.
+    val data_len = data.len() as i64
+    val full_bytes = (data_len / 64) * 64
+    val rem = data_len - full_bytes
+    val tail_blocks = if rem < 56: 1 else: 2
+    val tail_len = tail_blocks * 64
+    var tail: [u8] = [0u8; 128]
+    var ti = 0
+    while ti < rem:
+        tail[ti] = data[full_bytes + ti]
+        ti = ti + 1
+    tail[rem] = 128u8
+    val bit_len = data_len * 8
+    tail[tail_len - 8] = ((bit_len >> 56) & 255).to_u8()
+    tail[tail_len - 7] = ((bit_len >> 48) & 255).to_u8()
+    tail[tail_len - 6] = ((bit_len >> 40) & 255).to_u8()
+    tail[tail_len - 5] = ((bit_len >> 32) & 255).to_u8()
+    tail[tail_len - 4] = ((bit_len >> 24) & 255).to_u8()
+    tail[tail_len - 3] = ((bit_len >> 16) & 255).to_u8()
+    tail[tail_len - 2] = ((bit_len >>  8) & 255).to_u8()
+    tail[tail_len - 1] = ( bit_len        & 255).to_u8()
+
+    var w: [i64] = [0; 64]
+    val total_len = full_bytes + tail_len
+    var block_offset = 0
+    while block_offset < total_len:
+        var wi = 0
+        if block_offset < full_bytes:
+            while wi < 16:
+                val base = block_offset + wi * 4
+                w[wi] = (
+                    ((data[base    ] as i64) << 24) |
+                    ((data[base + 1] as i64) << 16) |
+                    ((data[base + 2] as i64) <<  8) |
+                     (data[base + 3] as i64)
+                ) & mask32
+                wi = wi + 1
+        else:
+            val tail_off = block_offset - full_bytes
+            while wi < 16:
+                val base = tail_off + wi * 4
+                w[wi] = (
+                    ((tail[base    ] as i64) << 24) |
+                    ((tail[base + 1] as i64) << 16) |
+                    ((tail[base + 2] as i64) <<  8) |
+                     (tail[base + 3] as i64)
+                ) & mask32
+                wi = wi + 1
+
+        wi = 16
+        while wi < 64:
+            val w15 = w[wi - 15]
+            val w2  = w[wi - 2]
+            val s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)) & mask32
+            val s1 = (rotr32(w2, 17) ^ rotr32(w2,  19) ^ (w2  >> 10)) & mask32
+            w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & mask32
+            wi = wi + 1
+
+        # Working variables.
+        var a = h0
+        var b = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var f = h5
+        var g = h6
+        var hh = h7
+
+        var ri = 0
+        while ri < 64:
+            val big_s1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & mask32
+            val ch     = ((e & f) ^ ((e ^ mask32) & g)) & mask32
+            val temp1  = (hh + big_s1 + ch + k[ri] + w[ri]) & mask32
+            val big_s0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & mask32
+            val maj    = ((a & b) ^ (a & c) ^ (b & c)) & mask32
+            val temp2  = (big_s0 + maj) & mask32
+
+            hh = g
+            g  = f
+            f  = e
+            e  = (d + temp1) & mask32
+            d  = c
+            c  = b
+            b  = a
+            a  = (temp1 + temp2) & mask32
+            ri = ri + 1
+
+        h0 = (h0 + a) & mask32
+        h1 = (h1 + b) & mask32
+        h2 = (h2 + c) & mask32
+        h3 = (h3 + d) & mask32
+        h4 = (h4 + e) & mask32
+        h5 = (h5 + f) & mask32
+        h6 = (h6 + g) & mask32
+        h7 = (h7 + hh) & mask32
+        block_offset = block_offset + 64
+
+    # Produce 32-byte result.
+    var result: [u8] = [0u8; 32]
+    val words: [i64] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    var wi2 = 0
+    while wi2 < 8:
+        val w: i64 = words[wi2]
+        result[wi2 * 4]     = ((w >> 24) & 255).to_u8()
+        result[wi2 * 4 + 1] = ((w >> 16) & 255).to_u8()
+        result[wi2 * 4 + 2] = ((w >>  8) & 255).to_u8()
+        result[wi2 * 4 + 3] = ( w        & 255).to_u8()
+        wi2 = wi2 + 1
+    result
+
+# SHA-256 of text input. Returns 64-char lowercase hex string.
+#
+# RUNTIME-BACKED FORM (2026-08-05): the body used to be a full FIPS 180-4
+# compression loop written inline in this function. Interpreted, that cost
+# ~4 ms PER INPUT BYTE (721 B -> 2.3 s, 25,553 B -> 74 s measured), which made
+# it 99.7% of the x25519mlkem768 paired-timing spec's runtime and stalled the
+# spec entirely -- `bin/simple test` forces SIMPLE_EXECUTION_MODE=interpret
+# (src/app/test_runner_new/test_runner_single.spl), so the JIT cannot rescue it.
+#
+# rt_tls13_sha256 is the runtime's one-shot SHA-256 over a byte buffer, already
+# the established digest channel for std TLS/SSH here
+# (src/lib/nogc_async_mut_noalloc/tls/{client,transcript}.spl,
+# src/os/apps/sshd/ssh_session_kex.spl) and stubbed for baremetal.
+#
+# The FREESTANDING-SAFE constraints of the previous form are preserved: no
+# [i64] crosses a Simple-function boundary (see doc/08_tracking/bug/
+# cranelift_native_aggregate_return_nil_receiver_hosted_wm_2026-07-26.md).
+# Both arrays here come from externs -- the same proven-safe channel
+# rt_text_to_bytes already used -- and the hex is built inline from scalars,
+# so no digest array leaves this function.
+#
+# Digest bit-identity with the previous implementation was verified over
+# n = 0,1,2,3,55,56,64,65,127,128,129,1000,25553 bytes (block-boundary cases
+# included) plus the published FIPS 180-4 vectors for "" and "abc".
+@unsafe(reason: "raw SHA-256 accelerator; a non-32-byte result is the unsupported or provider-failure sentinel", capabilities: [ffi])
+extern fn rt_tls13_sha256(data: [u8]) -> [u8]
+# Set when the runtime digest was unavailable and the pure-Simple fallback ran.
+# This module does no I/O; a caller that cares about the cost reports it.
+var _sha256_fallback_used: bool = false
+
+fn sha256_runtime_fallback_used() -> bool:
+    _sha256_fallback_used
+
+# The UTF-8 widening and the digest array are scratch: outside a transient
+# scope the no-GC runtime never frees them, so every whole-text digest kept
+# 6 objects / ~9 KiB per 4 KiB hashed (native probe,
+# doc/08_tracking/bug/native_build_worker_rss_growth_tip_builder_2026-12-07.md §6).
+# The fast path runs in its own scratch scope and only eight scalar words of
+# the digest leave it; the hex text is built after the scope ends, so nothing
+# is promoted. Under a caller's scope, when no scope opens, on the first call
+# of the process (lazy tables stay persistent), and whenever the accelerator
+# does not answer 32 bytes, the plain path below runs unchanged.
+var _sha256_text_scratch_warm: bool = false
+
+# Declared here rather than imported from std.nogc_sync_mut.sffi: this module
+# is in freestanding kernel closures, which must define every extern a linked
+# module names. The baremetal runtimes answer "no scope" (state 0 / begin
+# false), which keeps them on the plain path.
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_new; contract: 0 means allocation failed", capabilities: [ffi])
+extern fn rt_atomic_int_new(initial: i64) -> i64
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_free; contract: total handle teardown, no result", capabilities: [ffi])
+extern fn rt_atomic_int_free(handle: i64)
+@unsafe(reason: "observe this thread's scratch scope; 0 = none, 2 = paused", capabilities: [ffi])
+extern fn rt_transient_array_scope_state_v1() -> i64
+@unsafe(reason: "open a scratch scope; false = none opened", capabilities: [ffi])
+extern fn rt_transient_array_scope_begin() -> bool
+@unsafe(reason: "free every unpromoted allocation of the scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_end() -> bool
+
+fn _sha256_is_pure_hir_interpreter() -> bool:
+    unsafe(capabilities: [ffi]):
+        val probe = rt_atomic_int_new(0)
+        if probe == nil:
+            return true
+        val is_hir = probe >= 2097152 and probe < 3145728
+        if probe != 0:
+            rt_atomic_int_free(probe)
+        is_hir
+
+@representation_boundary(kind: "ffi", reason: "observe this thread's scratch scope state", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sha256_scope_state() -> i64:
+    if _sha256_is_pure_hir_interpreter():
+        return 1
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_state_v1()
+
+@representation_boundary(kind: "ffi", reason: "open sha256_text's scratch scope", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sha256_scope_begin() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_begin()
+
+@representation_boundary(kind: "ffi", reason: "close sha256_text's scratch scope", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sha256_scope_end() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_end()
+
+@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel and the accelerator's digest width inside the scratch scope", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn sha256_text(data: text) -> text:
+    if not _sha256_text_scratch_warm:
+        val first = _sha256_text_plain(data)
+        if _sha256_scope_state() == 0:
+            _sha256_text_scratch_warm = true
+        return first
+    if _sha256_scope_state() != 0 or not _sha256_scope_begin():
+        return _sha256_text_plain(data)
+    # Eight big-endian 32-bit words of the digest: scalars, so they survive
+    # the scope end that frees `raw` and `digest`. Read inline: passing
+    # `digest` to a helper would hand it over by value eight times.
+    var h0: i64 = 0
+    var h1: i64 = 0
+    var h2: i64 = 0
+    var h3: i64 = 0
+    var h4: i64 = 0
+    var h5: i64 = 0
+    var h6: i64 = 0
+    var h7: i64 = 0
+    var ok = false
+    val raw: [u8] = text_to_utf8_bytes(data)
+    val provider_available = unsafe(capabilities: [ffi]):
+        raw != nil
+    if provider_available and raw.len() == data.byte_len():
+        var digest: [u8] = []
+        var digest_missing = false
+        unsafe(capabilities: [ffi]):
+            digest = rt_tls13_sha256(raw)
+            digest_missing = digest == nil
+        if not digest_missing and digest.len() == 32u64:
+            h0 = ((digest[0] as i64) << 24) | ((digest[1] as i64) << 16) | ((digest[2] as i64) << 8) | (digest[3] as i64)
+            h1 = ((digest[4] as i64) << 24) | ((digest[5] as i64) << 16) | ((digest[6] as i64) << 8) | (digest[7] as i64)
+            h2 = ((digest[8] as i64) << 24) | ((digest[9] as i64) << 16) | ((digest[10] as i64) << 8) | (digest[11] as i64)
+            h3 = ((digest[12] as i64) << 24) | ((digest[13] as i64) << 16) | ((digest[14] as i64) << 8) | (digest[15] as i64)
+            h4 = ((digest[16] as i64) << 24) | ((digest[17] as i64) << 16) | ((digest[18] as i64) << 8) | (digest[19] as i64)
+            h5 = ((digest[20] as i64) << 24) | ((digest[21] as i64) << 16) | ((digest[22] as i64) << 8) | (digest[23] as i64)
+            h6 = ((digest[24] as i64) << 24) | ((digest[25] as i64) << 16) | ((digest[26] as i64) << 8) | (digest[27] as i64)
+            h7 = ((digest[28] as i64) << 24) | ((digest[29] as i64) << 16) | ((digest[30] as i64) << 8) | (digest[31] as i64)
+            ok = true
+    val ended = _sha256_scope_end()
+    if ok and ended:
+        return _sha256_words32_hex(h0, h1, h2, h3, h4, h5, h6, h7)
+    _sha256_text_plain(data)
+
+# Lowercase hex of eight big-endian digest words; the same text
+# _sha256_digest_hex builds from the same 32 bytes.
+fn _sha256_words32_hex(h0: i64, h1: i64, h2: i64, h3: i64, h4: i64, h5: i64, h6: i64, h7: i64) -> text:
+    var out: [u8] = [0u8; 64]
+    var oi = 0
+    while oi < 32:
+        val wi = oi / 4
+        val word = if wi == 0: h0 else: (if wi == 1: h1 else: (if wi == 2: h2 else: (if wi == 3: h3 else: (if wi == 4: h4 else: (if wi == 5: h5 else: (if wi == 6: h6 else: h7))))))
+        val v = (word >> ((3 - (oi % 4)) * 8)) & 255
+        val hi = (v >> 4) & 15
+        val lo = v & 15
+        out[oi * 2] = (if hi < 10: 48 + hi else: 87 + hi).to_u8()
+        out[oi * 2 + 1] = (if lo < 10: 48 + lo else: 87 + lo).to_u8()
+        oi = oi + 1
+    bytes_to_text(out)
+
+@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel before dereferencing its byte vector", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
+fn _sha256_text_plain(data: text) -> text:
+    val raw: [u8] = text_to_utf8_bytes(data)
+    val provider_available = unsafe(capabilities: [ffi]):
+        raw != nil
+    if provider_available:
+        if raw.len() == data.byte_len():
+            return sha256_u8_fast_hex(raw)
+    # The optional native text-byte provider can also be unavailable in an
+    # interpreter. Read exact UTF-8 bytes, never Unicode character values or
+    # a fabricated empty message, before using the existing hash algorithm.
+    var bytes: [u8] = []
+    var index = 0
+    while index < data.byte_len():
+        bytes.push(data.byte_at(index) as u8)
+        index = index + 1
+    sha256_u8_fast_hex(bytes)
+
+# Lowercase hex SHA-256 of raw bytes through the runtime accelerator, with the
+# engine-independent fallback below. `sha256_text` is this over the UTF-8
+# bytes; byte-array callers (SCV content ids) use it directly instead of the
+# pure-Simple os.crypto.sha256, which did not finish on a 3 KB file in a
+# native Windows stage-2 binary (2026-09-25).
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in sha256_u8_fast_hex", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn sha256_u8_fast_hex(raw: [u8]) -> text:
+    var digest: [u8] = []
+    var provider_unavailable = false
+    unsafe(capabilities: [ffi]):
+        digest = rt_tls13_sha256(raw)
+        provider_unavailable = digest == nil
+    # Some interpreter providers return nil instead of an empty array when
+    # this optional accelerator is unavailable. Never dereference that sentinel.
+    if provider_unavailable:
+        _sha256_fallback_used = true
+        return _sha256_u8_hex_push(raw)
+    # rt_tls13_sha256 returns a 0-length array under the Cranelift JIT while
+    # returning the correct 32 bytes interpreted, so the fast path silently
+    # produced the EMPTY digest for every input under `bin/simple run` (which
+    # defaults to the JIT). Anything that is not a full 32-byte digest falls
+    # back to the pure-Simple implementation, which is engine-independent.
+    # See doc/08_tracking/bug/jit_rt_tls13_sha256_returns_empty_2026-08-05.md --
+    # remove this guard only once that defect is fixed and re-measured.
+    if digest.len() != 32u64:
+        # The fallback is engine-independent but costs orders of magnitude more
+        # per digest; recorded so the driver can say so once (see
+        # driver_hir_cache.hir_cache_body_checksum).
+        _sha256_fallback_used = true
+        return _sha256_u8_hex_owned(raw, false)
+    _sha256_digest_hex(digest)
+
+# Native-only lowercase hex SHA-256: "" when the runtime accelerator does not
+# return a full 32-byte digest. Cache-hit integrity uses this instead of
+# sha256_u8_fast_hex so an unavailable accelerator is a MISS, never the
+# orders-of-magnitude slower pure-Simple fallback on the hot hit path.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in sha256_u8_native_hex_or_empty", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn sha256_u8_native_hex_or_empty(raw: [u8]) -> text:
+    var digest: [u8] = []
+    var provider_unavailable = false
+    unsafe(capabilities: [ffi]):
+        digest = rt_tls13_sha256(raw)
+        provider_unavailable = digest == nil
+    if provider_unavailable:
+        return ""
+    if digest.len() != 32u64:
+        return ""
+    _sha256_digest_hex(digest)
+
+@representation_boundary(kind: "ffi", reason: "reject the optional UTF-8 provider's absent-array sentinel before validating native hash input width", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
+fn sha256_text_native_or_empty(data: text) -> text:
+    val raw: [u8] = text_to_utf8_bytes(data)
+    val provider_unavailable = unsafe(capabilities: [ffi]):
+        raw == nil
+    if provider_unavailable:
+        return ""
+    if raw.len() != data.byte_len():
+        return ""
+    sha256_u8_native_hex_or_empty(raw)
+
+fn _sha256_digest_hex(digest: [u8]) -> text:
+    # ASCII hex digits written into one byte buffer and converted once: the
+    # previous 64 one-character substrings + join cost ~170 runtime calls and
+    # 64 heap strings per digest, a measurable share of the Stage 2 cold SCV
+    # inventory (five digests per source file, 2026-10-04).
+    var out: [u8] = [0u8; 64]
+    var oi = 0
+    while oi < 32:
+        val v = digest[oi] as i64
+        val hi = (v >> 4) & 15
+        val lo = v & 15
+        out[oi * 2] = (if hi < 10: 48 + hi else: 87 + hi).to_u8()
+        out[oi * 2 + 1] = (if lo < 10: 48 + lo else: 87 + lo).to_u8()
+        oi = oi + 1
+    bytes_to_text(out)
+
+# Virtual byte j of the SHA-256 padded message for `data` (padding computed,
+# never materialized): data bytes, then 0x80, zeros, and the 8-byte big-endian
+# bit length occupying [total_len-8, total_len).
+# Big-endian word read for the packed-byte schedule below. Every stored value
+# is pre-masked to 32 bits, so four bytes hold one word exactly. Writes are
+# spelled out at each call site instead of routed through a helper: arrays are
+# caller-owned values, so a mutating helper would update only its copy.
+fn _sha256_w_get(w: [u8], word_index: i64) -> i64:
+    val base = word_index * 4
+    ((w[base] as i64) * 16777216) + ((w[base + 1] as i64) * 65536) +
+        ((w[base + 2] as i64) * 256) + (w[base + 3] as i64)
+
+fn _sha256_padded_byte(data: [u8], data_len: i64, total_len: i64, j: i64) -> i64:
+    if j < data_len:
+        return data[j] as i64
+    if j == data_len:
+        return 128
+    if j >= total_len - 8:
+        # Big-endian 64-bit bit length; byte_from_lsb 0 is the last byte.
+        val byte_from_lsb = total_len - 1 - j
+        # bit length = data_len * 8 = data_len << 3; shift the needed byte
+        # down first so the <<3 cannot overflow for any real input size.
+        if byte_from_lsb == 0:
+            return (data_len << 3) & 255
+        return (data_len >> (byte_from_lsb * 8 - 3)) & 255
+    0
+
+# SHA-256 of native bytes without copying the payload into an i64 list.
+#
+# ALLOCATION-LIGHT REWRITE (SimpleOS baremetal bump heap, no GC): the previous
+# version allocated a fresh 64-entry block list per 64-byte block, and
+# sha256_process_block allocated a fresh dynamic `w` schedule list, a fresh
+# 64-entry K constants list, and a fresh h list PER BLOCK -- for a 1.7MB font
+# that is 26,694 blocks and burned the remaining ~50MB of the 192MiB
+# bump heap in one hash (live: `[PANIC] heap exhausted heap_off=0xbffff80`).
+# Now: ONE reused packed-byte schedule holding 64 big-endian words (256 bytes,
+# index-assigned in place), ONE K list, hash state in 8 scalar locals, words
+# assembled by direct indexing into the input, and padding synthesized
+# virtually for the final block(s) only.
+# The schedule is a packed [u8] rather than a boxed [i64] list because the
+# zeroization contract routes it through secure_zero_u8_slots: the volatile
+# readback facade can address packed byte storage on every engine, while
+# boxed non-byte arrays answer rt_array_data_ptr == 0 on some (the
+# interpreter), which would fail the credential-hash wipe closed and deny
+# registration (doc/08_tracking/bug/simpleos_server_credential_zeroization_gap_2026-08-14.md).
+# Total allocations per call: 2 small arrays + the 64-char hex build,
+# independent of input size.
+fn _sha256_u8_hex_owned(data: [u8], require_zeroization: bool) -> text:
+    val mask32 = 4294967295  # 0xFFFFFFFF
+    val k = _sha256_k()
+    var w: [u8] = [0u8; 256]
+
+    var h0: i64 = 1779033703
+    var h1: i64 = 3144134277
+    var h2: i64 = 1013904242
+    var h3: i64 = 2773480762
+    var h4: i64 = 1359893119
+    var h5: i64 = 2600822924
+    var h6: i64 =  528734635
+    var h7: i64 = 1541459225
+
+    val data_len = data.len()
+    # Padded length: data + 0x80 + zero pad + 8 length bytes, multiple of 64.
+    val total_len = ((data_len + 8) / 64 + 1) * 64
+    var block_offset = 0
+    while block_offset < total_len:
+        var wi = 0
+        if block_offset + 64 <= data_len:
+            # Fast path: whole block inside data. Named intermediates with
+            # `+`/`*` combine (NOT a fused shift/or chain): the freestanding
+            # cranelift aggressive build has dropped high-byte terms of fused
+            # multi-byte combines before (see vfs_boot_init.spl helpers);
+            # `as` casts, not bare .to_i64(), per the C7 erased-receiver
+            # conversion defect.
+            while wi < 16:
+                val base = block_offset + wi * 4
+                val b0 = data[base] as i64
+                val b1 = data[base + 1] as i64
+                val b2 = data[base + 2] as i64
+                val b3 = data[base + 3] as i64
+                val word = (b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3
+                w[wi * 4]     = ((word >> 24) & 255) as u8
+                w[wi * 4 + 1] = ((word >> 16) & 255) as u8
+                w[wi * 4 + 2] = ((word >> 8) & 255) as u8
+                w[wi * 4 + 3] = (word & 255) as u8
+                wi = wi + 1
+        else:
+            # Tail block(s): read through the virtual padded message.
+            while wi < 16:
+                val base = block_offset + wi * 4
+                val b0 = _sha256_padded_byte(data, data_len, total_len, base)
+                val b1 = _sha256_padded_byte(data, data_len, total_len, base + 1)
+                val b2 = _sha256_padded_byte(data, data_len, total_len, base + 2)
+                val b3 = _sha256_padded_byte(data, data_len, total_len, base + 3)
+                val word = (b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3
+                w[wi * 4]     = ((word >> 24) & 255) as u8
+                w[wi * 4 + 1] = ((word >> 16) & 255) as u8
+                w[wi * 4 + 2] = ((word >> 8) & 255) as u8
+                w[wi * 4 + 3] = (word & 255) as u8
+                wi = wi + 1
+
+        wi = 16
+        while wi < 64:
+            val w15 = _sha256_w_get(w, wi - 15)
+            val w2  = _sha256_w_get(w, wi - 2)
+            val s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)) & mask32
+            val s1 = (rotr32(w2, 17) ^ rotr32(w2,  19) ^ (w2  >> 10)) & mask32
+            val expanded = (_sha256_w_get(w, wi - 16) + s0 +
+                _sha256_w_get(w, wi - 7) + s1) & mask32
+            w[wi * 4]     = ((expanded >> 24) & 255) as u8
+            w[wi * 4 + 1] = ((expanded >> 16) & 255) as u8
+            w[wi * 4 + 2] = ((expanded >> 8) & 255) as u8
+            w[wi * 4 + 3] = (expanded & 255) as u8
+            wi = wi + 1
+
+        var a = h0
+        var b = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var f = h5
+        var g = h6
+        var hh = h7
+
+        var ri = 0
+        while ri < 64:
+            val big_s1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & mask32
+            val ch     = ((e & f) ^ ((e ^ mask32) & g)) & mask32
+            val temp1  = (hh + big_s1 + ch + k[ri] + _sha256_w_get(w, ri)) & mask32
+            val big_s0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & mask32
+            val maj    = ((a & b) ^ (a & c) ^ (b & c)) & mask32
+            val temp2  = (big_s0 + maj) & mask32
+
+            hh = g
+            g  = f
+            f  = e
+            e  = (d + temp1) & mask32
+            d  = c
+            c  = b
+            b  = a
+            a  = (temp1 + temp2) & mask32
+            ri = ri + 1
+
+        h0 = (h0 + a) & mask32
+        h1 = (h1 + b) & mask32
+        h2 = (h2 + c) & mask32
+        h3 = (h3 + d) & mask32
+        h4 = (h4 + e) & mask32
+        h5 = (h5 + f) & mask32
+        h6 = (h6 + g) & mask32
+        h7 = (h7 + hh) & mask32
+        block_offset = block_offset + 64
+
+    val digits = "0123456789abcdef"
+    var result: [text] = [""; 64]
+    # Final eight-word projection in the same packed big-endian byte layout as
+    # the schedule, so one facade wipes both on every engine.
+    var words: [u8] = [0u8; 32]
+    var word_i = 0
+    while word_i < 8:
+        val word = if word_i == 0: h0
+        else: if word_i == 1: h1
+        else: if word_i == 2: h2
+        else: if word_i == 3: h3
+        else: if word_i == 4: h4
+        else: if word_i == 5: h5
+        else: if word_i == 6: h6
+        else: h7
+        words[word_i * 4]     = ((word >> 24) & 255) as u8
+        words[word_i * 4 + 1] = ((word >> 16) & 255) as u8
+        words[word_i * 4 + 2] = ((word >> 8) & 255) as u8
+        words[word_i * 4 + 3] = (word & 255) as u8
+        word_i = word_i + 1
+    var out_i = 0
+    var result_i = 0
+    while out_i < 8:
+        val word = _sha256_w_get(words, out_i)
+        var shift = 28
+        while shift >= 0:
+            val nibble = (word >> shift) & 15
+            result[result_i] = digits.substring(nibble, nibble + 1)
+            result_i = result_i + 1
+            shift = shift - 4
+        out_i = out_i + 1
+    # `w` contains the expanded credential-derived message schedule and
+    # `words` contains the final working-state projection. On bump/no-GC
+    # targets their backing allocations otherwise survive for process life.
+    val schedule_wipe: SecureZeroReport = secure_zero_u8_slots(w)
+    val words_wipe: SecureZeroReport = secure_zero_u8_slots(words)
+    if require_zeroization and
+       (not schedule_wipe.verified() or not words_wipe.verified()):
+        return ""
+    result.join("")
+
+# Native accelerator first (bit-identical; FIPS vectors pinned above), pure-Simple
+# fallback when the provider is absent or returns a non-32-byte sentinel. The
+# pure path cost ~64 interpreted rounds per 64-byte block on every cache
+# selfcheck / contract digest (112 call sites).
+fn sha256_u8_hex(data: [u8]) -> text:
+    sha256_u8_fast_hex(data)
+
+fn sha256_u8_hex_zeroizing(data: [u8]) -> text?:
+    """Hash bytes only when schedule/workspace volatile wipe readback passes."""
+    val digest = _sha256_u8_hex_owned(data, true)
+    if digest.len() == 64:
+        Some(digest)
+    else:
+        None
+
+# Bounded incremental owner used by retained-handle filesystem snapshots.
+# The state, block, schedule, and constants arrays are allocated once; updates
+# process bytes in place and never retain the complete message.
+class Sha256StreamV1:
+    var state: [i64]
+    var block: [i64]
+    var schedule: [i64]
+    constants: [i64]
+    var block_len: i64
+    var total_bytes: u64
+    var finished: bool
+
+    me reset():
+        self.state[0] = 1779033703
+        self.state[1] = 3144134277
+        self.state[2] = 1013904242
+        self.state[3] = 2773480762
+        self.state[4] = 1359893119
+        self.state[5] = 2600822924
+        self.state[6] = 528734635
+        self.state[7] = 1541459225
+        var i = 0
+        while i < 64:
+            self.block[i] = 0
+            self.schedule[i] = 0
+            i = i + 1
+        self.block_len = 0
+        self.total_bytes = 0u64
+        self.finished = false
+
+    me process_block():
+        val mask32 = 4294967295
+        var i = 0
+        while i < 16:
+            val base = i * 4
+            self.schedule[i] = (
+                ((self.block[base] & 255) << 24) |
+                ((self.block[base + 1] & 255) << 16) |
+                ((self.block[base + 2] & 255) << 8) |
+                (self.block[base + 3] & 255)) & mask32
+            i = i + 1
+        while i < 64:
+            val w15 = self.schedule[i - 15]
+            val w2 = self.schedule[i - 2]
+            val s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)) & mask32
+            val s1 = (rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)) & mask32
+            self.schedule[i] = (self.schedule[i - 16] + s0 +
+                self.schedule[i - 7] + s1) & mask32
+            i = i + 1
+
+        var a = self.state[0]
+        var b = self.state[1]
+        var c = self.state[2]
+        var d = self.state[3]
+        var e = self.state[4]
+        var f = self.state[5]
+        var g = self.state[6]
+        var hh = self.state[7]
+        i = 0
+        while i < 64:
+            val big_s1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & mask32
+            val ch = ((e & f) ^ ((e ^ mask32) & g)) & mask32
+            val temp1 = (hh + big_s1 + ch + self.constants[i] + self.schedule[i]) & mask32
+            val big_s0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & mask32
+            val maj = ((a & b) ^ (a & c) ^ (b & c)) & mask32
+            val temp2 = (big_s0 + maj) & mask32
+            hh = g
+            g = f
+            f = e
+            e = (d + temp1) & mask32
+            d = c
+            c = b
+            b = a
+            a = (temp1 + temp2) & mask32
+            i = i + 1
+        self.state[0] = (self.state[0] + a) & mask32
+        self.state[1] = (self.state[1] + b) & mask32
+        self.state[2] = (self.state[2] + c) & mask32
+        self.state[3] = (self.state[3] + d) & mask32
+        self.state[4] = (self.state[4] + e) & mask32
+        self.state[5] = (self.state[5] + f) & mask32
+        self.state[6] = (self.state[6] + g) & mask32
+        self.state[7] = (self.state[7] + hh) & mask32
+
+    me push_byte(value: i64):
+        self.block[self.block_len] = value & 255
+        self.block_len = self.block_len + 1
+        if self.block_len == 64:
+            self.process_block()
+            self.block_len = 0
+
+    me update(data: [u8]) -> bool:
+        """Consume bytes into this owner; rejected updates leave it unchanged."""
+        val data_len = data.len()
+        if self.finished or self.total_bytes > 0x1fffffffffffffffu64 or data_len > 0x1fffffffffffffffu64 - self.total_bytes:
+            return false
+        # Native packed [u8] reads use the signed array-index path. The unsigned
+        # path can read different bytes from a runtime-built array even though a
+        # literal array passes the same stream vectors.
+        val indexed_len = data_len as i64
+        var i: i64 = 0
+        # Complete an existing partial block once.  The former byte-at-a-time
+        # helper performed a call and block-full branch for every input byte.
+        while i < indexed_len and self.block_len < 64:
+            self.block[self.block_len] = data[i] as i64
+            self.block_len = self.block_len + 1
+            i = i + 1
+        if self.block_len == 64:
+            self.process_block()
+            self.block_len = 0
+
+        # Process complete blocks directly.  This preserves the exact schedule and
+        # state transition while reducing dispatch/fullness checks from O(bytes) to
+        # O(blocks); the byte copies remain linear and allocation-free.
+        while i + 64 <= indexed_len:
+            var j: i64 = 0
+            while j < 64:
+                self.block[j] = data[i + j] as i64
+                j = j + 1
+            self.process_block()
+            i = i + 64
+
+        while i < indexed_len:
+            self.block[self.block_len] = data[i] as i64
+            self.block_len = self.block_len + 1
+            i = i + 1
+        # Keep scalar counter addition out of the pre-typing collection merge
+        # rewrite for `target = target + identifier`.
+        self.total_bytes = data_len + self.total_bytes
+        true
+
+    me update_byte(value: u8) -> bool:
+        """Feed one byte without materializing a caller-owned byte array."""
+        if self.finished or self.total_bytes >= 0x1fffffffffffffffu64:
+            return false
+        self.push_byte(value as i64)
+        self.total_bytes = self.total_bytes + 1u64
+        true
+
+    me zeroize() -> bool:
+        """Volatile-wipe all message-derived streaming state and disable reuse."""
+        val state_report: SecureZeroReport = secure_zero_i64_slots(self.state)
+        val block_report: SecureZeroReport = secure_zero_i64_slots(self.block)
+        val schedule_report: SecureZeroReport = secure_zero_i64_slots(self.schedule)
+        # The volatile wipe report describes the borrowed native storage. Also
+        # publish logical zeroes through the value owner, including on failure.
+        for index in 0..8: self.state[index] = 0
+        for index in 0..64:
+            self.block[index] = 0
+            self.schedule[index] = 0
+        self.block_len = 0
+        self.total_bytes = 0u64
+        self.finished = true
+        state_report.verified() and block_report.verified() and
+            schedule_report.verified()
+
+    me finish_hex() -> text?:
+        """Finalize exactly once; padding does not change the message byte count."""
+        if self.finished or self.total_bytes > 0x1fffffffffffffffu64:
+            return None
+        self.finished = true
+        val bit_len = self.total_bytes * 8u64
+        self.push_byte(128)
+        while self.block_len != 56:
+            self.push_byte(0)
+        var shift = 56
+        while shift >= 0:
+            self.push_byte(((bit_len >> shift) & 255u64) as i64)
+            shift = shift - 8
+
+        val digits = "0123456789abcdef"
+        var result: [text] = [""; 64]
+        var wi = 0
+        var oi = 0
+        while wi < 8:
+            var nibble_shift = 28
+            while nibble_shift >= 0:
+                val nibble = (self.state[wi] >> nibble_shift) & 15
+                result[oi] = digits.substring(nibble, nibble + 1)
+                oi = oi + 1
+                nibble_shift = nibble_shift - 4
+            wi = wi + 1
+        Some(result.join(""))
+
+
+fn sha256_stream_v1_new() -> Sha256StreamV1:
+    Sha256StreamV1(
+        state: [1779033703, 3144134277, 1013904242, 2773480762,
+                1359893119, 2600822924, 528734635, 1541459225],
+        block: [0; 64], schedule: [0; 64], constants: _sha256_k(),
+        block_len: 0, total_bytes: 0u64, finished: false)
+
+# ============================================================================
+# MIR optimizer pattern-recognition hooks
+# Symbol names must match the strings in rules_crypto.spl exactly.
+# ============================================================================
+
+# Sigma_0 message schedule expansion (w[i-15]).
+fn msg_schedule1(w: i64) -> i64:
+    val mask32 = 4294967295
+    (rotr32(w, 7) ^ rotr32(w, 18) ^ (w >> 3)) & mask32
+
+# Sigma_1 message schedule expansion (w[i-2]).
+fn msg_schedule2(w: i64) -> i64:
+    val mask32 = 4294967295
+    (rotr32(w, 17) ^ rotr32(w, 19) ^ (w >> 10)) & mask32
+
+fn _sha256_u8_hex_push(data: [u8]) -> text:
+    """Interpreter-safe pure-Simple SHA-256 hex using append-only arrays.
+
+    Host interpreter builds may return nil from optional runtime crypto
+    accelerators and fail on indexed array writes, bitwise `~`, or fill_span.
+    Keeping this helper append-only preserves exact FIPS 180-4 output on that
+    fallback lane without altering `_sha256_u8_hex_owned` or
+    `sha256_u8_hex_zeroizing`.
+    """
+    val mask32 = 4294967295
+    val k = _sha256_k()
+    var h0: i64 = 1779033703
+    var h1: i64 = 3144134277
+    var h2: i64 = 1013904242
+    var h3: i64 = 2773480762
+    var h4: i64 = 1359893119
+    var h5: i64 = 2600822924
+    var h6: i64 =  528734635
+    var h7: i64 = 1541459225
+
+    val data_len = data.len()
+    val total_len = ((data_len + 8) / 64 + 1) * 64
+    var block_offset = 0
+    while block_offset < total_len:
+        var w: [i64] = []
+        var wi = 0
+        if block_offset + 64 <= data_len:
+            while wi < 16:
+                val base = block_offset + wi * 4
+                val b0 = data[base] as i64
+                val b1 = data[base + 1] as i64
+                val b2 = data[base + 2] as i64
+                val b3 = data[base + 3] as i64
+                w.push(((b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3) & mask32)
+                wi = wi + 1
+        else:
+            while wi < 16:
+                val base = block_offset + wi * 4
+                val b0 = _sha256_padded_byte(data, data_len, total_len, base)
+                val b1 = _sha256_padded_byte(data, data_len, total_len, base + 1)
+                val b2 = _sha256_padded_byte(data, data_len, total_len, base + 2)
+                val b3 = _sha256_padded_byte(data, data_len, total_len, base + 3)
+                w.push(((b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3) & mask32)
+                wi = wi + 1
+        while wi < 64:
+            val w15 = w[wi - 15]
+            val w2 = w[wi - 2]
+            val s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)) & mask32
+            val s1 = (rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)) & mask32
+            w.push((w[wi - 16] + s0 + w[wi - 7] + s1) & mask32)
+            wi = wi + 1
+
+        var a = h0
+        var b = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var f = h5
+        var g = h6
+        var hh = h7
+        var ri = 0
+        while ri < 64:
+            val big_s1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & mask32
+            val ch = ((e & f) ^ ((e ^ mask32) & g)) & mask32
+            val temp1 = (hh + big_s1 + ch + k[ri] + w[ri]) & mask32
+            val big_s0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & mask32
+            val maj = ((a & b) ^ (a & c) ^ (b & c)) & mask32
+            val temp2 = (big_s0 + maj) & mask32
+            hh = g
+            g = f
+            f = e
+            e = (d + temp1) & mask32
+            d = c
+            c = b
+            b = a
+            a = (temp1 + temp2) & mask32
+            ri = ri + 1
+        h0 = (h0 + a) & mask32
+        h1 = (h1 + b) & mask32
+        h2 = (h2 + c) & mask32
+        h3 = (h3 + d) & mask32
+        h4 = (h4 + e) & mask32
+        h5 = (h5 + f) & mask32
+        h6 = (h6 + g) & mask32
+        h7 = (h7 + hh) & mask32
+        block_offset = block_offset + 64
+
+    val digits = "0123456789abcdef"
+    val words: [i64] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    var result: [text] = []
+    var oi = 0
+    while oi < 8:
+        val word = words[oi]
+        var shift = 28
+        while shift >= 0:
+            val nibble = (word >> shift) & 15
+            result.push(digits.substring(nibble, nibble + 1))
+            shift = shift - 4
+        oi = oi + 1
+    result.join("")
+
+# SHA-256 scalar reference path — routes through sha256_core block processor.
+# Parity target for sha256_simd_parity_spec: sha256_bytes uses inline code,
+# sha256_bytes_scalar uses sha256_core (different constants + add_mod32 path).
+fn sha256_bytes_scalar(data: [u8]) -> [u8]:
+    # sha256_core is a word-oriented core: widen the message once at entry.
+    var words_in: [i64] = []
+    for b in data:
+        words_in.push(b as i64)
+    val padded = sha256_pad_message(words_in)
+    var h = sha256_initial_hash()
+    var offset = 0
+    val total = padded.len()
+    while offset < total:
+        var block: [i64] = []
+        var bi = 0
+        while bi < 64:
+            block.push(padded[offset + bi])
+            bi = bi + 1
+        h = sha256_process_block(h, block)
+        offset = offset + 64
+    var result: [u8] = [0u8; 32]
+    var wi = 0
+    while wi < 8:
+        val w = h[wi]
+        result[wi * 4]     = ((w >> 24) & 255).to_u8()
+        result[wi * 4 + 1] = ((w >> 16) & 255).to_u8()
+        result[wi * 4 + 2] = ((w >>  8) & 255).to_u8()
+        result[wi * 4 + 3] = ( w        & 255).to_u8()
+        wi = wi + 1
+    result
+
+# Compress one 64-byte block from `block[block_offset..block_offset+64]` into
+# an 8-word SHA-256 state and return the updated 8-word state.
+fn _sha256_compress_block(state: [i64], block: [u8], block_offset: i64, k: [i64]) -> [i64]:
+    val mask32 = 4294967295  # 0xFFFFFFFF
+    var w: [i64] = [0; 64]
+    var wi = 0
+    while wi < 16:
+        val base = block_offset + wi * 4
+        w[wi] = (
+            ((block[base    ] as i64) << 24) |
+            ((block[base + 1] as i64) << 16) |
+            ((block[base + 2] as i64) <<  8) |
+             (block[base + 3] as i64)
+        ) & mask32
+        wi = wi + 1
+    while wi < 64:
+        val w15 = w[wi - 15]
+        val w2  = w[wi - 2]
+        val s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)) & mask32
+        val s1 = (rotr32(w2, 17) ^ rotr32(w2,  19) ^ (w2  >> 10)) & mask32
+        w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & mask32
+        wi = wi + 1
+
+    var a = state[0]
+    var b = state[1]
+    var c = state[2]
+    var d = state[3]
+    var e = state[4]
+    var f = state[5]
+    var g = state[6]
+    var hh = state[7]
+    var ri = 0
+    while ri < 64:
+        val big_s1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & mask32
+        val ch     = ((e & f) ^ ((e ^ mask32) & g)) & mask32
+        val temp1  = (hh + big_s1 + ch + k[ri] + w[ri]) & mask32
+        val big_s0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & mask32
+        val maj    = ((a & b) ^ (a & c) ^ (b & c)) & mask32
+        val temp2  = (big_s0 + maj) & mask32
+        hh = g
+        g  = f
+        f  = e
+        e  = (d + temp1) & mask32
+        d  = c
+        c  = b
+        b  = a
+        a  = (temp1 + temp2) & mask32
+        ri = ri + 1
+    [
+        (state[0] + a) & mask32,
+        (state[1] + b) & mask32,
+        (state[2] + c) & mask32,
+        (state[3] + d) & mask32,
+        (state[4] + e) & mask32,
+        (state[5] + f) & mask32,
+        (state[6] + g) & mask32,
+        (state[7] + hh) & mask32
+    ]
+
+# Incremental SHA-256 streaming hasher (value-struct with `me update` and
+# non-destructive `fn finalize() -> [u8]`).
+pub struct Sha256Hasher:
+    state: [i64]
+    block: [u8]
+    block_len: i64
+    total_bytes: i64
+    k: [i64]
+
+    me reset():
+        self.state = [
+            1779033703, 3144134277, 1013904242, 2773480762,
+            1359893119, 2600822924,  528734635, 1541459225
+        ]
+        var i = 0
+        while i < 64:
+            self.block[i] = 0u8
+            i = i + 1
+        self.block_len = 0
+        self.total_bytes = 0
+
+    me update(data: [u8]):
+        val n = data.len() as i64
+        var i = 0
+        if self.block_len > 0:
+            while i < n and self.block_len < 64:
+                self.block[self.block_len] = data[i]
+                self.block_len = self.block_len + 1
+                i = i + 1
+            if self.block_len == 64:
+                self.state = _sha256_compress_block(self.state, self.block, 0, self.k)
+                self.block_len = 0
+        while i + 64 <= n:
+            self.state = _sha256_compress_block(self.state, data, i, self.k)
+            i = i + 64
+        while i < n:
+            self.block[self.block_len] = data[i]
+            self.block_len = self.block_len + 1
+            i = i + 1
+        self.total_bytes = self.total_bytes + n
+
+    fn finalize() -> [u8]:
+        val tail_blocks = if self.block_len < 56: 1 else: 2
+        val tail_len = tail_blocks * 64
+        var tail: [u8] = [0u8; 128]
+        var ti = 0
+        while ti < self.block_len:
+            tail[ti] = self.block[ti]
+            ti = ti + 1
+        tail[self.block_len] = 128u8
+        val bit_len = self.total_bytes * 8
+        tail[tail_len - 8] = ((bit_len >> 56) & 255).to_u8()
+        tail[tail_len - 7] = ((bit_len >> 48) & 255).to_u8()
+        tail[tail_len - 6] = ((bit_len >> 40) & 255).to_u8()
+        tail[tail_len - 5] = ((bit_len >> 32) & 255).to_u8()
+        tail[tail_len - 4] = ((bit_len >> 24) & 255).to_u8()
+        tail[tail_len - 3] = ((bit_len >> 16) & 255).to_u8()
+        tail[tail_len - 2] = ((bit_len >>  8) & 255).to_u8()
+        tail[tail_len - 1] = ( bit_len        & 255).to_u8()
+
+        var st = _sha256_compress_block(self.state, tail, 0, self.k)
+        if tail_blocks == 2:
+            st = _sha256_compress_block(st, tail, 64, self.k)
+
+        var result: [u8] = [0u8; 32]
+        var wi = 0
+        while wi < 8:
+            val w: i64 = st[wi]
+            result[wi * 4]     = ((w >> 24) & 255).to_u8()
+            result[wi * 4 + 1] = ((w >> 16) & 255).to_u8()
+            result[wi * 4 + 2] = ((w >>  8) & 255).to_u8()
+            result[wi * 4 + 3] = ( w        & 255).to_u8()
+            wi = wi + 1
+        result
+
+pub fn sha256_hasher_new() -> Sha256Hasher:
+    Sha256Hasher(
+        state: [
+            1779033703, 3144134277, 1013904242, 2773480762,
+            1359893119, 2600822924,  528734635, 1541459225
+        ],
+        block: [0u8; 64],
+        block_len: 0,
+        total_bytes: 0,
+        k: _sha256_k()
+    )
+
+export sha256_bytes, sha256_text
+export sha256_u8_hex, sha256_u8_fast_hex, sha256_u8_native_hex_or_empty, sha256_text_native_or_empty
+export sha256_u8_hex_zeroizing
+export sha256_runtime_fallback_used
+export Sha256StreamV1, sha256_stream_v1_new
+export Sha256Hasher, sha256_hasher_new

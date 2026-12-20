@@ -1,0 +1,123 @@
+# @req REQ-2D-OFFLOAD-002
+# @tag: perf, gui, engine2d, vulkan, cuda, gpu_offload
+"""GUI content on Vulkan: no repeated host work on a steady frame (todo 800).
+
+Profiled under the interpreter, a steady 152x84 GUI frame on the Vulkan
+lanes spent most of its time in host loops that recompute what the previous
+frame already had:
+
+- the whole-frame font evidence walk: after a queued Vulkan font batch is
+  flushed and read back, `vulkan_font_promote_flushed_batch_for` folds a
+  checksum and a non-zero count over every pixel of the frame. The GUI
+  content renderer returns only pixels and a readback receipt
+  (`GuiContentBackendFrame`), so nothing reads it. 70-150 ms per frame;
+- the device-shadow coverage profiles (`engine2d_blur_step_profile`, an
+  interpreted box blur per axis per shadow), the same for every frame of an
+  unchanged window. About 33 ms per frame;
+- the atlas identity digest (`vulkan_font_atlas_identity_digest`, an
+  interpreted SHA-256) restated by every text run that reuses an unchanged
+  atlas slot. About 17 ms per frame.
+
+This spec pins each with a deterministic counter instead of wall time:
+steady frames on a retained engine (`GuiContentEngineCache.render_selected`)
+walk 0 pixels for font evidence, build 0 shadow profiles and hash 0 atlas
+identity digests, stay `device_readback`, and match the software frame at
+0 px. The one-shot producer (`gui_session_content_frame_on_backend`) walks
+0 pixels too. `cuda_vulkan` composes on the same Vulkan backend and is held
+to the same counters.
+
+A host without an initialized lane prints `not exercised`.
+
+Run: `bin/simple test test/05_perf/gui/gui_vulkan_steady_host_work_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent, UITree}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{vulkan_shadow_profile_builds}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{
+    vulkan_font_evidence_pixels_walked, vulkan_font_identity_digests_computed
+}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, GuiContentBackendFrame, gui_session_content_frame_on_backend
+}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+val W: i32 = 152
+val H: i32 = 84
+val FRAMES: i64 = 2
+
+fn scene_session() -> UISession:
+    var session = UISession.new(build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", true),
+    ])))
+    session.dispatch(UIEvent.Resize(W, H))
+    session
+
+fn software_oracle() -> GuiContentBackendFrame:
+    var s0 = scene_session()
+    gui_session_content_frame_on_backend(s0, "1", "", 0, 0, W, H, 1, 1, [], "software")
+
+fn steady_host_work(lane: text, oracle: GuiContentBackendFrame) -> text:
+    """Render one warm frame and FRAMES steady frames on a retained `lane`
+    engine; returns the host-work counters of the steady frames."""
+    var cache = GuiContentEngineCache.empty()
+    var s1 = scene_session()
+    val _warm = cache.render_selected(s1, "1", "", 0, 0, W, H, 1, 1, [], lane)
+    val walked0 = vulkan_font_evidence_pixels_walked()
+    val profiles0 = vulkan_shadow_profile_builds()
+    val digests0 = vulkan_font_identity_digests_computed()
+    var mismatches: i64 = 0
+    var n: i64 = 0
+    while n < FRAMES:
+        var s = scene_session()
+        val got = cache.render_selected(s, "1", "", 0, 0, W, H, 1, 1, [], lane)
+        expect(got.gpu_fallback_reason).to_equal("")
+        expect(got.readback.source).to_equal("device_readback")
+        mismatches = mismatches + gpu_perf_count_mismatches(got.frame.pixels, oracle.frame.pixels)
+        n = n + 1
+    cache.release_all()
+    "walked={vulkan_font_evidence_pixels_walked() - walked0} profiles={vulkan_shadow_profile_builds() - profiles0} digests={vulkan_font_identity_digests_computed() - digests0} mismatches={mismatches}"
+
+describe "GUI content on Vulkan, steady-frame host work":
+    it "recomputes no font evidence, shadow profile or atlas digest on steady vulkan frames":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[perf] gui vulkan steady host work: not exercised (probe not initialized)"
+        else:
+            val oracle = software_oracle()
+            step("Retained Vulkan engine: one warm frame, then steady frames")
+            val work = steady_host_work("vulkan", oracle)
+            step("One-shot Vulkan frame")
+            val before_once = vulkan_font_evidence_pixels_walked()
+            var s2 = scene_session()
+            val once = gui_session_content_frame_on_backend(
+                s2, "1", "", 0, 0, W, H, 1, 1, [], "vulkan")
+            val walked_once = vulkan_font_evidence_pixels_walked() - before_once
+            print "[perf] gui vulkan steady host work over {FRAMES} frames: {work} one_shot_walked={walked_once}"
+            expect(once.readback.source).to_equal("device_readback")
+            expect(gpu_perf_count_mismatches(once.frame.pixels, oracle.frame.pixels)).to_equal(0)
+            expect(work).to_equal("walked=0 profiles=0 digests=0 mismatches=0")
+            expect(walked_once).to_equal(0)  # oracle: the GUI frame carries no font evidence, so none is computed
+        reset_wm_chrome_theme()
+
+    it "recomputes no shadow profile or atlas digest on steady cuda_vulkan frames":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("cuda_vulkan")):
+            print "[perf] gui cuda_vulkan steady host work: not exercised (probe not initialized)"
+        else:
+            val oracle = software_oracle()
+            val work = steady_host_work("cuda_vulkan", oracle)
+            print "[perf] gui cuda_vulkan steady host work over {FRAMES} frames: {work}"
+            expect(work).to_equal("walked=0 profiles=0 digests=0 mismatches=0")
+        reset_wm_chrome_theme()

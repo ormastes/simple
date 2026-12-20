@@ -1,0 +1,188 @@
+# Orphan-extraction gate (bug unwired_extractions_audit_2026-08-11, "Systemic fix").
+#
+# An extraction under a shared path (`common/`, `shared/`, `util/`, `utils/`)
+# that no other file imports -- not production code, not a spec -- cannot fail
+# when it is orphaned, so "silence reads as health". This module flags such
+# modules and ratchets them against an explicit allowlist:
+#   - finding not in the allowlist      -> FAIL (a new orphan, or an old one
+#                                          whose last importer was removed)
+#   - allowlist entry no longer orphaned -> FAIL (stale; delete the line)
+#   - nothing to check                   -> ERROR
+#
+# The signal is FAIL-OPEN by construction (`use` is warn-only and sibling
+# preloading can keep a file live with zero `use`), so a finding is a prompt
+# for a symbol-level human check, never a deletion order.
+#
+# Reference rule: a candidate with module stem S is referenced when S appears
+# as a token of a `use` / `export` / `import` line in any OTHER file, except an
+# umbrella `__init__.spl` / `mod.spl` in the candidate's own directory (a
+# re-export there masks the orphan instead of consuming it).
+#
+# Pure: callers supply the tracked file list, the import lines
+# (`<path>:<line>`, as printed by `git grep`) and the allowlist text.
+# Entry: scripts/check/orphan_extraction_entry.spl.
+
+val ORPHAN_SHARED_DIRS = ["common", "shared", "util", "utils"]
+# Distinct referencers kept per stem. Exclusion removes at most 3 paths (the
+# candidate itself plus its dir's __init__.spl and mod.spl), so 4 distinct
+# referencers always leave one counting reference.
+val ORPHAN_REFERENCER_CAP = 4
+
+@allow(primitive_api)  # Scalar candidate count in CLI orphan-extraction audit report
+pub struct OrphanExtractionReportV1:
+    candidates: i64
+    findings: [text]
+    new_orphans: [text]
+    stale_allowlist: [text]
+
+fn _orphan_dir_of(path: text) -> text:
+    val parts = path.split("/")
+    if parts.len() <= 1:
+        return ""
+    var out = parts[0]
+    var i = 1
+    while i < parts.len() - 1:
+        out = out + "/" + parts[i]
+        i = i + 1
+    out
+
+fn _orphan_base_of(path: text) -> text:
+    val parts = path.split("/")
+    parts[parts.len() - 1]
+
+pub fn orphan_module_stem(path: text) -> text:
+    val base = _orphan_base_of(path)
+    if base.ends_with(".spl"):
+        return base.slice(0, base.byte_len() - 4)
+    base
+
+fn _orphan_is_umbrella(path: text) -> bool:
+    val base = _orphan_base_of(path)
+    base == "__init__.spl" or base == "mod.spl"
+
+# Shared-path `.spl` modules under src/ (vendored code and the legacy Rust-seed
+# tree excluded; umbrella files are re-exporters, not extractions).
+pub fn orphan_candidate_paths(files: [text]) -> [text]:
+    var out: [text] = []
+    for raw in files:
+        val path = raw.trim().replace("\\", "/")
+        if not path.starts_with("src/") or not path.ends_with(".spl"):
+            continue
+        if path.starts_with("src/compiler_rust/") or path.contains("/vendor/"):
+            continue
+        if _orphan_is_umbrella(path):
+            continue
+        val dir_parts = _orphan_dir_of(path).split("/")
+        var shared = false
+        for part in dir_parts:
+            if ORPHAN_SHARED_DIRS.contains(part):
+                shared = true
+        if shared:
+            out.push(path)
+    out
+
+fn _orphan_is_import_line(content: text) -> bool:
+    var line = content.trim()
+    if line.starts_with("pub "):
+        line = line.slice(4, line.byte_len()).trim()
+    line.starts_with("use ") or line.starts_with("export ") or line.starts_with("import ")
+
+fn _orphan_tokens(content: text) -> [text]:
+    var flat = content
+    for sep in [".", "{", "}", ",", "(", ")", ":", "*", ";", "=", "\t", "\""]:
+        flat = flat.replace(sep, " ")
+    var out: [text] = []
+    for tok in flat.split(" "):
+        if tok != "":
+            out.push(tok)
+    out
+
+# stem -> up to ORPHAN_REFERENCER_CAP distinct referencing paths, for the
+# candidate stems only.
+pub fn orphan_referencers(candidates: [text], import_lines: [text]) -> {text: [text]}:
+    var refs: {text: [text]} = {}
+    for c in candidates:
+        refs[orphan_module_stem(c)] = []
+    for raw in import_lines:
+        val line = raw.replace("\r", "")
+        val colon = line.index_of(":")
+        if colon <= 0:
+            continue
+        val path = line.slice(0, colon).replace("\\", "/")
+        val content = line.slice(colon + 1, line.byte_len())
+        if not _orphan_is_import_line(content):
+            continue
+        for tok in _orphan_tokens(content):
+            if refs.contains_key(tok):
+                val seen = refs[tok]
+                if seen.len() < ORPHAN_REFERENCER_CAP and not seen.contains(path):
+                    refs[tok] = seen + [path]
+    refs
+
+fn _orphan_counts(candidate: text, referencer: text) -> bool:
+    if referencer == candidate:
+        return false
+    if _orphan_is_umbrella(referencer) and _orphan_dir_of(referencer) == _orphan_dir_of(candidate):
+        return false
+    true
+
+pub fn orphan_findings(candidates: [text], import_lines: [text]) -> [text]:
+    val refs = orphan_referencers(candidates, import_lines)
+    var out: [text] = []
+    for c in candidates:
+        var referenced = false
+        for r in refs[orphan_module_stem(c)]:
+            if _orphan_counts(c, r):
+                referenced = true
+        if not referenced:
+            out.push(c)
+    out
+
+# Allowlist: one repo-relative path per line; `#` starts a comment (reason).
+pub fn orphan_allowlist_parse(content: text) -> [text]:
+    var out: [text] = []
+    for raw in content.replace("\r", "").split("\n"):
+        var line = raw
+        val hash = line.index_of("#")
+        if hash >= 0:
+            line = line.slice(0, hash)
+        line = line.trim()
+        if line != "" and not out.contains(line):
+            out.push(line)
+    out
+
+pub fn orphan_extraction_report_v1(files: [text], import_lines: [text], allowlist: [text]) -> OrphanExtractionReportV1:
+    val candidates = orphan_candidate_paths(files)
+    val findings = orphan_findings(candidates, import_lines)
+    var new_orphans: [text] = []
+    for f in findings:
+        if not allowlist.contains(f):
+            new_orphans.push(f)
+    var stale: [text] = []
+    for a in allowlist:
+        if not findings.contains(a):
+            stale.push(a)
+    OrphanExtractionReportV1(candidates: candidates.len(), findings: findings,
+        new_orphans: new_orphans, stale_allowlist: stale)
+
+@allow(primitive_api)  # POSIX CLI exit status code (0=PASS, 1=FAIL, 2=ERROR) for check-orphan-extractions gate
+pub fn orphan_extraction_exit_code_v1(report: OrphanExtractionReportV1) -> i64:
+    if report.candidates == 0:
+        return 2
+    if report.new_orphans.len() > 0 or report.stale_allowlist.len() > 0:
+        return 1
+    0
+
+# Detail lines then the verdict as the last line.
+pub fn orphan_extraction_verdict_v1(report: OrphanExtractionReportV1) -> text:
+    if report.candidates == 0:
+        return "ERROR — nothing was checked (no shared-path candidates)\n"
+    var out = ""
+    for p in report.new_orphans:
+        out = out + "orphan: {p} (no importer outside its own umbrella; add a consumer or spec, delete it after a symbol-level check, or allowlist it with a reason)\n"
+    for p in report.stale_allowlist:
+        out = out + "stale-allowlist: {p} (no longer an orphan or gone; remove the allowlist line)\n"
+    val summary = "{report.candidates} candidate(s), {report.findings.len()} orphan(s), {report.new_orphans.len()} new, {report.stale_allowlist.len()} stale"
+    if orphan_extraction_exit_code_v1(report) == 1:
+        return out + "FAIL — " + summary + "\n"
+    out + "PASS — " + summary + "\n"

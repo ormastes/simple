@@ -1,0 +1,68 @@
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_exists, dir_remove_all, env_get, file_copy, file_exists, file_hash_sha256_or_shell, file_read_bytes_at, file_size_raw}
+use compiler.backend.linker.archive_parser.{ar_check_magic}
+
+# The native driver and linker ask the same yes/no bundle selection question.
+@allow(primitive_api)
+pub fn hosted_simple_core_bundle_v1(bundle: text) -> bool:
+    bundle == "simple-core" or bundle == "simple_core"
+
+# The owner predicate is shared by cache and final-link routing.
+@allow(primitive_api)
+pub fn hosted_simple_core_family_owner_v1() -> bool:
+    (env_get("SIMPLE_RUNTIME_OWNER") ?? "").lower() == "simple"
+
+fn regular_archive(path: text) -> bool:
+    if not file_exists(path) or dir_exists(path) or file_size_raw(path) <= 8:
+        return false
+    val header = file_read_bytes_at(path, 0, 8)
+    header.is_some() and ar_check_magic(header.unwrap())
+
+fn archive_at(pin: text) -> Result<text, text>:
+    if dir_exists(pin):
+        for name in ["deps/libsimple_runtime.a", "libsimple_runtime.a", "simple_runtime.lib"]:
+            val candidate = pin + "/" + name
+            if file_exists(candidate):
+                if regular_archive(candidate): return Ok(candidate)
+                return Err("Invalid simple-core runtime archive: {candidate}")
+    elif regular_archive(pin):
+        return Ok(pin)
+    Err("Missing or invalid simple-core runtime archive: {pin}")
+
+pub fn hosted_simple_core_archive_v1() -> Result<text, text>:
+    """An explicit archive pin is authoritative. Directory pins use the seed archive layout."""
+    for key in ["SIMPLE_SIMPLE_CORE_PATH", "SIMPLE_CORE_RUNTIME_PATH"]:
+        val pin = env_get(key) ?? ""
+        if pin != "":
+            return archive_at(pin)
+    for root in ["build/simple-core", "build/simple_core"]:
+        if dir_exists(root):
+            for name in ["deps/libsimple_runtime.a", "libsimple_runtime.a", "simple_runtime.lib"]:
+                val candidate = root + "/" + name
+                if file_exists(candidate): return archive_at(candidate)
+    Err("simple-core runtime archive unavailable; set SIMPLE_SIMPLE_CORE_PATH or SIMPLE_CORE_RUNTIME_PATH")
+
+pub fn hosted_simple_core_digest_v1(source: text) -> Result<text, text>:
+    val digest = file_hash_sha256_or_shell(source)
+    if digest.len() != 64:
+        return Err("Cannot fingerprint simple-core runtime archive: {source}")
+    Ok(digest)
+
+pub struct HostedSimpleCoreSnapshot:
+    path: text
+    directory: text
+    digest: text
+
+pub fn hosted_simple_core_snapshot_v1(source: text, parent: text) -> Result<HostedSimpleCoreSnapshot, text>:
+    if source == "":
+        return Ok(HostedSimpleCoreSnapshot(path: "", directory: "", digest: ""))
+    val digest = hosted_simple_core_digest_v1(source)?
+    val admitted = env_get("SIMPLE_HOSTED_CORE_ARCHIVE_SHA256") ?? ""
+    if admitted != "" and digest != admitted:
+        return Err("simple-core runtime archive changed since cache admission: {source}")
+    val directory = secure_temp_dir(parent, "simple-core-link")?
+    val snapshot = directory + "/" + digest + ".a"
+    if not file_copy(source, snapshot) or file_hash_sha256_or_shell(snapshot) != digest:
+        dir_remove_all(directory)
+        return Err("Cannot capture simple-core runtime archive: {source}")
+    Ok(HostedSimpleCoreSnapshot(path: snapshot, directory: directory, digest: digest))

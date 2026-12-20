@@ -1,0 +1,234 @@
+"""Normalize R_RISCV_ALIGN without shortening any ordinary instruction.
+
+Section placement honours sh_addralign, so a section-relative normalization
+is valid when it covers every requested alignment. Raw ELF tables are updated
+and reparsed together; callers never receive inconsistent raw/parsed objects.
+"""
+use compiler.backend.linker.elf_parser.{ElfObject, ElfSymbol, ElfRelocation, elf_parse_object,
+    elf_reloc_type, elf_reloc_sym, elf_section_addralign, elf_section_entsize}
+use compiler.backend.linker.reloc_engine.{RelocArch, reloc_patch_width}
+
+struct RiscvAlignCut:
+    start: i64
+    end: i64
+    kept: i64
+    removed_before: i64
+
+struct RiscvAlignSection:
+    cuts: [RiscvAlignCut]
+    bytes: [u8]
+
+fn riscv_align_offset(cuts: [RiscvAlignCut], offset: i64) -> Result<i64, text>:
+    var lo: i64 = 0
+    var hi = cuts.len()
+    while lo < hi:
+        val mid = lo + (hi - lo) / 2
+        if cuts[mid].start <= offset: lo = mid + 1
+        else: hi = mid
+    if lo == 0: return Ok(offset)
+    val cut = cuts[lo - 1]
+    if offset > cut.start and offset < cut.end:
+        return Err("RISC-V ALIGN reference points inside rewritten padding")
+    if offset == cut.start: return Ok(offset - cut.removed_before)
+    Ok(offset - cut.removed_before - (cut.end - cut.start - cut.kept))
+
+fn riscv_align_put(raw: [u8], offset: i64, value: i64, width: i64) -> Result<[u8], text>:
+    if width == 4 and (value < 0 or value > 0xffffffff):
+        return Err("RISC-V ALIGN ELF32 table field overflow")
+    if offset < 0 or offset > raw.len() or width > raw.len() - offset:
+        return Err("RISC-V ALIGN ELF table field is truncated")
+    var result = raw
+    var i: i64 = 0
+    while i < width:
+        result[offset + i] = ((value >> (i * 8)) & 255) as u8
+        i = i + 1
+    Ok(result)
+
+fn riscv_align_section(object: ElfObject, si: i64, hints: [ElfRelocation]) -> Result<RiscvAlignSection, text>:
+    if hints.len() == 0: return Ok(RiscvAlignSection(cuts: [], bytes: []))
+    val section = object.sections[si]
+    if section.sh_type != 1 or (section.sh_flags & 6) != 6:
+        return Err("RISC-V ALIGN requires an allocated executable PROGBITS section")
+    if section.sh_addr < 0 or section.sh_addr > object.raw.len() or section.sh_size < 0 or section.sh_size > object.raw.len() - section.sh_addr:
+        return Err("RISC-V ALIGN input section is truncated")
+    val flags_offset: i64 = if object.raw[4] == 1: 36 else: 48
+    val minimum = if (object.raw[flags_offset] & 1) != 0: 2 else: 4
+    val section_alignment = elf_section_addralign(object, si)
+    var by_offset: {i64: i64} = {}
+    for hint in hints:
+        if hint.r_offset < 0 or hint.r_offset >= section.sh_size or by_offset.has(hint.r_offset):
+            return Err("RISC-V ALIGN has an invalid or duplicate padding offset")
+        if hint.r_addend <= 0 or hint.r_addend % minimum != 0 or hint.r_addend > section.sh_size - hint.r_offset:
+            return Err("RISC-V ALIGN has an invalid padding size")
+        by_offset[hint.r_offset] = hint.r_addend
+    var bytes: [u8] = []
+    var cuts: [RiscvAlignCut] = []
+    var cursor: i64 = 0
+    var removed: i64 = 0
+    while cursor < section.sh_size:
+        if not by_offset.has(cursor):
+            bytes.push(object.raw[section.sh_addr + cursor])
+            cursor = cursor + 1
+            continue
+        val padding = by_offset[cursor]
+        var alignment: i64 = 1
+        while alignment <= padding:
+            if alignment > 4611686018427387903:
+                return Err("RISC-V ALIGN requested alignment overflows")
+            alignment = alignment * 2
+        if section_alignment < alignment or section_alignment % alignment != 0:
+            return Err("RISC-V ALIGN exceeds input section alignment")
+        val kept = (alignment - (bytes.len() % alignment)) % alignment
+        if kept > padding or kept % minimum != 0:
+            return Err("RISC-V ALIGN cannot be satisfied by deleting complete NOPs")
+        var checked: i64 = 0
+        while checked < padding:
+            val base = section.sh_addr + cursor + checked
+            if minimum == 2 and object.raw[base] == 1 and object.raw[base + 1] == 0:
+                checked = checked + 2
+            elif padding - checked >= 4 and object.raw[base] == 0x13 and object.raw[base + 1] == 0 and object.raw[base + 2] == 0 and object.raw[base + 3] == 0:
+                checked = checked + 4
+            else:
+                return Err("RISC-V ALIGN padding contains a non-NOP instruction")
+        # ld.lld fill order: one c.nop when the kept size is 2 mod 4, then 4-byte nops.
+        var emitted: i64 = 0
+        if kept % 4 == 2:
+            bytes.push(1)
+            bytes.push(0)
+            emitted = 2
+        while emitted < kept:
+            bytes.push(0x13)
+            bytes.push(0)
+            bytes.push(0)
+            bytes.push(0)
+            emitted = emitted + 4
+        cuts.push(RiscvAlignCut(start: cursor, end: cursor + padding,
+            kept: kept, removed_before: removed))
+        removed = removed + padding - kept
+        cursor = cursor + padding
+    if cuts.len() != hints.len(): return Err("RISC-V ALIGN padding regions overlap")
+    Ok(RiscvAlignSection(cuts: cuts, bytes: bytes))
+
+fn elf_riscv_align_object(object: ElfObject) -> Result<ElfObject, text>:
+    if object.raw.len() < 52 or (object.raw[4] != 1 and object.raw[4] != 2) or object.raw[5] != 1 or object.header.e_machine != 243:
+        return Err("RISC-V ALIGN requires a little-endian RV32 or RV64 ELF object")
+    val elf32 = object.raw[4] == 1
+    if not elf32 and object.raw.len() < 64:
+        return Err("RISC-V ALIGN ELF64 header is truncated")
+    val word: i64 = if elf32: 4 else: 8
+    val shent: i64 = if elf32: 40 else: 64
+    val shsize: i64 = if elf32: 20 else: 32
+    val syment: i64 = if elf32: 16 else: 24
+    val symvalue: i64 = if elf32: 4 else: 8
+    val symsize: i64 = if elf32: 8 else: 16
+    val relaent: i64 = if elf32: 12 else: 24
+    val arch = if elf32: RelocArch.Riscv32 else: RelocArch.Riscv64
+    var hints: [[ElfRelocation]] = []
+    for section in object.sections: hints.push([])
+    var found = false
+    for relocation in object.relocations:
+        if elf_reloc_type(relocation) == 43:
+            val si = relocation.target_section_idx
+            if si < 0 or si >= hints.len(): return Err("RISC-V ALIGN target section is invalid")
+            hints[si] = hints[si].push(relocation)
+            found = true
+    if not found: return Ok(object)
+    var plans: [RiscvAlignSection] = []
+    var si: i64 = 0
+    var raw = object.raw
+    var symtab: i64 = -1
+    while si < object.sections.len():
+        val section = object.sections[si]
+        val plan = riscv_align_section(object, si, hints[si])?
+        plans.push(plan)
+        if plan.cuts.len() > 0:
+            var i: i64 = 0
+            while i < section.sh_size:
+                raw[section.sh_addr + i] = if i < plan.bytes.len(): plan.bytes[i] else: 0
+                i = i + 1
+            raw = riscv_align_put(raw, object.header.e_shoff + si * shent + shsize, plan.bytes.len(), word)?
+        if section.sh_type == 2:
+            if symtab != -1 or elf_section_entsize(object, si) != syment:
+                return Err("RISC-V ALIGN requires one canonical target-width symbol table")
+            symtab = si
+        si = si + 1
+    if symtab < 0: return Err("RISC-V ALIGN requires a symbol table")
+    var symbol_index: i64 = 0
+    for symbol in object.symbols:
+        val section_index = symbol.st_shndx
+        if section_index > 0 and section_index < plans.len() and plans[section_index].cuts.len() > 0:
+            val size = object.sections[section_index].sh_size
+            if symbol.st_value < 0 or symbol.st_value > size or symbol.st_size < 0 or symbol.st_size > size - symbol.st_value:
+                return Err("RISC-V ALIGN symbol extent is outside its section")
+            val cuts = plans[section_index].cuts
+            val start = riscv_align_offset(cuts, symbol.st_value)?
+            val end = riscv_align_offset(cuts, symbol.st_value + symbol.st_size)?
+            val offset = object.sections[symtab].sh_addr + symbol_index * syment
+            raw = riscv_align_put(raw, offset + symvalue, start, word)?
+            raw = riscv_align_put(raw, offset + symsize, end - start, word)?
+        symbol_index = symbol_index + 1
+    var entries: {i64: i64} = {}
+    for relocation in object.relocations:
+        val table_index = relocation.section_idx
+        if table_index < 0 or table_index >= object.sections.len():
+            return Err("RISC-V ALIGN relocation table is invalid")
+        val table = object.sections[table_index]
+        if table.sh_type != 4 or elf_section_entsize(object, table_index) != relaent:
+            return Err("RISC-V ALIGN requires canonical target-width RELA tables")
+        val entry = if entries.has(table_index): entries[table_index] else: 0
+        entries[table_index] = entry + 1
+        val offset = table.sh_addr + entry * relaent
+        val target = relocation.target_section_idx
+        if target < 0 or target >= plans.len(): return Err("RISC-V ALIGN relocation target section is invalid")
+        val kind = elf_reloc_type(relocation)
+        val cuts = plans[target].cuts
+        val place = riscv_align_offset(cuts, relocation.r_offset)?
+        if cuts.len() > 0 and kind != 43:
+            val width = reloc_patch_width(arch, kind)
+            val size = object.sections[target].sh_size
+            if relocation.r_offset < 0 or relocation.r_offset > size or width > size - relocation.r_offset:
+                return Err("RISC-V ALIGN relocation field exceeds its input section")
+            val end = riscv_align_offset(cuts, relocation.r_offset + width)?
+            if end - place != width: return Err("RISC-V ALIGN relocation overlaps deleted padding")
+        raw = riscv_align_put(raw, offset, place, word)?
+        if kind == 43:
+            raw = riscv_align_put(raw, offset + word, 0, word)?
+            raw = riscv_align_put(raw, offset + 2 * word, 0, word)?
+            continue
+        val symbol_id = elf_reloc_sym(relocation)
+        if symbol_id < 0 or symbol_id >= object.symbols.len():
+            return Err("RISC-V ALIGN relocation symbol is invalid")
+        # Keep explicit addends unchanged for both named and section symbols.
+        # LLD --no-relax preserves `_start + 24` and `.text + 24` even when
+        # the actual label originally at offset24 moves to offset16.
+    val reparsed = elf_parse_object(raw)?
+    # Archive closure and --wrap project names without rewriting the raw string
+    # table. Normalization changes offsets, never symbol identity or order;
+    # retain those projected names while taking values/sizes from the new ELF.
+    if reparsed.symbols.len() != object.symbols.len():
+        return Err("RISC-V ALIGN changed symbol-table identity")
+    var symbols: [ElfSymbol] = []
+    var index: i64 = 0
+    for symbol in reparsed.symbols:
+        if symbol.st_name != object.symbols[index].st_name:
+            return Err("RISC-V ALIGN changed symbol-table order")
+        symbols.push(ElfSymbol(st_name: symbol.st_name, st_info: symbol.st_info,
+            st_other: symbol.st_other, st_shndx: symbol.st_shndx,
+            st_value: symbol.st_value, st_size: symbol.st_size,
+            name: object.symbols[index].name))
+        index = index + 1
+    Ok(ElfObject(header: reparsed.header, sections: reparsed.sections,
+        symbols: symbols, relocations: reparsed.relocations,
+        strtab: reparsed.strtab, shstrtab: reparsed.shstrtab, raw: reparsed.raw))
+
+fn elf_riscv_align_objects(objects: [ElfObject]) -> Result<[ElfObject], text>:
+    var normalized: [ElfObject] = []
+    var index: i64 = 0
+    for object in objects:
+        val result = elf_riscv_align_object(object)
+        if result.is_err(): return Err("object {index}: {result.unwrap_err()}")
+        normalized.push(result.unwrap())
+        index = index + 1
+    Ok(normalized)
+
+export elf_riscv_align_objects

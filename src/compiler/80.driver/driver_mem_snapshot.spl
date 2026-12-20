@@ -1,0 +1,317 @@
+# Durable Stage-3 memory evidence owner.
+#
+# This module is the sole environment/configuration owner and the sole holder
+# of the append-only sink descriptor.  Driver call sites pass scalar
+# cardinalities; no HIR aggregate is copied or formatted for diagnostics.
+
+use std.io_runtime.{env_get_opt, getpid}
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
+use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
+
+# The compiler expands semantic text arguments to the provider's ptr/len ABI.
+# Passing raw pairs here would expand them a second time (including in seed builds).
+extern fn rt_mem_snapshot_open(path: text) -> i64
+extern fn rt_mem_snapshot_record(
+    fd: i64, seq: i64, event: text, phase: text, source_index: i64,
+    source_path: text,
+    retained_modules: i64, validation_keys: i64,
+    validation_values: i64, shared_traits: i64, hir_names: i64,
+    hir_symbols: i64, hir_functions: i64, hir_constants: i64,
+    hir_enums: i64, hir_structs: i64, hir_classes: i64
+) -> bool
+extern fn rt_mem_snapshot_close(fd: i64) -> bool
+# Binary-safe append of one [u8] record to the claimed trace fd, flushed per call.
+extern fn rt_mem_trace_append_array<D>(fd: i64, data: D) -> bool
+
+var _mem_snapshot_fd: i64 = -1
+var _mem_snapshot_seq: i64 = 0
+var _mem_snapshot_enabled: bool = false
+var _mem_snapshot_failed: bool = false
+var _mem_snapshot_last_error: text = ""
+
+# Spy phase markers (opt-in, zero cost unless BOTH SIMPLE_MEM_SNAPSHOT_FILE and
+# SIMPLE_SPY_TRACE_FILE are set). Sample k opens span k (Entry) and closes span
+# k-1 (Exit); both carry payload0 = snapshot seq + 1, the join key `simple spy
+# profile --mem` reads. Timestamps are the snapshot seq (a logical tick); the
+# canonical 96-byte TraceEventV1 codec is the same one the Spy collector uses.
+var _mem_spy_fd: i64 = -1
+
+fn _mem_spy_edge(kind: TraceEventKindV1, span: i64, seq: i64, ordinal: i64, pid: i64) -> [u8]:
+    trace_event_encode_v1(TraceEventV1(kind: kind, flags: 0, generation: 1, module_instance: 1,
+        function_id: span as u32, site_id: span as u32, context_id: 1,
+        sequence: ordinal as u64, timestamp: seq as u64, span_token: 0,
+        payload0: (seq + 1) as u64, payload1: pid as u64, payload2: 0))
+
+# Encoded Spy edges for the sample at `seq`: Exit of span seq-1 (seq > 0) then
+# Entry of span seq (not for the terminal sample). Pure; 0, 96 or 192 bytes.
+fn mem_snapshot_spy_markers_v1(event: text, seq: i64, pid: i64) -> [u8]:
+    var out: [u8] = []
+    if seq > 0:
+        out = out + _mem_spy_edge(TraceEventKindV1.Exit, seq - 1, seq, 2 * seq, pid)
+    if event != "terminal":
+        out = out + _mem_spy_edge(TraceEventKindV1.Entry, seq, seq, 2 * seq + 1, pid)
+    out
+
+# Claim the trace path with the snapshot sink's own exclusive create
+# (O_EXCL | O_NOFOLLOW, component-validated) and KEEP the claimed fd open for
+# the whole build: each marker is appended and flushed at its sample with
+# rt_mem_trace_append_array, so nothing is buffered on the heap the probe
+# measures and an abort loses no already-written marker. A refused claim
+# disables Spy markers (never the snapshot) and says so on stderr.
+fn _mem_spy_claim(spy_path: text):
+    if spy_path == "":
+        return
+    val claim_fd = rt_mem_snapshot_open(spy_path)
+    if claim_fd < 0:
+        eprint "SIMPLE_SPY_TRACE_FILE not claimed (exists, unsafe path or unavailable); Spy phase markers disabled: {spy_path}"
+        return
+    _mem_spy_fd = claim_fd
+
+fn _mem_spy_close():
+    if _mem_spy_fd >= 0:
+        val _ = rt_mem_snapshot_close(_mem_spy_fd)
+    _mem_spy_fd = -1
+
+fn _snapshot_append(
+    event: text, phase: text, source_index: i64, source_path: text,
+    retained_modules: i64, validation_keys: i64, validation_values: i64,
+    shared_traits: i64, hir_names: i64, hir_symbols: i64,
+    hir_functions: i64, hir_constants: i64, hir_enums: i64,
+    hir_structs: i64, hir_classes: i64
+) -> bool:
+    if not _mem_snapshot_enabled:
+        return true
+    if _mem_snapshot_failed or _mem_snapshot_fd < 0:
+        return false
+    # Formatting is deliberately runtime-owned and stack-bounded. Building an
+    # interpolated Simple text here would contaminate the no-GC heap counter
+    # this probe exists to measure.
+    if not rt_mem_snapshot_record(
+        _mem_snapshot_fd, _mem_snapshot_seq,
+        event, phase, source_index, source_path,
+        retained_modules, validation_keys, validation_values,
+        shared_traits, hir_names, hir_symbols, hir_functions, hir_constants,
+        hir_enums, hir_structs, hir_classes):
+        _mem_snapshot_failed = true
+        return false
+    if _mem_spy_fd >= 0:
+        val marker = mem_snapshot_spy_markers_v1(event, _mem_snapshot_seq, getpid())
+        if not rt_mem_trace_append_array(_mem_spy_fd, marker):
+            eprint "Spy phase marker append failed; markers disabled for the rest of this build"
+            _mem_spy_close()
+    _mem_snapshot_seq = _mem_snapshot_seq + 1
+    true
+
+# Exactly one process of a sharded build owns the O_EXCL evidence sink.
+# Every HIR shard child (SIMPLE_HIR_SHARD) and MIR shard child
+# (SIMPLE_MIR_SHARD, incl. fork children) re-runs the pipeline through HIR
+# and inherits the parent's SIMPLE_MEM_SNAPSHOT_FILE; the coordinator itself
+# never lowers HIR. The owner is the process that is neither: the ordinary
+# single-process build, or the final link worker (SIMPLE_MIR_SHARD_LINK),
+# which writes the complete terminal row.
+fn mem_snapshot_owner_v1(hir_shard_child: bool, mir_shard_child: bool) -> bool:
+    not hir_shard_child and not mir_shard_child
+
+# MIR shard workers never own the parent sink (see above) but still record
+# provider_session rows, each to its own file: `<base>.shard<index>` for a
+# SIMPLE_MIR_SHARD "<index>/<count>" spec, claimed O_EXCL like the parent.
+# "" when snapshots are off, the process is not a shard, or the spec is malformed.
+fn mem_snapshot_worker_path_v1(base: text, shard_spec: text) -> text:
+    if base == "" or shard_spec == "":
+        return ""
+    val slash = shard_spec.index_of("/")
+    if slash <= 0:
+        return ""
+    val idx = shard_spec.substring(0, slash)
+    for ch in idx.chars():
+        if "0123456789".index_of(ch) < 0:
+            return ""
+    "{base}.shard{idx}"
+
+var _mem_mir_tried: bool = false
+var _mem_mir_sink: bool = false
+
+# Lazy, idempotent sink for MIR-phase rows (the HIR phase's finish closes the
+# HIR sink first, so MIR rows need their own file). Workers use
+# `<base>.shard<N>`; the owner (spec "") uses `<base>.mir`, because the parent
+# path is already claimed O_EXCL. A failed claim is NON-fatal: nothing is
+# recorded and the build continues. No-op when snapshots are off.
+fn mem_snapshot_mir_open_v1(shard_spec: text) -> bool:
+    if _mem_snapshot_fd >= 0:
+        return true
+    if _mem_mir_tried:
+        return false
+    _mem_mir_tried = true
+    val base = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+    if base == "":
+        return false
+    val path = if shard_spec == "": "{base}.mir" else: mem_snapshot_worker_path_v1(base, shard_spec)
+    if path == "":
+        return false
+    var rc = _mem_snapshot_begin_at(path, false, "mir")
+    if rc == -2:
+        # Same-N rerun (fork respawn after kill/OOM, orchestrator retry) finds the
+        # earlier run's file: keep both, never lose rows. Cleanup owner: the
+        # evidence consumer removes <file>, <file>.mir, <file>.shard*, <file>.*.p<pid>.
+        # TODO: a persistent-shm worker has a constant pid, so job 3+ with an identical
+        # shard spec hits EEXIST again here and disables its sink; needs a per-job suffix.
+        rc = _mem_snapshot_begin_at("{path}.p{getpid()}", false, "mir")
+    if rc < 0:
+        eprint "mem snapshot MIR sink disabled: {mem_snapshot_begin_error()}"
+        return false
+    _mem_mir_sink = true
+    true
+
+# Terminal row + close for the MIR sink; true (no-op) when none was opened.
+fn mem_snapshot_mir_finish_v1() -> bool:
+    mem_snapshot_mir_finish_with_outcome_v1("mir-complete")
+
+# Also re-arms the lazy open (one MIR sink per phase run).
+fn mem_snapshot_mir_finish_with_outcome_v1(outcome: text) -> bool:
+    _mem_mir_tried = false
+    if not _mem_mir_sink:
+        return true
+    _mem_mir_sink = false
+    mem_snapshot_finish_with_outcome(outcome)
+
+# Returns 0 when disabled, 1 when safely established, -2 when the target
+# already exists (O_EXCL / ERROR_FILE_EXISTS), and -1 on other fail-closed
+# setup failure.  The runtime owner validates every writable path component
+# without following symlinks and opens an absent regular target O_EXCL,
+# O_NOFOLLOW, O_APPEND and O_CLOEXEC.
+fn mem_snapshot_begin() -> i64:
+    _mem_snapshot_begin_at(env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? "", true)
+
+fn _mem_snapshot_begin_at(path: text, claim_spy: bool, phase: text = "hir") -> i64:
+    if _mem_snapshot_fd >= 0:
+        return -1
+    if path == "":
+        _mem_snapshot_enabled = false
+        return 0
+    _mem_snapshot_enabled = true
+    _mem_snapshot_failed = false
+    _mem_snapshot_seq = 0
+    _mem_snapshot_last_error = ""
+    _mem_spy_close()
+    _mem_snapshot_fd = rt_mem_snapshot_open(path)
+    if _mem_snapshot_fd < 0:
+        val open_rc = _mem_snapshot_fd
+        _mem_snapshot_fd = -1
+        _mem_snapshot_failed = true
+        _mem_snapshot_last_error = mem_snapshot_format_open_error(path, open_rc)
+        return open_rc
+    if claim_spy:
+        _mem_spy_claim(env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? "")
+    if not _snapshot_append("open", phase, -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
+        val _ = rt_mem_snapshot_close(_mem_snapshot_fd)
+        _mem_snapshot_fd = -1
+        _mem_spy_close()
+        _mem_snapshot_last_error = "SIMPLE_MEM_SNAPSHOT_FILE could not write initial open record: {path}"
+        return -1
+    1
+
+fn mem_snapshot_record(
+    boundary: text,
+    source_index: i64,
+    source_path: text,
+    retained_modules: i64,
+    validation_keys: i64,
+    validation_values: i64,
+    shared_traits: i64,
+    hir_names: i64,
+    hir_symbols: i64,
+    hir_functions: i64,
+    hir_constants: i64,
+    hir_enums: i64,
+    hir_structs: i64,
+    hir_classes: i64
+) -> bool:
+    _snapshot_append(
+        "snapshot", boundary, source_index, source_path, retained_modules,
+        validation_keys, validation_values, shared_traits, hir_names,
+        hir_symbols, hir_functions, hir_constants, hir_enums, hir_structs,
+        hir_classes)
+
+# Promotion probe. `driver_hir_promotion_snapshot`
+# (80.driver/driver_hir_pipeline_support.spl:148) imported and called this,
+# but it was never defined anywhere in the tree -- so every native Stage 2
+# link failed with LNK2019 on `mem_snapshot_record_promotion`.
+#
+# It is a narrow variant of `mem_snapshot_record`: same runtime-owned,
+# stack-bounded append, but emitting a "promotion" event and carrying only
+# the two promotion counters. The unused snapshot columns are passed as 0 so
+# the record shape stays fixed-arity for the runtime writer, exactly as
+# `_snapshot_append` requires.
+fn mem_snapshot_record_promotion(
+    phase: text,
+    source_index: i64,
+    source_path: text,
+    promoted_nodes: i64,
+    promoted_bytes: i64
+) -> bool:
+    _snapshot_append(
+        "promotion", phase, source_index, source_path,
+        promoted_nodes, promoted_bytes, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+# MIR provider-session probe (bug mir_shard_staged_batch_rss_growth_2026-12-07):
+# one "provider_session" row per lowered module, same fixed-arity append.
+# Column map: retained_modules=provider_count, validation_keys=session builds,
+# validation_values=session hits, shared_traits=last reuse reason
+# (mir_provider_session_reuse_reason_v1 code), hir_names=canonical layout
+# rows, hir_symbols=consumer layout names, hir_functions=promotions,
+# hir_constants=provider method rows. No-op when disabled.
+fn mem_snapshot_record_provider_session(
+    source_index: i64, source_path: text, provider_count: i64,
+    builds: i64, hits: i64, last_reason: i64, canonical_rows: i64,
+    consumer_rows: i64, promotions: i64, method_rows: i64
+) -> bool:
+    if not _mem_snapshot_enabled:
+        return true
+    _snapshot_append(
+        "provider_session", "mir", source_index, source_path,
+        provider_count, builds, hits, last_reason, canonical_rows,
+        consumer_rows, promotions, method_rows, 0, 0, 0)
+
+fn mem_snapshot_finish_with_outcome(outcome: text) -> bool:
+    if not _mem_snapshot_enabled:
+        return true
+    val appended = _snapshot_append("terminal", outcome, -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    val closed = if _mem_snapshot_fd >= 0: rt_mem_snapshot_close(_mem_snapshot_fd) else: false
+    _mem_snapshot_fd = -1
+    _mem_spy_close()
+    appended and closed and not _mem_snapshot_failed
+
+fn mem_snapshot_finish() -> bool:
+    mem_snapshot_finish_with_outcome("hir-complete")
+
+# Terminal outcome for the link-only MIR-shard worker (SIMPLE_MIR_SHARD_LINK).
+# That worker owns the sink (mem_snapshot_owner_v1) but skips HIR lowering,
+# so it opens and finishes the sink itself, on success and on failure alike.
+fn mem_snapshot_link_outcome_v1(ok: bool) -> text:
+    if ok: "link-complete" else: "link-failed"
+
+fn mem_snapshot_abort():
+    if _mem_snapshot_fd >= 0:
+        val _ = rt_mem_snapshot_close(_mem_snapshot_fd)
+    _mem_snapshot_fd = -1
+    _mem_snapshot_failed = true
+    _mem_spy_close()
+
+# @allow(primitive_api) raw rt_mem_snapshot_open C ABI return code (-2 EEXIST / -1 unsafe)
+pub fn mem_snapshot_format_open_error(path: text, open_rc: i64) -> text:
+    if open_rc == -2:
+        return "SIMPLE_MEM_SNAPSHOT_FILE already exists (O_EXCL): {path}"
+    return "SIMPLE_MEM_SNAPSHOT_FILE cannot open/unsafe path: {path}"
+
+pub fn mem_snapshot_begin_error() -> text:
+    if _mem_snapshot_last_error != "":
+        return _mem_snapshot_last_error
+    if _mem_snapshot_fd >= 0:
+        return "SIMPLE_MEM_SNAPSHOT_FILE already open in this process"
+    return "SIMPLE_MEM_SNAPSHOT_FILE could not be established safely"
+
+export mem_snapshot_worker_path_v1, mem_snapshot_mir_open_v1, mem_snapshot_mir_finish_v1, mem_snapshot_mir_finish_with_outcome_v1
+export mem_snapshot_begin, mem_snapshot_record, mem_snapshot_finish
+export mem_snapshot_record_promotion, mem_snapshot_spy_markers_v1
+export mem_snapshot_finish_with_outcome, mem_snapshot_abort, mem_snapshot_link_outcome_v1
+export mem_snapshot_format_open_error, mem_snapshot_begin_error

@@ -1,0 +1,204 @@
+"""
+Regression and negative-guard coverage for Windows core.symlinks=false
+textual git-symlink resolution in pure-Simple module resolvers
+(99.loader ModuleResolver and 10.frontend resolve_module_path).
+"""
+# @cover src/compiler/00.common/source_root_resolution.spl
+# @cover src/compiler/99.loader/module_resolver/resolution.spl
+# @cover src/compiler/10.frontend/core/interpreter/module_loader_resolve.spl
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, dir_exists, file_exists, file_write, time_now_unix_micros}
+use compiler.common.source_root_resolution.{
+    source_root_parse_git_symlink_target_v1,
+    source_root_resolve_git_symlink_target_v1,
+    source_root_resolve_git_symlink_dir_v1,
+    GIT_SYMLINK_MAX_BYTES_V1
+}
+use compiler.core.interpreter.module_loader_resolve.{resolve_module_path, module_resolve_cache_reset}
+use compiler.loader.module_resolver.types.{ModulePath, moduleresolver_new}
+use compiler.loader.module_resolver.resolution
+
+fn _put_file(path: text, content: text):
+    val slash = path.rfind("/")
+    if slash > 0:
+        expect(dir_create_all(path.substring(0, slash))).to_equal(true)
+    expect(file_write(path, content)).to_equal(true)
+
+fn _repeat_ascii(ch: text, n: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < n:
+        out = out + ch
+        i = i + 1
+    out
+
+fn _new_fixture_root(tag: text) -> text:
+    val root = "build/test-artifacts/win_git_symlink_" + tag + "_" + "{time_now_unix_micros()}"
+    val _removed = dir_remove_all(root)
+    expect(dir_create_all(root + "/src/app/cli")).to_equal(true)
+    root
+
+describe "pure-Simple textual git-symlink module resolution":
+    it "resolves textual git-symlink directory to __init__.spl and submodule .spl in ModuleResolver":
+        val root = _new_fixture_root("loader_ok")
+        _put_file(root + "/src/main.spl", "use app.cmm_lsp.*\n")
+        _put_file(root + "/src/app/cli/main.spl", "use app.cmm_lsp.cmm_parser\n")
+        _put_file(root + "/src/app/cmm_lsp", "../../examples/10_tooling/trace32_tools/cmm_lsp")
+        _put_file(root + "/src/app/mcp_t32", "../../examples/10_tooling/trace32_tools/t32_mcp\r\n")
+        _put_file(root + "/examples/10_tooling/trace32_tools/cmm_lsp/__init__.spl", "pub fn cmm_init() -> i64: 1\n")
+        _put_file(root + "/examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser.spl", "pub fn parse_cmm() -> i64: 2\n")
+        _put_file(root + "/examples/10_tooling/trace32_tools/t32_mcp/__init__.spl", "pub fn mcp_init() -> i64: 3\n")
+
+        var resolver = moduleresolver_new(root, root + "/src")
+        resolver.clear_cache()
+
+        val pkg_res = resolver.resolve(ModulePath(segments: ["app", "cmm_lsp"]), root + "/src/app/cli/main.spl")
+        val sub_res = resolver.resolve(ModulePath(segments: ["app", "cmm_lsp", "cmm_parser"]), root + "/src/app/cli/main.spl")
+        val crate_pkg_res = resolver.resolve(ModulePath(segments: ["crate", "app", "mcp_t32"]), root + "/src/main.spl")
+        val rel_sub_res = resolver.resolve(ModulePath(segments: ["cmm_lsp", "cmm_parser"]), root + "/src/app/other.spl")
+        val _cleaned = dir_remove_all(root)
+
+        match pkg_res:
+            Ok(resolved):
+                expect(resolved.is_directory).to_equal(true)
+                expect(resolved.path).to_equal(root + "/examples/10_tooling/trace32_tools/cmm_lsp/__init__.spl")
+            Err(_):
+                fail("expected app.cmm_lsp textual symlink to resolve to __init__.spl")
+
+        match sub_res:
+            Ok(resolved):
+                expect(resolved.is_directory).to_equal(false)
+                expect(resolved.path).to_equal(root + "/examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser.spl")
+            Err(_):
+                fail("expected app.cmm_lsp.cmm_parser textual symlink to resolve to cmm_parser.spl")
+
+        match crate_pkg_res:
+            Ok(resolved):
+                expect(resolved.is_directory).to_equal(true)
+                expect(resolved.path).to_equal(root + "/examples/10_tooling/trace32_tools/t32_mcp/__init__.spl")
+            Err(_):
+                fail("expected crate.app.mcp_t32 textual symlink to resolve to __init__.spl")
+
+        match rel_sub_res:
+            Ok(resolved):
+                expect(resolved.is_directory).to_equal(false)
+                expect(resolved.path).to_equal(root + "/examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser.spl")
+            Err(_):
+                fail("expected relative cmm_lsp.cmm_parser textual symlink to resolve to cmm_parser.spl")
+
+    it "resolves textual git-symlink directory and submodules in core interpreter resolver":
+        val root = _new_fixture_root("interp_ok")
+        _put_file(root + "/src/main.spl", "use app.fx_cmm_lsp.cmm_parser\n")
+        _put_file(root + "/src/app/cli/main.spl", "use fx_cmm_lsp.cmm_parser\n")
+        _put_file(root + "/src/app/fx_cmm_lsp", "../../examples/10_tooling/trace32_tools/cmm_lsp")
+        _put_file(root + "/src/app/fx_t32_cli", "../../examples/10_tooling/trace32_tools/t32_cli/\n")
+        _put_file(root + "/examples/10_tooling/trace32_tools/cmm_lsp/__init__.spl", "pub fn cmm_init() -> i64: 1\n")
+        _put_file(root + "/examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser.spl", "pub fn parse_cmm() -> i64: 2\n")
+        _put_file(root + "/examples/10_tooling/trace32_tools/t32_cli/mod.spl", "pub fn t32_cli_main() -> i64: 0\n")
+
+        module_resolve_cache_reset()
+        val app_pkg = resolve_module_path("app.fx_cmm_lsp", root + "/src/main.spl")
+        val app_sub = resolve_module_path("app.fx_cmm_lsp.cmm_parser", root + "/src/main.spl")
+        val app_mod = resolve_module_path("app.fx_t32_cli", root + "/src/main.spl")
+        val rel_sub = resolve_module_path("fx_cmm_lsp.cmm_parser", root + "/src/app/cli/main.spl")
+        val _cleaned = dir_remove_all(root)
+
+        expect(app_pkg).to_equal(root + "/examples/10_tooling/trace32_tools/cmm_lsp/__init__.spl")
+        expect(app_sub).to_equal(root + "/examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser.spl")
+        expect(app_mod).to_equal(root + "/examples/10_tooling/trace32_tools/t32_cli/mod.spl")
+        expect(rel_sub).to_equal(root + "/examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser.spl")
+
+    it "resolves real checkout app.cmm_lsp and app.mcp_t32 modules across both resolvers":
+        var resolver = moduleresolver_new(".", "src")
+        resolver.clear_cache()
+        match resolver.resolve(ModulePath(segments: ["app", "cmm_lsp", "cmm_parser"]), "src/app/cli/main.spl"):
+            Ok(resolved):
+                if file_exists("src/app/cmm_lsp") and not dir_exists("src/app/cmm_lsp"):
+                    expect(resolved.path).to_equal("examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser.spl")
+                else:
+                    expect(resolved.path).to_equal("src/app/cmm_lsp/cmm_parser.spl")
+            Err(_):
+                fail("expected real app.cmm_lsp.cmm_parser to resolve")
+        match resolver.resolve(ModulePath(segments: ["app", "mcp_t32"]), "src/app/cli/main.spl"):
+            Ok(resolved):
+                expect(resolved.is_directory).to_equal(true)
+                if file_exists("src/app/mcp_t32") and not dir_exists("src/app/mcp_t32"):
+                    expect(resolved.path).to_equal("examples/10_tooling/trace32_tools/t32_mcp/__init__.spl")
+                else:
+                    expect(resolved.path).to_equal("src/app/mcp_t32/__init__.spl")
+            Err(_):
+                fail("expected real app.mcp_t32 to resolve")
+
+        module_resolve_cache_reset()
+        val interp_sub = resolve_module_path("app.cmm_lsp.cmm_parser", "src/app/cli/main.spl")
+        if file_exists("src/app/cmm_lsp") and not dir_exists("src/app/cmm_lsp"):
+            expect(interp_sub.ends_with("examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser.spl")).to_equal(true)
+        else:
+            expect(interp_sub.ends_with("src/app/cmm_lsp/cmm_parser.spl")).to_equal(true)
+
+    it "follows bounded chained symlinks up to max depth 4 and rejects deeper chains":
+        val root = _new_fixture_root("chain_depth")
+        _put_file(root + "/examples/target_dir/__init__.spl", "pub fn ok() -> i64: 1\n")
+        _put_file(root + "/src/app/hop4", "../links/hop3")
+        _put_file(root + "/src/links/hop3", "./hop2")
+        _put_file(root + "/src/links/hop2", "./hop1")
+        _put_file(root + "/src/links/hop1", "../../examples/target_dir")
+        _put_file(root + "/src/app/hop5", "../links/hop4_extra")
+        _put_file(root + "/src/links/hop4_extra", "../app/hop4")
+
+        val resolved_4 = source_root_resolve_git_symlink_dir_v1(root + "/src/app/hop4")
+        val resolved_5 = source_root_resolve_git_symlink_dir_v1(root + "/src/app/hop5")
+        val _cleaned = dir_remove_all(root)
+
+        expect(resolved_4).to_equal(Some(root + "/examples/target_dir"))
+        expect(resolved_5.is_none()).to_equal(true)
+
+    it "rejects multi-line, empty, .spl-extension, missing-target, oversized, and cyclic stubs":
+        val root = _new_fixture_root("neg_guards")
+        _put_file(root + "/examples/real_pkg/__init__.spl", "pub fn ok() -> i64: 1\n")
+        _put_file(root + "/examples/real_pkg/sub.spl", "pub fn sub() -> i64: 2\n")
+
+        _put_file(root + "/src/app/multiline", "../../examples/real_pkg\n../../examples/other")
+        _put_file(root + "/src/app/empty_stub", "")
+        _put_file(root + "/src/app/not_a_link.spl", "../../examples/real_pkg")
+        _put_file(root + "/src/app/missing_target", "../../examples/does_not_exist")
+        _put_file(root + "/src/app/space_stub", "../../examples/real_pkg ")
+        _put_file(root + "/src/app/dot_git_stub", "../../.git/config")
+        _put_file(root + "/src/app/oversize_stub", "a/" + _repeat_ascii("b", GIT_SYMLINK_MAX_BYTES_V1))
+        _put_file(root + "/src/app/cycle_a", "./cycle_b")
+        _put_file(root + "/src/app/cycle_b", "./cycle_a")
+        _put_file(root + "/src/app/self_cycle", "./self_cycle")
+
+        expect(source_root_parse_git_symlink_target_v1("").is_none()).to_equal(true)
+        expect(source_root_parse_git_symlink_target_v1("../../examples/real_pkg\nfn f(): 0").is_none()).to_equal(true)
+        expect(source_root_parse_git_symlink_target_v1("pass").is_none()).to_equal(true)
+        expect(source_root_parse_git_symlink_target_v1("/abs/path").is_none()).to_equal(true)
+        expect(source_root_parse_git_symlink_target_v1("a/\0b").is_none()).to_equal(true)
+
+        expect(source_root_resolve_git_symlink_target_v1(root + "/src/app/multiline").is_none()).to_equal(true)
+        expect(source_root_resolve_git_symlink_target_v1(root + "/src/app/empty_stub").is_none()).to_equal(true)
+        expect(source_root_resolve_git_symlink_target_v1(root + "/src/app/not_a_link.spl").is_none()).to_equal(true)
+        expect(source_root_resolve_git_symlink_target_v1(root + "/src/app/missing_target").is_none()).to_equal(true)
+        expect(source_root_resolve_git_symlink_target_v1(root + "/src/app/space_stub").is_none()).to_equal(true)
+        expect(source_root_resolve_git_symlink_target_v1(root + "/src/app/dot_git_stub").is_none()).to_equal(true)
+        expect(source_root_resolve_git_symlink_target_v1(root + "/src/app/oversize_stub").is_none()).to_equal(true)
+        expect(source_root_resolve_git_symlink_target_v1(root + "/src/app/cycle_a").is_none()).to_equal(true)
+        expect(source_root_resolve_git_symlink_target_v1(root + "/src/app/self_cycle").is_none()).to_equal(true)
+
+        var resolver = moduleresolver_new(root, root + "/src")
+        resolver.clear_cache()
+        for bad_mod in ["multiline", "empty_stub", "missing_target", "cycle_a", "self_cycle"]:
+            match resolver.resolve(ModulePath(segments: ["app", bad_mod]), root + "/src/main.spl"):
+                Ok(_): fail("expected negative guard module '{bad_mod}' not to resolve")
+                Err(_): pass
+            match resolver.resolve(ModulePath(segments: ["app", bad_mod, "sub"]), root + "/src/main.spl"):
+                Ok(_): fail("expected negative guard submodule '{bad_mod}.sub' not to resolve")
+                Err(_): pass
+
+        module_resolve_cache_reset()
+        for bad_mod in ["multiline", "empty_stub", "missing_target", "cycle_a", "self_cycle"]:
+            val miss = resolve_module_path("app." + bad_mod + ".sub", root + "/src/main.spl")
+            expect(miss).to_equal("app/" + bad_mod + "/sub.spl")
+
+        val _cleaned = dir_remove_all(root)

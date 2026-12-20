@@ -1,0 +1,243 @@
+# reason: design section 6 fixes i64 incarnation/timeout/ping-count signatures; sibling items D-H consume them.
+#![allow(primitive_api)]
+# Debug broker file-IPC transport (client side) and owner health (design section 6).
+# Lockless: the only exclusion is the SDK's exclusive-create PID lock; requests and
+# responses are unique files published by temp+rename (std.daemon_sdk.protocol).
+use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_config_new}
+use std.daemon_sdk.client.{daemon_submit_and_wait}
+use std.daemon_sdk.lock.{is_daemon_running, try_acquire_daemon_lock_owned, release_daemon_lock_owned, DaemonLockReceiptV1}
+use std.io_runtime.{read_file_text, file_exists, mkdir_p, is_dir, host_os, dir_list_or_empty, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{package_chmod, file_mode_bits_opt}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, request_encode, reply_decode, op_changes_state, reply_from_spool_timeout}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.private_acl.{private_dir_status_windows, private_dir_status_word}
+use app.debug_broker.lane.{IpcLaneV1, ipc_lane_transport_for}
+use std.daemon_sdk.client.{daemon_submit, daemon_poll_result}
+use std.io_runtime.{time_now_monotonic_ms}
+use std.nogc_sync_mut.daemon_sdk.protocol.{daemon_request_to_text, daemon_response_from_text}
+use app.debug_broker.sock_lane.{broker_sock_call}
+
+pub enum OwnerHealthV1:
+    Live(incarnation: i64)
+    Unresponsive(pings_failed: i64, incarnation: i64, outstanding_sessions: i64)
+    Absent
+
+# Layout: <root>/<daemon>/{lock, req/, res/, incarnation, sessions/*.sdn}
+pub fn broker_dir(root: text, daemon: text) -> text:
+    "{root}/{daemon}"
+
+pub fn broker_config(root: text, daemon: text) -> DaemonConfig:
+    val d = broker_dir(root, daemon)
+    daemon_config_new("{d}/lock", "{d}/req", "{d}/res")
+
+fn config_dir(cfg: DaemonConfig) -> text:
+    val i = cfg.lock_path.last_index_of("/")
+    if i < 0:
+        return "."
+    cfg.lock_path.substring(0, i)
+
+# The final component of `path` is a symlink when its canonical form is not the canonical
+# parent plus its own name. A broker dir that is a link is refused: chmod would follow it
+# and make (or report) the link's target private instead of the broker's own dir.
+pub fn broker_dir_is_link(path: text) -> bool:
+    val i = path.last_index_of("/")
+    if i <= 0:
+        return false
+    val parent = (file_canonicalize(path.substring(0, i)) ?? "").replace("\\", "/")
+    val own = (file_canonicalize(path) ?? "").replace("\\", "/")
+    if parent == "" or own == "":
+        return false
+    own != "{parent}/{path.substring(i + 1, path.byte_len())}"
+
+# Create `path` private to the current user, or fail closed. POSIX: mkdir -p, refuse a symlinked
+# dir, then chmod 0700 and verify the mode (this also tightens a dir that already existed).
+# Windows: the DACL is reset to the current user and read back (private_acl.spl); Unverified
+# (icacls unusable) fails closed.
+pub fn broker_private_dir(path: text) -> bool:
+    if not mkdir_p(path):
+        return false
+    if host_os() == "windows":
+        return private_dir_status_word(private_dir_status_windows(path)) == "private"
+    if broker_dir_is_link(path):
+        return false
+    if package_chmod(path, 448) != 0:
+        return false
+    match file_mode_bits_opt(path):
+        case Some(mode): (mode & 511) == 448
+        case None: false
+
+# Private spool dirs for this daemon. Idempotent. False = some dir is not private. Only the
+# broker's own dirs are made private; the caller's root (the parent of the daemon dir, possibly
+# a shared dir such as /tmp) is created if missing but its mode is never changed.
+pub fn broker_prepare_dirs(cfg: DaemonConfig) -> bool:
+    val d = config_dir(cfg)
+    val i = d.last_index_of("/")
+    if i > 0 and not mkdir_p(d.substring(0, i)):
+        return false
+    if host_os() == "windows":
+        # icacls costs ~2 s a spawn: reset+verify the daemon dir once; its children are created
+        # under it and inherit the user-only DACL; pre-existing children are reset to inherit
+        # when the dir is repaired (private_acl.spl; private_acl_spec re-verifies them).
+        return broker_private_dir(d) and mkdir_p(cfg.request_dir) and mkdir_p(cfg.response_dir) and mkdir_p("{d}/sessions") and mkdir_p("{d}/ledger")
+    broker_private_dir(d) and broker_private_dir(cfg.request_dir) and broker_private_dir(cfg.response_dir) and broker_private_dir("{d}/sessions") and broker_private_dir("{d}/ledger")
+
+# Exclusive owner creation: exactly one caller gets acquired == true.
+pub fn broker_owner_claim(cfg: DaemonConfig) -> DaemonLockReceiptV1:
+    mkdir_p(config_dir(cfg))
+    try_acquire_daemon_lock_owned(cfg.lock_path)
+
+pub fn broker_owner_release(receipt: DaemonLockReceiptV1) -> bool:
+    release_daemon_lock_owned(receipt)
+
+# One call, one request id. A lost ack on a mutation is OutcomeUnknown under the SAME
+# id; the client never mints a replacement id (a retry is the caller re-sending `req`).
+pub fn broker_call(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1:
+    # N4-P2-4: the owner prepares (and on Windows ACL-locks) the dirs; a client only creates
+    # them when they are missing, so an ordinary call never spawns icacls.
+    if not file_exists(cfg.request_dir) or not file_exists(cfg.response_dir):
+        broker_prepare_dirs(cfg)
+    # R27: the owner's advertised socket lane (named pipe / unix socket) when both sides can;
+    # a connect failure falls back to file IPC under the same request id (the owner's ledger
+    # dedups mutations, so a request is never run twice).
+    match broker_sock_try(cfg, req, timeout_ms):
+        case Some(r): return r
+        case None: pass
+    val resp = daemon_submit_and_wait(request_encode(req), cfg, timeout_ms)
+    if resp.request_id == "" and resp.status == -1:
+        if op_changes_state(req.op):
+            return reply_from_spool_timeout(req)
+        return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
+    reply_or_error(req, resp)
+
+# R27: try the owner's advertised socket lane. None = nothing was sent (no lane, or connect
+# failed): the caller falls back to file IPC under the same id. Once a request was SENT on the
+# lane, a failure is final (OutcomeUnknown for a mutation) and is never replayed on file IPC.
+# Owner loss during a pipe wait needs no polling: an owner is only replaced once its process is
+# gone, and its exit closes the server end, so the client's read fails at once ("peer closed the
+# pipe", windows_named_pipe_v1.read_frame) instead of at the deadline.
+fn broker_sock_try(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1?:
+    val lane = ipc_lane_transport_for(config_dir(cfg))
+    match lane.lane:
+        case IpcLaneV1.Socket:
+            val c = broker_sock_call(lane.endpoint, daemon_request_to_text(request_encode(req)), timeout_ms)
+            broker_sock_outcome(req, c.sent, c.reply, c.error)
+        case IpcLaneV1.File: None
+
+pub fn broker_sock_outcome(req: BrokerRequestV1, sent: bool, reply: text?, error: text) -> BrokerReplyV1?:
+    # An empty reply frame is the owner saying it could not publish an answer.
+    val resp = daemon_response_from_text(reply ?? "")
+    if resp.request_id != "":
+        return Some(reply_or_error(req, resp))
+    if not sent:
+        return None
+    if op_changes_state(req.op):
+        return Some(reply_from_spool_timeout(req))
+    Some(broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply on the socket lane: {error}", None, 0, 0, ""))
+
+fn reply_or_error(req: BrokerRequestV1, resp: DaemonResponse) -> BrokerReplyV1:
+    match reply_decode(resp):
+        case Ok(r): r
+        case Err(e): broker_reply_v1(req.request_id, BrokerStatusV1.Error, "bad reply: {e}", None, 0, 0, "")
+
+pub fn broker_read_incarnation(cfg: DaemonConfig) -> i64:
+    val p = "{config_dir(cfg)}/incarnation"
+    if not file_exists(p):
+        return 0
+    read_file_text(p).trim().to_int() ?? 0
+
+# Backend kind the owner published at start ("debug" | "t32"); a missing or empty kind file
+# is "unknown", never assumed to be a debug owner.
+pub fn broker_read_kind(cfg: DaemonConfig) -> text:
+    val p = "{config_dir(cfg)}/kind"
+    if not file_exists(p):
+        return "unknown"
+    val k = read_file_text(p).trim()
+    if k == "": "unknown" else: k
+
+pub fn broker_outstanding_sessions(cfg: DaemonConfig) -> i64:
+    var n: i64 = 0
+    for name in dir_list_or_empty("{config_dir(cfg)}/sessions"):
+        if name.ends_with(".sdn"):
+            n = n + 1
+    n
+
+fn ping_request(daemon: text, id: text) -> BrokerRequestV1:
+    broker_request_v1(id, "ping", daemon, "", 0, "", 0, 0, 0,
+        debug_wire_v1(id, "", "control", "debug", "ping", "text", ""))
+
+# A ping can queue behind at most one wait slice (250 ms, owner.spl) plus the short ops of
+# one cycle (schedule.spl), so its deadline covers that; a busy owner is not an absent one.
+val PING_DEADLINE_MIN_MS: i64 = 2000
+
+fn ping_deadline_ms(cfg: DaemonConfig) -> i64:
+    if cfg.poll_interval_ms > PING_DEADLINE_MIN_MS: cfg.poll_interval_ms else: PING_DEADLINE_MIN_MS
+
+# Ping ids are "<prefix>-<i>"; the prefix must be unique per caller.
+pub fn broker_owner_health_with(cfg: DaemonConfig, daemon: text, pings: i64, id_prefix: text) -> OwnerHealthV1:
+    if not is_daemon_running(cfg.lock_path):
+        return OwnerHealthV1.Absent
+    var failed: i64 = 0
+    var i: i64 = 0
+    while i < pings:
+        val reply = broker_call(cfg, ping_request(daemon, "{id_prefix}-{i}"), ping_deadline_ms(cfg))
+        var ok = false
+        match reply.status:
+            case BrokerStatusV1.Ok: ok = true
+            case _: ok = false
+        if ok:
+            return OwnerHealthV1.Live(broker_read_incarnation(cfg))
+        failed = failed + 1
+        i = i + 1
+    OwnerHealthV1.Unresponsive(failed, broker_read_incarnation(cfg), broker_outstanding_sessions(cfg))
+
+# Never calls daemon_ensure_responsive and never kills a pid.
+pub fn broker_owner_health(cfg: DaemonConfig, daemon: text, pings: i64) -> OwnerHealthV1:
+    broker_owner_health_with(cfg, daemon, pings, "ping-{getpid()}-{time_now_unix_micros()}")
+
+# Only a proven-absent owner may be replaced automatically. A failed ping, even N of
+# them, with a live lock holder never authorizes replacement (design section 6).
+pub fn broker_may_replace_owner(h: OwnerHealthV1) -> bool:
+    match h:
+        case OwnerHealthV1.Absent: true
+        case _: false
+
+# A wait slice is short so that owner loss is noticed in well under 2 s (A12).
+val WATCH_SLICE_MS: i64 = 250
+
+# Same single request id as broker_call, but the wait re-checks the owner between slices: a dead
+# lock holder, or an incarnation other than the one the request named, ends the wait at once
+# instead of at the spool deadline. Reads answer OwnerLost; a mutation, whose effect cannot be
+# known, answers OutcomeUnknown under the SAME id.
+pub fn broker_call_watching(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1:
+    # No broker_prepare_dirs here: the owner prepared its dirs, and on Windows that costs seconds.
+    # N7-P2-1: the socket lane first, under the same id, only while the named owner is current.
+    if broker_owner_current(cfg, req.incarnation):
+        match broker_sock_try(cfg, req, timeout_ms):
+            case Some(r): return r
+            case None: pass
+    val id = daemon_submit(request_encode(req), cfg)
+    if id == "":
+        return broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost, "no live broker owner", None, 0, 0, "")
+    val deadline = time_now_monotonic_ms() + timeout_ms
+    while true:
+        val resp = daemon_poll_result(id, cfg, WATCH_SLICE_MS)
+        if resp.request_id != "":
+            match reply_decode(resp):
+                case Ok(r): return r
+                case Err(e): return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "bad reply: {e}", None, 0, 0, "")
+        if not broker_owner_current(cfg, req.incarnation):
+            if op_changes_state(req.op):
+                return reply_from_spool_timeout(req)
+            return broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost, "broker owner exited or was replaced while waiting", None, 0, 0, "")
+        if time_now_monotonic_ms() >= deadline:
+            break
+    if op_changes_state(req.op):
+        return reply_from_spool_timeout(req)
+    broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
+
+fn broker_owner_current(cfg: DaemonConfig, incarnation: i64) -> bool:
+    if not is_daemon_running(cfg.lock_path):
+        return false
+    val now = broker_read_incarnation(cfg)
+    incarnation == 0 or now == 0 or now == incarnation

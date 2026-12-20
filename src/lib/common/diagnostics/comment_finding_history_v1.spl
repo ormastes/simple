@@ -1,0 +1,294 @@
+# Finding history & disposition store for advisory comment review (REQ-IMPC-HIST-001).
+# Uses canonical SDN schema `simple.comment.finding-history/v1`.
+# Cosmetic line movement preserves an unambiguous prior decision; changed
+# semantics or rule policy reopens the finding. Comment-only deletion earns
+# zero structural-fix credit.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse_with_spans_and_issues}
+
+enum FindingDispositionV1:
+    Refactor
+    RetainRationale
+    Defer
+    BehaviorCorrection
+    NewGuard
+    ProseCleanup
+
+impl FindingDispositionV1:
+    fn name() -> text:
+        match self:
+            case FindingDispositionV1.Refactor: "refactor"
+            case FindingDispositionV1.RetainRationale: "retain_rationale"
+            case FindingDispositionV1.Defer: "defer"
+            case FindingDispositionV1.BehaviorCorrection: "behavior_correction"
+            case FindingDispositionV1.NewGuard: "new_guard"
+            case FindingDispositionV1.ProseCleanup: "prose_cleanup"
+
+    fn grants_structural_credit() -> bool:
+        match self:
+            case FindingDispositionV1.Refactor: true
+            case FindingDispositionV1.BehaviorCorrection: true
+            case FindingDispositionV1.NewGuard: true
+            case _: false
+
+fn parse_finding_disposition_v1(name: text) -> FindingDispositionV1?:
+    if name == "refactor": return Some(FindingDispositionV1.Refactor)
+    if name == "retain_rationale": return Some(FindingDispositionV1.RetainRationale)
+    if name == "defer": return Some(FindingDispositionV1.Defer)
+    if name == "behavior_correction": return Some(FindingDispositionV1.BehaviorCorrection)
+    if name == "new_guard": return Some(FindingDispositionV1.NewGuard)
+    if name == "prose_cleanup": return Some(FindingDispositionV1.ProseCleanup)
+    None
+
+struct CommentFindingRecordV1:
+    rule_id: text
+    source_owner: text
+    anchor: text
+    context_fingerprint: text
+    disposition: FindingDispositionV1
+    rationale_link: text
+    structural_credit: bool
+    diff_digest: text
+    validation_attempt_id: text
+    snapshot_digest: text
+    policy_version: text
+    reopened_count: i64
+    is_open: bool
+
+struct FindingHistoryStoreV1:
+    records: [CommentFindingRecordV1]
+    seen_finish_keys: [text]
+
+impl FindingHistoryStoreV1:
+    static fn new() -> FindingHistoryStoreV1:
+        FindingHistoryStoreV1(records: [], seen_finish_keys: [])
+
+    fn structural_fix_count() -> i64:
+        var c = 0
+        for r in self.records:
+            if r.structural_credit:
+                c = c + 1
+        c
+
+    fn prose_cleanup_count() -> i64:
+        var c = 0
+        for r in self.records:
+            if r.disposition == FindingDispositionV1.ProseCleanup:
+                c = c + 1
+        c
+
+    fn open_count() -> i64:
+        var c = 0
+        for r in self.records:
+            if r.is_open:
+                c = c + 1
+        c
+
+    fn record_count() -> i64:
+        self.records.len()
+
+    fn record_disposition(
+        rule_id: text,
+        source_owner: text,
+        anchor: text,
+        context_fingerprint: text,
+        disposition: FindingDispositionV1,
+        rationale_link: text,
+        diff_digest: text,
+        validation_attempt_id: text,
+        snapshot_digest: text,
+        policy_version: text = "v1"
+    ) -> FindingHistoryStoreV1:
+        val dedup_key = context_fingerprint + "|" + snapshot_digest + "|" + disposition.name()
+        if self.seen_finish_keys.contains(dedup_key):
+            return self
+        var next_keys = self.seen_finish_keys
+        next_keys.push(dedup_key)
+
+        val credit = disposition.grants_structural_credit()
+        val stays_open = disposition == FindingDispositionV1.Defer
+        var updated: [CommentFindingRecordV1] = []
+        var replaced = false
+        for rec in self.records:
+            if rec.rule_id == rule_id and rec.source_owner == source_owner and rec.context_fingerprint == context_fingerprint:
+                updated.push(CommentFindingRecordV1(
+                    rule_id: rule_id,
+                    source_owner: source_owner,
+                    anchor: anchor,
+                    context_fingerprint: context_fingerprint,
+                    disposition: disposition,
+                    rationale_link: rationale_link,
+                    structural_credit: credit,
+                    diff_digest: diff_digest,
+                    validation_attempt_id: validation_attempt_id,
+                    snapshot_digest: snapshot_digest,
+                    policy_version: policy_version,
+                    reopened_count: rec.reopened_count,
+                    is_open: stays_open
+                ))
+                replaced = true
+            else:
+                updated.push(rec)
+        if not replaced:
+            updated.push(CommentFindingRecordV1(
+                rule_id: rule_id,
+                source_owner: source_owner,
+                anchor: anchor,
+                context_fingerprint: context_fingerprint,
+                disposition: disposition,
+                rationale_link: rationale_link,
+                structural_credit: credit,
+                diff_digest: diff_digest,
+                validation_attempt_id: validation_attempt_id,
+                snapshot_digest: snapshot_digest,
+                policy_version: policy_version,
+                reopened_count: 0,
+                is_open: stays_open
+            ))
+        FindingHistoryStoreV1(records: updated, seen_finish_keys: next_keys)
+
+    fn reconcile_finding(
+        rule_id: text,
+        source_owner: text,
+        new_anchor: text,
+        new_fingerprint: text,
+        current_policy_version: text = "v1"
+    ) -> (FindingHistoryStoreV1, text):
+        # Returns (updated_store, status) where status is "preserved_cosmetic",
+        # "reopened", or "new".
+        var updated: [CommentFindingRecordV1] = []
+        var outcome = "new"
+        var matched = false
+        for rec in self.records:
+            if not matched and rec.rule_id == rule_id and rec.source_owner == source_owner:
+                matched = true
+                if rec.context_fingerprint == new_fingerprint and rec.policy_version == current_policy_version:
+                    updated.push(CommentFindingRecordV1(
+                        rule_id: rec.rule_id,
+                        source_owner: rec.source_owner,
+                        anchor: new_anchor,
+                        context_fingerprint: rec.context_fingerprint,
+                        disposition: rec.disposition,
+                        rationale_link: rec.rationale_link,
+                        structural_credit: rec.structural_credit,
+                        diff_digest: rec.diff_digest,
+                        validation_attempt_id: rec.validation_attempt_id,
+                        snapshot_digest: rec.snapshot_digest,
+                        policy_version: rec.policy_version,
+                        reopened_count: rec.reopened_count,
+                        is_open: rec.is_open
+                    ))
+                    outcome = "preserved_cosmetic"
+                else:
+                    updated.push(CommentFindingRecordV1(
+                        rule_id: rec.rule_id,
+                        source_owner: rec.source_owner,
+                        anchor: new_anchor,
+                        context_fingerprint: new_fingerprint,
+                        disposition: rec.disposition,
+                        rationale_link: rec.rationale_link,
+                        structural_credit: false,
+                        diff_digest: rec.diff_digest,
+                        validation_attempt_id: rec.validation_attempt_id,
+                        snapshot_digest: rec.snapshot_digest,
+                        policy_version: current_policy_version,
+                        reopened_count: rec.reopened_count + 1,
+                        is_open: true
+                    ))
+                    outcome = "reopened"
+            else:
+                updated.push(rec)
+        (FindingHistoryStoreV1(records: updated, seen_finish_keys: self.seen_finish_keys), outcome)
+
+fn encode_finding_history_sdn_v1(store: FindingHistoryStoreV1) -> text:
+    var items: [SdnValue] = []
+    for rec in store.records:
+        var f: Dict<text, SdnValue> = {}
+        f["rule_id"] = SdnValue.String(rec.rule_id)
+        f["source_owner"] = SdnValue.String(rec.source_owner)
+        f["anchor"] = SdnValue.String(rec.anchor)
+        f["context_fingerprint"] = SdnValue.String(rec.context_fingerprint)
+        f["disposition"] = SdnValue.String(rec.disposition.name())
+        f["rationale_link"] = SdnValue.String(rec.rationale_link)
+        f["structural_credit"] = SdnValue.Bool(rec.structural_credit)
+        f["diff_digest"] = SdnValue.String(rec.diff_digest)
+        f["validation_attempt_id"] = SdnValue.String(rec.validation_attempt_id)
+        f["snapshot_digest"] = SdnValue.String(rec.snapshot_digest)
+        f["policy_version"] = SdnValue.String(rec.policy_version)
+        f["reopened_count"] = SdnValue.Int(rec.reopened_count)
+        f["is_open"] = SdnValue.Bool(rec.is_open)
+        items.push(SdnValue.Dict(f))
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String("simple.comment.finding-history/v1")
+    root["records"] = SdnValue.Array(items)
+    sdn_encode_canonical(SdnValue.Dict(root))
+
+fn _sdn_str(d: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not d.contains_key(key):
+        return Err("missing field: " + key)
+    match d[key]:
+        case SdnValue.String(v): Ok(v)
+        case _: Err("expected string field: " + key)
+
+fn _sdn_bool(d: Dict<text, SdnValue>, key: text) -> Result<bool, text>:
+    if not d.contains_key(key):
+        return Err("missing field: " + key)
+    match d[key]:
+        case SdnValue.Bool(v): Ok(v)
+        case _: Err("expected bool field: " + key)
+
+fn _sdn_int(d: Dict<text, SdnValue>, key: text) -> Result<i64, text>:
+    if not d.contains_key(key):
+        return Err("missing field: " + key)
+    match d[key]:
+        case SdnValue.Int(v): Ok(v)
+        case _: Err("expected int field: " + key)
+
+fn decode_finding_history_sdn_v1(source: text) -> Result<FindingHistoryStoreV1, text>:
+    val parsed = parse_with_spans_and_issues(source)?
+    if parsed.2.len() > 0:
+        return Err("invalid SDN finding-history document")
+    val root = match parsed.0:
+        case SdnValue.Dict(d): d
+        case _: return Err("finding-history root must be a dictionary")
+    if _sdn_str(root, "schema")? != "simple.comment.finding-history/v1":
+        return Err("unsupported finding-history schema")
+    if not root.contains_key("records"):
+        return Err("missing records field")
+    val raw_items = match root["records"]:
+        case SdnValue.Array(arr): arr
+        case _: return Err("records must be an array")
+    var out: [CommentFindingRecordV1] = []
+    var seen_keys: [text] = []
+    for item in raw_items:
+        val d = match item:
+            case SdnValue.Dict(m): m
+            case _: return Err("finding record must be a dictionary")
+        val disp_raw = _sdn_str(d, "disposition")?
+        val disp = match parse_finding_disposition_v1(disp_raw):
+            case Some(v): v
+            case None: return Err("unknown disposition: " + disp_raw)
+        val fp = _sdn_str(d, "context_fingerprint")?
+        val snap = _sdn_str(d, "snapshot_digest")?
+        seen_keys.push(fp + "|" + snap + "|" + disp.name())
+        out.push(CommentFindingRecordV1(
+            rule_id: _sdn_str(d, "rule_id")?,
+            source_owner: _sdn_str(d, "source_owner")?,
+            anchor: _sdn_str(d, "anchor")?,
+            context_fingerprint: fp,
+            disposition: disp,
+            rationale_link: _sdn_str(d, "rationale_link")?,
+            structural_credit: _sdn_bool(d, "structural_credit")?,
+            diff_digest: _sdn_str(d, "diff_digest")?,
+            validation_attempt_id: _sdn_str(d, "validation_attempt_id")?,
+            snapshot_digest: snap,
+            policy_version: _sdn_str(d, "policy_version")?,
+            reopened_count: _sdn_int(d, "reopened_count")?,
+            is_open: _sdn_bool(d, "is_open")?
+        ))
+    Ok(FindingHistoryStoreV1(records: out, seen_finish_keys: seen_keys))
+
+export FindingDispositionV1, CommentFindingRecordV1, FindingHistoryStoreV1
+export parse_finding_disposition_v1, encode_finding_history_sdn_v1, decode_finding_history_sdn_v1

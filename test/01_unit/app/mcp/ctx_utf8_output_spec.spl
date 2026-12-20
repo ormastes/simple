@@ -1,0 +1,36 @@
+# @req REQ-SSPEC-APP
+use std.spec.*
+use std.io_runtime.{env_set, env_get_opt, env_remove_process, dir_create, dir_remove_all, time_now_unix_micros}
+use std.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+use app.mcp.main_lazy_ctx_tools.{ctx_index_text, handle_simple_ctx_search, ctx_run_bounded, CtxTimeoutMs}
+use app.mcp.ctx_retention.{CtxByteCount}
+
+describe "Context tool UTF-8 output":
+    it "keeps a search hit after a long multibyte prefix":
+        val saved = env_get_opt("SIMPLE_CTX_DIR")
+        val dir = get_temp_dir() + "/ctx_utf8_{time_now_unix_micros()}"
+        dir_create(dir, true)
+        env_set("SIMPLE_CTX_DIR", dir)
+        var prefix = ""
+        for i in 0..150:
+            prefix = prefix + "한"
+        val count = ctx_index_text(prefix + " uniquehit " + prefix, "unicode")
+        val response = handle_simple_ctx_search("1", "{\"query\":\"uniquehit\",\"source\":\"unicode\"}")
+        match saved:
+            case Some(path): env_set("SIMPLE_CTX_DIR", path)
+            case None: env_remove_process("SIMPLE_CTX_DIR")
+        dir_remove_all(dir)
+        expect(count.count).to_equal(1)
+        expect(response).to_contain("한 uniquehit 한")
+        expect(response.contains("�")).to_equal(false)
+
+    it "counts captured bytes and clips a long stderr line between scalars":
+        var message = ""
+        for i in 0..70:
+            message = message + "한"
+        val (shell_path, args) = resolve_shell_argv("printf '%s' '" + message + "' >&2")
+        val result = ctx_run_bounded(shell_path, args, CtxTimeoutMs(ms: 10000), CtxByteCount(bytes: 1024))
+        expect(result.raw_bytes.bytes).to_equal(210)
+        expect(result.stderr_summary).to_contain("210 byte(s)")
+        expect(result.stderr_summary).to_end_with("한…")

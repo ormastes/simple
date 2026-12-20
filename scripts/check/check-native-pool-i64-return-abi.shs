@@ -1,0 +1,59 @@
+#!/bin/sh
+# Exercise a supplied self-hosted producer and its matching hosted ELF C runtime.
+set -eu
+if [ "$#" -lt 2 ]; then
+    echo "usage: $0 COMPILER OUTPUT_DIR [native runtime selection arguments...]" >&2
+    exit 2
+fi
+compiler=$(realpath "$1")
+mkdir -p "$2"
+out=$(realpath "$2")
+shift 2
+repo=$(git rev-parse --show-toplevel)
+work=$(mktemp -d "$out/a16.XXXXXX")
+cd "$work"
+for file in src/app/compiler_perf/matched_parallel_reduce_pool.spl \
+    src/lib/nogc_async_mut/concurrent/channel.spl \
+    src/lib/nogc_sync_mut/concurrent/channel.spl \
+    src/lib/nogc_async_mut/concurrent/multicore_green.spl; do
+    mkdir -p "$(dirname "$file")"
+    cp "$repo/$file" "$file"
+done
+cp "$repo/test/05_perf/cross_language_suite/workloads/parallel_reduce_pool/bench.spl" src/bench.spl
+git init -q
+git add src
+git -c user.name=Fixture -c user.email=fixture@local commit -qm "A16 callback inputs"
+export SIMPLE_LIB="$work/src" SIMPLE_PROJECT_ROOT="$repo"
+export SIMPLE_USER_STORAGE_ROOT="$work/user" SIMPLE_WORKTREE_STORAGE_ROOT="$work/storage"
+export SIMPLE_NO_BOOTSTRAP_DELEGATE=1 SIMPLE_NO_STUB_FALLBACK=1
+set -- --source src --entry src/bench.spl --entry-closure --backend llvm \
+    --target x86_64-unknown-linux-gnu --mode one-binary --threads 1 "$@"
+for policy in 0 1; do
+    SIMPLE_NATIVE_POOL_I64_RETURN_ABI=$policy "$compiler" native-build "$@" \
+        --emit-object --cache-dir "$work/cache-$policy" -o "$work/app-$policy.o" \
+        > "$work/object-$policy.log" 2>&1
+    nm -u "$work/app-$policy.o" > "$work/references-$policy"
+done
+for symbol in rt_core_closure_new_native_i64_0_v1 rt_pool_native_i64_0_abi_v1; do
+    if grep -Eq "[[:space:]]${symbol}$" "$work/references-0"; then
+        echo "default object references $symbol" >&2
+        exit 1
+    fi
+    grep -Eq "[[:space:]]${symbol}$" "$work/references-1" || {
+        echo "opted-in object lacks $symbol" >&2
+        exit 1
+    }
+done
+SIMPLE_NATIVE_POOL_I64_RETURN_ABI=1 "$compiler" native-build "$@" \
+    --cache-dir "$work/cache-1" -o "$work/app" > "$work/application.log" 2>&1
+for pair in "17 550226" "24 776960" "64 2116151"; do
+    n=${pair% *}
+    want=${pair#* }
+    for workers in 1 2 4; do
+        "$work/app" "$n" "$workers" > "$work/out" 2> "$work/err"
+        printf 'parallel_reduce_pool=%s\n' "$want" > "$work/want"
+        cmp "$work/out" "$work/want"
+        test ! -s "$work/err"
+    done
+done
+echo "native_pool_i64_return_abi=PASS"

@@ -1,0 +1,54 @@
+"""Stable Text ranking keys for the shared U32 Sort and TopK operations."""
+
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_text_equality_keys.{processing_db_text_equality_keys}
+
+fn _sorted_vocabulary(vocabulary: [text]) -> [i64]:
+    # Merge vocabulary ordinals so the original text is retained only once.
+    val count = vocabulary.len()
+    var order: [i64] = []
+    for ordinal in 0..count:
+        order.push(ordinal)
+    var width: i64 = 1
+    while width < count:
+        var merged: [i64] = []
+        var start: i64 = 0
+        while start < count:
+            val mid = if start + width < count: start + width else: count
+            val end = if mid + width < count: mid + width else: count
+            var left = start
+            var right = mid
+            while left < mid and right < end:
+                if vocabulary[order[right]] < vocabulary[order[left]]:
+                    merged.push(order[right])
+                    right = right + 1
+                else:
+                    merged.push(order[left])
+                    left = left + 1
+            while left < mid:
+                merged.push(order[left])
+                left = left + 1
+            while right < end:
+                merged.push(order[right])
+                right = right + 1
+            start = end
+        order = merged
+        width = width * 2
+    order
+
+pub fn processing_db_text_rank_keys(keys: [text?]) -> Result<ProcessingDbJoinU32Column, text>:
+    """Use the language's Text order, with the existing independent missing-key sidecar."""
+    val encoded = processing_db_text_equality_keys(keys, [])?
+    val ordered = _sorted_vocabulary(encoded.vocabulary)
+    var ranks: [u32] = []
+    for _ in ordered:
+        ranks.push(0u32)
+    for rank in 0..ordered.len():
+        ranks[ordered[rank]] = rank as u32
+    var values: [u32] = []
+    for row in 0..encoded.first.values.len():
+        if encoded.first.present[row]:
+            values.push(ranks[encoded.first.values[row].to_i64()])
+        else:
+            values.push(0u32)
+    Ok(ProcessingDbJoinU32Column(values: values, present: encoded.first.present))

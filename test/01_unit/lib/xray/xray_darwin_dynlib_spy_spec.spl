@@ -1,0 +1,375 @@
+# @cover src/lib/nogc_sync_mut/trace/xray_darwin_flag_leaf_v1.spl
+# @cover src/lib/nogc_sync_mut/trace/xray_spy_v1.spl
+# @cover src/runtime/xray/xray_llvm_runtime_darwin.c
+# @req REQ-XRAY-V1-API-01
+"""
+# Darwin Mach-O `.dylib` Spy Debug End-to-End Verification
+
+Verifies live Mach-O `(__DATA,__xray_fn_slots)` instrumentation on Darwin:
+  1. Pure-Simple `XraySpyV1` over `XrayBackendV1.darwin_dynlib(handle)` driving a
+     real ad-hoc signed `.dylib` compiled with `-DSIMPLE_XRAY_DARWIN_SHARED_LIB=1`.
+  2. Host `--xray` Mach-O executable (`-Wl,-export_dynamic`) `dlopen`-ing the
+     `.dylib`, observing dyld image rescan, `g_darwin_all_patched` auto-enable,
+     and `__simple_darwin_xray_host_edge_v1` forwarding across the `.dylib` boundary.
+  3. Null/invalid `XrayDarwinLibHandleV1` fail-closed behaviour.
+"""
+use std.spec.*
+use std.common.trace.observer_contract_v1.*
+use std.common.trace.observer_profile_v1.*
+use std.io_runtime.{dir_create_all, file_exists, file_write, process_run}
+use std.nogc_sync_mut.trace.xray_llvm_adapter_v1.{XRAY_LLVM_STATUS_FAILED_V1}
+use std.nogc_sync_mut.trace.xray_darwin_flag_leaf_v1.{XrayDarwinLibHandleV1, XrayDarwinDynlibPortV1, XrayDarwinFlagLeafV1}
+use std.nogc_sync_mut.trace.xray_spy_v1.{XrayBackendV1, XraySpyV1}
+
+@unsafe(reason: "opens compiled test dylib on Darwin host", capabilities: [ffi])
+extern fn rt_host_dynlib_open(path: text, mode: i64) -> i64
+@unsafe(reason: "resolves fixture function symbol from test dylib", capabilities: [ffi])
+extern fn rt_host_dynlib_symbol(handle: i64, name: text) -> i64
+@unsafe(reason: "closes compiled test dylib handle", capabilities: [ffi])
+extern fn rt_host_dynlib_close(handle: i64) -> i64
+@unsafe(reason: "invokes 1-arg i64 fixture function in loaded test dylib", capabilities: [ffi])
+extern fn rt_call_ptr_1(addr: i64, a1: i64) -> i64
+
+fn _darwin_fixture_dylib_c() -> text:
+    """
+#include <stdint.h>
+
+typedef struct SimpleDarwinXraySlotV1 {
+    uint64_t magic;
+    const void *func_addr;
+    const char *func_name;
+    int32_t func_id;
+    int32_t enabled;
+} SimpleDarwinXraySlotV1;
+
+extern void __simple_darwin_xray_edge_v1(SimpleDarwinXraySlotV1 *slot, int32_t raw_kind);
+
+int64_t darwin_fixture_add1(int64_t x);
+int64_t darwin_fixture_work(int64_t x);
+
+__attribute__((section("__DATA,__xray_fn_slots"), aligned(8), used))
+static SimpleDarwinXraySlotV1 slot_add1 = {
+    0x5358525944534c31ULL,
+    (const void *)&darwin_fixture_add1,
+    "darwin_fixture_add1",
+    0,
+    0
+};
+
+__attribute__((section("__DATA,__xray_fn_slots"), aligned(8), used))
+static SimpleDarwinXraySlotV1 slot_work = {
+    0x5358525944534c31ULL,
+    (const void *)&darwin_fixture_work,
+    "darwin_fixture_work",
+    0,
+    0
+};
+
+__attribute__((noinline)) int64_t darwin_fixture_add1(int64_t x) {
+    if (__atomic_load_n(&slot_add1.enabled, __ATOMIC_RELAXED) != 0) {
+        __simple_darwin_xray_edge_v1(&slot_add1, 0);
+    }
+    int64_t res = x + 1;
+    if (__atomic_load_n(&slot_add1.enabled, __ATOMIC_RELAXED) != 0) {
+        __simple_darwin_xray_edge_v1(&slot_add1, 1);
+    }
+    return res;
+}
+
+__attribute__((noinline)) int64_t darwin_fixture_work(int64_t x) {
+    if (__atomic_load_n(&slot_work.enabled, __ATOMIC_RELAXED) != 0) {
+        __simple_darwin_xray_edge_v1(&slot_work, 0);
+    }
+    int64_t res = darwin_fixture_add1(x) * 2;
+    if (__atomic_load_n(&slot_work.enabled, __ATOMIC_RELAXED) != 0) {
+        __simple_darwin_xray_edge_v1(&slot_work, 1);
+    }
+    return res;
+}
+"""
+
+fn _darwin_host_probe_c() -> text:
+    """
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct SimpleDarwinXraySlotV1 {
+    uint64_t magic;
+    const void *func_addr;
+    const char *func_name;
+    int32_t func_id;
+    int32_t enabled;
+} SimpleDarwinXraySlotV1;
+
+extern void __simple_darwin_xray_edge_v1(SimpleDarwinXraySlotV1 *slot, int32_t raw_kind);
+extern int64_t simple_xray_darwin_enable_counter_v1(void);
+extern int64_t simple_xray_darwin_disable_counter_v1(void);
+extern int64_t simple_xray_darwin_entry_count_v1(void);
+extern int64_t simple_xray_darwin_exit_count_v1(void);
+extern int64_t simple_xray_darwin_max_func_id_v1(void);
+extern int64_t simple_xray_darwin_last_func_id_v1(void);
+extern int64_t simple_xray_darwin_rescan_v1(void);
+extern int64_t simple_xray_darwin_function_name_len_v1(int64_t id);
+extern int64_t simple_xray_darwin_function_name_byte_v1(int64_t id, int64_t idx);
+
+int64_t host_entry_fn(int64_t x);
+
+__attribute__((section("__DATA,__xray_fn_slots"), aligned(8), used))
+static SimpleDarwinXraySlotV1 slot_host_entry = {
+    0x5358525944534c31ULL,
+    (const void *)&host_entry_fn,
+    "host_entry_fn",
+    0,
+    0
+};
+
+__attribute__((noinline)) int64_t host_entry_fn(int64_t x) {
+    if (__atomic_load_n(&slot_host_entry.enabled, __ATOMIC_RELAXED) != 0) {
+        __simple_darwin_xray_edge_v1(&slot_host_entry, 0);
+    }
+    int64_t res = x + 100;
+    if (__atomic_load_n(&slot_host_entry.enabled, __ATOMIC_RELAXED) != 0) {
+        __simple_darwin_xray_edge_v1(&slot_host_entry, 1);
+    }
+    return res;
+}
+
+static int read_fn_name(int64_t id, char *buf, size_t cap) {
+    int64_t n = simple_xray_darwin_function_name_len_v1(id);
+    if (n <= 0 || (size_t)n >= cap) return 0;
+    for (int64_t i = 0; i < n; ++i) {
+        int64_t b = simple_xray_darwin_function_name_byte_v1(id, i);
+        if (b < 0 || b > 255) return 0;
+        buf[i] = (char)b;
+    }
+    buf[n] = '\0';
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    if (simple_xray_darwin_max_func_id_v1() != 1) return 3;
+    if (host_entry_fn(5) != 105) return 4;
+    if (simple_xray_darwin_entry_count_v1() != 0 ||
+        simple_xray_darwin_exit_count_v1() != 0) return 5;
+
+    if (simple_xray_darwin_enable_counter_v1() != 1) return 6;
+    if (host_entry_fn(5) != 105) return 7;
+    if (simple_xray_darwin_entry_count_v1() != 1 ||
+        simple_xray_darwin_exit_count_v1() != 1) return 8;
+
+    void *dl = dlopen(argv[1], RTLD_NOW);
+    if (!dl) return 9;
+    int64_t max_after = simple_xray_darwin_rescan_v1();
+    if (max_after != 3) return 10;
+
+    int found_add1 = 0, found_work = 0, found_host = 0;
+    for (int64_t id = 1; id <= max_after; ++id) {
+        char name[128];
+        if (!read_fn_name(id, name, sizeof(name))) return 11;
+        if (strcmp(name, "host_entry_fn") == 0) found_host = 1;
+        if (strcmp(name, "darwin_fixture_add1") == 0) found_add1 = 1;
+        if (strcmp(name, "darwin_fixture_work") == 0) found_work = 1;
+    }
+    if (!found_host || !found_add1 || !found_work) return 12;
+
+    typedef int64_t (*work_fn_t)(int64_t);
+    work_fn_t work_fn = (work_fn_t)dlsym(dl, "darwin_fixture_work");
+    if (!work_fn) return 13;
+    /* g_darwin_all_patched == 1 must auto-enable the newly dlopen'd .dylib slots
+     * and forward edges to the host handler via __simple_darwin_xray_host_edge_v1. */
+    if (work_fn(10) != 22) return 14;
+    if (simple_xray_darwin_entry_count_v1() != 3 ||
+        simple_xray_darwin_exit_count_v1() != 3) return 15;
+    if (simple_xray_darwin_last_func_id_v1() <= 0) return 16;
+
+    if (simple_xray_darwin_disable_counter_v1() != 1) return 17;
+    if (work_fn(10) != 22) return 18;
+    if (host_entry_fn(5) != 105) return 19;
+    if (simple_xray_darwin_entry_count_v1() != 3 ||
+        simple_xray_darwin_exit_count_v1() != 3) return 20;
+
+    /* Verify dlclose() tombstones slots and re-dlopen() re-indexes cleanly on an unloadable dylib. */
+    void *dl_u1 = dlopen(argv[2], RTLD_NOW);
+    if (!dl_u1) return 21;
+    int64_t max_u1 = simple_xray_darwin_rescan_v1();
+    if (max_u1 != 5) return 22;
+    if (simple_xray_darwin_function_name_len_v1(4) <= 0 ||
+        simple_xray_darwin_function_name_len_v1(5) <= 0) return 23;
+    if (dlclose(dl_u1) != 0) return 24;
+    if (simple_xray_darwin_enable_counter_v1() != 1) return 25;
+    if (simple_xray_darwin_function_name_len_v1(4) != 0 ||
+        simple_xray_darwin_function_name_len_v1(5) != 0) return 26;
+
+    void *dl_u2 = dlopen(argv[2], RTLD_NOW);
+    if (!dl_u2) return 27;
+    int64_t max_reload = simple_xray_darwin_rescan_v1();
+    if (max_reload != 7) return 28;
+    work_fn_t work_fn2 = (work_fn_t)dlsym(dl_u2, "darwin_fixture_work");
+    if (!work_fn2) return 29;
+    if (work_fn2(10) != 22) return 30;
+    if (simple_xray_darwin_entry_count_v1() != 2 ||
+        simple_xray_darwin_exit_count_v1() != 2) return 31;
+    if (simple_xray_darwin_disable_counter_v1() != 1) return 32;
+    if (dlclose(dl_u2) != 0) return 33;
+
+    printf("HOST_DYNLIB_SPY_OK max=%lld entries=3 exits=3 reload=%lld\n",
+           (long long)max_after,
+           (long long)max_reload);
+    return 0;
+}
+"""
+
+fn _darwin_trace_config() -> TraceConfigV1:
+    TraceConfigV1(
+        instrumentation: TraceInstrumentationV1.Dynamic,
+        backend: TraceBackendV1.Llvm,
+        consistency: TraceConsistencyV1.RawEdges,
+        patch_mode: TracePatchModeV1.Quiescent,
+        abi_profile: "darwin-flag-guard-v1",
+        event_mask: 7,
+        buffer_bytes: 98304,
+        max_contexts: 1,
+        max_depth: 128,
+        max_resident_generations: 8
+    )
+
+fn _darwin_selection(ids: [i64]) -> TraceSelectionV1:
+    var sites: [TraceSiteV1] = []
+    for id in ids:
+        sites.push(TraceSiteV1(module_instance: 1u64, site_id: id as u32))
+    TraceSelectionV1(manifest_incarnation: 1u64, sites: sites)
+
+describe "Darwin Mach-O dylib Spy Debug (XrayDarwinFlagLeafV1 + XraySpyV1)":
+    it "fails closed on a null XrayDarwinLibHandleV1":
+        val port = XrayDarwinDynlibPortV1.bind(XrayDarwinLibHandleV1(raw: 0))
+        var leaf = XrayDarwinFlagLeafV1.bind(port)
+        expect(leaf.sled_kind()).to_equal(TraceBackendV1.Llvm)
+        expect(leaf.max_function_id()).to_equal(0)
+        expect(leaf.rescan()).to_equal(0)
+        expect(leaf.function_name(1)).to_equal("")
+        expect(leaf.install(4096, 1u64, 1u64, 1u64)).to_equal(0)
+        expect(leaf.patch_function(1)).to_equal(XRAY_LLVM_STATUS_FAILED_V1)
+        expect(leaf.unpatch_function(1)).to_equal(XRAY_LLVM_STATUS_FAILED_V1)
+
+    it "traces a real Mach-O .dylib standalone via XraySpyV1 and across a --xray host boundary":
+        val (uname_out, _uerr, ucode) = process_run("uname", ["-s"])
+        expect(ucode).to_equal(0)
+        if uname_out.trim() != "Darwin":
+            val runtime_c = file_exists("src/runtime/xray/xray_llvm_runtime_darwin.c")
+            expect(runtime_c).to_equal(true)
+            return
+
+        val tmp_root = "build/tmp/xray_darwin_dynlib_spy_spec"
+        val (_rm_o, _rm_e, rm_c) = process_run("rm", ["-rf", tmp_root])
+        expect(rm_c).to_equal(0)
+        expect(dir_create_all(tmp_root)).to_equal(true)
+
+        val dylib_c = tmp_root + "/dynlib_prog.c"
+        val dylib_path = tmp_root + "/libdarwin_fixture.dylib"
+        val host_c = tmp_root + "/host_prog.c"
+        val host_bin = tmp_root + "/host_prog"
+        expect(file_write(dylib_c, _darwin_fixture_dylib_c())).to_equal(true)
+        expect(file_write(host_c, _darwin_host_probe_c())).to_equal(true)
+
+        val (arch_out, _aerr, acode) = process_run("uname", ["-m"])
+        expect(acode).to_equal(0)
+        val is_arm64 = arch_out.trim() == "arm64"
+        var cc_args_dylib = [
+            "-dynamiclib", "-O2", "-fPIC", "-mgeneral-regs-only",
+            "-DSIMPLE_XRAY_DARWIN_SHARED_LIB=1",
+            "-I", "src/runtime/xray"
+        ]
+        if is_arm64:
+            cc_args_dylib.push("-mno-outline-atomics")
+        for item in [dylib_c, "src/runtime/xray/xray_llvm_runtime_darwin.c", "-o", dylib_path]:
+            cc_args_dylib.push(item)
+
+        step("Compile and ad-hoc codesign instrumented Mach-O .dylib fixture")
+        val (_cc1_o, cc1_e, cc1_c) = process_run("clang", cc_args_dylib)
+        if cc1_c != 0:
+            print "clang dylib err: {cc1_e}"
+        expect(cc1_c).to_equal(0)
+        val (_cs1_o, _cs1_e, cs1_c) = process_run("codesign", ["-s", "-", "--force", dylib_path])
+        expect(cs1_c).to_equal(0)
+
+        step("Drive standalone .dylib with XraySpyV1.create(XrayBackendV1.darwin_dynlib(...))")
+        val dl_handle = unsafe(capabilities: [ffi]): rt_host_dynlib_open(dylib_path, 2)
+        expect(dl_handle).to_be_greater_than(0)
+        val work_ptr = unsafe(capabilities: [ffi]): rt_host_dynlib_symbol(dl_handle, "darwin_fixture_work")
+        expect(work_ptr).to_be_greater_than(0)
+
+        val lib_handle = XrayDarwinLibHandleV1(raw: dl_handle)
+        var spy = XraySpyV1.create(XrayBackendV1.darwin_dynlib(lib_handle), 1u64, 64)
+        var port = XrayDarwinDynlibPortV1.bind(lib_handle)
+        expect(port.max_function_id()).to_equal(2)
+        expect(port.rescan()).to_equal(2)
+        val n1 = port.function_name(1)
+        val n2 = port.function_name(2)
+        expect((n1 == "darwin_fixture_add1" and n2 == "darwin_fixture_work") or (n1 == "darwin_fixture_work" and n2 == "darwin_fixture_add1")).to_equal(true)
+
+        val dormant_res = unsafe(capabilities: [ffi]): rt_call_ptr_1(work_ptr, 10)
+        expect(dormant_res).to_equal(22)
+        expect(spy.collect()).to_equal(0)
+
+        expect(spy.enable(_darwin_trace_config(), _darwin_selection([1, 2])).is_ok()).to_equal(true)
+        val active_res = unsafe(capabilities: [ffi]): rt_call_ptr_1(work_ptr, 10)
+        expect(active_res).to_equal(22)
+        expect(spy.disable().is_ok()).to_equal(true)
+
+        expect(spy.events.len()).to_equal(4)
+        val lines = spy.log_lines()
+        expect(lines).to_equal([
+            "enter darwin_fixture_work",
+            "enter darwin_fixture_add1",
+            "exit darwin_fixture_add1",
+            "exit darwin_fixture_work"
+        ])
+        val prof = spy.profile()
+        expect(prof.events).to_equal(4)
+        expect(prof.unmatched_exits).to_equal(0)
+        expect(prof.open_entries).to_equal(0)
+
+        val after_res = unsafe(capabilities: [ffi]): rt_call_ptr_1(work_ptr, 10)
+        expect(after_res).to_equal(22)
+        expect(spy.collect()).to_equal(0)
+        expect(unsafe(capabilities: [ffi]): rt_host_dynlib_close(dl_handle)).to_equal(0)
+
+        step("Compile --xray host executable and verify dual-mode edge forwarding across .dylib")
+        var cc_args_host = [
+            "-O2", "-fPIC", "-mgeneral-regs-only",
+            "-Wl,-export_dynamic",
+            "-I", "src/runtime/xray"
+        ]
+        if is_arm64:
+            cc_args_host.push("-mno-outline-atomics")
+        for item in [host_c, "src/runtime/xray/xray_llvm_runtime_darwin.c", "-o", host_bin]:
+            cc_args_host.push(item)
+        val (_cc2_o, cc2_e, cc2_c) = process_run("clang", cc_args_host)
+        if cc2_c != 0:
+            print "clang host err: {cc2_e}"
+        expect(cc2_c).to_equal(0)
+        val (_cs2_o, _cs2_e, cs2_c) = process_run("codesign", ["-s", "-", "--force", host_bin])
+        expect(cs2_c).to_equal(0)
+
+        val unload_dylib_path = tmp_root + "/libdarwin_unload_fixture.dylib"
+        val (_ccu_o, ccu_e, ccu_c) = process_run("clang", [
+            "-dynamiclib", "-O2", "-fPIC", "-Wl,-undefined,dynamic_lookup",
+            dylib_c, "-o", unload_dylib_path
+        ])
+        if ccu_c != 0:
+            print "clang unload dylib err: {ccu_e}"
+        expect(ccu_c).to_equal(0)
+        val (_csu_o, _csu_e, csu_c) = process_run("codesign", ["-s", "-", "--force", unload_dylib_path])
+        expect(csu_c).to_equal(0)
+
+        val (run_o, run_e, run_c) = process_run(host_bin, [dylib_path, unload_dylib_path])
+        if run_c != 0:
+            print "host_prog exit={run_c} out={run_o} err={run_e}"
+        expect(run_c).to_equal(0)
+        expect(run_o).to_contain("HOST_DYNLIB_SPY_OK max=3 entries=3 exits=3 reload=7")
+
+        val (_rm2_o, _rm2_e, rm2_c) = process_run("rm", ["-rf", tmp_root])
+        expect(rm2_c).to_equal(0)

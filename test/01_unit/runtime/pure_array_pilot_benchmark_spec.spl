@@ -1,0 +1,67 @@
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{env_get, env_set, file_read}
+use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_v1, llvm_runtime_owner_mode_v2}
+use runtime.simple_core.core_array_pure_v1.{pure_core_array_len_v1, pure_core_array_bytes_validate_v1}
+
+describe "M1 Pilot 1 pure_array and runtime_owner v2":
+    it "fails closed for simple/hybrid without SIMPLE_RUNTIME_OWNER_POLICY and passes with v1 policy":
+        val prev_owner = env_get("SIMPLE_RUNTIME_OWNER") ?? ""
+        val prev_policy = env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? ""
+
+        env_set("SIMPLE_RUNTIME_OWNER", "")
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", "")
+        expect(llvm_runtime_owner_mode_v2().unwrap()).to_equal("c")
+
+        env_set("SIMPLE_RUNTIME_OWNER", "rust")
+        expect(llvm_runtime_owner_mode_v2().unwrap()).to_equal("rust")
+
+        env_set("SIMPLE_RUNTIME_OWNER", "simple")
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", "")
+        val no_policy = llvm_runtime_owner_mode_v2()
+        expect(no_policy.is_err()).to_equal(true)
+        expect(no_policy.unwrap_err()).to_contain("SIMPLE_RUNTIME_OWNER_POLICY")
+        expect(llvm_runtime_owner_v1().is_err()).to_equal(true)
+
+        env_set("SIMPLE_RUNTIME_OWNER", "hybrid")
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", "config/policy/does_not_exist.sdn")
+        val missing_policy = llvm_runtime_owner_mode_v2()
+        expect(missing_policy.is_err()).to_equal(true)
+        expect(missing_policy.unwrap_err()).to_contain("SIMPLE_RUNTIME_OWNER_POLICY")
+
+        env_set("SIMPLE_RUNTIME_OWNER", "simple")
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", "config/policy/runtime_owner_policy_v1.sdn")
+        expect(llvm_runtime_owner_mode_v2().unwrap()).to_equal("simple")
+
+        env_set("SIMPLE_RUNTIME_OWNER", "hybrid")
+        expect(llvm_runtime_owner_mode_v2().unwrap()).to_equal("hybrid")
+
+        env_set("SIMPLE_RUNTIME_OWNER", "bogus")
+        expect(llvm_runtime_owner_mode_v2().is_err()).to_equal(true)
+
+        env_set("SIMPLE_RUNTIME_OWNER", prev_owner)
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", prev_policy)
+
+    it "validates core_array_pure_v1 array_len and byte validation with zero foreign externs":
+        expect(pure_core_array_len_v1(8193, 2, 42)).to_equal(42)
+        expect(pure_core_array_len_v1(8193, 2, 0)).to_equal(0)
+        expect(pure_core_array_len_v1(8193, 2, -5)).to_equal(0)
+        expect(pure_core_array_len_v1(0, 2, 42)).to_equal(0)
+        expect(pure_core_array_len_v1(4089, 2, 42)).to_equal(0)
+        expect(pure_core_array_len_v1(8192, 2, 42)).to_equal(0)
+        expect(pure_core_array_len_v1(8193, 3, 42)).to_equal(0)
+
+        expect(pure_core_array_bytes_validate_v1(8, [0, 1, 2])).to_equal(3)
+        expect(pure_core_array_bytes_validate_v1(0, [0, 8, 2040])).to_equal(3)
+        expect(pure_core_array_bytes_validate_v1(0, [1])).to_equal(-22)
+        expect(pure_core_array_bytes_validate_v1(0, [2048])).to_equal(-22)
+        expect(pure_core_array_bytes_validate_v1(0, [-8])).to_equal(-22)
+        expect(pure_core_array_bytes_validate_v1(1, [0])).to_equal(-22)
+
+        val src = file_read("src/runtime/simple_core/core_array_pure_v1.spl")
+        expect(src.contains("extern fn ")).to_equal(false)
+
+    it "confirms M1 Pilot 1 aarch64 hardware benchmark receipt records verdict PASS":
+        val receipt = file_read("doc/08_tracking/evidence/m1_pilot1_array_len_aarch64_2026-12-11.sdn")
+        expect(receipt).to_contain("schema: \"simple-perf-gate-receipt/v1\"")
+        expect(receipt).to_contain("verdict: PASS")
+        expect(receipt).to_contain("cand_rt_array_len_nm_count: 0")

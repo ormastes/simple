@@ -1,0 +1,50 @@
+# Capture local checkout identity. This observation neither proves which
+# source bytes a frozen worker executed nor binds a revision in TestDB.
+use app.io.git_observation.{require_local_git_environment}
+use std.common.traceability.git_changeset_freshness_v1.{git_oid_parse_v1}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+pub struct TraceGitCheckout:
+    root: text
+    commit_id: text
+    tree_id: text
+
+fn checkout_git(root: text, args: [text], output_limit: i64) -> Result<text, text>:
+    val (stdout, stderr, status) = process_run_bounded("git",
+        ["--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root] + args,
+        10000, output_limit)
+    if status != 0 or stdout.byte_len() >= output_limit or stderr.byte_len() >= output_limit:
+        return Err("trace checkout git query failed: " + args[0])
+    Ok(stdout)
+
+pub fn trace_git_checkout(root: text) -> Result<TraceGitCheckout, text>:
+    val absolute = root.starts_with("/") or (root.byte_len() >= 3 and root.substring(1, 3) == ":/")
+    if not absolute or root.contains("\0") or root.contains("\n") or root.contains("\r"):
+        return Err("trace checkout requires an absolute physical root")
+    require_local_git_environment("trace checkout")?
+
+    val toplevel = checkout_git(root, ["rev-parse", "--show-toplevel"], 8192)?
+    if toplevel != root + "\n" and toplevel != root + "\r\n":
+        return Err("trace checkout root must match the physical Git top level")
+    val commit_line = checkout_git(root, ["rev-parse", "--verify", "HEAD^0"], 4096)?
+    val commit_oid = git_oid_parse_v1(commit_line)?
+    val commit = commit_oid.value
+    val tree_line = checkout_git(root, ["log", "-1", "--no-notes", "--format=%T", commit, "--"], 4096)?
+    val tree_oid = git_oid_parse_v1(tree_line)?
+    val tree = tree_oid.value
+    if commit.byte_len() != tree.byte_len():
+        return Err("trace checkout Git object formats disagree")
+
+    # Porcelain status can omit tracked changes masked by these index bits.
+    val index = checkout_git(root, ["-c", "core.quotePath=true", "ls-files", "-v"], 16777216)?
+    for row in index.split("\n"):
+        if row.starts_with("S ") or (row != "" and row.byte_at(0) >= 97 and row.byte_at(0) <= 122):
+            return Err("trace checkout index can hide tracked changes")
+    val status = checkout_git(root, ["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"], 65536)?
+    if status != "":
+        return Err("trace checkout contains tracked changes")
+    val after_line = checkout_git(root, ["rev-parse", "--verify", "HEAD^0"], 4096)?
+    val after = git_oid_parse_v1(after_line)?
+    if after.value != commit:
+        return Err("trace checkout HEAD changed during capture")
+    Ok(TraceGitCheckout(root: root, commit_id: commit, tree_id: tree))

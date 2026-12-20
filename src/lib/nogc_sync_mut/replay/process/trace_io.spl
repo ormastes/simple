@@ -1,0 +1,200 @@
+# SReplay — Process Trace I/O (.srr format)
+#
+# Reads and writes process-level replay traces.
+# Trace directory layout:
+#   manifest.sdn       — metadata (arch, event count, command, etc.)
+#   events.bin          — concatenated 60-byte ProcessReplayEvent records
+#   strace_raw.log      — original strace output (optional)
+#
+# Uses pure-Simple binary file I/O (no shell/xxd).
+
+use std.nogc_sync_mut.replay.binary_io.{replay_ensure_dir, replay_write_text, replay_write_bytes_i32, replay_read_bytes_i32}
+use std.nogc_sync_mut.replay.process.event_types.{ProcessReplayEvent, ProcessEventKind}
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+val PROCESS_EVENT_SIZE: i64 = 60  # bytes per record
+
+# ============================================================================
+# Trace Metadata
+# ============================================================================
+
+struct ProcessTraceMetadata:
+    format_version: i32
+    command: text
+    event_count: i64
+    arch: text
+    recorded_at: text
+
+impl ProcessTraceMetadata:
+    static fn create(command: text) -> ProcessTraceMetadata:
+        ProcessTraceMetadata(
+            format_version: 1,
+            command: command,
+            event_count: 0,
+            arch: "x86_64",
+            recorded_at: ""
+        )
+
+    fn to_sdn() -> text:
+        var lines: [text] = []
+        lines.push("process_trace:")
+        lines.push("  format: \"simple-replay-process\"")
+        lines.push("  version: {self.format_version}")
+        lines.push("")
+        lines.push("recording:")
+        lines.push("  command: \"{self.command}\"")
+        lines.push("  arch: \"{self.arch}\"")
+        lines.push("  event_count: {self.event_count}")
+        if self.recorded_at.len() > 0:
+            lines.push("  recorded_at: \"{self.recorded_at}\"")
+        lines.join("\n")
+
+# ============================================================================
+# Primitive Encoders (little-endian, same as codec.spl)
+# ============================================================================
+
+fn encode_i64(bytes: [i32], value: i64):
+    bytes.push((value % 256) as i32)
+    bytes.push(((value / 256) % 256) as i32)
+    bytes.push(((value / 65536) % 256) as i32)
+    bytes.push(((value / 16777216) % 256) as i32)
+    bytes.push(((value / 4294967296) % 256) as i32)
+    bytes.push(((value / 1099511627776) % 256) as i32)
+    bytes.push(((value / 281474976710656) % 256) as i32)
+    bytes.push(((value / 72057594037927936) % 256) as i32)
+
+fn encode_i32(bytes: [i32], value: i32):
+    bytes.push(value % 256)
+    bytes.push((value / 256) % 256)
+    bytes.push((value / 65536) % 256)
+    bytes.push((value / 16777216) % 256)
+
+fn decode_i64(bytes: [i32], offset: i64) -> i64:
+    if offset < 0 or offset + 7 >= bytes.len():
+        return 0
+    var result: i64 = 0
+    result = result + bytes[offset] as i64
+    result = result + (bytes[offset + 1] as i64) * 256
+    result = result + (bytes[offset + 2] as i64) * 65536
+    result = result + (bytes[offset + 3] as i64) * 16777216
+    result = result + (bytes[offset + 4] as i64) * 4294967296
+    result = result + (bytes[offset + 5] as i64) * 1099511627776
+    result = result + (bytes[offset + 6] as i64) * 281474976710656
+    result = result + (bytes[offset + 7] as i64) * 72057594037927936
+    result
+
+fn decode_i32(bytes: [i32], offset: i64) -> i32:
+    if offset < 0 or offset + 3 >= bytes.len():
+        return 0
+    var result: i32 = 0
+    result = result + bytes[offset]
+    result = result + bytes[offset + 1] * 256
+    result = result + bytes[offset + 2] * 65536
+    result = result + bytes[offset + 3] * 16777216
+    result
+
+# ============================================================================
+# Encode / Decode ProcessReplayEvent (60 bytes)
+# ============================================================================
+
+fn encode_process_event(ev: ProcessReplayEvent) -> [i32]:
+    var bytes: [i32] = []
+    encode_i64(bytes, ev.seq)           # 8
+    encode_i64(bytes, ev.tid)           # 8
+    encode_i32(bytes, ev.kind)          # 4
+    encode_i64(bytes, ev.timestamp_ns)  # 8
+    encode_i64(bytes, ev.payload_a)     # 8
+    encode_i64(bytes, ev.payload_b)     # 8
+    encode_i64(bytes, ev.payload_c)     # 8
+    encode_i64(bytes, ev.payload_d)     # 8  = 60 total
+    bytes
+
+fn decode_process_event(bytes: [i32], offset: i64) -> Result<ProcessReplayEvent, text>:
+    if offset < 0:
+        return Err("negative offset for ProcessReplayEvent")
+    if bytes.len() - offset < PROCESS_EVENT_SIZE:
+        return Err("insufficient bytes for ProcessReplayEvent")
+    var pos = offset
+    val seq = decode_i64(bytes, pos)
+    pos = pos + 8
+    val tid = decode_i64(bytes, pos)
+    pos = pos + 8
+    val kind = decode_i32(bytes, pos)
+    pos = pos + 4
+    val timestamp_ns = decode_i64(bytes, pos)
+    pos = pos + 8
+    val payload_a = decode_i64(bytes, pos)
+    pos = pos + 8
+    val payload_b = decode_i64(bytes, pos)
+    pos = pos + 8
+    val payload_c = decode_i64(bytes, pos)
+    pos = pos + 8
+    val payload_d = decode_i64(bytes, pos)
+
+    Ok(ProcessReplayEvent(
+        seq: seq,
+        tid: tid,
+        kind: kind,
+        timestamp_ns: timestamp_ns,
+        payload_a: payload_a,
+        payload_b: payload_b,
+        payload_c: payload_c,
+        payload_d: payload_d
+    ))
+
+# ============================================================================
+# File I/O
+# ============================================================================
+
+fn write_process_trace(dir_path: text, events: [ProcessReplayEvent], metadata: ProcessTraceMetadata) -> Result<Nil, text>:
+    # Create trace directory
+    if not replay_ensure_dir(dir_path):
+        return Err("failed to create trace directory: {dir_path}")
+
+    # Update event count and write manifest
+    var meta = metadata
+    meta.event_count = events.len()
+    val manifest_path = "{dir_path}/manifest.sdn"
+    val sdn_content = meta.to_sdn()
+    if not replay_write_text(manifest_path, sdn_content):
+        return Err("failed to write manifest: {manifest_path}")
+
+    # Encode events to binary
+    val events_path = "{dir_path}/events.bin"
+    var all_bytes: [i32] = []
+    for ev in events:
+        val encoded = encode_process_event(ev)
+        for b in encoded:
+            all_bytes.push(b)
+
+    # Write binary events (empty writes truncate/create empty file)
+    if not replay_write_bytes_i32(events_path, all_bytes):
+        return Err("failed to write events: {events_path}")
+
+    print "[sreplay] Wrote {events.len()} process events to {dir_path}/"
+    Ok(nil)
+
+fn read_process_trace(dir_path: text) -> Result<[ProcessReplayEvent], text>:
+    val events_path = "{dir_path}/events.bin"
+
+    val bytes = match replay_read_bytes_i32(events_path):
+        case Ok(b): b
+        case Err(_): return Ok([])
+    if bytes.len() == 0:
+        return Ok([])
+
+    # Decode events
+    var events: [ProcessReplayEvent] = []
+    var offset: i64 = 0
+    while offset + PROCESS_EVENT_SIZE <= bytes.len():
+        match decode_process_event(bytes, offset):
+            case Ok(ev):
+                events.push(ev)
+            case Err(_):
+                break
+        offset = offset + PROCESS_EVENT_SIZE
+
+    Ok(events)

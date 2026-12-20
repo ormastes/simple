@@ -1,0 +1,205 @@
+# @cover src/app/tracking/cli_mutate.spl 80%
+# @manual_section: primary
+# @req REQ-TRK2-003
+# @req REQ-TRK2-004
+# @req REQ-TRK2-008
+# @req REQ-TRK2-009
+# @req REQ-TRK2-013
+# @req REQ-TRK2-014
+"""
+## Overview
+End-to-end SPipe system specification for batch tracking DB categorization
+(`simple tracking classify --batch <ledger.sdn>`). Audience: release triage
+coordinators and tracking DB maintainers who categorize hundreds of unresolved
+Bug DB and TODO DB records from a reviewed U0–U4 ledger without spawning one
+compiler process per row.
+
+**Requirements:** [tracking_database.md](../../../../../doc/02_requirements/feature/tracking_database.md)
+**Plan:** [plan11_unresolved_db_categorization_2026-12-15.sdn](../../../../../doc/03_plan/release/1.0.0/plan11_unresolved_db_categorization_2026-12-15.sdn)
+
+## Syntax and Examples
+Run with:
+`SIMPLE_LIB=src bin/simple test test/03_system/app/tracking/feature/tracking_db_categorization_spec.spl --mode=interpreter`
+Generate the manual with:
+`bin/simple spipe-docgen test/03_system/app/tracking/feature/tracking_db_categorization_spec.spl --output doc/06_spec --no-index`
+
+## Compatibility and limitations
+Executes real `bin/simple run src/app/tracking/main.spl` CLI processes against
+isolated PID/temp `--root` workspaces. Never reads or mutates repository
+`doc/08_tracking/**` files. Batch categorization updates v2 classification and
+scope selector metadata only; it never closes records or waives platform
+qualification.
+
+## Verification guidance and troubleshooting
+A failing step prints the subcommand, exit code, and captured stdout/stderr.
+If a reviewed `common` row is rejected, supply both `--owner` and a review
+reference; if a platform-specific row is rejected, add at least one valid
+`dim=val` selector.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.env.{env_get}
+use std.io.file_ops.{secure_temp_dir}
+use std.io.dir_ops.{dir_remove_all}
+use std.io_runtime.{file_exists, file_write, read_file_text_result, dir_create_all}
+use std.process.{run}
+use std.nogc_sync_mut.database.core.{SdnDatabase}
+use std.nogc_sync_mut.database.csm_seal.{csm_verify, CSM_OK}
+use std.nogc_sync_mut.database.bug.{load_bug_database_checked, bug_shard_dir}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, tracking_applicability_to_text, tracking_component_to_text,
+    tracking_confidence_to_text, tracking_work_kind_to_text
+}
+use std.nogc_sync_mut.database.tracking_classification.{effective_classification_in_db}
+
+fn cat_temp_root(tag: text) -> text:
+    var parent = env_get("TMPDIR")
+    if parent == "": parent = env_get("TEMP")
+    if parent == "": parent = env_get("TMP")
+    if parent == "": parent = "/tmp"
+    secure_temp_dir(parent, tag).unwrap()
+
+fn cat_read_text(path: text) -> text:
+    match read_file_text_result(path):
+        case Ok(c): c
+        case Err(_): ""
+
+fn cat_repo_pwd() -> text:
+    run("/bin/pwd", []).stdout.trim()
+
+fn cat_run_tracking(repo: text, cli_args: text) -> (i64, text, text):
+    val cmd = "SIMPLE_LIB=\"" + repo + "/src\" \"" + repo + "/bin/simple\" run \"" + repo + "/src/app/tracking/main.spl\" -- " + cli_args
+    val r = run("/bin/sh", ["-c", cmd])
+    (r.exit_code, r.stdout, r.stderr)
+
+fn cat_seed_workspace(root: text) -> (text, text):
+    val bug_dir = root + "/doc/08_tracking/bug"
+    val todo_dir = root + "/doc/08_tracking/todo"
+    expect(dir_create_all(bug_dir + "/db")).to_equal(true)
+    expect(dir_create_all(todo_dir)).to_equal(true)
+    val bug_sdn = "bugs |id, severity, status, title, description, file, line, reproducible_by, fix_strategy, investigation_log, created_at, updated_at, valid|\n" +
+        "    cat_bug_open, P1, open, \"MIR field drop\", [\"mir bug\"], src/compiler/50.mir/lower.spl, 12, test/01_unit/mir_spec.spl, [], [], 2026-12-15, 2026-12-15, true\n" +
+        "    cat_bug_claimed, P1, open, \"Claimed bug\", [\"claimed\"], src/compiler/50.mir/lower.spl, 20, test/01_unit/mir_spec.spl, [], [], 2026-12-15, 2026-12-15, true\n" +
+        "bug_claims |id, claim_state, claim_session|\n" +
+        "    cat_bug_claimed, fixing, other-lane-42\n"
+    val bug_path = bug_dir + "/bug_db.sdn"
+    expect(file_write(bug_path, bug_sdn)).to_equal(true)
+    val todo_path = todo_dir + "/todo_db.sdn"
+    val todo_sdn = "todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|\n" +
+        "    9101, TODO, compiler, P1, \"Verify HIR import fix\", src/compiler/20.hir/hir_lowering.spl, 44, \"\", \"\", open, true\n"
+    expect(file_write(todo_path, todo_sdn)).to_equal(true)
+    val ledger_path = root + "/ledger.sdn"
+    (bug_path, todo_path + "|" + ledger_path)
+
+fn cat_write_ledger(path: text, rows: text) -> bool:
+    file_write(path, "records |tracker, id, applicability, component_id, work_kind, confidence, root_owner_ref, selectors, review_ref, rationale|\n" + rows)
+
+describe "Tracking DB Batch Categorization":
+
+    it "applies a reviewed batch ledger once and preserves untouched bug shard bytes":
+        # @req REQ-TRK2-004
+        val repo = cat_repo_pwd()
+        val root = cat_temp_root("track-cat-apply")
+        val (bug_path, rest) = cat_seed_workspace(root)
+        val parts = rest.split("|")
+        val todo_path = parts[0]
+        val ledger_path = parts[1]
+
+        step("Capture the frozen legacy bug database bytes before categorization")
+        val frozen_other = cat_read_text(bug_path)
+
+        step("Write a mixed bug and TODO batch ledger with reviewed common and platform selectors")
+        expect(cat_write_ledger(ledger_path,
+            "    bug, cat_bug_open, common, compiler.mir, verification, reviewed, src/compiler/50.mir/lower.spl, , doc/08_tracking/bug/cat_bug_open.md, \"MIR owner verified\"\n" +
+            "    todo, 9101, configuration_specific, compiler.hir, verification, reviewed, src/compiler/20.hir/hir_lowering.spl, stage=stage2;backend=llvm, doc/08_tracking/todo/9101.md, \"HIR fix awaits stage2 evidence\"\n"
+        )).to_equal(true)
+
+        # @capture(exec): batch classify CLI summary
+        step("Apply the batch ledger through the canonical tracking CLI")
+        val (code, out, err) = cat_run_tracking(repo, "classify --root=\"" + root + "\" --batch=\"" + ledger_path + "\" --by=plan11-spec --date=2026-12-15")
+        expect(code).to_equal(0)
+        expect(out).to_contain("Batch classified 2 record(s)")
+        expect(out).to_contain("bug=1")
+        expect(out).to_contain("todo=1")
+
+        step("Confirm the bug classification persisted to its sealed shard and the legacy file stayed frozen")
+        val after_bug = load_bug_database_checked(bug_path).unwrap()
+        val cls = after_bug.classification("cat_bug_open").unwrap()
+        expect(tracking_applicability_to_text(cls.applicability)).to_equal("common")
+        expect(tracking_component_to_text(cls.component)).to_equal("compiler.mir")
+        expect(tracking_work_kind_to_text(cls.work_kind)).to_equal("verification")
+        expect(tracking_confidence_to_text(cls.confidence)).to_equal("reviewed")
+        expect(cls.assessed_by).to_equal("plan11-spec")
+        expect(file_exists(bug_shard_dir(bug_path) + "/cat_bug_open.sdn")).to_equal(true)
+        expect(cat_read_text(bug_path)).to_equal(frozen_other)
+
+        step("Confirm the TODO side table was resealed and recorded the required selectors")
+        expect(csm_verify(todo_path, cat_read_text(todo_path)).state).to_equal(CSM_OK)
+        val loaded_todo = SdnDatabase.load(todo_path).unwrap()
+        val tcls = effective_classification_in_db(loaded_todo, "todo_classification", "todo_id", "9101").unwrap()
+        expect(tracking_applicability_to_text(tcls.applicability)).to_equal("configuration_specific")
+        expect(tracking_component_to_text(tcls.component)).to_equal("compiler.hir")
+        val sel_table = loaded_todo.get_table("todo_scope_selectors").unwrap()
+        expect(sel_table.valid_rows().len()).to_equal(2)
+
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "validates a batch ledger in dry-run mode without changing any database bytes":
+        # @req REQ-TRK2-009
+        val repo = cat_repo_pwd()
+        val root = cat_temp_root("track-cat-dry")
+        val (bug_path, rest) = cat_seed_workspace(root)
+        val parts = rest.split("|")
+        val todo_path = parts[0]
+        val ledger_path = parts[1]
+        val bug_before = cat_read_text(bug_path)
+        val todo_before = cat_read_text(todo_path)
+
+        step("Write a valid batch ledger and execute it with --dry-run")
+        expect(cat_write_ledger(ledger_path,
+            "    todo, 9101, common, compiler.hir, verification, reviewed, src/compiler/20.hir/hir_lowering.spl, , doc/08_tracking/todo/9101.md, \"Dry run validation\"\n"
+        )).to_equal(true)
+        val (code, out, err) = cat_run_tracking(repo, "classify --root=\"" + root + "\" --batch=\"" + ledger_path + "\" --dry-run")
+        expect(code).to_equal(0)
+        expect(out).to_contain("validated (dry-run) 1 record(s)")
+
+        # @capture(exec): dry-run summary and unchanged file hashes
+        step("Verify dry-run neither wrote side tables nor resealed database files")
+        expect(cat_read_text(bug_path)).to_equal(bug_before)
+        expect(cat_read_text(todo_path)).to_equal(todo_before)
+
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "refuses a batch with missing platform selectors or active claims before writing any row":
+        # @req REQ-TRK2-013
+        val repo = cat_repo_pwd()
+        val root = cat_temp_root("track-cat-refuse")
+        val (bug_path, rest) = cat_seed_workspace(root)
+        val parts = rest.split("|")
+        val todo_path = parts[0]
+        val ledger_path = parts[1]
+        val bug_before = cat_read_text(bug_path)
+        val todo_before = cat_read_text(todo_path)
+
+        step("Attempt to batch-classify a platform-specific row without selectors and a claimed bug")
+        expect(cat_write_ledger(ledger_path,
+            "    todo, 9101, common, compiler.hir, verification, reviewed, src/compiler/20.hir/hir_lowering.spl, , doc/08_tracking/todo/9101.md, \"Should not commit\"\n" +
+            "    bug, cat_bug_open, platform_specific, compiler.mir, implementation, reviewed, src/compiler/50.mir/lower.spl, , doc/08_tracking/bug/cat_bug_open.md, \"Missing selector\"\n"
+        )).to_equal(true)
+        val (bad_sel_code, bad_sel_out, bad_sel_err) = cat_run_tracking(repo, "classify --root=\"" + root + "\" --batch=\"" + ledger_path + "\"")
+        expect(bad_sel_code != 0).to_equal(true)
+        expect(bad_sel_out + bad_sel_err).to_contain("requires at least one scope selector")
+
+        expect(cat_write_ledger(ledger_path,
+            "    bug, cat_bug_claimed, common, compiler.mir, implementation, reviewed, src/compiler/50.mir/lower.spl, , doc/08_tracking/bug/cat_bug_claimed.md, \"Claimed elsewhere\"\n"
+        )).to_equal(true)
+        val (claim_code, claim_out, claim_err) = cat_run_tracking(repo, "classify --root=\"" + root + "\" --batch=\"" + ledger_path + "\"")
+        expect(claim_code != 0).to_equal(true)
+        expect(claim_out + claim_err).to_contain("active claim")
+
+        # @capture(exec): refusal diagnostics and untouched database files
+        step("Verify the refused batches left every database file byte-identical")
+        expect(cat_read_text(bug_path)).to_equal(bug_before)
+        expect(cat_read_text(todo_path)).to_equal(todo_before)
+
+        expect(dir_remove_all(root)).to_equal(true)

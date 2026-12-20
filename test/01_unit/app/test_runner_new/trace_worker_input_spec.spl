@@ -1,0 +1,77 @@
+use std.common.traceability.run_plan.{trace_plan_with_sources}
+use app.test_runner_new.trace_worker_input.{TraceWorkerInput, encode_trace_worker_input, decode_trace_worker_input}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, plan_trace_worker_single_owner}
+use std.common.traceability.run_request.{materialize_trace_run_plan}
+use std.spec.*
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, TraceSpecSource}
+use app.test_runner_new.sdn_wrapper.{test_sdn_worker_argv}
+use app.test_runner_new.trace_input_file.{read_trace_input, remove_trace_input, write_trace_input}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner_new.trace_worker_observation.{observe_trace_worker_inputs}
+use app.test_runner_new.trace_execution_config.{observed_trace_launch}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+fn session_args() -> [text]:
+    ["--mode=interpreter", "--timeout=90", "--no-cache", "--sequential", "--no-session-daemon",
+     "--no-session-share", "--no-limits", "test/example_spec.spl"]
+
+fn session_source() -> TraceSpecSource:
+    val content = "use std.spec.*\ndescribe \"math\":\n    it \"adds\":\n        expect(2 + 2).to_equal(4)\n"
+    TraceSpecSource(path: "test/example_spec.spl", content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+
+describe "Frozen trace input frame":
+    it "round trips literal SSpec bytes and binds the plan, image and observed launch":
+        val source = session_source()
+        val env = [("LANG", "C"), ("SIMPLE_TRACE_CASE_EVENTS", "1")]
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+            lane_id: "lane", shard_id: "one", source: source, executable: "/bin/runner",
+            args: session_args(), directory: "/work", environment: env)
+        val prepared = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+        val plan = materialize_trace_run_plan(prepared.metadata.request, "run-id").unwrap()
+        var digests: Dict<text, text> = {}
+        digests[source.path] = source.source_sha256.substring(7)
+        val bound = trace_plan_with_sources(plan, digests)
+        val input = TraceWorkerInput(plan: bound, capture: prepared.capture, source: source)
+        val frame = encode_trace_worker_input(input).unwrap()
+        val directory = secure_temp_dir(".", "trace-worker-input").unwrap()
+        val path = directory + "/result.sdn"
+        val digest = write_trace_input(path, frame).unwrap()
+        val forwarded = ["--test-sdn-trace-sha256=" + digest] + session_args()
+        val argv = test_sdn_worker_argv(intent.executable, path, forwarded).unwrap()
+        val child = env + [("SIMPLE_TEST_DEPTH", "1"), ("SIMPLE_TEST_SDN_WORKER_AUTH", "1")]
+        val observation = observe_trace_worker_inputs([intent.executable] + argv, "/work", child).unwrap()
+        val parsed = parse_private_sdn_worker_args(observation.raw_args, true).unwrap()
+        val received = read_trace_input(parsed.result_path, parsed.trace_input_sha256)
+        expect(remove_trace_input(path)).to_equal(true)
+        dir_remove_all(directory)
+        val launch = observed_trace_launch(observation)
+        val decoded = match decode_trace_worker_input(received.unwrap(), launch, plan.binary_id):
+            case Ok(value): value
+            case Err(problem):
+                fail(problem)
+                return
+        expect(decoded.source.content).to_equal(source.content)
+        expect(decoded.plan.run_id).to_equal("run-id")
+        expect(decode_trace_worker_input(frame.replace("adds", "subs"), launch, plan.binary_id).is_err()).to_equal(true)
+        expect(decode_trace_worker_input(frame, launch, "other").is_err()).to_equal(true)
+        val moved = TraceWorkerLaunch(environment: launch.environment, directory: "/elsewhere", args: launch.args)
+        expect(decode_trace_worker_input(frame, moved, plan.binary_id).is_err()).to_equal(true)
+
+    it "refuses a digest-consistent source excluded by its mode directive":
+        val source = session_source()
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+            lane_id: "lane", shard_id: "one", source: source, executable: "/bin/runner",
+            args: session_args(), directory: "/work", environment: [("LANG", "C"), ("SIMPLE_TRACE_CASE_EVENTS", "1")])
+        val prepared = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+        val plan = materialize_trace_run_plan(prepared.metadata.request, "run-id").unwrap()
+        val content = "# @skip_mode: interpreter\n" + source.content
+        val digest = sha256_u8_hex(content.to_bytes())
+        var digests: Dict<text, text> = {}
+        digests[source.path] = digest
+        val blocked = TraceSpecSource(path: source.path, content: content, source_sha256: "sha256:" + digest)
+        val input = TraceWorkerInput(plan: trace_plan_with_sources(plan, digests), capture: prepared.capture, source: blocked)
+        match encode_trace_worker_input(input):
+            case Ok(_): fail("encoded a mode-excluded source")
+            case Err(reason): expect(reason).to_contain("mode")

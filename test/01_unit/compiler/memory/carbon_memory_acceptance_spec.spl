@@ -1,0 +1,268 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/frozen_provider_table_v1.spl 0%
+"""
+# Acceptance suite: Carbon compiler & runner memory design (Section 6)
+
+**Category:** Compiler / memory
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+
+## Expected Outcome
+
+Covers all six Section 6 acceptance scenarios:
+1. Paused reader across provider generation advance and eviction
+2. Ordinary caller vs inline body invalidation
+3. AOP negative match shard invalidation when a generated join point matches
+4. One-object linker window indexing, immediate buffer drop, and slice reread
+5. Disk pressure / cancellation race during object CAS publication
+6. Sustained multi-generation builds returning pins and bytes within budget
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use compiler.common.cache_contract.aspect_match_shard_v1.{
+    JoinPointFactV1, directory_join_point_facts_v1,
+    pointcut_selector_parse_v1, pointcut_match_cache_new_v1,
+    pointcut_match_cache_acquire_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, ProviderDeclInputV1, FrozenProviderArtifactV1,
+    frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
+    frozen_provider_seal_v1, frozen_provider_store_new_v1,
+    frozen_provider_publish_v1, frozen_provider_evict_unpinned_v1,
+    frozen_provider_pin_v1, frozen_provider_pin_latest_v1,
+    frozen_provider_retire_pin_v1, frozen_provider_has_generation_v1,
+    frozen_provider_pin_count_v1, frozen_provider_overlay_new_v1,
+    frozen_provider_overlay_bind_v1, frozen_provider_decl_ref_v1,
+    frozen_provider_resolve_ordinary_v1, frozen_provider_load_inline_body_v1,
+    frozen_provider_consumer_needs_rebuild_v1}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_NATIVE, OBJ_INPUT_ARCHIVE, ObjectHandoffPolicyV1,
+    object_handoff_queue_new_v1, object_handoff_publish_file_v1,
+    object_handoff_admit_cached_v1, object_handoff_retire_pin_v1,
+    object_window_begin_v1, object_window_index_descriptor_v1,
+    object_window_read_slice_v1}
+
+fn _build_provider_gen(gen: i64, read_sig: text, read_body_dig: text, inline_body: text) -> FrozenProviderArtifactV1:
+    var b = frozen_provider_builder_new_v1("core.io", "linux-x86_64")
+    b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+        name: "read", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+        signature_digest: read_sig, abi_digest: "c-v1",
+        body_digest: read_body_dig, inline_body_bytes: []
+    )).unwrap()
+    b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+        name: "fast_inline", kind: FPT_DECL_FN, is_public: true, is_inline: true,
+        signature_digest: "fast-sig-v1", abi_digest: "c-v1",
+        body_digest: "fast-dig-" + inline_body,
+        inline_body_bytes: text_to_utf8_bytes(inline_body)
+    )).unwrap()
+    frozen_provider_seal_v1(b, gen).unwrap()
+
+fn _elf_payload(seed: i64, n: i64) -> [u8]:
+    var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
+    var i = 4
+    while i < n:
+        out.push(((seed + i * 7) % 251).to_u8())
+        i = i + 1
+    out
+
+describe "Carbon memory design Section 6 acceptance scenarios":
+    it "1. Paused reader resolves gen 17 safely while gen 18 publishes and eviction runs":
+        # @req REQ-SSPEC-COMPILER
+        var store = frozen_provider_store_new_v1(1048576, 64, "lsp-worker-1")
+        val art17 = _build_provider_gen(17, "sig-v1", "body-17", "inline-17")
+        val art18 = _build_provider_gen(18, "sig-v1", "body-18", "inline-18")
+        store = frozen_provider_publish_v1(store, art17).unwrap()
+
+        step("Worker A pins generation 17 and pauses")
+        val pin_a = frozen_provider_pin_v1(store, "core.io", 17)
+        assert_true(pin_a.ok)
+        store = pin_a.store
+        val ref17 = frozen_provider_decl_ref_v1(art17, "read").unwrap()
+        var ov_a = frozen_provider_overlay_new_v1("worker-A")
+        ov_a = frozen_provider_overlay_bind_v1(ov_a, "old_io.read", ref17, false, "a.spl:3", false)
+
+        step("Worker B publishes generation 18 and runs eviction")
+        store = frozen_provider_publish_v1(store, art18).unwrap()
+        store = frozen_provider_evict_unpinned_v1(store, true)
+        assert_true(frozen_provider_has_generation_v1(store, "core.io", 17))
+        assert_true(frozen_provider_has_generation_v1(store, "core.io", 18))
+
+        step("Worker A resolves original gen 17; Worker C resolves new gen 18")
+        val res_a = frozen_provider_resolve_ordinary_v1(store, pin_a.lease, ov_a, "old_io.read")
+        assert_true(res_a.ok)
+        assert_equal(res_a.decl.body_digest, "body-17")
+
+        val pin_c = frozen_provider_pin_latest_v1(store, "core.io")
+        assert_true(pin_c.ok)
+        store = pin_c.store
+        val ref18 = frozen_provider_decl_ref_v1(art18, "read").unwrap()
+        var ov_c = frozen_provider_overlay_new_v1("worker-C")
+        ov_c = frozen_provider_overlay_bind_v1(ov_c, "io.read", ref18, false, "c.spl:5", false)
+        val res_c = frozen_provider_resolve_ordinary_v1(store, pin_c.lease, ov_c, "io.read")
+        assert_true(res_c.ok)
+        assert_equal(res_c.decl.body_digest, "body-18")
+
+        step("once Worker A retires its pin, eviction reclaims gen 17")
+        store = frozen_provider_retire_pin_v1(store, pin_a.lease).store
+        store = frozen_provider_evict_unpinned_v1(store, true)
+        assert_false(frozen_provider_has_generation_v1(store, "core.io", 17))
+        assert_true(frozen_provider_has_generation_v1(store, "core.io", 18))
+
+    it "2. Ordinary vs inline use: body edit invalidates inline consumer only; zero ordinary body loads":
+        # @req REQ-SSPEC-COMPILER
+        val art1 = _build_provider_gen(1, "sig-v1", "body-1", "ret_x_v1")
+        val art2 = _build_provider_gen(2, "sig-v1", "body-1", "ret_x_v2")
+        var store = frozen_provider_store_new_v1(1048576, 64, "proc-1")
+        store = frozen_provider_publish_v1(store, art1).unwrap()
+        store = frozen_provider_publish_v1(store, art2).unwrap()
+        val pin1 = frozen_provider_pin_v1(store, "core.io", 1)
+        store = pin1.store
+
+        val ref_read1 = frozen_provider_decl_ref_v1(art1, "read").unwrap()
+        val ref_inl1 = frozen_provider_decl_ref_v1(art1, "fast_inline").unwrap()
+
+        var ov_ord = frozen_provider_overlay_new_v1("ordinary-caller")
+        ov_ord = frozen_provider_overlay_bind_v1(ov_ord, "io.read", ref_read1, false, "ord.spl:4", false)
+        val res_ord = frozen_provider_resolve_ordinary_v1(store, pin1.lease, ov_ord, "io.read")
+        assert_true(res_ord.ok)
+        assert_equal(res_ord.overlay.inline_body_loads, 0)
+        assert_false(frozen_provider_consumer_needs_rebuild_v1(art1, art2, res_ord.overlay))
+
+        var ov_inl = frozen_provider_overlay_new_v1("inline-consumer")
+        ov_inl = frozen_provider_overlay_bind_v1(ov_inl, "io.fast_inline", ref_inl1, false, "inl.spl:9", true)
+        val load_inl = frozen_provider_load_inline_body_v1(store, pin1.lease, ov_inl, "io.fast_inline")
+        assert_true(load_inl.ok)
+        assert_equal(bytes_to_text(load_inl.body_bytes), "ret_x_v1")
+        assert_true(frozen_provider_consumer_needs_rebuild_v1(art1, art2, load_inl.overlay))
+
+    it "3. AOP negative match invalidates when generated module adds a matching join point":
+        # @req REQ-SSPEC-COMPILER
+        val sel = pointcut_selector_parse_v1("execution(trace_*)")
+        assert_true(sel.supported)
+        var cache = pointcut_match_cache_new_v1()
+
+        val f_before = directory_join_point_facts_v1(
+            "app/svc", ["app/svc/mod.spl"],
+            [JoinPointFactV1(id: "jp1", kind: "forward", symbol: "helper", attrs: [],
+                owner_file: "app/svc/mod.spl", base_body_digest: "d1")],
+            [], true)
+        val a1 = pointcut_match_cache_acquire_v1(cache, sel, f_before)
+        cache = a1.cache
+        assert_true(a1.cacheable)
+        assert_equal(a1.shard.sorted_matching_ids.len(), 0)
+
+        step("confirm cached empty match hits on identical directory facts")
+        val a2 = pointcut_match_cache_acquire_v1(cache, sel, f_before)
+        assert_true(a2.hit)
+        assert_equal(a2.shard.sorted_matching_ids.len(), 0)
+
+        step("generated module adds matching trace_gen join point -> negative_root changes and matches")
+        val f_after = directory_join_point_facts_v1(
+            "app/svc", ["app/svc/gen.spl", "app/svc/mod.spl"],
+            [
+                JoinPointFactV1(id: "jp1", kind: "forward", symbol: "helper", attrs: [],
+                    owner_file: "app/svc/mod.spl", base_body_digest: "d1"),
+                JoinPointFactV1(id: "jp2", kind: "forward", symbol: "trace_gen", attrs: [],
+                    owner_file: "app/svc/gen.spl", base_body_digest: "d2")
+            ],
+            [], true)
+        val a3 = pointcut_match_cache_acquire_v1(cache, sel, f_after)
+        assert_false(a3.hit)
+        assert_equal(a3.shard.sorted_matching_ids.len(), 1)
+        assert_equal(a3.shard.sorted_matching_ids[0], "jp2")
+
+    it "4. One-object linker window recycles header buffer and serves archive/late slice rereads":
+        # @req REQ-SSPEC-COMPILER
+        val tmp = "build/tmp/carbon_accept_window"
+        val policy = ObjectHandoffPolicyV1(
+            high_watermark_bytes: 4096, low_watermark_bytes: 1024,
+            max_ram_object_bytes: 1024, disk_free_reserve_bytes: 64,
+            provider_accepts_buffers: false, single_unit_emergency_reserve_bytes: 256)
+        var q = object_handoff_queue_new_v1(policy, "{tmp}/spool", "{tmp}/cas")
+        val obj_bytes = _elf_payload(11, 256)
+        val arch_bytes = _elf_payload(29, 256)
+        val r_obj = object_handoff_publish_file_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "late.o", 0, 1, obj_bytes, 8192, false)
+        assert_true(r_obj.ok)
+        q = r_obj.queue
+        val r_arch = object_handoff_publish_file_v1(q, OBJ_INPUT_ARCHIVE, "x86_64-linux", "libm.a", 1, 2, arch_bytes, 8192, false)
+        assert_true(r_arch.ok)
+        q = r_arch.queue
+
+        var win = object_window_begin_v1(64)
+        win = object_window_index_descriptor_v1(win, r_obj.descriptor).unwrap()
+        assert_equal(win.live_window_bytes, 0)
+        win = object_window_index_descriptor_v1(win, r_arch.descriptor).unwrap()
+        assert_equal(win.live_window_bytes, 0)
+        assert_equal(win.indexed_count, 2)
+        assert_true(win.peak_window_bytes <= 64)
+
+        step("reread late section slices [128..192) matching baseline oracle bytes")
+        val rr1 = object_window_read_slice_v1(win, r_obj.descriptor, 128, 64)
+        assert_true(rr1.ok)
+        win = rr1.session
+        var k = 0
+        while k < 64:
+            assert_equal(rr1.bytes[k], obj_bytes[128 + k])
+            k = k + 1
+        assert_equal(win.live_window_bytes, 0)
+        assert_equal(win.reread_count, 1)
+        dir_remove(tmp, true)
+
+    it "5. Disk pressure and cancellation leaves zero partial hits, zero duplicate blobs, zero leaked pins":
+        # @req REQ-SSPEC-COMPILER
+        val tmp = "build/tmp/carbon_accept_disk_race"
+        val policy = ObjectHandoffPolicyV1(
+            high_watermark_bytes: 4096, low_watermark_bytes: 1024,
+            max_ram_object_bytes: 1024, disk_free_reserve_bytes: 512,
+            provider_accepts_buffers: false, single_unit_emergency_reserve_bytes: 256)
+        var q = object_handoff_queue_new_v1(policy, "{tmp}/spool", "{tmp}/cas")
+        val same_obj = _elf_payload(41, 128)
+
+        step("worker 1 cancelled during publish -> fails cleanly without leaking pin")
+        val cancelled_res = object_handoff_publish_file_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "race.o", 0, 1, same_obj, 4096, true)
+        assert_false(cancelled_res.ok)
+        assert_equal(cancelled_res.queue.active_pins, 0)
+
+        step("disk reserve exhausted -> fails recoverably without partial artifact")
+        val full_res = object_handoff_publish_file_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "race.o", 0, 1, same_obj, 500, false)
+        assert_false(full_res.ok)
+        assert_equal(full_res.error, "disk-reserve-exhausted")
+        assert_equal(full_res.queue.active_pins, 0)
+
+        step("survivor publishes atomically and second worker converges on same CAS blob")
+        val w1 = object_handoff_publish_file_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "race.o", 0, 1, same_obj, 4096, false)
+        assert_true(w1.ok)
+        q = w1.queue
+        val w2 = object_handoff_publish_file_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "race_dup.o", 1, 1, same_obj, 4096, false)
+        assert_true(w2.ok)
+        q = w2.queue
+        assert_equal(w1.descriptor.content_digest, w2.descriptor.content_digest)
+        assert_equal(w1.descriptor.file_path, w2.descriptor.file_path)
+        val hit = object_handoff_admit_cached_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "race_hit.o", 2, 1, w1.descriptor.file_path, 0, same_obj.len(), w1.descriptor.content_digest)
+        assert_true(hit.ok)
+        q = hit.queue
+        assert_equal(q.payload_writes_on_hit, 0)
+        q = object_handoff_retire_pin_v1(q, w1.descriptor)
+        q = object_handoff_retire_pin_v1(q, w2.descriptor)
+        q = object_handoff_retire_pin_v1(q, hit.descriptor)
+        assert_equal(q.active_pins, 0)
+        dir_remove(tmp, true)
+
+    it "6. Sustained builds keep pins, generations and resident bytes bounded after reader exit":
+        # @req REQ-SSPEC-COMPILER
+        var store = frozen_provider_store_new_v1(2048, 3, "sustained-runner")
+        var gen = 1
+        while gen <= 8:
+            val art = _build_provider_gen(gen, "sig-{gen}", "b-{gen}", "inl-{gen}")
+            store = frozen_provider_publish_v1(store, art).unwrap()
+            val p = frozen_provider_pin_v1(store, "core.io", gen)
+            assert_true(p.ok)
+            store = p.store
+            store = frozen_provider_retire_pin_v1(store, p.lease).store
+            store = frozen_provider_evict_unpinned_v1(store, false)
+            gen = gen + 1
+        assert_equal(frozen_provider_pin_count_v1(store, "core.io", 8), 0)
+        assert_true(store.artifacts.keys().len() <= 3)
+        assert_true(store.resident_bytes <= 2048)
+        assert_true(store.evictions >= 5)

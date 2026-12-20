@@ -1,0 +1,101 @@
+# Raw runtime boundary for MIR transient-owner scope management and root
+# promotion.
+#
+# Keep the ABI operations in this sanctioned SFFI provider. Product lowering
+# code consumes only the semantic operations below.
+
+@unsafe(reason: "select the interpreter value representation before raw inventory allocation", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+
+@unsafe(reason: "begin the per-module transient allocation scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_begin() -> bool
+
+@unsafe(reason: "pause the per-module transient allocation scope before promotion", capabilities: [ffi])
+extern fn rt_transient_array_scope_pause() -> bool
+
+@unsafe(reason: "end the per-module transient allocation scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_end() -> bool
+
+@unsafe(reason: "promote a managed root inventory across the paused transient scope", capabilities: [ffi])
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+@unsafe(reason: "release the temporary managed root inventory after promotion", capabilities: [ffi])
+extern fn rt_array_free<T>(array: [T])
+
+@unsafe(reason: "allocate a temporary managed promotion inventory", capabilities: [ffi])
+extern fn rt_array_new<T>(capacity: i64) -> [T]
+
+@unsafe(reason: "attach the original owner to a temporary promotion inventory", capabilities: [ffi])
+extern fn rt_array_push<T>(array: [T], value: T) -> bool
+
+@unsafe(reason: "open the promotion share window over the paused transient scope; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_transient_heap_promote_share_begin() -> bool
+
+@unsafe(reason: "close the promotion share window; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
+extern fn rt_transient_heap_promote_share_end() -> bool
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in transient_array_scope_begin_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn transient_array_scope_begin_v1() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_begin()
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in transient_array_scope_pause_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn transient_array_scope_pause_v1() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_pause()
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in transient_array_scope_end_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn transient_array_scope_end_v1() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_end()
+
+# Promotion retags the caller's objects IN PLACE, so it must see the caller's
+# exact root. `mut` binds the parameter by reference: a plain value-struct
+# parameter gets the Bug #167 defensive copy in the callee prologue, so a
+# struct T (CompileSourceEventV1, MirModule) promoted only that fresh copy
+# while the scope-owned original was freed at scope end and later reused.
+# See doc/08_tracking/bug/transient_promote_struct_param_copy_dangles_2026-10-25.md
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in transient_heap_promote_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn transient_heap_promote_v1<T>(mut value: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote(value)
+
+# Inside the share window a promote does not re-walk nodes an earlier promote
+# of the same window committed, turning the owner's ~190 overlapping root
+# promotions from O(roots x graph) into O(graph). Contract (no write barrier
+# exists): between begin and end the caller only promotes and releases
+# temporary root carriers. begin answers false without a paused scope, and
+# promotion is then simply unshared; the promoted set is identical either way.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in transient_heap_promote_share_begin_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn transient_heap_promote_share_begin_v1() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote_share_begin()
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in transient_heap_promote_share_end_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn transient_heap_promote_share_end_v1() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote_share_end()
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in promote_and_release_transient_owner_roots", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn promote_and_release_transient_owner_roots<T>(roots: [T]) -> bool:
+    unsafe(capabilities: [ffi]):
+        val promoted = rt_transient_heap_promote(roots)
+        rt_array_free(roots)
+        promoted
+
+# Native and JIT callers must store the original handle. An array literal would snapshot
+# an array-valued field before the runtime sees it.
+# @allow(primitive_api) the return value reports success of runtime inventory and promotion calls
+@representation_boundary(kind: "ffi", reason: "Promote the original owner through a temporary inventory", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn promote_and_release_transient_owner_root<T>(mut owner: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        # Keep interpreter fields in a managed inventory. A bare integer
+        # would be decoded as a raw runtime handle (even a counter of 1). The
+        # promotion binding still enforces the paused-scope protocol.
+        if rt_is_interpreter_runtime():
+            return rt_transient_heap_promote([owner])
+        val roots: [T] = rt_array_new(1)
+        if not rt_array_push(roots, owner):
+            rt_array_free(roots)
+            return false
+        promote_and_release_transient_owner_roots(roots)

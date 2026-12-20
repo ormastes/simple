@@ -1,0 +1,104 @@
+# Parent preparation for a single retained interpreter entry. This module
+# owns the compiler arena during extraction and stays off ordinary SDN startup.
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args, test_args_validation_error}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, sdn_trace_launch_args}
+use app.test_runner_new.sdn_wrapper.{test_sdn_worker_environment, TestSdnFrame, run_trace_test_sdn_worker}
+use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, TraceSpecSource, TraceWorkerLaunch,
+    capture_trace_execution_configuration, verify_trace_worker_binding, trace_worker_wall_budget_ns, TRACE_WORKER_MAX_SECONDS}
+use app.test_runner_new.trace_preparation.{TraceSspecInputs, prepare_trace_sspec_run_via_db_lane}
+use app.traceability.extract.sspec_run_request.{TraceSspecPlanningContext, TraceSspecSource, build_sspec_trace_request_single_owner}
+use std.common.binary_inspect.{byte_to_hex}
+use std.common.traceability.envelope_types_v1.{TraceShardIndexV1, TraceShardCountV1}
+use std.common.traceability.run_plan.{TraceRunPlan}
+use std.common.traceability.sspec_inventory.{TraceSspecPlannedRequest}
+use std.nogc_sync_mut.io.process_ops.{OwnedExecutablePin}
+
+pub struct TraceWorkerSessionIntent:
+    subject_id: text
+    expectation_id: text
+    lane_id: text
+    shard_id: text
+    source: TraceSpecSource
+    executable: text
+    args: [text]
+    directory: text
+    environment: [(text, text)]
+
+pub struct TraceWorkerSessionRequest:
+    inputs: TraceSspecInputs
+    capture: TraceExecutionConfigCapture
+    metadata: TraceSspecPlannedRequest
+
+pub struct PreparedTraceWorkerSession:
+    inventory_digest: text
+    plan: TraceRunPlan
+    capture: TraceExecutionConfigCapture
+    source: TraceSpecSource
+
+pub fn plan_trace_worker_single_owner(intent: TraceWorkerSessionIntent, digest: [u8]) -> Result<TraceWorkerSessionRequest, text>:
+    if digest.len() != 32 or intent.executable == "":
+        return Err("trace worker requires a pinned executable")
+    var identity = "worker-sha256:"
+    for byte in digest: identity = identity + byte_to_hex(byte as i64)
+    val parsed = parse_private_sdn_worker_args(intent.args, false)?
+    val error = test_args_validation_error(parsed.forwarded_args)
+    if error != "": return Err(error)
+    _validate_trace_timeout_args(parsed.forwarded_args)?
+    val options = parse_test_args(parsed.forwarded_args)
+    val snapshot = intent.source
+    if options.paths.len() != 1 or options.path != snapshot.path or not snapshot.path.ends_with("_spec.spl") or options.list or options.no_db:
+        return Err("trace session requires one persisted SSpec path matching the frozen entry")
+    val environment = test_sdn_worker_environment(intent.environment)?
+    val launch = TraceWorkerLaunch(environment: environment, directory: intent.directory,
+        args: sdn_trace_launch_args(intent.executable, parsed))
+    val inputs = TraceSspecInputs(options: options, selected_paths: [snapshot.path], sources: [snapshot],
+        lane_id: intent.lane_id, shard_id: intent.shard_id, shard_index: TraceShardIndexV1(value: 0),
+        shard_count: TraceShardCountV1(value: 1), launch: Some(launch))
+    val capture = capture_trace_execution_configuration(options, inputs.selected_paths, intent.lane_id,
+        intent.shard_id, 0, 1, inputs.sources, inputs.launch)?
+    if capture.configuration.execution_mode != "interpreter":
+        return Err("frozen trace session requires interpreter mode")
+    val _wall_budget = trace_worker_wall_budget_ns(capture.configuration)?
+    verify_trace_worker_binding(capture, capture.configuration_id, environment, intent.directory, launch.args)?
+    val context = TraceSspecPlanningContext(subject_id: intent.subject_id, expectation_id: intent.expectation_id,
+        configuration_id: capture.configuration_id, binary_id: identity, lane_id: intent.lane_id)
+    val source = TraceSspecSource(subject_id: intent.subject_id, test_path: snapshot.path,
+        source: snapshot.content, source_sha256: snapshot.source_sha256)
+    val metadata = build_sspec_trace_request_single_owner(context, [source])?
+    Ok(TraceWorkerSessionRequest(inputs: inputs, capture: capture, metadata: metadata))
+
+# Borrow the pin through planning and DB acknowledgement. The caller retains
+# it for dispatch. Never send the environment or its values to the DB lane.
+pub fn prepare_trace_worker_single_owner(intent: TraceWorkerSessionIntent, worker: OwnedExecutablePin,
+        db_binary: text, request_path: text) -> Result<PreparedTraceWorkerSession, text>:
+    val planned = plan_trace_worker_single_owner(intent, worker.digest()?)?
+    val plan = prepare_trace_sspec_run_via_db_lane(planned.metadata, planned.inputs, db_binary, request_path, Some(worker))?
+    Ok(PreparedTraceWorkerSession(inventory_digest: planned.metadata.inventory_digest, plan: plan, capture: planned.capture, source: intent.source))
+
+# Keep the acknowledged plan, captured configuration and retained source
+# together. Dispatch checks the borrowed pin and actual launch again.
+pub fn dispatch_prepared_trace_worker(intent: TraceWorkerSessionIntent, prepared: PreparedTraceWorkerSession,
+        worker: OwnedExecutablePin) -> TestSdnFrame:
+    run_trace_test_sdn_worker(intent.args, intent.executable, prepared.plan, prepared.capture, worker, Some(prepared.source))
+
+# Validate before the generic integer parser can turn overflow into zero.
+fn _validate_trace_timeout_args(args: [text]) -> Result<(), text>:
+    for i in 0..args.len():
+        val arg = args[i]
+        var raw = ""
+        if arg == "--timeout":
+            if i + 1 >= args.len(): return Err("missing trace timeout")
+            raw = args[i + 1]
+        elif arg.starts_with("--timeout="):
+            raw = arg.substring(10)
+        else:
+            continue
+        if raw == "": return Err("missing trace timeout")
+        var seconds: i64 = 0
+        for byte in raw.to_bytes():
+            val digit = byte.to_i64() - 48
+            if digit < 0 or digit > 9: return Err("invalid trace timeout")
+            seconds = seconds * 10 + digit
+            if seconds > TRACE_WORKER_MAX_SECONDS:
+                return Err("SDN trace timeout exceeds the V4 worker wall budget")
+    Ok(())

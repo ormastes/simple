@@ -1,0 +1,43 @@
+# Read-only benchmark for the two inventory checks used by the trace parent.
+# It does not start a worker, write TestDB or establish a worker verdict.
+use app.test_runner_new.trace_git_tree.{trace_git_relative_file}
+use std.common.fs.host_path.{host_path_is_absolute}
+use app.io.env_ops.{env_vars}
+use app.test_runner_new.trace_frozen_sources.{trace_frozen_sources}
+use app.test_runner_new.trace_git_revision.{verify_trace_git_revision}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.io_runtime.{time_now_monotonic_ms}
+
+fn measure() -> Result<(), text>:
+    val snapshot = unsafe(capabilities: [ffi]): env_vars()
+    if not snapshot.?: return Err("missing environment")
+    var observed: Dict<text, text> = {}
+    for item in snapshot ?? []:
+        observed[item.0] = item.1
+    if not observed.contains_key("TRACE_BENCH_SPEC") or not observed.contains_key("TRACE_BENCH_SHA256"):
+        return Err("expected TRACE_BENCH_SPEC and TRACE_BENCH_SHA256")
+    val entry = observed["TRACE_BENCH_SPEC"]
+    if not observed.contains_key("TRACE_BENCH_ROOT"): return Err("expected TRACE_BENCH_ROOT")
+    val root = observed["TRACE_BENCH_ROOT"]
+    if not host_path_is_absolute(root) or not trace_git_relative_file(entry) or not entry.ends_with("_spec.spl"):
+        return Err("expected physical Git root and relative SSpec path")
+    val bytes = file_read_regular_no_follow_bounded_bytes(root + "/" + entry, 1048576)?
+    val content = validated_utf8_bytes_to_text_linear(bytes)?
+    val source = TraceSpecSource(path: entry, content: content, source_sha256: "sha256:" + observed["TRACE_BENCH_SHA256"])
+    val start = time_now_monotonic_ms()
+    val rows = trace_frozen_sources(root, observed, source)?
+    val ready = time_now_monotonic_ms()
+    print "TRACE_INVENTORY files={rows.source_count} elapsed_ms={ready - start}"
+    val revision = verify_trace_git_revision(root, observed, rows, source)?
+    val end = time_now_monotonic_ms()
+    print "TRACE_GIT commit={revision.commit_id} tree={revision.tree_id} elapsed_ms={end - ready}"
+    Ok(())
+
+fn main() -> i64:
+    match measure():
+        case Err(reason):
+            print "TRACE_ERROR {reason}"
+            1
+        case Ok(_): 0

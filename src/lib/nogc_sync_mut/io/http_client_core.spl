@@ -1,0 +1,302 @@
+# Supported client transport only, including the pure-Simple client-header
+# table and multipart upload (moved here from io/http_server_core). The
+# optional legacy server and WebSocket handles live in io/http_server_core and
+# io/ws_client_core (http unit) and are not dependencies of a client-only entry.
+export use std.nogc_sync_mut.io.http_get_core.{rt_http_get}
+export use std.nogc_sync_mut.io.http_client_types.{HttpMethod, HttpStatus, HttpResponse, method_to_string, status_to_code, code_to_status, make_http_response}
+export use std.nogc_sync_mut.http.url.{url_encode, url_decode}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
+use std.nogc_sync_mut.io.http_v2_tuple.{http_v2_response_from_runtime}
+
+# Advanced request with headers
+@unsafe(reason: "raw method/URL/header-array/body ABI and runtime-owned response tuple", capabilities: [ffi])
+extern fn rt_http_request(
+    method: text,
+    url: text,
+    headers: [text],  # ["Key: Value", "Key2: Value2"]
+    body: text
+) -> (i64, text, text)
+
+# Lossless v2 request. Raw response headers remain one CRLF-delimited text
+# block so the boundary performs one allocation rather than one allocation per
+# header; safe callers parse/lift it after transport success.
+@unsafe(reason: "raw method/URL/header-array/binary-body ABI; contract: status -1 exclusively denotes typed transport or validation failure", capabilities: [ffi])
+extern fn rt_http_request_v2(
+    method: text,
+    url: text,
+    headers: [text],
+    body: [u8],
+    timeout_ms: i64
+) -> (i64, text, text, [u8], text)
+
+@unsafe(reason: "bounded Windows HTTPS GET ABI with a pinned IPv4 connection address; contract: 0 means the operation failed", capabilities: [ffi])
+extern fn rt_win_https_get_bounded_v1(url: text, address: text, headers: [text],
+        timeout_ms: i64, max_body: i64) -> i64
+
+# The C provider returns a registered runtime tuple, whose header is NOT a
+# native Simple tuple. Read only validated runtime slots, then construct the
+# language tuple. This also works with producers predating tuple-result facades.
+@unsafe(reason: "validate the runtime-owned WinHTTP response tuple arity", capabilities: [ffi])
+extern fn rt_tuple_len(tuple: i64) -> i64
+@unsafe(reason: "borrow an in-range typed slot from the validated WinHTTP response tuple", capabilities: [ffi])
+extern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T
+@unsafe(reason: "decode the selected runtime's tagged integer response status", capabilities: [ffi])
+extern fn rt_value_unbox_int(value: i64) -> i64
+
+@representation_boundary(kind: "ffi", reason: "Materialize the native language tuple from the selected runtime WinHTTP carrier", reviewers: ["ormastes", "opus-review"], capabilities: [ffi])
+fn win_https_response_from_runtime_v1(response: i64) -> (i64, text, text, [u8], text):
+    val arity = unsafe(capabilities: [ffi]): rt_tuple_len(response)
+    if arity != 5:
+        return (-1, "", "", [], "invalid Windows HTTPS response tuple")
+    val status_word = unsafe(capabilities: [ffi]): rt_tuple_get<i64>(response, 0)
+    val status = unsafe(capabilities: [ffi]): rt_value_unbox_int(status_word)
+    val reason = unsafe(capabilities: [ffi]): rt_tuple_get<text>(response, 1)
+    val headers = unsafe(capabilities: [ffi]): rt_tuple_get<text>(response, 2)
+    val body = unsafe(capabilities: [ffi]): rt_tuple_get<[u8]>(response, 3)
+    val error = unsafe(capabilities: [ffi]): rt_tuple_get<text>(response, 4)
+    (status, reason, headers, body, error)
+
+@representation_boundary(kind: "ffi", reason: "Windows bounded binary HTTPS owner", reviewers: ["ormastes", "opus-review"], capabilities: [ffi])
+# @allow(primitive_api) reason: This WinHTTP boundary preserves the native status code, millisecond timeout and byte cap.
+pub fn win_https_get_bounded_raw_v1(url: text, address: text, headers: [text],
+        timeout_ms: i64, max_body: i64) -> (i64, text, text, [u8], text):
+    val response = unsafe(capabilities: [ffi]):
+        rt_win_https_get_bounded_v1(url, address, headers, timeout_ms, max_body)
+    win_https_response_from_runtime_v1(response)
+
+# Download file
+@unsafe(reason: "raw URL/path text and runtime-owned status/byte-count/error tuple ABI", capabilities: [ffi])
+extern fn rt_http_download(url: text, output_path: text) -> (i64, i64, text)  # (status, bytes, error)
+
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_request_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_request_raw(method: text, url: text, headers_text: text, body: text) -> (i64, text, text):
+    """Perform an HTTP request with newline-delimited headers and return the raw runtime tuple."""
+    var headers: [text] = []
+    if headers_text != "":
+        headers = headers_text.split("\n")
+    unsafe(capabilities: [ffi]):
+        rt_http_request(method, url, headers, body)
+
+# Cross-engine timeout classification. The self-hosted runtime reports a
+# deadline expiry as "HTTP request timed out" (src/runtime/runtime_native.c);
+# the seed transport surfaces the raw OS timeout instead (Windows
+# WSAETIMEDOUT / "os error 10060", POSIX ETIMEDOUT, ureq "timed out"). This
+# boundary is the typed failure point for every timeout-capable request, so
+# normalize known timeout transport errors to the self-hosted classification
+# rather than leaking engine-specific text to callers. Non-timeout errors
+# pass through unchanged.
+fn _timeout_transport_error(raw: text) -> text:
+    val lower = raw.lower()
+    if lower.contains("timed out") or lower.contains("timeout") or
+            lower.contains("wsaetimedout") or lower.contains("etimedout") or
+            lower.contains("10060") or lower.contains("deadline exceeded"):
+        return "HTTP request timed out"
+    raw
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_request_v2_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_request_v2_raw(method: text, url: text, headers: [text], body: [u8],
+                       timeout_ms: i64) -> (i64, text, text, [u8], text):
+    """Lossless raw request tuple; callers must lift status/error and parse headers."""
+    if timeout_ms < 0:
+        return (-1, "", "", [], "HTTP timeout cannot be negative")
+    val raw_response = unsafe(capabilities: [ffi]):
+        rt_http_request_v2(method, url, headers, body, timeout_ms)
+    val response = http_v2_response_from_runtime(raw_response)
+    if response.0 == -1 and response.4 != "":
+        return (response.0, response.1, response.2, response.3,
+            _timeout_transport_error(response.4))
+    response
+
+pub fn http_request_raw_timeout(method: text, url: text, headers_text: text, body: text,
+                            timeout_ms: i64) -> (i64, text, text):
+    """Text request with an explicit millisecond deadline; zero is unbounded."""
+    if timeout_ms < 0:
+        return (-1, "", "HTTP timeout cannot be negative")
+    var headers: [text] = []
+    if headers_text != "":
+        headers = headers_text.split("\n")
+    val response = http_request_v2_raw(method, url, headers, text_to_utf8_bytes(body), timeout_ms)
+    if response.4 != "":
+        return (response.0, "", response.4)
+    match io_legacy_utf8(response.3):
+        case Ok(decoded): (response.0, decoded, "")
+        case Err(error): (-1, "", error)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_get(url: text) -> HttpResponse:
+    """
+    Perform HTTP GET request.
+
+    Example:
+        val response = http_get("https://api.example.com/users")
+        if response.is_ok:
+            print response.body
+    """
+    unsafe(capabilities: [ffi]):
+        make_http_response(rt_http_get(url))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_post", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_post(url: text, body: text) -> HttpResponse:
+    """
+    Perform HTTP POST request with JSON body.
+
+    Example:
+        val json = '{"name": "Alice", "age": 30}'
+        val response = http_post("https://api.example.com/users", json)
+    """
+    unsafe(capabilities: [ffi]):
+        make_http_response(rt_http_request("POST", url, ["Content-Type: application/json"], body))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_post_form", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_post_form(url: text, body: text) -> HttpResponse:
+    """
+    Perform HTTP POST request with form data.
+
+    Example:
+        val form = "name=Alice&age=30"
+        val response = http_post_form("https://api.example.com/submit", form)
+    """
+    unsafe(capabilities: [ffi]):
+        make_http_response(rt_http_request("POST", url, ["Content-Type: application/x-www-form-urlencoded"], body))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_put", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_put(url: text, body: text) -> HttpResponse:
+    """Perform HTTP PUT request."""
+    unsafe(capabilities: [ffi]):
+        make_http_response(rt_http_request("PUT", url, ["Content-Type: application/json"], body))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_delete", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_delete(url: text) -> HttpResponse:
+    """Perform HTTP DELETE request."""
+    unsafe(capabilities: [ffi]):
+        make_http_response(rt_http_request("DELETE", url, [], ""))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_patch", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_patch(url: text, body: text) -> HttpResponse:
+    """Perform HTTP PATCH request."""
+    unsafe(capabilities: [ffi]):
+        make_http_response(rt_http_request("PATCH", url, ["Content-Type: application/json"], body))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_head", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_head(url: text) -> HttpResponse:
+    """Perform HTTP HEAD request (headers only)."""
+    unsafe(capabilities: [ffi]):
+        make_http_response(rt_http_request("HEAD", url, [], ""))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_request", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_request(method: HttpMethod, url: text, headers: [text], body: text) -> HttpResponse:
+    """
+    Perform HTTP request with custom method and headers.
+
+    Example:
+        val headers = ["Authorization: Bearer token123", "Accept: application/json"]
+        val response = http_request(HttpMethod.POST, "https://api.example.com/data", headers, body)
+    """
+    val method_str = method_to_string(method)
+    unsafe(capabilities: [ffi]):
+        make_http_response(rt_http_request(method_str, url, headers, body))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in http_download", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn http_download(url: text, output_path: text) -> HttpResponse:
+    """
+    Download file from URL to local path.
+
+    Example:
+        val response = http_download("https://example.com/file.zip", "/tmp/file.zip")
+        if response.is_ok:
+            print "Downloaded {response.status_code} bytes"
+    """
+    val result = unsafe(capabilities: [ffi]):
+        rt_http_download(url, output_path)
+    val status_code = result.0
+    val bytes = result.1
+    val error = result.2
+
+    HttpResponse(
+        status_code: status_code,
+        status: code_to_status(status_code),
+        body: "{bytes}",
+        error: error,
+        is_ok: status_code >= 200 and status_code < 300
+    )
+
+fn http_get_json(url: text) -> HttpResponse:
+    """GET request expecting JSON response."""
+    val headers: [text] = ["Accept: application/json"]
+    http_request(HttpMethod.GET, url, headers, "")
+
+fn http_post_json(url: text, json: text) -> HttpResponse:
+    """POST request with JSON body."""
+    val headers: [text] = ["Content-Type: application/json"]
+    http_request(HttpMethod.POST, url, headers, json)
+
+fn http_is_success(response: HttpResponse) -> bool:
+    """Check if response is successful (2xx)."""
+    response.status_code >= 200 and response.status_code < 300
+
+fn http_is_redirect(response: HttpResponse) -> bool:
+    """Check if response is redirect (3xx)."""
+    response.status_code >= 300 and response.status_code < 400
+
+fn http_is_client_error(response: HttpResponse) -> bool:
+    """Check if response is client error (4xx)."""
+    response.status_code >= 400 and response.status_code < 500
+
+fn http_is_server_error(response: HttpResponse) -> bool:
+    """Check if response is server error (5xx)."""
+    response.status_code >= 500 and response.status_code < 600
+
+# --- Client default headers and multipart upload (pure Simple) ---
+# These `rt_*` names used to be extern declarations with no runtime
+# implementation; http_sffi wraps them (http_client_set_header,
+# http_client_request, http_upload).
+
+var _hc_header_client: [i64] = []
+var _hc_header_line: [text] = []
+
+fn rt_http_client_set_header(client: i64, key: text, value: text) -> bool:
+    if client <= 0 or key == "" or key.contains(":") or key.contains("\n") or value.contains("\n"):
+        return false
+    _hc_header_client.push(client)
+    _hc_header_line.push("{key}: {value}")
+    true
+
+fn http_client_default_headers(client: i64) -> [text]:
+    """Default header lines recorded for `client` by rt_http_client_set_header."""
+    var out: [text] = []
+    var i = 0
+    while i < _hc_header_client.len():
+        if _hc_header_client[i] == client:
+            out.push(_hc_header_line[i])
+        i = i + 1
+    out
+
+fn http_client_forget_headers(client: i64) -> ():
+    """Drop default headers of a destroyed client so a reused handle starts clean."""
+    var clients: [i64] = []
+    var lines: [text] = []
+    var i = 0
+    while i < _hc_header_client.len():
+        if _hc_header_client[i] != client:
+            clients.push(_hc_header_client[i])
+            lines.push(_hc_header_line[i])
+        i = i + 1
+    _hc_header_client = clients
+    _hc_header_line = lines
+
+fn rt_http_upload(url: text, file_path: text, field_name: text) -> (i64, text, text):
+    if not file_exists(file_path):
+        return (0, "", "upload file not found: {file_path}")
+    val parts = file_path.replace("\\", "/").split("/")
+    val filename = parts[parts.len() - 1]
+    val boundary = "----SimpleUploadBoundary7d1f"
+    val content = file_read_text(file_path)
+    val body = "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n--{boundary}--\r\n"
+    http_request_raw("POST", url, "Content-Type: multipart/form-data; boundary={boundary}", body)
+
+export rt_http_client_set_header, http_client_default_headers, http_client_forget_headers
+export rt_http_upload
+export rt_http_request, http_request_raw, http_request_v2_raw

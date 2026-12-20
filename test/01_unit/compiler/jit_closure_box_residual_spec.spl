@@ -1,0 +1,98 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# todo: 1124 (doc/08_tracking/todo/todo_db.sdn)
+#
+# Residual Seed JIT closure-call leaks fixed in this lane:
+#   (b) an inline lambda handed to `Array.reduce` / `Array.find` leaked the
+#       closure object itself (~50 B per loop iteration)
+#   (c') an untyped lambda's fresh `any` answer whose only use is `print(..)`
+#        leaked one HeapFloat per call
+#   (e)  the raw-ABI fast path of `compile_indirect_call` (`direct_blocks`)
+#        never released a call-owned MIR `BoxFloat` argument
+#
+# Positive examples: live HeapFloat / closure counts stay flat over 1,000
+# iterations, and 1e6 vs 2e6 open-f64 calls keep the same live-box bound.
+# Negative examples: kept closures and escaping float results keep their values.
+#
+# @jit_spec_entry
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_CLOSURE: i64 = 6
+val HEAP_KIND_FLOAT: i64 = 28
+
+fn live_closures() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_CLOSURE)
+
+fn live_floats() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_FLOAT)
+
+fn open_f64_loop(n: i64) -> f64:
+    val k = 0.1
+    var f = \x: x - k
+    if n > 0:
+        f = \x: x + k
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        acc = f(acc)
+        i = i + 1
+    acc
+
+fn reduce_inline_loop(a: [f64], n: i64) -> f64:
+    var s = 0.0
+    var i = 0
+    while i < n:
+        s = s + a.reduce(0.0, \acc, x: acc + x)
+        i = i + 1
+    s
+
+fn find_inline_loop(a: [f64], n: i64) -> f64:
+    var s = 0.0
+    var i = 0
+    while i < n:
+        s = s + a.find(\x: x > 2.5)
+        i = i + 1
+    s
+
+describe "seed JIT residual closure-call box release (todo 1124)":
+    it "open f64 lambda keeps HeapFloats flat at both 1e6 and 2e6 calls":
+        step("Verify: 1e6 and 2e6 calls both leave <= 10 live HeapFloats")
+        var warm = open_f64_loop(100)
+        val before = live_floats()
+        warm = open_f64_loop(1000000)
+        val after_1m = live_floats() - before
+        warm = open_f64_loop(2000000)
+        val after_2m = live_floats() - before
+        expect(warm > 199999.0 and warm < 200001.0).to_equal(true)
+        expect(after_1m <= 10).to_equal(true)
+        expect(after_2m <= 10).to_equal(true)
+
+    it "inline Array.reduce and Array.find callbacks free their closure objects":
+        step("Verify: 1000 iterations leave the live-closure count flat")
+        val a: [f64] = [1.0, 2.0, 3.0, 4.0]
+        reduce_inline_loop(a, 10)
+        find_inline_loop(a, 10)
+        val before = live_closures()
+        expect(reduce_inline_loop(a, 1000)).to_equal(10000.0)
+        expect(find_inline_loop(a, 1000)).to_equal(3000.0)
+        expect(live_closures() - before <= 10).to_equal(true)
+
+    it "kept reduce callback and escaping open-f64 result keep their values":
+        step("Verify: a callback bound outside the loop is still callable after churn")
+        val a: [f64] = [1.0, 2.0, 3.0]
+        var total = 0.0
+        var i = 0
+        while i < 200:
+            val f = \acc, x: acc + x + 1.0
+            total = total + a.reduce(0.0, f)
+            i = i + 1
+        expect(total).to_equal(1800.0)
+        var kept = open_f64_loop(1000)
+        var churn = 0.0
+        i = 0
+        while i < 5000:
+            churn = churn + open_f64_loop(10)
+            i = i + 1
+        expect(kept > 99.9 and kept < 100.1).to_equal(true)

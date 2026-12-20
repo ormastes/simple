@@ -1,0 +1,118 @@
+# JS engine environment frames: a call that created no closure gives its
+# frames back when it returns, and a frame a closure captured stays.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` on `interpreter`: "ok" or the error text.
+fn exec_js(interpreter: JsInterpreter, logger: JsLogger, source: text) -> text:
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_): "ok"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Run `setup`, then `body` under `budget` steps (default when <= 0) on the tree-walker;
+# returns "<frames added by body> <global r>", or the error text.
+fn frames_and_r(setup: text, body: text, budget: i64) -> text:
+    val logger = JsLogger.new("js-env-release-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    var cache = interpreter.bytecode
+    cache.enabled = false
+    interpreter.bytecode = cache
+    val prepared = exec_js(interpreter, logger, setup)
+    if prepared != "ok":
+        return prepared
+    if budget > 0:
+        interpreter.execution_step_budget = budget
+    val before = interpreter.env_stack.frames.len()
+    val ran = exec_js(interpreter, logger, body)
+    if ran != "ok":
+        return ran
+    val added = interpreter.env_stack.frames.len() - before
+    match interpreter.lookup_global_value("r"):
+        Some(v): "{added} {js_to_string(v)}"
+        None: "{added} <no r>"
+
+# Run `setup`, then `body` with default-on bytecode; returns
+# "<frames added>:<cells added>:<global r>", or the error text.
+fn bc_frames_cells_r(setup: text, body: text) -> text:
+    val logger = JsLogger.new("js-env-release-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    if not interpreter.bytecode.enabled:
+        return "bytecode-disabled"
+    val prepared = exec_js(interpreter, logger, setup)
+    if prepared != "ok":
+        return prepared
+    val frames_before = interpreter.env_stack.frames.len()
+    val cells_before = interpreter.bc_cell_tags.len()
+    val ran = exec_js(interpreter, logger, body)
+    if ran != "ok":
+        return ran
+    val frames_added = interpreter.env_stack.frames.len() - frames_before
+    val cells_added = interpreter.bc_cell_tags.len() - cells_before
+    match interpreter.lookup_global_value("r"):
+        Some(v): "{frames_added}:{cells_added}:{js_to_string(v)}"
+        None: "{frames_added}:{cells_added}:<no r>"
+
+describe "JS environment frame release":
+    it "releases the frames of calls that created no closure":
+        expect(frames_and_r("function g(a) { var t = a + 1; return t; }", "var s = 0; for (var i = 0; i < 300; i++) { s = s + g(i); } var r = '' + s;", 0)).to_equal("0 45150")
+
+    it "releases the frames of a recursion":
+        expect(frames_and_r("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }", "var r = '' + fib(12);", 0)).to_equal("0 144")
+
+    it "releases block scopes created inside a call":
+        expect(frames_and_r("function sum(n) { var t = 0; for (var i = 0; i < n; i++) { let k = i; t = t + k; } return t; }", "var r = '' + sum(10) + ':' + sum(5);", 0)).to_equal("0 45:10")
+
+    it "releases the frames of method and callback calls":
+        expect(frames_and_r("var o = { v: 3, m: function(x) { return this.v + x; } }; function twice(x) { return x * 2; }", "var a = [1, 2, 3].map(twice); var r = '' + o.m(1) + ':' + a[2];", 0)).to_equal("0 4:6")
+
+    it "keeps a frame that a returned closure captured":
+        expect(frames_and_r("function mk(n) { return function() { n = n + 1; return n; }; } function g(a) { return a; }", "var a = mk(10); g(1); g(2); var b = mk(20); g(3); a(); var r = '' + a() + ':' + b();", 0)).to_equal("2 12:21")
+
+    it "keeps a frame captured by a closure made in a nested call":
+        expect(frames_and_r("function inner(n) { return function() { return n; }; } function outer(n) { var keep = n * 2; return inner(keep); } function g(a) { return a; }", "var h = outer(7); g(1); g(2); var r = '' + h();", 0)).to_equal("2 14")
+
+    it "keeps a frame captured by a stored callback":
+        expect(frames_and_r("var saved = []; function reg(n) { saved.push(function() { return n; }); } function g(a) { return a; }", "reg(5); g(1); reg(6); g(2); var r = '' + saved[0]() + saved[1]();", 0)).to_equal("2 56")
+
+    it "stays flat over 20,000 calls":
+        expect(frames_and_r("function f(a) { return a; }", "var n = 0; for (var i = 0; i < 20000; i++) { n = n + f(1); } var r = '' + n;", 0)).to_equal("0 20000")
+
+    it "releases top-level block, loop, and try-catch scopes":
+        expect(frames_and_r("", "var s = 0; for (var i = 0; i < 40; i++) { let k = i; s = s + k; } try { let t = 5; s = s + t; } catch (e) { s = 0; } var r = '' + s;", 0)).to_equal("0 785")
+
+    it "releases frames created by constructor calls":
+        expect(frames_and_r("function P(a) { var t = a + 1; this.v = t; }", "var s = 0; for (var i = 0; i < 50; i++) { s = s + new P(i).v; } var r = '' + s;", 0)).to_equal("0 1275")
+
+    it "releases call frames even when triggering lazy globals":
+        expect(frames_and_r("function f(n) { return String(n); }", "var last = ''; for (var i = 0; i < 20; i++) { last = f(i); } var r = last;", 0)).to_equal("0 19")
+
+    it "releases trailing uncaptured block frames after an inner closure captures":
+        expect(frames_and_r("function mk(n) { var fn = function() { return n; }; { let tmp = 1; n = n + tmp; } return fn; }", "var f = mk(10); var r = '' + f();", 0)).to_equal("1 11")
+
+    it "keeps suspended generator block frames across intervening uncaptured calls and blocks":
+        expect(frames_and_r("function* gen(x) { { let kept = x + 1; yield kept; { let inner = kept * 2; yield inner; } } return 99; } function junk(a) { var t = a + 1; return t; }", "var g = gen(10); var v1 = g.next().value; junk(1); { let tmp = 123; junk(tmp); } var v2 = g.next().value; junk(2); var v3 = g.next().value; var r = v1 + ':' + v2 + ':' + v3;", 0)).to_equal("3 11:22:99")
+
+describe "JS bytecode closure cell retention":
+    it "creates no frames and no cells for non-closure calls and recursion":
+        expect(bc_frames_cells_r("function g(a) { var t = a + 1; return t; }", "var s = 0; for (var i = 0; i < 300; i++) { s = s + g(i); } var r = '' + s;")).to_equal("0:0:45150")
+        expect(bc_frames_cells_r("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }", "var r = '' + fib(12);")).to_equal("0:0:144")
+
+    it "releases block scopes and method calls with zero cells":
+        expect(bc_frames_cells_r("function sum(n) { var t = 0; for (var i = 0; i < n; i++) { let k = i; t = t + k; } return t; }", "var r = '' + sum(10) + ':' + sum(5);")).to_equal("0:0:45:10")
+        expect(bc_frames_cells_r("var o = { v: 3, m: function(x) { return this.v + x; } }; function twice(x) { return x * 2; }", "var a = [1, 2, 3].map(twice); var r = '' + o.m(1) + ':' + a[2];")).to_equal("0:0:4:6")
+
+    it "allocates heap cells only for captured closure bindings":
+        expect(bc_frames_cells_r("function mk(n) { return function() { n = n + 1; return n; }; } function g(a) { return a; }", "var a = mk(10); g(1); g(2); var b = mk(20); g(3); a(); var r = '' + a() + ':' + b();")).to_equal("0:2:12:21")
+        expect(bc_frames_cells_r("function inner(n) { return function() { return n; }; } function outer(n) { var keep = n * 2; return inner(keep); } function g(a) { return a; }", "var h = outer(7); g(1); g(2); var r = '' + h();")).to_equal("0:1:14")
+        expect(bc_frames_cells_r("var saved = []; function reg(n) { saved.push(function() { return n; }); } function g(a) { return a; }", "reg(5); g(1); reg(6); g(2); var r = '' + saved[0]() + saved[1]();")).to_equal("0:2:56")
+
+    it "stays flat over 20,000 calls on bytecode":
+        expect(bc_frames_cells_r("function f(a) { return a; }", "var n = 0; for (var i = 0; i < 20000; i++) { n = n + f(1); } var r = '' + n;")).to_equal("0:0:20000")

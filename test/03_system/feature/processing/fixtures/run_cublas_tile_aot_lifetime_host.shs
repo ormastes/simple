@@ -1,0 +1,144 @@
+#!/bin/sh
+# Build twice from the optional native recipe, then run CPU-only fault injection.
+set -eu
+export LC_ALL=C
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    echo "usage: sh $0 NEW_OUTPUT_DIRECTORY [EXPECTED_CHILD_SHA256]" >&2
+    exit 2
+fi
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+child="$repo/src/runtime/sffi/cublas_tile_aot"
+toolkit=${CUDA_TOOLKIT_TARGET:-/usr/local/cuda-13.0/targets/sbsa-linux}
+driver=$(realpath "${CUDA_DRIVER_LIBRARY:-/lib/aarch64-linux-gnu/libcuda.so.1}")
+cxx=${CXX:-clang++}
+fixture="$here/cublas_tile_aot_lifetime_host.cpp"
+expected=${2:-}
+if [ -n "$expected" ] && ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+    echo "expected child SHA-256 must be 64 lowercase hexadecimal digits" >&2
+    exit 2
+fi
+
+profile=${SIMPLE_CUBLAS_TILE_TEST_PROFILE:-default}
+test_cases="normal capture-faults rollback-faults relu"
+build_option=
+mock_stages=3
+case "$profile" in
+    default) test_cases="$test_cases cube-default" ;;
+    gb10-odd-plain-lt)
+        build_option=--gb10-odd-plain-lt
+        test_cases="$test_cases tuned-plain cube-default"
+        ;;
+    gb10-odd-256-plain-lt)
+        build_option=--gb10-odd-256-plain-lt
+        test_cases="$test_cases tuned-plain cube-tuned"
+        ;;
+    gb10-measured-plain-lt)
+        build_option=--gb10-measured-plain-lt
+        test_cases="$test_cases tuned-plain cube-tuned cube128-tuned"
+        ;;
+    gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2)
+        build_option="--$profile"
+        mock_stages=2
+        test_cases="$test_cases tuned-plain cube-tuned cube128-tuned cube1024-native cube1024-native-relu cube512-tma cube512-tma-relu"
+        ;;
+    gb10-candidate-ordered-ragged-512-1024-fused-stage2|gb10-candidate-ordered-ragged-256-512-1024-fused-stage2|gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2)
+        build_option="--$profile"
+        mock_stages=2
+        test_cases="$test_cases tuned-plain cube-tuned cube128-tuned cube1024-native cube512-tma cube512-tma-relu ordered-ragged ordered-ragged-relu cube1024-native-relu"
+        case "$profile" in
+            gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2)
+                test_cases="$test_cases cube256-native-relu cube128-native-relu" ;;
+            gb10-candidate-ordered-ragged-256-512-1024-fused-stage2)
+                test_cases="$test_cases cube256-native-relu" ;;
+        esac
+        ;;
+    gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2)
+        build_option="--$profile"
+        mock_stages=2
+        test_cases="$test_cases tuned-plain cube-tuned cube128-tuned cube1024-native cube512-tma cube512-tma-relu ordered-ragged ordered-ragged-relu"
+        ;;
+    gb10-candidate-512-tma-relu-1024-cutlass-stage2)
+        build_option="--$profile"
+        mock_stages=2
+        test_cases="$test_cases tuned-plain cube-tuned cube128-tuned cube1024-native cube512-tma cube512-tma-relu"
+        ;;
+    gb10-candidate-512-tma-1024-cutlass-stage2)
+        build_option="--$profile"
+        mock_stages=2
+        test_cases="$test_cases tuned-plain cube-tuned cube128-tuned cube1024-native cube512-tma"
+        ;;
+    gb10-candidate-512-tma-1024-cutlass)
+        build_option=--gb10-candidate-512-tma-1024-cutlass
+        test_cases="$test_cases tuned-plain cube-tuned cube128-tuned cube1024-native cube512-tma"
+        ;;
+    gb10-candidate-1024-cutlass)
+        build_option=--gb10-candidate-1024-cutlass
+        test_cases="$test_cases tuned-plain cube-tuned cube128-tuned cube1024-native"
+        ;;
+    *) echo "unknown cuBLAS Tile test profile" >&2; exit 2 ;;
+esac
+
+mkdir -- "$1"
+out=$(realpath "$1")
+name=libsimple_cublas_tile_aot.so
+sh "$child/build_simple_cublas_tile_aot.shs" "$out/build-first" ${build_option:+"$build_option"}
+sh "$child/build_simple_cublas_tile_aot.shs" "$out/build-second" ${build_option:+"$build_option"}
+image="$out/build-first/$name"
+cmp "$image" "$out/build-second/$name"
+digest=$(sha256sum "$image" | awk '{print $1}')
+if [ -n "$expected" ] && [ "$digest" != "$expected" ]; then
+    echo "exact child identity did not match: $digest" >&2
+    exit 1
+fi
+
+timeout --kill-after=5s 60s "$cxx" -std=c++17 -Wall -Wextra -Werror -fPIC -shared \
+    -DSIMPLE_CUBLAS_TILE_HOST_INTERPOSER "-DSIMPLE_TEST_1024_STAGES=$mock_stages" -I"$toolkit/include" "$fixture" -o "$out/mock.so"
+timeout --kill-after=5s 60s "$cxx" -std=c++17 -Wall -Wextra -Werror \
+    -I"$toolkit/include" -I"$child" "$fixture" -ldl -o "$out/check"
+# Guard this host-only test against newly added, unmocked device entry points.
+nm -D --undefined-only "$image" |
+    awk '$NF ~ /^(cu[A-Z]|cublas[A-Z])/ {sub(/@.*/, "", $NF); print $NF}' |
+    sort -u > "$out/imported-gpu-symbols.txt"
+nm -D --defined-only "$out/mock.so" |
+    awk '$NF ~ /^(cu[A-Z]|cublas[A-Z])/ {print $NF}' |
+    sort -u > "$out/mocked-gpu-symbols.txt"
+test -s "$out/imported-gpu-symbols.txt"
+comm -23 "$out/imported-gpu-symbols.txt" "$out/mocked-gpu-symbols.txt" > "$out/unmocked-gpu-symbols.txt"
+if [ -s "$out/unmocked-gpu-symbols.txt" ]; then
+    cat "$out/unmocked-gpu-symbols.txt" >&2
+    exit 1
+fi
+
+library_path="$toolkit/lib:$(dirname -- "$driver")"
+for test_case in $test_cases; do
+    set -- "$image"
+    if [ "$test_case" != normal ]; then
+        set -- "$@" "$test_case"
+    fi
+    if ! env -u LD_AUDIT LD_LIBRARY_PATH="$library_path" LD_PRELOAD="$out/mock.so" \
+            timeout --kill-after=5s 20s "$out/check" "$@" > "$out/$test_case.log" 2>&1; then
+        cat "$out/$test_case.log" >&2
+        exit 1
+    fi
+    cat "$out/$test_case.log"
+done
+
+{
+    printf 'test_kind: "host_fault_injection"\nprofile: "%s"\n' "$profile"
+    printf 'source_head: "%s"\n' "$(git -C "$repo" rev-parse HEAD)"
+    printf 'child_executable_sha256: "%s"\n' "$digest"
+    printf 'two_build_byte_comparison: "pass"\n'
+    if [ -n "$expected" ]; then
+        printf 'expected_child_identity: "matched"\n'
+    fi
+    printf 'fully_mocked_gpu_symbol_surface: true\n'
+    printf 'physical_gpu_execution: false\n'
+    for test_case in $test_cases; do
+        log_sha=$(sha256sum "$out/$test_case.log" | awk '{print $1}')
+        printf '%s_log_sha256: "%s"\n' "$(printf '%s' "$test_case" | tr - _)" "$log_sha"
+    done
+} > "$out/qualification.sdn"
+sha256sum "$here/run_cublas_tile_aot_lifetime_host.shs" "$fixture" "$image" "$out/build-second/$name" \
+    "$out/mock.so" "$out/check" > "$out/inputs.sha256"
+printf '%s\n' "$out/qualification.sdn"

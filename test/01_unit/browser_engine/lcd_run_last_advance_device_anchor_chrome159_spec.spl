@@ -1,0 +1,115 @@
+"""
+## Purpose and audience
+Purpose: Pin LCD text runs above device scale 1 whose last device advance
+was grown by the Draw IR device pass. Their glyphs must still take Chrome
+159's quarter-px pen phases.
+
+The device pass (`_dir_anchor_device_advances`, `draw_ir_device_scale.spl`)
+makes the advances sum to the command width, which is k x the whole-CSS-px
+width. When that is more than round(k x the exact run width), the last advance
+grows (at 2x: a CSS width whose fraction is in [0.5, 0.75), so it rounds up in
+CSS px while k x it rounds down).
+`FontRenderer._lcd_apply_pen_phases` checked every advance against its own
+pens. That mismatch on the last advance made it decline the whole run, so
+every glyph fell back to a whole-px pen (phase 0). The last advance moves no
+glyph, and the gray lane already skipped it. Measured with 11 px serif
+(Liberation Serif) at 2x and 4x: `ri` (13.44 device px at 2x) and
+`Alpha Bxg serif 11` (167.23) were declined, while `rif` (20.76) and
+`Alpha Bxg` (95.94) were phased. The full line was 388 px off at 2x and 932
+at 4x (B, s, r, f and the kerned second `1`), and the 10px Arial `x` marker
+was not involved.
+Audience: the LCD pen-phase pass (`font_renderer.spl` `_lcd_apply_pen_phases`).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--no-sandbox --disable-gpu --hide-scrollbars
+--disable-prefer-compositing-to-lcd-text --force-device-scale-factor=k
+--window-size=400,300` for LINE, `200,60` for RI, 2026-12-05). Chrome's glyph
+lefts at 2x (Range rects, device px past the run start) are unit sums with
+the `1 1` kern of -74 units: B 59.26, s 101.44, r 119.76, f 133.20, second
+`1` 146.03 + 10.20. Each 2x/4x cell below is one where the declined run was
+more than 8 levels off Chrome. The 1x cells are unchanged by this fix.
+
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-LCD-TEXT-UNHINTED-DSF-001 — above device scale 1, an LCD run keeps its quarter-px pen phases when the device pass grows its last advance.
+"""
+# @tag: unit, browser_engine, text, device_scale, chrome159
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val LINE_W: i32 = 200
+val LINE_H: i32 = 30
+
+val LINE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><div class=\"a\" style=\"left:5px;top:5px;font:11px serif\">Alpha Bxg serif 11</div></body></html>"
+
+val RI: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><div class=\"a\" style=\"left:5px;top:5px;font:11px serif\">ri</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "(x,y)=(r,g,b)" per cell: Chrome's value when every channel is within 8,
+# else ours.
+fn _cells(px: [u32], w: i32, pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val got = _rgb(px[pts[i][1] * w + pts[i][0]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            if (got[ch] - chrome[i][ch]).abs() > 8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({pts[i][0]},{pts[i][1]})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+# 1x: B stem and `e` (already exact, must stay so).
+val K1_PTS: [[i32]] = [[35, 12], [36, 12], [85, 12], [86, 12]]
+val K1_RGB: [[i32]] = [[255, 223, 167], [79, 47, 79], [191, 111, 63], [79, 159, 223]]
+
+# 2x: B (3), s, r (2), f (2), second `1` (2).
+val K2_PTS: [[i32]] = [[69, 15], [71, 17], [81, 17], [118, 20], [129, 20], [131, 21], [145, 17], [150, 15], [168, 17], [172, 16]]
+val K2_RGB: [[i32]] = [[255, 231, 199], [231, 183, 95], [71, 159, 215], [39, 111, 191], [255, 247, 231], [191, 111, 39], [247, 199, 135], [47, 103, 183], [207, 159, 103], [0, 23, 79]]
+
+# 4x: the same glyphs at 44 device px (still LCD).
+val K4_PTS: [[i32]] = [[139, 31], [159, 39], [163, 36], [259, 40], [263, 42], [295, 32], [300, 30], [338, 34], [345, 31]]
+val K4_RGB: [[i32]] = [[247, 207, 143], [71, 15, 0], [79, 167, 223], [255, 255, 239], [63, 7, 0], [79, 167, 223], [0, 0, 47], [191, 151, 95], [0, 23, 87]]
+
+# 2x `ri`: the `i` at 17.33 device px takes phase 1.
+val RI_PTS: [[i32]] = [[18, 16], [21, 16], [20, 21], [21, 21]]
+val RI_RGB: [[i32]] = [[255, 231, 175], [95, 183, 231], [0, 0, 31], [103, 191, 239]]
+
+describe "LCD run whose last device advance absorbs the anchor keeps its pen phases (Chrome 159)":
+    it "AC-1: 1x 11 px serif line stays exact":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(LINE, LINE_W, LINE_H, 1, "cpu_simd")
+        expect(px.len()).to_equal((LINE_W * LINE_H) as i64)
+        expect(_cells(px, LINE_W, K1_PTS, K1_RGB)).to_equal(_want(K1_PTS, K1_RGB))
+
+    it "AC-2: 2x 11 px serif line (run width 167.23 device px) is phased":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(LINE, LINE_W, LINE_H, 2, "cpu_simd")
+        expect(px.len()).to_equal((LINE_W * 2 * LINE_H * 2) as i64)
+        expect(_cells(px, LINE_W * 2, K2_PTS, K2_RGB)).to_equal(_want(K2_PTS, K2_RGB))
+
+    it "AC-3: 4x 11 px serif line (44 device px, LCD) is phased":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(LINE, LINE_W, LINE_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((LINE_W * 4 * LINE_H * 4) as i64)
+        expect(_cells(px, LINE_W * 4, K4_PTS, K4_RGB)).to_equal(_want(K4_PTS, K4_RGB))
+
+    it "AC-4: 2x `ri` (two glyphs, last advance grown) is phased":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(RI, LINE_W, LINE_H, 2, "cpu_simd")
+        expect(_cells(px, LINE_W * 2, RI_PTS, RI_RGB)).to_equal(_want(RI_PTS, RI_RGB))

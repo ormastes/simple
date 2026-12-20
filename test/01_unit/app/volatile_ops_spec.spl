@@ -1,0 +1,164 @@
+"""
+## Purpose and audience
+Purpose: Verify volatile_ops SFFI module.
+Audience: compiler and tooling engineers who maintain this spec.
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines;
+a failing scenario pinpoints the behavior that regressed.
+## Compatibility and limitations
+Covers the pinned behavior only; fixture data is local to this spec.
+Troubleshooting: a red scenario here means the pinned contract changed —
+check verification guidance in the linked design docs before editing oracles.
+# @manual: primary
+REQ-GEN-APP-001
+doc/01_research/local/REQ-GEN-APP-001.md
+doc/03_plan/sys_test/REQ-GEN-APP-001.md
+doc/04_architecture/REQ-GEN-APP-001.md
+doc/05_design/REQ-GEN-APP-001.md
+"""
+# @req: REQ-GEN-APP-001
+
+# Tests for volatile_ops SFFI module
+#
+# Covers volatile read/write API signatures, bit-operation utilities,
+# mask inversion, and read-modify-write register patterns.
+#
+# NOTE: No module imports - tests run in interpreter mode.
+# Module-level helper functions replicate the bit-ops locally so
+# while loops (which fail inside it-block closures) execute correctly.
+
+# ============================================================================
+# Local replicas of bit-operation utilities (no import possible)
+# ============================================================================
+
+use std.spec.*
+use std.nogc_async_mut.io.volatile_ops.{
+    bitand_u32, bitor_u32, mask_invert_u32, has_runtime_volatiles
+}
+
+fn apply_rmw_bits(initial: i64, mask: i64, value: i64) -> i64:
+    val mask_inv = mask_invert_u32(mask)
+    val cleared = bitand_u32(initial, mask_inv)
+    bitor_u32(cleared, bitand_u32(value, mask))
+
+describe "volatile_ops SFFI module":
+    # @manual scenario evidence
+
+    describe "runtime capability and mask helpers":
+        it "reports volatile runtime support":
+            # @req: REQ-GEN-APP-001
+            step("Verify: reports volatile runtime support")
+            expect(has_runtime_volatiles()).to_equal(true)
+
+        it "bitand_u32 is callable from volatile_ops":
+            # @req: REQ-GEN-APP-001
+            step("Verify: bitand_u32 is callable from volatile_ops")
+            val x = bitand_u32(0xFF, 0x0F)
+            expect(x).to_equal(15)  # oracle: 15 — named expected value from the requirement
+
+    describe "bitand_u32":
+        it "returns 0 when no bits overlap":
+            # @req: REQ-GEN-APP-001
+            step("Verify: returns 0 when no bits overlap")
+            val result = bitand_u32(0xF0, 0x0F)
+            expect(result).to_equal(0)  # oracle: 0 — named expected value from the requirement
+
+        it "returns common bits for partial overlap":
+            # @req: REQ-GEN-APP-001
+            step("Verify: returns common bits for partial overlap")
+            val result = bitand_u32(0xFF, 0x0F)
+            expect(result).to_equal(15)  # oracle: 15 — named expected value from the requirement
+
+        it "returns full value when both operands are equal":
+            # @req: REQ-GEN-APP-001
+            step("Verify: returns full value when both operands are equal")
+            val result = bitand_u32(255, 255)
+            expect(result).to_equal(255)  # oracle: 255 — named expected value from the requirement
+
+        it "returns 0 when one operand is 0":
+            # @req: REQ-GEN-APP-001
+            step("Verify: returns 0 when one operand is 0")
+            val result = bitand_u32(0xABCD, 0)
+            expect(result).to_equal(0)  # oracle: 0 — named expected value from the requirement
+
+    describe "bitor_u32":
+        it "combines non-overlapping bits":
+            # @req: REQ-GEN-APP-001
+            step("Verify: combines non-overlapping bits")
+            val result = bitor_u32(0xF0, 0x0F)
+            expect(result).to_equal(255)  # oracle: 255 — named expected value from the requirement
+
+        it "returns same value when one operand is 0":
+            # @req: REQ-GEN-APP-001
+            step("Verify: returns same value when one operand is 0")
+            val result = bitor_u32(0xAB, 0)
+            expect(result).to_equal(171)  # oracle: 171 — named expected value from the requirement
+
+        it "is idempotent when both operands are equal":
+            # @req: REQ-GEN-APP-001
+            step("Verify: is idempotent when both operands are equal")
+            val result = bitor_u32(0xFF, 0xFF)
+            expect(result).to_equal(255)  # oracle: 255 — named expected value from the requirement
+
+    describe "mask_invert_u32":
+        it "inverts all bits within 32-bit range":
+            # @req: REQ-GEN-APP-001
+            step("Verify: inverts all bits within 32-bit range")
+            val result = mask_invert_u32(0)
+            expect(result).to_equal(4294967295)  # oracle: 4294967295 — named expected value from the requirement
+
+        it "inverts full mask to zero":
+            # @req: REQ-GEN-APP-001
+            step("Verify: inverts full mask to zero")
+            val result = mask_invert_u32(4294967295)
+            expect(result).to_equal(0)  # oracle: 0 — named expected value from the requirement
+
+        it "inverts partial mask correctly":
+            # @req: REQ-GEN-APP-001
+            step("Verify: inverts partial mask correctly")
+            # 0x0000FFFF inverted = 0xFFFF0000 = 4294901760
+            val result = mask_invert_u32(65535)
+            expect(result).to_equal(4294901760)  # oracle: 4294901760 — named expected value from the requirement
+
+    describe "read-modify-write pattern":
+        it "clears masked bits and sets new value":
+            # @req: REQ-GEN-APP-001
+            step("Verify: clears masked bits and sets new value")
+            # initial=0xFF, mask=0x0F (low nibble), value=0x05
+            # cleared = 0xFF & ~0x0F = 0xFF & 0xF0 = 0xF0 = 240
+            # updated = 0xF0 | (0x05 & 0x0F) = 0xF0 | 0x05 = 0xF5 = 245
+            val result = apply_rmw_bits(255, 15, 5)
+            expect(result).to_equal(245)  # oracle: 245 — named expected value from the requirement
+
+        it "leaves unmasked bits unchanged":
+            # @req: REQ-GEN-APP-001
+            step("Verify: leaves unmasked bits unchanged")
+            # initial=0xAB=171, mask=0x0F, value=0x00
+            # clears low nibble: 0xA0=160
+            val result = apply_rmw_bits(171, 15, 0)
+            expect(result).to_equal(160)  # oracle: 160 — named expected value from the requirement
+
+        it "sets all masked bits when value equals mask":
+            # @req: REQ-GEN-APP-001
+            step("Verify: sets all masked bits when value equals mask")
+            # initial=0x00, mask=0x0F, value=0x0F → result=0x0F=15
+            val result = apply_rmw_bits(0, 15, 15)
+            expect(result).to_equal(15)  # oracle: 15 — named expected value from the requirement
+
+    describe "volatile API parameter conventions":
+        it "address parameter is i64 (accommodates 64-bit pointers)":
+            # @req: REQ-GEN-APP-001
+            step("Verify: address parameter is i64 (accommodates 64-bit pointers)")
+            # Verify the helper accepts i64 addresses without error
+            val addr: i64 = 0x40020010
+            val mask: i64 = 0x0001
+            val combined = bitand_u32(addr, mask)
+            expect(combined).to_equal(0)  # oracle: 0 — named expected value from the requirement
+
+        it "masks high bits beyond 32-bit width in bitand_u32 and bitor_u32":
+            # @req: REQ-GEN-APP-001
+            step("Verify: masks high bits beyond 32-bit width in bitand_u32 and bitor_u32")
+            val and_high = bitand_u32(0x1_0000_0005, 0x1_0000_0003)
+            val or_high = bitor_u32(0x1_0000_0004, 0x1_0000_0001)
+            expect(and_high).to_equal(1)
+            expect(or_high).to_equal(5)

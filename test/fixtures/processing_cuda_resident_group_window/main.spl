@@ -1,0 +1,113 @@
+"""Check resident SelectionTile and ordinary CUDA Group/Window in one Ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32CountIr}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_window_u32_ir.{ProcessingDbWindowU32SumIr}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.selection_tile_ir.{ProcessingSelectionTileIr}
+use std.gc_async_mut.processing.configured_sosix.{PreparedSosixPlan, ProcessingDeviceEvidence,
+    ProcessingSosixResult, processing_open_configured_sosix}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, ProcessingReadyPlanV1, processing_ready_direct_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+use std.processing.selection_tile_placement.{processing_selection_tile_resident_preferred}
+
+struct CudaPlanContext:
+    identity: i64
+    generation: i64
+
+fn inspect_context(plan: PreparedSosixPlan, resident: bool) -> CudaPlanContext:
+    match plan:
+        case PreparedSosixPlan.Synchronous(value):
+            assert(value.selection_tile_resident.is_some() == resident)
+            assert(value.selection_tile_device.is_none())
+            assert(value.device_context > 0 and value.device_generation > 0)
+            CudaPlanContext(identity: value.device_context, generation: value.device_generation)
+        case _: panic("expected the configured CUDA owner")
+
+fn run(ready: ProcessingReadyOperationsV1, plan: ProcessingReadyPlanV1, generation: u32,
+        logical_bytes: u64, readback: u64) -> ProcessingSosixResult:
+    val ticket = ready.submit(plan).unwrap()
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE)
+    assert(ticket.operation.slot == 4u32 and ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt):
+            assert(processing_tickets_match(receipt.ticket, ticket) and receipt.completion.status == 0i32)
+        case _: panic("expected terminal CUDA result")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(result.origin == ProcessingBackendOrigin.Cuda and result.completion.completion.transferred == logical_bytes)
+    assert(result.device_readback_bytes.unwrap() == readback)
+    assert(ready.take_result(ticket).is_err())
+    result
+
+fn device_identity(result: ProcessingSosixResult) -> i64:
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(identity):
+            assert(identity > 0)
+            identity
+        case _: panic("expected physical CUDA origin")
+
+fn check_selection(result: ProcessingSosixResult):
+    match result.output:
+        case ProcessingCpuOutput.SelectionTile(output):
+            assert(output.row_ids == [0, 2] and output.cols == 2)
+            assert(output.values == [0.0f32, 3.0f32, 8.0f32, 0.0f32])
+        case _: panic("expected resident SelectionTile output")
+
+fn main() -> i64:
+    assert(processing_selected_backend() == ProcessingBackendProfile.CudaStrict)
+    assert(processing_selection_tile_resident_preferred())
+    val session = SosixCapabilityRef(slot: 87u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val selection = ProcessingCpuOperation.SelectionTile(ProcessingSelectionTileIr(
+        scan: processing_ir_db_filter_u32([0x80000000u32, 3u32, 0xffffffffu32], 0x80000000u32, 0xffffffffu32),
+        left: [0xc200u16, 0u16, 0x4400u16], right: [0x4000u16, 0xbc00u16], relu: true))
+    val resident_context = inspect_context(owner.prepare(selection).unwrap(), true)
+    val selection_plan = ready.prepare(selection).unwrap()
+    val selected = run(ready, selection_plan, 1u32, 32u64, 28u64)
+    check_selection(selected)
+    val physical = device_identity(selected)
+
+    val keys = ProcessingDbJoinU32Column(values: [6u32, 999u32, 6u32, 0u32], present: [true, false, true, true])
+    val group = ProcessingCpuOperation.GroupU32Count(ProcessingDbGroupU32CountIr(keys: keys,
+        values_present: [true, false, true, true], include_missing_keys: true, max_groups: 3))
+    val ordinary = inspect_context(owner.prepare(group).unwrap(), false)
+    assert(ordinary.identity != resident_context.identity)
+    val grouped = run(ready, ready.prepare(group).unwrap(), 2u32, 84u64, 68u64)
+    assert(device_identity(grouped) == physical)
+    match grouped.output:
+        case ProcessingCpuOutput.GroupU32Count(rows):
+            assert(rows.len() == 3)
+            assert(rows[0].key.unwrap() == 6u32 and rows[0].first_row == 0 and rows[0].row_count == 2 and rows[0].value_count == 2)
+            assert(rows[1].key.is_none() and rows[1].first_row == 1 and rows[1].row_count == 1 and rows[1].value_count == 0)
+            assert(rows[2].key.unwrap() == 0u32 and rows[2].first_row == 3 and rows[2].row_count == 1 and rows[2].value_count == 1)
+        case _: panic("expected native grouped counts")
+
+    val values = ProcessingDbJoinU32Column(values: [0xffffffffu32, 0xffffffffu32, 0u32], present: [true, true, true])
+    val window = ProcessingCpuOperation.WindowU32Sum(ProcessingDbWindowU32SumIr(column: values, width: 2, min_observations: 2))
+    val window_context = inspect_context(owner.prepare(window).unwrap(), false)
+    assert(window_context.identity == ordinary.identity and window_context.generation == ordinary.generation)
+    val windowed = run(ready, ready.prepare(window).unwrap(), 3u32, 48u64, 36u64)
+    assert(device_identity(windowed) == physical)
+    match windowed.output:
+        case ProcessingCpuOutput.WindowU32Sum(rows):
+            assert(rows.len() == 3)
+            assert(rows[0].sum.is_none() and rows[0].observations == 1)
+            assert(rows[1].sum.unwrap() == 8589934590u64 and rows[1].observations == 2)
+            assert(rows[2].sum.unwrap() == 4294967295u64 and rows[2].observations == 2)
+        case _: panic("expected native window sums")
+
+    val resumed = run(ready, selection_plan, 4u32, 32u64, 28u64)
+    check_selection(resumed)
+    assert(device_identity(resumed) == physical)
+    assert(control.revoke() and owner.shutdown())
+    print("PASS resident CUDA SelectionTile, native Group and Window, and original resident plan in one Ready scope")
+    0

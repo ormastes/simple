@@ -1,0 +1,155 @@
+# Equivalence tests for SFNT af_latin optimization:
+# verifies bit-exact equality between direct `af_style_hint_points`,
+# prepared multi-size `af_style_prepare_glyph` + `af_style_hint_prepared`,
+# and `sfnt_lcd_glyph_outline` across fonts, styles, sizes, and selectors.
+
+use std.spec.*
+use std.common.encoding.sfnt.{OtFont, parse_offset_table}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt_glyf.{
+    SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX,
+    parse_sfnt_glyf_outline, sfnt_lcd_glyph_outline, sfnt_font_cache_key_size_26_6
+}
+use std.common.encoding.sfnt_af_latin.{
+    AF_STYLE_LATN, AF_STYLE_CYRL, AF_STYLE_GREK, AF_STYLE_DEVA, AF_STYLE_NONE,
+    af_style_is_nonbase, af_style_standard_chars, af_style_blue_codepoints,
+    af_style_face_metrics, af_latin_scaled_metrics,
+    af_style_prepare_glyph, af_style_hint_prepared, af_style_hint_points,
+    af_latin_hint_points
+}
+use std.nogc_sync_mut.sffi.io.{file_exists, file_read_bytes}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val DEJA: text = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+val DEVA: text = "assets/fonts/google-fonts/ofl/notosansdevanagari/NotoSansDevanagari[wdth,wght].ttf"
+
+fn _build_face(blob: [u8], upem: i64, style: i64) -> (OtFont, [i64]):
+    val font = parse_offset_table(blob).unwrap()
+    var std_pts: [i64] = []
+    for cp in af_style_standard_chars(style):
+        if std_pts.len() == 0:
+            val gid = sfnt_cmap_glyph_id(font, cp as u32)
+            if gid > 0:
+                if val Some(ol) = parse_sfnt_glyf_outline(font, gid):
+                    std_pts = ol.sgo_points
+    var blue_pts: [[i64]] = []
+    for cp in af_style_blue_codepoints(style):
+        var pts: [i64] = []
+        val gid = sfnt_cmap_glyph_id(font, cp as u32)
+        if gid > 0:
+            if val Some(ol) = parse_sfnt_glyf_outline(font, gid):
+                pts = ol.sgo_points
+        blue_pts.push(pts)
+    (font, af_style_face_metrics(style, upem, std_pts, blue_pts))
+
+fn _commands_equal(a: [SfntGlyfCommand], b: [SfntGlyfCommand]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len():
+        val ca = a[i]
+        val cb = b[i]
+        if ca.verb != cb.verb or ca.x1 != cb.x1 or ca.y1 != cb.y1 or ca.x2 != cb.x2 or ca.y2 != cb.y2:
+            return false
+        i = i + 1
+    true
+
+describe "SFNT af_latin perf optimization equivalence":
+    it "handles empty point arrays cleanly":
+        val none_face = af_style_face_metrics(AF_STYLE_NONE, 2048, [], [])
+        val sc = af_latin_scaled_metrics(none_face, 16 * 64)
+        expect(af_style_hint_points(AF_STYLE_NONE, [], none_face, sc, true)).to_equal([])
+        expect(af_latin_hint_points([], none_face, sc, true)).to_equal([])
+        val prep = af_style_prepare_glyph([], none_face)
+        expect(af_style_hint_prepared(AF_STYLE_NONE, prep, none_face, sc, true)).to_equal([])
+
+    it "matches af_style_hint_points bit-for-bit across prepared multi-size Latin, Cyrillic, and Greek glyphs":
+        if not file_exists(SANS):
+            return
+        val blob = file_read_bytes(SANS)
+        val styles: [i64] = [AF_STYLE_LATN, AF_STYLE_CYRL, AF_STYLE_GREK, AF_STYLE_NONE]
+        val sample_cps: [[i64]] = [
+            [65, 69, 71, 79, 97, 101, 103, 109, 111, 115, 121, 0x00C7, 0x00E7, 0x00B8],
+            [0x0410, 0x0411, 0x041E, 0x0430, 0x0435, 0x043E],
+            [0x0391, 0x0394, 0x03A9, 0x03B1, 0x03B2, 0x03C9],
+            [65, 97, 111]
+        ]
+        val sizes64: [i64] = [12 * 64, 16 * 64, sfnt_font_cache_key_size_26_6(18720), 24 * 64, 64 * 64]
+        var si: i64 = 0
+        var mismatches: i64 = 0
+        var checked: i64 = 0
+        while si < styles.len():
+            val style = styles[si]
+            val pair = _build_face(blob, 2048, style)
+            val font = pair.0
+            val face = pair.1
+            for cp in sample_cps[si]:
+                val gid = sfnt_cmap_glyph_id(font, cp as u32)
+                if gid > 0:
+                    if val Some(ol) = parse_sfnt_glyf_outline(font, gid):
+                        val prep = af_style_prepare_glyph(ol.sgo_points, face)
+                        val base = not af_style_is_nonbase(style, cp)
+                        for sz64 in sizes64:
+                            val sc = af_latin_scaled_metrics(face, sz64)
+                            val direct = af_style_hint_points(style, ol.sgo_points, face, sc, base)
+                            val prepped = af_style_hint_prepared(style, prep, face, sc, base)
+                            checked = checked + 1
+                            if direct != prepped:
+                                mismatches = mismatches + 1
+            si = si + 1
+        expect(checked).to_be_greater_than(100)
+        expect(mismatches).to_equal(0)
+
+    it "matches af_style_hint_points bit-for-bit on Devanagari top-to-bottom hinting":
+        val blob = file_read_bytes(DEVA)
+        val pair = _build_face(blob, 1000, AF_STYLE_DEVA)
+        val font = pair.0
+        val face = pair.1
+        var mismatches: i64 = 0
+        var checked: i64 = 0
+        for cp in [0x0915, 0x092E, 0x0935, 0x0941]:
+            val gid = sfnt_cmap_glyph_id(font, cp as u32)
+            if gid > 0:
+                if val Some(ol) = parse_sfnt_glyf_outline(font, gid):
+                    val prep = af_style_prepare_glyph(ol.sgo_points, face)
+                    val base = not af_style_is_nonbase(AF_STYLE_DEVA, cp)
+                    for sz in [12, 16, 24, 64]:
+                        val sc = af_latin_scaled_metrics(face, sz * 64)
+                        val direct = af_style_hint_points(AF_STYLE_DEVA, ol.sgo_points, face, sc, base)
+                        val prepped = af_style_hint_prepared(AF_STYLE_DEVA, prep, face, sc, base)
+                        checked = checked + 1
+                        if direct != prepped:
+                            mismatches = mismatches + 1
+        expect(checked).to_equal(16)
+        expect(mismatches).to_equal(0)
+
+    it "serves identical sfnt_lcd_glyph_outline across codepoint/index selectors, cache hits, and font switches":
+        if not file_exists(SANS):
+            return
+        val sans_blob = file_read_bytes(SANS)
+        val deva_blob = file_read_bytes(DEVA)
+        val sans_font = parse_offset_table(sans_blob).unwrap()
+        val cps: [i64] = [65, 97, 103, 111, 0x00E7, 0x00B8]
+        for sz in [12, 16, 24]:
+            for cp in cps:
+                val gid = sfnt_cmap_glyph_id(sans_font, cp as u32) as i64
+                val o_cp = sfnt_lcd_glyph_outline(sans_blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, sz, 0).unwrap()
+                val o_gid = sfnt_lcd_glyph_outline(sans_blob, SFNT_GLYPH_SELECTOR_INDEX, gid, sz, 0).unwrap()
+                val o_hit = sfnt_lcd_glyph_outline(sans_blob, SFNT_GLYPH_SELECTOR_INDEX, gid, sz, 0).unwrap()
+                expect(o_cp.slo_height).to_equal(o_gid.slo_height)
+                expect(o_cp.slo_bearing_y).to_equal(o_gid.slo_bearing_y)
+                expect(o_cp.slo_advance).to_equal(o_gid.slo_advance)
+                expect(o_cp.slo_raster_top).to_equal(o_gid.slo_raster_top)
+                expect(_commands_equal(o_cp.slo_commands, o_gid.slo_commands)).to_equal(true)
+                expect(_commands_equal(o_gid.slo_commands, o_hit.slo_commands)).to_equal(true)
+        # Switch font to Devanagari and back to Liberation Sans
+        val o_deva = sfnt_lcd_glyph_outline(deva_blob, SFNT_GLYPH_SELECTOR_CODEPOINT, 0x0915, 16, 0).unwrap()
+        expect(o_deva.slo_height).to_be_greater_than(0)
+        val o_sans_after = sfnt_lcd_glyph_outline(sans_blob, SFNT_GLYPH_SELECTOR_CODEPOINT, 103, 16, 0).unwrap()
+        val o_sans_gid = sfnt_lcd_glyph_outline(sans_blob, SFNT_GLYPH_SELECTOR_INDEX, sfnt_cmap_glyph_id(sans_font, 103u32) as i64, 16, 0).unwrap()
+        expect(o_sans_after.slo_height).to_equal(o_sans_gid.slo_height)
+        expect(_commands_equal(o_sans_after.slo_commands, o_sans_gid.slo_commands)).to_equal(true)
+        if file_exists(DEJA):
+            val deja_blob = file_read_bytes(DEJA)
+            val o_deja = sfnt_lcd_glyph_outline(deja_blob, SFNT_GLYPH_SELECTOR_CODEPOINT, 103, 16, 0).unwrap()
+            expect(o_deja.slo_height).to_be_greater_than(0)

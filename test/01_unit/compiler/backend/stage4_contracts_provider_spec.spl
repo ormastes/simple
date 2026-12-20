@@ -1,0 +1,151 @@
+use compiler.backend.stage4_symbol_closure.{
+    stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format,
+    stage4_validate_contracts_provider_symbol_contract, stage4_resolve_requested_archive_owners,
+    stage4_validate_dynload_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract,
+    stage4_validate_fork_provider_symbol_contract
+}
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn stage4_interp_text(src: text, filename: text, module_name: text) -> text:
+    val module = parse_full_frontend(src, filename, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(filename)
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "string:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "Stage4 contract provider":
+    it "names and validates the exact cross-platform contract ABI":
+        expect(stage4_contracts_provider_archive_file("linux", false).unwrap()).to_equal("libsimple_stage4_contracts.a")
+        expect(stage4_contracts_provider_archive_file("macos", false).unwrap()).to_equal("libsimple_stage4_contracts.a")
+        expect(stage4_contracts_provider_archive_file("windows", true).unwrap()).to_equal("simple_stage4_contracts.lib")
+        expect(stage4_contracts_provider_archive_file("windows", false).unwrap()).to_equal("libsimple_stage4_contracts.a")
+        expect(stage4_contracts_provider_archive_file("linux", true).is_err()).to_be(true)
+        expect(stage4_contracts_provider_object_format("linux", false).unwrap()).to_equal("elf")
+        expect(stage4_contracts_provider_object_format("macos", false).unwrap()).to_equal("macho")
+        expect(stage4_contracts_provider_object_format("windows", false).unwrap()).to_equal("coff-mingw")
+        expect(stage4_contracts_provider_object_format("windows", true).unwrap()).to_equal("coff-msvc")
+
+        val elf = "0001 T simple_contract_check\n0002 T simple_contract_check_msg\n         U rt_terminal_disable_raw_mode\n         U rt_terminal_signal_scope_emergency_restore\n"
+        val macho = elf.replace(" T simple_", " T _simple_").replace(" U rt_", " U _rt_")
+        expect(stage4_validate_contracts_provider_symbol_contract(elf, "elf").is_ok()).to_be(true)
+        expect(stage4_validate_contracts_provider_symbol_contract(macho, "macho").is_ok()).to_be(true)
+        expect(stage4_validate_contracts_provider_symbol_contract(elf, "coff-msvc").is_ok()).to_be(true)
+        expect(stage4_validate_contracts_provider_symbol_contract(elf.replace("0002 T simple_contract_check_msg\n", ""), "elf").is_err()).to_be(true)
+        expect(stage4_validate_contracts_provider_symbol_contract(elf + "0003 T simple_contract_check\n", "elf").is_err()).to_be(true)
+        expect(stage4_validate_contracts_provider_symbol_contract(elf + "0003 T rt_unrelated\n", "elf").is_err()).to_be(true)
+        expect(stage4_validate_contracts_provider_symbol_contract(elf, "wasm").is_err()).to_be(true)
+
+    it "selects the dedicated owner and its runtime-native dependencies":
+        val (selected, owners) = stage4_resolve_requested_archive_owners(
+            ["simple_contract_check"],
+            ["runtime_native", "runtime_contracts"],
+            [
+                "0001 T rt_terminal_disable_raw_mode\n0002 T rt_terminal_signal_scope_emergency_restore\n",
+                "0001 T simple_contract_check\n0002 T simple_contract_check_msg\n         U rt_terminal_disable_raw_mode\n         U rt_terminal_signal_scope_emergency_restore\n"
+            ],
+            false
+        ).unwrap()
+        expect(selected).to_equal([0, 1])
+        expect(owners.join("\n")).to_contain("simple_contract_check=runtime_contracts")
+        expect(owners.join("\n")).to_contain("rt_terminal_disable_raw_mode=runtime_native")
+        expect(owners.join("\n")).to_contain("rt_terminal_signal_scope_emergency_restore=runtime_native")
+
+    it "builds inventories projects and cleans the sole contract object":
+        # llvm_native_link.spl is a facade since b81cd5afd72: builders live in
+        # llvm_native_link_stage4_archives.spl, the strict lane in the orchestrator.
+        val source = rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_stage4_archives.spl") ?? ""
+        val orchestrator = rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl") ?? ""
+        val build_start: i64 = source.find("fn llvm_stage4_build_contracts_provider_archive(")
+        val build_end: i64 = source.find("fn llvm_stage4_build_process_provider_archive(")
+        val build_source = if build_start >= 0 and build_end > build_start: source.substring(build_start, build_end) else: ""
+        expect(build_source).to_contain("llvm_stage4_build_single_object_provider_archive(runtime_objects, \"runtime_contracts\"")
+        expect(build_source).to_contain("llvm_stage4_candidate_archive_inventory([\"runtime_contracts\"], [archive_path])")
+        expect(build_source).to_contain("stage4_validate_contracts_provider_symbol_contract(scans[0], object_format)")
+
+        val strict_start: i64 = orchestrator.find("var stage4_requested_symbols: [text] = []")
+        val strict_source = if strict_start >= 0: orchestrator.substring(strict_start) else: ""
+        val build_pos = strict_source.find("llvm_stage4_build_contracts_provider_archive(runtime_objects")
+        val labels_pos = strict_source.find("\"runtime_native\", \"runtime_contracts\", \"runtime_legacy_compat\"")
+        val owner_pos = strict_source.find("stage4_resolve_requested_archive_owners(")
+        val projection_pos = strict_source.find("llvm_stage4_project_selected_archives(candidate_labels, candidate_paths")
+        expect(build_pos).to_be_greater_than(-1)
+        expect(labels_pos).to_be_greater_than(build_pos)
+        expect(owner_pos).to_be_greater_than(labels_pos)
+        expect(projection_pos).to_be_greater_than(owner_pos)
+        # Cleanup is the shared candidate_paths sweep (llvm_stage4_cleanup_candidate_inputs).
+        expect(strict_source).to_contain("var candidate_paths = [compiler_backfill_capsule, runtime_native_archive, contracts_provider_archive,")
+        expect(strict_source).to_contain("llvm_stage4_cleanup_candidate_inputs(candidate_paths")
+
+    it "validates Stage4 dynload memtrack fork and Core-C supplement contracts":
+        val dynload_full = "0001 T spl_dlopen\n0002 T spl_dlopen_checked\n0003 T spl_dlsym\n0004 T spl_dlsym_checked\n0005 T spl_dlsym_process_checked\n0006 T spl_dlclose\n0007 T spl_dynlib_snapshot_linux\n0008 T rt_gpu_provider_loaded\n0009 T rt_vk_available\n                 U rt_interp_cstr\n                 U rt_string_data\n                 U dlopen\n                 U dlsym\n                 U dlclose\n"
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_full, "elf").is_ok()).to_be(true)
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_full + "0010 T spl_hidden\n", "elf").is_err()).to_be(true)
+        val dynload_exact = dynload_full + "0011 T spl_dynlib_admit_exact_v1\n0012 T spl_dynlib_admit_exact_checked_v1\n                 U rt_array_new\n                 U rt_string_new\n                 U rt_tuple_new\n                 U rt_tuple_set\n                 U rt_value_nil\n"
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_exact, "elf").is_ok()).to_be(true)
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_exact, "macho").is_ok()).to_be(true)
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_full + "                 U rt_forbidden_dep\n", "elf").is_err()).to_be(true)
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_full + "                 w rt_weak_dep\n", "elf").is_err()).to_be(true)
+
+        val memtrack_ok = "0000 B g_memtrack_enabled\n0010 T spl_memtrack_enable\n0020 T spl_memtrack_disable\n0030 T spl_memtrack_is_enabled\n0040 T spl_memtrack_record\n0050 T spl_memtrack_unrecord\n0060 T spl_memtrack_snapshot\n0070 T spl_memtrack_dump_since\n0080 T spl_memtrack_live_count\n0090 T spl_memtrack_live_bytes\n00a0 T spl_memtrack_reset\n00b0 T spl_memtrack_count_since\n00c0 T spl_memtrack_bytes_since\n00d0 T spl_memtrack_set_listener\n00e0 T spl_memtrack_clear_listener\n00f0 T rt_heap_live_bytes\n00f8 T rt_heap_peak_bytes\n"
+        expect(stage4_validate_memtrack_provider_symbol_contract(memtrack_ok, "elf").is_ok()).to_be(true)
+        expect(stage4_validate_memtrack_provider_symbol_contract(memtrack_ok + "0100 T rt_extra_mem\n", "elf").is_err()).to_be(true)
+
+        val fork_ok = "0000 T rt_fork_child_setup\n0010 T rt_fork_parent_wait\n0020 T rt_fork_parent_wait_bounded\n0030 T rt_fork_parent_timed_out\n0040 T rt_fork_parent_signaled\n0050 T rt_fork_parent_stdout\n0060 T rt_fork_parent_stderr\n0070 T rt_fork_child_exit\n0080 T simple_fork_capture_pipe_v1\n                 U g_memtrack_enabled\n                 U spl_memtrack_record\n                 U spl_memtrack_unrecord\n"
+        expect(stage4_validate_fork_provider_symbol_contract(fork_ok, "elf").is_ok()).to_be(true)
+        expect(stage4_validate_fork_provider_symbol_contract(fork_ok + "0090 T rt_fork_extra\n", "elf").is_err()).to_be(true)
+        # runtime_fork.c calls rt_child_set_pdeathsig (defined by the process provider).
+        expect(stage4_validate_fork_provider_symbol_contract(fork_ok + "                 U rt_child_set_pdeathsig\n", "elf").is_ok()).to_be(true)
+
+        val archives = rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_stage4_archives.spl") ?? ""
+        val orchestrator = rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl") ?? ""
+        expect(archives).to_contain("fn llvm_stage4_build_core_c_supplement_archive(")
+        expect(orchestrator).to_contain("candidate_labels.push(\"runtime_core_c_supplement\")")
+        expect(orchestrator).to_contain("candidate_paths.push(core_c_supplement_archive)")
+
+    it "rejects missing-key dict coalescing and counts provider symbols under the pure-Simple interpreter":
+        # @req REQ-SSPEC-COMPILER
+        step("Calibrate that unguarded dict-miss coalescing fails in the pure-Simple interpreter")
+        val unguarded = "fn main() -> i64:\n" +
+            "    var counts: Dict<text, i64> = {{}}\n" +
+            "    counts[\"simple_contract_check\"] = (counts[\"simple_contract_check\"] ?? 0) + 1\n" +
+            "    counts[\"simple_contract_check\"]\n"
+        val calibrated = stage4_interp_text(unguarded, "stage4_calib.spl", "stage4_calib")
+        expect(calibrated).to_equal("error:dict key not found: simple_contract_check")
+
+        step("Load the Stage4 symbol-closure counter helpers")
+        val source = rt_file_read_text("src/compiler/70.backend/backend/stage4_symbol_closure.spl") ?? ""
+        val start = source.find("fn stage4_count_bump(")
+        val finish = source.find("fn stage4_is_runtime_abi_symbol(")
+        expect(start).to_be_greater_than(-1)
+        expect(finish).to_be_greater_than(start)
+
+        step("Execute the production counter helpers inside the pure-Simple HIR interpreter")
+        val driver = "fn main() -> text:\n" +
+            "    var counts: Dict<text, i64> = {{}}\n" +
+            "    counts = stage4_count_bump(counts, \"simple_contract_check\")\n" +
+            "    counts = stage4_count_bump(counts, \"simple_contract_check\")\n" +
+            "    val present = stage4_count_get(counts, \"simple_contract_check\")\n" +
+            "    val absent = stage4_count_get(counts, \"simple_contract_check_msg\")\n" +
+            "    \"{{present}}|{{absent}}\"\n"
+        # @capture: interpreter result for first insert, repeat insert, and absent-key read
+        val interpreted = stage4_interp_text(
+            source.substring(start, finish) + driver,
+            "stage4_symbol_closure.spl",
+            "compiler.backend.stage4_symbol_closure"
+        )
+        step("Verify first insert, repeat insert, and absent-key reads avoid dict-miss errors")
+        expect(interpreted).to_equal("string:2|0")

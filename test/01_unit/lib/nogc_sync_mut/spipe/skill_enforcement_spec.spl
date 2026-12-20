@@ -1,0 +1,111 @@
+# Purpose: verify SPipe skill enforcement broker, child binding, obligation validation, and diagnostics.
+# @req REQ-SUE-003 REQ-SUE-005 REQ-SUE-006 REQ-SUE-007 REQ-SUE-012
+
+use std.spec.*
+use std.nogc_sync_mut.spipe.file_role_registry.{FileRoleRegistry, FileRoleRule, spipe_default_file_role_registry}
+use std.nogc_sync_mut.spipe.hook_event.{spipe_hook_normalize_v2}
+use std.nogc_sync_mut.spipe.skill_enforcement.{
+    ChildAssignmentV2, DiagnosticAccessGrant, SkillOperationReceiptV2,
+    spipe_bind_child_assignment, spipe_acknowledge_child_bind,
+    spipe_evaluate_file_access, spipe_evaluate_diagnostic_grant,
+    spipe_validate_obligation, spipe_doctor_skills, spipe_status_skills_tree
+}
+
+describe "spipe skill_enforcement":
+    it "denies raw windowed and short reads of protected DBs in managed mode":
+        val reg = spipe_default_file_role_registry()
+        var assign = spipe_bind_child_assignment("a1", "run-1", "main", "child-codex", 1, 2, "TestDB", "verify", reg.policy_digest, ["testdb-readonly-query"], ["spipe_file_inspect"], true)
+        assign = spipe_acknowledge_child_bind(assign, "child-codex")
+        val ev = spipe_hook_normalize_v2("codex", "PreToolUse", "Read", "run-1", "main", "child-codex", 1, 2, 1, ".", "simple", "doc/08_tracking/test/test_db.sdn", true, 0, 3, "", "verify", "TestDB")
+        val dec = spipe_evaluate_file_access(reg, ev, Some(assign), "managed", "runs |id|\n")
+        expect(dec.decision).to_equal("deny")
+        expect(dec.access_mode).to_equal("managed")
+        expect(dec.replacement_command).to_contain("bin/simple test query")
+
+    it "rejects unbound children accessing protected stores":
+        val reg = spipe_default_file_role_registry()
+        val ev = spipe_hook_normalize_v2("claude", "PreToolUse", "Read", "run-1", "main", "unbound-child", 1, 1, 1, ".", "simple", "doc/08_tracking/bug/bug_db.sdn", false, 0, 0, "", "verify", "BugDB")
+        val dec = spipe_evaluate_file_access(reg, ev, None, "managed", "")
+        expect(dec.decision).to_equal("deny")
+        expect(dec.reason).to_contain("unbound_child")
+
+    it "distinguishes empty_completed existence checks from non-empty row checks and rejects planned_only/manual":
+        val empty_rcp = SkillOperationReceiptV2(
+            receipt_id: "r1", invocation_id: "i1", idempotency_key: "k1",
+            run_id: "run-1", parent_id: "main", child_id: "c1", generation: 1, attempt: 1,
+            skill: "testdb-readonly-query", operation: "query_case_attempts",
+            file_path: "doc/08_tracking/test/test_db.sdn", snapshot: "snap-1",
+            status: "empty_completed", returned_count: 0, evidence_source: "trusted_reader",
+            original_exit_code: 1
+        )
+        val (ok_exists, _) = spipe_validate_obligation(empty_rcp, "c1", 1, "query_case_attempts", false)
+        expect(ok_exists).to_equal(true)
+        val (ok_row, why_row) = spipe_validate_obligation(empty_rcp, "c1", 1, "query_case_attempts", true)
+        expect(ok_row).to_equal(false)
+        expect(why_row).to_contain("empty")
+
+        val planned_rcp = SkillOperationReceiptV2(
+            receipt_id: "r2", invocation_id: "i2", idempotency_key: "k2",
+            run_id: "run-1", parent_id: "main", child_id: "c1", generation: 1, attempt: 1,
+            skill: "sdn-readonly-query", operation: "rows",
+            file_path: "config/check/sdn_seal_policy.sdn", snapshot: "snap-1",
+            status: "planned_only", returned_count: 0, evidence_source: "trusted_reader",
+            original_exit_code: 0
+        )
+        val (ok_plan, why_plan) = spipe_validate_obligation(planned_rcp, "c1", 1, "rows", false)
+        expect(ok_plan).to_equal(false)
+        expect(why_plan).to_contain("planned_only")
+
+        val manual_rcp = SkillOperationReceiptV2(
+            receipt_id: "r3", invocation_id: "i3", idempotency_key: "k3",
+            run_id: "run-1", parent_id: "main", child_id: "c1", generation: 1, attempt: 1,
+            skill: "testdb-readonly-query", operation: "query_case_attempts",
+            file_path: "doc/08_tracking/test/test_db.sdn", snapshot: "snap-1",
+            status: "completed", returned_count: 3, evidence_source: "manual_claim",
+            original_exit_code: 0
+        )
+        val (ok_manual, why_manual) = spipe_validate_obligation(manual_rcp, "c1", 1, "query_case_attempts", true)
+        expect(ok_manual).to_equal(false)
+        expect(why_manual).to_contain("untrusted_evidence_source")
+
+        val (ok_parent, why_parent) = spipe_validate_obligation(empty_rcp, "main", 1, "query_case_attempts", false)
+        expect(ok_parent).to_equal(false)
+        expect(why_parent).to_contain("agent_generation_mismatch")
+
+    it "keeps diagnostic raw grants non-satisfying for semantic obligations":
+        val grant = DiagnosticAccessGrant(grant_id: "g1", path: "bad.sdn", snapshot: "snap-9", start_line: 1, end_line: 20, reason: "corrupt byte inspection", issued_at_ms: 100, expires_at_ms: 500)
+        val diag_rcp = spipe_evaluate_diagnostic_grant(grant, "bad.sdn", "snap-9", 200, "run-1", "c1", 1, 1)
+        expect(diag_rcp.status).to_equal("diagnostic_access")
+        val (ok_diag, _) = spipe_validate_obligation(diag_rcp, "c1", 1, "", false)
+        expect(ok_diag).to_equal(false)
+
+    it "runs doctor qualification and status tree summary with unknowns in denominator":
+        val doc_claude = spipe_doctor_skills("claude", true)
+        expect(doc_claude.deny_exercised_ok).to_equal(true)
+        expect(doc_claude.reader_result_ok).to_equal(true)
+        val doc_agy = spipe_doctor_skills("agy", true)
+        expect(doc_agy.provider).to_equal("antigravity")
+        expect(doc_agy.mode).to_equal("observe_only")
+        expect(doc_agy.child_identity_ok).to_equal(false)
+
+        val r_ok = SkillOperationReceiptV2(
+            receipt_id: "s1", invocation_id: "i1", idempotency_key: "k1",
+            run_id: "run-1", parent_id: "main", child_id: "codex-c1", generation: 1, attempt: 2,
+            skill: "testdb-readonly-query", operation: "query_case_attempts",
+            file_path: "doc/08_tracking/test/test_db.sdn", snapshot: "snap-18",
+            status: "completed", returned_count: 3, evidence_source: "trusted_reader",
+            original_exit_code: 0
+        )
+        val r_blk = SkillOperationReceiptV2(
+            receipt_id: "s2", invocation_id: "i2", idempotency_key: "k2",
+            run_id: "run-1", parent_id: "main", child_id: "kimi-c2", generation: 1, attempt: 1,
+            skill: "script-navigation", operation: "references",
+            file_path: "scripts/a.shs", snapshot: "snap-2",
+            status: "blocked", returned_count: 0, evidence_source: "diagnostic_hook",
+            original_exit_code: 1
+        )
+        val tree = spipe_status_skills_tree("run-1", [r_ok, r_blk], 4, true)
+        expect(tree).to_contain("verified=1")
+        expect(tree).to_contain("blocked=1")
+        expect(tree).to_contain("unknown=2")
+        expect(tree).to_contain("coverage=1/4")

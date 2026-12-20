@@ -1,0 +1,244 @@
+# Cross-Engine Semantic Parity Runner & Receipt (REQ-PROD-004, NFR-PROD-001)
+#
+# Executes a frozen language-contract probe against an explicitly requested
+# Simple execution engine with fallback disabled, compares stdout line-by-line
+# against an independently authored expected-output fixture, and formats a
+# structured SDN receipt (`simple-engine-parity-receipt/1`).
+#
+# Fail-closed invariants:
+#   - Missing runner binary, probe, or expected file -> `outcome: blocked`
+#   - Unsupported engine name -> `outcome: blocked` (never falls back)
+#   - Non-zero runner exit or detected fallback -> `outcome: blocked`
+#   - Line-level output mismatch -> `outcome: diverged` with `first_diff_line`
+#   - Exact line-by-line match -> `outcome: passed`
+
+use app.io.mod.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+pub val ENGINE_PARITY_RECEIPT_SCHEMA_V1: text = "simple-engine-parity-receipt/1"
+
+pub struct EngineParityReceiptV1:
+    schema: text
+    engine: text
+    fallback_disabled: bool
+    runner_path: text
+    fixture_path: text
+    expected_lines: [text]
+    actual_lines: [text]
+    outcome: text
+    first_diff_line: text
+
+fn _split_normalized_lines(raw: text) -> [text]:
+    if raw == "":
+        return []
+    val normalized = raw.replace("\r\n", "\n")
+    val parts = normalized.split("\n")
+    var lines: [text] = []
+    var limit = parts.len()
+    if limit > 0 and parts[limit - 1] == "":
+        limit = limit - 1
+    var i: i64 = 0
+    while i < limit:
+        lines.push(parts[i])
+        i = i + 1
+    lines
+
+fn _blocked_receipt(
+    engine: text,
+    runner_bin: text,
+    probe_path: text,
+    expected_lines: [text],
+    actual_lines: [text],
+    reason: text
+) -> EngineParityReceiptV1:
+    EngineParityReceiptV1(
+        schema: ENGINE_PARITY_RECEIPT_SCHEMA_V1,
+        engine: engine,
+        fallback_disabled: true,
+        runner_path: runner_bin,
+        fixture_path: probe_path,
+        expected_lines: expected_lines,
+        actual_lines: actual_lines,
+        outcome: "blocked",
+        first_diff_line: "blocked: " + reason
+    )
+
+fn _is_supported_engine(engine: text) -> bool:
+    engine == "interpreter" or engine == "interpret" or engine == "jit"
+
+fn _resolve_simple_lib() -> text:
+    val configured = env_get("SIMPLE_LIB") ?? ""
+    if configured.trim() != "":
+        return configured
+    "src"
+
+fn _first_diff(expected_lines: [text], actual_lines: [text]) -> text:
+    var shared = expected_lines.len()
+    if actual_lines.len() < shared:
+        shared = actual_lines.len()
+    var i: i64 = 0
+    while i < shared:
+        if expected_lines[i] != actual_lines[i]:
+            return "line " + str(i + 1) + ": expected '" + expected_lines[i] + "' actual '" + actual_lines[i] + "'"
+        i = i + 1
+    if actual_lines.len() < expected_lines.len():
+        return "line " + str(shared + 1) + ": expected '" + expected_lines[shared] + "' actual '<EOF>'"
+    if actual_lines.len() > expected_lines.len():
+        return "line " + str(shared + 1) + ": expected '<EOF>' actual '" + actual_lines[shared] + "'"
+    ""
+
+pub fn run_language_contract_probe_v1(
+    runner_bin: text,
+    engine: text,
+    probe_path: text,
+    expected_path: text
+) -> EngineParityReceiptV1:
+    if not _is_supported_engine(engine):
+        return _blocked_receipt(
+            engine,
+            runner_bin,
+            probe_path,
+            [],
+            [],
+            "unsupported engine '" + engine + "'"
+        )
+
+    if runner_bin.trim() == "" or not file_exists(runner_bin):
+        return _blocked_receipt(
+            engine,
+            runner_bin,
+            probe_path,
+            [],
+            [],
+            "runner binary missing: " + runner_bin
+        )
+
+    if probe_path.trim() == "" or not file_exists(probe_path):
+        return _blocked_receipt(
+            engine,
+            runner_bin,
+            probe_path,
+            [],
+            [],
+            "probe fixture missing: " + probe_path
+        )
+
+    if expected_path.trim() == "" or not file_exists(expected_path):
+        return _blocked_receipt(
+            engine,
+            runner_bin,
+            probe_path,
+            [],
+            [],
+            "expected fixture missing: " + expected_path
+        )
+
+    val expected_text = file_read(expected_path)
+    val expected_lines = _split_normalized_lines(expected_text)
+    if expected_lines.len() == 0:
+        return _blocked_receipt(
+            engine,
+            runner_bin,
+            probe_path,
+            [],
+            [],
+            "expected fixture is empty: " + expected_path
+        )
+
+    val lib_dir = _resolve_simple_lib()
+    var env_args: [text] = [
+        "-u", "SIMPLE_EXECUTION_MODE",
+        "-u", "SIMPLE_JIT_STRICT",
+        "-u", "SIMPLE_JIT_STRICT_ALL",
+        "-u", "SIMPLE_NO_FALLBACK",
+        "SIMPLE_LIB=" + lib_dir,
+        "SIMPLE_NO_FALLBACK=1"
+    ]
+    if engine == "interpreter" or engine == "interpret":
+        env_args.push("SIMPLE_EXECUTION_MODE=interpret")
+    else:
+        env_args.push("SIMPLE_EXECUTION_MODE=jit")
+        env_args.push("SIMPLE_JIT_STRICT=1")
+        env_args.push("SIMPLE_JIT_STRICT_ALL=1")
+        env_args.push("SIMPLE_EXECUTION_MODE_RECEIPT=1")
+    env_args.push(runner_bin)
+    env_args.push("run")
+    env_args.push(probe_path)
+
+    val (stdout, stderr, exit_code) = process_run("env", env_args)
+    val actual_lines = _split_normalized_lines(stdout)
+
+    if exit_code != 0:
+        return _blocked_receipt(
+            engine,
+            runner_bin,
+            probe_path,
+            expected_lines,
+            actual_lines,
+            "runner exited with code " + str(exit_code)
+        )
+
+    if stderr.contains("fallback=true"):
+        return _blocked_receipt(
+            engine,
+            runner_bin,
+            probe_path,
+            expected_lines,
+            actual_lines,
+            "silent fallback detected in runner stderr"
+        )
+
+    val diff_line = _first_diff(expected_lines, actual_lines)
+    if diff_line != "":
+        return EngineParityReceiptV1(
+            schema: ENGINE_PARITY_RECEIPT_SCHEMA_V1,
+            engine: engine,
+            fallback_disabled: true,
+            runner_path: runner_bin,
+            fixture_path: probe_path,
+            expected_lines: expected_lines,
+            actual_lines: actual_lines,
+            outcome: "diverged",
+            first_diff_line: diff_line
+        )
+
+    EngineParityReceiptV1(
+        schema: ENGINE_PARITY_RECEIPT_SCHEMA_V1,
+        engine: engine,
+        fallback_disabled: true,
+        runner_path: runner_bin,
+        fixture_path: probe_path,
+        expected_lines: expected_lines,
+        actual_lines: actual_lines,
+        outcome: "passed",
+        first_diff_line: ""
+    )
+
+fn _sdn_quote(value: text) -> text:
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", " ")
+    "\"" + out + "\""
+
+fn _sdn_token_or_quote(value: text) -> text:
+    if value == "" or value.contains(" ") or value.contains(":") or value.contains("\""):
+        return _sdn_quote(value)
+    value
+
+pub fn format_engine_parity_receipt_sdn(r: EngineParityReceiptV1) -> text:
+    val fb = if r.fallback_disabled: "true" else: "false"
+    var lines: [text] = [
+        "# Simple 1.0 cross-engine semantic parity receipt (SDN)",
+        "receipt:",
+        "  schema: " + _sdn_token_or_quote(r.schema),
+        "  engine: " + _sdn_token_or_quote(r.engine),
+        "  fallback_disabled: " + fb,
+        "  runner_path: " + _sdn_quote(r.runner_path),
+        "  fixture_path: " + _sdn_quote(r.fixture_path),
+        "  expected_lines_count: " + str(r.expected_lines.len()),
+        "  actual_lines_count: " + str(r.actual_lines.len()),
+        "  outcome: " + _sdn_token_or_quote(r.outcome),
+        "  first_diff_line: " + _sdn_quote(r.first_diff_line)
+    ]
+    lines.join("\n") + "\n"

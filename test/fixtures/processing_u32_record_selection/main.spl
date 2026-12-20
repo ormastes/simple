@@ -1,0 +1,111 @@
+"""Check typed Distinct, Sort and TopK on the explicitly selected configured Ready owner."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_distinct_u32_ir.{ProcessingDbDistinctU32Ir}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, processing_open_configured_sosix}
+use std.gc_async_mut.processing.dataframe_u32_selection.{
+    ProcessingU32SelectionQuery, ProcessingU32SelectedRecords, processing_submit_u32_distinct_by_ready,
+    processing_submit_u32_record_selection_ready, processing_submit_u32_sort_by_ready,
+    processing_submit_u32_top_k_by_ready
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+struct Reading:
+    key: u32?
+    label: text
+
+fn key_of(row: Reading) -> u32?:
+    row.key
+
+fn await_result(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32):
+    assert(ticket.operation.slot == 5u32 and ticket.operation.generation == generation)
+    for poll in 0..200000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(receipt.ticket, ticket))
+                return
+            case _: panic("expected completion from the issuing Ready scope")
+    panic("typed record result did not reach its terminal state")
+
+fn check_records(result: ProcessingU32SelectedRecords<Reading>, labels: [text],
+                 profile: ProcessingBackendProfile, readback: u64):
+    var actual: [text] = []
+    for row in result.rows:
+        actual.push(row.label)
+    assert(actual == labels)
+    assert(result.completion.completion.transferred == labels.len().to_u64() * 8u64)
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice:
+            assert(profile != ProcessingBackendProfile.CudaStrict and profile != ProcessingBackendProfile.VulkanStrict)
+            assert(result.origin == ProcessingBackendOrigin.Host and result.device_readback_bytes.unwrap() == 0u64)
+        case ProcessingDeviceEvidence.Cuda(identity):
+            assert(profile == ProcessingBackendProfile.CudaStrict and result.origin == ProcessingBackendOrigin.Cuda)
+            assert(identity > 0 and result.device_readback_bytes.unwrap() == readback)
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            assert(profile == ProcessingBackendProfile.VulkanStrict and result.origin == ProcessingBackendOrigin.Vulkan)
+            assert(identity.device_uuid != "" and identity.driver_uuid != "" and result.device_readback_bytes.unwrap() == readback)
+
+fn main() -> i32:
+    val profile = processing_selected_backend()
+    val expected = match profile:
+        case ProcessingBackendProfile.CpuReference: "--expect-cpu_reference"
+        case ProcessingBackendProfile.CudaHybrid: "--expect-cuda_hybrid"
+        case ProcessingBackendProfile.CudaStrict: "--expect-cuda_strict"
+        case ProcessingBackendProfile.VulkanHybrid: "--expect-vulkan_hybrid"
+        case ProcessingBackendProfile.VulkanStrict: "--expect-vulkan_strict"
+        case _: return 1
+    val args = get_args()
+    var selectors = 0
+    for arg in args:
+        if arg.starts_with("--expect-"): selectors = selectors + 1
+    if selectors != 1 or not args.contains(expected): return 1
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict or profile == ProcessingBackendProfile.VulkanHybrid
+    if vulkan and not vulkan_init(): return 2
+    val session = SosixCapabilityRef(slot: 26u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 5u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    val ready = scope.operations
+    var records = [Reading(key: Some(7u32), label: "first"),
+                   Reading(key: None, label: "missing"),
+                   Reading(key: Some(7u32), label: "duplicate"),
+                   Reading(key: Some(0xffffffffu32), label: "maximum")]
+    val keys = ProcessingDbJoinU32Column(values: [7u32, 0u32, 7u32, 0xffffffffu32],
+        present: [true, false, true, true])
+    val no_missing = ProcessingU32SelectionQuery.Distinct(
+        ProcessingDbDistinctU32Ir(keys: keys, include_missing: false, max_rows: 2))
+    val empty: [Reading] = []
+    assert(processing_submit_u32_record_selection_ready(ready, empty, no_missing).unwrap_err() ==
+        "processing-selection-record-column-length-mismatch")
+    assert(processing_submit_u32_distinct_by_ready(ready, records, key_of, true, 2).unwrap_err() ==
+        "db-distinct-output-limit")
+
+    var inclusive = processing_submit_u32_distinct_by_ready(ready, records, key_of, true, 3).unwrap()
+    records[0] = Reading(key: Some(7u32), label: "replaced")
+    await_result(ready, inclusive.ticket(), 1u32)
+    check_records(inclusive.take_records().unwrap(), ["first", "missing", "maximum"], profile, 68u64)
+    assert(inclusive.observe().is_err() and inclusive.take_records().is_err())
+
+    var exclusive = processing_submit_u32_record_selection_ready(ready, records, no_missing).unwrap()
+    await_result(ready, exclusive.ticket(), 2u32)
+    check_records(exclusive.take_records().unwrap(), ["replaced", "maximum"], profile, 48u64)
+
+    var ordering = processing_submit_u32_sort_by_ready(ready, records, key_of, false, true).unwrap()
+    await_result(ready, ordering.ticket(), 3u32)
+    check_records(ordering.take_records().unwrap(), ["replaced", "duplicate", "maximum", "missing"], profile, 16u64)
+
+    var limited = processing_submit_u32_top_k_by_ready(ready, records, key_of, 2, true, true).unwrap()
+    await_result(ready, limited.ticket(), 4u32)
+    check_records(limited.take_records().unwrap(), ["maximum", "replaced"], profile, 8u64)
+
+    assert(scope.revoke() and owner.shutdown())
+    if vulkan: vulkan_shutdown()
+    print "PASS typed optional U32 Distinct, Sort and TopK with the selected Ready provider"
+    0

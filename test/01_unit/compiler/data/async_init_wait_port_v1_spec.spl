@@ -1,0 +1,304 @@
+# @cover src/lib/nogc_async_mut/async/async_init_wait_port_v1.spl 80%
+# @cover src/compiler/00.common/data/async_init_registry_v1.spl 80%
+"""
+Unit specification for AsyncInitWaitPortV1 and additive AsyncInitRegistryV1
+numeric slot indexing + fiber/waker wakeup hooks.
+Verifies:
+- Zero-slot cost when no async producer is registered
+- Bit-packing of wait_state_u32 (state, HAS_WAITERS, attempt_gen29)
+- 100% oracle parity against phase_cell_*_v1 (publish, fail, cancel, retire)
+- Cycle detection strictly before parking or setting HAS_WAITERS
+- Terminal failure semantics and stale permit/epoch rejection
+- FiberSchedV1 and HostScheduler/Waker wakeup hooks on publish/fail
+"""
+use std.spec
+use compiler.common.data.node_lifecycle_contracts.*
+use compiler.common.data.async_init_registry_v1.*
+use std.nogc_async_mut.async.async_init_wait_port_v1.*
+use std.nogc_sync_mut.atomic.{PhaseCellWaitStatusV1, phase_cell_wait_status_code_v1, phase_cell_wait_u32_v1, phase_cell_wake_v1}
+use std.common.task_runner.fiber_scheduler.{
+    FiberSchedV1, FIBER_STATE_PARKED, FIBER_STATE_READY,
+    fiber_step_park, fiber_sched_new, fiber_sched_submit, fiber_sched_admit,
+    fiber_sched_pick, fiber_sched_complete, fiber_sched_register_wake_hook,
+    fiber_sched_clear_wake_hooks, fiber_sched_pending_wake_tokens_count,
+    fiber_sched_drain_wake_tokens
+}
+use std.nogc_async_mut.async_host.waker.{Waker, waker_register_hook, waker_clear_hooks}
+use std.nogc_async_mut.async_host.scheduler.{host_scheduler_register_wait_hook, host_scheduler_clear_wait_hooks, host_scheduler_notify_waiter}
+use std.nogc_async_mut.async_sffi.{waker_check, waker_clear, waker_reset}
+
+var _test_last_fiber_token: i64 = 0
+var _test_last_waker_task: usize = 0
+var _test_last_host_task: usize = 0
+
+fn _record_fiber_hook(tok: i64) -> i64:
+    _test_last_fiber_token = tok
+    1
+
+fn _record_waker_hook(sched_ref: usize, task_id: usize) -> i64:
+    _test_last_waker_task = task_id
+    1
+
+fn _record_host_hook(sched_ref: usize, task_id: usize) -> i64:
+    _test_last_host_task = task_id
+    1
+
+describe "AsyncInitWaitPortV1 zero-slot cost and bit-packing":
+    it "allocates zero slots when no async producer is registered":
+        val wp = async_init_wait_port_new_v1(5)
+        expect(async_init_wait_port_slot_count_v1(wp)).to_equal(0)
+        expect(wp.capacity).to_equal(0)
+
+        var reg = async_init_registry_new_v1(5)
+        reg = async_init_attach_wait_port_v1(reg)
+        expect(async_init_slot_count_v1(reg)).to_equal(0)
+        expect(async_init_numeric_slot_count_v1(reg)).to_equal(0)
+        expect(async_init_slot_id_v1(reg, 1, 1, 99, "missing")).to_equal(-1)
+
+    it "packs and unpacks state, HAS_WAITERS, and attempt_gen29 accurately":
+        val w0 = wait_port_pack_u32_v1(WAIT_PORT_STATE_PENDING_V1, false, 0)
+        expect(wait_port_unpack_state_v1(w0)).to_equal(0)
+        expect(wait_port_unpack_has_waiters_v1(w0)).to_equal(false)
+        expect(wait_port_unpack_attempt_v1(w0)).to_equal(0)
+
+        val w1 = wait_port_pack_u32_v1(WAIT_PORT_STATE_CLAIMED_V1, true, 42)
+        expect(wait_port_unpack_state_v1(w1)).to_equal(1)
+        expect(wait_port_unpack_has_waiters_v1(w1)).to_equal(true)
+        expect(wait_port_unpack_attempt_v1(w1)).to_equal(42)
+
+        val w2 = wait_port_pack_u32_v1(WAIT_PORT_STATE_PUBLISHED_V1, false, 536870911)
+        expect(wait_port_unpack_state_v1(w2)).to_equal(2)
+        expect(wait_port_unpack_has_waiters_v1(w2)).to_equal(false)
+        expect(wait_port_unpack_attempt_v1(w2)).to_equal(536870911)
+
+        val w3 = wait_port_pack_u32_v1(WAIT_PORT_STATE_FAILED_V1, true, 7)
+        expect(wait_port_unpack_state_v1(w3)).to_equal(3)
+        expect(wait_port_unpack_has_waiters_v1(w3)).to_equal(true)
+        expect(wait_port_unpack_attempt_v1(w3)).to_equal(7)
+
+    it "maps PhaseCellWaitStatusV1 codes and rejects null/unaligned native words":
+        expect(phase_cell_wait_status_code_v1(PhaseCellWaitStatusV1.Woken)).to_equal(0)
+        expect(phase_cell_wait_status_code_v1(PhaseCellWaitStatusV1.ValueMismatch)).to_equal(1)
+        expect(phase_cell_wait_status_code_v1(PhaseCellWaitStatusV1.TimedOut)).to_equal(2)
+        expect(phase_cell_wait_status_code_v1(PhaseCellWaitStatusV1.InvalidAddress)).to_equal(-1)
+        expect(phase_cell_wait_status_code_v1(phase_cell_wait_u32_v1(0, 0, -1))).to_equal(-1)
+        expect(phase_cell_wait_status_code_v1(phase_cell_wait_u32_v1(3, 0, -1))).to_equal(-1)
+        expect(phase_cell_wake_v1(0, 1)).to_equal(-1)
+        expect(phase_cell_wake_v1(2, 1)).to_equal(-1)
+
+describe "AsyncInitWaitPortV1 oracle parity against phase_cell_*_v1":
+    it "matches phase_cell_*_v1 on publish, waiter ordering, fail, and cancel":
+        var oracle = phase_cell_table_new_v1()
+        oracle = phase_cell_declare_v1(oracle, "1:7", "42:ty").unwrap()
+        val o_wait1 = phase_cell_await_v1(oracle, "r1", "1:7:42:ty").unwrap()
+        val o_wait2 = phase_cell_await_v1(o_wait1.0, "r2", "1:7:42:ty").unwrap()
+        val o_pub = phase_cell_publish_v1(o_wait2.0, "1:7:42:ty", "type:i64").unwrap()
+        val o_after = phase_cell_await_v1(o_pub.0, "r3", "1:7:42:ty").unwrap()
+
+        var wp = async_init_wait_port_new_v1(3)
+        val wp_decl = async_init_wait_port_declare_v1(wp, 1, 7, 42, "ty").unwrap()
+        wp = wp_decl.0
+        val sid = wp_decl.1
+        expect(sid).to_equal(0)
+        val w_wait1 = async_init_wait_port_await_v1(wp, "r1", "1:7:42:ty", WaiterKindV1.FiberWaker, 10, 0, 0).unwrap()
+        expect(async_init_wait_port_outcome_code_v1(w_wait1.1)).to_equal(phase_await_outcome_code_v1(o_wait1.1))
+        val w_wait2 = async_init_wait_port_await_v1(w_wait1.0, "r2", "1:7:42:ty", WaiterKindV1.FiberWaker, 11, 0, 0).unwrap()
+        expect(async_init_wait_port_outcome_code_v1(w_wait2.1)).to_equal(phase_await_outcome_code_v1(o_wait2.1))
+        expect(wait_port_unpack_has_waiters_v1(async_init_wait_port_slot_state_u32_v1(w_wait2.0, sid))).to_equal(true)
+        expect(async_init_wait_port_slot_waiter_count_v1(w_wait2.0, sid)).to_equal(2)
+
+        val w_pub = async_init_wait_port_publish_v1(w_wait2.0, sid, 3, "type:i64", 101).unwrap()
+        expect(w_pub.1).to_equal(o_pub.1)
+        expect(wait_port_unpack_state_v1(async_init_wait_port_slot_state_u32_v1(w_pub.0, sid))).to_equal(WAIT_PORT_STATE_PUBLISHED_V1)
+        expect(wait_port_unpack_has_waiters_v1(async_init_wait_port_slot_state_u32_v1(w_pub.0, sid))).to_equal(false)
+
+        val w_after = async_init_wait_port_await_v1(w_pub.0, "r3", "1:7:42:ty", WaiterKindV1.FiberWaker, 12, 0, 0).unwrap()
+        expect(async_init_wait_port_outcome_code_v1(w_after.1)).to_equal(phase_await_outcome_code_v1(o_after.1))
+        expect(async_init_wait_port_outcome_value_v1(w_after.1)).to_equal(phase_await_value_v1(o_after.1))
+
+    it "detects cycles strictly before parking or setting HAS_WAITERS":
+        var wp = async_init_wait_port_new_v1(3)
+        val da = async_init_wait_port_declare_v1(wp, 1, 7, 1, "a").unwrap()
+        val db = async_init_wait_port_declare_v1(da.0, 1, 7, 2, "b").unwrap()
+        wp = db.0
+        val ka = async_init_wait_port_slot_key_v1(1, 7, 1, "a")
+        val kb = async_init_wait_port_slot_key_v1(1, 7, 2, "b")
+        wp = async_init_wait_port_await_v1(wp, ka, kb, WaiterKindV1.FiberWaker, 1, 0, 0).unwrap().0
+        expect(wait_port_unpack_has_waiters_v1(async_init_wait_port_slot_state_u32_v1(wp, da.1))).to_equal(false)
+        expect(async_init_wait_port_slot_waiter_count_v1(wp, da.1)).to_equal(0)
+
+        val cyc = async_init_wait_port_await_v1(wp, kb, ka, WaiterKindV1.FiberWaker, 2, 0, 0)
+        expect(cyc.is_err()).to_equal(true)
+        expect(cyc.unwrap_err()).to_start_with("await cycle")
+        # Must NOT have mutated waiter_head or HAS_WAITERS on slot A:
+        expect(wait_port_unpack_has_waiters_v1(async_init_wait_port_slot_state_u32_v1(wp, da.1))).to_equal(false)
+        expect(async_init_wait_port_slot_waiter_count_v1(wp, da.1)).to_equal(0)
+
+    it "keeps failed attempts terminal and rejects stale retries":
+        var owner = NodeRegionTableV1.create(1)
+        val region = owner.alloc_region()
+        val node = owner.alloc_node(region, 77).unwrap()
+        var reg = async_init_attach_wait_port_v1(async_init_registry_new_v1(9))
+        val claimed = async_init_claim_v1(reg, owner, node, "infer", "TypeId", "TypeId", 4).unwrap()
+        reg = claimed.0
+        val permit = claimed.1
+        val sid = async_init_owned_slot_id_v1(reg, node, "infer")
+        expect(sid).to_equal(0)
+        expect(wait_port_unpack_state_v1(async_init_slot_wait_state_v1(reg, sid))).to_equal(WAIT_PORT_STATE_CLAIMED_V1)
+        expect(wait_port_unpack_attempt_v1(async_init_slot_wait_state_v1(reg, sid))).to_equal(4)
+
+        val waited = async_init_await_owned_field_v1(reg, owner, node, "infer", "reader:1").unwrap()
+        reg = waited.0
+        expect(wait_port_unpack_has_waiters_v1(async_init_slot_wait_state_v1(reg, sid))).to_equal(true)
+
+        val failed = async_init_fail_claimed_v1(reg, owner, permit, "boom").unwrap()
+        reg = failed.0
+        expect(failed.1).to_equal(["reader:1"])
+        expect(wait_port_unpack_state_v1(async_init_slot_wait_state_v1(reg, sid))).to_equal(WAIT_PORT_STATE_FAILED_V1)
+        expect(wait_port_unpack_has_waiters_v1(async_init_slot_wait_state_v1(reg, sid))).to_equal(false)
+
+        # Terminal failed cell rejects second completion or stale retry:
+        expect(async_init_publish_claimed_v1(reg, owner, permit, "late").is_err()).to_equal(true)
+        expect(async_init_claim_v1(reg, owner, node, "infer", "TypeId", "TypeId", 5).is_err()).to_equal(true)
+
+        val seen = async_init_await_owned_field_v1(reg, owner, node, "infer", "reader:2").unwrap()
+        expect(phase_await_outcome_code_v1(seen.1)).to_equal(3)
+        expect(phase_await_value_v1(seen.1)).to_equal("boom")
+
+describe "AsyncInitWaitPortV1 fiber and host waker hooks":
+    it "wakes a parked FiberSchedV1 fiber when its awaited slot publishes":
+        fiber_sched_clear_wake_hooks()
+        _test_last_fiber_token = 0
+        fiber_sched_register_wake_hook(_record_fiber_hook)
+
+        var sched = fiber_sched_new([0], 1024)
+        sched = fiber_sched_submit(sched, 64)
+        sched = fiber_sched_admit(sched)
+        val picked = fiber_sched_pick(sched, 0)
+        sched = picked.sched
+        val fiber_id = picked.fiber
+        expect(fiber_id).to_equal(0)
+
+        val token: i64 = 9001
+        sched = fiber_sched_complete(sched, 0, fiber_id, fiber_step_park(token))
+        expect(sched.fiber_state[fiber_id]).to_equal(FIBER_STATE_PARKED)
+
+        var owner = NodeRegionTableV1.create(2)
+        val region = owner.alloc_region()
+        val node = owner.alloc_node(region, 11).unwrap()
+        var reg = async_init_attach_wait_port_v1(async_init_registry_new_v1(1))
+        val claimed = async_init_claim_v1(reg, owner, node, "ast", "Ast", "Ast", 1).unwrap()
+        reg = claimed.0
+        val permit = claimed.1
+
+        val awaited = async_init_await_owned_with_waker_v1(
+            reg, owner, node, "ast", "fiber:0", WaiterKindV1.FiberWaker, token, 0, 0).unwrap()
+        reg = awaited.0
+        expect(phase_await_outcome_code_v1(awaited.1)).to_equal(1)
+
+        val settled = async_init_publish_claimed_v1(reg, owner, permit, "ast:digest").unwrap()
+        expect(settled.1).to_equal(["fiber:0"])
+        expect(_test_last_fiber_token).to_equal(token)
+        expect(fiber_sched_pending_wake_tokens_count()).to_equal(1)
+
+        sched = fiber_sched_drain_wake_tokens(sched)
+        expect(sched.fiber_state[fiber_id]).to_equal(FIBER_STATE_READY)
+        expect(fiber_sched_pending_wake_tokens_count()).to_equal(0)
+        fiber_sched_clear_wake_hooks()
+
+    it "signals Waker and HostScheduler hooks when HostWaker waiter settles":
+        waker_reset()
+        waker_clear_hooks()
+        host_scheduler_clear_wait_hooks()
+        _test_last_waker_task = 0
+        _test_last_host_task = 0
+        waker_register_hook(_record_waker_hook)
+        host_scheduler_register_wait_hook(_record_host_hook)
+
+        var owner = NodeRegionTableV1.create(3)
+        val region = owner.alloc_region()
+        val node = owner.alloc_node(region, 22).unwrap()
+        var reg = async_init_attach_wait_port_v1(async_init_registry_new_v1(2))
+        val claimed = async_init_claim_v1(reg, owner, node, "hir", "Hir", "Hir", 2).unwrap()
+        reg = claimed.0
+        val permit = claimed.1
+
+        val task_id: i64 = 7
+        val waited = async_init_await_owned_with_waker_v1(
+            reg, owner, node, "hir", "host:7", WaiterKindV1.HostWaker, 0, 1, task_id).unwrap()
+        reg = waited.0
+        expect(waker_check(7)).to_equal(false)
+
+        val cancelled = async_init_cancel_claimed_v1(reg, owner, permit).unwrap()
+        expect(cancelled.1).to_equal(["host:7"])
+        expect(waker_check(7)).to_equal(true)
+        expect(_test_last_waker_task).to_equal(7)
+        expect(_test_last_host_task).to_equal(7)
+
+        # HostScheduler wait hooks delegate once (no duplicate dispatch) and clear without leaking:
+        expect(host_scheduler_notify_waiter(1, 7)).to_equal(2)
+        host_scheduler_clear_wait_hooks()
+        expect(host_scheduler_notify_waiter(1, 7)).to_equal(0)
+
+        waker_clear(7)
+        waker_clear_hooks()
+        host_scheduler_clear_wait_hooks()
+
+    it "claims already-declared Pending slots and rejects duplicate claims":
+        var wp = async_init_wait_port_new_v1(4)
+        val decl = async_init_wait_port_declare_v1(wp, 2, 3, 10, "mir").unwrap()
+        wp = decl.0
+        val sid = decl.1
+        expect(wait_port_unpack_state_v1(async_init_wait_port_slot_state_u32_v1(wp, sid))).to_equal(WAIT_PORT_STATE_PENDING_V1)
+
+        val claimed = async_init_wait_port_claim_v1(wp, 2, 3, 10, "mir", 9).unwrap()
+        wp = claimed.0
+        expect(claimed.1).to_equal(sid)
+        expect(wait_port_unpack_state_v1(async_init_wait_port_slot_state_u32_v1(wp, sid))).to_equal(WAIT_PORT_STATE_CLAIMED_V1)
+        expect(wait_port_unpack_attempt_v1(async_init_wait_port_slot_state_u32_v1(wp, sid))).to_equal(9)
+
+        val dup = async_init_wait_port_claim_v1(wp, 2, 3, 10, "mir", 10)
+        expect(dup.is_err()).to_equal(true)
+        expect(dup.unwrap_err()).to_start_with("E_ASYNC_INIT_DUPLICATE")
+
+    it "unlinks upstream waiters on retire and clears HAS_WAITERS on dependency":
+        var wp = async_init_wait_port_new_v1(5)
+        val da = async_init_wait_port_declare_v1(wp, 1, 1, 1, "dep").unwrap()
+        val db = async_init_wait_port_declare_v1(da.0, 1, 1, 2, "child").unwrap()
+        wp = db.0
+        val ka = async_init_wait_port_slot_key_v1(1, 1, 1, "dep")
+        val kb = async_init_wait_port_slot_key_v1(1, 1, 2, "child")
+        wp = async_init_wait_port_await_v1(wp, kb, ka, WaiterKindV1.FiberWaker, 11, 0, 0).unwrap().0
+        wp = async_init_wait_port_await_v1(wp, "other:1", ka, WaiterKindV1.FiberWaker, 12, 0, 0).unwrap().0
+        expect(async_init_wait_port_slot_waiter_count_v1(wp, da.1)).to_equal(2)
+        expect(wait_port_unpack_has_waiters_v1(async_init_wait_port_slot_state_u32_v1(wp, da.1))).to_equal(true)
+
+        # Retiring child must unlink child from dep's waiter list while preserving other:1:
+        val ret_b = async_init_wait_port_retire_v1(wp, kb).unwrap()
+        wp = ret_b.0
+        expect(async_init_wait_port_slot_waiter_count_v1(wp, da.1)).to_equal(1)
+        expect(wait_port_unpack_has_waiters_v1(async_init_wait_port_slot_state_u32_v1(wp, da.1))).to_equal(true)
+        expect(wait_port_unpack_state_v1(async_init_wait_port_slot_state_u32_v1(wp, db.1))).to_equal(WAIT_PORT_STATE_FAILED_V1)
+        val pub_a = async_init_wait_port_publish_v1(wp, da.1, 5, "dep:ok").unwrap()
+        expect(pub_a.1).to_equal(["other:1"])
+
+        # Retiring a node through AsyncInitRegistryV1 clears upstream HAS_WAITERS when last waiter retires:
+        var owner = NodeRegionTableV1.create(1)
+        val region = owner.alloc_region()
+        val n_dep = owner.alloc_node(region, 1).unwrap()
+        val n_child = owner.alloc_node(region, 2).unwrap()
+        var reg = async_init_attach_wait_port_v1(async_init_registry_new_v1(6))
+        reg = async_init_claim_v1(reg, owner, n_dep, "a", "T", "T", 1).unwrap().0
+        reg = async_init_claim_v1(reg, owner, n_child, "b", "T", "T", 1).unwrap().0
+        val k_dep = async_init_key_v1(n_dep.table_id, n_dep.node_generation, n_dep.node_id, "a")
+        val k_child = async_init_key_v1(n_child.table_id, n_child.node_generation, n_child.node_id, "b")
+        reg = async_init_await_with_waker_v1(reg, k_child, k_dep, WaiterKindV1.ThreadFutex, 0, 0, 0).unwrap().0
+        val dep_sid = async_init_owned_slot_id_v1(reg, n_dep, "a")
+        expect(wait_port_unpack_has_waiters_v1(async_init_slot_wait_state_v1(reg, dep_sid))).to_equal(true)
+        val retired = async_init_retire_node_v1(reg, owner, n_child).unwrap()
+        expect(wait_port_unpack_has_waiters_v1(async_init_slot_wait_state_v1(retired.registry, dep_sid))).to_equal(false)
+
+        # Fail-closed ThreadFutex parking when slot has no bound native word:
+        expect(phase_cell_wait_status_code_v1(async_init_park_slot_thread_v1(retired.registry, dep_sid, 0, -1))).to_equal(-1)
+        expect(phase_cell_wait_status_code_v1(async_init_park_slot_thread_v1(retired.registry, 999, 0, -1))).to_equal(-1)
+        expect(async_init_wait_port_park_thread_v1(wp, da.1, 0, -1)).to_equal(-1)

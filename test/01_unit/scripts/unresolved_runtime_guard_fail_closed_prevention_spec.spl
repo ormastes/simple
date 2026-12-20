@@ -1,0 +1,73 @@
+"""
+## Purpose and audience
+Prevention spec for windows_unresolved_runtime_guard_ignores_pe_import_owners_2026-11-07.
+Maintainers of `scripts/check/check-no-unresolved-runtime-symbols.shs`.
+
+The reproducer needs native Windows PE fixtures and a toolchain. This spec is
+toolchain-free and guards the CLASS the bug belonged to: the guard reporting
+`PASS` over an artifact whose evidence it could not read (a PE it could not
+decode, a stripped or foreign artifact, a missing file). Whenever the guard
+cannot establish evidence it must exit non-zero, end stdout with an ERROR or
+FAIL verdict, and never print a PASS line.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn run_script_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+fn _last_line(out: text) -> text:
+    var last = ""
+    for line in out.split("\n"):
+        if line.trim() != "":
+            last = line.trim()
+    last
+
+# fixture_cmd runs inside a private temp dir $d and must define $f, the
+# artifact path handed to the guard via --bin.
+fn _guard_on_fixture(fixture_cmd: text) -> (text, i64):
+    val head = r"d=$(mktemp -d) || exit 9; trap 'rm -rf $d' EXIT; "
+    val tail = r"; sh scripts/check/check-no-unresolved-runtime-symbols.shs --bin $f"
+    val (out, err, code) = run_script_sh(head + fixture_cmd + tail)
+    (out, code)
+
+fn _expect_fail_closed(out: text, code: i64):
+    expect(code != 0).to_equal(true)
+    expect(out.contains("PASS")).to_equal(false)
+    val last = _last_line(out)
+    expect(last.starts_with("ERROR") or last.starts_with("FAIL")).to_equal(true)
+
+describe "unresolved runtime symbol guard fails closed without evidence":
+    it "has a POSIX shell to run the guard":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+
+    it "errors on a missing artifact":
+        step("Point --bin at a path that does not exist")
+        val (out, code) = _guard_on_fixture(r"f=$d/does_not_exist.exe")
+        _expect_fail_closed(out, code)
+        expect(code).to_equal(2)
+        expect(_last_line(out).starts_with("ERROR")).to_equal(true)
+
+    it "does not pass an empty file":
+        val (out, code) = _guard_on_fixture(r": > $d/empty.exe; f=$d/empty.exe")
+        _expect_fail_closed(out, code)
+
+    it "does not pass a text file masquerading as an executable":
+        val (out, code) = _guard_on_fixture(r"printf 'not a binary\n' > $d/fake.exe; f=$d/fake.exe")
+        _expect_fail_closed(out, code)
+
+    it "does not pass a header-only PE with no symbol or import evidence":
+        val (out, code) = _guard_on_fixture(
+            r"( printf 'MZ'; head -c 58 /dev/zero; printf '\100\000\000\000'; printf 'PE\000\000\144\206'; head -c 18 /dev/zero ) > $d/hdr.exe; f=$d/hdr.exe")
+        _expect_fail_closed(out, code)
+
+    it "rejects unknown arguments with an ERROR verdict rather than scanning":
+        val (out, err, code) = run_script_sh("sh scripts/check/check-no-unresolved-runtime-symbols.shs --no-such-flag")
+        expect(code).to_equal(2)
+        expect(out.contains("PASS")).to_equal(false)
+        expect(_last_line(out).starts_with("ERROR")).to_equal(true)

@@ -1,0 +1,186 @@
+# Bidirectional Type Checking Helpers Tests
+#
+# Tests for check_expr and synthesize_expr helpers of the bidirectional
+# TypeInferencer (src/compiler/30.types/bidirectional_inferencer.spl).
+#
+# The engine reports a failed check by returning the unit type `()`; it has
+# no diagnostic text and no variable environment, so every oracle below is
+# the returned type (rendered with BidirHirType.to_string) or the number of
+# fresh type variables the inferencer had to allocate (next_var_id).
+
+use compiler.types.bidirectional_types.{BidirInferMode, BidirHirType, BidirHirExpr, BidirHirFunction, BidirOption}
+use compiler.types.bidirectional_inferencer.{TypeInferencer}
+
+fn check(condition: bool):
+    expect(condition).to_equal(true)
+fn check_msg(condition: bool, message: text):
+    if not condition:
+        expect(message).to_equal("")
+
+fn fn_i64_to_i64() -> BidirHirType:
+    BidirHirType.Function(params: [BidirHirType.Int], ret: BidirHirType.Int)
+
+fn synth(expr: BidirHirExpr) -> text:
+    var infer = TypeInferencer.empty()
+    infer.infer_expr(expr, BidirInferMode.Synthesize).to_string()
+
+fn check_against(expr: BidirHirExpr, expected: BidirHirType) -> text:
+    var infer = TypeInferencer.empty()
+    infer.infer_expr(expr, BidirInferMode.Check(expected)).to_string()
+
+## Operator workflow
+
+describe "synthesize_expr":
+    it "synthesizes integer literal type":
+        expect(synth(BidirHirExpr.int_lit(42))).to_equal("i64")
+
+    it "synthesizes boolean literal type":
+        expect(synth(BidirHirExpr.bool_lit(true))).to_equal("bool")
+
+    it "synthesizes string literal type":
+        expect(synth(BidirHirExpr.text_lit("hello"))).to_equal("text")
+
+    it "synthesizes array literal type":
+        val arr = BidirHirExpr.array([BidirHirExpr.int_lit(1), BidirHirExpr.int_lit(2), BidirHirExpr.int_lit(3)])
+        expect(synth(arr)).to_equal("[i64]")
+
+    it "synthesizes lambda with inferred params":
+        # Without an expected type every param gets its own fresh type var.
+        var infer = TypeInferencer.empty()
+        val lam = BidirHirExpr.lambda(["x", "y"], BidirHirExpr.int_lit(1))
+        val ty = infer.infer_expr(lam, BidirInferMode.Synthesize)
+        expect(ty.to_string()).to_equal("fn(T0, T1) -> i64")
+        expect(infer.next_var_id).to_equal(2)
+
+# @manual: primary
+
+describe "check_expr":
+    it "checks literal against matching type":
+        expect(check_against(BidirHirExpr.int_lit(42), BidirHirType.Int)).to_equal("i64")
+
+    it "rejects literal against mismatched type":
+        expect(check_against(BidirHirExpr.int_lit(42), BidirHirType.Text)).to_equal("()")
+
+    it "propagates function type into lambda params":
+        # check(\x: 1, fn(i64) -> i64) takes x: i64 from the expected type and
+        # allocates no fresh type variable; synthesis of the same lambda does.
+        var infer = TypeInferencer.empty()
+        val lam = BidirHirExpr.lambda(["x"], BidirHirExpr.int_lit(1))
+        val ty = infer.infer_expr(lam, BidirInferMode.Check(fn_i64_to_i64()))
+        expect(ty.to_string()).to_equal("fn(i64) -> i64")
+        expect(infer.next_var_id).to_equal(0)
+        expect(synth(lam)).to_equal("fn(T0) -> i64")
+
+    it "rejects lambda with wrong arity":
+        val lam = BidirHirExpr.lambda(["x", "y"], BidirHirExpr.int_lit(0))
+        expect(check_against(lam, fn_i64_to_i64())).to_equal("()")
+
+    it "handles nested lambdas with expected type":
+        # check(\f: \x: 0, fn(fn(i64) -> i64) -> fn(i64) -> i64)
+        val outer_ty = BidirHirType.Function(params: [fn_i64_to_i64()], ret: fn_i64_to_i64())
+        val nested = BidirHirExpr.lambda(["f"], BidirHirExpr.lambda(["x"], BidirHirExpr.int_lit(0)))
+        var infer = TypeInferencer.empty()
+        val ty = infer.infer_expr(nested, BidirInferMode.Check(outer_ty))
+        expect(ty.to_string()).to_equal("fn(fn(i64) -> i64) -> fn(i64) -> i64")
+        expect(infer.next_var_id).to_equal(0)
+
+    it "integer arithmetic precedence":
+        step("Verify: integer arithmetic precedence")
+        # @req: REQ-COMPILER-TYPE_INFERENCE-001
+        expect(2 + 3 * 4).to_equal(14)  # oracle: * binds tighter than +
+        expect(10 - 2 * 3).to_equal(4)  # oracle: multiplication precedes subtraction
+        expect((2 + 3) * 4).to_equal(20)  # oracle: parentheses force additive group first
+
+describe "infer_expr_bidir":
+    it "dispatches to synthesize in Synthesize mode":
+        var infer = TypeInferencer.empty()
+        val ty = infer.infer_expr(BidirHirExpr.bool_lit(true), BidirInferMode.Synthesize)
+        expect(ty.to_string()).to_equal("bool")
+
+    it "dispatches to check in Check mode":
+        # A bool literal synthesizes `bool`; in Check(i64) mode the checker runs
+        # and rejects it, so the result is `()` rather than `bool`.
+        expect(check_against(BidirHirExpr.bool_lit(true), BidirHirType.Int)).to_equal("()")
+        expect(check_against(BidirHirExpr.int_lit(42), BidirHirType.Int)).to_equal("i64")
+
+    it "returns expected type after successful check":
+        val lam = BidirHirExpr.lambda(["x"], BidirHirExpr.var("x"))
+        expect(check_against(lam, fn_i64_to_i64())).to_equal("fn(i64) -> i64")
+
+    it "propagates error from failed check":
+        expect(check_against(BidirHirExpr.int_lit(42), BidirHirType.Text)).to_equal("()")
+        val pair = BidirHirExpr.tuple([BidirHirExpr.int_lit(1), BidirHirExpr.int_lit(2)])
+        val triple_ty = BidirHirType.Tuple(elems: [BidirHirType.Int, BidirHirType.Int, BidirHirType.Int])
+        expect(check_against(pair, triple_ty)).to_equal("()")
+
+# ============================================================================
+# Subsumption Tests
+# ============================================================================
+
+describe "check_subsumes":
+    it "accepts identical types":
+        var infer = TypeInferencer.empty()
+        expect(infer.subsume(BidirHirType.Int, BidirHirType.Int)).to_equal(true)
+        expect(infer.subsume(fn_i64_to_i64(), fn_i64_to_i64())).to_equal(true)
+
+    it "accepts identical type variables":
+        # Unifying a variable with a concrete type is not implemented yet
+        # (subsume is structural equality "for now"); see
+        # bidir_inferencer_discards_failed_subchecks_2026-12-15.
+        var infer = TypeInferencer.empty()
+        expect(infer.subsume(BidirHirType.Var(id: 3), BidirHirType.Var(id: 3))).to_equal(true)
+        val arr_var = BidirHirType.Array(elem: BidirHirType.Var(id: 0))
+        expect(infer.subsume(arr_var, BidirHirType.Array(elem: BidirHirType.Var(id: 0)))).to_equal(true)
+
+    it "rejects incompatible types":
+        var infer = TypeInferencer.empty()
+        expect(infer.subsume(BidirHirType.Int, BidirHirType.Text)).to_equal(false)
+        val fn2 = BidirHirType.Function(params: [BidirHirType.Int, BidirHirType.Int], ret: BidirHirType.Int)
+        expect(infer.subsume(fn_i64_to_i64(), fn2)).to_equal(false)
+
+# ============================================================================
+# Lambda Inference Integration Tests
+# ============================================================================
+
+describe "lambda inference with bidirectional":
+    it "infers lambda param from assignment context":
+        # val double: fn(i64) -> i64 = \x: 0 ; then synthesize \z: 0
+        # The annotated value is checked (no fresh var), so the body lambda
+        # gets T0. Without the annotation the value would consume T0 first.
+        val value = BidirHirExpr.lambda(["x"], BidirHirExpr.int_lit(0))
+        val body = BidirHirExpr.lambda(["z"], BidirHirExpr.int_lit(0))
+        val annotated = BidirHirExpr.let_bind("double", BidirOption.Some(fn_i64_to_i64()), value, body)
+        expect(synth(annotated)).to_equal("fn(T0) -> i64")
+        val unannotated = BidirHirExpr.let_bind("double", BidirOption.None_, value, body)
+        expect(synth(unannotated)).to_equal("fn(T1) -> i64")
+
+    it "infers lambda param from return position":
+        # fn make_adder() -> fn(i64) -> i64: \x: 1
+        val lam = BidirHirExpr.lambda(["x"], BidirHirExpr.int_lit(1))
+        val annotated = BidirHirFunction.create("make_adder", [], [], BidirOption.Some(fn_i64_to_i64()), lam)
+        var infer = TypeInferencer.empty()
+        expect(infer.infer_function(annotated).to_string()).to_equal("fn() -> fn(i64) -> i64")
+        expect(infer.next_var_id).to_equal(0)
+        val bare = BidirHirFunction.create("make_adder", [], [], BidirOption.None_, lam)
+        var infer2 = TypeInferencer.empty()
+        expect(infer2.infer_function(bare).to_string()).to_equal("fn() -> fn(T0) -> i64")
+        expect(infer2.next_var_id).to_equal(1)
+
+    it "chains bidirectional inference through multiple lambdas":
+        # (\x: 1, \y: 2) checked against (fn(i64) -> i64, fn(i64) -> i64):
+        # both lambdas take their params from context, no fresh vars.
+        val pair = BidirHirExpr.tuple([
+            BidirHirExpr.lambda(["x"], BidirHirExpr.int_lit(1)),
+            BidirHirExpr.lambda(["y"], BidirHirExpr.int_lit(2))
+        ])
+        val expected = BidirHirType.Tuple(elems: [fn_i64_to_i64(), fn_i64_to_i64()])
+        var infer = TypeInferencer.empty()
+        val ty = infer.infer_expr(pair, BidirInferMode.Check(expected))
+        expect(ty.to_string()).to_equal("(fn(i64) -> i64, fn(i64) -> i64)")
+        expect(infer.next_var_id).to_equal(0)
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+export describe

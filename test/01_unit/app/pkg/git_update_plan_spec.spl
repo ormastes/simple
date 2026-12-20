@@ -1,0 +1,53 @@
+# AUTHORED_UNRUN: pure rejection/snapshot tests; separate real Git fixture needed.
+use std.spec.{describe, it, expect}
+use app.pkg.git_update_plan.{prepare_git_update_inputs, GitUpdateDevSelection, GitUpdateMode}
+use app.pkg.lock.{LockEntry, generate_lock_content}
+
+fn _update_manifest() -> text:
+    """name: consumer
+version: 1.0.0
+dependencies:
+    greeting:
+        git: https://github.com/fixture/greeting.git
+        branch: main
+    local:
+        path: /owned/local
+dev_dependencies:
+    helper:
+        git: https://github.com/fixture/helper.git
+        branch: main
+"""
+
+fn _update_entries() -> [LockEntry]:
+    [LockEntry(name: "greeting", version: "1.0.0", source_type: "git", git_url: "https://github.com/fixture/greeting.git",
+        git_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", path: ""),
+     LockEntry(name: "local", version: "2.0.0", source_type: "path", git_url: "", git_commit: "", path: "/owned/local"),
+     LockEntry(name: "helper", version: "3.0.0", source_type: "git", git_url: "https://github.com/fixture/helper.git",
+        git_commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", path: "")]
+
+fn _update_lock() -> text:
+    generate_lock_content(_update_entries(), "include_dev=true\n" + _update_manifest())
+
+describe "Git update input snapshot":
+    it "retains complete old lock bytes, unrelated sources and dev selection":
+        val snapshot = prepare_git_update_inputs(_update_manifest(), _update_lock(), ["greeting"],
+            GitUpdateDevSelection.Include, GitUpdateMode.FollowBranches).unwrap()
+        expect(snapshot.lock_source).to_equal(_update_lock())
+        expect(snapshot.prior_lock.entries.len()).to_equal(3)
+        expect(snapshot.dependencies.len()).to_equal(1)
+        expect(snapshot.dependencies[0].git_branch).to_equal("main")
+        expect(snapshot.prior_lock.entries[2].git_commit).to_equal("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+    it "rejects frozen/offline before even parsing malformed inputs":
+        for mode in [GitUpdateMode.Frozen, GitUpdateMode.Offline]:
+            expect(prepare_git_update_inputs("not a manifest", "not a lock", ["greeting"],
+                GitUpdateDevSelection.Include, mode).is_err()).to_be(true)
+
+    it "rejects changed manifest/dev input, duplicate, unknown and non-Git targets":
+        expect(prepare_git_update_inputs(_update_manifest() + "\n", _update_lock(), ["greeting"],
+            GitUpdateDevSelection.Include, GitUpdateMode.FollowBranches).is_err()).to_be(true)
+        expect(prepare_git_update_inputs(_update_manifest(), _update_lock(), ["greeting"],
+            GitUpdateDevSelection.Exclude, GitUpdateMode.FollowBranches).is_err()).to_be(true)
+        for names in [["greeting", "greeting"], ["missing"], ["local"]]:
+            expect(prepare_git_update_inputs(_update_manifest(), _update_lock(), names,
+                GitUpdateDevSelection.Include, GitUpdateMode.FollowBranches).is_err()).to_be(true)

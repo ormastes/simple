@@ -1,0 +1,167 @@
+# Purpose and audience: executable specification of the Spy test double for
+# engineers who write unit specs against collaborators they want to observe.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+"""
+Spy Test Double Specification
+
+A `Spy` is the recording half of a mock: code under test calls
+`record_call(method, args)` on it instead of reaching a real collaborator,
+and the spec then asks what happened. Each call becomes one `CallRecord`
+whose argument list starts with the method name, followed by the call's own
+arguments, and whose `call_number` is its zero-based position in the log.
+
+Queries match on that leading method slot:
+
+- `method_called(m)` answers whether `m` was called at least once;
+- `method_call_count(m)` and `get_calls(m)` count and return only the calls
+  to `m`, in call order;
+- `total_calls()` counts every call recorded through `record_call`;
+- `summary()` renders a human-readable log, one indented line per call.
+
+A record with an empty argument list names no method and never matches any
+query. The only way to get one is to build the `calls` list by hand, which
+is also why `total_calls()` (a counter kept by `record_call`) can differ
+from `calls.len()` for a hand-built spy.
+
+There is one implementation, in `std.common.testing.mock.spy`; the
+`nogc_sync_mut`, `nogc_async_mut` and `gc_async_mut` trees re-export it and
+`gc_sync_mut` keeps a compatibility facade. The last scenario loads `Spy`
+through every one of those paths and checks they are the same class.
+
+Run: `bin/simple test test/01_unit/lib/common/testing/mock/spy_spec.spl`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.common.testing.mock.spy.{Spy}
+use std.common.testing.mock.builder.{CallRecord}
+use std.nogc_sync_mut.src.testing.mock.spy.{Spy as SyncSpy}
+use std.nogc_async_mut.src.testing.mock.spy.{Spy as AsyncSpy}
+use std.gc_async_mut.src.testing.mock.spy.{Spy as GcAsyncSpy}
+use std.gc_sync_mut.src.testing.mock.spy.{Spy as GcSyncSpy}
+
+# Takes the common Spy type, so passing a family-path spy proves they are one class.
+fn common_spy_total(spy: Spy) -> i32:
+    spy.total_calls()
+
+describe "Spy test double":
+    # @manual scenario evidence
+    """
+    Recording: what a call through the spy leaves behind.
+    """
+    it "starts empty: no calls, nothing matched":
+        # @req REQ-SSPEC-LIB
+        step("a fresh spy has recorded nothing")
+        val spy = Spy.new("store")
+        expect(spy.total_calls()).to_equal(0)
+        expect(spy.calls.len()).to_equal(0)
+        expect(spy.method_called("save")).to_equal(false)
+        expect(spy.method_call_count("save")).to_equal(0)
+        expect(spy.get_calls("save").len()).to_equal(0)
+
+    it "records the method name first, then the call's arguments, numbered in order":
+        # @req REQ-SSPEC-LIB
+        step("two calls are recorded with their arguments")
+        var spy = Spy.new("store")
+        spy.record_call("save", ["k1", "v1"])
+        spy.record_call("load", ["k1"])
+        expect(spy.total_calls()).to_equal(2)
+        expect(spy.calls[0].args).to_equal(["save", "k1", "v1"])
+        expect(spy.calls[0].call_number).to_equal(0)
+        step("the second call carries the next call number")
+        expect(spy.calls[1].args).to_equal(["load", "k1"])
+        expect(spy.calls[1].call_number).to_equal(1)
+
+    it "records a call with no arguments as just the method name":
+        # @req REQ-SSPEC-LIB
+        var spy = Spy.new("clock")
+        spy.record_call("tick", [])
+        expect(spy.calls[0].args).to_equal(["tick"])
+        expect(spy.method_called("tick")).to_equal(true)
+
+    # @manual scenario evidence
+    """
+    Querying: method-scoped answers over the recorded log.
+    """
+    it "counts and returns only the calls to the asked method, in call order":
+        # @req REQ-SSPEC-LIB
+        step("interleave calls to two methods")
+        var spy = Spy.new("store")
+        spy.record_call("save", ["a"])
+        spy.record_call("load", ["a"])
+        spy.record_call("save", ["b"])
+        step("save was called twice, load once, delete never")
+        # oracle: counts follow directly from the three record_call lines above
+        expect(spy.method_call_count("save")).to_equal(2)
+        expect(spy.method_call_count("load")).to_equal(1)
+        expect(spy.method_call_count("delete")).to_equal(0)
+        val saves = spy.get_calls("save")
+        expect(saves.len()).to_equal(2)
+        expect(saves[0].args).to_equal(["save", "a"])
+        expect(saves[1].call_number).to_equal(2)
+
+    it "answers method_called for a called and an uncalled method":
+        # @req REQ-SSPEC-LIB
+        var spy = Spy.new("store")
+        spy.record_call("load", ["a"])
+        spy.record_call("save", ["a"])
+        expect(spy.method_called("save")).to_equal(true)
+        expect(spy.method_called("delete")).to_equal(false)
+
+    it "never matches a hand-built record that has no method slot":
+        # @req REQ-SSPEC-LIB
+        step("a spy built directly with an empty-args record")
+        val empty = CallRecord(args: [], timestamp: 0, call_number: 0)
+        val spy = Spy(name: "manual", calls: [empty], call_count_value: 0)
+        expect(spy.method_called("")).to_equal(false)
+        expect(spy.method_call_count("")).to_equal(0)
+        expect(spy.get_calls("").len()).to_equal(0)
+        step("total_calls counts record_call calls, not the hand-built list")
+        expect(spy.total_calls()).to_equal(0)
+        expect(spy.calls.len()).to_equal(1)
+
+    # @manual scenario evidence
+    """
+    Reporting and the single implementation behind every import path.
+    """
+    it "summarises the spy name, the call count, and one line per call":
+        # @req REQ-SSPEC-LIB
+        var spy = Spy.new("store")
+        spy.record_call("save", ["k"])
+        spy.record_call("load", [])
+        val text_out = spy.summary()
+        expect(text_out).to_start_with("Spy 'store': 2 call(s)\n")
+        expect(text_out).to_contain("save")
+        expect(text_out).to_contain("load")
+        expect(text_out.split("\n").len()).to_equal(4)
+
+    it "summarises an empty spy as the header line alone":
+        # @req REQ-SSPEC-LIB
+        expect(Spy.new("idle").summary()).to_equal("Spy 'idle': 0 call(s)\n")
+
+    it "is one class behind every family import path":
+        # @req REQ-SSPEC-LIB
+        step("a spy made through each family path behaves identically")
+        var sync_spy = SyncSpy.new("s")
+        var async_spy = AsyncSpy.new("a")
+        var gc_async_spy = GcAsyncSpy.new("g")
+        var gc_sync_spy = GcSyncSpy.new("gs")
+        sync_spy.record_call("m", ["1"])
+        async_spy.record_call("m", ["1"])
+        gc_async_spy.record_call("m", ["1"])
+        gc_sync_spy.record_call("m", ["1"])
+        expect(sync_spy.method_call_count("m")).to_equal(1)
+        expect(async_spy.method_call_count("m")).to_equal(1)
+        expect(gc_async_spy.method_call_count("m")).to_equal(1)
+        expect(gc_sync_spy.method_call_count("m")).to_equal(1)
+        step("and every family-path spy is accepted where the common Spy is expected")
+        val as_common: [Spy] = [sync_spy, async_spy, gc_async_spy, gc_sync_spy]
+        # oracle: each family import re-exports the one common class, so all four
+        # fit a [Spy] and a Spy parameter, and each recorded exactly one call
+        expect(as_common.len()).to_equal(4)
+        expect(common_spy_total(sync_spy)).to_equal(1)
+        expect(common_spy_total(async_spy)).to_equal(1)
+        expect(common_spy_total(gc_async_spy)).to_equal(1)
+        expect(common_spy_total(gc_sync_spy)).to_equal(1)

@@ -1,0 +1,114 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that `simple run` on the JIT lane rejects, under
+`SIMPLE_STRICT_USE=1`, a braced import whose facade publishes the requested
+name through an `export use src.{...}` line that also names something `src`
+does not provide. Audience: compiler engineers maintaining the seed's import
+loaders (`interpreter_module/module_loader.rs`, `pipeline/module_loader.rs`).
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/jit_facade_reexport_unprovided_strict_spec.spl`.
+2. Every scenario must pass; a failure means the JIT lane again runs a
+   program whose facade the interpreter lane refuses to load.
+
+## Compatibility and limitations
+
+Shells out to the seed binary (`SIMPLE_BIN`, default `bin/simple`) through
+POSIX `env`, because the strict switch is read once per process. Only export
+lines that carry a requested name are followed; the default (non-strict)
+lane is pinned by `jit_facade_reexport_default_lane_spec.spl`.
+"""
+
+# doc-path: doc/08_tracking/bug/undefined_import_called_exits_zero_2026-08-17.md
+# @manual: primary
+
+"""
+# A facade's absent re-export fails the JIT lane too
+
+Bug: doc/08_tracking/bug/undefined_import_called_exits_zero_2026-08-17.md
+Gate: scripts/check/check-undefined-import-run-exit-code.shs
+(`facade-reexport-undefined-exits-0`).
+
+The JIT import loader evaluates nothing. It listed every name of a facade's
+`export use owner.{a, absent}` line as provided and never looked at `owner`,
+so `use facade.{a}` ran and printed, exit 0, while the interpreter lane
+failed the same program with `does not provide it`.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io_runtime.{env_get, write_file, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use app.io.process_ops.{process_run_timeout}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn stage_package(tag: text) -> text:
+    val root = "build/test_fixtures/jit-facade-strict-{tag}-{getpid()}-{time_now_unix_micros()}"
+    expect(dir_create_all(root + "/src/pkg")).to_equal(true)
+    expect(write_file(root + "/src/pkg/owner.spl", """pub fn owner_value(x: i64) -> i64:
+    x + 1
+""")).to_equal(true)
+    expect(write_file(root + "/src/pkg/bad_facade.spl", """export use pkg.owner.{owner_value, zzz_absent_strict_probe}
+""")).to_equal(true)
+    expect(write_file(root + "/src/pkg/outer_facade.spl", """export use pkg.bad_facade.{owner_value}
+""")).to_equal(true)
+    root
+
+fn run_strict(tag: text, mode: text, source: text) -> (text, text, i64):
+    val root = stage_package(tag)
+    expect(write_file(root + "/src/main.spl", source)).to_equal(true)
+    val (out, err, code) = process_run_timeout("env", ["SIMPLE_STRICT_USE=1", simple_binary(), "run", "--mode=" + mode, root + "/src/main.spl"], 300000)
+    val _ = dir_remove_all(root)
+    (out, err, code)
+
+fn expect_rejected(result: (text, text, i64)):
+    val (stdout, stderr, code) = result
+    val combined = stdout + stderr
+    expect(code != 0).to_equal(true)
+    expect(combined.contains("does not provide it")).to_equal(true)
+    expect(combined.contains("zzz_absent_strict_probe")).to_equal(true)
+    expect(stdout.contains("REACHED")).to_equal(false)
+
+describe "strict use: a facade re-exporting an absent name":
+    # @manual scenario evidence
+
+    it "is rejected on the JIT lane":
+        # @req: REQ-SSPEC-UNIT
+        val src = """use pkg.bad_facade.{owner_value}
+
+fn main():
+    print("REACHED")
+    print(owner_value(1))
+"""
+        expect_rejected(run_strict("jit", "jit", src))
+
+    it "is rejected through a second facade on the JIT lane":
+        # @req: REQ-SSPEC-UNIT
+        val src = """use pkg.outer_facade.{owner_value}
+
+fn main():
+    print("REACHED")
+    print(owner_value(1))
+"""
+        expect_rejected(run_strict("chain", "jit", src))
+
+    it "is rejected on the interpreter lane with the same message":
+        # @req: REQ-SSPEC-UNIT
+        val src = """use pkg.bad_facade.{owner_value}
+
+fn main():
+    print("REACHED")
+    print(owner_value(1))
+"""
+        expect_rejected(run_strict("interp", "interpreter", src))

@@ -1,0 +1,1081 @@
+# HIR Types - Core Types and Symbol Table
+#
+# This module contains:
+# - HIR module structure and imports
+# - Symbol table with name resolution and UFCS support
+# - HIR type system (primitives, composites, references, user-defined)
+# - Dimension types for compile-time tensor checking
+# - Effect system
+
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.dynamic_identity.closure.{Closure}
+use compiler.common.assurance.representation_manifest_v1.{RepresentationDeclarationV1}
+use compiler.hir.hir_definitions.{HirFunction, HirClass, HirStruct, HirEnum, HirBitfield, HirTrait, HirImpl, HirConst, HirStaticAssert, HirAopAdvice, HirDiBinding, HirArchRule, HirMockDecl}
+use compiler.hir.hir_symbol_table_methods.*
+use std.string_core.{char_code}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+
+# ============================================================================
+# HIR Module Structure
+# ============================================================================
+
+struct HirModule:
+    """Complete HIR module."""
+    name: text
+    path: text
+    imports: [HirImport]
+    exports: [text]
+    domain_blocks: [HirDomainBlock]
+    symbols: SymbolTable
+    functions: Dict<SymbolId, HirFunction>
+    gpu_function_targets: Dict<text, text>
+    gpu_function_backend_orders: Dict<text, text>
+    classes: Dict<SymbolId, HirClass>
+    structs: Dict<SymbolId, HirStruct>
+    enums: Dict<SymbolId, HirEnum>
+    bitfields: Dict<SymbolId, HirBitfield>
+    traits: Dict<SymbolId, HirTrait>
+    impls: [HirImpl]
+    constants: Dict<SymbolId, HirConst>
+    static_asserts: [HirStaticAssert]   # Static assertions evaluated at compile time
+    aop_advices: [HirAopAdvice]
+    di_bindings: [HirDiBinding]
+    arch_rules: [HirArchRule]
+    mock_decls: [HirMockDecl]
+    types: [text]
+    # Keep existing field positions stable; append defaulted metadata only.
+    extend_enums: [HirExtendEnum] = []
+    representation_declarations: [RepresentationDeclarationV1] = []
+    # Explicit source-module contract, independent of ambient build policy.
+    # Cache admission must reject disagreement with the current module surface.
+    nogc_strict: bool = false
+    # Published only after the production strict-effect gate accepts every
+    # function. Rows are module-local declaration SymbolIds, never name guesses.
+    nogc_param_effects_checked: bool = false
+    nogc_param_effect_symbol_ids: [i64] = []
+    nogc_param_effects: [[text]] = []
+    # Logical attribute access sites of `@node_tree` classes (data plan W2b).
+    # Metadata only: lowering never reads it, so MIR code is unchanged.
+    attr_sites: [HirAttrAccessV1] = []
+    # Exact local SymbolId.id: true explicitly annotated, false inferred.
+    # Absent keys mean unknown provenance, never inferred by default.
+    local_annotation_provenance: Dict<i64, bool> = {}
+    # Non-owning rows for imported structs, keyed by the importer's SymbolId:
+    # identity only (name, visibility, span, generic flag); `fields` is always
+    # empty, the layout stays with the declaring module. Never part of
+    # `structs`: MIR treats `structs` as this module's own declarations.
+    imported_layouts: Dict<SymbolId, HirStruct> = {}
+
+struct HirExtendEnum:
+    """One `complete:`/`dyn:` section of an `extend <Enum>:` declaration."""
+    target: text
+    closure: Closure
+    constructors: [HirExtendConstructor]
+    span: Span
+
+struct HirExtendConstructor:
+    """`provider.Name(payload, ...)` inside an `extend` section."""
+    provider: text
+    name: text
+    payload_types: [Type]
+    span: Span
+
+struct HirImport:
+    """Import declaration."""
+    module_path: text
+    items: [HirImportItem]
+    is_lazy: bool
+    span: Span
+
+struct HirImportItem:
+    """Single imported item."""
+    name: text
+    alias: text?
+    resolved: SymbolId?     # Resolved after linking
+
+struct HirDomainBlock:
+    """Raw top-level domain block carried into HIR metadata."""
+    kind: text
+    payload: text
+    context: text
+    span: Span
+
+# ============================================================================
+# Symbol Table
+# ============================================================================
+
+struct SymbolId:
+    """Unique identifier for a symbol."""
+    id: i64
+
+impl SymbolId:
+    static fn new(id: i64) -> SymbolId:
+        SymbolId(id: id)
+
+    fn is_valid() -> bool:
+        self.id >= 0
+
+struct HirSymbol:
+    """Symbol table entry."""
+    id: SymbolId
+    name: text
+    kind: SymbolKind
+    type_: HirType?
+    scope: ScopeId
+    span: Span
+    visibility: Visibility
+    is_public: bool
+    is_mutable: bool
+    defining_module: text?   # Which module defined this symbol (for visibility checking)
+    builtin_method_tag: i64  # Scalar BuiltinMethodTag value.
+    # Explicit generic marker: type-parameter count of a callable symbol
+    # (0 = not generic). Set from the module surface for imported generic
+    # functions, whose `type_` is deliberately nil; consumers read this instead of inferring "generic" from a missing type.
+    generic_param_count: i64 = 0
+    # Immutable declaration origin, never a requester/export permission bit.
+    # Unknown is empty; scoped/member visibility remains independently typed.
+    declaration_modifier_v1: text = ""
+    declaration_source_path_v1: text = ""
+    declaration_projection_key_v1: text = ""
+    declaration_owner_v1: text = ""
+    # Independent declaration evidence: no return annotation must not erase
+    # parameter types. None means unknown, Some([]) means known zero arity.
+    # Named identities belong to this symbol table, never a foreign table.
+    declared_param_types_v1: [HirType]? = None
+
+pub val BUILTIN_METHOD_NONE = 0
+pub val BUILTIN_METHOD_STR_STRIP = 1
+pub val BUILTIN_METHOD_STR_LINES = 2
+val BUILTIN_METHOD_STR_LEN = 3
+val BUILTIN_METHOD_STR_CONTAINS = 4
+val BUILTIN_METHOD_STR_STARTS_WITH = 5
+# Assigned by HIR only after lexical lookup misses a builtin constructor.
+pub val BUILTIN_METHOD_RESULT_OK = 6
+pub val BUILTIN_METHOD_RESULT_ERR = 7
+
+fn hir_builtin_method_tag(qualified_name: text) -> i64:
+    # This classifier runs while building the compiler itself. Keep it wholly
+    # scalar: staged text equality would admit a frozen Rust runtime CGU and a
+    # second LLVM option registry into the successor.
+    val name_len = qualified_name.len()
+    if name_len < 7:
+        return BUILTIN_METHOD_NONE
+    if char_code(qualified_name[0]) != 115 or char_code(qualified_name[1]) != 116 or char_code(qualified_name[2]) != 114 or char_code(qualified_name[3]) != 46:
+        return BUILTIN_METHOD_NONE
+    if name_len == 7 and char_code(qualified_name[4]) == 108 and char_code(qualified_name[5]) == 101 and char_code(qualified_name[6]) == 110:
+        return BUILTIN_METHOD_STR_LEN
+    if name_len == 9 and char_code(qualified_name[4]) == 115 and char_code(qualified_name[5]) == 116 and char_code(qualified_name[6]) == 114 and char_code(qualified_name[7]) == 105 and char_code(qualified_name[8]) == 112:
+        return BUILTIN_METHOD_STR_STRIP
+    if name_len == 9 and char_code(qualified_name[4]) == 108 and char_code(qualified_name[5]) == 105 and char_code(qualified_name[6]) == 110 and char_code(qualified_name[7]) == 101 and char_code(qualified_name[8]) == 115:
+        return BUILTIN_METHOD_STR_LINES
+    if name_len == 12 and char_code(qualified_name[4]) == 99 and char_code(qualified_name[5]) == 111 and char_code(qualified_name[6]) == 110 and char_code(qualified_name[7]) == 116 and char_code(qualified_name[8]) == 97 and char_code(qualified_name[9]) == 105 and char_code(qualified_name[10]) == 110 and char_code(qualified_name[11]) == 115:
+        return BUILTIN_METHOD_STR_CONTAINS
+    if name_len == 15 and char_code(qualified_name[4]) == 115 and char_code(qualified_name[5]) == 116 and char_code(qualified_name[6]) == 97 and char_code(qualified_name[7]) == 114 and char_code(qualified_name[8]) == 116 and char_code(qualified_name[9]) == 115 and char_code(qualified_name[10]) == 95 and char_code(qualified_name[11]) == 119 and char_code(qualified_name[12]) == 105 and char_code(qualified_name[13]) == 116 and char_code(qualified_name[14]) == 104:
+        return BUILTIN_METHOD_STR_STARTS_WITH
+    BUILTIN_METHOD_NONE
+
+fn hir_symbol_visibility_or_private(visibility: Visibility) -> Visibility:
+    # Streaming transfer in older self-host compilers can zero a non-optional
+    # enum field. Preserve every valid scoped visibility; an invalid payload
+    # must fail closed to file-private rather than reaching the HIR cache codec
+    # as a non-enum value or accidentally widening access.
+    match visibility:
+        case Visibility.Public: Visibility.Public
+        case Visibility.Peer: Visibility.Peer
+        case Visibility.Up: Visibility.Up
+        case Visibility.Internal: Visibility.Internal
+        case Visibility.Package: Visibility.Package
+        case Visibility.Private: Visibility.Private
+        case _: Visibility.Private
+
+"""Kind of symbol."""
+enum SymbolKind:
+    Function
+    Method
+    Variable
+    Parameter
+    Field
+    Class
+    Struct
+    Enum
+    EnumVariant
+    Trait
+    TypeAlias
+    TypeParam
+    Const
+    Module
+    Import
+
+# ============================================================================
+# Method Resolution (UFCS Support)
+# ============================================================================
+
+"""How a method call was resolved.
+
+Supports UFCS (Uniform Function Call Syntax) where `x.method()` can resolve to:
+1. Instance method on x's type (highest priority)
+2. Trait method implemented by x's type
+3. Free function `method(x)` where first param matches x's type (UFCS)
+
+Examples:
+    x.map()  ->  InstanceMethod if x's class has map()
+    x.map()  ->  TraitMethod if x implements trait with map()
+    x.map()  ->  FreeFunction(map) if map(x) exists and first param matches
+"""
+enum CollectionBuiltinOperation:
+    ArrayMap
+    ArrayFilter
+
+enum MethodResolution:
+    # Direct method on the receiver's type
+    InstanceMethod(type_id: SymbolId, method_id: SymbolId)
+
+    # Method from an implemented trait
+    TraitMethod(trait_id: SymbolId, method_id: SymbolId)
+
+    # UFCS: Free function where receiver becomes first argument
+    # x.method(a, b) -> method(x, a, b)
+    FreeFunction(func_id: SymbolId)
+
+    # Static method on a type (no receiver)
+    # Type.method(a, b) - no self parameter
+    StaticMethod(type_id: SymbolId, method_id: SymbolId)
+
+    # Not yet resolved (before resolution pass)
+    Unresolved
+
+    # Compiler-owned builtin identity; never an invented user symbol ID.
+    # Append-only: existing cached resolution tags must retain their indices.
+    BuiltinCollection(operation: CollectionBuiltinOperation)
+
+impl MethodResolution:
+    fn is_resolved() -> bool:
+        """Check if method has been resolved."""
+        match self:
+            case Unresolved: false
+            case _: true
+
+    fn is_ufcs() -> bool:
+        """Check if this is a UFCS resolution (free function)."""
+        match self:
+            case FreeFunction(_): true
+            case _: false
+
+    fn get_symbol_id() -> SymbolId?:
+        """Get the resolved symbol ID if available.
+
+        Bare-lift accumulator: explicit Some(...) builds a heap Option box on
+        the stage4 native lane and if-val at the caller binds the BOX
+        un-unwrapped (bug doc 2026-07-23 family)."""
+        match self:
+            case InstanceMethod(_, method_id): method_id
+            case TraitMethod(_, method_id): method_id
+            case FreeFunction(func_id): func_id
+            case StaticMethod(_, method_id): method_id
+            case Unresolved: None
+            case BuiltinCollection(_): None
+
+struct ScopeId:
+    """Unique identifier for a scope."""
+    id: i64
+
+struct Scope:
+    """Lexical scope."""
+    id: ScopeId
+    parent: ScopeId?
+    kind: ScopeKind
+    symbols: Dict<text, i64>
+    # Per-spelling mutation identity, including tombstones after unbind. A
+    # same-SymbolId rebind must invalidate the old selected facade route.
+    binding_versions_v1: Dict<text, i64> = {}
+
+"""Kind of scope."""
+enum ScopeKind:
+    Module
+    Function
+    Block
+    Loop
+    Match
+    Class
+    Impl
+
+fn qualified_symbol_key(module_name: text, member_name: text) -> text:
+    """QTYPEIDX (2026-08-22): injective index key for a (module, member) pair.
+
+    `#` cannot occur in a module path or a member name, so unlike the `.`
+    join this cannot alias ("a.b", "c") onto ("a", "b.c")."""
+    module_name + "#" + member_name
+
+fn qualified_type_key(module_name: text, member_name: text) -> text:
+    _hir_symbol_owner_module(module_name) + "#" + member_name
+
+# `define_with_binding` / `pop_scope` recover an absent or out-of-range
+# `current_scope` to the root. In a correct execution that never fires, so
+# when it does the first occurrence per process is said once on stderr
+# instead of silently re-homing symbols into scope 0.
+var _hir_scope_root_fallback_noted_v1: bool = false
+
+fn _note_hir_scope_root_fallback_v1(site: text, scope_id: i64) -> ():
+    if not _hir_scope_root_fallback_noted_v1:
+        _hir_scope_root_fallback_noted_v1 = true
+        eprint("[hir-scope] {site}: current scope {scope_id} is absent from the symbol table; recovered to the root scope (noted once per process)\n")
+
+class SymbolTable:
+    """Symbol table for name resolution."""
+    symbols: Dict<i64, HirSymbol>
+    scopes: Dict<i64, Scope>
+    current_scope: ScopeId
+    next_symbol_id: i64
+    next_scope_id: i64
+    gpu_function_targets: Dict<text, text>
+    gpu_function_backend_orders: Dict<text, text>
+    qualified_functions: Dict<text, i64>
+    qualified_types: Dict<text, i64>
+    exact_symbols: Dict<text, i64>
+    # MODCALLIDX (2026-08-21): "{defining_module}#{name}" -> raw symbol id for
+    # every symbol that carries a defining_module, plus the same row under the
+    # name's last dotted segment. Answers field_module_callable in O(1); the
+    # sweep it replaces materialized Dict.keys() over the WHOLE symbol table
+    # per module-qualified expression, so the real 662-module closure paid
+    # O(bodies x exprs x symbols). Last write wins, matching the old
+    # reverse-order scan (latest registration answered).
+    module_callables: Dict<text, i64>
+    # Persistent root owner reused by reset_module. The Scope row is a small
+    # routing value; its symbol backing never crosses reset by value.
+    root_scope_symbols: Dict<text, i64>
+    # Module-owned structural-union identity shared by lowering and the later
+    # synthesis pass. Reverse ownership makes preferred-hash collisions loud
+    # to the allocator instead of silently aliasing two enums/variants.
+    structural_union_symbols: Dict<text, i64>
+    structural_union_owners: Dict<i64, text>
+
+impl SymbolTable:
+    static fn new() -> SymbolTable:
+        var root_scope_symbols: Dict<text, i64> = {}
+        var table = SymbolTable(
+            symbols: {},
+            scopes: {},
+            current_scope: ScopeId(id: 0),
+            next_symbol_id: 0,
+            next_scope_id: 1,
+            gpu_function_targets: {},
+            gpu_function_backend_orders: {},
+            qualified_functions: {},
+            qualified_types: {},
+            exact_symbols: {},
+            module_callables: {},
+            root_scope_symbols: root_scope_symbols,
+            structural_union_symbols: {},
+            structural_union_owners: {}
+        )
+        # Create root scope (direct mutation avoids copy-modify-reassign bug)
+        table.scopes[0] = Scope(
+            id: ScopeId(id: 0),
+            parent: None,
+            kind: ScopeKind.Module,
+            symbols: root_scope_symbols,
+            binding_versions_v1: {}
+        )
+        table
+
+    me reset_module():
+        """Reset module-local symbol state without replacing this table."""
+        # Do not call clear() through a Dict-typed class field here. On the
+        # staged native path that receiver can lose its Dict type and dispatch
+        # as a string operation, leaving stale names alive while the scalar id
+        # counters below restart at zero. Fresh field stores are unambiguous.
+        self.root_scope_symbols = {}
+        self.symbols = {}
+        self.scopes = {}
+        self.gpu_function_targets = {}
+        self.gpu_function_backend_orders = {}
+        self.qualified_functions = {}
+        self.qualified_types = {}
+        self.exact_symbols = {}
+        self.module_callables = {}
+        self.structural_union_symbols = {}
+        self.structural_union_owners = {}
+        self.current_scope = ScopeId(id: 0)
+        self.next_symbol_id = 0
+        self.next_scope_id = 1
+        self.scopes[0] = Scope(
+            id: ScopeId(id: 0), parent: None,
+            kind: ScopeKind.Module, symbols: self.root_scope_symbols,
+            binding_versions_v1: {})
+
+    fn module_snapshot() -> SymbolTable:
+        """A distinct owner of this module's containers, for its HirModule.
+
+        SymbolTable is a class, so storing the lowerer's table itself made
+        every HirModule alias ONE object; the next reset_module repointed it,
+        leaving each module reading the last module's symbols at MIR time.
+        The containers are moved by reference, not copied: reset_module
+        replaces the lowerer's fields, so after that this snapshot is their
+        only owner."""
+        SymbolTable(
+            symbols: self.symbols,
+            scopes: self.scopes,
+            current_scope: self.current_scope,
+            next_symbol_id: self.next_symbol_id,
+            next_scope_id: self.next_scope_id,
+            gpu_function_targets: self.gpu_function_targets,
+            gpu_function_backend_orders: self.gpu_function_backend_orders,
+            qualified_functions: self.qualified_functions,
+            qualified_types: self.qualified_types,
+            exact_symbols: self.exact_symbols,
+            module_callables: self.module_callables,
+            root_scope_symbols: self.root_scope_symbols,
+            structural_union_symbols: self.structural_union_symbols,
+            structural_union_owners: self.structural_union_owners
+        )
+
+    me register_gpu_function_metadata(name: text, target: text, backend_order: text):
+        self.gpu_function_targets[name] = target
+        self.gpu_function_backend_orders[name] = backend_order
+
+    fn has_gpu_function_metadata(name: text) -> bool:
+        self.gpu_function_targets.has(name)
+
+    fn gpu_function_target(name: text) -> text:
+        if self.gpu_function_targets.has(name): self.gpu_function_targets[name] else: ""
+
+    fn gpu_function_backend_order(name: text) -> text:
+        if self.gpu_function_backend_orders.has(name): self.gpu_function_backend_orders[name] else: ""
+
+    me define(name: text, kind: SymbolKind, type_: HirType?, span: Span, visibility: Visibility, is_mutable: bool, defining_module: text?) -> SymbolId:
+        """Define and lexically bind a new symbol in the current scope."""
+        # Deliberately NOT a `bind_lexical: bool = true` default parameter:
+        # the Rust seed fills omitted defaults only for directly named free
+        # functions and same-module methods (hir/lower/expr/calls.rs,
+        # expr/mod.rs), so the ~115 cross-module `symbols.define(...)` calls
+        # passed an unset register. Measured on the Windows stage-2 binary:
+        # the module-level define of `tag_i64s` saw bind_lexical=false and was
+        # never bound, so every same-module call/param was "unresolved name".
+        self.define_with_binding(name, kind, type_, span, visibility, is_mutable, defining_module, true)
+
+    me define_with_binding(name: text, kind: SymbolKind, type_: HirType?, span: Span, visibility: Visibility, is_mutable: bool, defining_module: text?, bind_lexical: bool) -> SymbolId:
+        """Define a new symbol in current scope.
+
+        For type-level symbols (Class, Struct, Enum, Trait, TypeAlias): first-write-wins.
+        If the name is already bound in the current scope and the existing entry's
+        defining_module matches, return the existing id (idempotent re-register).
+        If a different module already registered the name, the first registration
+        wins and this call is a no-op (returns the existing id).
+        For non-type symbols (Variable, Parameter, Field, etc.) always create a
+        new entry so shadowing and overloading work as before.
+        """
+        # First-write-wins for type-level symbols
+        val is_type_symbol = match kind:
+            case SymbolKind.Class: true
+            case SymbolKind.Struct: true
+            case SymbolKind.Enum: true
+            case SymbolKind.Trait: true
+            case SymbolKind.TypeAlias: true
+            case _: false
+
+        # Same range-then-membership check `lookup_binding_scope_raw_v1` uses
+        # (see its comment). Scope 0 is present in a table from `new()` or
+        # `reset_module()`, and push_scope inserts every id below
+        # `next_scope_id`, but an interface-pruned table
+        # (`hir_interface_scope_prune_v1`) keeps only the current-scope chain
+        # and the root, so an in-range `current_scope` can still be absent.
+        # Out of range or absent, the bracket reads below would read a
+        # missing key (0 natively; ud2 "field access on nil receiver").
+        # Recovering to the root scope is the behaviour-preserving repair:
+        # in every correct execution the guard is a no-op, and scope 0 is
+        # the scope a flat/bootstrap symbol table is supposed to be in anyway.
+        # doc/08_tracking/bug/stage3_symboltable_lookup_ud2_field_access_nil_receiver_2026-08-06.md
+        if self.current_scope.id < 0 or self.current_scope.id >= self.next_scope_id or not self.scopes.has(self.current_scope.id):
+            _note_hir_scope_root_fallback_v1("define_with_binding", self.current_scope.id)
+            self.current_scope = ScopeId(id: 0)
+
+        # A lexical spelling is only a binding, never a type identity.  Two
+        # modules may both export `class Cell`; retain a distinct canonical
+        # declaration for each owner and let the first short spelling remain
+        # the unqualified binding in this scope.
+        val is_canonical_class = kind == SymbolKind.Class
+        if is_type_symbol:
+            if is_canonical_class:
+                if val owner = defining_module:
+                    val canonical_id = self.lookup_qualified_type_raw(owner, name)
+                    if canonical_id >= 0:
+                        val canonical_symbol = SymbolId(id: canonical_id)
+                        # A dependency may allocate the canonical class before
+                        # its local declaration, with lexical binding disabled.
+                        # Reusing its identity must still honor this declaration's
+                        # binding request, matching the allocation path below.
+                        if bind_lexical:
+                            if not self.exact_symbols.has(name):
+                                self.exact_symbols[name] = canonical_id
+                            self.bind_local_type_if_free(name, canonical_symbol)
+                        return canonical_symbol
+            # SCOPEROW (2026-08-22): probe the scope row IN PLACE. `val scope =
+            # self.scopes[id]` copied the Scope value (VT_OBJECT_FIELD_CLONES
+            # exactly 1 per define on the seed) on every type-symbol define.
+            # contains_key, not `.get(name) != nil`: compiled Simple's Dict.get
+            # yields None for a miss and `None != nil` is true, which sent a
+            # first define into the bracket read below (dict key not found).
+            if self.scopes[self.current_scope.id].symbols.contains_key(name) and not is_canonical_class:
+                # Already registered — return the existing id (first-write-wins).
+                # Bracket-index read: same stage4 lane hardening as `lookup`.
+                return SymbolId(id: self.scopes[self.current_scope.id].symbols[name])
+
+        var raw_id = self.next_symbol_id
+        # Zero overhead on the ordinary compact lane beyond one scalar compare;
+        # if normal allocation ever reaches reserved structural-union IDs, skip
+        # owners instead of aliasing them.
+        if raw_id >= 900000000:
+            while self.structural_union_owners.contains_key(raw_id):
+                raw_id = raw_id + 1
+        val id = SymbolId(id: raw_id)
+        self.next_symbol_id = raw_id + 1
+
+        val retained_visibility = hir_symbol_visibility_or_private(visibility)
+        val symbol = HirSymbol(
+            id: id,
+            name: name,
+            kind: kind,
+            type_: type_,
+            scope: self.current_scope,
+            span: span,
+            visibility: retained_visibility,
+            is_public: retained_visibility == Visibility.Public,
+            is_mutable: is_mutable,
+            defining_module: defining_module,
+            builtin_method_tag: hir_builtin_method_tag(name),
+            generic_param_count: 0,
+            declaration_modifier_v1: "",
+            declaration_source_path_v1: "",
+            declaration_projection_key_v1: "",
+            declaration_owner_v1: "",
+            declared_param_types_v1: None
+        )
+
+        self.symbols[raw_id] = symbol
+        if bind_lexical and not self.exact_symbols.has(name):
+            self.exact_symbols[name] = raw_id
+        if val defining_module_name = defining_module:
+            self.index_module_callable(defining_module_name, name, raw_id)
+            if is_canonical_class:
+                self.bind_qualified_type(defining_module_name, name, id)
+
+        # SCOPEIP (2026-08-21): write the scope's symbol dict IN PLACE. The
+        # read-modify-write round trip this replaces was mandatory because
+        # a nested assignment target was unsupported; it is supported now
+        # (344f277cc45), and the round trip copied the whole scope row on
+        # every define -- 1,529 defines for one module in the real closure.
+        # Preserve the first unqualified spelling.  Qualified lookup reaches
+        # the canonical declaration above, including aliases and re-exports.
+        if bind_lexical and (not is_canonical_class or not self.scopes[self.current_scope.id].symbols.contains_key(name)):
+            self.advance_binding_version_v1(self.current_scope.id, name)
+            self.scopes[self.current_scope.id].symbols[name] = raw_id
+            if self.current_scope.id == 0:
+                self.root_scope_symbols[name] = raw_id
+
+        id
+
+    me bind_qualified_function(module_name: text, member_name: text, id: SymbolId):
+        # QTYPEIDX (2026-08-22): first binding wins, same as the append-only
+        # scan this replaces. See lookup_qualified_type_raw for the key shape.
+        val key = qualified_symbol_key(module_name, member_name)
+        if self.qualified_functions.contains_key(key):
+            return
+        self.qualified_functions[key] = id.id
+
+    fn lookup_qualified_function(module_name: text, member_name: text) -> SymbolId?:
+        val raw_id = self.lookup_qualified_function_raw(module_name, member_name)
+        if raw_id >= 0:
+            return SymbolId(id: raw_id)
+        None
+
+    fn lookup_qualified_function_raw(module_name: text, member_name: text) -> i64:
+        """Native-safe scalar qualified-function lookup, including id zero."""
+        val key = qualified_symbol_key(module_name, member_name)
+        if self.qualified_functions.contains_key(key):
+            return self.qualified_functions[key]
+        -1
+
+    me bind_qualified_type(module_name: text, member_name: text, id: SymbolId):
+        # QTYPEIDX (2026-08-22): first binding wins, matching the append-only
+        # parallel-array scan this replaces (which returned early on a hit and
+        # therefore never overwrote an existing row).
+        val key = qualified_type_key(module_name, member_name)
+        if self.qualified_types.contains_key(key):
+            return
+        self.qualified_types[key] = id.id
+
+    me bind_local_type_if_free(name: text, id: SymbolId):
+        """Publish a lexical alias without changing canonical ownership."""
+        if not self.scopes[self.current_scope.id].symbols.contains_key(name):
+            self.advance_binding_version_v1(self.current_scope.id, name)
+            self.scopes[self.current_scope.id].symbols[name] = id.id
+            if self.current_scope.id == 0:
+                self.root_scope_symbols[name] = id.id
+
+    fn local_type_binding_raw(name: text) -> i64:
+        """Raw id bound to `name` in the current scope, or -1."""
+        if not self.scopes[self.current_scope.id].symbols.contains_key(name):
+            return -1
+        self.scopes[self.current_scope.id].symbols[name]
+
+    me unbind_local_type(name: text):
+        """Drop the current scope's unqualified binding of `name` (and its
+        exact-name index) so the next `define` allocates a fresh declaration.
+        Qualified bindings are untouched, so the previous owner stays
+        reachable through its module-qualified name.
+
+        NOTE: `exact_symbols` is ONE table-wide index, not per scope, so this
+        also drops the name for every scope. Only call it at module scope
+        (the declare pass), never from a nested scope."""
+        if self.scopes[self.current_scope.id].symbols.contains_key(name):
+            self.advance_binding_version_v1(self.current_scope.id, name)
+            self.scopes[self.current_scope.id].symbols.remove(name)
+            if self.current_scope.id == 0:
+                self.root_scope_symbols.remove(name)
+        if self.exact_symbols.has(name):
+            self.exact_symbols.remove(name)
+
+    me rebind_local_type(name: text, id: SymbolId):
+        """Make `id` the current scope's unqualified binding of `name`."""
+        self.advance_binding_version_v1(self.current_scope.id, name)
+        self.scopes[self.current_scope.id].symbols[name] = id.id
+        if self.current_scope.id == 0:
+            self.root_scope_symbols[name] = id.id
+        self.exact_symbols[name] = id.id
+
+    fn lookup_qualified_type(module_name: text, member_name: text) -> SymbolId?:
+        val raw_id = self.lookup_qualified_type_raw(module_name, member_name)
+        if raw_id >= 0:
+            return SymbolId(id: raw_id)
+        None
+
+    fn lookup_qualified_type_raw(module_name: text, member_name: text) -> i64:
+        """Native-safe qualified type lookup.
+
+        Keep the hot lowering boundary scalar: staged native code can corrupt
+        a value-type ``SymbolId`` carried inside ``Optional`` even though the
+        exact dictionary entry is valid. The return stays a raw ``i64``; only
+        the CONTAINER changed.
+
+        QTYPEIDX (2026-08-22): O(1) Dict probe. This used to linear-scan three
+        parallel arrays with two text comparisons per row, so every query cost
+        O(qualified bindings) -- and 65% of queries are MISSES, which always
+        pay the full length. `materialize_imported_callable_dependency` issues
+        up to three of these per named type per imported callable per importing
+        module, so HIR import lowering paid O(modules x callables x deps x
+        bindings): 1,496,719 queries / 1,251,806 misses across one stage-1
+        build, and `callable_deps` alone (5,241,657ms) was the single largest
+        exclusive term in the whole HIR phase profile, ~3.4ms per query.
+
+        The Dict was already maintained in lockstep by `bind_qualified_type`
+        (its only writer) and is the ONLY form the HIR codec serializes -- the
+        arrays were dropped on every round trip -- so the Dict was already the
+        more authoritative store. The `#` separator makes the key injective:
+        `.` allowed ("a.b", "c") and ("a", "b.c") to collide.
+        doc/08_tracking/bug/hir_qualified_type_lookup_linear_scan_2026-08-22.md
+        """
+        val key = qualified_type_key(module_name, member_name)
+        if self.qualified_types.contains_key(key):
+            return self.qualified_types[key]
+        -1
+
+    me push_scope(kind: ScopeKind) -> ScopeId:
+        """Push a new scope."""
+        val raw_id = self.next_scope_id
+        val id = ScopeId(id: raw_id)
+
+        # Insert BEFORE advancing `next_scope_id`, so the counter never
+        # leads the dict: every id below `next_scope_id` was inserted. That
+        # makes the range check a cheap first filter, NOT a substitute for
+        # membership: an interface-pruned table (`hir_interface_scope_prune_v1`
+        # keeps only the current-scope chain and the root) has gaps below
+        # `next_scope_id`. Every by-id reader (`lookup_binding_scope_raw_v1`,
+        # `binding_version_v1`, `lookup_local_or_invalid`, `define`,
+        # `pop_scope`, `mir_visible_scalar_traits_v1`) checks the range and
+        # then `self.scopes.has(id)`, and treats a gap as a miss.
+        self.scopes[raw_id] = Scope(
+            id: id,
+            parent: Some(self.current_scope),
+            kind: kind,
+            symbols: {},
+            binding_versions_v1: {}
+        )
+        self.next_scope_id = raw_id + 1
+
+        self.current_scope = id
+        id
+
+    me pop_scope():
+        """Pop current scope."""
+        # Same range-then-membership check as `lookup()`/`define()`. An
+        # out-of-range or pruned (absent) `current_scope` here would read a
+        # missing key on the bracket read below (ud2 "field access on nil
+        # receiver"); there is no parent to walk to in that state, so reset
+        # to the root scope.
+        if self.current_scope.id < 0 or self.current_scope.id >= self.next_scope_id or not self.scopes.has(self.current_scope.id):
+            _note_hir_scope_root_fallback_v1("pop_scope", self.current_scope.id)
+            self.current_scope = ScopeId(id: 0)
+            return
+        val scope = self.scopes[self.current_scope.id]
+        match scope.parent:
+            case Some(parent):
+                self.current_scope = parent
+            case None:
+                pass
+
+# ============================================================================
+# HIR Types
+# ============================================================================
+
+struct HirType:
+    """Type in HIR."""
+    kind: HirTypeKind
+    span: Span
+
+"""Type kind."""
+enum HirTypeKind:
+    # Primitive types
+    Int(bits: i64, signed: bool)    # i8, i16, i32, i64, u8, u16, u32, u64
+    Float(bits: i64)                 # f32, f64
+    Bool
+    Char
+    Str
+    Unit                             # ()
+
+    # Composite types
+    Tuple(elements: [HirType])
+    Array(element: HirType, size: i64?)
+    Slice(element: HirType)
+    Dict(key: HirType, value: HirType)
+
+    # Reference types
+    Ref(inner: HirType, mutable: bool)
+    Ptr(inner: HirType, mutable: bool)
+    Optional(inner: HirType)
+    Result(ok: HirType, err: HirType)
+
+    # User-defined types
+    Named(symbol: SymbolId, args: [HirType])
+    TypeParam(name: text, bounds: [HirType])
+
+    # Union types
+    Union(members: [HirType])        # A | B | C
+
+    # Trait types
+    DynTrait(trait_: SymbolId)       # dyn Trait (trait object for dynamic dispatch)
+
+    # Function types
+    Function(params: [HirType], ret: HirType, effects: [Effect])
+
+    # Associated type projection: T.Item where T: Iterator
+    Projection(base: HirType, assoc_name: text)
+
+    # Isolated (move-only) capability: `iso T` / bitwise_not(T) surface syntax.
+    # LANE ISO1 (2026-07-29): previously erased to Infer at lowering (see
+    # hir_lowering/types.spl); now carried through so MIR lowering can emit a
+    # real Move at iso-typed variable-to-variable binding sites and the NLL
+    # borrow checker can report use-after-move for it. Wraps the inner type
+    # so every existing consumer that does not special-case Isolated still
+    # sees a well-formed HirType via the wildcard match arm (transparent
+    # fallback), matching the pre-existing behavior for any code path that
+    # has not yet been taught about the capability.
+    Isolated(inner: HirType)
+
+    # Special
+    # Type inference variable with level for HM generalization
+    # - id: unique identifier for the variable
+    # - level: scope level at which the variable was created
+    #   Higher level = more recently introduced, can be generalized
+    Infer(id: i64, level: i64)
+    Error
+    Never                            # ! type (never returns)
+    Any                              # Any type (top type, type erasure)
+
+    # Tensor and Layer types (for dimension checking)
+    Tensor(element: HirType, dims: [DimExpr], device: DeviceType?)
+    Layer(input: [DimExpr], output: [DimExpr])
+
+    # No-GC ownership sigils (doc/05_design/language/misc/memory.md). Appended
+    # to preserve discriminants. Produced ONLY for modules in the opt-in
+    # strict mode (`@no_gc(strict)` / SIMPLE_NOGC_STRICT=1); default-mode
+    # lowering keeps the legacy Ref / Ptr / Infer, so the bootstrap closure
+    # sees no new kind.
+    Unique(inner: HirType)           # &T  unique owner
+    Shared(inner: HirType)           # *T  shared (Rc) owner
+    Weak(inner: HirType)             # -T  weak observer
+    # Explicit nil singleton type: the annotation written `nil` (parser
+    # keyword TOK_KW_NIL -> TYPE_NIL, flat bridge -> Named("nil")). Distinct
+    # from Unit (()/void/unit) and from an Optional's absence state (None is
+    # a constructor, not this type). Its only value is the nil literal,
+    # materialized at MIR/backend level as the tagged SplValue word constant
+    # 3 (see 50.mir MirTypeKind.Nil). unresolved_type_declared_nowhere_family
+    # 2026-08-01 (p2_28): previously the name had no HIR mapping at all and
+    # hard-errored as "unresolved type: nil". Appended to preserve
+    # discriminants, matching the ownership sigils above.
+    Nil                              # nil
+
+pub fn hir_type_kind_ownership_name(kind: HirTypeKind) -> text:
+    """Ownership/pointer reading of a HIR type, for diagnostics and specs."""
+    match kind:
+        case Unique(_): "unique"
+        case Shared(_): "shared"
+        case Weak(_): "weak"
+        case Ref(_, mutable): if mutable: "ref_mut" else: "ref"
+        case Ptr(_, mutable): if mutable: "ptr_mut" else: "ptr"
+        case Infer(_, _): "infer"
+        case _: ""
+
+fn hir_type_metadata_symbol_free(type_: HirType) -> bool:
+    # A global name-keyed cache may transport primitive/composite shapes, but
+    # cannot transport a Named/DynTrait ID or inference variable without its
+    # defining SymbolTable. Consumer-local signatures own those types.
+    match type_.kind:
+        case Named(_, _) | DynTrait(_) | Infer(_, _) | TypeParam(_, _): return false
+        case Tuple(items) | Union(items):
+            for item in items:
+                if not hir_type_metadata_symbol_free(item): return false
+        case Array(inner, _) | Slice(inner) | Ref(inner, _) | Ptr(inner, _) | Optional(inner) | Isolated(inner):
+            return hir_type_metadata_symbol_free(inner)
+        case Unique(inner) | Shared(inner) | Weak(inner):
+            return hir_type_metadata_symbol_free(inner)
+        case Dict(left, right) | Result(left, right):
+            return hir_type_metadata_symbol_free(left) and hir_type_metadata_symbol_free(right)
+        case Function(params, ret, _):
+            for param in params:
+                if not hir_type_metadata_symbol_free(param): return false
+            return hir_type_metadata_symbol_free(ret)
+        case Projection(base, _): return hir_type_metadata_symbol_free(base)
+        case Tensor(elem, _, _): return hir_type_metadata_symbol_free(elem)
+        case _: ()
+    true
+
+impl HirType:
+    static fn named(name: text) -> HirType:
+        """Build a primitive HirType from its canonical name (i64, u32, f64, bool, unit, usize).
+        Used by backends to convert MIR types to HirType for layout computation."""
+        val kind = match name:
+            case "i64": HirTypeKind.Int(64, true)
+            case "i32": HirTypeKind.Int(32, true)
+            case "i16": HirTypeKind.Int(16, true)
+            case "i8": HirTypeKind.Int(8, true)
+            case "u64": HirTypeKind.Int(64, false)
+            case "u32": HirTypeKind.Int(32, false)
+            case "u16": HirTypeKind.Int(16, false)
+            case "u8": HirTypeKind.Int(8, false)
+            case "usize": HirTypeKind.Int(64, false)
+            case "isize": HirTypeKind.Int(64, true)
+            case "f64": HirTypeKind.Float(64)
+            case "f32": HirTypeKind.Float(32)
+            case "bool": HirTypeKind.Bool
+            case "unit": HirTypeKind.Unit
+            case _: HirTypeKind.Int(64, true)
+        HirType(kind: kind, span: Span.empty())
+
+# ============================================================================
+# Dimension Types (for compile-time dimension checking)
+# ============================================================================
+
+struct DimExpr:
+    """Dimension expression for tensor shape checking."""
+    kind: DimExprKind
+    span: Span
+
+"""Dimension expression kind."""
+enum DimExprKind:
+    Literal(value: i64)                     # 784
+    Named(name: text, lo: i64?, hi: i64?)   # batch: 1..128
+    Var(id: i64)                            # Inference variable
+    Dynamic                                  # Runtime only
+    Broadcast                                # Broadcasting dimension
+    ConstParam(name: text)                  # Reference to const generic
+    # Arithmetic operations
+    Add(left: DimExpr, right: DimExpr)
+    Mul(left: DimExpr, right: DimExpr)
+    Div(left: DimExpr, right: DimExpr)
+
+impl DimExpr:
+    static fn literal(value: i64, span: Span) -> DimExpr:
+        DimExpr(kind: DimExprKind.Literal(value), span: span)
+
+    static fn named(name: text, span: Span) -> DimExpr:
+        DimExpr(kind: DimExprKind.Named(name, None, None), span: span)
+
+    static fn named_range(name: text, lo: i64, hi: i64, span: Span) -> DimExpr:
+        # Give scalar Option payloads their declared type before the enum call.
+        val lower_bound: i64? = Some(lo)
+        val upper_bound: i64? = Some(hi)
+        DimExpr(kind: DimExprKind.Named(name, lower_bound, upper_bound), span: span)
+
+    static fn var(id: i64, span: Span) -> DimExpr:
+        DimExpr(kind: DimExprKind.Var(id), span: span)
+
+    static fn dynamic(span: Span) -> DimExpr:
+        DimExpr(kind: DimExprKind.Dynamic, span: span)
+
+    fn is_literal() -> bool:
+        match self.kind:
+            case Literal(_): true
+            case _: false
+
+    fn get_literal() -> i64?:
+        match self.kind:
+            case Literal(v): Some(v)
+            case _: None
+
+"""Device type for tensors."""
+enum DeviceType:
+    CPU
+    CUDA(id: i64)
+    Vulkan(id: i64)
+
+"""Memory space for GPU memory allocation."""
+enum MemorySpace:
+    Global      # Device global memory (accessible from host)
+    Shared      # Workgroup shared memory (fast, limited size)
+    Local       # Thread-local memory (registers/private)
+    Constant    # Read-only constant memory (cached)
+    Uniform     # Vulkan uniform buffer (read-only, broadcast)
+
+struct LayerType:
+    """Type for neural network layers with input/output shapes."""
+    input_shape: [DimExpr]
+    output_shape: [DimExpr]
+    params: [ParamShape]
+    device: DeviceType?
+
+struct ParamShape:
+    """Shape of a trainable parameter in a layer."""
+    name: text
+    shape: [DimExpr]
+    trainable: bool
+
+impl LayerType:
+    static fn new(input: [DimExpr], output: [DimExpr]) -> LayerType:
+        LayerType(
+            input_shape: input,
+            output_shape: output,
+            params: [],
+            device: None
+        )
+
+    static fn with_device_of(layer: LayerType, device: DeviceType) -> LayerType:
+        LayerType(
+            input_shape: layer.input_shape,
+            output_shape: layer.output_shape,
+            params: layer.params,
+            device: Some(device)
+        )
+
+struct Effect:
+    """Effect annotation."""
+    kind: EffectKind
+    span: Span
+
+"""Effect kind."""
+enum EffectKind:
+    Pure            # No side effects
+    IO              # I/O operations
+    Async           # Async operations
+    Throws(type_: HirType)  # Can throw error
+    Mutates         # Mutates state
+    Allocates       # Heap allocation
+    Custom(name: text)
+    # Inference could not classify the effect (fail-closed marker).
+    # Appended LAST: the HIR codec tags variants positionally.
+    Unknown
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+# ============================================================================
+# Attribute access sites (data plan W2b, doc/03_plan/compiler/data/
+# data_attributes_layout_containers_xray_2026-11-06.md sections 3.3, 9.1).
+# One row per logical access to a field of a `@node_tree` class: a read, a
+# committed write, a compound update (one read-modify-write), or a
+# constructor initializer. Generated or physical loads are not sites.
+# ============================================================================
+enum HirAttrAccessKindV1:
+    Read
+    Write
+    Init
+    ReadModifyWrite
+
+fn hir_attr_access_kind_name_v1(kind: HirAttrAccessKindV1) -> text:
+    match kind:
+        case HirAttrAccessKindV1.Read: "read"
+        case HirAttrAccessKindV1.Write: "write"
+        case HirAttrAccessKindV1.Init: "init"
+        case HirAttrAccessKindV1.ReadModifyWrite: "read_modify_write"
+
+struct HirAttrAccessV1:
+    # `<module>:<function>@<symbol id>#<ordinal>`; ordinals follow HIR
+    # visit order within one function.
+    site_id: text
+    kind: HirAttrAccessKindV1
+    tree: text
+    class_name: text
+    attr: text
+    function: text
+    span: Span
+
+export HirAttrAccessKindV1, HirAttrAccessV1, hir_attr_access_kind_name_v1
+export HirModule, HirImport, HirImportItem, HirDomainBlock
+export SymbolId, HirSymbol, SymbolKind, MethodResolution, CollectionBuiltinOperation
+export ScopeId, Scope, ScopeKind, SymbolTable
+export HirType, HirTypeKind
+export hir_type_metadata_symbol_free
+export DimExpr, DimExprKind
+export DeviceType, MemorySpace, LayerType, ParamShape
+
+# ============================================================================
+# Optional payload accessor
+# ============================================================================
+
+@unsafe(reason: "raw enum discriminant probe; -1 is the not-an-enum sentinel", capabilities: [ffi])
+extern fn rt_enum_discriminant(value: HirTypeKind) -> i64
+
+# Payload of an `Optional` whose inner type is a CONTAINER (Dict/Array/Slice),
+# else nil.
+#
+# Discriminant-guarded before the `match`, the same idiom every
+# `parser_type_kind_*` accessor uses: a qualified-arm match against an enum
+# value built through a different import spelling of the same module silently
+# falls to the wildcard on some lanes, and both callers of this helper also
+# import `TypeKind`, which has colliding variant names.
+#
+# CONTAINER-only on purpose. Typing an unannotated `val x = f()` as the bare
+# payload when `f` returns `T?` is what a human writes by hand (see the
+# `val map: Dict<text, any> = json_to_object(obj)` bindings in
+# src/lib/common/json/object_ops.spl), but doing it for EVERY optional return
+# would change what `.?` and `unwrap()` see on hundreds of bindings, and there
+# is no test lane that native-builds, so no suite would catch a regression.
+# Containers are the case where the loss is fatal rather than merely
+# imprecise: it surfaces as "#143 for-in over non-array iterables".
+# doc/08_tracking/bug/for_in_optional_initialized_local_loses_collection_type_2026-08-24.md
+fn _hir_optional_container_payload(t: HirType) -> HirType?:
+    val tk: HirTypeKind = t.kind
+    if rt_enum_discriminant(tk) != rt_enum_discriminant(HirTypeKind.Optional(t)):
+        return None
+    val inner: HirType? = match tk:
+        case HirTypeKind.Optional(payload): payload
+        case _: nil
+    if not inner.?:
+        return None
+    val inner_t: HirType = inner ?? t
+    val ik: HirTypeKind = inner_t.kind
+    val ik_disc = rt_enum_discriminant(ik)
+    if ik_disc == rt_enum_discriminant(HirTypeKind.Dict(inner_t, inner_t)):
+        return inner_t
+    if ik_disc == rt_enum_discriminant(HirTypeKind.Array(inner_t, None)):
+        return inner_t
+    if ik_disc == rt_enum_discriminant(HirTypeKind.Slice(inner_t)):
+        return inner_t
+    None
+
+export Effect, EffectKind
+export _hir_optional_container_payload
+# ============================================================================

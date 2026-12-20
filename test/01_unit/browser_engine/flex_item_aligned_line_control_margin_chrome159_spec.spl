@@ -1,0 +1,97 @@
+"""
+## Purpose and audience
+Purpose: Pin the review follow-ups of the inline LayoutUnit pens
+(#14450 / #14476 / #14485) against Chrome 159:
+- An aligned line in a block INSIDE a flex or grid item, at any depth,
+  aligns in that item's exact content box. Chrome rounds a flex item's
+  cumulative edges onto the LayoutUnit grid: thirds of 1000 px lie at
+  333.328125 and 666.671875, so a centred `<p>` in the middle item centres
+  in a 333.34375 px box. The engine took the item's fractional left but
+  kept a whole-px right edge (`<p>` in a `flex:1` item), or skipped the
+  item altogether (a grid item's own line after a 99.25px track).
+- A sized `<button>` with a fractional margin-left that does not move the
+  box (`margin-left:10.4px;width:80.2px`, 10.4..90.6) paints 81 px wide.
+- A form control starts at the line's exact pen plus its margin fraction
+  whatever its own text-align is (`ll ` + `margin-left:10.5px;
+  text-align:center`: 20.13, painted from 20; the engine: 21).
+- At k = 4 a control's margin-left fraction reaches its text as the
+  sub-device rest (`margin-left:10.3px`: 41.2 device px, box at 41).
+Audience: web renderer Draw IR text pen and the inline loop.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, k = 1 and 4). Probes are the first and
+last pixel of each 30 px row where base 7f38b0fb5e0 differed from Chrome;
+the expected (r,g,b) is Chrome's at that device pixel. Tolerance 8 per
+channel (the catalog's mismatch threshold).
+
+| AC | page | base px (1x / 4x) |
+|----|------|-------------------|
+| 1-2 | centred / right `<p>` in three `flex:1` items, nested, grid item | 1292 / 9343 |
+| 3-4 | button margin 10.4 + width 80.2 / 80.3; control margin 10.5 / 10.3 | 252 / 1148 |
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-006 — an aligned line inside a flex or grid item uses the item's exact LayoutUnit content box at any depth; an atomic inline's margin-left fraction reaches its painted width, its box start and its text pen whether or not the box moved and whatever its own text-align is.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_ITEMS: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} p{{margin:0;height:30px}} .f{{display:flex;width:1000px}} .f>div{{flex:1}}</style></head><body><div class=f><div><p style=\"text-align:center\">Alpha</p></div><div><p style=\"text-align:center\">Alpha</p></div><div><p style=\"text-align:center\">Alpha</p></div></div><div class=f><div><p style=\"text-align:right\">Alpha</p></div><div><p style=\"text-align:right\">Alpha</p></div><div><p style=\"text-align:right\">Alpha</p></div></div><div class=f><div><div><p style=\"text-align:center\">Alpha</p></div></div><div><div><p style=\"text-align:center\">Alpha</p></div></div><div></div></div><div style=\"display:grid;grid-template-columns:99.25px 1fr;width:1000px\"><div></div><div><p style=\"text-align:center\">Alpha</p></div></div><div style=\"display:grid;grid-template-columns:99.25px 1fr;width:1000px\"><div></div><div style=\"height:30px;text-align:center\">Alpha</div></div></body></html>"
+
+val PAGE_CONTROLS: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} .r{{height:30px}}</style></head><body><div class=r><button style=\"margin-left:10.4px;width:80.2px\">Alpha</button></div><div class=r><button style=\"margin-left:10.4px;width:80.3px\">Alpha</button></div><div class=r>ll <input style=\"margin-left:10.5px;text-align:center\"></div><div class=r><input style=\"margin-left:10.3px\" value=\"Alpha\"></div><div class=r>ll <select style=\"margin-left:10.3px\"><option>Alpha</option></select></div><div class=r>ll <input style=\"margin-left:10.5px;text-align:right\"></div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_w: i32, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, css_w, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((css_w * k * css_h * k) as i64)
+    expect(_probe_text(px, css_w * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "An aligned line inside a flex or grid item uses the item's exact content box (Chrome 159)":
+    it "AC-1: 1x, centred / right <p> in thirds of 1000 px, nested blocks, a grid item":
+        _check(PAGE_ITEMS, 1000, 160, 1, [[158, 3], [830, 14], [302, 33], [647, 44], [158, 63], [497, 74], [541, 123], [547, 134]], [[255, 255, 231], [87, 167, 231], [239, 191, 119], [239, 255, 255], [255, 255, 231], [207, 247, 255], [255, 255, 231], [239, 255, 255]])
+
+    it "AC-2: 4x, the same lines on the 1/256 grid":
+        _check(PAGE_ITEMS, 1000, 160, 4, [[637, 9], [1987, 58], [1235, 129], [2585, 178], [637, 249], [1987, 298], [2169, 489], [2186, 538]], [[189, 189, 189], [122, 122, 122], [255, 255, 255], [0, 0, 0], [189, 189, 189], [122, 122, 122], [150, 150, 150], [247, 247, 247]])
+
+describe "An atomic inline's margin-left fraction reaches its box and its text (Chrome 159)":
+    it "AC-3: 1x, button margin 10.4 + width 80.2 / 80.3 and a centred / right input after `ll `":
+        _check(PAGE_CONTROLS, 400, 200, 1, [[87, 0], [89, 20], [87, 30], [89, 50], [21, 60], [204, 80], [21, 150], [204, 170]], [[118, 118, 118], [162, 162, 162], [118, 118, 118], [162, 162, 162], [118, 118, 118], [255, 255, 255], [118, 118, 118], [255, 255, 255]])
+
+    it "AC-4: 4x, input / select with margin-left 10.3":
+        _check(PAGE_CONTROLS, 400, 200, 4, [[96, 381], [190, 420], [138, 496], [233, 535]], [[150, 150, 150], [205, 205, 205], [230, 230, 230], [224, 224, 224]])

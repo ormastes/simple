@@ -1,0 +1,916 @@
+# Unified Database Library - Core Module
+#
+# ⚠️ WARNING: DO NOT MANUALLY EDIT DATABASE FILES
+# ⚠️ All database updates MUST use this library's atomic operations
+# ⚠️ Direct file writes to .sdn files will cause race conditions and data corruption
+#
+# Provides shared infrastructure for Bug DB, Test DB, and Feature DB:
+# - StringInterner: Efficient string deduplication
+# - SdnTable/SdnRow: In-memory SDN table representation
+# - SdnDatabase: Base class for all databases
+#
+# CORRECT USAGE:
+#   use std.database.bug (create_bug_database)
+#   var db = create_bug_database("doc/08_tracking/bug/bug_db.sdn")
+#   db.add_bug(bug)
+#   db.save()  // Atomic operation with locking
+#
+# INCORRECT USAGE (FORBIDDEN):
+#   use app.io (file_write)
+#   file_write("doc/08_tracking/bug/bug_db.sdn", content)  // ❌ Race condition!
+
+use nogc_sync_mut.database.atomic (FileLock, atomic_write, atomic_write_exclusive, atomic_read)
+use std.convert (try_parse_int, try_parse_i32)
+
+use std.nogc_sync_mut.database.csm_seal.{csm_load_body, csm_seal_add, csm_seal_prune, csm_writer_algo}
+use nogc_sync_mut.database.wal (WriteAheadLog, WalEntry, WalEntryType, wal_payload_to_row)
+use nogc_sync_mut.database.db_metrics (DbMetrics)
+# Minimal StringId definition (avoids external dependency during bootstrap)
+struct StringId:
+    value: i32
+
+# Direct extern declarations for bootstrap runtime compatibility
+# (use app.io.{...} import doesn't resolve reliably in bootstrap interpreter)
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_file_exists(path: text) -> bool
+use std.io_runtime.{file_rename}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_lock, file_unlock, file_atomic_write_bytes_durable}
+# Canonical text read: std.io_runtime's single blessed `pub fn file_read`; absent
+# or unreadable still yields "" for this module's callers. Not redefined here
+# (doc/08_tracking/bug/file_read_has_23_definitions_with_two_return_types_2026-08-16.md).
+use std.io_runtime.{file_read}
+fn file_write(path: text, content: text) -> bool:
+    rt_file_write_text(path, content)
+fn file_exists(path: text) -> bool:
+    rt_file_exists(path)
+
+# ============================================================================
+# StringInterner - Efficient string deduplication
+# ============================================================================
+
+class StringInterner:
+    str_to_id: Dict<text, i32>    # string -> id mapping
+    id_to_str: Dict<i32, text>    # id -> string mapping
+    next_id: StringId
+
+    # Create empty interner
+    static fn empty() -> StringInterner:
+        StringInterner(str_to_id: {}, id_to_str: {}, next_id: StringId(value: 0))
+
+    # Intern a string, return its ID
+    me intern(s: text) -> i32:
+        if self.str_to_id.contains_key(s):
+            self.str_to_id[s]
+        else:
+            val id = self.next_id.value
+            self.str_to_id[s] = id
+            self.id_to_str[id] = s
+            self.next_id = StringId(value: self.next_id.value + 1)
+            id
+
+    # Get string by ID
+    fn get(id: i32) -> text?:
+        if self.id_to_str.contains_key(id):
+            Some(self.id_to_str[id])
+        else:
+            nil
+
+    # Lookup string by ID (alias for get)
+    fn lookup(id: i32) -> text?:
+        self.get(id)
+
+    # Get ID by string (forward lookup)
+    fn get_id(s: text) -> i32?:
+        if self.str_to_id.contains_key(s):
+            Some(self.str_to_id[s])
+        else:
+            nil
+
+    # Get all (id, string) pairs
+    fn all_strings() -> Dict<i32, text>:
+        self.id_to_str
+
+    # Uniquely-named accessor for the save path. Several classes named
+    # `StringInterner` used to co-load under the test-runner lane and the
+    # seed interpreter resolves class members by NAME across modules, so
+    # shared names (all_strings/to_sdn/len/get) could dispatch into the
+    # wrong class body and abort test-result persistence with a semantic
+    # error. The colliders were renamed, but keep the save path on a name
+    # that exists only here so a future same-name class cannot break it.
+    # See doc/08_tracking/bug/
+    # interp_class_name_collision_breaks_test_db_persistence_2026-08-10.md
+    fn db_interner_pairs() -> Dict<i32, text>:
+        self.id_to_str
+
+    # Load from SDN table
+    static fn from_sdn(table: SdnTable) -> StringInterner:
+        var interner = StringInterner(str_to_id: {}, id_to_str: {}, next_id: StringId(value: 0))
+        for row in table.rows:
+            if val Some(id_str) = row.get("id"):
+                if val Some(value) = row.get("value"):
+                    # Fail-closed: `.to_int()` never yields nil (see get_i32),
+                    # so a malformed id would be admitted as 0. Skip it instead.
+                    val parsed = try_parse_int(id_str)
+                    if parsed == nil:
+                        continue
+                    val id: i64 = parsed ?? 0
+                    if id >= 0:
+                        interner.str_to_id[value] = id
+                        interner.id_to_str[id] = value
+                        if id >= interner.next_id.value:
+                            interner.next_id = StringId(value: id + 1)
+        interner
+
+    # Export to SDN table
+    fn to_sdn() -> SdnTable:
+        val table = SdnTable(name: "strings", columns: ["id", "value"], rows: [], index: {})
+        for (id, value) in self.id_to_str:
+            val row = SdnRow(fields: {}, _version: 0)
+            row.set("id", "{id}")
+            row.set("value", value)
+            table.add_row(row)
+        table
+
+# Hidden row field holding raw extra fields of an overwide legacy row.
+pub fn sdn_opaque_tail_key() -> text:
+    "__opaque_tail"
+
+# ============================================================================
+# SdnRow - Single row in SDN table
+# ============================================================================
+
+struct SdnRow:
+    fields: Dict<text, text>
+    _version: i64
+
+    # Create empty row
+    static fn empty() -> SdnRow:
+        SdnRow(fields: {}, _version: 0)
+
+    # Get field value
+    fn get(column: text) -> text?:
+        if self.fields.contains_key(column):
+            Some(self.fields[column])
+        else:
+            nil
+
+    # Get as i32
+    #
+    # FAIL-CLOSED. Was `value.to_int()` + `if parsed == nil` -- a dead guard:
+    # `.to_int()` is typed `i64?` but its runtime (rt_string_to_int) returns a
+    # plain int64_t and can never produce nil, so "abc" was admitted as 0.
+    # `try_parse_i32` genuinely returns nil (and range-checks). The value is
+    # returned bare, never `Some(...)`: wrapping an i64 in an explicit Some
+    # multiplies the payload by 8 on the JIT backend.
+    fn get_i32(column: text) -> i32?:
+        val value = self.get(column)?
+        val parsed = try_parse_i32(value)
+        if parsed == nil:
+            return None
+        val n: i64 = parsed ?? 0
+        n.to_i32()
+
+    # Get as i64 -- fail-closed, see get_i32 above.
+    fn get_i64(column: text) -> i64?:
+        val value = self.get(column)?
+        val parsed = try_parse_int(value)
+        if parsed == nil:
+            return None
+        val n: i64 = parsed ?? 0
+        n
+
+    # Get as f64
+    fn get_f64(column: text) -> f64?:
+        val value = self.get(column)?
+        Some(value.to_float())
+
+    # Get as bool
+    fn get_bool(column: text) -> bool?:
+        val value = self.get(column)?
+        if value == "true":
+            Some(true)
+        elif value == "false":
+            Some(false)
+        else:
+            nil
+
+    # Set field value
+    me set(column: text, value: text):
+        self.fields[column] = value
+
+    # Deep copy row contents so native callers do not rely on struct copies
+    fn copy() -> SdnRow:
+        val row = SdnRow(fields: {}, _version: 0)
+        for (column, value) in self.fields:
+            row.set(column, value)
+        row
+
+    # Check if has column
+    fn has_column(column: text) -> bool:
+        self.fields.contains_key(column)
+
+
+# An in-place update replaces the declared columns only. An overwide legacy
+# row's opaque tail (its extra raw fields) is not part of any typed record, so
+# a writer that rebuilds the row from typed fields (BugDatabase.update_bug)
+# would silently drop it; keep the current tail unless the new row sets one.
+# bug_database_roundtrip_drops_overwide_legacy_rows_2026_10_27
+pub fn sdn_row_keep_opaque_tail(current: SdnRow, row: SdnRow) -> SdnRow:
+    val key = sdn_opaque_tail_key()
+    if not current.has_column(key) or row.has_column(key):
+        return row
+    val tail = current.get(key) ?? ""
+    val kept = SdnRow(fields: {}, _version: row._version)
+    for (column, value) in row.fields:
+        kept.set(column, value)
+    kept.set(key, tail)
+    kept
+
+# ============================================================================
+# SdnTable - In-memory representation of SDN table
+# ============================================================================
+
+class SdnTable:
+    name: text
+    columns: [text]
+    rows: [SdnRow]
+    index: Dict<text, i64>      # Primary key -> row index
+
+    # Create new table
+    static fn new(name: text, columns: [text]) -> SdnTable:
+        SdnTable(name: name, columns: columns, rows: [], index: {})
+
+    # Parse from SDN format
+    static fn parse(content: text) -> SdnTable?:
+        val lines: [text] = content.split("\n")
+        if lines.len() == 0:
+            return None
+
+        # Find table header line (format: "table_name |col1, col2, col3|")
+        var header_idx = -1
+        var table_name: text = ""
+        var columns: [text] = []
+
+        var i = 0
+        while i < lines.len():
+            val line = lines[i]
+            val trimmed = line.trim()
+            if trimmed.contains("|") and not trimmed.starts_with("#"):
+                # Parse header
+                val parts: [text] = trimmed.split("|")
+                if parts.len() != 3:
+                    return None
+                if parts[2].trim() != "":
+                    return None
+                table_name = parts[0].trim()
+                val col_part = parts[1].trim()
+                if table_name == "" or col_part == "":
+                    return None
+                # NOTE: Cannot chain .split().map() - bootstrap runtime bug
+                val raw_cols: [text] = col_part.split(",")
+                columns = raw_cols.map(&:trim)
+                header_idx = i
+                break
+            i = i + 1
+
+        if header_idx == -1:
+            return None
+
+        # Parse rows
+        # Cycle-173: bind-once family throughout -- measured on
+        # candidate-seednew as EMPTY parsed tables (0 rows) for a DB whose
+        # header parsed fine, because the bare lines[i] element read drew
+        # (every row then mismatched the column count and was silently
+        # skipped) and the bare columns[j]/parts[j] reads could do the same
+        # on the next draw. The row body must never be silently dropped:
+        # an empty bugs table surfaces downstream as 'unknown canonical bug
+        # ID' with the id printing correctly.
+        val table = SdnTable(name: table_name, columns: columns, rows: [], index: {})
+        val columns_parsed: [text] = columns
+        val row_bound: i64 = lines.len()
+        for raw_i in (header_idx + 1)..row_bound:
+            val i: i64 = raw_i
+            val raw_line: text = lines[i]
+            val line = raw_line.trim()
+            if line == "" or line.starts_with("#"):
+                continue
+
+            # Parse row with quote-aware CSV splitting
+            # Handles quoted values that contain commas
+            val parts = split_sdn_row(line)
+            # Underwide rows are corrupt: fail closed. Overwide legacy rows keep
+            # their extra raw fields as an opaque tail so a save round trip is
+            # lossless (bug_database_roundtrip_drops_overwide_legacy_rows_2026_10_27).
+            if parts.len() < columns_parsed.len():
+                return None
+
+            val row = SdnRow(fields: {}, _version: 0)
+            if parts.len() > columns_parsed.len():
+                var tail: [text] = []
+                var k = columns_parsed.len()
+                while k < parts.len():
+                    tail.push(parts[k].trim())
+                    k = k + 1
+                row.set(sdn_opaque_tail_key(), tail.join(", "))
+            var j = 0
+            while j < columns_parsed.len():
+                val col: text = columns_parsed[j]
+                val raw_value: text = parts[j]
+                val value = raw_value.trim()
+                # Strip surrounding quotes if present
+                val unquoted = strip_quotes(value)
+                row.set(col, unquoted)
+                j = j + 1
+
+            table.add_row(row)
+
+        Some(table)
+
+    # Export to SDN format
+    fn to_sdn() -> text:
+        var parts: [text] = []
+        parts.push("{self.name} |")
+        parts.push(self.columns.join(", "))
+        parts.push("|\n")
+
+        for row in self.rows:
+            parts.push("    ")
+            var values: [text] = []
+            for col in self.columns:
+                val value = row.get(col) ?? ""
+                val formatted = quote_if_needed(value)
+                values.push(formatted)
+            parts.push(values.join(", "))
+            if row.has_column(sdn_opaque_tail_key()):
+                val opaque_tail = row.get(sdn_opaque_tail_key()) ?? ""
+                parts.push(", ")
+                parts.push(opaque_tail)
+            parts.push("\n")
+
+        parts.join("")
+
+    # Name of the primary-key column.
+    #
+    # Only the `strings` table literally has an `id` column; every other table
+    # in the test DB keys on its FIRST column (`run_id`, `test_id`, ...). Keying
+    # lookups on a hardcoded "id" made update_row/get_row/mark_deleted match
+    # nothing at all, so every in-place update was silently dropped — test runs
+    # stayed `running` forever. See
+    # doc/08_tracking/bug/test_db_update_row_keys_nonexistent_id_column_2026-08-21.md
+    fn primary_key_column() -> text:
+        for col in self.columns:
+            if col == "id":
+                return "id"
+        if self.columns.len() > 0:
+            return self.columns[0]
+        "id"
+
+    # Add row
+    me add_row(row: SdnRow) -> bool:
+        # If has primary key, add to index
+        val id = row.get(self.primary_key_column())
+        if id.?:
+            self.index[id ?? ""] = self.rows.len()
+
+        # Bootstrap/native field receivers can mutate a copy of `self.rows`.
+        # Read-modify-write the array back explicitly.
+        var rows = self.rows
+        rows.push(row)
+        self.rows = rows
+        true
+
+    # Update row by primary key, reporting a LOST WRITE as an error.
+    #
+    # Prefer this over `update_row`: a caller that wanted to change a row and
+    # matched nothing has lost data, and the old bool return was discarded at
+    # every call site — which is precisely why the `"id"` key defect stayed
+    # invisible for days.
+    me update_row_checked(key: text, row: SdnRow) -> Result<(), text>:
+        val pk = self.primary_key_column()
+        var i = 0
+        while i < self.rows.len():
+            val current = self.rows[i]
+            val current_row: SdnRow = current
+            if current_row.get(pk) == Some(key):
+                self.rows[i] = sdn_row_keep_opaque_tail(current_row, row)
+                self.index[key] = i
+                return Ok(())
+            i = i + 1
+        Err("lost write: table '{self.name}' has no row with {pk}={key}")
+
+    # Update row by primary key.
+    #
+    # Kept for call sites where a miss is legitimate (upserts). A miss is still
+    # never silent: it is announced on stderr as well as returned as `false`.
+    me update_row(key: text, row: SdnRow) -> bool:
+        match self.update_row_checked(key, row):
+            case Ok(_): true
+            case Err(reason):
+                print "[db] {reason}"
+                false
+
+    # Update row only if current version matches expected_version (optimistic locking)
+    me update_row_if(key: text, row: SdnRow, expected_version: i64) -> Result<bool, text>:
+        val pk = self.primary_key_column()
+        var i = 0
+        while i < self.rows.len():
+            val current = self.rows[i]
+            val current_row: SdnRow = current
+            if current_row.get(pk) == Some(key):
+                if current_row._version != expected_version:
+                    return Err("version mismatch: expected {expected_version}, got {current_row._version}")
+                val new_row = SdnRow(fields: sdn_row_keep_opaque_tail(current_row, row).fields, _version: expected_version + 1)
+                self.rows[i] = new_row
+                self.index[key] = i
+                return Ok(true)
+            i = i + 1
+        Ok(false)
+
+    # Get row by primary key
+    fn get_row(key: text) -> SdnRow?:
+        # Cycle-173: bind-once family. The bare for-in over the SdnRow array
+        # arrived erased (cycle-71 ANY-transport) and the bare key reads at
+        # the Option compare drew on candidate-seednew -- the scan then never
+        # matched a row that IS present, surfacing as 'unknown canonical bug
+        # ID' in the workaround refresh with the id printed correctly.
+        val key_lookup: text = key
+        val pk = self.primary_key_column()
+        val pk_lookup: text = pk
+        for raw_row in self.rows:
+            val row: SdnRow = raw_row
+            if row.get(pk_lookup) == Some(key_lookup):
+                return Some(row)
+        nil
+
+    # Soft delete (set valid=false)
+    me mark_deleted(key: text) -> bool:
+        val pk = self.primary_key_column()
+        var i = 0
+        while i < self.rows.len():
+            val current = self.rows[i]
+            val current_row: SdnRow = current
+            if current_row.get(pk) == Some(key):
+                # NOTE: self.rows[idx].set() modifies a copy in bootstrap runtime
+                # Must read, modify, write back
+                var row: SdnRow = current_row
+                row.set("valid", "false")
+                self.rows[i] = row
+                self.index[key] = i
+                return true
+            i = i + 1
+        false
+
+    # Delete row by primary key (alias for mark_deleted)
+    me delete_row(key: text) -> bool:
+        self.mark_deleted(key)
+
+    # Get all valid rows (where valid=true or no valid field)
+    fn valid_rows() -> [SdnRow]:
+        var result: [SdnRow] = []
+        for row in self.rows:
+            var include = true
+            if val Some(valid_str) = row.get("valid"):
+                include = valid_str != "false"
+            if include:
+                result.push(row)
+        result
+
+    # Clear all rows and index
+    me clear():
+        self.rows = []
+        self.index = {}
+
+    # Rebuild index after loading
+    me rebuild_index():
+        self.index = {}
+        var i = 0
+        while i < self.rows.len():
+            val row = self.rows[i]
+            val current_row: SdnRow = row
+            if val Some(id_value) = current_row.get("id"):
+                self.index[id_value] = i
+            i = i + 1
+
+# ============================================================================
+# SdnDatabase - Base class for all databases
+# ============================================================================
+
+class SdnDatabase:
+    path: text
+    interner: StringInterner
+    tables: Dict<text, SdnTable>
+    modified: bool
+    wal: WriteAheadLog?
+    metrics: DbMetrics?
+    # Only snapshot owners retain the exact text parsed before normalization.
+    _published_snapshot: text? = None
+    _snapshot_wal: text? = None
+
+    # Create new database
+    static fn new(path: text) -> SdnDatabase:
+        SdnDatabase(
+            path: path,
+            interner: StringInterner(str_to_id: {}, id_to_str: {}, next_id: StringId(value: 0)),
+            tables: {},
+            modified: false,
+            wal: None,
+            metrics: None
+        )
+
+    # Load existing database
+    static fn load(path: text) -> SdnDatabase?:
+        SdnDatabase.load_snapshot(path, false)
+
+    static fn load_snapshot(path: text, retain: bool) -> SdnDatabase?:
+        if not file_exists(path):
+            return None
+
+        var raw_content = ""
+        if retain:
+            match file_read_regular_no_follow_bounded(path, 500 * 1024 * 1024):
+                case Ok(data): raw_content = data
+                case Err(_): return None
+        else:
+            raw_content = file_read(path)
+        if raw_content == "":
+            return None
+
+        var content: text = raw_content
+        # Sidecar seal (<stem>.<algo>_<hex>.csm): fail-CLOSED on CORRUPT, and on
+        # MISSING for policy-listed files. See database/csm_seal.spl.
+        val sealed_body = csm_load_body(path, raw_content)
+        if sealed_body == nil:
+            return None
+        content = sealed_body ?? raw_content
+
+        var db = SdnDatabase(path: path, tables: {}, interner: StringInterner(str_to_id: {}, id_to_str: {}, next_id: StringId(value: 0)), modified: false, wal: None, metrics: None)
+
+        if retain:
+            db._published_snapshot = Some(raw_content)
+        val normalized: text = content.replace("\r\n", "\n")
+        val sections: [text] = normalized.split("\n\n")
+        for section in sections:
+            if section.trim() == "":
+                continue
+
+            val table_opt = parse_sdn_table(section)
+            if not table_opt.?:
+                if sdn_section_has_table_header(section):
+                    # A table-shaped section that fails parsing is corrupt.
+                    # Reject the whole database instead of silently saving a
+                    # smaller view that omits its malformed rows.
+                    return None
+                # Tracked SDN files may contain prose/report sections between
+                # tables. Ignore any section that does not parse as a table.
+                continue
+
+            match table_opt:
+                Some(table):
+                    # Special handling for strings table
+                    if table.name == "strings":
+                        db.interner = interner_from_sdn(table)
+                    else:
+                        table.rebuild_index()
+                        db.tables[table.name] = table
+                nil:
+                    pass
+
+        db.modified = false
+
+        # Replay WAL for crash recovery: re-apply any entries written after last checkpoint
+        var db_wal = WriteAheadLog.open(path)
+        var pending: [WalEntry] = []
+        if retain:
+            val journal = atomic_read(db_wal.path)
+            if val bytes = journal:
+                db._snapshot_wal = Some(bytes)
+                pending = db_wal.replay_content(bytes)
+            elif file_exists(db_wal.path):
+                return None
+        else:
+            pending = db_wal.replay()
+        if pending.len() > 0:
+            for entry in pending:
+                if entry.entry_type == WalEntryType.Insert or entry.entry_type == WalEntryType.Update:
+                    if db.tables.contains_key(entry.table_name):
+                        var t = db.tables[entry.table_name]
+                        val row_opt = wal_payload_to_row(entry.data, t.columns)
+                        match row_opt:
+                            Some(replayed_row):
+                                if entry.entry_type == WalEntryType.Update:
+                                    t.update_row(entry.row_key, replayed_row)
+                                else:
+                                    t.add_row(replayed_row)
+                                db.tables[entry.table_name] = t
+                            nil:
+                                pass
+                elif entry.entry_type == WalEntryType.Delete:
+                    if db.tables.contains_key(entry.table_name):
+                        var t = db.tables[entry.table_name]
+                        t.mark_deleted(entry.row_key)
+                        db.tables[entry.table_name] = t
+            db.modified = true
+        db.wal = Some(db_wal)
+
+        Some(db)
+
+    # Render one canonical SDN payload for both replacement and create-only
+    # publication. Keep the checksum and table ordering identical across both
+    # writer paths.
+    fn serialized_content() -> text:
+        var sections: [text] = []
+
+        # Write strings table first. Built via the uniquely-named
+        # db_interner_pairs() rather than interner.to_sdn(): shared method
+        # names on `StringInterner` can dispatch into a different co-loaded
+        # class of the same name (see note on db_interner_pairs) and abort
+        # the save with a semantic error.
+        val strings_table = SdnTable(name: "strings", columns: ["id", "value"], rows: [], index: {})
+        for (id, value) in self.interner.db_interner_pairs():
+            val row = SdnRow(fields: {}, _version: 0)
+            row.set("id", "{id}")
+            row.set("value", value)
+            strings_table.add_row(row)
+        sections.push(strings_table.to_sdn())
+
+        # Write all other tables
+        for (name, table) in self.tables:
+            val typed_table: SdnTable = table
+            sections.push(typed_table.to_sdn())
+
+        sections.join("\n\n") + "\n\n"
+
+    # Extended TestDB shares the OS sidecar lock used by TestDbFileLock.
+    # atomic_write uses a different create-exclusive marker at the same path,
+    # so publication here must not acquire that marker inside this lock.
+    me save_snapshot() -> bool:
+        val content = self.serialized_content()
+        val handle = file_lock(self.path + ".lock", 10)
+        if handle < 0: return false
+        # Take the journal marker second, just as append/checkpoint writers do.
+        var journal_lock = FileLock.for_file(self.path + ".wal")
+        if not journal_lock.try_acquire(10000):
+            val _ = file_unlock(handle)
+            return false
+        val published = self.publish_snapshot_locked(content)
+        journal_lock.release()
+        val released = file_unlock(handle)
+        published and released
+
+    me publish_snapshot_locked(content: text) -> bool:
+        val journal_path = self.path + ".wal"
+        if val before = self._snapshot_wal:
+            val now = file_read_regular_no_follow_bounded(journal_path, before.byte_len())
+            if now.is_err() or now.unwrap() != before: return false
+        elif file_exists(journal_path):
+            return false
+        if val expected = self._published_snapshot:
+            val current = file_read_regular_no_follow_bounded(self.path, expected.byte_len())
+            if current.is_err() or current.unwrap() != expected: return false
+            if csm_load_body(self.path, expected).is_none(): return false
+        elif file_exists(self.path):
+            return false
+
+        val seal = csm_seal_add(self.path, content, csm_writer_algo(self.path))
+        if seal == "": return false
+        val written = if self._published_snapshot.?:
+            file_atomic_write_bytes_durable(self.path, content.to_bytes())
+        else:
+            atomic_write_exclusive(self.path, content)
+        if not written: return false
+        csm_seal_prune(self.path, seal)
+        self._published_snapshot = Some(content)
+        if val loaded = self.wal:
+            var journal = loaded
+            val checkpoint = journal.write_checkpoint(true)
+            if checkpoint.is_none(): return false
+            self._snapshot_wal = checkpoint
+            self.wal = Some(journal)
+        self.modified = false
+        true
+
+    # Save to disk (atomic with file locking)
+    me save() -> bool:
+        val content = self.serialized_content()
+        # Seal first (old + new sidecars => MERGED_UNSEALED, still loadable), publish
+        # the data, then prune the stale seals.
+        val seal = csm_seal_add(self.path, content, csm_writer_algo(self.path))
+        if seal == "":
+            return false
+        if not atomic_write(self.path, content):
+            return false
+        csm_seal_prune(self.path, seal)
+
+        self.modified = false
+
+        # Checkpoint WAL now that main file is successfully written
+        match self.wal:
+            Some(wal):
+                var w = wal
+                val checkpoint_ok = w.checkpoint()
+                self.wal = Some(w)
+                if not checkpoint_ok:
+                    return false
+            nil:
+                pass
+
+        true
+
+    # Publish an initially absent database without replacing any path entry.
+    # Used when a nil load could mean either absence or unreadable contents:
+    # the exclusive no-replace publish is the atomic absence proof.
+    me save_exclusive() -> bool:
+        val content = self.serialized_content()
+        val seal = csm_seal_add(self.path, content, csm_writer_algo(self.path))
+        if seal == "":
+            return false
+        if not atomic_write_exclusive(self.path, content):
+            return false
+        csm_seal_prune(self.path, seal)
+        self.modified = false
+        true
+
+    # Get table by name
+    fn get_table(name: text) -> SdnTable?:
+        # Cycle-173: annotated binds for the name reads and the dict
+        # extraction (cycle-76/77 proven transport).
+        val name_lookup: text = name
+        if self.tables.contains_key(name_lookup):
+            val table: SdnTable = self.tables[name_lookup]
+            Some(table)
+        else:
+            nil
+
+    # Get mutable table reference
+    me get_table_mut(name: text) -> SdnTable?:
+        if self.tables.contains_key(name):
+            Some(self.tables[name])
+        else:
+            nil
+
+    # Add or update table
+    me set_table(name: text, table: SdnTable):
+        self.tables[name] = table
+        self.modified = true
+
+    # Add row to table (helper for common pattern)
+    me add_row_to_table(table_name: text, row: SdnRow) -> bool:
+        val table_opt = self.get_table_mut(table_name)
+        match table_opt:
+            Some(table_value):
+                var table = table_value
+                table.add_row(row)
+                self.set_table(table_name, table)
+                true
+            nil:
+                false
+
+    # Export a table to SDN text
+    fn export_table_sdn(name: text) -> text?:
+        if not self.tables.contains_key(name):
+            return None
+        val table: SdnTable = self.tables[name]
+        Some(table.to_sdn())
+
+    # Import a table from SDN text
+    me import_table_sdn(content: text) -> bool:
+        val table = parse_sdn_table(content)
+        match table:
+            Some(t):
+                t.rebuild_index()
+                self.tables[t.name] = t
+                self.modified = true
+                true
+            nil:
+                false
+
+    # String interning helpers
+    me intern(s: text) -> i32:
+        self.modified = true
+        self.interner.intern(s)
+
+    fn resolve(id: i32) -> text?:
+        self.interner.get(id)
+
+    # Validation - base checks applicable to all databases
+    # Returns list of issue descriptions. Subclasses should call this
+    # and add domain-specific checks.
+    fn validate() -> [text]:
+        var errors: [text] = []
+
+        # Check interner consistency
+        for (id, value) in self.interner.id_to_str:
+            if id < 0 or id >= self.interner.next_id.value:
+                errors.push("String interner: ID {id} out of bounds (max: {self.interner.next_id.value})")
+
+        # Check valid column in all tables
+        for (name, table) in self.tables:
+            for row_value in table.rows:
+                val row: SdnRow = row_value
+                val valid_opt = row.get("valid")
+                if val Some(valid_str) = valid_opt:
+                    if valid_str != "true" and valid_str != "false":
+                        val id = row.get("id") ?? "unknown"
+                        errors.push("Table '{name}' row '{id}': invalid valid value '{valid_str}'")
+
+        errors
+
+# ============================================================================
+# SDN Row Parsing Helpers (quote-aware CSV splitting)
+# ============================================================================
+
+# Split an SDN row line respecting quoted strings that may contain commas.
+# For example: '1, "hello, world", true' -> ["1", '"hello, world"', "true"]
+pub fn split_sdn_row(line: text) -> [text]:
+    var parts: [text] = []
+    var chars: [text] = []
+    var in_quotes = false
+    var i = 0
+
+    # Iterate over Unicode characters, not bytes. `line.len()` returns the byte
+    # count, but indexing (`line[i]`) is char-based, so a byte-bounded loop walks
+    # past the last char on multibyte input (e.g. an em-dash) and crashes with
+    # "string index out of bounds". `line.chars()` yields one char per slot.
+    val cs = line.chars()
+    while i < cs.len():
+        val ch = cs[i]
+        if ch == "\\" and in_quotes and i + 1 < cs.len():
+            # Backslash escapes the next character inside quotes: an escaped
+            # quote must not toggle quote state, matching the canonical
+            # scripts/check/check-bug-db-table-shape.shs field counter.
+            chars.push(ch)
+            chars.push(cs[i + 1])
+            i = i + 2
+        else:
+            if ch == '"':
+                in_quotes = not in_quotes
+                chars.push(ch)
+            elif ch == ',' and not in_quotes:
+                parts.push(chars.join(""))
+                chars = []
+            else:
+                chars.push(ch)
+            i = i + 1
+
+    # Add last field
+    if chars.len() > 0 or parts.len() > 0:
+        parts.push(chars.join(""))
+
+    if in_quotes:
+        return []
+
+    parts
+
+# True when a section begins with an SDN table-shaped header. This lets the
+# loader continue to ignore prose sections while rejecting malformed tables.
+@allow(primitive_api) # returns parsed-header predicate for loader callers
+pub fn sdn_section_has_table_header(section: text) -> bool:
+    val lines: [text] = section.split("\n")
+    for raw_line in lines:
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if not line.contains("|"):
+            continue
+        # SdnTable.parse treats the first non-comment pipe line as its header
+        # candidate and fails malformed candidates immediately.
+        return true
+    false
+
+# Strip surrounding double quotes from a value.
+# '"hello"' -> 'hello', 'plain' -> 'plain'
+pub fn strip_quotes(value: text) -> text:
+    # Slice by character count, not byte length. `value.len()` is the byte count,
+    # but slicing is char-based, so `value[1..(value.len() - 1)]` mis-slices (and
+    # silently yields empty) on multibyte content like an em-dash. `chars().len()`
+    # is the character count, so this strips exactly the two ASCII quote chars.
+    val n = value.chars().len()
+    if n >= 2 and value.starts_with('"') and value.ends_with('"'):
+        return value[1..(n - 1)]
+    value
+
+# Quote a value if it contains commas (for SDN export).
+fn quote_if_needed(value: text) -> text:
+    if value.contains(","):
+        return '"' + value + '"'
+    value
+
+# ============================================================================
+# Standalone wrappers for static methods (bootstrap runtime compatibility)
+# ============================================================================
+
+pub fn parse_sdn_table(content: text) -> SdnTable?:
+    SdnTable.parse(content)
+
+pub fn interner_from_sdn(table: SdnTable) -> StringInterner:
+    StringInterner.from_sdn(table)
+
+fn new_sdn_database(path: text) -> SdnDatabase:
+    SdnDatabase.new(path)
+
+fn load_sdn_database(path: text) -> SdnDatabase?:
+    SdnDatabase.load(path)
+
+# ============================================================================
+# Exports
+# ============================================================================

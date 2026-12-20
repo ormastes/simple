@@ -1,0 +1,57 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-APP
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+"""
+## Purpose and audience
+Purpose: Prove the tool-build coordinator skips the HIR warm-up pool for the
+bootstrap producer Hello (todo 887/894) along its real decision chain.
+Audience: compiler and bootstrap engineers who maintain this spec.
+"""
+# @req: REQ-APP-CLI-001 — stable requirement identity for this spec.
+# @cover src/app/cli/worker_hir_profile_v1.spl
+# @cover src/app/cli/native_build_main.spl
+
+use std.spec
+use std.spec.step
+use app.io.env_ops.{env_get, env_set}
+use app.cli.native_build_main.{native_build_authority_request_v1,
+    native_build_closure_publish_once_v1}
+use app.cli.worker_hir_profile_v1.{worker_hir_pool_skip_without_closure_v1,
+    worker_hir_pool_skip_unpublished_positional_v1}
+
+# todo 887/894: scripts/bootstrap/build-phase3-phase4.shs run_stage3_hello
+# compiles the Hello under SIMPLE_HIR_SHARDING=1 with this exact argv. A
+# builder without #14562 refused it ("no closure request published"); the lane
+# worked around it by unsetting the shard env (3890c7f4094). This pins the
+# coordinator's own chain (run_native_build_worker_inner): authority request
+# -> closure publish-once (which publishes nothing and clears any inherited
+# request for a positional entry) -> both skip predicates, so a builder built
+# from this source lowers the Hello's HIR in process instead of refusing.
+fn hello_gate_argv() -> [text]:
+    ["--target", "x86_64-unknown-linux-gnu", "--backend", "llvm",
+        "--runtime-bundle", "core-c-bootstrap", "--runtime-path", "build/rt",
+        "--mode", "one-binary", "--threads", "1", "--cache-dir", "build/hello/cache",
+        "test/04_smoke/bootstrap_hello_world.spl", "-o", "build/hello/hello"]
+
+describe "producer Hello gate skips the HIR warm-up pool (todo 887/894)":
+    it "publishes no closure request for the positional Hello and clears an inherited one":
+        # @req REQ-SSPEC-APP
+        step("Verify: the coordinator's publish-once leaves no request for the Hello")
+        val old_request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
+        val old_digest = env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? ""
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "/stale/request.sdn")
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", "stale")
+        val request = native_build_authority_request_v1(hello_gate_argv(), false)
+        expect(request.is_ok()).to_equal(true)
+        val args = request.unwrap().args
+        val published = native_build_closure_publish_once_v1(args, "build/hello/cache/frontend",
+            "policy", "simple", "")
+        expect(published.is_ok()).to_equal(true)
+        expect(published.unwrap()).to_equal(false)
+        val after = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
+        expect(after).to_equal("")
+        # The skip the coordinator takes at its HIR pool site (todo 894).
+        expect(worker_hir_pool_skip_without_closure_v1(args, "1")).to_equal(false)
+        expect(worker_hir_pool_skip_unpublished_positional_v1(args, after)).to_equal(true)
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST", old_request)
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", old_digest)

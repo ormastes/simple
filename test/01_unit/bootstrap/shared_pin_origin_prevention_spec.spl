@@ -1,0 +1,93 @@
+# Prevention guard for bootstrap_shared_pin_origin_relative_submodule_2026_11_30
+#
+# Verifies fail-closed origin mismatch detection on reused shared pins,
+# credential-bearing URL rejection without secret echo, and continued support
+# for standard SSH origins and originless local repositories.
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_exists}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{path_absolute}
+
+extern fn rt_getpid() -> i64
+
+fn _run_sh(cmd: text) -> (text, text, i64):
+    process_run("sh", ["-c", cmd])
+
+describe "bootstrap shared pin origin boundaries (prevention)":
+    it "refuses reused pin on origin mismatch, rejects credentials without echo, and supports SSH/originless":
+        step("Create host repo and initial shared pin")
+        val base = path_absolute(get_temp_dir() + "/simple-pin-prev-{rt_getpid()}").replace("\\", "/")
+        dir_remove_all(base)
+        val host = base + "/host"
+        val pins = base + "/pins"
+        expect(dir_create_all(host)).to_equal(true)
+        val setup = (
+            "set -eu\n" +
+            "cd '" + host + "'\n" +
+            "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\n" +
+            "git init -q\n" +
+            "git config user.email fixture@example.invalid\n" +
+            "git config user.name Fixture\n" +
+            "git remote add origin https://github.com/fixture/simple.git\n" +
+            "printf 'hi\\n' > README.md\n" +
+            "git add README.md\n" +
+            "git commit -qm 'init'\n"
+        )
+        expect(_run_sh(setup).2).to_equal(0)
+
+        val first_pin = _run_sh(
+            "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null " +
+            "sh scripts/bootstrap/bootstrap-pin-archive.shs '" + host + "' HEAD '" + pins + "'"
+        )
+        expect(first_pin.2).to_equal(0)
+        val pin = first_pin.0.trim()
+
+        step("Verify reused pin fails closed when pin origin drifts")
+        expect(_run_sh("git -C '" + pin + "' remote set-url origin https://github.com/unrelated/simple.git").2).to_equal(0)
+        val mismatch = _run_sh(
+            "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null " +
+            "sh scripts/bootstrap/bootstrap-pin-archive.shs '" + host + "' HEAD '" + pins + "'"
+        )
+        expect(mismatch.2).to_equal(2)
+        expect(mismatch.1).to_contain("existing source pin origin differs")
+
+        step("Verify standard SSH origin succeeds")
+        expect(_run_sh("git -C '" + host + "' remote set-url origin git@github.com:fixture/simple.git").2).to_equal(0)
+        expect(_run_sh("git -C '" + pin + "' remote set-url origin git@github.com:fixture/simple.git").2).to_equal(0)
+        val ssh_res = _run_sh(
+            "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null " +
+            "sh scripts/bootstrap/bootstrap-pin-archive.shs '" + host + "' HEAD '" + pins + "'"
+        )
+        expect(ssh_res.2).to_equal(0)
+
+        step("Verify originless local repository succeeds")
+        expect(_run_sh("git -C '" + host + "' remote remove origin").2).to_equal(0)
+        val local_res = _run_sh(
+            "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null " +
+            "sh scripts/bootstrap/bootstrap-pin-archive.shs '" + host + "' HEAD '" + base + "/originless'"
+        )
+        expect(local_res.2).to_equal(0)
+
+        step("Verify credential-bearing host origins fail closed without echoing secrets")
+        val cred_urls = [
+            "https://fixture-token@github.com/fixture/simple.git",
+            "ssh://fixture-user:fixture-password@github.com/fixture/simple.git"
+        ]
+        for url in cred_urls:
+            expect(_run_sh("git -C '" + host + "' config remote.origin.url '" + url + "'").2).to_equal(0)
+            val cred_parent = base + "/cred-refused"
+            val rej = _run_sh(
+                "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null " +
+                "sh scripts/bootstrap/bootstrap-pin-archive.shs '" + host + "' HEAD '" + cred_parent + "'"
+            )
+            expect(rej.2).to_equal(2)
+            expect(rej.1).to_contain("credential-bearing host origin")
+            expect(rej.0.contains("fixture-token")).to_equal(false)
+            expect(rej.1.contains("fixture-token")).to_equal(false)
+            expect(rej.0.contains("fixture-password")).to_equal(false)
+            expect(rej.1.contains("fixture-password")).to_equal(false)
+            expect(file_exists(cred_parent)).to_equal(false)
+
+        dir_remove_all(base)

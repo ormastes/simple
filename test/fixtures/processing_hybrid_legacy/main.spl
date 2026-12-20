@@ -1,0 +1,117 @@
+"""Retain an explicit host stage and a native or mixed scan in the same owner."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.processing_ir.{processing_ir_fill_u32, processing_ir_fill_rect_u32, processing_ir_outputs_equal}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.*
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin, ProcessingBackendProfile}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+fn complete(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> ProcessingSosixResult:
+    var attempts = 0
+    while attempts < 200000:
+        match executor.observe(ticket).unwrap():
+            case ProcessingObservation.Terminal(_): return executor.take_result(ticket).unwrap()
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: panic("hybrid fixture observed unknown completion")
+        attempts = attempts + 1
+    panic("hybrid fixture did not observe completion")
+
+fn exact_legacy(result: ProcessingSosixResult, expected: [u32]) -> bool:
+    if result.origin != ProcessingBackendOrigin.Host:
+        return false
+    if result.completion.completion.transferred != expected.len().to_u64() * 4u64:
+        return false
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: return false
+    match result.output:
+        case ProcessingCpuOutput.Legacy(actual): processing_ir_outputs_equal(actual, expected)
+        case _: false
+
+fn scan_placement(result: ProcessingSosixResult, profile: ProcessingBackendProfile) -> bool:
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice:
+            profile == ProcessingBackendProfile.CpuReference and result.origin == ProcessingBackendOrigin.Host
+        case ProcessingDeviceEvidence.Cuda(identity):
+            if identity <= 0: return false
+            if profile == ProcessingBackendProfile.CudaStrict:
+                return result.origin == ProcessingBackendOrigin.Cuda
+            profile == ProcessingBackendProfile.CudaHybrid and result.origin == ProcessingBackendOrigin.CudaThenHost
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            profile == ProcessingBackendProfile.VulkanHybrid and
+                result.origin == ProcessingBackendOrigin.VulkanThenHost and
+                identity.device_uuid.len() == 32 and identity.driver_uuid.len() == 32
+
+fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBackendProfile) -> i32:
+    val overflowing_extent = ProcessingCpuOperation.Legacy(
+        processing_ir_fill_rect_u32(2, 2, 9223372036854775807, 0, 0, 1, 1, 9u32))
+    if executor.prepare(overflowing_extent).unwrap_err() != "output-size-overflow":
+        return 1
+    val overflowing_edge = ProcessingCpuOperation.Legacy(
+        processing_ir_fill_rect_u32(3, 2, 4, 9223372036854775807, 1, 2, 1, 9u32))
+    if executor.prepare(overflowing_edge).unwrap_err() != "drawing-rectangle-out-of-bounds":
+        return 2
+
+    var rectangle_ir = processing_ir_fill_rect_u32(3, 2, 4, 1, 1, 2, 1, 9u32)
+    val rectangle = ProcessingCpuOperation.Legacy(rectangle_ir)
+    var scan_generation = 1u32
+    if profile == ProcessingBackendProfile.CudaStrict:
+        if executor.prepare(rectangle).unwrap_err() != "processing-cuda-operation-unsupported":
+            return 3
+    else:
+        val plan = executor.prepare(rectangle).unwrap()
+        rectangle_ir.value = 17u32
+        rectangle_ir.rect_width = 1
+        val ticket = executor.submit(plan).unwrap()
+        if ticket.operation.generation != 1u32 or executor.submit(plan).is_ok():
+            return 4
+        val result = complete(executor, ticket)
+        if not exact_legacy(result, [0u32, 0u32, 0u32, 0u32, 0u32, 9u32, 9u32, 0u32]):
+            return 5
+        if executor.take_result(ticket).is_ok():
+            return 6
+        val fill = ProcessingCpuOperation.Legacy(processing_ir_fill_u32(3, 0xffffffffu32))
+        val fill_ticket = executor.submit(executor.prepare(fill).unwrap()).unwrap()
+        if fill_ticket.operation.generation != 2u32:
+            return 7
+        if not exact_legacy(complete(executor, fill_ticket), [0xffffffffu32, 0xffffffffu32, 0xffffffffu32]):
+            return 8
+        scan_generation = 3u32
+
+    val scan = ProcessingCpuOperation.FilterU32(processing_ir_db_filter_u32(
+        [0u32, 0x80000000u32, 1u32, 0xffffffffu32], 0x80000000u32, 0xffffffffu32))
+    val scan_ticket = executor.submit(executor.prepare(scan).unwrap()).unwrap()
+    if scan_ticket.operation.generation != scan_generation:
+        return 9
+    val selected = complete(executor, scan_ticket)
+    if not scan_placement(selected, profile) or selected.completion.completion.transferred != 16u64:
+        return 10
+    match selected.output:
+        case ProcessingCpuOutput.FilterU32(rows):
+            if rows.len() != 2 or rows[0] != 1 or rows[1] != 3: return 11
+        case _: return 12
+    0
+
+fn main() -> i32:
+    val args = cli_get_args()
+    val vulkan = args.contains("--vulkan")
+    if vulkan and not vulkan_init():
+        return 13
+    val profile = if vulkan: ProcessingBackendProfile.VulkanHybrid
+        elif args.contains("--cuda-hybrid"): ProcessingBackendProfile.CudaHybrid
+        elif args.contains("--cuda-strict"): ProcessingBackendProfile.CudaStrict
+        else: ProcessingBackendProfile.CpuReference
+    val session = SosixCapabilityRef(slot: 5, generation: 1)
+    var executor = ConfiguredSosixProcessingExecutor.open(session, profile, 2).unwrap()
+    val status = exercise(executor, profile)
+    if not executor.shutdown():
+        return 14
+    if vulkan and not vulkan_shutdown():
+        return 15
+    if status == 0:
+        print("PASS configured legacy placement and scan provenance")
+    status

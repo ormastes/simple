@@ -1,0 +1,84 @@
+# Prevention spec for a174_nominal_enum_operator_resolution_2026_10_16.
+# Guards direct `==` and `!=` on nominal payload-free enums (including
+# PackageSectionKindV1 from runtime_std_package_membership_v1.spl) in both
+# runtime evaluation and HIR/MIR lowering.
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use compiler.driver.smf.package_image_v1.{
+    PackageSectionKindV1, package_section_kind_name_v1
+}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+enum ProbeSectionKind:
+    debug
+    exports
+    types
+
+fn probe_section_name(k: ProbeSectionKind) -> text:
+    match k:
+        case ProbeSectionKind.debug: "debug"
+        case ProbeSectionKind.exports: "exports"
+        case ProbeSectionKind.types: "types"
+
+fn lower_enum_op_errors(source: text, filename: text) -> [text]:
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var errors: [text] = []
+    for err in hir_lowering.errors:
+        errors.push("HIR: " + err.message)
+    for err in mir_lowering.errors:
+        errors.push("MIR: " + err.message)
+    if mir.functions.len() == 0:
+        errors.push("no lowered functions")
+    errors
+
+describe "a174 nominal enum operator resolution prevention":
+    it "agrees between direct == / != and canonical section names for PackageSectionKindV1":
+        val kinds = [
+            PackageSectionKindV1.debug, PackageSectionKindV1.exports,
+            PackageSectionKindV1.generics, PackageSectionKindV1.hir_summaries,
+            PackageSectionKindV1.imports, PackageSectionKindV1.initialization,
+            PackageSectionKindV1.mir, PackageSectionKindV1.objects,
+            PackageSectionKindV1.receipts, PackageSectionKindV1.types
+        ]
+        var mismatches = 0
+        var i = 0
+        while i < kinds.len():
+            var j = 0
+            while j < kinds.len():
+                val op_eq = kinds[i] == kinds[j]
+                val op_ne = kinds[i] != kinds[j]
+                val name_eq = package_section_kind_name_v1(kinds[i]) == package_section_kind_name_v1(kinds[j])
+                if op_eq != name_eq or op_ne == name_eq:
+                    mismatches = mismatches + 1
+                j = j + 1
+            i = i + 1
+        expect(mismatches).to_equal(0)
+
+    it "agrees between direct != and canonical names on indexed nominal enum arrays":
+        val kinds = [ProbeSectionKind.debug, ProbeSectionKind.exports, ProbeSectionKind.types]
+        var by_name = 0
+        var by_op = 0
+        var i = 0
+        while i < kinds.len():
+            val k = kinds[i]
+            if probe_section_name(k) != probe_section_name(kinds[i]):
+                by_name = by_name + 1
+            if k != kinds[i]:
+                by_op = by_op + 1
+            i = i + 1
+        expect(by_name).to_equal(0)
+        expect(by_op).to_equal(0)
+
+    it "lowers indexed nominal enum != and == comparisons to MIR with zero errors":
+        val src = "enum SectionKind:\n    debug\n    exports\n    types\n\nstruct Payload:\n    kind: SectionKind\n\nfn check_kinds(items: [Payload], expected: [SectionKind]) -> i64:\n    var i = 0\n    while i < 3:\n        val p = items[i]\n        if p.kind != expected[i]:\n            return i + 1\n        if p.kind == SectionKind.exports:\n            return 0\n        i = i + 1\n    0\n"
+        expect(lower_enum_op_errors(src, "a174_indexed_enum_op.spl")).to_equal([])

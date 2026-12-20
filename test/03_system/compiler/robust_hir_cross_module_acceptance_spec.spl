@@ -1,0 +1,104 @@
+# @cover src/compiler/35.semantics/lint/hir_origin_table.spl 80%
+"""
+## Purpose and audience
+Purpose: Acceptance verification for cross-module typed-HIR and SIF origin
+propagation (`fn_ret` and `param:<i>` pass-through across `mod_a -> mod_b -> mod_c`),
+ensuring nested returns and casts keep their `extern_return` provenance across
+module boundaries while `@unsafe(..., capabilities: [ffi])` adapters terminate
+the chain.
+Feature IDs: #RB-XMOD-ORIGIN. Category: Compiler.
+## Operator workflow
+Run `bin/simple test test/03_system/compiler/robust_hir_cross_module_acceptance_spec.spl`
+and inspect per-scenario verdicts.
+## Compatibility and limitations
+Evaluates isolated single-file HIR lowering seeded with SIF origin summaries
+from imported modules (`origin_import_summaries` and
+`hir_origin_table_for_module_with_imports`).
+## Verification guidance and troubleshooting
+A failure in `extern_return` propagation indicates either SIF summary extraction
+(`origin_import_graph.spl`) dropped a nested return/cast or `hir_origin_table.spl`
+did not resolve an imported callee name or `param:<i>` index.
+"""
+# Lifecycle: doc/03_plan/release/1.0.0/robust_boundaries_library_units_sffi_backends_plan_2026-11-15.md
+# @manual_section: robust_hir_cross_module
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.semantics.lint.hir_origin_table.{hir_origin_table_for_module_with_imports, hir_origin_table_fn_returns, hir_origin_table_facts, HirOriginTable}
+use compiler.tools.lint.rules.origin_import_graph.{OriginModuleSummary, origin_import_summaries, origin_summary_of_source}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/origin_sif_chain"
+
+# @step: Collect transitive SIF origin summaries for a module file
+fn collect_sif_import_summaries(path: text) -> [OriginModuleSummary]:
+    origin_import_summaries(file_read(path), path)
+
+# @step: Lower module source to HIR and build its origin table with imported summaries
+fn build_cross_module_origin_table(source: text, path: text, summaries: [OriginModuleSummary]) -> HirOriginTable:
+    var imported_ret: Dict<text, text> = {}
+    for m in summaries:
+        for f in m.fns:
+            if f.return_origin != "":
+                imported_ret[f.fn_name] = f.return_origin
+    val parsed = parse_full_frontend(source, path, "xmod_acc", Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var lowering = HirLowering.with_filename(path)
+    val hir = lowering.lower_module(parsed)
+    hir_origin_table_for_module_with_imports(hir, source, imported_ret)
+
+fn lookup_subject_root(table: HirOriginTable, subject: text) -> text:
+    for row in hir_origin_table_facts(table):
+        if row.subject == subject:
+            return row.root_origin
+    "<missing>"
+
+describe "Cross-module HIR and SIF origin propagation":
+
+    it "propagates extern_return through multi-hop nested wrappers across modules":
+        # @req REQ-DIAG-POLICY-001
+        step("Collect transitive SIF summaries for the multi-hop fixture module")
+        val c_path = FIX_DIR + "/nest_c.spl"
+        val sums = collect_sif_import_summaries(c_path)
+        step("Build the cross-module HIR origin table for nest_c")
+        val table = build_cross_module_origin_table(file_read(c_path), c_path, sums)
+        # @capture(exec): exported return-origin map from HIR origin table
+        step("Verify exported return origins keep extern_return across nested if and match wrappers")
+        val fn_rets = hir_origin_table_fn_returns(table)
+        expect(fn_rets.get("c_from_if") ?? "").to_equal("extern_return")
+        expect(fn_rets.get("c_from_match") ?? "").to_equal("extern_return")
+
+    it "resolves foreign locals and param pass-through calls in a downstream consumer":
+        # @req REQ-DIAG-POLICY-001
+        step("Compute SIF summaries for nest_c and seed a downstream consumer module")
+        val c_path = FIX_DIR + "/nest_c.spl"
+        val b_sums = collect_sif_import_summaries(c_path)
+        val c_fns = origin_summary_of_source(file_read(c_path), b_sums)
+        val c_mod = OriginModuleSummary(module: "nest_c", fns: c_fns)
+        val d_src = "use nest_c.{{c_from_if, c_pass_cast}}\nfn main() -> i64:\n    val raw_val = c_from_if(1)\n    val forwarded = c_pass_cast(raw_val)\n    forwarded\n"
+        # @capture(exec): resolved root_origin facts for downstream consumer bindings
+        step("Build the consumer HIR origin table and verify foreign provenance survives pass-through")
+        val td = build_cross_module_origin_table(d_src, FIX_DIR + "/nest_d.spl", [c_mod])
+        expect(lookup_subject_root(td, "raw_val")).to_equal("extern_return")
+        expect(lookup_subject_root(td, "forwarded")).to_equal("extern_return")
+
+    it "rejects taint propagation across an ffi adapter boundary and plain arguments":
+        # @req REQ-DIAG-POLICY-001
+        step("Build summaries for a module containing an @unsafe ffi adapter and a param pass-through")
+        val c_path = FIX_DIR + "/nest_c.spl"
+        val b_sums = collect_sif_import_summaries(c_path)
+        val c_fns = origin_summary_of_source(file_read(c_path), b_sums)
+        val c_mod = OriginModuleSummary(module: "nest_c", fns: c_fns)
+        val d_src = "use nest_c.{{c_from_adapter, c_pass_cast}}\nfn safe_caller() -> i64:\n    val tamed = c_from_adapter()\n    val plain = c_pass_cast(99)\n    tamed\n"
+        # @capture(exec): adverse boundary check verifying no foreign taint leaks past adapter or literal args
+        step("Verify neither the ffi adapter result nor the literal pass-through is marked extern_return")
+        val td = build_cross_module_origin_table(d_src, FIX_DIR + "/nest_d.spl", [c_mod])
+        val fn_rets = hir_origin_table_fn_returns(td)
+        expect(lookup_subject_root(td, "tamed")).to_equal("call")
+        expect(lookup_subject_root(td, "plain")).to_equal("call")
+        expect(fn_rets.contains_key("safe_caller")).to_equal(false)

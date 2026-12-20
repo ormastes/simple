@@ -1,0 +1,138 @@
+#!/bin/sh
+set -eu
+
+report="doc/09_report/llm_caret_claude_cli_traceability.md"
+symbol_inventory="doc/09_report/llm_caret_claude_cli_symbols.tsv"
+src_dir="src/app/llm_caret"
+error() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
+tmp=$(mktemp -d) || error "cannot create inventory directory"
+trap 'rm -rf "$tmp"' EXIT
+symbols_file=$tmp/symbols
+counts_file=$tmp/counts
+failed=0
+
+if [ ! -f "$report" ]; then
+  echo "llm_caret_trace_report=missing"
+  echo "STATUS: FAIL llm-caret-claude-cli-trace"
+  exit 1
+fi
+
+find "$src_dir" -maxdepth 1 -type f -name '*.spl' -print >"$tmp/files" ||
+  error "Caret source enumeration failed"
+total=0
+mapped=0
+total_loc=0
+mapped_loc=0
+while IFS= read -r file; do
+  file_loc=$(awk 'END { print NR }' "$file") || error "cannot read $file"
+  total=$((total + 1))
+  total_loc=$((total_loc + file_loc))
+  if grep -F "| \`$file\` |" "$report" >/dev/null; then
+    mapped=$((mapped + 1))
+    mapped_loc=$((mapped_loc + file_loc))
+  else
+    [ "$?" -eq 1 ] || error "cannot scan $report"
+  fi
+done <"$tmp/files"
+[ "$total" -gt 0 ] && [ "$total_loc" -gt 0 ] || error "empty Caret source inventory"
+
+percent=$((mapped * 100 / total))
+loc_percent=$((mapped_loc * 100 / total_loc))
+echo "llm_caret_source_files=$total"
+echo "llm_caret_mapped_files=$mapped"
+echo "llm_caret_mapping_percent=$percent"
+echo "llm_caret_source_loc=$total_loc"
+echo "llm_caret_mapped_loc=$mapped_loc"
+echo "llm_caret_loc_mapping_percent=$loc_percent"
+
+if [ "$percent" -lt 80 ] || [ "$loc_percent" -lt 80 ]; then
+  failed=1
+fi
+
+for marker in "## MDSOC+ Caret Boundary" "## Function Trace" "## Simple Symbol Trace" "## Claude Source Trace" "## Claude Key Symbol Trace" "src/entrypoints/cli.tsx" "src/QueryEngine.ts"; do
+  if ! grep -q "$marker" "$report"; then
+    echo "missing_marker=$marker"
+    failed=1
+  fi
+done
+
+for symbol in "function:main" "class:QueryEngine" "type:QueryEngineConfig" "type:Tool" "function:findToolByName" "function:buildTool" "type:State"; do
+  if ! grep -F -q "\`$symbol\`" "$report"; then
+    echo "missing_claude_symbol_trace=$symbol"
+    failed=1
+  fi
+done
+
+while IFS= read -r file; do
+  awk -v file="$file" '
+  /^extern fn / { name=$3; sub(/\(.*/, "", name); print file "\t" "extern:" name }
+  /^pub extern fn / { name=$4; sub(/\(.*/, "", name); print file "\t" "extern:" name }
+  /^struct / { name=$2; sub(/:.*/, "", name); print file "\t" "struct:" name }
+  /^pub struct / { name=$3; sub(/:.*/, "", name); print file "\t" "struct:" name }
+  /^pub fn / { name=$3; sub(/\(.*/, "", name); print file "\t" "fn:" name }
+  /^fn / { name=$2; sub(/\(.*/, "", name); print file "\t" "fn:" name }
+  ' "$file" || error "cannot scan symbols in $file"
+done <"$tmp/files" >"$tmp/raw"
+LC_ALL=C sort -u "$tmp/raw" >"$symbols_file" || error "cannot sort symbols"
+symbol_total=$(awk 'END { print NR }' "$symbols_file") || error "cannot count symbols"
+[ "$symbol_total" -gt 0 ] || error "empty Caret symbol inventory"
+symbol_traced=0
+if [ ! -f "$symbol_inventory" ]; then
+  echo "llm_caret_symbol_inventory=missing"
+  failed=1
+else
+  awk -v inv="$symbol_inventory" -v sym="$symbols_file" -v counts="$counts_file" '
+    BEGIN {
+      traced = 0
+      stale = 0
+      while ((rc = getline line < inv) > 0) {
+        sub(/\r$/, "", line)
+        inv_seen[line] = 1
+      }
+      if (rc < 0) exit 2
+      close(inv)
+      while ((rc = getline line < sym) > 0) {
+        sub(/\r$/, "", line)
+        sym_seen[line] = 1
+        if (line in inv_seen) {
+          traced++
+        } else {
+          split(line, parts, "\t")
+          print "missing_symbol_trace=" parts[1] ":" parts[2]
+        }
+      }
+      if (rc < 0) exit 2
+      close(sym)
+      while ((rc = getline line < inv) > 0) {
+        sub(/\r$/, "", line)
+        if (!(line in sym_seen)) {
+          split(line, parts, "\t")
+          print "stale_symbol_trace=" parts[1] ":" parts[2]
+          stale = 1
+        }
+      }
+      if (rc < 0) exit 2
+      close(inv)
+      printf "%d %d\n", traced, stale > counts
+      close(counts)
+    }
+  ' || error "cannot compare symbols"
+  read -r symbol_traced stale_found < "$counts_file"
+  if [ "${stale_found:-0}" -ne 0 ]; then
+    failed=1
+  fi
+fi
+
+echo "llm_caret_symbol_count=$symbol_total"
+echo "llm_caret_symbol_traced_count=$symbol_traced"
+
+if [ "$symbol_traced" -ne "$symbol_total" ]; then
+  failed=1
+fi
+
+if [ "$failed" -ne 0 ]; then
+  echo "STATUS: FAIL llm-caret-claude-cli-trace"
+  exit 1
+fi
+
+echo "STATUS: PASS llm-caret-claude-cli-trace files=$total checked symbols=$symbol_total"

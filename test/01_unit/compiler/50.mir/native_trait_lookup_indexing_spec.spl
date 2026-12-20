@@ -1,0 +1,228 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Native trait layout/impl lookup and trait-impl owner registration use O(1) indexes
+
+Verifies that indexed native trait lookup helpers (`native_trait_layout_index`,
+`append_native_trait_layout_v1`, `append_native_trait_implementation_v1`,
+`ensure_native_trait_cast_id_index_v1`, `native_trait_sorted_method_names`,
+`record_trait_impl_owner_v1`, and `trait_impl_owners_materialize_v1`) preserve
+exact semantics without O(N^2) linear scans across traits, implementations,
+trait-to-trait casts, and provider rows.
+"""
+
+# @tag: unit, compiler, mir, native-trait, perf
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.native_trait_metadata.{NativeTraitLayout, NativeTraitImplementation, native_trait_sorted_method_names}
+
+val method_order_source = "trait HugeTrait:\n    fn zeta() -> i64\n    fn alpha() -> i64\n    fn mid() -> i64\n    fn omega() -> i64:\n        1\n    fn beta() -> i64:\n        2\n"
+
+val indexed_cast_source = "trait Alpha:\n    fn alpha_n() -> i64\n    fn shared_n() -> i64:\n        10\n\ntrait Beta:\n    fn beta_n() -> i64\n\nclass PairImpl:\n    v: i64\n\nimpl Alpha for PairImpl:\n    fn alpha_n() -> i64:\n        self.v\n    fn shared_n() -> i64:\n        self.v + 20\n\nimpl Beta for PairImpl:\n    fn beta_n() -> i64:\n        self.v + 30\n\nfn cast_to_beta(a: Alpha) -> i64:\n    if val b = a as Beta:\n        return b.beta_n()\n    -1\n\nfn main() -> i64:\n    val p: Alpha = PairImpl(v: 5)\n    p.shared_n() + cast_to_beta(p)\n"
+
+fn lower_source_to_hir(src: text) -> HirModule:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hir_lowering = hirlowering_for_module("app.main", surfaces)
+    hir_lowering.lower_module(ast)
+
+describe "native trait indexed lookup helpers":
+    it "deduplicates and sorts trait method and default names deterministically":
+        val hir = lower_source_to_hir(method_order_source)
+        val trait_vals = hir.traits.values()
+        expect(trait_vals.len()).to_equal(1)
+        val base_trait: HirTrait = trait_vals[0]
+        val sorted = native_trait_sorted_method_names(base_trait)
+        expect(sorted.len()).to_equal(5)
+        expect(sorted[0]).to_equal("alpha")
+        expect(sorted[1]).to_equal("beta")
+        expect(sorted[2]).to_equal("mid")
+        expect(sorted[3]).to_equal("omega")
+        expect(sorted[4]).to_equal("zeta")
+        var fn_by_name: Dict<text, HirFunction> = {}
+        for raw_m in base_trait.methods:
+            val m: HirFunction = raw_m
+            fn_by_name[m.name] = m
+        for raw_d in base_trait.defaults:
+            val d: HirFunction = raw_d
+            fn_by_name[d.name] = d
+        val fn_zeta: HirFunction = fn_by_name["zeta"]
+        val fn_alpha: HirFunction = fn_by_name["alpha"]
+        val fn_mid: HirFunction = fn_by_name["mid"]
+        val fn_omega: HirFunction = fn_by_name["omega"]
+        val fn_beta: HirFunction = fn_by_name["beta"]
+        val dup_methods: [HirFunction] = [fn_zeta, fn_alpha, fn_zeta, fn_mid]
+        val dup_defaults: [HirFunction] = [fn_alpha, fn_beta, fn_beta, fn_omega]
+        val dup_trait = HirTrait(
+            symbol: base_trait.symbol,
+            name: base_trait.name,
+            type_params: base_trait.type_params,
+            methods: dup_methods,
+            supertraits: base_trait.supertraits,
+            defaults: dup_defaults,
+            where_clause: base_trait.where_clause,
+            assoc_types: base_trait.assoc_types,
+            visibility: base_trait.visibility,
+            is_public: base_trait.is_public,
+            has_doc_comment: base_trait.has_doc_comment,
+            doc_comment: base_trait.doc_comment,
+            span: base_trait.span,
+            is_generic_template: base_trait.is_generic_template,
+            has_specialization_of: base_trait.has_specialization_of,
+            specialization_of: base_trait.specialization_of,
+            type_bindings: base_trait.type_bindings
+        )
+        val sorted_dup = native_trait_sorted_method_names(dup_trait)
+        expect(sorted_dup.len()).to_equal(5)
+        expect(sorted_dup[0]).to_equal("alpha")
+        expect(sorted_dup[1]).to_equal("beta")
+        expect(sorted_dup[2]).to_equal("mid")
+        expect(sorted_dup[3]).to_equal("omega")
+        expect(sorted_dup[4]).to_equal("zeta")
+
+    it "indexes native trait layouts for O(1) lookup with direct-push fallback":
+        val table = SymbolTable.new()
+        var ml = MirLowering.new(table)
+        var i = 0
+        while i < 120:
+            ml.append_native_trait_layout_v1(NativeTraitLayout(
+                owner: "mod.Trait{i}",
+                methods: [],
+                object_safe: true,
+                generic: false,
+                type_params: []
+            ))
+            i = i + 1
+        expect(ml.native_trait_layouts.len()).to_equal(120)
+        expect(ml.native_trait_layout_index("mod.Trait0")).to_equal(0)
+        expect(ml.native_trait_layout_index("mod.Trait73")).to_equal(73)
+        expect(ml.native_trait_layout_index("mod.Trait119")).to_equal(119)
+        expect(ml.native_trait_layout_index("mod.MissingTrait")).to_equal(-1)
+        ml.native_trait_layouts.push(NativeTraitLayout(
+            owner: "mod.UnindexedDirect",
+            methods: [],
+            object_safe: true,
+            generic: false,
+            type_params: []
+        ))
+        expect(ml.native_trait_layout_index("mod.UnindexedDirect")).to_equal(120)
+
+    it "indexes native trait implementations by pair and concrete owner":
+        val table = SymbolTable.new()
+        val s = Span.empty()
+        var ml = MirLowering.new(table)
+        var i = 0
+        while i < 60:
+            val impl_record = NativeTraitImplementation(
+                trait_owner: "mod.Trait{i % 4}",
+                concrete_owner: "mod.Impl{i % 10}",
+                methods: [],
+                concrete_type: HirType(kind: HirTypeKind.Int(64, true), span: s),
+                concrete_name: "Impl{i % 10}",
+                reference_semantics: false,
+                signatures: [],
+                trait_type_key: ""
+            )
+            ml.append_native_trait_implementation_v1(impl_record)
+            i = i + 1
+        expect(ml.native_trait_impl_indexed_len).to_equal(60)
+        val concrete_rows = ml.native_trait_impl_concrete_indices["mod.Impl0"]
+        expect(concrete_rows.len()).to_equal(6)
+        val pair_rows = ml.native_trait_impl_pair_indices["mod.Trait0::mod.Impl0"]
+        expect(pair_rows.len()).to_equal(3)
+
+    it "updates and resets incremental cast-id index when layouts change":
+        val table = SymbolTable.new()
+        var ml = MirLowering.new(table)
+        ml.append_native_trait_layout_v1(NativeTraitLayout(
+            owner: "mod.CastFirst",
+            methods: [],
+            object_safe: true,
+            generic: false,
+            type_params: []
+        ))
+        ml.ensure_native_trait_cast_id_index_v1()
+        expect(ml.native_trait_cast_id_built_len).to_equal(1)
+        expect(ml.native_trait_cast_id_first.len()).to_equal(1)
+        ml.append_native_trait_layout_v1(NativeTraitLayout(
+            owner: "mod.CastSecond",
+            methods: [],
+            object_safe: true,
+            generic: false,
+            type_params: []
+        ))
+        ml.ensure_native_trait_cast_id_index_v1()
+        expect(ml.native_trait_cast_id_built_len).to_equal(2)
+        expect(ml.native_trait_cast_id_first.len()).to_equal(2)
+        ml.native_trait_layouts = [NativeTraitLayout(
+            owner: "mod.CastReset",
+            methods: [],
+            object_safe: true,
+            generic: false,
+            type_params: []
+        )]
+        ml.ensure_native_trait_cast_id_index_v1()
+        expect(ml.native_trait_cast_id_built_len).to_equal(1)
+        expect(ml.native_trait_cast_id_first.len()).to_equal(1)
+
+    it "populates indexes across real MIR lowering including trait-to-trait cast":
+        val hir = lower_source_to_hir(indexed_cast_source)
+        var hm: Dict<text, HirModule> = {}
+        hm["app.main"] = hir
+        var ml = MirLowering.new(hir.symbols)
+        ml.prescan_module_struct_names(hm, "app.main")
+        ml.lower_module(hir, [], true)
+        expect(ml.errors.len()).to_equal(0)
+        expect(ml.native_trait_layouts.len()).to_equal(2)
+        expect(ml.native_trait_layout_indices.len()).to_equal(2)
+        expect(ml.native_trait_implementations.len()).to_equal(2)
+        expect(ml.native_trait_impl_indexed_len).to_equal(2)
+        expect(ml.native_trait_cast_id_built_len).to_equal(2)
+        expect(ml.native_trait_cast_id_first.len()).to_equal(2)
+        var idx = 0
+        while idx < ml.native_trait_layouts.len():
+            val layout = ml.native_trait_layouts[idx]
+            expect(ml.native_trait_layout_index(layout.owner)).to_equal(idx)
+            idx = idx + 1
+
+    it "deduplicates trait impl owners across direct registration and provider materialization":
+        val table = SymbolTable.new()
+        var ml = MirLowering.new(table)
+        var i = 0
+        while i < 120:
+            ml.record_trait_impl_owner_v1("mod.TraitA", "mod.Owner{i % 40}")
+            i = i + 1
+        val owners = ml.trait_impl_owners["mod.TraitA"]
+        expect(owners.len()).to_equal(40)
+        expect(owners[0]).to_equal("mod.Owner0")
+        expect(owners[39]).to_equal("mod.Owner39")
+        ml.provider_trait_demand_active = true
+        ml.provider_session_names = ["prov_a", "consumer_mod"]
+        ml.provider_method_consumer = "consumer_mod"
+        ml.provider_trait_owner_row_provider = [0, 1, 0]
+        ml.provider_trait_owner_row_owner = ["prov_a.Foo", "consumer_mod.Skip", "prov_a.Foo"]
+        ml.provider_trait_owner_rows["prov_a.T1"] = [0, 1, 2]
+        ml.provider_trait_owner_rows["prov_a.TOnlyConsumer"] = [1]
+        ml.trait_impl_owners_materialize_v1("prov_a.T1")
+        ml.record_trait_impl_owner_v1("prov_a.T1", "prov_a.Foo")
+        val mat_owners = ml.trait_impl_owners["prov_a.T1"]
+        expect(mat_owners.len()).to_equal(1)
+        expect(mat_owners[0]).to_equal("prov_a.Foo")
+        ml.trait_impl_owners_materialize_v1("prov_a.TOnlyConsumer")
+        expect(ml.trait_impl_owners.contains("prov_a.TOnlyConsumer")).to_equal(true)
+        expect(ml.trait_impl_owners["prov_a.TOnlyConsumer"].len()).to_equal(0)

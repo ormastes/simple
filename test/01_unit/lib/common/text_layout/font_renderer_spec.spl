@@ -1,0 +1,1115 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+"""
+## Purpose and audience
+Executable contract for the shared text-layout font renderer: SFFI
+rasterizer liveness, selected-asset registration, atlas generations,
+shaped-run caching, glyph caches, and browser font candidate lanes.
+Written for the text-layout and browser-rendering owners.
+## Operator workflow
+Run the file with the seed lane:
+`./src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/common/text_layout/font_renderer_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+## Compatibility and limitations
+Font metrics scenarios degrade to the declared font-runtime-unavailable
+reason when no vector runtime is present; source-contract scenarios read
+shipped renderer source as a contract, not as a benchmark.
+## Verification guidance and troubleshooting
+A failure names the renderer surface that diverged; re-run the single file
+and compare against the lifecycle evidence linked in the header before
+changing rasterizer, atlas, or cache code.
+"""
+
+
+
+use std.spec.step
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.text_layout.font_renderer.{
+    browser_chrome_compatible_normal_font_name,
+    browser_chrome_compatible_normal_font_path,
+    browser_chrome_compatible_vector_font_name,
+    FontRenderer, browser_font_download_script_path, browser_font_face_source_urls,
+    browser_font_face_family_value, browser_font_face_source_from_family_value,
+    browser_font_cache_dir, browser_font_face_cached_source_path, ensure_browser_font_face_sources,
+    browser_font_candidates_for_family, browser_mono_font_candidates,
+    browser_provided_font_paths, browser_sans_font_candidates,
+    browser_serif_font_candidates,
+    _font_atlas_dependency_generation_after, _resolved_font_metric_key, _resolved_font_metrics_cacheable,
+    ensure_browser_provided_fonts,
+    resolved_font_metric_cache_hits, resolved_font_metric_cache_misses, _resolved_font_metric_cache_reset_for_test}
+use std.nogc_sync_mut.text_layout.font_provider.{browser_bundled_font_path_for_family, browser_host_has_measured_linux_face_set, browser_platform_sans_faces, browser_platform_mono_faces}
+use std.common.encoding.font_registry.{selected_font_asset_candidates, selected_font_asset_identity}
+use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_physical_path}
+use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION, font_atlas_composite_program_version_valid, font_atlas_subrect_pixels}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.encoding.sfnt.{sfnt_measure_glyph_into, SFNT_GLYPH_SELECTOR_INDEX}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.nogc_sync_mut.text_layout.font_renderer.{resolved_font_front_memo_hits, resolved_font_front_memo_misses, _glyph_raster_cache_reset_for_test, font_atlas_park_key}
+
+fn expect_resolved_font_metrics(metrics: ResolvedFontMetrics):
+    expect(metrics.valid).to_be(true)
+    expect(metrics.identity).to_start_with("sha256=")
+    expect(metrics.identity).to_contain(";axes=")
+    expect(metrics.advances.len()).to_equal(3)  # oracle: 3 — named expected value from the requirement
+    var width = 0
+    for advance in metrics.advances:
+        expect(advance).to_be_greater_than(0)
+        width = width + advance
+    expect(metrics.width).to_equal(width)
+    expect(metrics.line_height).to_be_greater_than(0)
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn _count_nonzero_alpha(pixels: [u8]) -> i32:
+    var count = 0
+    for alpha in pixels:
+        if alpha.to_i32() > 0:
+            count = count + 1
+    count
+
+fn _black_composite_rgb_bytes(pixels: [u32]) -> [u8]:
+    var rgb: [u8] = []
+    for pixel in pixels:
+        val alpha = ((pixel >> 24) & 0xFF).to_u8()
+        rgb.push(alpha)
+        rgb.push(alpha)
+        rgb.push(alpha)
+    rgb
+
+use std.spec.step
+
+describe "SFFI font liveness":
+    # @manual scenario evidence
+    it "rejects nil or stale rasterizers through is_current":
+        # @req REQ-SSPEC-LIB
+        # @capture(source_contract): shipped rasterizer liveness guard text
+        step("rejects nil or stale rasterizers through is_current")
+        val source = rt_file_read_text("src/lib/nogc_sync_mut/text_layout/font_renderer.spl")
+        expect(source).to_contain("fn has_sffi_ttf() -> bool:\n        val rasterizer = self.ttf_rasterizer\n        if rasterizer == nil:\n            return false\n        rasterizer.is_current()")
+
+    it "rejects a truncated selected-asset blob with a clean failure, not a crash":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): truncated-blob load verdict
+        step("rejects a truncated selected-asset blob with a clean failure, not a crash")
+        # Regression for font_renderer_resolve_metrics_nil_receiver_seed_2026-07-20:
+        # a corrupt/short blob for a MANAGED font path must fail through the
+        # byte-length check in font_registry._validate_selected_font_asset
+        # (short-circuits before the sha256 hash pass) and surface as a clean
+        # `false`, never as a process crash. Bug doc has evidence that a
+        # same-length corrupted blob (or the raw valid blob) instead reaches
+        # sha256_u8_hex's compression-round loop, which dies under the Rust
+        # seed interpreter for this file's call depth -- kept truncated (not
+        # same-length) here specifically to stay on the pre-hash short-circuit
+        # and exercise the real error path this bug asked for.
+        val path = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+        val full_blob = file_read_bytes(path)
+        var truncated: [u8] = []
+        var ti = 0
+        while ti < 16:
+            truncated.push(full_blob[ti])
+            ti = ti + 1
+        var renderer = FontRenderer.new()
+        expect(renderer.try_load_selected_bytes(path, truncated)).to_be(false)
+
+    it "rejects an unmanaged/missing font path with a clean failure, not a crash":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): missing-path load verdict
+        step("rejects an unmanaged/missing font path with a clean failure, not a crash")
+        var renderer = FontRenderer.new()
+        expect(renderer.try_load_selected_bytes("tmp/does-not-exist.ttf", [])).to_be(false)
+
+    it "renders a selected face from owned bytes without a hosted dylib":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): batch quads, atlas subrect hash, font identity
+        step("renders a selected face from owned bytes without a hosted dylib")
+        val path = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+        var renderer = FontRenderer.new()
+        expect(renderer.try_load_selected_bytes(path, file_read_bytes(path))).to_be(true)
+        val batch = renderer.prepare_text("A", 0xffffffffu32, 32)
+        expect(batch.valid).to_be(true)
+        expect(batch.font_identity).to_start_with("sha256=2cb2adb378a8f574")
+        expect(batch.quads.len()).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        expect(batch.quads[0].width).to_equal(18)  # oracle: 18 — named expected value from the requirement
+        expect(batch.quads[0].height).to_equal(23)  # oracle: 23 — named expected value from the requirement
+        val quad = batch.quads[0]
+        val pixels = font_atlas_subrect_pixels(batch.atlas_pixels, batch.atlas_width,
+            batch.atlas_height, quad.atlas_x, quad.atlas_y, quad.width, quad.height, quad.color)
+        # Re-pinned 2026-11-15. The old value 65f5480a... is the 4-sample
+        # coverage of the 2026-07-14 pin; a03073da786 (2026-07-20) moved the
+        # rasterizer to a 4x4 supersample grid and re-pinned sfnt_glyf_spec
+        # but not this row. Proven: restoring only the old `_glyf_edge_coverage`
+        # reproduces 65f5480a... exactly; the current grid gives this value.
+        expect(sha256_u8_hex(_black_composite_rgb_bytes(pixels))).to_equal("00a67785ffbe7ef57994dc14bf336b549048a9527d2d5e58d8d8a0b3be1bb1f1")
+        renderer.clear_ttf()
+
+describe "font atlas composite program version":
+    it "accepts only version one and stamps every renderer outcome":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): version validity table and stamped program versions
+        step("accepts only version one and stamps every renderer outcome")
+        expect(FONT_ATLAS_COMPOSITE_PROGRAM_VERSION).to_equal(1)  # oracle: the composite program ABI is pinned at version one
+        expect(FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION).to_equal(2)  # oracle: the composite semantics contract is pinned at version two
+        expect(font_atlas_composite_program_version_valid(1)).to_be(true)
+        expect(font_atlas_composite_program_version_valid(0)).to_be(false)
+        expect(font_atlas_composite_program_version_valid(-1)).to_be(false)
+        expect(font_atlas_composite_program_version_valid(2)).to_be(false)
+        var renderer = FontRenderer.new()
+        expect(renderer.prepare_text("", 0u32, 16).program_version).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        expect(renderer.prepare_text("A", 0u32, 0).program_version).to_equal(1)  # oracle: 1 — named expected value from the requirement
+
+describe "font atlas dependency generation":
+    it "uses facade-owned locks with a freestanding-safe lazy path":
+        # @req REQ-SSPEC-LIB
+        # @capture(source_contract): shipped facade lock wiring contract text
+        step("uses facade-owned locks with a freestanding-safe lazy path")
+        val source = rt_file_read_text("src/lib/nogc_sync_mut/text_layout/font_renderer.spl")
+        val freestanding_rt_mutex_extern_absent = source.contains("extern fn rt_mutex_")
+        expect(freestanding_rt_mutex_extern_absent).to_be(false)
+        # 26e2ca12c9f bound integer-sentinel mutex callers to `mutex_lock_gate`.
+        expect(source).to_contain("use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new, mutex_lock_gate, mutex_unlock}")
+        expect(source).to_contain("mutex_lock_gate(active)")
+        expect(source).to_contain("mutex_unlock(active, 0)")
+        val legacy_active_lock_call_absent = source.contains("active.lock()")
+        expect(legacy_active_lock_call_absent).to_be(false)
+        val legacy_active_unlock_call_absent = source.contains("active.unlock(0)")
+        expect(legacy_active_unlock_call_absent).to_be(false)
+        expect(source).to_contain("var _resolved_font_metric_lock: Mutex? = nil")
+        expect(source).to_contain("var _browser_default_font_lock: Mutex? = nil")
+        expect(source).to_contain("var _font_atlas_dependency_generation_lock: Mutex? = nil")
+        expect(source).to_contain("_resolved_font_metric_lock = Some(active)")
+        expect(source).to_contain("_browser_default_font_lock = Some(active)")
+        expect(source).to_contain("_font_atlas_dependency_generation_lock = Some(active)")
+        expect(source).to_contain("_font_mutex_release(active)")
+        expect(source).to_contain("fn _resolved_font_metric_lock_release(active: Mutex)")
+        expect(source).to_contain("fn _browser_default_font_lock_release(active: Mutex)")
+        expect(source).to_contain("_browser_default_font_lock_release(active_lock)")
+        val atlas_lock_released_outside_facade_absent = source.contains("_font_mutex_release(_font_atlas_dependency_generation_lock)")
+        expect(atlas_lock_released_outside_facade_absent).to_be(false)
+        val metric_lock_released_outside_facade_absent = source.contains("_font_mutex_release(_resolved_font_metric_lock)")
+        expect(metric_lock_released_outside_facade_absent).to_be(false)
+        val default_font_lock_released_outside_facade_absent = source.contains("_font_mutex_release(_browser_default_font_lock)")
+        expect(default_font_lock_released_outside_facade_absent).to_be(false)
+
+    it "is distinct across sequential renderers, stable while warm, and advances when dirty":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): atlas generations and dirty rect counts
+        step("is distinct across sequential renderers, stable while warm, and advances when dirty")
+        var first_renderer = FontRenderer.new()
+        var second_renderer = FontRenderer.new()
+        val first = first_renderer.prepare_text("A", 0xFFFFFFFFu32, 16)
+        val second = second_renderer.prepare_text("A", 0xFFFFFFFFu32, 16)
+        expect(first.atlas_generation).to_be_greater_than(0)
+        expect(second.atlas_generation).to_be_greater_than(0)
+        expect(second.atlas_generation == first.atlas_generation).to_be(false)
+        val warm = first_renderer.prepare_text("A", 0xFFFFFFFFu32, 16)
+        expect(warm.atlas_generation).to_equal(first.atlas_generation)
+        expect(warm.dirty_rects.len()).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        val dirty = first_renderer.prepare_text("AB", 0xFFFFFFFFu32, 16)
+        expect(dirty.atlas_generation).to_be_greater_than(warm.atlas_generation)
+        expect(dirty.dirty_rects.len()).to_be_greater_than(0)
+
+    it "keys raster material by canonical font size while preserving warm reuse":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): per-size generations and dirty rect counts
+        step("keys raster material by canonical font size while preserving warm reuse")
+        var renderer = FontRenderer.new()
+        val small = renderer.prepare_text("A", 0xFFFFFFFFu32, 16)
+        val small_warm = renderer.prepare_text("A", 0xFFFFFFFFu32, 16)
+        val large = renderer.prepare_text("A", 0xFFFFFFFFu32, 32)
+        val large_warm = renderer.prepare_text("A", 0xFFFFFFFFu32, 32)
+        expect(small_warm.atlas_generation).to_equal(small.atlas_generation)
+        expect(small_warm.dirty_rects.len()).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        expect(large.atlas_generation).to_be_greater_than(small.atlas_generation)
+        expect(large.dirty_rects.len()).to_be_greater_than(0)
+        expect(large.quads[0].height).to_be_greater_than(small.quads[0].height)
+        expect(large_warm.atlas_generation).to_equal(large.atlas_generation)
+        expect(large_warm.dirty_rects.len()).to_equal(0)  # oracle: 0 — named expected value from the requirement
+
+    it "returns zero instead of wrapping an exhausted token":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): dependency generation clamp verdicts
+        step("returns zero instead of wrapping an exhausted token")
+        expect(_font_atlas_dependency_generation_after(-1)).to_equal(0)  # oracle: a below-range token clamps to zero instead of going negative
+        expect(_font_atlas_dependency_generation_after(9223372036854775806)).to_equal(9223372036854775807)  # oracle: the last token before exhaustion advances to the i64 maximum
+        expect(_font_atlas_dependency_generation_after(9223372036854775807)).to_equal(0)  # oracle: the exhausted i64 maximum wraps to zero by contract
+
+    it "keys atlas ownership by font face program dimensions and dependency generation":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): identity equality matrix over batch variants
+        step("keys atlas ownership by font face program dimensions and dependency generation")
+        val base = FontRenderBatch(program_version: 1, font_identity: "sha256=a;axes=wght=400", face_generation: 3,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [])
+        val same = FontRenderBatch(program_version: 1, font_identity: "sha256=a;axes=wght=400", face_generation: 3,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [])
+        val changed_face = FontRenderBatch(program_version: 1, font_identity: "sha256=b;axes=wght=400", face_generation: 3,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [])
+        val changed_face_generation = FontRenderBatch(program_version: 1, font_identity: "sha256=a;axes=wght=400", face_generation: 4,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [])
+        val changed_generation = FontRenderBatch(program_version: 1, font_identity: "sha256=a;axes=wght=400", face_generation: 3,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 8, dirty_rects: [])
+        val changed_program = FontRenderBatch(program_version: 2, font_identity: "sha256=a;axes=wght=400", face_generation: 3,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [])
+        val changed_dimensions = FontRenderBatch(program_version: 1, font_identity: "sha256=a;axes=wght=400", face_generation: 3,
+            valid: true, atlas_width: 9, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [])
+        val changed_config = FontRenderBatch(program_version: 1, font_identity: "sha256=a;axes=wght=400", face_generation: 3,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [],
+            render_config_identity: "coverage8;hint=light;subpixel=none")
+        val changed_transform = FontRenderBatch(program_version: 1, font_identity: "sha256=a;axes=wght=400", face_generation: 3,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [],
+            transform_identity: "nonuniform-scale")
+        val shared_other_face = FontRenderBatch(program_version: 1, font_identity: "font-faces-v1|1:a|1:b", face_generation: 4,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [],
+            atlas_owner_generation: -2)
+        val shared_base = FontRenderBatch(program_version: 1, font_identity: "font-faces-v1|1:a|1:b", face_generation: 3,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [],
+            atlas_owner_generation: -2)
+        val unowned_shared_claim = FontRenderBatch(program_version: 1, font_identity: "font-faces-v1|1:a|1:b", face_generation: 4,
+            valid: true, atlas_width: 8, atlas_height: 4, atlas_pixels: [], quads: [], atlas_generation: 7, dirty_rects: [])
+        expect(base.atlas_owner_identity()).to_equal(same.atlas_owner_identity())
+        expect(base.atlas_cache_identity()).to_equal(same.atlas_cache_identity())
+        expect(base.material_supported()).to_be(true)
+        expect(changed_program.material_supported()).to_be(false)
+        expect(changed_transform.material_supported()).to_be(false)
+        expect(base.atlas_owner_identity() == changed_face.atlas_owner_identity()).to_be(false)
+        expect_not(base.atlas_owner_identity() == changed_face_generation.atlas_owner_identity())
+        expect(base.atlas_owner_identity() == changed_program.atlas_owner_identity()).to_be(false)
+        expect_not(base.atlas_owner_identity() == changed_config.atlas_owner_identity())
+        expect_not(base.atlas_owner_identity() == changed_transform.atlas_owner_identity())
+        expect(base.atlas_owner_identity() == changed_dimensions.atlas_owner_identity()).to_be(false)
+        expect(base.atlas_owner_identity()).to_equal(changed_generation.atlas_owner_identity())
+        expect(base.atlas_cache_identity() == changed_generation.atlas_cache_identity()).to_be(false)
+        expect(shared_base.face_generation == shared_other_face.face_generation).to_be(false)
+        expect(shared_base.atlas_owner_identity()).to_equal(shared_other_face.atlas_owner_identity())
+        expect(shared_base.atlas_cache_identity()).to_equal(shared_other_face.atlas_cache_identity())
+        expect(shared_base.atlas_owner_identity() == unowned_shared_claim.atlas_owner_identity()).to_be(false)
+
+    it "includes live font identity in resolved metric keys":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): metric key equality and cacheability bounds
+        step("includes live font identity in resolved metric keys")
+        val first = _resolved_font_metric_key(" Noto Sans ", "AB", 16, "sha256=a;axes=wght=400")
+        expect(first).to_equal(_resolved_font_metric_key("noto sans", "AB", 16, "sha256=a;axes=wght=400"))
+        expect(first == _resolved_font_metric_key("noto sans", "AB", 16, "sha256=b;axes=wght=400")).to_be(false)
+        expect(first == _resolved_font_metric_key("noto sans", "AB", 16, "sha256=a;axes=wght=700")).to_be(false)
+        expect(_resolved_font_metrics_cacheable("font", "A" * 4096)).to_be(true)
+        expect(_resolved_font_metrics_cacheable("font", "A" * 4097)).to_be(false)
+        expect(_resolved_font_metrics_cacheable("F" * 1025, "A")).to_be(false)
+
+    it "bounds default font caching by resolved candidate":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): cache key stability across forged families
+        step("bounds default font caching by resolved candidate")
+        val expected = _browser_default_font_cache_key("attacker-family-0")
+        expect(expected == "").to_be(false)
+        var index = 1
+        while index < 1000:
+            expect(_browser_default_font_cache_key(
+                "attacker-family-{index}"
+            )).to_equal(expected)
+            index = index + 1
+        expect(_browser_default_font_cache_key(
+            "__simple_font_face__|build/a.ttf|Attacker A"
+        )).to_equal("")
+        expect(_browser_default_font_cache_key(
+            "__simple_font_face__|build/b.ttf|Attacker B"
+        )).to_equal("")
+
+fn _count_full_alpha(pixels: [u8]) -> i32:
+    var count = 0
+    for alpha in pixels:
+        if alpha.to_i32() == 255:
+            count = count + 1
+    count
+
+fn _count_partial_alpha(pixels: [u8]) -> i32:
+    var count = 0
+    for alpha in pixels:
+        val a = alpha.to_i32()
+        if a > 0 and a < 255:
+            count = count + 1
+    count
+
+fn _count_painted_pixels(pixels: [u32], bg: u32) -> i32:
+    var count = 0
+    for pixel in pixels:
+        if pixel != bg:
+            count = count + 1
+    count
+
+fn _count_antialiased_argb_pixels(pixels: [u32], bg: u32, fg: u32) -> i32:
+    var count = 0
+    for pixel in pixels:
+        if pixel != bg and pixel != fg:
+            count = count + 1
+    count
+
+fn _vector_payload_checksum(pixels: [u8], width: i32, height: i32, advance: i32) -> i64:
+    var sum: i64 = 0
+    var i = 0
+    while i < pixels.len():
+        val alpha = pixels[i].to_i32().to_i64()
+        if alpha > 0:
+            sum = sum + alpha * ((i + 1) as i64)
+        i = i + 1
+    sum + (width.to_i64() * 31) + (height.to_i64() * 17) + advance.to_i64()
+
+fn _set_rocm_vector_glyph_payload():
+    val pixels = [0u8, 64u8, 128u8, 255u8, 0u8, 32u8]
+    val checksum = _vector_payload_checksum(pixels, 3, 2, 4)
+    rt_env_set("ROCM_VECTOR_FONT_STATUS", "pass")
+    rt_env_set("ROCM_VECTOR_FONT_REASON", "rocm-vector-font-glyph-pixels-returned")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_COUNT", "1")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_CODEPOINT", "65")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_FONT_SIZE", "24")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_WIDTH", "3")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_HEIGHT", "2")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_ADVANCE", "4")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_PIXELS", "0,64,128,255,0,32")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_CHECKSUM", checksum.to_text())
+
+fn _clear_rocm_vector_glyph_payload():
+    rt_env_set("ROCM_VECTOR_FONT_STATUS", "")
+    rt_env_set("ROCM_VECTOR_FONT_REASON", "")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_COUNT", "")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_CODEPOINT", "")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_FONT_SIZE", "")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_WIDTH", "")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_HEIGHT", "")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_ADVANCE", "")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_PIXELS", "")
+    rt_env_set("ROCM_VECTOR_FONT_GLYPH_0_CHECKSUM", "")
+
+describe "shared font renderer fallbacks":
+    it "measures ordered advances through the canonical renderer":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): measured advance list and total width
+        step("measures ordered advances through the canonical renderer")
+        var renderer = FontRenderer.new()
+        val advances = renderer.measure_text_advances("ABC", 16)
+        expect(advances.len()).to_equal(3)  # oracle: 3 — named expected value from the requirement
+        var width = 0
+        for advance in advances:
+            expect(advance).to_be_greater_than(0)
+            width = width + advance
+        expect(renderer.measure_text_width("ABC", 16)).to_equal(width)
+
+    it "resolves a pinned family or reports the unavailable runtime honestly":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): resolved metrics or unavailable-runtime reason
+        step("resolves a pinned family or reports the unavailable runtime honestly")
+        val metrics = resolve_font_metrics("Noto Sans Mono", "ABC", 16)
+        if metrics.valid:
+            expect_resolved_font_metrics(metrics)
+            expect(metrics.family).to_equal("Noto Sans Mono")
+        else:
+            expect(metrics.reason).to_equal("font-runtime-unavailable")
+
+    it "renders vector glyph coverage with antialiasing evidence":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): glyph dimensions and alpha coverage counters
+        step("renders vector glyph coverage with antialiasing evidence")
+        var renderer = FontRenderer.new()
+        renderer.use_bitmap = false
+
+        val glyph = renderer.get_glyph(65, 24)
+
+        expect(glyph.width).to_be_greater_than(0)
+        expect(glyph.height).to_equal(24)  # oracle: 24 — named expected value from the requirement
+        expect(_count_nonzero_alpha(glyph.pixels)).to_be_greater_than(0)
+        expect(_count_partial_alpha(glyph.pixels)).to_be_greater_than(0)
+
+    it "ignores forged vector glyph environment when preparing a batch":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): forged glyph payload and accelerator stats
+        step("ignores forged vector glyph environment when preparing a batch")
+        # Restored 2026-11-15: c318743c34b (2026-07-15, "keep canonical
+        # rasterization on CPU") made this row assert that a forged ROCm env
+        # payload changes nothing; by the 2026-09-29 transplant (88aac2ffe28)
+        # the body had reverted to the pre-07-15 accept-the-payload form.
+        _clear_rocm_vector_glyph_payload()
+        var expected_renderer = FontRenderer.new()
+        expected_renderer.use_bitmap = false
+        val expected = expected_renderer.prepare_text("A", 0xFFFFFFFFu32, 24)
+        _set_rocm_vector_glyph_payload()
+        var renderer = FontRenderer.new()
+        renderer.use_bitmap = false
+
+        val actual = renderer.prepare_text("A", 0xFFFFFFFFu32, 24)
+        expect(expected.valid).to_be(true)
+        expect(actual.valid).to_be(true)
+        expect(actual.program_version).to_equal(expected.program_version)
+        expect(actual.font_identity).to_equal(expected.font_identity)
+        expect(actual.render_config_identity).to_equal(expected.render_config_identity)
+        expect(actual.atlas_width).to_equal(expected.atlas_width)
+        expect(actual.atlas_height).to_equal(expected.atlas_height)
+        expect(expected.quads.len()).to_equal(1)
+        expect(actual.quads.len()).to_equal(1)
+        val expected_quad = expected.quads[0]
+        val actual_quad = actual.quads[0]
+        expect(actual_quad.width).to_equal(expected_quad.width)
+        expect(actual_quad.height).to_equal(expected_quad.height)
+        expect(actual_quad.dst_x).to_equal(expected_quad.dst_x)
+        expect(actual_quad.dst_y).to_equal(expected_quad.dst_y)
+        expect(actual_quad.atlas_x).to_equal(expected_quad.atlas_x)
+        expect(actual_quad.atlas_y).to_equal(expected_quad.atlas_y)
+        expect(actual_quad.color).to_equal(expected_quad.color)
+        val expected_pixels = font_atlas_subrect_pixels(expected.atlas_pixels, expected.atlas_width,
+            expected.atlas_height, expected_quad.atlas_x, expected_quad.atlas_y,
+            expected_quad.width, expected_quad.height, expected_quad.color)
+        val actual_pixels = font_atlas_subrect_pixels(actual.atlas_pixels, actual.atlas_width,
+            actual.atlas_height, actual_quad.atlas_x, actual_quad.atlas_y,
+            actual_quad.width, actual_quad.height, actual_quad.color)
+        expect(actual_pixels).to_equal(expected_pixels)
+        _clear_rocm_vector_glyph_payload()
+
+    it "renders Simple Vector Outline glyphs into an ARGB buffer":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): painted and antialiased pixel counters
+        step("renders Simple Vector Outline glyphs into an ARGB buffer")
+        var renderer = FontRenderer.new()
+        renderer.use_bitmap = false
+        val bg = 0xFFFFFFFFu32
+        val fg = 0xFF000000u32
+        val buffer = [bg; 40 * 32]
+
+        val rendered = renderer.render_text(buffer, 40, 32, 2, 3, "A", fg, 24)
+
+        expect(_count_painted_pixels(rendered, bg)).to_be_greater_than(0)
+        expect(_count_antialiased_argb_pixels(rendered, bg, fg)).to_be_greater_than(0)
+
+    it "reuses a persistent glyph atlas without warm dirty uploads":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): cold/warm atlas generations, quads, dirty rects
+        step("reuses a persistent glyph atlas without warm dirty uploads")
+        var renderer = FontRenderer.browser_serif_default()
+        val cold = renderer.prepare_text("AB", 0xFF336699u32, 16)
+        val warm = renderer.prepare_text("AB", 0xFFCC8844u32, 16)
+
+        expect(cold.valid).to_be(true)
+        expect(cold.quads.len()).to_equal(2)  # oracle: 2 — named expected value from the requirement
+        expect(cold.dirty_rects.len()).to_equal(2)  # oracle: 2 — named expected value from the requirement
+        for dirty in cold.dirty_rects:
+            expect(dirty.atlas_x).to_be_greater_than(-1)
+            expect(dirty.atlas_y).to_be_greater_than(-1)
+            expect(dirty.width).to_be_greater_than(0)
+            expect(dirty.height).to_be_greater_than(0)
+            expect(dirty.atlas_x + dirty.width).to_be_less_than(1025)
+            expect(dirty.atlas_y + dirty.height).to_be_less_than(1025)
+        expect(cold.atlas_pixels.len()).to_equal(1024 * 1024)  # oracle: 1024 — named expected value from the requirement
+        expect(cold.quads[0].codepoint).to_equal(65)  # oracle: 65 — named expected value from the requirement
+        expect(cold.quads[1].codepoint).to_equal(66)  # oracle: 66 — named expected value from the requirement
+        expect(cold.quads[0].byte_offset).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        expect(cold.quads[1].byte_offset).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        expect(cold.quads[1].dst_x).to_be_greater_than(cold.quads[0].dst_x)
+        expect(cold.quads[1].atlas_x).to_be_greater_than(cold.quads[0].atlas_x)
+        expect(warm.atlas_generation).to_equal(cold.atlas_generation)
+        expect(warm.dirty_rects.len()).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        expect(warm.quads[0].atlas_x).to_equal(cold.quads[0].atlas_x)
+        expect(warm.quads[1].dst_x).to_equal(cold.quads[1].dst_x)
+        expect(warm.quads[0].color).to_equal(0xFFCC8844u32)  # oracle: 0xFFCC8844u32 — named expected value from the requirement
+
+    it "applies Draw IR resolved advances without moving atlas ownership":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): resolved dst_x and atlas ownership identities
+        step("applies Draw IR resolved advances without moving atlas ownership")
+        var renderer = FontRenderer.browser_serif_default()
+        val natural = renderer.prepare_text("AB", 0xFFFFFFFFu32, 16)
+        val advances = renderer.measure_text_advances("AB", 16)
+        val resolved = renderer.prepare_text_with_advances("AB", [advances[0] + 10, advances[1]], 0xFFFFFFFFu32, 16)
+
+        expect(resolved.valid).to_be(true)
+        expect(resolved.quads.len()).to_equal(2)  # oracle: 2 — named expected value from the requirement
+        expect(resolved.quads[0].dst_x).to_equal(natural.quads[0].dst_x)
+        expect(resolved.quads[1].dst_x).to_equal(natural.quads[1].dst_x + 10)
+        expect(resolved.quads[0].atlas_x).to_equal(natural.quads[0].atlas_x)
+        expect(resolved.quads[1].atlas_x).to_equal(natural.quads[1].atlas_x)
+        expect(resolved.atlas_cache_identity()).to_equal(natural.atlas_cache_identity())
+
+    it "maps multibyte Draw IR advances by UTF-8 byte offset":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): resolved multibyte byte offsets and dst_x
+        step("maps multibyte Draw IR advances by UTF-8 byte offset")
+        var renderer = FontRenderer.browser_serif_default()
+        val natural = renderer.prepare_text("AéB", 0xFFFFFFFFu32, 16)
+        val advances = renderer.measure_text_advances("AéB", 16)
+        val resolved = renderer.prepare_text_with_advances("AéB", [advances[0], advances[1] + 9, advances[2]], 0xFFFFFFFFu32, 16)
+
+        expect(resolved.valid).to_be(true)
+        expect(resolved.quads.len()).to_equal(3)  # oracle: 3 — named expected value from the requirement
+        expect(resolved.quads[0].byte_offset).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        expect(resolved.quads[1].byte_offset).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        expect(resolved.quads[2].byte_offset).to_equal(3)  # oracle: 3 — named expected value from the requirement
+        expect(resolved.quads[0].dst_x).to_equal(natural.quads[0].dst_x)
+        expect(resolved.quads[1].dst_x).to_equal(natural.quads[1].dst_x)
+        expect(resolved.quads[2].dst_x).to_equal(natural.quads[2].dst_x + 9)
+
+    it "resets and repacks the atlas when the face generation changes":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): reset generation and dirty rect count
+        step("resets and repacks the atlas when the face generation changes")
+        var renderer = FontRenderer.browser_serif_default()
+        val first = renderer.prepare_text("A", 0xFFFFFFFFu32, 16)
+        # Corrected 2026-11-15 for atlas park/restore (present since at least
+        # bb3f6ab8ab2): a switch restores the incoming owner's parked atlas
+        # without a repack. Poking only the header left `atlas_active_park_key`
+        # naming the live owner, so the switch parked and restored the same
+        # atlas (dirty 0). The atlas is now marked as a whole as another
+        # owner's, so the live owner has no park and must reset and repack.
+        val stale_generation = renderer.atlas_face_generation + 1
+        renderer.atlas_face_generation = stale_generation
+        renderer.atlas_active_park_key = font_atlas_park_key(renderer.atlas_font_identity, stale_generation)
+        val reset = renderer.prepare_text("A", 0xFFFFFFFFu32, 16)
+
+        expect(reset.valid).to_be(true)
+        expect(reset.atlas_generation).to_be_greater_than(first.atlas_generation)
+        expect(reset.dirty_rects.len()).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        expect(renderer.atlas_parks.len()).to_equal(1)
+        expect(renderer.atlas_parks[0].key).to_equal(font_atlas_park_key(reset.font_identity, stale_generation))
+
+    it "resets and repacks the atlas when identity changes at the same generation":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): identity-change reset generation and dirty rects
+        step("resets and repacks the atlas when identity changes at the same generation")
+        var renderer = FontRenderer.new()
+        val first = renderer.prepare_text("A", 0xFFFFFFFFu32, 16)
+        # Corrected 2026-11-15, same park/restore reason as the row above.
+        renderer.atlas_font_identity = "stale-checksum-or-axes"
+        renderer.atlas_active_park_key = font_atlas_park_key("stale-checksum-or-axes", renderer.atlas_face_generation)
+        val reset = renderer.prepare_text("A", 0xFFFFFFFFu32, 16)
+
+        expect(reset.valid).to_be(true)
+        expect(reset.atlas_generation).to_be_greater_than(first.atlas_generation)
+        expect(reset.dirty_rects.len()).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        expect(renderer.atlas_parks.len()).to_equal(1)
+        expect(renderer.atlas_parks[0].key).to_equal(font_atlas_park_key("stale-checksum-or-axes", renderer.atlas_face_generation))
+
+    it "renders bitmap glyph fallback with exact mask evidence":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): bitmap glyph dimensions and mask coverage
+        step("renders bitmap glyph fallback with exact mask evidence")
+        var renderer = FontRenderer.new()
+        renderer.use_vector = false
+
+        val glyph = renderer.get_glyph(65, 16)
+
+        expect(glyph.width).to_equal(8)  # oracle: 8 — named expected value from the requirement
+        expect(glyph.height).to_equal(16)  # oracle: 16 — named expected value from the requirement
+        expect(_count_nonzero_alpha(glyph.pixels)).to_be_greater_than(0)
+        expect(_count_full_alpha(glyph.pixels)).to_be_greater_than(0)
+
+    it "keeps vector and bitmap fallback tiers apart in the cross-instance raster cache":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): tier-specific glyph dimensions across instances
+        step("keeps vector and bitmap fallback tiers apart in the cross-instance raster cache")
+        # Neither renderer has a rasterizer, so both have raster identity "".
+        # The vector tier's 'A' must not be served to a bitmap-tier renderer.
+        _glyph_raster_cache_reset_for_test()
+        var vector_renderer = FontRenderer.new()
+        val vector_glyph = vector_renderer.get_glyph(65, 16)
+        var bitmap_renderer = FontRenderer.new()
+        bitmap_renderer.use_vector = false
+        val bitmap_glyph = bitmap_renderer.get_glyph(65, 16)
+        expect(vector_glyph.width == 8 and vector_glyph.height == 16).to_be(false)
+        expect(bitmap_glyph.width).to_equal(8)  # oracle: 8 — bitmap tier base width
+        expect(bitmap_glyph.height).to_equal(16)  # oracle: 16 — bitmap tier base height
+        var vector_again = FontRenderer.new()
+        val vector_glyph_again = vector_again.get_glyph(65, 16)
+        expect(vector_glyph_again.width).to_equal(vector_glyph.width)
+        expect(vector_glyph_again.height).to_equal(vector_glyph.height)
+
+    it "keeps Chrome-compatible serif font candidates ahead of fallback fonts":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): serif candidate lane ordering
+        step("keeps Chrome-compatible serif font candidates ahead of fallback fonts")
+        val candidates = browser_serif_font_candidates()
+        expect(candidates[0]).to_equal(browser_chrome_compatible_normal_font_path())
+        expect(candidates[1]).to_equal("examples/09_embedded/simple_os/fonts/serif/NotoSerif-Regular.ttf")
+        expect(candidates[2]).to_equal("examples/09_embedded/simple_os/fonts/serif/NotoSerifSC-Regular.otf")
+
+    it "keeps provided browser sans and mono candidates ahead of host fallbacks":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): sans and mono candidate lane ordering
+        step("keeps provided browser sans and mono candidates ahead of host fallbacks")
+        # Corrected 2026-11-15. The examples/09_embedded/simple_os/fonts/* pins
+        # went stale in 571e316f856 (2026-07-11, bundled faces moved to the
+        # registry assets) and the platform-face lead came with the Chrome 159
+        # per-name resolver. Contract: present platform faces lead (Chrome on
+        # Linux resolves sans-serif to Liberation Sans and monospace to DejaVu
+        # Sans Mono), then the first bundled registry asset.
+        val sans = browser_sans_font_candidates()
+        val mono = browser_mono_font_candidates()
+        val psans = browser_platform_sans_faces()
+        val pmono = browser_platform_mono_faces()
+        if browser_host_has_measured_linux_face_set():
+            expect(psans).to_equal(["/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"])
+            expect(pmono).to_equal(["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"])
+        var k = 0
+        while k < psans.len():
+            expect(sans[k]).to_equal(psans[k])
+            k = k + 1
+        expect(sans[psans.len()]).to_equal(selected_font_asset_physical_path("assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf"))
+        k = 0
+        while k < pmono.len():
+            expect(mono[k]).to_equal(pmono[k])
+            k = k + 1
+        expect(mono[pmono.len()]).to_equal(selected_font_asset_physical_path("assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"))
+
+    it "maps browser CSS font-family names to provided font lanes":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): CSS family to candidate lane mapping
+        step("maps browser CSS font-family names to provided font lanes")
+        # Corrected 2026-11-15: a generic family heads with its category stack,
+        # whose head is the platform face when present (see the row above), and
+        # an unserved name ('Fira Code') falls through to the next token.
+        expect(browser_font_candidates_for_family("monospace")[0]).to_equal(browser_mono_font_candidates()[0])
+        expect(browser_font_candidates_for_family("'Fira Code', monospace")[0]).to_equal(browser_mono_font_candidates()[0])
+        if browser_host_has_measured_linux_face_set():
+            # Chrome on Linux serves Arial with its metric twin Liberation Sans.
+            expect(browser_font_candidates_for_family("monospace")[0]).to_equal("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+            expect(browser_font_candidates_for_family("Arial, sans-serif")[0]).to_equal("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+        expect(browser_font_candidates_for_family("system")[0]).to_equal(browser_chrome_compatible_normal_font_path())
+        expect(browser_font_candidates_for_family("Times New Roman, serif")[0]).to_equal(browser_chrome_compatible_normal_font_path())
+
+    it "defaults unspecified text to bundled Noto Sans Mono":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): fallback lane for unmatched families
+        step("defaults unspecified text to bundled Noto Sans Mono")
+        # Unspecified / unmatched family falls back to bundled Noto Sans Mono,
+        # while explicit families above keep their own lanes.
+        # Corrected 2026-11-14 for the host the per-name resolver runs on
+        # (Liberation Sans/Serif/Mono present, no macOS system faces). Both
+        # literal pins below were already false there before that change (the
+        # head was the platform DejaVu Sans Mono, not this FiraCode path).
+        #   "UnknownFamily": Chrome 159.0.8154.6 measures the 20-char probe
+        #     "Hamburgefonstiv 0123" at 16px as 147.69 wide = Liberation Serif,
+        #     the default face, so the head is the serif stack's.
+        #   "": not a CSS family list (Chrome drops an empty `font-family`
+        #     declaration; nothing reaches font matching). It is the value
+        #     non-web callers pass, and keeps the mono stack it always had.
+        # Every other host keeps the previous expectations unchanged.
+        val measured_linux_host = browser_host_has_measured_linux_face_set()
+        if measured_linux_host:
+            expect(browser_font_candidates_for_family("")[0]).to_equal(browser_mono_font_candidates()[0])
+            expect(browser_font_candidates_for_family("UnknownFamily")[0]).to_equal(browser_serif_font_candidates()[0])
+        else:
+            expect(browser_font_candidates_for_family("")[0]).to_equal("examples/09_embedded/simple_os/fonts/mono/FiraCodeNerdFontMono-Regular.ttf")
+            expect(browser_font_candidates_for_family("UnknownFamily")[0]).to_equal("examples/09_embedded/simple_os/fonts/mono/FiraCodeNerdFontMono-Regular.ttf")
+
+    it "selects one Chrome-compatible normal font and one vector fallback":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): selected normal and vector font identities
+        step("selects one Chrome-compatible normal font and one vector fallback")
+        expect(browser_chrome_compatible_normal_font_name()).to_equal("Liberation Serif Regular")
+        expect(browser_chrome_compatible_normal_font_path()).to_equal("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf")
+        expect(browser_chrome_compatible_vector_font_name()).to_equal("Simple Vector Outline")
+
+    it "builds browser default renderers from selected font lanes":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): default renderer lane flags
+        step("builds browser default renderers from selected font lanes")
+        val renderer = FontRenderer.browser_serif_default()
+        expect(renderer.use_vector).to_equal(true)
+        expect(renderer.use_bitmap).to_equal(true)
+        val mono_renderer = FontRenderer.browser_default_for_family("monospace")
+        expect(mono_renderer.use_vector).to_equal(true)
+        expect(mono_renderer.use_bitmap).to_equal(true)
+
+    it "resolves accepted Arabic through a handle-free shaped cluster payload":
+        # @req REQ-SSPEC-LIB
+        # @capture(protocol_json): Arabic glyph run clusters and rasterized quads
+        step("resolves accepted Arabic through a handle-free shaped cluster payload")
+        val metrics = resolve_font_metrics_with_language("sans-serif", "العربية", 32, "ar")
+        expect(metrics.valid).to_equal(true)
+        expect(metrics.family).to_equal("Noto Sans Arabic")
+        expect(metrics.shaping_required).to_equal(true)
+        expect(metrics.glyph_run.valid).to_equal(true)
+        expect(metrics.glyph_run.glyph_ids.len()).to_be_greater_than(0)
+        expect(metrics.glyph_run.glyph_ids.len()).to_equal(metrics.glyph_run.clusters.len())
+        for cluster in metrics.glyph_run.clusters:
+            expect(cluster).to_be_greater_than(-1)
+            expect(cluster).to_be_less_than(metrics.advances.len())
+
+        var renderer = FontRenderer.browser_default_for_family(metrics.family)
+        val rasterizer = renderer.ttf_rasterizer
+        expect(rasterizer != nil).to_equal(true)
+        if rasterizer != nil:
+            val bitmap = rasterizer.rasterize_glyph_index(metrics.glyph_run.glyph_ids[0].to_i64(), 32)
+            expect(bitmap.is_some()).to_equal(true)
+            val batch = renderer.prepare_selected_glyph_run(metrics.glyph_run, 0xFFFFFFFFu32, 32)
+            expect(batch.valid).to_equal(true)
+            if bitmap != nil:
+                val glyph = bitmap.?
+                # Corrected 2026-11-15: a handle-free selected face has no native line
+                # metric (`horizontal_line_metric` answers 0), so the ascent is the
+                # outline hhea ascender, as `_stage_selected_glyph_run_active` uses
+                # since bbb98e957a8 (Noto Sans Arabic at 32: 44).
+                var ascent_meta: [i64] = [0; 20]
+                sfnt_measure_glyph_into(renderer.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX,
+                    metrics.glyph_run.glyph_ids[0].to_i64(), 32, ascent_meta)
+                expect(ascent_meta[7]).to_equal(310031)
+                val ascent = ascent_meta[17].to_i32()
+                expect(ascent).to_equal(44)  # oracle: Noto Sans Arabic hhea ascender at 32 px, measured 2026-11-15
+                expect(glyph.gbm_bearing_x != 0 or glyph.gbm_bearing_y != 0).to_equal(true)
+                expect(batch.quads[0].dst_x).to_equal(metrics.glyph_run.xs[0] + glyph.gbm_bearing_x.to_i32())
+                expect(batch.quads[0].dst_y).to_equal(ascent + metrics.glyph_run.ys[0] - glyph.gbm_bearing_y.to_i32() - glyph.gbm_height.to_i32())
+                val quad = batch.quads[0]
+                val pixels = font_atlas_subrect_pixels(batch.atlas_pixels, batch.atlas_width,
+                    batch.atlas_height, quad.atlas_x, quad.atlas_y, quad.width, quad.height, quad.color)
+                expect(pixels.len()).to_equal(glyph.gbm_pixels.len())
+                var pixel_index: i64 = 0
+                while pixel_index < pixels.len():
+                    expect((pixels[pixel_index] >> 24) & 0xFFu32).to_equal(glyph.gbm_pixels[pixel_index].to_u32())
+                    pixel_index = pixel_index + 1
+        renderer.clear_ttf()
+
+        val unspecified = resolve_font_metrics("sans-serif", "العربية", 32)
+        expect(unspecified.shaping_required).to_equal(true)
+        expect(unspecified.glyph_run.valid).to_equal(false)
+
+    # Shaped-run cache (render_perf_redesign_plan_2026-08-06.md §7):
+    #   _resolved_font_metric_cached/_store below, keyed (family, content,
+    #   size, identity, language, render-config) -> ResolvedFontMetrics
+    #   (including glyph_run). Pre-existed this session; this spec adds its
+    #   first hit/miss counters (resolved_font_metric_cache_hits/_misses).
+    #
+    #   A parallel glyph-RASTER (pixel) cache was attempted this session,
+    #   keyed the same way but over `[text]` keys read back by index. It was
+    #   found to have a 0% real hit rate due to a compiler defect where a
+    #   plain `[text]` array element read-back after store returns
+    #   corrupted/empty text (see
+    #   doc/08_tracking/bug/glyph_raster_cache_text_array_index_corrupt_zero_hit_rate_2026-08-06.md).
+    #   It has been removed rather than wired, since it would silently claim
+    #   caching worked when it never actually served hits.
+    #
+    #   The shaped-run cache below stores its keys in the SAME shape
+    #   (`_resolved_font_metric_keys: [text]`, read back by linear index
+    #   scan in `_resolved_font_metric_cached`), so it carries the identical
+    #   corruption risk in principle. The stress test immediately below
+    #   probes many (12) distinct keys, each looked up twice, specifically to
+    #   catch a "first key happens to work, later keys don't" failure mode
+    #   that a 2-3-case test could miss.
+
+    it "shaped-run cache: STRESS -- many distinct keys each hit correctly, not just the first ones":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): per-key hit/miss counters across 12 keys
+        step("shaped-run cache: STRESS -- many distinct keys each hit correctly, not just the first ones")
+        _resolved_font_metric_cache_reset_for_test()
+        val contents = [
+            "stress key alpha", "stress key bravo", "stress key charlie", "stress key delta",
+            "stress key echo", "stress key foxtrot", "stress key golf", "stress key hotel",
+            "stress key india", "stress key juliet", "stress key kilo", "stress key lima"]
+        var widths: [i64] = []
+        var idx: i64 = 0
+        while idx < contents.len():
+            val first = resolve_font_metrics_with_language("sans-serif", contents[idx], 16, "und")
+            widths = widths.push(first.width)
+            idx = idx + 1
+        val misses_after_all_first = resolved_font_metric_cache_misses()
+        expect(misses_after_all_first).to_equal(contents.len())
+        # Now re-look-up EVERY key a second time, checking each individually
+        # -- a bug that only breaks e.g. index 5 onward would be invisible if
+        # only the aggregate hit counter were checked.
+        expect(resolved_font_front_memo_misses()).to_equal(contents.len())
+        # Corrected 2026-11-15: repeats are answered by the front memo in
+        # `_resolve_font_metrics_with_language_config` (present since at least
+        # bb3f6ab8ab2), before the deep metric cache is consulted, so the hit
+        # is counted there and the deep cache sees neither a hit nor a miss.
+        idx = 0
+        while idx < contents.len():
+            val hits_before = resolved_font_front_memo_hits()
+            val second = resolve_font_metrics_with_language("sans-serif", contents[idx], 16, "und")
+            expect(second.width).to_equal(widths[idx])
+            expect(resolved_font_front_memo_hits()).to_equal(hits_before + 1)
+            idx = idx + 1
+        expect(resolved_font_metric_cache_misses()).to_equal(misses_after_all_first)
+        expect(resolved_font_front_memo_misses()).to_equal(contents.len())
+        expect(resolved_font_front_memo_hits()).to_equal(contents.len())
+        expect(resolved_font_metric_cache_hits()).to_equal(0)
+
+    it "shaped-run cache: repeated identical (family, content, size) shaping is byte-identical and records a hit":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): repeated-shaping hit counter and metric equality
+        step("shaped-run cache: repeated identical (family, content, size) shaping is byte-identical and records a hit")
+        _resolved_font_metric_cache_reset_for_test()
+        val first = resolve_font_metrics_with_language("sans-serif", "cache me", 16, "und")
+        val misses_after_first = resolved_font_metric_cache_misses()
+        val second = resolve_font_metrics_with_language("sans-serif", "cache me", 16, "und")
+        expect(second.width).to_equal(first.width)
+        expect(second.line_height).to_equal(first.line_height)
+        expect(second.glyph_run.valid).to_equal(first.glyph_run.valid)
+        expect(second.glyph_run.glyph_ids.len()).to_equal(first.glyph_run.glyph_ids.len())
+        # Corrected 2026-11-15: the repeat is a front-memo hit (see STRESS).
+        expect(resolved_font_front_memo_hits()).to_equal(1)
+        # The deep cache keys on the case-folded family while the front memo keys
+        # on the raw one, so a case-only variant misses the front memo and is
+        # answered by the deep cache.
+        val folded = resolve_font_metrics_with_language("Sans-Serif", "cache me", 16, "und")
+        expect(folded.width).to_equal(first.width)
+        expect(resolved_font_front_memo_hits()).to_equal(1)
+        expect(resolved_font_metric_cache_hits()).to_equal(1)
+        expect(resolved_font_metric_cache_misses()).to_equal(misses_after_first)
+
+    it "shaped-run cache: different content is NOT served from the cached entry (no stale reuse)":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): distinct-content miss counters
+        step("shaped-run cache: different content is NOT served from the cached entry (no stale reuse)")
+        _resolved_font_metric_cache_reset_for_test()
+        val a = resolve_font_metrics_with_language("sans-serif", "alpha text", 16, "und")
+        val b = resolve_font_metrics_with_language("sans-serif", "totally different much longer text", 16, "und")
+        expect(a.width == b.width).to_equal(false)
+
+    it "shaped-run cache: different font size is NOT served from the cached entry (no stale reuse)":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): distinct-size miss counters
+        step("shaped-run cache: different font size is NOT served from the cached entry (no stale reuse)")
+        _resolved_font_metric_cache_reset_for_test()
+        val a = resolve_font_metrics_with_language("sans-serif", "size probe", 16, "und")
+        val b = resolve_font_metrics_with_language("sans-serif", "size probe", 32, "und")
+        expect(a.width == b.width).to_equal(false)
+
+    it "selects accepted language faces and the declared Chinese mono fallback":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): per-language resolved families and glyph runs
+        step("selects accepted language faces and the declared Chinese mono fallback")
+        val chinese = resolve_font_metrics_with_language("monospace", "中文", 32, "zh")
+        expect(chinese.valid).to_equal(true)
+        expect(chinese.family).to_equal("Noto Sans SC")
+
+        val hindi = resolve_font_metrics_with_language("sans-serif", "हिन्दी", 32, "hi")
+        expect(hindi.valid).to_equal(true)
+        expect(hindi.family).to_equal("Noto Sans Devanagari")
+        expect(hindi.glyph_run.valid).to_equal(true)
+
+        val urdu = resolve_font_metrics_with_language("sans-serif", "اردو", 32, "ur")
+        expect(urdu.valid).to_equal(true)
+        expect(urdu.family).to_equal("Noto Sans Arabic")
+        expect(urdu.glyph_run.valid).to_equal(true)
+
+    it "exposes an opt-in browser default font materialization surface":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): provided path list and download intent verdicts
+        step("exposes an opt-in browser default font materialization surface")
+        val provided = browser_provided_font_paths()
+        # Corrected 2026-11-15: since 571e316f856 (2026-07-11) the provided
+        # faces are the digest-pinned registry assets and there is no download
+        # script (the bundle ships in-tree), so the script path is "".
+        expect(provided).to_contain(selected_font_asset_physical_path("assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf"))
+        expect(provided).to_contain(selected_font_asset_physical_path("assets/fonts/google-fonts/ofl/notoserifsc/NotoSerifSC[wght].ttf"))
+        expect(provided).to_contain(selected_font_asset_physical_path("assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"))
+        expect(browser_font_download_script_path()).to_equal("")
+
+        val result = ensure_browser_provided_fonts(false, 1)
+        expect(result.attempted_download).to_equal(false)
+        expect("available,missing").to_contain(result.status)
+
+    it "keeps all provided font paths in pinned manifest order":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): provided paths against selected asset order
+        step("keeps all provided font paths in pinned manifest order")
+        val assets = selected_font_asset_candidates()
+        val paths = browser_provided_font_paths()
+        expect(paths.len()).to_equal(16)  # oracle: 16 — named expected value from the requirement
+        expect(paths.len()).to_equal(assets.len())
+        var i = 0
+        while i < assets.len():
+            expect(paths[i]).to_equal(assets[i].local_path)
+            i = i + 1
+
+    it "resolves each exact bundled family to its sole pinned candidate":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): bundled family to pinned candidate mapping
+        step("resolves each exact bundled family to its sole pinned candidate")
+        val assets = selected_font_asset_candidates()
+        val paths = browser_provided_font_paths()
+        var i = 0
+        while i < assets.len():
+            expect(browser_bundled_font_path_for_family(assets[i].family)).to_equal(paths[i])
+            expect(browser_font_candidates_for_family(assets[i].family)).to_equal([paths[i]])
+            i = i + 1
+        expect(browser_bundled_font_path_for_family("nOtO sAnS aRaBiC")).to_equal(paths[2])
+        expect(browser_bundled_font_path_for_family("  Noto Emoji  ")).to_equal(paths[15])
+
+    it "uses the first CSS family token for bundled lookup":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): first CSS token bundled lookup verdicts
+        step("uses the first CSS family token for bundled lookup")
+        val paths = browser_provided_font_paths()
+        expect(browser_bundled_font_path_for_family("")).to_equal("")
+        expect(browser_bundled_font_path_for_family("Unknown Family")).to_equal("")
+        expect(browser_bundled_font_path_for_family("Noto Sans SC, sans-serif")).to_equal(paths[0])
+        expect(browser_bundled_font_path_for_family("\"Roboto Slab\", serif")).to_equal(paths[12])
+        expect(browser_font_candidates_for_family("monospace")[0]).to_equal(browser_mono_font_candidates()[0])
+        expect(browser_font_candidates_for_family("Arial, sans-serif")[0]).to_equal(browser_sans_font_candidates()[0])
+        expect(browser_font_candidates_for_family("Times New Roman, serif")[0]).to_equal(browser_serif_font_candidates()[0])
+
+    it "extracts font-face source URLs for browser font materialization":
+        # @req REQ-SSPEC-LIB
+        # @capture(protocol_json): extracted font-face source URL list
+        step("extracts font-face source URLs for browser font materialization")
+        val css = "@font-face { font-family: Demo; src: url('/fonts/demo.woff2') format('woff2'), url(\"https://cdn.example/demo.ttf\") format('truetype'); } body { color: red }"
+        val urls = browser_font_face_source_urls(css)
+        expect(urls.len()).to_equal(2)  # oracle: 2 — named expected value from the requirement
+        expect(urls[0]).to_equal("/fonts/demo.woff2")
+        expect(urls[1]).to_equal("https://cdn.example/demo.ttf")
+
+    it "puts resolved local font-face sources ahead of generic fallback candidates":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): local font-face candidate ordering
+        step("puts resolved local font-face sources ahead of generic fallback candidates")
+        val family = browser_font_face_family_value("Demo Serif, serif", "assets/fonts/google-fonts/ofl/notoserifsc/NotoSerifSC[wght].ttf")
+        val candidates = browser_font_candidates_for_family(family)
+        # Corrected 2026-11-15: a local @font-face source is used as written
+        # (`browser_font_face_local_source_path`); the old assets -> examples
+        # remap went with 571e316f856 (2026-07-11).
+        expect(browser_font_face_source_from_family_value(family)).to_equal("assets/fonts/google-fonts/ofl/notoserifsc/NotoSerifSC[wght].ttf")
+        expect(candidates[0]).to_equal("assets/fonts/google-fonts/ofl/notoserifsc/NotoSerifSC[wght].ttf")
+        expect(candidates[1]).to_equal(browser_chrome_compatible_normal_font_path())
+
+    it "keeps remote font-face sources out of renderer file candidates until fetched":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): remote font-face candidate exclusion
+        step("keeps remote font-face sources out of renderer file candidates until fetched")
+        val family = browser_font_face_family_value("Remote Serif, serif", "https://cdn.example/font.ttf")
+        expect(family).to_equal("Remote Serif, serif")
+        expect(browser_font_candidates_for_family(family)[0]).to_equal(browser_chrome_compatible_normal_font_path())
+
+    it "maps remote font-face sources to deterministic cache paths without implicit download":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): remote cache path and download intent verdicts
+        step("maps remote font-face sources to deterministic cache paths without implicit download")
+        val url = "https://cdn.example/fonts/demo.woff2"
+        expect(browser_font_cache_dir()).to_equal("build/browser-font-cache")
+        expect(browser_font_face_cached_source_path(url)).to_equal("build/browser-font-cache/https___cdn_example_fonts_demo_woff2.woff2")
+
+        val css = "@font-face { font-family: Remote; src: url('https://cdn.example/fonts/demo.woff2') format('woff2'); }"
+        val result = ensure_browser_font_face_sources(css, false)
+        expect(result.attempted_download).to_equal(false)
+        expect(result.status).to_equal("remote_sources_missing")
+
+    it "enforces glyph-cache entry and alpha-payload bounds":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): cache stats across eviction, rejection, reset
+        step("enforces glyph-cache entry and alpha-payload bounds")
+        var cache = GlyphCache.new(512)
+        expect(cache.max_entries).to_equal(512)  # oracle: 512 — named expected value from the requirement
+        expect(cache.max_bytes).to_equal(33554432)  # oracle: 33554432 — named expected value from the requirement
+        var codepoint = 0
+        while codepoint < 513:
+            cache.insert(CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: 0, glyph_index: -1, font_size: 16, width: 1, height: 1, advance: 1, bearing_x: 0, bearing_y: 0, pixels: [1u8]))
+            codepoint = codepoint + 1
+        val stats = cache.stats()
+        expect(stats.entries).to_equal(512)  # oracle: 512 — named expected value from the requirement
+        expect(stats.bytes).to_equal(512)  # oracle: 512 — named expected value from the requirement
+        expect(stats.evictions).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        val oversized = CachedGlyph(codepoint: 600, face_id: 0, face_generation: 0, glyph_index: -1, font_size: 16, width: 33554433, height: 1, advance: 1, bearing_x: 0, bearing_y: 0, pixels: [1u8; 33554433])
+        expect(cache.insert(oversized)).to_be(false)
+        val after_reject = cache.stats()
+        expect(after_reject.entries).to_equal(512)  # oracle: 512 — named expected value from the requirement
+        expect(after_reject.bytes).to_equal(512)  # oracle: 512 — named expected value from the requirement
+        expect(after_reject.evictions).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        cache.lookup(512, 16)
+        expect(cache.stats().hits).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        expect(cache.lookup(512, 17)).to_be_nil()
+        expect(cache.stats().misses).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        cache.sync_generation(1)
+        expect(cache.stats().entries).to_equal(0)  # oracle: 0 — named expected value from the requirement
+
+    it "keys shaped glyphs by face, glyph index, and size":
+        # @req REQ-SSPEC-LIB
+        # @capture(bit_table): lookup_index key-dimension matrix
+        step("keys shaped glyphs by face, glyph index, and size")
+        var cache = GlyphCache.new(8)
+        cache.insert(CachedGlyph(codepoint: -1, face_id: 11, face_generation: 7, glyph_index: 3, font_size: 16, width: 1, height: 1, advance: 1, bearing_x: 0, bearing_y: 0, pixels: [255u8]))
+        expect(cache.lookup_index(11, 7, 3, 16).glyph_index).to_equal(3)  # oracle: 3 — named expected value from the requirement
+        expect(cache.lookup_index(11, 8, 3, 16).glyph_index).to_equal(-1)  # oracle: -1 — named expected value from the requirement
+        expect(cache.lookup_index(12, 7, 3, 16).glyph_index).to_equal(-1)  # oracle: -1 — named expected value from the requirement
+        expect(cache.lookup_index(11, 7, 4, 16).glyph_index).to_equal(-1)  # oracle: -1 — named expected value from the requirement
+        expect(cache.lookup_index(11, 7, 3, 17).glyph_index).to_equal(-1)  # oracle: -1 — named expected value from the requirement
+
+    it "keeps entries for a stable face identity and preserves identity across stats reset and invalidation":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): face identity stability across resets
+        step("keeps entries for a stable face identity and preserves identity across stats reset and invalidation")
+        var cache = GlyphCache.new(8)
+        cache.sync_face_identity(7, "sha256=a;axes=wght:400")
+        cache.insert(CachedGlyph(codepoint: 65, face_id: 0, face_generation: 7, glyph_index: -1, font_size: 16, width: 1, height: 1, advance: 1, bearing_x: 0, bearing_y: 0, pixels: [255u8]))
+        cache.sync_face_identity(7, "sha256=a;axes=wght:400")
+        expect(cache.stats().entries).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        expect(cache.lookup(65, 16)).to_not_be_nil()
+        expect(cache.stats().hits).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        cache.reset_stats()
+        expect(cache.stats().font_identity).to_equal("sha256=a;axes=wght:400")
+        cache.invalidate()
+        expect(cache.stats().font_identity).to_equal("sha256=a;axes=wght:400")
+
+    it "invalidates on generation or same-generation checksum and axis identity changes":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): invalidation counters per identity change
+        step("invalidates on generation or same-generation checksum and axis identity changes")
+        var cache = GlyphCache.new(8)
+        cache.sync_face_identity(3, "sha256=a;axes=wght:400")
+        cache.insert(CachedGlyph(codepoint: 65, face_id: 0, face_generation: 3, glyph_index: -1, font_size: 16, width: 1, height: 1, advance: 1, bearing_x: 0, bearing_y: 0, pixels: [255u8]))
+        cache.sync_face_identity(4, "sha256=a;axes=wght:400")
+        expect(cache.stats().entries).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        expect(cache.stats().generation).to_equal(4)  # oracle: 4 — named expected value from the requirement
+        cache.insert(CachedGlyph(codepoint: 65, face_id: 0, face_generation: 4, glyph_index: -1, font_size: 16, width: 1, height: 1, advance: 1, bearing_x: 0, bearing_y: 0, pixels: [255u8]))
+        cache.sync_face_identity(4, "sha256=b;axes=wght:400")
+        expect(cache.stats().entries).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        cache.insert(CachedGlyph(codepoint: 65, face_id: 0, face_generation: 4, glyph_index: -1, font_size: 16, width: 1, height: 1, advance: 1, bearing_x: 0, bearing_y: 0, pixels: [255u8]))
+        cache.sync_face_identity(4, "sha256=b;axes=wght:700")
+        expect(cache.stats().entries).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        expect(cache.stats().font_identity).to_equal("sha256=b;axes=wght:700")
+        expect(cache.max_entries).to_equal(8)  # oracle: 8 — named expected value from the requirement
+        expect(cache.max_bytes).to_equal(33554432)  # oracle: 33554432 — named expected value from the requirement
+
+    it "shapes registered-only Arabic and Devanagari without filesystem reads":
+        # @req REQ-SSPEC-LIB
+        # @capture(statistics): registered-only shaping and configured batch verdicts
+        step("shapes registered-only Arabic and Devanagari without filesystem reads")
+        _font_renderer_reset_registered_selected_bytes_for_test()
+        val candidates = selected_font_asset_candidates()
+        var registered = 0
+        for candidate in candidates:
+            if candidate.family == "Noto Sans Arabic" or candidate.family == "Noto Sans Devanagari":
+                expect(font_renderer_register_selected_bytes(candidate.local_path, file_read_bytes(candidate.local_path))).to_be(true)
+                registered = registered + 1
+        expect(registered).to_equal(2)  # oracle: 2 — named expected value from the requirement
+        font_renderer_use_registered_selected_bytes_only()
+        val arabic = resolve_font_metrics_with_language("sans-serif", "العربية", 32, "ar")
+        val hindi = resolve_font_metrics_with_language("sans-serif", "हिन्दी", 32, "hi")
+        expect(arabic.valid).to_be(true)
+        expect(arabic.reason).to_equal("resolved")
+        expect(arabic.glyph_run.valid).to_be(true)
+        expect(arabic.glyph_run.glyph_ids.len()).to_be_greater_than(0)
+        expect(hindi.valid).to_be(true)
+        expect(hindi.reason).to_equal("resolved")
+        expect(hindi.glyph_run.valid).to_be(true)
+        expect(hindi.glyph_run.glyph_ids.len()).to_be_greater_than(0)
+        var renderer = FontRenderer.new()
+        expect(renderer.try_load_registered_identity(arabic.identity)).to_be(true)
+        val arabic_batch = renderer.prepare_selected_glyph_run(arabic.glyph_run, 4294967295u32, 32)
+        expect(arabic_batch.valid).to_be(true)
+        expect(arabic_batch.quads.len()).to_be_greater_than(0)
+        expect(renderer.try_load_registered_identity(hindi.identity)).to_be(true)
+        val hindi_batch = renderer.prepare_selected_glyph_run(hindi.glyph_run, 4294967295u32, 32)
+        expect(hindi_batch.valid).to_be(true)
+        expect(hindi_batch.quads.len()).to_be_greater_than(0)
+        val arabic_config = FontRenderConfig(
+            family: "Noto Sans Arabic", category: "sans", language: "ar", script: "arab", size: 32,
+            weight: "normal", style: "normal", hinting: "none", antialiasing: "grayscale",
+            atlas_policy: "shared-alpha-1024", execution_target: "cpu",
+            execution_policy: FontExecutionPolicy.Required
+        )
+        val configured_batch = renderer.prepare_text_configured("العربية", 4294967295u32, arabic_config)
+        expect(configured_batch.valid).to_be(true)
+        expect(configured_batch.font_identity).to_equal(arabic.identity)
+        val unregistered_config = FontRenderConfig(
+            family: "Noto Sans SC", category: "sans", language: "zh", script: "hans", size: 32,
+            weight: "normal", style: "normal", hinting: "none", antialiasing: "grayscale",
+            atlas_policy: "shared-alpha-1024", execution_target: "cpu",
+            execution_policy: FontExecutionPolicy.Required
+        )
+        expect(font_render_config_selection_supported(unregistered_config)).to_be(true)
+        expect(renderer.prepare_text_configured("中文", 4294967295u32, unregistered_config).valid).to_be(false)

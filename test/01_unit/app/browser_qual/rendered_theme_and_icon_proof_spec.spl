@@ -1,0 +1,100 @@
+"""
+## Purpose and audience
+Unit specification for W6 rendered browser theme & Studio icon ladder PNG visual
+proofs (`REQ-SBVP-019`). Generates and verifies all 5 rendered PNG artifacts
+(`aqua_light`, `aqua_dark`, `liquid_light`, `liquid_dark` at `640x400`, plus the
+Studio app/action icon ladder at `640x240`) and validates canonical SDN output.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/browser_qual/rendered_theme_and_icon_proof_spec.spl --mode=interpreter`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_size, file_read_bytes_at}
+use app.browser_qual.rendered_theme_and_icon_proof.{
+    BROWSER_VISUAL_PROOF_DIR,
+    BROWSER_VISUAL_PROOF_SCHEMA_V1,
+    generate_and_verify_all_browser_visual_proofs
+}
+
+fn _has_png_signature(path: text) -> bool:
+    if not file_exists(path):
+        return false
+    match file_read_bytes_at(path, 0, 8):
+        Some(hdr):
+            if hdr.len() < 8:
+                return false
+            (hdr[0].to_i64() == 0x89 and
+             hdr[1].to_i64() == 0x50 and
+             hdr[2].to_i64() == 0x4E and
+             hdr[3].to_i64() == 0x47 and
+             hdr[4].to_i64() == 0x0D and
+             hdr[5].to_i64() == 0x0A and
+             hdr[6].to_i64() == 0x1A and
+             hdr[7].to_i64() == 0x0A)
+        None:
+            false
+
+describe "REQ-SBVP-019 W6 rendered browser theme and Studio icon ladder PNG proof":
+
+    it "renders all 4 browser themes (640x400) and Studio icon ladder (640x240) to valid PNGs with distinct checksums and SDN":
+        step("Generate and verify all 5 visual proof PNGs")
+        val bundle = generate_and_verify_all_browser_visual_proofs(true)
+        expect(bundle.ok).to_equal(true)
+        expect(bundle.schema).to_equal(BROWSER_VISUAL_PROOF_SCHEMA_V1)
+        expect(bundle.verdict).to_start_with("PASS|")
+        expect(bundle.distinct_theme_checksums_ok).to_equal(true)
+        expect(bundle.themes.len()).to_equal(4)
+        expect(bundle.failures.len()).to_equal(0)
+
+        step("Verify each of the 4 browser theme PNGs has 640x400 pixels, chrome/content separation, and PNG signature")
+        var expected_themes = ["aqua_light", "aqua_dark", "liquid_light", "liquid_dark"]
+        var ti: i64 = 0
+        while ti < bundle.themes.len():
+            val t = bundle.themes[ti]
+            expect(t.theme_id).to_equal(expected_themes[ti])
+            expect(t.passed).to_equal(true)
+            expect(t.width).to_equal(640)
+            expect(t.height).to_equal(400)
+            expect(t.pixel_count).to_equal(256000)
+            expect(t.distinct_color_count).to_be_greater_than(11)
+            expect(t.chrome_top_pixel == t.content_well_pixel).to_equal(false)
+            expect(t.png_byte_len).to_be_greater_than(1024)
+            expect(t.out_path).to_equal("{BROWSER_VISUAL_PROOF_DIR}/browser_{expected_themes[ti]}_rendered.png")
+            expect(file_exists(t.out_path)).to_equal(true)
+            expect(file_size(t.out_path)).to_equal(t.png_byte_len)
+            expect(_has_png_signature(t.out_path)).to_equal(true)
+            ti = ti + 1
+
+        step("Verify pairwise distinct theme checksums")
+        expect(bundle.themes[0].pixel_checksum == bundle.themes[1].pixel_checksum).to_equal(false)
+        expect(bundle.themes[0].pixel_checksum == bundle.themes[2].pixel_checksum).to_equal(false)
+        expect(bundle.themes[0].pixel_checksum == bundle.themes[3].pixel_checksum).to_equal(false)
+        expect(bundle.themes[1].pixel_checksum == bundle.themes[2].pixel_checksum).to_equal(false)
+        expect(bundle.themes[1].pixel_checksum == bundle.themes[3].pixel_checksum).to_equal(false)
+        expect(bundle.themes[2].pixel_checksum == bundle.themes[3].pixel_checksum).to_equal(false)
+
+        step("Verify 640x240 Studio icon ladder PNG metrics and signature")
+        val ic = bundle.icons_ladder
+        expect(ic.passed).to_equal(true)
+        expect(ic.width).to_equal(640)
+        expect(ic.height).to_equal(240)
+        expect(ic.pixel_count).to_equal(153600)
+        expect(ic.distinct_color_count).to_be_greater_than(11)
+        expect(ic.non_bg_pixel_count).to_be_greater_than(9999)
+        expect(ic.app_icon_count).to_equal(4)
+        expect(ic.action_icon_count).to_equal(11)
+        expect(ic.png_byte_len).to_be_greater_than(1024)
+        expect(ic.out_path).to_equal("{BROWSER_VISUAL_PROOF_DIR}/browser_studio_icons_ladder.png")
+        expect(file_exists(ic.out_path)).to_equal(true)
+        expect(file_size(ic.out_path)).to_equal(ic.png_byte_len)
+        expect(_has_png_signature(ic.out_path)).to_equal(true)
+
+        step("Verify canonical SDN output")
+        expect(bundle.sdn_report).to_contain("schema: \"{BROWSER_VISUAL_PROOF_SCHEMA_V1}\"")
+        expect(bundle.sdn_report).to_contain("verdict: \"PASS\"")
+        expect(bundle.sdn_report).to_contain("distinct_theme_checksums_ok: true")
+        expect(bundle.sdn_report).to_contain("\"aqua_light\"")
+        expect(bundle.sdn_report).to_contain("\"aqua_dark\"")
+        expect(bundle.sdn_report).to_contain("\"liquid_light\"")
+        expect(bundle.sdn_report).to_contain("\"liquid_dark\"")

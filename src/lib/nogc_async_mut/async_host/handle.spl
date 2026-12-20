@@ -1,0 +1,113 @@
+# HostTaskHandle - Task Handle
+#
+# Handle for spawned tasks with join, abort, and status checking.
+
+use std.async_core.{AsyncError, CancellationToken, TaskState}
+use std.async_host.future.{HostFuture, FutureState}
+use std.async_host.scheduler.{HostTaskContext}
+
+class HostTaskHandle<T>:
+    """Handle to a spawned task.
+
+    Full-featured:
+    - Non-blocking completion check
+    - Blocking join
+    - Cancellation
+    """
+    task_id: usize
+    state: TaskState
+    outcome: HostFuture<T>
+    error: Option<AsyncError>
+    cancel_token: CancellationToken
+    wakers: [Waker]
+    context: Option<HostTaskContext> = None
+
+    fn id() -> usize:
+        self.task_id
+
+    fn is_finished() -> bool:
+        """Non-blocking completion check.
+
+        `outcome` is the result cell the scheduled task body publishes into
+        (shared with the runtime's thunk), so completion is observed live
+        rather than through the construction-time `state` snapshot.
+        """
+        self.state.is_terminal() or self.outcome.is_terminal()
+
+    fn try_join() -> Option<T>:
+        """Non-blocking result retrieval."""
+        if self.error.is_some() or not self.outcome.is_ready():
+            return None
+        match self.outcome.state:
+            case FutureState.Ready(v): Some(v)
+            case _: None
+
+    fn try_join_result() -> Option<Result<T, AsyncError>>:
+        """Non-blocking result with error."""
+        if not self.is_finished():
+            return None
+
+        match self.error:
+            case Some(e):
+                Some(Err(e))
+            case None:
+                match self.outcome.state:
+                    case FutureState.Ready(v): Some(Ok(v))
+                    case FutureState.Failed(e): Some(Err(e))
+                    case FutureState.Pending: Some(Err(AsyncError.JoinError("no result")))
+
+    fn join() -> HostFuture<T>:
+        """Awaitable join: the live result cell, or a failed future on error."""
+        match self.error:
+            case Some(e):
+                val failed: HostFuture<T> = HostFuture.failed(e)
+                failed
+            case None:
+                if self.state.is_terminal() and not self.outcome.is_terminal():
+                    val no_result: HostFuture<T> = HostFuture.failed(AsyncError.JoinError("no result"))
+                    no_result
+                else:
+                    self.outcome
+
+    me cancel():
+        """Request task cancellation.
+
+        A finished task keeps its result. An accepted request fails the result
+        cell (first terminal write wins), so `join()` and `is_finished()` end
+        for a task the scheduler will now never run.
+        """
+        if self.outcome.is_terminal():
+            return
+        match self.context:
+            case Some(context):
+                if not context.request_cancel():
+                    self.error = Some(AsyncError.JoinError("task cancellation request rejected"))
+                    return
+            case None:
+                self.cancel_token.cancel()
+        self.outcome.fail(AsyncError.JoinError("task cancelled"))
+
+    fn is_cancelled() -> bool:
+        """Check if cancellation requested.
+
+        Derived from the lifetime token, not the cached context: the token is
+        a live class reference shared with the scheduler, while a context
+        snapshot unwrapped from `self.context` may be a stale copy whose
+        `cancellation_requested` flag never observes the real cancellation.
+        `cancel()`/`request_cancel()` always cancel the token, so the token
+        is the authoritative signal.
+        """
+        if self.cancel_token.is_valid() and self.cancel_token.is_cancelled():
+            return true
+        # The lifetime token is released once cleanup has run, and a released
+        # token is no longer valid; the context keeps the recorded request.
+        match self.context:
+            case Some(context): context.cancellation_requested
+            case None: false
+
+    fn state() -> TaskState:
+        self.state
+
+# Note: HostTaskHandle implements TaskHandleCore<T> via duck typing
+
+

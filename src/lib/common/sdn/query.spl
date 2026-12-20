@@ -1,0 +1,500 @@
+# Pure native SDN query & structured inspection engine.
+# Zero filesystem I/O: operates strictly over source text and caller scope.
+
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+pub val SDN_QUERY_DEFAULT_LIMIT: i64 = 50
+pub val SDN_QUERY_MAX_LIMIT: i64 = 500
+
+pub struct FileInspectResult:
+    status: text
+    kind: text
+    operation: text
+    path: text
+    snapshot: text
+    columns: [text]
+    rows: [[text]]
+    value_json: text
+    returned: i64
+    truncated: bool
+    next_cursor: text
+    receipt_id: text
+    original_exit_code: i64
+    diagnostic: text
+    next_commands: [text]
+
+fn _fnv_hash_str(s: text) -> text:
+    var h: i64 = 2166136261
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        h = (h * 16777619 + b + 1) % 2147483647
+        if h < 0:
+            h = -h
+        i = i + 1
+    h.to_text()
+
+pub fn sdn_compute_snapshot_token(source: text) -> text:
+    "snap-" + source.byte_len().to_text() + "-" + _fnv_hash_str(source)
+
+fn _err_result(status: text, kind: text, op: text, path: text, snap: text, diag: text) -> FileInspectResult:
+    FileInspectResult(
+        status: status, kind: kind, operation: op, path: path, snapshot: snap,
+        columns: [], rows: [], value_json: "null", returned: 0, truncated: false,
+        next_cursor: "", receipt_id: "op-" + _fnv_hash_str(op + ":" + path + ":" + snap),
+        original_exit_code: 1, diagnostic: diag, next_commands: []
+    )
+
+fn _scalar_text(v: SdnValue) -> text:
+    match v:
+        case SdnValue.Null: "null"
+        case SdnValue.Bool(b): if b: "true" else: "false"
+        case SdnValue.Int(i): i.to_text()
+        case SdnValue.Float(f): f.to_text()
+        case SdnValue.String(s): s
+        case _: sdn_encode_canonical(v)
+
+fn _json_esc(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "").replace("\t", " ")
+
+fn _json_str(s: text) -> text:
+    "\"" + _json_esc(s) + "\""
+
+fn _sdn_to_json_text(v: SdnValue) -> text:
+    match v:
+        case SdnValue.Null: "null"
+        case SdnValue.Bool(b): if b: "true" else: "false"
+        case SdnValue.Int(i): i.to_text()
+        case SdnValue.Float(f): f.to_text()
+        case SdnValue.String(s): _json_str(s)
+        case SdnValue.Array(items):
+            var parts: [text] = []
+            for item in items:
+                parts.push(_sdn_to_json_text(item))
+            "[" + parts.join(",") + "]"
+        case SdnValue.Dict(d):
+            var parts: [text] = []
+            for k in d.keys():
+                parts.push(_json_str(k) + ":" + _sdn_to_json_text(d[k]))
+            "{" + parts.join(",") + "}"
+        case SdnValue.Table(headers, rows):
+            var row_objs: [text] = []
+            for row in rows:
+                var fields: [text] = []
+                var c = 0
+                while c < headers.len() and c < row.len():
+                    fields.push(_json_str(headers[c]) + ":" + _sdn_to_json_text(row[c]))
+                    c = c + 1
+                row_objs.push("{" + fields.join(",") + "}")
+            "[" + row_objs.join(",") + "]"
+
+fn _has_binary_probe(source: text) -> bool:
+    val n = if source.byte_len() > 256: 256 else: source.byte_len()
+    var i = 0
+    while i < n:
+        val b = source.byte_at(i)
+        if b == 0:
+            return true
+        i = i + 1
+    false
+
+fn _parse_sdn_checked(source: text, op: text, path: text, snap: text) -> Result<SdnValue, FileInspectResult>:
+    if _has_binary_probe(source):
+        return Err(_err_result("corrupt", "sdn.corrupt_binary", op, path, snap, "binary NUL byte detected in SDN input"))
+    match parse(source):
+        case Err(reason):
+            Err(_err_result("corrupt", "sdn.corrupt", op, path, snap, "parse error: " + reason))
+        case Ok(v):
+            Ok(v)
+
+pub fn sdn_query_tables(source: text, path: text) -> FileInspectResult:
+    val snap = sdn_compute_snapshot_token(source)
+    match _parse_sdn_checked(source, "tables", path, snap):
+        case Err(e): return e
+        case Ok(root):
+            var rows: [[text]] = []
+            match root:
+                case SdnValue.Table(headers, trows):
+                    rows.push(["<root>", headers.len().to_text(), trows.len().to_text()])
+                case SdnValue.Dict(d):
+                    for k in d.keys():
+                        match d[k]:
+                            case SdnValue.Table(headers, trows):
+                                rows.push([k, headers.len().to_text(), trows.len().to_text()])
+                            case _:
+                                pass
+                case _:
+                    pass
+            var next_cmds: [text] = []
+            if rows.len() > 0:
+                next_cmds.push("simple sdn schema " + path + " " + rows[0][0])
+                next_cmds.push("simple sdn rows " + path + " " + rows[0][0] + " --limit 20 --format json")
+            FileInspectResult(
+                status: "completed", kind: "sdn.tables", operation: "tables", path: path, snapshot: snap,
+                columns: ["table", "columns", "rows"], rows: rows, value_json: "null",
+                returned: rows.len(), truncated: false, next_cursor: "",
+                receipt_id: "op-tables-" + _fnv_hash_str(path + ":" + snap),
+                original_exit_code: 0, diagnostic: "", next_commands: next_cmds
+            )
+
+fn _find_table(root: SdnValue, table_name: text) -> Result<([text], [[SdnValue]]), text>:
+    match root:
+        case SdnValue.Table(headers, rows):
+            if table_name == "" or table_name == "<root>":
+                return Ok((headers, rows))
+            Err("table_not_found: " + table_name)
+        case SdnValue.Dict(d):
+            if d.contains_key(table_name):
+                match d[table_name]:
+                    case SdnValue.Table(headers, rows):
+                        return Ok((headers, rows))
+                    case _:
+                        return Err("not_a_table: " + table_name)
+            Err("table_not_found: " + table_name)
+        case _:
+            Err("document_has_no_tables")
+
+pub fn sdn_query_schema(source: text, path: text, table_name: text) -> FileInspectResult:
+    val snap = sdn_compute_snapshot_token(source)
+    match _parse_sdn_checked(source, "schema", path, snap):
+        case Err(e): return e
+        case Ok(root):
+            match _find_table(root, table_name):
+                case Err(reason):
+                    return _err_result("invalid_query", "sdn.schema", "schema", path, snap, reason)
+                case Ok(tbl):
+                    val headers = tbl.0
+                    var rows: [[text]] = []
+                    var idx: i64 = 0
+                    while idx < headers.len():
+                        rows.push([idx.to_text(), headers[idx]])
+                        idx = idx + 1
+                    FileInspectResult(
+                        status: "completed", kind: "sdn.schema", operation: "schema", path: path, snapshot: snap,
+                        columns: ["position", "column"], rows: rows, value_json: "null",
+                        returned: rows.len(), truncated: false, next_cursor: "",
+                        receipt_id: "op-schema-" + _fnv_hash_str(path + ":" + table_name + ":" + snap),
+                        original_exit_code: 0, diagnostic: "",
+                        next_commands: ["simple sdn rows " + path + " " + table_name + " --limit 20 --format json"]
+                    )
+
+pub fn sdn_query_keys(source: text, path: text) -> FileInspectResult:
+    val snap = sdn_compute_snapshot_token(source)
+    match _parse_sdn_checked(source, "keys", path, snap):
+        case Err(e): return e
+        case Ok(root):
+            var rows: [[text]] = []
+            match root:
+                case SdnValue.Dict(d):
+                    for k in d.keys():
+                        rows.push([k, d[k].type_name()])
+                case SdnValue.Array(items):
+                    var i: i64 = 0
+                    while i < items.len():
+                        rows.push(["[" + i.to_text() + "]", items[i].type_name()])
+                        i = i + 1
+                case SdnValue.Table(headers, trows):
+                    rows.push(["<table:" + headers.join(",") + ">", "table(" + trows.len().to_text() + ")"])
+                case other:
+                    rows.push(["<root>", other.type_name()])
+            FileInspectResult(
+                status: "completed", kind: "sdn.keys", operation: "keys", path: path, snapshot: snap,
+                columns: ["key", "type"], rows: rows, value_json: "null",
+                returned: rows.len(), truncated: false, next_cursor: "",
+                receipt_id: "op-keys-" + _fnv_hash_str(path + ":" + snap),
+                original_exit_code: 0, diagnostic: "", next_commands: []
+            )
+
+# Parse jq-like subset: `.a.b`, `.arr[0]`, `."quoted.key"`, or bare `a.b[0]`.
+fn _parse_jq_segments(jq_path: text) -> Result<[text], text>:
+    var p = jq_path.trim()
+    if p == "" or p == ".":
+        return Ok([])
+    if p.starts_with("."):
+        p = p.slice(1, p.byte_len())
+    var segs: [text] = []
+    var i: i64 = 0
+    val n = p.byte_len()
+    while i < n:
+        val ch = p.slice(i, i + 1)
+        if ch == ".":
+            i = i + 1
+            continue
+        if ch == "\"":
+            i = i + 1
+            val start = i
+            while i < n and p.slice(i, i + 1) != "\"":
+                i = i + 1
+            if i >= n:
+                return Err("unterminated_quoted_key")
+            segs.push(p.slice(start, i))
+            i = i + 1
+        elif ch == "[":
+            i = i + 1
+            val start = i
+            while i < n and p.slice(i, i + 1) != "]":
+                i = i + 1
+            if i >= n:
+                return Err("unterminated_index")
+            val idx_str = p.slice(start, i).trim()
+            if idx_str == "":
+                return Err("empty_index")
+            segs.push("[" + idx_str + "]")
+            i = i + 1
+        else:
+            val start = i
+            while i < n and p.slice(i, i + 1) != "." and p.slice(i, i + 1) != "[":
+                i = i + 1
+            val seg = p.slice(start, i)
+            if seg != "":
+                segs.push(seg)
+    Ok(segs)
+
+fn _parse_digits(s: text) -> i64:
+    if s.byte_len() == 0:
+        return -1
+    var i = 0
+    while i < s.byte_len():
+        val ch = s.slice(i, i + 1)
+        if ch < "0" or ch > "9":
+            return -1
+        i = i + 1
+    int(s)
+
+pub fn sdn_query_get(source: text, path: text, jq_path: text) -> FileInspectResult:
+    val snap = sdn_compute_snapshot_token(source)
+    match _parse_sdn_checked(source, "get", path, snap):
+        case Err(e): return e
+        case Ok(root):
+            match _parse_jq_segments(jq_path):
+                case Err(reason):
+                    return _err_result("invalid_query", "sdn.get", "get", path, snap, "invalid path: " + reason)
+                case Ok(segs):
+                    var cur = root
+                    for seg in segs:
+                        if seg.starts_with("[") and seg.ends_with("]"):
+                            val raw_idx = seg.slice(1, seg.byte_len() - 1)
+                            val idx = _parse_digits(raw_idx)
+                            if idx < 0:
+                                return _err_result("invalid_query", "sdn.get", "get", path, snap, "invalid array index: " + raw_idx)
+                            match cur:
+                                case SdnValue.Array(items):
+                                    if idx >= items.len():
+                                        return _err_result("invalid_query", "sdn.get", "get", path, snap, "index_out_of_bounds: " + raw_idx)
+                                    cur = items[idx]
+                                case _:
+                                    return _err_result("invalid_query", "sdn.get", "get", path, snap, "not_an_array at " + seg)
+                        else:
+                            match cur:
+                                case SdnValue.Dict(d):
+                                    if not d.contains_key(seg):
+                                        return _err_result("invalid_query", "sdn.get", "get", path, snap, "key_not_found: " + seg)
+                                    cur = d[seg]
+                                case _:
+                                    return _err_result("invalid_query", "sdn.get", "get", path, snap, "not_a_mapping at " + seg)
+                    val val_json = _sdn_to_json_text(cur)
+                    val val_scalar = _scalar_text(cur)
+                    FileInspectResult(
+                        status: "completed", kind: "sdn.value", operation: "get", path: path, snapshot: snap,
+                        columns: ["path", "type", "value"],
+                        rows: [[jq_path, cur.type_name(), val_scalar]],
+                        value_json: val_json, returned: 1, truncated: false, next_cursor: "",
+                        receipt_id: "op-get-" + _fnv_hash_str(path + ":" + jq_path + ":" + snap),
+                        original_exit_code: 0, diagnostic: "", next_commands: []
+                    )
+
+pub fn sdn_query_rows(
+    source: text,
+    path: text,
+    table_name: text,
+    eq_col: text,
+    eq_val: text,
+    columns_csv: text,
+    limit: i64,
+    cursor: text,
+    caller_scope: text
+) -> FileInspectResult:
+    val snap = sdn_compute_snapshot_token(source)
+    val scope = if caller_scope != "": caller_scope else: "default"
+    val eff_limit = if limit <= 0: SDN_QUERY_DEFAULT_LIMIT else: (if limit > SDN_QUERY_MAX_LIMIT: SDN_QUERY_MAX_LIMIT else: limit)
+    val q_sig = _fnv_hash_str(path + "|" + table_name + "|" + eq_col + "=" + eq_val + "|" + columns_csv)
+
+    var offset: i64 = 0
+    if cursor != "":
+        val cparts = cursor.split("|")
+        if cparts.len() != 4:
+            return _err_result("invalid_query", "sdn.table", "rows", path, snap, "malformed cursor")
+        if cparts[0] != scope:
+            return _err_result("invalid_query", "sdn.table", "rows", path, snap, "cursor scope mismatch")
+        if cparts[1] != snap:
+            return _err_result("stale_snapshot", "sdn.table", "rows", path, snap, "snapshot changed: expected " + cparts[1] + ", got " + snap)
+        if cparts[2] != q_sig:
+            return _err_result("invalid_query", "sdn.table", "rows", path, snap, "cursor query mismatch")
+        val parsed_off = _parse_digits(cparts[3])
+        if parsed_off < 0:
+            return _err_result("invalid_query", "sdn.table", "rows", path, snap, "invalid cursor offset")
+        offset = parsed_off
+
+    match _parse_sdn_checked(source, "rows", path, snap):
+        case Err(e): return e
+        case Ok(root):
+            match _find_table(root, table_name):
+                case Err(reason):
+                    return _err_result("invalid_query", "sdn.table", "rows", path, snap, reason)
+                case Ok(tbl):
+                    val headers = tbl.0
+                    val raw_rows = tbl.1
+                    var eq_idx: i64 = -1
+                    if eq_col != "":
+                        var hi: i64 = 0
+                        while hi < headers.len():
+                            if headers[hi] == eq_col:
+                                eq_idx = hi
+                                break
+                            hi = hi + 1
+                        if eq_idx < 0:
+                            return _err_result("invalid_query", "sdn.table", "rows", path, snap, "unknown filter column: " + eq_col)
+
+                    var proj_cols: [text] = []
+                    var proj_idxs: [i64] = []
+                    if columns_csv.trim() == "":
+                        var hi: i64 = 0
+                        while hi < headers.len():
+                            proj_cols.push(headers[hi])
+                            proj_idxs.push(hi)
+                            hi = hi + 1
+                    else:
+                        for req_col in columns_csv.split(","):
+                            val clean = req_col.trim()
+                            if clean == "":
+                                continue
+                            var found_idx: i64 = -1
+                            var hi: i64 = 0
+                            while hi < headers.len():
+                                if headers[hi] == clean:
+                                    found_idx = hi
+                                    break
+                                hi = hi + 1
+                            if found_idx < 0:
+                                return _err_result("invalid_query", "sdn.table", "rows", path, snap, "unknown projection column: " + clean)
+                            proj_cols.push(clean)
+                            proj_idxs.push(found_idx)
+
+                    var filtered: [[text]] = []
+                    for r in raw_rows:
+                        if eq_idx >= 0:
+                            if eq_idx >= r.len() or _scalar_text(r[eq_idx]) != eq_val:
+                                continue
+                        var projected: [text] = []
+                        for ci in proj_idxs:
+                            if ci < r.len():
+                                projected.push(_scalar_text(r[ci]))
+                            else:
+                                projected.push("")
+                        filtered.push(projected)
+
+                    var page_rows: [[text]] = []
+                    var idx = offset
+                    while idx < filtered.len() and page_rows.len() < eff_limit:
+                        page_rows.push(filtered[idx])
+                        idx = idx + 1
+
+                    val truncated = idx < filtered.len()
+                    val next_cur = if truncated: scope + "|" + snap + "|" + q_sig + "|" + idx.to_text() else: ""
+                    FileInspectResult(
+                        status: "completed", kind: "sdn.table",
+                        operation: if cursor != "": "next" else: "rows",
+                        path: path, snapshot: snap, columns: proj_cols, rows: page_rows,
+                        value_json: "null", returned: page_rows.len(), truncated: truncated,
+                        next_cursor: next_cur,
+                        receipt_id: "op-rows-" + _fnv_hash_str(path + ":" + table_name + ":" + snap + ":" + offset.to_text()),
+                        original_exit_code: 0, diagnostic: "",
+                        next_commands: if truncated: ["simple sdn next " + path + " " + table_name + " --cursor " + next_cur + " --format json"] else: []
+                    )
+
+pub fn file_inspect_render(res: FileInspectResult, format: text) -> text:
+    val fmt = format.to_lower().trim()
+    if fmt == "json":
+        var cols_json: [text] = []
+        for c in res.columns:
+            cols_json.push(_json_str(c))
+        var rows_json: [text] = []
+        for r in res.rows:
+            var cells: [text] = []
+            for cell in r:
+                cells.push(_json_str(cell))
+            rows_json.push("[" + cells.join(",") + "]")
+        var cmds_json: [text] = []
+        for cmd in res.next_commands:
+            cmds_json.push(_json_str(cmd))
+        val cur_json = if res.next_cursor != "": _json_str(res.next_cursor) else: "null"
+        val trunc_json = if res.truncated: "true" else: "false"
+        return "{" +
+            "\"status\":" + _json_str(res.status) + "," +
+            "\"kind\":" + _json_str(res.kind) + "," +
+            "\"operation\":" + _json_str(res.operation) + "," +
+            "\"path\":" + _json_str(res.path) + "," +
+            "\"snapshot\":" + _json_str(res.snapshot) + "," +
+            "\"columns\":[" + cols_json.join(",") + "]," +
+            "\"rows\":[" + rows_json.join(",") + "]," +
+            "\"value\":" + res.value_json + "," +
+            "\"returned\":" + res.returned.to_text() + "," +
+            "\"truncated\":" + trunc_json + "," +
+            "\"next_cursor\":" + cur_json + "," +
+            "\"receipt_id\":" + _json_str(res.receipt_id) + "," +
+            "\"original_exit_code\":" + res.original_exit_code.to_text() + "," +
+            "\"diagnostic\":" + _json_str(res.diagnostic) + "," +
+            "\"next_commands\":[" + cmds_json.join(",") + "]" +
+        "}"
+
+    if fmt == "jsonl":
+        var lines: [text] = []
+        for r in res.rows:
+            var fields: [text] = []
+            var c = 0
+            while c < res.columns.len() and c < r.len():
+                fields.push(_json_str(res.columns[c]) + ":" + _json_str(r[c]))
+                c = c + 1
+            lines.push("{" + fields.join(",") + "}")
+        val cur_json = if res.next_cursor != "": _json_str(res.next_cursor) else: "null"
+        val trunc_json = if res.truncated: "true" else: "false"
+        lines.push("{" +
+            "\"type\":\"control\"," +
+            "\"status\":" + _json_str(res.status) + "," +
+            "\"snapshot\":" + _json_str(res.snapshot) + "," +
+            "\"returned\":" + res.returned.to_text() + "," +
+            "\"truncated\":" + trunc_json + "," +
+            "\"next_cursor\":" + cur_json + "," +
+            "\"receipt_id\":" + _json_str(res.receipt_id) +
+        "}")
+        return lines.join("\n")
+
+    if fmt == "sdn":
+        var lines: [text] = []
+        lines.push("status: " + res.status)
+        lines.push("kind: " + res.kind)
+        lines.push("operation: " + res.operation)
+        lines.push("snapshot: " + res.snapshot)
+        lines.push("returned: " + res.returned.to_text())
+        if res.diagnostic != "":
+            lines.push("diagnostic: " + res.diagnostic)
+        if res.columns.len() > 0:
+            lines.push("result |" + res.columns.join(", ") + "|")
+            for r in res.rows:
+                lines.push("    " + r.join(", "))
+        return lines.join("\n")
+
+    # Default: table
+    var out: [text] = []
+    if res.status != "completed" and res.status != "empty_completed":
+        out.push("status=" + res.status + " diagnostic=" + res.diagnostic)
+        return out.join("\n")
+    if res.columns.len() > 0:
+        out.push(res.columns.join(" | "))
+        for r in res.rows:
+            out.push(r.join(" | "))
+    out.push("(" + res.returned.to_text() + " rows, snapshot=" + res.snapshot + (if res.next_cursor != "": ", next_cursor=" + res.next_cursor else: "") + ")")
+    out.join("\n")

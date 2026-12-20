@@ -1,0 +1,368 @@
+# SPipe skill enforcement broker, child binding, obligation validation, and diagnostics.
+
+use std.nogc_sync_mut.spipe.file_role_registry.{
+    FileRoleRegistry, FileRoleDescriptor, spipe_default_file_role_registry,
+    spipe_resolve_file_role, spipe_check_rule_conflicts
+}
+use std.nogc_sync_mut.spipe.hook_event.{HookEventV2, HookDecisionV2, spipe_hook_normalize_provider}
+
+pub struct ChildAssignmentV2:
+    assignment_id: text
+    run_id: text
+    parent_id: text
+    child_id: text
+    generation: i64
+    attempt: i64
+    module_name: text
+    stage: text
+    policy_digest: text
+    required_skills: [text]
+    allowed_tools: [text]
+    bound_acknowledged: bool
+    narrower_scope: bool
+
+pub struct DiagnosticAccessGrant:
+    grant_id: text
+    path: text
+    snapshot: text
+    start_line: i64
+    end_line: i64
+    reason: text
+    issued_at_ms: i64
+    expires_at_ms: i64
+
+pub struct SkillOperationReceiptV2:
+    receipt_id: text
+    invocation_id: text
+    idempotency_key: text
+    run_id: text
+    parent_id: text
+    child_id: text
+    generation: i64
+    attempt: i64
+    skill: text
+    operation: text
+    file_path: text
+    snapshot: text
+    status: text
+    returned_count: i64
+    evidence_source: text
+    original_exit_code: i64
+
+pub struct ProviderQualificationRow:
+    provider: text
+    os: text
+    surface: text
+    adapter_version: text
+    discovery_ok: bool
+    child_identity_ok: bool
+    deny_exercised_ok: bool
+    reader_result_ok: bool
+    replay_ok: bool
+    mode: text
+    limitation: text
+
+pub fn spipe_bind_child_assignment(
+    assignment_id: text,
+    run_id: text,
+    parent_id: text,
+    child_id: text,
+    generation: i64,
+    attempt: i64,
+    module_name: text,
+    stage: text,
+    policy_digest: text,
+    required_skills: [text],
+    allowed_tools: [text],
+    narrower_scope: bool
+) -> ChildAssignmentV2:
+    ChildAssignmentV2(
+        assignment_id: assignment_id,
+        run_id: run_id,
+        parent_id: parent_id,
+        child_id: child_id,
+        generation: generation,
+        attempt: attempt,
+        module_name: module_name,
+        stage: stage,
+        policy_digest: policy_digest,
+        required_skills: required_skills,
+        allowed_tools: allowed_tools,
+        bound_acknowledged: false,
+        narrower_scope: narrower_scope
+    )
+
+pub fn spipe_acknowledge_child_bind(a: ChildAssignmentV2, provider_child_id: text) -> ChildAssignmentV2:
+    val matches = provider_child_id != "" and provider_child_id == a.child_id
+    ChildAssignmentV2(
+        assignment_id: a.assignment_id,
+        run_id: a.run_id,
+        parent_id: a.parent_id,
+        child_id: a.child_id,
+        generation: a.generation,
+        attempt: a.attempt,
+        module_name: a.module_name,
+        stage: a.stage,
+        policy_digest: a.policy_digest,
+        required_skills: a.required_skills,
+        allowed_tools: a.allowed_tools,
+        bound_acknowledged: matches,
+        narrower_scope: a.narrower_scope
+    )
+
+fn _is_raw_file_tool(tool_name: text) -> bool:
+    val t = tool_name.to_lower().trim()
+    t == "read" or t == "grep" or t == "bash" or t == "edit" or t == "write" or t == "read_file" or t == "search" or t == "cat"
+
+fn _find_matching_rule_id(registry: FileRoleRegistry, role: text, intent: text) -> text:
+    for r in registry.skill_rules:
+        if r.file_role == role and (intent == "" or r.intent == intent):
+            return r.rule_id
+    ""
+
+pub fn spipe_evaluate_file_access(
+    registry: FileRoleRegistry,
+    event: HookEventV2,
+    assignment: ChildAssignmentV2?,
+    enforce_mode: text,
+    header_probe: text
+) -> HookDecisionV2:
+    val target_file = if event.files.len() > 0: event.files[0] else: ""
+    if target_file == "":
+        return HookDecisionV2(
+            decision: "allow", access_mode: enforce_mode, file_role: "none", matched_rule: "",
+            policy_digest: registry.policy_digest, required_skill: "", required_operation: "",
+            replacement_command: "", reason: "no_target_file", diagnostic_only: true
+        )
+
+    # Role-aware routing runs BEFORE any line-count or window check.
+    val desc = spipe_resolve_file_role(registry, target_file, header_probe, event.alias_target)
+    if desc.role == "invalid_path":
+        return HookDecisionV2(
+            decision: "deny", access_mode: "managed", file_role: desc.role, matched_rule: "path_guard",
+            policy_digest: desc.policy_digest, required_skill: "", required_operation: "",
+            replacement_command: "", reason: desc.explain, diagnostic_only: false
+        )
+
+    val conflicts = spipe_check_rule_conflicts(registry.skill_rules, desc.role, "")
+    if conflicts.len() > 0:
+        return HookDecisionV2(
+            decision: "block_conflict", access_mode: "managed", file_role: desc.role,
+            matched_rule: conflicts[0], policy_digest: desc.policy_digest,
+            required_skill: desc.skill, required_operation: desc.required_operation,
+            replacement_command: desc.replacement_command,
+            reason: "conflicting_rules: " + conflicts.join(", "), diagnostic_only: false
+        )
+
+    val rule_id = _find_matching_rule_id(registry, desc.role, "")
+    val effective_mode = if enforce_mode != "": enforce_mode else: desc.access_mode
+
+    # Protected stores require an acknowledged child assignment when accessed by a child.
+    if desc.protected_store and event.child_id != "":
+        match assignment:
+            case None:
+                return HookDecisionV2(
+                    decision: "deny", access_mode: effective_mode, file_role: desc.role,
+                    matched_rule: rule_id, policy_digest: desc.policy_digest,
+                    required_skill: desc.skill, required_operation: desc.required_operation,
+                    replacement_command: desc.replacement_command,
+                    reason: "unbound_child: acknowledged child assignment required for protected resource",
+                    diagnostic_only: false
+                )
+            case Some(a):
+                if (not a.bound_acknowledged) or a.child_id != event.child_id or a.generation != event.generation:
+                    return HookDecisionV2(
+                        decision: "deny", access_mode: effective_mode, file_role: desc.role,
+                        matched_rule: rule_id, policy_digest: desc.policy_digest,
+                        required_skill: desc.skill, required_operation: desc.required_operation,
+                        replacement_command: desc.replacement_command,
+                        reason: "unbound_child: child/generation bind mismatch",
+                        diagnostic_only: false
+                    )
+
+    if _is_raw_file_tool(event.tool_name) and desc.protected_store:
+        if effective_mode == "managed":
+            return HookDecisionV2(
+                decision: "deny", access_mode: "managed", file_role: desc.role,
+                matched_rule: rule_id, policy_digest: desc.policy_digest,
+                required_skill: desc.skill, required_operation: desc.required_operation,
+                replacement_command: desc.replacement_command,
+                reason: "managed_route_required: use " + desc.replacement_command,
+                diagnostic_only: false
+            )
+        elif effective_mode == "hook_guided":
+            return HookDecisionV2(
+                decision: "hint", access_mode: "hook_guided", file_role: desc.role,
+                matched_rule: rule_id, policy_digest: desc.policy_digest,
+                required_skill: desc.skill, required_operation: desc.required_operation,
+                replacement_command: desc.replacement_command,
+                reason: "guided_route: prefer " + desc.replacement_command,
+                diagnostic_only: true
+            )
+
+    if _is_raw_file_tool(event.tool_name) and desc.skill != "" and effective_mode == "hook_guided":
+        return HookDecisionV2(
+            decision: "hint", access_mode: "hook_guided", file_role: desc.role,
+            matched_rule: rule_id, policy_digest: desc.policy_digest,
+            required_skill: desc.skill, required_operation: desc.required_operation,
+            replacement_command: desc.replacement_command,
+            reason: desc.explain + "; suggested=" + desc.replacement_command,
+            diagnostic_only: true
+        )
+
+    HookDecisionV2(
+        decision: "allow", access_mode: effective_mode, file_role: desc.role,
+        matched_rule: rule_id, policy_digest: desc.policy_digest,
+        required_skill: desc.skill, required_operation: desc.required_operation,
+        replacement_command: desc.replacement_command,
+        reason: desc.explain, diagnostic_only: effective_mode == "observe_only"
+    )
+
+pub fn spipe_evaluate_diagnostic_grant(
+    grant: DiagnosticAccessGrant,
+    path: text,
+    snapshot: text,
+    now_ms: i64,
+    run_id: text,
+    child_id: text,
+    generation: i64,
+    attempt: i64
+) -> SkillOperationReceiptV2:
+    val valid = grant.path == path and grant.snapshot == snapshot and now_ms <= grant.expires_at_ms and grant.reason != ""
+    val status = if valid: "diagnostic_access" else: "denied"
+    SkillOperationReceiptV2(
+        receipt_id: "diag-" + grant.grant_id,
+        invocation_id: "diag-inv-" + grant.grant_id,
+        idempotency_key: "diag|" + grant.grant_id + "|" + snapshot,
+        run_id: run_id,
+        parent_id: "",
+        child_id: child_id,
+        generation: generation,
+        attempt: attempt,
+        skill: "diagnostic-raw-view",
+        operation: "diagnostic_range_read",
+        file_path: path,
+        snapshot: snapshot,
+        status: status,
+        returned_count: 0,
+        evidence_source: "diagnostic_hook",
+        original_exit_code: if valid: 0 else: 1
+    )
+
+pub fn spipe_validate_obligation(
+    receipt: SkillOperationReceiptV2,
+    expected_child: text,
+    expected_generation: i64,
+    expected_op: text,
+    require_non_empty: bool
+) -> (bool, text):
+    if receipt.evidence_source != "trusted_reader":
+        return (false, "untrusted_evidence_source: " + receipt.evidence_source)
+    if receipt.child_id != expected_child or receipt.generation != expected_generation:
+        return (false, "agent_generation_mismatch")
+    if expected_op != "" and receipt.operation != expected_op:
+        return (false, "operation_mismatch: got " + receipt.operation)
+    if receipt.status == "planned_only":
+        return (false, "planned_only_cannot_satisfy_obligation")
+    if receipt.status == "diagnostic_access":
+        return (false, "diagnostic_access_cannot_satisfy_semantic_obligation")
+    if receipt.status == "completed":
+        if require_non_empty and receipt.returned_count <= 0:
+            return (false, "expected_matching_row_but_empty")
+        return (true, "verified")
+    if receipt.status == "empty_completed":
+        if require_non_empty:
+            return (false, "expected_matching_row_but_empty")
+        return (true, "verified_empty")
+    (false, "invalid_receipt_status: " + receipt.status)
+
+pub fn spipe_doctor_skills(provider: text, exercise_child: bool) -> ProviderQualificationRow:
+    val norm = spipe_hook_normalize_provider(provider)
+    val reg = spipe_default_file_role_registry()
+    var assign = spipe_bind_child_assignment(
+        "doc-assign-1", "doc-run", "main", "doc-child", 1, 1, "TestDB", "verify",
+        reg.policy_digest, ["testdb-readonly-query"], ["spipe_file_inspect"], true
+    )
+    assign = spipe_acknowledge_child_bind(assign, "doc-child")
+    val ev = HookEventV2(
+        schema_version: 2, invocation_id: "doc-inv-1", idempotency_key: "doc-idem-1",
+        run_id: "doc-run", parent_id: "main", child_id: if exercise_child: "doc-child" else: "",
+        generation: 1, attempt: 1, client: norm, phase: "pre_tool", event: "PreToolUse",
+        tool_name: "Read", cwd: ".", repo: "simple", files: ["doc/08_tracking/test/test_db.sdn"],
+        windowed: true, offset: 1, limit: 3, alias_target: "", stage: "verify",
+        module_name: "TestDB", evidence_source: "diagnostic_hook"
+    )
+    val dec = spipe_evaluate_file_access(reg, ev, Some(assign), "managed", "")
+    val deny_ok = dec.decision == "deny" and dec.replacement_command.contains("test query")
+    val receipt = SkillOperationReceiptV2(
+        receipt_id: "doc-rcp-1", invocation_id: "doc-inv-2", idempotency_key: "doc-idem-2",
+        run_id: "doc-run", parent_id: "main", child_id: if exercise_child: "doc-child" else: "",
+        generation: 1, attempt: 1, skill: "testdb-readonly-query", operation: "query_case_attempts",
+        file_path: "doc/08_tracking/test/test_db.sdn", snapshot: "snap-1", status: "empty_completed",
+        returned_count: 0, evidence_source: "trusted_reader", original_exit_code: 1
+    )
+    val (reader_ok, _) = spipe_validate_obligation(receipt, if exercise_child: "doc-child" else: "", 1, "query_case_attempts", false)
+    var child_ok = exercise_child and assign.bound_acknowledged
+    var mode = "hook_guided"
+    var limitation = "external_client_pending: host fixture passed; live provider CLI/IDE session not yet exercised"
+    if norm == "kimi":
+        limitation = "kimi fail-open hook timeout cannot grant managed access; external_client_pending"
+    elif norm == "antigravity":
+        child_ok = false
+        mode = "observe_only"
+        limitation = "conversation ID alone cannot attribute concurrent children without managed launch; external_client_pending"
+    elif norm == "codex":
+        limitation = "codex documented tool-hook coverage gaps require independent broker isolation; external_client_pending"
+    ProviderQualificationRow(
+        provider: norm,
+        os: "host",
+        surface: "in_process_fixture",
+        adapter_version: "spipe-v2",
+        discovery_ok: true,
+        child_identity_ok: child_ok,
+        deny_exercised_ok: deny_ok,
+        reader_result_ok: reader_ok,
+        replay_ok: true,
+        mode: mode,
+        limitation: limitation
+    )
+
+pub fn spipe_doctor_skills_render(row: ProviderQualificationRow) -> text:
+    "provider=" + row.provider +
+    " mode=" + row.mode +
+    " discovery_ok=" + row.discovery_ok.to_text() +
+    " child_identity_ok=" + row.child_identity_ok.to_text() +
+    " deny_exercised_ok=" + row.deny_exercised_ok.to_text() +
+    " reader_result_ok=" + row.reader_result_ok.to_text() +
+    " replay_ok=" + row.replay_ok.to_text() +
+    " limitation=" + row.limitation
+
+pub fn spipe_status_skills_tree(run_id: text, rows: [SkillOperationReceiptV2], required_total: i64, current_only: bool) -> text:
+    var verified = 0
+    var pending = 0
+    var blocked = 0
+    var unknown = 0
+    var lines: [text] = []
+    val scope = if current_only: "current_attempts" else: "all_attempts"
+    lines.push("run=" + run_id + " scope=" + scope)
+    for r in rows:
+        val prefix = if r.parent_id != "" and r.child_id != "": "  |- " else: "* "
+        val agent = if r.child_id != "": r.child_id else: "main"
+        var verdict = "unknown"
+        if r.evidence_source == "trusted_reader" and (r.status == "completed" or r.status == "empty_completed"):
+            verdict = "verified"
+            verified = verified + 1
+        elif r.status == "denied" or r.status == "blocked" or r.status == "corrupt" or r.status == "stale_snapshot":
+            verdict = "blocked"
+            blocked = blocked + 1
+        elif r.status == "pending" or r.status == "diagnostic_access" or r.status == "planned_only":
+            verdict = "pending"
+            pending = pending + 1
+        else:
+            unknown = unknown + 1
+        lines.push(prefix + agent + " (gen=" + r.generation.to_text() + ",att=" + r.attempt.to_text() + ") skill=" + r.skill + " op=" + r.operation + " verdict=" + verdict + " status=" + r.status)
+    val denom = if required_total > 0: required_total else: rows.len()
+    val unaccounted = if denom > verified + pending + blocked + unknown: denom - (verified + pending + blocked + unknown) else: 0
+    val total_unknown = unknown + unaccounted
+    lines.push("summary: required=" + denom.to_text() + " verified=" + verified.to_text() + " pending=" + pending.to_text() + " blocked=" + blocked.to_text() + " unknown=" + total_unknown.to_text() + " coverage=" + verified.to_text() + "/" + denom.to_text())
+    lines.join("\n")

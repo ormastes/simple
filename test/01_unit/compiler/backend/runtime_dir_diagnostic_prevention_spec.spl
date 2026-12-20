@@ -1,0 +1,61 @@
+# Prevention spec for native_build_inprocess_link_access_violation_2026-11-05.
+# Class guarded: diagnostic text builders on the native lane must be built from
+# explicitly typed text locals, never from `?? "<fallback>"` / Option
+# if-expression results, which the native lane rendered as a non-text handle
+# (access violation on first concat). Also guards that the rendered message is
+# robust to hostile environment values (braces, spaces, empty).
+use std.spec.*
+use compiler.backend.runtime_compiler.{_runtime_dir_not_found_message}
+
+extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text)
+extern fn rt_file_read_text(path: text) -> text?
+
+fn with_env(key: text, value: text, block: fn()):
+    val previous = rt_env_get(key) ?? ""
+    rt_env_set(key, value)
+    block()
+    rt_env_set(key, previous)
+
+fn function_body(source: text, header: text) -> text:
+    var body = ""
+    var inside = false
+    for line in source.split("\n"):
+        if line.starts_with(header):
+            inside = true
+        elif inside and (line.starts_with("pub fn ") or line.starts_with("fn ")):
+            inside = false
+        if inside:
+            body = body + line + "\n"
+    body
+
+describe "runtime-dir diagnostic construction":
+    it "builds the message from typed text locals without nil-coalescing fallbacks":
+        step("Read the production builder and isolate its body")
+        val source = rt_file_read_text("src/compiler/70.backend/backend/runtime_compiler.spl") ?? ""
+        val body = function_body(source, "pub fn _runtime_dir_not_found_message")
+        expect(body.len()).to_be_greater_than(0)
+        step("Each interpolated value is a typed text local")
+        expect(body).to_contain("var cwd: text =")
+        expect(body).to_contain("var exe_path: text =")
+        expect(body).to_contain("var pr: text =")
+        step("Executable lines carry no Option fallback expression")
+        for line in body.split("\n"):
+            if not line.trim().starts_with("#"):
+                expect(line.contains(" ?? ")).to_equal(false)
+
+    it "renders hostile project-root values verbatim without interpolating or truncating":
+        for value in [r"/w1/{not_a_hole}/root", "/path with spaces/root", r"C:/proj/root", "x"]:
+            with_env("SIMPLE_PROJECT_ROOT", value, fn():
+                val msg = _runtime_dir_not_found_message()
+                expect(msg).to_contain("SIMPLE_PROJECT_ROOT=" + value + " ")
+                expect(msg).to_start_with("Runtime source directory not found")
+            )
+
+    it "reports unset for an empty project root and always names every probed anchor":
+        with_env("SIMPLE_PROJECT_ROOT", "", fn():
+            val msg = _runtime_dir_not_found_message()
+            expect(msg).to_contain("SIMPLE_PROJECT_ROOT=<unset> ")
+            expect(msg).to_contain("current directory (")
+            expect(msg).to_contain("running executable (")
+        )

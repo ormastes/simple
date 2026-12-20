@@ -1,0 +1,129 @@
+"""Run the same processing descriptors through CPU and admitted CUDA profiles."""
+
+use std.spec.*
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{sosix_operation_slot_new}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.processing.prepared_backend.*
+
+fn cuda_profile_binding(index: u32) -> ProcessingBinding:
+    ProcessingBinding(session: SosixCapabilityRef(slot: index, generation: 1),
+        provider_generation: index.to_u64() + 1u64)
+
+fn cuda_profile_rows(output: ProcessingCpuOutput) -> [i64]:
+    match output:
+        case ProcessingCpuOutput.FilterU32(rows): rows
+        case _:
+            fail("scan returned a different output kind")
+            []
+
+fn cuda_profile_values(output: ProcessingCpuOutput) -> [f32]:
+    match output:
+        case ProcessingCpuOutput.TileGemm(result): result.values
+        case _:
+            fail("GEMM returned a different output kind")
+            []
+
+describe "Prepared CUDA processing profiles":
+    it "switches one range descriptor across reference, hybrid CUDA and strict CUDA":
+        # @req PX-02 PX-07 PX-09 DF-09
+        step("Prepare one unsigned range filter under independent profiles")
+        val ir = processing_ir_db_filter_u32(
+            [4294967295u32, 1u32, 4294967295u32], 4294967295u32, 4294967295u32)
+        val operation = ProcessingCpuOperation.FilterU32(ir)
+        var reference = PreparedProcessingExecutor.create(cuda_profile_binding(10), ProcessingBackendProfile.CpuReference)
+        val plan = reference.prepare(operation).unwrap()
+        var hybrid = PreparedProcessingExecutor.create(cuda_profile_binding(12), ProcessingBackendProfile.CudaHybrid)
+        val hybrid_plan = hybrid.prepare(operation).unwrap()
+        val slot = sosix_operation_slot_new()
+
+        step("Reject the reference plan on the CUDA binding before submission")
+        match hybrid.execute(plan, 8, slot):
+            case ProcessingBackendOutcome.Rejected(reason):
+                expect(reason).to_equal("processing-profile-mismatch")
+            case _:
+                fail("a plan prepared on another profile was accepted")
+        var unbound = PreparedProcessingExecutor.create(cuda_profile_binding(12), ProcessingBackendProfile.CudaHybrid)
+        match unbound.execute(hybrid_plan, 8, slot):
+            case ProcessingBackendOutcome.Rejected(reason):
+                expect(reason).to_equal("processing-device-binding-mismatch")
+            case _:
+                fail("an executor without the prepared CUDA context accepted a plan")
+        expect(unbound.shutdown()).to_equal(true)
+
+        step("Verify stable row order and actual hybrid execution")
+        val next_slot = match reference.execute(plan, 8, slot):
+            case ProcessingBackendOutcome.Completed(cpu):
+                expect(cpu.origin).to_equal(ProcessingBackendOrigin.Host)
+                expect(cuda_profile_rows(cpu.output)).to_equal([0, 2])
+                match hybrid.execute(hybrid_plan, 8, cpu.slot):
+                    case ProcessingBackendOutcome.Completed(gpu):
+                        expect(gpu.origin).to_equal(ProcessingBackendOrigin.CudaThenHost)
+                        expect(gpu.device_identity).to_be_greater_than(0)
+                        expect(cuda_profile_rows(gpu.output)).to_equal(cuda_profile_rows(cpu.output))
+                        expect(gpu.completion.ticket.operation.generation).to_equal(2u32)
+                        gpu.slot
+                    case _:
+                        fail("CUDA predicate did not produce device readback")
+                        slot
+            case _:
+                fail("CPU reference scan did not complete")
+                slot
+        expect(hybrid.shutdown()).to_equal(true)
+        expect(reference.shutdown()).to_equal(true)
+
+        step("Require the same row IDs from strict device compaction")
+        var strict = PreparedProcessingExecutor.create(cuda_profile_binding(11), ProcessingBackendProfile.CudaStrict)
+        val strict_plan = strict.prepare(operation).unwrap()
+        match strict.execute(strict_plan, 8, next_slot):
+            case ProcessingBackendOutcome.Completed(gpu):
+                expect(gpu.origin).to_equal(ProcessingBackendOrigin.Cuda)
+                expect(gpu.device_identity).to_be_greater_than(0)
+                expect(cuda_profile_rows(gpu.output)).to_equal([0, 2])
+                expect(gpu.completion.ticket.operation.generation).to_equal(3u32)
+            case _:
+                fail("strict CUDA scan did not produce device row IDs")
+        expect(strict.shutdown()).to_equal(true)
+
+        step("Reject a plan from a retired CUDA owner after reopening the same binding")
+        var reopened = PreparedProcessingExecutor.create(cuda_profile_binding(11), ProcessingBackendProfile.CudaStrict)
+        val reopened_plan = reopened.prepare(operation).unwrap()
+        expect(reopened_plan.device_owner).to_be_greater_than(strict_plan.device_owner)
+        match reopened.execute(strict_plan, 8, sosix_operation_slot_new()):
+            case ProcessingBackendOutcome.Rejected(reason):
+                expect(reason).to_equal("processing-device-binding-mismatch")
+            case _:
+                fail("a reopened CUDA owner accepted the retired plan")
+        expect(reopened.shutdown()).to_equal(true)
+
+    it "runs the same binary16 GEMM on reference and strict CUDA":
+        # @req PX-07 PX-09 TILE-03 TILE-08
+        step("Prepare the same odd-shaped tile operation")
+        val left = ProcessingTileF16View(values: [0x4000u16], rows: 1, cols: 1, offset: 0, row_stride: 1)
+        val right = ProcessingTileF16View(values: [0x4200u16, 0xbc00u16], rows: 1, cols: 2, offset: 0, row_stride: 2)
+        val operation = ProcessingCpuOperation.TileGemm(ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 3, inner_step: 4, relu: true))
+        var reference = PreparedProcessingExecutor.create(cuda_profile_binding(10), ProcessingBackendProfile.CpuReference)
+        var cuda = PreparedProcessingExecutor.create(cuda_profile_binding(11), ProcessingBackendProfile.CudaStrict)
+        val reference_plan = reference.prepare(operation).unwrap()
+        val cuda_plan = cuda.prepare(operation).unwrap()
+        val slot = sosix_operation_slot_new()
+
+        step("Compare binary32 output and assert live device origin")
+        match reference.execute(reference_plan, 4, slot):
+            case ProcessingBackendOutcome.Completed(cpu):
+                expect(cuda_profile_values(cpu.output)).to_equal([6.0 as f32, 0.0 as f32])
+                match cuda.execute(cuda_plan, 4, cpu.slot):
+                    case ProcessingBackendOutcome.Completed(gpu):
+                        expect(gpu.origin).to_equal(ProcessingBackendOrigin.Cuda)
+                        expect(gpu.device_identity).to_be_greater_than(0)
+                        expect(cuda_profile_values(gpu.output)).to_equal(cuda_profile_values(cpu.output))
+                    case _:
+                        fail("strict CUDA GEMM did not produce device readback")
+            case _:
+                fail("CPU reference GEMM did not complete")
+        expect(cuda.shutdown()).to_equal(true)
+        expect(reference.shutdown()).to_equal(true)

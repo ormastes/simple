@@ -1,0 +1,130 @@
+use std.spec
+use std.nogc_sync_mut.http_server.types.{
+    HttpRequest, HttpResponse, HttpMethod, HttpStatus, mime_type_for_extension
+}
+use std.nogc_sync_mut.http_server.response.{with_strict_pwa_security_headers}
+use std.nogc_sync_mut.web_framework.csrf_integration.{
+    csrf_token_for_session, verify_csrf_token_value, verify_csrf_from_body, check_origin_matches_host
+}
+use std.nogc_sync_mut.web_framework.form_parser.{
+    url_decode_utf8, parse_url_encoded_utf8,
+    parse_multipart_form_bytes, binary_multipart_text, binary_multipart_files
+}
+use std.nogc_sync_mut.web_framework.web_push.{
+    validate_push_endpoint, build_vapid_jwt_unsigned_header_and_claims, encrypt_webpush_rfc8291
+}
+use std.common.crypto.ecdh_p256.{p256_public_key}
+use std.common.base_encoding.base64.{base64url_encode_bytes}
+
+describe "std.nogc_sync_mut.http_server and web_framework hardening":
+    it "supports PWA MIME, multi-Cookie headers, safe with_cookie, query_params, see_other, and strict security headers":
+        expect(mime_type_for_extension("/app/manifest.webmanifest")).to_equal("application/manifest+json; charset=utf-8")
+
+        val resp = with_strict_pwa_security_headers(
+            HttpResponse.see_other("/home").with_cookie("sid", "abc123", 3600, true, "Lax", false),
+            false,
+            false
+        )
+        expect(resp.status_code()).to_equal(303)
+        expect(resp.header("Location")).to_equal("/home")
+        expect(resp.header("Set-Cookie").contains("sid=abc123")).to_equal(true)
+        expect(resp.header("Set-Cookie").contains("HttpOnly")).to_equal(true)
+        expect(resp.header("Content-Security-Policy").contains("frame-ancestors 'none'")).to_equal(true)
+        expect(resp.header("X-Frame-Options")).to_equal("DENY")
+        expect(resp.header("Cache-Control")).to_equal("no-store, private")
+
+        # Reject cookie attribute injection
+        val inj_resp = HttpResponse.ok("ok").with_cookie("sid", "abc; Domain=evil.com", 3600, true, "Lax", false)
+        expect(inj_resp.header("Set-Cookie")).to_equal("")
+        val bad_ss = HttpResponse.ok("ok").with_cookie("sid", "abc", 3600, true, "Lax; Secure", false)
+        expect(bad_ss.header("Set-Cookie")).to_equal("")
+
+        var req = HttpRequest.new(HttpMethod.Get, "/search")
+        req.query = "q=%EC%9D%B4%EC%84%9C%EC%97%B0&tab=all&tok=a%3Db"
+        req.headers = [("Cookie", "other=1"), ("Cookie", "sid=abc123")]
+        val qp = req.query_params()
+        expect(qp["q"]).to_equal("이서연")
+        expect(qp["tab"]).to_equal("all")
+        expect(req.query_param("q")).to_equal("이서연")
+        expect(req.query_param("tok")).to_equal("a=b")
+        expect(req.cookie("sid")).to_equal("abc123")
+
+    it "verifies CSRF tokens in constant time, rejects empty session/secret, and enforces Origin/Host":
+        val tok = csrf_token_for_session("sess-99", "top-secret-key")
+        expect(verify_csrf_token_value("sess-99", "top-secret-key", tok)).to_equal(true)
+        expect(verify_csrf_token_value("sess-99", "top-secret-key", "wrong")).to_equal(false)
+
+        val empty_tok = csrf_token_for_session("", "top-secret-key")
+        var body_params: Dict<text, text> = {}
+        body_params["_csrf"] = empty_tok
+        expect(verify_csrf_from_body(body_params, "", "top-secret-key")).to_equal(false)
+
+        body_params["_csrf"] = tok
+        expect(verify_csrf_from_body(body_params, "sess-99", "top-secret-key")).to_equal(true)
+
+        expect(check_origin_matches_host([("Host", "127.0.0.1:8080"), ("Origin", "http://127.0.0.1:8080")])).to_equal(true)
+        expect(check_origin_matches_host([("Host", "Example.COM:8080"), ("Origin", "https://example.com:8080")])).to_equal(true)
+        expect(check_origin_matches_host([("Host", "127.0.0.1:8080"), ("Origin", "https://evil.example")])).to_equal(false)
+        expect(check_origin_matches_host([("Host", "127.0.0.1:8080"), ("Origin", "")])).to_equal(false)
+        expect(check_origin_matches_host([("Host", "127.0.0.1:8080"), ("Origin", "https://evil.com"), ("Origin", "http://127.0.0.1:8080")])).to_equal(false)
+        expect(check_origin_matches_host([("Host", "127.0.0.1:8080"), ("Referer", "http://127.0.0.1:8080.evil.com/x")])).to_equal(false)
+
+    it "decodes Korean UTF-8 forms and binary multipart payloads cleanly (including filename-before-name)":
+        val decoded = url_decode_utf8("%EA%B9%80%EB%AF%BC%EC%88%98+%ED%85%8C%EC%8A%A4%ED%8A%B8")
+        expect(decoded).to_equal("김민수 테스트")
+        val form = parse_url_encoded_utf8("name=%EC%9D%B4%EC%84%9C%EC%97%B0&bio=hello+world")
+        expect(form["name"]).to_equal("이서연")
+        expect(form["bio"]).to_equal("hello world")
+
+        var raw: [u8] = []
+        for b in "--b123\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n봄사진 --b123extra\r\n--b123\r\nContent-Disposition: form-data; filename=\"a.jpg\"; name=\"photo\"\r\nContent-Type: image/jpeg\r\n\r\n".bytes():
+            raw.push(b)
+        raw.push(0xFFu8)
+        raw.push(0xD8u8)
+        raw.push(0x00u8)
+        raw.push(0xFFu8)
+        raw.push(0xD9u8)
+        for b in "\r\n--b123--\r\n".bytes():
+            raw.push(b)
+
+        val parsed = parse_multipart_form_bytes("multipart/form-data; boundary=b123", raw, 4096)
+        expect(parsed.is_ok()).to_equal(true)
+        val fields = parsed.unwrap()
+        expect(binary_multipart_text(fields, "caption")).to_equal("봄사진 --b123extra")
+        val files = binary_multipart_files(fields, "photo")
+        expect(files.len()).to_equal(1)
+        expect(files[0].len()).to_equal(5)
+        expect(files[0][0] as i64).to_equal(0xFF)
+        expect(files[0][2] as i64).to_equal(0x00)
+
+    it "blocks SSRF delimiter/UTF-8 bypasses and encrypts RFC 8291 payloads within record cap":
+        expect(validate_push_endpoint("https://fcm.googleapis.com/fcm/send/abc").is_ok()).to_equal(true)
+        expect(validate_push_endpoint("http://127.0.0.1:8080/push").is_err()).to_equal(true)
+        expect(validate_push_endpoint("https://169.254.169.254/latest").is_err()).to_equal(true)
+        expect(validate_push_endpoint("https://가나다라마.notify.windows.com.evil.com/").is_err()).to_equal(true)
+        expect(validate_push_endpoint("https://169.254.169.254?.notify.windows.com").is_err()).to_equal(true)
+        expect(validate_push_endpoint("https://127.0.0.1#.push.apple.com").is_err()).to_equal(true)
+        expect(validate_push_endpoint("https://127.0.0.1\\.notify.windows.com").is_err()).to_equal(true)
+
+        val jwt_in = build_vapid_jwt_unsigned_header_and_claims("mailto:ops@ojakgyo.kr", "https://fcm.googleapis.com", 1800000000)
+        expect(jwt_in.contains(".")).to_equal(true)
+
+        var ua_priv: [u8] = [0u8; 32]
+        ua_priv[31] = 7u8
+        val ua_pub = p256_public_key(ua_priv).unwrap()
+        val ua_pub_b64 = base64url_encode_bytes(ua_pub)
+        val auth_secret: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        val auth_b64 = base64url_encode_bytes(auth_secret)
+
+        val enc = encrypt_webpush_rfc8291(ua_pub_b64, auth_b64, "{\"title\":\"Ojakgyo\"}")
+        expect(enc.is_ok()).to_equal(true)
+        val packet = enc.unwrap()
+        expect(packet.len() > 103).to_equal(true)
+        expect(packet[20] as i64).to_equal(65)
+
+        var huge = ""
+        var k: i64 = 0
+        while k < 4100:
+            huge = huge + "a"
+            k = k + 1
+        expect(encrypt_webpush_rfc8291(ua_pub_b64, auth_b64, huge).is_err()).to_equal(true)

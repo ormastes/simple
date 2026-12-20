@@ -1,0 +1,937 @@
+# MIR shard worker HIR residency: hold bodies only for the modules this worker
+# lowers (design: doc/05_design/compiler/perf/mir_shard_hir_residency_v1.md).
+#
+# A spawned MIR shard worker (driver_build/native_mir_shard.spl) re-runs the
+# front half, so the HIR stage loads every module from the cache and
+# hir_cache_load promotes each decoded module to the persistent heap, bodies
+# included. There is no collector: a promoted module is never freed, so the
+# only residency lever is to promote less. Ownership is decided later, inside
+# lower_to_mir's claim loop, so at load time every module is a candidate.
+#
+# Mechanism (default ON since 2026-12-07; SIMPLE_MIR_SHARD_INTERFACE_HIR=0 disables):
+#   1. arm once per process when the predicate below admits this worker;
+#   2. the HIR stage asks hir_cache_load_parsed_v1 for an interface-only
+#      projection (hir_module_interface_only_v1, applied INSIDE the decode
+#      scope, before promotion) of every non-entry module and records the
+#      cache key it would need to get the body back;
+#   3. the claim loop reloads a claimed module in full from the cache with the
+#      recorded key and replaces the ctx.hir_modules entry; a refused reload
+#      fails that one module closed (the ICE boundary records it).
+#
+# The feed (ctx.mir_feed_modules) keeps the interface copies: MIR lowering
+# reads only declarations from `providers` (symbols, signatures and parameter
+# defaults, constants, structs/classes/enums, traits incl. default bodies,
+# impls, extern declarations). Bodies kept whole regardless (fail closed: a
+# body is dropped only when the function is provably ordinary): extern
+# functions (no body), generic templates (fn-level type params,
+# is_generic_template, a type parameter anywhere in the signature, every
+# method of a generic class or generic impl -- including trait defaults
+# concretized into a generic impl, which HIR does not flag), `const fn`
+# (compile-time evaluated) and @inline/@always_inline. Trait default bodies
+# live in HirTrait.defaults, which the projection never touches.
+
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKind, HirSymbol, SymbolTable, Scope, ScopeId}
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_codec_support.{HirCodecWriter}
+use compiler.hir.hir_codec_key_order.{hc_order_symbol_id_indices_v1}
+use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_enc_hir_symbol}
+use compiler.hir.hir_definitions.{HirFunction, HirBlock, HirExpr, HirExprKind, HirClass, HirImpl}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
+use compiler.semantics.join_point_model.{join_point_is_forwarder}
+
+pub const MIR_SHARD_INTERFACE_HIR_ENV_V1: text = "SIMPLE_MIR_SHARD_INTERFACE_HIR"
+
+# The shard arm's effective flag: unset means on ("1"); an explicit value wins,
+# so "0" turns it off. Default on since 2026-12-07: on the 260-module
+# test_runner_new closure the 8 shard children produced byte-identical objects
+# and an identical linked binary with the arm on and off, and the per-module HIR
+# RSS slope fell from ~2.1 to ~1.1 MiB
+# (doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md).
+# The per-file unit arm keeps reading the raw value
+# (file_worker_unit_interface_hir_flag_v1), so it stays opt-in.
+# reason: driver-internal arm state over a raw env value
+@allow(primitive_api)
+pub fn mir_shard_interface_hir_flag_v1(raw: text) -> text:
+    if raw == "": "1" else: raw
+
+# ===== arming predicate (pure) ==============================================
+
+fn _residency_parse_nonneg_i64_v1(raw: text) -> i64:
+    val n = raw.byte_len()
+    if n == 0 or n > 18:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val d = (raw.byte_at(i) as i64) - 48
+        if d < 0 or d > 9:
+            return -1
+        acc = (acc * 10) + d
+        i = i + 1
+    acc
+
+# "" when this process may hold interface-only HIR for unclaimed modules;
+# otherwise the named refusal. Inputs are the raw env values so the rule is
+# testable without a process: `flag` SIMPLE_MIR_SHARD_INTERFACE_HIR,
+# `shard_spec` SIMPLE_MIR_SHARD ("<i>/<n>"), `link_ledger` SIMPLE_MIR_SHARD_LINK,
+# `export_dir` SIMPLE_MIR_SHARD_EXPORT_WRITE, `fork_workers`
+# SIMPLE_MIR_FORK_WORKERS, `file_worker_queue` SIMPLE_FILE_WORKER_HIR_QUEUE,
+# `loads_restricted` worker_hir_loads_restricted_v1(), `aot_mode` the compile
+# mode is AOT (check / interpret never shard MIR), `any_nogc_strict` some
+# module surface is @no_gc(strict), `any_aspect_claim` the aspect registry holds
+# at least one `@advice` claim, `hir_cache_on` hir_cache_enabled(), `shard_queue`
+# SIMPLE_MIR_SHARD_QUEUE (the claim loop reloads bodies only when it is set).
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn mir_shard_hir_residency_refusal_v1(flag: text, shard_spec: text, link_ledger: text,
+        export_dir: text, fork_workers: text, file_worker_queue: text,
+        loads_restricted: bool, bootstrap_flat_rows: bool, entry_closure_flat: bool,
+        aot_mode: bool, any_nogc_strict: bool, any_aspect_claim: bool,
+        hir_cache_on: bool, shard_queue: text) -> text:
+    if flag != "1": return "flag-off"
+    if shard_spec == "": return "not-mir-shard-worker"
+    if not aot_mode: return "not-aot-compile"
+    # A claimed body is reloaded from the HIR cache (hir_cache_reload_body_v1,
+    # no re-lower fallback) inside the claim loop, which runs only with a queue.
+    if not hir_cache_on: return "hir-cache-off"
+    if shard_queue == "": return "shard-queue-missing"
+    # NoGC admission (driver_admit_nogc_param_effects_v1) runs over ctx.hir_modules
+    # after the HIR cache was written, so a claimed @no_gc(strict) module reloaded
+    # from the cache would lose its effect rows (NOGC-POLICY-002). Refuse until
+    # the reload carries them.
+    if any_nogc_strict: return "nogc-strict-module"
+    # HIR forward-advice weaving (aop_weave_forward_advice_cached_v1) rewrites
+    # ctx.hir_modules after the HIR cache was written, so a claimed module
+    # reloaded from the cache would silently lose its woven body. Same hazard
+    # and same answer as the NoGC rewrite above
+    # (bug mir_shard_interface_hir_drops_forward_advice_2026-11-29).
+    if any_aspect_claim: return "aspect-advice"
+    if link_ledger != "": return "link-worker"
+    if export_dir != "": return "export-writer"
+    if fork_workers == "auto" or _residency_parse_nonneg_i64_v1(fork_workers) > 1: return "fork-workers"
+    if file_worker_queue != "": return "file-worker-unit"
+    if loads_restricted: return "module-scoped-unit"
+    # The bootstrap flat-row store (_bootstrap_hir_store) is only adopted and
+    # lowered by the flat lowering path (bootstrap_globals.spl) when
+    # SIMPLE_BOOTSTRAP=1, SIMPLE_BOOTSTRAP_STAGE4!=1,
+    # SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1, and SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1;
+    # a body reload at claim does not refresh those rows, so refuse exactly that
+    # combination.
+    if bootstrap_flat_rows and entry_closure_flat: return "bootstrap-flat-rows"
+    ""
+
+# SHM-unified variant of mir_shard_hir_residency_refusal_v1: when
+# `ir_shm_active` is true (FPT2 + TLDRP1 mapped slabs active), `fork-workers`
+# (SIMPLE_MIR_FORK_WORKERS=N) is admitted so the fork root shares mapped
+# slabs and reloads only claimed bodies instead of holding 25-29 GiB pre-fork.
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn mir_shard_hir_residency_refusal_with_shm_v1(flag: text, shard_spec: text, link_ledger: text,
+        export_dir: text, fork_workers: text, file_worker_queue: text,
+        loads_restricted: bool, bootstrap_flat_rows: bool, entry_closure_flat: bool,
+        aot_mode: bool, any_nogc_strict: bool, any_aspect_claim: bool,
+        hir_cache_on: bool, shard_queue: text, ir_shm_active: bool) -> text:
+    if ir_shm_active and (fork_workers == "auto" or _residency_parse_nonneg_i64_v1(fork_workers) > 1):
+        return mir_shard_hir_residency_refusal_v1(
+            flag, shard_spec, link_ledger, export_dir, "", file_worker_queue,
+            loads_restricted, bootstrap_flat_rows, entry_closure_flat,
+            aot_mode, any_nogc_strict, any_aspect_claim, hir_cache_on, shard_queue)
+    mir_shard_hir_residency_refusal_v1(
+        flag, shard_spec, link_ledger, export_dir, fork_workers, file_worker_queue,
+        loads_restricted, bootstrap_flat_rows, entry_closure_flat,
+        aot_mode, any_nogc_strict, any_aspect_claim, hir_cache_on, shard_queue)
+
+# True when any module surface of the build is @no_gc(strict).
+pub fn hir_residency_any_nogc_strict_v1(surfaces: [ModuleSurface]) -> bool:
+    for surface in surfaces:
+        if surface.nogc_strict: return true
+    false
+
+# The arm is decided before the first HIR load, and the aspect registry is
+# filled at parse time, so a claim can appear after the arm. "" when the
+# post-HIR forward weave may run; otherwise the fatal reason: the weave's
+# output would be dropped by the claim-time body reload.
+# reason: driver-internal arm state and a registry row count, rendered as a diagnostic line
+@allow(primitive_api)
+pub fn mir_shard_hir_residency_weave_violation_v1(shard_armed: bool, aspect_claim_count: i64) -> text:
+    if not shard_armed or aspect_claim_count <= 0: return ""
+    "error[aspect]: {aspect_claim_count} @advice claim(s) were declared after the MIR shard armed interface-only HIR; a claimed module's woven body would be dropped by its cache reload. Rebuild with SIMPLE_MIR_SHARD_INTERFACE_HIR=0"
+
+# ===== per-file unit residency (pure) =======================================
+#
+# A module-scoped per-file unit child (closure-walk route,
+# SIMPLE_UNIT_TLDR_IMPORTS=0) knows its MIR targets and advice modules BEFORE
+# the HIR stage, and lowers only its targets: every other held row is a MIR
+# placeholder that only provides declarations (driver_mir_owner_disposition_v1,
+# driver_mir_unit_provider_keys_v1) -- the same contract under which the PM3
+# route already holds its imports interface-only (hir_unit_import_interface_load_v1).
+# So its non-target, non-advice closure rows load interface-only from the HIR
+# cache with no claim race and no reload. This is separate from the MIR shard
+# arm above, which keeps refusing `file-worker-unit` (its claim-time reload is
+# the shard route's own mechanism). Only "1" arms it. The default is resolved
+# by file_worker_unit_interface_hir_default_v1: on for a TLDR-import unit, off
+# for a closure-walk unit (SIMPLE_UNIT_TLDR_IMPORTS=0), whose output identity
+# is unmeasured, so that route is opt-in with SIMPLE_FILE_WORKER_INTERFACE_HIR=1.
+pub const FILE_WORKER_INTERFACE_HIR_ENV_V1: text = "SIMPLE_FILE_WORKER_INTERFACE_HIR"
+pub const FILE_WORKER_UNIT_KEEP_FULL_CAP_ENV_V1: text = "SIMPLE_FILE_WORKER_KEEP_FULL_CAP"
+pub const FILE_WORKER_UNIT_KEEP_FULL_DEFAULT_CAP_V1: i64 = 16
+pub const FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1: i64 = 8
+
+# Adaptive keep-full cap for per-file unit target modules.
+# Small single-batch units (<= 8 targets) keep all targets full from Phase 3.
+# Larger multi-batch units (e.g. 64-module units) cap initially kept target HIR
+# rows to 8 (matching the 8-module staged codegen sub-batch) so the remaining
+# targets load interface-only in Phase 3, reload per module in Phase 4, and
+# are evicted after each sub-batch flush instead of holding all 64 full bodies
+# simultaneously. Explicit non-negative SIMPLE_FILE_WORKER_KEEP_FULL_CAP wins.
+# reason: driver-internal adaptive residency cap over target count and raw env override
+@allow(primitive_api)
+pub fn file_worker_unit_keep_full_cap_v1(target_count: i64, raw_override: text) -> i64:
+    val trimmed = raw_override.trim()
+    if trimmed != "":
+        val parsed = _residency_parse_nonneg_i64_v1(trimmed)
+        if parsed >= 0:
+            return parsed
+    if target_count <= 0:
+        return 0
+    if target_count <= FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1:
+        return target_count
+    FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1
+
+# Select the keep-full paths for a per-file unit under `cap`:
+#   1. All `pinned_paths` (entry, AOP advice modules, macro-defining modules)
+#      plus their canonical paths are ALWAYS preserved unconditionally.
+#   2. Up to `cap` distinct target units from `targets` (plus their canonical
+#      paths) are kept full; any remaining targets beyond `cap` stay
+#      interface-only in Phase 3 and reload/evict across Phase 4 sub-batches.
+# reason: driver-internal residency selection over raw target/pin path lists
+@allow(primitive_api)
+pub fn file_worker_unit_select_keep_full_paths_v1(targets: [text], pinned_paths: [text],
+        canonical_by_path: Dict<text, text>, cap: i64) -> [text]:
+    var out: [text] = []
+    var seen: Dict<text, bool> = {}
+    for p in pinned_paths:
+        if p != "" and not seen.contains_key(p):
+            seen[p] = true
+            out.push(p)
+        if p != "" and canonical_by_path.contains_key(p):
+            val cp = canonical_by_path[p]
+            if cp != "" and not seen.contains_key(cp):
+                seen[cp] = true
+                out.push(cp)
+    val effective_cap = if cap > 0: cap else: 0
+    var admitted_targets: i64 = 0
+    for t in targets:
+        if t == "":
+            continue
+        val cp = if canonical_by_path.contains_key(t): canonical_by_path[t] else: ""
+        val already_pinned = seen.contains_key(t) or (cp != "" and seen.contains_key(cp))
+        if already_pinned:
+            if not seen.contains_key(t):
+                seen[t] = true
+                out.push(t)
+            if cp != "" and not seen.contains_key(cp):
+                seen[cp] = true
+                out.push(cp)
+            continue
+        if admitted_targets >= effective_cap:
+            continue
+        admitted_targets = admitted_targets + 1
+        seen[t] = true
+        out.push(t)
+        if cp != "" and not seen.contains_key(cp):
+            seen[cp] = true
+            out.push(cp)
+    out
+
+# Resolve per-file unit interface-HIR opt-in flag: explicit
+# SIMPLE_FILE_WORKER_INTERFACE_HIR always wins (so "0" disables even when
+# SIMPLE_MIR_SHARD_INTERFACE_HIR is set); otherwise fall back to
+# SIMPLE_MIR_SHARD_INTERFACE_HIR so shared interface-HIR flags arm on
+# closure-walk units too.
+pub fn file_worker_unit_interface_hir_flag_v1(unit_flag: text, shard_flag: text) -> text:
+    if unit_flag != "": return unit_flag
+    shard_flag
+
+# Explicit default for the per-file unit flag. `raw_flag` is
+# file_worker_unit_interface_hir_flag_v1(...). Returns the effective flag,
+# unchanged (only an exact "1" arms, so "1 " still refuses flag-off), and
+# where it came from, so a refusal line names why it is off:
+#   explicit            the env set it ("1" arms, anything else refuses)
+#   default-tldr-unit   a TLDR-import unit: on (its imports are placeholders)
+#   default-closure-walk  a closure-walk unit: off until its output identity
+#                       is measured; opt in with SIMPLE_FILE_WORKER_INTERFACE_HIR=1
+#   default-not-unit    not a per-file unit child: off
+pub struct FileWorkerUnitIfaceDefaultV1:
+    flag: text
+    source: text
+
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn file_worker_unit_interface_hir_default_v1(raw_flag: text, unit_active: bool,
+        unit_tldr_on: bool) -> FileWorkerUnitIfaceDefaultV1:
+    if raw_flag != "": return FileWorkerUnitIfaceDefaultV1(flag: raw_flag, source: "explicit")
+    if not unit_active: return FileWorkerUnitIfaceDefaultV1(flag: "0", source: "default-not-unit")
+    if unit_tldr_on: return FileWorkerUnitIfaceDefaultV1(flag: "1", source: "default-tldr-unit")
+    FileWorkerUnitIfaceDefaultV1(flag: "0", source: "default-closure-walk")
+
+# "" when this per-file unit may hold interface-only HIR for its non-target
+# rows; otherwise the named refusal. `unit_scoped` is
+# driver_mir_unit_scoped_v1(...) (the ONLY_PATHS skip that keeps non-targets
+# placeholders is active), `keep_full_count` the recorded target + advice rows.
+# Per-file unit children never enter the whole-program flat lowering path
+# (SIMPLE_BOOTSTRAP_WHOLE_PROGRAM != "1") and hold target/advice rows full from
+# initial load, so `bootstrap_flat_rows` is true only when whole-program flat
+# rows are actually requested.
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn file_worker_unit_interface_hir_refusal_v1(flag: text, unit_scoped: bool,
+        keep_full_count: i64, bootstrap_flat_rows: bool, entry_closure_flat: bool,
+        aot_mode: bool, any_nogc_strict: bool) -> text:
+    if flag != "1": return "flag-off"
+    if not unit_scoped: return "not-scoped-unit"
+    if keep_full_count == 0: return "no-targets"
+    if not aot_mode: return "not-aot-compile"
+    if any_nogc_strict: return "nogc-strict-module"
+    if bootstrap_flat_rows and entry_closure_flat: return "bootstrap-flat-rows"
+    ""
+
+# Selection rule: one HIR cache load is interface-only when the unit arm is
+# set, the row is not the requested entry, and neither its source path nor its
+# surface canonical path names a target or advice module (an alias row of a
+# target shares its HirModule through the canonical reuse, so it stays full).
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn file_worker_unit_row_interface_only_v1(armed: bool, is_entry: bool,
+        source_path: text, canonical_path: text, keep_full: Dict<text, bool>) -> bool:
+    if not armed or is_entry: return false
+    if keep_full.contains_key(source_path): return false
+    if canonical_path != "" and keep_full.contains_key(canonical_path): return false
+    true
+
+# The retained-owner HIR route (streaming-surfaces unset/0) has
+# no interface-only load: "" when the flag is unset, else the one refusal line
+# that route prints so the flag is never silently ignored.
+pub fn mir_shard_hir_residency_retained_route_line_v1(flag: text) -> text:
+    if flag == "": return ""
+    "[mir-shard] hir-residency refused reason=retained-route: only the streaming-surfaces HIR route (SIMPLE_STAGE3_STREAMING_SURFACES=1 or SIMPLE_STAGE4_STREAMING_SURFACES=1) loads interface-only HIR"
+
+# ===== interface-only projection (pure) =====================================
+
+# Functions whose body stays resident in an interface-only module, judged on
+# the function alone. Generic class/impl methods carry no fn-level type_params;
+# they are flagged is_generic_template instead (class_declaration_lowering.spl,
+# trait_impl_lowering.spl).
+pub fn hir_function_keeps_body_v1(function: HirFunction) -> bool:
+    function.is_extern or function.type_params.len() > 0 or function.is_const or
+        function.is_generic_template or function.func_attr.is_inline
+
+# True when a type parameter occurs anywhere in `ty`, spelled either as
+# TypeParam or as Named of a symbol the module declares as a type parameter.
+# Kinds not walked here (Projection, Tensor, Layer) report true: fail closed.
+pub fn hir_type_mentions_type_param_v1(ty: HirType, module: HirModule) -> bool:
+    match ty.kind:
+        case HirTypeKind.TypeParam(_, _): true
+        case HirTypeKind.Named(symbol, args):
+            if val info = module.symbols.get_symbol_raw(symbol.id):
+                if info.kind == SymbolKind.TypeParam: return true
+            hir_types_mention_type_param_v1(args, module)
+        case HirTypeKind.Int(_, _): false
+        case HirTypeKind.Float(_): false
+        case HirTypeKind.Bool: false
+        case HirTypeKind.Char: false
+        case HirTypeKind.Str: false
+        case HirTypeKind.Unit: false
+        case HirTypeKind.Never: false
+        case HirTypeKind.Error: false
+        case HirTypeKind.DynTrait(_): false
+        # The erased top type is not a type parameter. An unresolved inference
+        # variable may still stand for one: fail closed and keep the body.
+        case HirTypeKind.Infer(_, _): true
+        case HirTypeKind.Any: false
+        case HirTypeKind.Nil: false
+        case HirTypeKind.Tuple(elements): hir_types_mention_type_param_v1(elements, module)
+        case HirTypeKind.Array(element, _): hir_type_mentions_type_param_v1(element, module)
+        case HirTypeKind.Slice(element): hir_type_mentions_type_param_v1(element, module)
+        case HirTypeKind.Dict(key, value):
+            hir_type_mentions_type_param_v1(key, module) or hir_type_mentions_type_param_v1(value, module)
+        case HirTypeKind.Ref(inner, _): hir_type_mentions_type_param_v1(inner, module)
+        case HirTypeKind.Ptr(inner, _): hir_type_mentions_type_param_v1(inner, module)
+        case HirTypeKind.Optional(inner): hir_type_mentions_type_param_v1(inner, module)
+        case HirTypeKind.Result(ok, err):
+            hir_type_mentions_type_param_v1(ok, module) or hir_type_mentions_type_param_v1(err, module)
+        case HirTypeKind.Union(members): hir_types_mention_type_param_v1(members, module)
+        case HirTypeKind.Function(params, ret, _):
+            hir_types_mention_type_param_v1(params, module) or hir_type_mentions_type_param_v1(ret, module)
+        case HirTypeKind.Isolated(inner): hir_type_mentions_type_param_v1(inner, module)
+        case HirTypeKind.Unique(inner): hir_type_mentions_type_param_v1(inner, module)
+        case HirTypeKind.Shared(inner): hir_type_mentions_type_param_v1(inner, module)
+        case HirTypeKind.Weak(inner): hir_type_mentions_type_param_v1(inner, module)
+        case _: true
+
+fn hir_types_mention_type_param_v1(types: [HirType], module: HirModule) -> bool:
+    for ty in types:
+        if hir_type_mentions_type_param_v1(ty, module): return true
+    false
+
+fn hir_signature_mentions_type_param_v1(function: HirFunction, module: HirModule) -> bool:
+    for param in function.params:
+        if hir_type_mentions_type_param_v1(param.type_, module): return true
+    hir_type_mentions_type_param_v1(function.return_type, module)
+
+# Symbol ids of every method of a generic class or a generic impl (impl<T>, or
+# an impl whose self type mentions a type parameter). HIR flags the written
+# methods of these but not the trait defaults concretized into a generic impl
+# (trait_impl_lowering.spl default loop), so membership is the rule here.
+pub fn hir_module_generic_owner_methods_v1(module: HirModule) -> Dict<i64, bool>:
+    var owned: Dict<i64, bool> = {}
+    for class_ in module.classes.values():
+        if class_.type_params.len() > 0 or class_.is_generic_template:
+            for method_name in class_.methods.keys():
+                owned[class_.methods[method_name].id] = true
+    for impl_ in module.impls:
+        if impl_.type_params.len() > 0 or hir_type_mentions_type_param_v1(impl_.type_, module):
+            for method_name in impl_.methods.keys():
+                owned[impl_.methods[method_name].id] = true
+    owned
+
+# Module-aware keep rule: the function-local rule, a type parameter anywhere
+# in the signature, membership in a generic owner, or -- when `keep_forwarders`
+# -- a pure forwarder body.
+#
+# A forwarder is a forward join point judged FROM ITS BODY
+# (35.semantics/join_point_model.spl), and aspect validation runs closure-wide
+# over interface copies, so stripping one hides the join point an `@advice`
+# claim names. Only the per-file unit arm needs that: a MIR shard worker that
+# armed has no aspect claim (the `aspect-advice` refusal and the weave guard),
+# so it passes false and keeps nothing extra. The flag is the arm, never the
+# registry count: a claim can register after a module was projected.
+# reason: driver-internal arm state selecting the projection keep rule
+@allow(primitive_api)
+pub fn hir_function_keeps_body_in_module_v1(function: HirFunction, module: HirModule,
+        generic_owner_methods: Dict<i64, bool>, keep_forwarders: bool) -> bool:
+    module.nogc_strict or
+        hir_function_keeps_body_v1(function) or
+        generic_owner_methods.contains_key(function.symbol.id) or
+        hir_signature_mentions_type_param_v1(function, module) or
+        (keep_forwarders and join_point_is_forwarder(function))
+
+fn hir_interface_placeholder_block_v1() -> HirBlock:
+    val span = Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
+    HirBlock(stmts: [], has: false,
+        value: HirExpr(kind: HirExprKind.UnitLit, has_type_: false,
+            type_: HirType(kind: HirTypeKind.Error, span: span), span: span,
+            is_uninit_marker: false),
+        span: span, unsafe_caps: [])
+
+fn hir_function_body_present_v1(function: HirFunction) -> bool:
+    function.body.stmts.len() > 0 or function.body.has
+
+# The module with every ordinary function body replaced by the placeholder
+# block; returns the projection and the number of bodies it dropped. Every
+# other field is carried by value, so declarations, parameter defaults,
+# constants, trait default bodies and AOP advices are untouched. Idempotent.
+# `keep_forwarders`: see hir_function_keeps_body_in_module_v1.
+#
+# keys() and values() use the same ordered slots of an unchanged dictionary.
+# Sort the slot indices once. Native copies of SymbolId can have a different
+# address, so looking a key back up can lose a valid decoded row. Preserve
+# the whole module if a snapshot is incomplete or its rows do not match the keys.
+# reason: driver-internal arm state selecting the projection keep rule
+@allow(primitive_api)
+pub fn hir_module_interface_only_v1(module: HirModule, keep_forwarders: bool) -> (HirModule, i64):
+    var functions: Dict<SymbolId, HirFunction> = {}
+    var stripped = 0
+    val generic_owner_methods = hir_module_generic_owner_methods_v1(module)
+    val keys = module.functions.keys()
+    val rows = module.functions.values()
+    if keys.len() != module.functions.len() or rows.len() != keys.len():
+        hir_interface_projection_row_miss_note_v1(module.name, module.functions.len())
+        return (module, -1)
+    for raw_index in hc_order_symbol_id_indices_v1(keys):
+        val index: i64 = raw_index
+        val row: HirFunction? = rows[index]
+        if not row.?:
+            hir_interface_projection_row_miss_note_v1(module.name, module.functions.len())
+            return (module, -1)
+        val function: HirFunction = row.unwrap()
+        if keys[index].id != function.symbol.id:
+            hir_interface_projection_row_miss_note_v1(module.name, module.functions.len())
+            return (module, -1)
+        if hir_function_keeps_body_in_module_v1(function, module, generic_owner_methods, keep_forwarders) or
+                not hir_function_body_present_v1(function):
+            functions[keys[index]] = function
+        else:
+            var projected = function
+            projected.body = hir_interface_placeholder_block_v1()
+            functions[keys[index]] = projected
+            stripped = stripped + 1
+    var out = module
+    out.functions = functions
+    (out, stripped)
+
+var _hir_interface_projection_row_misses: i64 = 0
+
+# Modules returned whole because a listed functions key read back no row.
+# reason: a diagnostic event count, not a domain quantity
+@allow(primitive_api)
+pub fn hir_interface_projection_row_misses_v1() -> i64:
+    _hir_interface_projection_row_misses
+
+fn hir_interface_projection_row_miss_note_v1(module_name: text, rows: i64):
+    _hir_interface_projection_row_misses = _hir_interface_projection_row_misses + 1
+    if _hir_interface_projection_row_misses == 1:
+        eprint "[hir-residency] interface projection skipped: function key without a matching row module={module_name} rows={rows}; module kept whole"
+
+# ===== imported-callable replicas (replica step 2) ==========================
+#
+# Design: doc/05_design/compiler/perf/hir_import_replica_residency_v1.md §4.
+# An interface-only module keeps a symbol row for every callable it imports
+# (a glob or facade import registers all of them), and each importer holds
+# its own copy with its own type tree. MIR never resolves an imported callable
+# through an interface-only module's row: a consumer resolves it through its
+# own table and reads the declaration from the DEFINING module's `functions`
+# (`providers`). The provider-table reads that remain are by SymbolId taken
+# from the provider's own retained HIR (signatures, field types, parameter
+# defaults, constants, impls, kept bodies) or by qualified TYPE name -- the
+# inventory is in the design doc. So in the MIR shard arm a foreign callable
+# row that nothing retained in the projection references is dropped before
+# promotion. Types, constants, variables and every own row stay.
+
+pub const MIR_SHARD_SYMBOL_PRUNE_ENV_V1: text = "SIMPLE_MIR_SHARD_SYMBOL_PRUNE"
+
+# Unset means on; "0" turns the prune off (the interface projection still
+# drops bodies).
+# reason: driver-internal arm state over a raw env value
+@allow(primitive_api)
+pub fn mir_shard_symbol_prune_flag_v1(raw: text) -> text:
+    if raw == "": "1" else: raw
+
+# [mode, k, n] for a resolved flag: mode 1 prunes every interface load, 0
+# none. `keep:K/N` (equivalence checks only) is mode 2: modules whose name
+# byte sum is K modulo N keep their replicas, so a pruned and a partly
+# unpruned run can be compared where an unpruned run does not fit. A
+# malformed `keep:` value is mode 0 (fail closed: nothing pruned).
+# reason: driver-internal arm state over a raw env value
+@allow(primitive_api)
+pub fn mir_shard_symbol_prune_plan_v1(flag: text) -> [i64]:
+    if flag == "1": return [1, 0, 0]
+    if not flag.starts_with("keep:"): return [0, 0, 0]
+    val parts = flag.substring(5).split("/")
+    if parts.len() != 2: return [0, 0, 0]
+    val k = parts[0].to_int() ?? -1
+    val n = parts[1].to_int() ?? 0
+    if n <= 0 or k < 0 or k >= n: return [0, 0, 0]
+    [2, k, n]
+
+# reason: driver-internal arm state and a module identity text
+@allow(primitive_api)
+pub fn mir_shard_symbol_prune_applies_v1(mode: i64, k: i64, n: i64, module_name: text) -> bool:
+    if mode == 1: return true
+    if mode != 2 or n <= 0: return false
+    var sum: i64 = 0
+    var index: i64 = 0
+    while index < module_name.byte_len():
+        sum = sum + module_name.byte_at(index)
+        index = index + 1
+    sum % n != k
+
+# True for a row that replicates another module's function or method.
+# `owner` is hir_symbol_owner_module(module.name).
+# reason: driver-internal owner identity text compared with the row's defining module
+@allow(primitive_api)
+pub fn hir_symbol_is_foreign_callable_v1(symbol: HirSymbol, owner: text) -> bool:
+    match symbol.kind:
+        case SymbolKind.Function | SymbolKind.Method: ()
+        case _: return false
+    val defining = symbol.defining_module ?? ""
+    if defining == "": return false
+    val defining_owner = hir_symbol_owner_module(defining)
+    defining_owner != "" and defining_owner != owner
+
+# Every SymbolId the module holds OUTSIDE its symbol table, through the
+# generated encoder (one write site per SymbolId, so no field is missed).
+# Returns ok=false when the encoder refused the module; callers then keep
+# every row.
+pub fn hir_interface_symbol_references_v1(module: HirModule) -> (Dict<i64, bool>, bool):
+    var shell = module
+    shell.symbols = SymbolTable.new()
+    var writer = HirCodecWriter.create_symbol_id_collector()
+    hc_enc_hir_module(writer, shell)
+    (writer.symbol_ids, writer.ok)
+
+# A new table object over the same rows, so pruning never mutates the
+# caller's module (SymbolTable is a class).
+fn hir_symbol_table_shallow_copy_v1(source: SymbolTable) -> SymbolTable:
+    SymbolTable(symbols: source.symbols, scopes: source.scopes,
+        current_scope: source.current_scope, next_symbol_id: source.next_symbol_id,
+        next_scope_id: source.next_scope_id,
+        gpu_function_targets: source.gpu_function_targets,
+        gpu_function_backend_orders: source.gpu_function_backend_orders,
+        qualified_functions: source.qualified_functions,
+        qualified_types: source.qualified_types, exact_symbols: source.exact_symbols,
+        module_callables: source.module_callables,
+        root_scope_symbols: source.root_scope_symbols,
+        structural_union_symbols: source.structural_union_symbols,
+        structural_union_owners: source.structural_union_owners)
+
+# The module without the foreign callable rows that nothing retained
+# references, using precomputed outside-table SymbolId references, and the
+# number of rows dropped. Fail closed: when the encoder closure pass refuses,
+# the module is returned unchanged.
+# reason: returns (HirModule, i64) row prune count matching sibling hir_interface_symbol_prune_v1
+@allow(primitive_api)
+pub fn hir_interface_symbol_prune_with_refs_v1(module: HirModule, references: Dict<i64, bool>) -> (HirModule, i64):
+    val owner = hir_symbol_owner_module(module.name)
+    val rows: Dict<i64, HirSymbol> = module.symbols.symbols
+    var drop: Dict<i64, bool> = {}
+    for raw in rows.keys():
+        if not references.has(raw) and hir_symbol_is_foreign_callable_v1(rows[raw], owner):
+            drop[raw] = true
+    if drop.len() == 0:
+        return (module, 0)
+    var closure = HirCodecWriter.create_symbol_id_collector()
+    var pending: [i64] = []
+    for raw in rows.keys():
+        if not drop.has(raw):
+            pending.push(raw)
+    while pending.len() > 0:
+        for raw in pending:
+            hc_enc_hir_symbol(closure, rows[raw])
+        if not closure.ok:
+            return (module, 0)
+        var revived: [i64] = []
+        for raw in drop.keys():
+            if closure.symbol_ids.has(raw):
+                revived.push(raw)
+        if revived.len() > 0:
+            var still: Dict<i64, bool> = {}
+            for raw in drop.keys():
+                if not closure.symbol_ids.has(raw):
+                    still[raw] = true
+            drop = still
+        pending = revived
+    if drop.len() == 0:
+        return (module, 0)
+    var table = hir_symbol_table_shallow_copy_v1(module.symbols)
+    val removed = table.prune_symbol_rows_v1(drop)
+    var out = module
+    out.symbols = table
+    (out, removed)
+
+# The module without the foreign callable rows that nothing retained
+# references, and the number of rows dropped. A row is kept when the module
+# references it outside the table, or when a kept row's own fields (its type,
+# declared parameter types) reference it, closed to a fixed point. Fail
+# closed: when either encoder pass refuses, the module is returned unchanged.
+pub fn hir_interface_symbol_prune_v1(module: HirModule) -> (HirModule, i64):
+    val (references, references_ok) = hir_interface_symbol_references_v1(module)
+    if not references_ok:
+        return (module, 0)
+    hir_interface_symbol_prune_with_refs_v1(module, references)
+
+# ===== nested scopes of an interface-only table ==============================
+#
+# A decoded table keeps every scope its lowering opened: one per class,
+# struct, enum, impl, function, block, loop and match arm, most of them empty
+# once lowering is done (full-CLI sample: 154 to 967 scopes per module, all
+# but the root holding 16 to 235 names in total). Each is a Scope row and two
+# dictionaries. Every scope reader walks the parent chain from
+# `current_scope` (lookup, lookup_binding_v1, define, mir_visible_scalar_traits_v1),
+# and the only reader of a scope by a row's own `scope` id is
+# verification_source_environment_v1, which runs on the module being lowered,
+# a claimed module reloaded in full. So an interface-only table in the MIR
+# shard arm keeps the current-scope chain and the root, and drops the rest.
+# Rows keep their `scope` ids.
+#
+# The kept scopes also drop their `binding_versions_v1` (one entry per root
+# name, as many as the bindings). It is read only through lookup_binding_v1
+# (HIR import registration, 20.hir) and written by define; no MIR, MIR-opt,
+# backend or driver reader exists for an interface-only table, and the frozen
+# semantic and union-admission copies (30.types, 35.semantics) run on freshly
+# lowered modules, never on a cache-hit projection. Fail closed: a current
+# scope that is not in the table keeps every scope and every version.
+
+# The scope ids to keep: the chain from `current_scope` through its parents,
+# plus the root (0) when present. Empty when the current scope is missing.
+pub fn hir_interface_scope_chain_v1(table: SymbolTable) -> Dict<i64, bool>:
+    var keep: Dict<i64, bool> = {}
+    var sid = table.current_scope.id
+    if not table.scopes.has(sid):
+        return keep
+    while table.scopes.has(sid) and not keep.has(sid):
+        keep[sid] = true
+        val parent: ScopeId? = table.scopes[sid].parent
+        if val present_parent = parent:
+            sid = present_parent.id
+        else:
+            break
+    if table.scopes.has(0):
+        keep[0] = true
+    keep
+
+# The module with only the kept scopes (their binding versions emptied), and
+# the number of scopes dropped.
+# Never mutates the caller's module (a new table object over the same rows).
+pub fn hir_interface_scope_prune_v1(module: HirModule) -> (HirModule, i64):
+    val keep = hir_interface_scope_chain_v1(module.symbols)
+    if keep.len() == 0:
+        return (module, 0)
+    var kept_scopes: Dict<i64, Scope> = {}
+    for key in module.symbols.scopes.keys():
+        if keep.has(key):
+            val scope: Scope = module.symbols.scopes[key]
+            kept_scopes[key] = Scope(..scope, binding_versions_v1: {})
+    val dropped = module.symbols.scopes.len() - kept_scopes.len()
+    var table = hir_symbol_table_shallow_copy_v1(module.symbols)
+    table.scopes = kept_scopes
+    var out = module
+    out.symbols = table
+    (out, dropped)
+
+# `imported_layouts` holds one identity-only HirStruct per imported struct
+# (hir_imported_struct_row_v1). Its readers are HIR lowering, which writes it,
+# the codec, and the frontend lint hir_frontend_type_unresolved (key membership,
+# through the typecheck receipt of a freshly lowered module). Nothing in
+# 50.mir, 60, 70 or the MIR driver reads it, so an interface-only module in the
+# MIR shard arm drops it. Returns the module and the number of rows dropped.
+pub fn hir_interface_imported_layouts_drop_v1(module: HirModule) -> (HirModule, i64):
+    val rows = module.imported_layouts.len()
+    if rows == 0:
+        return (module, 0)
+    var out = module
+    out.imported_layouts = {}
+    (out, rows)
+
+# ===== residency plan (pure) ================================================
+
+# Partition of the schedule into (full, interface-only) for a worker that
+# claimed `owned`: the entry module and every claimed module hold bodies.
+pub fn mir_shard_hir_residency_plan_v1(all_modules: [text], owned: [text], entry: text) -> ([text], [text]):
+    var full: [text] = []
+    var iface_only: [text] = []
+    for name in all_modules:
+        if name == entry or owned.contains(name):
+            full.push(name)
+        else:
+            iface_only.push(name)
+    (full, iface_only)
+
+# ===== per-process registry =================================================
+
+var _res_armed: bool = false
+var _res_decided: bool = false
+var _res_kind: Dict<text, text> = {}          # source path -> "interface" | "full"
+var _res_module: Dict<text, text> = {}        # source path -> module name
+var _res_key: Dict<text, text> = {}           # source path -> HIR cache key
+var _res_binding: Dict<text, text> = {}       # source path -> parser binding
+var _res_library_mode: Dict<text, text> = {}  # source path -> library mode
+var _res_reloaded: i64 = 0
+var _res_evicted_count: i64 = 0
+
+# Set-once: the first decision wins so a later refusal cannot disarm a worker
+# whose modules are already interface-only. Returns the armed state.
+pub fn mir_shard_hir_residency_arm_v1(refusal: text) -> bool:
+    if not _res_decided:
+        _res_decided = true
+        _res_armed = refusal == ""
+    _res_armed
+
+pub fn mir_shard_hir_residency_armed_v1() -> bool:
+    _res_armed
+
+# Per-file unit arm and its keep-full rows (target + advice source and
+# canonical paths), both set once per process.
+var _unit_armed: bool = false
+var _unit_decided: bool = false
+var _unit_keep_full_recorded: bool = false
+var _unit_keep_full: Dict<text, bool> = {}
+var _unit_keep_full_cap_applied: i64 = -1
+var _unit_keep_full_pinned_count: i64 = 0
+
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn file_worker_unit_keep_full_record_v1(paths: [text]):
+    if _unit_keep_full_recorded:
+        return
+    _unit_keep_full_recorded = true
+    for p in paths:
+        if p != "": _unit_keep_full[p] = true
+
+# Apply the adaptive keep-full cap before Phase 3 HIR loading arms.
+# Preserves every already-recorded non-target pin (e.g. Phase-2 advice paths)
+# alongside explicit `pinned_paths` (entry, advice, macro modules), and caps
+# unpinned target units at `cap`.
+# reason: driver-internal residency cap mutator over target/pin path lists
+@allow(primitive_api)
+pub fn file_worker_unit_apply_keep_full_cap_v1(targets: [text], pinned_paths: [text],
+        canonical_by_path: Dict<text, text>, cap: i64) -> i64:
+    var target_set: Dict<text, bool> = {}
+    for t in targets:
+        if t != "":
+            target_set[t] = true
+            if canonical_by_path.contains_key(t):
+                val cp = canonical_by_path[t]
+                if cp != "":
+                    target_set[cp] = true
+    var all_pins: [text] = []
+    var pin_set: Dict<text, bool> = {}
+    for p in pinned_paths:
+        if p != "" and not pin_set.contains_key(p):
+            pin_set[p] = true
+            all_pins.push(p)
+    for existing in _unit_keep_full.keys():
+        if existing != "" and not target_set.contains_key(existing) and not pin_set.contains_key(existing):
+            pin_set[existing] = true
+            all_pins.push(existing)
+    val selected = file_worker_unit_select_keep_full_paths_v1(targets, all_pins, canonical_by_path, cap)
+    var next_keep: Dict<text, bool> = {}
+    for s in selected:
+        if s != "":
+            next_keep[s] = true
+    _unit_keep_full = next_keep
+    _unit_keep_full_recorded = true
+    _unit_keep_full_cap_applied = cap
+    _unit_keep_full_pinned_count = all_pins.len()
+    _unit_keep_full.keys().len()
+
+# reason: scalar telemetry of the last applied adaptive keep-full cap (-1 if unapplied)
+@allow(primitive_api)
+pub fn file_worker_unit_keep_full_cap_applied_v1() -> i64:
+    _unit_keep_full_cap_applied
+
+# reason: scalar count of pinned non-evictable rows (advice/macro/entry) preserved by keep-full capping
+@allow(primitive_api)
+pub fn file_worker_unit_keep_full_pinned_count_v1() -> i64:
+    _unit_keep_full_pinned_count
+
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn file_worker_unit_keep_full_v1() -> Dict<text, bool>:
+    _unit_keep_full
+
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn file_worker_unit_keep_full_count_v1() -> i64:
+    _unit_keep_full.keys().len()
+
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn file_worker_unit_interface_hir_arm_v1(refusal: text) -> bool:
+    if not _unit_decided:
+        _unit_decided = true
+        _unit_armed = refusal == ""
+    _unit_armed
+
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn file_worker_unit_interface_hir_armed_v1() -> bool:
+    _unit_armed
+
+# Either arm: the HIR stage notes loads in the registry below and the claim
+# loop reloads any claimed module that is still interface-only.
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn hir_residency_any_armed_v1() -> bool:
+    _res_armed or _unit_armed
+
+# Tests only: a fresh process state.
+pub fn mir_shard_hir_residency_reset_v1():
+    _res_armed = false
+    _res_decided = false
+    _unit_armed = false
+    _unit_decided = false
+    _unit_keep_full_recorded = false
+    _unit_keep_full = {}
+    _unit_keep_full_cap_applied = -1
+    _unit_keep_full_pinned_count = 0
+    _res_kind = {}
+    _res_module = {}
+    _res_key = {}
+    _res_binding = {}
+    _res_library_mode = {}
+    _res_reloaded = 0
+    _res_evicted_count = 0
+
+# Record how one module was loaded and what a body reload needs.
+pub fn mir_shard_hir_residency_note_v1(path: text, module_name: text, key: text,
+        binding: text, library_mode: text, kind: text):
+    _res_kind[path] = kind
+    _res_module[path] = module_name
+    _res_key[path] = key
+    _res_binding[path] = binding
+    _res_library_mode[path] = library_mode
+
+# "interface", "full", or "" for a path this process never loaded.
+pub fn mir_shard_hir_residency_kind_v1(path: text) -> text:
+    if _res_kind.contains_key(path): _res_kind[path] else: ""
+
+# [key, parser binding, library mode] for a recorded path; [] otherwise.
+pub fn mir_shard_hir_residency_reload_key_v1(path: text) -> [text]:
+    if not _res_key.contains_key(path): return []
+    [_res_key[path], _res_binding[path], _res_library_mode[path]]
+
+# The claimed module's body is resident again.
+pub fn mir_shard_hir_residency_mark_full_v1(path: text):
+    if _res_kind.contains_key(path) and _res_kind[path] != "full":
+        _res_reloaded = _res_reloaded + 1
+    _res_kind[path] = "full"
+
+# Retire a claimed non-entry module's full HIR body after its MIR batch has
+# been flushed, bounding per-shard HIR residency between batches.
+# reason: returns boolean transition status matching residency state mutators
+@allow(primitive_api)
+pub fn mir_shard_hir_residency_mark_evicted_v1(path: text) -> bool:
+    if not _res_kind.contains_key(path):
+        return false
+    if _res_kind[path] == "full":
+        _res_kind[path] = "evicted"
+        _res_evicted_count = _res_evicted_count + 1
+        return true
+    false
+
+# reason: scalar count of full HIR bodies evicted between flushed MIR batches
+@allow(primitive_api)
+pub fn mir_shard_hir_residency_evicted_count_v1() -> i64:
+    _res_evicted_count
+
+pub fn mir_shard_hir_residency_evicted_v1() -> [text]:
+    _res_modules_of_kind("evicted")
+
+fn _res_modules_of_kind(kind: text) -> [text]:
+    var names: [text] = []
+    for path in _res_kind.keys():
+        if _res_kind[path] == kind and _res_module.contains_key(path):
+            names.push(_res_module[path])
+    names.sort()
+    names
+
+# Module names whose bodies this worker holds (sorted).
+pub fn mir_shard_hir_residency_held_v1() -> [text]:
+    _res_modules_of_kind("full")
+
+# Module names held interface-only (sorted).
+pub fn mir_shard_hir_residency_interface_v1() -> [text]:
+    _res_modules_of_kind("interface")
+
+pub fn mir_shard_hir_residency_counters_v1() -> text:
+    val iface_count = _res_modules_of_kind("interface").len()
+    val full_count = _res_modules_of_kind("full").len()
+    "hir_interface_only={iface_count} hir_full={full_count} hir_reloaded={_res_reloaded}"
+
+# Compact residency attribution summary emitted when a MIR shard worker aborts.
+pub fn mir_shard_hir_residency_abort_context_v1() -> text:
+    val held = mir_shard_hir_residency_held_v1()
+    val counters = mir_shard_hir_residency_counters_v1()
+    if held.len() == 0:
+        return counters
+    var preview: [text] = []
+    var i: i64 = 0
+    while i < held.len() and i < 8:
+        preview.push(held[i])
+        i = i + 1
+    val suffix = if held.len() > 8: " (+{held.len() - 8} more)" else: ""
+    val held_joined = preview.join(", ")
+    "{counters} held_full=[{held_joined}{suffix}]"

@@ -1,0 +1,2893 @@
+# Narrow adapters for canonical runtime externs used by source run capture.
+use compiler.backend.interpreter_mapped_memory.{interp_map_rw, interp_unmap_rw, interp_mapped_write, interp_mapped_read}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1, backend_dict_key_encode_v1}
+use compiler.backend.interpreter_linked_sffi.{interpreter_try_call_linked_library}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use std.nogc_sync_mut.sffi.collection_capture.{
+    collection_capture_note_size, collection_capture_note_lookup,
+    collection_capture_note_materialization, collection_capture_note_hash_probe,
+    collection_capture_note_filter, collection_capture_note_loop
+}
+
+use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
+use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close, io_file_seek, io_file_read_all_binary}
+use std.sffi.system_env_core.{env_remove}
+use std.nogc_sync_mut.sffi.host_target_code.{get_host_target_code}
+use std.sffi.platform.{package_host_evidence_raw, platform_name_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_walk_native}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
+    dir_is_root_owned_no_follow, file_read_root_owned_no_follow_bounded_bytes,
+    file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code,
+    file_publish_noreplace_raw}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_raw, _process_run_bounded_raw, _process_run_timeout_raw,
+    _process_is_running_raw, _process_kill_raw, _process_wait_raw,
+    _process_spawn_async_direct_raw, _process_spawn_async_env_direct_raw,
+    _process_tree_support_raw, _process_spawn_session_direct_raw,
+    _process_session_wait_raw, _process_session_is_running_raw,
+    _process_kill_tree_raw, _process_stdout_state_raw, _process_close_piped_raw,
+    _process_spawn_piped_split_direct_raw, _process_read_stdout_bytes_raw,
+    _process_read_stderr_bytes_raw, _process_read_stderr_raw,
+    _process_stderr_state_raw, _process_write_stdin_bytes_some_raw,
+    _process_close_stdin_raw}
+use std.nogc_sync_mut.sosix.secure_temp_dir.{
+    sosix_secure_temp_dir_set_parent, sosix_secure_temp_dir_set_prefix,
+    sosix_secure_temp_dir_make}
+use std.nogc_sync_mut.io.process_governor.{
+    rt_atomic_int_new, rt_atomic_int_load, rt_atomic_int_compare_exchange,
+    spl_thread_cpu_count
+}
+use std.nogc_sync_mut.sffi.math.{random_i64_raw}
+use std.nogc_sync_mut.io.thread.{thread_native_current_id}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
+use std.nogc_sync_mut.sffi.diag.{stdin_read_byte as diag_stdin_read_byte, stdin_read_char_raw as diag_stdin_read_char}
+use std.nogc_async_mut.io.time_ops.{time_sample_unix_micros_or_failure, time_sample_monotonic_nanos_or_failure, time_now_micros}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid_checked}
+use std.nogc_sync_mut.sffi.allocation_owner.{allocation_owner_key_v1}
+use std.nogc_sync_mut.sffi.coverage.{coverage_enabled, coverage_decision_probe, coverage_condition_probe}
+use std.nogc_sync_mut.sffi.io.{file_size as sffi_io_file_size, file_delete as sffi_io_file_delete,
+    file_copy as sffi_io_file_copy, file_move as sffi_io_file_move, file_hash_sha256 as sffi_io_file_hash_sha256,
+    file_lock as sffi_io_file_lock, file_unlock as sffi_io_file_unlock,
+    dir_exists as sffi_io_dir_exists, dir_list_nullable as sffi_io_dir_list_nullable,
+    dir_create as sffi_io_dir_create, dir_create_all as sffi_io_dir_create_all,
+    dir_remove as sffi_io_dir_remove, dir_remove_all as sffi_io_dir_remove_all,
+    path_join_raw as sffi_io_path_join_raw, path_absolute_nullable as sffi_io_path_absolute_nullable,
+    path_basename as sffi_io_path_basename, path_parent as sffi_io_path_parent,
+    path_filename as sffi_io_path_filename, path_extension as sffi_io_path_extension,
+    path_normalize as sffi_io_path_normalize}
+use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native, file_atomic_write_bytes_tagged_native}
+use std.nogc_sync_mut.io.file_bytes.{file_create_excl_raw, file_read_borrowed_bytes}
+use std.nogc_sync_mut.io_runtime.{rename_path as io_rename_path, thread_sleep as io_thread_sleep,
+    time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text}
+use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw, env_get_unchecked}
+use std.sffi.system_env_core.{env_get_i64 as sffi_env_get_i64}
+use std.common.crypto.crc32.{crc32}
+use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
+use std.common.hash.xxh3.{xxh3_128_hex}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_utf8_bytes, utf8_bytes_valid}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.math.math.{
+    math_abs, math_cbrt, math_cos, math_exp, math_fma, math_hypot,
+    math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
+    math_tan, math_trunc
+}
+use std.nogc_sync_mut.io.math.{
+    math_acos, math_asin, math_atan, math_atan2, math_ceil, math_cosh,
+    math_floor, math_log, math_log10, math_log2, math_sinh, math_tanh
+}
+use std.nogc_sync_mut.ptr.raw.{
+    spl_f64_to_bits, spl_bits_to_f64,
+    raw_alloc, raw_free, rt_ptr_write_u8, rt_ptr_read_u8,
+    raw_read_u32s, rt_write_u32s_to_raw, rt_ptr_write_i64
+}
+
+fn _interp_abi_f64(v: Value) -> f64?:
+    match v:
+        case Value.Float(x): Some(x)
+        case Value.Int(n): Some(n as f64)
+        case _: None
+
+fn _interp_zero_array_alloc(name: text, args: [Value], fill: Value) -> Result<Value, BackendError>:
+    """Allocate a zero-filled typed array buffer for interpreter typed-array externs."""
+    if args.len() != 1:
+        return Err(BackendError.runtime_error(name + " takes one argument", None))
+    var count: i64 = 0
+    match args[0]:
+        case Value.Int(n): count = n
+        case _: return Err(BackendError.type_error(name + " length must be integer", None))
+    var items: [Value] = []
+    if count > 0:
+        var i: i64 = 0
+        while i < count:
+            items.push(fill)
+            i = i + 1
+    Ok(Value.Array(items))
+
+fn _interp_bytes_alloc_abi(name: text, args: [Value], zero_fill: bool, optional_return: bool) -> Result<Value, BackendError>:
+    """Allocate a byte buffer for rt_bytes_alloc, rt_byte_array_new, and rt_byte_array_new_len."""
+    if args.len() != 1:
+        return Err(BackendError.runtime_error(name + " takes one argument", None))
+    var count: i64 = 0
+    match args[0]:
+        case Value.Int(n): count = n
+        case _: return Err(BackendError.type_error(name + " length must be integer", None))
+    if count < 0:
+        if optional_return:
+            return Ok(backend_value_option_v1(None))
+        return Ok(Value.Nil)
+    val arr_val = if zero_fill:
+        _interp_zero_array_alloc(name, args, Value.Int(0))?
+    else:
+        Value.Array([])
+    if optional_return:
+        return Ok(backend_value_option_v1(Some(arr_val)))
+    Ok(arr_val)
+
+fn interpreter_math_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if args.len() == 1:
+        val x = _interp_abi_f64(args[0]) ?? return Some(Err(BackendError.type_error(name + " argument must be numeric", None)))
+        match name:
+            case "rt_math_sqrt": return Some(Ok(backend_value_float_v1(math_sqrt(x))))
+            case "rt_math_cbrt": return Some(Ok(backend_value_float_v1(math_cbrt(x))))
+            case "rt_math_sin": return Some(Ok(backend_value_float_v1(math_sin(x))))
+            case "rt_math_cos": return Some(Ok(backend_value_float_v1(math_cos(x))))
+            case "rt_math_tan": return Some(Ok(backend_value_float_v1(math_tan(x))))
+            case "rt_math_asin": return Some(Ok(backend_value_float_v1(math_asin(x))))
+            case "rt_math_acos": return Some(Ok(backend_value_float_v1(math_acos(x))))
+            case "rt_math_atan": return Some(Ok(backend_value_float_v1(math_atan(x))))
+            case "rt_math_sinh": return Some(Ok(backend_value_float_v1(math_sinh(x))))
+            case "rt_math_cosh": return Some(Ok(backend_value_float_v1(math_cosh(x))))
+            case "rt_math_tanh": return Some(Ok(backend_value_float_v1(math_tanh(x))))
+            case "rt_math_exp": return Some(Ok(backend_value_float_v1(math_exp(x))))
+            case "rt_math_log": return Some(Ok(backend_value_float_v1(math_log(x))))
+            case "rt_math_log2": return Some(Ok(backend_value_float_v1(math_log2(x))))
+            case "rt_math_log10": return Some(Ok(backend_value_float_v1(math_log10(x))))
+            case "rt_math_floor": return Some(Ok(backend_value_float_v1(math_floor(x))))
+            case "rt_math_ceil": return Some(Ok(backend_value_float_v1(math_ceil(x))))
+            case "rt_math_round": return Some(Ok(backend_value_float_v1(math_round(x))))
+            case "rt_math_trunc": return Some(Ok(backend_value_float_v1(math_trunc(x))))
+            case "rt_math_abs": return Some(Ok(backend_value_float_v1(math_abs(x))))
+            case _: ()
+    if args.len() == 2:
+        val x = _interp_abi_f64(args[0]) ?? return Some(Err(BackendError.type_error(name + " first argument must be numeric", None)))
+        val y = _interp_abi_f64(args[1]) ?? return Some(Err(BackendError.type_error(name + " second argument must be numeric", None)))
+        match name:
+            case "rt_math_pow": return Some(Ok(backend_value_float_v1(math_pow(x, y))))
+            case "rt_math_atan2": return Some(Ok(backend_value_float_v1(math_atan2(x, y))))
+            case "rt_math_hypot": return Some(Ok(backend_value_float_v1(math_hypot(x, y))))
+            case "rt_math_min": return Some(Ok(backend_value_float_v1(math_min(x, y))))
+            case "rt_math_max": return Some(Ok(backend_value_float_v1(math_max(x, y))))
+            case _: ()
+    if args.len() == 3 and name == "rt_math_fma":
+        val x = _interp_abi_f64(args[0]) ?? return Some(Err(BackendError.type_error(name + " first argument must be numeric", None)))
+        val y = _interp_abi_f64(args[1]) ?? return Some(Err(BackendError.type_error(name + " second argument must be numeric", None)))
+        val z = _interp_abi_f64(args[2]) ?? return Some(Err(BackendError.type_error(name + " third argument must be numeric", None)))
+        return Some(Ok(backend_value_float_v1(math_fma(x, y, z))))
+    None
+
+# Interpreted text has no stable machine address, so `rt_string_data` hands the
+# interpreted `rt_io_file_open_*(ptr, len)` twins an opaque handle (base + index)
+# into this table; the twin resolves it back to the text and opens it through
+# the compiled io_file_open, whose own pointer ABI is real.
+var interp_text_handles: [text] = []
+var _interp_text_handle_map: Dict<text, i64> = {}
+val INTERP_TEXT_HANDLE_BASE: i64 = 1048576
+
+fn interp_text_handle(s: text) -> i64:
+    # rc.75/rc.76 Stage-2/3 bootstrap compat (native_option_method_ignores_dict_get_presence_bit_2026-12-04):
+    # avoid `Dict<text, i64>.get(...)` + `.is_some()`/`.unwrap()` under pre-2026-12-04 producers.
+    if _interp_text_handle_map.contains_key(s):
+        return _interp_text_handle_map[s]
+    val handle = INTERP_TEXT_HANDLE_BASE + interp_text_handles.len()
+    interp_text_handles.push(s)
+    _interp_text_handle_map[s] = handle
+    handle
+
+fn _interp_abi_byte_array(bytes: [u8]) -> Value:
+    var out: [Value] = []
+    for b in bytes:
+        out.push(Value.Int(b as i64))
+    backend_value_option_v1(Some(backend_value_array_v1(out)))
+
+# Contract violations (bad fd, whence, SEEK_SET offset, read size, open mode)
+# raise with the seed's io_file.rs texts; only OS failures return the
+# runtime's -1 / false / None (owner decision 2026-12-09).
+fn _interp_io_fd_error(symbol: text) -> Result<Value, BackendError>?:
+    Some(Err(BackendError.runtime_error("{symbol}: argument 0 must be a valid file descriptor", None)))
+
+fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_string_data":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_string_data takes one argument", None)))
+        match args[0]:
+            case Value.String(s): return Some(Ok(Value.Int(interp_text_handle(s))))
+            case _: return None
+    if name == "rt_string_len":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_string_len takes one argument", None)))
+        match args[0]:
+            case Value.String(s): return Some(Ok(Value.Int(s.len())))
+            case _: return None
+    if name == "rt_io_file_open":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_io_file_open takes (path, mode)", None)))
+        var open_path = ""
+        var open_mode: i64 = -1
+        match args[0]:
+            case Value.String(v): open_path = v
+            case _: return Some(Err(BackendError.type_error("rt_io_file_open path must be text", None)))
+        match args[1]:
+            case Value.Int(v): open_mode = v
+            case _: return Some(Err(BackendError.type_error("rt_io_file_open mode must be integer", None)))
+        if open_mode < 0 or open_mode > 3:
+            return Some(Err(BackendError.runtime_error("rt_io_file_open: invalid mode {open_mode}", None)))
+        return Some(Ok(Value.Int(io_file_open(open_path, open_mode))))
+    if name == "rt_io_file_seek":
+        val ints = match interp_abi_ints(name, args, 3):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error(name)
+        if ints[2] == 0 and ints[1] < 0:
+            return Some(Err(BackendError.runtime_error("rt_io_file_seek: negative SEEK_SET offset", None)))
+        val whence = ints[2]
+        if whence < 0 or whence > 2:
+            return Some(Err(BackendError.runtime_error("rt_io_file_seek: invalid whence {whence}", None)))
+        return Some(Ok(Value.Int(io_file_seek(ints[0], ints[1], ints[2]))))
+    if name == "rt_io_file_read":
+        val ints = match interp_abi_ints(name, args, 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error(name)
+        val size = ints[1]
+        if size < 0:
+            return Some(Err(BackendError.runtime_error("rt_io_file_read: size must be non-negative, got {size}", None)))
+        match file_read_borrowed_bytes(ints[0], ints[1]):
+            case Ok(bytes): return Some(Ok(_interp_abi_byte_array(bytes)))
+            case Err(_): return Some(Ok(backend_value_option_v1(None)))
+    if name == "rt_io_file_read_all" or name == "rt_io_file_read_all_binary":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error("rt_io_file_read_all")
+        val data_opt = io_file_read_all_binary(ints[0])
+        if data_opt.is_none():
+            return Some(Ok(backend_value_option_v1(None)))
+        return Some(Ok(_interp_abi_byte_array(data_opt.unwrap())))
+    if name == "rt_io_file_close":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error("rt_io_file_close")
+        return Some(Ok(Value.Bool(io_file_close(ints[0]))))
+    if name == "rt_io_file_close_value":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error("rt_io_file_close")
+        return Some(Ok(Value.Int(if io_file_close(ints[0]): 1 else: 0)))
+    var mode = -1
+    if name == "rt_io_file_open_read": mode = 0
+    elif name == "rt_io_file_open_write": mode = 1
+    elif name == "rt_io_file_open_append": mode = 3
+    else: return None
+    if args.len() != 2:
+        return Some(Err(BackendError.runtime_error("{name} takes (path_ptr, path_len)", None)))
+    var ptr: i64 = 0
+    var len: i64 = 0
+    match args[0]:
+        case Value.Int(v): ptr = v
+        case _: return Some(Err(BackendError.type_error("{name} path_ptr must be integer", None)))
+    match args[1]:
+        case Value.Int(v): len = v
+        case _: return Some(Err(BackendError.type_error("{name} path_len must be integer", None)))
+    val index = ptr - INTERP_TEXT_HANDLE_BASE
+    if index < 0 or index >= interp_text_handles.len(): return Some(Ok(Value.Int(-1)))
+    val path = interp_text_handles[index]
+    if len != path.len(): return Some(Ok(Value.Int(-1)))
+    Some(Ok(Value.Int(io_file_open(path, mode))))
+
+# Runtime atomic-integer and mutex handles. Without a binding these externs fell
+# through to their empty bodies (unregistered_extern_silent_nil class), so
+# `atomic_i64_new` compared a non-Int handle with `<=` during module init.
+# The interpreter is single-threaded: a handle is base + index into a table,
+# lookup is O(1), and a freed slot is tombstoned, never compacted.
+var interp_atomic_values: [i64] = []
+var interp_atomic_live: [bool] = []
+val INTERP_ATOMIC_HANDLE_BASE: i64 = 2097152
+var interp_mutex_values: [Value] = []
+var interp_mutex_locked: [bool] = []
+val INTERP_MUTEX_HANDLE_BASE: i64 = 3145728
+var interp_bdd_executed_total: i64 = 0
+var interp_bdd_failed_total: i64 = 0
+
+fn interpreter_bdd_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_bdd_executed_total":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_bdd_executed_total takes no arguments", None)))
+        return Some(Ok(Value.Int(interp_bdd_executed_total)))
+    if name == "rt_bdd_failed_total":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_bdd_failed_total takes no arguments", None)))
+        return Some(Ok(Value.Int(interp_bdd_failed_total)))
+    if name == "rt_bdd_record_result":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_bdd_record_result takes one argument", None)))
+        var passed = false
+        match args[0]:
+            case Value.Int(v): passed = v != 0
+            case Value.Bool(b): passed = b
+            case _: return Some(Err(BackendError.type_error("rt_bdd_record_result argument must be integer or bool", None)))
+        interp_bdd_executed_total = interp_bdd_executed_total + 1
+        if not passed:
+            interp_bdd_failed_total = interp_bdd_failed_total + 1
+        return Some(Ok(Value.Unit))
+    None
+
+fn interp_abi_ints(name: text, args: [Value], arity: i64) -> Result<[i64], BackendError>:
+    if args.len() != arity:
+        return Err(BackendError.runtime_error("{name} takes {arity} argument(s)", None))
+    var out: [i64] = []
+    for arg in args:
+        match arg:
+            case Value.Int(v): out.push(v)
+            case _: return Err(BackendError.type_error("{name} arguments must be integers", None))
+    Ok(out)
+
+fn interpreter_atomic_int_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    var arity = 2
+    if name == "rt_atomic_int_new" or name == "rt_atomic_int_load" or name == "rt_atomic_int_free": arity = 1
+    elif name == "rt_atomic_int_compare_exchange": arity = 3
+    elif name != "rt_atomic_int_store" and name != "rt_atomic_int_swap" and name != "rt_atomic_int_fetch_add" and name != "rt_atomic_int_fetch_sub" and name != "rt_atomic_int_fetch_and" and name != "rt_atomic_int_fetch_or" and name != "rt_atomic_int_fetch_xor":
+        return None
+    var ints: [i64] = []
+    match interp_abi_ints(name, args, arity):
+        case Ok(v): ints = v
+        case Err(e): return Some(Err(e))
+    if name == "rt_atomic_int_new":
+        interp_atomic_values.push(ints[0])
+        interp_atomic_live.push(true)
+        return Some(Ok(Value.Int(INTERP_ATOMIC_HANDLE_BASE + interp_atomic_values.len() - 1)))
+    val handle = ints[0]
+    val index = handle - INTERP_ATOMIC_HANDLE_BASE
+    if index < 0 or index >= interp_atomic_values.len() or not interp_atomic_live[index]:
+        return Some(Err(BackendError.runtime_error("{name}: stale or foreign atomic handle {handle}", None)))
+    val old = interp_atomic_values[index]
+    if name == "rt_atomic_int_free":
+        interp_atomic_live[index] = false
+        return Some(Ok(Value.Unit))
+    if name == "rt_atomic_int_load": return Some(Ok(Value.Int(old)))
+    if name == "rt_atomic_int_compare_exchange":
+        if old != ints[1]: return Some(Ok(Value.Bool(false)))
+        interp_atomic_values[index] = ints[2]
+        return Some(Ok(Value.Bool(true)))
+    val operand = ints[1]
+    var next = operand
+    if name == "rt_atomic_int_fetch_add": next = old + operand
+    elif name == "rt_atomic_int_fetch_sub": next = old - operand
+    elif name == "rt_atomic_int_fetch_and": next = old & operand
+    elif name == "rt_atomic_int_fetch_or": next = old | operand
+    elif name == "rt_atomic_int_fetch_xor": next = old ^ operand
+    interp_atomic_values[index] = next
+    if name == "rt_atomic_int_store": return Some(Ok(Value.Unit))
+    Some(Ok(Value.Int(old)))
+
+# Same contract as the C runtime: lock/try_lock yield the protected value, or
+# nil for a stale handle (try_lock also for a held lock); unlock stores the new
+# value and yields 1, or 0 for a stale handle. A blocking lock on a held mutex
+# would spin forever with one thread, so it fails closed instead.
+fn interpreter_mutex_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_mutex_new":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_mutex_new takes one argument", None)))
+        interp_mutex_values.push(args[0])
+        interp_mutex_locked.push(false)
+        return Some(Ok(Value.Int(INTERP_MUTEX_HANDLE_BASE + interp_mutex_values.len() - 1)))
+    var arity = 1
+    if name == "rt_mutex_unlock": arity = 2
+    elif name != "rt_mutex_lock" and name != "rt_mutex_try_lock": return None
+    if args.len() != arity:
+        return Some(Err(BackendError.runtime_error("{name} takes {arity} argument(s)", None)))
+    var handle: i64 = 0
+    match args[0]:
+        case Value.Int(v): handle = v
+        case _: return Some(Err(BackendError.type_error("{name} handle must be integer", None)))
+    val index = handle - INTERP_MUTEX_HANDLE_BASE
+    if index < 0 or index >= interp_mutex_values.len():
+        if name == "rt_mutex_unlock": return Some(Ok(Value.Int(0)))
+        return Some(Ok(Value.Nil))
+    if name == "rt_mutex_unlock":
+        interp_mutex_values[index] = args[1]
+        interp_mutex_locked[index] = false
+        return Some(Ok(Value.Int(1)))
+    if interp_mutex_locked[index]:
+        if name == "rt_mutex_try_lock": return Some(Ok(Value.Nil))
+        return Some(Err(BackendError.runtime_error("rt_mutex_lock: mutex {handle} is already held; a blocking lock would never return in the single-threaded interpreter", None)))
+    interp_mutex_locked[index] = true
+    Some(Ok(interp_mutex_values[index]))
+
+# Thread-local slots and atomic bools, same handle-table shape as the atomic
+# integers above. With one interpreter thread a thread-local slot is a plain
+# cell. A fresh slot is empty: `rt_thread_local_get_i64` yields 0 ("no value",
+# as runtime_thread.c does) and the tagged `rt_thread_local_get` yields nil
+# (its `T?` absent). A stale or foreign handle fails closed, as the atomic
+# family does (the C runtime returns 0 there instead).
+var interp_tls_values: [Value] = []
+var interp_tls_live: [bool] = []
+val INTERP_TLS_HANDLE_BASE: i64 = 4194304
+var interp_atomic_bool_values: [bool] = []
+var interp_atomic_bool_live: [bool] = []
+val INTERP_ATOMIC_BOOL_HANDLE_BASE: i64 = 5242880
+
+fn interpreter_thread_local_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_thread_local_new":
+        if args.len() != 0: return Some(Err(BackendError.runtime_error("rt_thread_local_new takes no arguments", None)))
+        interp_tls_values.push(Value.Nil)
+        interp_tls_live.push(true)
+        return Some(Ok(Value.Int(INTERP_TLS_HANDLE_BASE + interp_tls_values.len() - 1)))
+    var arity = 1
+    if name == "rt_thread_local_set_i64" or name == "rt_thread_local_set": arity = 2
+    elif name != "rt_thread_local_get_i64" and name != "rt_thread_local_get" and name != "rt_thread_local_free": return None
+    if args.len() != arity:
+        return Some(Err(BackendError.runtime_error("{name} takes {arity} argument(s)", None)))
+    var handle: i64 = 0
+    match args[0]:
+        case Value.Int(v): handle = v
+        case _: return Some(Err(BackendError.type_error("{name} handle must be integer", None)))
+    val index = handle - INTERP_TLS_HANDLE_BASE
+    if index < 0 or index >= interp_tls_values.len() or not interp_tls_live[index]:
+        return Some(Err(BackendError.runtime_error("{name}: stale or foreign thread-local handle {handle}", None)))
+    if name == "rt_thread_local_free":
+        interp_tls_live[index] = false
+        interp_tls_values[index] = Value.Nil
+        return Some(Ok(Value.Unit))
+    if name == "rt_thread_local_set_i64":
+        match args[1]:
+            case Value.Int(_): ()
+            case _: return Some(Err(BackendError.type_error("rt_thread_local_set_i64 value must be integer", None)))
+    if arity == 2:
+        interp_tls_values[index] = args[1]
+        return Some(Ok(Value.Unit))
+    val held = interp_tls_values[index]
+    if name == "rt_thread_local_get": return Some(Ok(held))
+    match held:
+        case Value.Int(_): Some(Ok(held))
+        case Value.Nil: Some(Ok(Value.Int(0)))
+        case _: Some(Err(BackendError.type_error("rt_thread_local_get_i64: slot {handle} holds a {held.type_name()}, not an integer", None)))
+
+fn interpreter_atomic_bool_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_atomic_bool_new":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_atomic_bool_new takes one argument", None)))
+        match args[0]:
+            case Value.Bool(b):
+                interp_atomic_bool_values.push(b)
+                interp_atomic_bool_live.push(true)
+                return Some(Ok(Value.Int(INTERP_ATOMIC_BOOL_HANDLE_BASE + interp_atomic_bool_values.len() - 1)))
+            case _: return Some(Err(BackendError.type_error("rt_atomic_bool_new initial value must be bool", None)))
+    var arity = 2
+    if name == "rt_atomic_bool_load" or name == "rt_atomic_bool_free" or name == "rt_atomic_bool_fetch_not": arity = 1
+    elif name == "rt_atomic_bool_compare_exchange": arity = 3
+    elif name != "rt_atomic_bool_store" and name != "rt_atomic_bool_swap" and name != "rt_atomic_bool_fetch_and" and name != "rt_atomic_bool_fetch_or":
+        return None
+    if args.len() != arity:
+        return Some(Err(BackendError.runtime_error("{name} takes {arity} argument(s)", None)))
+    var handle: i64 = 0
+    match args[0]:
+        case Value.Int(v): handle = v
+        case _: return Some(Err(BackendError.type_error("{name} handle must be integer", None)))
+    var op1 = false
+    var op2 = false
+    if arity >= 2:
+        match args[1]:
+            case Value.Bool(b): op1 = b
+            case _: return Some(Err(BackendError.type_error("{name} operands must be bool", None)))
+    if arity == 3:
+        match args[2]:
+            case Value.Bool(b): op2 = b
+            case _: return Some(Err(BackendError.type_error("{name} operands must be bool", None)))
+    val index = handle - INTERP_ATOMIC_BOOL_HANDLE_BASE
+    if index < 0 or index >= interp_atomic_bool_values.len() or not interp_atomic_bool_live[index]:
+        return Some(Err(BackendError.runtime_error("{name}: stale or foreign atomic handle {handle}", None)))
+    val old = interp_atomic_bool_values[index]
+    if name == "rt_atomic_bool_free":
+        interp_atomic_bool_live[index] = false
+        return Some(Ok(Value.Unit))
+    if name == "rt_atomic_bool_load": return Some(Ok(Value.Bool(old)))
+    if name == "rt_atomic_bool_compare_exchange":
+        if old != op1: return Some(Ok(Value.Bool(false)))
+        interp_atomic_bool_values[index] = op2
+        return Some(Ok(Value.Bool(true)))
+    var next = op1
+    if name == "rt_atomic_bool_fetch_and": next = old and op1
+    elif name == "rt_atomic_bool_fetch_or": next = old or op1
+    elif name == "rt_atomic_bool_fetch_not": next = not old
+    interp_atomic_bool_values[index] = next
+    if name == "rt_atomic_bool_store": return Some(Ok(Value.Unit))
+    Some(Ok(Value.Bool(old)))
+
+fn interpreter_bytes_value(s: text) -> Value:
+    var out: [Value] = []
+    for b in s.bytes(): out.push(Value.Int(b))
+    Value.Array(out)
+
+fn _interp_abi_u8_array_value(bytes: [u8]) -> Value:
+    var out: [Value] = []
+    for b in bytes: out.push(Value.Int(b as i64))
+    Value.Array(out)
+
+fn _interp_abi_bytes(v: Value) -> [u8]?:
+    """Extract a validated `[u8]` byte list from an interpreted `Value.Array`."""
+    var bytes: [u8] = []
+    match v:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(byte):
+                        if byte < 0 or byte > 255:
+                            return None
+                        bytes.push(byte as u8)
+                    case _: return None
+        case _: return None
+    Some(bytes)
+
+# The runtime consumes real byte arrays. Interpreted array elements must be
+# unboxed and checked before crossing the runtime boundary.
+fn interpreter_bytes_to_text_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_bytes_to_text takes one argument", None))
+    val bytes = _interp_abi_bytes(args[0]) ?? return Ok(Value.Nil)
+    match bytes_to_text_checked(bytes):
+        case Ok(converted): Ok(Value.String(converted))
+        case Err(_): Ok(Value.Nil)
+
+fn interpreter_tls13_sha256_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_tls13_sha256 takes one argument", None))
+    val bytes = _interp_abi_bytes(args[0]) ?? return Ok(Value.Array([]))
+    val digest = sha256_bytes(bytes)
+    var out: [Value] = []
+    for b in digest:
+        out.push(Value.Int(b as i64))
+    Ok(Value.Array(out))
+
+var _interp_sha256_states: [[i64]] = []
+var _interp_sha256_blocks: [[i64]] = []
+var _interp_sha256_block_lens: [i64] = []
+var _interp_sha256_totals: [i64] = []
+var _interp_sha256_live: [bool] = []
+
+fn _interp_sha256_k() -> [i64]:
+    [
+        1116352408, 1899447441, 3049323471, 3921009573,
+         961987163, 1508970993, 2453635748, 2870763221,
+        3624381080,  310598401,  607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774,  264347078,  604807628,
+         770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711,  113926993,  338241895,
+         666307205,  773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909,  275423344,
+         430227734,  506948616,  659060556,  883997877,
+         958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298
+    ]
+
+fn _interp_sha256_rotr32(x: i64, n: i64) -> i64:
+    val v = x & 4294967295
+    ((v >> n) | (v << (32 - n))) & 4294967295
+
+fn _interp_sha256_compress(h: [i64], block: [i64], k: [i64]) -> [i64]:
+    val mask32: i64 = 4294967295
+    var w: [i64] = [0; 64]
+    var i: i64 = 0
+    while i < 16:
+        val base = i * 4
+        w[i] = (
+            ((block[base] & 255) << 24) |
+            ((block[base + 1] & 255) << 16) |
+            ((block[base + 2] & 255) << 8) |
+            (block[base + 3] & 255)
+        ) & mask32
+        i = i + 1
+    while i < 64:
+        val w15 = w[i - 15] & mask32
+        val w2 = w[i - 2] & mask32
+        val s0 = (_interp_sha256_rotr32(w15, 7) ^ _interp_sha256_rotr32(w15, 18) ^ (w15 >> 3)) & mask32
+        val s1 = (_interp_sha256_rotr32(w2, 17) ^ _interp_sha256_rotr32(w2, 19) ^ (w2 >> 10)) & mask32
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & mask32
+        i = i + 1
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    var f = h[5]
+    var g = h[6]
+    var hh = h[7]
+    i = 0
+    while i < 64:
+        val big_s1 = (_interp_sha256_rotr32(e, 6) ^ _interp_sha256_rotr32(e, 11) ^ _interp_sha256_rotr32(e, 25)) & mask32
+        val ch = ((e & f) ^ ((e ^ mask32) & g)) & mask32
+        val temp1 = (hh + big_s1 + ch + k[i] + w[i]) & mask32
+        val big_s0 = (_interp_sha256_rotr32(a, 2) ^ _interp_sha256_rotr32(a, 13) ^ _interp_sha256_rotr32(a, 22)) & mask32
+        val maj = ((a & b) ^ (a & c) ^ (b & c)) & mask32
+        val temp2 = (big_s0 + maj) & mask32
+        hh = g
+        g = f
+        f = e
+        e = (d + temp1) & mask32
+        d = c
+        c = b
+        b = a
+        a = (temp1 + temp2) & mask32
+        i = i + 1
+    [
+        (h[0] + a) & mask32,
+        (h[1] + b) & mask32,
+        (h[2] + c) & mask32,
+        (h[3] + d) & mask32,
+        (h[4] + e) & mask32,
+        (h[5] + f) & mask32,
+        (h[6] + g) & mask32,
+        (h[7] + hh) & mask32
+    ]
+
+fn _interp_sha256_new_handle() -> i64:
+    _interp_sha256_states.push([
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225
+    ])
+    _interp_sha256_blocks.push([0; 64])
+    _interp_sha256_block_lens.push(0)
+    _interp_sha256_totals.push(0)
+    _interp_sha256_live.push(true)
+    _interp_sha256_live.len()
+
+fn _interp_sha256_write_handle(handle: i64, bytes: [u8], limit: i64):
+    val idx = handle - 1
+    if idx < 0 or idx >= _interp_sha256_live.len() or not _interp_sha256_live[idx] or limit <= 0:
+        return
+    var state = _interp_sha256_states[idx]
+    var block = _interp_sha256_blocks[idx]
+    var blen = _interp_sha256_block_lens[idx]
+    val total = _interp_sha256_totals[idx]
+    val k = _interp_sha256_k()
+    var i: i64 = 0
+    if blen > 0:
+        while i < limit and blen < 64:
+            block[blen] = bytes[i] as i64
+            blen = blen + 1
+            i = i + 1
+        if blen == 64:
+            state = _interp_sha256_compress(state, block, k)
+            blen = 0
+    while i + 64 <= limit:
+        var j: i64 = 0
+        while j < 64:
+            block[j] = bytes[i + j] as i64
+            j = j + 1
+        state = _interp_sha256_compress(state, block, k)
+        i = i + 64
+    while i < limit:
+        block[blen] = bytes[i] as i64
+        blen = blen + 1
+        i = i + 1
+    _interp_sha256_states[idx] = state
+    _interp_sha256_blocks[idx] = block
+    _interp_sha256_block_lens[idx] = blen
+    _interp_sha256_totals[idx] = total + limit
+
+fn _interp_sha256_finish_handle(handle: i64) -> text:
+    val idx = handle - 1
+    if idx < 0 or idx >= _interp_sha256_live.len() or not _interp_sha256_live[idx]:
+        return ""
+    var state = _interp_sha256_states[idx]
+    var block = _interp_sha256_blocks[idx]
+    var blen = _interp_sha256_block_lens[idx]
+    val total = _interp_sha256_totals[idx]
+    _interp_sha256_live[idx] = false
+    _interp_sha256_states[idx] = []
+    _interp_sha256_blocks[idx] = []
+    _interp_sha256_block_lens[idx] = 0
+    _interp_sha256_totals[idx] = 0
+    val k = _interp_sha256_k()
+    block[blen] = 128
+    blen = blen + 1
+    if blen > 56:
+        while blen < 64:
+            block[blen] = 0
+            blen = blen + 1
+        state = _interp_sha256_compress(state, block, k)
+        blen = 0
+    while blen < 56:
+        block[blen] = 0
+        blen = blen + 1
+    val bit_len = total * 8
+    var shift: i64 = 56
+    var pos: i64 = 56
+    while shift >= 0:
+        block[pos] = (bit_len >> shift) & 255
+        pos = pos + 1
+        shift = shift - 8
+    state = _interp_sha256_compress(state, block, k)
+    val digits = "0123456789abcdef"
+    var result: [text] = [""; 64]
+    var wi = 0
+    var oi = 0
+    while wi < 8:
+        var nibble_shift = 28
+        while nibble_shift >= 0:
+            val nibble = (state[wi] >> nibble_shift) & 15
+            result[oi] = digits.substring(nibble, nibble + 1)
+            oi = oi + 1
+            nibble_shift = nibble_shift - 4
+        wi = wi + 1
+    result.join("")
+
+fn _interp_sha256_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_sha256_new":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_sha256_new takes no arguments", None)))
+        return Some(Ok(Value.Int(_interp_sha256_new_handle())))
+    if name == "rt_sha256_write":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_sha256_write takes three arguments", None)))
+        val handle = match args[0]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_sha256_write handle must be integer", None)))
+        val req_len = match args[2]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_sha256_write len must be integer", None)))
+        val idx = handle - 1
+        if idx < 0 or idx >= _interp_sha256_live.len() or not _interp_sha256_live[idx]:
+            return Some(Ok(Value.Nil))
+        if req_len <= 0:
+            return Some(Ok(Value.Nil))
+        val bytes = match args[1]:
+            case Value.String(s): text_to_utf8_bytes(s)
+            case Value.Array(_):
+                val u8_opt = _interp_abi_bytes(args[1])
+                if u8_opt.is_none():
+                    return Some(Err(BackendError.type_error("rt_sha256_write byte array must contain u8 integers", None)))
+                u8_opt.unwrap()
+            case _:
+                return Some(Err(BackendError.type_error("rt_sha256_write data must be text or [u8]", None)))
+        val limit = if req_len < bytes.len(): req_len else: bytes.len()
+        _interp_sha256_write_handle(handle, bytes, limit)
+        return Some(Ok(Value.Nil))
+    if name == "rt_sha256_finish":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_sha256_finish takes one argument", None)))
+        val handle = match args[0]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_sha256_finish handle must be integer", None)))
+        return Some(Ok(Value.String(_interp_sha256_finish_handle(handle))))
+    None
+
+# Keep no-follow and size admission in the compiled filesystem owner. Only
+# marshal the retained binary content into values for the interpreted caller.
+fn interpreter_bounded_binary_read_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 2:
+        return Err(BackendError.runtime_error("Bounded binary read takes (path, max_bytes)", None))
+    val path = match args[0]:
+        case Value.String(value): value
+        case _: return Err(BackendError.type_error("Bounded binary read path must be text", None))
+    val maximum = match args[1]:
+        case Value.Int(value): value
+        case _: return Err(BackendError.type_error("Bounded binary read limit must be an integer", None))
+    if maximum < 0:
+        return Err(BackendError.type_error("Bounded binary read limit cannot be negative", None))
+    match file_read_regular_no_follow_bounded_bytes(path, maximum):
+        case Ok(bytes):
+            var items: [Value] = []
+            for byte in bytes:
+                items.push(Value.Int(byte as i64))
+            val payload = backend_value_array_v1(items)
+            Ok(backend_value_option_v1(Some(payload)))
+        case Err(_): Ok(backend_value_option_v1(None))
+
+fn interpreter_staged_mode_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 3:
+        return Err(BackendError.runtime_error("Staged mode requires a root, relative path and mode", None))
+    val root = match args[0]:
+        case Value.String(value): value
+        case _: return Err(BackendError.type_error("Staged mode root must be text", None))
+    val relative = match args[1]:
+        case Value.String(value): value
+        case _: return Err(BackendError.type_error("Staged mode relative path must be text", None))
+    val mode = match args[2]:
+        case Value.Int(value): value
+        case _: return Err(BackendError.type_error("Staged mode must be an integer", None))
+    match file_apply_staged_mode_under_root(root, relative, mode):
+        case Ok(StagedFileMode.PosixVerified): Ok(Value.Int(1))
+        case Ok(StagedFileMode.WindowsNative): Ok(Value.Int(2))
+        case Err(_): Ok(Value.Int(0))
+
+# Interpreted rt_process_run_bounded_bytes(cmd, args, timeout_ms, max_bytes):
+# the AOT `_tuple` facade takes cmd split into (ptr, len); the interpreter has
+# no such split, so the four declared arguments run the compiled text capture
+# and the captured text is returned as the declared ([u8], [u8], i64) tuple.
+fn interpreter_process_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name != "rt_process_run_bounded_bytes": return None
+    if args.len() != 4:
+        return Some(Err(BackendError.runtime_error("rt_process_run_bounded_bytes takes (cmd, args, timeout_ms, max_output_bytes)", None)))
+    var cmd = ""
+    match args[0]:
+        case Value.String(v): cmd = v
+        case _: return Some(Err(BackendError.type_error("rt_process_run_bounded_bytes cmd must be text", None)))
+    var argv: [text] = []
+    match args[1]:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.String(v): argv.push(v)
+                    case _: return Some(Err(BackendError.type_error("rt_process_run_bounded_bytes args must be [text]", None)))
+        case _: return Some(Err(BackendError.type_error("rt_process_run_bounded_bytes args must be [text]", None)))
+    var timeout_ms: i64 = 0
+    var max_bytes: i64 = 0
+    match args[2]:
+        case Value.Int(v): timeout_ms = v
+        case _: return Some(Err(BackendError.type_error("rt_process_run_bounded_bytes timeout_ms must be integer", None)))
+    match args[3]:
+        case Value.Int(v): max_bytes = v
+        case _: return Some(Err(BackendError.type_error("rt_process_run_bounded_bytes max_output_bytes must be integer", None)))
+    val captured = process_run_bounded(cmd, argv, timeout_ms, max_bytes)
+    Some(Ok(Value.Tuple([interpreter_bytes_value(captured.0), interpreter_bytes_value(captured.1), Value.Int(captured.2)])))
+
+# Governor atomics have process lifetime in the compiled owner. Retain the same
+# native handles here, and never dereference an integer not issued by this
+# adapter. The interpreted source still owns its actual process-slot policy.
+var interp_governor_atomic_handles: [i64] = []
+
+fn interpreter_governor_integer(args: [Value], index: i64, name: text) -> Result<i64, BackendError>:
+    match args[index]:
+        case Value.Int(value): Ok(value)
+        case _: Err(BackendError.type_error("{name} argument {index} must be an integer", None))
+
+@representation_boundary(kind: "ffi", reason: "marshal only canonical process-governor CPU and issued atomic handles into their existing native implementations", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
+fn interpreter_process_governor_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "spl_thread_cpu_count":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_thread_cpu_count takes no arguments", None)))
+        val count: i64 = unsafe(capabilities: [ffi]):
+            spl_thread_cpu_count()
+        if count < 1:
+            return Some(Err(BackendError.runtime_error("native CPU-count provider returned no available CPUs", None)))
+        return Some(Ok(Value.Int(count)))
+
+    val expected = if name == "rt_atomic_int_new" or name == "rt_atomic_int_load": 1 else: if name == "rt_atomic_int_compare_exchange": 3 else: -1
+    if expected < 0:
+        return None
+    if args.len() != expected:
+        return Some(Err(BackendError.runtime_error("{name} requires {expected} integer argument(s)", None)))
+    val first = match interpreter_governor_integer(args, 0, name):
+        case Ok(value): value
+        case Err(error): return Some(Err(error))
+    if name == "rt_atomic_int_new":
+        val handle: i64 = unsafe(capabilities: [ffi]):
+            rt_atomic_int_new(first)
+        if handle <= 0:
+            return Some(Err(BackendError.runtime_error("native process-governor atomic allocation failed", None)))
+        interp_governor_atomic_handles.push(handle)
+        return Some(Ok(Value.Int(handle)))
+    if not interp_governor_atomic_handles.contains(first):
+        return Some(Err(BackendError.runtime_error("process-governor atomic handle was not issued by this interpreter", None)))
+    if name == "rt_atomic_int_load":
+        val value: i64 = unsafe(capabilities: [ffi]):
+            rt_atomic_int_load(first)
+        return Some(Ok(Value.Int(value)))
+    val current = match interpreter_governor_integer(args, 1, name):
+        case Ok(value): value
+        case Err(error): return Some(Err(error))
+    val replacement = match interpreter_governor_integer(args, 2, name):
+        case Ok(value): value
+        case Err(error): return Some(Err(error))
+    val exchanged: bool = unsafe(capabilities: [ffi]):
+        rt_atomic_int_compare_exchange(first, current, replacement)
+    Some(Ok(Value.Bool(exchanged)))
+
+@representation_boundary(kind: "ffi", reason: "Validated scalar-buffer payload-root ABI handoff to retained file owner", reviewers: ["ormastes", "opus-review"], capabilities: [ffi, raw_ptr])
+fn interpreter_payload_root_open_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 4: return Ok(Value.Int(-1))
+    var values: [i64] = []
+    for arg in args:
+        match arg:
+            case Value.Int(value): values.push(value)
+            case _: return Ok(Value.Int(-1))
+    if values[1] < 1 or values[1] > 32760 or values[3] < 1 or values[3] > 32760:
+        return Ok(Value.Int(-1))
+    val handle = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_file_open_under_root_read_v1(values[0], values[1], values[2], values[3])
+    Ok(Value.Int(handle))
+
+extern fn rt_file_exists(path: text) -> bool
+@unsafe(reason: "raw file-read ABI; contract: nil means the read failed", capabilities: [ffi])
+extern fn rt_file_read_text(path: text) -> text?
+@unsafe(reason: "raw file-read ABI; contract: nil means the read failed", capabilities: [ffi])
+extern fn rt_file_read_bytes(path: text) -> [u8]?
+extern fn rt_file_write_text(path: text, content: text) -> bool
+@unsafe(reason: "positioned UTF-8 write ABI; returns byte count or -1", capabilities: [ffi])
+extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
+@unsafe(reason: "raw env-read ABI; contract: nil means the variable is unset", capabilities: [ffi])
+extern fn rt_env_get(name: text) -> text?
+extern fn rt_env_set(name: text, value: text) -> bool
+
+fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Bind direct `extern fn rt_file_*` / `rt_env_get` declarations for the HIR interpreter."""
+    if not name.starts_with("rt_file_") and not name.starts_with("rt_env_"):
+        return None
+    if name == "rt_file_exists":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_exists takes one argument", None)))
+        match args[0]:
+            case Value.String(path): return Some(Ok(Value.Bool(rt_file_exists(path))))
+            case _: return Some(Err(BackendError.type_error("rt_file_exists requires string path", None)))
+    if name == "rt_file_read_text":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_read_text takes one argument", None)))
+        match args[0]:
+            case Value.String(path):
+                val read_opt = unsafe(capabilities: [ffi]):
+                    rt_file_read_text(path)
+                if read_opt.is_none():
+                    return Some(Ok(backend_value_option_v1(None)))
+                return Some(Ok(backend_value_option_v1(Some(Value.String(read_opt.unwrap())))))
+            case _: return Some(Err(BackendError.type_error("rt_file_read_text requires string path", None)))
+    if name == "rt_file_read_bytes":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_read_bytes takes one argument", None)))
+        match args[0]:
+            case Value.String(path):
+                val read_opt = unsafe(capabilities: [ffi]):
+                    rt_file_read_bytes(path)
+                if read_opt.is_none():
+                    return Some(Ok(backend_value_option_v1(None)))
+                var out: [Value] = []
+                for b in read_opt.unwrap():
+                    out.push(Value.Int(b as i64))
+                return Some(Ok(backend_value_option_v1(Some(backend_value_array_v1(out)))))
+            case _: return Some(Err(BackendError.type_error("rt_file_read_bytes requires string path", None)))
+    if name == "rt_file_write_text":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_file_write_text takes two arguments", None)))
+        match args[0]:
+            case Value.String(path):
+                match args[1]:
+                    case Value.String(content): return Some(Ok(Value.Bool(rt_file_write_text(path, content))))
+                    case _: return Some(Err(BackendError.type_error("rt_file_write_text requires string content", None)))
+            case _: return Some(Err(BackendError.type_error("rt_file_write_text requires string path", None)))
+    if name == "rt_env_get":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_env_get takes one argument", None)))
+        match args[0]:
+            case Value.String(key):
+                val env_opt = unsafe(capabilities: [ffi]):
+                    rt_env_get(key)
+                if env_opt.is_none():
+                    return Some(Ok(backend_value_option_v1(None)))
+                return Some(Ok(backend_value_option_v1(Some(Value.String(env_opt.unwrap())))))
+            case _: return Some(Err(BackendError.type_error("rt_env_get requires string key", None)))
+    if name == "rt_env_set":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_env_set takes two arguments", None)))
+        match args[0]:
+            case Value.String(key):
+                match args[1]:
+                    case Value.String(value): return Some(Ok(Value.Bool(rt_env_set(key, value))))
+                    case _: return Some(Err(BackendError.type_error("rt_env_set requires string value", None)))
+            case _: return Some(Err(BackendError.type_error("rt_env_set requires string key", None)))
+    None
+
+# io_runtime externs (file/dir/env/time/process) had no arm, so each ran its
+# empty body and read as nil; the failure surfaced one call later as a type
+# error (unbound extern census, p4_interpreter_orchestrator_rows bug doc).
+# Each arm passes through to the compiled std raw facade for the same runtime
+# symbol: no path rewriting, no new runtime code. Not bound here: rt_exit
+# (would end the interpreter host) and rt_file_is_char_device.
+# Async/session process externs route through their direct pass-through helpers.
+var _io_rt_arity_map: Dict<text, i64> = {}
+var _io_rt_arity_ready: i64 = 0
+
+fn _io_rt_arity(name: text) -> i64:
+    if _io_rt_arity_ready == 0:
+        _io_rt_arity_map["rt_time_now_monotonic_ms"] = 0
+        _io_rt_arity_map["rt_env_cwd"] = 0
+        _io_rt_arity_map["rt_process_tree_support"] = 0
+        _io_rt_arity_map["rt_file_size"] = 1
+        _io_rt_arity_map["rt_file_delete"] = 1
+        _io_rt_arity_map["rt_file_hash_sha256"] = 1
+        _io_rt_arity_map["rt_file_unlock"] = 1
+        _io_rt_arity_map["rt_dir_exists"] = 1
+        _io_rt_arity_map["rt_dir_list"] = 1
+        _io_rt_arity_map["rt_dir_create_all"] = 1
+        _io_rt_arity_map["rt_dir_remove_all"] = 1
+        _io_rt_arity_map["rt_thread_sleep"] = 1
+        _io_rt_arity_map["rt_hash_text"] = 1
+        _io_rt_arity_map["rt_shell_exec"] = 1
+        _io_rt_arity_map["rt_process_is_running"] = 1
+        _io_rt_arity_map["rt_process_kill"] = 1
+        _io_rt_arity_map["rt_process_session_is_running"] = 1
+        _io_rt_arity_map["rt_process_kill_tree"] = 1
+        _io_rt_arity_map["rt_process_stdout_state"] = 1
+        _io_rt_arity_map["rt_process_stderr_state_v1"] = 1
+        _io_rt_arity_map["rt_process_read_stderr"] = 1
+        _io_rt_arity_map["rt_process_close_stdin_v1"] = 1
+        _io_rt_arity_map["rt_process_close_piped"] = 1
+        _io_rt_arity_map["rt_path_absolute"] = 1
+        _io_rt_arity_map["rt_path_basename"] = 1
+        _io_rt_arity_map["rt_path_parent"] = 1
+        _io_rt_arity_map["rt_path_filename"] = 1
+        _io_rt_arity_map["rt_path_extension"] = 1
+        _io_rt_arity_map["rt_path_normalize"] = 1
+        _io_rt_arity_map["rt_file_copy"] = 2
+        _io_rt_arity_map["rt_file_move"] = 2
+        _io_rt_arity_map["rt_file_rename"] = 2
+        _io_rt_arity_map["rt_file_create_excl"] = 2
+        _io_rt_arity_map["rt_file_lock"] = 2
+        _io_rt_arity_map["rt_file_write_bytes"] = 2
+        _io_rt_arity_map["rt_path_join"] = 2
+        _io_rt_arity_map["rt_dir_create"] = 2
+        _io_rt_arity_map["rt_dir_remove"] = 2
+        _io_rt_arity_map["rt_env_get_i64"] = 2
+        _io_rt_arity_map["rt_process_wait"] = 2
+        _io_rt_arity_map["rt_process_session_wait"] = 2
+        _io_rt_arity_map["rt_process_read_stdout_bytes_v1"] = 2
+        _io_rt_arity_map["rt_process_read_stderr_bytes_v1"] = 2
+        _io_rt_arity_map["rt_process_write_stdin_bytes_some_v1"] = 4
+        _io_rt_arity_map["rt_mmap_raw"] = 6
+        _io_rt_arity_map["rt_munmap_raw"] = 2
+        _io_rt_arity_map["rt_bytes_from_raw"] = 2
+        _io_rt_arity_map["rt_ptr_write_u8"] = 3
+        _io_rt_arity_map["rt_ptr_write_i32"] = 3
+        _io_rt_arity_map["rt_ptr_write_i64"] = 3
+        _io_rt_arity_ready = 1
+    # rc.75/rc.76 Stage-2/3 bootstrap compat (native_option_method_ignores_dict_get_presence_bit_2026-12-04):
+    # avoid `Dict<text, i64>.get(...)` + `.is_some()`/`.unwrap()` under pre-2026-12-04 producers.
+    if _io_rt_arity_map.contains_key(name):
+        return _io_rt_arity_map[name]
+    # A bare trailing `-1` here folds into the line above
+    # (parser_bare_trailing_neg_literal_folds_prev_line_2026-07-27).
+    return -1
+
+fn _io_rt_text(name: text, args: [Value], i: i64) -> Result<text, BackendError>:
+    match args[i]:
+        case Value.String(s): Ok(s)
+        case _: Err(BackendError.type_error(name + " argument " + (i + 1).to_text() + " must be text", None))
+
+fn _interp_process_text_array(name: text, args: [Value], i: i64, label: text) -> Result<[text], BackendError>:
+    match args[i]:
+        case Value.Array(items):
+            var out: [text] = []
+            for item in items:
+                match item:
+                    case Value.String(v): out.push(v)
+                    case _: return Err(BackendError.type_error(name + " " + label + " must be [text]", None))
+            Ok(out)
+        case _:
+            Err(BackendError.type_error(name + " " + label + " must be [text]", None))
+
+fn _interpreter_process_spawn_abi(name: text, args: [Value]) -> Result<Value, BackendError>:
+    if name == "rt_process_run":
+        if args.len() != 2:
+            return Err(BackendError.runtime_error("rt_process_run takes (cmd, args)", None))
+        val cmd = _io_rt_text(name, args, 0)?
+        val argv = _interp_process_text_array(name, args, 1, "args")?
+        val (stdout, stderr, code) = _process_run_raw(cmd, argv)
+        return Ok(Value.Tuple([Value.String(stdout), Value.String(stderr), Value.Int(code)]))
+    if name == "rt_process_run_bounded":
+        if args.len() != 4:
+            return Err(BackendError.runtime_error("rt_process_run_bounded takes (cmd, args, timeout_ms, max_output_bytes)", None))
+        val bounded_cmd = _io_rt_text(name, args, 0)?
+        val bounded_argv = _interp_process_text_array(name, args, 1, "args")?
+        val timeout_ms = _io_rt_int(name, args, 2)?
+        val max_bytes = _io_rt_int(name, args, 3)?
+        val (bounded_out, bounded_err, bounded_code) = _process_run_bounded_raw(bounded_cmd, bounded_argv, timeout_ms, max_bytes)
+        return Ok(Value.Tuple([Value.String(bounded_out), Value.String(bounded_err), Value.Int(bounded_code)]))
+    if name == "rt_process_run_timeout":
+        if args.len() != 3:
+            return Err(BackendError.runtime_error("rt_process_run_timeout takes (cmd, args, timeout_ms)", None))
+        val prt_cmd = _io_rt_text(name, args, 0)?
+        val prt_argv = _interp_process_text_array(name, args, 1, "args")?
+        val prt_timeout = _io_rt_int(name, args, 2)?
+        val (prt_out, prt_err, prt_code) = _process_run_timeout_raw(prt_cmd, prt_argv, prt_timeout)
+        return Ok(Value.Tuple([Value.String(prt_out), Value.String(prt_err), Value.Int(prt_code.to_i64())]))
+    if name == "rt_process_spawn_piped_split_v1":
+        if args.len() != 3:
+            return Err(BackendError.runtime_error("rt_process_spawn_piped_split_v1 takes (cmd, cmd_len, args)", None))
+        val split_cmd = _io_rt_text(name, args, 0)?
+        val split_cmd_len = _io_rt_int(name, args, 1)?
+        val split_argv = _interp_process_text_array(name, args, 2, "args")?
+        return Ok(Value.Int(_process_spawn_piped_split_direct_raw(split_cmd, split_cmd_len, split_argv)))
+    if name == "rt_process_spawn_async_value" or name == "rt_process_spawn_session_value":
+        if args.len() != 2:
+            return Err(BackendError.runtime_error(name + " takes (cmd, args)", None))
+        val cmd = _io_rt_text(name, args, 0)?
+        val argv = _interp_process_text_array(name, args, 1, "args")?
+        val pid = if name == "rt_process_spawn_session_value":
+            _process_spawn_session_direct_raw(cmd, argv)
+        else:
+            _process_spawn_async_direct_raw(cmd, argv)
+        return Ok(Value.Int(pid))
+    if args.len() != 4:
+        return Err(BackendError.runtime_error("rt_process_spawn_async_env_v1 takes (cmd, args, environment, mode)", None))
+    val cmd = _io_rt_text(name, args, 0)?
+    val argv = _interp_process_text_array(name, args, 1, "args")?
+    val env_list = _interp_process_text_array(name, args, 2, "environment")?
+    val mode = _io_rt_int(name, args, 3)?
+    Ok(Value.Int(_process_spawn_async_env_direct_raw(cmd, argv, env_list, mode)))
+
+fn _io_rt_int(name: text, args: [Value], i: i64) -> Result<i64, BackendError>:
+    match args[i]:
+        case Value.Int(n): Ok(n)
+        case _: Err(BackendError.type_error(name + " argument " + (i + 1).to_text() + " must be integer", None))
+
+fn _io_rt_bool(name: text, args: [Value], i: i64) -> Result<bool, BackendError>:
+    match args[i]:
+        case Value.Bool(b): Ok(b)
+        case _: Err(BackendError.type_error(name + " argument " + (i + 1).to_text() + " must be bool", None))
+
+fn _io_rt_opt_text(v: text?) -> Value:
+    if v.is_none(): return backend_value_option_v1(None)
+    backend_value_option_v1(Some(Value.String(v.unwrap())))
+
+fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
+    if name == "rt_mmap_raw":
+        val addr = _io_rt_int(name, args, 0)?
+        val size = _io_rt_int(name, args, 1)?
+        val prot = _io_rt_int(name, args, 2)?
+        val flags = _io_rt_int(name, args, 3)?
+        val fd = _io_rt_int(name, args, 4)?
+        val offset = _io_rt_int(name, args, 5)?
+        return Ok(Value.Int(interp_map_rw(addr, size, prot, flags, fd, offset)))
+    if name == "rt_munmap_raw":
+        return Ok(Value.Int(interp_unmap_rw(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)))
+    if name == "rt_bytes_from_raw":
+        val bytes = interp_mapped_read(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)
+        if bytes.is_none():
+            return Err(BackendError.runtime_error(name + " outside live interpreter mapping", None))
+        return Ok(_interp_abi_u8_array_value(bytes.unwrap()))
+    if name == "rt_ptr_write_u8" or name == "rt_ptr_write_i32" or name == "rt_ptr_write_i64":
+        val addr = _io_rt_int(name, args, 0)?
+        val offset = _io_rt_int(name, args, 1)?
+        val value = _io_rt_int(name, args, 2)?
+        var width = 1
+        if name == "rt_ptr_write_i32": width = 4
+        if name == "rt_ptr_write_i64": width = 8
+        if not interp_mapped_write(addr, offset, value, width):
+            return Err(BackendError.runtime_error(name + " outside live interpreter mapping", None))
+        return Ok(Value.Unit)
+    if name == "rt_time_now_monotonic_ms": return Ok(Value.Int(io_time_now_monotonic_ms()))
+    if name == "rt_env_cwd": return Ok(_io_rt_opt_text(env_cwd_nullable_raw()))
+    if name == "rt_thread_sleep":
+        io_thread_sleep(_io_rt_int(name, args, 0)?)
+        return Ok(Value.Nil)
+    if name == "rt_process_tree_support": return Ok(Value.Int(_process_tree_support_raw()))
+    if name == "rt_process_is_running": return Ok(Value.Bool(_process_is_running_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_kill": return Ok(Value.Bool(_process_kill_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_session_is_running": return Ok(Value.Int(_process_session_is_running_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_kill_tree": return Ok(Value.Int(_process_kill_tree_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_wait": return Ok(Value.Int(_process_wait_raw(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)))
+    if name == "rt_process_session_wait": return Ok(Value.Int(_process_session_wait_raw(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)))
+    if name == "rt_process_stdout_state": return Ok(Value.Int(_process_stdout_state_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_stderr_state_v1": return Ok(Value.Int(_process_stderr_state_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_read_stderr": return Ok(Value.String(_process_read_stderr_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_close_stdin_v1": return Ok(Value.Int(_process_close_stdin_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_close_piped": return Ok(Value.Bool(_process_close_piped_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_read_stdout_bytes_v1":
+        val out_bytes = _process_read_stdout_bytes_raw(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)
+        return Ok(_interp_abi_u8_array_value(out_bytes))
+    if name == "rt_process_read_stderr_bytes_v1":
+        val err_bytes = _process_read_stderr_bytes_raw(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)
+        return Ok(_interp_abi_u8_array_value(err_bytes))
+    if name == "rt_process_write_stdin_bytes_some_v1":
+        val pid_in = _io_rt_int(name, args, 0)?
+        val bytes_in = _interp_abi_bytes(args[1]) ?? return Err(BackendError.type_error(name + " argument 2 must be [u8]", None))
+        val offset_in = _io_rt_int(name, args, 2)?
+        val max_in = _io_rt_int(name, args, 3)?
+        return Ok(Value.Int(_process_write_stdin_bytes_some_raw(pid_in, bytes_in, offset_in, max_in)))
+    if name == "rt_file_unlock":
+        val unlocked = unsafe(capabilities: [ffi]): sffi_io_file_unlock(_io_rt_int(name, args, 0)?)
+        return Ok(Value.Bool(unlocked))
+    val a = _io_rt_text(name, args, 0)?
+    if name == "rt_file_size": return Ok(Value.Int(sffi_io_file_size(a)))
+    if name == "rt_file_delete": return Ok(Value.Bool(sffi_io_file_delete(a)))
+    if name == "rt_file_hash_sha256": return Ok(_io_rt_opt_text(sffi_io_file_hash_sha256(a)))
+    if name == "rt_dir_exists": return Ok(Value.Bool(sffi_io_dir_exists(a)))
+    if name == "rt_dir_create_all": return Ok(Value.Bool(sffi_io_dir_create_all(a)))
+    if name == "rt_dir_remove_all": return Ok(Value.Bool(sffi_io_dir_remove_all(a)))
+    if name == "rt_hash_text": return Ok(Value.Int(io_hash_text(a)))
+    if name == "rt_shell_exec": return Ok(Value.String(io_shell_exec(a)))
+    if name == "rt_path_absolute":
+        val abs_res = unsafe(capabilities: [ffi]): sffi_io_path_absolute_nullable(a)
+        return Ok(_io_rt_opt_text(abs_res))
+    if name == "rt_path_basename":
+        val base = unsafe(capabilities: [ffi]): sffi_io_path_basename(a)
+        return Ok(Value.String(base))
+    if name == "rt_path_parent":
+        val parent = unsafe(capabilities: [ffi]): sffi_io_path_parent(a)
+        return Ok(Value.String(parent))
+    if name == "rt_path_filename":
+        val fname = unsafe(capabilities: [ffi]): sffi_io_path_filename(a)
+        return Ok(Value.String(fname))
+    if name == "rt_path_extension":
+        val ext = unsafe(capabilities: [ffi]): sffi_io_path_extension(a)
+        return Ok(Value.String(ext))
+    if name == "rt_path_normalize":
+        val norm = unsafe(capabilities: [ffi]): sffi_io_path_normalize(a)
+        return Ok(Value.String(norm))
+    if name == "rt_dir_list":
+        val listed = sffi_io_dir_list_nullable(a)
+        if listed.is_none(): return Ok(backend_value_option_v1(None))
+        var items: [Value] = []
+        for entry in listed.unwrap(): items.push(Value.String(entry))
+        return Ok(backend_value_option_v1(Some(backend_value_array_v1(items))))
+    if name == "rt_dir_create": return Ok(Value.Bool(sffi_io_dir_create(a, _io_rt_bool(name, args, 1)?)))
+    if name == "rt_dir_remove": return Ok(Value.Bool(sffi_io_dir_remove(a, _io_rt_bool(name, args, 1)?)))
+    if name == "rt_env_get_i64": return Ok(Value.Int(sffi_env_get_i64(a, _io_rt_int(name, args, 1)?)))
+    if name == "rt_file_lock":
+        val locked = unsafe(capabilities: [ffi]): sffi_io_file_lock(a, _io_rt_int(name, args, 1)?)
+        return Ok(Value.Int(locked))
+    if name == "rt_file_write_bytes":
+        val bytes = _interp_abi_bytes(args[1]) ?? return Err(BackendError.type_error(name + " argument 2 must be [u8]", None))
+        return Ok(Value.Bool(file_write_bytes_tagged_native(a, bytes)))
+    val b = _io_rt_text(name, args, 1)?
+    if name == "rt_path_join":
+        val joined = unsafe(capabilities: [ffi]): sffi_io_path_join_raw(a, b)
+        return Ok(Value.String(joined))
+    if name == "rt_file_copy": return Ok(Value.Bool(sffi_io_file_copy(a, b)))
+    if name == "rt_file_move": return Ok(Value.Bool(sffi_io_file_move(a, b)))
+    if name == "rt_file_create_excl": return Ok(Value.Bool(file_create_excl_raw(a, b)))
+    Ok(Value.Bool(io_rename_path(a, b)))
+
+fn interpreter_cuda_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Mirror runtime_dynload.c unavailable CUDA sentinels when no CUDA provider is loaded."""
+    if not name.starts_with("rt_cuda_"):
+        return None
+    if name == "rt_cuda_available" or name == "rt_cuda_device_count":
+        return Some(Ok(Value.Int(0)))
+    if name == "rt_cuda_init":
+        return Some(Ok(Value.Int(3)))
+    if name == "rt_cuda_event_elapsed_ms":
+        return Some(Ok(Value.Float(-3.0)))
+    if name == "rt_cuda_get_error_string" or name == "rt_cuda_device_name":
+        return Some(Ok(Value.String("")))
+    Some(Ok(Value.Int(-3)))
+
+@unsafe(reason: "lazy Vulkan provider DSO admission for HIR interpreter", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "lazy Vulkan provider symbol lookup", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "untyped scalar Vulkan provider call", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+@unsafe(reason: "lazy Vulkan/WFFI library close for HIR interpreter", capabilities: [ffi])
+extern fn spl_dlclose(handle: i64) -> i64
+
+# Dynamic Vulkan provider loader for the pure-Simple HIR interpreter.
+# Routing rt_vulkan_* through spl_dlopen/spl_dlsym/spl_wffi_call_i64 against
+# libsimple_vulkan_runtime_provider_v1 avoids static undefined-symbol link
+# errors in native-build targets whose runtime lacks --features vulkan while
+# executing real hardware Vulkan whenever the provider DSO is available.
+var _vk_interp_provider_checked: bool = false
+var _vk_interp_provider_handle: i64 = 0
+var _vk_interp_sym_cache: Dict<text, i64> = {}
+
+@unsafe(reason: "lazy Vulkan provider DSO admission", capabilities: [ffi])
+fn _vk_interp_provider() -> i64:
+    if _vk_interp_provider_checked:
+        return _vk_interp_provider_handle
+    _vk_interp_provider_checked = true
+    val env_path = env_get_unchecked("SIMPLE_VULKAN_PROVIDER_PATH") ?? ""
+    var candidates: [text] = []
+    if env_path != "":
+        candidates.push(env_path)
+    candidates.push("build/providers/libsimple_vulkan_runtime_provider_v1.so")
+    candidates.push("libsimple_vulkan_runtime_provider_v1.so")
+    candidates.push("/usr/local/lib/libsimple_vulkan_runtime_provider_v1.so")
+    for path in candidates:
+        val h = unsafe(capabilities: [ffi]): spl_dlopen(path)
+        if h > 0:
+            _vk_interp_provider_handle = h
+            return h
+    0
+
+@unsafe(reason: "resolve cached symbol from Vulkan runtime provider DSO", capabilities: [ffi, raw_ptr])
+fn _vk_interp_sym(name: text) -> i64:
+    # rc.75/rc.76 Stage-2/3 bootstrap compat (native_option_method_ignores_dict_get_presence_bit_2026-12-04):
+    # avoid `Dict<text, i64>.get(...)` + `.is_some()`/`.unwrap()` under pre-2026-12-04 producers.
+    if _vk_interp_sym_cache.contains_key(name):
+        return _vk_interp_sym_cache[name]
+    val handle = _vk_interp_provider()
+    if handle <= 0:
+        _vk_interp_sym_cache[name] = 0
+        return 0
+    val fp = unsafe(capabilities: [ffi, raw_ptr]): spl_dlsym(handle, name)
+    val resolved = if fp > 0: fp else: 0
+    _vk_interp_sym_cache[name] = resolved
+    resolved
+
+@unsafe(reason: "invoke scalar Vulkan provider entry point via WFFI", capabilities: [ffi, raw_ptr])
+fn _vk_interp_call(sym_name: text, args: [i64], unavailable: i64) -> i64:
+    val fp = _vk_interp_sym(sym_name)
+    if fp <= 0:
+        return unavailable
+    unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, args, args.len())
+
+@unsafe(reason: "read borrowed C string returned by Vulkan runtime provider", capabilities: [ffi, raw_ptr])
+fn _vk_interp_read_cstr(ptr: i64, max_len: i64) -> text:
+    if ptr <= 0 or max_len <= 0:
+        return ""
+    var bytes: [u8] = []
+    var i: i64 = 0
+    while i < max_len:
+        val b = rt_ptr_read_u8(ptr, i)
+        if b <= 0:
+            break
+        bytes.push(b as u8)
+        i = i + 1
+    if bytes.len() == 0:
+        return ""
+    match bytes_to_text_checked(bytes):
+        case Ok(s): s
+        case Err(_): ""
+
+fn _vk_abi_int_or_bool(name: text, args: [Value], count: i64) -> Result<[i64], BackendError>:
+    if args.len() != count:
+        return Err(BackendError.runtime_error("{name} takes {count} argument(s)", None))
+    var out: [i64] = []
+    for arg in args:
+        match arg:
+            case Value.Int(v): out.push(v)
+            case Value.Bool(b): out.push(if b: 1 else: 0)
+            case _: return Err(BackendError.type_error("{name} arguments must be integer or bool", None))
+    Ok(out)
+
+fn _vk_abi_u32s(v: Value) -> [u32]?:
+    var words: [u32] = []
+    match v:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(n):
+                        if n < 0 or n > 4294967295:
+                            return None
+                        words.push(n as u32)
+                    case _: return None
+        case _: return None
+    Some(words)
+
+fn _vk_abi_i64s(v: Value) -> [i64]?:
+    var ints: [i64] = []
+    match v:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(n): ints.push(n)
+                    case _: return None
+        case _: return None
+    Some(ints)
+
+@unsafe(reason: "allocate transient native byte buffer for Vulkan raw SFFI handoff", capabilities: [ffi, raw_ptr])
+fn _vk_abi_write_bytes_raw(bytes: [u8]) -> i64:
+    val n = bytes.len()
+    if n <= 0:
+        return 0
+    val addr = raw_alloc(n)
+    if addr <= 0:
+        return 0
+    var i: i64 = 0
+    while i < n:
+        rt_ptr_write_u8(addr, i, bytes[i] as i64)
+        i = i + 1
+    addr
+
+@unsafe(reason: "allocate transient NUL-terminated C string for Vulkan raw SFFI handoff", capabilities: [ffi, raw_ptr])
+fn _vk_abi_write_cstr_raw(s: text) -> (i64, i64):
+    val bytes = s.bytes()
+    val alloc_size = bytes.len() + 1
+    val addr = raw_alloc(alloc_size)
+    if addr <= 0:
+        return (0, 0)
+    var i: i64 = 0
+    while i < bytes.len():
+        rt_ptr_write_u8(addr, i, bytes[i] as i64)
+        i = i + 1
+    rt_ptr_write_u8(addr, bytes.len(), 0)
+    (addr, alloc_size)
+
+# Scalar rt_vulkan_* table: returns (arity, is_bool_return, unavailable_sentinel, symbol_override)
+# Returns arity < 0 when `name` is not a scalar fixed-arity rt_vulkan_* function.
+fn _vk_abi_scalar_entry(name: text) -> (i64, bool, i64, text):
+    # 0-arg bool
+    if (name == "rt_vulkan_is_available" or name == "rt_vulkan_init" or name == "rt_vulkan_shutdown" or
+            name == "rt_vulkan_wait_idle" or name == "rt_vulkan_dependency_quarantine_lock" or
+            name == "rt_vulkan_dependency_quarantine_unlock"):
+        return (0, true, 0, name)
+    # 0-arg i64
+    if name == "rt_vulkan_get_device" or name == "rt_vulkan_selected_device_index":
+        return (0, false, -1, name)
+    if (name == "rt_vulkan_device_count" or name == "rt_vulkan_selected_device_driver_identity_hash" or
+            name == "rt_vulkan_begin_compute" or name == "rt_vulkan_begin_graphics" or
+            name == "rt_vulkan_fence_submission_supported" or name == "rt_vulkan_accepted_compute_submit_count" or
+            name == "rt_vulkan_device_uuid_identity" or name == "rt_vulkan_supports_external_interop" or
+            name == "rt_vulkan_create_external_semaphore" or name == "rt_vulkan_async_session_supported" or
+            name == "rt_vulkan_provider_is_available" or name == "rt_vulkan_provider_device_count"):
+        return (0, false, 0, name)
+    # 1-arg bool
+    if (name == "rt_vulkan_select_device" or name == "rt_vulkan_free_buffer" or
+            name == "rt_vulkan_destroy_shader" or name == "rt_vulkan_destroy_pipeline" or
+            name == "rt_vulkan_destroy_descriptor_set" or name == "rt_vulkan_cmd_compute_barrier" or
+            name == "rt_vulkan_end_compute" or name == "rt_vulkan_discard_command" or
+            name == "rt_vulkan_submit_and_wait" or name == "rt_vulkan_destroy_fence" or
+            name == "rt_vulkan_destroy_semaphore" or name == "rt_vulkan_end_graphics" or
+            name == "rt_vulkan_discard_graphics_command" or name == "rt_vulkan_destroy_render_pass" or
+            name == "rt_vulkan_destroy_graphics_pipeline" or name == "rt_vulkan_destroy_image" or
+            name == "rt_vulkan_destroy_sampler" or name == "rt_vulkan_destroy_framebuffer" or
+            name == "rt_vulkan_destroy_swapchain" or name == "rt_vulkan_end_render_pass_gfx"):
+        return (1, true, 0, name)
+    # 1-arg i64
+    if (name == "rt_vulkan_async_session_acquire" or name == "rt_vulkan_async_session_cancel" or
+            name == "rt_vulkan_async_session_in_flight" or name == "rt_vulkan_async_session_published_sequence" or
+            name == "rt_vulkan_async_session_recover" or name == "rt_vulkan_async_session_abandon_device" or
+            name == "rt_vulkan_async_session_snapshot" or name == "rt_vulkan_export_buffer_fd" or
+            name == "rt_vulkan_export_semaphore_fd"):
+        return (1, false, -1, name)
+    if (name == "rt_vulkan_device_memory" or name == "rt_vulkan_selected_device_core_api_versions_v1" or
+            name == "rt_vulkan_selected_device_compute_queue_v1" or name == "rt_vulkan_selected_device_fp32_controls_v1" or
+            name == "rt_vulkan_create_descriptor_set" or name == "rt_vulkan_submit_and_wait_fence" or
+            name == "rt_vulkan_submit_no_wait" or name == "rt_vulkan_submit_graphics_and_wait_fence" or
+            name == "rt_vulkan_create_sampler" or name == "rt_vulkan_create_font_sampler" or
+            name == "rt_vulkan_last_present_copy_bytes" or name == "rt_vulkan_last_present_copy_rects" or
+            name == "rt_vulkan_async_session_create" or name == "rt_vulkan_async_session_close" or
+            name == "rt_vulkan_async_session_capacity"):
+        return (1, false, 0, name)
+    # 2-arg bool
+    if (name == "rt_vulkan_bind_pipeline" or name == "rt_vulkan_bind_descriptors" or
+            name == "rt_vulkan_wait_fence" or name == "rt_vulkan_bind_graphics_pipeline" or
+            name == "rt_vulkan_bind_vertex_buffer" or name == "rt_vulkan_bind_index_buffer" or
+            name == "rt_vulkan_draw" or name == "rt_vulkan_draw_indexed"):
+        return (2, true, 0, name)
+    # 2-arg i64
+    if (name == "rt_vulkan_async_session_command" or name == "rt_vulkan_async_session_submit" or
+            name == "rt_vulkan_async_session_poll" or name == "rt_vulkan_async_session_retire"):
+        return (2, false, -1, name)
+    if (name == "rt_vulkan_alloc_buffer" or name == "rt_vulkan_alloc_external_buffer" or
+            name == "rt_vulkan_compile_spirv_raw" or name == "rt_vulkan_selected_device_compute_limits_v1" or
+            name == "rt_vulkan_selected_device_resource_bounds_v1" or name == "rt_vulkan_async_session_static_origin_v1" or
+            name == "rt_vulkan_async_session_create_with_wait" or name == "rt_vulkan_async_session_receipt"):
+        return (2, false, 0, name)
+    # 3-arg bool / i64
+    if name == "rt_vulkan_bind_buffer" or name == "rt_vulkan_copy_buffer":
+        return (3, true, 0, name)
+    if name == "rt_vulkan_readback_u32_array_checksum":
+        return (3, false, -1, "rt_vulkan_readback_u32_checksum_only")
+    if name == "rt_vulkan_async_session_snapshot_word":
+        return (3, false, -1, name)
+    if (name == "rt_vulkan_submit_with_semaphores" or name == "rt_vulkan_init_headless_present" or
+            name == "rt_vulkan_init_window_present" or name == "rt_vulkan_create_offscreen_render_pass"):
+        return (3, false, 0, name)
+    # 4-arg bool / i64
+    if (name == "rt_vulkan_dispatch" or name == "rt_vulkan_dispatch_nobarrier" or
+            name == "rt_vulkan_bind_font_texture"):
+        return (4, true, 0, name)
+    if (name == "rt_vulkan_copy_to_buffer_raw" or name == "rt_vulkan_copy_from_buffer_raw" or
+            name == "rt_vulkan_push_constants_raw" or name == "rt_vulkan_create_compute_pipeline_raw" or
+            name == "rt_vulkan_create_font_graphics_pipeline" or name == "rt_vulkan_create_font_world_graphics_pipeline"):
+        return (4, false, 0, name)
+    # 5-arg bool / i64
+    if name == "rt_vulkan_set_scissor":
+        return (5, true, 0, name)
+    if (name == "rt_vulkan_copy_from_buffer_regions_raw" or name == "rt_vulkan_present_buffer" or
+            name == "rt_vulkan_create_render_pass" or name == "rt_vulkan_create_image"):
+        return (5, false, 0, name)
+    # 6-arg i64
+    if (name == "rt_vulkan_init_external_window_present" or name == "rt_vulkan_create_framebuffer" or
+            name == "rt_vulkan_create_swapchain"):
+        return (6, false, 0, name)
+    # 7-arg i64
+    if name == "rt_vulkan_copy_from_buffer_strided_raw" or name == "rt_vulkan_present_buffer_regions_raw":
+        return (7, false, 0, name)
+    (-1, false, 0, "")
+
+@unsafe(reason: "text, float, and array Vulkan SFFI marshaling for pure-Simple HIR interpreter", capabilities: [ffi, raw_ptr])
+fn _vk_abi_dispatch_special(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_vulkan_api_version":
+        val v = match _vk_abi_int_or_bool(name, args, 1):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val packed = _vk_interp_call("rt_vulkan_device_api_version_raw", [v[0]], 0)
+        if packed <= 0:
+            return Some(Ok(Value.Tuple([Value.Int(0), Value.Int(0), Value.Int(0)])))
+        val major = (packed >> 22) & 0x7f
+        val minor = (packed >> 12) & 0x3ff
+        val patch = packed & 0xfff
+        return Some(Ok(Value.Tuple([Value.Int(major), Value.Int(minor), Value.Int(patch)])))
+    if (name == "rt_vulkan_selected_device_type" or name == "rt_vulkan_selected_device_driver_identity" or
+            name == "rt_vulkan_selected_device_name" or name == "rt_vulkan_get_last_error"):
+        if args.len() != 0: return Some(Err(BackendError.runtime_error("{name} takes no arguments", None)))
+        val ptr = _vk_interp_call(name, [], 0)
+        val txt = _vk_interp_read_cstr(ptr, 512)
+        if name == "rt_vulkan_get_last_error" and ptr == 0 and _vk_interp_provider() <= 0:
+            return Some(Ok(Value.String("vulkan runtime provider unavailable")))
+        return Some(Ok(Value.String(txt)))
+    if (name == "rt_vulkan_device_name" or name == "rt_vulkan_device_type" or
+            name == "rt_vulkan_device_driver_identity" or name == "rt_vulkan_selected_device_identity_v1"):
+        val v = match _vk_abi_int_or_bool(name, args, 1):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val ptr = _vk_interp_call(name, [v[0]], 0)
+        return Some(Ok(Value.String(_vk_interp_read_cstr(ptr, 512))))
+    if name == "rt_vulkan_compile_glsl":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_vulkan_compile_glsl takes 1 argument", None)))
+        val src = match args[0]:
+            case Value.String(s): s
+            case _: return Some(Err(BackendError.type_error("rt_vulkan_compile_glsl argument must be text", None)))
+        val pair = _vk_abi_write_cstr_raw(src)
+        if pair.0 <= 0: return Some(Ok(Value.Int(0)))
+        val mod_id = _vk_interp_call("rt_vulkan_compile_glsl", [pair.0], 0)
+        raw_free(pair.0, pair.1)
+        return Some(Ok(Value.Int(mod_id)))
+    if name == "rt_vulkan_compile_spirv" or name == "rt_vulkan_compile_spirv_array":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val bytes = _interp_abi_bytes(args[0]) ?? return Some(Err(BackendError.type_error("{name} argument must be [u8]", None)))
+        if bytes.len() <= 0: return Some(Ok(Value.Int(0)))
+        val addr = _vk_abi_write_bytes_raw(bytes)
+        if addr <= 0: return Some(Ok(Value.Int(0)))
+        val mod_id = _vk_interp_call("rt_vulkan_compile_spirv_raw", [addr, bytes.len()], 0)
+        raw_free(addr, bytes.len())
+        return Some(Ok(Value.Int(mod_id)))
+    if name == "rt_vulkan_copy_to_buffer":
+        if args.len() != 3: return Some(Err(BackendError.runtime_error("rt_vulkan_copy_to_buffer takes 3 arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[2]], 2):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val bytes = _interp_abi_bytes(args[1]) ?? return Some(Err(BackendError.type_error("rt_vulkan_copy_to_buffer data must be [u8]", None)))
+        if bytes.len() == 0:
+            return Some(Ok(Value.Bool(_vk_interp_call("rt_vulkan_copy_to_buffer_raw", [hdr[0], 0, 0, hdr[1]], 0) == 1)))
+        val addr = _vk_abi_write_bytes_raw(bytes)
+        if addr <= 0: return Some(Ok(Value.Bool(false)))
+        val ok = _vk_interp_call("rt_vulkan_copy_to_buffer_raw", [hdr[0], addr, bytes.len(), hdr[1]], 0)
+        raw_free(addr, bytes.len())
+        return Some(Ok(Value.Bool(ok == 1)))
+    if name == "rt_vulkan_copy_to_buffer_array":
+        if args.len() != 4: return Some(Err(BackendError.runtime_error("rt_vulkan_copy_to_buffer_array takes 4 arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[2], args[3]], 3):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val bytes = _interp_abi_bytes(args[1]) ?? return Some(Err(BackendError.type_error("rt_vulkan_copy_to_buffer_array data must be [u8]", None)))
+        if hdr[1] < 0 or hdr[1] > bytes.len(): return Some(Ok(Value.Int(0)))
+        if hdr[1] == 0:
+            return Some(Ok(Value.Int(_vk_interp_call("rt_vulkan_copy_to_buffer_raw", [hdr[0], 0, 0, hdr[2]], 0))))
+        val addr = _vk_abi_write_bytes_raw(bytes)
+        if addr <= 0: return Some(Ok(Value.Int(0)))
+        val ok = _vk_interp_call("rt_vulkan_copy_to_buffer_raw", [hdr[0], addr, hdr[1], hdr[2]], 0)
+        raw_free(addr, bytes.len())
+        return Some(Ok(Value.Int(ok)))
+    if name == "rt_vulkan_copy_to_buffer_u32" or name == "rt_vulkan_copy_to_buffer_u32_array":
+        val is_arr = name == "rt_vulkan_copy_to_buffer_u32_array"
+        val need = if is_arr: 4 else: 3
+        if args.len() != need: return Some(Err(BackendError.runtime_error("{name} takes {need} arguments", None)))
+        val words = _vk_abi_u32s(args[1]) ?? return Some(Err(BackendError.type_error("{name} words must be [u32]", None)))
+        val handle = match args[0]:
+            case Value.Int(n): n
+            case _: return Some(Err(BackendError.type_error("{name} handle must be integer", None)))
+        val word_count = if is_arr:
+            match args[2]:
+                case Value.Int(n): n
+                case _: return Some(Err(BackendError.type_error("{name} word_count must be integer", None)))
+        else: words.len()
+        val offset = match args[if is_arr: 3 else: 2]:
+            case Value.Int(n): n
+            case _: return Some(Err(BackendError.type_error("{name} offset must be integer", None)))
+        if word_count < 0 or word_count > words.len(): return Some(Ok(Value.Bool(false)))
+        if word_count == 0:
+            return Some(Ok(Value.Bool(_vk_interp_call("rt_vulkan_copy_to_buffer_raw", [handle, 0, 0, offset], 0) == 1)))
+        val byte_count = word_count * 4
+        val addr = raw_alloc(byte_count)
+        if addr <= 0: return Some(Ok(Value.Bool(false)))
+        var trimmed = words
+        if word_count < words.len():
+            trimmed = []
+            var idx: i64 = 0
+            while idx < word_count:
+                trimmed.push(words[idx])
+                idx = idx + 1
+        val wrote = rt_write_u32s_to_raw(addr, trimmed)
+        val ok = if wrote == word_count: _vk_interp_call("rt_vulkan_copy_to_buffer_raw", [handle, addr, byte_count, offset], 0) else: 0
+        raw_free(addr, byte_count)
+        return Some(Ok(Value.Bool(ok == 1)))
+    if name == "rt_vulkan_push_constants" or name == "rt_vulkan_push_constants_array":
+        val is_arr = name == "rt_vulkan_push_constants_array"
+        val need = if is_arr: 4 else: 3
+        if args.len() != need: return Some(Err(BackendError.runtime_error("{name} takes {need} arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[1]], 2):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val bytes = _interp_abi_bytes(args[2]) ?? return Some(Err(BackendError.type_error("{name} data must be [u8]", None)))
+        val byte_count = if is_arr:
+            match args[3]:
+                case Value.Int(n): n
+                case _: return Some(Err(BackendError.type_error("{name} byte_count must be integer", None)))
+        else: bytes.len()
+        if byte_count <= 0 or byte_count > bytes.len(): return Some(Ok(Value.Bool(false)))
+        val addr = _vk_abi_write_bytes_raw(bytes)
+        if addr <= 0: return Some(Ok(Value.Bool(false)))
+        val ok = _vk_interp_call("rt_vulkan_push_constants_raw", [hdr[0], hdr[1], addr, byte_count], 0)
+        raw_free(addr, bytes.len())
+        return Some(Ok(Value.Bool(ok == 1)))
+    if name == "rt_vulkan_create_compute_pipeline":
+        if args.len() != 3: return Some(Err(BackendError.runtime_error("rt_vulkan_create_compute_pipeline takes 3 arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[2]], 2):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val entry = match args[1]:
+            case Value.String(s): s
+            case _: return Some(Err(BackendError.type_error("rt_vulkan_create_compute_pipeline entry_point must be text", None)))
+        val ebytes = entry.bytes()
+        if ebytes.len() <= 0: return Some(Ok(Value.Int(0)))
+        val addr = _vk_abi_write_bytes_raw(ebytes)
+        if addr <= 0: return Some(Ok(Value.Int(0)))
+        val pipe = _vk_interp_call("rt_vulkan_create_compute_pipeline_raw", [hdr[0], addr, ebytes.len(), hdr[1]], 0)
+        raw_free(addr, ebytes.len())
+        return Some(Ok(Value.Int(pipe)))
+    if name == "rt_vulkan_read_buffer_bytes":
+        val v = match _vk_abi_int_or_bool(name, args, 3):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        if v[1] <= 0 or v[1] > 268435456: return Some(Ok(Value.Array([])))
+        val addr = raw_alloc(v[1])
+        if addr <= 0: return Some(Ok(Value.Array([])))
+        val ok = _vk_interp_call("rt_vulkan_copy_from_buffer_raw", [addr, v[1], v[0], v[2]], 0)
+        var out: [Value] = []
+        if ok == 1:
+            var i: i64 = 0
+            while i < v[1]:
+                out.push(Value.Int(rt_ptr_read_u8(addr, i)))
+                i = i + 1
+        raw_free(addr, v[1])
+        return Some(Ok(Value.Array(out)))
+    if name == "rt_vulkan_readback_u32_array":
+        val v = match _vk_abi_int_or_bool(name, args, 3):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        if v[1] <= 0 or v[1] > 67108864: return Some(Ok(Value.Array([])))
+        val byte_count = v[1] * 4
+        val addr = raw_alloc(byte_count)
+        if addr <= 0: return Some(Ok(Value.Array([])))
+        val ok = _vk_interp_call("rt_vulkan_copy_from_buffer_raw", [addr, byte_count, v[0], v[2]], 0)
+        var out: [Value] = []
+        if ok == 1:
+            val words = raw_read_u32s(addr, v[1])
+            for w in words:
+                out.push(Value.Int((w as i64) & 4294967295))
+        raw_free(addr, byte_count)
+        return Some(Ok(Value.Array(out)))
+    if name == "rt_vulkan_present_buffer_regions":
+        if args.len() != 6: return Some(Err(BackendError.runtime_error("rt_vulkan_present_buffer_regions takes 6 arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[1], args[2], args[3], args[4]], 5):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val rects = _vk_abi_i64s(args[5]) ?? return Some(Err(BackendError.type_error("rt_vulkan_present_buffer_regions rects must be [i64]", None)))
+        if rects.len() == 0:
+            return Some(Ok(Value.Int(_vk_interp_call("rt_vulkan_present_buffer_regions_raw", [hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], 0, 0], 0))))
+        val byte_count = rects.len() * 8
+        val addr = raw_alloc(byte_count)
+        if addr <= 0: return Some(Ok(Value.Int(0)))
+        var i: i64 = 0
+        while i < rects.len():
+            rt_ptr_write_i64(addr, i * 8, rects[i])
+            i = i + 1
+        val res = _vk_interp_call("rt_vulkan_present_buffer_regions_raw", [hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], addr, byte_count], 0)
+        raw_free(addr, byte_count)
+        return Some(Ok(Value.Int(res)))
+    if name == "rt_vulkan_set_viewport":
+        if args.len() != 5: return Some(Err(BackendError.runtime_error("rt_vulkan_set_viewport takes 5 arguments", None)))
+        match args[0]:
+            case Value.Int(_): ()
+            case _: return Some(Err(BackendError.type_error("rt_vulkan_set_viewport cmd must be integer", None)))
+        val _x = _interp_abi_f64(args[1]) ?? return Some(Err(BackendError.type_error("rt_vulkan_set_viewport x must be float", None)))
+        val _y = _interp_abi_f64(args[2]) ?? return Some(Err(BackendError.type_error("rt_vulkan_set_viewport y must be float", None)))
+        val _w = _interp_abi_f64(args[3]) ?? return Some(Err(BackendError.type_error("rt_vulkan_set_viewport w must be float", None)))
+        val _h = _interp_abi_f64(args[4]) ?? return Some(Err(BackendError.type_error("rt_vulkan_set_viewport h must be float", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_vulkan_begin_render_pass_gfx":
+        if args.len() != 7: return Some(Err(BackendError.runtime_error("rt_vulkan_begin_render_pass_gfx takes 7 arguments", None)))
+        val _head = match _vk_abi_int_or_bool(name, [args[0], args[1], args[2]], 3):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val _r = _interp_abi_f64(args[3]) ?? return Some(Err(BackendError.type_error("rt_vulkan_begin_render_pass_gfx clear_r must be float", None)))
+        val _g = _interp_abi_f64(args[4]) ?? return Some(Err(BackendError.type_error("rt_vulkan_begin_render_pass_gfx clear_g must be float", None)))
+        val _b = _interp_abi_f64(args[5]) ?? return Some(Err(BackendError.type_error("rt_vulkan_begin_render_pass_gfx clear_b must be float", None)))
+        val _a = _interp_abi_f64(args[6]) ?? return Some(Err(BackendError.type_error("rt_vulkan_begin_render_pass_gfx clear_a must be float", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_vulkan_create_graphics_pipeline":
+        val _gp = match _vk_abi_int_or_bool(name, args, 10):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(0)))
+    None
+
+fn interpreter_vulkan_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Bind rt_vulkan_* SFFI entry points for the pure-Simple HIR interpreter."""
+    if not name.starts_with("rt_vulkan_"):
+        return None
+    val spec = _vk_abi_scalar_entry(name)
+    if spec.0 >= 0:
+        val ints = match _vk_abi_int_or_bool(name, args, spec.0):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val raw = _vk_interp_call(spec.3, ints, spec.2)
+        if spec.1:
+            return Some(Ok(Value.Bool(raw != 0)))
+        return Some(Ok(Value.Int(raw)))
+    if val special = _vk_abi_dispatch_special(name, args):
+        return Some(special)
+    None
+
+fn _simd_float_field(fields: Dict<text, Value>, key: text) -> f64?:
+    val fv_opt: Value? = fields.get(key)
+    if fv_opt.is_none():
+        return None
+    match fv_opt.unwrap():
+        case Value.Float(v): Some(v)
+        case Value.Int(v): Some(v as f64)
+        case _: None
+
+fn _simd_vec_op(op: text, args: [Value]) -> Result<Value, BackendError>?:
+    val need = if op == "fma": 3 else: 2
+    if args.len() != need:
+        return Some(Err(BackendError.runtime_error("simd {op} expects {need} vector arguments", None)))
+    match args[0]:
+        case Value.Struct(stype, fa):
+            match args[1]:
+                case Value.Struct(_, fb):
+                    var fc: Dict<text, Value> = {}
+                    if need == 3:
+                        match args[2]:
+                            case Value.Struct(_, cfields): fc = cfields
+                            case _: return Some(Err(BackendError.type_error("simd fma requires struct vector arguments", None)))
+                    var out: Dict<text, Value> = {}
+                    for k in fa.keys():
+                        val va = _simd_float_field(fa, k)
+                        val vb = _simd_float_field(fb, k)
+                        if va.is_none() or vb.is_none():
+                            return Some(Err(BackendError.type_error("simd {op}: non-float lane '{k}'", None)))
+                        val a = va.unwrap()
+                        val b = vb.unwrap()
+                        var res: f64 = 0.0
+                        if op == "add": res = a + b
+                        elif op == "sub": res = a - b
+                        elif op == "mul": res = a * b
+                        elif op == "div": res = a / b
+                        else:
+                            val vc = _simd_float_field(fc, k)
+                            if vc.is_none():
+                                return Some(Err(BackendError.type_error("simd fma: non-float lane '{k}'", None)))
+                            res = a * b + vc.unwrap()
+                        out[k] = backend_value_float_v1(res)
+                    Some(Ok(backend_value_struct_v1(stype, out)))
+                case _: Some(Err(BackendError.type_error("simd {op} requires struct vector arguments", None)))
+        case _: Some(Err(BackendError.type_error("simd {op} requires struct vector arguments", None)))
+
+fn interpreter_simd_vec_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Evaluate f32x4 / f32x8 / f64x4 lane-wise SIMD externs in the HIR interpreter."""
+    if not name.starts_with("rt_simd_"):
+        return None
+    val rest = name.substring(8)
+    if rest.ends_with("_f32x4") or rest.ends_with("_f32x8") or rest.ends_with("_f64x4"):
+        val op = rest.substring(0, rest.byte_len() - 6)
+        if op == "add" or op == "sub" or op == "mul" or op == "div" or op == "fma":
+            return _simd_vec_op(op, args)
+    None
+
+# The interpreter passes HirSymbol.defining_module as `owner`. HIR lowering
+# fills it from module_filename, so it is the declaring module's source PATH
+# (`src/lib/common/base_encoding/utilities.spl`, or an absolute workspace
+# path), while the module-gated arms below compare dotted names. Fold a path
+# to its dotted owner; dotted owners keep the old std. -> lib. rewrite.
+# Cost: under the self-hosted interpreter every owner is a path, so each
+# extern call that reaches the gated arms pays one hir_symbol_owner_module
+# (cached logical-name lookup plus a segment split/join). Externs matched by
+# the ungated arms above return before this.
+# spl_thread_current_id, rt_string_len and rt_stderr_write/flush had no arm
+# (rt_string_len only for sffi.fs, whose handle pairing it keeps), so specs under
+# the self-hosted `test`/`run` died on their first example with "unbound extern
+# function" (worker_hir_profile_v1, container_exec_v3, the test-db side lane).
+# Bound by name for every declarer; each passes through to the compiled std
+# facade for the same runtime symbol. rt_string_len is the BYTE primitive
+# (runtime_native.c), hence byte_len(). A wrong argument shape is an Err.
+# pipe.spl declares rt_stderr_write(data: [u8]) (Stderr.write/write_all). Like
+# the C primitive's text arm, the bytes go out verbatim with nothing appended.
+# The compiled stderr facade carries text only, so the bytes cross as strict
+# UTF-8; non-UTF-8 bytes are an Err rather than a lossy or altered write.
+fn interpreter_stderr_write_bytes(arg: Value) -> Result<Value, BackendError>:
+    val bytes = _interp_abi_bytes(arg) ?? return Err(BackendError.type_error("rt_stderr_write argument must be text or [u8]", None))
+    match bytes_to_text_checked(bytes):
+        case Ok(s):
+            stderr_write(s)
+            Ok(Value.Nil)
+        case Err(_): Err(BackendError.type_error("rt_stderr_write [u8] argument is not valid UTF-8; the compiled stderr facade carries text only", None))
+
+extern fn spl_memtrack_enable()
+extern fn spl_memtrack_disable()
+extern fn spl_memtrack_is_enabled() -> i64
+extern fn spl_memtrack_snapshot() -> i64
+extern fn spl_memtrack_live_count() -> i64
+extern fn spl_memtrack_live_bytes() -> i64
+extern fn spl_memtrack_reset()
+extern fn spl_memtrack_count_since(snapshot_id: i64) -> i64
+extern fn spl_memtrack_bytes_since(snapshot_id: i64) -> i64
+extern fn spl_memtrack_clear_listener()
+
+fn interpreter_memtrack_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if not name.starts_with("spl_memtrack_"):
+        return None
+    if name == "spl_memtrack_enable":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_enable takes no arguments", None)))
+        spl_memtrack_enable()
+        return Some(Ok(Value.Nil))
+    if name == "spl_memtrack_disable":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_disable takes no arguments", None)))
+        spl_memtrack_disable()
+        return Some(Ok(Value.Nil))
+    if name == "spl_memtrack_is_enabled":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_is_enabled takes no arguments", None)))
+        return Some(Ok(Value.Int(spl_memtrack_is_enabled())))
+    if name == "spl_memtrack_snapshot":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_snapshot takes no arguments", None)))
+        return Some(Ok(Value.Int(spl_memtrack_snapshot())))
+    if name == "spl_memtrack_live_count":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_live_count takes no arguments", None)))
+        return Some(Ok(Value.Int(spl_memtrack_live_count())))
+    if name == "spl_memtrack_live_bytes":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_live_bytes takes no arguments", None)))
+        return Some(Ok(Value.Int(spl_memtrack_live_bytes())))
+    if name == "spl_memtrack_reset":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_reset takes no arguments", None)))
+        spl_memtrack_reset()
+        return Some(Ok(Value.Nil))
+    if name == "spl_memtrack_count_since" or name == "spl_memtrack_bytes_since":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        match args[0]:
+            case Value.Int(id):
+                if name == "spl_memtrack_count_since":
+                    return Some(Ok(Value.Int(spl_memtrack_count_since(id))))
+                return Some(Ok(Value.Int(spl_memtrack_bytes_since(id))))
+            case _:
+                return Some(Err(BackendError.type_error(name + " snapshot_id must be integer", None)))
+    if name == "spl_memtrack_clear_listener":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_clear_listener takes no arguments", None)))
+        spl_memtrack_clear_listener()
+        return Some(Ok(Value.Nil))
+    None
+
+fn interpreter_core_host_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "spl_thread_current_id":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_thread_current_id takes no arguments", None)))
+        return Some(Ok(Value.Int(thread_native_current_id())))
+    if name == "rt_string_len" or name == "rt_stderr_write":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        match args[0]:
+            case Value.String(s):
+                if name == "rt_string_len": return Some(Ok(Value.Int(s.byte_len())))
+                stderr_write(s)
+                return Some(Ok(Value.Nil))
+            case Value.Array(_):
+                if name == "rt_stderr_write":
+                    return Some(interpreter_stderr_write_bytes(args[0]))
+                return Some(Err(BackendError.type_error(name + " argument must be text", None)))
+            case _:
+                if name == "rt_stderr_write":
+                    return Some(Err(BackendError.type_error("rt_stderr_write argument must be text or [u8]", None)))
+                return Some(Err(BackendError.type_error(name + " argument must be text", None)))
+    if name == "rt_stderr_flush":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_stderr_flush takes no arguments", None)))
+        stderr_flush()
+        return Some(Ok(Value.Nil))
+    None
+
+fn interpreter_abi_owner_module(owner: text) -> text:
+    if owner.ends_with(".spl"): return hir_symbol_owner_module(owner)
+    if owner.starts_with("std."): return "lib." + owner.substring(4)
+    owner
+
+fn _interp_norm_array_index(index: i64, length: i64) -> i64:
+    """Normalize negative array index and return -1 if out of bounds."""
+    var idx = index
+    if idx < 0:
+        idx = idx + length
+    if idx < 0 or idx >= length:
+        return -1
+    idx
+
+fn _interp_typed_bytes_le_abi(name: text, args: [Value], width: i64) -> Result<Value, BackendError>:
+    """Read a 1-, 4-, or 8-byte little-endian integer from a byte array."""
+    if args.len() != 2:
+        return Err(BackendError.runtime_error(name + " expects 2 arguments", None))
+    val idx = match args[1]:
+        case Value.Int(v): v
+        case _: return Err(BackendError.type_error(name + " index must be integer", None))
+    match args[0]:
+        case Value.Array(items):
+            val start = _interp_norm_array_index(idx, items.len())
+            if start < 0 or start + width > items.len():
+                return Ok(Value.Int(0))
+            if width == 1:
+                match items[start]:
+                    case Value.Int(b): return Ok(Value.Int(b & 255))
+                    case _: return Ok(Value.Int(0))
+            var acc: i64 = 0
+            var k = width - 1
+            while k >= 0:
+                val byte_val = match items[start + k]:
+                    case Value.Int(b): b & 255
+                    case _: 0
+                acc = (acc << 8) | byte_val
+                k = k - 1
+            Ok(Value.Int(acc))
+        case _:
+            Ok(Value.Int(0))
+
+fn _interp_typed_words_at_abi(name: text, args: [Value], mask32: bool) -> Result<Value, BackendError>:
+    """Read a 32-bit masked or 64-bit integer word from a typed word array."""
+    if args.len() != 2:
+        return Err(BackendError.runtime_error(name + " expects 2 arguments", None))
+    val idx = match args[1]:
+        case Value.Int(v): v
+        case _: return Err(BackendError.type_error(name + " index must be integer", None))
+    match args[0]:
+        case Value.Array(items):
+            val pos = _interp_norm_array_index(idx, items.len())
+            if pos < 0:
+                return Ok(Value.Int(0))
+            match items[pos]:
+                case Value.Int(w):
+                    Ok(Value.Int(if mask32: w & 4294967295 else: w))
+                case _:
+                    Err(BackendError.type_error(name + " element must be integer", None))
+        case _:
+            Ok(Value.Int(0))
+
+val _INTERP_HEX_DIGITS: [text] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+val _POSIX_MAX_ALLOC_BYTES: i64 = 16777216
+var _posix_libc_checked: bool = false
+var _posix_libc_handle: i64 = 0
+var _posix_sym_cache: Dict<text, i64> = {}
+var _posix_alloc_bases: [i64] = []
+var _posix_alloc_sizes: [i64] = []
+var _posix_errno_addr: i64 = 0
+
+fn _interp_opt_value(opt: Value?, optional_return: bool) -> Result<Value, BackendError>:
+    if optional_return:
+        return Ok(backend_value_option_v1(opt))
+    match opt:
+        case Some(v): Ok(v)
+        case None: Ok(Value.Nil)
+
+fn _interp_bytes_to_hex(bytes: [u8]) -> text:
+    var out = ""
+    for b in bytes:
+        val v = (b as i64) & 255
+        out = out + _INTERP_HEX_DIGITS[(v >> 4) & 15] + _INTERP_HEX_DIGITS[v & 15]
+    out
+
+@unsafe(reason: "OS CSPRNG entropy fill for interpreted rt_random_hex", capabilities: [ffi, raw_ptr])
+fn _interp_random_hex_abi(args: [Value], optional_return: bool) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_random_hex takes one argument", None))
+    var length: i64 = 0
+    match args[0]:
+        case Value.Int(v): length = v
+        case _: return Err(BackendError.type_error("rt_random_hex length must be integer", None))
+    if length < 0 or length > 1048576:
+        return _interp_opt_value(None, optional_return)
+    if length == 0:
+        return _interp_opt_value(Some(Value.String("")), optional_return)
+    if platform_name_raw() == "windows":
+        val bcrypt = unsafe(capabilities: [ffi]): spl_dlopen("bcrypt.dll")
+        if bcrypt <= 0:
+            return _interp_opt_value(None, optional_return)
+        val fp = unsafe(capabilities: [ffi, raw_ptr]): spl_dlsym(bcrypt, "BCryptGenRandom")
+        if fp <= 0:
+            val _ = unsafe(capabilities: [ffi]): spl_dlclose(bcrypt)
+            return _interp_opt_value(None, optional_return)
+        val buf = unsafe(capabilities: [ffi, raw_ptr]): raw_alloc(length)
+        if buf <= 0:
+            val _ = unsafe(capabilities: [ffi]): spl_dlclose(bcrypt)
+            return _interp_opt_value(None, optional_return)
+        val status = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [0, buf, length, 2], 4)
+        var win_bytes: [u8] = []
+        if status == 0:
+            var i: i64 = 0
+            while i < length:
+                val b = unsafe(capabilities: [ffi, raw_ptr]): rt_ptr_read_u8(buf, i)
+                win_bytes.push((b & 255) as u8)
+                i = i + 1
+        unsafe(capabilities: [ffi, raw_ptr]): raw_free(buf, length)
+        val _ = unsafe(capabilities: [ffi]): spl_dlclose(bcrypt)
+        if status != 0:
+            return _interp_opt_value(None, optional_return)
+        return _interp_opt_value(Some(Value.String(_interp_bytes_to_hex(win_bytes))), optional_return)
+    val fd = io_file_open("/dev/urandom", 0)
+    if fd < 0:
+        return _interp_opt_value(None, optional_return)
+    var bytes: [u8] = []
+    var remaining = length
+    var failed = false
+    while remaining > 0:
+        match file_read_borrowed_bytes(fd, remaining):
+            case Ok(chunk):
+                if chunk.len() == 0:
+                    failed = true
+                    break
+                for b in chunk:
+                    bytes.push(b)
+                remaining = remaining - chunk.len()
+            case Err(_):
+                failed = true
+                break
+    val _ = io_file_close(fd)
+    if failed:
+        return _interp_opt_value(None, optional_return)
+    _interp_opt_value(Some(Value.String(_interp_bytes_to_hex(bytes))), optional_return)
+
+@unsafe(reason: "lazy host libc DSO handle for interpreted POSIX ABI", capabilities: [ffi])
+fn _posix_libc() -> i64:
+    if _posix_libc_checked:
+        return _posix_libc_handle
+    _posix_libc_checked = true
+    val host = platform_name_raw()
+    if host == "windows":
+        return 0
+    var candidates: [text] = ["libc.so.6", "libc.so"]
+    if host == "macos":
+        candidates = ["/usr/lib/libSystem.B.dylib", "libSystem.B.dylib"]
+    elif host == "freebsd":
+        candidates = ["libc.so.7", "libc.so"]
+    for path in candidates:
+        val h = unsafe(capabilities: [ffi]): spl_dlopen(path)
+        if h > 0:
+            _posix_libc_handle = h
+            return h
+    0
+
+@unsafe(reason: "resolve cached host libc symbol for interpreted POSIX ABI", capabilities: [ffi, raw_ptr])
+fn _posix_sym(sym_name: text) -> i64:
+    if _posix_sym_cache.contains_key(sym_name):
+        return _posix_sym_cache[sym_name]
+    val handle = _posix_libc()
+    if handle <= 0:
+        _posix_sym_cache[sym_name] = 0
+        return 0
+    val fp = unsafe(capabilities: [ffi, raw_ptr]): spl_dlsym(handle, sym_name)
+    val resolved = if fp > 0: fp else: 0
+    _posix_sym_cache[sym_name] = resolved
+    resolved
+
+fn _posix_alloc_index(addr: i64, size: i64) -> i64:
+    if addr <= 0 or size < 0:
+        return -1
+    var i: i64 = 0
+    while i < _posix_alloc_bases.len():
+        val base = _posix_alloc_bases[i]
+        val alloc_len = _posix_alloc_sizes[i]
+        if addr >= base:
+            val offset = addr - base
+            if offset <= alloc_len and size <= alloc_len - offset:
+                return i
+        i = i + 1
+    -1
+
+@unsafe(reason: "verify bounded NUL-terminated C string inside live POSIX malloc buffer", capabilities: [ffi, raw_ptr])
+fn _posix_cstr_in_bounds(addr: i64) -> bool:
+    val idx = _posix_alloc_index(addr, 1)
+    if idx < 0:
+        return false
+    val base = _posix_alloc_bases[idx]
+    val rem = _posix_alloc_sizes[idx] - (addr - base)
+    val strnlen_fp = _posix_sym("strnlen")
+    if strnlen_fp <= 0:
+        return false
+    val n = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(strnlen_fp, [addr, rem], 2)
+    n >= 0 and n < rem
+
+@unsafe(reason: "register libc-allocated C string returned by realpath(..., NULL)", capabilities: [ffi, raw_ptr])
+fn _posix_track_cstr_alloc(addr: i64):
+    if addr <= 0 or _posix_alloc_index(addr, 1) >= 0:
+        return
+    val strlen_fp = _posix_sym("strlen")
+    if strlen_fp <= 0:
+        return
+    val n = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(strlen_fp, [addr], 1)
+    if n >= 0 and n < _POSIX_MAX_ALLOC_BYTES:
+        _posix_alloc_bases.push(addr)
+        _posix_alloc_sizes.push(n + 1)
+
+fn _posix_volatile_allowed(addr: i64, width: i64) -> bool:
+    if _posix_alloc_index(addr, width) >= 0:
+        return true
+    _posix_errno_addr > 0 and addr >= _posix_errno_addr and addr + width <= _posix_errno_addr + 4
+
+@unsafe(reason: "interpreted POSIX libc ABI (malloc, free, realpath, readlink, _NSGetExecutablePath, errno)", capabilities: [ffi, raw_ptr])
+fn _interp_posix_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    val host = platform_name_raw()
+    if host == "windows":
+        return None
+    if name == "malloc":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val req = ints[0]
+        if req < 0 or req > _POSIX_MAX_ALLOC_BYTES:
+            return Some(Ok(Value.Int(0)))
+        val fp = _posix_sym("malloc")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("malloc symbol unavailable in host libc", None)))
+        val alloc_size = if req == 0: 1 else: req
+        val ptr = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [alloc_size], 1)
+        if ptr > 0:
+            _posix_alloc_bases.push(ptr)
+            _posix_alloc_sizes.push(alloc_size)
+        return Some(Ok(Value.Int(ptr)))
+    if name == "free":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val ptr = ints[0]
+        if ptr == 0:
+            return Some(Ok(Value.Unit))
+        var found: i64 = -1
+        var i: i64 = 0
+        while i < _posix_alloc_bases.len():
+            if _posix_alloc_bases[i] == ptr:
+                found = i
+                break
+            i = i + 1
+        if found < 0:
+            return Some(Err(BackendError.runtime_error("free: pointer was not allocated by malloc or already freed", None)))
+        _posix_alloc_bases.remove(found)
+        _posix_alloc_sizes.remove(found)
+        val fp = _posix_sym("free")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("free symbol unavailable in host libc", None)))
+        val _ = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [ptr], 1)
+        return Some(Ok(Value.Unit))
+    if name == "realpath":
+        val ints = match interp_abi_ints(name, args, 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val path_ptr = ints[0]
+        val resolved_ptr = ints[1]
+        if not _posix_cstr_in_bounds(path_ptr):
+            return Some(Err(BackendError.runtime_error("realpath: path must point to a NUL-terminated malloc buffer", None)))
+        val path_max = if host == "macos" or host == "freebsd": 1024 else: 4096
+        if resolved_ptr != 0 and _posix_alloc_index(resolved_ptr, path_max) < 0:
+            return Some(Err(BackendError.runtime_error("realpath: resolved buffer must hold PATH_MAX bytes", None)))
+        val fp = _posix_sym("realpath")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("realpath symbol unavailable in host libc", None)))
+        val res = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [path_ptr, resolved_ptr], 2)
+        if res != 0 and resolved_ptr == 0:
+            _posix_track_cstr_alloc(res)
+        return Some(Ok(Value.Int(res)))
+    if name == "readlink":
+        val ints = match interp_abi_ints(name, args, 3):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val path_ptr = ints[0]
+        val buf_ptr = ints[1]
+        val cap = ints[2]
+        if not _posix_cstr_in_bounds(path_ptr):
+            return Some(Err(BackendError.runtime_error("readlink: path must point to a NUL-terminated malloc buffer", None)))
+        if cap < 0:
+            return Some(Err(BackendError.runtime_error("readlink: negative capacity", None)))
+        if cap > 0 and _posix_alloc_index(buf_ptr, cap) < 0:
+            return Some(Err(BackendError.runtime_error("readlink: buffer outside live malloc allocation", None)))
+        val fp = _posix_sym("readlink")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("readlink symbol unavailable in host libc", None)))
+        val observed = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [path_ptr, buf_ptr, cap], 3)
+        return Some(Ok(Value.Int(observed)))
+    if name == "_NSGetExecutablePath" and host == "macos":
+        val ints = match interp_abi_ints(name, args, 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val buf_ptr = ints[0]
+        val bufsize_ptr = ints[1]
+        if _posix_alloc_index(bufsize_ptr, 4) < 0:
+            return Some(Err(BackendError.runtime_error("_NSGetExecutablePath: bufsize must point to a 4-byte malloc buffer", None)))
+        if buf_ptr != 0 and _posix_alloc_index(buf_ptr, 1) < 0:
+            return Some(Err(BackendError.runtime_error("_NSGetExecutablePath: buffer outside live malloc allocation", None)))
+        val fp = _posix_sym("_NSGetExecutablePath")
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error("_NSGetExecutablePath symbol unavailable", None)))
+        val raw = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [buf_ptr, bufsize_ptr], 2)
+        val raw32 = raw & 4294967295
+        val signed32 = if raw32 >= 2147483648: raw32 - 4294967296 else: raw32
+        return Some(Ok(Value.Int(signed32)))
+    if (name == "__error" and (host == "macos" or host == "freebsd")) or (name == "__errno_location" and host == "linux"):
+        val _ = match interp_abi_ints(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val fp = _posix_sym(name)
+        if fp <= 0:
+            return Some(Err(BackendError.runtime_error(name + " symbol unavailable in host libc", None)))
+        val addr = unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, [], 0)
+        if addr > 0:
+            _posix_errno_addr = addr
+        return Some(Ok(Value.Int(addr)))
+    None
+
+@unsafe(reason: "bounded interpreted volatile memory read/write over mapped pages and owned POSIX buffers", capabilities: [ffi, raw_ptr])
+fn _interp_volatile_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_memory_barrier" or name == "rt_load_barrier" or name == "rt_store_barrier":
+        val _ = match interp_abi_ints(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Unit))
+    var read_width: i64 = 0
+    if name == "rt_volatile_read_u8": read_width = 1
+    elif name == "rt_volatile_read_u16": read_width = 2
+    elif name == "rt_volatile_read_u32": read_width = 4
+    elif name == "rt_volatile_read_u64": read_width = 8
+    if read_width > 0:
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val addr = ints[0]
+        if addr <= 0:
+            return Some(Err(BackendError.runtime_error(name + ": invalid address", None)))
+        if val mapped = interp_mapped_read(addr, read_width):
+            var acc: i64 = 0
+            var i: i64 = 0
+            while i < read_width:
+                acc = acc | (((mapped[i] as i64) & 255) << (8 * i))
+                i = i + 1
+            return Some(Ok(Value.Int(acc)))
+        if not _posix_volatile_allowed(addr, read_width):
+            return Some(Err(BackendError.runtime_error(name + ": address outside live allocations", None)))
+        var acc: i64 = 0
+        var i: i64 = 0
+        while i < read_width:
+            val b = unsafe(capabilities: [ffi, raw_ptr]): rt_ptr_read_u8(addr, i)
+            acc = acc | ((b & 255) << (8 * i))
+            i = i + 1
+        return Some(Ok(Value.Int(acc)))
+    var write_width: i64 = 0
+    if name == "rt_volatile_write_u8": write_width = 1
+    elif name == "rt_volatile_write_u16": write_width = 2
+    elif name == "rt_volatile_write_u32": write_width = 4
+    elif name == "rt_volatile_write_u64": write_width = 8
+    if write_width > 0:
+        val ints = match interp_abi_ints(name, args, 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val addr = ints[0]
+        val value = ints[1]
+        if addr <= 0:
+            return Some(Err(BackendError.runtime_error(name + ": invalid address", None)))
+        if write_width == 2:
+            if interp_mapped_read(addr, 2).is_some():
+                val _ = interp_mapped_write(addr, 0, value & 255, 1)
+                val _ = interp_mapped_write(addr, 1, (value >> 8) & 255, 1)
+                return Some(Ok(Value.Unit))
+        elif interp_mapped_write(addr, 0, value, write_width):
+            return Some(Ok(Value.Unit))
+        if not _posix_volatile_allowed(addr, write_width):
+            return Some(Err(BackendError.runtime_error(name + ": address outside live allocations", None)))
+        var i: i64 = 0
+        while i < write_width:
+            unsafe(capabilities: [ffi, raw_ptr]): rt_ptr_write_u8(addr, i, (value >> (8 * i)) & 255)
+            i = i + 1
+        return Some(Ok(Value.Unit))
+    None
+
+fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
+    interpreter_run_abi_typed(name, owner, external, args, program_args, false)
+
+fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Value], program_args: [text], optional_return: bool) -> Result<Value, BackendError>?:
+    if not external: return None
+    if val linked_res = interpreter_try_call_linked_library(name, args):
+        return Some(linked_res)
+    if val fs_env_res = interpreter_fs_env_abi(name, args):
+        return Some(fs_env_res)
+    if val memtrack_res = interpreter_memtrack_abi(name, args):
+        return Some(memtrack_res)
+    # A registered extern handles errors too. Dispatch by arity so that
+    # Some(Err(...)) cannot fall through an interpreted optional binding.
+    val io_arity = _io_rt_arity(name)
+    if io_arity >= 0:
+        if args.len() != io_arity:
+            return Some(Err(BackendError.runtime_error(name + " takes " + io_arity.to_text() + " argument(s)", None)))
+        return Some(_io_rt_call(name, args))
+    if val simd_vec_res = interpreter_simd_vec_abi(name, args):
+        return Some(simd_vec_res)
+    if val cuda_res = interpreter_cuda_abi(name, args):
+        return Some(cuda_res)
+    if val vulkan_res = interpreter_vulkan_abi(name, args):
+        return Some(vulkan_res)
+    if val posix_res = _interp_posix_abi(name, args):
+        return Some(posix_res)
+    if val vol_res = _interp_volatile_abi(name, args):
+        return Some(vol_res)
+    if name == "rt_random_hex":
+        return Some(_interp_random_hex_abi(args, optional_return))
+    if name == "rt_random_i64":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_random_i64 takes no arguments", None)))
+        return Some(Ok(Value.Int(random_i64_raw())))
+    if name == "rt_f64_array_alloc" or name == "rt_f32_array_alloc":
+        return Some(_interp_zero_array_alloc(name, args, backend_value_float_v1(0.0)))
+    if name == "rt_i64_array_alloc" or name == "rt_i32_array_alloc":
+        return Some(_interp_zero_array_alloc(name, args, Value.Int(0)))
+    if name == "rt_bytes_alloc" or name == "rt_byte_array_new_len":
+        return Some(_interp_bytes_alloc_abi(name, args, true, optional_return))
+    if name == "rt_byte_array_new":
+        return Some(_interp_bytes_alloc_abi(name, args, false, optional_return))
+    if name == "rt_simd_detect_profile":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_simd_detect_profile takes no arguments", None)))
+        val profile_code = if has_avx2(): 2 elif has_sse(): 1 elif has_neon(): 4 elif has_rvv(): 7 else: 0
+        return Some(Ok(Value.Int(profile_code)))
+    if name == "rt_simd_profile_name":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_simd_profile_name takes no arguments", None)))
+        val pname = if has_avx2(): "x86_64_avx2" elif has_sse(): "x86_64_sse2" elif has_neon(): "aarch64_neon" elif has_rvv(): "riscv64_rvv" else: "scalar"
+        return Some(Ok(Value.String(pname)))
+    # rt_xxh3_128_text has no interpreter binding; without this it returned nil
+    # (unregistered_extern_silent_nil class). Back it with the pure-Simple oracle.
+    if name == "rt_xxh3_128_text":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_xxh3_128_text takes one argument", None)))
+        match args[0]:
+            case Value.String(s): return Some(Ok(Value.String(xxh3_128_hex(text_to_utf8_bytes(s)))))
+            case _: return Some(Err(BackendError.type_error("rt_xxh3_128_text argument must be text", None)))
+    val module_name = interpreter_abi_owner_module(owner)
+    if module_name == "lib.nogc_sync_mut.io_runtime" and name == "rt_env_remove":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_env_remove takes one key", None)))
+        match args[0]:
+            case Value.String(key): return Some(Ok(Value.Bool(env_remove(key))))
+            case _: return Some(Err(BackendError.type_error("rt_env_remove key must be text", None)))
+    if module_name == "lib.nogc_sync_mut.io.retained_file_abi" and name == "rt_file_open_under_root_read_v1":
+        return Some(interpreter_payload_root_open_abi(args))
+    if module_name == "lib.nogc_sync_mut.io.process_governor":
+        return interpreter_process_governor_abi(name, args)
+    if name.starts_with("rt_atomic_int_"): return interpreter_atomic_int_abi(name, args)
+    if name.starts_with("rt_mutex_"): return interpreter_mutex_abi(name, args)
+    if name.starts_with("rt_thread_local_"): return interpreter_thread_local_abi(name, args)
+    if name.starts_with("rt_atomic_bool_"): return interpreter_atomic_bool_abi(name, args)
+    # Bitcasts must not pass through numeric argument conversion.
+    if name == "spl_f64_to_bits" or name == "spl_bits_to_f64":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        if name == "spl_f64_to_bits":
+            match args[0]:
+                case Value.Float(x): return Some(Ok(Value.Int(spl_f64_to_bits(x))))
+                case _: return Some(Err(BackendError.type_error(name + " requires f64", None)))
+        match args[0]:
+            case Value.Int(bits): return Some(Ok(Value.Float(spl_bits_to_f64(bits))))
+            case _: return Some(Err(BackendError.type_error(name + " requires i64", None)))
+    if name.starts_with("rt_math_"): return interpreter_math_abi(name, args)
+    if name.starts_with("rt_bdd_"):
+        val bdd_res = interpreter_bdd_abi(name, args)
+        if bdd_res.?: return bdd_res
+    if name == "rt_is_interpreter_runtime":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_is_interpreter_runtime takes no arguments", None)))
+        return Some(Ok(Value.Bool(true)))
+    if name == "rt_is_jit_runtime":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_is_jit_runtime takes no arguments", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_black_box":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_black_box takes one argument", None)))
+        if optional_return:
+            return Some(Ok(backend_value_option_v1(Some(args[0]))))
+        return Some(Ok(args[0]))
+    if name == "rt_get_host_target_code" and module_name == "lib.nogc_sync_mut.sffi.host_target_code":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_get_host_target_code takes no arguments", None)))
+        val target_code = unsafe(capabilities: [ffi]):
+            get_host_target_code()
+        return Some(Ok(Value.Int(target_code)))
+    # rt_platform_name had no binding here, so the extern's empty body returned
+    # nil (unregistered_extern_silent_nil class) and host_path called .lower()
+    # on it. Every declarer types it as non-optional text; the name is one
+    # runtime symbol, so it is bound for every declaring module.
+    if name == "rt_platform_name":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_platform_name takes no arguments", None)))
+        return Some(Ok(Value.String(platform_name_raw())))
+    # The rt_secure_temp_dir slot pair had no arm, so set_parent read as nil,
+    # not 1, and file_ops.secure_temp_dir returned Err (pipeline_runner_spec
+    # under P4). Pass through to the compiled SOSIX facades: the slots are the
+    # runtime's per-thread ones, so set and make must stay on this host thread,
+    # which they do. `+ ""` hands the crossing a heap string (a literal text
+    # crosses the text ABI as (NULL, len)).
+    if name == "rt_secure_temp_dir_set_parent" or name == "rt_secure_temp_dir_set_prefix":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        match args[0]:
+            case Value.String(s):
+                if name == "rt_secure_temp_dir_set_parent":
+                    return Some(Ok(Value.Int(sosix_secure_temp_dir_set_parent(s + ""))))
+                return Some(Ok(Value.Int(sosix_secure_temp_dir_set_prefix(s + ""))))
+            case _: return Some(Err(BackendError.type_error(name + " argument must be text", None)))
+    if name == "rt_secure_temp_dir_make":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_secure_temp_dir_make takes no arguments", None)))
+        val made = sosix_secure_temp_dir_make()
+        if made.len() <= 0: return Some(Ok(Value.String("")))
+        return Some(Ok(Value.String(made)))
+    # Atomically publish staged_path -> destination without replacing existing
+    # files (outbox_store_v1 / wal_segmented under HIR interpreter). `+ ""` hands
+    # the text ABI crossing a heap string, matching rt_secure_temp_dir_* above.
+    if name == "rt_file_publish_noreplace":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_file_publish_noreplace expects 2 arguments", None)))
+        match args[0]:
+            case Value.String(staged_path):
+                match args[1]:
+                    case Value.String(destination):
+                        return Some(Ok(Value.Int(file_publish_noreplace_raw(staged_path + "", destination + ""))))
+                    case _: return Some(Err(BackendError.type_error("rt_file_publish_noreplace destination must be text", None)))
+            case _: return Some(Err(BackendError.type_error("rt_file_publish_noreplace staged_path must be text", None)))
+    # Interpreter-mode worker-pool parity (mirrors interpreter_extern/concurrency.rs:
+    # interpreter runs inline single-carrier fallback, so submit returns 0, is_done
+    # returns 1, get_parallelism returns 1, and set_parallelism echoes positive n).
+    if name == "rt_pool_set_parallelism":
+        val requested = if args.len() >= 1:
+            match args[0]:
+                case Value.Int(v): if v > 0: v else: 1
+                case _: 1
+        else:
+            1
+        return Some(Ok(Value.Int(requested)))
+    if name == "rt_pool_get_parallelism" or name == "rt_pool_is_done":
+        return Some(Ok(Value.Int(1)))
+    if (name == "rt_pool_submit" or name == "rt_pool_join" or
+        name == "rt_pool_submitted_count" or name == "rt_pool_completed_count" or
+        name == "rt_pool_pending_count" or name == "rt_pool_busy_count" or
+        name == "rt_pool_blocked_count" or name == "rt_pool_uses_global_fifo_queue" or
+        name == "rt_pool_uses_work_stealing" or name == "rt_pool_safepoint" or
+        name == "spl_thread_pool_spawn_worker"):
+        return Some(Ok(Value.Int(0)))
+    # rt_time_now_unix_micros had no arm: time_ops compared its nil with 0 and
+    # pipeline_runner_spec stopped with "invalid operands for <" under P4.
+    # The provider's negative failure sentinel passes through unchanged.
+    if name == "rt_time_now_unix_micros":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_time_now_unix_micros takes no arguments", None)))
+        return Some(Ok(Value.Int(time_sample_unix_micros_or_failure())))
+    if name == "rt_time_now_nanos":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_time_now_nanos takes no arguments", None)))
+        return Some(Ok(Value.Int(time_sample_monotonic_nanos_or_failure())))
+    if name == "rt_time_now_micros":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_time_now_micros takes no arguments", None)))
+        return Some(Ok(Value.Int(time_now_micros())))
+    if name == "rt_time_now_seconds":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_time_now_seconds takes no arguments", None)))
+        val us = time_sample_unix_micros_or_failure()
+        return Some(Ok(Value.Int(if us < 0: us else: us / 1000000)))
+    if name == "rt_current_time_ms":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_current_time_ms takes no arguments", None)))
+        val us = time_sample_unix_micros_or_failure()
+        return Some(Ok(Value.Int(if us < 0: us else: us / 1000)))
+    # Stdin primitives for interpreted NDJSON stdio servers (e.g. the
+    # .spipe/spipe spipe-mcp source leg): unbound they aborted the server at
+    # its first read. Preserve the native one-byte tagged-text ABI: callers
+    # count Content-Length bytes, so decoding a whole UTF-8 scalar here would
+    # read ahead into the next frame. Both return "" / -1 on EOF or error.
+    if name == "rt_stdin_read_byte":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("{name} takes no arguments", None)))
+        return Some(Ok(Value.Int(diag_stdin_read_byte())))
+    if name == "stdin_read_char":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("{name} takes no arguments", None)))
+        return Some(Ok(Value.String(diag_stdin_read_char())))
+    # `getpid` is the libc extern host_identity_store_linux_v1 binds at module
+    # init (via linux_machine_policy_abi_v1); unbound it read as nil.
+    if name == "rt_getpid" or name == "getpid":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("{name} takes no arguments", None)))
+        match getpid_checked():
+            case Ok(pid): return Some(Ok(Value.Int(pid)))
+            case Err(_): return Some(Ok(Value.Int(-1)))
+    if name == "rt_crc32_text":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_crc32_text takes one argument", None)))
+        match args[0]:
+            case Value.String(s): return Some(Ok(Value.Int(crc32(s.bytes()).to_i64())))
+            case _: return Some(Err(BackendError.type_error("rt_crc32_text requires string argument", None)))
+    if name == "rt_dir_walk":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dir_walk takes one argument", None)))
+        match args[0]:
+            case Value.String(path):
+                var items: [Value] = []
+                for entry in dir_walk_native(path):
+                    items.push(Value.String(entry))
+                return Some(Ok(Value.Array(items)))
+            case _: return Some(Err(BackendError.type_error("rt_dir_walk requires string path", None)))
+    # rt_process_run_timeout had no arm, so the extern read as nil and every
+    # caller's r[0] failed with "indexing requires an array"
+    # (oci_restart_recover_live_spec under P4). Same tuple as the C runtime.
+    if (name == "rt_process_run" or name == "rt_process_run_bounded" or name == "rt_process_run_timeout" or
+            name == "rt_process_spawn_async_value" or
+            name == "rt_process_spawn_session_value" or name == "rt_process_spawn_async_env_v1" or
+            name == "rt_process_spawn_piped_split_v1"):
+        return Some(_interpreter_process_spawn_abi(name, args))
+    if name == "rt_package_host_evidence" and (module_name == "lib.nogc_sync_mut.sffi.platform" or module_name == "lib.sffi.platform") and args.len() == 0:
+        return Some(Ok(Value.String(package_host_evidence_raw())))
+    if name == "rt_text_to_bytes":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_text_to_bytes takes one argument", None)))
+        match args[0]:
+            case Value.String(s): return Some(Ok(interpreter_bytes_value(s)))
+            case _: return Some(Ok(Value.Array([])))
+    if name == "rt_sha256_new" or name == "rt_sha256_write" or name == "rt_sha256_finish":
+        return _interp_sha256_abi(name, args)
+    if name == "rt_tls13_sha256":
+        return Some(interpreter_tls13_sha256_abi(args))
+    if name == "rt_bytes_to_text":
+        return Some(interpreter_bytes_to_text_abi(args))
+    if name == "rt_utf8_validate":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_utf8_validate takes one argument", None)))
+        val u8_opt = _interp_abi_bytes(args[0])
+        if u8_opt.is_none():
+            return Some(Ok(Value.Bool(false)))
+        return Some(Ok(Value.Bool(utf8_bytes_valid(u8_opt.unwrap()))))
+    if name == "rt_array_data_ptr":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_array_data_ptr takes one argument", None)))
+        match args[0]:
+            case Value.Array(_): return Some(Ok(Value.Int(1)))
+            case _: return Some(Ok(Value.Int(0)))
+    if name == "rt_array_bytes_validate":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_array_bytes_validate takes one argument", None)))
+        val u8_opt = _interp_abi_bytes(args[0])
+        if u8_opt.is_none():
+            return Some(Ok(Value.Int(-1)))
+        return Some(Ok(Value.Int(u8_opt.unwrap().len())))
+    if name == "rt_file_write_bytes_array":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_file_write_bytes_array takes two arguments", None)))
+        match args[0]:
+            case Value.String(path):
+                val u8_opt = _interp_abi_bytes(args[1])
+                if u8_opt.is_none():
+                    return Some(Ok(Value.Bool(false)))
+                return Some(Ok(Value.Bool(file_write_bytes_tagged_native(path, u8_opt.unwrap()))))
+            case _:
+                return Some(Ok(Value.Bool(false)))
+    if name == "rt_file_atomic_write_bytes_array":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_file_atomic_write_bytes_array takes two arguments", None)))
+        match args[0]:
+            case Value.String(path):
+                val u8_opt = _interp_abi_bytes(args[1])
+                if u8_opt.is_none():
+                    return Some(Ok(Value.Bool(false)))
+                return Some(Ok(Value.Bool(file_atomic_write_bytes_tagged_native(path, u8_opt.unwrap()))))
+            case _:
+                return Some(Ok(Value.Bool(false)))
+    if name == "rt_transient_array_scope_state_v1" or name == "rt_transient_array_scope_identity_v1":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        return Some(Ok(Value.Int(0)))
+    # The host allocator's real owner key (the interpreted frontend keys its
+    # token interner by it, lexer_struct.spl); never a zero backfill.
+    if name == "rt_allocation_owner_identity_v1":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        return Some(Ok(Value.Int(allocation_owner_key_v1())))
+    # Core interpreter coverage probes (eval.spl:18-46; bug stage2_interp_unbound_rt_coverage_enabled_2026-12-14).
+    if name == "rt_coverage_enabled":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_coverage_enabled takes no arguments", None)))
+        return Some(Ok(Value.Bool(coverage_enabled())))
+    if name == "rt_coverage_decision_probe":
+        if args.len() != 5:
+            return Some(Err(BackendError.runtime_error("rt_coverage_decision_probe takes five arguments", None)))
+        val decision_id = match args[0]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_decision_probe expects (int, bool, text, int, int)", None)))
+        val taken = match args[1]:
+            case Value.Bool(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_decision_probe expects (int, bool, text, int, int)", None)))
+        val file = match args[2]:
+            case Value.String(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_decision_probe expects (int, bool, text, int, int)", None)))
+        val line = match args[3]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_decision_probe expects (int, bool, text, int, int)", None)))
+        val col = match args[4]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_decision_probe expects (int, bool, text, int, int)", None)))
+        coverage_decision_probe(decision_id, taken, file, line, col)
+        return Some(Ok(Value.Unit))
+    if name == "rt_coverage_condition_probe":
+        if args.len() != 6:
+            return Some(Err(BackendError.runtime_error("rt_coverage_condition_probe takes six arguments", None)))
+        val decision_id = match args[0]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_condition_probe expects (int, int, bool, text, int, int)", None)))
+        val condition_id = match args[1]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_condition_probe expects (int, int, bool, text, int, int)", None)))
+        val taken = match args[2]:
+            case Value.Bool(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_condition_probe expects (int, int, bool, text, int, int)", None)))
+        val file = match args[3]:
+            case Value.String(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_condition_probe expects (int, int, bool, text, int, int)", None)))
+        val line = match args[4]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_condition_probe expects (int, int, bool, text, int, int)", None)))
+        val col = match args[5]:
+            case Value.Int(v): v
+            case _: return Some(Err(BackendError.type_error("rt_coverage_condition_probe expects (int, int, bool, text, int, int)", None)))
+        coverage_condition_probe(decision_id, condition_id, taken, file, line, col)
+        return Some(Ok(Value.Unit))
+    # An explicit array free (the frontend reclaims scratch roots, types.spl):
+    # an interpreter array is an immutable Value the caller simply stops naming,
+    # so there is nothing to reclaim (seed: sffi_array.rs rt_array_free_fn).
+    # Any other argument has no runtime array to free here: raise, never swallow.
+    if name == "rt_array_free":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_array_free takes one argument", None)))
+        match args[0]:
+            case Value.Array(_): return Some(Ok(Value.Unit))
+            case _: return Some(Err(BackendError.runtime_error("rt_array_free expects an array, got " + args[0].type_name(), None)))
+    if (name == "rt_bytes_u8_at" or name == "rt_typed_bytes_u8_at" or
+            name == "rt_typed_bytes_u8_unchecked"):
+        return Some(_interp_typed_bytes_le_abi(name, args, 1))
+    if (name == "rt_bytes_u32_le_at" or name == "rt_typed_bytes_u32_le_at" or
+            name == "rt_typed_bytes_u32_le_unchecked"):
+        return Some(_interp_typed_bytes_le_abi(name, args, 4))
+    if (name == "rt_bytes_u64_le_at" or name == "rt_typed_bytes_u64_le_at" or
+            name == "rt_typed_bytes_u64_le_unchecked"):
+        return Some(_interp_typed_bytes_le_abi(name, args, 8))
+    if name == "rt_typed_words_u32_at" or name == "rt_typed_words_u32_unchecked":
+        return Some(_interp_typed_words_at_abi(name, args, true))
+    if name == "rt_typed_words_u64_at" or name == "rt_typed_words_u64_unchecked":
+        return Some(_interp_typed_words_at_abi(name, args, false))
+    # Direct runtime dict membership check used by HIR SymbolTable scope lookup
+    # (hir_symbol_table_methods.spl:12). Mirrors C rt_core_dict_has(rt_core_as_dict(d), k).
+    if name == "rt_dict_contains":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_dict_contains takes two arguments", None)))
+        match args[0]:
+            case Value.Dict(entries):
+                match backend_dict_key_encode_v1(args[1]):
+                    case Some(k): return Some(Ok(Value.Bool(entries.has(k))))
+                    case None: return Some(Ok(Value.Bool(false)))
+            case _:
+                return Some(Ok(Value.Bool(false)))
+    # Interpreter Values are managed by the interpreter. There is no session
+    # arena or transient share window, so report the C ABI's inactive status.
+    if name == "rt_session_heap_id":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        return Some(Ok(Value.Int(0)))
+    if name == "rt_session_alloc_begin" or name == "rt_session_alloc_end" or
+            name == "rt_transient_heap_promote_share_begin" or name == "rt_transient_heap_promote_share_end":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_transient_heap_adopt":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_enum_box_free":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        # No native enum box is owned by this interpreter Value.
+        return Some(Ok(Value.Int(0)))
+    if name == "rt_transient_array_scope_begin" or name == "rt_transient_array_scope_pause" or name == "rt_transient_array_scope_end":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_transient_heap_promote":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_transient_heap_promote takes one argument", None)))
+        return Some(Ok(Value.Bool(true)))
+    if name == "rt_heap_ref_wellformed":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_heap_ref_wellformed takes one argument", None)))
+        match args[0]:
+            case Value.Nil:
+                return Some(Ok(Value.Bool(false)))
+            case Value.Unit:
+                return Some(Ok(Value.Bool(false)))
+            case Value.Bool(_):
+                return Some(Ok(Value.Bool(false)))
+            case Value.Int(_):
+                return Some(Ok(Value.Bool(false)))
+            case Value.Float(_):
+                return Some(Ok(Value.Bool(false)))
+            case _:
+                return Some(Ok(Value.Bool(true)))
+    if name == "rt_array_concat":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_array_concat takes two arguments", None)))
+        match (args[0], args[1]):
+            case (Value.Array(head), Value.Array(tail)):
+                var joined: [Value] = []
+                for item in head:
+                    joined.push(item)
+                for item in tail:
+                    joined.push(item)
+                if optional_return:
+                    return Some(Ok(backend_value_option_v1(Some(Value.Array(joined)))))
+                return Some(Ok(Value.Array(joined)))
+            case _:
+                if optional_return:
+                    return Some(Ok(backend_value_option_v1(None)))
+                return Some(Ok(Value.Nil))
+    if module_name == "lib.nogc_sync_mut.io.file_ops":
+        if name == "rt_file_write_text_at":
+            if args.len() != 3:
+                return Some(Err(BackendError.runtime_error("rt_file_write_text_at takes three arguments", None)))
+            match (args[0], args[1], args[2]):
+                case (Value.String(path), Value.Int(offset), Value.String(data)):
+                    # Preserve file_append's no-open contract across providers.
+                    if offset < 0:
+                        return Some(Ok(Value.Int(-1)))
+                    if data == "":
+                        return Some(Ok(Value.Int(0)))
+                    val written = unsafe(capabilities: [ffi]):
+                        rt_file_write_text_at(path, offset, data)
+                    return Some(Ok(Value.Int(written)))
+                case _:
+                    return Some(Err(BackendError.type_error("rt_file_write_text_at expects (text, int, text)", None)))
+        if name == "rt_file_read_regular_no_follow_bounded_bytes":
+            return Some(interpreter_bounded_binary_read_abi(args))
+        if name == "rt_dir_is_root_owned_no_follow_tagged_v1" and args.len() == 1:
+            match args[0]:
+                case Value.String(path):
+                    return Some(Ok(Value.Int(if dir_is_root_owned_no_follow(path): 1 else: 0)))
+                case _:
+                    return Some(Err(BackendError.type_error("Root-owned directory probe path must be text", None)))
+        if name == "rt_file_read_root_owned_no_follow_bounded_tagged_v1" and args.len() == 2:
+            match (args[0], args[1]):
+                case (Value.String(path), Value.Int(max_bytes)):
+                    match file_read_root_owned_no_follow_bounded_bytes(path, max_bytes):
+                        case Ok(bytes):
+                            var vals: [Value] = []
+                            for b in bytes:
+                                vals.push(Value.Int(b.to_i64()))
+                            return Some(Ok(Value.Array(vals)))
+                        case Err(_):
+                            return Some(Ok(Value.Nil))
+                case _:
+                    return Some(Err(BackendError.type_error("Root-owned bounded file read expects (text, int)", None)))
+        if name == "rt_file_apply_under_root_posix_mode" or name == "rt_file_apply_under_root_mode_tagged_v1":
+            return Some(interpreter_staged_mode_abi(args))
+        if name == "rt_file_read_regular_no_follow_last_failure" and args.len() == 0:
+            return Some(Ok(Value.Int(_read_no_follow_failure_code())))
+    if name == "rt_dir_is_real_no_follow" and module_name == "lib.nogc_sync_mut.io.dir_ops":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("No-follow directory probe takes one path", None)))
+        match args[0]:
+            case Value.String(path): return Some(Ok(Value.Bool(dir_is_real_no_follow(path))))
+            case _: return Some(Err(BackendError.type_error("No-follow directory probe path must be text", None)))
+    if name == "rt_process_run_bounded_bytes" or name.starts_with("rt_io_file_"):
+        if val r = interpreter_process_abi(name, args): return Some(r)
+        return interpreter_io_abi(name, args)
+    if name == "rt_string_data" or name == "rt_string_len":
+        if module_name == "lib.nogc_sync_mut.sffi.fs": return interpreter_io_abi(name, args)
+    if val core_res = interpreter_core_host_abi(name, args):
+        return Some(core_res)
+    if name == "spl_dlopen":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("spl_dlopen takes one argument", None)))
+        match args[0]:
+            case Value.String(path):
+                return Some(Ok(Value.Int(unsafe(capabilities: [ffi]): spl_dlopen(path))))
+            case _:
+                return Some(Err(BackendError.type_error("spl_dlopen path must be text", None)))
+    if name == "spl_dlsym":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("spl_dlsym takes two arguments", None)))
+        match (args[0], args[1]):
+            case (Value.Int(handle), Value.String(sym_name)):
+                return Some(Ok(Value.Int(unsafe(capabilities: [ffi, raw_ptr]): spl_dlsym(handle, sym_name))))
+            case _:
+                return Some(Err(BackendError.type_error("spl_dlsym expects (int, text)", None)))
+    if name == "spl_dlclose":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("spl_dlclose takes one argument", None)))
+        match args[0]:
+            case Value.Int(handle):
+                return Some(Ok(Value.Int(unsafe(capabilities: [ffi]): spl_dlclose(handle))))
+            case _:
+                return Some(Err(BackendError.type_error("spl_dlclose handle must be integer", None)))
+    if name == "spl_wffi_call_i64":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("spl_wffi_call_i64 takes three arguments", None)))
+        match (args[0], args[1], args[2]):
+            case (Value.Int(fptr), Value.Array(raw_vals), Value.Int(nargs)):
+                var wffi_args: [i64] = []
+                for v in raw_vals:
+                    match v:
+                        case Value.Int(n): wffi_args.push(n)
+                        case Value.Bool(b): wffi_args.push(if b: 1 else: 0)
+                        case _: return Some(Err(BackendError.type_error("spl_wffi_call_i64 args must contain integers", None)))
+                return Some(Ok(Value.Int(unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fptr, wffi_args, nargs))))
+            case _:
+                return Some(Err(BackendError.type_error("spl_wffi_call_i64 expects (int, array, int)", None)))
+    # sys_get_args (cli_args, io_runtime) had no arm: cli_get_args returned nil
+    # and the test-db side lane stopped at its args loop under P4. It is the
+    # same argument vector as rt_get_args, for every declaring module.
+    if name == "sys_get_args" or (name == "rt_get_args" and (module_name == "lib.nogc_sync_mut.sffi.system" or module_name == "lib.nogc_sync_mut.sffi.host" or module_name == "lib.nogc_sync_mut.src.config")):
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        var values: [Value] = []
+        for arg in program_args: values.push(Value.String(arg))
+        return Some(Ok(Value.Array(values)))
+    if module_name != "lib.nogc_sync_mut.sffi.collection_capture": return None
+    var expected = 0
+    if name == "spl_collection_capture_note_materialization": expected = 2
+    elif name == "spl_collection_capture_note_size" or name == "spl_collection_capture_note_lookup": expected = 3
+    elif name == "spl_collection_capture_note_hash_probe": expected = 4
+    elif name == "spl_collection_capture_note_filter": expected = 4
+    elif name == "spl_collection_capture_note_loop": expected = 3
+    else: return None
+    if args.len() != expected:
+        return Some(Err(BackendError.runtime_error("invalid collection capture ABI arity", None)))
+    var site = ""
+    var target = ""
+    match args[0]:
+        case Value.String(value): site = value
+        case _: return Some(Err(BackendError.type_error("collection capture site must be text", None)))
+    match args[1]:
+        case Value.String(value): target = value
+        case _: return Some(Err(BackendError.type_error("collection capture target must be text", None)))
+    var first: i64 = 0
+    var second: i64 = 0
+    if expected >= 3:
+        match args[2]:
+            case Value.Int(value): first = value
+            case _: return Some(Err(BackendError.type_error("collection capture count must be integer", None)))
+    if expected == 4:
+        match args[3]:
+            case Value.Int(value): second = value
+            case _: return Some(Err(BackendError.type_error("collection capture second count must be integer", None)))
+    if name == "spl_collection_capture_note_lookup" and first != 0 and first != 1:
+        return Some(Err(BackendError.runtime_error("collection capture hit must be zero or one", None)))
+    val accepted = if expected == 2:
+        collection_capture_note_materialization(site, target)
+    elif expected == 4:
+        if name == "spl_collection_capture_note_filter":
+            collection_capture_note_filter(site, target, first, second)
+        else:
+            collection_capture_note_hash_probe(site, target, first, second)
+    elif name == "spl_collection_capture_note_size":
+        collection_capture_note_size(site, target, first)
+    elif name == "spl_collection_capture_note_loop":
+        collection_capture_note_loop(site, target, first)
+    else:
+        collection_capture_note_lookup(site, target, first == 1)
+    Some(Ok(Value.Int(if accepted: 1 else: 0)))
+
+export interpreter_run_abi, interpreter_run_abi_typed

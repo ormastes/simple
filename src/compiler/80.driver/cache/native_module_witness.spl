@@ -1,0 +1,256 @@
+# Versioned per-module native object cache witness.
+
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerPlanV1}
+use common.plugin.aspect_params.{AspectParamsV1}
+use compiler.driver.cache.action_key.{
+    ActionDep, ResolutionProbe, action_key_sort_texts,
+    canon_field, canon_nat, canon_seq, canon_str,
+    dependency_interface_fold, resolution_witness_digest
+}
+
+struct NativeModuleResolutionFactV1:
+    import_id: text
+    probes: [ResolutionProbe]
+    selected: text
+    selected_count: i64
+    dir_generation: text
+    resolver_version: text
+
+struct NativeModuleLayoutFactV1:
+    owner_module_id: text
+    type_id: text
+    layout_digest: text
+    owner_count: i64
+
+struct NativeModuleConfigFactV1:
+    compiler_identity: text
+    target_identity: text
+    options_identity: text
+    provider_identity: text
+    # Emitter scheme tag (H2, 2026-10-17): the cross-module symbol-mangling
+    # scheme the producing compiler's LLVM emitter used. Objects produced
+    # under a different scheme are link-incompatible even when every content
+    # fact matches: the Rust seed mangles `lib.x.y__fn` while the pure-Simple
+    # emitter mangles `lib.x.y.fn` (dots), and a link mixing both spellings
+    # fails on the references into foreign-scheme objects (measured: stage3
+    # link, 36 undefined symbols whose underscore twins existed in the reused
+    # seed-built cache -- site-19, emission divergence 2026-10-17). Folding
+    # the scheme into the config fingerprint makes the witness mismatch
+    # automatically; a witness recorded without the tag (every seed-built and
+    # pre-H2 object) can never match a tagged expected witness, which is the
+    # required fail-closed rule: unknown emitter = foreign.
+    emitter_scheme: text
+
+# v2 is an explicitly isolated semantic namespace for complete plain leaves.
+# The actual emitted-MIR/fact owner derives blockers; this chooser is not an
+# admission authority and never changes the v1 transport config.
+enum NativePostMirLeafBlockerV2:
+    Dependency
+    Resolution
+    ExternalLayout
+    Static
+    Type
+    Initializer
+    Attribute
+    EnumMetadata
+    XRay
+    Macro
+    Aspect
+
+# None means unavailable evidence, not an empty initializer. The lowering
+# owner explicitly publishes Some(empty steps, empty emitted symbol) on an
+# ordinary module with no runtime initialization.
+fn native_module_post_mir_initializer_blockers_v2(module_name: text,
+        plan: MirInitializerPlanV1?) -> [NativePostMirLeafBlockerV2]:
+    if plan.is_none(): return [NativePostMirLeafBlockerV2.Initializer]
+    val emitted = plan.unwrap()
+    if emitted.module_identity != module_name or emitted.ordered_steps.len() != 0 or
+            emitted.emitted_init_symbol != "":
+        return [NativePostMirLeafBlockerV2.Initializer]
+    []
+
+# Only the canonical uninstructed aspect profile is a plain-leaf condition.
+# Ambient logging can weave even with no declared advice; coverage and
+# extension payloads are not proven leaf-local. Keep unknown policies on v1.
+fn native_module_post_mir_aspect_option_blockers_v2(params: AspectParamsV1) -> [NativePostMirLeafBlockerV2]:
+    val baseline = AspectParamsV1.defaults()
+    if params.log_calls or params.log_assignments or params.mcdc_mode != baseline.mcdc_mode or
+            params.mcdc_manifest_sha256 != baseline.mcdc_manifest_sha256 or
+            params.compile_log_level != baseline.compile_log_level or
+            params.runtime_log_level != baseline.runtime_log_level or
+            params.hdr.schema_name != baseline.hdr.schema_name or params.hdr.schema_major != baseline.hdr.schema_major or
+            params.hdr.schema_minor != baseline.hdr.schema_minor or params.hdr.present != baseline.hdr.present or
+            params.ext.len() != baseline.ext.len():
+        return [NativePostMirLeafBlockerV2.Aspect]
+    for index in 0..params.ext.len():
+        val actual = params.ext[index]
+        val expected = baseline.ext[index]
+        if actual.ext_name != expected.ext_name or actual.ext_major != expected.ext_major or
+                actual.payload_schema_hash != expected.payload_schema_hash or actual.payload.len() != expected.payload.len():
+            return [NativePostMirLeafBlockerV2.Aspect]
+        for byte_index in 0..actual.payload.len():
+            if actual.payload[byte_index] != expected.payload[byte_index]:
+                return [NativePostMirLeafBlockerV2.Aspect]
+    []
+
+fn native_module_post_mir_leaf_config_v2(transport: NativeModuleConfigFactV1,
+        semantic_options: text, blockers: [NativePostMirLeafBlockerV2]) -> NativeModuleConfigFactV1:
+    if not semantic_options.starts_with("post-mir-leaf-v2|") or blockers.len() != 0: return transport
+    NativeModuleConfigFactV1(..transport, options_identity: semantic_options)
+
+struct NativeModuleCacheWitnessV1:
+    schema_version: i64
+    module_id: text
+    mir_identity: text
+    dependency_fold: text
+    resolution_fold: text
+    cross_module_layout_fingerprint: text
+    config_fingerprint: text
+    valid: bool
+    reason: text
+
+    fn canonical_text() -> text:
+        if not self.valid:
+            return ""
+        canon_field("simple/native-module-cache-witness/v1", canon_seq([
+            canon_field("schemaVersion", canon_nat(self.schema_version)),
+            canon_field("moduleId", canon_str(self.module_id)),
+            canon_field("mirIdentity", canon_str(self.mir_identity)),
+            canon_field("dependencyFold", canon_str(self.dependency_fold)),
+            canon_field("resolutionFold", canon_str(self.resolution_fold)),
+            canon_field("crossModuleLayoutFingerprint",
+                canon_str(self.cross_module_layout_fingerprint)),
+            canon_field("configFingerprint", canon_str(self.config_fingerprint)),
+        ]))
+
+    fn digest() -> text:
+        val encoded = self.canonical_text()
+        if encoded == "": "" else: sha256_text(encoded)
+
+fn native_module_cache_witness_invalid_v1(reason: text) -> NativeModuleCacheWitnessV1:
+    NativeModuleCacheWitnessV1(
+        schema_version: 1, module_id: "", mir_identity: "",
+        dependency_fold: "", resolution_fold: "",
+        cross_module_layout_fingerprint: "", config_fingerprint: "",
+        valid: false, reason: reason)
+
+fn native_module_cache_witness_v1(
+    module_id: text, mir_identity: text, dependencies: [ActionDep],
+    resolutions: [NativeModuleResolutionFactV1],
+    layouts: [NativeModuleLayoutFactV1],
+    config: NativeModuleConfigFactV1 = NativeModuleConfigFactV1(
+        compiler_identity: "", target_identity: "", options_identity: "",
+        provider_identity: "", emitter_scheme: "")
+) -> NativeModuleCacheWitnessV1:
+    if module_id == "":
+        return native_module_cache_witness_invalid_v1("missing-module-id")
+    if mir_identity == "":
+        return native_module_cache_witness_invalid_v1("missing-mir-identity")
+    if config.compiler_identity == "" or config.target_identity == "" or
+       config.options_identity == "" or config.provider_identity == "":
+        return native_module_cache_witness_invalid_v1("missing-config-fact")
+    # Fail-closed: a witness production site that does not declare its emitter
+    # scheme produces an invalid witness (no cache reuse) instead of an
+    # untagged one (which a future gate change could accidentally admit).
+    if config.emitter_scheme == "":
+        return native_module_cache_witness_invalid_v1("missing-emitter-scheme")
+
+    var dependency_rows: [text] = []
+    var dependency_ids: [text] = []
+    for dependency in dependencies:
+        if dependency.module_id == "" or dependency.iface_digest == "":
+            return native_module_cache_witness_invalid_v1("missing-dependency-fact")
+        if dependency_ids.contains(dependency.module_id):
+            return native_module_cache_witness_invalid_v1("ambiguous-dependency-fact")
+        dependency_ids.push(dependency.module_id)
+        dependency_rows.push(
+            canon_str(dependency.module_id) + "=" + canon_str(dependency.iface_digest))
+
+    var resolution_rows: [text] = []
+    var import_ids: [text] = []
+    var import_digests: [text] = []
+    for resolution in resolutions:
+        if resolution.import_id == "" or resolution.selected == "" or
+           resolution.dir_generation == "" or resolution.resolver_version == "" or
+           resolution.probes.len() == 0:
+            return native_module_cache_witness_invalid_v1("missing-resolution-fact")
+        if resolution.selected_count != 1:
+            return native_module_cache_witness_invalid_v1("ambiguous-resolution-fact")
+        val digest = resolution_witness_digest(
+            resolution.probes, resolution.selected,
+            resolution.dir_generation, resolution.resolver_version)
+        # A module may import one target on several `use` lines (`use m.{a}`
+        # then `use m.{b}`, or `use m (...)` beside `export use m.{...}`); the
+        # resolver then records one trace per line with the same import id.
+        # A repeat that resolved exactly as the first one (same ordered probes,
+        # selection, directory generation and resolver version) states nothing
+        # new and is folded once; the items each line imports are bound by the
+        # dependency fold, which unions them per target. A repeat that resolved
+        # differently is a real ambiguity and stays invalid.
+        var seen_at = -1
+        var slot = 0
+        while slot < import_ids.len():
+            if import_ids[slot] == resolution.import_id:
+                seen_at = slot
+            slot = slot + 1
+        if seen_at >= 0:
+            if import_digests[seen_at] != digest:
+                return native_module_cache_witness_invalid_v1("ambiguous-resolution-fact")
+            continue
+        import_ids.push(resolution.import_id)
+        import_digests.push(digest)
+        resolution_rows.push(canon_field("import", canon_str(resolution.import_id)) +
+            canon_field("witness", canon_str(digest)))
+
+    var layout_rows: [text] = []
+    var layout_ids: [text] = []
+    for layout in layouts:
+        if layout.owner_module_id == "" or layout.type_id == "" or
+           layout.layout_digest == "":
+            return native_module_cache_witness_invalid_v1("missing-layout-fact")
+        val layout_id = layout.owner_module_id + "::" + layout.type_id
+        if layout.owner_count != 1 or layout_ids.contains(layout_id):
+            return native_module_cache_witness_invalid_v1("ambiguous-layout-fact")
+        layout_ids.push(layout_id)
+        layout_rows.push(canon_seq([
+            canon_field("owner", canon_str(layout.owner_module_id)),
+            canon_field("type", canon_str(layout.type_id)),
+            canon_field("layout", canon_str(layout.layout_digest)),
+        ]))
+
+    val sorted_resolutions = action_key_sort_texts(resolution_rows)
+    val sorted_layouts = action_key_sort_texts(layout_rows)
+    NativeModuleCacheWitnessV1(
+        schema_version: 1, module_id: module_id, mir_identity: mir_identity,
+        dependency_fold: dependency_interface_fold(dependency_rows),
+        resolution_fold: sha256_text(canon_field(
+            "simple/native-resolution-set/v1", canon_seq(sorted_resolutions))),
+        cross_module_layout_fingerprint: sha256_text(canon_field(
+            "simple/cross-module-layouts/v1", canon_seq(sorted_layouts))),
+        config_fingerprint: sha256_text(canon_field(
+            "simple/native-module-config/v1", canon_seq([
+                canon_field("compiler", canon_str(config.compiler_identity)),
+                canon_field("target", canon_str(config.target_identity)),
+                canon_field("options", canon_str(config.options_identity)),
+                canon_field("provider", canon_str(config.provider_identity)),
+                canon_field("emitter", canon_str(config.emitter_scheme)),
+            ]))),
+        valid: true, reason: "ok")
+
+# The pure-Simple compiler's cross-module symbol scheme (dotted qualified
+# names, `mir_provider_callable_identity` / the MirToLlvm qualifier). Any
+# producer with a different scheme (the Rust seed's `__` mangling, a future
+# renamed scheme) must not share native-cache objects with this compiler.
+pub val NATIVE_CACHE_EMITTER_SCHEME_V1: text = "pure-simple-dotted-v1"
+
+export NATIVE_CACHE_EMITTER_SCHEME_V1
+export NativeModuleResolutionFactV1, NativeModuleLayoutFactV1
+export NativeModuleConfigFactV1
+export NativeModuleCacheWitnessV1, native_module_cache_witness_invalid_v1
+export native_module_cache_witness_v1
+
+export NativePostMirLeafBlockerV2
+export native_module_post_mir_leaf_config_v2
+export native_module_post_mir_initializer_blockers_v2
+export native_module_post_mir_aspect_option_blockers_v2

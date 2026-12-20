@@ -1,0 +1,63 @@
+"""Internal cold construction of a standby signed Tile owner."""
+
+use common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef, sosix_capability_ref_is_valid}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_init}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.cuda_tile_gemm.{cuda_tile_aot_device_refusal_v1}
+use std.gc_async_mut.processing.tile_aot_binding_v1.{ProcessingTileAotDeploymentV1,
+    ProcessingTileAotCleanupV1, ProcessingTileAotBindAttemptV1, processing_bind_tile_aot_for_activation_v1}
+use std.nogc_sync_mut.kernel_plugin.generation.{KpfGenerationTable}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1}
+use std.nogc_sync_mut.sffi.dynlib_generation_v1.{DynlibGenerationHostV1}
+
+pub(package) enum ProcessingTileAotStandbyAttemptV1:
+    Staged(ConfiguredSosixProcessingExecutor)
+    Refused(text)
+    Retained(ProcessingTileAotCleanupV1, text)
+
+# The caller supplies deployment authority for this SOSIX capability and
+# owns activation. This helper stages one executor; it never replaces the
+# active environment publication. The raw invocation never leaves this scope.
+@unsafe(reason: "stages an authenticated native provider for one exclusive configured owner", capabilities: [ffi, raw_ptr])
+# @allow(primitive_api) SOSIX slot index, signed registry revision and native CUDA identity preserve their owner-issued representations.
+pub(package) fn processing_open_standby_tile_aot_v1(
+    session: SosixCapabilityRef, profile: ProcessingBackendProfile, slot_index: u32,
+    deployment: ProcessingTileAotDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+    provider_id: KpfId128, composition_digest: KpfDigest256, registry_revision: u64,
+    expected_cuda_identity: i64
+) -> ProcessingTileAotStandbyAttemptV1:
+    if profile != ProcessingBackendProfile.CudaStrict and profile != ProcessingBackendProfile.CudaHybrid:
+        return ProcessingTileAotStandbyAttemptV1.Refused("tile-aot-required-cuda-profile")
+    if not sosix_capability_ref_is_valid(session):
+        return ProcessingTileAotStandbyAttemptV1.Refused("invalid-processing-binding")
+    if expected_cuda_identity <= 0:
+        return ProcessingTileAotStandbyAttemptV1.Refused("tile-aot-cuda-device-identity-required")
+    if cuda_init() != CUDA_SUCCESS:
+        return ProcessingTileAotStandbyAttemptV1.Refused("tile-aot-cuda-admission-init-failed")
+    # Enumeration initializes the driver without creating a CUDA context.
+    val refusal = cuda_tile_aot_device_refusal_v1(expected_cuda_identity, 0)
+    if refusal != "":
+        return ProcessingTileAotStandbyAttemptV1.Refused(refusal)
+    # A fresh host confines mapping and rollback to this candidate. The
+    # configured executor retains it via its sole invocation after success.
+    val host = DynlibGenerationHostV1.create(KpfGenerationTable.create(1u32, 1u32))
+    val bound = unsafe(capabilities: [ffi, raw_ptr]):
+        processing_bind_tile_aot_for_activation_v1(deployment, trust_roots, host,
+            provider_id, composition_digest, registry_revision)
+    var invocation = match bound:
+        case ProcessingTileAotBindAttemptV1.Bound(value): value
+        case ProcessingTileAotBindAttemptV1.Refused(error): return ProcessingTileAotStandbyAttemptV1.Refused(error)
+        case ProcessingTileAotBindAttemptV1.Retained(cleanup, error):
+            return ProcessingTileAotStandbyAttemptV1.Retained(cleanup, error)
+    val opened = unsafe(capabilities: [ffi]):
+        ConfiguredSosixProcessingExecutor.open_required_tile_aot(session, profile, slot_index,
+            invocation, expected_cuda_identity)
+    match opened:
+        case Ok(owner): ProcessingTileAotStandbyAttemptV1.Staged(owner)
+        case Err(error):
+            if not invocation.retire():
+                return ProcessingTileAotStandbyAttemptV1.Retained(ProcessingTileAotCleanupV1.Pinned(invocation),
+                    "tile-aot-standby-retirement-unconfirmed: {error}")
+            ProcessingTileAotStandbyAttemptV1.Refused(error)

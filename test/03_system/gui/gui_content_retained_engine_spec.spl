@@ -1,0 +1,305 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 60%
+# @cover src/os/compositor/host_compositor_core.spl 2%
+# @tag: system, gui, wm, engine2d, vulkan, gpu_offload, memory
+"""GPU-selected GUI content windows reuse one retained Engine2D per window.
+
+Since PR #13128 the hosted compositor renders GUI-session windows on its
+selected Engine2D backend. The first form created and shut down a GPU engine
+for every window on every frame. The compositor now keeps one engine per
+GPU-rendered GUI window in `gui_content_engines`:
+
+- steady-state frames reuse the engine: `engines_created` stays 1 per window
+  and the device handle on the receipt is the same every frame (a frame that
+  stays on the executor's device since 2026-12-03, `device_resident`), while every
+  frame still matches the software oracle pixel for pixel;
+- the engine is released when the window closes, and replaced when its size
+  changes; the retained count always equals the GPU window count;
+- the CPU default path retains nothing.
+
+A host without a viable Vulkan device prints `not exercised` for the Vulkan
+cases; it never passes silently.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent, UITree}
+use common.window_protocol.geometry.{Size}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_compositor_entry.{HostCompositor}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW, COMP_RESIZE}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentBackendFrame, GuiContentEngineCache, gui_session_content_frame_on_backend
+}
+
+val DESK_W: i32 = 320
+val DESK_H: i32 = 240
+# Window 160x120 -> content 152x84 (8px frame, 36px title + border).
+val CONTENT_W: i32 = 152
+val CONTENT_H: i32 = 84
+
+fn gui_tree() -> UITree:
+    build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", true),
+    ]))
+
+fn add_gui_window(comp: HostCompositor, window_id: i64, x: i32):
+    var c = comp
+    c.apply_bridge_request(
+        window_id, 10, COMP_CREATE_WINDOW.to_i64(), 0, "GUI", x, 20, 160, 120,
+        "", 99, "wm.gui")
+    expect(c.attach_window_gui_tree(window_id, gui_tree())).to_equal(true)
+
+fn second_tree() -> UITree:
+    build_tree(column("root", [
+        label("title", "Network"),
+        checkbox("wifi", "Wi-Fi", false),
+        row("actions", [button("apply", "Apply", "accept")]),
+    ]))
+
+fn software_oracle(w: i32, h: i32) -> GuiContentBackendFrame:
+    software_oracle_of(gui_tree(), w, h)
+
+fn software_oracle_of(tree: UITree, w: i32, h: i32) -> GuiContentBackendFrame:
+    var session = UISession.new(tree)
+    session.dispatch(UIEvent.Resize(w, h))
+    gui_session_content_frame_on_backend(
+        session, "1", "", 0, 0, w, h, 1, 1, [], "software")
+
+fn render_once(comp: HostCompositor, executor: Engine2dCompositorBackend):
+    var c = comp
+    c.dirty.add_full_screen(DESK_W, DESK_H)
+    expect(c.render_frame_engine2d(executor)).to_equal(true)
+
+# Pixels of window 1's content rect (window at (20, 20): 4 px frame, 32 px
+# title) that differ from `oracle`; -1 when the desktop is not a full frame.
+fn content_mismatches(desktop: [u32], oracle: [u32]) -> i64:
+    if desktop.len() != (DESK_W * DESK_H).to_i64() or oracle.len() != (CONTENT_W * CONTENT_H).to_i64():
+        return -1
+    var bad: i64 = 0
+    var row_i: i32 = 0
+    while row_i < CONTENT_H:
+        var col: i32 = 0
+        while col < CONTENT_W:
+            if desktop[(20 + 32 + row_i) * DESK_W + 20 + 4 + col] != oracle[row_i * CONTENT_W + col]:
+                bad = bad + 1
+            col = col + 1
+        row_i = row_i + 1
+    bad
+
+fn vulkan_live() -> bool:
+    backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan"))
+
+describe "GPU-selected GUI content windows reuse a retained engine":
+    it "creates one engine per window and reuses it across frames, oracle-exact":
+        # @req REQ-2D-OFFLOAD-002
+        if not vulkan_live():
+            print "[lane] gui-retained vulkan: not exercised (probe not initialized)"
+        else:
+            val _theme = install_default_host_wm_theme()
+            val oracle = software_oracle(CONTENT_W, CONTENT_H)
+            var comp = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+            add_gui_window(comp, 1, 20)
+            val executor = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+            step("Render four frames of one Vulkan-selected GUI window")
+            var handles: [i64] = []
+            var frame = 0
+            while frame < 4:
+                render_once(comp, executor)
+                expect(comp.gui_content_receipts.len()).to_equal(1)
+                val got = comp.gui_content_receipts[0]
+                expect(got.resolved_backend).to_equal("vulkan")
+                expect(got.gpu_fallback_reason).to_equal("")
+                # The executor is on the window's device, so the frame stays
+                # there: no pixels on the receipt, and the oracle check is
+                # made on the composited desktop.
+                expect(got.readback_source).to_equal("device_resident")
+                expect(got.pixel_count).to_equal(0)
+                expect(content_mismatches(comp.pure_simple_pixel_buffer(), oracle.frame.pixels)).to_equal(0)
+                handles.push(got.backend_handle)
+                frame = frame + 1
+            step("One device for the window, the same handle every frame")
+            print "[lane] gui-retained vulkan: exercised created={comp.gui_content_engines.engines_created} live={comp.gui_content_engines.live_count()} handles={handles}"
+            expect(comp.gui_content_engines.engines_created).to_equal(1)
+            expect(comp.gui_content_engines.live_count()).to_equal(1)
+            expect(handles[3]).to_equal(handles[0])
+            step("A resize replaces the engine; the old one is released")
+            comp.apply_bridge_request(
+                2, 10, COMP_RESIZE.to_i64(), 1, "", 0, 0, 200, 140, "", 99, "wm.gui")
+            render_once(comp, executor)
+            render_once(comp, executor)
+            expect(comp.gui_content_engines.engines_created).to_equal(2)
+            expect(comp.gui_content_engines.engines_released).to_equal(1)
+            expect(comp.gui_content_engines.live_count()).to_equal(1)
+            comp.release_gui_content_engines()
+            expect(comp.gui_content_engines.live_count()).to_equal(0)
+            executor.shutdown()
+            reset_wm_chrome_theme()
+
+    it "keeps the retained engine count equal to the GPU window count":
+        # @req REQ-2D-OFFLOAD-002
+        if not vulkan_live():
+            print "[lane] gui-retained vulkan windows: not exercised (probe not initialized)"
+        else:
+            val _theme = install_default_host_wm_theme()
+            var comp = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+            add_gui_window(comp, 1, 10)
+            add_gui_window(comp, 2, 150)
+            val executor = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+            step("Two GUI windows over three frames: two engines, created once each")
+            render_once(comp, executor)
+            render_once(comp, executor)
+            render_once(comp, executor)
+            expect(comp.gui_content_receipts.len()).to_equal(2)
+            expect(comp.gui_content_engines.engines_created).to_equal(2)
+            expect(comp.gui_content_engines.live_count()).to_equal(2)
+            step("Closing a window releases its engine")
+            comp.destroy_window(1)
+            render_once(comp, executor)
+            expect(comp.gui_content_engines.live_count()).to_equal(1)
+            expect(comp.gui_content_engines.engines_released).to_equal(1)
+            expect(comp.gui_content_engines.engines_created).to_equal(2)
+            comp.release_gui_content_engines()
+            expect(comp.gui_content_engines.live_count()).to_equal(0)
+            executor.shutdown()
+            reset_wm_chrome_theme()
+
+    it "drops a retained engine that fails a frame and falls back to CPU visibly":
+        # @req REQ-2D-OFFLOAD-002
+        if not vulkan_live():
+            print "[lane] gui-retained vulkan failure: not exercised (probe not initialized)"
+        else:
+            val _theme = install_default_host_wm_theme()
+            val oracle = software_oracle(CONTENT_W, CONTENT_H)
+            var comp = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+            add_gui_window(comp, 1, 20)
+            val executor = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+            render_once(comp, executor)
+            expect(comp.gui_content_engines.live_count()).to_equal(1)
+            step("The retained device fails mid-life (poisoned font surface)")
+            var retained = comp.gui_content_engines.engines[0]
+            retained._poison_vulkan_font_surface([])
+            comp.gui_content_engines.engines[0] = retained
+            render_once(comp, executor)
+            val failed = comp.gui_content_receipts[0]
+            expect(failed.resolved_backend).to_equal("cpu")
+            expect(failed.gpu_fallback_reason).to_contain("vulkan-font-poisoned")
+            expect(failed.frame_checksum).to_equal(oracle.frame.checksum)
+            expect(comp.gui_content_engines.live_count()).to_equal(0)
+            expect(comp.gui_content_engines.engines_released).to_equal(1)
+            step("The next frame creates a fresh device and is back on Vulkan")
+            render_once(comp, executor)
+            val back = comp.gui_content_receipts[0]
+            expect(back.readback_source).to_equal("device_resident")
+            expect(back.gpu_fallback_reason).to_equal("")
+            expect(comp.gui_content_engines.engines_created).to_equal(2)
+            expect(comp.gui_content_engines.live_count()).to_equal(1)
+            comp.release_gui_content_engines()
+            executor.shutdown()
+            reset_wm_chrome_theme()
+
+    it "resets clip, mask and pending compute before reusing a retained engine":
+        # @req REQ-2D-OFFLOAD-002
+        # One stale state per case: combining a mask with a draw on Vulkan
+        # latches a CPU fallback at injection time (a device failure the
+        # cache correctly drops), which would hide what the reset fixes.
+        # Without the reset a stale clip silently produced wrong pixels and a
+        # stale mask demoted the frame to cpu_mirror.
+        if not vulkan_live():
+            print "[lane] gui-retained vulkan reset: not exercised (probe not initialized)"
+        else:
+            val _theme = install_default_host_wm_theme()
+            val oracle = software_oracle(CONTENT_W, CONTENT_H)
+            for stale_state in ["clip", "mask", "pending-draw"]:
+                var cache = GuiContentEngineCache.empty()
+                var s1 = UISession.new(gui_tree())
+                s1.dispatch(UIEvent.Resize(CONTENT_W, CONTENT_H))
+                val first = cache.render_selected(
+                    s1, "1", "", 0, 0, CONTENT_W, CONTENT_H, 1, 1, [], "vulkan")
+                expect(first.frame.checksum).to_equal(oracle.frame.checksum)
+                step("Frame N leaves one stale state on the retained engine")
+                var stale = cache.engines[0]
+                if stale_state == "clip":
+                    stale.set_clip(0, 0, 8, 8)
+                elif stale_state == "mask":
+                    stale.set_mask([0u8; 64], 8, 8)
+                else:
+                    stale.draw_rect_filled(0, 0, 4, 4, 0xFFFF0000u32)
+                cache.engines[0] = stale
+                step("Frame N+1 on the same engine is a device frame equal to the oracle")
+                var s2 = UISession.new(gui_tree())
+                s2.dispatch(UIEvent.Resize(CONTENT_W, CONTENT_H))
+                val second = cache.render_selected(
+                    s2, "1", "", 0, 0, CONTENT_W, CONTENT_H, 2, 2, [], "vulkan")
+                var diff: i64 = 0
+                if second.frame.pixels.len() != oracle.frame.pixels.len():
+                    diff = oracle.frame.pixels.len()
+                else:
+                    var i: i64 = 0
+                    while i < oracle.frame.pixels.len():
+                        if second.frame.pixels[i] != oracle.frame.pixels[i]:
+                            diff = diff + 1
+                        i = i + 1
+                print "[lane] gui-retained vulkan reset {stale_state}: exercised source={second.readback.source} mismatches={diff}"
+                expect(cache.engines_created).to_equal(1)
+                expect(second.gpu_fallback_reason).to_equal("")
+                expect(second.readback.source).to_equal("device_readback")
+                expect(diff).to_equal(0)
+                cache.release_all()
+            reset_wm_chrome_theme()
+
+    it "retains one CPU engine per software window and nothing for an unavailable backend":
+        # @req REQ-2D-OFFLOAD-002
+        # A fresh CPU engine per frame re-loads the GUI face and the seed JIT
+        # never frees those copies (~20 MB per window per frame,
+        # doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md),
+        # so CPU windows keep one engine like GPU windows do.
+        val _theme = install_default_host_wm_theme()
+        step("Software-selected compositor: CPU frames on one retained CPU engine, oracle-exact")
+        var comp = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+        add_gui_window(comp, 1, 20)
+        val executor = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "software")
+        val oracle = software_oracle(CONTENT_W, CONTENT_H)
+        render_once(comp, executor)
+        render_once(comp, executor)
+        render_once(comp, executor)
+        val receipt = comp.gui_content_receipts[0]
+        expect(receipt.resolved_backend).to_equal("cpu")
+        expect(receipt.frame_checksum).to_equal(oracle.frame.checksum)
+        expect(comp.gui_content_engines.engines_created).to_equal(1)
+        expect(comp.gui_content_engines.live_count()).to_equal(1)
+        step("New content on the same retained CPU engine still matches its own oracle")
+        val second_oracle = software_oracle_of(second_tree(), CONTENT_W, CONTENT_H)
+        expect(second_oracle.frame.checksum == oracle.frame.checksum).to_equal(false)
+        expect(comp.attach_window_gui_tree(1, second_tree())).to_equal(true)
+        render_once(comp, executor)
+        val changed = comp.gui_content_receipts[0]
+        expect(changed.frame_checksum).to_equal(second_oracle.frame.checksum)
+        expect(comp.gui_content_engines.engines_created).to_equal(1)
+        expect(comp.gui_content_engines.live_count()).to_equal(1)
+        comp.gui_content_engines.release_all()
+        expect(comp.gui_content_engines.live_count()).to_equal(0)
+        executor.shutdown()
+        step("A selected backend that cannot be created falls back to CPU and retains nothing")
+        var failing = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+        add_gui_window(failing, 1, 20)
+        var engine = Engine2D.create_with_backend(DESK_W, DESK_H, "cpu")
+        engine.selected_backend_name = "no-such-gpu"
+        val bad = Engine2dCompositorBackend.create(engine)
+        render_once(failing, bad)
+        val got = failing.gui_content_receipts[0]
+        expect(got.resolved_backend).to_equal("cpu")
+        expect(got.gpu_fallback_reason).to_contain("no-such-gpu")
+        expect(got.pixel_count).to_equal((CONTENT_W * CONTENT_H).to_i64())
+        expect(failing.gui_content_engines.engines_created).to_equal(0)
+        expect(failing.gui_content_engines.live_count()).to_equal(0)
+        bad.shutdown()
+        reset_wm_chrome_theme()

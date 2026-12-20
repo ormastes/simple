@@ -1,0 +1,308 @@
+#!/bin/sh
+# Aggregate status for the full HTML/CSS rendering objective.
+# This is intentionally non-launching: it reuses the SSpec inventory and the
+# rendered fixture manifest evidence, then reports whether the full CSS
+# inventory is actually rendered or still only inventoried.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$ROOT_DIR"
+
+BUILD_DIR="${BUILD_DIR:-build/html_css_full_rendering_goal_status}"
+REPORT_PATH="${REPORT_PATH:-doc/09_report/html_css_full_rendering_goal_status_$(date -u +%F).md}"
+OUT_ENV="$BUILD_DIR/evidence.env"
+STRICT=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --strict)
+            STRICT=1
+            ;;
+        *)
+            echo "unknown argument: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+
+mkdir -p "$BUILD_DIR" "$(dirname -- "$REPORT_PATH")"
+
+_HCFR_CR=$(printf '\r')
+
+value_of_into() {
+    _voi_var=$1
+    _voi_prefix="$2="
+    _voi_file=$3
+    _voi_val=""
+    if [ -r "$_voi_file" ]; then
+        while IFS= read -r _voi_line || [ -n "$_voi_line" ]; do
+            _voi_line="${_voi_line%$_HCFR_CR}"
+            case "$_voi_line" in
+                "$_voi_prefix"*) _voi_val="${_voi_line#"$_voi_prefix"}" ;;
+            esac
+        done < "$_voi_file"
+    fi
+    eval "$_voi_var=\$_voi_val"
+}
+
+value_of() {
+    value_of_into _vo_res "$1" "$2"
+    printf '%s\n' "$_vo_res"
+}
+
+
+to_int() {
+    value="$1"
+    case "$value" in
+        ''|*[!0-9]*)
+            echo 0
+            ;;
+        *)
+            echo "$value"
+            ;;
+    esac
+}
+
+current_source_revision() {
+    if [ "${GUI_WEB_2D_SOURCE_REVISION:-}" != "" ]; then
+        echo "$GUI_WEB_2D_SOURCE_REVISION"
+    elif command -v jj >/dev/null 2>&1 && jj root >/dev/null 2>&1; then
+        jj log -r @ --no-graph --no-pager -T 'commit_id.short(12) ++ "\n"' 2>/dev/null | tail -n 1 || echo unknown
+    elif command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        git rev-parse --short=12 HEAD 2>/dev/null || echo unknown
+    else
+        echo unknown
+    fi
+}
+
+SOURCE_REVISION="${SOURCE_REVISION:-$(current_source_revision)}"
+
+configured_sspec_env="${HTML_CSS_TRACEABILITY_EVIDENCE_ENV:-}"
+configured_render_env="${HTML_CSS_RENDERING_MANIFEST_TRACEABILITY_ENV:-}"
+sspec_env="${configured_sspec_env:-$BUILD_DIR/sspec-traceability/evidence.env}"
+render_env="${configured_render_env:-$BUILD_DIR/rendering-manifest/evidence.env}"
+sspec_code=127
+render_code=127
+
+set +e
+if [ -n "$configured_sspec_env" ]; then
+    if [ -s "$sspec_env" ]; then
+        sspec_code=0
+    else
+        sspec_code=1
+    fi
+else
+    rm -f "$sspec_env"
+    BUILD_DIR="$BUILD_DIR/sspec-traceability" \
+    REPORT_PATH="$BUILD_DIR/sspec-traceability/report.md" \
+        sh scripts/check/check-html-css-sspec-traceability.shs >"$BUILD_DIR/sspec-traceability.out" 2>&1
+    sspec_code=$?
+fi
+
+if [ -n "$configured_render_env" ]; then
+    if [ -s "$render_env" ]; then
+        render_code=0
+    else
+        render_code=1
+    fi
+else
+    rm -f "$render_env"
+    BUILD_DIR="$BUILD_DIR/rendering-manifest" \
+    REPORT_PATH="$BUILD_DIR/rendering-manifest/report.md" \
+    HTML_CSS_RENDERING_MANIFEST_FETCH="${HTML_CSS_RENDERING_MANIFEST_FETCH:-0}" \
+        sh scripts/check/check-html-css-rendering-manifest-traceability.shs >"$BUILD_DIR/rendering-manifest.out" 2>&1
+    render_code=$?
+fi
+set -e
+
+value_of_into sspec_status html_css_sspec_traceability_status "$sspec_env"
+value_of_into sspec_reason html_css_sspec_traceability_reason "$sspec_env"
+value_of_into html_total html_css_sspec_traceability_html_tag_count "$sspec_env"
+value_of_into html_required html_css_sspec_traceability_required_html_tag_count "$sspec_env"
+value_of_into css_total html_css_sspec_traceability_css_property_count "$sspec_env"
+value_of_into css_required_min html_css_sspec_traceability_required_css_property_min_count "$sspec_env"
+value_of_into implemented_total html_css_sspec_traceability_implemented_css_property_count "$sspec_env"
+value_of_into unsupported_total html_css_sspec_traceability_unsupported_css_property_count "$sspec_env"
+value_of_into unsupported_properties html_css_sspec_traceability_unsupported_css_properties "$sspec_env"
+
+value_of_into render_status html_css_rendering_manifest_traceability_status "$render_env"
+value_of_into render_reason html_css_rendering_manifest_traceability_reason "$render_env"
+value_of_into render_scope html_css_rendering_manifest_traceability_evidence_scope "$render_env"
+value_of_into render_html_total html_css_rendering_manifest_traceability_html_tag_count "$render_env"
+value_of_into render_html_covered html_css_rendering_manifest_traceability_html_tag_covered_count "$render_env"
+value_of_into render_html_missing html_css_rendering_manifest_traceability_html_tag_missing "$render_env"
+render_css_scope="implemented-simple-web-css"
+value_of_into render_css_total html_css_rendering_manifest_traceability_css_property_count "$render_env"
+value_of_into render_css_covered html_css_rendering_manifest_traceability_css_property_covered_count "$render_env"
+value_of_into render_css_missing html_css_rendering_manifest_traceability_css_property_missing "$render_env"
+value_of_into manifest_case_count html_css_rendering_manifest_traceability_manifest_case_count "$render_env"
+value_of_into manifest_required_case_count html_css_rendering_manifest_traceability_required_manifest_case_count "$render_env"
+
+if [ "$sspec_status" = "" ]; then
+    sspec_status="fail"
+fi
+if [ "$sspec_reason" = "" ]; then
+    sspec_reason="html-css-sspec-traceability-failed"
+fi
+if [ "$render_status" = "" ]; then
+    render_status="fail"
+fi
+if [ "$render_reason" = "" ]; then
+    render_reason="html-css-rendering-manifest-traceability-failed"
+fi
+
+# Fixture structure establishes traceability. Rendered-feature counts require a
+# bound verdict from the production render oracle for each inventory row.
+html_status="incomplete"
+implemented_css_status="incomplete"
+full_css_status="incomplete"
+animation_css_status="incomplete"
+
+animation_properties=""
+animation_css_total=0
+_old_ifs=$IFS
+IFS=','
+for _ap in $unsupported_properties; do
+    case "$_ap" in
+        animation|animation-*|transition|transition-*|transform|transform-*)
+            if [ -n "$animation_properties" ]; then
+                animation_properties="$animation_properties,$_ap"
+            else
+                animation_properties="$_ap"
+            fi
+            animation_css_total=$((animation_css_total + 1))
+            ;;
+    esac
+done
+IFS=$_old_ifs
+animation_css_unrendered=0
+if [ "$animation_css_total" -gt 0 ]; then
+    animation_css_unrendered="$animation_css_total"
+fi
+
+status="pass"
+reason="pass"
+if [ "$sspec_status" != "pass" ]; then
+    status="fail"
+    reason="$sspec_reason"
+elif [ "$render_status" != "pass" ]; then
+    status="fail"
+    reason="$render_reason"
+elif [ "$render_scope" != "fixture-structure" ]; then
+    status="fail"
+    reason="rendering-manifest-evidence-scope-unrecognized"
+else
+    status="incomplete"
+    reason="per-feature-rendering-evidence-unavailable"
+fi
+
+_html_ready_reason="html-rendering-incomplete"
+[ "$html_status" = "pass" ] && _html_ready_reason="pass"
+_impl_css_ready_reason="implemented-css-rendering-incomplete"
+[ "$implemented_css_status" = "pass" ] && _impl_css_ready_reason="pass"
+_full_css_ready_reason="full-css-rendering-incomplete"
+[ "$full_css_status" = "pass" ] && _full_css_ready_reason="pass"
+
+{
+    echo "html_css_full_rendering_goal_status=$status"
+    echo "html_css_full_rendering_goal_reason=$reason"
+    echo "html_css_full_rendering_goal_source_revision=$SOURCE_REVISION"
+    echo "gui_web_2d_evidence_source_revision=$SOURCE_REVISION"
+    echo "html_css_full_rendering_goal_ready_status=$status"
+    echo "html_css_full_rendering_goal_ready_reason=$reason"
+    echo "html_css_full_rendering_goal_sspec_command=sh scripts/check/check-html-css-sspec-traceability.shs"
+    echo "html_css_full_rendering_goal_sspec_exit_code=$sspec_code"
+    echo "html_css_full_rendering_goal_sspec_status=$sspec_status"
+    echo "html_css_full_rendering_goal_sspec_reason=$sspec_reason"
+    echo "html_css_full_rendering_goal_rendering_manifest_command=sh scripts/check/check-html-css-rendering-manifest-traceability.shs"
+    echo "html_css_full_rendering_goal_rendering_manifest_exit_code=$render_code"
+    echo "html_css_full_rendering_goal_rendering_manifest_status=$render_status"
+    echo "html_css_full_rendering_goal_rendering_manifest_reason=$render_reason"
+    echo "html_css_full_rendering_goal_rendering_manifest_evidence_scope=$render_scope"
+    echo "html_css_full_rendering_goal_html_tag_status=$html_status"
+    echo "html_css_full_rendering_goal_all_html_elements_ready_status=$html_status"
+    echo "html_css_full_rendering_goal_all_html_elements_ready_reason=$_html_ready_reason"
+    echo "html_css_full_rendering_goal_html_tag_total_count=$html_total"
+    echo "html_css_full_rendering_goal_html_tag_required_count=$html_required"
+    echo "html_css_full_rendering_goal_html_tag_fixture_count=$render_html_covered"
+    echo "html_css_full_rendering_goal_html_tag_rendered_count=0"
+    echo "html_css_full_rendering_goal_html_tag_missing=$render_html_missing"
+    echo "html_css_full_rendering_goal_implemented_css_status=$implemented_css_status"
+    echo "html_css_full_rendering_goal_all_implemented_css_ready_status=$implemented_css_status"
+    echo "html_css_full_rendering_goal_all_implemented_css_ready_reason=$_impl_css_ready_reason"
+    echo "html_css_full_rendering_goal_implemented_css_scope=$render_css_scope"
+    echo "html_css_full_rendering_goal_implemented_css_total_count=$implemented_total"
+    echo "html_css_full_rendering_goal_implemented_css_fixture_count=$render_css_covered"
+    echo "html_css_full_rendering_goal_implemented_css_rendered_count=0"
+    echo "html_css_full_rendering_goal_implemented_css_missing=$render_css_missing"
+    echo "html_css_full_rendering_goal_full_css_status=$full_css_status"
+    echo "html_css_full_rendering_goal_all_css_properties_ready_status=$full_css_status"
+    echo "html_css_full_rendering_goal_all_css_properties_ready_reason=$_full_css_ready_reason"
+    echo "html_css_full_rendering_goal_full_css_total_count=$css_total"
+    echo "html_css_full_rendering_goal_full_css_required_min_count=$css_required_min"
+    echo "html_css_full_rendering_goal_full_css_rendered_count=0"
+    echo "html_css_full_rendering_goal_full_css_unverified_count=$css_total"
+    echo "html_css_full_rendering_goal_full_css_unrendered_count=$unsupported_total"
+    echo "html_css_full_rendering_goal_full_css_unrendered_properties=$unsupported_properties"
+    echo "html_css_full_rendering_goal_animation_css_status=$animation_css_status"
+    echo "html_css_full_rendering_goal_animation_css_scope=animation-transition-transform-css"
+    echo "html_css_full_rendering_goal_animation_css_total_count=$animation_css_total"
+    echo "html_css_full_rendering_goal_animation_css_rendered_count=0"
+    echo "html_css_full_rendering_goal_animation_css_unrendered_count=$animation_css_unrendered"
+    echo "html_css_full_rendering_goal_animation_css_unrendered_properties=$animation_properties"
+    echo "html_css_full_rendering_goal_unsupported_css_inventory_count=$unsupported_total"
+    echo "html_css_full_rendering_goal_manifest_case_count=$manifest_case_count"
+    echo "html_css_full_rendering_goal_manifest_required_case_count=$manifest_required_case_count"
+} >"$OUT_ENV"
+
+{
+    echo "# HTML/CSS Full Rendering Goal Status"
+    echo
+    echo "- status: $status"
+    echo "- reason: $reason"
+    echo "- all HTML elements ready: $html_status"
+    echo "- implemented CSS ready: $implemented_css_status"
+    echo "- full CSS inventory ready: $full_css_status"
+    echo "- HTML tags present in fixtures: $render_html_covered/$html_total"
+    echo "- CSS declarations present in fixtures: $render_css_covered/$render_css_total"
+    echo "- Per-feature rendered evidence: unavailable"
+    echo "- CSS properties classified as unsupported: $unsupported_total"
+    echo "- animation CSS ready: $animation_css_status"
+    echo "- manifest cases: $manifest_case_count/$manifest_required_case_count"
+    echo
+    echo "## Raw Evidence"
+    while IFS= read -r _hcfr_line || [ -n "$_hcfr_line" ]; do
+        _hcfr_line="${_hcfr_line%$_HCFR_CR}"
+        printf -- '- %s\n' "$_hcfr_line"
+    done < "$OUT_ENV"
+} >"$REPORT_PATH"
+
+cat "$OUT_ENV"
+
+# Verdict line (2026-09-06): this gate used to end on the env dump above, so its
+# result was carried only by an exit code. The non-strict `incomplete` path still
+# exits 0 (that is this gate's designed advisory mode), but it now says out loud
+# that the goal was NOT proven, so a caller cannot read the zero as a pass.
+goal_checked=$(( ${html_total:-0} + ${css_total:-0} ))
+if [ "$goal_checked" -le 0 ]; then
+    echo "ERROR — nothing was checked (empty-html-css-inventory)"
+    exit 2
+fi
+if [ "$status" = "pass" ]; then
+    echo "PASS — $goal_checked HTML/CSS goal item(s) checked (${html_total:-0} tag(s), ${css_total:-0} propert(y/ies)), 0 unrendered"
+    exit 0
+fi
+if [ "$STRICT" = "1" ]; then
+    echo "FAIL — $goal_checked HTML/CSS goal item(s) checked, $reason"
+    exit 1
+fi
+if [ "$status" = "incomplete" ]; then
+    # Advisory tier: the exit code stays 0 because that is this gate's designed
+    # non-strict mode and test/03_system/check/html_css_full_rendering_goal_status_spec.spl
+    # asserts it, but the verdict states plainly that the goal is NOT proven, so
+    # the zero cannot be read as a pass. STRICT=1 makes it blocking.
+    echo "FAIL — $goal_checked HTML/CSS goal item(s) checked, $reason (advisory: non-strict mode exits 0; set STRICT=1 to block)"
+    exit 0
+fi
+echo "FAIL — $goal_checked HTML/CSS goal item(s) checked, $reason"
+exit 1

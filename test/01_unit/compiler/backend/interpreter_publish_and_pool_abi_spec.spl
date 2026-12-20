@@ -1,0 +1,67 @@
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl 1%
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write_text, file_read_text}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn abi_int(name: text, args: [Value]) -> i64:
+    match interpreter_run_abi(name, "lib.nogc_sync_mut.io.file_ops", true, args, []):
+        case Some(Ok(Value.Int(v))): v
+        case _: -999999999
+
+fn abi_err(name: text, args: [Value]) -> text:
+    match interpreter_run_abi(name, "lib.nogc_sync_mut.io.file_ops", true, args, []):
+        case Some(Err(e)): e.message
+        case _: ""
+
+describe "HIR interpreter rt_file_publish_noreplace and rt_pool ABI":
+    it "publishes without replacement on first call and refuses overwrite on second":
+        val root = "build/tmp_interp_publish_abi_{time_now_micros()}"
+        val _rm0 = dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val staged1 = root + "/staged1.txt"
+        val staged2 = root + "/staged2.txt"
+        val dest = root + "/dest.txt"
+        expect(file_write_text(staged1, "first-payload")).to_equal(true)
+        expect(file_write_text(staged2, "second-payload")).to_equal(true)
+
+        val rc1 = abi_int("rt_file_publish_noreplace", [Value.String(staged1), Value.String(dest)])
+        expect(rc1).to_equal(1)
+        expect(file_read_text(dest)).to_equal("first-payload")
+
+        val rc2 = abi_int("rt_file_publish_noreplace", [Value.String(staged2), Value.String(dest)])
+        expect(rc2).to_equal(0)
+        expect(file_read_text(dest)).to_equal("first-payload")
+
+        val _rm1 = dir_remove_all(root)
+
+    it "rejects wrong arity or non-text arguments and returns -1 on missing source":
+        expect(abi_err("rt_file_publish_noreplace", [Value.String("only_one")])).to_contain("expects 2 arguments")
+        expect(abi_err("rt_file_publish_noreplace", [Value.String("a"), Value.String("b"), Value.String("c")])).to_contain("expects 2 arguments")
+        expect(abi_err("rt_file_publish_noreplace", [Value.Int(1), Value.String("dst")])).to_contain("staged_path must be text")
+        expect(abi_err("rt_file_publish_noreplace", [Value.String("src"), Value.Int(2)])).to_contain("destination must be text")
+        expect(abi_int("rt_file_publish_noreplace", [Value.String(""), Value.String("dst")])).to_equal(-1)
+        expect(abi_int("rt_file_publish_noreplace", [Value.String("build/no_such_staged_abi_file_xyz"), Value.String("build/no_such_dest_abi_file_xyz")])).to_equal(-1)
+
+    it "matches concurrency.rs interpreter fallback parity across rt_pool_* externs":
+        expect(abi_int("rt_pool_set_parallelism", [Value.Int(4)])).to_equal(4)
+        expect(abi_int("rt_pool_set_parallelism", [Value.Int(0)])).to_equal(1)
+        expect(abi_int("rt_pool_set_parallelism", [Value.Int(-5)])).to_equal(1)
+        expect(abi_int("rt_pool_set_parallelism", [Value.String("4")])).to_equal(1)
+        expect(abi_int("rt_pool_set_parallelism", [])).to_equal(1)
+        expect(abi_int("rt_pool_get_parallelism", [])).to_equal(1)
+        expect(abi_int("rt_pool_is_done", [Value.Int(0)])).to_equal(1)
+        expect(abi_int("rt_pool_submit", [Value.Int(0), Value.Int(0)])).to_equal(0)
+        expect(abi_int("rt_pool_join", [Value.Int(0)])).to_equal(0)
+        expect(abi_int("rt_pool_submitted_count", [])).to_equal(0)
+        expect(abi_int("rt_pool_completed_count", [])).to_equal(0)
+        expect(abi_int("rt_pool_pending_count", [])).to_equal(0)
+        expect(abi_int("rt_pool_busy_count", [])).to_equal(0)
+        expect(abi_int("rt_pool_blocked_count", [])).to_equal(0)
+        expect(abi_int("rt_pool_uses_global_fifo_queue", [])).to_equal(0)
+        expect(abi_int("rt_pool_uses_work_stealing", [])).to_equal(0)
+        expect(abi_int("rt_pool_safepoint", [])).to_equal(0)
+        expect(abi_int("spl_thread_pool_spawn_worker", [Value.Int(0)])).to_equal(0)

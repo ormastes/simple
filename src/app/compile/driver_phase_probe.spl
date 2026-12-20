@@ -1,0 +1,107 @@
+# Shared by the load/parse and divide-and-conquer memory diagnostics.
+use std.common.types.{ExitCode}
+use app.io.file_ops.{file_exists}
+use app.io.sysinfo_ops.{process_rss_kb}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_phase_gates.{driver_streaming_surface_route}
+use compiler.common.driver_core_types.{CompileMode, driver_core_compile_options_default}
+
+pub enum ProbeStop:
+    AfterParse
+    AfterCodegen
+
+fn print_probe_memory(label: text):
+    val rss_mb = process_rss_kb() / 1024
+    print "[MEM] {label}: {rss_mb}MB"
+
+pub fn run_compile_phase_probe(source: text, output: text, stop: ProbeStop) -> ExitCode:
+    val parse_only = stop == ProbeStop.AfterParse
+    # The general driver permits an empty source set. This single-file
+    # diagnostic must not report success if its requested input is absent.
+    if not file_exists(source):
+        print "load FAILED: missing source {source}"
+        return ExitCode(value: 1)
+    if not parse_only:
+        print_probe_memory("after imports")
+    var options = driver_core_compile_options_default()
+    options.input_files = [source]
+    options.mode = CompileMode.Aot
+    options.cli_mode_text = "aot"
+    options.output_file = Some(output)
+    options.backend = "c"
+    options.verbose = false
+
+    var driver = compiler_driver_create(options)
+    if not parse_only:
+        print_probe_memory("after driver create")
+
+    print "Phase 1: loading..."
+    # Streaming drivers retain their live context. Other paths return it.
+    val source_streaming = driver_streaming_surface_route(driver.ctx) == 1
+    val (loaded_ctx, load_ok) = driver.load_sources_impl(None)
+    if not source_streaming:
+        driver.ctx = loaded_ctx
+    if not load_ok:
+        print "load FAILED"
+        return ExitCode(value: 1)
+    if parse_only:
+        print "Phase 1 done"
+    else:
+        print_probe_memory("after phase 1")
+
+    print "Phase 2: parsing..."
+    if not driver.parse_all_committing_impl():
+        print "parse FAILED"
+        return ExitCode(value: 1)
+    if parse_only:
+        print "Phase 2 done"
+        print "STOPPED after phase 2"
+        return ExitCode(value: 0)
+    print_probe_memory("after phase 2")
+
+    print "=== Phase 3: HIR lower + resolve ==="
+    val hir_streaming = driver_streaming_surface_route(driver.ctx) == 1
+    val (analyzed_ctx, analyze_ok) = driver.lower_and_check_impl()
+    if not hir_streaming:
+        driver.ctx = analyzed_ctx
+    if not analyze_ok:
+        print "Phase 3 FAILED"
+        return ExitCode(value: 1)
+    if not driver.analyze_collections_before_mir(analyze_ok):
+        print "Collection analysis FAILED"
+        return ExitCode(value: 1)
+    print_probe_memory("after phase 3")
+
+    print "=== Phase 5a: MIR lowering ==="
+    if not driver.lower_to_mir() or driver.ctx.mir_modules.len() == 0:
+        print "Phase 5a FAILED"
+        return ExitCode(value: 1)
+    print_probe_memory("after phase 5a MIR")
+
+    print "=== Phase 5b: Borrow check ==="
+    if not driver.borrow_check():
+        print "Phase 5b FAILED"
+        return ExitCode(value: 1)
+    print_probe_memory("after phase 5b borrow")
+
+    # Async lowering happens in MIR. Keep the driver's compatibility hook.
+    val _async_state_machines = driver.process_async()
+    print "=== Phase 5d: MIR optimization ==="
+    driver.optimize_mir_level(driver.ctx.options.opt_level ?? 0)
+    driver.weave_aop()
+    driver.apply_debug_trace()
+    if driver.ctx.has_errors():
+        print driver.ctx.error_message_at(0)
+        return ExitCode(value: 1)
+    print_probe_memory("after phase 5d optimize")
+
+    print "=== Phase 5e: C codegen ==="
+    val result = driver.compile_to_c(output)
+    print_probe_memory("after phase 5e C codegen")
+    if not result.is_success():
+        for message in result.get_errors():
+            print message
+        print "FAILED"
+        return ExitCode(value: 1)
+    print "SUCCESS"
+    ExitCode(value: 0)

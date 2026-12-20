@@ -1,0 +1,216 @@
+"""
+# JPEG Metadata Sanitizer & Perceptual dHash (std.common.image.jpeg_sanitize)
+
+Provides:
+- `strip_jpeg_metadata(data, max_bytes)`: removes EXIF/GPS (APP1..APP15) and COM
+  segments across all scans while validating SOF width/height/structure bounds and
+  terminating cleanly at EOI (dropping trailing polyglot/EXIF bytes).
+- `compute_dhash_from_rgb(pixels, width, height, channels)`: 9x8 horizontal luminance
+  gradient hash rendered as 16-character lowercase hex.
+- `dhash_hamming_distance(hex_a, hex_b)`: Hamming distance between two 64-bit hex dHashes.
+"""
+
+val DEFAULT_MAX_JPEG_BYTES: i64 = 10485760
+
+struct SanitizedJpeg:
+    width: i64
+    height: i64
+    data: [u8]
+
+fn _u16_be(hi: u8, lo: u8) -> i64:
+    ((hi as i64) << 8) | (lo as i64)
+
+fn _is_sof_marker(m: i64) -> bool:
+    m == 0xC0 or m == 0xC1 or m == 0xC2 or m == 0xC3 or m == 0xC5 or m == 0xC6 or m == 0xC7
+
+fn _should_strip_marker(m: i64) -> bool:
+    (m >= 0xE1 and m <= 0xEF) or m == 0xFE
+
+fn strip_jpeg_metadata_default(data: [u8]) -> Result<SanitizedJpeg, text>:
+    strip_jpeg_metadata(data, DEFAULT_MAX_JPEG_BYTES)
+
+fn strip_jpeg_metadata(data: [u8], max_bytes: i64) -> Result<SanitizedJpeg, text>:
+    """Strip APP1..APP15 (EXIF/XMP/IPTC/ICC) and COM markers from a JPEG image across all scans."""
+    val n = data.len()
+    val limit = if max_bytes > 0: max_bytes else: DEFAULT_MAX_JPEG_BYTES
+    if n < 4 or n > limit:
+        return Err("InvalidJpegSize")
+    if (data[0] as i64) != 0xFF or (data[1] as i64) != 0xD8:
+        return Err("InvalidJpegMagic")
+
+    var out: [u8] = [0xFFu8, 0xD8u8]
+    var pos: i64 = 2
+    var width: i64 = 0
+    var height: i64 = 0
+    var seen_sof = false
+    var seen_sos = false
+    var seen_eoi = false
+
+    while pos < n:
+        if (data[pos] as i64) != 0xFF:
+            return Err("InvalidJpegMarkerAlignment")
+        while pos + 1 < n and (data[pos + 1] as i64) == 0xFF:
+            pos = pos + 1
+        if pos + 1 >= n:
+            return Err("TruncatedJpegMarker")
+        val marker = data[pos + 1] as i64
+
+        if marker == 0xD9:
+            out.push(0xFFu8)
+            out.push(0xD9u8)
+            seen_eoi = true
+            break
+        if marker == 0x00 or marker == 0x01 or marker == 0xD8:
+            return Err("UnexpectedStandaloneJpegMarker")
+        if marker >= 0xD0 and marker <= 0xD7:
+            out.push(0xFFu8)
+            out.push(data[pos + 1])
+            pos = pos + 2
+            continue
+
+        if pos + 3 >= n:
+            return Err("TruncatedJpegSegment")
+        val seg_len = _u16_be(data[pos + 2], data[pos + 3])
+        if seg_len < 2 or pos + 2 + seg_len > n:
+            return Err("MalformedJpegSegmentLength")
+
+        if marker == 0xDA:
+            if not seen_sof or seg_len < 6:
+                return Err("MalformedSosSegment")
+            seen_sos = true
+            val sos_end = pos + 2 + seg_len
+            var k = pos
+            while k < sos_end:
+                out.push(data[k])
+                k = k + 1
+            pos = sos_end
+
+            # Scan entropy-coded bytes until a non-stuffed, non-RST marker
+            while pos < n:
+                val b = data[pos] as i64
+                if b != 0xFF:
+                    out.push(data[pos])
+                    pos = pos + 1
+                    continue
+                if pos + 1 >= n:
+                    return Err("TruncatedJpegScan")
+                val next_b = data[pos + 1] as i64
+                if next_b == 0x00 or (next_b >= 0xD0 and next_b <= 0xD7):
+                    out.push(0xFFu8)
+                    out.push(data[pos + 1])
+                    pos = pos + 2
+                    continue
+                if next_b == 0xFF:
+                    pos = pos + 1
+                    continue
+                # Hit real marker ending this scan; let outer loop inspect it
+                break
+            continue
+
+        if _is_sof_marker(marker):
+            if seen_sof or seg_len < 8 or pos + 9 >= n:
+                return Err("MalformedSofSegment")
+            val precision = data[pos + 4] as i64
+            height = _u16_be(data[pos + 5], data[pos + 6])
+            width = _u16_be(data[pos + 7], data[pos + 8])
+            val nf = data[pos + 9] as i64
+            if precision != 8 or nf < 1 or seg_len != 8 + (3 * nf):
+                return Err("MalformedSofSegment")
+            seen_sof = true
+
+        if not _should_strip_marker(marker):
+            var k = pos
+            val seg_end = pos + 2 + seg_len
+            while k < seg_end:
+                out.push(data[k])
+                k = k + 1
+        pos = pos + 2 + seg_len
+
+    if not seen_eoi:
+        return Err("MissingJpegEoi")
+    if not seen_sos or not seen_sof or width <= 0 or height <= 0 or width > 10000 or height > 10000:
+        return Err("InvalidJpegStructure")
+
+    Ok(SanitizedJpeg(width: width, height: height, data: out))
+
+fn _luma_at(pixels: [u8], width: i64, height: i64, channels: i64, x: i64, y: i64) -> i64:
+    val idx = (y * width + x) * channels
+    if idx < 0 or idx >= pixels.len():
+        return 0
+    if channels >= 3 and idx + 2 < pixels.len():
+        val r = pixels[idx] as i64
+        val g = pixels[idx + 1] as i64
+        val b = pixels[idx + 2] as i64
+        return (r * 299 + g * 587 + b * 114) / 1000
+    pixels[idx] as i64
+
+fn compute_dhash_from_rgb(pixels: [u8], width: i64, height: i64, channels: i64) -> text:
+    """Compute a 64-bit 9x8 horizontal luminance difference hash (16-char lowercase hex)."""
+    if width < 9 or height < 8 or width > 10000 or height > 10000 or channels < 1 or channels > 4:
+        return "0000000000000000"
+    val expected_bytes = width * height * channels
+    if pixels.len() < expected_bytes:
+        return "0000000000000000"
+    val hex_digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    var bits: [i64] = []
+    var row: i64 = 0
+    while row < 8:
+        val sy = (row * height) / 8
+        var col: i64 = 0
+        while col < 8:
+            val sx0 = (col * width) / 9
+            val sx1 = ((col + 1) * width) / 9
+            val l0 = _luma_at(pixels, width, height, channels, sx0, sy)
+            val l1 = _luma_at(pixels, width, height, channels, sx1, sy)
+            bits.push(if l0 > l1: 1 else: 0)
+            col = col + 1
+        row = row + 1
+
+    var hex_out = ""
+    var i: i64 = 0
+    while i + 3 < bits.len():
+        val nibble = (bits[i] << 3) | (bits[i + 1] << 2) | (bits[i + 2] << 1) | bits[i + 3]
+        hex_out = hex_out + hex_digits[nibble]
+        i = i + 4
+    hex_out
+
+fn _hex_byte_nibble(byte_val: i64) -> i64:
+    if byte_val >= 48 and byte_val <= 57:
+        return byte_val - 48
+    if byte_val >= 65 and byte_val <= 70:
+        return byte_val - 55
+    if byte_val >= 97 and byte_val <= 102:
+        return byte_val - 87
+    -1
+
+fn _popcount4(n: i64) -> i64:
+    var count: i64 = 0
+    var x = n
+    var bit: i64 = 0
+    while bit < 4:
+        if (x & 1) == 1:
+            count = count + 1
+        x = x >> 1
+        bit = bit + 1
+    count
+
+fn dhash_hamming_distance(hex_a: text, hex_b: text) -> i64:
+    """Compute bit Hamming distance between two equal-length hex dHash digests."""
+    val ba = hex_a.bytes()
+    val bb = hex_b.bytes()
+    if ba.len() != bb.len() or ba.len() == 0:
+        return 64
+    var dist: i64 = 0
+    var i: i64 = 0
+    while i < ba.len():
+        val va = _hex_byte_nibble(ba[i] as i64)
+        val vb = _hex_byte_nibble(bb[i] as i64)
+        if va < 0 or vb < 0:
+            return 64
+        dist = dist + _popcount4(va ^ vb)
+        i = i + 1
+    dist
+
+export DEFAULT_MAX_JPEG_BYTES, SanitizedJpeg
+export strip_jpeg_metadata, strip_jpeg_metadata_default
+export compute_dhash_from_rgb, dhash_hamming_distance

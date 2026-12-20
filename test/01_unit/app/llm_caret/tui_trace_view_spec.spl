@@ -1,0 +1,91 @@
+# @req REQ-CARET-TRC-V2-001 REQ-CARET-TRC-V2-002
+# @cover src/app/llm_caret/workbench/tui_trace_view.spl
+# @cover src/app/llm_caret/workbench/tui_layout.spl
+"""
+# Caret TUI Traceability View
+
+Verifies fixed-width TUI Trace & Evidence rendering, MDSOC overlays, back-stack depth,
+pinned snapshot banners, partial page completeness, and compact fallback.
+"""
+
+use std.spec.*
+use std.common.traceability.model.*
+use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+use std.common.traceability.selection_v1.{
+    TraceRevisionPinModeV1, trace_selection_new_v1, trace_selection_push_frame_v1
+}
+use std.common.traceability.coverage_v1.{trace_fsm_coverage_v1}
+use std.common.traceability.model_v2.{TraceCaptureCompletenessV2}
+use std.common.traceability.enforce_types_v1.{TraceEnforceDiagnosticV1}
+use app.editor.trace_view_host.{view_host_input_for_selection_v2}
+use app.traceability.query_scenario_matrix_v1.{
+    ScenarioMatrixProjectionV1, FeatureLayerCellV1, MatrixModuleEntryV1, CellHitStatusV1
+}
+use app.traceability.query_scenario_matrix_v1 as qsm
+use std.common.traceability.case_events.{TraceCaptureCompletenessV1}
+use app.llm_caret.workbench.tui_layout.{
+    CompactView, WorkbenchLeftTab, WorkbenchRightTab, compute_layout
+}
+use app.llm_caret.workbench.tui_trace_view.{
+    TuiTraceInputV2, render_tui_trace_workbench_v2
+}
+
+fn _empty_graph(snap: text, gen_id: text) -> TraceGraph:
+    TraceGraph(
+        subject: SnapshotSubject(repository_id: "simple", snapshot_id: snap, kind: "worktree", revision_id: snap, tree_id: "t1", object_format: "sha256"),
+        input_manifest_id: "m1",
+        nodes: [],
+        test_definitions: [],
+        claims: [],
+        edges: [],
+        edge_origins: [],
+        origins: [],
+        locators: [],
+        diagnostics: [],
+        generation_id: gen_id,
+        complete: TraceCompletenessV1.Complete
+    )
+
+describe "Caret TUI Traceability Workbench":
+    it "renders wide Trace/Evidence grid with MDSOC overlays and stale/partial states":
+        var sel = trace_selection_new_v1("simple", "rev:f289", "g-019", "REQ-QUEUE-0042", TraceNodeKind.Requirement, "agt-1")
+        sel = trace_selection_push_frame_v1(sel, "S2", TraceNodeKind.TestCase, Some("att-41"), Some(1))
+        sel.pin_mode = TraceRevisionPinModeV1.PinnedSnapshot
+
+        val fsm = trace_fsm_coverage_v1(2, 4, 3, 1, 4, "rev:f289", TraceCaptureCompletenessV2.Complete, "")
+        val m_ctrl = MatrixModuleEntryV1(canonical_id: "mod:queue_ctrl", title: "ctrl", declared: true, changed: true, executed: true, arch_violation: true, failed_check: false, source_locator: "src/app/queue_ctrl_pilot/controller_v1.spl")
+        val mat = ScenarioMatrixProjectionV1(
+            scenario_id: "S2", attempt_id: "att-41", revision_id: "rev:f289",
+            backend: "interp", target: "linux", capture_completeness: TraceCaptureCompletenessV1.Partial,
+            test_outcome: "pass", formal_status: "failed",
+            features: ["queue_ctrl"], layers: ["10.app_ctrl"],
+            cells: [FeatureLayerCellV1(feature_id: "queue_ctrl", layer_id: "10.app_ctrl", hit_status: CellHitStatusV1.Partial, modules: [m_ctrl])],
+            unique_executed_ids: ["mod:queue_ctrl"],
+            transitions: [], page_complete: true, diagnostics: []
+        )
+        val diag = TraceEnforceDiagnosticV1(
+            code: "TRACE-FORMAL", severity: "error", path: "src/app/queue_ctrl_pilot/controller_v1.spl",
+            entity_id: "force_abort_reset", rule_id: "R-WRITER-INV",
+            message: "uncovered reset writer", repair_target: "controller_v1.spl:88", repair_action: "jump_to_writer"
+        )
+        val bundle = view_host_input_for_selection_v2(
+            sel, _empty_graph("rev:f289", "g-019"), [], [fsm.pairs_record], [mat], [], [diag],
+            "refresh cancelled", TracePageCompletenessV1.Partial, "offset:100", "."
+        )
+        val layout = compute_layout(120, 24, CompactView.Trace, 1)
+        val input = TuiTraceInputV2(
+            left_tab: WorkbenchLeftTab.Trace,
+            right_tab: WorkbenchRightTab.Evidence,
+            bundle: bundle,
+            tree_rows: ["D1 Draft", "R1 Research", "REQ-QUEUE-0042"],
+            selected_row_idx: 2
+        )
+        val lines = render_tui_trace_workbench_v2(layout, input)
+        expect(lines.len()).to_equal(24)
+        val joined = lines.join("\n")
+        expect(joined).to_contain("PIN:rev:f289")
+        expect(joined).to_contain("PARTIAL")
+        expect(joined).to_contain("STALE: refresh cancelled")
+        expect(joined).to_contain("TRACE-FORMAL")
+        expect(joined).to_contain("[D][Δ][●][!]")
